@@ -1,7 +1,7 @@
 import type { ExecutionControlActor } from './execution-control-authority.js'
 import type { ExecutionControlDomain, ExecutionControlOutput, ExecutionControlReasonCode, ExecutionControlRequest, ExecutionControlResult, ExecutionControlStatus } from './execution-control-types.js'
 import type { ExecutionDomainRecord } from './execution-domain-types.js'
-import { controlBase64, controlId, controlInteger, ExecutionControlError } from './execution-control-protocol.js'
+import { controlBase64, controlId, ExecutionControlError, validateExecutionOutput } from './execution-control-protocol.js'
 
 export interface ExecutionControlContext extends ExecutionControlActor {
   readonly connection_id: string
@@ -74,7 +74,7 @@ export class ExecutionControlDispatch {
     if (request.method === 'read_output') {
       const output = await this.operations.read(context,record,request.offset,request.max_bytes)
       this.current(context)
-      return this.output(output,request.offset,request.max_bytes)
+      return validateExecutionOutput(output,request.offset,request.max_bytes)
     }
     if (request.method !== 'write_input') return unavailable()
     await this.operations.assertWorkAllowed(context); this.current(context)
@@ -110,20 +110,5 @@ export class ExecutionControlDispatch {
     if (record.state === 'stopped') this.writers.delete(record.domain_id)
     return { domain_id:record.domain_id, execution_id:record.execution_id, state:record.state, stop_requested:record.stop_requested,
       prior_runtime:record.owner.runtime_id !== context.owner.runtime_id }
-  }
-
-  private output(value: ExecutionControlOutput, offset: number, maximum: number): ExecutionControlOutput {
-    if (!value || !Array.isArray(value.chunks) || value.chunks.length>128 || typeof value.eof!=='boolean') return unavailable()
-    let next = offset, length = 0
-    const chunks = value.chunks.map(chunk=>{
-      if (!chunk || chunk.offset!==next || !['stdout','stderr'].includes(chunk.stream)) return unavailable()
-      let bytes: Buffer
-      try { bytes=controlBase64(chunk.data_base64,maximum-length) } catch { return unavailable() }
-      if (!bytes.length) return unavailable()
-      length+=bytes.length; next+=bytes.length
-      return {offset:chunk.offset,stream:chunk.stream,data_base64:chunk.data_base64}
-    })
-    if (!controlInteger(next) || value.next_offset!==next || length>maximum) return unavailable()
-    return {chunks,next_offset:next,eof:value.eof}
   }
 }

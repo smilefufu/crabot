@@ -101,11 +101,18 @@ export class ExecutionDomainRegistry {
 
   confirmStopped(evidence: ExecutionDomainEvidence): ExecutionDomainRecord {
     const record = this.requireEvidence(evidence)
-    if (evidence.state !== 'stopped' || evidence.creation_settled !== true || evidence.ownership_verified !== true) {
+    if (evidence.state !== 'stopped' || evidence.creation_settled !== true || evidence.ownership_verified !== true || evidence.resources_reclaimed !== true) {
       throw new Error('Execution domain exit is not confirmed')
     }
     record.state = 'stopped'
     this.save()
+    return this.returnStoppedResources(record)
+  }
+
+  private returnStoppedResources(reference: DomainRef): ExecutionDomainRecord {
+    this.assertWritable()
+    const record = this.requireRecord(reference)
+    if (record.state !== 'stopped') throw new Error('Execution domain exit is not confirmed')
     try { this.ledger.release(record, 'stopped') }
     catch { this.blocked = true; throw new Error('Execution domain resource return failed; new execution admission is blocked') }
     return copy(record)
@@ -114,6 +121,8 @@ export class ExecutionDomainRegistry {
   snapshot(): ExecutionDomainSnapshot {
     return { version: 1, domains: Array.from(this.records.values(), copy) }
   }
+
+  get persistenceBlocked(): boolean { return this.blocked }
 
   private requireCommitment(record: ExecutionDomainRecord): ExecutionResourceCommitment {
     const actual = this.ledger.snapshot().commitments.find(item => item.commitment_id === record.commitment_id)
@@ -134,7 +143,7 @@ export class ExecutionDomainRegistry {
     const record = this.requireRecord(evidence)
     if (record.sandbox_id !== evidence.sandbox_id) throw new Error('Execution domain observation belongs to another sandbox')
     if (!['running','stopped','unknown'].includes(evidence.state)
-      || ![evidence.creation_settled,evidence.ownership_verified,evidence.isolation_verified,evidence.resource_limits_verified].every(value => typeof value === 'boolean')) {
+      || ![evidence.creation_settled,evidence.ownership_verified,evidence.isolation_verified,evidence.resource_limits_verified,evidence.resources_reclaimed].every(value => typeof value === 'boolean')) {
       throw new Error('Invalid execution domain evidence')
     }
     return record

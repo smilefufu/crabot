@@ -1,4 +1,4 @@
-import type { ExecutionControlErrorCode, ExecutionControlRequest } from './execution-control-types.js'
+import type { ExecutionControlErrorCode, ExecutionControlRequest, ExecutionControlOutput } from './execution-control-types.js'
 
 export class ExecutionControlError extends Error {
   constructor(readonly code: ExecutionControlErrorCode) { super(code) }
@@ -54,4 +54,22 @@ export function parseExecutionControlRequest(value: unknown): ExecutionControlRe
   const allowed = [...base,...fields]
   if (Object.keys(input).length !== allowed.length || Object.keys(input).some(key => !allowed.includes(key))) return invalid()
   return input as unknown as ExecutionControlRequest
+}
+
+/** Validates an untrusted output response without establishing ownership or whole-domain exit. */
+export function validateExecutionOutput(value: unknown, offset: number, maximum: number): ExecutionControlOutput {
+  const input=value as ExecutionControlOutput
+  if (!controlInteger(offset)||!controlInteger(maximum,1)||maximum>32768||!input||!Array.isArray(input.chunks)||input.chunks.length>128||typeof input.eof!=='boolean'
+    ||input.exit_code!==null&&(!controlInteger(input.exit_code,-1)||input.exit_code>2147483647))throw new ExecutionControlError('SERVICE_UNAVAILABLE')
+  let next=offset,length=0
+  const chunks=input.chunks.map(chunk=>{
+    if(!chunk||chunk.offset!==next||!['stdout','stderr'].includes(chunk.stream))throw new ExecutionControlError('SERVICE_UNAVAILABLE')
+    let bytes:Buffer
+    try{bytes=controlBase64(chunk.data_base64,maximum-length)}catch{throw new ExecutionControlError('SERVICE_UNAVAILABLE')}
+    if(!bytes.length)throw new ExecutionControlError('SERVICE_UNAVAILABLE')
+    length+=bytes.length;next+=bytes.length
+    return {offset:chunk.offset,stream:chunk.stream,data_base64:chunk.data_base64}
+  })
+  if(!controlInteger(next)||input.next_offset!==next||length>maximum)throw new ExecutionControlError('SERVICE_UNAVAILABLE')
+  return {chunks,next_offset:next,eof:input.eof,exit_code:input.exit_code}
 }

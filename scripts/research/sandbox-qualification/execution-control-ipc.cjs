@@ -82,7 +82,7 @@ async function main() {
     findDomain:async id=>domains.get(id)||null,
     findExecution:async(context,id)=>Array.from(domains.values()).find(record=>record.owner.instance_id===context.owner.instance_id&&record.execution_id===id)||null,
     stop:async(_context,record)=>{effects.stop++;record.state='stopped';record.stop_requested=true;return record},
-    write:async()=>{effects.write++},read:async()=>{effects.read++;return {chunks:[],next_offset:0,eof:false}},
+    write:async()=>{effects.write++},read:async()=>{effects.read++;return {chunks:[],next_offset:0,eof:false,exit_code:null}},
     unknown:(context,request)=>{for(const record of domains.values())if(record.owner.instance_id===context.owner.instance_id&&record.state!=='stopped'&&(record.domain_id===request.domain_id||record.execution_id===request.execution_id))record.state='unknown'},
     disconnected:(context,ids)=>{for(const id of ids){const record=domains.get(id);if(record&&record.owner.instance_id===context.owner.instance_id&&record.state!=='stopped')record.state='unknown'}},
   }

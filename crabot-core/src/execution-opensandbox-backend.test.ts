@@ -1,0 +1,131 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ExecutionOpenSandboxBackend, type OpenSandboxResources } from './execution-opensandbox-backend.js'
+import { ExecutionBridgeClient } from './execution-bridge-client.js'
+import { PrivateExecutionJournal } from './private-execution-journal.js'
+import type { ExecutionOpenSandboxClient } from './execution-opensandbox-client.js'
+import type { OpenSandboxExecutionPlan } from './execution-opensandbox-types.js'
+import type { ExecutionDomainEvidence, ExecutionDomainRecord } from './execution-domain-types.js'
+import type { ExecutionControlContext } from './execution-control-dispatch.js'
+import type { ExecutionControlCreateRequest } from './execution-control-types.js'
+
+const roots:string[]=[]
+afterEach(()=>{vi.restoreAllMocks();for(const root of roots.splice(0))fs.rmSync(root,{recursive:true,force:true})})
+function fixture() {
+  const directory=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'crabot-osb-backend-')));fs.chmodSync(directory,0o700);roots.push(directory)
+  const record:ExecutionDomainRecord={domain_id:'70000000-0000-4000-8000-000000000001',owner:{instance_id:'a',runtime_id:'one'},execution_id:'work',commitment_id:'commit',sandbox_id:null,state:'preparing',stop_requested:false}
+  const sandbox='80000000-0000-4000-8000-000000000001'
+  const role={parent:'crabot-work.slice',cgroup_path:'/crabot.slice/crabot-work.slice',memory_bytes:1024,nano_cpus:100000000,pids:32}
+  const plan:OpenSandboxExecutionPlan={version:1,...record,request_json:JSON.stringify({env:{CRABOT_BRIDGE_TOKEN:'a'.repeat(64)}}),workload_uid:62001,workload_gid:62001,roles:{work:{...role},auxiliary:{...role}}}
+  const proof=(actual:ExecutionDomainRecord):ExecutionDomainEvidence=>({...actual,state:'running',creation_settled:false,ownership_verified:true,isolation_verified:true,resource_limits_verified:true,resources_reclaimed:false})
+  const platform={createSandbox:vi.fn(async(_request:object)=>sandbox),deleteSandbox:vi.fn(async(_id:string)=>{}),containers:vi.fn(async()=>[]),close:vi.fn()}
+  const resources:OpenSandboxResources={prepare:vi.fn(async()=>({resources:{memory_bytes:2048,pids:64},materialize:vi.fn(async()=>plan)})),
+    inspect:vi.fn(async actual=>proof(actual)),bridgeSocket:vi.fn(()=>'/private/domain/control.sock'),waitBridge:vi.fn(async()=>{}),verifyBridgePeer:vi.fn(async()=>{}),dispose:vi.fn(async()=>{}),retire:vi.fn(async()=>{})}
+  const bridge={write:vi.fn(async()=>{}),read:vi.fn(async()=>({chunks:[],next_offset:0,eof:false,exit_code:null})),close:vi.fn()}
+  const connect=vi.spyOn(ExecutionBridgeClient,'connect').mockResolvedValue(bridge as unknown as ExecutionBridgeClient)
+  const unknown=vi.fn(),backend=new ExecutionOpenSandboxBackend(directory,platform as unknown as ExecutionOpenSandboxClient,resources,unknown)
+  let current=true
+  const context:ExecutionControlContext={uid:62001,peer:{pid:123,parent:1,owner:'62001',started:'boot:start',executable:'/opt/node'},owner:record.owner,connection_id:'connection',isCurrent:()=>current}
+  const request:ExecutionControlCreateRequest={version:1,id:1,generation:'90000000-0000-4000-8000-000000000001',method:'create_domain',execution_id:'work',profile_id:'fixture',workspace_id:'default'}
+  const remember=vi.fn((id:string)=>{record.sandbox_id=id;return {...record}})
+  const create=async()=>{const prepared=await backend.prepare(context,request);return prepared.create(record,remember)}
+  const persist=()=>PrivateExecutionJournal.initialize(directory,'domain-'+record.domain_id+'.json',plan)
+  return {directory,record,sandbox,plan,proof,platform,resources,bridge,connect,unknown,backend,context,request,remember,create,persist,expire:()=>{current=false}}
+}
+
+describe.skipIf(process.platform==='win32')('trusted OpenSandbox lifecycle assembly',()=>{
+  it('persists the protected plan before its single POST and records the ID before opening a pipe',async()=>{
+    const f=fixture()
+    f.platform.createSandbox.mockImplementationOnce(async request=>{
+      expect(JSON.parse(fs.readFileSync(path.join(f.directory,'domain-'+f.record.domain_id+'.json'),'utf8'))).toMatchObject({commitment_id:'commit',workload_uid:62001})
+      expect(request).toEqual({...JSON.parse(f.plan.request_json),metadata:{'crabot.domain_id':f.record.domain_id}})
+      expect(f.remember).not.toHaveBeenCalled();return f.sandbox
+    })
+    f.connect.mockImplementationOnce(async()=>{expect(f.remember).toHaveBeenCalledWith(f.sandbox);return f.bridge as unknown as ExecutionBridgeClient})
+    expect(await f.create()).toBe(f.sandbox)
+    expect(f.platform.createSandbox).toHaveBeenCalledTimes(1)
+    expect(f.connect.mock.calls[0][4]).toBe('owner')
+    expect(await f.backend.observe(f.record)).toMatchObject({creation_settled:true})
+  })
+  it('never sends a POST after runtime revocation during resource preparation',async()=>{
+    const f=fixture();f.expire()
+    await expect(f.create()).rejects.toThrow('STALE_INSTANCE')
+    expect(f.platform.createSandbox).not.toHaveBeenCalled();expect(f.connect).not.toHaveBeenCalled()
+  })
+  it.each(['owner','resources','uid','root'] as const)('rejects a changed %s before backend creation',async change=>{
+    const f=fixture()
+    if(change==='owner')f.plan.owner={instance_id:'b',runtime_id:'one'}
+    if(change==='resources')f.plan.roles.work.memory_bytes++
+    if(change==='uid')f.plan.workload_uid=62002
+    if(change==='root')f.plan.workload_uid=0
+    await expect(f.create()).rejects.toThrow()
+    expect(f.platform.createSandbox).not.toHaveBeenCalled();expect(f.connect).not.toHaveBeenCalled()
+  })
+  it('keeps a lost create response unsettled despite empty engine inventory or a stop attempt',async()=>{
+    const f=fixture();f.platform.createSandbox.mockRejectedValueOnce(new Error('lost response'))
+    await expect(f.create()).rejects.toThrow('lost response')
+    vi.mocked(f.resources.inspect).mockImplementationOnce(async actual=>({...f.proof(actual),state:'stopped',creation_settled:true}))
+    expect(await f.backend.stop(f.record)).toMatchObject({state:'stopped',creation_settled:false})
+    expect(f.platform.createSandbox).toHaveBeenCalledTimes(1);expect(f.platform.deleteSandbox).not.toHaveBeenCalled();expect(f.resources.dispose).not.toHaveBeenCalled()
+  })
+  it('retains a known ID after a bridge failure, permitting exact cleanup without another POST',async()=>{
+    const f=fixture();f.connect.mockRejectedValueOnce(new Error('bridge failed'))
+    await expect(f.create()).rejects.toThrow('bridge failed')
+    expect(f.record.sandbox_id).toBe(f.sandbox)
+    vi.mocked(f.resources.inspect).mockImplementation(async actual=>({...f.proof(actual),state:'stopped'}))
+    expect(await f.backend.stop(f.record)).toMatchObject({state:'stopped',creation_settled:true})
+    expect(f.platform.deleteSandbox).toHaveBeenCalledWith(f.sandbox);expect(f.resources.dispose).toHaveBeenCalledTimes(1)
+    expect(f.platform.createSandbox).toHaveBeenCalledTimes(1)
+  })
+  it('does not mistake successful DELETE or a missing API object for an empty native domain',async()=>{
+    const f=fixture();await f.create()
+    expect(await f.backend.stop(f.record)).toMatchObject({state:'running'})
+    expect(f.resources.dispose).not.toHaveBeenCalled();expect(f.bridge.close).not.toHaveBeenCalled()
+  })
+  it('waits for a pending observer before disposing its late connection and temporary mounts',async()=>{
+    const f=fixture();f.record.sandbox_id=f.sandbox;f.persist()
+    let finish!:(value:ExecutionBridgeClient)=>void
+    f.connect.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+    const reading=f.backend.read(f.context,f.record,0,128)
+    await vi.waitFor(()=>expect(f.connect).toHaveBeenCalledOnce())
+    vi.mocked(f.resources.inspect).mockImplementation(async actual=>({...f.proof(actual),state:'stopped'}))
+    const stopping=f.backend.stop(f.record)
+    await vi.waitFor(()=>expect(f.resources.inspect).toHaveBeenCalledTimes(2))
+    expect(f.resources.dispose).not.toHaveBeenCalled()
+    finish(f.bridge as unknown as ExecutionBridgeClient)
+    const results=await Promise.allSettled([reading,stopping])
+    expect(results[1]).toMatchObject({status:'fulfilled',value:{state:'stopped'}})
+    expect(f.bridge.close).toHaveBeenCalledOnce();expect(f.resources.dispose).toHaveBeenCalledOnce()
+  })
+  it('attaches only as observer after service recovery and never manufactures a new input pipe',async()=>{
+    const f=fixture();f.record.sandbox_id=f.sandbox;f.persist()
+    const outputs=await Promise.all([f.backend.read(f.context,f.record,0,128),f.backend.read(f.context,f.record,0,128)])
+    expect(outputs[0]).toMatchObject({exit_code:null});expect(f.connect).toHaveBeenCalledTimes(1)
+    expect(f.connect.mock.calls[0][4]).toBe('observe')
+    expect(f.platform.createSandbox).not.toHaveBeenCalled()
+  })
+  it('rejects foreign observation facts before opening the domain stream',async()=>{
+    const f=fixture();vi.mocked(f.resources.inspect).mockImplementationOnce(async actual=>({...f.proof(actual),owner:{instance_id:'b',runtime_id:'one'}}))
+    await expect(f.create()).rejects.toThrow('NOT_READY');expect(f.connect).not.toHaveBeenCalled()
+  })
+  it('disposes a late local bridge after backend closure without claiming payload exit or releasing resources',async()=>{
+    const f=fixture();f.connect.mockImplementationOnce(async()=>{f.backend.close();return f.bridge as unknown as ExecutionBridgeClient})
+    await expect(f.create()).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.bridge.close).toHaveBeenCalledOnce();expect(f.unknown).toHaveBeenCalled()
+    expect(f.resources.dispose).not.toHaveBeenCalled();expect(f.platform.deleteSandbox).not.toHaveBeenCalled()
+    await expect(f.backend.prepare(f.context,f.request)).rejects.toThrow('SERVICE_UNAVAILABLE')
+  })
+  it('does not open a pipe after a late create response for a stopped or revoked runtime',async()=>{
+    const f=fixture();f.platform.createSandbox.mockImplementationOnce(async()=>{f.expire();return f.sandbox})
+    expect(await f.create()).toBe(f.sandbox);expect(f.remember).toHaveBeenCalledWith(f.sandbox)
+    expect(f.connect).not.toHaveBeenCalled()
+  })
+  it('rejects cross-instance output and old-runtime input before transport side effects',async()=>{
+    const f=fixture();await f.create()
+    await expect(f.backend.read({...f.context,owner:{instance_id:'b',runtime_id:'one'}},f.record,0,128)).rejects.toThrow('STALE_INSTANCE')
+    await expect(f.backend.write({...f.context,owner:{instance_id:'a',runtime_id:'two'}},f.record,Buffer.from('x'))).rejects.toThrow('STALE_INSTANCE')
+    expect(f.bridge.read).not.toHaveBeenCalled();expect(f.bridge.write).not.toHaveBeenCalled()
+  })
+})

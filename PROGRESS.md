@@ -5,13 +5,14 @@
 - 补上既有设计漏接线：worker task 进入 `closed` 时调用 `removeTerminalShellsByTask`，清该 task 名下终态 shell；7d GC 仍作兜底。
 - 定向验证：`workerBecameClosed` + `cleanupTerminalBackgroundForTask` 相关测试通过。未部署到本机 release 实例（实例此前已手工压库恢复）。
 
-### Harness 安全执行与资源治理：受限本机接口已验证，完整接线未完成（2026-11-25）
+### Harness 安全执行与资源治理：真实双 UID 后端已验证，残留内存核算未闭合（2026-11-25）
 
-- 已确认[产品设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-24-harness-sandbox-product-design.md)与资源感知并行方向；Linux采用单可信OpenSandbox server＋专用engine＋cgroup v2，Mac采用受管Linux VM；Windows原生组合仍未通过，不自研隔离运行时。system mode无保护不开展业务，user mode默认开且仅本人可明确关闭。
-- 独立分支实现资源总账、有界公平准入、私有持久账本、执行域登记与受管MCP Transport：跨Worker/服务/运行代聚合，unknown持续计账，落盘失败阻断，完整原域证明才归还。相关组件与新控制接口累计119项定向通过，新模块类型检查通过；未宣称全仓测试/完整构建通过。
-- 用户已单独确认独立受限控制服务，Crabot管身份与额度、OpenSandbox保持通用生命周期。[正式接口](https://github.com/smilefufu/crabot-docs/blob/main/protocols/protocol-execution-control.md)及Unix socket组件已实现：root单写锁/保护描述、内核UID/PID/代际、本人域分派、有限并发/字节/期限，超时仍计占用、不自动重放；Linux原生新增跨UID凭据核验，既有同UID认证不降级。
-- [Linux组件实测](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)：真实SDK→固定OpenSandbox pipe→合成MCP并行/取消/兄弟存活与Transport编译产物通过；持久账本11项真实文件检查通过；本轮真实双UID IPC17项通过，B操作A均拒绝且无后端副作用。IPC的域后端为合成对象，不是完整后端验收；各轮均清理并停止独立VM，未动业务Docker或真实用户数据。
-- 尚未安装生产服务或接入Core/MM、真实域工厂/退出观察器、McpConnector及其它执行入口，现有运行行为未改变。按已确认[计划](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/plans/2026-11-24-harness-sandbox-integration-plan.md)继续可信程序/控制预算与注册接线、完整负载/弹性、UX和离线逐平台资格。当前注册上限99/端口契约未扩大，200仍是调度模型。未提PR、部署或发包。
+- 已确认[产品设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-24-harness-sandbox-product-design.md)及资源感知并行；Linux采用单可信OpenSandbox＋专用engine＋cgroup v2，Mac采用受管Linux VM；Windows原生组合仍未通过。system mode无保护不开展业务，user mode默认开启、仅本人可明确关闭。
+- 用户确认独立受限控制服务负责身份/配额；本轮补充root管理员须可批量启动，实例所有者不需登录，既有批量脚本需可接受管入口。受控Core启动与管理网络落点仍待确认，未修改生产启动链。
+- 独立分支已形成资源总账、有界公平准入、双持久记录、域协调、受限Unix socket、工作域字节桥及Linux工厂/内核观察器；固定上游补丁按原计划核验UID、角色限额与挂载。Core183项、MCP Transport19项、Python策略7项及Core完整类型构建通过；不冒称全仓测试/完整产品通过。
+- [真实证据](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)新增双UID后端13项：跨用户四种操作拒绝、文件UID与人类读改/Agent读回、真正观察到的double-fork代际退出、B继续执行及成果保留；修正严格umask下的描述/身份文件权限，失败轮次保留。原未知创建保持640MiB/192PIDs，确证原创建者与执行树退出后才显式收口。
+- 关键未闭合项：进程树空且账本零时，A仍有约90MiB页缓存；已新增独立回收证明阻断误归还，仍保守保留整份额度；分项残留计账/可信回收尚未完成，不删成果；P4及默认资源保护资格未通过。当前注册上限99未扩大，200仍仅调度模型。
+- 未安装生产服务，Core/MM、McpConnector及全执行入口、完整容量/弹性、管理修复UX、离线发行和逐平台资格继续按[计划](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/plans/2026-11-24-harness-sandbox-integration-plan.md)推进。22:18清理并正常关闭独立VM，保留证据/成果镜像，未动业务Docker或真实用户数据；未提PR、部署或发包。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）
 

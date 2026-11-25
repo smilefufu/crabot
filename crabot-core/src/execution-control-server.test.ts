@@ -38,7 +38,7 @@ function fixture(overrides:Partial<ExecutionControlLimits>={}) {
   const operations:ExecutionControlOperations={status:vi.fn(async()=>({state:'not_ready' as const,reason_codes:['BACKEND_UNAVAILABLE' as const]})),
     assertWorkAllowed:vi.fn(async()=>{}),create:vi.fn(async()=>record),findDomain:vi.fn(async()=>record),findExecution:vi.fn(async()=>record),
     stop:vi.fn(async()=>({...record,state:'stopped' as const,stop_requested:true})),write:vi.fn(async()=>{}),
-    read:vi.fn(async()=>({chunks:[],next_offset:0,eof:false})),unknown:vi.fn(),disconnected:vi.fn()}
+    read:vi.fn(async()=>({chunks:[],next_offset:0,eof:false,exit_code:null})),unknown:vi.fn(),disconnected:vi.fn()}
   const inspectPeer=vi.fn(()=>({...peer}))
   const server=new ExecutionControlServer(generation,authority,inspectPeer,new ExecutionControlDispatch(operations),{...limits,...overrides})
   servers.push(server)

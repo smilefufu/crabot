@@ -1,0 +1,277 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { execFile } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import type { WorkerProcessIdentity } from 'crabot-shared'
+import type { ExecutionControlContext } from './execution-control-dispatch.js'
+import type { ExecutionControlCreateRequest } from './execution-control-types.js'
+import type { ExecutionDomainRecord } from './execution-domain-types.js'
+import type { ExecutionBackendRoleLimit, OpenSandboxExecutionPlan } from './execution-opensandbox-types.js'
+import type { OpenSandboxResources, PreparedOpenSandboxResources } from './execution-opensandbox-backend.js'
+import { ExecutionOpenSandboxClient } from './execution-opensandbox-client.js'
+import { LinuxExecutionObserver, type LinuxExecutionMount } from './execution-linux-observer.js'
+import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
+
+interface RoleBudget {memory_bytes:number;nano_cpus:number;pids:number}
+export interface LinuxExecutionProfile {
+  work:RoleBudget
+  auxiliary:RoleBudget
+  disk_bytes:number
+  runtime_bytes:number
+}
+export interface LinuxExecutionWorkspace {
+  path:string
+  volume:string
+  max_bytes:number
+  max_inodes:number
+}
+export interface LinuxExecutionAccount {
+  uid:number
+  gid:number
+  parent:ExecutionBackendRoleLimit
+  workspaces:ReadonlyMap<string,LinuxExecutionWorkspace>
+}
+interface LinuxExecutionInventory {
+  account(instance_id:string):LinuxExecutionAccount|undefined
+  profile(profile_id:string):LinuxExecutionProfile|undefined
+}
+interface NativeInspector {
+  inspectPeer(fd:number):WorkerProcessIdentity|null
+  inspectProcess(pid:number):WorkerProcessIdentity|null
+}
+interface FixedLinuxInstallation {
+  runtime_directory:string
+  image:string
+  arch:'arm64'|'amd64'
+}
+const environment={PATH:'/usr/bin:/bin',LANG:'C',SYSTEMD_COLORS:'0',SYSTEMD_PAGER:'cat'}
+const integer=(value:number)=>Number.isSafeInteger(value)&&value>0
+
+/** No shell, inherited environment, employee-selected executable or unbounded command output. */
+async function command(file:string,args:string[]):Promise<string> {
+  return new Promise((resolve,reject)=>execFile(file,args,{env:environment,timeout:5000,maxBuffer:16384,encoding:'utf8'},(error,stdout)=>{
+    if(error)reject(new ExecutionControlError('NOT_READY'));else resolve(stdout.trim())
+  }))
+}
+function protectedDirectory(directory:string):void {
+  if(!path.isAbsolute(directory)||directory==='/'||path.normalize(directory)!==directory||/[\0\r\n:]/.test(directory)||fs.realpathSync(directory)!==directory)throw new ExecutionControlError('NOT_READY')
+  for(let current=directory;;current=path.dirname(current)) {
+    const info=fs.lstatSync(current)
+    if(!info.isDirectory()||info.uid!==0||info.mode&0o022)throw new ExecutionControlError('NOT_READY')
+    if(current===path.dirname(current))break
+  }
+}
+function boundedRead(file:string,max=1024*1024):string {
+  const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK)
+  try {
+    if(!fs.fstatSync(fd).isFile())throw new ExecutionControlError('NOT_READY')
+    const bytes=Buffer.alloc(max+1);let size=0,count=0
+    while(size<bytes.length&&(count=fs.readSync(fd,bytes,size,bytes.length-size,null))>0)size+=count
+    if(size>max)throw new ExecutionControlError('NOT_READY')
+    return bytes.subarray(0,size).toString('utf8').trim()
+  }finally{fs.closeSync(fd)}
+}
+function mountFact(directory:string):{device:string;root:string;type:string;options:string[]}|null {
+  const decode=(value:string)=>value.replace(/\\(040|011|012|134)/g,(_match,octal)=>String.fromCharCode(parseInt(octal,8)))
+  const entries=boundedRead('/proc/self/mountinfo').split('\n').map(line=>{
+    const [left,right]=line.split(' - '),a=left.split(' '),b=(right??'').split(' ')
+    return {point:decode(a[4]??''),device:a[2],root:decode(a[3]??''),type:b[0],options:[...(a[5]??'').split(','),...(b[2]??'').split(',')]}
+  })
+  const found=entries.filter(item=>item.point===directory)
+  if(found.length>1||found.length===1&&found[0].root!=='/')throw new ExecutionControlError('NOT_READY')
+  return found[0]??null
+}
+function boundedVolume(directory:string,bytes:number,inodes:number,type:'tmpfs'|'persistent'):void {
+  if(!integer(bytes)||!integer(inodes))throw new ExecutionControlError('NOT_READY')
+  const mounted=mountFact(directory),info=fs.statfsSync(directory,{bigint:true})
+  if(!mounted)throw new ExecutionControlError('NOT_READY')
+  if(type==='tmpfs'?mounted.type!=='tmpfs':!['ext4','xfs'].includes(mounted.type))throw new ExecutionControlError('NOT_READY')
+  if(!mounted.options.includes('nodev')||!mounted.options.includes('nosuid')||!mounted.options.includes('rw')
+    ||info.blocks<=0n||info.blocks*info.bsize>BigInt(bytes)||info.files<=0n||info.files>BigInt(inodes))throw new ExecutionControlError('NOT_READY')
+}
+function groupEmpty(role:ExecutionBackendRoleLimit):boolean {
+  return boundedRead('/sys/fs/cgroup'+role.cgroup_path+'/cgroup.events',1024).split('\n').includes('populated 0')
+}
+
+/** Internal root inventory only. Storage is explicitly prepared; existing home/data are never migrated here. */
+export class LinuxExecutionResources implements OpenSandboxResources {
+  private readonly observer:LinuxExecutionObserver
+  constructor(private readonly installation:FixedLinuxInstallation,private readonly inventory:LinuxExecutionInventory,
+    platform:ExecutionOpenSandboxClient,native:NativeInspector) {
+    this.root();protectedDirectory(installation.runtime_directory)
+    if(!/^sha256:[a-f0-9]{64}$/.test(installation.image)||!['arm64','amd64'].includes(installation.arch))throw new Error('Unqualified fixed workload image')
+    if(Buffer.byteLength(path.join(installation.runtime_directory,'0'.repeat(36),'io/channel/control.sock'))>107)throw new Error('Execution socket directory exceeds Linux address limit')
+    this.observer=new LinuxExecutionObserver(platform,native,(record,plan,role)=>this.mounts(record,plan,role),(record,plan)=>this.verifyStorage(record,plan))
+  }
+
+  async prepare(context:ExecutionControlContext,request:ExecutionControlCreateRequest):Promise<PreparedOpenSandboxResources> {
+    this.root()
+    const account=this.inventory.account(context.owner.instance_id),profile=this.inventory.profile(request.profile_id)
+    if(!account||account.uid!==context.uid||account.uid<1||!Number.isSafeInteger(account.gid)||account.gid<0||!profile)throw new ExecutionControlError('NOT_READY')
+    const workspace=account.workspaces.get(request.workspace_id)
+    if(!workspace)throw new ExecutionControlError('UNAUTHORIZED')
+    this.workspace(account,workspace)
+    this.role(account.parent)
+    for(const role of [profile.work,profile.auxiliary]) {
+      if(![role.memory_bytes,role.nano_cpus,role.pids].every(integer)||role.memory_bytes>account.parent.memory_bytes||role.pids>account.parent.pids
+        ||role.nano_cpus%10000000!==0)throw new ExecutionControlError('NOT_READY')
+    }
+    if(!integer(profile.disk_bytes)||!integer(profile.runtime_bytes)||profile.runtime_bytes>profile.auxiliary.memory_bytes)throw new ExecutionControlError('NOT_READY')
+    // Capture trusted values before waiting for admission, rather than consulting a mutable caller later.
+    const work={...profile.work},auxiliary={...profile.auxiliary},owner={...context.owner},uid=account.uid,gid=account.gid
+    const captured={...profile,work,auxiliary},selected={...workspace},parent={...account.parent}
+    return {resources:{memory_bytes:work.memory_bytes+auxiliary.memory_bytes,pids:work.pids+auxiliary.pids},materialize:async record=>{
+      this.root()
+      if(record.owner.instance_id!==owner.instance_id||record.owner.runtime_id!==owner.runtime_id||!controlUuid(record.domain_id)||!context.isCurrent())throw new ExecutionControlError('STALE_INSTANCE')
+      this.workspace(account,selected);this.role(parent)
+      const domain=this.directory(record)
+      fs.mkdirSync(domain,{mode:0o700})
+      const workRole=await this.createRole(parent,record,'work',work),auxRole=await this.createRole(parent,record,'auxiliary',auxiliary)
+      const io=path.join(domain,'io'),runtime=path.join(domain,'runtime')
+      fs.mkdirSync(io,{mode:0o700});fs.mkdirSync(runtime,{mode:0o700})
+      await this.mountTmpfs(io,1048576,128,true)
+      await this.mountTmpfs(runtime,captured.runtime_bytes,2048,false)
+      fs.mkdirSync(path.join(io,'channel'),{mode:0o700});fs.chownSync(path.join(io,'channel'),uid,gid)
+      fs.writeFileSync(path.join(io,'passwd'),'root:x:0:0:root:/var/empty:/bin/false\ncrabot:x:'+uid+':'+gid+':Crabot:/workspace:/bin/bash\n',{mode:0o444,flag:'wx'})
+      fs.writeFileSync(path.join(io,'group'),'root:x:0:\ncrabot:x:'+gid+':\n',{mode:0o444,flag:'wx'})
+      for(const name of ['passwd','group'])fs.chmodSync(path.join(io,name),0o444)
+      // Docker distributes fixed execd into the bounded root-owned runtime before any business input.
+      fs.chmodSync(runtime,0o755)
+      const token=randomBytes(32).toString('hex'),execdToken=randomBytes(32).toString('hex')
+      const volume=(name:string,source:string,mountPath:string,readOnly=false)=>({name,host:{path:source},mountPath,readOnly})
+      const body={image:{uri:this.installation.image},platform:{os:'linux',arch:this.installation.arch},
+        resourceLimits:{memory:String(work.memory_bytes),cpu:String(work.nano_cpus/1000000000),disk:String(captured.disk_bytes)},
+        entrypoint:['/opt/crabot-runtime/bin/node','/opt/crabot-runtime/bridge/execution-bridge-main.js'],
+        networkPolicy:{defaultAction:'deny',egress:[]},
+        env:{HOME:'/var/empty',PATH:'/opt/crabot-runtime/bin:/usr/local/bin:/usr/bin:/bin',LANG:'C.UTF-8',EXECD_INIT:'1',EXECD_ENVS:'/tmp/crabot-execd.env',
+          EXECD_ACCESS_TOKEN:execdToken,CRABOT_EXECD_TOKEN:execdToken,CRABOT_DOMAIN_ID:record.domain_id,CRABOT_BRIDGE_TOKEN:token,CRABOT_WORKLOAD_UID:String(uid),CRABOT_WORKLOAD_GID:String(gid)},
+        volumes:[volume('workspace',selected.path,'/workspace'),volume('bridge',path.join(io,'channel'),'/run/crabot-bridge'),
+          volume('passwd',path.join(io,'passwd'),'/etc/passwd',true),volume('group',path.join(io,'group'),'/etc/group',true),volume('runtime',runtime,'/opt/opensandbox')]}
+      return {version:1,domain_id:record.domain_id,owner,execution_id:record.execution_id,commitment_id:record.commitment_id,request_json:JSON.stringify(body),
+        workload_uid:uid,workload_gid:gid,roles:{work:workRole,auxiliary:auxRole}}
+    }}
+  }
+
+  inspect(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan,containers:ReadonlyArray<unknown>) {return this.observer.inspect(record,plan,containers)}
+  bridgeSocket(record:ExecutionDomainRecord):string {return path.join(this.directory(record),'io/channel/control.sock')}
+  async waitBridge(record:ExecutionDomainRecord):Promise<void> {
+    const target=this.bridgeSocket(record),deadline=Date.now()+10000
+    while(Date.now()<deadline) {
+      try {
+        const info=fs.lstatSync(target)
+        if(!info.isSocket()||info.mode&0o077)throw new ExecutionControlError('NOT_READY')
+        return
+      }catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error}
+      await new Promise(resolve=>setTimeout(resolve,50))
+    }
+    throw new ExecutionControlError('NOT_READY')
+  }
+  async verifyBridgePeer(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan,fd:number):Promise<void> {this.observer.verifyBridgePeer(record,plan,fd)}
+
+  async dispose(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<void> {
+    this.root()
+    // Recheck both actual trees before touching ephemeral mounts. Never remove a workspace or an unrelated scope.
+    if(!groupEmpty(plan.roles.work)||!groupEmpty(plan.roles.auxiliary))throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    const directory=this.directory(record)
+    if(!fs.existsSync(directory))return
+    protectedDirectory(directory)
+    for(const [name,bytes,inodes] of [['runtime',this.runtimeBytes(plan),2048],['io',1048576,128]] as const) {
+      const target=path.join(directory,name)
+      if(!fs.existsSync(target))continue
+      protectedDirectory(target)
+      if(mountFact(target)) {
+        boundedVolume(target,bytes,inodes,'tmpfs')
+        await command('/usr/bin/umount',['--',target])
+      }
+      fs.rmdirSync(target)
+    }
+    fs.rmdirSync(directory)
+    // Keep empty kernel parents until the caller has durably stored stopped and returned the exact commitment.
+  }
+  async retire(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<void> {
+    this.root()
+    if(record.state!=='stopped')throw new ExecutionControlError('NOT_READY')
+    const parent=plan.roles.work.parent.replace(/-work\.slice$/,'.slice')
+    if(!parent.endsWith('-'+record.domain_id.replace(/-/g,'')+'.slice')||plan.roles.auxiliary.parent.replace(/-auxiliary\.slice$/,'.slice')!==parent)throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    for(const role of [plan.roles.work,plan.roles.auxiliary]) {
+      if(fs.existsSync('/sys/fs/cgroup'+role.cgroup_path)) {
+        if(!groupEmpty(role))throw new ExecutionControlError('OUTCOME_UNKNOWN')
+        await command('/usr/bin/systemctl',['stop',role.parent])
+      }
+    }
+    const group=path.dirname(plan.roles.work.cgroup_path)
+    if(fs.existsSync('/sys/fs/cgroup'+group)) {
+      if(!boundedRead('/sys/fs/cgroup'+group+'/cgroup.events',1024).split('\n').includes('populated 0'))throw new ExecutionControlError('OUTCOME_UNKNOWN')
+      await command('/usr/bin/systemctl',['stop',parent])
+    }
+  }
+
+  private directory(record:ExecutionDomainRecord):string {
+    if(!controlUuid(record.domain_id))throw new ExecutionControlError('UNAUTHORIZED')
+    protectedDirectory(this.installation.runtime_directory)
+    return path.join(this.installation.runtime_directory,record.domain_id)
+  }
+  private async createRole(parent:ExecutionBackendRoleLimit,record:ExecutionDomainRecord,name:string,budget:RoleBudget):Promise<ExecutionBackendRoleLimit> {
+    const unit=parent.parent.slice(0,-6)+'-'+record.domain_id.replace(/-/g,'')+'-'+name+'.slice'
+    if(!/^[a-zA-Z0-9_-]{1,220}\.slice$/.test(unit))throw new ExecutionControlError('NOT_READY')
+    await command('/usr/bin/systemctl',['start',unit])
+    await command('/usr/bin/systemctl',['set-property','--runtime',unit,'MemoryAccounting=yes','CPUAccounting=yes','TasksAccounting=yes',
+      'MemoryMax='+budget.memory_bytes,'MemorySwapMax=0','TasksMax='+budget.pids,'CPUWeight=100','CPUQuota='+budget.nano_cpus/10000000+'%','CPUQuotaPeriodSec=100ms'])
+    const group=await command('/usr/bin/systemctl',['show','--property=ControlGroup','--value',unit])
+    if(!group.startsWith(parent.cgroup_path+'/')||!group.endsWith('/'+unit))throw new ExecutionControlError('NOT_READY')
+    const role={...budget,parent:unit,cgroup_path:group};this.role(role)
+    return role
+  }
+  private role(role:ExecutionBackendRoleLimit):void {
+    if(!/^[A-Za-z0-9_-]+\.slice$/.test(role.parent)||!path.isAbsolute(role.cgroup_path)||path.normalize(role.cgroup_path)!==role.cgroup_path||role.cgroup_path==='/')throw new ExecutionControlError('NOT_READY')
+    const directory='/sys/fs/cgroup'+role.cgroup_path
+    protectedDirectory(directory)
+    if(boundedRead(directory+'/memory.max',128)!==String(role.memory_bytes)||boundedRead(directory+'/memory.swap.max',128)!=='0'
+      ||boundedRead(directory+'/pids.max',128)!==String(role.pids))throw new ExecutionControlError('NOT_READY')
+    const cpu=boundedRead(directory+'/cpu.max',128).split(' ')
+    if(cpu.length!==2||!cpu.every(value=>/^[1-9][0-9]*$/.test(value))||BigInt(cpu[0])*1000000000n!==BigInt(role.nano_cpus)*BigInt(cpu[1]))throw new ExecutionControlError('NOT_READY')
+  }
+  private async mountTmpfs(directory:string,bytes:number,inodes:number,noexec:boolean):Promise<void> {
+    await command('/usr/bin/mount',['-t','tmpfs','-o','size='+bytes+',nr_inodes='+inodes+',mode=0700,nodev,nosuid'+(noexec?',noexec':''),'tmpfs',directory])
+    protectedDirectory(directory);boundedVolume(directory,bytes,inodes,'tmpfs')
+  }
+  private workspace(account:LinuxExecutionAccount,workspace:LinuxExecutionWorkspace):void {
+    protectedDirectory(workspace.volume)
+    if(!workspace.path.startsWith(workspace.volume+'/')||fs.realpathSync(workspace.path)!==workspace.path)throw new ExecutionControlError('NOT_READY')
+    protectedDirectory(path.dirname(workspace.path))
+    const info=fs.lstatSync(workspace.path)
+    if(!info.isDirectory()||info.uid!==account.uid||info.gid!==account.gid||info.mode&0o077)throw new ExecutionControlError('NOT_READY')
+    boundedVolume(workspace.volume,workspace.max_bytes,workspace.max_inodes,'persistent')
+  }
+  private mounts(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan,role:'work'|'auxiliary'):LinuxExecutionMount[] {
+    const directory=this.directory(record),request=JSON.parse(plan.request_json)
+    const volumes=request.volumes
+    if(!Array.isArray(volumes)||volumes.length!==5)throw new ExecutionControlError('NOT_READY')
+    const expected=new Map([['/run/crabot-bridge',path.join(directory,'io/channel')],['/etc/passwd',path.join(directory,'io/passwd')],
+      ['/etc/group',path.join(directory,'io/group')],['/opt/opensandbox',path.join(directory,'runtime')]])
+    const result:LinuxExecutionMount[]=[],seen=new Set<string>()
+    for(const item of volumes) {
+      if(!item||typeof item.mountPath!=='string'||typeof item.host?.path!=='string'||typeof item.readOnly!=='boolean'||seen.has(item.mountPath))throw new ExecutionControlError('NOT_READY')
+      seen.add(item.mountPath)
+      if(item.mountPath!=='/workspace'&&expected.get(item.mountPath)!==item.host.path)throw new ExecutionControlError('NOT_READY')
+      if(role==='work'||item.mountPath==='/opt/opensandbox')result.push({source:item.host.path,destination:item.mountPath,writable:!item.readOnly})
+    }
+    return result
+  }
+  private verifyStorage(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):void {
+    const account=this.inventory.account(record.owner.instance_id)
+    if(!account||account.uid!==plan.workload_uid||account.gid!==plan.workload_gid)throw new ExecutionControlError('NOT_READY')
+    const mounts=this.mounts(record,plan,'work'),workspace=mounts.find(value=>value.destination==='/workspace')
+    const registered=[...account.workspaces.values()].filter(value=>value.path===workspace?.source)
+    if(registered.length!==1)throw new ExecutionControlError('NOT_READY')
+    this.workspace(account,registered[0])
+    const directory=this.directory(record)
+    boundedVolume(path.join(directory,'io'),1048576,128,'tmpfs')
+    boundedVolume(path.join(directory,'runtime'),this.runtimeBytes(plan),2048,'tmpfs')
+  }
+  private runtimeBytes(plan:OpenSandboxExecutionPlan):number {
+    // The fixed per-domain runtime volume cannot exceed its already committed auxiliary budget.
+    return plan.roles.auxiliary.memory_bytes
+  }
+  private root():void {if(process.platform!=='linux'||process.getuid?.()!==0)throw new ExecutionControlError('NOT_READY')}
+}

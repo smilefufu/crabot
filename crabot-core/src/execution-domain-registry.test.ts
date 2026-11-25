@@ -25,10 +25,22 @@ function fixture() {
 function evidence(record:ExecutionDomainRecord,overrides:Partial<ExecutionDomainEvidence>={}):ExecutionDomainEvidence {
   return {domain_id:record.domain_id,owner:{...record.owner},execution_id:record.execution_id,
     commitment_id:record.commitment_id,sandbox_id:record.sandbox_id,state:'running',creation_settled:true,
-    ownership_verified:true,isolation_verified:true,resource_limits_verified:true,...overrides}
+    ownership_verified:true,isolation_verified:true,resource_limits_verified:true,resources_reclaimed:overrides.state==='stopped',...overrides}
 }
 
 describe('owned execution domain records',()=>{
+  it('does not return a stopped domain commitment while its resource-reclamation proof is false',()=>{
+    const {ledger,domains,create}=fixture(),record=create()
+    expect(()=>domains.confirmStopped({...evidence(record,{state:'stopped'}),resources_reclaimed:false})).toThrow()
+    expect(ledger.used()).toEqual(amount)
+    expect(domains.snapshot().domains[0].state).not.toBe('stopped')
+  })
+  it('keeps the commitment when an older observer omits reclamation evidence',()=>{
+    const {ledger,domains,create}=fixture(),record=create(),legacy=evidence(record,{state:'stopped'})
+    delete (legacy as Partial<ExecutionDomainEvidence>).resources_reclaimed
+    expect(()=>domains.confirmStopped(legacy)).toThrow('Invalid execution domain evidence')
+    expect(ledger.used()).toEqual(amount)
+  })
   it('binds a pending domain to a real reservation before commit and persists readiness only after full proof',()=>{
     const {domains,ledger,reserve,stored}=fixture(),commitment=reserve()
     const record=domains.register(commitment)

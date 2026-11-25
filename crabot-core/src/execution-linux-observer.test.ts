@@ -1,0 +1,95 @@
+import fs from 'node:fs'
+import { createHash } from 'node:crypto'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { LinuxExecutionObserver } from './execution-linux-observer.js'
+import type { ExecutionOpenSandboxClient } from './execution-opensandbox-client.js'
+import type { ExecutionDomainRecord } from './execution-domain-types.js'
+import type { OpenSandboxExecutionPlan } from './execution-opensandbox-types.js'
+
+afterEach(()=>{vi.restoreAllMocks()})
+function fixture() {
+  vi.spyOn(process,'platform','get').mockReturnValue('linux');vi.spyOn(process,'getuid').mockReturnValue(0)
+  const record:ExecutionDomainRecord={domain_id:'70000000-0000-4000-8000-000000000001',owner:{instance_id:'a',runtime_id:'one'},execution_id:'work',commitment_id:'commit',sandbox_id:'80000000-0000-4000-8000-000000000001',state:'preparing',stop_requested:false}
+  const role=(name:string)=>({parent:'crabot-'+name+'.slice',cgroup_path:'/crabot.slice/crabot-'+name+'.slice',memory_bytes:1048576,nano_cpus:250000000,pids:32})
+  const plan:OpenSandboxExecutionPlan={version:1,domain_id:record.domain_id,owner:record.owner,execution_id:record.execution_id,commitment_id:record.commitment_id,
+    workload_uid:62001,workload_gid:62001,request_json:JSON.stringify({image:{uri:'sha256:'+'c'.repeat(64)},resourceLimits:{disk:'1048576'}}),roles:{work:role('work'),auxiliary:role('aux')}}
+  const files=new Map<string,string>(),descriptors=new Map<number,{data:Buffer;offset:number}>();let next=10
+  vi.spyOn(fs,'openSync').mockImplementation(file=>{const data=files.get(String(file));if(data===undefined)throw new Error('missing kernel fact');const fd=next++;descriptors.set(fd,{data:Buffer.from(data),offset:0});return fd})
+  vi.spyOn(fs,'fstatSync').mockImplementation(()=>({isFile:()=>true}) as fs.Stats)
+  vi.spyOn(fs,'readSync').mockImplementation(((fd:number,buffer:Buffer,offset:number,length:number)=>{const f=descriptors.get(fd)!;const size=Math.min(length,f.data.length-f.offset);f.data.copy(buffer,offset,f.offset,f.offset+size);f.offset+=size;return size}) as typeof fs.readSync)
+  vi.spyOn(fs,'closeSync').mockImplementation(fd=>{descriptors.delete(fd)})
+  vi.spyOn(fs,'realpathSync').mockImplementation(file=>String(file))
+  vi.spyOn(fs,'readlinkSync').mockImplementation(file=>{
+    const match=/^\/proc\/(self|123|456)\/ns\/(mnt|pid|ipc|net)$/.exec(String(file));if(!match)throw new Error('bad namespace')
+    return match[2]+':['+(match[1]==='self'?'host':match[2]==='net'?'domain':match[1])+']'
+  })
+  const mounts=[{source:'/bounded/a/work',destination:'/workspace',writable:true}]
+  const labels={'crabot.domain_id':record.domain_id,'crabot.plan_sha256':createHash('sha256').update(JSON.stringify(plan)+'\n').digest('hex'),
+    'crabot.instance_id':'a','crabot.runtime_id':'one','crabot.commitment_id':'commit'}
+  const containers=['work','auxiliary'].map((name,index)=>{
+    const selected=name as 'work'|'auxiliary',limit=plan.roles[selected],pid=index?456:123,id=String(index+1).repeat(64)
+    for(const group of [limit.cgroup_path,limit.cgroup_path+'/docker-'+id+'.scope']) {
+      const base='/sys/fs/cgroup'+group
+      files.set(base+'/memory.max','1048576');files.set(base+'/memory.swap.max','0');files.set(base+'/pids.max','32');files.set(base+'/cpu.max','25000 100000');files.set(base+'/cgroup.events','populated 1\nfrozen 0')
+    }
+    files.set('/proc/'+pid+'/cgroup','0::'+limit.cgroup_path+'/docker-'+id+'.scope')
+    const uid=index?0:62001
+    files.set('/proc/'+pid+'/status','Uid:\t'+[uid,uid,uid,uid].join('\t')+'\nGid:\t'+[uid,uid,uid,uid].join('\t')+'\nNoNewPrivs:\t1\nSeccomp:\t2\nCapEff:\t'+(index?'00001000':'00000000'))
+    return {Id:id,Image:'sha256:'+'c'.repeat(64),Config:{User:index?'': '62001:62001',Labels:{...labels,[index?'opensandbox.io/egress-sidecar-for':'opensandbox.io/id']:record.sandbox_id}},
+      State:{Running:true,Pid:pid,Restarting:false,Paused:false},Mounts:index?[]:[{Source:'/bounded/a/work',Destination:'/workspace',RW:true,Type:'bind'}],
+      HostConfig:{CgroupParent:limit.parent,Memory:limit.memory_bytes,MemorySwap:limit.memory_bytes,NanoCpus:limit.nano_cpus,PidsLimit:limit.pids,Privileged:false,PidMode:'',IpcMode:'private',AutoRemove:false,
+        RestartPolicy:{Name:'no'},SecurityOpt:['no-new-privileges=true'],CapDrop:['SYS_ADMIN'],CapAdd:index?['NET_ADMIN']:[],LogConfig:{Type:'local',Config:{'max-size':'1m','max-file':'2'}},
+        StorageOpt:{size:'1048576'},NetworkMode:index?'bridge':'container:'+'2'.repeat(64)}}
+  })
+  const identity=(pid:number)=>({pid,parent:1,owner:pid===456?'0':'62001',started:'boot:'+pid,executable:'/fixed/runtime'})
+  const native={inspectPeer:vi.fn(()=>identity(123)),inspectProcess:vi.fn((pid:number)=>identity(pid))}
+  const platform={container:vi.fn(async(id:string)=>containers.find(item=>item.Id===id)??null)},storage=vi.fn()
+  const observer=new LinuxExecutionObserver(platform as unknown as ExecutionOpenSandboxClient,native,(_record,_plan,role)=>role==='work'?mounts:[],storage)
+  const inspect=()=>observer.inspect(record,plan,containers.map(item=>({Id:item.Id})))
+  return {record,plan,containers,files,native,platform,storage,observer,inspect}
+}
+
+describe('Linux native domain observations',()=>{
+  it('distinguishes empty process trees from the measured residual file-cache memory',async()=>{
+    const f=fixture()
+    for(const role of Object.values(f.plan.roles))f.files.set('/sys/fs/cgroup'+role.cgroup_path+'/cgroup.events','populated 0\nfrozen 0')
+    f.files.set('/sys/fs/cgroup'+f.plan.roles.work.cgroup_path+'/memory.current','94801920')
+    f.files.set('/sys/fs/cgroup'+f.plan.roles.auxiliary.cgroup_path+'/memory.current','0')
+    expect(await f.observer.inspect(f.record,f.plan,[])).toMatchObject({state:'stopped',ownership_verified:true,resources_reclaimed:false})
+  })
+  it('requires matching engine, native identity, all namespaces, parent and leaf limits, mounts and bounded storage',async()=>{
+    const f=fixture();expect(await f.inspect()).toMatchObject({state:'running',creation_settled:false,ownership_verified:true,isolation_verified:true,resource_limits_verified:true});expect(f.storage).toHaveBeenCalledOnce()
+  })
+  it('does not infer stopped from an empty engine list while the original cgroup still has descendants',async()=>{
+    const f=fixture();expect(await f.observer.inspect(f.record,f.plan,[])).toMatchObject({state:'unknown',ownership_verified:false})
+  })
+  it('can prove only an empty original domain stopped, leaving creation settlement to the lifecycle owner',async()=>{
+    const f=fixture();for(const role of Object.values(f.plan.roles)) {
+      f.files.set('/sys/fs/cgroup'+role.cgroup_path+'/cgroup.events','populated 0\nfrozen 0')
+      f.files.set('/sys/fs/cgroup'+role.cgroup_path+'/memory.current','0')
+    }
+    expect(await f.observer.inspect(f.record,f.plan,[])).toMatchObject({state:'stopped',creation_settled:false,ownership_verified:true,resources_reclaimed:true})
+  })
+  it.each(['uid','limit','membership','mount','security','label','storage','missing'] as const)('retains unknown on changed %s',async changed=>{
+    const f=fixture()
+    if(changed==='uid')f.files.set('/proc/123/status','Uid:\t0\t0\t0\t0')
+    if(changed==='limit')f.files.set('/sys/fs/cgroup'+f.plan.roles.work.cgroup_path+'/memory.max','max')
+    if(changed==='membership')f.files.set('/proc/123/cgroup','0::/other/docker-'+f.containers[0].Id+'.scope')
+    if(changed==='mount')f.containers[0].Mounts[0].Source='/var/run/docker.sock'
+    if(changed==='security')f.containers[0].HostConfig.SecurityOpt.push('seccomp=unconfined')
+    if(changed==='label')f.containers[0].Config.Labels['crabot.instance_id']='b'
+    if(changed==='storage')f.storage.mockImplementation(()=>{throw new Error('no quota')})
+    if(changed==='missing')f.files.delete('/sys/fs/cgroup'+f.plan.roles.work.cgroup_path+'/cgroup.events')
+    expect(await f.inspect()).toMatchObject({state:'unknown',ownership_verified:false,resource_limits_verified:false})
+  })
+  it('rejects a bridge peer outside the original work cgroup before sending credentials',()=>{
+    const f=fixture();expect(()=>f.observer.verifyBridgePeer(f.record,f.plan,12)).not.toThrow()
+    f.files.set('/proc/123/cgroup','0::'+f.plan.roles.auxiliary.cgroup_path+'/docker-'+f.containers[1].Id+'.scope')
+    expect(()=>f.observer.verifyBridgePeer(f.record,f.plan,12)).toThrow('bridge escaped')
+  })
+  it('rejects PID replacement during native inspection',async()=>{
+    const f=fixture(),original=f.native.inspectProcess.getMockImplementation()!;let count=0
+    f.native.inspectProcess.mockImplementation(pid=>({...original(pid),started:'generation-'+(++count)}))
+    expect(await f.inspect()).toMatchObject({state:'unknown'})
+  })
+})

@@ -64,6 +64,7 @@ export interface ExecutionControlOutput {
   chunks: ExecutionControlOutputChunk[]
   next_offset: number
   eof: boolean
+  exit_code: number | null
 }
 export type ExecutionControlResult = ExecutionControlStatus | ExecutionControlDomain | ExecutionControlOutput | { accepted: true; input_sequence: number } | null
 export type ExecutionControlResponse = { version: 1; id: number; ok: true; result: ExecutionControlResult } | { version: 1; id: number; ok: false; error: { code: ExecutionControlErrorCode } }

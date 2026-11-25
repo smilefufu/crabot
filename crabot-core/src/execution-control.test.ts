@@ -25,7 +25,7 @@ function dispatchFixture() {
     status:vi.fn(async()=>({state:'not_ready' as const,reason_codes:['BACKEND_UNAVAILABLE' as const]})),
     assertWorkAllowed:vi.fn(async()=>{}),create:vi.fn(async()=>record),findDomain:vi.fn(async()=>record),findExecution:vi.fn(async()=>record),
     stop:vi.fn(async()=>({...record,state:'stopped' as const,stop_requested:true})),write:vi.fn(async()=>{}),
-    read:vi.fn(async()=>({chunks:[{offset:0,stream:'stdout' as const,data_base64:Buffer.from('你好').toString('base64')}],next_offset:6,eof:false})),
+    read:vi.fn(async()=>({chunks:[{offset:0,stream:'stdout' as const,data_base64:Buffer.from('你好').toString('base64')}],next_offset:6,eof:false,exit_code:null})),
     unknown:vi.fn(),disconnected:vi.fn(),
   }
   const dispatch=new ExecutionControlDispatch(operations)
@@ -154,9 +154,9 @@ describe('owned domain dispatch',()=>{
   })
   it('checks output offsets and byte budget and does not confuse EOF with stopped',async()=>{
     const f=dispatchFixture(),read={...base,method:'read_output' as const,domain_id:'domain-a',offset:0,max_bytes:6}
-    await expect(f.dispatch.call(f.context,read)).resolves.toMatchObject({next_offset:6,eof:false})
+    await expect(f.dispatch.call(f.context,read)).resolves.toMatchObject({next_offset:6,eof:false,exit_code:null})
     await expect(f.dispatch.call(f.context,{...read,max_bytes:5})).rejects.toThrow('SERVICE_UNAVAILABLE')
-    vi.mocked(f.operations.read).mockResolvedValueOnce({chunks:[],next_offset:1,eof:true})
+    vi.mocked(f.operations.read).mockResolvedValueOnce({chunks:[],next_offset:1,eof:true,exit_code:0})
     await expect(f.dispatch.call(f.context,read)).rejects.toThrow('SERVICE_UNAVAILABLE')
   })
 })

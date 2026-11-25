@@ -73,7 +73,7 @@ export async function listenExecutionControl(directory: string, native: Executio
     fs.chmodSync(socketPath,0o666)
     try {verifyFile(path.join(directory,descriptorName))}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error}
     const fd=fs.openSync(temporary,fs.constants.O_WRONLY|fs.constants.O_CREAT|fs.constants.O_EXCL|fs.constants.O_NOFOLLOW,0o644)
-    try{fs.writeFileSync(fd,JSON.stringify(descriptor)+'\n');fs.fsyncSync(fd)}finally{fs.closeSync(fd)}
+    try{fs.fchmodSync(fd,0o644);fs.writeFileSync(fd,JSON.stringify(descriptor)+'\n');fs.fsyncSync(fd)}finally{fs.closeSync(fd)}
     fs.renameSync(temporary,path.join(directory,descriptorName));published=true
     let closing:Promise<void>|undefined
     return {descriptor,close:()=>closing??=(async()=>{

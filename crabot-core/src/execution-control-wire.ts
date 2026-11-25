@@ -1,4 +1,4 @@
-import { Socket } from 'node:net'
+import type { Duplex } from 'node:stream'
 import { TextDecoder } from 'node:util'
 import { ExecutionControlError } from './execution-control-protocol.js'
 
@@ -12,7 +12,7 @@ export class ExecutionControlWire {
   private readonly writes = new Set<(error: Error) => void>()
   private closed = false
 
-  constructor(private readonly socket: Socket, private readonly maxFrameBytes: number, private readonly maxPendingBytes: number,
+  constructor(private readonly socket: Duplex, private readonly maxFrameBytes: number, private readonly maxPendingBytes: number,
     private readonly message: (value: unknown) => void, private readonly disconnected: () => void) {
     if (![maxFrameBytes,maxPendingBytes].every(value => Number.isSafeInteger(value) && value > 0) || maxFrameBytes > 1024*1024) {
       throw new Error('Execution control wire requires finite byte limits')

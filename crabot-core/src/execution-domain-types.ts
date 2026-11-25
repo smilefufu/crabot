@@ -27,4 +27,5 @@ export interface ExecutionDomainEvidence {
   ownership_verified: boolean
   isolation_verified: boolean
   resource_limits_verified: boolean
+  resources_reclaimed: boolean
 }

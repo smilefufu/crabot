@@ -1,0 +1,199 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import fs from 'node:fs'
+import path from 'node:path'
+import os from 'node:os'
+import { ExecutionDomainCoordinator, type ExecutionDomainBackend } from './execution-domain-coordinator.js'
+import { DurableExecutionResourceLedger } from './durable-execution-resource-ledger.js'
+import { DurableExecutionDomainRegistry } from './durable-execution-domain-registry.js'
+import { ExecutionResourceAdmission } from './execution-resource-admission.js'
+import type { ExecutionControlContext } from './execution-control-dispatch.js'
+import type { ExecutionControlCreateRequest } from './execution-control-types.js'
+import type { ExecutionDomainEvidence, ExecutionDomainRecord } from './execution-domain-types.js'
+
+const roots:string[]=[],admissions:ExecutionResourceAdmission[]=[]
+afterEach(()=>{vi.restoreAllMocks();for(const admission of admissions.splice(0))admission.close();for(const directory of roots.splice(0))fs.rmSync(directory,{recursive:true,force:true})})
+const proof=(record:ExecutionDomainRecord,state:'running'|'stopped'='running'):ExecutionDomainEvidence=>({...record,state,creation_settled:true,ownership_verified:true,isolation_verified:true,resource_limits_verified:true,resources_reclaimed:state==='stopped'})
+function fixture() {
+  const directory=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'crabot-domain-coordinator-')));roots.push(directory);fs.chmodSync(directory,0o700)
+  DurableExecutionResourceLedger.initialize(directory);DurableExecutionDomainRegistry.initialize(directory)
+  const ledger=new DurableExecutionResourceLedger(directory,{memory_bytes:1000,pids:10},new Map([['a',{memory_bytes:1000,pids:10}],['b',{memory_bytes:1000,pids:10}]]),32768)
+  const domains=new DurableExecutionDomainRegistry(directory,ledger,32768),admission=new ExecutionResourceAdmission(ledger,8,4);admissions.push(admission)
+  let current=true
+  const context:ExecutionControlContext={uid:62001,peer:{pid:123,parent:1,owner:'62001',started:'boot:start',executable:'/opt/node'},owner:{instance_id:'a',runtime_id:'one'},connection_id:'connection',isCurrent:()=>current}
+  const request:ExecutionControlCreateRequest={version:1,id:1,generation:'aeeb87be-cab1-45c1-a0d0-55da19ba751e',method:'create_domain',execution_id:'work',profile_id:'fixture',workspace_id:'default'}
+  const create=vi.fn(async(_record:ExecutionDomainRecord)=>'sandbox-'+_record.domain_id)
+  const backend:ExecutionDomainBackend={prepare:vi.fn(async()=>({resources:{memory_bytes:600,pids:1},create})),observe:vi.fn(async record=>proof(record)),
+    stop:vi.fn(async record=>proof(record,'stopped')),write:vi.fn(async()=>{}),read:vi.fn(async()=>({chunks:[],next_offset:0,eof:false,exit_code:null})),retire:vi.fn(async()=>{})}
+  const policy=vi.fn(async()=>({state:'ready' as const,reason_codes:[]}))
+  const coordinator=new ExecutionDomainCoordinator(ledger,domains,admission,backend,policy,5000)
+  return {directory,ledger,domains,admission,context,request,backend,policy,coordinator,create,expire:()=>{current=false}}
+}
+
+describe.skipIf(process.platform==='win32')('durable real-backend dispatch ordering',()=>{
+  it('keeps the full commitment on real process exit without reclaimable-memory proof',async()=>{
+    const f=fixture(),record=await f.coordinator.create(f.context,f.request)
+    vi.mocked(f.backend.stop).mockResolvedValueOnce({...proof(record,'stopped'),resources_reclaimed:false})
+    await expect(f.coordinator.stop(f.context,record)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.ledger.used()).toEqual({memory_bytes:600,pids:1})
+    expect(f.backend.retire).not.toHaveBeenCalled()
+  })
+  it('retires kernel proof anchors only after durable stopped and exact resource return',async()=>{
+    const f=fixture(),record=await f.coordinator.create(f.context,f.request)
+    vi.mocked(f.backend.retire).mockImplementationOnce(async retired=>{
+      expect(retired.state).toBe('stopped')
+      expect(JSON.parse(fs.readFileSync(path.join(f.directory,'execution-domains.json'),'utf8')).domains[0].state).toBe('stopped')
+      expect(f.ledger.used()).toEqual({memory_bytes:0,pids:0})
+    })
+    expect((await f.coordinator.stop(f.context,record)).state).toBe('stopped')
+    expect(f.backend.retire).toHaveBeenCalledTimes(1)
+  })
+  it('keeps a terminal cleanup failure scoped to its instance and retries metadata without another DELETE',async()=>{
+    const f=fixture(),record=await f.coordinator.create(f.context,f.request)
+    vi.mocked(f.backend.retire).mockRejectedValueOnce(new Error('metadata cleanup failed'))
+    await expect(f.coordinator.stop(f.context,record)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.domains.snapshot().domains[0].state).toBe('stopped')
+    expect(await f.coordinator.status(f.context)).toEqual({state:'not_ready',reason_codes:['RESOURCE_UNVERIFIED']})
+    expect(await f.coordinator.status({...f.context,owner:{instance_id:'b',runtime_id:'one'}})).toEqual({state:'ready',reason_codes:[]})
+    expect((await f.coordinator.stop(f.context,record)).state).toBe('stopped')
+    expect(f.backend.stop).toHaveBeenCalledTimes(1)
+    expect(await f.coordinator.status(f.context)).toEqual({state:'ready',reason_codes:[]})
+  })
+  it('retries a held return after reloading durable stopped without reissuing the stop operation',async()=>{
+    const f=fixture(),record=await f.coordinator.create(f.context,f.request),rename=fs.renameSync
+    const failingRename=vi.spyOn(fs,'renameSync').mockImplementation((source,target)=>{
+      if(String(target).endsWith('/resource-commitments.json')&&JSON.parse(fs.readFileSync(source,'utf8')).commitments.length===0)throw new Error('synthetic resource return failure')
+      return rename(source,target)
+    })
+    await expect(f.coordinator.stop(f.context,record)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(JSON.parse(fs.readFileSync(path.join(f.directory,'execution-domains.json'),'utf8')).domains[0].state).toBe('stopped')
+    expect(f.backend.retire).not.toHaveBeenCalled()
+    failingRename.mockRestore()
+    const ledger=new DurableExecutionResourceLedger(f.directory,{memory_bytes:1000,pids:10},new Map([['a',{memory_bytes:1000,pids:10}]]),32768)
+    const domains=new DurableExecutionDomainRegistry(f.directory,ledger,32768),admission=new ExecutionResourceAdmission(ledger,8,4);admissions.push(admission)
+    const recovered=new ExecutionDomainCoordinator(ledger,domains,admission,f.backend,f.policy,5000)
+    expect(ledger.used()).toEqual({memory_bytes:600,pids:1})
+    vi.mocked(f.backend.observe).mockResolvedValueOnce(proof(record,'stopped'))
+    expect((await recovered.stop(f.context,record)).state).toBe('stopped')
+    expect(ledger.used()).toEqual({memory_bytes:0,pids:0})
+    expect(f.backend.stop).toHaveBeenCalledTimes(1);expect(f.backend.retire).toHaveBeenCalledOnce()
+  })
+  it('wakes another waiting instance after exact return even if terminal metadata cleanup fails',async()=>{
+    const f=fixture(),record=await f.coordinator.create(f.context,f.request)
+    const waiting=f.coordinator.create({...f.context,owner:{instance_id:'b',runtime_id:'one'}},{...f.request,execution_id:'brother'})
+    vi.mocked(f.backend.retire).mockRejectedValueOnce(new Error('original metadata cleanup failed'))
+    await expect(f.coordinator.stop(f.context,record)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(await waiting).toMatchObject({owner:{instance_id:'b'},state:'ready'})
+    expect(f.ledger.used()).toEqual({memory_bytes:600,pids:1})
+  })
+  it('durably registers and commits before invoking create, then requires actual full proof for ready',async()=>{
+    const f=fixture()
+    f.create.mockImplementationOnce(async record=>{
+      expect(JSON.parse(fs.readFileSync(path.join(f.directory,'resource-commitments.json'),'utf8')).commitments[0].state).toBe('committed')
+      expect(JSON.parse(fs.readFileSync(path.join(f.directory,'execution-domains.json'),'utf8')).domains[0]).toMatchObject({domain_id:record.domain_id,state:'preparing',sandbox_id:null})
+      return 'sandbox-a'
+    })
+    const record=await f.coordinator.create(f.context,f.request)
+    expect(record).toMatchObject({state:'ready',sandbox_id:'sandbox-a'})
+    expect(f.ledger.used()).toEqual({memory_bytes:600,pids:1})
+  })
+  it('never dispatches after a domain persistence failure and retains the reservation',async()=>{
+    const f=fixture(),rename=fs.renameSync
+    vi.spyOn(fs,'renameSync').mockImplementation((source,target)=>{
+      if(String(target).endsWith('/execution-domains.json'))throw new Error('synthetic domain store failure')
+      return rename(source,target)
+    })
+    await expect(f.coordinator.create(f.context,f.request)).rejects.toThrow('SERVICE_UNAVAILABLE')
+    expect(f.create).not.toHaveBeenCalled();expect(f.ledger.used()).toEqual({memory_bytes:600,pids:1})
+    expect(await f.coordinator.status(f.context)).toEqual({state:'not_ready',reason_codes:['STORAGE_UNAVAILABLE']})
+  })
+  it('does not invoke backend work if policy or the process generation changes during preparation',async()=>{
+    const f=fixture();vi.mocked(f.backend.prepare).mockImplementationOnce(async()=>{f.expire();return {resources:{memory_bytes:1,pids:1},create:f.create}})
+    await expect(f.coordinator.create(f.context,f.request)).rejects.toThrow('STALE_INSTANCE')
+    expect(f.create).not.toHaveBeenCalled();expect(f.ledger.used()).toEqual({memory_bytes:0,pids:0})
+  })
+  it('retains unknown creation and never retries the same execution implicitly',async()=>{
+    const f=fixture();f.create.mockRejectedValueOnce(new Error('lost HTTP response'))
+    await expect(f.coordinator.create(f.context,f.request)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.domains.snapshot().domains[0]).toMatchObject({state:'unknown',sandbox_id:null})
+    expect(f.ledger.snapshot().commitments[0].state).toBe('unknown')
+    await expect(f.coordinator.create(f.context,{...f.request,id:2})).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.create).toHaveBeenCalledTimes(1)
+  })
+  it('persists a known environment ID before a later bridge setup failure',async()=>{
+    const f=fixture()
+    vi.mocked(f.backend.prepare).mockResolvedValueOnce({resources:{memory_bytes:600,pids:1},create:async(record,remember)=>{
+      remember('known-before-bridge');throw new Error('bridge setup failed after create')
+    }})
+    await expect(f.coordinator.create(f.context,f.request)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.domains.snapshot().domains[0]).toMatchObject({sandbox_id:'known-before-bridge',state:'unknown'})
+    expect(JSON.parse(fs.readFileSync(path.join(f.directory,'execution-domains.json'),'utf8')).domains[0].sandbox_id).toBe('known-before-bridge')
+    expect(f.ledger.used()).toEqual({memory_bytes:600,pids:1})
+  })
+  it('attaches late create IDs to the original unknown domain and allows exact old-runtime cleanup',async()=>{
+    const f=fixture();let finish!:(id:string)=>void
+    f.create.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+    const pending=f.coordinator.create(f.context,f.request)
+    await vi.waitFor(()=>expect(f.create).toHaveBeenCalledTimes(1))
+    f.expire();f.coordinator.unknown(f.context,f.request);finish('late-sandbox')
+    const record=await pending
+    expect(record).toMatchObject({state:'unknown',sandbox_id:'late-sandbox'})
+    const successor={...f.context,owner:{...f.context.owner,runtime_id:'two'},isCurrent:()=>true}
+    const stopped=await f.coordinator.stop(successor,record)
+    expect(stopped.state).toBe('stopped');expect(f.ledger.used()).toEqual({memory_bytes:0,pids:0})
+  })
+  it('persists a stop request before waiting for create and deletes only its original late domain once',async()=>{
+    const f=fixture();let finish!:(id:string)=>void
+    f.create.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+    const creating=f.coordinator.create(f.context,f.request)
+    await vi.waitFor(()=>expect(f.create).toHaveBeenCalledTimes(1))
+    const record=f.domains.snapshot().domains[0],stopping=f.coordinator.stop(f.context,record),again=f.coordinator.stop(f.context,record)
+    expect(JSON.parse(fs.readFileSync(path.join(f.directory,'execution-domains.json'),'utf8')).domains[0].stop_requested).toBe(true)
+    expect(f.backend.stop).not.toHaveBeenCalled()
+    finish('late-sandbox');expect((await creating).state).not.toBe('ready')
+    await stopping;await again
+    expect(f.backend.stop).toHaveBeenCalledTimes(1)
+    expect(f.ledger.used()).toEqual({memory_bytes:0,pids:0})
+  })
+  it('does not free a domain when the original creation can still finish',async()=>{
+    const f=fixture();f.create.mockRejectedValueOnce(new Error('lost response'))
+    await expect(f.coordinator.create(f.context,f.request)).rejects.toThrow()
+    const record=f.domains.snapshot().domains[0]
+    vi.mocked(f.backend.stop).mockResolvedValueOnce({...proof(record,'stopped'),creation_settled:false})
+    await expect(f.coordinator.stop(f.context,record)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.ledger.used()).toEqual({memory_bytes:600,pids:1});expect(f.domains.snapshot().domains[0].stop_requested).toBe(true)
+  })
+  it('rejects a foreign instance before delete/read/write or changing its stop intent',async()=>{
+    const f=fixture(),record=await f.coordinator.create(f.context,f.request),foreign={...f.context,owner:{instance_id:'b',runtime_id:'one'}}
+    await expect(f.coordinator.stop(foreign,record)).rejects.toThrow('UNAUTHORIZED')
+    await expect(f.coordinator.read(foreign,record,0,10)).rejects.toThrow('UNAUTHORIZED')
+    await expect(f.coordinator.write(foreign,record,Buffer.from('x'))).rejects.toThrow('UNAUTHORIZED')
+    expect(f.backend.stop).not.toHaveBeenCalled();expect(f.backend.read).not.toHaveBeenCalled();expect(f.backend.write).not.toHaveBeenCalled()
+    expect(f.domains.snapshot().domains[0].stop_requested).toBe(false)
+  })
+  it('rejects mismatched live evidence before input and retains the exact charge',async()=>{
+    const f=fixture(),record=await f.coordinator.create(f.context,f.request)
+    vi.mocked(f.backend.observe).mockResolvedValueOnce({...proof(record),sandbox_id:'foreign'})
+    await expect(f.coordinator.write(f.context,record,Buffer.from('x'))).rejects.toThrow('NOT_READY')
+    expect(f.backend.write).not.toHaveBeenCalled();expect(f.ledger.used()).toEqual({memory_bytes:600,pids:1})
+    expect(f.domains.snapshot().domains[0].state).toBe('unknown')
+  })
+  it('cancels only a queued creation when capacity is unavailable, preserving the running sibling',async()=>{
+    const f=fixture(),first=await f.coordinator.create(f.context,f.request),second={...f.request,id:2,execution_id:'second'}
+    const pending=f.coordinator.create(f.context,second)
+    await vi.waitFor(()=>expect(f.backend.prepare).toHaveBeenCalledTimes(2))
+    f.coordinator.unknown(f.context,second)
+    await expect(pending).rejects.toThrow('CAPACITY_WAIT')
+    expect(f.create).toHaveBeenCalledTimes(1);expect(f.domains.snapshot().domains).toHaveLength(1)
+    expect((await f.coordinator.findDomain(first.domain_id))!.state).toBe('ready')
+    expect(f.ledger.used()).toEqual({memory_bytes:600,pids:1})
+  })
+  it('marks a lost response unknown after coordinator settlement without letting a duplicate request poison the original',async()=>{
+    const f=fixture(),record=await f.coordinator.create(f.context,f.request),duplicate={...f.request,id:2}
+    await expect(f.coordinator.create(f.context,duplicate)).rejects.toThrow('OUTCOME_UNKNOWN')
+    f.coordinator.unknown(f.context,duplicate)
+    expect((await f.coordinator.findDomain(record.domain_id))!.state).toBe('ready')
+    f.coordinator.unknown(f.context,f.request)
+    expect((await f.coordinator.findDomain(record.domain_id))!.state).toBe('unknown')
+    expect(f.ledger.snapshot().commitments[0].state).toBe('unknown')
+  })
+})

@@ -1,0 +1,231 @@
+"""Root-only resource/request enforcement for the pinned dedicated OpenSandbox.
+
+Crabot owns identity and commitments. This hook neither accepts employee input
+nor replaces upstream lifecycle. The factory must run in its private platform
+network namespace: a loopback publish alone does not exclude other host UIDs.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import threading
+
+_current = threading.local()
+_UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,255}")
+
+
+def _private_json(path):
+    path = Path(path)
+    if not path.is_absolute() or path.resolve(strict=True) != path:
+        raise RuntimeError("backend policy path is not canonical")
+    for directory in [path.parent, *path.parent.parents]:
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise RuntimeError("backend policy ancestor is not protected")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size > 65536:
+            raise RuntimeError("backend policy is not a bounded private root record")
+        data = bytearray()
+        while len(data) <= 65536:
+            part = os.read(fd, min(8192, 65537 - len(data)))
+            if not part:
+                break
+            data.extend(part)
+        if len(data) > 65536:
+            raise RuntimeError("backend policy exceeds byte limit")
+        return json.loads(data), hashlib.sha256(data).hexdigest()
+    finally:
+        os.close(fd)
+
+
+def _role(value):
+    if set(value) != {"parent", "cgroup_path", "memory_bytes", "nano_cpus", "pids"}:
+        raise RuntimeError("invalid backend role")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+\.slice", value["parent"]):
+        raise RuntimeError("backend role parent must be fixed")
+    group = Path(value["cgroup_path"])
+    if not group.is_absolute() or ".." in group.parts or str(group) == "/":
+        raise RuntimeError("invalid backend cgroup path")
+    if any(type(value[key]) is not int or not 0 < value[key] <= 9007199254740991 for key in ("memory_bytes", "nano_cpus", "pids")):
+        raise RuntimeError("backend role limits must be positive safe integers")
+    if not (Path("/sys/fs/cgroup") / str(group).lstrip("/") / "cgroup.procs").is_file():
+        raise RuntimeError("backend role cgroup is not prepared")
+    return value
+
+
+def platform():
+    value, _ = _private_json(os.environ["CRABOT_EXECUTION_PLATFORM"])
+    if set(value) != {"version", "docker_host", "plans_directory", "infrastructure"} or value["version"] != 1:
+        raise RuntimeError("unsupported backend platform policy")
+    if value["docker_host"] != os.environ.get("DOCKER_HOST") or not value["docker_host"].startswith("unix://"):
+        raise RuntimeError("backend engine socket mismatch")
+    directory = Path(value["plans_directory"])
+    if not directory.is_absolute() or directory.resolve(strict=True) != directory:
+        raise RuntimeError("backend plan directory is not canonical")
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
+        raise RuntimeError("backend plan directory is not private")
+    _role(value["infrastructure"])
+    return value
+
+
+def plan(domain_id):
+    if not isinstance(domain_id, str) or not _UUID.fullmatch(domain_id):
+        raise RuntimeError("invalid backend domain reference")
+    value, digest = _private_json(Path(platform()["plans_directory"]) / ("domain-" + domain_id + ".json"))
+    if set(value) != {"version", "domain_id", "owner", "execution_id", "commitment_id", "request_json", "workload_uid", "workload_gid", "roles"} or value["version"] != 1 or value["domain_id"] != domain_id:
+        raise RuntimeError("backend plan identity mismatch")
+    if set(value["owner"]) != {"instance_id", "runtime_id"} or any(not isinstance(item, str) or not _ID.fullmatch(item)
+       for item in [value["owner"]["instance_id"], value["owner"]["runtime_id"], value["execution_id"], value["commitment_id"]]):
+        raise RuntimeError("invalid backend owner identity")
+    if set(value["roles"]) != {"work", "auxiliary"}:
+        raise RuntimeError("invalid backend role set")
+    for role in value["roles"].values():
+        _role(role)
+    if type(value["workload_uid"]) is not int or not 0 < value["workload_uid"] <= 0xfffffffe or type(value["workload_gid"]) is not int or not 0 <= value["workload_gid"] <= 0xfffffffe:
+        raise RuntimeError("backend workload identity must be unprivileged")
+    if not isinstance(value["request_json"], str) or len(value["request_json"].encode()) > 49152:
+        raise RuntimeError("invalid backend request bound")
+    request = json.loads(value["request_json"])
+    if "metadata" in request or not re.fullmatch(r"sha256:[a-f0-9]{64}", (request.get("image") or {}).get("uri", "")):
+        raise RuntimeError("backend request must use a pinned image")
+    if request.get("snapshotId") or request.get("lifecycle") or request.get("credentialProxy") or request.get("extensions"):
+        raise RuntimeError("unsupported backend bootstrap effects")
+    if request.get("networkPolicy") is None or (request.get("platform") or {}).get("os") != "linux":
+        raise RuntimeError("backend network/platform policy is required")
+    return value, digest
+
+
+def validate_request(request):
+    if set(request.metadata or {}) != {"crabot.domain_id"}:
+        raise RuntimeError("backend request requires an exact protected plan reference")
+    value, _ = plan(request.metadata["crabot.domain_id"])
+    expected = type(request).model_validate(json.loads(value["request_json"]))
+    actual = request.model_dump(by_alias=True, exclude_none=True)
+    actual.pop("metadata", None)
+    if expected.model_dump(by_alias=True, exclude_none=True) != actual:
+        raise RuntimeError("backend request differs from its protected plan")
+
+
+def bind(metadata, sandbox_id):
+    if getattr(_current, "value", None) is not None:
+        raise RuntimeError("backend creation context already occupied")
+    value, digest = plan((metadata or {}).get("crabot.domain_id"))
+    _current.value = (value, digest, sandbox_id)
+
+
+def clear():
+    _current.value = None
+
+
+def labels():
+    value, digest, _ = _bound()
+    return {"crabot.domain_id": value["domain_id"], "crabot.plan_sha256": digest,
+            "crabot.instance_id": value["owner"]["instance_id"], "crabot.runtime_id": value["owner"]["runtime_id"],
+            "crabot.commitment_id": value["commitment_id"]}
+
+
+def workload_user():
+    value, _, _ = _bound()
+    return str(value["workload_uid"]) + ":" + str(value["workload_gid"])
+
+
+def _bound():
+    result = getattr(_current, "value", None)
+    if result is None:
+        raise RuntimeError("backend creation has no protected plan")
+    return result
+
+
+def host_config(role, original):
+    from docker.types import LogConfig
+    value = platform()["infrastructure"] if role == "infrastructure" else _bound()[0]["roles"][role]
+    result = dict(original)
+    if role == "auxiliary":
+        data, _, sandbox_id = _bound()
+        mounts = [item for item in json.loads(data["request_json"]).get("volumes", []) if item.get("mountPath") == "/opt/opensandbox"]
+        if len(mounts) != 1 or set(mounts[0].get("host") or {}) != {"path"} or mounts[0].get("readOnly"):
+            raise RuntimeError("backend runtime requires its bounded protected mount")
+        original_runtime = f"opensandbox-runtime-{sandbox_id}:/opt/opensandbox:rw"
+        binds = list(result.get("binds") or [])
+        if binds.count(original_runtime) != 1:
+            raise RuntimeError("backend runtime mount anchor mismatch")
+        result["binds"] = [mounts[0]["host"]["path"] + ":/opt/opensandbox:rw" if item == original_runtime else item for item in binds]
+    if result.get("privileged") or result.get("devices") or result.get("device_requests"):
+        raise RuntimeError("backend forbids privileged workloads or devices")
+    if any("unconfined" in str(item) for item in result.get("security_opt", [])):
+        raise RuntimeError("backend forbids unconfined security")
+    if set(result.get("cap_add", [])) - ({"NET_ADMIN"} if role == "auxiliary" else set()):
+        raise RuntimeError("backend forbids additional workload capabilities")
+    drops = set(result.get("cap_drop", [])) | {"AUDIT_WRITE", "MKNOD", "NET_RAW", "SYS_ADMIN", "SYS_MODULE", "SYS_PTRACE", "SYS_TIME", "SYS_TTY_CONFIG"}
+    if role != "auxiliary":
+        drops.add("NET_ADMIN")
+    opts = list(result.get("security_opt", []))
+    if "no-new-privileges=true" not in opts:
+        opts.append("no-new-privileges=true")
+    result.update(cgroup_parent=value["parent"], mem_limit=value["memory_bytes"], memswap_limit=value["memory_bytes"],
+                  nano_cpus=value["nano_cpus"], pids_limit=value["pids"], security_opt=opts, cap_drop=sorted(drops),
+                  log_config=LogConfig(type="local", config={"max-size": "1m", "max-file": "2"}))
+    return result
+
+
+def verify(container, role, running=False):
+    container.reload()
+    config = container.attrs.get("Config", {})
+    actual_labels = config.get("Labels") or {}
+    if role == "infrastructure":
+        value = platform()["infrastructure"]
+    else:
+        data, digest = plan(actual_labels.get("crabot.domain_id"))
+        expected_labels = {"crabot.plan_sha256": digest, "crabot.instance_id": data["owner"]["instance_id"],
+                           "crabot.runtime_id": data["owner"]["runtime_id"], "crabot.commitment_id": data["commitment_id"]}
+        if any(actual_labels.get(key) != expected for key, expected in expected_labels.items()):
+            raise RuntimeError("backend container does not match its protected owner plan")
+        value = data["roles"][role]
+        if role == "work" and config.get("User") != str(data["workload_uid"]) + ":" + str(data["workload_gid"]):
+            raise RuntimeError("backend workload identity inspection mismatch")
+    actual = container.attrs.get("HostConfig", {})
+    expected = {"CgroupParent": value["parent"], "Memory": value["memory_bytes"], "MemorySwap": value["memory_bytes"],
+                "NanoCpus": value["nano_cpus"], "PidsLimit": value["pids"]}
+    if any(actual.get(key) != wanted for key, wanted in expected.items()) or actual.get("Privileged"):
+        raise RuntimeError("backend resource inspection mismatch; no migration attempted")
+    if "no-new-privileges=true" not in actual.get("SecurityOpt", []) or any("unconfined" in str(item) for item in actual.get("SecurityOpt", [])):
+        raise RuntimeError("backend security inspection mismatch")
+    if set(actual.get("CapAdd") or []) - ({"NET_ADMIN"} if role == "auxiliary" else set()):
+        raise RuntimeError("backend capability inspection mismatch")
+    if "SYS_ADMIN" not in (actual.get("CapDrop") or []):
+        raise RuntimeError("backend capability drop was not retained")
+    log_config = actual.get("LogConfig") or {}
+    if log_config.get("Type") != "local" or log_config.get("Config") != {"max-size": "1m", "max-file": "2"}:
+        raise RuntimeError("backend log limit inspection mismatch")
+    pid = container.attrs.get("State", {}).get("Pid", 0)
+    if running and not pid:
+        raise RuntimeError("backend container exited before verification")
+    if pid:
+        if role == "work":
+            status = dict(line.split(":", 1) for line in Path(f"/proc/{pid}/status").read_text().splitlines() if ":" in line)
+            if any(int(item) != data["workload_uid"] for item in status.get("Uid", "").split()) or len(status.get("Uid", "").split()) != 4:
+                raise RuntimeError("backend workload UID changed")
+        entries = Path(f"/proc/{pid}/cgroup").read_text().splitlines()
+        paths = [line[3:] for line in entries if line.startswith("0::")]
+        if len(paths) != 1 or not paths[0].startswith(value["cgroup_path"].rstrip("/") + "/"):
+            raise RuntimeError("backend process escaped its protected resource parent")
+
+
+def verify_restore(service):
+    platform()
+    for container in service.docker_client.containers.list(all=True, ignore_removed=True):
+        metadata = (container.attrs.get("Config") or {}).get("Labels") or {}
+        if metadata.get("opensandbox.io/egress-sidecar-for"):
+            verify(container, "auxiliary")
+        elif metadata.get("opensandbox.io/id"):
+            verify(container, "work")
+        elif container.name.startswith("sandbox-execd-"):
+            verify(container, "infrastructure")
+        else:
+            raise RuntimeError("dedicated backend contains an unrecognized object")
