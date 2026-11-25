@@ -5,10 +5,12 @@
 - 补上既有设计漏接线：worker task 进入 `closed` 时调用 `removeTerminalShellsByTask`，清该 task 名下终态 shell；7d GC 仍作兜底。
 - 定向验证：`workerBecameClosed` + `cleanupTerminalBackgroundForTask` 相关测试通过。未部署到本机 release 实例（实例此前已手工压库恢复）。
 
-### Harness 安全执行与资源治理：第一关已测，后端未定
+### Harness 安全执行与资源治理：基础模块已实现，完整接线未完成（2026-11-25）
 
-- [架构草案](crabot-docs/superpowers/specs/2026-11-21-harness-sandbox-and-resource-governance-design.md)覆盖宿主变更门禁、知情例外、实例总预算/弹性、普通人/专家可用性和持久文件交接；正式协议和产品执行策略尚未修改。
-- 2026-11-22 按用户所选独立本机 Linux VM 完成[第一关基础验证](crabot-docs/superpowers/research/2026-11-22-sandbox-qualification-phase1-results.md)：N 的基本资源/文件/合成桌面部分通过，但 work 整组 OOM 未通过；P 首次带 disk 配额创建被 Docker 拒绝后停止，资源/网络压力未测。42 项研究脚本测试通过，登记预算全部清零、VM 已 Stopped；真实 Crabot、动态弹性、Windows/Mac 和最终后端未定，未改现有业务 Docker 或连接事发机器。
+- 已确认[产品设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-24-harness-sandbox-product-design.md)与资源感知并行方向；Linux采用单可信OpenSandbox server＋专用engine＋cgroup v2，Mac采用受管Linux VM；Windows原生组合仍未通过，不自研隔离运行时。正式[执行保护契约](https://github.com/smilefufu/crabot-docs/blob/main/protocols/protocol-execution-safety.md)已建立，system mode无保护不开展业务，user mode默认开且仅本人可明确关闭。
+- 独立分支实现资源总账、有界公平准入、私有持久账本与受管MCP字节Transport：跨Worker/服务/运行代聚合、unknown持续计账、落盘失败阻断、迟到写入和跨代归还防护；65项定向测试及新模块定向类型检查通过。
+- [本轮Linux实测](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)：真实SDK1.29.0→固定OpenSandbox1.2.1 pipe→合成MCP并行/取消/兄弟存活与新Transport编译产物通过；持久账本11项Linux真实文件检查通过。两轮测试均清理并正常停止独立VM，未改业务Docker或真实配置。
+- 新模块尚未接入Core/MM、域工厂、McpConnector及其它执行入口，未改变现有运行行为；持久账本仍需唯一平台运行权和历史执行对账。下一步按已确认[计划](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/plans/2026-11-24-harness-sandbox-integration-plan.md)完成可信设施接口/启动门禁/后端接线，再做完整负载、弹性与逐平台验收；200登记/唤醒模型不是200在线容量证明。未提PR、部署或发包。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）
 

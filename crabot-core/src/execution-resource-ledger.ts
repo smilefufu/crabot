@@ -1,0 +1,166 @@
+import { randomUUID } from 'node:crypto'
+import type {
+  ExecutionResourceCommitment,
+  ExecutionResourceLedgerSnapshot,
+  ExecutionResourceOwner,
+  ExecutionResourceVector,
+} from './execution-resource-types.js'
+
+type CommitmentRef = Pick<ExecutionResourceCommitment, 'commitment_id' | 'owner' | 'execution_id'>
+type ReservationResult = { status: 'reserved'; commitment: ExecutionResourceCommitment }
+  | { status: 'capacity_wait'; scope: 'instance' | 'platform' }
+
+function assertIdentity(value: string): void {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 256
+    || value.trim() !== value || /[\u0000-\u001f\u007f]/u.test(value)) throw new Error('Invalid execution resource identity')
+}
+
+function copyResources(value: ExecutionResourceVector, positive = false): ExecutionResourceVector {
+  if (!value || ![value.memory_bytes, value.pids].every(number =>
+    Number.isSafeInteger(number) && number >= (positive ? 1 : 0))) throw new Error('Invalid execution resource quantity')
+  return { memory_bytes: value.memory_bytes, pids: value.pids }
+}
+
+function copyOwner(value: ExecutionResourceOwner): ExecutionResourceOwner {
+  if (!value) throw new Error('Missing execution resource owner')
+  assertIdentity(value.instance_id); assertIdentity(value.runtime_id)
+  return { instance_id: value.instance_id, runtime_id: value.runtime_id }
+}
+
+function copyCommitment(value: ExecutionResourceCommitment): ExecutionResourceCommitment {
+  if (!value) throw new Error('Missing execution resource commitment')
+  assertIdentity(value.commitment_id); assertIdentity(value.execution_id)
+  if (!['reserved', 'committed', 'unknown'].includes(value.state)) throw new Error('Invalid commitment state')
+  return { commitment_id: value.commitment_id, owner: copyOwner(value.owner), execution_id: value.execution_id,
+    resources: copyResources(value.resources, true), state: value.state }
+}
+
+function fits(requested: ExecutionResourceVector, available: ExecutionResourceVector): boolean {
+  return requested.memory_bytes <= available.memory_bytes && requested.pids <= available.pids
+}
+
+function available(limit: ExecutionResourceVector, used: ExecutionResourceVector): ExecutionResourceVector {
+  return { memory_bytes: limit.memory_bytes - used.memory_bytes, pids: limit.pids - used.pids }
+}
+
+function sameExecution(item: CommitmentRef, owner: ExecutionResourceOwner, execution_id: string): boolean {
+  return item.owner.instance_id === owner.instance_id && item.owner.runtime_id === owner.runtime_id
+    && item.execution_id === execution_id
+}
+
+/**
+ * Trusted control-plane accounting only. This class neither verifies OS limits
+ * nor persists records, schedules a queue, authenticates callers or runs work.
+ * The execution owner must durably commit before dispatch and supply actual
+ * backend evidence before releasing anything that may have started.
+ */
+export class ExecutionResourceLedger {
+  private capacity: ExecutionResourceVector
+  private readonly instanceLimits = new Map<string, ExecutionResourceVector>()
+  private readonly commitments = new Map<string, ExecutionResourceCommitment>()
+
+  constructor(capacity: ExecutionResourceVector, instanceLimits: ReadonlyMap<string, ExecutionResourceVector>, snapshot?: ExecutionResourceLedgerSnapshot) {
+    this.capacity = copyResources(capacity)
+    for (const [instance, limit] of instanceLimits) this.setInstanceLimit(instance, limit)
+    if (snapshot !== undefined) {
+      if (!snapshot || snapshot.version !== 1 || !Array.isArray(snapshot.commitments)) throw new Error('Invalid resource ledger snapshot')
+      for (const value of snapshot.commitments) {
+        const item = copyCommitment(value)
+        this.assertNew(item.owner, item.execution_id)
+        if (this.commitments.has(item.commitment_id)) throw new Error('Duplicate commitment identity')
+        if (this.capacityScope(item.owner.instance_id, item.resources)) throw new Error('Snapshot exceeds resource capacity')
+        item.state = 'unknown'
+        this.commitments.set(item.commitment_id, item)
+      }
+    }
+  }
+
+  reserve(owner: ExecutionResourceOwner, execution_id: string, resources: ExecutionResourceVector): ReservationResult {
+    const actualOwner = copyOwner(owner), amount = copyResources(resources, true)
+    this.assertNew(actualOwner, execution_id)
+    const limit = this.instanceLimits.get(actualOwner.instance_id)!
+    if (!fits(amount, limit)) throw new Error('Request exceeds instance resource limit')
+    const scope = this.capacityScope(actualOwner.instance_id, amount)
+    if (scope) return { status: 'capacity_wait', scope }
+    const item: ExecutionResourceCommitment = {
+      commitment_id: randomUUID(), owner: actualOwner, execution_id, resources: amount, state: 'reserved',
+    }
+    if (this.commitments.has(item.commitment_id)) throw new Error('Duplicate commitment identity')
+    this.commitments.set(item.commitment_id, item)
+    return { status: 'reserved', commitment: copyCommitment(item) }
+  }
+
+  commit(reference: CommitmentRef): ExecutionResourceCommitment {
+    const item = this.requireCommitment(reference)
+    if (item.state !== 'reserved') throw new Error('Execution was already committed or is unknown')
+    item.state = 'committed'
+    return copyCommitment(item)
+  }
+
+  markUnknown(reference: CommitmentRef): ExecutionResourceCommitment {
+    const item = this.requireCommitment(reference)
+    if (item.state === 'reserved') throw new Error('Execution was not committed before dispatch')
+    item.state = 'unknown'
+    return copyCommitment(item)
+  }
+
+  /** 'stopped' is an assertion by the trusted backend observer, never a tool cancellation result. */
+  release(reference: CommitmentRef, evidence: 'not_dispatched' | 'stopped'): boolean {
+    if (evidence !== 'not_dispatched' && evidence !== 'stopped') throw new Error('Missing release evidence')
+    if (!this.commitments.has(reference.commitment_id)) return false
+    const item = this.requireCommitment(reference)
+    if (evidence === 'not_dispatched' && item.state !== 'reserved') throw new Error('Execution may still consume resources')
+    this.commitments.delete(item.commitment_id)
+    return true
+  }
+
+  setCapacity(capacity: ExecutionResourceVector): void {
+    const next = copyResources(capacity)
+    if (!fits(this.used(), next)) throw new Error('Cannot reduce capacity below live commitments')
+    this.capacity = next
+  }
+
+  setInstanceLimit(instance_id: string, limit: ExecutionResourceVector): void {
+    assertIdentity(instance_id)
+    const next = copyResources(limit)
+    if (!fits(this.used(instance_id), next)) throw new Error('Cannot reduce instance limit below live commitments')
+    this.instanceLimits.set(instance_id, next)
+  }
+
+  used(instance_id?: string): ExecutionResourceVector {
+    const total = { memory_bytes: 0, pids: 0 }
+    for (const item of this.commitments.values()) {
+      if (instance_id !== undefined && item.owner.instance_id !== instance_id) continue
+      total.memory_bytes += item.resources.memory_bytes
+      total.pids += item.resources.pids
+    }
+    return total
+  }
+
+  snapshot(): ExecutionResourceLedgerSnapshot {
+    return { version: 1, commitments: Array.from(this.commitments.values(), copyCommitment) }
+  }
+
+  private assertNew(owner: ExecutionResourceOwner, execution_id: string): void {
+    assertIdentity(execution_id)
+    if (!this.instanceLimits.has(owner.instance_id)) throw new Error('Unregistered resource owner')
+    for (const item of this.commitments.values()) {
+      if (sameExecution(item, owner, execution_id)) throw new Error('Execution already has a commitment')
+    }
+  }
+
+  private capacityScope(instance: string, amount: ExecutionResourceVector): 'instance' | 'platform' | undefined {
+    const limit = this.instanceLimits.get(instance)
+    if (!limit) throw new Error('Unregistered resource owner')
+    if (!fits(amount, available(limit, this.used(instance)))) return 'instance'
+    if (!fits(amount, available(this.capacity, this.used()))) return 'platform'
+  }
+
+  private requireCommitment(reference: CommitmentRef): ExecutionResourceCommitment {
+    const actualOwner = copyOwner(reference.owner)
+    assertIdentity(reference.commitment_id); assertIdentity(reference.execution_id)
+    const item = this.commitments.get(reference.commitment_id)
+    if (!item || !sameExecution(item, actualOwner, reference.execution_id)) throw new Error('Execution resource identity mismatch')
+    return item
+  }
+}
