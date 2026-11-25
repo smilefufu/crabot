@@ -1,0 +1,162 @@
+import { createHash } from 'node:crypto'
+import { describe, expect, it, vi } from 'vitest'
+import { ExecutionControlAuthority } from './execution-control-authority.js'
+import { ExecutionControlDispatch, type ExecutionControlContext, type ExecutionControlOperations } from './execution-control-dispatch.js'
+import { controlBase64, ExecutionControlError, parseExecutionControlRequest } from './execution-control-protocol.js'
+import type { ExecutionDomainRecord } from './execution-domain-types.js'
+import type { ExecutionControlRequest } from './execution-control-types.js'
+
+const generation='aeeb87be-cab1-45c1-a0d0-55da19ba751e'
+const base={version:1 as const,id:1,generation}
+const peer={pid:123,parent:12,started:'start-1',owner:'62001',executable:'/opt/crabot/node'}
+const account={uid:62001,data_dir:'/home/a/.crabot/data-100',enabled:true}
+function authorityFixture() {
+  const native={inspectProcess:vi.fn(()=>({...peer})),inspectProcessArguments:vi.fn(()=>[peer.executable,'/opt/crabot/core.js'])}
+  let accounts=[{...account}]
+  const authority=new ExecutionControlAuthority(native,()=>accounts,peer.executable,'/opt/crabot/core.js','boot-1')
+  return {authority,native,setAccounts:(next:typeof accounts)=>{accounts=next}}
+}
+function dispatchFixture() {
+  const actor=authorityFixture().authority.authorize(peer)
+  let current=true
+  const context:ExecutionControlContext={...actor,connection_id:'connection-a',isCurrent:()=>current}
+  let record:ExecutionDomainRecord={domain_id:'domain-a',execution_id:'work',owner:actor.owner,commitment_id:'commit-a',sandbox_id:'private-sandbox',state:'ready',stop_requested:false}
+  const operations:ExecutionControlOperations={
+    status:vi.fn(async()=>({state:'not_ready' as const,reason_codes:['BACKEND_UNAVAILABLE' as const]})),
+    assertWorkAllowed:vi.fn(async()=>{}),create:vi.fn(async()=>record),findDomain:vi.fn(async()=>record),findExecution:vi.fn(async()=>record),
+    stop:vi.fn(async()=>({...record,state:'stopped' as const,stop_requested:true})),write:vi.fn(async()=>{}),
+    read:vi.fn(async()=>({chunks:[{offset:0,stream:'stdout' as const,data_base64:Buffer.from('你好').toString('base64')}],next_offset:6,eof:false})),
+    unknown:vi.fn(),disconnected:vi.fn(),
+  }
+  const dispatch=new ExecutionControlDispatch(operations)
+  const create:ExecutionControlRequest={...base,method:'create_domain',execution_id:'work',profile_id:'mcp',workspace_id:'default'}
+  const write:ExecutionControlRequest={...base,method:'write_input',domain_id:record.domain_id,input_sequence:1,data_base64:'eA=='}
+  return {context,operations,dispatch,create,write,record,setRecord:(next:ExecutionDomainRecord)=>{record=next},expire:()=>{current=false}}
+}
+
+describe('restricted execution protocol',()=>{
+  it('accepts only the documented methods and references',()=>{
+    for(const input of [
+      {method:'get_status'},{method:'create_domain',execution_id:'e',profile_id:'browser',workspace_id:'default'},
+      {method:'get_domain',domain_id:'d'},{method:'stop_domain',domain_id:'d'}, {method:'inspect_execution',execution_id:'e'},
+      {method:'write_input',domain_id:'d',input_sequence:1,data_base64:'eA=='},{method:'read_output',domain_id:'d',offset:0,max_bytes:32768},
+    ])expect(parseExecutionControlRequest({...base,...input})).toEqual({...base,...input})
+  })
+  it.each([
+    {method:'get_status',owner:'62002'}, {method:'get_status',command:'sudo'}, {method:'get_status',id:0},
+    {method:'get_status',generation:'old'}, {method:'create_domain',execution_id:'e',profile_id:'/root',workspace_id:'default'},
+    {method:'create_domain',execution_id:'e',profile_id:'ok',workspace_id:'/home/b'},
+    {method:'write_input',domain_id:'d',input_sequence:1,data_base64:'eA'},
+    {method:'write_input',domain_id:'d',input_sequence:1,data_base64:'eB=='},
+    {method:'read_output',domain_id:'d',offset:Number.MAX_SAFE_INTEGER+1,max_bytes:1},
+    {method:'read_output',domain_id:'d',offset:0,max_bytes:32769},
+  ])('rejects forged or unbounded fields without echoing data %#',input=>{
+    expect(()=>parseExecutionControlRequest({...base,...input})).toThrow('INVALID_REQUEST')
+  })
+  it('limits decoded input before dispatch and preserves binary bytes',()=>{
+    const bytes=Buffer.alloc(32768,255)
+    expect(controlBase64(bytes.toString('base64'))).toEqual(bytes)
+    expect(()=>controlBase64(Buffer.alloc(32769).toString('base64'))).toThrow('INVALID_REQUEST')
+  })
+})
+
+describe('kernel process and registered instance authority',()=>{
+  it('derives owner from native identity and root inventory, not business generation',()=>{
+    const {authority}=authorityFixture(),actor=authority.authorize(peer)
+    expect(actor.owner.instance_id).toBe(createHash('sha256').update('62001\0'+account.data_dir).digest('hex'))
+    expect(actor.owner.runtime_id).toBe(createHash('sha256').update('boot-1\0'+'62001\0'+'123\0start-1').digest('hex'))
+    expect(Object.isFrozen(actor.owner)).toBe(true)
+  })
+  it('rejects another entrypoint, Node flags, root, PID replacement and native failure',()=>{
+    for(const args of [[peer.executable,'/tmp/fake.js'],[peer.executable,'--require','/tmp/preload','/opt/crabot/core.js']]) {
+      const {authority,native}=authorityFixture(); native.inspectProcessArguments.mockReturnValue(args)
+      expect(()=>authority.authorize(peer)).toThrow('UNAUTHORIZED')
+    }
+    const {authority,native}=authorityFixture()
+    expect(()=>authority.authorize({...peer,owner:'0'})).toThrow('UNAUTHORIZED')
+    native.inspectProcess.mockReturnValue({...peer,started:'replacement'})
+    expect(()=>authority.authorize(peer)).toThrow('UNAUTHORIZED')
+    native.inspectProcess.mockImplementation(()=>{throw new Error('raw secret')})
+    expect(()=>authority.authorize(peer)).toThrow('UNAUTHORIZED')
+  })
+  it('checks identity again after argv inspection',()=>{
+    const {authority,native}=authorityFixture()
+    native.inspectProcess.mockReturnValueOnce(peer).mockReturnValueOnce({...peer,started:'other'})
+    expect(()=>authority.authorize(peer)).toThrow('UNAUTHORIZED')
+  })
+  it('rejects disabled/duplicate bindings and invalidates a changed binding',()=>{
+    const {authority,setAccounts}=authorityFixture(),actor=authority.authorize(peer)
+    setAccounts([{...account,data_dir:'/home/a/other'}])
+    expect(()=>authority.revalidate(actor)).toThrow('STALE_INSTANCE')
+    for(const accounts of [[],[{...account,enabled:false}],[account,account],[{...account,data_dir:'/home/a/../b'}]]) {
+      setAccounts(accounts);expect(()=>authority.authorize(peer)).toThrow('UNAUTHORIZED')
+    }
+  })
+})
+
+describe('owned domain dispatch',()=>{
+  it('never reports ready when infrastructure is unqualified and never leaks backend fields',async()=>{
+    const f=dispatchFixture()
+    expect(await f.dispatch.call(f.context,{...base,method:'get_status'})).toEqual({owner:f.context.owner,state:'not_ready',reason_codes:['BACKEND_UNAVAILABLE']})
+    const result=await f.dispatch.call(f.context,f.create)
+    expect(result).toEqual({domain_id:'domain-a',execution_id:'work',state:'ready',stop_requested:false,prior_runtime:false})
+    expect(JSON.stringify(result)).not.toContain('private-sandbox')
+  })
+  it('denies every cross-instance observation, stop and input before backend side effects',async()=>{
+    const f=dispatchFixture();f.setRecord({...f.record,owner:{...f.record.owner,instance_id:'other'}})
+    for(const request of [
+      {...base,method:'get_domain',domain_id:'domain-a'}, {...base,method:'stop_domain',domain_id:'domain-a'},
+      {...base,method:'read_output',domain_id:'domain-a',offset:0,max_bytes:16},f.write,
+    ])await expect(f.dispatch.call(f.context,request as ExecutionControlRequest)).rejects.toThrow('UNAUTHORIZED')
+    expect(f.operations.stop).not.toHaveBeenCalled();expect(f.operations.write).not.toHaveBeenCalled();expect(f.operations.read).not.toHaveBeenCalled()
+  })
+  it('allows observing/stopping own prior runtime but never revives its input',async()=>{
+    const f=dispatchFixture();f.setRecord({...f.record,owner:{...f.record.owner,runtime_id:'prior'}})
+    await expect(f.dispatch.call(f.context,{...base,method:'get_domain',domain_id:'domain-a'})).resolves.toMatchObject({prior_runtime:true})
+    await expect(f.dispatch.call(f.context,f.write)).rejects.toThrow('NOT_READY')
+    await expect(f.dispatch.call(f.context,{...base,method:'inspect_execution',execution_id:'work'})).rejects.toThrow('SERVICE_UNAVAILABLE')
+    await expect(f.dispatch.call(f.context,{...base,method:'stop_domain',domain_id:'domain-a'})).resolves.toMatchObject({state:'stopped',prior_runtime:true})
+  })
+  it('does not dispatch work if readiness gate fails or the actor changes during a wait',async()=>{
+    const f=dispatchFixture()
+    vi.mocked(f.operations.assertWorkAllowed).mockRejectedValueOnce(new ExecutionControlError('NOT_READY'))
+    await expect(f.dispatch.call(f.context,f.create)).rejects.toThrow('NOT_READY')
+    vi.mocked(f.operations.assertWorkAllowed).mockImplementationOnce(async()=>{f.expire()})
+    await expect(f.dispatch.call(f.context,f.create)).rejects.toThrow('STALE_INSTANCE')
+    expect(f.operations.create).not.toHaveBeenCalled()
+  })
+  it('binds writes to the original channel and never reuses a sequence after failure',async()=>{
+    const f=dispatchFixture();await f.dispatch.call(f.context,f.create)
+    await expect(f.dispatch.call({...f.context,connection_id:'other'},f.write)).rejects.toThrow('OUTCOME_UNKNOWN')
+    vi.mocked(f.operations.write).mockRejectedValueOnce(new Error('backend raw error'))
+    await expect(f.dispatch.call(f.context,f.write)).rejects.toThrow('backend raw error')
+    await expect(f.dispatch.call(f.context,f.write)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.operations.write).toHaveBeenCalledTimes(1)
+    f.dispatch.disconnected(f.context)
+    expect(f.operations.disconnected).toHaveBeenCalledWith(f.context,['domain-a'])
+    await expect(f.dispatch.call(f.context,{...f.write,input_sequence:2} as ExecutionControlRequest)).rejects.toThrow('OUTCOME_UNKNOWN')
+  })
+  it('does not reset input sequencing by returning an already connected domain from create',async()=>{
+    const f=dispatchFixture();await f.dispatch.call(f.context,f.create)
+    await f.dispatch.call(f.context,f.write)
+    await expect(f.dispatch.call(f.context,f.create)).rejects.toThrow('OUTCOME_UNKNOWN')
+    await expect(f.dispatch.call(f.context,f.write)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.operations.write).toHaveBeenCalledTimes(1)
+  })
+  it('does not interleave simultaneous writes into one input stream',async()=>{
+    const f=dispatchFixture();await f.dispatch.call(f.context,f.create)
+    let finish!:()=>void
+    vi.mocked(f.operations.write).mockImplementationOnce(()=>new Promise<void>(resolve=>{finish=resolve}))
+    const first=f.dispatch.call(f.context,f.write)
+    await vi.waitFor(()=>expect(f.operations.write).toHaveBeenCalledTimes(1))
+    await expect(f.dispatch.call(f.context,{...f.write,input_sequence:2} as ExecutionControlRequest)).rejects.toThrow('OUTCOME_UNKNOWN')
+    finish();await first
+  })
+  it('checks output offsets and byte budget and does not confuse EOF with stopped',async()=>{
+    const f=dispatchFixture(),read={...base,method:'read_output' as const,domain_id:'domain-a',offset:0,max_bytes:6}
+    await expect(f.dispatch.call(f.context,read)).resolves.toMatchObject({next_offset:6,eof:false})
+    await expect(f.dispatch.call(f.context,{...read,max_bytes:5})).rejects.toThrow('SERVICE_UNAVAILABLE')
+    vi.mocked(f.operations.read).mockResolvedValueOnce({chunks:[],next_offset:1,eof:true})
+    await expect(f.dispatch.call(f.context,read)).rejects.toThrow('SERVICE_UNAVAILABLE')
+  })
+})

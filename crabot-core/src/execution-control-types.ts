@@ -1,0 +1,75 @@
+/** Canonical fields: protocol-execution-control. */
+import type { WorkerProcessIdentity } from 'crabot-shared'
+import type { ExecutionResourceOwner } from './execution-resource-types.js'
+import type { ExecutionDomainRecord } from './execution-domain-types.js'
+
+export type ExecutionControlMethod = 'get_status' | 'create_domain' | 'get_domain' | 'inspect_execution' | 'stop_domain' | 'write_input' | 'read_output'
+export type ExecutionControlErrorCode = 'INVALID_REQUEST' | 'UNAUTHORIZED' | 'STALE_INSTANCE' | 'NOT_READY' | 'CAPACITY_WAIT' | 'OUTCOME_UNKNOWN' | 'SERVICE_UNAVAILABLE'
+export type ExecutionControlReasonCode = 'CONTROL_UNVERIFIED' | 'BACKEND_UNAVAILABLE' | 'PROFILE_UNQUALIFIED' | 'RESOURCE_UNVERIFIED' | 'CAPACITY_EXHAUSTED' | 'PRIOR_RUNTIME_UNSETTLED' | 'STORAGE_UNAVAILABLE' | 'OWNER_UNVERIFIED'
+
+export interface ExecutionControlRequestBase {
+  version: 1
+  id: number
+  generation: string
+}
+export interface ExecutionControlStatusRequest extends ExecutionControlRequestBase {
+  method: 'get_status'
+}
+export interface ExecutionControlCreateRequest extends ExecutionControlRequestBase {
+  method: 'create_domain'
+  execution_id: string
+  profile_id: string
+  workspace_id: string
+}
+export interface ExecutionControlDomainRequest extends ExecutionControlRequestBase {
+  method: 'get_domain' | 'stop_domain'
+  domain_id: string
+}
+export interface ExecutionControlInspectRequest extends ExecutionControlRequestBase {
+  method: 'inspect_execution'
+  execution_id: string
+}
+export interface ExecutionControlWriteRequest extends ExecutionControlRequestBase {
+  method: 'write_input'
+  domain_id: string
+  input_sequence: number
+  data_base64: string
+}
+export interface ExecutionControlReadRequest extends ExecutionControlRequestBase {
+  method: 'read_output'
+  domain_id: string
+  offset: number
+  max_bytes: number
+}
+export type ExecutionControlRequest = ExecutionControlStatusRequest | ExecutionControlCreateRequest | ExecutionControlDomainRequest | ExecutionControlInspectRequest | ExecutionControlWriteRequest | ExecutionControlReadRequest
+
+export interface ExecutionControlStatus {
+  owner: ExecutionResourceOwner
+  state: 'not_ready' | 'ready' | 'unknown'
+  reason_codes: ExecutionControlReasonCode[]
+}
+export interface ExecutionControlDomain {
+  domain_id: string
+  execution_id: string
+  state: ExecutionDomainRecord['state']
+  stop_requested: boolean
+  prior_runtime: boolean
+}
+export interface ExecutionControlOutputChunk {
+  offset: number
+  stream: 'stdout' | 'stderr'
+  data_base64: string
+}
+export interface ExecutionControlOutput {
+  chunks: ExecutionControlOutputChunk[]
+  next_offset: number
+  eof: boolean
+}
+export type ExecutionControlResult = ExecutionControlStatus | ExecutionControlDomain | ExecutionControlOutput | { accepted: true; input_sequence: number } | null
+export type ExecutionControlResponse = { version: 1; id: number; ok: true; result: ExecutionControlResult } | { version: 1; id: number; ok: false; error: { code: ExecutionControlErrorCode } }
+export interface ExecutionControlDescriptor {
+  version: 1
+  generation: string
+  socket_name: string
+  server: WorkerProcessIdentity
+}

@@ -426,6 +426,35 @@ static napi_value PeerCall(napi_env env, napi_callback_info info) {
 }
 #endif
 
+#ifdef __linux__
+// Cross-UID clients cannot read a root peer's /proc/PID/exe. Keep the existing
+// full identity API unchanged; this proof is socket credentials plus boot/start.
+static napi_value PeerCredentialsCall(napi_env env, napi_callback_info info) {
+  try {
+    const int fd = Argument(env, info, true);
+    struct ucred peer; socklen_t size = sizeof(peer);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) || size != sizeof(peer) || peer.pid <= 0)
+      throw std::runtime_error("Cannot identify local socket credentials");
+    const auto base = "/proc/" + std::to_string(peer.pid);
+    struct stat status;
+    if (stat(base.c_str(), &status) || status.st_uid != peer.uid) throw std::runtime_error("Local peer credentials changed");
+    const auto line = Read(base + "/stat");
+    const auto end = line.rfind(')');
+    if (end == std::string::npos) throw std::runtime_error("Invalid local peer generation");
+    std::istringstream fields(line.substr(end + 2));
+    std::vector<std::string> values; std::string value;
+    while (fields >> value) values.push_back(value);
+    const auto boot = Read("/proc/sys/kernel/random/boot_id");
+    if (values.size() < 20 || values[0] == "Z" || boot.empty()) throw std::runtime_error("Local peer generation unavailable");
+    napi_value result; napi_create_object(env, &result);
+    Property(env, result, "pid", Number(env, peer.pid));
+    Property(env, result, "owner", String(env, std::to_string(peer.uid)));
+    Property(env, result, "started", String(env, boot + ":" + values[19]));
+    return result;
+  } catch (const std::exception& error) { napi_throw_error(env, "CRABOT_PEER_CREDENTIALS", error.what()); return nullptr; }
+}
+#endif
+
 // Inspect the OS process entry, never arguments claimed by the IPC client.
 static std::vector<std::string> ProcessArguments(int pid) {
   std::vector<std::string> args;
@@ -699,6 +728,9 @@ static napi_value Initialize(napi_env env, napi_value exports) {
     {"listListeningTcpPorts", nullptr, ListeningPortsCall, nullptr, nullptr, nullptr, napi_default, nullptr},
 #ifndef _WIN32
     {"inspectPeer", nullptr, PeerCall, nullptr, nullptr, nullptr, napi_default, nullptr},
+#ifdef __linux__
+    {"inspectPeerCredentials", nullptr, PeerCredentialsCall, nullptr, nullptr, nullptr, napi_default, nullptr},
+#endif
 #endif
   };
   napi_define_properties(env, exports, sizeof(methods) / sizeof(methods[0]), methods);

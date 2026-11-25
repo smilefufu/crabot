@@ -68,6 +68,7 @@ module.exports = { ...native, sameProcess, terminateKnownProcess,
     return stat.isDirectory() && !stat.isSymbolicLink() && String(stat.uid) === native.inspectProcess(process.pid).owner
   }),
   ...(native.inspectPeer ? { inspectPeer: native.inspectPeer } : {}),
+  ...(native.inspectPeerCredentials ? { inspectPeerCredentials: native.inspectPeerCredentials } : {}),
   ...(native.createPipeServer ? {
     createPipeServer: native.createPipeServer, acceptPipe: native.acceptPipe,
     closePipeServer: native.closePipeServer, connectPipe: native.connectPipe,
