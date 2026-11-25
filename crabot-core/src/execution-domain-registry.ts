@@ -1,0 +1,166 @@
+import { randomUUID } from 'node:crypto'
+import { ExecutionResourceLedger } from './execution-resource-ledger.js'
+import type { ExecutionResourceCommitment, ExecutionResourceOwner } from './execution-resource-types.js'
+import type { ExecutionDomainEvidence, ExecutionDomainRecord, ExecutionDomainSnapshot } from './execution-domain-types.js'
+
+type DomainRef = Pick<ExecutionDomainRecord, 'domain_id' | 'owner' | 'execution_id' | 'commitment_id'>
+
+function identity(value: string): void {
+  if (typeof value !== 'string' || !value.length || value.length > 256 || value.trim() !== value || /[\u0000-\u001f\u007f]/u.test(value)) {
+    throw new Error('Invalid execution domain identity')
+  }
+}
+
+function sameOwner(left: ExecutionResourceOwner, right: ExecutionResourceOwner): boolean {
+  return !!left && !!right && left.instance_id === right.instance_id && left.runtime_id === right.runtime_id
+}
+
+function copy(record: ExecutionDomainRecord): ExecutionDomainRecord {
+  if (!record || !record.owner) throw new Error('Missing execution domain identity')
+  for (const value of [record.domain_id, record.owner.instance_id, record.owner.runtime_id, record.execution_id, record.commitment_id]) identity(value)
+  if (record.sandbox_id !== null) identity(record.sandbox_id)
+  if (!['preparing','ready','stopping','unknown','stopped'].includes(record.state) || typeof record.stop_requested !== 'boolean') {
+    throw new Error('Invalid execution domain state')
+  }
+  return { domain_id: record.domain_id, owner: { instance_id: record.owner.instance_id, runtime_id: record.owner.runtime_id }, execution_id: record.execution_id,
+    commitment_id: record.commitment_id, sandbox_id: record.sandbox_id, state: record.state, stop_requested: record.stop_requested }
+}
+
+/** Ownership metadata only. Evidence must come from the trusted real backend, never an Agent request. */
+export class ExecutionDomainRegistry {
+  private readonly records = new Map<string, ExecutionDomainRecord>()
+  private blocked = false
+
+  constructor(private readonly ledger: ExecutionResourceLedger, private readonly persist: (snapshot: ExecutionDomainSnapshot) => true,
+    snapshot: ExecutionDomainSnapshot = { version: 1, domains: [] }) {
+    if (!snapshot || snapshot.version !== 1 || !Array.isArray(snapshot.domains)) throw new Error('Invalid execution domain snapshot')
+    for (const value of snapshot.domains) {
+      const record = copy(value)
+      this.assertUnique(record)
+      if (record.state !== 'stopped') {
+        this.requireCommitment(record)
+        record.state = 'unknown'
+      }
+      this.records.set(record.domain_id, record)
+    }
+  }
+
+  register(commitment: ExecutionResourceCommitment): ExecutionDomainRecord {
+    this.assertWritable()
+    const record: ExecutionDomainRecord = { domain_id: randomUUID(), owner: { ...commitment.owner },
+      execution_id: commitment.execution_id, commitment_id: commitment.commitment_id,
+      sandbox_id: null, state: 'preparing', stop_requested: false }
+    const actual = this.requireCommitment(record)
+    if (actual.state !== 'reserved') throw new Error('Domain must be registered before creation is committed')
+    record.owner = { ...actual.owner }
+    this.assertUnique(record)
+    this.records.set(record.domain_id, record)
+    this.save()
+    return copy(record)
+  }
+
+  attachSandbox(reference: DomainRef, sandbox_id: string): ExecutionDomainRecord {
+    this.assertWritable(); identity(sandbox_id)
+    const record = this.requireRecord(reference)
+    if (this.requireCommitment(record).state === 'reserved') throw new Error('Sandbox creation was not committed')
+    if (record.state === 'stopped') throw new Error('Cannot attach a sandbox to a stopped domain')
+    if (record.sandbox_id !== null && record.sandbox_id !== sandbox_id) throw new Error('Cannot replace a domain sandbox identity')
+    if (Array.from(this.records.values()).some(item => item.domain_id !== record.domain_id && item.sandbox_id === sandbox_id)) {
+      throw new Error('Sandbox identity already belongs to another domain')
+    }
+    record.sandbox_id = sandbox_id
+    this.save()
+    return copy(record)
+  }
+
+  acceptReady(evidence: ExecutionDomainEvidence): ExecutionDomainRecord {
+    this.assertWritable()
+    const record = this.requireEvidence(evidence)
+    const actual = this.requireCommitment(record)
+    if (record.state !== 'preparing' || record.stop_requested || record.sandbox_id === null
+      || actual.state !== 'committed' || evidence.state !== 'running' || evidence.creation_settled !== true || evidence.ownership_verified !== true
+      || evidence.isolation_verified !== true || evidence.resource_limits_verified !== true) throw new Error('Execution domain protection is not verified')
+    record.state = 'ready'
+    this.save()
+    return copy(record)
+  }
+
+  requestStop(reference: DomainRef): ExecutionDomainRecord {
+    const record = this.requireRecord(reference)
+    if (record.state === 'stopped') return copy(record)
+    record.stop_requested = true; record.state = 'stopping'
+    this.save()
+    return copy(record)
+  }
+
+  markUnknown(reference: DomainRef): ExecutionDomainRecord {
+    const record = this.requireRecord(reference)
+    if (record.state !== 'stopped') { record.state = 'unknown'; this.save() }
+    return copy(record)
+  }
+
+  confirmStopped(evidence: ExecutionDomainEvidence): ExecutionDomainRecord {
+    const record = this.requireEvidence(evidence)
+    if (evidence.state !== 'stopped' || evidence.creation_settled !== true || evidence.ownership_verified !== true) {
+      throw new Error('Execution domain exit is not confirmed')
+    }
+    record.state = 'stopped'
+    this.save()
+    try { this.ledger.release(record, 'stopped') }
+    catch { this.blocked = true; throw new Error('Execution domain resource return failed; new execution admission is blocked') }
+    return copy(record)
+  }
+
+  snapshot(): ExecutionDomainSnapshot {
+    return { version: 1, domains: Array.from(this.records.values(), copy) }
+  }
+
+  private requireCommitment(record: ExecutionDomainRecord): ExecutionResourceCommitment {
+    const actual = this.ledger.snapshot().commitments.find(item => item.commitment_id === record.commitment_id)
+    if (!actual || !sameOwner(actual.owner, record.owner) || actual.execution_id !== record.execution_id) {
+      throw new Error('Execution domain resource identity mismatch')
+    }
+    return actual
+  }
+
+  private requireRecord(reference: DomainRef): ExecutionDomainRecord {
+    const record = this.records.get(reference.domain_id)
+    if (!record || !sameOwner(record.owner, reference.owner) || record.execution_id !== reference.execution_id
+      || record.commitment_id !== reference.commitment_id) throw new Error('Execution domain ownership mismatch')
+    return record
+  }
+
+  private requireEvidence(evidence: ExecutionDomainEvidence): ExecutionDomainRecord {
+    const record = this.requireRecord(evidence)
+    if (record.sandbox_id !== evidence.sandbox_id) throw new Error('Execution domain observation belongs to another sandbox')
+    if (!['running','stopped','unknown'].includes(evidence.state)
+      || ![evidence.creation_settled,evidence.ownership_verified,evidence.isolation_verified,evidence.resource_limits_verified].every(value => typeof value === 'boolean')) {
+      throw new Error('Invalid execution domain evidence')
+    }
+    return record
+  }
+
+  private assertUnique(record: ExecutionDomainRecord): void {
+    if (this.records.has(record.domain_id) || Array.from(this.records.values()).some(item => item.commitment_id === record.commitment_id
+      || sameOwner(item.owner, record.owner) && item.execution_id === record.execution_id
+      || record.sandbox_id !== null && record.sandbox_id === item.sandbox_id)) throw new Error('Duplicate execution domain identity')
+  }
+
+  private assertWritable(): void {
+    if (this.blocked) throw new Error('Execution domain journal unavailable; new execution admission is blocked')
+  }
+
+  private save(): void {
+    this.assertWritable()
+    try {
+      const receipt: unknown = this.persist(this.snapshot())
+      if (receipt !== true) {
+        // A Promise is not a durable receipt. Do not let an invalid async writer
+        // create an unhandled rejection, and freeze this registry permanently.
+        if (receipt && typeof (receipt as PromiseLike<unknown>).then === 'function') void Promise.resolve(receipt).catch(() => {})
+        throw new Error('Execution domain writer did not return a synchronous durable receipt')
+      }
+    }
+    catch { this.blocked = true; throw new Error('Execution domain journal update failed; new execution admission is blocked') }
+  }
+}

@@ -1,0 +1,30 @@
+/** Canonical fields: protocol-execution-safety §11. */
+import type { ExecutionResourceOwner } from './execution-resource-types.js'
+
+export interface ExecutionDomainRecord {
+  domain_id: string
+  owner: ExecutionResourceOwner
+  execution_id: string
+  commitment_id: string
+  sandbox_id: string | null
+  state: 'preparing' | 'ready' | 'stopping' | 'unknown' | 'stopped'
+  stop_requested: boolean
+}
+
+export interface ExecutionDomainSnapshot {
+  version: 1
+  domains: ExecutionDomainRecord[]
+}
+
+export interface ExecutionDomainEvidence {
+  domain_id: string
+  owner: ExecutionResourceOwner
+  execution_id: string
+  commitment_id: string
+  sandbox_id: string | null
+  state: 'running' | 'stopped' | 'unknown'
+  creation_settled: boolean
+  ownership_verified: boolean
+  isolation_verified: boolean
+  resource_limits_verified: boolean
+}
