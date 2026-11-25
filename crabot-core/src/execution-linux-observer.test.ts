@@ -10,9 +10,11 @@ afterEach(()=>{vi.restoreAllMocks()})
 function fixture() {
   vi.spyOn(process,'platform','get').mockReturnValue('linux');vi.spyOn(process,'getuid').mockReturnValue(0)
   const record:ExecutionDomainRecord={domain_id:'70000000-0000-4000-8000-000000000001',owner:{instance_id:'a',runtime_id:'one'},execution_id:'work',commitment_id:'commit',sandbox_id:'80000000-0000-4000-8000-000000000001',state:'preparing',stop_requested:false}
-  const role=(name:string)=>({parent:'crabot-'+name+'.slice',cgroup_path:'/crabot.slice/crabot-'+name+'.slice',memory_bytes:1048576,nano_cpus:250000000,pids:32})
+  const domainUnit='crabot-a-'+record.domain_id.replace(/-/g,'')+'.slice'
+  const domainPath='/crabot.slice/crabot-a.slice/'+domainUnit
+  const role=(name:string)=>({parent:domainUnit.slice(0,-6)+'-'+name+'.slice',cgroup_path:domainPath+'/'+domainUnit.slice(0,-6)+'-'+name+'.slice',memory_bytes:1048576,nano_cpus:250000000,pids:32})
   const plan:OpenSandboxExecutionPlan={version:1,domain_id:record.domain_id,owner:record.owner,execution_id:record.execution_id,commitment_id:record.commitment_id,
-    workload_uid:62001,workload_gid:62001,request_json:JSON.stringify({image:{uri:'sha256:'+'c'.repeat(64)},resourceLimits:{disk:'1048576'}}),roles:{work:role('work'),auxiliary:role('aux')}}
+    workload_uid:62001,workload_gid:62001,request_json:JSON.stringify({image:{uri:'sha256:'+'c'.repeat(64)},resourceLimits:{disk:'1048576'}}),roles:{work:role('work'),auxiliary:role('auxiliary')}}
   const files=new Map<string,string>(),descriptors=new Map<number,{data:Buffer;offset:number}>();let next=10
   vi.spyOn(fs,'openSync').mockImplementation(file=>{const data=files.get(String(file));if(data===undefined)throw new Error('missing kernel fact');const fd=next++;descriptors.set(fd,{data:Buffer.from(data),offset:0});return fd})
   vi.spyOn(fs,'fstatSync').mockImplementation(()=>({isFile:()=>true}) as fs.Stats)
@@ -23,6 +25,7 @@ function fixture() {
     const match=/^\/proc\/(self|123|456)\/ns\/(mnt|pid|ipc|net)$/.exec(String(file));if(!match)throw new Error('bad namespace')
     return match[2]+':['+(match[1]==='self'?'host':match[2]==='net'?'domain':match[1])+']'
   })
+  for(const [name,value] of Object.entries({'memory.max':'2097152','memory.swap.max':'0','pids.max':'64','cpu.max':'50000 100000','cgroup.events':'populated 1\nfrozen 0'}))files.set('/sys/fs/cgroup'+domainPath+'/'+name,value)
   const mounts=[{source:'/bounded/a/work',destination:'/workspace',writable:true}]
   const labels={'crabot.domain_id':record.domain_id,'crabot.plan_sha256':createHash('sha256').update(JSON.stringify(plan)+'\n').digest('hex'),
     'crabot.instance_id':'a','crabot.runtime_id':'one','crabot.commitment_id':'commit'}
@@ -46,13 +49,37 @@ function fixture() {
   const platform={container:vi.fn(async(id:string)=>containers.find(item=>item.Id===id)??null)},storage=vi.fn()
   const observer=new LinuxExecutionObserver(platform as unknown as ExecutionOpenSandboxClient,native,(_record,_plan,role)=>role==='work'?mounts:[],storage)
   const inspect=()=>observer.inspect(record,plan,containers.map(item=>({Id:item.Id})))
-  return {record,plan,containers,files,native,platform,storage,observer,inspect}
+  return {record,plan,containers,files,native,platform,storage,observer,inspect,domainPath}
 }
 
 describe('Linux native domain observations',()=>{
+  it.each([['memory.max','max'],['memory.max','1048576'],['memory.swap.max','1'],['pids.max','max'],['cpu.max','25000 100000']])('requires the aggregate domain %s in addition to both valid role limits',async(name,value)=>{
+    const f=fixture()
+    f.files.set('/sys/fs/cgroup'+f.domainPath+'/'+name,value)
+    expect(await f.inspect()).toMatchObject({state:'unknown',resource_limits_verified:false})
+  })
+  it('does not release ancestor-only cache when both original role memories are zero',async()=>{
+    const f=fixture()
+    for(const group of [f.domainPath,...Object.values(f.plan.roles).map(role=>role.cgroup_path)]) {
+      f.files.set('/sys/fs/cgroup'+group+'/cgroup.events','populated 0\nfrozen 0')
+      f.files.set('/sys/fs/cgroup'+group+'/memory.current','0')
+    }
+    f.files.set('/sys/fs/cgroup'+f.domainPath+'/memory.current','33554432')
+    expect(await f.observer.inspect(f.record,f.plan,[])).toMatchObject({state:'stopped',resources_reclaimed:false})
+  })
+  it('does not infer an empty domain from empty roles while its parent still has a process',async()=>{
+    const f=fixture()
+    for(const role of Object.values(f.plan.roles)) {
+      f.files.set('/sys/fs/cgroup'+role.cgroup_path+'/cgroup.events','populated 0\nfrozen 0')
+      f.files.set('/sys/fs/cgroup'+role.cgroup_path+'/memory.current','0')
+    }
+    expect(await f.observer.inspect(f.record,f.plan,[])).toMatchObject({state:'unknown',ownership_verified:false})
+  })
   it('distinguishes empty process trees from the measured residual file-cache memory',async()=>{
     const f=fixture()
     for(const role of Object.values(f.plan.roles))f.files.set('/sys/fs/cgroup'+role.cgroup_path+'/cgroup.events','populated 0\nfrozen 0')
+    f.files.set('/sys/fs/cgroup'+f.domainPath+'/cgroup.events','populated 0\nfrozen 0')
+    f.files.set('/sys/fs/cgroup'+f.domainPath+'/memory.current','94801920')
     f.files.set('/sys/fs/cgroup'+f.plan.roles.work.cgroup_path+'/memory.current','94801920')
     f.files.set('/sys/fs/cgroup'+f.plan.roles.auxiliary.cgroup_path+'/memory.current','0')
     expect(await f.observer.inspect(f.record,f.plan,[])).toMatchObject({state:'stopped',ownership_verified:true,resources_reclaimed:false})
@@ -68,6 +95,8 @@ describe('Linux native domain observations',()=>{
       f.files.set('/sys/fs/cgroup'+role.cgroup_path+'/cgroup.events','populated 0\nfrozen 0')
       f.files.set('/sys/fs/cgroup'+role.cgroup_path+'/memory.current','0')
     }
+    f.files.set('/sys/fs/cgroup'+f.domainPath+'/cgroup.events','populated 0\nfrozen 0')
+    f.files.set('/sys/fs/cgroup'+f.domainPath+'/memory.current','0')
     expect(await f.observer.inspect(f.record,f.plan,[])).toMatchObject({state:'stopped',creation_settled:false,ownership_verified:true,resources_reclaimed:true})
   })
   it.each(['uid','limit','membership','mount','security','label','storage','missing'] as const)('retains unknown on changed %s',async changed=>{

@@ -9,7 +9,7 @@ import type { ExecutionDomainRecord } from './execution-domain-types.js'
 import type { ExecutionBackendRoleLimit, OpenSandboxExecutionPlan } from './execution-opensandbox-types.js'
 import type { OpenSandboxResources, PreparedOpenSandboxResources } from './execution-opensandbox-backend.js'
 import { ExecutionOpenSandboxClient } from './execution-opensandbox-client.js'
-import { LinuxExecutionObserver, type LinuxExecutionMount } from './execution-linux-observer.js'
+import { LinuxExecutionObserver, linuxExecutionDomainLimit, type LinuxExecutionMount } from './execution-linux-observer.js'
 import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
 
 interface RoleBudget {memory_bytes:number;nano_cpus:number;pids:number}
@@ -116,6 +116,8 @@ export class LinuxExecutionResources implements OpenSandboxResources {
       if(![role.memory_bytes,role.nano_cpus,role.pids].every(integer)||role.memory_bytes>account.parent.memory_bytes||role.pids>account.parent.pids
         ||role.nano_cpus%10000000!==0)throw new ExecutionControlError('NOT_READY')
     }
+    const aggregate={memory_bytes:profile.work.memory_bytes+profile.auxiliary.memory_bytes,nano_cpus:profile.work.nano_cpus+profile.auxiliary.nano_cpus,pids:profile.work.pids+profile.auxiliary.pids}
+    if(!Object.values(aggregate).every(integer)||aggregate.memory_bytes>account.parent.memory_bytes||aggregate.pids>account.parent.pids)throw new ExecutionControlError('NOT_READY')
     if(!integer(profile.disk_bytes)||!integer(profile.runtime_bytes)||profile.runtime_bytes>profile.auxiliary.memory_bytes)throw new ExecutionControlError('NOT_READY')
     // Capture trusted values before waiting for admission, rather than consulting a mutable caller later.
     const work={...profile.work},auxiliary={...profile.auxiliary},owner={...context.owner},uid=account.uid,gid=account.gid
@@ -126,6 +128,7 @@ export class LinuxExecutionResources implements OpenSandboxResources {
       this.workspace(account,selected);this.role(parent)
       const domain=this.directory(record)
       fs.mkdirSync(domain,{mode:0o700})
+      await this.createRole(parent,record,'domain',aggregate)
       const workRole=await this.createRole(parent,record,'work',work),auxRole=await this.createRole(parent,record,'auxiliary',auxiliary)
       const io=path.join(domain,'io'),runtime=path.join(domain,'runtime')
       fs.mkdirSync(io,{mode:0o700});fs.mkdirSync(runtime,{mode:0o700})
@@ -170,8 +173,8 @@ export class LinuxExecutionResources implements OpenSandboxResources {
 
   async dispose(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<void> {
     this.root()
-    // Recheck both actual trees before touching ephemeral mounts. Never remove a workspace or an unrelated scope.
-    if(!groupEmpty(plan.roles.work)||!groupEmpty(plan.roles.auxiliary))throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    // Recheck the complete domain tree before touching ephemeral mounts. Never remove a workspace or an unrelated scope.
+    if(!groupEmpty(plan.roles.work)||!groupEmpty(plan.roles.auxiliary)||!groupEmpty(linuxExecutionDomainLimit(plan)))throw new ExecutionControlError('OUTCOME_UNKNOWN')
     const directory=this.directory(record)
     if(!fs.existsSync(directory))return
     protectedDirectory(directory)
@@ -211,8 +214,8 @@ export class LinuxExecutionResources implements OpenSandboxResources {
     protectedDirectory(this.installation.runtime_directory)
     return path.join(this.installation.runtime_directory,record.domain_id)
   }
-  private async createRole(parent:ExecutionBackendRoleLimit,record:ExecutionDomainRecord,name:string,budget:RoleBudget):Promise<ExecutionBackendRoleLimit> {
-    const unit=parent.parent.slice(0,-6)+'-'+record.domain_id.replace(/-/g,'')+'-'+name+'.slice'
+  private async createRole(parent:ExecutionBackendRoleLimit,record:ExecutionDomainRecord,name:'domain'|'work'|'auxiliary',budget:RoleBudget):Promise<ExecutionBackendRoleLimit> {
+    const unit=parent.parent.slice(0,-6)+'-'+record.domain_id.replace(/-/g,'')+(name==='domain'?'':'-'+name)+'.slice'
     if(!/^[a-zA-Z0-9_-]{1,220}\.slice$/.test(unit))throw new ExecutionControlError('NOT_READY')
     await command('/usr/bin/systemctl',['start',unit])
     await command('/usr/bin/systemctl',['set-property','--runtime',unit,'MemoryAccounting=yes','CPUAccounting=yes','TasksAccounting=yes',

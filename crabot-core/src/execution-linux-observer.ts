@@ -68,6 +68,19 @@ function limits(group:string,role:ExecutionBackendRoleLimit):void {
     ||BigInt(cpu[0])*1000000000n!==BigInt(role.nano_cpus)*BigInt(cpu[1]))throw new Error('CPU limit differs from plan')
 }
 
+/** The immutable plan binds both role groups to one exclusive aggregate domain. */
+export function linuxExecutionDomainLimit(plan:OpenSandboxExecutionPlan):ExecutionBackendRoleLimit {
+  const work=plan.roles.work,auxiliary=plan.roles.auxiliary
+  const parent=work.parent.replace(/-work\.slice$/,'.slice'),group=path.dirname(work.cgroup_path)
+  if(parent===work.parent||auxiliary.parent.replace(/-auxiliary\.slice$/,'.slice')!==parent
+    ||!parent.endsWith('-'+plan.domain_id.replace(/-/g,'')+'.slice')||path.dirname(auxiliary.cgroup_path)!==group
+    ||path.basename(group)!==parent||path.basename(work.cgroup_path)!==work.parent||path.basename(auxiliary.cgroup_path)!==auxiliary.parent)throw new Error('domain roles do not share their original exclusive parent')
+  const result={parent,cgroup_path:group,memory_bytes:work.memory_bytes+auxiliary.memory_bytes,
+    nano_cpus:work.nano_cpus+auxiliary.nano_cpus,pids:work.pids+auxiliary.pids}
+  if(![result.memory_bytes,result.nano_cpus,result.pids].every(value=>Number.isSafeInteger(value)&&value>0))throw new Error('invalid aggregate domain limit')
+  return result
+}
+
 /** Actual Docker + /proc + cgroup observations. Labels select objects; they do not grant ownership. */
 export class LinuxExecutionObserver {
   constructor(private readonly platform:ExecutionOpenSandboxClient,private readonly native:LinuxPeerInspector,
@@ -82,6 +95,7 @@ export class LinuxExecutionObserver {
       this.root()
       if(plan.domain_id!==record.domain_id||plan.owner.instance_id!==record.owner.instance_id||plan.owner.runtime_id!==record.owner.runtime_id
         ||plan.execution_id!==record.execution_id||plan.commitment_id!==record.commitment_id)throw new Error('wrong original plan')
+      const domain=linuxExecutionDomainLimit(plan)
       if(inventory.length>2)throw new Error('unexpected domain objects')
       const facts:ContainerFacts[]=[]
       for(const summary of inventory) {
@@ -91,17 +105,17 @@ export class LinuxExecutionObserver {
         if(actual===null)throw new Error('engine inventory changed')
         facts.push(this.container(record,plan,id,object(actual)))
       }
-      const workEmpty=emptyGroup(plan.roles.work),auxEmpty=emptyGroup(plan.roles.auxiliary)
-      if(facts.every(value=>!value.running)&&workEmpty&&auxEmpty) {
+      const workEmpty=emptyGroup(plan.roles.work),auxEmpty=emptyGroup(plan.roles.auxiliary),domainEmpty=emptyGroup(domain)
+      if(facts.every(value=>!value.running)&&workEmpty&&auxEmpty&&domainEmpty) {
         result.state='stopped';result.ownership_verified=true
-        result.resources_reclaimed=[plan.roles.work,plan.roles.auxiliary].every(role=>read(kernelGroup(role.cgroup_path)+'/memory.current',128)==='0')
+        result.resources_reclaimed=[domain,plan.roles.work,plan.roles.auxiliary].every(role=>read(kernelGroup(role.cgroup_path)+'/memory.current',128)==='0')
         return result
       }
       const work=facts.find(value=>value.role==='work'),aux=facts.find(value=>value.role==='auxiliary')
       if(facts.length!==2||!work?.running||!aux?.running||workEmpty||auxEmpty
         ||work.network!=='container:'+aux.id||aux.network!=='bridge')throw new Error('domain is not fully running')
       if(fs.readlinkSync('/proc/'+work.pid+'/ns/net')!==fs.readlinkSync('/proc/'+aux.pid+'/ns/net'))throw new Error('network domain mismatch')
-      limits(plan.roles.work.cgroup_path,plan.roles.work);limits(plan.roles.auxiliary.cgroup_path,plan.roles.auxiliary)
+      limits(domain.cgroup_path,domain);limits(plan.roles.work.cgroup_path,plan.roles.work);limits(plan.roles.auxiliary.cgroup_path,plan.roles.auxiliary)
       this.storage(record,plan)
       result.state='running';result.ownership_verified=true;result.isolation_verified=true;result.resource_limits_verified=true
       return result
