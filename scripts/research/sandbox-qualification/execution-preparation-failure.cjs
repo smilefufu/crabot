@@ -1,12 +1,12 @@
 /** Bounded disposable-VM fault injection. No engine, real Core, model or business POST. */
 const fs=require('node:fs'),path=require('node:path'),assert=require('node:assert/strict'),crypto=require('node:crypto'),cp=require('node:child_process')
-const root='/var/lib/crabot-qualification',target=root+'/execution-preparation-v2-20261125'
+const root='/var/lib/crabot-qualification',target=root+'/execution-preparation-20261126'
 assert.equal(process.platform,'linux');assert.equal(process.getuid(),0);assert.equal(__dirname,target)
 assert.equal(fs.readFileSync(root+'/.guest-authorization','utf8'),'crabot-sandbox-qualification-phase1\n'+fs.readFileSync('/etc/machine-id','utf8').trim()+'\n')
 const {LinuxExecutionResources}=require('./modules/execution-linux-resources.js')
 const {ExecutionOpenSandboxBackend}=require('./modules/execution-opensandbox-backend.js')
 const {linuxExecutionDomainLimit}=require('./modules/execution-linux-observer.js')
-const runtime='/run/cqprep20261125v2',plans=target+'/plans',parentUnit='cqprep20261125v2.slice',MIB=1048576
+const runtime='/run/cqprep20261126',plans=target+'/plans',parentUnit='cqprep20261126.slice',MIB=1048576
 const command=(file,args)=>cp.execFileSync(file,args,{encoding:'utf8',timeout:5000,maxBuffer:16384,env:{PATH:'/usr/bin:/bin:/usr/sbin:/sbin',LANG:'C'}}).trim()
 const system=args=>command('/usr/bin/systemctl',args)
 const read=(group,name)=>fs.readFileSync('/sys/fs/cgroup'+group+'/'+name,'utf8').trim()
@@ -24,8 +24,12 @@ async function main(){
   const platform={createSandbox:async()=>{calls.create++;throw new Error('POST_must_not_run')},deleteSandbox:async()=>{calls.remove++;throw new Error('DELETE_must_not_run')},
     containers:async()=>{calls.inventory++;throw new Error('inventory_not_needed_for_unattempted_preparation')},close:()=>{}}
   try{
+    const properties=[['MemoryAccounting','b','true'],['CPUAccounting','b','true'],['TasksAccounting','b','true'],['MemoryMax','t',String(192*MIB)],
+      ['MemorySwapMax','t','0'],['TasksMax','t','64'],['CPUQuotaPerSecUSec','t','500000'],['CPUQuotaPeriodUSec','t','100000'],
+      ['StopWhenUnneeded','b','false'],['CollectMode','s','inactive-or-failed']]
+    command('/usr/bin/busctl',['--system','call','org.freedesktop.systemd1','/org/freedesktop/systemd1','org.freedesktop.systemd1.Manager','StartTransientUnit',
+      'ssa(sv)a(sa(sv))',parentUnit,'fail',String(properties.length),...properties.flat(),'0'])
     system(['start',parentUnit]);parentStarted=true
-    system(['set-property','--runtime',parentUnit,'MemoryMax='+192*MIB,'MemorySwapMax=0','TasksMax=64','CPUQuota=50%','CPUQuotaPeriodSec=100ms'])
     parentPath=system(['show',parentUnit,'--property=ControlGroup','--value'])
     const volume=root+'/execution-backend-20261125/workspaces/62001'
     const account={uid:62001,gid:62001,parent:{parent:parentUnit,cgroup_path:parentPath,memory_bytes:192*MIB,nano_cpus:500000000,pids:64},
@@ -54,7 +58,7 @@ async function main(){
       const domainDirectory=runtime+'/'+record.domain_id
       cp.execFile=function(file,args,options,callback){
         const auxiliary=parentUnit.slice(0,-6)+'-'+record.domain_id.replace(/-/g,'')+'-auxiliary.slice'
-        if(fault==='auxiliary_start'&&file==='/usr/bin/systemctl'&&args[0]==='start'&&args[1]===auxiliary
+        if(fault==='auxiliary_start'&&file==='/usr/bin/busctl'&&args[5]==='StartTransientUnit'&&args[7]===auxiliary
           ||fault==='second_mount'&&file==='/usr/bin/mount'&&args.at(-1)===domainDirectory+'/runtime'){
           queueMicrotask(()=>callback(Object.assign(new Error('fixed_fixture_failure'),{code:'EACCES'}),'',''));return
         }
@@ -64,7 +68,7 @@ async function main(){
       try{await assert.rejects(prepared.create(record,()=>{throw new Error('unexpected_sandbox_id')}),error=>error.code===(preparedOnly?'STALE_INSTANCE':'NOT_READY'))}
       finally{cp.execFile=originalExecFile}
       const plan=JSON.parse(fs.readFileSync(plans+'/domain-'+record.domain_id+'.json','utf8'))
-      cleanupPlans.push(plan)
+      cleanupPlans.push({record,plan,resources})
       const stage=JSON.parse(fs.readFileSync(plans+'/creation-'+record.domain_id+'.json','utf8'))
       const expected=preparedOnly?'prepared':'preparing';assert.equal(stage.phase,expected)
       const replacement=new ExecutionOpenSandboxBackend(plans,platform,resources,()=>{})
@@ -76,14 +80,13 @@ async function main(){
       }
       if(fault==='auxiliary_start'){
         assert(!fs.existsSync('/sys/fs/cgroup'+plan.roles.auxiliary.cgroup_path))
-        assert.equal((await resources.inspect(record,plan,[])).state,'unknown')
+        await assert.rejects(resources.inspect(record,plan,[]),error=>error.code==='OUTCOME_UNKNOWN')
         check('missing_role_is_not_accepted_by_running_domain_observer')
       }
       if(fault==='pending_job'){
         cp.execFile=function(file,args,options,callback){
           if(file==='/usr/bin/systemctl'&&args[0]==='show'&&args.includes('--property=Job')){
-            const units=args.slice(3)
-            const output=units.map((unit,index)=>'Id='+unit+'\nJob='+(index===0?'999':'')).join('\n\n')+'\n'
+            const output=system(args).replace(/^Job=$/m,'Job=999')
             queueMicrotask(()=>callback(null,output,''));return
           }
           return originalExecFile.call(this,file,args,options,callback)
@@ -110,17 +113,14 @@ async function main(){
     cp.execFile=originalExecFile
     try{
       // Explicit disposable-test maintenance; no ledger or product resource credit is issued here.
-      for(const plan of cleanupPlans){
-        const domain=linuxExecutionDomainLimit(plan)
-        for(const role of [plan.roles.work,plan.roles.auxiliary,domain]){
-          if(fs.existsSync('/sys/fs/cgroup'+role.cgroup_path)){
-            assert(read(role.cgroup_path,'cgroup.events').split('\n').includes('populated 0'));system(['stop',role.parent])
-          }
-        }
-      }
+      for(const {record,plan,resources} of cleanupPlans)await resources.retire({...record,state:'stopped'},plan)
       if(parentStarted){assert(read(parentPath,'cgroup.events').split('\n').includes('populated 0'));system(['stop',parentUnit])}
       assert.deepEqual(fs.readdirSync(runtime),[]);fs.rmdirSync(runtime)
       report.test_scopes_retired=true
+      for(const {plan} of cleanupPlans)for(const role of [plan.roles.work,plan.roles.auxiliary,linuxExecutionDomainLimit(plan)]){
+        for(const name of ['/sys/fs/cgroup'+role.cgroup_path,'/run/systemd/transient/'+role.parent,'/run/systemd/transient/'+role.parent+'.d','/run/systemd/system.control/'+role.parent+'.d'])assert(!fs.existsSync(name))
+      }
+      report.runtime_unit_properties_retired=true
     }catch(error){report.cleanup_failure={code:error.code??error.name,message:error.message};process.exitCode=1}
     fs.writeFileSync(target+'/report.json',JSON.stringify(report,null,2)+'\n',{mode:0o600,flag:'wx'})
   }
