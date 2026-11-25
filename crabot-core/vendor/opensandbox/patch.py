@@ -19,6 +19,7 @@ FILES = {
 }
 
 POLICY = Path(__file__).with_name('crabot_policy.py').read_text()
+ADAPTER_SHA256 = hashlib.sha256(Path(__file__).read_bytes() + b'\0' + POLICY.encode()).hexdigest()
 
 
 def replace_once(text, old, new, label):
@@ -39,6 +40,8 @@ def patched_files(source):
         value = replace_once(value, "logger = logging.getLogger(__name__)",
             "from .crabot_policy import host_config as crabot_host_config, verify as crabot_verify, verify_restore as crabot_verify_restore, bind as crabot_bind, clear as crabot_clear, validate_request as crabot_validate_request, labels as crabot_labels, workload_user as crabot_workload_user\n\nlogger = logging.getLogger(__name__)", name + " import")
         if name == "container_ops.py":
+            value = replace_once(value, '                self.docker_client.images.pull(image_uri, **pull_kwargs)',
+                '                raise HTTPException(\n                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,\n                    detail={"code": SandboxErrorCodes.IMAGE_PULL_FAILED,\n                            "message": "Required bundled sandbox image is unavailable or incompatible; repair the installed sandbox payload."},\n                )', "offline-only image availability")
             value = replace_once(value, '                if not requested_windows_platform:\n                    container_kwargs["entrypoint"] = [BOOTSTRAP_PATH]',
                 '                container_kwargs["user"] = crabot_workload_user()\n                if not requested_windows_platform:\n                    container_kwargs["entrypoint"] = [BOOTSTRAP_PATH]', "workload UID")
             value = replace_once(value, "        host_config = self.docker_client.api.create_host_config(**host_config_kwargs)",
@@ -83,9 +86,13 @@ def main():
     if marker.exists():
         recorded = json.loads(marker.read_text())
         helper = "server/opensandbox_server/services/docker/crabot_policy.py"
-        if recorded.get(helper) != hashlib.sha256(POLICY.encode()).hexdigest():
+        expected = {"server/opensandbox_server/services/docker/" + name for name in FILES} | {helper}
+        if set(recorded) != {"version", "adapter_sha256", "files"} or recorded.get("version") != 1 or recorded.get("adapter_sha256") != ADAPTER_SHA256:
+            raise SystemExit("existing patch uses a different adapter; start from the pinned source")
+        files = recorded["files"]
+        if not isinstance(files, dict) or set(files) != expected or files.get(helper) != hashlib.sha256(POLICY.encode()).hexdigest():
             raise SystemExit("existing patch uses a different policy; start from the pinned source")
-        for relative, digest in recorded.items():
+        for relative, digest in files.items():
             if hashlib.sha256((source / relative).read_bytes()).hexdigest() != digest:
                 raise SystemExit("previously patched source changed; refusing to reapply")
         print("Crabot execution resource patch already matches")
@@ -94,8 +101,9 @@ def main():
     if not args.check:
         for path, content in changes.items():
             path.write_text(content)
-        marker.write_text(json.dumps({str(path.relative_to(source)): hashlib.sha256(content.encode()).hexdigest()
-                                     for path, content in changes.items()}, indent=2) + "\n")
+        marker.write_text(json.dumps({"version": 1, "adapter_sha256": ADAPTER_SHA256,
+                                     "files": {str(path.relative_to(source)): hashlib.sha256(content.encode()).hexdigest()
+                                               for path, content in changes.items()}}, indent=2) + "\n")
     print(f"Crabot execution resource patch {'checked' if args.check else 'applied'}: {len(changes)} files")
 
 
