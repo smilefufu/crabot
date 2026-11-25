@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { createHash } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ExecutionOpenSandboxBackend, type OpenSandboxResources } from './execution-opensandbox-backend.js'
 import { ExecutionBridgeClient } from './execution-bridge-client.js'
@@ -18,11 +19,14 @@ function fixture() {
   const record:ExecutionDomainRecord={domain_id:'70000000-0000-4000-8000-000000000001',owner:{instance_id:'a',runtime_id:'one'},execution_id:'work',commitment_id:'commit',sandbox_id:null,state:'preparing',stop_requested:false}
   const sandbox='80000000-0000-4000-8000-000000000001'
   const role={parent:'crabot-work.slice',cgroup_path:'/crabot.slice/crabot-work.slice',memory_bytes:1024,nano_cpus:100000000,pids:32}
-  const plan:OpenSandboxExecutionPlan={version:1,...record,request_json:JSON.stringify({env:{CRABOT_BRIDGE_TOKEN:'a'.repeat(64)}}),workload_uid:62001,workload_gid:62001,roles:{work:{...role},auxiliary:{...role}}}
+  const plan:OpenSandboxExecutionPlan={version:1,domain_id:record.domain_id,owner:record.owner,execution_id:record.execution_id,commitment_id:record.commitment_id,
+    request_json:JSON.stringify({env:{CRABOT_BRIDGE_TOKEN:'a'.repeat(64)}}),workload_uid:62001,workload_gid:62001,roles:{work:{...role},auxiliary:{...role}}}
   const proof=(actual:ExecutionDomainRecord):ExecutionDomainEvidence=>({...actual,state:'running',creation_settled:false,ownership_verified:true,isolation_verified:true,resource_limits_verified:true,resources_reclaimed:false})
   const platform={createSandbox:vi.fn(async(_request:object)=>sandbox),deleteSandbox:vi.fn(async(_id:string)=>{}),containers:vi.fn(async()=>[]),close:vi.fn()}
-  const resources:OpenSandboxResources={prepare:vi.fn(async()=>({resources:{memory_bytes:2048,pids:64},materialize:vi.fn(async()=>plan)})),
-    inspect:vi.fn(async actual=>proof(actual)),bridgeSocket:vi.fn(()=>'/private/domain/control.sock'),waitBridge:vi.fn(async()=>{}),verifyBridgePeer:vi.fn(async()=>{}),dispose:vi.fn(async()=>{}),retire:vi.fn(async()=>{})}
+  const prepared={resources:{memory_bytes:2048,pids:64},plan:vi.fn(()=>plan),materialize:vi.fn(async()=>{})}
+  const resources:OpenSandboxResources={prepare:vi.fn(async()=>prepared),
+    inspect:vi.fn(async actual=>proof(actual)),inspectPreparation:vi.fn(async actual=>({...proof(actual),state:'stopped' as const})),disposePreparation:vi.fn(async()=>{}),
+    bridgeSocket:vi.fn(()=>'/private/domain/control.sock'),waitBridge:vi.fn(async()=>{}),verifyBridgePeer:vi.fn(async()=>{}),dispose:vi.fn(async()=>{}),retire:vi.fn(async()=>{})}
   const bridge={write:vi.fn(async()=>{}),read:vi.fn(async()=>({chunks:[],next_offset:0,eof:false,exit_code:null})),close:vi.fn()}
   const connect=vi.spyOn(ExecutionBridgeClient,'connect').mockResolvedValue(bridge as unknown as ExecutionBridgeClient)
   const unknown=vi.fn(),backend=new ExecutionOpenSandboxBackend(directory,platform as unknown as ExecutionOpenSandboxClient,resources,unknown)
@@ -31,11 +35,103 @@ function fixture() {
   const request:ExecutionControlCreateRequest={version:1,id:1,generation:'90000000-0000-4000-8000-000000000001',method:'create_domain',execution_id:'work',profile_id:'fixture',workspace_id:'default'}
   const remember=vi.fn((id:string)=>{record.sandbox_id=id;return {...record}})
   const create=async()=>{const prepared=await backend.prepare(context,request);return prepared.create(record,remember)}
-  const persist=()=>PrivateExecutionJournal.initialize(directory,'domain-'+record.domain_id+'.json',plan)
-  return {directory,record,sandbox,plan,proof,platform,resources,bridge,connect,unknown,backend,context,request,remember,create,persist,expire:()=>{current=false}}
+  const persist=(phase:'preparing'|'prepared'|'dispatching'='dispatching')=>{
+    PrivateExecutionJournal.initialize(directory,'domain-'+record.domain_id+'.json',plan)
+    PrivateExecutionJournal.initialize(directory,'creation-'+record.domain_id+'.json',{version:1,domain_id:record.domain_id,owner:record.owner,execution_id:record.execution_id,
+      commitment_id:record.commitment_id,plan_sha256:createHash('sha256').update(JSON.stringify(plan)+'\n').digest('hex'),phase})
+  }
+  return {directory,record,sandbox,plan,proof,prepared,platform,resources,bridge,connect,unknown,backend,context,request,remember,create,persist,expire:()=>{current=false}}
 }
 
 describe.skipIf(process.platform==='win32')('trusted OpenSandbox lifecycle assembly',()=>{
+  it('durably records the plan before resource preparation can change the OS',async()=>{
+    const f=fixture()
+    vi.mocked(f.resources.prepare).mockResolvedValueOnce({resources:{memory_bytes:2048,pids:64},plan:()=>f.plan,materialize:async()=>{
+      expect(fs.existsSync(path.join(f.directory,'domain-'+f.record.domain_id+'.json'))).toBe(true)
+      expect(JSON.parse(fs.readFileSync(path.join(f.directory,'creation-'+f.record.domain_id+'.json'),'utf8')).phase).toBe('preparing')
+      throw new Error('preparation failed')
+    }})
+    await expect(f.create()).rejects.toThrow('preparation failed')
+    expect(f.platform.createSandbox).not.toHaveBeenCalled()
+  })
+  it('does not inherit a prior unknown POST when a duplicate create collides with its journal',async()=>{
+    const f=fixture();f.persist('dispatching')
+    await expect(f.create()).rejects.toThrow()
+    expect(await f.backend.stop(f.record)).toMatchObject({creation_settled:false})
+    expect(f.resources.disposePreparation).not.toHaveBeenCalled()
+    expect(f.platform.createSandbox).not.toHaveBeenCalled()
+  })
+  it('cleans only the original preparation after its local failure without a platform call or resource credit claim',async()=>{
+    const f=fixture();f.prepared.materialize.mockRejectedValueOnce(new Error('mount failed'))
+    await expect(f.create()).rejects.toThrow('mount failed')
+    expect(await f.backend.stop(f.record)).toMatchObject({state:'stopped',creation_settled:true,resources_reclaimed:false})
+    expect(f.resources.disposePreparation).toHaveBeenCalledWith(f.record,f.plan)
+    expect(f.platform.containers).not.toHaveBeenCalled();expect(f.platform.deleteSandbox).not.toHaveBeenCalled()
+  })
+  it('does not observe or dispose preparation while its original Promise is still running',async()=>{
+    const f=fixture();let fail!:(error:Error)=>void
+    f.prepared.materialize.mockImplementationOnce(()=>new Promise((_resolve,reject)=>{fail=reject}))
+    const creating=f.create().catch(error=>error)
+    await vi.waitFor(()=>expect(f.prepared.materialize).toHaveBeenCalledOnce())
+    try {
+      expect(await f.backend.observe(f.record)).toMatchObject({state:'unknown',creation_settled:false})
+      expect(await f.backend.stop(f.record)).toMatchObject({state:'unknown',creation_settled:false})
+      expect(f.resources.inspectPreparation).not.toHaveBeenCalled();expect(f.resources.disposePreparation).not.toHaveBeenCalled()
+    }finally{fail(new Error('preparation finished'));await creating}
+  })
+  it('recovers fully prepared resources for precise cleanup without recreating preparation or a POST',async()=>{
+    const f=fixture();f.persist('prepared')
+    expect(await f.backend.stop(f.record)).toMatchObject({state:'stopped',creation_settled:true})
+    expect(f.resources.disposePreparation).toHaveBeenCalledWith(f.record,f.plan)
+    expect(f.resources.prepare).not.toHaveBeenCalled();expect(f.platform.createSandbox).not.toHaveBeenCalled();expect(f.platform.deleteSandbox).not.toHaveBeenCalled()
+  })
+  it('keeps recovered preparing unsettled without proof that the original creator finished',async()=>{
+    const f=fixture();f.persist('preparing')
+    expect(await f.backend.stop(f.record)).toMatchObject({state:'unknown',creation_settled:false,resources_reclaimed:false})
+    expect(f.resources.inspectPreparation).not.toHaveBeenCalled();expect(f.resources.disposePreparation).not.toHaveBeenCalled()
+  })
+  it('does not dispatch when the prepared or dispatching journal transition fails',async()=>{
+    for(const phase of ['prepared','dispatching']) {
+      const f=fixture(),write=PrivateExecutionJournal.prototype.write
+      const mocked=vi.spyOn(PrivateExecutionJournal.prototype,'write').mockImplementation(function(this:PrivateExecutionJournal<unknown>,value:any){
+        if(value.phase===phase)throw new Error('journal failure')
+        return write.call(this,value)
+      })
+      try {
+        await expect(f.create()).rejects.toThrow('journal failure')
+        expect(f.platform.createSandbox).not.toHaveBeenCalled()
+      }finally{mocked.mockRestore()}
+    }
+  })
+  it('does not mutate OS resources if initial preparation journaling fails',async()=>{
+    const f=fixture(),initialize=PrivateExecutionJournal.initialize
+    vi.spyOn(PrivateExecutionJournal,'initialize').mockImplementation((directory,file,value)=>{
+      if(file.startsWith('creation-'))throw new Error('journal init failure')
+      return initialize(directory,file,value)
+    })
+    await expect(f.create()).rejects.toThrow('journal init failure')
+    expect(f.prepared.materialize).not.toHaveBeenCalled();expect(f.platform.createSandbox).not.toHaveBeenCalled()
+  })
+  it.each(['owner','digest','phase','contradiction'])('refuses inconsistent %s preparation metadata before cleanup',async change=>{
+    const f=fixture();f.persist('prepared')
+    const file=path.join(f.directory,'creation-'+f.record.domain_id+'.json'),value=JSON.parse(fs.readFileSync(file,'utf8'))
+    if(change==='owner')value.owner.instance_id='b'
+    if(change==='digest')value.plan_sha256='0'.repeat(64)
+    if(change==='phase')value.phase='completed'
+    if(change==='contradiction')f.record.sandbox_id=f.sandbox
+    fs.writeFileSync(file,JSON.stringify(value)+'\n')
+    await expect(f.backend.stop(f.record)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.resources.disposePreparation).not.toHaveBeenCalled();expect(f.platform.deleteSandbox).not.toHaveBeenCalled()
+  })
+  it('persists possible dispatch before the only backend POST',async()=>{
+    const f=fixture()
+    f.platform.createSandbox.mockImplementationOnce(async()=>{
+      const stage=JSON.parse(fs.readFileSync(path.join(f.directory,'creation-'+f.record.domain_id+'.json'),'utf8'))
+      expect(stage).toMatchObject({phase:'dispatching',domain_id:f.record.domain_id,owner:f.record.owner})
+      return f.sandbox
+    })
+    await expect(f.create()).resolves.toBe(f.sandbox)
+  })
   it('persists the protected plan before its single POST and records the ID before opening a pipe',async()=>{
     const f=fixture()
     f.platform.createSandbox.mockImplementationOnce(async request=>{

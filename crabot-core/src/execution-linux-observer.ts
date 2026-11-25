@@ -81,6 +81,12 @@ export function linuxExecutionDomainLimit(plan:OpenSandboxExecutionPlan):Executi
   return result
 }
 
+function initialEvidence(record:ExecutionDomainRecord):ExecutionDomainEvidence {
+  return {domain_id:record.domain_id,owner:{...record.owner},execution_id:record.execution_id,
+    commitment_id:record.commitment_id,sandbox_id:record.sandbox_id,state:'unknown',creation_settled:false,
+    ownership_verified:false,isolation_verified:false,resource_limits_verified:false,resources_reclaimed:false}
+}
+
 /** Actual Docker + /proc + cgroup observations. Labels select objects; they do not grant ownership. */
 export class LinuxExecutionObserver {
   constructor(private readonly platform:ExecutionOpenSandboxClient,private readonly native:LinuxPeerInspector,
@@ -88,14 +94,9 @@ export class LinuxExecutionObserver {
     private readonly storage:(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan)=>void) {}
 
   async inspect(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan,inventory:ReadonlyArray<unknown>):Promise<ExecutionDomainEvidence> {
-    const result:ExecutionDomainEvidence={domain_id:record.domain_id,owner:{...record.owner},execution_id:record.execution_id,
-      commitment_id:record.commitment_id,sandbox_id:record.sandbox_id,state:'unknown',creation_settled:false,
-      ownership_verified:false,isolation_verified:false,resource_limits_verified:false,resources_reclaimed:false}
+    const result=initialEvidence(record)
     try {
-      this.root()
-      if(plan.domain_id!==record.domain_id||plan.owner.instance_id!==record.owner.instance_id||plan.owner.runtime_id!==record.owner.runtime_id
-        ||plan.execution_id!==record.execution_id||plan.commitment_id!==record.commitment_id)throw new Error('wrong original plan')
-      const domain=linuxExecutionDomainLimit(plan)
+      const domain=this.originalDomain(record,plan)
       if(inventory.length>2)throw new Error('unexpected domain objects')
       const facts:ContainerFacts[]=[]
       for(const summary of inventory) {
@@ -118,6 +119,26 @@ export class LinuxExecutionObserver {
       limits(domain.cgroup_path,domain);limits(plan.roles.work.cgroup_path,plan.roles.work);limits(plan.roles.auxiliary.cgroup_path,plan.roles.auxiliary)
       this.storage(record,plan)
       result.state='running';result.ownership_verified=true;result.isolation_verified=true;result.resource_limits_verified=true
+      return result
+    }catch{return result}
+  }
+
+  /** Only the unique lifecycle owner can establish that no platform POST was attempted. */
+  inspectPreparation(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):ExecutionDomainEvidence {
+    const result=initialEvidence(record)
+    try {
+      const domain=this.originalDomain(record,plan)
+      if(record.sandbox_id!==null||!emptyGroup(domain))return result
+      const present=[domain]
+      for(const role of [plan.roles.work,plan.roles.auxiliary]) {
+        try {
+          if(!fs.lstatSync('/sys/fs/cgroup'+role.cgroup_path).isDirectory())throw new Error('invalid prepared group')
+        }catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')continue;throw error}
+        if(!emptyGroup(role))return result
+        present.push(role)
+      }
+      result.state='stopped';result.ownership_verified=true
+      result.resources_reclaimed=present.every(role=>read(kernelGroup(role.cgroup_path)+'/memory.current',128)==='0')
       return result
     }catch{return result}
   }
@@ -190,4 +211,10 @@ export class LinuxExecutionObserver {
     }
   }
   private root():void {if(process.platform!=='linux'||process.getuid?.()!==0)throw new Error('qualified Linux root observer required')}
+  private originalDomain(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):ExecutionBackendRoleLimit {
+    this.root()
+    if(plan.domain_id!==record.domain_id||plan.owner.instance_id!==record.owner.instance_id||plan.owner.runtime_id!==record.owner.runtime_id
+      ||plan.execution_id!==record.execution_id||plan.commitment_id!==record.commitment_id)throw new Error('wrong original plan')
+    return linuxExecutionDomainLimit(plan)
+  }
 }

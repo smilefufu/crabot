@@ -122,24 +122,15 @@ export class LinuxExecutionResources implements OpenSandboxResources {
     // Capture trusted values before waiting for admission, rather than consulting a mutable caller later.
     const work={...profile.work},auxiliary={...profile.auxiliary},owner={...context.owner},uid=account.uid,gid=account.gid
     const captured={...profile,work,auxiliary},selected={...workspace},parent={...account.parent}
-    return {resources:{memory_bytes:work.memory_bytes+auxiliary.memory_bytes,pids:work.pids+auxiliary.pids},materialize:async record=>{
+    return {resources:{memory_bytes:work.memory_bytes+auxiliary.memory_bytes,pids:work.pids+auxiliary.pids},plan:record=>{
       this.root()
       if(record.owner.instance_id!==owner.instance_id||record.owner.runtime_id!==owner.runtime_id||!controlUuid(record.domain_id)||!context.isCurrent())throw new ExecutionControlError('STALE_INSTANCE')
       this.workspace(account,selected);this.role(parent)
       const domain=this.directory(record)
-      fs.mkdirSync(domain,{mode:0o700})
-      await this.createRole(parent,record,'domain',aggregate)
-      const workRole=await this.createRole(parent,record,'work',work),auxRole=await this.createRole(parent,record,'auxiliary',auxiliary)
       const io=path.join(domain,'io'),runtime=path.join(domain,'runtime')
-      fs.mkdirSync(io,{mode:0o700});fs.mkdirSync(runtime,{mode:0o700})
-      await this.mountTmpfs(io,1048576,128,true)
-      await this.mountTmpfs(runtime,captured.runtime_bytes,2048,false)
-      fs.mkdirSync(path.join(io,'channel'),{mode:0o700});fs.chownSync(path.join(io,'channel'),uid,gid)
-      fs.writeFileSync(path.join(io,'passwd'),'root:x:0:0:root:/var/empty:/bin/false\ncrabot:x:'+uid+':'+gid+':Crabot:/workspace:/bin/bash\n',{mode:0o444,flag:'wx'})
-      fs.writeFileSync(path.join(io,'group'),'root:x:0:\ncrabot:x:'+gid+':\n',{mode:0o444,flag:'wx'})
-      for(const name of ['passwd','group'])fs.chmodSync(path.join(io,name),0o444)
-      // Docker distributes fixed execd into the bounded root-owned runtime before any business input.
-      fs.chmodSync(runtime,0o755)
+      const unit=parent.parent.slice(0,-6)+'-'+record.domain_id.replace(/-/g,'')
+      const domainGroup=parent.cgroup_path+'/'+unit+'.slice'
+      const role=(name:'work'|'auxiliary',budget:RoleBudget):ExecutionBackendRoleLimit=>({...budget,parent:unit+'-'+name+'.slice',cgroup_path:domainGroup+'/'+unit+'-'+name+'.slice'})
       const token=randomBytes(32).toString('hex'),execdToken=randomBytes(32).toString('hex')
       const volume=(name:string,source:string,mountPath:string,readOnly=false)=>({name,host:{path:source},mountPath,readOnly})
       const body={image:{uri:this.installation.image},platform:{os:'linux',arch:this.installation.arch},
@@ -151,11 +142,42 @@ export class LinuxExecutionResources implements OpenSandboxResources {
         volumes:[volume('workspace',selected.path,'/workspace'),volume('bridge',path.join(io,'channel'),'/run/crabot-bridge'),
           volume('passwd',path.join(io,'passwd'),'/etc/passwd',true),volume('group',path.join(io,'group'),'/etc/group',true),volume('runtime',runtime,'/opt/opensandbox')]}
       return {version:1,domain_id:record.domain_id,owner,execution_id:record.execution_id,commitment_id:record.commitment_id,request_json:JSON.stringify(body),
-        workload_uid:uid,workload_gid:gid,roles:{work:workRole,auxiliary:auxRole}}
+        workload_uid:uid,workload_gid:gid,roles:{work:role('work',work),auxiliary:role('auxiliary',auxiliary)}}
+    },materialize:async(record,plan)=>{
+      this.root()
+      if(record.owner.instance_id!==owner.instance_id||record.owner.runtime_id!==owner.runtime_id||!context.isCurrent())throw new ExecutionControlError('STALE_INSTANCE')
+      this.workspace(account,selected);this.role(parent)
+      const domain=this.directory(record),io=path.join(domain,'io'),runtime=path.join(domain,'runtime')
+      fs.mkdirSync(domain,{mode:0o700})
+      await this.createRole(linuxExecutionDomainLimit(plan))
+      await this.createRole(plan.roles.work);await this.createRole(plan.roles.auxiliary)
+      fs.mkdirSync(io,{mode:0o700});fs.mkdirSync(runtime,{mode:0o700})
+      await this.mountTmpfs(io,1048576,128,true)
+      await this.mountTmpfs(runtime,captured.runtime_bytes,2048,false)
+      fs.mkdirSync(path.join(io,'channel'),{mode:0o700});fs.chownSync(path.join(io,'channel'),uid,gid)
+      fs.writeFileSync(path.join(io,'passwd'),'root:x:0:0:root:/var/empty:/bin/false\ncrabot:x:'+uid+':'+gid+':Crabot:/workspace:/bin/bash\n',{mode:0o444,flag:'wx'})
+      fs.writeFileSync(path.join(io,'group'),'root:x:0:\ncrabot:x:'+gid+':\n',{mode:0o444,flag:'wx'})
+      for(const name of ['passwd','group'])fs.chmodSync(path.join(io,name),0o444)
+      // Docker distributes fixed execd into the bounded root-owned runtime before any business input.
+      fs.chmodSync(runtime,0o755)
+      this.verifyStorage(record,plan)
+      await this.assertPreparationIdle(plan)
     }}
   }
 
   inspect(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan,containers:ReadonlyArray<unknown>) {return this.observer.inspect(record,plan,containers)}
+  async inspectPreparation(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan) {
+    this.root()
+    await this.assertPreparationIdle(plan)
+    const evidence=this.observer.inspectPreparation(record,plan),directory=this.directory(record)
+    if(mountFact(path.join(directory,'io'))||mountFact(path.join(directory,'runtime')))evidence.resources_reclaimed=false
+    return evidence
+  }
+  async disposePreparation(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<void> {
+    const evidence=await this.inspectPreparation(record,plan)
+    if(evidence.state!=='stopped'||!evidence.ownership_verified)throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    await this.disposeTemporaryVolumes(record,plan)
+  }
   bridgeSocket(record:ExecutionDomainRecord):string {return path.join(this.directory(record),'io/channel/control.sock')}
   async waitBridge(record:ExecutionDomainRecord):Promise<void> {
     const target=this.bridgeSocket(record),deadline=Date.now()+10000
@@ -175,6 +197,9 @@ export class LinuxExecutionResources implements OpenSandboxResources {
     this.root()
     // Recheck the complete domain tree before touching ephemeral mounts. Never remove a workspace or an unrelated scope.
     if(!groupEmpty(plan.roles.work)||!groupEmpty(plan.roles.auxiliary)||!groupEmpty(linuxExecutionDomainLimit(plan)))throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    await this.disposeTemporaryVolumes(record,plan)
+  }
+  private async disposeTemporaryVolumes(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<void> {
     const directory=this.directory(record)
     if(!fs.existsSync(directory))return
     protectedDirectory(directory)
@@ -214,16 +239,24 @@ export class LinuxExecutionResources implements OpenSandboxResources {
     protectedDirectory(this.installation.runtime_directory)
     return path.join(this.installation.runtime_directory,record.domain_id)
   }
-  private async createRole(parent:ExecutionBackendRoleLimit,record:ExecutionDomainRecord,name:'domain'|'work'|'auxiliary',budget:RoleBudget):Promise<ExecutionBackendRoleLimit> {
-    const unit=parent.parent.slice(0,-6)+'-'+record.domain_id.replace(/-/g,'')+(name==='domain'?'':'-'+name)+'.slice'
+  private async createRole(role:ExecutionBackendRoleLimit):Promise<void> {
+    const unit=role.parent
     if(!/^[a-zA-Z0-9_-]{1,220}\.slice$/.test(unit))throw new ExecutionControlError('NOT_READY')
     await command('/usr/bin/systemctl',['start',unit])
     await command('/usr/bin/systemctl',['set-property','--runtime',unit,'MemoryAccounting=yes','CPUAccounting=yes','TasksAccounting=yes',
-      'MemoryMax='+budget.memory_bytes,'MemorySwapMax=0','TasksMax='+budget.pids,'CPUWeight=100','CPUQuota='+budget.nano_cpus/10000000+'%','CPUQuotaPeriodSec=100ms'])
+      'MemoryMax='+role.memory_bytes,'MemorySwapMax=0','TasksMax='+role.pids,'CPUWeight=100','CPUQuota='+role.nano_cpus/10000000+'%','CPUQuotaPeriodSec=100ms'])
     const group=await command('/usr/bin/systemctl',['show','--property=ControlGroup','--value',unit])
-    if(!group.startsWith(parent.cgroup_path+'/')||!group.endsWith('/'+unit))throw new ExecutionControlError('NOT_READY')
-    const role={...budget,parent:unit,cgroup_path:group};this.role(role)
-    return role
+    if(group!==role.cgroup_path)throw new ExecutionControlError('NOT_READY')
+    this.role(role)
+  }
+  private async assertPreparationIdle(plan:OpenSandboxExecutionPlan):Promise<void> {
+    const expected=new Set([linuxExecutionDomainLimit(plan).parent,plan.roles.work.parent,plan.roles.auxiliary.parent])
+    const output=await command('/usr/bin/systemctl',['show','--property=Id','--property=Job',...expected])
+    for(const block of output.split(/\n\s*\n/)) {
+      const lines=block.split('\n'),id=lines.find(line=>line.startsWith('Id=')),job=lines.find(line=>line.startsWith('Job='))
+      if(lines.length!==2||!id||job!=='Job='||!expected.delete(id.slice(3)))throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    }
+    if(expected.size!==0)throw new ExecutionControlError('OUTCOME_UNKNOWN')
   }
   private role(role:ExecutionBackendRoleLimit):void {
     if(!/^[A-Za-z0-9_-]+\.slice$/.test(role.parent)||!path.isAbsolute(role.cgroup_path)||path.normalize(role.cgroup_path)!==role.cgroup_path||role.cgroup_path==='/')throw new ExecutionControlError('NOT_READY')

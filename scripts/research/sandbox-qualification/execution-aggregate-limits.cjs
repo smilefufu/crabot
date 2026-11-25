@@ -39,7 +39,8 @@ async function main(){
     assert.deepEqual(fs.readdirSync(runtime),[]);check('aggregate_over_instance_profile_rejected_before_preparation')
     const prepared=await resources.prepare(context,{execution_id:record.execution_id,profile_id:'normal',workspace_id:'default'})
     assert.deepEqual(prepared.resources,{memory_bytes:96*MIB,pids:24})
-    plan=await prepared.materialize(record)
+    plan=prepared.plan(record)
+    await prepared.materialize(record,plan)
     const domain=linuxExecutionDomainLimit(plan)
     const expected=[['domain',domain,'35000 100000'],['work',plan.roles.work,'25000 100000'],['auxiliary',plan.roles.auxiliary,'10000 100000']]
     report.limits={}

@@ -16,6 +16,11 @@ function fixture() {
   const plan:OpenSandboxExecutionPlan={version:1,domain_id:record.domain_id,owner:record.owner,execution_id:record.execution_id,commitment_id:record.commitment_id,
     workload_uid:62001,workload_gid:62001,request_json:JSON.stringify({image:{uri:'sha256:'+'c'.repeat(64)},resourceLimits:{disk:'1048576'}}),roles:{work:role('work'),auxiliary:role('auxiliary')}}
   const files=new Map<string,string>(),descriptors=new Map<number,{data:Buffer;offset:number}>();let next=10
+  const directories=new Set([domainPath,...Object.values(plan.roles).map(role=>role.cgroup_path)])
+  vi.spyOn(fs,'lstatSync').mockImplementation(file=>{
+    if(directories.has(String(file).replace(/^\/sys\/fs\/cgroup/,'')))return {isDirectory:()=>true} as fs.Stats
+    throw Object.assign(new Error('missing prepared directory'),{code:'ENOENT'})
+  })
   vi.spyOn(fs,'openSync').mockImplementation(file=>{const data=files.get(String(file));if(data===undefined)throw new Error('missing kernel fact');const fd=next++;descriptors.set(fd,{data:Buffer.from(data),offset:0});return fd})
   vi.spyOn(fs,'fstatSync').mockImplementation(()=>({isFile:()=>true}) as fs.Stats)
   vi.spyOn(fs,'readSync').mockImplementation(((fd:number,buffer:Buffer,offset:number,length:number)=>{const f=descriptors.get(fd)!;const size=Math.min(length,f.data.length-f.offset);f.data.copy(buffer,offset,f.offset,f.offset+size);f.offset+=size;return size}) as typeof fs.readSync)
@@ -49,10 +54,31 @@ function fixture() {
   const platform={container:vi.fn(async(id:string)=>containers.find(item=>item.Id===id)??null)},storage=vi.fn()
   const observer=new LinuxExecutionObserver(platform as unknown as ExecutionOpenSandboxClient,native,(_record,_plan,role)=>role==='work'?mounts:[],storage)
   const inspect=()=>observer.inspect(record,plan,containers.map(item=>({Id:item.Id})))
-  return {record,plan,containers,files,native,platform,storage,observer,inspect,domainPath}
+  return {record,plan,containers,files,native,platform,storage,observer,inspect,domainPath,directories}
 }
 
 describe('Linux native domain observations',()=>{
+  it('checks never-dispatched preparation with a preserved empty domain and not-yet-created roles',()=>{
+    const f=fixture();f.record.sandbox_id=null
+    f.files.set('/sys/fs/cgroup'+f.domainPath+'/cgroup.events','populated 0\nfrozen 0')
+    f.files.set('/sys/fs/cgroup'+f.domainPath+'/memory.current','0')
+    for(const role of Object.values(f.plan.roles))f.directories.delete(role.cgroup_path)
+    expect(f.observer.inspectPreparation(f.record,f.plan)).toMatchObject({state:'stopped',creation_settled:false,ownership_verified:true,resources_reclaimed:true})
+    expect(f.platform.container).not.toHaveBeenCalled();expect(f.native.inspectProcess).not.toHaveBeenCalled()
+  })
+  it.each(['missing_domain','running','missing_fact','residual','known_sandbox'])('does not return prepared resources on %s',change=>{
+    const f=fixture();f.record.sandbox_id=null
+    for(const group of [f.domainPath,...Object.values(f.plan.roles).map(role=>role.cgroup_path)]) {
+      f.files.set('/sys/fs/cgroup'+group+'/cgroup.events','populated 0\nfrozen 0')
+      f.files.set('/sys/fs/cgroup'+group+'/memory.current','0')
+    }
+    if(change==='missing_domain')f.files.delete('/sys/fs/cgroup'+f.domainPath+'/cgroup.events')
+    if(change==='running')f.files.set('/sys/fs/cgroup'+f.domainPath+'/cgroup.events','populated 1\nfrozen 0')
+    if(change==='missing_fact')f.files.delete('/sys/fs/cgroup'+f.plan.roles.work.cgroup_path+'/cgroup.events')
+    if(change==='residual')f.files.set('/sys/fs/cgroup'+f.domainPath+'/memory.current','16384')
+    if(change==='known_sandbox')f.record.sandbox_id='80000000-0000-4000-8000-000000000001'
+    expect(f.observer.inspectPreparation(f.record,f.plan)).toMatchObject({resources_reclaimed:false})
+  })
   it.each([['memory.max','max'],['memory.max','1048576'],['memory.swap.max','1'],['pids.max','max'],['cpu.max','25000 100000']])('requires the aggregate domain %s in addition to both valid role limits',async(name,value)=>{
     const f=fixture()
     f.files.set('/sys/fs/cgroup'+f.domainPath+'/'+name,value)

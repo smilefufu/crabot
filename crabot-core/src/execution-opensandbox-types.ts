@@ -27,3 +27,13 @@ export interface OpenSandboxPlatformPolicy {
   plans_directory: string
   infrastructure: ExecutionBackendRoleLimit
 }
+
+export interface OpenSandboxCreationRecord {
+  version: 1
+  domain_id: string
+  owner: ExecutionResourceOwner
+  execution_id: string
+  commitment_id: string
+  plan_sha256: string
+  phase: 'preparing' | 'prepared' | 'dispatching'
+}
