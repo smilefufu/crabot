@@ -76,23 +76,41 @@ export async function createLinuxExecutionServices(configuration: Configuration,
     parent: item.launch.parent, identity: item.launch.parent_identity }))
   const supervisor = new LinuxExecutionResourceSupervisor(c.state, slots, c.helper, controls)
   const launchers = new Map<number, LinuxExecutionManagedCoreLauncher>()
+  const bindings = new Map<number, Configuration['controls'][number]>()
+  const unavailable = new Map<number, 'OWNER_UNVERIFIED' | 'CONTROL_UNVERIFIED'>()
   for (const item of c.controls) {
-    if (launchers.has(item.account.uid)) throw new ExecutionControlError('NOT_READY')
-    const current = accounts().find(a => a.uid === item.account.uid)
-    if (!current || !['uid','gid','user','home','data_dir','port_offset'].every(key => current[key as keyof Account] === item.account[key as keyof Account])) throw new ExecutionControlError('NOT_READY')
-    const journal = new PrivateExecutionJournal<ReturnType<LinuxExecutionManagedCoreLauncher['snapshot']>>(c.state, 'core-' + item.baseline_id + '.json', 16384)
-    // The profile fixes the binding/capacity; the current registry's enabled flag is checked on every start.
-    const launcher = new LinuxExecutionManagedCoreLauncher({ ...item, account: { ...item.account, enabled: true }, node: c.programs.node,
-      controller_entry: c.programs.controller, core_entry: c.programs.core }, journal, {
-      native: d.native, ledger, assertOwner, qualifyInstallation: () => d.qualifyInstallation(), verifyAccount,
-      prepareParent: async (record, launch) => {
-        assertOwner()
-        if (record.baseline_id !== item.baseline_id || !isDeepStrictEqual(launch, item.launch)) throw new ExecutionControlError('NOT_READY')
-        await supervisor.prepareControl(record.baseline_id);assertOwner();return true
-      },
-    })
-    launchers.set(item.account.uid, launcher)
+    if (bindings.has(item.account.uid)) throw new ExecutionControlError('NOT_READY')
+    bindings.set(item.account.uid, item)
   }
+  const resolveLauncher = (uid: number): LinuxExecutionManagedCoreLauncher | undefined => {
+    assertOwner()
+    const item = bindings.get(uid)
+    if (!item) return undefined
+    // A shared registry read/owner failure must propagate, not become a slot failure.
+    const entries = accounts().filter(a => a.uid === uid), current = entries[0]
+    if (entries.length !== 1 || !['uid','gid','user','home','data_dir','port_offset'].every(key => current[key as keyof Account] === item.account[key as keyof Account])) {
+      unavailable.set(uid, 'OWNER_UNVERIFIED');return undefined
+    }
+    const existing = launchers.get(uid)
+    if (existing) { unavailable.delete(uid);return existing }
+    try {
+      const journal = new PrivateExecutionJournal<ReturnType<LinuxExecutionManagedCoreLauncher['snapshot']>>(c.state, 'core-' + item.baseline_id + '.json', 16384)
+      // Retry only excluded original records; never replace an active in-memory owner.
+      const launcher = new LinuxExecutionManagedCoreLauncher({ ...item, account: { ...item.account, enabled: true }, node: c.programs.node,
+        controller_entry: c.programs.controller, core_entry: c.programs.core }, journal, {
+        native: d.native, ledger, assertOwner, qualifyInstallation: () => d.qualifyInstallation(), verifyAccount,
+        prepareParent: async (record, launch) => {
+          assertOwner()
+          if (record.baseline_id !== item.baseline_id || !isDeepStrictEqual(launch, item.launch)) throw new ExecutionControlError('NOT_READY')
+          await supervisor.prepareControl(record.baseline_id);assertOwner();return true
+        },
+      })
+      assertOwner();launchers.set(uid, launcher);unavailable.delete(uid);return launcher
+    } catch {
+      assertOwner();unavailable.set(uid, 'CONTROL_UNVERIFIED');return undefined
+    }
+  }
+  for (const uid of bindings.keys()) resolveLauncher(uid)
   const admission = new ExecutionResourceAdmission(ledger, c.admission.total, c.admission.per_instance)
   let platform: ExecutionOpenSandboxClient | undefined, backend: ExecutionOpenSandboxBackend | undefined
   try {
@@ -114,11 +132,12 @@ export async function createLinuxExecutionServices(configuration: Configuration,
       return undefined
     }, c.programs.node, c.programs.controller, c.programs.core)
     const authority = new ExecutionControlAuthority(d.native, accounts, c.programs.node, c.programs.core, c.boot_id, births.verify)
-    const startup = new ExecutionStartupControl({ native: d.native, accounts, launchers, domains, ledger, slots, coordinator, assertOwner,
+    const startup = new ExecutionStartupControl({ native: d.native, accounts, launchers: { size: bindings.size, get: resolveLauncher }, domains, ledger, slots, coordinator, assertOwner,
       assertAvailable: (peer, uid, method) => d.assertAvailable(peer, uid, method) })
     const controlServer = new ExecutionControlServer(generation, authority, fd => d.native.inspectPeer(fd), new ExecutionControlDispatch(coordinator), c.wire.control)
     const startupServer = new ExecutionStartupServer(generation, startup, fd => d.native.inspectPeer(fd), c.wire.startup)
-    return { control: controlServer, startup: startupServer, close: async () => {
+    return { control: controlServer, startup: startupServer,
+      get unavailable_instances() { assertOwner();return [...unavailable].map(([uid, reason_code]) => ({ uid, reason_code })) }, close: async () => {
       assertOwner();admission.close();backend!.close();assertOwner()
     } }
   } catch (error) {

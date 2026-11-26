@@ -22,7 +22,7 @@ function verifyDirectory(directory: string): void {
 function openRecord(directory: string, file: string, maxBytes: number): number {
   verifyDirectory(directory)
   if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0 || maxBytes > 64*1024*1024) throw new Error('Execution journal requires a finite byte limit')
-  const fd = fs.openSync(path.join(directory, file), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
+  const fd = fs.openSync(path.join(directory, file), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
   try {
     const info = fs.fstatSync(fd)
     if (!info.isFile() || info.uid !== process.getuid!() || info.mode & 0o077 || info.nlink !== 1 || info.size > maxBytes) {

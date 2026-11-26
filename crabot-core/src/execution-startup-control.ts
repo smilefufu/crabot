@@ -15,7 +15,7 @@ export interface ExecutionStartupContext extends ExecutionStartupActor { isCurre
 interface Dependencies {
   native: { inspectProcess(pid: number): WorkerProcessIdentity | null }
   accounts(): ReadonlyArray<Account>
-  launchers: ReadonlyMap<number, LinuxExecutionManagedCoreLauncher>
+  launchers: Pick<ReadonlyMap<number, LinuxExecutionManagedCoreLauncher>, 'size' | 'get'>
   domains: Pick<DurableExecutionDomainRegistry, 'snapshot' | 'persistenceBlocked'>
   ledger: Pick<DurableExecutionResourceLedger, 'snapshot' | 'persistenceBlocked'>
   slots: Pick<LinuxExecutionSlots, 'snapshot' | 'persistenceBlocked'>
