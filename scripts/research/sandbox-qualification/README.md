@@ -105,3 +105,10 @@ bash -n native_route.sh prepare_osb.sh guest_bootstrap.sh guest_osb_bootstrap.sh
 运行报告分通过、失败、未测；保留初始失败和修正。合成 canary 可以用于私密性负例，不能读取真实私钥/业务凭据。只导出脱敏证据，不导出平台 API key、egress token、VM 私钥或整个 runtime。
 
 结束时先按登记对象停止各路线工作、沙盒、server/engine，核对实际残留；不执行全局 prune、宽泛进程名强杀或删除未知目录。最后通过已绑定的 host_vm 停止专用 VM并确认 Stopped/管理端口收口。保留数据和诊断，清理未知如实记录；不自动重放。第二关真实 Crabot 离线集成须另有明确授权。
+
+
+## 后端集成与终态恢复夹具（2026-11-26）
+
+`platform-runtime-setup.py`、`platform-network-bootstrap.py`、`platform-backend-runtime.cjs`在同一授权独立VM内装配固定专用engine、OpenSandbox、无权slirp、固定slots及两真实UID。`platform-terminal-recovery.cjs`只对原已stopped/C已归还的h记录验证新进程、原生flock与元数据退休；禁止平台请求和业务重放。实际分项通过、初始失败及收尾见文档仓[检查点§15](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)。
+
+这些夹具绑定固定日期、路径、资产和逐文件哈希的Core输入，不是产品安装器或通用复跑CLI。旧夹具与新契约不兼容时必须重新核对并冻结输入，不能直接用新dist覆盖旧实测材料。退休观察超时仍是失败；只有实际内核证明及原租约匹配后才清元数据，不能按经过时间推定已回收。完整Core、批量受管启动、稳定复用时延及全链尚未通过。
