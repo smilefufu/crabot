@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { requestSystemExecution, assertManagedSystemController, reconcileManagedCoreState, invokeManagedCore, verifyManagedSystemCoreStartup } from '../system-execution-control.mjs'
+import { requestSystemExecution, assertManagedSystemController, reconcileManagedCoreState, invokeManagedCore, verifyManagedSystemCoreStartup, assertManagedSystemExecutionReady } from '../system-execution-control.mjs'
 import { systemMaintenanceAllowsServiceStart } from '../system-context.mjs'
 
 const entry = { uid: 62001, data_dir: '/srv/employee-a' }
@@ -85,4 +85,29 @@ test('direct MM checks its own root-authorized birth, independently of controlle
   await assert.rejects(verifyManagedSystemCoreStartup(process.cwd(), { required: true, entry, open: async () => ({
     call: async () => ({ owner: { instance_id: 'b'.repeat(64), runtime_id: 'd'.repeat(64) }, state: 'ready' }),close: () => {},
   }) }), { code: 'CRABOT_EXECUTION_UNAVAILABLE' })
+})
+
+test('business readiness requires a fresh ready result for the original Core runtime, and closes every channel', async () => {
+  const original = { owner: { instance_id, runtime_id: 'd'.repeat(64) }, state: 'not_ready' }
+  const valid = { owner: { ...original.owner }, state: 'ready', reason_codes: [] }
+  for (const result of [valid, { ...valid, state: 'not_ready' }, { ...valid, state: 'unknown' },
+    { ...valid, owner: { ...valid.owner, runtime_id: 'e'.repeat(64) } },
+    { ...valid, owner: { ...valid.owner, instance_id: 'b'.repeat(64) } },
+    { ...valid, reason_codes: ['BACKEND_UNAVAILABLE'] }, { ...valid, reason_codes: undefined }]) {
+    let calls = 0, closed = 0
+    const pending = assertManagedSystemExecutionReady(process.cwd(), original, { entry, open: async () => ({
+      call: async request => { calls++;assert.deepEqual(request, { method: 'get_status' });return result },close: () => closed++,
+    }) })
+    if (result === valid) await pending
+    else await assert.rejects(pending, { code: 'CRABOT_EXECUTION_UNAVAILABLE' })
+    assert.equal(calls, 1);assert.equal(closed, 1)
+  }
+})
+
+test('business readiness does not replay or retry a failed root query and does not reveal backend text', async () => {
+  let calls = 0, closed = 0
+  await assert.rejects(assertManagedSystemExecutionReady(process.cwd(), { owner: { instance_id, runtime_id: 'd'.repeat(64) } }, {
+    entry, open: async () => ({ call: async () => { calls++;throw new Error('backend-secret') },close: () => closed++ }),
+  }), error => error.code === 'CRABOT_EXECUTION_UNAVAILABLE' && !error.message.includes('backend-secret'))
+  assert.equal(calls, 1);assert.equal(closed, 1)
 })

@@ -211,6 +211,8 @@ interface EventSubscription {
 export interface ModuleManagerOptions {
   transport?: 'ipc'
   confirmOrphanTermination?: (candidate: OrphanTerminationCandidate) => Promise<boolean>
+  /** Trusted startup hook; never provided by an RPC or module definition. */
+  assertExecutionReady?: () => Promise<void>
 }
 
 // Internal maintenance observations; not an RPC payload or a global exit receipt.
@@ -449,6 +451,7 @@ export class ModuleManager {
   private stopPromise: Promise<void> | null = null
   private readonly logsDir: string
   private readonly dataDir: string
+  private readonly assertExecutionReady?: () => Promise<void>
 
   constructor(
     config: Partial<ModuleManagerConfig> = {},
@@ -457,6 +460,7 @@ export class ModuleManager {
   ) {
     this.config = { ...DEFAULT_CONFIG, ...config }
     this.useIpc = options.transport === 'ipc'
+    this.assertExecutionReady = options.assertExecutionReady
     if (this.config.hotplug_allowed_types.includes('agent')) {
       throw new Error('Invalid Module Manager config: hotplug_allowed_types must not contain reserved type "agent"')
     }
@@ -1162,10 +1166,19 @@ export class ModuleManager {
   }
 
   private assertCoreLifecycleInput(moduleId: ModuleId, entryOverride?: string, env?: Record<string, string>): void {
-    if (moduleId !== 'crabot-agent') return
+    if (moduleId !== 'crabot-agent' && !(this.assertExecutionReady && moduleId === 'admin-web')) return
     if (entryOverride !== undefined || (env !== undefined && Object.keys(env).length > 0)) {
-      throw Object.assign(new Error('Core Agent executable and environment are immutable'), { code: 'MODULE_MANAGER_CORE_MODULE_IMMUTABLE' })
+      const message = moduleId === 'crabot-agent' ? 'Core Agent executable and environment are immutable' : 'Protected management executable and environment are immutable'
+      throw Object.assign(new Error(message), { code: 'MODULE_MANAGER_CORE_MODULE_IMMUTABLE' })
     }
+  }
+
+  private async assertModuleExecutionReady(moduleId: ModuleId): Promise<void> {
+    if (!this.assertExecutionReady) return
+    const runtime = this.modules.get(moduleId)
+    const management = this.config.modules.find(module => module.module_id === 'admin-web' && module.module_type === 'admin')
+    if (moduleId === 'admin-web' && management && runtime?.module_type === 'admin' && !runtime.is_installed) return
+    await this.assertExecutionReady()
   }
 
   private revokeRuntimeBearer(moduleId: ModuleId): void {
@@ -1182,6 +1195,10 @@ export class ModuleManager {
     this.assertManagementOnlyAllowed(params.module_id)
     this.assertAgentLifecycleAllowed(params.module_id)
     this.assertCoreLifecycleInput(params.module_id, params.entry_override, params.env)
+    this.assertWorkspaceStartAllowed(params.module_id)
+    if (this.assertExecutionReady) await this.assertModuleExecutionReady(params.module_id)
+    this.assertLifecycleRequestsAllowed()
+    this.assertManagementOnlyAllowed(params.module_id)
     this.assertWorkspaceStartAllowed(params.module_id)
     const trackingId = generateId()
     this.cancelAutoRestart(params.module_id)
@@ -1228,6 +1245,10 @@ export class ModuleManager {
     this.assertManagementOnlyAllowed(params.module_id)
     this.assertAgentLifecycleAllowed(params.module_id)
     this.assertCoreLifecycleInput(params.module_id, undefined, params.env)
+    this.assertWorkspaceStartAllowed(params.module_id)
+    if (this.assertExecutionReady) await this.assertModuleExecutionReady(params.module_id)
+    this.assertLifecycleRequestsAllowed()
+    this.assertManagementOnlyAllowed(params.module_id)
     this.assertWorkspaceStartAllowed(params.module_id)
     const trackingId = generateId()
     this.revokeRuntimeBearer(params.module_id)
@@ -4773,6 +4794,7 @@ export class ModuleManager {
     this.assertManagementOnlyAllowed(moduleId)
     this.assertAgentLifecycleAllowed(moduleId)
     this.assertCoreLifecycleInput(moduleId, entryOverride, envOverride)
+    if (this.assertExecutionReady) await this.assertModuleExecutionReady(moduleId)
     await this.assertWorkspaceProcessStartAllowed(moduleId, validationPermit, restorationGuard)
     const runtime = this.modules.get(moduleId)
     if (!runtime) {
@@ -4849,6 +4871,10 @@ export class ModuleManager {
     }
 
     await this.assertWorkspaceProcessStartAllowed(moduleId, validationPermit, restorationGuard)
+    if (this.assertExecutionReady) await this.assertModuleExecutionReady(moduleId)
+    this.assertLifecycleRequestsAllowed()
+    this.assertManagementOnlyAllowed(moduleId)
+    this.assertWorkspaceProcessStartCurrent(moduleId, validationPermit, restorationGuard)
     runtime.status = 'starting'
     runtime.health_check_failures = 0
 
@@ -4921,6 +4947,8 @@ export class ModuleManager {
     let runtimeGate: { child: ChildProcess; ready(): Promise<unknown>; start(input: unknown): Promise<unknown>; observe(): Promise<unknown>; close(): void } | undefined
     let proc: ChildProcess
     try {
+      this.assertLifecycleRequestsAllowed()
+      this.assertManagementOnlyAllowed(moduleId)
       this.assertWorkspaceProcessStartCurrent(moduleId, validationPermit, restorationGuard)
       if (recoveryId) {
         runtimeGate = require('../../scripts/lib/workspace-runtime-gate.mjs').createWorkspaceRuntimeGate({ transport: pipe ? 'pipe' : ipc ? 'ipc' : undefined })
@@ -5459,6 +5487,12 @@ export class ModuleManager {
     }
 
     if (this.workspaceRecoveryPaused(runtime.module_id)) return
+
+    if (this.assertExecutionReady) {
+      try { await this.assertModuleExecutionReady(runtime.module_id) }
+      catch { return }
+      if (this.isShuttingDown || this.workspaceRecoveryPaused(runtime.module_id)) return
+    }
 
     const decision = scheduleRestart(runtime.restart_history ?? { attempts: [] }, Date.now())
     runtime.restart_history = decision.next_history

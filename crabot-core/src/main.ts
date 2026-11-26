@@ -164,6 +164,8 @@ async function main(): Promise<void> {
   }, DATA_DIR, {
     confirmOrphanTermination,
     transport: 'ipc',
+    assertExecutionReady: managedSystem ? () => require('../../scripts/lib/system-execution-control.mjs')
+      .assertManagedSystemExecutionReady(CRABOT_ROOT, managedSystem) : undefined,
   })
 
   // 优雅关闭

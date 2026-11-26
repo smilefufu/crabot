@@ -44,6 +44,22 @@ export async function verifyManagedSystemCoreStartup(root, { required, entry, op
   }
 }
 
+/** Business readiness is fresh and bound to this exact Core run, independently of its birth proof. */
+export async function assertManagedSystemExecutionReady(root, original, { entry, open } = {}) {
+  cliLocation.assertSelectedCli(root)
+  const bound = entry ?? applySystemUserBinding(ownSystemEntry())
+  let client
+  try {
+    client = await (open ?? (() => connectExecutionControl('/run/crabot-execution-control', native.inspectPeerCredentials,
+      { ...limits, requestMs: 2000 })))()
+    const status = await client.call({ method: 'get_status' })
+    if (original?.owner?.instance_id !== instance(bound) || !/^[a-f0-9]{64}$/.test(original?.owner?.runtime_id)
+      || status?.owner?.instance_id !== original.owner.instance_id || status.owner.runtime_id !== original.owner.runtime_id
+      || status.state !== 'ready' || !Array.isArray(status.reason_codes) || status.reason_codes.length !== 0) throw unavailable()
+  } catch { throw unavailable() }
+  finally { client?.close() }
+}
+
 /** Fixed request channel only. It never accepts a program, environment or host path. */
 export async function requestSystemExecution(entry, request, { open = connect } = {}) {
   let client
