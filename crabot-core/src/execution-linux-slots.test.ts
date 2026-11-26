@@ -45,6 +45,13 @@ function fixture() {
 }
 
 describe.skipIf(process.platform === 'win32')('durable fixed execution resource slots', () => {
+  it('claims only the selected idle baseline and never substitutes a different owner or slot',()=>{
+    const f=fixture(),record=f.create()
+    expect(f.slots.claim(record,'slot-b')).toBeNull();expect(f.slots.claim(record,'missing')).toBeNull()
+    expect(f.slots.snapshot().slots.every(slot=>slot.lease===null)).toBe(true)
+    expect(f.slots.claim(record,'slot-a')!.baseline_id).toBe('slot-a')
+    expect(f.slots.snapshot().slots.find(slot=>slot.instance_id==='b')!.lease).toBeNull()
+  })
   it('persists an exclusive lease before any factory can increase its limits; a full slot never grows the inventory', () => {
     const f = fixture(), first = f.create(), slot = f.slots.claim(first)!
     expect(f.disk().slots[0].lease).toMatchObject({ domain_id: first.domain_id, state: 'assigned', resource_floor: null })

@@ -3,9 +3,11 @@ import { execFile } from 'node:child_process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LinuxExecutionResources } from './execution-linux-resources.js'
 import { linuxExecutionDomainLimit } from './execution-linux-observer.js'
-import type { ExecutionDomainRecord } from './execution-domain-types.js'
-import type { OpenSandboxExecutionPlan } from './execution-opensandbox-types.js'
+import type { ExecutionDomainRecord, ExecutionResourceFloorEvidence } from './execution-domain-types.js'
+import type { OpenSandboxExecutionPlan, LinuxExecutionResourceSlot } from './execution-opensandbox-types.js'
 import type { ExecutionOpenSandboxClient } from './execution-opensandbox-client.js'
+import type { LinuxExecutionSlots } from './execution-linux-slots.js'
+import type { LinuxExecutionResourceSupervisor } from './execution-linux-resource-supervisor.js'
 
 vi.mock('node:child_process',()=>({execFile:vi.fn()}))
 afterEach(()=>{vi.restoreAllMocks();vi.useRealTimers()})
@@ -13,8 +15,8 @@ afterEach(()=>{vi.restoreAllMocks();vi.useRealTimers()})
 function fixture() {
   vi.spyOn(process,'platform','get').mockReturnValue('linux');vi.spyOn(process,'getuid').mockReturnValue(0)
   const record:ExecutionDomainRecord={domain_id:'70000000-0000-4000-8000-000000000001',owner:{instance_id:'a',runtime_id:'one'},
-    execution_id:'work',commitment_id:'commit',sandbox_id:null,state:'stopped',stop_requested:true}
-  const unit='crabot-a-'+record.domain_id.replace(/-/g,''),group='/crabot.slice/crabot-a.slice/'+unit+'.slice'
+    execution_id:'work',commitment_id:'commit',sandbox_id:null,state:'stopping',stop_requested:true}
+  const unit='crabot-a-slot-'+record.domain_id.replace(/-/g,''),group='/crabot.slice/crabot-a.slice/crabot-a-slot.slice/'+unit+'.slice'
   const role=(name:string)=>({parent:unit+'-'+name+'.slice',cgroup_path:group+'/'+unit+'-'+name+'.slice',memory_bytes:1048576,nano_cpus:250000000,pids:16})
   const plan:OpenSandboxExecutionPlan={version:1,domain_id:record.domain_id,owner:{...record.owner},execution_id:record.execution_id,
     commitment_id:record.commitment_id,request_json:'{}',workload_uid:62001,workload_gid:62001,roles:{work:role('work'),auxiliary:role('auxiliary')}}
@@ -49,38 +51,87 @@ function fixture() {
       const output=args.filter(arg=>!arg.startsWith('--')&&arg!=='show').map(unit=>Object.entries(facts.get(unit)!).map(([key,value])=>key+'='+value).join('\n')).join('\n\n')
       callback(null,showOutput?showOutput(output):output)
     }else if(args[0]==='stop') {
-      if(stopFailure)callback(new Error('stop failed'),'')
+      if(stopFailure)callback(Object.assign(new Error('stop failed'),{code:1}),'')
       else{stopped.push(args[1]);collect(args[1]);callback(null,'')}
     }else throw new Error('unexpected systemctl operation')
     return {} as ReturnType<typeof execFile>
   }) as typeof execFile)
+  const slot:LinuxExecutionResourceSlot={baseline_id:'a0000000-0000-4000-8000-000000000001',instance_id:'a',
+    parent:{parent:'crabot-a-slot.slice',cgroup_path:'/crabot.slice/crabot-a.slice/crabot-a-slot.slice',memory_bytes:1048576,pids:1,nano_cpus:500000000},
+    identity:{boot_id:'a0000000-0000-4000-8000-000000000002',cgroup_inode:'101',invocation_id:'a'.repeat(32)},
+    lease:{lease_id:'c0000000-0000-4000-8000-000000000001',domain_id:record.domain_id,owner:{...record.owner},execution_id:record.execution_id,
+      commitment_id:record.commitment_id,resources:{memory_bytes:2097152,pids:32},state:'assigned',resource_floor:null}}
+  let floor:ExecutionResourceFloorEvidence|null=null,reusable=true
+  const reclaim=vi.fn(()=>{slot.lease!.state='reclaiming';return structuredClone(slot)})
+  const seal=vi.fn((_record:ExecutionDomainRecord,value:ExecutionResourceFloorEvidence)=>{slot.lease!.state='sealed';slot.lease!.resource_floor=value;return structuredClone(slot)})
+  const complete=vi.fn(()=>{slot.lease=null;return true})
+  const slots={lookup:()=>slot.lease?structuredClone(slot):null,reclaim,seal,complete,persistenceBlocked:false} as unknown as LinuxExecutionSlots
+  const reclaimNative=vi.fn(async()=>{floor={baseline_id:slot.baseline_id,lease_id:slot.lease!.lease_id,identity:{...slot.identity},
+    limit:{memory_bytes:slot.parent.memory_bytes,pids:slot.parent.pids},memory_current_bytes:8};return {state:'sealed',resource_floor:floor}})
+  const supervisor={reconcile:vi.fn(async()=>floor?{state:'sealed'}:{state:'active'}),run:reclaimNative,
+    verifyActive:vi.fn(async()=>{}),verifyStopped:vi.fn(async()=>({floor,reusable})),verifyFloor:vi.fn(async()=>{if(!floor)throw new Error('missing floor');return {floor,reusable}})} as unknown as LinuxExecutionResourceSupervisor
   const resources=new LinuxExecutionResources({runtime_directory:'/run/cqresources',image:'sha256:'+'1'.repeat(64),arch:'arm64'},
-    {account:()=>undefined,profile:()=>undefined},{} as ExecutionOpenSandboxClient,{inspectPeer:()=>null,inspectProcess:()=>null})
-  return {record,plan,roles,nodes,files,facts,commands,stopped,resources,collect,fragment,directory,
+    {account:()=>undefined,profile:()=>undefined},{} as ExecutionOpenSandboxClient,{inspectPeer:()=>null,inspectProcess:()=>null},slots,supervisor)
+  return {record,plan,roles,nodes,files,facts,commands,stopped,resources,collect,fragment,directory,slot,reclaim,seal,complete,reclaimNative,supervisor,
+    reuse:(value:boolean)=>{reusable=value},
     keep:()=>{keepFragment=true},failStop:()=>{stopFailure=true},alterOutput:(change:(output:string)=>string)=>{showOutput=change}}
 }
 
 describe('Linux execution transient unit retirement',()=>{
+  it('seals only after original task definitions disappear and completes only after the domain is terminal',async()=>{
+    const f=fixture()
+    f.reclaimNative.mockImplementationOnce(async()=>{
+      expect(f.roles.every(role=>!f.nodes.has('/sys/fs/cgroup'+role.cgroup_path)&&!f.nodes.has('/run/systemd/transient/'+role.parent))).toBe(true)
+      throw new Error('fixture reclaim still pending')
+    })
+    await expect(f.resources.reclaim(f.record,f.plan)).rejects.toThrow('fixture reclaim still pending')
+    expect(f.seal).not.toHaveBeenCalled();expect(f.complete).not.toHaveBeenCalled()
+    const evidence=await f.resources.reclaim(f.record,f.plan)
+    expect(evidence).toMatchObject({state:'stopped',resources_reclaimed:true,resource_floor:{memory_current_bytes:8}})
+    expect(f.complete).not.toHaveBeenCalled()
+    await expect(f.resources.retire(f.record,f.plan)).rejects.toThrow('NOT_READY')
+    await f.resources.retire({...f.record,state:'stopped'},f.plan)
+    expect(f.complete).toHaveBeenCalledOnce()
+    f.commands.length=0
+    await f.resources.retire({...f.record,state:'stopped'},f.plan)
+    expect(f.commands).toEqual([]);expect(f.complete).toHaveBeenCalledOnce()
+  })
+
+  it('bounds post-credit controller collection to one helper per explicit retry and keeps the original lease if still dying',async()=>{
+    const f=fixture();await f.resources.reclaim(f.record,f.plan)
+    f.reuse(false);f.reclaimNative.mockClear()
+    await expect(f.resources.retire({...f.record,state:'stopped'},f.plan)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.reclaimNative).toHaveBeenCalledOnce();expect(f.complete).not.toHaveBeenCalled()
+    expect(f.slot.lease).toMatchObject({state:'sealed',domain_id:f.record.domain_id})
+    f.reuse(true);await f.resources.retire({...f.record,state:'stopped'},f.plan)
+    expect(f.reclaimNative).toHaveBeenCalledOnce();expect(f.complete).toHaveBeenCalledOnce()
+  })
+
+  it('does not reuse a historical floor or touch definitions while the original helper remains unknown',async()=>{
+    const f=fixture();vi.mocked(f.supervisor.reconcile).mockRejectedValueOnce(new Error('original helper not settled'))
+    await expect(f.resources.reclaim(f.record,f.plan)).rejects.toThrow('original helper not settled')
+    expect(f.stopped).toEqual([]);expect(f.seal).not.toHaveBeenCalled();expect(f.complete).not.toHaveBeenCalled()
+  })
   it('stops only the original empty work, auxiliary and aggregate units',async()=>{
     const f=fixture();f.nodes.set('/run/systemd/transient/crabot-b.slice',f.fragment)
-    await f.resources.retire(f.record,f.plan)
+    await f.resources.reclaim(f.record,f.plan)
     expect(f.stopped).toEqual(f.roles.map(role=>role.parent));expect(f.nodes.has('/run/systemd/transient/crabot-b.slice')).toBe(true)
     expect(f.commands.every(call=>call.file==='/usr/bin/systemctl'&&['show','stop'].includes(call.args[0]))).toBe(true)
     expect(f.commands[0].args.slice(1,6)).toEqual(['--property=Id','--property=Job','--property=Transient','--property=FragmentPath','--property=ControlGroup'])
   })
   it('does not reload or recreate already collected units when retirement is repeated',async()=>{
-    const f=fixture();await f.resources.retire(f.record,f.plan);f.commands.length=0
-    await f.resources.retire(f.record,f.plan);expect(f.commands).toEqual([])
+    const f=fixture();await f.resources.reclaim(f.record,f.plan);f.commands.length=0
+    await f.resources.reclaim(f.record,f.plan);expect(f.commands).toEqual([])
   })
   it.each(['state','domain','instance','runtime','execution','commitment'] as const)('rejects changed %s identity before touching systemd',async change=>{
     const f=fixture()
-    if(change==='state')f.record.state='unknown'
+    if(change==='state')f.record.state='preparing'
     if(change==='domain')f.record.domain_id='70000000-0000-4000-8000-000000000002'
     if(change==='instance')f.record.owner.instance_id='b'
     if(change==='runtime')f.record.owner.runtime_id='two'
     if(change==='execution')f.record.execution_id='other'
     if(change==='commitment')f.record.commitment_id='other'
-    await expect(f.resources.retire(f.record,f.plan)).rejects.toMatchObject({code:'NOT_READY'});expect(f.commands).toEqual([])
+    await expect(f.resources.reclaim(f.record,f.plan)).rejects.toMatchObject({code:change==='state'?'OUTCOME_UNKNOWN':'NOT_READY'});expect(f.commands).toEqual([])
   })
   it.each(['not_transient','fragment_path','group','job','populated','symlink','writable','hardlink','control_dropin'] as const)('rejects unsafe %s facts for the last role before stopping any role',async change=>{
     const f=fixture(),role=f.roles[2],fact=f.facts.get(role.parent)!,file=f.nodes.get(fact.FragmentPath)!
@@ -93,24 +144,24 @@ describe('Linux execution transient unit retirement',()=>{
     if(change==='writable')f.nodes.set(fact.FragmentPath,{...file,mode:0o100666} as fs.Stats)
     if(change==='hardlink')f.nodes.set(fact.FragmentPath,{...file,nlink:2} as fs.Stats)
     if(change==='control_dropin')f.nodes.set('/run/systemd/system.control/'+role.parent+'.d',f.directory)
-    await expect(f.resources.retire(f.record,f.plan)).rejects.toMatchObject({code:'OUTCOME_UNKNOWN'});expect(f.stopped).toEqual([])
+    await expect(f.resources.reclaim(f.record,f.plan)).rejects.toMatchObject({code:'OUTCOME_UNKNOWN'});expect(f.stopped).toEqual([])
   })
   it.each(['missing','duplicate','malformed'])('rejects %s systemd output before stopping',async change=>{
     const f=fixture();f.alterOutput(output=>change==='missing'?output.replace('Job=\n',''):change==='duplicate'?output+'\n\n'+output:output.replace('Job=','broken'))
-    await expect(f.resources.retire(f.record,f.plan)).rejects.toMatchObject({code:'OUTCOME_UNKNOWN'});expect(f.stopped).toEqual([])
+    await expect(f.resources.reclaim(f.record,f.plan)).rejects.toMatchObject({code:'OUTCOME_UNKNOWN'});expect(f.stopped).toEqual([])
   })
   it('preserves definitions on a stop error without trying another command or manual deletion',async()=>{
     const f=fixture();f.failStop()
-    await expect(f.resources.retire(f.record,f.plan)).rejects.toMatchObject({code:'NOT_READY'})
+    await expect(f.resources.reclaim(f.record,f.plan)).rejects.toMatchObject({code:'NOT_READY'})
     expect(f.stopped).toEqual([]);expect(f.roles.every(role=>f.nodes.has('/run/systemd/transient/'+role.parent))).toBe(true)
     expect(f.commands.filter(call=>call.args[0]==='stop')).toHaveLength(1)
   })
   it('bounds delayed metadata collection, retaining failure until an exact retry observes collection',async()=>{
     vi.useFakeTimers();const f=fixture();f.keep()
-    const result=expect(f.resources.retire(f.record,f.plan)).rejects.toMatchObject({code:'OUTCOME_UNKNOWN'})
+    const result=expect(f.resources.reclaim(f.record,f.plan)).rejects.toMatchObject({code:'OUTCOME_UNKNOWN'})
     await vi.advanceTimersByTimeAsync(5000);await result
     expect(f.stopped).toHaveLength(3);expect(f.roles.every(role=>f.nodes.has('/run/systemd/transient/'+role.parent))).toBe(true)
     for(const role of f.roles)f.nodes.delete('/run/systemd/transient/'+role.parent)
-    f.commands.length=0;await f.resources.retire(f.record,f.plan);expect(f.commands).toEqual([])
+    f.commands.length=0;await f.resources.reclaim(f.record,f.plan);expect(f.commands).toEqual([])
   })
 })

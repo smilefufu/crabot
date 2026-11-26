@@ -25,13 +25,27 @@ function fixture() {
   const releasePreparation=vi.fn()
   const backend:ExecutionDomainBackend={prepare:vi.fn(async()=>({resources:{memory_bytes:600,pids:1},releasePreparation,
     create:async(record:ExecutionDomainRecord,_remember:(id:string)=>ExecutionDomainRecord,begin:()=>void)=>{begin();return create(record)}})),observe:vi.fn(async record=>proof(record)),
-    stop:vi.fn(async record=>proof(record,'stopped')),write:vi.fn(async()=>{}),read:vi.fn(async()=>({chunks:[],next_offset:0,eof:false,exit_code:null})),retire:vi.fn(async()=>{})}
+    stop:vi.fn(async record=>proof(record,'stopped')),prepareResourceReturn:vi.fn(async record=>proof(record,'stopped')),
+    write:vi.fn(async()=>{}),read:vi.fn(async()=>({chunks:[],next_offset:0,eof:false,exit_code:null})),retire:vi.fn(async()=>{})}
   const policy=vi.fn(async()=>({state:'ready' as const,reason_codes:[]}))
   const coordinator=new ExecutionDomainCoordinator(ledger,domains,admission,backend,policy,5000)
   return {directory,ledger,domains,admission,context,request,backend,policy,coordinator,create,releasePreparation,expire:()=>{current=false}}
 }
 
 describe.skipIf(process.platform==='win32')('durable real-backend dispatch ordering',()=>{
+  it('shares one terminal retirement retry so duplicate stops cannot reclaim or clear a replacement concurrently',async()=>{
+    const f=fixture(),record=await f.coordinator.create(f.context,f.request)
+    vi.mocked(f.backend.retire).mockRejectedValueOnce(new Error('metadata pending'))
+    await expect(f.coordinator.stop(f.context,record)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.ledger.used()).toEqual({memory_bytes:0,pids:0})
+    let finish!:()=>void
+    const wait=new Promise<void>(resolve=>{finish=resolve})
+    vi.mocked(f.backend.retire).mockClear().mockImplementation(async()=>wait)
+    const first=f.coordinator.stop(f.context,record),second=f.coordinator.stop(f.context,record)
+    try{expect(f.backend.retire).toHaveBeenCalledOnce()}finally{finish()}
+    await Promise.all([first,second])
+    expect(f.ledger.used()).toEqual({memory_bytes:0,pids:0})
+  })
   it('returns only the current unstarted commitment when pure backend planning fails',async()=>{
     const f=fixture(),releasePreparation=vi.fn()
     const prepared={resources:{memory_bytes:600,pids:1},create:async()=>{throw new Error('pure plan rejected')},releasePreparation}
@@ -96,10 +110,13 @@ describe.skipIf(process.platform==='win32')('durable real-backend dispatch order
     const domains=new DurableExecutionDomainRegistry(f.directory,ledger,32768),admission=new ExecutionResourceAdmission(ledger,8,4);admissions.push(admission)
     const recovered=new ExecutionDomainCoordinator(ledger,domains,admission,f.backend,f.policy,5000)
     expect(ledger.used()).toEqual({memory_bytes:600,pids:1})
-    vi.mocked(f.backend.observe).mockResolvedValueOnce(proof(record,'stopped'))
+    vi.mocked(f.backend.prepareResourceReturn).mockImplementationOnce(async actual=>{
+      expect(ledger.used()).toEqual({memory_bytes:600,pids:1})
+      return proof(actual,'stopped')
+    })
     expect((await recovered.stop(f.context,record)).state).toBe('stopped')
     expect(ledger.used()).toEqual({memory_bytes:0,pids:0})
-    expect(f.backend.stop).toHaveBeenCalledTimes(1);expect(f.backend.retire).toHaveBeenCalledOnce()
+    expect(f.backend.stop).toHaveBeenCalledTimes(1);expect(f.backend.prepareResourceReturn).toHaveBeenCalledOnce();expect(f.backend.retire).toHaveBeenCalledOnce()
   })
   it('wakes another waiting instance after exact return even if terminal metadata cleanup fails',async()=>{
     const f=fixture(),record=await f.coordinator.create(f.context,f.request)

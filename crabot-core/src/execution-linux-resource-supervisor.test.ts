@@ -154,6 +154,39 @@ function fixture(kind: 'activate' | 'reclaim' = 'activate') {
 }
 
 describe('durable bounded native resource supervisor', () => {
+  it('can observe a locally unstarted assignment at B but never imports that knowledge into a restored unknown lease',async()=>{
+    const f=fixture(),supervisor=f.open()
+    await supervisor.verifyUnstarted(f.record)
+    f.slot.lease!.state='unknown'
+    await expect(supervisor.verifyUnstarted(f.record)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.commands.every(call=>call.file==='/usr/bin/systemctl'&&call.args[0]==='show')).toBe(true)
+  })
+  it('rechecks the original active slot while allowing its actual running descendants',async()=>{
+    const f=fixture(),supervisor=f.open();await supervisor.run(f.record,'activate')
+    f.files.set(f.target+'/cgroup.events','populated 1\nfrozen 0');f.files.set(f.target+'/cgroup.stat','nr_descendants 3\nnr_dying_descendants 0')
+    await supervisor.verifyActive(f.record)
+    f.unitFacts.get(f.slot.parent.parent)!.InvocationID='c'.repeat(32)
+    await expect(supervisor.verifyActive(f.record)).rejects.toThrow('OUTCOME_UNKNOWN')
+  })
+
+  it('reads a fresh floor after sealing and distinguishes safe credit return from actual controller reuse',async()=>{
+    const f=fixture('reclaim'),supervisor=f.open(),result=await supervisor.run(f.record,'reclaim')
+    f.slot.lease!.state='sealed';f.slot.lease!.resource_floor=result.resource_floor
+    f.files.set(f.target+'/memory.current','1024');f.files.set(f.target+'/cgroup.stat','nr_descendants 0\nnr_dying_descendants 2')
+    expect(await supervisor.verifyFloor(f.record)).toMatchObject({floor:{memory_current_bytes:1024},reusable:false})
+    f.files.set(f.target+'/cgroup.stat','nr_descendants 0\nnr_dying_descendants 0')
+    expect((await supervisor.verifyFloor(f.record)).reusable).toBe(true)
+    f.files.set(f.target+'/memory.max',String(100*1048576))
+    await expect(supervisor.verifyFloor(f.record)).rejects.toThrow('OUTCOME_UNKNOWN')
+  })
+
+  it('does not confuse a retired previous lease receipt with the replacement activation',async()=>{
+    const f=fixture(),supervisor=f.open();await supervisor.run(f.record,'activate')
+    f.slot.lease!.lease_id='c0000000-0000-4000-8000-000000000002'
+    expect(await supervisor.reconcile(f.record)).toBeNull()
+    await expect(supervisor.verifyActive(f.record)).rejects.toThrow('OUTCOME_UNKNOWN')
+  })
+
   it('persists dispatch before launch and actual confirmation before original helper retirement', async () => {
     const f = fixture(), supervisor = f.open(), result = await supervisor.run(f.record, 'activate')
     expect(result.state).toBe('active');expect(f.json(f.dispatchFile).phase).toBe('retired')

@@ -5,12 +5,14 @@ import { randomBytes } from 'node:crypto'
 import type { WorkerProcessIdentity } from 'crabot-shared'
 import type { ExecutionControlContext } from './execution-control-dispatch.js'
 import type { ExecutionControlCreateRequest } from './execution-control-types.js'
-import type { ExecutionDomainRecord } from './execution-domain-types.js'
+import type { ExecutionDomainEvidence, ExecutionDomainRecord } from './execution-domain-types.js'
 import type { ExecutionBackendRoleLimit, OpenSandboxExecutionPlan } from './execution-opensandbox-types.js'
 import type { OpenSandboxResources, PreparedOpenSandboxResources } from './execution-opensandbox-backend.js'
 import { ExecutionOpenSandboxClient } from './execution-opensandbox-client.js'
 import { LinuxExecutionObserver, linuxExecutionDomainLimit, type LinuxExecutionMount } from './execution-linux-observer.js'
 import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
+import { LinuxExecutionSlots } from './execution-linux-slots.js'
+import { LinuxExecutionResourceSupervisor } from './execution-linux-resource-supervisor.js'
 
 interface RoleBudget {memory_bytes:number;nano_cpus:number;pids:number}
 export interface LinuxExecutionProfile {
@@ -45,7 +47,7 @@ interface FixedLinuxInstallation {
   arch:'arm64'|'amd64'
 }
 interface LinuxUnitFacts {Id:string;Job:string;Transient:string;FragmentPath:string;ControlGroup:string}
-interface PreparationScope {pending:number;uncertain:boolean}
+interface PreparationScope {pending:number;uncertain:boolean;unstarted?:boolean}
 const environment={PATH:'/usr/bin:/bin',LANG:'C',SYSTEMD_COLORS:'0',SYSTEMD_PAGER:'cat'}
 const integer=(value:number)=>Number.isSafeInteger(value)&&value>0
 class LinuxCommandFailure extends ExecutionControlError {
@@ -117,9 +119,13 @@ function present(file:string):boolean {
 /** Internal root inventory only. Storage is explicitly prepared; existing home/data are never migrated here. */
 export class LinuxExecutionResources implements OpenSandboxResources {
   private readonly observer:LinuxExecutionObserver
+  private readonly reservations=new Set<string>()
+  private readonly preparationScopes=new Map<string,PreparationScope>()
   constructor(private readonly installation:FixedLinuxInstallation,private readonly inventory:LinuxExecutionInventory,
-    platform:ExecutionOpenSandboxClient,native:NativeInspector) {
+    platform:ExecutionOpenSandboxClient,native:NativeInspector,private readonly slots:LinuxExecutionSlots,
+    private readonly supervisor:LinuxExecutionResourceSupervisor) {
     this.root();protectedDirectory(installation.runtime_directory)
+    if(!slots||!supervisor)throw new ExecutionControlError('NOT_READY')
     if(!/^sha256:[a-f0-9]{64}$/.test(installation.image)||!['arm64','amd64'].includes(installation.arch))throw new Error('Unqualified fixed workload image')
     if(Buffer.byteLength(path.join(installation.runtime_directory,'0'.repeat(36),'io/channel/control.sock'))>107)throw new Error('Execution socket directory exceeds Linux address limit')
     this.observer=new LinuxExecutionObserver(platform,native,(record,plan,role)=>this.mounts(record,plan,role),(record,plan)=>this.verifyStorage(record,plan))
@@ -143,16 +149,28 @@ export class LinuxExecutionResources implements OpenSandboxResources {
     // Capture trusted values before waiting for admission, rather than consulting a mutable caller later.
     const work={...profile.work},auxiliary={...profile.auxiliary},owner={...context.owner},uid=account.uid,gid=account.gid
     const captured={...profile,work,auxiliary},selected={...workspace},parent={...account.parent}
+    if(this.slots.persistenceBlocked||this.supervisor.persistenceBlocked)throw new ExecutionControlError('SERVICE_UNAVAILABLE')
+    const slot=this.slots.snapshot().slots.find(value=>value.instance_id===owner.instance_id&&value.lease===null&&!this.reservations.has(value.baseline_id))
+    if(!slot)throw new ExecutionControlError('CAPACITY_WAIT')
+    if(path.dirname(slot.parent.cgroup_path)!==parent.cgroup_path||slot.parent.memory_bytes+aggregate.memory_bytes>parent.memory_bytes
+      ||slot.parent.pids+aggregate.pids>parent.pids||aggregate.nano_cpus>slot.parent.nano_cpus)throw new ExecutionControlError('NOT_READY')
+    this.reservations.add(slot.baseline_id)
+    let released=false
+    const current=(record:ExecutionDomainRecord)=>{
+      this.root()
+      if(released||!this.reservations.has(slot.baseline_id))throw new ExecutionControlError('NOT_READY')
+      if(record.owner.instance_id!==owner.instance_id||record.owner.runtime_id!==owner.runtime_id||!controlUuid(record.domain_id)||!context.isCurrent())throw new ExecutionControlError('STALE_INSTANCE')
+    }
     const scope:PreparationScope={pending:0,uncertain:false}
     return {resources:{memory_bytes:work.memory_bytes+auxiliary.memory_bytes,pids:work.pids+auxiliary.pids},
-      preparationSettled:()=>scope.pending===0&&!scope.uncertain,releasePreparation:()=>{},plan:record=>{
-      this.root()
-      if(record.owner.instance_id!==owner.instance_id||record.owner.runtime_id!==owner.runtime_id||!controlUuid(record.domain_id)||!context.isCurrent())throw new ExecutionControlError('STALE_INSTANCE')
+      preparationSettled:()=>scope.pending===0&&!scope.uncertain,
+      releasePreparation:()=>{if(!released){released=true;this.reservations.delete(slot.baseline_id)}},plan:record=>{
+      current(record)
       this.workspace(account,selected);this.role(parent)
       const domain=this.directory(record)
       const io=path.join(domain,'io'),runtime=path.join(domain,'runtime')
-      const unit=parent.parent.slice(0,-6)+'-'+record.domain_id.replace(/-/g,'')
-      const domainGroup=parent.cgroup_path+'/'+unit+'.slice'
+      const unit=slot.parent.parent.slice(0,-6)+'-'+record.domain_id.replace(/-/g,'')
+      const domainGroup=slot.parent.cgroup_path+'/'+unit+'.slice'
       const role=(name:'work'|'auxiliary',budget:RoleBudget):ExecutionBackendRoleLimit=>({...budget,parent:unit+'-'+name+'.slice',cgroup_path:domainGroup+'/'+unit+'-'+name+'.slice'})
       const token=randomBytes(32).toString('hex'),execdToken=randomBytes(32).toString('hex')
       const volume=(name:string,source:string,mountPath:string,readOnly=false)=>({name,host:{path:source},mountPath,readOnly})
@@ -167,9 +185,24 @@ export class LinuxExecutionResources implements OpenSandboxResources {
       return {version:1,domain_id:record.domain_id,owner,execution_id:record.execution_id,commitment_id:record.commitment_id,request_json:JSON.stringify(body),
         workload_uid:uid,workload_gid:gid,roles:{work:role('work',work),auxiliary:role('auxiliary',auxiliary)}}
     },materialize:async(record,plan)=>{
-      this.root()
-      if(record.owner.instance_id!==owner.instance_id||record.owner.runtime_id!==owner.runtime_id||!context.isCurrent())throw new ExecutionControlError('STALE_INSTANCE')
+      current(record)
       this.workspace(account,selected);this.role(parent)
+      if(path.dirname(linuxExecutionDomainLimit(plan).cgroup_path)!==slot.parent.cgroup_path)throw new ExecutionControlError('UNAUTHORIZED')
+      const claimed=this.slots.claim(record,slot.baseline_id)
+      if(!claimed)throw new ExecutionControlError('CAPACITY_WAIT')
+      this.preparationScopes.set(record.domain_id,scope)
+      scope.pending++
+      try {
+        scope.unstarted=false
+        const result=await this.supervisor.run(record,'activate')
+        if(result.state!=='active')throw new ExecutionControlError('OUTCOME_UNKNOWN')
+      }catch(error){
+        if(error instanceof ExecutionControlError&&error.code==='CAPACITY_WAIT')scope.unstarted=true
+        else scope.uncertain=true
+        throw error
+      }
+      finally{scope.pending--}
+      current(record)
       const domain=this.directory(record),io=path.join(domain,'io'),runtime=path.join(domain,'runtime')
       fs.mkdirSync(domain,{mode:0o700})
       await this.createRole(linuxExecutionDomainLimit(plan),scope)
@@ -190,16 +223,24 @@ export class LinuxExecutionResources implements OpenSandboxResources {
 
   async inspect(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan,containers:ReadonlyArray<unknown>) {
     this.root()
+    this.originalSlot(record,plan)
+    if(this.roles(plan).every(role=>this.unitCollected(role))) {
+      if(containers.length!==0)throw new ExecutionControlError('OUTCOME_UNKNOWN')
+      return this.stoppedEvidence(record)
+    }
+    await this.supervisor.verifyActive(record)
     const roles=[linuxExecutionDomainLimit(plan),plan.roles.work,plan.roles.auxiliary],facts=await this.unitFacts(roles)
     for(const role of roles)this.transientUnit(role,facts.get(role.parent)!)
-    return this.observer.inspect(record,plan,containers)
+    const evidence=await this.observer.inspect(record,plan,containers)
+    return {...evidence,resources_reclaimed:false,resource_floor:null}
   }
   async inspectPreparation(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan) {
     this.root()
+    this.originalSlot(record,plan)
     await this.assertPreparationIdle(plan)
-    const evidence=this.observer.inspectPreparation(record,plan),directory=this.directory(record)
-    if(mountFact(path.join(directory,'io'))||mountFact(path.join(directory,'runtime')))evidence.resources_reclaimed=false
-    return evidence
+    if(this.roles(plan).every(role=>this.unitCollected(role)))return this.stoppedEvidence(record)
+    const evidence=this.observer.inspectPreparation(record,plan)
+    return {...evidence,resources_reclaimed:false,resource_floor:null}
   }
   async disposePreparation(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<void> {
     const evidence=await this.inspectPreparation(record,plan)
@@ -223,6 +264,8 @@ export class LinuxExecutionResources implements OpenSandboxResources {
 
   async dispose(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<void> {
     this.root()
+    this.originalSlot(record,plan)
+    if(this.roles(plan).every(role=>this.unitCollected(role))){await this.stoppedEvidence(record);return this.disposeTemporaryVolumes(record,plan)}
     // Recheck the complete domain tree before touching ephemeral mounts. Never remove a workspace or an unrelated scope.
     if(!groupEmpty(plan.roles.work)||!groupEmpty(plan.roles.auxiliary)||!groupEmpty(linuxExecutionDomainLimit(plan)))throw new ExecutionControlError('OUTCOME_UNKNOWN')
     await this.disposeTemporaryVolumes(record,plan)
@@ -237,18 +280,64 @@ export class LinuxExecutionResources implements OpenSandboxResources {
       protectedDirectory(target)
       if(mountFact(target)) {
         boundedVolume(target,bytes,inodes,'tmpfs')
-        await command('/usr/bin/umount',['--',target])
+        const scope=this.preparationScope(record)
+        await preparationCommand(scope,'/usr/bin/umount',['--',target])
       }
       fs.rmdirSync(target)
     }
     fs.rmdirSync(directory)
-    // Keep empty kernel parents until the caller has durably stored stopped and returned the exact commitment.
+    // The fixed slot remains charged while its task units are retired and C is sealed.
   }
+
+  async reclaim(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<ExecutionDomainEvidence> {
+    this.root()
+    const slot=this.originalSlot(record,plan),scope=this.preparationScope(record)
+    if(!record.stop_requested||!['stopping','unknown','stopped'].includes(record.state)||scope.pending!==0||scope.uncertain
+      ||present(this.directory(record)))throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    const previous=await this.supervisor.reconcile(record)
+    if(!previous&&slot.lease!.state==='unknown')throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    if(previous)scope.unstarted=false
+    await this.collectRoles(plan,scope)
+    const actual=await this.stoppedEvidence(record)
+    this.slots.reclaim(record,slot.lease!.lease_id)
+    if(!actual.resource_floor){await this.supervisor.run(record,'reclaim');scope.unstarted=false}
+    const evidence=await this.stoppedEvidence(record)
+    if(evidence.resource_floor)this.slots.seal(record,evidence.resource_floor)
+    return evidence
+  }
+
+  async reconcile(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<void> {
+    this.originalSlot(record,plan)
+    const result=await this.supervisor.reconcile(record)
+    const scope=this.preparationScopes.get(record.domain_id)
+    if(result&&scope)scope.unstarted=false
+  }
+
   async retire(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<void> {
     this.root()
     if(record.state!=='stopped'||plan.domain_id!==record.domain_id||plan.owner.instance_id!==record.owner.instance_id||plan.owner.runtime_id!==record.owner.runtime_id
       ||plan.execution_id!==record.execution_id||plan.commitment_id!==record.commitment_id)throw new ExecutionControlError('NOT_READY')
-    const roles=[plan.roles.work,plan.roles.auxiliary,linuxExecutionDomainLimit(plan)]
+    const slot=this.slots.lookup(record)
+    if(!slot)return
+    this.originalSlot(record,plan)
+    if(!this.roles(plan).every(role=>this.unitCollected(role)))throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    await this.supervisor.reconcile(record)
+    let actual=await this.supervisor.verifyFloor(record)
+    if(!actual.reusable) {
+      this.slots.reclaim(record,slot.lease!.lease_id)
+      await this.supervisor.run(record,'reclaim')
+      actual=await this.supervisor.verifyFloor(record)
+    }
+    if(slot.lease!.state==='unknown')this.slots.reclaim(record,slot.lease!.lease_id)
+    this.slots.seal(record,actual.floor)
+    if(!actual.reusable)throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    this.slots.complete(record,slot.lease!.lease_id)
+    this.preparationScopes.delete(record.domain_id)
+  }
+
+  private roles(plan:OpenSandboxExecutionPlan):ExecutionBackendRoleLimit[] {return [plan.roles.work,plan.roles.auxiliary,linuxExecutionDomainLimit(plan)]}
+  private async collectRoles(plan:OpenSandboxExecutionPlan,scope:PreparationScope):Promise<void> {
+    const roles=this.roles(plan)
     const pending=roles.filter(role=>!this.unitCollected(role))
     if(pending.length===0)return
     const facts=await this.unitFacts(pending)
@@ -256,12 +345,35 @@ export class LinuxExecutionResources implements OpenSandboxResources {
       this.transientUnit(role,facts.get(role.parent)!)
       if(present('/sys/fs/cgroup'+role.cgroup_path)&&!groupEmpty(role))throw new ExecutionControlError('OUTCOME_UNKNOWN')
     }
-    for(const role of pending)await command('/usr/bin/systemctl',['stop',role.parent])
+    for(const role of pending)await preparationCommand(scope,'/usr/bin/systemctl',['stop',role.parent])
     const deadline=Date.now()+5000
     while(!roles.every(role=>this.unitCollected(role))) {
       if(Date.now()>=deadline)throw new ExecutionControlError('OUTCOME_UNKNOWN')
       await new Promise(resolve=>setTimeout(resolve,50))
     }
+  }
+
+  private originalSlot(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan) {
+    if(plan.domain_id!==record.domain_id||plan.owner.instance_id!==record.owner.instance_id||plan.owner.runtime_id!==record.owner.runtime_id
+      ||plan.execution_id!==record.execution_id||plan.commitment_id!==record.commitment_id)throw new ExecutionControlError('NOT_READY')
+    const slot=this.slots.lookup(record)
+    if(!slot||path.dirname(linuxExecutionDomainLimit(plan).cgroup_path)!==slot.parent.cgroup_path)throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    return slot
+  }
+  private preparationScope(record:ExecutionDomainRecord):PreparationScope {
+    let scope=this.preparationScopes.get(record.domain_id)
+    if(!scope){scope={pending:0,uncertain:false};this.preparationScopes.set(record.domain_id,scope)}
+    return scope
+  }
+  private async stoppedEvidence(record:ExecutionDomainRecord):Promise<ExecutionDomainEvidence> {
+    const scope=this.preparationScopes.get(record.domain_id)
+    if(scope&&(scope.pending!==0||scope.uncertain))throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    let floor=null
+    if(scope?.unstarted)await this.supervisor.verifyUnstarted(record)
+    else floor=(await this.supervisor.verifyStopped(record)).floor
+    return {domain_id:record.domain_id,owner:{...record.owner},execution_id:record.execution_id,commitment_id:record.commitment_id,sandbox_id:record.sandbox_id,
+      state:'stopped',creation_settled:false,ownership_verified:true,isolation_verified:false,resource_limits_verified:false,
+      resources_reclaimed:floor!==null,resource_floor:floor}
   }
 
   private directory(record:ExecutionDomainRecord):string {

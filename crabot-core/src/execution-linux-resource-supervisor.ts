@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
 import { isDeepStrictEqual } from 'node:util'
-import type { ExecutionDomainRecord } from './execution-domain-types.js'
+import type { ExecutionDomainRecord, ExecutionResourceFloorEvidence } from './execution-domain-types.js'
 import type { LinuxExecutionResourceHelperPolicy, LinuxExecutionResourceOperationRecord, LinuxExecutionResourceOperationRequest,
   LinuxExecutionResourceOperationResult, LinuxExecutionResourceSlot } from './execution-opensandbox-types.js'
 import { LinuxExecutionSlots } from './execution-linux-slots.js'
@@ -167,7 +167,11 @@ export class LinuxExecutionResourceSupervisor {
     const dispatch = this.dispatches.get(slot.baseline_id)
     if (!dispatch) return null
     const { request, phase } = dispatch.value
-    if (request.slot.lease!.lease_id !== slot.lease.lease_id || this.busy.has(slot.baseline_id)) return unknown()
+    if (this.busy.has(slot.baseline_id)) return unknown()
+    if (request.slot.lease!.lease_id !== slot.lease.lease_id) {
+      if (phase === 'retired') return null
+      return unknown()
+    }
     if (phase === 'retired') return structuredClone(dispatch.value.observed_result)
     if (phase === 'prepared') {
       this.save(dispatch, { ...dispatch.value, phase: 'retired' })
@@ -184,6 +188,50 @@ export class LinuxExecutionResourceSupervisor {
       if (!this.finished(facts, request)) return unknown()
       return await this.confirmAndRetire(record, dispatch, facts)
     } finally { this.busy.delete(slot.baseline_id) }
+  }
+
+  async verifyActive(record: ExecutionDomainRecord): Promise<void> {
+    const slot = this.slots.lookup(record), dispatch = slot && this.dispatches.get(slot.baseline_id)
+    if (!slot?.lease || !dispatch || this.busy.has(slot.baseline_id) || dispatch.value.phase !== 'retired'
+      || dispatch.value.request.kind !== 'activate' || dispatch.value.observed_result?.state !== 'active'
+      || !this.collected(dispatch.value.request)) return unknown()
+    this.current(record, dispatch.value.request)
+    await this.target(dispatch.value.request, slot.parent.memory_bytes + slot.lease.resources.memory_bytes,
+      slot.parent.pids + slot.lease.resources.pids, true, false)
+  }
+
+  async verifyUnstarted(record: ExecutionDomainRecord): Promise<void> {
+    const slot = this.slots.lookup(record), dispatch = slot && this.dispatches.get(slot.baseline_id)
+    if (!slot?.lease || !['assigned', 'reclaiming'].includes(slot.lease.state) || slot.lease.resource_floor
+      || this.busy.has(slot.baseline_id) || dispatch && (dispatch.value.phase !== 'retired'
+        || dispatch.value.request.slot.lease!.lease_id === slot.lease.lease_id || !this.collected(dispatch.value.request))) return unknown()
+    const memory = await this.target({ slot, operation_id: '' }, slot.parent.memory_bytes, slot.parent.pids, false)
+    if (memory > slot.parent.memory_bytes) return unknown()
+  }
+
+  async verifyFloor(record: ExecutionDomainRecord): Promise<{ floor: ExecutionResourceFloorEvidence; reusable: boolean }> {
+    const result = await this.verifyStopped(record)
+    if (!result.floor) return unknown()
+    return { ...result, floor: result.floor }
+  }
+
+  async verifyStopped(record: ExecutionDomainRecord): Promise<{ floor: ExecutionResourceFloorEvidence | null; reusable: boolean }> {
+    const slot = this.slots.lookup(record), dispatch = slot && this.dispatches.get(slot.baseline_id)
+    if (!slot?.lease || !dispatch || this.busy.has(slot.baseline_id) || dispatch.value.phase !== 'retired'
+      || !dispatch.value.observed_result
+      || !this.collected(dispatch.value.request)) return unknown()
+    const request = dispatch.value.request, expected = request.slot.lease!, state = dispatch.value.observed_result.state
+    const current = { ...slot, lease: { ...slot.lease, state: expected.state, resource_floor: expected.resource_floor } }
+    if (!isDeepStrictEqual(current, request.slot)) return unknown()
+    if (!['active', 'reclaiming', 'sealed'].includes(state)) return unknown()
+    const sealed = state === 'sealed'
+    const memory = await this.target(request, slot.parent.memory_bytes + (sealed ? 0 : slot.lease.resources.memory_bytes),
+      slot.parent.pids + (sealed ? 0 : slot.lease.resources.pids), state !== 'reclaiming')
+    if (sealed && memory > slot.parent.memory_bytes) return unknown()
+    const dying = flat('/sys/fs/cgroup' + slot.parent.cgroup_path + '/cgroup.stat').get('nr_dying_descendants')
+    if (!/^(0|[1-9][0-9]*)$/.test(dying ?? '') || !Number.isSafeInteger(Number(dying))) return unknown()
+    return { floor: sealed ? { baseline_id: slot.baseline_id, lease_id: slot.lease.lease_id, identity: { ...slot.identity },
+      limit: { memory_bytes: slot.parent.memory_bytes, pids: slot.parent.pids }, memory_current_bytes: memory } : null, reusable: sealed && dying === '0' }
   }
 
   private async launch(request: LinuxExecutionResourceOperationRequest): Promise<void> {
@@ -224,11 +272,11 @@ export class LinuxExecutionResourceSupervisor {
     return structuredClone(observed)
   }
 
-  private async target(request: LinuxExecutionResourceOperationRequest, memory: number, pids: number, marker: boolean): Promise<number> {
+  private async target(request: Pick<LinuxExecutionResourceOperationRequest,'slot'|'operation_id'>, memory: number, pids: number, marker: boolean, empty = true): Promise<number> {
     const { slot } = request, group = '/sys/fs/cgroup' + slot.parent.cgroup_path
     this.limits(slot.parent.cgroup_path, memory, pids, slot.parent.nano_cpus)
     if (read('/proc/sys/kernel/random/boot_id', 64) !== slot.identity.boot_id || fs.statSync(group, { bigint: true }).ino.toString() !== slot.identity.cgroup_inode
-      || flat(group + '/cgroup.events').get('populated') !== '0' || flat(group + '/cgroup.stat').get('nr_descendants') !== '0') return unknown()
+      || empty && (flat(group + '/cgroup.events').get('populated') !== '0' || flat(group + '/cgroup.stat').get('nr_descendants') !== '0')) return unknown()
     const facts = await this.unit(slot.parent.parent)
     this.transient(facts, slot.parent.parent)
     if (facts.get('InvocationID') !== slot.identity.invocation_id || facts.get('ControlGroup') !== slot.parent.cgroup_path || facts.get('Job') !== ''

@@ -27,7 +27,8 @@ function fixture() {
     preparationSettled:vi.fn(()=>true),releasePreparation:vi.fn()}
   const resources:OpenSandboxResources={prepare:vi.fn(async()=>prepared),
     inspect:vi.fn(async actual=>proof(actual)),inspectPreparation:vi.fn(async actual=>({...proof(actual),state:'stopped' as const})),disposePreparation:vi.fn(async()=>{}),
-    bridgeSocket:vi.fn(()=>'/private/domain/control.sock'),waitBridge:vi.fn(async()=>{}),verifyBridgePeer:vi.fn(async()=>{}),dispose:vi.fn(async()=>{}),retire:vi.fn(async()=>{})}
+    bridgeSocket:vi.fn(()=>'/private/domain/control.sock'),waitBridge:vi.fn(async()=>{}),verifyBridgePeer:vi.fn(async()=>{}),dispose:vi.fn(async()=>{}),reconcile:vi.fn(async()=>{}),
+    reclaim:vi.fn(async actual=>({...proof(actual),state:'stopped' as const})),retire:vi.fn(async()=>{})}
   const bridge={write:vi.fn(async()=>{}),read:vi.fn(async()=>({chunks:[],next_offset:0,eof:false,exit_code:null})),close:vi.fn()}
   const connect=vi.spyOn(ExecutionBridgeClient,'connect').mockResolvedValue(bridge as unknown as ExecutionBridgeClient)
   const unknown=vi.fn(),backend=new ExecutionOpenSandboxBackend(directory,platform as unknown as ExecutionOpenSandboxClient,resources,unknown)
@@ -46,6 +47,18 @@ function fixture() {
 }
 
 describe.skipIf(process.platform==='win32')('trusted OpenSandbox lifecycle assembly',()=>{
+  it('reseals a durable stopped domain before a held credit return without platform deletion or business dispatch',async()=>{
+    const f=fixture();f.persist('prepared');f.record.state='stopped';f.record.stop_requested=true
+    expect(await f.backend.prepareResourceReturn(f.record)).toMatchObject({state:'stopped',creation_settled:true})
+    expect(f.resources.reconcile).toHaveBeenCalledOnce();expect(f.resources.reclaim).toHaveBeenCalledOnce()
+    expect(f.platform.deleteSandbox).not.toHaveBeenCalled();expect(f.platform.createSandbox).not.toHaveBeenCalled();expect(f.platform.containers).not.toHaveBeenCalled()
+  })
+
+  it('does not reseal an unconfirmed creator from a restored preparing stage',async()=>{
+    const f=fixture();f.persist('preparing');f.record.state='stopped';f.record.stop_requested=true
+    expect(await f.backend.prepareResourceReturn(f.record)).toMatchObject({state:'unknown',creation_settled:false,resources_reclaimed:false})
+    expect(f.resources.reconcile).not.toHaveBeenCalled();expect(f.resources.reclaim).not.toHaveBeenCalled()
+  })
   it('keeps a rejected preparation unknown if one mutating command may still be outstanding',async()=>{
     const f=fixture();f.prepared.preparationSettled.mockReturnValue(false)
     f.prepared.materialize.mockRejectedValueOnce(new Error('command outcome unknown'))

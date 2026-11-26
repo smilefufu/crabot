@@ -28,6 +28,8 @@ export interface OpenSandboxResources {
   waitBridge(record:ExecutionDomainRecord):Promise<void>
   verifyBridgePeer(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan,fd:number):Promise<void>
   dispose(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<void>
+  reclaim(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<ExecutionDomainEvidence>
+  reconcile(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<void>
   retire(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<void>
 }
 interface Creation {active:boolean;owned:boolean;attempted:boolean;settled:boolean;preparationSettled():boolean}
@@ -110,9 +112,11 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
     const stage=this.creation(record,plan)
     if(this.preDispatch(record,stage)) {
       if(!this.creationSettled(record,stage))return this.uncertain(record)
+      await this.resources.reconcile(record,plan)
       await this.resources.disposePreparation(record,plan)
-      return this.observe(record)
+      return {...await this.resources.reclaim(record,plan),creation_settled:true}
     }
+    if(this.creationSettled(record,stage))await this.resources.reconcile(record,plan)
     if(record.sandbox_id)await this.platform.deleteSandbox(record.sandbox_id)
     const evidence=await this.observe(record)
     if(evidence.state==='stopped'&&evidence.creation_settled&&evidence.ownership_verified) {
@@ -120,7 +124,7 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
       await this.observers.get(record.domain_id)?.catch(()=>{})
       this.bridges.get(record.domain_id)?.close();this.bridges.delete(record.domain_id)
       await this.resources.dispose(record,plan)
-      return this.observe(record)
+      return {...await this.resources.reclaim(record,plan),creation_settled:true}
     }
     return evidence
   }
@@ -132,6 +136,14 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
     this.creation(record,plan)
     await this.resources.retire(record,plan)
     this.creations.delete(record.domain_id)
+  }
+
+  async prepareResourceReturn(record:ExecutionDomainRecord):Promise<ExecutionDomainEvidence> {
+    if(record.state!=='stopped')throw new ExecutionControlError('NOT_READY')
+    const plan=this.load(record),stage=this.creation(record,plan)
+    if(!this.creationSettled(record,stage))return this.uncertain(record)
+    await this.resources.reconcile(record,plan)
+    return {...await this.resources.reclaim(record,plan),creation_settled:true}
   }
 
   async write(context:ExecutionControlContext,record:ExecutionDomainRecord,data:Buffer):Promise<void> {

@@ -7,6 +7,10 @@ import type { ExecutionControlContext } from './execution-control-dispatch.js'
 import type { ExecutionControlCreateRequest } from './execution-control-types.js'
 import type { ExecutionDomainRecord } from './execution-domain-types.js'
 import type { ExecutionOpenSandboxClient } from './execution-opensandbox-client.js'
+import type { LinuxExecutionSlots } from './execution-linux-slots.js'
+import type { LinuxExecutionResourceSupervisor } from './execution-linux-resource-supervisor.js'
+import type { LinuxExecutionResourceSlot } from './execution-opensandbox-types.js'
+import { ExecutionControlError } from './execution-control-protocol.js'
 
 vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
 afterEach(() => { vi.restoreAllMocks() })
@@ -41,32 +45,71 @@ function fixture() {
     record.bytes.copy(buffer, offset, record.offset, record.offset + count);record.offset += count;return count
   }) as typeof fs.readSync)
   vi.spyOn(fs, 'closeSync').mockImplementation(fd => { descriptors.delete(fd) })
-  let finish!: (error: Error) => void
+  let finish!: (error: Error) => void, started!:()=>void
+  const commandStarted=new Promise<void>(resolve=>{started=resolve})
   vi.mocked(execFile).mockImplementation(((_file: string, _args: string[], _options: unknown, callback: (error: Error, stdout: string) => void) => {
-    finish = error => callback(error, '')
+    finish = error => callback(error, '');started()
     return {} as ReturnType<typeof execFile>
   }) as typeof execFile)
+  const slot:LinuxExecutionResourceSlot={baseline_id:'a0000000-0000-4000-8000-000000000001',instance_id:'a',
+    parent:{parent:'crabot-a-slot.slice',cgroup_path:group+'/crabot-a-slot.slice',memory_bytes:memory,pids:1,nano_cpus:500000000},
+    identity:{boot_id:'a0000000-0000-4000-8000-000000000002',cgroup_inode:'101',invocation_id:'a'.repeat(32)},lease:null}
+  const claim=vi.fn((record:ExecutionDomainRecord,baseline:string)=>{
+    expect(baseline).toBe(slot.baseline_id);expect(slot.lease).toBeNull()
+    slot.lease={lease_id:'c0000000-0000-4000-8000-000000000001',domain_id:record.domain_id,owner:{...record.owner},execution_id:record.execution_id,
+      commitment_id:record.commitment_id,resources:{memory_bytes:2*memory,pids:32},state:'assigned',resource_floor:null}
+    return structuredClone(slot)
+  })
+  const slots={snapshot:()=>({version:1,slots:[structuredClone(slot)]}),claim,persistenceBlocked:false} as unknown as LinuxExecutionSlots
+  const activate=vi.fn(async()=>({state:'active'}))
+  const supervisor={run:activate,persistenceBlocked:false} as unknown as LinuxExecutionResourceSupervisor
   const resources = new LinuxExecutionResources({ runtime_directory: '/run/cqresources', image: 'sha256:' + '1'.repeat(64), arch: 'arm64' }, {
     account: () => ({ uid: 62001, gid: 62001, parent: { parent: 'crabot-a.slice', cgroup_path: group, memory_bytes: 16 * memory, pids: 64, nano_cpus: 1000000000 },
       workspaces: new Map([['default', { path: '/volume/work', volume: '/volume', max_bytes: 16 * memory, max_inodes: 128 }]]) }),
     profile: () => ({ work: { memory_bytes: memory, pids: 16, nano_cpus: 250000000 }, auxiliary: { memory_bytes: memory, pids: 16, nano_cpus: 250000000 },
       disk_bytes: memory, runtime_bytes: memory }),
-  }, {} as ExecutionOpenSandboxClient, { inspectPeer: () => null, inspectProcess: () => null })
+  }, {} as ExecutionOpenSandboxClient, { inspectPeer: () => null, inspectProcess: () => null },slots,supervisor)
   const context: ExecutionControlContext = { uid: 62001, peer: { pid: 10, parent: 1, owner: '62001', started: 'boot:start', executable: '/opt/node' },
     owner: { instance_id: 'a', runtime_id: 'one' }, connection_id: 'one', isCurrent: () => true }
   const request: ExecutionControlCreateRequest = { version: 1, id: 1, generation: 'a0000000-0000-4000-8000-000000000001',
     method: 'create_domain', execution_id: 'work', profile_id: 'fixture', workspace_id: 'default' }
   const record: ExecutionDomainRecord = { domain_id: 'b0000000-0000-4000-8000-000000000001', owner: context.owner,
     execution_id: 'work', commitment_id: 'held', sandbox_id: null, state: 'preparing', stop_requested: false }
-  return { resources, context, request, record, finish: (error: Error) => finish(error) }
+  return { resources, context, request, record, slot, claim, activate, commandStarted, finish: (error: Error) => finish(error) }
 }
 
 describe('Linux preparation producer settlement', () => {
+  it('distinguishes finite helper admission from an uncertain launched helper',async()=>{
+    const f=fixture(),prepared=await f.resources.prepare(f.context,f.request),plan=prepared.plan(f.record)
+    f.activate.mockRejectedValueOnce(new ExecutionControlError('CAPACITY_WAIT'))
+    await expect(prepared.materialize(f.record,plan)).rejects.toThrow('CAPACITY_WAIT')
+    expect(prepared.preparationSettled()).toBe(true);expect(execFile).not.toHaveBeenCalled()
+    expect(f.slot.lease).not.toBeNull();prepared.releasePreparation()
+  })
+  it('reserves only one fixed slot without native mutations and releases the reservation idempotently',async()=>{
+    const f=fixture(),first=await f.resources.prepare(f.context,f.request)
+    await expect(f.resources.prepare(f.context,{...f.request,execution_id:'second'})).rejects.toMatchObject({code:'CAPACITY_WAIT'})
+    expect(f.claim).not.toHaveBeenCalled();expect(execFile).not.toHaveBeenCalled();expect(f.activate).not.toHaveBeenCalled()
+    const plan=first.plan(f.record)
+    expect(plan.roles.work.cgroup_path.startsWith(f.slot.parent.cgroup_path+'/')).toBe(true)
+    first.releasePreparation();first.releasePreparation()
+    expect(()=>first.plan(f.record)).toThrow()
+    const replacement=await f.resources.prepare(f.context,f.request);replacement.releasePreparation()
+  })
+
+  it('does not select an occupied slot or grow the trusted inventory',async()=>{
+    const f=fixture();f.claim(f.record,f.slot.baseline_id)
+    await expect(f.resources.prepare(f.context,f.request)).rejects.toMatchObject({code:'CAPACITY_WAIT'})
+    expect(f.activate).not.toHaveBeenCalled();expect(execFile).not.toHaveBeenCalled()
+  })
+
   it.each(['exit', 'not-started', 'timeout', 'signal', 'unknown'] as const)('keeps the correct original settlement on %s', async kind => {
     const f = fixture(), prepared = await f.resources.prepare(f.context, f.request), plan = prepared.plan(f.record)
     expect(prepared.preparationSettled()).toBe(true)
     const known = kind === 'exit' || kind === 'not-started'
     const pending = expect(prepared.materialize(f.record, plan)).rejects.toMatchObject({ code: known ? 'NOT_READY' : 'OUTCOME_UNKNOWN' })
+    await f.commandStarted
+    expect(f.claim).toHaveBeenCalledOnce();expect(f.activate).toHaveBeenCalledWith(f.record,'activate')
     expect(prepared.preparationSettled()).toBe(false)
     const detail = kind === 'exit' ? { code: 1 } : kind === 'not-started' ? { code: 'ENOENT' }
       : kind === 'timeout' ? { killed: true, signal: 'SIGTERM' } : kind === 'signal' ? { signal: 'SIGKILL' } : {}

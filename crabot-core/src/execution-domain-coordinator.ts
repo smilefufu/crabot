@@ -17,6 +17,7 @@ export interface ExecutionDomainBackend {
   prepare(context: ExecutionControlContext, request: ExecutionControlCreateRequest): Promise<PreparedExecutionDomain>
   observe(record: ExecutionDomainRecord): Promise<ExecutionDomainEvidence>
   stop(record: ExecutionDomainRecord): Promise<ExecutionDomainEvidence>
+  prepareResourceReturn(record: ExecutionDomainRecord): Promise<ExecutionDomainEvidence>
   write(context: ExecutionControlContext, record: ExecutionDomainRecord, data: Buffer): Promise<void>
   read(context: ExecutionControlContext, record: ExecutionDomainRecord, offset: number, max_bytes: number): Promise<ExecutionControlOutput>
   retire(record: ExecutionDomainRecord): Promise<void>
@@ -130,8 +131,7 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
     const running=this.stopping.get(record.domain_id)
     if(running)return running
     const intent=this.domains.requestStop(record)
-    if(intent.state==='stopped')return this.retireStopped(intent)
-    const operation=this.stopOriginal(intent).finally(()=>this.stopping.delete(record.domain_id))
+    const operation=(intent.state==='stopped'?this.retireStopped(intent):this.stopOriginal(intent)).finally(()=>this.stopping.delete(record.domain_id))
     this.stopping.set(record.domain_id,operation)
     return operation
   }
@@ -193,7 +193,7 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
   private async retireStopped(record:ExecutionDomainRecord):Promise<ExecutionDomainRecord> {
     try {
       const held=this.ledger.snapshot().commitments.some(value=>value.commitment_id===record.commitment_id)
-      const released=held?this.domains.confirmStopped(await this.backend.observe(record)):record
+      const released=held?this.domains.confirmStopped(await this.backend.prepareResourceReturn(record)):record
       this.admission.notifyCapacityChanged()
       await this.backend.retire(released)
       this.retirementFailed.delete(record.domain_id)

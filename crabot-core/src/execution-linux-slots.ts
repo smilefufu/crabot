@@ -76,7 +76,7 @@ export class LinuxExecutionSlots {
     return this.copy(slot)
   }
 
-  claim(record: ExecutionDomainRecord): LinuxExecutionResourceSlot | null {
+  claim(record: ExecutionDomainRecord, baseline_id?: string): LinuxExecutionResourceSlot | null {
     this.writable()
     if (!controlUuid(record.domain_id) || record.state !== 'preparing' || record.sandbox_id !== null || this.lookup(record)) {
       throw new ExecutionControlError('OUTCOME_UNKNOWN')
@@ -85,7 +85,8 @@ export class LinuxExecutionSlots {
     if (!held || held.state !== 'committed' || held.owner.instance_id !== record.owner.instance_id
       || held.owner.runtime_id !== record.owner.runtime_id || held.execution_id !== record.execution_id) throw new ExecutionControlError('NOT_READY')
     if ([...this.slots.values()].some(slot => slot.lease?.commitment_id === record.commitment_id)) throw new ExecutionControlError('OUTCOME_UNKNOWN')
-    const slot = [...this.slots.values()].find(value => value.instance_id === record.owner.instance_id && value.lease === null)
+    const slot = [...this.slots.values()].find(value => value.instance_id === record.owner.instance_id && value.lease === null
+      && (baseline_id === undefined || value.baseline_id === baseline_id))
     if (!slot) return null
     slot.lease = { lease_id: randomUUID(), domain_id: record.domain_id, owner: { ...record.owner }, execution_id: record.execution_id,
       commitment_id: record.commitment_id, resources: { ...held.resources }, state: 'assigned', resource_floor: null }
