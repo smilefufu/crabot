@@ -113,7 +113,9 @@ async function main() {
   const backend=new ExecutionOpenSandboxBackend(state+'/plans',platform,resources,unknown)
   // This fixture qualifies the assembled backend. Full installed-Core birth/readiness is a separate acceptance item.
   const coordinator=new ExecutionDomainCoordinator(ledger,domains,admission,backend,async()=>({state:'ready',reason_codes:[]}),10000)
-  const authority=new ExecutionControlAuthority(native,()=>accounts,process.execPath,__filename,boot)
+  // Test producer birth only; this is not the installed root-managed Core controller.
+  const births=new Map()
+  const authority=new ExecutionControlAuthority(native,()=>accounts,process.execPath,__filename,boot,peer=>{const birth=births.get(peer.pid);return !!birth&&peer.parent===process.pid&&peer.started===birth.started&&peer.owner===birth.owner})
   process.umask(0o077) // The public descriptor must remain readable without exposing root-private state.
   const service=await listenExecutionControl(control,native,generation=>new ExecutionControlServer(generation,authority,native.inspectPeer,new ExecutionControlDispatch(coordinator),
     {...limits,connections:8,connectionsPerUid:4,inFlightPerUid:4,inFlightPerConnection:4,idleMs:60000,requestsPerSecond:120,requestsPerUidSecond:60}))
@@ -121,11 +123,12 @@ async function main() {
   const check=(name,value)=>{assert(value,name);report.checks.push(name)}
   function start(uid) {
     const child=spawn('/usr/bin/nsenter',['--net=/proc/1/ns/net','--','/usr/bin/setpriv','--reuid='+uid,'--regid='+uid,'--clear-groups',process.execPath,__filename],{env:{PATH:'/usr/bin:/bin',LANG:'C.UTF-8',CQ_BACKEND_ACTOR:'1'},stdio:['pipe','pipe','pipe']})
+    const identity=native.inspectProcess(child.pid);assert(identity);births.set(child.pid,{started:identity.started,owner:String(uid)})
     actors.push(child);const replies=readline.createInterface({input:child.stdout}),queue=[];let failure=''
     child.stderr.on('data',bytes=>{if(failure.length<2048)failure+=bytes.toString('utf8').slice(0,2048-failure.length)})
     replies.on('line',line=>{const waiter=queue.shift();if(waiter)waiter(JSON.parse(line))})
     child.on('error',()=>{for(const waiter of queue.splice(0))waiter({ok:false,code:'FIXTURE_ACTOR_SPAWN_FAILED'})})
-    child.on('exit',()=>{for(const waiter of queue.splice(0))waiter({ok:false,code:'FIXTURE_ACTOR_EXIT:'+failure.slice(0,256)})})
+    child.on('exit',()=>{births.delete(child.pid);for(const waiter of queue.splice(0))waiter({ok:false,code:'FIXTURE_ACTOR_EXIT:'+failure.slice(0,256)})})
     const request=message=>new Promise((resolve,reject)=>{
       const timer=setTimeout(()=>reject(new Error('FIXTURE_ACTOR_TIMEOUT')),50000)
       queue.push(value=>{clearTimeout(timer);if(value.ok)resolve(value.result);else reject(new Error(String(value.code)))})

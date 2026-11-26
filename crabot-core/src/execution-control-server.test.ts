@@ -32,7 +32,8 @@ const servers:ExecutionControlServer[]=[]
 afterEach(async()=>{await Promise.all(servers.splice(0).map(server=>server.close()));vi.useRealTimers()})
 function fixture(overrides:Partial<ExecutionControlLimits>={}) {
   const native={inspectProcess:vi.fn(()=>({...peer})),inspectProcessArguments:vi.fn(()=>[peer.executable,'/opt/crabot/core.js'])}
-  const authority=new ExecutionControlAuthority(native,()=>[{uid:62001,data_dir:'/home/a/.crabot/data-100',enabled:true}],peer.executable,'/opt/crabot/core.js','boot-1')
+  const managed=vi.fn(()=>true)
+  const authority=new ExecutionControlAuthority(native,()=>[{uid:62001,data_dir:'/home/a/.crabot/data-100',enabled:true}],peer.executable,'/opt/crabot/core.js','boot-1',managed)
   const actor=authority.authorize(peer)
   const record={domain_id:'a-domain',execution_id:'work',owner:actor.owner,commitment_id:'private',sandbox_id:'private',state:'ready' as const,stop_requested:false}
   const operations:ExecutionControlOperations={status:vi.fn(async()=>({state:'not_ready' as const,reason_codes:['BACKEND_UNAVAILABLE' as const]})),
@@ -43,7 +44,7 @@ function fixture(overrides:Partial<ExecutionControlLimits>={}) {
   const server=new ExecutionControlServer(generation,authority,inspectPeer,new ExecutionControlDispatch(operations),{...limits,...overrides})
   servers.push(server)
   const socket=()=>{const socket=new TestSocket();server.accept(socket.socket());return socket}
-  return {server,socket,native,inspectPeer,operations}
+  return {server,socket,native,inspectPeer,operations,managed}
 }
 const settle=async()=>{for(let n=0;n<20;n++)await Promise.resolve()}
 
@@ -118,6 +119,14 @@ describe('execution control sessions',()=>{
     second.request({...base,id:2});await settle()
     expect(second.replies()[1].result.state).toBe('not_ready')
     expect(f.operations.unknown).toHaveBeenCalledTimes(1)
+  })
+  it('does not dispatch after managed birth is revoked during an admission wait',async()=>{
+    const f=fixture(),socket=f.socket();let finish!:()=>void
+    vi.mocked(f.operations.assertWorkAllowed).mockImplementationOnce(()=>new Promise<void>(resolve=>{finish=resolve}))
+    socket.request({...base,method:'create_domain',execution_id:'work',profile_id:'mcp',workspace_id:'default'});await settle()
+    f.managed.mockReturnValue(false);finish();await settle()
+    expect(f.operations.create).not.toHaveBeenCalled()
+    expect(socket.replies()[0].ok).toBe(false)
   })
   it('marks a dispatched mutation unknown on disconnect without stopping siblings',async()=>{
     const f=fixture(),first=f.socket(),sibling=f.socket()

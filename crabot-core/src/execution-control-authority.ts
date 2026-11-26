@@ -20,15 +20,16 @@ export interface ExecutionControlActor {
 }
 
 const same = (left: WorkerProcessIdentity, right: WorkerProcessIdentity | null) => !!right
-  && left.pid === right.pid && left.owner === right.owner && left.started === right.started && left.executable === right.executable
+  && left.pid === right.pid && left.parent === right.parent && left.owner === right.owner && left.started === right.started && left.executable === right.executable
 const hash = (text: string) => createHash('sha256').update(text).digest('hex')
 
-/** Kernel identity and administrator inventory only; no employee JSON or frame claims are read. */
+/** Native identity, administrator inventory and current managed birth; no employee JSON or frame claims. */
 export class ExecutionControlAuthority {
   constructor(private readonly native: ExecutionPeerInspector, private readonly accounts: () => ReadonlyArray<RegisteredExecutionAccount>,
-    private readonly node: string, private readonly coreEntry: string, private readonly bootId: string) {
+    private readonly node: string, private readonly coreEntry: string, private readonly bootId: string,
+    private readonly verifyManaged: (peer: WorkerProcessIdentity, instance_id: string) => boolean) {
     if (!path.isAbsolute(node) || path.normalize(node) !== node || !path.isAbsolute(coreEntry) || path.normalize(coreEntry) !== coreEntry
-      || !bootId || /[\0\r\n]/.test(node+coreEntry+bootId)) throw new Error('Invalid trusted execution authority configuration')
+      || !bootId || /[\0\r\n]/.test(node+coreEntry+bootId) || typeof verifyManaged !== 'function') throw new Error('Invalid trusted execution authority configuration')
   }
 
   authorize(peer: WorkerProcessIdentity): ExecutionControlActor {
@@ -42,7 +43,9 @@ export class ExecutionControlAuthority {
         || path.normalize(entries[0].data_dir) !== entries[0].data_dir || entries[0].data_dir === '/' || /[\0\r\n]/.test(entries[0].data_dir)) throw new Error('account')
       const args = this.native.inspectProcessArguments(peer.pid)
       if (args.length !== 2 || args[0] !== this.node || args[1] !== this.coreEntry || !same(peer,this.native.inspectProcess(peer.pid))) throw new Error('entry')
-      const owner = { instance_id: hash(peer.owner+'\0'+entries[0].data_dir), runtime_id: hash(this.bootId+'\0'+peer.owner+'\0'+peer.pid+'\0'+peer.started) }
+      const instance_id = hash(peer.owner+'\0'+entries[0].data_dir)
+      if (this.verifyManaged(peer,instance_id) !== true || !same(peer,this.native.inspectProcess(peer.pid))) throw new Error('birth')
+      const owner = { instance_id, runtime_id: hash(this.bootId+'\0'+peer.owner+'\0'+peer.pid+'\0'+peer.started) }
       return Object.freeze({ uid, peer: Object.freeze({ ...peer }), owner: Object.freeze(owner) })
     } catch { throw new ExecutionControlError('UNAUTHORIZED') }
   }

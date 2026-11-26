@@ -4,7 +4,7 @@ const path=require('node:path')
 const assert=require('node:assert/strict')
 const {spawn}=require('node:child_process')
 const root='/var/lib/crabot-qualification'
-const directory='/run/crabot-control-ipc-20261125'
+const directory='/run/crabot-control-birth-20261126a'
 const fixture=path.dirname(__filename)
 const native=require(path.join(fixture,'native.node'))
 const {connectExecutionControl}=require(path.join(fixture,'modules/execution-control-client.js'))
@@ -69,7 +69,12 @@ async function main() {
   const core=path.join(fixture,'actor.cjs'),boot=fs.readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim()
   const accounts=[{uid:62001,data_dir:'/nonexistent/cq-a/data-100',enabled:true},{uid:62002,data_dir:'/nonexistent/cq-b/data-200',enabled:true}]
   const domains=new Map(),effects={create:0,stop:0,write:0,read:0},observed=new Set()
-  const authority=new ExecutionControlAuthority(native,()=>accounts,process.execPath,core,boot)
+  // This fixture's trusted producer records real child generations; installed-Core unit birth is separate.
+  const births=new Map()
+  const authority=new ExecutionControlAuthority(native,()=>accounts,process.execPath,core,boot,peer=>{
+    const birth=births.get(peer.pid)
+    return !!birth&&peer.parent===process.pid&&peer.started===birth.started&&peer.owner===birth.owner
+  })
   const operations={
     status:async()=>({state:'not_ready',reason_codes:['BACKEND_UNAVAILABLE']}),
     // Internal fixture seam only. There is no production service entrypoint or backend readiness claim.
@@ -96,15 +101,17 @@ async function main() {
     listener=await listenExecutionControl(directory,native,make)
     await assert.rejects(listenExecutionControl(directory,native,make),/already owns/)
     report.checks.singleton_lock=true
-    const run=(uid,role,extra={},entry=core)=>new Promise((resolve,reject)=>{
+    const run=(uid,role,extra={},entry=core,allowBirth=true)=>new Promise((resolve,reject)=>{
       const child=spawn('/usr/bin/setpriv',['--reuid='+uid,'--regid='+uid,'--clear-groups',process.execPath,entry],{
         env:{PATH:'/usr/bin:/bin',CQ_CONTROL_ACTOR:'1',CQ_CONTROL_ROLE:role,...extra},stdio:['ignore','pipe','pipe']})
+      const identity=native.inspectProcess(child.pid);assert(identity)
+      if(allowBirth)births.set(child.pid,{started:identity.started,owner:String(uid)})
       let output='',error=''
       const timer=setTimeout(()=>{child.kill('SIGKILL');reject(new Error('Fixture actor deadline'))},5000)
       child.stdout.on('data',bytes=>{output+=bytes;if(output.length>4096)child.kill('SIGKILL')})
       child.stderr.on('data',bytes=>{error+=bytes;if(error.length>4096)child.kill('SIGKILL')})
       child.on('error',reject)
-      child.on('exit',code=>{clearTimeout(timer);try{assert.equal(code,0,'Fixture actor failed: '+error.slice(0,200));resolve(JSON.parse(output))}catch(failure){reject(failure)}})
+      child.on('exit',code=>{births.delete(child.pid);clearTimeout(timer);try{assert.equal(code,0,'Fixture actor failed: '+error.slice(0,200));resolve(JSON.parse(output))}catch(failure){reject(failure)}})
     })
     const instance=createHash('sha256').update('62001\0'+accounts[0].data_dir).digest('hex')
     const own=await run(62001,'owner',{CQ_CONTROL_INSTANCE:instance})
@@ -113,6 +120,9 @@ async function main() {
     Object.assign(report.checks,await run(62002,'cross',{CQ_CONTROL_DOMAIN:own.domain_id}))
     assert.deepEqual(effects,before);report.checks.no_foreign_side_effects=true
     Object.assign(report.checks,await run(62001,'successor',{CQ_CONTROL_DOMAIN:own.domain_id}))
+    const beforeUnmanaged={...effects}
+    assert.equal((await run(62001,'denied',{},core,false)).denied,true);report.checks.same_argv_without_registered_birth_rejected=true
+    assert.deepEqual(effects,beforeUnmanaged);report.checks.unmanaged_peer_has_no_business_effects=true
     accounts[1].enabled=false
     assert.equal((await run(62002,'denied')).denied,true);report.checks.disabled_binding_rejected=true
     accounts[1].enabled=true

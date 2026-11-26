@@ -13,8 +13,9 @@ const account={uid:62001,data_dir:'/home/a/.crabot/data-100',enabled:true}
 function authorityFixture() {
   const native={inspectProcess:vi.fn(()=>({...peer})),inspectProcessArguments:vi.fn(()=>[peer.executable,'/opt/crabot/core.js'])}
   let accounts=[{...account}]
-  const authority=new ExecutionControlAuthority(native,()=>accounts,peer.executable,'/opt/crabot/core.js','boot-1')
-  return {authority,native,setAccounts:(next:typeof accounts)=>{accounts=next}}
+  const managed=vi.fn(()=>true)
+  const authority=new ExecutionControlAuthority(native,()=>accounts,peer.executable,'/opt/crabot/core.js','boot-1',managed)
+  return {authority,native,managed,setAccounts:(next:typeof accounts)=>{accounts=next}}
 }
 function dispatchFixture() {
   const actor=authorityFixture().authority.authorize(peer)
@@ -66,6 +67,26 @@ describe('kernel process and registered instance authority',()=>{
     expect(actor.owner.instance_id).toBe(createHash('sha256').update('62001\0'+account.data_dir).digest('hex'))
     expect(actor.owner.runtime_id).toBe(createHash('sha256').update('boot-1\0'+'62001\0'+'123\0start-1').digest('hex'))
     expect(Object.isFrozen(actor.owner)).toBe(true)
+  })
+  it('rejects matching Core argv without a current managed birth and rechecks a revoked birth',()=>{
+    const {authority,managed}=authorityFixture(),actor=authority.authorize(peer)
+    expect(managed).toHaveBeenCalledWith(peer,actor.owner.instance_id)
+    managed.mockReturnValue(false)
+    expect(()=>authority.authorize(peer)).toThrow('UNAUTHORIZED')
+    expect(()=>authority.revalidate(actor)).toThrow('UNAUTHORIZED')
+    managed.mockImplementation(()=>{throw new Error('private launch details')})
+    expect(()=>authority.authorize(peer)).toThrow('UNAUTHORIZED')
+  })
+  it('does not accept an asynchronous verifier as positive managed birth evidence',()=>{
+    const {authority,managed}=authorityFixture()
+    managed.mockReturnValue(Promise.resolve(false) as unknown as boolean)
+    expect(()=>authority.authorize(peer)).toThrow('UNAUTHORIZED')
+  })
+  it('requires a managed verifier and rejects parent replacement during managed verification',()=>{
+    const {authority,native,managed}=authorityFixture()
+    expect(()=>new ExecutionControlAuthority(native,()=>[account],peer.executable,'/opt/crabot/core.js','boot-1',undefined as never)).toThrow()
+    managed.mockImplementation(()=>{native.inspectProcess.mockReturnValue({...peer,parent:99});return true})
+    expect(()=>authority.authorize(peer)).toThrow('UNAUTHORIZED')
   })
   it('rejects another entrypoint, Node flags, root, PID replacement and native failure',()=>{
     for(const args of [[peer.executable,'/tmp/fake.js'],[peer.executable,'--require','/tmp/preload','/opt/crabot/core.js']]) {
