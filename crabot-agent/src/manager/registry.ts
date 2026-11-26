@@ -430,6 +430,7 @@ export class ManagerRegistry {
 
     const currentSchedulePermissions = new WeakMap<WakeEvent, ResolvedPermissions | undefined>()
     const loopDeps: ManagerLoopDeps = {
+      assertExecutionProtectionReady: this.deps.assertExecutionProtectionReady,
       key,
       voiceOutput: this.deps.voiceOutputFor?.(key),
       onSuccessfulVoiceReply: target => {

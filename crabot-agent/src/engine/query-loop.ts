@@ -1,4 +1,5 @@
 import { isContextWindowError } from './retry-utils.js'
+import { assertExecutionProtection, createExecutionProtectionCheck, ExecutionProtectionError } from './execution-protection.js'
 import type { LLMAdapter } from './llm-adapter'
 import { callNonStreaming } from './llm-adapter'
 import type {
@@ -67,6 +68,7 @@ const FORCED_SUMMARY_PROMPT =
 export async function runEngine(params: RunEngineParams): Promise<EngineResult> {
   const { prompt, initialMessages } = params
   let { adapter, options } = params
+  options = { ...options, assertExecutionProtectionReady: createExecutionProtectionCheck(options.assertExecutionProtectionReady) }
   const reloadConfig = options.onConfigChanged
   const onConfigChanged = reloadConfig ? async () => {
     const update = await reloadConfig()
@@ -107,6 +109,7 @@ export async function runEngine(params: RunEngineParams): Promise<EngineResult> 
     startedTools.clear()
   }
   const contextManager = new ContextManager({
+    assertExecutionProtectionReady: options.assertExecutionProtectionReady,
     maxContextTokens: options.contextWindowTokens ?? DEFAULT_MAX_CONTEXT_TOKENS,
   })
 
@@ -166,6 +169,7 @@ export async function runEngine(params: RunEngineParams): Promise<EngineResult> 
   const hooks: HookConfig | undefined = options.hookRegistry ? {
     registry: options.hookRegistry,
     context: {
+      assertExecutionProtectionReady: options.assertExecutionProtectionReady,
       workingDirectory,
       adapter,
       model: options.model,
@@ -190,8 +194,14 @@ export async function runEngine(params: RunEngineParams): Promise<EngineResult> 
       // Check if context compaction is needed
       // disableCompaction=true 时整体 bypass（subagent 路径）；详见 EngineOptions 注释。
       // systemPrompt/tools 在 shouldCompact 之前解析——usage 缺失的估算路径要计入两者。
-      try { if (options.prepareTools) await options.prepareTools() }
-      catch (error) { return { ...finishResult('failed', error instanceof Error ? error.message : String(error)), contextRecoveryRequired: true } }
+      try {
+        if (options.assertExecutionProtectionReady) await assertExecutionProtection(options.assertExecutionProtectionReady)
+        if (options.prepareTools) await options.prepareTools()
+      }
+      catch (error) {
+        if (error instanceof ExecutionProtectionError) throw error
+        return { ...finishResult('failed', error instanceof Error ? error.message : String(error)), contextRecoveryRequired: true }
+      }
       const currentSystemPrompt = typeof options.systemPrompt === 'function'
         ? (options.systemPrompt as () => string)()
         : options.systemPrompt
@@ -246,6 +256,7 @@ export async function runEngine(params: RunEngineParams): Promise<EngineResult> 
       try {
         assertToolMessageIntegrity(messages)
         response = await callNonStreaming(adapter, {
+          assertExecutionProtectionReady: options.assertExecutionProtectionReady,
           messages,
           createTextConsumer: options.createTextConsumer,
           systemPrompt: currentSystemPrompt,
@@ -309,6 +320,7 @@ export async function runEngine(params: RunEngineParams): Promise<EngineResult> 
         })
         llmCallMs = Date.now() - llmStartedAtMs
       } catch (error) {
+        if (error instanceof ExecutionProtectionError) throw error
         if (abortSignal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
           return finishResult('aborted')
         }
@@ -728,6 +740,7 @@ export async function runEngine(params: RunEngineParams): Promise<EngineResult> 
 
       // Execute tools
       const executionTools = options.prepareToolBatch ? await options.prepareToolBatch({
+        assertExecutionProtectionReady: options.assertExecutionProtectionReady,
         systemPrompt: currentSystemPrompt, messages, tools: currentTools, calls: processed.toolUseBlocks,
         callIds: toolCallIds, adapter, model: options.model, thinking: options.thinking, signal: abortSignal,
         configChangedSignal: options.configChangedSignal, configGeneration: options.configGeneration, onConfigChanged,
@@ -744,6 +757,7 @@ export async function runEngine(params: RunEngineParams): Promise<EngineResult> 
         })
       }
       const toolResults = await executeToolBatches(batches, executionTools, {
+        assertExecutionProtectionReady: options.assertExecutionProtectionReady,
         abortSignal,
         unavailableToolResult: options.unavailableToolResult,
         ...(options.timezone ? { timezone: options.timezone } : {}),
@@ -859,6 +873,9 @@ export async function runEngine(params: RunEngineParams): Promise<EngineResult> 
 
     // Loop exhausted
     return finishResult('max_turns')
+  } catch (error) {
+    if (error instanceof ExecutionProtectionError) return finishResult('failed', error.message)
+    throw error
   } finally {
     // Also close on thrown host/checkpoint errors, preserving their recovery path.
     closeToolCalls()
@@ -912,6 +929,8 @@ async function compactInPlace(
     const applyMessages = (batch: import('./context-manager').CompactionBatchApplication): void => {
       messages.length = 0
       messages.push(...batch.messages)
+      batchesApplied = batch.batchNumber
+      consumedMessages = batch.totalConsumedMessages
     }
     const result = assembly
       ? await contextManager.compactIncrementally({
@@ -949,6 +968,10 @@ async function compactInPlace(
     messages.push(...finalMessages)
     return { ok: true, batchesApplied, consumedMessages }
   } catch (error) {
+    if (error instanceof ExecutionProtectionError) {
+      failedReason = error.message
+      throw error
+    }
     if (abortSignal?.aborted === true || (error instanceof Error && error.name === 'AbortError')) {
       failedReason = 'aborted'
       return { ok: false, aborted: true, failedReason, batchesApplied, consumedMessages }

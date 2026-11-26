@@ -253,6 +253,7 @@ export interface EpisodeResult {
 }
 
 export interface ManagerLoopDeps {
+  readonly assertExecutionProtectionReady?: () => Promise<void>
   readonly voiceRequest?: { request_id: string; delivery: 'origin' | 'requester_private' }
   readonly voiceOutput?: VoiceOutputPort
   readonly voiceResponseEndOwner?: 'parent'
@@ -1355,6 +1356,7 @@ export class ManagerLoop {
     const contextWindowTokens = this.deps.contextWindowTokens?.()
     const policy = managerPolicyForWindow(this.deps.policy, contextWindowTokens)
     const contextManager = new ContextManager({
+      assertExecutionProtectionReady: this.deps.assertExecutionProtectionReady,
       maxContextTokens: contextWindowTokens ?? DEFAULT_MAX_CONTEXT_TOKENS,
     })
     const effectiveWake = this.effectiveWakeForCurrentEpisode()
@@ -2467,6 +2469,7 @@ export class ManagerLoop {
       },
     })
     const options: EngineOptions = {
+      assertExecutionProtectionReady: this.deps.assertExecutionProtectionReady,
       ...(isBuiltinDailyReflection ? {} : { prepareToolBatch: (context: import('../engine/types.js').ToolBatchContext) =>
         reviewTools({ ...context, adapter: this.observeAdapter(episodeId, context.adapter, 'delegation_review'),
           onConfigChanged: context.onConfigChanged ? async () => {

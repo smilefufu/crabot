@@ -3,6 +3,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { assertExecutionProtection } from './execution-protection.js'
 import { StreamProcessor } from './stream-processor.js'
 import {
   DEFAULT_MAX_RETRIES,
@@ -106,6 +107,8 @@ export interface AssistantTextConsumer {
 }
 
 export interface LLMStreamParams {
+  /** Trusted execution check, outside Provider retry/provenance handling. */
+  readonly assertExecutionProtectionReady?: () => Promise<void>
   readonly createTextConsumer?: () => AssistantTextConsumer
   /** Runs outside provider retry handling; may update messages before each actual attempt. */
   readonly beforeAttempt?: (adapter: LLMAdapter, model: string) => void | Promise<void>
@@ -258,8 +261,11 @@ async function withStreamConsumptionRetry(
   let requestAttempt = 0
   for (;;) {
     if (params.signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+    if (params.assertExecutionProtectionReady) await assertExecutionProtection(params.assertExecutionProtectionReady)
+    if (params.signal?.aborted) throw new DOMException('Aborted', 'AbortError')
     const preparation = params.beforeAttempt?.(currentAdapter, currentRequestParams.model)
     if (preparation) await preparation
+    if (params.assertExecutionProtectionReady) await assertExecutionProtection(params.assertExecutionProtectionReady)
     if (params.signal?.aborted) throw new DOMException('Aborted', 'AbortError')
     const attemptStart = Date.now()
     requestAttempt++

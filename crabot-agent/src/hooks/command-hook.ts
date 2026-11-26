@@ -2,6 +2,7 @@ import { spawn } from 'child_process'
 import type { HookDefinition, HookInput, HookResult, InternalHandlerContext } from './types'
 import { getInternalHandler } from './internal-handlers'
 import { buildChildEnv } from '../core/runtime-env.js'
+import { assertExecutionProtection } from '../engine/execution-protection.js'
 
 const DEFAULT_TIMEOUT_SECONDS = 30
 
@@ -14,6 +15,7 @@ export async function executeCommandHook(
   if (!command) {
     return { action: 'continue' }
   }
+  if (context.assertExecutionProtectionReady) await assertExecutionProtection(context.assertExecutionProtectionReady)
 
   // Route __internal: prefix to built-in handlers
   if (command.startsWith('__internal:')) {

@@ -7,6 +7,7 @@ import type { HookRegistry } from '../hooks/hook-registry'
 import { executeHooks } from '../hooks/hook-executor'
 import { stampToolResult, resolveTimezone } from '../utils/time'
 import { capWithMarker } from './byte-cap'
+import { assertExecutionProtection, createExecutionProtectionCheck, ExecutionProtectionError } from './execution-protection.js'
 
 export interface ToolResultEntry {
   readonly tool_use_id: string
@@ -151,6 +152,12 @@ async function executeSingleTool(
   // context.timezone 由调用方（runEngine）保证已 resolve；缺省时兜底
   const timezone = context.timezone ?? resolveTimezone(undefined)
   const stamp = (content: string): string => stampToolResult(content, timezone)
+  const hookContext = hooks ? { ...hooks.context,
+    assertExecutionProtectionReady: context.assertExecutionProtectionReady ?? hooks.context.assertExecutionProtectionReady,
+  } : undefined
+  const refuse = (): void => {
+    finish({ tool_use_id: block.id, content: stamp('[cancelled: tool was not executed; preparation or hooks may have run. Do not automatically replay this call.]'), is_error: true })
+  }
 
   if (tool === undefined) {
     if (context.unavailableToolResult) {
@@ -162,8 +169,11 @@ async function executeSingleTool(
 
   let permission
   try {
+    if (context.assertExecutionProtectionReady) await assertExecutionProtection(context.assertExecutionProtectionReady)
     permission = await checkToolPermission(block.name, block.input, tool, permissionConfig)
+    if (context.assertExecutionProtectionReady) await assertExecutionProtection(context.assertExecutionProtectionReady)
   } catch (error) {
+    if (error instanceof ExecutionProtectionError) { refuse(); throw error }
     const message = error instanceof Error ? error.message : String(error)
     finish({ tool_use_id: block.id, content: stamp(`Tool execution error: ${message}`), is_error: true })
     throw error
@@ -187,11 +197,15 @@ async function executeSingleTool(
     try {
       const repaired = await tool.repairInput(effectiveInput)
       if (repaired && typeof repaired === 'object') effectiveInput = repaired
-    } catch { /* 修复失败 → 透传 */ }
+    } catch (error) {
+      if (error instanceof ExecutionProtectionError) { refuse(); throw error }
+      // 修复失败 → 透传
+    }
   }
 
   // --- PreToolUse hook ---
   try {
+    if (context.assertExecutionProtectionReady) await assertExecutionProtection(context.assertExecutionProtectionReady)
     if (hooks) {
       const filePaths = extractFilePaths(effectiveInput)
       const preInput = {
@@ -203,7 +217,7 @@ async function executeSingleTool(
       }
       const matching = hooks.registry.getMatching('PreToolUse', preInput)
       if (matching.length > 0) {
-        const preResult = await executeHooks(matching, preInput, hooks.context)
+        const preResult = await executeHooks(matching, preInput, hookContext!)
         if (preResult.action === 'block') {
           return finish({ tool_use_id: block.id, content: stamp(preResult.message ?? 'Blocked by hook'), is_error: true })
         }
@@ -213,6 +227,7 @@ async function executeSingleTool(
       }
     }
   } catch (error) {
+    if (error instanceof ExecutionProtectionError) { refuse(); throw error }
     const message = error instanceof Error ? error.message : String(error)
     finish({ tool_use_id: block.id, content: stamp(`Tool execution error: ${message}`), is_error: true })
     throw error
@@ -220,6 +235,7 @@ async function executeSingleTool(
 
   let returned: ToolCallResult | undefined
   try {
+    if (context.assertExecutionProtectionReady) await assertExecutionProtection(context.assertExecutionProtectionReady)
     if (context.abortSignal?.aborted) {
       return finish({ tool_use_id: block.id, content: stamp('[cancelled: tool was not executed.]'), is_error: true })
     }
@@ -240,7 +256,7 @@ async function executeSingleTool(
       }
       const matching = hooks.registry.getMatching('PostToolUse', postInput)
       if (matching.length > 0) {
-        const postResult = await executeHooks(matching, postInput, hooks.context)
+        const postResult = await executeHooks(matching, postInput, hookContext!)
         if (postResult.message) {
           const suffix = postResult.action === 'block'
             ? `\n\n${postResult.message}\n\n请修复以上问题后继续。`
@@ -260,10 +276,13 @@ async function executeSingleTool(
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     if (returned) {
-      return finish({ tool_use_id: block.id,
+      const result = finish({ tool_use_id: block.id,
         content: stamp(capToolOutput(`${returned.output}\n\n[PostToolUse failed after tool returned: ${message}. Do not automatically replay this call.]`)),
         images: returned.images, traceMetadata: returned.traceMetadata, is_error: true })
+      if (error instanceof ExecutionProtectionError) throw error
+      return result
     }
+    if (error instanceof ExecutionProtectionError) { refuse(); throw error }
     const failure = context.abortSignal?.aborted
       ? `[interrupted/unknown: tool execution was cancelled; side effects are unknown. Do not automatically replay this call.] ${message}`
       : `Tool execution error: ${message}`
@@ -327,7 +346,9 @@ export async function executeToolBatches(
   lifecycle?: ToolLifecycleContext,
   sendMessageGuard?: SendMessageGuard,
 ): Promise<ToolResultEntry[]> {
-  const resolvedContext: ToolCallContext = context ?? {}
+  const resolvedContext: ToolCallContext = { ...context,
+    assertExecutionProtectionReady: createExecutionProtectionCheck(context?.assertExecutionProtectionReady),
+  }
   const allResults: ToolResultEntry[] = []
 
   for (const batch of batches) {

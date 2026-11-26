@@ -138,6 +138,8 @@ export interface OutputWaitEntry {
 }
 
 export interface ToolCallContext {
+  /** Trusted assembly only; never a model argument or cached readiness result. */
+  readonly assertExecutionProtectionReady?: () => Promise<void>
   /** Trusted assembly fields; never part of model tool arguments. */
   readonly computerUseCredential?: string
   readonly computerUseCaller?: { readonly worker_id: string; readonly incarnation_id: string }
@@ -422,6 +424,7 @@ export type EndTurnGateResult =
   | null
 
 export interface ToolBatchContext {
+  readonly assertExecutionProtectionReady?: () => Promise<void>
   readonly systemPrompt: string
   readonly messages: ReadonlyArray<EngineMessage>
   readonly tools: ReadonlyArray<ToolDefinition>
@@ -437,6 +440,7 @@ export interface ToolBatchContext {
 }
 
 export interface EngineOptions {
+  readonly assertExecutionProtectionReady?: () => Promise<void>
   /** Per-run admission hook; replacement tools still pass the original permission/hook pipeline. */
   readonly prepareToolBatch?: (context: ToolBatchContext) => Promise<ReadonlyArray<ToolDefinition>>
   readonly onRequestLifecycle?: (event: LLMRequestEvent, purpose: 'inference' | 'compaction') => void

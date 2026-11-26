@@ -1,6 +1,7 @@
 import type { HookDefinition, HookInput, HookResult, HookExecutorContext } from './types'
 import { executeCommandHook } from './command-hook'
 import { runPromptHook } from './prompt-hook'
+import { createExecutionProtectionCheck, ExecutionProtectionError } from '../engine/execution-protection.js'
 
 const EMPTY_RESULT: HookResult = { action: 'continue' }
 const MESSAGE_SEPARATOR = '\n---\n'
@@ -11,12 +12,16 @@ export async function executeHooks(
   context: HookExecutorContext,
 ): Promise<HookResult> {
   if (hooks.length === 0) return EMPTY_RESULT
+  const protectedContext: HookExecutorContext = { ...context,
+    assertExecutionProtectionReady: createExecutionProtectionCheck(context.assertExecutionProtectionReady),
+  }
 
-  const results = await Promise.all(
-    hooks.map((hook) => executeSingleHook(hook, input, context))
+  const results = await Promise.allSettled(
+    hooks.map((hook) => executeSingleHook(hook, input, protectedContext))
   )
-
-  return mergeResults(results)
+  const failed = results.find(result => result.status === 'rejected')
+  if (failed?.status === 'rejected') throw failed.reason
+  return mergeResults(results.flatMap(result => result.status === 'fulfilled' ? [result.value] : []))
 }
 
 async function executeSingleHook(
@@ -27,6 +32,7 @@ async function executeSingleHook(
   try {
     if (hook.type === 'command') {
       return await executeCommandHook(hook, input, {
+        assertExecutionProtectionReady: context.assertExecutionProtectionReady,
         workingDirectory: context.workingDirectory,
         lspManager: context.lspManager,
         senderIsMaster: context.senderIsMaster,
@@ -44,11 +50,13 @@ async function executeSingleHook(
         input,
         adapter: context.adapter,
         model: hook.model ?? context.model ?? '',
+        assertExecutionProtectionReady: context.assertExecutionProtectionReady,
       })
     }
 
     return EMPTY_RESULT
   } catch (error) {
+    if (error instanceof ExecutionProtectionError) throw error
     const message = error instanceof Error ? error.message : String(error)
     return { action: 'continue', message: `Hook execution error: ${message}` }
   }

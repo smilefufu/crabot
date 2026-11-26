@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { ExecutionProtectionError } from '../engine/execution-protection.js'
 import { callNonStreaming } from '../engine/llm-adapter.js'
 import { createUserMessage, type EngineMessage, type ToolBatchContext, type ToolDefinition } from '../engine/types.js'
 import type { ChannelMessage } from '../types.js'
@@ -106,6 +107,7 @@ export function createDelegationReview(options: {
       } else {
         reviewCount++
         const response = await callNonStreaming(context.adapter, {
+          assertExecutionProtectionReady: context.assertExecutionProtectionReady,
           systemPrompt: DELEGATION_REVIEW_PROMPT,
           messages: [createUserMessage(JSON.stringify(snapshot))],
           model: context.model, thinking: context.thinking, tools: [], signal: context.signal,
@@ -119,6 +121,7 @@ export function createDelegationReview(options: {
         throw new Error('Review input changed or cancelled')
       }
     } catch (error) {
+      if (error instanceof ExecutionProtectionError) throw error
       failure = String(error)
     }
     options.observe({ snapshotSha256, callIds: dispatches.map(call => call.id), verdict, technical_error: failure })

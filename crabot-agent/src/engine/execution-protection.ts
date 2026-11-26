@@ -1,0 +1,35 @@
+/** Local refusal; never a Provider outage or a reason for lossy context recovery. */
+export class ExecutionProtectionError extends Error {
+  readonly cause: unknown
+
+  constructor(cause: unknown) {
+    super('执行保护不可用，请在管理后台查看故障原因，修复后重试。')
+    this.name = 'ExecutionProtectionError'
+    this.cause = cause
+  }
+}
+
+export async function assertExecutionProtection(verify?: () => Promise<void>): Promise<void> {
+  try {
+    await verify?.()
+  } catch (error) {
+    if (error instanceof ExecutionProtectionError || (error instanceof Error && error.name === 'AbortError')) throw error
+    throw new ExecutionProtectionError(error)
+  }
+}
+
+/** Retain refusals for this run; successful checks are always performed again. */
+export function createExecutionProtectionCheck(verify?: () => Promise<void>): (() => Promise<void>) | undefined {
+  if (!verify) return undefined
+  let refused: ExecutionProtectionError | undefined
+  return async () => {
+    if (refused) throw refused
+    try {
+      await assertExecutionProtection(verify)
+    } catch (error) {
+      if (error instanceof ExecutionProtectionError) refused ??= error
+      throw error
+    }
+    if (refused) throw refused
+  }
+}

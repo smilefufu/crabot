@@ -72,7 +72,7 @@ describe('Manager execution protection',()=>{
     const registry=new ManagerRegistry(baseRegistryDeps({adapter,assertExecutionProtectionReady:verify}))
     try {
       await registry.routeHumanMessages('wechat','protected',[makeChannelMessage('原消息内容')])
-      expect(verify).toHaveBeenCalledTimes(2);expect(calls.length).toBeGreaterThan(0)
+      expect(verify.mock.calls.length).toBeGreaterThan(2);expect(calls.length).toBeGreaterThan(0)
       expect(JSON.stringify(calls[0].messages)).toContain('原消息内容')
       expect(registry.listActiveManagers().map(item=>item.key)).toContain('wechat::protected')
     } finally {registry.dispose()}
@@ -100,7 +100,7 @@ describe('Manager execution protection',()=>{
       await expect(registry.routeHumanMessages('wechat','protected',[message])).rejects.toThrow('EXECUTION_UNAVAILABLE')
       ready=true;await new Promise<void>(resolve=>setImmediate(resolve));expect(calls).toHaveLength(0)
       await registry.routeHumanMessages('wechat','protected',[message])
-      expect(verify).toHaveBeenCalledTimes(3);expect(calls.length).toBeGreaterThan(0)
+      expect(verify.mock.calls.length).toBeGreaterThan(3);expect(calls.length).toBeGreaterThan(0)
     } finally {registry.dispose()}
   })
 
@@ -111,10 +111,20 @@ describe('Manager execution protection',()=>{
     }}))
     try {
       await registry.routeSchedule(scheduleWake({scheduleId:'protected',title:'original scheduled title',description:'original description',targetSession:{channel_id:'wechat',session_id:'protected',type:'private'}}))
-      expect(verify).toHaveBeenCalledTimes(2);expect(calls.length).toBeGreaterThan(0)
+      expect(verify.mock.calls.length).toBeGreaterThan(2);expect(calls.length).toBeGreaterThan(0)
       expect(wakes.some(wake=>wake.kind==='schedule'&&wake.scheduleId==='protected'&&wake.targetSession.session_id==='protected')).toBe(true)
       expect(JSON.stringify(calls[0].messages)).toContain('original scheduled title')
     } finally {registry.dispose()}
   })
 
+  it('passes the same current protection check through the real Manager loop to request dispatch',async()=>{
+    const {adapter,calls}=makeAdapter();let ready=true
+    const verify=vi.fn(async()=>{if(!ready)throw new Error('EXECUTION_UNAVAILABLE')})
+    const registry=new ManagerRegistry(baseRegistryDeps({adapter,assertExecutionProtectionReady:verify,observeTools:async()=>{ready=false}}))
+    try {
+      await registry.routeHumanMessages('wechat','protected',[makeChannelMessage('原消息')])
+      expect(calls).toHaveLength(0)
+      expect(verify.mock.calls.length).toBeGreaterThan(2)
+    } finally {registry.dispose()}
+  })
 })
