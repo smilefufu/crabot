@@ -23,6 +23,7 @@ import { ExecutionControlServer } from './execution-control-server.js'
 import { ExecutionStartupControl } from './execution-startup-control.js'
 import { ExecutionStartupServer } from './execution-startup-server.js'
 import { ExecutionControlError } from './execution-control-protocol.js'
+import { LinuxExecutionManagementNetwork } from './execution-linux-network.js'
 
 type CoreConfiguration = ConstructorParameters<typeof LinuxExecutionManagedCoreLauncher>[0]
 type Account = CoreConfiguration['account']
@@ -47,6 +48,10 @@ interface Configuration {
 interface Dependencies {
   native: Native
   registry: { read(): ReadonlyArray<Account>; verifyAccount(account: Account): Pick<Account, 'uid' | 'gid' | 'user' | 'home'> }
+  network: {
+    anchor: WorkerProcessIdentity
+    backend(): { engine: WorkerProcessIdentity; server: WorkerProcessIdentity; uplink: WorkerProcessIdentity; uid: number; gid: number } | null
+  }
   qualifyControl(): Promise<boolean>
   qualifyInstallation(): Promise<boolean>
   checkPolicy(context: ExecutionControlContext): Promise<Omit<ExecutionControlStatus, 'owner'>>
@@ -59,6 +64,18 @@ export async function createLinuxExecutionServices(configuration: Configuration,
   if (process.platform !== 'linux' || process.getuid?.() !== 0 || await dependencies.qualifyControl() !== true) throw new ExecutionControlError('NOT_READY')
   assertOwner()
   const c = configuration, d = dependencies
+  if (!d.network || typeof d.network.backend !== 'function') throw new ExecutionControlError('NOT_READY')
+  const control = d.native.inspectProcess(process.pid)
+  if (!control) throw new ExecutionControlError('NOT_READY')
+  const network = new LinuxExecutionManagementNetwork(d.native, control, d.network.anchor, assertOwner)
+  const assertControlProtection = () => {
+    assertOwner()
+    if (network.verifyControl() !== true) throw Object.assign(new ExecutionControlError('NOT_READY'), {
+      stage: 'management_network', reason: network.lastFailure,
+    })
+    assertOwner()
+  }
+  assertControlProtection()
   const accounts = () => { assertOwner();return d.registry.read() }
   const verifyAccount = (expected: Account): boolean => {
     try {
@@ -98,11 +115,13 @@ export async function createLinuxExecutionServices(configuration: Configuration,
       // Retry only excluded original records; never replace an active in-memory owner.
       const launcher = new LinuxExecutionManagedCoreLauncher({ ...item, account: { ...item.account, enabled: true }, node: c.programs.node,
         controller_entry: c.programs.controller, core_entry: c.programs.core }, journal, {
-        native: d.native, ledger, assertOwner, qualifyInstallation: () => d.qualifyInstallation(), verifyAccount,
+        native: d.native, ledger, assertOwner, qualifyInstallation: async () => {
+          assertControlProtection();const qualified = await d.qualifyInstallation();assertControlProtection();return qualified
+        }, verifyAccount,
         prepareParent: async (record, launch) => {
-          assertOwner()
+          assertControlProtection()
           if (record.baseline_id !== item.baseline_id || !isDeepStrictEqual(launch, item.launch)) throw new ExecutionControlError('NOT_READY')
-          await supervisor.prepareControl(record.baseline_id);assertOwner();return true
+          await supervisor.prepareControl(record.baseline_id);assertControlProtection();return true
         },
       })
       assertOwner();launchers.set(uid, launcher);unavailable.delete(uid);return launcher
@@ -125,18 +144,30 @@ export async function createLinuxExecutionServices(configuration: Configuration,
       if (held && held.state !== 'reserved') ledger.markUnknown(actual)
     })
     const coordinator = new ExecutionDomainCoordinator(ledger, domains, admission, backend, async context => {
-      assertOwner();const status = await d.checkPolicy(context);assertOwner();return status
+      assertOwner()
+      if (network.verifyControl() !== true) return { state: 'not_ready', reason_codes: ['CONTROL_UNVERIFIED'] }
+      const status = await d.checkPolicy(context);assertOwner()
+      if (network.verifyControl() !== true) return { state: 'not_ready', reason_codes: ['CONTROL_UNVERIFIED'] }
+      if (status.state !== 'ready') return status
+      const roles = d.network.backend()
+      assertOwner()
+      if (!roles || network.verifyBackend(roles.engine, roles.server, c.platform.port) !== true
+        || network.verifyUplink(roles.uplink, roles.uid, roles.gid) !== true) {
+        return { state: 'not_ready', reason_codes: ['BACKEND_UNAVAILABLE'] }
+      }
+      assertOwner();return status
     }, c.admission.wait_ms)
     const births = new LinuxExecutionManagedCoreAuthority(d.native, id => {
       for (const launcher of launchers.values()) { const birth = launcher.lookup(id);if (birth) return birth }
       return undefined
     }, c.programs.node, c.programs.controller, c.programs.core)
     const authority = new ExecutionControlAuthority(d.native, accounts, c.programs.node, c.programs.core, c.boot_id, births.verify)
-    const startup = new ExecutionStartupControl({ native: d.native, accounts, launchers: { size: bindings.size, get: resolveLauncher }, domains, ledger, slots, coordinator, assertOwner,
+    const startup = new ExecutionStartupControl({ native: d.native, accounts, launchers: { size: bindings.size, get: resolveLauncher }, domains, ledger, slots, coordinator, assertOwner, assertControlProtection,
       assertAvailable: (peer, uid, method) => d.assertAvailable(peer, uid, method) })
     const controlServer = new ExecutionControlServer(generation, authority, fd => d.native.inspectPeer(fd), new ExecutionControlDispatch(coordinator), c.wire.control)
     const startupServer = new ExecutionStartupServer(generation, startup, fd => d.native.inspectPeer(fd), c.wire.startup)
     return { control: controlServer, startup: startupServer,
+      get management_network_failure(): LinuxExecutionManagementNetwork['lastFailure'] { return network.lastFailure },
       get unavailable_instances() { assertOwner();return [...unavailable].map(([uid, reason_code]) => ({ uid, reason_code })) }, close: async () => {
       assertOwner();admission.close();backend!.close();assertOwner()
     } }

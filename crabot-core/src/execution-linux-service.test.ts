@@ -2,8 +2,14 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { createLinuxExecutionServices } from './execution-linux-service.js'
 import { DurableExecutionResourceLedger } from './durable-execution-resource-ledger.js'
 
+const network = vi.hoisted(() => ({ construct: vi.fn(), control: vi.fn(() => true) }))
+vi.mock('./execution-linux-network.js', () => ({ LinuxExecutionManagementNetwork: class {
+  constructor(...args: unknown[]) { network.construct(...args) }
+  verifyControl = network.control
+  get lastFailure() { return 'CONTROL_NAMESPACE' }
+} }))
 vi.mock('./durable-execution-resource-ledger.js', () => ({ DurableExecutionResourceLedger: vi.fn() }))
-afterEach(() => { vi.restoreAllMocks();vi.mocked(DurableExecutionResourceLedger).mockReset() })
+afterEach(() => { vi.restoreAllMocks();vi.mocked(DurableExecutionResourceLedger).mockReset();network.construct.mockReset();network.control.mockReset().mockReturnValue(true) })
 
 function fixture() {
   vi.spyOn(process, 'platform', 'get').mockReturnValue('linux')
@@ -11,7 +17,8 @@ function fixture() {
   const configuration = { state: '/var/lib/crabot-execution', capacity: { memory_bytes: 1000, pids: 10 },
     instance_limits: new Map(), records: { ledger_bytes: 8192 }, baselines: [] } as unknown as Parameters<typeof createLinuxExecutionServices>[0]
   const qualifyControl = vi.fn(async () => true), assertOwner = vi.fn()
-  const dependencies = { qualifyControl } as unknown as Parameters<typeof createLinuxExecutionServices>[1]
+  const native = { inspectProcess: vi.fn((pid: number) => ({ pid, parent: 1, owner: '0', started: 'original', executable: '/fixed/node' })) }
+  const dependencies = { qualifyControl, native, network: { anchor: { pid: 1400, parent: 1, owner: '0', started: 'anchor', executable: '/usr/bin/sleep' }, backend: vi.fn(() => null) } } as unknown as Parameters<typeof createLinuxExecutionServices>[1]
   return { configuration, dependencies, qualifyControl, assertOwner,
     open: () => createLinuxExecutionServices(configuration, dependencies, 'generation', assertOwner) }
 }
@@ -20,6 +27,13 @@ it.each([false, undefined])('does not load or mutate platform state without a li
   const f = fixture();f.qualifyControl.mockResolvedValue(result as boolean)
   await expect(f.open()).rejects.toMatchObject({ code: 'NOT_READY' })
   expect(DurableExecutionResourceLedger).not.toHaveBeenCalled()
+  expect(network.construct).not.toHaveBeenCalled()
+})
+
+it('rejects an unverified management namespace before reading or initializing shared state', async () => {
+  const f = fixture();network.control.mockReturnValue(false)
+  await expect(f.open()).rejects.toMatchObject({ code: 'NOT_READY', stage: 'management_network', reason: 'CONTROL_NAMESPACE' })
+  expect(network.construct).toHaveBeenCalledOnce();expect(DurableExecutionResourceLedger).not.toHaveBeenCalled()
 })
 
 it('does not load state when asynchronous control qualification fails', async () => {

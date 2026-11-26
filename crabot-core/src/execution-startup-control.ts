@@ -21,6 +21,7 @@ interface Dependencies {
   slots: Pick<LinuxExecutionSlots, 'snapshot' | 'persistenceBlocked'>
   coordinator: Pick<ExecutionDomainCoordinator, 'stopInstance' | 'hasWork'>
   assertOwner(): void
+  assertControlProtection(): void
   assertAvailable(peer: WorkerProcessIdentity, uid: number, method: 'start_core' | 'stop_core'): void | Promise<void>
 }
 const same = (a: WorkerProcessIdentity, b: WorkerProcessIdentity | null) => !!b && a.pid === b.pid && a.parent === b.parent
@@ -33,7 +34,8 @@ export class ExecutionStartupControl {
   private readonly busy = new Set<number>()
   constructor(private readonly dependencies: Dependencies) {
     if (process.platform !== 'linux' || process.getuid?.() !== 0 || dependencies.launchers.size > 99
-      || typeof dependencies.assertOwner !== 'function' || typeof dependencies.assertAvailable !== 'function') fail('NOT_READY')
+      || typeof dependencies.assertOwner !== 'function' || typeof dependencies.assertAvailable !== 'function'
+      || typeof dependencies.assertControlProtection !== 'function') fail('NOT_READY')
     dependencies.assertOwner()
   }
 
@@ -68,6 +70,7 @@ export class ExecutionStartupControl {
     if (request.method === 'get_core') return this.state(account, launcher)
     if (request.method === 'check_controller') {
       if (context.uid !== account.uid) return fail('UNAUTHORIZED')
+      this.dependencies.assertControlProtection();current()
       const proof = launcher.checkController(context.peer);current()
       if (proof.instance_id !== id) return fail('UNAUTHORIZED')
       return proof
@@ -80,8 +83,9 @@ export class ExecutionStartupControl {
       const before = this.state(account, launcher)
       if (request.method === 'start_core') {
         if (!account.enabled || before.phase !== 'idle' || !before.work_settled) return fail('NOT_READY')
+        this.dependencies.assertControlProtection();current()
         dispatched = true
-        await launcher.start(current);current()
+        await launcher.start(() => { this.dependencies.assertControlProtection();current() });current()
         const after = this.state(account, launcher)
         if (after.phase !== 'running' || !after.startup_id) return fail('OUTCOME_UNKNOWN')
         return after

@@ -27,7 +27,7 @@ function fixture() {
     ledger:{persistenceBlocked:false,snapshot:()=>({version:2 as const,baselines:[],commitments:held?[{owner:{instance_id:instance(62001)}} as never]:[]})},
     domains:{persistenceBlocked:false,snapshot:()=>({version:1 as const,domains:[]})},
     slots:{persistenceBlocked:false,snapshot:()=>({version:1 as const,slots:leased?[{instance_id:instance(62001),lease:{}} as never]:[]})},
-    coordinator,assertOwner:vi.fn(()=>{}),assertAvailable:vi.fn(()=>{})}
+    coordinator,assertOwner:vi.fn(()=>{}),assertAvailable:vi.fn(()=>{}),assertControlProtection:vi.fn(()=>{})}
   const control=new ExecutionStartupControl(dependencies)
   const context=()=>({...control.authorize(peer),isCurrent:()=>open})
   const call=(value:object)=>control.call(context(),parseExecutionStartupRequest({...base,...value}))
@@ -66,6 +66,34 @@ describe('restricted root-owned startup surface',()=>{
     const f=fixture();f.dependencies.assertAvailable.mockImplementation(()=>{throw new Error('root maintenance busy')})
     await expect(f.call({method:'start_core'})).rejects.toThrow('NOT_READY');expect(f.calls).toEqual([])
     expect(()=>parseExecutionStartupRequest({...base,method:'start_core',operation_id:generation})).toThrow('INVALID_REQUEST')
+  })
+  it.each(['start_core','check_controller'])('refuses %s when the required control protection is unavailable',async method=>{
+    const f=fixture();f.dependencies.assertControlProtection.mockImplementation(()=>{throw new Error('private network unavailable')})
+    await expect(f.call({method})).rejects.toThrow()
+    expect(f.launchers.get(62001)!.start).not.toHaveBeenCalled()
+    expect(f.launchers.get(62001)!.checkController).not.toHaveBeenCalled();expect(f.calls).toEqual([])
+  })
+  it('keeps exact stop and read-only diagnosis available when control protection fails',async()=>{
+    const f=fixture();await f.call({method:'start_core'});f.dependencies.assertControlProtection.mockClear()
+    f.dependencies.assertControlProtection.mockImplementation(()=>{throw new Error('private network unavailable')})
+    await expect(f.call({method:'get_core'})).resolves.toMatchObject({phase:'running'})
+    await expect(f.call({method:'stop_core',startup_id:startup})).resolves.toMatchObject({phase:'idle',work_settled:true})
+    expect(f.dependencies.assertControlProtection).not.toHaveBeenCalled()
+    expect(f.calls).toEqual(['start62001','stop62001','work'+f.instance(62001)])
+  })
+  it('rechecks control protection at the launcher final dispatch boundary after asynchronous preparation',async()=>{
+    const f=fixture(),start=f.launchers.get(62001)!.start
+    vi.mocked(start).mockImplementationOnce(async assertCurrent=>{
+      await Promise.resolve()
+      f.dependencies.assertControlProtection.mockImplementation(()=>{throw new Error('control network lost during preparation')})
+      assertCurrent!();f.calls.push('late-dispatch');return {} as never
+    })
+    await expect(f.call({method:'start_core'})).rejects.toThrow()
+    expect(f.calls).toEqual([]);expect(f.records[0].phase).toBe('idle')
+  })
+  it('requires the internal control protection verifier at construction',()=>{
+    const f=fixture(),dependencies={...f.dependencies,assertControlProtection:undefined} as unknown as ConstructorParameters<typeof ExecutionStartupControl>[0]
+    expect(()=>new ExecutionStartupControl(dependencies)).toThrow('NOT_READY')
   })
   it('stops the exact original Core before owned work, then proves no lease or commitment remains',async()=>{
     const f=fixture();await f.call({method:'start_core'});f.held();f.leased()

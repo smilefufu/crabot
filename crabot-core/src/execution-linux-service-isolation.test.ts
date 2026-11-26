@@ -9,10 +9,19 @@ import { DurableExecutionDomainRegistry } from './durable-execution-domain-regis
 import { LinuxExecutionSlots } from './execution-linux-slots.js'
 import { PrivateExecutionJournal } from './private-execution-journal.js'
 import type { ExecutionStartupControl } from './execution-startup-control.js'
+import type { ExecutionControlDispatch } from './execution-control-dispatch.js'
 
 // Keep the durable stores, Core record validation and startup control real. OS
 // provisioning and the unused backend/sockets are outside this recovery test.
-const captured = vi.hoisted(() => ({ startup: null as ExecutionStartupControl | null, supervisor: vi.fn(), prepare: vi.fn(), close: vi.fn() }))
+const captured = vi.hoisted(() => ({ startup: null as ExecutionStartupControl | null, dispatch: null as ExecutionControlDispatch | null,
+  supervisor: vi.fn(), prepare: vi.fn(), close: vi.fn() }))
+const network = vi.hoisted(() => ({ control: vi.fn(() => true), backend: vi.fn(() => true), uplink: vi.fn(() => true) }))
+vi.mock('./execution-linux-network.js', () => ({ LinuxExecutionManagementNetwork: class {
+  verifyControl = network.control
+  verifyBackend = network.backend
+  verifyUplink = network.uplink
+  get lastFailure() { return 'CONTROL_NAMESPACE' }
+} }))
 vi.mock('./execution-linux-resource-supervisor.js', () => ({ LinuxExecutionResourceSupervisor: class {
   constructor() { captured.supervisor() }
   prepareControl = captured.prepare
@@ -20,14 +29,17 @@ vi.mock('./execution-linux-resource-supervisor.js', () => ({ LinuxExecutionResou
 vi.mock('./execution-opensandbox-client.js', () => ({ ExecutionOpenSandboxClient: class { close = captured.close } }))
 vi.mock('./execution-linux-resources.js', () => ({ LinuxExecutionResources: class {} }))
 vi.mock('./execution-opensandbox-backend.js', () => ({ ExecutionOpenSandboxBackend: class { close = captured.close } }))
-vi.mock('./execution-control-server.js', () => ({ ExecutionControlServer: class {} }))
+vi.mock('./execution-control-server.js', () => ({ ExecutionControlServer: class {
+  constructor(_generation: string, _authority: unknown, _peer: unknown, dispatch: ExecutionControlDispatch) { captured.dispatch = dispatch }
+} }))
 vi.mock('./execution-startup-server.js', () => ({ ExecutionStartupServer: class {
   constructor(_generation: string, startup: ExecutionStartupControl) { captured.startup = startup }
 } }))
 
 const directories: string[] = []
 afterEach(() => {
-  vi.restoreAllMocks();vi.clearAllMocks();captured.startup = null
+  vi.restoreAllMocks();vi.clearAllMocks();captured.startup = null;captured.dispatch = null
+  for (const verify of [network.control, network.backend, network.uplink]) verify.mockReset().mockReturnValue(true)
   for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
 })
 
@@ -63,14 +75,20 @@ function fixture() {
   const configuration = { state, plans: state, boot_id, controls, baselines, capacity, instance_limits, work_slots: [],
     programs: { node: '/opt/crabot/node', controller: '/opt/crabot/controller.mjs', core: '/opt/crabot/core.js' },
     records: { ledger_bytes: 16384, domain_bytes: 16384, slot_bytes: 16384 }, admission: { total: 2, per_instance: 1, wait_ms: 10 },
-    helper: {}, platform: {}, resources: {}, wire: { control: {}, startup: {} } } as unknown as Parameters<typeof createLinuxExecutionServices>[0]
-  const dependencies = { native: { inspectProcess: vi.fn(() => peer), inspectProcessArguments: vi.fn(() => []), inspectPeer: vi.fn(() => peer) },
+    helper: {}, platform: { port: 8888 }, resources: {}, wire: { control: {}, startup: {} } } as unknown as Parameters<typeof createLinuxExecutionServices>[0]
+  const root = { ...peer, pid: process.pid, started: 'root-control', executable: '/opt/crabot/node' }
+  const dependencies = { native: { inspectProcess: vi.fn((pid: number) => pid === process.pid ? root : peer), inspectProcessArguments: vi.fn(() => []), inspectPeer: vi.fn(() => peer) },
     registry, qualifyControl: vi.fn(async () => true), qualifyInstallation: vi.fn(async () => false),
+    network: { anchor: { ...root, pid: 1400 }, backend: vi.fn(() => ({ engine: { ...root, pid: 1401 }, server: { ...root, pid: 1402 },
+      uplink: { ...root, pid: 1403, owner: '63001' }, uid: 63001, gid: 63002 })) },
     checkPolicy: vi.fn(async () => ({ state: 'not_ready', reason_codes: ['BACKEND_UNAVAILABLE'] })), assertAvailable: vi.fn() } as unknown as Parameters<typeof createLinuxExecutionServices>[1]
   return { state, file, controls, accounts, records, before, configuration, dependencies, registry, assertOwner,
     open: () => createLinuxExecutionServices(configuration, dependencies, 'c0000000-0000-4000-8000-000000000001', assertOwner),
     call: (uid: number, method: 'get_core' | 'start_core' = 'get_core') => captured.startup!.call({ uid: 0, instance_id: null, peer, isCurrent: () => true },
       { version: 1, generation: 'c0000000-0000-4000-8000-000000000001', id: 1, method, uid }),
+    status: () => captured.dispatch!.call({ uid: 62002, peer, owner: { instance_id: controls[1].instance_id, runtime_id: 'current-runtime-b' },
+      connection_id: 'test-control-connection', isCurrent: () => true },
+      { version: 1, generation: 'c0000000-0000-4000-8000-000000000001', id: 1, method: 'get_status' }),
     unchanged: () => {
       for (const [name, bytes] of before) if (!name.startsWith('core-')) expect(fs.readFileSync(path.join(state, name))).toEqual(bytes)
       expect(fs.readFileSync(file(1))).toEqual(before.get(path.basename(file(1))))
@@ -79,6 +97,50 @@ function fixture() {
 }
 
 describe.skipIf(process.platform === 'win32')('per-instance Core recovery isolation', () => {
+  it.each(['backend', 'uplink'] as const)('does not let a policy ready result bypass the actual %s network qualification', async role => {
+    const f = fixture();vi.mocked(f.dependencies.checkPolicy).mockResolvedValue({ state: 'ready', reason_codes: [] })
+    const service = await f.open();network[role].mockReturnValue(false)
+    await expect(f.status()).resolves.toMatchObject({ state: 'not_ready', reason_codes: ['BACKEND_UNAVAILABLE'] })
+    f.unchanged();await service.close()
+  })
+
+  it('requires the original backend identities for a ready result and rechecks them every time', async () => {
+    const f = fixture();vi.mocked(f.dependencies.checkPolicy).mockResolvedValue({ state: 'ready', reason_codes: [] })
+    const service = await f.open(), roles = f.dependencies.network.backend()
+    await expect(f.status()).resolves.toMatchObject({ state: 'ready', reason_codes: [] })
+    expect(network.backend).toHaveBeenCalledWith(roles!.engine, roles!.server, 8888)
+    expect(network.uplink).toHaveBeenCalledWith(roles!.uplink, roles!.uid, roles!.gid)
+    vi.mocked(f.dependencies.network.backend).mockReturnValue(null)
+    await expect(f.status()).resolves.toMatchObject({ state: 'not_ready', reason_codes: ['BACKEND_UNAVAILABLE'] })
+    f.unchanged();await service.close()
+  })
+
+  it('rechecks the control network after an asynchronous policy check without changing any private state', async () => {
+    const f = fixture(), service = await f.open()
+    vi.mocked(f.dependencies.checkPolicy).mockImplementation(async () => { network.control.mockReturnValue(false);return { state: 'ready', reason_codes: [] } })
+    await expect(f.status()).resolves.toMatchObject({ state: 'not_ready', reason_codes: ['CONTROL_UNVERIFIED'] })
+    expect(network.backend).not.toHaveBeenCalled();expect(network.uplink).not.toHaveBeenCalled()
+    f.unchanged();await service.close()
+  })
+
+  it('refuses a new Core start after control protection is lost but keeps read-only repair available', async () => {
+    const f = fixture(), service = await f.open();network.control.mockReturnValue(false)
+    await expect(f.call(62002, 'start_core')).rejects.toMatchObject({ code: 'NOT_READY' })
+    await expect(f.call(62002)).resolves.toMatchObject({ phase: 'idle', work_settled: true })
+    expect(f.dependencies.qualifyInstallation).not.toHaveBeenCalled();expect(captured.prepare).not.toHaveBeenCalled()
+    f.unchanged();await service.close()
+  })
+
+  it('propagates shared ownership loss while resolving unavailable backend identities', async () => {
+    const f = fixture(), service = await f.open()
+    vi.mocked(f.dependencies.checkPolicy).mockResolvedValue({ state: 'ready', reason_codes: [] })
+    vi.mocked(f.dependencies.network.backend).mockImplementation(() => {
+      f.assertOwner.mockImplementation(() => { throw new Error('owner revoked') });return null
+    })
+    await expect(f.status()).rejects.toThrow('owner revoked')
+    f.assertOwner.mockReset();f.unchanged();await service.close()
+  })
+
   it.each(['missing', 'corrupt', 'wide', 'binding', 'symlink'])('keeps B available and original A commitments intact when A is %s', async failure => {
     const f = fixture(), a = f.file(0)
     if (failure === 'missing') fs.unlinkSync(a)
