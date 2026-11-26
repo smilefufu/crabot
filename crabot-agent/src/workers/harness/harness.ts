@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { captureWorkspaceRelocationWorkers, assertWorkspaceRelocationWorkersCurrent, type WorkspaceRelocationWorker, type WorkspaceRelocationStopJournal, type WorkspaceRelocationStopResult } from './workspace-relocation-scope.js'
 import { ExecutionAdmissions } from '../../core/execution-admissions.js'
-import { assertExecutionProtection } from '../../engine/execution-protection.js'
+import { assertExecutionProtection, ExecutionProtectionError } from '../../engine/execution-protection.js'
 import { projectWorkspaceExecution } from './workspace-execution.js'
 import { executionAdmission } from '../execution-policy.js'
 import { sha256CanonicalJson } from 'crabot-shared'
@@ -97,6 +97,7 @@ import type {
   WorkerCapabilityContext,
   Workspace,
   SendInputOptions,
+  ResumeOptions,
   ForkOptions,
   WorkerTerminalView,
   NormalizedTraceEvent,
@@ -144,6 +145,7 @@ import {
   type InboxDeliveryResult,
   type InboxSettlement,
   type InboxSettledResult,
+  type InboxSettlementDetail,
 } from './inbox'
 import {
   WorkerEventLog,
@@ -237,6 +239,9 @@ class InputDeliveryDeadlineError extends Error {
   }
 }
 
+/** Local proof refusal. Certainty also requires this operation's actual dispatch facts. */
+class WorkerProtectionRefusal extends ExecutionProtectionError {}
+
 function isInputDeliveryFailureCode(value: string | undefined): value is InputDeliveryFailureCode {
   return value !== undefined && INPUT_DELIVERY_FAILURE_CODES.has(value as InputDeliveryFailureCode)
 }
@@ -295,7 +300,8 @@ function queryFailureCode(error: unknown): QueryFailureCode {
   return 'fork_create_failed'
 }
 
-function queryFailureCertainty(error: unknown): QueryFailure['certainty'] {
+function queryFailureCertainty(error: unknown, dispatched: boolean): QueryFailure['certainty'] {
+  if (error instanceof WorkerProtectionRefusal) return dispatched ? 'unknown' : 'not_started'
   return error instanceof ForkEstablishmentError ? error.certainty : 'unknown'
 }
 
@@ -1338,7 +1344,12 @@ export class WorkerHarness {
   }
 
   private async assertExecutionProtectionReady(): Promise<void> {
-    if (this.deps.assertExecutionProtectionReady) await assertExecutionProtection(this.deps.assertExecutionProtectionReady)
+    try {
+      if (this.deps.assertExecutionProtectionReady) await assertExecutionProtection(this.deps.assertExecutionProtectionReady)
+    } catch (error) {
+      if (error instanceof ExecutionProtectionError) throw new WorkerProtectionRefusal(error)
+      throw error
+    }
     this.deps.assertMaintenanceAdmission?.()
     this.executionAdmissions.assertOpen()
   }
@@ -2190,7 +2201,7 @@ export class WorkerHarness {
     receipt: WorkerInputDeliveryReceipt,
     text: string,
     settlement: InboxSettlement,
-    detail?: { readonly seq?: number; readonly reason?: string; readonly certainty?: 'not_delivered' | 'unknown' },
+    detail?: InboxSettlementDetail,
   ): Promise<void> {
     this.inputDeliveryControllers.delete(receipt.delivery_id)
     if (settlement === 'delivered') {
@@ -2218,7 +2229,7 @@ export class WorkerHarness {
       : 'delivery_attempt_failed'
     const failure: InputDeliveryFailure = {
       reason_code: reasonCode,
-      reason: describeInputDeliveryFailure(reasonCode),
+      reason: detail?.failureReason ?? describeInputDeliveryFailure(reasonCode),
       certainty: detail?.certainty ?? 'unknown',
     }
     await this.settlePendingInputFailure(receipt, failure, true)
@@ -2240,7 +2251,9 @@ export class WorkerHarness {
       : 'delivery_attempt_failed'
     const reportedCertainty = (error as { certainty?: unknown })?.certainty
     let certainty: InputDeliveryFailure['certainty'] = 'unknown'
-    if (reportedCertainty === 'not_delivered' || reportedCertainty === 'unknown') {
+    if (error instanceof WorkerProtectionRefusal) {
+      certainty = 'not_delivered'
+    } else if (reportedCertainty === 'not_delivered' || reportedCertainty === 'unknown') {
       certainty = reportedCertainty
     } else if (cancellation === 'cancelled' && current.phase !== 'attempting') {
       certainty = 'not_delivered'
@@ -2327,6 +2340,7 @@ export class WorkerHarness {
     raw: boolean,
     delivery?: Pick<SendInputOptions, 'immediate_redirect' | 'delivery_id' | 'deadline_at' | 'signal'>,
     authorize?: () => Promise<void>,
+    onDispatch?: InboxItem['onDispatch'],
   ): Promise<InputAttempt> {
     const revisionKey = `${handle.worker_id}#${handle.impl}#${handle.seq}`
     const stateChangeRevision = this.stateChangeRevisions.get(revisionKey) ?? 0
@@ -2334,7 +2348,10 @@ export class WorkerHarness {
     try {
       if (authorize) await authorize()
       await this.assertWorkerExecutionPolicy(handle.worker_id, handle.impl)
+      this.assertSynchronousInputDeadline(delivery?.deadline_at ? Date.parse(delivery.deadline_at) : undefined, delivery?.delivery_id)
+      onDispatch?.('entered')
       await adapter.sendInput(handle, text, { raw, ...delivery })
+      onDispatch?.('accepted')
     } catch (error) {
       if (error instanceof WorkerExitedError) {
         return { kind: 'exited', endedReason: error.ended_reason }
@@ -2428,94 +2445,113 @@ export class WorkerHarness {
 
   private async flushInbox(workerId: string): Promise<void> {
     const inbox = this.getInbox(workerId)
+    let refused: WorkerProtectionRefusal | undefined
     // 真正的投递不占用 harness 的 per-worker 锁(见文件头说明);inbox 自身的锁保证同一
     // 信箱的并发 flush 不重复投递。deliver 内部对每个 item 重新取一次当前化身,避免用
     // 入队时刻的过期 handle 投递。
-    await inbox.flush((item) => this.trackExecutionAdmission(async () => {
-      const found = await this.deps.ledger.findWorker(workerId)
-      if (!found) throw new WorkerNotFoundError(workerId)
-      // 主线化身,不能用"数组最后一个"——fork 之后数组末尾是侧问分支,投递必须仍然打到
-      // 主线(protocol-agent-v3 §5.3:fork 不影响主线)。
-      const incarnation = requireMainlineIncarnation(found.worker)
-      const expired = this.expiredInboxDelivery(item, incarnation.seq)
-      if (expired) return expired
+    await inbox.flush((original) => {
+      let dispatched = false
+      let accepted = false
+      const item: InboxItem = { ...original, onDispatch: stage => {
+        if (stage === 'entered') dispatched = true
+        else accepted = true
+      } }
+      return this.trackExecutionAdmission(async () => {
+        if (refused) throw refused
+        await this.assertExecutionProtectionReady()
+        const found = await this.deps.ledger.findWorker(workerId)
+        if (!found) throw new WorkerNotFoundError(workerId)
+        // 主线化身,不能用"数组最后一个"——fork 之后数组末尾是侧问分支,投递必须仍然打到
+        // 主线(protocol-agent-v3 §5.3:fork 不影响主线)。
+        const incarnation = requireMainlineIncarnation(found.worker)
+        const expired = this.expiredInboxDelivery(item, incarnation.seq)
+        if (expired) return expired
 
-      if (isLegacyIncarnation(incarnation)) {
-        if (item.allow_terminal_continuation === false) return 'delivered'
-        if (item.delivery_id) {
-          await this.inputDeliveryStore.updatePendingPhase(workerId, item.delivery_id, 'continuing', this.deps.now())
+        if (isLegacyIncarnation(incarnation)) {
+          if (item.allow_terminal_continuation === false) return 'delivered'
+          if (item.delivery_id) {
+            await this.inputDeliveryStore.updatePendingPhase(workerId, item.delivery_id, 'continuing', this.deps.now())
+          }
+          const delivery = await this.continueLegacyWorker(workerId, item)
+          if (isContinuationRetry(delivery)) {
+            return this.continueTerminalWorker(
+              workerId,
+              item.text,
+              delivery.impl,
+              delivery.seq,
+              item.raw,
+              delivery.endedReason,
+              item,
+            )
+          }
+          return delivery
         }
-        const delivery = await this.continueLegacyWorker(workerId, item)
-        if (isContinuationRetry(delivery)) {
+
+        if (incarnation.state === 'exited') {
+          if (item.allow_terminal_continuation === false) return 'delivered'
+          if (item.delivery_id) {
+            await this.inputDeliveryStore.updatePendingPhase(workerId, item.delivery_id, 'continuing', this.deps.now())
+          }
+          return this.continueTerminalWorker(workerId, item.text, incarnation.impl, incarnation.seq, item.raw, undefined, item)
+        }
+
+        const adapter = this.deps.adapters.get(incarnation.impl)
+        if (!adapter) {
+          throw new Error(`WorkerHarness.sendToWorker: no adapter registered for impl '${incarnation.impl}'`)
+        }
+        const handle: IncarnationHandle = {
+          worker_id: workerId,
+          seq: incarnation.seq,
+          incarnation_id: incarnation.incarnation_id,
+          impl: incarnation.impl,
+          session_ref: incarnation.session_ref,
+        }
+        let deliveryOptions: Pick<SendInputOptions, 'delivery_id' | 'deadline_at' | 'signal'> | undefined
+        if (item.delivery_id) {
+          const current = await this.inputDeliveryStore.updatePendingPhase(
+            workerId,
+            item.delivery_id,
+            'attempting',
+            this.deps.now(),
+          )
+          deliveryOptions = {
+            delivery_id: item.delivery_id,
+            deadline_at: current.deadline_at,
+            signal: this.inputDeliveryControllers.get(item.delivery_id)?.signal,
+          }
+        }
+        const expiredBeforeAttempt = this.expiredInboxDelivery(item, incarnation.seq)
+        if (expiredBeforeAttempt) return expiredBeforeAttempt
+        const attempt = await this.attemptInput(adapter, handle, item.text, item.raw, {
+          ...deliveryOptions,
+          ...(item.immediate_redirect ? { immediate_redirect: true } : {}),
+        }, item.authorize, item.onDispatch)
+        if (attempt.kind === 'exited') {
+          if (item.allow_terminal_continuation === false) return 'delivered'
+          if (item.delivery_id) {
+            await this.inputDeliveryStore.updatePendingPhase(workerId, item.delivery_id, 'continuing', this.deps.now())
+          }
           return this.continueTerminalWorker(
             workerId,
             item.text,
-            delivery.impl,
-            delivery.seq,
+            incarnation.impl,
+            incarnation.seq,
             item.raw,
-            delivery.endedReason,
+            attempt.endedReason,
             item,
           )
         }
-        return delivery
-      }
-
-      if (incarnation.state === 'exited') {
-        if (item.allow_terminal_continuation === false) return 'delivered'
-        if (item.delivery_id) {
-          await this.inputDeliveryStore.updatePendingPhase(workerId, item.delivery_id, 'continuing', this.deps.now())
-        }
-        return this.continueTerminalWorker(workerId, item.text, incarnation.impl, incarnation.seq, item.raw, undefined, item)
-      }
-
-      const adapter = this.deps.adapters.get(incarnation.impl)
-      if (!adapter) {
-        throw new Error(`WorkerHarness.sendToWorker: no adapter registered for impl '${incarnation.impl}'`)
-      }
-      const handle: IncarnationHandle = {
-        worker_id: workerId,
-        seq: incarnation.seq,
-        incarnation_id: incarnation.incarnation_id,
-        impl: incarnation.impl,
-        session_ref: incarnation.session_ref,
-      }
-      let deliveryOptions: Pick<SendInputOptions, 'delivery_id' | 'deadline_at' | 'signal'> | undefined
-      if (item.delivery_id) {
-        const current = await this.inputDeliveryStore.updatePendingPhase(
-          workerId,
-          item.delivery_id,
-          'attempting',
-          this.deps.now(),
-        )
-        deliveryOptions = {
-          delivery_id: item.delivery_id,
-          deadline_at: current.deadline_at,
-          signal: this.inputDeliveryControllers.get(item.delivery_id)?.signal,
-        }
-      }
-      const expiredBeforeAttempt = this.expiredInboxDelivery(item, incarnation.seq)
-      if (expiredBeforeAttempt) return expiredBeforeAttempt
-      const attempt = await this.attemptInput(adapter, handle, item.text, item.raw, {
-        ...deliveryOptions,
-        ...(item.immediate_redirect ? { immediate_redirect: true } : {}),
-      }, item.authorize)
-      if (attempt.kind === 'exited') {
-        if (item.allow_terminal_continuation === false) return 'delivered'
-        if (item.delivery_id) {
-          await this.inputDeliveryStore.updatePendingPhase(workerId, item.delivery_id, 'continuing', this.deps.now())
-        }
-        return this.continueTerminalWorker(
-          workerId,
-          item.text,
-          incarnation.impl,
-          incarnation.seq,
-          item.raw,
-          attempt.endedReason,
-          item,
-        )
-      }
-      return this.settleInputAttempt(workerId, item.text, item.raw, attempt, item)
-    }))
+        return this.settleInputAttempt(workerId, item.text, item.raw, attempt, item)
+      }).catch(error => {
+        if (!(error instanceof WorkerProtectionRefusal)) throw error
+        refused ??= error
+        if (accepted) return { action: 'settled' as const, settlement: 'delivered' as const }
+        return { action: 'settled' as const, settlement: 'dead_letter' as const,
+          detail: { reason: 'delivery_attempt_failed', failureReason: dispatched
+            ? '执行保护检查失败，调用已进入执行器，输入是否接受尚未核实；请先核实现场，不要自动重投。' : error.message,
+            certainty: dispatched ? 'unknown' as const : 'not_delivered' as const } }
+      })
+    })
   }
 
   private async continueLegacyWorker(...args: Parameters<WorkerHarness['continueLegacyWorkerAdmitted']>): Promise<ContinuationDelivery> {
@@ -2733,6 +2769,8 @@ export class WorkerHarness {
       }
       let handle
       try {
+        await this.assertExecutionProtectionReady()
+        this.assertSynchronousInputDeadline(item.deadline_at ? Date.parse(item.deadline_at) : undefined, item.delivery_id)
         await targetAdapter.provision(workspace, caps)
         await this.recordCliProvision(worker.worker_id, incarnationId, targetImpl, caps, auth.principal_permissions)
         const expiredAfterProvision = this.expiredInboxDelivery(item, legacy.seq)
@@ -2740,6 +2778,9 @@ export class WorkerHarness {
           if (admission) void admission.dispose().catch(() => {})
           return expiredAfterProvision
         }
+        await this.assertExecutionProtectionReady()
+        this.assertSynchronousInputDeadline(item.deadline_at ? Date.parse(item.deadline_at) : undefined, item.delivery_id)
+        item.onDispatch?.('entered')
         handle = await targetAdapter.spawn({
           worker_id: worker.worker_id,
           incarnation_id: incarnationId,
@@ -2761,6 +2802,7 @@ export class WorkerHarness {
         throw new Error(`WorkerHarness.legacyContinuation: adapter returned mismatched incarnation_id for ${worker.worker_id}`)
       }
       handle = { ...handle, incarnation_id: incarnationId }
+      if ((handle.initial_input?.disposition ?? 'accepted') === 'accepted') item.onDispatch?.('accepted')
       if (admission) {
         if (handle.initial_input?.control_state === 'exited') await admission.dispose()
         else this.connectionDisposers.set(`${worker.worker_id}:${handle.seq}`, admission.dispose)
@@ -3133,6 +3175,7 @@ export class WorkerHarness {
             raw,
             deliveryOptions,
             item?.authorize,
+            item?.onDispatch,
           )
           if (attempt.kind === 'exited') {
             // adapter 侧权威判定这个"看起来存活"的新主线其实也已经终态(台账的异步状态
@@ -3300,12 +3343,13 @@ export class WorkerHarness {
         const permissions = await this.currentWorkerPermissions(worker.worker_id, mainline.impl)
         const caps = this.deps.capabilityBundle ? await this.deps.capabilityBundle({ worker_id: worker.worker_id, impl: mainline.impl,
           principal_permissions: permissions ?? undefined }) : EMPTY_CAPABILITY_BUNDLE
+        await this.assertExecutionProtectionReady()
         await adapter.provision(boundWorkspace, caps)
         await this.recordCliProvision(worker.worker_id, incarnationId, mainline.impl, caps, permissions)
       }
       if (item?.authorize) await item.authorize()
       await this.assertWorkerExecutionPolicy(worker.worker_id, mainline.impl)
-      const returnedHandle = await adapter.resume(prevRef, appendWorkspaceGitObservation(text, workspaceGit), {
+      const resumeOptions: ResumeOptions = {
         ...(worker.workspace_id ? { workspace: boundWorkspace } : {}),
         workspace_git: gitContext,
         ...(admission ? { connection_env: admission.env } : {}),
@@ -3314,11 +3358,17 @@ export class WorkerHarness {
         }),
         incarnation_id: incarnationId,
         ...(mainline.impl === 'builtin' ? { workspace_instructions: instructions } : {}),
-      })
+      }
+      if (item?.authorize) await item.authorize()
+      await this.assertWorkerExecutionPolicy(worker.worker_id, mainline.impl)
+      this.assertSynchronousInputDeadline(item?.deadline_at ? Date.parse(item.deadline_at) : undefined, item?.delivery_id)
+      item?.onDispatch?.('entered')
+      const returnedHandle = await adapter.resume(prevRef, appendWorkspaceGitObservation(text, workspaceGit), resumeOptions)
       if (returnedHandle.incarnation_id !== undefined && returnedHandle.incarnation_id !== incarnationId) {
         throw new Error(`WorkerHarness.reviveIncarnation: adapter returned mismatched incarnation_id for ${worker.worker_id}`)
       }
       newHandle = { ...returnedHandle, incarnation_id: incarnationId }
+      if ((newHandle.initial_input?.disposition ?? 'accepted') === 'accepted') item?.onDispatch?.('accepted')
       await this.deps.reportWorkerOutcome?.(mainline.impl, null)
     } catch (error) {
       if (error instanceof WorkerImplUnavailableError) {
@@ -3633,6 +3683,7 @@ export class WorkerHarness {
     try {
       if (deadlineItem?.authorize) await deadlineItem.authorize()
       await this.assertWorkerExecutionPolicy(worker.worker_id, targetImpl)
+      this.assertSynchronousInputDeadline(deadlineItem?.deadline_at ? Date.parse(deadlineItem.deadline_at) : undefined, deadlineItem?.delivery_id)
       await newAdapter.provision(workspace, caps)
       await this.recordCliProvision(worker.worker_id, targetIncarnationId, targetImpl, caps, principalPermissions)
       const expiredBeforeSpawn = this.expiredInboxDelivery(deadlineItem, source.seq)
@@ -3642,6 +3693,8 @@ export class WorkerHarness {
       }
       if (deadlineItem?.authorize) await deadlineItem.authorize()
       await this.assertWorkerExecutionPolicy(worker.worker_id, targetImpl)
+      this.assertSynchronousInputDeadline(deadlineItem?.deadline_at ? Date.parse(deadlineItem.deadline_at) : undefined, deadlineItem?.delivery_id)
+      deadlineItem?.onDispatch?.('entered')
       newHandle = await newAdapter.spawn({
         worker_id: worker.worker_id,
         incarnation_id: targetIncarnationId,
@@ -3668,6 +3721,7 @@ export class WorkerHarness {
       throw new Error(`WorkerHarness.handoffIncarnation: adapter returned mismatched incarnation_id for ${worker.worker_id}`)
     }
     newHandle = { ...newHandle, incarnation_id: targetIncarnationId }
+    if ((newHandle.initial_input?.disposition ?? 'accepted') === 'accepted') deadlineItem?.onDispatch?.('accepted')
     await this.deps.reportWorkerOutcome?.(targetImpl, null)
     // 新化身持有 admission 资源至终态。
     if (admission) this.connectionDisposers.set(`${worker.worker_id}:${newHandle.seq}`, admission.dispose)
@@ -4242,13 +4296,14 @@ export class WorkerHarness {
       const worker = await this.deps.ledger.findWorker(workerId)
       if (context?.request || worker?.worker.origin.request) throw new Error('CAPABILITY_UNKNOWN: Worker request guard unavailable')
       this.deps.assertExecutionPolicy?.(impl, await this.currentWorkerPermissions(workerId) ?? undefined)
-      return
+    } else {
+      await guard!.runResource(workerId, async source => {
+        const admission = executionAdmission(impl, source.resolved)
+        return admission.status === 'allowed' ? allowed : denied(
+          admission.status === 'unknown' ? 'CAPABILITY_UNKNOWN' : 'EXECUTION_POLICY_UNSUPPORTED', admission.reasons.join('; '))
+      }, async () => undefined)
     }
-    await guard!.runResource(workerId, async source => {
-      const admission = executionAdmission(impl, source.resolved)
-      return admission.status === 'allowed' ? allowed : denied(
-        admission.status === 'unknown' ? 'CAPABILITY_UNKNOWN' : 'EXECUTION_POLICY_UNSUPPORTED', admission.reasons.join('; '))
-    }, async () => undefined)
+    await this.assertExecutionProtectionReady()
   }
 
   async sendToExecutionBranch(
@@ -4277,13 +4332,19 @@ export class WorkerHarness {
       }
       const adapter = this.deps.adapters.get(incarnation.impl)
       if (!adapter) throw new Error('execution branch adapter is unavailable')
+      let dispatched = false
       try {
         await this.assertWorkerExecutionPolicy(workerId, incarnation.impl)
+        dispatched = true
         await adapter.sendInput({ ...handleForIncarnation(workerId, incarnation), query_id: receipt.query_id }, text, {
           delivery_id: deliveryId,
           onAccepted: () => onSettled({ status: 'delivered' }),
         })
       } catch (error) {
+        if (error instanceof WorkerProtectionRefusal && !dispatched) {
+          await onSettled({ status: 'dead_letter', reason: error.message })
+          return
+        }
         if (!(error instanceof WorkerExitedError)) throw error
         await onSettled({ status: 'dead_letter', reason: 'original execution branch exited before delivery' })
       }
@@ -6966,6 +7027,7 @@ export class WorkerHarness {
 
     let admission: Awaited<ReturnType<NonNullable<HarnessDeps['admitWorkerConnection']>>> | undefined
     let forkHandle: IncarnationHandle | undefined
+    let forkDispatched = false
     let forkInstructions: Awaited<ReturnType<typeof captureWorkspaceInstructions>> | undefined
     let forkGit: WorkspaceGitObservation | undefined
     const forkIncarnationId = randomUUID()
@@ -7006,6 +7068,8 @@ export class WorkerHarness {
           kind: 'worker', worker_id: workerId, incarnation_id: forkIncarnationId,
         }),
       }
+      if (opts?.authorize) await opts.authorize()
+      await this.assertWorkerExecutionPolicy(workerId, prep.implId)
       const remainingMs = Date.parse(prep.receipt.establishment_deadline_at) - Date.parse(this.deps.now())
       if (!Number.isFinite(remainingMs) || remainingMs <= 0) {
         throw new ForkEstablishmentError(
@@ -7014,8 +7078,7 @@ export class WorkerHarness {
           'not_started',
         )
       }
-      if (opts?.authorize) await opts.authorize()
-      await this.assertWorkerExecutionPolicy(workerId, prep.implId)
+      forkDispatched = true
       forkHandle = await this.awaitForkEstablishment(
         prep.adapter.fork(prep.ref, appendWorkspaceGitObservation(question, forkGit), forkOptions),
         prep.adapter,
@@ -7040,13 +7103,15 @@ export class WorkerHarness {
       return this.failQueryEstablishment(
         prep.receipt,
         queryFailureCode(error),
-        sanitizeOperationFailureReason(
-          error,
-          this.deps.redactFailureReason,
-          question,
-          'query establishment failed',
-        ),
-        queryFailureCertainty(error),
+        error instanceof WorkerProtectionRefusal && forkDispatched
+          ? '执行保护检查失败，侧问调用已进入执行器，结果尚未核实；请先核实现场，不要自动重投。'
+          : sanitizeOperationFailureReason(
+            error,
+            this.deps.redactFailureReason,
+            question,
+            'query establishment failed',
+          ),
+        queryFailureCertainty(error, forkDispatched),
       )
     }
 

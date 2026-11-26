@@ -234,11 +234,13 @@ async function executeSingleTool(
   }
 
   let returned: ToolCallResult | undefined
+  let entered = false
   try {
     if (context.assertExecutionProtectionReady) await assertExecutionProtection(context.assertExecutionProtectionReady)
     if (context.abortSignal?.aborted) {
       return finish({ tool_use_id: block.id, content: stamp('[cancelled: tool was not executed.]'), is_error: true })
     }
+    entered = true
     const result = await tool.call(effectiveInput, { ...context, toolCallId: callId })
     returned = result
 
@@ -282,7 +284,12 @@ async function executeSingleTool(
       if (error instanceof ExecutionProtectionError) throw error
       return result
     }
-    if (error instanceof ExecutionProtectionError) { refuse(); throw error }
+    if (error instanceof ExecutionProtectionError) {
+      if (entered) finish({ tool_use_id: block.id,
+        content: stamp('[interrupted/unknown: execution protection failed after entering the tool; side effects are unknown. Do not automatically replay this call.]'), is_error: true })
+      else refuse()
+      throw error
+    }
     const failure = context.abortSignal?.aborted
       ? `[interrupted/unknown: tool execution was cancelled; side effects are unknown. Do not automatically replay this call.] ${message}`
       : `Tool execution error: ${message}`

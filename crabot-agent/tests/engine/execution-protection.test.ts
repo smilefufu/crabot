@@ -4,6 +4,7 @@ import { HttpResponseError } from '../../src/engine/retry-utils.js'
 import { runEngine } from '../../src/engine/query-loop.js'
 import { ContextManager, createBuiltinCompactionProfile } from '../../src/engine/context-manager.js'
 import { executeToolBatches, type ToolResultEntry } from '../../src/engine/tool-orchestration.js'
+import { ExecutionProtectionError } from '../../src/engine/execution-protection.js'
 import { defineTool } from '../../src/engine/tool-framework.js'
 import { createUserMessage, type EngineOptions, type ToolUseBlock } from '../../src/engine/types.js'
 import { HookRegistry } from '../../src/hooks/hook-registry.js'
@@ -32,6 +33,18 @@ const success: LLMAdapter = { updateConfig() {}, async *stream() {
 } }
 
 describe('execution-time protection', () => {
+  it('retains unknown side effects if protection fails after entering the tool implementation', async () => {
+    const receipts: ToolResultEntry[] = []
+    const call = vi.fn(async () => { throw new ExecutionProtectionError(new Error('nested operation refused')) })
+    const tool = defineTool({ name: 'write', description: '', inputSchema: {}, call })
+    await expect(executeToolBatches([{ parallel: false, blocks: [block('write')] }], [tool], undefined, undefined, undefined,
+      { responseId: 'response', turnNumber: 1, callIds: new Map(), onToolResult: entry => receipts.push(entry) },
+    )).rejects.toThrow('执行保护不可用')
+    expect(call).toHaveBeenCalledOnce()
+    expect(receipts[0].content).toContain('interrupted/unknown')
+    expect(receipts[0].content).not.toContain('tool was not executed')
+    expect(receipts[0].content).toContain('Do not automatically replay')
+  })
   it('rechecks after request preparation without contacting the Provider', async () => {
     const policy = protection(), stream = vi.fn(success.stream)
     await expect(callNonStreaming({ ...success, stream }, {
