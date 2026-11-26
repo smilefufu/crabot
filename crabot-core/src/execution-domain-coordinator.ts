@@ -10,7 +10,8 @@ import { ExecutionControlError } from './execution-control-protocol.js'
 /** Private factory plan, built from verified root policy. Never supplied by the IPC caller. */
 export interface PreparedExecutionDomain {
   resources: ExecutionResourceVector
-  create(record: ExecutionDomainRecord, remember: (sandbox_id:string)=>ExecutionDomainRecord): Promise<string>
+  create(record: ExecutionDomainRecord, remember: (sandbox_id:string)=>ExecutionDomainRecord, begin:()=>void): Promise<string>
+  releasePreparation(): void
 }
 export interface ExecutionDomainBackend {
   prepare(context: ExecutionControlContext, request: ExecutionControlCreateRequest): Promise<PreparedExecutionDomain>
@@ -63,10 +64,10 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
     let finish!:()=>void
     const creation:Creation={abort:new AbortController(),dispatched:false,settled:new Promise(resolve=>{finish=resolve}),finish:()=>finish()}
     this.creating.set(identity,creation)
-    let commitment:ExecutionResourceCommitment|undefined,registerAttempted=false
+    let commitment:ExecutionResourceCommitment|undefined,registerAttempted=false,plan:PreparedExecutionDomain|undefined
     try {
       await this.assertWorkAllowed(context)
-      const plan=await this.backend.prepare(context,request);this.current(context)
+      plan=await this.backend.prepare(context,request);this.current(context)
       if(![plan.resources.memory_bytes,plan.resources.pids].every(value=>Number.isSafeInteger(value)&&value>0))throw new ExecutionControlError('NOT_READY')
       try {commitment=await this.admission.acquire(context.owner,request.execution_id,plan.resources,this.waitMs,creation.abort.signal)}
       catch {
@@ -80,11 +81,17 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
       this.createdRequests.set(request,creation.record)
       this.ledger.commit(commitment)
       await this.assertWorkAllowed(context);this.current(context)
-      creation.dispatched=true
       const sandbox=await plan.create(creation.record,id=>{
+        creation.dispatched=true
         creation.record=this.domains.attachSandbox(creation.record!,id)
         return creation.record
+      },()=>{
+        this.current(context)
+        const actual=this.lookup(creation.record!.domain_id)
+        if(!actual||actual.state!=='preparing'||actual.stop_requested)throw new ExecutionControlError('NOT_READY')
+        creation.dispatched=true
       })
+      creation.dispatched=true
       // A late response still belongs to its original durable domain. Never lose its ID.
       if(creation.record.sandbox_id!==sandbox)creation.record=this.domains.attachSandbox(creation.record,sandbox)
       const current=this.lookup(creation.record.domain_id)!
@@ -106,7 +113,10 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
       }
       if(error instanceof ExecutionControlError)throw error
       throw new ExecutionControlError(creation.dispatched?'OUTCOME_UNKNOWN':'SERVICE_UNAVAILABLE')
-    }finally{creation.finish();this.creating.delete(identity)}
+    }finally{
+      try{plan?.releasePreparation()}
+      finally{creation.finish();this.creating.delete(identity)}
+    }
   }
 
   async findDomain(domain_id:string):Promise<ExecutionDomainRecord|null> {return this.lookup(domain_id)}

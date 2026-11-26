@@ -65,8 +65,8 @@ async function main(){
         return originalExecFile.call(this,file,args,options,callback)
       }
       const preparedOnly=fault==='revoked_after_prepare'||fault==='pending_job'
-      try{await assert.rejects(prepared.create(record,()=>{throw new Error('unexpected_sandbox_id')}),error=>error.code===(preparedOnly?'STALE_INSTANCE':'NOT_READY'))}
-      finally{cp.execFile=originalExecFile}
+      try{await assert.rejects(prepared.create(record,()=>{throw new Error('unexpected_sandbox_id')},()=>assert(current)),error=>error.code===(preparedOnly?'STALE_INSTANCE':'NOT_READY'))}
+      finally{prepared.releasePreparation();cp.execFile=originalExecFile}
       const plan=JSON.parse(fs.readFileSync(plans+'/domain-'+record.domain_id+'.json','utf8'))
       cleanupPlans.push({record,plan,resources})
       const stage=JSON.parse(fs.readFileSync(plans+'/creation-'+record.domain_id+'.json','utf8'))

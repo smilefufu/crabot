@@ -23,7 +23,8 @@ function fixture() {
     request_json:JSON.stringify({env:{CRABOT_BRIDGE_TOKEN:'a'.repeat(64)}}),workload_uid:62001,workload_gid:62001,roles:{work:{...role},auxiliary:{...role}}}
   const proof=(actual:ExecutionDomainRecord):ExecutionDomainEvidence=>({...actual,state:'running',creation_settled:false,ownership_verified:true,isolation_verified:true,resource_limits_verified:true,resources_reclaimed:false,resource_floor:null})
   const platform={createSandbox:vi.fn(async(_request:object)=>sandbox),deleteSandbox:vi.fn(async(_id:string)=>{}),containers:vi.fn(async()=>[]),close:vi.fn()}
-  const prepared={resources:{memory_bytes:2048,pids:64},plan:vi.fn(()=>plan),materialize:vi.fn(async()=>{})}
+  const prepared={resources:{memory_bytes:2048,pids:64},plan:vi.fn(()=>plan),materialize:vi.fn(async()=>{}),
+    preparationSettled:vi.fn(()=>true),releasePreparation:vi.fn()}
   const resources:OpenSandboxResources={prepare:vi.fn(async()=>prepared),
     inspect:vi.fn(async actual=>proof(actual)),inspectPreparation:vi.fn(async actual=>({...proof(actual),state:'stopped' as const})),disposePreparation:vi.fn(async()=>{}),
     bridgeSocket:vi.fn(()=>'/private/domain/control.sock'),waitBridge:vi.fn(async()=>{}),verifyBridgePeer:vi.fn(async()=>{}),dispose:vi.fn(async()=>{}),retire:vi.fn(async()=>{})}
@@ -34,21 +35,32 @@ function fixture() {
   const context:ExecutionControlContext={uid:62001,peer:{pid:123,parent:1,owner:'62001',started:'boot:start',executable:'/opt/node'},owner:record.owner,connection_id:'connection',isCurrent:()=>current}
   const request:ExecutionControlCreateRequest={version:1,id:1,generation:'90000000-0000-4000-8000-000000000001',method:'create_domain',execution_id:'work',profile_id:'fixture',workspace_id:'default'}
   const remember=vi.fn((id:string)=>{record.sandbox_id=id;return {...record}})
-  const create=async()=>{const prepared=await backend.prepare(context,request);return prepared.create(record,remember)}
+  const begin=vi.fn()
+  const create=async()=>{const prepared=await backend.prepare(context,request);try{return await prepared.create(record,remember,begin)}finally{prepared.releasePreparation()}}
   const persist=(phase:'preparing'|'prepared'|'dispatching'='dispatching')=>{
     PrivateExecutionJournal.initialize(directory,'domain-'+record.domain_id+'.json',plan)
     PrivateExecutionJournal.initialize(directory,'creation-'+record.domain_id+'.json',{version:1,domain_id:record.domain_id,owner:record.owner,execution_id:record.execution_id,
       commitment_id:record.commitment_id,plan_sha256:createHash('sha256').update(JSON.stringify(plan)+'\n').digest('hex'),phase})
   }
-  return {directory,record,sandbox,plan,proof,prepared,platform,resources,bridge,connect,unknown,backend,context,request,remember,create,persist,expire:()=>{current=false}}
+  return {directory,record,sandbox,plan,proof,prepared,platform,resources,bridge,connect,unknown,backend,context,request,remember,begin,create,persist,expire:()=>{current=false}}
 }
 
 describe.skipIf(process.platform==='win32')('trusted OpenSandbox lifecycle assembly',()=>{
+  it('keeps a rejected preparation unknown if one mutating command may still be outstanding',async()=>{
+    const f=fixture();f.prepared.preparationSettled.mockReturnValue(false)
+    f.prepared.materialize.mockRejectedValueOnce(new Error('command outcome unknown'))
+    await expect(f.create()).rejects.toThrow('command outcome unknown')
+    expect(await f.backend.stop(f.record)).toMatchObject({state:'unknown',creation_settled:false})
+    expect(f.resources.disposePreparation).not.toHaveBeenCalled();expect(f.resources.inspectPreparation).not.toHaveBeenCalled()
+  })
+
   it('durably records the plan before resource preparation can change the OS',async()=>{
     const f=fixture()
-    vi.mocked(f.resources.prepare).mockResolvedValueOnce({resources:{memory_bytes:2048,pids:64},plan:()=>f.plan,materialize:async()=>{
+    vi.mocked(f.resources.prepare).mockResolvedValueOnce({resources:{memory_bytes:2048,pids:64},plan:()=>f.plan,
+      preparationSettled:()=>true,releasePreparation:()=>{},materialize:async()=>{
       expect(fs.existsSync(path.join(f.directory,'domain-'+f.record.domain_id+'.json'))).toBe(true)
       expect(JSON.parse(fs.readFileSync(path.join(f.directory,'creation-'+f.record.domain_id+'.json'),'utf8')).phase).toBe('preparing')
+      expect(f.begin).toHaveBeenCalledOnce()
       throw new Error('preparation failed')
     }})
     await expect(f.create()).rejects.toThrow('preparation failed')

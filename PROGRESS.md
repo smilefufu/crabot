@@ -11,7 +11,7 @@
 - 用户11月26日已确认root管理员批量受管启动、单机私有管理网络和固定基础预算归还机制，员工无需登录；须控制范围、历史占用有界且最终逐笔对账不偏差，完整链路通过前不提PR。当前注册上限99未扩大，200仅为调度模型。
 - 独立分支已有总账、公平准入、持久域协调、受限Unix socket、工作域字节桥、固定上游补丁及Linux工厂/观察器；基础预算单列、固定工作位先持久认领，封存证明绑定原租约及内核代际，旧回调不能清理replacement。1000次账本归还和100次工作位复用未增长slot清单，不等于全部历史记录有界。
 - 新增固定root helper、有限并发Supervisor及有界私有请求/结果/派发回执。真实VM发现并修正“systemd重新应用旧限额”；丢失应答保留unknown，不重放更新。保留首次失败及小残留退休失败；后续回收在原基础预算内退避进行，旧控制器确证结束才复用。prepared/dispatching/confirmed/retired持久阶段防止丢失启动、提前覆盖与GC默认退出误判，固定程序摘要及干净环境先核验；详见[实测记录§10–11](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)。
-- 实际产品helper＋持久账本组件通过：锁页时不归还，解锁后真实缩额，B实际48MiB工作期间原B进程不变；最终三笔任务额度全部归还，仅三份基础预算仍计账，工作位文件1308B、原helper与systemd元数据退休，成果保留。后续实际产品Supervisor也通过相同场景；真实控制子进程在confirmed落盘后被停止，新进程接续同一operation/helper代际，兄弟B同进程继续、任务C到正式封存才归还。18文件326项、Core构建/变更测试严格类型检查通过，22个正式接口AST对照无差异；未冒称完整后端或全仓通过。
+- 实际产品helper＋持久账本组件通过：锁页时不归还，解锁后真实缩额，B实际48MiB工作期间原B进程不变；最终三笔任务额度全部归还，仅三份基础预算仍计账，工作位文件1308B、原helper与systemd元数据退休，成果保留。后续实际产品Supervisor也通过相同场景；真实控制子进程在confirmed落盘后被停止，新进程接续同一operation/helper代际，兄弟B同进程继续、任务C到正式封存才归还。后续补纯准备/真实派发边界与准备命令结果未知保护，三项回归先红后绿；19文件334项、Core构建/变更测试严格类型检查通过，24个正式接口AST对照无差异；未冒称完整后端或全仓通过。
 - 实际Linux工厂仍须接工作位、Supervisor及真实封存；完整控制服务/OS锁重启和manager丢失应答的实机故障仍未验收；原域/阶段记录整体有界、Core/MM受管启动、单机管理网络、全执行入口、完整容量/弹性、管理修复UX和离线发行继续按[计划](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/plans/2026-11-24-harness-sandbox-integration-plan.md)推进，P4未完成。
 - Linux专用VM已精确收尾并正常关闭；Windows测试VM也已正常关闭，诊断器/只读ISO仍未在guest编译执行，Windows资格未通过。所有输入、失败报告和成果保留；未动业务Docker或真实用户数据，未提PR、部署或发包。
 

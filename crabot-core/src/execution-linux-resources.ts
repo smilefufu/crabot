@@ -45,14 +45,31 @@ interface FixedLinuxInstallation {
   arch:'arm64'|'amd64'
 }
 interface LinuxUnitFacts {Id:string;Job:string;Transient:string;FragmentPath:string;ControlGroup:string}
+interface PreparationScope {pending:number;uncertain:boolean}
 const environment={PATH:'/usr/bin:/bin',LANG:'C',SYSTEMD_COLORS:'0',SYSTEMD_PAGER:'cat'}
 const integer=(value:number)=>Number.isSafeInteger(value)&&value>0
+class LinuxCommandFailure extends ExecutionControlError {
+  readonly outcomeUnknown:boolean
+  constructor(error:{code?:string|number|null;killed?:boolean;signal?:string|null}) {
+    const known=!error.killed&&!error.signal&&(typeof error.code==='number'||['ENOENT','EACCES','ENOEXEC'].includes(String(error.code)))
+    super('NOT_READY');this.outcomeUnknown=!known
+  }
+}
 
 /** No shell, inherited environment, employee-selected executable or unbounded command output. */
 async function command(file:string,args:string[]):Promise<string> {
   return new Promise((resolve,reject)=>execFile(file,args,{env:environment,timeout:5000,maxBuffer:16384,encoding:'utf8'},(error,stdout)=>{
-    if(error)reject(new ExecutionControlError('NOT_READY'));else resolve(stdout.trim())
+    if(error)reject(new LinuxCommandFailure(error));else resolve(stdout.trim())
   }))
+}
+async function preparationCommand(scope:PreparationScope,file:string,args:string[]):Promise<string> {
+  scope.pending++
+  try{return await command(file,args)}
+  catch(error){
+    if(!(error instanceof LinuxCommandFailure)||error.outcomeUnknown){scope.uncertain=true;throw new ExecutionControlError('OUTCOME_UNKNOWN')}
+    throw error
+  }
+  finally{scope.pending--}
 }
 function protectedDirectory(directory:string):void {
   if(!path.isAbsolute(directory)||directory==='/'||path.normalize(directory)!==directory||/[\0\r\n:]/.test(directory)||fs.realpathSync(directory)!==directory)throw new ExecutionControlError('NOT_READY')
@@ -126,7 +143,9 @@ export class LinuxExecutionResources implements OpenSandboxResources {
     // Capture trusted values before waiting for admission, rather than consulting a mutable caller later.
     const work={...profile.work},auxiliary={...profile.auxiliary},owner={...context.owner},uid=account.uid,gid=account.gid
     const captured={...profile,work,auxiliary},selected={...workspace},parent={...account.parent}
-    return {resources:{memory_bytes:work.memory_bytes+auxiliary.memory_bytes,pids:work.pids+auxiliary.pids},plan:record=>{
+    const scope:PreparationScope={pending:0,uncertain:false}
+    return {resources:{memory_bytes:work.memory_bytes+auxiliary.memory_bytes,pids:work.pids+auxiliary.pids},
+      preparationSettled:()=>scope.pending===0&&!scope.uncertain,releasePreparation:()=>{},plan:record=>{
       this.root()
       if(record.owner.instance_id!==owner.instance_id||record.owner.runtime_id!==owner.runtime_id||!controlUuid(record.domain_id)||!context.isCurrent())throw new ExecutionControlError('STALE_INSTANCE')
       this.workspace(account,selected);this.role(parent)
@@ -153,11 +172,11 @@ export class LinuxExecutionResources implements OpenSandboxResources {
       this.workspace(account,selected);this.role(parent)
       const domain=this.directory(record),io=path.join(domain,'io'),runtime=path.join(domain,'runtime')
       fs.mkdirSync(domain,{mode:0o700})
-      await this.createRole(linuxExecutionDomainLimit(plan))
-      await this.createRole(plan.roles.work);await this.createRole(plan.roles.auxiliary)
+      await this.createRole(linuxExecutionDomainLimit(plan),scope)
+      await this.createRole(plan.roles.work,scope);await this.createRole(plan.roles.auxiliary,scope)
       fs.mkdirSync(io,{mode:0o700});fs.mkdirSync(runtime,{mode:0o700})
-      await this.mountTmpfs(io,1048576,128,true)
-      await this.mountTmpfs(runtime,captured.runtime_bytes,2048,false)
+      await this.mountTmpfs(io,1048576,128,true,scope)
+      await this.mountTmpfs(runtime,captured.runtime_bytes,2048,false,scope)
       fs.mkdirSync(path.join(io,'channel'),{mode:0o700});fs.chownSync(path.join(io,'channel'),uid,gid)
       fs.writeFileSync(path.join(io,'passwd'),'root:x:0:0:root:/var/empty:/bin/false\ncrabot:x:'+uid+':'+gid+':Crabot:/workspace:/bin/bash\n',{mode:0o444,flag:'wx'})
       fs.writeFileSync(path.join(io,'group'),'root:x:0:\ncrabot:x:'+gid+':\n',{mode:0o444,flag:'wx'})
@@ -250,16 +269,16 @@ export class LinuxExecutionResources implements OpenSandboxResources {
     protectedDirectory(this.installation.runtime_directory)
     return path.join(this.installation.runtime_directory,record.domain_id)
   }
-  private async createRole(role:ExecutionBackendRoleLimit):Promise<void> {
+  private async createRole(role:ExecutionBackendRoleLimit,scope:PreparationScope):Promise<void> {
     const unit=role.parent
     if(!/^[a-zA-Z0-9_-]{1,220}\.slice$/.test(unit)||![role.memory_bytes,role.nano_cpus,role.pids].every(integer)||role.nano_cpus%1000!==0)throw new ExecutionControlError('NOT_READY')
     const properties=[['MemoryAccounting','b','true'],['CPUAccounting','b','true'],['TasksAccounting','b','true'],
       ['MemoryMax','t',String(role.memory_bytes)],['MemorySwapMax','t','0'],['TasksMax','t',String(role.pids)],['CPUWeight','t','100'],
       ['CPUQuotaPerSecUSec','t',String(role.nano_cpus/1000)],['CPUQuotaPeriodUSec','t','100000'],['StopWhenUnneeded','b','false'],['CollectMode','s','inactive-or-failed']]
-    await command('/usr/bin/busctl',['--system','call','org.freedesktop.systemd1','/org/freedesktop/systemd1','org.freedesktop.systemd1.Manager',
+    await preparationCommand(scope,'/usr/bin/busctl',['--system','call','org.freedesktop.systemd1','/org/freedesktop/systemd1','org.freedesktop.systemd1.Manager',
       'StartTransientUnit','ssa(sv)a(sa(sv))',unit,'fail',String(properties.length),...properties.flat(),'0'])
     // StartTransientUnit queues a job; wait for the original unit before accepting its readback.
-    await command('/usr/bin/systemctl',['start',unit])
+    await preparationCommand(scope,'/usr/bin/systemctl',['start',unit])
     this.transientUnit(role,(await this.unitFacts([role])).get(unit)!)
     this.role(role)
   }
@@ -305,8 +324,8 @@ export class LinuxExecutionResources implements OpenSandboxResources {
     const cpu=boundedRead(directory+'/cpu.max',128).split(' ')
     if(cpu.length!==2||!cpu.every(value=>/^[1-9][0-9]*$/.test(value))||BigInt(cpu[0])*1000000000n!==BigInt(role.nano_cpus)*BigInt(cpu[1]))throw new ExecutionControlError('NOT_READY')
   }
-  private async mountTmpfs(directory:string,bytes:number,inodes:number,noexec:boolean):Promise<void> {
-    await command('/usr/bin/mount',['-t','tmpfs','-o','size='+bytes+',nr_inodes='+inodes+',mode=0700,nodev,nosuid'+(noexec?',noexec':''),'tmpfs',directory])
+  private async mountTmpfs(directory:string,bytes:number,inodes:number,noexec:boolean,scope:PreparationScope):Promise<void> {
+    await preparationCommand(scope,'/usr/bin/mount',['-t','tmpfs','-o','size='+bytes+',nr_inodes='+inodes+',mode=0700,nodev,nosuid'+(noexec?',noexec':''),'tmpfs',directory])
     protectedDirectory(directory);boundedVolume(directory,bytes,inodes,'tmpfs')
   }
   private workspace(account:LinuxExecutionAccount,workspace:LinuxExecutionWorkspace):void {

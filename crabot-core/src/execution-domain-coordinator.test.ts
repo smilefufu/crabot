@@ -22,14 +22,38 @@ function fixture() {
   const context:ExecutionControlContext={uid:62001,peer:{pid:123,parent:1,owner:'62001',started:'boot:start',executable:'/opt/node'},owner:{instance_id:'a',runtime_id:'one'},connection_id:'connection',isCurrent:()=>current}
   const request:ExecutionControlCreateRequest={version:1,id:1,generation:'aeeb87be-cab1-45c1-a0d0-55da19ba751e',method:'create_domain',execution_id:'work',profile_id:'fixture',workspace_id:'default'}
   const create=vi.fn(async(_record:ExecutionDomainRecord)=>'sandbox-'+_record.domain_id)
-  const backend:ExecutionDomainBackend={prepare:vi.fn(async()=>({resources:{memory_bytes:600,pids:1},create})),observe:vi.fn(async record=>proof(record)),
+  const releasePreparation=vi.fn()
+  const backend:ExecutionDomainBackend={prepare:vi.fn(async()=>({resources:{memory_bytes:600,pids:1},releasePreparation,
+    create:async(record:ExecutionDomainRecord,_remember:(id:string)=>ExecutionDomainRecord,begin:()=>void)=>{begin();return create(record)}})),observe:vi.fn(async record=>proof(record)),
     stop:vi.fn(async record=>proof(record,'stopped')),write:vi.fn(async()=>{}),read:vi.fn(async()=>({chunks:[],next_offset:0,eof:false,exit_code:null})),retire:vi.fn(async()=>{})}
   const policy=vi.fn(async()=>({state:'ready' as const,reason_codes:[]}))
   const coordinator=new ExecutionDomainCoordinator(ledger,domains,admission,backend,policy,5000)
-  return {directory,ledger,domains,admission,context,request,backend,policy,coordinator,create,expire:()=>{current=false}}
+  return {directory,ledger,domains,admission,context,request,backend,policy,coordinator,create,releasePreparation,expire:()=>{current=false}}
 }
 
 describe.skipIf(process.platform==='win32')('durable real-backend dispatch ordering',()=>{
+  it('returns only the current unstarted commitment when pure backend planning fails',async()=>{
+    const f=fixture(),releasePreparation=vi.fn()
+    const prepared={resources:{memory_bytes:600,pids:1},create:async()=>{throw new Error('pure plan rejected')},releasePreparation}
+    vi.mocked(f.backend.prepare).mockResolvedValueOnce(prepared)
+    await expect(f.coordinator.create(f.context,f.request)).rejects.toThrow()
+    expect(f.ledger.used()).toEqual({memory_bytes:0,pids:0})
+    expect(f.domains.snapshot().domains[0]).toMatchObject({state:'stopped',sandbox_id:null})
+    expect(releasePreparation).toHaveBeenCalledOnce()
+    expect(f.backend.stop).not.toHaveBeenCalled()
+  })
+
+  it('returns a preparation reservation when the original context expires before commitment',async()=>{
+    const f=fixture(),releasePreparation=vi.fn()
+    vi.mocked(f.backend.prepare).mockImplementationOnce(async()=>{
+      f.expire()
+      return {resources:{memory_bytes:600,pids:1},create:f.create,releasePreparation}
+    })
+    await expect(f.coordinator.create(f.context,f.request)).rejects.toThrow('STALE_INSTANCE')
+    expect(releasePreparation).toHaveBeenCalledOnce();expect(f.create).not.toHaveBeenCalled()
+    expect(f.ledger.used()).toEqual({memory_bytes:0,pids:0})
+  })
+
   it('keeps the full commitment on real process exit without reclaimable-memory proof',async()=>{
     const f=fixture(),record=await f.coordinator.create(f.context,f.request)
     vi.mocked(f.backend.stop).mockResolvedValueOnce({...proof(record,'stopped'),resources_reclaimed:false})
@@ -107,7 +131,7 @@ describe.skipIf(process.platform==='win32')('durable real-backend dispatch order
     expect(await f.coordinator.status(f.context)).toEqual({state:'not_ready',reason_codes:['STORAGE_UNAVAILABLE']})
   })
   it('does not invoke backend work if policy or the process generation changes during preparation',async()=>{
-    const f=fixture();vi.mocked(f.backend.prepare).mockImplementationOnce(async()=>{f.expire();return {resources:{memory_bytes:1,pids:1},create:f.create}})
+    const f=fixture();vi.mocked(f.backend.prepare).mockImplementationOnce(async()=>{f.expire();return {resources:{memory_bytes:1,pids:1},create:f.create,releasePreparation:f.releasePreparation}})
     await expect(f.coordinator.create(f.context,f.request)).rejects.toThrow('STALE_INSTANCE')
     expect(f.create).not.toHaveBeenCalled();expect(f.ledger.used()).toEqual({memory_bytes:0,pids:0})
   })
@@ -121,7 +145,7 @@ describe.skipIf(process.platform==='win32')('durable real-backend dispatch order
   })
   it('persists a known environment ID before a later bridge setup failure',async()=>{
     const f=fixture()
-    vi.mocked(f.backend.prepare).mockResolvedValueOnce({resources:{memory_bytes:600,pids:1},create:async(record,remember)=>{
+    vi.mocked(f.backend.prepare).mockResolvedValueOnce({resources:{memory_bytes:600,pids:1},releasePreparation:f.releasePreparation,create:async(record,remember)=>{
       remember('known-before-bridge');throw new Error('bridge setup failed after create')
     }})
     await expect(f.coordinator.create(f.context,f.request)).rejects.toThrow('OUTCOME_UNKNOWN')

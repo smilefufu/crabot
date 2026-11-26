@@ -15,6 +15,8 @@ export interface PreparedOpenSandboxResources {
   resources:ExecutionResourceVector
   plan(record:ExecutionDomainRecord):OpenSandboxExecutionPlan
   materialize(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<void>
+  preparationSettled():boolean
+  releasePreparation():void
 }
 /** The Linux factory must read actual kernel/engine/storage facts; booleans from a workload are not evidence. */
 export interface OpenSandboxResources {
@@ -28,7 +30,7 @@ export interface OpenSandboxResources {
   dispose(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<void>
   retire(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<void>
 }
-interface Creation {active:boolean;owned:boolean;attempted:boolean;settled:boolean}
+interface Creation {active:boolean;owned:boolean;attempted:boolean;settled:boolean;preparationSettled():boolean}
 
 /** Root holds the generic lifecycle client; the work domain holds all untrusted stream decoding. */
 export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
@@ -44,11 +46,11 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
     this.assertOpen()
     const prepared=await this.resources.prepare(context,request)
     const expected={...prepared.resources}
-    return {resources:expected,create:async(record,remember)=>{
+    return {resources:expected,releasePreparation:()=>prepared.releasePreparation(),create:async(record,remember,begin)=>{
       this.assertOpen()
       if(!context.isCurrent())throw new ExecutionControlError('STALE_INSTANCE')
       if(this.creations.has(record.domain_id))throw new ExecutionControlError('OUTCOME_UNKNOWN')
-      const creation={active:true,owned:false,attempted:false,settled:false};this.creations.set(record.domain_id,creation)
+      const creation={active:true,owned:false,attempted:false,settled:false,preparationSettled:()=>prepared.preparationSettled()};this.creations.set(record.domain_id,creation)
       try {
         const plan=prepared.plan(record)
         this.assertPlan(record,plan)
@@ -64,6 +66,7 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
         PrivateExecutionJournal.initialize(this.plans,this.creationFilename(record),stage)
         creation.owned=true
         const journal=new PrivateExecutionJournal<OpenSandboxCreationRecord>(this.plans,this.creationFilename(record),4096)
+        begin()
         await prepared.materialize(record,plan)
         journal.write({...stage,phase:'prepared'})
         this.assertOpen()
@@ -207,7 +210,7 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
   private locallyUnattempted(record:ExecutionDomainRecord):boolean {
     const local=this.creations.get(record.domain_id)
     // A rejected duplicate does not own the earlier lifecycle attempt.
-    return !!local?.owned&&!local.active&&!local.attempted
+    return !!local?.owned&&!local.active&&!local.attempted&&local.preparationSettled()
   }
   private uncertain(record:ExecutionDomainRecord):ExecutionDomainEvidence {
     return {domain_id:record.domain_id,owner:{...record.owner},execution_id:record.execution_id,commitment_id:record.commitment_id,sandbox_id:record.sandbox_id,
