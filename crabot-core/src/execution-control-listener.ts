@@ -21,6 +21,7 @@ export function verifyExecutionControlDirectory(directory: string): void {
   for (let current=directory;;current=path.dirname(current)) {
     const info=fs.lstatSync(current)
     if (!info.isDirectory() || info.uid!==0 || info.mode&0o022) throw new Error('Unprotected execution control directory')
+    if (!(info.mode&0o001)) throw new Error('Execution control directory is not accessible to instance users: '+current)
     if(current===path.dirname(current))break
   }
 }

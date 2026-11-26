@@ -11,10 +11,10 @@
 - 独立分支已实现持久总账/公平准入、域协调、受限IPC/字节桥、固定slot与有界helper/Supervisor。B固定计账，C实际缩额/持久seal后归还；未知、dying后代与迟到创建不放宽。全部历史/磁盘占用有界和完整容量仍待验收。
 - Root固定Core启动/原生出生、控制位回收、CLI/批量UID助手及同一OS锁的双路实际组件工厂已接线；真实排空后还锁，缺记录不建空账，请求失效不迟到派发。初始安装已接完整payload资格，私有native bootstrap先核加载边界再清理env/FD；0711修正后宿主81项、Linux151真实20项通过（JS替身）。真实Root常驻入口/profile/安装编排仍未完整资格。
 - MM已接新鲜本人运行代保护核验，覆盖业务启动/重启及异步准备后的迟到派发；仅固定Admin保留修复运行，禁止entry/env替换。保留workspace/cutover/停止/身份语义，保护失败不消耗普通崩溃重试预算；Agent入站和全部工具域门禁仍未接完。
-- 本轮修复FIFO在类型检查前卡住，以及坏Core私有记录拖垮兄弟实例：仅阻断原位，保留B/旧C；修复后只读加载原记录，不替换在途启动器、不重发starting。共享账本/helper/注册表不可读或所有权丢失仍全依赖拒绝。相关9文件124项、生产构建及新增测试严格类型检查通过；完整既有分项见[实测§10–26](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)。
+- 本轮修复FIFO在类型检查前卡住，以及坏Core私有记录拖垮兄弟实例：仅阻断原位，保留B/旧C；修复后只读加载原记录，不替换在途启动器、不重发starting。共享账本/helper/注册表不可读或所有权丢失仍全依赖拒绝。相关9文件124项、生产构建及新增测试严格类型检查通过；另补公开目录及祖先的遍历资格，700在私有组件/写锁前拒绝且不自动改权限，合法711保留，宿主42项/真实Linux双UID4项通过。完整既有分项见[实测§10–27](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)。
 - 新Linux151 d轮4项通过：真实Core/MM/Admin及同一Root OS所有者重新装配，A坏记录不阻断原B新鲜身份核验；修复A不重启B，最后B正常停止且两份B准确计账。研究controller/后端not_ready，不等于固定安装版或完整沙盒业务。a/b权限、b准备EEXIST、c硬链接标记失败保留；旧未知starting未清空，实际测试单元/合成注册精确退休，私有数据/日志保留。
-- 已有真实双UID后端、管理网络原语、文件协作/doublefork、同一所有者、Core门禁、原活MM正常停止及私有诊断分项；首次失败与退休延迟均保留。24份相同依赖缓存已核哈希后回收，canonical仍保留；新测试复用依赖及薄源码。23:25正常停VM并确认Stopped，任务按原Windows差分仍约47.98GiB的条件估计，近48GiB上限，宿主30GiB停止线保持。
-- 继续Root/管理网络产品编排、开通/原启动意图修复、FD3/批量、全部业务入口/MCP资源并行、完整弹性/IO存储/历史有界、修复UX和跨平台离线发行。Linux ARM64 VM不能替代现有Linux x64载荷验收；P3/P4及全链未通过，未提PR/推代码/生产安装/部署/发包，未动业务Docker或真实用户数据。
+- 已有真实双UID后端、管理网络原语、文件协作/doublefork、同一所有者、Core门禁、原活MM正常停止及私有诊断分项；首次失败与退休延迟均保留。24份相同依赖缓存已核哈希后回收，canonical仍保留；新测试复用依赖及薄源码。23:44正常停VM并确认Stopped，任务按原Windows差分仍约47.98GiB的条件估计，近48GiB上限，宿主30GiB停止线保持。
+- 原controller身份提前持久化及明确停止修复方案待用户单项确认，未实施。继续Root/管理网络产品编排、开通/原启动意图修复、FD3/批量、全部业务入口/MCP资源并行、完整弹性/IO存储/历史有界、修复UX和跨平台离线发行。Linux ARM64 VM不能替代现有Linux x64载荷验收；P3/P4及全链未通过，未提PR/推代码/生产安装/部署/发包，未动业务Docker或真实用户数据。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）
 

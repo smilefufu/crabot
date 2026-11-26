@@ -15,7 +15,7 @@ function fixture(){
     tryFileLock:vi.fn(()=>{if(held)return null;held=true;files.set(control+'/service.lock',Buffer.from('{}'));return {handle:'owned'}}),
     releaseFileLock:vi.fn(()=>{held=false})}
   const enoent=()=>Object.assign(new Error('missing'),{code:'ENOENT'})
-  const stat=(file:string)=>({uid:0,mode:0o644,nlink:1,size:files.get(file)?.length??0,
+  const stat=(file:string)=>({uid:0,mode:files.has(file)||sockets.has(file)?0o644:0o755,nlink:1,size:files.get(file)?.length??0,
     isDirectory:()=>!files.has(file)&&!sockets.has(file),isFile:()=>files.has(file),isSocket:()=>sockets.has(file)}) as fs.Stats
   vi.spyOn(fs,'realpathSync').mockImplementation(file=>String(file))
   vi.spyOn(fs,'lstatSync').mockImplementation(file=>{
@@ -53,6 +53,29 @@ function fixture(){
   return {native,services,factory,files,sockets,listeners,descriptors,held:()=>held,failPublish:()=>{fail=startup}}
 }
 const settle=async()=>{for(let i=0;i<20;i++)await Promise.resolve()}
+
+it.each([control,startup,'/run','/'])('rejects employee-inaccessible publication ancestry before creating platform state: %s',async directory=>{
+  const f=fixture(),stat=vi.mocked(fs.lstatSync).getMockImplementation()!
+  vi.mocked(fs.lstatSync).mockImplementation(((file:any)=>{
+    const info=stat(file) as fs.Stats
+    if(String(file)===directory)info.mode=0o700
+    return info
+  }) as typeof fs.lstatSync)
+  await expect(listenExecutionServices(f.native,f.factory)).rejects.toThrow('not accessible to instance users')
+  expect(f.native.tryFileLock).not.toHaveBeenCalled();expect(f.factory).not.toHaveBeenCalled()
+  expect(f.files.size).toBe(0);expect(f.sockets.size).toBe(0);expect(fs.chmodSync).not.toHaveBeenCalled()
+})
+it('accepts protected 0711 publication ancestry without widening its permissions',async()=>{
+  const f=fixture(),stat=vi.mocked(fs.lstatSync).getMockImplementation()!
+  vi.mocked(fs.lstatSync).mockImplementation(((file:any)=>{
+    const info=stat(file) as fs.Stats
+    if(info.isDirectory())info.mode=0o711
+    return info
+  }) as typeof fs.lstatSync)
+  const service=await listenExecutionServices(f.native,f.factory)
+  expect(vi.mocked(fs.chmodSync).mock.calls.every(([file])=>String(file).endsWith('.sock'))).toBe(true)
+  await service.close()
+})
 
 it('constructs both surfaces only under one actual owner and publishes the same generation',async()=>{
   const f=fixture(),service=await listenExecutionServices(f.native,f.factory)
