@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type {
   ExecutionResourceCommitment,
+  ExecutionResourceBaseline,
   ExecutionResourceLedgerSnapshot,
   ExecutionResourceOwner,
   ExecutionResourceVector,
@@ -35,6 +36,15 @@ function copyCommitment(value: ExecutionResourceCommitment): ExecutionResourceCo
     resources: copyResources(value.resources, true), state: value.state }
 }
 
+function copyBaseline(value: ExecutionResourceBaseline): ExecutionResourceBaseline {
+  if (!value || Object.keys(value).sort().join(',') !== 'baseline_id,instance_id,resources'
+    || !value.resources || Object.keys(value.resources).sort().join(',') !== 'memory_bytes,pids') {
+    throw new Error('Invalid execution resource baseline')
+  }
+  assertIdentity(value.baseline_id); assertIdentity(value.instance_id)
+  return { baseline_id: value.baseline_id, instance_id: value.instance_id, resources: copyResources(value.resources, true) }
+}
+
 function fits(requested: ExecutionResourceVector, available: ExecutionResourceVector): boolean {
   return requested.memory_bytes <= available.memory_bytes && requested.pids <= available.pids
 }
@@ -58,12 +68,28 @@ export class ExecutionResourceLedger {
   private capacity: ExecutionResourceVector
   private readonly instanceLimits = new Map<string, ExecutionResourceVector>()
   private readonly commitments = new Map<string, ExecutionResourceCommitment>()
+  private readonly baselines = new Map<string, ExecutionResourceBaseline>()
 
-  constructor(capacity: ExecutionResourceVector, instanceLimits: ReadonlyMap<string, ExecutionResourceVector>, snapshot?: ExecutionResourceLedgerSnapshot) {
+  constructor(capacity: ExecutionResourceVector, instanceLimits: ReadonlyMap<string, ExecutionResourceVector>,
+    snapshot?: ExecutionResourceLedgerSnapshot, baselines: ReadonlyArray<ExecutionResourceBaseline> = []) {
     this.capacity = copyResources(capacity)
     for (const [instance, limit] of instanceLimits) this.setInstanceLimit(instance, limit)
+    for (const value of baselines) {
+      const item = copyBaseline(value)
+      if (this.baselines.has(item.baseline_id)) throw new Error('Duplicate resource baseline identity')
+      if (this.capacityScope(item.instance_id, item.resources)) throw new Error('Baseline exceeds resource capacity')
+      this.baselines.set(item.baseline_id, item)
+    }
     if (snapshot !== undefined) {
-      if (!snapshot || snapshot.version !== 1 || !Array.isArray(snapshot.commitments)) throw new Error('Invalid resource ledger snapshot')
+      if (!snapshot || Object.keys(snapshot).sort().join(',') !== 'baselines,commitments,version'
+        || snapshot.version !== 2 || !Array.isArray(snapshot.baselines) || !Array.isArray(snapshot.commitments)) {
+        throw new Error('Invalid resource ledger snapshot')
+      }
+      const restored = snapshot.baselines.map(copyBaseline)
+      if (restored.length !== this.baselines.size || new Set(restored.map(item => item.baseline_id)).size !== restored.length
+        || restored.some(item => JSON.stringify(item) !== JSON.stringify(this.baselines.get(item.baseline_id)))) {
+        throw new Error('Resource baseline inventory differs from trusted configuration')
+      }
       for (const value of snapshot.commitments) {
         const item = copyCommitment(value)
         this.assertNew(item.owner, item.execution_id)
@@ -129,6 +155,11 @@ export class ExecutionResourceLedger {
 
   used(instance_id?: string): ExecutionResourceVector {
     const total = { memory_bytes: 0, pids: 0 }
+    for (const item of this.baselines.values()) {
+      if (instance_id !== undefined && item.instance_id !== instance_id) continue
+      total.memory_bytes += item.resources.memory_bytes
+      total.pids += item.resources.pids
+    }
     for (const item of this.commitments.values()) {
       if (instance_id !== undefined && item.owner.instance_id !== instance_id) continue
       total.memory_bytes += item.resources.memory_bytes
@@ -138,7 +169,12 @@ export class ExecutionResourceLedger {
   }
 
   snapshot(): ExecutionResourceLedgerSnapshot {
-    return { version: 1, commitments: Array.from(this.commitments.values(), copyCommitment) }
+    return { version: 2, baselines: Array.from(this.baselines.values(), copyBaseline), commitments: Array.from(this.commitments.values(), copyCommitment) }
+  }
+
+  getBaseline(baseline_id: string): ExecutionResourceBaseline | null {
+    const value = this.baselines.get(baseline_id)
+    return value ? copyBaseline(value) : null
   }
 
   private assertNew(owner: ExecutionResourceOwner, execution_id: string): void {

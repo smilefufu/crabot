@@ -27,6 +27,24 @@ afterEach(() => {
 })
 
 describe.skipIf(process.platform==='win32')('durable resource commitments', () => {
+  it('durably keeps fixed bases through task return and rejects recovery with a different base inventory', () => {
+    const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'crabot-baseline-journal-')))
+    roots.push(directory);fs.chmodSync(directory, 0o700)
+    const base = [{ baseline_id: 'slot-a', instance_id: 'a', resources: amount(100, 2) }]
+    const open = (configured = base) => new DurableExecutionResourceLedger(directory, amount(1000, 10),
+      new Map([['a', amount(1000, 10)]]), 8192, configured)
+    DurableExecutionResourceLedger.initialize(directory, base)
+    const ledger = open(), task = reserve(ledger)
+    ledger.commit(task)
+    expect(open().used()).toEqual(amount(200, 3))
+    ledger.release(task, 'stopped')
+    const disk = JSON.parse(fs.readFileSync(path.join(directory, 'resource-commitments.json'), 'utf8'))
+    expect(disk).toEqual({ version: 2, baselines: base, commitments: [] })
+    expect(open().used()).toEqual(amount(100, 2))
+    expect(() => open([])).toThrow()
+    expect(() => open([{ ...base[0], resources: amount(99, 2) }])).toThrow()
+  })
+
   it('persists both reservation and commit before returning, then restores unknown until verified release', () => {
     const { ledger,disk,open,file }=fixture()
     const first=reserve(ledger)

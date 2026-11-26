@@ -8,11 +8,11 @@
 ### Harness 安全执行与资源治理：内存归还原型通过，产品接线未完成（2026-11-26）
 
 - 已确认[产品设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-24-harness-sandbox-product-design.md)、资源感知并行及独立受限控制服务。Linux用单可信OpenSandbox＋专用engine＋cgroup v2，Mac用受管Linux VM；Windows原生组合仍未通过。system mode无保护不开展业务，user mode默认开启、仅本人可明确关闭。
-- 管理员须能root批量启动，员工无需登录；受控Core启动及私有管理网络落点仍待确认，未改生产启动链。当前注册上限99未扩大，200仅为调度模型。
-- 独立分支已有资源总账、公平准入、持久域协调、受限Unix socket、工作域字节桥、固定上游补丁及Linux工厂/观察器。最近Core231项、MCP19项、Python策略7＋补丁5项和Core完整类型构建通过；不冒称全仓或完整产品通过。
+- 用户11月26日已确认root管理员批量受管启动、单机私有管理网络和固定基础预算归还机制，员工无需登录；须控制范围、历史占用有界且最终逐笔对账不偏差，完整链路通过前不提PR。当前注册上限99未扩大，200仅为调度模型。
+- 独立分支已有资源总账、公平准入、持久域协调、受限Unix socket、工作域字节桥、固定上游补丁及Linux工厂/观察器。前段Core231项、MCP19项、Python策略7＋补丁5项和Core完整类型构建通过；不冒称全仓或完整产品通过。
 - [实测记录](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)含双UID拒绝、人类成果读改、double-fork退出、准备故障和兄弟实例继续。原生transient slice已解决每任务runtime属性文件累积，实际工厂三轮回收时B同一进程继续；未运行时拉取镜像。
 - 已阻断空树但缓存仍在时的误归还；缓存/空子组退休及排空对照仍非稳定归零。旧自动GC驱动的默认退出值不再作成功证据，新轮绑定保留unit的InvocationID与真实退出状态。
-- 固定基础预算原型先缩硬限额再模型返还：超过预算的8MiB锁页保留原限额/承诺，解锁可重试，B实际使用48MiB且原进程保留。实际产品总账未改，新增[归还机制设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-26-execution-resource-return-design.md)待用户确认；P4及记录长期容量未通过。
+- 固定基础预算原型已验证锁页阻断、解锁重试及B实际48MiB借用。产品账本现已单列基础预算并保守核对v2恢复；新增私有有限工作位租约、完整封存证明及旧回调围栏。16文件275项通过，后补4个恢复用例的相关46项通过，Core构建/新增测试严格类型检查通过；1000次账本归还、100次工作位复用未增长槽位记录，但未代表全部历史记录有界。实际内核增缩额及后端收尾尚未接入新机制，P4未完成；详见[归还机制设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-26-execution-resource-return-design.md)。
 - Core/MM、McpConnector及全执行入口、完整容量/弹性、管理修复UX、离线发行与逐平台资格按[计划](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/plans/2026-11-24-harness-sandbox-integration-plan.md)继续。Linux独立VM已精确收尾并关闭；Windows当前快照/隔离/4CPU8GB已重核，原错误事件诊断器与只读ISO已备，VM等本人登录，尚未编译执行；成果/证据保留；未动业务Docker或真实用户数据，未提PR、部署或发包。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）

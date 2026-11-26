@@ -23,7 +23,7 @@ function fixture() {
   }
   return {directory,file,...state,open,register,disk:()=>JSON.parse(fs.readFileSync(file,'utf8'))}
 }
-const evidence=(record:ExecutionDomainRecord):ExecutionDomainEvidence=>({...record,state:'stopped',creation_settled:true,ownership_verified:true,isolation_verified:false,resource_limits_verified:false,resources_reclaimed:true})
+const evidence=(record:ExecutionDomainRecord):ExecutionDomainEvidence=>({...record,state:'stopped',creation_settled:true,ownership_verified:true,isolation_verified:false,resource_limits_verified:false,resources_reclaimed:true,resource_floor:null})
 afterEach(()=>{vi.restoreAllMocks();for(const directory of roots.splice(0))fs.rmSync(directory,{recursive:true,force:true})})
 
 describe.skipIf(process.platform==='win32')('durable owned execution domains',()=>{

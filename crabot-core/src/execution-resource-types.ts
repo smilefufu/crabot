@@ -18,6 +18,13 @@ export interface ExecutionResourceCommitment {
 }
 
 export interface ExecutionResourceLedgerSnapshot {
-  version: 1
+  version: 2
+  baselines: ExecutionResourceBaseline[]
   commitments: ExecutionResourceCommitment[]
+}
+
+export interface ExecutionResourceBaseline {
+  baseline_id: string
+  instance_id: string
+  resources: ExecutionResourceVector
 }

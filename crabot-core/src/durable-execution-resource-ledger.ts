@@ -1,6 +1,6 @@
 import { PrivateExecutionJournal } from './private-execution-journal.js'
 import { ExecutionResourceLedger } from './execution-resource-ledger.js'
-import type { ExecutionResourceCommitment, ExecutionResourceLedgerSnapshot, ExecutionResourceOwner, ExecutionResourceVector } from './execution-resource-types.js'
+import type { ExecutionResourceBaseline, ExecutionResourceCommitment, ExecutionResourceLedgerSnapshot, ExecutionResourceOwner, ExecutionResourceVector } from './execution-resource-types.js'
 
 const FILE = 'resource-commitments.json'
 type CommitmentRef = Pick<ExecutionResourceCommitment, 'commitment_id' | 'owner' | 'execution_id'>
@@ -11,15 +11,16 @@ export class DurableExecutionResourceLedger extends ExecutionResourceLedger {
   private readonly journal: PrivateExecutionJournal<ExecutionResourceLedgerSnapshot>
 
   constructor(directory: string, capacity: ExecutionResourceVector,
-    instanceLimits: ReadonlyMap<string, ExecutionResourceVector>, maxBytes: number) {
+    instanceLimits: ReadonlyMap<string, ExecutionResourceVector>, maxBytes: number, baselines: ReadonlyArray<ExecutionResourceBaseline> = []) {
     const journal=new PrivateExecutionJournal<ExecutionResourceLedgerSnapshot>(directory,FILE,maxBytes)
-    super(capacity, instanceLimits, journal.initial)
+    super(capacity, instanceLimits, journal.initial, baselines)
     this.journal=journal
   }
 
   /** Explicit fresh-platform initialization; normal recovery never calls this on ENOENT. */
-  static initialize(directory: string): void {
-    PrivateExecutionJournal.initialize(directory,FILE,{version:1,commitments:[]})
+  static initialize(directory: string, baselines: ReadonlyArray<ExecutionResourceBaseline> = []): void {
+    const snapshot: ExecutionResourceLedgerSnapshot = {version:2,baselines:structuredClone([...baselines]),commitments:[]}
+    PrivateExecutionJournal.initialize(directory,FILE,snapshot)
   }
 
   get persistenceBlocked(): boolean { return this.blocked }

@@ -21,7 +21,7 @@ function fixture() {
   const role={parent:'crabot-work.slice',cgroup_path:'/crabot.slice/crabot-work.slice',memory_bytes:1024,nano_cpus:100000000,pids:32}
   const plan:OpenSandboxExecutionPlan={version:1,domain_id:record.domain_id,owner:record.owner,execution_id:record.execution_id,commitment_id:record.commitment_id,
     request_json:JSON.stringify({env:{CRABOT_BRIDGE_TOKEN:'a'.repeat(64)}}),workload_uid:62001,workload_gid:62001,roles:{work:{...role},auxiliary:{...role}}}
-  const proof=(actual:ExecutionDomainRecord):ExecutionDomainEvidence=>({...actual,state:'running',creation_settled:false,ownership_verified:true,isolation_verified:true,resource_limits_verified:true,resources_reclaimed:false})
+  const proof=(actual:ExecutionDomainRecord):ExecutionDomainEvidence=>({...actual,state:'running',creation_settled:false,ownership_verified:true,isolation_verified:true,resource_limits_verified:true,resources_reclaimed:false,resource_floor:null})
   const platform={createSandbox:vi.fn(async(_request:object)=>sandbox),deleteSandbox:vi.fn(async(_id:string)=>{}),containers:vi.fn(async()=>[]),close:vi.fn()}
   const prepared={resources:{memory_bytes:2048,pids:64},plan:vi.fn(()=>plan),materialize:vi.fn(async()=>{})}
   const resources:OpenSandboxResources={prepare:vi.fn(async()=>prepared),

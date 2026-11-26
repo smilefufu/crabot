@@ -84,7 +84,7 @@ export function linuxExecutionDomainLimit(plan:OpenSandboxExecutionPlan):Executi
 function initialEvidence(record:ExecutionDomainRecord):ExecutionDomainEvidence {
   return {domain_id:record.domain_id,owner:{...record.owner},execution_id:record.execution_id,
     commitment_id:record.commitment_id,sandbox_id:record.sandbox_id,state:'unknown',creation_settled:false,
-    ownership_verified:false,isolation_verified:false,resource_limits_verified:false,resources_reclaimed:false}
+    ownership_verified:false,isolation_verified:false,resource_limits_verified:false,resources_reclaimed:false,resource_floor:null}
 }
 
 /** Actual Docker + /proc + cgroup observations. Labels select objects; they do not grant ownership. */

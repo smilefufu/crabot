@@ -12,7 +12,7 @@ import type { ExecutionDomainEvidence, ExecutionDomainRecord } from './execution
 
 const roots:string[]=[],admissions:ExecutionResourceAdmission[]=[]
 afterEach(()=>{vi.restoreAllMocks();for(const admission of admissions.splice(0))admission.close();for(const directory of roots.splice(0))fs.rmSync(directory,{recursive:true,force:true})})
-const proof=(record:ExecutionDomainRecord,state:'running'|'stopped'='running'):ExecutionDomainEvidence=>({...record,state,creation_settled:true,ownership_verified:true,isolation_verified:true,resource_limits_verified:true,resources_reclaimed:state==='stopped'})
+const proof=(record:ExecutionDomainRecord,state:'running'|'stopped'='running'):ExecutionDomainEvidence=>({...record,state,creation_settled:true,ownership_verified:true,isolation_verified:true,resource_limits_verified:true,resources_reclaimed:state==='stopped',resource_floor:null})
 function fixture() {
   const directory=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'crabot-domain-coordinator-')));roots.push(directory);fs.chmodSync(directory,0o700)
   DurableExecutionResourceLedger.initialize(directory);DurableExecutionDomainRegistry.initialize(directory)

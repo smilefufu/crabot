@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { ExecutionResourceLedger } from './execution-resource-ledger.js'
+import type { ExecutionResourceBaseline } from './execution-resource-types.js'
 
 const owner = (instance_id = 'a', runtime_id = 'runtime-1') => ({ instance_id, runtime_id })
 const resources = (memory_bytes: number, pids = 1) => ({ memory_bytes, pids })
@@ -108,7 +109,7 @@ describe('execution resource commitments', () => {
     reserve(ledger, 'a', 'one', 600)
     const snapshot = ledger.snapshot(), one = snapshot.commitments[0]
     const invalid = [
-      { ...snapshot, version: 2 },
+      { ...snapshot, version: 1 },
       { ...snapshot, commitments: [...snapshot.commitments, one] },
       { ...snapshot, commitments: [{ ...one, state: 'released' }] },
       { ...snapshot, commitments: [{ ...one, resources: resources(-1) }] },
@@ -175,5 +176,97 @@ describe('execution resource commitments', () => {
     expect(() => ledger.markUnknown(call)).toThrow()
     ledger.commit(call);ledger.markUnknown(call)
     expect(() => ledger.commit(call)).toThrow()
+  })
+})
+
+describe('fixed execution resource baselines', () => {
+  const baselines = (): ExecutionResourceBaseline[] => [
+    { baseline_id: 'slot-a', instance_id: 'a', resources: resources(100, 2) },
+    { baseline_id: 'slot-b', instance_id: 'b', resources: resources(50, 1) },
+  ]
+  const limits = () => new Map([['a', resources(700, 10)], ['b', resources(700, 10)]])
+  const open = (snapshot?: ReturnType<ExecutionResourceLedger['snapshot']>, base = baselines()) =>
+    new ExecutionResourceLedger(resources(1000, 20), limits(), snapshot, base)
+
+  it('charges fixed baselines to platform and instance capacity before admitting any task', () => {
+    const ledger = open()
+    expect(ledger.used()).toEqual(resources(150, 3))
+    expect(ledger.used('a')).toEqual(resources(100, 2))
+    const a = reserve(ledger, 'a', 'large', 600, 8)
+    expect(ledger.reserve(owner('a', 'next-runtime'), 'extra', resources(1))).toEqual({ status: 'capacity_wait', scope: 'instance' })
+    expect(ledger.reserve(owner('b'), 'too-large', resources(251))).toEqual({ status: 'capacity_wait', scope: 'platform' })
+    expect(ledger.release(a, 'not_dispatched')).toBe(true)
+    expect(ledger.used()).toEqual(resources(150, 3))
+  })
+
+  it('keeps the base charged through 1000 tasks, duplicate returns and replacement runtimes', () => {
+    const ledger = open()
+    for (let index = 0; index < 1000; index++) {
+      const task = ledger.reserve(owner('a', 'runtime-' + index), 'task', resources(600, 8))
+      if (task.status !== 'reserved') throw new Error('Expected reusable task capacity')
+      ledger.commit(task.commitment)
+      expect(ledger.release(task.commitment, 'stopped')).toBe(true)
+      expect(ledger.release(task.commitment, 'stopped')).toBe(false)
+      expect(ledger.used()).toEqual(resources(150, 3))
+    }
+    expect(ledger.snapshot()).toEqual({ version: 2, baselines: baselines(), commitments: [] })
+    expect(ledger.release({ commitment_id: 'slot-a', owner: owner(), execution_id: 'slot-a' }, 'stopped')).toBe(false)
+    expect(ledger.used('a')).toEqual(resources(100, 2))
+  })
+
+  it('preserves baseline charges and unknown tasks on recovery without depending on baseline order', () => {
+    const ledger = open(), task = reserve(ledger, 'a', 'running', 500, 4)
+    ledger.commit(task)
+    const restored = open(ledger.snapshot(), baselines().reverse())
+    expect(restored.used()).toEqual(resources(650, 7))
+    expect(restored.snapshot().commitments[0].state).toBe('unknown')
+    restored.release(task, 'stopped')
+    expect(restored.used()).toEqual(resources(150, 3))
+    expect(() => restored.setCapacity(resources(149, 20))).toThrow()
+    expect(() => restored.setInstanceLimit('a', resources(99, 10))).toThrow()
+  })
+
+  it.each(['missing', 'duplicate', 'changed-owner', 'changed-amount', 'extra-field', 'extra-quantity', 'old-version'] as const)(
+    'rejects %s recovery instead of inventing an uncharged empty baseline', change => {
+      const snapshot = open().snapshot()
+      if (change === 'missing') delete (snapshot as Partial<typeof snapshot>).baselines
+      if (change === 'duplicate') snapshot.baselines.push(snapshot.baselines[0])
+      if (change === 'changed-owner') snapshot.baselines[0].instance_id = 'b'
+      if (change === 'changed-amount') snapshot.baselines[0].resources.memory_bytes--
+      if (change === 'extra-field') Object.assign(snapshot.baselines[0], { runtime_id: 'not-a-baseline-field' })
+      if (change === 'extra-quantity') Object.assign(snapshot.baselines[0].resources, { cpu: 1 })
+      if (change === 'old-version') Object.assign(snapshot, { version: 1 })
+      expect(() => open(snapshot)).toThrow()
+    })
+
+  it.each(['duplicate', 'unregistered', 'zero', 'instance-overflow', 'platform-overflow'] as const)(
+    'rejects invalid trusted baseline configuration: %s', change => {
+      const base = baselines()
+      if (change === 'duplicate') base.push(base[0])
+      if (change === 'unregistered') base[0].instance_id = 'unknown'
+      if (change === 'zero') base[0].resources.memory_bytes = 0
+      if (change === 'instance-overflow') base[0].resources = resources(701, 2)
+      if (change === 'platform-overflow') { base[0].resources.memory_bytes = 600; base[1].resources.memory_bytes = 600 }
+      expect(() => open(undefined, base)).toThrow()
+    })
+
+  it('does not expose mutable baseline configuration, snapshots or lookup results', () => {
+    const base = baselines(), ledger = open(undefined, base)
+    base[0].resources.memory_bytes = 1
+    ledger.snapshot().baselines[0].instance_id = 'b'
+    const lookup = ledger.getBaseline('slot-a')!
+    lookup.resources.pids = 0
+    expect(ledger.getBaseline('slot-a')).toEqual(baselines()[0])
+    expect(ledger.getBaseline('missing')).toBeNull()
+    expect(ledger.used()).toEqual(resources(150, 3))
+  })
+
+  it('does not overflow safe-integer accounting when baselines occupy the last available byte', () => {
+    const max = resources(Number.MAX_SAFE_INTEGER, 20)
+    const ledger = new ExecutionResourceLedger(max, new Map([['a', max], ['b', max]]), undefined,
+      [{ baseline_id: 'base', instance_id: 'a', resources: resources(Number.MAX_SAFE_INTEGER - 1) }])
+    expect(ledger.reserve(owner('b'), 'overflow', resources(2))).toEqual({ status: 'capacity_wait', scope: 'platform' })
+    expect(ledger.reserve(owner('b'), 'last-byte', resources(1)).status).toBe('reserved')
+    expect(ledger.used().memory_bytes).toBe(Number.MAX_SAFE_INTEGER)
   })
 })

@@ -2,11 +2,12 @@ import { describe, expect, it, vi } from 'vitest'
 import { ExecutionResourceLedger } from './execution-resource-ledger.js'
 import { ExecutionDomainRegistry } from './execution-domain-registry.js'
 import type { ExecutionDomainEvidence, ExecutionDomainRecord, ExecutionDomainSnapshot } from './execution-domain-types.js'
+import type { ExecutionResourceBaseline } from './execution-resource-types.js'
 
 const owner = (instance_id='a',runtime_id='one')=>({instance_id,runtime_id})
 const amount = {memory_bytes:100,pids:1}
-function fixture() {
-  const ledger=new ExecutionResourceLedger({memory_bytes:1000,pids:10},new Map([['a',{memory_bytes:700,pids:7}],['b',{memory_bytes:700,pids:7}]]))
+function fixture(baselines: ExecutionResourceBaseline[] = []) {
+  const ledger=new ExecutionResourceLedger({memory_bytes:1000,pids:10},new Map([['a',{memory_bytes:700,pids:7}],['b',{memory_bytes:700,pids:7}]]),undefined,baselines)
   let stored:ExecutionDomainSnapshot={version:1,domains:[]}
   const write=vi.fn((snapshot:ExecutionDomainSnapshot):true=>{stored=structuredClone(snapshot);return true})
   const domains=new ExecutionDomainRegistry(ledger,write)
@@ -25,10 +26,46 @@ function fixture() {
 function evidence(record:ExecutionDomainRecord,overrides:Partial<ExecutionDomainEvidence>={}):ExecutionDomainEvidence {
   return {domain_id:record.domain_id,owner:{...record.owner},execution_id:record.execution_id,
     commitment_id:record.commitment_id,sandbox_id:record.sandbox_id,state:'running',creation_settled:true,
-    ownership_verified:true,isolation_verified:true,resource_limits_verified:true,resources_reclaimed:overrides.state==='stopped',...overrides}
+    ownership_verified:true,isolation_verified:true,resource_limits_verified:true,resources_reclaimed:overrides.state==='stopped',resource_floor:null,...overrides}
 }
 
 describe('owned execution domain records',()=>{
+  it('requires a complete charged baseline proof, returning only the task increment', () => {
+    const base = { baseline_id: 'slot-a', instance_id: 'a', resources: { memory_bytes: 50, pids: 1 } }
+    const f = fixture([base]), record = f.create()
+    const resource_floor = { baseline_id: 'slot-a', lease_id: 'f0000000-0000-4000-8000-000000000001',
+      identity: { boot_id: 'b0000000-0000-4000-8000-000000000001', cgroup_inode: '101', invocation_id: '1'.repeat(32) },
+      limit: { ...base.resources }, memory_current_bytes: 32 }
+    expect(f.ledger.used()).toEqual({ memory_bytes: 150, pids: 2 })
+    const stopped = evidence(record, { state: 'stopped', resource_floor })
+    f.domains.confirmStopped(stopped);f.domains.confirmStopped(stopped)
+    expect(f.ledger.used()).toEqual(base.resources)
+  })
+
+  it.each(['missing', 'unknown-base', 'other-owner', 'wrong-limit', 'over-base', 'inode-type', 'inode-overflow', 'extra-field', 'running'] as const)(
+    'keeps the task charged on %s floor evidence', change => {
+      const base = { baseline_id: 'slot-a', instance_id: 'a', resources: { memory_bytes: 50, pids: 1 } }
+      if (change === 'other-owner') base.instance_id = 'b'
+      const f = fixture([base]), record = f.create()
+      const stopped = evidence(record, { state: 'stopped', resource_floor: {
+        baseline_id: 'slot-a', lease_id: 'f0000000-0000-4000-8000-000000000001',
+        identity: { boot_id: 'b0000000-0000-4000-8000-000000000001', cgroup_inode: '101', invocation_id: '1'.repeat(32) },
+        limit: { ...base.resources }, memory_current_bytes: 32,
+      } })
+      const floor = stopped.resource_floor!
+      if (change === 'missing') delete (stopped as Partial<ExecutionDomainEvidence>).resource_floor
+      if (change === 'unknown-base') floor.baseline_id = 'missing'
+      if (change === 'wrong-limit') floor.limit.pids++
+      if (change === 'over-base') floor.memory_current_bytes = 51
+      if (change === 'inode-type') Object.assign(floor.identity, { cgroup_inode: 101 })
+      if (change === 'inode-overflow') floor.identity.cgroup_inode = '18446744073709551616'
+      if (change === 'extra-field') Object.assign(floor, { released: true })
+      if (change === 'running') stopped.state = 'running'
+      expect(() => f.domains.confirmStopped(stopped)).toThrow()
+      expect(f.ledger.snapshot().commitments).toHaveLength(1)
+      expect(f.domains.snapshot().domains[0].state).toBe('preparing')
+    })
+
   it('does not return a stopped domain commitment while its resource-reclamation proof is false',()=>{
     const {ledger,domains,create}=fixture(),record=create()
     expect(()=>domains.confirmStopped({...evidence(record,{state:'stopped'}),resources_reclaimed:false})).toThrow()

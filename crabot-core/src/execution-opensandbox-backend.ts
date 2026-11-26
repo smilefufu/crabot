@@ -211,7 +211,7 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
   }
   private uncertain(record:ExecutionDomainRecord):ExecutionDomainEvidence {
     return {domain_id:record.domain_id,owner:{...record.owner},execution_id:record.execution_id,commitment_id:record.commitment_id,sandbox_id:record.sandbox_id,
-      state:'unknown',creation_settled:false,ownership_verified:false,isolation_verified:false,resource_limits_verified:false,resources_reclaimed:false}
+      state:'unknown',creation_settled:false,ownership_verified:false,isolation_verified:false,resource_limits_verified:false,resources_reclaimed:false,resource_floor:null}
   }
   private assertPlan(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):void {
     if(!plan||plan.version!==1||plan.domain_id!==record.domain_id||plan.owner?.instance_id!==record.owner.instance_id||plan.owner.runtime_id!==record.owner.runtime_id

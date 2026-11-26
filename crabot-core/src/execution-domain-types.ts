@@ -1,5 +1,5 @@
 /** Canonical fields: protocol-execution-safety §11. */
-import type { ExecutionResourceOwner } from './execution-resource-types.js'
+import type { ExecutionResourceOwner, ExecutionResourceVector } from './execution-resource-types.js'
 
 export interface ExecutionDomainRecord {
   domain_id: string
@@ -28,4 +28,19 @@ export interface ExecutionDomainEvidence {
   isolation_verified: boolean
   resource_limits_verified: boolean
   resources_reclaimed: boolean
+  resource_floor: ExecutionResourceFloorEvidence | null
+}
+
+export interface LinuxExecutionResourceIdentity {
+  boot_id: string
+  cgroup_inode: string
+  invocation_id: string
+}
+
+export interface ExecutionResourceFloorEvidence {
+  baseline_id: string
+  lease_id: string
+  identity: LinuxExecutionResourceIdentity
+  limit: ExecutionResourceVector
+  memory_current_bytes: number
 }

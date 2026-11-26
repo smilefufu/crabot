@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { ExecutionResourceLedger } from './execution-resource-ledger.js'
 import type { ExecutionResourceCommitment, ExecutionResourceOwner } from './execution-resource-types.js'
 import type { ExecutionDomainEvidence, ExecutionDomainRecord, ExecutionDomainSnapshot } from './execution-domain-types.js'
+import { copyResourceFloor } from './execution-resource-floor.js'
 
 type DomainRef = Pick<ExecutionDomainRecord, 'domain_id' | 'owner' | 'execution_id' | 'commitment_id'>
 
@@ -145,6 +146,12 @@ export class ExecutionDomainRegistry {
     if (!['running','stopped','unknown'].includes(evidence.state)
       || ![evidence.creation_settled,evidence.ownership_verified,evidence.isolation_verified,evidence.resource_limits_verified,evidence.resources_reclaimed].every(value => typeof value === 'boolean')) {
       throw new Error('Invalid execution domain evidence')
+    }
+    if (evidence.resource_floor !== null) {
+      if (evidence.state !== 'stopped' || evidence.resources_reclaimed !== true) throw new Error('Invalid resource floor state')
+      const base = this.ledger.getBaseline(evidence.resource_floor?.baseline_id)
+      if (base?.instance_id !== record.owner.instance_id) throw new Error('Invalid resource floor owner')
+      copyResourceFloor(evidence.resource_floor, base)
     }
     return record
   }

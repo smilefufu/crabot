@@ -98,7 +98,7 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
       if(creation.record) {
         if(!creation.dispatched && !this.domains.persistenceBlocked) {
           // This owner knows no backend operation was attempted; a null domain has no payload.
-          this.domains.confirmStopped({...creation.record,state:'stopped',creation_settled:true,ownership_verified:true,isolation_verified:false,resource_limits_verified:false,resources_reclaimed:true})
+          this.domains.confirmStopped({...creation.record,state:'stopped',creation_settled:true,ownership_verified:true,isolation_verified:false,resource_limits_verified:false,resources_reclaimed:true,resource_floor:null})
           this.admission.notifyCapacityChanged()
         }else this.uncertain(creation.record)
       }else if(commitment&&!registerAttempted) {
