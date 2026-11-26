@@ -23,6 +23,7 @@ export interface ExecutionDomainBackend {
   retire(record: ExecutionDomainRecord): Promise<void>
 }
 interface Creation {
+  instance_id: string
   abort: AbortController
   record?: ExecutionDomainRecord
   dispatched: boolean
@@ -36,6 +37,7 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
   private readonly creating=new Map<string,Creation>()
   private readonly createdRequests=new WeakMap<ExecutionControlCreateRequest,ExecutionDomainRecord>()
   private readonly stopping=new Map<string,Promise<ExecutionDomainRecord>>()
+  private readonly instanceStops=new Map<string,Promise<void>>()
 
   constructor(private readonly ledger: DurableExecutionResourceLedger, private readonly domains: DurableExecutionDomainRegistry,
     private readonly admission: ExecutionResourceAdmission, private readonly backend: ExecutionDomainBackend,
@@ -45,6 +47,7 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
 
   async status(context:ExecutionControlContext):Promise<Omit<ExecutionControlStatus,'owner'>> {
     this.current(context)
+    if(this.instanceStops.has(context.owner.instance_id))return {state:'not_ready',reason_codes:['PRIOR_RUNTIME_UNSETTLED']}
     if(this.ledger.persistenceBlocked||this.domains.persistenceBlocked)return {state:'not_ready',reason_codes:['STORAGE_UNAVAILABLE']}
     const status=await this.checkPolicy(context);this.current(context)
     return status
@@ -56,12 +59,13 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
 
   async create(context:ExecutionControlContext,request:ExecutionControlCreateRequest):Promise<ExecutionDomainRecord> {
     this.current(context)
+    if(this.instanceStops.has(context.owner.instance_id))throw new ExecutionControlError('NOT_READY')
     const identity=key(context.owner.instance_id,context.owner.runtime_id,request.execution_id)
     if(this.creating.has(identity)||await this.findExecution(context,request.execution_id))throw new ExecutionControlError('OUTCOME_UNKNOWN')
     // Recheck after the Promise turn: another connection may have claimed this execution.
     if(this.creating.has(identity))throw new ExecutionControlError('OUTCOME_UNKNOWN')
     let finish!:()=>void
-    const creation:Creation={abort:new AbortController(),dispatched:false,settled:new Promise(resolve=>{finish=resolve}),finish:()=>finish()}
+    const creation:Creation={instance_id:context.owner.instance_id,abort:new AbortController(),dispatched:false,settled:new Promise(resolve=>{finish=resolve}),finish:()=>finish()}
     this.creating.set(identity,creation)
     let commitment:ExecutionResourceCommitment|undefined,registerAttempted=false,plan:PreparedExecutionDomain|undefined
     try {
@@ -126,6 +130,36 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
 
   async stop(context:ExecutionControlContext,record:ExecutionDomainRecord):Promise<ExecutionDomainRecord> {
     this.current(context);this.owned(context,record)
+    return this.stopRecorded(record)
+  }
+
+  hasWork(instance_id:string):boolean {
+    return [...this.creating.values()].some(c=>c.instance_id===instance_id)||this.instanceStops.has(instance_id)
+  }
+
+  /** Root startup owner has already revoked this instance's Core. No forged Core context. */
+  async stopInstance(instance_id:string,assertOwner:()=>void):Promise<void> {
+    if(typeof instance_id!=='string'||!instance_id||instance_id.length>256||typeof assertOwner!=='function')throw new ExecutionControlError('NOT_READY')
+    assertOwner()
+    const existing=this.instanceStops.get(instance_id)
+    if(existing)return existing
+    const operation=(async()=>{
+      const pending=[...this.creating.values()].filter(c=>c.instance_id===instance_id)
+      for(const creation of pending)creation.abort.abort()
+      await Promise.all(pending.map(c=>c.settled));assertOwner()
+      let unknown=false
+      for(const record of this.domains.snapshot().domains.filter(r=>r.owner.instance_id===instance_id)) {
+        assertOwner()
+        try{await this.stopRecorded(record)}catch{unknown=true}
+        assertOwner()
+      }
+      if(unknown||this.ledger.snapshot().commitments.some(c=>c.owner.instance_id===instance_id))throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    })().finally(()=>this.instanceStops.delete(instance_id))
+    this.instanceStops.set(instance_id,operation)
+    return operation
+  }
+
+  private stopRecorded(record:ExecutionDomainRecord):Promise<ExecutionDomainRecord> {
     const running=this.stopping.get(record.domain_id)
     if(running)return running
     const intent=this.domains.requestStop(record)

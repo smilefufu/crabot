@@ -1,0 +1,148 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { createHash } from 'node:crypto'
+import { fileURLToPath } from 'node:url'
+import native from './process-identity.cjs'
+import { SystemRegistry, systemError } from './system-registry.mjs'
+import { assertSystemControlAvailable, ownSystemEntry, applySystemUserBinding, systemMaintenanceAllowsStart, readSystemBootId } from './system-context.mjs'
+import cliLocation from './cli-location.cjs'
+import { connectExecutionControl } from '../../crabot-core/dist/execution-control-client.js'
+import { readSystemUserPermit, verifyRootDirectory } from './system-user.mjs'
+import { coordinatorIsRunning } from './system-coordinator.mjs'
+import { connectExecutionStartup } from '../../crabot-core/dist/execution-startup-client.js'
+
+const directory = '/run/crabot-execution-startup'
+const limits = { inFlight: 1, frameBytes: 8192, pendingBytes: 16392, requestMs: 120_000 }
+const instance = entry => createHash('sha256').update(entry.uid + '\0' + entry.data_dir).digest('hex')
+const same = (a, b) => b && ['pid','parent','owner','started','executable'].every(key => a[key] === b[key])
+const connect = options => connectExecutionStartup(directory, native.inspectPeerCredentials, { ...limits, ...options })
+const unavailable = () => systemError('执行保护控制服务尚未就绪，请管理员检查 crabot-execution.service 及管理后台诊断；修复后重试原管理命令。', 'CRABOT_EXECUTION_UNAVAILABLE')
+
+/** Called before MM creates any employee state. A configuration flag or an own PID file is not a birth proof. */
+export async function verifyManagedSystemCoreStartup(root, { required, entry, open, waitMs = 15000 } = {}) {
+  const installation = cliLocation.assertSelectedCli(root)
+  const system = required ?? (installation?.scope === 'system' || process.platform === 'linux'
+    && (fs.existsSync('/etc/crabot/system/instances.json') || fs.existsSync('/etc/crabot/cluster.version')))
+  if (!system) return null
+  if (process.platform !== 'linux' || !Number.isSafeInteger(waitMs) || waitMs < 1 || waitMs > 15000) throw unavailable()
+  const bound = entry ?? applySystemUserBinding(ownSystemEntry()), deadline = Date.now() + waitMs
+  const connectCore = open ?? (options => connectExecutionControl('/run/crabot-execution-control', native.inspectPeerCredentials,
+    { ...limits, ...options }))
+  for (;;) {
+    let client
+    try {
+      client = await connectCore({ requestMs: Math.min(1000, Math.max(1, deadline - Date.now())) })
+      const status = await client.call({ method: 'get_status' })
+      if (!status || status.owner?.instance_id !== instance(bound) || !/^[a-f0-9]{64}$/.test(status.owner.runtime_id)
+        || !['not_ready','ready','unknown'].includes(status.state)) throw unavailable()
+      // This proves managed birth only. Work readiness remains a separate MM/tool admission gate.
+      return Object.freeze({ ...status })
+    } catch (error) {
+      if (error.code !== 'SERVICE_UNAVAILABLE' || Date.now() >= deadline) throw unavailable()
+    } finally { client?.close() }
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
+}
+
+/** Fixed request channel only. It never accepts a program, environment or host path. */
+export async function requestSystemExecution(entry, request, { open = connect } = {}) {
+  let client
+  try {
+    client = await open()
+    const result = await client.call({ ...request, uid: entry.uid })
+    if (result.instance_id !== instance(entry)) throw systemError('执行保护实例绑定已变化，未操作替换实例。', 'CRABOT_SYSTEM_INSTANCE_CHANGED')
+    return result
+  } catch (error) {
+    if (error.code?.startsWith('CRABOT_')) throw error
+    if (error.code === 'OUTCOME_UNKNOWN') throw systemError('原执行保护操作尚未确认收口；请先查看本人状态，不要重复启动或升级。', 'CRABOT_SYSTEM_SERVICE_UNSETTLED')
+    if (error.code === 'STALE_INSTANCE' || error.code === 'UNAUTHORIZED') throw systemError('执行保护身份或运行代已失效，未操作替换实例。', 'CRABOT_SYSTEM_INSTANCE_CHANGED')
+    const failure = unavailable();failure.reason_code = error.code ?? 'SERVICE_UNAVAILABLE';throw failure
+  } finally { client?.close() }
+}
+
+export function reconcileManagedCoreState(current, service, uid, inspect = native.inspectProcess) {
+  const generation = service.startup_id ? 'execution:' + service.startup_id : null
+  if (service.uid !== uid) throw systemError('执行保护实例身份不一致。', 'CRABOT_SYSTEM_INSTANCE_CHANGED')
+  if (service.phase === 'idle') {
+    if (!service.work_settled) throw systemError('本人旧沙盒工作尚未收口，请运行 crabot stop；确认停止后再启动或升级。', 'CRABOT_SYSTEM_WORK_UNSETTLED')
+    if (current.state !== 'stopped') throw systemError('执行保护与原实例记录不一致，未操作替换进程。', 'CRABOT_SYSTEM_INSTANCE_CHANGED')
+    return { state: 'stopped', generation: null }
+  }
+  if (service.phase === 'stopping') throw systemError('本人原执行保护操作仍在停止，请先检查状态与诊断。', 'CRABOT_SYSTEM_SERVICE_UNSETTLED')
+  if (service.phase === 'starting') return { state: 'starting', generation }
+  const controller = service.controller
+  if (service.phase !== 'running' || !controller || controller.owner !== String(uid) || !same(controller, inspect(controller.pid))
+    || current.state !== 'stopped' && !same(controller, current.record.controller)) {
+    throw systemError('原受管controller身份无法核验，未操作替换进程。', 'CRABOT_SYSTEM_INSTANCE_CHANGED')
+  }
+  return { state: current.state === 'stopped' ? 'starting' : current.state, generation }
+}
+
+/** Adapter for the existing lifecycle lock/health flow. crabot.service is a fixed compatibility token only. */
+export async function invokeManagedCore(entry, args, previous, { request = requestSystemExecution } = {}) {
+  if (!Array.isArray(args) || args.length !== 2 || args[1] !== 'crabot.service' || !['start','stop'].includes(args[0])) throw unavailable()
+  if (args[0] === 'start') return request(entry, { method: 'start_core' })
+  const current = await request(entry, { method: 'get_core' })
+  if (current.phase === 'idle') {
+    if (current.work_settled) return
+    throw systemError('本人旧沙盒工作尚未收口，请运行 crabot stop。', 'CRABOT_SYSTEM_WORK_UNSETTLED')
+  }
+  if (!current.startup_id || previous?.generation !== 'execution:' + current.startup_id) {
+    throw systemError('停止预览后受管实例已替换，未停止新代际。', 'CRABOT_SYSTEM_INSTANCE_CHANGED')
+  }
+  return request(entry, { method: 'stop_core', startup_id: current.startup_id })
+}
+
+/** Read-only polling closes only the expected controller publication race. Never replays start or business. */
+export async function assertManagedSystemController(entry, { open = connect, waitMs = 15000 } = {}) {
+  if (process.platform !== 'linux' || !Number.isSafeInteger(waitMs) || waitMs < 1 || waitMs > 15000) throw unavailable()
+  const deadline = Date.now() + waitMs
+  for (;;) {
+    let client
+    try {
+      client = await open({ requestMs: Math.min(1000, Math.max(1, deadline - Date.now())) })
+      const proof = await client.call({ method: 'check_controller', uid: entry.uid })
+      if (proof.verified !== true || proof.instance_id !== instance(entry)) throw unavailable()
+      return Object.freeze({ ...proof })
+    } catch (error) {
+      if (error.code !== 'NOT_READY' || Date.now() >= deadline) throw unavailable()
+    } finally { client?.close() }
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
+}
+
+/** Root checks only the actual inherited private FD3, not a client-provided permit path/body. */
+export async function assertExecutionStartupAvailable(peer, uid, method, { registry = new SystemRegistry(), inspect = native.inspectProcess,
+  root = fileURLToPath(new URL('../../', import.meta.url)) } = {}) {
+  if (process.platform !== 'linux' || process.getuid?.() !== 0 || !['start_core','stop_core'].includes(method) || !same(peer, inspect(peer.pid))) throw unavailable()
+  const entry = registry.read().find(a => a.uid === uid)
+  if (!entry) throw unavailable()
+  registry.verifyAccount(entry)
+  try { assertSystemControlAvailable(entry);return } catch (error) { if (error.code !== 'CRABOT_SYSTEM_BUSY') throw error }
+  const parent = '/etc/crabot/system/permits', source = '/proc/' + peer.pid + '/fd/3'
+  verifyRootDirectory(parent)
+  if ((fs.lstatSync(parent).mode & 0o777) !== 0o700) throw unavailable()
+  const target = fs.readlinkSync(source), name = path.basename(target)
+  if (path.dirname(target) !== parent || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.json$/.test(name)) throw unavailable()
+  let inherited, original
+  try {
+    inherited = fs.openSync(source, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK)
+    original = fs.openSync(target, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+    const a = fs.fstatSync(inherited), b = fs.fstatSync(original)
+    if (a.dev !== b.dev || a.ino !== b.ino || !a.isFile() || a.uid !== 0 || (a.mode & 0o777) !== 0o600 || a.nlink !== 1 || a.size > 65536) throw unavailable()
+    const permit = readSystemUserPermit(inherited)
+    if (permit.id + '.json' !== name || JSON.stringify(permit.entry) !== JSON.stringify(entry)
+      || !['start','stop','restart'].includes(permit.action)
+      || method === 'start_core' && !['start','restart'].includes(permit.action)
+      || method === 'stop_core' && !['stop','restart'].includes(permit.action) || !same(peer, inspect(peer.pid))) throw unavailable()
+    assertSystemControlAvailable(entry, { permit })
+    const file = '/etc/crabot/system/maintenance.json', stat = fs.lstatSync(file)
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.uid !== 0 || stat.mode & 0o022 || stat.size > 65536) throw unavailable()
+    const original = fs.readFileSync(file, 'utf8'), maintenance = JSON.parse(original)
+    if (maintenance.id !== permit.operation_id || maintenance.current_uid !== uid || maintenance.phase !== 'running'
+      || maintenance.boot_id !== readSystemBootId()) throw unavailable()
+    if (method === 'start_core' && !systemMaintenanceAllowsStart(maintenance, { entry,
+      coreId: cliLocation.assertSelectedCli(root)?.id, bootId: readSystemBootId() })) throw unavailable()
+    if (!await coordinatorIsRunning(maintenance) || !same(peer, inspect(peer.pid)) || fs.readFileSync(file, 'utf8') !== original) throw unavailable()
+  } finally { if (inherited !== undefined) fs.closeSync(inherited);if (original !== undefined) fs.closeSync(original) }
+}

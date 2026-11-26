@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from 'node:util'
 import type { WorkerProcessIdentity } from 'crabot-shared'
 import type { ExecutionResourceLedger } from './execution-resource-ledger.js'
 import type { LinuxExecutionManagedCoreBirth, LinuxExecutionManagedCoreLaunch, LinuxExecutionManagedCoreRecord } from './execution-managed-core-types.js'
+import type { ExecutionControllerProof } from './execution-startup-types.js'
 import { LinuxExecutionManagedCoreAuthority } from './execution-managed-core-authority.js'
 import type { PrivateExecutionJournal } from './private-execution-journal.js'
 import { copyLinuxResourceIdentity } from './execution-resource-floor.js'
@@ -87,6 +88,7 @@ export class LinuxExecutionManagedCoreLauncher {
   private record: LinuxExecutionManagedCoreRecord
   private blocked = false
   private busy = false
+  private pendingController?: LinuxExecutionManagedCoreBirth
 
   constructor(configuration: Configuration, private readonly journal: Pick<PrivateExecutionJournal<LinuxExecutionManagedCoreRecord>, 'initial' | 'write'>,
     private readonly dependencies: Dependencies) {
@@ -129,6 +131,23 @@ export class LinuxExecutionManagedCoreLauncher {
   }
 
   snapshot(): LinuxExecutionManagedCoreRecord { return structuredClone(this.record) }
+  checkController(peer: WorkerProcessIdentity): ExecutionControllerProof {
+    const r = this.record
+    let birth: LinuxExecutionManagedCoreBirth | undefined
+    if (r.phase === 'running') birth = this.lookup(r.instance_id)
+    else if (this.busy && r.phase === 'starting') birth = this.pendingController
+    const baseline = this.dependencies.ledger.getBaseline(r.baseline_id), limits = r.launch?.limits
+    if (this.blocked || !birth || birth.startup_id !== r.launch?.startup_id || !same(birth.controller, peer)
+      || !baseline || baseline.instance_id !== r.instance_id || !limits || baseline.resources.memory_bytes !== limits.memory_bytes || baseline.resources.pids !== limits.pids
+      || this.dependencies.verifyAccount(structuredClone(this.configuration.account)) !== true) return unavailable()
+    this.dependencies.assertOwner();this.parentLimits(r.launch!, false)
+    const verifier = new LinuxExecutionManagedCoreAuthority(this.dependencies.native, () => birth,
+      this.configuration.node, this.configuration.controller_entry, this.configuration.core_entry)
+    if (!verifier.verifyController(peer, r.instance_id)) return unavailable()
+    this.dependencies.assertOwner()
+    if (this.record !== r) return unavailable()
+    return { verified: true, instance_id: r.instance_id, startup_id: birth.startup_id }
+  }
   lookup(instance_id: string): LinuxExecutionManagedCoreBirth | undefined {
     // Keep one original object so manager receipts cannot cross a startup record.
     if (this.blocked || this.record.phase !== 'running' || instance_id !== this.configuration.instance_id) return undefined
@@ -181,7 +200,7 @@ export class LinuxExecutionManagedCoreLauncher {
         await new Promise(resolve => setTimeout(resolve, 50))
       } while (true)
       return unknown()
-    } finally { this.busy = false }
+    } finally { this.pendingController = undefined;this.busy = false }
   }
 
   async stop(startup_id: string): Promise<void> {
@@ -282,7 +301,7 @@ export class LinuxExecutionManagedCoreLauncher {
     return actual.get('LoadState') === 'loaded' && actual.get('Transient') === 'yes'
       && actual.get('FragmentPath') === '/run/systemd/transient/' + launch.unit && actual.get('Description') === 'crabot-managed-core-' + launch.startup_id
   }
-  private async observeBirth(launch: LinuxExecutionManagedCoreLaunch): Promise<LinuxExecutionManagedCoreBirth | null> {
+  private async observeController(launch: LinuxExecutionManagedCoreLaunch): Promise<LinuxExecutionManagedCoreBirth | null> {
     const actual = await facts(launch.unit, true);this.dependencies.assertOwner()
     if (actual.get('MainPID') === '0' || actual.get('Job') !== '') return null
     if (!this.originalManager(actual, launch) || actual.get('ControlGroup') !== launch.parent.cgroup_path + '/' + launch.unit) return unknown()
@@ -291,6 +310,15 @@ export class LinuxExecutionManagedCoreLauncher {
     const birth: LinuxExecutionManagedCoreBirth = { instance_id: this.configuration.instance_id, uid: this.configuration.account.uid,
       startup_id: launch.startup_id, unit: launch.unit, cgroup_path: actual.get('ControlGroup')!, limits: { ...launch.limits }, controller,
       identity: { boot_id: launch.parent_identity.boot_id, cgroup_inode: fs.statSync(directory, { bigint: true }).ino.toString(), invocation_id: actual.get('InvocationID')! } }
+    const verifier = new LinuxExecutionManagedCoreAuthority(this.dependencies.native, () => birth,
+      this.configuration.node, this.configuration.controller_entry, this.configuration.core_entry)
+    return verifier.verifyController(controller, birth.instance_id) ? birth : null
+  }
+  private async observeBirth(launch: LinuxExecutionManagedCoreLaunch): Promise<LinuxExecutionManagedCoreBirth | null> {
+    const birth = await this.observeController(launch)
+    if (!birth) return null
+    this.pendingController = birth
+    const controller = birth.controller, directory = '/sys/fs/cgroup' + birth.cgroup_path
     const verifier = new LinuxExecutionManagedCoreAuthority(this.dependencies.native, () => birth,
       this.configuration.node, this.configuration.controller_entry, this.configuration.core_entry)
     const list = read(directory + '/cgroup.procs', Math.min(1048576, launch.limits.pids * 16)).split('\n')

@@ -1,8 +1,8 @@
 import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { randomUUID } from 'node:crypto'
 import { inspectInstance, identity } from './instance-runtime.mjs'
-import { stopInstance } from './instance-controller.mjs'
 import { acquireCliLock, releaseCliLock } from './cli-lock.mjs'
 import { probeHealthStatus, probeMmModules } from './mm-probe.mjs'
 import { systemUserEnvironment } from './system-user.mjs'
@@ -12,7 +12,7 @@ import { systemError } from './system-registry.mjs'
 import management from './desktop-management.cjs'
 import cliLocation from './cli-location.cjs'
 import { readVersionMaintenance } from './version-maintenance.mjs'
-import { systemdAvailable } from './system-service.mjs'
+import { requestSystemExecution, reconcileManagedCoreState, invokeManagedCore } from './system-execution-control.mjs'
 
 const execute = promisify(execFile)
 export function parseSystemServiceStatus(text) {
@@ -64,11 +64,8 @@ export async function inspectSystemUser(entry) {
     core_version: current.state === 'running' ? cliLocation.readCoreVersion(current.record.install_root) : null,
     core_id: current.state === 'running' ? cliLocation.locateCliInstallation(current.record.install_root)?.id ?? null : null }
   if (current.record && current.record.mm_port !== 19000 + entry.port_offset) throw systemError('实际MM端口与受管绑定不同，未执行控制。')
-  if (systemdAvailable()) {
-    const response = await systemctlForUser(entry, ['show', 'crabot.service', '--all', '--property=ActiveState,MainPID,TasksCurrent,ControlGroup,InvocationID'])
-    const service = parseSystemServiceStatus(response.stdout)
-    Object.assign(result, reconcileSystemService(current, service, service.pid ? identity.inspectProcess(service.pid) : null, entry.uid))
-  }
+  const service = await requestSystemExecution(entry, { method: 'get_core' })
+  Object.assign(result, reconcileManagedCoreState(current, service, entry.uid))
   const maintenance = readVersionMaintenance(dataDir)
   if (maintenance) result.maintenance = { id: maintenance.id, phase: maintenance.phase, target_version: maintenance.target_version }
   if (current.state === 'running') {
@@ -84,15 +81,26 @@ export async function systemctlForUser(entry, args, run = execute) {
   } catch { throw systemError('本人systemd服务操作未完成，请检查systemctl --user status crabot.service及本人日志。', 'CRABOT_SYSTEM_SERVICE_FAILED') }
 }
 
-export async function controlSystemUser(entry, action, previous, { permit, observe = inspectSystemUser, invoke = systemctlForUser,
-  available = assertSystemControlAvailable, stop = stopInstance, waitMs = 90_000, signal } = {}) {
+export async function controlSystemUser(entry, action, previous, { permit, observe = inspectSystemUser, invoke = invokeManagedCore,
+  available = assertSystemControlAvailable, waitMs = 90_000, signal, executionRequest = requestSystemExecution } = {}) {
   available(entry, { permit })
   const dataDir = management.requirePrivateDataRoot(entry.data_dir)
   const directory = management.ensurePrivateDataRoot(path.join(dataDir, 'system-control'))
   const lock = await acquireCliLock(directory, 'system-' + action)
   try {
     available(entry, { permit })
-    const current = await observe(entry)
+    let current
+    try { current = await observe(entry) } catch (error) {
+      if (action !== 'stop' || error.code !== 'CRABOT_SYSTEM_WORK_UNSETTLED') throw error
+      const lifecycle = await acquireCliLock(dataDir, 'system-stop-owned-work')
+      try {
+        available(entry, { permit })
+        // No active Core was observed. A concurrent replacement has a different UUID and is rejected by the root owner.
+        await executionRequest(entry, { method: 'stop_core', startup_id: randomUUID() })
+        if ((await observe(entry)).state !== 'stopped') throw systemError('本人旧工作尚未确认停止。', 'CRABOT_SYSTEM_STOP_UNKNOWN')
+        return { state: 'stopped' }
+      } finally { releaseCliLock(lifecycle) }
+    }
     const selected = selectSystemUserAction(action, previous ?? current, current)
     if (selected === 'skip') return { state: 'skipped', observed_state: current.state }
     if (selected === 'stop' || selected === 'restart') {
@@ -100,10 +108,9 @@ export async function controlSystemUser(entry, action, previous, { permit, obser
       try {
         const checked = await observe(entry)
         selectSystemUserAction(action, previous ?? current, checked)
-        await stop(dataDir)
-        // The unit has no ExecStop that would reacquire this lock. A replacement
-        // launcher cannot create a new MM while this lock remains held.
-        await invoke(entry, ['stop', 'crabot.service'])
+        // The root startup owner withdraws the birth before graceful shutdown and
+        // settles owned sandbox work. Do not signal the controller outside that owner.
+        await invoke(entry, ['stop', 'crabot.service'], checked)
         const stopped = await observe(entry)
         if (stopped.state !== 'stopped') throw systemError('未确认本人实例停止，未继续启动。', 'CRABOT_SYSTEM_STOP_UNKNOWN')
       } finally { releaseCliLock(lifecycle) }

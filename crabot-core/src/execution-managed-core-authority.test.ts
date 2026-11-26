@@ -53,6 +53,14 @@ function fixture() {
 }
 
 describe.skipIf(process.platform === 'win32')('root managed Core native birth readback', () => {
+  it('proves the original controller independently without authorizing it as a business Core', () => {
+    const f = fixture(), controller = f.birth.controller
+    expect(f.authority.verifyController(controller, f.birth.instance_id)).toBe(true)
+    expect(f.authority.verify(controller, f.birth.instance_id)).toBe(false)
+    expect(f.authority.verifyController(f.peer, f.birth.instance_id)).toBe(false)
+    f.native.inspectProcess.mockImplementation(pid => pid === controller.pid ? { ...controller, started: 'replacement' } : f.peer)
+    expect(f.authority.verifyController(controller, f.birth.instance_id)).toBe(false)
+  })
   it('accepts only the original direct Core child and bounded kernel/manager facts', () => {
     const f = fixture()
     expect(f.authority.verify(f.peer, f.birth.instance_id)).toBe(true)

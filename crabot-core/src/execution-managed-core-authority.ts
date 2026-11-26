@@ -52,7 +52,12 @@ export class LinuxExecutionManagedCoreAuthority {
     }
   }
 
-  readonly verify = (peer: WorkerProcessIdentity, instance_id: string): boolean => {
+  readonly verify = (peer: WorkerProcessIdentity, instance_id: string): boolean => this.verifyPeer(peer, instance_id, false)
+
+  /** Startup preparation only. This does not grant the controller business Core authority. */
+  readonly verifyController = (peer: WorkerProcessIdentity, instance_id: string): boolean => this.verifyPeer(peer, instance_id, true)
+
+  private verifyPeer(peer: WorkerProcessIdentity, instance_id: string, controllerOnly: boolean): boolean {
     try {
       const birth = this.lookup(instance_id)
       if (!birth || !/^[a-f0-9]{64}$/.test(instance_id) || birth.instance_id !== instance_id || !positive(birth.uid)
@@ -62,11 +67,13 @@ export class LinuxExecutionManagedCoreAuthority {
         || path.basename(birth.cgroup_path) !== birth.unit || /[\0\r\n]/.test(birth.cgroup_path)
         || !Object.values(birth.limits).every(positive) || Object.keys(birth.limits).sort().join(',') !== 'memory_bytes,nano_cpus,pids') return false
       const identity = copyLinuxResourceIdentity(birth.identity), controller = birth.controller
-      if (controller.owner !== peer.owner || controller.parent !== 1 || !positive(controller.pid) || peer.parent !== controller.pid
+      if (controller.owner !== peer.owner || controller.parent !== 1 || !positive(controller.pid)
         || !positive(peer.pid) || typeof controller.started !== 'string' || !controller.started || typeof peer.started !== 'string' || !peer.started
-        || peer.pid === controller.pid || controller.executable !== this.node || peer.executable !== this.node
+        || (controllerOnly ? !same(controller, peer) : peer.parent !== controller.pid || peer.pid === controller.pid)
+        || controller.executable !== this.node || peer.executable !== this.node
         || !same(controller, this.native.inspectProcess(controller.pid)) || !same(peer, this.native.inspectProcess(peer.pid))) return false
-      for (const [process, entry] of [[controller, this.controllerEntry], [peer, this.coreEntry]] as const) {
+      const processes = controllerOnly ? [[controller, this.controllerEntry]] as const : [[controller, this.controllerEntry], [peer, this.coreEntry]] as const
+      for (const [process, entry] of processes) {
         const args = this.native.inspectProcessArguments(process.pid)
         if (args.length !== 2 || args[0] !== this.node || args[1] !== entry
           || read('/proc/' + process.pid + '/cgroup', 1024) !== '0::' + birth.cgroup_path) return false

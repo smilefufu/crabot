@@ -13,16 +13,18 @@ import { runManagedCore } from './lib/managed-core.mjs'
 import { verifyCoreRelease } from './lib/core-release.mjs'
 import management from './lib/desktop-management.cjs'
 import { prepareSystemStartupData } from './lib/system-startup-data.mjs'
+import { assertManagedSystemController } from './lib/system-execution-control.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 let lock
 try {
   const entry = applySystemUserBinding(ownSystemEntry())
-  await assertSystemServiceStartAllowed(entry, { root })
+  const managedController = await assertManagedSystemController(entry)
+  await assertSystemServiceStartAllowed(entry, { root, managedController })
   const dataDir = management.requirePrivateDataRoot(entry.data_dir)
   await verifyCoreRelease(root)
   lock = await acquireStartupLock(dataDir, 'system-service-start')
-  await assertSystemServiceStartAllowed(entry, { root })
+  await assertSystemServiceStartAllowed(entry, { root, managedController: await assertManagedSystemController(entry) })
   if (inspectInstance(dataDir).state !== 'stopped') throw new Error('实例已经运行或身份未知，未创建第二个MM。')
   const prepared = prepareCoreEnvironment({ root, dataDir, loadInstallationEnv: false })
   const { readCredentials } = await import(new URL('../crabot-admin/dist/credentials.js', import.meta.url))
@@ -30,7 +32,9 @@ try {
   const env = { ...prepared.env, CRABOT_TMP_PAGE_PORT: String(19099 + entry.port_offset), CRABOT_ORPHAN_RECOVERY_INTERACTIVE: '0' }
   const preflight = await runCorePreflight({ root, dataDir, node: process.execPath, stdio: 'inherit', env })
   if (preflight.exitCode !== 0) throw new Error('启动前恢复检查未完成，保留现场。')
+  await assertManagedSystemController(entry)
   await prepareSystemStartupData({ root, dataDir, env })
+  await assertManagedSystemController(entry)
   const logs = path.join(dataDir, 'logs'); fs.mkdirSync(logs, { recursive: true })
   const stdout = createStream('mm.stdout.log', { path: logs, size: '10M', maxFiles: 5 })
   const stderr = createStream('mm.stderr.log', { path: logs, size: '10M', maxFiles: 5 })

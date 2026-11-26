@@ -133,12 +133,25 @@ test('managed control never recreates a missing bound data root before observing
 })
 
 
-test('control uses the canonical lifecycle lock and stop target for a same-directory parent alias', { skip: process.platform === 'win32' }, async t => {
+test('control holds the canonical lifecycle lock during the root-owned stop for a same-directory parent alias', { skip: process.platform === 'win32' }, async t => {
   const entry = fixture(t), real = entry.data_dir, parent = path.dirname(real), alias = path.join(parent, 'control-alias')
   fs.symlinkSync(parent, alias, 'dir'); entry.data_dir = path.join(alias, path.basename(real))
   const observations = [running('old'), running('old'), stopped]
   const result = await controlSystemUser(entry, 'stop', running('old'), { available: () => {}, observe: () => observations.shift(),
-    stop: directory => { assert.equal(directory, real); assert.ok(cliLockToken(path.join(real, 'cli.lock'))) },
-    invoke: async (_, args) => assert.deepEqual(args, ['stop', 'crabot.service']) })
+    invoke: async (_, args, observed) => {
+      assert.ok(cliLockToken(path.join(real, 'cli.lock')));assert.deepEqual(args, ['stop', 'crabot.service']);assert.equal(observed.generation, 'old')
+    } })
   assert.deepEqual(result, { state: 'stopped' })
+})
+
+test('stop can settle idle residual work under the data lock without stopping a replacement Core', async t => {
+  const entry = fixture(t);let observations = 0, requests = 0
+  const result = await controlSystemUser(entry, 'stop', undefined, { available: () => {}, observe: async () => {
+    if (++observations === 1) throw Object.assign(new Error('work pending'), { code: 'CRABOT_SYSTEM_WORK_UNSETTLED' })
+    return stopped
+  }, invoke: () => assert.fail('no service or arbitrary process stop'), executionRequest: async (bound, request) => {
+    requests++;assert.equal(bound, entry);assert.equal(request.method, 'stop_core');assert.match(request.startup_id, /^[a-f0-9-]{36}$/)
+    assert.ok(cliLockToken(path.join(entry.data_dir, 'cli.lock')))
+  } })
+  assert.deepEqual(result, { state: 'stopped' });assert.equal(requests, 1)
 })

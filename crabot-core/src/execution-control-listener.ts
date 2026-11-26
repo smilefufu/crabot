@@ -1,11 +1,12 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { createServer } from 'node:net'
+import { createServer, type Socket } from 'node:net'
 import type { WorkerProcessIdentity } from 'crabot-shared'
 import type { ExecutionControlDescriptor } from './execution-control-types.js'
 import { controlUuid } from './execution-control-protocol.js'
-import { ExecutionControlServer } from './execution-control-server.js'
+
+interface ExecutionSocketService { accept(socket: Socket): void; close(): Promise<void> }
 
 const descriptorName='service.json'
 export interface ExecutionControlLockNative {
@@ -51,14 +52,14 @@ export function readExecutionControlDescriptor(directory: string): ExecutionCont
 
 /** No service entrypoint yet: production must additionally verify control budgets and fixed backend programs. */
 export async function listenExecutionControl(directory: string, native: ExecutionControlLockNative,
-  makeServer: (generation: string)=>ExecutionControlServer): Promise<{descriptor:ExecutionControlDescriptor;close():Promise<void>}> {
+  makeServer: (generation: string)=>ExecutionSocketService): Promise<{descriptor:ExecutionControlDescriptor;close():Promise<void>}> {
   if(process.geteuid?.()!==0)throw new Error('Execution control requires the administrator service')
   verifyExecutionControlDirectory(directory)
   const lockFile=path.join(directory,'service.lock')
   try {verifyFile(lockFile)}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error}
   const handle=native.tryFileLock(lockFile,JSON.stringify({pid:process.pid}))
   if(!handle)throw new Error('Execution control service already owns the platform')
-  let server:ExecutionControlServer|undefined
+  let server:ExecutionSocketService|undefined
   const generation=randomUUID(),socketPath=path.join(directory,'s-'+generation+'.sock'),temporary=path.join(directory,'.'+generation+'.tmp')
   const listener=createServer(socket=>server!.accept(socket))
   let published=false

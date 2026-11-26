@@ -10,6 +10,7 @@ vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
 // supplies one already-verified child while we test dispatch and persistence.
 vi.mock('./execution-managed-core-authority.js', () => ({ LinuxExecutionManagedCoreAuthority: class {
   verify(peer: { pid: number }) { return peer.pid === 124 }
+  verifyController(peer: { pid: number }) { return peer.pid === 123 }
 } }))
 afterEach(() => { vi.restoreAllMocks() })
 
@@ -87,6 +88,26 @@ function fixture() {
 }
 
 describe('fixed root managed Core launch slot', () => {
+  it('can prove its in-flight original controller before Core exists, without publishing business birth', async () => {
+    const f = fixture();f.configuration.wait_ms = 1000
+    const inspect = f.deps.native.inspectProcess.getMockImplementation()!
+    let childVisible = false
+    f.deps.native.inspectProcess.mockImplementation(pid => pid === 124 && !childVisible ? null as never : inspect(pid))
+    const launcher = f.make(), starting = launcher.start(), controller = inspect(123)!
+    await vi.waitFor(() => expect(launcher.checkController(controller)).toMatchObject({ verified: true, instance_id: f.configuration.instance_id }))
+    expect(launcher.snapshot().phase).toBe('starting');expect(launcher.lookup(f.configuration.instance_id)).toBeUndefined()
+    expect(() => launcher.checkController({ ...controller, pid: 999 })).toThrow('NOT_READY')
+    childVisible = true;const birth = await starting
+    expect(launcher.checkController(controller).startup_id).toBe(birth.startup_id)
+    await launcher.stop(birth.startup_id)
+    expect(() => launcher.checkController(controller)).toThrow('NOT_READY')
+  })
+  it('does not treat a reloaded unknown starting intent as a current controller preparation grant', async () => {
+    const f = fixture();f.failCommand('StartTransientUnit')
+    await expect(f.make().start()).rejects.toThrow('OUTCOME_UNKNOWN')
+    const recovered = f.make()
+    expect(() => recovered.checkController(f.deps.native.inspectProcess(123)!)).toThrow('NOT_READY')
+  })
   it('persists first, submits pre-exec limits/UID and clean fixed program, then publishes original birth', async () => {
     const f = fixture(), launcher = f.make(), birth = await launcher.start()
     const start = f.calls.find(c => c.args.includes('StartTransientUnit'))!

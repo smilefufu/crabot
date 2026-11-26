@@ -16,6 +16,7 @@ async function main(): Promise<void> {
   const CRABOT_ROOT = path.resolve(process.cwd(), '..')
   // A desktop removal fence blocks direct MM startup before any data/PID work.
   require('../../scripts/lib/desktop-installation.cjs').locateDesktopCore(CRABOT_ROOT)
+  const managedSystem = await require('../../scripts/lib/system-execution-control.mjs').verifyManagedSystemCoreStartup(CRABOT_ROOT)
   const ADMIN_DIR = path.join(CRABOT_ROOT, 'crabot-admin')
   const AGENT_DIR = path.join(CRABOT_ROOT, 'crabot-agent')
   const PORT_OFF = parseInt(process.env.CRABOT_PORT_OFFSET || '0', 10)
@@ -73,7 +74,7 @@ async function main(): Promise<void> {
   }
 
   // 加载环境变量文件（统一从根目录 .env 读取）
-  const envFiles = isDevelopmentTree(CRABOT_ROOT) ? [] : [
+  const envFiles = managedSystem || isDevelopmentTree(CRABOT_ROOT) ? [] : [
     path.join(CRABOT_ROOT, '.env'),
   ]
   let envLoaded = false

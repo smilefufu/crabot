@@ -33,6 +33,42 @@ function fixture() {
 }
 
 describe.skipIf(process.platform==='win32')('durable real-backend dispatch ordering',()=>{
+  it('stops all original instance domains after Core authority is revoked, and leaves the brother unchanged', async () => {
+    const f=fixture()
+    vi.mocked(f.backend.prepare).mockImplementation(async()=>({resources:{memory_bytes:200,pids:1},releasePreparation:f.releasePreparation,
+      create:async(record,_remember,begin)=>{begin();return 'sandbox-'+record.domain_id}}))
+    const a1=await f.coordinator.create(f.context,f.request),a2=await f.coordinator.create(f.context,{...f.request,execution_id:'second'})
+    const brother=await f.coordinator.create({...f.context,owner:{instance_id:'b',runtime_id:'one'}},{...f.request,execution_id:'brother'})
+    f.expire()
+    await f.coordinator.stopInstance('a',()=>{})
+    expect(f.domains.snapshot().domains.filter(r=>r.owner.instance_id==='a').map(r=>r.state)).toEqual(['stopped','stopped'])
+    expect(f.domains.snapshot().domains.find(r=>r.domain_id===brother.domain_id)?.state).toBe('ready')
+    expect(f.backend.stop).toHaveBeenCalledTimes(2);expect(f.backend.retire).toHaveBeenCalledTimes(2)
+    expect(f.ledger.used()).toEqual({memory_bytes:200,pids:1})
+    expect(vi.mocked(f.backend.stop).mock.calls.map(([r])=>r.domain_id)).toEqual([a1.domain_id,a2.domain_id])
+  })
+  it('fences new work, waits late creation, then stops the original domain without replay', async () => {
+    const f=fixture();let complete!:(sandbox:string)=>void
+    f.create.mockImplementation(()=>new Promise(resolve=>{complete=resolve}))
+    const creating=f.coordinator.create(f.context,f.request)
+    await vi.waitFor(()=>expect(f.create).toHaveBeenCalledOnce())
+    const stopping=f.coordinator.stopInstance('a',()=>{})
+    await expect(f.coordinator.create(f.context,{...f.request,execution_id:'new'})).rejects.toThrow('NOT_READY')
+    expect(f.backend.stop).not.toHaveBeenCalled()
+    complete('late-original');await creating;await stopping
+    expect(f.create).toHaveBeenCalledOnce();expect(f.backend.stop).toHaveBeenCalledOnce()
+    expect(f.ledger.used()).toEqual({memory_bytes:0,pids:0})
+  })
+  it('does not report instance stop on unknown exit and still attempts its other owned domains', async () => {
+    const f=fixture()
+    vi.mocked(f.backend.prepare).mockImplementation(async()=>({resources:{memory_bytes:200,pids:1},releasePreparation:f.releasePreparation,
+      create:async(record,_remember,begin)=>{begin();return 'sandbox-'+record.domain_id}}))
+    await f.coordinator.create(f.context,f.request);await f.coordinator.create(f.context,{...f.request,execution_id:'second'})
+    vi.mocked(f.backend.stop).mockRejectedValueOnce(new Error('original stop outcome unknown'))
+    await expect(f.coordinator.stopInstance('a',()=>{})).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.backend.stop).toHaveBeenCalledTimes(2);expect(f.ledger.used()).toEqual({memory_bytes:200,pids:1})
+    expect(f.domains.snapshot().domains.map(r=>r.state)).toEqual(['unknown','stopped'])
+  })
   it('shares one terminal retirement retry so duplicate stops cannot reclaim or clear a replacement concurrently',async()=>{
     const f=fixture(),record=await f.coordinator.create(f.context,f.request)
     vi.mocked(f.backend.retire).mockRejectedValueOnce(new Error('metadata pending'))
