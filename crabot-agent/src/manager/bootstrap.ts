@@ -567,6 +567,7 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
     redactFailureReason: deps.redactFailureReason,
     builtinSpawnDefaults: resolveBuiltinRuntime,
     assertExecutionAdmission: deps.assertExecutionAdmission,
+    assertExecutionProtectionReady: deps.assertExecutionProtectionReady,
     assertMaintenanceAdmission: () => assertWorkspaceExecutionAllowed(deps.dataRoot),
     assertExecutionPolicy: deps.assertExecutionPolicy,
     capabilityBundle: deps.capabilityBundle,

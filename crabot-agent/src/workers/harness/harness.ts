@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { captureWorkspaceRelocationWorkers, assertWorkspaceRelocationWorkersCurrent, type WorkspaceRelocationWorker, type WorkspaceRelocationStopJournal, type WorkspaceRelocationStopResult } from './workspace-relocation-scope.js'
 import { ExecutionAdmissions } from '../../core/execution-admissions.js'
+import { assertExecutionProtection } from '../../engine/execution-protection.js'
 import { projectWorkspaceExecution } from './workspace-execution.js'
 import { executionAdmission } from '../execution-policy.js'
 import { sha256CanonicalJson } from 'crabot-shared'
@@ -756,6 +757,7 @@ export interface HarnessDeps {
   readonly builtinSpawnDefaults?: BuiltinRuntimeFactory
   /** Rejects new spawn/resume/handoff while runtime config is stale; running incarnations remain untouched. */
   readonly assertExecutionAdmission?: () => void
+  readonly assertExecutionProtectionReady?: () => Promise<void>
   readonly assertMaintenanceAdmission?: () => void
   readonly assertExecutionPolicy?: (impl: WorkerImplId, principal?: ResolvedPermissions, newWorker?: boolean) => void
   /**
@@ -1335,12 +1337,20 @@ export class WorkerHarness {
     return this.executionAdmissions.run(action)
   }
 
+  private async assertExecutionProtectionReady(): Promise<void> {
+    if (this.deps.assertExecutionProtectionReady) await assertExecutionProtection(this.deps.assertExecutionProtectionReady)
+    this.deps.assertMaintenanceAdmission?.()
+    this.executionAdmissions.assertOpen()
+  }
+
   async spawnWorker(p: SpawnWorkerParams): Promise<LedgerWorker> {
     if (p.origin.request) throw new Error('REQUEST_SPAWN_REQUIRES_BOUND_ADMISSION')
     return this.spawnWorkerInternal(p, `w-${randomUUID()}`)
   }
 
   async spawnRequestWorker(p: SpawnWorkerParams, caller: ConversationRequestAuthority): Promise<{ status: 'spawned' | 'existing'; worker: LedgerWorker }> {
+    this.deps.assertExecutionAdmission?.()
+    await this.assertExecutionProtectionReady()
     this.deps.assertExecutionAdmission?.()
     if (p.builtin) throw new Error('REQUEST_SPAWN_RUNTIME_MUST_BE_HOST_CONFIGURED')
     const guard = this.deps.requestGuard?.()
@@ -1406,6 +1416,8 @@ export class WorkerHarness {
   }
 
   private async spawnWorkerAdmitted(p: SpawnWorkerParams, workerId: string, beforeProvision?: () => Promise<void>, authorizeFile?: (file: string, write: boolean, managed: ManagedWorkspaceScope) => Promise<void>): Promise<LedgerWorker> {
+    this.deps.assertExecutionAdmission?.()
+    await this.assertExecutionProtectionReady()
     this.deps.assertExecutionAdmission?.()
     if (!p.principal_permissions) throw Object.assign(new Error('CAPABILITY_UNKNOWN: Worker principal unavailable'), { code: 'CAPABILITY_UNKNOWN' })
     const incarnationId = randomUUID()
@@ -1527,6 +1539,7 @@ export class WorkerHarness {
             })
           : EMPTY_CAPABILITY_BUNDLE
         if (beforeProvision) await beforeProvision()
+        await this.assertExecutionProtectionReady()
         await adapter.provision(workspace, caps)
         await this.recordCliProvision(workerId, incarnationId, impl, caps, context.principal_permissions)
         // builtin 注入:调用方显式传了就用它;没传(manager 的 spawn_worker 工具就不可能传——
@@ -1566,6 +1579,7 @@ export class WorkerHarness {
         try {
           spawnPhase = 'spawn'
           if (beforeProvision) await beforeProvision()
+          await this.assertExecutionProtectionReady()
           const returnedHandle = await adapter.spawn(spec)
           if (returnedHandle.incarnation_id !== undefined && returnedHandle.incarnation_id !== incarnationId) {
             throw new Error(`WorkerHarness.spawnWorker: adapter returned mismatched incarnation_id for ${workerId}`)

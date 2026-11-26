@@ -363,6 +363,8 @@ export interface SpawnSpec {
   readonly principal_permissions?: ResolvedPermissions
   /** builtin 专用注入(外部 CLI adapter 忽略) */
   readonly builtin?: {
+    /** Trusted assembly only; not persisted or supplied by model arguments. */
+    readonly assertExecutionProtectionReady?: () => Promise<void>
     readonly resolvedPermissions?: ResolvedPermissions
     readonly requestCliAuthorization?: import('../engine/types.js').EngineOptions['requestCliAuthorization']
     readonly prepareTools?: import('../engine/types.js').EngineOptions['prepareTools']

@@ -1225,6 +1225,7 @@ export class BuiltinWorkerAdapter implements WorkerAdapter {
       adapter: builtin.adapter,
       initialMessages,
       options: {
+        assertExecutionProtectionReady: builtin.assertExecutionProtectionReady,
         systemPrompt: branch ? forkSystemPrompt(instance.forkSystemPrompt ?? builtin.systemPrompt) : builtin.systemPrompt,
         tools: this.combineTools(builtin.tools, instance),
         model: builtin.model,

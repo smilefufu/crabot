@@ -32,6 +32,7 @@ import { recordEngineLlmResponse, recordEngineToolLifecycle, recordSubAgentTurn 
 export interface SpawnPersistentAgentOpts {
   /** Only builtin direct children enable multi-burst execution and child-bound tools. */
   readonly createExecution?: (entityId: string, signal: AbortSignal) => {
+    assertExecutionProtectionReady?: EngineOptions['assertExecutionProtectionReady']
     tools: import('../types.js').Resolvable<ReadonlyArray<ToolDefinition>>
     prepareTools?: EngineOptions['prepareTools']
     getResolvedPermissions?: EngineOptions['getResolvedPermissions']
@@ -243,6 +244,7 @@ async function startPersistentAgent(opts: SpawnPersistentAgentOpts): Promise<str
           prompt: opts.prompt,
           adapter: opts.adapter,
           options: {
+            assertExecutionProtectionReady: execution?.assertExecutionProtectionReady,
             systemPrompt: opts.systemPrompt,
             tools: execution?.tools ?? opts.tools,
             prepareTools: execution?.prepareTools,

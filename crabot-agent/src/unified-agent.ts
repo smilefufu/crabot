@@ -1568,6 +1568,7 @@ export class UnifiedAgent extends ModuleBase {
         ...(ctx.request_runtime && sources ? { request_runtime: { ...ctx.request_runtime, ceilings: sources } } : {}) }
     }
     return {
+      assertExecutionProtectionReady: () => this.assertRuntimeExecutionProtection(),
       prepareTools,
       getResolvedPermissions: () => ({ ...narrowWorkerPermissions(BUILTIN_WORKER_PERMISSIONS, current.principal_permissions ?? null), cli_access: workerCliExecutionPermissions(current.principal_permissions).cli_access }),
       adapter: adapterFromSdkEnv(sdkEnv),
@@ -1865,6 +1866,7 @@ export class UnifiedAgent extends ModuleBase {
         toolContext,
         (requestTools ? requestTools.tools(false) : effectiveTools).filter((tool) => tool.name !== workspaceGitTool?.name && tool.name !== 'load_guidance' && tool.category !== 'desktop'),
         {
+          assertExecutionProtectionReady: () => this.assertRuntimeExecutionProtection(),
           prepareTools: async () => {
             if (ctx.resolve_permissions) principalPerms = await ctx.resolve_permissions()
             await requestTools?.refresh()

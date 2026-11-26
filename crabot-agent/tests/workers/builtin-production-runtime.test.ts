@@ -182,7 +182,10 @@ async function waitUntil(cond: () => boolean | Promise<boolean>, timeoutMs = 800
 /** UnifiedAgent 私有件在测试里的视图（TS 私有性只在编译期）。 */
 interface AgentInternals {
   managerStack?: ManagerStack
-  rpcClient: { call: (...args: unknown[]) => Promise<unknown> }
+  rpcClient: {
+    call: (...args: unknown[]) => Promise<unknown>
+    callModuleManagerSensitive: (method: string, params: unknown, moduleId: string, metadata: unknown) => Promise<unknown>
+  }
   methodHandlers: Map<string, (params: unknown) => unknown>
   adminPort?: number
   buildBuiltinWorkerRuntime(ctx: BuiltinRuntimeContext): SpawnSpec['builtin']
@@ -212,6 +215,10 @@ describe('builtin worker 生产装配（PR F 第 2 步）', () => {
     agents.add(agent)
     const internals = agent as unknown as AgentInternals
     internals.adminPort = 1
+    vi.spyOn(internals.rpcClient, 'callModuleManagerSensitive').mockImplementation(async method => {
+      if (method === 'verify_execution_ready') return { ready: true }
+      throw new Error(`unexpected sensitive fixture MM RPC: ${method}`)
+    })
     // This fixture supplies the trusted Admin permission response; tools and filesystem execution remain real.
     vi.spyOn(internals.rpcClient, 'call').mockImplementation(async (_port, method) => {
       if (method === 'resolve_principal_permissions') return { resolved: testPrincipal(), sources: {} }
@@ -232,6 +239,7 @@ describe('builtin worker 生产装配（PR F 第 2 步）', () => {
     delete process.env.CRABOT_AGENT_DATA_DIR
     process.env.DATA_DIR = join(tmpRoot, 'data')
     llm = makeScriptedLLM()
+    vi.spyOn(ConfigLoader, 'getRuntimeBearer').mockReturnValue('fixture-runtime-bearer')
     // 生产链路上唯一被替换的件：`adapterFromSdkEnv` 是 unified-agent 把 model slot 变成
     // 真会发 HTTP 的 adapter 的唯一出口（manager 与 builtin worker 共用它）。
     vi.spyOn(agentHandlerModule, 'adapterFromSdkEnv').mockReturnValue(llm.adapter as never)
@@ -267,6 +275,37 @@ describe('builtin worker 生产装配（PR F 第 2 步）', () => {
     })
     return { workerId: worker.worker_id, workspace: worker.incarnations[0].workspace }
   }
+
+  it('refuses production Harness spawn when the current Core proof is unavailable', async () => {
+    const { internals } = boot(), harness = internals.managerStack!.harness
+    vi.mocked(internals.rpcClient.callModuleManagerSensitive).mockRejectedValue(new Error('Core protection unavailable'))
+    await expect(spawnBuiltin(internals, 'wechat::refused')).rejects.toThrow('执行保护不可用')
+    expect(await harness.listWorkers('wechat::refused')).toHaveLength(0)
+    expect(llm.adapter.stream).not.toHaveBeenCalled()
+  })
+
+  it('injects the current Core proof into the production builtin runtime, without caching readiness', async () => {
+    const { internals } = boot()
+    const runtime = internals.buildBuiltinWorkerRuntime({ worker_id: 'original', workspace: { root: tmpRoot }, principal_permissions: testPrincipal() })!
+    await runtime.assertExecutionProtectionReady!()
+    vi.mocked(internals.rpcClient.callModuleManagerSensitive).mockRejectedValueOnce(new Error('Core protection lost'))
+    await expect(runtime.assertExecutionProtectionReady!()).rejects.toThrow('执行保护尚未通过核验')
+    expect(internals.rpcClient.callModuleManagerSensitive).toHaveBeenCalledWith('verify_execution_ready', {}, 'p7f-runtime-agent',
+      { authorizationBearer: 'fixture-runtime-bearer', timeoutMs: 2000 })
+  })
+
+  it('runs a real production Write through Harness and builtin Engine with current Core proof', async () => {
+    const skills: SkillConfig[] = ['browser-interaction-test-check', 'web-page-visual-check', 'pptx-source-to-delivery', 'tmp-page']
+      .map(name => ({ id: name, name, description: name, skill_dir: join(tmpRoot, 'skills', name) }))
+    const { internals } = boot(makeConfig({ skills })), file = join(tmpRoot, 'protected-worker-result.txt')
+    llm.queue.push({ toolCalls: [{ name: 'Write', id: 'protected-write', input: { file_path: file, content: 'protected worker result' } }], stopReason: 'tool_use' }, FINISH)
+    const { workerId } = await spawnBuiltin(internals, 'wechat::protected-production')
+    await waitUntil(async () => (await internals.managerStack!.harness.listWorkers('wechat::protected-production'))
+      .some(worker => worker.worker_id === workerId && worker.task.status === 'halted' && worker.incarnations[0].ended_reason === 'completed'))
+    expect(await fs.readFile(file, 'utf8')).toBe('protected worker result')
+    expect(internals.rpcClient.callModuleManagerSensitive).toHaveBeenCalledWith('verify_execution_ready', {}, 'p7f-runtime-agent',
+      { authorizationBearer: 'fixture-runtime-bearer', timeoutMs: 2000 })
+  })
 
   it('request-bound production factory verifies the real ledger and runs a live guarded Write through the Engine', async () => {
     const { internals } = boot(), stack = internals.managerStack!, runtime = internals as any
