@@ -159,6 +159,7 @@ export interface ManagerRegistryDeps {
   /** Once true, no new wake may create or enqueue work for a Manager episode. */
   readonly isClosing?: () => boolean
   readonly assertExecutionAdmission?: () => void
+  readonly assertExecutionProtectionReady?: () => Promise<void>
   /** 仅用于计算当前事项期限，不缓存或注入任务板正文。 */
   readonly readCurrentWorkboard: (key: ManagerKey) => Promise<ManagerWorkboard>
   /** 人类消息渲染的时区(见 `ManagerLoopDeps.timezone`);不注入则退回 `resolveTimezone(undefined)`。 */
@@ -928,7 +929,7 @@ export class ManagerRegistry {
       this.activeEpisodes.set(key, (this.activeEpisodes.get(key) ?? 0) + 1)
       let result: EpisodeResult | undefined
       const completion = loop.wakeUpPrepared(async () => {
-        this.assertWakeAdmission()
+        await this.assertWakeProtection()
         if (this.deps.beforeWake) await this.deps.beforeWake(key, admittedEnvelope)
         this.assertWakeAdmission()
         const refreshed = await this.authorizeSchedule({
@@ -936,6 +937,7 @@ export class ManagerRegistry {
           creatorFriendId: p.creatorFriendId,
           isBuiltin: p.isBuiltin,
         })
+        await this.assertWakeProtection()
         return {
           ...admittedEnvelope,
           wake: { ...admittedEnvelope.wake, principalPermissions: refreshed },
@@ -1164,10 +1166,11 @@ export class ManagerRegistry {
     let loop!: ManagerLoop
     try {
       if (!recovery && (this.pendingResumes.has(key) || this.resumeTasks.has(key))) await this.resumeBeforeWake(key, envelope)
-      this.assertWakeAdmission()
+      await this.assertWakeProtection()
       if (this.deps.beforeWake) await this.deps.beforeWake(key, envelope)
       this.assertWakeAdmission()
       if (shouldAdmit && !await shouldAdmit()) return undefined
+      await this.assertWakeProtection()
       if (admissionGuard && !admissionGuard()) return undefined
       loop = this.getOrCreate(key)
       this.activeEpisodes.set(key, (this.activeEpisodes.get(key) ?? 0) + 1)
@@ -1494,6 +1497,12 @@ export class ManagerRegistry {
   private assertWakeAdmission(): void {
     if (this.disposed || this.deps.isClosing?.()) throw new Error('AGENT_SHUTTING_DOWN')
     this.deps.assertExecutionAdmission?.()
+  }
+
+  private async assertWakeProtection(): Promise<void> {
+    this.assertWakeAdmission()
+    await this.deps.assertExecutionProtectionReady?.()
+    this.assertWakeAdmission()
   }
 
   private hasWakePreparation(key: ManagerKey): boolean {

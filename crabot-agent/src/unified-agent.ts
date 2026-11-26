@@ -30,7 +30,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
-import { assertWorkspaceExecutionAllowed, ModuleBase, RpcError, generateId, sha256CanonicalJson, type AgentCliExecutionRef, type ModuleConfig, type Event, type ModuleId } from 'crabot-shared'
+import { assertWorkspaceExecutionAllowed, ModuleBase, RpcError, generateId, sha256CanonicalJson, type VerifyExecutionReadyParams, type VerifyExecutionReadyResult, type AgentCliExecutionRef, type ModuleConfig, type Event, type ModuleId } from 'crabot-shared'
 import { resolveTimezone } from './utils/time.js'
 import type {
   UnifiedAgentConfig,
@@ -1157,6 +1157,20 @@ export class UnifiedAgent extends ModuleBase {
     return !!powerful?.apikey && !!powerful.model_id
   }
 
+  private async assertRuntimeExecutionProtection(): Promise<void> {
+    this.assertRuntimeExecutionAdmission()
+    try {
+      const proof = await this.rpcClient.callModuleManagerSensitive<VerifyExecutionReadyParams, VerifyExecutionReadyResult>(
+        'verify_execution_ready', {}, this.config.moduleId,
+        { authorizationBearer: ConfigLoader.getRuntimeBearer(), timeoutMs: 2000 },
+      )
+      if (!proof || typeof proof !== 'object' || Array.isArray(proof) || Object.keys(proof).join(',') !== 'ready' || proof.ready !== true) throw new Error('Unverified execution protection')
+    } catch {
+      throw new RpcError('SERVICE_UNAVAILABLE', '执行保护尚未通过核验，请检查本实例状态与管理员诊断后重试。')
+    }
+    this.assertRuntimeExecutionAdmission()
+  }
+
   /**
 
    * 初始化智能体层
@@ -1435,6 +1449,7 @@ export class UnifiedAgent extends ModuleBase {
       },
       isRequestRetired: request => this.workspaceRetirements().request(request.manager_key, request.request_id, request.source_sha256),
       assertExecutionAdmission: () => this.assertRuntimeExecutionAdmission(),
+      assertExecutionProtectionReady: () => this.assertRuntimeExecutionProtection(),
       isClosing: () => this.runtimeClosing,
       describeExecutionTools: (impl, principal) => {
         const permissions = narrowWorkerPermissions(BUILTIN_WORKER_PERMISSIONS, principal ?? null)

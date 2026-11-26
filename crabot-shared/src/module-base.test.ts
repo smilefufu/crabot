@@ -30,6 +30,7 @@ const SENSITIVE_METHODS: SensitiveRpcMethod[] = [
   'get_agent_config',
   'resolve_worker_connection',
   'verify_core_agent_runtime',
+  'verify_execution_ready',
   'complete_core_agent_cutover',
   'complete_daily_reflection',
   'consume_daily_reflection_trigger',

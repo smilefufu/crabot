@@ -53,6 +53,42 @@ describe('UnifiedAgent runtime config invalidation', () => {
     expect(agent.configStale).toBe(false)
   })
 
+  it('freshly verifies Core protection using only sensitive transport metadata',async()=>{
+    const agent=boot(config()) as any
+    vi.spyOn(ConfigLoader,'getRuntimeBearer').mockReturnValue('exact-test-runtime')
+    const read=vi.spyOn(agent.rpcClient,'callModuleManagerSensitive').mockResolvedValue({ready:true})
+    await agent.assertRuntimeExecutionProtection();await agent.assertRuntimeExecutionProtection()
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(read).toHaveBeenCalledWith('verify_execution_ready',{},'crabot-agent',{authorizationBearer:'exact-test-runtime',timeoutMs:2000})
+  })
+
+  it.each([undefined,null,{}, {ready:false},{ready:true,owner:'other'}])('refuses an unknown or malformed Core protection proof: %j',async proof=>{
+    const agent=boot(config()) as any
+    vi.spyOn(agent.rpcClient,'callModuleManagerSensitive').mockResolvedValue(proof)
+    await expect(agent.assertRuntimeExecutionProtection()).rejects.toMatchObject({code:'SERVICE_UNAVAILABLE'})
+  })
+
+  it('preserves the independent config gate after an awaited protection read',async()=>{
+    const agent=boot(config()) as any
+    vi.spyOn(agent.rpcClient,'callModuleManagerSensitive').mockImplementation(async()=>{agent.configStale=true;return {ready:true}})
+    await expect(agent.assertRuntimeExecutionProtection()).rejects.toThrow('AGENT_RUNTIME_CONFIG_STALE')
+  })
+
+  it('does not retry or expose the body of a failed protection read',async()=>{
+    const agent=boot(config()) as any
+    const read=vi.spyOn(agent.rpcClient,'callModuleManagerSensitive').mockRejectedValue(new Error('private platform response'))
+    await expect(agent.assertRuntimeExecutionProtection()).rejects.toMatchObject({code:'SERVICE_UNAVAILABLE'})
+    expect(read).toHaveBeenCalledOnce()
+  })
+
+  it('wires the fixed Agent proof through actual Manager assembly before an episode can be created',async()=>{
+    const agent=boot(config()) as any
+    vi.spyOn(agent.rpcClient,'callModuleManagerSensitive').mockRejectedValue(new Error('protection unavailable'))
+    const create=vi.spyOn(agent.managerStack.registry,'getOrCreate')
+    await expect(agent.managerStack.registry.runWake('admin-web::admin-chat',undefined)).rejects.toMatchObject({code:'SERVICE_UNAVAILABLE'})
+    expect(create).not.toHaveBeenCalled()
+  })
+
   it('bounds shutdown when an in-flight manager run never settles', async () => {
     const agent = boot(config()) as any
     agent.shutdownBudgetMs = 80

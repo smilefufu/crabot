@@ -19,6 +19,8 @@ import {
   RuntimeRpcError,
   type RuntimeRpcCall,
   type HealthResult,
+  type VerifyExecutionReadyParams,
+  type VerifyExecutionReadyResult,
   type ModuleId,
   type ModuleDefinition,
   type ModuleInfo,
@@ -504,6 +506,7 @@ export class ModuleManager {
     this.registerMethod('prepare_workspace_relocation_worker_stops', this.handlePrepareWorkspaceRelocationWorkerStops.bind(this))
     this.registerMethod('complete_workspace_relocation_worker_stops', this.handleCompleteWorkspaceRelocationWorkerStops.bind(this))
     this.registerMethod('verify_core_agent_runtime', this.handleVerifyCoreAgentRuntime.bind(this))
+    this.registerMethod('verify_execution_ready', this.handleVerifyExecutionReady.bind(this))
     this.registerMethod('verify_voice_runtime', this.handleVerifyVoiceRuntime.bind(this))
     this.registerMethod('register_voice_runtime', this.handleRegisterVoiceRuntime.bind(this))
     this.registerMethod('complete_core_agent_cutover', this.handleCompleteCoreAgentCutover.bind(this))
@@ -872,6 +875,29 @@ export class ModuleManager {
   private isVoiceModule(moduleId: ModuleId): boolean {
     const runtime = this.modules.get(moduleId)
     return runtime?.module_type === 'channel' && runtime.env?.CRABOT_CHANNEL_IMPLEMENTATION_ID === 'channel-voice'
+  }
+
+  private async handleVerifyExecutionReady(params: VerifyExecutionReadyParams, context?: RpcHandlerContext): Promise<VerifyExecutionReadyResult> {
+    if (!params || typeof params !== 'object' || Array.isArray(params) || Object.keys(params).length !== 0) {
+      throw Object.assign(new Error('Execution readiness accepts an empty request only'), { code: 'INVALID_PARAMS' })
+    }
+    const credential = { authorizationBearer: context?.authorizationBearer }
+    this.handleVerifyCoreAgentRuntime({ expected_module_id: 'crabot-agent' }, credential)
+    const original = this.runtimeBearers.get('crabot-agent')!
+    const assertCurrent = (): void => {
+      if (this.runtimeBearers.get('crabot-agent') !== original || this.processes.get('crabot-agent') !== original.child || original.child.signalCode !== null) {
+        throw Object.assign(new Error('Runtime credential revoked'), { code: 'FORBIDDEN' })
+      }
+      this.handleVerifyCoreAgentRuntime({ expected_module_id: 'crabot-agent' }, credential)
+    }
+    const unavailable = () => Object.assign(new Error('Execution protection is unavailable'), { code: 'SERVICE_UNAVAILABLE' })
+    assertCurrent()
+    if (this.isShuttingDown || this.managementOnly || typeof this.assertExecutionReady !== 'function') throw unavailable()
+    try { await this.assertExecutionReady() }
+    catch { assertCurrent();throw unavailable() }
+    assertCurrent()
+    if (this.isShuttingDown || this.managementOnly) throw unavailable()
+    return { ready: true }
   }
 
   private handleVerifyVoiceRuntime(

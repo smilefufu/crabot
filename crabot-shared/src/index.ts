@@ -1,4 +1,5 @@
 export type { ConversationRequestSource } from './conversation-request-source.js'
+export type { VerifyExecutionReadyParams, VerifyExecutionReadyResult } from './execution-safety.js'
 // crabot-shared/src/index.ts
 export type { ExecutionObservation, ExecutionResources } from './execution-observation.js'
 export { MEMORY_DATA_RPC_METHODS, type MemoryAccessContext, type MemoryRequestContext, type VerifyMemoryAccessParams, type VerifyMemoryAccessResult, type VerifyMemoryRequestAccessResult, type MemoryDataRpcMethod } from './memory-access.js'
