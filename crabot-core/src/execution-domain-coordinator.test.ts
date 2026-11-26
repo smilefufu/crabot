@@ -85,16 +85,27 @@ describe.skipIf(process.platform==='win32')('durable real-backend dispatch order
     expect((await f.coordinator.stop(f.context,record)).state).toBe('stopped')
     expect(f.backend.retire).toHaveBeenCalledTimes(1)
   })
-  it('keeps a terminal cleanup failure scoped to its instance and retries metadata without another DELETE',async()=>{
+  it('keeps verified policy readiness during slot retirement failure and retries metadata without another DELETE',async()=>{
     const f=fixture(),record=await f.coordinator.create(f.context,f.request)
     vi.mocked(f.backend.retire).mockRejectedValueOnce(new Error('metadata cleanup failed'))
     await expect(f.coordinator.stop(f.context,record)).rejects.toThrow('OUTCOME_UNKNOWN')
     expect(f.domains.snapshot().domains[0].state).toBe('stopped')
-    expect(await f.coordinator.status(f.context)).toEqual({state:'not_ready',reason_codes:['RESOURCE_UNVERIFIED']})
+    expect(await f.coordinator.status(f.context)).toEqual({state:'ready',reason_codes:[]})
     expect(await f.coordinator.status({...f.context,owner:{instance_id:'b',runtime_id:'one'}})).toEqual({state:'ready',reason_codes:[]})
     expect((await f.coordinator.stop(f.context,record)).state).toBe('stopped')
     expect(f.backend.stop).toHaveBeenCalledTimes(1)
     expect(await f.coordinator.status(f.context)).toEqual({state:'ready',reason_codes:[]})
+  })
+  it('continues verified work in another slot of the same instance while terminal metadata is pending',async()=>{
+    const f=fixture(),first=await f.coordinator.create(f.context,f.request)
+    vi.mocked(f.backend.prepare).mockResolvedValueOnce({resources:{memory_bytes:300,pids:1},releasePreparation:f.releasePreparation,
+      create:async(record,_remember,begin)=>{begin();return 'sandbox-'+record.domain_id}})
+    const second=await f.coordinator.create(f.context,{...f.request,execution_id:'same-owner-live'})
+    vi.mocked(f.backend.retire).mockRejectedValueOnce(new Error('old slot metadata pending'))
+    await expect(f.coordinator.stop(f.context,first)).rejects.toThrow('OUTCOME_UNKNOWN')
+    await f.coordinator.write(f.context,second,Buffer.from('continue'))
+    expect(f.backend.write).toHaveBeenCalledWith(f.context,second,Buffer.from('continue'))
+    expect(f.ledger.used()).toEqual({memory_bytes:300,pids:1})
   })
   it('retries a held return after reloading durable stopped without reissuing the stop operation',async()=>{
     const f=fixture(),record=await f.coordinator.create(f.context,f.request),rename=fs.renameSync

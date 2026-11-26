@@ -36,7 +36,6 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
   private readonly creating=new Map<string,Creation>()
   private readonly createdRequests=new WeakMap<ExecutionControlCreateRequest,ExecutionDomainRecord>()
   private readonly stopping=new Map<string,Promise<ExecutionDomainRecord>>()
-  private readonly retirementFailed=new Map<string,string>()
 
   constructor(private readonly ledger: DurableExecutionResourceLedger, private readonly domains: DurableExecutionDomainRegistry,
     private readonly admission: ExecutionResourceAdmission, private readonly backend: ExecutionDomainBackend,
@@ -47,7 +46,6 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
   async status(context:ExecutionControlContext):Promise<Omit<ExecutionControlStatus,'owner'>> {
     this.current(context)
     if(this.ledger.persistenceBlocked||this.domains.persistenceBlocked)return {state:'not_ready',reason_codes:['STORAGE_UNAVAILABLE']}
-    if([...this.retirementFailed.values()].includes(context.owner.instance_id))return {state:'not_ready',reason_codes:['RESOURCE_UNVERIFIED']}
     const status=await this.checkPolicy(context);this.current(context)
     return status
   }
@@ -196,9 +194,8 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
       const released=held?this.domains.confirmStopped(await this.backend.prepareResourceReturn(record)):record
       this.admission.notifyCapacityChanged()
       await this.backend.retire(released)
-      this.retirementFailed.delete(record.domain_id)
       return released
-    }catch{this.retirementFailed.set(record.domain_id,record.owner.instance_id);throw new ExecutionControlError('OUTCOME_UNKNOWN')}
+    }catch{throw new ExecutionControlError('OUTCOME_UNKNOWN')}
   }
 
   private lookup(id:string):ExecutionDomainRecord|null {return this.domains.snapshot().domains.find(record=>record.domain_id===id)??null}
