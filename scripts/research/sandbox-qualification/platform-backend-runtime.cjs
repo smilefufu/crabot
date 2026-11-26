@@ -31,6 +31,8 @@ async function actor() {
         }else if(command.action==='create') {
           const created=await call({method:'create_domain',execution_id:'fixture-work',profile_id:'fixture',workspace_id:'default'})
           assert.equal(created.state,'ready');domain=created.domain_id
+          const launch=moduleAt('execution-workload').encodeExecutionWorkloadRequest({version:1,argv:['/bin/bash','--noprofile','--norc','-s'],cwd:'/workspace',env:{}})
+          await call({method:'write_input',domain_id:domain,input_sequence:++sequence,data_base64:launch.toString('base64')})
           const script="id -u; id -g; /usr/local/bin/python3 -c 'import pwd,grp,os; assert pwd.getpwuid(os.getuid()).pw_name == \"crabot\"; assert grp.getgrgid(os.getgid()).gr_name == \"crabot\"; print(\"NATIVE_IDENTITY_MARKER\")' && printf 'human-visible-result\\n' > /workspace/result.txt && printf 'READY_MARKER\\n'\n"
           await call({method:'write_input',domain_id:domain,input_sequence:++sequence,data_base64:Buffer.from(script).toString('base64')})
           const text=await output('READY_MARKER');assert(text.includes(String(process.getuid()))&&text.includes('NATIVE_IDENTITY_MARKER'))

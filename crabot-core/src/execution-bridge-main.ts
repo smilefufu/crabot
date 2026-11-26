@@ -4,6 +4,7 @@ import { ExecutionBridgeServer } from './execution-bridge-server.js'
 import { ExecutionExecdClient } from './execution-execd-client.js'
 import { ExecutionPipe, ExecutionPipeBudget } from './execution-pipe.js'
 import { controlUuid } from './execution-control-protocol.js'
+import { executionWorkloadCommand } from './execution-workload.js'
 
 /** Container entrypoint only; never a host daemon or a tool for arbitrary host commands. */
 async function main():Promise<void> {
@@ -20,7 +21,7 @@ async function main():Promise<void> {
   const execd=new ExecutionExecdClient(endpoint,{timeoutMs:10000,maxResponseBytes:65536,maxRequests:2})
   const budget=new ExecutionPipeBudget(2*1024*1024,2*1024*1024)
   const bridge=new ExecutionBridgeServer(domain,token,async()=>{
-    const session=await execd.startPipe('/workspace','exec /usr/bin/env -i PATH=/opt/crabot-runtime/bin:/usr/local/bin:/usr/bin:/bin HOME=/workspace LANG=C.UTF-8 CRABOT_SANDBOX=1 /bin/bash --noprofile --norc -s')
+    const session=await execd.startPipe('/workspace',executionWorkloadCommand)
     return ExecutionPipe.open(endpoint,session,domain,budget,{frameBytes:65536,bufferBytes:262144,pendingBytes:131072,openMs:10000,writeMs:10000},()=>{})
   },{connections:4,inFlight:2,requestsPerSecond:128,frameBytes:65536,pendingBytes:131080,authMs:1000,requestMs:15000})
   const listener=createServer(socket=>bridge.accept(socket))
