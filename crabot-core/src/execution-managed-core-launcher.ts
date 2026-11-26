@@ -32,6 +32,7 @@ interface Dependencies {
   assertOwner(): void
   qualifyInstallation(): Promise<boolean>
   verifyAccount(account: Account): boolean
+  prepareParent(record: LinuxExecutionManagedCoreRecord, launch: Configuration['launch']): Promise<boolean>
 }
 const env = { PATH: '/usr/bin:/bin', LANG: 'C', SYSTEMD_COLORS: '0', SYSTEMD_PAGER: 'cat' }
 const positive = (value: number) => Number.isSafeInteger(value) && value > 0
@@ -90,7 +91,8 @@ export class LinuxExecutionManagedCoreLauncher {
   constructor(configuration: Configuration, private readonly journal: Pick<PrivateExecutionJournal<LinuxExecutionManagedCoreRecord>, 'initial' | 'write'>,
     private readonly dependencies: Dependencies) {
     if (process.platform !== 'linux' || process.getuid?.() !== 0 || typeof dependencies.assertOwner !== 'function'
-      || typeof dependencies.qualifyInstallation !== 'function' || typeof dependencies.verifyAccount !== 'function') unavailable()
+      || typeof dependencies.qualifyInstallation !== 'function' || typeof dependencies.verifyAccount !== 'function'
+      || typeof dependencies.prepareParent !== 'function') unavailable()
     this.configuration = structuredClone(configuration)
     const c = this.configuration, a = c.account
     if (!controlUuid(c.baseline_id) || !/^[a-f0-9]{64}$/.test(c.instance_id) || !a || !positive(a.uid) || a.uid > 0xfffffffe
@@ -146,6 +148,8 @@ export class LinuxExecutionManagedCoreLauncher {
       const c = this.configuration
       this.dependencies.assertOwner()
       if (await this.dependencies.qualifyInstallation() !== true) return unavailable()
+      this.dependencies.assertOwner();await this.checkCapacity(false)
+      if (await this.dependencies.prepareParent(this.snapshot(), structuredClone(c.launch)) !== true) return unavailable()
       this.dependencies.assertOwner();await this.checkCapacity()
       for (const file of [c.node, c.controller_entry, c.core_entry, '/usr/bin/env']) protectedPath(file, false)
       const startup_id = randomUUID(), launch = { ...structuredClone(c.launch), startup_id, unit: 'crabot-core-' + startup_id.replace(/-/g, '') + '.service' }
@@ -234,7 +238,7 @@ export class LinuxExecutionManagedCoreLauncher {
       && missing('/sys/fs/cgroup' + birth.cgroup_path) && missing('/run/systemd/transient/' + birth.unit)
       && missing('/run/systemd/transient/' + birth.unit + '.d')
   }
-  private async checkCapacity(): Promise<void> {
+  private async checkCapacity(empty = true): Promise<void> {
     const c = this.configuration, p = c.launch.parent, identity = c.launch.parent_identity
     const baseline = this.dependencies.ledger.getBaseline(c.baseline_id)
     if (this.dependencies.verifyAccount(structuredClone(c.account)) !== true || !c.account.enabled || !baseline || baseline.instance_id !== c.instance_id
@@ -243,7 +247,7 @@ export class LinuxExecutionManagedCoreLauncher {
     if (actual.get('LoadState') !== 'loaded' || actual.get('Transient') !== 'yes'
       || actual.get('FragmentPath') !== '/run/systemd/transient/' + p.parent || actual.get('ControlGroup') !== p.cgroup_path
       || actual.get('InvocationID') !== identity.invocation_id) return unavailable()
-    this.parentLimits(c.launch, true)
+    this.parentLimits(c.launch, empty)
   }
   private parentLimits(launch: Configuration['launch'], empty: boolean): void {
     const p = launch.parent, identity = launch.parent_identity, directory = '/sys/fs/cgroup' + p.cgroup_path

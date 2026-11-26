@@ -1,7 +1,10 @@
 import path from 'node:path'
 import type { LinuxExecutionResourceOperationRequest, LinuxExecutionResourceOperationResult, LinuxExecutionResourceSlotSnapshot } from './execution-opensandbox-types.js'
 import { PrivateExecutionJournal } from './private-execution-journal.js'
-import { executeLinuxResourceOperation } from './execution-linux-resource-helper.js'
+import { executeLinuxResourceOperation, executeLinuxControlReclaim } from './execution-linux-resource-helper.js'
+import type { LinuxExecutionControlReclaimRequest, LinuxExecutionControlReclaimResult } from './execution-control-reclaim-types.js'
+import type { LinuxExecutionManagedCoreRecord } from './execution-managed-core-types.js'
+import { assertIdleExecutionControlRecord, copyExecutionControlSlot } from './execution-control-reclaim.js'
 import { controlUuid } from './execution-control-protocol.js'
 
 /** Private fixed-file transport only; no arbitrary command, stdin program or employee API. */
@@ -10,6 +13,7 @@ export function runLinuxResourceHelper(file: string): void {
     throw new Error('Qualified Linux resource helper required')
   }
   const directory = path.dirname(file), name = path.basename(file)
+  if (/^core-operation-/.test(name)) { runLinuxControlReclaimHelper(directory, name);return }
   if (!/^slot-operation-[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.json$/.test(name)) throw new Error('Invalid resource operation file')
   const request = new PrivateExecutionJournal<LinuxExecutionResourceOperationRequest>(directory, name, 8192).initial
   if (!request || Object.keys(request).sort().join(',') !== 'helper,kind,operation_id,slot,slots_max_bytes,version'
@@ -43,6 +47,33 @@ export function runLinuxResourceHelper(file: string): void {
     const value = process.env.INVOCATION_ID
     journal.write({ ...pending, state: 'unknown', helper_invocation_id: value && /^[a-f0-9]{32}$/.test(value) ? value : null })
     throw new Error('Resource operation outcome is unknown')
+  }
+}
+
+function runLinuxControlReclaimHelper(directory: string, name: string): void {
+  if (!/^core-operation-[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.json$/.test(name)) throw new Error('Invalid control operation file')
+  const request = new PrivateExecutionJournal<LinuxExecutionControlReclaimRequest>(directory, name, 8192).initial
+  if (!request || Object.keys(request).sort().join(',') !== 'helper,kind,operation_id,slot,version'
+    || request.version !== 1 || request.kind !== 'reclaim_control' || !controlUuid(request.operation_id)) throw new Error('Invalid control operation request')
+  const slot = copyExecutionControlSlot(request.slot)
+  if (name !== 'core-operation-' + slot.baseline_id + '.json') throw new Error('Invalid control operation binding')
+  const journal = new PrivateExecutionJournal<LinuxExecutionControlReclaimResult>(directory, 'core-result-' + slot.baseline_id + '.json', 8192), pending = journal.initial
+  if (!pending || Object.keys(pending).sort().join(',') !== 'baseline_id,helper_invocation_id,memory_current_bytes,operation_id,state,version'
+    || pending.version !== 1 || pending.operation_id !== request.operation_id || pending.baseline_id !== slot.baseline_id
+    || pending.state !== 'pending' || pending.helper_invocation_id !== null || pending.memory_current_bytes !== null) throw new Error('Invalid pending control operation')
+  const expected = JSON.stringify(request)
+  const assertCurrent = () => {
+    if (JSON.stringify(new PrivateExecutionJournal(directory, name, 8192).initial) !== expected) throw new Error('Control operation request changed')
+    assertIdleExecutionControlRecord(new PrivateExecutionJournal<LinuxExecutionManagedCoreRecord>(directory, 'core-' + slot.baseline_id + '.json', 16384).initial, slot)
+  }
+  try {
+    assertCurrent()
+    const result = executeLinuxControlReclaim(request, assertCurrent)
+    assertCurrent();journal.write(result)
+  } catch {
+    const invocation = process.env.INVOCATION_ID
+    journal.write({ ...pending, state: 'unknown', helper_invocation_id: invocation && /^[a-f0-9]{32}$/.test(invocation) ? invocation : null })
+    throw new Error('Control operation outcome is unknown')
   }
 }
 

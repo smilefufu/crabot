@@ -14,6 +14,8 @@ const {LinuxExecutionManagedCoreLauncher}=require(TARGET+'/core/execution-manage
 const {LinuxExecutionManagedCoreAuthority}=require(TARGET+'/core/execution-managed-core-authority.js')
 const {ExecutionControlAuthority}=require(TARGET+'/core/execution-control-authority.js')
 const {PrivateExecutionJournal}=require(TARGET+'/core/private-execution-journal.js')
+const {LinuxExecutionResourceSupervisor}=require(TARGET+'/core/execution-linux-resource-supervisor.js')
+const {LinuxExecutionSlots}=require(TARGET+'/core/execution-linux-slots.js')
 const {DurableExecutionResourceLedger}=require(TARGET+'/core/durable-execution-resource-ledger.js'),native=require(TARGET+'/native.node')
 const command=(file,args)=>cp.execFileSync(file,args,{env:{PATH:'/usr/bin:/bin',LANG:'C'},cwd:'/',timeout:5000,maxBuffer:8192,encoding:'utf8'}).trim()
 async function main(){
@@ -30,12 +32,14 @@ async function main(){
  DurableExecutionResourceLedger.initialize(state,budgets)
  const ledger=new DurableExecutionResourceLedger(state,{memory_bytes:268435456,pids:64},new Map(instances.map(id=>[id,{memory_bytes:134217728,pids:32}])),16384,budgets)
  const originalLedger=hash(fs.readFileSync(state+'/resource-commitments.json'))
- const report={scope:'product_fixed_launcher_and_real_systemd_with_two_numeric_UID_standins_not_installed_Core_or_final_profile',checks:[],originals:[]},launchers=[]
+ const report={scope:'product_launcher_control_reclaim_and_real_systemd_two_UID_standins_not_installed_Core_or_final_profile',checks:[],originals:[]},launchers=[]
+ let supervisor
  function make(i){
   const a=accounts[i],id=instances[i],file='core-'+baselineIds[i]+'.json'
   const config={baseline_id:baselineIds[i],instance_id:id,account:a,node:NODE,controller_entry:TARGET+'/controller.cjs',core_entry:TARGET+'/core-entry.cjs',
    wait_ms:15000,launch:{parent:setup.slots[i].parent,parent_identity:setup.slots[i].identity,limits:{memory_bytes:134217728,nano_cpus:500000000,pids:32}}}
   return new LinuxExecutionManagedCoreLauncher(config,new PrivateExecutionJournal(state,file,16384),{native,ledger,assertOwner,
+   prepareParent:async(record,launch)=>{assertOwner();assert.equal(record.baseline_id,baselineIds[i]);assert.deepEqual(launch.parent,setup.slots[i].parent);assert.deepEqual(launch.parent_identity,setup.slots[i].identity);await supervisor.prepareControl(record.baseline_id);assertOwner();return true},
    qualifyInstallation:async()=>{for(const n of ['controller.cjs','core-entry.cjs'])assert.equal(hash(fs.readFileSync(TARGET+'/'+n)),manifest.files[n]);return true},
    verifyAccount:value=>{
     const row=command('/usr/bin/getent',['passwd',a.user]).split(':')
@@ -45,6 +49,11 @@ async function main(){
  function core(birth){const pids=read('/sys/fs/cgroup'+birth.cgroup_path+'/cgroup.procs').split('\n').map(Number);return pids.map(pid=>native.inspectProcess(pid)).find(p=>p.parent===birth.controller.pid&&native.inspectProcessArguments(p.pid)[1]===TARGET+'/core-entry.cjs')}
  let outsider
  try{
+  LinuxExecutionSlots.initialize(state,[])
+  const slots=new LinuxExecutionSlots(state,ledger,[],16384),controls=setup.slots.map((value,i)=>({...value,baseline_id:baselineIds[i],instance_id:instances[i],uid:accounts[i].uid}))
+  const helperPolicy={parent:setup.helper_parent,budget:{memory_bytes:67108864,nano_cpus:250000000,pids:8,timeout_ms:8000},max_in_flight:1,slots_max_bytes:16384,
+   node_path:NODE,node_sha256:'41c1ec75816937af3893453a82b1535c566c65b682c67fbc59a0546b27c027bd',program_path:TARGET+'/core/execution-linux-resource-helper-main.js',program_sha256:manifest.files['core/execution-linux-resource-helper-main.js']}
+  supervisor=new LinuxExecutionResourceSupervisor(state,slots,helperPolicy,controls)
   for(let i=0;i<accounts.length;i++){
    const a=accounts[i];PrivateExecutionJournal.initialize(state,'core-'+baselineIds[i]+'.json',{version:1,baseline_id:baselineIds[i],instance_id:instances[i],uid:a.uid,phase:'idle',launch:null,birth:null})
    launchers.push(make(i));const birth=await launchers[i].start();report.originals.push(birth)
@@ -71,8 +80,15 @@ async function main(){
   assert.notEqual(replacement.controller.started,birthA.controller.started);assert(same(peerB,native.inspectProcess(peerB.pid)))
   report.checks.push('A_reuses_same_fixed_record_with_new_native_startup_while_B_continues')
   await launchers[0].stop(replacement.startup_id);await launchers[1].stop(birthB.startup_id)
+  const fileHashes=accounts.map(a=>hash(fs.readFileSync(a.data_dir+'/startup.json')))
+  for(const baseline of baselineIds)await supervisor.prepareControl(baseline)
+  assert.deepEqual(accounts.map(a=>hash(fs.readFileSync(a.data_dir+'/startup.json'))),fileHashes)
+  const attempts=fs.readdirSync(state).filter(n=>/^core-dispatch-/.test(n)).map(n=>JSON.parse(read(state+'/'+n)))
+  assert(attempts.length>=1&&attempts.length<=2);assert(attempts.every(value=>value.phase==='retired'))
+  report.control_cleanup_attempts=attempts.map(value=>({baseline_id:value.request.slot.baseline_id,phase:value.phase,helper_exit:value.helper_exit,observed_result:value.observed_result}))
+  report.checks.push('product_control_preparation_reclaims_original_idle_parents_and_retires_helpers_without_touching_files')
   assert.equal(hash(fs.readFileSync(state+'/resource-commitments.json')),originalLedger);assert.deepEqual(ledger.used(),{memory_bytes:268435456,pids:64})
-  assert.equal(fs.readdirSync(state).filter(n=>/^core-.*\.json$/.test(n)).length,2)
+  assert.equal(fs.readdirSync(state).filter(n=>/^core-[a-f0-9-]{36}\.json$/.test(n)).length,2)
   report.checks.push('three_startups_leave_two_idle_fixed_records_and_exactly_two_charged_baselines')
   report.passed=true
  }catch(error){report.passed=false;report.failure={code:error.code||error.message,stack:String(error.stack||'').split('\n').slice(0,4).join('\n')}}

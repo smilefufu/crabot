@@ -2,9 +2,10 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { executeLinuxResourceOperation } from './execution-linux-resource-helper.js'
+import { executeLinuxResourceOperation, executeLinuxControlReclaim } from './execution-linux-resource-helper.js'
 import { runLinuxResourceHelper } from './execution-linux-resource-helper-main.js'
 import type { LinuxExecutionResourceOperationRequest, LinuxExecutionResourceOperationResult } from './execution-opensandbox-types.js'
+import type { LinuxExecutionControlReclaimRequest, LinuxExecutionControlReclaimResult } from './execution-control-reclaim-types.js'
 
 vi.mock('node:child_process', () => ({ execFileSync: vi.fn() }))
 afterEach(() => { vi.restoreAllMocks();vi.unstubAllEnvs() })
@@ -112,6 +113,70 @@ function fixture(kind: 'activate' | 'reclaim' = 'reclaim') {
       files.set(target + '/memory.max', parentFacts.MemoryMax);files.set(target + '/pids.max', parentFacts.TasksMax)
     } }
 }
+
+function controlFixture() {
+  const f = fixture('activate'), slot = { baseline_id: f.request.slot.baseline_id, instance_id: 'a'.repeat(64), uid: 62001,
+    parent: { ...f.request.slot.parent }, identity: { ...f.request.slot.identity } }
+  const request: LinuxExecutionControlReclaimRequest = { version: 1, operation_id: f.request.operation_id, kind: 'reclaim_control', slot, helper: f.request.helper }
+  for (let current = f.target;; current = path.dirname(current)) {
+    for (const name of ['cgroup.procs', 'cgroup.threads', 'cgroup.subtree_control']) f.files.set(current + '/' + name, '')
+    if (current === '/sys/fs/cgroup') break
+  }
+  f.files.set(f.target + '/cgroup.stat', 'nr_descendants 0\nnr_dying_descendants 1')
+  const file = '/state/core-operation-' + slot.baseline_id + '.json', resultFile = '/state/core-result-' + slot.baseline_id + '.json'
+  const pending: LinuxExecutionControlReclaimResult = { version: 1, operation_id: request.operation_id, baseline_id: slot.baseline_id,
+    helper_invocation_id: null, state: 'pending', memory_current_bytes: null }
+  f.files.set(file, JSON.stringify(request));f.files.set(resultFile, JSON.stringify(pending))
+  const coreFile = '/state/core-' + slot.baseline_id + '.json'
+  f.files.set(coreFile, JSON.stringify({ version: 1, baseline_id: slot.baseline_id, instance_id: slot.instance_id, uid: slot.uid,
+    phase: 'idle', launch: null, birth: null }))
+  f.beforeWrite(() => { f.files.set(f.target + '/cgroup.stat', 'nr_descendants 0\nnr_dying_descendants 0') })
+  return { ...f, request, file, resultFile, coreFile }
+}
+
+describe('control-only parent reclamation', () => {
+  it('reclaims the original idle control parent once without changing limits or work credits', () => {
+    const f = controlFixture(), before = { memory: f.parentFacts.MemoryMax, pids: f.parentFacts.TasksMax, description: f.parentFacts.Description }
+    expect(executeLinuxControlReclaim(f.request, f.current)).toMatchObject({ state: 'ready', memory_current_bytes: 32768 })
+    expect(f.writes).toEqual([{ file: f.target + '/memory.reclaim', value: '32768' }])
+    expect(f.commands.filter(c => c.args.includes('SetProperties'))).toHaveLength(0)
+    expect(f.parentFacts).toMatchObject({ MemoryMax: before.memory, TasksMax: before.pids, Description: before.description })
+  })
+  it('uses actual kernel state after EAGAIN rather than treating it as failure or success', () => {
+    const f = controlFixture();f.pinned()
+    f.beforeWrite(() => { f.files.set(f.target + '/memory.current', '0');f.files.set(f.target + '/cgroup.stat', 'nr_descendants 0\nnr_dying_descendants 0') })
+    expect(executeLinuxControlReclaim(f.request, f.current)).toMatchObject({ state: 'ready', memory_current_bytes: 0 })
+    expect(f.writes).toHaveLength(1)
+  })
+  it('keeps a still-dying control parent unready without reducing its original budget', () => {
+    const f = controlFixture();f.pinned();f.beforeWrite(() => {})
+    expect(executeLinuxControlReclaim(f.request, f.current)).toMatchObject({ state: 'reclaiming' })
+    expect(f.writes).toHaveLength(1);expect(f.files.get(f.target + '/memory.max')).toBe('4194304')
+  })
+  it.each(['active', 'live-descendant', 'boot', 'inode', 'manager', 'memory-limit', 'helper-budget', 'stale-core'])(
+    'rejects unsafe %s before reclaiming', reason => {
+      const f = controlFixture()
+      if (reason === 'active') f.files.set(f.target + '/cgroup.events', 'populated 1\nfrozen 0')
+      if (reason === 'live-descendant') f.files.set(f.target + '/cgroup.stat', 'nr_descendants 1\nnr_dying_descendants 0')
+      if (reason === 'boot') f.files.set('/proc/sys/kernel/random/boot_id', 'a0000000-0000-4000-8000-000000000002')
+      if (reason === 'inode') f.changeInode()
+      if (reason === 'manager') f.parentFacts.InvocationID = 'c'.repeat(32)
+      if (reason === 'memory-limit') f.files.set(f.target + '/memory.max', 'max')
+      if (reason === 'helper-budget') f.files.set(f.own + '/memory.max', 'max')
+      if (reason === 'stale-core') f.current.mockImplementation(() => { throw new Error('Core started') })
+      expect(() => executeLinuxControlReclaim(f.request, f.current)).toThrow();expect(f.writes).toEqual([])
+    })
+  it('binds its private transport to the original idle Core record, and refuses replay', () => {
+    const f = controlFixture();runLinuxResourceHelper(f.file)
+    expect(JSON.parse(f.files.get(f.resultFile)!)).toMatchObject({ state: 'ready', baseline_id: f.request.slot.baseline_id })
+    f.writes.length = 0;expect(() => runLinuxResourceHelper(f.file)).toThrow('Invalid pending control');expect(f.writes).toEqual([])
+  })
+  it('records unknown if the Core record has already changed from idle', () => {
+    const f = controlFixture(), core = JSON.parse(f.files.get(f.coreFile)!);core.phase = 'starting';f.files.set(f.coreFile, JSON.stringify(core))
+    expect(() => runLinuxResourceHelper(f.file)).toThrow('Control operation outcome is unknown')
+    expect(JSON.parse(f.files.get(f.resultFile)!)).toMatchObject({ state: 'unknown' });expect(f.writes).toEqual([])
+  })
+})
 
 describe('bounded root resource helper kernel operations', () => {
   it.each(['activate', 'reclaim'] as const)('keeps %s limits after systemd applies its configuration to a new child', kind => {

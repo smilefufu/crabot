@@ -2,6 +2,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import type { LinuxExecutionResourceOperationRequest, LinuxExecutionResourceOperationResult } from './execution-opensandbox-types.js'
+import type { LinuxExecutionResourceHelper } from './execution-opensandbox-types.js'
+import type { LinuxExecutionControlReclaimRequest, LinuxExecutionControlReclaimResult } from './execution-control-reclaim-types.js'
+import { copyExecutionControlSlot } from './execution-control-reclaim.js'
 import { copyLinuxResourceIdentity } from './execution-resource-floor.js'
 import { controlUuid } from './execution-control-protocol.js'
 
@@ -71,6 +74,23 @@ function cpu(directory: string, nano_cpus: number): void {
     || BigInt(values[0]) * 1000000000n !== BigInt(nano_cpus) * BigInt(values[1])) return fail()
 }
 
+function helperIdentity(helper: LinuxExecutionResourceHelper, operation_id: string): { invocation: string; timeout: number } {
+  if (!helper || Object.keys(helper).sort().join(',') !== 'cgroup_path,memory_bytes,nano_cpus,pids,timeout_ms,unit'
+    || helper.unit !== 'crabot-resource-' + operation_id.replace(/-/g, '') + '.service' || path.basename(helper.cgroup_path) !== helper.unit
+    || ![helper.memory_bytes, helper.nano_cpus, helper.pids, helper.timeout_ms].every(positive) || helper.timeout_ms > 30000) return fail()
+  const timeout = Math.min(helper.timeout_ms, 5000), own = group(helper.cgroup_path)
+  if (read('/proc/self/cgroup', 1024) !== '0::' + helper.cgroup_path || number(own + '/memory.max') !== helper.memory_bytes
+    || read(own + '/memory.swap.max', 128) !== '0' || number(own + '/pids.max') !== helper.pids) return fail()
+  cpu(own, helper.nano_cpus)
+  const service = unit(helper.unit, timeout), invocation = process.env.INVOCATION_ID
+  if (service.get('Type') !== 'oneshot' || service.get('RemainAfterExit') !== 'yes' || service.get('ControlGroup') !== helper.cgroup_path
+    || !invocation || !/^[a-f0-9]{32}$/.test(invocation) || service.get('InvocationID') !== invocation) return fail()
+  const deadline = command('/usr/bin/busctl', ['--system', 'get-property', 'org.freedesktop.systemd1', unitPath(helper.unit),
+    'org.freedesktop.systemd1.Service', 'TimeoutStartUSec'], timeout)
+  if (!/^t [1-9][0-9]*$/.test(deadline) || BigInt(deadline.slice(2)) !== BigInt(helper.timeout_ms) * 1000n) return fail()
+  return { invocation, timeout }
+}
+
 /** Runs only in the fixed root helper's already limited service, never in the control event loop. */
 export function executeLinuxResourceOperation(request: LinuxExecutionResourceOperationRequest,
   assertCurrent: () => void): LinuxExecutionResourceOperationResult {
@@ -86,19 +106,8 @@ export function executeLinuxResourceOperation(request: LinuxExecutionResourceOpe
   const memory = slot.parent.memory_bytes + lease.resources.memory_bytes, pids = slot.parent.pids + lease.resources.pids
   if (![memory, pids].every(positive) || path.basename(slot.parent.cgroup_path) !== slot.parent.parent
     || !/^[A-Za-z0-9_-]{1,220}\.slice$/.test(slot.parent.parent)) return fail()
-  const identity = copyLinuxResourceIdentity(slot.identity), timeout = Math.min(helper.timeout_ms, 5000)
-  const own = group(helper.cgroup_path), membership = read('/proc/self/cgroup', 1024)
-  if (membership !== '0::' + helper.cgroup_path || helper.cgroup_path === slot.parent.cgroup_path
-    || helper.cgroup_path.startsWith(slot.parent.cgroup_path + '/') || number(own + '/memory.max') !== helper.memory_bytes
-    || read(own + '/memory.swap.max', 128) !== '0' || number(own + '/pids.max') !== helper.pids) return fail()
-  cpu(own, helper.nano_cpus)
-  const service = unit(helper.unit, timeout), invocation = process.env.INVOCATION_ID
-  if (service.get('Type') !== 'oneshot' || service.get('RemainAfterExit') !== 'yes' || service.get('ControlGroup') !== helper.cgroup_path
-    || !invocation || !/^[a-f0-9]{32}$/.test(invocation) || service.get('InvocationID') !== invocation) return fail()
-  const deadline = command('/usr/bin/busctl', ['--system', 'get-property', 'org.freedesktop.systemd1',
-    unitPath(helper.unit),
-    'org.freedesktop.systemd1.Service', 'TimeoutStartUSec'], timeout)
-  if (!/^t [1-9][0-9]*$/.test(deadline) || BigInt(deadline.slice(2)) !== BigInt(helper.timeout_ms) * 1000n) return fail()
+  const identity = copyLinuxResourceIdentity(slot.identity), { timeout, invocation } = helperIdentity(helper, request.operation_id)
+  if (helper.cgroup_path === slot.parent.cgroup_path || helper.cgroup_path.startsWith(slot.parent.cgroup_path + '/')) return fail()
 
   const target = group(slot.parent.cgroup_path)
   const verify = (): number => {
@@ -166,4 +175,46 @@ export function executeLinuxResourceOperation(request: LinuxExecutionResourceOpe
   if (result.state === 'sealed') result.resource_floor = { baseline_id: slot.baseline_id, lease_id: lease.lease_id, identity,
     limit: { memory_bytes: slot.parent.memory_bytes, pids: slot.parent.pids }, memory_current_bytes: current }
   return result
+}
+
+/** Control cleanup has no work lease, limit mutation, manager setter or credit return. */
+export function executeLinuxControlReclaim(request: LinuxExecutionControlReclaimRequest, assertCurrent: () => void): LinuxExecutionControlReclaimResult {
+  if (process.platform !== 'linux' || process.getuid?.() !== 0 || request?.version !== 1 || request.kind !== 'reclaim_control'
+    || !controlUuid(request.operation_id) || Object.keys(request).sort().join(',') !== 'helper,kind,operation_id,slot,version') return fail()
+  const slot = copyExecutionControlSlot(request.slot), { invocation, timeout } = helperIdentity(request.helper, request.operation_id)
+  if (request.helper.cgroup_path === slot.parent.cgroup_path || request.helper.cgroup_path.startsWith(slot.parent.cgroup_path + '/')) return fail()
+  const target = group(slot.parent.cgroup_path)
+  const verify = (): { memory: number; dying: string } => {
+    assertCurrent();group(slot.parent.cgroup_path)
+    for (let current = target;; current = path.dirname(current)) {
+      for (const name of ['cgroup.procs', 'cgroup.threads', 'cgroup.subtree_control']) {
+        const info = fs.lstatSync(path.join(current, name))
+        if (!info.isFile() || info.uid !== 0 || info.mode & 0o022) return fail()
+      }
+      if (current === '/sys/fs/cgroup') break
+    }
+    const facts = unit(slot.parent.parent, timeout), stats = flat(target + '/cgroup.stat'), dying = stats.get('nr_dying_descendants')
+    if (read('/proc/sys/kernel/random/boot_id', 64) !== slot.identity.boot_id || fs.statSync(target, { bigint: true }).ino.toString() !== slot.identity.cgroup_inode
+      || facts.get('InvocationID') !== slot.identity.invocation_id || facts.get('ControlGroup') !== slot.parent.cgroup_path || facts.get('Job') !== ''
+      || facts.get('MemoryMax') !== String(slot.parent.memory_bytes) || facts.get('TasksMax') !== String(slot.parent.pids)
+      || number(target + '/memory.max') !== slot.parent.memory_bytes || number(target + '/pids.max') !== slot.parent.pids || read(target + '/memory.swap.max', 128) !== '0'
+      || flat(target + '/cgroup.events').get('populated') !== '0' || stats.get('nr_descendants') !== '0' || !/^(0|[1-9][0-9]*)$/.test(dying ?? '')) return fail()
+    cpu(target, slot.parent.nano_cpus);assertCurrent()
+    if (fs.statSync(target, { bigint: true }).ino.toString() !== slot.identity.cgroup_inode) return fail()
+    return { memory: number(target + '/memory.current'), dying: dying! }
+  }
+  const before = verify()
+  if (before.memory > 0) {
+    verify()
+    const fd = fs.openSync(target + '/memory.reclaim', fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+    try {
+      const info = fs.fstatSync(fd), bytes = Buffer.from(String(before.memory))
+      if (!info.isFile() || info.uid !== 0 || info.mode & 0o022) return fail()
+      try { if (fs.writeSync(fd, bytes) !== bytes.length) return fail() }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EAGAIN') throw error }
+    } finally { fs.closeSync(fd) }
+  }
+  const after = verify()
+  return { version: 1, operation_id: request.operation_id, baseline_id: slot.baseline_id, helper_invocation_id: invocation,
+    state: after.memory <= slot.parent.memory_bytes && after.dying === '0' ? 'ready' : 'reclaiming', memory_current_bytes: after.memory }
 }

@@ -5,6 +5,7 @@ import { execFile } from 'node:child_process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { LinuxExecutionResourceHelperPolicy, LinuxExecutionResourceOperationRecord, LinuxExecutionResourceOperationRequest, LinuxExecutionResourceSlot } from './execution-opensandbox-types.js'
 import type { ExecutionDomainRecord } from './execution-domain-types.js'
+import type { LinuxExecutionControlReclaimRequest, LinuxExecutionControlSlot } from './execution-control-reclaim-types.js'
 import { LinuxExecutionSlots } from './execution-linux-slots.js'
 import { LinuxExecutionResourceSupervisor } from './execution-linux-resource-supervisor.js'
 
@@ -50,7 +51,7 @@ function fixture(kind: 'activate' | 'reclaim' = 'activate') {
     MemorySwapMax: '0', TasksMax: files.get('/sys/fs/cgroup' + group + '/pids.max')!, Description: unit })
   unitFacts.set(slot.parent.parent, baseFacts(slot.parent.parent, slot.parent.cgroup_path))
   files.set('/run/systemd/transient/' + slot.parent.parent, '[Slice]')
-  let nextInode = 1000n, nextFd = 10, failedPhase: string | null = null, mode: 'success' | 'lost-start' | 'lost-reply' | 'wrong-marker' | 'reclaiming' | 'wrong-invocation' = 'success'
+  let nextInode = 1000n, nextFd = 10, failedPhase: string | null = null, mode: 'success' | 'lost-start' | 'lost-reply' | 'wrong-marker' | 'reclaiming' | 'wrong-invocation' | 'delayed-control-retirement' = 'success'
   const descriptors = new Map<number, { file: string; bytes: Buffer; offset: number }>()
   const commands: Array<{ file: string; args: string[]; options: any }> = [], phases: string[] = []
   const json = (file: string) => JSON.parse(files.get(file)!)
@@ -85,7 +86,7 @@ function fixture(kind: 'activate' | 'reclaim' = 'activate') {
   vi.spyOn(fs, 'fsyncSync').mockImplementation(() => {})
   vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
     const value = files.get(String(from))!
-    if (String(to).includes('/slot-dispatch-')) {
+    if (/\/(?:slot|core)-dispatch-/.test(String(to))) {
       const phase = JSON.parse(value).phase
       if (phase === failedPhase) throw new Error('injected durable stage failure')
       phases.push(phase)
@@ -98,12 +99,24 @@ function fixture(kind: 'activate' | 'reclaim' = 'activate') {
     try {
       if (file === '/usr/bin/systemd-run') {
         const unit = args.find(value => value.startsWith('--unit='))!.slice(7), requestFile = args[args.length - 1]
-        const request = json(requestFile) as LinuxExecutionResourceOperationRequest
-        expect(json(state + '/slot-dispatch-' + request.slot.baseline_id + '.json').phase).toBe('dispatching')
+        const request = json(requestFile) as LinuxExecutionResourceOperationRequest | LinuxExecutionControlReclaimRequest
+        expect(json(state + (request.kind === 'reclaim_control' ? '/core' : '/slot') + '-dispatch-' + request.slot.baseline_id + '.json').phase).toBe('dispatching')
         if (mode === 'lost-start') return callback(new Error('start outcome unknown'), '', '')
         const own = request.helper, helper: Record<string, string> = { ...baseFacts(unit, own.cgroup_path), ControlGroup: '', Type: 'oneshot', RemainAfterExit: 'yes', Restart: 'no',
           ActiveState: 'active', SubState: 'exited', ExecMainCode: '1', ExecMainStatus: '0', ExecMainPID: '101', Result: 'success',
           MemoryMax: String(own.memory_bytes), MemorySwapMax: '0', TasksMax: String(own.pids) }
+        if (request.kind === 'reclaim_control') {
+          const group = '/sys/fs/cgroup' + request.slot.parent.cgroup_path
+          const delayed = mode === 'delayed-control-retirement'
+          files.set(group + '/memory.current', '0');files.set(group + '/cgroup.stat', 'nr_descendants 0\nnr_dying_descendants ' + (delayed ? '1' : '0'))
+          const unknown = mode === 'lost-reply'
+          if (unknown) { helper.ActiveState = 'failed';helper.SubState = 'failed';helper.ExecMainStatus = '1';helper.Result = 'exit-code' }
+          unitFacts.set(unit, helper);files.set('/run/systemd/transient/' + unit, '[Service]')
+          files.set(state + '/core-result-' + request.slot.baseline_id + '.json', JSON.stringify({ version: 1, operation_id: request.operation_id,
+            baseline_id: request.slot.baseline_id, helper_invocation_id: invocation, state: unknown ? 'unknown' : delayed ? 'reclaiming' : 'ready', memory_current_bytes: unknown ? null : 0 }))
+          if (mode === 'wrong-invocation') helper.InvocationID = 'c'.repeat(32)
+          return callback(null, '', '')
+        }
         const memory = request.kind === 'activate' || mode === 'reclaiming' ? 100 * mib : 4 * mib, pids = memory === 4 * mib ? 1 : 17
         setLimits(target, memory, pids)
         const owner = unitFacts.get(slot.parent.parent)!
@@ -136,10 +149,25 @@ function fixture(kind: 'activate' | 'reclaim' = 'activate') {
       return callback(null, '', '')
     } catch (error) { return callback(error as Error, '', '') }
   }) as typeof execFile)
-  const open = () => new LinuxExecutionResourceSupervisor(state, slots, policy)
+  const controls: LinuxExecutionControlSlot[] = []
+  const open = () => new LinuxExecutionResourceSupervisor(state, slots, policy, controls)
   return { state, slot, record, slots, policy, files, unitFacts, commands, phases, dispatchFile, json, open,
     mode: (next: typeof mode) => { mode = next }, failPhase: (next: string | null) => { failedPhase = next },
     inode: (value: bigint) => { inodes.set(target, value) }, target,
+    control: () => {
+      const value: LinuxExecutionControlSlot = { baseline_id: 'f0000000-0000-4000-8000-000000000001', instance_id: 'a'.repeat(64), uid: 62001,
+        parent: { parent: 'crabot-core-a.slice', cgroup_path: '/crabot.slice/crabot-core.slice/crabot-core-a.slice', memory_bytes: 16 * mib, pids: 32, nano_cpus: 500000000 },
+        identity: { boot_id: slot.identity.boot_id, cgroup_inode: '303', invocation_id: 'd'.repeat(32) } }
+      const group = '/sys/fs/cgroup' + value.parent.cgroup_path
+      parents(group);setLimits(group, value.parent.memory_bytes, value.parent.pids);inodes.set(group, 303n)
+      files.set(group + '/memory.current', '20480');files.set(group + '/cgroup.stat', 'nr_descendants 0\nnr_dying_descendants 1')
+      const facts = baseFacts(value.parent.parent, value.parent.cgroup_path);facts.InvocationID = value.identity.invocation_id
+      unitFacts.set(value.parent.parent, facts);files.set('/run/systemd/transient/' + value.parent.parent, '[Slice]')
+      const coreFile = state + '/core-' + value.baseline_id + '.json'
+      files.set(coreFile, JSON.stringify({ version: 1, baseline_id: value.baseline_id, instance_id: value.instance_id, uid: value.uid, phase: 'idle', launch: null, birth: null }))
+      controls.push(value)
+      return { slot: value, group, coreFile, dispatchFile: state + '/core-dispatch-' + value.baseline_id + '.json' }
+    },
     another: () => {
       const other = structuredClone(slot)
       other.baseline_id = 'a0000000-0000-4000-8000-000000000002';other.instance_id = 'b'
@@ -152,6 +180,80 @@ function fixture(kind: 'activate' | 'reclaim' = 'activate') {
       return { ...record, domain_id: other.lease!.domain_id, owner: { ...other.lease!.owner } }
     } }
 }
+
+describe('shared bounded helper lifecycle for idle control parents', () => {
+  it('persists the control attempt, confirms actual exit, and retires it without changing work leases or control caps', async () => {
+    const f = fixture(), c = f.control(), before = f.slots.snapshot(), supervisor = f.open()
+    await supervisor.prepareControl(c.slot.baseline_id)
+    expect(f.json(c.dispatchFile).phase).toBe('retired')
+    expect(f.phases).toEqual(['dispatching', 'confirmed', 'retired'])
+    expect(f.json(c.dispatchFile).observed_result).toMatchObject({ state: 'ready', memory_current_bytes: 0 })
+    expect(f.slots.snapshot()).toEqual(before)
+    expect(f.files.get(c.group + '/memory.max')).toBe(String(c.slot.parent.memory_bytes))
+    expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(1)
+    expect(f.commands.filter(call => call.args[0] === 'stop').map(call => call.args[1])).toEqual([f.json(c.dispatchFile).request.helper.unit])
+  })
+  it('uses a read-only fast path for an idle reusable parent with no unfinished helper', async () => {
+    const f = fixture(), c = f.control();f.files.set(c.group + '/cgroup.stat', 'nr_descendants 0\nnr_dying_descendants 0')
+    await f.open().prepareControl(c.slot.baseline_id)
+    expect(f.files.has(c.dispatchFile)).toBe(false);expect(f.commands.every(call => call.file === '/usr/bin/systemctl' && call.args[0] === 'show')).toBe(true)
+  })
+  it.each(['core-active', 'core-missing', 'parent-live', 'parent-replaced'])('does not dispatch for %s', async reason => {
+    const f = fixture(), c = f.control(), supervisor = f.open()
+    if (reason === 'core-active') { const core = f.json(c.coreFile);core.phase = 'starting';f.files.set(c.coreFile, JSON.stringify(core)) }
+    if (reason === 'core-missing') f.files.delete(c.coreFile)
+    if (reason === 'parent-live') f.files.set(c.group + '/cgroup.events', 'populated 1\nfrozen 0')
+    if (reason === 'parent-replaced') f.unitFacts.get(c.slot.parent.parent)!.InvocationID = 'e'.repeat(32)
+    await expect(supervisor.prepareControl(c.slot.baseline_id)).rejects.toThrow()
+    expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(0)
+  })
+  it('counts an unknown work helper against the same pool before accepting control reclamation', async () => {
+    const f = fixture('activate'), c = f.control(), supervisor = f.open();f.mode('lost-start')
+    await expect(supervisor.run(f.record, 'activate')).rejects.toThrow('OUTCOME_UNKNOWN')
+    await expect(supervisor.prepareControl(c.slot.baseline_id)).rejects.toThrow('CAPACITY_WAIT')
+    expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(1)
+    expect(f.files.has(c.dispatchFile)).toBe(false)
+  })
+  it('counts an unknown control helper against the same pool before accepting work activation', async () => {
+    const f = fixture('activate'), c = f.control(), supervisor = f.open();f.mode('lost-start')
+    await expect(supervisor.prepareControl(c.slot.baseline_id)).rejects.toThrow('OUTCOME_UNKNOWN')
+    await expect(supervisor.run(f.record, 'activate')).rejects.toThrow('CAPACITY_WAIT')
+    expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(1)
+  })
+  it('retains a lost control launch across reload without reissuing the helper', async () => {
+    const f = fixture(), c = f.control(), supervisor = f.open();f.mode('lost-start')
+    await expect(supervisor.prepareControl(c.slot.baseline_id)).rejects.toThrow('OUTCOME_UNKNOWN')
+    await expect(f.open().prepareControl(c.slot.baseline_id)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.json(c.dispatchFile).phase).toBe('dispatching')
+    expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(1)
+  })
+  it('recovers actual ready state from an original failed helper only after its real exit proof', async () => {
+    const f = fixture(), c = f.control();f.mode('lost-reply')
+    await f.open().prepareControl(c.slot.baseline_id)
+    const record = f.json(c.dispatchFile)
+    expect(record.helper_exit).toMatchObject({ status: 1, result: 'exit-code' });expect(record.observed_result.state).toBe('ready')
+    expect(f.json(f.state + '/core-result-' + c.slot.baseline_id + '.json').state).toBe('unknown')
+  })
+  it('recovers confirmation persistence failure without replaying a completed control helper', async () => {
+    const f = fixture(), c = f.control(), supervisor = f.open();f.failPhase('confirmed')
+    await expect(supervisor.prepareControl(c.slot.baseline_id)).rejects.toThrow('SERVICE_UNAVAILABLE')
+    expect(f.json(c.dispatchFile).phase).toBe('dispatching')
+    f.failPhase(null);await f.open().prepareControl(c.slot.baseline_id)
+    expect(f.json(c.dispatchFile).phase).toBe('retired')
+    expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(1)
+  })
+  it('does not occupy shared helper capacity while only waiting for kernel metadata retirement', async () => {
+    const f = fixture('activate'), c = f.control(), supervisor = f.open();f.mode('delayed-control-retirement')
+    const preparing = supervisor.prepareControl(c.slot.baseline_id);void preparing.catch(() => {})
+    try {
+      await vi.waitFor(() => expect(f.json(c.dispatchFile).phase).toBe('retired'))
+      expect((await supervisor.run(f.record, 'activate')).state).toBe('active')
+      expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(2)
+    } finally {
+      f.files.set(c.group + '/cgroup.stat', 'nr_descendants 0\nnr_dying_descendants 0');await preparing
+    }
+  })
+})
 
 describe('durable bounded native resource supervisor', () => {
   it('can observe a locally unstarted assignment at B but never imports that knowledge into a restored unknown lease',async()=>{

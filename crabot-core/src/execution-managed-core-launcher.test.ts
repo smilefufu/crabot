@@ -33,7 +33,8 @@ function fixture() {
     saved = structuredClone(value);writes.push(structuredClone(value))
   }) }
   const deps = { native, ledger: { getBaseline: vi.fn(() => ({ baseline_id: baseline, instance_id: instance, resources: { memory_bytes: 134217728, pids: 32 } })) },
-    assertOwner: vi.fn(() => { if (failOwner) throw new Error('original owner revoked') }), qualifyInstallation: vi.fn(async () => true), verifyAccount: vi.fn(() => true) }
+    assertOwner: vi.fn(() => { if (failOwner) throw new Error('original owner revoked') }), qualifyInstallation: vi.fn(async () => true), verifyAccount: vi.fn(() => true),
+    prepareParent: vi.fn(async () => true) }
   const parentFacts = { Id: configuration.launch.parent.parent, LoadState: 'loaded', Transient: 'yes', FragmentPath: '/run/systemd/transient/' + configuration.launch.parent.parent,
     ControlGroup: configuration.launch.parent.cgroup_path, InvocationID: configuration.launch.parent_identity.invocation_id, Job: '', Description: 'parent' }
   function facts(unit: string) {
@@ -228,5 +229,27 @@ describe('fixed root managed Core launch slot', () => {
     await stopping
     expect(f.saved().phase).toBe('idle')
     expect(f.calls.filter(c => c.args[0] === 'stop')).toHaveLength(1)
+  })
+  it('does not publish a startup intent or execute Node while control preparation is still in flight', async () => {
+    const f = fixture(), parent = '/sys/fs/cgroup' + f.configuration.launch.parent.cgroup_path
+    let finish!: (ready: boolean) => void
+    f.files.set(parent + '/cgroup.stat', 'nr_descendants 0\nnr_dying_descendants 1')
+    f.deps.prepareParent.mockImplementation(() => new Promise(resolve => { finish = resolve }))
+    const launcher = f.make(), started = launcher.start()
+    await vi.waitFor(() => expect(f.deps.prepareParent).toHaveBeenCalledTimes(1))
+    expect(f.writes).toHaveLength(0);expect(f.calls.filter(call => call.args.includes('StartTransientUnit'))).toHaveLength(0)
+    f.files.set(parent + '/cgroup.stat', 'nr_descendants 0\nnr_dying_descendants 0');finish(true)
+    await started;expect(f.calls.filter(call => call.args.includes('StartTransientUnit'))).toHaveLength(1)
+  })
+  it('fails closed if the required preparation cannot be proved complete', async () => {
+    const f = fixture();f.deps.prepareParent.mockResolvedValue(false)
+    await expect(f.make().start()).rejects.toThrow('NOT_READY')
+    expect(f.writes).toHaveLength(0);expect(f.calls.filter(call => call.args.includes('StartTransientUnit'))).toHaveLength(0)
+  })
+  it('revalidates owner and charged budget after asynchronous preparation', async () => {
+    const f = fixture()
+    f.deps.prepareParent.mockImplementation(async () => { f.deps.ledger.getBaseline.mockReturnValue(null as never);return true })
+    await expect(f.make().start()).rejects.toThrow('NOT_READY')
+    expect(f.writes).toHaveLength(0);expect(f.calls.filter(call => call.args.includes('StartTransientUnit'))).toHaveLength(0)
   })
 })

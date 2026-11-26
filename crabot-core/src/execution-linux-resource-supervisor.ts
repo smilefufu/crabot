@@ -5,6 +5,9 @@ import { createHash, randomUUID } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
 import { isDeepStrictEqual } from 'node:util'
 import type { ExecutionDomainRecord, ExecutionResourceFloorEvidence } from './execution-domain-types.js'
+import type { LinuxExecutionManagedCoreRecord } from './execution-managed-core-types.js'
+import type { LinuxExecutionControlSlot, LinuxExecutionControlReclaimRequest, LinuxExecutionControlReclaimResult, LinuxExecutionControlReclaimRecord } from './execution-control-reclaim-types.js'
+import { assertIdleExecutionControlRecord, copyExecutionControlSlot } from './execution-control-reclaim.js'
 import type { LinuxExecutionResourceHelperPolicy, LinuxExecutionResourceOperationRecord, LinuxExecutionResourceOperationRequest,
   LinuxExecutionResourceOperationResult, LinuxExecutionResourceSlot } from './execution-opensandbox-types.js'
 import { LinuxExecutionSlots } from './execution-linux-slots.js'
@@ -17,6 +20,7 @@ const positive = (value: number) => Number.isSafeInteger(value) && value > 0
 const unknown = (): never => { throw new ExecutionControlError('OUTCOME_UNKNOWN') }
 const serviceResults = ['success', 'resources', 'protocol', 'timeout', 'exit-code', 'signal', 'core-dump', 'watchdog', 'start-limit-hit', 'oom-kill']
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+const controlRetirementMs = 90000
 
 function exists(file: string): boolean {
   try { fs.lstatSync(file);return true } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;throw error }
@@ -78,9 +82,11 @@ async function command(file: string, args: string[]): Promise<string> {
     (error, stdout) => { if (error) reject(new ExecutionControlError('OUTCOME_UNKNOWN'));else resolve(stdout.trim()) }))
 }
 
-interface Dispatch {
-  journal: PrivateExecutionJournal<LinuxExecutionResourceOperationRecord>
-  value: LinuxExecutionResourceOperationRecord
+type HelperRequest = LinuxExecutionResourceOperationRequest | LinuxExecutionControlReclaimRequest
+type HelperRecord = LinuxExecutionResourceOperationRecord | LinuxExecutionControlReclaimRecord
+interface Dispatch<T extends HelperRecord = HelperRecord> {
+  journal: PrivateExecutionJournal<T>
+  value: T
 }
 
 /** Fixed native helper lifecycle only. Its caller holds the unique platform OS lock. */
@@ -88,10 +94,12 @@ export class LinuxExecutionResourceSupervisor {
   private readonly dispatches = new Map<string, Dispatch>()
   private readonly busy = new Set<string>()
   private readonly installed = new Map<string, string>()
+  private readonly controls = new Map<string, LinuxExecutionControlSlot>()
   private readonly policy: LinuxExecutionResourceHelperPolicy
   private blocked = false
 
-  constructor(private readonly state: string, private readonly slots: LinuxExecutionSlots, policy: LinuxExecutionResourceHelperPolicy) {
+  constructor(private readonly state: string, private readonly slots: LinuxExecutionSlots, policy: LinuxExecutionResourceHelperPolicy,
+    controls: ReadonlyArray<LinuxExecutionControlSlot> = []) {
     if (process.platform !== 'linux' || process.getuid?.() !== 0) throw new ExecutionControlError('NOT_READY')
     this.policy = structuredClone(policy)
     directory(state)
@@ -120,6 +128,20 @@ export class LinuxExecutionResourceSupervisor {
         this.dispatches.set(slot.baseline_id, { journal, value: journal.initial })
       }
     }
+    if (!Array.isArray(controls) || controls.length > 99) throw new ExecutionControlError('NOT_READY')
+    const work = slots.snapshot().slots, ids = new Set(work.map(slot => slot.baseline_id)), uids = new Set<number>(), instances = new Set<string>()
+    const roots = [this.policy.parent.cgroup_path, ...work.map(slot => slot.parent.cgroup_path)]
+    for (const value of controls) {
+      const slot = copyExecutionControlSlot(value), root = slot.parent.cgroup_path
+      if (ids.has(slot.baseline_id) || uids.has(slot.uid) || instances.has(slot.instance_id)
+        || roots.some(other => root === other || root.startsWith(other + '/') || other.startsWith(root + '/'))) throw new ExecutionControlError('NOT_READY')
+      ids.add(slot.baseline_id);uids.add(slot.uid);instances.add(slot.instance_id);roots.push(root);this.controls.set(slot.baseline_id, slot)
+      const file = this.filename(slot.baseline_id, true)
+      if (exists(path.join(state, file))) {
+        const journal = new PrivateExecutionJournal<LinuxExecutionControlReclaimRecord>(state, file, 32768)
+        this.validateControlRecord(journal.initial, slot);this.dispatches.set(slot.baseline_id, { journal, value: journal.initial })
+      }
+    }
   }
 
   get persistenceBlocked(): boolean { return this.blocked || this.slots.persistenceBlocked }
@@ -128,11 +150,9 @@ export class LinuxExecutionResourceSupervisor {
     this.writable()
     const slot = this.slots.lookup(record)
     if (!slot?.lease || slot.lease.state !== (kind === 'activate' ? 'assigned' : 'reclaiming')) return unknown()
-    const previous = this.dispatches.get(slot.baseline_id)
+    const previous = this.workDispatch(this.dispatches.get(slot.baseline_id))
     if ((previous && previous.value.phase !== 'retired') || this.busy.has(slot.baseline_id)) return unknown()
-    const occupied = new Set([...this.dispatches].filter(([, item]) => item.value.phase !== 'retired').map(([id]) => id))
-    for (const id of this.busy) occupied.add(id)
-    if (occupied.size >= this.policy.max_in_flight) throw new ExecutionControlError('CAPACITY_WAIT')
+    this.assertHelperCapacity()
     this.busy.add(slot.baseline_id)
     try {
       this.installation()
@@ -164,7 +184,7 @@ export class LinuxExecutionResourceSupervisor {
     this.writable()
     const slot = this.slots.lookup(record)
     if (!slot?.lease) return unknown()
-    const dispatch = this.dispatches.get(slot.baseline_id)
+    const dispatch = this.workDispatch(this.dispatches.get(slot.baseline_id))
     if (!dispatch) return null
     const { request, phase } = dispatch.value
     if (this.busy.has(slot.baseline_id)) return unknown()
@@ -191,7 +211,7 @@ export class LinuxExecutionResourceSupervisor {
   }
 
   async verifyActive(record: ExecutionDomainRecord): Promise<void> {
-    const slot = this.slots.lookup(record), dispatch = slot && this.dispatches.get(slot.baseline_id)
+    const slot = this.slots.lookup(record), dispatch = slot && this.workDispatch(this.dispatches.get(slot.baseline_id))
     if (!slot?.lease || !dispatch || this.busy.has(slot.baseline_id) || dispatch.value.phase !== 'retired'
       || dispatch.value.request.kind !== 'activate' || dispatch.value.observed_result?.state !== 'active'
       || !this.collected(dispatch.value.request)) return unknown()
@@ -201,7 +221,7 @@ export class LinuxExecutionResourceSupervisor {
   }
 
   async verifyUnstarted(record: ExecutionDomainRecord): Promise<void> {
-    const slot = this.slots.lookup(record), dispatch = slot && this.dispatches.get(slot.baseline_id)
+    const slot = this.slots.lookup(record), dispatch = slot && this.workDispatch(this.dispatches.get(slot.baseline_id))
     if (!slot?.lease || !['assigned', 'reclaiming'].includes(slot.lease.state) || slot.lease.resource_floor
       || this.busy.has(slot.baseline_id) || dispatch && (dispatch.value.phase !== 'retired'
         || dispatch.value.request.slot.lease!.lease_id === slot.lease.lease_id || !this.collected(dispatch.value.request))) return unknown()
@@ -216,7 +236,7 @@ export class LinuxExecutionResourceSupervisor {
   }
 
   async verifyStopped(record: ExecutionDomainRecord): Promise<{ floor: ExecutionResourceFloorEvidence | null; reusable: boolean }> {
-    const slot = this.slots.lookup(record), dispatch = slot && this.dispatches.get(slot.baseline_id)
+    const slot = this.slots.lookup(record), dispatch = slot && this.workDispatch(this.dispatches.get(slot.baseline_id))
     if (!slot?.lease || !dispatch || this.busy.has(slot.baseline_id) || dispatch.value.phase !== 'retired'
       || !dispatch.value.observed_result
       || !this.collected(dispatch.value.request)) return unknown()
@@ -234,7 +254,109 @@ export class LinuxExecutionResourceSupervisor {
       limit: { memory_bytes: slot.parent.memory_bytes, pids: slot.parent.pids }, memory_current_bytes: memory } : null, reusable: sealed && dying === '0' }
   }
 
-  private async launch(request: LinuxExecutionResourceOperationRequest): Promise<void> {
+  /** Control parents retain B; only their idle caches are reclaimed. No fake domain/lease. */
+  async prepareControl(baseline_id: string): Promise<void> {
+    this.writable()
+    const slot = this.controls.get(baseline_id)
+    if (!slot || this.busy.has(baseline_id)) return unknown()
+    await this.reconcileControl(baseline_id)
+    if (this.busy.has(baseline_id)) return unknown()
+    this.busy.add(baseline_id)
+    try {
+      this.installation()
+      if ((await this.controlTarget(slot)).ready) return
+      this.assertHelperCapacity()
+      this.limits(this.policy.parent.cgroup_path, this.policy.parent.memory_bytes, this.policy.parent.pids, this.policy.parent.nano_cpus)
+      const operation_id = randomUUID(), unit = 'crabot-resource-' + operation_id.replace(/-/g, '') + '.service'
+      const request: LinuxExecutionControlReclaimRequest = { version: 1, operation_id, kind: 'reclaim_control', slot: structuredClone(slot),
+        helper: { ...this.policy.budget, unit, cgroup_path: this.policy.parent.cgroup_path + '/' + unit } }
+      this.controlCurrent(slot)
+      const value: LinuxExecutionControlReclaimRecord = { version: 1, request, phase: 'prepared', helper_invocation_id: null, helper_exit: null, observed_result: null }
+      const dispatch = this.saveInitial(baseline_id, value)
+      this.transport('core-operation-' + baseline_id + '.json', request)
+      this.transport('core-result-' + baseline_id + '.json', { version: 1, operation_id, baseline_id, helper_invocation_id: null, state: 'pending', memory_current_bytes: null })
+      this.save(dispatch, { ...value, phase: 'dispatching' })
+      await this.launch(request)
+      const deadline = performance.now() + request.helper.timeout_ms + 7000
+      for (;;) {
+        this.controlCurrent(slot)
+        const facts = await this.unit(unit)
+        if (this.finished(facts, request)) { await this.confirmControlAndRetire(dispatch, facts);break }
+        if (performance.now() >= deadline) return unknown()
+        await pause(50)
+      }
+      const retiredDeadline = performance.now() + controlRetirementMs
+      while (!(await this.controlTarget(slot)).ready) {
+        if (performance.now() >= retiredDeadline) throw new ExecutionControlError('NOT_READY')
+        await pause(250)
+      }
+    } finally { this.busy.delete(baseline_id) }
+  }
+
+  /** Reads/retires only the original control helper. Never restarts it. */
+  async reconcileControl(baseline_id: string): Promise<LinuxExecutionControlReclaimResult | null> {
+    this.writable()
+    const slot = this.controls.get(baseline_id), dispatch = this.controlDispatch(baseline_id)
+    if (!slot || this.busy.has(baseline_id)) return unknown()
+    this.controlCurrent(slot)
+    if (!dispatch) return null
+    if (dispatch.value.phase === 'retired') {
+      if (!this.collected(dispatch.value.request)) return unknown()
+      return structuredClone(dispatch.value.observed_result)
+    }
+    if (dispatch.value.phase === 'prepared') {
+      if (!this.collected(dispatch.value.request)) return unknown()
+      this.save(dispatch, { ...dispatch.value, phase: 'retired' });return null
+    }
+    this.busy.add(baseline_id)
+    try {
+      if (dispatch.value.phase === 'confirmed') {
+        await this.retire(dispatch);return structuredClone(dispatch.value.observed_result)
+      }
+      const facts = await this.unit(dispatch.value.request.helper.unit)
+      if (!this.finished(facts, dispatch.value.request)) return unknown()
+      return await this.confirmControlAndRetire(dispatch, facts)
+    } finally { this.busy.delete(baseline_id) }
+  }
+
+  private async confirmControlAndRetire(dispatch: Dispatch<LinuxExecutionControlReclaimRecord>, facts: Map<string, string>): Promise<LinuxExecutionControlReclaimResult> {
+    const request = dispatch.value.request, slot = request.slot
+    this.controlCurrent(slot)
+    const result = new PrivateExecutionJournal<LinuxExecutionControlReclaimResult>(this.state, 'core-result-' + slot.baseline_id + '.json', 8192).initial
+    this.controlResult(result, request)
+    const invocation = facts.get('InvocationID')!
+    if (result.state === 'pending' || result.helper_invocation_id !== invocation) return unknown()
+    const success = facts.get('ExecMainCode') === '1' && facts.get('ExecMainStatus') === '0' && facts.get('Result') === 'success'
+    if (!success && result.state !== 'unknown') return unknown()
+    const target = await this.controlTarget(slot)
+    const observed: LinuxExecutionControlReclaimResult = { ...result, state: target.ready ? 'ready' : 'reclaiming', memory_current_bytes: target.memory }
+    this.controlCurrent(slot)
+    this.save(dispatch, { ...dispatch.value, phase: 'confirmed', helper_invocation_id: invocation,
+      helper_exit: { code: Number(facts.get('ExecMainCode')), status: Number(facts.get('ExecMainStatus')), result: facts.get('Result')! }, observed_result: observed })
+    await this.retire(dispatch);return structuredClone(observed)
+  }
+
+  private controlCurrent(slot: LinuxExecutionControlSlot): void {
+    if (!isDeepStrictEqual(this.controls.get(slot.baseline_id), slot)) return unknown()
+    assertIdleExecutionControlRecord(new PrivateExecutionJournal<LinuxExecutionManagedCoreRecord>(this.state, 'core-' + slot.baseline_id + '.json', 16384).initial, slot)
+  }
+  private async controlTarget(slot: LinuxExecutionControlSlot): Promise<{ memory: number; ready: boolean }> {
+    this.controlCurrent(slot)
+    const p = slot.parent, group = '/sys/fs/cgroup' + p.cgroup_path
+    this.limits(p.cgroup_path, p.memory_bytes, p.pids, p.nano_cpus)
+    const facts = await this.unit(p.parent);this.transient(facts, p.parent)
+    if (read('/proc/sys/kernel/random/boot_id', 64) !== slot.identity.boot_id || fs.statSync(group, { bigint: true }).ino.toString() !== slot.identity.cgroup_inode
+      || facts.get('InvocationID') !== slot.identity.invocation_id || facts.get('ControlGroup') !== p.cgroup_path || facts.get('Job') !== ''
+      || facts.get('MemoryMax') !== String(p.memory_bytes) || facts.get('TasksMax') !== String(p.pids)
+      || flat(group + '/cgroup.events').get('populated') !== '0' || flat(group + '/cgroup.stat').get('nr_descendants') !== '0') return unknown()
+    const memory = numeric(group + '/memory.current'), dying = flat(group + '/cgroup.stat').get('nr_dying_descendants')
+    if (!/^(0|[1-9][0-9]*)$/.test(dying ?? '')) return unknown()
+    this.controlCurrent(slot)
+    if (fs.statSync(group, { bigint: true }).ino.toString() !== slot.identity.cgroup_inode) return unknown()
+    return { memory, ready: memory <= p.memory_bytes && dying === '0' }
+  }
+
+  private async launch(request: HelperRequest): Promise<void> {
     const { helper, slot } = request
     if (!this.collected(request)) return unknown()
     await command('/usr/bin/systemd-run', ['--quiet', '--no-block', '--unit=' + helper.unit, '--slice=' + this.policy.parent.parent,
@@ -244,10 +366,10 @@ export class LinuxExecutionResourceSupervisor {
       '--property=MemorySwapMax=0', '--property=TasksMax=' + helper.pids, '--property=CPUQuota=' + helper.nano_cpus / 10000000 + '%',
       '--property=StandardOutput=null', '--property=StandardError=journal',
       '--property=UnsetEnvironment=NODE_OPTIONS NODE_PATH LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT',
-      '--', this.policy.node_path, this.policy.program_path, path.join(this.state, 'slot-operation-' + slot.baseline_id + '.json')])
+      '--', this.policy.node_path, this.policy.program_path, path.join(this.state, (request.kind === 'reclaim_control' ? 'core' : 'slot') + '-operation-' + slot.baseline_id + '.json')])
   }
 
-  private async confirmAndRetire(record: ExecutionDomainRecord, dispatch: Dispatch, facts: Map<string, string>): Promise<LinuxExecutionResourceOperationResult> {
+  private async confirmAndRetire(record: ExecutionDomainRecord, dispatch: Dispatch<LinuxExecutionResourceOperationRecord>, facts: Map<string, string>): Promise<LinuxExecutionResourceOperationResult> {
     const { request } = dispatch.value, slot = request.slot
     this.current(record, request)
     const result = new PrivateExecutionJournal<LinuxExecutionResourceOperationResult>(this.state, 'slot-result-' + slot.baseline_id + '.json', 8192).initial
@@ -286,7 +408,7 @@ export class LinuxExecutionResourceSupervisor {
     return numeric(group + '/memory.current')
   }
 
-  private finished(facts: Map<string, string>, request: LinuxExecutionResourceOperationRequest): boolean {
+  private finished(facts: Map<string, string>, request: HelperRequest): boolean {
     this.transient(facts, request.helper.unit)
     if (!/^[a-f0-9]{32}$/.test(facts.get('InvocationID') ?? '') || facts.get('Type') !== 'oneshot' || facts.get('RemainAfterExit') !== 'yes'
       || facts.get('Restart') !== 'no' || facts.get('MemoryMax') !== String(request.helper.memory_bytes)
@@ -351,7 +473,7 @@ export class LinuxExecutionResourceSupervisor {
     const cpu = read(file + '/cpu.max', 128).split(' ')
     if (cpu.length !== 2 || !cpu.every(value => /^[1-9][0-9]*$/.test(value)) || BigInt(cpu[0]) * 1000000000n !== BigInt(nano) * BigInt(cpu[1])) return unknown()
   }
-  private collected(request: LinuxExecutionResourceOperationRequest): boolean {
+  private collected(request: HelperRequest): boolean {
     const unit = request.helper.unit
     return !exists('/sys/fs/cgroup' + request.helper.cgroup_path) && !exists('/run/systemd/transient/' + unit)
       && !exists('/run/systemd/transient/' + unit + '.d') && !exists('/run/systemd/system.control/' + unit + '.d')
@@ -383,6 +505,38 @@ export class LinuxExecutionResourceSupervisor {
     if (floor.lease_id !== slot.lease!.lease_id || !isDeepStrictEqual(floor.identity, slot.identity)
       || value.memory_current_bytes !== floor.memory_current_bytes) return unknown()
   }
+  private controlResult(value: LinuxExecutionControlReclaimResult, request: LinuxExecutionControlReclaimRequest): void {
+    if (!value || Object.keys(value).sort().join(',') !== 'baseline_id,helper_invocation_id,memory_current_bytes,operation_id,state,version'
+      || value.version !== 1 || value.operation_id !== request.operation_id || value.baseline_id !== request.slot.baseline_id
+      || !['pending', 'ready', 'reclaiming', 'unknown'].includes(value.state)
+      || value.helper_invocation_id !== null && !/^[a-f0-9]{32}$/.test(value.helper_invocation_id)) return unknown()
+    if (value.state === 'pending' || value.state === 'unknown') {
+      if (value.memory_current_bytes !== null) return unknown()
+    } else if (!Number.isSafeInteger(value.memory_current_bytes) || value.memory_current_bytes! < 0
+      || value.state === 'ready' && value.memory_current_bytes! > request.slot.parent.memory_bytes) return unknown()
+  }
+  private validateControlRecord(value: LinuxExecutionControlReclaimRecord, slot: LinuxExecutionControlSlot): void {
+    if (!value || Object.keys(value).sort().join(',') !== 'helper_exit,helper_invocation_id,observed_result,phase,request,version' || value.version !== 1
+      || !['prepared', 'dispatching', 'confirmed', 'retired'].includes(value.phase)) return unknown()
+    const r = value.request, unit = r && 'crabot-resource-' + r.operation_id?.replace(/-/g, '') + '.service'
+    if (!r || Object.keys(r).sort().join(',') !== 'helper,kind,operation_id,slot,version' || r.version !== 1 || r.kind !== 'reclaim_control'
+      || !controlUuid(r.operation_id) || !isDeepStrictEqual(r.slot, slot)
+      || !isDeepStrictEqual(r.helper, { ...this.policy.budget, unit, cgroup_path: this.policy.parent.cgroup_path + '/' + unit })) return unknown()
+    if ((value.phase === 'confirmed' || value.phase === 'retired') && value.helper_invocation_id !== null) {
+      const exit = value.helper_exit
+      if (!/^[a-f0-9]{32}$/.test(value.helper_invocation_id) || !exit || Object.keys(exit).sort().join(',') !== 'code,result,status'
+        || ![1, 2, 3].includes(exit.code) || !Number.isInteger(exit.status) || exit.status < 0 || exit.status > 255 || !serviceResults.includes(exit.result)
+        || !value.observed_result) return unknown()
+      this.controlResult(value.observed_result, r)
+      if (value.observed_result.helper_invocation_id !== value.helper_invocation_id || !['ready', 'reclaiming'].includes(value.observed_result.state)) return unknown()
+    } else if (value.helper_invocation_id !== null || value.helper_exit !== null || value.observed_result !== null
+      || value.phase === 'confirmed') return unknown()
+  }
+  private controlDispatch(baseline: string): Dispatch<LinuxExecutionControlReclaimRecord> | undefined {
+    const dispatch = this.dispatches.get(baseline)
+    if (dispatch && dispatch.value.request.kind !== 'reclaim_control') return unknown()
+    return dispatch as Dispatch<LinuxExecutionControlReclaimRecord> | undefined
+  }
   private validateRecord(value: LinuxExecutionResourceOperationRecord, slot: LinuxExecutionResourceSlot): void {
     if (!value || Object.keys(value).sort().join(',') !== 'helper_exit,helper_invocation_id,observed_result,phase,request,version' || value.version !== 1
       || !['prepared', 'dispatching', 'confirmed', 'retired'].includes(value.phase)) return unknown()
@@ -404,7 +558,7 @@ export class LinuxExecutionResourceSupervisor {
       if (value.observed_result.helper_invocation_id !== value.helper_invocation_id || !['active', 'reclaiming', 'sealed'].includes(value.observed_result.state)) return unknown()
     } else if (value.helper_invocation_id !== null || value.helper_exit !== null || value.observed_result !== null) return unknown()
   }
-  private filename(baseline: string): string { return 'slot-dispatch-' + baseline + '.json' }
+  private filename(baseline: string, control = false): string { return (control ? 'core' : 'slot') + '-dispatch-' + baseline + '.json' }
   private installation(): void {
     for (const [file, expected] of this.installed) {
       directory(path.dirname(file))
@@ -413,12 +567,12 @@ export class LinuxExecutionResourceSupervisor {
         || fingerprint(info) !== expected) throw new ExecutionControlError('NOT_READY')
     }
   }
-  private saveInitial(baseline: string, value: LinuxExecutionResourceOperationRecord): Dispatch {
-    let dispatch = this.dispatches.get(baseline)
+  private saveInitial<T extends HelperRecord>(baseline: string, value: T): Dispatch<T> {
+    let dispatch = this.dispatches.get(baseline) as Dispatch<T> | undefined
     if (dispatch) this.save(dispatch, value)
     else {
       try {
-        const file = this.filename(baseline)
+        const file = this.filename(baseline, value.request.kind === 'reclaim_control')
         PrivateExecutionJournal.initialize(this.state, file, value)
         dispatch = { journal: new PrivateExecutionJournal(this.state, file, 32768), value }
         this.dispatches.set(baseline, dispatch)
@@ -426,9 +580,18 @@ export class LinuxExecutionResourceSupervisor {
     }
     return dispatch!
   }
-  private save(dispatch: Dispatch, value: LinuxExecutionResourceOperationRecord): void {
+  private save<T extends HelperRecord>(dispatch: Dispatch<T>, value: T): void {
     try { dispatch.journal.write(value);dispatch.value = structuredClone(value) }
     catch { this.blocked = true;throw new ExecutionControlError('SERVICE_UNAVAILABLE') }
+  }
+  private workDispatch(dispatch: Dispatch | undefined): Dispatch<LinuxExecutionResourceOperationRecord> | undefined {
+    if (dispatch?.value.request.kind === 'reclaim_control') return unknown()
+    return dispatch as Dispatch<LinuxExecutionResourceOperationRecord> | undefined
+  }
+  private assertHelperCapacity(): void {
+    // Both callers persist prepared synchronously before their first launch await.
+    const occupied = [...this.dispatches.values()].filter(item => item.value.phase !== 'retired').length
+    if (occupied >= this.policy.max_in_flight) throw new ExecutionControlError('CAPACITY_WAIT')
   }
   private transport(file: string, value: unknown): void {
     try {
