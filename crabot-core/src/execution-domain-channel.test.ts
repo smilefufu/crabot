@@ -1,0 +1,285 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ExecutionDomainChannel } from './execution-domain-channel.js'
+import { ExecutionControlError } from './execution-control-protocol.js'
+import type { connectExecutionControl } from './execution-control-client.js'
+import type { ExecutionControlDomain, ExecutionControlOutput, ExecutionControlRequest } from './execution-control-types.js'
+
+const owner = { instance_id: 'a'.repeat(64), runtime_id: 'b'.repeat(64) }
+const create = { execution_id: 'mcp-one', profile_id: 'mcp-fixed', workspace_id: 'default' }
+const launch = { version: 1 as const, argv: ['node', 'mcp.js'], cwd: '/workspace', env: { PRIVATE: 'never-log-this' } }
+const limits = { inputBytes: 131072, outputBytes: 65536, pollMs: 5, openMs: 500, closeMs: 100, checks: 4 }
+type Client = Awaited<ReturnType<typeof connectExecutionControl>>
+type Command = Parameters<Client['call']>[0]
+const channels: ExecutionDomainChannel[] = []
+afterEach(async () => {
+  vi.useRealTimers()
+  await Promise.all(channels.splice(0).map(channel => channel.close().catch(() => {})))
+})
+
+function fixture() {
+  let ready = true, currentOwner = { ...owner }
+  let domain: ExecutionControlDomain = { domain_id: 'domain-one', execution_id: create.execution_id, state: 'ready', stop_requested: false, prior_runtime: false }
+  let output: ExecutionControlOutput = { chunks: [], next_offset: 0, eof: false, exit_code: null }
+  const call = vi.fn(async (request: Command): Promise<any> => {
+    switch (request.method) {
+      case 'get_status': return { owner: { ...currentOwner }, state: ready ? 'ready' : 'not_ready', reason_codes: ready ? [] : ['BACKEND_UNAVAILABLE'] }
+      case 'create_domain': case 'get_domain': return { ...domain }
+      case 'write_input': return { accepted: true, input_sequence: request.input_sequence }
+      case 'read_output': return { ...output, chunks: [...output.chunks] }
+      case 'stop_domain': domain = { ...domain, state: 'stopped', stop_requested: true }; return { ...domain }
+      default: throw new Error('unexpected operation')
+    }
+  })
+  const client = { call, close: vi.fn() } as unknown as Client
+  const open = async (profile = limits) => {
+    const channel = await ExecutionDomainChannel.open(client, owner, create, launch, profile)
+    channels.push(channel)
+    return channel
+  }
+  return { client, call, open, setReady: (value: boolean) => { ready = value }, setOwner: (value: typeof owner) => { currentOwner = value },
+    setDomain: (value: Partial<ExecutionControlDomain>) => { domain = { ...domain, ...value } },
+    setOutput: (value: ExecutionControlOutput) => { output = value } }
+}
+const write = (channel: ExecutionDomainChannel, bytes: Buffer) => new Promise<void>((resolve, reject) => {
+  channel.stdin.write(bytes, error => error ? reject(error) : resolve())
+})
+const writes = (f: ReturnType<typeof fixture>) => f.call.mock.calls.map(([request]) => request).filter((r): r is Extract<Command, { method: 'write_input' }> => r.method === 'write_input')
+const count = (f: ReturnType<typeof fixture>, method: ExecutionControlRequest['method']) => f.call.mock.calls.filter(([r]) => r.method === method).length
+
+describe('Core owned-domain byte channel', () => {
+  it('creates once and sends a private structured launch before publishing stdin', async () => {
+    const f = fixture(), channel = await f.open()
+    expect(count(f, 'create_domain')).toBe(1)
+    expect(f.call.mock.calls.find(([r]) => r.method === 'create_domain')![0]).toEqual({ method: 'create_domain', ...create })
+    const first = writes(f)[0], bytes = Buffer.from(first.data_base64, 'base64')
+    expect(first).toMatchObject({ domain_id: 'domain-one', input_sequence: 1 })
+    expect(JSON.parse(bytes.subarray(4).toString())).toEqual(launch)
+    expect(bytes.readUInt32BE()).toBe(bytes.length - 4)
+    expect(channel.stdin.writableObjectMode).toBe(false)
+    expect(count(f, 'read_output')).toBe(0)
+  })
+
+  it('does not create or send business data if the original owner is not ready', async () => {
+    const f = fixture(); f.setReady(false)
+    await expect(f.open()).rejects.toThrow('NOT_READY')
+    expect(count(f, 'create_domain')).toBe(0)
+    expect(writes(f)).toHaveLength(0)
+    expect(f.client.close).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not send a launch after a creation wait changes the owner, and stops only that original domain', async () => {
+    const f = fixture(), original = f.call.getMockImplementation()!
+    f.call.mockImplementation(async request => {
+      const result = await original(request)
+      if (request.method === 'create_domain') f.setOwner({ ...owner, runtime_id: 'c'.repeat(64) })
+      return result
+    })
+    await expect(f.open()).rejects.toThrow('STALE_INSTANCE')
+    expect(writes(f)).toHaveLength(0)
+    expect(count(f, 'stop_domain')).toBe(1)
+  })
+
+  it('observes preparing rather than creating a second domain', async () => {
+    const f = fixture(); f.setDomain({ state: 'preparing' })
+    const original = f.call.getMockImplementation()!
+    f.call.mockImplementation(async request => {
+      if (request.method === 'get_domain') f.setDomain({ state: 'ready' })
+      return original(request)
+    })
+    await f.open()
+    expect(count(f, 'create_domain')).toBe(1)
+    expect(writes(f)).toHaveLength(1)
+  })
+
+  it('never reconnects, adopts or replays a creation with an unknown result', async () => {
+    const f = fixture(), original = f.call.getMockImplementation()!
+    f.call.mockImplementation(request => request.method === 'create_domain' ? Promise.reject(new ExecutionControlError('OUTCOME_UNKNOWN')) : original(request))
+    await expect(f.open()).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(count(f, 'create_domain')).toBe(1)
+    expect(count(f, 'inspect_execution')).toBe(0)
+    expect(writes(f)).toHaveLength(0)
+    expect(f.client.close).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not adopt or stop a prior-runtime domain returned as a new creation', async () => {
+    const f = fixture(); f.setDomain({ prior_runtime: true })
+    await expect(f.open()).rejects.toThrow('STALE_INSTANCE')
+    expect(writes(f)).toHaveLength(0)
+    expect(count(f, 'stop_domain')).toBe(0)
+  })
+
+  it('does not launch after the opening deadline even if the timer callback was delayed', async () => {
+    const f = fixture(), original = f.call.getMockImplementation()!, clock = vi.spyOn(Date, 'now').mockReturnValue(1000)
+    f.call.mockImplementation(async request => { const result = await original(request); if (request.method === 'create_domain') clock.mockReturnValue(1501); return result })
+    try { await expect(f.open()).rejects.toThrow('OUTCOME_UNKNOWN') } finally { clock.mockRestore() }
+    expect(writes(f)).toHaveLength(0)
+    expect(count(f, 'stop_domain')).toBe(1)
+  })
+
+  it('does not publish a channel when its launch acknowledgement arrives after the opening deadline', async () => {
+    const f = fixture(), original = f.call.getMockImplementation()!, clock = vi.spyOn(Date, 'now').mockReturnValue(1000)
+    f.call.mockImplementation(async request => { const result = await original(request); if (request.method === 'write_input') clock.mockReturnValue(1501); return result })
+    try { await expect(f.open()).rejects.toThrow('OUTCOME_UNKNOWN') } finally { clock.mockRestore() }
+    expect(writes(f)).toHaveLength(1)
+    expect(count(f, 'stop_domain')).toBe(1)
+  })
+
+  it.each([{ ...limits, inputBytes: 0 }, { ...limits, outputBytes: Infinity }, { ...limits, checks: 0 }, { ...limits, pollMs: 1001 }])('rejects an unbounded or missing capacity profile %# before any Root operation', async profile => {
+    const f = fixture()
+    await expect(f.open(profile)).rejects.toThrow('INVALID_REQUEST')
+    expect(f.call).not.toHaveBeenCalled()
+    expect(f.client.close).toHaveBeenCalledTimes(1)
+  })
+
+  it('splits byte input into ordered 32KiB writes and freshly checks each actual dispatch', async () => {
+    const f = fixture(), channel = await f.open(), before = count(f, 'get_status')
+    const bytes = Buffer.alloc(70000, 255)
+    await write(channel, bytes)
+    const sent = writes(f).slice(1)
+    expect(sent.map(r => r.input_sequence)).toEqual([2, 3, 4])
+    expect(sent.every(r => Buffer.from(r.data_base64, 'base64').length <= 32768)).toBe(true)
+    expect(Buffer.concat(sent.map(r => Buffer.from(r.data_base64, 'base64')))).toEqual(bytes)
+    expect(count(f, 'get_status') - before).toBeGreaterThanOrEqual(3)
+  })
+
+  it('counts writes waiting for verification toward the hard byte limit', async () => {
+    const f = fixture(), channel = await f.open({ ...limits, inputBytes: 32768 }), original = f.call.getMockImplementation()!
+    let release!: () => void
+    const waiting = new Promise<void>(resolve => { release = resolve })
+    f.call.mockImplementation(async request => { if (request.method === 'get_status') await waiting; return original(request) })
+    const bytes = Buffer.alloc(32768)
+    const writing = write(channel, bytes)
+    bytes.fill(255)
+    expect(() => channel.stdin.write(Buffer.from('extra'))).toThrow('CAPACITY_WAIT')
+    expect(writes(f)).toHaveLength(1)
+    release(); await writing
+    expect(writes(f)).toHaveLength(2)
+    expect(Buffer.from(writes(f)[1].data_base64, 'base64')).toEqual(Buffer.alloc(32768))
+  })
+
+  it('bounds fresh proof callers while reserving the private writer and keeping the service open', async () => {
+    const f = fixture(), channel = await f.open(), original = f.call.getMockImplementation()!
+    let release!: () => void
+    const waiting = new Promise<void>(resolve => { release = resolve })
+    f.call.mockImplementation(async request => { if (request.method === 'get_status') await waiting; return original(request) })
+    const proofs = Array.from({ length: limits.checks }, () => channel.assertCurrent())
+    await expect(channel.assertCurrent()).rejects.toThrow('CAPACITY_WAIT')
+    const writing = write(channel, Buffer.from('one'))
+    expect(channel.stdin.destroyed).toBe(false)
+    release(); await Promise.all(proofs); await writing
+    expect(writes(f)).toHaveLength(2)
+    expect(count(f, 'stop_domain')).toBe(0)
+  })
+
+  it('never writes after close begins during verification, but still stops the original domain', async () => {
+    const f = fixture(), channel = await f.open(), original = f.call.getMockImplementation()!
+    let release!: () => void
+    const waiting = new Promise<void>(resolve => { release = resolve })
+    f.call.mockImplementation(async request => { if (request.method === 'get_status') await waiting; return original(request) })
+    const writing = expect(write(channel, Buffer.from('late'))).rejects.toThrow()
+    const closing = channel.close()
+    release(); await writing; await closing
+    expect(writes(f)).toHaveLength(1)
+    expect(count(f, 'stop_domain')).toBe(1)
+  })
+
+  it('rejects a mismatched input acknowledgement without replay', async () => {
+    const f = fixture(), channel = await f.open(), original = f.call.getMockImplementation()!
+    f.call.mockImplementation(request => request.method === 'write_input' ? Promise.resolve({ accepted: true, input_sequence: 999 }) : original(request))
+    await expect(write(channel, Buffer.from('one'))).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(writes(f)).toHaveLength(2)
+  })
+
+  it('bounds stdout and stderr together and resumes after a consumer frees space', async () => {
+    const f = fixture(), channel = await f.open({ ...limits, outputBytes: 8 }), original = f.call.getMockImplementation()!
+    f.call.mockImplementation(async request => {
+      if (request.method !== 'read_output') return original(request)
+      if (request.offset === 0) return { chunks: [{ offset: 0, stream: 'stdout', data_base64: Buffer.from('out1').toString('base64') }, { offset: 4, stream: 'stderr', data_base64: Buffer.from('err1').toString('base64') }], next_offset: 8, eof: false, exit_code: null }
+      return { chunks: [], next_offset: request.offset, eof: false, exit_code: null }
+    })
+    channel.stdout.read(0)
+    await vi.waitFor(() => expect(channel.stdout.readableLength + channel.stderr.readableLength).toBe(8))
+    const before = count(f, 'read_output')
+    await new Promise(resolve => setTimeout(resolve, 15))
+    expect(count(f, 'read_output')).toBe(before)
+    expect(channel.stdout.read(4).toString()).toBe('out1')
+    await vi.waitFor(() => expect(count(f, 'read_output')).toBeGreaterThan(before))
+    expect(channel.stderr.read(4).toString()).toBe('err1')
+  })
+
+  it('keeps output in byte mode rather than counting decoded characters as bytes', async () => {
+    const f = fixture(), channel = await f.open()
+    expect(() => channel.stdout.setEncoding('utf8')).toThrow('INVALID_REQUEST')
+    expect(() => channel.stderr.setEncoding('utf8')).toThrow('INVALID_REQUEST')
+  })
+
+  it('retains an observed exit code when a later output response reports it as unknown', async () => {
+    const f = fixture(), channel = await f.open(), original = f.call.getMockImplementation()!
+    f.call.mockImplementation(request => {
+      if (request.method !== 'read_output') return original(request)
+      const bytes = Buffer.from(request.offset === 0 ? 'a' : 'b')
+      return Promise.resolve({ chunks: [{ offset: request.offset, stream: 'stdout', data_base64: bytes.toString('base64') }], next_offset: request.offset + 1, eof: request.offset !== 0, exit_code: request.offset === 0 ? 7 : null })
+    })
+    const chunks: Buffer[] = []
+    await new Promise<void>(resolve => { channel.stdout.on('data', bytes => chunks.push(bytes)); channel.stdout.once('end', resolve) })
+    expect(Buffer.concat(chunks).toString()).toBe('ab')
+    expect(channel.exitCode).toBe(7)
+    expect(count(f, 'stop_domain')).toBe(0)
+  })
+
+  it('retains EOF output without treating leader exit as domain/resource return', async () => {
+    const f = fixture(), channel = await f.open()
+    f.setOutput({ chunks: [{ offset: 0, stream: 'stdout', data_base64: Buffer.from('last').toString('base64') }], next_offset: 4, eof: true, exit_code: 0 })
+    const chunks: Buffer[] = []
+    await new Promise<void>(resolve => { channel.stdout.on('data', bytes => chunks.push(bytes)); channel.stdout.once('end', resolve) })
+    expect(Buffer.concat(chunks).toString()).toBe('last')
+    expect(count(f, 'stop_domain')).toBe(0)
+    await channel.close()
+    expect(count(f, 'stop_domain')).toBe(1)
+  })
+
+  it('fails on output gaps rather than silently skipping or repeating bytes', async () => {
+    const f = fixture(), channel = await f.open()
+    f.setOutput({ chunks: [{ offset: 1, stream: 'stdout', data_base64: 'eA==' }], next_offset: 2, eof: false, exit_code: null })
+    channel.stdout.read(0)
+    await vi.waitFor(() => expect(channel.stdout.destroyed).toBe(true))
+    expect(count(f, 'read_output')).toBe(1)
+    expect(writes(f)).toHaveLength(1)
+  })
+
+  it('fails a destroyed output instead of continuing to poll and discard its facts', async () => {
+    const f = fixture(), channel = await f.open()
+    channel.stderr.destroy()
+    await vi.waitFor(() => expect(channel.stdout.destroyed).toBe(true))
+    expect(count(f, 'read_output')).toBe(0)
+    expect(count(f, 'stop_domain')).toBe(0)
+  })
+
+  it('does not let a failed business gate block exact close, which is idempotent', async () => {
+    const f = fixture(), channel = await f.open(); f.setReady(false)
+    const first = channel.close(), second = channel.close()
+    expect(first).toBe(second)
+    await first
+    expect(count(f, 'stop_domain')).toBe(1)
+    expect(f.client.close).toHaveBeenCalledTimes(1)
+  })
+
+  it('reports unknown stop instead of success or replay when the original domain cannot be proven stopped', async () => {
+    const f = fixture(), channel = await f.open(), original = f.call.getMockImplementation()!
+    f.call.mockImplementation(request => request.method === 'stop_domain' || request.method === 'get_domain'
+      ? Promise.resolve({ domain_id: 'domain-one', execution_id: create.execution_id, state: 'unknown', stop_requested: true, prior_runtime: false }) : original(request))
+    vi.useFakeTimers()
+    const closing = expect(channel.close()).rejects.toThrow('OUTCOME_UNKNOWN')
+    await vi.advanceTimersByTimeAsync(101); await closing
+    expect(count(f, 'stop_domain')).toBe(1)
+    expect(f.client.close).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not pretend Writable.end sent a remote stdin EOF', async () => {
+    const f = fixture(), channel = await f.open()
+    const error = new Promise<Error>(resolve => channel.stdin.once('error', resolve))
+    channel.stdin.end()
+    expect(await error).toMatchObject({ code: 'NOT_READY' })
+    expect(writes(f)).toHaveLength(1)
+  })
+})
