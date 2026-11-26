@@ -7,6 +7,7 @@ vi.mock('@modelcontextprotocol/sdk/client/index.js', () => ({ Client: vi.fn() })
 vi.mock('@modelcontextprotocol/sdk/client/stdio.js', () => ({ StdioClientTransport: vi.fn() }))
 
 const echo = { name: 'echo', description: 'Echo', inputSchema: { type: 'object', properties: {} } }
+const ownedStdio = async () => ({ start: async () => {}, send: async () => {}, close: async () => {} })
 function fixture(name = 'server') {
   const client = {
     connect: vi.fn().mockResolvedValue(undefined), close: vi.fn().mockResolvedValue(undefined),
@@ -14,7 +15,7 @@ function fixture(name = 'server') {
     callTool: vi.fn().mockResolvedValue({ content: [{ type: 'text', text: 'ok' }] }),
   }
   vi.mocked(Client).mockImplementationOnce(() => client as never)
-  const connector = new McpConnector()
+  const connector = new McpConnector(ownedStdio)
   return { connector, client, connect: () => connector.connectAll([{ name, transport: 'stdio', command: 'fixture' }]) }
 }
 

@@ -7,14 +7,13 @@
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv-provider.js'
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { sha256CanonicalJson } from 'crabot-shared'
 import { defineTool } from '../engine/tool-framework.js'
 import type { ToolDefinition, ToolCategory } from '../engine/types.js'
 import type { MCPServerConfig, ResolvedPermissions } from '../types.js'
-import { buildMcpChildEnv } from '../core/runtime-env.js'
 import { capWithMarker, truncateUtf8 } from '../engine/byte-cap.js'
 import { isManagedComputerUse } from './computer-use-owner.js'
 
@@ -49,6 +48,10 @@ const MAX_IMAGE_OUTPUTS = 2
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024
 const MAX_IMAGE_BASE64_LENGTH = Math.ceil(MAX_IMAGE_BYTES / 3) * 4
 const MCP_CALL_TIMEOUT_MS = 120_000
+const stdioUnavailable = () => new Error('MCP stdio执行通道尚未就绪，请检查本实例执行保护并重试连接。')
+
+/** Trusted runtime wiring only; never loaded from MCPServerConfig or model input. */
+export type McpStdioTransportFactory = (config: MCPServerConfig, context: { signal: AbortSignal }) => Promise<Transport>
 
 function assertMcpName(name: string, label: string): void {
   if (
@@ -94,40 +97,52 @@ export class McpConnector {
   private refreshTarget?: McpConnector
   /** Per-server per-tool default params — built from MCPServerConfig.tool_defaults */
   private readonly toolDefaultsMap: Map<string, Record<string, Record<string, unknown>>> = new Map()
+  private connectionEpoch = new AbortController()
+  private readonly connecting = new Map<string, Promise<void>>()
+
+  constructor(private readonly stdioTransportFactory?: McpStdioTransportFactory) {}
 
   /** Connect a detached candidate without touching the live connector. */
-  static async prepare(configs: ReadonlyArray<MCPServerConfig>): Promise<McpConnector> {
-    const candidate = new McpConnector()
-    const seen = new Set<string>()
-    const unique = configs.filter((config) => !seen.has(config.name) && (seen.add(config.name), true))
-    // 与 connectAll 保持一致：先记 tool_defaults，否则 replaceWith 会用空 map 覆盖，
-    // 热更后 tool_defaults 静默丢失。
-    for (const config of unique) {
-      if (config.tool_defaults) candidate.toolDefaultsMap.set(config.name, config.tool_defaults)
-      if (config.description) candidate.serverDescriptions.set(config.name, config.description)
-    }
-    // 与启动路径 connectAll 同样的容错语义：单台第三方 MCP server 不可用只降级该
-    // server，不得升级成「配置不可信」把整个 Agent 打下线（configStale + 全入口
-    // fail closed + 断开所有连接）。
-    const results = await Promise.allSettled(unique.map((config) => candidate.connectOne(config)))
-    for (let i = 0; i < results.length; i++) {
-      if (results[i].status === 'rejected') {
-        const reason = (results[i] as PromiseRejectedResult).reason
-        const msg = reason instanceof Error ? reason.message : String(reason)
-        console.error(`[McpConnector] Failed to connect MCP server "${unique[i].name}": ${msg}`)
-      }
-    }
+  static async prepare(configs: ReadonlyArray<MCPServerConfig>, stdioTransportFactory?: McpStdioTransportFactory, signal?: AbortSignal): Promise<McpConnector> {
+    const candidate = new McpConnector(stdioTransportFactory)
+    let closing: Promise<void> | undefined
+    const closeCandidate = () => closing ??= candidate.disconnectAll()
+    const cancel = () => { void closeCandidate().catch(() => {}) }
+    signal?.addEventListener('abort', cancel, { once: true })
     try {
+      if (signal?.aborted) throw stdioUnavailable()
+      const seen = new Set<string>()
+      const unique = configs.filter((config) => !seen.has(config.name) && (seen.add(config.name), true))
+      // 与 connectAll 保持一致：先记 tool_defaults，否则 replaceWith 会用空 map 覆盖，
+      // 热更后 tool_defaults 静默丢失。
+      for (const config of unique) {
+        if (config.tool_defaults) candidate.toolDefaultsMap.set(config.name, config.tool_defaults)
+        if (config.description) candidate.serverDescriptions.set(config.name, config.description)
+      }
+      // 与启动路径 connectAll 同样的容错语义：单台第三方 MCP server 不可用只降级该
+      // server，不得升级成「配置不可信」把整个 Agent 打下线（configStale + 全入口
+      // fail closed + 断开所有连接）。
+      const results = await Promise.allSettled(unique.map((config) => signal?.aborted ? Promise.reject(stdioUnavailable()) : candidate.connectOne(config)))
+      if (signal?.aborted) throw stdioUnavailable()
+      for (let i = 0; i < results.length; i++) {
+        if (results[i].status === 'rejected') {
+          const reason = (results[i] as PromiseRejectedResult).reason
+          const msg = reason instanceof Error ? reason.message : String(reason)
+          console.error(`[McpConnector] Failed to connect MCP server "${unique[i].name}": ${msg}`)
+        }
+      }
       await candidate.refreshToolCache()
+      if (signal?.aborted) throw stdioUnavailable()
       return candidate
     } catch (error) {
-      await candidate.disconnectAll()
+      await closeCandidate()
       throw error
-    }
+    } finally { signal?.removeEventListener('abort', cancel) }
   }
 
   /** Atomically adopt a fully connected candidate, then retire old clients. */
   async replaceWith(candidate: McpConnector): Promise<void> {
+    this.cancelPendingConnections()
     const oldClients = new Map(this.clients)
     candidate.refreshTarget = this
     this.clients.clear()
@@ -164,6 +179,7 @@ export class McpConnector {
   }
 
   async connectAll(configs: ReadonlyArray<MCPServerConfig>): Promise<void> {
+    const epoch = this.connectionEpoch
     // Deduplicate by name
     const seen = new Set<string>()
     const unique = configs.filter((c) => {
@@ -183,6 +199,7 @@ export class McpConnector {
     const results = await Promise.allSettled(
       unique.map((config) => this.connectOne(config))
     )
+    if (epoch !== this.connectionEpoch) return
 
     for (let i = 0; i < results.length; i++) {
       if (results[i].status === 'rejected') {
@@ -196,12 +213,33 @@ export class McpConnector {
     await this.refreshToolCache()
   }
 
-  private async connectOne(config: MCPServerConfig): Promise<void> {
-    if (this.clients.has(config.name)) return
+  private cancelPendingConnections(): void {
+    this.connectionEpoch.abort()
+    this.connectionEpoch = new AbortController()
+    this.connecting.clear()
+  }
+
+  private connectOne(config: MCPServerConfig): Promise<void> {
+    if (this.clients.has(config.name)) return Promise.resolve()
+    const pending = this.connecting.get(config.name)
+    if (pending) return pending
+    const attempt = this.connectOneInEpoch(config).finally(() => {
+      if (this.connecting.get(config.name) === attempt) this.connecting.delete(config.name)
+    })
+    this.connecting.set(config.name, attempt)
+    return attempt
+  }
+
+  private async connectOneInEpoch(config: MCPServerConfig): Promise<void> {
     assertMcpName(config.name, 'MCP server name')
     if (isManagedComputerUse(config)) this.standardDesktopServers.add(config.name)
 
-    const transport = this.resolveTransport(config)
+    const signal = this.connectionEpoch.signal
+    const transport = await this.resolveTransport(config, signal)
+    if (signal.aborted) {
+      try { await transport.close() } catch { /* The trusted facility retains unknown cleanup. */ }
+      throw stdioUnavailable()
+    }
     const client = new Client(
       { name: `crabot-${config.name}`, version: '1.0.0' },
       {
@@ -232,18 +270,25 @@ export class McpConnector {
       owner.markServerStale(config.name)
     }
 
+    let closing: Promise<void> | undefined
+    const closeClient = () => closing ??= client.close()
+    const cancel = () => { void closeClient().catch(() => {}) }
+    signal.addEventListener('abort', cancel, { once: true })
     try {
+      if (signal.aborted) throw stdioUnavailable()
       await client.connect(transport)
+      if (signal.aborted) throw stdioUnavailable()
       this.clients.set(config.name, client)
       console.log(`[McpConnector] Connected to "${config.name}" (${config.transport ?? 'auto'})`)
     } catch (error) {
       // Clean up on partial failure
-      try { await client.close() } catch { /* ignore */ }
+      try { await closeClient() } catch { /* The trusted facility retains unknown cleanup. */ }
+      if ((config.transport ?? (config.command ? 'stdio' : undefined)) === 'stdio') throw stdioUnavailable()
       throw error
-    }
+    } finally { signal.removeEventListener('abort', cancel) }
   }
 
-  private resolveTransport(config: MCPServerConfig) {
+  private async resolveTransport(config: MCPServerConfig, signal: AbortSignal): Promise<Transport> {
     const type = config.transport
       ?? (config.command ? 'stdio' : config.url ? 'streamable-http' : undefined)
 
@@ -254,12 +299,17 @@ export class McpConnector {
     switch (type) {
       case 'stdio': {
         if (!config.command) throw new Error(`"${config.name}": stdio needs command`)
-        return new StdioClientTransport({
-          command: config.command,
-          args: config.args ?? [],
-          // Keep SDK defaults plus sealed runtime paths/caches; never inherit all host credentials.
-          env: buildMcpChildEnv(config.env),
-        })
+        if (!this.stdioTransportFactory || signal.aborted) throw stdioUnavailable()
+        try {
+          const transport = await this.stdioTransportFactory(config, { signal })
+          if (!transport || typeof transport.start !== 'function' || typeof transport.send !== 'function' || typeof transport.close !== 'function') {
+            if (transport && typeof transport.close === 'function') {
+              try { await transport.close() } catch { /* The trusted facility retains unknown cleanup. */ }
+            }
+            throw stdioUnavailable()
+          }
+          return transport
+        } catch { throw stdioUnavailable() }
       }
       case 'streamable-http': {
         if (!config.url) throw new Error(`"${config.name}": streamable-http needs url`)
@@ -594,8 +644,10 @@ export class McpConnector {
 
   /** Prepare the new connection set before replacing the live clients. */
   async reconnect(newConfigs: ReadonlyArray<MCPServerConfig>): Promise<void> {
-    const candidate = await McpConnector.prepare(newConfigs)
+    const epoch = this.connectionEpoch
+    const candidate = await McpConnector.prepare(newConfigs, this.stdioTransportFactory, epoch.signal)
     try {
+      if (epoch !== this.connectionEpoch) throw stdioUnavailable()
       await this.replaceWith(candidate)
     } catch (error) {
       await candidate.disconnectAll().catch(() => undefined)
@@ -604,6 +656,7 @@ export class McpConnector {
   }
 
   async disconnectAll(): Promise<void> {
+    this.cancelPendingConnections()
     const entries = Array.from(this.clients.entries())
     this.clients.clear()
     this.cachedTools = []

@@ -3,8 +3,9 @@ import { describe, expect, it, vi } from 'vitest'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
-import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
+import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from '@modelcontextprotocol/sdk/types.js'
 import { ManagedMcpTransport } from '../src/agent/managed-mcp-transport.js'
+import { McpConnector } from '../src/agent/mcp-connector.js'
 import { ExecutionDomainChannel } from '../../crabot-core/src/execution-domain-channel.js'
 import { ExecutionControlDispatch, type ExecutionControlContext, type ExecutionControlOperations } from '../../crabot-core/src/execution-control-dispatch.js'
 import { ExecutionControlError, parseExecutionControlRequest } from '../../crabot-core/src/execution-control-protocol.js'
@@ -13,13 +14,13 @@ import type { ExecutionDomainRecord } from '../../crabot-core/src/execution-doma
 import type { ExecutionControlOutputChunk } from '../../crabot-core/src/execution-control-types.js'
 
 /** Real SDK/transport/channel/dispatch; identity, OS domain and byte backend are explicit test doubles. */
-async function fixture() {
+async function fixture(connectClient = true) {
   const input = new PassThrough(), output = new PassThrough()
   const owner = { instance_id: 'a'.repeat(64), runtime_id: 'b'.repeat(64) }
   const context: ExecutionControlContext = { uid: 62001, peer: { pid: 123, parent: 12, owner: '62001', started: 'fixture', executable: '/fixed/node' },
     owner, connection_id: 'original-mcp-connection', isCurrent: () => true }
   const server = new Server({ name: 'domain-fixture', version: '1' }, { capabilities: { tools: {} } })
-  const listed = vi.fn(async () => ({ tools: [] }))
+  const listed = vi.fn(async () => ({ tools: [] as Tool[] }))
   server.setRequestHandler(ListToolsRequestSchema, listed)
   await server.connect(new StdioServerTransport(input, output))
   let record: ExecutionDomainRecord = { domain_id: 'original-domain', owner, execution_id: 'mcp-service', commitment_id: 'original-commitment', sandbox_id: 'fixture', state: 'ready', stop_requested: false }
@@ -65,13 +66,35 @@ async function fixture() {
     { inputBytes: 65536, outputBytes: 65536, checks: 8, pollMs: 5, openMs: 1000, closeMs: 100 })
   const transport = new ManagedMcpTransport(channel, { max_message_bytes: 8192, max_pending_write_bytes: 32768 })
   const client = new Client({ name: 'domain-client', version: '1' })
-  await client.connect(transport)
+  if (connectClient) await client.connect(transport)
   return { client, server, transport, channel, root, call, operations, listed, peak: () => peak,
     setReady: (value: boolean) => { ready = value }, setUnknownStop: () => { unknownStop = true }, record: () => record,
     cleanup: async () => { await client.close().catch(() => {}); await transport.close().catch(() => {}); await server.close(); input.destroy(); output.destroy() } }
 }
 
 describe('MCP over the original Core domain channel', () => {
+  it('uses the production Connector factory for real SDK discovery and parallel tool calls over the original domain', async () => {
+    const f = await fixture(false), running = new Map<string, (value: any) => void>()
+    f.listed.mockResolvedValue({ tools: [{ name: 'echo', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } }] })
+    f.server.setRequestHandler(CallToolRequestSchema, request => new Promise(resolve => { running.set(String(request.params.arguments?.id), resolve) }))
+    const factory = vi.fn(async () => f.transport), connector = new McpConnector(factory)
+    try {
+      await connector.connectAll([{ name: 'scoped', command: 'node', args: ['fixed-mcp.js'] }])
+      expect(connector.count).toBe(1)
+      expect(factory).toHaveBeenCalledTimes(1)
+      const tool = connector.getAllTools().find(value => value.name === 'mcp__scoped__echo')!
+      const first = tool.call({ id: 'first' }, {} as never), second = tool.call({ id: 'second' }, {} as never)
+      await vi.waitFor(() => expect(running.size).toBe(2))
+      running.get('first')!({ content: [{ type: 'text', text: '第一个结果' }] })
+      running.get('second')!({ content: [{ type: 'text', text: '第二个结果' }] })
+      expect(await first).toMatchObject({ output: '第一个结果' })
+      expect(await second).toMatchObject({ output: '第二个结果' })
+      expect(f.operations.create).toHaveBeenCalledTimes(1)
+      expect(f.operations.stop).not.toHaveBeenCalled()
+    } finally { await connector.disconnectAll(); await f.cleanup() }
+    expect(f.operations.stop).toHaveBeenCalledTimes(1)
+  })
+
   it('keeps business calls parallel and cancellation on the original domain without resetting its sibling', async () => {
     const f = await fixture(), running = new Map<string, (value: any) => void>()
     f.server.setRequestHandler(CallToolRequestSchema, (request, extra) => new Promise(resolve => {

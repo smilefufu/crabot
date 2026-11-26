@@ -29,13 +29,14 @@ vi.mock('@modelcontextprotocol/sdk/client/streamableHttp.js', () => ({ Streamabl
 const cfgA: MCPServerConfig = { name: 'A', transport: 'stdio', command: 'echo' }
 const cfgB: MCPServerConfig = { name: 'B', transport: 'stdio', command: 'echo' }
 const cfgC: MCPServerConfig = { name: 'C', transport: 'stdio', command: 'echo' }
+const ownedStdio = async () => ({ start: async () => {}, send: async () => {}, close: async () => {} })
 
 describe('McpConnector.reconnect', () => {
   let connector: McpConnector
 
   beforeEach(() => {
     vi.clearAllMocks()
-    connector = new McpConnector()
+    connector = new McpConnector(ownedStdio)
   })
 
   it('adds only the owned desktop bridge and retains other client processes and in-flight calls', async () => {
@@ -72,10 +73,10 @@ describe('McpConnector.reconnect', () => {
   })
 
   it('replaceWith preserves captured connector identity and its tool path uses candidate clients', async () => {
-    const live = new McpConnector()
+    const live = new McpConnector(ownedStdio)
     await live.connectAll([cfgA])
     const getTools = () => live.getAllTools()
-    const candidate = await McpConnector.prepare([cfgB])
+    const candidate = await McpConnector.prepare([cfgB], ownedStdio)
     await live.replaceWith(candidate)
     expect(getTools().some((item) => item.name === 'mcp__A__echo')).toBe(false)
     const tool = getTools().find((item) => item.name === 'mcp__B__echo')!
@@ -95,7 +96,7 @@ describe('McpConnector.reconnect', () => {
       connect: vi.fn().mockResolvedValue(undefined), close: vi.fn().mockResolvedValue(undefined),
       listTools: vi.fn().mockRejectedValue(new Error('discovery failed')), callTool: vi.fn(),
     }))
-    const candidate = await McpConnector.prepare([cfgA, cfgB])
+    const candidate = await McpConnector.prepare([cfgA, cfgB], ownedStdio)
     expect(candidate.getAllTools().map((tool) => tool.name)).toEqual(['mcp__B__echo'])
     expect(candidate.count).toBe(2)
     await connector.replaceWith(candidate)

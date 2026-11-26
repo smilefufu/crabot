@@ -47,9 +47,10 @@ export class ExecutionDomainChannel {
     })
   }
 
-  static async open(client: Client, owner: ExecutionResourceOwner, creation: Creation, launch: ExecutionWorkloadRequest, limits: Limits): Promise<ExecutionDomainChannel> {
-    let channel: ExecutionDomainChannel | undefined, timer: NodeJS.Timeout | undefined
+  static async open(client: Client, owner: ExecutionResourceOwner, creation: Creation, launch: ExecutionWorkloadRequest, limits: Limits, signal?: AbortSignal): Promise<ExecutionDomainChannel> {
+    let channel: ExecutionDomainChannel | undefined, timer: NodeJS.Timeout | undefined, cancel: (() => void) | undefined
     try {
+      if (signal?.aborted) throw new ExecutionControlError('NOT_READY')
       if (![limits.inputBytes, limits.outputBytes, limits.pollMs, limits.openMs, limits.closeMs, limits.checks].every(n => Number.isSafeInteger(n) && n > 0)
         || limits.inputBytes > 1048576 || limits.outputBytes > 1048576 || limits.pollMs > 1000
         || limits.openMs > 2147483647 || limits.closeMs > 2147483647 || limits.checks > 128
@@ -63,6 +64,10 @@ export class ExecutionDomainChannel {
       if (frame.length > limits.inputBytes) throw new ExecutionControlError('CAPACITY_WAIT')
       channel = new ExecutionDomainChannel(client, { ...owner }, { ...creation }, { ...limits })
       const current = channel
+      // Only preparation owns this signal; published service cancellation is separate.
+      cancel = () => { void current.close().catch(() => {}) }
+      signal?.addEventListener('abort', cancel, { once: true })
+      if (signal?.aborted) cancel()
       current.openingUntil = Date.now() + limits.openMs
       timer = setTimeout(() => { current.fail(new ExecutionControlError('OUTCOME_UNKNOWN')); current.disposeClient() }, limits.openMs)
       await current.ownerReady()
@@ -84,8 +89,9 @@ export class ExecutionDomainChannel {
       clearTimeout(timer)
       if (channel) await channel.close().catch(() => {})
       else client.close()
+      if (channel && channel.sequence > 0) throw new ExecutionControlError('OUTCOME_UNKNOWN')
       throw failure(error)
-    } finally { clearTimeout(timer) }
+    } finally { clearTimeout(timer); if (cancel) signal?.removeEventListener('abort', cancel) }
   }
 
   get exitCode(): number | null { return this.observedExit }

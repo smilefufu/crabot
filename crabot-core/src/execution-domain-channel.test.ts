@@ -31,8 +31,8 @@ function fixture() {
     }
   })
   const client = { call, close: vi.fn() } as unknown as Client
-  const open = async (profile = limits) => {
-    const channel = await ExecutionDomainChannel.open(client, owner, create, launch, profile)
+  const open = async (profile = limits, signal?: AbortSignal) => {
+    const channel = await ExecutionDomainChannel.open(client, owner, create, launch, profile, signal)
     channels.push(channel)
     return channel
   }
@@ -99,6 +99,58 @@ describe('Core owned-domain byte channel', () => {
     expect(count(f, 'inspect_execution')).toBe(0)
     expect(writes(f)).toHaveLength(0)
     expect(f.client.close).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not create from an already cancelled preparation', async () => {
+    const f = fixture(), abort = new AbortController(); abort.abort('private-reason')
+    await expect(f.open(limits, abort.signal)).rejects.toThrow('NOT_READY')
+    expect(f.call).not.toHaveBeenCalled()
+    expect(f.client.close).toHaveBeenCalledTimes(1)
+  })
+
+  it('cancels an in-flight creation without sending a late launch or replacing the original domain', async () => {
+    const f = fixture(), abort = new AbortController(), original = f.call.getMockImplementation()!
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    f.call.mockImplementation(async request => { if (request.method === 'create_domain') await gate; return original(request) })
+    const opening = f.open(limits, abort.signal), rejected = expect(opening).rejects.toThrow('NOT_READY')
+    await vi.waitFor(() => expect(count(f, 'create_domain')).toBe(1))
+    abort.abort('private-reason'); release(); await rejected
+    expect(writes(f)).toHaveLength(0)
+    expect(count(f, 'create_domain')).toBe(1)
+    expect(count(f, 'stop_domain')).toBe(1)
+  })
+
+  it('cancels during post-creation verification before any launch bytes', async () => {
+    const f = fixture(), abort = new AbortController(), original = f.call.getMockImplementation()!
+    let release!: () => void, checks = 0
+    const gate = new Promise<void>(resolve => { release = resolve })
+    f.call.mockImplementation(async request => { if (request.method === 'get_status' && ++checks === 2) await gate; return original(request) })
+    const opening = f.open(limits, abort.signal), rejected = expect(opening).rejects.toThrow('NOT_READY')
+    await vi.waitFor(() => expect(checks).toBe(2))
+    abort.abort(); release(); await rejected
+    expect(writes(f)).toHaveLength(0)
+    expect(count(f, 'stop_domain')).toBe(1)
+  })
+
+  it('retains an entered launch as unknown when preparation is cancelled before its acknowledgement', async () => {
+    const f = fixture(), abort = new AbortController(), original = f.call.getMockImplementation()!
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    f.call.mockImplementation(async request => { if (request.method === 'write_input') await gate; return original(request) })
+    const opening = f.open(limits, abort.signal), rejected = expect(opening).rejects.toThrow('OUTCOME_UNKNOWN')
+    await vi.waitFor(() => expect(writes(f)).toHaveLength(1))
+    abort.abort(); release(); await rejected
+    expect(writes(f)).toHaveLength(1)
+    expect(count(f, 'stop_domain')).toBe(1)
+  })
+
+  it('does not use a completed preparation signal to cancel the published service or its business calls', async () => {
+    const f = fixture(), abort = new AbortController(), channel = await f.open(limits, abort.signal)
+    abort.abort()
+    await write(channel, Buffer.from('explicit business input'))
+    expect(count(f, 'stop_domain')).toBe(0)
+    expect(writes(f)).toHaveLength(2)
   })
 
   it('does not adopt or stop a prior-runtime domain returned as a new creation', async () => {
