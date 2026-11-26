@@ -1,0 +1,280 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { createHash } from 'node:crypto'
+import { execFile } from 'node:child_process'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { LinuxExecutionResourceHelperPolicy, LinuxExecutionResourceOperationRecord, LinuxExecutionResourceOperationRequest, LinuxExecutionResourceSlot } from './execution-opensandbox-types.js'
+import type { ExecutionDomainRecord } from './execution-domain-types.js'
+import { LinuxExecutionSlots } from './execution-linux-slots.js'
+import { LinuxExecutionResourceSupervisor } from './execution-linux-resource-supervisor.js'
+
+vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
+afterEach(() => { vi.restoreAllMocks() })
+
+function fixture(kind: 'activate' | 'reclaim' = 'activate') {
+  vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');vi.spyOn(process, 'getuid').mockReturnValue(0)
+  const state = '/var/lib/crabot/operations', mib = 1048576, invocation = 'b'.repeat(32)
+  const policy: LinuxExecutionResourceHelperPolicy = { parent: { parent: 'crabot-control-helpers.slice', cgroup_path: '/crabot.slice/crabot-control.slice/crabot-control-helpers.slice',
+    memory_bytes: 128 * mib, pids: 32, nano_cpus: 500000000 }, budget: { memory_bytes: 64 * mib, pids: 8, nano_cpus: 250000000, timeout_ms: 5000 },
+    max_in_flight: 1, slots_max_bytes: 32768, node_path: '/opt/crabot/bin/node', program_path: '/opt/crabot/core/helper.js',
+    node_sha256: createHash('sha256').update('fixed-node').digest('hex'), program_sha256: createHash('sha256').update('fixed-program').digest('hex') }
+  const slot: LinuxExecutionResourceSlot = { baseline_id: 'a0000000-0000-4000-8000-000000000001', instance_id: 'a',
+    parent: { parent: 'crabot-a-slot.slice', cgroup_path: '/crabot.slice/crabot-a.slice/crabot-a-slot.slice', memory_bytes: 4 * mib, pids: 1, nano_cpus: 500000000 },
+    identity: { boot_id: 'f0000000-0000-4000-8000-000000000001', cgroup_inode: '101', invocation_id: 'a'.repeat(32) },
+    lease: { lease_id: 'c0000000-0000-4000-8000-000000000001', domain_id: 'd0000000-0000-4000-8000-000000000001',
+      owner: { instance_id: 'a', runtime_id: 'one' }, execution_id: 'work', commitment_id: 'held', resources: { memory_bytes: 96 * mib, pids: 16 },
+      state: kind === 'activate' ? 'assigned' : 'reclaiming', resource_floor: null } }
+  const record: ExecutionDomainRecord = { ...slot.lease!, domain_id: slot.lease!.domain_id, sandbox_id: null, state: 'preparing', stop_requested: false }
+  const all = [slot], slots = { snapshot: () => ({ version: 1, slots: structuredClone(all) }), lookup: vi.fn((domain: ExecutionDomainRecord) => {
+    const found = all.find(value => value.lease!.domain_id === domain.domain_id)
+    return found ? structuredClone(found) : null
+  }), persistenceBlocked: false } as unknown as LinuxExecutionSlots
+  const files = new Map<string, string>([[policy.node_path, 'fixed-node'], [policy.program_path, 'fixed-program'],
+    ['/proc/sys/kernel/random/boot_id', slot.identity.boot_id]])
+  const directories = new Set<string>(['/', state, '/run/systemd/transient']), inodes = new Map<string, bigint>()
+  const target = '/sys/fs/cgroup' + slot.parent.cgroup_path, parent = '/sys/fs/cgroup' + policy.parent.cgroup_path
+  function parents(file: string) { for (let current = file; current !== '/'; current = path.dirname(current)) directories.add(current) }
+  for (const value of [state, target, parent, '/run/systemd/transient', '/opt/crabot/bin', '/opt/crabot/core']) parents(value)
+  const setLimits = (group: string, memory: number, pids: number, nano = 500000000) => {
+    files.set(group + '/memory.max', String(memory));files.set(group + '/memory.swap.max', '0');files.set(group + '/pids.max', String(pids))
+    files.set(group + '/cpu.max', String(nano / 10000) + ' 100000');files.set(group + '/memory.current', '0')
+    files.set(group + '/cgroup.events', 'populated 0\nfrozen 0');files.set(group + '/cgroup.stat', 'nr_descendants 0\nnr_dying_descendants 0')
+  }
+  setLimits(parent, policy.parent.memory_bytes, policy.parent.pids)
+  setLimits(target, kind === 'activate' ? slot.parent.memory_bytes : 100 * mib, kind === 'activate' ? 1 : 17)
+  inodes.set(target, 101n)
+  const unitFacts = new Map<string, Record<string, string>>()
+  const baseFacts = (unit: string, group: string): Record<string, string> => ({ Id: unit, LoadState: 'loaded', Transient: 'yes',
+    FragmentPath: '/run/systemd/transient/' + unit, ControlGroup: group, InvocationID: unit === slot.parent.parent ? slot.identity.invocation_id : invocation,
+    Job: '', ActiveState: 'active', SubState: 'active', MemoryMax: files.get('/sys/fs/cgroup' + group + '/memory.max')!,
+    MemorySwapMax: '0', TasksMax: files.get('/sys/fs/cgroup' + group + '/pids.max')!, Description: unit })
+  unitFacts.set(slot.parent.parent, baseFacts(slot.parent.parent, slot.parent.cgroup_path))
+  files.set('/run/systemd/transient/' + slot.parent.parent, '[Slice]')
+  let nextInode = 1000n, nextFd = 10, failedPhase: string | null = null, mode: 'success' | 'lost-start' | 'lost-reply' | 'wrong-marker' | 'reclaiming' | 'wrong-invocation' = 'success'
+  const descriptors = new Map<number, { file: string; bytes: Buffer; offset: number }>()
+  const commands: Array<{ file: string; args: string[]; options: any }> = [], phases: string[] = []
+  const json = (file: string) => JSON.parse(files.get(file)!)
+  const dispatchFile = state + '/slot-dispatch-' + slot.baseline_id + '.json'
+  function info(file: string, bigint: boolean) {
+    if (!directories.has(file) && !files.has(file)) throw Object.assign(new Error('missing fixture file'), { code: 'ENOENT' })
+    if (!inodes.has(file)) inodes.set(file, nextInode++)
+    const number = (n: number | bigint) => bigint ? BigInt(n) : Number(n)
+    return { uid: number(0), mode: number(directories.has(file) ? file === state ? 0o40700 : 0o40755 : 0o100600),
+      dev: number(1), ino: number(inodes.get(file)!), nlink: number(1), size: number(Buffer.byteLength(files.get(file) ?? '')),
+      mtimeNs: 10n, ctimeNs: 20n, isFile: () => files.has(file), isDirectory: () => directories.has(file) }
+  }
+  vi.spyOn(fs, 'realpathSync').mockImplementation(value => String(value))
+  vi.spyOn(fs, 'lstatSync').mockImplementation(((file: string, options: any) => info(String(file), options?.bigint === true)) as typeof fs.lstatSync)
+  vi.spyOn(fs, 'statSync').mockImplementation(((file: string, options: any) => info(String(file), options?.bigint === true)) as typeof fs.statSync)
+  vi.spyOn(fs, 'openSync').mockImplementation((file, flags) => {
+    const value = String(file), mask = Number(flags)
+    if (mask & fs.constants.O_CREAT) {
+      if (files.has(value) && mask & fs.constants.O_EXCL) throw Object.assign(new Error('exists'), { code: 'EEXIST' })
+      files.set(value, '')
+    }
+    info(value, false)
+    const fd = nextFd++;descriptors.set(fd, { file: value, bytes: Buffer.from(files.get(value) ?? ''), offset: 0 });return fd
+  })
+  vi.spyOn(fs, 'fstatSync').mockImplementation(((fd: number, options: any) => info(descriptors.get(fd)!.file, options?.bigint === true)) as typeof fs.fstatSync)
+  vi.spyOn(fs, 'readSync').mockImplementation(((fd: number, bytes: Buffer, offset: number, length: number) => {
+    const value = descriptors.get(fd)!, count = Math.min(length, value.bytes.length - value.offset)
+    value.bytes.copy(bytes, offset, value.offset, value.offset + count);value.offset += count;return count
+  }) as typeof fs.readSync)
+  vi.spyOn(fs, 'closeSync').mockImplementation(fd => { descriptors.delete(fd) })
+  vi.spyOn(fs, 'writeFileSync').mockImplementation((file, bytes) => { files.set(typeof file === 'number' ? descriptors.get(file)!.file : String(file), String(bytes)) })
+  vi.spyOn(fs, 'fsyncSync').mockImplementation(() => {})
+  vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+    const value = files.get(String(from))!
+    if (String(to).includes('/slot-dispatch-')) {
+      const phase = JSON.parse(value).phase
+      if (phase === failedPhase) throw new Error('injected durable stage failure')
+      phases.push(phase)
+    }
+    files.set(String(to), value);files.delete(String(from));inodes.set(String(to), inodes.get(String(from)) ?? nextInode++)
+  })
+  vi.spyOn(fs, 'unlinkSync').mockImplementation(file => { files.delete(String(file)) })
+  vi.mocked(execFile).mockImplementation(((file: string, args: string[], options: unknown, callback: (error: Error | null, stdout: string, stderr: string) => void) => {
+    commands.push({ file, args, options })
+    try {
+      if (file === '/usr/bin/systemd-run') {
+        const unit = args.find(value => value.startsWith('--unit='))!.slice(7), requestFile = args[args.length - 1]
+        const request = json(requestFile) as LinuxExecutionResourceOperationRequest
+        expect(json(state + '/slot-dispatch-' + request.slot.baseline_id + '.json').phase).toBe('dispatching')
+        if (mode === 'lost-start') return callback(new Error('start outcome unknown'), '', '')
+        const own = request.helper, helper: Record<string, string> = { ...baseFacts(unit, own.cgroup_path), ControlGroup: '', Type: 'oneshot', RemainAfterExit: 'yes', Restart: 'no',
+          ActiveState: 'active', SubState: 'exited', ExecMainCode: '1', ExecMainStatus: '0', ExecMainPID: '101', Result: 'success',
+          MemoryMax: String(own.memory_bytes), MemorySwapMax: '0', TasksMax: String(own.pids) }
+        const memory = request.kind === 'activate' || mode === 'reclaiming' ? 100 * mib : 4 * mib, pids = memory === 4 * mib ? 1 : 17
+        setLimits(target, memory, pids)
+        const owner = unitFacts.get(slot.parent.parent)!
+        owner.MemoryMax = String(memory);owner.TasksMax = String(pids)
+        owner.Description = mode === 'wrong-marker' ? 'old-operation' : 'crabot-resource-operation-' + request.operation_id
+        const resultState = mode === 'lost-reply' || mode === 'wrong-marker' ? 'unknown' : mode === 'reclaiming' ? 'reclaiming' : request.kind === 'activate' ? 'active' : 'sealed'
+        const current = mode === 'reclaiming' ? 8 * mib : 0;files.set(target + '/memory.current', String(current))
+        if (resultState === 'unknown') { helper.ActiveState = 'failed';helper.SubState = 'failed';helper.ExecMainStatus = '1';helper.Result = 'exit-code' }
+        unitFacts.set(unit, helper);files.set('/run/systemd/transient/' + unit, '[Service]')
+        const result = { version: 1, operation_id: request.operation_id, baseline_id: request.slot.baseline_id, lease_id: request.slot.lease!.lease_id,
+          helper_invocation_id: invocation, state: resultState, memory_current_bytes: resultState === 'unknown' ? null : current,
+          resource_floor: resultState === 'sealed' ? { baseline_id: slot.baseline_id, lease_id: slot.lease!.lease_id, identity: slot.identity,
+            limit: { memory_bytes: 4 * mib, pids: 1 }, memory_current_bytes: current } : null }
+        files.set(state + '/slot-result-' + request.slot.baseline_id + '.json', JSON.stringify(result))
+        if (mode === 'wrong-invocation') helper.InvocationID = 'c'.repeat(32)
+        return callback(null, '', '')
+      }
+      expect(file).toBe('/usr/bin/systemctl')
+      const unit = args[args.length - 1], facts = unitFacts.get(unit)
+      if (args[0] === 'show') {
+        if (!facts) return callback(new Error('unit missing'), '', '')
+        return callback(null, args.filter(value => value.startsWith('--property=')).map(value => value.slice(11))
+          .filter(key => facts[key] !== undefined).map(key => key + '=' + facts[key]).join('\n'), '')
+      }
+      expect(['stop', 'reset-failed']).toContain(args[0])
+      if (!facts) return callback(new Error('unit gone'), '', '')
+      if (facts.ActiveState !== 'failed' || args[0] === 'reset-failed') {
+        files.delete('/run/systemd/transient/' + unit);unitFacts.delete(unit)
+      }
+      return callback(null, '', '')
+    } catch (error) { return callback(error as Error, '', '') }
+  }) as typeof execFile)
+  const open = () => new LinuxExecutionResourceSupervisor(state, slots, policy)
+  return { state, slot, record, slots, policy, files, unitFacts, commands, phases, dispatchFile, json, open,
+    mode: (next: typeof mode) => { mode = next }, failPhase: (next: string | null) => { failedPhase = next },
+    inode: (value: bigint) => { inodes.set(target, value) }, target,
+    another: () => {
+      const other = structuredClone(slot)
+      other.baseline_id = 'a0000000-0000-4000-8000-000000000002';other.instance_id = 'b'
+      other.lease!.domain_id = 'd0000000-0000-4000-8000-000000000002';other.lease!.owner.instance_id = 'b'
+      other.parent.parent = 'crabot-b-slot.slice';other.parent.cgroup_path = '/crabot.slice/crabot-b.slice/crabot-b-slot.slice'
+      other.identity.cgroup_inode = '102';other.identity.invocation_id = 'c'.repeat(32)
+      const group = '/sys/fs/cgroup' + other.parent.cgroup_path
+      parents(group);setLimits(group, other.parent.memory_bytes, other.parent.pids);inodes.set(group, 102n)
+      all.push(other)
+      return { ...record, domain_id: other.lease!.domain_id, owner: { ...other.lease!.owner } }
+    } }
+}
+
+describe('durable bounded native resource supervisor', () => {
+  it('persists dispatch before launch and actual confirmation before original helper retirement', async () => {
+    const f = fixture(), supervisor = f.open(), result = await supervisor.run(f.record, 'activate')
+    expect(result.state).toBe('active');expect(f.json(f.dispatchFile).phase).toBe('retired')
+    expect(f.phases).toEqual(['dispatching', 'confirmed', 'retired'])
+    const launch = f.commands.find(call => call.file === '/usr/bin/systemd-run')!
+    expect(launch.args.slice(-4)).toEqual(['--', f.policy.node_path, f.policy.program_path, f.state + '/slot-operation-' + f.slot.baseline_id + '.json'])
+    expect(launch.args).toContain('--property=KillMode=control-group');expect(launch.args).toContain('--property=TimeoutStartSec=5000ms')
+    expect(launch.options.env).toEqual({ PATH: '/usr/bin:/bin', LANG: 'C', SYSTEMD_COLORS: '0', SYSTEMD_PAGER: 'cat' })
+    expect(f.commands.filter(call => call.args[0] === 'stop').map(call => call.args[1])).toEqual([result.helper_invocation_id && f.json(f.dispatchFile).request.helper.unit])
+    expect(Buffer.byteLength(f.files.get(f.dispatchFile)!)).toBeLessThan(32768)
+  })
+
+  it('returns complete floor evidence only after actual base and original generation readback', async () => {
+    const f = fixture('reclaim'), result = await f.open().run(f.record, 'reclaim')
+    expect(result).toMatchObject({ state: 'sealed', resource_floor: { baseline_id: f.slot.baseline_id, lease_id: f.slot.lease!.lease_id,
+      identity: f.slot.identity, limit: { memory_bytes: 4194304, pids: 1 } } })
+    expect(f.slot.lease!.state).toBe('reclaiming')
+  })
+
+  it('keeps a successful residual result reclaiming instead of synthesizing a credit proof', async () => {
+    const f = fixture('reclaim');f.mode('reclaiming')
+    const result = await f.open().run(f.record, 'reclaim')
+    expect(result).toMatchObject({ state: 'reclaiming', memory_current_bytes: 8388608, resource_floor: null })
+    expect(f.files.get(f.target + '/memory.max')).toBe('104857600')
+  })
+
+  it.each(['activate', 'reclaim'] as const)('recovers a %s manager reply loss from current facts without rewriting helper failure', async kind => {
+    const f = fixture(kind);f.mode('lost-reply')
+    const result = await f.open().run(f.record, kind)
+    expect(result.state).toBe(kind === 'activate' ? 'active' : 'sealed')
+    expect(f.json(f.state + '/slot-result-' + f.slot.baseline_id + '.json').state).toBe('unknown')
+    expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(1)
+    expect(f.commands.filter(call => call.args[0] === 'reset-failed')).toHaveLength(1)
+  })
+
+  it.each(['wrong-marker', 'wrong-invocation'] as const)('retains the original dispatch and does not stop another generation on %s', async failure => {
+    const f = fixture();f.mode(failure)
+    const supervisor = f.open()
+    await expect(supervisor.run(f.record, 'activate')).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' })
+    expect(f.json(f.dispatchFile).phase).toBe('dispatching')
+    await expect(supervisor.run(f.record, 'activate')).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' })
+    expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(1)
+    expect(f.commands.filter(call => call.args[0] === 'stop')).toHaveLength(0)
+  })
+
+  it('does not infer a lost start never happened, overwrite it or replay it after restart', async () => {
+    const f = fixture();f.mode('lost-start')
+    await expect(f.open().run(f.record, 'activate')).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' })
+    const original = f.files.get(f.dispatchFile), restored = f.open()
+    await expect(restored.reconcile(f.record)).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' })
+    await expect(restored.run(f.record, 'activate')).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' })
+    expect(f.files.get(f.dispatchFile)).toBe(original)
+    expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(1)
+  })
+
+  it('counts an unresolved launch against the finite shared helper pool without queuing a second launch', async () => {
+    const f = fixture(), other = f.another(), supervisor = f.open();f.mode('lost-start')
+    await expect(supervisor.run(f.record, 'activate')).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' })
+    await expect(supervisor.run(other, 'activate')).rejects.toMatchObject({ code: 'CAPACITY_WAIT' })
+    expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(1)
+    expect(f.files.has(f.state + '/slot-dispatch-a0000000-0000-4000-8000-000000000002.json')).toBe(false)
+  })
+
+  it('keeps one dispatch and two transport files across repeated confirmed operations', async () => {
+    const f = fixture('reclaim'), supervisor = f.open()
+    for (let i = 0; i < 20; i++) expect((await supervisor.run(f.record, 'reclaim')).state).toBe('sealed')
+    expect([...f.files.keys()].filter(file => file.startsWith(f.state + '/slot-')).sort()).toEqual([
+      f.dispatchFile, f.state + '/slot-operation-' + f.slot.baseline_id + '.json', f.state + '/slot-result-' + f.slot.baseline_id + '.json',
+    ].sort())
+    expect(f.unitFacts.size).toBe(1)
+    expect(f.json(f.dispatchFile).phase).toBe('retired')
+  })
+
+  it.each(['confirmed', 'retired'])('fails closed on %s persistence and reconciles the original operation after restart', async phase => {
+    const f = fixture('reclaim'), supervisor = f.open();f.failPhase(phase)
+    await expect(supervisor.run(f.record, 'reclaim')).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
+    expect(supervisor.persistenceBlocked).toBe(true)
+    await expect(supervisor.run(f.record, 'reclaim')).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
+    f.failPhase(null);f.slot.lease!.state = 'unknown'
+    const result = await f.open().reconcile(f.record)
+    expect(result?.state).toBe('sealed');expect(f.json(f.dispatchFile).phase).toBe('retired')
+    expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(1)
+  })
+
+  it('retires a persisted prepared attempt without launching it or producing a limit proof', async () => {
+    const f = fixture();f.mode('lost-start')
+    await expect(f.open().run(f.record, 'activate')).rejects.toThrow()
+    const value = f.json(f.dispatchFile) as LinuxExecutionResourceOperationRecord
+    value.phase = 'prepared';f.files.set(f.dispatchFile, JSON.stringify(value));f.commands.length = 0
+    const restored = f.open()
+    expect(await restored.reconcile(f.record)).toBeNull()
+    expect(f.json(f.dispatchFile)).toMatchObject({ phase: 'retired', observed_result: null, helper_invocation_id: null })
+    expect(f.commands).toHaveLength(0)
+  })
+
+  it('rejects a replaced target inode before confirming a completed helper', async () => {
+    const f = fixture(), supervisor = f.open();f.inode(102n)
+    await expect(supervisor.run(f.record, 'activate')).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' })
+    expect(f.json(f.dispatchFile).phase).toBe('dispatching')
+  })
+
+  it('validates the fixed installation and the helper aggregate pool before launching any code', async () => {
+    const f = fixture(), supervisor = f.open();f.files.set(f.policy.program_path, 'changed')
+    await expect(supervisor.run(f.record, 'activate')).rejects.toMatchObject({ code: 'NOT_READY' })
+    expect(f.commands).toHaveLength(0)
+    f.policy.max_in_flight = 3
+    expect(() => f.open()).toThrow()
+  })
+
+  it('rejects a tampered historical floor instead of returning it as confirmed evidence', async () => {
+    const f = fixture('reclaim');await f.open().run(f.record, 'reclaim')
+    const value = f.json(f.dispatchFile) as LinuxExecutionResourceOperationRecord
+    value.observed_result!.resource_floor!.identity.cgroup_inode = '999'
+    f.files.set(f.dispatchFile, JSON.stringify(value))
+    expect(() => f.open()).toThrow()
+  })
+
+  it('restores the same trusted budget when its object fields were reordered', async () => {
+    const f = fixture();await f.open().run(f.record, 'activate')
+    const old = f.policy.budget
+    f.policy.budget = { pids: old.pids, timeout_ms: old.timeout_ms, memory_bytes: old.memory_bytes, nano_cpus: old.nano_cpus }
+    expect((await f.open().reconcile(f.record))?.state).toBe('active')
+  })
+})

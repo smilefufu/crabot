@@ -1,0 +1,395 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { execFile } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
+import { performance } from 'node:perf_hooks'
+import { isDeepStrictEqual } from 'node:util'
+import type { ExecutionDomainRecord } from './execution-domain-types.js'
+import type { LinuxExecutionResourceHelperPolicy, LinuxExecutionResourceOperationRecord, LinuxExecutionResourceOperationRequest,
+  LinuxExecutionResourceOperationResult, LinuxExecutionResourceSlot } from './execution-opensandbox-types.js'
+import { LinuxExecutionSlots } from './execution-linux-slots.js'
+import { PrivateExecutionJournal } from './private-execution-journal.js'
+import { copyResourceFloor } from './execution-resource-floor.js'
+import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
+
+const environment = { PATH: '/usr/bin:/bin', LANG: 'C', SYSTEMD_COLORS: '0', SYSTEMD_PAGER: 'cat' }
+const positive = (value: number) => Number.isSafeInteger(value) && value > 0
+const unknown = (): never => { throw new ExecutionControlError('OUTCOME_UNKNOWN') }
+const serviceResults = ['success', 'resources', 'protocol', 'timeout', 'exit-code', 'signal', 'core-dump', 'watchdog', 'start-limit-hit', 'oom-kill']
+const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+
+function exists(file: string): boolean {
+  try { fs.lstatSync(file);return true } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;throw error }
+}
+function directory(file: string): void {
+  if (!path.isAbsolute(file) || file === '/' || path.normalize(file) !== file || fs.realpathSync(file) !== file) return unknown()
+  for (let current = file;; current = path.dirname(current)) {
+    const info = fs.lstatSync(current)
+    if (!info.isDirectory() || info.uid !== 0 || info.mode & 0o022) return unknown()
+    if (current === path.dirname(current)) break
+  }
+}
+function read(file: string, maximum = 8192): string {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+  try {
+    if (!fs.fstatSync(fd).isFile()) return unknown()
+    const bytes = Buffer.alloc(maximum + 1);let length = 0, count = 0
+    while (length < bytes.length && (count = fs.readSync(fd, bytes, length, bytes.length - length, null)) > 0) length += count
+    if (length > maximum) return unknown()
+    return bytes.subarray(0, length).toString('utf8').trim()
+  } finally { fs.closeSync(fd) }
+}
+function numeric(file: string): number {
+  const value = read(file, 128)
+  if (!/^(0|[1-9][0-9]*)$/.test(value) || !Number.isSafeInteger(Number(value))) return unknown()
+  return Number(value)
+}
+function flat(file: string): Map<string, string> {
+  const values = new Map<string, string>()
+  for (const line of read(file).split('\n')) {
+    const [key, value, extra] = line.split(' ')
+    if (!key || value === undefined || extra !== undefined || values.has(key)) return unknown()
+    values.set(key, value)
+  }
+  return values
+}
+function fingerprint(info: fs.BigIntStats): string {
+  return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':')
+}
+function executable(file: string, digest: string): string {
+  if (!/^[a-f0-9]{64}$/.test(digest) || !/^\/[A-Za-z0-9_./-]+$/.test(file) || fs.realpathSync(file) !== file) return unknown()
+  directory(path.dirname(file))
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW), hash = createHash('sha256')
+  try {
+    const info = fs.fstatSync(fd, { bigint: true })
+    if (!info.isFile() || info.uid !== 0n || info.mode & 0o022n || info.nlink !== 1n || info.size <= 0n || info.size > 256n * 1024n * 1024n) return unknown()
+    const bytes = Buffer.alloc(65536);let count = 0, length = 0
+    while ((count = fs.readSync(fd, bytes, 0, bytes.length, null)) > 0) {
+      length += count
+      if (length > 256 * 1024 * 1024) return unknown()
+      hash.update(bytes.subarray(0, count))
+    }
+    if (BigInt(length) !== info.size || hash.digest('hex') !== digest) return unknown()
+    return fingerprint(info)
+  } finally { fs.closeSync(fd) }
+}
+async function command(file: string, args: string[]): Promise<string> {
+  return new Promise((resolve, reject) => execFile(file, args, { env: environment, timeout: 5000, maxBuffer: 16384, encoding: 'utf8' },
+    (error, stdout) => { if (error) reject(new ExecutionControlError('OUTCOME_UNKNOWN'));else resolve(stdout.trim()) }))
+}
+
+interface Dispatch {
+  journal: PrivateExecutionJournal<LinuxExecutionResourceOperationRecord>
+  value: LinuxExecutionResourceOperationRecord
+}
+
+/** Fixed native helper lifecycle only. Its caller holds the unique platform OS lock. */
+export class LinuxExecutionResourceSupervisor {
+  private readonly dispatches = new Map<string, Dispatch>()
+  private readonly busy = new Set<string>()
+  private readonly installed = new Map<string, string>()
+  private readonly policy: LinuxExecutionResourceHelperPolicy
+  private blocked = false
+
+  constructor(private readonly state: string, private readonly slots: LinuxExecutionSlots, policy: LinuxExecutionResourceHelperPolicy) {
+    if (process.platform !== 'linux' || process.getuid?.() !== 0) throw new ExecutionControlError('NOT_READY')
+    this.policy = structuredClone(policy)
+    directory(state)
+    const { parent, budget, max_in_flight, slots_max_bytes } = this.policy
+    if (Object.keys(this.policy).sort().join(',') !== 'budget,max_in_flight,node_path,node_sha256,parent,program_path,program_sha256,slots_max_bytes'
+      || Object.keys(budget).sort().join(',') !== 'memory_bytes,nano_cpus,pids,timeout_ms'
+      || Object.keys(parent).sort().join(',') !== 'cgroup_path,memory_bytes,nano_cpus,parent,pids'
+      || ![parent.memory_bytes, parent.nano_cpus, parent.pids, budget.memory_bytes, budget.nano_cpus, budget.pids,
+      budget.timeout_ms, max_in_flight, slots_max_bytes].every(positive) || max_in_flight > 256 || budget.timeout_ms > 30000
+      || slots_max_bytes > 64 * 1024 * 1024 || budget.nano_cpus % 10000000 !== 0
+      || !/^[A-Za-z0-9_-]{1,220}\.slice$/.test(parent.parent) || path.basename(parent.cgroup_path) !== parent.parent
+      || !['memory_bytes', 'nano_cpus', 'pids'].every(key => {
+        const name = key as 'memory_bytes' | 'nano_cpus' | 'pids', total = budget[name] * max_in_flight
+        return Number.isSafeInteger(total) && total <= parent[name]
+      })) throw new ExecutionControlError('NOT_READY')
+    this.installed.set(policy.node_path, executable(policy.node_path, policy.node_sha256))
+    this.installed.set(policy.program_path, executable(policy.program_path, policy.program_sha256))
+    this.installation()
+    this.limits(parent.cgroup_path, parent.memory_bytes, parent.pids, parent.nano_cpus)
+    for (const slot of slots.snapshot().slots) {
+      if (!controlUuid(slot.baseline_id)) throw new ExecutionControlError('NOT_READY')
+      const file = this.filename(slot.baseline_id)
+      if (exists(path.join(state, file))) {
+        const journal = new PrivateExecutionJournal<LinuxExecutionResourceOperationRecord>(state, file, 32768)
+        this.validateRecord(journal.initial, slot)
+        this.dispatches.set(slot.baseline_id, { journal, value: journal.initial })
+      }
+    }
+  }
+
+  get persistenceBlocked(): boolean { return this.blocked || this.slots.persistenceBlocked }
+
+  async run(record: ExecutionDomainRecord, kind: 'activate' | 'reclaim'): Promise<LinuxExecutionResourceOperationResult> {
+    this.writable()
+    const slot = this.slots.lookup(record)
+    if (!slot?.lease || slot.lease.state !== (kind === 'activate' ? 'assigned' : 'reclaiming')) return unknown()
+    const previous = this.dispatches.get(slot.baseline_id)
+    if ((previous && previous.value.phase !== 'retired') || this.busy.has(slot.baseline_id)) return unknown()
+    const occupied = new Set([...this.dispatches].filter(([, item]) => item.value.phase !== 'retired').map(([id]) => id))
+    for (const id of this.busy) occupied.add(id)
+    if (occupied.size >= this.policy.max_in_flight) throw new ExecutionControlError('CAPACITY_WAIT')
+    this.busy.add(slot.baseline_id)
+    try {
+      this.installation()
+      this.limits(this.policy.parent.cgroup_path, this.policy.parent.memory_bytes, this.policy.parent.pids, this.policy.parent.nano_cpus)
+      const operation_id = randomUUID(), unit = 'crabot-resource-' + operation_id.replace(/-/g, '') + '.service'
+      const request: LinuxExecutionResourceOperationRequest = { version: 1, operation_id, kind, slot,
+        helper: { ...this.policy.budget, unit, cgroup_path: this.policy.parent.cgroup_path + '/' + unit }, slots_max_bytes: this.policy.slots_max_bytes }
+      this.current(record, request)
+      const value: LinuxExecutionResourceOperationRecord = { version: 1, request, phase: 'prepared', helper_invocation_id: null, helper_exit: null, observed_result: null }
+      const dispatch = this.saveInitial(slot.baseline_id, value)
+      this.transport('slot-operation-' + slot.baseline_id + '.json', request)
+      this.transport('slot-result-' + slot.baseline_id + '.json', { version: 1, operation_id, baseline_id: slot.baseline_id,
+        lease_id: slot.lease.lease_id, helper_invocation_id: null, state: 'pending', memory_current_bytes: null, resource_floor: null })
+      this.save(dispatch, { ...value, phase: 'dispatching' })
+      await this.launch(request)
+      const deadline = performance.now() + request.helper.timeout_ms + 7000
+      for (;;) {
+        this.current(record, request)
+        const facts = await this.unit(unit)
+        if (this.finished(facts, request)) return await this.confirmAndRetire(record, dispatch, facts)
+        if (performance.now() >= deadline) return unknown()
+        await pause(50)
+      }
+    } finally { this.busy.delete(slot.baseline_id) }
+  }
+
+  /** Reconciles only the original attempt; it never invokes the helper again. */
+  async reconcile(record: ExecutionDomainRecord): Promise<LinuxExecutionResourceOperationResult | null> {
+    this.writable()
+    const slot = this.slots.lookup(record)
+    if (!slot?.lease) return unknown()
+    const dispatch = this.dispatches.get(slot.baseline_id)
+    if (!dispatch) return null
+    const { request, phase } = dispatch.value
+    if (request.slot.lease!.lease_id !== slot.lease.lease_id || this.busy.has(slot.baseline_id)) return unknown()
+    if (phase === 'retired') return structuredClone(dispatch.value.observed_result)
+    if (phase === 'prepared') {
+      this.save(dispatch, { ...dispatch.value, phase: 'retired' })
+      return null
+    }
+    this.busy.add(slot.baseline_id)
+    try {
+      if (phase === 'confirmed') {
+        await this.retire(dispatch)
+        return structuredClone(dispatch.value.observed_result)
+      }
+      this.current(record, request)
+      const facts = await this.unit(request.helper.unit)
+      if (!this.finished(facts, request)) return unknown()
+      return await this.confirmAndRetire(record, dispatch, facts)
+    } finally { this.busy.delete(slot.baseline_id) }
+  }
+
+  private async launch(request: LinuxExecutionResourceOperationRequest): Promise<void> {
+    const { helper, slot } = request
+    if (!this.collected(request)) return unknown()
+    await command('/usr/bin/systemd-run', ['--quiet', '--no-block', '--unit=' + helper.unit, '--slice=' + this.policy.parent.parent,
+      '--property=Type=oneshot', '--property=RemainAfterExit=yes', '--property=CollectMode=inactive', '--property=Restart=no',
+      '--property=KillMode=control-group', '--property=SendSIGKILL=yes', '--property=NoNewPrivileges=yes', '--property=CapabilityBoundingSet=',
+      '--property=TimeoutStartSec=' + helper.timeout_ms + 'ms', '--property=TimeoutStopSec=2s', '--property=MemoryMax=' + helper.memory_bytes,
+      '--property=MemorySwapMax=0', '--property=TasksMax=' + helper.pids, '--property=CPUQuota=' + helper.nano_cpus / 10000000 + '%',
+      '--property=StandardOutput=null', '--property=StandardError=journal',
+      '--property=UnsetEnvironment=NODE_OPTIONS NODE_PATH LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT',
+      '--', this.policy.node_path, this.policy.program_path, path.join(this.state, 'slot-operation-' + slot.baseline_id + '.json')])
+  }
+
+  private async confirmAndRetire(record: ExecutionDomainRecord, dispatch: Dispatch, facts: Map<string, string>): Promise<LinuxExecutionResourceOperationResult> {
+    const { request } = dispatch.value, slot = request.slot
+    this.current(record, request)
+    const result = new PrivateExecutionJournal<LinuxExecutionResourceOperationResult>(this.state, 'slot-result-' + slot.baseline_id + '.json', 8192).initial
+    const invocation = facts.get('InvocationID')!
+    this.resultIdentity(result, request)
+    if (result.helper_invocation_id !== invocation || result.state === 'pending') return unknown()
+    const success = facts.get('ExecMainCode') === '1' && facts.get('ExecMainStatus') === '0' && facts.get('Result') === 'success'
+    if (!success && result.state !== 'unknown') return unknown()
+    const expectedState = request.kind === 'activate' ? 'active' : 'sealed'
+    const state = result.state === 'unknown' ? expectedState : result.state
+    if ((state !== 'reclaiming' && state !== expectedState) || (state === 'reclaiming' && request.kind !== 'reclaim')) return unknown()
+    const memory = state === 'sealed' ? slot.parent.memory_bytes : slot.parent.memory_bytes + slot.lease!.resources.memory_bytes
+    const pids = state === 'sealed' ? slot.parent.pids : slot.parent.pids + slot.lease!.resources.pids
+    const current = await this.target(request, memory, pids, state !== 'reclaiming')
+    if (state === 'sealed' && current > slot.parent.memory_bytes) return unknown()
+    const observed: LinuxExecutionResourceOperationResult = { ...result, state, memory_current_bytes: current, resource_floor: state === 'sealed'
+      ? { baseline_id: slot.baseline_id, lease_id: slot.lease!.lease_id, identity: { ...slot.identity }, limit: { memory_bytes: memory, pids }, memory_current_bytes: current } : null }
+    this.current(record, request)
+    this.save(dispatch, { ...dispatch.value, phase: 'confirmed', helper_invocation_id: invocation,
+      helper_exit: { code: Number(facts.get('ExecMainCode')), status: Number(facts.get('ExecMainStatus')), result: facts.get('Result')! }, observed_result: observed })
+    await this.retire(dispatch)
+    return structuredClone(observed)
+  }
+
+  private async target(request: LinuxExecutionResourceOperationRequest, memory: number, pids: number, marker: boolean): Promise<number> {
+    const { slot } = request, group = '/sys/fs/cgroup' + slot.parent.cgroup_path
+    this.limits(slot.parent.cgroup_path, memory, pids, slot.parent.nano_cpus)
+    if (read('/proc/sys/kernel/random/boot_id', 64) !== slot.identity.boot_id || fs.statSync(group, { bigint: true }).ino.toString() !== slot.identity.cgroup_inode
+      || flat(group + '/cgroup.events').get('populated') !== '0' || flat(group + '/cgroup.stat').get('nr_descendants') !== '0') return unknown()
+    const facts = await this.unit(slot.parent.parent)
+    this.transient(facts, slot.parent.parent)
+    if (facts.get('InvocationID') !== slot.identity.invocation_id || facts.get('ControlGroup') !== slot.parent.cgroup_path || facts.get('Job') !== ''
+      || facts.get('MemoryMax') !== String(memory) || facts.get('TasksMax') !== String(pids)
+      || marker && facts.get('Description') !== 'crabot-resource-operation-' + request.operation_id) return unknown()
+    if (fs.statSync(group, { bigint: true }).ino.toString() !== slot.identity.cgroup_inode) return unknown()
+    return numeric(group + '/memory.current')
+  }
+
+  private finished(facts: Map<string, string>, request: LinuxExecutionResourceOperationRequest): boolean {
+    this.transient(facts, request.helper.unit)
+    if (!/^[a-f0-9]{32}$/.test(facts.get('InvocationID') ?? '') || facts.get('Type') !== 'oneshot' || facts.get('RemainAfterExit') !== 'yes'
+      || facts.get('Restart') !== 'no' || facts.get('MemoryMax') !== String(request.helper.memory_bytes)
+      || facts.get('MemorySwapMax') !== '0' || facts.get('TasksMax') !== String(request.helper.pids)) return unknown()
+    if (facts.get('Job') !== '' || !['exited', 'failed'].includes(facts.get('SubState') ?? '')) return false
+    if (!['1', '2', '3'].includes(facts.get('ExecMainCode') ?? '') || !/^[1-9][0-9]*$/.test(facts.get('ExecMainPID') ?? '')
+      || Number(facts.get('ExecMainPID')) < 2 || !/^[0-9]+$/.test(facts.get('ExecMainStatus') ?? '')
+      || Number(facts.get('ExecMainStatus')) > 255 || !serviceResults.includes(facts.get('Result') ?? '')) return unknown()
+    const own = '/sys/fs/cgroup' + request.helper.cgroup_path
+    if (facts.get('ControlGroup') !== '' && facts.get('ControlGroup') !== request.helper.cgroup_path) return unknown()
+    if (exists(own)) {
+      directory(own)
+      if (flat(own + '/cgroup.events').get('populated') !== '0' || flat(own + '/cgroup.stat').get('nr_descendants') !== '0') return false
+    }
+    return true
+  }
+
+  private async retire(dispatch: Dispatch): Promise<void> {
+    const { request, helper_invocation_id } = dispatch.value
+    if (dispatch.value.phase !== 'confirmed' || !helper_invocation_id) return unknown()
+    if (!this.collected(request)) {
+      const facts = await this.unit(request.helper.unit)
+      if (facts.get('InvocationID') !== helper_invocation_id || !this.finished(facts, request)) return unknown()
+      await command('/usr/bin/systemctl', ['stop', request.helper.unit])
+      if (facts.get('ActiveState') === 'failed') await command('/usr/bin/systemctl', ['reset-failed', request.helper.unit])
+      const deadline = performance.now() + 5000
+      while (!this.collected(request)) {
+        if (performance.now() >= deadline) return unknown()
+        await pause(50)
+      }
+    }
+    this.save(dispatch, { ...dispatch.value, phase: 'retired' })
+  }
+
+  private async unit(name: string): Promise<Map<string, string>> {
+    const properties = ['Id', 'LoadState', 'Transient', 'FragmentPath', 'ControlGroup', 'InvocationID', 'Job', 'ActiveState', 'SubState',
+      'MemoryMax', 'MemorySwapMax', 'TasksMax', 'Description']
+    if (name.endsWith('.service')) properties.push('Type', 'RemainAfterExit', 'Restart', 'ExecMainCode', 'ExecMainStatus', 'ExecMainPID', 'Result')
+    const output = await command('/usr/bin/systemctl', ['show', ...properties.map(name => '--property=' + name), name])
+    const values = new Map<string, string>()
+    for (const line of output.split('\n')) {
+      const at = line.indexOf('='), key = line.slice(0, at)
+      if (at < 1 || values.has(key) || !properties.includes(key)) return unknown()
+      values.set(key, line.slice(at + 1))
+    }
+    if (values.size !== properties.length || values.get('Id') !== name) return unknown()
+    return values
+  }
+  private transient(facts: Map<string, string>, unit: string): void {
+    const file = '/run/systemd/transient/' + unit
+    if (facts.get('LoadState') !== 'loaded' || facts.get('Transient') !== 'yes' || facts.get('FragmentPath') !== file) return unknown()
+    directory(path.dirname(file))
+    const info = fs.lstatSync(file)
+    if (!info.isFile() || info.uid !== 0 || info.mode & 0o022 || info.nlink !== 1 || info.size > 16384
+      || exists('/run/systemd/system.control/' + unit + '.d')) return unknown()
+  }
+  private limits(group: string, memory: number, pids: number, nano: number): void {
+    const file = '/sys/fs/cgroup' + group
+    if (!path.isAbsolute(group) || path.normalize(group) !== group || group === '/') return unknown()
+    directory(file)
+    if (numeric(file + '/memory.max') !== memory || read(file + '/memory.swap.max', 128) !== '0' || numeric(file + '/pids.max') !== pids) return unknown()
+    const cpu = read(file + '/cpu.max', 128).split(' ')
+    if (cpu.length !== 2 || !cpu.every(value => /^[1-9][0-9]*$/.test(value)) || BigInt(cpu[0]) * 1000000000n !== BigInt(nano) * BigInt(cpu[1])) return unknown()
+  }
+  private collected(request: LinuxExecutionResourceOperationRequest): boolean {
+    const unit = request.helper.unit
+    return !exists('/sys/fs/cgroup' + request.helper.cgroup_path) && !exists('/run/systemd/transient/' + unit)
+      && !exists('/run/systemd/transient/' + unit + '.d') && !exists('/run/systemd/system.control/' + unit + '.d')
+  }
+  private current(record: ExecutionDomainRecord, request: LinuxExecutionResourceOperationRequest): void {
+    const slot = this.slots.lookup(record)
+    if (!slot?.lease) return unknown()
+    if (slot.lease.state === 'unknown') slot.lease.state = request.slot.lease!.state
+    if (!isDeepStrictEqual(slot, request.slot)) return unknown()
+  }
+  private resultIdentity(value: LinuxExecutionResourceOperationResult, request: LinuxExecutionResourceOperationRequest): void {
+    if (!value || Object.keys(value).sort().join(',') !== 'baseline_id,helper_invocation_id,lease_id,memory_current_bytes,operation_id,resource_floor,state,version'
+      || value.version !== 1 || value.operation_id !== request.operation_id || value.baseline_id !== request.slot.baseline_id
+      || value.lease_id !== request.slot.lease!.lease_id || !['pending', 'active', 'reclaiming', 'sealed', 'unknown'].includes(value.state)
+      || value.helper_invocation_id !== null && !/^[a-f0-9]{32}$/.test(value.helper_invocation_id)) return unknown()
+    if (value.state === 'pending' || value.state === 'unknown') {
+      if (value.memory_current_bytes !== null || value.resource_floor !== null) return unknown()
+      return
+    }
+    if (!Number.isSafeInteger(value.memory_current_bytes) || value.memory_current_bytes! < 0
+      || value.state === 'active' && request.kind !== 'activate' || value.state !== 'active' && request.kind !== 'reclaim') return unknown()
+    if (value.state !== 'sealed') {
+      if (value.resource_floor !== null) return unknown()
+      return
+    }
+    if (!value.resource_floor) return unknown()
+    const slot = request.slot, floor = copyResourceFloor(value.resource_floor, { baseline_id: slot.baseline_id, instance_id: slot.instance_id,
+      resources: { memory_bytes: slot.parent.memory_bytes, pids: slot.parent.pids } })
+    if (floor.lease_id !== slot.lease!.lease_id || !isDeepStrictEqual(floor.identity, slot.identity)
+      || value.memory_current_bytes !== floor.memory_current_bytes) return unknown()
+  }
+  private validateRecord(value: LinuxExecutionResourceOperationRecord, slot: LinuxExecutionResourceSlot): void {
+    if (!value || Object.keys(value).sort().join(',') !== 'helper_exit,helper_invocation_id,observed_result,phase,request,version' || value.version !== 1
+      || !['prepared', 'dispatching', 'confirmed', 'retired'].includes(value.phase)) return unknown()
+    const request = value.request
+    if (!request || Object.keys(request).sort().join(',') !== 'helper,kind,operation_id,slot,slots_max_bytes,version'
+      || request.version !== 1 || !controlUuid(request.operation_id) || !['activate', 'reclaim'].includes(request.kind)
+      || request.slots_max_bytes !== this.policy.slots_max_bytes || !request.slot?.lease
+      || !isDeepStrictEqual({ ...request.slot, lease: null }, { ...slot, lease: null })) return unknown()
+    const unit = 'crabot-resource-' + request.operation_id.replace(/-/g, '').toLowerCase() + '.service'
+    if (!isDeepStrictEqual(request.helper, { ...this.policy.budget, unit, cgroup_path: this.policy.parent.cgroup_path + '/' + unit })) return unknown()
+    const confirmed = value.phase === 'confirmed' || value.phase === 'retired'
+    const unstarted = value.phase === 'retired' && value.helper_invocation_id === null && value.helper_exit === null && value.observed_result === null
+    if (confirmed && !unstarted) {
+      if (!/^[a-f0-9]{32}$/.test(value.helper_invocation_id ?? '') || !value.observed_result) return unknown()
+      const exit = value.helper_exit
+      if (!exit || Object.keys(exit).sort().join(',') !== 'code,result,status' || ![1, 2, 3].includes(exit.code)
+        || !Number.isInteger(exit.status) || exit.status < 0 || exit.status > 255 || !serviceResults.includes(exit.result)) return unknown()
+      this.resultIdentity(value.observed_result, request)
+      if (value.observed_result.helper_invocation_id !== value.helper_invocation_id || !['active', 'reclaiming', 'sealed'].includes(value.observed_result.state)) return unknown()
+    } else if (value.helper_invocation_id !== null || value.helper_exit !== null || value.observed_result !== null) return unknown()
+  }
+  private filename(baseline: string): string { return 'slot-dispatch-' + baseline + '.json' }
+  private installation(): void {
+    for (const [file, expected] of this.installed) {
+      directory(path.dirname(file))
+      const info = fs.lstatSync(file, { bigint: true })
+      if (fs.realpathSync(file) !== file || !info.isFile() || info.uid !== 0n || info.mode & 0o022n || info.nlink !== 1n
+        || fingerprint(info) !== expected) throw new ExecutionControlError('NOT_READY')
+    }
+  }
+  private saveInitial(baseline: string, value: LinuxExecutionResourceOperationRecord): Dispatch {
+    let dispatch = this.dispatches.get(baseline)
+    if (dispatch) this.save(dispatch, value)
+    else {
+      try {
+        const file = this.filename(baseline)
+        PrivateExecutionJournal.initialize(this.state, file, value)
+        dispatch = { journal: new PrivateExecutionJournal(this.state, file, 32768), value }
+        this.dispatches.set(baseline, dispatch)
+      } catch { this.blocked = true;throw new ExecutionControlError('SERVICE_UNAVAILABLE') }
+    }
+    return dispatch!
+  }
+  private save(dispatch: Dispatch, value: LinuxExecutionResourceOperationRecord): void {
+    try { dispatch.journal.write(value);dispatch.value = structuredClone(value) }
+    catch { this.blocked = true;throw new ExecutionControlError('SERVICE_UNAVAILABLE') }
+  }
+  private transport(file: string, value: unknown): void {
+    try {
+      if (exists(path.join(this.state, file))) new PrivateExecutionJournal(this.state, file, 8192).write(value)
+      else {
+        if (Buffer.byteLength(JSON.stringify(value) + '\n') > 8192) throw new Error('Resource helper request exceeds bound')
+        PrivateExecutionJournal.initialize(this.state, file, value)
+      }
+    } catch { this.blocked = true;throw new ExecutionControlError('SERVICE_UNAVAILABLE') }
+  }
+  private writable(): void { if (this.persistenceBlocked) throw new ExecutionControlError('SERVICE_UNAVAILABLE') }
+}

@@ -87,3 +87,21 @@ export interface LinuxExecutionResourceOperationResult {
   memory_current_bytes: number | null
   resource_floor: ExecutionResourceFloorEvidence | null
 }
+export interface LinuxExecutionResourceHelperPolicy {
+  parent: ExecutionBackendRoleLimit
+  budget: Omit<LinuxExecutionResourceHelper, 'unit' | 'cgroup_path'>
+  max_in_flight: number
+  slots_max_bytes: number
+  node_path: string
+  node_sha256: string
+  program_path: string
+  program_sha256: string
+}
+export interface LinuxExecutionResourceOperationRecord {
+  version: 1
+  request: LinuxExecutionResourceOperationRequest
+  phase: 'prepared' | 'dispatching' | 'confirmed' | 'retired'
+  helper_invocation_id: string | null
+  helper_exit: { code: number; status: number; result: string } | null
+  observed_result: LinuxExecutionResourceOperationResult | null
+}

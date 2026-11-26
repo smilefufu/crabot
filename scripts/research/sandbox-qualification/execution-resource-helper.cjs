@@ -1,17 +1,72 @@
 /** Disposable VM only: actual product helper, fixed slot journal and durable task credit. */
 const fs=require('node:fs'),path=require('node:path'),cp=require('node:child_process'),crypto=require('node:crypto'),assert=require('node:assert/strict')
-const ROOT='/var/lib/crabot-qualification',TARGET=path.dirname(__filename),PREFIX='cqhelper20261126d',MIB=1048576
+const ROOT='/var/lib/crabot-qualification',TARGET=path.dirname(__filename),PREFIX='cqhelper20261126g',MIB=1048576
 const {DurableExecutionResourceLedger}=require('./core/durable-execution-resource-ledger.js')
 const {DurableExecutionDomainRegistry}=require('./core/durable-execution-domain-registry.js')
 const {LinuxExecutionSlots}=require('./core/execution-linux-slots.js')
-const {PrivateExecutionJournal}=require('./core/private-execution-journal.js')
+const {LinuxExecutionResourceSupervisor}=require('./core/execution-linux-resource-supervisor.js')
 const environment={PATH:'/usr/bin:/bin:/usr/sbin:/sbin',LANG:'C'}
 const read=file=>fs.readFileSync(file,'utf8').trim()
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms))
 const command=(file,args,timeout=5000)=>cp.execFileSync(file,args,{env:environment,timeout,maxBuffer:16384,encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim()
-const report={scope:'product_helper_and_durable_accounting_component_only',checks:[],helpers:[],full_backend_qualified:false,cycles:[]}
+const report={scope:'product_helper_supervisor_and_durable_accounting_component_only',checks:[],helpers:[],full_backend_qualified:false,cycles:[]}
 const slices=[],services=[]
-let ledger,domains,slots
+let ledger,domains,slots,supervisor,supervisorPolicy
+const workers=new Set()
+
+function privateFile(file,value) {
+  const fd=fs.openSync(file,fs.constants.O_WRONLY|fs.constants.O_CREAT|fs.constants.O_EXCL|fs.constants.O_NOFOLLOW,0o600)
+  try{fs.writeFileSync(fd,JSON.stringify(value)+'\n');fs.fsyncSync(fd)}finally{fs.closeSync(fd)}
+  const directory=fs.openSync(path.dirname(file),fs.constants.O_RDONLY|fs.constants.O_DIRECTORY|fs.constants.O_NOFOLLOW)
+  try{fs.fsyncSync(directory)}finally{fs.closeSync(directory)}
+}
+function ownProcess(pid) {
+  const value=read('/proc/'+pid+'/stat')
+  return {pid,start:value.slice(value.lastIndexOf(')')+2).split(' ')[19],group:read('/proc/'+pid+'/cgroup')}
+}
+async function resourceWorker(mode) {
+  assert.equal(process.getuid(),0);assert.equal(TARGET,ROOT+'/resource-helper-20261126g')
+  assert.equal(read(ROOT+'/.guest-authorization'),'crabot-sandbox-qualification-phase1\n7b3bb9e4d16b48a98c6980471dfea91f')
+  assert.equal(read('/proc/self/cgroup'),'0::/'+PREFIX+'.slice/'+PREFIX+'-driver.service')
+  assert.equal(read('/sys/fs/cgroup/'+PREFIX+'.slice/'+PREFIX+'-driver.service/memory.max'),String(128*MIB))
+  const inputFile=TARGET+'/state/worker-input.json';assert.ok(fs.statSync(inputFile).size<32768)
+  const input=JSON.parse(read(inputFile)),directory=TARGET+'/state'
+  const accounting=new DurableExecutionResourceLedger(directory,{memory_bytes:140*MIB,pids:35},new Map([['a',{memory_bytes:100*MIB,pids:17}],['b',{memory_bytes:128*MIB,pids:24}]]),32768,input.baselines)
+  const ownership=new LinuxExecutionSlots(directory,accounting,input.configuration,32768)
+  let record
+  if(mode==='run') {
+    const admitted=accounting.reserve({instance_id:'a',runtime_id:'qualification'},'A-supervisor-interruption',{memory_bytes:32*MIB,pids:4})
+    assert.equal(admitted.status,'reserved')
+    const registry=new DurableExecutionDomainRegistry(directory,accounting,32768)
+    record=registry.register(admitted.commitment);accounting.commit(admitted.commitment)
+    const claimed=ownership.claim(record);assert.equal(claimed.baseline_id,input.baseline_id)
+    privateFile(directory+'/worker-allocation.json',{record,slot:claimed})
+    const sync=fs.fsyncSync
+    let armed=true
+    fs.fsyncSync=function(fd) {
+      sync(fd)
+      if(!armed||!fs.fstatSync(fd).isDirectory()||fs.readlinkSync('/proc/self/fd/'+fd)!==directory)return
+      const file=directory+'/slot-dispatch-'+input.baseline_id+'.json'
+      if(!fs.existsSync(file))return
+      const value=JSON.parse(read(file))
+      if(value.phase!=='confirmed'||value.request.slot.lease.domain_id!==record.domain_id)return
+      armed=false
+      privateFile(directory+'/worker-paused.json',{...ownProcess(process.pid),operation_id:value.request.operation_id,domain_id:record.domain_id})
+      process.kill(process.pid,'SIGSTOP')
+    }
+  }else record=JSON.parse(read(directory+'/worker-allocation.json')).record
+  const execution=new LinuxExecutionResourceSupervisor(directory,ownership,input.policy)
+  const result=mode==='run'?await execution.run(record,'activate'):await execution.reconcile(record)
+  const receipt=JSON.parse(read(directory+'/slot-dispatch-'+input.baseline_id+'.json'))
+  privateFile(directory+'/worker-outcome.json',{process:ownProcess(process.pid),result,receipt})
+}
+function startWorker(mode) {
+  const child=cp.spawn(process.execPath,[__filename,'--supervisor-worker='+mode],{env:environment,stdio:'ignore'})
+  workers.add(child)
+  const exit=new Promise(resolve=>child.once('exit',(code,signal)=>{workers.delete(child);resolve({code,signal})}))
+  child.once('error',()=>{})
+  return {child,exit}
+}
 
 function facts(unit) {
   return Object.fromEntries(command('/usr/bin/systemctl',['show',unit,'--property=Id','--property=LoadState','--property=Transient',
@@ -114,27 +169,18 @@ function reserve(name,instance,memory,pids) {
   assert.equal(result.status,'reserved')
   const record=domains.register(result.commitment);ledger.commit(result.commitment);return record
 }
-function replaceRecord(file,value) {
-  const name=path.basename(file)
-  if(fs.existsSync(file))new PrivateExecutionJournal(path.dirname(file),name,8192).write(value)
-  else PrivateExecutionJournal.initialize(path.dirname(file),name,value)
-}
 async function helper(record,kind,parent) {
-  const slot=slots.lookup(record),operation_id=crypto.randomUUID(),unit='crabot-resource-'+operation_id.replace(/-/g,'')+'.service'
-  const request={version:1,operation_id,kind,slot,helper:{unit,cgroup_path:parent.cgroup_path+'/'+unit,memory_bytes:96*MIB,nano_cpus:250000000,pids:16,timeout_ms:15000},slots_max_bytes:32768}
-  const requestFile=TARGET+'/state/slot-operation-'+slot.baseline_id+'.json',resultFile=TARGET+'/state/slot-result-'+slot.baseline_id+'.json'
-  replaceRecord(requestFile,request)
-  replaceRecord(resultFile,{version:1,operation_id,baseline_id:slot.baseline_id,lease_id:slot.lease.lease_id,helper_invocation_id:null,state:'pending',memory_current_bytes:null,resource_floor:null})
-  const service=await startService(unit,parent,96*MIB,16,25,[process.execPath,TARGET+'/core/execution-linux-resource-helper-main.js',requestFile],{oneshot:true,timeout:15,helper:true})
-  let actual
-  try {actual=await exited(service)} finally {
-    const result=JSON.parse(read(resultFile));report.helpers.push({request:{operation_id,kind,baseline_id:slot.baseline_id,lease_id:slot.lease.lease_id},result,unit:facts(unit)})
+  assert.equal(parent.parent,PREFIX+'-helpers.slice')
+  const slot=slots.lookup(record)
+  try{return await supervisor.run(record,kind)}finally{
+    const file=TARGET+'/state/slot-dispatch-'+slot.baseline_id+'.json'
+    if(fs.existsSync(file)) {
+      const receipt=JSON.parse(read(file)),request=receipt.request
+      const resultFile=TARGET+'/state/slot-result-'+slot.baseline_id+'.json'
+      report.helpers.push({request:{operation_id:request.operation_id,kind:request.kind,baseline_id:request.slot.baseline_id,lease_id:request.slot.lease.lease_id},
+        result:fs.existsSync(resultFile)?JSON.parse(read(resultFile)):null,receipt})
+    }
   }
-  const result=JSON.parse(read(resultFile))
-  assert.equal(result.operation_id,operation_id);assert.equal(result.helper_invocation_id,service.invocation)
-  assert.equal(actual.SubState,'exited');assert.notEqual(result.state,'unknown');assert.notEqual(result.state,'pending')
-  await stopService(service)
-  return result
 }
 function stopped(record,proof) {
   return domains.confirmStopped({...record,state:'stopped',creation_settled:true,ownership_verified:true,isolation_verified:false,resource_limits_verified:false,
@@ -165,7 +211,7 @@ async function finish(record,parent) {
 }
 async function main() {
   assert.equal(process.getuid(),0);assert.equal(process.platform,'linux')
-  assert.equal(TARGET,ROOT+'/resource-helper-20261126d')
+  assert.equal(TARGET,ROOT+'/resource-helper-20261126g')
   assert.equal(read(ROOT+'/.guest-authorization'),'crabot-sandbox-qualification-phase1\n7b3bb9e4d16b48a98c6980471dfea91f')
   report.boot=read('/proc/sys/kernel/random/boot_id')
   assert.equal(read('/proc/self/cgroup'), '0::/'+PREFIX+'.slice/'+PREFIX+'-driver.service')
@@ -179,6 +225,12 @@ async function main() {
   DurableExecutionResourceLedger.initialize(TARGET+'/state',baselines);DurableExecutionDomainRegistry.initialize(TARGET+'/state');LinuxExecutionSlots.initialize(TARGET+'/state',config)
   ledger=new DurableExecutionResourceLedger(TARGET+'/state',{memory_bytes:140*MIB,pids:35},new Map([['a',{memory_bytes:100*MIB,pids:17}],['b',{memory_bytes:128*MIB,pids:24}]]),32768,baselines)
   domains=new DurableExecutionDomainRegistry(TARGET+'/state',ledger,32768);slots=new LinuxExecutionSlots(TARGET+'/state',ledger,config,32768)
+  const program=TARGET+'/core/execution-linux-resource-helper-main.js'
+  supervisorPolicy={parent:helpers,
+    budget:{memory_bytes:96*MIB,nano_cpus:250000000,pids:16,timeout_ms:15000},max_in_flight:1,slots_max_bytes:32768,
+    node_path:process.execPath,node_sha256:'41c1ec75816937af3893453a82b1535c566c65b682c67fbc59a0546b27c027bd',
+    program_path:program,program_sha256:crypto.createHash('sha256').update(fs.readFileSync(program)).digest('hex')}
+  supervisor=new LinuxExecutionResourceSupervisor(TARGET+'/state',slots,supervisorPolicy)
   report.baselines=baselines
   const bRecord=reserve('B-existing','b',32*MIB,8),bSlot=slots.claim(bRecord)
   assert.equal((await helper(bRecord,'activate',helpers)).state,'active')
@@ -191,7 +243,7 @@ async function main() {
   assert.equal((await helper(aRecord,'activate',helpers)).state,'active')
   const aDomain=createSlice(aSlot.parent.parent.slice(0,-6)+'-'+aRecord.domain_id.replace(/-/g,'')+'.slice',96*MIB,16,500000000)
   assert.equal(sample(aSlot.parent).max,String(100*MIB))
-  const work=ROOT+'/execution-backend-20261125/workspaces/62001/work/helper-20261126d'
+  const work=ROOT+'/execution-backend-20261125/workspaces/62001/work/helper-20261126g'
   fs.mkdirSync(work,{mode:0o700});fs.chownSync(work,62001,62001)
   const code="import os,json,time; from pathlib import Path; assert os.getuid()==os.getgid()==62001; f=Path('data.bin').open('xb'); f.write(b'x'*8388608); f.flush(); os.fsync(f.fileno()); f.close(); print(json.dumps({'uid':os.getuid(),'bytes':8388608,'group':Path('/proc/self/cgroup').read_text().strip()}),flush=True); time.sleep(1)"
   const writer=await startService(PREFIX+'-writer.service',aDomain,32*MIB,8,25,['/usr/bin/setpriv','--reuid=62001','--regid=62001','--clear-groups','/usr/bin/python3','-c',code],{oneshot:true,cwd:work})
@@ -226,17 +278,60 @@ async function main() {
   report.checks.push('credited_A_budget_funds_real_B_48MiB_in_a_distinct_slot_while_original_B_continues')
   assert.equal(crypto.createHash('sha256').update(fs.readFileSync(work+'/data.bin')).digest('hex'),crypto.createHash('sha256').update(Buffer.alloc(8*MIB,120)).digest('hex'))
   await stopService(sibling);await stopSlice(bDomain);await finish(bRecord,helpers)
+  const stableRecord=reserve('B-during-supervisor-restart','b',16*MIB,4),stableSlot=slots.claim(stableRecord)
+  assert.equal((await helper(stableRecord,'activate',helpers)).state,'active')
+  const stableDomain=createSlice(stableSlot.parent.parent.slice(0,-6)+'-'+stableRecord.domain_id.replace(/-/g,'')+'.slice',16*MIB,4,250000000)
+  const stable=await startService(PREFIX+'-restart-sibling.service',stableDomain,8*MIB,2,10,['/usr/bin/setpriv','--reuid=62002','--regid=62002','--clear-groups','/usr/bin/sleep','60'])
+  const stableIdentity=processIdentity(stable)
+  const recoveryBaseline=slots.snapshot().slots.find(slot=>slot.instance_id==='a'&&slot.lease===null).baseline_id
+  privateFile(TARGET+'/state/worker-input.json',{baseline_id:recoveryBaseline,baselines,
+    configuration:slots.snapshot().slots.map(({lease,...value})=>value),policy:supervisorPolicy})
+  const firstWorker=startWorker('run'),pausedFile=TARGET+'/state/worker-paused.json',pauseDeadline=Date.now()+15000
+  while(!fs.existsSync(pausedFile)){assert.ok(Date.now()<pauseDeadline,'control worker never reached durable confirmation');await sleep(50)}
+  const {record:recoveryRecord,slot:recoverySlot}=JSON.parse(read(TARGET+'/state/worker-allocation.json'))
+  const paused=JSON.parse(read(pausedFile));assert.deepEqual(ownProcess(firstWorker.child.pid),{pid:paused.pid,start:paused.start,group:paused.group})
+  assert.equal(paused.domain_id,recoveryRecord.domain_id);assert.deepEqual(processIdentity(stable),stableIdentity)
+  firstWorker.child.kill('SIGKILL');assert.deepEqual(await firstWorker.exit,{code:null,signal:'SIGKILL'})
+  const dispatchFile=TARGET+'/state/slot-dispatch-'+recoverySlot.baseline_id+'.json',interrupted=JSON.parse(read(dispatchFile))
+  assert.equal(interrupted.phase,'confirmed');assert.equal(interrupted.request.operation_id,paused.operation_id)
+  assert.ok(JSON.parse(read(TARGET+'/state/resource-commitments.json')).commitments.some(item=>item.commitment_id===recoveryRecord.commitment_id))
+  const secondWorker=startWorker('reconcile');assert.deepEqual(await secondWorker.exit,{code:0,signal:null})
+  const recovered=JSON.parse(read(TARGET+'/state/worker-outcome.json'))
+  assert.notEqual(recovered.process.pid,paused.pid);assert.equal(recovered.receipt.phase,'retired')
+  assert.equal(recovered.receipt.request.operation_id,interrupted.request.operation_id)
+  assert.equal(recovered.receipt.helper_invocation_id,interrupted.helper_invocation_id)
+  assert.equal(recovered.result.state,'active');assert.deepEqual(processIdentity(stable),stableIdentity)
+  assert.ok(JSON.parse(read(TARGET+'/state/resource-commitments.json')).commitments.some(item=>item.commitment_id===recoveryRecord.commitment_id))
+  ledger=new DurableExecutionResourceLedger(TARGET+'/state',{memory_bytes:140*MIB,pids:35},new Map([['a',{memory_bytes:100*MIB,pids:17}],['b',{memory_bytes:128*MIB,pids:24}]]),32768,baselines)
+  domains=new DurableExecutionDomainRegistry(TARGET+'/state',ledger,32768);slots=new LinuxExecutionSlots(TARGET+'/state',ledger,config,32768)
+  supervisor=new LinuxExecutionResourceSupervisor(TARGET+'/state',slots,supervisorPolicy)
+  await finish(recoveryRecord,helpers);assert.deepEqual(processIdentity(stable),stableIdentity)
+  await stopService(stable);await stopSlice(stableDomain);await finish(stableRecord,helpers)
+  report.interrupted_control={original:paused,exit:{code:null,signal:'SIGKILL'},confirmed:interrupted,recovered,
+    sibling_identity:stableIdentity,task_credit_retained_through_helper_recovery:true,full_service_restart_qualified:false}
+  report.checks.push('actual_control_process_killed_after_durable_confirmation_then_fresh_process_retires_same_operation_without_replay_or_task_credit')
   assert.deepEqual(ledger.used(),{memory_bytes:12*MIB,pids:3});assert.ok(slots.snapshot().slots.every(slot=>slot.lease===null))
   report.checks.push('all_task_credits_exactly_returned_with_three_fixed_bases_still_charged_and_result_preserved')
   report.final_ledger=ledger.snapshot();report.fixed_slot_journal_bytes=fs.statSync(TARGET+'/state/resource-slots.json').size
   report.product_helper_and_ledger_qualified=true
+  report.product_supervisor_qualified=true
 }
 
-main().catch(error=>{report.failure={name:error.name,message:String(error.message).slice(0,500)};process.exitCode=1}).finally(async()=>{
+if(process.argv[2]==='--supervisor-worker=run'||process.argv[2]==='--supervisor-worker=reconcile') {
+  resourceWorker(process.argv[2].split('=')[1]).catch(error=>{
+    try{privateFile(TARGET+'/state/worker-failure.json',{name:error.name,code:error.code??null})}catch{}
+    process.exitCode=1
+  })
+}else main().catch(error=>{report.failure={name:error.name,message:String(error.message).slice(0,500)};process.exitCode=1}).finally(async()=>{
+  for(const child of workers)child.kill('SIGKILL')
   for(const service of [...services].reverse())try{await stopService(service)}catch(error){(report.cleanup_errors??=[]).push({unit:service.unit,name:error.name})}
   if(report.failure)report.remaining_slices=slices.map(({role,invocation})=>({role,invocation,sample:sample(role)}))
   else for(const {role} of [...slices].reverse())try{await stopSlice(role)}catch(error){(report.cleanup_errors??=[]).push({unit:role.parent,name:error.name})}
-  if(ledger)report.retained_ledger=ledger.snapshot()
+  if(ledger)report.retained_ledger=JSON.parse(read(TARGET+'/state/resource-commitments.json'))
+  if(slots)report.operations=slots.snapshot().slots.map(slot=>{
+    const file=TARGET+'/state/slot-dispatch-'+slot.baseline_id+'.json'
+    return fs.existsSync(file)?JSON.parse(read(file)):null
+  })
   fs.writeFileSync(TARGET+'/report.json',JSON.stringify(report,null,2)+'\n',{flag:'wx',mode:0o600})
   console.log(JSON.stringify({checks:report.checks,failure:report.failure,cleanup_errors:report.cleanup_errors,full_backend_qualified:false}))
 })
