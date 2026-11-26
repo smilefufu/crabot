@@ -10,10 +10,10 @@
 - 已确认[产品设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-24-harness-sandbox-product-design.md)、资源感知并行及独立受限控制服务。Linux用单可信OpenSandbox＋专用engine＋cgroup v2，Mac用受管Linux VM；Windows原生组合未通过。system mode无保护不开展业务，user mode默认开启、仅本人可明确关闭。
 - 用户已确认root管理员批量受管启动、单机私有管理网络和固定基础预算归还，员工无需登录；占用/记录须有界且逐笔对账，完整链路通过前不提PR。注册上限99未扩大，200仅是调度模型；未授权部署。
 - 独立分支已有总账、公平准入、持久域协调、受限Unix socket、字节桥及上游补丁。基础预算B单列、任务C先承诺；固定slot先持久认领，原租约/内核代际围栏、有限helper/Supervisor及有界回执控制扩额和封存。1000次账本归还/100次slot复用不等于全部历史记录有界。
-- 实际Linux工厂已接slot/Supervisor：准备占位与派发分开；先处置临时区和退休原任务锚点，缩回B并持久seal后再归还C，dying controllers未退出不复用，重复停止共用一次收尾。重载stopped但C仍持久占用时，重新读回/持久seal再归还，不重新DELETE或重做业务。19文件353项、Core/变更测试类型检查、26个协议接口AST对照通过。
+- 实际Linux工厂已接slot/Supervisor：准备占位与派发分开；先处置临时区和退休原任务锚点，缩回B并持久seal后再归还C，dying controllers未退出不复用，重复停止共用一次收尾。重载stopped但C仍持久占用时，重新读回/持久seal再归还，不重新DELETE或重做业务。20文件387项、Core/变更测试类型检查、26个协议接口AST对照通过。
 - [实测§10–15](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)：工厂准备退出/锁页归还、持久中断新封存、管理网络原语通过；真实双UID沙盒的管理端口/跨容器拒绝、文件双向协作和double-fork归属通过。a–h初始失败保留，退休延迟超过90秒的场景未判通过；其间C已返还、原租约/B保留、兄弟同域继续。
 - 新进程持真实OS锁接续原终态元数据6项通过：第二进程抢锁失败、重新加载unknown租约、新读回后清租约、零平台请求/重复返还，账本/域哈希和人类成果保留，剩两份B。原输入/失败均留存；各轮原单元、定义及测试卷已精确收尾，Host forwarding不变。
-- 出生核验已接必需门禁：缺失、失效、Promise或parent变化拒绝，等待后重验；原生双UID IPC/测试生产者登记19项通过，同argv无登记进程无业务副作用。真实Root受管启动提供者尚待接线，测试生产者不冒充生产Core资格。
+- 出生核验必需门禁及正式内核/manager读回已实现：缺失/失效/Promise/parent/归属竞态/可写控制文件拒绝。真实双UID IPC19项、真实systemd父子替身4项通过，限额实际变化拒绝；凭据绑定原事实，逐次仍读真实内核，十次采样4ms/一次manager查询。两个新接口AST匹配；完整Root受管Core提供者尚待接线，不把替身当生产资格。
 - 完整服务故障/OS锁重启、Core/MM批量受管启动、管理网络产品接线、正常运行与复用时延、全部业务执行入口、整体容量/弹性与历史有界、修复UX及跨平台离线发行继续按[计划](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/plans/2026-11-24-harness-sandbox-integration-plan.md)推进。P3/P4及全链未完成，未提PR、生产安装、部署或发包；未动业务Docker或真实用户数据。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）
