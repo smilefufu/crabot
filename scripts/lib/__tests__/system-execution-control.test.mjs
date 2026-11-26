@@ -112,3 +112,79 @@ test('business readiness does not replay or retry a failed root query and does n
   }), error => error.code === 'CRABOT_EXECUTION_UNAVAILABLE' && !error.message.includes('backend-secret'))
   assert.equal(calls, 1);assert.equal(closed, 1)
 })
+
+for (const [code, message] of [
+  ['CAPACITY_WAIT', /可承诺额度不足/],
+  ['NOT_READY', /必要保护尚未就绪/],
+  ['INVALID_REQUEST', /发行.*版本/],
+  ['SERVICE_UNAVAILABLE', /原因尚未确定/],
+]) {
+  test(`management ${code} reports a matching repair direction without replay or raw backend output`, async () => {
+    let calls = 0, closed = 0
+    await assert.rejects(requestSystemExecution(entry, { method: 'start_core' }, { open: async () => ({
+      call: async () => { calls++;throw Object.assign(new Error('api-key=private-backend'), { code }) },
+      close: () => closed++,
+    }) }), error => {
+      assert.equal(error.code, 'CRABOT_EXECUTION_UNAVAILABLE')
+      assert.equal(error.reason_code, code)
+      assert.match(error.message, message)
+      assert.match(error.message, /管理员/)
+      assert.match(error.message, /核验|检查/)
+      assert.doesNotMatch(error.message, /private-backend|sudo chmod|chmod -R|systemctl restart/)
+      if (code === 'CAPACITY_WAIT') assert.doesNotMatch(error.message, /服务尚未就绪|服务损坏/)
+      if (code === 'SERVICE_UNAVAILABLE') {
+        assert.match(error.message, /systemctl status crabot-execution\.service --no-pager/)
+        assert.match(error.message, /journalctl -u crabot-execution\.service -n 80 --no-pager/)
+        assert.match(error.message, /不证明.*停止/)
+      }
+      return true
+    })
+    assert.equal(calls, 1);assert.equal(closed, 1)
+  })
+}
+
+test('unknown error codes and terminal control characters cannot enter management diagnostics', async () => {
+  const code = 'secret-token\u001b[2J\nrestart-everything'
+  await assert.rejects(requestSystemExecution(entry, { method: 'start_core' }, { open: async () => ({
+    call: async () => { throw Object.assign(new Error('secret response'), { code }) },close: () => {},
+  }) }), error => {
+    assert.equal(error.reason_code, 'SERVICE_UNAVAILABLE')
+    assert.doesNotMatch(error.message, /secret|restart-everything|\u001b/)
+    return true
+  })
+  const unusual = { ...entry, data_dir: '/srv/a\n\u001b[2J' }
+  await assert.rejects(requestSystemExecution(unusual, { method: 'start_core' }, { open: async () => ({
+    call: async () => { throw Object.assign(new Error('secret response'), { code: 'OUTCOME_UNKNOWN' }) },close: () => {},
+  }) }), error => {
+    assert.equal(error.code, 'CRABOT_SYSTEM_SERVICE_UNSETTLED')
+    assert.ok(error.message.includes(JSON.stringify(unusual.data_dir + '/system-control/system-startup.log')))
+    assert.doesNotMatch(error.message, /\u001b|secret response/)
+    assert.match(error.message, /不.*重放|不要重复/)
+    return true
+  })
+})
+
+test('diagnostic paths escape DEL and C1 terminal controls as well as JSON control characters', async () => {
+  const unusual = { ...entry, data_dir: '/srv/a\u007f\u009b31m' }
+  await assert.rejects(requestSystemExecution(unusual, { method: 'start_core' }, { open: async () => ({
+    call: async () => { throw Object.assign(new Error('secret response'), { code: 'OUTCOME_UNKNOWN' }) },close: () => {},
+  }) }), error => {
+    assert.ok(error.message.includes('"/srv/a\\u007f\\u009b31m/system-control/system-startup.log"'))
+    assert.doesNotMatch(error.message, /[\u007f-\u009f]/)
+    return true
+  })
+})
+
+for (const code of ['UNAUTHORIZED', 'STALE_INSTANCE']) {
+  test(`${code} retains identity rejection and provides targeted verification rather than privilege escalation`, async () => {
+    await assert.rejects(requestSystemExecution(entry, { method: 'stop_core', startup_id }, { open: async () => ({
+      call: async () => { throw Object.assign(new Error('private identity'), { code }) },close: () => {},
+    }) }), error => {
+      assert.equal(error.code, 'CRABOT_SYSTEM_INSTANCE_CHANGED')
+      assert.match(error.message, /管理员.*注册.*运行代/)
+      assert.match(error.message, /未操作替换实例/)
+      assert.doesNotMatch(error.message, /private identity|chmod|sudo/)
+      return true
+    })
+  })
+}

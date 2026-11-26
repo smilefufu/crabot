@@ -16,7 +16,16 @@ const limits = { inFlight: 1, frameBytes: 8192, pendingBytes: 16392, requestMs: 
 const instance = entry => createHash('sha256').update(entry.uid + '\0' + entry.data_dir).digest('hex')
 const same = (a, b) => b && ['pid','parent','owner','started','executable'].every(key => a[key] === b[key])
 const connect = options => connectExecutionStartup(directory, native.inspectPeerCredentials, { ...limits, ...options })
-const unavailable = () => systemError('执行保护控制服务尚未就绪，请管理员检查 crabot-execution.service 及管理后台诊断；修复后重试原管理命令。', 'CRABOT_EXECUTION_UNAVAILABLE')
+const repairMessages = {
+  CAPACITY_WAIT: '本次可承诺额度不足。请管理员检查本人实例与平台的已承诺额度、未收口工作及预算；等待资源释放或完成预算核验后，再重试原管理命令。此错误不证明旧工作已停止，也不授权关闭保护。',
+  NOT_READY: '本实例必要保护尚未就绪，具体失败项尚未确定。请管理员先查看原实例状态与执行保护诊断，按实际失败项核对身份、挂载和资源限额；修复并重新核验后再重试原管理命令，不重放业务。',
+  INVALID_REQUEST: '控制请求被拒绝。请管理员核对当前所选发行与控制服务的版本，使用匹配发行修复组件并保留原配置、记录与成果；修复后重试原管理命令，重新核验通过才可继续。',
+  SERVICE_UNAVAILABLE: '未取得执行保护控制服务的可信回执，原因尚未确定，连接失败不证明工作已停止。请管理员先只读检查：\n  systemctl status crabot-execution.service --no-pager\n  journalctl -u crabot-execution.service -n 80 --no-pager\n按实际失败项修复，先确认影响范围；原管理命令重新核验成功才可继续，不自动重放业务。',
+}
+const unavailable = reason => {
+  const code = typeof reason === 'string' && Object.hasOwn(repairMessages, reason) ? reason : 'SERVICE_UNAVAILABLE'
+  return Object.assign(systemError(repairMessages[code], 'CRABOT_EXECUTION_UNAVAILABLE'), { reason_code: code })
+}
 
 /** Called before MM creates any employee state. A configuration flag or an own PID file is not a birth proof. */
 export async function verifyManagedSystemCoreStartup(root, { required, entry, open, waitMs = 15000 } = {}) {
@@ -69,13 +78,14 @@ export async function requestSystemExecution(entry, request, { open = connect } 
     if (result.instance_id !== instance(entry)) throw systemError('执行保护实例绑定已变化，未操作替换实例。', 'CRABOT_SYSTEM_INSTANCE_CHANGED')
     return result
   } catch (error) {
-    if (error.code?.startsWith('CRABOT_')) throw error
-    if (error.code === 'OUTCOME_UNKNOWN') {
-      const diagnostic = request.method === 'start_core' ? '若已进入实例启动准备，详情在 ' + path.join(entry.data_dir, 'system-control/system-startup.log') + '。' : ''
-      throw systemError('原执行保护操作尚未确认收口；请先运行 crabot status，不要重复启动或升级。' + diagnostic, 'CRABOT_SYSTEM_SERVICE_UNSETTLED')
+    if (typeof error?.code === 'string' && error.code.startsWith('CRABOT_')) throw error
+    if (error?.code === 'OUTCOME_UNKNOWN') {
+      const log = JSON.stringify(path.join(entry.data_dir, 'system-control/system-startup.log')).replace(/[\u007f-\u009f]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'))
+      const diagnostic = request.method === 'start_core' ? '若已进入实例启动准备，本人诊断文件为 ' + log + '。' : ''
+      throw systemError('原执行保护操作结果尚未确认，不证明工作已停止或未执行；请先运行 crabot status，不要重复启动或升级。' + diagnostic + '请管理员核验原运行代及未收口工作；状态查询本身不构成退出证明，不自动重放业务。', 'CRABOT_SYSTEM_SERVICE_UNSETTLED')
     }
-    if (error.code === 'STALE_INSTANCE' || error.code === 'UNAUTHORIZED') throw systemError('执行保护身份或运行代已失效，未操作替换实例。', 'CRABOT_SYSTEM_INSTANCE_CHANGED')
-    const failure = unavailable();failure.reason_code = error.code ?? 'SERVICE_UNAVAILABLE';throw failure
+    if (error?.code === 'STALE_INSTANCE' || error?.code === 'UNAUTHORIZED') throw systemError('执行保护身份或运行代已失效，未操作替换实例。请管理员核对本人注册绑定和原运行代，确认后重新查询状态；不要通过放宽目录权限或切换他人身份重试。', 'CRABOT_SYSTEM_INSTANCE_CHANGED')
+    throw unavailable(error?.code)
   } finally { client?.close() }
 }
 
