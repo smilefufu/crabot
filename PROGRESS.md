@@ -5,16 +5,16 @@
 - 补上既有设计漏接线：worker task 进入 `closed` 时调用 `removeTerminalShellsByTask`，清该 task 名下终态 shell；7d GC 仍作兜底。
 - 定向验证：`workerBecameClosed` + `cleanupTerminalBackgroundForTask` 相关测试通过。未部署到本机 release 实例（实例此前已手工压库恢复）。
 
-### Harness 安全执行与资源治理：真实Core管理门禁分项通过，全链未通过（2026-11-26）
+### Harness 安全执行与资源治理：真实Core门禁及私有启动诊断分项通过，全链未通过（2026-11-26）
 
 - 已确认[产品设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-24-harness-sandbox-product-design.md)：Linux单OpenSandbox＋专用engine/cgroup v2及单机私有管理网络，Mac受管Linux VM，Windows原生组合未通过。system强制保护；user默认开、仅本人可明确关闭。支持root批量受管启动，完整链通过前不提PR，未授权部署；注册仍最多99，200仅纯调度模型。
 - 独立分支已实现持久总账/公平准入、域协调、受限IPC/字节桥、固定slot与有界helper/Supervisor。B固定计账、C先承诺，实际缩额/持久seal后归还；旧代、未知、dying controllers与迟到创建不放宽。全部历史/磁盘占用有界和完整容量仍待验收，不以1000次纯账本归还替代。
 - Root固定Core启动与原生出生、控制位回收、CLI/批量UID助手已接线；两线路由同一真实OS锁和实际组件装配工厂持有，双路真实排空后才还锁。缺记录不建空账，请求失效不迟到派发。Root服务常驻入口、正式安装/profile和FD3/维护实机仍未完整资格。
 - MM已接新鲜本人运行代保护核验：拒绝业务启动/重启及异步准备后的迟到派发，仅固定Admin保留修复运行且禁止entry/env替换；保护故障不消耗普通崩溃重试额度，显式重试重新核验。保留workspace/cutover、停止与身份语义；Agent入站及全部工具域门禁仍未接完。
-- 已有Core基础26文件495项；本轮固定Node22下MM/生命周期/cutover/workspace5文件123通过、1跳过，脚本6文件54通过，Core构建/新测试严格类型与脚本语法通过。主机Node26动态库/Node22回执不匹配的准备失败保留，真实重建native后通过，未改运行时自动编译策略。
-- [分项实测§10–22](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)：真实双UID后端、管理网络原语、文件协作/doublefork及同一所有者7项已补证；首次失败和超过90秒的退休延迟仍保留。新Root进程载入原活MM只正常停止2项通过，不重放Core/业务。
+- 已有Core基础26文件495项；固定Node22下MM123通过/1跳过；本轮私有诊断/启动/维护六文件62项通过，Admin完整构建及脚本语法通过。主机Node26动态库/Node22回执不匹配的准备失败保留，真实重建native后通过，未改运行时自动编译策略。
+- [分项实测§10–23](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)：真实双UID后端、管理网络原语、文件协作/doublefork及同一所有者7项已补证；首次失败和超过90秒的退休延迟仍保留。新Root进程载入原活MM只正常停止2项通过，不重放Core/业务。
 - 新c输入用真实Core/MM/Admin与SystemRegistry通过4项：完成原cutover后仍因后端not_ready拒绝Agent启动/重启；停A后B原MM/Admin继续运行且MM只读RPC可用；最终两树正常退出、两份B准确计账。a漏数据准备/b缺固定Node PATH两轮失败保留，b原starting未知未清空；测试单元/合成注册精确收尾，私有数据/日志保留。研究controller不等于固定安装版；Linux ARM64 VM不能代替现有Linux x64离线载荷验收。
-- 继续完成Root/管理网络产品编排、Core启动失败诊断与原意图修复、FD3/批量、全部业务入口/MCP资源并行、完整弹性/IO存储/历史有界、修复UX和跨平台离线发行。P3/P4及全链未通过，未提PR/生产安装/部署/发包，未动业务Docker或真实用户数据。
+- 实际产品controller负例4项通过：受管证明前不碰数据；之后真实安装错误落本人64KiB有界600日志，另一UID不可读，维护日志/原starting/两份B不变；VM精确收尾后Stopped。继续Root/管理网络产品编排、原启动意图修复、FD3/批量、全部业务入口/MCP资源并行、完整弹性/IO存储/历史有界、修复UX和跨平台离线发行。P3/P4及全链未通过，未提PR/生产安装/部署/发包，未动业务Docker或真实用户数据。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）
 

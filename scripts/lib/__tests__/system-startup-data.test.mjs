@@ -52,14 +52,17 @@ test('system first-start module migration uses only its common recovery scope', 
   await fs.mkdir(path.join(target, 'crabot-admin/upgrade'), { recursive: true })
   await fs.writeFile(path.join(target, 'crabot-admin/schema_version'), 'v2')
   await fs.writeFile(path.join(target, 'crabot-admin/upgrade/scope.mjs'), "export const migrationScope = () => ({reads:[],writes:['admin/preferences']})")
-  await fs.writeFile(path.join(target, 'crabot-admin/upgrade/from_v1_to_v2.mjs'), "import{writeFileSync}from'node:fs';const dir=process.argv.find(a=>a.startsWith('--data-dir=')).slice(11);writeFileSync(dir+'/preferences','after')")
+  await fs.writeFile(path.join(target, 'crabot-admin/upgrade/from_v1_to_v2.mjs'), "import{writeFileSync}from'node:fs';const dir=process.argv.find(a=>a.startsWith('--data-dir=')).slice(11);writeFileSync(dir+'/preferences','after');console.error('startup-migration-private-marker')")
   await writeCoreRelease(target, { schema_version: 1, version: '1.2.3', platform: process.platform, arch: process.arch, commit: 'a'.repeat(40), source_dirty: false })
   await fs.mkdir(path.join(dataDir, 'admin')); await fs.writeFile(path.join(dataDir, 'admin/SCHEMA_VERSION'), 'v1')
   await fs.writeFile(path.join(dataDir, 'admin/preferences'), 'before')
   await fs.mkdir(path.join(dataDir, 'agent/traces'), { recursive: true }); await fs.writeFile(path.join(dataDir, 'agent/traces/keep'), 'unrelated')
   const lock = await acquireCliLock(dataDir, 'system-scoped-fixture')
-  try { await prepareSystemStartupData({ root: target, dataDir, env: { ...process.env, DATA_DIR: dataDir, PATH: '' } }) }
+  const observed = []
+  try { await prepareSystemStartupData({ root: target, dataDir, env: { ...process.env, DATA_DIR: dataDir, PATH: '' },
+    onOutput: (stream, text) => observed.push([stream, text]) }) }
   finally { releaseCliLock(lock) }
+  assert.ok(observed.some(([stream, text]) => stream === 'stderr' && text.includes('startup-migration-private-marker')))
   assert.equal(await fs.readFile(path.join(dataDir, 'admin/preferences'), 'utf8'), 'after')
   assert.equal(await fs.readFile(path.join(dataDir, 'admin/SCHEMA_VERSION'), 'utf8'), 'v2\n')
   assert.equal(await fs.readFile(path.join(dataDir, 'agent/traces/keep'), 'utf8'), 'unrelated')

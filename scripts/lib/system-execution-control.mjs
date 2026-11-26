@@ -70,7 +70,10 @@ export async function requestSystemExecution(entry, request, { open = connect } 
     return result
   } catch (error) {
     if (error.code?.startsWith('CRABOT_')) throw error
-    if (error.code === 'OUTCOME_UNKNOWN') throw systemError('原执行保护操作尚未确认收口；请先查看本人状态，不要重复启动或升级。', 'CRABOT_SYSTEM_SERVICE_UNSETTLED')
+    if (error.code === 'OUTCOME_UNKNOWN') {
+      const diagnostic = request.method === 'start_core' ? '若已进入实例启动准备，详情在 ' + path.join(entry.data_dir, 'system-control/system-startup.log') + '。' : ''
+      throw systemError('原执行保护操作尚未确认收口；请先运行 crabot status，不要重复启动或升级。' + diagnostic, 'CRABOT_SYSTEM_SERVICE_UNSETTLED')
+    }
     if (error.code === 'STALE_INSTANCE' || error.code === 'UNAUTHORIZED') throw systemError('执行保护身份或运行代已失效，未操作替换实例。', 'CRABOT_SYSTEM_INSTANCE_CHANGED')
     const failure = unavailable();failure.reason_code = error.code ?? 'SERVICE_UNAVAILABLE';throw failure
   } finally { client?.close() }

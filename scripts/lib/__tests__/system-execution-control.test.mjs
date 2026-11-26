@@ -39,6 +39,7 @@ test('foreign bindings and unknown mutation outcomes are not success or automati
       throw Object.assign(new Error('secret backend text'), { code: mode === 'unknown' ? 'OUTCOME_UNKNOWN' : 'SERVICE_UNAVAILABLE' })
     }, close: () => closed++ }) }), error => {
       assert.doesNotMatch(error.message, /secret backend text/)
+      if (mode === 'unknown') assert.ok(error.message.includes(entry.data_dir + '/system-control/system-startup.log'))
       return error.code === (mode === 'foreign' ? 'CRABOT_SYSTEM_INSTANCE_CHANGED' : mode === 'unknown' ? 'CRABOT_SYSTEM_SERVICE_UNSETTLED' : 'CRABOT_EXECUTION_UNAVAILABLE')
     })
     assert.equal(called, 1);assert.equal(closed, 1)
