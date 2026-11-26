@@ -88,6 +88,13 @@ function fixture() {
 }
 
 describe('fixed root managed Core launch slot', () => {
+  it('does not create a Core intent after its request closes during parent preparation', async () => {
+    const f = fixture(), launcher = f.make();let current = true
+    f.deps.prepareParent.mockImplementation(async () => { current = false;return true })
+    await expect(launcher.start(() => { if (!current) throw new Error('STALE_INSTANCE') })).rejects.toThrow('STALE_INSTANCE')
+    expect(f.saved().phase).toBe('idle');expect(f.writes).toHaveLength(0)
+    expect(f.calls.filter(call => call.args.includes('StartTransientUnit'))).toHaveLength(0)
+  })
   it('can prove its in-flight original controller before Core exists, without publishing business birth', async () => {
     const f = fixture();f.configuration.wait_ms = 1000
     const inspect = f.deps.native.inspectProcess.getMockImplementation()!

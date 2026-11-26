@@ -81,7 +81,7 @@ export class ExecutionStartupControl {
       if (request.method === 'start_core') {
         if (!account.enabled || before.phase !== 'idle' || !before.work_settled) return fail('NOT_READY')
         dispatched = true
-        await launcher.start();current()
+        await launcher.start(current);current()
         const after = this.state(account, launcher)
         if (after.phase !== 'running' || !after.startup_id) return fail('OUTCOME_UNKNOWN')
         return after

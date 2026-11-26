@@ -10,12 +10,13 @@
 - 已确认[产品设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-24-harness-sandbox-product-design.md)、资源感知并行及独立受限控制服务。Linux用单可信OpenSandbox＋专用engine＋cgroup v2，Mac用受管Linux VM；Windows原生组合未通过。system mode无保护不开展业务，user mode默认开启、仅本人可明确关闭。
 - 用户已确认root管理员批量受管启动、单机私有管理网络和固定基础预算归还，员工无需登录；占用/记录须有界且逐笔对账，完整链路通过前不提PR。注册上限99未扩大，200仅是调度模型；未授权部署。
 - 独立分支已有总账、公平准入、持久域协调、受限Unix socket、字节桥及上游补丁。基础预算B单列、任务C先承诺；固定slot先持久认领，原租约/内核代际围栏、有限helper/Supervisor及有界回执控制扩额和封存。1000次账本归还/100次slot复用不等于全部历史记录有界。
-- 实际Linux工厂已接slot/Supervisor：准备占位与派发分开；先处置临时区和退休原任务锚点，缩回B并持久seal后再归还C，dying controllers未退出不复用，重复停止共用一次收尾。重载stopped但C仍持久占用时，重新读回/持久seal再归还，不重新DELETE或重做业务。24文件483项、Core/变更测试类型检查通过；本轮15个受管启动/回收定义AST另行匹配，原26接口结果沿既有检查点。
+- 实际Linux工厂已接slot/Supervisor：准备占位与派发分开；先处置临时区和退休原任务锚点，缩回B并持久seal后再归还C，dying controllers未退出不复用，重复停止共用一次收尾。重载stopped但C仍持久占用时，重新读回/持久seal再归还，不重新DELETE或重做业务。26文件495项、Core/变更测试类型检查通过；本轮15个受管启动/回收定义AST另行匹配，原26接口结果沿既有检查点。
 - [实测§10–15](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)：工厂准备退出/锁页归还、持久中断新封存、管理网络原语通过；真实双UID沙盒的管理端口/跨容器拒绝、文件双向协作和double-fork归属通过。a–h初始失败保留，退休延迟超过90秒的场景未判通过；其间C已返还、原租约/B保留、兄弟同域继续。
 - 新进程持真实OS锁接续原终态元数据6项通过：第二进程抢锁失败、重新加载unknown租约、新读回后清租约、零平台请求/重复返还，账本/域哈希和人类成果保留，剩两份B。原输入/失败均留存；各轮原单元、定义及测试卷已精确收尾，Host forwarding不变。
 - 出生核验必需门禁及正式内核/manager读回已实现：缺失/失效/Promise/parent/归属竞态/可写控制文件拒绝。真实双UID IPC19项、真实systemd父子替身4项通过，限额实际变化拒绝；凭据绑定原事实，逐次仍读真实内核，十次采样4ms/一次manager查询。两个新接口AST匹配；完整Root受管Core提供者尚待接线，不把替身当生产资格。
 - 固定control位启动器与产品受限回收已接通：Node前落实预算/身份/干净环境，空位回收保留B和成果，与工作helper共用有限并发；helper退休后仅有界观察内核，不因时间到而放行。h原收尾超时仍记失败；修正后j真实双UID替身9项通过，正常停机6493ms、A复用/B原进程继续、三次启动最终两份idle记录/两份B准确计账。另新进程持原OS锁接续原空位回收4项通过，零Core/业务重放。原夹具/单元已精确收尾，正式Core/CLI/管理员批量仍待接线。
 - 正式CLI/批量UID助手已接受限启停客户端，保留维护/数据锁、原代际与健康检查，不再自行先发信号；Root停止还须收口本人域，迟到创建/未知C保守保留。固定controller和直接Core在员工数据准备前分别核Root事实，system不再加载安装.env；启停服务预留有限核验名额防互锁。Core483项、脚本46项通过；Root常驻编排/共同OS锁、FD3实机和完整Core仍未资格，不能据此启用生产保护。
+- 两路Root服务现共用一个实际OS锁和产品组件装配工厂，资格失败先于读账，缺记录不建空账，双路/共享组件实际排空后才还锁；准备期间请求失效不再迟到派发Core。VM实测7项通过：第二Root进程抢锁拒绝、真实UID隔离、原B跨服务代际只读重连、最终两份idle/B计账。原打包夹具失败单独保留；controller/Core仍为替身、后端not_ready，不算完整安装版通过。
 - 完整服务故障/OS锁重启、Core/MM批量受管启动、管理网络产品接线、正常运行与复用时延、全部业务执行入口、整体容量/弹性与历史有界、修复UX及跨平台离线发行继续按[计划](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/plans/2026-11-24-harness-sandbox-integration-plan.md)推进。P3/P4及全链未完成，未提PR、生产安装、部署或发包；未动业务Docker或真实用户数据。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）

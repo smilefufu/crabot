@@ -160,11 +160,12 @@ export class LinuxExecutionManagedCoreLauncher {
     } catch { return undefined }
   }
 
-  async start(): Promise<LinuxExecutionManagedCoreBirth> {
+  async start(assertCurrent: () => void = () => {}): Promise<LinuxExecutionManagedCoreBirth> {
     if (this.busy || this.blocked || this.record.phase !== 'idle') return unavailable()
     this.busy = true
     try {
       const c = this.configuration
+      assertCurrent()
       this.dependencies.assertOwner()
       if (await this.dependencies.qualifyInstallation() !== true) return unavailable()
       this.dependencies.assertOwner();await this.checkCapacity(false)
@@ -172,7 +173,6 @@ export class LinuxExecutionManagedCoreLauncher {
       this.dependencies.assertOwner();await this.checkCapacity()
       for (const file of [c.node, c.controller_entry, c.core_entry, '/usr/bin/env']) protectedPath(file, false)
       const startup_id = randomUUID(), launch = { ...structuredClone(c.launch), startup_id, unit: 'crabot-core-' + startup_id.replace(/-/g, '') + '.service' }
-      this.save({ ...this.record, phase: 'starting', launch })
       // Do not inherit the caller or manager's environment into Node. Limits and
       // UID apply to env as well, before it execs the fixed controller.
       const a = c.account, clean = ['HOME=' + a.home, 'USER=' + a.user, 'LOGNAME=' + a.user, 'PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin',
@@ -189,6 +189,8 @@ export class LinuxExecutionManagedCoreLauncher {
         ['UnsetEnvironment', 'as', '5', 'NODE_OPTIONS', 'NODE_PATH', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'LD_AUDIT'],
         ['ExecStartEx', 'a(sasas)', '1', argv[0], String(argv.length), ...argv, '1', 'no-env-expand']]
       await this.checkCapacity();this.dependencies.assertOwner()
+      assertCurrent()
+      this.save({ ...this.record, phase: 'starting', launch })
       await command('/usr/bin/busctl', ['--system', '--', 'call', 'org.freedesktop.systemd1', '/org/freedesktop/systemd1', 'org.freedesktop.systemd1.Manager',
         'StartTransientUnit', 'ssa(sv)a(sa(sv))', launch.unit, 'fail', String(p.length), ...p.flat(), '0'])
       const deadline = Date.now() + c.wait_ms
