@@ -60,3 +60,30 @@ export interface LinuxExecutionResourceSlotSnapshot {
   version: 1
   slots: LinuxExecutionResourceSlot[]
 }
+
+export interface LinuxExecutionResourceHelper {
+  unit: string
+  cgroup_path: string
+  memory_bytes: number
+  nano_cpus: number
+  pids: number
+  timeout_ms: number
+}
+export interface LinuxExecutionResourceOperationRequest {
+  version: 1
+  operation_id: string
+  kind: 'activate' | 'reclaim'
+  slot: LinuxExecutionResourceSlot
+  helper: LinuxExecutionResourceHelper
+  slots_max_bytes: number
+}
+export interface LinuxExecutionResourceOperationResult {
+  version: 1
+  operation_id: string
+  baseline_id: string
+  lease_id: string
+  helper_invocation_id: string | null
+  state: 'pending' | 'active' | 'reclaiming' | 'sealed' | 'unknown'
+  memory_current_bytes: number | null
+  resource_floor: ExecutionResourceFloorEvidence | null
+}

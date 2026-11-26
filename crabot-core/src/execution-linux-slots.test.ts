@@ -85,6 +85,22 @@ describe.skipIf(process.platform === 'win32')('durable fixed execution resource 
     expect(f.openLedger().used()).toEqual({ memory_bytes: 150, pids: 3 })
   })
 
+  it('retains the original lease and base during post-credit reclamation without returning the task credit twice', () => {
+    const f = fixture(), record = f.create(), slot = f.slots.claim(record)!, proof = f.proof(slot)
+    f.slots.reclaim(record, slot.lease!.lease_id);f.slots.seal(record, proof)
+    const terminal = f.stopped(record, proof)
+    const originalBalance = f.ledger.used()
+    for (let i = 0; i < 3; i++) {
+      const pending = f.slots.reclaim(terminal, slot.lease!.lease_id)
+      expect(pending.lease).toMatchObject({ lease_id: slot.lease!.lease_id, state: 'reclaiming', resource_floor: proof })
+      expect(() => f.slots.complete(terminal, slot.lease!.lease_id)).toThrow()
+      f.slots.seal(terminal, proof)
+      expect(f.ledger.used()).toEqual(originalBalance)
+    }
+    expect(f.slots.complete(terminal, slot.lease!.lease_id)).toBe(true)
+    expect(f.openLedger().used()).toEqual({ memory_bytes: 150, pids: 3 })
+  })
+
   it.each(['lease', 'baseline', 'boot', 'inode', 'invocation', 'limit', 'residual'] as const)(
     'does not seal or return capacity on a mismatched %s proof', field => {
       const f = fixture(), record = f.create(), slot = f.slots.claim(record)!, proof = f.proof(slot)
