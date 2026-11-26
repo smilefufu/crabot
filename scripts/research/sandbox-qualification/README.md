@@ -112,3 +112,5 @@ bash -n native_route.sh prepare_osb.sh guest_bootstrap.sh guest_osb_bootstrap.sh
 `platform-runtime-setup.py`、`platform-network-bootstrap.py`、`platform-backend-runtime.cjs`在同一授权独立VM内装配固定专用engine、OpenSandbox、无权slirp、固定slots及两真实UID。`platform-terminal-recovery.cjs`只对原已stopped/C已归还的h记录验证新进程、原生flock与元数据退休；禁止平台请求和业务重放。实际分项通过、初始失败及收尾见文档仓[检查点§15](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)。
 
 这些夹具绑定固定日期、路径、资产和逐文件哈希的Core输入，不是产品安装器或通用复跑CLI。旧夹具与新契约不兼容时必须重新核对并冻结输入，不能直接用新dist覆盖旧实测材料。退休观察超时仍是失败；只有实际内核证明及原租约匹配后才清元数据，不能按经过时间推定已回收。完整Core、批量受管启动、稳定复用时延及全链尚未通过。
+
+`managed-core-birth.cjs`核实际systemd/native出生；`managed-core-launch.cjs`进一步使用实际固定启动器、私有账本和两专用Linux账号，但controller/Core仍是替身。按[检查点§18](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)区分f的共享父池分项与g的独占父位/正常停机观察：g二启被dying阻断，定向回收仅研究补证，不能把它当完整产品回收或Core接线通过。夹具ROOT路径/输入随冻结代际变化，不直接对旧代运行当前脚本。

@@ -1,0 +1,232 @@
+import fs from 'node:fs'
+import { createHash } from 'node:crypto'
+import { execFile } from 'node:child_process'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { LinuxExecutionManagedCoreLauncher } from './execution-managed-core-launcher.js'
+import type { LinuxExecutionManagedCoreRecord } from './execution-managed-core-types.js'
+
+vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
+// Native birth validation has separate physical-filesystem/race tests. Here it
+// supplies one already-verified child while we test dispatch and persistence.
+vi.mock('./execution-managed-core-authority.js', () => ({ LinuxExecutionManagedCoreAuthority: class {
+  verify(peer: { pid: number }) { return peer.pid === 124 }
+} }))
+afterEach(() => { vi.restoreAllMocks() })
+
+function fixture() {
+  vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');vi.spyOn(process, 'getuid').mockReturnValue(0)
+  const account = { uid: 62001, gid: 62001, user: 'agent-a', home: '/home/agent-a', data_dir: '/home/agent-a/.crabot/data-100', port_offset: 100, enabled: true, autostart: false }
+  const instance = createHash('sha256').update('62001\0' + account.data_dir).digest('hex'), baseline = 'a0000000-0000-4000-8000-000000000001'
+  const configuration = { baseline_id: baseline, instance_id: instance, account, node: '/opt/crabot/node', controller_entry: '/opt/crabot/controller.mjs', core_entry: '/opt/crabot/main.js',
+    wait_ms: 1, launch: { parent: { parent: 'crabot-a.slice', cgroup_path: '/crabot.slice/crabot-a.slice', memory_bytes: 134217728, nano_cpus: 500000000, pids: 32 },
+      parent_identity: { boot_id: 'b0000000-0000-4000-8000-000000000001', cgroup_inode: '101', invocation_id: 'b'.repeat(32) },
+      limits: { memory_bytes: 134217728, nano_cpus: 500000000, pids: 32 } } }
+  let saved: LinuxExecutionManagedCoreRecord = { version: 1, baseline_id: baseline, instance_id: instance, uid: account.uid, phase: 'idle', launch: null, birth: null }
+  const writes: LinuxExecutionManagedCoreRecord[] = [], calls: { file: string; args: string[]; options: any }[] = []
+  let writeFailure = '', commandFailure = '', stopped = false, stopStuck = false, failOwner = false, parentInode = 101n, delegated = false, delayedJob = false, job = ''
+  const native = { inspectProcess: vi.fn((pid: number) => stopped ? null : pid === 123
+    ? { pid: 123, parent: 1, owner: '62001', started: 'controller', executable: configuration.node }
+    : { pid: 124, parent: 123, owner: '62001', started: 'core', executable: configuration.node }),
+    inspectProcessArguments: vi.fn((pid: number) => [configuration.node, pid === 123 ? configuration.controller_entry : configuration.core_entry]) }
+  const journal = { get initial() { return structuredClone(saved) }, write: vi.fn((value: LinuxExecutionManagedCoreRecord) => {
+    if (value.phase === writeFailure) throw new Error('private write failed')
+    saved = structuredClone(value);writes.push(structuredClone(value))
+  }) }
+  const deps = { native, ledger: { getBaseline: vi.fn(() => ({ baseline_id: baseline, instance_id: instance, resources: { memory_bytes: 134217728, pids: 32 } })) },
+    assertOwner: vi.fn(() => { if (failOwner) throw new Error('original owner revoked') }), qualifyInstallation: vi.fn(async () => true), verifyAccount: vi.fn(() => true) }
+  const parentFacts = { Id: configuration.launch.parent.parent, LoadState: 'loaded', Transient: 'yes', FragmentPath: '/run/systemd/transient/' + configuration.launch.parent.parent,
+    ControlGroup: configuration.launch.parent.cgroup_path, InvocationID: configuration.launch.parent_identity.invocation_id, Job: '', Description: 'parent' }
+  function facts(unit: string) {
+    if (unit === parentFacts.Id) return parentFacts
+    return { Id: unit, LoadState: stopped ? 'not-found' : 'loaded', Transient: stopped ? 'no' : 'yes', FragmentPath: stopped ? '' : '/run/systemd/transient/' + unit,
+      ControlGroup: stopped ? '' : configuration.launch.parent.cgroup_path + '/' + unit, InvocationID: stopped ? '' : 'c'.repeat(32), MainPID: stopped ? '0' : '123', Job: job,
+      Description: stopped ? unit : 'crabot-managed-core-' + saved.launch!.startup_id }
+  }
+  vi.mocked(execFile).mockImplementation(((file: string, args: string[], options: any, callback: any) => {
+    calls.push({ file, args, options })
+    if (args.includes('StartTransientUnit')) expect(saved.phase).toBe('starting')
+    if (args[0] === 'stop') {
+      expect(saved.phase).toBe('stopping');if (!stopStuck) stopped = true
+      if (delayedJob) { job = '99';setTimeout(() => { job = '' }, 20) }
+    }
+    if (args.includes(commandFailure)) callback(new Error('outcome lost'), '')
+    else callback(null, file === '/usr/bin/systemctl' && args[0] === 'show' ? Object.entries(facts(args[1])).map(([k, v]) => k + '=' + v).join('\n') : 'o "/org/freedesktop/systemd1/job/1"')
+    return {} as any
+  }) as any)
+  const parent = '/sys/fs/cgroup' + configuration.launch.parent.cgroup_path
+  const files = new Map([[parent + '/memory.max', '134217728'], [parent + '/memory.swap.max', '0'], [parent + '/pids.max', '32'],
+    [parent + '/cpu.max', '50000 100000'], [parent + '/cgroup.events', 'populated 0\nfrozen 0'], [parent + '/cgroup.stat', 'nr_descendants 0\nnr_dying_descendants 0'],
+    ['/proc/sys/kernel/random/boot_id', configuration.launch.parent_identity.boot_id]])
+  const fds = new Map<number, { bytes: Buffer; offset: number }>();let next = 10
+  vi.spyOn(fs, 'realpathSync').mockImplementation(file => String(file))
+  vi.spyOn(fs, 'lstatSync').mockImplementation(file => {
+    const name = String(file)
+    if (stopped && (name.startsWith(parent + '/') || name.startsWith('/run/systemd/transient/crabot-core-'))) throw Object.assign(new Error('gone'), { code: 'ENOENT' })
+    return { uid: delegated && name.endsWith('/cgroup.procs') ? 62001 : 0, mode: 0o755,
+      isDirectory: () => ![configuration.node, configuration.controller_entry, configuration.core_entry, '/usr/bin/env'].includes(name), isFile: () => true } as fs.Stats
+  })
+  vi.spyOn(fs, 'statSync').mockImplementation(file => ({ ino: String(file) === parent ? parentInode : 202n }) as unknown as fs.Stats)
+  vi.spyOn(fs, 'openSync').mockImplementation(file => {
+    const name = String(file), value = files.get(name) ?? (name.endsWith('/cgroup.procs') ? '123\n124'
+      : name === '/proc/123/cgroup' ? '0::' + configuration.launch.parent.cgroup_path + '/' + saved.launch!.unit : undefined)
+    if (value === undefined) throw new Error('missing fixture fact: ' + name)
+    const fd = next++;fds.set(fd, { bytes: Buffer.from(value), offset: 0 });return fd
+  })
+  vi.spyOn(fs, 'fstatSync').mockImplementation(() => ({ uid: 0, mode: 0o644, isFile: () => true }) as fs.Stats)
+  vi.spyOn(fs, 'readSync').mockImplementation(((fd: number, bytes: Buffer, offset: number, length: number) => {
+    const value = fds.get(fd)!, count = Math.min(length, value.bytes.length - value.offset)
+    value.bytes.copy(bytes, offset, value.offset, value.offset + count);value.offset += count;return count
+  }) as typeof fs.readSync)
+  vi.spyOn(fs, 'closeSync').mockImplementation(fd => { fds.delete(fd) })
+  const make = () => new LinuxExecutionManagedCoreLauncher(configuration, journal, deps)
+  return { make, configuration, journal, deps, calls, writes, parentFacts, files, fds, saved: () => saved,
+    failWrite: (phase: string) => { writeFailure = phase }, failCommand: (value: string) => { commandFailure = value },
+    revoke: () => { failOwner = true }, replaceParent: () => { parentInode = 999n }, delegate: () => { delegated = true },
+    stuck: () => { stopStuck = true }, ended: () => { stopped = true }, delayedJob: () => { delayedJob = true } }
+}
+
+describe('fixed root managed Core launch slot', () => {
+  it('persists first, submits pre-exec limits/UID and clean fixed program, then publishes original birth', async () => {
+    const f = fixture(), launcher = f.make(), birth = await launcher.start()
+    const start = f.calls.find(c => c.args.includes('StartTransientUnit'))!
+    expect(f.writes.map(value => value.phase)).toEqual(['starting', 'running'])
+    expect(start.file).toBe('/usr/bin/busctl');expect(start.args).toContain('fail')
+    expect(start.args.slice(0, 3)).toEqual(['--system', '--', 'call'])
+    for (const values of [['MemoryMax', 't', '134217728'], ['MemorySwapMax', 't', '0'], ['TasksMax', 't', '32'], ['User', 's', '62001'],
+      ['CPUQuotaPerSecUSec', 't', '500000'], ['Group', 's', '62001'], ['Restart', 's', 'no'], ['NoNewPrivileges', 'b', 'true']]) {
+      expect(start.args.join('|')).toContain(values.join('|'))
+    }
+    expect(start.args).toContain('-i');expect(start.args).toContain('DATA_DIR=' + f.configuration.account.data_dir)
+    expect(start.args.slice(-5)).toEqual([f.configuration.node, f.configuration.controller_entry, '1', 'no-env-expand', '0'])
+    expect(start.options).toMatchObject({ cwd: '/', timeout: 5000, maxBuffer: 16384 })
+    expect(launcher.lookup(birth.instance_id)).toEqual(birth);expect(f.fds.size).toBe(0)
+    expect(f.deps.ledger.getBaseline).toHaveBeenCalled()
+  })
+  it('transports paths with spaces, dollar signs and percent as literal argv', async () => {
+    const f = fixture()
+    f.configuration.account.home += ' $HOME %u'
+    f.configuration.account.data_dir += ' ${HOME} %u'
+    f.configuration.instance_id = createHash('sha256').update('62001\0' + f.configuration.account.data_dir).digest('hex')
+    f.saved().instance_id = f.configuration.instance_id
+    f.deps.ledger.getBaseline.mockReturnValue({ baseline_id: f.configuration.baseline_id, instance_id: f.configuration.instance_id, resources: { memory_bytes: 134217728, pids: 32 } })
+    await f.make().start()
+    const args = f.calls.find(call => call.args.includes('StartTransientUnit'))!.args
+    expect(args).toContain('HOME=' + f.configuration.account.home)
+    expect(args).toContain('DATA_DIR=' + f.configuration.account.data_dir)
+    expect(args).toContain('ExecStartEx');expect(args).toContain('no-env-expand')
+  })
+  it.each(['account', 'capacity', 'parent-inode', 'parent-invocation', 'delegated-parent', 'installation'])(
+    'does not dispatch an unqualified launch: %s', async reason => {
+      const f = fixture(), launcher = f.make()
+      if (reason === 'account') f.deps.verifyAccount.mockReturnValue(false)
+      if (reason === 'capacity') f.deps.ledger.getBaseline.mockReturnValue(null as never)
+      if (reason === 'parent-inode') f.replaceParent()
+      if (reason === 'parent-invocation') f.parentFacts.InvocationID = 'd'.repeat(32)
+      if (reason === 'delegated-parent') f.delegate()
+      if (reason === 'installation') f.deps.qualifyInstallation.mockResolvedValue(false)
+      await expect(launcher.start()).rejects.toThrow()
+      expect(f.calls.filter(c => c.args.includes('StartTransientUnit'))).toHaveLength(0)
+      expect(launcher.snapshot().phase).toBe('idle')
+    })
+  it('revalidates owner after asynchronous installation qualification', async () => {
+    const f = fixture(), launcher = f.make()
+    f.deps.qualifyInstallation.mockImplementation(async () => { f.revoke();return true })
+    await expect(launcher.start()).rejects.toThrow();expect(f.writes).toHaveLength(0);expect(f.calls).toHaveLength(0)
+  })
+  it('does not create a service if intent persistence fails', async () => {
+    const f = fixture(), launcher = f.make();f.failWrite('starting')
+    await expect(launcher.start()).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.calls.filter(c => c.args.includes('StartTransientUnit'))).toHaveLength(0)
+    await expect(launcher.start()).rejects.toThrow('NOT_READY')
+  })
+  it('retains starting after a lost dispatch reply, and never repeats it after reload', async () => {
+    const f = fixture(), launcher = f.make();f.failCommand('StartTransientUnit')
+    await expect(launcher.start()).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.saved().phase).toBe('starting')
+    await expect(f.make().start()).rejects.toThrow('NOT_READY')
+    expect(f.calls.filter(c => c.args.includes('StartTransientUnit'))).toHaveLength(1)
+    expect(launcher.lookup(f.configuration.instance_id)).toBeUndefined()
+  })
+  it('does not publish birth if the running record could not be persisted', async () => {
+    const f = fixture(), launcher = f.make();f.failWrite('running')
+    await expect(launcher.start()).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.saved().phase).toBe('starting');expect(launcher.lookup(f.configuration.instance_id)).toBeUndefined()
+    expect(f.calls.filter(c => c.args.includes('StartTransientUnit'))).toHaveLength(1)
+  })
+  it('rejects concurrent calls before they can create a second startup', async () => {
+    const f = fixture(), launcher = f.make();let done!: (value: boolean) => void
+    f.deps.qualifyInstallation.mockImplementation(() => new Promise(resolve => { done = resolve }))
+    const first = launcher.start();await expect(launcher.start()).rejects.toThrow('NOT_READY');done(true);await first
+    expect(f.calls.filter(c => c.args.includes('StartTransientUnit'))).toHaveLength(1)
+  })
+  it('withdraws the original birth before precise stop and reuses only the fixed record', async () => {
+    const f = fixture(), launcher = f.make(), birth = await launcher.start()
+    await expect(launcher.stop('f0000000-0000-4000-8000-000000000001')).rejects.toThrow('NOT_READY')
+    await launcher.stop(birth.startup_id)
+    expect(f.writes.map(value => value.phase)).toEqual(['starting', 'running', 'stopping', 'idle'])
+    expect(f.calls.filter(c => c.args[0] === 'stop').map(c => c.args)).toEqual([['stop', '--no-block', birth.unit]])
+    expect(launcher.lookup(birth.instance_id)).toBeUndefined()
+    expect(f.deps.ledger.getBaseline()).toMatchObject({ resources: { memory_bytes: 134217728, pids: 32 } })
+  })
+  it('retains an unfinished stop across reload; retry observes without repeating the stop', async () => {
+    const f = fixture(), launcher = f.make(), birth = await launcher.start();f.stuck()
+    await expect(launcher.stop(birth.startup_id)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(launcher.lookup(birth.instance_id)).toBeUndefined();expect(f.saved().phase).toBe('stopping')
+    f.ended();await f.make().stop(birth.startup_id)
+    expect(f.calls.filter(c => c.args[0] === 'stop')).toHaveLength(1)
+    expect(f.saved().phase).toBe('idle')
+  })
+  it('accepts an already exited original controller without sending a stop to a replacement', async () => {
+    const f = fixture(), launcher = f.make(), birth = await launcher.start();f.ended()
+    await launcher.stop(birth.startup_id)
+    expect(f.calls.filter(c => c.args[0] === 'stop')).toHaveLength(0)
+    expect(f.saved().phase).toBe('idle')
+  })
+  it('rejects a replaced native controller before requesting a unit stop', async () => {
+    const f = fixture(), launcher = f.make(), birth = await launcher.start()
+    f.deps.native.inspectProcess.mockReturnValue({ ...birth.controller, started: 'replacement' })
+    await expect(launcher.stop(birth.startup_id)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.calls.filter(c => c.args[0] === 'stop')).toHaveLength(0)
+    expect(launcher.lookup(birth.instance_id)).toBeUndefined()
+  })
+  it('does not restore a live launch under a different fixed control profile', async () => {
+    const f = fixture();await f.make().start();f.configuration.launch.limits.memory_bytes = 67108864
+    expect(() => f.make()).toThrow('NOT_READY')
+  })
+  it('withdraws birth if its already charged control baseline no longer matches', async () => {
+    const f = fixture(), launcher = f.make(), birth = await launcher.start()
+    f.deps.ledger.getBaseline.mockReturnValue(null as never)
+    expect(launcher.lookup(birth.instance_id)).toBeUndefined()
+  })
+  it('withdraws birth when the original control parent no longer enforces its aggregate budget', async () => {
+    const f = fixture(), launcher = f.make(), birth = await launcher.start()
+    f.files.set('/sys/fs/cgroup' + f.configuration.launch.parent.cgroup_path + '/memory.max', 'max')
+    expect(launcher.lookup(birth.instance_id)).toBeUndefined()
+  })
+  it('rejects CPU values that cannot be represented exactly by the kernel period', () => {
+    const f = fixture();f.configuration.launch.limits.nano_cpus = 10001000
+    expect(() => f.make()).toThrow('NOT_READY')
+    expect(f.calls).toHaveLength(0)
+  })
+  it('requires the fixed control parent itself to fit the charged baseline', () => {
+    const f = fixture();f.configuration.launch.parent.memory_bytes *= 2
+    expect(() => f.make()).toThrow('NOT_READY')
+    expect(f.calls).toHaveLength(0)
+  })
+  it('does not create a new controller while original parent descendants are still alive or dying', async () => {
+    const f = fixture(), launcher = f.make(), parent = '/sys/fs/cgroup' + f.configuration.launch.parent.cgroup_path
+    f.files.set(parent + '/cgroup.stat', 'nr_descendants 0\nnr_dying_descendants 1')
+    await expect(launcher.start()).rejects.toThrow('NOT_READY')
+    expect(f.writes).toHaveLength(0);expect(f.calls.filter(c => c.args.includes('StartTransientUnit'))).toHaveLength(0)
+  })
+  it('waits for the original queued stop job instead of failing a normal shutdown or collecting early', async () => {
+    const f = fixture();f.configuration.wait_ms = 500
+    const launcher = f.make(), birth = await launcher.start();f.delayedJob()
+    const stopping = launcher.stop(birth.startup_id)
+    await new Promise(resolve => setTimeout(resolve, 5))
+    expect(launcher.snapshot().phase).toBe('stopping')
+    await stopping
+    expect(f.saved().phase).toBe('idle')
+    expect(f.calls.filter(c => c.args[0] === 'stop')).toHaveLength(1)
+  })
+})
