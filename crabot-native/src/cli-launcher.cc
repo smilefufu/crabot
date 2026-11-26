@@ -16,6 +16,10 @@
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
+#ifdef __linux__
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#endif
 #endif
 namespace fs = std::filesystem;
 
@@ -72,6 +76,78 @@ static fs::path Payload() {
   return root;
 }
 
+#ifdef __linux__
+static struct stat ExecutionPath(const fs::path& file, bool directory, bool readable = true) {
+  struct stat info{};
+  if (lstat(file.c_str(), &info) || info.st_uid != 0 || (info.st_mode & 07022)
+      || (readable && !(info.st_mode & S_IROTH)) || (directory ? !S_ISDIR(info.st_mode) || !(info.st_mode & S_IXOTH)
+        : !S_ISREG(info.st_mode) || ((info.st_mode & 0111) && !(info.st_mode & S_IXOTH)))) {
+    throw std::runtime_error("Unsafe execution bootstrap path: administrator ownership, type and read-only permissions required");
+  }
+  return info;
+}
+
+static std::string ExecutionSelection(const fs::path& install) {
+  auto file = install / "current-core";
+  if (ExecutionPath(file, false).st_size != 65) throw std::runtime_error("Invalid execution bootstrap selection");
+  std::ifstream input(file, std::ios::binary);
+  char bytes[65]{}; input.read(bytes, sizeof(bytes));
+  std::string text(bytes, sizeof(bytes));
+  if (!input || input.peek() != EOF || text.back() != '\n'
+      || text.substr(0, 64).find_first_not_of("0123456789abcdef") != std::string::npos) {
+    throw std::runtime_error("Invalid execution bootstrap selection");
+  }
+  return text.substr(0, 64);
+}
+
+static fs::path ExecutionPayload() {
+  if (getuid() != 0 || geteuid() != 0) throw std::runtime_error("Execution service requires Linux root");
+  const auto executable = Executable(), root = executable.parent_path().parent_path();
+  if (executable.filename() != "crabot" || executable.parent_path().filename() != "bin"
+      || root.parent_path().filename() != "releases" || root.filename().string().size() != 64
+      || root.filename().string().find_first_not_of("0123456789abcdef") != std::string::npos) {
+    throw std::runtime_error("Execution service requires the fixed selected Core bootstrap");
+  }
+  for (auto parent = root;; parent = parent.parent_path()) {
+    ExecutionPath(parent, true, false);
+    if (parent == parent.parent_path()) break;
+  }
+  const auto install = root.parent_path().parent_path();
+  ExecutionPath(install / "cli-installation.json", false);
+  const auto id = ExecutionSelection(install);
+  if (id != root.filename().string()) throw std::runtime_error("Execution bootstrap is no longer selected");
+  ExecutionPath(root, true);
+  for (const auto& entry : fs::recursive_directory_iterator(root)) {
+    const auto file = entry.path();
+    if (entry.is_symlink()) {
+      struct stat info{};
+      auto relative = fs::canonical(file).lexically_relative(root);
+      if (lstat(file.c_str(), &info) || info.st_uid != 0 || relative.empty() || *relative.begin() == "..") {
+        throw std::runtime_error("Execution payload link is untrusted or escapes the fixed Core");
+      }
+    } else ExecutionPath(file, entry.is_directory());
+  }
+  for (const auto& name : {"core-release.json", "core-files.json", ".product-runtime/node/bin/node", "scripts/execution-service.mjs"}) ExecutionPath(root / name, false);
+  if (!(ExecutionPath(root / ".product-runtime/node/bin/node", false).st_mode & S_IXOTH)) throw std::runtime_error("Fixed execution service Node is not executable");
+  if (ExecutionSelection(install) != id) throw std::runtime_error("Execution bootstrap selection changed during verification");
+  return root;
+}
+
+[[noreturn]] static void RunExecutionService() {
+  const auto root = ExecutionPayload();
+  std::string node = root / ".product-runtime/node/bin/node", entry = root / "scripts/execution-service.mjs";
+  if (chdir("/")) throw std::runtime_error("Cannot enter execution service working directory");
+  umask(0077);
+  if (syscall(SYS_close_range, 3u, ~0u, 0u)) throw std::runtime_error("Execution service requires kernel close_range support");
+  char home[] = "HOME=/var/lib/crabot-execution", environmentPath[] = "PATH=/usr/sbin:/usr/bin:/sbin:/bin";
+  char language[] = "LANG=C.UTF-8", required[] = "CRABOT_PRODUCT_REQUIRED=1";
+  char* environment[]{home, environmentPath, language, required, nullptr};
+  char* arguments[]{node.data(), entry.data(), nullptr};
+  execve(node.c_str(), arguments, environment);
+  throw std::runtime_error("Cannot execute the fixed execution service Node");
+}
+#endif
+
 #ifdef _WIN32
 // Inverse of the Windows argv parser, including empty arguments and backslashes
 // immediately before quotes/the closing quote. Never invoke cmd.exe or a shell.
@@ -88,6 +164,7 @@ static std::wstring Quote(const std::wstring& text) {
 static BOOL WINAPI ConsoleSignal(DWORD signal) { return signal == CTRL_C_EVENT || signal == CTRL_BREAK_EVENT; }
 int wmain(int argc, wchar_t** argv) {
   try {
+    if (argc > 1 && std::wstring(argv[1]) == L"_execution-service") throw std::runtime_error("Execution service requires Linux root");
     auto root = Payload(), node = root / L".product-runtime/node/node.exe";
     if (!SetEnvironmentVariableW(L"CRABOT_PRODUCT_REQUIRED", L"1")) throw std::runtime_error("Cannot select bundled runtime");
     if (!fs::is_regular_file(node)) throw std::runtime_error("Bundled Node is missing");
@@ -112,6 +189,14 @@ int wmain(int argc, wchar_t** argv) {
 #else
 int main(int argc, char** argv) {
   try {
+    if (argc > 1 && std::string(argv[1]) == "_execution-service") {
+      if (argc != 2) throw std::runtime_error("Execution service does not accept caller arguments");
+#ifdef __linux__
+      RunExecutionService();
+#else
+      throw std::runtime_error("Execution service requires Linux root");
+#endif
+    }
     auto root = Payload();
     if (setenv("CRABOT_PRODUCT_REQUIRED", "1", 1)) throw std::runtime_error("Cannot select bundled runtime");
     std::string node = root / ".product-runtime/node/bin/node", entry = root / "cli.mjs";

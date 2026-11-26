@@ -67,13 +67,15 @@ test('returns only fixed current system program references after complete instal
   assert.equal(fs.existsSync(path.join(f.install, 'state')), false)
 })
 
-for (const damaged of ['writable-import', 'foreign-owner-import', 'writable-directory', 'foreign-ancestor', 'foreign-link', 'outside-link', 'changed-bytes', 'missing-controller', 'missing-uid-helper', 'changed-launcher', 'selector-symlink', 'non-system', 'not-selected', 'runtime-node-alias']) {
+for (const damaged of ['writable-import', 'foreign-owner-import', 'writable-directory', 'foreign-ancestor', 'unsearchable-ancestor', 'writable-ancestor', 'foreign-link', 'outside-link', 'changed-bytes', 'missing-controller', 'missing-uid-helper', 'changed-launcher', 'selector-symlink', 'non-system', 'not-selected', 'runtime-node-alias']) {
   test('rejects the untrusted installation before returning executable paths: ' + damaged, options, async t => {
     const f = await fixture(t), code = path.join(f.root, 'node_modules/nested/code.js')
     if (damaged === 'writable-import') fs.chmodSync(code, 0o666)
     if (damaged === 'foreign-owner-import') f.patch.set(code, { uid: 62001 })
     if (damaged === 'writable-directory') fs.chmodSync(path.dirname(code), 0o777)
     if (damaged === 'foreign-ancestor') f.patch.set(f.install, { uid: 62001 })
+    if (damaged === 'unsearchable-ancestor') f.patch.set(f.install, { mode: fs.statSync(f.install).mode & ~0o777 | 0o700 })
+    if (damaged === 'writable-ancestor') f.patch.set(f.install, { mode: fs.statSync(f.install).mode & ~0o777 | 0o733 })
     if (damaged === 'foreign-link') f.patch.set(path.join(f.root, 'node_modules/alias.js'), { uid: 62001 })
     if (damaged === 'outside-link') { fs.unlinkSync(path.join(f.root, 'node_modules/alias.js'));fs.symlinkSync('../../../outside', path.join(f.root, 'node_modules/alias.js'));fs.writeFileSync(path.join(f.install, 'outside'), 'untouched') }
     if (damaged === 'changed-bytes') fs.appendFileSync(code, ' changed')
@@ -102,6 +104,12 @@ test('sealed relative dependency links may cross directories inside the same imm
   const f = await fixture(t)
   fs.symlinkSync('../scripts/system-service.mjs', path.join(f.root, 'node_modules/controller-link.mjs'))
   await f.reseal()
+  assert.equal((await verifySystemExecutionInstallation(f.root)).core_id, f.id)
+})
+
+test('an administrator-owned non-listable ancestor still permits known immutable program traversal', options, async t => {
+  const f = await fixture(t)
+  f.patch.set(f.install, { mode: fs.statSync(f.install).mode & ~0o777 | 0o711 })
   assert.equal((await verifySystemExecutionInstallation(f.root)).core_id, f.id)
 })
 

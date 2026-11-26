@@ -10,10 +10,10 @@ const fail = (detail = '') => { throw Object.assign(new Error('执行保护安�
   { code: 'CRABOT_EXECUTION_INSTALLATION_UNVERIFIED' }) }
 const identifier = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
 
-function protectedEntry(file, directory) {
+function protectedEntry(file, directory, readable = true) {
   const info = fs.lstatSync(file)
   const kind = directory ? info.isDirectory() && info.mode & 0o001 : info.isFile() && (!(info.mode & 0o111) || info.mode & 0o001)
-  if (!kind || info.uid !== 0 || info.mode & 0o7022 || !(info.mode & 0o004)) {
+  if (!kind || info.uid !== 0 || info.mode & 0o7022 || readable && !(info.mode & 0o004)) {
     fail('路径 ' + JSON.stringify(file) + ' 的类型/归属/权限不安全（uid=' + info.uid + '，mode=' + (info.mode & 0o7777).toString(8) + '）。')
   }
 }
@@ -45,7 +45,7 @@ export async function verifySystemExecutionInstallation(root) {
     const releases = path.dirname(root), install = path.dirname(releases)
     if (path.basename(releases) !== 'releases' || !identifier(path.basename(root))) fail('安装目录不是受管 Core 版本目录。')
     for (let parent = root;; parent = path.dirname(parent)) {
-      protectedEntry(parent, true)
+      protectedEntry(parent, true, false)
       if (parent === path.dirname(parent)) break
     }
     const launcher = path.join(install, 'bin/crabot')
