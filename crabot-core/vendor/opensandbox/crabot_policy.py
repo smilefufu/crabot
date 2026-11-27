@@ -15,6 +15,62 @@ import threading
 _current = threading.local()
 _UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,255}")
+APPARMOR_PROFILE = "crabot-sandbox-v1"
+SECURITY_ASSETS = {
+    "seccomp-base.json": "6416b47770785a41ac59073cdc77d9fe98517df2799dc83ef207e622de3053f6",
+    "seccomp-work-arm64.json": "5697fef885a4c2b9614722ccf757d67ab9f2be7fd7219e0a0d5e0f01c2913677",
+    "apparmor.profile": "f845d721ea7bbc439fef868c9a27c918c0f682f5566cb18e4ebc624d015866c2",
+}
+
+
+def _security_asset(name):
+    path = Path(__file__).with_name("security") / name
+    if path.resolve(strict=True) != path:
+        raise RuntimeError("security asset path changed")
+    for directory in [path.parent, *path.parent.parents]:
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise RuntimeError("security asset directory is not protected")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022 or info.st_nlink != 1 or info.st_size > 65536:
+            raise RuntimeError("security asset is not protected and bounded")
+        data = bytearray()
+        while len(data) <= 65536:
+            part = os.read(fd, min(8192, 65537 - len(data)))
+            if not part:
+                break
+            data.extend(part)
+        if len(data) > 65536 or hashlib.sha256(data).hexdigest() != SECURITY_ASSETS[name]:
+            raise RuntimeError("security asset digest changed")
+        return bytes(data)
+    finally:
+        os.close(fd)
+
+
+def _security_policy(role):
+    if os.uname().machine != "aarch64" or role not in ("work", "auxiliary", "infrastructure"):
+        raise RuntimeError("unqualified workload security platform or role")
+    _security_asset("apparmor.profile")
+    return json.loads(_security_asset("seccomp-work-arm64.json" if role == "work" else "seccomp-base.json"))
+
+
+def _verify_security(attrs, role, pid):
+    expected = _security_policy(role)
+    options = (attrs.get("HostConfig") or {}).get("SecurityOpt")
+    if not isinstance(options, list) or len(options) != 3 or any(not isinstance(item, str) for item in options) or options.count("no-new-privileges=true") != 1 or options.count("apparmor=" + APPARMOR_PROFILE) != 1:
+        raise RuntimeError("fixed workload security options differ")
+    seccomp = [item[8:] for item in options if item.startswith("seccomp=")]
+    # Canonical JSON also distinguishes booleans from numeric syscall arguments.
+    if len(seccomp) != 1 or json.dumps(json.loads(seccomp[0]), sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise RuntimeError("workload seccomp differs from fixed role")
+    if pid and (attrs.get("AppArmorProfile") != APPARMOR_PROFILE or Path(f"/proc/{pid}/attr/current").read_text().strip() != APPARMOR_PROFILE + " (enforce)"):
+        raise RuntimeError("workload AppArmor is not enforced")
+    if not pid and attrs.get("AppArmorProfile") != APPARMOR_PROFILE and not (
+        attrs.get("AppArmorProfile") == "" and (attrs.get("State") or {}).get("Status") == "created"
+    ):
+        raise RuntimeError("created workload AppArmor differs")
 
 
 def _private_json(path):
@@ -158,16 +214,17 @@ def host_config(role, original):
         result["binds"] = [mounts[0]["host"]["path"] + ":/opt/opensandbox:rw" if item == original_runtime else item for item in binds]
     if result.get("privileged") or result.get("devices") or result.get("device_requests"):
         raise RuntimeError("backend forbids privileged workloads or devices")
-    if any("unconfined" in str(item) for item in result.get("security_opt", [])):
-        raise RuntimeError("backend forbids unconfined security")
+    opts = result.get("security_opt") or []
+    if opts not in ([], ["no-new-privileges=true"]):
+        raise RuntimeError("backend forbids upstream security policy overrides")
+    profile = _security_policy(role)
     if set(result.get("cap_add", [])) - ({"NET_ADMIN"} if role == "auxiliary" else set()):
         raise RuntimeError("backend forbids additional workload capabilities")
     drops = set(result.get("cap_drop", [])) | {"AUDIT_WRITE", "MKNOD", "NET_RAW", "SYS_ADMIN", "SYS_MODULE", "SYS_PTRACE", "SYS_TIME", "SYS_TTY_CONFIG"}
     if role != "auxiliary":
         drops.add("NET_ADMIN")
-    opts = list(result.get("security_opt", []))
-    if "no-new-privileges=true" not in opts:
-        opts.append("no-new-privileges=true")
+    opts = ["no-new-privileges=true", "apparmor=" + APPARMOR_PROFILE,
+            "seccomp=" + json.dumps(profile, separators=(",", ":"))]
     result.update(cgroup_parent=value["parent"], mem_limit=value["memory_bytes"], memswap_limit=value["memory_bytes"],
                   nano_cpus=value["nano_cpus"], pids_limit=value["pids"], security_opt=opts, cap_drop=sorted(drops),
                   log_config=LogConfig(type="local", config={"max-size": "1m", "max-file": "2"}))
@@ -194,8 +251,6 @@ def verify(container, role, running=False):
                 "NanoCpus": value["nano_cpus"], "PidsLimit": value["pids"]}
     if any(actual.get(key) != wanted for key, wanted in expected.items()) or actual.get("Privileged"):
         raise RuntimeError("backend resource inspection mismatch; no migration attempted")
-    if "no-new-privileges=true" not in actual.get("SecurityOpt", []) or any("unconfined" in str(item) for item in actual.get("SecurityOpt", [])):
-        raise RuntimeError("backend security inspection mismatch")
     if set(actual.get("CapAdd") or []) - ({"NET_ADMIN"} if role == "auxiliary" else set()):
         raise RuntimeError("backend capability inspection mismatch")
     if "SYS_ADMIN" not in (actual.get("CapDrop") or []):
@@ -204,6 +259,7 @@ def verify(container, role, running=False):
     if log_config.get("Type") != "local" or log_config.get("Config") != {"max-size": "1m", "max-file": "2"}:
         raise RuntimeError("backend log limit inspection mismatch")
     pid = container.attrs.get("State", {}).get("Pid", 0)
+    _verify_security(container.attrs, role, pid)
     if running and not pid:
         raise RuntimeError("backend container exited before verification")
     if pid:

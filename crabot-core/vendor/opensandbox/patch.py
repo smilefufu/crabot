@@ -19,7 +19,10 @@ FILES = {
 }
 
 POLICY = Path(__file__).with_name('crabot_policy.py').read_text()
-ADAPTER_SHA256 = hashlib.sha256(Path(__file__).read_bytes() + b'\0' + POLICY.encode()).hexdigest()
+SECURITY = {name: (Path(__file__).with_name('security') / name).read_text()
+            for name in ('seccomp-base.json', 'seccomp-work-arm64.json', 'apparmor.profile', 'DERIVATION.json', 'LICENSE')}
+ADAPTER_SHA256 = hashlib.sha256(Path(__file__).read_bytes() + b'\0' + POLICY.encode()
+    + b''.join(b'\0' + name.encode() + b'\0' + SECURITY[name].encode() for name in sorted(SECURITY))).hexdigest()
 
 
 def replace_once(text, old, new, label):
@@ -73,6 +76,7 @@ def patched_files(source):
         result[path] = value
     ast.parse(POLICY)
     result[directory / "crabot_policy.py"] = POLICY
+    result.update({directory / "security" / name: content for name, content in SECURITY.items()})
     return result
 
 
@@ -86,7 +90,8 @@ def main():
     if marker.exists():
         recorded = json.loads(marker.read_text())
         helper = "server/opensandbox_server/services/docker/crabot_policy.py"
-        expected = {"server/opensandbox_server/services/docker/" + name for name in FILES} | {helper}
+        expected = {"server/opensandbox_server/services/docker/" + name for name in FILES} | {helper} | {
+            "server/opensandbox_server/services/docker/security/" + name for name in SECURITY}
         if set(recorded) != {"version", "adapter_sha256", "files"} or recorded.get("version") != 1 or recorded.get("adapter_sha256") != ADAPTER_SHA256:
             raise SystemExit("existing patch uses a different adapter; start from the pinned source")
         files = recorded["files"]
@@ -100,6 +105,7 @@ def main():
     changes = patched_files(source)
     if not args.check:
         for path, content in changes.items():
+            path.parent.mkdir(exist_ok=True)
             path.write_text(content)
         marker.write_text(json.dumps({"version": 1, "adapter_sha256": ADAPTER_SHA256,
                                      "files": {str(path.relative_to(source)): hashlib.sha256(content.encode()).hexdigest()

@@ -5,6 +5,7 @@ import type { WorkerProcessIdentity } from 'crabot-shared'
 import type { ExecutionDomainEvidence, ExecutionDomainRecord } from './execution-domain-types.js'
 import type { ExecutionBackendRoleLimit, OpenSandboxExecutionPlan } from './execution-opensandbox-types.js'
 import { ExecutionOpenSandboxClient } from './execution-opensandbox-client.js'
+import { LINUX_EXECUTION_APPARMOR, verifyLinuxExecutionSecurity } from './execution-linux-security.js'
 
 interface LinuxPeerInspector {
   inspectPeer(fd:number):WorkerProcessIdentity|null
@@ -169,8 +170,8 @@ export class LinuxExecutionObserver {
       ||(host.Devices??[]).length||(host.DeviceRequests??[]).length||host.AutoRemove
       ||!['',undefined,'no'].includes(host.RestartPolicy?.Name))throw new Error('unqualified engine limits')
     const options=host.SecurityOpt??[],added=host.CapAdd??[],drops=host.CapDrop??[]
-    if(!Array.isArray(options)||!options.includes('no-new-privileges=true')||options.some(value=>typeof value!=='string'||value.includes('unconfined'))
-      ||!Array.isArray(added)||added.some(value=>role!=='auxiliary'||value!=='NET_ADMIN')||!Array.isArray(drops)||!drops.includes('SYS_ADMIN'))throw new Error('unqualified container permissions')
+    verifyLinuxExecutionSecurity(role,options)
+    if(!Array.isArray(added)||added.some(value=>role!=='auxiliary'||value!=='NET_ADMIN')||!Array.isArray(drops)||!drops.includes('SYS_ADMIN'))throw new Error('unqualified container permissions')
     const logs=object(host.LogConfig),logOptions=object(logs.Config)
     if(logs.Type!=='local'||Object.keys(logOptions).length!==2||logOptions['max-size']!=='1m'||logOptions['max-file']!=='2')throw new Error('unbounded engine logs')
     if(role==='work') {
@@ -181,6 +182,7 @@ export class LinuxExecutionObserver {
     if(typeof state.Running!=='boolean'||!Number.isSafeInteger(state.Pid)||state.Pid<0||state.Restarting||state.Paused)throw new Error('unknown engine state')
     if(state.Running) {
       if(state.Pid<1)throw new Error('missing runtime process')
+      if(actual.AppArmorProfile!==LINUX_EXECUTION_APPARMOR)throw new Error('container AppArmor profile differs')
       const group=limit.cgroup_path+'/docker-'+id+'.scope'
       this.process(state.Pid,group,role==='work'?plan.workload_uid:0,role==='work'?plan.workload_gid:undefined)
       limits(group,limit)
@@ -195,6 +197,7 @@ export class LinuxExecutionObserver {
     const ids=(key:string,value:number)=>status[key]?.split(/\s+/).length===4&&status[key].split(/\s+/).every(item=>item===String(value))
     if(!ids('Uid',uid)||gid!==undefined&&!ids('Gid',gid)||status.NoNewPrivs!=='1'||status.Seccomp!=='2'
       ||uid!==0&&!/^0+$/.test(status.CapEff??''))throw new Error('process privilege mismatch')
+    if(read('/proc/'+pid+'/attr/current',1024)!==LINUX_EXECUTION_APPARMOR+' (enforce)')throw new Error('process AppArmor is not enforced')
     for(const kind of ['mnt','pid','ipc','net']) {
       if(fs.readlinkSync('/proc/'+pid+'/ns/'+kind)===fs.readlinkSync('/proc/self/ns/'+kind))throw new Error('missing private namespace')
     }

@@ -103,6 +103,13 @@ class PatchProvenanceTests(unittest.TestCase):
             self.assertEqual(subprocess.run(command + ['--check'], capture_output=True, timeout=5).returncode, 0)
             marker = source / '.crabot-execution-patch.json'
             valid = json.loads(marker.read_text())
+            security = source / 'server/opensandbox_server/services/docker/security/seccomp-work-arm64.json'
+            original = security.read_bytes()
+            security.write_text('{}')
+            changed = subprocess.run(command + ['--check'], capture_output=True, text=True, timeout=5)
+            self.assertNotEqual(changed.returncode, 0)
+            self.assertIn('previously patched source changed', changed.stderr)
+            security.write_bytes(original)
             # Previously the marker proved only the policy and output bytes,
             # so it could silently accept an older patch program.
             old = {str(path.relative_to(source)): hashlib.sha256(path.read_bytes()).hexdigest()

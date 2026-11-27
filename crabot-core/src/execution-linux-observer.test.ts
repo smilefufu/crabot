@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LinuxExecutionObserver } from './execution-linux-observer.js'
@@ -6,23 +7,29 @@ import type { ExecutionOpenSandboxClient } from './execution-opensandbox-client.
 import type { ExecutionDomainRecord } from './execution-domain-types.js'
 import type { OpenSandboxExecutionPlan } from './execution-opensandbox-types.js'
 
+const securityDirectory=path.resolve(__dirname,'../vendor/opensandbox/security')
+const securityFiles=new Map(['seccomp-base.json','seccomp-work-arm64.json','apparmor.profile'].map(name=>[
+  path.join(securityDirectory,name),fs.readFileSync(path.join(securityDirectory,name),'utf8')]))
+
 afterEach(()=>{vi.restoreAllMocks()})
 function fixture() {
   vi.spyOn(process,'platform','get').mockReturnValue('linux');vi.spyOn(process,'getuid').mockReturnValue(0)
+  vi.spyOn(process,'arch','get').mockReturnValue('arm64')
   const record:ExecutionDomainRecord={domain_id:'70000000-0000-4000-8000-000000000001',owner:{instance_id:'a',runtime_id:'one'},execution_id:'work',commitment_id:'commit',sandbox_id:'80000000-0000-4000-8000-000000000001',state:'preparing',stop_requested:false}
   const domainUnit='crabot-a-'+record.domain_id.replace(/-/g,'')+'.slice'
   const domainPath='/crabot.slice/crabot-a.slice/'+domainUnit
   const role=(name:string)=>({parent:domainUnit.slice(0,-6)+'-'+name+'.slice',cgroup_path:domainPath+'/'+domainUnit.slice(0,-6)+'-'+name+'.slice',memory_bytes:1048576,nano_cpus:250000000,pids:32})
   const plan:OpenSandboxExecutionPlan={version:1,domain_id:record.domain_id,owner:record.owner,execution_id:record.execution_id,commitment_id:record.commitment_id,
     workload_uid:62001,workload_gid:62001,request_json:JSON.stringify({image:{uri:'sha256:'+'c'.repeat(64)},resourceLimits:{disk:'1048576'}}),roles:{work:role('work'),auxiliary:role('auxiliary')}}
-  const files=new Map<string,string>(),descriptors=new Map<number,{data:Buffer;offset:number}>();let next=10
+  const files=new Map<string,string>(securityFiles),descriptors=new Map<number,{data:Buffer;offset:number}>();let next=10
   const directories=new Set([domainPath,...Object.values(plan.roles).map(role=>role.cgroup_path)])
   vi.spyOn(fs,'lstatSync').mockImplementation(file=>{
+    if(securityDirectory.startsWith(String(file)))return {isDirectory:()=>true,uid:0,mode:0o755} as fs.Stats
     if(directories.has(String(file).replace(/^\/sys\/fs\/cgroup/,'')))return {isDirectory:()=>true} as fs.Stats
     throw Object.assign(new Error('missing prepared directory'),{code:'ENOENT'})
   })
   vi.spyOn(fs,'openSync').mockImplementation(file=>{const data=files.get(String(file));if(data===undefined)throw new Error('missing kernel fact');const fd=next++;descriptors.set(fd,{data:Buffer.from(data),offset:0});return fd})
-  vi.spyOn(fs,'fstatSync').mockImplementation(()=>({isFile:()=>true}) as fs.Stats)
+  vi.spyOn(fs,'fstatSync').mockImplementation(()=>({isFile:()=>true,uid:0,mode:0o644,nlink:1,size:18000}) as fs.Stats)
   vi.spyOn(fs,'readSync').mockImplementation(((fd:number,buffer:Buffer,offset:number,length:number)=>{const f=descriptors.get(fd)!;const size=Math.min(length,f.data.length-f.offset);f.data.copy(buffer,offset,f.offset,f.offset+size);f.offset+=size;return size}) as typeof fs.readSync)
   vi.spyOn(fs,'closeSync').mockImplementation(fd=>{descriptors.delete(fd)})
   vi.spyOn(fs,'realpathSync').mockImplementation(file=>String(file))
@@ -43,10 +50,12 @@ function fixture() {
     files.set('/proc/'+pid+'/cgroup','0::'+limit.cgroup_path+'/docker-'+id+'.scope')
     const uid=index?0:62001
     files.set('/proc/'+pid+'/status','Uid:\t'+[uid,uid,uid,uid].join('\t')+'\nGid:\t'+[uid,uid,uid,uid].join('\t')+'\nNoNewPrivs:\t1\nSeccomp:\t2\nCapEff:\t'+(index?'00001000':'00000000'))
-    return {Id:id,Image:'sha256:'+'c'.repeat(64),Config:{User:index?'': '62001:62001',Labels:{...labels,[index?'opensandbox.io/egress-sidecar-for':'opensandbox.io/id']:record.sandbox_id}},
+    files.set('/proc/'+pid+'/attr/current','crabot-sandbox-v1 (enforce)')
+    return {Id:id,AppArmorProfile:'crabot-sandbox-v1',Image:'sha256:'+'c'.repeat(64),Config:{User:index?'': '62001:62001',Labels:{...labels,[index?'opensandbox.io/egress-sidecar-for':'opensandbox.io/id']:record.sandbox_id}},
       State:{Running:true,Pid:pid,Restarting:false,Paused:false},Mounts:index?[]:[{Source:'/bounded/a/work',Destination:'/workspace',RW:true,Type:'bind'}],
       HostConfig:{CgroupParent:limit.parent,Memory:limit.memory_bytes,MemorySwap:limit.memory_bytes,NanoCpus:limit.nano_cpus,PidsLimit:limit.pids,Privileged:false,PidMode:'',IpcMode:'private',AutoRemove:false,
-        RestartPolicy:{Name:'no'},SecurityOpt:['no-new-privileges=true'],CapDrop:['SYS_ADMIN'],CapAdd:index?['NET_ADMIN']:[],LogConfig:{Type:'local',Config:{'max-size':'1m','max-file':'2'}},
+        RestartPolicy:{Name:'no'},SecurityOpt:['no-new-privileges=true','apparmor=crabot-sandbox-v1',
+          'seccomp='+securityFiles.get(path.join(securityDirectory,index?'seccomp-base.json':'seccomp-work-arm64.json'))],CapDrop:['SYS_ADMIN'],CapAdd:index?['NET_ADMIN']:[],LogConfig:{Type:'local',Config:{'max-size':'1m','max-file':'2'}},
         StorageOpt:{size:'1048576'},NetworkMode:index?'bridge':'container:'+'2'.repeat(64)}}
   })
   const identity=(pid:number)=>({pid,parent:1,owner:pid===456?'0':'62001',started:'boot:'+pid,executable:'/fixed/runtime'})
@@ -112,6 +121,27 @@ describe('Linux native domain observations',()=>{
   })
   it('requires matching engine, native identity, all namespaces, parent and leaf limits, mounts and bounded storage',async()=>{
     const f=fixture();expect(await f.inspect()).toMatchObject({state:'running',creation_settled:false,ownership_verified:true,isolation_verified:true,resource_limits_verified:true});expect(f.storage).toHaveBeenCalledOnce()
+  })
+  it.each(['role','apparmor','complain','duplicate','unknown','asset','missing_asset','arch'] as const)('rejects incorrect fixed security %s before input',async changed=>{
+    const f=fixture(),work=f.containers[0]
+    if(changed==='role')work.HostConfig.SecurityOpt[2]=f.containers[1].HostConfig.SecurityOpt[2]
+    if(changed==='apparmor')work.AppArmorProfile='docker-default'
+    if(changed==='complain')f.files.set('/proc/123/attr/current','crabot-sandbox-v1 (complain)')
+    if(changed==='duplicate')work.HostConfig.SecurityOpt.push(work.HostConfig.SecurityOpt[1])
+    if(changed==='unknown')work.HostConfig.SecurityOpt[1]='label=disable'
+    if(changed==='asset')f.files.set(path.join(securityDirectory,'seccomp-work-arm64.json'),'{}')
+    if(changed==='missing_asset')f.files.delete(path.join(securityDirectory,'apparmor.profile'))
+    if(changed==='arch')vi.spyOn(process,'arch','get').mockReturnValue('x64')
+    expect(await f.inspect()).toMatchObject({state:'unknown',ownership_verified:false,isolation_verified:false})
+    expect(f.storage).not.toHaveBeenCalled()
+  })
+  it.each(['uid','writable','links','oversized','special','ancestor','symlink'] as const)('rejects unsafe installed policy %s',async changed=>{
+    const f=fixture()
+    if(changed==='ancestor')vi.spyOn(fs,'lstatSync').mockReturnValue({isDirectory:()=>true,uid:0,mode:0o777} as fs.Stats)
+    else if(changed==='symlink')vi.spyOn(fs,'realpathSync').mockImplementation(file=>String(file).includes('/security/')?'/somewhere/else':String(file))
+    else vi.spyOn(fs,'fstatSync').mockReturnValue({isFile:()=>changed!=='special',uid:changed==='uid'?62001:0,
+      mode:changed==='writable'?0o666:0o644,nlink:changed==='links'?2:1,size:changed==='oversized'?65537:18000} as fs.Stats)
+    expect(await f.inspect()).toMatchObject({state:'unknown',isolation_verified:false})
   })
   it('does not infer stopped from an empty engine list while the original cgroup still has descendants',async()=>{
     const f=fixture();expect(await f.observer.inspect(f.record,f.plan,[])).toMatchObject({state:'unknown',ownership_verified:false})

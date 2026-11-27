@@ -1,9 +1,12 @@
 """No Docker, privileged operations, or network. Real OS qualification is separate."""
 import copy
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
 import sys
+import stat
+import tempfile
 import threading
 import types
 import unittest
@@ -53,6 +56,10 @@ class PolicyTests(unittest.TestCase):
         mock.start(); self.addCleanup(mock.stop)
         mock = patch.object(Path, "is_file", return_value=True)
         mock.start(); self.addCleanup(mock.stop)
+        mock = patch.object(policy, "_security_asset", side_effect=lambda name: (Path(__file__).with_name("security") / name).read_bytes())
+        mock.start(); self.addCleanup(mock.stop)
+        mock = patch.object(policy.os, "uname", return_value=types.SimpleNamespace(machine="aarch64"))
+        mock.start(); self.addCleanup(mock.stop)
         docker_types = types.ModuleType("docker.types")
         docker_types.LogConfig = lambda **kwargs: kwargs
         mock = patch.dict(sys.modules, {"docker": types.ModuleType("docker"), "docker.types": docker_types})
@@ -64,10 +71,11 @@ class PolicyTests(unittest.TestCase):
                   "crabot.runtime_id": "runtime-" + owner, "crabot.commitment_id": "commit-" + owner, "opensandbox.io/id": domain}
         limits = role(owner)
         host = {"CgroupParent": limits["parent"], "Memory": limits["memory_bytes"], "MemorySwap": limits["memory_bytes"],
-                "NanoCpus": limits["nano_cpus"], "PidsLimit": limits["pids"], "SecurityOpt": ["no-new-privileges=true"],
+                "NanoCpus": limits["nano_cpus"], "PidsLimit": limits["pids"], "SecurityOpt": ["no-new-privileges=true", "apparmor=" + policy.APPARMOR_PROFILE,
+                "seccomp=" + json.dumps(policy._security_policy("work"))],
                 "CapDrop": ["SYS_ADMIN"], "LogConfig": {"Type": "local", "Config": {"max-size": "1m", "max-file": "2"}}}
         return types.SimpleNamespace(reload=lambda: None, name="sandbox-" + domain,
-                                     attrs={"Config": {"Labels": labels, "User": "62001:62001" if owner == "a" else "62002:62002"}, "HostConfig": host, "State": {"Pid": 0}})
+                                     attrs={"Config": {"Labels": labels, "User": "62001:62001" if owner == "a" else "62002:62002"}, "HostConfig": host, "State": {"Pid": 0, "Status": "created"}, "AppArmorProfile": ""})
 
     def test_one_server_keeps_parallel_thread_plans_separate(self):
         barrier = threading.Barrier(2)
@@ -120,6 +128,49 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "anchor mismatch"): policy.host_config("auxiliary", {"binds": ["other:/opt/opensandbox:rw"]})
         self.assertIn("NET_ADMIN", policy.host_config("work", {})["cap_drop"])
 
+    def test_upstream_cannot_supply_or_duplicate_a_fixed_security_policy(self):
+        policy.bind({"crabot.domain_id": DOMAINS[0]}, "sandbox-a")
+        for options in [["seccomp={}"], ["apparmor=docker-default"], ["label=disable"],
+                        ["no-new-privileges=false"], ["no-new-privileges=true"] * 2]:
+            with self.subTest(options=options), self.assertRaises(RuntimeError):
+                policy.host_config("work", {"security_opt": options})
+
+    def test_all_three_roles_apply_the_exact_fixed_profile_without_extra_browser_rights_for_helpers(self):
+        policy.bind({"crabot.domain_id": DOMAINS[0]}, "sandbox-a")
+        original = {"security_opt": ["no-new-privileges=true"]}
+        work = policy.host_config("work", original)
+        for role in ("work", "auxiliary", "infrastructure"):
+            kwargs = {"binds": ["opensandbox-runtime-sandbox-a:/opt/opensandbox:rw"]} if role == "auxiliary" else original
+            actual = policy.host_config(role, kwargs)
+            self.assertEqual(actual["security_opt"][:2], ["no-new-privileges=true", "apparmor=" + policy.APPARMOR_PROFILE])
+            self.assertEqual(json.loads(actual["security_opt"][2][8:]), policy._security_policy(role))
+            self.assertEqual(len(json.loads(actual["security_opt"][2][8:])["syscalls"]), 66 if role == "work" else 60)
+        self.assertEqual(original, {"security_opt": ["no-new-privileges=true"]})
+        self.assertEqual(len(work["security_opt"]), 3)
+
+    def test_readback_rejects_wrong_role_duplicate_policy_and_wrong_runtime_enforcement(self):
+        for kind in ("role", "duplicate", "unknown", "numeric_boolean", "label", "complain"):
+            with self.subTest(kind=kind):
+                c = self.container("a", DOMAINS[0]); options = c.attrs["HostConfig"]["SecurityOpt"]
+                if kind == "role": options[2] = "seccomp=" + json.dumps(policy._security_policy("auxiliary"))
+                if kind == "duplicate": options.append(options[1])
+                if kind == "unknown": options[1] = "label=disable"
+                if kind == "numeric_boolean":
+                    profile = policy._security_policy("work"); profile["defaultErrnoRet"] = True
+                    options[2] = "seccomp=" + json.dumps(profile)
+                if kind in ("label", "complain"):
+                    c.attrs["State"]["Pid"] = 123
+                    c.attrs["AppArmorProfile"] = "docker-default" if kind == "label" else policy.APPARMOR_PROFILE
+                with patch.object(Path, "read_text", return_value=policy.APPARMOR_PROFILE + " (complain)"), self.assertRaises(RuntimeError):
+                    policy.verify(c, "work")
+
+    def test_unknown_arch_and_missing_asset_are_not_silently_replaced(self):
+        policy.bind({"crabot.domain_id": DOMAINS[0]}, "sandbox-a")
+        with patch.object(policy.os, "uname", return_value=types.SimpleNamespace(machine="x86_64")), self.assertRaises(RuntimeError):
+            policy.host_config("work", {})
+        with patch.object(policy, "_security_asset", side_effect=FileNotFoundError), self.assertRaises(FileNotFoundError):
+            policy.host_config("work", {})
+
     def test_restore_checks_each_own_plan_and_rejects_relabelled_foreign_resources(self):
         containers = [self.container(owner, domain) for owner, domain in zip("ab", DOMAINS)]
         service = types.SimpleNamespace(docker_client=types.SimpleNamespace(containers=types.SimpleNamespace(list=lambda **kwargs: containers)))
@@ -140,8 +191,54 @@ class PolicyTests(unittest.TestCase):
             container = self.container("a", DOMAINS[0]); container.attrs["HostConfig"].update(change)
             with self.assertRaises(RuntimeError): policy.verify(container, "work")
         container = self.container("a", DOMAINS[0]); container.attrs["State"]["Pid"] = 123
-        with patch.object(Path, "read_text", autospec=True, side_effect=lambda file: "Uid:\t62001\t62001\t62001\t62001\n" if file.name == "status" else "0::/foreign.slice/docker-x.scope\n"):
+        container.attrs["AppArmorProfile"] = policy.APPARMOR_PROFILE
+        def read(file):
+            if file.name == "status": return "Uid:\t62001\t62001\t62001\t62001\n"
+            if file.name == "current": return policy.APPARMOR_PROFILE + " (enforce)"
+            return "0::/foreign.slice/docker-x.scope\n"
+        with patch.object(Path, "read_text", autospec=True, side_effect=read):
             with self.assertRaisesRegex(RuntimeError, "escaped"): policy.verify(container, "work", running=True)
+
+
+class SecurityAssetTests(unittest.TestCase):
+    def test_fixed_assets_preserve_every_base_rule_and_only_append_the_documented_six(self):
+        directory = Path(__file__).with_name("security")
+        base = json.loads((directory / "seccomp-base.json").read_text())
+        work = json.loads((directory / "seccomp-work-arm64.json").read_text())
+        derivation = json.loads((directory / "DERIVATION.json").read_text())
+        self.assertEqual(len(base["syscalls"]), 60)
+        self.assertEqual(len(derivation["additional_rules"]), 6)
+        self.assertEqual({**base, "syscalls": base["syscalls"] + derivation["additional_rules"]}, work)
+        self.assertIn("Modified by Crabot", work["syscalls"][-6]["comment"])
+        for name, digest in policy.SECURITY_ASSETS.items():
+            self.assertEqual(hashlib.sha256((directory / name).read_bytes()).hexdigest(), digest)
+        self.assertIn('profile "crabot-sandbox-v1"', (directory / "apparmor.profile").read_text())
+
+    def test_asset_reader_enforces_fixed_bytes_and_root_file_metadata(self):
+        original_fstat = policy.os.fstat
+        directory_info = types.SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
+        with tempfile.TemporaryDirectory(prefix="crabot-security-") as temporary:
+            root = Path(temporary).resolve(); (root / "security").mkdir()
+            target = root / "security/seccomp-base.json"
+            target.write_bytes((Path(__file__).with_name("security") / target.name).read_bytes())
+            metadata = {"st_mode": stat.S_IFREG | 0o644, "st_uid": 0, "st_nlink": 1, "st_size": target.stat().st_size}
+            def fstat(fd):
+                original_fstat(fd)
+                return types.SimpleNamespace(**metadata)
+            with patch.object(policy, "__file__", str(root / "crabot_policy.py")), patch.object(Path, "lstat", return_value=directory_info), patch.object(policy.os, "fstat", side_effect=fstat):
+                self.assertEqual(policy._security_asset(target.name), target.read_bytes())
+                for field, value in (("st_uid", 62001), ("st_mode", stat.S_IFREG | 0o666), ("st_mode", stat.S_IFIFO | 0o600), ("st_nlink", 2), ("st_size", 65537)):
+                    old = metadata[field]; metadata[field] = value
+                    with self.subTest(field=field, value=value), self.assertRaises(RuntimeError): policy._security_asset(target.name)
+                    metadata[field] = old
+                target.write_text("{}")
+                with self.assertRaisesRegex(RuntimeError, "digest"): policy._security_asset(target.name)
+                target.unlink()
+                with self.assertRaises(FileNotFoundError): policy._security_asset(target.name)
+
+    def test_writable_ancestor_is_not_a_valid_installed_policy(self):
+        with patch.object(Path, "lstat", return_value=types.SimpleNamespace(st_mode=stat.S_IFDIR | 0o777, st_uid=0)):
+            with self.assertRaisesRegex(RuntimeError, "directory"): policy._security_asset("seccomp-base.json")
 
 
 if __name__ == "__main__":
