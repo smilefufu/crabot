@@ -9,7 +9,7 @@ interface Native {
   inspectProcessArguments(pid: number): string[]
 }
 type Failure = 'PROCESS_CHANGED' | 'CONTROL_NAMESPACE' | 'MOUNT_VIEW' | 'BACKEND_NAMESPACE' | 'LISTENER_EXPOSED'
-  | 'SERVER_LISTENER_MISSING' | 'UPLINK_PRIVILEGES' | 'UPLINK_ARGUMENTS' | 'OBSERVATION_UNAVAILABLE'
+  | 'SERVER_LISTENER_MISSING' | 'BACKEND_PRIVILEGES' | 'UPLINK_PRIVILEGES' | 'UPLINK_ARGUMENTS' | 'OBSERVATION_UNAVAILABLE'
 class NetworkFailure extends Error { constructor(readonly reason: Failure) { super(reason) } }
 const fail = (reason: Failure): never => { throw new NetworkFailure(reason) }
 const same = (a: WorkerProcessIdentity, b: WorkerProcessIdentity | null) => !!b && a.pid === b.pid && a.parent === b.parent
@@ -45,6 +45,14 @@ function read(file: string, max: number): string {
     if (length > max) return fail('OBSERVATION_UNAVAILABLE')
     return bytes.subarray(0, length).toString('utf8').trim()
   } finally { fs.closeSync(fd) }
+}
+function processStatus(pid:number):Map<string,string> {
+  const status=new Map<string,string>()
+  for(const line of read('/proc/'+pid+'/status',16384).split('\n')) {
+    const at=line.indexOf(':');if(at<1||status.has(line.slice(0,at)))return fail('OBSERVATION_UNAVAILABLE')
+    status.set(line.slice(0,at),line.slice(at+1).trim())
+  }
+  return status
 }
 function loopback(address: string, ipv6: boolean): boolean {
   const little = endianness() === 'LE', v4 = (a: string) => little ? a.endsWith('7F') : a.startsWith('7F')
@@ -117,6 +125,12 @@ export class LinuxExecutionManagementNetwork {
         if (namespace(p.pid, 'net') !== this.network) return fail('BACKEND_NAMESPACE')
         if (namespace(p.pid, 'mnt') !== this.mount) return fail('MOUNT_VIEW')
       }
+      const status=processStatus(peers[0].pid)
+      if(status.get('Uid')?.split(/\s+/).join(',')!=='0,0,0,0'||status.get('NoNewPrivs')!=='1'
+        ||['CapEff','CapPrm','CapInh','CapBnd','CapAmb'].some(key=>{
+          const value=status.get(key)
+          return !/^[a-f0-9]{16}$/.test(value??'')||(BigInt('0x'+value)&(1n<<33n))!==0n
+        })||read('/proc/'+peers[0].pid+'/attr/current',1024)!=='unconfined')return fail('BACKEND_PRIVILEGES')
       listeners(peers[1], port)
       for (const p of peers) this.original(p)
       this.foundation()
@@ -128,11 +142,7 @@ export class LinuxExecutionManagementNetwork {
       if (!Number.isSafeInteger(uid) || uid < 1 || uid > 0xfffffffe || !Number.isSafeInteger(gid) || gid < 1 || gid > 0xfffffffe) return fail('UPLINK_PRIVILEGES')
       const p = peer(original, String(uid));this.original(p)
       if (namespace(p.pid, 'net') !== this.hostNetwork) return fail('BACKEND_NAMESPACE')
-      const status = new Map<string, string>()
-      for (const line of read('/proc/' + p.pid + '/status', 16384).split('\n')) {
-        const at = line.indexOf(':');if (at < 1 || status.has(line.slice(0, at))) return fail('OBSERVATION_UNAVAILABLE')
-        status.set(line.slice(0, at), line.slice(at + 1).trim())
-      }
+      const status=processStatus(p.pid)
       if (status.get('Uid')?.split(/\s+/).join(',') !== [uid, uid, uid, uid].join(',')
         || status.get('Gid')?.split(/\s+/).join(',') !== [gid, gid, gid, gid].join(',') || status.get('Groups') !== ''
         || status.get('NoNewPrivs') !== '1' || status.get('Seccomp') !== '2'

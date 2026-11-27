@@ -14,6 +14,7 @@ function fixture() {
   vi.mocked(endianness).mockReturnValue('LE')
   const make = (pid: number, owner = '0'): WorkerProcessIdentity => ({ pid, parent: 1, owner, started: 'original-' + pid, executable: '/fixed/program-' + pid })
   const control = make(process.pid), anchor = make(1100), engine = make(1101), server = make(1102), uplink = make(1103, '62003')
+  const enginePid=engine.pid
   const peers = new Map([control, anchor, engine, server, uplink].map(p => [p.pid, { ...p }]))
   const namespaces = new Map<string, { dev: bigint; ino: bigint }>()
   for (const pid of [1, ...peers.keys()]) for (const kind of ['net', 'mnt']) {
@@ -22,6 +23,9 @@ function fixture() {
   const status = new Map([['Uid', '62003\t62003\t62003\t62003'], ['Gid', '62003\t62003\t62003\t62003'], ['Groups', ''],
     ['NoNewPrivs', '1'], ['Seccomp', '2'], ...['CapEff', 'CapPrm', 'CapInh', 'CapBnd', 'CapAmb'].map(k => [k, '0000000000000000'])] as [string, string][])
   const files = new Map([['/proc/self/net/tcp', header + row()], ['/proc/self/net/tcp6', header]])
+  const engineStatus=new Map([['Uid','0\t0\t0\t0'],['NoNewPrivs','1'],
+    ...['CapEff','CapPrm','CapInh','CapBnd','CapAmb'].map(key=>[key,'000001fdffffffff'])] as [string,string][])
+  files.set('/proc/'+engine.pid+'/attr/current','unconfined')
   const links = new Map([['0', '/dev/null'], ['1', 'socket:[901]'], ['7', 'socket:[900]']])
   const args = [uplink.executable, '--netns-type=tapfd', '--disable-host-loopback', '--enable-seccomp', '8']
   const native = { inspectProcess: vi.fn((pid: number) => peers.get(pid) ?? null), inspectProcessArguments: vi.fn(() => [...args]) }
@@ -37,7 +41,8 @@ function fixture() {
       const ns = namespaces.get(match[1] + '/' + match[2]);if (!ns) throw new Error('namespace unavailable')
       descriptors.set(fd, { ns: { ...ns }, offset: 0 });return fd
     }
-    const content = name === '/proc/' + uplink.pid + '/status' ? [...status].map(([k, v]) => k + ':\t' + v).join('\n') : files.get(name)
+    const values=name==='/proc/'+uplink.pid+'/status'?status:name==='/proc/'+enginePid+'/status'?engineStatus:null
+    const content=values?[...values].map(([k,v])=>k+':\t'+v).join('\n'):files.get(name)
     if (content === undefined) throw Object.assign(new Error('fixture observation unavailable'), { code: 'ENOENT' })
     descriptors.set(fd, { bytes: Buffer.from(content), offset: 0 });return fd
   })
@@ -53,7 +58,7 @@ function fixture() {
   })
   vi.spyOn(fs, 'readlinkSync').mockImplementation(file => links.get(String(file).split('/').pop()!)!)
   const network = new LinuxExecutionManagementNetwork(native, control, anchor, assertOwner)
-  return { network, control, anchor, engine, server, uplink, peers, namespaces, files, links, args, status, native, assertOwner, descriptors,
+  return { network, control, anchor, engine, server, uplink, peers, namespaces, files, links, args, status, engineStatus, native, assertOwner, descriptors,
     closedDirectories: () => closedDirectories, badProc: () => { procMagic = 1n }, badNs: () => { namespaceMagic = 1n } }
 }
 
@@ -94,6 +99,26 @@ describe('Root management network observations', () => {
     f.namespaces.set(p.pid + '/net', { dev: 4n, ino: 30n })
     expect(f.network.verifyBackend(f.engine, f.server, 18011)).toBe(false);expect(f.network.lastFailure).toBe('BACKEND_NAMESPACE')
     expect(f.network.verifyControl()).toBe(true)
+  })
+  it.each(['CapEff','CapPrm','CapInh','CapBnd','CapAmb','NoNewPrivs','Uid','apparmor','malformed','missing'] as const)('does not qualify an engine with unsafe policy-management field %s',key=>{
+    const f=fixture()
+    if(key.startsWith('Cap'))f.engineStatus.set(key,'000001ffffffffff')
+    else if(key==='apparmor')f.files.set('/proc/'+f.engine.pid+'/attr/current','another-daemon (enforce)')
+    else if(key==='malformed')f.engineStatus.set('CapBnd','not-hex')
+    else if(key==='missing')f.engineStatus.delete('CapBnd')
+    else f.engineStatus.set(key,key==='Uid'?'0\t62001\t0\t0':'0')
+    expect(f.network.verifyBackend(f.engine,f.server,18011)).toBe(false)
+    expect(f.network.lastFailure).toBe('BACKEND_PRIVILEGES')
+    expect(f.network.verifyControl()).toBe(true);expect(f.descriptors.size).toBe(0)
+  })
+  it('reads privileges from the captured original engine instead of a mutable caller object',()=>{
+    const f=fixture(),pid=f.engine.pid
+    f.engineStatus.set('CapBnd','000001ffffffffff')
+    f.files.set('/proc/9999/status','Uid:\t0\t0\t0\t0\nNoNewPrivs:\t1\n'+['CapEff','CapPrm','CapInh','CapBnd','CapAmb'].map(k=>k+':\t0000000000000000').join('\n'))
+    f.files.set('/proc/9999/attr/current','unconfined')
+    f.native.inspectProcess.mockImplementation(value=>{if(value===pid)Object.assign(f.engine,{pid:9999});return f.peers.get(value)??null})
+    expect(f.network.verifyBackend(f.engine,f.server,18011)).toBe(false)
+    expect(f.network.lastFailure).toBe('BACKEND_PRIVILEGES')
   })
   it.each(['00000000', '0100020A', '00000000000000000000000000000000'])('rejects exposed listeners: %s', address => {
     const f = fixture();f.files.set('/proc/self/net/' + (address.length === 32 ? 'tcp6' : 'tcp'), header + row(address))
