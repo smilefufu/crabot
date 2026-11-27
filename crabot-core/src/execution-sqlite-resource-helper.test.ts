@@ -8,6 +8,7 @@ import { runLinuxResourceHelper } from './execution-linux-resource-helper-main.j
 import type { ExecutionPlatformStoreLimits } from './execution-platform-state-types.js'
 import type { LinuxExecutionManagedCoreRecord } from './execution-managed-core-types.js'
 import type { LinuxExecutionControlReclaimRequest } from './execution-control-reclaim-types.js'
+import { LinuxExecutionObjectCapacity } from './execution-linux-object-capacity.js'
 
 const reclaimer = vi.hoisted(() => vi.fn())
 // These tests exercise real SQLite and private transport. Native kernel reclamation has its own tests and qualification.
@@ -37,6 +38,7 @@ function fixture() {
   PrivateExecutionJournal.initialize(directory, resultName, pending)
   PrivateExecutionJournal.initialize(directory, 'core-' + baseline_id + '.json', core)
   const lstat = fs.lstatSync, fstat = fs.fstatSync
+  const objectChecks=vi.spyOn(LinuxExecutionObjectCapacity.prototype,'verifyInHelper').mockImplementation(()=>{})
   vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');vi.spyOn(process, 'getuid').mockReturnValue(0)
   vi.spyOn(fs, 'lstatSync').mockImplementation(((...args: Parameters<typeof fs.lstatSync>) => Object.assign(lstat(...args)!, { uid: 0 })) as typeof fs.lstatSync)
   vi.spyOn(fs, 'fstatSync').mockImplementation(((...args: Parameters<typeof fs.fstatSync>) => Object.assign(fstat(...args), { uid: 0 })) as typeof fs.fstatSync)
@@ -45,7 +47,7 @@ function fixture() {
     return { version: 1, operation_id: input.operation_id, baseline_id: input.slot.baseline_id, helper_invocation_id: 'e'.repeat(32), state: 'ready', memory_current_bytes: 0 }
   })
   return { directory, request, core, file: path.join(directory, 'core-operation-' + baseline_id + '.json'),
-    result: () => JSON.parse(fs.readFileSync(path.join(directory, resultName), 'utf8')) }
+    objectChecks,result: () => JSON.parse(fs.readFileSync(path.join(directory, resultName), 'utf8')) }
 }
 
 describe.skipIf(process.platform === 'win32')('fixed product helper SQLite observation', () => {
@@ -54,6 +56,9 @@ describe.skipIf(process.platform === 'win32')('fixed product helper SQLite obser
     fs.writeFileSync(path.join(f.directory, 'core-' + f.core.baseline_id + '.json'), JSON.stringify({ ...f.core, phase: 'starting' }))
     runLinuxResourceHelper(f.file)
     expect(reclaimer).toHaveBeenCalledOnce()
+    const original=reclaimer.mock.calls[0]
+    original[2]();expect(original[3]()).toBe(true)
+    expect(f.objectChecks.mock.calls).toEqual([['helper'],['control',f.request.slot]])
     expect(f.result().state).toBe('ready')
     expect(fs.readFileSync(database)).toEqual(before)
   })

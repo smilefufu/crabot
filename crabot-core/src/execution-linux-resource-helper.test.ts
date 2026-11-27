@@ -135,6 +135,13 @@ function controlFixture() {
 }
 
 describe('control-only parent reclamation', () => {
+  it('reports a bounded dying Core parent ready only from the object capacity proof',()=>{
+    const f=controlFixture();f.beforeWrite(()=>{})
+    const guard=vi.fn(),ready=vi.fn(()=>true)
+    expect(executeLinuxControlReclaim(f.request,f.current,guard,ready)).toMatchObject({state:'ready'})
+    expect(guard).toHaveBeenCalled();expect(ready).toHaveBeenCalledOnce()
+    expect(f.files.get(f.target+'/cgroup.stat')).toContain('nr_dying_descendants 1')
+  })
   it('reclaims the original idle control parent once without changing limits or work credits', () => {
     const f = controlFixture(), before = { memory: f.parentFacts.MemoryMax, pids: f.parentFacts.TasksMax, description: f.parentFacts.Description }
     expect(executeLinuxControlReclaim(f.request, f.current)).toMatchObject({ state: 'ready', memory_current_bytes: 32768 })
@@ -179,6 +186,17 @@ describe('control-only parent reclamation', () => {
 })
 
 describe('bounded root resource helper kernel operations', () => {
+  it('can activate a new original lease with dying objects only after object checks before writes',()=>{
+    const f=fixture('activate');f.files.set(f.target+'/cgroup.stat','nr_descendants 0\nnr_dying_descendants 5')
+    const guard=vi.fn(()=>{}),result=executeLinuxResourceOperation(f.request,f.current,guard)
+    expect(result.state).toBe('active');expect(guard).toHaveBeenCalled()
+    expect(f.files.get(f.target+'/memory.max')).toBe(String(f.request.slot.parent.memory_bytes+f.request.slot.lease!.resources.memory_bytes))
+  })
+  it('does not mutate a limit when fresh object capacity is refused',()=>{
+    const f=fixture('activate');f.files.set(f.target+'/cgroup.stat','nr_descendants 0\nnr_dying_descendants 5')
+    expect(()=>executeLinuxResourceOperation(f.request,f.current,()=>{throw new Error('CAPACITY_WAIT')})).toThrow('CAPACITY_WAIT')
+    expect(f.writes).toHaveLength(0);expect(f.commands.some(c=>c.args.includes('SetProperties'))).toBe(false)
+  })
   it.each(['activate', 'reclaim'] as const)('keeps %s limits after systemd applies its configuration to a new child', kind => {
     const f = fixture(kind)
     executeLinuxResourceOperation(f.request, f.current)

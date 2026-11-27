@@ -4,6 +4,7 @@ import { execFile } from 'node:child_process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LinuxExecutionManagedCoreLauncher } from './execution-managed-core-launcher.js'
 import type { LinuxExecutionManagedCoreRecord } from './execution-managed-core-types.js'
+import type { LinuxExecutionObjectCapacity } from './execution-linux-object-capacity.js'
 
 vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
 // Native birth validation has separate physical-filesystem/race tests. Here it
@@ -80,7 +81,7 @@ function fixture() {
     value.bytes.copy(bytes, offset, value.offset, value.offset + count);value.offset += count;return count
   }) as typeof fs.readSync)
   vi.spyOn(fs, 'closeSync').mockImplementation(fd => { fds.delete(fd) })
-  const make = () => new LinuxExecutionManagedCoreLauncher(configuration, journal, deps)
+  const make = (objects?:LinuxExecutionObjectCapacity) => new LinuxExecutionManagedCoreLauncher(configuration, journal, {...deps,objects})
   return { make, configuration, journal, deps, calls, writes, parentFacts, files, fds, saved: () => saved,
     failWrite: (phase: string) => { writeFailure = phase }, failCommand: (value: string) => { commandFailure = value },
     revoke: () => { failOwner = true }, replaceParent: () => { parentInode = 999n }, delegate: () => { delegated = true },
@@ -88,6 +89,20 @@ function fixture() {
 }
 
 describe('fixed root managed Core launch slot', () => {
+  it('allows dying Core objects only with fresh capacity and still persists a new original startup',async()=>{
+    const f=fixture(),parent='/sys/fs/cgroup'+f.configuration.launch.parent.cgroup_path
+    f.files.set(parent+'/cgroup.stat','nr_descendants 0\nnr_dying_descendants 2')
+    const objects={verify:vi.fn(async()=>{})},launcher=f.make(objects as unknown as LinuxExecutionObjectCapacity)
+    await launcher.start()
+    expect(objects.verify).toHaveBeenCalledWith('control',{parent:f.configuration.launch.parent,identity:f.configuration.launch.parent_identity})
+    expect(launcher.snapshot()).toMatchObject({phase:'running',birth:{controller:{pid:123}}})
+  })
+  it('does not write starting or dispatch a controller when object capacity is full',async()=>{
+    const f=fixture(),objects={verify:vi.fn(async()=>{throw new Error('CAPACITY_WAIT')})}
+    await expect(f.make(objects as unknown as LinuxExecutionObjectCapacity).start()).rejects.toThrow('CAPACITY_WAIT')
+    expect(f.saved().phase).toBe('idle');expect(f.writes).toHaveLength(0)
+    expect(f.calls.some(call=>call.args.includes('StartTransientUnit'))).toBe(false)
+  })
   it('does not create a Core intent after its request closes during parent preparation', async () => {
     const f = fixture(), launcher = f.make();let current = true
     f.deps.prepareParent.mockImplementation(async () => { current = false;return true })

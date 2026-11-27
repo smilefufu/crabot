@@ -6,6 +6,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { LinuxExecutionResourceHelperPolicy, LinuxExecutionResourceOperationRecord, LinuxExecutionResourceOperationRequest, LinuxExecutionResourceSlot } from './execution-opensandbox-types.js'
 import type { ExecutionDomainRecord } from './execution-domain-types.js'
 import type { LinuxExecutionControlReclaimRequest, LinuxExecutionControlSlot } from './execution-control-reclaim-types.js'
+import type { LinuxExecutionObjectCapacity } from './execution-linux-object-capacity.js'
+import { ExecutionControlError } from './execution-control-protocol.js'
 import { LinuxExecutionSlots } from './execution-linux-slots.js'
 import { LinuxExecutionResourceSupervisor } from './execution-linux-resource-supervisor.js'
 import type { ExecutionPlatformState, ExecutionPlatformStateChange } from './execution-platform-state.js'
@@ -154,8 +156,8 @@ function fixture(kind: 'activate' | 'reclaim' = 'activate') {
     } catch (error) { return callback(error as Error, '', '') }
   }) as typeof execFile)
   const controls: LinuxExecutionControlSlot[] = []
-  const open = (store?: ExecutionPlatformState) => {
-    backingStore = store;return new LinuxExecutionResourceSupervisor(state, slots, policy, controls, store)
+  const open = (store?: ExecutionPlatformState,objects?:LinuxExecutionObjectCapacity) => {
+    backingStore = store;return new LinuxExecutionResourceSupervisor(state, slots, policy, controls, store,objects)
   }
   return { state, slot, record, slots, policy, files, unitFacts, commands, phases, dispatchFile, json, open,
     mode: (next: typeof mode) => { mode = next }, failPhase: (next: string | null) => { failedPhase = next },
@@ -373,6 +375,31 @@ describe('durable bounded native resource supervisor', () => {
     await expect(supervisor.verifyFloor(f.record)).rejects.toThrow('OUTCOME_UNKNOWN')
   })
 
+  it('allows an already sealed empty work position with dying objects only after fresh object capacity',async()=>{
+    const f=fixture('reclaim'),objects={inventory:vi.fn(),verify:vi.fn(async()=>{})}
+    const supervisor=f.open(undefined,objects as unknown as LinuxExecutionObjectCapacity),result=await supervisor.run(f.record,'reclaim')
+    f.slot.lease!.state='sealed';f.slot.lease!.resource_floor=result.resource_floor
+    f.files.set(f.target+'/memory.current','16384');f.files.set(f.target+'/cgroup.stat','nr_descendants 0\nnr_dying_descendants 5')
+    expect(await supervisor.verifyFloor(f.record)).toMatchObject({floor:{memory_current_bytes:16384},reusable:true})
+    expect(objects.verify).toHaveBeenCalledWith('work',expect.objectContaining({baseline_id:f.slot.baseline_id}))
+    objects.verify.mockRejectedValue(new ExecutionControlError('CAPACITY_WAIT'))
+    expect(await supervisor.verifyFloor(f.record)).toMatchObject({floor:{memory_current_bytes:16384},reusable:false})
+  })
+  it('does not oversubscribe helpers while the first original request awaits capacity observation',async()=>{
+    const f=fixture(),other=f.another();let release!:()=>void
+    const objects={inventory:vi.fn(),verify:vi.fn(()=>new Promise<void>(resolve=>{release=resolve}))}
+    const supervisor=f.open(undefined,objects as unknown as LinuxExecutionObjectCapacity),first=supervisor.run(f.record,'activate')
+    await expect(supervisor.run(other,'activate')).rejects.toThrow('CAPACITY_WAIT')
+    objects.verify.mockImplementation(async()=>{});release();await first
+    expect(f.commands.filter(c=>c.file==='/usr/bin/systemd-run')).toHaveLength(1)
+  })
+  it('does not create a reclaim helper for a control position already within B and bounded object capacity',async()=>{
+    const f=fixture(),c=f.control(),objects={inventory:vi.fn(),verify:vi.fn(async()=>{})}
+    const supervisor=f.open(undefined,objects as unknown as LinuxExecutionObjectCapacity)
+    await supervisor.prepareControl(c.slot.baseline_id)
+    expect(objects.verify).toHaveBeenCalledWith('control',c.slot)
+    expect(f.commands.some(call=>call.file==='/usr/bin/systemd-run')).toBe(false)
+  })
   it('does not confuse a retired previous lease receipt with the replacement activation',async()=>{
     const f=fixture(),supervisor=f.open();await supervisor.run(f.record,'activate')
     f.slot.lease!.lease_id='c0000000-0000-4000-8000-000000000002'

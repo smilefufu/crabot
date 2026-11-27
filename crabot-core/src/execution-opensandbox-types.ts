@@ -27,6 +27,7 @@ export interface OpenSandboxPlatformPolicy {
   docker_host: string
   plans_directory: string
   infrastructure: ExecutionBackendRoleLimit
+  object_capacity_file: string
 }
 
 export interface OpenSandboxCreationRecord {

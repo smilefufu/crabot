@@ -93,7 +93,7 @@ function helperIdentity(helper: LinuxExecutionResourceHelper, operation_id: stri
 
 /** Runs only in the fixed root helper's already limited service, never in the control event loop. */
 export function executeLinuxResourceOperation(request: LinuxExecutionResourceOperationRequest,
-  assertCurrent: () => void): LinuxExecutionResourceOperationResult {
+  assertCurrent: () => void,assertObjects?:()=>void): LinuxExecutionResourceOperationResult {
   if (process.platform !== 'linux' || process.getuid?.() !== 0 || request?.version !== 1 || !controlUuid(request.operation_id)
     || !['activate', 'reclaim'].includes(request.kind)) return fail()
   const slot = request.slot, lease = slot?.lease, helper = request.helper
@@ -119,12 +119,13 @@ export function executeLinuxResourceOperation(request: LinuxExecutionResourceOpe
     const dying = stats.get('nr_dying_descendants')
     if (facts.get('Job') !== '' || facts.get('ControlGroup') !== slot.parent.cgroup_path || facts.get('InvocationID') !== identity.invocation_id
       || events.get('populated') !== '0' || stats.get('nr_descendants') !== '0' || dying === undefined || !/^(0|[1-9][0-9]*)$/.test(dying)
-      || !Number.isSafeInteger(Number(dying)) || request.kind === 'activate' && dying !== '0'
+      || !Number.isSafeInteger(Number(dying)) || request.kind === 'activate' && dying !== '0' && !assertObjects
       || ![String(slot.parent.memory_bytes), String(memory)].includes(facts.get('MemoryMax') ?? '')
       || ![String(slot.parent.pids), String(pids)].includes(facts.get('TasksMax') ?? '')
       || ![slot.parent.memory_bytes, memory].includes(number(target + '/memory.max'))
       || ![slot.parent.pids, pids].includes(number(target + '/pids.max')) || read(target + '/memory.swap.max', 128) !== '0') return fail()
     cpu(target, slot.parent.nano_cpus)
+    if(assertObjects&&assertObjects()!==undefined)return fail()
     assertCurrent()
     if (fs.statSync(target, { bigint: true }).ino.toString() !== identity.cgroup_inode) return fail()
     return number(target + '/memory.current')
@@ -178,7 +179,8 @@ export function executeLinuxResourceOperation(request: LinuxExecutionResourceOpe
 }
 
 /** Control cleanup has no work lease, limit mutation, manager setter or credit return. */
-export function executeLinuxControlReclaim(request: LinuxExecutionControlReclaimRequest, assertCurrent: () => void): LinuxExecutionControlReclaimResult {
+export function executeLinuxControlReclaim(request: LinuxExecutionControlReclaimRequest, assertCurrent: () => void,
+  assertObjects?:()=>void,objectsReady?:()=>boolean): LinuxExecutionControlReclaimResult {
   if (process.platform !== 'linux' || process.getuid?.() !== 0 || request?.version !== 1 || request.kind !== 'reclaim_control'
     || !controlUuid(request.operation_id) || Object.keys(request).sort().join(',') !== 'helper,kind,operation_id,slot,version') return fail()
   const slot = copyExecutionControlSlot(request.slot), { invocation, timeout } = helperIdentity(request.helper, request.operation_id)
@@ -204,6 +206,7 @@ export function executeLinuxControlReclaim(request: LinuxExecutionControlReclaim
     return { memory: number(target + '/memory.current'), dying: dying! }
   }
   const before = verify()
+  if(assertObjects&&assertObjects()!==undefined)return fail()
   if (before.memory > 0) {
     verify()
     const fd = fs.openSync(target + '/memory.reclaim', fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
@@ -215,6 +218,8 @@ export function executeLinuxControlReclaim(request: LinuxExecutionControlReclaim
     } finally { fs.closeSync(fd) }
   }
   const after = verify()
+  const ready=objectsReady?objectsReady()===true:after.dying==='0'
+  assertCurrent()
   return { version: 1, operation_id: request.operation_id, baseline_id: slot.baseline_id, helper_invocation_id: invocation,
-    state: after.memory <= slot.parent.memory_bytes && after.dying === '0' ? 'ready' : 'reclaiming', memory_current_bytes: after.memory }
+    state: after.memory <= slot.parent.memory_bytes && ready ? 'ready' : 'reclaiming', memory_current_bytes: after.memory }
 }

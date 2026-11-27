@@ -60,6 +60,8 @@ class PolicyTests(unittest.TestCase):
         mock.start(); self.addCleanup(mock.stop)
         mock = patch.object(policy.os, "uname", return_value=types.SimpleNamespace(machine="aarch64"))
         mock.start(); self.addCleanup(mock.stop)
+        mock = patch.object(policy, "_object_capacity", return_value=None)
+        mock.start(); self.addCleanup(mock.stop)
         docker_types = types.ModuleType("docker.types")
         docker_types.LogConfig = lambda **kwargs: kwargs
         mock = patch.dict(sys.modules, {"docker": types.ModuleType("docker"), "docker.types": docker_types})
@@ -239,6 +241,71 @@ class SecurityAssetTests(unittest.TestCase):
     def test_writable_ancestor_is_not_a_valid_installed_policy(self):
         with patch.object(Path, "lstat", return_value=types.SimpleNamespace(st_mode=stat.S_IFDIR | 0o777, st_uid=0)):
             with self.assertRaisesRegex(RuntimeError, "directory"): policy._security_asset("seccomp-base.json")
+
+
+class ObjectCapacityTests(unittest.TestCase):
+    def setUp(self):
+        policy._object_capacity_original = None
+        self.addCleanup(setattr, policy, "_object_capacity_original", None)
+        self.boot = "b0000000-0000-4000-8000-000000000001"
+        self.profile = {"version": 1, "producer": "opensandbox-1.2.1-crabot-v1", "max_work_slots": 2,
+                        "max_control_slots": 2, "max_helpers": 2, "work_max_descendants": 12, "control_max_descendants": 4}
+        self.files = {"/proc/sys/kernel/random/boot_id": self.boot}
+        self.facts, self.inodes = {}, {}
+        for role, unit, group, inode, maximum in [("platform", "crabot.slice", "/crabot.slice", "101", 96),
+                ("infrastructure", "crabot-infra.slice", "/crabot.slice/crabot-infra.slice", "102", 16),
+                ("helpers", "crabot-helpers.slice", "/crabot.slice/crabot-helpers.slice", "103", 8)]:
+            self.profile[role] = {"parent": unit, "cgroup_path": group, "identity": {"boot_id": self.boot,
+                "cgroup_inode": inode, "invocation_id": "a" * 32}, "max_descendants": maximum}
+            self.files["/sys/fs/cgroup" + group + "/cgroup.max.descendants"] = str(maximum)
+            self.files["/sys/fs/cgroup" + group + "/cgroup.stat"] = "nr_descendants 0\nnr_dying_descendants 0"
+            self.inodes["/sys/fs/cgroup" + group] = int(inode)
+            self.facts[unit] = {"Id": unit, "LoadState": "loaded", "Transient": "yes", "FragmentPath": "/run/systemd/transient/" + unit,
+                               "ControlGroup": group, "InvocationID": "a" * 32, "Job": ""}
+        def private(_path, maximum):
+            self.assertEqual(maximum, 8192)
+            return copy.deepcopy(self.profile), hashlib.sha256(json.dumps(self.profile, sort_keys=True).encode()).hexdigest()
+        def query(args, **kwargs):
+            self.assertEqual(args[:2], ["/usr/bin/systemctl", "show"])
+            self.assertEqual(kwargs["timeout"], 5)
+            return types.SimpleNamespace(stdout=("\n".join(k + "=" + v for k, v in self.facts[args[2]].items())).encode(), stderr=b"")
+        def metadata(path):
+            file = str(path).startswith("/run/systemd/transient/")
+            return types.SimpleNamespace(st_mode=(stat.S_IFREG | 0o600) if file else (stat.S_IFDIR | 0o755),
+                                         st_uid=0, st_nlink=1, st_size=10)
+        mocks = [patch.object(policy, "platform", return_value={"object_capacity_file": "/root/state/object-capacity.json"}),
+                 patch.object(policy, "_private_json", side_effect=private),
+                 patch.object(policy, "_object_read", side_effect=lambda file: self.files[str(file)]),
+                 patch.object(policy.subprocess, "run", side_effect=query), patch.object(Path, "resolve", lambda path, **_kwargs: path),
+                 patch.object(Path, "lstat", side_effect=None, autospec=True),
+                 patch.object(Path, "stat", autospec=True, side_effect=lambda path: types.SimpleNamespace(st_ino=self.inodes[str(path)]))]
+        for mock in mocks:
+            value = mock.start(); self.addCleanup(mock.stop)
+            if mock.attribute == "lstat": value.side_effect = metadata
+
+    def test_three_scopes_reserve_the_same_fixed_future_costs_as_root(self):
+        for role, reserve in [("platform", 31), ("infrastructure", 5), ("helpers", 2)]:
+            scope = self.profile[role]
+            path = "/sys/fs/cgroup" + scope["cgroup_path"] + "/cgroup.stat"
+            self.files[path] = f"nr_descendants 1\nnr_dying_descendants {scope['max_descendants'] - reserve - 1}"
+            policy._object_capacity()
+            self.files[path] = f"nr_descendants 1\nnr_dying_descendants {scope['max_descendants'] - reserve}"
+            with self.subTest(role=role), self.assertRaisesRegex(RuntimeError, "exhausted"): policy._object_capacity()
+            self.files[path] = "nr_descendants 0\nnr_dying_descendants 0"
+
+    def test_unknown_counts_and_manager_replacement_cannot_be_accepted(self):
+        path = "/sys/fs/cgroup/crabot.slice/cgroup.stat"
+        for text in ["nr_descendants 0", "nr_descendants 0\nnr_descendants 0\nnr_dying_descendants 0",
+                     "nr_descendants -1\nnr_dying_descendants 0", "nr_descendants 0\nnr_dying_descendants 9007199254740992"]:
+            self.files[path] = text
+            with self.subTest(text=text), self.assertRaises(RuntimeError): policy._object_capacity()
+        self.files[path] = "nr_descendants 0\nnr_dying_descendants 0"
+        self.facts["crabot.slice"]["InvocationID"] = "b" * 32
+        with self.assertRaisesRegex(RuntimeError, "manager identity"): policy._object_capacity()
+
+    def test_changed_capacity_source_is_not_silently_reloaded(self):
+        policy._object_capacity(); self.profile["work_max_descendants"] = 20
+        with self.assertRaisesRegex(RuntimeError, "source changed"): policy._object_capacity()
 
 
 if __name__ == "__main__":

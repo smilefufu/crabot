@@ -31,6 +31,7 @@ import { SqliteExecutionDomainRegistry } from './sqlite-execution-domain-registr
 import { SqliteExecutionRecordJournal } from './sqlite-execution-record-journal.js'
 import { LinuxExecutionInstanceProvisioner } from './execution-linux-instance-provisioner.js'
 import type { LinuxExecutionAccount } from './execution-linux-resources.js'
+import { LinuxExecutionObjectCapacity } from './execution-linux-object-capacity.js'
 
 type CoreConfiguration = ConstructorParameters<typeof LinuxExecutionManagedCoreLauncher>[0]
 type Account = CoreConfiguration['account']
@@ -115,7 +116,8 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
     const slots = new LinuxExecutionSlots(c.state, ledger, c.work_slots, storage.kind === 'sqlite' ? c.helper.slots_max_bytes : storage.records.slot_bytes, store)
     const controls = c.controls.map(item => ({ baseline_id: item.baseline_id, instance_id: item.instance_id, uid: item.account.uid,
       parent: item.launch.parent, identity: item.launch.parent_identity }))
-    const supervisor = new LinuxExecutionResourceSupervisor(c.state, slots, c.helper, controls, store)
+    const objects=store?new LinuxExecutionObjectCapacity(c.state,assertOwner):undefined
+    const supervisor = new LinuxExecutionResourceSupervisor(c.state, slots, c.helper, controls, store,objects)
     const launchers = new Map<number, LinuxExecutionManagedCoreLauncher>()
     const bindings = new Map<number, SharedConfiguration['controls'][number]>()
     const unavailable = new Map<number, 'OWNER_UNVERIFIED' | 'CONTROL_UNVERIFIED'>()
@@ -147,7 +149,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
           native: d.native, ledger, assertOwner, qualifyInstallation: async () => {
             assertControlProtection();store?.assertAvailable();const qualified = await d.qualifyInstallation()
             assertControlProtection();store?.assertAvailable();return qualified
-          }, verifyAccount,
+          }, verifyAccount,objects,
           prepareParent: async (record, launch) => {
             assertControlProtection()
             if (record.baseline_id !== item.baseline_id || !isDeepStrictEqual(launch, item.launch)) throw new ExecutionControlError('NOT_READY')
@@ -189,6 +191,10 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       if (!stateAvailable()) return { state: 'not_ready', reason_codes: ['STORAGE_UNAVAILABLE'] }
       if (network.verifyControl() !== true) return { state: 'not_ready', reason_codes: ['CONTROL_UNVERIFIED'] }
       if (status.state !== 'ready') return status
+      if(objects) {
+        try{await objects.verifyProtection()}catch{assertOwner();store?.assertAvailable();return {state:'not_ready',reason_codes:['BACKEND_UNAVAILABLE']}}
+        assertOwner();store?.assertAvailable()
+      }
       const roles = d.network.backend()
       assertOwner()
       if (!roles || network.verifyBackend(roles.engine, roles.server, c.platform.port) !== true
@@ -209,9 +215,20 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
         resolve: uid => {
           const plan = d.provisioning!.resolve(uid)
           if (!verifyAccount(plan.account)) throw new ExecutionControlError('NOT_READY')
+          const controls=new Set([...bindings.values()].map(c=>c.instance_id))
+          for(const row of store.list('provision'))controls.add(row.instance_id)
+          for(const row of store.list('control_slot'))controls.add(row.instance_id)
+          controls.add(plan.instance_id)
+          const baselines=new Set(store.list('baseline').map(b=>b.baseline_id))
+          for(const row of plan.baselines)baselines.add(row.baseline_id)
+          objects?.inventory(baselines.size-controls.size,controls.size,c.helper.max_in_flight)
           return plan
         },
-        qualify: async () => { assertControlProtection();const ok = await d.qualifyInstallation();assertControlProtection();return ok },
+        qualify: async () => {
+          assertControlProtection();const ok=await d.qualifyInstallation();assertControlProtection()
+          if(ok===true)await objects?.verify('provision')
+          assertControlProtection();return ok
+        },
         stage: (plan, prepared) => {
           if (!verifyAccount(plan.account)) throw new ExecutionControlError('NOT_READY')
           const parent = plan.resources.parent.cgroup_path

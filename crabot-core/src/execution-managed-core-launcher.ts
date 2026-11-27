@@ -11,6 +11,7 @@ import { LinuxExecutionManagedCoreAuthority } from './execution-managed-core-aut
 import type { PrivateExecutionJournal } from './private-execution-journal.js'
 import { copyLinuxResourceIdentity } from './execution-resource-floor.js'
 import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
+import type { LinuxExecutionObjectCapacity } from './execution-linux-object-capacity.js'
 
 interface Account { uid: number; gid: number; user: string; home: string; data_dir: string; port_offset: number; enabled: boolean; autostart: boolean }
 interface Native {
@@ -34,6 +35,7 @@ interface Dependencies {
   qualifyInstallation(): Promise<boolean>
   verifyAccount(account: Account): boolean
   prepareParent(record: LinuxExecutionManagedCoreRecord, launch: Configuration['launch']): Promise<boolean>
+  objects?: LinuxExecutionObjectCapacity
 }
 const env = { PATH: '/usr/bin:/bin', LANG: 'C', SYSTEMD_COLORS: '0', SYSTEMD_PAGER: 'cat' }
 const positive = (value: number) => Number.isSafeInteger(value) && value > 0
@@ -268,6 +270,8 @@ export class LinuxExecutionManagedCoreLauncher {
     if (actual.get('LoadState') !== 'loaded' || actual.get('Transient') !== 'yes'
       || actual.get('FragmentPath') !== '/run/systemd/transient/' + p.parent || actual.get('ControlGroup') !== p.cgroup_path
       || actual.get('InvocationID') !== identity.invocation_id) return unavailable()
+    if(empty)await this.dependencies.objects?.verify('control',{parent:p,identity})
+    this.dependencies.assertOwner()
     this.parentLimits(c.launch, empty)
   }
   private parentLimits(launch: Configuration['launch'], empty: boolean): void {
@@ -294,7 +298,10 @@ export class LinuxExecutionManagedCoreLauncher {
         return result
       }
       const stats = fields('cgroup.stat')
-      if (fields('cgroup.events').get('populated') !== '0' || stats.get('nr_descendants') !== '0' || stats.get('nr_dying_descendants') !== '0') return unavailable()
+      const dying=stats.get('nr_dying_descendants')
+      if (fields('cgroup.events').get('populated') !== '0' || stats.get('nr_descendants') !== '0'
+        || !/^(0|[1-9][0-9]*)$/.test(dying??'')||!Number.isSafeInteger(Number(dying))
+        || !this.dependencies.objects&&dying!=='0') return unavailable()
     }
     const cpu = read(directory + '/cpu.max', 128).split(' ')
     if (cpu.length !== 2 || !cpu.every(v => /^[1-9][0-9]*$/.test(v)) || BigInt(cpu[0]) * 1000000000n !== BigInt(p.nano_cpus) * BigInt(cpu[1])) return unavailable()

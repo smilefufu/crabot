@@ -16,6 +16,7 @@ import type { ExecutionPlatformState, ExecutionPlatformStateChange } from './exe
 import { SqliteExecutionRecordJournal } from './sqlite-execution-record-journal.js'
 import { copyResourceFloor } from './execution-resource-floor.js'
 import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
+import type { LinuxExecutionObjectCapacity } from './execution-linux-object-capacity.js'
 
 const environment = { PATH: '/usr/bin:/bin', LANG: 'C', SYSTEMD_COLORS: '0', SYSTEMD_PAGER: 'cat' }
 const positive = (value: number) => Number.isSafeInteger(value) && value > 0
@@ -95,13 +96,15 @@ interface Dispatch<T extends HelperRecord = HelperRecord> {
 export class LinuxExecutionResourceSupervisor {
   private readonly dispatches = new Map<string, Dispatch>()
   private readonly busy = new Set<string>()
+  private readonly preparingHelpers = new Set<string>()
   private readonly installed = new Map<string, string>()
   private readonly controls = new Map<string, LinuxExecutionControlSlot>()
   private readonly policy: LinuxExecutionResourceHelperPolicy
   private blocked = false
 
   constructor(private readonly state: string, private readonly slots: LinuxExecutionSlots, policy: LinuxExecutionResourceHelperPolicy,
-    controls: ReadonlyArray<LinuxExecutionControlSlot> = [], private readonly store?: ExecutionPlatformState) {
+    controls: ReadonlyArray<LinuxExecutionControlSlot> = [], private readonly store?: ExecutionPlatformState,
+    private readonly objects?: LinuxExecutionObjectCapacity) {
     if (process.platform !== 'linux' || process.getuid?.() !== 0) throw new ExecutionControlError('NOT_READY')
     this.policy = structuredClone(policy)
     directory(state)
@@ -188,8 +191,14 @@ export class LinuxExecutionResourceSupervisor {
     if ((previous && previous.value.phase !== 'retired') || this.busy.has(slot.baseline_id)) return unknown()
     this.assertHelperCapacity()
     this.busy.add(slot.baseline_id)
+    this.preparingHelpers.add(slot.baseline_id)
     try {
       this.installation()
+      this.objects?.inventory(this.slots.snapshot().slots.length,this.controls.size,this.policy.max_in_flight)
+      await this.objects?.verify('helper')
+      if(kind==='activate')await this.objects?.verify('work',slot)
+      this.writable()
+      if(!isDeepStrictEqual(this.slots.lookup(record),slot))return unknown()
       this.limits(this.policy.parent.cgroup_path, this.policy.parent.memory_bytes, this.policy.parent.pids, this.policy.parent.nano_cpus)
       const operation_id = randomUUID(), unit = 'crabot-resource-' + operation_id.replace(/-/g, '') + '.service'
       const request: LinuxExecutionResourceOperationRequest = { version: 1, operation_id, kind, slot,
@@ -197,11 +206,12 @@ export class LinuxExecutionResourceSupervisor {
       this.current(record, request)
       const value: LinuxExecutionResourceOperationRecord = { version: 1, request, phase: 'prepared', helper_invocation_id: null, helper_exit: null, observed_result: null }
       const dispatch = this.saveInitial(slot.baseline_id, value)
+      this.preparingHelpers.delete(slot.baseline_id)
       this.transport('slot-operation-' + slot.baseline_id + '.json', request)
       this.transport('slot-result-' + slot.baseline_id + '.json', { version: 1, operation_id, baseline_id: slot.baseline_id,
         lease_id: slot.lease.lease_id, helper_invocation_id: null, state: 'pending', memory_current_bytes: null, resource_floor: null })
       this.save(dispatch, { ...value, phase: 'dispatching' })
-      await this.launch(request)
+      await this.launch(request,record)
       const deadline = performance.now() + request.helper.timeout_ms + 7000
       for (;;) {
         this.current(record, request)
@@ -210,7 +220,7 @@ export class LinuxExecutionResourceSupervisor {
         if (performance.now() >= deadline) return unknown()
         await pause(50)
       }
-    } finally { this.busy.delete(slot.baseline_id) }
+    } finally { this.preparingHelpers.delete(slot.baseline_id);this.busy.delete(slot.baseline_id) }
   }
 
   /** Reconciles only the original attempt; it never invokes the helper again. */
@@ -279,13 +289,22 @@ export class LinuxExecutionResourceSupervisor {
     if (!isDeepStrictEqual(current, request.slot)) return unknown()
     if (!['active', 'reclaiming', 'sealed'].includes(state)) return unknown()
     const sealed = state === 'sealed'
-    const memory = await this.target(request, slot.parent.memory_bytes + (sealed ? 0 : slot.lease.resources.memory_bytes),
+    let memory = await this.target(request, slot.parent.memory_bytes + (sealed ? 0 : slot.lease.resources.memory_bytes),
       slot.parent.pids + (sealed ? 0 : slot.lease.resources.pids), state !== 'reclaiming')
     if (sealed && memory > slot.parent.memory_bytes) return unknown()
     const dying = flat('/sys/fs/cgroup' + slot.parent.cgroup_path + '/cgroup.stat').get('nr_dying_descendants')
     if (!/^(0|[1-9][0-9]*)$/.test(dying ?? '') || !Number.isSafeInteger(Number(dying))) return unknown()
+    let reusable=sealed&&dying==='0'
+    if(sealed&&this.objects) {
+      try { await this.objects.verify('work',slot);reusable=true }
+      catch { reusable=false }
+      this.writable();this.store?.assertAvailable()
+      if(!isDeepStrictEqual(this.slots.lookup(record),slot))return unknown()
+      memory=await this.target(request,slot.parent.memory_bytes,slot.parent.pids,true)
+      if(memory>slot.parent.memory_bytes)return unknown()
+    }
     return { floor: sealed ? { baseline_id: slot.baseline_id, lease_id: slot.lease.lease_id, identity: { ...slot.identity },
-      limit: { memory_bytes: slot.parent.memory_bytes, pids: slot.parent.pids }, memory_current_bytes: memory } : null, reusable: sealed && dying === '0' }
+      limit: { memory_bytes: slot.parent.memory_bytes, pids: slot.parent.pids }, memory_current_bytes: memory } : null, reusable }
   }
 
   /** Control parents retain B; only their idle caches are reclaimed. No fake domain/lease. */
@@ -298,7 +317,9 @@ export class LinuxExecutionResourceSupervisor {
     this.busy.add(baseline_id)
     try {
       this.installation()
-      if ((await this.controlTarget(slot)).ready) return
+      const initial=await this.controlTarget(slot)
+      if(initial.ready)return
+      if(initial.capacity_wait)throw new ExecutionControlError('CAPACITY_WAIT')
       this.assertHelperCapacity()
       this.limits(this.policy.parent.cgroup_path, this.policy.parent.memory_bytes, this.policy.parent.pids, this.policy.parent.nano_cpus)
       const operation_id = randomUUID(), unit = 'crabot-resource-' + operation_id.replace(/-/g, '') + '.service'
@@ -320,7 +341,10 @@ export class LinuxExecutionResourceSupervisor {
         await pause(50)
       }
       const retiredDeadline = performance.now() + controlRetirementMs
-      while (!(await this.controlTarget(slot)).ready) {
+      for (;;) {
+        const current=await this.controlTarget(slot)
+        if(current.ready)break
+        if(current.capacity_wait)throw new ExecutionControlError('CAPACITY_WAIT')
         if (performance.now() >= retiredDeadline) throw new ExecutionControlError('NOT_READY')
         await pause(250)
       }
@@ -378,7 +402,7 @@ export class LinuxExecutionResourceSupervisor {
     if (!record) return unknown()
     assertIdleExecutionControlRecord(record, slot)
   }
-  private async controlTarget(slot: LinuxExecutionControlSlot): Promise<{ memory: number; ready: boolean }> {
+  private async controlObservation(slot:LinuxExecutionControlSlot):Promise<{memory:number;dying:string}> {
     this.controlCurrent(slot)
     const p = slot.parent, group = '/sys/fs/cgroup' + p.cgroup_path
     this.limits(p.cgroup_path, p.memory_bytes, p.pids, p.nano_cpus)
@@ -391,12 +415,27 @@ export class LinuxExecutionResourceSupervisor {
     if (!/^(0|[1-9][0-9]*)$/.test(dying ?? '')) return unknown()
     this.controlCurrent(slot)
     if (fs.statSync(group, { bigint: true }).ino.toString() !== slot.identity.cgroup_inode) return unknown()
-    return { memory, ready: memory <= p.memory_bytes && dying === '0' }
+    return {memory,dying:dying!}
+  }
+  private async controlTarget(slot:LinuxExecutionControlSlot):Promise<{memory:number;ready:boolean;capacity_wait?:boolean}> {
+    const before=await this.controlObservation(slot),budget=slot.parent.memory_bytes
+    if(before.memory>budget)return {memory:before.memory,ready:false}
+    if(!this.objects)return {memory:before.memory,ready:before.dying==='0'}
+    try{await this.objects.verify('control',slot)}catch(error){
+      if(error instanceof ExecutionControlError&&error.code==='CAPACITY_WAIT')return {memory:before.memory,ready:false,capacity_wait:true}
+      throw error
+    }
+    const after=await this.controlObservation(slot)
+    return {memory:after.memory,ready:after.memory<=budget}
   }
 
-  private async launch(request: HelperRequest): Promise<void> {
+  private async launch(request: HelperRequest,record?:ExecutionDomainRecord): Promise<void> {
     const { helper, slot } = request
     if (!this.collected(request)) return unknown()
+    this.objects?.inventory(this.slots.snapshot().slots.length,this.controls.size,this.policy.max_in_flight)
+    await this.objects?.verify('helper')
+    if(request.kind==='reclaim_control')this.controlCurrent(request.slot)
+    else {if(!record)return unknown();this.current(record,request)}
     await command('/usr/bin/systemd-run', ['--quiet', '--no-block', '--unit=' + helper.unit, '--slice=' + this.policy.parent.parent,
       '--property=Type=oneshot', '--property=RemainAfterExit=yes', '--property=CollectMode=inactive', '--property=Restart=no',
       '--property=KillMode=control-group', '--property=SendSIGKILL=yes', '--property=NoNewPrivileges=yes', '--property=CapabilityBoundingSet=',
@@ -633,9 +672,9 @@ export class LinuxExecutionResourceSupervisor {
     return dispatch as Dispatch<LinuxExecutionResourceOperationRecord> | undefined
   }
   private assertHelperCapacity(): void {
-    // Both callers persist prepared synchronously before their first launch await.
-    const occupied = [...this.dispatches.values()].filter(item => item.value.phase !== 'retired').length
-    if (occupied >= this.policy.max_in_flight) throw new ExecutionControlError('CAPACITY_WAIT')
+    const occupied=new Set(this.preparingHelpers)
+    for(const [id,item] of this.dispatches)if(item.value.phase!=='retired')occupied.add(id)
+    if (occupied.size >= this.policy.max_in_flight) throw new ExecutionControlError('CAPACITY_WAIT')
   }
   private transport(file: string, value: unknown): void {
     try {

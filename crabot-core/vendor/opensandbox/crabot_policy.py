@@ -10,11 +10,14 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import threading
 
 _current = threading.local()
 _UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,255}")
+_object_capacity_lock = threading.Lock()
+_object_capacity_original = None
 APPARMOR_PROFILE = "crabot-sandbox-v1"
 SECURITY_ASSETS = {
     "seccomp-base.json": "6416b47770785a41ac59073cdc77d9fe98517df2799dc83ef207e622de3053f6",
@@ -73,7 +76,7 @@ def _verify_security(attrs, role, pid):
         raise RuntimeError("created workload AppArmor differs")
 
 
-def _private_json(path):
+def _private_json(path, maximum=65536):
     path = Path(path)
     if not path.is_absolute() or path.resolve(strict=True) != path:
         raise RuntimeError("backend policy path is not canonical")
@@ -81,18 +84,18 @@ def _private_json(path):
         info = directory.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
             raise RuntimeError("backend policy ancestor is not protected")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size > 65536:
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size > maximum:
             raise RuntimeError("backend policy is not a bounded private root record")
         data = bytearray()
-        while len(data) <= 65536:
-            part = os.read(fd, min(8192, 65537 - len(data)))
+        while len(data) <= maximum:
+            part = os.read(fd, min(8192, maximum + 1 - len(data)))
             if not part:
                 break
             data.extend(part)
-        if len(data) > 65536:
+        if len(data) > maximum:
             raise RuntimeError("backend policy exceeds byte limit")
         return json.loads(data), hashlib.sha256(data).hexdigest()
     finally:
@@ -116,7 +119,7 @@ def _role(value):
 
 def platform():
     value, _ = _private_json(os.environ["CRABOT_EXECUTION_PLATFORM"])
-    if set(value) != {"version", "docker_host", "plans_directory", "infrastructure"} or value["version"] != 1:
+    if set(value) != {"version", "docker_host", "plans_directory", "infrastructure", "object_capacity_file"} or value["version"] != 1:
         raise RuntimeError("unsupported backend platform policy")
     if value["docker_host"] != os.environ.get("DOCKER_HOST") or not value["docker_host"].startswith("unix://"):
         raise RuntimeError("backend engine socket mismatch")
@@ -127,7 +130,88 @@ def platform():
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
         raise RuntimeError("backend plan directory is not private")
     _role(value["infrastructure"])
+    if not isinstance(value["object_capacity_file"], str) or not Path(value["object_capacity_file"]).is_absolute():
+        raise RuntimeError("backend object capacity source is not fixed")
     return value
+
+
+def _object_read(file):
+    fd = os.open(file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise RuntimeError("object capacity observation is not protected")
+        data = bytearray()
+        while len(data) <= 8192:
+            part = os.read(fd, 8193 - len(data))
+            if not part: break
+            data.extend(part)
+        if len(data) > 8192: raise RuntimeError("object capacity observation exceeds bound")
+        return data.decode().strip()
+    finally:
+        os.close(fd)
+
+
+def _object_capacity():
+    global _object_capacity_original
+    source = platform()["object_capacity_file"]
+    p, digest = _private_json(source, 8192)
+    fields = {"version", "producer", "max_work_slots", "max_control_slots", "max_helpers", "work_max_descendants", "control_max_descendants", "platform", "infrastructure", "helpers"}
+    numbers = [p.get(k) for k in ("max_work_slots", "max_control_slots", "max_helpers", "work_max_descendants", "control_max_descendants")]
+    if set(p) != fields or p["version"] != 1 or p["producer"] != "opensandbox-1.2.1-crabot-v1" or any(type(v) is not int or v <= 0 for v in numbers):
+        raise RuntimeError("unqualified object capacity profile")
+    if p["max_work_slots"] > 65536 or p["max_control_slots"] > 99 or p["max_helpers"] > 256 or not 6 <= p["work_max_descendants"] <= 1048576 or p["control_max_descendants"] > 1048576:
+        raise RuntimeError("invalid object capacity limits")
+    scopes = [(p["platform"], 8 * p["max_work_slots"] + 4 * p["max_control_slots"] + p["max_helpers"] + 5),
+              (p["infrastructure"], p["max_work_slots"] + 3), (p["helpers"], p["max_helpers"])]
+    paths = []
+    for scope, reserve in scopes:
+        if set(scope) != {"parent", "cgroup_path", "identity", "max_descendants"} or not re.fullmatch(r"[A-Za-z0-9_-]{1,220}\.slice", scope["parent"]):
+            raise RuntimeError("invalid object capacity scope")
+        path, identity, maximum = Path(scope["cgroup_path"]), scope["identity"], scope["max_descendants"]
+        if not path.is_absolute() or str(path) != os.path.normpath(str(path)) or path.name != scope["parent"] or any(c in str(path) for c in "\0\r\n"):
+            raise RuntimeError("invalid object capacity parent")
+        if type(maximum) is not int or not reserve <= maximum <= 1048576 or set(identity) != {"boot_id", "cgroup_inode", "invocation_id"} or not _UUID.fullmatch(identity["boot_id"]) or not re.fullmatch(r"[1-9][0-9]*", identity["cgroup_inode"]) or not re.fullmatch(r"[a-f0-9]{32}", identity["invocation_id"]):
+            raise RuntimeError("invalid object capacity identity or reserve")
+        paths.append(str(path))
+    if not all(v.startswith(paths[0] + "/") for v in paths[1:]) or paths[1] == paths[2] or paths[1].startswith(paths[2] + "/") or paths[2].startswith(paths[1] + "/"):
+        raise RuntimeError("object capacity roles overlap")
+    with _object_capacity_lock:
+        if _object_capacity_original not in (None, digest): raise RuntimeError("object capacity source changed")
+        _object_capacity_original = digest
+    env = {"PATH": "/usr/bin:/bin", "LANG": "C", "SYSTEMD_COLORS": "0", "SYSTEMD_PAGER": "cat"}
+    for scope, reserve in scopes:
+        names = ["Id", "LoadState", "Transient", "FragmentPath", "ControlGroup", "InvocationID", "Job"]
+        result = subprocess.run(["/usr/bin/systemctl", "show", scope["parent"], *["--property=" + n for n in names]],
+                                env=env, cwd="/", capture_output=True, timeout=5, check=True)
+        if len(result.stdout) > 8192 or len(result.stderr) > 8192: raise RuntimeError("object manager observation exceeds bound")
+        rows = [line.split("=", 1) for line in result.stdout.decode().strip().splitlines()]
+        facts = dict(rows)
+        fragment = facts.get("FragmentPath")
+        transient = facts.get("Transient") == "yes" and fragment == "/run/systemd/transient/" + scope["parent"]
+        installed = facts.get("Transient") == "no" and fragment == "/etc/systemd/system/" + scope["parent"]
+        if len(rows) != len(names) or set(facts) != set(names) or facts.get("Id") != scope["parent"] or facts.get("LoadState") != "loaded" or not (transient or installed) or facts.get("ControlGroup") != scope["cgroup_path"] or facts.get("InvocationID") != scope["identity"]["invocation_id"] or facts.get("Job") != "":
+            raise RuntimeError("object capacity manager identity changed")
+        file = Path(fragment)
+        info = file.lstat()
+        if file.resolve(strict=True) != file or not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022 or info.st_nlink != 1 or info.st_size > 16384:
+            raise RuntimeError("object manager source is not protected")
+        group = Path("/sys/fs/cgroup" + scope["cgroup_path"])
+        if group.resolve(strict=True) != group: raise RuntimeError("object capacity parent changed")
+        for directory in [group, *group.parents, *file.parents]:
+            info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                raise RuntimeError("object capacity ancestor is not protected")
+        if _object_read("/proc/sys/kernel/random/boot_id") != scope["identity"]["boot_id"] or str(group.stat().st_ino) != scope["identity"]["cgroup_inode"] or _object_read(group / "cgroup.max.descendants") != str(scope["max_descendants"]):
+            raise RuntimeError("object capacity kernel identity changed")
+        rows = [line.split(" ") for line in _object_read(group / "cgroup.stat").splitlines()]
+        stats = dict(rows)
+        if len(stats) != len(rows) or any(not re.fullmatch(r"0|[1-9][0-9]*", stats.get(k, "")) for k in ("nr_descendants", "nr_dying_descendants")):
+            raise RuntimeError("object capacity count unavailable")
+        visible, dying = int(stats["nr_descendants"]), int(stats["nr_dying_descendants"])
+        if visible > 9007199254740991 or dying > 9007199254740991 or visible + dying + reserve > scope["max_descendants"]:
+            raise RuntimeError("object capacity exhausted")
+    if _private_json(source, 8192)[1] != digest: raise RuntimeError("object capacity source changed during observation")
 
 
 def plan(domain_id):
@@ -218,6 +302,7 @@ def host_config(role, original):
     if opts not in ([], ["no-new-privileges=true"]):
         raise RuntimeError("backend forbids upstream security policy overrides")
     profile = _security_policy(role)
+    _object_capacity()
     if set(result.get("cap_add", [])) - ({"NET_ADMIN"} if role == "auxiliary" else set()):
         raise RuntimeError("backend forbids additional workload capabilities")
     drops = set(result.get("cap_drop", [])) | {"AUDIT_WRITE", "MKNOD", "NET_RAW", "SYS_ADMIN", "SYS_MODULE", "SYS_PTRACE", "SYS_TIME", "SYS_TTY_CONFIG"}

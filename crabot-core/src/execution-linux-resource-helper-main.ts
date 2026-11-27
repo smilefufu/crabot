@@ -5,9 +5,10 @@ import { executeLinuxResourceOperation, executeLinuxControlReclaim } from './exe
 import type { LinuxExecutionControlReclaimRequest, LinuxExecutionControlReclaimResult } from './execution-control-reclaim-types.js'
 import type { LinuxExecutionManagedCoreRecord } from './execution-managed-core-types.js'
 import { assertIdleExecutionControlRecord, copyExecutionControlSlot } from './execution-control-reclaim.js'
-import { controlUuid } from './execution-control-protocol.js'
+import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
 import { isDeepStrictEqual } from 'node:util'
 import { readExecutionPlatformCurrentRecord } from './execution-platform-state.js'
+import { LinuxExecutionObjectCapacity } from './execution-linux-object-capacity.js'
 
 /** Private fixed-file transport only; no arbitrary command, stdin program or employee API. */
 export function runLinuxResourceHelper(file: string): void {
@@ -55,7 +56,11 @@ function runResourceHelper(file: string, sqlite: boolean): void {
   }
   try {
     assertCurrent()
-    const result = executeLinuxResourceOperation(request, assertCurrent)
+    const objects=sqlite?new LinuxExecutionObjectCapacity(directory):undefined
+    const result = executeLinuxResourceOperation(request, assertCurrent,objects?()=>{
+      if(request.kind==='activate')objects.verifyInHelper('work',request.slot)
+      else objects.verifyInHelper('helper')
+    }:undefined)
     assertCurrent()
     journal.write(result)
   } catch {
@@ -89,7 +94,12 @@ function runLinuxControlReclaimHelper(directory: string, name: string, sqlite: b
   }
   try {
     assertCurrent()
-    const result = executeLinuxControlReclaim(request, assertCurrent)
+    const objects=sqlite?new LinuxExecutionObjectCapacity(directory):undefined
+    const result = executeLinuxControlReclaim(request, assertCurrent,objects?()=>objects.verifyInHelper('helper'):undefined,
+      objects?()=>{try{objects.verifyInHelper('control',slot);return true}catch(error){
+        if(error instanceof ExecutionControlError&&error.code==='CAPACITY_WAIT')return false
+        throw error
+      }}:undefined)
     assertCurrent();journal.write(result)
   } catch {
     const invocation = process.env.INVOCATION_ID

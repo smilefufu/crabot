@@ -1,0 +1,126 @@
+import fs from 'node:fs'
+import { execFile, execFileSync } from 'node:child_process'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { LinuxExecutionObjectCapacity } from './execution-linux-object-capacity.js'
+import type { LinuxExecutionObjectCapacityProfile } from './execution-linux-object-types.js'
+
+vi.mock('node:child_process',()=>({execFile:vi.fn(),execFileSync:vi.fn()}))
+afterEach(()=>{vi.restoreAllMocks()})
+function fixture() {
+  vi.spyOn(process,'platform','get').mockReturnValue('linux');vi.spyOn(process,'getuid').mockReturnValue(0)
+  const state='/var/lib/crabot-object-fixture',boot='b0000000-0000-4000-8000-000000000001'
+  const make=(parent:string,group:string,inode:string,maximum:number)=>({parent,cgroup_path:group,
+    identity:{boot_id:boot,cgroup_inode:inode,invocation_id:'a'.repeat(32)},max_descendants:maximum})
+  const profile:LinuxExecutionObjectCapacityProfile={version:1,producer:'opensandbox-1.2.1-crabot-v1',
+    max_work_slots:2,max_control_slots:2,max_helpers:2,work_max_descendants:12,control_max_descendants:4,
+    platform:make('crabot.slice','/crabot.slice','101',96),
+    infrastructure:make('crabot-infra.slice','/crabot.slice/crabot-infra.slice','102',16),
+    helpers:make('crabot-helpers.slice','/crabot.slice/crabot-helpers.slice','103',8)}
+  const target={parent:{parent:'crabot-work.slice',cgroup_path:'/crabot.slice/crabot-user.slice/crabot-work.slice'},
+    identity:{boot_id:boot,cgroup_inode:'104',invocation_id:'a'.repeat(32)}}
+  const files=new Map<string,string>([['/proc/sys/kernel/random/boot_id',boot]])
+  const inodes=new Map<string,bigint>(),facts=new Map<string,Record<string,string>>()
+  const selected=[profile.platform,profile.infrastructure,profile.helpers,{...target.parent,identity:target.identity,max_descendants:12}]
+  for(const s of selected) {
+    const group='/sys/fs/cgroup'+s.cgroup_path
+    files.set(group+'/cgroup.max.descendants',String(s.max_descendants))
+    files.set(group+'/cgroup.stat','nr_descendants 0\nnr_dying_descendants 0')
+    inodes.set(group,BigInt(s.identity.cgroup_inode))
+    facts.set(s.parent,{Id:s.parent,LoadState:'loaded',Transient:'yes',FragmentPath:'/run/systemd/transient/'+s.parent,
+      ControlGroup:s.cgroup_path,InvocationID:s.identity.invocation_id,Job:''})
+  }
+  const save=()=>files.set(state+'/object-capacity.json',JSON.stringify(profile));save()
+  let next=10
+  const descriptors=new Map<number,{file:string;data:Buffer;offset:number}>()
+  vi.spyOn(fs,'realpathSync').mockImplementation(file=>String(file))
+  vi.spyOn(fs,'lstatSync').mockImplementation(file=>({uid:0,mode:String(file).endsWith('.slice')&&String(file).startsWith('/run/')?0o100600:String(file)===state?0o40700:0o40755,
+    nlink:1,size:10,isDirectory:()=>!String(file).startsWith('/run/systemd/transient/'),isFile:()=>String(file).startsWith('/run/systemd/transient/')}) as fs.Stats)
+  vi.spyOn(fs,'statSync').mockImplementation(file=>({ino:inodes.get(String(file))??0n}) as unknown as fs.Stats)
+  vi.spyOn(fs,'statfsSync').mockReturnValue({type:0x63677270n} as unknown as fs.StatsFs)
+  vi.spyOn(fs,'openSync').mockImplementation((file,flags)=>{
+    expect(Number(flags)&fs.constants.O_NOFOLLOW).not.toBe(0);expect(Number(flags)&fs.constants.O_NONBLOCK).not.toBe(0)
+    const data=files.get(String(file));if(data===undefined)throw Object.assign(new Error('missing'),{code:'ENOENT'})
+    const fd=next++;descriptors.set(fd,{file:String(file),data:Buffer.from(data),offset:0});return fd
+  })
+  vi.spyOn(fs,'fstatSync').mockImplementation(fd=>({uid:0,mode:0o100600,nlink:1,size:descriptors.get(fd)!.data.length,isFile:()=>true}) as fs.Stats)
+  vi.spyOn(fs,'readSync').mockImplementation(((fd:number,buffer:Buffer,offset:number,length:number)=>{
+    const d=descriptors.get(fd)!,size=Math.min(length,d.data.length-d.offset)
+    d.data.copy(buffer,offset,d.offset,d.offset+size);d.offset+=size;return size
+  }) as typeof fs.readSync)
+  vi.spyOn(fs,'closeSync').mockImplementation(fd=>{expect(descriptors.delete(fd)).toBe(true)})
+  const query=(args:string[])=>{
+    const record=facts.get(args[1]);if(!record)throw new Error('missing manager')
+    return args.filter(v=>v.startsWith('--property=')).map(v=>v.slice(11)).map(k=>k+'='+record[k]).join('\n')
+  }
+  vi.mocked(execFile).mockImplementation(((file:string,args:string[],options:any,callback:any)=>{
+    expect(file).toBe('/usr/bin/systemctl');expect(options.timeout).toBe(5000)
+    callback(null,query(args),'')
+  }) as typeof execFile)
+  vi.mocked(execFileSync).mockImplementation(((_file:string,args:string[])=>query(args)) as typeof execFileSync)
+  const capacity=new LinuxExecutionObjectCapacity(state)
+  const stats=(s:{cgroup_path:string},visible:number,dying:number)=>files.set('/sys/fs/cgroup'+s.cgroup_path+'/cgroup.stat',`nr_descendants ${visible}\nnr_dying_descendants ${dying}`)
+  return {state,profile,target,capacity,files,inodes,facts,descriptors,save,stats}
+}
+
+describe('bounded Linux object capacity',()=>{
+  it('accepts five dying objects while reserving every possible new work object',async()=>{
+    const f=fixture();f.stats(f.target.parent,0,5)
+    await f.capacity.verify('work',f.target)
+    f.capacity.verifyInHelper('work',f.target)
+    expect(f.descriptors.size).toBe(0)
+  })
+  it('refuses one more than the local combined boundary and accepts equality',async()=>{
+    const f=fixture();f.stats(f.target.parent,0,6);await f.capacity.verify('work',f.target)
+    f.stats(f.target.parent,0,7);await expect(f.capacity.verify('work',f.target)).rejects.toThrow('CAPACITY_WAIT')
+  })
+  it.each(['platform','infrastructure','helpers'] as const)('includes visible, dying, and concurrent future %s producers',async role=>{
+    const f=fixture(),s=f.profile[role]
+    const reserve=role==='platform'?31:role==='infrastructure'?5:2
+    f.stats(s,1,s.max_descendants-reserve-1);await f.capacity.verify('work',f.target)
+    f.stats(s,1,s.max_descendants-reserve);await expect(f.capacity.verify('work',f.target)).rejects.toThrow('CAPACITY_WAIT')
+    await f.capacity.verifyProtection()
+  })
+  it('keeps helper creation available when only the original work position is full',async()=>{
+    const f=fixture();f.stats(f.target.parent,0,7)
+    await f.capacity.verify('helper');f.capacity.verifyInHelper('helper')
+    await expect(f.capacity.verify('work',f.target)).rejects.toThrow('CAPACITY_WAIT')
+  })
+  it('bounds reserved catalog positions including pending provisioning and helper concurrency',()=>{
+    const f=fixture();f.capacity.inventory(2,2,2)
+    for(const row of [[3,2,2],[2,3,2],[2,2,3],[-1,0,0],[NaN,0,0]])expect(()=>f.capacity.inventory(...row as [number,number,number])).toThrow('CAPACITY_WAIT')
+  })
+  it.each(['missing','duplicate','negative','unsafe','max','inode','boot','invocation','job','alias'] as const)('rejects unknown or changed %s facts',async reason=>{
+    const f=fixture(),s=f.profile.platform,dir='/sys/fs/cgroup'+s.cgroup_path
+    if(reason==='missing')f.files.delete(dir+'/cgroup.stat')
+    if(reason==='duplicate')f.files.set(dir+'/cgroup.stat','nr_descendants 0\nnr_descendants 0\nnr_dying_descendants 0')
+    if(reason==='negative')f.files.set(dir+'/cgroup.stat','nr_descendants -1\nnr_dying_descendants 0')
+    if(reason==='unsafe')f.files.set(dir+'/cgroup.stat','nr_descendants 9007199254740992\nnr_dying_descendants 0')
+    if(reason==='max')f.files.set(dir+'/cgroup.max.descendants','max')
+    if(reason==='inode')f.inodes.set(dir,900n)
+    if(reason==='boot')f.files.set('/proc/sys/kernel/random/boot_id','c0000000-0000-4000-8000-000000000001')
+    if(reason==='invocation')f.facts.get(s.parent)!.InvocationID='b'.repeat(32)
+    if(reason==='job')f.facts.get(s.parent)!.Job='1 /some/job'
+    if(reason==='alias')vi.spyOn(fs,'realpathSync').mockImplementation(file=>String(file)===dir?'/other':String(file))
+    await expect(f.capacity.verify('work',f.target)).rejects.toThrow()
+    expect(f.descriptors.size).toBe(0)
+  })
+  it('does not silently adopt a changed protected configuration after an earlier success',async()=>{
+    const f=fixture();await f.capacity.verify('work',f.target)
+    f.profile.work_max_descendants=20;f.save()
+    await expect(f.capacity.verify('work',f.target)).rejects.toThrow('NOT_READY')
+  })
+  it.each(['producer','field','shared','local','overlap'] as const)('refuses unqualified profile %s',async reason=>{
+    const f=fixture()
+    if(reason==='producer')Object.assign(f.profile,{producer:'future-unqualified'})
+    if(reason==='field')delete (f.profile as any).max_helpers
+    if(reason==='shared')f.profile.platform.max_descendants=30
+    if(reason==='local')f.profile.work_max_descendants=5
+    if(reason==='overlap')f.profile.infrastructure=f.profile.helpers
+    f.save();await expect(f.capacity.verify('work',f.target)).rejects.toThrow('NOT_READY')
+  })
+  it('requires a real bounded protected configuration instead of choosing a default',async()=>{
+    const f=fixture();f.files.delete(f.state+'/object-capacity.json')
+    await expect(f.capacity.verify('helper')).rejects.toThrow()
+    expect(execFile).not.toHaveBeenCalled()
+  })
+})

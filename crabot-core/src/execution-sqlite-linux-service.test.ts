@@ -17,6 +17,10 @@ const captured = vi.hoisted(() => ({ startup: null as ExecutionStartupControl | 
 vi.mock('./execution-linux-network.js', () => ({ LinuxExecutionManagementNetwork: class {
   verifyControl = () => true;verifyBackend = () => true;verifyUplink = () => true
 } }))
+// This suite exercises SQL/catalog ownership; real kernel object checks have their own suite.
+vi.mock('./execution-linux-object-capacity.js',()=>({LinuxExecutionObjectCapacity:class {
+  inventory=()=>{};verify=async()=>{};verifyProtection=async()=>{}
+}}))
 vi.mock('./execution-linux-resource-supervisor.js', () => ({ LinuxExecutionResourceSupervisor: class {
   constructor(_state: unknown, _slots: unknown, _policy: unknown, _controls: unknown, store: ExecutionPlatformState) { captured.store = store }
   prepareControl = captured.prepare
