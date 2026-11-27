@@ -1,0 +1,195 @@
+import { afterEach, describe, expect, it } from 'vitest'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { execFileSync, spawn } from 'node:child_process'
+import { createRequire } from 'node:module'
+import Database from 'better-sqlite3'
+import { ExecutionPlatformState, readExecutionPlatformRecord } from './execution-platform-state.js'
+import type { ExecutionPlatformStateChange } from './execution-platform-state.js'
+import type { ExecutionPlatformStoreLimits, ExecutionPlatformInstance } from './execution-platform-state-types.js'
+
+const profile: ExecutionPlatformStoreLimits = { database_bytes: 65536, journal_bytes: 131072, record_bytes: 4096,
+  records: 50, transaction_bytes: 32768, transaction_records: 20, cache_bytes: 8192, busy_ms: 20 }
+const temporary: string[] = [], opened: ExecutionPlatformState[] = []
+const owner = () => {}
+const file = (directory: string) => path.join(directory, 'execution-state.sqlite')
+const instance = (id: string): ExecutionPlatformInstance => ({ instance_id: id, limit: { memory_bytes: 1000, pids: 20 } })
+const add = (id: string): ExecutionPlatformStateChange => ({ kind: 'instance', key: id, before: null, after: instance(id) })
+function directory(): string {
+  const value = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'crabot-platform-state-')))
+  temporary.push(value);fs.chmodSync(value, 0o700);return value
+}
+function create(p = profile, rows: ExecutionPlatformStateChange[] = [add('b')]) {
+  const state = directory();ExecutionPlatformState.initialize(state, p, rows, owner)
+  const db = new ExecutionPlatformState(state, p, owner);opened.push(db)
+  return { state, db }
+}
+afterEach(() => {
+  for (const db of opened.splice(0)) db.close()
+  for (const value of temporary.splice(0)) fs.rmSync(value, { recursive: true, force: true })
+})
+
+describe.skipIf(process.platform === 'win32')('Root-private execution SQLite records', () => {
+  it('uses the real locked SQLite library, DELETE journal, private files and bounded schema', () => {
+    const { state, db } = create()
+    expect(fs.readFileSync(file(state)).subarray(0, 16).toString()).toBe('SQLite format 3\0')
+    expect(fs.statSync(file(state)).mode & 0o777).toBe(0o600)
+    expect(db.read('instance', 'b')).toEqual(instance('b'))
+    const actual = new Database(file(state), { readonly: true })
+    try {
+      expect(actual.pragma('journal_mode', { simple: true })).toBe('delete')
+      expect(actual.pragma('user_version', { simple: true })).toBe(1)
+      expect(actual.prepare('SELECT kind, id FROM execution_records').all()).toEqual([{ kind: 'instance', id: 'b' }])
+    } finally { actual.close() }
+    expect(fs.readdirSync(state)).toEqual(['execution-state.sqlite'])
+  })
+
+  it('commits A records together without replacing B, and returns independent copies', () => {
+    const { state, db } = create()
+    const baseline = { baseline_id: 'a-control', instance_id: 'a', resources: { memory_bytes: 100, pids: 2 } }
+    db.commit([add('a'), { kind: 'baseline', key: baseline.baseline_id, before: null, after: baseline }])
+    const loaded = db.read('baseline', baseline.baseline_id)!
+    loaded.resources.memory_bytes = 1
+    expect(db.read('baseline', baseline.baseline_id)).toEqual(baseline)
+    expect(db.read('instance', 'b')).toEqual(instance('b'))
+    db.close()
+    const recovered = new ExecutionPlatformState(state, profile, owner);opened.push(recovered)
+    expect(recovered.list('instance')).toEqual([instance('a'), instance('b')])
+    expect(recovered.list('baseline')).toEqual([baseline])
+  })
+
+  it('rolls back earlier rows when a later original-record comparison fails, then freezes admission', () => {
+    const { state, db } = create()
+    expect(() => db.commit([add('a'), { kind: 'instance', key: 'b', before: { ...instance('b'), limit: { memory_bytes: 1, pids: 1 } }, after: null }])).toThrow('Execution state unavailable')
+    expect(db.persistenceBlocked).toBe(true)
+    expect(readExecutionPlatformRecord(state, profile, 'instance', 'a')).toBeNull()
+    expect(readExecutionPlatformRecord(state, profile, 'instance', 'b')).toEqual(instance('b'))
+    expect(() => db.commit([add('c')])).toThrow()
+  })
+
+  it.each(['rows', 'transaction_rows', 'transaction_bytes', 'record_bytes', 'duplicate', 'wrong_key'])('rejects %s without a partial commit', failure => {
+    const p = { ...profile, records: failure === 'rows' ? 2 : 50, transaction_records: failure === 'rows' ? 2 : failure === 'transaction_rows' ? 1 : 20,
+      transaction_bytes: failure === 'transaction_bytes' ? 150 : 32768, record_bytes: failure === 'transaction_bytes' || failure === 'record_bytes' ? 150 : 4096 }
+    const { state, db } = create(p)
+    let changes: ExecutionPlatformStateChange[] = [add('a'), add('c')]
+    if (failure === 'duplicate') changes = [add('a'), add('a')]
+    if (failure === 'transaction_bytes') changes.push(add('d'))
+    if (failure === 'record_bytes') changes = [add('a'.repeat(200))]
+    if (failure === 'wrong_key') changes = [{ ...add('a'), key: 'different' }]
+    expect(() => db.commit(changes)).toThrow('Execution state unavailable')
+    expect(readExecutionPlatformRecord(state, p, 'instance', 'b')).toEqual(instance('b'))
+    expect(readExecutionPlatformRecord(state, p, 'instance', 'a')).toBeNull()
+  })
+
+  it('rejects a real SQLITE_FULL transaction, preserving the original database and B record', () => {
+    const p = { ...profile, database_bytes: 16384, records: 200, transaction_records: 100 }
+    const { state, db } = create(p)
+    expect(() => db.commit(Array.from({ length: 70 }, (_, n) => add(String(n).padEnd(220, 'x'))))).toThrow('Execution state unavailable')
+    expect(fs.statSync(file(state)).size).toBeLessThanOrEqual(p.database_bytes)
+    const recovered = new ExecutionPlatformState(state, p, owner);opened.push(recovered)
+    expect(recovered.list('instance')).toEqual([instance('b')])
+  })
+
+  it('refuses missing, corrupt, old-schema and different-profile stores without initializing or using JSON', () => {
+    const absent = directory()
+    fs.writeFileSync(path.join(absent, 'resource-commitments.json'), '{"version":2,"baselines":[],"commitments":[]}', { mode: 0o600 })
+    expect(() => new ExecutionPlatformState(absent, profile, owner)).toThrow()
+    expect(fs.existsSync(file(absent))).toBe(false)
+    expect(() => ExecutionPlatformState.initialize(absent, profile, [], owner)).toThrow()
+    const corrupt = directory();fs.writeFileSync(file(corrupt), 'corrupt-private-state', { mode: 0o600 })
+    expect(() => new ExecutionPlatformState(corrupt, profile, owner)).toThrow()
+    expect(fs.readFileSync(file(corrupt), 'utf8')).toBe('corrupt-private-state')
+    const { state, db } = create();db.close()
+    expect(() => new ExecutionPlatformState(state, { ...profile, records: 49 }, owner)).toThrow()
+    const raw = new Database(file(state));raw.pragma('user_version = 2');raw.close()
+    expect(() => new ExecutionPlatformState(state, profile, owner)).toThrow()
+  })
+
+  it.each(['mode', 'hardlink', 'symlink', 'fifo', 'journal', 'wal', 'dangling_wal', 'directory'])('rejects unsafe %s before SQLite can use it', type => {
+    const { state, db } = create();db.close()
+    if (type === 'mode') fs.chmodSync(file(state), 0o644)
+    if (type === 'hardlink') fs.linkSync(file(state), path.join(state, 'alias'))
+    if (type === 'symlink') { fs.renameSync(file(state), path.join(state, 'original'));fs.symlinkSync('original', file(state)) }
+    if (type === 'fifo') { fs.unlinkSync(file(state));execFileSync('/usr/bin/mkfifo', ['-m', '600', file(state)]) }
+    if (type === 'journal') fs.writeFileSync(file(state) + '-journal', '', { mode: 0o644 })
+    if (type === 'wal') fs.writeFileSync(file(state) + '-wal', '', { mode: 0o600 })
+    if (type === 'dangling_wal') fs.symlinkSync('missing', file(state) + '-wal')
+    if (type === 'directory') fs.chmodSync(state, 0o755)
+    expect(() => new ExecutionPlatformState(state, profile, owner)).toThrow('Execution state unavailable')
+  })
+
+  it('detects owner loss before writes, external writers and replacement files', () => {
+    const { state, db } = create();db.close()
+    let owned = true
+    const guarded = new ExecutionPlatformState(state, profile, () => { if (!owned) throw new Error('owner secret') });opened.push(guarded)
+    owned = false
+    expect(() => guarded.commit([add('a')])).toThrow('Execution state unavailable')
+    expect(readExecutionPlatformRecord(state, profile, 'instance', 'a')).toBeNull()
+    const observer = new ExecutionPlatformState(state, profile, owner);opened.push(observer)
+    const raw = new Database(file(state));raw.prepare('UPDATE execution_records SET content = ? WHERE id = ?').run(JSON.stringify({ ...instance('b'), limit: { memory_bytes: 900, pids: 19 } }), 'b');raw.close()
+    expect(() => observer.read('instance', 'b')).toThrow()
+    expect(observer.persistenceBlocked).toBe(true)
+    const original = new ExecutionPlatformState(state, profile, owner);opened.push(original)
+    fs.renameSync(file(state), file(state) + '.old');fs.copyFileSync(file(state) + '.old', file(state));fs.chmodSync(file(state), 0o600)
+    expect(() => original.read('instance', 'b')).toThrow()
+  })
+
+  it('isolates invalid Core content from unrelated valid records and closes helper read connections', () => {
+    const { state, db } = create();db.close()
+    const raw = new Database(file(state))
+    raw.prepare('INSERT INTO execution_records VALUES (?, ?, ?)').run('core', 'a-control', JSON.stringify({ baseline_id: 'replacement' }))
+    raw.close()
+    const recovered = new ExecutionPlatformState(state, profile, owner);opened.push(recovered)
+    expect(() => recovered.read('core', 'a-control')).toThrow()
+    expect(recovered.persistenceBlocked).toBe(false)
+    expect(recovered.read('instance', 'b')).toEqual(instance('b'))
+    expect(readExecutionPlatformRecord(state, profile, 'instance', 'b')).toEqual(instance('b'))
+    const exclusive = new Database(file(state), { timeout: 20 })
+    try { exclusive.exec('BEGIN EXCLUSIVE');exclusive.exec('ROLLBACK') } finally { exclusive.close() }
+  })
+
+  it.each([false, true])('recovers complete records after a real writer is killed, committed=%s', async committed => {
+    const p = { ...profile, database_bytes: 262144, journal_bytes: 524288, records: 300 }
+    const { state, db } = create(p);db.close()
+    // Fault injector uses the same native library and schema. It is not a substitute for the installed Root-process qualification.
+    const child = spawn(process.execPath, ['-e', `
+      const DB = require(process.argv[1]), db = new DB(process.argv[2]);
+      db.pragma('synchronous = EXTRA');db.pragma('cache_size = 1');db.pragma('cache_spill = 1');
+      db.exec('BEGIN IMMEDIATE');
+      const insert = db.prepare('INSERT INTO execution_records VALUES (?, ?, ?)');
+      for (let n = 0; n < 200; n++) {
+        const id = 'a-' + String(n).padEnd(220, 'x');
+        insert.run('instance', id, JSON.stringify({instance_id:id,limit:{memory_bytes:1000,pids:20}}));
+      }
+      db.prepare('UPDATE execution_records SET content = ? WHERE id = ?').run(JSON.stringify({instance_id:'b',limit:{memory_bytes:900,pids:19}}), 'b');
+      if (process.argv[3] === 'true') db.exec('COMMIT');
+      process.stdout.write('ready');setInterval(() => {}, 1000);
+    `, createRequire(import.meta.url).resolve('better-sqlite3'), file(state), String(committed)], { stdio: ['ignore', 'pipe', 'pipe'] })
+    let deadline: ReturnType<typeof setTimeout> | undefined
+    const exited = new Promise<void>((resolve, reject) => {
+      child.once('error', reject)
+      child.once('exit', (_code, signal) => signal === 'SIGKILL' ? resolve() : reject(new Error('Fault injector exited before interruption')))
+    })
+    try {
+      await new Promise<void>((resolve, reject) => {
+        deadline = setTimeout(() => reject(new Error('Bounded fault injector did not reach interruption point')), 3000)
+        child.once('error', reject)
+        child.stdout.once('data', () => resolve())
+      })
+      if (!committed) {
+        expect(fs.existsSync(file(state) + '-journal')).toBe(true)
+        expect(fs.readFileSync(file(state) + '-journal').subarray(0, 8).equals(Buffer.alloc(8))).toBe(false)
+      }
+      child.kill('SIGKILL');await exited
+      const recovered = new ExecutionPlatformState(state, p, owner);opened.push(recovered)
+      expect(recovered.list('instance')).toHaveLength(committed ? 201 : 1)
+      expect(recovered.read('instance', 'b')).toEqual(committed ? { instance_id: 'b', limit: { memory_bytes: 900, pids: 19 } } : instance('b'))
+      expect(fs.existsSync(file(state) + '-journal')).toBe(false)
+    } finally {
+      if (deadline) clearTimeout(deadline)
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+      await exited.catch(() => {})
+    }
+  })
+})

@@ -69,9 +69,11 @@ export class ExecutionResourceLedger {
   private readonly instanceLimits = new Map<string, ExecutionResourceVector>()
   private readonly commitments = new Map<string, ExecutionResourceCommitment>()
   private readonly baselines = new Map<string, ExecutionResourceBaseline>()
+  private changing = false
 
   constructor(capacity: ExecutionResourceVector, instanceLimits: ReadonlyMap<string, ExecutionResourceVector>,
-    snapshot?: ExecutionResourceLedgerSnapshot, baselines: ReadonlyArray<ExecutionResourceBaseline> = []) {
+    snapshot?: ExecutionResourceLedgerSnapshot, baselines: ReadonlyArray<ExecutionResourceBaseline> = [],
+    private readonly persistCommitment?: (before: ExecutionResourceCommitment | null, after: ExecutionResourceCommitment | null) => true) {
     this.capacity = copyResources(capacity)
     for (const [instance, limit] of instanceLimits) this.setInstanceLimit(instance, limit)
     for (const value of baselines) {
@@ -102,6 +104,7 @@ export class ExecutionResourceLedger {
   }
 
   reserve(owner: ExecutionResourceOwner, execution_id: string, resources: ExecutionResourceVector): ReservationResult {
+    this.assertMutable()
     const actualOwner = copyOwner(owner), amount = copyResources(resources, true)
     this.assertNew(actualOwner, execution_id)
     const limit = this.instanceLimits.get(actualOwner.instance_id)!
@@ -112,41 +115,52 @@ export class ExecutionResourceLedger {
       commitment_id: randomUUID(), owner: actualOwner, execution_id, resources: amount, state: 'reserved',
     }
     if (this.commitments.has(item.commitment_id)) throw new Error('Duplicate commitment identity')
+    this.persistChange(null, item)
     this.commitments.set(item.commitment_id, item)
     return { status: 'reserved', commitment: copyCommitment(item) }
   }
 
   commit(reference: CommitmentRef): ExecutionResourceCommitment {
+    this.assertMutable()
     const item = this.requireCommitment(reference)
     if (item.state !== 'reserved') throw new Error('Execution was already committed or is unknown')
-    item.state = 'committed'
-    return copyCommitment(item)
+    const next = { ...copyCommitment(item), state: 'committed' as const }
+    this.persistChange(item, next)
+    this.commitments.set(item.commitment_id, next)
+    return copyCommitment(next)
   }
 
   markUnknown(reference: CommitmentRef): ExecutionResourceCommitment {
+    this.assertMutable()
     const item = this.requireCommitment(reference)
     if (item.state === 'reserved') throw new Error('Execution was not committed before dispatch')
-    item.state = 'unknown'
-    return copyCommitment(item)
+    const next = { ...copyCommitment(item), state: 'unknown' as const }
+    this.persistChange(item, next)
+    this.commitments.set(item.commitment_id, next)
+    return copyCommitment(next)
   }
 
   /** 'stopped' is an assertion by the trusted backend observer, never a tool cancellation result. */
   release(reference: CommitmentRef, evidence: 'not_dispatched' | 'stopped'): boolean {
+    this.assertMutable()
     if (evidence !== 'not_dispatched' && evidence !== 'stopped') throw new Error('Missing release evidence')
     if (!this.commitments.has(reference.commitment_id)) return false
     const item = this.requireCommitment(reference)
     if (evidence === 'not_dispatched' && item.state !== 'reserved') throw new Error('Execution may still consume resources')
+    this.persistChange(item, null)
     this.commitments.delete(item.commitment_id)
     return true
   }
 
   setCapacity(capacity: ExecutionResourceVector): void {
+    this.assertMutable()
     const next = copyResources(capacity)
     if (!fits(this.used(), next)) throw new Error('Cannot reduce capacity below live commitments')
     this.capacity = next
   }
 
   setInstanceLimit(instance_id: string, limit: ExecutionResourceVector): void {
+    this.assertMutable()
     assertIdentity(instance_id)
     const next = copyResources(limit)
     if (!fits(this.used(instance_id), next)) throw new Error('Cannot reduce instance limit below live commitments')
@@ -175,6 +189,22 @@ export class ExecutionResourceLedger {
   getBaseline(baseline_id: string): ExecutionResourceBaseline | null {
     const value = this.baselines.get(baseline_id)
     return value ? copyBaseline(value) : null
+  }
+
+  private assertMutable(): void {
+    if (this.changing) throw new Error('Execution resource mutation already in progress')
+  }
+
+  private persistChange(before: ExecutionResourceCommitment | null, after: ExecutionResourceCommitment | null): void {
+    if (!this.persistCommitment) return
+    this.changing = true
+    try {
+      const receipt: unknown = this.persistCommitment(before && copyCommitment(before), after && copyCommitment(after))
+      if (receipt !== true) {
+        if (receipt && typeof (receipt as PromiseLike<unknown>).then === 'function') void Promise.resolve(receipt).catch(() => {})
+        throw new Error('Execution resource persistence did not complete synchronously')
+      }
+    } finally { this.changing = false }
   }
 
   private assertNew(owner: ExecutionResourceOwner, execution_id: string): void {

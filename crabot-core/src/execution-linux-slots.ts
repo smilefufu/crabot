@@ -2,7 +2,8 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { ExecutionDomainRecord, ExecutionResourceFloorEvidence } from './execution-domain-types.js'
 import type { LinuxExecutionResourceLease, LinuxExecutionResourceSlot, LinuxExecutionResourceSlotSnapshot } from './execution-opensandbox-types.js'
-import { DurableExecutionResourceLedger } from './durable-execution-resource-ledger.js'
+import type { ExecutionResourceLedger } from './execution-resource-ledger.js'
+import type { ExecutionPlatformState } from './execution-platform-state.js'
 import { PrivateExecutionJournal } from './private-execution-journal.js'
 import { copyLinuxResourceIdentity, copyResourceFloor } from './execution-resource-floor.js'
 import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
@@ -22,13 +23,19 @@ const identifier = (value: string): void => {
 
 /** Fixed bounded ownership journal. Kernel checks belong to the Linux resource factory. */
 export class LinuxExecutionSlots {
-  private readonly journal: PrivateExecutionJournal<LinuxExecutionResourceSlotSnapshot>
+  private readonly journal: { initial: LinuxExecutionResourceSlotSnapshot; write(snapshot: LinuxExecutionResourceSlotSnapshot, changed: LinuxExecutionResourceSlot): void }
   private readonly slots = new Map<string, LinuxExecutionResourceSlot>()
   private blocked = false
 
-  constructor(directory: string, private readonly ledger: DurableExecutionResourceLedger,
-    configuration: ReadonlyArray<Configuration>, maxBytes: number) {
-    this.journal = new PrivateExecutionJournal(directory, FILE, maxBytes)
+  constructor(directory: string, private readonly ledger: Pick<ExecutionResourceLedger, 'getBaseline' | 'snapshot'> & { persistenceBlocked: boolean },
+    configuration: ReadonlyArray<Configuration>, maxBytes: number, store?: ExecutionPlatformState) {
+    if (store) {
+      const values = store.list('work_slot'), persisted = new Map(values.map(slot => [slot.baseline_id, slot]))
+      this.journal = { initial: { version: 1, slots: values }, write: (_snapshot, changed) => {
+        store.commit([{ kind: 'work_slot', key: changed.baseline_id, before: persisted.get(changed.baseline_id) ?? null, after: changed }])
+        persisted.set(changed.baseline_id, structuredClone(changed))
+      } }
+    } else this.journal = new PrivateExecutionJournal(directory, FILE, maxBytes)
     const expected = new Map<string, LinuxExecutionResourceSlot>()
     for (const value of configuration) {
       const slot = this.copy({ ...value, lease: null })
@@ -85,19 +92,20 @@ export class LinuxExecutionSlots {
     if (!held || held.state !== 'committed' || held.owner.instance_id !== record.owner.instance_id
       || held.owner.runtime_id !== record.owner.runtime_id || held.execution_id !== record.execution_id) throw new ExecutionControlError('NOT_READY')
     if ([...this.slots.values()].some(slot => slot.lease?.commitment_id === record.commitment_id)) throw new ExecutionControlError('OUTCOME_UNKNOWN')
-    const slot = [...this.slots.values()].find(value => value.instance_id === record.owner.instance_id && value.lease === null
+    const available = [...this.slots.values()].find(value => value.instance_id === record.owner.instance_id && value.lease === null
       && (baseline_id === undefined || value.baseline_id === baseline_id))
-    if (!slot) return null
+    if (!available) return null
+    const slot = this.copy(available)
     slot.lease = { lease_id: randomUUID(), domain_id: record.domain_id, owner: { ...record.owner }, execution_id: record.execution_id,
       commitment_id: record.commitment_id, resources: { ...held.resources }, state: 'assigned', resource_floor: null }
-    this.save()
+    this.save(slot)
     return this.copy(slot)
   }
 
   reclaim(record: ExecutionDomainRecord, lease_id: string): LinuxExecutionResourceSlot {
     const slot = this.original(record, lease_id)
     slot.lease!.state = 'reclaiming'
-    this.save()
+    this.save(slot)
     return this.copy(slot)
   }
 
@@ -106,7 +114,7 @@ export class LinuxExecutionSlots {
     if (!['reclaiming', 'sealed'].includes(slot.lease!.state)) throw new ExecutionControlError('OUTCOME_UNKNOWN')
     const proof = this.floor(slot, evidence)
     slot.lease!.state = 'sealed';slot.lease!.resource_floor = proof
-    this.save()
+    this.save(slot)
     return this.copy(slot)
   }
 
@@ -117,7 +125,7 @@ export class LinuxExecutionSlots {
     if (record.state !== 'stopped' || slot.lease!.state !== 'sealed' || !slot.lease!.resource_floor
       || this.ledger.snapshot().commitments.some(item => item.commitment_id === record.commitment_id)) throw new ExecutionControlError('OUTCOME_UNKNOWN')
     slot.lease = null
-    this.save()
+    this.save(slot)
     return true
   }
 
@@ -125,7 +133,7 @@ export class LinuxExecutionSlots {
     this.writable()
     const selected = this.lookup(record)
     if (!selected || selected.lease!.lease_id !== lease_id) throw new ExecutionControlError('OUTCOME_UNKNOWN')
-    return this.slots.get(selected.baseline_id)!
+    return selected
   }
 
   private copy(value: LinuxExecutionResourceSlot): LinuxExecutionResourceSlot {
@@ -181,8 +189,13 @@ export class LinuxExecutionSlots {
   private writable(): void {
     if (this.persistenceBlocked) throw new ExecutionControlError('SERVICE_UNAVAILABLE')
   }
-  private save(): void {
-    try { this.journal.write(this.snapshot()) }
+  private save(slot: LinuxExecutionResourceSlot): void {
+    try {
+      const changed = this.copy(slot), next = this.snapshot()
+      next.slots = next.slots.map(value => value.baseline_id === changed.baseline_id ? changed : value)
+      this.journal.write(next, this.copy(changed))
+      this.slots.set(changed.baseline_id, this.copy(changed))
+    }
     catch { this.blocked = true;throw new ExecutionControlError('SERVICE_UNAVAILABLE') }
   }
 }

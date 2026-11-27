@@ -15,6 +15,40 @@ function reserve(ledger: ExecutionResourceLedger, instance: string, execution: s
 }
 
 describe('execution resource commitments', () => {
+  it('publishes no reservation or return before synchronous persistence completes', () => {
+    let fail = true
+    const changes: unknown[] = []
+    const ledger = new ExecutionResourceLedger(resources(1000, 20), new Map([['a', resources(700, 10)]]), undefined, [], (before, after) => {
+      changes.push({ before, after, visible: ledger.snapshot() })
+      if (fail) throw new Error('storage unavailable')
+      return true
+    })
+    expect(() => ledger.reserve(owner(), 'one', resources(600))).toThrow('storage unavailable')
+    expect(ledger.used()).toEqual(resources(0, 0))
+    fail = false
+    const held = reserve(ledger, 'a', 'one', 600)
+    expect((changes[1] as any).visible.commitments).toEqual([])
+    fail = true
+    expect(() => ledger.commit(held)).toThrow('storage unavailable')
+    expect(ledger.snapshot().commitments[0].state).toBe('reserved')
+    expect(() => ledger.release(held, 'not_dispatched')).toThrow('storage unavailable')
+    expect(ledger.used()).toEqual(resources(600))
+    fail = false;ledger.commit(held);fail = true
+    expect(() => ledger.markUnknown(held)).toThrow('storage unavailable')
+    expect(ledger.snapshot().commitments[0].state).toBe('committed')
+  })
+
+  it('rejects asynchronous or reentrant persistence without exposing a new commitment', () => {
+    const asynchronous = new ExecutionResourceLedger(resources(1000, 20), new Map([['a', resources(700, 10)]]), undefined, [], (() => Promise.resolve(true)) as any)
+    expect(() => asynchronous.reserve(owner(), 'one', resources(600))).toThrow()
+    expect(asynchronous.used()).toEqual(resources(0, 0))
+    const ledger = new ExecutionResourceLedger(resources(1000, 20), new Map([['a', resources(700, 10)]]), undefined, [], () => {
+      ledger.reserve(owner(), 'nested', resources(600));return true
+    })
+    expect(() => ledger.reserve(owner(), 'one', resources(600))).toThrow()
+    expect(ledger.used()).toEqual(resources(0, 0))
+  })
+
   it('does not statically divide peak capacity among 200 registered instances', () => {
     const limits = new Map(Array.from({ length: 200 }, (_, i) => [String(i), resources(900, 10)] as const))
     const ledger = new ExecutionResourceLedger(resources(1000, 20), limits)

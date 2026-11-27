@@ -31,8 +31,9 @@ function copy(record: ExecutionDomainRecord): ExecutionDomainRecord {
 export class ExecutionDomainRegistry {
   private readonly records = new Map<string, ExecutionDomainRecord>()
   private blocked = false
+  private changing = false
 
-  constructor(private readonly ledger: ExecutionResourceLedger, private readonly persist: (snapshot: ExecutionDomainSnapshot) => true,
+  constructor(private readonly ledger: ExecutionResourceLedger, private readonly persist: (snapshot: ExecutionDomainSnapshot, changed: ExecutionDomainRecord) => true,
     snapshot: ExecutionDomainSnapshot = { version: 1, domains: [] }) {
     if (!snapshot || snapshot.version !== 1 || !Array.isArray(snapshot.domains)) throw new Error('Invalid execution domain snapshot')
     for (const value of snapshot.domains) {
@@ -55,8 +56,7 @@ export class ExecutionDomainRegistry {
     if (actual.state !== 'reserved') throw new Error('Domain must be registered before creation is committed')
     record.owner = { ...actual.owner }
     this.assertUnique(record)
-    this.records.set(record.domain_id, record)
-    this.save()
+    this.save(record)
     return copy(record)
   }
 
@@ -70,7 +70,7 @@ export class ExecutionDomainRegistry {
       throw new Error('Sandbox identity already belongs to another domain')
     }
     record.sandbox_id = sandbox_id
-    this.save()
+    this.save(record)
     return copy(record)
   }
 
@@ -82,7 +82,7 @@ export class ExecutionDomainRegistry {
       || actual.state !== 'committed' || evidence.state !== 'running' || evidence.creation_settled !== true || evidence.ownership_verified !== true
       || evidence.isolation_verified !== true || evidence.resource_limits_verified !== true) throw new Error('Execution domain protection is not verified')
     record.state = 'ready'
-    this.save()
+    this.save(record)
     return copy(record)
   }
 
@@ -90,13 +90,13 @@ export class ExecutionDomainRegistry {
     const record = this.requireRecord(reference)
     if (record.state === 'stopped') return copy(record)
     record.stop_requested = true; record.state = 'stopping'
-    this.save()
+    this.save(record)
     return copy(record)
   }
 
   markUnknown(reference: DomainRef): ExecutionDomainRecord {
     const record = this.requireRecord(reference)
-    if (record.state !== 'stopped') { record.state = 'unknown'; this.save() }
+    if (record.state !== 'stopped') { record.state = 'unknown'; this.save(record) }
     return copy(record)
   }
 
@@ -106,7 +106,7 @@ export class ExecutionDomainRegistry {
       throw new Error('Execution domain exit is not confirmed')
     }
     record.state = 'stopped'
-    this.save()
+    this.save(record)
     return this.returnStoppedResources(record)
   }
 
@@ -137,7 +137,7 @@ export class ExecutionDomainRegistry {
     const record = this.records.get(reference.domain_id)
     if (!record || !sameOwner(record.owner, reference.owner) || record.execution_id !== reference.execution_id
       || record.commitment_id !== reference.commitment_id) throw new Error('Execution domain ownership mismatch')
-    return record
+    return copy(record)
   }
 
   private requireEvidence(evidence: ExecutionDomainEvidence): ExecutionDomainRecord {
@@ -163,20 +163,27 @@ export class ExecutionDomainRegistry {
   }
 
   private assertWritable(): void {
-    if (this.blocked) throw new Error('Execution domain journal unavailable; new execution admission is blocked')
+    if (this.blocked || this.changing) throw new Error('Execution domain journal unavailable; new execution admission is blocked')
   }
 
-  private save(): void {
+  private save(record: ExecutionDomainRecord): void {
     this.assertWritable()
+    this.changing = true
     try {
-      const receipt: unknown = this.persist(this.snapshot())
+      const next = this.snapshot(), changed = copy(record)
+      const index = next.domains.findIndex(item => item.domain_id === changed.domain_id)
+      if (index < 0) next.domains.push(changed)
+      else next.domains[index] = changed
+      const receipt: unknown = this.persist(next, copy(changed))
       if (receipt !== true) {
         // A Promise is not a durable receipt. Do not let an invalid async writer
         // create an unhandled rejection, and freeze this registry permanently.
         if (receipt && typeof (receipt as PromiseLike<unknown>).then === 'function') void Promise.resolve(receipt).catch(() => {})
         throw new Error('Execution domain writer did not return a synchronous durable receipt')
       }
+      this.records.set(changed.domain_id, copy(changed))
     }
     catch { this.blocked = true; throw new Error('Execution domain journal update failed; new execution admission is blocked') }
+    finally { this.changing = false }
   }
 }
