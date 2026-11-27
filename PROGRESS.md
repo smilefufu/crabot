@@ -5,16 +5,16 @@
 - 补上既有设计漏接线：worker task 进入 `closed` 时调用 `removeTerminalShellsByTask`，清该 task 名下终态 shell；7d GC 仍作兜底。
 - 定向验证：`workerBecameClosed` + `cleanupTerminalBackgroundForTask` 相关测试通过。未部署到本机 release 实例（实例此前已手工压库恢复）。
 
-### Harness 安全执行与资源治理：启动保护及单实例故障隔离分项通过，全链未通过（2026-11-26）
+### Harness 安全执行与资源治理：Linux 回收复用分项通过，产品全链仍在开发（2026-11-27）
 
-- 已确认[产品设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-24-harness-sandbox-product-design.md)：Linux单OpenSandbox＋专用engine/cgroup v2及单机私有管理网络，Mac受管Linux VM，Windows原生组合未通过。system强制保护；user默认开、仅本人可明确关闭。支持root批量受管启动，完整链通过前不提PR，未授权部署；注册仍最多99，200仅纯调度模型。
-- 独立分支已实现持久总账/公平准入、域协调、受限IPC/字节桥、固定slot与有界helper/Supervisor。B固定计账，C实际缩额/持久seal后归还；未知、dying后代与迟到创建不放宽。全部历史/磁盘占用有界和完整容量仍待验收。
-- Root固定Core启动/原生出生、控制位回收、CLI/批量UID助手及同一OS锁的双路实际组件工厂已接线；真实排空后还锁，缺记录不建空账，请求失效不迟到派发。初始安装已接完整payload资格，私有native bootstrap先核加载边界再清理env/FD；0711修正后宿主81项、Linux151真实20项通过（JS替身）。真实Root常驻入口/profile/安装编排仍未完整资格。
-- MM已接新鲜本人运行代保护核验，覆盖业务启动/重启及异步准备后的迟到派发；仅固定Admin保留修复运行，禁止entry/env替换。保留workspace/cutover/停止/身份语义，保护失败不消耗普通崩溃重试预算；Agent入站和全部工具域门禁仍未接完。
-- 本轮修复FIFO在类型检查前卡住，以及坏Core私有记录拖垮兄弟实例：仅阻断原位，保留B/旧C；修复后只读加载原记录，不替换在途启动器、不重发starting。共享账本/helper/注册表不可读或所有权丢失仍全依赖拒绝。相关9文件124项、生产构建及新增测试严格类型检查通过；另补公开目录及祖先的遍历资格，700在私有组件/写锁前拒绝且不自动改权限，合法711保留，宿主42项/真实Linux双UID4项通过。完整既有分项见[实测§10–27](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)。
-- 新Linux151 d轮4项通过：真实Core/MM/Admin及同一Root OS所有者重新装配，A坏记录不阻断原B新鲜身份核验；修复A不重启B，最后B正常停止且两份B准确计账。研究controller/后端not_ready，不等于固定安装版或完整沙盒业务。a/b权限、b准备EEXIST、c硬链接标记失败保留；旧未知starting未清空，实际测试单元/合成注册精确退休，私有数据/日志保留。
-- 已有真实双UID后端、管理网络原语、文件协作/doublefork、同一所有者、Core门禁、原活MM正常停止及私有诊断分项；首次失败与退休延迟均保留。24份相同依赖缓存已核哈希后回收，canonical仍保留；新测试复用依赖及薄源码。23:44正常停VM并确认Stopped，任务按原Windows差分仍约47.98GiB的条件估计，近48GiB上限，宿主30GiB停止线保持。
-- 原controller身份提前持久化及明确停止修复方案待用户单项确认，未实施。继续Root/管理网络产品编排、开通/原启动意图修复、FD3/批量、全部业务入口/MCP资源并行、完整弹性/IO存储/历史有界、修复UX和跨平台离线发行。Linux ARM64 VM不能替代现有Linux x64载荷验收；P3/P4及全链未通过，未提PR/推代码/生产安装/部署/发包，未动业务Docker或真实用户数据。
+- 已确认[产品设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-24-harness-sandbox-product-design.md)：Linux OpenSandbox＋专用engine/cgroup v2与私有管理网络，Mac受管Linux VM，Windows原生G3未通过。system强制保护，user默认开、本人可明确关闭；root批量受管启动；注册仍最多99，200仅纯调度模型。
+- 独立分支已有总账/公平准入、域协调、受限IPC/字节桥、固定工作/control位和有界helper。B持续计账；C必须实际缩额/持久封存后归还；未知、迟到创建和存储失败保持保守。完整弹性、并发、IO/存储及历史有界仍待验收。
+- 受管Core原生出生、CLI/批量UID助手、同一OS锁双路工厂、管理网络和平台原身份门禁已接分项；坏本人记录仅阻断本人，共享所有权丢失仍拒绝。starting先存原身份与SQLite/schema2、原子B/在线开通及原Root恢复见[实测§47–51](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)，研究OS provider/资格回调不代表正式安装已完成。
+- Engine/Worker/Harness持续证明、结构化启动/有界运输、不重投和stdio缺可信工厂拒绝已实现；Core旧Agent独占MCP登记/真实退出钩子146项通过。Main/实际MCP工厂、当前child认证及跨进程代理仍未接，未声称Agent真实退出完整链通过。
+- 固定三角色策略、来源摘要和AppArmor资产已接；§53真实有头19、跨桌面拒绝10/外层8及renderer原生事实通过；engine无MAC_ADMIN/NNP、全机default未改。1aad445f另补Root实际engine权限门禁185项，尚未在正式Root全链资格。
+- de58359a按已确认有界对象复用接Root、实际SQLite helper、Core和Python创建；原B/floor/退出证明不放宽，计可见＋dying＋全部最坏新增量，缺配置拒绝。Core两组重叠196/194、最终117及Python17＋固定补丁5项、构建/严格类型/3类型字段对照通过；详见实测§55，不当作全套绿色或最终容量。
+- §55真实MCP同父位连续3任务/两次复用、并行取消/文件协作/旧stop不影响新域/B继续，23项通过；达到预设对象安全容量正确拒绝下一域，最终C0/B16MiB2pids，原sealed保留。§56当前SQLite Root工厂＋实际Core/MM/Admin两实例/同位新代/旧startup拒绝5项及新Root原身份停止恢复通过，控制B1536MiB256pids保持。失败原记录保留，研究controller与not_ready后端未冒称完整产品链。
+- 顺序已确认：先Linux system mode完整Root→Core→Agent→真实MCP、回收复用/故障恢复和存储，再做管理后台与跨平台。sealed Root/在线OS准备/动态目录、Main工厂/字节代理、全执行入口/并发/成果授权/具体修复诊断与离线资格仍待完成。224旧记录/676输入及2712源依赖不变，25服务/挂载/UID进程已收尾；23:45:18关VM并实读Stopped，条件路径47.7598GiB/宿主可用54.4536GiB含旧Windows估计。完整链未过，不提PR、不推产品代码/部署/发包，不动业务Docker或真实数据。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）
 
