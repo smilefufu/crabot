@@ -150,6 +150,36 @@ export class LinuxExecutionResourceSupervisor {
 
   get persistenceBlocked(): boolean { return this.blocked || this.slots.persistenceBlocked || this.store?.persistenceBlocked === true }
 
+  /** A fixed online provisioner supplies already charged B and commits the original slot before publication. */
+  stageControl(value: LinuxExecutionControlSlot, work: ReadonlyArray<LinuxExecutionResourceSlot>): () => void {
+    this.writable()
+    if (!this.store) throw new ExecutionControlError('NOT_READY')
+    const slot = copyExecutionControlSlot(value), existing = this.controls.get(slot.baseline_id)
+    if (existing && !isDeepStrictEqual(existing, slot)) throw new ExecutionControlError('NOT_READY')
+    const roots = [this.policy.parent.cgroup_path, ...this.slots.snapshot().slots.map(item => item.parent.cgroup_path),
+      ...work.map(item => item.parent.cgroup_path)]
+    for (const item of this.controls.values()) if (item.baseline_id !== slot.baseline_id) {
+      if (item.uid === slot.uid || item.instance_id === slot.instance_id) throw new ExecutionControlError('NOT_READY')
+      roots.push(item.parent.cgroup_path)
+    }
+    const root = slot.parent.cgroup_path
+    const controlRoots = [this.policy.parent.cgroup_path, root, ...[...this.controls.values()].map(item => item.parent.cgroup_path)]
+    const overlaps = (left: string, right: string) => left === right || left.startsWith(right + '/') || right.startsWith(left + '/')
+    if (!existing && this.controls.size >= 99 || work.some(item => item.baseline_id === slot.baseline_id)
+      || this.slots.snapshot().slots.some(item => item.baseline_id === slot.baseline_id)
+      || work.some(item => controlRoots.some(other => overlaps(item.parent.cgroup_path, other)))
+      || roots.some(other => overlaps(root, other))) throw new ExecutionControlError('NOT_READY')
+    return () => {
+      this.writable()
+      if (!isDeepStrictEqual(this.store!.read('control_slot', slot.baseline_id), slot)) throw new ExecutionControlError('NOT_READY')
+      const current = this.controls.get(slot.baseline_id)
+      if (current && !isDeepStrictEqual(current, slot) || !current && this.store!.read('control_dispatch', slot.baseline_id) !== null) {
+        throw new ExecutionControlError('OUTCOME_UNKNOWN')
+      }
+      if (!current) this.controls.set(slot.baseline_id, slot)
+    }
+  }
+
   async run(record: ExecutionDomainRecord, kind: 'activate' | 'reclaim'): Promise<LinuxExecutionResourceOperationResult> {
     this.writable()
     const slot = this.slots.lookup(record)
@@ -342,6 +372,7 @@ export class LinuxExecutionResourceSupervisor {
 
   private controlCurrent(slot: LinuxExecutionControlSlot): void {
     if (!isDeepStrictEqual(this.controls.get(slot.baseline_id), slot)) return unknown()
+    if (this.store && !isDeepStrictEqual(this.store.read('control_slot', slot.baseline_id), slot)) return unknown()
     const record = this.store ? this.store.read('core', slot.baseline_id)
       : new PrivateExecutionJournal<LinuxExecutionManagedCoreRecord>(this.state, 'core-' + slot.baseline_id + '.json', 16384).initial
     if (!record) return unknown()

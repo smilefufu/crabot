@@ -27,7 +27,10 @@ function fixture() {
     helper: { unit: 'crabot-resource-' + operation_id.replace(/-/g, '') + '.service', cgroup_path: '/crabot-helper.slice/crabot-resource-' + operation_id.replace(/-/g, '') + '.service',
       memory_bytes: 33554432, pids: 8, nano_cpus: 250000000, timeout_ms: 5000 } }
   const core: LinuxExecutionManagedCoreRecord = { version: 1, baseline_id, instance_id: request.slot.instance_id, uid: 62001, phase: 'idle', launch: null, birth: null }
-  ExecutionPlatformState.initialize(directory, profile, [{ kind: 'core', key: baseline_id, before: null, after: core }], () => {})
+  ExecutionPlatformState.initialize(directory, profile, [
+    { kind: 'core', key: baseline_id, before: null, after: core },
+    { kind: 'control_slot', key: baseline_id, before: null, after: request.slot },
+  ], () => {})
   PrivateExecutionJournal.initialize(directory, 'core-operation-' + baseline_id + '.json', request)
   const pending = { version: 1, operation_id, baseline_id, helper_invocation_id: null, state: 'pending', memory_current_bytes: null }
   const resultName = 'core-result-' + baseline_id + '.json'
@@ -55,13 +58,18 @@ describe.skipIf(process.platform === 'win32')('fixed product helper SQLite obser
     expect(fs.readFileSync(database)).toEqual(before)
   })
 
-  it.each(['missing', 'wide', 'changed_core'] as const)('records unknown on %s SQLite state, with no JSON fallback or native operation', failure => {
+  it.each(['missing', 'wide', 'changed_core', 'missing_slot', 'replaced_slot'] as const)('records unknown on %s SQLite state, with no JSON fallback or native operation', failure => {
     const f = fixture(), database = path.join(f.directory, 'execution-state.sqlite')
     if (failure === 'missing') fs.unlinkSync(database)
     if (failure === 'wide') fs.chmodSync(database, 0o644)
     if (failure === 'changed_core') {
       const store = new ExecutionPlatformState(f.directory, profile, () => {})
       try { store.commit([{ kind: 'core', key: f.core.baseline_id, before: f.core, after: { ...f.core, phase: 'starting' } }]) } finally { store.close() }
+    }
+    if (failure === 'missing_slot' || failure === 'replaced_slot') {
+      const store = new ExecutionPlatformState(f.directory, profile, () => {})
+      try { store.commit([{ kind: 'control_slot', key: f.core.baseline_id, before: f.request.slot,
+        after: failure === 'missing_slot' ? null : { ...f.request.slot, identity: { ...f.request.slot.identity, cgroup_inode: 'replacement' } } }]) } finally { store.close() }
     }
     expect(() => runLinuxResourceHelper(f.file)).toThrow('Control operation outcome is unknown')
     expect(reclaimer).not.toHaveBeenCalled()

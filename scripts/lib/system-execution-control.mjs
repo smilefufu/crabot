@@ -80,6 +80,7 @@ export async function requestSystemExecution(entry, request, { open = connect } 
   } catch (error) {
     if (typeof error?.code === 'string' && error.code.startsWith('CRABOT_')) throw error
     if (error?.code === 'OUTCOME_UNKNOWN') {
+      if (request.method === 'prepare_instance') throw systemError('本实例执行设施准备结果尚未确认，注册、数据和已记账额度保留，未自动重发准备或启动业务。请管理员先运行 sudo crabot system status，并查看 journalctl -u crabot-execution.service -n 80 --no-pager 核对原开通阶段；修复后重试原 user add 命令只核验原意图，未知副作用未收口时不能另起一份准备。', 'CRABOT_SYSTEM_SERVICE_UNSETTLED')
       const log = JSON.stringify(path.join(entry.data_dir, 'system-control/system-startup.log')).replace(/[\u007f-\u009f]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'))
       const diagnostic = request.method === 'start_core' ? '若已进入实例启动准备，本人诊断文件为 ' + log + '。' : ''
       throw systemError('原执行保护操作结果尚未确认，不证明工作已停止或未执行；请先运行 crabot status，不要重复启动或升级。' + diagnostic + '请管理员核验原运行代及未收口工作；状态查询本身不构成退出证明，不自动重放业务。', 'CRABOT_SYSTEM_SERVICE_UNSETTLED')
@@ -87,6 +88,14 @@ export async function requestSystemExecution(entry, request, { open = connect } 
     if (error?.code === 'STALE_INSTANCE' || error?.code === 'UNAUTHORIZED') throw systemError('执行保护身份或运行代已失效，未操作替换实例。请管理员核对本人注册绑定和原运行代，确认后重新查询状态；不要通过放宽目录权限或切换他人身份重试。', 'CRABOT_SYSTEM_INSTANCE_CHANGED')
     throw unavailable(error?.code)
   } finally { client?.close() }
+}
+
+/** Administrator registration must not be reported complete before the fixed Root preparation receipt. */
+export async function prepareSystemExecutionInstance(entry, options) {
+  const result = await requestSystemExecution(entry, { method: 'prepare_instance' }, options)
+  if (!result || Object.keys(result).sort().join(',') !== 'instance_id,prepared,uid'
+    || result.uid !== entry.uid || result.prepared !== true) throw systemError('未取得本实例执行设施准备完成的可信回执；注册和数据保留，请管理员核验原开通状态后再重试，未启动业务。', 'CRABOT_SYSTEM_SERVICE_UNSETTLED')
+  return result
 }
 
 export function reconcileManagedCoreState(current, service, uid, inspect = native.inspectProcess) {

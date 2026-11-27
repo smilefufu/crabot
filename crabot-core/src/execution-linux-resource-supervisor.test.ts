@@ -208,6 +208,31 @@ function sqliteFixtureStore() {
 }
 
 describe('SQLite supervisor record routing with OS/backend doubles', () => {
+  it('publishes a newly prepared control only after its exact SQL row exists, without resetting the work slot', async () => {
+    const f = fixture(), sql = sqliteFixtureStore(), supervisor = f.open(sql.store), control = f.control(), before = f.slots.snapshot()
+    const publish = supervisor.stageControl(control.slot, [])
+    expect(() => publish()).toThrow('NOT_READY')
+    await expect(supervisor.prepareControl(control.slot.baseline_id)).rejects.toThrow()
+    expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(0)
+    sql.rows.set('control_slot:' + control.slot.baseline_id, control.slot)
+    sql.rows.set('core:' + control.slot.baseline_id, f.json(control.coreFile))
+    publish();await supervisor.prepareControl(control.slot.baseline_id)
+    expect(sql.rows.get('control_dispatch:' + control.slot.baseline_id).phase).toBe('retired')
+    expect(f.slots.snapshot()).toEqual(before)
+    supervisor.stageControl(control.slot, [])()
+    expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(1)
+  })
+
+  it('rejects a new work parent inside the helper or another original control before publication', () => {
+    const f = fixture(), control = f.control(), sql = sqliteFixtureStore(), supervisor = f.open(sql.store)
+    const next = { ...control.slot, baseline_id: 'f0000000-0000-4000-8000-000000000002', instance_id: 'b'.repeat(64), uid: 62002,
+      parent: { ...control.slot.parent, parent: 'crabot-core-b.slice', cgroup_path: '/crabot.slice/crabot-core.slice/crabot-core-b.slice' } }
+    for (const root of [f.policy.parent.cgroup_path, control.slot.parent.cgroup_path]) {
+      const work = { ...f.slot, instance_id: next.instance_id, lease: null, parent: { ...f.slot.parent, cgroup_path: root + '/crabot-intruder.slice', parent: 'crabot-intruder.slice' } }
+      expect(() => supervisor.stageControl(next, [work])).toThrow('NOT_READY')
+    }
+    expect(sql.store.commit).not.toHaveBeenCalled();expect(f.commands).toEqual([])
+  })
   it('persists and retires a work attempt only in its original SQLite row', async () => {
     const f = fixture(), sql = sqliteFixtureStore()
     await expect(f.open(sql.store).run(f.record, 'activate')).resolves.toMatchObject({ state: 'active' })
@@ -237,6 +262,7 @@ describe('SQLite supervisor record routing with OS/backend doubles', () => {
   it('takes idle Core and control-dispatch ownership from SQLite, keeping legacy files separate', async () => {
     const f = fixture(), control = f.control(), sql = sqliteFixtureStore()
     sql.rows.set('core:' + control.slot.baseline_id, f.json(control.coreFile))
+    sql.rows.set('control_slot:' + control.slot.baseline_id, control.slot)
     f.files.set(control.coreFile, JSON.stringify({ ...f.json(control.coreFile), phase: 'starting' }))
     await f.open(sql.store).prepareControl(control.slot.baseline_id)
     expect(sql.rows.get('control_dispatch:' + control.slot.baseline_id).phase).toBe('retired')

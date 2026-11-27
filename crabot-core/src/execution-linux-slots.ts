@@ -1,5 +1,6 @@
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import type { ExecutionDomainRecord, ExecutionResourceFloorEvidence } from './execution-domain-types.js'
 import type { LinuxExecutionResourceLease, LinuxExecutionResourceSlot, LinuxExecutionResourceSlotSnapshot } from './execution-opensandbox-types.js'
 import type { ExecutionResourceLedger } from './execution-resource-ledger.js'
@@ -25,15 +26,17 @@ const identifier = (value: string): void => {
 export class LinuxExecutionSlots {
   private readonly journal: { initial: LinuxExecutionResourceSlotSnapshot; write(snapshot: LinuxExecutionResourceSlotSnapshot, changed: LinuxExecutionResourceSlot): void }
   private readonly slots = new Map<string, LinuxExecutionResourceSlot>()
+  private readonly persisted = new Map<string, LinuxExecutionResourceSlot>()
   private blocked = false
 
   constructor(directory: string, private readonly ledger: Pick<ExecutionResourceLedger, 'getBaseline' | 'snapshot'> & { persistenceBlocked: boolean },
-    configuration: ReadonlyArray<Configuration>, maxBytes: number, store?: ExecutionPlatformState) {
+    configuration: ReadonlyArray<Configuration>, maxBytes: number, private readonly store?: ExecutionPlatformState) {
     if (store) {
-      const values = store.list('work_slot'), persisted = new Map(values.map(slot => [slot.baseline_id, slot]))
+      const values = store.list('work_slot')
+      for (const slot of values) this.persisted.set(slot.baseline_id, slot)
       this.journal = { initial: { version: 1, slots: values }, write: (_snapshot, changed) => {
-        store.commit([{ kind: 'work_slot', key: changed.baseline_id, before: persisted.get(changed.baseline_id) ?? null, after: changed }])
-        persisted.set(changed.baseline_id, structuredClone(changed))
+        store.commit([{ kind: 'work_slot', key: changed.baseline_id, before: this.persisted.get(changed.baseline_id) ?? null, after: changed }])
+        this.persisted.set(changed.baseline_id, structuredClone(changed))
       } }
     } else this.journal = new PrivateExecutionJournal(directory, FILE, maxBytes)
     const expected = new Map<string, LinuxExecutionResourceSlot>()
@@ -73,6 +76,39 @@ export class LinuxExecutionSlots {
 
   get persistenceBlocked(): boolean { return this.blocked || this.ledger.persistenceBlocked }
   snapshot(): LinuxExecutionResourceSlotSnapshot { return { version: 1, slots: [...this.slots.values()].map(slot => this.copy(slot)) } }
+
+  /** Validate before the completion transaction; publish only its exact new rows afterward. */
+  stageProvision(values: ReadonlyArray<LinuxExecutionResourceSlot>): () => void {
+    this.writable()
+    if (!this.store || !Array.isArray(values)) throw new ExecutionControlError('NOT_READY')
+    const additions = values.map(value => this.copy(value)), ids = new Set<string>()
+    const immutable = (slot: LinuxExecutionResourceSlot) => ({ ...slot, lease: null })
+    const roots = [...this.slots.values()].map(slot => slot.parent.cgroup_path)
+    for (const slot of additions) {
+      if (ids.has(slot.baseline_id)) throw new ExecutionControlError('NOT_READY')
+      ids.add(slot.baseline_id)
+      const existing = this.slots.get(slot.baseline_id), root = slot.parent.cgroup_path
+      if (existing) {
+        if (!isDeepStrictEqual(immutable(existing), immutable(slot))) throw new ExecutionControlError('NOT_READY')
+      } else {
+        if (slot.lease !== null || roots.some(other => root === other || root.startsWith(other + '/') || other.startsWith(root + '/'))) {
+          throw new ExecutionControlError('NOT_READY')
+        }
+        roots.push(root)
+      }
+    }
+    return () => {
+      this.writable();this.store!.assertAvailable()
+      for (const slot of additions) {
+        const actual = this.store!.read('work_slot', slot.baseline_id), current = this.slots.get(slot.baseline_id)
+        if (!actual || !isDeepStrictEqual(immutable(actual), immutable(slot)) || !current && actual.lease !== null
+          || current && !isDeepStrictEqual(immutable(current), immutable(slot))) throw new ExecutionControlError('NOT_READY')
+      }
+      for (const slot of additions) if (!this.slots.has(slot.baseline_id)) {
+        this.persisted.set(slot.baseline_id, structuredClone(slot));this.slots.set(slot.baseline_id, this.copy(slot))
+      }
+    }
+  }
 
   lookup(record: ExecutionDomainRecord): LinuxExecutionResourceSlot | null {
     const slot = [...this.slots.values()].find(value => value.lease?.domain_id === record.domain_id)

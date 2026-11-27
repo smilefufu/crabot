@@ -6,6 +6,7 @@ import type { LinuxExecutionControlReclaimRequest, LinuxExecutionControlReclaimR
 import type { LinuxExecutionManagedCoreRecord } from './execution-managed-core-types.js'
 import { assertIdleExecutionControlRecord, copyExecutionControlSlot } from './execution-control-reclaim.js'
 import { controlUuid } from './execution-control-protocol.js'
+import { isDeepStrictEqual } from 'node:util'
 import { readExecutionPlatformCurrentRecord } from './execution-platform-state.js'
 
 /** Private fixed-file transport only; no arbitrary command, stdin program or employee API. */
@@ -78,6 +79,9 @@ function runLinuxControlReclaimHelper(directory: string, name: string, sqlite: b
   const expected = JSON.stringify(request)
   const assertCurrent = () => {
     if (JSON.stringify(new PrivateExecutionJournal(directory, name, 8192).initial) !== expected) throw new Error('Control operation request changed')
+    if (sqlite && !isDeepStrictEqual(readExecutionPlatformCurrentRecord(directory, 'control_slot', slot.baseline_id), slot)) {
+      throw new Error('Original control slot changed')
+    }
     const record = sqlite ? readExecutionPlatformCurrentRecord(directory, 'core', slot.baseline_id)
       : new PrivateExecutionJournal<LinuxExecutionManagedCoreRecord>(directory, 'core-' + slot.baseline_id + '.json', 16384).initial
     if (!record) throw new Error('Original control state is missing')

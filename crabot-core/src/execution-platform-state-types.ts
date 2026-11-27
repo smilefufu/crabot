@@ -2,7 +2,7 @@ import type { ExecutionResourceBaseline, ExecutionResourceCommitment, ExecutionR
 import type { ExecutionDomainRecord } from './execution-domain-types.js'
 import type { LinuxExecutionResourceSlot, LinuxExecutionResourceOperationRecord } from './execution-opensandbox-types.js'
 import type { LinuxExecutionManagedCoreRecord } from './execution-managed-core-types.js'
-import type { LinuxExecutionControlReclaimRecord } from './execution-control-reclaim-types.js'
+import type { LinuxExecutionControlReclaimRecord, LinuxExecutionControlSlot } from './execution-control-reclaim-types.js'
 
 /** Canonical fields: protocol-execution-control §1.5. Root-private, never an employee SQL API. */
 export interface ExecutionPlatformStoreLimits {
@@ -34,6 +34,7 @@ export interface ExecutionPlatformRecordMap {
   commitment: ExecutionResourceCommitment
   domain: ExecutionDomainRecord
   work_slot: LinuxExecutionResourceSlot
+  control_slot: LinuxExecutionControlSlot
   core: LinuxExecutionManagedCoreRecord
   work_dispatch: LinuxExecutionResourceOperationRecord
   control_dispatch: LinuxExecutionControlReclaimRecord

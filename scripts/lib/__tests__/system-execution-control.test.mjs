@@ -1,12 +1,36 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { requestSystemExecution, assertManagedSystemController, reconcileManagedCoreState, invokeManagedCore, verifyManagedSystemCoreStartup, assertManagedSystemExecutionReady } from '../system-execution-control.mjs'
+import { requestSystemExecution, assertManagedSystemController, reconcileManagedCoreState, invokeManagedCore, verifyManagedSystemCoreStartup, assertManagedSystemExecutionReady, prepareSystemExecutionInstance } from '../system-execution-control.mjs'
 import { systemMaintenanceAllowsServiceStart } from '../system-context.mjs'
 
 const entry = { uid: 62001, data_dir: '/srv/employee-a' }
 const instance_id = createHash('sha256').update(entry.uid + '\0' + entry.data_dir).digest('hex')
 const startup_id = 'a0000000-0000-4000-8000-000000000001'
+
+test('administrator provisioning accepts only its exact completed receipt and never sends a startup or payload', async () => {
+  const calls = [];let closed = 0
+  const result = { uid: entry.uid, instance_id, prepared: true }
+  assert.deepEqual(await prepareSystemExecutionInstance(entry, { open: async () => ({ call: async frame => { calls.push(frame);return result }, close: () => closed++ }) }), result)
+  assert.deepEqual(calls, [{ method: 'prepare_instance', uid: entry.uid }]);assert.equal(closed, 1)
+  for (const change of [{ prepared: false }, { uid: 62002 }, { controller: {} }]) {
+    await assert.rejects(prepareSystemExecutionInstance(entry, { open: async () => ({ call: async () => ({ ...result, ...change }), close: () => {} }) }), { code: 'CRABOT_SYSTEM_SERVICE_UNSETTLED' })
+  }
+})
+
+test('unknown provisioning keeps registration and original intent, with an administrator-specific repair hint', async () => {
+  let calls = 0, closed = 0
+  await assert.rejects(prepareSystemExecutionInstance(entry, { open: async () => ({ call: async () => {
+    calls++;throw Object.assign(new Error('private-prepare-error'), { code: 'OUTCOME_UNKNOWN' })
+  }, close: () => closed++ }) }), error => {
+    assert.equal(error.code, 'CRABOT_SYSTEM_SERVICE_UNSETTLED')
+    assert.match(error.message, /注册.*保留/);assert.match(error.message, /sudo crabot system status/)
+    assert.match(error.message, /user add/);assert.match(error.message, /未自动重发/)
+    assert.doesNotMatch(error.message, /private-prepare-error|systemctl restart|chmod/)
+    return true
+  })
+  assert.equal(calls, 1);assert.equal(closed, 1)
+})
 
 test('status compares the root original controller with actual native identity and the user runtime', () => {
   const controller = { pid: 123, parent: 1, owner: '62001', started: 'original', executable: '/opt/crabot/node' }

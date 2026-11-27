@@ -11,6 +11,7 @@ import { installSystemUserService, ensureSystemUserManager, systemdAvailable } f
 import cliLocation from './lib/cli-location.cjs'
 import { recoverSystemOperation } from './lib/system-recovery-cli.mjs'
 import { submitSystemOperation, systemOperationStage } from './lib/system-job-client.mjs'
+import { prepareSystemExecutionInstance } from './lib/system-execution-control.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 
@@ -63,7 +64,8 @@ try {
             await runSystemUser(value, { root, action: 'configure-service' })
           }
         } })
-      console.log('已开通 ' + entry.user + '；端口 ' + (3000 + entry.port_offset) + '；开机自启动：' + (entry.autostart ? '开启' : '关闭'))
+      await prepareSystemExecutionInstance(entry)
+      console.log('已开通 ' + entry.user + '，执行设施已准备；端口 ' + (3000 + entry.port_offset) + '；开机自启动：' + (entry.autostart ? '开启' : '关闭'))
       console.log('运行方式：' + (systemdAvailable() ? 'systemd按UID托管' : 'CLI（无systemd托管）'))
       console.log('启动：sudo -H -u ' + "'" + entry.user.replaceAll("'", "'\\''") + "'" + ' crabot start -d')
       console.log('服务器本机地址：http://localhost:' + (3000 + entry.port_offset) + '；对外地址请沿已有反向代理配置。')

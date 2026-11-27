@@ -8,18 +8,24 @@ import { ExecutionPlatformState } from './execution-platform-state.js'
 import type { ExecutionPlatformStoreLimits } from './execution-platform-state-types.js'
 import type { ExecutionStartupControl } from './execution-startup-control.js'
 import type { ExecutionControlDispatch } from './execution-control-dispatch.js'
+import type { LinuxExecutionResources } from './execution-linux-resources.js'
+import type { LinuxExecutionPreparedInstance, LinuxExecutionInstancePlan } from './execution-linux-instance-provisioner.js'
 
 const captured = vi.hoisted(() => ({ startup: null as ExecutionStartupControl | null, dispatch: null as ExecutionControlDispatch | null,
-  store: null as ExecutionPlatformState | null, prepare: vi.fn(), clientClose: vi.fn(), constructBackend: vi.fn() }))
+  store: null as ExecutionPlatformState | null, inventory: null as ConstructorParameters<typeof LinuxExecutionResources>[1] | null,
+  prepare: vi.fn(), stageControl: vi.fn(() => () => {}), clientClose: vi.fn(), constructBackend: vi.fn() }))
 vi.mock('./execution-linux-network.js', () => ({ LinuxExecutionManagementNetwork: class {
   verifyControl = () => true;verifyBackend = () => true;verifyUplink = () => true
 } }))
 vi.mock('./execution-linux-resource-supervisor.js', () => ({ LinuxExecutionResourceSupervisor: class {
   constructor(_state: unknown, _slots: unknown, _policy: unknown, _controls: unknown, store: ExecutionPlatformState) { captured.store = store }
   prepareControl = captured.prepare
+  stageControl = captured.stageControl
 } }))
 vi.mock('./execution-opensandbox-client.js', () => ({ ExecutionOpenSandboxClient: class { close = captured.clientClose } }))
-vi.mock('./execution-linux-resources.js', () => ({ LinuxExecutionResources: class {} }))
+vi.mock('./execution-linux-resources.js', () => ({ LinuxExecutionResources: class {
+  constructor(_installation: unknown, inventory: ConstructorParameters<typeof LinuxExecutionResources>[1]) { captured.inventory = inventory }
+} }))
 vi.mock('./execution-opensandbox-backend.js', () => ({ ExecutionOpenSandboxBackend: class {
   constructor() { captured.constructBackend() }
   close = captured.clientClose
@@ -35,6 +41,7 @@ const profile: ExecutionPlatformStoreLimits = { database_bytes: 262144, journal_
   records: 50, transaction_bytes: 65536, transaction_records: 20, cache_bytes: 8192, busy_ms: 20 }
 afterEach(() => {
   captured.store?.close();captured.store = null;captured.startup = null;captured.dispatch = null
+  captured.inventory = null
   vi.restoreAllMocks();vi.clearAllMocks();captured.constructBackend.mockReset();captured.clientClose.mockReset()
   for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
 })
@@ -54,6 +61,9 @@ function fixture() {
   ExecutionPlatformState.initialize(state, profile, [
     ...[...instance_limits].map(([instance_id, limit]) => ({ kind: 'instance' as const, key: instance_id, before: null, after: { instance_id, limit } })),
     ...baselines.map(after => ({ kind: 'baseline' as const, key: after.baseline_id, before: null, after })),
+    ...controls.map(c => ({ kind: 'control_slot' as const, key: c.baseline_id, before: null, after: {
+      baseline_id: c.baseline_id, instance_id: c.instance_id, uid: c.account.uid, parent: c.launch.parent, identity: c.launch.parent_identity,
+    } })),
     ...records.map(after => ({ kind: 'core' as const, key: after.baseline_id, before: null, after })),
   ], () => {})
   const lstat = fs.lstatSync, fstat = fs.fstatSync
@@ -63,7 +73,13 @@ function fixture() {
   const peer = { pid: 900, parent: 1, owner: '0', started: 'root-cli', executable: '/usr/bin/root-cli' }, root = { ...peer, pid: process.pid, started: 'control' }
   const configuration = { state, plans: state, boot_id, controls, baselines, capacity: { memory_bytes: 1073741824, pids: 256 }, instance_limits,
     state_limits: profile, work_slots: [], programs: { node: '/fixed/node', controller: '/fixed/controller', core: '/fixed/core' },
-    admission: { total: 2, per_instance: 1, wait_ms: 10 }, helper: {}, platform: { port: 8888 }, resources: {}, wire: { control: {}, startup: {} } } as unknown as Parameters<typeof createLinuxExecutionServices>[0]
+    admission: { total: 2, per_instance: 1, wait_ms: 10 }, helper: { parent: { cgroup_path: '/crabot.slice/helpers.slice' } }, platform: { port: 8888 },
+    resources: { inventory: { account: (id: string) => {
+      const index = controls.findIndex(c => c.instance_id === id)
+      return index < 0 ? undefined : { uid: accounts[index].uid, gid: accounts[index].gid, workspaces: new Map(), parent: {
+        parent: 'crabot-work-' + index + '.slice', cgroup_path: '/crabot.slice/crabot-work-' + index + '.slice', ...budget, nano_cpus: 500000000,
+      } }
+    }, profile: () => undefined } }, wire: { control: {}, startup: {} } } as unknown as Parameters<typeof createLinuxExecutionServices>[0]
   const checkPolicy = vi.fn(async () => ({ state: 'ready' as const, reason_codes: [] })), assertOwner = vi.fn()
   const dependencies = { native: { inspectProcess: vi.fn((pid: number) => pid === process.pid ? root : peer), inspectProcessArguments: vi.fn(() => []), inspectPeer: vi.fn(() => peer) },
     registry: { read: () => accounts, verifyAccount: (value: unknown) => value }, qualifyControl: async () => true, qualifyInstallation: async () => false,
@@ -73,10 +89,46 @@ function fixture() {
   const get = (uid: number) => captured.startup!.call({ uid: 0, instance_id: null, peer, isCurrent: () => true }, { version: 1, generation: 'c0000000-0000-4000-8000-000000000001', id: 1, method: 'get_core', uid })
   const status = () => captured.dispatch!.call({ uid: 62002, peer, owner: { instance_id: controls[1].instance_id, runtime_id: 'current-b' }, connection_id: 'fixture', isCurrent: () => true },
     { version: 1, generation: 'c0000000-0000-4000-8000-000000000001', id: 1, method: 'get_status' })
-  return { state, configuration, controls, records, checkPolicy, assertOwner, open, get, status }
+  const prepare = (uid: number) => captured.startup!.call({ uid: 0, instance_id: null, peer, isCurrent: () => true },
+    { version: 1, generation: 'c0000000-0000-4000-8000-000000000001', id: 1, method: 'prepare_instance', uid })
+  return { state, configuration, controls, records, checkPolicy, assertOwner, dependencies, accounts, open, get, status, prepare }
 }
 
 describe.skipIf(process.platform === 'win32')('SQLite product graph storage ownership; OS and backend mocked', () => {
+  it('opens a newly registered A in the live factory without rebuilding B or starting Core, and publishes the same resources to the work factory', async () => {
+    const f = fixture(), uid = 62003, account = { ...f.accounts[0], uid, gid: uid, user: 'fixture-c', home: '/home/fixture-c', data_dir: '/home/fixture-c/.crabot/data-300', port_offset: 300 }
+    const instance_id = createHash('sha256').update(uid + '\0' + account.data_dir).digest('hex')
+    const ids = ['a0000000-0000-4000-8000-000000000003', 'a0000000-0000-4000-8000-000000000004'], amount = { memory_bytes: 67108864, pids: 16 }
+    const plan: LinuxExecutionInstancePlan = { account, instance_id, profile_sha256: 'e'.repeat(64), limit: { memory_bytes: 536870912, pids: 128 },
+      baselines: ids.map(baseline_id => ({ baseline_id, instance_id, resources: amount })), control_baseline_id: ids[0], wait_ms: 10,
+      resources: { uid, gid: uid, workspaces: new Map(), parent: { parent: 'crabot-c-work.slice', cgroup_path: '/crabot.slice/crabot-c-work.slice', memory_bytes: 469762048, pids: 112, nano_cpus: 500000000 } } }
+    const identity = { boot_id: f.configuration.boot_id, cgroup_inode: '303', invocation_id: 'f'.repeat(32) }
+    const prepared: LinuxExecutionPreparedInstance = { control: { baseline_id: ids[0], instance_id, uid, identity,
+      parent: { parent: 'crabot-c-control.slice', cgroup_path: '/crabot.slice/crabot-c-control.slice', ...amount, nano_cpus: 500000000 } },
+      work_slots: [{ baseline_id: ids[1], instance_id, identity: { ...identity, cgroup_inode: '304' }, lease: null,
+        parent: { parent: 'crabot-c-slot.slice', cgroup_path: '/crabot.slice/crabot-c-work.slice/crabot-c-slot.slice', ...amount, nano_cpus: 500000000 } }] }
+    const prepare = vi.fn(async () => structuredClone(prepared)), observe = vi.fn(async () => structuredClone(prepared))
+    const provider = Object.create({ resolve: () => structuredClone(plan),
+      prepare() { expect(this).toBe(provider);return prepare() }, observe() { expect(this).toBe(provider);return observe() } })
+    f.dependencies.provisioning = provider
+    f.dependencies.qualifyInstallation = async () => true
+    const graph = await f.open(), before = await f.get(62002)
+    f.accounts.push(account)
+    plan.account = { ...account, home: '/home/other' }
+    await expect(f.prepare(uid)).rejects.toMatchObject({ code: 'NOT_READY' })
+    expect(prepare).not.toHaveBeenCalled();expect(captured.store!.list('provision')).toEqual([])
+    plan.account = account
+    await expect(f.prepare(uid)).resolves.toEqual({ uid, instance_id, prepared: true })
+    await expect(f.get(uid)).resolves.toMatchObject({ uid, instance_id, phase: 'idle', work_settled: true })
+    expect(captured.inventory!.account(instance_id)).toEqual(plan.resources)
+    expect(captured.store!.read('control_slot', ids[0])).toEqual(prepared.control)
+    expect(captured.store!.list('baseline')).toHaveLength(4)
+    account.autostart = true
+    await f.prepare(uid)
+    expect(prepare).toHaveBeenCalledOnce();expect(observe).toHaveBeenCalledOnce()
+    await expect(f.get(62002)).resolves.toEqual(before)
+    expect(captured.prepare).not.toHaveBeenCalled();await graph.close()
+  })
   it('uses SQLite alone and releases its connection on normal graph close', async () => {
     const f = fixture(), before = fs.readFileSync(path.join(f.state, 'execution-state.sqlite')), graph = await f.open(), store = captured.store!
     expect(store).toBeInstanceOf(ExecutionPlatformState)
@@ -115,6 +167,20 @@ describe.skipIf(process.platform === 'win32')('SQLite product graph storage owne
     await expect(f.open()).rejects.toThrow('Execution state unavailable')
     expect(fs.existsSync(path.join(f.state, 'execution-state.sqlite'))).toBe(false)
     expect(captured.store).toBeNull();expect(captured.startup).toBeNull()
+  })
+
+  it('isolates a changed control-parent identity in A without replacing B and accepts an exact trusted repair', async () => {
+    const f = fixture(), graph = await f.open(), store = captured.store!, id = f.controls[0].baseline_id
+    const original = store.read('control_slot', id)!, b = store.read('control_slot', f.controls[1].baseline_id)
+    const changed = { ...original, identity: { ...original.identity, cgroup_inode: '99999' } }
+    store.commit([{ kind: 'control_slot', key: id, before: original, after: changed }])
+    await expect(f.get(62001)).rejects.toMatchObject({ code: 'NOT_READY' })
+    await expect(f.get(62002)).resolves.toMatchObject({ phase: 'idle', uid: 62002 })
+    expect(graph.unavailable_instances).toEqual([{ uid: 62001, reason_code: 'CONTROL_UNVERIFIED' }])
+    store.commit([{ kind: 'control_slot', key: id, before: changed, after: original }])
+    await expect(f.get(62001)).resolves.toMatchObject({ phase: 'idle' })
+    expect(store.read('control_slot', f.controls[1].baseline_id)).toEqual(b)
+    expect(captured.prepare).not.toHaveBeenCalled();await graph.close()
   })
 
   it.each(['construction', 'close'] as const)('closes SQLite even when backend %s fails', async phase => {

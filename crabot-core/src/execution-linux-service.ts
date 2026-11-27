@@ -29,6 +29,8 @@ import type { ExecutionPlatformStoreLimits } from './execution-platform-state-ty
 import { SqliteExecutionResourceLedger } from './sqlite-execution-resource-ledger.js'
 import { SqliteExecutionDomainRegistry } from './sqlite-execution-domain-registry.js'
 import { SqliteExecutionRecordJournal } from './sqlite-execution-record-journal.js'
+import { LinuxExecutionInstanceProvisioner } from './execution-linux-instance-provisioner.js'
+import type { LinuxExecutionAccount } from './execution-linux-resources.js'
 
 type CoreConfiguration = ConstructorParameters<typeof LinuxExecutionManagedCoreLauncher>[0]
 type Account = CoreConfiguration['account']
@@ -63,6 +65,7 @@ interface Dependencies {
   qualifyInstallation(): Promise<boolean>
   checkPolicy(context: ExecutionControlContext): Promise<Omit<ExecutionControlStatus, 'owner'>>
   assertAvailable(peer: WorkerProcessIdentity, uid: number, method: 'start_core' | 'stop_core' | 'prepare_instance'): void | Promise<void>
+  provisioning?: Pick<ConstructorParameters<typeof LinuxExecutionInstanceProvisioner>[2], 'resolve' | 'prepare' | 'observe'>
 }
 
 /** The fixed entrypoint calls this only inside listenExecutionServices' OS-lock factory. Recovery loads, never initializes. */
@@ -129,9 +132,13 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       if (entries.length !== 1 || !['uid','gid','user','home','data_dir','port_offset'].every(key => current[key as keyof Account] === item.account[key as keyof Account])) {
         unavailable.set(uid, 'OWNER_UNVERIFIED');return undefined
       }
-      const existing = launchers.get(uid)
-      if (existing) { unavailable.delete(uid);return existing }
       try {
+        if (store && !isDeepStrictEqual(store.read('control_slot', item.baseline_id), {
+          baseline_id: item.baseline_id, instance_id: item.instance_id, uid: item.account.uid,
+          parent: item.launch.parent, identity: item.launch.parent_identity,
+        })) throw new Error('Original control slot differs from trusted binding')
+        const existing = launchers.get(uid)
+        if (existing) { unavailable.delete(uid);return existing }
         const journal = storage.kind === 'sqlite' ? new SqliteExecutionRecordJournal(store!, 'core', item.baseline_id)
           : new PrivateExecutionJournal<ReturnType<LinuxExecutionManagedCoreLauncher['snapshot']>>(c.state, 'core-' + item.baseline_id + '.json', 16384)
         // Retry only excluded original records; never replace an active in-memory owner.
@@ -160,8 +167,12 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       assertOwner()
       try { store?.assertAvailable();return true } catch { assertOwner();return false }
     }
+    const provisionedAccounts = new Map<string, LinuxExecutionAccount>()
     platform = new ExecutionOpenSandboxClient(c.platform)
-    const resources = new LinuxExecutionResources(c.resources.installation, c.resources.inventory, platform, d.native, slots, supervisor)
+    const resources = new LinuxExecutionResources(c.resources.installation, {
+      account: id => provisionedAccounts.get(id) ?? c.resources.inventory.account(id),
+      profile: id => c.resources.inventory.profile(id),
+    }, platform, d.native, slots, supervisor)
     backend = new ExecutionOpenSandboxBackend(c.plans, platform, resources, record => {
       assertOwner()
       const actual = domains.snapshot().domains.find(r => r.domain_id === record.domain_id)
@@ -191,7 +202,50 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       return undefined
     }, c.programs.node, c.programs.controller, c.programs.core)
     const authority = new ExecutionControlAuthority(d.native, accounts, c.programs.node, c.programs.core, c.boot_id, births.verify)
-    const startup = new ExecutionStartupControl({ native: d.native, accounts, launchers: { size: bindings.size, get: resolveLauncher }, domains, ledger, slots, coordinator, assertOwner, assertControlProtection,
+    const provisioner = store && d.provisioning && ledger instanceof SqliteExecutionResourceLedger
+      ? new LinuxExecutionInstanceProvisioner(store, ledger, { assertOwner,
+        prepare: (plan, original, current) => d.provisioning!.prepare(plan, original, current),
+        observe: (plan, original, current) => d.provisioning!.observe(plan, original, current),
+        resolve: uid => {
+          const plan = d.provisioning!.resolve(uid)
+          if (!verifyAccount(plan.account)) throw new ExecutionControlError('NOT_READY')
+          return plan
+        },
+        qualify: async () => { assertControlProtection();const ok = await d.qualifyInstallation();assertControlProtection();return ok },
+        stage: (plan, prepared) => {
+          if (!verifyAccount(plan.account)) throw new ExecutionControlError('NOT_READY')
+          const parent = plan.resources.parent.cgroup_path
+          const roots = [c.helper.parent.cgroup_path, prepared.control.parent.cgroup_path]
+          for (const item of bindings.values()) {
+            if (item.instance_id === plan.instance_id) continue
+            roots.push(item.launch.parent.cgroup_path)
+            const resourceAccount = provisionedAccounts.get(item.instance_id) ?? c.resources.inventory.account(item.instance_id)
+            if (!resourceAccount) throw new ExecutionControlError('NOT_READY')
+            roots.push(resourceAccount.parent.cgroup_path)
+          }
+          if (roots.some(other => parent === other || parent.startsWith(other + '/') || other.startsWith(parent + '/'))) throw new ExecutionControlError('NOT_READY')
+          const control = prepared.control
+          const candidate = { baseline_id: control.baseline_id, instance_id: plan.instance_id, account: structuredClone(plan.account), wait_ms: plan.wait_ms,
+            launch: { parent: control.parent, parent_identity: control.identity,
+              limits: { memory_bytes: control.parent.memory_bytes, pids: control.parent.pids, nano_cpus: control.parent.nano_cpus } } }
+          const existing = bindings.get(plan.account.uid)
+          if (existing) {
+            const original = { ...existing, account: { ...existing.account, enabled: plan.account.enabled, autostart: plan.account.autostart } }
+            if (!isDeepStrictEqual(original, candidate) || !isDeepStrictEqual(provisionedAccounts.get(plan.instance_id)
+              ?? c.resources.inventory.account(plan.instance_id), plan.resources)) throw new ExecutionControlError('NOT_READY')
+          } else if (bindings.size >= 99) throw new ExecutionControlError('NOT_READY')
+          const publishSlots = slots.stageProvision(prepared.work_slots), publishControl = supervisor.stageControl(control, prepared.work_slots)
+          return () => {
+            assertOwner();store.assertAvailable()
+            publishSlots();publishControl()
+            if (!existing) {
+              provisionedAccounts.set(plan.instance_id, structuredClone(plan.resources));bindings.set(plan.account.uid, candidate)
+            }
+          }
+        },
+      }) : undefined
+    const startup = new ExecutionStartupControl({ native: d.native, accounts, launchers: { get size() { return bindings.size }, get: resolveLauncher }, domains, ledger, slots, coordinator, assertOwner, assertControlProtection,
+      prepareInstance: provisioner ? (uid, current) => provisioner.prepare(uid, current) : undefined,
       assertAvailable: (peer, uid, method) => d.assertAvailable(peer, uid, method) })
     const controlServer = new ExecutionControlServer(generation, authority, fd => d.native.inspectPeer(fd), new ExecutionControlDispatch(coordinator), c.wire.control)
     const startupServer = new ExecutionStartupServer(generation, startup, fd => d.native.inspectPeer(fd), c.wire.startup)
