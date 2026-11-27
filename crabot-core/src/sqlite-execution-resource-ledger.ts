@@ -2,6 +2,8 @@ import { isDeepStrictEqual } from 'node:util'
 import { ExecutionResourceLedger } from './execution-resource-ledger.js'
 import { ExecutionPlatformState } from './execution-platform-state.js'
 import type { ExecutionResourceBaseline, ExecutionResourceVector } from './execution-resource-types.js'
+import type { ExecutionInstanceProvision, ExecutionPlatformInstance } from './execution-platform-state-types.js'
+import { controlUuid } from './execution-control-protocol.js'
 
 /** The Root owner supplies an already opened, never implicitly initialized, SQLite store. */
 export class SqliteExecutionResourceLedger extends ExecutionResourceLedger {
@@ -25,4 +27,23 @@ export class SqliteExecutionResourceLedger extends ExecutionResourceLedger {
   }
 
   get persistenceBlocked(): boolean { return this.store.persistenceBlocked }
+
+  registerProvision(instance: ExecutionPlatformInstance, baselines: ReadonlyArray<ExecutionResourceBaseline>, provision: ExecutionInstanceProvision) {
+    if (!instance || !provision || Object.keys(instance).sort().join(',') !== 'instance_id,limit'
+      || !instance.limit || Object.keys(instance.limit).sort().join(',') !== 'memory_bytes,pids'
+      || Object.keys(provision).sort().join(',') !== 'binding_sha256,instance_id,operation_id,phase,profile_sha256,uid,version'
+      || provision.version !== 1 || provision.phase !== 'reserved' || !controlUuid(provision.operation_id)
+      || !Number.isSafeInteger(provision.uid) || provision.uid < 1 || provision.uid > 0xfffffffe
+      || ![instance.instance_id, provision.binding_sha256, provision.profile_sha256].every(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value))
+      || provision.instance_id !== instance.instance_id) throw new Error('Invalid instance provision reservation')
+    const original = structuredClone({ instance, baselines, provision })
+    return this.registerResourceInstance(original.instance.instance_id, original.instance.limit, original.baselines, () => {
+      this.store.commit([
+        { kind: 'instance', key: original.instance.instance_id, before: null, after: original.instance },
+        ...original.baselines.map(after => ({ kind: 'baseline' as const, key: after.baseline_id, before: null, after })),
+        { kind: 'provision', key: original.instance.instance_id, before: null, after: original.provision },
+      ])
+      return true
+    })
+  }
 }

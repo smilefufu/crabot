@@ -40,3 +40,13 @@ it('accepts a controller-only proof separately from lifecycle state',async()=>{
   const proof={verified:true,instance_id:state.instance_id,startup_id};channel.reply(proof)
   expect(await request).toEqual(proof);client.close()
 })
+it('accepts a separate exact prepared receipt without requiring a Core birth',async()=>{
+  const client=await connectExecutionStartup('/run/startup',()=>server,limits),request=client.call({method:'prepare_instance',uid:62001})
+  const result={uid:62001,instance_id:state.instance_id,prepared:true};channel.reply(result)
+  expect(await request).toEqual(result);client.close()
+})
+it.each([{uid:62002},{prepared:false},{raw_secret:'private'}])('keeps malformed prepare receipt unknown with no retry %j',async change=>{
+  const client=await connectExecutionStartup('/run/startup',()=>server,limits),request=client.call({method:'prepare_instance',uid:62001})
+  channel.reply({uid:62001,instance_id:state.instance_id,prepared:true,...change})
+  await expect(request).rejects.toThrow('OUTCOME_UNKNOWN');expect(channel.packets).toHaveLength(1);expect(channel.destroyed).toBe(true)
+})

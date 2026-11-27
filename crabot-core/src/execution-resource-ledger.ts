@@ -167,6 +167,26 @@ export class ExecutionResourceLedger {
     this.instanceLimits.set(instance_id, next)
   }
 
+  /** Register new fixed B without reconstructing or projecting any existing commitment. */
+  protected registerResourceInstance(instance_id: string, limit: ExecutionResourceVector,
+    baselines: ReadonlyArray<ExecutionResourceBaseline>, persist: () => true): { status: 'registered' } | { status: 'capacity_wait'; scope: 'instance' | 'platform' } {
+    this.assertMutable();assertIdentity(instance_id)
+    if (this.instanceLimits.has(instance_id) || !Array.isArray(baselines) || baselines.length === 0) throw new Error('Invalid new resource instance')
+    const next = copyResources(limit), values = baselines.map(copyBaseline), ids = new Set<string>()
+    const total = { memory_bytes: 0, pids: 0 }
+    for (const item of values) {
+      if (item.instance_id !== instance_id || ids.has(item.baseline_id) || this.baselines.has(item.baseline_id)) throw new Error('Invalid new resource baseline')
+      ids.add(item.baseline_id);total.memory_bytes += item.resources.memory_bytes;total.pids += item.resources.pids
+      if (![total.memory_bytes, total.pids].every(Number.isSafeInteger)) throw new Error('Invalid resource baseline quantity')
+    }
+    if (!fits(total, next)) return { status: 'capacity_wait', scope: 'instance' }
+    if (!fits(total, available(this.capacity, this.used()))) return { status: 'capacity_wait', scope: 'platform' }
+    this.persistSynchronously(persist)
+    this.instanceLimits.set(instance_id, next)
+    for (const item of values) this.baselines.set(item.baseline_id, item)
+    return { status: 'registered' }
+  }
+
   used(instance_id?: string): ExecutionResourceVector {
     const total = { memory_bytes: 0, pids: 0 }
     for (const item of this.baselines.values()) {
@@ -197,9 +217,13 @@ export class ExecutionResourceLedger {
 
   private persistChange(before: ExecutionResourceCommitment | null, after: ExecutionResourceCommitment | null): void {
     if (!this.persistCommitment) return
+    this.persistSynchronously(() => this.persistCommitment!(before && copyCommitment(before), after && copyCommitment(after)))
+  }
+
+  private persistSynchronously(persist: () => true): void {
     this.changing = true
     try {
-      const receipt: unknown = this.persistCommitment(before && copyCommitment(before), after && copyCommitment(after))
+      const receipt: unknown = persist()
       if (receipt !== true) {
         if (receipt && typeof (receipt as PromiseLike<unknown>).then === 'function') void Promise.resolve(receipt).catch(() => {})
         throw new Error('Execution resource persistence did not complete synchronously')

@@ -33,10 +33,10 @@ it('does not accept business methods, unknown fields or repeated request ids',as
   const f=fixture(),c=f.channel();c.request(frame);await settle();c.request(frame);await settle()
   expect(f.control.call).toHaveBeenCalledOnce();expect(c.destroyed).toBe(true)
 })
-it('keeps real startup work charged after timeout and drains before releasing the service',async()=>{
+it.each(['start_core','prepare_instance'])('keeps real %s work charged after timeout and drains before releasing the service',async method=>{
   vi.useFakeTimers();const f=fixture(),c=f.channel();let finish!:(value:{value:string})=>void
   f.control.call.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
-  c.request({...frame,method:'start_core'});await settle()
+  c.request({...frame,method});await settle()
   await vi.advanceTimersByTimeAsync(11)
   expect(c.packets).toContainEqual({version:1,id:1,ok:false,error:{code:'OUTCOME_UNKNOWN'}})
   c.request({...frame,id:2});await settle()

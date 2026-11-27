@@ -7,7 +7,7 @@ import type { ExecutionDomainCoordinator } from './execution-domain-coordinator.
 import type { LinuxExecutionManagedCoreLauncher } from './execution-managed-core-launcher.js'
 import type { LinuxExecutionSlots } from './execution-linux-slots.js'
 import { ExecutionControlError } from './execution-control-protocol.js'
-import type { ExecutionStartupRequest, ExecutionStartupResult, ExecutionStartupState } from './execution-startup-types.js'
+import type { ExecutionInstancePrepared, ExecutionStartupRequest, ExecutionStartupResult, ExecutionStartupState } from './execution-startup-types.js'
 
 interface Account { uid: number; data_dir: string; enabled: boolean }
 export interface ExecutionStartupActor { uid: number; instance_id: string | null; peer: WorkerProcessIdentity }
@@ -22,7 +22,8 @@ interface Dependencies {
   coordinator: Pick<ExecutionDomainCoordinator, 'stopInstance' | 'hasWork'>
   assertOwner(): void
   assertControlProtection(): void
-  assertAvailable(peer: WorkerProcessIdentity, uid: number, method: 'start_core' | 'stop_core'): void | Promise<void>
+  assertAvailable(peer: WorkerProcessIdentity, uid: number, method: 'start_core' | 'stop_core' | 'prepare_instance'): void | Promise<void>
+  prepareInstance?(uid: number, assertCurrent: () => void): Promise<ExecutionInstancePrepared>
 }
 const same = (a: WorkerProcessIdentity, b: WorkerProcessIdentity | null) => !!b && a.pid === b.pid && a.parent === b.parent
   && a.owner === b.owner && a.executable === b.executable && a.started === b.started
@@ -59,14 +60,33 @@ export class ExecutionStartupControl {
 
   async call(context: ExecutionStartupContext, request: ExecutionStartupRequest): Promise<ExecutionStartupResult> {
     this.current(context)
-    if (context.uid !== 0 && context.uid !== request.uid) return fail('UNAUTHORIZED')
-    const account = this.account(request.uid), id = instance(account), launcher = this.dependencies.launchers.get(account.uid)
-    if (!launcher || launcher.snapshot().instance_id !== id || launcher.snapshot().uid !== account.uid) return fail('NOT_READY')
+    if (context.uid !== 0 && (context.uid !== request.uid || request.method === 'prepare_instance')) return fail('UNAUTHORIZED')
+    const account = this.account(request.uid), id = instance(account)
     const current = () => {
       this.current(context)
       const actual = this.account(request.uid)
       if (instance(actual) !== id || actual.enabled !== account.enabled) fail('STALE_INSTANCE')
     }
+    if (request.method === 'prepare_instance') {
+      if (!this.dependencies.prepareInstance) return fail('NOT_READY')
+      if (this.busy.has(account.uid)) return fail('OUTCOME_UNKNOWN')
+      this.busy.add(account.uid)
+      let dispatched = false
+      const protectedCurrent = () => { this.dependencies.assertControlProtection();current() }
+      try {
+        await this.dependencies.assertAvailable(context.peer, account.uid, request.method);protectedCurrent()
+        dispatched = true
+        const result = await this.dependencies.prepareInstance(account.uid, protectedCurrent);protectedCurrent()
+        if (!result || Object.keys(result).sort().join(',') !== 'instance_id,prepared,uid'
+          || result.uid !== account.uid || result.instance_id !== id || result.prepared !== true) return fail('OUTCOME_UNKNOWN')
+        return { ...result }
+      } catch (error) {
+        if (error instanceof ExecutionControlError) throw error
+        return fail(dispatched ? 'OUTCOME_UNKNOWN' : 'NOT_READY')
+      } finally { this.busy.delete(account.uid) }
+    }
+    const launcher = this.dependencies.launchers.get(account.uid)
+    if (!launcher || launcher.snapshot().instance_id !== id || launcher.snapshot().uid !== account.uid) return fail('NOT_READY')
     if (request.method === 'get_core') return this.state(account, launcher)
     if (request.method === 'check_controller') {
       if (context.uid !== account.uid) return fail('UNAUTHORIZED')

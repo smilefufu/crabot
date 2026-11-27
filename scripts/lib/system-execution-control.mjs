@@ -143,11 +143,13 @@ export async function assertManagedSystemController(entry, { open = connect, wai
 /** Root checks only the actual inherited private FD3, not a client-provided permit path/body. */
 export async function assertExecutionStartupAvailable(peer, uid, method, { registry = new SystemRegistry(), inspect = native.inspectProcess,
   root = fileURLToPath(new URL('../../', import.meta.url)) } = {}) {
-  if (process.platform !== 'linux' || process.getuid?.() !== 0 || !['start_core','stop_core'].includes(method) || !same(peer, inspect(peer.pid))) throw unavailable()
+  if (process.platform !== 'linux' || process.getuid?.() !== 0 || !['start_core','stop_core','prepare_instance'].includes(method)
+    || method === 'prepare_instance' && peer?.owner !== '0' || !same(peer, inspect(peer.pid))) throw unavailable()
   const entry = registry.read().find(a => a.uid === uid)
   if (!entry) throw unavailable()
   registry.verifyAccount(entry)
   try { assertSystemControlAvailable(entry);return } catch (error) { if (error.code !== 'CRABOT_SYSTEM_BUSY') throw error }
+  if (method === 'prepare_instance') throw unavailable()
   const parent = '/etc/crabot/system/permits', source = '/proc/' + peer.pid + '/fd/3'
   verifyRootDirectory(parent)
   if ((fs.lstatSync(parent).mode & 0o777) !== 0o700) throw unavailable()

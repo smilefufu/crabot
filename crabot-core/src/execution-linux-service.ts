@@ -62,7 +62,7 @@ interface Dependencies {
   qualifyControl(): Promise<boolean>
   qualifyInstallation(): Promise<boolean>
   checkPolicy(context: ExecutionControlContext): Promise<Omit<ExecutionControlStatus, 'owner'>>
-  assertAvailable(peer: WorkerProcessIdentity, uid: number, method: 'start_core' | 'stop_core'): void | Promise<void>
+  assertAvailable(peer: WorkerProcessIdentity, uid: number, method: 'start_core' | 'stop_core' | 'prepare_instance'): void | Promise<void>
 }
 
 /** The fixed entrypoint calls this only inside listenExecutionServices' OS-lock factory. Recovery loads, never initializes. */

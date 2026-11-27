@@ -16,7 +16,11 @@ export interface ExecutionStartupStopRequest extends ExecutionControlRequestBase
   uid: number
   startup_id: string
 }
-export type ExecutionStartupRequest = ExecutionStartupReadRequest | ExecutionStartupStartRequest | ExecutionStartupStopRequest
+export interface ExecutionStartupPrepareRequest extends ExecutionControlRequestBase {
+  method: 'prepare_instance'
+  uid: number
+}
+export type ExecutionStartupRequest = ExecutionStartupReadRequest | ExecutionStartupStartRequest | ExecutionStartupStopRequest | ExecutionStartupPrepareRequest
 export interface ExecutionStartupState {
   uid: number
   instance_id: string
@@ -30,4 +34,9 @@ export interface ExecutionControllerProof {
   instance_id: string
   startup_id: string
 }
-export type ExecutionStartupResult = ExecutionStartupState | ExecutionControllerProof
+export interface ExecutionInstancePrepared {
+  uid: number
+  instance_id: string
+  prepared: true
+}
+export type ExecutionStartupResult = ExecutionStartupState | ExecutionControllerProof | ExecutionInstancePrepared

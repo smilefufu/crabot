@@ -27,7 +27,8 @@ function fixture() {
     ledger:{persistenceBlocked:false,snapshot:()=>({version:2 as const,baselines:[],commitments:held?[{owner:{instance_id:instance(62001)}} as never]:[]})},
     domains:{persistenceBlocked:false,snapshot:()=>({version:1 as const,domains:[]})},
     slots:{persistenceBlocked:false,snapshot:()=>({version:1 as const,slots:leased?[{instance_id:instance(62001),lease:{}} as never]:[]})},
-    coordinator,assertOwner:vi.fn(()=>{}),assertAvailable:vi.fn(()=>{}),assertControlProtection:vi.fn(()=>{})}
+    coordinator,assertOwner:vi.fn(()=>{}),assertAvailable:vi.fn(()=>{}),assertControlProtection:vi.fn(()=>{}),
+    prepareInstance:vi.fn(async(uid:number,current:()=>void)=>{current();return {uid,instance_id:instance(uid),prepared:true as const}})}
   const control=new ExecutionStartupControl(dependencies)
   const context=()=>({...control.authorize(peer),isCurrent:()=>open})
   const call=(value:object)=>control.call(context(),parseExecutionStartupRequest({...base,...value}))
@@ -36,6 +37,57 @@ function fixture() {
 }
 
 describe('restricted root-owned startup surface',()=>{
+  it('lets only a real root peer prepare a registered instance before its launcher exists',async()=>{
+    const f=fixture();f.launchers.delete(62001)
+    await expect(f.call({method:'prepare_instance'})).rejects.toThrow('UNAUTHORIZED')
+    expect(f.dependencies.prepareInstance).not.toHaveBeenCalled()
+    f.peer.owner='0'
+    await expect(f.call({method:'prepare_instance'})).resolves.toEqual({uid:62001,instance_id:f.instance(62001),prepared:true})
+    expect(f.dependencies.assertAvailable).toHaveBeenCalledWith(expect.objectContaining({owner:'0'}),62001,'prepare_instance')
+    expect(f.calls).toEqual([])
+  })
+  it.each(['account','connection','network'] as const)('rejects stale %s at the prepare dispatch boundary',async fault=>{
+    const f=fixture();f.peer.owner='0'
+    f.dependencies.prepareInstance.mockImplementationOnce(async(uid,current)=>{
+      if(fault==='account')f.accounts[0].data_dir='/srv/replacement'
+      if(fault==='connection')f.expire()
+      if(fault==='network')f.dependencies.assertControlProtection.mockImplementation(()=>{throw new Error('network lost')})
+      current();f.calls.push('prepare-side-effect');return {uid,instance_id:f.instance(uid),prepared:true}
+    })
+    await expect(f.call({method:'prepare_instance'})).rejects.toThrow()
+    expect(f.calls).toEqual([])
+  })
+  it('shares one-UID mutation exclusion across preparation and start while B remains independent',async()=>{
+    const f=fixture();f.peer.owner='0';let finish!:()=>void
+    f.dependencies.prepareInstance.mockImplementationOnce(async(uid,current)=>{
+      await new Promise<void>(resolve=>{finish=resolve});current();return {uid,instance_id:f.instance(uid),prepared:true}
+    })
+    const preparing=f.call({method:'prepare_instance'});await Promise.resolve()
+    await expect(f.call({method:'prepare_instance'})).rejects.toThrow('OUTCOME_UNKNOWN')
+    await expect(f.call({method:'start_core'})).rejects.toThrow('OUTCOME_UNKNOWN')
+    await expect(f.call({method:'start_core',uid:62002})).resolves.toMatchObject({phase:'running',uid:62002})
+    finish();await preparing
+    expect(f.dependencies.prepareInstance).toHaveBeenCalledOnce();expect(f.calls).toEqual(['start62002'])
+  })
+  it('preserves capacity refusal and treats an invalid preparation receipt as unknown',async()=>{
+    const f=fixture();f.peer.owner='0'
+    const {ExecutionControlError}=await import('./execution-control-protocol.js')
+    f.dependencies.prepareInstance.mockRejectedValueOnce(new ExecutionControlError('CAPACITY_WAIT'))
+    await expect(f.call({method:'prepare_instance'})).rejects.toThrow('CAPACITY_WAIT')
+    f.dependencies.prepareInstance.mockResolvedValueOnce({uid:62002,instance_id:f.instance(62002),prepared:true})
+    await expect(f.call({method:'prepare_instance'})).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.calls).toEqual([])
+  })
+  it('refuses preparation without its fixed internal handler and rejects caller-selected paths or budgets',async()=>{
+    const f=fixture();f.peer.owner='0'
+    const control=new ExecutionStartupControl({...f.dependencies,prepareInstance:undefined})
+    const context={...control.authorize(f.peer),isCurrent:()=>true}
+    await expect(control.call(context,parseExecutionStartupRequest({...base,method:'prepare_instance'}))).rejects.toThrow('NOT_READY')
+    for(const change of [{path:'/root'},{memory_bytes:1},{uid:0},{method:'prepare_instance',sql:'SELECT 1'}]){
+      expect(()=>parseExecutionStartupRequest({...base,method:'prepare_instance',...change})).toThrow('INVALID_REQUEST')
+    }
+    expect(f.dependencies.prepareInstance).not.toHaveBeenCalled();expect(f.calls).toEqual([])
+  })
   it('returns only the own fixed state without private launch or cgroup facts',async()=>{
     const f=fixture(),state=await f.call({})
     expect(state).toEqual({uid:62001,instance_id:f.instance(62001),phase:'idle',startup_id:null,controller:null,work_settled:true})

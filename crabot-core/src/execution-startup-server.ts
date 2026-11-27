@@ -3,7 +3,7 @@ import type { WorkerProcessIdentity } from 'crabot-shared'
 import type { ExecutionControlLimits } from './execution-control-server.js'
 import { controlErrorCode, controlUuid, ExecutionControlError } from './execution-control-protocol.js'
 import { ExecutionControlWire } from './execution-control-wire.js'
-import { parseExecutionStartupRequest } from './execution-startup-protocol.js'
+import { executionStartupMutation, parseExecutionStartupRequest } from './execution-startup-protocol.js'
 import { ExecutionStartupControl, type ExecutionStartupContext } from './execution-startup-control.js'
 
 /** Separate CLI/controller surface; it never accepts business-domain methods. */
@@ -55,7 +55,7 @@ export class ExecutionStartupServer {
       lastId = request.id;this.resetRate()
       const send = (frame: object) => { void wire.send(frame).catch(close) }
       const failure = (code: string) => send({ version: 1, id: request.id, ok: false, error: { code } })
-      const mutation = request.method === 'start_core' || request.method === 'stop_core'
+      const mutation = executionStartupMutation(request.method)
       if (++this.requests > this.limits.requestsPerSecond || ++usage!.requests > this.limits.requestsPerUidSecond
         || this.active >= this.limits.inFlight || usage!.active >= this.limits.inFlightPerUid || active >= this.limits.inFlightPerConnection
         || mutation && (this.mutations >= this.limits.inFlight - 1 || usage!.mutations >= this.limits.inFlightPerUid - 1)) {
