@@ -215,6 +215,8 @@ export interface ModuleManagerOptions {
   confirmOrphanTermination?: (candidate: OrphanTerminationCandidate) => Promise<boolean>
   /** Trusted startup hook; never provided by an RPC or module definition. */
   assertExecutionReady?: () => Promise<void>
+  /** Trusted local-domain owner; never supplied by an Agent RPC or module definition. */
+  agentMcpDomains?: import('./execution-agent-mcp-registry.js').ExecutionAgentMcpRegistry
 }
 
 // Internal maintenance observations; not an RPC payload or a global exit receipt.
@@ -454,6 +456,7 @@ export class ModuleManager {
   private readonly logsDir: string
   private readonly dataDir: string
   private readonly assertExecutionReady?: () => Promise<void>
+  private readonly agentMcpDomains?: import('./execution-agent-mcp-registry.js').ExecutionAgentMcpRegistry
 
   constructor(
     config: Partial<ModuleManagerConfig> = {},
@@ -463,6 +466,7 @@ export class ModuleManager {
     this.config = { ...DEFAULT_CONFIG, ...config }
     this.useIpc = options.transport === 'ipc'
     this.assertExecutionReady = options.assertExecutionReady
+    this.agentMcpDomains = options.agentMcpDomains
     if (this.config.hotplug_allowed_types.includes('agent')) {
       throw new Error('Invalid Module Manager config: hotplug_allowed_types must not contain reserved type "agent"')
     }
@@ -723,6 +727,7 @@ export class ModuleManager {
         () => this.stopModuleProcess(moduleId, 'shutdown'),
       )),
     )
+    await this.agentMcpDomains?.drain()
 
     await this.localControl?.close()
     this.localControl = undefined
@@ -5454,6 +5459,7 @@ export class ModuleManager {
     const runtime = this.modules.get(state.moduleId)
     const bearer = this.runtimeBearers.get(state.moduleId)
     if (bearer && bearer.child === state.child) bearer.revoked = true
+    if (state.moduleId === 'crabot-agent') this.agentMcpDomains?.revokeOwner(state)
     const cutover = this.cutoverBearers.get(state.moduleId)
     if (cutover && cutover.child === state.child) cutover.revoked = true
 
@@ -5463,6 +5469,7 @@ export class ModuleManager {
         throw Object.assign(new Error('迁移期间模块意外退出，进程范围尚待核验。'), { code: 'CRABOT_WORKSPACE_MODULE_SCOPE' })
       }
       await this.ensureChildTreeTerminated(state)
+      if (state.moduleId === 'crabot-agent') this.agentMcpDomains?.retireOwner(state)
       await this.runtimeRegistry.removeRuntime(state.runtimeId)
       const isCurrent = this.processes.get(state.moduleId) === state.child
       if (!isCurrent || !runtime) return

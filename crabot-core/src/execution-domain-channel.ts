@@ -99,6 +99,9 @@ export class ExecutionDomainChannel {
   /** Serializes only short fresh proofs, not MCP/business requests; one private writer slot is reserved. */
   assertCurrent = (): Promise<void> => this.verify(false)
 
+  /** Withdraw queued and future input without claiming exit or issuing a service stop. */
+  revokeInput(): void { this.fail(new ExecutionControlError('STALE_INSTANCE')) }
+
   close(): Promise<void> {
     if (this.closing) return this.closing
     this.phase = 'closing'

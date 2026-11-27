@@ -47,6 +47,21 @@ const writes = (f: ReturnType<typeof fixture>) => f.call.mock.calls.map(([reques
 const count = (f: ReturnType<typeof fixture>, method: ExecutionControlRequest['method']) => f.call.mock.calls.filter(([r]) => r.method === method).length
 
 describe('Core owned-domain byte channel', () => {
+  it('withdraws queued input without stopping the domain until a separate exact close', async () => {
+    const f = fixture(), channel = await f.open(), original = f.call.getMockImplementation()!
+    let finish!: () => void
+    f.call.mockImplementation(async request => {
+      if (request.method === 'get_status') await new Promise<void>(resolve => { finish = resolve })
+      return original(request)
+    })
+    const pending = write(channel, Buffer.from('old Agent input'));void pending.catch(() => {})
+    for (let n = 0; n < 10; n++) await Promise.resolve()
+    channel.revokeInput();finish()
+    await expect(pending).rejects.toThrow()
+    await expect(channel.assertCurrent()).rejects.toThrow()
+    expect(writes(f)).toHaveLength(1);expect(count(f, 'stop_domain')).toBe(0)
+    await channel.close();expect(count(f, 'stop_domain')).toBe(1)
+  })
   it('creates once and sends a private structured launch before publishing stdin', async () => {
     const f = fixture(), channel = await f.open()
     expect(count(f, 'create_domain')).toBe(1)
