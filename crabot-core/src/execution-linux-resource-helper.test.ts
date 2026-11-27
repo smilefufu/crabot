@@ -3,7 +3,7 @@ import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { executeLinuxResourceOperation, executeLinuxControlReclaim } from './execution-linux-resource-helper.js'
-import { runLinuxResourceHelper } from './execution-linux-resource-helper-main.js'
+import { runLegacyLinuxResourceHelper as runLinuxResourceHelper } from './execution-linux-resource-helper-main.js'
 import type { LinuxExecutionResourceOperationRequest, LinuxExecutionResourceOperationResult } from './execution-opensandbox-types.js'
 import type { LinuxExecutionControlReclaimRequest, LinuxExecutionControlReclaimResult } from './execution-control-reclaim-types.js'
 

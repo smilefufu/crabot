@@ -5,7 +5,7 @@ import path from 'node:path'
 import { execFileSync, spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
 import Database from 'better-sqlite3'
-import { ExecutionPlatformState, readExecutionPlatformRecord } from './execution-platform-state.js'
+import { ExecutionPlatformState, readExecutionPlatformRecord, readExecutionPlatformCurrentRecord } from './execution-platform-state.js'
 import type { ExecutionPlatformStateChange } from './execution-platform-state.js'
 import type { ExecutionPlatformStoreLimits, ExecutionPlatformInstance } from './execution-platform-state-types.js'
 
@@ -147,6 +147,47 @@ describe.skipIf(process.platform === 'win32')('Root-private execution SQLite rec
     expect(readExecutionPlatformRecord(state, profile, 'instance', 'b')).toEqual(instance('b'))
     const exclusive = new Database(file(state), { timeout: 20 })
     try { exclusive.exec('BEGIN EXCLUSIVE');exclusive.exec('ROLLBACK') } finally { exclusive.close() }
+  })
+
+  it('derives helper bounds only from the original protected metadata and leaves the database unchanged', () => {
+    const { state, db } = create(), before = fs.readFileSync(file(state))
+    expect(readExecutionPlatformCurrentRecord(state, 'instance', 'b')).toEqual(instance('b'))
+    expect(fs.readFileSync(file(state))).toEqual(before)
+    expect(db.read('instance', 'b')).toEqual(instance('b'))
+    const raw = new Database(file(state), { timeout: 20 })
+    try { raw.exec('BEGIN EXCLUSIVE');raw.exec('ROLLBACK') } finally { raw.close() }
+  })
+
+  it('lets a helper read the current committed row while the sole Root writer updates other records', () => {
+    const { state, db } = create(), reader = new ExecutionPlatformState(state, profile, owner, true);opened.push(reader)
+    db.commit([add('a')])
+    expect(reader.read('instance', 'b')).toEqual(instance('b'))
+    const changed = { ...instance('b'), limit: { memory_bytes: 900, pids: 19 } }
+    db.commit([{ kind: 'instance', key: 'b', before: instance('b'), after: changed }])
+    expect(reader.read('instance', 'b')).toEqual(changed)
+    expect(db.persistenceBlocked).toBe(false)
+  })
+
+  it('detects an external same-inode file rewrite even when SQLite change counters are unchanged', () => {
+    const { state, db } = create(), bytes = fs.readFileSync(file(state)), before = fs.statSync(file(state))
+    fs.writeFileSync(file(state), bytes)
+    fs.utimesSync(file(state), before.atime, before.mtime)
+    expect(() => db.read('instance', 'b')).toThrow('Execution state unavailable')
+    expect(db.persistenceBlocked).toBe(true)
+  })
+
+  it.each(['missing', 'large_metadata', 'changed_schema'])('refuses unsafe helper bootstrap %s without initializing or falling back', failure => {
+    const { state, db } = create();db.close()
+    if (failure === 'missing') fs.unlinkSync(file(state))
+    else {
+      const raw = new Database(file(state))
+      if (failure === 'large_metadata') raw.prepare('UPDATE platform_metadata SET profile = ?').run('x'.repeat(1025))
+      if (failure === 'changed_schema') raw.exec('CREATE TABLE unexpected (value TEXT)')
+      raw.close()
+    }
+    fs.writeFileSync(path.join(state, 'resource-slots.json'), '{"version":1,"slots":[]}', { mode: 0o600 })
+    expect(() => readExecutionPlatformCurrentRecord(state, 'instance', 'b')).toThrow('Execution state unavailable')
+    if (failure === 'missing') expect(fs.existsSync(file(state))).toBe(false)
   })
 
   it.each([false, true])('recovers complete records after a real writer is killed, committed=%s', async committed => {

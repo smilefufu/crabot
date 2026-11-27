@@ -8,6 +8,7 @@ import type { ExecutionDomainRecord } from './execution-domain-types.js'
 import type { LinuxExecutionControlReclaimRequest, LinuxExecutionControlSlot } from './execution-control-reclaim-types.js'
 import { LinuxExecutionSlots } from './execution-linux-slots.js'
 import { LinuxExecutionResourceSupervisor } from './execution-linux-resource-supervisor.js'
+import type { ExecutionPlatformState, ExecutionPlatformStateChange } from './execution-platform-state.js'
 
 vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
 afterEach(() => { vi.restoreAllMocks() })
@@ -54,6 +55,7 @@ function fixture(kind: 'activate' | 'reclaim' = 'activate') {
   let nextInode = 1000n, nextFd = 10, failedPhase: string | null = null, mode: 'success' | 'lost-start' | 'lost-reply' | 'wrong-marker' | 'reclaiming' | 'wrong-invocation' | 'delayed-control-retirement' = 'success'
   const descriptors = new Map<number, { file: string; bytes: Buffer; offset: number }>()
   const commands: Array<{ file: string; args: string[]; options: any }> = [], phases: string[] = []
+  let backingStore: ExecutionPlatformState | undefined
   const json = (file: string) => JSON.parse(files.get(file)!)
   const dispatchFile = state + '/slot-dispatch-' + slot.baseline_id + '.json'
   function info(file: string, bigint: boolean) {
@@ -100,7 +102,9 @@ function fixture(kind: 'activate' | 'reclaim' = 'activate') {
       if (file === '/usr/bin/systemd-run') {
         const unit = args.find(value => value.startsWith('--unit='))!.slice(7), requestFile = args[args.length - 1]
         const request = json(requestFile) as LinuxExecutionResourceOperationRequest | LinuxExecutionControlReclaimRequest
-        expect(json(state + (request.kind === 'reclaim_control' ? '/core' : '/slot') + '-dispatch-' + request.slot.baseline_id + '.json').phase).toBe('dispatching')
+        const attempt = backingStore ? backingStore.read(request.kind === 'reclaim_control' ? 'control_dispatch' : 'work_dispatch', request.slot.baseline_id)
+          : json(state + (request.kind === 'reclaim_control' ? '/core' : '/slot') + '-dispatch-' + request.slot.baseline_id + '.json')
+        expect(attempt?.phase).toBe('dispatching')
         if (mode === 'lost-start') return callback(new Error('start outcome unknown'), '', '')
         const own = request.helper, helper: Record<string, string> = { ...baseFacts(unit, own.cgroup_path), ControlGroup: '', Type: 'oneshot', RemainAfterExit: 'yes', Restart: 'no',
           ActiveState: 'active', SubState: 'exited', ExecMainCode: '1', ExecMainStatus: '0', ExecMainPID: '101', Result: 'success',
@@ -150,7 +154,9 @@ function fixture(kind: 'activate' | 'reclaim' = 'activate') {
     } catch (error) { return callback(error as Error, '', '') }
   }) as typeof execFile)
   const controls: LinuxExecutionControlSlot[] = []
-  const open = () => new LinuxExecutionResourceSupervisor(state, slots, policy, controls)
+  const open = (store?: ExecutionPlatformState) => {
+    backingStore = store;return new LinuxExecutionResourceSupervisor(state, slots, policy, controls, store)
+  }
   return { state, slot, record, slots, policy, files, unitFacts, commands, phases, dispatchFile, json, open,
     mode: (next: typeof mode) => { mode = next }, failPhase: (next: string | null) => { failedPhase = next },
     inode: (value: bigint) => { inodes.set(target, value) }, target,
@@ -180,6 +186,65 @@ function fixture(kind: 'activate' | 'reclaim' = 'activate') {
       return { ...record, domain_id: other.lease!.domain_id, owner: { ...other.lease!.owner } }
     } }
 }
+
+function sqliteFixtureStore() {
+  const rows = new Map<string, any>(), phases: string[] = []
+  let failure: string | undefined, blocked = false
+  const store = {
+    get persistenceBlocked() { return blocked },
+    read: vi.fn((kind: string, key: string) => structuredClone(rows.get(kind + ':' + key) ?? null)),
+    commit: vi.fn((changes: ExecutionPlatformStateChange[]) => {
+      for (const change of changes) {
+        if (failure === (change.after as { phase?: string })?.phase) { blocked = true;throw new Error('injected SQL commit failure') }
+        expect(rows.get(change.kind + ':' + change.key) ?? null).toEqual(change.before)
+      }
+      for (const change of changes) {
+        rows.set(change.kind + ':' + change.key, structuredClone(change.after))
+        phases.push((change.after as { phase: string }).phase)
+      }
+    }),
+  } as unknown as ExecutionPlatformState
+  return { store, rows, phases, fail: (phase: string) => { failure = phase } }
+}
+
+describe('SQLite supervisor record routing with OS/backend doubles', () => {
+  it('persists and retires a work attempt only in its original SQLite row', async () => {
+    const f = fixture(), sql = sqliteFixtureStore()
+    await expect(f.open(sql.store).run(f.record, 'activate')).resolves.toMatchObject({ state: 'active' })
+    expect(sql.phases).toEqual(['prepared', 'dispatching', 'confirmed', 'retired'])
+    const original = sql.rows.get('work_dispatch:' + f.slot.baseline_id)
+    expect(original).toMatchObject({ phase: 'retired', request: { slot: { baseline_id: f.slot.baseline_id } } })
+    expect(f.files.has(f.dispatchFile)).toBe(false)
+    expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(1)
+  })
+
+  it('observes a lost original SQLite attempt after reconstruction without issuing another launch', async () => {
+    const f = fixture(), sql = sqliteFixtureStore();f.mode('lost-start')
+    await expect(f.open(sql.store).run(f.record, 'activate')).rejects.toThrow('OUTCOME_UNKNOWN')
+    await expect(f.open(sql.store).reconcile(f.record)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(sql.rows.get('work_dispatch:' + f.slot.baseline_id).phase).toBe('dispatching')
+    expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(1)
+  })
+
+  it('does not launch after the SQLite dispatching write fails', async () => {
+    const f = fixture(), sql = sqliteFixtureStore();sql.fail('dispatching')
+    await expect(f.open(sql.store).run(f.record, 'activate')).rejects.toThrow('SERVICE_UNAVAILABLE')
+    expect(sql.rows.get('work_dispatch:' + f.slot.baseline_id).phase).toBe('prepared')
+    expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(0)
+    expect(f.files.has(f.dispatchFile)).toBe(false)
+  })
+
+  it('takes idle Core and control-dispatch ownership from SQLite, keeping legacy files separate', async () => {
+    const f = fixture(), control = f.control(), sql = sqliteFixtureStore()
+    sql.rows.set('core:' + control.slot.baseline_id, f.json(control.coreFile))
+    f.files.set(control.coreFile, JSON.stringify({ ...f.json(control.coreFile), phase: 'starting' }))
+    await f.open(sql.store).prepareControl(control.slot.baseline_id)
+    expect(sql.rows.get('control_dispatch:' + control.slot.baseline_id).phase).toBe('retired')
+    expect(sql.phases).toEqual(['prepared', 'dispatching', 'confirmed', 'retired'])
+    expect(f.files.has(control.dispatchFile)).toBe(false)
+    expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(1)
+  })
+})
 
 describe('shared bounded helper lifecycle for idle control parents', () => {
   it('persists the control attempt, confirms actual exit, and retires it without changing work leases or control caps', async () => {

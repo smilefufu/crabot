@@ -12,6 +12,8 @@ import type { LinuxExecutionResourceHelperPolicy, LinuxExecutionResourceOperatio
   LinuxExecutionResourceOperationResult, LinuxExecutionResourceSlot } from './execution-opensandbox-types.js'
 import { LinuxExecutionSlots } from './execution-linux-slots.js'
 import { PrivateExecutionJournal } from './private-execution-journal.js'
+import type { ExecutionPlatformState, ExecutionPlatformStateChange } from './execution-platform-state.js'
+import { SqliteExecutionRecordJournal } from './sqlite-execution-record-journal.js'
 import { copyResourceFloor } from './execution-resource-floor.js'
 import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
 
@@ -85,7 +87,7 @@ async function command(file: string, args: string[]): Promise<string> {
 type HelperRequest = LinuxExecutionResourceOperationRequest | LinuxExecutionControlReclaimRequest
 type HelperRecord = LinuxExecutionResourceOperationRecord | LinuxExecutionControlReclaimRecord
 interface Dispatch<T extends HelperRecord = HelperRecord> {
-  journal: PrivateExecutionJournal<T>
+  journal: Pick<PrivateExecutionJournal<T>, 'write'>
   value: T
 }
 
@@ -99,7 +101,7 @@ export class LinuxExecutionResourceSupervisor {
   private blocked = false
 
   constructor(private readonly state: string, private readonly slots: LinuxExecutionSlots, policy: LinuxExecutionResourceHelperPolicy,
-    controls: ReadonlyArray<LinuxExecutionControlSlot> = []) {
+    controls: ReadonlyArray<LinuxExecutionControlSlot> = [], private readonly store?: ExecutionPlatformState) {
     if (process.platform !== 'linux' || process.getuid?.() !== 0) throw new ExecutionControlError('NOT_READY')
     this.policy = structuredClone(policy)
     directory(state)
@@ -122,8 +124,9 @@ export class LinuxExecutionResourceSupervisor {
     for (const slot of slots.snapshot().slots) {
       if (!controlUuid(slot.baseline_id)) throw new ExecutionControlError('NOT_READY')
       const file = this.filename(slot.baseline_id)
-      if (exists(path.join(state, file))) {
-        const journal = new PrivateExecutionJournal<LinuxExecutionResourceOperationRecord>(state, file, 32768)
+      if (store ? store.read('work_dispatch', slot.baseline_id) !== null : exists(path.join(state, file))) {
+        const journal = store ? new SqliteExecutionRecordJournal(store, 'work_dispatch', slot.baseline_id)
+          : new PrivateExecutionJournal<LinuxExecutionResourceOperationRecord>(state, file, 32768)
         this.validateRecord(journal.initial, slot)
         this.dispatches.set(slot.baseline_id, { journal, value: journal.initial })
       }
@@ -137,14 +140,15 @@ export class LinuxExecutionResourceSupervisor {
         || roots.some(other => root === other || root.startsWith(other + '/') || other.startsWith(root + '/'))) throw new ExecutionControlError('NOT_READY')
       ids.add(slot.baseline_id);uids.add(slot.uid);instances.add(slot.instance_id);roots.push(root);this.controls.set(slot.baseline_id, slot)
       const file = this.filename(slot.baseline_id, true)
-      if (exists(path.join(state, file))) {
-        const journal = new PrivateExecutionJournal<LinuxExecutionControlReclaimRecord>(state, file, 32768)
+      if (store ? store.read('control_dispatch', slot.baseline_id) !== null : exists(path.join(state, file))) {
+        const journal = store ? new SqliteExecutionRecordJournal(store, 'control_dispatch', slot.baseline_id)
+          : new PrivateExecutionJournal<LinuxExecutionControlReclaimRecord>(state, file, 32768)
         this.validateControlRecord(journal.initial, slot);this.dispatches.set(slot.baseline_id, { journal, value: journal.initial })
       }
     }
   }
 
-  get persistenceBlocked(): boolean { return this.blocked || this.slots.persistenceBlocked }
+  get persistenceBlocked(): boolean { return this.blocked || this.slots.persistenceBlocked || this.store?.persistenceBlocked === true }
 
   async run(record: ExecutionDomainRecord, kind: 'activate' | 'reclaim'): Promise<LinuxExecutionResourceOperationResult> {
     this.writable()
@@ -338,7 +342,10 @@ export class LinuxExecutionResourceSupervisor {
 
   private controlCurrent(slot: LinuxExecutionControlSlot): void {
     if (!isDeepStrictEqual(this.controls.get(slot.baseline_id), slot)) return unknown()
-    assertIdleExecutionControlRecord(new PrivateExecutionJournal<LinuxExecutionManagedCoreRecord>(this.state, 'core-' + slot.baseline_id + '.json', 16384).initial, slot)
+    const record = this.store ? this.store.read('core', slot.baseline_id)
+      : new PrivateExecutionJournal<LinuxExecutionManagedCoreRecord>(this.state, 'core-' + slot.baseline_id + '.json', 16384).initial
+    if (!record) return unknown()
+    assertIdleExecutionControlRecord(record, slot)
   }
   private async controlTarget(slot: LinuxExecutionControlSlot): Promise<{ memory: number; ready: boolean }> {
     this.controlCurrent(slot)
@@ -572,9 +579,15 @@ export class LinuxExecutionResourceSupervisor {
     if (dispatch) this.save(dispatch, value)
     else {
       try {
-        const file = this.filename(baseline, value.request.kind === 'reclaim_control')
-        PrivateExecutionJournal.initialize(this.state, file, value)
-        dispatch = { journal: new PrivateExecutionJournal(this.state, file, 32768), value }
+        if (this.store) {
+          const kind = value.request.kind === 'reclaim_control' ? 'control_dispatch' : 'work_dispatch'
+          this.store.commit([{ kind, key: baseline, before: null, after: value } as ExecutionPlatformStateChange])
+          dispatch = { journal: new SqliteExecutionRecordJournal(this.store, kind, baseline), value } as Dispatch<T>
+        } else {
+          const file = this.filename(baseline, value.request.kind === 'reclaim_control')
+          PrivateExecutionJournal.initialize(this.state, file, value)
+          dispatch = { journal: new PrivateExecutionJournal(this.state, file, 32768), value }
+        }
         this.dispatches.set(baseline, dispatch)
       } catch { this.blocked = true;throw new ExecutionControlError('SERVICE_UNAVAILABLE') }
     }

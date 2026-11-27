@@ -24,11 +24,16 @@ import { ExecutionStartupControl } from './execution-startup-control.js'
 import { ExecutionStartupServer } from './execution-startup-server.js'
 import { ExecutionControlError } from './execution-control-protocol.js'
 import { LinuxExecutionManagementNetwork } from './execution-linux-network.js'
+import { ExecutionPlatformState } from './execution-platform-state.js'
+import type { ExecutionPlatformStoreLimits } from './execution-platform-state-types.js'
+import { SqliteExecutionResourceLedger } from './sqlite-execution-resource-ledger.js'
+import { SqliteExecutionDomainRegistry } from './sqlite-execution-domain-registry.js'
+import { SqliteExecutionRecordJournal } from './sqlite-execution-record-journal.js'
 
 type CoreConfiguration = ConstructorParameters<typeof LinuxExecutionManagedCoreLauncher>[0]
 type Account = CoreConfiguration['account']
 type Native = ConstructorParameters<typeof LinuxExecutionManagedCoreAuthority>[0] & { inspectPeer(fd: number): WorkerProcessIdentity | null }
-interface Configuration {
+interface SharedConfiguration {
   state: string
   plans: string
   boot_id: string
@@ -41,10 +46,12 @@ interface Configuration {
   helper: LinuxExecutionResourceHelperPolicy
   platform: ConstructorParameters<typeof ExecutionOpenSandboxClient>[0]
   resources: { installation: ConstructorParameters<typeof LinuxExecutionResources>[0]; inventory: ConstructorParameters<typeof LinuxExecutionResources>[1] }
-  records: { ledger_bytes: number; domain_bytes: number; slot_bytes: number }
   admission: { total: number; per_instance: number; wait_ms: number }
   wire: { control: ExecutionControlLimits; startup: ExecutionControlLimits }
 }
+type Configuration = SharedConfiguration & { state_limits: ExecutionPlatformStoreLimits }
+type LegacyConfiguration = SharedConfiguration & { records: { ledger_bytes: number; domain_bytes: number; slot_bytes: number } }
+type Storage = { kind: 'sqlite'; limits: ExecutionPlatformStoreLimits } | { kind: 'legacy'; records: LegacyConfiguration['records'] }
 interface Dependencies {
   native: Native
   registry: { read(): ReadonlyArray<Account>; verifyAccount(account: Account): Pick<Account, 'uid' | 'gid' | 'user' | 'home'> }
@@ -60,6 +67,15 @@ interface Dependencies {
 
 /** The fixed entrypoint calls this only inside listenExecutionServices' OS-lock factory. Recovery loads, never initializes. */
 export async function createLinuxExecutionServices(configuration: Configuration, dependencies: Dependencies, generation: string, assertOwner: () => void) {
+  return assembleLinuxExecutionServices(configuration, dependencies, generation, assertOwner, { kind: 'sqlite', limits: configuration.state_limits })
+}
+
+/** Explicit old research-fixture composition. The fixed product entrypoint does not select JSON persistence. */
+export async function createLegacyLinuxExecutionServices(configuration: LegacyConfiguration, dependencies: Dependencies, generation: string, assertOwner: () => void) {
+  return assembleLinuxExecutionServices(configuration, dependencies, generation, assertOwner, { kind: 'legacy', records: configuration.records })
+}
+
+async function assembleLinuxExecutionServices(configuration: SharedConfiguration, dependencies: Dependencies, generation: string, assertOwner: () => void, storage: Storage) {
   assertOwner()
   if (process.platform !== 'linux' || process.getuid?.() !== 0 || await dependencies.qualifyControl() !== true) throw new ExecutionControlError('NOT_READY')
   assertOwner()
@@ -86,53 +102,64 @@ export async function createLinuxExecutionServices(configuration: Configuration,
       return ['uid','gid','user','home'].every(key => actual[key as keyof typeof actual] === expected[key as keyof Account])
     } catch { return false }
   }
-  const ledger = new DurableExecutionResourceLedger(c.state, c.capacity, c.instance_limits, c.records.ledger_bytes, c.baselines)
-  const domains = new DurableExecutionDomainRegistry(c.state, ledger, c.records.domain_bytes)
-  const slots = new LinuxExecutionSlots(c.state, ledger, c.work_slots, c.records.slot_bytes)
-  const controls = c.controls.map(item => ({ baseline_id: item.baseline_id, instance_id: item.instance_id, uid: item.account.uid,
-    parent: item.launch.parent, identity: item.launch.parent_identity }))
-  const supervisor = new LinuxExecutionResourceSupervisor(c.state, slots, c.helper, controls)
-  const launchers = new Map<number, LinuxExecutionManagedCoreLauncher>()
-  const bindings = new Map<number, Configuration['controls'][number]>()
-  const unavailable = new Map<number, 'OWNER_UNVERIFIED' | 'CONTROL_UNVERIFIED'>()
-  for (const item of c.controls) {
-    if (bindings.has(item.account.uid)) throw new ExecutionControlError('NOT_READY')
-    bindings.set(item.account.uid, item)
-  }
-  const resolveLauncher = (uid: number): LinuxExecutionManagedCoreLauncher | undefined => {
-    assertOwner()
-    const item = bindings.get(uid)
-    if (!item) return undefined
-    // A shared registry read/owner failure must propagate, not become a slot failure.
-    const entries = accounts().filter(a => a.uid === uid), current = entries[0]
-    if (entries.length !== 1 || !['uid','gid','user','home','data_dir','port_offset'].every(key => current[key as keyof Account] === item.account[key as keyof Account])) {
-      unavailable.set(uid, 'OWNER_UNVERIFIED');return undefined
-    }
-    const existing = launchers.get(uid)
-    if (existing) { unavailable.delete(uid);return existing }
-    try {
-      const journal = new PrivateExecutionJournal<ReturnType<LinuxExecutionManagedCoreLauncher['snapshot']>>(c.state, 'core-' + item.baseline_id + '.json', 16384)
-      // Retry only excluded original records; never replace an active in-memory owner.
-      const launcher = new LinuxExecutionManagedCoreLauncher({ ...item, account: { ...item.account, enabled: true }, node: c.programs.node,
-        controller_entry: c.programs.controller, core_entry: c.programs.core }, journal, {
-        native: d.native, ledger, assertOwner, qualifyInstallation: async () => {
-          assertControlProtection();const qualified = await d.qualifyInstallation();assertControlProtection();return qualified
-        }, verifyAccount,
-        prepareParent: async (record, launch) => {
-          assertControlProtection()
-          if (record.baseline_id !== item.baseline_id || !isDeepStrictEqual(launch, item.launch)) throw new ExecutionControlError('NOT_READY')
-          await supervisor.prepareControl(record.baseline_id);assertControlProtection();return true
-        },
-      })
-      assertOwner();launchers.set(uid, launcher);unavailable.delete(uid);return launcher
-    } catch {
-      assertOwner();unavailable.set(uid, 'CONTROL_UNVERIFIED');return undefined
-    }
-  }
-  for (const uid of bindings.keys()) resolveLauncher(uid)
-  const admission = new ExecutionResourceAdmission(ledger, c.admission.total, c.admission.per_instance)
-  let platform: ExecutionOpenSandboxClient | undefined, backend: ExecutionOpenSandboxBackend | undefined
+  const store = storage.kind === 'sqlite' ? new ExecutionPlatformState(c.state, storage.limits, assertOwner) : undefined
+  let admission: ExecutionResourceAdmission | undefined, platform: ExecutionOpenSandboxClient | undefined, backend: ExecutionOpenSandboxBackend | undefined
   try {
+    const ledger = storage.kind === 'sqlite' ? new SqliteExecutionResourceLedger(store!, c.capacity, c.instance_limits, c.baselines)
+      : new DurableExecutionResourceLedger(c.state, c.capacity, c.instance_limits, storage.records.ledger_bytes, c.baselines)
+    const domains = storage.kind === 'sqlite' ? new SqliteExecutionDomainRegistry(store!, ledger)
+      : new DurableExecutionDomainRegistry(c.state, ledger, storage.records.domain_bytes)
+    const slots = new LinuxExecutionSlots(c.state, ledger, c.work_slots, storage.kind === 'sqlite' ? c.helper.slots_max_bytes : storage.records.slot_bytes, store)
+    const controls = c.controls.map(item => ({ baseline_id: item.baseline_id, instance_id: item.instance_id, uid: item.account.uid,
+      parent: item.launch.parent, identity: item.launch.parent_identity }))
+    const supervisor = new LinuxExecutionResourceSupervisor(c.state, slots, c.helper, controls, store)
+    const launchers = new Map<number, LinuxExecutionManagedCoreLauncher>()
+    const bindings = new Map<number, SharedConfiguration['controls'][number]>()
+    const unavailable = new Map<number, 'OWNER_UNVERIFIED' | 'CONTROL_UNVERIFIED'>()
+    for (const item of c.controls) {
+      if (bindings.has(item.account.uid)) throw new ExecutionControlError('NOT_READY')
+      bindings.set(item.account.uid, item)
+    }
+    const resolveLauncher = (uid: number): LinuxExecutionManagedCoreLauncher | undefined => {
+      assertOwner()
+      const item = bindings.get(uid)
+      if (!item) return undefined
+      // A shared registry read/owner failure must propagate, not become a slot failure.
+      const entries = accounts().filter(a => a.uid === uid), current = entries[0]
+      if (entries.length !== 1 || !['uid','gid','user','home','data_dir','port_offset'].every(key => current[key as keyof Account] === item.account[key as keyof Account])) {
+        unavailable.set(uid, 'OWNER_UNVERIFIED');return undefined
+      }
+      const existing = launchers.get(uid)
+      if (existing) { unavailable.delete(uid);return existing }
+      try {
+        const journal = storage.kind === 'sqlite' ? new SqliteExecutionRecordJournal(store!, 'core', item.baseline_id)
+          : new PrivateExecutionJournal<ReturnType<LinuxExecutionManagedCoreLauncher['snapshot']>>(c.state, 'core-' + item.baseline_id + '.json', 16384)
+        // Retry only excluded original records; never replace an active in-memory owner.
+        const launcher = new LinuxExecutionManagedCoreLauncher({ ...item, account: { ...item.account, enabled: true }, node: c.programs.node,
+          controller_entry: c.programs.controller, core_entry: c.programs.core }, journal, {
+          native: d.native, ledger, assertOwner, qualifyInstallation: async () => {
+            assertControlProtection();store?.assertAvailable();const qualified = await d.qualifyInstallation()
+            assertControlProtection();store?.assertAvailable();return qualified
+          }, verifyAccount,
+          prepareParent: async (record, launch) => {
+            assertControlProtection()
+            if (record.baseline_id !== item.baseline_id || !isDeepStrictEqual(launch, item.launch)) throw new ExecutionControlError('NOT_READY')
+            await supervisor.prepareControl(record.baseline_id);assertControlProtection();return true
+          },
+        })
+        assertOwner();launchers.set(uid, launcher);unavailable.delete(uid);return launcher
+      } catch {
+        assertOwner()
+        if (store?.persistenceBlocked) throw new ExecutionControlError('SERVICE_UNAVAILABLE')
+        unavailable.set(uid, 'CONTROL_UNVERIFIED');return undefined
+      }
+    }
+    for (const uid of bindings.keys()) resolveLauncher(uid)
+    admission = new ExecutionResourceAdmission(ledger, c.admission.total, c.admission.per_instance)
+    const stateAvailable = () => {
+      assertOwner()
+      try { store?.assertAvailable();return true } catch { assertOwner();return false }
+    }
     platform = new ExecutionOpenSandboxClient(c.platform)
     const resources = new LinuxExecutionResources(c.resources.installation, c.resources.inventory, platform, d.native, slots, supervisor)
     backend = new ExecutionOpenSandboxBackend(c.plans, platform, resources, record => {
@@ -145,8 +172,10 @@ export async function createLinuxExecutionServices(configuration: Configuration,
     })
     const coordinator = new ExecutionDomainCoordinator(ledger, domains, admission, backend, async context => {
       assertOwner()
+      if (!stateAvailable()) return { state: 'not_ready', reason_codes: ['STORAGE_UNAVAILABLE'] }
       if (network.verifyControl() !== true) return { state: 'not_ready', reason_codes: ['CONTROL_UNVERIFIED'] }
       const status = await d.checkPolicy(context);assertOwner()
+      if (!stateAvailable()) return { state: 'not_ready', reason_codes: ['STORAGE_UNAVAILABLE'] }
       if (network.verifyControl() !== true) return { state: 'not_ready', reason_codes: ['CONTROL_UNVERIFIED'] }
       if (status.state !== 'ready') return status
       const roles = d.network.backend()
@@ -169,10 +198,10 @@ export async function createLinuxExecutionServices(configuration: Configuration,
     return { control: controlServer, startup: startupServer,
       get management_network_failure(): LinuxExecutionManagementNetwork['lastFailure'] { return network.lastFailure },
       get unavailable_instances() { assertOwner();return [...unavailable].map(([uid, reason_code]) => ({ uid, reason_code })) }, close: async () => {
-      assertOwner();admission.close();backend!.close();assertOwner()
+      try { assertOwner();admission!.close();backend!.close();assertOwner() } finally { store?.close() }
     } }
   } catch (error) {
-    admission.close();if (backend) backend.close();else platform?.close()
+    try { admission?.close();if (backend) backend.close();else platform?.close() } finally { store?.close() }
     throw error
   }
 }

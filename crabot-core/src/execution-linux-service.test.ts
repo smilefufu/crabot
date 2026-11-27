@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { createLinuxExecutionServices } from './execution-linux-service.js'
+import { createLegacyLinuxExecutionServices as createLinuxExecutionServices } from './execution-linux-service.js'
 import { DurableExecutionResourceLedger } from './durable-execution-resource-ledger.js'
 
 const network = vi.hoisted(() => ({ construct: vi.fn(), control: vi.fn(() => true) }))

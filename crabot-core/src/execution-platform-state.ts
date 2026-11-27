@@ -43,16 +43,16 @@ function directory(value: string): void {
   }
 }
 
-function inspect(name: string, maximum: number): fs.Stats {
+function inspect(name: string, maximum: number): fs.BigIntStats {
   const fd = fs.openSync(name, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
   try {
-    const info = fs.fstatSync(fd)
-    if (!info.isFile() || info.uid !== process.getuid!() || (info.mode & 0o777) !== 0o600 || info.nlink !== 1 || info.size > maximum) return unavailable()
+    const info = fs.fstatSync(fd, { bigint: true })
+    if (!info.isFile() || BigInt(info.uid) !== BigInt(process.getuid!()) || (info.mode & 0o777n) !== 0o600n || info.nlink !== 1n || info.size > BigInt(maximum)) return unavailable()
     return info
   } finally { fs.closeSync(fd) }
 }
 
-function files(value: string, profile: ExecutionPlatformStoreLimits, identity?: fs.Stats): fs.Stats {
+function files(value: string, profile: Pick<ExecutionPlatformStoreLimits, 'database_bytes' | 'journal_bytes'>, identity?: fs.BigIntStats): fs.BigIntStats {
   directory(value)
   const actual = inspect(path.join(value, file), profile.database_bytes)
   if (identity && (identity.dev !== actual.dev || identity.ino !== actual.ino)) return unavailable()
@@ -63,6 +63,10 @@ function files(value: string, profile: ExecutionPlatformStoreLimits, identity?: 
   try { inspect(path.join(value, file + '-journal'), profile.journal_bytes) }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
   return actual
+}
+
+function fingerprint(info: fs.BigIntStats): string {
+  return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':')
 }
 
 function configure(db: Database.Database, profile: ExecutionPlatformStoreLimits, readonly: boolean): void {
@@ -133,32 +137,37 @@ function apply(db: Database.Database, changes: EncodedChange[], profile: Executi
   if ((db.prepare('SELECT count(*) AS total FROM execution_records').get() as { total: number }).total > profile.records) return unavailable()
 }
 
+function verifySchema(db: Database.Database): void {
+  const actual = db.prepare("SELECT name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name").all()
+  const expected = [{ name: 'execution_records', sql: schema[1] }, { name: 'platform_metadata', sql: schema[0] }]
+  if (db.pragma('user_version', { simple: true }) !== 1 || !isDeepStrictEqual(actual, expected)) return unavailable()
+}
+
 /** One fixed Root store, under the caller's OS lock. No external work or callbacks execute inside SQL transactions. */
 export class ExecutionPlatformState {
   private readonly db: Database.Database
   private readonly profile: ExecutionPlatformStoreLimits
-  private readonly identity: fs.Stats
+  private readonly identity: fs.BigIntStats
   private readonly dataVersion: number
+  private fileFingerprint: string
   private blocked = false
   private closed = false
 
-  constructor(private readonly state: string, profile: ExecutionPlatformStoreLimits, private readonly assertOwner: () => void, readonly = false) {
+  constructor(private readonly state: string, profile: ExecutionPlatformStoreLimits, private readonly assertOwner: () => void, private readonly readOnly = false) {
     let db: Database.Database | undefined
     try {
       this.profile = limits(profile);assertOwner()
       this.identity = files(state, this.profile)
-      db = new Database(path.join(state, file), { fileMustExist: true, readonly, timeout: this.profile.busy_ms })
-      configure(db, this.profile, readonly)
-      const actualSchema = db.prepare("SELECT name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name").all()
-      const expectedSchema = [{ name: 'execution_records', sql: schema[1] }, { name: 'platform_metadata', sql: schema[0] }]
-      if (db.pragma('user_version', { simple: true }) !== 1 || !isDeepStrictEqual(actualSchema, expectedSchema)
-        || db.pragma('quick_check', { simple: true }) !== 'ok') unavailable()
+      db = new Database(path.join(state, file), { fileMustExist: true, readonly: readOnly, timeout: this.profile.busy_ms })
+      configure(db, this.profile, readOnly)
+      verifySchema(db)
+      if (db.pragma('quick_check', { simple: true }) !== 'ok') unavailable()
       const metadata = db.prepare('SELECT profile FROM platform_metadata WHERE singleton = 1').get() as { profile: string } | undefined
       if (!metadata || !isDeepStrictEqual(JSON.parse(metadata.profile), this.profile)
         || (db.prepare('SELECT count(*) AS total FROM execution_records').get() as { total: number }).total > this.profile.records
         || (db.prepare('SELECT count(*) AS total FROM execution_records WHERE length(CAST(content AS BLOB)) > ?').get(this.profile.record_bytes) as { total: number }).total !== 0) unavailable()
       this.dataVersion = db.pragma('data_version', { simple: true }) as number
-      files(state, this.profile, this.identity);assertOwner();this.db = db
+      this.fileFingerprint = fingerprint(files(state, this.profile, this.identity));assertOwner();this.db = db
     } catch { db?.close();throw new Error('Execution state unavailable; new execution admission is blocked') }
   }
 
@@ -187,6 +196,8 @@ export class ExecutionPlatformState {
 
   get persistenceBlocked(): boolean { return this.blocked || this.closed }
 
+  assertAvailable(): void { this.verify() }
+
   read<K extends Kind>(kind: K, id: string): ExecutionPlatformRecordMap[K] | null {
     try {
       this.verify()
@@ -209,7 +220,7 @@ export class ExecutionPlatformState {
     try {
       this.verify();const prepared = encode(changes, this.profile)
       this.db.transaction(() => apply(this.db, prepared, this.profile)).immediate()
-      this.verify()
+      this.verify(true)
     } catch { this.blocked = true;return unavailable() }
   }
 
@@ -224,11 +235,14 @@ export class ExecutionPlatformState {
     return value
   }
 
-  private verify(): void {
+  private verify(ownCommit = false): void {
     try {
       if (this.persistenceBlocked) return unavailable()
-      this.assertOwner();files(this.state, this.profile, this.identity)
-      if (this.db.pragma('data_version', { simple: true }) !== this.dataVersion) return unavailable()
+      this.assertOwner();const actual = fingerprint(files(this.state, this.profile, this.identity))
+      if (!this.readOnly) {
+        if (this.db.pragma('data_version', { simple: true }) !== this.dataVersion || !ownCommit && actual !== this.fileFingerprint) return unavailable()
+        if (ownCommit) this.fileFingerprint = actual
+      }
     } catch { this.blocked = true;return unavailable() }
   }
 }
@@ -237,4 +251,19 @@ export class ExecutionPlatformState {
 export function readExecutionPlatformRecord<K extends Kind>(state: string, profile: ExecutionPlatformStoreLimits, kind: K, id: string): ExecutionPlatformRecordMap[K] | null {
   const store = new ExecutionPlatformState(state, profile, () => {}, true)
   try { return store.read(kind, id) } finally { store.close() }
+}
+
+/** Helpers derive bounds from original protected metadata, never from an employee frame. */
+export function readExecutionPlatformCurrentRecord<K extends Kind>(state: string, kind: K, id: string): ExecutionPlatformRecordMap[K] | null {
+  let db: Database.Database | undefined, profile: ExecutionPlatformStoreLimits
+  try {
+    const original = files(state, { database_bytes: 64 * 1024 * 1024, journal_bytes: 128 * 1024 * 1024 })
+    db = new Database(path.join(state, file), { readonly: true, fileMustExist: true, timeout: 5000 })
+    db.pragma('trusted_schema = OFF');db.pragma('mmap_size = 0');db.pragma('cache_size = -8');db.pragma('query_only = ON')
+    verifySchema(db)
+    const row = db.prepare('SELECT substr(profile, 1, 1025) AS profile FROM platform_metadata WHERE singleton = 1').get() as { profile: string } | undefined
+    if (!row || Buffer.byteLength(row.profile) > 1024) return unavailable()
+    profile = limits(JSON.parse(row.profile));files(state, profile, original)
+  } catch { return unavailable() } finally { db?.close() }
+  return readExecutionPlatformRecord(state, profile, kind, id)
 }

@@ -2,8 +2,8 @@ import type { ExecutionControlContext, ExecutionControlOperations } from './exec
 import type { ExecutionControlCreateRequest, ExecutionControlOutput, ExecutionControlRequest, ExecutionControlStatus } from './execution-control-types.js'
 import type { ExecutionDomainEvidence, ExecutionDomainRecord } from './execution-domain-types.js'
 import type { ExecutionResourceCommitment, ExecutionResourceVector } from './execution-resource-types.js'
-import { DurableExecutionResourceLedger } from './durable-execution-resource-ledger.js'
-import { DurableExecutionDomainRegistry } from './durable-execution-domain-registry.js'
+import type { ExecutionResourceLedger } from './execution-resource-ledger.js'
+import type { ExecutionDomainRegistry } from './execution-domain-registry.js'
 import { ExecutionResourceAdmission } from './execution-resource-admission.js'
 import { ExecutionControlError } from './execution-control-protocol.js'
 
@@ -39,7 +39,7 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
   private readonly stopping=new Map<string,Promise<ExecutionDomainRecord>>()
   private readonly instanceStops=new Map<string,Promise<void>>()
 
-  constructor(private readonly ledger: DurableExecutionResourceLedger, private readonly domains: DurableExecutionDomainRegistry,
+  constructor(private readonly ledger: ExecutionResourceLedger & { readonly persistenceBlocked: boolean }, private readonly domains: ExecutionDomainRegistry,
     private readonly admission: ExecutionResourceAdmission, private readonly backend: ExecutionDomainBackend,
     private readonly checkPolicy:(context:ExecutionControlContext)=>Promise<Omit<ExecutionControlStatus,'owner'>>, private readonly waitMs:number) {
     if(!Number.isSafeInteger(waitMs)||waitMs<1||waitMs>2147483647)throw new Error('Finite domain admission wait required')

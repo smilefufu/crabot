@@ -6,14 +6,24 @@ import type { LinuxExecutionControlReclaimRequest, LinuxExecutionControlReclaimR
 import type { LinuxExecutionManagedCoreRecord } from './execution-managed-core-types.js'
 import { assertIdleExecutionControlRecord, copyExecutionControlSlot } from './execution-control-reclaim.js'
 import { controlUuid } from './execution-control-protocol.js'
+import { readExecutionPlatformCurrentRecord } from './execution-platform-state.js'
 
 /** Private fixed-file transport only; no arbitrary command, stdin program or employee API. */
 export function runLinuxResourceHelper(file: string): void {
+  runResourceHelper(file, true)
+}
+
+/** Explicit old-fixture reproduction only; the fixed product entrypoint never selects this path. */
+export function runLegacyLinuxResourceHelper(file: string): void {
+  runResourceHelper(file, false)
+}
+
+function runResourceHelper(file: string, sqlite: boolean): void {
   if (process.platform !== 'linux' || process.getuid?.() !== 0 || typeof file !== 'string' || file !== path.resolve(file)) {
     throw new Error('Qualified Linux resource helper required')
   }
   const directory = path.dirname(file), name = path.basename(file)
-  if (/^core-operation-/.test(name)) { runLinuxControlReclaimHelper(directory, name);return }
+  if (/^core-operation-/.test(name)) { runLinuxControlReclaimHelper(directory, name, sqlite);return }
   if (!/^slot-operation-[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.json$/.test(name)) throw new Error('Invalid resource operation file')
   const request = new PrivateExecutionJournal<LinuxExecutionResourceOperationRequest>(directory, name, 8192).initial
   if (!request || Object.keys(request).sort().join(',') !== 'helper,kind,operation_id,slot,slots_max_bytes,version'
@@ -31,10 +41,14 @@ export function runLinuxResourceHelper(file: string): void {
   const expected = JSON.stringify(request)
   const assertCurrent = (): void => {
     const current = new PrivateExecutionJournal<LinuxExecutionResourceOperationRequest>(directory, name, 8192).initial
-    const snapshot = new PrivateExecutionJournal<LinuxExecutionResourceSlotSnapshot>(directory, 'resource-slots.json', request.slots_max_bytes).initial
-    if (JSON.stringify(current) !== expected || !snapshot || snapshot.version !== 1 || !Array.isArray(snapshot.slots)
-      || snapshot.slots.filter(slot => slot.baseline_id === request.slot.baseline_id).length !== 1
-      || JSON.stringify(snapshot.slots.find(slot => slot.baseline_id === request.slot.baseline_id)) !== JSON.stringify(request.slot)) {
+    let slot = sqlite ? readExecutionPlatformCurrentRecord(directory, 'work_slot', request.slot.baseline_id) : null
+    if (!sqlite) {
+      const snapshot = new PrivateExecutionJournal<LinuxExecutionResourceSlotSnapshot>(directory, 'resource-slots.json', request.slots_max_bytes).initial
+      if (!snapshot || snapshot.version !== 1 || !Array.isArray(snapshot.slots)
+        || snapshot.slots.filter(value => value.baseline_id === request.slot.baseline_id).length !== 1) throw new Error('Invalid original resource slots')
+      slot = snapshot.slots.find(value => value.baseline_id === request.slot.baseline_id)!
+    }
+    if (JSON.stringify(current) !== expected || JSON.stringify(slot) !== JSON.stringify(request.slot)) {
       throw new Error('Resource operation no longer owns the original slot')
     }
   }
@@ -50,7 +64,7 @@ export function runLinuxResourceHelper(file: string): void {
   }
 }
 
-function runLinuxControlReclaimHelper(directory: string, name: string): void {
+function runLinuxControlReclaimHelper(directory: string, name: string, sqlite: boolean): void {
   if (!/^core-operation-[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.json$/.test(name)) throw new Error('Invalid control operation file')
   const request = new PrivateExecutionJournal<LinuxExecutionControlReclaimRequest>(directory, name, 8192).initial
   if (!request || Object.keys(request).sort().join(',') !== 'helper,kind,operation_id,slot,version'
@@ -64,7 +78,10 @@ function runLinuxControlReclaimHelper(directory: string, name: string): void {
   const expected = JSON.stringify(request)
   const assertCurrent = () => {
     if (JSON.stringify(new PrivateExecutionJournal(directory, name, 8192).initial) !== expected) throw new Error('Control operation request changed')
-    assertIdleExecutionControlRecord(new PrivateExecutionJournal<LinuxExecutionManagedCoreRecord>(directory, 'core-' + slot.baseline_id + '.json', 16384).initial, slot)
+    const record = sqlite ? readExecutionPlatformCurrentRecord(directory, 'core', slot.baseline_id)
+      : new PrivateExecutionJournal<LinuxExecutionManagedCoreRecord>(directory, 'core-' + slot.baseline_id + '.json', 16384).initial
+    if (!record) throw new Error('Original control state is missing')
+    assertIdleExecutionControlRecord(record, slot)
   }
   try {
     assertCurrent()
