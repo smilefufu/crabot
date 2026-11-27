@@ -110,7 +110,7 @@ export class LinuxExecutionManagedCoreLauncher {
       || r.baseline_id !== c.baseline_id || r.instance_id !== c.instance_id || r.uid !== a.uid
       || !['idle', 'starting', 'running', 'stopping'].includes(r.phase)
       || (r.phase === 'idle' ? r.launch !== null || r.birth !== null : r.launch === null)
-      || r.phase === 'starting' && r.birth !== null || ['running', 'stopping'].includes(r.phase) && !r.birth) unavailable()
+      || ['running', 'stopping'].includes(r.phase) && !r.birth) unavailable()
     if (r.launch) {
       this.validateLaunch(r.launch)
       if (!isDeepStrictEqual({ parent: r.launch.parent, parent_identity: r.launch.parent_identity, limits: r.launch.limits }, c.launch)) unavailable()
@@ -210,7 +210,7 @@ export class LinuxExecutionManagedCoreLauncher {
     this.busy = true
     try {
       const launch = this.record.launch!, birth = this.record.birth
-      if (this.record.phase === 'running') {
+      if (this.record.phase === 'starting' || this.record.phase === 'running') {
         // Withdraw authority durably before asking the original unit to stop.
         this.save({ ...this.record, phase: 'stopping' })
         const actual = await facts(launch.unit);this.dependencies.assertOwner()
@@ -319,7 +319,10 @@ export class LinuxExecutionManagedCoreLauncher {
   private async observeBirth(launch: LinuxExecutionManagedCoreLaunch): Promise<LinuxExecutionManagedCoreBirth | null> {
     const birth = await this.observeController(launch)
     if (!birth) return null
-    this.pendingController = birth
+    if (this.record.birth && !isDeepStrictEqual(this.record.birth, birth)) return unknown()
+    if (!this.record.birth) this.save({ ...this.record, birth })
+    this.dependencies.assertOwner()
+    this.pendingController = this.record.birth!
     const controller = birth.controller, directory = '/sys/fs/cgroup' + birth.cgroup_path
     const verifier = new LinuxExecutionManagedCoreAuthority(this.dependencies.native, () => birth,
       this.configuration.node, this.configuration.controller_entry, this.configuration.core_entry)

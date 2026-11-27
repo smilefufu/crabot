@@ -30,7 +30,7 @@ function fixture() {
     : { pid: 124, parent: 123, owner: '62001', started: 'core', executable: configuration.node }),
     inspectProcessArguments: vi.fn((pid: number) => [configuration.node, pid === 123 ? configuration.controller_entry : configuration.core_entry]) }
   const journal = { get initial() { return structuredClone(saved) }, write: vi.fn((value: LinuxExecutionManagedCoreRecord) => {
-    if (value.phase === writeFailure) throw new Error('private write failed')
+    if (value.phase === writeFailure || writeFailure === 'controller' && value.phase === 'starting' && value.birth) throw new Error('private write failed')
     saved = structuredClone(value);writes.push(structuredClone(value))
   }) }
   const deps = { native, ledger: { getBaseline: vi.fn(() => ({ baseline_id: baseline, instance_id: instance, resources: { memory_bytes: 134217728, pids: 32 } })) },
@@ -103,6 +103,7 @@ describe('fixed root managed Core launch slot', () => {
     const launcher = f.make(), starting = launcher.start(), controller = inspect(123)!
     await vi.waitFor(() => expect(launcher.checkController(controller)).toMatchObject({ verified: true, instance_id: f.configuration.instance_id }))
     expect(launcher.snapshot().phase).toBe('starting');expect(launcher.lookup(f.configuration.instance_id)).toBeUndefined()
+    expect(f.saved().birth?.controller).toEqual(controller)
     expect(() => launcher.checkController({ ...controller, pid: 999 })).toThrow('NOT_READY')
     childVisible = true;const birth = await starting
     expect(launcher.checkController(controller).startup_id).toBe(birth.startup_id)
@@ -115,10 +116,91 @@ describe('fixed root managed Core launch slot', () => {
     const recovered = f.make()
     expect(() => recovered.checkController(f.deps.native.inspectProcess(123)!)).toThrow('NOT_READY')
   })
+  it('preserves a verified controller before Core readiness fails and can stop that original after reload', async () => {
+    const f = fixture(), inspect = f.deps.native.inspectProcess.getMockImplementation()!
+    f.deps.native.inspectProcess.mockImplementation(pid => pid === 124 ? null as never : inspect(pid))
+    const launcher = f.make()
+    await expect(launcher.start()).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.saved()).toMatchObject({ phase: 'starting', birth: { controller: { pid: 123, started: 'controller' } } })
+    const recovered = f.make(), id = f.saved().launch!.startup_id
+    expect(recovered.lookup(f.configuration.instance_id)).toBeUndefined()
+    expect(() => recovered.checkController(inspect(123)!)).toThrow('NOT_READY')
+    await recovered.stop(id)
+    expect(f.saved()).toMatchObject({ phase: 'idle', launch: null, birth: null })
+    expect(f.calls.filter(call => call.args.includes('StartTransientUnit'))).toHaveLength(1)
+    expect(f.calls.filter(call => call.args[0] === 'stop')).toHaveLength(1)
+    expect(f.deps.ledger.getBaseline()).toMatchObject({ resources: { memory_bytes: 134217728, pids: 32 } })
+  })
+  it('cannot grant controller preparation before its original identity write completes', async () => {
+    const f = fixture(), write = f.journal.write.getMockImplementation()!, launcher = f.make()
+    let observed = false
+    f.journal.write.mockImplementation(value => {
+      if (value.phase === 'starting' && value.birth) {
+        observed = true
+        expect(() => launcher.checkController(value.birth!.controller)).toThrow('NOT_READY')
+      }
+      write(value)
+    })
+    await launcher.start()
+    expect(observed).toBe(true)
+  })
+  it('keeps an unverified starting identity when the controller write fails and grants neither preparation nor business', async () => {
+    const f = fixture(), launcher = f.make();f.failWrite('controller')
+    await expect(launcher.start()).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.saved()).toMatchObject({ phase: 'starting', birth: null })
+    expect(launcher.lookup(f.configuration.instance_id)).toBeUndefined()
+    expect(() => launcher.checkController(f.deps.native.inspectProcess(123)!)).toThrow('NOT_READY')
+    await expect(launcher.stop(f.saved().launch!.startup_id)).rejects.toThrow('NOT_READY')
+    expect(f.calls.filter(call => call.args[0] === 'stop')).toHaveLength(0)
+  })
+  it('does not replace the first durable controller identity while waiting for Core', async () => {
+    const f = fixture(), inspect = f.deps.native.inspectProcess.getMockImplementation()!;f.configuration.wait_ms = 200
+    let reads = 0
+    f.deps.native.inspectProcess.mockImplementation(pid => {
+      if (pid === 124) return null as never
+      const original = inspect(pid)!
+      return pid === 123 && ++reads > 2 ? { ...original, started: 'replacement' } : original
+    })
+    await expect(f.make().start()).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.saved().birth?.controller.started).toBe('controller')
+    expect(f.writes.filter(value => value.phase === 'starting' && value.birth)).toHaveLength(1)
+    expect(f.calls.filter(call => call.args.includes('StartTransientUnit'))).toHaveLength(1)
+  })
+  it('retains a saved starting identity without granting preparation when Root ownership changes during that write', async () => {
+    const f = fixture(), write = f.journal.write.getMockImplementation()!, launcher = f.make()
+    f.journal.write.mockImplementation(value => {
+      write(value)
+      if (value.phase === 'starting' && value.birth) f.revoke()
+    })
+    await expect(launcher.start()).rejects.toThrow()
+    expect(f.saved()).toMatchObject({ phase: 'starting', birth: { controller: { started: 'controller' } } })
+    expect(() => launcher.checkController(f.deps.native.inspectProcess(123)!)).toThrow()
+    expect(launcher.lookup(f.configuration.instance_id)).toBeUndefined()
+  })
+  it('observes an uncertain stop of recovered starting without submitting that stop twice', async () => {
+    const f = fixture(), inspect = f.deps.native.inspectProcess.getMockImplementation()!
+    f.deps.native.inspectProcess.mockImplementation(pid => pid === 124 ? null as never : inspect(pid))
+    await expect(f.make().start()).rejects.toThrow('OUTCOME_UNKNOWN')
+    const id = f.saved().launch!.startup_id;f.failCommand('stop')
+    await expect(f.make().stop(id)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.saved().phase).toBe('stopping')
+    await f.make().stop(id)
+    expect(f.saved().phase).toBe('idle')
+    expect(f.calls.filter(call => call.args[0] === 'stop')).toHaveLength(1)
+  })
+  it('does not stop or clear a recovered starting controller from another boot', async () => {
+    const f = fixture(), inspect = f.deps.native.inspectProcess.getMockImplementation()!
+    f.deps.native.inspectProcess.mockImplementation(pid => pid === 124 ? null as never : inspect(pid))
+    await expect(f.make().start()).rejects.toThrow('OUTCOME_UNKNOWN')
+    f.files.set('/proc/sys/kernel/random/boot_id', 'd0000000-0000-4000-8000-000000000001')
+    await expect(f.make().stop(f.saved().launch!.startup_id)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.saved().phase).toBe('stopping')
+    expect(f.calls.filter(call => call.args[0] === 'stop')).toHaveLength(0)
+  })
   it('persists first, submits pre-exec limits/UID and clean fixed program, then publishes original birth', async () => {
     const f = fixture(), launcher = f.make(), birth = await launcher.start()
     const start = f.calls.find(c => c.args.includes('StartTransientUnit'))!
-    expect(f.writes.map(value => value.phase)).toEqual(['starting', 'running'])
+    expect(f.writes.map(value => value.phase)).toEqual(['starting', 'starting', 'running'])
     expect(start.file).toBe('/usr/bin/busctl');expect(start.args).toContain('fail')
     expect(start.args.slice(0, 3)).toEqual(['--system', '--', 'call'])
     for (const values of [['MemoryMax', 't', '134217728'], ['MemorySwapMax', 't', '0'], ['TasksMax', 't', '32'], ['User', 's', '62001'],
@@ -192,7 +274,7 @@ describe('fixed root managed Core launch slot', () => {
     const f = fixture(), launcher = f.make(), birth = await launcher.start()
     await expect(launcher.stop('f0000000-0000-4000-8000-000000000001')).rejects.toThrow('NOT_READY')
     await launcher.stop(birth.startup_id)
-    expect(f.writes.map(value => value.phase)).toEqual(['starting', 'running', 'stopping', 'idle'])
+    expect(f.writes.map(value => value.phase)).toEqual(['starting', 'starting', 'running', 'stopping', 'idle'])
     expect(f.calls.filter(c => c.args[0] === 'stop').map(c => c.args)).toEqual([['stop', '--no-block', birth.unit]])
     expect(launcher.lookup(birth.instance_id)).toBeUndefined()
     expect(f.deps.ledger.getBaseline()).toMatchObject({ resources: { memory_bytes: 134217728, pids: 32 } })
