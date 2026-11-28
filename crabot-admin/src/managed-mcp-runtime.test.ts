@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as childProcess from 'node:child_process'
+import fs from 'node:fs'
 import { resolveManagedMcpConfig } from './managed-mcp-runtime.js'
 import type { MCPServerRegistryEntry } from './mcp-skill-manager.js'
 
@@ -8,9 +9,21 @@ vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
 const entry = (id: string): MCPServerRegistryEntry => ({ id, name: id, transport: 'stdio', command: 'npx',
   managed_runtime: 'node', env: { MCP_TOKEN: 'own-mcp-token' }, enabled: true, is_builtin: false,
   is_essential: false, can_disable: true, created_at: '', updated_at: '' })
-afterEach(() => { vi.resetAllMocks(); vi.unstubAllEnvs() })
+afterEach(() => { vi.restoreAllMocks(); vi.resetAllMocks(); vi.unstubAllEnvs() })
 
 describe('async managed MCP preparation', () => {
+  it('system mode projects only the domain launcher and never executes host preparation', async () => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('linux')
+    vi.spyOn(fs, 'existsSync').mockImplementation(file => file === '/etc/crabot/cluster.version')
+    const server = { ...entry('domain-only'), command: 'uvx', managed_runtime: 'python' as const, args: ['--offline', 'own-package'] }
+    const result = await resolveManagedMcpConfig('/product', '/host-data', server, server)
+    expect(childProcess.execFile).not.toHaveBeenCalled()
+    expect(result).toMatchObject({ command: 'node', args: ['/product/scripts/lib/managed-mcp-run.cjs',
+      server.id, 'python', 'uvx', '--offline', 'own-package'], env: server.env })
+    expect(JSON.stringify(result)).not.toContain('/host-data')
+    expect(server.command).toBe('uvx')
+  })
+
   it('deduplicates a concurrent preparation without sending MCP or Admin credentials to the helper', async () => {
     vi.stubEnv('CRABOT_ADMIN_PASSWORD', 'secret-admin-password')
     vi.stubEnv('CRABOT_CORE_AGENT_RUNTIME_BEARER', 'secret-internal-bearer')

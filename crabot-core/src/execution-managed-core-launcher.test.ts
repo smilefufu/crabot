@@ -36,7 +36,7 @@ function fixture() {
   }) }
   const deps = { native, ledger: { getBaseline: vi.fn(() => ({ baseline_id: baseline, instance_id: instance, resources: { memory_bytes: 134217728, pids: 32 } })) },
     assertOwner: vi.fn(() => { if (failOwner) throw new Error('original owner revoked') }), qualifyInstallation: vi.fn(async () => true), verifyAccount: vi.fn(() => true),
-    prepareParent: vi.fn(async () => true) }
+    prepareParent: vi.fn(async () => true), diagnose: vi.fn() }
   const parentFacts = { Id: configuration.launch.parent.parent, LoadState: 'loaded', Transient: 'yes', FragmentPath: '/run/systemd/transient/' + configuration.launch.parent.parent,
     ControlGroup: configuration.launch.parent.cgroup_path, InvocationID: configuration.launch.parent_identity.invocation_id, Job: '', Description: 'parent' }
   function facts(unit: string) {
@@ -89,6 +89,46 @@ function fixture() {
 }
 
 describe('fixed root managed Core launch slot', () => {
+  it('diagnoses dispatch uncertainty without exposing raw errors or replaying start', async () => {
+    const f = fixture();f.failCommand('StartTransientUnit')
+    await expect(f.make().start()).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.deps.diagnose).toHaveBeenCalledTimes(1)
+    expect(f.deps.diagnose).toHaveBeenCalledWith({ operation: 'start_core', uid: 62001,
+      startup_id: f.saved().launch!.startup_id, phase: 'starting', stage: 'dispatch_start', reason: 'OUTCOME_UNKNOWN' })
+    expect(JSON.stringify(f.deps.diagnose.mock.calls)).not.toContain('outcome lost')
+    expect(f.calls.filter(call => call.args.includes('StartTransientUnit'))).toHaveLength(1)
+  })
+  it('distinguishes Core wait expiry from a controller persistence failure', async () => {
+    const f = fixture(), inspect = f.deps.native.inspectProcess.getMockImplementation()!
+    f.deps.native.inspectProcess.mockImplementation(pid => pid === 124 ? null as never : inspect(pid))
+    await expect(f.make().start()).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.deps.diagnose).toHaveBeenLastCalledWith(expect.objectContaining({ stage: 'observe_core', reason: 'DEADLINE_EXCEEDED', phase: 'starting' }))
+    expect(f.saved().birth?.controller.pid).toBe(123)
+    const other = fixture();other.failWrite('controller')
+    await expect(other.make().start()).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(other.deps.diagnose).toHaveBeenLastCalledWith(expect.objectContaining({ stage: 'persist_controller', reason: 'PERSISTENCE_FAILED' }))
+    expect(other.saved().birth).toBeNull()
+  })
+  it('diagnoses original stop uncertainty and still never replays the original stop', async () => {
+    const f = fixture(), launcher = f.make(), birth = await launcher.start();f.stuck()
+    await expect(launcher.stop(birth.startup_id)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.deps.diagnose).toHaveBeenLastCalledWith(expect.objectContaining({ stage: 'observe_stopped', reason: 'DEADLINE_EXCEEDED', phase: 'stopping' }))
+    f.ended();await launcher.stop(birth.startup_id)
+    expect(f.calls.filter(call => call.args[0] === 'stop')).toHaveLength(1)
+  })
+  it('keeps original rejection when diagnostic output fails', async () => {
+    const f = fixture();f.deps.qualifyInstallation.mockResolvedValue(false)
+    f.deps.diagnose.mockImplementation(() => { throw new Error('logger-private-error') })
+    await expect(f.make().start()).rejects.toThrow('NOT_READY')
+    expect(f.deps.diagnose).toHaveBeenCalledWith(expect.objectContaining({ stage: 'verify_installation', reason: 'NOT_READY', startup_id: null }))
+    expect(f.saved().phase).toBe('idle');expect(f.calls).toHaveLength(0)
+  })
+  it('does not replace an original error whose diagnostic property cannot be read', async () => {
+    const f = fixture(), original = Object.defineProperty(new Error('original failure'), 'code', { get() { throw new Error('unreadable error metadata') } })
+    f.deps.qualifyInstallation.mockRejectedValue(original)
+    await expect(f.make().start()).rejects.toBe(original)
+    expect(f.saved().phase).toBe('idle');expect(f.calls).toHaveLength(0)
+  })
   it('allows dying Core objects only with fresh capacity and still persists a new original startup',async()=>{
     const f=fixture(),parent='/sys/fs/cgroup'+f.configuration.launch.parent.cgroup_path
     f.files.set(parent+'/cgroup.stat','nr_descendants 0\nnr_dying_descendants 2')
@@ -199,6 +239,7 @@ describe('fixed root managed Core launch slot', () => {
     const id = f.saved().launch!.startup_id;f.failCommand('stop')
     await expect(f.make().stop(id)).rejects.toThrow('OUTCOME_UNKNOWN')
     expect(f.saved().phase).toBe('stopping')
+    expect(f.deps.diagnose).toHaveBeenLastCalledWith(expect.objectContaining({ operation: 'stop_core', stage: 'dispatch_stop', reason: 'OUTCOME_UNKNOWN' }))
     await f.make().stop(id)
     expect(f.saved().phase).toBe('idle')
     expect(f.calls.filter(call => call.args[0] === 'stop')).toHaveLength(1)
@@ -210,6 +251,7 @@ describe('fixed root managed Core launch slot', () => {
     f.files.set('/proc/sys/kernel/random/boot_id', 'd0000000-0000-4000-8000-000000000001')
     await expect(f.make().stop(f.saved().launch!.startup_id)).rejects.toThrow('OUTCOME_UNKNOWN')
     expect(f.saved().phase).toBe('stopping')
+    expect(f.deps.diagnose).toHaveBeenLastCalledWith(expect.objectContaining({ stage: 'observe_original', reason: 'IDENTITY_UNVERIFIED' }))
     expect(f.calls.filter(call => call.args[0] === 'stop')).toHaveLength(0)
   })
   it('persists first, submits pre-exec limits/UID and clean fixed program, then publishes original birth', async () => {

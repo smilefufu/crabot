@@ -67,6 +67,7 @@ import type { ToolPermissionConfig, ToolDefinition as EngineToolDefinition } fro
 import { filterToolsByPermission } from './engine/index.js'
 import { getConfiguredBuiltinTools, filterMcpToolsByConfig } from './engine/tools/index.js'
 import { McpConnector, filterMcpServersForWorker } from './agent/mcp-connector.js'
+import { createAgentMcpTransportFactory } from './agent/managed-mcp-rpc.js'
 import { createTmpPageTools } from './agent/tmp-page-tools.js'
 import { createWorkspaceGitTool } from './workers/workspace-git-capability.js'
 import { createDelegateTaskTool } from './agent/delegate-task-tool.js'
@@ -721,7 +722,7 @@ export class UnifiedAgent extends ModuleBase {
   private agentHandler?: AgentHandler
   private imageConnInfo?: ImageConnInfo
   private imageCapability: { available: boolean; reason?: string } = { available: false }
-  private mcpConnector: McpConnector = new McpConnector()
+  private mcpConnector: McpConnector
   private readonly computerUseOwner = new ComputerUseOwner(value => this.registerSecret(value), () => path.join(getAgentDataDir(), 'computer-use'), async () => {
     const workers = await this.managerStack?.ledger.listAllWorkers() ?? []
     const legacy = (this.agentConfig?.mcp_servers ?? []).filter(server => server.name === 'computer-use'
@@ -905,6 +906,9 @@ export class UnifiedAgent extends ModuleBase {
     }
 
     super(moduleConfig)
+    this.mcpConnector = new McpConnector(createAgentMcpTransportFactory(request =>
+      this.rpcClient.callModuleManagerSensitive('agent_mcp', request, this.config.moduleId,
+        { authorizationBearer: ConfigLoader.getRuntimeBearer(), timeoutMs: request.operation === 'open' || request.operation === 'close' ? 95000 : 5000 })))
 
     this.traceStore = new TraceStore(
       100,

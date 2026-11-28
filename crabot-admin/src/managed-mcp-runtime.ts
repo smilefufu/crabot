@@ -1,4 +1,5 @@
 import path from 'node:path'
+import fs from 'node:fs'
 import { execFile } from 'node:child_process'
 import type { MCPServerManager, MCPServerRegistryEntry } from './mcp-skill-manager.js'
 
@@ -35,6 +36,10 @@ export async function resolveManagedMcpConfig(
 ): Promise<AgentMcpConfig> {
   if (!entry.managed_runtime) return config
   validateManagedMcp(entry)
+  if (process.platform === 'linux' && fs.existsSync('/etc/crabot/cluster.version')) {
+    return { ...config, command: 'node', args: [path.join(root, 'scripts/lib/managed-mcp-run.cjs'),
+      entry.id, entry.managed_runtime, entry.command!, ...(config.args ?? [])] }
+  }
   const prepared = await prepare(root, dataDir, entry)
   return { ...config, command: prepared.command, args: [...prepared.args, ...(config.args ?? [])],
     env: { ...config.env, ...prepared.env } }

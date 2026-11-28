@@ -58,6 +58,8 @@ export class ManagedMcpTransport implements Transport {
       })
       if (this.state !== 'starting') throw new Error('Managed MCP transport closed during start')
       this.state = 'open'
+      // Diagnostics must not block the shared byte budget or print server-owned secrets.
+      this.channel.stderr.resume()
       this.channel.stdout.on('data', this.receive)
       this.channel.stdout.once('end', this.streamEnd)
       this.channel.stdout.once('close', this.streamEnd)
@@ -100,6 +102,7 @@ export class ManagedMcpTransport implements Transport {
   close(): Promise<void> {
     if (this.closing) return this.closing
     this.state = 'closed'
+    this.channel.stderr.pause()
     this.channel.stdout.off('data', this.receive)
     this.channel.stdout.off('end', this.streamEnd)
     this.channel.stdout.off('close', this.streamEnd)

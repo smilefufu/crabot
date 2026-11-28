@@ -116,7 +116,7 @@ import type { ModuleRuntimeRecord, OrphanTerminationCandidate } from './module-r
 // 类型定义
 // ============================================================================
 
-interface RpcHandlerContext { authorizationBearer?: string }
+interface RpcHandlerContext { authorizationBearer?: string; runtimeChild?: ChildProcess }
 interface WorkspaceInterruptedServiceContext {
   request: import('crabot-shared').WorkspaceInterruptedRecoveryRequest
   observing: boolean
@@ -217,6 +217,7 @@ export interface ModuleManagerOptions {
   assertExecutionReady?: () => Promise<void>
   /** Trusted local-domain owner; never supplied by an Agent RPC or module definition. */
   agentMcpDomains?: import('./execution-agent-mcp-registry.js').ExecutionAgentMcpRegistry
+  agentMcpBroker?: import('./execution-agent-mcp-broker.js').ExecutionAgentMcpBroker
 }
 
 // Internal maintenance observations; not an RPC payload or a global exit receipt.
@@ -256,6 +257,7 @@ interface ManagedChildState {
   child: ChildProcess
   rootPid?: number
   rootExited: boolean
+  mcpIdentity?: WorkerProcessIdentity
   processJob?: object
   reachedRunning: boolean
   intentionalReason?: ModuleStopReason
@@ -457,6 +459,7 @@ export class ModuleManager {
   private readonly dataDir: string
   private readonly assertExecutionReady?: () => Promise<void>
   private readonly agentMcpDomains?: import('./execution-agent-mcp-registry.js').ExecutionAgentMcpRegistry
+  private readonly agentMcpBroker?: import('./execution-agent-mcp-broker.js').ExecutionAgentMcpBroker
 
   constructor(
     config: Partial<ModuleManagerConfig> = {},
@@ -467,6 +470,7 @@ export class ModuleManager {
     this.useIpc = options.transport === 'ipc'
     this.assertExecutionReady = options.assertExecutionReady
     this.agentMcpDomains = options.agentMcpDomains
+    this.agentMcpBroker = options.agentMcpBroker
     if (this.config.hotplug_allowed_types.includes('agent')) {
       throw new Error('Invalid Module Manager config: hotplug_allowed_types must not contain reserved type "agent"')
     }
@@ -511,6 +515,7 @@ export class ModuleManager {
     this.registerMethod('complete_workspace_relocation_worker_stops', this.handleCompleteWorkspaceRelocationWorkerStops.bind(this))
     this.registerMethod('verify_core_agent_runtime', this.handleVerifyCoreAgentRuntime.bind(this))
     this.registerMethod('verify_execution_ready', this.handleVerifyExecutionReady.bind(this))
+    this.registerMethod('agent_mcp', this.handleAgentMcp.bind(this))
     this.registerMethod('verify_voice_runtime', this.handleVerifyVoiceRuntime.bind(this))
     this.registerMethod('register_voice_runtime', this.handleRegisterVoiceRuntime.bind(this))
     this.registerMethod('complete_core_agent_cutover', this.handleCompleteCoreAgentCutover.bind(this))
@@ -649,11 +654,13 @@ export class ModuleManager {
     this.startAutoStartModules().catch(console.error)
   }
 
-  private async dispatchRuntimeCall(call: RuntimeRpcCall, bindings?: Map<number, { child: ChildProcess; peer: RuntimeRpcPeer }>): Promise<unknown> {
+  private async dispatchRuntimeCall(call: RuntimeRpcCall, bindings?: Map<number, { child: ChildProcess; peer: RuntimeRpcPeer }>, runtimeChild?: ChildProcess): Promise<unknown> {
     if (call.target === this.config.port) {
       const handler = this.methodHandlers.get(call.method)
       if (!handler) throw new RuntimeRpcError(GlobalErrorCode.METHOD_NOT_FOUND, `Method "${call.method}" not found`)
-      return handler(call.params, { authorizationBearer: call.metadata?.authorizationBearer })
+      return handler(call.params, { authorizationBearer: call.metadata?.authorizationBearer,
+        ...(call.method === 'agent_mcp' && runtimeChild ? { runtimeChild } : {}),
+      })
     }
     const runtime = Array.from(this.modules.values()).find(module => module.port === call.target)
     const child = runtime && this.processes.get(runtime.module_id)
@@ -875,6 +882,33 @@ export class ModuleManager {
       throw Object.assign(new Error('Invalid runtime credential'), { code: 'FORBIDDEN' })
     }
     return { verified: true }
+  }
+
+  private async handleAgentMcp(params: unknown, context?: RpcHandlerContext): Promise<import('crabot-shared').AgentMcpResult> {
+    const child = context?.runtimeChild, state = child && this.childStates.get(child)
+    const original = this.runtimeBearers.get('crabot-agent')
+    if (!this.useIpc || !child || !state || state.moduleId !== 'crabot-agent' || !this.agentMcpBroker) {
+      throw Object.assign(new Error('Original direct Agent IPC is required'), { code: 'FORBIDDEN' })
+    }
+    const native = require('../../scripts/lib/process-identity.cjs')
+    const current = (): void => {
+      this.handleVerifyCoreAgentRuntime({ expected_module_id: 'crabot-agent' }, context)
+      let sameProcess = false
+      try { sameProcess = !!state.mcpIdentity && native.sameProcess(state.mcpIdentity, native.inspectProcess(child.pid)) } catch { /* Fail closed. */ }
+      if (!original || !state.mcpIdentity
+        || state.moduleId !== 'crabot-agent' || state.child !== child || this.processes.get('crabot-agent') !== child
+        || this.childStates.get(child) !== state || this.runtimeBearers.get('crabot-agent') !== original || original.child !== child
+        || state.finalizeStarted || state.rootExited || child.signalCode !== null || child.exitCode !== null
+        || !sameProcess) {
+        throw Object.assign(new Error('Original direct Agent IPC is required'), { code: 'FORBIDDEN' })
+      }
+    }
+    const workAllowed = (): void => {
+      if (this.isShuttingDown || this.managementOnly) throw Object.assign(new Error('Execution is unavailable'), { code: 'SERVICE_UNAVAILABLE' })
+      this.assertWorkspaceStartAllowed('crabot-agent')
+    }
+    current()
+    return this.agentMcpBroker!.call(state!, params, current, workAllowed)
   }
 
   private isVoiceModule(moduleId: ModuleId): boolean {
@@ -5026,7 +5060,7 @@ export class ModuleManager {
           && (call.params as { module_id?: unknown })?.module_id !== moduleId) {
           throw new RuntimeRpcError('FORBIDDEN', 'Registration must belong to the calling runtime')
         }
-        return this.dispatchRuntimeCall(call)
+        return this.dispatchRuntimeCall(call, undefined, proc)
       })
     }
     let spawnError: Error | undefined
@@ -5131,6 +5165,12 @@ export class ModuleManager {
       logEnded: false,
     }
     this.childStates.set(proc, childState)
+    if (this.agentMcpBroker && moduleId === 'crabot-agent') {
+      try {
+        const identity = require('../../scripts/lib/process-identity.cjs').inspectProcess(proc.pid)
+        if (identity?.parent === process.pid) childState.mcpIdentity = Object.freeze({ ...identity })
+      } catch { /* Missing native birth keeps this Agent's MCP interface closed. */ }
+    }
     admitRuntime()
 
     // 处理输出：同时落盘 + 终端转发（dev/调试可见）

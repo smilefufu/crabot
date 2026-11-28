@@ -55,8 +55,8 @@ export class ExecutionAgentMcpRegistry {
   }
 
   /** A later same-service preparation may observe the old attempt, never replay its stop. */
-  async reconcile(key: string): Promise<void> {
-    const original = [...this.records.values()].filter(record => record.key === key)
+  async reconcile(key: string, currentOwner?: object): Promise<void> {
+    const original = [...this.records.values()].filter(record => record.key === key && (record.owner !== currentOwner || record.revoked))
     await Promise.all(original.map(record => this.observe(record)))
   }
 

@@ -32,6 +32,7 @@ import { SqliteExecutionRecordJournal } from './sqlite-execution-record-journal.
 import { LinuxExecutionInstanceProvisioner } from './execution-linux-instance-provisioner.js'
 import type { LinuxExecutionAccount } from './execution-linux-resources.js'
 import { LinuxExecutionObjectCapacity } from './execution-linux-object-capacity.js'
+import type { LinuxExecutionManagedCoreDiagnostic } from './execution-managed-core-types.js'
 
 type CoreConfiguration = ConstructorParameters<typeof LinuxExecutionManagedCoreLauncher>[0]
 type Account = CoreConfiguration['account']
@@ -66,6 +67,7 @@ interface Dependencies {
   qualifyInstallation(): Promise<boolean>
   checkPolicy(context: ExecutionControlContext): Promise<Omit<ExecutionControlStatus, 'owner'>>
   assertAvailable(peer: WorkerProcessIdentity, uid: number, method: 'start_core' | 'stop_core' | 'prepare_instance'): void | Promise<void>
+  diagnose?(value: LinuxExecutionManagedCoreDiagnostic): void
   provisioning?: Pick<ConstructorParameters<typeof LinuxExecutionInstanceProvisioner>[2], 'resolve' | 'prepare' | 'observe'>
 }
 
@@ -149,7 +151,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
           native: d.native, ledger, assertOwner, qualifyInstallation: async () => {
             assertControlProtection();store?.assertAvailable();const qualified = await d.qualifyInstallation()
             assertControlProtection();store?.assertAvailable();return qualified
-          }, verifyAccount,objects,
+          }, verifyAccount,objects, diagnose: d.diagnose,
           prepareParent: async (record, launch) => {
             assertControlProtection()
             if (record.baseline_id !== item.baseline_id || !isDeepStrictEqual(launch, item.launch)) throw new ExecutionControlError('NOT_READY')

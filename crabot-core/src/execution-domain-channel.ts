@@ -47,7 +47,8 @@ export class ExecutionDomainChannel {
     })
   }
 
-  static async open(client: Client, owner: ExecutionResourceOwner, creation: Creation, launch: ExecutionWorkloadRequest, limits: Limits, signal?: AbortSignal): Promise<ExecutionDomainChannel> {
+  static async open(client: Client, owner: ExecutionResourceOwner, creation: Creation, launch: ExecutionWorkloadRequest, limits: Limits, signal?: AbortSignal,
+    onPreparing?: (channel: ExecutionDomainChannel) => void): Promise<ExecutionDomainChannel> {
     let channel: ExecutionDomainChannel | undefined, timer: NodeJS.Timeout | undefined, cancel: (() => void) | undefined
     try {
       if (signal?.aborted) throw new ExecutionControlError('NOT_READY')
@@ -64,6 +65,7 @@ export class ExecutionDomainChannel {
       if (frame.length > limits.inputBytes) throw new ExecutionControlError('CAPACITY_WAIT')
       channel = new ExecutionDomainChannel(client, { ...owner }, { ...creation }, { ...limits })
       const current = channel
+      onPreparing?.(current)
       // Only preparation owns this signal; published service cancellation is separate.
       cancel = () => { void current.close().catch(() => {}) }
       signal?.addEventListener('abort', cancel, { once: true })

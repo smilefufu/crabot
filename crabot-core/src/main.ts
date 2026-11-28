@@ -10,6 +10,10 @@ import { homedir } from 'node:os'
 import { buildCoreModules } from './core-modules.js'
 import { ensureAgentVenv } from './agent-venv.js'
 import { createOrphanTerminationConfirmer } from './orphan-recovery-prompt.js'
+import { ExecutionAgentMcpRegistry } from './execution-agent-mcp-registry.js'
+import { ExecutionAgentMcpBroker } from './execution-agent-mcp-broker.js'
+import { beginAgentMcpDomain } from './execution-agent-mcp-factory.js'
+import { connectExecutionControl } from './execution-control-client.js'
 
 async function main(): Promise<void> {
   // 获取模块路径
@@ -68,7 +72,7 @@ async function main(): Promise<void> {
   const { isDevelopmentTree } = require('../../scripts/lib/development-environment.mjs')
   const productRuntime = isDevelopmentTree(CRABOT_ROOT) ? null : loadProductRuntime(CRABOT_ROOT, { required: process.env.CRABOT_PRODUCT_REQUIRED === '1' })
   if (productRuntime) Object.assign(process.env, productEnvironment(productRuntime, DATA_DIR))
-  const agentVenvPath = ensureAgentVenv(DATA_DIR, undefined, productRuntime)
+  const agentVenvPath = managedSystem ? null : ensureAgentVenv(DATA_DIR, undefined, productRuntime)
   if (agentVenvPath && !productRuntime) {
     process.env.PATH = agentVenvPath
   }
@@ -149,6 +153,11 @@ async function main(): Promise<void> {
   })
 
 
+  const agentMcpDomains = managedSystem ? new ExecutionAgentMcpRegistry(32) : undefined
+  const agentMcpBroker = agentMcpDomains ? new ExecutionAgentMcpBroker(agentMcpDomains, (request, signal) =>
+    beginAgentMcpDomain(CRABOT_ROOT, () => connectExecutionControl('/run/crabot-execution-control',
+      require('../../scripts/lib/process-identity.cjs').inspectPeerCredentials,
+      { inFlight: 4, frameBytes: 65536, pendingBytes: 131080, requestMs: 45000 }), request, signal, managedSystem.owner), 32, 64) : undefined
   const manager = new ModuleManager({
     port: PORT,
     port_range: {
@@ -164,6 +173,8 @@ async function main(): Promise<void> {
   }, DATA_DIR, {
     confirmOrphanTermination,
     transport: 'ipc',
+    agentMcpDomains,
+    agentMcpBroker,
     assertExecutionReady: managedSystem ? () => require('../../scripts/lib/system-execution-control.mjs')
       .assertManagedSystemExecutionReady(CRABOT_ROOT, managedSystem) : undefined,
   })

@@ -5,7 +5,7 @@ import { execFile } from 'node:child_process'
 import { isDeepStrictEqual } from 'node:util'
 import type { WorkerProcessIdentity } from 'crabot-shared'
 import type { ExecutionResourceLedger } from './execution-resource-ledger.js'
-import type { LinuxExecutionManagedCoreBirth, LinuxExecutionManagedCoreLaunch, LinuxExecutionManagedCoreRecord } from './execution-managed-core-types.js'
+import type { LinuxExecutionManagedCoreBirth, LinuxExecutionManagedCoreDiagnostic, LinuxExecutionManagedCoreLaunch, LinuxExecutionManagedCoreRecord } from './execution-managed-core-types.js'
 import type { ExecutionControllerProof } from './execution-startup-types.js'
 import { LinuxExecutionManagedCoreAuthority } from './execution-managed-core-authority.js'
 import type { PrivateExecutionJournal } from './private-execution-journal.js'
@@ -36,6 +36,7 @@ interface Dependencies {
   verifyAccount(account: Account): boolean
   prepareParent(record: LinuxExecutionManagedCoreRecord, launch: Configuration['launch']): Promise<boolean>
   objects?: LinuxExecutionObjectCapacity
+  diagnose?(value: LinuxExecutionManagedCoreDiagnostic): void
 }
 const env = { PATH: '/usr/bin:/bin', LANG: 'C', SYSTEMD_COLORS: '0', SYSTEMD_PAGER: 'cat' }
 const positive = (value: number) => Number.isSafeInteger(value) && value > 0
@@ -165,14 +166,18 @@ export class LinuxExecutionManagedCoreLauncher {
   async start(assertCurrent: () => void = () => {}): Promise<LinuxExecutionManagedCoreBirth> {
     if (this.busy || this.blocked || this.record.phase !== 'idle') return unavailable()
     this.busy = true
+    let stage: LinuxExecutionManagedCoreDiagnostic['stage'] = 'verify_installation'
+    let reason: LinuxExecutionManagedCoreDiagnostic['reason'] | undefined
     try {
       const c = this.configuration
       assertCurrent()
       this.dependencies.assertOwner()
       if (await this.dependencies.qualifyInstallation() !== true) return unavailable()
-      this.dependencies.assertOwner();await this.checkCapacity(false)
+      stage = 'verify_capacity';this.dependencies.assertOwner();await this.checkCapacity(false)
+      stage = 'prepare_parent'
       if (await this.dependencies.prepareParent(this.snapshot(), structuredClone(c.launch)) !== true) return unavailable()
-      this.dependencies.assertOwner();await this.checkCapacity()
+      stage = 'verify_capacity';this.dependencies.assertOwner();await this.checkCapacity()
+      stage = 'verify_programs'
       for (const file of [c.node, c.controller_entry, c.core_entry, '/usr/bin/env']) protectedPath(file, false)
       const startup_id = randomUUID(), launch = { ...structuredClone(c.launch), startup_id, unit: 'crabot-core-' + startup_id.replace(/-/g, '') + '.service' }
       // Do not inherit the caller or manager's environment into Node. Limits and
@@ -190,33 +195,40 @@ export class LinuxExecutionManagedCoreLauncher {
         ['CollectMode', 's', 'inactive-or-failed'], ['WorkingDirectory', 's', '/'], ['StandardOutput', 's', 'null'], ['StandardError', 's', 'null'],
         ['UnsetEnvironment', 'as', '5', 'NODE_OPTIONS', 'NODE_PATH', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'LD_AUDIT'],
         ['ExecStartEx', 'a(sasas)', '1', argv[0], String(argv.length), ...argv, '1', 'no-env-expand']]
-      await this.checkCapacity();this.dependencies.assertOwner()
+      stage = 'verify_capacity';await this.checkCapacity();this.dependencies.assertOwner()
       assertCurrent()
+      stage = 'persist_starting'
       this.save({ ...this.record, phase: 'starting', launch })
+      stage = 'dispatch_start'
       await command('/usr/bin/busctl', ['--system', '--', 'call', 'org.freedesktop.systemd1', '/org/freedesktop/systemd1', 'org.freedesktop.systemd1.Manager',
         'StartTransientUnit', 'ssa(sv)a(sa(sv))', launch.unit, 'fail', String(p.length), ...p.flat(), '0'])
       const deadline = Date.now() + c.wait_ms
       do {
         this.dependencies.assertOwner()
-        const birth = await this.observeBirth(launch)
-        if (birth) { this.save({ ...this.record, phase: 'running', birth });return structuredClone(birth) }
+        const birth = await this.observeBirth(launch, value => { stage = value })
+        if (birth) { stage = 'persist_running';this.save({ ...this.record, phase: 'running', birth });return structuredClone(birth) }
         if (Date.now() >= deadline) break
         await new Promise(resolve => setTimeout(resolve, 50))
       } while (true)
-      return unknown()
+      reason = 'DEADLINE_EXCEEDED';return unknown()
+    } catch (error) {
+      this.diagnose('start_core', stage, error, reason);throw error
     } finally { this.pendingController = undefined;this.busy = false }
   }
 
   async stop(startup_id: string): Promise<void> {
     if (this.busy || this.blocked || !this.record.birth || this.record.launch?.startup_id !== startup_id) return unavailable()
     this.busy = true
+    let stage: LinuxExecutionManagedCoreDiagnostic['stage'] = 'observe_original'
+    let reason: LinuxExecutionManagedCoreDiagnostic['reason'] | undefined
     try {
       const launch = this.record.launch!, birth = this.record.birth
       if (this.record.phase === 'starting' || this.record.phase === 'running') {
         // Withdraw authority durably before asking the original unit to stop.
-        this.save({ ...this.record, phase: 'stopping' })
+        stage = 'persist_stopping';this.save({ ...this.record, phase: 'stopping' })
+        stage = 'observe_original'
         const actual = await facts(launch.unit);this.dependencies.assertOwner()
-        if (this.collected(birth, actual)) { this.save({ ...this.record, phase: 'idle', launch: null, birth: null });return }
+        if (this.collected(birth, actual)) { stage = 'persist_idle';this.save({ ...this.record, phase: 'idle', launch: null, birth: null });return }
         const directory = '/sys/fs/cgroup' + birth.cgroup_path
         if (!this.originalManager(actual, launch) || actual.get('InvocationID') !== birth.identity.invocation_id
           || actual.get('ControlGroup') !== birth.cgroup_path || actual.get('MainPID') !== String(birth.controller.pid)
@@ -224,22 +236,26 @@ export class LinuxExecutionManagedCoreLauncher {
           || !isDeepStrictEqual(this.dependencies.native.inspectProcessArguments(birth.controller.pid), [this.configuration.node, this.configuration.controller_entry])
           || read('/proc/sys/kernel/random/boot_id', 64) !== birth.identity.boot_id
           || fs.statSync(directory, { bigint: true }).ino.toString() !== birth.identity.cgroup_inode
-          || read('/proc/' + birth.controller.pid + '/cgroup', 1024) !== '0::' + birth.cgroup_path) return unknown()
+          || read('/proc/' + birth.controller.pid + '/cgroup', 1024) !== '0::' + birth.cgroup_path) { reason = 'IDENTITY_UNVERIFIED';return unknown() }
         protectedPath(directory, true)
+        stage = 'dispatch_stop'
         await command('/usr/bin/systemctl', ['stop', '--no-block', launch.unit])
       } else if (this.record.phase !== 'stopping') return unavailable()
       const deadline = Date.now() + this.configuration.wait_ms
+      stage = 'observe_stopped'
       do {
         this.dependencies.assertOwner()
         const actual = await facts(launch.unit, true)
         this.dependencies.assertOwner()
         if (this.collected(birth, actual)) {
-          this.save({ ...this.record, phase: 'idle', launch: null, birth: null });return
+          stage = 'persist_idle';this.save({ ...this.record, phase: 'idle', launch: null, birth: null });return
         }
         if (Date.now() >= deadline) break
         await new Promise(resolve => setTimeout(resolve, 50))
       } while (true)
-      return unknown()
+      reason = 'DEADLINE_EXCEEDED';return unknown()
+    } catch (error) {
+      this.diagnose('stop_core', stage, error, reason);throw error
     } finally { this.busy = false }
   }
 
@@ -323,11 +339,14 @@ export class LinuxExecutionManagedCoreLauncher {
       this.configuration.node, this.configuration.controller_entry, this.configuration.core_entry)
     return verifier.verifyController(controller, birth.instance_id) ? birth : null
   }
-  private async observeBirth(launch: LinuxExecutionManagedCoreLaunch): Promise<LinuxExecutionManagedCoreBirth | null> {
+  private async observeBirth(launch: LinuxExecutionManagedCoreLaunch,
+    stage: (value: LinuxExecutionManagedCoreDiagnostic['stage']) => void): Promise<LinuxExecutionManagedCoreBirth | null> {
+    stage('observe_controller')
     const birth = await this.observeController(launch)
     if (!birth) return null
     if (this.record.birth && !isDeepStrictEqual(this.record.birth, birth)) return unknown()
-    if (!this.record.birth) this.save({ ...this.record, birth })
+    if (!this.record.birth) { stage('persist_controller');this.save({ ...this.record, birth }) }
+    stage('observe_core')
     this.dependencies.assertOwner()
     this.pendingController = this.record.birth!
     const controller = birth.controller, directory = '/sys/fs/cgroup' + birth.cgroup_path
@@ -340,6 +359,17 @@ export class LinuxExecutionManagedCoreLauncher {
       if (peer?.parent === controller.pid && verifier.verify(peer, birth.instance_id)) return birth
     }
     return null
+  }
+  private diagnose(operation: LinuxExecutionManagedCoreDiagnostic['operation'], stage: LinuxExecutionManagedCoreDiagnostic['stage'],
+    error: unknown, reason?: LinuxExecutionManagedCoreDiagnostic['reason']): void {
+    try {
+      const code = (error as { code?: unknown } | null)?.code
+      const observed = code === 'NOT_READY' || code === 'CAPACITY_WAIT' || code === 'OUTCOME_UNKNOWN' ? code : 'OPERATION_FAILED'
+      const result: unknown = this.dependencies.diagnose?.({ operation, uid: this.configuration.account.uid,
+        startup_id: this.record.launch?.startup_id ?? null, phase: this.record.phase, stage,
+        reason: this.blocked ? 'PERSISTENCE_FAILED' : reason ?? observed })
+      if (result && typeof (result as PromiseLike<unknown>).then === 'function') void Promise.resolve(result).catch(() => {})
+    } catch { /* Diagnostic failure must not replace the original protected operation result. */ }
   }
   private save(value: LinuxExecutionManagedCoreRecord): void {
     this.dependencies.assertOwner()
