@@ -133,17 +133,20 @@ static fs::path ExecutionPayload() {
   return root;
 }
 
-[[noreturn]] static void RunExecutionService() {
+[[noreturn]] static void RunExecutionService(const std::string& role) {
   const auto root = ExecutionPayload();
-  std::string node = root / ".product-runtime/node/bin/node", entry = root / "scripts/execution-service.mjs";
+  std::string node = root / ".product-runtime/node/bin/node", entry = root / (role == "control" ? "scripts/execution-service.mjs" : "scripts/execution-platform-bootstrap.mjs");
+  ExecutionPath(entry, false);
   if (chdir("/")) throw std::runtime_error("Cannot enter execution service working directory");
   umask(0077);
   if (syscall(SYS_close_range, 3u, ~0u, 0u)) throw std::runtime_error("Execution service requires kernel close_range support");
   char home[] = "HOME=/var/lib/crabot-execution", environmentPath[] = "PATH=/usr/sbin:/usr/bin:/sbin:/bin";
   char language[] = "LANG=C.UTF-8", required[] = "CRABOT_PRODUCT_REQUIRED=1";
   char* environment[]{home, environmentPath, language, required, nullptr};
-  char* arguments[]{node.data(), entry.data(), nullptr};
-  execve(node.c_str(), arguments, environment);
+  std::vector<char*> arguments{node.data(), entry.data()};
+  if (role != "control") arguments.push_back(const_cast<char*>(role.c_str()));
+  arguments.push_back(nullptr);
+  execve(node.c_str(), arguments.data(), environment);
   throw std::runtime_error("Cannot execute the fixed execution service Node");
 }
 #endif
@@ -164,7 +167,8 @@ static std::wstring Quote(const std::wstring& text) {
 static BOOL WINAPI ConsoleSignal(DWORD signal) { return signal == CTRL_C_EVENT || signal == CTRL_BREAK_EVENT; }
 int wmain(int argc, wchar_t** argv) {
   try {
-    if (argc > 1 && std::wstring(argv[1]) == L"_execution-service") throw std::runtime_error("Execution service requires Linux root");
+    if (argc > 1 && (std::wstring(argv[1]) == L"_execution-service" || std::wstring(argv[1]) == L"_execution-server"
+      || std::wstring(argv[1]) == L"_execution-uplink")) throw std::runtime_error("Execution service requires Linux root");
     auto root = Payload(), node = root / L".product-runtime/node/node.exe";
     if (!SetEnvironmentVariableW(L"CRABOT_PRODUCT_REQUIRED", L"1")) throw std::runtime_error("Cannot select bundled runtime");
     if (!fs::is_regular_file(node)) throw std::runtime_error("Bundled Node is missing");
@@ -189,10 +193,10 @@ int wmain(int argc, wchar_t** argv) {
 #else
 int main(int argc, char** argv) {
   try {
-    if (argc > 1 && std::string(argv[1]) == "_execution-service") {
+    if (argc > 1 && (std::string(argv[1]) == "_execution-service" || std::string(argv[1]) == "_execution-server" || std::string(argv[1]) == "_execution-uplink")) {
       if (argc != 2) throw std::runtime_error("Execution service does not accept caller arguments");
 #ifdef __linux__
-      RunExecutionService();
+      RunExecutionService(std::string(argv[1]) == "_execution-service" ? "control" : std::string(argv[1]) == "_execution-server" ? "server" : "uplink");
 #else
       throw std::runtime_error("Execution service requires Linux root");
 #endif

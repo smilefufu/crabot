@@ -1,0 +1,99 @@
+import fs from 'node:fs'
+import { spawn } from 'node:child_process'
+import { EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
+import { afterEach, expect, it, vi } from 'vitest'
+import { observeLinuxExecutionWorkspaceAnchor, prepareLinuxExecutionWorkspaceAnchor } from './execution-linux-workspace-anchor.js'
+
+vi.mock('node:child_process', () => ({ spawn: vi.fn() }))
+const children: Array<EventEmitter> = [], operations: Promise<void>[] = []
+afterEach(async () => {
+  for (const child of children.splice(0)) child.emit('exit', 1, null)
+  await Promise.allSettled(operations.splice(0));vi.useRealTimers();vi.restoreAllMocks()
+})
+const binding = { source: '/home/one/data/mcp-workspace', target: '/run/crabot/workspace/one', uid: 62001, gid: 62001 }
+
+function kernelFixture() {
+  vi.spyOn(process, 'platform', 'get').mockReturnValue('linux')
+  vi.spyOn(process, 'getuid').mockReturnValue(0);vi.spyOn(process, 'geteuid').mockReturnValue(0)
+  let mounted = false, next = 10
+  const fds = new Map<number, { source: boolean; offset: number; mountinfo: boolean }>()
+  const stats = (source: boolean, big: boolean) => {
+    const number = (v: number) => big ? BigInt(v) : v
+    return { uid: number(source ? 62001 : 0), gid: number(source ? 62001 : 0), mode: number(source ? 0o40700 : 0o40755),
+      dev: number(1), ino: number(source ? 111 : 222), isDirectory: () => true, isSymbolicLink: () => false }
+  }
+  vi.spyOn(fs, 'openSync').mockImplementation(file => {
+    const fd = next++;fds.set(fd, { source: String(file).endsWith('/mcp-workspace'), offset: 0, mountinfo: String(file) === '/proc/self/mountinfo' });return fd
+  })
+  vi.spyOn(fs, 'closeSync').mockImplementation(fd => { fds.delete(fd) })
+  vi.spyOn(fs, 'fstatSync').mockImplementation(((fd: number) => stats(fds.get(fd)!.source, true)) as any)
+  vi.spyOn(fs, 'lstatSync').mockImplementation(((file: string, options?: { bigint?: boolean }) => {
+    const target = file === binding.target, value = stats(target && mounted, options?.bigint ?? false)
+    if (target && !mounted) value.mode = options?.bigint ? 0o40700n : 0o40700
+    return value
+  }) as any)
+  vi.spyOn(fs, 'readdirSync').mockReturnValue([] as any)
+  vi.spyOn(fs, 'readSync').mockImplementation(((fd: number, buffer: Buffer, offset: number, length: number) => {
+    const state = fds.get(fd)!, bytes = Buffer.from(mounted ? '111 222 0:1 / ' + binding.target + ' rw,nodev,nosuid - ext4 /dev/vda rw\n' : '')
+    const count = Math.min(length, bytes.length - state.offset)
+    bytes.copy(buffer, offset, state.offset, state.offset + count);state.offset += count;return count
+  }) as any)
+  vi.mocked(spawn).mockImplementation((() => {
+    const child = Object.assign(new EventEmitter(), { pid: 321, stdout: new PassThrough(), stderr: new PassThrough(), kill: vi.fn(() => false) })
+    children.push(child);return child
+  }) as any)
+  const prepare = () => { const p = prepareLinuxExecutionWorkspaceAnchor(binding, () => {});void p.catch(() => {});operations.push(p);return p }
+  return { prepare, mounted: () => { mounted = true } }
+}
+
+it.each(['platform', 'uid', 'gid', 'relative', 'traversal', 'same'] as const)('rejects invalid %s before opening a directory or invoking mount', async change => {
+  vi.spyOn(process, 'platform', 'get').mockReturnValue(change === 'platform' ? 'darwin' : 'linux')
+  vi.spyOn(process, 'getuid').mockReturnValue(0);vi.spyOn(process, 'geteuid').mockReturnValue(0)
+  const value = { ...binding }
+  if (change === 'uid') value.uid = 0
+  if (change === 'gid') value.gid = -1
+  if (change === 'relative') value.source = 'relative'
+  if (change === 'traversal') value.source = '/home/one/../other'
+  if (change === 'same') value.target = value.source
+  const open = vi.spyOn(fs, 'openSync')
+  expect(() => observeLinuxExecutionWorkspaceAnchor(value, () => {})).toThrow('NOT_READY')
+  await expect(prepareLinuxExecutionWorkspaceAnchor(value, () => {})).rejects.toHaveProperty('code', 'NOT_READY')
+  expect(open).not.toHaveBeenCalled();expect(spawn).not.toHaveBeenCalled()
+})
+
+it('preserves the original Root ownership rejection before touching any path', async () => {
+  vi.spyOn(process, 'platform', 'get').mockReturnValue('linux')
+  vi.spyOn(process, 'getuid').mockReturnValue(0);vi.spyOn(process, 'geteuid').mockReturnValue(0)
+  const original = new Error('original owner lost'), current = () => { throw original }, open = vi.spyOn(fs, 'openSync')
+  expect(() => observeLinuxExecutionWorkspaceAnchor(binding, current)).toThrow(original)
+  await expect(prepareLinuxExecutionWorkspaceAnchor(binding, current)).rejects.toBe(original)
+  expect(open).not.toHaveBeenCalled();expect(spawn).not.toHaveBeenCalled()
+})
+
+it('keeps a timed-out mount producer unknown until actual exit, without replaying bind or remount', async () => {
+  vi.useFakeTimers();const f = kernelFixture(), original = f.prepare()
+  const rejected = expect(original).rejects.toHaveProperty('code', 'OUTCOME_UNKNOWN')
+  f.mounted();await vi.advanceTimersByTimeAsync(5000);await rejected
+  expect(observeLinuxExecutionWorkspaceAnchor(binding, () => {})).toBe(false)
+  await expect(f.prepare()).rejects.toHaveProperty('code', 'OUTCOME_UNKNOWN')
+  expect(spawn).toHaveBeenCalledOnce()
+  children[0].emit('exit', 0, null)
+  expect(observeLinuxExecutionWorkspaceAnchor(binding, () => {})).toBe(true)
+  expect(spawn).toHaveBeenCalledOnce()
+})
+
+it('passes only pinned source fd 3 to internal mount and publishes after both original commands exit', async () => {
+  const f = kernelFixture(), original = f.prepare()
+  expect(observeLinuxExecutionWorkspaceAnchor(binding, () => {})).toBe(false)
+  f.mounted();children[0].emit('exit', 0, null)
+  for (let n = 0; n < 5; n++) await Promise.resolve()
+  expect(spawn).toHaveBeenCalledTimes(2)
+  for (const call of vi.mocked(spawn).mock.calls) expect(call[1]).toEqual(expect.arrayContaining(['--internal-only', '--no-mtab', '--no-canonicalize']))
+  const first = vi.mocked(spawn).mock.calls[0] as any[]
+  expect(first[1]).toContain('/proc/self/fd/3');expect(first[1]).not.toContain(binding.source)
+  expect(first[2].stdio[3]).toBeTypeOf('number')
+  expect(observeLinuxExecutionWorkspaceAnchor(binding, () => {})).toBe(false)
+  children[1].emit('exit', 0, null);await original
+  expect(observeLinuxExecutionWorkspaceAnchor(binding, () => {})).toBe(true)
+})

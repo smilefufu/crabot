@@ -77,6 +77,29 @@ function fixture() {
     keep:()=>{keepFragment=true},failStop:()=>{stopFailure=true},alterOutput:(change:(output:string)=>string)=>{showOutput=change}}
 }
 
+describe('Linux persistent workspace without a disk quota prerequisite',()=>{
+  function workspace() {
+    const f=fixture(),volume='/run/cqresources/workspaces',location={volume,path:volume+'/original'}
+    f.nodes.set(volume,f.directory)
+    f.nodes.set(location.path,{...f.directory,uid:62001,gid:62001,mode:0o40700} as fs.Stats)
+    const verify=()=>Reflect.get(f.resources,'workspace').call(f.resources,{uid:62001,gid:62001},location)
+    return {...f,location,verify}
+  }
+  it('accepts the original protected private directory without a dedicated mount or capacity probe',()=>{
+    const f=workspace(),stat=vi.spyOn(fs,'statfsSync').mockImplementation(()=>{throw new Error('persistent disk quota must not be required')})
+    expect(f.verify).not.toThrow();expect(stat).not.toHaveBeenCalled();expect(f.commands).toEqual([])
+  })
+  it.each(['owner','group','permission','ancestor','replacement'] as const)('still rejects changed %s without OS mutation',change=>{
+    const f=workspace(),original=f.nodes.get(f.location.path)!
+    if(change==='owner')f.nodes.set(f.location.path,{...original,uid:62002} as fs.Stats)
+    if(change==='group')f.nodes.set(f.location.path,{...original,gid:62002} as fs.Stats)
+    if(change==='permission')f.nodes.set(f.location.path,{...original,mode:0o40755} as fs.Stats)
+    if(change==='ancestor')f.nodes.set(f.location.volume,{...f.directory,mode:0o40777} as fs.Stats)
+    if(change==='replacement')vi.mocked(fs.realpathSync).mockImplementation(file=>String(file)===f.location.path?'/other-user':String(file))
+    expect(f.verify).toThrow('NOT_READY');expect(f.commands).toEqual([])
+  })
+})
+
 describe('Linux execution transient unit retirement',()=>{
   it('seals only after original task definitions disappear and completes only after the domain is terminal',async()=>{
     const f=fixture()

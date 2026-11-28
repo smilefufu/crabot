@@ -1,0 +1,68 @@
+import { describe, expect, it } from 'vitest'
+import { parseLinuxExecutionInstalledProfile, type LinuxExecutionInstalledProfile } from './execution-installed-profile.js'
+import { renderLinuxExecutionUnits } from './execution-installed-units.js'
+
+// Parser fixture only. These numbers are not a qualified deployment profile.
+function profile(): LinuxExecutionInstalledProfile {
+  const budget = (memory_bytes: number, pids: number) => ({ memory_bytes, pids, nano_cpus: 1000000000 })
+  const wire = { connections: 16, connectionsPerUid: 4, inFlight: 8, inFlightPerUid: 2, inFlightPerConnection: 2,
+    frameBytes: 65536, pendingBytes: 131072, requestMs: 90000, idleMs: 120000, requestsPerSecond: 100, requestsPerUidSecond: 20 }
+  return { version: 1, arch: 'arm64', image: 'sha256:' + 'a'.repeat(64), capacity: { memory_bytes: 1024, pids: 200 },
+    platform: budget(2048, 400), infrastructure: budget(768, 120), helpers: budget(128, 32), work_parent: budget(768, 128),
+    core_budget: budget(256, 64), work_baseline: { memory_bytes: 32, pids: 2 }, work_slots_per_instance: 2,
+    sandbox_infrastructure: budget(128, 16), services: { control: budget(128, 24), anchor: budget(32, 4), engine: budget(256, 32),
+      server: budget(128, 24), uplink: budget(32, 4) }, helper_budget: { ...budget(64, 8), timeout_ms: 30000 }, helper_concurrency: 2,
+    slots_max_bytes: 32768, core_wait_ms: 90000, state_limits: { database_bytes: 1048576, journal_bytes: 2097152, record_bytes: 32768,
+      records: 256, transaction_bytes: 131072, transaction_records: 32, cache_bytes: 65536, busy_ms: 100 },
+    admission: { total: 4, per_instance: 2, wait_ms: 1000 }, wire: { control: { ...wire }, startup: { ...wire } },
+    workload: { work: { ...budget(512, 64), nano_cpus: 500000000 }, auxiliary: { ...budget(128, 16), nano_cpus: 500000000 }, runtime_bytes: 64 } }
+}
+
+describe('sealed execution profile and fixed units', () => {
+  it('copies a closed, finite profile without creating host configuration', () => {
+    const input = profile(), parsed = parseLinuxExecutionInstalledProfile(input)
+    input.services.control.memory_bytes++
+    expect(parsed.services.control.memory_bytes).toBe(128)
+    expect(parsed).not.toBe(input)
+  })
+  it.each(['program', 'path', 'uid', 'api_key'])('refuses employee or machine-specific %s fields', field => {
+    expect(() => parseLinuxExecutionInstalledProfile({ ...profile(), [field]: '/tmp/anything' })).toThrow(/profile/)
+  })
+  it.each([
+    (p: LinuxExecutionInstalledProfile) => { p.platform.memory_bytes = 1024 },
+    (p: LinuxExecutionInstalledProfile) => { p.infrastructure.pids = 16 },
+    (p: LinuxExecutionInstalledProfile) => { p.helpers.memory_bytes = 64 },
+    (p: LinuxExecutionInstalledProfile) => { p.work_parent.memory_bytes = 1024 },
+    (p: LinuxExecutionInstalledProfile) => { p.work_slots_per_instance = 64 },
+    (p: LinuxExecutionInstalledProfile) => { p.workload.auxiliary.pids = 128 },
+    (p: LinuxExecutionInstalledProfile) => { p.workload.runtime_bytes = 1024 },
+    (p: LinuxExecutionInstalledProfile) => { p.services.engine.nano_cpus = 10000001 },
+    (p: LinuxExecutionInstalledProfile) => { p.state_limits.database_bytes = 12345 },
+    (p: LinuxExecutionInstalledProfile) => { p.wire.control.pendingBytes = 65536 },
+    (p: LinuxExecutionInstalledProfile) => { p.wire.startup.inFlightPerUid = 1;p.wire.startup.inFlightPerConnection = 1 },
+    (p: LinuxExecutionInstalledProfile) => { p.wire.startup.connectionsPerUid = 1 },
+  ])('rejects an uncovered or unrepresentable budget', change => {
+    const p = profile();change(p)
+    expect(() => parseLinuxExecutionInstalledProfile(p)).toThrow(/profile/)
+  })
+  it('renders only fixed programs in the selected release, with both management and service limits', () => {
+    const root = '/opt/crabot/releases/' + 'b'.repeat(64), units = renderLinuxExecutionUnits(root, profile(), root + '/python/bin/python3')
+    expect(units.control).toContain('ExecStart=:"' + root + '/bin/crabot" "_execution-service"')
+    expect(units.engine).toContain('JoinsNamespaceOf=crabot-execution-network.service')
+    expect(units.engine).toContain('Environment="PATH=' + root + '/.execution-runtime/bin:/usr/sbin:/usr/bin:/sbin:/bin"')
+    expect(units.server).toContain('ExecStart=:"' + root + '/bin/crabot" "_execution-server"')
+    for (const text of Object.values(units)) {
+      expect(text).toContain('MemorySwapMax=0\nTasksMax=')
+      expect(text).toContain('Restart=no\nKillMode=control-group\nSendSIGKILL=no\n')
+      expect(text).toContain('UnsetEnvironment=NODE_OPTIONS NODE_PATH LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT PYTHONPATH PYTHONHOME')
+    }
+  })
+  it('quotes systemd specifiers and refuses paths outside the verified release', () => {
+    const root = '/opt/crabot/percent% space', p = profile()
+    expect(renderLinuxExecutionUnits(root, p, root + '/python')[ 'control' ]).toContain('/opt/crabot/percent%% space/bin/crabot')
+    for (const python of ['/usr/bin/python3', root + '/../python', root + '/python\nUser=other']) {
+      expect(() => renderLinuxExecutionUnits(root, p, python)).toThrow(/Unverified/)
+    }
+    expect(() => renderLinuxExecutionUnits('/opt/first:/user/other', p, '/opt/first:/user/other/python')).toThrow(/Unverified/)
+  })
+})

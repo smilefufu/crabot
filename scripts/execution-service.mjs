@@ -1,0 +1,55 @@
+// Native _execution-service clears the environment/fds and selects this exact release.
+// Keep this prelude free of native and third-party imports until the whole payload is verified.
+import { fileURLToPath } from 'node:url'
+import path from 'node:path'
+import { verifySystemExecutionInstallation } from './lib/system-execution-installation.mjs'
+import product from './lib/product-runtime.cjs'
+
+const root = path.resolve(fileURLToPath(new URL('../', import.meta.url)))
+let stage = 'verify_installation'
+try {
+  if (process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0 || process.argv.length !== 2) throw new Error('unverified invocation')
+  const installed = await verifySystemExecutionInstallation(root)
+  const runtime = product.loadProductRuntime(root, { required: true })
+  if (process.execPath !== installed.programs.node || !runtime.executables.python) throw new Error('unverified runtime')
+  stage = 'load_fixed_components'
+  const [{ default: native }, { SystemRegistry, resolveLinuxAccount }, { assertExecutionStartupAvailable },
+    { listenExecutionServices }, { createInstalledLinuxExecutionServices }] = await Promise.all([
+    import('./lib/process-identity.cjs'), import('./lib/system-registry.mjs'), import('./lib/system-execution-control.mjs'),
+    import('../crabot-core/dist/execution-service-listener.js'), import('../crabot-core/dist/execution-installed-runtime.js'),
+  ])
+  const registry = new SystemRegistry(), uplink = resolveLinuxAccount('crabot-execution-uplink')
+  stage = 'recover_original_platform'
+  const service = await listenExecutionServices(native, (generation, assertOwner) => createInstalledLinuxExecutionServices({ root,
+    programs: installed.programs, python: runtime.executables.python, native, registry, uplink,
+    qualifyInstallation: async () => (await verifySystemExecutionInstallation(root)).core_id === installed.core_id,
+    assertAvailable: (peer, uid, method) => assertExecutionStartupAvailable(peer, uid, method, { registry, inspect: native.inspectProcess, root }),
+  }, generation, assertOwner))
+  const keepAlive = setInterval(() => {}, 1000)
+  let closing = false
+  const close = () => {
+    if (closing) return
+    closing = true
+    void service.close().then(() => clearInterval(keepAlive), () => {
+      // Do not force exit and release the writer lock while original callbacks may remain.
+      console.error('[crabot-execution] shutdown_unsettled；保留原平台写权，请管理员检查原服务及未收口操作。')
+      process.exitCode = 1
+    })
+  }
+  process.once('SIGTERM', close);process.once('SIGINT', close)
+  console.log('[crabot-execution] 已发布受保护的本机控制入口；业务仍逐次核验。')
+} catch (error) {
+  const repairs = {
+    verify_platform: '检查 Linux real/effective root 与固定受管入口。',
+    verify_capacity_profile: '检查当前完整发行的 execution-profile.json、架构及预算覆盖，使用匹配完整安装包修复。',
+    read_original_platform_identity: '检查 /var/lib/crabot-execution 内原 object-capacity.json、platform-key.json 和 uplink-account.json 的身份与私有权限；不重建原凭据。',
+    verify_fixed_services: '检查固定 control/network/engine/server/uplink 服务定义、原 MainPID/InvocationID 和实际限额；不借接替换进程。',
+    verify_object_capacity: '检查 cgroup v2 原硬限额、对象计数及 Root 单元遗留进程；未知原生产者未退出时不要启动第二份。',
+    recover_original_sql: '检查原 execution-state.sqlite、权限、空间及匹配 SQLite native；缺失或损坏时保留原库与备份，不建立空库。',
+    assemble_control_graph: '检查原账号绑定、control/work 位及未收口记录，按本人阶段诊断修复；不清账或重放业务。',
+  }
+  const detail = Object.hasOwn(repairs, error?.root_stage) ? error.root_stage : stage
+  console.error('[crabot-execution] ' + detail + ' 失败；未放行新业务。' + (repairs[detail] ?? '请检查当前所选完整发行和固定组件。')
+    + '只读排查：journalctl -u crabot-execution.service -n 80 --no-pager。修复后显式重试并重新核验，不自动重放。')
+  process.exitCode = 1
+}

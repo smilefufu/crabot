@@ -69,6 +69,18 @@ test('foreign bindings and unknown mutation outcomes are not success or automati
     assert.equal(called, 1);assert.equal(closed, 1)
   }
 })
+test('an uncertain Core operation points the administrator to private stage and repair details without replay', async () => {
+  let called = 0
+  await assert.rejects(requestSystemExecution(entry, { method: 'stop_core', startup_id }, { open: async () => ({
+    call: async () => { called++;throw Object.assign(new Error('private backend body'), { code: 'OUTCOME_UNKNOWN' }) }, close: () => {},
+  }) }), error => {
+    assert.match(error.message, /管理员.*core-diagnostics\.json/)
+    assert.match(error.message, /UID 62001/);assert.match(error.message, /阶段.*修复/)
+    assert.doesNotMatch(error.message, /private backend body|systemctl restart|chmod/)
+    return true
+  })
+  assert.equal(called, 1)
+})
 test('a root-verified controller proof binds maintenance to this UID and current deployment', () => {
   const record = { schema_version: 1, phase: 'running', operation: 'upgrade', current_uid: entry.uid, boot_id: 'boot', allow_start: { uid: entry.uid, core_id: 'c'.repeat(64) } }
   const context = { entry, coreId: 'c'.repeat(64), bootId: 'boot', cgroup: '0::/crabot.slice/unique.service', managedController: { verified: true, instance_id, startup_id } }

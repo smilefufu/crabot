@@ -13,19 +13,17 @@ import { LinuxExecutionObserver, linuxExecutionDomainLimit, type LinuxExecutionM
 import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
 import { LinuxExecutionSlots } from './execution-linux-slots.js'
 import { LinuxExecutionResourceSupervisor } from './execution-linux-resource-supervisor.js'
+import type { LinuxExecutionControlBudget } from './execution-managed-core-types.js'
 
-interface RoleBudget {memory_bytes:number;nano_cpus:number;pids:number}
+type RoleBudget = LinuxExecutionControlBudget
 export interface LinuxExecutionProfile {
-  work:RoleBudget
-  auxiliary:RoleBudget
-  disk_bytes:number
+  work:LinuxExecutionControlBudget
+  auxiliary:LinuxExecutionControlBudget
   runtime_bytes:number
 }
 export interface LinuxExecutionWorkspace {
   path:string
   volume:string
-  max_bytes:number
-  max_inodes:number
 }
 export interface LinuxExecutionAccount {
   uid:number
@@ -101,11 +99,11 @@ function mountFact(directory:string):{device:string;root:string;type:string;opti
   if(found.length>1||found.length===1&&found[0].root!=='/')throw new ExecutionControlError('NOT_READY')
   return found[0]??null
 }
-function boundedVolume(directory:string,bytes:number,inodes:number,type:'tmpfs'|'persistent'):void {
+function boundedVolume(directory:string,bytes:number,inodes:number):void {
   if(!integer(bytes)||!integer(inodes))throw new ExecutionControlError('NOT_READY')
   const mounted=mountFact(directory),info=fs.statfsSync(directory,{bigint:true})
   if(!mounted)throw new ExecutionControlError('NOT_READY')
-  if(type==='tmpfs'?mounted.type!=='tmpfs':!['ext4','xfs'].includes(mounted.type))throw new ExecutionControlError('NOT_READY')
+  if(mounted.type!=='tmpfs')throw new ExecutionControlError('NOT_READY')
   if(!mounted.options.includes('nodev')||!mounted.options.includes('nosuid')||!mounted.options.includes('rw')
     ||info.blocks<=0n||info.blocks*info.bsize>BigInt(bytes)||info.files<=0n||info.files>BigInt(inodes))throw new ExecutionControlError('NOT_READY')
 }
@@ -145,7 +143,7 @@ export class LinuxExecutionResources implements OpenSandboxResources {
     }
     const aggregate={memory_bytes:profile.work.memory_bytes+profile.auxiliary.memory_bytes,nano_cpus:profile.work.nano_cpus+profile.auxiliary.nano_cpus,pids:profile.work.pids+profile.auxiliary.pids}
     if(!Object.values(aggregate).every(integer)||aggregate.memory_bytes>account.parent.memory_bytes||aggregate.pids>account.parent.pids)throw new ExecutionControlError('NOT_READY')
-    if(!integer(profile.disk_bytes)||!integer(profile.runtime_bytes)||profile.runtime_bytes>profile.auxiliary.memory_bytes)throw new ExecutionControlError('NOT_READY')
+    if(!integer(profile.runtime_bytes)||profile.runtime_bytes>profile.auxiliary.memory_bytes)throw new ExecutionControlError('NOT_READY')
     // Capture trusted values before waiting for admission, rather than consulting a mutable caller later.
     const work={...profile.work},auxiliary={...profile.auxiliary},owner={...context.owner},uid=account.uid,gid=account.gid
     const captured={...profile,work,auxiliary},selected={...workspace},parent={...account.parent}
@@ -175,7 +173,7 @@ export class LinuxExecutionResources implements OpenSandboxResources {
       const token=randomBytes(32).toString('hex'),execdToken=randomBytes(32).toString('hex')
       const volume=(name:string,source:string,mountPath:string,readOnly=false)=>({name,host:{path:source},mountPath,readOnly})
       const body={image:{uri:this.installation.image},platform:{os:'linux',arch:this.installation.arch},
-        resourceLimits:{memory:String(work.memory_bytes),cpu:String(work.nano_cpus/1000000000),disk:String(captured.disk_bytes)},
+        resourceLimits:{memory:String(work.memory_bytes),cpu:String(work.nano_cpus/1000000000)},
         entrypoint:['/opt/crabot-runtime/bin/node','/opt/crabot-runtime/bridge/execution-bridge-main.js'],
         networkPolicy:{defaultAction:'deny',egress:[]},
         env:{HOME:'/var/empty',PATH:'/opt/crabot-runtime/bin:/usr/local/bin:/usr/bin:/bin',LANG:'C.UTF-8',EXECD_INIT:'1',EXECD_ENVS:'/tmp/crabot-execd.env',
@@ -279,7 +277,7 @@ export class LinuxExecutionResources implements OpenSandboxResources {
       if(!fs.existsSync(target))continue
       protectedDirectory(target)
       if(mountFact(target)) {
-        boundedVolume(target,bytes,inodes,'tmpfs')
+        boundedVolume(target,bytes,inodes)
         const scope=this.preparationScope(record)
         await preparationCommand(scope,'/usr/bin/umount',['--',target])
       }
@@ -438,7 +436,7 @@ export class LinuxExecutionResources implements OpenSandboxResources {
   }
   private async mountTmpfs(directory:string,bytes:number,inodes:number,noexec:boolean,scope:PreparationScope):Promise<void> {
     await preparationCommand(scope,'/usr/bin/mount',['-t','tmpfs','-o','size='+bytes+',nr_inodes='+inodes+',mode=0700,nodev,nosuid'+(noexec?',noexec':''),'tmpfs',directory])
-    protectedDirectory(directory);boundedVolume(directory,bytes,inodes,'tmpfs')
+    protectedDirectory(directory);boundedVolume(directory,bytes,inodes)
   }
   private workspace(account:LinuxExecutionAccount,workspace:LinuxExecutionWorkspace):void {
     protectedDirectory(workspace.volume)
@@ -446,7 +444,6 @@ export class LinuxExecutionResources implements OpenSandboxResources {
     protectedDirectory(path.dirname(workspace.path))
     const info=fs.lstatSync(workspace.path)
     if(!info.isDirectory()||info.uid!==account.uid||info.gid!==account.gid||info.mode&0o077)throw new ExecutionControlError('NOT_READY')
-    boundedVolume(workspace.volume,workspace.max_bytes,workspace.max_inodes,'persistent')
   }
   private mounts(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan,role:'work'|'auxiliary'):LinuxExecutionMount[] {
     const directory=this.directory(record),request=JSON.parse(plan.request_json)
@@ -471,8 +468,8 @@ export class LinuxExecutionResources implements OpenSandboxResources {
     if(registered.length!==1)throw new ExecutionControlError('NOT_READY')
     this.workspace(account,registered[0])
     const directory=this.directory(record)
-    boundedVolume(path.join(directory,'io'),1048576,128,'tmpfs')
-    boundedVolume(path.join(directory,'runtime'),this.runtimeBytes(plan),2048,'tmpfs')
+    boundedVolume(path.join(directory,'io'),1048576,128)
+    boundedVolume(path.join(directory,'runtime'),this.runtimeBytes(plan),2048)
   }
   private runtimeBytes(plan:OpenSandboxExecutionPlan):number {
     // The fixed per-domain runtime volume cannot exceed its already committed auxiliary budget.

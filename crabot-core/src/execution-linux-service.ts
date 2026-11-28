@@ -33,6 +33,7 @@ import { LinuxExecutionInstanceProvisioner } from './execution-linux-instance-pr
 import type { LinuxExecutionAccount } from './execution-linux-resources.js'
 import { LinuxExecutionObjectCapacity } from './execution-linux-object-capacity.js'
 import type { LinuxExecutionManagedCoreDiagnostic } from './execution-managed-core-types.js'
+import { ExecutionManagedCoreDiagnostics } from './execution-managed-core-diagnostics.js'
 
 type CoreConfiguration = ConstructorParameters<typeof LinuxExecutionManagedCoreLauncher>[0]
 type Account = CoreConfiguration['account']
@@ -53,7 +54,7 @@ interface SharedConfiguration {
   admission: { total: number; per_instance: number; wait_ms: number }
   wire: { control: ExecutionControlLimits; startup: ExecutionControlLimits }
 }
-type Configuration = SharedConfiguration & { state_limits: ExecutionPlatformStoreLimits }
+export type LinuxExecutionServiceConfiguration = SharedConfiguration & { state_limits: ExecutionPlatformStoreLimits }
 type LegacyConfiguration = SharedConfiguration & { records: { ledger_bytes: number; domain_bytes: number; slot_bytes: number } }
 type Storage = { kind: 'sqlite'; limits: ExecutionPlatformStoreLimits } | { kind: 'legacy'; records: LegacyConfiguration['records'] }
 interface Dependencies {
@@ -72,7 +73,7 @@ interface Dependencies {
 }
 
 /** The fixed entrypoint calls this only inside listenExecutionServices' OS-lock factory. Recovery loads, never initializes. */
-export async function createLinuxExecutionServices(configuration: Configuration, dependencies: Dependencies, generation: string, assertOwner: () => void) {
+export async function createLinuxExecutionServices(configuration: LinuxExecutionServiceConfiguration, dependencies: Dependencies, generation: string, assertOwner: () => void) {
   return assembleLinuxExecutionServices(configuration, dependencies, generation, assertOwner, { kind: 'sqlite', limits: configuration.state_limits })
 }
 
@@ -109,6 +110,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
     } catch { return false }
   }
   const store = storage.kind === 'sqlite' ? new ExecutionPlatformState(c.state, storage.limits, assertOwner) : undefined
+  const diagnostics = store ? new ExecutionManagedCoreDiagnostics(c.state, assertOwner) : undefined
   let admission: ExecutionResourceAdmission | undefined, platform: ExecutionOpenSandboxClient | undefined, backend: ExecutionOpenSandboxBackend | undefined
   try {
     const ledger = storage.kind === 'sqlite' ? new SqliteExecutionResourceLedger(store!, c.capacity, c.instance_limits, c.baselines)
@@ -151,7 +153,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
           native: d.native, ledger, assertOwner, qualifyInstallation: async () => {
             assertControlProtection();store?.assertAvailable();const qualified = await d.qualifyInstallation()
             assertControlProtection();store?.assertAvailable();return qualified
-          }, verifyAccount,objects, diagnose: d.diagnose,
+          }, verifyAccount,objects, diagnose: value => { diagnostics?.report(value);return d.diagnose?.(value) },
           prepareParent: async (record, launch) => {
             assertControlProtection()
             if (record.baseline_id !== item.baseline_id || !isDeepStrictEqual(launch, item.launch)) throw new ExecutionControlError('NOT_READY')
@@ -265,10 +267,14 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       }) : undefined
     const startup = new ExecutionStartupControl({ native: d.native, accounts, launchers: { get size() { return bindings.size }, get: resolveLauncher }, domains, ledger, slots, coordinator, assertOwner, assertControlProtection,
       prepareInstance: provisioner ? (uid, current) => provisioner.prepare(uid, current) : undefined,
-      assertAvailable: (peer, uid, method) => d.assertAvailable(peer, uid, method) })
+      assertAvailable: (peer, uid, method) => {
+        if (method !== 'stop_core' && diagnostics && !diagnostics.available) throw new ExecutionControlError('NOT_READY')
+        return d.assertAvailable(peer, uid, method)
+      } })
     const controlServer = new ExecutionControlServer(generation, authority, fd => d.native.inspectPeer(fd), new ExecutionControlDispatch(coordinator), c.wire.control)
     const startupServer = new ExecutionStartupServer(generation, startup, fd => d.native.inspectPeer(fd), c.wire.startup)
     return { control: controlServer, startup: startupServer,
+      get diagnostics_available() { assertOwner();return diagnostics?.available ?? true },
       get management_network_failure(): LinuxExecutionManagementNetwork['lastFailure'] { return network.lastFailure },
       get unavailable_instances() { assertOwner();return [...unavailable].map(([uid, reason_code]) => ({ uid, reason_code })) }, close: async () => {
       try { assertOwner();admission!.close();backend!.close();assertOwner() } finally { store?.close() }

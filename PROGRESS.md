@@ -5,16 +5,16 @@
 - 补上既有设计漏接线：worker task 进入 `closed` 时调用 `removeTerminalShellsByTask`，清该 task 名下终态 shell；7d GC 仍作兜底。
 - 定向验证：`workerBecameClosed` + `cleanupTerminalBackgroundForTask` 相关测试通过。未部署到本机 release 实例（实例此前已手工压库恢复）。
 
-### Harness 安全执行与资源治理：MCP 跨进程已接，Linux 产品全链仍在开发（2026-11-28）
+### Harness 安全执行与资源治理：Root 装配与原 OS 准备已接，产品全链未通过（2026-11-28）
 
 - 已确认[产品设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-24-harness-sandbox-product-design.md)：Linux OpenSandbox＋专用 engine/cgroup v2/私有管理网络，Mac 受管 Linux VM，Windows 原生资格未通过。system 强制保护，user 默认开且本人可明确关闭；支持 root 批量启动。注册上限仍 99，200 仅调度模型。
-- 总账、公平准入、固定工作/control 位、有界 helper 和域协调已实现；B 持续计账，C 仅在实际缩额/持久封存后归还。未知与存储失败保守保留；完整弹性和并发仍待验收；用户已明确暂缓磁盘用量硬限制。
-- 受管 Core 原生出生、CLI/批量 UID 助手、同一 OS 锁双路工厂、SQLite/schema2 与原子在线开通已接分项；坏本人记录隔离本人。研究 OS provider/资格回调不代表正式安装 Root 已完成。
-- 本地 `664287fd` 接 Core Main 可信 MCP 工厂、MM 当前 child/bearer/原生身份及 Agent 敏感 IPC/SDK 字节运输；有限候选/unknown、背压与原候选取消保持。system 的 MCP 环境准备进原工作域，Core 不再探测宿主员工 venv。Root 启停增加固定阶段/原因诊断回调，管理展示及有界持久诊断仍待接。
-- 固定三角色 seccomp/AppArmor 与 engine 无 MAC_ADMIN/NNP 必要读回已接；[实测§53](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)有头、跨桌面拒绝和 renderer 身份分项通过，全机 default 未改；尚非正式 Root 全链资格。
-- [实测§55–56](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)：真实 MCP 同父位 3 任务/两次复用及预设对象容量正确拒绝，C0/B 保留；实际 Core/MM/Admin 同位新代、兄弟连续及新 Root 按原身份停止恢复通过。原失败/unknown 保留，研究 controller 与 not_ready 后端不算完整链。
-- 本次 Core 118、Agent/MCP 64、Shared 27、Admin 3、准备脚本 7、编译 MM 入口 4、真实 MM/IPC 1 项通过；构建/严格类型、4 个正式类型及 scoped diff review 通过。SDK 的 Root/OS、入口的业务 MM 均有明确替身，真实 IPC 使用协议 child；没有新增 VM 全链验收。
-- 顺序保持：先正式 Linux Root→Core→Agent→真实 MCP、原目录权限/挂载、回收/故障恢复，再做管理后台和跨平台。正式 Root 装配、在线 OS 准备/恢复目录、实际 Agent 退出和全入口仍未完成；磁盘配额及其存储迁移已由用户明确暂缓，不再待确认；保留原数据路径，路径隔离与 CPU/内存/PIDs 限制保持。VM 实读 Stopped；无 PR、产品 push、部署/发包，不动业务 Docker 或真实数据。
+- 总账、公平准入、固定 work/control 位及有界 helper 已接；B 持续计账，C 仅在实际缩额/持久封存后归还。完整弹性/容量仍待验收。按用户决定暂缓持久磁盘配额和存储迁移；原路径/权限、CPU/内存/PIDs及 tmpfs 限额保持。
+- 新增固定 Root 装配、闭合发行 profile、五角色模板和三类 native 入口；恢复读原 SQLite/父位身份，未知不补空或借接同名资源。安装/初始化/自启动与匹配完整发行仍未完成，不把代码存在当作正式 Root 已资格。
+- 本地 `664287fd` 的 Core Main→MM 当前 child/bearer→Agent 敏感 IPC/SDK MCP 接线保持，环境准备进入工作域；Root 原生出生/CLI/批量已分项验证。Core 新增每 UID 最近失败的有界私有阶段/修复记录；管理后台展示仍待接。
+- 固定 seccomp/AppArmor、engine 无 MAC_ADMIN/NNP、有头及跨桌面拒绝见[实测§53](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)；同父位 3 任务复用、C0/B 保留及原 Core 停止恢复见§55–56，均未算正式产品全链。
+- [实测§59–60](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)：原目录 FD 锚点/真实 UID 换链与私有诊断 20 项；实际 OS 准备、SQL 完成故障、新 Root 只核原收据恢复 7+11 项；Linux O2 native 三角色拒绝 9 项。兄弟为实际 UID 进程，Core 仍 idle；不是另一真实 Crabot/MCP，编译与运行容量证据分开。
+- 本轮 Core 执行控制 944、CLI/安装 42、固定 Python 策略 17 项通过，Core 构建/新增测试严格类型通过；限定简化后重跑并 review 本次 diff。缺原收据的未知仍保留，原失败、原 SQL/B 和源文件保全；不宣称实际 Agent/MCP 端到端通过。
+- 继续先完成正式 Linux Root→Core→Agent→MCP、回收/故障及全入口，再做后台和跨平台。当前 VM 为 ARM64，完整产品 runtime 仅含 Linux x64 配置，已提出补齐 ARM64 或换 x64 测试环境的选择；未答复前不伪造完整发行。VM 14:09:57 正常停止并实读 Stopped；无 PR、产品 push、部署/发包，不动业务 Docker 或真实数据。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）
 

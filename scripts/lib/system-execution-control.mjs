@@ -72,6 +72,8 @@ export async function assertManagedSystemExecutionReady(root, original, { entry,
 /** Fixed request channel only. It never accepts a program, environment or host path. */
 export async function requestSystemExecution(entry, request, { open = connect } = {}) {
   let client
+  const uid = Number.isSafeInteger(entry.uid) && entry.uid > 0 ? 'UID ' + entry.uid : '本人UID'
+  const rootDiagnostic = '管理员可查看 /var/lib/crabot-execution/core-diagnostics.json 中 ' + uid + ' 的最近失败阶段及修复步骤，并核对 startup_id 和时间；没有对应记录时结合执行控制服务日志排查。'
   try {
     client = await open()
     const result = await client.call({ ...request, uid: entry.uid })
@@ -83,10 +85,12 @@ export async function requestSystemExecution(entry, request, { open = connect } 
       if (request.method === 'prepare_instance') throw systemError('本实例执行设施准备结果尚未确认，注册、数据和已记账额度保留，未自动重发准备或启动业务。请管理员先运行 sudo crabot system status，并查看 journalctl -u crabot-execution.service -n 80 --no-pager 核对原开通阶段；修复后重试原 user add 命令只核验原意图，未知副作用未收口时不能另起一份准备。', 'CRABOT_SYSTEM_SERVICE_UNSETTLED')
       const log = JSON.stringify(path.join(entry.data_dir, 'system-control/system-startup.log')).replace(/[\u007f-\u009f]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'))
       const diagnostic = request.method === 'start_core' ? '若已进入实例启动准备，本人诊断文件为 ' + log + '。' : ''
-      throw systemError('原执行保护操作结果尚未确认，不证明工作已停止或未执行；请先运行 crabot status，不要重复启动或升级。' + diagnostic + '请管理员核验原运行代及未收口工作；状态查询本身不构成退出证明，不自动重放业务。', 'CRABOT_SYSTEM_SERVICE_UNSETTLED')
+      throw systemError('原执行保护操作结果尚未确认，不证明工作已停止或未执行；请先运行 crabot status，不要重复启动或升级。' + diagnostic + rootDiagnostic + '请管理员核验原运行代及未收口工作；状态查询本身不构成退出证明，不自动重放业务。', 'CRABOT_SYSTEM_SERVICE_UNSETTLED')
     }
     if (error?.code === 'STALE_INSTANCE' || error?.code === 'UNAUTHORIZED') throw systemError('执行保护身份或运行代已失效，未操作替换实例。请管理员核对本人注册绑定和原运行代，确认后重新查询状态；不要通过放宽目录权限或切换他人身份重试。', 'CRABOT_SYSTEM_INSTANCE_CHANGED')
-    throw unavailable(error?.code)
+    const failure = unavailable(error?.code)
+    if (['start_core', 'stop_core'].includes(request.method)) failure.message += rootDiagnostic
+    throw failure
   } finally { client?.close() }
 }
 

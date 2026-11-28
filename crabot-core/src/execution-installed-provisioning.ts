@@ -1,0 +1,213 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { execFile } from 'node:child_process'
+import { isDeepStrictEqual } from 'node:util'
+import type { LinuxExecutionInstalledProfile } from './execution-installed-profile.js'
+import type { LinuxExecutionObjectCapacityProfile } from './execution-linux-object-types.js'
+import type { LinuxExecutionInstancePlan, LinuxExecutionPreparedInstance } from './execution-linux-instance-provisioner.js'
+import type { ExecutionInstanceProvision } from './execution-platform-state-types.js'
+import type { LinuxExecutionResourceIdentity } from './execution-domain-types.js'
+import type { ExecutionBackendRoleLimit } from './execution-opensandbox-types.js'
+import type { LinuxExecutionServiceConfiguration, createLinuxExecutionServices } from './execution-linux-service.js'
+import { installedExecutionInstancePlan, installedExecutionInstanceParents } from './execution-installed-catalog.js'
+import { ExecutionPlatformState } from './execution-platform-state.js'
+import { observeLinuxExecutionWorkspaceAnchor, prepareLinuxExecutionWorkspaceAnchor } from './execution-linux-workspace-anchor.js'
+import { ExecutionControlError } from './execution-control-protocol.js'
+import { PrivateExecutionJournal } from './private-execution-journal.js'
+
+type Registry = Parameters<typeof createLinuxExecutionServices>[1]['registry']
+type Account = LinuxExecutionServiceConfiguration['controls'][number]['account']
+const state = '/var/lib/crabot-execution', workspaceRoot = '/run/crabot-execution-workspaces'
+interface Receipt { version: 1; operation_id: string; binding_sha256: string; profile_sha256: string; prepared: LinuxExecutionPreparedInstance }
+const receiptDirectory = state + '/provision-results', receiptMaximum = 65536
+type Stage = 'probe_parents' | 'create_parents' | 'prepare_workspace' | 'verify_original_effects' | 'persist_prepare_receipt' | 'read_original_receipt'
+function diagnose(uid: number, stage: Stage, error: unknown): void {
+  const code = error instanceof ExecutionControlError ? error.code : 'OPERATION_FAILED'
+  let repair: string
+  if (stage === 'persist_prepare_receipt' || stage === 'read_original_receipt') {
+    repair = '检查原 provision-results/u' + uid + '.json、目录权限、可用空间及匹配发行；保留原意图与收据，不重建空记录。'
+  } else if (stage === 'prepare_workspace') {
+    repair = '检查本人原 workspaces/default 的身份、私有权限及原只读挂载事实；不放宽跨用户权限或重复挂载。'
+  } else {
+    repair = '检查原开通意图及本人固定 slice 的 boot、InvocationID、控制组和实际限额；未知副作用不重发，不操作替换单元。'
+  }
+  try { console.error('[crabot-execution] prepare_instance uid=' + uid + ' stage=' + stage + ' code=' + code + '；' + repair) }
+  catch { /* Diagnostic output never replaces the original operation failure. */ }
+}
+const environment = { PATH: '/usr/sbin:/usr/bin:/sbin:/bin', LANG: 'C', SYSTEMD_COLORS: '0', SYSTEMD_PAGER: 'cat' }
+const unknown = (): never => { throw new ExecutionControlError('OUTCOME_UNKNOWN') }
+const properties = ['Id', 'LoadState', 'Transient', 'FragmentPath', 'ControlGroup', 'InvocationID', 'Job', 'Description']
+function read(file: string, max = 4096): string {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+  try {
+    const info = fs.fstatSync(fd)
+    if (!info.isFile() || info.uid !== 0 || info.mode & 0o022) return unknown()
+    const bytes = Buffer.alloc(max + 1);let size = 0, n = 0
+    while (size < bytes.length && (n = fs.readSync(fd, bytes, size, bytes.length - size, null)) > 0) size += n
+    if (size > max) return unknown()
+    return bytes.subarray(0, size).toString('utf8').trim()
+  } finally { fs.closeSync(fd) }
+}
+function protectedDirectory(directory: string): void {
+  if (fs.realpathSync(directory) !== directory) return unknown()
+  for (let current = directory;; current = path.dirname(current)) {
+    const s = fs.lstatSync(current)
+    if (!s.isDirectory() || s.uid !== 0 || s.mode & 0o022) return unknown()
+    if (current === '/') break
+  }
+}
+function absent(file: string): boolean {
+  try { fs.lstatSync(file);return false } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true;throw error }
+}
+function command(file: '/usr/bin/systemctl' | '/usr/bin/busctl', args: string[]): Promise<string> {
+  return new Promise((resolve, reject) => execFile(file, args, { env: environment, cwd: '/', timeout: 5000, maxBuffer: 16384, encoding: 'utf8' },
+    (error, stdout) => error ? reject(new ExecutionControlError('OUTCOME_UNKNOWN')) : resolve(stdout.trim())))
+}
+async function facts(unit: string): Promise<Map<string, string>> {
+  const text = await command('/usr/bin/systemctl', ['--system', '--no-pager', '--no-ask-password', 'show', unit, ...properties.map(p => '--property=' + p)])
+  const rows = new Map<string, string>()
+  for (const line of text.split('\n')) {
+    const i = line.indexOf('='), key = line.slice(0, i)
+    if (i < 1 || !properties.includes(key) || rows.has(key)) return unknown()
+    rows.set(key, line.slice(i + 1))
+  }
+  if (rows.size !== properties.length || rows.get('Id') !== unit || rows.get('Job') !== '') return unknown()
+  return rows
+}
+function kernel(role: ExecutionBackendRoleLimit, identity: LinuxExecutionResourceIdentity, maximum: number, extra = { memory_bytes: 0, pids: 0 }): void {
+  const directory = '/sys/fs/cgroup' + role.cgroup_path
+  protectedDirectory(directory)
+  if (read('/proc/sys/kernel/random/boot_id', 64) !== identity.boot_id || fs.statfsSync(directory, { bigint: true }).type !== 0x63677270n
+    || fs.statSync(directory, { bigint: true }).ino.toString() !== identity.cgroup_inode
+    || read(directory + '/memory.max') !== String(role.memory_bytes + extra.memory_bytes) || read(directory + '/memory.swap.max') !== '0'
+    || read(directory + '/pids.max') !== String(role.pids + extra.pids) || read(directory + '/cgroup.max.descendants') !== String(maximum)) return unknown()
+  const cpu = read(directory + '/cpu.max').split(' ')
+  if (cpu.length !== 2 || cpu.some(n => !/^[1-9][0-9]*$/.test(n))
+    || BigInt(cpu[0]) * 1000000000n !== BigInt(role.nano_cpus) * BigInt(cpu[1])) return unknown()
+  for (let parent = directory;; parent = path.dirname(parent)) {
+    for (const name of ['cgroup.procs', 'cgroup.threads', 'cgroup.subtree_control']) {
+      const s = fs.lstatSync(parent + '/' + name)
+      if (!s.isFile() || s.uid !== 0 || s.mode & 0o022) return unknown()
+    }
+    if (parent === '/sys/fs/cgroup') break
+  }
+}
+
+/** Sole persisted prepare_instance attempt. Unknown partial OS work is observed, never redispatched. */
+export function installedExecutionProvisioning(profile: LinuxExecutionInstalledProfile, objects: LinuxExecutionObjectCapacityProfile,
+  registry: Registry, assertOwner: () => void) {
+  const resolve = (uid: number) => {
+    assertOwner()
+    const account = registry.read().find(a => a.uid === uid)
+    if (!account?.enabled || !isDeepStrictEqual(registry.verifyAccount(account), { uid: account.uid, gid: account.gid, user: account.user, home: account.home })) {
+      throw new ExecutionControlError('NOT_READY')
+    }
+    return installedExecutionInstancePlan(account as Account, profile)
+  }
+  const anchor = (plan: LinuxExecutionInstancePlan) => ({ source: path.join(plan.account.data_dir, 'workspaces/default'),
+    target: path.join(workspaceRoot, plan.instance_id), uid: plan.account.uid, gid: plan.account.gid })
+  const verify = async (plan: LinuxExecutionInstancePlan, value: LinuxExecutionPreparedInstance, current: () => void) => {
+    current()
+    const parents = installedExecutionInstanceParents(plan, profile)
+    if (value.control.baseline_id !== plan.control_baseline_id || value.control.instance_id !== plan.instance_id || value.control.uid !== plan.account.uid
+      || !isDeepStrictEqual(value.control.parent, parents.control) || value.work_slots.length !== parents.slots.length
+      || value.work_slots.some(row => row.instance_id !== plan.instance_id || !parents.slots.some(parent => isDeepStrictEqual(row.parent, parent)))) return unknown()
+    if (!observeLinuxExecutionWorkspaceAnchor(anchor(plan), current)) return unknown()
+    const rows = [value.control, ...value.work_slots]
+    for (const row of rows) {
+      const f = await facts(row.parent.parent);current()
+      if (f.get('LoadState') !== 'loaded' || f.get('Transient') !== 'yes' || f.get('FragmentPath') !== '/run/systemd/transient/' + row.parent.parent
+        || f.get('ControlGroup') !== row.parent.cgroup_path || f.get('InvocationID') !== row.identity.invocation_id) return unknown()
+      const lease = 'lease' in row ? row.lease : null
+      kernel(row.parent, row.identity, 'uid' in row ? objects.control_max_descendants : objects.work_max_descendants, lease?.resources)
+    }
+    current()
+    return { control: structuredClone(value.control), work_slots: value.work_slots.map(s => ({ ...structuredClone(s), lease: null })) }
+  }
+  return {
+    resolve,
+    prepare: async (plan: LinuxExecutionInstancePlan, original: ExecutionInstanceProvision, current: () => void): Promise<LinuxExecutionPreparedInstance> => {
+      let stage: Stage = 'probe_parents'
+      try {
+        current();protectedDirectory(workspaceRoot)
+        protectedDirectory(receiptDirectory)
+        const receiptName = 'u' + plan.account.uid + '.json', receiptFile = path.join(receiptDirectory, receiptName)
+        if (!absent(receiptFile)) return unknown()
+        const parents = installedExecutionInstanceParents(plan, profile), roles = [parents.instance, parents.control, parents.work, ...parents.slots]
+        const binding = anchor(plan)
+        if (!absent(binding.target)) return unknown()
+        for (const role of roles) {
+          // systemctl show loads an implicit .slice even when no definition/group exists.
+          // Do not create that manager object as an absence probe. The sole dispatch below uses fail mode.
+          const locations = ['/etc/systemd/system', '/run/systemd/system', '/run/systemd/transient', '/usr/local/lib/systemd/system', '/usr/lib/systemd/system', '/lib/systemd/system']
+          if (!absent('/sys/fs/cgroup' + role.cgroup_path) || locations.some(directory => !absent(path.join(directory, role.parent))
+            || !absent(path.join(directory, role.parent + '.d')))) return unknown()
+          current()
+        }
+        const identities = new Map<string, LinuxExecutionResourceIdentity>()
+        stage = 'create_parents'
+        for (const role of roles) {
+          current()
+          const p = [['Description', 's', 'crabot-provision-' + original.operation_id], ['MemoryAccounting', 'b', 'true'], ['CPUAccounting', 'b', 'true'],
+            ['TasksAccounting', 'b', 'true'], ['MemoryMax', 't', String(role.memory_bytes)], ['MemorySwapMax', 't', '0'], ['TasksMax', 't', String(role.pids)],
+            ['CPUQuotaPerSecUSec', 't', String(role.nano_cpus / 1000)], ['CPUQuotaPeriodUSec', 't', '100000'], ['StopWhenUnneeded', 'b', 'false'], ['CollectMode', 's', 'inactive']]
+          await command('/usr/bin/busctl', ['--system', 'call', 'org.freedesktop.systemd1', '/org/freedesktop/systemd1', 'org.freedesktop.systemd1.Manager',
+            'StartTransientUnit', 'ssa(sv)a(sa(sv))', role.parent, 'fail', String(p.length), ...p.flat(), '0']);current()
+          await command('/usr/bin/systemctl', ['start', role.parent]);current()
+          const f = await facts(role.parent);current()
+          if (f.get('LoadState') !== 'loaded' || f.get('Transient') !== 'yes' || f.get('ControlGroup') !== role.cgroup_path
+            || f.get('FragmentPath') !== '/run/systemd/transient/' + role.parent || f.get('Description') !== 'crabot-provision-' + original.operation_id
+            || !/^[a-f0-9]{32}$/.test(f.get('InvocationID') ?? '')) return unknown()
+          const identity = { boot_id: read('/proc/sys/kernel/random/boot_id', 64), cgroup_inode: fs.statSync('/sys/fs/cgroup' + role.cgroup_path, { bigint: true }).ino.toString(), invocation_id: f.get('InvocationID')! }
+          let maximum: number
+          if (role === parents.control) maximum = objects.control_max_descendants
+          else if (parents.slots.includes(role)) maximum = objects.work_max_descendants
+          else if (role === parents.work) maximum = profile.work_slots_per_instance * (objects.work_max_descendants + 1)
+          else maximum = objects.control_max_descendants + profile.work_slots_per_instance * (objects.work_max_descendants + 1) + 2
+          protectedDirectory('/sys/fs/cgroup' + role.cgroup_path)
+          fs.writeFileSync('/sys/fs/cgroup' + role.cgroup_path + '/cgroup.max.descendants', String(maximum))
+          kernel(role, identity, maximum);identities.set(role.parent, identity)
+        }
+        stage = 'prepare_workspace';current();fs.mkdirSync(binding.target, { mode: 0o700 })
+        await prepareLinuxExecutionWorkspaceAnchor(binding, current);current()
+        const value = { control: { baseline_id: plan.control_baseline_id, instance_id: plan.instance_id, uid: plan.account.uid,
+          parent: parents.control, identity: identities.get(parents.control.parent)! },
+          work_slots: plan.baselines.filter(b => b.baseline_id !== plan.control_baseline_id).map((b, i) => ({ baseline_id: b.baseline_id, instance_id: plan.instance_id,
+            parent: parents.slots[i], identity: identities.get(parents.slots[i].parent)!, lease: null })) }
+        stage = 'verify_original_effects'
+        const checked = await verify(plan, value, current)
+        const receipt: Receipt = { version: 1, operation_id: original.operation_id, binding_sha256: original.binding_sha256,
+          profile_sha256: original.profile_sha256, prepared: checked }
+        if (Buffer.byteLength(JSON.stringify(receipt)) + 1 > receiptMaximum) return unknown()
+        stage = 'persist_prepare_receipt';current();PrivateExecutionJournal.initialize(receiptDirectory, receiptName, receipt)
+        return checked
+      } catch (error) { diagnose(plan.account.uid, stage, error);throw error }
+    },
+    observe: async (plan: LinuxExecutionInstancePlan, original: ExecutionInstanceProvision, current: () => void) => {
+      let stage: Stage = 'read_original_receipt'
+      try {
+        current()
+        let value: LinuxExecutionPreparedInstance | undefined
+        if (original.phase === 'prepared') {
+          const store = new ExecutionPlatformState(state, profile.state_limits, assertOwner, true)
+          try {
+            const control = store.read('control_slot', plan.control_baseline_id), work_slots = store.list('work_slot').filter(s => s.instance_id === plan.instance_id)
+            if (!control) return null
+            value = { control, work_slots }
+          } finally { store.close() }
+        } else {
+          const file = 'u' + plan.account.uid + '.json'
+          if (absent(path.join(receiptDirectory, file))) return null
+          const receipt = new PrivateExecutionJournal<Receipt>(receiptDirectory, file, receiptMaximum).initial
+          if (!receipt || Object.keys(receipt).sort().join(',') !== 'binding_sha256,operation_id,prepared,profile_sha256,version'
+            || receipt.version !== 1 || receipt.operation_id !== original.operation_id || receipt.binding_sha256 !== original.binding_sha256
+            || receipt.profile_sha256 !== original.profile_sha256) return unknown()
+          value = receipt.prepared
+        }
+        // The receipt transports original OS observations; only the original SQL transaction may publish ready.
+        stage = 'verify_original_effects'
+        return value ? await verify(plan, value, current) : null
+      } catch (error) { diagnose(plan.account.uid, stage, error);throw error }
+    },
+  }
+}
