@@ -14,7 +14,7 @@
 - 固定 seccomp/AppArmor、engine 无 MAC_ADMIN/NNP、有头及跨桌面拒绝见[实测§53](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)；同父位 3 任务复用、C0/B 保留及原 Core 停止恢复见§55–56，均未算正式产品全链。
 - [实测§59–60](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)：原目录 FD 锚点/真实 UID 换链与私有诊断 20 项；实际 OS 准备、SQL 完成故障、新 Root 只核原收据恢复 7+11 项；Linux O2 native 三角色拒绝 9 项。兄弟为实际 UID 进程，Core 仍 idle；不是另一真实 Crabot/MCP，编译与运行容量证据分开。
 - 本轮 Core 执行控制 944、CLI/安装 42、固定 Python 策略 17 项通过，Core 构建/新增测试严格类型通过；限定简化后重跑并 review 本次 diff。缺原收据的未知仍保留，原失败、原 SQL/B 和源文件保全；不宣称实际 Agent/MCP 端到端通过。
-- 继续先完成正式 Linux Root→Core→Agent→MCP、回收/故障及全入口，再做后台和跨平台。当前 VM 为 ARM64，完整产品 runtime 仅含 Linux x64 配置，已提出补齐 ARM64 或换 x64 测试环境的选择；未答复前不伪造完整发行。VM 14:09:57 正常停止并实读 Stopped；无 PR、产品 push、部署/发包，不动业务 Docker 或真实数据。
+- 用户已确认补齐 Linux ARM64 完整发行，继续现有 VM。已核同版 Node/uv/rg/CUA 官方资产及 SHA256，补资源表；26 项 runtime 定向测试通过（CUA 夹具漏带 run-bounded 已修）。正式 Root Python 改匹配内置实际二进制，完整包/全链尚未通过。现有 VM 19:07 启动，仅只读盘点；实验资料约47.8GiB接近原48GiB上限，已申请64GiB且保留宿主30GiB停止线，答复前不增大资产。无 PR、产品 push、部署/发包，不动业务 Docker 或真实数据。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）
 

@@ -15,13 +15,14 @@ try {
     || !['server', 'uplink'].includes(role) || typeof process.execve !== 'function') throw new Error('unverified role')
   const installed = await verifySystemExecutionInstallation(root), runtime = product.loadProductRuntime(root, { required: true })
   if (process.execPath !== installed.programs.node) throw new Error('unverified runtime')
+  const python = fs.realpathSync(path.join(runtime.pythonHome, 'bin/python3.12'))
   stage = 'verify_original_anchor'
   const [{ default: native }, { PrivateExecutionJournal }, { LinuxExecutionServiceAuthority }, { parseLinuxExecutionInstalledProfile },
     { renderLinuxExecutionUnits, executionUnitNames }] = await Promise.all([import('./lib/process-identity.cjs'),
     import('../crabot-core/dist/private-execution-journal.js'), import('../crabot-core/dist/execution-linux-service-authority.js'),
     import('../crabot-core/dist/execution-installed-profile.js'), import('../crabot-core/dist/execution-installed-units.js')])
   const profile = parseLinuxExecutionInstalledProfile(JSON.parse(fs.readFileSync(path.join(root, 'execution-profile.json'), 'utf8')))
-  const units = renderLinuxExecutionUnits(root, profile, runtime.executables.python)
+  const units = renderLinuxExecutionUnits(root, profile, python)
   const objects = new PrivateExecutionJournal(state, 'object-capacity.json', 8192).initial
   const scope = objects.platform
   if (scope?.parent !== 'crabot-execution.slice' || scope.cgroup_path !== '/crabot.slice/crabot-execution.slice') throw new Error('unverified parent')
@@ -38,7 +39,7 @@ try {
   const inode = file => fs.statSync(file, { bigint: true }).ino
   if (role === 'server' ? inode('/proc/self/ns/net') !== inode('/proc/' + anchor.pid + '/ns/net')
     : inode('/proc/self/ns/net') !== inode('/proc/1/ns/net')) throw new Error('unverified namespace')
-  const args = [runtime.executables.python, '-I', path.join(root, 'scripts/execution-' + role + '.py')]
+  const args = [python, '-I', path.join(root, 'scripts/execution-' + role + '.py')]
   if (role === 'uplink') {
     const account = new PrivateExecutionJournal(state, 'uplink-account.json', 1024).initial
     if (!account || Object.keys(account).sort().join(',') !== 'gid,uid,version' || account.version !== 1
@@ -46,7 +47,7 @@ try {
     args.push(String(anchor.pid), anchor.started, String(account.uid), String(account.gid))
   }
   stage = 'exec_fixed_python';assertOwner()
-  process.execve(runtime.executables.python, args, { PATH: path.join(root, '.execution-runtime/bin') + ':/usr/sbin:/usr/bin:/sbin:/bin',
+  process.execve(python, args, { PATH: path.join(root, '.execution-runtime/bin') + ':/usr/sbin:/usr/bin:/sbin:/bin',
     HOME: state, LANG: 'C.UTF-8', PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' })
 } catch {
   console.error('[crabot-execution] platform_bootstrap ' + stage + ' 失败；请管理员检查当前完整发行、原网络 anchor、私有身份记录和匹配内置运行时。未自动重启或暴露宿主管理端口。')

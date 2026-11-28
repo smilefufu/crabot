@@ -1,6 +1,7 @@
 // Native _execution-service clears the environment/fds and selects this exact release.
 // Keep this prelude free of native and third-party imports until the whole payload is verified.
 import { fileURLToPath } from 'node:url'
+import fs from 'node:fs'
 import path from 'node:path'
 import { verifySystemExecutionInstallation } from './lib/system-execution-installation.mjs'
 import product from './lib/product-runtime.cjs'
@@ -12,6 +13,7 @@ try {
   const installed = await verifySystemExecutionInstallation(root)
   const runtime = product.loadProductRuntime(root, { required: true })
   if (process.execPath !== installed.programs.node || !runtime.executables.python) throw new Error('unverified runtime')
+  const python = fs.realpathSync(path.join(runtime.pythonHome, 'bin/python3.12'))
   stage = 'load_fixed_components'
   const [{ default: native }, { SystemRegistry, resolveLinuxAccount }, { assertExecutionStartupAvailable },
     { listenExecutionServices }, { createInstalledLinuxExecutionServices }] = await Promise.all([
@@ -21,7 +23,7 @@ try {
   const registry = new SystemRegistry(), uplink = resolveLinuxAccount('crabot-execution-uplink')
   stage = 'recover_original_platform'
   const service = await listenExecutionServices(native, (generation, assertOwner) => createInstalledLinuxExecutionServices({ root,
-    programs: installed.programs, python: runtime.executables.python, native, registry, uplink,
+    programs: installed.programs, python, native, registry, uplink,
     qualifyInstallation: async () => (await verifySystemExecutionInstallation(root)).core_id === installed.core_id,
     assertAvailable: (peer, uid, method) => assertExecutionStartupAvailable(peer, uid, method, { registry, inspect: native.inspectProcess, root }),
   }, generation, assertOwner))
