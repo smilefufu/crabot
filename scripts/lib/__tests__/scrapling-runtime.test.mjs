@@ -13,7 +13,7 @@ async function fixture() {
   const root = await fs.mkdtemp(join(tmpdir(), 'scrapling-runtime-'))
   await fs.cp(new URL('scripts/scrapling/', repo), join(root, 'scripts/scrapling'), { recursive: true })
   await fs.mkdir(join(root, 'scripts/lib'), { recursive: true })
-  for (const name of ['scrapling-runtime.cjs', 'scrapling-prepare.mjs']) await fs.copyFile(new URL(`scripts/lib/${name}`, repo), join(root, 'scripts/lib', name))
+  for (const name of ['scrapling-runtime.cjs', 'scrapling-prepare.mjs', 'scrapling-python-cache.mjs']) await fs.copyFile(new URL(`scripts/lib/${name}`, repo), join(root, 'scripts/lib', name))
   return root
 }
 async function builder(root, directory) {

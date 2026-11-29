@@ -3,7 +3,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { createHash } = require('node:crypto')
 
-const INPUTS = ['runtime.json', 'requirements.lock', 'linux-resources.json', 'server.py', 'build.py']
+const INPUTS = ['runtime.json', 'requirements.lock', 'linux-resources.json', 'python-archives.json', 'server.py', 'build.py']
 function fingerprint(root) {
   const hash = createHash('sha256')
   for (const file of INPUTS) {
@@ -11,6 +11,7 @@ function fingerprint(root) {
   }
   hash.update(fs.readFileSync(path.join(root, 'scripts', 'lib', 'scrapling-runtime.cjs')))
   hash.update(fs.readFileSync(path.join(root, 'scripts', 'lib', 'scrapling-prepare.mjs')))
+  hash.update(fs.readFileSync(path.join(root, 'scripts', 'lib', 'scrapling-python-cache.mjs')))
   return hash.digest('hex').slice(0, 16)
 }
 function inside(root, relative) {
