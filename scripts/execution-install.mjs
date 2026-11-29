@@ -12,6 +12,6 @@ try {
   const { prepareInstalledExecutionPlatform } = await import('./lib/system-execution-prepare.mjs')
   await prepareInstalledExecutionPlatform(root, installed)
 } catch (error) {
-  console.error(executionInstallDiagnostic(error))
+  console.error(executionInstallDiagnostic(error, root))
   process.exitCode = 1
 }

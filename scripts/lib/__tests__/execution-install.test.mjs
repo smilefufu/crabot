@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { parseExecutionImages } from '../execution-images.mjs'
-import { executionInstallDiagnostic } from '../execution-install-diagnostics.mjs'
+import { executionInstallDiagnostic, executionInstallRetry } from '../execution-install-diagnostics.mjs'
 
 // Shape and refusal fixtures only, never deployment capacity qualification.
 const profile = { arch: 'arm64', image: 'sha256:' + '1'.repeat(64) }
@@ -29,10 +29,15 @@ for (const [name, change] of Object.entries({
 })
 
 test('repair diagnostics select the fixed service and explicit Root retry without printing arbitrary errors', () => {
-  const text = executionInstallDiagnostic({ install_step: 'uplink', message: 'secret-from-child', stderr: 'api-key', install_reason: 'host_reserve_insufficient' })
+  const text = executionInstallDiagnostic({ install_step: 'uplink', message: 'secret-from-child', stderr: 'api-key', install_reason: 'host_reserve_insufficient' }, '/opt/crabot/releases/' + 'a'.repeat(64))
   assert.match(text, /阶段=uplink/);assert.match(text, /crabot-execution-uplink.service/)
-  assert.match(text, /宿主剩余容量/);assert.match(text, /sudo crabot _execution-install/)
+  assert.match(text, /宿主剩余容量/);assert.match(text, /sudo '\/opt\/crabot\/releases\/a+\/bin\/crabot' _execution-install/)
   assert.doesNotMatch(text, /secret-from-child|api-key/)
+})
+test('retry uses the fixed selected Core entry and safely quotes spaces and shell characters', () => {
+  assert.equal(executionInstallRetry("/opt/Crabot user's $()`/releases/" + 'a'.repeat(64)),
+    "sudo '/opt/Crabot user'\\''s $()`/releases/" + 'a'.repeat(64) + "/bin/crabot' _execution-install")
+  assert.equal(executionInstallRetry('/opt/caller\ncommand'), '重新运行原 system 安装/配置入口')
 })
 test('unknown dispatch remains unknown and malicious stages never become commands', () => {
   const text = executionInstallDiagnostic({ install_step: 'caller; command', install_reason: 'private text', code: 'CRABOT_EXECUTION_INSTALL_UNKNOWN' })

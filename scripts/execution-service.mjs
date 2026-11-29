@@ -6,6 +6,7 @@ import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { verifySystemExecutionInstallation } from './lib/system-execution-installation.mjs'
 import product from './lib/product-runtime.cjs'
+import { executionInstallRetry } from './lib/execution-install-diagnostics.mjs'
 
 const root = path.resolve(fileURLToPath(new URL('../', import.meta.url)))
 let stage = 'verify_installation'
@@ -52,7 +53,7 @@ try {
   console.log('[crabot-execution] 已发布受保护的本机控制入口；业务仍逐次核验。')
 } catch (error) {
   const repairs = {
-    verify_first_install: '检查原 /var/lib/crabot-execution-install.json 是否 prepared 且匹配本 boot/Core/profile；准备不完整时由管理员运行 sudo crabot _execution-install，不补造 ready。',
+    verify_first_install: '检查原 /var/lib/crabot-execution-install.json 是否 prepared 且匹配本 boot/Core/profile；准备不完整时由管理员执行：' + executionInstallRetry(root) + '；不补造 ready。',
     verify_platform: '检查 Linux real/effective root 与固定受管入口。',
     verify_capacity_profile: '检查当前完整发行的 execution-profile.json、架构及预算覆盖，使用匹配完整安装包修复。',
     read_original_platform_identity: '检查 /var/lib/crabot-execution 内原 object-capacity.json、platform-key.json 和 uplink-account.json 的身份与私有权限；不重建原凭据。',

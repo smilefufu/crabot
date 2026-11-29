@@ -27,7 +27,11 @@ const reasons = {
   account_conflict: '专用账号或组已存在但没有原准备事实。请核实来源，不借用现有账号。',
   systemd_cgroup_unavailable: 'systemd 或统一 cgroup v2 不可用，当前机器不能运行 system mode。',
 }
-export function executionInstallDiagnostic(error) {
+export function executionInstallRetry(root) {
+  if (typeof root !== 'string' || !root.startsWith('/') || /[\0\r\n]/.test(root)) return '重新运行原 system 安装/配置入口'
+  return "sudo '" + (root + '/bin/crabot').replaceAll("'", "'\\''") + "' _execution-install"
+}
+export function executionInstallDiagnostic(error, root) {
   const stage = Object.hasOwn(repairs, error?.install_step) ? error.install_step : 'preflight'
   const reason = Object.hasOwn(reasons, error?.install_reason) ? reasons[error.install_reason] : ''
   const unknown = error?.code === 'CRABOT_EXECUTION_INSTALL_UNKNOWN'
@@ -36,5 +40,5 @@ export function executionInstallDiagnostic(error) {
   return '[crabot-execution] 首次准备失败，阶段=' + stage + '；必要保护未放行，原材料已保留。'
     + reason + repairs[stage] + (unknown ? '原派发结果未知，重试不会重复创建；须由管理员核查原效果。' : '')
     + '只读排查：journalctl -u ' + service + ' -n 80 --no-pager；查看 root 私有 /var/lib/crabot-execution-install.json 的固定阶段。'
-    + '修复后由管理员运行 sudo crabot _execution-install 显式重试；成功应显示准备完成，且正式控制服务核验通过。不要删记录、建立空库或自动重做业务。'
+    + '修复后由管理员执行：' + executionInstallRetry(root) + '；这是显式重试，成功应显示准备完成，且正式控制服务核验通过。不要删记录、建立空库或自动重做业务。'
 }

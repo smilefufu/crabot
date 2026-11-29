@@ -29,6 +29,13 @@ test('ordinary installed checks validate version and CLI without scanning unrela
   await assert.rejects(readInstalledCoreRelease(f.root), { code: 'CRABOT_CORE_INTEGRITY' })
 })
 
+test('new sealed metadata remains employee-readable under a private build umask', { skip: process.platform === 'win32' }, async t => {
+  const f = await fixture(t), previous = process.umask(0o077)
+  try { await writeCoreRelease(f.root, f.release) } finally { process.umask(previous) }
+  for (const name of ['core-files.json', 'core-release.json']) assert.equal((await fs.stat(path.join(f.root, name))).mode & 0o777, 0o644)
+  await verifyCoreRelease(f.root)
+})
+
 test('the complete core survives relocation and rejects version/platform mixing', async t => {
   const f = await fixture(t)
   const size = await writeCoreRelease(f.root, f.release)

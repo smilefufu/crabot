@@ -79,8 +79,15 @@ async function inventory(root, expected) {
 export async function writeCoreRelease(directory, release) {
   const root = await fs.realpath(directory), index = await inventory(root)
   const text = JSON.stringify(index) + '\n'
-  await fs.writeFile(path.join(root, 'core-files.json'), text, { flag: 'wx' })
-  await fs.writeFile(path.join(root, 'core-release.json'), JSON.stringify({ ...release, inventory_sha256: digest(text) }, null, 2) + '\n', { flag: 'wx' })
+  // Only the two newly created metadata files are made public, matching the
+  // sealed program payload even when the build process has a private umask.
+  const writeMetadata = async (name, bytes) => {
+    const file = await fs.open(path.join(root, name), 'wx', 0o644)
+    try { await file.writeFile(bytes);if (process.platform !== 'win32') await file.chmod(0o644) }
+    finally { await file.close() }
+  }
+  await writeMetadata('core-files.json', text)
+  await writeMetadata('core-release.json', JSON.stringify({ ...release, inventory_sha256: digest(text) }, null, 2) + '\n')
   return { files: Object.keys(index.files).length, bytes: Object.values(index.files).reduce((total, file) => total + (file.size ?? 0), 0) }
 }
 
