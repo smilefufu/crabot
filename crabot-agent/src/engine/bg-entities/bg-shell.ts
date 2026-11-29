@@ -19,9 +19,32 @@ import type { BgEntityOwner, BgShellRegistryRecord } from './types.js'
 import type { BgEntityRegistry } from './registry.js'
 import { emitInstantSpan, type BgEntityTraceContext } from './trace.js'
 import { launchHostProcess, terminateHostProcessTree } from '../host-process.js'
+import { sleep } from '../retry-utils.js'
 
 const execFileAsync = promisify(execFile)
 const INLINE_TEE_DRAIN_TIMEOUT_SECONDS = 0.5
+
+/**
+ * 退出结算/注册的原子写重试：Windows 上 rename 覆盖目标可能返回 EPERM/EBUSY，
+ * 单次失败即放弃会丢掉终态与退出通知。预算内指数退避；耗尽后照常抛错。
+ */
+const SETTLEMENT_RETRY_BUDGET_MS = 30_000
+const SETTLEMENT_RETRY_BASE_MS = 25
+const SETTLEMENT_RETRY_MAX_DELAY_MS = 2_000
+
+async function registryWriteWithRetry<T>(write: () => Promise<T>): Promise<T> {
+  const deadline = Date.now() + SETTLEMENT_RETRY_BUDGET_MS
+  let delay = SETTLEMENT_RETRY_BASE_MS
+  for (;;) {
+    try {
+      return await write()
+    } catch (error) {
+      if (Date.now() + delay > deadline) throw error
+      await sleep(delay)
+      delay = Math.min(delay * 2, SETTLEMENT_RETRY_MAX_DELAY_MS)
+    }
+  }
+}
 
 /**
  * Spawn `bash -c <command>` with the cross-platform defaults bg-shell needs:
@@ -211,11 +234,11 @@ async function startPersistentShell(opts: SpawnPersistentShellOpts): Promise<str
     console.error('[bg-shell] child process error:', err)
     void registeredPromise
       .then(() =>
-        opts.registry.update(entity_id, {
+        registryWriteWithRetry(() => opts.registry.update(entity_id, {
           status: 'failed',
           exit_code: -1,
           ended_at: new Date().toISOString(),
-        } as Partial<BgShellRegistryRecord>),
+        } as Partial<BgShellRegistryRecord>)),
       )
       .catch(() => {
         // swallow — nothing we can do
@@ -240,12 +263,12 @@ async function startPersistentShell(opts: SpawnPersistentShellOpts): Promise<str
         const failure = resourceFailure(resources)
         if (failure) await fs.promises.appendFile(logFile, `\n${failure}\n`)
         const observedStatus: 'completed' | 'failed' = exitCode === 0 && !failure ? 'completed' : 'failed'
-        const updated = await opts.registry.update(entity_id, {
+        const updated = await registryWriteWithRetry(() => opts.registry.update(entity_id, {
           status: observedStatus,
           ...(resources ? { resource_result: resources } : {}),
           exit_code: exitCode,
           ended_at: new Date(exitedAt).toISOString(),
-        } as Partial<BgShellRegistryRecord>)
+        } as Partial<BgShellRegistryRecord>))
         const finalStatus: 'completed' | 'failed' | 'killed' =
           updated?.type === 'shell' && updated.status === 'killed' ? 'killed' : observedStatus
         const finalExitCode = updated?.type === 'shell' ? updated.exit_code ?? exitCode : exitCode
@@ -306,11 +329,14 @@ async function startPersistentShell(opts: SpawnPersistentShellOpts): Promise<str
     last_activity_at: now,
   }
 
-  await opts.registry.register(record)
-  opts.registry.trackShellProcess(record, child)
-
-  // Unblock the exit/error handlers — they will now apply any pending update.
-  resolveRegistered()
+  try {
+    await registryWriteWithRetry(() => opts.registry.register(record))
+    opts.registry.trackShellProcess(record, child)
+  } finally {
+    // Unblock the exit/error handlers even when registration ultimately fails,
+    // so a lost registration cannot leave them awaiting forever.
+    resolveRegistered()
+  }
 
   return entity_id
 }
@@ -499,12 +525,12 @@ async function startShellWithGrace(opts: RunShellWithGraceOpts): Promise<RunShel
       const failure = resourceFailure(resources)
       if (failure) await fs.promises.appendFile(logFile, `\n${failure}\n`)
       const observedStatus: 'completed' | 'failed' = exitCode === 0 && !failure ? 'completed' : 'failed'
-      const updated = await opts.registry.update(entity_id, {
+      const updated = await registryWriteWithRetry(() => opts.registry.update(entity_id, {
         status: observedStatus,
         ...(resources ? { resource_result: resources } : {}),
         exit_code: exitCode,
         ended_at: new Date(exitedAt).toISOString(),
-      } as Partial<BgShellRegistryRecord>)
+      } as Partial<BgShellRegistryRecord>))
       const finalStatus: 'completed' | 'failed' | 'killed' =
         updated?.type === 'shell' && updated.status === 'killed' ? 'killed' : observedStatus
       const finalExitCode = updated?.type === 'shell' ? updated.exit_code ?? exitCode : exitCode
