@@ -1,0 +1,17 @@
+{
+  "versions": { "opensandbox": "1.2.1", "docker": "29.10.0", "slirp4netns": "1.3.7" },
+  "linux-arm64": {
+    "opensandbox": {
+      "url": "https://github.com/opensandbox-group/OpenSandbox/archive/refs/tags/release-1.2.1.tar.gz",
+      "sha256": "3790ea1856f9542b5bb1b3bbd8fb00257b9c0826470ca1318a9a2e4284a2a72d"
+    },
+    "docker": {
+      "url": "https://download.docker.com/linux/static/stable/aarch64/docker-29.10.0.tgz",
+      "sha256": "6e5159e8b5615e0c0c2954a2a1a2a12bc65f5d9b603595dba24a10cb367408cd"
+    },
+    "slirp4netns": {
+      "url": "https://github.com/rootless-containers/slirp4netns/releases/download/v1.3.7/slirp4netns-aarch64",
+      "sha256": "674e84649eeeac9603449c4f2b6e104531341dc2c720c70276029c62ace17a02"
+    }
+  }
+}

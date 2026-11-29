@@ -15,7 +15,7 @@ ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C'}
 
 def original(pid, started):
     path = Path('/proc') / str(pid)
-    boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    boot = Path('/proc/sys/kernel/random/boot_id').read_text()
     birth = boot + ':' + (path / 'stat').read_text().rsplit(')', 1)[1].split()[19]
     if path.stat().st_uid != 0 or birth != started:
         raise RuntimeError('anchor changed')

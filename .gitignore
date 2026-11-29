@@ -81,3 +81,5 @@ scrapling-runtime.json.*.tmp
 # Generated bundled-runtime and finite offline-test resources
 /.product-runtime/
 /product-runtime.json
+/.execution-runtime/
+/.execution-runtime.building-*/
