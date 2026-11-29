@@ -9,7 +9,7 @@ import { NATIVE_TOOLS, DRIVER_VERSION, type NativeDriver } from './types.js'
 import { acquireRuntimeGuard, terminateOwnedMacRuntime } from './runtime-guard.js'
 
 function run(command: string, args: string[], env?: NodeJS.ProcessEnv): Promise<void> {
-  return new Promise((done, fail) => execFile(command, args, { env, timeout: 15_000 }, error => error ? fail(error) : done()))
+  return new Promise((done, fail) => execFile(command, args, { env, timeout: 15_000, windowsHide: true }, error => error ? fail(error) : done()))
 }
 
 export async function waitForMacPermissions(client: Pick<Client, 'callTool'>, deadline: number): Promise<void> {

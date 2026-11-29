@@ -78,6 +78,7 @@ class GitInspection {
         '-c', 'core.fsmonitor=false', '-c', 'status.relativePaths=false',
         '-c', 'protocol.allow=never', '-C', cwd, ...args,
       ], {
+        windowsHide: true,
         env, encoding: 'buffer', signal: this.abort.signal,
         timeout: Math.max(1, this.deadline - Date.now()), killSignal: 'SIGKILL',
         maxBuffer: OUTPUT_LIMIT - this.outputBytes,

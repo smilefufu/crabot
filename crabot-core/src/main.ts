@@ -38,6 +38,7 @@ async function main(): Promise<void> {
     await assertStopped(DATA_DIR)
     execFileSync(process.execPath, [path.join(CRABOT_ROOT, 'scripts/prepare-shared-requests.mjs'), `--data-dir=${DATA_DIR}`], {
       stdio: 'inherit', env: { ...process.env, CRABOT_CLI_LOCK_HELD: inheritedLock ? process.env.CRABOT_CLI_LOCK_HELD : locks.cliLockToken(startupLock) },
+      windowsHide: true,
     })
     fs.writeFileSync(path.join(DATA_DIR, 'mm.pid'), String(process.pid))
     process.on('exit', () => {

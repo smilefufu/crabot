@@ -697,6 +697,7 @@ export async function readProcStartTimeStrict(pid: number): Promise<string | nul
   try {
     const { stdout } = await execFileAsync('ps', ['-o', 'lstart=', '-p', String(pid)], {
       env: buildChildEnv({ LC_ALL: 'C' }),
+      windowsHide: true,
     })
     const trimmed = stdout.trim()
     if (!trimmed) throw new Error('empty ps output')

@@ -124,6 +124,7 @@ function startTmpPageServer(opts: EnsureTmpPageServerOpts): Promise<void> {
     try {
       child = spawn(process.execPath, [opts.serverScriptPath], {
         detached: true,
+        windowsHide: true,
         stdio: ['ignore', logFd, logFd],
         env: {
           ...process.env,

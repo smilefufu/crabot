@@ -81,6 +81,7 @@ function defaultWhich(name: string): string | null {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       env: buildChildEnv(),
+      windowsHide: true,
     })
     const first = out.split(/\r?\n/).map((s) => s.trim()).find((s) => s.length > 0)
     return first ?? null

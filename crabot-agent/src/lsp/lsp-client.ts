@@ -68,6 +68,7 @@ export function createLSPClient(language: Language, config: LSPServerConfig): LS
       process = spawn(config.command, [...config.args], {
         stdio: ['pipe', 'pipe', 'pipe'],
         env: buildChildEnv(),
+        windowsHide: true,
       })
 
       if (!process.stdout || !process.stdin) {

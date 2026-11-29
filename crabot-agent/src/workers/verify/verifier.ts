@@ -160,6 +160,7 @@ function runWithTimeout(
       env: options.env,
       timeout: options.timeoutMs,
       killSignal: 'SIGKILL',
+      windowsHide: true,
       maxBuffer: 2 * 1024 * 1024,
     }, (error, stdout, stderr) => {
       const timedOut = Boolean(error && (error as { killed?: boolean }).killed)

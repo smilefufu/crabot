@@ -38,6 +38,7 @@ export async function executeCommandHook(
         WORKING_DIR: context.workingDirectory,
       }),
       stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
     })
 
     let stdout = ''

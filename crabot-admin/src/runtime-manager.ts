@@ -170,6 +170,7 @@ export class RuntimeManager {
     return new Promise((resolve, reject) => {
       const child = spawn(cmd, args, {
         stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
       })
 
       let stdout = ''
@@ -215,6 +216,7 @@ export class RuntimeManager {
         cwd,
         stdio: 'inherit',
         shell: true,
+        windowsHide: true,
       })
 
       const timer = setTimeout(() => {

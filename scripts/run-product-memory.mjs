@@ -10,7 +10,7 @@ const check = process.argv.includes('--check')
 const script = 'import sys, runpy; sys.path[:0] = sys.argv[1:3]; '
   + (check ? 'import src.main' : 'runpy.run_module("src.main", run_name="__main__")')
 const child = spawn(runtime.executables.python, ['-I', '-X', 'utf8', '-B', '-c', script, runtime.memoryPackages, resolve(root, 'crabot-memory')], {
-  cwd: resolve(root, 'crabot-memory'), stdio: 'inherit',
+  cwd: resolve(root, 'crabot-memory'), stdio: 'inherit', windowsHide: true,
   env: { ...process.env, PYTHONNOUSERSITE: '1', PYTHONDONTWRITEBYTECODE: '1' },
 })
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => child.kill(signal))

@@ -41,7 +41,7 @@ function trustedPaths(root, files) {
       + 'foreach($r in $a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){'
       + 'if($r.AccessControlType -eq "Allow" -and ($r.FileSystemRights.value__ -band 0xD0156) -and $r.IdentityReference.Value -notin $allowed){throw "Writable native path"}}}'
     execFileSync(path.join(systemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
-      ['-NoProfile', '-NonInteractive', '-Command', script], { timeout: 30000, stdio: 'pipe',
+      ['-NoProfile', '-NonInteractive', '-Command', script], { timeout: 30000, stdio: 'pipe', windowsHide: true,
         env: { ...process.env, CRABOT_NATIVE_CHECK_PATHS: JSON.stringify([...checked]) } })
   }
 }

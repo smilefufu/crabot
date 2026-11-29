@@ -229,7 +229,7 @@ async function resolveBinDir(bin: string): Promise<string | undefined> {
     if (token.includes('/')) {
       resolved = await fs.realpath(token)
     } else {
-      const { stdout } = await execFileAsync(resolveNativeShellPath(), ['-c', `command -v ${shQuote(token)}`], { env: buildChildEnv() })
+      const { stdout } = await execFileAsync(resolveNativeShellPath(), ['-c', `command -v ${shQuote(token)}`], { env: buildChildEnv(), windowsHide: true })
       resolved = await fs.realpath(stdout.trim())
     }
     return dirname(resolved)
@@ -638,7 +638,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
       return { installed: false, activated: false, global_detected: this.lastGlobalDetected, detail: 'codex binary not found at user level' }
     }
     try {
-      const { stdout } = await execFileAsync(resolveNativeShellPath(), ['-c', `${effectiveBin} --version`], { env: versionEnv })
+      const { stdout } = await execFileAsync(resolveNativeShellPath(), ['-c', `${effectiveBin} --version`], { env: versionEnv, windowsHide: true })
       versionOutput = stdout.trim()
     } catch (err) {
       if (binDir) {

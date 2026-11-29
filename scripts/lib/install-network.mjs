@@ -16,7 +16,7 @@ export async function uvTransport(uv, directory, env = process.env) {
   // Ask the installed uv to resolve its own configuration; never print the settings dump.
   let stdout
   try {
-    ;({ stdout } = await exec(uv, ['--show-settings', 'cache', 'dir'], { cwd: directory, env, timeout: 5000, maxBuffer: 4 * 1024 * 1024 }))
+    ;({ stdout } = await exec(uv, ['--show-settings', 'cache', 'dir'], { cwd: directory, env, timeout: 5000, maxBuffer: 4 * 1024 * 1024, windowsHide: true }))
   } catch (error) { throw new Error(`Cannot inspect uv certificate settings (exit ${error.code ?? 'unknown'})`) }
   const system = stdout.match(/\b(?:system_certs|native_tls): (true|false),/)
   if (!system) throw new Error('uv cannot report its certificate settings; update uv to 0.13.0')
@@ -35,7 +35,7 @@ async function systemProxy(url, env) {
   const script = '$u=[Uri]$env:CRABOT_NETWORK_PROBE;$p=[Net.WebRequest]::DefaultWebProxy;if($p){$v=$p.GetProxy($u);if($v -ne $u){$v.AbsoluteUri}}'
   try {
     const { stdout } = await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-      env: { ...env, CRABOT_NETWORK_PROBE: url }, timeout: 15_000, maxBuffer: 4096,
+      env: { ...env, CRABOT_NETWORK_PROBE: url }, timeout: 15_000, maxBuffer: 4096, windowsHide: true,
     })
     return stdout.trim()
   } catch (error) {
@@ -48,7 +48,7 @@ async function probeSource(url, kind, env, proxy) {
   const args = ['--fail', '--silent', '--show-error', '--location', '--proto-redir', '=https', '--connect-timeout', '3', '--max-time', '5', '--write-out', '\n%{url_effective}', url]
   if (proxy) args.push('--proxy', proxy)
   try {
-    const { stdout } = await exec(curl, args, { env, timeout: 5000, maxBuffer: 1024 * 1024 })
+    const { stdout } = await exec(curl, args, { env, timeout: 5000, maxBuffer: 1024 * 1024, windowsHide: true })
     const line = stdout.lastIndexOf('\n')
     if (new URL(stdout.slice(line + 1)).hostname !== new URL(url).hostname) return false
     const body = stdout.slice(0, line)
@@ -109,7 +109,7 @@ async function npmTransport(env) {
   if (windows && !existsSync(npm)) return {}
   let stdout
   try {
-    ;({ stdout } = await exec(windows ? process.execPath : npm, [...(windows ? [npm] : []), 'config', 'list', '--json', '--no-update-notifier'], { env, timeout: 5000, maxBuffer: 1024 * 1024 }))
+    ;({ stdout } = await exec(windows ? process.execPath : npm, [...(windows ? [npm] : []), 'config', 'list', '--json', '--no-update-notifier'], { env, timeout: 5000, maxBuffer: 1024 * 1024, windowsHide: true }))
   } catch (error) { if (error.code === 'ENOENT') return {}; throw new Error(`Cannot inspect npm transport settings (exit ${error.code ?? 'unknown'})`) }
   const config = JSON.parse(stdout)
   const transport = {}
@@ -159,7 +159,7 @@ async function probeBinaryDownload(url, env, expectedHost, proxy = '') {
   const args = ['--head', '--fail', '--silent', '--show-error', '--location', '--proto-redir', '=https', '--connect-timeout', '3', '--max-time', '5', '--write-out', '\n%{url_effective}', url]
   if (proxy) args.push('--proxy', proxy)
   try {
-    const { stdout } = await exec(curl, args, { env, timeout: 5000, maxBuffer: 65536 })
+    const { stdout } = await exec(curl, args, { env, timeout: 5000, maxBuffer: 65536, windowsHide: true })
     const actual = stdout.slice(stdout.lastIndexOf('\n') + 1)
     return new URL(actual).hostname === expectedHost && /content-type:.*(?:octet-stream|gzip|x-tar)/i.test(stdout)
   } catch { return false }
@@ -172,7 +172,7 @@ export async function selectPythonDownloadSource(uv, request, { cwd, env = proce
     return { ...source, systemProxy: false }
   }
   const candidateEnv = packageEnvironment('standalone', source.domestic, env)
-  const { stdout } = await exec(uv, ['python', 'list', ...(request ? [request] : []), '--only-downloads', '--all-versions', '--output-format', 'json'], { cwd, env: candidateEnv, timeout: 5000, maxBuffer: 4 * 1024 * 1024 })
+  const { stdout } = await exec(uv, ['python', 'list', ...(request ? [request] : []), '--only-downloads', '--all-versions', '--output-format', 'json'], { cwd, env: candidateEnv, timeout: 5000, maxBuffer: 4 * 1024 * 1024, windowsHide: true })
   const records = JSON.parse(stdout).filter(record => record.key.startsWith('cpython-'))
   const record = records.find(record => record.variant === 'default') ?? records[0]
   if (!record?.url) throw new Error('uv cannot identify the required standalone Python download')
