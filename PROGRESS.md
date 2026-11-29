@@ -1,12 +1,12 @@
 # Crabot 项目进度
 
-### 非交互子进程静默执行（2026-11-29，main `fef756a6`，desktop.38 已构建未安装）
+### 非交互子进程静默执行（2026-11-29，main `fef756a6`，已部署 desktop.38-local）
 
 - 现象：本机实例运行期间黑窗口连续闪烁，影响正常使用。
 - 根因：crabot 以 `CREATE_NO_WINDOW` 方式运行（桌面/模块链路均隐藏），其派生的控制台程序若未带 `windowsHide`，Windows 会为每个子进程新建可见控制台。缺失点包括 agent 的 workspace-git 检查、bg-shell 判活 `ps`、git MCP、LSP、命令 hooks、CLI 安装/校验，admin 的运行时管理/升级/模块安装/tmp-page，core 的启动 helper 与 agent-venv，memory 启动，以及 scripts 的网络探测/原生 ACL 检查/migration 等 33 处。
 - 修复：所有非交互 spawn/exec 统一补 `windowsHide: true`；GUI 启动、非 Windows 分支与测试 fixture 不动。实测 `windowsHide: true` + `stdio: 'inherit'` 仍输出到终端，CLI 安装/升级进度不受影响。
 - 验证：crabot-agent/admin/core/mcp-tools `tsc --noEmit` 通过；8 个 scripts 文件 `node --check`、`scoped_upgrade.py` `py_compile` 通过；定向测试失败项与 origin/main 同机基线一致（Windows 路径/环境噪声）。
-- 部署：按小改动流程直推 main（`fef756a6`）；从该提交构建 `0.1.0-desktop.38-local` 未签名单层候选（EXE 564,658,278 字节，SHA-256 `e085c884c313aff41328cb4d6586a1339d23026c60f9496f0e4c8e4e763f0312`，位于 `.desktop-build/manual-38/installer-dist/distribution/`）。按用户要求**未安装**，实例仍运行 desktop.37。
+- 部署：按小改动流程直推 main（`fef756a6`）；从该提交构建 `0.1.0-desktop.38-local` 未签名单层候选（EXE 564,658,278 字节，SHA-256 `e085c884c313aff41328cb4d6586a1339d23026c60f9496f0e4c8e4e763f0312`，位于 `.desktop-build/manual-38/installer-dist/distribution/`）。`crabot stop` 后按精确 PID 结束残留 GUI，`/S` 静默安装成功；安装后 core-release 为 38、含 `windowsHide` 修复，四模块 running，agent health 351ms，新实例无 `promoted-exit` 失败、tmp 不增长。
 
 ### BG Registry 读放大与死 shell 收口（2026-11-29，PR #269，已部署 desktop.37-local）
 
