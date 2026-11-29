@@ -28,6 +28,14 @@ export function beginAgentMcpDomain(root: string, connect: () => Promise<Client>
       if (!status || !('owner' in status) || status.owner?.instance_id !== expectedOwner.instance_id || status.owner.runtime_id !== expectedOwner.runtime_id
         || status.state !== 'ready' || status.reason_codes.length) throw new ExecutionControlError('NOT_READY')
       owner = { ...status.owner }
+      let env = request.env
+      if (request.server_name === 'scrapling' && request.command.startsWith(root + '/.scrapling-runtime-')
+        && request.args.length === 3 && request.args[0] === '-I' && request.args[1] === '-B') {
+        const { directory, manifest } = require('../../scripts/lib/scrapling-runtime.cjs').loadRuntime(root)
+        if (request.command === path.join(directory, manifest.command) && request.args[2] === path.join(directory, 'server.py')) {
+          env = { ...request.env, CRABOT_SCRAPLING_DATA_DIR: '/workspace/.crabot-mcp' }
+        }
+      }
       const call = client.call.bind(client)
       client.call = async request => {
         if (request.method !== 'create_domain') return call(request)
@@ -38,7 +46,7 @@ export function beginAgentMcpDomain(root: string, connect: () => Promise<Client>
         }
       }
       return await ExecutionDomainChannel.open(client, owner, { execution_id, profile_id: 'mcp-stdio-v1', workspace_id: 'default' },
-        { version: 1, argv: [command, ...request.args.map(map)], cwd: '/workspace', env: request.env },
+        { version: 1, argv: [command, ...request.args.map(map)], cwd: '/workspace', env },
         { inputBytes: 65536, outputBytes: 65536, checks: 8, pollMs: 100, openMs: 45000, closeMs: 45000 }, signal,
         original => { channel = original })
     } catch (error) { client.close();throw error }

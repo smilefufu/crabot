@@ -26,6 +26,9 @@ const reasons = {
   platform_runtime_conflict: '发现原运行材料或 cgroup。请核实原生产者已退出及原准备记录。',
   account_conflict: '专用账号或组已存在但没有原准备事实。请核实来源，不借用现有账号。',
   systemd_cgroup_unavailable: 'systemd 或统一 cgroup v2 不可用，当前机器不能运行 system mode。',
+  fixed_profile_unavailable: '当前完整发行缺少或无法读取 execution-profile.json。请使用附带匹配执行容量 profile 的完整 system 发行修复。',
+  fixed_images_unavailable: '当前发行的 .execution-images 固定镜像材料缺失或不可读。请用匹配完整安装包修复，不在运行时拉取其它镜像。',
+  fixed_profile_invalid: '当前 execution-profile.json 的格式或预算覆盖不合要求，请使用匹配的完整发行修复。',
 }
 export function executionInstallRetry(root) {
   if (typeof root !== 'string' || !root.startsWith('/') || /[\0\r\n]/.test(root)) return '重新运行原 system 安装/配置入口'
@@ -33,7 +36,11 @@ export function executionInstallRetry(root) {
 }
 export function executionInstallDiagnostic(error, root) {
   const stage = Object.hasOwn(repairs, error?.install_step) ? error.install_step : 'preflight'
-  const reason = Object.hasOwn(reasons, error?.install_reason) ? reasons[error.install_reason] : ''
+  const unavailable = ['ENOENT', 'EACCES', 'ENOTDIR'].includes(error?.code)
+  const material = unavailable && error?.path === root + '/execution-profile.json' ? 'fixed_profile_unavailable'
+    : unavailable && [root + '/.execution-images', root + '/.execution-images/manifest.json'].includes(error?.path) ? 'fixed_images_unavailable'
+      : error?.code === 'CRABOT_EXECUTION_PROFILE_UNVERIFIED' ? 'fixed_profile_invalid' : undefined
+  const reason = reasons[material] ?? (Object.hasOwn(reasons, error?.install_reason) ? reasons[error.install_reason] : '')
   const unknown = error?.code === 'CRABOT_EXECUTION_INSTALL_UNKNOWN'
   const unit = { anchor: 'network', engine: 'engine', uplink: 'uplink', server: 'server' }[stage]
   const service = unit ? 'crabot-execution-' + unit + '.service' : 'crabot-execution.service'

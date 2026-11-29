@@ -44,3 +44,10 @@ test('unknown dispatch remains unknown and malicious stages never become command
   assert.match(text, /阶段=preflight/);assert.match(text, /原派发结果未知/)
   assert.doesNotMatch(text, /caller|private text/)
 })
+test('missing fixed assets name the exact repair category without echoing unrelated filesystem errors', () => {
+  const root = '/opt/crabot/releases/' + 'a'.repeat(64)
+  assert.match(executionInstallDiagnostic({ code: 'ENOENT', path: root + '/execution-profile.json' }, root), /缺少或无法读取 execution-profile.json/)
+  assert.match(executionInstallDiagnostic({ code: 'EACCES', path: root + '/.execution-images' }, root), /固定镜像材料缺失或不可读/)
+  const text = executionInstallDiagnostic({ code: 'ENOENT', path: '/home/private/secret-body', message: 'private-business' }, root)
+  assert.doesNotMatch(text, /secret-body|private-business/)
+})
