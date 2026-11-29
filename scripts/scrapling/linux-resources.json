@@ -15,7 +15,7 @@
     {
       "package": "libasound2",
       "version": "1.2.6.1-1ubuntu1.2",
-      "url": "http://ports.ubuntu.com/ubuntu-ports/pool/main/a/alsa-lib/libasound2_1.2.6.1-1ubuntu1.2_arm64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261001T000000Z/pool/main/a/alsa-lib/libasound2_1.2.6.1-1ubuntu1.2_arm64.deb",
       "sha256": "d9c6a79794e3cb8c46c2a87734a367eeb7f216cca7b58a533e836c33f3020eea"
     },
     {
@@ -111,7 +111,7 @@
     {
       "package": "libexpat1",
       "version": "2.4.7-1ubuntu0.9",
-      "url": "http://ports.ubuntu.com/ubuntu-ports/pool/main/e/expat/libexpat1_2.4.7-1ubuntu0.9_arm64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261001T000000Z/pool/main/e/expat/libexpat1_2.4.7-1ubuntu0.9_arm64.deb",
       "sha256": "b61d2bdf82134f6db0ba5c73d9cfe88805a64cbadbd0d0dffff8410958aab005"
     },
     {
@@ -183,7 +183,7 @@
     {
       "package": "libgssapi-krb5-2",
       "version": "1.19.2-2ubuntu0.10",
-      "url": "http://ports.ubuntu.com/ubuntu-ports/pool/main/k/krb5/libgssapi-krb5-2_1.19.2-2ubuntu0.10_arm64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261001T000000Z/pool/main/k/krb5/libgssapi-krb5-2_1.19.2-2ubuntu0.10_arm64.deb",
       "sha256": "e1001bffd91dd306498ec1824a8330014399a0e0889a562069003726348d7f55"
     },
     {
@@ -207,7 +207,7 @@
     {
       "package": "libk5crypto3",
       "version": "1.19.2-2ubuntu0.10",
-      "url": "http://ports.ubuntu.com/ubuntu-ports/pool/main/k/krb5/libk5crypto3_1.19.2-2ubuntu0.10_arm64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261001T000000Z/pool/main/k/krb5/libk5crypto3_1.19.2-2ubuntu0.10_arm64.deb",
       "sha256": "e51d72b346813b57f26c09827f96eb856adb9b553814fbc61a5e8c8a25d292a3"
     },
     {
@@ -219,13 +219,13 @@
     {
       "package": "libkrb5-3",
       "version": "1.19.2-2ubuntu0.10",
-      "url": "http://ports.ubuntu.com/ubuntu-ports/pool/main/k/krb5/libkrb5-3_1.19.2-2ubuntu0.10_arm64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261001T000000Z/pool/main/k/krb5/libkrb5-3_1.19.2-2ubuntu0.10_arm64.deb",
       "sha256": "8de066e35be457bf0c53c995f8baa270ad61566dcd892d0a7cc3c0438ff513b7"
     },
     {
       "package": "libkrb5support0",
       "version": "1.19.2-2ubuntu0.10",
-      "url": "http://ports.ubuntu.com/ubuntu-ports/pool/main/k/krb5/libkrb5support0_1.19.2-2ubuntu0.10_arm64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261001T000000Z/pool/main/k/krb5/libkrb5support0_1.19.2-2ubuntu0.10_arm64.deb",
       "sha256": "c535d5ccf5ea99fb63d86b33082c5ed553a6aa8c7cbf3fed1ef0dac1d7b7dcd6"
     },
     {
@@ -285,7 +285,7 @@
     {
       "package": "libpcre2-8-0",
       "version": "10.39-3ubuntu0.1",
-      "url": "http://ports.ubuntu.com/ubuntu-ports/pool/main/p/pcre2/libpcre2-8-0_10.39-3ubuntu0.1_arm64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261001T000000Z/pool/main/p/pcre2/libpcre2-8-0_10.39-3ubuntu0.1_arm64.deb",
       "sha256": "b85beefd54108f1c34a89cb26688eb1b2eeaa099e4995091295a1d39f9c67a91"
     },
     {
