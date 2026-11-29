@@ -1,5 +1,12 @@
 # Crabot 项目进度
 
+### BG Registry 读放大与死 shell 收口（2026-11-29，PR #269，已部署 desktop.37-local）
+
+- 现象：本机 desktop.36 实例卡死，运行记录页面请求 20s~117s 不返回、agent 约 1.5 核空转；当场 71 个 `running` shell 的 PID 全部已死、registry 4.15MB 无缓存、当日 281 次 `promoted-exit registry update failed` / 1678 次 rename EPERM。隔离复现 300/300：进程内读句柄未关时 Windows rename 覆盖必 EPERM。
+- 修复：registry 按文件版本缓存解析结果，读正文/解析与写文件统一走既有 mutex；原子写最终失败清理 tmp；退出结算与 register 带 30s 退避重试，register 失败不再让 `registeredPromise` 永挂；新增 300s `ShellLivenessSweep` 收口运行期死 shell；判活无法核实启动时间（Windows Cygwin ps / 无 procps）时按存活处理（review 修正）。Worker 台账 7.6MB 重解析维持 2026-09-26 spec 的既有边界，不在本次范围。
+- 验证：新增 16 项回归先红后绿；bg-entities + agent-handler + subagent/child 共 180 项中 7 项失败，与 origin/main 同机基线失败集合完全一致（Windows Git Bash inline 捕获/mkfifo、EBUSY 噪声）；Agent `tsc --noEmit` 通过。
+- 部署：从 main `29946741` 构建 `0.1.0-desktop.37-local` 未签名单层候选（EXE 564,658,099 字节，SHA-256 `0e61898e4bc592725f0317603abf482d756d0ec201bd84b3570f9ad712e042a3`，位于 `.desktop-build/manual-37/installer-dist/distribution/`）；`crabot stop` 后进程全部退出，`/S` 静默安装成功，安装后 core-release 为 37、source_dirty=false，四模块 running。启动索引 320s；新实例无 `promoted-exit` 失败、tmp 不增长；索引完成后实测 `list_managers_admin` 3.6s、`list_workers_admin` 5.4s。构建沿用 manual-36 的 ICO shim（`ELECTRON_BUILDER_ICONS_TOOLSET_DIR`），stage/package/installer 一次通过。
+
 ### 内置反思权限主体修复（2026-11-28，PR #268）
 
 - 现象：部署实例自 2026-11-04 起每日反思的 Memory 调用与摘要投递均被 `CAPABILITY_UNKNOWN: 缺少可信主体授权` 拒绝；现有 3 条长期记忆全部在 trash。
