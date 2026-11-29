@@ -13,7 +13,8 @@
 - Core Main→MM 当前 child/bearer→Agent IPC/SDK MCP 接线保持，环境准备进入工作域；Root 出生/CLI/批量仅分项验证。每 UID 有界阶段/修复诊断已接，管理后台展示与全执行入口纳管仍待完成。
 - 固定 seccomp/AppArmor、engine 无 MAC_ADMIN/NNP、有头及跨桌面拒绝、同父位复用及原 Core 停止恢复见[实测§53–60](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)。原目录 FD/UID 换链和诊断20项，OS准备/原收据恢复7+11项，native拒绝9项；兄弟仍为真实UID进程，非另一实际Crabot，未算正式全链。
 - [实测§63](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)：d8850836实际生成工作镜像（约1.57GB）及带镜像/profile的ARM64 Core（32577项、约3.81GB）。真实归档还原、双进程原生锁、ARM64入口12项拒绝通过；镜像未实际导入专用engine、容量仍为待测候选，不算system发行或Agent/MCP通过。
-- 本轮记录/锁/模板56项、native12项、uplink8项及构建/诊断/安装43项通过；Core类型检查通过。VM挂载交接修复已实测。两轮正式安装被私有umask生成的0600元数据正确拒绝；09ffb86f只修独占新建metadata FD为0644，Core/诊断28项通过，修后真包待重建。原失败、SQL/B与输入保留。
+- 本轮记录/锁/模板56项、native12项、uplink8项及构建/诊断/安装43项通过；Core类型检查通过。修后l真包在0077构建/安装条件下通过真实system Core安装，所选native入口清除预加载并正确拒绝缺执行资产；尚未初始化平台。实际uplink降权/私有挂载/正常停止通过；实际Docker进程先于API就绪的竞态已复现，准备器补有限只读等待，不重复启动或导入。
+- 用户已确认Scrapling新缓存沿本人原工作区`.crabot-mcp/scrapling`，旧缓存不迁移、不增加Root挂载；标准内置适配与自定义边界等48项通过。诊断/元数据29项、本地ARM64入口6项通过；完整正式链仍待验收，原失败和私有材料保留。
 - 同一4CPU/12GiB/40GiB VM继续验证，未扩容；资料64GiB/宿主30GiB停止线保持。只在完整清单、归档实际还原和零引用证据齐全后回收重复副本，原失败保留。继续修后完整发行/真实初始化、Root→Core→Agent→MCP及退出/复用/故障；全链通过前不提PR、不推产品、不部署/发包，不动业务Docker或真实数据。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）

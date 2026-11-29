@@ -16,7 +16,8 @@ import { parseExecutionImages } from './execution-images.mjs'
 const state = '/var/lib/crabot-execution', base = '/crabot.slice/crabot-execution.slice'
 const names = { platform: 'crabot-execution.slice', infrastructure: 'crabot-execution-infrastructure.slice', helpers: 'crabot-execution-helpers.slice' }
 const accountName = 'crabot-execution-uplink', execute = promisify(execFile)
-const environment = { PATH: '/usr/sbin:/usr/bin:/sbin:/bin', LANG: 'C.UTF-8', SYSTEMD_COLORS: '0', SYSTEMD_PAGER: 'cat' }
+const environment = { PATH: '/usr/sbin:/usr/bin:/sbin:/bin', HOME: state, DOCKER_CONFIG: state + '/docker-client',
+  LANG: 'C.UTF-8', SYSTEMD_COLORS: '0', SYSTEMD_PAGER: 'cat' }
 const digest = bytes => createHash('sha256').update(bytes).digest('hex')
 const fail = (reason = 'original_effect_unverified') => { throw Object.assign(new Error('固定平台准备前提或原效果无法核验。'),
   { code: 'CRABOT_EXECUTION_INSTALL_UNVERIFIED', install_reason: reason }) }
@@ -226,7 +227,15 @@ export async function prepareInstalledExecutionPlatform(root, installed) {
       while (true) {
         const current = native.inspectProcess(original.pid)
         if (!current || current.started !== original.started || current.parent !== original.parent) fail()
-        try { services.set(step, await serviceFacts(step));break }
+        try {
+          const originalFacts = await serviceFacts(step)
+          if (step === 'engine') {
+            const info = JSON.parse(await run(path.join(root, '.execution-runtime/bin/docker'),
+              ['--host=unix:///run/crabot-execution-engine/engine.sock', 'info', '--format', '{{json .}}']))
+            if (info.CgroupVersion !== '2' || info.CgroupDriver !== 'systemd') fail('service_unverified')
+          }
+          services.set(step, originalFacts);break
+        }
         catch { if (Date.now() >= deadline) fail('service_unverified');await new Promise(resolve => setTimeout(resolve, 100)) }
       }
       return structuredClone(services.get(step))
