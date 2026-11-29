@@ -39,7 +39,7 @@ try {
   const inode = file => fs.statSync(file, { bigint: true }).ino
   if (role === 'server' ? inode('/proc/self/ns/net') !== inode('/proc/' + anchor.pid + '/ns/net')
     : inode('/proc/self/ns/net') !== inode('/proc/1/ns/net')) throw new Error('unverified namespace')
-  const args = [python, '-I', path.join(root, 'scripts/execution-' + role + '.py')]
+  const args = [python, '-I', '-B', path.join(root, 'scripts/execution-' + role + '.py')]
   if (role === 'uplink') {
     const account = new PrivateExecutionJournal(state, 'uplink-account.json', 1024).initial
     if (!account || Object.keys(account).sort().join(',') !== 'gid,uid,version' || account.version !== 1
