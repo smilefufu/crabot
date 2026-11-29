@@ -69,4 +69,11 @@ describe('sealed execution profile and fixed units', () => {
     }
     expect(() => renderLinuxExecutionUnits('/opt/first:/user/other', p, '/opt/first:/user/other/python')).toThrow(/Unverified/)
   })
+  it.each(['control', 'engine', 'server'] as const)('places %s namespace joining in Unit so systemd actually applies it', role => {
+    const root = '/opt/crabot/releases/' + 'b'.repeat(64)
+    const [unit, service] = renderLinuxExecutionUnits(root, profile(), root + '/python/bin/python3')[role].split('\n[Service]\n')
+    expect(unit).toContain('JoinsNamespaceOf=crabot-execution-network.service\n')
+    expect(service).not.toContain('JoinsNamespaceOf=')
+    expect(service).toContain('PrivateNetwork=yes\nPrivateMounts=no\n')
+  })
 })
