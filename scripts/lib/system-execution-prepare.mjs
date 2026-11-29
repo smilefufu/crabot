@@ -66,6 +66,11 @@ function create(file, value, mode = 0o600) {
   try { fs.fsyncSync(parent) } finally { fs.closeSync(parent) }
 }
 const fingerprint = value => ({ sha256: digest(JSON.stringify(value)) })
+export function executionInstallObjectCounts(slots, controls, helpers) {
+  const generation = 8 * slots + 4 * controls + helpers + 5
+  // One current generation plus the unchanged future reserve; two shared parents persist outside those generations.
+  return { platform: 2 * generation + 2, infrastructure: 2 * (slots + 3), helpers: 2 * helpers }
+}
 function stat(file) {
   const s = fs.statSync(file, { bigint: true })
   return { dev: s.dev.toString(), inode: s.ino.toString() }
@@ -122,7 +127,7 @@ export async function prepareInstalledExecutionPlatform(root, installed) {
   const diskFacts = list => fingerprint(list.map(name => ({ name, ...stat(state + '/' + name), sha256: digest(read(state + '/' + name, 32768, name !== 'uplink-etc/resolv.conf')) })))
   const budgets = { platform: profile.platform, infrastructure: profile.infrastructure, helpers: profile.helpers }
   const controls = 99, slots = controls * profile.work_slots_per_instance
-  const counts = { platform: 8 * slots + 4 * controls + profile.helper_concurrency + 5, infrastructure: slots + 3, helpers: profile.helper_concurrency }
+  const counts = executionInstallObjectCounts(slots, controls, profile.helper_concurrency)
   const sliceText = budget => '# Managed by Crabot: fixed execution capacity.\n[Unit]\nDescription=Crabot execution capacity\n\n[Slice]\nMemoryAccounting=yes\nCPUAccounting=yes\nTasksAccounting=yes\nMemoryMax=' + budget.memory_bytes
     + '\nMemorySwapMax=0\nTasksMax=' + budget.pids + '\nCPUQuota=' + budget.nano_cpus / 10000000 + '%\nCPUQuotaPeriodSec=100ms\n';
   const definitions = { 'crabot.slice': sliceText(profile.platform) }
