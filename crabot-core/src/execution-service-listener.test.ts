@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events'
 import { createServer, type Socket } from 'node:net'
 import { afterEach, expect, it, vi } from 'vitest'
 import { listenExecutionServices } from './execution-service-listener.js'
+import { acquireExecutionPlatformOwner } from './execution-platform-owner.js'
 
 vi.mock('node:net',()=>({createServer:vi.fn()}))
 afterEach(()=>{vi.restoreAllMocks()})
@@ -53,6 +54,34 @@ function fixture(){
   return {native,services,factory,files,sockets,listeners,descriptors,held:()=>held,failPublish:()=>{fail=startup}}
 }
 const settle=async()=>{for(let i=0;i<20;i++)await Promise.resolve()}
+
+it('installation and both runtime surfaces compete for the same native writer lock', async()=>{
+  const f=fixture(), installer=acquireExecutionPlatformOwner(f.native)
+  await expect(listenExecutionServices(f.native,f.factory)).rejects.toThrow('already owns')
+  expect(f.factory).not.toHaveBeenCalled();expect(f.sockets.size).toBe(0)
+  installer.release()
+  const service=await listenExecutionServices(f.native,f.factory)
+  expect(()=>acquireExecutionPlatformOwner(f.native)).toThrow('already owns')
+  await service.close()
+  expect(()=>installer.assertOwner()).toThrow('owner changed')
+  const replacement=acquireExecutionPlatformOwner(f.native);replacement.release()
+})
+
+it('a changed native installer identity cannot dispatch or release the old ownership',()=>{
+  const f=fixture(), installer=acquireExecutionPlatformOwner(f.native)
+  f.native.inspectProcess.mockReturnValue({...owner,started:'replacement'})
+  expect(()=>installer.assertOwner()).toThrow('owner changed')
+  expect(()=>installer.release()).toThrow('owner changed')
+  expect(f.native.releaseFileLock).not.toHaveBeenCalled()
+})
+
+it('a caller cannot rewrite the native authority through the exported identity snapshot',()=>{
+  const f=fixture(), installer=acquireExecutionPlatformOwner(f.native)
+  installer.identity.started='replacement'
+  f.native.inspectProcess.mockReturnValue({...owner,started:'replacement'})
+  expect(()=>installer.assertOwner()).toThrow('owner changed')
+  f.native.inspectProcess.mockReturnValue({...owner});installer.release()
+})
 
 it.each([control,startup,'/run','/'])('rejects employee-inaccessible publication ancestry before creating platform state: %s',async directory=>{
   const f=fixture(),stat=vi.mocked(fs.lstatSync).getMockImplementation()!

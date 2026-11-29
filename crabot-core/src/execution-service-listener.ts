@@ -5,13 +5,12 @@ import { createServer, type Socket } from 'node:net'
 import type { WorkerProcessIdentity } from 'crabot-shared'
 import type { ExecutionControlDescriptor } from './execution-control-types.js'
 import { readExecutionControlDescriptor, verifyExecutionControlDirectory, type ExecutionControlLockNative } from './execution-control-listener.js'
+import { acquireExecutionPlatformOwner } from './execution-platform-owner.js'
 
 interface Surface { accept(socket: Socket): void; close(): Promise<void> }
 interface Services { control: Surface; startup: Surface; close(): Promise<void> }
 interface Native extends ExecutionControlLockNative { isProcessExited(pid: number): boolean }
 const directories = { control: '/run/crabot-execution-control', startup: '/run/crabot-execution-startup' }
-// An unsuccessful shutdown must not allow GC to release a native lock while old callbacks still exist.
-const heldLocks = new Set<unknown>()
 const same = (a: WorkerProcessIdentity, b: WorkerProcessIdentity | null) => !!b && a.pid === b.pid
   && a.parent === b.parent && a.owner === b.owner && a.started === b.started && a.executable === b.executable
 function record(file: string): void {
@@ -52,21 +51,11 @@ export async function listenExecutionServices(native: Native,
   makeServices: (generation: string, assertOwner: () => void) => Services | Promise<Services>) {
   if (process.geteuid?.() !== 0) throw new Error('Execution service requires root')
   for (const directory of Object.values(directories)) verifyExecutionControlDirectory(directory)
-  const actual = native.inspectProcess(process.pid)
-  if (!actual || actual.owner !== '0') throw new Error('Execution service identity unavailable')
-  const identity = { ...actual }
-  const lockFile = path.join(directories.control, 'service.lock')
-  if (!missing(lockFile)) record(lockFile)
-  const handle = native.tryFileLock(lockFile, JSON.stringify({ pid: process.pid }))
-  if (!handle) throw new Error('Execution service already owns the platform')
-  heldLocks.add(handle)
-  let owned = true, accepting = false, services: Services | undefined, closing: Promise<void> | undefined
+  const owner = acquireExecutionPlatformOwner(native), { identity, assertOwner } = owner
+  let accepting = false, services: Services | undefined, closing: Promise<void> | undefined
   const generation = randomUUID(), surfaces: Array<{
     directory: string; descriptor: ExecutionControlDescriptor; listener: ReturnType<typeof createServer>; published: boolean; temporary: string; socket: string
   }> = []
-  const assertOwner = () => {
-    if (!owned || !heldLocks.has(handle) || !same(identity, native.inspectProcess(process.pid))) throw new Error('Execution service owner changed')
-  }
   const close = () => closing ??= (async () => {
     accepting = false
     const listeners = surfaces.map(s => new Promise<void>((resolve, reject) => {
@@ -90,10 +79,9 @@ export async function listenExecutionServices(native: Native,
       for (const file of [s.temporary, s.socket]) if (!missing(file)) fs.unlinkSync(file)
       syncDirectory(s.directory)
     }
-    native.releaseFileLock(handle);heldLocks.delete(handle);owned = false
+    owner.release()
   })()
   try {
-    record(lockFile)
     assertOwner()
     for (const directory of Object.values(directories)) preparePublication(directory, native)
     services = await makeServices(generation, assertOwner);assertOwner()
