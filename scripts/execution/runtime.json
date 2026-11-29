@@ -3,7 +3,7 @@
   "linux-arm64": {
     "opensandbox": {
       "url": "https://github.com/opensandbox-group/OpenSandbox/archive/refs/tags/release-1.2.1.tar.gz",
-      "sha256": "3790ea1856f9542b5bb1b3bbd8fb00257b9c0826470ca1318a9a2e4284a2a72d"
+      "sha256": "8fa82c0be057a6024fb740451fecd7111ea636c3ca18dde090a74b1a673eead2"
     },
     "docker": {
       "url": "https://download.docker.com/linux/static/stable/aarch64/docker-29.10.0.tgz",

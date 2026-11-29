@@ -81,14 +81,14 @@ export async function prepareExecutionRuntime(root, { cache, signal, logger = co
   const uv = runtime.executables.uv, project = path.join(source, 'server'), requirements = path.join(directory, 'requirements.txt')
   let env = { ...product.productEnvironment(runtime, building), UV_PYTHON_DOWNLOADS: 'never', PYTHONDONTWRITEBYTECODE: '1', PYTHONNOUSERSITE: '1' }
   env = { ...env, ...await uvTransport(uv, root, env) }
-  await run(uv, ['export', '--frozen', '--no-dev', '--no-emit-project', '--output-file', requirements], { cwd: project, env })
+  await run(uv, ['export', '--quiet', '--frozen', '--no-dev', '--no-emit-project', '--output-file', requirements], { cwd: project, env })
   const sourceIndex = await selectPackageSource('python', { logger, env })
   const packages = path.join(directory, 'python/site-packages')
   await withPackageSource(sourceIndex, (index, child, timeout) => run(uv, ['pip', 'sync', '--python', runtime.executables.python,
     '--target', packages, '--only-binary', ':all:', '--require-hashes', '--index', index, '--default-index', index, requirements],
   { cwd: project, env: child, timeout, captureError: true }), { env, logger })
   await fs.mkdir(path.join(directory, 'licenses'))
-  await fs.copyFile(path.join(source, 'LICENSE'), path.join(directory, 'licenses/OpenSandbox-LICENSE'))
+  await fs.copyFile(path.join(source, 'server/LICENSE'), path.join(directory, 'licenses/OpenSandbox-LICENSE'))
   await fs.writeFile(path.join(directory, 'licenses/SOURCES.json'), JSON.stringify({ versions: config.versions, assets }, null, 2) + '\n')
   for (const command of ['dockerd', 'slirp4netns']) await run(path.join(bin, command), ['--version'], { env, timeout: 10000 })
   await run(runtime.executables.python, ['-I', '-c', 'import sys;sys.path[:0]=sys.argv[1:];import uvicorn,docker,opensandbox_server', packages, path.join(directory, 'server')], { env, timeout: 10000 })

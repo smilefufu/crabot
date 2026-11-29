@@ -1,7 +1,8 @@
 # Crabot 的固定 OpenSandbox 适配
 
-目标版本为 OpenSandbox `release-1.2.1`，源码归档 SHA256：
-`3790ea1856f9542b5bb1b3bbd8fb00257b9c0826470ca1318a9a2e4284a2a72d`。
+目标版本为 OpenSandbox `release-1.2.1`。正式构建固定[官方源码归档](https://github.com/opensandbox-group/OpenSandbox/archive/refs/tags/release-1.2.1.tar.gz)，SHA256：
+`8fa82c0be057a6024fb740451fecd7111ea636c3ca18dde090a74b1a673eead2`。
+早期研究重打包输入的 SHA256 为 `3790ea1856f9542b5bb1b3bbd8fb00257b9c0826470ca1318a9a2e4284a2a72d`；保留其原证据，但不将其作为官方 URL 可复现的发行归档。
 上游项目及 Apache-2.0 许可见 <https://github.com/opensandbox-group/OpenSandbox/tree/release-1.2.1>。
 本目录只保存 Crabot 适配器与固定补丁，不包含完整上游源码。
 
