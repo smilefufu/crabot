@@ -37,9 +37,10 @@ export function executionInstallRetry(root) {
 export function executionInstallDiagnostic(error, root) {
   const stage = Object.hasOwn(repairs, error?.install_step) ? error.install_step : 'preflight'
   const unavailable = ['ENOENT', 'EACCES', 'ENOTDIR'].includes(error?.code)
-  const material = unavailable && error?.path === root + '/execution-profile.json' ? 'fixed_profile_unavailable'
-    : unavailable && [root + '/.execution-images', root + '/.execution-images/manifest.json'].includes(error?.path) ? 'fixed_images_unavailable'
-      : error?.code === 'CRABOT_EXECUTION_PROFILE_UNVERIFIED' ? 'fixed_profile_invalid' : undefined
+  let material
+  if (unavailable && error?.path === root + '/execution-profile.json') material = 'fixed_profile_unavailable'
+  else if (unavailable && [root + '/.execution-images', root + '/.execution-images/manifest.json'].includes(error?.path)) material = 'fixed_images_unavailable'
+  else if (error?.code === 'CRABOT_EXECUTION_PROFILE_UNVERIFIED') material = 'fixed_profile_invalid'
   const reason = reasons[material] ?? (Object.hasOwn(reasons, error?.install_reason) ? reasons[error.install_reason] : '')
   const unknown = error?.code === 'CRABOT_EXECUTION_INSTALL_UNKNOWN'
   const unit = { anchor: 'network', engine: 'engine', uplink: 'uplink', server: 'server' }[stage]
