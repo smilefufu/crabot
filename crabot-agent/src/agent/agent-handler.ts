@@ -7,6 +7,7 @@ import { createAdapter } from '../engine/index.js'
 import { BgEntityRegistry } from '../engine/bg-entities/registry.js'
 import { killShellTree } from '../engine/bg-entities/bg-shell.js'
 import { ReadoptReaper } from '../engine/bg-entities/reaper.js'
+import { ShellLivenessSweep } from '../engine/bg-entities/liveness-sweep.js'
 import type { BgEntityOwner, BgEntityRecord, BgEntityStatus, BgEntityType, BgShellRegistryRecord } from '../engine/bg-entities/types.js'
 import { BG_EXIT_RETRY_DELAYS_MS } from '../engine/bg-entities/types.js'
 import type { BashBgContext } from '../engine/tools/index.js'
@@ -309,6 +310,8 @@ export class AgentHandler {
   private readonly bgRegistry: BgEntityRegistry
   /** 监视跨重启认领回来、仍存活的 shell；退出时通知（唤醒 resumed worker + 持久通知）。 */
   private readonly readoptReaper: ReadoptReaper
+  private readonly shellLivenessSweep: ShellLivenessSweep
+  private disposed = false
   /** Per-task output cursor map: key = `${taskId}:${entityId}` → byte offset */
   private readonly bgCursorMap = new Map<string, number>()
   /** AbortControllers for running bg sub-agents (key=entity_id); shared with BgToolDeps */
@@ -362,6 +365,10 @@ export class AgentHandler {
       this.bgRegistry,
       (info) => { void this.routeShellExit(info).catch((error) => console.error('[AgentHandler] readopt shell notification failed:', error)) },
     )
+    this.shellLivenessSweep = new ShellLivenessSweep(
+      this.bgRegistry,
+      (info) => { void this.routeShellExit(info).catch((error) => console.error('[AgentHandler] shell liveness notification failed:', error)) },
+    )
     this.sdkEnv = sdkEnv
     this.deps = options?.deps
     this.extra = config.extra ?? {}
@@ -398,6 +405,9 @@ export class AgentHandler {
       .catch((err) => {
         console.error('[AgentHandler] bg-entities recovery failed:', err)
       })
+      .finally(() => {
+        if (!this.disposed) this.shellLivenessSweep.start()
+      })
 
     // Startup: GC dead entities older than 7 days
     void this.bgRegistry.gcDeadEntities(new Date()).catch((err) => {
@@ -418,11 +428,13 @@ export class AgentHandler {
    * Call this in tests and when the worker is being shut down to avoid timer leaks.
    */
   dispose(): void {
+    this.disposed = true
     if (this.gcIntervalHandle) {
       clearInterval(this.gcIntervalHandle)
       this.gcIntervalHandle = undefined
     }
     this.readoptReaper.stop()
+    this.shellLivenessSweep.stop()
     this.workerEntityExitQueues.clear()
     this.drainingWorkerEntityExitQueues.clear()
     for (const timer of this.workerEntityExitRetryTimers.values()) clearTimeout(timer)
