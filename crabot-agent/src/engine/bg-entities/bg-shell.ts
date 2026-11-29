@@ -686,6 +686,14 @@ async function startShellWithGrace(opts: RunShellWithGraceOpts): Promise<RunShel
  * `kill(pid,0)` 判出死/活，不依赖这里的时间。
  */
 export async function readProcStartTime(pid: number): Promise<string> {
+  return (await readProcStartTimeStrict(pid)) ?? new Date().toISOString()
+}
+
+/**
+ * 真实进程启动时间；`ps -o lstart` 不可用（Windows Cygwin ps、无 procps 的精简镜像）或解析
+ * 失败时返回 null，表示无法核实。判活方不得把“无法核实”当成“已死”。
+ */
+export async function readProcStartTimeStrict(pid: number): Promise<string | null> {
   try {
     const { stdout } = await execFileAsync('ps', ['-o', 'lstart=', '-p', String(pid)], {
       env: buildChildEnv({ LC_ALL: 'C' }),
@@ -696,7 +704,7 @@ export async function readProcStartTime(pid: number): Promise<string> {
     if (Number.isNaN(ms)) throw new Error(`unparseable ps lstart: ${trimmed}`)
     return new Date(ms).toISOString()
   } catch {
-    return new Date().toISOString()
+    return null
   }
 }
 

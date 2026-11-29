@@ -16,7 +16,7 @@ import { ExecutionAdmissions } from '../../core/execution-admissions.js'
 import { getBgEntitiesRegistryPath } from '../../core/data-paths'
 import {
   exitcodeFileForLog,
-  readProcStartTime,
+  readProcStartTimeStrict,
   stdoutFileForLog,
   stderrFileForLog,
   stdoutFifoForLog,
@@ -390,12 +390,17 @@ export class BgEntityRegistry {
   async reapShellIfDead(
     rec: BgShellRegistryRecord,
   ): Promise<{ status: 'completed' | 'failed' | 'killed'; exit_code: number } | null> {
-    if (rec.status !== 'running') return null
-    if (await this.isShellAlive(rec)) return null
-    const sentinelEc = await this.readSentinelExitCode(rec)
+    const binding = this.shellProcesses.get(rec.entity_id)
+    // 本进程仍持有未退出的 child：进程必存活，不参与判死。
+    if (binding && !binding.exited) return null
+    // 以当前记录为准：reaper / 巡检 / 退出处理可能持不同快照并发收口同一条记录。
+    const current = await this.get(rec.entity_id)
+    if (!current || current.type !== 'shell' || current.status !== 'running') return null
+    if (await this.isShellAlive(current)) return null
+    const sentinelEc = await this.readSentinelExitCode(current)
     const status: 'completed' | 'failed' = sentinelEc === 0 ? 'completed' : 'failed'
     const exit_code = sentinelEc ?? -1
-    const updated = await this.update(rec.entity_id, {
+    const updated = await this.update(current.entity_id, {
       status,
       exit_code,
       ended_at: new Date().toISOString(),
@@ -591,9 +596,10 @@ export class BgEntityRegistry {
       return false
     }
 
-    // Step 2: anti-PID-reuse guard — compare recorded starttime vs current
-    const currentStart = await readProcStartTime(rec.pid).catch(() => null)
-    if (!currentStart) return false
+    // Step 2: anti-PID-reuse guard — compare recorded starttime vs current.
+    // 拿不到真实启动时间（Windows Cygwin ps / 无 procps）时不能当成已死：PID 仍存在即按存活处理。
+    const currentStart = await readProcStartTimeStrict(rec.pid)
+    if (currentStart === null) return true
 
     const recordedMs = new Date(rec.process_started_at).getTime()
     const currentMs = new Date(currentStart).getTime()
