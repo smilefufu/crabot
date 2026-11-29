@@ -5,7 +5,7 @@
 - 补上既有设计漏接线：worker task 进入 `closed` 时调用 `removeTerminalShellsByTask`，清该 task 名下终态 shell；7d GC 仍作兜底。
 - 定向验证：`workerBecameClosed` + `cleanupTerminalBackgroundForTask` 相关测试通过。未部署到本机 release 实例（实例此前已手工压库恢复）。
 
-### Harness 安全执行与资源治理：Root正式发布，首实例对象额度修复待整链重验（2026-11-29）
+### Harness 安全执行与资源治理：两实例正式开通，批量授权修复及冷启动资格推进中（2026-11-29）
 
 - 已确认[产品设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-24-harness-sandbox-product-design.md)：Linux OpenSandbox＋专用 engine/cgroup v2/私有管理网络，Mac 受管 Linux VM，Windows 原生资格未通过。system 强制保护，user 默认开且本人可明确关闭；支持 root 批量启动。注册上限仍 99，200 仅调度模型。
 - 总账、公平准入、固定 work/control 位及有界 helper 已接；B 持续计账，C 仅在实际缩额/持久封存后归还，完整弹性/容量待验收。按用户决定暂缓持久磁盘配额和存储迁移；原路径/权限、CPU/内存/PIDs及 tmpfs 限额保持。
@@ -13,9 +13,10 @@
 - Core Main→MM 当前 child/bearer→Agent IPC/SDK MCP 接线保持，环境准备进入工作域；Root 出生/CLI/批量仅分项验证。每 UID 有界阶段/修复诊断已接，管理后台展示与全执行入口纳管仍待完成。
 - 固定 seccomp/AppArmor、engine 无 MAC_ADMIN/NNP、有头及跨桌面拒绝、同父位复用及原 Core 停止恢复见[实测§53–60](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)。原目录 FD/UID 换链和诊断20项，OS准备/原收据恢复7+11项，native拒绝9项；兄弟仍为真实UID进程，非另一实际Crabot，未算正式全链。
 - [实测§63–66](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)：实际ARM64完整Core构建、Root安装核验、原生锁/固定入口拒绝、首次准备未知显式重试不重放均有实机证据；专用engine已实际导入三份固定镜像，无业务容器。容量仍为待测候选，Agent/MCP未验收。
-- 修后x完整包（32578项/约3.815GB、inventory dd4f8f66、源码d778fe22）经独立Root全量核验、普通首次准备全部completed，Root已正式发布两条受保护IPC。实际Linux用户A经正式CLI建目录/登记，但首次prepare_instance被CAPACITY_WAIT拒绝，Core/Agent/MCP尚未启动；B只建OS账号。安装对象容量误设为未来预留本身，未容纳现有对象，已修为有限的当代＋未来预留容量，检查策略不变。2项先红后绿、49项安装回归、35项Core组件通过；独立真实小额度cgroup验证正常准入、相等放行和超界拒绝通过（约20.4MiB峰值）。当前包、原SQL/凭据/注册表和首次失败保留，修后正式新包仍待重验。
+- y正式包（源码bce829c5、inventory10d26054）经实际system安装、独立Root全量核验和普通首次准备，Root发布两条IPC；两个真实UID62005/62006均经正式CLI开通，形成6基线/4工作位/2控制位。安装对象计数修复已消除首次准入阻断。正式批量首次被授权函数同名变量TDZ拒绝，局部更名修复2项先红后绿、相关63项通过；真实UID＋读过offset的FD3＋实际协调unit对照原版报错、修后授权通过，原维护记录未改；修后正式包批量仍待重验。
+- 本人正式启动创建了受限controller，但0.75CPU测试候选下首次校验/初始化耗用126.148s CPU、约184s墙钟，超过90s Core等待；Root记录observe_core/DEADLINE_EXCEEDED，原starting/birth保留。controller最终退出64；本人正式stop按原startup_id收口到idle，六基线2281701376B/520PIDs保持，无业务重放。实际Core Main/Agent/MCP尚未启动，继续在原平台总3CPU内校准候选，CPU/内存/PIDs硬边界和现有故障证据保持。
 - 用户已确认Scrapling新缓存沿本人原工作区`.crabot-mcp/scrapling`，旧缓存不迁移、不增加Root挂载；标准内置适配与自定义边界等48项通过。诊断/元数据29项、本地ARM64入口6项通过；完整正式链仍待验收，原失败和私有材料保留。
-- 同一4CPU/12GiB/40GiB VM用于验证，17:36重新启动继续验证，未扩容；资料64GiB/宿主30GiB停止线保持。仅在完整清单、可还原备份和零引用证据齐全后回收重复副本；m/o/t已从保留d3377e92完整程序＋差异实际重建核验，原完整程序归档保留。旧失败、原SQL/记录及完整失败安装归档保留。继续修后新包、Root→Core→Agent→MCP及退出/复用/故障；全链通过前不提PR、不推产品、不部署/发包，不动业务Docker或真实数据。
+- 同一4CPU/12GiB/40GiB VM用于验证，17:36重新启动继续验证，未扩容；资料曾一次采样约64.47GiB，已即时退休核验重复缓存并回到64GiB内；宿主30GiB停止线保持，后续把复制峰值计入预算。仅在完整清单、可还原备份和零引用证据齐全后回收重复副本；m/o/t已从保留d3377e92完整程序＋差异实际重建核验，原完整程序归档保留。旧失败、原SQL/记录及完整失败安装归档保留。继续修后新包、Root→Core→Agent→MCP及退出/复用/故障；全链通过前不提PR、不推产品、不部署/发包，不动业务Docker或真实数据。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）
 

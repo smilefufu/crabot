@@ -182,11 +182,11 @@ export async function assertExecutionStartupAvailable(peer, uid, method, { regis
     assertSystemControlAvailable(entry, { permit })
     const file = '/etc/crabot/system/maintenance.json', stat = fs.lstatSync(file)
     if (!stat.isFile() || stat.isSymbolicLink() || stat.uid !== 0 || stat.mode & 0o022 || stat.size > 65536) throw unavailable()
-    const original = fs.readFileSync(file, 'utf8'), maintenance = JSON.parse(original)
+    const maintenanceBytes = fs.readFileSync(file, 'utf8'), maintenance = JSON.parse(maintenanceBytes)
     if (maintenance.id !== permit.operation_id || maintenance.current_uid !== uid || maintenance.phase !== 'running'
       || maintenance.boot_id !== readSystemBootId()) throw unavailable()
     if (method === 'start_core' && !systemMaintenanceAllowsStart(maintenance, { entry,
       coreId: cliLocation.assertSelectedCli(root)?.id, bootId: readSystemBootId() })) throw unavailable()
-    if (!await coordinatorIsRunning(maintenance) || !same(peer, inspect(peer.pid)) || fs.readFileSync(file, 'utf8') !== original) throw unavailable()
+    if (!await coordinatorIsRunning(maintenance) || !same(peer, inspect(peer.pid)) || fs.readFileSync(file, 'utf8') !== maintenanceBytes) throw unavailable()
   } finally { if (inherited !== undefined) fs.closeSync(inherited);if (original !== undefined) fs.closeSync(original) }
 }
