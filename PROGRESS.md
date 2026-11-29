@@ -5,17 +5,17 @@
 - 补上既有设计漏接线：worker task 进入 `closed` 时调用 `removeTerminalShellsByTask`，清该 task 名下终态 shell；7d GC 仍作兜底。
 - 定向验证：`workerBecameClosed` + `cleanupTerminalBackgroundForTask` 相关测试通过。未部署到本机 release 实例（实例此前已手工压库恢复）。
 
-### Harness 安全执行与资源治理：已实测镜像导入，网络身份交接待确认（2026-11-29）
+### Harness 安全执行与资源治理：网络交接已实现，正式全链待验（2026-11-29）
 
 - 已确认[产品设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-24-harness-sandbox-product-design.md)：Linux OpenSandbox＋专用 engine/cgroup v2/私有管理网络，Mac 受管 Linux VM，Windows 原生资格未通过。system 强制保护，user 默认开且本人可明确关闭；支持 root 批量启动。注册上限仍 99，200 仅调度模型。
 - 总账、公平准入、固定 work/control 位及有界 helper 已接；B 持续计账，C 仅在实际缩额/持久封存后归还，完整弹性/容量待验收。按用户决定暂缓持久磁盘配额和存储迁移；原路径/权限、CPU/内存/PIDs及 tmpfs 限额保持。
-- 固定 Root 装配、原 SQLite/父代际恢复、五角色模板和 native 入口已接。[首次准备及有界记录设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-29-execution-platform-first-install-design.md)已确认；同一原生写锁、有限准备记录、固定 native 安装入口和阶段诊断已接，真实首次准备已通过父组、anchor、engine/API及固定镜像导入；uplink读取PID1网络身份被受限权限拒绝，原派发保留未知。最小只读引用及宿主准备前提待逐项确认，容量未资格；不借研究目录、手填身份或资格 true 回调替代正式安装。
+- 固定 Root 装配、原 SQLite/父代际恢复、五角色模板和 native 入口已接。[首次准备及有界记录设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-29-execution-platform-first-install-design.md)已确认；同一原生写锁、有限准备记录、固定 native 安装入口和阶段诊断已接，真实首次准备已通过父组、anchor、engine/API及固定镜像导入；uplink读取PID1网络身份被受限权限拒绝，原派发保留未知。用户已确认只读引用及宿主准备前提，正式契约及实现已接，容量未资格；不借研究目录、手填身份或资格 true 回调替代正式安装。
 - Core Main→MM 当前 child/bearer→Agent IPC/SDK MCP 接线保持，环境准备进入工作域；Root 出生/CLI/批量仅分项验证。每 UID 有界阶段/修复诊断已接，管理后台展示与全执行入口纳管仍待完成。
 - 固定 seccomp/AppArmor、engine 无 MAC_ADMIN/NNP、有头及跨桌面拒绝、同父位复用及原 Core 停止恢复见[实测§53–60](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)。原目录 FD/UID 换链和诊断20项，OS准备/原收据恢复7+11项，native拒绝9项；兄弟仍为真实UID进程，非另一实际Crabot，未算正式全链。
 - [实测§63–66](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)：实际ARM64完整Core构建、Root安装核验、原生锁/固定入口拒绝、首次准备未知显式重试不重放均有实机证据；专用engine已实际导入三份固定镜像，无业务容器。容量仍为待测候选，Agent/MCP未验收。
-- 修后u完整包（32577项/约3.815GB、inventory d3377e92、源码1d1b7b3e）通过真实system安装及独立Root完整核验。slice无MainPID局部缺陷先红后绿，相关46项通过；新一轮真实后端准备到uplink，受限读取PID1 namespace返回EACCES；原能力下只读引用探针通过，但新设计未编码。尚无正式Root或实际Agent/MCP，原失败记录/SQL保持。
+- 修后u完整包（32577项/约3.815GB、inventory d3377e92、源码1d1b7b3e）通过真实system安装及独立Root完整核验。slice无MainPID局部缺陷先红后绿，相关46项通过；新一轮真实后端准备到uplink，受限读取PID1 namespace返回EACCES；新验证器在原能力下实际通过14项文件系统/namespace检查，相关70项回归通过；配置准备及可信启动器已接，修后新包待正式重验。尚无正式Root或实际Agent/MCP，原失败记录/SQL保持。
 - 用户已确认Scrapling新缓存沿本人原工作区`.crabot-mcp/scrapling`，旧缓存不迁移、不增加Root挂载；标准内置适配与自定义边界等48项通过。诊断/元数据29项、本地ARM64入口6项通过；完整正式链仍待验收，原失败和私有材料保留。
-- 同一4CPU/12GiB/40GiB VM用于验证，16:53已正常停机且读回Stopped，未扩容；资料64GiB/宿主30GiB停止线保持。仅在完整清单、可还原备份和零引用证据齐全后回收重复副本；m/o备份已从保留d3377e92完整Core＋差异实际重建核验，该Core退休前须保留其全部程序。旧失败、原SQL/记录及完整失败安装归档保留。继续网络身份交接确认、Root→Core→Agent→MCP及退出/复用/故障；全链通过前不提PR、不推产品、不部署/发包，不动业务Docker或真实数据。
+- 同一4CPU/12GiB/40GiB VM用于验证，17:36重新启动继续验证，未扩容；资料64GiB/宿主30GiB停止线保持。仅在完整清单、可还原备份和零引用证据齐全后回收重复副本；m/o备份已从保留d3377e92完整Core＋差异实际重建核验，该Core退休前须保留其全部程序。旧失败、原SQL/记录及完整失败安装归档保留。继续修后新包、Root→Core→Agent→MCP及退出/复用/故障；全链通过前不提PR、不推产品、不部署/发包，不动业务Docker或真实数据。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）
 

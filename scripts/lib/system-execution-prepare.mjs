@@ -12,6 +12,7 @@ import { verifySystemExecutionInstallation } from './system-execution-installati
 import location from './cli-location.cjs'
 import product from './product-runtime.cjs'
 import { parseExecutionImages } from './execution-images.mjs'
+import { assertExecutionHostMountNamespace, readExecutionHostNamespace } from './execution-host-namespace.mjs'
 
 const state = '/var/lib/crabot-execution', base = '/crabot.slice/crabot-execution.slice'
 const names = { platform: 'crabot-execution.slice', infrastructure: 'crabot-execution-infrastructure.slice', helpers: 'crabot-execution-helpers.slice' }
@@ -72,6 +73,7 @@ function stat(file) {
 
 export async function prepareInstalledExecutionPlatform(root, installed) {
   if (process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0) fail()
+  assertExecutionHostMountNamespace()
   const [{ default: native }, { acquireExecutionPlatformOwner }, { ExecutionPlatformInstallJournal, executionInstallFile, prepareExecutionPlatform },
     { parseLinuxExecutionInstalledProfile }, { renderLinuxExecutionUnits, executionUnitNames }, { ExecutionPlatformState }, { LinuxExecutionServiceAuthority }] = await Promise.all([
     import('./process-identity.cjs'), import('../../crabot-core/dist/execution-platform-owner.js'),
@@ -91,6 +93,7 @@ export async function prepareInstalledExecutionPlatform(root, installed) {
   let owner, stage = 'preflight'
   const assert = () => {
     owner?.assertOwner()
+    assertExecutionHostMountNamespace()
     if (location.assertSelectedCli(root)?.id !== binding.core_id || !read(path.join(root, 'execution-profile.json'), 32768, false).equals(profileBytes)
       || !read(path.join(imagesPath, 'manifest.json'), 8192, false).equals(imageBytes)
       || read('/proc/sys/kernel/random/boot_id', 64, false).toString().trim() !== binding.boot_id) fail()
@@ -115,7 +118,7 @@ export async function prepareInstalledExecutionPlatform(root, installed) {
       || !group || group.length !== 4 || group[2] !== String(a.gid) || group[3] !== '' || a.gid === 0) fail('account_unverified')
     return { uid: a.uid, gid: a.gid }
   }
-  const files = ['daemon.json', 'server.toml', 'platform.json', 'uplink-etc/resolv.conf']
+  const files = ['daemon.json', 'server.toml', 'platform.json', 'uplink-etc/resolv.conf', 'host-netns.json']
   const diskFacts = list => fingerprint(list.map(name => ({ name, ...stat(state + '/' + name), sha256: digest(read(state + '/' + name, 32768, name !== 'uplink-etc/resolv.conf')) })))
   const budgets = { platform: profile.platform, infrastructure: profile.infrastructure, helpers: profile.helpers }
   const controls = 99, slots = controls * profile.work_slots_per_instance
@@ -176,7 +179,7 @@ export async function prepareInstalledExecutionPlatform(root, installed) {
       if (key.version !== 1 || !/^[a-f0-9]{64}$/.test(key.api_key) || a.version !== 1 || !isDeepStrictEqual({ uid: a.uid, gid: a.gid }, account())) fail()
       return diskFacts(['platform-key.json', 'uplink-account.json'])
     }
-    if (step === 'configuration') return diskFacts(files)
+    if (step === 'configuration') return fingerprint({ files: diskFacts(files), host_namespace: readExecutionHostNamespace(binding) })
     if (step === 'units') {
       for (const [name, text] of Object.entries(definitions)) if (!read('/etc/systemd/system/' + name, 32768, false).equals(Buffer.from(text))) fail()
       return fingerprint(definitions)
@@ -214,6 +217,15 @@ export async function prepareInstalledExecutionPlatform(root, installed) {
         + JSON.stringify(['/run/crabot-execution-workspaces', '/run/crabot-execution-domains']) + '\n[store]\ntype="sqlite"\npath=' + JSON.stringify(state + '/opensandbox.sqlite')
         + '\n[log]\nlevel="WARNING"\n[egress]\nimage=' + JSON.stringify(imageSet.images.egress.id) + '\nmode="dns+nft"\n')
       create(state + '/uplink-etc/resolv.conf', 'nameserver 10.0.2.3\n', 0o444)
+      const namespace = fs.openSync('/proc/1/ns/net', fs.constants.O_RDONLY)
+      try {
+        const original = fs.fstatSync(namespace, { bigint: true }), target = state + '/host-netns'
+        create(target, '')
+        await run('/usr/bin/mount', ['--bind', '/proc/' + process.pid + '/fd/' + namespace, target])
+        await run('/usr/bin/mount', ['-o', 'remount,bind,ro,nosuid,nodev,noexec', target])
+        create(state + '/host-netns.json', { version: 1, ...binding, device: original.dev.toString(), inode: original.ino.toString() })
+        readExecutionHostNamespace(binding)
+      } finally { fs.closeSync(namespace) }
     } else if (step === 'units') { for (const [name, text] of Object.entries(definitions)) create('/etc/systemd/system/' + name, text, 0o644);await run('/usr/bin/systemctl', ['daemon-reload']) }
     else if (step.endsWith('_parent')) {
       const kind = step.slice(0, -7);await run('/usr/bin/systemctl', ['start', names[kind]])
@@ -279,7 +291,7 @@ export async function prepareInstalledExecutionPlatform(root, installed) {
     if (!Number.isSafeInteger(effectiveMemory) || !Number.isSafeInteger(effectiveCpu) || !Number.isSafeInteger(effectivePids)
       || profile.platform.memory_bytes + reserve.memory_bytes > effectiveMemory
       || profile.platform.nano_cpus + reserve.nano_cpus > effectiveCpu || profile.platform.pids + reserve.pids > effectivePids) fail('host_reserve_insufficient')
-    for (const file of ['/usr/bin/systemctl', '/usr/bin/busctl', '/usr/bin/sleep', '/usr/bin/getent', '/usr/sbin/useradd', '/usr/sbin/apparmor_parser']) protectedPath(file, false)
+    for (const file of ['/usr/bin/systemctl', '/usr/bin/busctl', '/usr/bin/sleep', '/usr/bin/getent', '/usr/bin/mount', '/usr/sbin/useradd', '/usr/sbin/apparmor_parser']) protectedPath(file, false)
     // iproute2 may install the fixed system command as a root-owned symlink.
     protectedPath(fs.realpathSync('/usr/sbin/ip'), false)
     protectedPath(path.join(root, '.execution-runtime/server/opensandbox_server/services/docker/security/apparmor.profile'), false)

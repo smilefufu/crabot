@@ -19,6 +19,8 @@ const repairs = {
   preflight: '检查当前选中的完整 system 发行、systemd/cgroup v2、AppArmor、宿主资源预留及原维护停机证明。',
 }
 const reasons = {
+  host_mount_namespace_unverified: '初始化器不在可核验的宿主挂载 namespace。请在服务器普通宿主管理员终端/脚本执行原安装命令，不在隔离挂载环境重试。',
+  host_namespace_unverified: '原 host-netns/host-netns.json 无法核验。请检查 root 私有只读引用及当前 boot/Core/profile 绑定；保留原记录，不自动补建。',
   host_reserve_insufficient: '宿主剩余容量不满足本发行的资源预留。请管理员选择匹配容量的完整发行或释放其它占用后重试。',
   maintenance_unverified: '已有实例的原维护/退出证明不完整。请先收口原升级或兼容转换操作。',
   original_state_without_install_record: '已有执行状态却缺少原准备记录。请恢复匹配的原记录，不能按新机重建。',

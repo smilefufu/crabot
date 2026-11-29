@@ -51,3 +51,10 @@ test('missing fixed assets name the exact repair category without echoing unrela
   const text = executionInstallDiagnostic({ code: 'ENOENT', path: '/home/private/secret-body', message: 'private-business' }, root)
   assert.doesNotMatch(text, /secret-body|private-business/)
 })
+test('host preparation and namespace failures provide closed administrator repair instructions', () => {
+  const context = executionInstallDiagnostic({ install_reason: 'host_mount_namespace_unverified', message: 'private body' })
+  assert.match(context, /普通宿主.*终端\/脚本/)
+  const reference = executionInstallDiagnostic({ install_step: 'configuration', install_reason: 'host_namespace_unverified' })
+  assert.match(reference, /host-netns\/host-netns.json/);assert.match(reference, /boot\/Core\/profile/)
+  assert.doesNotMatch(context + reference, /private body/)
+})

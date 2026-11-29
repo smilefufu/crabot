@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { verifySystemExecutionInstallation } from './lib/system-execution-installation.mjs'
 import product from './lib/product-runtime.cjs'
+import { assertExecutionHostNetwork } from './lib/execution-host-namespace.mjs'
 
 const root = path.resolve(fileURLToPath(new URL('../', import.meta.url)))
 const state = '/var/lib/crabot-execution'
@@ -21,7 +22,8 @@ try {
     { renderLinuxExecutionUnits, executionUnitNames }] = await Promise.all([import('./lib/process-identity.cjs'),
     import('../crabot-core/dist/private-execution-journal.js'), import('../crabot-core/dist/execution-linux-service-authority.js'),
     import('../crabot-core/dist/execution-installed-profile.js'), import('../crabot-core/dist/execution-installed-units.js')])
-  const profile = parseLinuxExecutionInstalledProfile(JSON.parse(fs.readFileSync(path.join(root, 'execution-profile.json'), 'utf8')))
+  const profileBytes = fs.readFileSync(path.join(root, 'execution-profile.json'))
+  const profile = parseLinuxExecutionInstalledProfile(JSON.parse(profileBytes.toString('utf8')))
   const units = renderLinuxExecutionUnits(root, profile, python)
   const objects = new PrivateExecutionJournal(state, 'object-capacity.json', 8192).initial
   const scope = objects.platform
@@ -37,8 +39,13 @@ try {
     limits: profile.services.anchor, parent: { parent: scope.parent, cgroup_path: scope.cgroup_path, ...profile.platform }, parent_identity: scope.identity }, assertOwner).claim()
   if (!anchor) throw new Error('unverified anchor')
   const inode = file => fs.statSync(file, { bigint: true }).ino
-  if (role === 'server' ? inode('/proc/self/ns/net') !== inode('/proc/' + anchor.pid + '/ns/net')
-    : inode('/proc/self/ns/net') !== inode('/proc/1/ns/net')) throw new Error('unverified namespace')
+  if (role === 'server') {
+    if (inode('/proc/self/ns/net') !== inode('/proc/' + anchor.pid + '/ns/net')) throw new Error('unverified namespace')
+  } else {
+    stage = 'verify_host_namespace_reference'
+    assertExecutionHostNetwork({ core_id: installed.core_id, profile_sha256: createHash('sha256').update(profileBytes).digest('hex'),
+      boot_id: fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() })
+  }
   const args = [python, '-I', '-B', path.join(root, 'scripts/execution-' + role + '.py')]
   if (role === 'uplink') {
     const account = new PrivateExecutionJournal(state, 'uplink-account.json', 1024).initial
@@ -50,6 +57,9 @@ try {
   process.execve(python, args, { PATH: path.join(root, '.execution-runtime/bin') + ':/usr/sbin:/usr/bin:/sbin:/bin',
     HOME: state, LANG: 'C.UTF-8', PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' })
 } catch {
-  console.error('[crabot-execution] platform_bootstrap ' + stage + ' 失败；请管理员检查当前完整发行、原网络 anchor、私有身份记录和匹配内置运行时。未自动重启或暴露宿主管理端口。')
+  const repair = stage === 'verify_host_namespace_reference'
+    ? '请管理员检查 root 私有 host-netns/host-netns.json 的原只读引用、boot/Core/profile 绑定及宿主初始化前提；缺失时保留原准备记录，不自动补引用。'
+    : '请管理员检查当前完整发行、原网络 anchor、私有身份记录和匹配内置运行时。'
+  console.error('[crabot-execution] platform_bootstrap ' + stage + ' 失败；' + repair + '未自动重启或暴露宿主管理端口。')
   process.exitCode = 1
 }
