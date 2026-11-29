@@ -67,8 +67,9 @@ export function parseLinuxExecutionInstalledProfile(input: unknown): LinuxExecut
   }
   keys(v.helper_budget, 'memory_bytes,nano_cpus,pids,timeout_ms')
   budget({ memory_bytes: v.helper_budget.memory_bytes, nano_cpus: v.helper_budget.nano_cpus, pids: v.helper_budget.pids })
-  if (!positive(v.helper_budget.timeout_ms) || v.helper_budget.timeout_ms > 90000 || !positive(v.helper_concurrency) || v.helper_concurrency > 256
+  if (!positive(v.helper_budget.timeout_ms) || v.helper_budget.timeout_ms > 30000 || !positive(v.helper_concurrency) || v.helper_concurrency > 256
     || v.helper_budget.memory_bytes * v.helper_concurrency > v.helpers.memory_bytes || v.helper_budget.pids * v.helper_concurrency > v.helpers.pids
+    || v.helper_budget.nano_cpus * v.helper_concurrency > v.helpers.nano_cpus
     || !positive(v.slots_max_bytes) || v.slots_max_bytes > 8388608 || !positive(v.core_wait_ms) || v.core_wait_ms > 90000) invalid()
   keys(v.state_limits, 'busy_ms,cache_bytes,database_bytes,journal_bytes,record_bytes,records,transaction_bytes,transaction_records')
   const s = v.state_limits
