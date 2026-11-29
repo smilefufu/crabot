@@ -1,0 +1,306 @@
+// Fixed Root installation only. No employee data, shell, command or path is accepted here.
+import fs from 'node:fs'
+import path from 'node:path'
+import os from 'node:os'
+import { createHash, randomBytes } from 'node:crypto'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { isDeepStrictEqual } from 'node:util'
+import { SystemRegistry, resolveLinuxAccount } from './system-registry.mjs'
+import { SystemOperationStore } from './system-operation.mjs'
+import { verifySystemExecutionInstallation } from './system-execution-installation.mjs'
+import location from './cli-location.cjs'
+import product from './product-runtime.cjs'
+import { parseExecutionImages } from './execution-images.mjs'
+
+const state = '/var/lib/crabot-execution', base = '/crabot.slice/crabot-execution.slice'
+const names = { platform: 'crabot-execution.slice', infrastructure: 'crabot-execution-infrastructure.slice', helpers: 'crabot-execution-helpers.slice' }
+const accountName = 'crabot-execution-uplink', execute = promisify(execFile)
+const environment = { PATH: '/usr/sbin:/usr/bin:/sbin:/bin', LANG: 'C.UTF-8', SYSTEMD_COLORS: '0', SYSTEMD_PAGER: 'cat' }
+const digest = bytes => createHash('sha256').update(bytes).digest('hex')
+const fail = (reason = 'original_effect_unverified') => { throw Object.assign(new Error('固定平台准备前提或原效果无法核验。'),
+  { code: 'CRABOT_EXECUTION_INSTALL_UNVERIFIED', install_reason: reason }) }
+const absent = file => { try { fs.lstatSync(file);return false } catch (error) { if (error.code === 'ENOENT') return true;throw error } }
+function directory(file, mode) {
+  if (absent(file)) { fs.mkdirSync(file, { mode });fs.chmodSync(file, mode) }
+  protectedPath(file, true)
+  if ((fs.statSync(file).mode & 0o777) !== mode) fail()
+}
+function protectedPath(file, dir) {
+  if (fs.realpathSync(file) !== file) fail()
+  for (let p = file;; p = path.dirname(p)) {
+    const s = fs.lstatSync(p)
+    if (s.uid !== 0 || s.mode & 0o022 || (p === file && !dir ? !s.isFile() || s.nlink !== 1 : !s.isDirectory())) fail()
+    if (p === '/') break
+  }
+}
+function read(file, maximum = 32768, privateFile = true) {
+  protectedPath(path.dirname(file), true)
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+  try {
+    const s = fs.fstatSync(fd)
+    if (!s.isFile() || s.uid !== 0 || s.nlink !== 1 || s.mode & (privateFile ? 0o077 : 0o022) || s.size > maximum) fail()
+    const bytes = Buffer.alloc(maximum + 1);let size = 0, n = 0
+    while (size < bytes.length && (n = fs.readSync(fd, bytes, size, bytes.length - size, null)) > 0) size += n
+    if (size > maximum) fail()
+    return bytes.subarray(0, size)
+  } finally { fs.closeSync(fd) }
+}
+function create(file, value, mode = 0o600) {
+  protectedPath(path.dirname(file), true)
+  const bytes = typeof value === 'string' ? value : JSON.stringify(value) + '\n'
+  const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, mode)
+  try { fs.fchmodSync(fd, mode);fs.writeFileSync(fd, bytes);fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+  const parent = fs.openSync(path.dirname(file), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW)
+  try { fs.fsyncSync(parent) } finally { fs.closeSync(parent) }
+}
+const fingerprint = value => ({ sha256: digest(JSON.stringify(value)) })
+function stat(file) {
+  const s = fs.statSync(file, { bigint: true })
+  return { dev: s.dev.toString(), inode: s.ino.toString() }
+}
+
+export async function prepareInstalledExecutionPlatform(root, installed) {
+  if (process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0) fail()
+  const [{ default: native }, { acquireExecutionPlatformOwner }, { ExecutionPlatformInstallJournal, executionInstallFile, prepareExecutionPlatform },
+    { parseLinuxExecutionInstalledProfile }, { renderLinuxExecutionUnits, executionUnitNames }, { ExecutionPlatformState }, { LinuxExecutionServiceAuthority }] = await Promise.all([
+    import('./process-identity.cjs'), import('../../crabot-core/dist/execution-platform-owner.js'),
+    import('../../crabot-core/dist/execution-platform-install.js'), import('../../crabot-core/dist/execution-installed-profile.js'),
+    import('../../crabot-core/dist/execution-installed-units.js'), import('../../crabot-core/dist/execution-platform-state.js'),
+    import('../../crabot-core/dist/execution-linux-service-authority.js'),
+  ])
+  const profileBytes = read(path.join(root, 'execution-profile.json'), 32768, false)
+  const profile = parseLinuxExecutionInstalledProfile(JSON.parse(profileBytes.toString('utf8')))
+  const imagesPath = path.join(root, '.execution-images')
+  const imageBytes = read(path.join(imagesPath, 'manifest.json'), 8192, false)
+  const imageSet = parseExecutionImages(JSON.parse(imageBytes.toString('utf8')), profile)
+  const runtime = product.loadProductRuntime(root, { required: true })
+  const python = fs.realpathSync(path.join(runtime.pythonHome, 'bin/python3.12'))
+  const units = renderLinuxExecutionUnits(root, profile, python), registry = new SystemRegistry()
+  const binding = { core_id: installed.core_id, profile_sha256: digest(profileBytes), boot_id: read('/proc/sys/kernel/random/boot_id', 64, false).toString().trim() }
+  let owner, stage = 'preflight'
+  const assert = () => {
+    owner?.assertOwner()
+    if (location.assertSelectedCli(root)?.id !== binding.core_id || !read(path.join(root, 'execution-profile.json'), 32768, false).equals(profileBytes)
+      || !read(path.join(imagesPath, 'manifest.json'), 8192, false).equals(imageBytes)
+      || read('/proc/sys/kernel/random/boot_id', 64, false).toString().trim() !== binding.boot_id) fail()
+  }
+  const run = async (file, args, timeout = 5000) => {
+    assert()
+    const result = await execute(file, args, { env: environment, cwd: '/', timeout, maxBuffer: 32768 })
+    assert();return result.stdout.trim()
+  }
+  const show = async name => {
+    const props = ['Id', 'MainPID', 'ControlGroup', 'InvocationID', 'Job', 'Transient', 'FragmentPath', 'DropInPaths', 'NeedDaemonReload']
+    const text = await run('/usr/bin/systemctl', ['--system', '--no-pager', '--no-ask-password', 'show', name, ...props.map(p => '--property=' + p)])
+    const facts = Object.fromEntries(text.split('\n').map(row => { const i = row.indexOf('=');return [row.slice(0, i), row.slice(i + 1)] }))
+    if (Object.keys(facts).length !== props.length || facts.Id !== name || facts.Job || facts.Transient !== 'no'
+      || facts.FragmentPath !== '/etc/systemd/system/' + name || facts.DropInPaths || facts.NeedDaemonReload !== 'no') fail()
+    return facts
+  }
+  const role = kind => ({ parent: names[kind], cgroup_path: kind === 'platform' ? base : base + '/' + names[kind] })
+  const objects = () => JSON.parse(read(state + '/object-capacity.json', 8192).toString())
+  const account = () => {
+    const a = resolveLinuxAccount(accountName), raw = read('/etc/passwd', 1048576, false).toString().split('\n').find(row => row.startsWith(accountName + ':'))?.split(':')
+    const shadow = read('/etc/shadow', 1048576, false).toString().split('\n').find(row => row.startsWith(accountName + ':'))?.split(':')
+    const group = read('/etc/group', 1048576, false).toString().split('\n').find(row => row.startsWith(accountName + ':'))?.split(':')
+    if (a.home !== '/nonexistent' || raw?.[6] !== '/usr/sbin/nologin' || !/^[!*]/.test(shadow?.[1] ?? '')
+      || !group || group.length !== 4 || group[2] !== String(a.gid) || group[3] !== '' || a.gid === 0) fail('account_unverified')
+    return { uid: a.uid, gid: a.gid }
+  }
+  const files = ['daemon.json', 'server.toml', 'platform.json', 'uplink-etc/resolv.conf']
+  const diskFacts = list => fingerprint(list.map(name => ({ name, ...stat(state + '/' + name), sha256: digest(read(state + '/' + name, 32768, name !== 'uplink-etc/resolv.conf')) })))
+  const budgets = { platform: profile.platform, infrastructure: profile.infrastructure, helpers: profile.helpers }
+  const controls = 99, slots = controls * profile.work_slots_per_instance
+  const counts = { platform: 8 * slots + 4 * controls + profile.helper_concurrency + 5, infrastructure: slots + 3, helpers: profile.helper_concurrency }
+  const sliceText = budget => '# Managed by Crabot: fixed execution capacity.\n[Unit]\nDescription=Crabot execution capacity\n\n[Slice]\nMemoryAccounting=yes\nCPUAccounting=yes\nTasksAccounting=yes\nMemoryMax=' + budget.memory_bytes
+    + '\nMemorySwapMax=0\nTasksMax=' + budget.pids + '\nCPUQuota=' + budget.nano_cpus / 10000000 + '%\nCPUQuotaPeriodSec=100ms\n';
+  const definitions = { 'crabot.slice': sliceText(profile.platform) }
+  for (const kind of Object.keys(names)) definitions[names[kind]] = sliceText(budgets[kind])
+  for (const [kind, name] of Object.entries(executionUnitNames)) definitions[name] = units[kind]
+  const parentFacts = async kind => {
+    const r = role(kind), f = await show(r.parent), directory = '/sys/fs/cgroup' + r.cgroup_path, b = budgets[kind]
+    protectedPath(directory, true)
+    if (f.ControlGroup !== r.cgroup_path || !/^[a-f0-9]{32}$/.test(f.InvocationID)
+      || read(directory + '/memory.max', 64, false).toString().trim() !== String(b.memory_bytes)
+      || read(directory + '/memory.swap.max', 64, false).toString().trim() !== '0'
+      || read(directory + '/pids.max', 64, false).toString().trim() !== String(b.pids)
+      || read(directory + '/cgroup.max.descendants', 64, false).toString().trim() !== String(counts[kind])) fail()
+    const cpu = read(directory + '/cpu.max', 128, false).toString().trim().split(' ')
+    if (cpu.length !== 2 || !cpu.every(v => /^[0-9]+$/.test(v)) || BigInt(cpu[0]) * 1000000000n !== BigInt(b.nano_cpus) * BigInt(cpu[1])) fail()
+    return { boot_id: binding.boot_id, cgroup_inode: stat(directory).inode, invocation_id: f.InvocationID }
+  }
+  const docker = args => run(path.join(root, '.execution-runtime/bin/docker'), ['--host=unix:///run/crabot-execution-engine/engine.sock', ...args], 90000)
+  const imageFacts = async () => {
+    const ids = {}
+    for (const [kind, material] of Object.entries(imageSet.images)) {
+      const result = JSON.parse(await docker(['image', 'inspect', material.id]))[0]
+      if (result.Id !== material.id || result.Os !== 'linux' || result.Architecture !== 'arm64') fail()
+      ids[kind] = result.Id
+    }
+    return fingerprint(ids)
+  }
+  const services = new Map(), authorities = new Map()
+  const serviceFacts = async kind => {
+    const name = executionUnitNames[kind], f = await show(name)
+    const expected = kind === 'anchor' ? '/usr/bin/sleep' : kind === 'engine' ? path.join(root, '.execution-runtime/bin/dockerd')
+      : kind === 'server' ? python : path.join(root, '.execution-runtime/bin/slirp4netns')
+    const a = kind === 'uplink' ? account() : { uid: 0, gid: 0 }, parent = kind === 'anchor' || kind === 'uplink' ? 'platform' : 'infrastructure'
+    const start = kind === 'anchor' ? { path: expected, argv: [expected, 'infinity'] }
+      : kind === 'engine' ? { path: expected, argv: [expected, '--config-file=' + state + '/daemon.json'] }
+        : { path: path.join(root, 'bin/crabot'), argv: [path.join(root, 'bin/crabot'), '_execution-' + kind] }
+    if (!authorities.has(kind)) authorities.set(kind, new LinuxExecutionServiceAuthority(native, { unit: name,
+      fragment: '/etc/systemd/system/' + name, fragment_sha256: digest(units[kind]), start, executable: expected,
+      ...a, limits: profile.services[kind], parent: { ...role(parent), ...budgets[parent] }, parent_identity: objects()[parent].identity }, assert))
+    const peer = await authorities.get(kind).claim();assert()
+    if (!peer || peer.pid !== Number(f.MainPID) || !/^[a-f0-9]{32}$/.test(f.InvocationID)) fail('service_unverified')
+    const group = '/sys/fs/cgroup' + f.ControlGroup
+    return { ...peer, invocation_id: f.InvocationID, cgroup_inode: stat(group).inode, boot_id: binding.boot_id }
+  }
+  const observe = async step => {
+    if (step === 'state') {
+      const store = new ExecutionPlatformState(state, profile.state_limits, assert, true)
+      try { store.assertAvailable();return { database_dev: stat(state + '/execution-state.sqlite').dev, database_inode: stat(state + '/execution-state.sqlite').inode } }
+      finally { store.close() }
+    }
+    if (step === 'account') return account()
+    if (step === 'credentials') {
+      const key = JSON.parse(read(state + '/platform-key.json', 1024).toString()), a = JSON.parse(read(state + '/uplink-account.json', 1024).toString())
+      if (key.version !== 1 || !/^[a-f0-9]{64}$/.test(key.api_key) || a.version !== 1 || !isDeepStrictEqual({ uid: a.uid, gid: a.gid }, account())) fail()
+      return diskFacts(['platform-key.json', 'uplink-account.json'])
+    }
+    if (step === 'configuration') return diskFacts(files)
+    if (step === 'units') {
+      for (const [name, text] of Object.entries(definitions)) if (!read('/etc/systemd/system/' + name, 32768, false).equals(Buffer.from(text))) fail()
+      return fingerprint(definitions)
+    }
+    if (step.endsWith('_parent')) return parentFacts(step.slice(0, -7))
+    if (step === 'object_capacity') { for (const kind of Object.keys(names)) if (!isDeepStrictEqual(objects()[kind].identity, await parentFacts(kind))) fail();return diskFacts(['object-capacity.json']) }
+    if (step === 'security_policy') {
+      const policies = read('/sys/kernel/security/apparmor/profiles', 1048576, false).toString()
+      if (!policies.split('\n').includes('crabot-sandbox-v1 (enforce)')) fail()
+      return { sha256: digest(read(path.join(root, '.execution-runtime/server/opensandbox_server/services/docker/security/apparmor.profile'), 65536, false)) }
+    }
+    if (step === 'images') return imageFacts()
+    return serviceFacts(step)
+  }
+  const apply = async step => {
+    stage = step;assert()
+    if (step === 'state') {
+      if (!absent(state)) fail()
+      directory(state, 0o700);ExecutionPlatformState.initialize(state, profile.state_limits, [], assert)
+    } else if (step === 'account') await run('/usr/sbin/useradd', ['--system', '--user-group', '--no-create-home', '--home-dir', '/nonexistent', '--shell', '/usr/sbin/nologin', accountName])
+    else if (step === 'credentials') { create(state + '/platform-key.json', { version: 1, api_key: randomBytes(32).toString('hex') });create(state + '/uplink-account.json', { version: 1, ...account() }) }
+    else if (step === 'configuration') {
+      for (const name of ['plans', 'provision-results', 'engine-data', 'uplink-etc', 'uplink-run']) directory(state + '/' + name, name === 'uplink-etc' ? 0o755 : name === 'uplink-run' ? 0o555 : 0o700)
+      for (const [name, mode] of [['crabot-execution-startup', 0o755], ['crabot-execution-workspaces', 0o700], ['crabot-execution-domains', 0o700], ['crabot-execution-engine', 0o700]]) directory('/run/' + name, mode)
+      const key = JSON.parse(read(state + '/platform-key.json', 1024).toString()).api_key
+      create(state + '/daemon.json', { hosts: ['unix:///run/crabot-execution-engine/engine.sock'], 'data-root': state + '/engine-data',
+        'exec-root': '/run/crabot-execution-engine/exec', pidfile: '/run/crabot-execution-engine/engine.pid', 'storage-driver': 'overlay2',
+        'exec-opts': ['native.cgroupdriver=systemd'], 'cgroup-parent': names.infrastructure, 'userland-proxy-path': path.join(root, '.execution-runtime/bin/docker-proxy'),
+        features: { 'containerd-snapshotter': false }, 'log-driver': 'local', 'log-opts': { 'max-size': '10m', 'max-file': '3' } })
+      create(state + '/platform.json', { version: 1, docker_host: 'unix:///run/crabot-execution-engine/engine.sock', plans_directory: state + '/plans',
+        object_capacity_file: state + '/object-capacity.json', infrastructure: { ...role('infrastructure'), ...profile.sandbox_infrastructure } })
+      create(state + '/server.toml', '[server]\nhost="127.0.0.1"\nport=18011\napi_key=' + JSON.stringify(key)
+        + '\n[runtime]\ntype="docker"\nexecd_image=' + JSON.stringify(imageSet.images.execd.id)
+        + '\n[docker]\nnetwork_mode="bridge"\npublish_host="127.0.0.1"\nno_new_privileges=true\npids_limit=128\n[storage]\nallowed_host_paths='
+        + JSON.stringify(['/run/crabot-execution-workspaces', '/run/crabot-execution-domains']) + '\n[store]\ntype="sqlite"\npath=' + JSON.stringify(state + '/opensandbox.sqlite')
+        + '\n[log]\nlevel="WARNING"\n[egress]\nimage=' + JSON.stringify(imageSet.images.egress.id) + '\nmode="dns+nft"\n')
+      create(state + '/uplink-etc/resolv.conf', 'nameserver 10.0.2.3\n', 0o444)
+    } else if (step === 'units') { for (const [name, text] of Object.entries(definitions)) create('/etc/systemd/system/' + name, text, 0o644);await run('/usr/bin/systemctl', ['daemon-reload']) }
+    else if (step.endsWith('_parent')) {
+      const kind = step.slice(0, -7);await run('/usr/bin/systemctl', ['start', names[kind]])
+      fs.writeFileSync('/sys/fs/cgroup' + role(kind).cgroup_path + '/cgroup.max.descendants', String(counts[kind]))
+    } else if (step === 'object_capacity') {
+      const value = { version: 1, producer: 'opensandbox-1.2.1-crabot-v1', max_work_slots: slots, max_control_slots: controls,
+        max_helpers: profile.helper_concurrency, work_max_descendants: 16, control_max_descendants: 8 }
+      for (const kind of Object.keys(names)) value[kind] = { ...role(kind), identity: await parentFacts(kind), max_descendants: counts[kind] }
+      create(state + '/object-capacity.json', value)
+    } else if (step === 'security_policy') await run('/usr/sbin/apparmor_parser', ['-r', path.join(root, '.execution-runtime/server/opensandbox_server/services/docker/security/apparmor.profile')])
+    else if (step === 'images') for (const kind of Object.keys(imageSet.images)) await docker(['load', '--input', path.join(imagesPath, kind + '.tar')])
+    else {
+      await run('/usr/bin/systemctl', ['start', executionUnitNames[step]])
+      const started = await show(executionUnitNames[step]), original = native.inspectProcess(Number(started.MainPID))
+      if (!original) fail()
+      const deadline = Date.now() + 90000
+      while (true) {
+        const current = native.inspectProcess(original.pid)
+        if (!current || current.started !== original.started || current.parent !== original.parent) fail()
+        try { services.set(step, await serviceFacts(step));break }
+        catch { if (Date.now() >= deadline) fail('service_unverified');await new Promise(resolve => setTimeout(resolve, 100)) }
+      }
+      return structuredClone(services.get(step))
+    }
+    return observe(step)
+  }
+  const preflight = async () => {
+    assert()
+    if ((await verifySystemExecutionInstallation(root)).core_id !== installed.core_id || profile.arch !== 'arm64') fail()
+    if (!fs.existsSync('/run/systemd/system') || fs.statfsSync('/sys/fs/cgroup', { bigint: true }).type !== 0x63677270n) fail('systemd_cgroup_unavailable')
+    registry.authority();const entries = registry.read()
+    for (const entry of entries) registry.verifyAccount(entry)
+    if (entries.length) {
+      const store = new SystemOperationStore(registry), m = store.maintenance(), job = m && store.read(store.file(m.id), true)
+      if (!job || !['upgrade', 'conversion'].includes(job.plan.kind) || job.boot_id !== binding.boot_id
+        || job.plan.target.id !== installed.core_id || job.progress?.results.length !== entries.length
+        || job.progress.results.some(row => row.stopped !== true || row.state === 'unknown')) fail('maintenance_unverified')
+    }
+    const reserve = imageSet.host_reserve
+    const memory = fs.existsSync('/sys/fs/cgroup/memory.max') ? read('/sys/fs/cgroup/memory.max', 64, false).toString().trim() : 'max'
+    const effectiveMemory = memory === 'max' ? os.totalmem() : Math.min(os.totalmem(), Number(memory))
+    let effectiveCpu = os.availableParallelism() * 1000000000
+    if (fs.existsSync('/sys/fs/cgroup/cpu.max')) {
+      const values = read('/sys/fs/cgroup/cpu.max', 128, false).toString().trim().split(' ')
+      if (values[0] !== 'max') {
+        if (values.length !== 2 || !values.every(v => /^[1-9][0-9]*$/.test(v))) fail('host_reserve_unverified')
+        effectiveCpu = Math.min(effectiveCpu, Math.floor(Number(values[0]) / Number(values[1]) * 1000000000))
+      }
+    }
+    let effectivePids = Math.min(Number(read('/proc/sys/kernel/pid_max', 64, false).toString().trim()), Number(read('/proc/sys/kernel/threads-max', 64, false).toString().trim()))
+    if (fs.existsSync('/sys/fs/cgroup/pids.max')) {
+      const value = read('/sys/fs/cgroup/pids.max', 64, false).toString().trim()
+      if (value !== 'max') effectivePids = Math.min(effectivePids, Number(value))
+    }
+    if (!Number.isSafeInteger(effectiveMemory) || !Number.isSafeInteger(effectiveCpu) || !Number.isSafeInteger(effectivePids)
+      || profile.platform.memory_bytes + reserve.memory_bytes > effectiveMemory
+      || profile.platform.nano_cpus + reserve.nano_cpus > effectiveCpu || profile.platform.pids + reserve.pids > effectivePids) fail('host_reserve_insufficient')
+    for (const file of ['/usr/bin/systemctl', '/usr/bin/busctl', '/usr/bin/sleep', '/usr/bin/getent', '/usr/sbin/useradd', '/usr/sbin/apparmor_parser']) protectedPath(file, false)
+    // iproute2 may install the fixed system command as a root-owned symlink.
+    protectedPath(fs.realpathSync('/usr/sbin/ip'), false)
+    protectedPath(path.join(root, '.execution-runtime/server/opensandbox_server/services/docker/security/apparmor.profile'), false)
+    read('/sys/kernel/security/apparmor/profiles', 1048576, false)
+    for (const [kind, material] of Object.entries(imageSet.images)) {
+      const file = path.join(imagesPath, kind + '.tar');protectedPath(file, false)
+      if (fs.statSync(file).size !== material.bytes) fail()
+    }
+    assert();return binding
+  }
+  try {
+    await preflight()
+    directory('/run/crabot-execution-control', 0o755)
+    owner = acquireExecutionPlatformOwner(native)
+    const journal = new ExecutionPlatformInstallJournal(executionInstallFile, assert)
+    const result = await prepareExecutionPlatform(journal, { preflight, assertFresh: async () => {
+      if (!absent(state)) fail('original_state_without_install_record')
+      for (const name of Object.keys(definitions)) if (!absent('/etc/systemd/system/' + name)
+        || !absent('/run/systemd/transient/' + name) || !absent('/etc/systemd/system/' + name + '.d')) fail('platform_unit_conflict')
+      for (const target of ['/sys/fs/cgroup' + base, '/run/crabot-execution-startup', '/run/crabot-execution-engine', '/run/crabot-execution-domains', '/run/crabot-execution-workspaces']) {
+        if (!absent(target)) fail('platform_runtime_conflict')
+      }
+      if (fs.readdirSync('/run/crabot-execution-control').some(name => name !== 'service.lock')) fail('platform_runtime_conflict')
+      const accounts = await run('/usr/bin/getent', ['passwd'])
+      if (accounts.split('\n').some(row => row.startsWith(accountName + ':'))) fail('account_conflict')
+      const groups = await run('/usr/bin/getent', ['group'])
+      if (groups.split('\n').some(row => row.startsWith(accountName + ':'))) fail('account_conflict')
+    }, apply, verify: async (step, original) => { stage = step;assert();if (!isDeepStrictEqual(await observe(step), original)) fail();assert() } }, assert)
+    owner.release();owner = undefined
+    // One explicit infrastructure start, never a business replay or an automatic retry loop.
+    stage = 'control_start'
+    await run('/usr/bin/systemctl', ['start', executionUnitNames.control], 90000)
+    console.log('[crabot-execution] 平台首次准备已完成；正式控制服务已请求启动，业务仍须逐项核验。')
+    return result
+  } catch (error) {
+    if (error && typeof error === 'object' && Object.isExtensible(error)) error.install_step ??= stage
+    throw error
+  } finally { owner?.release() }
+}

@@ -3,6 +3,7 @@
 import { fileURLToPath } from 'node:url'
 import fs from 'node:fs'
 import path from 'node:path'
+import { createHash } from 'node:crypto'
 import { verifySystemExecutionInstallation } from './lib/system-execution-installation.mjs'
 import product from './lib/product-runtime.cjs'
 
@@ -16,17 +17,26 @@ try {
   const python = fs.realpathSync(path.join(runtime.pythonHome, 'bin/python3.12'))
   stage = 'load_fixed_components'
   const [{ default: native }, { SystemRegistry, resolveLinuxAccount }, { assertExecutionStartupAvailable },
-    { listenExecutionServices }, { createInstalledLinuxExecutionServices }] = await Promise.all([
+    { listenExecutionServices }, { createInstalledLinuxExecutionServices }, { ExecutionPlatformInstallJournal, executionInstallFile, assertExecutionPlatformPrepared }] = await Promise.all([
     import('./lib/process-identity.cjs'), import('./lib/system-registry.mjs'), import('./lib/system-execution-control.mjs'),
     import('../crabot-core/dist/execution-service-listener.js'), import('../crabot-core/dist/execution-installed-runtime.js'),
+    import('../crabot-core/dist/execution-platform-install.js'),
   ])
   const registry = new SystemRegistry(), uplink = resolveLinuxAccount('crabot-execution-uplink')
   stage = 'recover_original_platform'
-  const service = await listenExecutionServices(native, (generation, assertOwner) => createInstalledLinuxExecutionServices({ root,
-    programs: installed.programs, python, native, registry, uplink,
-    qualifyInstallation: async () => (await verifySystemExecutionInstallation(root)).core_id === installed.core_id,
-    assertAvailable: (peer, uid, method) => assertExecutionStartupAvailable(peer, uid, method, { registry, inspect: native.inspectProcess, root }),
-  }, generation, assertOwner))
+  const service = await listenExecutionServices(native, (generation, assertOwner) => {
+    stage = 'verify_first_install'
+    assertExecutionPlatformPrepared(new ExecutionPlatformInstallJournal(executionInstallFile, assertOwner), {
+      core_id: installed.core_id, profile_sha256: createHash('sha256').update(fs.readFileSync(path.join(root, 'execution-profile.json'))).digest('hex'),
+      boot_id: fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(),
+    })
+    stage = 'recover_original_platform'
+    return createInstalledLinuxExecutionServices({ root,
+      programs: installed.programs, python, native, registry, uplink,
+      qualifyInstallation: async () => (await verifySystemExecutionInstallation(root)).core_id === installed.core_id,
+      assertAvailable: (peer, uid, method) => assertExecutionStartupAvailable(peer, uid, method, { registry, inspect: native.inspectProcess, root }),
+    }, generation, assertOwner)
+  })
   const keepAlive = setInterval(() => {}, 1000)
   let closing = false
   const close = () => {
@@ -42,6 +52,7 @@ try {
   console.log('[crabot-execution] 已发布受保护的本机控制入口；业务仍逐次核验。')
 } catch (error) {
   const repairs = {
+    verify_first_install: '检查原 /var/lib/crabot-execution-install.json 是否 prepared 且匹配本 boot/Core/profile；准备不完整时由管理员运行 sudo crabot _execution-install，不补造 ready。',
     verify_platform: '检查 Linux real/effective root 与固定受管入口。',
     verify_capacity_profile: '检查当前完整发行的 execution-profile.json、架构及预算覆盖，使用匹配完整安装包修复。',
     read_original_platform_identity: '检查 /var/lib/crabot-execution 内原 object-capacity.json、platform-key.json 和 uplink-account.json 的身份与私有权限；不重建原凭据。',

@@ -1,0 +1,145 @@
+"""Build-only Docker archive assembler. No daemon, root, network or package scripts."""
+import argparse
+import copy
+import hashlib
+import io
+import json
+import os
+from pathlib import Path, PurePosixPath
+import tarfile
+
+
+BASE_ID = '3617028275c0b0ffabe98f1d7eaa6b85624af2f457678f185c307ff3c1d31ae6'
+BASE_ARCHIVE = '74634fd2ec698fe812f49a804326c93a0a2c92d72a16a826a667922c8f3f7edf'
+PREFIX = 'opt/crabot-runtime'
+
+
+def checksum(file):
+    h = hashlib.sha256()
+    with file.open('rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+def safe_name(name):
+    if not isinstance(name, str) or not name or str(PurePosixPath(name)) != name or name.startswith('/') or '..' in name.split('/') or '\\' in name or '\0' in name:
+        raise ValueError('unsafe image material path')
+    return name
+
+
+def add(tar, name, *, data=None, file=None, mode=0o644, link=None, directory=False):
+    info = tarfile.TarInfo(safe_name(name))
+    info.mode, info.uid, info.gid, info.mtime = mode, 0, 0, 0
+    if link is not None:
+        info.type, info.linkname = tarfile.SYMTYPE, link
+    elif directory:
+        info.type = tarfile.DIRTYPE
+    elif file is not None:
+        info.size = file.stat().st_size
+        with file.open('rb') as stream:
+            tar.addfile(info, stream)
+        return
+    else:
+        info.size = len(data)
+    tar.addfile(info, io.BytesIO(data) if data is not None else None)
+
+
+def build(core, base_archive, output):
+    if output.exists() or checksum(base_archive) != BASE_ARCHIVE:
+        raise ValueError('output exists or fixed Python base archive does not match')
+    release = json.loads((core / 'core-release.json').read_bytes())
+    index_bytes = (core / 'core-files.json').read_bytes()
+    if release['platform'] != 'linux' or release['arch'] != 'arm64' or hashlib.sha256(index_bytes).hexdigest() != release['inventory_sha256']:
+        raise ValueError('Core inventory or architecture mismatch')
+    index = json.loads(index_bytes)['files']
+    runtime = json.loads((core / 'product-runtime.json').read_bytes())
+    # The image contains the inventoried program payload, not a second host installation.
+    files = {name: value for name, value in index.items()
+             if not name.startswith(('.execution-runtime/', '.execution-images/')) and name != 'execution-profile.json'}
+    for name, value in files.items():
+        file = core / safe_name(name)
+        if value['type'] == 'file':
+            if file.is_symlink() or file.stat().st_size != value['size'] or checksum(file) != value['sha256'] or file.stat().st_mode & 0o777 != value['mode']:
+                raise ValueError('Core file changed during image preparation')
+        elif value['type'] == 'link':
+            if not file.is_symlink() or os.readlink(file) != value['target'] or not file.resolve().is_relative_to(core):
+                raise ValueError('Core link changed or escaped during image preparation')
+        else:
+            raise ValueError('unsupported Core entry')
+    layer = output.with_suffix('.layer.tar')
+    with layer.open('xb') as stream, tarfile.open(fileobj=stream, mode='w', format=tarfile.PAX_FORMAT) as tar:
+        directories = {'opt', PREFIX, PREFIX + '/bin', 'usr', 'usr/bin'}
+        for name in files:
+            directory = PurePosixPath(PREFIX + '/' + name).parent
+            while str(directory) != '.':
+                directories.add(str(directory))
+                directory = directory.parent
+        for directory in sorted(directories, key=lambda p: (len(p.split('/')), p)):
+            add(tar, directory, directory=True, mode=0o755)
+        for name, value in sorted(files.items()):
+            add(tar, PREFIX + '/' + name, **({'file': core / name, 'mode': value['mode']} if value['type'] == 'file' else {'link': value['target']}))
+        for name, target in runtime['executables'].items():
+            safe_name(target)
+            if name not in ('node', 'python', 'uv', 'bash', 'git', 'rg') or target not in files or PREFIX + '/bin/' + name in directories or 'bin/' + name in files:
+                raise ValueError('invalid or conflicting runtime command')
+            add(tar, PREFIX + '/bin/' + name, link='../' + target, mode=0o777)
+        if 'bridge' in files or PREFIX + '/bridge' in directories:
+            raise ValueError('bridge path conflict')
+        add(tar, PREFIX + '/bridge', link='crabot-core/dist', mode=0o777)
+        add(tar, 'usr/bin/python3', link='/' + PREFIX + '/' + runtime['executables']['python'], mode=0o777)
+    layer_sha = checksum(layer)
+    with tarfile.open(base_archive, 'r:') as source:
+        members = source.getmembers()
+        if len(members) > 256 or len({m.name for m in members}) != len(members) or any(not m.isfile() or m.size > 1024 ** 3 for m in members):
+            raise ValueError('invalid fixed base archive')
+        for member in members:
+            safe_name(member.name)
+        manifest = json.load(source.extractfile('manifest.json'))
+        if len(manifest) != 1 or manifest[0]['Config'] != BASE_ID + '.json':
+            raise ValueError('fixed base image ID mismatch')
+        config_bytes = source.extractfile(manifest[0]['Config']).read()
+        if hashlib.sha256(config_bytes).hexdigest() != BASE_ID:
+            raise ValueError('base image config changed')
+        config = json.loads(config_bytes)
+        if config['os'] != 'linux' or config['architecture'] != 'arm64' or config['rootfs']['type'] != 'layers' or len(config['rootfs']['diff_ids']) != len(manifest[0]['Layers']):
+            raise ValueError('base image architecture/layers mismatch')
+        for name, expected in zip(manifest[0]['Layers'], config['rootfs']['diff_ids']):
+            h = hashlib.sha256()
+            with source.extractfile(safe_name(name)) as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b''):
+                    h.update(block)
+            if 'sha256:' + h.hexdigest() != expected:
+                raise ValueError('base image layer changed')
+        config = copy.deepcopy(config)
+        config['rootfs']['diff_ids'].append('sha256:' + layer_sha)
+        config.setdefault('history', []).append({'created_by': 'Crabot sealed workload payload v1'})
+        config['config'].update({'User': '65534:65534', 'WorkingDir': '/workspace', 'Entrypoint': None, 'Cmd': ['/bin/sleep', 'infinity']})
+        config['config']['Env'] = [v for v in config['config'].get('Env', []) if not v.startswith('PATH=')] + ['PATH=/' + PREFIX + '/bin:/usr/local/bin:/usr/bin:/bin']
+        config['config']['Labels'] = {**config['config'].get('Labels', {}), 'org.crabot.workload.core': release['inventory_sha256']}
+        config_bytes = (json.dumps(config, separators=(',', ':'), sort_keys=True) + '\n').encode()
+        image_id = hashlib.sha256(config_bytes).hexdigest()
+        manifest = [{'Config': image_id + '.json', 'RepoTags': [], 'Layers': manifest[0]['Layers'] + [layer_sha + '/layer.tar']}]
+        with output.open('xb') as stream, tarfile.open(fileobj=stream, mode='w', format=tarfile.PAX_FORMAT) as tar:
+            for name in manifest[0]['Layers'][:-1]:
+                member = source.getmember(name)
+                info = tarfile.TarInfo(name)
+                info.size, info.mode = member.size, 0o644
+                with source.extractfile(member) as body:
+                    tar.addfile(info, body)
+            add(tar, layer_sha + '/layer.tar', file=layer)
+            add(tar, image_id + '.json', data=config_bytes)
+            add(tar, 'manifest.json', data=(json.dumps(manifest, separators=(',', ':')) + '\n').encode())
+    # Only the exact completed intermediate created by this assembler is retired.
+    layer.unlink()
+    return {'id': 'sha256:' + image_id, 'bytes': output.stat().st_size, 'sha256': checksum(output), 'source_core_id': release['inventory_sha256']}
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--core', type=Path, required=True)
+    parser.add_argument('--base', type=Path, required=True)
+    parser.add_argument('--out', type=Path, required=True)
+    args = parser.parse_args()
+    result = build(args.core.resolve(strict=True), args.base.resolve(strict=True), args.out.absolute())
+    print(json.dumps(result, separators=(',', ':')))

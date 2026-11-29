@@ -51,6 +51,10 @@ describe('sealed execution profile and fixed units', () => {
     expect(units.engine).toContain('JoinsNamespaceOf=crabot-execution-network.service')
     expect(units.engine).toContain('Environment="PATH=' + root + '/.execution-runtime/bin:/usr/sbin:/usr/bin:/sbin:/bin"')
     expect(units.server).toContain('ExecStart=:"' + root + '/bin/crabot" "_execution-server"')
+    // The trusted bootstrap needs the manager bus and original unit definitions.
+    // The Python handoff hides /run and /etc before dropping to slirp's uid.
+    expect(units.uplink).not.toContain('BindReadOnlyPaths=')
+    expect(units.uplink).toContain('ProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\n')
     for (const text of Object.values(units)) {
       expect(text).toContain('MemorySwapMax=0\nTasksMax=')
       expect(text).toContain('Restart=no\nKillMode=control-group\nSendSIGKILL=no\n')

@@ -26,7 +26,7 @@ export function renderLinuxExecutionUnits(root: string, profile: LinuxExecutionI
     const namespace = network.includes(executionUnitNames[role]) ? '' : 'PrivateNetwork=yes\nPrivateMounts=no\nJoinsNamespaceOf=' + executionUnitNames.anchor + '\n'
     const extra = role === 'anchor' ? 'PrivateNetwork=yes\nPrivateMounts=no\nCapabilityBoundingSet=\n'
       : role === 'engine' ? 'CapabilityBoundingSet=~CAP_MAC_ADMIN\n'
-        : role === 'uplink' ? 'CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_SYS_CHROOT\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\nBindReadOnlyPaths=/var/lib/crabot-execution/uplink-etc:/etc /var/lib/crabot-execution/uplink-run:/run\n' : ''
+        : role === 'uplink' ? 'CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_SYS_CHROOT\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\n' : ''
     const servicePath = role === 'engine' ? path.join(root, '.execution-runtime/bin') + ':/usr/sbin:/usr/bin:/sbin:/bin' : '/usr/bin:/bin'
     values[role] = '# Managed by Crabot: fixed execution infrastructure.\n[Unit]\nDescription=Crabot execution ' + role + '\n' + dependencies
       + 'StartLimitIntervalSec=300\nStartLimitBurst=3\n\n[Service]\nType=exec\nUser=root\nGroup=root\nUMask=0077\nWorkingDirectory=/\n'

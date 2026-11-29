@@ -78,14 +78,16 @@ test('desktop native command reads the GUI/Core pair with no second selector or 
   await assert.rejects(promisify(execFile)(command, []), { code: 127 })
 })
 
-test('the private execution service entry rejects caller-supplied arguments before payload code', async t => {
+for (const role of ['service', 'server', 'uplink', 'install']) {
+test('the private execution ' + role + ' entry rejects caller-supplied arguments before payload code', async t => {
   const f = await fixture(t)
-  await assert.rejects(promisify(execFile)(f.executable, ['_execution-service', '--entry=caller.mjs']), { code: 127 })
+  await assert.rejects(promisify(execFile)(f.executable, ['_execution-' + role, '--entry=caller.mjs']), { code: 127 })
 })
 
-test('the private execution service entry is unavailable outside Linux root', {
+test('the private execution ' + role + ' entry is unavailable outside Linux root', {
   skip: process.platform === 'linux' && process.getuid() === 0,
 }, async t => {
   const f = await fixture(t)
-  await assert.rejects(promisify(execFile)(f.executable, ['_execution-service']), { code: 127 })
+  await assert.rejects(promisify(execFile)(f.executable, ['_execution-' + role]), { code: 127 })
 })
+}

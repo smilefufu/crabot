@@ -5,11 +5,13 @@ import ctypes
 import fcntl
 import os
 import socket
+import stat
 import struct
 import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
+STATE = Path('/var/lib/crabot-execution')
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C'}
 
 
@@ -20,6 +22,24 @@ def original(pid, started):
     if path.stat().st_uid != 0 or birth != started:
         raise RuntimeError('anchor changed')
     return path
+
+
+def restrict_mounts(libc):
+    # Trusted native/Node bootstrap needs the real manager and fixed unit files.
+    # Hide them only before the packet-handling process loses all privileges.
+    if libc.unshare(0x00020000) != 0 or libc.mount(None, b'/', None, 0x4000 | 0x40000, None) != 0:
+        raise RuntimeError('private mount namespace unavailable')
+    for name, target in [('uplink-etc', b'/etc'), ('uplink-run', b'/run')]:
+        fd = os.open(STATE / name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                raise RuntimeError('unprotected uplink mount source')
+            source = os.fsencode('/proc/self/fd/' + str(fd))
+            if libc.mount(source, target, None, 0x1000, None) != 0 or libc.mount(None, target, None, 0x1000 | 0x20 | 1, None) != 0:
+                raise RuntimeError('readonly uplink mount unavailable')
+        finally:
+            os.close(fd)
 
 
 def main():
@@ -67,6 +87,7 @@ def main():
     binary = os.open(ROOT / '.execution-runtime/bin/slirp4netns', os.O_RDONLY | os.O_NOFOLLOW)
     os.set_inheritable(tap, True)
     libc = ctypes.CDLL(None, use_errno=True)
+    restrict_mounts(libc)
     maximum = int(Path('/proc/sys/kernel/cap_last_cap').read_text())
     if not 0 < maximum < 128:
         raise RuntimeError('capability bound unknown')

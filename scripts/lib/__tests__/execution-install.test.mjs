@@ -1,0 +1,41 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { parseExecutionImages } from '../execution-images.mjs'
+import { executionInstallDiagnostic } from '../execution-install-diagnostics.mjs'
+
+// Shape and refusal fixtures only, never deployment capacity qualification.
+const profile = { arch: 'arm64', image: 'sha256:' + '1'.repeat(64) }
+function material() {
+  const row = id => ({ id, bytes: 1024, sha256: 'a'.repeat(64) })
+  return { version: 1, arch: 'arm64', source_core_id: 'b'.repeat(64), host_reserve: { memory_bytes: 1024, nano_cpus: 1000, pids: 1 },
+    images: { work: row(profile.image), execd: row('sha256:e61e0af34f0be14f9e113fe28119fc4543c0985578ccc77ee1967274f1cd56fc'),
+      egress: row('sha256:da431f781e7a9018a5c03e5d685476e85c89fd9a6986a4e918782f4a676f6310') } }
+}
+test('fixed image material is copied and cannot change runtime paths or supply commands', () => {
+  const input = material(), result = parseExecutionImages(input, profile)
+  input.images.work.id = 'sha256:' + '2'.repeat(64)
+  assert.equal(result.images.work.id, profile.image)
+})
+for (const [name, change] of Object.entries({
+  architecture: v => { v.arch = 'amd64' }, source: v => { v.source_core_id = '../other' },
+  download: v => { v.url = 'https://caller.invalid/' }, work: v => { v.images.work.id = 'sha256:' + '2'.repeat(64) },
+  execd: v => { v.images.execd.id = profile.image }, egress: v => { v.images.egress.id = profile.image },
+  command: v => { v.images.work.command = 'caller' }, oversized: v => { v.images.work.bytes = 9 * 1024 ** 3 },
+  reserve: v => { v.host_reserve.pids = 0 }, infinite: v => { v.host_reserve.nano_cpus = Infinity },
+  absent: v => { delete v.images.egress }, path: v => { v.host_reserve.path = '/caller' },
+})) test('image material refuses ' + name, () => {
+  const value = material();change(value)
+  assert.throws(() => parseExecutionImages(value, profile), { code: 'CRABOT_EXECUTION_INSTALL_UNVERIFIED' })
+})
+
+test('repair diagnostics select the fixed service and explicit Root retry without printing arbitrary errors', () => {
+  const text = executionInstallDiagnostic({ install_step: 'uplink', message: 'secret-from-child', stderr: 'api-key', install_reason: 'host_reserve_insufficient' })
+  assert.match(text, /阶段=uplink/);assert.match(text, /crabot-execution-uplink.service/)
+  assert.match(text, /宿主剩余容量/);assert.match(text, /sudo crabot _execution-install/)
+  assert.doesNotMatch(text, /secret-from-child|api-key/)
+})
+test('unknown dispatch remains unknown and malicious stages never become commands', () => {
+  const text = executionInstallDiagnostic({ install_step: 'caller; command', install_reason: 'private text', code: 'CRABOT_EXECUTION_INSTALL_UNKNOWN' })
+  assert.match(text, /阶段=preflight/);assert.match(text, /原派发结果未知/)
+  assert.doesNotMatch(text, /caller|private text/)
+})

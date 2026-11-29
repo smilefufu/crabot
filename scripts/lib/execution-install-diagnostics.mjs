@@ -1,0 +1,40 @@
+// Closed administrator diagnostics. Never interpolate a child error, argv or credential.
+const repairs = {
+  state: '检查 /var/lib 的权限、剩余空间及原 execution-state.sqlite；保留原库和备份。',
+  account: '检查 crabot-execution-uplink 是否为专用、锁定密码的非登录账号及空成员专用组。',
+  credentials: '检查原 platform-key.json、uplink-account.json 的 root 私有权限和原账号绑定。',
+  configuration: '检查 /var/lib/crabot-execution 和固定 /run/crabot-execution-* 目录的归属、权限与原配置。',
+  units: '检查 /etc/systemd/system/crabot-execution* 的原定义、drop-in 和 daemon-reload 状态。',
+  platform_parent: '检查 crabot-execution.slice 的原 InvocationID、cgroup v2 及 CPU/内存/PIDs/后代数量硬限制。',
+  infrastructure_parent: '检查 crabot-execution-infrastructure.slice 的原身份及实际硬限制。',
+  helpers_parent: '检查 crabot-execution-helpers.slice 的原身份及实际硬限制。',
+  object_capacity: '检查原 object-capacity.json 是否仍对应当前 boot、父组 inode 和 InvocationID。',
+  security_policy: '检查 AppArmor 是否启用，匹配发行的 crabot-sandbox-v1 策略是否处于 enforce。',
+  anchor: '检查 crabot-execution-network.service 的原进程、网络命名空间和实际限额。',
+  engine: '检查 crabot-execution-engine.service 的原进程、私有 socket、overlay2 和原数据目录。',
+  images: '检查随包固定镜像是否完整，以及专用 engine 的镜像导入日志；不连接其它 Docker。',
+  uplink: '检查 crabot-execution-uplink.service 的原进程、TAP、专用账号及权限交接。',
+  server: '检查 crabot-execution-server.service 的原进程、私有管理网络及匹配的内置 Python。',
+  control_start: '检查 crabot-execution.service 的原进程、平台写锁和原状态恢复诊断。',
+  preflight: '检查当前选中的完整 system 发行、systemd/cgroup v2、AppArmor、宿主资源预留及原维护停机证明。',
+}
+const reasons = {
+  host_reserve_insufficient: '宿主剩余容量不满足本发行的资源预留。请管理员选择匹配容量的完整发行或释放其它占用后重试。',
+  maintenance_unverified: '已有实例的原维护/退出证明不完整。请先收口原升级或兼容转换操作。',
+  original_state_without_install_record: '已有执行状态却缺少原准备记录。请恢复匹配的原记录，不能按新机重建。',
+  platform_unit_conflict: '发现同名平台单元或 drop-in 冲突。请核实原设施来源，不覆盖或接管。',
+  platform_runtime_conflict: '发现原运行材料或 cgroup。请核实原生产者已退出及原准备记录。',
+  account_conflict: '专用账号或组已存在但没有原准备事实。请核实来源，不借用现有账号。',
+  systemd_cgroup_unavailable: 'systemd 或统一 cgroup v2 不可用，当前机器不能运行 system mode。',
+}
+export function executionInstallDiagnostic(error) {
+  const stage = Object.hasOwn(repairs, error?.install_step) ? error.install_step : 'preflight'
+  const reason = Object.hasOwn(reasons, error?.install_reason) ? reasons[error.install_reason] : ''
+  const unknown = error?.code === 'CRABOT_EXECUTION_INSTALL_UNKNOWN'
+  const unit = { anchor: 'network', engine: 'engine', uplink: 'uplink', server: 'server' }[stage]
+  const service = unit ? 'crabot-execution-' + unit + '.service' : 'crabot-execution.service'
+  return '[crabot-execution] 首次准备失败，阶段=' + stage + '；必要保护未放行，原材料已保留。'
+    + reason + repairs[stage] + (unknown ? '原派发结果未知，重试不会重复创建；须由管理员核查原效果。' : '')
+    + '只读排查：journalctl -u ' + service + ' -n 80 --no-pager；查看 root 私有 /var/lib/crabot-execution-install.json 的固定阶段。'
+    + '修复后由管理员运行 sudo crabot _execution-install 显式重试；成功应显示准备完成，且正式控制服务核验通过。不要删记录、建立空库或自动重做业务。'
+}

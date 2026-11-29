@@ -10,6 +10,7 @@ import computerUse from '../lib/computer-use-runtime.cjs'
 import { slimCore } from './slim-core.mjs'
 import { writeCoreRelease, verifyCoreRelease } from '../lib/core-release.mjs'
 import { readExecutionRuntime } from '../lib/execution-runtime.mjs'
+import { readExecutionImages } from '../lib/execution-images.mjs'
 
 const excluded = new Set(['node_modules', 'node_modules_link_check', '.git', '.env', '.venv', '__pycache__', '__tests__', 'tests', 'test'])
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
@@ -43,6 +44,8 @@ const runtime = product.loadProductRuntime(root, { required: true, full: true })
 scrapling.loadRuntime(root, { full: true })
 const cua = computerUse.loadRuntime(root, { full: true })
 const execution = await readExecutionRuntime(root)
+const images = await readExecutionImages(root)
+if (images && !execution) throw new Error('Execution images require their fixed backend payload')
 const nodeEnv = product.productEnvironment(runtime, path.join(root, '.desktop-build/build-cache'), process.env)
 const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim()
 const sourceDirty = !!execFileSync('git', ['status', '--porcelain'], { cwd: root, encoding: 'utf8' }).trim()
@@ -63,6 +66,10 @@ for (const [directory, script, args] of [
 ]) await runBounded(runtime.executables.node, [path.join(root, directory, script), ...args], { cwd: path.join(root, directory), timeout: 120_000 })
 await runBounded(runtime.executables.node, [path.join(root, 'scripts/build-native.mjs')], { cwd: root, timeout: 120_000 })
 for (const module of modules) await fs.access(path.join(root, module, 'dist'))
+if (images) {
+  const { parseLinuxExecutionInstalledProfile } = await import('../../crabot-core/dist/execution-installed-profile.js')
+  parseLinuxExecutionInstalledProfile(images.profile)
+}
 await fs.access(path.join(root, 'dist/cli/main.js'))
 await fs.access(path.join(root, 'crabot-native/build/Release/crabot-native.node'))
 await fs.mkdir(path.dirname(output), { recursive: true })
@@ -78,6 +85,10 @@ try {
   const resourceFiles = new Set([...Object.keys(runtime.manifest.files), ...Object.keys(JSON.parse(await fs.readFile(path.join(cua.directory, 'ready.json'), 'utf8')).files)
     .map(file => cuaRelative + '/' + file), cuaRelative + '/ready.json'])
   if (execution) for (const file of [...Object.keys(execution.manifest.files), 'ready.json']) resourceFiles.add('.execution-runtime/' + file)
+  if (images) {
+    for (const file of images.files) resourceFiles.add('.execution-images/' + file)
+    await fs.copyFile(path.join(images.directory, 'profile.json'), path.join(output, 'execution-profile.json'))
+  }
   const resourceDirectories = new Set()
   for (const file of resourceFiles) {
     let parent = path.posix.dirname(file)

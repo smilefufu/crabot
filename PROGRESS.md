@@ -9,11 +9,11 @@
 
 - 已确认[产品设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-24-harness-sandbox-product-design.md)：Linux OpenSandbox＋专用 engine/cgroup v2/私有管理网络，Mac 受管 Linux VM，Windows 原生资格未通过。system 强制保护，user 默认开且本人可明确关闭；支持 root 批量启动。注册上限仍 99，200 仅调度模型。
 - 总账、公平准入、固定 work/control 位及有界 helper 已接；B 持续计账，C 仅在实际缩额/持久封存后归还，完整弹性/容量待验收。按用户决定暂缓持久磁盘配额和存储迁移；原路径/权限、CPU/内存/PIDs及 tmpfs 限额保持。
-- 固定 Root 装配、原 SQLite/父代际恢复、五角色模板和 native 入口已接。固定工作镜像/容量资格、首次平台准备/自启动仍缺；不借研究目录、手填身份或资格 true 回调替代正式安装。[首次准备及有界记录设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-29-execution-platform-first-install-design.md)待用户确认，尚未编码。
+- 固定 Root 装配、原 SQLite/父代际恢复、五角色模板和 native 入口已接。[首次准备及有界记录设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-29-execution-platform-first-install-design.md)已确认；同一原生写锁、有限准备记录、固定 native 安装入口和阶段诊断已接，实际平台安装尚待验证。固定镜像构建/发行接线正在推进，容量未资格；不借研究目录、手填身份或资格 true 回调替代正式安装。
 - Core Main→MM 当前 child/bearer→Agent IPC/SDK MCP 接线保持，环境准备进入工作域；Root 出生/CLI/批量仅分项验证。每 UID 有界阶段/修复诊断已接，管理后台展示与全执行入口纳管仍待完成。
 - 固定 seccomp/AppArmor、engine 无 MAC_ADMIN/NNP、有头及跨桌面拒绝、同父位复用及原 Core 停止恢复见[实测§53–60](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)。原目录 FD/UID 换链和诊断20项，OS准备/原收据恢复7+11项，native拒绝9项；兄弟仍为真实UID进程，非另一实际Crabot，未算正式全链。
 - [本轮实测§62](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)：干净591ebf30实际生成ARM64 Core＋固定后端软件，32557文件/约1.70GB；中文空格目录版本/ELF/真实SQLite/依赖及清单保持通过。实际CLI候选约645MB，标准归档→完整解包回验通过；未含已资格工作镜像/profile，不是已验收system发行。
-- 本轮runtime/开通/工作区/下载器定向检查见§62；新增后端/runtime/Core31项、uplink4项和VM staging导入2项通过，上一轮944/42/17项未重跑。已实测修复uplink出生换行误拒及Root Python自写pyc；e07684fd的后者尚未再封装进g候选。原失败/输入/SQL/B保留，不宣称实际Agent/MCP通过。
+- 本轮初始化记录/锁/模板56项、原生入口12项、uplink8项及构建/诊断/完整安装检查43项通过，Core类型检查通过。VM实测旧uplink提前隐藏管理目录导致DBus失败；改为权限交接前隐藏后，管理查询先通后拒、挂载只读且宿主未变。固定镜像尚未实际构建；原失败/输入/SQL/B保留，不宣称实际Agent/MCP通过。
 - 用户已批准资料64GiB且宿主保留30GiB；同一4CPU/12GiB/40GiB VM未扩容。本轮17单元已核无进程/cgroup/Job、无任务挂载，12:30:19正常关闭并核Stopped；条件资料约55.87GiB/宿主可用45.97GiB。继续固定镜像/容量、正式Root→Core→Agent→MCP、退出回收/复用及故障；完整链通过前不提PR、不推产品、不部署/发包，不动业务Docker或真实数据。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）
