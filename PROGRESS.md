@@ -5,16 +5,16 @@
 - 补上既有设计漏接线：worker task 进入 `closed` 时调用 `removeTerminalShellsByTask`，清该 task 名下终态 shell；7d GC 仍作兜底。
 - 定向验证：`workerBecameClosed` + `cleanupTerminalBackgroundForTask` 相关测试通过。未部署到本机 release 实例（实例此前已手工压库恢复）。
 
-### Harness 安全执行与资源治理：ARM64 Core/后端归档已验证，正式全链未通过（2026-11-29）
+### Harness 安全执行与资源治理：首次准备已接、镜像已构建，正式全链未通过（2026-11-29）
 
 - 已确认[产品设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-24-harness-sandbox-product-design.md)：Linux OpenSandbox＋专用 engine/cgroup v2/私有管理网络，Mac 受管 Linux VM，Windows 原生资格未通过。system 强制保护，user 默认开且本人可明确关闭；支持 root 批量启动。注册上限仍 99，200 仅调度模型。
 - 总账、公平准入、固定 work/control 位及有界 helper 已接；B 持续计账，C 仅在实际缩额/持久封存后归还，完整弹性/容量待验收。按用户决定暂缓持久磁盘配额和存储迁移；原路径/权限、CPU/内存/PIDs及 tmpfs 限额保持。
 - 固定 Root 装配、原 SQLite/父代际恢复、五角色模板和 native 入口已接。[首次准备及有界记录设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-29-execution-platform-first-install-design.md)已确认；同一原生写锁、有限准备记录、固定 native 安装入口和阶段诊断已接，实际平台安装尚待验证。固定镜像构建/发行接线正在推进，容量未资格；不借研究目录、手填身份或资格 true 回调替代正式安装。
 - Core Main→MM 当前 child/bearer→Agent IPC/SDK MCP 接线保持，环境准备进入工作域；Root 出生/CLI/批量仅分项验证。每 UID 有界阶段/修复诊断已接，管理后台展示与全执行入口纳管仍待完成。
 - 固定 seccomp/AppArmor、engine 无 MAC_ADMIN/NNP、有头及跨桌面拒绝、同父位复用及原 Core 停止恢复见[实测§53–60](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)。原目录 FD/UID 换链和诊断20项，OS准备/原收据恢复7+11项，native拒绝9项；兄弟仍为真实UID进程，非另一实际Crabot，未算正式全链。
-- [本轮实测§62](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)：干净591ebf30实际生成ARM64 Core＋固定后端软件，32557文件/约1.70GB；中文空格目录版本/ELF/真实SQLite/依赖及清单保持通过。实际CLI候选约645MB，标准归档→完整解包回验通过；未含已资格工作镜像/profile，不是已验收system发行。
-- 本轮初始化记录/锁/模板56项、原生入口12项、uplink8项及构建/诊断/完整安装检查43项通过，Core类型检查通过。VM实测旧uplink提前隐藏管理目录导致DBus失败；改为权限交接前隐藏后，管理查询先通后拒、挂载只读且宿主未变。固定镜像尚未实际构建；原失败/输入/SQL/B保留，不宣称实际Agent/MCP通过。
-- 用户已批准资料64GiB且宿主保留30GiB；同一4CPU/12GiB/40GiB VM未扩容。本轮17单元已核无进程/cgroup/Job、无任务挂载，12:30:19正常关闭并核Stopped；条件资料约55.87GiB/宿主可用45.97GiB。继续固定镜像/容量、正式Root→Core→Agent→MCP、退出回收/复用及故障；完整链通过前不提PR、不推产品、不部署/发包，不动业务Docker或真实数据。
+- [实测§63](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)：d8850836实际生成工作镜像（约1.57GB）及带镜像/profile的ARM64 Core（32577项、约3.81GB）。真实归档还原、双进程原生锁、ARM64入口12项拒绝通过；镜像未实际导入专用engine、容量仍为待测候选，不算system发行或Agent/MCP通过。
+- 本轮记录/锁/模板56项、native12项、uplink8项及构建/诊断/安装43项通过；Core类型检查通过。VM挂载交接修复已实测。两轮正式安装被私有umask生成的0600元数据正确拒绝；09ffb86f只修独占新建metadata FD为0644，Core/诊断28项通过，修后真包待重建。原失败、SQL/B与输入保留。
+- 同一4CPU/12GiB/40GiB VM继续验证，未扩容；资料64GiB/宿主30GiB停止线保持。只在完整清单、归档实际还原和零引用证据齐全后回收重复副本，原失败保留。继续修后完整发行/真实初始化、Root→Core→Agent→MCP及退出/复用/故障；全链通过前不提PR、不推产品、不部署/发包，不动业务Docker或真实数据。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）
 
