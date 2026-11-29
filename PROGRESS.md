@@ -9,11 +9,11 @@
 
 - 已确认[产品设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-24-harness-sandbox-product-design.md)：Linux OpenSandbox＋专用 engine/cgroup v2/私有管理网络，Mac 受管 Linux VM，Windows 原生资格未通过。system 强制保护，user 默认开且本人可明确关闭；支持 root 批量启动。注册上限仍 99，200 仅调度模型。
 - 总账、公平准入、固定 work/control 位及有界 helper 已接；B 持续计账，C 仅在实际缩额/持久封存后归还，完整弹性/容量待验收。按用户决定暂缓持久磁盘配额和存储迁移；原路径/权限、CPU/内存/PIDs及 tmpfs 限额保持。
-- 固定 Root 装配、原 SQLite/父代际恢复、五角色模板和 native 入口已接。[首次准备及有界记录设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-29-execution-platform-first-install-design.md)已确认；同一原生写锁、有限准备记录、固定 native 安装入口和阶段诊断已接，实际平台安装尚待验证。固定镜像构建/发行接线正在推进，容量未资格；不借研究目录、手填身份或资格 true 回调替代正式安装。
+- 固定 Root 装配、原 SQLite/父代际恢复、五角色模板和 native 入口已接。[首次准备及有界记录设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-29-execution-platform-first-install-design.md)已确认；同一原生写锁、有限准备记录、固定 native 安装入口和阶段诊断已接，真实首次安装停在platform_parent核验，原派发保留未知。固定镜像/完整Core已真实生成并安装，容量未资格；不借研究目录、手填身份或资格 true 回调替代正式安装。
 - Core Main→MM 当前 child/bearer→Agent IPC/SDK MCP 接线保持，环境准备进入工作域；Root 出生/CLI/批量仅分项验证。每 UID 有界阶段/修复诊断已接，管理后台展示与全执行入口纳管仍待完成。
 - 固定 seccomp/AppArmor、engine 无 MAC_ADMIN/NNP、有头及跨桌面拒绝、同父位复用及原 Core 停止恢复见[实测§53–60](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)。原目录 FD/UID 换链和诊断20项，OS准备/原收据恢复7+11项，native拒绝9项；兄弟仍为真实UID进程，非另一实际Crabot，未算正式全链。
 - [实测§63](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)：d8850836实际生成工作镜像（约1.57GB）及带镜像/profile的ARM64 Core（32577项、约3.81GB）。真实归档还原、双进程原生锁、ARM64入口12项拒绝通过；镜像未实际导入专用engine、容量仍为待测候选，不算system发行或Agent/MCP通过。
-- 本轮记录/锁/模板56项、native12项、uplink8项及构建/诊断/安装43项通过；Core类型检查通过。修后l真包在0077构建/安装条件下通过真实system Core安装，所选native入口清除预加载并正确拒绝缺执行资产；尚未初始化平台。实际uplink降权/私有挂载/正常停止通过；实际Docker进程先于API就绪的竞态已复现，准备器补有限只读等待，不重复启动或导入。
+- 修后l及含镜像的r完整包均通过真实system Core安装，r清单32577项/inventory daf1b5e5；实际完整Root归属/选择核验通过。普通install.sh进入首次准备，已完成私有SQL/账号/配置/单元，平台父组硬限制实际落地；slice无MainPID被误拒，原记录停在dispatching，未到Root/Agent/MCP。局部修复回归先红后绿，相关46项通过；旧失败材料不改写。
 - 用户已确认Scrapling新缓存沿本人原工作区`.crabot-mcp/scrapling`，旧缓存不迁移、不增加Root挂载；标准内置适配与自定义边界等48项通过。诊断/元数据29项、本地ARM64入口6项通过；完整正式链仍待验收，原失败和私有材料保留。
 - 同一4CPU/12GiB/40GiB VM继续验证，未扩容；资料64GiB/宿主30GiB停止线保持。只在完整清单、归档实际还原和零引用证据齐全后回收重复副本，原失败保留。继续修后完整发行/真实初始化、Root→Core→Agent→MCP及退出/复用/故障；全链通过前不提PR、不推产品、不部署/发包，不动业务Docker或真实数据。
 

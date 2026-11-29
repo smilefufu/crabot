@@ -21,6 +21,15 @@ const environment = { PATH: '/usr/sbin:/usr/bin:/sbin:/bin', HOME: state, DOCKER
 const digest = bytes => createHash('sha256').update(bytes).digest('hex')
 const fail = (reason = 'original_effect_unverified') => { throw Object.assign(new Error('固定平台准备前提或原效果无法核验。'),
   { code: 'CRABOT_EXECUTION_INSTALL_UNVERIFIED', install_reason: reason }) }
+const unitProperties = name => ['Id', 'ControlGroup', 'InvocationID', 'Job', 'Transient', 'FragmentPath', 'DropInPaths', 'NeedDaemonReload',
+  ...(name.endsWith('.slice') ? [] : ['MainPID'])]
+export function parseExecutionInstallUnitFacts(name, text) {
+  const props = unitProperties(name)
+  const facts = Object.fromEntries(text.split('\n').map(row => { const i = row.indexOf('=');return [row.slice(0, i), row.slice(i + 1)] }))
+  if (Object.keys(facts).length !== props.length || facts.Id !== name || facts.Job || facts.Transient !== 'no'
+    || facts.FragmentPath !== '/etc/systemd/system/' + name || facts.DropInPaths || facts.NeedDaemonReload !== 'no') fail()
+  return facts
+}
 const absent = file => { try { fs.lstatSync(file);return false } catch (error) { if (error.code === 'ENOENT') return true;throw error } }
 function directory(file, mode) {
   if (absent(file)) { fs.mkdirSync(file, { mode });fs.chmodSync(file, mode) }
@@ -92,12 +101,9 @@ export async function prepareInstalledExecutionPlatform(root, installed) {
     assert();return result.stdout.trim()
   }
   const show = async name => {
-    const props = ['Id', 'MainPID', 'ControlGroup', 'InvocationID', 'Job', 'Transient', 'FragmentPath', 'DropInPaths', 'NeedDaemonReload']
+    const props = unitProperties(name)
     const text = await run('/usr/bin/systemctl', ['--system', '--no-pager', '--no-ask-password', 'show', name, ...props.map(p => '--property=' + p)])
-    const facts = Object.fromEntries(text.split('\n').map(row => { const i = row.indexOf('=');return [row.slice(0, i), row.slice(i + 1)] }))
-    if (Object.keys(facts).length !== props.length || facts.Id !== name || facts.Job || facts.Transient !== 'no'
-      || facts.FragmentPath !== '/etc/systemd/system/' + name || facts.DropInPaths || facts.NeedDaemonReload !== 'no') fail()
-    return facts
+    return parseExecutionInstallUnitFacts(name, text)
   }
   const role = kind => ({ parent: names[kind], cgroup_path: kind === 'platform' ? base : base + '/' + names[kind] })
   const objects = () => JSON.parse(read(state + '/object-capacity.json', 8192).toString())
