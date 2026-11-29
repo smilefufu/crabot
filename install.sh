@@ -72,6 +72,12 @@ detect_platform() {
   esac
   case "${os}-${arch}" in
     darwin-x64|darwin-arm64|linux-x64) echo "${os}-${arch}" ;;
+    linux-arm64)
+      if [ "$FROM_SOURCE" != true ] && [ "$SOURCE_IS_LOCAL" = true ] && [ "$CRABOT_VERSION" = latest ] && [ -f "$SOURCE_DIR/core-release.json" ]; then
+        echo "${os}-${arch}"
+      else
+        error "Unsupported release platform: ${os}-${arch}; no native package is published."; return 1
+      fi ;;
     *) error "Unsupported release platform: ${os}-${arch}; no native package is published."; return 1 ;;
   esac
 }
