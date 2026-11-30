@@ -343,6 +343,61 @@ describe('Core owned-domain byte channel', () => {
     expect(count(f, 'stop_domain')).toBe(1)
   })
 
+  it.each(['get_status', 'get_domain'] as const)('checks the original owner and domain again after %s is rate limited', async method => {
+    vi.useFakeTimers()
+    const f = fixture(), channel = await f.open(), original = f.call.getMockImplementation()!
+    let refused = false
+    f.call.mockClear()
+    f.call.mockImplementation(request => {
+      if (request.method === method && !refused) {
+        refused = true
+        return Promise.reject(new ExecutionControlError('CAPACITY_WAIT'))
+      }
+      return original(request)
+    })
+    const sent = write(channel, Buffer.from('one input')).catch(error => error.code)
+    await vi.advanceTimersByTimeAsync(999)
+    expect(refused).toBe(true)
+    expect(writes(f)).toHaveLength(0)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(await sent).toBeUndefined()
+    const methods = f.call.mock.calls.map(([request]) => request.method)
+    const firstCheck = method === 'get_status' ? ['get_status'] : ['get_status', 'get_domain']
+    expect(methods).toEqual([...firstCheck, 'get_status', 'get_domain', 'write_input'])
+    expect(writes(f)[0].input_sequence).toBe(2)
+  })
+
+  it('does not accept the pre-wait owner if it changes before a new proof', async () => {
+    vi.useFakeTimers()
+    const f = fixture(), channel = await f.open(), original = f.call.getMockImplementation()!
+    f.call.mockImplementation(request => request.method === 'get_domain'
+      ? Promise.reject(new ExecutionControlError('CAPACITY_WAIT')) : original(request))
+    const sent = write(channel, Buffer.from('must remain unissued')).catch(error => error.code)
+    await vi.advanceTimersByTimeAsync(999)
+    f.setOwner({ ...owner, runtime_id: 'c'.repeat(64) })
+    await vi.advanceTimersByTimeAsync(1)
+    expect(await sent).toBe('STALE_INSTANCE')
+    expect(writes(f)).toHaveLength(1)
+  })
+
+  it('exposes a repeated proof refusal and does not retry a business write', async () => {
+    vi.useFakeTimers()
+    const f = fixture(), channel = await f.open(), original = f.call.getMockImplementation()!
+    f.call.mockClear()
+    f.call.mockImplementation(request => ['get_status', 'write_input'].includes(request.method)
+      ? Promise.reject(new ExecutionControlError('CAPACITY_WAIT')) : original(request))
+    const verified = channel.assertCurrent().catch(error => error.code)
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(await verified).toBe('CAPACITY_WAIT')
+    expect(count(f, 'get_status')).toBe(2)
+    expect(writes(f)).toHaveLength(0)
+    f.call.mockImplementation(request => request.method === 'write_input'
+      ? Promise.reject(new ExecutionControlError('CAPACITY_WAIT')) : original(request))
+    expect(await write(channel, Buffer.from('no retry')).catch(error => error.code)).toBe('CAPACITY_WAIT')
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(writes(f)).toHaveLength(1)
+  })
+
   it('retains an observed exit code when a later output response reports it as unknown', async () => {
     const f = fixture(), channel = await f.open(), original = f.call.getMockImplementation()!
     f.call.mockImplementation(request => {

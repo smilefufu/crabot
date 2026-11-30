@@ -14,6 +14,7 @@ type WriteCallback = (error?: Error | null) => void
 const failure = (error: unknown): ExecutionControlError => new ExecutionControlError(error instanceof ExecutionControlError ? error.code : 'SERVICE_UNAVAILABLE')
 const wait = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
 const maxIdlePollMs = 1000
+const controlCapacityWindowMs = 1000
 
 /** Owns one authenticated Root connection and one original domain, never a host process or platform key. */
 export class ExecutionDomainChannel {
@@ -137,16 +138,27 @@ export class ExecutionDomainChannel {
     if (!writer && this.checking >= this.limits.checks) return Promise.reject(new ExecutionControlError('CAPACITY_WAIT'))
     this.checking++
     const checking = this.verification.then(async () => {
-      this.openForInput()
-      await this.ownerReady()
-      this.openForInput()
-      const domain = this.domainResult(await this.call({ method: 'get_domain', domain_id: this.domain!.domain_id }))
-      this.openForInput()
-      if (domain.prior_runtime) throw new ExecutionControlError('STALE_INSTANCE')
-      if (domain.state !== 'ready' || domain.stop_requested) throw new ExecutionControlError('NOT_READY')
+      try { await this.verifyCurrentDomain() }
+      catch (error) {
+        if (!(error instanceof ExecutionControlError) || error.code !== 'CAPACITY_WAIT') throw error
+        this.openForInput()
+        // Restart the whole read-only proof after the rate window. No earlier result authorizes input.
+        await wait(controlCapacityWindowMs)
+        await this.verifyCurrentDomain()
+      }
     })
     this.verification = checking.catch(() => {})
     return checking.finally(() => { this.checking-- })
+  }
+
+  private async verifyCurrentDomain(): Promise<void> {
+    this.openForInput()
+    await this.ownerReady()
+    this.openForInput()
+    const domain = this.domainResult(await this.call({ method: 'get_domain', domain_id: this.domain!.domain_id }))
+    this.openForInput()
+    if (domain.prior_runtime) throw new ExecutionControlError('STALE_INSTANCE')
+    if (domain.state !== 'ready' || domain.stop_requested) throw new ExecutionControlError('NOT_READY')
   }
 
   private async ownerReady(): Promise<void> {
@@ -196,7 +208,7 @@ export class ExecutionDomainChannel {
           if (this.phase !== 'open') return
           // Wait through the Root rate window. The rejected read has not advanced our output cursor.
           this.waitingForReadCapacity = true
-          this.deferOutput(maxIdlePollMs)
+          this.deferOutput(controlCapacityWindowMs)
           return
         }
         if (this.phase !== 'open') return
