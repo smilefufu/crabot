@@ -4,12 +4,13 @@ import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import native from './process-identity.cjs'
 import { SystemRegistry, systemError } from './system-registry.mjs'
-import { assertSystemControlAvailable, ownSystemEntry, applySystemUserBinding, systemMaintenanceAllowsStart, readSystemBootId } from './system-context.mjs'
+import { assertSystemControlAvailable, assertSystemServiceStartAllowed, ownSystemEntry, applySystemUserBinding, systemMaintenanceAllowsStart, readSystemBootId } from './system-context.mjs'
 import cliLocation from './cli-location.cjs'
 import { connectExecutionControl } from '../../crabot-core/dist/execution-control-client.js'
 import { readSystemUserPermit, verifyRootDirectory } from './system-user.mjs'
 import { coordinatorIsRunning } from './system-coordinator.mjs'
 import { connectExecutionStartup } from '../../crabot-core/dist/execution-startup-client.js'
+import { readInstalledCoreRelease } from './core-release.mjs'
 
 const directory = '/run/crabot-execution-startup'
 const limits = { inFlight: 1, frameBytes: 8192, pendingBytes: 16392, requestMs: 120_000 }
@@ -150,6 +151,35 @@ export async function assertManagedSystemController(entry, { open = connect, wai
       if (error.code !== 'NOT_READY' || Date.now() >= deadline) throw unavailable()
     } finally { client?.close() }
     await new Promise(resolve => setTimeout(resolve, 50))
+  }
+}
+
+// Root hashes the entire protected release before dispatching this controller.
+// Bind that fact to the original startup and recheck selection at each use.
+export function createManagedSystemStartupReleaseCheck(root, entry, original) {
+  root = path.resolve(root)
+  const fail = () => { throw systemError('本次启动所选的受保护 Core 已变化，请管理员检查当前完整安装。', 'CRABOT_CORE_INTEGRITY') }
+  const identity = () => {
+    const stat = fs.lstatSync(root, { bigint: true })
+    if (!stat.isDirectory() || stat.uid !== 0n || stat.mode & 0o7022n || fs.realpathSync(root) !== root) fail()
+    return stat.dev + ':' + stat.ino
+  }
+  const directory = identity(), selection = cliLocation.assertSelectedCli(root)
+  if (selection?.scope !== 'system' || selection.coreRoot !== root) fail()
+  const assertSelection = () => {
+    const current = cliLocation.assertSelectedCli(root)
+    if (identity() !== directory || current?.scope !== 'system' || current.coreRoot !== root || current.id !== selection.id) fail()
+  }
+  return async (candidate, { version } = {}) => {
+    if (path.resolve(candidate) !== root) fail()
+    const controller = await assertManagedSystemController(entry)
+    if (controller.startup_id !== original.startup_id) throw unavailable()
+    await assertSystemServiceStartAllowed(entry, { root, managedController: controller })
+    assertSelection()
+    const release = await readInstalledCoreRelease(root, { version })
+    assertSelection()
+    if (release.inventory_sha256 !== selection.id) fail()
+    return release
   }
 }
 

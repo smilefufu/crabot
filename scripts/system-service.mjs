@@ -10,10 +10,9 @@ import { acquireStartupLock, releaseCliLock } from './lib/cli-lock.mjs'
 import { runCorePreflight } from './lib/core-preflight.mjs'
 import { inspectInstance } from './lib/instance-runtime.mjs'
 import { runManagedCore } from './lib/managed-core.mjs'
-import { verifyCoreRelease } from './lib/core-release.mjs'
 import management from './lib/desktop-management.cjs'
 import { prepareSystemStartupData } from './lib/system-startup-data.mjs'
-import { assertManagedSystemController } from './lib/system-execution-control.mjs'
+import { assertManagedSystemController, createManagedSystemStartupReleaseCheck } from './lib/system-execution-control.mjs'
 import { openSystemUserStartupLog } from './lib/system-user-diagnostics.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
@@ -28,9 +27,9 @@ try {
     if (!startupLog.available) throw Object.assign(new Error('本人启动诊断无法写入；请检查 system-control/system-startup.log 的权限和可用空间。'), { code: 'CRABOT_SYSTEM_DIAGNOSTIC_UNAVAILABLE' })
   }
   startupLog.write('[installation]\n');assertDiagnostic()
-  await verifyCoreRelease(root)
   lock = await acquireStartupLock(dataDir, 'system-service-start')
-  await assertSystemServiceStartAllowed(entry, { root, managedController: await assertManagedSystemController(entry) })
+  const verifyRelease = createManagedSystemStartupReleaseCheck(root, entry, managedController)
+  await verifyRelease(root)
   if (inspectInstance(dataDir).state !== 'stopped') throw new Error('实例已经运行或身份未知，未创建第二个MM。')
   const prepared = prepareCoreEnvironment({ root, dataDir, loadInstallationEnv: false })
   const { readCredentials } = await import(new URL('../crabot-admin/dist/credentials.js', import.meta.url))
@@ -40,11 +39,11 @@ try {
   const preflight = await runCorePreflight({ root, dataDir, node: process.execPath, env })
   startupLog.write(preflight.stdout);startupLog.write(preflight.stderr);assertDiagnostic()
   if (preflight.exitCode !== 0) throw new Error('启动前恢复检查未完成，保留现场。')
-  await assertManagedSystemController(entry)
+  await verifyRelease(root)
   startupLog.write('[migration]\n')
-  await prepareSystemStartupData({ root, dataDir, env, onOutput: (stream, text) => startupLog.write('[' + stream + '] ' + text) })
+  await prepareSystemStartupData({ root, dataDir, env, verifyRelease, onOutput: (stream, text) => startupLog.write('[' + stream + '] ' + text) })
   assertDiagnostic()
-  await assertManagedSystemController(entry)
+  await verifyRelease(root)
   const logs = path.join(dataDir, 'logs'); fs.mkdirSync(logs, { recursive: true })
   const stdout = createStream('mm.stdout.log', { path: logs, size: '10M', maxFiles: 5 })
   const stderr = createStream('mm.stderr.log', { path: logs, size: '10M', maxFiles: 5 })

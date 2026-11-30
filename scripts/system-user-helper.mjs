@@ -55,6 +55,8 @@ try {
     const dataDir = existing || permit.action === 'verify-provision' ? management.requirePrivateDataRoot(entry.data_dir) : management.ensurePrivateDataRoot(entry.data_dir)
     lock = await acquireCliLock(dataDir, 'system-provision')
     if (permit.action === 'prepare' && inspectInstance(dataDir).state !== 'stopped') throw systemError('现有实例尚未停止，未修改开通配置。')
+    // Establish freshness before the workspace and credentials populate this directory.
+    const freshData = permit.action === 'prepare' && !existing && fs.readdirSync(dataDir).every(name => name === 'cli.lock')
     const { WorkspaceCatalog } = await import('../crabot-shared/dist/workspace-catalog.js')
     const { default: files } = await import('./lib/process-identity.cjs')
     const catalog = new WorkspaceCatalog({ dataRoot: dataDir, files })
@@ -64,11 +66,22 @@ try {
     management.requirePrivateDataRoot(workspace.root)
     if (fs.lstatSync(workspace.root).gid !== entry.gid) throw systemError('原默认工作区的组归属无法核验，未修改；请管理员检查原目录及账号绑定。')
     const { readCredentials, writeCredentials, newCredentialsFromPassword } = await import(new URL('../crabot-admin/dist/credentials.js', import.meta.url))
-    const credentials = await readCredentials(path.join(dataDir, 'admin'))
+    const adminDir = path.join(dataDir, 'admin')
+    const credentials = await readCredentials(adminDir)
     if (!credentials) {
       if (existing || permit.action === 'verify-provision') throw systemError('原浏览器凭据缺失，未重置；请检查本人诊断和备份。')
       if (typeof input?.password !== 'string' || input.password.length < 4 || input.password.length > 4096) throw systemError('请在管理员本地设置至少4字符的浏览器初始密码。')
-      await writeCredentials(path.join(dataDir, 'admin'), await newCredentialsFromPassword(input.password, { is_temp: true, changed_via: 'start' }))
+      const initial = await newCredentialsFromPassword(input.password, { is_temp: true, changed_via: 'start' })
+      if (freshData) {
+        const schema = fs.readFileSync(path.join(root, 'crabot-admin/schema_version'), 'utf8').trim()
+        if (!/^v\d+$/.test(schema) || !Number.isSafeInteger(Number(schema.slice(1)))) throw systemError('初次开通的 Admin 数据版本无法核验。')
+        fs.mkdirSync(adminDir, { mode: 0o700 })
+        const create = { flag: 'wx', mode: 0o600, flush: true }
+        // Match the default data written by ModuleManager on a first install.
+        if (schema === 'v1') fs.writeFileSync(path.join(adminDir, 'friend-permission-configs.json'), '[]\n', create)
+        fs.writeFileSync(path.join(adminDir, 'SCHEMA_VERSION'), schema + '\n', create)
+      }
+      await writeCredentials(adminDir, initial)
     }
     if (!existing) fs.writeFileSync(manifest, JSON.stringify({ mode: 'system', port_offset: entry.port_offset,
       applied_cluster_version: null, applied_at: new Date().toISOString(), data_dir: dataDir, crabot_home: root }) + '\n', { flag: 'wx', mode: 0o600, flush: true })

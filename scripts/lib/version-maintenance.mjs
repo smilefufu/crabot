@@ -94,12 +94,12 @@ export function assertVersionMaintenanceAllowsStart(dataDir) {
     fail()
   }
 }
-export async function beginVersionMaintenance(dataDir, root, targetVersion, sourceVersion, { systemOperationId, dataProtection } = {}) {
+export async function beginVersionMaintenance(dataDir, root, targetVersion, sourceVersion, { systemOperationId, dataProtection, verifyRelease = verifyCoreRelease } = {}) {
   dataDir = locked(dataDir)
   management.requireExistingDataRoot(dataDir)
   if (readVersionMaintenance(dataDir) || !version(targetVersion) || systemOperationId !== undefined && !uuid(systemOperationId)
     || dataProtection !== undefined && dataProtection !== 'scoped') fail()
-  const release = await verifyCoreRelease(root, { version: sourceVersion })
+  const release = await verifyRelease(root, { version: sourceVersion })
   const record = { schema_version: dataProtection === 'scoped' ? 3 : 1, id: randomUUID(), data_dir: dataDir, install_root: realpathSync(root),
     source_version: release.version, target_version: targetVersion, source_inventory_sha256: release.inventory_sha256,
     phase: 'preparing', backup: null, ...(dataProtection ? { data_protection: dataProtection } : {}), ...(systemOperationId ? { system_operation_id: systemOperationId } : {}) }
@@ -282,12 +282,12 @@ export async function selectLegacyPythonMaintenance({ dataDir, id, inspectEnviro
 
 // Bind an already verified immutable target before replacement begins. Existing
 // in-place App updates omit this field and retain their original root contract.
-export async function bindVersionMaintenanceTarget(dataDir, id, root) {
+export async function bindVersionMaintenanceTarget(dataDir, id, root, verifyRelease = verifyCoreRelease) {
   dataDir = locked(dataDir)
   const record = readVersionMaintenance(dataDir)
   if (record?.id !== id || !['preparing', 'backed_up'].includes(record.phase)) fail()
   root = realpathSync(root)
-  const release = await verifyCoreRelease(root, { version: record.target_version })
+  const release = await verifyRelease(root, { version: record.target_version })
   if (record.target_core) {
     if (record.target_core.root !== root || record.target_core.inventory_sha256 !== release.inventory_sha256) fail()
     return record
@@ -297,20 +297,20 @@ export async function bindVersionMaintenanceTarget(dataDir, id, root) {
 }
 // This is a preparation check, never a backup receipt. The common migration
 // executor creates and verifies each exact recovery scope before its first write.
-export async function prepareScopedVersionMaintenance(dataDir, id) {
+export async function prepareScopedVersionMaintenance(dataDir, id, verifyRelease) {
   dataDir = locked(dataDir)
   const record = readVersionMaintenance(dataDir)
   if (!hasScopedProtection(record) || record.id !== id || record.phase !== 'preparing' || !record.target_core
     || inspectInstance(dataDir).state !== 'stopped') fail()
-  await protectionOf(dataDir, record)
+  await protectionOf(dataDir, record, verifyRelease)
   record.phase = 'prepared'; write(dataDir, record); return record
 }
-async function protectionOf(dataDir, record) {
+async function protectionOf(dataDir, record, verifyRelease = verifyCoreRelease) {
   if (!hasScopedProtection(record)) return backupOf(dataDir, record)
   if (!record.target_core || inspectInstance(dataDir).state !== 'stopped') fail()
   const release = await (record.schema_version === 4 && process.platform === 'darwin' && macBinding.macAppForCore(record.target_core.root)
     ? readInstalledCoreRelease(record.target_core.root, { version: record.target_version })
-    : verifyCoreRelease(record.target_core.root, { version: record.target_version }))
+    : verifyRelease(record.target_core.root, { version: record.target_version }))
   if (release.inventory_sha256 !== record.target_core.inventory_sha256) fail()
   if (record.schema_version === 4) {
     const source = await legacyUserSource(record)
@@ -333,11 +333,11 @@ export async function recordVersionMaintenanceBackup(dataDir, id, backup) {
   await backupOf(dataDir, record)
   record.phase = 'backed_up'; write(dataDir, record)
 }
-export async function markVersionMaintenanceInstalling(dataDir, id) {
+export async function markVersionMaintenanceInstalling(dataDir, id, verifyRelease) {
   dataDir = locked(dataDir)
   const record = readVersionMaintenance(dataDir)
   if (record?.id !== id || record.phase !== (hasScopedProtection(record) ? 'prepared' : 'backed_up')) fail()
-  await protectionOf(dataDir, record)
+  await protectionOf(dataDir, record, verifyRelease)
   if ([2, 4].includes(record.schema_version)) {
     const source = await legacyUserSource(record)
     if (source.phase === 'fenced') await sealLegacyEntryFence(record.install_root, source.id)
@@ -448,7 +448,7 @@ export async function recoverLegacyUserVersionMaintenance({ dataDir, root, appVe
 
 // Run one stopped conversion without granting startup or clearing protection.
 // A paired GUI update still owns selection, handoff and target health.
-export async function migrateStoppedVersionMaintenance({ dataDir, root, id, migrate, verifyComplete }) {
+export async function migrateStoppedVersionMaintenance({ dataDir, root, id, migrate, verifyComplete, verifyRelease }) {
   dataDir = locked(dataDir)
   const record = readVersionMaintenance(dataDir)
   root = realpathSync(root)
@@ -456,7 +456,7 @@ export async function migrateStoppedVersionMaintenance({ dataDir, root, id, migr
   const verify = async () => {
     locked(dataDir)
     if (inspectInstance(dataDir).state !== 'stopped') fail()
-    if (hasScopedProtection(record)) return protectionOf(dataDir, record)
+    if (hasScopedProtection(record)) return protectionOf(dataDir, record, verifyRelease)
     const release = await verifyCoreRelease(root, { version: record.target_version })
     if (release.inventory_sha256 !== record.target_core.inventory_sha256) fail()
     await backupOf(dataDir, record)
