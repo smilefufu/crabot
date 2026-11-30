@@ -3279,6 +3279,38 @@ describe('ManagerLoop', () => {
       expect(JSON.stringify(calls[2].messages)).toContain('你刚才以 end_turn 结束但还没有向人类发送任何内容')
     })
 
+    it('episode 运行中注入的群聊 @ attention_flush 同步建立义务', async () => {
+      const { adapter, queue } = makeAdapter()
+      let pendingReply = false
+      const markPendingReply = vi.fn(() => { pendingReply = true })
+      let loop: ManagerLoop
+      let injected = false
+      queue.push({ stopReason: 'end_turn' })
+      const injectingAdapter: LLMAdapter = {
+        async *stream(params) {
+          if (!injected) {
+            injected = true
+            loop.enqueueHumanWakeDuringActiveEpisode(
+              timed({ kind: 'attention_flush', messages: [makeGroupMessage('中途 @', { is_mention_crab: true })] }),
+            )
+          }
+          yield* adapter.stream(params)
+        },
+        updateConfig: () => {},
+      }
+      loop = new ManagerLoop(baseDeps({
+        store,
+        adapter: injectingAdapter,
+        markPendingReply,
+        hasPendingReply: () => pendingReply,
+      }))
+
+      await loop.wakeUp(timed({ kind: 'attention_flush', messages: [makeGroupMessage('后台上下文')] }))
+
+      expect(markPendingReply).toHaveBeenCalledTimes(1)
+      expect(pendingReply).toBe(true)
+    })
+
     it('episode 运行中注入的新直接人类消息同步建立义务', async () => {
       const { adapter, queue } = makeAdapter()
       let pendingReply = false
