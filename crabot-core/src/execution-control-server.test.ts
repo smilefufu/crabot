@@ -6,6 +6,8 @@ import { ExecutionControlDispatch, type ExecutionControlOperations } from './exe
 import { ExecutionControlServer, type ExecutionControlLimits } from './execution-control-server.js'
 import { ExecutionControlWire } from './execution-control-wire.js'
 import { ExecutionControlError } from './execution-control-protocol.js'
+import { ExecutionDomainChannel } from './execution-domain-channel.js'
+import type { connectExecutionControl } from './execution-control-client.js'
 
 class TestSocket extends EventEmitter {
   readonly _handle={fd:100}
@@ -44,7 +46,7 @@ function fixture(overrides:Partial<ExecutionControlLimits>={}) {
   const server=new ExecutionControlServer(generation,authority,inspectPeer,new ExecutionControlDispatch(operations),{...limits,...overrides})
   servers.push(server)
   const socket=()=>{const socket=new TestSocket();server.accept(socket.socket());return socket}
-  return {server,socket,native,inspectPeer,operations,managed}
+  return {server,socket,native,inspectPeer,operations,managed,owner:actor.owner}
 }
 const settle=async()=>{for(let n=0;n<20;n++)await Promise.resolve()}
 
@@ -151,5 +153,62 @@ describe('execution control sessions',()=>{
     const f=fixture({requestsPerUidSecond:1}),socket=f.socket()
     socket.request(base);await settle();socket.request({...base,id:2});await settle()
     expect(socket.replies()[1].error.code).toBe('CAPACITY_WAIT');expect(f.operations.status).toHaveBeenCalledTimes(1)
+  })
+
+  it('fits the layered MCP handshake and request in the existing Root rate budget',async()=>{
+    vi.useFakeTimers({toFake:['setTimeout','clearTimeout','setInterval','clearInterval','Date','performance']})
+    const f=fixture({inFlightPerUid:4,inFlightPerConnection:3}),socket=f.socket(),readiness=f.socket()
+    vi.mocked(f.operations.status).mockResolvedValue({state:'ready',reason_codes:[]})
+    const output=Buffer.from('sandbox reply\n')
+    vi.mocked(f.operations.read).mockImplementation(async(_context,_record,offset)=>{
+      if(offset===0 && vi.mocked(f.operations.write).mock.calls.length>1) {
+        return {chunks:[{stream:'stdout',offset,data_base64:output.toString('base64')}],next_offset:output.length,eof:false,exit_code:null}
+      }
+      return {chunks:[],next_offset:offset,eof:false,exit_code:null}
+    })
+    let readinessId=0
+    const readinessTimer=setInterval(()=>readiness.request({...base,id:++readinessId}),200)
+    let id=0
+    const client:Awaited<ReturnType<typeof connectExecutionControl>>={
+      close:()=>{socket.destroy()},
+      call:async command=>{
+        const requestId=++id
+        socket.request({...base,...command,id:requestId})
+        await settle()
+        const reply=socket.replies().find(response=>response.id===requestId)
+        if(!reply)throw new Error('Missing Root reply for request '+requestId)
+        if(!reply.ok)throw new ExecutionControlError(reply.error.code)
+        return reply.result
+      },
+    }
+    const methods=['initialize','notifications/initialized','tools/list','tools/call']
+    const received:Buffer[]=[]
+    const exchange=async()=>{
+      await client.call({method:'get_status'})
+      const channel=await ExecutionDomainChannel.open(client,f.owner,{execution_id:'work',profile_id:'mcp',workspace_id:'default'},
+        {version:1,argv:['node','mcp.js'],cwd:'/workspace',env:{}},
+        {inputBytes:65536,outputBytes:65536,pollMs:100,openMs:45000,closeMs:45000,checks:8})
+      try {
+        await channel.assertCurrent() // Core publishes the prepared channel.
+        await channel.assertCurrent() // Agent claims it.
+        channel.stdout.on('data',bytes=>received.push(bytes));channel.stderr.resume()
+        for(const method of methods) {
+          await channel.assertCurrent() // SDK transport before a send.
+          await channel.assertCurrent() // Core broker before accepting input.
+          const bytes=Buffer.from(JSON.stringify({jsonrpc:'2.0',method})+'\n')
+          await new Promise<void>((resolve,reject)=>channel.stdin.write(bytes,error=>error?reject(error):resolve()))
+          await new Promise(resolve=>setTimeout(resolve,100))
+        }
+      } finally { await channel.close() }
+    }
+    const outcome=exchange().catch((error:unknown)=>error)
+    try { await vi.advanceTimersByTimeAsync(10000) }
+    finally { clearInterval(readinessTimer) }
+    expect(socket.replies().filter(reply=>!reply.ok)).toEqual([])
+    expect(readiness.replies().filter(reply=>!reply.ok)).toEqual([])
+    expect(await outcome).toBeUndefined()
+    expect(vi.mocked(f.operations.write).mock.calls.slice(1).map(([, ,bytes])=>JSON.parse(bytes.toString()).method)).toEqual(methods)
+    expect(Buffer.concat(received)).toEqual(output)
+    expect(f.operations.stop).toHaveBeenCalledTimes(1)
   })
 })

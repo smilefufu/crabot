@@ -28,6 +28,7 @@ export class ExecutionDomainChannel {
   private active = 0
   private checking = 0
   private verification = Promise.resolve()
+  private nextVerificationAt = 0
   private pumping = false
   private scheduled = false
   private outputTimer?: NodeJS.Timeout
@@ -152,7 +153,15 @@ export class ExecutionDomainChannel {
   }
 
   private async verifyCurrentDomain(): Promise<void> {
+    // A fresh proof uses two Root requests and may be followed by one write.
+    // Pace the entire group before checking so output and readiness share the budget.
     this.openForInput()
+    const delay = Math.ceil(this.nextVerificationAt - performance.now())
+    if (delay > 0) {
+      await wait(delay)
+      this.openForInput()
+    }
+    this.nextVerificationAt = performance.now() + 3 * this.limits.pollMs
     await this.ownerReady()
     this.openForInput()
     const domain = this.domainResult(await this.call({ method: 'get_domain', domain_id: this.domain!.domain_id }))

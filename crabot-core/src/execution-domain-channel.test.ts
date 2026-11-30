@@ -45,6 +45,7 @@ const write = (channel: ExecutionDomainChannel, bytes: Buffer) => new Promise<vo
 })
 const writes = (f: ReturnType<typeof fixture>) => f.call.mock.calls.map(([request]) => request).filter((r): r is Extract<Command, { method: 'write_input' }> => r.method === 'write_input')
 const count = (f: ReturnType<typeof fixture>, method: ExecutionControlRequest['method']) => f.call.mock.calls.filter(([r]) => r.method === method).length
+const fakeClock = () => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] })
 
 describe('Core owned-domain byte channel', () => {
   it('withdraws queued input without stopping the domain until a separate exact close', async () => {
@@ -55,7 +56,7 @@ describe('Core owned-domain byte channel', () => {
       return original(request)
     })
     const pending = write(channel, Buffer.from('old Agent input'));void pending.catch(() => {})
-    for (let n = 0; n < 10; n++) await Promise.resolve()
+    await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
     channel.revokeInput();finish()
     await expect(pending).rejects.toThrow()
     await expect(channel.assertCurrent()).rejects.toThrow()
@@ -250,6 +251,19 @@ describe('Core owned-domain byte channel', () => {
     expect(count(f, 'stop_domain')).toBe(1)
   })
 
+  it('does not dispatch a paced proof or input after closing', async () => {
+    fakeClock()
+    const f = fixture(), channel = await f.open()
+    const pending = expect(write(channel, Buffer.from('late input'))).rejects.toThrow('NOT_READY')
+    await vi.advanceTimersByTimeAsync(1)
+    await channel.close()
+    await vi.advanceTimersByTimeAsync(3 * limits.pollMs)
+    await pending
+    expect(count(f, 'get_status')).toBe(2)
+    expect(writes(f)).toHaveLength(1)
+    expect(count(f, 'stop_domain')).toBe(1)
+  })
+
   it('rejects a mismatched input acknowledgement without replay', async () => {
     const f = fixture(), channel = await f.open(), original = f.call.getMockImplementation()!
     f.call.mockImplementation(request => request.method === 'write_input' ? Promise.resolve({ accepted: true, input_sequence: 999 }) : original(request))
@@ -275,7 +289,7 @@ describe('Core owned-domain byte channel', () => {
   })
 
   it('backs off empty reads and wakes the same output cursor as soon as input is accepted', async () => {
-    vi.useFakeTimers()
+    fakeClock()
     const f = fixture(), channel = await f.open({ ...limits, pollMs: 100 })
     channel.stdout.read(0)
     await vi.advanceTimersByTimeAsync(3200)
@@ -303,8 +317,9 @@ describe('Core owned-domain byte channel', () => {
   })
 
   it('waits once on explicit output capacity refusal without retrying input or skipping bytes', async () => {
-    vi.useFakeTimers()
-    const f = fixture(), channel = await f.open({ ...limits, pollMs: 100 }), original = f.call.getMockImplementation()!
+    fakeClock()
+    const pollMs = 100
+    const f = fixture(), channel = await f.open({ ...limits, pollMs }), original = f.call.getMockImplementation()!
     let refusals = 0
     f.call.mockImplementation(async request => {
       if (request.method === 'read_output' && refusals++ === 0) throw new ExecutionControlError('CAPACITY_WAIT')
@@ -313,8 +328,10 @@ describe('Core owned-domain byte channel', () => {
     f.setOutput({ chunks: [{ offset: 0, stream: 'stdout', data_base64: 'eA==' }], next_offset: 1, eof: true, exit_code: 0 })
     channel.stdout.read(0)
     await vi.advanceTimersByTimeAsync(0)
-    await write(channel, Buffer.from('one input'))
-    await vi.advanceTimersByTimeAsync(999)
+    const sent = write(channel, Buffer.from('one input'))
+    await vi.advanceTimersByTimeAsync(3 * pollMs)
+    await sent
+    await vi.advanceTimersByTimeAsync(999 - 3 * pollMs)
     expect(count(f, 'read_output')).toBe(1)
     expect(channel.stdout.destroyed).toBe(false)
     await vi.advanceTimersByTimeAsync(1)
@@ -344,7 +361,7 @@ describe('Core owned-domain byte channel', () => {
   })
 
   it.each(['get_status', 'get_domain'] as const)('checks the original owner and domain again after %s is rate limited', async method => {
-    vi.useFakeTimers()
+    fakeClock()
     const f = fixture(), channel = await f.open(), original = f.call.getMockImplementation()!
     let refused = false
     f.call.mockClear()
@@ -356,7 +373,7 @@ describe('Core owned-domain byte channel', () => {
       return original(request)
     })
     const sent = write(channel, Buffer.from('one input')).catch(error => error.code)
-    await vi.advanceTimersByTimeAsync(999)
+    await vi.advanceTimersByTimeAsync(3 * limits.pollMs + 999)
     expect(refused).toBe(true)
     expect(writes(f)).toHaveLength(0)
     await vi.advanceTimersByTimeAsync(1)
@@ -368,12 +385,12 @@ describe('Core owned-domain byte channel', () => {
   })
 
   it('does not accept the pre-wait owner if it changes before a new proof', async () => {
-    vi.useFakeTimers()
+    fakeClock()
     const f = fixture(), channel = await f.open(), original = f.call.getMockImplementation()!
     f.call.mockImplementation(request => request.method === 'get_domain'
       ? Promise.reject(new ExecutionControlError('CAPACITY_WAIT')) : original(request))
     const sent = write(channel, Buffer.from('must remain unissued')).catch(error => error.code)
-    await vi.advanceTimersByTimeAsync(999)
+    await vi.advanceTimersByTimeAsync(3 * limits.pollMs + 999)
     f.setOwner({ ...owner, runtime_id: 'c'.repeat(64) })
     await vi.advanceTimersByTimeAsync(1)
     expect(await sent).toBe('STALE_INSTANCE')
@@ -381,7 +398,7 @@ describe('Core owned-domain byte channel', () => {
   })
 
   it('exposes a repeated proof refusal and does not retry a business write', async () => {
-    vi.useFakeTimers()
+    fakeClock()
     const f = fixture(), channel = await f.open(), original = f.call.getMockImplementation()!
     f.call.mockClear()
     f.call.mockImplementation(request => ['get_status', 'write_input'].includes(request.method)
