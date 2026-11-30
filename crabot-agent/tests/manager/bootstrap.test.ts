@@ -220,20 +220,26 @@ describe('manager bootstrap（P5 Task 1）', () => {
     permissions!.tool_access.shell = false
     const calls: LLMStreamParams[] = []
     const stack = buildManagerStack(makeDeps({ principalResolver: { ...makePrincipalResolver(), resolvePermissions: async () => structuredClone(permissions) },
-      managerAdapter: () => ({ updateConfig() {}, async *stream(params) { calls.push({ ...params, messages: structuredClone(params.messages) }); yield* chunksFromContent([], 'end_turn') } }),
+      managerAdapter: () => ({ updateConfig() {}, async *stream(params) {
+        calls.push({ ...params, messages: structuredClone(params.messages) })
+        // 人类消息先确认一次，清掉待回复义务，后续权限更新回合才能静默收口。
+        yield* chunksFromContent(calls.length === 1 ? [{ type: 'tool_use', id: 'ack', name: 'send_message', input: {
+          channel_id: 'wechat', session_id: 'sess-boot', content: '收到', post_send_action: 'none',
+        } }] : [], calls.length === 1 ? 'tool_use' : 'end_turn')
+      } }),
     }))
     await stack.principals.init()
     try {
       await stack.registry.routeHumanMessages('wechat', 'sess-boot', [makeChannelMessage('权限开放后继续原事项')], FRIEND_A)
       permissions!.tool_access.shell = true
       await stack.refreshPermissions(2)
-      await vi.waitFor(() => expect(calls).toHaveLength(2))
-      expect(JSON.stringify(calls[1].messages)).toContain('[宿主权限更新]')
+      await vi.waitFor(() => expect(calls).toHaveLength(3))
+      expect(JSON.stringify(calls[2].messages)).toContain('[宿主权限更新]')
       expect(stack.principals.get('wechat::sess-boot')?.principal.friend?.id).toBe(FRIEND_A.id)
       expect(stack.principals.get('wechat::sess-boot')?.permissions?.tool_access.shell).toBe(true)
       expect(await stack.ledger.listAllWorkers()).toEqual([])
       await stack.refreshPermissions(2)
-      expect(calls).toHaveLength(2)
+      expect(calls).toHaveLength(3)
     } finally { await stack.dispose() }
   })
 
@@ -563,25 +569,17 @@ describe('manager bootstrap（P5 Task 1）', () => {
         }
       }
       if (method === 'send_message') {
+        if (port === 19009) return { platform_message_id: 'pm-current', sent_at: '2026-09-05T00:00:00.000Z' }
         expect(port).toBe(19010)
         return { platform_message_id: 'pm-other', sent_at: '2026-09-05T00:00:00.000Z' }
       }
       throw new Error(`不应扫描或探测 ${method}`)
     })
-    let episode = 0
     const stack = buildManagerStack(makeDeps({
       managerAdapter: () => ({
         async *stream(params: LLMStreamParams) {
-          if (episode === 0 && !params.tools.some(tool => tool.name === 'list_sessions')) {
-            yield* chunksFromContent([{ type: 'tool_use', id: 'load-messaging', name: 'load_tool_family', input: { family: 'messaging' } }], 'tool_use')
-            return
-          }
-          episode += 1
-          if (episode === 1) {
-            const list = params.tools.find((tool) => tool.name === 'list_sessions')!
-            const result = await list.call({ channel_id: 'telegram' }, {} as never)
-            expect(result.isError).toBe(false)
-          } else if (episode === 2) {
+          const text = JSON.stringify(params.messages)
+          if (text.includes('再发送')) {
             const send = params.tools.find((tool) => tool.name === 'send_message')!
             const repaired = await send.repairInput!({
               session_id: 'other-session',
@@ -596,6 +594,19 @@ describe('manager bootstrap（P5 Task 1）', () => {
             })
             const result = await send.call(repaired, {} as never)
             expect(result.isError).toBe(false)
+            const ack = await send.call({ channel_id: 'wechat', session_id: 'sess-boot', content: '收到', post_send_action: 'none' }, {} as never)
+            expect(ack.isError).toBe(false)
+          } else if (text.includes('先列出会话')) {
+            if (!params.tools.some(tool => tool.name === 'list_sessions')) {
+              yield* chunksFromContent([{ type: 'tool_use', id: 'load-messaging', name: 'load_tool_family', input: { family: 'messaging' } }], 'tool_use')
+              return
+            }
+            const list = params.tools.find((tool) => tool.name === 'list_sessions')!
+            const result = await list.call({ channel_id: 'telegram' }, {} as never)
+            expect(result.isError).toBe(false)
+            const send = params.tools.find((tool) => tool.name === 'send_message')!
+            const ack = await send.call({ channel_id: 'wechat', session_id: 'sess-boot', content: '收到', post_send_action: 'none' }, {} as never)
+            expect(ack.isError).toBe(false)
           }
           yield* chunksFromContent([], 'end_turn', { inputTokens: 10, outputTokens: 5 })
         },
@@ -611,8 +622,10 @@ describe('manager bootstrap（P5 Task 1）', () => {
     await stack.registry.routeHumanMessages('wechat', 'sess-boot', [makeChannelMessage('先列出会话')])
     await stack.registry.routeHumanMessages('wechat', 'sess-boot', [makeChannelMessage('再发送')])
 
-    expect(episode).toBe(2)
-    expect(rpcCall.mock.calls.map((call) => call[1])).toEqual(['get_sessions', 'get_capabilities', 'send_message'])
+    expect(rpcCall.mock.calls.map((call) => call[1])).toEqual([
+      'get_sessions', 'get_capabilities', 'send_message',
+      'get_capabilities', 'send_message', 'get_capabilities', 'send_message',
+    ])
   })
 
   it('Session 归属索引按 Manager 隔离，不从其他 Manager 的观察补全', async () => {
@@ -1359,9 +1372,11 @@ describe('manager bootstrap（P5 Task 1）', () => {
     const imagePath = join(tmpRoot, 'hd.png')
     await fs.writeFile(imagePath, bytes)
     const messagingDeps = makeMessagingDeps()
-    messagingDeps.rpcClient = { call: vi.fn(async (_port, method) => method === 'get_capabilities'
-      ? { supports_image_fetch: true }
-      : { status: 'ready', image_quality: 'hd', file_path: imagePath, mime_type: 'image/png', size: bytes.length }) } as never
+    messagingDeps.rpcClient = { call: vi.fn(async (_port, method) => {
+      if (method === 'get_capabilities') return { supports_image_fetch: true }
+      if (method === 'send_message') return { platform_message_id: 'pm-ack', sent_at: new Date().toISOString() }
+      return { status: 'ready', image_quality: 'hd', file_path: imagePath, mime_type: 'image/png', size: bytes.length }
+    }) } as never
     const requests: LLMStreamParams[] = []
     const stack = buildManagerStack(makeDeps({
       messagingDeps, managerSupportsVision: () => true,
@@ -1371,7 +1386,10 @@ describe('manager bootstrap（P5 Task 1）', () => {
         yield* chunksFromContent(step === 1 ? [{ type: 'tool_use', id: 'load-image-tool', name: 'load_tool_family', input: { family: 'messaging' } }]
           : step === 2 ? [{ type: 'tool_use', id: 'read-hd', name: 'fetch_image', input: {
             channel_id: 'wechat', session_id: 'sess-boot', platform_message_id: 'picture',
-          } }] : [], step < 3 ? 'tool_use' : 'end_turn')
+          } }]
+            : step === 3 ? [{ type: 'tool_use', id: 'ack', name: 'send_message', input: {
+              channel_id: 'wechat', session_id: 'sess-boot', content: '收到', post_send_action: 'none',
+            } }] : [], step < 4 ? 'tool_use' : 'end_turn')
       }, updateConfig() {} }),
     }))
     await stack.principals.init()
@@ -1380,7 +1398,7 @@ describe('manager bootstrap（P5 Task 1）', () => {
       await stack.registry.routeHumanMessages('wechat', 'sess-boot', [{ ...message, content: {
         ...message.content, type: 'image', image_quality: 'thumbnail', media_url: 'https://cdn/thumb',
       } }], FRIEND_A)
-      expect(requests).toHaveLength(3)
+      expect(requests).toHaveLength(4)
       const result = requests[2].messages.flatMap(m => 'toolResults' in m ? m.toolResults : []).find(r => r.tool_use_id === 'read-hd')
       expect(result?.images).toHaveLength(1)
       expect(result!.images![0].media_type).toBe('image/png')
@@ -1637,6 +1655,11 @@ describe('manager bootstrap（P5 Task 1）', () => {
               operation: 'read',
               path: 'README.md',
             }, {} as never)).output)
+          }
+          const send = params.tools.find((tool) => tool.name === 'send_message')
+          if (send) {
+            const ack = await send.call({ channel_id: 'wechat', session_id: 'sess-boot', content: '收到', post_send_action: 'none' }, {} as never)
+            expect(ack.isError).toBe(false)
           }
           yield* chunksFromContent([], 'end_turn', { inputTokens: 10, outputTokens: 5 })
         },
