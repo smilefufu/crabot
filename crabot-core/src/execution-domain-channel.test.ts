@@ -302,6 +302,47 @@ describe('Core owned-domain byte channel', () => {
     expect(() => channel.stderr.setEncoding('utf8')).toThrow('INVALID_REQUEST')
   })
 
+  it('waits once on explicit output capacity refusal without retrying input or skipping bytes', async () => {
+    vi.useFakeTimers()
+    const f = fixture(), channel = await f.open({ ...limits, pollMs: 100 }), original = f.call.getMockImplementation()!
+    let refusals = 0
+    f.call.mockImplementation(async request => {
+      if (request.method === 'read_output' && refusals++ === 0) throw new ExecutionControlError('CAPACITY_WAIT')
+      return original(request)
+    })
+    f.setOutput({ chunks: [{ offset: 0, stream: 'stdout', data_base64: 'eA==' }], next_offset: 1, eof: true, exit_code: 0 })
+    channel.stdout.read(0)
+    await vi.advanceTimersByTimeAsync(0)
+    await write(channel, Buffer.from('one input'))
+    await vi.advanceTimersByTimeAsync(999)
+    expect(count(f, 'read_output')).toBe(1)
+    expect(channel.stdout.destroyed).toBe(false)
+    await vi.advanceTimersByTimeAsync(1)
+    const reads = f.call.mock.calls.map(([r]) => r).filter(r => r.method === 'read_output')
+    expect(reads.map(r => r.offset)).toEqual([0, 0])
+    expect(channel.stdout.read(1).toString()).toBe('x')
+    expect(writes(f)).toHaveLength(2)
+    expect(count(f, 'create_domain')).toBe(1)
+    expect(count(f, 'stop_domain')).toBe(0)
+  })
+
+  it('fails closed after a second explicit output rejection', async () => {
+    vi.useFakeTimers()
+    const f = fixture(), channel = await f.open({ ...limits, pollMs: 100 }), original = f.call.getMockImplementation()!
+    f.call.mockImplementation(async request => {
+      if (request.method === 'read_output') throw new ExecutionControlError('CAPACITY_WAIT')
+      return original(request)
+    })
+    channel.stdout.read(0)
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(count(f, 'read_output')).toBe(2)
+    expect(channel.stdout.destroyed).toBe(true)
+    expect(writes(f)).toHaveLength(1)
+    expect(count(f, 'stop_domain')).toBe(0)
+    await channel.close()
+    expect(count(f, 'stop_domain')).toBe(1)
+  })
+
   it('retains an observed exit code when a later output response reports it as unknown', async () => {
     const f = fixture(), channel = await f.open(), original = f.call.getMockImplementation()!
     f.call.mockImplementation(request => {

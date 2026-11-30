@@ -31,6 +31,7 @@ export class ExecutionDomainChannel {
   private scheduled = false
   private outputTimer?: NodeJS.Timeout
   private outputPollMs: number
+  private waitingForReadCapacity = false
   private ended = false
   private observedExit: number | null = null
   private openingUntil: number | null = null
@@ -167,7 +168,7 @@ export class ExecutionDomainChannel {
       if (!result || Object.keys(result).sort().join(',') !== 'accepted,input_sequence' || !('accepted' in result)
         || result.accepted !== true || result.input_sequence !== sequence) throw new ExecutionControlError('OUTCOME_UNKNOWN')
       this.outputPollMs = this.limits.pollMs
-      if (this.outputTimer) {
+      if (this.outputTimer && !this.waitingForReadCapacity) {
         this.clearOutputTimer()
         this.scheduleRead()
       }
@@ -187,8 +188,19 @@ export class ExecutionDomainChannel {
       while (this.phase === 'open' && !this.ended) {
         const maximum = Math.min(32768, this.limits.outputBytes - this.stdout.readableLength - this.stderr.readableLength)
         if (maximum <= 0) return
-        const result = await this.call({ method: 'read_output', domain_id: this.domain!.domain_id, offset: this.offset, max_bytes: maximum })
+        let result: ExecutionControlResult
+        try {
+          result = await this.call({ method: 'read_output', domain_id: this.domain!.domain_id, offset: this.offset, max_bytes: maximum })
+        } catch (error) {
+          if (!(error instanceof ExecutionControlError) || error.code !== 'CAPACITY_WAIT' || this.waitingForReadCapacity) throw error
+          if (this.phase !== 'open') return
+          // Wait through the Root rate window. The rejected read has not advanced our output cursor.
+          this.waitingForReadCapacity = true
+          this.deferOutput(maxIdlePollMs)
+          return
+        }
         if (this.phase !== 'open') return
+        this.waitingForReadCapacity = false
         const output = validateExecutionOutput(result, this.offset, maximum)
         this.offset = output.next_offset
         if (output.exit_code !== null) {
@@ -201,7 +213,7 @@ export class ExecutionDomainChannel {
         }
         if (output.eof) { this.ended = true; this.stdout.push(null); this.stderr.push(null); return }
         if (!output.chunks.length) {
-          this.outputTimer = setTimeout(() => { this.outputTimer = undefined; this.scheduleRead() }, this.outputPollMs)
+          this.deferOutput(this.outputPollMs)
           this.outputPollMs = Math.min(maxIdlePollMs, this.outputPollMs * 2)
           return
         }
@@ -209,6 +221,10 @@ export class ExecutionDomainChannel {
       }
     } catch (error) { this.fail(error) }
     finally { this.pumping = false }
+  }
+
+  private deferOutput(ms: number): void {
+    this.outputTimer = setTimeout(() => { this.outputTimer = undefined; this.scheduleRead() }, ms)
   }
 
   private clearOutputTimer(): void {
