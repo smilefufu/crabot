@@ -5,6 +5,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 import { ManagedMcpTransport } from '../src/agent/managed-mcp-transport.js'
+import { McpConnector } from '../src/agent/mcp-connector.js'
 
 function deferred<T = void>() {
   let resolve!: (value: T) => void
@@ -175,6 +176,32 @@ describe('managed MCP byte transport', () => {
     await expect(closing).rejects.toThrow('cleanup could not be confirmed')
     expect(transport.close()).toBe(closing)
     expect(close).toHaveBeenCalledTimes(1)
+  })
+
+  it('contains the SDK handshake cleanup rejection without claiming the original channel stopped', async () => {
+    let checks = 0
+    const { transport, close } = create({
+      assertCurrent: () => { if (++checks > 1) throw new Error('fixture initialize verification failed') },
+      close: async () => { throw new Error('fixture stop unconfirmed') },
+    })
+    const { transport: healthy, stdin: request, stdout: response } = create()
+    const server = new Server({ name: 'healthy-fixture', version: '1' }, { capabilities: { tools: {} } })
+    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [] }))
+    const connector = new McpConnector(async config => config.name === 'healthy' ? healthy : transport)
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      await server.connect(new StdioServerTransport(request as PassThrough, response))
+      await connector.connectAll([{ name: 'failed', command: 'fixture' }, { name: 'healthy', command: 'fixture' }])
+      expect(connector.getClient('failed')).toBeUndefined()
+      await expect(connector.getClient('healthy')?.listTools()).resolves.toEqual({ tools: [] })
+      await expect(transport.close()).rejects.toThrow('cleanup could not be confirmed')
+      expect(close).toHaveBeenCalledTimes(1)
+      expect(log.mock.calls.flat().join(' ')).not.toContain('fixture stop unconfirmed')
+    } finally {
+      await connector.disconnectAll()
+      await server.close()
+      log.mockRestore()
+    }
   })
 
   it.each([0, -1, Infinity, NaN, .5, Number.MAX_SAFE_INTEGER+1])('requires finite transport limits: %s', value => {

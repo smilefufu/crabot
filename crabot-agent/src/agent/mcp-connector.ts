@@ -274,8 +274,18 @@ export class McpConnector {
       owner.markServerStale(config.name)
     }
 
+    const stdio = (config.transport ?? (config.command ? 'stdio' : undefined)) === 'stdio'
+    const originalClose = client.close
     let closing: Promise<void> | undefined
-    const closeClient = () => closing ??= client.close()
+    const closeClient = () => {
+      if (!closing) {
+        closing = originalClose.call(client)
+        // The SDK detaches this promise when initialization fails. Explicit callers still see the rejection.
+        void closing.catch(() => {})
+      }
+      return closing
+    }
+    if (stdio) client.close = closeClient
     const cancel = () => { void closeClient().catch(() => {}) }
     signal.addEventListener('abort', cancel, { once: true })
     try {
@@ -287,9 +297,12 @@ export class McpConnector {
     } catch (error) {
       // Clean up on partial failure
       try { await closeClient() } catch { /* The trusted facility retains unknown cleanup. */ }
-      if ((config.transport ?? (config.command ? 'stdio' : undefined)) === 'stdio') throw stdioUnavailable()
+      if (stdio) throw stdioUnavailable()
       throw error
-    } finally { signal.removeEventListener('abort', cancel) }
+    } finally {
+      if (stdio) client.close = originalClose
+      signal.removeEventListener('abort', cancel)
+    }
   }
 
   private async resolveTransport(config: MCPServerConfig, signal: AbortSignal): Promise<Transport> {
