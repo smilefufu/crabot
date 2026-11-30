@@ -1,5 +1,13 @@
 # Crabot 项目进度
 
+### Manager 待回复义务补齐群聊直接交互与 silent end_turn（2026-11-30，main `0960d852`，未部署）
+
+- 现象：本机实例连续两个 episode 收到人类消息后只产出 reasoning 并 `end_turn`，没有任何外发；私聊和群聊 @ 均可能复现。
+- 根因：Manager 的待回复义务只识别 `human_messages`；P7 后群聊 @/引用全部走 `attention_flush`，不建义务。silent `end_turn` 又被 `suppressForcedSummary: () => true` 当作正常完成，文字交付复核只覆盖非空 assistant text。
+- 修复：按消息语义识别直接人类输入（`human_messages`；群聊 `attention_flush` 中 @ Manager 或引用/回复 Manager 消息）。本 episode 含直接输入且义务未清除时，恢复 Engine forced-summary 追问（最多 3 次）；语音会话和缺少 `send_message` 的工具面保持静默完成。纯后台补齐、Worker 事件、Schedule、自省仍可静默收口。
+- 验证：loop 158 项、registry 97 项（其中 2 项为 main 同机基线失败）、manager-integration/restart-resume/unified-agent 定向套件通过；Agent `tsc --noEmit` 通过。新增私聊 reasoning-only、群聊 @/引用、后台补齐、成功发送清除义务、语音/无工具边界测试。
+- 协议：protocol-agent-v3 3.23.1；2026-09-08 spec 增加 2026-11-30 修订（文档仓 `875774d`）。未构建/安装新桌面包。
+
 ### 非交互子进程静默执行（2026-11-29，main `fef756a6`，已部署 desktop.38-local）
 
 - 现象：本机实例运行期间黑窗口连续闪烁，影响正常使用。
