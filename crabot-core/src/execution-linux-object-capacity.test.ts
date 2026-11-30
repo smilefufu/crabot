@@ -85,6 +85,25 @@ describe('bounded Linux object capacity',()=>{
     await f.capacity.verify('helper');f.capacity.verifyInHelper('helper')
     await expect(f.capacity.verify('work',f.target)).rejects.toThrow('CAPACITY_WAIT')
   })
+  it.each(['helpers','platform'] as const)('checks the imminent helper in the existing %s object budget',async role=>{
+    const f=fixture(),scope=f.profile[role],reserve=role==='helpers'?2:31
+    f.stats(scope,0,scope.max_descendants-reserve-1)
+    await f.capacity.verify('helper')
+    expect(()=>f.capacity.verifyHelperLaunch([])).not.toThrow()
+    f.stats(scope,0,scope.max_descendants-reserve)
+    await f.capacity.verify('helper')
+    expect(()=>f.capacity.verifyHelperLaunch([])).toThrow('CAPACITY_WAIT')
+  })
+  it('reserves room for an issued helper until its cgroup is visible',async()=>{
+    const f=fixture(),scope=f.profile.helpers,unit='crabot-resource-'+'c'.repeat(32)+'.service'
+    const present=vi.spyOn(fs,'existsSync').mockReturnValue(false)
+    f.stats(scope,0,5)
+    await f.capacity.verify('helper')
+    expect(()=>f.capacity.verifyHelperLaunch([unit])).toThrow('CAPACITY_WAIT')
+    present.mockImplementation(file=>file==='/sys/fs/cgroup'+scope.cgroup_path+'/'+unit)
+    f.stats(scope,1,4)
+    expect(()=>f.capacity.verifyHelperLaunch([unit])).not.toThrow()
+  })
   it('bounds reserved catalog positions including pending provisioning and helper concurrency',()=>{
     const f=fixture();f.capacity.inventory(2,2,2)
     for(const row of [[3,2,2],[2,3,2],[2,2,3],[-1,0,0],[NaN,0,0]])expect(()=>f.capacity.inventory(...row as [number,number,number])).toThrow('CAPACITY_WAIT')

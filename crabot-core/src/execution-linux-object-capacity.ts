@@ -85,6 +85,21 @@ export class LinuxExecutionObjectCapacity {
     await this.observe(this.checks('provision').map(check=>({...check,reserve:0})))
   }
 
+  /** Observe the object about to be created while retaining the full in-helper reserve. */
+  verifyHelperLaunch(pending:ReadonlyArray<string>):void {
+    const p=this.profile()
+    if(pending.length>=p.max_helpers)full()
+    let additional=1
+    for(const unit of pending) {
+      if(!/^crabot-resource-[a-f0-9]{32}\.service$/.test(unit))invalid()
+      // A dispatched unit may still be queued in systemd and absent from cgroup.stat.
+      if(!fs.existsSync('/sys/fs/cgroup'+p.helpers.cgroup_path+'/'+unit))additional++
+    }
+    for(const check of this.checks('helper',undefined,p)) {
+      if(check.scope===p.platform||check.scope===p.helpers)this.kernel({...check,reserve:check.reserve+additional})
+    }
+  }
+
   private async observe(checks:Check[]):Promise<void> {
     const results=await Promise.allSettled(checks.map(({scope:s})=>new Promise<string>((resolve,reject)=>{
       execFile('/usr/bin/systemctl',argumentsFor(s),{env:environment,cwd:'/',timeout:5000,maxBuffer:8192,encoding:'utf8'},
@@ -118,8 +133,8 @@ export class LinuxExecutionObjectCapacity {
     this.original??=structuredClone(p)
     return p
   }
-  private checks(kind:Kind,target?:Target):Check[] {
-    const p=this.profile(),checks:Check[]=[
+  private checks(kind:Kind,target?:Target,p=this.profile()):Check[] {
+    const checks:Check[]=[
       {scope:p.platform,reserve:8*p.max_work_slots+4*p.max_control_slots+p.max_helpers+5},
       {scope:p.infrastructure,reserve:p.max_work_slots+3},
       {scope:p.helpers,reserve:p.max_helpers},

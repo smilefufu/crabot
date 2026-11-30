@@ -210,8 +210,7 @@ export class LinuxExecutionResourceSupervisor {
       this.transport('slot-operation-' + slot.baseline_id + '.json', request)
       this.transport('slot-result-' + slot.baseline_id + '.json', { version: 1, operation_id, baseline_id: slot.baseline_id,
         lease_id: slot.lease.lease_id, helper_invocation_id: null, state: 'pending', memory_current_bytes: null, resource_floor: null })
-      this.save(dispatch, { ...value, phase: 'dispatching' })
-      await this.launch(request,record)
+      await this.launch(dispatch,record)
       const deadline = performance.now() + request.helper.timeout_ms + 7000
       for (;;) {
         this.current(record, request)
@@ -268,7 +267,9 @@ export class LinuxExecutionResourceSupervisor {
     const slot = this.slots.lookup(record), dispatch = slot && this.workDispatch(this.dispatches.get(slot.baseline_id))
     if (!slot?.lease || !['assigned', 'reclaiming'].includes(slot.lease.state) || slot.lease.resource_floor
       || this.busy.has(slot.baseline_id) || dispatch && (dispatch.value.phase !== 'retired'
-        || dispatch.value.request.slot.lease!.lease_id === slot.lease.lease_id || !this.collected(dispatch.value.request))) return unknown()
+        || dispatch.value.request.slot.lease!.lease_id === slot.lease.lease_id
+          && (dispatch.value.request.kind !== 'activate' || dispatch.value.observed_result !== null)
+        || !this.collected(dispatch.value.request))) return unknown()
     const memory = await this.target({ slot, operation_id: '' }, slot.parent.memory_bytes, slot.parent.pids, false)
     if (memory > slot.parent.memory_bytes) return unknown()
   }
@@ -330,8 +331,7 @@ export class LinuxExecutionResourceSupervisor {
       const dispatch = this.saveInitial(baseline_id, value)
       this.transport('core-operation-' + baseline_id + '.json', request)
       this.transport('core-result-' + baseline_id + '.json', { version: 1, operation_id, baseline_id, helper_invocation_id: null, state: 'pending', memory_current_bytes: null })
-      this.save(dispatch, { ...value, phase: 'dispatching' })
-      await this.launch(request)
+      await this.launch(dispatch)
       const deadline = performance.now() + request.helper.timeout_ms + 7000
       for (;;) {
         this.controlCurrent(slot)
@@ -429,13 +429,21 @@ export class LinuxExecutionResourceSupervisor {
     return {memory:after.memory,ready:after.memory<=budget}
   }
 
-  private async launch(request: HelperRequest,record?:ExecutionDomainRecord): Promise<void> {
+  private async launch<T extends HelperRecord>(dispatch: Dispatch<T>,record?:ExecutionDomainRecord): Promise<void> {
+    const { request } = dispatch.value
     const { helper, slot } = request
-    if (!this.collected(request)) return unknown()
+    if (dispatch.value.phase !== 'prepared' || !this.collected(request)) return unknown()
     this.objects?.inventory(this.slots.snapshot().slots.length,this.controls.size,this.policy.max_in_flight)
     await this.objects?.verify('helper')
     if(request.kind==='reclaim_control')this.controlCurrent(request.slot)
     else {if(!record)return unknown();this.current(record,request)}
+    if(this.objects) {
+      const pending=[...this.dispatches.values()].filter(item=>item.value.phase==='dispatching')
+        .map(item=>item.value.request.helper.unit)
+      this.objects.verifyHelperLaunch(pending)
+    }
+    // No await between the last census, durable dispatch stage, and the actual launch.
+    this.save(dispatch,{...dispatch.value,phase:'dispatching'})
     await command('/usr/bin/systemd-run', ['--quiet', '--no-block', '--unit=' + helper.unit, '--slice=' + this.policy.parent.parent,
       '--property=Type=oneshot', '--property=RemainAfterExit=yes', '--property=CollectMode=inactive', '--property=Restart=no',
       '--property=KillMode=control-group', '--property=SendSIGKILL=yes', '--property=NoNewPrivileges=yes', '--property=CapabilityBoundingSet=',

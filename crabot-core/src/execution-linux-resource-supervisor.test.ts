@@ -349,6 +349,35 @@ describe('shared bounded helper lifecycle for idle control parents', () => {
 })
 
 describe('durable bounded native resource supervisor', () => {
+  it('keeps a capacity denial before helper launch unissued and observes the original base limits',async()=>{
+    const f=fixture(),objects={inventory:vi.fn(),verify:vi.fn(async()=>{}),
+      verifyHelperLaunch:vi.fn(()=>{throw new ExecutionControlError('CAPACITY_WAIT')})}
+    const supervisor=f.open(undefined,objects as unknown as LinuxExecutionObjectCapacity)
+    await expect(supervisor.run(f.record,'activate')).rejects.toThrow('CAPACITY_WAIT')
+    expect(f.commands.some(call=>call.file==='/usr/bin/systemd-run')).toBe(false)
+    expect(f.json(f.dispatchFile).phase).toBe('prepared')
+    await expect(supervisor.reconcile(f.record)).resolves.toBeNull()
+    expect(f.json(f.dispatchFile)).toMatchObject({phase:'retired',helper_invocation_id:null,observed_result:null})
+    await expect(supervisor.verifyUnstarted(f.record)).resolves.toBeUndefined()
+    f.slot.lease!.state='unknown'
+    await expect(supervisor.verifyUnstarted(f.record)).rejects.toThrow('OUTCOME_UNKNOWN')
+  })
+  it('projects an earlier unconfirmed control helper before launching another work helper',async()=>{
+    const f=fixture(),c=f.control()
+    f.policy.max_in_flight=2
+    f.files.set(c.group+'/memory.current',String(c.slot.parent.memory_bytes+4096))
+    const objects={inventory:vi.fn(),verify:vi.fn(async()=>{}),verifyHelperLaunch:vi.fn()}
+    const supervisor=f.open(undefined,objects as unknown as LinuxExecutionObjectCapacity)
+    f.mode('lost-start')
+    await expect(supervisor.prepareControl(c.slot.baseline_id)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(objects.verifyHelperLaunch).toHaveBeenNthCalledWith(1,[])
+    const pending=f.json(c.dispatchFile).request.helper.unit
+    objects.verifyHelperLaunch.mockImplementation(()=>{throw new ExecutionControlError('CAPACITY_WAIT')})
+    await expect(supervisor.run(f.record,'activate')).rejects.toThrow('CAPACITY_WAIT')
+    expect(objects.verifyHelperLaunch).toHaveBeenNthCalledWith(2,[pending])
+    expect(f.json(c.dispatchFile).phase).toBe('dispatching')
+    expect(f.commands.filter(call=>call.file==='/usr/bin/systemd-run')).toHaveLength(1)
+  })
   it('can observe a locally unstarted assignment at B but never imports that knowledge into a restored unknown lease',async()=>{
     const f=fixture(),supervisor=f.open()
     await supervisor.verifyUnstarted(f.record)
@@ -376,7 +405,7 @@ describe('durable bounded native resource supervisor', () => {
   })
 
   it('allows an already sealed empty work position with dying objects only after fresh object capacity',async()=>{
-    const f=fixture('reclaim'),objects={inventory:vi.fn(),verify:vi.fn(async()=>{})}
+    const f=fixture('reclaim'),objects={inventory:vi.fn(),verify:vi.fn(async()=>{}),verifyHelperLaunch:vi.fn()}
     const supervisor=f.open(undefined,objects as unknown as LinuxExecutionObjectCapacity),result=await supervisor.run(f.record,'reclaim')
     f.slot.lease!.state='sealed';f.slot.lease!.resource_floor=result.resource_floor
     f.files.set(f.target+'/memory.current','16384');f.files.set(f.target+'/cgroup.stat','nr_descendants 0\nnr_dying_descendants 5')
@@ -387,7 +416,7 @@ describe('durable bounded native resource supervisor', () => {
   })
   it('does not oversubscribe helpers while the first original request awaits capacity observation',async()=>{
     const f=fixture(),other=f.another();let release!:()=>void
-    const objects={inventory:vi.fn(),verify:vi.fn(()=>new Promise<void>(resolve=>{release=resolve}))}
+    const objects={inventory:vi.fn(),verify:vi.fn(()=>new Promise<void>(resolve=>{release=resolve})),verifyHelperLaunch:vi.fn()}
     const supervisor=f.open(undefined,objects as unknown as LinuxExecutionObjectCapacity),first=supervisor.run(f.record,'activate')
     await expect(supervisor.run(other,'activate')).rejects.toThrow('CAPACITY_WAIT')
     objects.verify.mockImplementation(async()=>{});release();await first
