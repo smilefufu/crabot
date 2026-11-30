@@ -25,7 +25,13 @@ async function main():Promise<void> {
     return ExecutionPipe.open(endpoint,session,domain,budget,{frameBytes:65536,bufferBytes:262144,pendingBytes:131072,openMs:10000,writeMs:10000},()=>{})
   },{connections:4,inFlight:2,requestsPerSecond:128,frameBytes:65536,pendingBytes:131080,authMs:1000,requestMs:15000})
   const listener=createServer(socket=>bridge.accept(socket))
-  await new Promise<void>((resolve,reject)=>{listener.once('error',reject);listener.listen(socketPath,()=>{fs.chmodSync(socketPath,0o600);resolve()})})
+  await new Promise<void>((resolve,reject)=>{
+    listener.once('error',reject)
+    // Root can observe the Unix socket as soon as listen binds it.
+    const previousUmask=process.umask(0o177)
+    try{listener.listen(socketPath,resolve)}
+    finally{process.umask(previousUmask)}
+  })
   const stop=()=>{bridge.close();execd.close();listener.close()}
   listener.on('error',()=>{stop();process.exitCode=1})
   process.once('SIGTERM',stop);process.once('SIGINT',stop)
