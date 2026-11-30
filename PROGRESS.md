@@ -61,7 +61,7 @@
 - 补上既有设计漏接线：worker task 进入 `closed` 时调用 `removeTerminalShellsByTask`，清该 task 名下终态 shell；7d GC 仍作兜底。
 - 定向验证：`workerBecameClosed` + `cleanupTerminalBackgroundForTask` 相关测试通过。未部署到本机 release 实例（实例此前已手工压库恢复）。
 
-### Harness 安全执行与资源治理：已实测定位冷启动重复扫描，优先优化初始化（2026-11-29）
+### Harness 安全执行与资源治理：首次开通和重复核验已修，继续 ARM64 正式验证（2026-11-30）
 
 - 已确认[产品设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-24-harness-sandbox-product-design.md)：Linux OpenSandbox＋专用 engine/cgroup v2/私有管理网络，Mac 受管 Linux VM，Windows 原生资格未通过。system 强制保护，user 默认开且本人可明确关闭；支持 root 批量启动。注册上限仍 99，200 仅调度模型。
 - 总账、公平准入、固定 work/control 位及有界 helper 已接；B 持续计账，C 仅在实际缩额/持久封存后归还，完整弹性/容量待验收。按用户决定暂缓持久磁盘配额和存储迁移；原路径/权限、CPU/内存/PIDs及 tmpfs 限额保持。
@@ -71,7 +71,12 @@
 - [实测§63–66](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)：实际ARM64完整Core构建、Root安装核验、原生锁/固定入口拒绝、首次准备未知显式重试不重放均有实机证据；专用engine已实际导入三份固定镜像，无业务容器。容量仍为待测候选，Agent/MCP未验收。
 - y正式包（源码bce829c5、inventory10d26054）经实际system安装、独立Root全量核验和普通首次准备，Root发布两条IPC；两个真实UID62005/62006均经正式CLI开通，形成6基线/4工作位/2控制位。安装对象计数修复已消除首次准入阻断。正式批量首次被授权函数同名变量TDZ拒绝，局部更名修复2项先红后绿、相关63项通过；真实UID＋读过offset的FD3＋实际协调unit对照原版报错、修后授权通过，原维护记录未改；修后正式包批量仍待重验。
 - 本人正式启动创建真实受限controller，0.75CPU候选冷初始化耗用126.148s CPU/约184s墙钟；整请求90s先返回未知，Core出生观察90s随后产生observe_core/DEADLINE_EXCEEDED。原controller退出64后，本人正式stop按原startup_id收口idle，六基线2281701376B/520PIDs保持，无业务重放。实际Core Main/Agent/MCP尚未启动。
-- 原5分钟启动预算草案暂缓，不作为当前待确认项。用户质疑后独立同限额剖析：controller核验1次23.907s，首次数据准备7次200.713s；8次全包扫描223.313s占冷路径224.621s的99.418%，累计哈希30.52GB。后续数据准备9ms但仍有31.396s的controller扫描。新凭据使Admin目录非空且无schema，触发v0→v1升级；先设计新建识别与受保护流程内的核验复用，再定超时，未改产品代码/校验规则。脱敏证据见[实测§75](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)。
+- 原5分钟启动预算草案暂缓。独立同限额剖析中，controller核验1次23.907s，首次数据准备7次200.713s；8次全量扫描耗223.313s，占224.621s的99.418%。新凭据使Admin目录非空且无schema，触发v0→v1升级。用户确认后，`9213e566`在已核空的首次开通点写当前Admin初始版本；Root仍全量核验每次受管启动，controller在同次原生身份与所选发行下复核元数据，真实旧数据保留维护围栏及范围备份。启动、完整性和恢复169项通过。超时和资源限额保持，参见[实测§75](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)。
+- 已合入 `origin/main` 的 `9ac4973f`（合并提交 `a04500b8`），Git无冲突，Core/Agent类型检查通过。Agent相关283项通过，3项Worker用例在合并前对照提交也失败，1项实际模型用例跳过。
+- 修复后ARM64候选 `39b8e70d` 用正式安装器安装并启动Root；新开通Admin已是v1、初始凭据保持，无旧数据迁移。正式冷启动22.113s到管理/必要模块就绪，controller准备约0.46s；实读1GiB/3CPU/256PIDs/swap0，与旧0.75CPU剖析不是等限额对照。原Core通过本人stop实际退出；Root停止时本人启动拒绝且未派发新Core。
+- `905bd72a` 修复实际Agent启动和配置刷新遗漏Core认证通道，定向93项通过。候选 `c2cbb8cb` 经正式安装及Root全量校验。从空实例冷启动22.054s，controller准备0.45s，v1、默认配置和凭据符合预期，迁移记录为空。
+- 真实Git MCP已在受限工作域完成一次握手，Admin对话进入Agent并加载6项Git工具。随后执行保护复验拒绝，Git调用未派发。第二个独立请求的Git目录已不可用。握手失败曾因SDK忽略关闭拒绝导致Agent退出。`8d97a627` 的局部修复定向51项通过，待在正式包重验。候选单连接只允许2路在途，协议要求容纳读、写、复验3路。两条100ms的空闲输出轮询也可用完每UID每秒20次预算。已用生产控制服务类定向复现CAPACITY_WAIT，实机拒绝归因仍待确认。
+- 本人正式stop已确认原沙盒、工作位和承诺额度收口。Root停用时拒绝新启动并提示诊断。恢复后正式启动21.951s，使用同一基础工作位且生成新运行代。Git重连仍失败，最终实例空闲，活动域和任务承诺均为0。真实MCP工具结果待验收，PR未创建。
 - 局部授权修复已进入z完整包（32578项/约3.815GB、inventory4c4c941f、源码bd4c62d8），正式安装＋独立Root核验通过，z平台/业务未启动。原y程序已实际重建核验、engine完整归档比较后保留，原SQL/计账/注册/维护/key同inode封存，原实例数据和workspace源目录保持。
 - 用户已确认Scrapling新缓存沿本人原工作区`.crabot-mcp/scrapling`，旧缓存不迁移、不增加Root挂载；标准内置适配与自定义边界等48项通过。诊断/元数据29项、本地ARM64入口6项通过；完整正式链仍待验收，原失败和私有材料保留。
 - 同一4CPU/12GiB/40GiB VM用于验证，17:36重新启动继续验证，未扩容；资料曾一次采样约64.47GiB，已即时退休核验重复缓存并回到64GiB内；宿主30GiB停止线保持，后续把复制峰值计入预算。仅在完整清单、可还原备份和零引用证据齐全后回收重复副本；m/o/t已从保留d3377e92完整程序＋差异实际重建核验，原完整程序归档保留。旧失败、原SQL/记录及完整失败安装归档保留。继续修后新包、Root→Core→Agent→MCP及退出/复用/故障；全链通过前不提PR、不推产品、不部署/发包，不动业务Docker或真实数据。
