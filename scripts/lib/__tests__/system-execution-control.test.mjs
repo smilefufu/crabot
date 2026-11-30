@@ -149,6 +149,28 @@ test('business readiness does not replay or retry a failed root query and does n
   assert.equal(calls, 1);assert.equal(closed, 1)
 })
 
+test('bursts of fresh Core readiness checks leave a bounded number of spaced Root queries', async () => {
+  const original = { owner: { instance_id, runtime_id: 'd'.repeat(64) } }
+  const started = []
+  let closed = 0
+  const open = async () => ({
+    call: async frame => {
+      assert.deepEqual(frame, { method: 'get_status' })
+      started.push(performance.now())
+      return { owner: { ...original.owner }, state: 'ready', reason_codes: [] }
+    },
+    close: () => { closed++ },
+  })
+  const results = await Promise.allSettled(
+    Array.from({ length: 8 }, () => assertManagedSystemExecutionReady(process.cwd(), original, { entry, open })),
+  )
+  assert.equal(results.filter(result => result.status === 'fulfilled').length, 4)
+  for (const result of results.filter(result => result.status === 'rejected')) assert.equal(result.reason.reason_code, 'CAPACITY_WAIT')
+  assert.equal(closed, 4)
+  assert.equal(started.length, 4)
+  assert.ok(started.slice(1).every((time, index) => time - started[index] >= 180))
+})
+
 for (const [code, message] of [
   ['CAPACITY_WAIT', /可承诺额度不足/],
   ['NOT_READY', /必要保护尚未就绪/],

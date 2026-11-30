@@ -28,6 +28,27 @@ const unavailable = reason => {
   return Object.assign(systemError(repairMessages[code], 'CRABOT_EXECUTION_UNAVAILABLE'), { reason_code: code })
 }
 
+const readinessSpacingMs = 200
+const readinessQueueLimit = 4
+const readinessWaitMs = 1000
+let nextReadinessAt = 0
+let pendingReadiness = 0
+let readinessQueue = Promise.resolve()
+
+async function waitForReadinessSlot() {
+  if (pendingReadiness >= readinessQueueLimit) throw unavailable('CAPACITY_WAIT')
+  const deadline = performance.now() + readinessWaitMs
+  pendingReadiness++
+  const slot = readinessQueue.then(async () => {
+    const delay = Math.ceil(nextReadinessAt - performance.now())
+    if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay))
+    if (performance.now() >= deadline) throw unavailable('CAPACITY_WAIT')
+    nextReadinessAt = performance.now() + readinessSpacingMs
+  })
+  readinessQueue = slot.catch(() => {})
+  try { await slot } finally { pendingReadiness-- }
+}
+
 /** Called before MM creates any employee state. A configuration flag or an own PID file is not a birth proof. */
 export async function verifyManagedSystemCoreStartup(root, { required, entry, open, waitMs = 15000 } = {}) {
   const installation = cliLocation.assertSelectedCli(root)
@@ -56,6 +77,8 @@ export async function verifyManagedSystemCoreStartup(root, { required, entry, op
 
 /** Business readiness is fresh and bound to this exact Core run, independently of its birth proof. */
 export async function assertManagedSystemExecutionReady(root, original, { entry, open } = {}) {
+  // Reserve time before opening a socket so status bursts leave Root capacity for work I/O.
+  await waitForReadinessSlot()
   cliLocation.assertSelectedCli(root)
   const bound = entry ?? applySystemUserBinding(ownSystemEntry())
   let client
