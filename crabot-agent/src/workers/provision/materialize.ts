@@ -214,7 +214,7 @@ export async function assertWorkspaceFilesUntracked(
   const gitEnv = buildChildEnv({ LC_ALL: 'C' })
   let isGitWorkspace = false
   try {
-    const { stdout } = await execFileAsync('git', ['-C', workspaceRoot, 'rev-parse', '--is-inside-work-tree'], { env: gitEnv })
+    const { stdout } = await execFileAsync('git', ['-C', workspaceRoot, 'rev-parse', '--is-inside-work-tree'], { env: gitEnv, windowsHide: true })
     isGitWorkspace = stdout.trim() === 'true'
   } catch (err) {
     const gitError = err as NodeJS.ErrnoException & { stderr?: string }
@@ -226,7 +226,7 @@ export async function assertWorkspaceFilesUntracked(
 
   for (const relativePath of relativePaths) {
     try {
-      await execFileAsync('git', ['-C', workspaceRoot, 'ls-files', '--error-unmatch', '--', relativePath], { env: gitEnv })
+      await execFileAsync('git', ['-C', workspaceRoot, 'ls-files', '--error-unmatch', '--', relativePath], { env: gitEnv, windowsHide: true })
       throw new Error(
         `${caller}: refusing to overwrite tracked ${relativePath} with task-scoped credentials; ` +
         'untrack or relocate that file, then retry',

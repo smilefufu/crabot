@@ -43,7 +43,7 @@ if (!existsSync(relative('${relative}desktop-installation.json')) || !existsSync
   || existsSync(relative('./data/desktop-maintenance.json')) || !existsSync(command)) {
   throw Object.assign(new Error('Crabot takeover is pending. Open the desktop app to recover.'), { code: 'CRABOT_LEGACY_ENTRY_FENCE' })
 }
-const result = spawnSync(command, process.argv.slice(2), { stdio: 'inherit', env: process.env })
+const result = spawnSync(command, process.argv.slice(2), { stdio: 'inherit', env: process.env, windowsHide: true })
 if (result.error) throw result.error
 if (result.signal) process.kill(process.pid, result.signal)
 else process.exit(result.status ?? 1)

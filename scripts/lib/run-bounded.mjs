@@ -14,7 +14,7 @@ export function runBounded(command, args, { cwd, env = process.env, timeout = 20
     let forceTimer
     const killOwned = (force) => {
       if (!child.pid) return
-      if (process.platform === 'win32') spawn('taskkill', ['/pid', String(child.pid), '/t', ...(force ? ['/f'] : [])], { stdio: 'ignore' })
+      if (process.platform === 'win32') spawn('taskkill', ['/pid', String(child.pid), '/t', ...(force ? ['/f'] : [])], { stdio: 'ignore', windowsHide: true })
       else { try { process.kill(-child.pid, force ? 'SIGKILL' : 'SIGTERM') } catch {} }
     }
     function terminate(message, code) {

@@ -118,6 +118,7 @@ export class CodexAppServerClient {
       env: { ...buildScrubbedChildEnv(), ...opts.env },
       detached: true,
       stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
     })
     this.child.stdout.on('data', (chunk: Buffer) => this.consumeStdout(chunk.toString('utf8')))
     this.child.stderr.on('data', (chunk: Buffer) => {

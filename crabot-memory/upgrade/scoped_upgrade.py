@@ -31,7 +31,7 @@ def standalone(data_dir: Path, from_version: int, to_version: int) -> dict:
         "node", str(module.parent / "scripts/execute-scoped-migration.mjs"),
         f"--module={module}", f"--data={data_dir.resolve()}",
         f"--from=v{from_version}", f"--to=v{to_version}", f"--python={sys.executable}",
-    ], capture_output=True, text=True)
+    ], capture_output=True, text=True, creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0)
     if child.returncode:
         raise RuntimeError("Scoped Memory upgrade failed; recovery materials preserved")
     result = json.loads(child.stdout.strip().splitlines()[-1])

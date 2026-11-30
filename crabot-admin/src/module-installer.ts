@@ -163,6 +163,7 @@ export class ModuleInstaller {
       const child = spawn(command, args, {
         cwd,
         stdio: 'inherit',
+        windowsHide: true,
       })
 
       const timer = setTimeout(() => {

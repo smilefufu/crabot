@@ -243,6 +243,7 @@ async function startTmpPageServer(deps: TmpPageToolsDeps, serverScriptPath: stri
     try {
       child = spawn(process.execPath, [serverScriptPath], {
         detached: true,
+        windowsHide: true,
         stdio: ['ignore', logHandle.fd, logHandle.fd],
         env: buildChildEnv({
           DATA_DIR: deps.dataDir,

@@ -166,6 +166,7 @@ const runCommand: InstallCommandRunner = (file, args, options) => new Promise((r
     timeout: options.timeout,
     maxBuffer: options.maxBuffer,
     killSignal: 'SIGKILL',
+    windowsHide: true,
   }
   let abort = () => {}
   const child = execFile(file, [...args], execOptions, (error, stdout, stderr) => {

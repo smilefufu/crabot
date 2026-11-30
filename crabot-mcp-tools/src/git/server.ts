@@ -30,6 +30,7 @@ async function runGit(
       cwd,
       encoding: 'utf-8',
       maxBuffer: 10 * 1024 * 1024,
+      windowsHide: true,
     })
     return { stdout: result.stdout, stderr: result.stderr }
   } catch (err: unknown) {

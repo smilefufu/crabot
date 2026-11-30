@@ -1,5 +1,61 @@
 # Crabot 项目进度
 
+### Manager 待回复义务补齐群聊直接交互与 silent end_turn（2026-11-30，main `0960d852`，未部署）
+
+- 现象：本机实例连续两个 episode 收到人类消息后只产出 reasoning 并 `end_turn`，没有任何外发；私聊和群聊 @ 均可能复现。
+- 根因：Manager 的待回复义务只识别 `human_messages`；P7 后群聊 @/引用全部走 `attention_flush`，不建义务。silent `end_turn` 又被 `suppressForcedSummary: () => true` 当作正常完成，文字交付复核只覆盖非空 assistant text。
+- 修复：按消息语义识别直接人类输入（`human_messages`；群聊 `attention_flush` 中 @ Manager 或引用/回复 Manager 消息）。本 episode 含直接输入且义务未清除时，恢复 Engine forced-summary 追问（最多 3 次）；语音会话和缺少 `send_message` 的工具面保持静默完成。纯后台补齐、Worker 事件、Schedule、自省仍可静默收口。
+- 验证：loop 159 项、registry 97 项（其中 2 项为 main 同机基线失败）、bootstrap 55 项、manager-integration/restart-resume/unified-agent 定向套件通过；Agent `tsc --noEmit` 通过。新增私聊 reasoning-only、群聊 @/引用、后台补齐、运行中注入、成功发送清除义务、语音/无工具边界测试；bootstrap 生产装配用例补当前会话确认并同步请求计数。
+- 协议：protocol-agent-v3 3.23.1；2026-09-08 spec 增加 2026-11-30 修订（文档仓 `875774d`）。未构建/安装新桌面包。
+
+### 非交互子进程静默执行（2026-11-29，main `fef756a6`，已部署 desktop.38-local）
+
+- 现象：本机实例运行期间黑窗口连续闪烁，影响正常使用。
+- 根因：crabot 以 `CREATE_NO_WINDOW` 方式运行（桌面/模块链路均隐藏），其派生的控制台程序若未带 `windowsHide`，Windows 会为每个子进程新建可见控制台。缺失点包括 agent 的 workspace-git 检查、bg-shell 判活 `ps`、git MCP、LSP、命令 hooks、CLI 安装/校验，admin 的运行时管理/升级/模块安装/tmp-page，core 的启动 helper 与 agent-venv，memory 启动，以及 scripts 的网络探测/原生 ACL 检查/migration 等 33 处。
+- 修复：所有非交互 spawn/exec 统一补 `windowsHide: true`；GUI 启动、非 Windows 分支与测试 fixture 不动。实测 `windowsHide: true` + `stdio: 'inherit'` 仍输出到终端，CLI 安装/升级进度不受影响。
+- 验证：crabot-agent/admin/core/mcp-tools `tsc --noEmit` 通过；8 个 scripts 文件 `node --check`、`scoped_upgrade.py` `py_compile` 通过；定向测试失败项与 origin/main 同机基线一致（Windows 路径/环境噪声）。
+- 部署：按小改动流程直推 main（`fef756a6`）；从该提交构建 `0.1.0-desktop.38-local` 未签名单层候选（EXE 564,658,278 字节，SHA-256 `e085c884c313aff41328cb4d6586a1339d23026c60f9496f0e4c8e4e763f0312`，位于 `.desktop-build/manual-38/installer-dist/distribution/`）。`crabot stop` 后按精确 PID 结束残留 GUI，`/S` 静默安装成功；安装后 core-release 为 38、含 `windowsHide` 修复，四模块 running，agent health 351ms，新实例无 `promoted-exit` 失败、tmp 不增长。
+
+### BG Registry 读放大与死 shell 收口（2026-11-29，PR #269，已部署 desktop.37-local）
+
+- 现象：本机 desktop.36 实例卡死，运行记录页面请求 20s~117s 不返回、agent 约 1.5 核空转；当场 71 个 `running` shell 的 PID 全部已死、registry 4.15MB 无缓存、当日 281 次 `promoted-exit registry update failed` / 1678 次 rename EPERM。隔离复现 300/300：进程内读句柄未关时 Windows rename 覆盖必 EPERM。
+- 修复：registry 按文件版本缓存解析结果，读正文/解析与写文件统一走既有 mutex；原子写最终失败清理 tmp；退出结算与 register 带 30s 退避重试，register 失败不再让 `registeredPromise` 永挂；新增 300s `ShellLivenessSweep` 收口运行期死 shell；判活无法核实启动时间（Windows Cygwin ps / 无 procps）时按存活处理（review 修正）。Worker 台账 7.6MB 重解析维持 2026-09-26 spec 的既有边界，不在本次范围。
+- 验证：新增 16 项回归先红后绿；bg-entities + agent-handler + subagent/child 共 180 项中 7 项失败，与 origin/main 同机基线失败集合完全一致（Windows Git Bash inline 捕获/mkfifo、EBUSY 噪声）；Agent `tsc --noEmit` 通过。
+- 部署：从 main `29946741` 构建 `0.1.0-desktop.37-local` 未签名单层候选（EXE 564,658,099 字节，SHA-256 `0e61898e4bc592725f0317603abf482d756d0ec201bd84b3570f9ad712e042a3`，位于 `.desktop-build/manual-37/installer-dist/distribution/`）；`crabot stop` 后进程全部退出，`/S` 静默安装成功，安装后 core-release 为 37、source_dirty=false，四模块 running。启动索引 320s；新实例无 `promoted-exit` 失败、tmp 不增长；索引完成后实测 `list_managers_admin` 3.6s、`list_workers_admin` 5.4s。构建沿用 manual-36 的 ICO shim（`ELECTRON_BUILDER_ICONS_TOOLSET_DIR`），stage/package/installer 一次通过。
+
+### 内置反思权限主体修复（2026-11-28，PR #268）
+
+- 现象：部署实例自 2026-11-04 起每日反思的 Memory 调用与摘要投递均被 `CAPABILITY_UNKNOWN: 缺少可信主体授权` 拒绝；现有 3 条长期记忆全部在 trash。
+- 根因：#204 (`7ebf64ed`) 给 Manager memory/messaging 工具加了 `entryAuthorization`；#205 (`c5592354`) 的 `builtin_reflection` 只覆盖 memory 数据侧；builtin schedule 唤醒时 `onScheduleWake` 返回 null，工具面在 RPC 之前拒绝。协议 §4.4.4 要求 daily 直接使用 Memory catalog。
+- 修复：新增内置工作流最小主体——daily 开 `memory+messaging`，graph 仅开 `memory`；其余 tool_access/CLI/storage 全关；普通 Manager 与未知主体仍 fail-closed；worker 权限仍按 `narrowWorkerPermissions` 收窄。无协议变更。
+- 验证：新增 bootstrap 真实 stack 回归（daily `list_entries` + 摘要投递、graph `list_entries`），修复前失败、修复后通过；bootstrap 55 + tool-face 89 + daily-pagination 15 = 159 项通过，Agent `tsc --noEmit` 通过。
+- 本机已从 `36718ee2` 构建并静默安装 `0.1.0-desktop.36-local` 未签名单层候选（EXE 564,651,676 字节，SHA-256 `c78a09c148bd17e1b28d9a1f40c94dd80b3b656112142ce1017ff3a0566a4329`，位于 `.desktop-build/manual-36/installer-dist-4/distribution/`）；安装后 `core-release.json` 为 36、`crabot-agent/dist/manager/bootstrap.js` 含本次修复，实例启动后 admin/agent/memory/slack 四模块 running，1 分钟后 PID 未变。停实例时 `crabot stop` 只停了 core，4 个 `D:\Crabot\program\gui\Crabot.exe` 仍在；确认路径后按精确 PID 结束后静默安装成功。
+- 构建说明：最终 NSIS 的 electron-builder `icon-tool.js` 在本机再次因堆内存不足崩溃；沿用 manual-35 的本地 ICO shim（`.desktop-build/manual-36/icons-toolset`）完成打包，未改仓库或全局缓存。
+
+### Agent 启动历史 trace 索引阻塞健康检查（2026-11-27，已合并并部署本机 desktop.35）
+
+- 现象：本机 release 实例（desktop.33-local）crabot-agent 每 ~3 分钟被 MM 健康检查连续 3 次 5 秒超时杀掉重启，GUI 聊天/任务不可用；日志为 `history index built ... ms=138k~182k`。根因：v4 append-only 后 `foldHistoricalTraceLogs` 对整个 `traces-v4` 逐文件同步 `readFileSync`+fold、不让出事件循环；全量 2.4GB 历史数据下连续阻塞约 40 秒（抽样 167 文件/20.8MB=1.02s 外推）。
+- 修复：新增 `TraceLog.foldFileChunked`（按 50ms 预算分片让出事件循环），历史索引改用该入口并保留文件间让出；`foldFile` 与原调用方语义不变。新增“两次 fold 之间必须发生事件循环让出”回归测试与分片/同步结果等价测试。
+- 验证：trace-store / trace-log / append-outcome 70 项通过，Agent 类型检查通过；临时副本全量 2.4GB 数据离线构建 `maxGap=317ms`（修复前 5.6s），索引总耗时 114s 不变。
+- 本地现场：11:06 起进入重启循环；先用桌面停止路径停实例，将 2.4GB 历史 trace 暂存至 `data/agent/traces-hold-20261127/`（现场只留 11-27 当天），重启后索引 1.1s、agent 稳定。随后从 main `fb805080` 构建并静默安装 `0.1.0-desktop.35-local` 未签名单层候选（EXE 564,652,271 字节，SHA-256 `bd3b3e15c12c0f5f06efb1f0625d8317ba8221e66ac4371925b36112a7d23f3f`，位于 `.desktop-build/manual-35/installer/distribution/`）；确认安装后的 core 含 `foldFileChunked` 后将历史 trace 全部移回。全量 2.4GB 启动索引 `files=15 lines=7304 traces=1086 episodes=8577 ms=209994`，agent 全程 healthy、无重启，已超过旧循环的 3 分钟必杀周期。
+- 构建说明：源码为 main `fb805080`（含本修复 `b4fe8578` 与 #267）；stage-core 一次通过。`package-application` 的 electron-builder `icon-tool` 子进程在本机因提交内存紧张（系统 commit 仅余 ~9GB）两次失败，最终仅以进程级 `ELECTRON_BUILDER_ICONS_TOOLSET_DIR` 指向预生成合法 ICO 的包装工具完成构建，未改仓库或全局缓存；正式发版仍应让原 icon-tool 正常执行。
+- Follow-up：构造函数 `recoverTraceLog` 仍同步扫描全部 v4 文件（实测 8.4s，发生在注册前，不影响健康检查）；`mergeHistoricalIndex` 单次 606ms；MM 重启限流窗口与 ~3 分钟重启周期叠加导致无限循环，属重启策略问题另议。
+
+### inspect_project_docs 增加 summarize（2026-11-27，已合并 #267）
+
+- Manager 可按需读取项目规则入口：小于 4000 字符返回原文，达到阈值用 cost_effective 槽生成带原文行号引用的结构化摘要；摘要最多 2000 字符/80 行、quotes 最多 8，行号校验失败标 `uncertain`，模型不可用/超时/解析失败回退原文。内存 LRU 按 digest+focus 缓存。
+- 协议先行：protocol-agent-v3 3.23.0；spec `2026-11-27-inspect-project-docs-summarize-design.md`。
+- 验证：project-doc-tools 26 项（含 6 项 summarize）、project-doc-summarizer 3 项通过；Agent `tsc --noEmit` 通过。
+- 边界：只提供工具，未自动在项目任务前强制读文档；Manager onboarding、Worker `PROCESS_CONFLICT` 回执与部署门禁仍属另一条设计线。
+- 已合并 #267，自动 review 通过。非阻塞 follow-up：request-scoped 回合的摘要调用尚无 trace（observe 为 no-op）；max_tokens 等非 end_turn 失败的 span 不含 usage（usage 赋值在 stopReason 检查后）。均不影响本次行为。
+
+### builtin worker 降槽 cost_effective + 恢复 plan-and-execute 委派约束（2026-11-25，已合并 #266）
+
+- 24h 用量统计显示 powerful 槽承载 98.6% token（worker 执行量占 77%），v2 §11.8.2 委派约束在 2026-11-10 prompt 基线中丢失、code_planner→code_writer 链路零调用。按已确认 [spec](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-25-worker-cost-effective-slot-design.md) 实施：worker 四处解析点（初始化/配置热更/builtin 起化身/updateLlmClients）与 builtin 就绪判据改读 cost_effective，不做槽位间回退；digest 回退维持现状；委派硬约束只注入 builtin worker prompt（共享 WORKER_WORKFLOW_GUIDANCE 不动，CLI worker 零涉及）；不加强制门。
+- 协议先行：base-protocol §5.16 + protocol-agent-v3 §11（3.22.2）已推送文档仓。
+- 新增 worker-slot-resolution 5 项测试与 prompt 契约断言通过；回归对比组与 main 逐项一致。builtin-production-runtime 在 main 的 36 个既有失败系 #247 三项 required skill 与本文件 fixture 脱节，已随 `40f98b3f` 补齐 fixture（36→9~10，余下为本机 Windows/Git Bash 路径表示与 builtin adapter meta rename 偶发 EPERM，属环境问题）。
+- 部署状态：本机运行实例 core 为 `0.1.0-desktop.33-local`（源 `e220ee45`，本改动前一提交），尚未部署。生效后观察项：trace 中 worker 模型切到 cost_effective 槽、delegate_task 出现 planner→writer 串联、直改用户项目代码比例下降。
+
 ### bg-entities task 终态清理接线（2026-11-23）
 
 - 补上既有设计漏接线：worker task 进入 `closed` 时调用 `removeTerminalShellsByTask`，清该 task 名下终态 shell；7d GC 仍作兜底。

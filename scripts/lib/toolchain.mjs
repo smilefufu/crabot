@@ -21,7 +21,7 @@ export async function ensureCorepack(root, { source, logger = console } = {}) {
     if (error.code !== 'ENOENT' && !/Cannot find matching keyid/i.test(failure)) {
       if (!windows) throw error
       let missing = false
-      try { execFileSync('where.exe', ['corepack'], { stdio: 'ignore', timeout: 5000 }) }
+      try { execFileSync('where.exe', ['corepack'], { stdio: 'ignore', timeout: 5000, windowsHide: true }) }
       catch (discovery) { if (discovery.status !== 1) throw error; missing = true }
       if (!missing) throw error
     }

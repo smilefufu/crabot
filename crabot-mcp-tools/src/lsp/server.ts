@@ -212,7 +212,7 @@ function runTscDiagnostics(filePath: string, cwd: string): Promise<Diagnostic[]>
       tscArgs.push(filePath)
     }
 
-    execFile('npx', ['tsc', ...tscArgs], { cwd, timeout: 20_000 }, (err, stdout, stderr) => {
+    execFile('npx', ['tsc', ...tscArgs], { cwd, timeout: 20_000, windowsHide: true }, (err, stdout, stderr) => {
       const output = (stdout || '') + (stderr || '')
       if (err && !output) {
         reject(new Error(`tsc execution failed: ${err.message}`))

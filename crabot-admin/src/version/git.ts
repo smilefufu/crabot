@@ -18,5 +18,6 @@ export function defaultGitRunner(
     env,
     encoding: 'utf-8',
     stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
   }).trim()
 }

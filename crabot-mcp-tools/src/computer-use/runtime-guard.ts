@@ -3,7 +3,7 @@ import { promises as fs } from 'node:fs'
 import { join, dirname } from 'node:path'
 
 function commandLine(pid: number): Promise<string> {
-  return new Promise((done, fail) => execFile('ps', ['-p', String(pid), '-o', 'command='], { timeout: 2_000 }, (error, output) => {
+  return new Promise((done, fail) => execFile('ps', ['-p', String(pid), '-o', 'command='], { timeout: 2_000, windowsHide: true }, (error, output) => {
     if (error && error.code !== 1) fail(error); else done(output.trim())
   }))
 }

@@ -424,7 +424,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
     }
     let versionOutput: string
     try {
-      const { stdout } = await execFileAsync(resolveNativeShellPath(), ['-c', `${binary} --version`], { env: buildChildEnv() })
+      const { stdout } = await execFileAsync(resolveNativeShellPath(), ['-c', `${binary} --version`], { env: buildChildEnv(), windowsHide: true })
       versionOutput = stdout.trim()
     } catch (err) {
       return { installed: false, activated: false, global_detected: this.lastGlobalDetected, detail: `claude binary not found or failed to run: ${(err as Error).message}` }
@@ -1246,6 +1246,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
         ...execOpts,
         detached: true,
         stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
       })
       runtime.headlessChild = child
     } catch (error) {

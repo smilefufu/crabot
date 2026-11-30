@@ -37,7 +37,7 @@ export function ensureAgentVenv(dataDir: string, spawn: SpawnFn = spawnSync, pro
   if (!fs.existsSync(venvPython)) {
     const uv = resolveExecutable('uv')
     // --seed 必须带：uv venv 默认不装 pip，无 seed 时 venv 内没有 pip3。
-    const r = spawn(uv, ['venv', '--seed', venvDir], { encoding: 'utf-8' })
+    const r = spawn(uv, ['venv', '--seed', venvDir], { encoding: 'utf-8', windowsHide: true })
     if (r.error || r.status !== 0) {
       console.warn(
         `[ModuleManager] agent venv 创建失败，跳过 PATH 注入（agent 将使用系统 python）: ${

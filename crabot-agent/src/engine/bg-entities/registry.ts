@@ -16,7 +16,7 @@ import { ExecutionAdmissions } from '../../core/execution-admissions.js'
 import { getBgEntitiesRegistryPath } from '../../core/data-paths'
 import {
   exitcodeFileForLog,
-  readProcStartTime,
+  readProcStartTimeStrict,
   stdoutFileForLog,
   stderrFileForLog,
   stdoutFifoForLog,
@@ -89,6 +89,8 @@ export class BgEntityRegistry {
   private readonly mutex = new AsyncMutex()
   private readonly executionAdmissions = new ExecutionAdmissions()
   private readonly shellProcesses = new Map<string, ShellProcessBinding>()
+  /** 按文件版本校验的解析快照；读与写都经 mutex 串行，rename 时进程内不存在读句柄。 */
+  private cache?: { version: string; file: RegistryFile }
 
   constructor(private readonly registryPath: string = getBgEntitiesRegistryPath()) {}
 
@@ -135,7 +137,7 @@ export class BgEntityRegistry {
     try {
       await this.quiesceExecutionAdmissions()
       const read = async () => {
-        const file = await this.readFile()
+        const file = await this.readFileFromDisk()
         if (!file || !file.entities || typeof file.entities !== 'object' || Array.isArray(file.entities)) throw failure()
         const entries = Object.entries(file.entities), records = entries.map(([, record]) => record)
         if (entries.length > 32768 || entries.some(([id, record]) => !record || !id || record.entity_id !== id
@@ -177,11 +179,11 @@ export class BgEntityRegistry {
 
   async register(record: BgEntityRecord): Promise<void> {
     await this.mutex.run(async () => {
-      const file = await this.readFile()
+      const file = await this.readFileUnlocked()
       const updated: RegistryFile = {
         entities: {
           ...file.entities,
-          [record.entity_id]: record,
+          [record.entity_id]: structuredClone(record),
         },
       }
       await this.writeAtomic(updated)
@@ -190,12 +192,12 @@ export class BgEntityRegistry {
 
   async update(entity_id: string, patch: Partial<BgEntityRecord>): Promise<BgEntityRecord | null> {
     return this.mutex.run(async () => {
-      const file = await this.readFile()
+      const file = await this.readFileUnlocked()
       const existing = file.entities[entity_id]
       if (!existing) return null
 
       if (isWorkerOwnedBuiltinAgent(existing) && existing.status !== 'running' &&
-        (patch.status !== undefined || ('stop_requested_at' in patch))) return existing
+        (patch.status !== undefined || ('stop_requested_at' in patch))) return structuredClone(existing)
 
       // Do not allow downgrading from a terminal state that was set intentionally
       // (e.g. kill tool sets 'killed'; exit handler must not overwrite with 'failed').
@@ -205,7 +207,7 @@ export class BgEntityRegistry {
         patch.status !== undefined &&
         !TERMINAL_PRIORITY.includes(patch.status as BgEntityStatus)
       ) {
-        return existing
+        return structuredClone(existing)
       }
 
       const next = { ...existing, ...patch } as BgEntityRecord
@@ -232,7 +234,7 @@ export class BgEntityRegistry {
           [entity_id]: next,
         },
       })
-      return next
+      return structuredClone(next)
     })
   }
 
@@ -270,8 +272,11 @@ export class BgEntityRegistry {
   }
 
   async get(entity_id: string): Promise<BgEntityRecord | null> {
-    const file = await this.readFile()
-    return file.entities[entity_id] ?? null
+    return this.mutex.run(async () => {
+      const file = await this.readFileUnlocked()
+      const record = file.entities[entity_id]
+      return record ? structuredClone(record) : null
+    })
   }
 
   async list(filter?: {
@@ -280,30 +285,32 @@ export class BgEntityRegistry {
     type?: BgEntityType
     spawned_by_task_id?: string
   }): Promise<BgEntityRecord[]> {
-    const file = await this.readFile()
-    let records = Object.values(file.entities)
+    return this.mutex.run(async () => {
+      const file = await this.readFileUnlocked()
+      let records = Object.values(file.entities)
 
-    if (filter?.owner_friend_id !== undefined) {
-      const ownerId = filter.owner_friend_id
-      records = records.filter((r) => r.owner.friend_id === ownerId)
-    }
+      if (filter?.owner_friend_id !== undefined) {
+        const ownerId = filter.owner_friend_id
+        records = records.filter((r) => r.owner.friend_id === ownerId)
+      }
 
-    if (filter?.status !== undefined) {
-      const statuses = filter.status
-      records = records.filter((r) => statuses.includes(r.status))
-    }
+      if (filter?.status !== undefined) {
+        const statuses = filter.status
+        records = records.filter((r) => statuses.includes(r.status))
+      }
 
-    if (filter?.type !== undefined) {
-      const type = filter.type
-      records = records.filter((r) => r.type === type)
-    }
+      if (filter?.type !== undefined) {
+        const type = filter.type
+        records = records.filter((r) => r.type === type)
+      }
 
-    if (filter?.spawned_by_task_id !== undefined) {
-      const taskId = filter.spawned_by_task_id
-      records = records.filter((r) => r.spawned_by_task_id === taskId)
-    }
+      if (filter?.spawned_by_task_id !== undefined) {
+        const taskId = filter.spawned_by_task_id
+        records = records.filter((r) => r.spawned_by_task_id === taskId)
+      }
 
-    return records
+      return records.map((record) => structuredClone(record))
+    })
   }
 
   async recoverPersistent(): Promise<{
@@ -311,7 +318,7 @@ export class BgEntityRegistry {
     deadShells: BgShellRegistryRecord[]
     stalledAgents: BgAgentRegistryRecord[]
   }> {
-    const file = await this.readFile()
+    const file = await this.mutex.run(() => this.readFileUnlocked())
     const alive: BgEntityRecord[] = []
     const deadShells: BgShellRegistryRecord[] = []
     const stalledAgents: BgAgentRegistryRecord[] = []
@@ -366,7 +373,11 @@ export class BgEntityRegistry {
       }
     }
 
-    return { alive, deadShells, stalledAgents }
+    return {
+      alive: structuredClone(alive),
+      deadShells: structuredClone(deadShells),
+      stalledAgents: structuredClone(stalledAgents),
+    }
   }
 
   /**
@@ -379,11 +390,17 @@ export class BgEntityRegistry {
   async reapShellIfDead(
     rec: BgShellRegistryRecord,
   ): Promise<{ status: 'completed' | 'failed' | 'killed'; exit_code: number } | null> {
-    if (await this.isShellAlive(rec)) return null
-    const sentinelEc = await this.readSentinelExitCode(rec)
+    const binding = this.shellProcesses.get(rec.entity_id)
+    // 本进程仍持有未退出的 child：进程必存活，不参与判死。
+    if (binding && !binding.exited) return null
+    // 以当前记录为准：reaper / 巡检 / 退出处理可能持不同快照并发收口同一条记录。
+    const current = await this.get(rec.entity_id)
+    if (!current || current.type !== 'shell' || current.status !== 'running') return null
+    if (await this.isShellAlive(current)) return null
+    const sentinelEc = await this.readSentinelExitCode(current)
     const status: 'completed' | 'failed' = sentinelEc === 0 ? 'completed' : 'failed'
     const exit_code = sentinelEc ?? -1
-    const updated = await this.update(rec.entity_id, {
+    const updated = await this.update(current.entity_id, {
       status,
       exit_code,
       ended_at: new Date().toISOString(),
@@ -430,7 +447,7 @@ export class BgEntityRegistry {
   private async deleteEntriesWhere(predicate: (rec: BgEntityRecord) => boolean): Promise<string[]> {
     const removed: string[] = []
     await this.mutex.run(async () => {
-      const file = await this.readFile()
+      const file = await this.readFileUnlocked()
       const entries: Record<string, BgEntityRecord> = { ...file.entities }
       for (const [id, rec] of Object.entries(entries)) {
         if (!predicate(rec)) continue
@@ -488,7 +505,7 @@ export class BgEntityRegistry {
     ) => NonNullable<BgShellRegistryRecord['exit_notification']>,
   ): Promise<void> {
     await this.mutex.run(async () => {
-      const file = await this.readFile()
+      const file = await this.readFileUnlocked()
       const existing = file.entities[entityId]
       if (!existing || existing.exit_notification === undefined) return
       const next: BgEntityRecord = {
@@ -504,22 +521,57 @@ export class BgEntityRegistry {
     })
   }
 
-  private async readFile(): Promise<RegistryFile> {
+  private async registryFileVersion(): Promise<string | null> {
     try {
-      const raw = await fs.readFile(this.registryPath, 'utf8')
-      return JSON.parse(raw) as RegistryFile
+      const stat = await fs.stat(this.registryPath, { bigint: true })
+      return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { entities: {} }
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
       throw error
     }
+  }
+
+  /** Caller must hold `mutex`: cached parse is only published when the version is stable. */
+  private async readFileUnlocked(): Promise<RegistryFile> {
+    const version = await this.registryFileVersion()
+    if (version === null) {
+      this.cache = undefined
+      return { entities: {} }
+    }
+    if (this.cache?.version === version) return this.cache.file
+
+    const raw = await fs.readFile(this.registryPath, 'utf8')
+    const file = JSON.parse(raw) as RegistryFile
+    // 读取期间文件被替换则不发布缓存；本次仍按已读内容返回，与既有严格读取一致。
+    this.cache = (await this.registryFileVersion()) === version ? { version, file } : undefined
+    return file
+  }
+
+  /** 直读盘、不经缓存；用于需要捕获前后磁盘快照一致性的调用方。内部走同一把 mutex。 */
+  private async readFileFromDisk(): Promise<RegistryFile> {
+    return this.mutex.run(async () => {
+      try {
+        const raw = await fs.readFile(this.registryPath, 'utf8')
+        return JSON.parse(raw) as RegistryFile
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { entities: {} }
+        throw error
+      }
+    })
   }
 
   private async writeAtomic(file: RegistryFile): Promise<void> {
     await fs.mkdir(path.dirname(this.registryPath), { recursive: true })
 
     const tmp = `${this.registryPath}.tmp.${process.pid}.${Date.now()}`
-    await fs.writeFile(tmp, JSON.stringify(file, null, 2), 'utf8')
-    await renameWithRetry(tmp, this.registryPath)
+    try {
+      await fs.writeFile(tmp, JSON.stringify(file, null, 2), 'utf8')
+      await renameWithRetry(tmp, this.registryPath)
+    } catch (error) {
+      await fs.rm(tmp, { force: true }).catch(() => undefined)
+      throw error
+    }
+    this.cache = undefined
   }
 
   /**
@@ -544,9 +596,10 @@ export class BgEntityRegistry {
       return false
     }
 
-    // Step 2: anti-PID-reuse guard — compare recorded starttime vs current
-    const currentStart = await readProcStartTime(rec.pid).catch(() => null)
-    if (!currentStart) return false
+    // Step 2: anti-PID-reuse guard — compare recorded starttime vs current.
+    // 拿不到真实启动时间（Windows Cygwin ps / 无 procps）时不能当成已死：PID 仍存在即按存活处理。
+    const currentStart = await readProcStartTimeStrict(rec.pid)
+    if (currentStart === null) return true
 
     const recordedMs = new Date(rec.process_started_at).getTime()
     const currentMs = new Date(currentStart).getTime()

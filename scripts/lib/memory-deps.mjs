@@ -48,7 +48,7 @@ export async function prepareMemoryDependencies(directory, { dev = false, logger
       let request = process.env.UV_PYTHON
       if (!request) {
         try {
-          const { stdout } = await exec(uv, ['python', 'pin'], { cwd: directory, env, timeout: Math.max(1, Math.min(5000, deadline - Date.now())), maxBuffer: 65536 })
+          const { stdout } = await exec(uv, ['python', 'pin'], { cwd: directory, env, timeout: Math.max(1, Math.min(5000, deadline - Date.now())), maxBuffer: 65536, windowsHide: true })
           request = stdout.trim()
         } catch (error) { if (!/No Python version file found/.test(error.stderr ?? '')) throw error }
       }

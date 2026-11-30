@@ -5,6 +5,7 @@ import { tmpdir } from 'os'
 import { AgentHandler } from '../../src/agent/agent-handler.js'
 import { ConfigLoader } from '../../src/core/config-loader.js'
 import { BgEntityRegistry } from '../../src/engine/bg-entities/registry.js'
+import { readProcStartTime } from '../../src/engine/bg-entities/bg-shell.js'
 import { createSkillTool } from '../../src/engine/tools/skill-tool.js'
 import { resolveSceneAnchorLabel } from '../../src/mcp/crab-memory.js'
 import type { BgEntityRecord } from '../../src/engine/bg-entities/types.js'
@@ -638,9 +639,9 @@ describe('AgentHandler.cleanupTerminalBackgroundForTask', () => {
       last_activity_at: now,
       command: 'sleep 999',
       log_file: join(dataDir, 'run.log'),
-      pid: 2,
-      pgid: 2,
-      process_started_at: now,
+      pid: process.pid,
+      pgid: process.pid,
+      process_started_at: await readProcStartTime(process.pid),
     })
 
     const handler = makeHandler({ bgRegistry: registry })
