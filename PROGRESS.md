@@ -61,7 +61,7 @@
 - 补上既有设计漏接线：worker task 进入 `closed` 时调用 `removeTerminalShellsByTask`，清该 task 名下终态 shell；7d GC 仍作兜底。
 - 定向验证：`workerBecameClosed` + `cleanupTerminalBackgroundForTask` 相关测试通过。未部署到本机 release 实例（实例此前已手工压库恢复）。
 
-### Harness 安全执行与资源治理：首次开通和重复核验已修，继续 ARM64 正式验证（2026-11-30）
+### Harness 安全执行与资源治理：Linux ARM64 正式 Git MCP 链路通过（2026-11-30）
 
 - 已确认[产品设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-24-harness-sandbox-product-design.md)：Linux OpenSandbox＋专用 engine/cgroup v2/私有管理网络，Mac 受管 Linux VM，Windows 原生资格未通过。system 强制保护，user 默认开且本人可明确关闭；支持 root 批量启动。注册上限仍 99，200 仅调度模型。
 - 总账、公平准入、固定 work/control 位及有界 helper 已接；B 持续计账，C 仅在实际缩额/持久封存后归还，完整弹性/容量待验收。按用户决定暂缓持久磁盘配额和存储迁移；原路径/权限、CPU/内存/PIDs及 tmpfs 限额保持。
@@ -75,11 +75,11 @@
 - 已合入 `origin/main` 的 `9ac4973f`（合并提交 `a04500b8`），Git无冲突，Core/Agent类型检查通过。Agent相关283项通过，3项Worker用例在合并前对照提交也失败，1项实际模型用例跳过。
 - 修复后ARM64候选 `39b8e70d` 用正式安装器安装并启动Root；新开通Admin已是v1、初始凭据保持，无旧数据迁移。正式冷启动22.113s到管理/必要模块就绪，controller准备约0.46s；实读1GiB/3CPU/256PIDs/swap0，与旧0.75CPU剖析不是等限额对照。原Core通过本人stop实际退出；Root停止时本人启动拒绝且未派发新Core。
 - `905bd72a` 修复实际Agent启动和配置刷新遗漏Core认证通道，定向93项通过。候选 `c2cbb8cb` 经正式安装及Root全量校验。从空实例冷启动22.054s，controller准备0.45s，v1、默认配置和凭据符合预期，迁移记录为空。
-- 真实Git MCP已在受限工作域完成一次握手，Admin对话进入Agent并加载6项Git工具。随后执行保护复验拒绝，Git调用未派发。第二个独立请求的Git目录已不可用。握手失败曾因SDK忽略关闭拒绝导致Agent退出。`8d97a627` 的局部修复定向51项通过，待在正式包重验。候选单连接只允许2路在途，协议要求容纳读、写、复验3路。两条100ms的空闲输出轮询也可用完每UID每秒20次预算。已用生产控制服务类定向复现CAPACITY_WAIT，实机拒绝归因仍待确认。
-- 本人正式stop已确认原沙盒、工作位和承诺额度收口。Root停用时拒绝新启动并提示诊断。恢复后正式启动21.951s，使用同一基础工作位且生成新运行代。Git重连仍失败，最终实例空闲，活动域和任务承诺均为0。真实MCP工具结果待验收，PR未创建。
+- [实测§78](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md) 捕获真实 Root 的 `CAPACITY_WAIT`：单连接需要读、写、复验三路，旧空闲域约9.2次读取/s，另有约350ms内16次通用就绪检查争用原每UID 20/s预算。修复发行配置、空闲退避、只读复验的一次有界等待、通用检查节流和镜像 Git 入口。发行 Node 22 验证 Core 944、MM 22、Agent MCP 47、脚本21项通过。
+- 正式 ARM64 候选 `4916ae2f`（源码 `f32c5000`）经 ext4 正式安装、独立核验、Root 准备，冷启动22.207s。两次真实 `git_status` 均读出本人工作区独立标记并完成投递。稳定空闲输出读取约1/s，cgroup v2 实读 Core、工作和出口限额与预期一致。Root 服务停用时启动拒绝并提示诊断，同一 boot 恢复后以新运行代在24.560s启动，第二次 Git 调用通过。两轮正常停止均回收原进程树和 cgroup，最终活动容器、工作租约和承诺清零，原基础预算保持。
 - 局部授权修复已进入z完整包（32578项/约3.815GB、inventory4c4c941f、源码bd4c62d8），正式安装＋独立Root核验通过，z平台/业务未启动。原y程序已实际重建核验、engine完整归档比较后保留，原SQL/计账/注册/维护/key同inode封存，原实例数据和workspace源目录保持。
-- 用户已确认Scrapling新缓存沿本人原工作区`.crabot-mcp/scrapling`，旧缓存不迁移、不增加Root挂载；标准内置适配与自定义边界等48项通过。诊断/元数据29项、本地ARM64入口6项通过；完整正式链仍待验收，原失败和私有材料保留。
-- 同一4CPU/12GiB/40GiB VM用于验证，17:36重新启动继续验证，未扩容；资料曾一次采样约64.47GiB，已即时退休核验重复缓存并回到64GiB内；宿主30GiB停止线保持，后续把复制峰值计入预算。仅在完整清单、可还原备份和零引用证据齐全后回收重复副本；m/o/t已从保留d3377e92完整程序＋差异实际重建核验，原完整程序归档保留。旧失败、原SQL/记录及完整失败安装归档保留。继续修后新包、Root→Core→Agent→MCP及退出/复用/故障；全链通过前不提PR、不推产品、不部署/发包，不动业务Docker或真实数据。
+- 用户已确认 Scrapling 新缓存沿本人原工作区 `.crabot-mcp/scrapling`，旧缓存不迁移、不增加 Root 挂载。标准内置适配与自定义边界等48项、诊断及元数据29项、本地 ARM64 入口6项通过。Scrapling 浏览器、批量启动复验、管理后台和跨平台仍待各自验收。
+- 沿用4CPU/12GiB/40GiB隔离 VM，第四版运行中测试资料预算实测63.58GiB，宿主30GiB停止线保持。旧失败原记录与数据保留，完整清单、可还原备份和零引用证据齐全后回收冗余副本。产品提交仍在本地，PR 未提交。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）
 
