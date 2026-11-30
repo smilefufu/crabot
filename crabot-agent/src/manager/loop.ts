@@ -416,6 +416,8 @@ export class ManagerLoop {
   */
   private currentWakeEvent: TimedWakeEnvelope | null = null
   private currentToolProfile: ManagerToolProfile | undefined
+  /** 本 episode 是否包含新的直接人类输入；决定 silent end_turn 是否受待回复义务约束。 */
+  private episodeHasDirectHumanInput = false
   /** 工具渐进加载状态只属于当前 episode，绝不跨 episode 或重启继承。 */
   private currentToolFaceState: ManagerToolFaceState | undefined
   private readonly deferredSettleHooks = new Map<TimedWakeEnvelope, (result: EpisodeResult) => void>()
@@ -865,7 +867,10 @@ export class ManagerLoop {
       if (!this.adminChatClaims.has(id)) this.adminChatClaims.set(id, 'unclaimed')
     }
     if (newEntries.length === 0) return
-    if (envelope.wake.kind === 'human_messages') this.deps.markPendingReply()
+    if (this.hasDirectHumanInput(envelope.wake, newEntries.map(({ message }) => message))) {
+      this.episodeHasDirectHumanInput = true
+      this.deps.markPendingReply()
+    }
     for (const { message } of newEntries) this.knownCommittedHumanIds.add(message.platform_message_id)
     const projected = isHumanWake(envelope.wake)
       ? projectHumanEnvelope(envelope, newEntries)
@@ -897,6 +902,25 @@ export class ManagerLoop {
       // A malformed Channel response must not prevent admission of the human message.
     }
     for (const message of messages) this.quotedByMessage.set(message, quoted)
+  }
+
+  /**
+   * 直接人类输入：私聊/Admin/语音的 `human_messages`，或群聊 `attention_flush` 中
+   * 明确 @ Manager 或引用 Manager 消息的批次。纯后台补齐不创建待回复义务。
+   *
+   * 群聊所有消息都经 `routeAttentionFlush` 以 `attention_flush` 投递，wire kind 不能
+   * 区分“直呼”和“后台补齐”；这里按消息语义判定。引用判定依赖 `prepareHumanWake`
+   * 预拉并缓存的 quoted identity（registry 在唤醒和 episode 中途注入前都会先 prepare）。
+   */
+  private hasDirectHumanInput(wake: WakeEvent, messages: ReadonlyArray<ChannelMessage>): boolean {
+    if (wake.kind === 'human_messages') return messages.length > 0
+    if (wake.kind !== 'attention_flush') return false
+    return messages.some((message) => {
+      if (message.features.is_mention_crab) return true
+      const quotedId = message.features.quote_message_id ?? message.features.reply_to_message_id
+      if (quotedId === undefined) return false
+      return this.quotedByMessage.get(message)?.get(quotedId)?.identity === 'assistant'
+    })
   }
 
   /** Frozen quote projection and ingress time keep mailbox/retry rendering deterministic. */
@@ -972,6 +996,7 @@ export class ManagerLoop {
     this.currentEpisodeEnvelopes = episodeEnvelopes
     this.inspectedVoiceWorker = undefined
     this.currentToolProfile = toolProfile
+    this.episodeHasDirectHumanInput = false
     this.mailbox.setActiveProfile(toolProfile)
     this.currentToolFaceState = createManagerToolFaceState()
     this.needsSpawnRecheck = false
@@ -1101,6 +1126,10 @@ export class ManagerLoop {
           'content' in message && message.content === pending.text,
         )) this.pendingHumanResponses.delete(id)
       }
+      this.episodeHasDirectHumanInput = recovery
+        ? [...recovery.envelopes, ...recovery.pending].some(item =>
+            this.hasDirectHumanInput(item.wake, isHumanWake(item.wake) ? item.wake.messages : []))
+        : committed.hasNewDirectHumanMessages
 
       const restoredMessages = recovery?.hasEngineMessages === true
       const carriedTexts = carriedEnvelopes
@@ -1659,7 +1688,7 @@ export class ManagerLoop {
       if (newEntries.length === 0) continue
 
       await this.prepareHumanWake(envelope)
-      if (envelope.wake.kind === 'human_messages') hasNewDirectHumanMessages = true
+      if (this.hasDirectHumanInput(envelope.wake, newEntries.map(({ message }) => message))) hasNewDirectHumanMessages = true
       for (const { message } of newEntries) committedIds.add(message.platform_message_id)
       const projected = projectHumanEnvelope(envelope, newEntries)
       if (projected.voice_reply_context) this.currentVoiceReplyContext = projected.voice_reply_context
@@ -2578,14 +2607,17 @@ export class ManagerLoop {
         }
       },
       // engine 的 forced_summary 兜底(silent end_turn → 注入"你还没向人类发过内容"追问,
-      // 最多 3 次)是 v2 worker loop 的机制:那条路径下 caller 用一整套 outbound buffer
-      // 跟踪"这轮有没有发过",engine 只是照着它的判定兜底。manager 没有那套跟踪,不传等于
-      // 恒等于"没发过"——现网实证:manager 明明已经 send_message 回过话了,收尾时仍被连追
-      // 三次,逼出三条重复发言。
-      // 更根本的是语义:manager 本来就是"跟人类说话的那位",这一轮该不该说话由它自己判断
-      // (纪律写在 manager system prompt 的收尾责任段里),不需要 engine 在运行时替它决定。
-      // 静默 end_turn 对 manager 是完全正常的完成态(比如这次唤醒只是派活或只读检查)。
-      suppressForcedSummary: () => true,
+      // 最多 3 次)原本是 v2 worker loop 的机制:那条路径用 outbound buffer 跟踪"这轮
+      // 有没有发过",engine 照着它的判定兜底。manager 没有那套 buffer,早期不传等于恒等于
+      // "没发过"——现网实证 manager 已经 send_message 回过话仍被连追三次,逼出重复发言
+      // (PR #62 因此关闭)。
+      // 2026-09-08 的待回复义务补上了等价的会话级跟踪:只有成功 send_message 才清义务。
+      // 所以现在按"本 episode 含直接人类输入 + 义务未清除"恢复 silent end_turn 追问:
+      // 人类消息不能静默收口;纯 worker 事件/自省/scheduled 仍是正常完成态,PR #62 的
+      // 重复回复也不会回来(成功发送已清义务)。当前工具面没有 send_message 时追问无法
+      // 执行;语音会话的回复出口是 <voice_reply>,也不该被要求调用 send_message。
+      suppressForcedSummary: () => !(this.episodeHasDirectHumanInput && this.deps.hasPendingReply()
+        && !this.isVoiceConversation && tools().some((tool) => tool.name === 'send_message')),
       unavailableToolResult: (name) => {
         const output = this.currentToolFaceState?.catalog?.missingToolOutput(name) ?? 'TOOL_UNAVAILABLE'
         return { output, isError: true, traceMetadata: { tool_error_code: output.split(':')[0] } }

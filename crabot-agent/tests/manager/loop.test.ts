@@ -161,6 +161,14 @@ function makeChannelMessage(text: string): ChannelMessage {
   }
 }
 
+function makeGroupMessage(text: string, features: Partial<ChannelMessage['features']> = {}): ChannelMessage {
+  return {
+    ...makeChannelMessage(text),
+    session: { session_id: 'sess-loop', channel_id: 'wechat', type: 'group' },
+    features: { is_mention_crab: false, ...features },
+  }
+}
+
 function compressibleHistoryMessage(label: string, chars = 800): EngineMessage {
   return createUserMessage(`${label}:${'x'.repeat(chars)}`)
 }
@@ -188,7 +196,7 @@ function baseDeps(
     harness: FAKE_HARNESS,
     now: () => new Date(nowMs),
     markPendingReply: () => {},
-    hasPendingReply: () => true,
+    hasPendingReply: () => false,
     adapter: typeof adapter === 'function' ? adapter : () => adapter,
     model: typeof model === 'function' ? model : () => model ?? 'test-model',
     ...rest,
@@ -710,11 +718,11 @@ describe('ManagerLoop', () => {
 
     expect(result.outcome).toBe('completed')
     expect(result.consumedEvents).toBe(true)
-    expect(result.turns).toBe(2) // 直接文字 end_turn 后会有一次 send_message 纠偏提醒
+    expect(result.turns).toBe(1)
     expect(typeof result.episodeId).toBe('string')
 
     const state = await store.load(KEY)
-    expect(state.recent.length).toBe(4) // 事件 + 直接文字 + 纠偏提醒 + 纠偏后的静默收口
+    expect(state.recent.length).toBe(2) // 事件 + 直接文字
     expect(JSON.stringify(state.recent)).toContain('你好')
     expect(state.lastActiveAt).toBeTruthy()
   })
@@ -842,7 +850,7 @@ describe('ManagerLoop', () => {
 
     await loop.wakeUp(timed({ kind: 'human_messages', messages: [makeChannelMessage('start')] }))
 
-    expect(calls).toHaveLength(3)
+    expect(calls).toHaveLength(2)
     for (const call of calls) {
       expect(call.systemPrompt).toBe(calls[0].systemPrompt)
       expect(call.systemPrompt).toContain(guidanceCatalog('manager'))
@@ -1478,10 +1486,10 @@ describe('ManagerLoop', () => {
     const result = await loop.wakeUp(timed({ kind: 'human_messages', messages: [makeChannelMessage('开始任务')] }))
 
     expect(result.outcome).toBe('completed')
-    expect(result.turns).toBe(3)
+    expect(result.turns).toBe(2)
 
     const nonFoldCalls = calls.filter((c) => !c.systemPrompt.includes(FOLD_SYSTEM_PROMPT_MARKER))
-    expect(nonFoldCalls.length).toBe(3)
+    expect(nonFoldCalls.length).toBe(2)
     const turn2Messages = JSON.stringify(nonFoldCalls[1].messages)
     expect(turn2Messages).toContain('sched-1')
     expect(turn2Messages).toContain('期间到达的新事件')
@@ -2602,12 +2610,12 @@ describe('ManagerLoop', () => {
     expect(foldCalls.length).toBe(1) // 强制折叠恰好发生一次
     expect(JSON.stringify(foldCalls[0].messages)).not.toContain('触发超限的一句话')
     const nonFoldCalls = calls.filter((call) => !call.systemPrompt.includes(FOLD_SYSTEM_PROMPT_MARKER))
-    expect(nonFoldCalls).toHaveLength(3)
+    expect(nonFoldCalls).toHaveLength(2)
     for (const call of nonFoldCalls) {
       expect(JSON.stringify(call.messages)).toContain('received_at=\\"2026-01-01T08:22:33+08:00\\"')
     }
     expect(result.outcome).toBe('completed')
-    expect(result.turns).toBe(3) // 首次尝试 + 重试文字 + 一次纠偏回合
+    expect(result.turns).toBe(2) // 首次尝试 + 重试文字
     expect(result.consumedEvents).toBe(true)
 
     const state = await store.load(KEY)
@@ -2669,7 +2677,7 @@ describe('ManagerLoop', () => {
 
     expect(foldCalls.length).toBe(1) // 强制折叠恰好发生一次
     expect(result.outcome).toBe('completed')
-    expect(result.turns).toBe(3) // 首次尝试 + 重试文字 + 一次纠偏回合
+    expect(result.turns).toBe(2) // 首次尝试 + 重试文字
     expect(result.consumedEvents).toBe(true)
   })
 
@@ -2720,12 +2728,12 @@ describe('ManagerLoop', () => {
     // 首次唤醒:首次尝试 turn1 成功 + turn2 max_tokens → 强制折叠 + 重试成功
     const first = await loop.wakeUp(timed({ kind: 'human_messages', messages: [makeChannelMessage('触发 max_tokens 的一句话')] }))
     expect(first.outcome).toBe('completed')
-    expect(first.turns).toBe(4) // turn1 + turn2(max_tokens) + 重试文字 + 一次纠偏回合
+    expect(first.turns).toBe(3) // turn1 + turn2(max_tokens) + 重试文字
     expect(first.consumedEvents).toBe(true)
 
     // 重试(第三次 LLM 调用)的 messages 里应该含有 mid-episode 注入内容
     const nonFoldCalls = calls.filter((c) => !c.systemPrompt.includes(FOLD_SYSTEM_PROMPT_MARKER))
-    expect(nonFoldCalls.length).toBe(4) // turn1 + turn2(max_tokens) + 重试文字 + 纠偏回合
+    expect(nonFoldCalls.length).toBe(3) // turn1 + turn2(max_tokens) + 重试文字
     const retryCallMessages = JSON.stringify(nonFoldCalls[2].messages)
     expect(retryCallMessages).toContain('sched-max-tokens')
     expect(retryCallMessages).toContain('首次尝试期间注入')
@@ -2883,22 +2891,33 @@ describe('ManagerLoop', () => {
     expect(state.recent.length).toBeGreaterThan(0)
   })
 
-  it('manager 静默 end_turn(本轮没调任何发送工具)不触发 engine 的 forced_summary 追问,也不多烧 LLM 轮次', async () => {
-    const { adapter, calls, queue } = makeAdapter()
-    // 只脚本化一轮:静默 end_turn(无 text、无工具调用)。若 forced_summary gate 生效,
-    // engine 会注入追问并续 loop —— 队列已空,mock 会用默认回复应答,calls 变成 2 次以上。
+  it('私聊人类消息后只输出 reasoning 的 end_turn 触发 engine 的 forced_summary 追问，发送后收口', async () => {
+    const { adapter, calls, queue } = makeAdapter({ autoSettleAssistantTextReminder: false })
+    let pendingReply = false
+    queue.push({ reasoning: { summary: '好。' }, stopReason: 'end_turn' })
+    queue.push({ toolCalls: [{ name: 'send_message', id: 'send-1', input: { content: '你好' } }], stopReason: 'tool_use' })
     queue.push({ stopReason: 'end_turn' })
 
-    const loop = new ManagerLoop(baseDeps({ store, adapter }))
+    const loop = new ManagerLoop(baseDeps({
+      store,
+      adapter,
+      markPendingReply: () => { pendingReply = true },
+      hasPendingReply: () => pendingReply,
+      toolFace: () => [defineTool({
+        name: 'send_message',
+        description: 'send a human-visible message',
+        inputSchema: { type: 'object', properties: { content: { type: 'string' } } },
+        call: async () => {
+          pendingReply = false
+          return { output: 'sent' }
+        },
+      })],
+    }))
     const result = await loop.wakeUp(timed({ kind: 'human_messages', messages: [makeChannelMessage('你好')] }))
 
     expect(result.outcome).toBe('completed')
-    // 语义不变量①:没有任何一轮的上下文里出现过 forced_summary 的文案。
-    const allMessages = JSON.stringify(calls.map((c) => c.messages))
-    expect(allMessages).not.toContain('你刚才以 end_turn 结束但还没有向人类发送任何内容')
-    // 语义不变量②:静默 end_turn 直接被接受为正常完成态,只跑了一轮 LLM。
-    expect(calls).toHaveLength(1)
-    expect(result.turns).toBe(1)
+    expect(JSON.stringify(calls[1].messages)).toContain('你刚才以 end_turn 结束但还没有向人类发送任何内容')
+    expect(calls).toHaveLength(3)
   })
 
   it.each([true, false])('voice 实际 completed=%s 决定正式交付，不伪造工具或触发旧提醒', async completed => {
@@ -2942,7 +2961,7 @@ describe('ManagerLoop', () => {
     queue.push({ text: '漏写标签', stopReason: 'end_turn' })
     queue.push({ text: '<voice_reply>我查一下。</voice_reply>', toolCalls: [{ name: 'lookup', id: 'look', input: {} }], stopReason: 'tool_use' })
     queue.push({ text: '<voice_reply>已经查到了。</voice_reply>', stopReason: 'end_turn' })
-    const loop = new ManagerLoop(baseDeps({ store, adapter, voiceOutput: { isVoice: () => true, save: () => {}, records: () => [], send: async ({ event }) => event.type === 'reply_end' ? { platform_message_id: event.playback_id, sent_at: new Date().toISOString(), played_samples: 480 } : { accepted: true } },
+    const loop = new ManagerLoop(baseDeps({ store, adapter, hasPendingReply: () => true, voiceOutput: { isVoice: () => true, save: () => {}, records: () => [], send: async ({ event }) => event.type === 'reply_end' ? { platform_message_id: event.playback_id, sent_at: new Date().toISOString(), played_samples: 480 } : { accepted: true } },
       toolFace: () => [defineTool({ name: 'lookup', description: 'read', inputSchema: { type: 'object' }, call: async () => ({ output: '查询结果' }) })] }))
     await store.save({ key: KEY, foldedCount: 0, recent: [createAssistantMessage([{ type: 'tool_use', id: 'old', name: 'send_message', input: { content: '旧回复' } }], 'tool_use'), createToolResultMessage('old', 'sent')] })
     const result = await loop.wakeUp({ ...timed({ kind: 'human_messages', messages: [makeChannelMessage('查一下')] }), voice_reply_context: { channel_id: 'wechat', session_id: 'sess-loop', turn_id: 'turn', connection_epoch: 'epoch', expires_at: new Date(Date.now() + 60000).toISOString() } })
@@ -2959,6 +2978,7 @@ describe('ManagerLoop', () => {
   it('manager 直接输出文字后注入一次提醒，模型可改用 send_message 发送', async () => {
     const { adapter, calls, queue } = makeAdapter({ autoSettleAssistantTextReminder: false })
     let sent = 0
+    let pendingReply = true
     queue.push({ text: '需要让人类知道的进度', stopReason: 'end_turn' })
     queue.push({ toolCalls: [{ name: 'send_message', id: 'send-1', input: { content: '需要让人类知道的进度' } }], stopReason: 'tool_use' })
     queue.push({ stopReason: 'end_turn' })
@@ -2966,12 +2986,14 @@ describe('ManagerLoop', () => {
     const loop = new ManagerLoop(baseDeps({
       store,
       adapter,
+      hasPendingReply: () => pendingReply,
       toolFace: () => [defineTool({
         name: 'send_message',
         description: 'send a human-visible message',
         inputSchema: { type: 'object', properties: { content: { type: 'string' } } },
         call: async () => {
           sent++
+          pendingReply = false
           return { output: 'sent' }
         },
       })],
@@ -2988,41 +3010,50 @@ describe('ManagerLoop', () => {
 
   describe('待回复义务门控', () => {
     it('初始直接人类消息落盘后建立义务，文字 end_turn 仍触发一次交付复核', async () => {
-      const { adapter, calls, queue } = makeAdapter()
+      const { adapter, calls, queue } = makeAdapter({ autoSettleAssistantTextReminder: false })
       let pendingReply = false
       const markPendingReply = vi.fn(() => { pendingReply = true })
       queue.push({ text: '给人类的答复', stopReason: 'end_turn' })
+      queue.push({ toolCalls: [{ name: 'send_message', id: 'send-1', input: { content: '给人类的答复' } }], stopReason: 'tool_use' })
+      queue.push({ stopReason: 'end_turn' })
       const loop = new ManagerLoop(baseDeps({
         store,
         adapter,
         markPendingReply,
         hasPendingReply: () => pendingReply,
+        toolFace: () => [defineTool({
+          name: 'send_message',
+          description: 'send a human-visible message',
+          inputSchema: { type: 'object', properties: { content: { type: 'string' } } },
+          call: async () => {
+            pendingReply = false
+            return { output: 'sent' }
+          },
+        })],
       }))
 
       await loop.wakeUp(timed({ kind: 'human_messages', messages: [makeChannelMessage('请回答')] }))
 
       expect(markPendingReply).toHaveBeenCalledTimes(1)
-      expect(calls).toHaveLength(2)
+      expect(calls).toHaveLength(3)
       expect(JSON.stringify(calls[1].messages)).toContain('[系统提醒]')
     })
 
     it('重复、空批和 attention_flush 不建立义务，也不复核内部文字', async () => {
       const { adapter, calls, queue } = makeAdapter()
-      let pendingReply = false
-      const markPendingReply = vi.fn(() => { pendingReply = true })
+      const markPendingReply = vi.fn()
       const message = makeChannelMessage('只提交一次')
       const loop = new ManagerLoop(baseDeps({
         store,
         adapter,
         markPendingReply,
-        hasPendingReply: () => pendingReply,
+        hasPendingReply: () => false,
       }))
 
       queue.push({ stopReason: 'end_turn' })
       await loop.wakeUp(timed({ kind: 'human_messages', messages: [message] }))
       expect(markPendingReply).toHaveBeenCalledTimes(1)
 
-      pendingReply = false
       await loop.wakeUp(timed({ kind: 'human_messages', messages: [message] }))
       await loop.wakeUp(timed({ kind: 'human_messages', messages: [] }))
       queue.push({ text: '群聊后台补齐的内部判断', stopReason: 'end_turn' })
@@ -3032,6 +3063,164 @@ describe('ManagerLoop', () => {
       // 空批仍沿用现有空事件 episode；这里只约束它不建立义务、不追加交付复核。
       expect(calls).toHaveLength(3)
       expect(JSON.stringify(calls)).not.toContain('[系统提醒]')
+    })
+
+    it('群聊 attention_flush 直接 @ Manager 且只输出 reasoning 时建立义务并追问', async () => {
+      const { adapter, calls, queue } = makeAdapter()
+      let pendingReply = false
+      const markPendingReply = vi.fn(() => { pendingReply = true })
+      queue.push(
+        { reasoning: { summary: '好。' }, stopReason: 'end_turn' },
+        { toolCalls: [{ name: 'send_message', id: 'send-1', input: { content: '收到' } }], stopReason: 'tool_use' },
+        { stopReason: 'end_turn' },
+      )
+      const loop = new ManagerLoop(baseDeps({
+        store,
+        adapter,
+        markPendingReply,
+        hasPendingReply: () => pendingReply,
+        toolFace: () => [defineTool({
+          name: 'send_message',
+          description: 'send a human-visible message',
+          inputSchema: { type: 'object', properties: { content: { type: 'string' } } },
+          call: async () => {
+            pendingReply = false
+            return { output: 'sent' }
+          },
+        })],
+      }))
+
+      const result = await loop.wakeUp(timed({
+        kind: 'attention_flush',
+        messages: [makeGroupMessage('主控你怎么看', { is_mention_crab: true })],
+      }))
+
+      expect(result.outcome).toBe('completed')
+      expect(markPendingReply).toHaveBeenCalledTimes(1)
+      expect(calls).toHaveLength(3)
+      expect(JSON.stringify(calls[1].messages)).toContain('你刚才以 end_turn 结束但还没有向人类发送任何内容')
+    })
+
+    it('群聊 attention_flush 后台补齐不建立义务，reasoning-only 静默结束不追问', async () => {
+      const { adapter, calls, queue } = makeAdapter()
+      const markPendingReply = vi.fn()
+      queue.push({ reasoning: { summary: '内部判断' }, stopReason: 'end_turn' })
+      const loop = new ManagerLoop(baseDeps({
+        store,
+        adapter,
+        markPendingReply,
+        hasPendingReply: () => false,
+      }))
+
+      const result = await loop.wakeUp(timed({
+        kind: 'attention_flush',
+        messages: [makeGroupMessage('成员互聊')],
+      }))
+
+      expect(result.outcome).toBe('completed')
+      expect(markPendingReply).not.toHaveBeenCalled()
+      expect(calls).toHaveLength(1)
+      expect(JSON.stringify(calls)).not.toContain('你刚才以 end_turn 结束但还没有向人类发送任何内容')
+    })
+
+    it('群聊 attention_flush 引用 Manager 消息时建立义务并追问', async () => {
+      const { adapter, calls, queue } = makeAdapter()
+      let pendingReply = false
+      const markPendingReply = vi.fn(() => { pendingReply = true })
+      const rpcClient = {
+        call: vi.fn(async () => ({
+          platform_message_id: 'pm-manager',
+          sender: { platform_user_id: 'self', platform_display_name: 'Crabot' },
+          content: { type: 'text', text: '主控之前的回复' },
+          features: {},
+          platform_timestamp: new Date().toISOString(),
+        })),
+      }
+      queue.push(
+        { reasoning: { summary: '好。' }, stopReason: 'end_turn' },
+        { toolCalls: [{ name: 'send_message', id: 'send-1', input: { content: '收到' } }], stopReason: 'tool_use' },
+        { stopReason: 'end_turn' },
+      )
+      const loop = new ManagerLoop(baseDeps({
+        store,
+        adapter,
+        markPendingReply,
+        hasPendingReply: () => pendingReply,
+        quotedPrefetch: {
+          rpcClient: rpcClient as never,
+          moduleId: 'test',
+          resolveChannelPort: async () => 1234,
+        },
+        toolFace: () => [defineTool({
+          name: 'send_message',
+          description: 'send a human-visible message',
+          inputSchema: { type: 'object', properties: { content: { type: 'string' } } },
+          call: async () => {
+            pendingReply = false
+            return { output: 'sent' }
+          },
+        })],
+      }))
+
+      const result = await loop.wakeUp(timed({
+        kind: 'attention_flush',
+        messages: [makeGroupMessage('引用一下', { quote_message_id: 'pm-manager' })],
+      }))
+
+      expect(result.outcome).toBe('completed')
+      expect(markPendingReply).toHaveBeenCalledTimes(1)
+      expect(calls).toHaveLength(3)
+      expect(JSON.stringify(calls[1].messages)).toContain('你刚才以 end_turn 结束但还没有向人类发送任何内容')
+    })
+
+    it('语音会话的 silent end_turn 不进入 send_message 追问', async () => {
+      const { adapter, calls, queue } = makeAdapter()
+      queue.push({ stopReason: 'end_turn' })
+      const loop = new ManagerLoop(baseDeps({
+        store,
+        adapter,
+        hasPendingReply: () => true,
+        voiceOutput: {
+          isVoice: () => true,
+          save: () => {},
+          records: () => [],
+          send: async ({ event }) => event.type === 'reply_end'
+            ? { platform_message_id: event.playback_id, sent_at: new Date().toISOString(), played_samples: 480 }
+            : { accepted: true },
+        },
+      }))
+
+      const result = await loop.wakeUp({
+        ...timed({ kind: 'human_messages', messages: [makeChannelMessage('你好')] }),
+        voice_reply_context: {
+          channel_id: 'wechat',
+          session_id: 'sess-loop',
+          turn_id: 'turn',
+          connection_epoch: 'epoch',
+          expires_at: new Date(Date.now() + 60000).toISOString(),
+        },
+      })
+
+      expect(result.outcome).toBe('completed')
+      expect(calls).toHaveLength(1)
+      expect(JSON.stringify(calls)).not.toContain('你刚才以 end_turn 结束但还没有向人类发送任何内容')
+    })
+
+    it('工具面没有 send_message 时 human episode 的 silent end_turn 直接收口', async () => {
+      const { adapter, calls, queue } = makeAdapter()
+      queue.push({ stopReason: 'end_turn' })
+      const loop = new ManagerLoop(baseDeps({
+        store,
+        adapter,
+        hasPendingReply: () => true,
+        toolFace: () => [],
+      }))
+
+      const result = await loop.wakeUp(timed({ kind: 'human_messages', messages: [makeChannelMessage('你好')] }))
+
+      expect(result.outcome).toBe('completed')
+      expect(calls).toHaveLength(1)
+      expect(JSON.stringify(calls)).not.toContain('你刚才以 end_turn 结束但还没有向人类发送任何内容')
     })
 
     it('无待回复义务的执行器事件产生内部文字时直接收口', async () => {
@@ -3051,32 +3240,43 @@ describe('ManagerLoop', () => {
       expect(JSON.stringify(calls)).not.toContain('[系统提醒]')
     })
 
-    it('人类消息后只派执行器未回复，后续执行器事件仍会复核文字答案', async () => {
+    it('人类消息后只派执行器未回复，silent end_turn 按义务追问；发送后收口', async () => {
       const { adapter, calls, queue } = makeAdapter()
       let pendingReply = false
       queue.push(
         { toolCalls: [{ name: 'spawn_worker', id: 'spawn-1', input: {} }], stopReason: 'tool_use' },
         { stopReason: 'end_turn' },
-        { text: '执行结果已经整理好', stopReason: 'end_turn' },
+        { toolCalls: [{ name: 'send_message', id: 'send-1', input: { content: '正在查' } }], stopReason: 'tool_use' },
+        { stopReason: 'end_turn' },
       )
       const loop = new ManagerLoop(baseDeps({
         store,
         adapter,
         markPendingReply: () => { pendingReply = true },
         hasPendingReply: () => pendingReply,
-        toolFace: () => [defineTool({
-          name: 'spawn_worker',
-          description: 'dispatch',
-          inputSchema: { type: 'object', properties: {} },
-          call: async () => ({ output: 'started', isError: false }),
-        })],
+        toolFace: () => [
+          defineTool({
+            name: 'spawn_worker',
+            description: 'dispatch',
+            inputSchema: { type: 'object', properties: {} },
+            call: async () => ({ output: 'started', isError: false }),
+          }),
+          defineTool({
+            name: 'send_message',
+            description: 'send a human-visible message',
+            inputSchema: { type: 'object', properties: { content: { type: 'string' } } },
+            call: async () => {
+              pendingReply = false
+              return { output: 'sent' }
+            },
+          }),
+        ],
       }))
 
       await loop.wakeUp(timed({ kind: 'human_messages', messages: [makeChannelMessage('查一下')] }))
-      await loop.wakeUp(workerEventWake('w-dispatched'))
 
       expect(calls).toHaveLength(4)
-      expect(JSON.stringify(calls[3].messages)).toContain('[系统提醒]')
+      expect(JSON.stringify(calls[2].messages)).toContain('你刚才以 end_turn 结束但还没有向人类发送任何内容')
     })
 
     it('episode 运行中注入的新直接人类消息同步建立义务', async () => {
@@ -3141,7 +3341,7 @@ describe('ManagerLoop', () => {
     queue.push({ text: '第一次走错通道', stopReason: 'end_turn' })
     queue.push({ text: '第二次仍走错通道', stopReason: 'end_turn' })
 
-    const loop = new ManagerLoop(baseDeps({ store, adapter }))
+    const loop = new ManagerLoop(baseDeps({ store, adapter, hasPendingReply: () => true }))
     const result = await loop.wakeUp(timed({ kind: 'human_messages', messages: [makeChannelMessage('给我一个答复')] }))
 
     expect(result.outcome).toBe('completed')
@@ -3149,17 +3349,28 @@ describe('ManagerLoop', () => {
     expect(JSON.stringify(calls).match(/\[系统提醒\]/g)).toHaveLength(1)
   })
 
-  it('manager 收到提醒后的下一次静默 end_turn 直接收口，不再继续提醒', async () => {
-    const { adapter, calls, queue } = makeAdapter()
+  it('manager 收到提醒后仍静默 end_turn 时，按待回复义务继续追问', async () => {
+    const { adapter, calls, queue } = makeAdapter({ autoSettleAssistantTextReminder: false })
     queue.push({ text: '第一次走错通道', stopReason: 'end_turn' })
     queue.push({ stopReason: 'end_turn' })
 
-    const loop = new ManagerLoop(baseDeps({ store, adapter }))
+    const loop = new ManagerLoop(baseDeps({
+      store,
+      adapter,
+      hasPendingReply: () => true,
+      toolFace: () => [defineTool({
+        name: 'send_message',
+        description: 'send a human-visible message',
+        inputSchema: { type: 'object', properties: { content: { type: 'string' } } },
+        call: async () => ({ output: 'sent' }),
+      })],
+    }))
     const result = await loop.wakeUp(timed({ kind: 'human_messages', messages: [makeChannelMessage('给我一个答复')] }))
 
     expect(result.outcome).toBe('completed')
-    expect(calls).toHaveLength(2)
-    expect(JSON.stringify(calls).match(/\[系统提醒\]/g)).toHaveLength(1)
+    expect(calls).toHaveLength(3)
+    expect(JSON.stringify(calls.at(-1)!.messages).match(/\[系统提醒\]/g)).toHaveLength(1)
+    expect(JSON.stringify(calls[2].messages)).toContain('你刚才以 end_turn 结束但还没有向人类发送任何内容')
   })
 
   describe('发送后 Worker 复核', () => {

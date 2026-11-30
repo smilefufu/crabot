@@ -921,7 +921,8 @@ describe('ManagerRegistry', () => {
       const key = 'wechat::reply-owner' as ManagerKey
       queue.push(
         { toolCalls: [{ name: toolName, id: 'delivery-1', input }], stopReason: 'tool_use' },
-        { stopReason: 'end_turn' },
+        // 未清义务时，human episode 的 silent end_turn 会耗尽 3 次引擎追问后才能结束。
+        ...Array.from({ length: reminderExpected ? 4 : 1 }, () => ({ stopReason: 'end_turn' as const })),
         { text: '执行器事件的内部文字', stopReason: 'end_turn' },
       )
       const registry = new ManagerRegistry(baseRegistryDeps({
@@ -940,7 +941,7 @@ describe('ManagerRegistry', () => {
 
       const reminders = calls.filter(isAssistantTextEndTurnReminder)
       expect(reminders).toHaveLength(reminderExpected ? 1 : 0)
-      expect(calls).toHaveLength(reminderExpected ? 4 : 3)
+      expect(calls).toHaveLength(reminderExpected ? 7 : 3)
     })
 
     it('Loop 空闲回收后义务仍在', async () => {
