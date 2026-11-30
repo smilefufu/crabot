@@ -2284,7 +2284,7 @@ export class UnifiedAgent extends ModuleBase {
     const digest = candidate.model_config.cost_effective ?? candidate.model_config.powerful
     const nextWorkerSdk = worker ? this.buildSdkEnv(worker) : undefined
     const nextDigestSdk = digest ? this.buildSdkEnv(digest) : undefined
-    const nextMcp = await McpConnector.prepare(await this.computerUseOwner.prepare(candidate.mcp_servers ?? []))
+    const nextMcp = await this.mcpConnector.prepareReplacement(await this.computerUseOwner.prepare(candidate.mcp_servers ?? []))
     let nextImageConn: ImageConnInfo | undefined
     let nextImageCapability: { available: boolean; reason?: string } = { available: false }
     let coldHandler: AgentHandler | undefined
@@ -6032,7 +6032,7 @@ export class UnifiedAgent extends ModuleBase {
       try {
         const prepared = await this.computerUseOwner.prepare(configs)
         if (!current()) return
-        candidate = await McpConnector.prepare(prepared)
+        candidate = await this.mcpConnector.prepareReplacement(prepared)
         if (!current()) return
         await this.mcpConnector.replaceWith(candidate)
         candidate = undefined

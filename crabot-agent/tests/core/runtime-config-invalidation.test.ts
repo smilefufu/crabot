@@ -144,6 +144,27 @@ describe('UnifiedAgent runtime config invalidation', () => {
     expect(replaceWith).not.toHaveBeenCalled()
   })
 
+  it.each(['startup', 'config refresh'])('requests the authenticated Core MCP channel on %s', async entry => {
+    const cfg = config()
+    cfg.agent_config!.mcp_servers = [{ name: 'protected', transport: 'stdio', command: 'node', args: ['fixture.js'] }]
+    const agent = boot(cfg) as any
+    vi.spyOn(agent.computerUseOwner, 'prepare').mockResolvedValue(cfg.agent_config!.mcp_servers)
+    vi.spyOn(ConfigLoader, 'getRuntimeBearer').mockReturnValue('exact-test-runtime')
+    const rpc = vi.spyOn(agent.rpcClient, 'callModuleManagerSensitive').mockRejectedValue(new Error('Core MCP unavailable'))
+
+    if (entry === 'startup') {
+      agent.startMcpConnections()
+      await agent.mcpStartupPromise
+    } else {
+      await agent.applyRuntimeConfigCandidate(cfg)
+    }
+
+    expect(rpc).toHaveBeenCalledWith('agent_mcp', expect.objectContaining({
+      operation: 'open', server_name: 'protected', command: 'node', args: ['fixture.js'],
+    }), 'crabot-agent', { authorizationBearer: 'exact-test-runtime', timeoutMs: 95000 })
+    expect(agent.mcpConnector.count).toBe(0)
+  })
+
   it('clears stale after a successful equal-revision authenticated pull without reapplying config', async () => {
     const agent = boot(config()) as any
     agent.adminPort = 19998

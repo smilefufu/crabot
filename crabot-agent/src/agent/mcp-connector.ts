@@ -103,7 +103,7 @@ export class McpConnector {
   constructor(private readonly stdioTransportFactory?: McpStdioTransportFactory) {}
 
   /** Connect a detached candidate without touching the live connector. */
-  static async prepare(configs: ReadonlyArray<MCPServerConfig>, stdioTransportFactory?: McpStdioTransportFactory, signal?: AbortSignal): Promise<McpConnector> {
+  static async prepare(configs: ReadonlyArray<MCPServerConfig>, stdioTransportFactory: McpStdioTransportFactory | undefined, signal?: AbortSignal): Promise<McpConnector> {
     const candidate = new McpConnector(stdioTransportFactory)
     let closing: Promise<void> | undefined
     const closeCandidate = () => closing ??= candidate.disconnectAll()
@@ -138,6 +138,10 @@ export class McpConnector {
       await closeCandidate()
       throw error
     } finally { signal?.removeEventListener('abort', cancel) }
+  }
+
+  prepareReplacement(configs: ReadonlyArray<MCPServerConfig>): Promise<McpConnector> {
+    return McpConnector.prepare(configs, this.stdioTransportFactory, this.connectionEpoch.signal)
   }
 
   /** Atomically adopt a fully connected candidate, then retire old clients. */
@@ -645,7 +649,7 @@ export class McpConnector {
   /** Prepare the new connection set before replacing the live clients. */
   async reconnect(newConfigs: ReadonlyArray<MCPServerConfig>): Promise<void> {
     const epoch = this.connectionEpoch
-    const candidate = await McpConnector.prepare(newConfigs, this.stdioTransportFactory, epoch.signal)
+    const candidate = await this.prepareReplacement(newConfigs)
     try {
       if (epoch !== this.connectionEpoch) throw stdioUnavailable()
       await this.replaceWith(candidate)
