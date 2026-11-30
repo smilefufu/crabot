@@ -13,6 +13,7 @@ interface Limits { inputBytes: number; outputBytes: number; pollMs: number; open
 type WriteCallback = (error?: Error | null) => void
 const failure = (error: unknown): ExecutionControlError => new ExecutionControlError(error instanceof ExecutionControlError ? error.code : 'SERVICE_UNAVAILABLE')
 const wait = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
+const maxIdlePollMs = 1000
 
 /** Owns one authenticated Root connection and one original domain, never a host process or platform key. */
 export class ExecutionDomainChannel {
@@ -28,6 +29,8 @@ export class ExecutionDomainChannel {
   private verification = Promise.resolve()
   private pumping = false
   private scheduled = false
+  private outputTimer?: NodeJS.Timeout
+  private outputPollMs: number
   private ended = false
   private observedExit: number | null = null
   private openingUntil: number | null = null
@@ -36,6 +39,7 @@ export class ExecutionDomainChannel {
 
   private constructor(private readonly client: Client, private readonly owner: ExecutionResourceOwner,
     private readonly creation: Creation, private readonly limits: Limits) {
+    this.outputPollMs = limits.pollMs
     this.stdout = new DomainOutput(limits.outputBytes, () => this.scheduleRead())
     this.stderr = new DomainOutput(limits.outputBytes, () => this.scheduleRead())
     this.stdin = new DomainInput(limits.inputBytes, bytes => this.send(bytes))
@@ -107,6 +111,7 @@ export class ExecutionDomainChannel {
   close(): Promise<void> {
     if (this.closing) return this.closing
     this.phase = 'closing'
+    this.clearOutputTimer()
     this.stdin.destroy(); this.stdout.destroy(); this.stderr.destroy()
     this.closing = Promise.resolve().then(async () => {
       const deadline = Date.now() + this.limits.closeMs
@@ -161,11 +166,16 @@ export class ExecutionDomainChannel {
         data_base64: bytes.subarray(position, position + 32768).toString('base64') })
       if (!result || Object.keys(result).sort().join(',') !== 'accepted,input_sequence' || !('accepted' in result)
         || result.accepted !== true || result.input_sequence !== sequence) throw new ExecutionControlError('OUTCOME_UNKNOWN')
+      this.outputPollMs = this.limits.pollMs
+      if (this.outputTimer) {
+        this.clearOutputTimer()
+        this.scheduleRead()
+      }
     }
   }
 
   private scheduleRead(): void {
-    if (this.scheduled || this.phase !== 'open' || this.ended) return
+    if (this.scheduled || this.outputTimer || this.phase !== 'open' || this.ended) return
     this.scheduled = true
     queueMicrotask(() => { this.scheduled = false; void this.readOutput() })
   }
@@ -190,10 +200,20 @@ export class ExecutionDomainChannel {
           (chunk.stream === 'stdout' ? this.stdout : this.stderr).push(Buffer.from(chunk.data_base64, 'base64'))
         }
         if (output.eof) { this.ended = true; this.stdout.push(null); this.stderr.push(null); return }
-        if (!output.chunks.length) await wait(this.limits.pollMs)
+        if (!output.chunks.length) {
+          this.outputTimer = setTimeout(() => { this.outputTimer = undefined; this.scheduleRead() }, this.outputPollMs)
+          this.outputPollMs = Math.min(maxIdlePollMs, this.outputPollMs * 2)
+          return
+        }
+        this.outputPollMs = this.limits.pollMs
       }
     } catch (error) { this.fail(error) }
     finally { this.pumping = false }
+  }
+
+  private clearOutputTimer(): void {
+    clearTimeout(this.outputTimer)
+    this.outputTimer = undefined
   }
 
   private domainResult(value: ExecutionControlResult): ExecutionControlDomain {
@@ -217,6 +237,7 @@ export class ExecutionDomainChannel {
   private fail(error: unknown): void {
     if (this.phase === 'closing' || this.phase === 'closed' || this.phase === 'failed') return
     this.phase = 'failed'
+    this.clearOutputTimer()
     for (const stream of [this.stdin, this.stdout, this.stderr]) stream.destroy(failure(error))
   }
 }

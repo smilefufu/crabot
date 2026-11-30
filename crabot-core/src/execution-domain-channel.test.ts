@@ -274,6 +274,28 @@ describe('Core owned-domain byte channel', () => {
     expect(channel.stderr.read(4).toString()).toBe('err1')
   })
 
+  it('backs off empty reads and wakes the same output cursor as soon as input is accepted', async () => {
+    vi.useFakeTimers()
+    const f = fixture(), channel = await f.open({ ...limits, pollMs: 100 })
+    channel.stdout.read(0)
+    await vi.advanceTimersByTimeAsync(3200)
+    const idleReads = count(f, 'read_output')
+    expect(idleReads).toBeGreaterThanOrEqual(3)
+    expect(idleReads).toBeLessThanOrEqual(7)
+
+    await write(channel, Buffer.from('one accepted request'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(count(f, 'read_output')).toBe(idleReads + 1)
+    const reads = f.call.mock.calls.map(([r]) => r).filter(r => r.method === 'read_output')
+    expect(reads.every(r => r.offset === 0)).toBe(true)
+    expect(writes(f)).toHaveLength(2)
+
+    await channel.close()
+    await vi.advanceTimersByTimeAsync(2500)
+    expect(count(f, 'read_output')).toBe(idleReads + 1)
+    expect(count(f, 'stop_domain')).toBe(1)
+  })
+
   it('keeps output in byte mode rather than counting decoded characters as bytes', async () => {
     const f = fixture(), channel = await f.open()
     expect(() => channel.stdout.setEncoding('utf8')).toThrow('INVALID_REQUEST')

@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path, PurePosixPath
+import shlex
 import tarfile
 
 
@@ -83,7 +84,13 @@ def build(core, base_archive, output):
             safe_name(target)
             if name not in ('node', 'python', 'uv', 'bash', 'git', 'rg') or target not in files or PREFIX + '/bin/' + name in directories or 'bin/' + name in files:
                 raise ValueError('invalid or conflicting runtime command')
-            add(tar, PREFIX + '/bin/' + name, link='../' + target, mode=0o777)
+            alias = PREFIX + '/bin/' + name
+            if name == 'git':
+                # The bundled Git wrapper locates its runtime relative to argv[0].
+                command = shlex.quote('/' + PREFIX + '/' + target)
+                add(tar, alias, data=f'#!/bin/sh\nexec {command} "$@"\n'.encode(), mode=0o755)
+            else:
+                add(tar, alias, link='../' + target, mode=0o777)
         if 'bridge' in files or PREFIX + '/bridge' in directories:
             raise ValueError('bridge path conflict')
         add(tar, PREFIX + '/bridge', link='crabot-core/dist', mode=0o777)

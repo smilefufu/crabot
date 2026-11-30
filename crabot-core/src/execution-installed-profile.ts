@@ -80,6 +80,8 @@ export function parseLinuxExecutionInstalledProfile(input: unknown): LinuxExecut
   keys(v.admission, 'per_instance,total,wait_ms')
   if (!Object.values(v.admission).every(positive) || v.admission.total > 4096 || v.admission.per_instance > v.admission.total || v.admission.wait_ms > 90000) invalid()
   keys(v.wire, 'control,startup');wire(v.wire.control);wire(v.wire.startup)
+  // One workload channel can have input, output and a fresh proof in flight together.
+  if (v.wire.control.inFlightPerConnection < 3) invalid()
   if (v.wire.startup.inFlight < 2 || v.wire.startup.inFlightPerUid < 2
     || v.wire.startup.connections < v.wire.startup.inFlight || v.wire.startup.connectionsPerUid < v.wire.startup.inFlightPerUid) invalid()
   keys(v.workload, 'auxiliary,runtime_bytes,work');budget(v.workload.work);budget(v.workload.auxiliary)

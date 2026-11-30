@@ -14,7 +14,8 @@ function profile(): LinuxExecutionInstalledProfile {
       server: budget(128, 24), uplink: budget(32, 4) }, helper_budget: { ...budget(64, 8), nano_cpus: 500000000, timeout_ms: 30000 }, helper_concurrency: 2,
     slots_max_bytes: 32768, core_wait_ms: 90000, state_limits: { database_bytes: 1048576, journal_bytes: 2097152, record_bytes: 32768,
       records: 256, transaction_bytes: 131072, transaction_records: 32, cache_bytes: 65536, busy_ms: 100 },
-    admission: { total: 4, per_instance: 2, wait_ms: 1000 }, wire: { control: { ...wire }, startup: { ...wire } },
+    admission: { total: 4, per_instance: 2, wait_ms: 1000 },
+    wire: { control: { ...wire, inFlightPerUid: 3, inFlightPerConnection: 3 }, startup: { ...wire } },
     workload: { work: { ...budget(512, 64), nano_cpus: 500000000 }, auxiliary: { ...budget(128, 16), nano_cpus: 500000000 }, runtime_bytes: 64 } }
 }
 
@@ -41,6 +42,7 @@ describe('sealed execution profile and fixed units', () => {
     (p: LinuxExecutionInstalledProfile) => { p.helper_budget.nano_cpus = 1000000000 },
     (p: LinuxExecutionInstalledProfile) => { p.state_limits.database_bytes = 12345 },
     (p: LinuxExecutionInstalledProfile) => { p.wire.control.pendingBytes = 65536 },
+    (p: LinuxExecutionInstalledProfile) => { p.wire.control.inFlightPerConnection = 2 },
     (p: LinuxExecutionInstalledProfile) => { p.wire.startup.inFlightPerUid = 1;p.wire.startup.inFlightPerConnection = 1 },
     (p: LinuxExecutionInstalledProfile) => { p.wire.startup.connectionsPerUid = 1 },
   ])('rejects an uncovered or unrepresentable budget', change => {
