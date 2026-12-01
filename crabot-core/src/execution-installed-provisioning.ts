@@ -29,25 +29,30 @@ function diagnose(uid: number, stage: Stage, error: unknown): void {
   } else if (stage === 'prepare_workspace') {
     repair = '检查本人原 workspaces/default 的身份、私有权限及原只读挂载事实；不放宽跨用户权限或重复挂载。'
   } else {
-    repair = '检查原开通意图及本人固定 slice 的 boot、InvocationID、控制组和实际限额；未知副作用不重发，不操作替换单元。'
+    repair = '检查原开通意图和固定 slice 的关机配置、实际 Before/Conflicts 依赖、boot、InvocationID、控制组和限额；未知副作用不重发。'
   }
   try { console.error('[crabot-execution] prepare_instance uid=' + uid + ' stage=' + stage + ' code=' + code + '；' + repair) }
   catch { /* Diagnostic output never replaces the original operation failure. */ }
 }
 const environment = { PATH: '/usr/sbin:/usr/bin:/sbin:/bin', LANG: 'C', SYSTEMD_COLORS: '0', SYSTEMD_PAGER: 'cat' }
 const unknown = (): never => { throw new ExecutionControlError('OUTCOME_UNKNOWN') }
-const properties = ['Id', 'LoadState', 'Transient', 'FragmentPath', 'ControlGroup', 'InvocationID', 'Job', 'Description']
-function read(file: string, max = 4096): string {
+const systemdRuntime = '/run/systemd/system'
+const shutdownConfig = Buffer.from('[Unit]\nDefaultDependencies=no\n')
+const shutdownDropIn = (unit: string) => path.join(systemdRuntime, unit + '.d', '00-crabot-shutdown.conf')
+const properties = ['Id', 'LoadState', 'Transient', 'FragmentPath', 'ControlGroup', 'InvocationID', 'Job', 'Description',
+  'DefaultDependencies', 'DropInPaths', 'Before', 'Conflicts']
+function readProtected(file: string, max: number, singleLink = false): Buffer {
   const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
   try {
     const info = fs.fstatSync(fd)
-    if (!info.isFile() || info.uid !== 0 || info.mode & 0o022) return unknown()
+    if (!info.isFile() || info.uid !== 0 || info.mode & 0o022 || (singleLink && info.nlink !== 1)) return unknown()
     const bytes = Buffer.alloc(max + 1);let size = 0, n = 0
     while (size < bytes.length && (n = fs.readSync(fd, bytes, size, bytes.length - size, null)) > 0) size += n
     if (size > max) return unknown()
-    return bytes.subarray(0, size).toString('utf8').trim()
+    return bytes.subarray(0, size)
   } finally { fs.closeSync(fd) }
 }
+const read = (file: string, max = 4096) => readProtected(file, max).toString('utf8').trim()
 function protectedDirectory(directory: string): void {
   if (fs.realpathSync(directory) !== directory) return unknown()
   for (let current = directory;; current = path.dirname(current)) {
@@ -73,6 +78,19 @@ async function facts(unit: string): Promise<Map<string, string>> {
   }
   if (rows.size !== properties.length || rows.get('Id') !== unit || rows.get('Job') !== '') return unknown()
   return rows
+}
+async function parentFacts(role: ExecutionBackendRoleLimit, current: () => void): Promise<Map<string, string>> {
+  const f = await facts(role.parent);current()
+  const config = shutdownDropIn(role.parent)
+  if (f.get('LoadState') !== 'loaded' || f.get('Transient') !== 'yes' || f.get('ControlGroup') !== role.cgroup_path
+    || f.get('FragmentPath') !== '/run/systemd/transient/' + role.parent || !/^[a-f0-9]{32}$/.test(f.get('InvocationID') ?? '')
+    || f.get('DefaultDependencies') !== 'no' || f.get('DropInPaths') !== config
+    || ['Before', 'Conflicts'].some(key => f.get(key)!.split(/\s+/).includes('shutdown.target'))) return unknown()
+  try {
+    protectedDirectory(path.dirname(config))
+    if (readProtected(config, shutdownConfig.length, true).equals(shutdownConfig)) return f
+  } catch { /* Unreadable or unsafe config cannot attest to the original unit. */ }
+  return unknown()
 }
 function kernel(role: ExecutionBackendRoleLimit, identity: LinuxExecutionResourceIdentity, maximum: number, extra = { memory_bytes: 0, pids: 0 }): void {
   const directory = '/sys/fs/cgroup' + role.cgroup_path
@@ -113,11 +131,12 @@ export function installedExecutionProvisioning(profile: LinuxExecutionInstalledP
       || !isDeepStrictEqual(value.control.parent, parents.control) || value.work_slots.length !== parents.slots.length
       || value.work_slots.some(row => row.instance_id !== plan.instance_id || !parents.slots.some(parent => isDeepStrictEqual(row.parent, parent)))) return unknown()
     if (!observeLinuxExecutionWorkspaceAnchor(anchor(plan), current)) return unknown()
+    await parentFacts(parents.instance, current)
+    await parentFacts(parents.work, current)
     const rows = [value.control, ...value.work_slots]
     for (const row of rows) {
-      const f = await facts(row.parent.parent);current()
-      if (f.get('LoadState') !== 'loaded' || f.get('Transient') !== 'yes' || f.get('FragmentPath') !== '/run/systemd/transient/' + row.parent.parent
-        || f.get('ControlGroup') !== row.parent.cgroup_path || f.get('InvocationID') !== row.identity.invocation_id) return unknown()
+      const f = await parentFacts(row.parent, current);current()
+      if (f.get('InvocationID') !== row.identity.invocation_id) return unknown()
       const lease = 'lease' in row ? row.lease : null
       kernel(row.parent, row.identity, 'uid' in row ? objects.control_max_descendants : objects.work_max_descendants, lease?.resources)
     }
@@ -136,10 +155,8 @@ export function installedExecutionProvisioning(profile: LinuxExecutionInstalledP
     return { parents, roles }
   }
   const parentIdentity = async (role: ExecutionBackendRoleLimit, description: string, current: () => void) => {
-    const f = await facts(role.parent);current()
-    if (f.get('LoadState') !== 'loaded' || f.get('Transient') !== 'yes' || f.get('ControlGroup') !== role.cgroup_path
-      || f.get('FragmentPath') !== '/run/systemd/transient/' + role.parent || f.get('Description') !== description
-      || !/^[a-f0-9]{32}$/.test(f.get('InvocationID') ?? '')) return unknown()
+    const f = await parentFacts(role, current);current()
+    if (f.get('Description') !== description) return unknown()
     return { boot_id: read('/proc/sys/kernel/random/boot_id', 64),
       cgroup_inode: fs.statSync('/sys/fs/cgroup' + role.cgroup_path, { bigint: true }).ino.toString(), invocation_id: f.get('InvocationID')! }
   }
@@ -151,12 +168,12 @@ export function installedExecutionProvisioning(profile: LinuxExecutionInstalledP
       instance_id: plan.instance_id, parent: parents.slots[i], identity: identities.get(parents.slots[i].parent)!, lease: null })),
   })
   const createResources = async (plan: LinuxExecutionInstancePlan, description: string, current: () => void, progress: (stage: Stage) => void) => {
-    current();protectedDirectory(workspaceRoot)
+    current();protectedDirectory(workspaceRoot);protectedDirectory(systemdRuntime)
     const { parents, roles } = resources(plan), binding = anchor(plan)
     if (!absent(binding.target)) return unknown()
     for (const { role } of roles) {
       // Show can load an implicit slice. Probe fixed paths and use fail mode for sole dispatch.
-      const locations = ['/etc/systemd/system', '/run/systemd/system', '/run/systemd/transient', '/usr/local/lib/systemd/system', '/usr/lib/systemd/system', '/lib/systemd/system']
+      const locations = ['/etc/systemd/system', systemdRuntime, '/run/systemd/transient', '/usr/local/lib/systemd/system', '/usr/lib/systemd/system', '/lib/systemd/system']
       if (!absent('/sys/fs/cgroup' + role.cgroup_path) || locations.some(directory => !absent(path.join(directory, role.parent))
         || !absent(path.join(directory, role.parent + '.d')))) return unknown()
       current()
@@ -165,6 +182,10 @@ export function installedExecutionProvisioning(profile: LinuxExecutionInstalledP
     progress('create_parents')
     for (const { role, maximum } of roles) {
       current()
+      const config = shutdownDropIn(role.parent)
+      fs.mkdirSync(path.dirname(config), { mode: 0o755 })
+      // The manager resolves default dependencies during the first load, before applying D-Bus properties.
+      fs.writeFileSync(config, shutdownConfig, { flag: 'wx', mode: 0o644 })
       const p = [['Description', 's', description], ['DefaultDependencies', 'b', 'false'], ['MemoryAccounting', 'b', 'true'], ['CPUAccounting', 'b', 'true'],
         ['TasksAccounting', 'b', 'true'], ['MemoryMax', 't', String(role.memory_bytes)], ['MemorySwapMax', 't', '0'], ['TasksMax', 't', String(role.pids)],
         ['CPUQuotaPerSecUSec', 't', String(role.nano_cpus / 1000)], ['CPUQuotaPeriodUSec', 't', '100000'], ['StopWhenUnneeded', 'b', 'false'], ['CollectMode', 's', 'inactive']]

@@ -30,7 +30,7 @@ try {
       ACCOUNT_UNVERIFIED: '请核对本人的 Linux UID、GID、主目录和原登记。',
       SOURCE_UNSETTLED: '请核对原开通收据、Core 退出、工作域和原额度结算记录。',
       WORKSPACE_UNVERIFIED: '请检查本人原 workspaces/default 是否存在，且归属和私有权限正确。',
-      OS_EFFECT_UNKNOWN: '请核对同一次恢复的资源组、工作区挂载和已记录的派发结果。',
+      OS_EFFECT_UNKNOWN: '请核对同一次恢复的固定资源组及其实际关机依赖、工作区挂载和已记录的派发结果。',
     }
     let bootIssues = []
     try {
