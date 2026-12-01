@@ -29,7 +29,15 @@ import { requestInputsForMessages, type TrustedHumanInput } from './trusted-huma
  * @see crabot-docs/protocols/protocol-agent-v3.md §4.4
  */
 
-import { ManagerLoop, type WakeEvent, type TimedWakeEnvelope, type EpisodeResult, type ManagerLoopDeps } from './loop.js'
+import {
+  ManagerLoop,
+  type WakeEvent,
+  type TimedWakeEnvelope,
+  type EpisodeResult,
+  type ManagerLoopDeps,
+  type PendingReplyInputSummary,
+  type PendingReplyObligation,
+} from './loop.js'
 import { CompactionFailedError } from '../engine/context-manager.js'
 import { IdleReviewRead, boardReviewFingerprint } from './idle-review.js'
 import type { IdleReviewFacts } from '../workers/harness/idle-review-facts.js'
@@ -298,8 +306,9 @@ export class ManagerRegistry {
   private readonly lastIdleReviewCompletedAtMs = new Map<ManagerKey, number>()
   private readonly idleReviewBaselines = new Map<ManagerKey, IdleReviewBaseline>()
   private readonly idleReviewReads = new Map<ManagerKey, IdleReviewRead>()
-  /** 已接收直接人类消息、但尚未成功回复当前会话的 ManagerKey。Loop 回收不清除。 */
-  private readonly pendingReplies = new Set<ManagerKey>()
+  /** 已接收直接人类消息、但尚未成功回复当前会话的待回复义务（按批次 epoch 递增）。Loop 回收不清除。 */
+  private readonly pendingReplies = new Map<ManagerKey, PendingReplyObligation>()
+  private nextPendingReplyEpoch = 0
   private readonly scheduleAdmissions = new Map<string, Promise<{ completion: Promise<EpisodeResult> }>>()
   private resumeReady: Promise<void> = Promise.resolve()
   private releaseResumes?: () => void
@@ -503,8 +512,15 @@ export class ManagerRegistry {
       harness: this.deps.harness,
       now: this.deps.now,
       timezone: this.deps.timezone,
-      markPendingReply: () => { this.pendingReplies.add(key) },
+      markPendingReply: (inputs = []) => {
+        const existing = this.pendingReplies.get(key)
+        this.pendingReplies.set(key, {
+          epoch: ++this.nextPendingReplyEpoch,
+          inputs: [...(existing?.inputs ?? []), ...inputs].slice(-5),
+        })
+      },
       hasPendingReply: () => this.pendingReplies.has(key),
+      getPendingReply: () => this.pendingReplies.get(key),
       onLlmRetry: (event) => this.deps.onLlmRetry?.(key, event),
       onEpisodeEnd: () => this.lastActiveAtMs.set(key, this.deps.now().getTime()),
       onToolFinished: (event, readOnly) => this.idleReviewReads.get(key)?.record(event, readOnly),

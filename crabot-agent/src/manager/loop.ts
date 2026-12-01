@@ -98,6 +98,55 @@ const VOICE_ASSISTANT_TEXT_END_TURN_REMINDER = '[系统提醒] 刚才标签外�
   + '回复当前语音会话不要调用 send_message；向其它渠道投递仍使用通讯工具。'
 
 const DAILY_REFLECTION_ASSISTANT_TEXT_END_TURN_REMINDER = '[系统提醒] 你刚才直接输出的文字只留在系统内部；需要人类看到的新摘要通过 send_daily_reflection_summary 发送到 Admin Web 系统任务线程。内部总结或已成功发送的摘要不再发送。\n'
+
+const MAX_PREEMPTED_DRAFT_CHARS = 500
+const MAX_PENDING_REPLY_SUMMARIES = 5
+
+export interface PendingReplyInputSummary {
+  readonly sender?: string
+  readonly preview: string
+  readonly at: string
+}
+
+export interface PendingReplyObligation {
+  readonly epoch: number
+  readonly inputs: ReadonlyArray<PendingReplyInputSummary>
+}
+
+function truncateCodePoints(text: string, maxChars: number): string {
+  const trimmed = text.trim()
+  const chars = Array.from(trimmed)
+  return chars.length > maxChars ? `${chars.slice(0, maxChars).join('')}…` : trimmed
+}
+
+function buildAssistantTextEndTurnReminder(
+  baseReminder: string,
+  inputs: ReadonlyArray<PendingReplyInputSummary>,
+  draft?: { readonly text: string; readonly turnNumber: number },
+  isVoice = false,
+): string {
+  const sections = [baseReminder]
+  if (inputs.length > 0) {
+    const lines = inputs.slice(-MAX_PENDING_REPLY_SUMMARIES).map((item) =>
+      `- ${item.at}${item.sender ? ` ${item.sender}` : ''}：${item.preview}`,
+    )
+    const deliveryHint = isVoice
+      ? '收到以下消息后尚未在当前语音会话完整播报回复'
+      : '收到以下消息后尚未通过 send_message 回复当前会话'
+    sections.push(`当前待回复的人类消息（${deliveryHint}）：\n${lines.join('\n')}`)
+  }
+  if (draft) {
+    const actionHint = isVoice
+      ? '上述草稿和标签外普通文本不会播报；若仍需回应人类，请输出完整 <voice_reply>...</voice_reply>，否则直接结束即可。'
+      : '上述草稿和普通文本均未送达人类；若仍需向人类回复，请显式调用 send_message 发送，否则直接结束即可。'
+    sections.push(
+      `先前被并发事件打断、尚未送达人类的第 ${draft.turnNumber} 轮纯文本草稿：\n`
+      + `「${draft.text}」\n`
+      + actionHint,
+    )
+  }
+  return sections.join('\n\n')
+}
   + '摘要投递不代表周期完成。有可推进事项就继续；没有其他可推进事项、只缺已派分析结果时，直接结束本轮，不再调用工具；系统会在结果到达后自动恢复执行。周期处理结束时单独调用 finish_daily_reflection，按真实结果申报 completed 或 partial，列明未完成事项。'
 const POST_SEND_ACTION_RECHECK_PROMPT = '[系统复核] 你刚才发出的消息标记为“随后新建 Worker”，但系统尚未观察到成功的 spawn_worker。\n'
   + '请根据真实意图重新确认：若仍需新建 Worker，现在调用 spawn_worker；若刚才只是讨论、无需派发，或字段误填，直接结束即可。\n'
@@ -320,9 +369,11 @@ export interface ManagerLoopDeps {
    */
   readonly timezone?: () => string
   /** 新的直接人类消息已被当前 Manager 接受；待回复状态由 Registry 跨 Loop 持有。 */
-  readonly markPendingReply: () => void
+  readonly markPendingReply: (inputs?: ReadonlyArray<PendingReplyInputSummary>) => void
   /** 当前会话是否仍欠人类一次标准 send_message 回复。 */
   readonly hasPendingReply: () => boolean
+  /** 当前待回复义务批次与摘要（缺省时由 ManagerLoop 本地状态兜底，兼容旧测试桩）。 */
+  readonly getPendingReply?: () => PendingReplyObligation | undefined
   readonly onEpisodeEnd?: (result: EpisodeResult) => void
   readonly onLlmRetry?: (event: Extract<import('../engine/types.js').LiveProgressEvent, { type: 'llm_retry' }>) => void
   /**
@@ -418,6 +469,9 @@ export class ManagerLoop {
   private currentToolProfile: ManagerToolProfile | undefined
   /** 本 episode 是否包含新的直接人类输入；决定 silent end_turn 是否受待回复义务约束。 */
   private episodeHasDirectHumanInput = false
+  private currentSessionDeliveryCount = 0
+  private localPendingReplyEpoch = 0
+  private localPendingReplyInputs: PendingReplyInputSummary[] = []
   /** 工具渐进加载状态只属于当前 episode，绝不跨 episode 或重启继承。 */
   private currentToolFaceState: ManagerToolFaceState | undefined
   private readonly deferredSettleHooks = new Map<TimedWakeEnvelope, (result: EpisodeResult) => void>()
@@ -502,6 +556,17 @@ export class ManagerLoop {
     if (this.currentTraceId !== undefined) {
       this.successfulSendMessageTargetsInCurrentEpisode.add(`${target.channel_id}\u0000${target.session_id}`)
     }
+    const current = splitManagerKey(this.deps.key)
+    if (target.channel_id === current.channelId && target.session_id === current.sessionId) {
+      this.currentSessionDeliveryCount += 1
+      this.localPendingReplyInputs = []
+    }
+  }
+
+  private openPendingReply(inputs: ReadonlyArray<PendingReplyInputSummary>): void {
+    this.localPendingReplyEpoch += 1
+    this.localPendingReplyInputs = [...this.localPendingReplyInputs, ...inputs].slice(-MAX_PENDING_REPLY_SUMMARIES)
+    this.deps.markPendingReply(inputs)
   }
 
   sessionChannelsFor(sessionId: string): ReadonlySet<string> | undefined {
@@ -867,9 +932,10 @@ export class ManagerLoop {
       if (!this.adminChatClaims.has(id)) this.adminChatClaims.set(id, 'unclaimed')
     }
     if (newEntries.length === 0) return
-    if (this.hasDirectHumanInput(envelope.wake, newEntries.map(({ message }) => message))) {
+    const admittedMessages = newEntries.map(({ message }) => message)
+    if (this.hasDirectHumanInput(envelope.wake, admittedMessages)) {
       this.episodeHasDirectHumanInput = true
-      this.deps.markPendingReply()
+      this.openPendingReply(this.directHumanInputSummaries(envelope.wake, admittedMessages))
     }
     for (const { message } of newEntries) this.knownCommittedHumanIds.add(message.platform_message_id)
     const projected = isHumanWake(envelope.wake)
@@ -912,15 +978,27 @@ export class ManagerLoop {
    * 区分“直呼”和“后台补齐”；这里按消息语义判定。引用判定依赖 `prepareHumanWake`
    * 预拉并缓存的 quoted identity（registry 在唤醒和 episode 中途注入前都会先 prepare）。
    */
-  private hasDirectHumanInput(wake: WakeEvent, messages: ReadonlyArray<ChannelMessage>): boolean {
-    if (wake.kind === 'human_messages') return messages.length > 0
+  private isDirectHumanMessage(wake: WakeEvent, message: ChannelMessage): boolean {
+    if (wake.kind === 'human_messages') return true
     if (wake.kind !== 'attention_flush') return false
-    return messages.some((message) => {
-      if (message.features.is_mention_crab) return true
-      const quotedId = message.features.quote_message_id ?? message.features.reply_to_message_id
-      if (quotedId === undefined) return false
-      return this.quotedByMessage.get(message)?.get(quotedId)?.identity === 'assistant'
-    })
+    if (message.features.is_mention_crab) return true
+    const quotedId = message.features.quote_message_id ?? message.features.reply_to_message_id
+    if (quotedId === undefined) return false
+    return this.quotedByMessage.get(message)?.get(quotedId)?.identity === 'assistant'
+  }
+
+  private hasDirectHumanInput(wake: WakeEvent, messages: ReadonlyArray<ChannelMessage>): boolean {
+    return messages.some((message) => this.isDirectHumanMessage(wake, message))
+  }
+
+  private directHumanInputSummaries(wake: WakeEvent, messages: ReadonlyArray<ChannelMessage>): PendingReplyInputSummary[] {
+    return messages
+      .filter((message) => this.isDirectHumanMessage(wake, message))
+      .map((message) => ({
+        ...(message.sender.platform_display_name ? { sender: message.sender.platform_display_name } : {}),
+        preview: messagePreview(message),
+        at: message.platform_timestamp,
+      }))
   }
 
   /** Frozen quote projection and ingress time keep mailbox/retry rendering deterministic. */
@@ -1069,6 +1147,7 @@ export class ManagerLoop {
         messageCount: 0,
         humanMessages: protectedTailStart < 0 ? [] : restoredRecent.slice(protectedTailStart),
         hasNewDirectHumanMessages: false,
+        directHumanInputs: [] as PendingReplyInputSummary[],
         currentHumanEnvelope: undefined,
       } : await this.commitHumanInputs(
         await this.deps.store.load(this.deps.key),
@@ -1108,7 +1187,9 @@ export class ManagerLoop {
       committedHumanMessages = committed.messageCount
       humanInputsCommitted = true
       this.recordHumanInputs(committed.humanInputEnvelopes)
-      if (committed.hasNewDirectHumanMessages || envelope?.voice_turn_id) this.deps.markPendingReply()
+      if (committed.hasNewDirectHumanMessages || envelope?.voice_turn_id) {
+        this.openPendingReply(committed.directHumanInputs)
+      }
       // 已提交人类消息 id 的内存镜像:mid-episode 注入的投影判定用它(同步、无 store I/O)
       this.knownCommittedHumanIds = new Set(state.committedHumanMessageIds ?? [])
       if (committed.currentHumanEnvelope) {
@@ -1673,12 +1754,14 @@ export class ManagerLoop {
     readonly humanMessages: ReadonlyArray<EngineMessage>
     readonly messageCount: number
     readonly hasNewDirectHumanMessages: boolean
+    readonly directHumanInputs: ReadonlyArray<PendingReplyInputSummary>
     readonly currentHumanEnvelope?: TimedWakeEnvelope
   }> {
     const committedIds = new Set(state.committedHumanMessageIds ?? [])
     const committedMessages: EngineMessage[] = []
     const humanInputEnvelopes: TimedWakeEnvelope[] = []
     const newImageRefs: ManagerImageRef[] = []
+    const directHumanInputs: PendingReplyInputSummary[] = []
     let hasNewDirectHumanMessages = false
     let currentHumanEnvelope: TimedWakeEnvelope | undefined
 
@@ -1690,7 +1773,11 @@ export class ManagerLoop {
       if (newEntries.length === 0) continue
 
       await this.prepareHumanWake(envelope)
-      if (this.hasDirectHumanInput(envelope.wake, newEntries.map(({ message }) => message))) hasNewDirectHumanMessages = true
+      const admittedMessages = newEntries.map(({ message }) => message)
+      if (this.hasDirectHumanInput(envelope.wake, admittedMessages)) {
+        hasNewDirectHumanMessages = true
+        directHumanInputs.push(...this.directHumanInputSummaries(envelope.wake, admittedMessages))
+      }
       for (const { message } of newEntries) committedIds.add(message.platform_message_id)
       const projected = projectHumanEnvelope(envelope, newEntries)
       if (projected.voice_reply_context) this.currentVoiceReplyContext = projected.voice_reply_context
@@ -1707,7 +1794,7 @@ export class ManagerLoop {
     }
 
     if (committedMessages.length === 0) {
-      return { state, humanInputEnvelopes: [], humanMessages: [], messageCount: 0, hasNewDirectHumanMessages: false }
+      return { state, humanInputEnvelopes: [], humanMessages: [], messageCount: 0, hasNewDirectHumanMessages: false, directHumanInputs: [] }
     }
 
     const next: ManagerSessionState = {
@@ -1725,6 +1812,7 @@ export class ManagerLoop {
       humanInputEnvelopes,
       messageCount: committedMessages.length,
       hasNewDirectHumanMessages,
+      directHumanInputs,
       currentHumanEnvelope,
     }
   }
@@ -2398,7 +2486,9 @@ export class ManagerLoop {
     readonly admittedContextEnvelopes: ReadonlyArray<TimedWakeEnvelope>
   }> {
     this.attemptCounter += 1
-    let assistantTextEndTurnReminderSent = false
+    let lastRemindedPendingReplyEpoch: number | undefined
+    let dailyReflectionReminderSent = false
+    let preemptedDraft: { text: string; turnNumber: number; deliveryCount: number } | undefined
     let compactionSpanId: string | undefined
     let compactionStartedAt = 0
     let hasSummaryMarker = state.rollingSummary !== undefined
@@ -2630,16 +2720,45 @@ export class ManagerLoop {
         const output = this.currentToolFaceState?.catalog?.missingToolOutput(name) ?? 'TOOL_UNAVAILABLE'
         return { output, isError: true, traceMetadata: { tool_error_code: output.split(':')[0] } }
       },
+      onAssistantTextPreempted: ({ assistantText, turnNumber }) => {
+        if (isBuiltinDailyReflection || !this.deps.hasPendingReply()) return
+        if (this.isVoiceConversation && (this.voiceOutput?.committed || !this.voiceReplyContext)) return
+        const excerpt = truncateCodePoints(assistantText, MAX_PREEMPTED_DRAFT_CHARS)
+        if (!excerpt) return
+        preemptedDraft = { text: excerpt, turnNumber, deliveryCount: this.currentSessionDeliveryCount }
+      },
       assistantTextEndTurnHandler: async () => {
-        if (this.isVoiceConversation && (this.voiceOutput?.committed || !this.voiceReplyContext)) return { kind: 'complete' as const }
-        if (assistantTextEndTurnReminderSent) return { kind: 'complete' as const }
-        if (!isBuiltinDailyReflection && !this.deps.hasPendingReply()) return { kind: 'complete' as const }
-        assistantTextEndTurnReminderSent = true
+        if (this.isVoiceConversation && (this.voiceOutput?.committed || !this.voiceReplyContext)) {
+          preemptedDraft = undefined
+          return { kind: 'complete' as const }
+        }
+        if (isBuiltinDailyReflection) {
+          if (dailyReflectionReminderSent) return { kind: 'complete' as const }
+          dailyReflectionReminderSent = true
+          return { kind: 'inject' as const, text: DAILY_REFLECTION_ASSISTANT_TEXT_END_TURN_REMINDER }
+        }
+        if (!this.deps.hasPendingReply()) {
+          preemptedDraft = undefined
+          return { kind: 'complete' as const }
+        }
+        const obligation = this.deps.getPendingReply?.() ?? {
+          epoch: this.localPendingReplyEpoch,
+          inputs: this.localPendingReplyInputs,
+        }
+        if (lastRemindedPendingReplyEpoch === obligation.epoch) {
+          return { kind: 'complete' as const }
+        }
+        lastRemindedPendingReplyEpoch = obligation.epoch
+        const activeDraft = preemptedDraft && preemptedDraft.deliveryCount === this.currentSessionDeliveryCount
+          ? preemptedDraft
+          : undefined
+        preemptedDraft = undefined
+        const baseReminder = this.isVoiceConversation
+          ? VOICE_ASSISTANT_TEXT_END_TURN_REMINDER
+          : ASSISTANT_TEXT_END_TURN_REMINDER
         return {
           kind: 'inject' as const,
-          text: isBuiltinDailyReflection
-            ? DAILY_REFLECTION_ASSISTANT_TEXT_END_TURN_REMINDER
-            : this.isVoiceConversation ? VOICE_ASSISTANT_TEXT_END_TURN_REMINDER : ASSISTANT_TEXT_END_TURN_REMINDER,
+          text: buildAssistantTextEndTurnReminder(baseReminder, obligation.inputs, activeDraft, this.isVoiceConversation),
         }
       },
       endTurnGate: async () => this.takeSpawnRecheckPrompt(),

@@ -556,6 +556,14 @@ export interface EngineOptions {
     | { readonly kind: 'inject'; readonly text: string }
   >
   /**
+   * 非空 assistant text end_turn 被并发进入 humanMessageQueue 的输入抢占进入下一轮时触发；
+   * 仅作宿主观察与草稿暂存，不改变 Engine 抢占继续下一轮的语义。
+   */
+  readonly onAssistantTextPreempted?: (event: {
+    readonly assistantText: string
+    readonly turnNumber: number
+  }) => void
+  /**
    * 抑制 forced_summary 注入的判定回调。返回 true → engine 跳过 silent end_turn 的
    * forced_summary 兜底机制，直接接受 silent end_turn 作为正常完成态。
    *

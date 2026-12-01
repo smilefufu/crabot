@@ -1,5 +1,12 @@
 # Crabot 项目进度
 
+### Manager 待回复义务并发抢占与多批次限流修复（2026-12-01，分支 fix/pending-reply-edge-gaps，待 PR 评审，未部署）
+
+- 现象与根因：即使补齐群聊 `attention_flush` `@`/引用建立 `pendingReplies`，仍存在两处边缘遗漏：（1）Turn 1 纯文本 `end_turn` 若恰被 `mailbox` 新事件（如 `worker_event`）抢占进入 Turn 2，`query-loop.ts` 会直接 `drainPending` 并 `continue`，跳过 Turn 1 提醒，Turn 2 以内部备注或跨回合静默结束时不再挽回；（2）`loop.ts` 的 `assistantTextEndTurnReminderSent` 为每 episode 单布尔值，长对话同 episode 运行中新入站直接人类消息无二次兜底。
+- 改动：`engine/types.ts` 与 `engine/query-loop.ts` 新增 `onAssistantTextPreempted` 及抢占后静默/终态 `end_turn` 复核衔接；`registry.ts` 与 `loop.ts` 将 `pendingReplies` 升级为单调 `epoch` 批次与最近 5 条人类输入摘要，按当前会话 `epoch` 至多提醒 1 次并附带被抢占未发送纯文本草稿（500 字截断，向当前会话成功外发即失效，旁观/重复/`worker_event` 不递增 `epoch`）。
+- 协议与文档：`protocol-agent-v3.md` v3.23.3 §4.1、spec `2026-12-01-manager-pending-reply-edge-gaps-design.md`（`crabot-docs` `9e38cfb`）。
+- 验证：Agent `tsc --noEmit` 0 错；`query-loop-end-turn-supplement` 4/4、`query-loop` 66/66、`loop` 164/164、`manager-integration` 7/7、`registry` 96/98（2 项为同机 `main` 既有 Memory 每日反思夹具基线失败）。未合并、未部署。
+
 ### 派工语义复核范围澄清与分层熔断门（2026-12-01，分支 feat/delegation-review-scope-and-gate，待 PR 评审，未部署）
 
 - 现象与根因：192.168.28.250 3 天生产数据（338 episodes / 644 次复核）中 11/17 次 `gate_closed:budget` 属无辜连坐（其中 4 次 5/5 全 `allow`）；94.4% 派工为纯串行单调用，`2026-11-10` 复核提示词易把“未同批列出其它独立任务”误判为遗漏并触发乒乓拒绝，300K 上下文下 `originalSource` 前置还导致前缀缓存击穿与高延迟。

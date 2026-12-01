@@ -3367,6 +3367,195 @@ describe('ManagerLoop', () => {
       expect(calls).toHaveLength(2)
       expect(JSON.stringify(calls[1].messages)).toContain('send_daily_reflection_summary')
     })
+
+    it('Turn 1 纯文本被并发 worker_event 抢占，Turn 2 输出内部备注时提醒附带待回复消息与未发出草稿', async () => {
+      const { adapter, calls, queue } = makeAdapter({ autoSettleAssistantTextReminder: false })
+      let epoch = 0
+      let inputs: Array<{ readonly sender?: string; readonly preview: string; readonly at: string }> = []
+      let sent = 0
+      let loop: ManagerLoop
+      let preempted = false
+      queue.push(
+        { text: '这是给用户的完整答复草稿', stopReason: 'end_turn' },
+        { text: '已内部确认 worker 状态', stopReason: 'end_turn' },
+        { toolCalls: [{ name: 'send_message', id: 'send-1', input: { content: '这是给用户的完整答复草稿' } }], stopReason: 'tool_use' },
+        { stopReason: 'end_turn' },
+      )
+      const preemptingAdapter: LLMAdapter = {
+        async *stream(params) {
+          if (!preempted) {
+            preempted = true
+            loop.enqueueDuringEpisode(workerEventWake('w-bg'))
+          }
+          yield* adapter.stream(params)
+        },
+        updateConfig: () => {},
+      }
+      loop = new ManagerLoop(baseDeps({
+        store,
+        adapter: preemptingAdapter,
+        markPendingReply: (batch = []) => { epoch += 1; inputs = [...inputs, ...batch].slice(-5) },
+        hasPendingReply: () => epoch > 0 && sent === 0,
+        getPendingReply: () => epoch > 0 && sent === 0 ? { epoch, inputs } : undefined,
+        toolFace: () => [defineTool({
+          name: 'send_message',
+          description: 'send',
+          inputSchema: { type: 'object', properties: { content: { type: 'string' } } },
+          call: async () => { sent += 1; return { output: 'sent' } },
+        })],
+      }))
+
+      const result = await loop.wakeUp(timed({ kind: 'human_messages', messages: [makeChannelMessage('请回答我')] }))
+
+      expect(result.repliedToHuman).toBe(true)
+      expect(sent).toBe(1)
+      expect(calls).toHaveLength(4)
+      const reminderPayload = JSON.stringify(calls[2].messages)
+      expect(reminderPayload).toContain('[系统提醒] 你刚才直接输出了一段文字')
+      expect(reminderPayload).toContain('请回答我')
+      expect(reminderPayload).toContain('这是给用户的完整答复草稿')
+    })
+
+    it('跨回合 worker_event 中 Turn 1 纯文本被抢占且 Turn 2 静默结束，仍提醒附带草稿并可补发', async () => {
+      const { adapter, calls, queue } = makeAdapter({ autoSettleAssistantTextReminder: false })
+      let pending = true
+      let sent = 0
+      let loop: ManagerLoop
+      let preempted = false
+      queue.push(
+        { text: '跨回合草稿结论', stopReason: 'end_turn' },
+        { stopReason: 'end_turn' },
+        { toolCalls: [{ name: 'send_message', id: 'send-1', input: { content: '跨回合草稿结论' } }], stopReason: 'tool_use' },
+        { stopReason: 'end_turn' },
+      )
+      const preemptingAdapter: LLMAdapter = {
+        async *stream(params) {
+          if (!preempted) {
+            preempted = true
+            loop.enqueueDuringEpisode(workerEventWake('w-cross-2'))
+          }
+          yield* adapter.stream(params)
+        },
+        updateConfig: () => {},
+      }
+      loop = new ManagerLoop(baseDeps({
+        store,
+        adapter: preemptingAdapter,
+        hasPendingReply: () => pending,
+        getPendingReply: () => pending ? { epoch: 7, inputs: [{ sender: '张三', preview: '查一下故障', at: '2026-12-01T10:00:00Z' }] } : undefined,
+        toolFace: () => [defineTool({
+          name: 'send_message',
+          description: 'send',
+          inputSchema: { type: 'object', properties: { content: { type: 'string' } } },
+          call: async () => { sent += 1; pending = false; return { output: 'sent' } },
+        })],
+      }))
+
+      const result = await loop.wakeUp(workerEventWake('w-cross-1'))
+
+      expect(result.repliedToHuman).toBe(true)
+      expect(sent).toBe(1)
+      expect(calls).toHaveLength(4)
+      const reminderPayload = JSON.stringify(calls[2].messages)
+      expect(reminderPayload).toContain('查一下故障')
+      expect(reminderPayload).toContain('跨回合草稿结论')
+    })
+
+    it('Turn 1 草稿被抢占后 Turn 2 主动向当前会话 send_message，清空草稿且不再提醒', async () => {
+      const { adapter, calls, queue } = makeAdapter({ autoSettleAssistantTextReminder: false })
+      let pending = true
+      let loop: ManagerLoop
+      let preempted = false
+      queue.push(
+        { text: '草稿前文', stopReason: 'end_turn' },
+        { toolCalls: [{ name: 'send_message', id: 'send-1', input: { content: '已正式发送' } }], stopReason: 'tool_use' },
+        { text: '内部确认', stopReason: 'end_turn' },
+      )
+      const preemptingAdapter: LLMAdapter = {
+        async *stream(params) {
+          if (!preempted) {
+            preempted = true
+            loop.enqueueDuringEpisode(workerEventWake('w-bg'))
+          }
+          yield* adapter.stream(params)
+        },
+        updateConfig: () => {},
+      }
+      loop = new ManagerLoop(baseDeps({
+        store,
+        adapter: preemptingAdapter,
+        hasPendingReply: () => pending,
+        toolFace: () => [defineTool({
+          name: 'send_message',
+          description: 'send',
+          inputSchema: { type: 'object', properties: { content: { type: 'string' } } },
+          call: async () => {
+            loop.recordSuccessfulSendMessage({ channel_id: 'wechat', session_id: 'sess-loop' })
+            pending = false
+            return { output: 'sent' }
+          },
+        })],
+      }))
+
+      const result = await loop.wakeUp(timed({ kind: 'human_messages', messages: [makeChannelMessage('问个事')] }))
+
+      expect(result.repliedToHuman).toBe(true)
+      expect(calls).toHaveLength(3)
+      expect(JSON.stringify(calls)).not.toContain('[系统提醒]')
+    })
+
+    it('同一长 episode 中首批限提醒 1 次；运行中新直接人类输入递增义务批次后恢复兜底', async () => {
+      const { adapter, calls, queue } = makeAdapter({ autoSettleAssistantTextReminder: false })
+      let epoch = 0
+      let inputs: Array<{ readonly sender?: string; readonly preview: string; readonly at: string }> = []
+      let loop: ManagerLoop
+      let stage = 0
+      const msg1 = makeChannelMessage('第一个问题')
+      const msg2 = makeChannelMessage('第二个问题')
+      queue.push(
+        { text: '首批误输出文字', stopReason: 'end_turn' },
+        { text: '收到提醒仍未发且未收到新消息，不应再提醒', stopReason: 'end_turn' },
+        { text: '新批次也误输出文字', stopReason: 'end_turn' },
+        { toolCalls: [{ name: 'send_message', id: 'send-2', input: { content: '正式发送答复' } }], stopReason: 'tool_use' },
+        { stopReason: 'end_turn' },
+      )
+      const injectingAdapter: LLMAdapter = {
+        async *stream(params) {
+          stage += 1
+          if (stage === 2) {
+            // 仅旁观与 worker_event 不得递增 epoch；随后真正新人类消息才递增 epoch
+            loop.enqueueHumanWakeDuringActiveEpisode(timed({ kind: 'attention_flush', messages: [makeGroupMessage('旁观闲聊')] }))
+            loop.enqueueHumanWakeDuringActiveEpisode(timed({ kind: 'human_messages', messages: [msg1] }))
+            expect(epoch).toBe(1)
+            loop.enqueueHumanWakeDuringActiveEpisode(timed({ kind: 'human_messages', messages: [msg2] }))
+            expect(epoch).toBe(2)
+          }
+          yield* adapter.stream(params)
+        },
+        updateConfig: () => {},
+      }
+      loop = new ManagerLoop(baseDeps({
+        store,
+        adapter: injectingAdapter,
+        markPendingReply: (batch = []) => { epoch += 1; inputs = [...inputs, ...batch].slice(-5) },
+        hasPendingReply: () => epoch > 0,
+        getPendingReply: () => epoch > 0 ? { epoch, inputs } : undefined,
+        toolFace: () => [defineTool({
+          name: 'send_message',
+          description: 'send',
+          inputSchema: { type: 'object', properties: { content: { type: 'string' } } },
+          call: async () => ({ output: 'sent' }),
+        })],
+      }))
+
+      await loop.wakeUp(timed({ kind: 'human_messages', messages: [msg1] }))
+
+      expect(epoch).toBe(2)
+      const reminderCalls = calls.filter(isAssistantTextEndTurnReminder)
+      expect(reminderCalls).toHaveLength(2)
+      const secondReminderText = String(reminderCalls[1].messages[reminderCalls[1].messages.length - 1].content)
+      expect(secondReminderText).toContain('第二个问题')
+    })
   })
 
   it('manager 收到提醒后的下一次文字 end_turn 不再重复提醒', async () => {

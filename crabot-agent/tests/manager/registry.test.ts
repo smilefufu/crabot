@@ -1033,6 +1033,62 @@ describe('ManagerRegistry', () => {
       expect(secondAdapter.calls).toHaveLength(1)
       expect(secondAdapter.calls.filter(isAssistantTextEndTurnReminder)).toHaveLength(0)
     })
+
+    it('待回复义务保留最近 5 条摘要跨 Loop 回收，新批次递增 epoch，发送当前会话后清除', async () => {
+      const { adapter, queue, calls } = makeAdapter()
+      const key = 'wechat::reply-epoch-list' as ManagerKey
+      let nowMs = Date.parse('2026-01-01T00:00:00.000Z')
+      const registry = new ManagerRegistry(baseRegistryDeps({
+        adapter,
+        now: () => new Date(nowMs),
+        ledger: fakeLedger({ 'w-epoch': makeLedgerWorker('w-epoch', key) }),
+        toolFace: deliveryToolFace(),
+      }))
+
+      for (let i = 1; i <= 6; i++) {
+        queue.push({ stopReason: 'end_turn' }, { stopReason: 'end_turn' }, { stopReason: 'end_turn' }, { stopReason: 'end_turn' })
+        await registry.routeHumanMessages('wechat', 'reply-epoch-list', [makeChannelMessage(`问题-${i}`)])
+      }
+
+      nowMs += 10_000
+      expect(registry.evictIdle(1_000, nowMs)).toBe(1)
+
+      queue.push({ text: '回收后跨回合总结', stopReason: 'end_turn' })
+      await registry.routeWorkerEvent({
+        ts: '2026-01-01T00:00:10.000Z',
+        kind: 'exited',
+        worker_id: 'w-epoch',
+        seq: 1,
+      })
+
+      const reminder = calls.find(isAssistantTextEndTurnReminder)!
+      expect(reminder).toBeDefined()
+      const text = String(reminder.messages[reminder.messages.length - 1].content)
+      expect(text).not.toContain('问题-1')
+      for (let i = 2; i <= 6; i++) expect(text).toContain(`问题-${i}`)
+
+      // 发送到当前会话后清除义务与摘要
+      queue.push(
+        { toolCalls: [{ name: 'send_message', id: 'send-clear', input: { channel_id: 'wechat', session_id: 'reply-epoch-list' } }], stopReason: 'tool_use' },
+        { stopReason: 'end_turn' },
+      )
+      await registry.routeWorkerEvent({
+        ts: '2026-01-01T00:00:20.000Z',
+        kind: 'state_changed',
+        worker_id: 'w-epoch',
+        seq: 2,
+      })
+
+      const callsBeforeInternal = calls.length
+      queue.push({ text: '已清除后的纯内部日志', stopReason: 'end_turn' })
+      await registry.routeWorkerEvent({
+        ts: '2026-01-01T00:00:30.000Z',
+        kind: 'state_changed',
+        worker_id: 'w-epoch',
+        seq: 3,
+      })
+      expect(calls.length - callsBeforeInternal).toBe(1)
+    })
   })
 
   it('routeOperationNotification: turn_completed 等非 activity 通知同样注入 task_id / trigger_type(detail 形态与通道无关)', async () => {
