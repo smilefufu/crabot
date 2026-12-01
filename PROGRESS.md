@@ -10,29 +10,36 @@
 - 协议与文档：`protocol-agent-v3.md` v3.23.4、`protocol-admin.md` v0.5.12、spec `2026-12-01-daily-reflection-bounded-deterministic-design.md`（`crabot-docs` `d4a8924`）。
 - 验证：`crabot-agent` `tsc --noEmit` 0 错，`daily-reflection.test.ts` 75/75、`daily-reflection-evidence.test.ts` 39/39、`daily-reflection-pagination.test.ts` 15/15 全通过；`crabot-admin` `tsc --noEmit` 0 错，`daily-reflection-completion.test.ts` 11/11、`task-schedule.test.ts` 45/45 全通过。未部署。
 
-### Manager 对话与操作连续时间流、精确未回复标记与静默唤醒折叠（2026-12-01，分支 feat/manager-continuous-timeline，待 PR 评审，未部署）
+### 桌面包 desktop.39-local 构建并部署本机（2026-12-01，main `02aa87e8`，已安装）
+
+- 内容：包含 #271（Manager 连续时间流、未回复标记、静默唤醒折叠）、#270（派工复核范围澄清与分层熔断）及 2026-11-30「待回复义务补齐群聊直接交互与 silent end_turn」修复。
+- 构建：`0.1.0-desktop.39-local` 未签名单层候选，EXE 564,667,866 字节，SHA-256 `634b19385cae0d9bb434edd98f69e459ffa5746c873c4fd19e539af024e7ced0`，位于 `.desktop-build/manual-39/installer-dist/distribution/`；stage-core 记录 commit `02aa87e8`、`source_dirty=false`。
+- 安装验证：`crabot stop` 后按精确 PID 结束 4 个残留 GUI，`/S` 静默安装成功；`program/core/core-release.json` 为 39；GUI 启动后 admin/agent/memory/slack 四模块 running/healthy、PID 稳定，Admin UI HTTP 200；安装后的 agent dist 含 `closed_reason`/`target_stalled`/`replies`，web bundle 含「显示静默后台唤醒」等新文案；无新增 `promoted-exit registry update failed`（现存记录均为 11-29 历史）。
+- 观察（非本次改动）：`rea` MCP 因随包 Node 22.22.3 低于其要求的 22.23.4 连接失败。
+
+### Manager 对话与操作连续时间流、精确未回复标记与静默唤醒折叠（2026-12-01，PR #271，已合并，已部署 desktop.39-local）
 
 - 现象与目标：原「对话与操作」页面把技术分段的 `episode` 当主视觉容器并以 `groupEpisodes`/`WorkerProgress` 按 `spawn` 因果树多层折叠，长任务跨多个 `episode` 时割裂难读，无法区分需回复消息是否已确认送达回复，且大量静默后台巡检挤占首屏。
 - 改动：
   - 服务端投影与追踪：`trace-types.ts`、`trace-store.ts`、`loop.ts` 为 `ManagerEpisodeHumanInput` 新增可选 `requires_reply`（复用 `isDirectHumanMessage` 对私聊和群 `@`/引用置 `true`，旁观群消息置 `false`）；`episode-projection.ts` 新增按 `sent_at` 升序收集已核实回复的 `replies[]`（兼容保留 `reply_excerpt`/`latest_reply_excerpt`/`latest_reply_at` 并在 `withCausalParent` 同步透传）。
   - 前端连续时间流：`agent-observability.ts`、`ManagerDetail.tsx`、`ManagerDetail.css` 移除 `groupEpisodes`/`WorkerProgress`/`EpisodeActivity` 因果套娃，用 `buildContinuousTimeline` 将人类消息、在途排队/处理中消息、已确认/历史回复、主控操作、运行中进度和失败展开为最新在上的连续事件流（`episode` 降级为 `ep · <shortId>` + 「查看技术详情」）；新增 `computeUnrepliedHumanIds` 在 `requires_reply` 已结束且本回合及下条需回复消息前无已核实回复时标出「未回复」（运行中、旁观、旧 `attention_flush` 及第 2 页顶部无更晚同页边界时保守不标）；连续静默 `completed` 后台唤醒（`schedule`/`system`/`worker_event` 且无人类输入/回复/操作）默认合并为可局部展开的摘要行，流标题栏提供「显示静默后台唤醒（N）」开关，非静默 `worker_event` 绝不折叠。
 - 协议与文档：`protocol-agent-v3.md` v3.23.3、`protocol-admin.md` v0.5.11、spec `2026-12-01-manager-continuous-timeline-ui-design.md`（`crabot-docs` `9e38cfb`）。
-- 验证：Agent `tsc --noEmit` 0 错，`episode-projection.test.ts` 15/15、`manager-trace.test.ts` 14/14、`loop.test.ts` 160/160、`manager-integration.test.ts` 7/7 全部通过，`loop-trace.test.ts` 22/24 通过（含新增 `requires_reply` 持久化回归，其余 2 项为 `origin/main` 既有 `first.next_cursor` 旧失败）；Admin Web `ManagerActivity.test.tsx` 4/4、`ManagersView.test.tsx` 27/27 全通过，Web `pnpm build` 通过。未部署。
+- 验证：Agent `tsc --noEmit` 0 错，`episode-projection.test.ts` 15/15、`manager-trace.test.ts` 14/14、`loop.test.ts` 160/160、`manager-integration.test.ts` 7/7 全部通过，`loop-trace.test.ts` 22/24 通过（含新增 `requires_reply` 持久化回归，其余 2 项为 `origin/main` 既有 `first.next_cursor` 旧失败）；Admin Web `ManagerActivity.test.tsx` 4/4、`ManagersView.test.tsx` 27/27 全通过，Web `pnpm build` 通过。已合并 #271 并部署 desktop.39-local。
 
-### 派工语义复核范围澄清与分层熔断门（2026-12-01，分支 feat/delegation-review-scope-and-gate，待 PR 评审，未部署）
+### 派工语义复核范围澄清与分层熔断门（2026-12-01，PR #270，已合并，已部署 desktop.39-local）
 
 - 现象与根因：192.168.28.250 3 天生产数据（338 episodes / 644 次复核）中 11/17 次 `gate_closed:budget` 属无辜连坐（其中 4 次 5/5 全 `allow`）；94.4% 派工为纯串行单调用，`2026-11-10` 复核提示词易把“未同批列出其它独立任务”误判为遗漏并触发乒乓拒绝，300K 上下文下 `originalSource` 前置还导致前缀缓存击穿与高延迟。
 - 改动：按已确认 Spec（1–10）实施——`delegation-review-prompt.ts` 明确兼容纯串行单调用、先停后派交接与先查后改，保留任务内缺漏/主动缩窄/多任务漏项/事实基线错/重叠写入冲突拦截（JSON schema 不变）；`delegation-review.ts` 移除 5 次总配额，改为 `repeat_batch(2)` / `target_stalled(3)` / `episode_reject_limit(8)` / `interface_unavailable(3)` 分层熔断与独立技术失败计数，修复 `technical_error` 污染 `batchRejects` 与输入失效后泄漏过期 `verdict`，重排 `buildSnapshot` 键序保 300K 前缀缓存，回执新增 `closed_reason` 并禁用“额度/配额”措辞；`loop.ts` 跨主 attempt 与 post-send continuation 共享同一复核门；保留 `2026-11-10` 冻结基线并新增 `2026-12-01` prompt 基线。
 - 协议与文档：`protocol-agent-v3.md` v3.23.2（`crabot-docs` `ff3b6ad`）、spec `2026-12-01-delegation-review-scope-and-gate-design.md`（`crabot-docs` `213c301`）。
-- 验证：本地 5 套件 254 项全过（`delegation-review` 20、`loop` 160、`evaluated-workflows` 3、`manager-integration` 7、`rpc-handlers` 64），`p5-integration.test.ts` 21/22（1 项为 `main` `9a04e91a` 既有失败），`2026-11-10/verify.mjs` 通过（mean `85.41`），Agent `tsc --noEmit` 0 错；真实生产 `deepseek-flash` 6 案例 A/B 定向重放验证单发/乒乓/第 6 项解除误杀且保留缩窄、0-1/3-1 混用、基线错误、BUG-0505 双实现拦截。未部署。
+- 验证：本地 5 套件 254 项全过（`delegation-review` 20、`loop` 160、`evaluated-workflows` 3、`manager-integration` 7、`rpc-handlers` 64），`p5-integration.test.ts` 21/22（1 项为 `main` `9a04e91a` 既有失败），`2026-11-10/verify.mjs` 通过（mean `85.41`），Agent `tsc --noEmit` 0 错；真实生产 `deepseek-flash` 6 案例 A/B 定向重放验证单发/乒乓/第 6 项解除误杀且保留缩窄、0-1/3-1 混用、基线错误、BUG-0505 双实现拦截。已合并 #270 并部署 desktop.39-local。
 
-### Manager 待回复义务补齐群聊直接交互与 silent end_turn（2026-11-30，main `0960d852`，未部署）
+### Manager 待回复义务补齐群聊直接交互与 silent end_turn（2026-11-30，main `0960d852`，已部署 desktop.39-local）
 
 - 现象：本机实例连续两个 episode 收到人类消息后只产出 reasoning 并 `end_turn`，没有任何外发；私聊和群聊 @ 均可能复现。
 - 根因：Manager 的待回复义务只识别 `human_messages`；P7 后群聊 @/引用全部走 `attention_flush`，不建义务。silent `end_turn` 又被 `suppressForcedSummary: () => true` 当作正常完成，文字交付复核只覆盖非空 assistant text。
 - 修复：按消息语义识别直接人类输入（`human_messages`；群聊 `attention_flush` 中 @ Manager 或引用/回复 Manager 消息）。本 episode 含直接输入且义务未清除时，恢复 Engine forced-summary 追问（最多 3 次）；语音会话和缺少 `send_message` 的工具面保持静默完成。纯后台补齐、Worker 事件、Schedule、自省仍可静默收口。
 - 验证：loop 159 项、registry 97 项（其中 2 项为 main 同机基线失败）、bootstrap 55 项、manager-integration/restart-resume/unified-agent 定向套件通过；Agent `tsc --noEmit` 通过。新增私聊 reasoning-only、群聊 @/引用、后台补齐、运行中注入、成功发送清除义务、语音/无工具边界测试；bootstrap 生产装配用例补当前会话确认并同步请求计数。
-- 协议：protocol-agent-v3 3.23.1；2026-09-08 spec 增加 2026-11-30 修订（文档仓 `875774d`）。未构建/安装新桌面包。
+- 协议：protocol-agent-v3 3.23.1；2026-09-08 spec 增加 2026-11-30 修订（文档仓 `875774d`）。已随 desktop.39-local 部署。
 
 ### 非交互子进程静默执行（2026-11-29，main `fef756a6`，已部署 desktop.38-local）
 
