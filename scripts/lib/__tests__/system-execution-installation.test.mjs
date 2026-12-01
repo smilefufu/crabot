@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { writeCoreRelease } from '../core-release.mjs'
 import location from '../cli-location.cjs'
+import { executionBootDiagnostic } from '../execution-install-diagnostics.mjs'
 import { verifySystemExecutionInstallation } from '../system-execution-installation.mjs'
 
 const digest = bytes => createHash('sha256').update(bytes).digest('hex')
@@ -65,6 +66,23 @@ test('returns only fixed current system program references after complete instal
     helper: path.join(f.root, 'crabot-core/dist/execution-linux-resource-helper-main.js') } })
   assert.equal(Object.isFrozen(result), true);assert.equal(Object.isFrozen(result.programs), true)
   assert.equal(fs.existsSync(path.join(f.install, 'state')), false)
+})
+
+test('boot repair classifies a changed sealed image as an installation verification failure', options, async t => {
+  const f = await fixture(t)
+  fs.mkdirSync(path.join(f.root, '.execution-images'))
+  fs.writeFileSync(path.join(f.root, '.execution-images/work.tar'), 'sealed-test-material')
+  await f.reseal()
+  fs.writeFileSync(path.join(f.root, '.execution-images/work.tar'), 'changed-test-material')
+  await assert.rejects(verifySystemExecutionInstallation(f.root), error => {
+    const diagnostic = executionBootDiagnostic(error)
+    assert.match(diagnostic, /当前选中的 system 发行未通过完整性或归属核验/)
+    assert.match(diagnostic, /匹配的完整安装包/)
+    assert.match(diagnostic, /sudo systemctl start crabot-execution-boot.service/)
+    assert.ok(!diagnostic.includes(f.root))
+    assert.doesNotMatch(diagnostic, /changed-test-material/)
+    return true
+  })
 })
 
 for (const damaged of ['writable-import', 'foreign-owner-import', 'writable-directory', 'foreign-ancestor', 'unsearchable-ancestor', 'writable-ancestor', 'foreign-link', 'outside-link', 'changed-bytes', 'missing-controller', 'missing-uid-helper', 'changed-launcher', 'selector-symlink', 'non-system', 'not-selected', 'runtime-node-alias']) {

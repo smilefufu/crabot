@@ -74,8 +74,11 @@ export function executionBootDiagnostic(error) {
     'security_policy', 'anchor', 'engine', 'uplink', 'server', 'control_start'].includes(candidate)
   const stage = recognized ? candidate : 'boot_preflight'
   const reason = Object.hasOwn(bootReasons, error?.install_reason) ? bootReasons[error.install_reason] : ''
+  const repair = error?.code === 'CRABOT_EXECUTION_INSTALLATION_UNVERIFIED'
+    ? '当前选中的 system 发行未通过完整性或归属核验。请核对启用版本及随包镜像，使用匹配的完整安装包恢复发行材料。'
+    : reason + (bootRepairs[stage] ?? repairs[stage])
   const uncertain = error?.code === 'CRABOT_EXECUTION_BOOT_UNKNOWN' ? '原派发结果未知，请先核对本次恢复收据和原实际效果。' : ''
-  return '[crabot-execution-boot] 恢复失败，阶段=' + stage + '。' + reason + (bootRepairs[stage] ?? repairs[stage]) + uncertain
+  return '[crabot-execution-boot] 恢复失败，阶段=' + stage + '。' + repair + uncertain
     + '请用 journalctl -u crabot-execution-boot.service -n 80 --no-pager 查看，并保留原账本和收据。'
     + '修复后可执行 sudo systemctl start crabot-execution-boot.service。成功时会报告本次开机恢复收据核验通过。'
 }
