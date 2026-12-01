@@ -66,6 +66,7 @@ export const REPLY_TOOLS = new Set([
 export const WORKER_ACTION_TOOLS = new Set([
   'spawn_worker',
   'send_to_worker',
+  'request_worker_stop',
   'kill_worker',
   'cancel_worker',
   'request_worker_interrupt',
