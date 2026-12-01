@@ -99,7 +99,7 @@
 - ARM64 候选 `16311dfd` 保持实际 Git 工作域时正常关机，两 Core 都已退出，原工作域仍需核验。一笔 1.375 GiB/224 PIDs 原承诺和租约继续计账，用户 Git 标记和基础额度保持。原租约仍为 assigned，只有原 activate helper 成功回执，回收 helper 还未派发。容器 scope 先退出，Root 汇报之后专用引擎才停、工作域挂载才卸载。已补工作域停止阶段日志，Core 执行 993 项及类型检查通过，具体失败检查和修复后实机复验待完成。脱敏回执 `linux-arm64-p8-active-work-shutdown-20261201.json`。
 - 正式 ARM64 候选 `2aff4a7f` 对照确认，实际 Git 工作域关机时，原工作位和工作父组比 Root 首次退出核验提前约 206 毫秒撤下。两次 `observe_exit` 返回 `OUTCOME_UNKNOWN`，回收 helper 未派发，原承诺和租约继续计账。两 Core idle，Root 汇报后专用后端才停止。
 - 同一 VM 的 systemd 255 正常关机对照中，仍用临时 slice、在首次加载前预置 Root 配置的一组，工作进程退出后依然能核验原工作位的 cgroup 和 InvocationID。只通过 D-Bus 设置 `DefaultDependencies=no` 的工作位提前消失。拟接入正式发行，待确认后实测正式关机回收及开机继续运行。脱敏回执 `linux-arm64-p9-shutdown-ordering-20261201.json`。
-- 原程序及 SQLite、注册、准备记录已复位且核验等同，VM 已停。逐块比对 VM ext4 空闲范围和宿主稀疏文件，能够利用的已分配空间不足 4 MiB。按实测体积，仅持久化引擎就比 64 GiB 材料预算多需约 2.02 GiB。持久材料齐备后的启动、自启和真实 Git 待测。脱敏回执 `linux-arm64-p8-formal-cold-and-shutdown-20261201.json`。
+- 原程序及 SQLite、注册、准备记录已复位且核验等同。现有 VM 使用原文件系统持久化引擎和固定镜像约需 2.74 GiB，VM 内目前可用约 2.38 GiB，且宿主测试资料预算只余约 35 MiB。用原引擎归档在内存压缩卷只读复挂，核固定文件规模和 overlay 写入，测得引擎约 0.92 GiB。按已核实的公开副本回收测算，连同镜像仍缺约 0.56 GiB，待确定持久化空间。两份原失败归档与原账本摘要保持，临时卷已拆除、VM 已停，正式重启及真实 Git 待测。脱敏回执 `linux-arm64-reboot-storage-feasibility-20261201.json`。
 - 局部授权修复已进入z完整包（32578项/约3.815GB、inventory4c4c941f、源码bd4c62d8），正式安装＋独立Root核验通过，z平台/业务未启动。原y程序已实际重建核验、engine完整归档比较后保留，原SQL/计账/注册/维护/key同inode封存，原实例数据和workspace源目录保持。
 - 用户已确认 Scrapling 新缓存沿本人原工作区 `.crabot-mcp/scrapling`，旧缓存不迁移、不增加 Root 挂载。标准内置适配与自定义边界等48项、诊断及元数据29项、本地 ARM64 入口6项通过。Scrapling 浏览器、管理后台和跨平台仍待各自验收。
 - 沿用4CPU/12GiB/40GiB隔离 VM，第四版运行中测试资料预算实测63.58GiB，宿主30GiB停止线保持。旧失败原记录与数据保留，完整清单、可还原备份和零引用证据齐全后回收冗余副本。产品提交仍在本地，PR 未提交。
