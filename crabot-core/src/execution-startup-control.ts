@@ -33,6 +33,7 @@ const instance = (account: Account) => createHash('sha256').update(String(accoun
 /** Root service composition only. Uses real launchers/domains, never caller-selected programs. */
 export class ExecutionStartupControl {
   private readonly busy = new Set<number>()
+  private startsSuspended = false
   constructor(private readonly dependencies: Dependencies) {
     if (process.platform !== 'linux' || process.getuid?.() !== 0 || dependencies.launchers.size > 99
       || typeof dependencies.assertOwner !== 'function' || typeof dependencies.assertAvailable !== 'function'
@@ -58,6 +59,42 @@ export class ExecutionStartupControl {
     if (current.uid !== actor.uid || current.instance_id !== actor.instance_id) fail('STALE_INSTANCE')
   }
 
+  suspendStarts(): void { this.startsSuspended = true }
+
+  /** Only the local service lifecycle calls this with the OS shutdown gate closed. */
+  async drainForShutdown(deadline: number, parallel: number): Promise<{ stopped: number; unsettled: number }> {
+    if (!Number.isFinite(deadline) || !Number.isSafeInteger(parallel) || parallel < 1 || parallel > 256) return fail('NOT_READY')
+    const d = this.dependencies
+    const current = () => {
+      d.assertOwner()
+      if (!this.startsSuspended || performance.now() >= deadline) fail('NOT_READY')
+    }
+    current()
+    const accounts = this.dependencies.accounts().slice()
+    let stopped = 0, unsettled = 0, next = 0
+    const drain = async () => {
+      while (next < accounts.length && performance.now() < deadline) {
+        const uid = accounts[next++].uid
+        let held = false
+        try {
+          current()
+          const launcher = d.launchers.get(uid)
+          if (!launcher) continue
+          const account = this.account(uid)
+          const before = this.state(account, launcher)
+          if (before.phase === 'idle' && before.work_settled && !this.busy.has(uid)) continue
+          if (this.busy.has(uid)) fail('OUTCOME_UNKNOWN')
+          this.busy.add(uid);held = true
+          await this.stopOwned(account, launcher, before, before.startup_id, current, current, true)
+          stopped++
+        } catch { unsettled++ }
+        finally { if (held) this.busy.delete(uid) }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(accounts.length, parallel) }, drain))
+    return { stopped, unsettled: unsettled + accounts.length - next }
+  }
+
   async call(context: ExecutionStartupContext, request: ExecutionStartupRequest): Promise<ExecutionStartupResult> {
     this.current(context)
     if (context.uid !== 0 && (context.uid !== request.uid || request.method === 'prepare_instance')) return fail('UNAUTHORIZED')
@@ -67,12 +104,14 @@ export class ExecutionStartupControl {
       const actual = this.account(request.uid)
       if (instance(actual) !== id || actual.enabled !== account.enabled) fail('STALE_INSTANCE')
     }
+    const acceptStart = () => { if (this.startsSuspended) fail('NOT_READY') }
     if (request.method === 'prepare_instance') {
+      acceptStart()
       if (!this.dependencies.prepareInstance) return fail('NOT_READY')
       if (this.busy.has(account.uid)) return fail('OUTCOME_UNKNOWN')
       this.busy.add(account.uid)
       let dispatched = false
-      const protectedCurrent = () => { this.dependencies.assertControlProtection();current() }
+      const protectedCurrent = () => { acceptStart();this.dependencies.assertControlProtection();current() }
       try {
         await this.dependencies.assertAvailable(context.peer, account.uid, request.method);protectedCurrent()
         dispatched = true
@@ -96,37 +135,46 @@ export class ExecutionStartupControl {
       return proof
     }
     if (this.busy.has(account.uid)) return fail('OUTCOME_UNKNOWN')
+    if (request.method === 'start_core') acceptStart()
     this.busy.add(account.uid)
     let dispatched = false
     try {
       await this.dependencies.assertAvailable(context.peer, account.uid, request.method);current()
       const before = this.state(account, launcher)
       if (request.method === 'start_core') {
+        acceptStart()
         if (!account.enabled || before.phase !== 'idle' || !before.work_settled) return fail('NOT_READY')
         this.dependencies.assertControlProtection();current()
         dispatched = true
-        await launcher.start(() => { this.dependencies.assertControlProtection();current() });current()
+        await launcher.start(() => { acceptStart();this.dependencies.assertControlProtection();current() });current()
         const after = this.state(account, launcher)
         if (after.phase !== 'running' || !after.startup_id) return fail('OUTCOME_UNKNOWN')
         return after
       }
       if (request.method !== 'stop_core') return fail('NOT_READY')
-      if (before.phase !== 'idle') {
-        if (before.startup_id !== request.startup_id) return fail('STALE_INSTANCE')
-        dispatched = true
-        await launcher.stop(request.startup_id);current()
-      }
-      if (launcher.snapshot().phase !== 'idle') return fail('OUTCOME_UNKNOWN')
-      // Core authority has been withdrawn. The neutral owner path settles old work without a fake Core peer.
       dispatched = true
-      await this.dependencies.coordinator.stopInstance(id, () => this.dependencies.assertOwner());current()
-      const after = this.state(account, launcher)
-      if (after.phase !== 'idle' || !after.work_settled) return fail('OUTCOME_UNKNOWN')
-      return after
+      return await this.stopOwned(account, launcher, before, request.startup_id, current)
     } catch (error) {
       if (error instanceof ExecutionControlError) throw error
       return fail(dispatched ? 'OUTCOME_UNKNOWN' : 'NOT_READY')
     } finally { this.busy.delete(account.uid) }
+  }
+
+  private async stopOwned(account: Account, launcher: LinuxExecutionManagedCoreLauncher, before: ExecutionStartupState,
+    startupId: string | null, current: () => void, verifyOwner = () => this.dependencies.assertOwner(),
+    duringShutdown = false): Promise<ExecutionStartupState> {
+    if (before.phase !== 'idle') {
+      if (!startupId || before.startup_id !== startupId) return fail('STALE_INSTANCE')
+      if (duringShutdown) await launcher.stop(startupId, true)
+      else await launcher.stop(startupId)
+      current()
+    }
+    if (launcher.snapshot().phase !== 'idle') return fail('OUTCOME_UNKNOWN')
+    // Core authority has been withdrawn. The neutral owner settles only this instance's work.
+    await this.dependencies.coordinator.stopInstance(before.instance_id, verifyOwner);current()
+    const after = this.state(account, launcher)
+    if (after.phase !== 'idle' || !after.work_settled) return fail('OUTCOME_UNKNOWN')
+    return after
   }
 
   private state(account: Account, launcher: LinuxExecutionManagedCoreLauncher): ExecutionStartupState {

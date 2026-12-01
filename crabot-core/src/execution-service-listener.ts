@@ -8,7 +8,14 @@ import { readExecutionControlDescriptor, verifyExecutionControlDirectory, type E
 import { acquireExecutionPlatformOwner } from './execution-platform-owner.js'
 
 interface Surface { accept(socket: Socket): void; close(): Promise<void> }
-interface Services { control: Surface; startup: Surface; close(): Promise<void> }
+interface Services {
+  control: Surface
+  startup: Surface
+  close(): Promise<void>
+  suspendAdmission?(): void
+  drainForShutdown?(deadline: number): Promise<{ stopped: number; unsettled: number }>
+  startBootInstances?(invocationId: string): Promise<void>
+}
 interface Native extends ExecutionControlLockNative { isProcessExited(pid: number): boolean }
 const directories = { control: '/run/crabot-execution-control', startup: '/run/crabot-execution-startup' }
 const same = (a: WorkerProcessIdentity, b: WorkerProcessIdentity | null) => !!b && a.pid === b.pid
@@ -117,7 +124,15 @@ export async function listenExecutionServices(native: Native,
       fs.renameSync(s.temporary, file);s.published = true;syncDirectory(s.directory)
     }
     accepting = true
-    return { generation, descriptors: { control: surfaces[0].descriptor, startup: surfaces[1].descriptor }, close }
+    return { generation, descriptors: { control: surfaces[0].descriptor, startup: surfaces[1].descriptor }, close,
+      startBootInstances: (invocationId: string) => { assertOwner();return services!.startBootInstances?.(invocationId) },
+      suspendAdmission: () => { assertOwner();services!.suspendAdmission?.() },
+      drainForShutdown: (deadline: number) => {
+        assertOwner()
+        if (!services!.drainForShutdown) throw new Error('Shutdown settlement unavailable')
+        return services!.drainForShutdown(deadline)
+      },
+    }
   } catch (error) {
     await close()
     throw error

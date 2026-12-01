@@ -136,7 +136,7 @@ static fs::path ExecutionPayload() {
 [[noreturn]] static void RunExecutionService(const std::string& role) {
   const auto root = ExecutionPayload();
   std::string node = root / ".product-runtime/node/bin/node", entry = root / (role == "control" ? "scripts/execution-service.mjs"
-    : role == "install" ? "scripts/execution-install.mjs" : "scripts/execution-platform-bootstrap.mjs");
+    : role == "install" ? "scripts/execution-install.mjs" : role == "boot" ? "scripts/execution-boot.mjs" : "scripts/execution-platform-bootstrap.mjs");
   ExecutionPath(entry, false);
   if (chdir("/")) throw std::runtime_error("Cannot enter execution service working directory");
   umask(0077);
@@ -169,7 +169,8 @@ static BOOL WINAPI ConsoleSignal(DWORD signal) { return signal == CTRL_C_EVENT |
 int wmain(int argc, wchar_t** argv) {
   try {
     if (argc > 1 && (std::wstring(argv[1]) == L"_execution-service" || std::wstring(argv[1]) == L"_execution-server"
-      || std::wstring(argv[1]) == L"_execution-uplink" || std::wstring(argv[1]) == L"_execution-install")) throw std::runtime_error("Execution service requires Linux root");
+      || std::wstring(argv[1]) == L"_execution-uplink" || std::wstring(argv[1]) == L"_execution-install"
+      || std::wstring(argv[1]) == L"_execution-boot")) throw std::runtime_error("Execution service requires Linux root");
     auto root = Payload(), node = root / L".product-runtime/node/node.exe";
     if (!SetEnvironmentVariableW(L"CRABOT_PRODUCT_REQUIRED", L"1")) throw std::runtime_error("Cannot select bundled runtime");
     if (!fs::is_regular_file(node)) throw std::runtime_error("Bundled Node is missing");
@@ -194,11 +195,12 @@ int wmain(int argc, wchar_t** argv) {
 #else
 int main(int argc, char** argv) {
   try {
-    if (argc > 1 && (std::string(argv[1]) == "_execution-service" || std::string(argv[1]) == "_execution-server" || std::string(argv[1]) == "_execution-uplink" || std::string(argv[1]) == "_execution-install")) {
+    if (argc > 1 && (std::string(argv[1]) == "_execution-service" || std::string(argv[1]) == "_execution-server"
+      || std::string(argv[1]) == "_execution-uplink" || std::string(argv[1]) == "_execution-install" || std::string(argv[1]) == "_execution-boot")) {
       if (argc != 2) throw std::runtime_error("Execution service does not accept caller arguments");
 #ifdef __linux__
       RunExecutionService(std::string(argv[1]) == "_execution-service" ? "control" : std::string(argv[1]) == "_execution-server" ? "server"
-        : std::string(argv[1]) == "_execution-uplink" ? "uplink" : "install");
+        : std::string(argv[1]) == "_execution-uplink" ? "uplink" : std::string(argv[1]) == "_execution-boot" ? "boot" : "install");
 #else
       throw std::runtime_error("Execution service requires Linux root");
 #endif

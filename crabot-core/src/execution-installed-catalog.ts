@@ -44,7 +44,8 @@ export function installedExecutionInstanceParents(plan: LinuxExecutionInstancePl
 }
 
 /** Recover original SQL facts; no empty initialization, account provisioning or kernel-identity adoption. */
-export function recoverInstalledExecutionCatalog(store: ExecutionPlatformState, accounts: ReadonlyArray<Account>, profile: LinuxExecutionInstalledProfile): {
+export function recoverInstalledExecutionCatalog(store: ExecutionPlatformState, accounts: ReadonlyArray<Account>, profile: LinuxExecutionInstalledProfile,
+  bootId?: string, withheld?: ReadonlySet<string>): {
   instance_limits: LinuxExecutionServiceConfiguration['instance_limits']
   baselines: LinuxExecutionServiceConfiguration['baselines']
   work_slots: LinuxExecutionServiceConfiguration['work_slots']
@@ -76,6 +77,7 @@ export function recoverInstalledExecutionCatalog(store: ExecutionPlatformState, 
       && b.baseline_id !== plan.control_baseline_id && b.resources.memory_bytes === profile.work_baseline.memory_bytes && b.resources.pids === profile.work_baseline.pids)
       || !parents.slots.some(parent => isDeepStrictEqual(parent, slot.parent)))
       || new Set(slots.map(s => s.parent.cgroup_path)).size !== slots.length) return invalid()
+    if (withheld?.has(row.instance_id) || bootId !== undefined && (row.identity.boot_id !== bootId || slots.some(slot => slot.identity.boot_id !== bootId))) continue
     resources.set(row.instance_id, plan.resources)
     controls.push({ baseline_id: row.baseline_id, instance_id: row.instance_id, account: structuredClone(account), wait_ms: profile.core_wait_ms,
       launch: { parent: row.parent, parent_identity: row.identity, limits: { ...profile.core_budget } } })

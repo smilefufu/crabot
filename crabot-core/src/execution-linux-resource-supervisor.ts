@@ -445,6 +445,7 @@ export class LinuxExecutionResourceSupervisor {
     // No await between the last census, durable dispatch stage, and the actual launch.
     this.save(dispatch,{...dispatch.value,phase:'dispatching'})
     await command('/usr/bin/systemd-run', ['--quiet', '--no-block', '--unit=' + helper.unit, '--slice=' + this.policy.parent.parent,
+      ...(request.kind === 'reclaim' ? ['--property=DefaultDependencies=no'] : []),
       '--property=Type=oneshot', '--property=RemainAfterExit=yes', '--property=CollectMode=inactive', '--property=Restart=no',
       '--property=KillMode=control-group', '--property=SendSIGKILL=yes', '--property=NoNewPrivileges=yes', '--property=CapabilityBoundingSet=',
       '--property=TimeoutStartSec=' + helper.timeout_ms + 'ms', '--property=TimeoutStopSec=2s', '--property=MemoryMax=' + helper.memory_bytes,

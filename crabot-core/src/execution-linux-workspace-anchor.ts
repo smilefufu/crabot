@@ -42,6 +42,13 @@ function protectedParent(target: string): void {
   }
 }
 
+/** Read-only check before a recovery attempt can allocate any instance resources. */
+export function verifyLinuxExecutionWorkspaceSource(value: WorkspaceAnchor, assertCurrent: () => void): void {
+  root(value);assertCurrent();protectedParent(value.target)
+  const fd = openSource(value)
+  try { assertCurrent() } finally { fs.closeSync(fd) }
+}
+
 function mount(target: string): { options: string[] } | null {
   const fd = fs.openSync('/proc/self/mountinfo', fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
   try {
@@ -102,7 +109,7 @@ async function command(target: string, args: string[], source?: number): Promise
   })
 }
 
-/** Only inside the original persisted prepare_instance attempt. No copy, chown, overwrite or retry. */
+/** Effect for the original persisted workspace preparation. The caller owns its operation record. */
 export async function prepareLinuxExecutionWorkspaceAnchor(value: WorkspaceAnchor, assertCurrent: () => void): Promise<void> {
   root(value);assertCurrent();protectedParent(value.target)
   if (preparing.has(value.target) || producers.has(value.target)) throw new ExecutionControlError('OUTCOME_UNKNOWN')

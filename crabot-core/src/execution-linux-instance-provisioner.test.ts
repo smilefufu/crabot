@@ -145,6 +145,20 @@ describe.skipIf(process.platform === 'win32')('online provisioning state and liv
     await f.call();expect(f.slots.snapshot().slots).toHaveLength(1)
   })
 
+  it('routes a confirmed prior-boot repair through the existing prepared instance and leaves its original charge intact', async () => {
+    const f = fixture(), repair = vi.fn(async () => true)
+    f.dependencies.repairBoot = repair
+    await f.call()
+    expect(repair).not.toHaveBeenCalled()
+    const original = f.store.read('provision', f.plan.instance_id), ledger = f.ledger.snapshot()
+    await expect(f.call()).resolves.toMatchObject({ prepared: true })
+    expect(repair).toHaveBeenCalledWith(f.plan, expect.any(Function), f.dependencies.stage)
+    expect(f.dependencies.observe).not.toHaveBeenCalled()
+    expect(f.dependencies.prepare).toHaveBeenCalledOnce()
+    expect(f.store.read('provision', f.plan.instance_id)).toEqual(original)
+    expect(f.ledger.snapshot()).toEqual(ledger)
+  })
+
   it('retains same-UID exclusion during OS awaits while healthy B can acquire another charged task', async () => {
     const f = fixture(), service = f.open();let finish!:(value: LinuxExecutionPreparedInstance) => void
     vi.mocked(f.dependencies.prepare).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))

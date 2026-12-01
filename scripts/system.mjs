@@ -1,4 +1,5 @@
 import path from 'node:path'
+import { createHash } from 'node:crypto'
 import { readSystemInitialPassword } from './lib/system-password.mjs'
 import { fileURLToPath } from 'node:url'
 import { createInterface } from 'node:readline/promises'
@@ -12,6 +13,7 @@ import cliLocation from './lib/cli-location.cjs'
 import { recoverSystemOperation } from './lib/system-recovery-cli.mjs'
 import { submitSystemOperation, systemOperationStage } from './lib/system-job-client.mjs'
 import { prepareSystemExecutionInstance } from './lib/system-execution-control.mjs'
+import { readSystemBootId } from './lib/system-context.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 
@@ -23,6 +25,18 @@ try {
   verifyRootExecutable(path.join(root, 'scripts/system-user-helper.mjs'))
   const store = new SystemOperationStore(registry)
   if (args.action === 'status') {
+    const recoveryRepairs = {
+      MAINTENANCE: '请先核对并完成影响本实例的原管理员作业。',
+      ACCOUNT_UNVERIFIED: '请核对本人的 Linux UID、GID、主目录和原登记。',
+      SOURCE_UNSETTLED: '请核对原开通收据、Core 退出、工作域和原额度结算记录。',
+      WORKSPACE_UNVERIFIED: '请检查本人原 workspaces/default 是否存在，且归属和私有权限正确。',
+      OS_EFFECT_UNKNOWN: '请核对同一次恢复的资源组、工作区挂载和已记录的派发结果。',
+    }
+    let bootIssues = []
+    try {
+      const { readExecutionBootInstanceIssues } = await import('../crabot-core/dist/execution-installed-boot-instances.js')
+      bootIssues = readExecutionBootInstanceIssues(readSystemBootId())
+    } catch { console.log('开机恢复记录暂无法核验。请检查 journalctl -u crabot-execution-boot.service -n 80 --no-pager。') }
     const maintenance = store.maintenance()
     if (maintenance) {
       console.log('作业 ' + maintenance.id + ': ' + maintenance.operation + ' / ' + maintenance.phase)
@@ -31,6 +45,13 @@ try {
     }
     for (const entry of registry.read()) {
       if (!entry.enabled) { console.log(entry.user + '\t已停用（数据保留）'); continue }
+      const instanceId = createHash('sha256').update(entry.uid + '\0' + entry.data_dir).digest('hex')
+      const boot = bootIssues.find(issue => issue.uid === entry.uid && issue.instance_id === instanceId)
+      if (boot) {
+        const user = "'" + entry.user.replaceAll("'", "'\\''") + "'"
+        console.log(entry.user + '\t执行设施待恢复（' + boot.reason + '）。' + recoveryRepairs[boot.reason]
+          + '确认原状态后可执行 sudo crabot system user add ' + user + ' 复验。成功时会报告执行设施已准备。')
+      }
       try {
         registry.verifyAccount(entry)
         const status = await runSystemUser(entry, { root, action: 'inspect' })

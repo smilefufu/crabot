@@ -37,6 +37,30 @@ function fixture() {
 }
 
 describe('restricted root-owned startup surface',()=>{
+  it('suspends new starts and drains the exact managed birth before work reclamation',async()=>{
+    const f=fixture();f.held();f.leased()
+    f.records[0].phase='running';f.records[0].launch={startup_id:startup} as never
+    await expect(f.control.drainForShutdown(performance.now()+2000,2)).rejects.toThrow('NOT_READY')
+    f.control.suspendStarts()
+    await expect(f.call({method:'start_core'})).rejects.toThrow('NOT_READY')
+    f.peer.owner='0'
+    await expect(f.call({method:'prepare_instance'})).rejects.toThrow('NOT_READY')
+    expect(f.dependencies.prepareInstance).not.toHaveBeenCalled()
+    await expect(f.control.drainForShutdown(performance.now()+2000,2)).resolves.toEqual({stopped:1,unsettled:0})
+    expect(f.launchers.get(62001)?.stop).toHaveBeenCalledWith(startup,true)
+    expect(f.calls).toEqual(['stop62001','work'+f.instance(62001)])
+    expect(f.records[1].phase).toBe('idle')
+  })
+  it('retains the original work when the managed stop result is unknown',async()=>{
+    const f=fixture();f.held();f.leased()
+    f.records[0].phase='running';f.records[0].launch={startup_id:startup} as never
+    vi.mocked(f.launchers.get(62001)!.stop).mockRejectedValueOnce(new Error('original stop not confirmed'))
+    f.control.suspendStarts()
+    await expect(f.control.drainForShutdown(performance.now()+2000,1)).resolves.toEqual({stopped:0,unsettled:1})
+    expect(f.coordinator.stopInstance).not.toHaveBeenCalled()
+    expect(f.dependencies.ledger.snapshot().commitments).toHaveLength(1)
+    expect(f.dependencies.slots.snapshot().slots).toHaveLength(1)
+  })
   it('lets only a real root peer prepare a registered instance before its launcher exists',async()=>{
     const f=fixture();f.launchers.delete(62001)
     await expect(f.call({method:'prepare_instance'})).rejects.toThrow('UNAUTHORIZED')

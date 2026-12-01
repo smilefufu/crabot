@@ -33,6 +33,17 @@ function fixture() {
 }
 
 describe.skipIf(process.platform==='win32')('durable real-backend dispatch ordering',()=>{
+  it('closes new admission before handing already owned work to the shutdown drain',async()=>{
+    const f=fixture()
+    const active=await f.coordinator.create(f.context,f.request)
+    f.coordinator.suspendAdmission()
+    await expect(f.coordinator.create(f.context,{...f.request,execution_id:'after-shutdown-gate'})).rejects.toThrow('NOT_READY')
+    expect(f.backend.prepare).toHaveBeenCalledOnce()
+    expect(f.ledger.used()).toEqual({memory_bytes:600,pids:1})
+    await f.coordinator.stopInstance('a',()=>{})
+    expect(f.domains.snapshot().domains.find(row=>row.domain_id===active.domain_id)?.state).toBe('stopped')
+    expect(f.ledger.used()).toEqual({memory_bytes:0,pids:0})
+  })
   it('stops all original instance domains after Core authority is revoked, and leaves the brother unchanged', async () => {
     const f=fixture()
     vi.mocked(f.backend.prepare).mockImplementation(async()=>({resources:{memory_bytes:200,pids:1},releasePreparation:f.releasePreparation,

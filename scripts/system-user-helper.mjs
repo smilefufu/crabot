@@ -98,8 +98,8 @@ try {
   else if (['start', 'stop', 'restart'].includes(permit.action)) result = await controlSystemUser(entry, permit.action, permit.previous, { permit })
   else if (permit.action === 'configure-service') {
     await systemctlForUser(entry, ['daemon-reload'])
-    if (entry.autostart) await systemctlForUser(entry, ['enable', 'crabot.service'])
-    else await systemctlForUser(entry, ['disable', 'crabot.service'])
+    // Preserve the registry preference. The fixed Root boot owner dispatches it.
+    await systemctlForUser(entry, ['disable', 'crabot.service'])
     result = { configured: true, autostart: entry.autostart }
   } else if (permit.action === 'disable') {
     if (systemdAvailable()) {

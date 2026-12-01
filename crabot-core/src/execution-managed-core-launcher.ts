@@ -216,7 +216,7 @@ export class LinuxExecutionManagedCoreLauncher {
     } finally { this.pendingController = undefined;this.busy = false }
   }
 
-  async stop(startup_id: string): Promise<void> {
+  async stop(startup_id: string, duringShutdown = false): Promise<void> {
     if (this.busy || this.blocked || !this.record.birth || this.record.launch?.startup_id !== startup_id) return unavailable()
     this.busy = true
     let stage: LinuxExecutionManagedCoreDiagnostic['stage'] = 'observe_original'
@@ -227,19 +227,24 @@ export class LinuxExecutionManagedCoreLauncher {
         // Withdraw authority durably before asking the original unit to stop.
         stage = 'persist_stopping';this.save({ ...this.record, phase: 'stopping' })
         stage = 'observe_original'
-        const actual = await facts(launch.unit);this.dependencies.assertOwner()
+        const actual = await facts(launch.unit, duringShutdown);this.dependencies.assertOwner()
         if (this.collected(birth, actual)) { stage = 'persist_idle';this.save({ ...this.record, phase: 'idle', launch: null, birth: null });return }
-        const directory = '/sys/fs/cgroup' + birth.cgroup_path
-        if (!this.originalManager(actual, launch) || actual.get('InvocationID') !== birth.identity.invocation_id
-          || actual.get('ControlGroup') !== birth.cgroup_path || actual.get('MainPID') !== String(birth.controller.pid)
-          || !same(birth.controller, this.dependencies.native.inspectProcess(birth.controller.pid))
-          || !isDeepStrictEqual(this.dependencies.native.inspectProcessArguments(birth.controller.pid), [this.configuration.node, this.configuration.controller_entry])
-          || read('/proc/sys/kernel/random/boot_id', 64) !== birth.identity.boot_id
-          || fs.statSync(directory, { bigint: true }).ino.toString() !== birth.identity.cgroup_inode
-          || read('/proc/' + birth.controller.pid + '/cgroup', 1024) !== '0::' + birth.cgroup_path) { reason = 'IDENTITY_UNVERIFIED';return unknown() }
-        protectedPath(directory, true)
-        stage = 'dispatch_stop'
-        await command('/usr/bin/systemctl', ['stop', '--no-block', launch.unit])
+        if (!this.originalManager(actual, launch) || actual.get('InvocationID') !== birth.identity.invocation_id) {
+          reason = 'IDENTITY_UNVERIFIED';return unknown()
+        }
+        // PID 1 may already own the stop job. Its completion still has to prove collection of the original birth.
+        if (actual.get('Job') === '') {
+          const directory = '/sys/fs/cgroup' + birth.cgroup_path
+          if (actual.get('ControlGroup') !== birth.cgroup_path || actual.get('MainPID') !== String(birth.controller.pid)
+            || !same(birth.controller, this.dependencies.native.inspectProcess(birth.controller.pid))
+            || !isDeepStrictEqual(this.dependencies.native.inspectProcessArguments(birth.controller.pid), [this.configuration.node, this.configuration.controller_entry])
+            || read('/proc/sys/kernel/random/boot_id', 64) !== birth.identity.boot_id
+            || fs.statSync(directory, { bigint: true }).ino.toString() !== birth.identity.cgroup_inode
+            || read('/proc/' + birth.controller.pid + '/cgroup', 1024) !== '0::' + birth.cgroup_path) { reason = 'IDENTITY_UNVERIFIED';return unknown() }
+          protectedPath(directory, true)
+          stage = 'dispatch_stop'
+          await command('/usr/bin/systemctl', ['stop', '--no-block', launch.unit])
+        }
       } else if (this.record.phase !== 'stopping') return unavailable()
       const deadline = Date.now() + this.configuration.wait_ms
       stage = 'observe_stopped'

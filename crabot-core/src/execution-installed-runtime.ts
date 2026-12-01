@@ -15,6 +15,8 @@ import { createLinuxExecutionServices } from './execution-linux-service.js'
 import { ExecutionOpenSandboxClient } from './execution-opensandbox-client.js'
 import { ExecutionControlError } from './execution-control-protocol.js'
 import { installedExecutionProvisioning } from './execution-installed-provisioning.js'
+import { installedBootInstances } from './execution-installed-boot-instances.js'
+import type { ExecutionBootContext } from './execution-platform-boot.js'
 
 type Dependencies = Parameters<typeof createLinuxExecutionServices>[1]
 interface InstalledRuntime {
@@ -26,6 +28,7 @@ interface InstalledRuntime {
   uplink: { uid: number; gid: number }
   qualifyInstallation: Dependencies['qualifyInstallation']
   assertAvailable: Dependencies['assertAvailable']
+  boot?: ExecutionBootContext
 }
 const state = '/var/lib/crabot-execution', platformGroup = '/crabot.slice/crabot-execution.slice'
 const invalid = (): never => { throw new ExecutionControlError('NOT_READY') }
@@ -104,9 +107,13 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
     const members = read('/sys/fs/cgroup' + group + '/cgroup.procs', 32768, false).toString('utf8').trim()
     if (members !== String(process.pid) || !read('/sys/fs/cgroup' + group + '/cgroup.stat', 8192, false).toString('utf8').split('\n').includes('nr_descendants 0')) return invalid()
     stage = 'recover_original_sql'
+    const bootRepair = input.boot && installedBootInstances.openRepair({
+      context: input.boot, profile, objects, registry, assertOwner, blockedUids: [],
+    })
     const store = new ExecutionPlatformState(state, profile.state_limits, assertOwner, true)
     let catalog
-    try { catalog = recoverInstalledExecutionCatalog(store, registry.read(), profile) } finally { store.close() }
+    try { catalog = recoverInstalledExecutionCatalog(store, registry.read(), profile, objects.platform.identity.boot_id, bootRepair?.blocked()) }
+    finally { store.close() }
     const platform = { port: 18011, apiKey: key.api_key, engineSocket: '/run/crabot-execution-engine/engine.sock',
       timeoutMs: 5000, maxResponseBytes: 1048576, maxRequests: profile.admission.total }
     const inspection = new ExecutionOpenSandboxClient(platform)
@@ -144,6 +151,7 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
         },
         assertAvailable: input.assertAvailable,
         provisioning: installedExecutionProvisioning(profile, objects, registry, assertOwner),
+        bootRepair,
       }, generation, assertOwner)
       return { ...services, close: async () => { try { await services.close() } finally { inspection.close() } } }
     } catch (error) { inspection.close();throw error }

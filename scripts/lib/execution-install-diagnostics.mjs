@@ -52,3 +52,30 @@ export function executionInstallDiagnostic(error, root) {
     + '只读排查：journalctl -u ' + service + ' -n 80 --no-pager；查看 root 私有 /var/lib/crabot-execution-install.json 的固定阶段。'
     + '修复后由管理员执行：' + executionInstallRetry(root) + '；这是显式重试，成功应显示准备完成，且正式控制服务核验通过。不要删记录、建立空库或自动重做业务。'
 }
+
+const bootRepairs = {
+  boot_preflight: '检查原发行、原账本、凭据、固定配置、写锁和宿主挂载视图。',
+  runtime_directories: '核实固定 /run 目录归属和原进程退出情况。',
+  host_network: '检查 PID 1 网络、原 host-netns 和本次开机的只读挂载事实。',
+  backend_images: '检查专用引擎数据目录、原镜像和遗留对象的 plan、身份及重启策略。',
+  instances: '检查原实例登记、工作区、开通收据及未收口工作，保留原额度。',
+}
+const bootReasons = {
+  boot_persistent_state_unverified: '持久材料与原准备记录不一致，请核对原文件和对应摘要。',
+  boot_engine_storage_unverified: '原专用引擎存储身份无法确认，请核对已安装数据目录的实际挂载、归属和权限。',
+  boot_backend_unverified: '专用引擎的遗留容器或镜像没有通过核验。',
+  host_reserve_unverified: '宿主 CPU 容量无法核验，请检查 cgroup v2 顶层 CPU 限额和可用 CPU。 ',
+  host_reserve_insufficient: '宿主容量不足以同时提供原限额和系统预留，请检查本机实际资源。 ',
+  maintenance_unverified: '原管理员作业仍有未闭合状态，请先查看 crabot system status。',
+}
+export function executionBootDiagnostic(error) {
+  const candidate = error?.boot_step ?? error?.install_step
+  const recognized = Object.hasOwn(bootRepairs, candidate) || ['platform_parent', 'infrastructure_parent', 'helpers_parent', 'object_capacity',
+    'security_policy', 'anchor', 'engine', 'uplink', 'server', 'control_start'].includes(candidate)
+  const stage = recognized ? candidate : 'boot_preflight'
+  const reason = Object.hasOwn(bootReasons, error?.install_reason) ? bootReasons[error.install_reason] : ''
+  const uncertain = error?.code === 'CRABOT_EXECUTION_BOOT_UNKNOWN' ? '原派发结果未知，请先核对本次恢复收据和原实际效果。' : ''
+  return '[crabot-execution-boot] 恢复失败，阶段=' + stage + '。' + reason + (bootRepairs[stage] ?? repairs[stage]) + uncertain
+    + '请用 journalctl -u crabot-execution-boot.service -n 80 --no-pager 查看，并保留原账本和收据。'
+    + '修复后可执行 sudo systemctl start crabot-execution-boot.service。成功时会报告本次开机恢复收据核验通过。'
+}

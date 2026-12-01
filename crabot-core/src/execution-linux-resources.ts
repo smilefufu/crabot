@@ -382,7 +382,7 @@ export class LinuxExecutionResources implements OpenSandboxResources {
   private async createRole(role:ExecutionBackendRoleLimit,scope:PreparationScope):Promise<void> {
     const unit=role.parent
     if(!/^[a-zA-Z0-9_-]{1,220}\.slice$/.test(unit)||![role.memory_bytes,role.nano_cpus,role.pids].every(integer)||role.nano_cpus%1000!==0)throw new ExecutionControlError('NOT_READY')
-    const properties=[['MemoryAccounting','b','true'],['CPUAccounting','b','true'],['TasksAccounting','b','true'],
+    const properties=[['DefaultDependencies','b','false'],['MemoryAccounting','b','true'],['CPUAccounting','b','true'],['TasksAccounting','b','true'],
       ['MemoryMax','t',String(role.memory_bytes)],['MemorySwapMax','t','0'],['TasksMax','t',String(role.pids)],['CPUWeight','t','100'],
       ['CPUQuotaPerSecUSec','t',String(role.nano_cpus/1000)],['CPUQuotaPeriodUSec','t','100000'],['StopWhenUnneeded','b','false'],['CollectMode','s','inactive-or-failed']]
     await preparationCommand(scope,'/usr/bin/busctl',['--system','call','org.freedesktop.systemd1','/org/freedesktop/systemd1','org.freedesktop.systemd1.Manager',

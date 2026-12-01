@@ -35,13 +35,14 @@ interface Dependencies {
   prepare(plan: LinuxExecutionInstancePlan, original: ExecutionInstanceProvision, assertCurrent: () => void): Promise<LinuxExecutionPreparedInstance>
   /** Read-only original-effect observation. not_dispatched requires proof of no prior OS dispatch. */
   observe(plan: LinuxExecutionInstancePlan, original: ExecutionInstanceProvision, assertCurrent: () => void): Promise<LinuxExecutionPreparedInstance | 'not_dispatched' | null>
+  repairBoot?(plan: LinuxExecutionInstancePlan, assertCurrent: () => void, stage: Dependencies['stage']): Promise<boolean>
   /** Validate the exact live catalog delta now; the returned synchronous closure publishes after SQL commit. */
   stage(plan: LinuxExecutionInstancePlan, prepared: LinuxExecutionPreparedInstance): () => void
 }
 const hash = (value: string) => createHash('sha256').update(value).digest('hex')
 const failure = (code: 'NOT_READY' | 'OUTCOME_UNKNOWN' | 'CAPACITY_WAIT' | 'STALE_INSTANCE'): never => { throw new ExecutionControlError(code) }
 const immutable = (slot: LinuxExecutionResourceSlot) => ({ ...slot, lease: null })
-function binding(plan: LinuxExecutionInstancePlan): string {
+export function executionInstanceBinding(plan: LinuxExecutionInstancePlan): string {
   const a = plan.account
   return hash(JSON.stringify({ uid: a.uid, gid: a.gid, user: a.user, home: a.home, data_dir: a.data_dir, port_offset: a.port_offset }))
 }
@@ -68,11 +69,16 @@ export class LinuxExecutionInstanceProvisioner {
       original = this.store.read('provision', plan.instance_id)
       if (!original) {
         original = { version: 1, operation_id: randomUUID(), uid, instance_id: plan.instance_id,
-          binding_sha256: binding(plan), profile_sha256: plan.profile_sha256, phase: 'reserved' }
+          binding_sha256: executionInstanceBinding(plan), profile_sha256: plan.profile_sha256, phase: 'reserved' }
         const reserved = this.ledger.registerProvision({ instance_id: plan.instance_id, limit: plan.limit }, plan.baselines, original)
         if (reserved.status === 'capacity_wait') return failure('CAPACITY_WAIT')
       }
       this.original(plan, original)
+      if (original.phase === 'prepared' && this.dependencies.repairBoot
+        && await this.dependencies.repairBoot(plan, current, this.dependencies.stage)) {
+        current()
+        return { uid, instance_id: plan.instance_id, prepared: true }
+      }
       let prepared: LinuxExecutionPreparedInstance | 'not_dispatched' | null
       if (original.phase === 'reserved') prepared = 'not_dispatched'
       else { prepared = await this.dependencies.observe(structuredClone(plan), structuredClone(original), current);current() }
@@ -147,7 +153,7 @@ export class LinuxExecutionInstanceProvisioner {
   private original(plan: LinuxExecutionInstancePlan, value: ExecutionInstanceProvision): void {
     if (Object.keys(value).sort().join(',') !== 'binding_sha256,instance_id,operation_id,phase,profile_sha256,uid,version'
       || value.version !== 1 || !controlUuid(value.operation_id) || value.uid !== plan.account.uid || value.instance_id !== plan.instance_id
-      || value.binding_sha256 !== binding(plan) || value.profile_sha256 !== plan.profile_sha256
+      || value.binding_sha256 !== executionInstanceBinding(plan) || value.profile_sha256 !== plan.profile_sha256
       || !['reserved', 'preparing', 'prepared', 'unknown'].includes(value.phase)
       || !isDeepStrictEqual(this.store.read('instance', plan.instance_id), { instance_id: plan.instance_id, limit: plan.limit })
       || plan.baselines.some(b => !isDeepStrictEqual(this.store.read('baseline', b.baseline_id), b)

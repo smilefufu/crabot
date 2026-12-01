@@ -4,7 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { assertExecutionBootPrepared, ExecutionPlatformBootJournal, executionBootSteps, prepareExecutionBoot,
   type ExecutionBootContext, type ExecutionBootStep } from './execution-platform-boot.js'
-import { ExecutionPlatformInstallJournal, executionInstallSteps } from './execution-platform-install.js'
+import { ExecutionPlatformInstallJournal, executionInstallSteps, type ExecutionInstallFacts } from './execution-platform-install.js'
 
 const firstBinding = { boot_id: '10000000-0000-4000-8000-000000000000', core_id: 'a'.repeat(64), profile_sha256: 'b'.repeat(64) }
 const nextBoot = (generation: number) => ({ ...firstBinding, boot_id: '20000000-0000-4000-8000-' + String(generation).padStart(12, '0') })
@@ -24,13 +24,13 @@ function fixture() {
   const key = (step: ExecutionBootStep, context: ExecutionBootContext) => context.operation_id + ':' + step
   const driver = {
     preflight: vi.fn(async (_: ExecutionBootContext) => {}),
-    dispatch: vi.fn(async (step: ExecutionBootStep, context: ExecutionBootContext) => {
+    dispatch: vi.fn(async (step: ExecutionBootStep, context: ExecutionBootContext): Promise<ExecutionInstallFacts | void> => {
       expect(boot().read()!.current.steps.at(-1)).toEqual({ step, status: 'dispatching' })
       const id = key(step, context)
       if (effects.has(id)) throw new Error('original effect already dispatched')
       effects.set(id, effects.size + 1)
     }),
-    observe: vi.fn(async (step: ExecutionBootStep, context: ExecutionBootContext) => {
+    observe: vi.fn(async (step: ExecutionBootStep, context: ExecutionBootContext, _original?: ExecutionInstallFacts) => {
       const inode = effects.get(key(step, context))
       return inode === undefined ? null : { inode }
     }),
@@ -66,6 +66,20 @@ describe.skipIf(process.platform === 'win32')('cross-boot recovery receipt', () 
     await f.run(1)
     expect(f.driver.dispatch.mock.calls.filter(([step]) => step === 'runtime_directories')).toHaveLength(1)
     expect(f.boot().read()!.current.phase).toBe('prepared')
+  })
+
+  it('persists the original OS receipt before readback and uses it on retry', async () => {
+    const f = fixture(), original = f.driver.dispatch.getMockImplementation()!
+    f.driver.dispatch.mockImplementationOnce(async (step, context) => {
+      await original(step, context)
+      return { inode: 1 }
+    })
+    f.driver.observe.mockRejectedValueOnce(new Error('readback interrupted'))
+    await expect(f.run(1)).rejects.toThrow('readback interrupted')
+    expect(f.boot().read()!.current.steps).toEqual([{ step: 'runtime_directories', status: 'dispatching', facts: { inode: 1 } }])
+    await f.run(1)
+    expect(f.driver.observe.mock.calls[1]?.[2]).toEqual({ inode: 1 })
+    expect(f.driver.dispatch.mock.calls.filter(([step]) => step === 'runtime_directories')).toHaveLength(1)
   })
 
   it('preserves an unproved effect and refuses to roll it into another boot', async () => {

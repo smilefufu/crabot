@@ -1,6 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { parseExecutionInstallUnitFacts } from '../system-execution-prepare.mjs'
+import { executionHostCpuCount, parseExecutionInstallUnitFacts } from '../system-execution-prepare.mjs'
+
+test('counts the real host CPU set rather than the boot helper quota', () => {
+  assert.equal(executionHostCpuCount('0-3\n'), 4)
+  assert.equal(executionHostCpuCount('0,2-3,7'), 4)
+  for (const malformed of ['', '0-2,2-3', '2-1', '0,,2', '0-9007199254740992']) {
+    assert.throws(() => executionHostCpuCount(malformed), { install_reason: 'host_reserve_unverified' })
+  }
+})
 
 // Actual systemd slice output has no MainPID property. It must still retain
 // the original manager identity and all fixed-source/no-pending-job checks.

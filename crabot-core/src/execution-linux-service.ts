@@ -34,6 +34,7 @@ import type { LinuxExecutionAccount } from './execution-linux-resources.js'
 import { LinuxExecutionObjectCapacity } from './execution-linux-object-capacity.js'
 import type { LinuxExecutionManagedCoreDiagnostic } from './execution-managed-core-types.js'
 import { ExecutionManagedCoreDiagnostics } from './execution-managed-core-diagnostics.js'
+import type { installedBootInstances } from './execution-installed-boot-instances.js'
 
 type CoreConfiguration = ConstructorParameters<typeof LinuxExecutionManagedCoreLauncher>[0]
 type Account = CoreConfiguration['account']
@@ -70,6 +71,7 @@ interface Dependencies {
   assertAvailable(peer: WorkerProcessIdentity, uid: number, method: 'start_core' | 'stop_core' | 'prepare_instance'): void | Promise<void>
   diagnose?(value: LinuxExecutionManagedCoreDiagnostic): void
   provisioning?: Pick<ConstructorParameters<typeof LinuxExecutionInstanceProvisioner>[2], 'resolve' | 'prepare' | 'observe'>
+  bootRepair?: ReturnType<typeof installedBootInstances.openRepair>
 }
 
 /** The fixed entrypoint calls this only inside listenExecutionServices' OS-lock factory. Recovery loads, never initializes. */
@@ -117,7 +119,8 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       : new DurableExecutionResourceLedger(c.state, c.capacity, c.instance_limits, storage.records.ledger_bytes, c.baselines)
     const domains = storage.kind === 'sqlite' ? new SqliteExecutionDomainRegistry(store!, ledger)
       : new DurableExecutionDomainRegistry(c.state, ledger, storage.records.domain_bytes)
-    const slots = new LinuxExecutionSlots(c.state, ledger, c.work_slots, storage.kind === 'sqlite' ? c.helper.slots_max_bytes : storage.records.slot_bytes, store)
+    const slots = new LinuxExecutionSlots(c.state, ledger, c.work_slots, storage.kind === 'sqlite' ? c.helper.slots_max_bytes : storage.records.slot_bytes,
+      store, store ? c.boot_id : undefined, d.bootRepair?.blocked())
     const controls = c.controls.map(item => ({ baseline_id: item.baseline_id, instance_id: item.instance_id, uid: item.account.uid,
       parent: item.launch.parent, identity: item.launch.parent_identity }))
     const objects=store?new LinuxExecutionObjectCapacity(c.state,assertOwner):undefined
@@ -216,6 +219,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       ? new LinuxExecutionInstanceProvisioner(store, ledger, { assertOwner,
         prepare: (plan, original, current) => d.provisioning!.prepare(plan, original, current),
         observe: (plan, original, current) => d.provisioning!.observe(plan, original, current),
+        repairBoot: d.bootRepair ? (plan, current, stage) => d.bootRepair!.repair(store, plan, current, stage) : undefined,
         resolve: uid => {
           const plan = d.provisioning!.resolve(uid)
           if (!verifyAccount(plan.account)) throw new ExecutionControlError('NOT_READY')
@@ -273,11 +277,43 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       } })
     const controlServer = new ExecutionControlServer(generation, authority, fd => d.native.inspectPeer(fd), new ExecutionControlDispatch(coordinator), c.wire.control)
     const startupServer = new ExecutionStartupServer(generation, startup, fd => d.native.inspectPeer(fd), c.wire.startup)
+    let admissionSuspended = false, bootStarts: Promise<void> | undefined
+    const runBootStarts = async (invocationId: string) => {
+      const repair = d.bootRepair
+      if (!repair) return
+      const targets = repair.autostartTargets(invocationId)
+      if (!targets.length) return
+      const own = d.native.inspectProcess(process.pid)
+      if (!own || own.owner !== '0') throw new ExecutionControlError('NOT_READY')
+      const context = { ...startup.authorize(own), isCurrent: () => { assertOwner();return true } }
+      let next = 0
+      const start = async () => {
+        while (!admissionSuspended && next < targets.length) {
+          const uid = targets[next++]
+          if (!repair.claimAutostart(invocationId, uid)) continue
+          try {
+            await startup.call(context, { version: 1, generation, id: next, method: 'start_core', uid })
+            console.log('[crabot-execution] 开机自启已通过受管 Core 身份核验，uid=' + uid)
+          } catch { console.error('[crabot-execution] 开机自启尚未确认，uid=' + uid + '。请通过 sudo crabot system status 查看本人诊断。') }
+        }
+      }
+      await Promise.all(Array.from({ length: Math.min(targets.length, c.helper.max_in_flight) }, start))
+    }
+    const suspendAdmission = () => {
+      assertOwner();admissionSuspended = true;coordinator.suspendAdmission();startup.suspendStarts()
+    }
     return { control: controlServer, startup: startupServer,
+      startBootInstances: (invocationId: string) => bootStarts ??= runBootStarts(invocationId),
+      suspendAdmission,
+      drainForShutdown: (deadline: number) => startup.drainForShutdown(deadline, c.helper.max_in_flight),
       get diagnostics_available() { assertOwner();return diagnostics?.available ?? true },
       get management_network_failure(): LinuxExecutionManagementNetwork['lastFailure'] { return network.lastFailure },
       get unavailable_instances() { assertOwner();return [...unavailable].map(([uid, reason_code]) => ({ uid, reason_code })) }, close: async () => {
-      try { assertOwner();admission!.close();backend!.close();assertOwner() } finally { store?.close() }
+      try {
+        assertOwner();admissionSuspended = true
+        await bootStarts?.catch(() => {})
+        admission!.close();backend!.close();assertOwner()
+      } finally { store?.close() }
     } }
   } catch (error) {
     try { admission?.close();if (backend) backend.close();else platform?.close() } finally { store?.close() }

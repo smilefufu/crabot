@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto'
 import { verifySystemExecutionInstallation } from './lib/system-execution-installation.mjs'
 import product from './lib/product-runtime.cjs'
 import { executionInstallRetry } from './lib/execution-install-diagnostics.mjs'
+import { activeExecutionBootInvocation, executionManagerState } from './lib/execution-systemd-boot.mjs'
 
 const root = path.resolve(fileURLToPath(new URL('../', import.meta.url)))
 let stage = 'verify_installation'
@@ -26,6 +27,7 @@ try {
     import('../crabot-core/dist/execution-platform-boot.js'),
   ])
   const registry = new SystemRegistry(), uplink = resolveLinuxAccount('crabot-execution-uplink')
+  const bootActivation = await activeExecutionBootInvocation()
   stage = 'recover_original_platform'
   const service = await listenExecutionServices(native, (generation, assertOwner) => {
     stage = 'verify_first_install'
@@ -35,24 +37,39 @@ try {
       boot_id: fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(),
     }
     const original = install.read()
+    let boot
     if (original?.phase === 'prepared' && original.binding.core_id === binding.core_id
       && original.binding.profile_sha256 === binding.profile_sha256 && original.binding.boot_id !== binding.boot_id) {
       stage = 'verify_boot_recovery'
-      assertExecutionBootPrepared(install, new ExecutionPlatformBootJournal(executionBootRecoveryFile, assertOwner), binding)
+      boot = assertExecutionBootPrepared(install, new ExecutionPlatformBootJournal(executionBootRecoveryFile, assertOwner), binding)
     } else assertExecutionPlatformPrepared(install, binding)
     stage = 'recover_original_platform'
     return createInstalledLinuxExecutionServices({ root,
-      programs: installed.programs, python, native, registry, uplink,
+      programs: installed.programs, python, native, registry, uplink, boot,
       qualifyInstallation: async () => (await verifySystemExecutionInstallation(root)).core_id === installed.core_id,
       assertAvailable: (peer, uid, method) => assertExecutionStartupAvailable(peer, uid, method, { registry, inspect: native.inspectProcess, root }),
     }, generation, assertOwner)
   })
   const keepAlive = setInterval(() => {}, 1000)
   let closing = false
+  const shutdown = async () => {
+    const deadline = performance.now() + 89000
+    service.suspendAdmission()
+    if (await executionManagerState() === 'stopping') {
+      let timer
+      try {
+        const timeout = new Promise(resolve => { timer = setTimeout(() => resolve(null), Math.max(0, deadline - performance.now())) })
+        const result = await Promise.race([service.drainForShutdown(deadline), timeout])
+        if (!result) throw new Error('Shutdown settlement window expired')
+        console.log('[crabot-execution] 关机收口。已确认停止 ' + result.stopped + ' 项，仍待核验 ' + result.unsettled + ' 项。')
+      } finally { clearTimeout(timer) }
+    }
+    await service.close()
+  }
   const close = () => {
     if (closing) return
     closing = true
-    void service.close().then(() => clearInterval(keepAlive), () => {
+    void shutdown().then(() => clearInterval(keepAlive), () => {
       // Do not force exit and release the writer lock while original callbacks may remain.
       console.error('[crabot-execution] shutdown_unsettled；保留原平台写权，请管理员检查原服务及未收口操作。')
       process.exitCode = 1
@@ -60,6 +77,9 @@ try {
   }
   process.once('SIGTERM', close);process.once('SIGINT', close)
   console.log('[crabot-execution] 已发布受保护的本机控制入口；业务仍逐次核验。')
+  if (bootActivation) void service.startBootInstances(bootActivation.invocation_id)?.catch(() => {
+    console.error('[crabot-execution] 无法核验本次开机自启记录。请管理员通过 sudo crabot system status 核对。')
+  })
 } catch (error) {
   const repairs = {
     verify_first_install: '检查原 /var/lib/crabot-execution-install.json 是否 prepared 且匹配本 boot/Core/profile；准备不完整时由管理员执行：' + executionInstallRetry(root) + '；不补造 ready。',

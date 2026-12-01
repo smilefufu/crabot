@@ -30,7 +30,9 @@ export class LinuxExecutionSlots {
   private blocked = false
 
   constructor(directory: string, private readonly ledger: Pick<ExecutionResourceLedger, 'getBaseline' | 'snapshot'> & { persistenceBlocked: boolean },
-    configuration: ReadonlyArray<Configuration>, maxBytes: number, private readonly store?: ExecutionPlatformState) {
+    configuration: ReadonlyArray<Configuration>, maxBytes: number, private readonly store?: ExecutionPlatformState, bootId?: string,
+    withheld?: ReadonlySet<string>) {
+    if (bootId !== undefined && !controlUuid(bootId)) throw new Error('Invalid execution resource slot boot')
     if (store) {
       const values = store.list('work_slot')
       for (const slot of values) this.persisted.set(slot.baseline_id, slot)
@@ -50,12 +52,12 @@ export class LinuxExecutionSlots {
     if (snapshot.version !== 1 || !Array.isArray(snapshot.slots) || snapshot.slots.length !== expected.size) {
       throw new Error('Execution resource slot inventory differs from trusted configuration')
     }
-    const domains = new Set<string>(), commitments = new Set<string>(), leases = new Set<string>(), groups = new Set<string>()
+    const domains = new Set<string>(), commitments = new Set<string>(), leases = new Set<string>(), groups = new Set<string>(), ids = new Set<string>()
     for (const value of snapshot.slots) {
       const slot = this.copy(value), configured = expected.get(slot.baseline_id)
-      if (!configured || this.slots.has(slot.baseline_id) || groups.has(slot.parent.cgroup_path)
+      if (!configured || ids.has(slot.baseline_id) || groups.has(slot.parent.cgroup_path)
         || JSON.stringify({ ...slot, lease: null }) !== JSON.stringify(configured)) throw new Error('Execution resource slot configuration changed')
-      groups.add(slot.parent.cgroup_path)
+      groups.add(slot.parent.cgroup_path);ids.add(slot.baseline_id)
       if (slot.lease) {
         const lease = slot.lease
         if (domains.has(lease.domain_id) || commitments.has(lease.commitment_id) || leases.has(lease.lease_id)) {
@@ -65,7 +67,8 @@ export class LinuxExecutionSlots {
         this.verifyRestoredCommitment(lease)
         lease.state = 'unknown'
       }
-      this.slots.set(slot.baseline_id, slot)
+      // A prior-boot lease still has to agree with the ledger, but its slot cannot participate in this boot's admission.
+      if ((bootId === undefined || slot.identity.boot_id === bootId) && !withheld?.has(slot.instance_id)) this.slots.set(slot.baseline_id, slot)
     }
   }
 

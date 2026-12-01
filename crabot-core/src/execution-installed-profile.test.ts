@@ -59,9 +59,10 @@ describe('sealed execution profile and fixed units', () => {
     // The Python handoff hides /run and /etc before dropping to slirp's uid.
     expect(units.uplink).not.toContain('BindReadOnlyPaths=')
     expect(units.uplink).toContain('ProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\n')
-    for (const text of Object.values(units)) {
+    expect(units.control).toContain('After=crabot-execution-engine.service crabot-execution-server.service crabot-execution-uplink.service\n')
+    for (const [role, text] of Object.entries(units)) {
       expect(text).toContain('MemorySwapMax=0\nTasksMax=')
-      expect(text).toContain('Restart=no\nKillMode=control-group\nSendSIGKILL=no\n')
+      expect(text).toContain('Restart=no\nKillMode=' + (role === 'control' ? 'mixed' : 'control-group') + '\nSendSIGKILL=no\n')
       expect(text).toContain('UnsetEnvironment=NODE_OPTIONS NODE_PATH LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT PYTHONPATH PYTHONHOME')
     }
   })

@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto'
 import { afterEach, describe, expect, it } from 'vitest'
 import { ExecutionPlatformState, type ExecutionPlatformStateChange } from './execution-platform-state.js'
 import { installedExecutionInstanceParents, installedExecutionInstancePlan, recoverInstalledExecutionCatalog } from './execution-installed-catalog.js'
+import { executionBootInstanceReplacement, readExecutionBootInstance } from './execution-boot-instance-state.js'
 import type { LinuxExecutionInstalledProfile } from './execution-installed-profile.js'
 
 const directories: string[] = []
@@ -31,7 +32,7 @@ function fixture(change?: (rows: ExecutionPlatformStateChange[]) => void) {
   const limits = { database_bytes: 1048576, journal_bytes: 2097152, record_bytes: 32768, records: 256, transaction_bytes: 131072, transaction_records: 32, cache_bytes: 65536, busy_ms: 100 }
   ExecutionPlatformState.initialize(state, limits, rows, () => {})
   const store = new ExecutionPlatformState(state, limits, () => {}, true)
-  return { state, profile, account, plan, identity, store, file: path.join(state, 'execution-state.sqlite') }
+  return { state, profile, account, plan, identity, store, limits, file: path.join(state, 'execution-state.sqlite') }
 }
 const digest = (file: string) => createHash('sha256').update(fs.readFileSync(file)).digest('hex')
 
@@ -56,6 +57,15 @@ describe('installed catalog recovery from original SQL facts', () => {
         expect(result.baselines).toHaveLength(3);expect(result.instance_limits.get(f.plan.instance_id)).toEqual(f.plan.limit)
         expect(result.work_slots).toHaveLength(2)
       }
+    } finally { f.store.close() }
+  })
+  it('keeps prior-boot allocations while withholding their runtime catalog entries', () => {
+    const f = fixture(), before = digest(f.file)
+    try {
+      const result = recoverInstalledExecutionCatalog(f.store, [f.account], f.profile, '33333333-3333-4333-8333-333333333333')
+      expect(result.controls).toEqual([]);expect(result.resources.size).toBe(0)
+      expect(result.baselines).toHaveLength(3);expect(result.work_slots).toHaveLength(2)
+      expect(digest(f.file)).toBe(before)
     } finally { f.store.close() }
   })
   it.each(['parent', 'provision', 'limit', 'duplicate_slot'])('blocks changed %s without resetting retained state', kind => {
@@ -83,5 +93,69 @@ describe('installed catalog recovery from original SQL facts', () => {
       after: { baseline_id: rows.find(r => r.kind === 'control_slot')!.key, phase: 'damaged' } as never }))
     try { expect(recoverInstalledExecutionCatalog(f.store, [f.account], f.profile).controls).toHaveLength(1) }
     finally { f.store.close() }
+  })
+})
+
+function appendIdleCore(rows: ExecutionPlatformStateChange[]): void {
+  const definition = rows.find(row => row.kind === 'control_slot')!
+  if (definition.kind !== 'control_slot') throw new Error('missing synthetic control slot')
+  const { baseline_id, instance_id, uid } = definition.after!
+  rows.push({ kind: 'core', key: baseline_id, before: null, after: { version: 1, baseline_id, instance_id, uid, phase: 'idle', birth: null, launch: null } })
+}
+
+describe('boot replacement of a proved idle instance', () => {
+  const boot = '33333333-3333-4333-8333-333333333333'
+
+  it('updates just the original slot records and retires the recorded source helper in the same transaction', () => {
+    const f = fixture(rows => {
+      appendIdleCore(rows)
+      const original = rows.find(row => row.kind === 'control_slot')!
+      if (original.kind !== 'control_slot') throw new Error('missing synthetic control slot')
+      rows.push({ kind: 'control_dispatch', key: original.key, before: null, after: {
+        version: 1, request: { version: 1, kind: 'reclaim_control', slot: original.after!,
+          operation_id: '44444444-4444-4444-8444-444444444444', helper: {
+            unit: 'synthetic.service', cgroup_path: '/synthetic', memory_bytes: 10, nano_cpus: 1000000, pids: 1, timeout_ms: 1000 } },
+        phase: 'retired', helper_invocation_id: null, helper_exit: null, observed_result: null,
+      } })
+    })
+    f.store.close()
+    const store = new ExecutionPlatformState(f.state, f.limits, () => {})
+    try {
+      const original = readExecutionBootInstance(store, f.plan, f.profile, f.identity.boot_id)
+      const baselines = store.list('baseline')
+      const next = (identity: typeof f.identity, inode: string) => ({ ...identity, boot_id: boot, cgroup_inode: inode })
+      const replacement = executionBootInstanceReplacement(original, {
+        control: { ...original.control, identity: next(original.control.identity, '500') },
+        work_slots: original.work_slots.map((slot, i) => ({ ...slot, identity: next(slot.identity, String(501 + i)) })),
+      }, boot)
+      expect(replacement.retirement_proofs).toMatchObject([{ kind: 'control_dispatch', key: original.control.baseline_id, helper_invocation_id: null }])
+      expect(replacement.changes.map(change => change.kind)).toEqual(['control_slot', 'work_slot', 'work_slot', 'control_dispatch'])
+      expect(replacement.before_sha256).not.toBe(replacement.after_sha256)
+      store.commit(replacement.changes)
+      const current = readExecutionBootInstance(store, f.plan, f.profile, boot)
+      expect(current.retired).toEqual([])
+      expect(current.provision).toEqual(original.provision);expect(current.core).toEqual(original.core)
+      expect(store.list('baseline')).toEqual(baselines)
+      expect(recoverInstalledExecutionCatalog(store, [f.account], f.profile, boot).controls).toHaveLength(1)
+      const withheld = recoverInstalledExecutionCatalog(store, [f.account], f.profile, boot, new Set([f.plan.instance_id]))
+      expect(withheld.controls).toEqual([])
+      expect(withheld.resources.size).toBe(0)
+      expect(withheld.baselines).toHaveLength(f.plan.baselines.length)
+    } finally { store.close() }
+  })
+
+  it('retains an unknown commitment without replacing any source identity', () => {
+    const f = fixture(rows => {
+      appendIdleCore(rows)
+      const original = rows.find(row => row.kind === 'instance')!
+      rows.push({ kind: 'commitment', key: '55555555-5555-4555-8555-555555555555', before: null, after: {
+        commitment_id: '55555555-5555-4555-8555-555555555555', owner: { instance_id: original.key, runtime_id: '66666666-6666-4666-8666-666666666666' },
+        execution_id: '77777777-7777-4777-8777-777777777777', resources: { memory_bytes: 32, pids: 1 }, state: 'unknown',
+      } })
+    }), before = digest(f.file)
+    try {
+      expect(() => readExecutionBootInstance(f.store, f.plan, f.profile, f.identity.boot_id)).toThrow('OUTCOME_UNKNOWN')
+      expect(f.store.list('commitment')).toHaveLength(1);expect(digest(f.file)).toBe(before)
+    } finally { f.store.close() }
   })
 })

@@ -11,8 +11,8 @@ import type { ExecutionBackendRoleLimit } from './execution-opensandbox-types.js
 import type { LinuxExecutionServiceConfiguration, createLinuxExecutionServices } from './execution-linux-service.js'
 import { installedExecutionInstancePlan, installedExecutionInstanceParents } from './execution-installed-catalog.js'
 import { ExecutionPlatformState } from './execution-platform-state.js'
-import { observeLinuxExecutionWorkspaceAnchor, prepareLinuxExecutionWorkspaceAnchor } from './execution-linux-workspace-anchor.js'
-import { ExecutionControlError } from './execution-control-protocol.js'
+import { observeLinuxExecutionWorkspaceAnchor, prepareLinuxExecutionWorkspaceAnchor, verifyLinuxExecutionWorkspaceSource } from './execution-linux-workspace-anchor.js'
+import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
 import { PrivateExecutionJournal } from './private-execution-journal.js'
 
 type Registry = Parameters<typeof createLinuxExecutionServices>[1]['registry']
@@ -124,8 +124,101 @@ export function installedExecutionProvisioning(profile: LinuxExecutionInstalledP
     current()
     return { control: structuredClone(value.control), work_slots: value.work_slots.map(s => ({ ...structuredClone(s), lease: null })) }
   }
+  const resources = (plan: LinuxExecutionInstancePlan) => {
+    const parents = installedExecutionInstanceParents(plan, profile)
+    const workMaximum = profile.work_slots_per_instance * (objects.work_max_descendants + 1)
+    const roles = [
+      { role: parents.instance, maximum: objects.control_max_descendants + workMaximum + 2 },
+      { role: parents.control, maximum: objects.control_max_descendants },
+      { role: parents.work, maximum: workMaximum },
+      ...parents.slots.map(role => ({ role, maximum: objects.work_max_descendants })),
+    ]
+    return { parents, roles }
+  }
+  const parentIdentity = async (role: ExecutionBackendRoleLimit, description: string, current: () => void) => {
+    const f = await facts(role.parent);current()
+    if (f.get('LoadState') !== 'loaded' || f.get('Transient') !== 'yes' || f.get('ControlGroup') !== role.cgroup_path
+      || f.get('FragmentPath') !== '/run/systemd/transient/' + role.parent || f.get('Description') !== description
+      || !/^[a-f0-9]{32}$/.test(f.get('InvocationID') ?? '')) return unknown()
+    return { boot_id: read('/proc/sys/kernel/random/boot_id', 64),
+      cgroup_inode: fs.statSync('/sys/fs/cgroup' + role.cgroup_path, { bigint: true }).ino.toString(), invocation_id: f.get('InvocationID')! }
+  }
+  const preparedValue = (plan: LinuxExecutionInstancePlan, parents: ReturnType<typeof resources>['parents'],
+    identities: Map<string, LinuxExecutionResourceIdentity>): LinuxExecutionPreparedInstance => ({
+    control: { baseline_id: plan.control_baseline_id, instance_id: plan.instance_id, uid: plan.account.uid,
+      parent: parents.control, identity: identities.get(parents.control.parent)! },
+    work_slots: plan.baselines.filter(b => b.baseline_id !== plan.control_baseline_id).map((b, i) => ({ baseline_id: b.baseline_id,
+      instance_id: plan.instance_id, parent: parents.slots[i], identity: identities.get(parents.slots[i].parent)!, lease: null })),
+  })
+  const createResources = async (plan: LinuxExecutionInstancePlan, description: string, current: () => void, progress: (stage: Stage) => void) => {
+    current();protectedDirectory(workspaceRoot)
+    const { parents, roles } = resources(plan), binding = anchor(plan)
+    if (!absent(binding.target)) return unknown()
+    for (const { role } of roles) {
+      // Show can load an implicit slice. Probe fixed paths and use fail mode for sole dispatch.
+      const locations = ['/etc/systemd/system', '/run/systemd/system', '/run/systemd/transient', '/usr/local/lib/systemd/system', '/usr/lib/systemd/system', '/lib/systemd/system']
+      if (!absent('/sys/fs/cgroup' + role.cgroup_path) || locations.some(directory => !absent(path.join(directory, role.parent))
+        || !absent(path.join(directory, role.parent + '.d')))) return unknown()
+      current()
+    }
+    const identities = new Map<string, LinuxExecutionResourceIdentity>()
+    progress('create_parents')
+    for (const { role, maximum } of roles) {
+      current()
+      const p = [['Description', 's', description], ['DefaultDependencies', 'b', 'false'], ['MemoryAccounting', 'b', 'true'], ['CPUAccounting', 'b', 'true'],
+        ['TasksAccounting', 'b', 'true'], ['MemoryMax', 't', String(role.memory_bytes)], ['MemorySwapMax', 't', '0'], ['TasksMax', 't', String(role.pids)],
+        ['CPUQuotaPerSecUSec', 't', String(role.nano_cpus / 1000)], ['CPUQuotaPeriodUSec', 't', '100000'], ['StopWhenUnneeded', 'b', 'false'], ['CollectMode', 's', 'inactive']]
+      await command('/usr/bin/busctl', ['--system', 'call', 'org.freedesktop.systemd1', '/org/freedesktop/systemd1', 'org.freedesktop.systemd1.Manager',
+        'StartTransientUnit', 'ssa(sv)a(sa(sv))', role.parent, 'fail', String(p.length), ...p.flat(), '0']);current()
+      await command('/usr/bin/systemctl', ['start', role.parent]);current()
+      const identity = await parentIdentity(role, description, current)
+      const group = '/sys/fs/cgroup' + role.cgroup_path
+      protectedDirectory(group)
+      fs.writeFileSync(group + '/cgroup.max.descendants', String(maximum))
+      kernel(role, identity, maximum);identities.set(role.parent, identity)
+    }
+    progress('prepare_workspace');current();fs.mkdirSync(binding.target, { mode: 0o700 })
+    await prepareLinuxExecutionWorkspaceAnchor(binding, current);current()
+    progress('verify_original_effects')
+    return verify(plan, preparedValue(plan, parents, identities), current)
+  }
+  const readReceipt = (plan: LinuxExecutionInstancePlan, original: ExecutionInstanceProvision) => {
+    const file = 'u' + plan.account.uid + '.json'
+    if (absent(path.join(receiptDirectory, file))) return null
+    const receipt = new PrivateExecutionJournal<Receipt>(receiptDirectory, file, receiptMaximum).initial
+    if (!receipt || Object.keys(receipt).sort().join(',') !== 'binding_sha256,operation_id,prepared,profile_sha256,version'
+      || receipt.version !== 1 || receipt.operation_id !== original.operation_id || receipt.binding_sha256 !== original.binding_sha256
+      || receipt.profile_sha256 !== original.profile_sha256) return unknown()
+    return receipt.prepared
+  }
+  const checkBootIdle = (plan: LinuxExecutionInstancePlan, current: () => void) => {
+    current()
+    for (const { role } of resources(plan).roles) {
+      if (!read('/sys/fs/cgroup' + role.cgroup_path + '/cgroup.events').split('\n').includes('populated 0')) return unknown()
+    }
+  }
   return {
     resolve,
+    boot: {
+      source: readReceipt,
+      verifySource: (plan: LinuxExecutionInstancePlan, current: () => void) => verifyLinuxExecutionWorkspaceSource(anchor(plan), current),
+      prepare: async (plan: LinuxExecutionInstancePlan, operationId: string, current: () => void) => {
+        if (!controlUuid(operationId)) return unknown()
+        const prepared = await createResources(plan, 'crabot-boot-' + operationId, current, () => {})
+        checkBootIdle(plan, current)
+        return prepared
+      },
+      observe: async (plan: LinuxExecutionInstancePlan, operationId: string, current: () => void) => {
+        if (!controlUuid(operationId)) return unknown()
+        const { parents, roles } = resources(plan), identities = new Map<string, LinuxExecutionResourceIdentity>()
+        for (const { role, maximum } of roles) {
+          const identity = await parentIdentity(role, 'crabot-boot-' + operationId, current)
+          kernel(role, identity, maximum);identities.set(role.parent, identity)
+        }
+        checkBootIdle(plan, current)
+        return verify(plan, preparedValue(plan, parents, identities), current)
+      },
+    },
     prepare: async (plan: LinuxExecutionInstancePlan, original: ExecutionInstanceProvision, current: () => void): Promise<LinuxExecutionPreparedInstance> => {
       let stage: Stage = 'probe_parents'
       try {
@@ -133,49 +226,7 @@ export function installedExecutionProvisioning(profile: LinuxExecutionInstalledP
         protectedDirectory(receiptDirectory)
         const receiptName = 'u' + plan.account.uid + '.json', receiptFile = path.join(receiptDirectory, receiptName)
         if (!absent(receiptFile)) return unknown()
-        const parents = installedExecutionInstanceParents(plan, profile), roles = [parents.instance, parents.control, parents.work, ...parents.slots]
-        const binding = anchor(plan)
-        if (!absent(binding.target)) return unknown()
-        for (const role of roles) {
-          // systemctl show loads an implicit .slice even when no definition/group exists.
-          // Do not create that manager object as an absence probe. The sole dispatch below uses fail mode.
-          const locations = ['/etc/systemd/system', '/run/systemd/system', '/run/systemd/transient', '/usr/local/lib/systemd/system', '/usr/lib/systemd/system', '/lib/systemd/system']
-          if (!absent('/sys/fs/cgroup' + role.cgroup_path) || locations.some(directory => !absent(path.join(directory, role.parent))
-            || !absent(path.join(directory, role.parent + '.d')))) return unknown()
-          current()
-        }
-        const identities = new Map<string, LinuxExecutionResourceIdentity>()
-        stage = 'create_parents'
-        for (const role of roles) {
-          current()
-          const p = [['Description', 's', 'crabot-provision-' + original.operation_id], ['MemoryAccounting', 'b', 'true'], ['CPUAccounting', 'b', 'true'],
-            ['TasksAccounting', 'b', 'true'], ['MemoryMax', 't', String(role.memory_bytes)], ['MemorySwapMax', 't', '0'], ['TasksMax', 't', String(role.pids)],
-            ['CPUQuotaPerSecUSec', 't', String(role.nano_cpus / 1000)], ['CPUQuotaPeriodUSec', 't', '100000'], ['StopWhenUnneeded', 'b', 'false'], ['CollectMode', 's', 'inactive']]
-          await command('/usr/bin/busctl', ['--system', 'call', 'org.freedesktop.systemd1', '/org/freedesktop/systemd1', 'org.freedesktop.systemd1.Manager',
-            'StartTransientUnit', 'ssa(sv)a(sa(sv))', role.parent, 'fail', String(p.length), ...p.flat(), '0']);current()
-          await command('/usr/bin/systemctl', ['start', role.parent]);current()
-          const f = await facts(role.parent);current()
-          if (f.get('LoadState') !== 'loaded' || f.get('Transient') !== 'yes' || f.get('ControlGroup') !== role.cgroup_path
-            || f.get('FragmentPath') !== '/run/systemd/transient/' + role.parent || f.get('Description') !== 'crabot-provision-' + original.operation_id
-            || !/^[a-f0-9]{32}$/.test(f.get('InvocationID') ?? '')) return unknown()
-          const identity = { boot_id: read('/proc/sys/kernel/random/boot_id', 64), cgroup_inode: fs.statSync('/sys/fs/cgroup' + role.cgroup_path, { bigint: true }).ino.toString(), invocation_id: f.get('InvocationID')! }
-          let maximum: number
-          if (role === parents.control) maximum = objects.control_max_descendants
-          else if (parents.slots.includes(role)) maximum = objects.work_max_descendants
-          else if (role === parents.work) maximum = profile.work_slots_per_instance * (objects.work_max_descendants + 1)
-          else maximum = objects.control_max_descendants + profile.work_slots_per_instance * (objects.work_max_descendants + 1) + 2
-          protectedDirectory('/sys/fs/cgroup' + role.cgroup_path)
-          fs.writeFileSync('/sys/fs/cgroup' + role.cgroup_path + '/cgroup.max.descendants', String(maximum))
-          kernel(role, identity, maximum);identities.set(role.parent, identity)
-        }
-        stage = 'prepare_workspace';current();fs.mkdirSync(binding.target, { mode: 0o700 })
-        await prepareLinuxExecutionWorkspaceAnchor(binding, current);current()
-        const value = { control: { baseline_id: plan.control_baseline_id, instance_id: plan.instance_id, uid: plan.account.uid,
-          parent: parents.control, identity: identities.get(parents.control.parent)! },
-          work_slots: plan.baselines.filter(b => b.baseline_id !== plan.control_baseline_id).map((b, i) => ({ baseline_id: b.baseline_id, instance_id: plan.instance_id,
-            parent: parents.slots[i], identity: identities.get(parents.slots[i].parent)!, lease: null })) }
-        stage = 'verify_original_effects'
-        const checked = await verify(plan, value, current)
+        const checked = await createResources(plan, 'crabot-provision-' + original.operation_id, current, next => { stage = next })
         const receipt: Receipt = { version: 1, operation_id: original.operation_id, binding_sha256: original.binding_sha256,
           profile_sha256: original.profile_sha256, prepared: checked }
         if (Buffer.byteLength(JSON.stringify(receipt)) + 1 > receiptMaximum) return unknown()
@@ -196,13 +247,9 @@ export function installedExecutionProvisioning(profile: LinuxExecutionInstalledP
             value = { control, work_slots }
           } finally { store.close() }
         } else {
-          const file = 'u' + plan.account.uid + '.json'
-          if (absent(path.join(receiptDirectory, file))) return null
-          const receipt = new PrivateExecutionJournal<Receipt>(receiptDirectory, file, receiptMaximum).initial
-          if (!receipt || Object.keys(receipt).sort().join(',') !== 'binding_sha256,operation_id,prepared,profile_sha256,version'
-            || receipt.version !== 1 || receipt.operation_id !== original.operation_id || receipt.binding_sha256 !== original.binding_sha256
-            || receipt.profile_sha256 !== original.profile_sha256) return unknown()
-          value = receipt.prepared
+          const receipt = readReceipt(plan, original)
+          if (!receipt) return null
+          value = receipt
         }
         // The receipt transports original OS observations; only the original SQL transaction may publish ready.
         stage = 'verify_original_effects'

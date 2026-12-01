@@ -38,6 +38,7 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
   private readonly createdRequests=new WeakMap<ExecutionControlCreateRequest,ExecutionDomainRecord>()
   private readonly stopping=new Map<string,Promise<ExecutionDomainRecord>>()
   private readonly instanceStops=new Map<string,Promise<void>>()
+  private admissionSuspended=false
 
   constructor(private readonly ledger: ExecutionResourceLedger & { readonly persistenceBlocked: boolean }, private readonly domains: ExecutionDomainRegistry,
     private readonly admission: ExecutionResourceAdmission, private readonly backend: ExecutionDomainBackend,
@@ -47,11 +48,14 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
 
   async status(context:ExecutionControlContext):Promise<Omit<ExecutionControlStatus,'owner'>> {
     this.current(context)
+    if(this.admissionSuspended)return {state:'not_ready',reason_codes:['CONTROL_UNVERIFIED']}
     if(this.instanceStops.has(context.owner.instance_id))return {state:'not_ready',reason_codes:['PRIOR_RUNTIME_UNSETTLED']}
     if(this.ledger.persistenceBlocked||this.domains.persistenceBlocked)return {state:'not_ready',reason_codes:['STORAGE_UNAVAILABLE']}
     const status=await this.checkPolicy(context);this.current(context)
-    return status
+    return this.admissionSuspended?{state:'not_ready',reason_codes:['CONTROL_UNVERIFIED']}:status
   }
+
+  suspendAdmission():void {this.admissionSuspended=true}
 
   async assertWorkAllowed(context:ExecutionControlContext):Promise<void> {
     if((await this.status(context)).state!=='ready')throw new ExecutionControlError('NOT_READY')
@@ -90,6 +94,7 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
         return creation.record
       },()=>{
         this.current(context)
+        if(this.admissionSuspended)throw new ExecutionControlError('NOT_READY')
         const actual=this.lookup(creation.record!.domain_id)
         if(!actual||actual.state!=='preparing'||actual.stop_requested)throw new ExecutionControlError('NOT_READY')
         creation.dispatched=true
