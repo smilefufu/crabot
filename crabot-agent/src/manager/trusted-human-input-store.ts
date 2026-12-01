@@ -1,4 +1,5 @@
-import { promises as fs } from 'node:fs'
+import { promises as fs, type BigIntStats } from 'node:fs'
+import type { FileHandle } from 'node:fs/promises'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
@@ -35,9 +36,74 @@ function original(message: ChannelMessage): ChannelMessage {
   return JSON.parse(JSON.stringify({ ...raw, sender })) as ChannelMessage
 }
 
+export const MANAGER_STORE_CACHE_BYTES = 32 * 1024 * 1024
+
+export function fileVersion(stat: BigIntStats): string {
+  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':')
+}
+
+/** Read and version-stamp a JSON file, clearing version on concurrent modification. */
+export async function readVersionedJson(target: string): Promise<{ version: string | null; raw: string; bytes: number } | null> {
+  let handle: FileHandle | undefined
+  let raw: string, before: string, after: string, current: string
+  try {
+    handle = await fs.open(target, 'r')
+    before = fileVersion(await handle.stat({ bigint: true }))
+    raw = await handle.readFile('utf8')
+    after = fileVersion(await handle.stat({ bigint: true }))
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
+  } finally {
+    await handle?.close().catch(() => undefined)
+  }
+  try {
+    current = fileVersion(await fs.stat(target, { bigint: true }))
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
+  }
+  const stable = before === after && after === current
+  return { version: stable ? current : null, raw, bytes: Buffer.byteLength(raw, 'utf8') }
+}
+
+export function updateLruCache<T extends { readonly bytes: number }>(
+  cache: Map<ManagerKey, T>,
+  totalBytes: number,
+  key: ManagerKey,
+  entry: T | null,
+  maxBytes = MANAGER_STORE_CACHE_BYTES,
+): number {
+  const existing = cache.get(key)
+  if (existing) {
+    cache.delete(key)
+    totalBytes -= existing.bytes
+  }
+  if (!entry || entry.bytes > maxBytes) return totalBytes
+  cache.set(key, entry)
+  totalBytes += entry.bytes
+  while (totalBytes > maxBytes && cache.size > 0) {
+    const oldestKey = cache.keys().next().value
+    if (oldestKey === undefined) break
+    const oldest = cache.get(oldestKey)!
+    cache.delete(oldestKey)
+    totalBytes -= oldest.bytes
+  }
+  return totalBytes
+}
+
+interface CachedInputs {
+  readonly version: string
+  readonly state: State
+  readonly byId: ReadonlyMap<string, TrustedHumanInput>
+  readonly bytes: number
+}
+
 /** Not exposed to tools/RPC. Only the authenticated ingress composition may call capture. */
 export class TrustedHumanInputStore {
   private readonly locks = new Map<ManagerKey, AsyncMutex>()
+  private readonly readCache = new Map<ManagerKey, CachedInputs>()
+  private cacheBytes = 0
   constructor(private readonly root: string, private readonly deps: Dependencies) {}
   private mutex(key: ManagerKey): AsyncMutex {
     let mutex = this.locks.get(key)
@@ -45,7 +111,27 @@ export class TrustedHumanInputStore {
     return mutex
   }
   private file(key: ManagerKey): string { return path.join(this.root, encodeSegment(key), 'request-sources.json') }
-  async list(key: ManagerKey): Promise<TrustedHumanInput[]> { return this.mutex(key).run(async () => (await this.read(key)).inputs) }
+  private invalidateCache(key: ManagerKey): void { this.cacheBytes = updateLruCache(this.readCache, this.cacheBytes, key, null) }
+  private setCache(key: ManagerKey, entry: CachedInputs): void { this.cacheBytes = updateLruCache(this.readCache, this.cacheBytes, key, entry) }
+  async currentVersion(key: ManagerKey): Promise<string | null> {
+    return this.mutex(key).run(async () => {
+      try { return fileVersion(await fs.stat(this.file(key), { bigint: true })) }
+      catch (error) {
+        this.invalidateCache(key)
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+        throw error
+      }
+    })
+  }
+  async readVersioned(key: ManagerKey): Promise<{ version: string | null; byId: ReadonlyMap<string, TrustedHumanInput>; bytes: number }> {
+    return this.mutex(key).run(async () => {
+      const { version, byId, bytes } = await this.readCached(key)
+      return { version, byId, bytes }
+    })
+  }
+  async list(key: ManagerKey): Promise<TrustedHumanInput[]> {
+    return this.mutex(key).run(async () => structuredClone((await this.readCached(key)).state.inputs))
+  }
   capture(key: ManagerKey, messages: ReadonlyArray<ChannelMessage>): Promise<TrustedHumanInput[]> {
     const batch = structuredClone(messages), receivedAt = this.deps.now()
     if (!timestamp(receivedAt)) return Promise.reject(new Error('Invalid trusted human input receive time'))
@@ -79,10 +165,40 @@ export class TrustedHumanInputStore {
       return structuredClone(results)
     })
   }
-  private async read(key: ManagerKey): Promise<State> {
-    let value: unknown
-    try { value = JSON.parse(await fs.readFile(this.file(key), 'utf8')) }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { version: 1, inputs: [] }; throw error }
+  private async readCached(key: ManagerKey): Promise<{ version: string | null; state: State; byId: ReadonlyMap<string, TrustedHumanInput>; bytes: number }> {
+    const target = this.file(key)
+    let version: string
+    try { version = fileVersion(await fs.stat(target, { bigint: true })) }
+    catch (error) {
+      this.invalidateCache(key)
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return { version: null, state: { version: 1, inputs: [] }, byId: new Map(), bytes: 0 }
+      }
+      throw error
+    }
+    const cached = this.readCache.get(key)
+    if (cached && cached.version === version) {
+      this.readCache.delete(key)
+      this.readCache.set(key, cached)
+      return cached
+    }
+    let loaded: { version: string | null; raw: string; bytes: number } | null
+    try { loaded = await readVersionedJson(target) }
+    catch (error) { this.invalidateCache(key); throw error }
+    if (!loaded) {
+      this.invalidateCache(key)
+      return { version: null, state: { version: 1, inputs: [] }, byId: new Map(), bytes: 0 }
+    }
+    let state: State
+    try { state = this.validateState(key, JSON.parse(loaded.raw)) }
+    catch (error) { this.invalidateCache(key); throw error }
+    const byId = new Map(state.inputs.map(input => [input.source_id, input]))
+    const entry: CachedInputs = { version: loaded.version ?? version, state, byId, bytes: loaded.bytes }
+    if (loaded.version !== null) this.setCache(key, entry)
+    else this.invalidateCache(key)
+    return { version: loaded.version, state, byId, bytes: loaded.bytes }
+  }
+  private validateState(key: ManagerKey, value: unknown): State {
     if (!exact(value, ['version', 'inputs']) || value.version !== 1 || !Array.isArray(value.inputs)) throw new Error('Unsupported trusted human input store')
     const ids = new Set<string>(), messages = new Set<string>()
     let sequence = 0
@@ -96,7 +212,14 @@ export class TrustedHumanInputStore {
     }
     return value as unknown as State
   }
+  private async read(key: ManagerKey): Promise<State> {
+    let value: unknown
+    try { value = JSON.parse(await fs.readFile(this.file(key), 'utf8')) }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { version: 1, inputs: [] }; throw error }
+    return this.validateState(key, value)
+  }
   private async write(key: ManagerKey, state: State): Promise<void> {
+    this.invalidateCache(key)
     const target = this.file(key), temporary = `${target}.${randomUUID()}.tmp`
     await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 })
     try {

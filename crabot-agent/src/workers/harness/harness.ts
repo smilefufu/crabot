@@ -4171,6 +4171,10 @@ export class WorkerHarness {
     }
   }
 
+  async hasWorkspaceHistory(): Promise<boolean> {
+    return this.deps.workspaces.hasHistory()
+  }
+
   /** Closed history only. The returned managed scope is never supplied to execution or write entrypoints. */
   async workspaceHistoryRead(workerId: string, incarnationId: string) {
     const readOwner = async () => {

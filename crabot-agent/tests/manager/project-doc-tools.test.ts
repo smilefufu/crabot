@@ -195,6 +195,75 @@ describe('project document tools', () => {
     expect(await fs.readFile(join(project, 'README.md'), 'utf8')).toBe('unrelated replacement')
   })
 
+  it('hasHistoryWorkspace 返回 false 时跳过 history 扫描与 listWorkers', async () => {
+    const historyWorkspace = vi.fn(async () => null)
+    const hasHistoryWorkspace = vi.fn(async () => false)
+    const managedWorkspace = vi.fn((_id: string, workspace: string) => async () => fs.realpath(workspace))
+    const realProject = await fs.realpath(project)
+
+    const explicitDeps = {
+      ledger,
+      managerKey: KEY,
+      managerPrincipalPermissions: permissions({ storage: { workspace_path: project, access: 'read' } }),
+      readWorkerContext: async () => undefined,
+      managedWorkspace,
+      historyWorkspace,
+      hasHistoryWorkspace,
+    }
+    await expect(authorizeProjectRoot(explicitDeps as never, project, false)).resolves.toBe(realProject)
+    expect(hasHistoryWorkspace).toHaveBeenCalledTimes(1)
+    expect(ledger.listWorkers).not.toHaveBeenCalled()
+    expect(historyWorkspace).not.toHaveBeenCalled()
+
+    const managedDeps = {
+      ledger,
+      managerKey: KEY,
+      managerPrincipalPermissions: permissions(),
+      readWorkerContext: async () => undefined,
+      managedWorkspace,
+      historyWorkspace,
+      hasHistoryWorkspace,
+    }
+    expect((await checkProjectFileAccess(managedDeps as never, realProject, false)).allowed).toBe(true)
+    expect(hasHistoryWorkspace).toHaveBeenCalledTimes(2)
+    expect(ledger.listWorkers).toHaveBeenCalledTimes(1)
+    expect(historyWorkspace).not.toHaveBeenCalled()
+  })
+
+  it('hasHistoryWorkspace 返回 true 时仅筛查已关闭且路径覆盖 logical 的 worker history', async () => {
+    workers[0].task = { ...workers[0].task, status: 'closed', closed: { by: 'migration', at: '2026-10-21T00:00:00.000Z' } }
+    workers[1].task = { ...workers[1].task, status: 'closed', closed: { by: 'migration', at: '2026-10-21T00:00:00.000Z' } }
+    workers.push(
+      worker('w-running', KEY, project),
+      worker('w-other-closed', OTHER_KEY, project),
+    )
+    workers[3].task = { ...workers[3].task, status: 'closed', closed: { by: 'migration', at: '2026-10-21T00:00:00.000Z' } }
+
+    const moved = join(root, 'moved-project')
+    await fs.rename(project, moved)
+    const actual = await fs.realpath(moved)
+    await fs.mkdir(project)
+
+    const listWorkers = vi.fn(async (key: ManagerKey, filter?: (entry: LedgerWorker) => boolean) =>
+      workers.filter((entry) => entry.manager_key === key && (!filter || filter(entry))),
+    )
+    const historyWorkspace = vi.fn(async (id: string) => id === 'w-project'
+      ? { before_root: project, after_root: actual, verify: async () => {}, managedScope: async () => actual }
+      : null)
+    const deps = {
+      ledger: { ...ledger, listWorkers } as unknown as LedgerStore,
+      managerKey: KEY,
+      managerPrincipalPermissions: permissions(),
+      readWorkerContext: async () => undefined,
+      historyWorkspace,
+      hasHistoryWorkspace: async () => true,
+    }
+    await expect(authorizeProjectRoot(deps as never, project, false)).resolves.toBe(actual)
+    expect(listWorkers).toHaveBeenCalledTimes(1)
+    expect(typeof listWorkers.mock.calls[0][1]).toBe('function')
+    expect(historyWorkspace.mock.calls.map(([id]) => id)).toEqual(['w-project'])
+  })
+
   it('只暴露项目文档读取，且没有 worker_id 参数或写入入口', () => {
     const built = tools(humanWake(permissions()))
     expect(built.map((entry) => entry.name)).toEqual(['inspect_project_docs'])

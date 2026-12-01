@@ -821,9 +821,10 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
     },
   })
   const sharedProjectLedger: ToolFaceDeps['projectDocs']['ledger'] = {
-    listWorkers: async key => {
+    listWorkers: async (key, filter) => {
       const visible = []
       for (const worker of await ledger.listWorkers(key)) {
+        if (filter && !filter(worker)) continue
         try { const bound = await requestGuard.load(worker.worker_id); if (!bound || bound.worker.origin.request!.execution_scope === 'group') visible.push(worker) } catch { /* Unverifiable metadata stays out of shared results. */ }
       }
       return visible
@@ -1214,6 +1215,7 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
           ledger: sharedProjectLedger,
           managedWorkspace: (id, workspace) => harness.managedWorkspaceScope(id, workspace),
           historyWorkspace: (id, incarnation) => harness.workspaceHistoryRead(id, incarnation),
+          hasHistoryWorkspace: () => harness.hasWorkspaceHistory(),
           readWorkerContext: (workerId) => workerContextStore.read(workerId),
           managerKey: key,
           managerPrincipalPermissions: managerPermissions ?? undefined,

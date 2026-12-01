@@ -7,7 +7,7 @@ import { encodeSegment } from '../workers/harness/ledger-store.js'
 import { assertRequestPermissionSources, type ConversationRequestSource, type ResolveRequestPermissionSourcesResult } from './request-permission-sources.js'
 import type { ConversationRequestRecord, ConversationRequestDelivery } from './conversation-request.js'
 import type { TrustedHumanInput } from './trusted-human-input.js'
-import type { TrustedHumanInputStore } from './trusted-human-input-store.js'
+import { fileVersion, readVersionedJson, updateLruCache, type TrustedHumanInputStore } from './trusted-human-input-store.js'
 import type { ManagerKey } from './types.js'
 
 interface State { version: 1; requests: ConversationRequestRecord[] }
@@ -46,9 +46,19 @@ function assertDelivery(value: unknown, source: TrustedHumanInput): asserts valu
     || value.kind === 'requester_private' && source.identity_status === 'friend' && !!source.sender_friend_id && value.requester_friend_id === source.sender_friend_id)) throw new Error('Invalid request delivery; private delivery requires the known original sender')
 }
 
+interface CachedRequests {
+  readonly sourcesVersion: string | null
+  readonly requestsVersion: string
+  readonly byId: ReadonlyMap<string, ConversationRequestRecord>
+  readonly sourcesById: ReadonlyMap<string, TrustedHumanInput>
+  readonly bytes: number
+}
+
 /** Internal host store. A current successfully captured input window is required for creation. */
 export class ConversationRequestStore {
   private readonly locks = new Map<ManagerKey, AsyncMutex>()
+  private readonly readCache = new Map<ManagerKey, CachedRequests>()
+  private cacheBytes = 0
   constructor(private readonly root: string, private readonly sources: TrustedHumanInputStore, private readonly deps: Dependencies) {}
   private mutex(key: ManagerKey): AsyncMutex {
     let mutex = this.locks.get(key)
@@ -56,6 +66,8 @@ export class ConversationRequestStore {
     return mutex
   }
   private file(key: ManagerKey): string { return path.join(this.root, encodeSegment(key), 'requests.json') }
+  private invalidateCache(key: ManagerKey): void { this.cacheBytes = updateLruCache(this.readCache, this.cacheBytes, key, null) }
+  private setCache(key: ManagerKey, entry: CachedRequests): void { this.cacheBytes = updateLruCache(this.readCache, this.cacheBytes, key, entry) }
   forInputs(key: ManagerKey, inputs: ReadonlyArray<TrustedHumanInput>): { create(proposal: Proposal): Promise<ConversationRequestRecord> } {
     const admitted = new Map<string, string>()
     for (const input of inputs) {
@@ -92,8 +104,9 @@ export class ConversationRequestStore {
   }
   async get(key: ManagerKey, requestId: string): Promise<{ record: ConversationRequestRecord; source: TrustedHumanInput } | null> {
     return this.mutex(key).run(async () => {
-      const sources = await this.sourceMap(key), state = await this.read(key, sources), record = state.requests.find(item => item.request_id === requestId)
-      return record ? structuredClone({ record, source: sources.get(record.source_id)! }) : null
+      const snapshot = await this.readCached(key)
+      const record = snapshot.byId.get(requestId)
+      return record ? structuredClone({ record, source: snapshot.sourcesById.get(record.source_id)! }) : null
     })
   }
   async attachWorker(key: ManagerKey, requestId: string, workerId: string): Promise<void> {
@@ -113,10 +126,50 @@ export class ConversationRequestStore {
     })
   }
   private async sourceMap(key: ManagerKey): Promise<Map<string, TrustedHumanInput>> { return new Map((await this.sources.list(key)).map(source => [source.source_id, source])) }
-  private async read(key: ManagerKey, sources: Map<string, TrustedHumanInput>): Promise<State> {
-    let value: unknown
-    try { value = JSON.parse(await fs.readFile(this.file(key), 'utf8')) }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { version: 1, requests: [] }; throw error }
+  private async readCached(key: ManagerKey): Promise<{ byId: ReadonlyMap<string, ConversationRequestRecord>; sourcesById: ReadonlyMap<string, TrustedHumanInput> }> {
+    const target = this.file(key)
+    const sourcesVersion = await this.sources.currentVersion(key)
+    let requestsVersion: string
+    try { requestsVersion = fileVersion(await fs.stat(target, { bigint: true })) }
+    catch (error) {
+      this.invalidateCache(key)
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        await this.sources.readVersioned(key)
+        return { byId: new Map(), sourcesById: new Map() }
+      }
+      throw error
+    }
+    const cached = this.readCache.get(key)
+    if (cached && cached.sourcesVersion === sourcesVersion && cached.requestsVersion === requestsVersion) {
+      this.readCache.delete(key)
+      this.readCache.set(key, cached)
+      return cached
+    }
+    const sourceSnap = await this.sources.readVersioned(key)
+    let loaded: { version: string | null; raw: string; bytes: number } | null
+    try { loaded = await readVersionedJson(target) }
+    catch (error) { this.invalidateCache(key); throw error }
+    if (!loaded) {
+      this.invalidateCache(key)
+      return { byId: new Map(), sourcesById: new Map() }
+    }
+    let state: State
+    try { state = this.validateState(key, JSON.parse(loaded.raw), sourceSnap.byId) }
+    catch (error) { this.invalidateCache(key); throw error }
+    const byId = new Map(state.requests.map(item => [item.request_id, item]))
+    const finalSourcesVersion = await this.sources.currentVersion(key)
+    const entry: CachedRequests = {
+      sourcesVersion: finalSourcesVersion,
+      requestsVersion: loaded.version ?? requestsVersion,
+      byId,
+      sourcesById: sourceSnap.byId,
+      bytes: loaded.bytes + sourceSnap.bytes,
+    }
+    if (loaded.version !== null && sourceSnap.version === finalSourcesVersion) this.setCache(key, entry)
+    else this.invalidateCache(key)
+    return { byId, sourcesById: sourceSnap.byId }
+  }
+  private validateState(key: ManagerKey, value: unknown, sources: ReadonlyMap<string, TrustedHumanInput>): State {
     if (!exact(value, ['version', 'requests']) || value.version !== 1 || !Array.isArray(value.requests)) throw new Error('Unsupported request store')
     const ids = new Set<string>(), workers = new Set<string>(), checked: ConversationRequestRecord[] = []
     for (const item of value.requests) {
@@ -134,7 +187,14 @@ export class ConversationRequestStore {
     }
     return value as unknown as State
   }
+  private async read(key: ManagerKey, sources: Map<string, TrustedHumanInput>): Promise<State> {
+    let value: unknown
+    try { value = JSON.parse(await fs.readFile(this.file(key), 'utf8')) }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { version: 1, requests: [] }; throw error }
+    return this.validateState(key, value, sources)
+  }
   private async write(key: ManagerKey, state: State): Promise<void> {
+    this.invalidateCache(key)
     const target = this.file(key), temporary = `${target}.${randomUUID()}.tmp`
     await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 })
     try {

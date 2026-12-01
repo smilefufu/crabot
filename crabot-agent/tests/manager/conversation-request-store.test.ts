@@ -171,4 +171,80 @@ describe('Conversation request immutable scope, source and delivery', () => {
     const [folder] = await fs.readdir(directory); await fs.rm(path.join(directory, folder, 'request-sources.json'))
     await expect(requests.get(key, saved.request_id)).rejects.toThrow(/source/i)
   })
+
+  it('caches unchanged request and input stores across repeated lookups and isolates returned clones', async () => {
+    const batch = Array.from({ length: 50 }, (_, index) => raw(`msg-${index}`, `Read part-${index}.`))
+    const captured = await inputs.capture(key, batch)
+    const context = requests.forInputs(key, captured)
+    const created = []
+    for (const source of captured) {
+      created.push(await context.create({ source_id: source.source_id, delivery: 'origin' }))
+    }
+
+    const openSpy = vi.spyOn(fs, 'open')
+    const readFileSpy = vi.spyOn(fs, 'readFile')
+    for (const saved of created) {
+      const loaded = await requests.get(key, saved.request_id)
+      expect(loaded?.record.request_id).toBe(saved.request_id)
+      loaded!.record.worker_ids.push('mutated-by-caller')
+      loaded!.source.message.content.text = 'mutated-by-caller'
+    }
+    const listed = await inputs.list(key)
+    expect(listed).toHaveLength(50)
+    listed[0].message.content.text = 'mutated-list'
+    expect(openSpy.mock.calls.length + readFileSpy.mock.calls.length).toBeLessThanOrEqual(2)
+
+    const rechecked = await requests.get(key, created[0].request_id)
+    expect(rechecked?.record.worker_ids).toEqual([])
+    expect(rechecked?.source.message.content.text).toBe('Read part-0.')
+  })
+
+  it('invalidates cached request/source state on external same-size mtime-restored tamper, deletion, and failed writes', async () => {
+    const { source, context } = await window()
+    const saved = await context.create({ source_id: source.source_id, delivery: 'origin' })
+    const [folder] = await fs.readdir(directory)
+    const reqFile = path.join(directory, folder, 'requests.json')
+    const srcFile = path.join(directory, folder, 'request-sources.json')
+
+    expect((await requests.get(key, saved.request_id))?.record.status).toBe('open')
+
+    // Same-size external write to request-sources.json with restored mtime
+    const origSrc = await fs.readFile(srcFile, 'utf8')
+    const origSrcStat = await fs.stat(srcFile)
+    const tamperedSrc = origSrc.replace('Read A. Write B.', 'Read X. Write B.')
+    expect(Buffer.byteLength(tamperedSrc)).toBe(Buffer.byteLength(origSrc))
+    await fs.writeFile(srcFile, tamperedSrc)
+    await fs.utimes(srcFile, origSrcStat.atime, origSrcStat.mtime)
+    await expect(requests.get(key, saved.request_id)).rejects.toThrow()
+
+    await fs.writeFile(srcFile, origSrc)
+    expect((await requests.get(key, saved.request_id))?.record.status).toBe('open')
+
+    // Same-size external write to requests.json with restored mtime
+    const origReq = await fs.readFile(reqFile, 'utf8')
+    const origReqStat = await fs.stat(reqFile)
+    const flippedHashChar = saved.source_sha256.endsWith('0') ? '1' : '0'
+    const tamperedReq = origReq.replace(saved.source_sha256, saved.source_sha256.slice(0, -1) + flippedHashChar)
+    expect(Buffer.byteLength(tamperedReq)).toBe(Buffer.byteLength(origReq))
+    await fs.writeFile(reqFile, tamperedReq)
+    await fs.utimes(reqFile, origReqStat.atime, origReqStat.mtime)
+    await expect(requests.get(key, saved.request_id)).rejects.toThrow()
+
+    await fs.writeFile(reqFile, origReq)
+    expect((await requests.get(key, saved.request_id))?.record.status).toBe('open')
+
+    // Deleting request-sources.json while requests.json cache was warm must reject
+    await fs.rm(srcFile)
+    await expect(requests.get(key, saved.request_id)).rejects.toThrow(/source/i)
+
+    // Restore files, populate cache, then fail a rename on attachWorker & capture
+    await fs.writeFile(srcFile, origSrc)
+    expect((await requests.get(key, saved.request_id))?.record.worker_ids).toEqual([])
+    const rename = vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('rename failed attach'))
+    await expect(requests.attachWorker(key, saved.request_id, 'w-fail')).rejects.toThrow('rename failed attach')
+    expect((await requests.get(key, saved.request_id))?.record.worker_ids).toEqual([])
+    rename.mockRejectedValueOnce(new Error('rename failed capture'))
+    await expect(inputs.capture(key, [raw('2', 'Read C.')])).rejects.toThrow('rename failed capture')
+    expect(await inputs.list(key)).toHaveLength(1)
+  })
 })
