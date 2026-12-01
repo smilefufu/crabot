@@ -609,9 +609,10 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
     listWorkerBackground: deps.listWorkerBackground,
     hasPendingWorkerNotification: deps.hasPendingWorkerNotification,
     readReviewBackgrounds: deps.readReviewBackgrounds,
-    onContinuationSweep: async () => {
+    onContinuationSweep: async (managerKeys) => {
       if (!candidatesReady || candidatesClosing) return
-      for (const { managerKey } of await ledger.listAllWorkers()) scheduleCandidates(managerKey)
+      const keys = managerKeys ?? [...new Set((await ledger.listAllWorkers()).map((entry) => entry.managerKey))]
+      for (const managerKey of keys) scheduleCandidates(managerKey)
     },
     isClosing: deps.isClosing,
     validateLegacyContinuationAuth: (auth) => principals.validateLegacyContinuationAuth(auth),

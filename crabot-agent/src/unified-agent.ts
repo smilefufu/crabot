@@ -4033,11 +4033,31 @@ export class UnifiedAgent extends ModuleBase {
   private async handleListWorkersAdmin(params: ListWorkersAdminParams): Promise<ListWorkersAdminResult> {
     const stack = this.requireManagerStack()
     const all = await stack.ledger.listAllWorkers()
-    const managerKeys = new Set(all.map((entry) => entry.managerKey))
+    const workersByManager = new Map<ManagerKey, import('./workers/harness/ledger-types.js').LedgerWorker[]>()
+    const activeWorkerIds = new Set<string>()
+    for (const entry of all) {
+      const list = workersByManager.get(entry.managerKey)
+      if (list) list.push(entry.worker)
+      else workersByManager.set(entry.managerKey, [entry.worker])
+      if (entry.worker.task.status !== 'closed') activeWorkerIds.add(entry.worker.worker_id)
+    }
+    let backgroundRecords: Promise<BgEntityRecord[]> | undefined
+    const readBackgrounds = () => {
+      if (!this.agentHandler) throw new Error('Worker background registry is not initialized')
+      return backgroundRecords ??= activeWorkerIds.size === 0
+        ? Promise.resolve([])
+        : this.builtinBgRegistry.list({ owner_worker_ids: activeWorkerIds })
+    }
+    const background = this.agentHandler && this.builtinBgRegistry ? {
+      hasRunningBg: async (workerId: string) => {
+        const records = await readBackgrounds()
+        return this.agentHandler!.hasRunningBgForWorker(workerId, undefined, 'all', records)
+      },
+    } : undefined
     const views = new Map<ManagerKey, WorkerViewSelection>()
-    await Promise.all([...managerKeys].map(async (managerKey) => {
+    await Promise.all([...workersByManager].map(async ([managerKey, workers]) => {
       try {
-        views.set(managerKey, await stack.harness.workerView(all.filter(entry => entry.managerKey === managerKey).map(entry => entry.worker), await stack.workboard.load(managerKey)))
+        views.set(managerKey, await stack.harness.workerView(workers, await stack.workboard.load(managerKey), undefined, background))
       } catch {
         // The read model retains the old nonterminal view when the board cannot be read;
         // it must not silently treat the failure as an empty project set.

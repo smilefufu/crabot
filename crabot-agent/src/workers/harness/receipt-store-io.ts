@@ -18,6 +18,50 @@ export function receiptFilePath(workersDir: string, workerId: string, filename: 
   return join(workersDir, workerId, filename)
 }
 
+export async function readFileVersion(path: string): Promise<string | null> {
+  try {
+    const stat = await fs.stat(path, { bigint: true })
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
+  }
+}
+
+/** Version-validated per-worker cache; callers must invoke under their per-worker mutex. */
+export class WorkerFileCache<T> {
+  private readonly entries = new Map<string, { version: string | null; value: T }>()
+
+  constructor(private readonly maxBytes = Infinity) {}
+
+  invalidate(workerId: string): void {
+    this.entries.delete(workerId)
+  }
+
+  async read(
+    workerId: string,
+    filePath: string,
+    emptyValue: () => T,
+    loadFromDisk: () => Promise<{ value: T; bytes?: number }>,
+  ): Promise<T> {
+    const version = await readFileVersion(filePath)
+    const cached = this.entries.get(workerId)
+    if (cached && cached.version === version) return structuredClone(cached.value)
+    this.entries.delete(workerId)
+    if (version === null) {
+      const empty = emptyValue()
+      this.entries.set(workerId, { version: null, value: structuredClone(empty) })
+      return empty
+    }
+    const { value, bytes = 0 } = await loadFromDisk()
+    const after = await readFileVersion(filePath)
+    if (after === version && bytes <= this.maxBytes) {
+      this.entries.set(workerId, { version, value: structuredClone(value) })
+    }
+    return value
+  }
+}
+
 export async function readReceiptFile<T>(path: string): Promise<T[]> {
   let raw: string
   try {

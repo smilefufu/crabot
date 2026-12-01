@@ -704,7 +704,7 @@ export class AgentHandler {
   }
 
   async hasRunningBgForWorker(workerId: string, incarnationId?: string, scope?: 'all', snapshot?: readonly BgEntityRecord[]): Promise<boolean> {
-    const entities = snapshot ?? await this.bgRegistry.list()
+    const entities = snapshot ?? await this.bgRegistry.list({ owner_worker_id: workerId })
     return entities.some((entity) =>
       entity.owner.worker_id === workerId && (scope === 'all' || entity.owner.incarnation_id === incarnationId) && (
         entity.status === 'running' ||
@@ -715,12 +715,12 @@ export class AgentHandler {
 
   /** Durable pending receipts cover queued, held and in-flight WorkerInbox delivery. */
   async hasPendingWorkerNotification(workerId: string): Promise<boolean> {
-    return (await this.bgRegistry.list()).some(entity =>
+    return (await this.bgRegistry.list({ owner_worker_id: workerId })).some(entity =>
       entity.owner.worker_id === workerId && entity.exit_notification?.status === 'pending')
   }
 
   async listWorkerBackground(workerId: string, snapshot?: readonly BgEntityRecord[]): Promise<Pick<BgEntityRecord, 'entity_id' | 'type' | 'status' | 'ended_at'>[]> {
-    return (snapshot ?? await this.bgRegistry.list()).filter(entity => entity.owner.worker_id === workerId)
+    return (snapshot ?? await this.bgRegistry.list({ owner_worker_id: workerId })).filter(entity => entity.owner.worker_id === workerId)
       .map(({ entity_id, type, status, ended_at }) => ({ entity_id, type, status, ended_at }))
   }
 

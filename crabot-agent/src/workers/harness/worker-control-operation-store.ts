@@ -4,6 +4,9 @@ import { dirname, join } from 'path'
 import { AsyncMutex } from '../async-mutex.js'
 import type { IncarnationId, WorkerImplId } from '../types.js'
 import type { ManagerKey } from './ledger-types.js'
+import { WorkerFileCache } from './receipt-store-io.js'
+
+const CONTROL_OP_CACHE_MAX_BYTES = 256 * 1024
 
 export type WorkerControlOperationKind = 'ui_response' | 'interrupt' | 'stop'
 export type WorkerControlOperationActor = 'manager' | 'system'
@@ -60,6 +63,7 @@ async function writeAtomic(path: string, contents: string): Promise<void> {
 /** Durable operation state. A Manager tool result only acknowledges admission; settlement is separate. */
 export class WorkerControlOperationStore {
   private readonly mutexes = new Map<string, AsyncMutex>()
+  private readonly fileCache = new WorkerFileCache<ControlOperationFile>(CONTROL_OP_CACHE_MAX_BYTES)
 
   constructor(private readonly workersDir: string) {}
 
@@ -68,6 +72,7 @@ export class WorkerControlOperationStore {
     options?: { readonly handoffSupersede?: boolean },
   ): Promise<WorkerControlOperation> {
     return this.mutex(params.worker_id).run(async () => {
+      this.fileCache.invalidate(params.worker_id)
       const file = await this.read(params.worker_id)
       const operation: WorkerControlOperation = { ...params, operation_id: randomUUID(), status: 'accepted' }
       await this.write(params.worker_id, {
@@ -83,27 +88,29 @@ export class WorkerControlOperationStore {
 
   async isHandoffSupersede(workerId: string, operationId: string): Promise<boolean> {
     return this.mutex(workerId).run(async () =>
-      (await this.read(workerId)).handoff_supersede_operations.includes(operationId),
+      (await this.readCached(workerId)).handoff_supersede_operations.includes(operationId),
     )
   }
 
   async get(workerId: string, operationId: string): Promise<WorkerControlOperation | undefined> {
-    return this.mutex(workerId).run(async () => (await this.read(workerId)).operations.find((item) => item.operation_id === operationId))
+    return this.mutex(workerId).run(async () =>
+      (await this.readCached(workerId)).operations.find((item) => item.operation_id === operationId),
+    )
   }
 
   async active(workerId: string): Promise<WorkerControlOperation[]> {
     return this.mutex(workerId).run(async () =>
-      (await this.read(workerId)).operations.filter((item) => !isSettled(item.status)),
+      (await this.readCached(workerId)).operations.filter((item) => !isSettled(item.status)),
     )
   }
 
   async list(workerId: string): Promise<WorkerControlOperation[]> {
-    return this.mutex(workerId).run(async () => (await this.read(workerId)).operations)
+    return this.mutex(workerId).run(async () => (await this.readCached(workerId)).operations)
   }
 
   async hasUnverifiedStop(workerId: string, incarnationId: IncarnationId): Promise<boolean> {
     return this.mutex(workerId).run(async () =>
-      (await this.read(workerId)).operations.some((operation) =>
+      (await this.readCached(workerId)).operations.some((operation) =>
         operation.kind === 'stop' &&
         operation.incarnation_id === incarnationId &&
         (operation.status === 'unknown' || operation.status === 'failed'),
@@ -113,7 +120,7 @@ export class WorkerControlOperationStore {
 
   async pendingNotifications(workerId: string): Promise<PendingControlOperationNotification[]> {
     return this.mutex(workerId).run(async () => {
-      const file = await this.read(workerId)
+      const file = await this.readCached(workerId)
       return file.notifications
         .filter((notification) => notification.consumed_at === undefined)
         .flatMap((notification) => {
@@ -139,6 +146,7 @@ export class WorkerControlOperationStore {
     detail?: string,
   ): Promise<WorkerControlOperation> {
     return this.mutex(workerId).run(async () => {
+      this.fileCache.invalidate(workerId)
       const file = await this.read(workerId)
       const index = file.operations.findIndex((item) => item.operation_id === operationId)
       if (index < 0) throw new Error(`worker control operation not found: ${operationId}`)
@@ -171,6 +179,7 @@ export class WorkerControlOperationStore {
     update: (notification: ControlOperationNotification) => ControlOperationNotification,
   ): Promise<void> {
     await this.mutex(workerId).run(async () => {
+      this.fileCache.invalidate(workerId)
       const file = await this.read(workerId)
       const index = file.notifications.findIndex((notification) => notification.operation_id === operationId)
       if (index < 0) throw new Error(`worker control operation notification not found: ${operationId}`)
@@ -193,27 +202,48 @@ export class WorkerControlOperationStore {
     return join(this.workersDir, workerId, 'control-operations.json')
   }
 
+  private async readCached(workerId: string): Promise<ControlOperationFile> {
+    return this.fileCache.read(
+      workerId,
+      this.path(workerId),
+      () => ({ version: 1, operations: [], notifications: [], handoff_supersede_operations: [] }),
+      async () => {
+        const parsed = await this.readParsed(workerId)
+        return { value: parsed.file, bytes: parsed.bytes }
+      },
+    )
+  }
+
   private async read(workerId: string): Promise<ControlOperationFile> {
+    return (await this.readParsed(workerId)).file
+  }
+
+  private async readParsed(workerId: string): Promise<{ file: ControlOperationFile; bytes: number }> {
     try {
-      const parsed = JSON.parse(await fs.readFile(this.path(workerId), 'utf8')) as Partial<ControlOperationFile>
+      const raw = await fs.readFile(this.path(workerId), 'utf8')
+      const parsed = JSON.parse(raw) as Partial<ControlOperationFile>
       if (parsed.version !== 1 || !Array.isArray(parsed.operations)) throw new Error('invalid worker control operation file')
       return {
-        version: 1,
-        operations: parsed.operations.map(operation => ({ ...operation, actor: operation.actor ?? 'manager' })),
-        notifications: Array.isArray(parsed.notifications) ? parsed.notifications as ControlOperationNotification[] : [],
-        handoff_supersede_operations: Array.isArray(parsed.handoff_supersede_operations)
-          ? parsed.handoff_supersede_operations.filter((item): item is string => typeof item === 'string')
-          : [],
+        bytes: Buffer.byteLength(raw),
+        file: {
+          version: 1,
+          operations: parsed.operations.map(operation => ({ ...operation, actor: operation.actor ?? 'manager' })),
+          notifications: Array.isArray(parsed.notifications) ? parsed.notifications as ControlOperationNotification[] : [],
+          handoff_supersede_operations: Array.isArray(parsed.handoff_supersede_operations)
+            ? parsed.handoff_supersede_operations.filter((item): item is string => typeof item === 'string')
+            : [],
+        },
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-        return { version: 1, operations: [], notifications: [], handoff_supersede_operations: [] }
+        return { bytes: 0, file: { version: 1, operations: [], notifications: [], handoff_supersede_operations: [] } }
       }
       throw error
     }
   }
 
   private async write(workerId: string, file: ControlOperationFile): Promise<void> {
+    this.fileCache.invalidate(workerId)
     await writeAtomic(this.path(workerId), JSON.stringify(file, null, 2) + '\n')
   }
 }

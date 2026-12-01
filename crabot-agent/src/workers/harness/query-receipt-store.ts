@@ -2,7 +2,7 @@ import { promises as fs } from 'fs'
 import { AsyncMutex } from '../async-mutex'
 import type { ManagerKey } from './ledger-types'
 import type { IncarnationId } from '../types'
-import { normalizeReceiptPreview, readReceiptFile, receiptFilePath, writeReceiptFile } from './receipt-store-io'
+import { normalizeReceiptPreview, readReceiptFile, receiptFilePath, WorkerFileCache, writeReceiptFile } from './receipt-store-io'
 
 export type QueryFailureCode =
   | 'fork_capability_unavailable'
@@ -51,6 +51,7 @@ const FILENAME = 'query-receipts.json'
 
 export class QueryReceiptStore {
   private readonly mutexes = new Map<string, AsyncMutex>()
+  private readonly receiptCache = new WorkerFileCache<WorkerQueryReceipt[]>()
 
   constructor(private readonly workersDir: string) {}
 
@@ -73,13 +74,13 @@ export class QueryReceiptStore {
 
   async get(workerId: string, queryId: string): Promise<WorkerQueryReceipt | undefined> {
     return this.getMutex(workerId).run(async () => {
-      const receipts = await this.read(workerId)
+      const receipts = await this.readCached(workerId)
       return receipts.find((receipt) => receipt.query_id === queryId)
     })
   }
 
   async list(workerId: string): Promise<WorkerQueryReceipt[]> {
-    return this.getMutex(workerId).run(() => this.read(workerId))
+    return this.getMutex(workerId).run(() => this.readCached(workerId))
   }
 
   async listPendingNotifications(): Promise<WorkerQueryReceipt[]> {
@@ -183,11 +184,21 @@ export class QueryReceiptStore {
 
   private async mutate<T>(workerId: string, mutator: (receipts: WorkerQueryReceipt[]) => T): Promise<T> {
     return this.getMutex(workerId).run(async () => {
+      this.receiptCache.invalidate(workerId)
       const receipts = await this.read(workerId)
       const result = mutator(receipts)
       await writeReceiptFile(this.path(workerId), receipts)
       return result
     })
+  }
+
+  private readCached(workerId: string): Promise<WorkerQueryReceipt[]> {
+    return this.receiptCache.read(
+      workerId,
+      this.path(workerId),
+      () => [],
+      async () => ({ value: await this.read(workerId) }),
+    )
   }
 
   private read(workerId: string): Promise<WorkerQueryReceipt[]> {

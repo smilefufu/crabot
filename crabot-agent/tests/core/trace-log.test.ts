@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -8,7 +8,7 @@ import type { AgentSpan, AgentTrace, ResumeCheckpoint } from '../../src/types.js
 let root: string
 let log: TraceLog
 beforeEach(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), 'trace-log-')); log = new TraceLog(root) })
-afterEach(() => { fs.rmSync(root, { recursive: true, force: true }) })
+afterEach(() => { vi.restoreAllMocks(); fs.rmSync(root, { recursive: true, force: true }) })
 
 const started_at = '2026-11-16T01:02:03.000Z'
 function trace(): AgentTrace {
@@ -127,5 +127,113 @@ describe('append-only trace log', () => {
     expect(after.trace.spans.length).toBeLessThan(before.trace.spans.length)
     expect(after.trace.spans.length).toBeGreaterThan(0)
     expect(after.trace.spans.at(-1)).toMatchObject({ span_id: '19' })
+  })
+
+  it('window() reads appended deltas incrementally without full-file readFileSync', () => {
+    log.start('t-1', started_at, 'agent', trace())
+    expect(log.window('t-1', started_at, 0)).toEqual({ spans: [], lastSeq: 0 })
+
+    const readSpy = vi.spyOn(fs, 'readFileSync')
+    readSpy.mockClear()
+
+    expect(log.window('t-1', started_at, 0)).toEqual({ spans: [], lastSeq: 0 })
+    log.append('t-1', started_at, { type: 'span_upsert', span: span('a') })
+    const w1 = log.window('t-1', started_at, 0)
+    log.append('t-1', started_at, { type: 'span_patch', span_id: 'a', patch: { status: 'completed', ended_at: started_at, duration_ms: 5, details: { output_summary: '中文增量输出' } } })
+    const w2 = log.window('t-1', started_at, 1)
+    log.append('t-1', started_at, { type: 'checkpoint', checkpoint: checkpoint() })
+    const w3 = log.window('t-1', started_at, 0)
+    log.append('t-1', started_at, { type: 'outcome_patch', outcome: { summary: 'done' } })
+    log.append('t-1', started_at, { type: 'trace_end', status: 'completed', ended_at: started_at })
+    const w4 = log.window('t-1', started_at, 0)
+    const w5 = log.window('t-1', started_at, 0)
+
+    expect(readSpy).not.toHaveBeenCalled()
+    readSpy.mockRestore()
+
+    expect(w1).toMatchObject({ lastSeq: 1, spans: [{ seq: 1, span: { span_id: 'a', status: 'running' } }] })
+    expect(w2?.spans[0].span.status).toBe('completed')
+    expect(w2?.spans[0].span.details).toMatchObject({ output_summary: '中文增量输出' })
+    expect(w3).toEqual({ spans: w2?.spans, lastSeq: 3 })
+    expect(w4).toEqual(new TraceLog(root).window('t-1', started_at, 0))
+    expect(w5).toEqual(w4)
+  })
+
+  it('window() resets folded state cleanly when trace_start or snapshot reopens incrementally', () => {
+    log.start('t-1', started_at, 'agent', trace())
+    log.append('t-1', started_at, { type: 'span_upsert', span: span('a') })
+    expect(log.window('t-1', started_at, 0)?.spans.map(item => item.span.span_id)).toEqual(['a'])
+
+    log.append('t-1', started_at, { type: 'snapshot', kind: 'agent', trace: { ...trace(), spans: [span('seed')] } })
+    log.append('t-1', started_at, { type: 'span_patch', span_id: 'seed', patch: { status: 'completed', duration_ms: 12 } })
+    log.append('t-1', started_at, { type: 'span_upsert', span: span('b') })
+
+    const updated = log.window('t-1', started_at, 0)
+    expect(updated).toEqual(new TraceLog(root).window('t-1', started_at, 0))
+    expect(updated?.spans.map(item => item.span.span_id)).toEqual(['seed', 'b'])
+    expect(updated?.spans[0].span).toMatchObject({ status: 'completed', duration_ms: 12 })
+
+    log.append('t-1', started_at, { type: 'trace_start', kind: 'agent', trace: { ...trace(), spans: [] } })
+    const reopened = log.window('t-1', started_at, 0)
+    expect(reopened).toEqual(new TraceLog(root).window('t-1', started_at, 0))
+    expect(reopened?.spans).toEqual([])
+    expect(reopened?.lastSeq).toBe(5)
+  })
+
+  it('window() ignores partial trailing bytes and recovers after another writer repairs the tail', () => {
+    log.start('t-1', started_at, 'agent', trace())
+    log.append('t-1', started_at, { type: 'span_upsert', span: span('a') })
+    const file = log.file('t-1', started_at)
+    expect(log.window('t-1', started_at, 0)?.spans.map(item => item.span.span_id)).toEqual(['a'])
+
+    fs.appendFileSync(file, '{"v":1,"type":"span_up', 'utf-8')
+    expect(log.window('t-1', started_at, 0)).toEqual({ spans: [expect.objectContaining({ seq: 1 })], lastSeq: 1 })
+
+    new TraceLog(root).append('t-1', started_at, { type: 'span_upsert', span: span('b') })
+    const afterRepair = log.window('t-1', started_at, 0)
+    expect(afterRepair?.spans.map(item => item.span.span_id)).toEqual(['a', 'b'])
+    expect(afterRepair).toEqual(new TraceLog(root).window('t-1', started_at, 0))
+  })
+
+  it('window() invalidates cache on compact()', () => {
+    log.start('t-1', started_at, 'agent', trace())
+    log.append('t-1', started_at, { type: 'span_upsert', span: span('a') })
+    log.append('t-1', started_at, { type: 'checkpoint', checkpoint: checkpoint() })
+    log.append('t-1', started_at, { type: 'span_upsert', span: span('b') })
+    expect(log.window('t-1', started_at, 0)?.spans.map(item => item.span.span_id)).toEqual(['a', 'b'])
+
+    expect(log.compact('t-1', started_at, 1)).toBe(true)
+    const afterCompact = log.window('t-1', started_at, 0)
+    expect(afterCompact?.spans.map(item => item.span.span_id)).toEqual(['b'])
+    expect(afterCompact).toEqual(new TraceLog(root).window('t-1', started_at, 0))
+  })
+
+  it('lastSeq() reads tail chunks without full-file readFileSync even across large records', () => {
+    expect(log.lastSeq('missing', started_at)).toBe(0)
+    log.start('t-1', started_at, 'agent', trace())
+    for (let i = 0; i < 600; i++) {
+      log.append('t-1', started_at, {
+        type: 'span_upsert',
+        span: { ...span(`s-${i}`), details: { tool_name: 'Read', input_summary: 'x'.repeat(200) } },
+      })
+    }
+    const largeSeq = log.append('t-1', started_at, {
+      type: 'checkpoint',
+      checkpoint: { agent_version: '1', system_prompt: 'p'.repeat(90_000), messages: [], worker_state: { todo_items: [] } },
+    })
+    const file = log.file('t-1', started_at)
+    expect(fs.statSync(file).size).toBeGreaterThan(150_000)
+    fs.appendFileSync(file, '{"v":1,"broken":', 'utf-8')
+
+    const readSpy = vi.spyOn(fs, 'readFileSync')
+    readSpy.mockClear()
+
+    expect(new TraceLog(root).lastSeq('t-1', started_at)).toBe(largeSeq)
+    expect(readSpy).not.toHaveBeenCalled()
+
+    const emptyFile = log.file('t-empty', started_at)
+    fs.mkdirSync(path.dirname(emptyFile), { recursive: true })
+    fs.writeFileSync(emptyFile, '', 'utf-8')
+    expect(new TraceLog(root).lastSeq('t-empty', started_at)).toBe(0)
   })
 })

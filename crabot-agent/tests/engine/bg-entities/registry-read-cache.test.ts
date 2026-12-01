@@ -117,4 +117,30 @@ describe('BgEntityRegistry 读缓存', () => {
     expect(readEndedAt).toBeGreaterThan(0)
     expect(renameStartedAt).toBeGreaterThanOrEqual(readEndedAt)
   })
+
+  it('owner_worker_id 与 owner_worker_ids 索引精确筛选、克隆隔离并随写/删更新', async () => {
+    await registry.register(makeShellRecord({ entity_id: 'shell-w1-a', status: 'running', owner: { friend_id: 'u1', worker_id: 'w-1' }, spawned_by_task_id: 'w-1' }))
+    await registry.register(makeShellRecord({ entity_id: 'shell-w1-b', type: 'agent' as never, status: 'completed', owner: { friend_id: 'u1', worker_id: 'w-1' }, spawned_by_task_id: 'w-1' }))
+    await registry.register(makeShellRecord({ entity_id: 'shell-w2-a', status: 'running', owner: { friend_id: 'u2', worker_id: 'w-2' }, spawned_by_task_id: 'w-2' }))
+    await registry.register(makeShellRecord({ entity_id: 'shell-no-worker', status: 'running', owner: { friend_id: 'u3' }, spawned_by_task_id: 't-3' }))
+
+    // Cold read populates cache + byWorkerId index.
+    const w1All = await registry.list({ owner_worker_id: 'w-1' })
+    expect(w1All.map((r) => r.entity_id).sort()).toEqual(['shell-w1-a', 'shell-w1-b'])
+    w1All[0].status = 'killed'
+
+    const readSpy = vi.spyOn(fs, 'readFile')
+    readSpy.mockClear()
+
+    expect((await registry.list({ owner_worker_id: 'w-1', status: ['running'] })).map((r) => r.entity_id)).toEqual(['shell-w1-a'])
+    expect((await registry.list({ owner_worker_ids: new Set(['w-1', 'w-2']), type: 'shell' })).map((r) => r.entity_id).sort()).toEqual(['shell-w1-a', 'shell-w2-a'])
+    expect(await registry.list({ owner_worker_id: 'w-missing' })).toEqual([])
+    expect(readSpy).not.toHaveBeenCalled()
+
+    await registry.update('shell-w1-a', { status: 'completed', exit_code: 0 })
+    await registry.settleExitNotification('shell-w1-a', 'delivered')
+    await registry.removeTerminalShellsByTask('w-1')
+    expect((await registry.list({ owner_worker_id: 'w-1', type: 'shell' }))).toEqual([])
+    expect((await registry.list({ owner_worker_ids: new Set(['w-1', 'w-2']), status: ['running'] })).map((r) => r.entity_id)).toEqual(['shell-w2-a'])
+  })
 })
