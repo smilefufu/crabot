@@ -104,6 +104,17 @@ describe('bounded Linux object capacity',()=>{
     f.stats(scope,1,4)
     expect(()=>f.capacity.verifyHelperLaunch([unit])).not.toThrow()
   })
+  it('reports the live object census without flooding the journal or allowing a blocked helper',async()=>{
+    const f=fixture(),scope=f.profile.helpers
+    const warn=vi.spyOn(console,'warn').mockImplementation(()=>{})
+    f.stats(scope,0,scope.max_descendants-f.profile.max_helpers)
+    await f.capacity.verify('helper')
+    for(let attempt=0;attempt<2;attempt++)expect(()=>f.capacity.verifyHelperLaunch([])).toThrow('CAPACITY_WAIT')
+    expect(warn).toHaveBeenCalledTimes(1)
+    expect(warn.mock.calls[0][0]).toContain('scope=helpers visible=0 dying=6 reserve=3 limit=8')
+    f.stats(scope,0,5)
+    expect(()=>f.capacity.verifyHelperLaunch([])).not.toThrow()
+  })
   it('bounds reserved catalog positions including pending provisioning and helper concurrency',()=>{
     const f=fixture();f.capacity.inventory(2,2,2)
     for(const row of [[3,2,2],[2,3,2],[2,2,3],[-1,0,0],[NaN,0,0]])expect(()=>f.capacity.inventory(...row as [number,number,number])).toThrow('CAPACITY_WAIT')

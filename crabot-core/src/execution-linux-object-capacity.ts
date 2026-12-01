@@ -69,6 +69,7 @@ const argumentsFor=(s:LinuxExecutionObjectScope)=>['show',s.parent,...properties
 /** Fresh immutable configuration + original manager/kernel counters. No object history or credit mutation. */
 export class LinuxExecutionObjectCapacity {
   private original?:LinuxExecutionObjectCapacityProfile
+  private nextHelperCapacityDiagnosticAt=0
   constructor(private readonly state:string,private readonly assertOwner:()=>void=()=>{}) {}
 
   inventory(work:number,control:number,helpers:number):void {
@@ -96,7 +97,8 @@ export class LinuxExecutionObjectCapacity {
       if(!fs.existsSync('/sys/fs/cgroup'+p.helpers.cgroup_path+'/'+unit))additional++
     }
     for(const check of this.checks('helper',undefined,p)) {
-      if(check.scope===p.platform||check.scope===p.helpers)this.kernel({...check,reserve:check.reserve+additional})
+      const scope=check.scope===p.platform?'platform':check.scope===p.helpers?'helpers':undefined
+      if(scope)this.kernel({...check,reserve:check.reserve+additional},scope)
     }
   }
 
@@ -168,7 +170,7 @@ export class LinuxExecutionObjectCapacity {
       ||f.get('InvocationID')!==s.identity.invocation_id||f.get('Job')!=='')invalid()
     this.kernel(check)
   }
-  private kernel({scope:s,reserve}:Check):void {
+  private kernel({scope:s,reserve}:Check,helperLaunchScope?:'platform'|'helpers'):void {
     const dir='/sys/fs/cgroup'+s.cgroup_path
     if(fs.statfsSync(dir,{bigint:true}).type!==0x63677270n)invalid()
     if(fs.realpathSync(dir)!==dir)invalid()
@@ -182,6 +184,14 @@ export class LinuxExecutionObjectCapacity {
       ||read(dir+'/cgroup.max.descendants',128)!==String(s.max_descendants))invalid()
     const f=fields(read(dir+'/cgroup.stat'),' '),visible=count(f.get('nr_descendants')),dying=count(f.get('nr_dying_descendants'))
     const total=visible+dying+reserve
-    if(!Number.isSafeInteger(total)||total>s.max_descendants)full()
+    if(Number.isSafeInteger(total)&&total<=s.max_descendants)return
+    const now=performance.now()
+    if(helperLaunchScope&&now>=this.nextHelperCapacityDiagnosticAt) {
+      this.nextHelperCapacityDiagnosticAt=now+60_000
+      try {
+        console.warn(`[crabot-execution] CAPACITY_WAIT。资源辅助进程尚未派发。scope=${helperLaunchScope} visible=${visible} dying=${dying} reserve=${reserve} limit=${s.max_descendants}。核对对应 cgroup 的活跃与待回收对象，容量恢复后检查原操作状态。`)
+      } catch { /* Diagnostics cannot change admission. */ }
+    }
+    full()
   }
 }

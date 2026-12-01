@@ -61,7 +61,7 @@
 - 补上既有设计漏接线：worker task 进入 `closed` 时调用 `removeTerminalShellsByTask`，清该 task 名下终态 shell；7d GC 仍作兜底。
 - 定向验证：`workerBecameClosed` + `cleanupTerminalBackgroundForTask` 相关测试通过。未部署到本机 release 实例（实例此前已手工压库恢复）。
 
-### Harness 安全执行与资源治理：ARM64 双实例冷建和复用通过，整机恢复实现中（2026-12-01）
+### Harness 安全执行与资源治理｜ARM64 双实例与额度复用通过，整机恢复待完整验收（2026-12-01）
 
 - 已确认[产品设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-24-harness-sandbox-product-design.md)：Linux OpenSandbox＋专用 engine/cgroup v2/私有管理网络，Mac 受管 Linux VM，Windows 原生资格未通过。system 强制保护，user 默认开且本人可明确关闭；支持 root 批量启动。注册上限仍 99，200 仅调度模型。
 - 总账、公平准入、固定 work/control 位及有界 helper 已接；B 持续计账，C 仅在实际缩额/持久封存后归还，完整弹性/容量待验收。按用户决定暂缓持久磁盘配额和存储迁移；原路径/权限、CPU/内存/PIDs及 tmpfs 限额保持。
@@ -92,7 +92,9 @@
 - 本轮使用临时内存ext4存放专用引擎。原程序、SQL、注册和准备记录已复位核验，原档案保留。资料峰值63.92GiB，宿主可用最低35.68GiB。完整脱敏回执 `linux-arm64-bridge-cold-reuse-20261201.json`。整机复验需要持久化原引擎和发行材料。
 - 整机恢复已接入固定 Root 开机入口、原设施和镜像核验、逐实例额度收据、自启及90秒关机收口。ARM64 VM 用真实归档账本的副本恢复了两实例六资源位和两工作区挂载；带未结算记录的两实例保留原承诺。隔离工作区故障只阻断一个实例，修复后按原操作恢复，兄弟实例的资源位和 Core 记录不变。
 - ARM64 VM 的 systemd 对照证实，关机信号需先交给 Root 主进程，专用后端和受限回收位需在收口阶段保留。默认依赖下回收 helper 被关机事务拒绝，用依赖范围明确的固定回收单元可以启动。已据此更新配置，并修正开机单元自身 CPU 上限导致的宿主资源误判。自启收据只选明确开启且已核验的实例，同一开机重复读取以及替代 unit invocation 均拒绝再次派发。
-- 源码 `d49b2cfa` 的 ARM64 完整候选 `16311dfd` 已在 VM 内存构建区完成离线组装、清单和六个固定 systemd 单元核验。Core 执行相关46文件974项、脚本50项及类型检查通过。整机启动、真实 Git MCP、归还复用与关机超时仍待新版正式包整机验收。引擎约需2.1GiB跨开机持久空间，64GiB测试材料预算尚余约94MiB。脱敏回执 `linux-arm64-cross-boot-components-20261201.json`。
+- ARM64 完整候选 `16311dfd`（源码 `d49b2cfa`）经 ext4 正式安装及 15 项 Root 准备。两实例批量启动 34.342 秒，两工作域同时冷建并各自完成真实 Git MCP 和投递。Docker 进程峰值 130/192，零上限事件。A 停止归还 1.375 GiB/224 PIDs，B 在原域继续完成 Git，A 取得同量开新域后再次成功。批量停止后两个 Core idle，工作容器、租约和承诺均归零。
+- 同次开机内 Root 停用期间拒绝新启动，恢复后重发控制入口并启动 B 的 Core。B 未取得 Git 目录就绪，未发出新业务任务。一个回收 helper 停在准备阶段，原额度继续计账。实读 helper cgroup 活跃对象 0、待回收对象 2、上限 4，计入原预留和新派发后复现 `CAPACITY_WAIT`。后续源码已给这条派发前门禁补上 Root 日志计数，每分钟最多一条，Core 执行相关 48 文件 992 项及类型检查通过。
+- 真实关机回执记录 1 笔待核验，重启后同一笔承诺及租约仍在。临时引擎和镜像挂载随关机消失，开机单元安全拒绝并给出管理员复验命令。原程序及 SQLite、注册、准备记录已复位且核验等同，VM 已停。测试资料峰值 63.94 GiB，引擎估计需 2.1 GiB 跨开机持久空间，64 GiB 预算现余约 68 MiB。持久材料齐备后的启动、自启和真实 Git，以及带活动工作域的正常关机收口待测。脱敏回执 `linux-arm64-p8-formal-cold-and-shutdown-20261201.json`。
 - 局部授权修复已进入z完整包（32578项/约3.815GB、inventory4c4c941f、源码bd4c62d8），正式安装＋独立Root核验通过，z平台/业务未启动。原y程序已实际重建核验、engine完整归档比较后保留，原SQL/计账/注册/维护/key同inode封存，原实例数据和workspace源目录保持。
 - 用户已确认 Scrapling 新缓存沿本人原工作区 `.crabot-mcp/scrapling`，旧缓存不迁移、不增加 Root 挂载。标准内置适配与自定义边界等48项、诊断及元数据29项、本地 ARM64 入口6项通过。Scrapling 浏览器、管理后台和跨平台仍待各自验收。
 - 沿用4CPU/12GiB/40GiB隔离 VM，第四版运行中测试资料预算实测63.58GiB，宿主30GiB停止线保持。旧失败原记录与数据保留，完整清单、可还原备份和零引用证据齐全后回收冗余副本。产品提交仍在本地，PR 未提交。
