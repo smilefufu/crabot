@@ -1,6 +1,12 @@
 # Crabot 项目进度
 
-### 每日反思有界确定性取证与周期切片封顶（2026-12-01，分支 fix/daily-reflection-bounded，待 PR 评审，未部署）
+### 桌面包 desktop.40-local 构建并部署本机（2026-12-02，main `8d50a9af`，已安装）
+
+- 内容：包含 PR #272（每日反思有界确定性取证与 72h 周期切片 CAS）、`11ec8717`（反思 WORKER_ACTION_TOOLS 补 `respond_to_worker_ui`/`resolve_worker_turn`）、`71aebf51`（`inspect_project_docs` 请求与历史 O(N²) 扫描消除）、`b9e5b611`（trace/receipt/registry 事件循环卡顿与 Windows 孤儿 tail.exe）、`8d50a9af`（重试阶段 LLM 配置热更丢失）。
+- 构建：`0.1.0-desktop.40-local` 未签名单层候选，EXE 564,685,747 字节，SHA-256 `b3c1358ed2b0a13541d4c7117816fe43be60d1a626eef40b9cbd0918d812c96c`，位于 `.desktop-build/manual-40/installer-dist/distribution/`；stage-core 记录 commit `8d50a9af`、`source_dirty=false`。
+- 安装验证：`crabot stop` 后按精确 PID 结束 4 个残留 GUI，`/S` 静默安装成功；`program/core/core-release.json` 为 40；GUI 启动后 admin/agent/memory/slack 四模块 running/healthy、PID 稳定，Admin UI HTTP 200；安装后的 agent dist 含 `compactOversizedManifest`/`expected_watermark`/`spanIndices`/`interruptibleSleep`/`hasWorkspaceHistory`，admin dist 含 `expected_watermark`；无新增 `promoted-exit registry update failed`（历史计数保持 284，最后一条仍为 11-29）。
+
+### 每日反思有界确定性取证与周期切片封顶（2026-12-01，PR #272，已合并，已部署 desktop.40-local）
 
 - 现象与根因：`192.168.28.250` 实例长期积压形成 `11/02–11/29` 共 27 天、11,083 条记录的超大冻结反思目录；`list_reflection_records` 受 100 条 / 80 KiB 单页上限限制需 110+ 轮翻完，叠加 `validateFinish`「目录未翻完即拒绝 `completed`/`partial` 退出」守卫与 200 turns 上限导致反复 `completion_not_submitted`、水位无法推进；单条详情同样缺少 128 KiB 封顶保护。
 - 改动：
@@ -8,7 +14,7 @@
   - 单条 128 KiB 头尾截断与存量超大目录瘦身（`daily-reflection.ts`）：`read()` 先对原文校验冻结 `digest`（不削弱 `frozen_evidence_changed` 与 `cleanupConfirmed()`），再通过 `boundReflectionDetailContent` 沿 UTF-8 字符边界截取头尾 + 省略提示封顶 128 KiB 并附 `truncated: true`；加载 `records.length > 300` 的未完成旧 manifest 时执行 `compactOversizedManifest` 保留已读/在读 `read_records` 后按同规则裁剪至 `<= 300` 条并从头重置目录游标。
   - Admin 周期切片与 `expected_watermark` CAS（`crabot-admin/src/index.ts`、`crabot-admin/src/types.ts`、`unified-agent.ts`）：`buildDailyReflectionWindow` 封顶单次跨度 72h、最大回溯 7d，超长积压截断时附 `expected_watermark`；`handleCompleteDailyReflection` 与 Agent `admit()`/`trigger_schedule` 校验 `expected_watermark < window_start` 并按 `expected_watermark ?? window_start` 执行 CAS 推进与幂等/冲突拒绝。
 - 协议与文档：`protocol-agent-v3.md` v3.23.4、`protocol-admin.md` v0.5.12、spec `2026-12-01-daily-reflection-bounded-deterministic-design.md`（`crabot-docs` `d4a8924`）。
-- 验证：`crabot-agent` `tsc --noEmit` 0 错，`daily-reflection.test.ts` 75/75、`daily-reflection-evidence.test.ts` 39/39、`daily-reflection-pagination.test.ts` 15/15 全通过；`crabot-admin` `tsc --noEmit` 0 错，`daily-reflection-completion.test.ts` 11/11、`task-schedule.test.ts` 45/45 全通过。未部署。
+- 验证：`crabot-agent` `tsc --noEmit` 0 错，`daily-reflection.test.ts` 75/75、`daily-reflection-evidence.test.ts` 39/39、`daily-reflection-pagination.test.ts` 15/15 全通过；`crabot-admin` `tsc --noEmit` 0 错，`daily-reflection-completion.test.ts` 11/11、`task-schedule.test.ts` 45/45 全通过。已合并 #272 并部署 desktop.40-local。
 
 ### 桌面包 desktop.39-local 构建并部署本机（2026-12-01，main `02aa87e8`，已安装）
 
