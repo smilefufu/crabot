@@ -102,7 +102,7 @@ interface TurnScript {
   readonly stopReason: 'end_turn' | 'tool_use' | 'max_tokens'
 }
 
-function makeAdapter(opts: { autoSettleAssistantTextReminder?: boolean } = {}): {
+function makeAdapter(opts: { autoSettleAssistantTextReminder?: boolean; reviewQueue?: string[] } = {}): {
   readonly adapter: LLMAdapter
   readonly calls: LLMStreamParams[]
   readonly reviewCalls: LLMStreamParams[]
@@ -123,7 +123,8 @@ function makeAdapter(opts: { autoSettleAssistantTextReminder?: boolean } = {}): 
       const snapshot: LLMStreamParams = { ...params, messages: [...params.messages] }
       if (params.systemPrompt === DELEGATION_REVIEW_PROMPT) {
         reviewCalls.push(snapshot)
-        yield* chunksFromContent([{ type: 'text', text: '{"verdict":"allow","issues":[]}' }], 'end_turn')
+        const text = opts.reviewQueue?.shift() ?? '{"verdict":"allow","issues":[]}'
+        yield* chunksFromContent([{ type: 'text', text }], 'end_turn')
         return
       }
       calls.push(snapshot)
@@ -3731,6 +3732,67 @@ describe('ManagerLoop', () => {
       expect(states).toContain('unresolved_failed')
       expect(retried.outcome).toBe('completed')
       expect(JSON.stringify(calls[2].messages)).not.toContain('[系统复核]')
+    })
+
+    it('continuation 共享主 attempt 派工复核熔断计数：同目标第 3 次拒绝触发 target_stalled', async () => {
+      const reviseOf = (id: string, impact: string) => JSON.stringify({
+        verdict: 'revise',
+        issues: [{ call_ids: [id], source_quote: '必须核实', handoff_quote: '跳过', impact }],
+      })
+      const { adapter, calls, reviewCalls, queue } = makeAdapter({
+        reviewQueue: [reviseOf('sw-1', '缺口1'), reviseOf('sw-2', '缺口2'), reviseOf('sw-3', '缺口3')],
+      })
+      const reviewObservations: Array<{ closed_reason?: string }> = []
+      const { traceWriter } = traceRecorder()
+      const origAppendSpan = traceWriter.appendSpan
+      traceWriter.appendSpan = vi.fn((traceId, span) => {
+        origAppendSpan(traceId, span)
+        const details = span.details as { kind?: string; closed_reason?: string }
+        if (details.kind === 'delegation_review') reviewObservations.push({ closed_reason: details.closed_reason })
+      })
+      let loop!: ManagerLoop
+      let sent = 0
+      queue.push(
+        { toolCalls: [{ name: 'send_to_worker', id: 'sw-1', input: { worker_id: 'w-shared', text: 'v1' } }], stopReason: 'tool_use' },
+        { toolCalls: [{ name: 'send_to_worker', id: 'sw-2', input: { worker_id: 'w-shared', text: 'v2' } }], stopReason: 'tool_use' },
+        { toolCalls: [{ name: 'send_message', id: 'send-1', input: { post_send_action: 'spawn_worker' } }], stopReason: 'tool_use' },
+        // maxTurns=3 触发 continuation（[系统复核]），continuation 内同目标第 3 次（触发 target_stalled）与第 4 次（零 LLM 短路）
+        { toolCalls: [{ name: 'send_to_worker', id: 'sw-3', input: { worker_id: 'w-shared', text: 'v3' } }], stopReason: 'tool_use' },
+        { toolCalls: [{ name: 'send_to_worker', id: 'sw-4', input: { worker_id: 'w-shared', text: 'v4' } }], stopReason: 'tool_use' },
+        { text: '已向用户报告分歧', stopReason: 'end_turn' },
+      )
+      loop = new ManagerLoop(baseDeps({
+        store,
+        adapter,
+        maxTurns: 3,
+        traceWriter,
+        toolFace: () => [
+          defineTool({
+            name: 'send_message', description: 'deliver', inputSchema: { type: 'object', properties: {} },
+            call: async () => {
+              loop.recordPostSendAction()
+              return { output: 'sent' }
+            },
+          }),
+          defineTool({
+            name: 'send_to_worker', description: 'send', inputSchema: { type: 'object', properties: { worker_id: { type: 'string' }, text: { type: 'string' } } },
+            call: async () => {
+              sent++
+              return { output: 'dispatched' }
+            },
+          }),
+        ],
+      }))
+
+      const result = await loop.wakeUp(timed({ kind: 'human_messages', messages: [makeChannelMessage('继续处理')] }))
+
+      expect(result.outcome).toBe('completed')
+      expect(sent).toBe(0)
+      expect(reviewCalls).toHaveLength(3)
+      expect(JSON.stringify(calls[3].messages)).toContain('[系统复核]')
+      expect(reviewObservations.map(o => o.closed_reason)).toEqual([undefined, undefined, 'target_stalled', 'target_stalled'])
+      expect(JSON.stringify(calls[5].messages)).toContain('target_stalled')
+      expect(JSON.stringify(calls[5].messages)).toContain('缺口3')
     })
   })
 

@@ -1,4 +1,4 @@
-import { attachManagerHumanSources, createDelegationReview } from './delegation-review.js'
+import { attachManagerHumanSources, createDelegationReview, type DelegationReviewGate } from './delegation-review.js'
 import { requestInputsForMessages, type TrustedHumanInput } from './trusted-human-input.js'
 import { findVoiceDelivery, TaggedVoiceOutput, type VoiceOutputPort } from './voice-output.js'
 /**
@@ -1472,10 +1472,12 @@ export class ManagerLoop {
     const tailMessages: EngineMessage[] = injectedTail?.messages ?? baseTailMessages
     const originalsById: ReadonlyMap<string, EngineMessage> = injectedTail?.originals ?? new Map()
 
+    const delegationReview = this.createEpisodeDelegationReview(episodeId)
     let attempt = await this.runAttempt(episodeId, state, tailMessages, adapter, model, {
       thinking,
       contextWindowTokens,
       contextEnvelopes: currentInputEnvelopes,
+      delegationReview,
     })
     let totalTurnsUsed = attempt.result.totalTurns
     state = attempt.state
@@ -1513,7 +1515,7 @@ export class ManagerLoop {
         [],
         adapter,
         model,
-        { thinking, contextWindowTokens, initialMessages: continuationInitial },
+        { thinking, contextWindowTokens, initialMessages: continuationInitial, delegationReview },
       )
       totalTurnsUsed += continuation.result.totalTurns
       if (continuation.result.outcome === 'completed' || continuation.result.outcome === 'max_turns') {
@@ -2354,6 +2356,22 @@ export class ManagerLoop {
       isHumanWake(envelope.wake) ? [{ text: this.renderEnvelope(envelope), messages: envelope.wake.messages }] : [])
   }
 
+  private createEpisodeDelegationReview(episodeId: string): DelegationReviewGate {
+    return createDelegationReview({
+      sources: () => this.humanSourcesForReview(),
+      inputRevision: () => JSON.stringify([...this.currentHumanInputs.keys()]),
+      observe: observation => {
+        const now = new Date().toISOString()
+        this.deps.traceWriter?.appendSpan(episodeId, {
+          span_id: `delegation-review-${randomUUID()}`, parent_span_id: `root-${episodeId}`,
+          type: 'decision', status: observation.technical_error ? 'failed' : 'completed',
+          started_at: now, ended_at: now, duration_ms: 0,
+          details: { kind: 'delegation_review', ...observation },
+        })
+      },
+    })
+  }
+
   /** 跑一次 runEngine(可能是首次尝试,也可能是 max_tokens 兜底的重试)。
    *  adapter/model 由调用方(runEpisodeBody)按本次 episode 的快照传入,不在此处重新解析。 */
   private async runAttempt(
@@ -2369,6 +2387,8 @@ export class ManagerLoop {
       readonly thinking?: import('../engine/llm-adapter-types.js').LLMThinkingConfig
       /** 本 episode 的模型上下文窗口快照（同上） */
       readonly contextWindowTokens?: number
+      /** 跨主 attempt 与 post-send continuation 共享的派工复核门。 */
+      readonly delegationReview?: DelegationReviewGate
     },
   ): Promise<{
     readonly result: EngineResult
@@ -2482,19 +2502,7 @@ export class ManagerLoop {
       }
     }
 
-    const reviewTools = createDelegationReview({
-      sources: humanSources,
-      inputRevision: () => JSON.stringify([...this.currentHumanInputs.keys()]),
-      observe: observation => {
-        const now = new Date().toISOString()
-        this.deps.traceWriter?.appendSpan(episodeId, {
-          span_id: `delegation-review-${randomUUID()}`, parent_span_id: `root-${episodeId}`,
-          type: 'decision', status: observation.technical_error ? 'failed' : 'completed',
-          started_at: now, ended_at: now, duration_ms: 0,
-          details: { kind: 'delegation_review', ...observation },
-        })
-      },
-    })
+    const reviewTools = overrides?.delegationReview ?? this.createEpisodeDelegationReview(episodeId)
     const options: EngineOptions = {
       ...(isBuiltinDailyReflection ? {} : { prepareToolBatch: (context: import('../engine/types.js').ToolBatchContext) =>
         reviewTools({ ...context, adapter: this.observeAdapter(episodeId, context.adapter, 'delegation_review'),

@@ -1,5 +1,12 @@
 # Crabot 项目进度
 
+### 派工语义复核范围澄清与分层熔断门（2026-12-01，分支 feat/delegation-review-scope-and-gate，待 PR 评审，未部署）
+
+- 现象与根因：192.168.28.250 3 天生产数据（338 episodes / 644 次复核）中 11/17 次 `gate_closed:budget` 属无辜连坐（其中 4 次 5/5 全 `allow`）；94.4% 派工为纯串行单调用，`2026-11-10` 复核提示词易把“未同批列出其它独立任务”误判为遗漏并触发乒乓拒绝，300K 上下文下 `originalSource` 前置还导致前缀缓存击穿与高延迟。
+- 改动：按已确认 Spec（1–10）实施——`delegation-review-prompt.ts` 明确兼容纯串行单调用、先停后派交接与先查后改，保留任务内缺漏/主动缩窄/多任务漏项/事实基线错/重叠写入冲突拦截（JSON schema 不变）；`delegation-review.ts` 移除 5 次总配额，改为 `repeat_batch(2)` / `target_stalled(3)` / `episode_reject_limit(8)` / `interface_unavailable(3)` 分层熔断与独立技术失败计数，修复 `technical_error` 污染 `batchRejects` 与输入失效后泄漏过期 `verdict`，重排 `buildSnapshot` 键序保 300K 前缀缓存，回执新增 `closed_reason` 并禁用“额度/配额”措辞；`loop.ts` 跨主 attempt 与 post-send continuation 共享同一复核门；保留 `2026-11-10` 冻结基线并新增 `2026-12-01` prompt 基线。
+- 协议与文档：`protocol-agent-v3.md` v3.23.2（`crabot-docs` `ff3b6ad`）、spec `2026-12-01-delegation-review-scope-and-gate-design.md`（`crabot-docs` `213c301`）。
+- 验证：本地 5 套件 254 项全过（`delegation-review` 20、`loop` 160、`evaluated-workflows` 3、`manager-integration` 7、`rpc-handlers` 64），`p5-integration.test.ts` 21/22（1 项为 `main` `9a04e91a` 既有失败），`2026-11-10/verify.mjs` 通过（mean `85.41`），Agent `tsc --noEmit` 0 错；真实生产 `deepseek-flash` 6 案例 A/B 定向重放验证单发/乒乓/第 6 项解除误杀且保留缩窄、0-1/3-1 混用、基线错误、BUG-0505 双实现拦截。未部署。
+
 ### Manager 待回复义务补齐群聊直接交互与 silent end_turn（2026-11-30，main `0960d852`，未部署）
 
 - 现象：本机实例连续两个 episode 收到人类消息后只产出 reasoning 并 `end_turn`，没有任何外发；私聊和群聊 @ 均可能复现。
