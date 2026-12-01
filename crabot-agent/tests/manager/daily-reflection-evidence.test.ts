@@ -479,6 +479,8 @@ describe('daily reflection persisted evidence', () => {
     await addCompletedLog('ep-silent-worker-evt')
     await addCompletedLog('ep-reply-only')
     await addCompletedLog('ep-stop-worker')
+    await addCompletedLog('ep-ui-respond')
+    await addCompletedLog('ep-resolve-turn')
     await addCompletedLog('ep-tool-err')
 
     f.traces.set('ep-silent-schedule', { trace_id: 'ep-silent-schedule', manager_key: key, started_at: activity, ended_at: activity, status: 'completed', trigger: { type: 'schedule', summary: '巡检' }, spawned_worker_ids: [], spans: [] })
@@ -488,6 +490,8 @@ describe('daily reflection persisted evidence', () => {
     f.traces.set('ep-mention', { trace_id: 'ep-mention', manager_key: key, started_at: activity, ended_at: activity, status: 'completed', trigger: { type: 'attention_flush', summary: '@crab 帮忙看看' }, spawned_worker_ids: [], spans: [], human_inputs: { coverage: 'complete', items: [{ platform_message_id: 'pm-m', platform_timestamp: activity, preview: '@crab 帮忙看看', requires_reply: true } as any] } })
     f.traces.set('ep-reply-only', { trace_id: 'ep-reply-only', manager_key: key, started_at: activity, ended_at: activity, status: 'completed', trigger: { type: 'worker_event', summary: 'worker done' }, spawned_worker_ids: [], spans: [{ span_id: 's1', type: 'tool_call', started_at: activity, ended_at: activity, status: 'completed', details: { name: 'send_message', input_summary: '{"content":"ok"}' } }] })
     f.traces.set('ep-stop-worker', { trace_id: 'ep-stop-worker', manager_key: key, started_at: activity, ended_at: activity, status: 'completed', trigger: { type: 'worker_event', summary: 'stop stuck worker' }, spawned_worker_ids: [], spans: [{ span_id: 's3', type: 'tool_call', started_at: activity, ended_at: activity, status: 'completed', details: { name: 'request_worker_stop', input_summary: '{"worker_id":"w-1"}' } }] })
+    f.traces.set('ep-ui-respond', { trace_id: 'ep-ui-respond', manager_key: key, started_at: activity, ended_at: activity, status: 'completed', trigger: { type: 'worker_event', summary: 'interaction required' }, spawned_worker_ids: [], spans: [{ span_id: 's4', type: 'tool_call', started_at: activity, ended_at: activity, status: 'completed', details: { name: 'respond_to_worker_ui', input_summary: '{"worker_id":"w-1","snapshot_id":"snap-1","action_id":"approve"}' } }] })
+    f.traces.set('ep-resolve-turn', { trace_id: 'ep-resolve-turn', manager_key: key, started_at: activity, ended_at: activity, status: 'completed', trigger: { type: 'worker_event', summary: 'resolve turn' }, spawned_worker_ids: [], spans: [{ span_id: 's5', type: 'tool_call', started_at: activity, ended_at: activity, status: 'completed', details: { name: 'resolve_worker_turn', input_summary: '{"worker_id":"w-1","turn_id":"t-1","resolution":"suppressed","reason":"duplicate"}' } }] })
     f.traces.set('ep-tool-err', { trace_id: 'ep-tool-err', manager_key: key, started_at: activity, ended_at: activity, status: 'completed', trigger: { type: 'schedule', summary: 'cron' }, spawned_worker_ids: [], spans: [{ span_id: 's2', type: 'tool_call', started_at: activity, ended_at: activity, status: 'completed', details: { name: 'list_tasks', is_error: true } }] })
     f.workers.push({ worker_id: 'w-clean-completed', manager_key: key, origin: {}, incarnations: [], task: { title: 'clean delivery wrong package', status: 'closed', created_at: activity }, updated_at: activity })
     f.events.set('w-clean-completed', [{ ts: activity, kind: 'turn_completed', seq: 1 }])
@@ -497,11 +501,15 @@ describe('daily reflection persisted evidence', () => {
     expect(manifest.records.map((record) => record.source_id).sort()).toEqual([
       'ep-mention',
       'ep-reply-only',
+      'ep-resolve-turn',
       'ep-stop-worker',
       'ep-tool-err',
+      'ep-ui-respond',
       'w-clean-completed',
     ])
     expect(manifest.records.find((record) => record.source_id === 'ep-stop-worker')?.signal_bucket).toBe('other')
+    expect(manifest.records.find((record) => record.source_id === 'ep-ui-respond')?.signal_bucket).toBe('other')
+    expect(manifest.records.find((record) => record.source_id === 'ep-resolve-turn')?.signal_bucket).toBe('other')
   })
 
   it('guarantees 100/100/100 buckets and 1->2->3 backfill so error storms do not starve human feedback (#3A)', async () => {

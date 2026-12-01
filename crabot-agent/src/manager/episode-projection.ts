@@ -67,9 +67,11 @@ export const WORKER_ACTION_TOOLS = new Set([
   'spawn_worker',
   'send_to_worker',
   'request_worker_stop',
+  'request_worker_interrupt',
+  'respond_to_worker_ui',
+  'resolve_worker_turn',
   'kill_worker',
   'cancel_worker',
-  'request_worker_interrupt',
 ])
 
 export function projectManagerEpisode(
