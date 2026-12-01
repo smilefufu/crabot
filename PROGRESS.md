@@ -61,7 +61,7 @@
 - 补上既有设计漏接线：worker task 进入 `closed` 时调用 `removeTerminalShellsByTask`，清该 task 名下终态 shell；7d GC 仍作兜底。
 - 定向验证：`workerBecameClosed` + `cleanupTerminalBackgroundForTask` 相关测试通过。未部署到本机 release 实例（实例此前已手工压库恢复）。
 
-### Harness 安全执行与资源治理：ARM64 批量、双实例 Git 与额度复用已实测（2026-12-01）
+### Harness 安全执行与资源治理：ARM64 双实例冷建和复用通过，整机恢复实现中（2026-12-01）
 
 - 已确认[产品设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-24-harness-sandbox-product-design.md)：Linux OpenSandbox＋专用 engine/cgroup v2/私有管理网络，Mac 受管 Linux VM，Windows 原生资格未通过。system 强制保护，user 默认开且本人可明确关闭；支持 root 批量启动。注册上限仍 99，200 仅调度模型。
 - 总账、公平准入、固定 work/control 位及有界 helper 已接；B 持续计账，C 仅在实际缩额/持久封存后归还，完整弹性/容量待验收。按用户决定暂缓持久磁盘配额和存储迁移；原路径/权限、CPU/内存/PIDs及 tmpfs 限额保持。
@@ -78,7 +78,7 @@
 - [实测§78](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md) 捕获真实 Root 的 `CAPACITY_WAIT`：单连接需要读、写、复验三路，旧空闲域约9.2次读取/s，另有约350ms内16次通用就绪检查争用原每UID 20/s预算。修复发行配置、空闲退避、只读复验的一次有界等待、通用检查节流和镜像 Git 入口。发行 Node 22 验证 Core 944、MM 22、Agent MCP 47、脚本21项通过。
 - 正式 ARM64 候选 `4916ae2f`（源码 `f32c5000`）经 ext4 正式安装、独立核验、Root 准备，冷启动22.207s。两次真实 `git_status` 均读出本人工作区独立标记并完成投递。稳定空闲输出读取约1/s，cgroup v2 实读 Core、工作和出口限额与预期一致。Root 服务停用时启动拒绝并提示诊断，同一 boot 恢复后以新运行代在24.560s启动，第二次 Git 调用通过。两轮正常停止均回收原进程树和 cgroup，最终活动容器、工作租约和承诺清零，原基础预算保持。
 - [实测§79](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md) 沿用同一正式包，管理员批量启动两个真实实例用时43.901s，再次启动正确跳过。两实例并跑真实 Git MCP 与普通对话。5GiB/1024 PIDs 共享池下，两套标准工作域需6.375GiB/1096 PIDs，B 的第二份工作域请求30.046s后收到 Root `CAPACITY_WAIT`。A 停止后原工作租约归还，B 同一 Core 取得同量2.125GiB/288 PIDs，新的真实 Git 调用成功。最后批量停止，两 Core idle，零活动容器/租约/承诺。
-- 原单实例平台及双实例平台实际整机启动均为安全拒绝，Root 手动启动失败，双实例的批量启动逐项返回 `CRABOT_EXECUTION_UNAVAILABLE`。复核原注册、账本及成果摘要一致，原控制/工作位及网络挂载已消失，两份开通收据仍绑定上一 boot。整机恢复草案 `2026-11-30-linux-system-cross-boot-recovery-design.md` 待确认。
+- 原单实例平台及双实例平台实际整机启动均为安全拒绝，Root 手动启动失败，双实例的批量启动逐项返回 `CRABOT_EXECUTION_UNAVAILABLE`。原注册、账本及成果摘要一致，易失的控制/工作位及网络挂载已消失，开通收据仍绑定上一 boot。用户已确认 `2026-11-30-linux-system-cross-boot-recovery-design.md`。
 - 双工作域测试候选 `e4a7b633` 沿用 `f32c5000` 程序及三份原镜像 ID，32 层逐层比对。压缩导入归档并沿用原共享上限，只收紧单工作域内存和 PIDs。VM 实测资料峰值 63.81GiB，宿主可用最低 36.03GiB。覆盖挂载被出口规范路径校验拒绝，封存该次记录后以 ext4 上的正式程序路径完成初始化。
 - 管理员批量启动两个实例 34.296s，两个真实工作域及四个容器同时就绪，cgroup v2 与 4.875GiB/968 PIDs 的账本承诺一致。两次握手/调用复验分别在 365ms、374ms 观察到同连接第 21 个请求及 `CAPACITY_WAIT`，两路真实 Git MCP 的结果未全部投递。B 未知时原额度保留，本人停止 1.742s 后清理其进程与额度，A 的 Core 和工作域未换代。最终批量停止 3.802s，两个 Core idle、容器/租约/承诺均归零，原程序路径已复位并全量核验。
 - `5f4d327d` 在原有有限队列内错开 MCP 所有者和工作域的整组复验时机。第 21 个请求被原 Root 限流的回归先红后绿，Core 执行保护 47 文件 969 项及类型检查通过。ARM64 正式候选 `bae8b13b` 重封后通过受保护安装与 Root 首次初始化，两实例批量启动 33.377s。本轮控制面未见 `CAPACITY_WAIT`。两份同时创建命中专用 Docker 的 128 PIDs 硬上限，A 的创建结果未知并保留原承诺。B 正常完成真实 `git_status`，退出归还 1.375GiB/224 PIDs，以新域复用同量后再次得到真实回执。
@@ -86,8 +86,11 @@
 - ARM64 VM 使用真实 cgroup v2、systemd 和发行 helper 复现了一个相同失败形态：派发前允许两个待回收 cgroup，helper 启动后触发容量检查并退出。原 B 失败时的计数未留存。修复 `6b537d1c` 在派发前计入即将启动及已派发但尚未出现在 cgroup 树中的 helper。VM 实测满额返回 `CAPACITY_WAIT` 且未派发，释放一位后新申请经原 helper 成功，原两笔未知租约继续保留。Core 执行保护 47 文件 974 项及类型检查通过，正式链路仍待复验。
 - ARM64 正式候选 `ded13911` 通过全量核验及实际首次准备。管理员批量启动两个实例 35.406s。工作域分开建好后，两个实际 Agent 的 Git MCP 并行完成 `git_status` 及投递，各读到自己的工作区标记。内核限额与账本实读一致，承诺合计 4.875GiB/968 PIDs，工作池为 5GiB/1,024 PIDs。
 - A 正常停止归还 1.375GiB/224 PIDs，B 在原工作域继续完成真实 Git。A 后来拿到同量额度且容器启动，但 Git 执行通道未就绪，具体原因未证实。正常停止收口该笔以及 B 的工作，两 Core idle，容器、租约和工作承诺清零。Root 服务停用时启动安全拒绝；同一次开机内 Root 13.744s 恢复，六项原数据摘要保持，B 新工作域复用同量额度并成功完成真实 Git 和投递，停止后二次归零。整机重启后的产品恢复仍待实现及正式包验收。
-- 专用 Docker PIDs隔离对照中，两组均创建两份沙盒，峰值均为127。128上限余1，候选192/上级384余65，且整机1,536及工作池1,024上限保持。新配额仍是待验候选，正式包同时冷建工作域和 A 连接恢复仍待证实。
-- 临时内存 ext4 仅用于本次专用 Docker 存储，原安装、账本、注册和准备记录已复位校验。测试资料峰值63.88GiB，宿主可用最低35.80GiB，原两份离线历史归档保留。脱敏回执为 `linux-arm64-helper-chain-live-20261201.json` 和 `linux-arm64-dedicated-engine-pids-20261201.json`。
+- 隔离后端的128/192两组 PIDs 对照均创建两份沙盒，Docker 峰值127。ARM64 VM 用发行 Node 22 另复现桥接 socket 创建时0755、稍后0600的就绪竞态。现有 Root 门禁在初始时刻拒绝。局部修复 `21c8ecb4` 让 socket 始终以0600发布并恢复原 umask。相同 Linux 用例从红转绿。上轮 A 未就绪的具体原因仍未证实。
+- 正式候选 `ff0552f0` 两次通过双实例同时冷建及并行真实 Git。完整复验批量启动35.421s，两份域均在首个工作容器启动前派发，重叠证据1.616s。专用 Docker 测试上限192、上级384、整机1,536、工作池1,024。峰值128，零上限事件。实际工作承诺加基础额度4.875GiB/968 PIDs，两用户各读本人工作区并投递。此配置仍用作资格测试。
+- A 停止1.764s，原角色进程和 cgroup 消失，归还1.375GiB/224 PIDs。B 在原域继续完成 Git。A 重新取得同量，以新域和新 Admin 登录实际完成 Git 及投递。批量停止4.031s，两实例 idle，工作容器、租约及承诺为零。另一次刷新测试模型配置时，两笔新建停在 helper 已准备、尚未派发，额度保留。原因及针对性诊断待补。
+- 本轮使用临时内存ext4存放专用引擎。原程序、SQL、注册和准备记录已复位核验，原档案保留。资料峰值63.92GiB，宿主可用最低35.68GiB。完整脱敏回执 `linux-arm64-bridge-cold-reuse-20261201.json`。整机复验需要持久化原引擎和发行材料。
+- 整机恢复协议和实施计划已写入本地文档仓。已实现并测试有界的跨boot共享记录、原派发复验和 Root 的本boot完成收据门禁。Core 45文件958项、安装脚本31项及类型检查通过。共享设施恢复入口、逐实例恢复、自启、关机收口与正式包整机复验仍待完成。
 - 局部授权修复已进入z完整包（32578项/约3.815GB、inventory4c4c941f、源码bd4c62d8），正式安装＋独立Root核验通过，z平台/业务未启动。原y程序已实际重建核验、engine完整归档比较后保留，原SQL/计账/注册/维护/key同inode封存，原实例数据和workspace源目录保持。
 - 用户已确认 Scrapling 新缓存沿本人原工作区 `.crabot-mcp/scrapling`，旧缓存不迁移、不增加 Root 挂载。标准内置适配与自定义边界等48项、诊断及元数据29项、本地 ARM64 入口6项通过。Scrapling 浏览器、管理后台和跨平台仍待各自验收。
 - 沿用4CPU/12GiB/40GiB隔离 VM，第四版运行中测试资料预算实测63.58GiB，宿主30GiB停止线保持。旧失败原记录与数据保留，完整清单、可还原备份和零引用证据齐全后回收冗余副本。产品提交仍在本地，PR 未提交。

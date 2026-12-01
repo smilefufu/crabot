@@ -1,0 +1,175 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
+import { assertExecutionInstallBinding, assertExecutionInstallFacts, type ExecutionInstallBinding, type ExecutionInstallFacts,
+  type ExecutionPlatformInstallJournal, type ExecutionPlatformInstallRecord } from './execution-platform-install.js'
+import { ExecutionPlatformRecordFile } from './execution-platform-record-file.js'
+
+export const executionBootRecoveryFile = '/var/lib/crabot-execution/boot-recovery.json'
+export const executionBootSteps = ['runtime_directories', 'host_network', 'platform_parent', 'infrastructure_parent', 'helpers_parent',
+  'object_capacity', 'security_policy', 'anchor', 'engine', 'backend_images', 'uplink', 'server', 'instances'] as const
+export type ExecutionBootStep = typeof executionBootSteps[number]
+
+interface BootStepRecord { step: ExecutionBootStep; status: 'dispatching' | 'completed'; facts?: ExecutionInstallFacts }
+interface BootAttempt {
+  operation_id: string
+  binding: ExecutionInstallBinding
+  source_boot_id: string
+  phase: 'recovering' | 'prepared'
+  steps: BootStepRecord[]
+}
+interface BootRecord {
+  version: 1
+  initial_install_sha256: string
+  previous: BootAttempt | null
+  current: BootAttempt
+}
+export interface ExecutionBootContext {
+  operation_id: string
+  binding: ExecutionInstallBinding
+  source_boot_id: string
+}
+interface BootDriver {
+  preflight(context: ExecutionBootContext): Promise<void>
+  dispatch(step: ExecutionBootStep, context: ExecutionBootContext): Promise<void>
+  /** Return facts only after identifying an effect of this exact attempt. */
+  observe(step: ExecutionBootStep, context: ExecutionBootContext): Promise<ExecutionInstallFacts | null>
+}
+
+const digest = (value: ExecutionPlatformInstallRecord) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+const uuid = (value: unknown): boolean => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value)
+const invalid = (): never => {
+  throw Object.assign(new Error('整机恢复记录或原设施无法核验，保留原记录。'), { code: 'CRABOT_EXECUTION_BOOT_UNVERIFIED' })
+}
+function keys(value: unknown, expected: string): void {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).sort().join(',') !== expected) invalid()
+}
+function decodeAttempt(attempt: BootAttempt): void {
+  keys(attempt, 'binding,operation_id,phase,source_boot_id,steps')
+  assertExecutionInstallBinding(attempt.binding)
+  if (!uuid(attempt.operation_id) || !uuid(attempt.source_boot_id) || attempt.source_boot_id === attempt.binding.boot_id
+    || !['recovering', 'prepared'].includes(attempt.phase) || !Array.isArray(attempt.steps)
+    || attempt.steps.length > executionBootSteps.length) invalid()
+  attempt.steps.forEach((row, index) => {
+    keys(row, row?.status === 'completed' ? 'facts,status,step' : 'status,step')
+    if (row.step !== executionBootSteps[index] || !['dispatching', 'completed'].includes(row.status)
+      || index < attempt.steps.length - 1 && row.status !== 'completed') invalid()
+    if (row.status === 'completed') assertExecutionInstallFacts(row.facts!)
+  })
+  if (attempt.phase === 'prepared' && (attempt.steps.length !== executionBootSteps.length
+    || attempt.steps.some(row => row.status !== 'completed'))) invalid()
+}
+function sameRelease(a: ExecutionInstallBinding, b: ExecutionInstallBinding): boolean {
+  return a.core_id === b.core_id && a.profile_sha256 === b.profile_sha256
+}
+function decode(record: BootRecord): BootRecord {
+  keys(record, 'current,initial_install_sha256,previous,version')
+  if (record.version !== 1 || typeof record.initial_install_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(record.initial_install_sha256)) invalid()
+  decodeAttempt(record.current)
+  if (record.previous !== null) {
+    decodeAttempt(record.previous)
+    if (record.previous.phase !== 'prepared' || record.current.source_boot_id !== record.previous.binding.boot_id
+      || !sameRelease(record.previous.binding, record.current.binding) || record.previous.operation_id === record.current.operation_id) invalid()
+  }
+  return structuredClone(record)
+}
+
+export class ExecutionPlatformBootJournal {
+  private readonly storage: ExecutionPlatformRecordFile<BootRecord>
+  constructor(file: string, assertOwner: () => void) {
+    this.storage = new ExecutionPlatformRecordFile(file, 262144, assertOwner, decode, invalid)
+  }
+  read(): BootRecord | null { return this.storage.read() }
+  write(record: BootRecord): void {
+    this.storage.write(record, (previous, next) => {
+      if (!previous) {
+        if (next.previous !== null || next.current.phase !== 'recovering' || next.current.steps.length !== 0) invalid()
+        return
+      }
+      if (previous.initial_install_sha256 !== next.initial_install_sha256) invalid()
+      const old = previous.current, now = next.current
+      if (old.binding.boot_id !== now.binding.boot_id) {
+        if (old.phase !== 'prepared' || !isDeepStrictEqual(next.previous, old) || now.steps.length !== 0 || now.phase !== 'recovering') invalid()
+        return
+      }
+      if (!isDeepStrictEqual(previous.previous, next.previous) || !isDeepStrictEqual(old.binding, now.binding)
+        || old.operation_id !== now.operation_id || old.source_boot_id !== now.source_boot_id
+        || old.phase === 'prepared' && !isDeepStrictEqual(old, now)
+        || now.steps.length < old.steps.length || now.steps.length > old.steps.length + 1
+        || now.steps.length > old.steps.length && (old.steps.at(-1)?.status === 'dispatching' || now.steps.at(-1)?.status !== 'dispatching')
+        || old.steps.some((row, i) => row.status === 'completed' && !isDeepStrictEqual(row, now.steps[i]))) invalid()
+    })
+  }
+}
+
+function firstInstall(journal: ExecutionPlatformInstallJournal, target: ExecutionInstallBinding): ExecutionPlatformInstallRecord {
+  assertExecutionInstallBinding(target)
+  const first = journal.read()
+  if (!first || first.phase !== 'prepared' || !sameRelease(first.binding, target)) return invalid()
+  return first
+}
+function checkOrigin(record: BootRecord, first: ExecutionPlatformInstallRecord): void {
+  if (!sameRelease(record.current.binding, first.binding) || record.initial_install_sha256 !== digest(first)
+    || !record.previous && record.current.source_boot_id !== first.binding.boot_id) invalid()
+}
+
+export function assertExecutionBootPrepared(install: ExecutionPlatformInstallJournal, recovery: ExecutionPlatformBootJournal,
+  target: ExecutionInstallBinding): void {
+  const first = firstInstall(install, target)
+  if (first.binding.boot_id === target.boot_id) return
+  const record = recovery.read()
+  if (!record || record.current.phase !== 'prepared' || !isDeepStrictEqual(record.current.binding, target)) return invalid()
+  checkOrigin(record, first)
+}
+
+/** Runs only while holding the same native platform lock as first install and Root. */
+export async function prepareExecutionBoot(install: ExecutionPlatformInstallJournal, recovery: ExecutionPlatformBootJournal,
+  target: ExecutionInstallBinding, driver: BootDriver, assertOwner: () => void): Promise<void> {
+  assertOwner()
+  target = structuredClone(target)
+  const first = firstInstall(install, target)
+  if (first.binding.boot_id === target.boot_id) return
+  const original = recovery.read()
+  if (original) checkOrigin(original, first)
+  if (original?.previous?.binding.boot_id === target.boot_id) return invalid()
+  if (original && original.current.binding.boot_id !== target.boot_id && original.current.phase !== 'prepared') return invalid()
+  const resuming = original?.current.binding.boot_id === target.boot_id
+  const record: BootRecord = resuming ? original! : {
+    version: 1, initial_install_sha256: digest(first), previous: original?.current ?? null,
+    current: { operation_id: randomUUID(), binding: target, source_boot_id: original?.current.binding.boot_id ?? first.binding.boot_id,
+      phase: 'recovering', steps: [] },
+  }
+  const { current } = record
+  const context = () => ({ operation_id: current.operation_id, binding: { ...current.binding }, source_boot_id: current.source_boot_id })
+  const verifyOwner = () => {
+    assertOwner()
+    if (digest(firstInstall(install, target)) !== record.initial_install_sha256) invalid()
+    recovery.read()
+  }
+  await driver.preflight(context());verifyOwner()
+  if (!resuming) recovery.write(record)
+  for (const [index, step] of executionBootSteps.entries()) {
+    let originalStep = current.steps[index]
+    if (!originalStep) {
+      originalStep = { step, status: 'dispatching' }
+      current.steps.push(originalStep);recovery.write(record)
+      await driver.dispatch(step, context());verifyOwner()
+    }
+    const actual = await driver.observe(step, context());verifyOwner()
+    if (!actual) throw Object.assign(new Error('原整机恢复步骤结果未知，保留派发及原设施。'), { code: 'CRABOT_EXECUTION_BOOT_UNKNOWN', boot_step: step })
+    assertExecutionInstallFacts(actual)
+    if (originalStep.status === 'completed') {
+      if (!isDeepStrictEqual(originalStep.facts, actual)) invalid()
+      continue
+    }
+    current.steps[index] = { step, status: 'completed', facts: structuredClone(actual) }
+    recovery.write(record)
+  }
+  if (current.phase !== 'prepared') {
+    for (const row of current.steps) {
+      const actual = await driver.observe(row.step, context());verifyOwner()
+      if (!isDeepStrictEqual(row.facts, actual)) invalid()
+    }
+    current.phase = 'prepared'
+    recovery.write(record)
+  }
+}

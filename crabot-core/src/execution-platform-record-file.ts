@@ -1,0 +1,77 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { createHash } from 'node:crypto'
+
+/** Fixed private record storage for the sole holder of the platform's native write lock. */
+export class ExecutionPlatformRecordFile<T> {
+  private current?: { record: T; identity: string; sha256: string }
+
+  constructor(private readonly file: string, private readonly maximum: number, private readonly assertOwner: () => void,
+    private readonly decode: (value: T) => T, private readonly invalid: () => never) {
+    assertOwner()
+    try { this.current = this.load() } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+  }
+
+  read(): T | null {
+    this.assertOwner()
+    if (!this.current) {
+      this.verifyParent()
+      try { fs.lstatSync(this.file);return this.invalid() } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+      return null
+    }
+    const actual = this.load()
+    if (actual.identity !== this.current.identity || actual.sha256 !== this.current.sha256) this.invalid()
+    return actual.record
+  }
+
+  write(value: T, validate?: (previous: T | null, next: T) => void): void {
+    this.assertOwner()
+    const previous = this.read(), next = this.decode(value)
+    validate?.(previous, next)
+    const bytes = Buffer.from(JSON.stringify(next) + '\n')
+    if (bytes.length > this.maximum) this.invalid()
+    // Only one fixed, exclusive temporary record can survive an interrupted write.
+    const temporary = this.file + '.tmp'
+    let created = false
+    try {
+      const fd = fs.openSync(temporary, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600)
+      created = true
+      try { fs.writeFileSync(fd, bytes);fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+      this.assertOwner();this.read()
+      if (previous) fs.renameSync(temporary, this.file)
+      else { fs.linkSync(temporary, this.file);fs.unlinkSync(temporary) }
+      const parent = fs.openSync(path.dirname(this.file), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW)
+      try { fs.fsyncSync(parent) } finally { fs.closeSync(parent) }
+      this.current = this.load()
+    } finally {
+      if (created) try { fs.unlinkSync(temporary) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+    }
+  }
+
+  private verifyParent(): void {
+    if (!process.getuid || fs.constants.O_NOFOLLOW === undefined || this.file !== path.resolve(this.file) || this.file === '/') this.invalid()
+    const uid = process.getuid!()
+    for (let directory = path.dirname(this.file);; directory = path.dirname(directory)) {
+      const s = fs.lstatSync(directory), sticky = s.uid === 0 && !!(s.mode & 0o1000)
+      if (!s.isDirectory() || fs.realpathSync(directory) !== directory || ![0, uid].includes(s.uid)
+        || s.mode & 0o022 && !sticky) this.invalid()
+      if (directory === path.dirname(directory)) break
+    }
+  }
+
+  private load() {
+    this.verifyParent()
+    const fd = fs.openSync(this.file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+    try {
+      const info = fs.fstatSync(fd, { bigint: true })
+      if (!info.isFile() || info.uid !== BigInt(process.getuid!()) || (info.mode & 0o7777n) !== 0o600n
+        || info.nlink !== 1n || info.size > BigInt(this.maximum)) this.invalid()
+      const bytes = Buffer.alloc(this.maximum + 1);let size = 0, n = 0
+      while (size < bytes.length && (n = fs.readSync(fd, bytes, size, bytes.length - size, null)) > 0) size += n
+      if (size > this.maximum) this.invalid()
+      const content = bytes.subarray(0, size)
+      return { record: this.decode(JSON.parse(content.toString('utf8'))), identity: [info.dev, info.ino].join(':'),
+        sha256: createHash('sha256').update(content).digest('hex') }
+    } finally { fs.closeSync(fd) }
+  }
+}

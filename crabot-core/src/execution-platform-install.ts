@@ -1,7 +1,6 @@
-import fs from 'node:fs'
-import path from 'node:path'
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
+import { ExecutionPlatformRecordFile } from './execution-platform-record-file.js'
 
 export const executionInstallFile = '/var/lib/crabot-execution-install.json'
 export const executionInstallSteps = ['state', 'account', 'credentials', 'configuration', 'units', 'platform_parent',
@@ -36,6 +35,7 @@ function facts(v: ExecutionInstallFacts): void {
         : typeof value !== 'string' || value.length > 4096 || value.includes('\0'))) invalid()
   }
 }
+export { binding as assertExecutionInstallBinding, facts as assertExecutionInstallFacts }
 function decode(v: ExecutionPlatformInstallRecord): ExecutionPlatformInstallRecord {
   keys(v, 'binding,operation_id,phase,steps,version');binding(v.binding)
   if (v.version !== 1 || !uuid(v.operation_id) || !['preparing', 'prepared'].includes(v.phase)
@@ -49,70 +49,19 @@ function decode(v: ExecutionPlatformInstallRecord): ExecutionPlatformInstallReco
   if (v.phase === 'prepared' && (v.steps.length !== executionInstallSteps.length || v.steps.some(row => row.status !== 'completed'))) invalid()
   return structuredClone(v)
 }
-function parent(file: string): void {
-  if (!process.getuid || fs.constants.O_NOFOLLOW === undefined || file !== path.resolve(file) || file === '/') invalid()
-  const uid = process.getuid!()
-  for (let directory = path.dirname(file);; directory = path.dirname(directory)) {
-    const s = fs.lstatSync(directory), sticky = s.uid === 0 && !!(s.mode & 0o1000)
-    if (!s.isDirectory() || fs.realpathSync(directory) !== directory || ![0, uid].includes(s.uid)
-      || s.mode & 0o022 && !sticky) invalid()
-    if (directory === path.dirname(directory)) break
-  }
-}
-function load(file: string) {
-  parent(file)
-  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
-  try {
-    const s = fs.fstatSync(fd, { bigint: true })
-    if (!s.isFile() || s.uid !== BigInt(process.getuid!()) || (s.mode & 0o7777n) !== 0o600n || s.nlink !== 1n || s.size > BigInt(maximum)) invalid()
-    const bytes = Buffer.alloc(maximum + 1);let size = 0, n = 0
-    while (size < bytes.length && (n = fs.readSync(fd, bytes, size, bytes.length - size, null)) > 0) size += n
-    if (size > maximum) invalid()
-    const content = bytes.subarray(0, size)
-    return { record: decode(JSON.parse(content.toString('utf8'))), identity: [s.dev, s.ino].join(':'), sha256: createHash('sha256').update(content).digest('hex') }
-  } finally { fs.closeSync(fd) }
-}
-function syncParent(file: string): void {
-  const fd = fs.openSync(path.dirname(file), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW)
-  try { fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
-}
-
 /** The file argument is for filesystem tests. Production supplies only executionInstallFile. */
 export class ExecutionPlatformInstallJournal {
-  private current?: ReturnType<typeof load>
-  constructor(private readonly file: string, private readonly assertOwner: () => void) {
-    assertOwner()
-    try { this.current = load(file) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+  private readonly storage: ExecutionPlatformRecordFile<ExecutionPlatformInstallRecord>
+  constructor(file: string, assertOwner: () => void) {
+    this.storage = new ExecutionPlatformRecordFile(file, maximum, assertOwner, decode, invalid)
   }
   read(): ExecutionPlatformInstallRecord | null {
-    this.assertOwner()
-    if (!this.current) {
-      parent(this.file)
-      try { fs.lstatSync(this.file);return invalid() } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
-      return null
-    }
-    const actual = load(this.file)
-    if (actual.identity !== this.current.identity || actual.sha256 !== this.current.sha256) invalid()
-    return actual.record
+    return this.storage.read()
   }
   write(value: ExecutionPlatformInstallRecord): void {
-    this.assertOwner();const previous = this.read(), next = decode(value)
-    if (previous && (previous.operation_id !== next.operation_id || !isDeepStrictEqual(previous.binding, next.binding))) invalid()
-    const bytes = Buffer.from(JSON.stringify(next) + '\n')
-    if (bytes.length > maximum) invalid()
-    // One fixed exclusive temporary, so interrupted retries cannot accumulate write files.
-    const temporary = this.file + '.tmp';let created = false
-    try {
-      const fd = fs.openSync(temporary, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600)
-      created = true
-      try { fs.writeFileSync(fd, bytes);fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
-      this.assertOwner();this.read()
-      if (previous) fs.renameSync(temporary, this.file)
-      else { fs.linkSync(temporary, this.file);fs.unlinkSync(temporary) }
-      syncParent(this.file);this.current = load(this.file)
-    } finally {
-      if (created) try { fs.unlinkSync(temporary) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
-    }
+    this.storage.write(value, (previous, next) => {
+      if (previous && (previous.operation_id !== next.operation_id || !isDeepStrictEqual(previous.binding, next.binding))) invalid()
+    })
   }
 }
 
