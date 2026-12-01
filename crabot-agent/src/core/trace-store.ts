@@ -2027,6 +2027,7 @@ export class TraceStore {
         platform_timestamp: item.platform_timestamp,
         preview: truncatePreview(redact(item.preview).replace(/\s+/g, ' ').trim()),
         ...(item.sender_display_name ? { sender_display_name: truncatePreview(redact(item.sender_display_name)) } : {}),
+        ...(item.requires_reply !== undefined ? { requires_reply: item.requires_reply } : {}),
       })), coverage),
       appendSpan: (traceId, span) => this.appendManagerSpan(traceId, { ...span, details: redactDetails(span.details) }),
       finishSpan: (traceId, spanId, patch) => this.finishManagerSpan(traceId, spanId, {

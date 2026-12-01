@@ -79,6 +79,13 @@
   font-weight: 600;
 }
 
+.manager-detail__stream-title-group {
+  align-items: center;
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+
 .manager-detail__live-state {
   align-items: center;
   display: inline-flex;
@@ -395,7 +402,6 @@
 }
 
 .manager-detail__action a,
-.manager-detail__worker-progress-row a,
 .manager-detail__summary a {
   color: var(--primary-light);
 }
@@ -427,63 +433,119 @@
   overflow-wrap: anywhere;
 }
 
-.manager-detail__worker-chain {
-  border-left: 2px solid var(--border-strong);
-  display: grid;
-  gap: 8px;
-  margin-top: 14px;
-  padding: 2px 0 3px 14px;
+.manager-detail__unreplied-badge {
+  background: var(--warning-bg);
+  border: 1px solid var(--warning);
+  border-radius: 4px;
+  color: var(--warning);
+  font-size: 10px;
+  font-weight: 500;
+  padding: 1px 6px;
 }
 
-.manager-detail__worker-progress-row {
-  align-items: baseline;
-  display: grid;
-  gap: 8px;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-}
-
-.manager-detail__worker-state {
-  color: var(--success);
-  font-size: 11px;
-  white-space: nowrap;
-}
-
-.manager-detail__worker-progress.is-failed .manager-detail__worker-state {
-  color: var(--error);
-}
-
-.manager-detail__worker-progress.is-cancelled .manager-detail__worker-state {
+.manager-detail__silent-tag {
   color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 400;
 }
 
-.manager-detail__worker-title {
-  color: var(--text-secondary);
-  font-size: 12px;
-  overflow-wrap: anywhere;
-}
-
-.manager-detail__worker-progress-row a {
+.manager-detail__worker-ref-link {
+  color: var(--primary-light);
   font-size: 11px;
-  white-space: nowrap;
+  font-weight: 500;
 }
 
-.manager-detail__worker-history-toggle {
+.manager-detail__silent-toggle {
+  background: transparent;
+  border: 1px solid var(--border-highlight);
+  border-radius: 4px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  padding: 3px 8px;
+}
+
+.manager-detail__silent-toggle[aria-pressed="true"] {
+  border-color: var(--primary);
+  color: var(--primary-light);
+}
+
+.manager-detail__event--human.is-unreplied .manager-detail__event-body::before {
+  border-color: var(--warning);
+}
+
+.manager-detail__event--action .manager-detail__event-body::before {
+  border-color: var(--primary);
+}
+
+.manager-detail__event--silent-group .manager-detail__event-body::before,
+.manager-detail__event--silent .manager-detail__event-body::before {
+  border-color: var(--border-strong);
+}
+
+.manager-detail__silent-group-row {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  justify-content: space-between;
+}
+
+.manager-detail__silent-group-summary {
+  color: var(--text-muted);
+  display: flex;
+  flex-wrap: wrap;
+  font-size: 12px;
+  gap: 4px 10px;
+}
+
+.manager-detail__silent-span {
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.manager-detail__silent-group-toggle {
   background: transparent;
   border: 0;
   color: var(--text-muted);
   cursor: pointer;
   font: inherit;
   font-size: 11px;
-  margin-top: 6px;
   padding: 0;
 }
 
-.manager-detail__worker-history {
+.manager-detail__silent-children {
   border-left: 1px solid var(--border-highlight);
   display: grid;
-  gap: 8px;
-  margin: 8px 0 2px 5px;
-  padding-left: 10px;
+  gap: 10px;
+  margin-top: 10px;
+  padding-left: 12px;
+}
+
+.manager-detail__silent-child {
+  column-gap: 12px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+}
+
+.manager-detail__silent-child-time {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding-top: 2px;
+}
+
+.manager-detail__silent-child-body {
+  min-width: 0;
+}
+
+.manager-detail__silent-item-title {
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  margin-top: 3px;
+  overflow-wrap: anywhere;
 }
 
 .manager-detail__technical-details {
@@ -715,14 +777,6 @@
   .manager-detail__event {
     column-gap: 18px;
     grid-template-columns: 42px minmax(0, 1fr);
-  }
-
-  .manager-detail__worker-progress-row {
-    grid-template-columns: auto minmax(0, 1fr);
-  }
-
-  .manager-detail__worker-progress-row a {
-    grid-column: 2;
   }
 
   .manager-detail__pagination {

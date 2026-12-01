@@ -727,6 +727,7 @@ export class ManagerLoop {
           platform_timestamp: message.platform_timestamp,
           preview: messagePreview(message),
           sender_display_name: message.sender.platform_display_name,
+          requires_reply: this.isDirectHumanMessage(envelope.wake, message),
         })
       }
     }
@@ -913,14 +914,16 @@ export class ManagerLoop {
    * 预拉并缓存的 quoted identity（registry 在唤醒和 episode 中途注入前都会先 prepare）。
    */
   private hasDirectHumanInput(wake: WakeEvent, messages: ReadonlyArray<ChannelMessage>): boolean {
-    if (wake.kind === 'human_messages') return messages.length > 0
+    return messages.some((message) => this.isDirectHumanMessage(wake, message))
+  }
+
+  private isDirectHumanMessage(wake: WakeEvent, message: ChannelMessage): boolean {
+    if (wake.kind === 'human_messages') return true
     if (wake.kind !== 'attention_flush') return false
-    return messages.some((message) => {
-      if (message.features.is_mention_crab) return true
-      const quotedId = message.features.quote_message_id ?? message.features.reply_to_message_id
-      if (quotedId === undefined) return false
-      return this.quotedByMessage.get(message)?.get(quotedId)?.identity === 'assistant'
-    })
+    if (message.features.is_mention_crab) return true
+    const quotedId = message.features.quote_message_id ?? message.features.reply_to_message_id
+    if (quotedId === undefined) return false
+    return this.quotedByMessage.get(message)?.get(quotedId)?.identity === 'assistant'
   }
 
   /** Frozen quote projection and ingress time keep mailbox/retry rendering deterministic. */

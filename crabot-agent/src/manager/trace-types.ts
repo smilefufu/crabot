@@ -47,6 +47,8 @@ export interface ManagerEpisodeHumanInput {
   platform_timestamp: string
   preview: string
   sender_display_name?: string
+  /** 是否需要主控给人类明确答复；区分“必须回应的人类输入”与仅感知群聊的旁观输入。 */
+  requires_reply?: boolean
 }
 
 export interface ManagerEpisodeHumanInputs {

@@ -120,17 +120,24 @@ function spanLabel(span: ManagerEpisodeSpan): string {
   return `${SPAN_LABEL[span.type]}${name ? ` ${name}` : ''}`
 }
 
+function latestExecutionRecord(episode: ManagerEpisodeTrace): { at: string; label: string } {
+  const latestReplyAt = episode.latest_reply_at ?? episode.replies?.[episode.replies.length - 1]?.sent_at
+  const records = [
+    { at: episode.started_at, label: '回合开始' },
+    ...episode.spans.map(span => ({
+      at: span.ended_at ?? span.started_at,
+      label: `${spanLabel(span)} · ${span.status === 'running' ? '未结束' : span.status === 'failed' ? '失败' : '已完成'}`,
+    })),
+    ...(episode.actions ?? []).flatMap(action => action.occurred_at ? [{ at: action.occurred_at, label: action.label }] : []),
+    ...(latestReplyAt ? [{ at: latestReplyAt, label: '已发送回复' }] : []),
+  ]
+  return records.reduce((a, b) => Date.parse(b.at) >= Date.parse(a.at) ? b : a)
+}
+
 function EpisodeExecution({ episode, now }: { episode: ManagerEpisodeTrace; now: string }) {
   if (episode.status !== 'running') return null
   const openSteps = episode.spans.filter(span => span.status === 'running' && span.type !== 'agent_loop')
-  const records = [
-    { at: episode.started_at, label: '回合开始' },
-    ...episode.spans.map(span => ({ at: span.ended_at ?? span.started_at,
-      label: `${spanLabel(span)} · ${span.status === 'running' ? '未结束' : span.status === 'failed' ? '失败' : '已完成'}` })),
-    ...(episode.actions ?? []).flatMap(action => action.occurred_at ? [{ at: action.occurred_at, label: action.label }] : []),
-    ...(episode.latest_reply_at ? [{ at: episode.latest_reply_at, label: '已发送回复' }] : []),
-  ]
-  const latest = records.reduce((a, b) => Date.parse(b.at) >= Date.parse(a.at) ? b : a)
+  const latest = latestExecutionRecord(episode)
   return (
     <div className="manager-detail__execution" aria-label="主控执行记录">
       {openSteps.length > 0 ? openSteps.map(span => (
@@ -186,108 +193,17 @@ function actionWorkerTitle(action: ManagerAction): string {
   return action.label.replace(/^[^：:]+[：:]\s*/, '').trim() || action.worker_id || action.label
 }
 
-function ActionList({ episode, runningWorkerIds }: { episode: ManagerEpisodeTrace; runningWorkerIds: ReadonlySet<string> }) {
-  if (!episode.actions?.length) return null
+function EpisodeIdChip({ traceId }: { traceId: string }) {
+  return <code>ep · {traceId.slice(0, 8)}</code>
+}
+
+function WorkerRefLink({ episode }: { episode: ManagerEpisodeTrace }) {
+  if (!episode.worker_ref) return null
   return (
-    <div className="manager-detail__actions">
-      <strong>所属回合的操作</strong>
-      {episode.actions.map((action, index) => (
-        <div key={`${index}-${action.kind}-${action.worker_id ?? ''}`} className="manager-detail__action">
-          {action.occurred_at && <time dateTime={action.occurred_at}>{displayTime(action.occurred_at)}</time>}
-          {action.worker_id ? (
-            <>
-              <span className="manager-detail__action-kind">{ACTION_LABEL[action.kind] ?? action.label}</span>
-              <Link to={`/traces/workers/${encodeURIComponent(action.worker_id)}`}>{actionWorkerTitle(action)}</Link>
-              <Link className="manager-detail__action-worker-id" to={`/traces/workers/${encodeURIComponent(action.worker_id)}`}>{action.worker_id}</Link>
-              {runningWorkerIds.has(action.worker_id) && <span className="manager-detail__action-current">当前：执行中</span>}
-            </>
-          ) : action.label}
-        </div>
-      ))}
-    </div>
-  )
-}
-
-interface WorkerProgressGroup {
-  latest: ManagerEpisodeTrace
-  messageHistory: ManagerEpisodeTrace[]
-  history: ManagerEpisodeTrace[]
-}
-
-function groupWorkerProgress(progress: ManagerEpisodeTrace[]): WorkerProgressGroup[] {
-  const byWorker = new Map<string, Pick<WorkerProgressGroup, 'latest' | 'history'>>()
-  for (const episode of progress) {
-    const key = episode.worker_ref?.worker_id ?? episode.trace_id
-    const existing = byWorker.get(key)
-    if (existing) {
-      existing.history.push(existing.latest)
-      existing.latest = episode
-    } else {
-      byWorker.set(key, { latest: episode, history: [] })
-    }
-  }
-  return Array.from(byWorker.values()).map(({ latest, history }) => ({
-    latest,
-    messageHistory: history.filter((episode) => episode.reply_excerpt),
-    history: history.filter((episode) => !episode.reply_excerpt),
-  }))
-}
-
-function WorkerProgressEntry({ episode, runningWorkerIds }: { episode: ManagerEpisodeTrace; runningWorkerIds: ReadonlySet<string> }) {
-  const state = episode.worker_ref?.state_to ?? episode.status
-  const title = episode.worker_ref?.title ?? triggerText(episode)
-  const tone = state === 'failed' || episode.status === 'failed' ? ' is-failed' : state === 'cancelled' ? ' is-cancelled' : ''
-  return (
-    <div className={`manager-detail__worker-progress${tone}`}>
-      <div className="manager-detail__worker-progress-row">
-        <span className="manager-detail__worker-state">{workerStateLabel(state)}</span>
-        <span className="manager-detail__worker-title">{title}</span>
-        {episode.worker_ref && (
-          <Link to={`/traces/workers/${encodeURIComponent(episode.worker_ref.worker_id)}`}>查看执行器</Link>
-        )}
-      </div>
-      {episode.reply_excerpt && (
-        <div className="manager-detail__worker-message-meta">
-          <time dateTime={episode.started_at}>{displayTime(episode.started_at)}</time>
-          <span>已发送消息</span>
-        </div>
-      )}
-      {episode.reply_excerpt && <div className="manager-detail__worker-reply">管理会话回复：{episode.reply_excerpt}</div>}
-      <ActionList episode={episode} runningWorkerIds={runningWorkerIds} />
-      {episode.status === 'failed' && <div className="manager-detail__failure">失败原因：{episode.outcome?.error ?? episode.outcome?.summary ?? '未知原因'}</div>}
-      <TechnicalDetails episode={episode} />
-    </div>
-  )
-}
-
-function WorkerProgress({ progress, runningWorkerIds }: { progress: WorkerProgressGroup; runningWorkerIds: ReadonlySet<string> }) {
-  const [historyOpen, setHistoryOpen] = useState(false)
-  return (
-    <div className="manager-detail__worker-progress-group">
-      {progress.messageHistory.map((message) => (
-        <WorkerProgressEntry key={message.trace_id} episode={message} runningWorkerIds={runningWorkerIds} />
-      ))}
-      <WorkerProgressEntry episode={progress.latest} runningWorkerIds={runningWorkerIds} />
-      {progress.history.length > 0 && (
-        <>
-          <button
-            className="manager-detail__worker-history-toggle"
-            type="button"
-            onClick={() => setHistoryOpen(!historyOpen)}
-            aria-expanded={historyOpen}
-          >
-            {historyOpen ? `收起 ${progress.history.length} 次历史进展` : `展开 ${progress.history.length} 次历史进展`}
-          </button>
-          {historyOpen && (
-            <div className="manager-detail__worker-history">
-              {progress.history.map((history) => (
-                <WorkerProgressEntry key={history.trace_id} episode={history} runningWorkerIds={runningWorkerIds} />
-              ))}
-            </div>
-          )}
-        </>
-      )}
-    </div>
+    <Link className="manager-detail__worker-ref-link" to={`/traces/workers/${encodeURIComponent(episode.worker_ref.worker_id)}`}>
+      来自执行器：{episode.worker_ref.title ?? episode.worker_ref.worker_id}
+      {episode.worker_ref.state_to ? `（${workerStateLabel(episode.worker_ref.state_to)}）` : ''}
+    </Link>
   )
 }
 
@@ -312,20 +228,13 @@ function InboundEntry({
   item,
   queuePosition,
   snapshotAt,
-  activity,
-  runningWorkerIds,
-  now,
 }: {
   item: ManagerInboundMessageSnapshot
   queuePosition?: number
   snapshotAt: string
-  activity?: GroupedEpisode
-  runningWorkerIds: ReadonlySet<string>
-  now: string
 }) {
   const processing = item.status === 'processing'
-  let statusLabel = processing ? '回合未结束' : '排队中'
-  if (processing && activity?.episode.latest_reply_excerpt) statusLabel = '本轮已回复，回合未结束'
+  const statusLabel = processing ? '处理中' : '排队中'
   const statusMeta = processing
     ? elapsedLabel(item.platform_timestamp, snapshotAt)
     : `第 ${queuePosition ?? 1} 位 · ${elapsedLabel(item.platform_timestamp, snapshotAt)}`
@@ -346,86 +255,329 @@ function InboundEntry({
         <div className="manager-detail__event-title">{item.preview}</div>
         <div className="manager-detail__message-meta">
           <span>{item.sender_display_name || '未知发送者'}</span>
-          {item.episode_id && <code>episode · {item.episode_id.slice(0, 8)}</code>}
+          {item.episode_id && <EpisodeIdChip traceId={item.episode_id} />}
         </div>
-        {activity && <EpisodeActivity episode={activity.episode} progress={activity.progress} runningWorkerIds={runningWorkerIds} now={now} />}
       </div>
     </article>
   )
 }
 
-function EpisodeEntry({ episode, progress, runningWorkerIds, now }: { episode: ManagerEpisodeTrace; progress: ManagerEpisodeTrace[]; runningWorkerIds: ReadonlySet<string>; now: string }) {
-  const tone = episode.status === 'failed'
-    ? ' is-failed'
-    : episode.status === 'running'
-      ? ' is-processing'
-      : episode.trigger.type === 'worker_event'
-        ? ' is-worker'
-        : ''
+function HumanEntry({
+  item,
+  episode,
+  requiresReply,
+  unreplied,
+  processing,
+  partialNote,
+}: {
+  item: ManagerEpisodeHumanInput
+  episode: ManagerEpisodeTrace
+  requiresReply: boolean
+  unreplied: boolean
+  processing: boolean
+  partialNote: boolean
+}) {
   return (
-    <article className={`manager-detail__event${tone}`}>
+    <article className={`manager-detail__event manager-detail__event--human${unreplied ? ' is-unreplied' : ''}${processing ? ' is-processing' : ''}`}>
+      <time className="manager-detail__event-time" dateTime={item.platform_timestamp}>{displayTime(item.platform_timestamp)}</time>
+      <div className="manager-detail__event-body">
+        <div className="manager-detail__event-header">
+          <div className="manager-detail__event-labels">
+            <span>{requiresReply ? '人类消息' : '群聊旁观'}</span>
+            {processing && (
+              <span className="manager-detail__event-status">
+                <span className="manager-detail__status-dot" aria-hidden="true" />
+                处理中
+              </span>
+            )}
+            {unreplied && <span className="manager-detail__unreplied-badge">未回复</span>}
+          </div>
+          <TechnicalDetails episode={episode} />
+        </div>
+        <div className="manager-detail__event-title">{item.preview}</div>
+        <div className="manager-detail__message-meta">
+          <span>{item.sender_display_name || '未知发送者'}</span>
+          <EpisodeIdChip traceId={episode.trace_id} />
+          {partialNote && <span>消息记录不完整</span>}
+        </div>
+      </div>
+    </article>
+  )
+}
+
+function LegacyHumanEntry({ episode }: { episode: ManagerEpisodeTrace }) {
+  return (
+    <article className="manager-detail__event manager-detail__event--human">
       <time className="manager-detail__event-time" dateTime={episode.started_at}>{displayTime(episode.started_at)}</time>
       <div className="manager-detail__event-body">
         <div className="manager-detail__event-header">
           <div className="manager-detail__event-labels">
-            <span>管理回合</span>
+            <span>{TRIGGER_LABEL[episode.trigger.type]}</span>
             <span className="manager-detail__episode-status">{episodeActivityStatusLabel(episode.status)}</span>
           </div>
           <TechnicalDetails episode={episode} />
         </div>
-        <div className="manager-detail__event-title"><span>本轮起因：</span><span>{triggerText(episode)}</span></div>
-        {episode.human_inputs?.coverage === 'partial' && <div className="manager-detail__message-meta">消息记录不完整</div>}
-        {!episode.human_inputs && <div className="manager-detail__message-meta">历史消息明细未记录</div>}
-        <EpisodeActivity episode={episode} progress={progress} runningWorkerIds={runningWorkerIds} now={now} />
+        <div className="manager-detail__event-title">{triggerText(episode)}</div>
+        <div className="manager-detail__message-meta">
+          <span>历史消息明细未记录</span>
+          <EpisodeIdChip traceId={episode.trace_id} />
+        </div>
       </div>
     </article>
   )
 }
 
-function HumanHistoryEntry({ item, grouped, showActivity, runningWorkerIds, now }: {
-  item: ManagerEpisodeHumanInput
-  grouped: GroupedEpisode
-  showActivity: boolean
-  runningWorkerIds: ReadonlySet<string>
-  now: string
+function ReplyEntry({
+  reply,
+  episode,
+  sentAt,
+}: {
+  reply: TimelineReply
+  episode: ManagerEpisodeTrace
+  sentAt: string
 }) {
-  const { episode, progress } = grouped
-  let status = episode.status === 'failed' ? '所属回合失败' : '所属回合已结束'
-  if (episode.status === 'running') status = episode.latest_reply_excerpt ? '本轮已回复，回合未结束' : '回合未结束'
   return (
-    <article className={`manager-detail__event${episode.status === 'failed' ? ' is-failed' : ''}`}>
-      <time className="manager-detail__event-time" dateTime={item.platform_timestamp}>{displayTime(item.platform_timestamp)}</time>
+    <article className="manager-detail__event manager-detail__event--reply">
+      <time className="manager-detail__event-time" dateTime={sentAt}>{displayTime(sentAt)}</time>
       <div className="manager-detail__event-body">
         <div className="manager-detail__event-header">
-          <div className="manager-detail__event-labels"><span>{showActivity ? '最新消息' : '人类消息'}</span><span>{status}</span></div>
+          <div className="manager-detail__event-labels">
+            <span>主控回复</span>
+            {episode.trigger.type === 'worker_event' && <WorkerRefLink episode={episode} />}
+          </div>
           <TechnicalDetails episode={episode} />
         </div>
-        <div className="manager-detail__event-title">{item.preview}</div>
-        <div className="manager-detail__message-meta"><span>{item.sender_display_name || '未知发送者'}</span><code>episode · {episode.trace_id.slice(0, 8)}</code></div>
-        {showActivity && episode.human_inputs?.coverage === 'partial' && <div>消息记录不完整</div>}
-        {showActivity && <EpisodeActivity episode={episode} progress={progress} runningWorkerIds={runningWorkerIds} now={now} />}
+        <div className="manager-detail__reply">
+          {reply.verified
+            ? <><strong>已发送回复</strong>：{reply.excerpt}</>
+            : <><strong>历史首条回复摘要（投递状态未核实）</strong>：{reply.excerpt}</>}
+        </div>
+        <div className="manager-detail__message-meta">
+          <EpisodeIdChip traceId={episode.trace_id} />
+        </div>
       </div>
     </article>
   )
 }
 
-function EpisodeActivity({ episode, progress, runningWorkerIds, now }: { episode: ManagerEpisodeTrace; progress: ManagerEpisodeTrace[]; runningWorkerIds: ReadonlySet<string>; now: string }) {
-  const workerProgress = groupWorkerProgress(progress)
+function ActionEntry({
+  action,
+  occurredAt,
+  episode,
+  runningWorkerIds,
+}: {
+  action: ManagerAction
+  occurredAt: string
+  episode: ManagerEpisodeTrace
+  runningWorkerIds: ReadonlySet<string>
+}) {
   return (
-    <>
-      <EpisodeExecution episode={episode} now={now} />
-      {episode.latest_reply_excerpt && <div className="manager-detail__reply"><strong>最近已发送回复</strong>：{episode.latest_reply_excerpt}
-        {episode.latest_reply_at && <> · <time dateTime={episode.latest_reply_at}>{displayTime(episode.latest_reply_at)}</time></>}
-      </div>}
-      {!episode.latest_reply_excerpt && episode.reply_excerpt && !episode.human_inputs && <div className="manager-detail__reply"><strong>历史首条回复摘要（投递状态未核实）</strong>：{episode.reply_excerpt}</div>}
-      <ActionList episode={episode} runningWorkerIds={runningWorkerIds} />
-      {episode.status === 'failed' && <div className="manager-detail__failure">失败原因：{episode.outcome?.error ?? episode.outcome?.summary ?? '未知原因'}</div>}
-      {workerProgress.length > 0 && (
-        <div className="manager-detail__worker-chain">
-          {workerProgress.map((child) => <WorkerProgress key={child.latest.worker_ref?.worker_id ?? child.latest.trace_id} progress={child} runningWorkerIds={runningWorkerIds} />)}
+    <article className="manager-detail__event manager-detail__event--action">
+      <time className="manager-detail__event-time" dateTime={occurredAt}>{displayTime(occurredAt)}</time>
+      <div className="manager-detail__event-body">
+        <div className="manager-detail__event-header">
+          <div className="manager-detail__event-labels">
+            <span>主控操作</span>
+          </div>
+          <TechnicalDetails episode={episode} />
         </div>
-      )}
+        <div className="manager-detail__action">
+          {action.worker_id ? (
+            <>
+              <span className="manager-detail__action-kind">{ACTION_LABEL[action.kind] ?? action.label}</span>
+              <Link to={`/traces/workers/${encodeURIComponent(action.worker_id)}`}>{actionWorkerTitle(action)}</Link>
+              <Link className="manager-detail__action-worker-id" to={`/traces/workers/${encodeURIComponent(action.worker_id)}`}>{action.worker_id}</Link>
+              {runningWorkerIds.has(action.worker_id) && <span className="manager-detail__action-current">当前：执行中</span>}
+            </>
+          ) : (
+            <span className="manager-detail__action-kind">{action.label}</span>
+          )}
+        </div>
+        <div className="manager-detail__message-meta">
+          <EpisodeIdChip traceId={episode.trace_id} />
+        </div>
+      </div>
+    </article>
+  )
+}
+
+function ExecutionEntry({
+  episode,
+  timestamp,
+  hasHumanEntries,
+  now,
+}: {
+  episode: ManagerEpisodeTrace
+  timestamp: string
+  hasHumanEntries: boolean
+  now: string
+}) {
+  const hasVerifiedReply = extractVerifiedReplies(episode).length > 0
+  return (
+    <article className="manager-detail__event is-processing">
+      <time className="manager-detail__event-time" dateTime={timestamp}>{displayTime(timestamp)}</time>
+      <div className="manager-detail__event-body">
+        <div className="manager-detail__event-header">
+          <div className="manager-detail__event-labels">
+            <span className="manager-detail__event-status">
+              <span className="manager-detail__status-dot" aria-hidden="true" />
+              {hasVerifiedReply ? '本轮已回复，回合未结束' : '回合未结束'}
+            </span>
+            <span>{TRIGGER_LABEL[episode.trigger.type]}</span>
+            {episode.trigger.type === 'worker_event' && <WorkerRefLink episode={episode} />}
+          </div>
+          <TechnicalDetails episode={episode} />
+        </div>
+        {!hasHumanEntries && <div className="manager-detail__event-title">{triggerText(episode)}</div>}
+        <EpisodeExecution episode={episode} now={now} />
+        <div className="manager-detail__message-meta">
+          <EpisodeIdChip traceId={episode.trace_id} />
+        </div>
+      </div>
+    </article>
+  )
+}
+
+function FailureEntry({
+  episode,
+  timestamp,
+  hasHumanEntries,
+}: {
+  episode: ManagerEpisodeTrace
+  timestamp: string
+  hasHumanEntries: boolean
+}) {
+  return (
+    <article className="manager-detail__event is-failed">
+      <time className="manager-detail__event-time" dateTime={timestamp}>{displayTime(timestamp)}</time>
+      <div className="manager-detail__event-body">
+        <div className="manager-detail__event-header">
+          <div className="manager-detail__event-labels">
+            <span className="manager-detail__episode-status">失败</span>
+            <span>{TRIGGER_LABEL[episode.trigger.type]}</span>
+            {episode.trigger.type === 'worker_event' && <WorkerRefLink episode={episode} />}
+          </div>
+          <TechnicalDetails episode={episode} />
+        </div>
+        {!hasHumanEntries && <div className="manager-detail__event-title">{triggerText(episode)}</div>}
+        <div className="manager-detail__failure">失败原因：{episode.outcome?.error ?? episode.outcome?.summary ?? '未知原因'}</div>
+        <div className="manager-detail__message-meta">
+          <EpisodeIdChip traceId={episode.trace_id} />
+        </div>
+      </div>
+    </article>
+  )
+}
+
+function SilentWakeSummary({ episode, nested }: { episode: ManagerEpisodeTrace; nested: boolean }) {
+  const body = (
+    <>
+      <div className="manager-detail__event-header">
+        <div className="manager-detail__event-labels">
+          <span>{TRIGGER_LABEL[episode.trigger.type]}</span>
+          <span className="manager-detail__silent-tag">静默唤醒</span>
+          {episode.trigger.type === 'worker_event' && <WorkerRefLink episode={episode} />}
+        </div>
+        <TechnicalDetails episode={episode} />
+      </div>
+      <div className="manager-detail__silent-item-title">{triggerText(episode)}</div>
+      <div className="manager-detail__message-meta">
+        <EpisodeIdChip traceId={episode.trace_id} />
+      </div>
     </>
+  )
+  if (nested) {
+    return (
+      <div className="manager-detail__silent-child">
+        <time className="manager-detail__silent-child-time" dateTime={episode.started_at}>{displayTime(episode.started_at)}</time>
+        <div className="manager-detail__silent-child-body">{body}</div>
+      </div>
+    )
+  }
+  return (
+    <article className="manager-detail__event manager-detail__event--silent">
+      <time className="manager-detail__event-time" dateTime={episode.started_at}>{displayTime(episode.started_at)}</time>
+      <div className="manager-detail__event-body">{body}</div>
+    </article>
+  )
+}
+
+function silentBreakdownLabel(episodes: ReadonlyArray<ManagerEpisodeTrace>): string {
+  const counts: Record<'schedule' | 'worker_event' | 'system', number> = { schedule: 0, worker_event: 0, system: 0 }
+  for (const episode of episodes) {
+    if (episode.trigger.type in counts) {
+      counts[episode.trigger.type as keyof typeof counts] += 1
+    }
+  }
+  const parts: string[] = []
+  if (counts.schedule > 0) parts.push(`定时任务×${counts.schedule}`)
+  if (counts.worker_event > 0) parts.push(`执行器进展×${counts.worker_event}`)
+  if (counts.system > 0) parts.push(`系统唤醒×${counts.system}`)
+  return parts.join(' · ')
+}
+
+function SilentWakeGroupEntry({
+  groupId,
+  episodes,
+  expanded,
+  onToggle,
+}: {
+  groupId: string
+  episodes: ReadonlyArray<ManagerEpisodeTrace>
+  expanded: boolean
+  onToggle: (id: string) => void
+}) {
+  const newest = episodes[0]
+  const oldest = episodes[episodes.length - 1]
+  const breakdown = silentBreakdownLabel(episodes)
+  const timeSpan = episodes.length > 1
+    ? `${displayTime(oldest.started_at)} - ${displayTime(newest.started_at)}`
+    : displayTime(newest.started_at)
+  return (
+    <article className="manager-detail__event manager-detail__event--silent-group">
+      <time className="manager-detail__event-time" dateTime={newest.started_at}>{displayTime(newest.started_at)}</time>
+      <div className="manager-detail__event-body">
+        <div className="manager-detail__silent-group-row">
+          <div className="manager-detail__silent-group-summary">
+            <span>期间 {episodes.length} 次静默后台检查{breakdown ? ` · ${breakdown}` : ''}</span>
+            {episodes.length > 1 && <span className="manager-detail__silent-span">{timeSpan}</span>}
+          </div>
+          <button
+            className="manager-detail__silent-group-toggle"
+            type="button"
+            onClick={() => onToggle(groupId)}
+            aria-expanded={expanded}
+          >
+            {expanded ? '收起明细' : `展开 ${episodes.length} 条明细`}
+          </button>
+        </div>
+        {expanded && (
+          <div className="manager-detail__silent-children">
+            {episodes.map((episode) => <SilentWakeSummary key={episode.trace_id} episode={episode} nested />)}
+          </div>
+        )}
+      </div>
+    </article>
+  )
+}
+
+function SystemEventEntry({ episode }: { episode: ManagerEpisodeTrace }) {
+  return (
+    <article className="manager-detail__event">
+      <time className="manager-detail__event-time" dateTime={episode.started_at}>{displayTime(episode.started_at)}</time>
+      <div className="manager-detail__event-body">
+        <div className="manager-detail__event-header">
+          <div className="manager-detail__event-labels">
+            <span>{TRIGGER_LABEL[episode.trigger.type]}</span>
+          </div>
+          <TechnicalDetails episode={episode} />
+        </div>
+        <div className="manager-detail__event-title">{triggerText(episode)}</div>
+        <div className="manager-detail__message-meta">
+          <EpisodeIdChip traceId={episode.trace_id} />
+        </div>
+      </div>
+    </article>
   )
 }
 
@@ -458,83 +610,139 @@ function Pagination({ page, totalPages, onPageChange }: { page: number; totalPag
   )
 }
 
-interface GroupedEpisode {
-  episode: ManagerEpisodeTrace
-  progress: ManagerEpisodeTrace[]
+interface TimelineReply {
+  excerpt: string
+  sentAt: string
+  verified: boolean
+  toolName?: string
 }
 
-function groupEpisodes(episodes: ManagerEpisodeTrace[]): GroupedEpisode[] {
-  const nodes = new Map(episodes.map((episode) => [episode.trace_id, episode]))
+type RawTimelineItem =
+  | { kind: 'inbound'; id: string; timestamp: string; item: ManagerInboundMessageSnapshot; queuePosition?: number }
+  | { kind: 'human'; id: string; timestamp: string; item: ManagerEpisodeHumanInput; episode: ManagerEpisodeTrace; requiresReply: boolean; unreplied: boolean; processing: boolean; partialNote: boolean }
+  | { kind: 'human_legacy'; id: string; timestamp: string; episode: ManagerEpisodeTrace }
+  | { kind: 'reply'; id: string; timestamp: string; reply: TimelineReply; episode: ManagerEpisodeTrace }
+  | { kind: 'action'; id: string; timestamp: string; action: ManagerAction; episode: ManagerEpisodeTrace }
+  | { kind: 'execution'; id: string; timestamp: string; episode: ManagerEpisodeTrace; hasHumanEntries: boolean }
+  | { kind: 'failure'; id: string; timestamp: string; episode: ManagerEpisodeTrace; hasHumanEntries: boolean }
+  | { kind: 'system_event'; id: string; timestamp: string; episode: ManagerEpisodeTrace }
+  | { kind: 'silent_wake'; id: string; timestamp: string; episode: ManagerEpisodeTrace }
 
-  // Current page may contain only a late worker event; materialize its minimal parent context.
-  for (const episode of episodes) {
-    if (keepsOwnTimelinePosition(episode)) continue
-    const parent = episode.causal_parent
-    if (!parent || nodes.has(parent.trace_id)) continue
-    nodes.set(parent.trace_id, {
-      trace_id: parent.trace_id,
-      manager_key: episode.manager_key,
-      started_at: parent.started_at,
-      status: parent.status,
-      trigger: parent.trigger,
-      spans: [],
-      spawned_worker_ids: episode.worker_ref ? [episode.worker_ref.worker_id] : [],
-      ...(parent.outcome ? { outcome: parent.outcome } : {}),
-      ...(parent.human_inputs ? { human_inputs: parent.human_inputs } : {}),
-      ...(parent.latest_reply_excerpt ? { latest_reply_excerpt: parent.latest_reply_excerpt, latest_reply_at: parent.latest_reply_at } : {}),
-      ...(parent.reply_excerpt ? { reply_excerpt: parent.reply_excerpt } : {}),
-      ...(parent.actions ? { actions: parent.actions } : {}),
-    })
-  }
+type TimelineRow =
+  | RawTimelineItem
+  | { kind: 'silent_group'; id: string; timestamp: string; episodes: ManagerEpisodeTrace[] }
 
-  // Every episode (including worker_event) may spawn another worker. Build the full edge map first.
-  const ownerByWorker = new Map<string, string>()
-  for (const episode of nodes.values()) {
-    for (const action of episode.actions ?? []) {
-      if (action.kind === 'spawn_worker' && action.worker_id) ownerByWorker.set(action.worker_id, episode.trace_id)
-    }
-  }
-  const parentOf = new Map<string, string>()
-  for (const episode of nodes.values()) {
-    if (episode.trigger.type !== 'worker_event' || !episode.worker_ref) continue
-    if (keepsOwnTimelinePosition(episode)) continue
-    const parentId = ownerByWorker.get(episode.worker_ref.worker_id) ?? episode.causal_parent?.trace_id
-    if (parentId && parentId !== episode.trace_id && nodes.has(parentId)) parentOf.set(episode.trace_id, parentId)
-  }
+const TIMELINE_KIND_RANK: Record<RawTimelineItem['kind'], number> = {
+  inbound: 6,
+  execution: 5,
+  failure: 5,
+  action: 4,
+  reply: 3,
+  human: 2,
+  human_legacy: 2,
+  system_event: 1,
+  silent_wake: 0,
+}
 
-  const rootOf = (id: string): string => {
-    const seen = new Set<string>()
-    let current = id
-    while (parentOf.has(current) && !seen.has(current)) {
-      seen.add(current)
-      current = parentOf.get(current)!
-    }
-    return current
-  }
+function itemSortRank(item: RawTimelineItem): number {
+  if (item.kind === 'inbound' && item.item.status === 'processing') return TIMELINE_KIND_RANK.human
+  return TIMELINE_KIND_RANK[item.kind]
+}
 
-  const progressByRoot = new Map<string, ManagerEpisodeTrace[]>()
-  for (const [id, episode] of nodes) {
-    const root = rootOf(id)
-    if (root === id) continue
-    progressByRoot.set(root, [...(progressByRoot.get(root) ?? []), episode])
+function compareIsoDesc(a: string, b: string): number {
+  const timeA = Date.parse(a)
+  const timeB = Date.parse(b)
+  if (Number.isFinite(timeA) && Number.isFinite(timeB) && timeA !== timeB) {
+    return timeB - timeA
   }
-  return Array.from(nodes.entries())
-    .filter(([id]) => !parentOf.has(id))
-    .map(([id, episode]) => ({
-      episode,
-      progress: (progressByRoot.get(id) ?? []).sort((a, b) => a.started_at.localeCompare(b.started_at)),
+  return b.localeCompare(a)
+}
+
+function extractVerifiedReplies(episode: ManagerEpisodeTrace): TimelineReply[] {
+  if (episode.replies?.length) {
+    return episode.replies.map((reply) => ({
+      excerpt: reply.excerpt,
+      sentAt: reply.sent_at,
+      verified: true,
+      ...(reply.tool_name ? { toolName: reply.tool_name } : {}),
     }))
-    .sort((a, b) => b.episode.started_at.localeCompare(a.episode.started_at))
+  }
+  if (episode.latest_reply_excerpt) {
+    return [{
+      excerpt: episode.latest_reply_excerpt,
+      sentAt: episode.latest_reply_at ?? episode.started_at,
+      verified: true,
+    }]
+  }
+  return []
 }
 
-function keepsOwnTimelinePosition(episode: ManagerEpisodeTrace): boolean {
-  return episode.status === 'running' || Boolean(episode.human_inputs?.items.length) || episode.trigger.type === 'worker_event' && (Boolean(episode.reply_excerpt) || Boolean(episode.actions?.length))
+function extractDisplayReplies(episode: ManagerEpisodeTrace): TimelineReply[] {
+  const verified = extractVerifiedReplies(episode)
+  if (verified.length > 0) return verified
+  if (episode.reply_excerpt && !episode.human_inputs) {
+    return [{ excerpt: episode.reply_excerpt, sentAt: episode.started_at, verified: false }]
+  }
+  return []
 }
 
-type ConversationTimelineItem =
-  | { kind: 'inbound'; id: string; timestamp: string; item: ManagerInboundMessageSnapshot; queuePosition?: number; activity?: GroupedEpisode }
-  | { kind: 'human'; id: string; timestamp: string; item: ManagerEpisodeHumanInput; grouped: GroupedEpisode; showActivity: boolean }
-  | { kind: 'episode'; id: string; timestamp: string; grouped: GroupedEpisode }
+function isSilentBackgroundWake(episode: ManagerEpisodeTrace): boolean {
+  if (episode.status !== 'completed') return false
+  if (episode.trigger.type !== 'schedule' && episode.trigger.type !== 'system' && episode.trigger.type !== 'worker_event') {
+    return false
+  }
+  if (episode.human_inputs?.items.length) return false
+  if (episode.replies?.length || episode.latest_reply_excerpt || episode.reply_excerpt) return false
+  if (episode.actions?.length) return false
+  return true
+}
+
+function computeUnrepliedHumanIds(
+  episodes: ReadonlyArray<ManagerEpisodeTrace>,
+  page: number,
+): Set<string> {
+  const verifiedReplies: Array<{ episodeId: string; ts: number }> = []
+  const requiredInputs: Array<{ id: string; episodeId: string; ended: boolean; ts: number }> = []
+
+  for (const episode of episodes) {
+    for (const reply of extractVerifiedReplies(episode)) {
+      verifiedReplies.push({ episodeId: episode.trace_id, ts: Date.parse(reply.sentAt) })
+    }
+    if (!episode.human_inputs) continue
+    for (const item of episode.human_inputs.items) {
+      const requiresReply = item.requires_reply !== undefined
+        ? item.requires_reply
+        : episode.trigger.type === 'human_message'
+      if (!requiresReply) continue
+      requiredInputs.push({
+        id: `${episode.trace_id}:${item.platform_message_id}`,
+        episodeId: episode.trace_id,
+        ended: episode.status !== 'running',
+        ts: Date.parse(item.platform_timestamp),
+      })
+    }
+  }
+
+  requiredInputs.sort((a, b) => {
+    if (Number.isFinite(a.ts) && Number.isFinite(b.ts) && a.ts !== b.ts) return a.ts - b.ts
+    return a.id.localeCompare(b.id)
+  })
+
+  const repliedEpisodeIds = new Set(verifiedReplies.map((reply) => reply.episodeId))
+  const unreplied = new Set<string>()
+  for (const input of requiredInputs) {
+    if (!input.ended || repliedEpisodeIds.has(input.episodeId) || !Number.isFinite(input.ts)) continue
+    const nextBoundary = requiredInputs.find((other) => Number.isFinite(other.ts) && other.ts > input.ts)?.ts
+    if (nextBoundary === undefined && page > 1) continue
+    const repliedLater = verifiedReplies.some((reply) =>
+      Number.isFinite(reply.ts)
+      && reply.ts >= input.ts
+      && (nextBoundary === undefined || reply.ts < nextBoundary),
+    )
+    if (!repliedLater) unreplied.add(input.id)
+  }
+  return unreplied
+}
 
 function currentInboundMessages(
   episodes: ReadonlyArray<ManagerEpisodeTrace>,
@@ -548,49 +756,178 @@ function currentInboundMessages(
   })
 }
 
-function mergeConversationTimeline(
-  groupedEpisodes: ReadonlyArray<GroupedEpisode>,
-  inbound: ReadonlyArray<ManagerInboundMessageSnapshot>,
-): ConversationTimelineItem[] {
-  const items: ConversationTimelineItem[] = []
-  const consumed = new Set<string>()
-  const inboundKey = (item: ManagerInboundMessageSnapshot) => `${item.episode_id ?? ''}:${item.platform_message_id}`
-  for (const grouped of groupedEpisodes) {
-    const { episode } = grouped
-    const live = inbound.filter(item => item.status === 'processing' && item.episode_id === episode.trace_id)
-    if (episode.human_inputs) {
-      const messages = new Map(episode.human_inputs.items.map(item => [item.platform_message_id, item]))
-      for (const item of live) {
-        if (!messages.has(item.platform_message_id)) messages.set(item.platform_message_id, item)
-        consumed.add(inboundKey(item))
-      }
-      const ordered = [...messages.values()].sort((a, b) => b.platform_timestamp.localeCompare(a.platform_timestamp)
-        || b.platform_message_id.localeCompare(a.platform_message_id))
-      ordered.forEach((item, index) => items.push({ kind: 'human', id: `${episode.trace_id}:${item.platform_message_id}`,
-        timestamp: item.platform_timestamp, item, grouped, showActivity: index === 0 }))
-      if (ordered.length > 0) continue
-    }
-    if (episode.status === 'running' && live.length > 0) {
-      const newest = [...live].sort((a, b) => b.platform_timestamp.localeCompare(a.platform_timestamp)
-        || b.platform_message_id.localeCompare(a.platform_message_id))[0]
-      for (const item of live) {
-        consumed.add(inboundKey(item))
-        items.push({ kind: 'inbound', id: inboundKey(item), timestamp: item.platform_timestamp, item,
-          ...(item === newest ? { activity: grouped } : {}) })
-      }
-    } else {
-      items.push({ kind: 'episode', id: `episode:${episode.trace_id}`, timestamp: episode.started_at, grouped })
-    }
-  }
-  const queued = inbound.filter(item => item.status === 'queued')
-    .sort((a, b) => a.platform_timestamp.localeCompare(b.platform_timestamp) || a.platform_message_id.localeCompare(b.platform_message_id))
-  for (const item of inbound) {
-    if (consumed.has(inboundKey(item))) continue
-    items.push({ kind: 'inbound', id: `inbound:${inboundKey(item)}`, timestamp: item.platform_timestamp, item,
-      ...(item.status === 'queued' ? { queuePosition: queued.indexOf(item) + 1 } : {}) })
+function collapseSilentWakes(
+  rawItems: ReadonlyArray<RawTimelineItem>,
+  showSilentWakes: boolean,
+): TimelineRow[] {
+  if (showSilentWakes) return [...rawItems]
+  const rows: TimelineRow[] = []
+  let buffer: Extract<RawTimelineItem, { kind: 'silent_wake' }>[] = []
+
+  const flush = () => {
+    if (buffer.length === 0) return
+    rows.push({
+      kind: 'silent_group',
+      id: `silent-group:${buffer[0].episode.trace_id}:${buffer[buffer.length - 1].episode.trace_id}`,
+      timestamp: buffer[0].timestamp,
+      episodes: buffer.map((item) => item.episode),
+    })
+    buffer = []
   }
 
-  return items.sort((a, b) => b.timestamp.localeCompare(a.timestamp) || a.id.localeCompare(b.id))
+  for (const item of rawItems) {
+    if (item.kind === 'silent_wake') {
+      buffer.push(item)
+    } else {
+      flush()
+      rows.push(item)
+    }
+  }
+  flush()
+  return rows
+}
+
+function buildContinuousTimeline(
+  episodes: ReadonlyArray<ManagerEpisodeTrace>,
+  inbound: ReadonlyArray<ManagerInboundMessageSnapshot>,
+  options: { page: number; showSilentWakes: boolean },
+): { rows: TimelineRow[]; silentWakeCount: number } {
+  const rawItems: RawTimelineItem[] = []
+  const consumed = new Set<string>()
+  const inboundKey = (item: ManagerInboundMessageSnapshot) => `${item.episode_id ?? ''}:${item.platform_message_id}`
+  const unrepliedIds = computeUnrepliedHumanIds(episodes, options.page)
+  let silentWakeCount = 0
+
+  for (const episode of episodes) {
+    if (isSilentBackgroundWake(episode)) {
+      silentWakeCount += 1
+      rawItems.push({
+        kind: 'silent_wake',
+        id: `silent:${episode.trace_id}`,
+        timestamp: episode.started_at,
+        episode,
+      })
+      continue
+    }
+
+    const live = inbound.filter(item => item.status === 'processing' && item.episode_id === episode.trace_id)
+    let hasHumanEntries = false
+
+    if (episode.human_inputs) {
+      const messages = new Map(episode.human_inputs.items.map(item => [item.platform_message_id, item]))
+      const processingIds = new Set<string>()
+      for (const item of live) {
+        if (!messages.has(item.platform_message_id)) messages.set(item.platform_message_id, item)
+        processingIds.add(item.platform_message_id)
+        consumed.add(inboundKey(item))
+      }
+      const ordered = [...messages.values()].sort((a, b) =>
+        compareIsoDesc(a.platform_timestamp, b.platform_timestamp) || b.platform_message_id.localeCompare(a.platform_message_id))
+      ordered.forEach((item, index) => {
+        const entryId = `${episode.trace_id}:${item.platform_message_id}`
+        const requiresReply = item.requires_reply !== undefined
+          ? item.requires_reply
+          : episode.trigger.type === 'human_message'
+        rawItems.push({
+          kind: 'human',
+          id: entryId,
+          timestamp: item.platform_timestamp,
+          item,
+          episode,
+          requiresReply,
+          unreplied: unrepliedIds.has(entryId),
+          processing: episode.status === 'running' && processingIds.has(item.platform_message_id),
+          partialNote: episode.human_inputs?.coverage === 'partial' && index === 0,
+        })
+      })
+      hasHumanEntries = ordered.length > 0
+    } else if (episode.status === 'running' && live.length > 0) {
+      for (const item of live) {
+        consumed.add(inboundKey(item))
+        rawItems.push({ kind: 'inbound', id: inboundKey(item), timestamp: item.platform_timestamp, item })
+      }
+      hasHumanEntries = true
+    } else if (episode.trigger.type === 'human_message' || episode.trigger.type === 'attention_flush') {
+      rawItems.push({
+        kind: 'human_legacy',
+        id: `human-legacy:${episode.trace_id}`,
+        timestamp: episode.started_at,
+        episode,
+      })
+      hasHumanEntries = true
+    }
+
+    const displayReplies = extractDisplayReplies(episode)
+    displayReplies.forEach((reply, index) => {
+      rawItems.push({
+        kind: 'reply',
+        id: `${episode.trace_id}:reply:${index}:${reply.sentAt}`,
+        timestamp: reply.sentAt,
+        reply,
+        episode,
+      })
+    })
+
+    const actions = episode.actions ?? []
+    actions.forEach((action, index) => {
+      rawItems.push({
+        kind: 'action',
+        id: `${episode.trace_id}:action:${index}:${action.kind}:${action.worker_id ?? ''}`,
+        timestamp: action.occurred_at ?? episode.started_at,
+        action,
+        episode,
+      })
+    })
+
+    if (episode.status === 'running') {
+      rawItems.push({
+        kind: 'execution',
+        id: `execution:${episode.trace_id}`,
+        timestamp: latestExecutionRecord(episode).at,
+        episode,
+        hasHumanEntries,
+      })
+    } else if (episode.status === 'failed') {
+      rawItems.push({
+        kind: 'failure',
+        id: `failure:${episode.trace_id}`,
+        timestamp: episode.ended_at ?? episode.started_at,
+        episode,
+        hasHumanEntries,
+      })
+    } else if (!hasHumanEntries && displayReplies.length === 0 && actions.length === 0) {
+      rawItems.push({
+        kind: 'system_event',
+        id: `system:${episode.trace_id}`,
+        timestamp: episode.started_at,
+        episode,
+      })
+    }
+  }
+
+  const queued = inbound.filter(item => item.status === 'queued')
+    .sort((a, b) => -compareIsoDesc(a.platform_timestamp, b.platform_timestamp) || a.platform_message_id.localeCompare(b.platform_message_id))
+  for (const item of inbound) {
+    if (consumed.has(inboundKey(item))) continue
+    rawItems.push({
+      kind: 'inbound',
+      id: `inbound:${inboundKey(item)}`,
+      timestamp: item.platform_timestamp,
+      item,
+      ...(item.status === 'queued' ? { queuePosition: queued.indexOf(item) + 1 } : {}),
+    })
+  }
+
+  rawItems.sort((a, b) =>
+    compareIsoDesc(a.timestamp, b.timestamp)
+    || (itemSortRank(b) - itemSortRank(a))
+    || a.id.localeCompare(b.id),
+  )
+
+  return {
+    rows: collapseSilentWakes(rawItems, options.showSilentWakes),
+    silentWakeCount,
+  }
 }
 
 /** 两个接口可能跨越回合收尾：已观察到的输入不能被较旧历史响应抹去。 */
@@ -643,14 +980,15 @@ const ManagerDetailContent: React.FC = () => {
   const [inboundStatus, setInboundStatus] = useState<InboundStatus>({ status: 'loading', items: [] })
   const [now, setNow] = useState(() => new Date().toISOString())
   const [episodesRefreshedAt, setEpisodesRefreshedAt] = useState<string>()
-  const grouped = useMemo(() => groupEpisodes(episodes), [episodes])
+  const [showSilentWakes, setShowSilentWakes] = useState(false)
+  const [expandedSilentGroups, setExpandedSilentGroups] = useState<ReadonlySet<string>>(() => new Set())
   const currentInbound = useMemo(
     () => currentInboundMessages(episodes, inboundStatus.status === 'ready' ? inboundStatus.items : []),
     [episodes, inboundStatus],
   )
-  const timeline = useMemo(
-    () => mergeConversationTimeline(grouped, currentInbound),
-    [grouped, currentInbound],
+  const { rows: timelineRows, silentWakeCount } = useMemo(
+    () => buildContinuousTimeline(episodes, currentInbound, { page, showSilentWakes }),
+    [episodes, currentInbound, page, showSilentWakes],
   )
   const queuedCount = inboundStatus.status === 'ready'
     ? currentInbound.filter((item) => item.status === 'queued').length
@@ -665,7 +1003,22 @@ const ManagerDetailContent: React.FC = () => {
 
   useEffect(() => {
     setPage(1)
+    setShowSilentWakes(false)
+    setExpandedSilentGroups(new Set())
   }, [managerKey])
+
+  useEffect(() => {
+    setExpandedSilentGroups(new Set())
+  }, [page])
+
+  const toggleSilentGroup = (id: string): void => {
+    setExpandedSilentGroups((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
 
   useEffect(() => {
     let cancelled = false
@@ -791,38 +1144,87 @@ const ManagerDetailContent: React.FC = () => {
             <div className="manager-detail__content-grid" role="tabpanel" aria-label="对话与操作">
               <section>
                 <div className="manager-detail__stream-heading">
-                  <strong>会话动态</strong>
+                  <div className="manager-detail__stream-title-group">
+                    <strong>会话动态</strong>
+                    {silentWakeCount > 0 && (
+                      <button
+                        className="manager-detail__silent-toggle"
+                        type="button"
+                        aria-pressed={showSilentWakes}
+                        onClick={() => setShowSilentWakes((value) => !value)}
+                      >
+                        显示静默后台唤醒（{silentWakeCount}）
+                      </button>
+                    )}
+                  </div>
                   <span className={`manager-detail__live-state${error || inboundStatus.status === 'unknown' ? ' is-unknown' : ''}`}>
                     {error ? '回合刷新失败' : inboundStatus.status === 'unknown' ? '在途状态暂不可用' : '最新在上'}
                     {episodesRefreshedAt && <time dateTime={episodesRefreshedAt}>回合数据刷新于 {new Date(episodesRefreshedAt).toLocaleTimeString('zh-CN', { hour12: false })}</time>}
                   </span>
                 </div>
                 {error && <div className="manager-detail__history-error">历史活动暂不可用：{error}</div>}
-                <div className={`manager-detail__event-list${timeline.length === 0 ? ' is-empty' : ''}`} aria-live="polite">
-                  {timeline.map((timelineItem) => {
-                    if (timelineItem.kind === 'human') {
-                      return <HumanHistoryEntry key={timelineItem.id} item={timelineItem.item} grouped={timelineItem.grouped} showActivity={timelineItem.showActivity} runningWorkerIds={runningWorkerIds} now={now} />
+                <div className={`manager-detail__event-list${timelineRows.length === 0 ? ' is-empty' : ''}`} aria-live="polite">
+                  {timelineRows.map((row) => {
+                    switch (row.kind) {
+                      case 'inbound':
+                        return <InboundEntry
+                          key={row.id}
+                          item={row.item}
+                          queuePosition={row.queuePosition}
+                          snapshotAt={inboundStatus.status === 'ready' ? inboundStatus.snapshotAt : row.timestamp}
+                        />
+                      case 'human':
+                        return <HumanEntry
+                          key={row.id}
+                          item={row.item}
+                          episode={row.episode}
+                          requiresReply={row.requiresReply}
+                          unreplied={row.unreplied}
+                          processing={row.processing}
+                          partialNote={row.partialNote}
+                        />
+                      case 'human_legacy':
+                        return <LegacyHumanEntry key={row.id} episode={row.episode} />
+                      case 'reply':
+                        return <ReplyEntry key={row.id} reply={row.reply} episode={row.episode} sentAt={row.timestamp} />
+                      case 'action':
+                        return <ActionEntry
+                          key={row.id}
+                          action={row.action}
+                          occurredAt={row.timestamp}
+                          episode={row.episode}
+                          runningWorkerIds={runningWorkerIds}
+                        />
+                      case 'execution':
+                        return <ExecutionEntry
+                          key={row.id}
+                          episode={row.episode}
+                          timestamp={row.timestamp}
+                          hasHumanEntries={row.hasHumanEntries}
+                          now={now}
+                        />
+                      case 'failure':
+                        return <FailureEntry
+                          key={row.id}
+                          episode={row.episode}
+                          timestamp={row.timestamp}
+                          hasHumanEntries={row.hasHumanEntries}
+                        />
+                      case 'silent_group':
+                        return <SilentWakeGroupEntry
+                          key={row.id}
+                          groupId={row.id}
+                          episodes={row.episodes}
+                          expanded={expandedSilentGroups.has(row.id)}
+                          onToggle={toggleSilentGroup}
+                        />
+                      case 'silent_wake':
+                        return <SilentWakeSummary key={row.id} episode={row.episode} nested={false} />
+                      case 'system_event':
+                        return <SystemEventEntry key={row.id} episode={row.episode} />
                     }
-                    if (timelineItem.kind === 'inbound') {
-                      return <InboundEntry
-                        key={timelineItem.id}
-                        item={timelineItem.item}
-                        queuePosition={timelineItem.queuePosition}
-                        snapshotAt={inboundStatus.status === 'ready' ? inboundStatus.snapshotAt : timelineItem.timestamp}
-                        activity={timelineItem.activity}
-                        runningWorkerIds={runningWorkerIds}
-                        now={now}
-                      />
-                    }
-                    return <EpisodeEntry
-                      key={timelineItem.id}
-                      episode={timelineItem.grouped.episode}
-                      progress={timelineItem.grouped.progress}
-                      runningWorkerIds={runningWorkerIds}
-                      now={now}
-                    />
                   })}
-                  {timeline.length === 0 && (
+                  {timelineRows.length === 0 && (
                     <div className="manager-detail__empty">
                       {inboundStatus.status === 'unknown' ? '当前消息状态未知，且暂无可显示的历史活动。' : '该会话暂无动态。'}
                     </div>

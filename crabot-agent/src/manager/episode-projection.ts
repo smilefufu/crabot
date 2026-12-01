@@ -18,6 +18,12 @@ export interface WorkerProjectionRef {
   state_to?: string
 }
 
+export interface EpisodeReply {
+  excerpt: string
+  sent_at: string
+  tool_name?: string
+}
+
 export interface CausalParentProjection {
   trace_id: string
   started_at: string
@@ -26,6 +32,7 @@ export interface CausalParentProjection {
   outcome?: ManagerEpisodeTrace['outcome']
   latest_reply_excerpt?: string
   latest_reply_at?: string
+  replies?: EpisodeReply[]
   human_inputs?: ManagerEpisodeTrace['human_inputs']
   reply_excerpt?: string
   actions?: EpisodeAction[]
@@ -34,6 +41,7 @@ export interface CausalParentProjection {
 export interface ManagerEpisodeProjection extends ManagerEpisodeTrace {
   latest_reply_excerpt?: string
   latest_reply_at?: string
+  replies?: EpisodeReply[]
   reply_excerpt?: string
   actions?: EpisodeAction[]
   worker_ref?: WorkerProjectionRef
@@ -61,21 +69,25 @@ export function projectManagerEpisode(
 ): ManagerEpisodeProjection {
   let replyExcerpt: string | undefined
   let latestReply: { text: string; at: string } | undefined
+  const replies: EpisodeReply[] = []
   const actions: EpisodeAction[] = []
 
   for (const span of trace.spans ?? []) {
     const detail = toolDetail(span)
     if (!detail) continue
     const { name, inputSummary, outputSummary } = detail
-    if (!replyExcerpt && REPLY_TOOLS.has(name)) {
-      const content = extractStringField(inputSummary, 'content')
-      if (content) replyExcerpt = truncate(content, 120)
-    }
     if (REPLY_TOOLS.has(name)) {
-      const at = deliveredAt(span, outputSummary)
       const content = extractStringField(inputSummary, 'content')
-      if (at && content && (!latestReply || Date.parse(at) >= Date.parse(latestReply.at))) {
-        latestReply = { text: truncate(content, 120), at }
+      if (content) {
+        const excerpt = truncate(content, 120)
+        if (!replyExcerpt) replyExcerpt = excerpt
+        const at = deliveredAt(span, outputSummary)
+        if (at) {
+          replies.push({ excerpt, sent_at: at, tool_name: name })
+          if (!latestReply || Date.parse(at) >= Date.parse(latestReply.at)) {
+            latestReply = { text: excerpt, at }
+          }
+        }
       }
     }
     if (name === 'spawn_worker') {
@@ -128,10 +140,20 @@ export function projectManagerEpisode(
     ...(fact?.status ? { state_to: fact.status } : {}),
   } : undefined
 
+  replies.sort((a, b) => {
+    const timeA = Date.parse(a.sent_at)
+    const timeB = Date.parse(b.sent_at)
+    if (Number.isFinite(timeA) && Number.isFinite(timeB) && timeA !== timeB) {
+      return timeA - timeB
+    }
+    return a.sent_at.localeCompare(b.sent_at)
+  })
+
   return {
     ...trace,
     ...(replyExcerpt ? { reply_excerpt: replyExcerpt } : {}),
     ...(latestReply ? { latest_reply_excerpt: latestReply.text, latest_reply_at: latestReply.at } : {}),
+    ...(replies.length > 0 ? { replies } : {}),
     ...(actions.length > 0 ? { actions } : {}),
     ...(workerRef ? { worker_ref: workerRef } : {}),
   }
@@ -152,6 +174,7 @@ export function withCausalParent(
       ...(parent.outcome ? { outcome: parent.outcome } : {}),
       ...(parent.human_inputs ? { human_inputs: parent.human_inputs } : {}),
       ...(parent.latest_reply_excerpt ? { latest_reply_excerpt: parent.latest_reply_excerpt, latest_reply_at: parent.latest_reply_at } : {}),
+      ...(parent.replies ? { replies: parent.replies } : {}),
       ...(parent.reply_excerpt ? { reply_excerpt: parent.reply_excerpt } : {}),
       ...(parent.actions ? { actions: parent.actions } : {}),
     },
