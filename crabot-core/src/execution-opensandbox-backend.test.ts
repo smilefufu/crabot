@@ -202,8 +202,21 @@ describe.skipIf(process.platform==='win32')('trusted OpenSandbox lifecycle assem
   })
   it('does not mistake successful DELETE or a missing API object for an empty native domain',async()=>{
     const f=fixture();await f.create()
+    const warn=vi.spyOn(console,'warn').mockImplementation(()=>{})
     expect(await f.backend.stop(f.record)).toMatchObject({state:'running'})
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('stage=observe_exit code=OUTCOME_UNKNOWN'))
     expect(f.resources.dispose).not.toHaveBeenCalled();expect(f.bridge.close).not.toHaveBeenCalled()
+  })
+  it('reports the failed delete stage without passing through the original error text',async()=>{
+    const f=fixture();await f.create()
+    const warn=vi.spyOn(console,'warn').mockImplementation(()=>{})
+    const failure=new Error('private-backend-response')
+    f.platform.deleteSandbox.mockRejectedValueOnce(failure)
+    await expect(f.backend.stop(f.record)).rejects.toBe(failure)
+    expect(warn).toHaveBeenCalledOnce()
+    expect(warn.mock.calls[0][0]).toContain('stage=delete_sandbox code=OUTCOME_UNKNOWN')
+    expect(warn.mock.calls[0][0]).not.toContain(failure.message)
+    expect(f.resources.reclaim).not.toHaveBeenCalled()
   })
   it('waits for a pending observer before disposing its late connection and temporary mounts',async()=>{
     const f=fixture();f.record.sandbox_id=f.sandbox;f.persist()

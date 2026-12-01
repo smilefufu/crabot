@@ -9,7 +9,7 @@ import type { OpenSandboxCreationRecord, OpenSandboxExecutionPlan } from './exec
 import { PrivateExecutionJournal } from './private-execution-journal.js'
 import { ExecutionOpenSandboxClient } from './execution-opensandbox-client.js'
 import { ExecutionBridgeClient } from './execution-bridge-client.js'
-import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
+import { controlErrorCode, controlUuid, ExecutionControlError } from './execution-control-protocol.js'
 
 export interface PreparedOpenSandboxResources {
   resources:ExecutionResourceVector
@@ -33,6 +33,16 @@ export interface OpenSandboxResources {
   retire(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<void>
 }
 interface Creation {active:boolean;owned:boolean;attempted:boolean;settled:boolean;preparationSettled():boolean}
+type StopStage='verify_plan'|'observe_preparation'|'reconcile_slot'|'dispose_preparation'
+  |'delete_sandbox'|'observe_exit'|'dispose_volumes'|'reclaim_slot'
+
+function reportUnsettledStop(record:ExecutionDomainRecord,stage:StopStage,error?:unknown):void {
+  const code=error instanceof ExecutionControlError&&controlErrorCode(error.code)?error.code:'OUTCOME_UNKNOWN'
+  const domain=controlUuid(record.domain_id)?record.domain_id:'unknown'
+  try {
+    console.warn('[crabot-execution] 工作域停止尚未确认。domain='+domain+' stage='+stage+' code='+code+'。请核对原停止记录和实际资源状态。')
+  } catch { /* Diagnostic output does not determine settlement. */ }
+}
 
 /** Root holds the generic lifecycle client; the work domain holds all untrusted stream decoding. */
 export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
@@ -108,25 +118,44 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
   }
 
   async stop(record:ExecutionDomainRecord):Promise<ExecutionDomainEvidence> {
-    const plan=this.load(record)
-    const stage=this.creation(record,plan)
-    if(this.preDispatch(record,stage)) {
-      if(!this.creationSettled(record,stage))return this.uncertain(record)
-      await this.resources.reconcile(record,plan)
-      await this.resources.disposePreparation(record,plan)
+    let stage:StopStage='verify_plan'
+    try {
+      const plan=this.load(record)
+      const creation=this.creation(record,plan)
+      const preparing=this.preDispatch(record,creation)
+      const settled=this.creationSettled(record,creation)
+      if(preparing) {
+        if(!settled) {
+          reportUnsettledStop(record,'observe_preparation')
+          return this.uncertain(record)
+        }
+        stage='reconcile_slot'
+        await this.resources.reconcile(record,plan)
+        stage='dispose_preparation'
+        await this.resources.disposePreparation(record,plan)
+      } else {
+        stage='reconcile_slot'
+        if(settled)await this.resources.reconcile(record,plan)
+        stage='delete_sandbox'
+        if(record.sandbox_id)await this.platform.deleteSandbox(record.sandbox_id)
+        stage='observe_exit'
+        const evidence=await this.observe(record)
+        if(evidence.state!=='stopped'||!evidence.creation_settled||!evidence.ownership_verified) {
+          reportUnsettledStop(record,stage)
+          return evidence
+        }
+        // A pending observer must settle before its late connection can be disposed.
+        await this.observers.get(record.domain_id)?.catch(()=>{})
+        this.bridges.get(record.domain_id)?.close();this.bridges.delete(record.domain_id)
+        stage='dispose_volumes'
+        await this.resources.dispose(record,plan)
+      }
+      stage='reclaim_slot'
       return {...await this.resources.reclaim(record,plan),creation_settled:true}
+    } catch(error) {
+      reportUnsettledStop(record,stage,error)
+      throw error
     }
-    if(this.creationSettled(record,stage))await this.resources.reconcile(record,plan)
-    if(record.sandbox_id)await this.platform.deleteSandbox(record.sandbox_id)
-    const evidence=await this.observe(record)
-    if(evidence.state==='stopped'&&evidence.creation_settled&&evidence.ownership_verified) {
-      // A pending observer must settle before its late connection can be disposed.
-      await this.observers.get(record.domain_id)?.catch(()=>{})
-      this.bridges.get(record.domain_id)?.close();this.bridges.delete(record.domain_id)
-      await this.resources.dispose(record,plan)
-      return {...await this.resources.reclaim(record,plan),creation_settled:true}
-    }
-    return evidence
   }
 
   async retire(record:ExecutionDomainRecord):Promise<void> {
