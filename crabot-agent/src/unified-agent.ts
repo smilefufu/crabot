@@ -1341,6 +1341,15 @@ export class UnifiedAgent extends ModuleBase {
       // LLM 重试期间配置热切换的通知源与代数探针（spec 2026-08-30-llm-retry-config-hotreload）
       onRuntimeConfigApplied: (listener) => this.addRuntimeConfigAppliedListener(listener),
       runtimeConfigAppliedGeneration: () => this.getRuntimeConfigAppliedGeneration(),
+      resolveBuiltinModelConfig: () => {
+        const { sdkEnv } = this.resolveBuiltinWorkerSdkEnv()
+        return {
+          adapter: adapterFromSdkEnv(sdkEnv),
+          model: sdkEnv.modelId,
+          maxTokens: sdkEnv.maxTokens,
+          thinking: sdkEnv.thinking,
+        }
+      },
       onLlmRetry: (key, event) => { void this.sendManagerLlmRetry(key, event) },
       // Manager 消息工具不绑定旧 task context。
       messagingDeps: {
@@ -1546,17 +1555,22 @@ export class UnifiedAgent extends ModuleBase {
    * 加一条 `spawn_failed` 事件，manager 的 `spawn_worker` 拿到错误文本。静默降级只会让
    * manager 以为派活成功。
    */
-  private buildBuiltinWorkerRuntime(ctx: BuiltinRuntimeContext): SpawnSpec['builtin'] {
-    if (ctx.origin?.request && !ctx.request_runtime) throw new Error('CAPABILITY_UNKNOWN: Verified request runtime is required')
-    // 与现网 worker loop 同一个 slot（`initializeAgentLayer` 的 `model_config.cost_effective`），
-    // 但取值时机不同：那边在装配期解析成 `sdkEnvWorker` 字段，这里每次起化身现读现解析。
+  private resolveBuiltinWorkerSdkEnv(): { readonly sdkEnv: SdkEnvConfig; readonly configGeneration: number } {
+    const configGeneration = this.getRuntimeConfigAppliedGeneration()
     const connInfo = this.agentConfig?.model_config?.cost_effective
     if (!connInfo) {
       throw new Error(
         "[builtin-worker] model_config 缺少 'cost_effective' slot，无法解析 builtin worker 的 LLM 连接信息",
       )
     }
-    const sdkEnv = this.buildSdkEnv(connInfo)
+    return { sdkEnv: this.buildSdkEnv(connInfo), configGeneration }
+  }
+
+  private buildBuiltinWorkerRuntime(ctx: BuiltinRuntimeContext): SpawnSpec['builtin'] {
+    if (ctx.origin?.request && !ctx.request_runtime) throw new Error('CAPABILITY_UNKNOWN: Verified request runtime is required')
+    // 与现网 worker loop 同一个 slot（`initializeAgentLayer` 的 `model_config.cost_effective`），
+    // 但取值时机不同：那边在装配期解析成 `sdkEnvWorker` 字段，这里每次起化身现读现解析。
+    const { sdkEnv, configGeneration } = this.resolveBuiltinWorkerSdkEnv()
     let current = ctx
     const prepareTools = async () => {
       const permissions = ctx.resolve_permissions ? await ctx.resolve_permissions() : ctx.principal_permissions ?? null
@@ -1569,6 +1583,7 @@ export class UnifiedAgent extends ModuleBase {
       getResolvedPermissions: () => ({ ...narrowWorkerPermissions(BUILTIN_WORKER_PERMISSIONS, current.principal_permissions ?? null), cli_access: workerCliExecutionPermissions(current.principal_permissions).cli_access }),
       adapter: adapterFromSdkEnv(sdkEnv),
       model: sdkEnv.modelId,
+      configGeneration,
       // systemPrompt / tools 都给 thunk：engine 每轮 turn 重新 resolve，admin 中途 push 的
       // 人格 / skills / MCP 变更因此在同一个 burst 内即时生效（与现网 worker loop 的
       // buildSystemPromptDynamic / buildToolsDynamic 同款语义）。

@@ -67,9 +67,12 @@ const FORCED_SUMMARY_PROMPT =
 export async function runEngine(params: RunEngineParams): Promise<EngineResult> {
   const { prompt, initialMessages } = params
   let { adapter, options } = params
+  let appliedConfigGeneration = options.initialConfigGeneration ?? options.configGeneration?.()
   const reloadConfig = options.onConfigChanged
   const onConfigChanged = reloadConfig ? async () => {
+    const nextGeneration = options.configGeneration?.()
     const update = await reloadConfig()
+    if (nextGeneration !== undefined) appliedConfigGeneration = nextGeneration
     if (update) {
       if ((update.adapter && update.adapter !== adapter)
         || (update.model !== undefined && update.model !== options.model)) {
@@ -255,7 +258,9 @@ export async function runEngine(params: RunEngineParams): Promise<EngineResult> 
           thinking: options.thinking,
           signal: abortSignal,
           configChangedSignal: options.configChangedSignal,
+          subscribeConfigChanged: options.subscribeConfigChanged,
           configGeneration: options.configGeneration,
+          initialConfigGeneration: appliedConfigGeneration,
           onConfigChanged,
           onRequestLifecycle: options.onRequestLifecycle ? (event) => options.onRequestLifecycle!(event, 'inference') : undefined,
           beforeAttempt: async (requestAdapter, requestModel) => {
@@ -730,7 +735,8 @@ export async function runEngine(params: RunEngineParams): Promise<EngineResult> 
       const executionTools = options.prepareToolBatch ? await options.prepareToolBatch({
         systemPrompt: currentSystemPrompt, messages, tools: currentTools, calls: processed.toolUseBlocks,
         callIds: toolCallIds, adapter, model: options.model, thinking: options.thinking, signal: abortSignal,
-        configChangedSignal: options.configChangedSignal, configGeneration: options.configGeneration, onConfigChanged,
+        configChangedSignal: options.configChangedSignal, subscribeConfigChanged: options.subscribeConfigChanged,
+        configGeneration: options.configGeneration, initialConfigGeneration: appliedConfigGeneration, onConfigChanged,
       }) : currentTools
       const batches = partitionToolCalls(processed.toolUseBlocks, executionTools)
       // Live progress: tools about to start

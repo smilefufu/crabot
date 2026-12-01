@@ -22,6 +22,8 @@ import type { LedgerWorker } from '../../src/workers/harness/ledger-types.js'
 import type { LLMAdapter, LLMStreamParams } from '../../src/engine/index.js'
 import { chunksFromContent } from '../engine/helpers/mock-stream.js'
 import { createUserMessage } from '../../src/engine/types.js'
+import { defineTool } from '../../src/engine/tool-framework.js'
+import { HttpResponseError } from '../../src/engine/retry-utils.js'
 
 const KEY: ManagerKey = 'wechat::sess-trace'
 const FIXED_RECEIVED_AT = '2026-01-01T08:00:00+08:00'
@@ -556,5 +558,110 @@ describe('ManagerLoop episode trace wiring', () => {
     }
     await new ManagerLoop(deps(adapter, traceWriter)).wakeUp(timed({ kind: 'human_messages', messages: [makeMessage('hello')] }))
     expect(traceStore.listManagerEpisodes(KEY, {}).items[0].total_usage).not.toHaveProperty('cache_read_tokens')
+  })
+
+  it('首轮正常期间配置变更后，后续轮遇可重试失败立即切到新 provider', async () => {
+    const listeners = new Set<() => void>()
+    let generation = 0
+    let turnCount = 0
+    const readTool = defineTool({
+      name: 'Read', description: 'Read', inputSchema: {}, isReadOnly: true,
+      call: async () => ({ output: 'ok', isError: false }),
+    })
+    const { adapter } = makeAdapter()
+    adapter.stream = async function* () {
+      if (turnCount++ === 0) {
+        generation = 1
+        for (const listener of [...listeners]) listener()
+        yield* chunksFromContent([{ type: 'tool_use', id: 'tc-1', name: 'Read', input: {} }], 'tool_use',
+          { inputTokens: 10, outputTokens: 2 })
+        return
+      }
+      throw new HttpResponseError(429, 'rate limited', 'test', 60_000)
+    }
+    const replacement: LLMAdapter = {
+      traceIdentity: { providerId: 'provider-b', format: 'anthropic' },
+      async *stream(params) {
+        yield* chunksFromContent(isAssistantTextEndTurnReminder(params) ? [] : [{ type: 'text', text: '切配完成' }],
+          'end_turn', { inputTokens: 5, outputTokens: 1 })
+      },
+      updateConfig() {},
+    }
+    const loop = new ManagerLoop({
+      ...deps(adapter, traceWriter),
+      toolFace: () => [readTool],
+      adapter: () => generation >= 1 ? replacement : adapter,
+      model: () => generation >= 1 ? 'model-b' : 'model-a',
+      onRuntimeConfigApplied: (listener) => { listeners.add(listener); return () => { listeners.delete(listener) } },
+      runtimeConfigAppliedGeneration: () => generation,
+    })
+
+    const result = await loop.wakeUp(timed({ kind: 'human_messages', messages: [makeMessage('check switch')] }))
+
+    expect(result.outcome).toBe('completed')
+    const episode = traceStore.listManagerEpisodes(KEY, {}).items[0]
+    const requests = episode.spans.filter(span => (span.details as any)?.kind === 'llm_request')
+    expect(requests.map(span => ({ status: span.status, provider_id: (span.details as any).provider_id, model_id: (span.details as any).model_id }))).toEqual([
+      { status: 'completed', provider_id: 'provider-a', model_id: 'model-a' },
+      { status: 'failed', provider_id: 'provider-a', model_id: 'model-a' },
+      { status: 'completed', provider_id: 'provider-b', model_id: 'model-b' },
+      { status: 'completed', provider_id: 'provider-b', model_id: 'model-b' },
+    ])
+    expect(listeners.size).toBe(0)
+  })
+
+  it('同一次调用内连续两次热更新均可提前唤醒重试睡眠', async () => {
+    const listeners = new Set<() => void>()
+    let generation = 0
+    const bumpSoon = (nextGen: number) => {
+      setTimeout(() => {
+        generation = nextGen
+        for (const listener of [...listeners]) listener()
+      }, 15)
+    }
+    const adapterA: LLMAdapter = {
+      traceIdentity: { providerId: 'provider-a', format: 'openai' },
+      async *stream() {
+        bumpSoon(1)
+        throw new HttpResponseError(429, 'rate limited', 'test', 60_000)
+      },
+      updateConfig() {},
+    }
+    const adapterB: LLMAdapter = {
+      traceIdentity: { providerId: 'provider-b', format: 'openai' },
+      async *stream() {
+        bumpSoon(2)
+        throw new HttpResponseError(429, 'rate limited', 'test', 60_000)
+      },
+      updateConfig() {},
+    }
+    const adapterC: LLMAdapter = {
+      traceIdentity: { providerId: 'provider-c', format: 'anthropic' },
+      async *stream(params) {
+        yield* chunksFromContent(isAssistantTextEndTurnReminder(params) ? [] : [{ type: 'text', text: '第三次切配成功' }],
+          'end_turn', { inputTokens: 5, outputTokens: 1 })
+      },
+      updateConfig() {},
+    }
+    const loop = new ManagerLoop({
+      ...deps(adapterA, traceWriter),
+      adapter: () => generation === 0 ? adapterA : generation === 1 ? adapterB : adapterC,
+      model: () => `model-${generation}`,
+      onRuntimeConfigApplied: (listener) => { listeners.add(listener); return () => { listeners.delete(listener) } },
+      runtimeConfigAppliedGeneration: () => generation,
+    })
+
+    const result = await loop.wakeUp(timed({ kind: 'human_messages', messages: [makeMessage('double switch')] }))
+
+    expect(result.outcome).toBe('completed')
+    const episode = traceStore.listManagerEpisodes(KEY, {}).items[0]
+    const requests = episode.spans.filter(span => (span.details as any)?.kind === 'llm_request')
+    expect(requests.map(span => ({ status: span.status, provider_id: (span.details as any).provider_id }))).toEqual([
+      { status: 'failed', provider_id: 'provider-a' },
+      { status: 'failed', provider_id: 'provider-b' },
+      { status: 'completed', provider_id: 'provider-c' },
+      { status: 'completed', provider_id: 'provider-c' },
+    ])
+    expect(listeners.size).toBe(0)
   })
 })

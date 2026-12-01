@@ -220,7 +220,9 @@ export function createDelegationReview(options: {
           systemPrompt: DELEGATION_REVIEW_PROMPT,
           messages: [createUserMessage(JSON.stringify(snapshot))],
           model: context.model, thinking: context.thinking, tools: [], signal: context.signal,
-          configChangedSignal: context.configChangedSignal, configGeneration: context.configGeneration, onConfigChanged: context.onConfigChanged,
+          configChangedSignal: context.configChangedSignal, subscribeConfigChanged: context.subscribeConfigChanged,
+          configGeneration: context.configGeneration, initialConfigGeneration: context.initialConfigGeneration,
+          onConfigChanged: context.onConfigChanged,
         })
         if (response.stopReason !== 'end_turn') throw new Error('Review response incomplete: ' + response.stopReason)
         const parsed = parseDelegationReview(response.content.filter(block => block.type === 'text').map(block => block.text).join(''), new Set(allCallIds))

@@ -1379,6 +1379,7 @@ export class ManagerLoop {
   ): Promise<EpisodeResult> {
     // §11 热更语义:整个 episode(含下面的 max_tokens 兜底重试)只在这里解析一次 adapter/
     // model,固定用这份快照——即使两次解析之间 admin config 已经变了,当前 episode 也不换。
+    const initialConfigGeneration = this.deps.runtimeConfigAppliedGeneration?.()
     const adapter = this.deps.adapter()
     const model = this.deps.model()
     const thinking = this.deps.thinking?.()
@@ -1475,12 +1476,20 @@ export class ManagerLoop {
     const tailMessages: EngineMessage[] = injectedTail?.messages ?? baseTailMessages
     const originalsById: ReadonlyMap<string, EngineMessage> = injectedTail?.originals ?? new Map()
 
+    let episodeModel: {
+      readonly adapter: LLMAdapter
+      readonly model: string
+      readonly thinking?: import('../engine/llm-adapter-types.js').LLMThinkingConfig
+      readonly configGeneration?: number
+    } = { adapter, model, thinking, configGeneration: initialConfigGeneration }
     const delegationReview = this.createEpisodeDelegationReview(episodeId)
-    let attempt = await this.runAttempt(episodeId, state, tailMessages, adapter, model, {
-      thinking,
+    let attempt = await this.runAttempt(episodeId, state, tailMessages, episodeModel.adapter, episodeModel.model, {
+      thinking: episodeModel.thinking,
       contextWindowTokens,
       contextEnvelopes: currentInputEnvelopes,
       delegationReview,
+      initialConfigGeneration: episodeModel.configGeneration,
+      onModelSwapped: (next) => { episodeModel = next },
     })
     let totalTurnsUsed = attempt.result.totalTurns
     state = attempt.state
@@ -1516,9 +1525,16 @@ export class ManagerLoop {
         episodeId,
         state,
         [],
-        adapter,
-        model,
-        { thinking, contextWindowTokens, initialMessages: continuationInitial, delegationReview },
+        episodeModel.adapter,
+        episodeModel.model,
+        {
+          thinking: episodeModel.thinking,
+          contextWindowTokens,
+          initialMessages: continuationInitial,
+          delegationReview,
+          initialConfigGeneration: episodeModel.configGeneration,
+          onModelSwapped: (next) => { episodeModel = next },
+        },
       )
       totalTurnsUsed += continuation.result.totalTurns
       if (continuation.result.outcome === 'completed' || continuation.result.outcome === 'max_turns') {
@@ -2392,6 +2408,13 @@ export class ManagerLoop {
       readonly contextWindowTokens?: number
       /** 跨主 attempt 与 post-send continuation 共享的派工复核门。 */
       readonly delegationReview?: DelegationReviewGate
+      readonly initialConfigGeneration?: number
+      readonly onModelSwapped?: (next: {
+        readonly adapter: LLMAdapter
+        readonly model: string
+        readonly thinking?: import('../engine/llm-adapter-types.js').LLMThinkingConfig
+        readonly configGeneration?: number
+      }) => void
     },
   ): Promise<{
     readonly result: EngineResult
@@ -2476,12 +2499,6 @@ export class ManagerLoop {
       // （read_image 之后每次 LLM 调用都会走到，PR #259 review 真实风险修复）。
       this.flushCheckpoint({ ...state, recent: stripToolResultImages(recent) })
     }
-
-    // LLM 重试期间配置热切换的订阅（spec 2026-08-30-llm-retry-config-hotreload）：
-    // 只覆盖本 attempt 的 runEngine 生命周期，结束时确定性退订，不泄漏监听器。
-    const configChanged = new AbortController()
-    const offRuntimeConfigApplied = this.deps.onRuntimeConfigApplied?.(() => configChanged.abort())
-      ?? (() => undefined)
 
     const groupImages = this.deps.promptInputs().isGroup === true
       ? new GroupInboundImageProjection(!this.deps.imagesOnDemand?.() && (this.deps.supportsVision?.() ?? false))
@@ -2690,33 +2707,41 @@ export class ManagerLoop {
         this.deps.onLlmRetry?.(event)
       },
       // LLM 重试期间配置热切换（spec 2026-08-30-llm-retry-config-hotreload）：
-      // onRuntimeConfigApplied 在 agentConfig 原子替换完成后触发 → abort signal →
-      // callNonStreaming 的重试 sleep 提前结束；configGeneration 探针由 engine 记账，
-      // 消费 sleep 窗口之外落地的变更。onConfigChanged 现解析 powerful slot 后下一
-      // 次 attempt 换新 adapter/model。仅覆盖重试阶段，episode 快照语义不变。
-      configChangedSignal: configChanged.signal,
+      // onRuntimeConfigApplied 在 agentConfig 原子替换完成后触发 → 唤醒重试 sleep；
+      // configGeneration + initialConfigGeneration 消费 sleep 窗口之外落地的变更。
+      // onConfigChanged 现解析 powerful slot 后下一次 attempt 换新 adapter/model。
+      subscribeConfigChanged: this.deps.onRuntimeConfigApplied,
       configGeneration: this.deps.runtimeConfigAppliedGeneration,
-      onConfigChanged: async () => ({
-        adapter: inferenceAdapter(this.deps.adapter()),
-        model: this.deps.model(),
-        // thinking 是 per-model 字段，随 model 一并替换；manager 不发 max_tokens。
-        ...(this.deps.thinking ? { thinking: this.deps.thinking() } : {}),
-      }),
+      initialConfigGeneration: overrides?.initialConfigGeneration ?? this.deps.runtimeConfigAppliedGeneration?.(),
+      onConfigChanged: async () => {
+        const nextGeneration = this.deps.runtimeConfigAppliedGeneration?.()
+        const rawAdapter = this.deps.adapter()
+        const nextModel = this.deps.model()
+        const nextThinking = this.deps.thinking?.()
+        overrides?.onModelSwapped?.({
+          adapter: rawAdapter,
+          model: nextModel,
+          ...(this.deps.thinking ? { thinking: nextThinking } : {}),
+          ...(nextGeneration !== undefined ? { configGeneration: nextGeneration } : {}),
+        })
+        return {
+          adapter: inferenceAdapter(rawAdapter),
+          model: nextModel,
+          // thinking 是 per-model 字段，随 model 一并替换；manager 不发 max_tokens。
+          ...(this.deps.thinking ? { thinking: nextThinking } : {}),
+        }
+      },
     }
 
-    try {
-      const result = await runEngine({
-        prompt: '', // 被忽略:initialMessages 非空时 runEngine 不使用 prompt(见 query-loop.ts)
-        adapter: inferenceAdapter(adapter),
-        options,
-        initialMessages,
-      })
-      captureExecuted()
-      return { result, state, executedMessages: [...executedMessages.values()], hasSummaryMarker,
-        admittedContextEnvelopes }
-    } finally {
-      offRuntimeConfigApplied()
-    }
+    const result = await runEngine({
+      prompt: '', // 被忽略:initialMessages 非空时 runEngine 不使用 prompt(见 query-loop.ts)
+      adapter: inferenceAdapter(adapter),
+      options,
+      initialMessages,
+    })
+    captureExecuted()
+    return { result, state, executedMessages: [...executedMessages.values()], hasSummaryMarker,
+      admittedContextEnvelopes }
   }
 
 }

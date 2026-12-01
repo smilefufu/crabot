@@ -336,13 +336,14 @@ export interface RetryOptions {
 export interface InterruptibleSleepOptions {
   readonly abortSignal?: AbortSignal
   readonly configChangedSignal?: AbortSignal
+  readonly subscribeConfigChanged?: (listener: () => void) => () => void
   readonly onConfigChanged?: () => Promise<void>
 }
 
 /**
  * 可被用户取消或配置变更打断的 sleep。
  * - abortSignal 触发 → 抛 AbortError（用户主动取消）。入口已 aborted 同样立即抛。
- * - configChangedSignal 在**本次 sleep 期间**触发 → 调用 onConfigChanged 并正常
+ * - subscribeConfigChanged / configChangedSignal 在**本次 sleep 期间**触发 → 调用 onConfigChanged 并正常
  *   resolve，让外层继续下一次 attempt。
  *
  * 注意：configChangedSignal 是一次性 AbortSignal（AbortController 不可 reset），因此
@@ -351,12 +352,16 @@ export interface InterruptibleSleepOptions {
  * withStreamConsumptionRetry），否则一次变更后本次 run 内所有后续退避都会被永久归零。
  */
 export async function interruptibleSleep(ms: number, options: InterruptibleSleepOptions = {}): Promise<void> {
-  const { abortSignal, configChangedSignal, onConfigChanged } = options
+  const { abortSignal, configChangedSignal, subscribeConfigChanged, onConfigChanged } = options
   if (abortSignal?.aborted) {
     throw new DOMException('Aborted', 'AbortError')
   }
   return new Promise<void>((resolve, reject) => {
+    let settled = false
+    let unsubscribeConfigChanged: (() => void) | undefined
     const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
       cleanup()
       resolve()
     }, ms)
@@ -364,12 +369,18 @@ export async function interruptibleSleep(ms: number, options: InterruptibleSleep
       clearTimeout(timer)
       abortSignal?.removeEventListener('abort', onAbort)
       configChangedSignal?.removeEventListener('abort', onConfigChangedAbort)
+      unsubscribeConfigChanged?.()
+      unsubscribeConfigChanged = undefined
     }
     const onAbort = (): void => {
+      if (settled) return
+      settled = true
       cleanup()
       reject(new DOMException('Aborted', 'AbortError'))
     }
     const onConfigChangedAbort = async (): Promise<void> => {
+      if (settled) return
+      settled = true
       cleanup()
       try {
         await onConfigChanged?.()
@@ -381,6 +392,21 @@ export async function interruptibleSleep(ms: number, options: InterruptibleSleep
     }
     abortSignal?.addEventListener('abort', onAbort, { once: true })
     configChangedSignal?.addEventListener('abort', onConfigChangedAbort, { once: true })
+    if (subscribeConfigChanged) {
+      try {
+        const unsubscribe = subscribeConfigChanged(() => {
+          void onConfigChangedAbort()
+        })
+        if (settled) unsubscribe()
+        else unsubscribeConfigChanged = unsubscribe
+      } catch (err) {
+        if (!settled) {
+          settled = true
+          cleanup()
+          reject(err)
+        }
+      }
+    }
   })
 }
 

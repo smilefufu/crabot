@@ -432,7 +432,9 @@ export interface ToolBatchContext {
   readonly thinking?: import('./llm-adapter-types.js').LLMThinkingConfig
   readonly signal?: AbortSignal
   readonly configChangedSignal?: AbortSignal
+  readonly subscribeConfigChanged?: (listener: () => void) => () => void
   readonly configGeneration?: () => number
+  readonly initialConfigGeneration?: number
   readonly onConfigChanged?: () => Promise<import('./llm-adapter-types.js').LLMConfigSwap | void>
 }
 
@@ -522,7 +524,9 @@ export interface EngineOptions {
    * 交付 chunk 的调用不中断。不传时行为与现状一致（重试始终用调用时的 adapter）。
    */
   readonly configChangedSignal?: AbortSignal
+  readonly subscribeConfigChanged?: (listener: () => void) => () => void
   readonly configGeneration?: () => number
+  readonly initialConfigGeneration?: number
   readonly onConfigChanged?: () => Promise<LLMConfigSwap | void>
   /** Refresh host authorization before resolving this turn’s tool candidates. */
   readonly prepareTools?: () => void | Promise<void>
