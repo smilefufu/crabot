@@ -1,5 +1,15 @@
 # Crabot 项目进度
 
+### 每日反思有界确定性取证与周期切片封顶（2026-12-01，分支 fix/daily-reflection-bounded，待 PR 评审，未部署）
+
+- 现象与根因：`192.168.28.250` 实例长期积压形成 `11/02–11/29` 共 27 天、11,083 条记录的超大冻结反思目录；`list_reflection_records` 受 100 条 / 80 KiB 单页上限限制需 110+ 轮翻完，叠加 `validateFinish`「目录未翻完即拒绝 `completed`/`partial` 退出」守卫与 200 turns 上限导致反复 `completion_not_submitted`、水位无法推进；单条详情同样缺少 128 KiB 封顶保护。
+- 改动：
+  - 目录源头过滤与 300 条分桶封顶（`episode-projection.ts`、`daily-reflection-types.ts`、`daily-reflection-evidence.ts`）：`manager_episode` 仅保留报错/缺口/running/failed、含直接人类输入（含 `requires_reply` 与群 `@`/引用回退识别）、或有对外回复/Worker 操作工具调用者，其余纯静默正常后台唤醒在 `readSource()` 前即过滤并计入 `filtered_record_count`；活跃 `worker` 与未关联 `human_input` 全部保留；目录上限 **300 条**，超限按 `error(100) / human(100) / other(100)` 桶保底、桶内最新优先及 `error → human → other` 顺延回填，裁掉数记入 `truncated_record_count`。
+  - 单条 128 KiB 头尾截断与存量超大目录瘦身（`daily-reflection.ts`）：`read()` 先对原文校验冻结 `digest`（不削弱 `frozen_evidence_changed` 与 `cleanupConfirmed()`），再通过 `boundReflectionDetailContent` 沿 UTF-8 字符边界截取头尾 + 省略提示封顶 128 KiB 并附 `truncated: true`；加载 `records.length > 300` 的未完成旧 manifest 时执行 `compactOversizedManifest` 保留已读/在读 `read_records` 后按同规则裁剪至 `<= 300` 条并从头重置目录游标。
+  - Admin 周期切片与 `expected_watermark` CAS（`crabot-admin/src/index.ts`、`crabot-admin/src/types.ts`、`unified-agent.ts`）：`buildDailyReflectionWindow` 封顶单次跨度 72h、最大回溯 7d，超长积压截断时附 `expected_watermark`；`handleCompleteDailyReflection` 与 Agent `admit()`/`trigger_schedule` 校验 `expected_watermark < window_start` 并按 `expected_watermark ?? window_start` 执行 CAS 推进与幂等/冲突拒绝。
+- 协议与文档：`protocol-agent-v3.md` v3.23.4、`protocol-admin.md` v0.5.12、spec `2026-12-01-daily-reflection-bounded-deterministic-design.md`（`crabot-docs` `d4a8924`）。
+- 验证：`crabot-agent` `tsc --noEmit` 0 错，`daily-reflection.test.ts` 75/75、`daily-reflection-evidence.test.ts` 39/39、`daily-reflection-pagination.test.ts` 15/15 全通过；`crabot-admin` `tsc --noEmit` 0 错，`daily-reflection-completion.test.ts` 11/11、`task-schedule.test.ts` 45/45 全通过。未部署。
+
 ### 桌面包 desktop.39-local 构建并部署本机（2026-12-01，main `02aa87e8`，已安装）
 
 - 内容：包含 #271（Manager 连续时间流、未回复标记、静默唤醒折叠）、#270（派工复核范围澄清与分层熔断）及 2026-11-30「待回复义务补齐群聊直接交互与 silent end_turn」修复。

@@ -3834,7 +3834,11 @@ export class UnifiedAgent extends ModuleBase {
     if (daily && (!params.reflection_window
       || !Number.isFinite(Date.parse(params.reflection_window.window_start))
       || !Number.isFinite(Date.parse(params.reflection_window.window_end))
-      || Date.parse(params.reflection_window.window_end) <= Date.parse(params.reflection_window.window_start))) {
+      || Date.parse(params.reflection_window.window_end) <= Date.parse(params.reflection_window.window_start)
+      || (params.reflection_window.expected_watermark !== undefined && (
+        !Number.isFinite(Date.parse(params.reflection_window.expected_watermark))
+        || Date.parse(params.reflection_window.expected_watermark) >= Date.parse(params.reflection_window.window_start)
+      )))) {
       throw new RpcError('INVALID_PARAMS', 'Builtin daily reflection requires a trusted window')
     }
     if (!daily && (params.reflection_window || params.reflection_proof)) throw new RpcError('INVALID_PARAMS', 'Reflection window requires builtin daily identity')

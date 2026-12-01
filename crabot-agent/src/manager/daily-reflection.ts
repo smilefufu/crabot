@@ -12,6 +12,52 @@ import type {
   ReflectionRecordSummary,
   ReadReflectionRecordOutput, ReflectionReadPosition,
 } from './daily-reflection-types.js'
+import { MAX_REFLECTION_MANIFEST_RECORDS, selectBoundedReflectionRecords } from './daily-reflection-evidence.js'
+
+export const MAX_REFLECTION_DETAIL_BYTES = 128 * 1024
+
+export function boundReflectionDetailContent(
+  raw: string,
+  maxBytes = MAX_REFLECTION_DETAIL_BYTES,
+): { content: string; truncated: boolean } {
+  const totalBytes = Buffer.byteLength(raw, 'utf8')
+  if (totalBytes <= maxBytes) return { content: raw, truncated: false }
+  const chars = Array.from(raw)
+  const payloadBudget = Math.max(0, maxBytes - 256)
+  const headBudget = Math.floor(payloadBudget / 2)
+  const tailBudget = payloadBudget - headBudget
+
+  let headBytes = 0
+  let headEnd = 0
+  while (headEnd < chars.length) {
+    const size = Buffer.byteLength(chars[headEnd], 'utf8')
+    if (headBytes + size > headBudget) break
+    headBytes += size
+    headEnd += 1
+  }
+
+  let tailBytes = 0
+  let tailStart = chars.length
+  while (tailStart > headEnd) {
+    const size = Buffer.byteLength(chars[tailStart - 1], 'utf8')
+    if (tailBytes + size > tailBudget) break
+    tailBytes += size
+    tailStart -= 1
+  }
+
+  const omittedBytes = Math.max(0, totalBytes - headBytes - tailBytes)
+  const marker = `\n...[已按单条详情 ${Math.floor(maxBytes / 1024)} KiB 上限截断，中间省略 ${omittedBytes} 字节]...\n`
+  let combined = `${chars.slice(0, headEnd).join('')}${marker}${chars.slice(tailStart).join('')}`
+  while (Buffer.byteLength(combined, 'utf8') > maxBytes && tailStart < chars.length) {
+    tailStart += 1
+    combined = `${chars.slice(0, headEnd).join('')}${marker}${chars.slice(tailStart).join('')}`
+  }
+  while (Buffer.byteLength(combined, 'utf8') > maxBytes && headEnd > 0) {
+    headEnd -= 1
+    combined = `${chars.slice(0, headEnd).join('')}${marker}${chars.slice(tailStart).join('')}`
+  }
+  return { content: combined, truncated: true }
+}
 
 interface ReflectionPage<T> { output: T; traceMetadata?: ToolTraceMetadata }
 
@@ -98,11 +144,19 @@ export class DailyReflection {
   async admit(admission: DailyReflectionAdmission | undefined, episodeId: string): Promise<boolean> {
     return this.mutex.run(async () => {
       this.pagePersistenceError = undefined
+      if (admission?.expected_watermark !== undefined && (
+        !Number.isFinite(Date.parse(admission.expected_watermark))
+        || Date.parse(admission.expected_watermark) >= Date.parse(admission.window_start)
+      )) {
+        throw new Error('DAILY_REFLECTION_INVALID_WINDOW')
+      }
       let state = (await this.deps.store.load(this.deps.key)).dailyReflection
       if (state?.confirmation_pending) { await this.confirm(state); return false }
       if (state?.result?.outcome === 'completed') {
         if (!admission || admission.window_start === state.window_start) return false
-        if (admission.window_start !== state.window_end) throw new Error('DAILY_REFLECTION_WINDOW_CONFLICT')
+        if ((admission.expected_watermark ?? admission.window_start) !== state.window_end) {
+          throw new Error('DAILY_REFLECTION_WINDOW_CONFLICT')
+        }
         await this.deps.store.updateDailyReflection(this.deps.key, () => undefined)
         state = undefined
       }
@@ -142,8 +196,13 @@ export class DailyReflection {
 
   private async confirm(state: DailyReflectionState): Promise<void> {
     try {
-      const result = await this.deps.confirm({ schedule_id: state.schedule_id, trigger_id: state.trigger_id,
-        window_start: state.window_start, window_end: state.window_end })
+      const result = await this.deps.confirm({
+        schedule_id: state.schedule_id,
+        trigger_id: state.trigger_id,
+        window_start: state.window_start,
+        window_end: state.window_end,
+        ...(state.expected_watermark ? { expected_watermark: state.expected_watermark } : {}),
+      })
       if (result.watermark !== state.window_end || !['applied', 'already_applied'].includes(result.status)) {
         throw new Error('Invalid daily reflection confirmation')
       }
@@ -226,8 +285,55 @@ export class DailyReflection {
     }
   }
 
+  private compactOversizedManifest(state: DailyReflectionState): void {
+    const manifest = state.manifest
+    if (!manifest || manifest.records.length <= MAX_REFLECTION_MANIFEST_RECORDS || state.result?.outcome === 'completed') {
+      return
+    }
+    const originalCount = manifest.records.length
+    const reading = this.reading(state)
+    const tracked: ReflectionRecord[] = []
+    const untracked: ReflectionRecord[] = []
+    for (const record of manifest.records) {
+      if (Object.prototype.hasOwnProperty.call(state.read_records, record.record_ref)) {
+        tracked.push(record)
+      } else {
+        untracked.push(record)
+      }
+    }
+    const keptTracked = tracked.length > MAX_REFLECTION_MANIFEST_RECORDS
+      ? selectBoundedReflectionRecords(tracked, {
+          maxRecords: MAX_REFLECTION_MANIFEST_RECORDS,
+          bucketGuarantee: Math.floor(MAX_REFLECTION_MANIFEST_RECORDS / 3),
+          preferWorkersInOther: true,
+        }).records
+      : tracked
+    const remainingBudget = MAX_REFLECTION_MANIFEST_RECORDS - keptTracked.length
+    const keptUntracked = remainingBudget > 0
+      ? selectBoundedReflectionRecords(untracked, {
+          maxRecords: remainingBudget,
+          bucketGuarantee: Math.floor(remainingBudget / 3),
+          preferWorkersInOther: true,
+        }).records
+      : []
+    const nextRecords = [...keptTracked, ...keptUntracked]
+      .sort((left, right) => left.activity_at.localeCompare(right.activity_at) || left.source_id.localeCompare(right.source_id))
+    const keptRefs = new Set(nextRecords.map((record) => record.record_ref))
+    for (const ref of Object.keys(state.read_records)) {
+      if (!keptRefs.has(ref)) delete state.read_records[ref]
+    }
+    for (const ref of Object.keys(reading.records)) {
+      if (!keptRefs.has(ref)) delete reading.records[ref]
+    }
+    manifest.records = nextRecords
+    manifest.truncated_count = (manifest.truncated_count ?? 0) + (originalCount - nextRecords.length)
+    reading.directory = { offset: 0, complete: false }
+    state.directory_complete = false
+  }
+
   private progress(state: DailyReflectionState): ReflectionProgress {
-    const records = state.manifest!.records
+    const manifest = state.manifest!
+    const records = manifest.records
     const directory = this.reading(state).directory
     const skipped = new Set(records.filter(record => record.skipped).map(record => record.record_ref))
     const pending = Object.entries(state.read_records).filter(([ref, complete]) => !complete && !skipped.has(ref))
@@ -239,7 +345,9 @@ export class DailyReflection {
       pending_records: pending.slice(0, 20).map(([record_ref]) => ({ record_ref })),
       evidence_gap_count: gaps.length,
       evidence_gap_records: gaps.slice(0, 20).map(({ record_ref }) => ({ record_ref })),
-      skipped_record_count: skipped.size }
+      skipped_record_count: skipped.size,
+      ...(manifest.filtered_count ? { filtered_record_count: manifest.filtered_count } : {}),
+      ...(manifest.truncated_count ? { truncated_record_count: manifest.truncated_count } : {}) }
   }
 
   async list(restart = false): Promise<ReflectionPage<ListReflectionRecordsOutput>> {
@@ -264,6 +372,7 @@ export class DailyReflection {
       if (manifest.gaps.length) throw new Error(`REFLECTION_INVENTORY_UNAVAILABLE: ${manifest.gaps.join(', ')}`)
       state.manifest = manifest
     }
+    this.compactOversizedManifest(state)
     for (const record of state.manifest.records) skipUnavailableDetail(record)
     const position = this.reading(state).directory
     if (restart && !position.pending) {
@@ -276,6 +385,7 @@ export class DailyReflection {
     const outputFor = (records: ReflectionRecordSummary[]): ListReflectionRecordsOutput => {
       const end = offset + records.length
       return { run_id: state.run_id, window_start: state.window_start, window_end: state.window_end,
+        ...(state.expected_watermark ? { expected_watermark: state.expected_watermark } : {}),
         records, has_more: !position.complete && end < state.manifest!.records.length,
         gaps: state.manifest!.gaps, coverage: 'available_persisted_evidence',
         progress,
@@ -299,7 +409,7 @@ export class DailyReflection {
   }
 
   private async recordSummary(record: ReflectionRecord, state: DailyReflectionState): Promise<ReflectionRecordSummary> {
-    const { source, digest, ...summary } = record
+    const { source, digest, signal_bucket: _signalBucket, ...summary } = record
     if (record.skipped) return summary
     if (source.kind !== 'worker' || source.traces.length || source.turn_ids.length || !source.event_count || !digest) return summary
     try {
@@ -343,23 +453,26 @@ export class DailyReflection {
       record.gaps = [...new Set(evidence.gaps)]
       delete record.skipped
       skipUnavailableDetail(record)
+      const bounded = boundReflectionDetailContent(evidence.content)
+      const safeOffset = Math.min(offset, bounded.content.length)
       // Slice at Unicode character boundaries; no replacement characters across pages.
       let bytes = 0
       let content = ''
-      for (const character of evidence.content.slice(offset)) {
+      for (const character of bounded.content.slice(safeOffset)) {
         const size = Buffer.byteLength(character)
         if (bytes + size > 16 * 1024) break
         content += character
         bytes += size
       }
-      const next = offset + content.length
-      const hasMore = next < evidence.content.length
+      const next = safeOffset + content.length
+      const hasMore = next < bounded.content.length
       // Changed evidence must not acknowledge an older page range using the same receipt.
       if (position.pending && (position.pending.end !== next || position.pending.has_more !== hasMore)) delete position.pending
-      position.pending ??= { receipt: randomUUID(), start: offset, end: next, has_more: hasMore }
+      position.pending ??= { receipt: randomUUID(), start: safeOffset, end: next, has_more: hasMore }
       await this.savePage(state)
       return this.page(state, position, { record_ref: recordRef, content, has_more: hasMore, gaps: record.gaps,
-        ...(record.skipped ? { skipped: record.skipped } : {}) })
+        ...(record.skipped ? { skipped: record.skipped } : {}),
+        ...(bounded.truncated ? { truncated: true } : {}) })
     })
   }
 
@@ -405,6 +518,7 @@ export class DailyReflection {
           outcome: 'partial', summary: workers.some(worker => worker.pending) ? '等待已登记的分析 Worker' : '本轮未提交显式反思结果',
           pending_items: workers.filter(worker => worker.pending).map(worker => worker.worker_id), evidence_refs: [],
           run_id: state.run_id, window_start: state.window_start, window_end: state.window_end,
+          ...(state.expected_watermark ? { expected_watermark: state.expected_watermark } : {}),
           completed_at: this.deps.now(), validation_errors: ['completion_not_submitted', ...(params.outcome !== 'completed' ? [params.outcome] : [])],
         }
         await this.save(state)
@@ -428,6 +542,7 @@ export class DailyReflection {
       const result: DailyReflectionResult = { ...input,
         outcome: input.outcome === 'completed' && errors.length === 0 ? 'completed' : 'partial',
         run_id: state.run_id, window_start: state.window_start, window_end: state.window_end,
+        ...(state.expected_watermark ? { expected_watermark: state.expected_watermark } : {}),
         completed_at: this.deps.now(), validation_errors: errors }
       state.result = result
       state.confirmation_pending = result.outcome === 'completed'
@@ -447,9 +562,9 @@ export function buildDailyReflectionTools(host?: Pick<DailyReflection, 'list' | 
       return { output: JSON.stringify(result.output), isError: false, traceMetadata: result.traceMetadata }
     } })
   return [
-    tool('list_reflection_records', '读取宿主固定反思周期的下一页目录，每页最多 100 条，完整回包受字节预算限制。默认从宿主保存的位置继续，has_more=true 时再次调用；读完后默认返回空目录及最新进度，不从头重开。只有确需从头重读目录时传 restart=true。progress 是已确认进度，可能尚未计入本页；pending_records 是待继续的详情，直接用其中的 record_ref 读取；evidence_gap_records 是未跳过的缺口记录，需要复核时对该详情传 restart=true。中断恢复可能重发尚未确认保存的一页。读取或回包已保存不证明完成语义复盘。gaps 保留已知缺口；skipped 项已按来源缺失处置，不阻止完成且不能作为 evidence_refs。',
+    tool('list_reflection_records', '读取宿主固定反思周期的下一页目录，目录在源头已过滤纯静默正常后台唤醒且按信号优先级封顶 300 条，每页最多 100 条，完整回包受字节预算限制。默认从宿主保存的位置继续，has_more=true 时再次调用；读完后默认返回空目录及最新进度，不从头重开。只有确需从头重读目录时传 restart=true。progress 是已确认进度，可能尚未计入本页，filtered_record_count/truncated_record_count 分别显示已过滤与截断数量；pending_records 是待继续的详情，直接用其中的 record_ref 读取；evidence_gap_records 是未跳过的缺口记录，需要复核时对该详情传 restart=true。中断恢复可能重发尚未确认保存的一页。读取或回包已保存不证明完成语义复盘。gaps 保留已知缺口；skipped 项已按来源缺失处置，不阻止完成且不能作为 evidence_refs。',
       z.object({ restart: z.boolean().optional() }).strict(), input => host ? host.list(input.restart as boolean | undefined) : Promise.reject(new Error('DAILY_REFLECTION_UNAVAILABLE'))),
-    tool('read_reflection_record', '读取本周期 record_ref 的下一段详情，位置由宿主按记录分别保存。has_more=true 时用相同 record_ref 再次调用；读完后默认返回空正文和 has_more=false，不重新打开。只有确需从头复核该详情时传 restart=true，重读后须再次读完；尚未确认保存的回包会先重发。不能使用其他会话 ID 或路径。',
+    tool('read_reflection_record', '读取本周期 record_ref 的下一段详情（单条上限 128 KiB 头尾摘要正文，每页最多 16 KiB），位置由宿主按记录分别保存。has_more=true 时用相同 record_ref 再次调用；读完后默认返回空正文和 has_more=false，不重新打开；truncated=true 表示原始详情超限已省略中间内容。只有确需从头复核该详情时传 restart=true，重读后须再次读完；尚未确认保存的回包会先重发。不能使用其他会话 ID 或路径。',
       z.object({ record_ref: z.string(), restart: z.boolean().optional() }).strict(), input => host ? host.read(input.record_ref as string, input.restart as boolean | undefined) : Promise.reject(new Error('DAILY_REFLECTION_UNAVAILABLE'))),
     { ...tool('finish_daily_reflection', '当前可推进事项处理完后提交本周期结果并结束本轮，必须单独调用。满足全部完成条件才用 completed；仍有真实阻塞或取证缺口时用 partial，列明未完成事项及不能继续的依据。没有其他可推进事项、只缺分析 Worker 结果时直接结束本轮，不再调用工具；系统在结果到达后自动恢复执行。completed 还需宿主验证与 Admin 确认。',
       finishSchema, async () => { throw new Error('Host-only exit tool') }), isReadOnly: false, exitsLoop: true,
