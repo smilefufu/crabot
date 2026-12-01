@@ -1,5 +1,14 @@
 # Crabot 项目进度
 
+### Manager 对话与操作连续时间流、精确未回复标记与静默唤醒折叠（2026-12-01，分支 feat/manager-continuous-timeline，待 PR 评审，未部署）
+
+- 现象与目标：原「对话与操作」页面把技术分段的 `episode` 当主视觉容器并以 `groupEpisodes`/`WorkerProgress` 按 `spawn` 因果树多层折叠，长任务跨多个 `episode` 时割裂难读，无法区分需回复消息是否已确认送达回复，且大量静默后台巡检挤占首屏。
+- 改动：
+  - 服务端投影与追踪：`trace-types.ts`、`trace-store.ts`、`loop.ts` 为 `ManagerEpisodeHumanInput` 新增可选 `requires_reply`（复用 `isDirectHumanMessage` 对私聊和群 `@`/引用置 `true`，旁观群消息置 `false`）；`episode-projection.ts` 新增按 `sent_at` 升序收集已核实回复的 `replies[]`（兼容保留 `reply_excerpt`/`latest_reply_excerpt`/`latest_reply_at` 并在 `withCausalParent` 同步透传）。
+  - 前端连续时间流：`agent-observability.ts`、`ManagerDetail.tsx`、`ManagerDetail.css` 移除 `groupEpisodes`/`WorkerProgress`/`EpisodeActivity` 因果套娃，用 `buildContinuousTimeline` 将人类消息、在途排队/处理中消息、已确认/历史回复、主控操作、运行中进度和失败展开为最新在上的连续事件流（`episode` 降级为 `ep · <shortId>` + 「查看技术详情」）；新增 `computeUnrepliedHumanIds` 在 `requires_reply` 已结束且本回合及下条需回复消息前无已核实回复时标出「未回复」（运行中、旁观、旧 `attention_flush` 及第 2 页顶部无更晚同页边界时保守不标）；连续静默 `completed` 后台唤醒（`schedule`/`system`/`worker_event` 且无人类输入/回复/操作）默认合并为可局部展开的摘要行，流标题栏提供「显示静默后台唤醒（N）」开关，非静默 `worker_event` 绝不折叠。
+- 协议与文档：`protocol-agent-v3.md` v3.23.3、`protocol-admin.md` v0.5.11、spec `2026-12-01-manager-continuous-timeline-ui-design.md`（`crabot-docs` `9e38cfb`）。
+- 验证：Agent `tsc --noEmit` 0 错，`episode-projection.test.ts` 15/15、`manager-trace.test.ts` 14/14、`loop.test.ts` 160/160、`manager-integration.test.ts` 7/7 全部通过，`loop-trace.test.ts` 22/24 通过（含新增 `requires_reply` 持久化回归，其余 2 项为 `origin/main` 既有 `first.next_cursor` 旧失败）；Admin Web `ManagerActivity.test.tsx` 4/4、`ManagersView.test.tsx` 27/27 全通过，Web `pnpm build` 通过。未部署。
+
 ### 派工语义复核范围澄清与分层熔断门（2026-12-01，分支 feat/delegation-review-scope-and-gate，待 PR 评审，未部署）
 
 - 现象与根因：192.168.28.250 3 天生产数据（338 episodes / 644 次复核）中 11/17 次 `gate_closed:budget` 属无辜连坐（其中 4 次 5/5 全 `allow`）；94.4% 派工为纯串行单调用，`2026-11-10` 复核提示词易把“未同批列出其它独立任务”误判为遗漏并触发乒乓拒绝，300K 上下文下 `originalSource` 前置还导致前缀缓存击穿与高延迟。

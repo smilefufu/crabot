@@ -221,19 +221,17 @@ describe('ManagerDetail', () => {
       <Route path="/traces/managers/:managerKey" element={<ManagerDetail />} />
     </Routes></MemoryRouter>)
 
-    await waitFor(() => expect(screen.getByText('任务板空闲自省')).toBeInTheDocument())
-    expect(document.querySelector('.manager-detail__event-labels')).toHaveTextContent('管理回合')
-    expect(document.querySelector('.manager-detail__event-labels')).not.toHaveTextContent('系统提示')
-    expect(document.querySelector('.manager-detail__event-title')).toHaveTextContent('本轮起因：任务板空闲自省')
-    expect(document.querySelector('.manager-detail__reply')).toHaveTextContent('历史首条回复摘要（投递状态未核实）：收到。现在直接以 Q1 启动为唯一目标。')
-    expect(screen.getByText('所属回合的操作')).toBeInTheDocument()
+    await waitFor(() => expect(document.querySelector('.manager-detail__reply')).toHaveTextContent('历史首条回复摘要（投递状态未核实）：收到。现在直接以 Q1 启动为唯一目标。'))
+    const headerLabels = Array.from(document.querySelectorAll('.manager-detail__event-labels')).map((el) => el.textContent)
+    expect(headerLabels).not.toContain('系统提示')
     expect(screen.getAllByText('启动 Q1')).toHaveLength(1)
-    fireEvent.click(screen.getByText('查看技术详情'))
+    fireEvent.click(screen.getAllByText('查看技术详情')[0])
     expect(screen.getByText(/运行标识：ep-idle-review/)).toBeInTheDocument()
+    expect(screen.getByText(/最初触发：任务板空闲自省/)).toBeInTheDocument()
     expect(episode.trigger).toEqual({ type: 'system', summary: '任务板空闲自省' })
   })
 
-  it('排队、正在处理和已处理活动合并为一个最新在上的时间流，running episode 不重复', async () => {
+  it('排队、正在处理和已处理活动合并为一个最新在上的连续时间流，running episode 不重复', async () => {
     mocked.getManagerInboundStatus = vi.fn().mockResolvedValue({
       manager_key: 'wechat::sess-1',
       snapshot_at: '2026-09-05T06:28:21.000Z',
@@ -275,22 +273,24 @@ describe('ManagerDetail', () => {
 
     await waitFor(() => expect(screen.getByText('把排队时长也显示出来')).toBeInTheDocument())
     const rows = Array.from(document.querySelectorAll('article.manager-detail__event'))
-    expect(rows).toHaveLength(4)
+    expect(rows).toHaveLength(6)
     expect(rows.map((row) => row.textContent)).toEqual([
       expect.stringContaining('把排队时长也显示出来'),
       expect.stringContaining('补充看 Manager 上下文'),
+      expect.stringContaining('回合未结束'),
       expect.stringContaining('帮我排查消息链路'),
+      expect.stringContaining('我正在核对消息处理链路。'),
       expect.stringContaining('目前只能看到处理完的消息'),
     ])
     expect(screen.getAllByText('帮我排查消息链路')).toHaveLength(1)
     expect(screen.queryByText('你：「帮我排查消息链路」')).toBeNull()
     expect(Array.from(document.querySelectorAll('.manager-detail__event-status')).map((node) => node.textContent))
-      .toEqual(['排队中', '排队中', '回合未结束'])
+      .toEqual(['排队中', '排队中', '回合未结束', '处理中'])
     expect(screen.getByText('已处理')).toBeInTheDocument()
     expect(screen.getByText('会话动态')).toBeInTheDocument()
   })
 
-  it('运行中的消息保留本轮已发送的回复和动作，多条插话不重复展示活动', async () => {
+  it('运行中的消息按真实时间拆分为独立流项，多条插话不重复展示活动', async () => {
     mocked.getManagerInboundStatus = vi.fn().mockResolvedValue({
       manager_key: 'wechat::sess-1',
       snapshot_at: '2026-09-05T06:28:21.000Z',
@@ -317,7 +317,16 @@ describe('ManagerDetail', () => {
     await waitFor(() => expect(screen.getByText('本轮已回复，回合未结束')).toBeInTheDocument())
     expect(screen.getAllByText('已经回复，接着交接测试工作。', { exact: false })).toHaveLength(1)
     expect(screen.getAllByText('接手测试')).toHaveLength(1)
-    expect(document.querySelectorAll('article.manager-detail__event')).toHaveLength(2)
+    expect(screen.getAllByText('本轮已回复，回合未结束')).toHaveLength(1)
+    const rows = Array.from(document.querySelectorAll('article.manager-detail__event'))
+    expect(rows).toHaveLength(5)
+    expect(rows.map((row) => row.textContent)).toEqual([
+      expect.stringContaining('保留测试结果'),
+      expect.stringContaining('本轮已回复，回合未结束'),
+      expect.stringContaining('已经回复，接着交接测试工作。'),
+      expect.stringContaining('接手测试'),
+      expect.stringContaining('换个执行器继续'),
+    ])
     expect(screen.queryByText('已处理')).toBeNull()
   })
 
@@ -578,55 +587,40 @@ describe('ManagerDetail', () => {
     // completed/trace id 默认隐藏，技术详情展开后才出现。
     expect(screen.queryByText('completed')).toBeNull()
     expect(screen.queryByText(/ep-12345678-abcd/)).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: '查看技术详情' }))
+    fireEvent.click(screen.getAllByRole('button', { name: '查看技术详情' })[0])
     expect(screen.getByText(/ep-12345678-abcd/)).toBeInTheDocument()
   })
 
-  it('worker 进展按 spawn worker_id 收进人类消息的因果链', async () => {
+  it('扁平连续时间流：多条已确认 replies[] 与操作按各自时间独立展开，不按 causal_parent 套娃', async () => {
     mocked.listManagerEpisodes = vi.fn().mockResolvedValue({
       items: [
         {
-          trace_id: 'ep-progress', manager_key: 'wechat::sess-1', started_at: '2026-08-01T10:01:00.000Z', status: 'completed',
+          trace_id: 'ep-worker-follow', manager_key: 'wechat::sess-1', started_at: '2026-08-01T10:05:00.000Z', status: 'completed',
           trigger: { type: 'worker_event', summary: 'worker event', source: 'worker:w-1' }, spans: [], spawned_worker_ids: [],
-          worker_ref: { worker_id: 'w-1', title: '部署 V6', state_to: 'halted' },
-        },
-        {
-          trace_id: 'ep-parent', manager_key: 'wechat::sess-1', started_at: '2026-08-01T10:00:00.000Z', status: 'completed',
-          trigger: { type: 'human_message', summary: '人类消息 x1：开始部署' }, spans: [], spawned_worker_ids: ['w-1'],
-          actions: [{ kind: 'spawn_worker', label: '派活：部署 V6', worker_id: 'w-1' }],
-        },
-      ],
-      pagination: { page: 1, page_size: 20, total_items: 2, total_pages: 1 },
-    })
-    render(
-      <MemoryRouter initialEntries={[`/traces/managers/${encodeURIComponent('wechat::sess-1')}`]}>
-        <Routes><Route path="/traces/managers/:managerKey" element={<ManagerDetail />} /></Routes>
-      </MemoryRouter>,
-    )
-    await waitFor(() => expect(screen.getByText('你：「开始部署」')).toBeInTheDocument())
-    expect(screen.getAllByText('部署 V6').length).toBeGreaterThan(0)
-    expect(screen.getByText('已停止待处置')).toBeInTheDocument()
-  })
-
-  it('带回复或操作的 worker_event 保持自己的时间线位置', async () => {
-    mocked.listManagerEpisodes = vi.fn().mockResolvedValue({
-      items: [
-        {
-          trace_id: 'ep-late-reply', manager_key: 'wechat::sess-1', started_at: '2026-08-01T10:10:00.000Z', status: 'completed',
-          trigger: { type: 'worker_event', summary: 'worker event', source: 'worker:w-1' }, spans: [], spawned_worker_ids: [],
-          worker_ref: { worker_id: 'w-1', title: '部署 V6', state_to: 'halted' },
-          reply_excerpt: '该执行器当前无法投递，已请求中断。',
-          actions: [{ kind: 'other', label: '请求中断：部署 V6', worker_id: 'w-1' }],
+          worker_ref: { worker_id: 'w-1', title: '部署 V6', state_to: 'completed' },
+          replies: [
+            { excerpt: '收到执行器结果，正在复核。', sent_at: '2026-08-01T10:05:30.000Z', tool_name: 'send_message' },
+            { excerpt: '已全部发布完成。', sent_at: '2026-08-01T10:06:00.000Z', tool_name: 'send_message' },
+          ],
+          latest_reply_excerpt: '已全部发布完成。',
+          latest_reply_at: '2026-08-01T10:06:00.000Z',
+          actions: [{ occurred_at: '2026-08-01T10:05:15.000Z', kind: 'send_to_worker', label: '跟进：部署 V6', worker_id: 'w-1' }],
           causal_parent: {
-            trace_id: 'ep-old-parent', started_at: '2026-08-01T10:00:00.000Z', status: 'completed',
-            trigger: { type: 'human_message', summary: '人类消息 x1：开始部署' },
-            actions: [{ kind: 'spawn_worker', label: '派活：部署 V6', worker_id: 'w-1' }],
+            trace_id: 'ep-only-in-causal', started_at: '2026-07-01T09:00:00.000Z', status: 'completed',
+            trigger: { type: 'human_message', summary: '人类消息 x1：不在当前页的旧父回合' },
           },
         },
         {
-          trace_id: 'ep-old-parent', manager_key: 'wechat::sess-1', started_at: '2026-08-01T10:00:00.000Z', status: 'completed',
-          trigger: { type: 'human_message', summary: '人类消息 x1：开始部署' }, spans: [], spawned_worker_ids: ['w-1'],
-          actions: [{ kind: 'spawn_worker', label: '派活：部署 V6', worker_id: 'w-1' }],
+          trace_id: 'ep-human', manager_key: 'wechat::sess-1', started_at: '2026-08-01T10:00:05.000Z', status: 'completed',
+          trigger: { type: 'human_message', summary: '人类消息 x1：开始部署 V6' }, spans: [], spawned_worker_ids: ['w-1'],
+          human_inputs: {
+            coverage: 'complete',
+            items: [{ platform_message_id: 'pm-1', platform_timestamp: '2026-08-01T10:00:00.000Z', preview: '开始部署 V6', sender_display_name: '你', requires_reply: true }],
+          },
+          replies: [{ excerpt: '已收到，开始安排。', sent_at: '2026-08-01T10:00:20.000Z', tool_name: 'send_message' }],
+          latest_reply_excerpt: '已收到，开始安排。',
+          latest_reply_at: '2026-08-01T10:00:20.000Z',
+          actions: [{ occurred_at: '2026-08-01T10:00:10.000Z', kind: 'spawn_worker', label: '派活：部署 V6', worker_id: 'w-1' }],
         },
       ],
       pagination: { page: 1, page_size: 20, total_items: 2, total_pages: 1 },
@@ -636,36 +630,172 @@ describe('ManagerDetail', () => {
         <Routes><Route path="/traces/managers/:managerKey" element={<ManagerDetail />} /></Routes>
       </MemoryRouter>,
     )
-    await waitFor(() => expect(document.querySelector('.manager-detail__reply')).toHaveTextContent('该执行器当前无法投递，已请求中断。'))
-    const replyCard = document.querySelector('.manager-detail__reply')?.closest('article.manager-detail__event')
-    expect(replyCard).not.toBeNull()
-    expect(replyCard).toHaveTextContent('请求中断：部署 V6')
-    expect(replyCard?.querySelector('a[href="/traces/workers/w-1"]')).not.toBeNull()
-    expect(document.querySelectorAll('article.manager-detail__event')).toHaveLength(2)
+
+    await waitFor(() => expect(screen.getByText(/已全部发布完成。/)).toBeInTheDocument())
+    expect(screen.queryByText(/不在当前页的旧父回合/)).toBeNull()
+    const rows = Array.from(document.querySelectorAll('article.manager-detail__event'))
+    expect(rows).toHaveLength(6)
+    expect(rows.map((row) => row.textContent)).toEqual([
+      expect.stringContaining('已全部发布完成。'),
+      expect.stringContaining('收到执行器结果，正在复核。'),
+      expect.stringContaining('继续交给执行器'),
+      expect.stringContaining('已收到，开始安排。'),
+      expect.stringContaining('派给执行器'),
+      expect.stringContaining('开始部署 V6'),
+    ])
+    expect(screen.getAllByText('来自执行器：部署 V6（已完成）')).toHaveLength(2)
   })
 
-  it('同一执行器的多次进展默认折叠，只展示最后状态', async () => {
+  it('非静默 worker_event（失败、运行中或带动作）绝不折叠并保留自身时间线位置', async () => {
     mocked.listManagerEpisodes = vi.fn().mockResolvedValue({
       items: [
         {
-          trace_id: 'ep-progress-latest', manager_key: 'wechat::sess-1', started_at: '2026-08-01T10:03:00.000Z', status: 'completed',
-          trigger: { type: 'worker_event', summary: 'worker event', source: 'worker:w-1' }, spans: [], spawned_worker_ids: [],
-          worker_ref: { worker_id: 'w-1', title: '部署 V6', state_to: 'halted' },
+          trace_id: 'ep-worker-failed', manager_key: 'wechat::sess-1', started_at: '2026-08-01T10:12:00.000Z',
+          ended_at: '2026-08-01T10:12:30.000Z', status: 'failed',
+          trigger: { type: 'worker_event', summary: 'worker failed', source: 'worker:w-1' }, spans: [], spawned_worker_ids: ['w-2'],
+          worker_ref: { worker_id: 'w-1', title: '任务 A', state_to: 'failed' },
+          outcome: { summary: 'failed', error: '执行器崩溃处理失败' },
+          actions: [{ occurred_at: '2026-08-01T10:12:10.000Z', kind: 'spawn_worker', label: '派活：备用任务 B', worker_id: 'w-2' }],
         },
         {
-          trace_id: 'ep-progress-running', manager_key: 'wechat::sess-1', started_at: '2026-08-01T10:02:00.000Z', status: 'completed',
-          trigger: { type: 'worker_event', summary: 'worker event', source: 'worker:w-1' }, spans: [], spawned_worker_ids: [],
-          worker_ref: { worker_id: 'w-1', title: '部署 V6', state_to: 'running' },
+          trace_id: 'ep-worker-running', manager_key: 'wechat::sess-1', started_at: '2026-08-01T10:11:00.000Z',
+          status: 'running',
+          trigger: { type: 'worker_event', summary: 'worker running', source: 'worker:w-3' }, spans: [], spawned_worker_ids: [],
+          worker_ref: { worker_id: 'w-3', title: '检查任务 C', state_to: 'running' },
+        },
+      ],
+      pagination: { page: 1, page_size: 20, total_items: 2, total_pages: 1 },
+    })
+    render(
+      <MemoryRouter initialEntries={[`/traces/managers/${encodeURIComponent('wechat::sess-1')}`]}>
+        <Routes><Route path="/traces/managers/:managerKey" element={<ManagerDetail />} /></Routes>
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => expect(screen.getByText(/失败原因：执行器崩溃处理失败/)).toBeInTheDocument())
+    expect(screen.queryByText(/静默后台检查/)).toBeNull()
+    expect(screen.queryByRole('button', { name: /显示静默后台唤醒/ })).toBeNull()
+    expect(screen.getByText('备用任务 B')).toBeInTheDocument()
+    expect(screen.getByText('「检查任务 C」进展：执行中')).toBeInTheDocument()
+    expect(screen.getByText('回合未结束')).toBeInTheDocument()
+  })
+
+  it('精确「未回复」标记：私聊与 @ 必标，旁观、旧群聊与运行中不标，跨回合 replies[] 消解', async () => {
+    mocked.listManagerEpisodes = vi.fn().mockResolvedValue({
+      items: [
+        {
+          trace_id: 'ep-running-msg', manager_key: 'wechat::sess-1', started_at: '2026-08-01T10:20:00.000Z', status: 'running',
+          trigger: { type: 'human_message', summary: '人类消息 x1：还在处理中' }, spans: [], spawned_worker_ids: [],
+          human_inputs: { coverage: 'complete', items: [{ platform_message_id: 'm-run', platform_timestamp: '2026-08-01T10:20:00.000Z', preview: '还在处理中', sender_display_name: 'Alice', requires_reply: true }] },
         },
         {
-          trace_id: 'ep-progress-queued', manager_key: 'wechat::sess-1', started_at: '2026-08-01T10:01:00.000Z', status: 'completed',
-          trigger: { type: 'worker_event', summary: 'worker event', source: 'worker:w-1' }, spans: [], spawned_worker_ids: [],
-          worker_ref: { worker_id: 'w-1', title: '部署 V6', state_to: 'queued' },
+          trace_id: 'ep-unreplied-new', manager_key: 'wechat::sess-1', started_at: '2026-08-01T10:15:00.000Z', status: 'completed',
+          trigger: { type: 'attention_flush', summary: '群聊消息：@crab 检查下线上' }, spans: [], spawned_worker_ids: [],
+          human_inputs: { coverage: 'complete', items: [{ platform_message_id: 'm-mention', platform_timestamp: '2026-08-01T10:15:00.000Z', preview: '@crab 检查下线上', sender_display_name: 'Alice', requires_reply: true }] },
         },
         {
-          trace_id: 'ep-parent', manager_key: 'wechat::sess-1', started_at: '2026-08-01T10:00:00.000Z', status: 'completed',
-          trigger: { type: 'human_message', summary: '人类消息 x1：开始部署' }, spans: [], spawned_worker_ids: ['w-1'],
-          actions: [{ kind: 'spawn_worker', label: '派活：部署 V6', worker_id: 'w-1' }],
+          trace_id: 'ep-worker-late-reply', manager_key: 'wechat::sess-1', started_at: '2026-08-01T10:12:00.000Z', status: 'completed',
+          trigger: { type: 'worker_event', summary: 'worker', source: 'worker:w-1' }, spans: [], spawned_worker_ids: [],
+          replies: [{ excerpt: '跨回合已回复你', sent_at: '2026-08-01T10:12:05.000Z', tool_name: 'send_message' }],
+          latest_reply_excerpt: '跨回合已回复你',
+          latest_reply_at: '2026-08-01T10:12:05.000Z',
+        },
+        {
+          trace_id: 'ep-resolved-by-worker', manager_key: 'wechat::sess-1', started_at: '2026-08-01T10:10:00.000Z', status: 'completed',
+          trigger: { type: 'human_message', summary: '人类消息 x1：帮我跑一下脚本' }, spans: [], spawned_worker_ids: ['w-1'],
+          human_inputs: { coverage: 'complete', items: [{ platform_message_id: 'm-resolved', platform_timestamp: '2026-08-01T10:10:00.000Z', preview: '帮我跑一下脚本', sender_display_name: 'Alice', requires_reply: true }] },
+          actions: [{ occurred_at: '2026-08-01T10:10:05.000Z', kind: 'spawn_worker', label: '派活：跑脚本', worker_id: 'w-1' }],
+        },
+        {
+          trace_id: 'ep-bystander-and-legacy', manager_key: 'wechat::sess-1', started_at: '2026-08-01T10:05:00.000Z', status: 'completed',
+          trigger: { type: 'attention_flush', summary: '群聊闲聊' }, spans: [], spawned_worker_ids: [],
+          human_inputs: {
+            coverage: 'complete',
+            items: [
+              { platform_message_id: 'm-bystander', platform_timestamp: '2026-08-01T10:05:00.000Z', preview: '群友旁观闲聊', sender_display_name: 'Bob', requires_reply: false },
+              { platform_message_id: 'm-legacy-flush', platform_timestamp: '2026-08-01T10:04:00.000Z', preview: '旧版本无标记群聊消息', sender_display_name: 'Carol' },
+            ],
+          },
+        },
+      ],
+      pagination: { page: 1, page_size: 20, total_items: 5, total_pages: 1 },
+    })
+    render(
+      <MemoryRouter initialEntries={[`/traces/managers/${encodeURIComponent('wechat::sess-1')}`]}>
+        <Routes><Route path="/traces/managers/:managerKey" element={<ManagerDetail />} /></Routes>
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => expect(screen.getByText('@crab 检查下线上')).toBeInTheDocument())
+    expect(screen.getAllByText('未回复')).toHaveLength(1)
+    expect(screen.getByText('@crab 检查下线上').closest('article')).toHaveTextContent('未回复')
+    expect(screen.getByText('帮我跑一下脚本').closest('article')).not.toHaveTextContent('未回复')
+    expect(screen.getByText('还在处理中').closest('article')).not.toHaveTextContent('未回复')
+    expect(screen.getByText('群友旁观闲聊').closest('article')).not.toHaveTextContent('未回复')
+    expect(screen.getByText('旧版本无标记群聊消息').closest('article')).not.toHaveTextContent('未回复')
+  })
+
+  it('第 2 页顶部无更晚需回复边界时保守不误标「未回复」，较早消息有同页边界时正常标记', async () => {
+    mocked.listManagerEpisodes = vi.fn()
+      .mockResolvedValueOnce({
+        items: [{
+          trace_id: 'ep-p1', manager_key: 'wechat::sess-1', started_at: '2026-08-01T12:00:00.000Z', status: 'completed',
+          trigger: { type: 'human_message', summary: '人类消息 x1：第一页消息' }, spans: [], spawned_worker_ids: [],
+        }],
+        pagination: { page: 1, page_size: 20, total_items: 3, total_pages: 2 },
+      })
+      .mockResolvedValueOnce({
+        items: [
+          {
+            trace_id: 'ep-p2-top', manager_key: 'wechat::sess-1', started_at: '2026-08-01T11:00:00.000Z', status: 'completed',
+            trigger: { type: 'human_message', summary: '人类消息 x1：第 2 页顶部消息' }, spans: [], spawned_worker_ids: [],
+            human_inputs: { coverage: 'complete', items: [{ platform_message_id: 'pm-p2-top', platform_timestamp: '2026-08-01T11:00:00.000Z', preview: '第 2 页顶部可能已在第 1 页回复', sender_display_name: 'Alice', requires_reply: true }] },
+          },
+          {
+            trace_id: 'ep-p2-old', manager_key: 'wechat::sess-1', started_at: '2026-08-01T10:00:00.000Z', status: 'completed',
+            trigger: { type: 'human_message', summary: '人类消息 x1：第 2 页较早未回消息' }, spans: [], spawned_worker_ids: [],
+            human_inputs: { coverage: 'complete', items: [{ platform_message_id: 'pm-p2-old', platform_timestamp: '2026-08-01T10:00:00.000Z', preview: '第 2 页较早确认未回复', sender_display_name: 'Alice', requires_reply: true }] },
+          },
+        ],
+        pagination: { page: 2, page_size: 20, total_items: 3, total_pages: 2 },
+      })
+    render(
+      <MemoryRouter initialEntries={[`/traces/managers/${encodeURIComponent('wechat::sess-1')}`]}>
+        <Routes><Route path="/traces/managers/:managerKey" element={<ManagerDetail />} /></Routes>
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => expect(screen.getByText('你：「第一页消息」')).toBeInTheDocument())
+    fireEvent.click(screen.getByRole('button', { name: '下一页' }))
+    await waitFor(() => expect(screen.getByText('第 2 页顶部可能已在第 1 页回复')).toBeInTheDocument())
+    expect(screen.getAllByText('未回复')).toHaveLength(1)
+    expect(screen.getByText('第 2 页顶部可能已在第 1 页回复').closest('article')).not.toHaveTextContent('未回复')
+    expect(screen.getByText('第 2 页较早确认未回复').closest('article')).toHaveTextContent('未回复')
+  })
+
+  it('连续静默后台唤醒默认折叠，支持单组展开与全局开关切换', async () => {
+    mocked.listManagerEpisodes = vi.fn().mockResolvedValue({
+      items: [
+        {
+          trace_id: 'ep-silent-3', manager_key: 'wechat::sess-1', started_at: '2026-08-01T10:03:00.000Z', status: 'completed',
+          trigger: { type: 'worker_event', summary: 'worker exited', source: 'worker:w-s1' }, spans: [], spawned_worker_ids: [],
+          worker_ref: { worker_id: 'w-s1', title: '后台编译', state_to: 'completed' },
+        },
+        {
+          trace_id: 'ep-silent-2', manager_key: 'wechat::sess-1', started_at: '2026-08-01T10:02:00.000Z', status: 'completed',
+          trigger: { type: 'schedule', summary: '定时任务:每小时巡检' }, spans: [], spawned_worker_ids: [],
+        },
+        {
+          trace_id: 'ep-silent-1', manager_key: 'wechat::sess-1', started_at: '2026-08-01T10:01:00.000Z', status: 'completed',
+          trigger: { type: 'system', summary: '任务板空闲自省' }, spans: [], spawned_worker_ids: [],
+        },
+        {
+          trace_id: 'ep-human-anchor', manager_key: 'wechat::sess-1', started_at: '2026-08-01T10:00:00.000Z', status: 'completed',
+          trigger: { type: 'human_message', summary: '人类消息 x1：早上好' }, spans: [], spawned_worker_ids: [],
+          human_inputs: { coverage: 'complete', items: [{ platform_message_id: 'pm-am', platform_timestamp: '2026-08-01T10:00:00.000Z', preview: '早上好', sender_display_name: 'Alice', requires_reply: true }] },
+          replies: [{ excerpt: '早安！', sent_at: '2026-08-01T10:00:10.000Z', tool_name: 'send_message' }],
+          latest_reply_excerpt: '早安！',
+          latest_reply_at: '2026-08-01T10:00:10.000Z',
         },
       ],
       pagination: { page: 1, page_size: 20, total_items: 4, total_pages: 1 },
@@ -675,119 +805,29 @@ describe('ManagerDetail', () => {
         <Routes><Route path="/traces/managers/:managerKey" element={<ManagerDetail />} /></Routes>
       </MemoryRouter>,
     )
-    await waitFor(() => expect(screen.getByText('你：「开始部署」')).toBeInTheDocument())
-    expect(screen.getByText('已停止待处置')).toBeInTheDocument()
-    expect(screen.queryByText('执行中', { selector: ':not(dt)' })).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: '展开 2 次历史进展' }))
-    expect(screen.getByText('执行中', { selector: ':not(dt)' })).toBeInTheDocument()
-    expect(screen.getByText('排队')).toBeInTheDocument()
-  })
 
-  it('同一执行器的回复事件不折叠，并按自己的时间显示', async () => {
-    mocked.listManagerEpisodes = vi.fn().mockResolvedValue({
-      items: [
-        {
-          trace_id: 'ep-progress-latest', manager_key: 'wechat::sess-1', started_at: '2026-08-01T10:03:00.000Z', status: 'completed',
-          trigger: { type: 'worker_event', summary: 'worker event', source: 'worker:w-1' }, spans: [], spawned_worker_ids: [],
-          worker_ref: { worker_id: 'w-1', title: '部署 V6', state_to: 'halted' },
-        },
-        {
-          trace_id: 'ep-progress-message', manager_key: 'wechat::sess-1', started_at: '2026-08-01T10:02:00.000Z', status: 'completed',
-          trigger: { type: 'worker_event', summary: 'worker event', source: 'worker:w-1' }, spans: [], spawned_worker_ids: [],
-          worker_ref: { worker_id: 'w-1', title: '部署 V6', state_to: 'running' },
-          reply_excerpt: '21:26 更新：已完成 44 批。',
-        },
-        {
-          trace_id: 'ep-progress-queued', manager_key: 'wechat::sess-1', started_at: '2026-08-01T10:01:00.000Z', status: 'completed',
-          trigger: { type: 'worker_event', summary: 'worker event', source: 'worker:w-1' }, spans: [], spawned_worker_ids: [],
-          worker_ref: { worker_id: 'w-1', title: '部署 V6', state_to: 'queued' },
-        },
-        {
-          trace_id: 'ep-parent', manager_key: 'wechat::sess-1', started_at: '2026-08-01T10:00:00.000Z', status: 'completed',
-          trigger: { type: 'human_message', summary: '人类消息 x1：开始部署' }, spans: [], spawned_worker_ids: ['w-1'],
-          actions: [{ kind: 'spawn_worker', label: '派活：部署 V6', worker_id: 'w-1' }],
-        },
-      ],
-      pagination: { page: 1, page_size: 20, total_items: 4, total_pages: 1 },
-    })
-    render(
-      <MemoryRouter initialEntries={[`/traces/managers/${encodeURIComponent('wechat::sess-1')}`]}>
-        <Routes><Route path="/traces/managers/:managerKey" element={<ManagerDetail />} /></Routes>
-      </MemoryRouter>,
-    )
-    await waitFor(() => expect(document.querySelector('.manager-detail__reply')).toHaveTextContent('21:26 更新：已完成 44 批。'))
-    const replyCard = document.querySelector('.manager-detail__reply')?.closest('article.manager-detail__event')
-    expect(replyCard).not.toBeNull()
-    expect(replyCard?.querySelector('.manager-detail__event-time')).not.toBeNull()
-    expect(screen.queryByText('已发送消息')).toBeNull()
-    expect(screen.getByRole('button', { name: '展开 1 次历史进展' })).toBeInTheDocument()
-    expect(screen.queryByText('排队')).toBeNull()
-  })
+    await waitFor(() => expect(screen.getByText(/期间 3 次静默后台检查 · 定时任务×1 · 执行器进展×1 · 系统唤醒×1/)).toBeInTheDocument())
+    expect(screen.queryByText('定时任务：每小时巡检')).toBeNull()
+    expect(screen.queryByText('任务板空闲自省')).toBeNull()
+    const globalToggle = screen.getByRole('button', { name: '显示静默后台唤醒（3）' })
+    expect(globalToggle).toHaveAttribute('aria-pressed', 'false')
 
-  it('spawn 父 episode 不在当前分页时，用 causal_parent 仍按因果链展示', async () => {
-    mocked.listManagerEpisodes = vi.fn().mockResolvedValue({
-      items: [{
-        trace_id: 'ep-progress-only', manager_key: 'wechat::sess-1', started_at: '2026-08-02T10:01:00.000Z', status: 'completed',
-        trigger: { type: 'worker_event', summary: 'worker event', source: 'worker:w-1' }, spans: [], spawned_worker_ids: [],
-        worker_ref: { worker_id: 'w-1', title: '长任务', state_to: 'running' },
-        causal_parent: {
-          trace_id: 'ep-old-parent', started_at: '2026-07-01T10:00:00.000Z', status: 'failed',
-          trigger: { type: 'human_message', summary: '人类消息 x1：开始长任务' },
-          outcome: { summary: 'failed', error: '真实父失败' },
-          actions: [{ kind: 'spawn_worker', label: '派活：长任务', worker_id: 'w-1' }],
-        },
-      }],
-      pagination: { page: 1, page_size: 20, total_items: 21, total_pages: 2 },
-    })
-    render(
-      <MemoryRouter initialEntries={[`/traces/managers/${encodeURIComponent('wechat::sess-1')}`]}>
-        <Routes><Route path="/traces/managers/:managerKey" element={<ManagerDetail />} /></Routes>
-      </MemoryRouter>,
-    )
-    await waitFor(() => expect(screen.getByText('你：「开始长任务」')).toBeInTheDocument())
-    expect(screen.getByText(/失败原因：真实父失败/)).toBeInTheDocument()
-    expect(screen.getAllByText('长任务').length).toBeGreaterThan(0)
-    expect(screen.getByText('执行中', { selector: ':not(dt)' })).toBeInTheDocument()
-  })
+    fireEvent.click(screen.getByRole('button', { name: '展开 3 条明细' }))
+    expect(screen.getByText('定时任务：每小时巡检')).toBeInTheDocument()
+    expect(screen.getByText('任务板空闲自省')).toBeInTheDocument()
+    expect(screen.getByText('来自执行器：后台编译（已完成）')).toBeInTheDocument()
 
-  it('worker_event 自己派新 worker 时归到同一根链，不重复顶层卡且保留失败状态', async () => {
-    mocked.listManagerEpisodes = vi.fn().mockResolvedValue({
-      items: [
-        {
-          trace_id: 'ep-child', manager_key: 'wechat::sess-1', started_at: '2026-08-01T10:02:00.000Z', status: 'completed',
-          trigger: { type: 'worker_event', summary: 'child', source: 'worker:w-b' }, spans: [], spawned_worker_ids: [],
-          worker_ref: { worker_id: 'w-b', title: '子任务 B', state_to: 'completed' },
-          causal_parent: { trace_id: 'ep-middle', started_at: '2026-08-01T10:01:00.000Z', status: 'failed', trigger: { type: 'worker_event', summary: 'middle', source: 'worker:w-a' } },
-        },
-        {
-          trace_id: 'ep-middle', manager_key: 'wechat::sess-1', started_at: '2026-08-01T10:01:00.000Z', status: 'failed',
-          trigger: { type: 'worker_event', summary: 'middle', source: 'worker:w-a' }, spans: [], spawned_worker_ids: ['w-b'],
-          worker_ref: { worker_id: 'w-a', title: '任务 A', state_to: 'failed' }, outcome: { summary: 'failed', error: '真实失败' },
-          reply_excerpt: '任务 A 失败，我已派子任务 B 接手。',
-          actions: [{ kind: 'spawn_worker', label: '派活：子任务 B', worker_id: 'w-b' }],
-          causal_parent: { trace_id: 'ep-root', started_at: '2026-08-01T10:00:00.000Z', status: 'completed', trigger: { type: 'human_message', summary: '人类消息 x1：开始根任务' } },
-        },
-        {
-          trace_id: 'ep-root', manager_key: 'wechat::sess-1', started_at: '2026-08-01T10:00:00.000Z', status: 'completed',
-          trigger: { type: 'human_message', summary: '人类消息 x1：开始根任务' }, spans: [], spawned_worker_ids: ['w-a'],
-          actions: [{ kind: 'spawn_worker', label: '派活：任务 A', worker_id: 'w-a' }],
-        },
-      ],
-      pagination: { page: 1, page_size: 20, total_items: 3, total_pages: 1 },
-    })
-    render(
-      <MemoryRouter initialEntries={[`/traces/managers/${encodeURIComponent('wechat::sess-1')}`]}>
-        <Routes><Route path="/traces/managers/:managerKey" element={<ManagerDetail />} /></Routes>
-      </MemoryRouter>,
-    )
-    await waitFor(() => expect(screen.getByText('你：「开始根任务」')).toBeInTheDocument())
-    expect(screen.getAllByRole('button', { name: '查看技术详情' })).toHaveLength(3)
-    expect(screen.getAllByText('任务 A').length).toBeGreaterThan(0)
-    expect(screen.getAllByText('子任务 B').length).toBeGreaterThan(0)
-    expect(screen.getByText('已完成')).toBeInTheDocument()
-    expect(screen.getByText(/失败原因：真实失败/)).toBeInTheDocument()
-    expect(screen.getByText(/任务 A 失败，我已派子任务 B 接手/)).toBeInTheDocument()
-    expect(screen.getAllByText('派给执行器')).toHaveLength(2)
+    fireEvent.click(screen.getByRole('button', { name: '收起明细' }))
+    expect(screen.queryByText('定时任务：每小时巡检')).toBeNull()
+
+    fireEvent.click(globalToggle)
+    expect(globalToggle).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByText('定时任务：每小时巡检')).toBeInTheDocument()
+    expect(screen.getByText('任务板空闲自省')).toBeInTheDocument()
+
+    fireEvent.click(globalToggle)
+    expect(globalToggle).toHaveAttribute('aria-pressed', 'false')
+    expect(screen.getByText(/期间 3 次静默后台检查/)).toBeInTheDocument()
   })
 
   it('当前执行者来自独立 running 快照，未结束不冒充正在执行', async () => {

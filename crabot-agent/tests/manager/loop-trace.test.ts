@@ -387,6 +387,64 @@ describe('ManagerLoop episode trace wiring', () => {
     expect(episodes.items.find((item) => item.trigger.type === 'system')?.trigger.summary).toBe('任务板空闲自省')
   })
 
+  it('persists requires_reply per message semantics across TraceStore reload', async () => {
+    const rpcClient = {
+      call: vi.fn(async () => ({
+        platform_message_id: 'pm-manager-self',
+        sender: { platform_user_id: 'self', platform_display_name: 'Crabot' },
+        content: { type: 'text', text: '助手原文' },
+        features: {},
+        platform_timestamp: '2026-01-01T08:00:00.000Z',
+      })),
+    }
+    const { adapter } = makeAdapter()
+    const loop = new ManagerLoop({
+      ...deps(adapter, traceWriter),
+      quotedPrefetch: {
+        rpcClient: rpcClient as never,
+        moduleId: 'test',
+        resolveChannelPort: async () => 1234,
+      },
+    })
+
+    const privateMsg = makeMessage('私聊需回复')
+    const groupBystander: ChannelMessage = {
+      ...makeMessage('群聊旁观消息'),
+      platform_timestamp: '2026-08-01T10:00:00.000Z',
+      session: { session_id: 'sess-trace', channel_id: 'wechat', type: 'group' },
+      features: { is_mention_crab: false },
+    }
+    const groupMention: ChannelMessage = {
+      ...makeMessage('群聊 @ 主控'),
+      platform_timestamp: '2026-08-01T10:00:01.000Z',
+      session: { session_id: 'sess-trace', channel_id: 'wechat', type: 'group' },
+      features: { is_mention_crab: true },
+    }
+    const groupReplyToAssistant: ChannelMessage = {
+      ...makeMessage('群聊引用回复主控'),
+      session: { session_id: 'sess-trace', channel_id: 'wechat', type: 'group' },
+      features: { is_mention_crab: false, reply_to_message_id: 'pm-manager-self' },
+    }
+
+    const r1 = await loop.wakeUp(timed({ kind: 'human_messages', messages: [privateMsg] }))
+    const r2 = await loop.wakeUp(timed({ kind: 'attention_flush', messages: [groupBystander, groupMention] }))
+    const r3 = await loop.wakeUp(timed({ kind: 'attention_flush', messages: [groupReplyToAssistant] }))
+
+    const restored = new TraceStore(100, join(dataDir, 'traces'), 'traces-running.jsonl', 'traces-v3-')
+    expect(restored.getManagerEpisode(r1.episodeId)?.human_inputs?.items.map((item) => ({
+      preview: item.preview, requires_reply: item.requires_reply,
+    }))).toEqual([{ preview: '私聊需回复', requires_reply: true }])
+    expect(restored.getManagerEpisode(r2.episodeId)?.human_inputs?.items.map((item) => ({
+      preview: item.preview, requires_reply: item.requires_reply,
+    }))).toEqual([
+      { preview: '群聊旁观消息', requires_reply: false },
+      { preview: '群聊 @ 主控', requires_reply: true },
+    ])
+    expect(restored.getManagerEpisode(r3.episodeId)?.human_inputs?.items.map((item) => ({
+      preview: item.preview, requires_reply: item.requires_reply,
+    }))).toEqual([{ preview: '群聊引用回复主控', requires_reply: true }])
+  })
+
   it('episode 失败：trace 收口 failed，但已提交人类输入不重投', async () => {
     const { adapter } = makeAdapter({ fail: true })
     const loop = new ManagerLoop(deps(adapter, traceWriter))
