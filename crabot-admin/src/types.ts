@@ -896,6 +896,7 @@ export interface CompleteDailyReflectionParams {
   trigger_id: string
   window_start: string
   window_end: string
+  expected_watermark?: string
 }
 
 export interface CompleteDailyReflectionResult {

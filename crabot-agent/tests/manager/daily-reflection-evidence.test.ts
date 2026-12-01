@@ -157,7 +157,7 @@ describe('daily reflection persisted evidence', () => {
     }
   })
 
-  it('reads evicted archived episodes, including episodes whose history is missing', async () => {
+  it('preserves direct archived inputs and enforces bounded 300-record manifest selection', async () => {
     const f = await fixture()
     const traces = new TraceStore(20, join(f.root, 'traces'))
     {
@@ -174,10 +174,14 @@ describe('daily reflection persisted evidence', () => {
       expect(traces.getManagerEpisode('archived-0')).toBeUndefined()
       const provider = new DailyReflectionEvidence({ ...f.deps, traces })
       const manifest = await provider.capture(archiveState)
+      expect(manifest.records).toHaveLength(300)
+      expect(manifest.truncated_count).toBe(702)
       const record = manifest.records.find(item => item.source_id === 'archived-0')!
+      expect(record).toBeDefined()
       expect(record.gaps).toEqual([])
       expect((await provider.read(record, archiveState)).content).toContain('archived input')
-      expect(manifest.records.find(item => item.source_id === 'archived-1')?.gaps).toEqual(['manager_history_unavailable'])
+      const gapped = manifest.records.find(item => item.source_id !== 'archived-0')!
+      expect(gapped.gaps).toEqual(['manager_history_unavailable'])
       expect(traces.getManagerEpisode('archived-0')).toBeUndefined()
     }
   })
@@ -455,6 +459,91 @@ describe('daily reflection persisted evidence', () => {
     expect(manifest.records).toHaveLength(1)
     expect(manifest.records[0].gaps).toEqual([])
     expect(vi.mocked(f.deps.captureWorkerTrace).mock.calls).toEqual([['continued', 2]])
+  })
+
+  it('filters silent background wakes and retains high-signal episodes plus all active workers (#1A)', async () => {
+    const f = await fixture()
+    const key = 'chat::group' as ManagerKey
+    const bystanderMsg: EngineMessage = { id: 'm-bystander', role: 'user', content: '[补齐:群聊注意力放行期间累积的人类消息]\n闲聊', timestamp: Date.parse(activity) }
+    const mentionMsg: EngineMessage = { id: 'm-mention', role: 'user', content: '[补齐:群聊注意力放行期间累积的人类消息]\n@crab 帮忙看看', timestamp: Date.parse(activity) + 1 }
+    await f.store.save({ key, recent: [bystanderMsg, mentionMsg], foldedCount: 0 })
+    await f.store.appendEpisodeLog(key, 'ep-bystander', [bystanderMsg])
+    await f.store.appendEpisodeLog(key, 'ep-mention', [mentionMsg])
+
+    const addCompletedLog = async (id: string, text = '[系统]\nroutine') => {
+      const msg: EngineMessage = { id: `${id}-m`, role: 'assistant', timestamp: Date.parse(activity), stopReason: 'end_turn', content: [{ type: 'text', text }] }
+      await f.store.appendEpisodeLog(key, id, [msg])
+    }
+    await addCompletedLog('ep-silent-schedule')
+    await addCompletedLog('ep-silent-system')
+    await addCompletedLog('ep-silent-worker-evt')
+    await addCompletedLog('ep-reply-only')
+    await addCompletedLog('ep-tool-err')
+
+    f.traces.set('ep-silent-schedule', { trace_id: 'ep-silent-schedule', manager_key: key, started_at: activity, ended_at: activity, status: 'completed', trigger: { type: 'schedule', summary: '巡检' }, spawned_worker_ids: [], spans: [] })
+    f.traces.set('ep-silent-system', { trace_id: 'ep-silent-system', manager_key: key, started_at: activity, ended_at: activity, status: 'completed', trigger: { type: 'system', summary: '空闲自省' }, spawned_worker_ids: [], spans: [] })
+    f.traces.set('ep-silent-worker-evt', { trace_id: 'ep-silent-worker-evt', manager_key: key, started_at: activity, ended_at: activity, status: 'completed', trigger: { type: 'worker_event', summary: 'worker exited' }, spawned_worker_ids: [], spans: [] })
+    f.traces.set('ep-bystander', { trace_id: 'ep-bystander', manager_key: key, started_at: activity, ended_at: activity, status: 'completed', trigger: { type: 'attention_flush', summary: '闲聊' }, spawned_worker_ids: [], spans: [], human_inputs: { coverage: 'complete', items: [{ platform_message_id: 'pm-b', platform_timestamp: activity, preview: '闲聊', requires_reply: false } as any] } })
+    f.traces.set('ep-mention', { trace_id: 'ep-mention', manager_key: key, started_at: activity, ended_at: activity, status: 'completed', trigger: { type: 'attention_flush', summary: '@crab 帮忙看看' }, spawned_worker_ids: [], spans: [], human_inputs: { coverage: 'complete', items: [{ platform_message_id: 'pm-m', platform_timestamp: activity, preview: '@crab 帮忙看看', requires_reply: true } as any] } })
+    f.traces.set('ep-reply-only', { trace_id: 'ep-reply-only', manager_key: key, started_at: activity, ended_at: activity, status: 'completed', trigger: { type: 'worker_event', summary: 'worker done' }, spawned_worker_ids: [], spans: [{ span_id: 's1', type: 'tool_call', started_at: activity, ended_at: activity, status: 'completed', details: { name: 'send_message', input_summary: '{"content":"ok"}' } }] })
+    f.traces.set('ep-tool-err', { trace_id: 'ep-tool-err', manager_key: key, started_at: activity, ended_at: activity, status: 'completed', trigger: { type: 'schedule', summary: 'cron' }, spawned_worker_ids: [], spans: [{ span_id: 's2', type: 'tool_call', started_at: activity, ended_at: activity, status: 'completed', details: { name: 'list_tasks', is_error: true } }] })
+    f.workers.push({ worker_id: 'w-clean-completed', manager_key: key, origin: {}, incarnations: [], task: { title: 'clean delivery wrong package', status: 'closed', created_at: activity }, updated_at: activity })
+    f.events.set('w-clean-completed', [{ ts: activity, kind: 'turn_completed', seq: 1 }])
+
+    const manifest = await f.provider.capture(state)
+    expect(manifest.filtered_count).toBe(4)
+    expect(manifest.records.map((record) => record.source_id).sort()).toEqual([
+      'ep-mention',
+      'ep-reply-only',
+      'ep-tool-err',
+      'w-clean-completed',
+    ])
+  })
+
+  it('guarantees 100/100/100 buckets and 1->2->3 backfill so error storms do not starve human feedback (#3A)', async () => {
+    const f = await fixture()
+    const key = 'chat::storm' as ManagerKey
+    const baseMs = Date.parse('2026-09-17T01:00:00.000Z')
+    const msgs: EngineMessage[] = []
+    await f.store.save({ key, recent: msgs, foldedCount: 0 })
+
+    // 400 failed cron episodes
+    for (let i = 0; i < 400; i++) {
+      const id = `err-${String(i).padStart(3, '0')}`
+      const ts = new Date(baseMs + i * 1000).toISOString()
+      const msg: EngineMessage = { id: `${id}-m`, role: 'assistant', timestamp: Date.parse(ts), stopReason: 'end_turn', content: [{ type: 'text', text: 'err' }] }
+      await f.store.appendEpisodeLog(key, id, [msg])
+      f.traces.set(id, { trace_id: id, manager_key: key, started_at: ts, ended_at: ts, status: 'failed', trigger: { type: 'schedule', summary: 'err' }, spawned_worker_ids: [], spans: [] })
+    }
+    // 120 human episodes
+    for (let i = 0; i < 120; i++) {
+      const id = `hum-${String(i).padStart(3, '0')}`
+      const ts = new Date(baseMs + i * 1000).toISOString()
+      const msg: EngineMessage = { id: `${id}-m`, role: 'user', content: `[人类消息]\n反馈 ${i}`, timestamp: Date.parse(ts) }
+      await f.store.appendEpisodeLog(key, id, [msg])
+      f.traces.set(id, { trace_id: id, manager_key: key, started_at: ts, ended_at: ts, status: 'completed', trigger: { type: 'human_message', summary: `反馈 ${i}` }, spawned_worker_ids: [], spans: [] })
+    }
+    // 80 clean active workers
+    for (let i = 0; i < 80; i++) {
+      const id = `w-${String(i).padStart(3, '0')}`
+      const ts = new Date(baseMs + i * 1000).toISOString()
+      f.workers.push({ worker_id: id, manager_key: key, origin: {}, incarnations: [], task: { title: id, status: 'closed', created_at: ts }, updated_at: ts })
+      f.events.set(id, [{ ts, kind: 'turn_completed', seq: 1 }])
+    }
+
+    const manifest = await f.provider.capture(state)
+    expect(manifest.records).toHaveLength(300)
+    expect(manifest.truncated_count).toBe(300)
+    const errKept = manifest.records.filter((r) => r.source_id.startsWith('err-')).map((r) => r.source_id)
+    const humKept = manifest.records.filter((r) => r.source_id.startsWith('hum-')).map((r) => r.source_id)
+    const workerKept = manifest.records.filter((r) => r.source_id.startsWith('w-')).map((r) => r.source_id)
+    expect(errKept).toHaveLength(120)
+    expect(humKept).toHaveLength(100)
+    expect(workerKept).toHaveLength(80)
+    expect(humKept[0]).toBe('hum-020')
+    expect(humKept.at(-1)).toBe('hum-119')
+    expect(errKept[0]).toBe('err-280')
+    expect(errKept.at(-1)).toBe('err-399')
   })
 
   it('ordinary absence is an empty directory, while out-of-window evidence is excluded', async () => {

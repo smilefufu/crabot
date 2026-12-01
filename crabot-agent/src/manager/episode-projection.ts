@@ -56,11 +56,19 @@ export interface EpisodeWorkerFact {
   spawned_by_episode?: string
 }
 
-const REPLY_TOOLS = new Set([
+export const REPLY_TOOLS = new Set([
   'send_message',
   'send_private_message',
   'send_master_private',
   'send_daily_reflection_summary',
+])
+
+export const WORKER_ACTION_TOOLS = new Set([
+  'spawn_worker',
+  'send_to_worker',
+  'kill_worker',
+  'cancel_worker',
+  'request_worker_interrupt',
 ])
 
 export function projectManagerEpisode(

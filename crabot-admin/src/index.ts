@@ -231,6 +231,30 @@ import {
   shouldAutoBlock,
   TASK_GOAL_BLOCKED_THRESHOLD,
 } from './task-goal.js'
+
+export const DAILY_REFLECTION_MAX_WINDOW_MS = 72 * 60 * 60 * 1000
+export const DAILY_REFLECTION_MAX_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000
+
+export function buildDailyReflectionWindow(
+  watermark: string,
+  now: Date,
+): { window_start: string; window_end: string; expected_watermark?: string } {
+  const wmMs = Date.parse(watermark)
+  const nowMs = now.getTime()
+  if (!Number.isFinite(wmMs) || nowMs <= wmMs) {
+    return { window_start: watermark, window_end: now.toISOString() }
+  }
+  if (nowMs - wmMs > DAILY_REFLECTION_MAX_LOOKBACK_MS) {
+    const startMs = nowMs - DAILY_REFLECTION_MAX_LOOKBACK_MS
+    const endMs = Math.min(nowMs, startMs + DAILY_REFLECTION_MAX_WINDOW_MS)
+    const window_start = new Date(startMs).toISOString()
+    const window_end = new Date(endMs).toISOString()
+    console.warn(`[Admin] Daily reflection backlog exceeded 7d (${watermark} -> ${now.toISOString()}); advancing window_start to ${window_start}`)
+    return { window_start, window_end, expected_watermark: watermark }
+  }
+  const endMs = Math.min(nowMs, wmMs + DAILY_REFLECTION_MAX_WINDOW_MS)
+  return { window_start: watermark, window_end: new Date(endMs).toISOString() }
+}
 import { resolvePermissionSessionTarget } from './permission-session-target.js'
 import { ModelProviderManager, imageResultToConfigFields } from './model-provider-manager.js'
 import { AgentManager } from './agent-manager.js'
@@ -6775,7 +6799,12 @@ export class AdminModule extends ModuleBase {
       || typeof params.trigger_id !== 'string' || !params.trigger_id.trim()
       || typeof params.window_start !== 'string' || typeof params.window_end !== 'string'
       || !Number.isFinite(Date.parse(params.window_start)) || !Number.isFinite(Date.parse(params.window_end))
-      || Date.parse(params.window_end) <= Date.parse(params.window_start) || Date.parse(params.window_end) > Date.now()) {
+      || Date.parse(params.window_end) <= Date.parse(params.window_start) || Date.parse(params.window_end) > Date.now()
+      || (params.expected_watermark !== undefined && (
+        typeof params.expected_watermark !== 'string'
+        || !Number.isFinite(Date.parse(params.expected_watermark))
+        || Date.parse(params.expected_watermark) >= Date.parse(params.window_start)
+      ))) {
       throw new RpcError('INVALID_PARAMS', 'Invalid daily reflection window')
     }
     const completion = (this.dailyReflectionCompletionLock ?? Promise.resolve()).catch(() => undefined).then(async () => {
@@ -6784,7 +6813,8 @@ export class AdminModule extends ModuleBase {
         throw new RpcError('FORBIDDEN', 'Schedule is not builtin daily reflection')
       }
       const watermark = schedule.watermark ?? schedule.created_at
-      if (watermark !== params.window_start && watermark !== params.window_end) {
+      const expectedBase = params.expected_watermark ?? params.window_start
+      if (watermark !== expectedBase && watermark !== params.window_end) {
         throw new RpcError('CONFLICT', 'Daily reflection watermark changed')
       }
       const status = watermark === params.window_end ? 'already_applied' as const : 'applied' as const
@@ -6893,10 +6923,7 @@ export class AdminModule extends ModuleBase {
         ...(directMaintenance || builtinDailyReflection || retiredMemoryCurate ? {
           task_type: template!.type,
         } : {}),
-        ...(builtinDailyReflection ? { reflection_window: {
-          window_start: schedule.watermark ?? schedule.created_at,
-          window_end: now.toISOString(),
-        } } : {}),
+        ...(builtinDailyReflection ? { reflection_window: buildDailyReflectionWindow(schedule.watermark ?? schedule.created_at, now) } : {}),
         ...(directMaintenance ? {
           priority: template!.priority,
           input: renderTemplateValue(template!.input) as Record<string, unknown> | undefined,
