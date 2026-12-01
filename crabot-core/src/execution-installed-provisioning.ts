@@ -39,8 +39,9 @@ const unknown = (): never => { throw new ExecutionControlError('OUTCOME_UNKNOWN'
 const systemdRuntime = '/run/systemd/system'
 const shutdownConfig = Buffer.from('[Unit]\nDefaultDependencies=no\n')
 const shutdownDropIn = (unit: string) => path.join(systemdRuntime, unit + '.d', '00-crabot-shutdown.conf')
+const helperSettings = ['MemoryMax', 'TasksMax', 'Description'] as const
 const properties = ['Id', 'LoadState', 'Transient', 'FragmentPath', 'ControlGroup', 'InvocationID', 'Job', 'Description',
-  'DefaultDependencies', 'DropInPaths', 'Before', 'Conflicts']
+  'DefaultDependencies', 'DropInPaths', 'Before', 'Conflicts', 'MemoryMax', 'TasksMax']
 function readProtected(file: string, max: number, singleLink = false): Buffer {
   const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
   try {
@@ -82,15 +83,30 @@ async function facts(unit: string): Promise<Map<string, string>> {
 async function parentFacts(role: ExecutionBackendRoleLimit, current: () => void): Promise<Map<string, string>> {
   const f = await facts(role.parent);current()
   const config = shutdownDropIn(role.parent)
+  const paths = f.get('DropInPaths')!.split(/\s+/)
+  const dropIns = new Set(paths)
   if (f.get('LoadState') !== 'loaded' || f.get('Transient') !== 'yes' || f.get('ControlGroup') !== role.cgroup_path
     || f.get('FragmentPath') !== '/run/systemd/transient/' + role.parent || !/^[a-f0-9]{32}$/.test(f.get('InvocationID') ?? '')
-    || f.get('DefaultDependencies') !== 'no' || f.get('DropInPaths') !== config
+    || f.get('DefaultDependencies') !== 'no' || dropIns.size !== paths.length || !dropIns.delete(config)
     || ['Before', 'Conflicts'].some(key => f.get(key)!.split(/\s+/).includes('shutdown.target'))) return unknown()
   try {
     protectedDirectory(path.dirname(config))
-    if (readProtected(config, shutdownConfig.length, true).equals(shutdownConfig)) return f
-  } catch { /* Unreadable or unsafe config cannot attest to the original unit. */ }
-  return unknown()
+    if (!readProtected(config, shutdownConfig.length, true).equals(shutdownConfig)) return unknown()
+    if (dropIns.size > 0) {
+      // Normal work-slot activation and reclaim update these three native runtime properties.
+      if (!/-work-slot[0-9]+\.slice$/.test(role.parent) || dropIns.size !== helperSettings.length) return unknown()
+      const directory = '/run/systemd/transient/' + role.parent + '.d'
+      protectedDirectory(directory)
+      for (const prop of helperSettings) {
+        const file = path.join(directory, '50-' + prop + '.conf')
+        if (!dropIns.delete(file)) return unknown()
+        const section = prop === 'Description' ? 'Unit' : 'Slice'
+        const contents = readProtected(file, 1024, true).toString('utf8').split('\n').filter(line => line && !line.startsWith('#')).join('\n')
+        if (contents !== '[' + section + ']\n' + prop + '=' + f.get(prop)) return unknown()
+      }
+    }
+  } catch { return unknown() }
+  return f
 }
 function kernel(role: ExecutionBackendRoleLimit, identity: LinuxExecutionResourceIdentity, maximum: number, extra = { memory_bytes: 0, pids: 0 }): void {
   const directory = '/sys/fs/cgroup' + role.cgroup_path
