@@ -118,6 +118,7 @@ import {
   type Task,
   type Schedule,
   type ScheduleScript,
+  type ScheduleScriptDeliverCondition,
   type ScheduleScriptInput,
   type ScheduleView,
   type AgentCliCredentialContext,
@@ -231,6 +232,8 @@ import {
   shouldAutoBlock,
   TASK_GOAL_BLOCKED_THRESHOLD,
 } from './task-goal.js'
+
+const SCHEDULE_SCRIPT_DELIVER_CONDITIONS = new Set<ScheduleScriptDeliverCondition>(['always', 'non_empty', 'on_error'])
 
 export const DAILY_REFLECTION_MAX_WINDOW_MS = 72 * 60 * 60 * 1000
 export const DAILY_REFLECTION_MAX_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000
@@ -6479,11 +6482,21 @@ export class AdminModule extends ModuleBase {
     if (input.deliver_result !== undefined && typeof input.deliver_result !== 'boolean') {
       throw new Error('INVALID_PARAMS')
     }
+    if (input.deliver_condition !== undefined
+      && (typeof input.deliver_condition !== 'string'
+        || !SCHEDULE_SCRIPT_DELIVER_CONDITIONS.has(input.deliver_condition))) {
+      throw new Error('INVALID_PARAMS')
+    }
+    const deliverResult = input.deliver_result ?? false
+    if (!deliverResult && input.deliver_condition !== undefined && input.deliver_condition !== 'always') {
+      throw new Error('INVALID_PARAMS')
+    }
     return {
       source: input.source,
       source_sha256: crypto.createHash('sha256').update(input.source, 'utf8').digest('hex'),
       timeout_seconds: timeout,
-      deliver_result: input.deliver_result ?? false,
+      deliver_result: deliverResult,
+      ...(deliverResult ? { deliver_condition: input.deliver_condition ?? 'always' } : {}),
     }
   }
 
@@ -6934,7 +6947,14 @@ export class AdminModule extends ModuleBase {
           input: renderTemplateValue(template.input) as Record<string, unknown> | undefined,
           tags: template.tags,
         } : {}),
-        ...(schedule.script ? { script: { ...schedule.script } } : {}),
+        ...(schedule.script ? {
+          script: {
+            ...schedule.script,
+            ...(schedule.script.deliver_result
+              ? { deliver_condition: schedule.script.deliver_condition ?? 'always' }
+              : {}),
+          },
+        } : {}),
       }
       let triggerResult: { accepted: true; task_id?: string }
       if (builtinDailyReflection) {

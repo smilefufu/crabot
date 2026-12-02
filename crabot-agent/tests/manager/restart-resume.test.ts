@@ -1020,6 +1020,44 @@ describe('Manager restart continuation', () => {
     expect(trace.getManagerEpisode(checkpoint.episodeId)?.status).toBe('completed')
   })
 
+  it('续跑带超期只读索引的任务板空闲自省，恢复后索引仍只出现一次且不落历史', async () => {
+    const old = registry({ async *stream() { await new Promise(() => {}) }, updateConfig() {} })
+    void old.getOrCreate(KEY).wakeUp({
+      wake: {
+        kind: 'workboard_idle_review',
+        overdueSummary: {
+          totalObjectives: 1,
+          totalWorkItems: 5,
+          overdueCount: 2,
+          oldest: [
+            { kind: 'work_item', id: 'w-resume-1', title: '重启前积压项', status: 'in_progress', staleDuration: '12小时' },
+          ],
+        },
+      },
+      received_at: '2026-09-06T22:05:00+08:00',
+      timezone: 'Asia/Shanghai',
+    })
+    const checkpoint = await checkpointWhere((value) => value.hasEngineMessages)
+    expect(checkpoint.transientMessageIds).toHaveLength(1)
+
+    const restored = registry({
+      async *stream(params) {
+        expect(JSON.stringify(params.messages).match(/任务板超期只读索引/g)).toHaveLength(1)
+        expect(JSON.stringify(params.messages)).toContain('重启前积压项')
+        yield* chunksFromContent([], 'end_turn')
+      },
+      updateConfig() {},
+    })
+    restored.registerResumeCheckpoints([checkpoint])
+    trace.reconcileInterruptedManagerEpisodes(new Set([checkpoint.episodeId]))
+    await restored.resumeInterruptedEpisodes()
+
+    const savedJson = JSON.stringify(await store.load(KEY))
+    expect(savedJson).not.toContain('任务板超期只读索引')
+    expect(savedJson).not.toContain('重启前积压项')
+    expect(trace.getManagerEpisode(checkpoint.episodeId)?.status).toBe('completed')
+  })
+
   it('isolates a corrupt checkpoint and fails its trace without blocking other Manager sessions', async () => {
     const old = registry({ async *stream() { await new Promise(() => {}) }, updateConfig() {} })
     void old.routeHumanMessages('feishu', 'restart-test', [message('original', 'Continue')])

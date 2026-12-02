@@ -2622,6 +2622,64 @@ describe('ManagerRegistry', () => {
       await waitForIdleReview('wechat::idle-race' as ManagerKey, calls, 3)
       const idlePrompts = calls.filter((call) => JSON.stringify(call.messages).includes('任务板中至少有一项尚未收口的工作已一小时没有更新'))
       expect(idlePrompts).toHaveLength(1)
+      registry.dispose()
+    })
+
+    it('自省触发时附带最久未更新 Top-10 只读索引与客观计数，且不注入事项正文', async () => {
+      const key = 'wechat::idle-index' as ManagerKey
+      let nowMs = Date.parse('2026-09-07T00:00:00.000Z')
+      vi.setSystemTime(new Date(nowMs))
+      const board = new ManagerWorkboardStore(join(dataDir, 'workboards'), () => new Date(nowMs).toISOString())
+      const obj = await board.createObjective(key, { title: '多事项积压目标', completion_criteria: ['清理归档'] })
+      const staleIds: string[] = []
+      for (let idx = 1; idx <= 11; idx++) {
+        nowMs += 60_000
+        vi.setSystemTime(new Date(nowMs))
+        const isBlocked = idx % 2 === 1
+        const item = await board.createWorkItem(key, obj.value.objective_id, {
+          title: idx === 1 ? '最老事项\n换行标题' : `陈旧事项-${String(idx).padStart(2, '0')}`,
+          status: isBlocked ? 'blocked' : 'in_progress',
+          current_judgement: `正文秘密判断-${idx}`,
+          next_action: `正文秘密动作-${idx}`,
+          ...(isBlocked ? { blocker: `正文秘密阻塞-${idx}` } : {}),
+        })
+        staleIds.push(item.value.work_item_id)
+      }
+      const { adapter, queue, calls } = makeAdapter()
+      queue.push({ stopReason: 'end_turn' }, { stopReason: 'end_turn' })
+      const registry = new ManagerRegistry(baseRegistryDeps({
+        adapter,
+        now: () => new Date(nowMs),
+        readCurrentWorkboard: () => board.load(key),
+      }))
+
+      await registry.routeHumanMessages('wechat', 'idle-index', [makeChannelMessage('先停一下')])
+      nowMs += HOUR_MS / 2
+      vi.setSystemTime(new Date(nowMs))
+      await vi.advanceTimersByTimeAsync(HOUR_MS / 2)
+      const freshItem = await board.createWorkItem(key, obj.value.objective_id, {
+        title: '刚新建热事项',
+        status: 'in_progress',
+        current_judgement: '刚建立继续中',
+        next_action: '立即推进',
+      })
+      nowMs += HOUR_MS / 2
+      vi.setSystemTime(new Date(nowMs))
+      await vi.advanceTimersByTimeAsync(HOUR_MS / 2)
+      await waitForIdleReview(key, calls, 2)
+
+      const tail = calls[1].messages.at(-1)?.content
+      expect(typeof tail).toBe('string')
+      expect(tail).toContain('当前活跃：共 1 个目标、12 个事项，其中 11 项已超 1 小时未更新。')
+      expect(tail).toContain(`- [事项 ${staleIds[0]}]`)
+      expect(tail).toContain('最老事项 换行标题')
+      expect(tail).not.toContain(staleIds[10])
+      expect(tail).not.toContain(freshItem.value.work_item_id)
+      expect(tail).toContain('另有 1 项超期未列出')
+      expect(tail).not.toContain('正文秘密判断-')
+      expect(tail).not.toContain('正文秘密动作-')
+      expect(tail).not.toContain('正文秘密阻塞-')
+      registry.dispose()
     })
   })
 

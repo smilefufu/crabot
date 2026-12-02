@@ -5,6 +5,8 @@ import type { Schedule } from '../../types'
 import {
   buildScheduleTargetSession,
   buildScheduleUpdateData,
+  formatScriptDeliveryLabel,
+  formToPayload,
   scheduleToForm,
 } from './ScheduleList'
 
@@ -86,5 +88,59 @@ describe('script Schedule form', () => {
       task_template: { title: '查看 Worker 状态' },
       script: null,
     })
+  })
+
+  it('round-trips scriptDeliveryMode across none, always, non_empty, on_error, and legacy schedules', () => {
+    const legacyAlways = scheduleToForm(SCRIPT_SCHEDULE)
+    expect(legacyAlways.scriptDeliveryMode).toBe('always')
+    expect(formToPayload(legacyAlways, []).script).toEqual({
+      source: 'echo ok',
+      timeout_seconds: 45,
+      deliver_result: true,
+      deliver_condition: 'always',
+    })
+
+    const nonEmptyForm = scheduleToForm({
+      ...SCRIPT_SCHEDULE,
+      script: { ...SCRIPT_SCHEDULE.script!, deliver_result: true, deliver_condition: 'non_empty' },
+    })
+    expect(nonEmptyForm.scriptDeliveryMode).toBe('non_empty')
+    expect(buildScheduleUpdateData(nonEmptyForm, SCRIPT_SCHEDULE).script).toEqual({
+      source: 'echo ok',
+      timeout_seconds: 45,
+      deliver_result: true,
+      deliver_condition: 'non_empty',
+    })
+
+    const onErrorForm = scheduleToForm({
+      ...SCRIPT_SCHEDULE,
+      script: { ...SCRIPT_SCHEDULE.script!, deliver_result: true, deliver_condition: 'on_error' },
+    })
+    expect(onErrorForm.scriptDeliveryMode).toBe('on_error')
+    expect(formToPayload(onErrorForm, []).script).toEqual({
+      source: 'echo ok',
+      timeout_seconds: 45,
+      deliver_result: true,
+      deliver_condition: 'on_error',
+    })
+
+    const noneForm = scheduleToForm({
+      ...SCRIPT_SCHEDULE,
+      script: { ...SCRIPT_SCHEDULE.script!, deliver_result: false },
+    })
+    expect(noneForm.scriptDeliveryMode).toBe('none')
+    expect(formToPayload(noneForm, []).script).toEqual({
+      source: 'echo ok',
+      timeout_seconds: 45,
+      deliver_result: false,
+    })
+  })
+
+  it('formats script delivery summary labels including legacy fallback', () => {
+    expect(formatScriptDeliveryLabel({ deliver_result: false })).toBe('不投递')
+    expect(formatScriptDeliveryLabel({ deliver_result: true })).toBe('投递(始终)')
+    expect(formatScriptDeliveryLabel({ deliver_result: true, deliver_condition: 'always' })).toBe('投递(始终)')
+    expect(formatScriptDeliveryLabel({ deliver_result: true, deliver_condition: 'non_empty' })).toBe('投递(非空/异常)')
+    expect(formatScriptDeliveryLabel({ deliver_result: true, deliver_condition: 'on_error' })).toBe('投递(仅异常)')
   })
 })

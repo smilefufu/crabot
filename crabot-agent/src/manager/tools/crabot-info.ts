@@ -17,6 +17,7 @@
 
 import { defineTool } from '../../engine/index.js'
 import type { ToolCallContext, ToolDefinition } from '../../engine/index.js'
+import type { ScheduleScriptDeliverCondition } from '../../schedule-script-runner.js'
 import type { ResolvedPermissions } from '../../types.js'
 import type { MasterAuthorization } from '../principal.js'
 import { stringifyPermissionAwareness } from './permission-awareness.js'
@@ -37,6 +38,7 @@ interface ManagerScheduleView {
     readonly source_sha256: string
     readonly timeout_seconds: number
     readonly deliver_result: boolean
+    readonly deliver_condition?: ScheduleScriptDeliverCondition
     readonly source?: string
   }
   readonly [key: string]: unknown
@@ -296,16 +298,36 @@ function managerInstruction(value: unknown): {
   }
 }
 
-function managerScript(value: unknown): { source: string; timeout_seconds?: number; deliver_result?: boolean } {
+function managerScript(value: unknown): {
+  source: string
+  timeout_seconds?: number
+  deliver_result?: boolean
+  deliver_condition?: ScheduleScriptDeliverCondition
+} {
   const script = asRecord(value)
   if (Object.prototype.hasOwnProperty.call(script, 'source_sha256')) {
     throw new Error('script 不接受 source_sha256')
   }
   if (typeof script.source !== 'string') throw new Error('script.source 必填且为字符串')
+  if (script.deliver_result !== undefined && typeof script.deliver_result !== 'boolean') {
+    throw new Error('script.deliver_result 必须为布尔值')
+  }
+  if (script.deliver_condition !== undefined
+    && script.deliver_condition !== 'always'
+    && script.deliver_condition !== 'non_empty'
+    && script.deliver_condition !== 'on_error') {
+    throw new Error("script.deliver_condition 必须是 'always' | 'non_empty' | 'on_error'")
+  }
+  if ((script.deliver_result ?? false) === false
+    && script.deliver_condition !== undefined
+    && script.deliver_condition !== 'always') {
+    throw new Error('script.deliver_condition 为 non_empty/on_error 时必须设置 deliver_result=true')
+  }
   return {
     source: script.source,
     ...(script.timeout_seconds === undefined ? {} : { timeout_seconds: script.timeout_seconds as number }),
-    ...(script.deliver_result === undefined ? {} : { deliver_result: script.deliver_result as boolean }),
+    ...(script.deliver_result === undefined ? {} : { deliver_result: script.deliver_result }),
+    ...(script.deliver_condition === undefined ? {} : { deliver_condition: script.deliver_condition }),
   }
 }
 
@@ -476,6 +498,11 @@ export function buildCrabotInfoTools(deps: CrabotInfoToolsDeps): ToolDefinition[
       source: { type: 'string' },
       timeout_seconds: { type: 'number' },
       deliver_result: { type: 'boolean' },
+      deliver_condition: {
+        type: 'string',
+        enum: ['always', 'non_empty', 'on_error'],
+        description: '仅 deliver_result=true 时生效：always(默认)/non_empty(仅stdout非空白或异常)/on_error(仅异常)',
+      },
     },
     required: ['source'],
   }

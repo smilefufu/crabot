@@ -35,6 +35,9 @@ const SCHEDULE_SCRIPT_LAUNCHER_SOURCE = [
   "child.once('exit', (code, signal) => { for (const current of signals) process.removeAllListeners(current); if (signal) { try { process.kill(process.pid, signal) } catch { process.exit(128) } } else process.exit(code === null ? 1 : code) })",
 ].join(';')
 
+export type ScheduleScriptDeliverCondition = 'always' | 'non_empty' | 'on_error'
+export type ScheduleScriptDeliverySkipReason = 'empty_output' | 'succeeded_on_error'
+
 export interface ScheduleScriptRun {
   scheduleId: string
   triggerId: string
@@ -43,6 +46,7 @@ export interface ScheduleScriptRun {
   sourceSha256: string
   timeoutSeconds: number
   deliverResult: boolean
+  deliverCondition?: ScheduleScriptDeliverCondition
   targetSession: { channel_id: string; session_id: string; type: 'private' | 'group' }
   creatorFriendId?: string
   isBuiltin?: boolean
@@ -133,6 +137,20 @@ function appendTail(current: Buffer, chunk: Buffer): Buffer {
   let start = combined.length - DELIVERY_TAIL_BYTES
   while (start < combined.length && (combined[start] & 0xc0) === 0x80) start += 1
   return combined.subarray(start)
+}
+
+function evaluateDelivery(
+  deliverResult: boolean,
+  deliverCondition: ScheduleScriptDeliverCondition | undefined,
+  outcomeStatus: 'succeeded' | 'failed' | 'interrupted',
+  stdoutHasNonWhitespace: boolean,
+): { shouldDeliver: boolean; skipReason?: ScheduleScriptDeliverySkipReason } {
+  if (!deliverResult) return { shouldDeliver: false }
+  const condition = deliverCondition ?? 'always'
+  if (condition === 'always') return { shouldDeliver: true }
+  if (outcomeStatus !== 'succeeded') return { shouldDeliver: true }
+  if (condition === 'on_error') return { shouldDeliver: false, skipReason: 'succeeded_on_error' }
+  return stdoutHasNonWhitespace ? { shouldDeliver: true } : { shouldDeliver: false, skipReason: 'empty_output' }
 }
 
 function classifyOutcome(outcome: HostProcessOutcome): {
@@ -226,6 +244,9 @@ export class ScheduleScriptRunner {
 
     const abort = new AbortController()
     let outputTail: Buffer<ArrayBufferLike> = Buffer.alloc(0)
+    const stdoutDecoder = new TextDecoder('utf-8')
+    let stdoutHasNonWhitespace = false
+    let sawStdoutChunk = false
     let markerPath: string | undefined
     let admissionSettled = false
     let admissionAccepted = false
@@ -262,7 +283,13 @@ export class ScheduleScriptRunner {
         stdoutBytes: OUTPUT_LIMIT_BYTES,
         stderrBytes: OUTPUT_LIMIT_BYTES,
       },
-      onStdoutChunk: (chunk) => { outputTail = appendTail(outputTail, chunk) },
+      onStdoutChunk: (chunk) => {
+        sawStdoutChunk = true
+        outputTail = appendTail(outputTail, chunk)
+        if (!stdoutHasNonWhitespace && /\S/.test(stdoutDecoder.decode(chunk, { stream: true }))) {
+          stdoutHasNonWhitespace = true
+        }
+      },
       onStderrChunk: (chunk) => { outputTail = appendTail(outputTail, chunk) },
       beforeStdin: async (child: ChildProcess) => {
         try {
@@ -290,8 +317,22 @@ export class ScheduleScriptRunner {
     const completion = processRun.then(async (outcome) => {
       resourceCleanupUnknown = outcome.resources?.cleanup === 'unknown'
       if (!admissionSettled) settleAdmission(new Error('Schedule script admission failed'))
+      if (!stdoutHasNonWhitespace) {
+        if (sawStdoutChunk) {
+          if (/\S/.test(stdoutDecoder.decode())) stdoutHasNonWhitespace = true
+        } else if (outcome.stdoutBytes > 0 && /\S/.test(outcome.stdout)) {
+          stdoutHasNonWhitespace = true
+        }
+      }
       const endedAt = new Date().toISOString()
       const classified = classifyOutcome(outcome)
+      const deliveryDecision = evaluateDelivery(
+        run.deliverResult,
+        run.deliverCondition,
+        classified.status,
+        stdoutHasNonWhitespace,
+      )
+      const willDeliver = admissionAccepted && deliveryDecision.shouldDeliver
       this.deps.traceStore.endSpan(trace.trace_id, executionSpan.span_id, classified.status === 'succeeded' ? 'completed' : 'failed', {
         outcome: classified.status,
         ended_at: endedAt,
@@ -301,10 +342,11 @@ export class ScheduleScriptRunner {
         ...(outcome.resources ? { resource_result: outcome.resources } : {}),
         stdout_bytes: outcome.stdoutBytes,
         stderr_bytes: outcome.stderrBytes,
-        ...(run.deliverResult ? { output_tail: outputTail.toString('utf8') } : {}),
+        ...(admissionAccepted && deliveryDecision.skipReason ? { delivery_skipped: deliveryDecision.skipReason } : {}),
+        ...(willDeliver ? { output_tail: outputTail.toString('utf8') } : {}),
       })
 
-      const deliverySpan = admissionAccepted && run.deliverResult
+      const deliverySpan = willDeliver
         ? this.deps.traceStore.startSpan(trace.trace_id, {
             type: 'schedule_result_delivery',
             details: {
