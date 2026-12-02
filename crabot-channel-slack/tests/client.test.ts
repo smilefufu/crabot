@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 const state = vi.hoisted(() => ({ handlers: new Map<string, Function>(), call: vi.fn(), start: vi.fn(), stop: vi.fn(), webOptions: {} as any, socketOptions: {} as any }))
-vi.mock('@slack/web-api', () => ({ LogLevel: { ERROR: 'error' }, WebClient: class {
+vi.mock('@slack/web-api', () => ({ LogLevel: { ERROR: 'error', WARN: 'warn' }, WebClient: class {
   constructor(_token: string, options: unknown) { state.webOptions = options }
   apiCall = state.call
 } }))
@@ -69,6 +69,89 @@ describe('Slack official SDK boundary',()=>{
     state.call.mockRejectedValueOnce(new Error('ECONNRESET token=xoxb-secret'))
     await expect(client.call('chat.postMessage',{channel:'C1',text:'x'})).rejects.toMatchObject({code:'CHANNEL_SEND_FAILED',message:expect.not.stringMatching(/ECONNRESET|secret/)})
     expect(state.call).toHaveBeenCalledOnce()
+  })
+  it('logs sanitized socket lifecycle transitions and resets connected on close', () => {
+    const client = new SlackClient('xoxb-secret', 'xapp-secret')
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const proxy = vi.spyOn(proxyManager, 'getProxyUrl').mockReturnValue('http://user:password@127.0.0.1:7890/private?secret=1')
+    try {
+      state.handlers.get('connected')!()
+      expect(client.connected).toBe(true)
+      expect(log).toHaveBeenCalledWith('[Slack] Socket connected (proxy=http://127.0.0.1:7890)')
+      state.handlers.get('reconnecting')!()
+      expect(warn).toHaveBeenCalledWith('[Slack] Socket reconnecting (proxy=http://127.0.0.1:7890)')
+      state.handlers.get('connected')!()
+      state.handlers.get('close')!()
+      expect(client.connected).toBe(false)
+      expect(warn).toHaveBeenCalledWith('[Slack] Socket closed (proxy=http://127.0.0.1:7890)')
+      state.handlers.get('disconnected')!()
+      expect(warn).toHaveBeenCalledWith('[Slack] Socket disconnected (proxy=http://127.0.0.1:7890)')
+    } finally { log.mockRestore(); warn.mockRestore(); proxy.mockRestore() }
+  })
+  it('routes SDK warn/error logs through sanitized logger without exposing tokens or URLs', () => {
+    new SlackClient('xoxb-secret', 'xapp-secret')
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      state.socketOptions.logger.warn('Stalled on wss://wss-primary.slack.com/link?ticket=s3cr3t xapp-1-abc\nnextline token=xyz Bearer my-secret')
+      state.socketOptions.logger.error(Object.assign(new Error('bad xoxb-999 https://slack.com/api?secret=1'), { code: 'ECONNRESET' }))
+      expect(warn).toHaveBeenCalledWith('[Slack] SDK warn: Stalled on [redacted-url] [redacted-token] nextline [redacted] Bearer [redacted-token]')
+      expect(error).toHaveBeenCalledWith('[Slack] SDK error: ECONNRESET: bad [redacted-token] [redacted-url]')
+      state.webOptions.logger.warn('should stay silent')
+      expect(warn).toHaveBeenCalledTimes(1)
+    } finally { warn.mockRestore(); error.mockRestore() }
+  })
+  it('wraps only websocket upgrade handlers to track and destroy sockets/upgrades on disconnect', async () => {
+    const client = new SlackClient('xoxb-secret', 'xapp-secret')
+    class CustomHandler {
+      tag = 'proto-ok'
+      observedTag?: string
+      onConnect(_abort: (err?: Error) => void) {}
+      onUpgrade(_status: number, _headers: unknown, _socket: unknown) { this.observedTag = this.tag }
+    }
+    const plainHandler = { onConnect: vi.fn(), onError: vi.fn() }
+    const classHandler = new CustomHandler()
+    const abortPending = vi.fn()
+    const fakeSocket = {
+      destroyed: false,
+      once: vi.fn(),
+      destroy: vi.fn(function (this: { destroyed: boolean }) { this.destroyed = true }),
+    }
+    const dispatcher = { dispatch: vi.fn() }
+    const current = vi.spyOn(proxyManager, 'getDispatcher').mockReturnValue(dispatcher as never)
+    try {
+      state.socketOptions.dispatcher.dispatch({ origin: 'https://slack.com', path: '/api', method: 'POST' }, plainHandler)
+      expect(dispatcher.dispatch).toHaveBeenLastCalledWith(expect.anything(), plainHandler)
+
+      state.socketOptions.dispatcher.dispatch({ origin: 'https://wss.slack.com', path: '/link', method: 'GET', upgrade: 'websocket' }, classHandler)
+      const wrappedClass = dispatcher.dispatch.mock.calls[1][1]
+      expect(wrappedClass).not.toBe(classHandler)
+      wrappedClass.onConnect(vi.fn())
+      wrappedClass.onUpgrade(101, [], fakeSocket)
+      expect(classHandler.observedTag).toBe('proto-ok')
+      state.handlers.get('close')!()
+      expect(fakeSocket.destroy).toHaveBeenCalledOnce()
+
+      state.socketOptions.dispatcher.dispatch({ origin: 'https://wss.slack.com', path: '/link', method: 'GET', upgrade: 'websocket' }, plainHandler)
+      const wrappedPlain = dispatcher.dispatch.mock.calls[2][1]
+      wrappedPlain.onConnect(abortPending)
+      state.handlers.get('disconnected')!()
+      expect(abortPending).toHaveBeenCalledOnce()
+    } finally {
+      current.mockRestore()
+      await client.stop()
+    }
+  })
+  it('times out stalled socket start after connectTimeoutMs and invokes stop cleanly', async () => {
+    state.start.mockImplementationOnce(() => new Promise(() => {}))
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const client = new SlackClient('xoxb-secret', 'xapp-secret', { connectTimeoutMs: 25 })
+      await expect(client.start(vi.fn())).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
+      expect(state.stop).toHaveBeenCalledOnce()
+      expect(errSpy).toHaveBeenCalledWith(expect.stringContaining('[Slack] Socket start timed out after 25ms'))
+    } finally { errSpy.mockRestore() }
   })
 })
 
