@@ -94,7 +94,11 @@ import { WorkerOperationStore } from './workers/operations/store.js'
 import { resolveUserLevelBinary } from './workers/cli-binary.js'
 import { UserLevelInstaller } from './workers/install/user-level-installer.js'
 import { GrandfatherBootstrapStore } from './workers/operations/bootstrap.js'
-import { ScheduleScriptRunner, type ScheduleScriptDelivery } from './schedule-script-runner.js'
+import {
+  ScheduleScriptRunner,
+  type ScheduleScriptDeliverCondition,
+  type ScheduleScriptDelivery,
+} from './schedule-script-runner.js'
 
 function sanitizeWorkerOperationError(error: unknown): string {
   return (error instanceof Error ? error.message : String(error))
@@ -567,6 +571,7 @@ export interface TriggerScheduleParams {
     source_sha256: string
     timeout_seconds: number
     deliver_result: boolean
+    deliver_condition?: ScheduleScriptDeliverCondition
   }
   is_builtin?: boolean
 }
@@ -3880,9 +3885,15 @@ export class UnifiedAgent extends ModuleBase {
     }
     if (params.script) {
       const hash = createHash('sha256').update(params.script.source, 'utf8').digest('hex')
+      const cond = params.script.deliver_condition
+      const validCondition = cond === undefined || cond === 'always' || cond === 'non_empty' || cond === 'on_error'
+      const validCombination = typeof params.script.deliver_result === 'boolean'
+        && validCondition
+        && (params.script.deliver_result || cond === undefined || cond === 'always')
       if (hash !== params.script.source_sha256
         || !Number.isInteger(params.script.timeout_seconds)
-        || params.script.timeout_seconds < 1 || params.script.timeout_seconds > 600) {
+        || params.script.timeout_seconds < 1 || params.script.timeout_seconds > 600
+        || !validCombination) {
         throw new RpcError('INVALID_PARAMS', 'Schedule script snapshot is invalid', {
           disable_schedule: false,
           reason: 'invalid script snapshot',
@@ -4012,6 +4023,7 @@ export class UnifiedAgent extends ModuleBase {
       sourceSha256: script.source_sha256,
       timeoutSeconds: script.timeout_seconds,
       deliverResult: script.deliver_result,
+      ...(script.deliver_condition ? { deliverCondition: script.deliver_condition } : {}),
       targetSession: params.target_session,
       creatorFriendId: params.creator_friend_id,
       isBuiltin: params.is_builtin,

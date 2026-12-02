@@ -303,6 +303,52 @@ describe('buildCrabotInfoTools', () => {
       expect((await trigger.call({ schedule_id: 'builtin-1' }, {})).isError).toBe(true)
       expect(resolveCount).toBe(4)
     })
+
+    it('脚本 deliver_condition 透传并校验与 deliver_result 的组合', async () => {
+      const existing = {
+        id: 'script-cond-1', target_session: PRIVATE_TARGET, creator_friend_id: 'friend-1',
+        script: { source_sha256: 'hash', timeout_seconds: 120, deliver_result: true, deliver_condition: 'always' as const },
+      }
+      const callAdmin = makeCallAdmin({
+        create_schedule: (params) => ({ schedule: params }),
+        get_schedule: () => ({ schedule: existing }),
+        update_schedule: (params) => ({ schedule: params }),
+      })
+      const tools = buildCrabotInfoTools({ callAdmin, schedule: scheduleContext() })
+      const create = tools.find((item) => item.name === 'create_schedule')!
+      const update = tools.find((item) => item.name === 'update_schedule')!
+
+      const created = await create.call({
+        name: 'poll', trigger: { type: 'interval', seconds: 30 },
+        script: { source: 'echo hi', deliver_result: true, deliver_condition: 'non_empty' },
+      }, {})
+      expect(created.isError).toBe(false)
+      expect(JSON.parse(created.output).schedule.script).toMatchObject({
+        deliver_result: true, deliver_condition: 'non_empty',
+      })
+
+      const updated = await update.call({
+        schedule_id: 'script-cond-1',
+        script: { source: 'echo hi', deliver_result: true, deliver_condition: 'on_error' },
+      }, {})
+      expect(updated.isError).toBe(false)
+      expect(JSON.parse(updated.output).schedule.script).toMatchObject({
+        deliver_result: true, deliver_condition: 'on_error',
+      })
+
+      expect((await create.call({
+        name: 'bad1', trigger: { type: 'interval', seconds: 30 },
+        script: { source: 'echo hi', deliver_condition: 'non_empty' },
+      }, {})).isError).toBe(true)
+      expect((await create.call({
+        name: 'bad2', trigger: { type: 'interval', seconds: 30 },
+        script: { source: 'echo hi', deliver_result: false, deliver_condition: 'on_error' },
+      }, {})).isError).toBe(true)
+      expect((await create.call({
+        name: 'bad3', trigger: { type: 'interval', seconds: 30 },
+        script: { source: 'echo hi', deliver_result: true, deliver_condition: 'bogus' },
+      }, {})).isError).toBe(true)
+    })
   })
 
   describe('get_config_summary', () => {

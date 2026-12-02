@@ -15,6 +15,8 @@ import type {
   Schedule,
   ScheduleTrigger,
   ScheduleTriggerType,
+  ScheduleScript,
+  ScheduleScriptDeliverCondition,
   ScheduleScriptInput,
   ScheduleTaskTemplate,
   ChannelInstance,
@@ -96,13 +98,29 @@ interface ScheduleFormState {
   taskTags: string
   scriptSource: string
   scriptTimeoutSeconds: string
-  scriptDeliverResult: boolean
+  scriptDeliveryMode: ScriptDeliveryMode
   /** 目标 channel id；空串表示未配置 */
   targetChannelId: string
   /** 目标 session id；空串表示未配置 */
   targetSessionId: string
   /** 从选中 session 自动派生，UI 不暴露给用户编辑 */
   targetSessionType: '' | 'private' | 'group'
+}
+
+export type ScriptDeliveryMode = 'none' | ScheduleScriptDeliverCondition
+
+export function formatScriptDeliveryLabel(
+  script: Pick<ScheduleScript, 'deliver_result' | 'deliver_condition'>,
+): string {
+  if (!script.deliver_result) return '不投递'
+  switch (script.deliver_condition) {
+    case 'non_empty':
+      return '投递(非空/异常)'
+    case 'on_error':
+      return '投递(仅异常)'
+    default:
+      return '投递(始终)'
+  }
 }
 
 const EMPTY_FORM: ScheduleFormState = {
@@ -121,7 +139,7 @@ const EMPTY_FORM: ScheduleFormState = {
   taskTags: '',
   scriptSource: '',
   scriptTimeoutSeconds: '120',
-  scriptDeliverResult: false,
+  scriptDeliveryMode: 'none',
   targetChannelId: '',
   targetSessionId: '',
   targetSessionType: '',
@@ -188,7 +206,10 @@ export function formToPayload(
         script: {
           source: form.scriptSource,
           timeout_seconds: Number(form.scriptTimeoutSeconds),
-          deliver_result: form.scriptDeliverResult,
+          deliver_result: form.scriptDeliveryMode !== 'none',
+          ...(form.scriptDeliveryMode !== 'none'
+            ? { deliver_condition: form.scriptDeliveryMode }
+            : {}),
         } satisfies ScheduleScriptInput,
       }
 
@@ -241,7 +262,9 @@ export function scheduleToForm(s: Schedule): ScheduleFormState {
     taskTags: task?.tags.join(', ') ?? '',
     scriptSource: s.script?.source ?? '',
     scriptTimeoutSeconds: String(s.script?.timeout_seconds ?? 120),
-    scriptDeliverResult: s.script?.deliver_result ?? false,
+    scriptDeliveryMode: !s.script?.deliver_result
+      ? 'none'
+      : (s.script.deliver_condition ?? 'always'),
     targetChannelId: s.target_session?.channel_id ?? '',
     targetSessionId: s.target_session?.session_id ?? '',
     targetSessionType: s.target_session?.type ?? '',
@@ -745,14 +768,19 @@ export const ScheduleList: React.FC = () => {
                       onChange={e => updateForm({ scriptTimeoutSeconds: e.target.value })}
                     />
                   </div>
-                  <label style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', marginTop: '1.25rem' }}>
-                    <input
-                      type="checkbox"
-                      checked={form.scriptDeliverResult}
-                      onChange={e => updateForm({ scriptDeliverResult: e.target.checked })}
-                    />
-                    <span style={{ fontSize: '0.85rem' }}>将执行结果投递给 Manager</span>
-                  </label>
+                  <div>
+                    <label style={labelStyle}>结果投递</label>
+                    <select
+                      className="select"
+                      value={form.scriptDeliveryMode}
+                      onChange={e => updateForm({ scriptDeliveryMode: e.target.value as ScriptDeliveryMode })}
+                    >
+                      <option value="none">不投递</option>
+                      <option value="always">始终投递</option>
+                      <option value="non_empty">仅非空输出或异常时投递</option>
+                      <option value="on_error">仅异常时投递</option>
+                    </select>
+                  </div>
                 </div>
                 {editingSchedule?.script && (
                   <div className="mono" style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '0.5rem' }}>
@@ -1021,7 +1049,7 @@ export const ScheduleList: React.FC = () => {
                     <div className="sched-stat">
                       <span className="sched-stat-label">脚本</span>
                       <span className="sched-stat-value mono" style={{ fontSize: '0.75rem' }}>
-                        {s.script.source_sha256.slice(0, 12)} · {s.script.timeout_seconds}s · {s.script.deliver_result ? '投递结果' : '不投递'}
+                        {s.script.source_sha256.slice(0, 12)} · {s.script.timeout_seconds}s · {formatScriptDeliveryLabel(s.script)}
                       </span>
                     </div>
                   )}
