@@ -1,5 +1,18 @@
 # Crabot 项目进度
 
+### Slack Socket 生命周期脱敏日志与代理断连/卡死恢复（2026-12-02，PR #276，已合并，未部署）
+
+- 修复 Slack Socket Mode 在代理环境与断连/卡死场景下的状态残留与日志泄露（`crabot-channel-slack/src/slack-client.ts`，merge `0b95c00d`）：新增脱敏 `socketLogger`（`LogLevel.WARN`）、仅记录 origin 的生命周期日志，并在 `close` 事件时重置 `connected`。
+- 新增 upgrade-only `Proxy` socket/abort 跟踪、`connectTimeoutMs`/`reconnectTimeoutMs` 握手看门狗，以及 `stop()` clean-first 500ms 兜底终止逻辑。
+- 验证：`crabot-channel-slack` `tsc` 构建通过；`tests/client.test.ts`（16/16）、`tests/proxy-socket.test.ts`（4/4）、`tests/sdk-reconnect.test.ts`（4/4）及全部可运行文件 14/14（145/145）通过（仅限 Windows 用例 1 文件/5 用例跳过；未改动的 `tests/proxy-https.test.ts:42` 存在 Node v24.10.0 基线既有 `ERR_STREAM_WRITE_AFTER_END`）。
+
+### 派工复核后台异步化、失败直放行与 Manager 流式/待回复修复（2026-12-02，PR #275，已合并，未部署）
+
+- `delegation_review` 改为后台异步复核与失败直放行（merge `b63c153d`）：`spawn_worker`/`send_to_worker` 立即返回 `review_pending`，后台复核按 `retryPolicy`（`maxRetries: 1`、`disableConnectionRecovery: true`）执行；技术故障直放行后显式唤醒 Manager 并附报错状态，语义拒绝保持不派发并沿用会话级熔断。
+- 新增 `cancel_pending_delegation` 核心工具与两阶段 `pending-delegations.json`（`reviewing`/`dispatching`），`recoverInterruptedDelegations()` 通过 `inFlight`/`ownedReviewIds`/`recentSettled` 跳过本进程在途或刚结算任务防误扫；写入独立 `delegation-review-<reviewId>` 后台 trace，Admin Web 保留展示 `failed_open`；同步包含 Manager 流式心跳与待回复（`pending-reply`）边界修复。
+- 协议：Agent v3.23.6；spec `2026-12-02-delegation-review-async-fail-open-design.md`（`crabot-docs` `3e8670e`）及 `2026-12-01-manager-pending-reply-edge-gaps-design.md`。
+- 验证：合并 `origin/main` 与 `c6a7ad60` 后 `tsc --noEmit` 通过、`delegation-review.test.ts` 15/15 通过；合并前已通过 Web build / `ManagerActivity.test.tsx`（5/5）、`tool-face.test.ts`（90/90）、agent 16 套 Vitest（431/431）及 `registry.test.ts`/`call-non-streaming.test.ts` 定向用例。
+
 ### 桌面包 desktop.41-local 构建并部署本机（2026-12-02，main `536d1f5e`，已安装）
 
 - 内容：包含 PR #274（脚本计划 `deliver_condition` 条件投递）与 PR #273（工作看板日常清洁与空闲复盘聚焦）。
