@@ -253,6 +253,8 @@ interface Assembly {
   readonly managerKeyFor: (key: ManagerKey) => ManagerKey
 }
 
+const activeRegistries: ManagerRegistry[] = []
+
 async function setupAssembly(opts: AssemblyOptions): Promise<Assembly> {
   const ledgersDir = join(opts.dataDir, 'ledgers')
   const workspacesRoot = join(opts.dataDir, 'workspaces')
@@ -398,6 +400,7 @@ async function setupAssembly(opts: AssemblyOptions): Promise<Assembly> {
   }
 
   const registry = new ManagerRegistry(registryDeps)
+  activeRegistries.push(registry)
 
   return { registry, harness, ledger, store, events, toolCallLog, rpcCalls, builtinConfigQueue, managerKeyFor }
 }
@@ -414,6 +417,10 @@ describe('manager-integration（P4 Task 10：真实 ManagerRegistry + 真实 Wor
   })
 
   afterEach(async () => {
+    for (const registry of activeRegistries.splice(0)) {
+      await registry.waitForPendingDelegations().catch(() => {})
+      registry.dispose()
+    }
     await fs.rm(dataDir, { recursive: true, force: true })
   })
 
@@ -804,6 +811,7 @@ describe('manager-integration（P4 Task 10：真实 ManagerRegistry + 真实 Wor
       const episode1 = await assembly.registry.routeHumanMessages('wechat', 'sess-say', [makeChannelMessage('帮我做个方案选型')])
       expect(episode1.outcome).toBe('completed')
 
+      await assembly.registry.waitForPendingDelegations(key)
       const [worker] = await assembly.harness.listWorkers(assembly.managerKeyFor(key))
       // 等**事件**本身出现，不是等台账转 idle——回合边界的唤醒是 durable 通道的
       // turn_completed（persist + 异步投递），盯台账会在事件到达前抢跑。
@@ -933,6 +941,7 @@ describe('manager-integration（P4 Task 10：真实 ManagerRegistry + 真实 Wor
       ])
       expect(episode1.outcome).toBe('completed')
 
+      await assembly.registry.waitForPendingDelegations(key)
       const [worker] = await assembly.harness.listWorkers(assembly.managerKeyFor(key))
       const findExitedEvent = () => findWorkerExitedEvent(assembly.events, worker.worker_id)
       await waitUntil(() => findExitedEvent() !== undefined)

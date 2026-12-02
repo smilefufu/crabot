@@ -77,6 +77,9 @@ class CliLikeAdapter implements WorkerAdapter {
     return { kind: 'live_terminal' as const, text: this.terminalText, captured_at: '2026-08-19T00:00:00.000Z' }
   }
   /** 真实 adapter 的三源判定在这四例里全部落在 else 兜底 running——桩照此固定。 */
+  setState(h: IncarnationHandle, state: WorkerContractState): void {
+    this.states.set(handleKey(h), state)
+  }
   async state(h: IncarnationHandle): Promise<WorkerContractState> {
     return this.states.get(handleKey(h)) ?? 'exited'
   }
@@ -163,6 +166,7 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  vi.restoreAllMocks()
   await fs.rm(dataDir, { recursive: true, force: true })
 })
 
@@ -477,5 +481,119 @@ describe('finite Output wait contract', () => {
     })
     await f.harness.sweepLiveness()
     expect(wakeEvents(f.workerId)).toHaveLength(0)
+  })
+})
+
+describe('WorkerHarness.sweepLiveness performance & closed notification invariants', () => {
+  it('delivers pending notifications even for closed workers while skipping repeated unchanged store/ledger scans', async () => {
+    const adapter = new CliLikeAdapter('builtin')
+    const ledger = new LedgerStore(join(dataDir, 'ledgers'))
+    const workspacesRoot = join(dataDir, 'workspaces')
+    await fs.mkdir(workspacesRoot, { recursive: true })
+    const workersDir = join(dataDir, 'workers')
+    const notifications: HarnessEvent[] = []
+    const harness = new WorkerHarness({
+      adapters: new Map([[adapter.implId, adapter]]),
+      defaultImpl: adapter.implId,
+      ledger,
+      workspaces: new WorkspaceManager(workspacesRoot),
+      workersDir,
+      now,
+      onEvent: (e): HarnessEventDelivery => {
+        events.push(e)
+        return { consumed: true }
+      },
+      onOperationNotification: async (_managerKey, event) => {
+        notifications.push(event)
+        return { consumed: true }
+      },
+    })
+
+    const wClosed = await harness.spawnWorker(spawnParams({ title: '已收工待通知' }))
+    const wRunning = await harness.spawnWorker(spawnParams({ title: '运行中' }))
+    await harness.killWorker(wClosed.worker_id, 'done')
+    notifications.length = 0
+
+    // Persist a pending native activity notification on a closed worker (restart crash window).
+    const nativeActivityStore = (harness as unknown as {
+      nativeActivityStore: import('../../../src/workers/harness/native-activity-store').NativeActivityStore
+    }).nativeActivityStore
+    await nativeActivityStore.record({
+      worker_id: wClosed.worker_id,
+      manager_key: wClosed.manager_key,
+      incarnation_id: wClosed.incarnations[0].incarnation_id,
+      impl: 'builtin',
+      seq: 1,
+      activity_from: 'o1',
+      activity_through: 'o2',
+      preview: 'final turn',
+      event: { worker_id: wClosed.worker_id, seq: 1, kind: 'turn_completed', detail: { text: 'final turn' }, ts: now() },
+    })
+
+    // 1st sweep delivers & marks consumed (writing wClosed's native-activity.json);
+    // 2nd sweep primes caches for the post-consumption file versions.
+    await harness.sweepLiveness()
+    expect(notifications.some(e => e.worker_id === wClosed.worker_id && e.kind === 'turn_completed')).toBe(true)
+    await harness.sweepLiveness()
+
+    const listAllSpy = vi.spyOn(ledger, 'listAllWorkers')
+    const readFileSpy = vi.spyOn(fs, 'readFile')
+    listAllSpy.mockClear()
+    readFileSpy.mockClear()
+
+    clockMs += 5 * MINUTE
+    await harness.sweepLiveness()
+
+    expect(listAllSpy).toHaveBeenCalledTimes(1)
+    const storeReads = readFileSpy.mock.calls
+      .map(call => String(call[0]))
+      .filter(file => /(?:native-activity|control-operations|input-deliveries|query-receipts)\.json$/.test(file))
+    expect(storeReads).toEqual([])
+    expect(wakeEvents(wRunning.worker_id)).toHaveLength(0)
+  })
+
+  it('reconcileContinuationCandidates skips closed workers before requestGuard.load while still evicting excluded idle workers', async () => {
+    const adapter = new CliLikeAdapter('builtin')
+    const ledger = new LedgerStore(join(dataDir, 'ledgers'))
+    const workspacesRoot = join(dataDir, 'workspaces')
+    await fs.mkdir(workspacesRoot, { recursive: true })
+    const loadedWorkerIds: string[] = []
+    const harness = new WorkerHarness({
+      adapters: new Map([[adapter.implId, adapter]]),
+      defaultImpl: adapter.implId,
+      ledger,
+      workspaces: new WorkspaceManager(workspacesRoot),
+      workersDir: join(dataDir, 'workers'),
+      now,
+      requestGuard: () => ({
+        load: async (workerId: string) => {
+          loadedWorkerIds.push(workerId)
+          return null
+        },
+      }) as never,
+    })
+
+    const wClosed = await harness.spawnWorker(spawnParams({ title: '已关闭' }))
+    await harness.killWorker(wClosed.worker_id, 'done')
+
+    const wIdle = await harness.spawnWorker(spawnParams({ title: '闲置待淘汰' }))
+    const idleHandle = {
+      worker_id: wIdle.worker_id,
+      incarnation_id: wIdle.incarnations[0].incarnation_id,
+      seq: 1,
+      impl: 'builtin' as const,
+      session_ref: wIdle.incarnations[0].session_ref,
+    }
+    adapter.setState(idleHandle, 'idle')
+    harness.handleStateChange(idleHandle, 'idle')
+    await vi.waitFor(async () => expect((await ledger.findWorker(wIdle.worker_id))?.worker.task.status).toBe('halted'))
+
+    loadedWorkerIds.length = 0
+    const board = { manager_key: wIdle.manager_key, objectives: [], archive: [] }
+    await harness.reconcileContinuationCandidates(wIdle.manager_key, board)
+
+    expect(loadedWorkerIds).not.toContain(wClosed.worker_id)
+    expect(loadedWorkerIds).toContain(wIdle.worker_id)
+    expect((await ledger.findWorker(wIdle.worker_id))?.worker.task.status).toBe('closed')
   })
 })

@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { IdleReviewRead, boardReviewFingerprint } from '../../src/manager/idle-review.js'
+import {
+  IdleReviewRead,
+  boardReviewFingerprint,
+  buildIdleReviewSummary,
+  formatWorkboardStaleDuration,
+} from '../../src/manager/idle-review.js'
 import type { ManagerWorkboard } from '../../src/manager/workboard-store.js'
 import type { EngineToolLifecycleEvent } from '../../src/engine/types.js'
 
@@ -39,5 +44,119 @@ describe('自省复用资格', () => {
       read.record(event([], {}, isError, 'send_message'), false)
       expect(read.complete).toBe(false)
     }
+  })
+
+  it('detail="summary" 与 work_item_ids 精准读不建立自省基线；oldest_updated 全量读可建立', () => {
+    const summaryRead = new IdleReviewRead(board)
+    summaryRead.record(event(board.objectives, { detail: 'summary', sort: 'oldest_updated' }), true)
+    expect(summaryRead.complete).toBe(false)
+
+    const targetedRead = new IdleReviewRead(board)
+    targetedRead.record(event(board.objectives, { work_item_ids: ['00000000-0000-4000-8000-000000000001'] }), true)
+    expect(targetedRead.complete).toBe(false)
+
+    const oldestFullRead = new IdleReviewRead(board)
+    oldestFullRead.record(event(board.objectives, { detail: 'full', sort: 'oldest_updated' }), true)
+    expect(oldestFullRead.complete).toBe(true)
+  })
+})
+
+describe('自省超期索引构造', () => {
+  it('formatWorkboardStaleDuration 按分钟/小时/天展示可读时长', () => {
+    expect(formatWorkboardStaleDuration(30 * 1000)).toBe('不足1分钟')
+    expect(formatWorkboardStaleDuration(45 * 60 * 1000)).toBe('45分钟')
+    expect(formatWorkboardStaleDuration(5 * 60 * 60 * 1000)).toBe('5小时')
+    expect(formatWorkboardStaleDuration(2 * 24 * 60 * 60 * 1000)).toBe('2天')
+    expect(formatWorkboardStaleDuration((3 * 24 + 7) * 60 * 60 * 1000)).toBe('3天7小时')
+  })
+
+  it('buildIdleReviewSummary 忽略未超 1 小时项、包含空目标、按最老截断 Top-10 且规范化多行标题', () => {
+    const nowMs = Date.parse('2026-10-10T12:00:00.000Z')
+    const freshBoard: ManagerWorkboard = {
+      manager_key: 'bot::fresh',
+      archive: [],
+      objectives: [{
+        objective_id: 'obj-fresh',
+        title: '刚更新的目标',
+        completion_criteria: ['交付'],
+        updated_at: '2026-10-10T11:30:00.000Z',
+        work_items: [{
+          work_item_id: 'item-fresh',
+          title: '刚更新的事项',
+          status: 'in_progress',
+          next_action: '继续',
+          updated_at: '2026-10-10T11:45:00.000Z',
+        }],
+      }],
+    }
+    expect(buildIdleReviewSummary(freshBoard, nowMs)).toBeUndefined()
+
+    const richBoard: ManagerWorkboard = {
+      manager_key: 'bot::rich',
+      archive: [],
+      objectives: [
+        {
+          objective_id: 'obj-with-items',
+          title: '有事项的目标',
+          completion_criteria: ['完成'],
+          updated_at: '2026-09-01T00:00:00.000Z',
+          work_items: [
+            ...Array.from({ length: 11 }, (_, idx) => ({
+              work_item_id: `item-${String(idx + 1).padStart(2, '0')}`,
+              title: idx === 0 ? '第一行\n\t第二行   第三列' : `陈旧事项-${idx + 1}`,
+              status: idx === 0 ? ('blocked' as const) : ('in_progress' as const),
+              next_action: '待查',
+              updated_at: new Date(nowMs - (30 - idx) * 60 * 60 * 1000).toISOString(),
+            })),
+            {
+              work_item_id: 'item-fresh-child',
+              title: '半小时前热事项',
+              status: 'ready',
+              next_action: '推进',
+              updated_at: new Date(nowMs - 30 * 60 * 1000).toISOString(),
+            },
+          ],
+        },
+        {
+          objective_id: 'obj-empty-stale',
+          title: '空且超期的\n目标',
+          completion_criteria: ['核实'],
+          updated_at: new Date(nowMs - 48 * 60 * 60 * 1000).toISOString(),
+          work_items: [],
+        },
+        {
+          objective_id: 'obj-empty-fresh',
+          title: '刚建空目标',
+          completion_criteria: ['核实'],
+          updated_at: new Date(nowMs - 10 * 60 * 1000).toISOString(),
+          work_items: [],
+        },
+      ],
+    }
+
+    const summary = buildIdleReviewSummary(richBoard, nowMs)
+    expect(summary).toBeDefined()
+    expect(summary).toMatchObject({
+      totalObjectives: 3,
+      totalWorkItems: 12,
+      overdueCount: 12,
+    })
+    expect(summary!.oldest).toHaveLength(10)
+    expect(summary!.oldest[0]).toEqual({
+      kind: 'objective',
+      id: 'obj-empty-stale',
+      title: '空且超期的 目标',
+      staleDuration: '2天',
+    })
+    expect(summary!.oldest[1]).toEqual({
+      kind: 'work_item',
+      id: 'item-01',
+      title: '第一行 第二行 第三列',
+      status: 'blocked',
+      staleDuration: '1天6小时',
+    })
+    expect(summary!.oldest.map((entry) => entry.id)).not.toContain('item-11')
+    expect(summary!.oldest.map((entry) => entry.id)).not.toContain('item-fresh-child')
+    expect(summary!.oldest.map((entry) => entry.id)).not.toContain('obj-with-items')
   })
 })

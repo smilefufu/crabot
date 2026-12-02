@@ -80,8 +80,8 @@ describe('DailyReflection host', () => {
     await host.recover()
     expect(deps.onConfirmed).not.toHaveBeenCalled()
   })
-  it('continuation: traverses 15010 frozen records in bounded hundred-record pages without gaps or duplicates', async () => {
-    const { deps, store, records } = await setup(15010)
+  it('continuation: traverses multi-page manifest within cap without gaps or duplicates', async () => {
+    const { deps, store, records } = await setup(250)
     let session = await store.load(key)
     vi.spyOn(store, 'load').mockImplementation(async () => structuredClone(session))
     vi.spyOn(store, 'updateDailyReflection').mockImplementation(async (_key, update) => {
@@ -99,11 +99,50 @@ describe('DailyReflection host', () => {
       if (!page.has_more) break
       page = await listPage(host)
     } while (true)
-    expect(pages).toBe(151)
+    expect(pages).toBe(3)
     expect(refs).toEqual(records.map(record => record.record_ref))
-    expect((await listPage(host)).progress).toMatchObject({ directory_complete: true, directory_read: 15010 })
+    expect((await listPage(host)).progress).toMatchObject({ directory_complete: true, directory_read: 250 })
     expect(session.dailyReflection?.manifest?.records).toEqual(records)
     expect(session.dailyReflection?.read_records).toEqual({})
+  })
+
+  it('compacts an already-frozen legacy oversized manifest to 300 records and completes cleanly (#5A)', async () => {
+    const { deps, store, records } = await setup(15010)
+    records.forEach((record, index) => {
+      record.activity_at = new Date(Date.parse(admission.window_start) + index * 1000).toISOString()
+      if (index % 2 === 0) record.kind = 'worker'
+    })
+    await store.updateDailyReflection(key, current => ({
+      ...current!,
+      manifest: { records: structuredClone(records), gaps: [] },
+      read_records: { [records[5].record_ref]: true, [records[10].record_ref]: false },
+      reading: {
+        version: 1,
+        directory: { offset: 500, complete: false },
+        records: {
+          [records[5].record_ref]: { offset: 8, complete: true },
+          [records[10].record_ref]: { offset: 0, complete: false },
+        },
+      },
+    }))
+
+    const host = new DailyReflection(deps)
+    const refs: string[] = []
+    let page = await listPage(host)
+    expect(page.progress.directory_total).toBe(300)
+    expect(page.progress.truncated_record_count).toBe(14710)
+    expect(page.records[0]).not.toHaveProperty('signal_bucket')
+    do {
+      refs.push(...page.records.map(record => record.record_ref))
+      if (!page.has_more) break
+      page = await listPage(host)
+    } while (true)
+    expect(refs).toHaveLength(300)
+    expect(refs).toContain(records[5].record_ref)
+    expect(refs).toContain(records[10].record_ref)
+    expect(await readPage(host, records[10].record_ref)).toMatchObject({ has_more: false, gaps: [] })
+    const result = await host.finish(completion({ evidence_refs: [records[5].record_ref, records[10].record_ref] }))
+    expect(result?.outcome).toBe('completed')
   })
 
   it('continuation: caps complete Unicode JSON pages and resumes a variable-length page after restart', async () => {
@@ -138,7 +177,7 @@ describe('DailyReflection host', () => {
   })
 
   it.each([false, true])('continuation: conservatively resumes old twenty-record pages when upgrading completed=%s', async complete => {
-    const { host, store, records, deps } = await setup(complete ? 225 : 301)
+    const { host, store, records, deps } = await setup(complete ? 225 : 300)
     await store.updateDailyReflection(key, state => ({ ...state!, manifest: { records, gaps: [] },
       directory_complete: complete,
       cursors: Object.fromEntries(Array.from({ length: 11 }, (_, i) => [`old-${(i + 1) * 20}`, { offset: (i + 1) * 20 }])) }))
@@ -151,7 +190,7 @@ describe('DailyReflection host', () => {
   })
 
   it('continuation: exposes unstarted gaps behind the frontier and drains them without changing pending detail semantics', async () => {
-    const { host, store, records, deps } = await setup(301)
+    const { host, store, records, deps } = await setup(300)
     records.slice(0, 23).forEach(record => { record.gaps = ['old diagnostic'] })
     records[23].gaps = ['manager_trace_unavailable']
     await store.updateDailyReflection(key, state => ({ ...state!, manifest: { records, gaps: [] },
@@ -685,6 +724,94 @@ describe('DailyReflection host', () => {
       'directory_not_fully_read', 'unread_evidence_reference', 'finish_must_be_called_alone', 'summary_delivery_unproven',
     ]))
     expect(deps.confirm).not.toHaveBeenCalled()
+  })
+
+  it('bounds single-record detail reads to 128 KiB head+tail while validating raw digest (#4A)', async () => {
+    const huge = `HEAD-START-${'汉🙂A'.repeat(25_000)}-TAIL-END`
+    const { host, deps, store } = await setup(1, huge)
+    await ready(host)
+    const chunks: string[] = []
+    let truncatedSeen = false
+    let pages = 0
+    while (true) {
+      const page = await readPage(host, 'ref-0') as any
+      chunks.push(page.content)
+      if (page.truncated) truncatedSeen = true
+      pages++
+      if (!page.has_more) break
+    }
+    const combined = chunks.join('')
+    expect(truncatedSeen).toBe(true)
+    expect(pages).toBeLessThanOrEqual(8)
+    expect(Buffer.byteLength(combined, 'utf8')).toBeLessThanOrEqual(128 * 1024)
+    expect(combined).toContain('HEAD-START-')
+    expect(combined).toContain('-TAIL-END')
+    expect(combined).toContain('已按单条详情 128 KiB 上限截断')
+    expect(combined).not.toContain('\uFFFD')
+    expect((await store.load(key)).dailyReflection?.read_records['ref-0']).toBe(true)
+    expect((await host.finish(completion({ evidence_refs: ['ref-0'] })))?.outcome).toBe('completed')
+
+    // Raw digest still detects underlying evidence tampering even when detail content is bounded.
+    const { host: tamperHost, deps: tamperDeps } = await setup(1, huge)
+    await ready(tamperHost)
+    vi.mocked(tamperDeps.read).mockResolvedValueOnce({ content: `TAMPERED-${huge.slice(9)}`, gaps: [] })
+    expect((await readPage(tamperHost, 'ref-0') as any).gaps).toContain('frozen_evidence_changed')
+  })
+
+  it('propagates expected_watermark on truncated backlog runs and rejects invalid/conflicting bases (#2A)', async () => {
+    const expectedWatermark = '2026-09-01T00:00:00.000Z'
+    const dir = await mkdtemp(join(tmpdir(), 'daily-reflection-wm-'))
+    dirs.push(dir)
+    const store = new ManagerSessionStore(dir)
+    const truncatedAdmission = {
+      target_session: admission.target_session,
+      schedule_id: 'daily',
+      trigger_id: 'tr-backlog',
+      window_start: '2026-09-20T00:00:00.000Z',
+      window_end: '2026-09-23T00:00:00.000Z',
+      expected_watermark: expectedWatermark,
+    }
+    const confirm = vi.fn(async () => ({ status: 'applied' as const, watermark: truncatedAdmission.window_end }))
+    const host = new DailyReflection({
+      key,
+      store,
+      now: () => truncatedAdmission.window_end,
+      capture: vi.fn(async () => ({ records: [], gaps: [] })),
+      read: vi.fn(async () => ({ content: '', gaps: [] })),
+      analysisWorkers: vi.fn(async () => []),
+      confirm,
+    })
+
+    await expect(host.admit({ ...truncatedAdmission, expected_watermark: '2026-09-25T00:00:00.000Z' }, 'bad')).rejects.toThrow('DAILY_REFLECTION_INVALID_WINDOW')
+    expect(await host.admit(truncatedAdmission, 'ep-1')).toBe(true)
+    const firstList = await listPage(host)
+    expect(firstList.expected_watermark).toBe(expectedWatermark)
+    const res = await host.finish(completion())
+    expect(res?.outcome).toBe('completed')
+    expect(res?.expected_watermark).toBe(expectedWatermark)
+    expect(confirm).toHaveBeenCalledWith({
+      schedule_id: 'daily',
+      trigger_id: 'tr-backlog',
+      window_start: truncatedAdmission.window_start,
+      window_end: truncatedAdmission.window_end,
+      expected_watermark: expectedWatermark,
+    })
+
+    // Subsequent run whose window_start matches previous window_end transitions seamlessly.
+    await expect(host.admit({
+      ...truncatedAdmission,
+      trigger_id: 'tr-mismatch',
+      window_start: '2026-09-24T00:00:00.000Z',
+      window_end: '2026-09-25T00:00:00.000Z',
+      expected_watermark: '2026-09-21T00:00:00.000Z',
+    }, 'ep-bad')).rejects.toThrow('DAILY_REFLECTION_WINDOW_CONFLICT')
+    expect(await host.admit({
+      ...truncatedAdmission,
+      trigger_id: 'tr-next',
+      window_start: truncatedAdmission.window_end,
+      window_end: '2026-09-24T00:00:00.000Z',
+      expected_watermark: undefined,
+    }, 'ep-2')).toBe(true)
   })
 
   it('known evidence gaps remain partial until facts are resolved', async () => {

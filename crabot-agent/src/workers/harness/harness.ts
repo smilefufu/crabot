@@ -809,7 +809,7 @@ export interface HarnessDeps {
     status: 'running' | 'completed' | 'failed' | 'killed' | 'stalled'
     ended_at: string | null
   }>>
-  readonly onContinuationSweep?: () => Promise<void>
+  readonly onContinuationSweep?: (managerKeys?: ReadonlyArray<ManagerKey>) => Promise<void>
   /** Validates an opaque legacy continuation credential immediately before side effects. */
   readonly validateLegacyContinuationAuth?: (auth: LegacyContinuationAuth) => Promise<boolean>
   /** Stops background recovery delivery from creating new work during shutdown. */
@@ -4239,6 +4239,10 @@ export class WorkerHarness {
     }
   }
 
+  async hasWorkspaceHistory(): Promise<boolean> {
+    return this.deps.workspaces.hasHistory()
+  }
+
   /** Closed history only. The returned managed scope is never supplied to execution or write entrypoints. */
   async workspaceHistoryRead(workerId: string, incarnationId: string) {
     const readOwner = async () => {
@@ -5278,9 +5282,13 @@ export class WorkerHarness {
   }
 
   /** Shared idle review/candidate eviction must not observe or retire personal requests. */
-  private async sharedManagerWorkers(managerKey: ManagerKey): Promise<LedgerWorker[]> {
+  private async sharedManagerWorkers(
+    managerKey: ManagerKey,
+    options?: { readonly excludeClosed?: boolean },
+  ): Promise<LedgerWorker[]> {
     const visible: LedgerWorker[] = []
     for (const worker of await this.deps.ledger.listWorkers(managerKey)) {
+      if (options?.excludeClosed && worker.task.status === 'closed') continue
       try {
         const guard = this.deps.requestGuard?.()
         if (!guard) { if (!worker.origin.request) visible.push(worker); continue }
@@ -5352,7 +5360,7 @@ export class WorkerHarness {
         void Promise.resolve(this.deps.onEvent?.(event)).catch(error => console.error('[WorkerHarness] aggregate notification failed:', error))
       }
     }
-    const workers = await this.sharedManagerWorkers(managerKey)
+    const workers = await this.sharedManagerWorkers(managerKey, { excludeClosed: true })
     const projects = await resolveWorkerProjects(workers, board)
     this.continuationProjects.set(managerKey, { scope: JSON.stringify(board.objectives), projects })
     const view = await this.workerView(workers, board, projects)
@@ -5528,10 +5536,20 @@ export class WorkerHarness {
   }
 
   /** A crash after operation admission cannot be retried blindly; reconcile rechecks active operations. */
-  async reconcileControlOperationsOnStartup(): Promise<void> {
-    for (const { worker } of await this.deps.ledger.listAllWorkers()) {
+  async reconcileControlOperationsOnStartup(
+    allWorkers?: ReadonlyArray<{ managerKey: ManagerKey; worker: LedgerWorker }>,
+  ): Promise<void> {
+    await this.reconcileControlOperations(allWorkers ?? await this.deps.ledger.listAllWorkers())
+  }
+
+  private async reconcileControlOperations(
+    allWorkers: ReadonlyArray<{ managerKey: ManagerKey; worker: LedgerWorker }>,
+  ): Promise<boolean> {
+    let handled = false
+    for (const { worker } of allWorkers) {
       try {
         for (const operation of await this.controlOperationStore.active(worker.worker_id)) {
+          handled = true
           try {
             await this.verifyControlOperation(operation)
           } catch (error) {
@@ -5541,17 +5559,29 @@ export class WorkerHarness {
       } catch (error) {
         console.error(`[WorkerHarness] control operation reconciliation failed for ${worker.worker_id}:`, error)
       }
+      let pendingCount = 0
+      try {
+        pendingCount = (await this.controlOperationStore.pendingNotifications(worker.worker_id)).length
+      } catch (error) {
+        console.error(`[WorkerHarness] control operation notification reconciliation failed for ${worker.worker_id}:`, error)
+        continue
+      }
+      if (pendingCount === 0) continue
+      handled = true
       const delivery = this.deliverControlOperationNotifications(worker.worker_id).catch((error) => {
         console.error(`[WorkerHarness] control operation notification reconciliation failed for ${worker.worker_id}:`, error)
       })
       if (!this.deps.onOperationNotification) await delivery
     }
+    return handled
   }
 
-  private async reconcileInputDeliveryOperations(): Promise<void> {
+  private async reconcileInputDeliveryOperations(): Promise<boolean> {
+    let handled = false
     const nowMs = Date.now()
     for (const receipt of await this.inputDeliveryStore.listPendingDeliveries()) {
       if (Date.parse(receipt.deadline_at) > nowMs) continue
+      handled = true
       this.inputDeliveryControllers.get(receipt.delivery_id)?.abort()
       const cancellation = await this.getInbox(receipt.worker_id).cancelDelivery(receipt.delivery_id)
       // `not_found` can mean a late adapter acceptance whose settlement has not reached the
@@ -5571,7 +5601,8 @@ export class WorkerHarness {
       this.inputDeliveryControllers.delete(receipt.delivery_id)
       await this.settlePendingInputFailure(receipt, failure)
     }
-    await this.deliverInputOperationNotifications()
+    if (await this.deliverInputOperationNotifications()) handled = true
+    return handled
   }
 
   private async settlePendingInputFailure(
@@ -5604,9 +5635,11 @@ export class WorkerHarness {
     return settled
   }
 
-  private async deliverInputOperationNotifications(): Promise<void> {
-    if (!this.deps.onOperationNotification) return
-    for (const receipt of await this.inputDeliveryStore.listPendingNotifications()) {
+  private async deliverInputOperationNotifications(): Promise<boolean> {
+    if (!this.deps.onOperationNotification) return false
+    const pending = await this.inputDeliveryStore.listPendingNotifications()
+    if (pending.length === 0) return false
+    for (const receipt of pending) {
       const found = await this.deps.ledger.findWorker(receipt.worker_id)
       const seq = found ? requireMainlineIncarnation(found.worker).seq : 0
       const event = this.buildEvent(
@@ -5636,13 +5669,16 @@ export class WorkerHarness {
         )
       }
     }
+    return true
   }
 
-  private async deliverQueryOperationNotifications(): Promise<void> {
-    if (!this.deps.onOperationNotification) return
+  private async deliverQueryOperationNotifications(): Promise<boolean> {
+    if (!this.deps.onOperationNotification) return false
     const pending = await this.queryReceiptStore.listPendingNotifications()
+    if (pending.length === 0) return false
     const workerIds = [...new Set(pending.map((receipt) => receipt.worker_id))]
     await Promise.all(workerIds.map((workerId) => this.deliverQueryOperationNotificationForWorker(workerId)))
+    return true
   }
 
   private async deliverQueryOperationNotificationForWorker(workerId: string): Promise<void> {
@@ -5691,10 +5727,12 @@ export class WorkerHarness {
   }
 
   /** A transient settlement write must not leave a synchronous query receipt starting forever. */
-  private async reconcileQueryEstablishmentOperations(): Promise<void> {
+  private async reconcileQueryEstablishmentOperations(): Promise<boolean> {
+    let handled = false
     const nowMs = Date.parse(this.deps.now())
     for (const receipt of await this.queryReceiptStore.listInFlight()) {
       if (receipt.state !== 'starting' || Date.parse(receipt.establishment_deadline_at) > nowMs) continue
+      handled = true
       const failure: QueryFailure = {
         reason_code: 'fork_establishment_timeout',
         reason: 'fork establishment could not be committed before the 30 second deadline',
@@ -5737,6 +5775,7 @@ export class WorkerHarness {
         }
       }
     }
+    return handled
   }
 
   /**
@@ -6079,12 +6118,14 @@ export class WorkerHarness {
     if (this.sweepInFlight) return
     this.sweepInFlight = true
     try {
-      await this.reconcileInputDeliveryOperations()
-      await this.reconcileQueryEstablishmentOperations()
-      await this.deliverQueryOperationNotifications()
-      await this.reconcileControlOperationsOnStartup()
-      await this.deps.onContinuationSweep?.()
+      let ledgerMayHaveChanged = false
+      if (await this.reconcileInputDeliveryOperations()) ledgerMayHaveChanged = true
+      if (await this.reconcileQueryEstablishmentOperations()) ledgerMayHaveChanged = true
+      if (await this.deliverQueryOperationNotifications()) ledgerMayHaveChanged = true
       const allWorkers = await this.deps.ledger.listAllWorkers()
+      if (await this.reconcileControlOperations(allWorkers)) ledgerMayHaveChanged = true
+      const managerKeys = [...new Set(allWorkers.map((entry) => entry.managerKey))]
+      await this.deps.onContinuationSweep?.(managerKeys)
       for (const { worker } of allWorkers) {
         if (isTerminalStatus(worker.task.status)) continue
         for (const incarnation of worker.incarnations) {
@@ -6097,11 +6138,18 @@ export class WorkerHarness {
           }
         }
       }
-      for (const { worker } of allWorkers) {
-        await this.deliverNativeActivityNotifications(worker.worker_id)
+      for (let index = 0; index < allWorkers.length; index++) {
+        if (index > 0 && index % 16 === 0) {
+          await new Promise<void>((resolve) => setImmediate(resolve))
+        }
+        if (!this.deps.onOperationNotification) continue
+        const workerId = allWorkers[index].worker.worker_id
+        if ((await this.nativeActivityStore.due(workerId, this.deps.now())).length === 0) continue
+        ledgerMayHaveChanged = true
+        await this.deliverNativeActivityNotifications(workerId)
       }
       const nowMs = Date.parse(this.deps.now())
-      const all = await this.deps.ledger.listAllWorkers()
+      const all = ledgerMayHaveChanged ? await this.deps.ledger.listAllWorkers() : allWorkers
       const reports: Array<Promise<void>> = []
       const liveKeys = new Set<string>()
 

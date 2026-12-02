@@ -383,6 +383,7 @@ export interface SpawnSpec {
     readonly thinking?: LLMThinkingConfig
     /** IANA 时区名,用于 tool_result 时间戳渲染 */
     readonly timezone?: string
+    readonly configGeneration?: number
   }
 }
 

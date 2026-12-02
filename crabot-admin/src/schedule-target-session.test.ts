@@ -225,4 +225,68 @@ describe('Schedule.target_session', () => {
       task_template: baseTemplate,
     })).rejects.toThrow('INVALID_PARAMS')
   })
+
+  it('normalizes and validates script deliver_condition across create and update', async () => {
+    const sDisabled = await handlers.handleCreateSchedule({
+      name: 'Disabled delivery',
+      trigger: { type: 'interval', seconds: 60 },
+      script: { source: 'echo ok', deliver_result: false, deliver_condition: 'always' },
+      target_session: sampleTarget,
+    })
+    expect(sDisabled.schedule.script).toMatchObject({ deliver_result: false })
+    expect(sDisabled.schedule.script).not.toHaveProperty('deliver_condition')
+
+    const sDefaulted = await handlers.handleCreateSchedule({
+      name: 'Default always',
+      trigger: { type: 'interval', seconds: 60 },
+      script: { source: 'echo ok', deliver_result: true },
+      target_session: sampleTarget,
+    })
+    expect(sDefaulted.schedule.script).toMatchObject({
+      deliver_result: true,
+      deliver_condition: 'always',
+    })
+
+    const sNonEmpty = await handlers.handleCreateSchedule({
+      name: 'Non-empty only',
+      trigger: { type: 'interval', seconds: 30 },
+      script: { source: 'echo ok', deliver_result: true, deliver_condition: 'non_empty' },
+      target_session: sampleTarget,
+    })
+    expect(sNonEmpty.schedule.script).toMatchObject({
+      deliver_result: true,
+      deliver_condition: 'non_empty',
+    })
+    expect(sNonEmpty.schedule.script?.source).toBeUndefined()
+
+    const sOnError = await handlers.handleUpdateSchedule({
+      schedule_id: sNonEmpty.schedule.id,
+      script: { source: 'echo next', deliver_result: true, deliver_condition: 'on_error' },
+    })
+    expect(sOnError.schedule.script).toMatchObject({
+      deliver_result: true,
+      deliver_condition: 'on_error',
+    })
+
+    await expect(handlers.handleCreateSchedule({
+      name: 'Bad combo omitted',
+      trigger: { type: 'interval', seconds: 60 },
+      script: { source: 'echo ok', deliver_condition: 'non_empty' },
+      target_session: sampleTarget,
+    })).rejects.toThrow('INVALID_PARAMS')
+
+    await expect(handlers.handleCreateSchedule({
+      name: 'Bad combo false',
+      trigger: { type: 'interval', seconds: 60 },
+      script: { source: 'echo ok', deliver_result: false, deliver_condition: 'on_error' },
+      target_session: sampleTarget,
+    })).rejects.toThrow('INVALID_PARAMS')
+
+    await expect(handlers.handleCreateSchedule({
+      name: 'Bad enum',
+      trigger: { type: 'interval', seconds: 60 },
+      script: { source: 'echo ok', deliver_result: true, deliver_condition: 'bogus' as 'always' },
+      target_session: sampleTarget,
+    })).rejects.toThrow('INVALID_PARAMS')
+  })
 })

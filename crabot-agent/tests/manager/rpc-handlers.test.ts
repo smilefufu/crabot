@@ -311,6 +311,42 @@ describe('trigger_schedule(§8.2)', () => {
       /Manager stack not initialized/,
     )
   })
+
+  it('拒绝无效或冲突的 script.deliver_condition 快照且不禁用 schedule', async () => {
+    const authorizeSchedule = vi.fn()
+    const agent = buildAgent({ registry: { authorizeSchedule } })
+    const source = 'echo ok'
+    const source_sha256 = createHash('sha256').update(source, 'utf8').digest('hex')
+
+    await expect(agent.handleTriggerSchedule(scheduleTrigger({
+      schedule_id: 'sc-script-bad-combo',
+      script: {
+        source,
+        source_sha256,
+        timeout_seconds: 60,
+        deliver_result: false,
+        deliver_condition: 'non_empty',
+      },
+    }))).rejects.toMatchObject({
+      code: 'INVALID_PARAMS',
+      details: { disable_schedule: false },
+    })
+
+    await expect(agent.handleTriggerSchedule(scheduleTrigger({
+      schedule_id: 'sc-script-bad-enum',
+      script: {
+        source,
+        source_sha256,
+        timeout_seconds: 60,
+        deliver_result: true,
+        deliver_condition: 'invalid_cond' as 'always',
+      },
+    }))).rejects.toMatchObject({
+      code: 'INVALID_PARAMS',
+      details: { disable_schedule: false },
+    })
+    expect(authorizeSchedule).not.toHaveBeenCalled()
+  })
 })
 
 // ============================================================================
@@ -549,6 +585,7 @@ describe('trigger_schedule 的 fail-loud 兜底', () => {
 
 describe('trigger_schedule 端到端(真实 manager 栈 + mock LLM)', () => {
   let tmpRoot: string
+  const activeRegistries: Array<{ waitForPendingDelegations: () => Promise<void>; dispose: () => void }> = []
   const managerKeyFor = (key: ManagerKey): ManagerKey => `test::friend-of-${key}` as ManagerKey
 
   beforeEach(async () => {
@@ -556,8 +593,12 @@ describe('trigger_schedule 端到端(真实 manager 栈 + mock LLM)', () => {
   })
 
   afterEach(async () => {
+    for (const registry of activeRegistries.splice(0)) {
+      await registry.waitForPendingDelegations().catch(() => {})
+      registry.dispose()
+    }
     vi.restoreAllMocks()
-    await fs.rm(tmpRoot, { recursive: true, force: true })
+    await fs.rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
   })
 
   function makeStack(llm: LLMAdapter): ManagerStack {
@@ -571,7 +612,9 @@ describe('trigger_schedule 端到端(真实 manager 栈 + mock LLM)', () => {
       callAdmin: async () => ({}) as never,
       principalResolver: makePrincipalResolver(),
     }
-    return buildManagerStack(deps)
+    const stack = buildManagerStack(deps)
+    activeRegistries.push(stack.registry)
+    return stack
   }
 
   /** 第一轮调 spawn_worker、第二轮收工的 manager 脚本。 */
@@ -713,7 +756,7 @@ describe('trigger_schedule 端到端(真实 manager 栈 + mock LLM)', () => {
   }
 
   function makeStackWith(llm: LLMAdapter, principalResolver: PrincipalResolverDeps): ManagerStack {
-    return buildManagerStack({
+    const stack = buildManagerStack({
       dataRoot: join(tmpRoot, 'data'),
       now: () => new Date().toISOString(),
       managerAdapter: () => llm,
@@ -723,6 +766,8 @@ describe('trigger_schedule 端到端(真实 manager 栈 + mock LLM)', () => {
       callAdmin: async () => ({}) as never,
       principalResolver,
     })
+    activeRegistries.push(stack.registry)
+    return stack
   }
 
   it('打进人类会话的 scheduled：档位按 Schedule.creator_friend_id 解析，不是该会话最近的发言人', async () => {
@@ -838,6 +883,53 @@ describe('list_workers_admin(§8.3)', () => {
     const result = await agent.handleListWorkersAdmin(undefined as unknown as ListWorkersAdminParams)
     expect(result.items).toEqual([])
     expect(result.pagination.total_items).toBe(0)
+  })
+
+  it('单次 list_workers_admin 共用活跃 Worker 后台快照读取，下一次请求重读', async () => {
+    const w1 = makeLedgerWorker({ workerId: 'w-1', status: 'running', updatedAt: '2026-01-03T00:00:00.000Z' })
+    const w2 = makeLedgerWorker({ workerId: 'w-2', status: 'closed', updatedAt: '2026-01-02T00:00:00.000Z' })
+    const w3 = makeLedgerWorker({ workerId: 'w-3', status: 'halted', updatedAt: '2026-01-01T00:00:00.000Z' })
+    const entries = [
+      { managerKey: 'test::f1' as ManagerKey, worker: w1 },
+      { managerKey: 'test::f1' as ManagerKey, worker: w2 },
+      { managerKey: 'test::f2' as ManagerKey, worker: w3 },
+    ]
+    const records = [
+      { entity_id: 'shell-3', owner: { worker_id: 'w-3' }, type: 'shell', status: 'running', ended_at: null },
+      { entity_id: 'shell-2', owner: { worker_id: 'w-2' }, type: 'shell', status: 'running', ended_at: null },
+    ]
+    const list = vi.fn(async (filter?: { owner_worker_ids?: ReadonlySet<string> }) =>
+      filter?.owner_worker_ids ? records.filter((r) => filter.owner_worker_ids!.has(r.owner.worker_id)) : records,
+    )
+    const { AgentHandler } = await import('../../src/agent/agent-handler.js')
+    const workerView = vi.fn(async (workers: LedgerWorker[], _board: unknown, _projects: unknown, background: any) => {
+      const executing: LedgerWorker[] = []
+      for (const worker of workers) {
+        if (worker.task.status === 'closed') continue
+        if (worker.task.status === 'running' || (await background?.hasRunningBg?.(worker.worker_id))) {
+          executing.push(worker)
+        }
+      }
+      return { executing, candidates: [], attention: [], history: [], excludedIdle: [], projectKeys: [], projectByWorker: new Map() }
+    })
+    const agent = buildAgent({
+      ledger: { listAllWorkers: async () => entries },
+      workboard: { load: async () => ({ objectives: [], archive: [] }) },
+      harness: { workerView },
+    }) as any
+    agent.builtinBgRegistry = { list }
+    agent.agentHandler = Object.assign(Object.create(AgentHandler.prototype), { bgRegistry: { list } })
+
+    const first = await agent.handleListWorkersAdmin({ include_terminal: true })
+    expect(first.items).toHaveLength(3)
+    expect(list).toHaveBeenCalledTimes(1)
+    expect([...(list.mock.calls[0][0]?.owner_worker_ids ?? [])].sort()).toEqual(['w-1', 'w-3'])
+    expect(workerView).toHaveBeenCalledTimes(2)
+    expect(workerView.mock.calls[0][3]).toBeDefined()
+
+    const second = await agent.handleListWorkersAdmin({})
+    expect(second.items).toHaveLength(2)
+    expect(list).toHaveBeenCalledTimes(2)
   })
 })
 

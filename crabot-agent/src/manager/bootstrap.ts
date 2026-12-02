@@ -229,6 +229,8 @@ export interface BootstrapDeps {
   /** 已应用配置代数 getter(每次原子替换 +1,与 onRuntimeConfigApplied 同点递增);
    *  callNonStreaming 记账消费,用于消费「sleep 窗口之外落地的变更」。 */
   readonly runtimeConfigAppliedGeneration?: () => number
+  /** Re-resolves the active builtin worker slot during retry-stage hot-reload. */
+  readonly resolveBuiltinModelConfig?: () => import('../engine/llm-adapter-types.js').LLMConfigSwap | Promise<import('../engine/llm-adapter-types.js').LLMConfigSwap>
   readonly onLlmRetry?: import('./registry.js').ManagerRegistryDeps['onLlmRetry']
   /** manager 的槽位思考强度(随 powerful slot),thunk 以支持热更;返回 undefined = 跟随默认 */
   readonly managerThinking?: () => import('../engine/llm-adapter-types.js').LLMThinkingConfig | undefined
@@ -611,9 +613,10 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
     listWorkerBackground: deps.listWorkerBackground,
     hasPendingWorkerNotification: deps.hasPendingWorkerNotification,
     readReviewBackgrounds: deps.readReviewBackgrounds,
-    onContinuationSweep: async () => {
+    onContinuationSweep: async (managerKeys) => {
       if (!candidatesReady || candidatesClosing) return
-      for (const { managerKey } of await ledger.listAllWorkers()) scheduleCandidates(managerKey)
+      const keys = managerKeys ?? [...new Set((await ledger.listAllWorkers()).map((entry) => entry.managerKey))]
+      for (const managerKey of keys) scheduleCandidates(managerKey)
     },
     isClosing: deps.isClosing,
     validateLegacyContinuationAuth: (auth) => principals.validateLegacyContinuationAuth(auth),
@@ -630,6 +633,9 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
       onStateChange: harness.handleStateChange,
       onNativeActivity: harness.handleNativeActivity,
       resolveRuntime: resolveBuiltinRuntime,
+      onRuntimeConfigApplied: deps.onRuntimeConfigApplied,
+      runtimeConfigAppliedGeneration: deps.runtimeConfigAppliedGeneration,
+      resolveModelConfig: deps.resolveBuiltinModelConfig,
       traceHooks: deps.builtinTraceHooks,
       traceReader: deps.builtinTraceReader,
     }),
@@ -823,9 +829,10 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
     },
   })
   const sharedProjectLedger: ToolFaceDeps['projectDocs']['ledger'] = {
-    listWorkers: async key => {
+    listWorkers: async (key, filter) => {
       const visible = []
       for (const worker of await ledger.listWorkers(key)) {
+        if (filter && !filter(worker)) continue
         try { const bound = await requestGuard.load(worker.worker_id); if (!bound || bound.worker.origin.request!.execution_scope === 'group') visible.push(worker) } catch { /* Unverifiable metadata stays out of shared results. */ }
       }
       return visible
@@ -1212,11 +1219,13 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
         onSuccessfulSendMessage: traceHooks?.onSuccessfulSendMessage,
         hasContinuedWorker: traceHooks?.hasContinuedWorker,
         onWorkerContinuation: traceHooks?.onWorkerContinuation,
-        workboard: { store: workboardStore, managerKey: key },
+        cancelPendingDelegation: traceHooks?.cancelPendingDelegation,
+        workboard: { store: workboardStore, managerKey: key, now: () => Date.parse(deps.now()) },
         projectDocs: {
           ledger: sharedProjectLedger,
           managedWorkspace: (id, workspace) => harness.managedWorkspaceScope(id, workspace),
           historyWorkspace: (id, incarnation) => harness.workspaceHistoryRead(id, incarnation),
+          hasHistoryWorkspace: () => harness.hasWorkspaceHistory(),
           readWorkerContext: (workerId) => workerContextStore.read(workerId),
           managerKey: key,
           managerPrincipalPermissions: managerPermissions ?? undefined,

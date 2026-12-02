@@ -1,12 +1,83 @@
 # Crabot 项目进度
 
-### Manager 待回复义务补齐群聊直接交互与 silent end_turn（2026-11-30，main `0960d852`，未部署）
+### Slack Socket 生命周期脱敏日志与代理断连/卡死恢复（2026-12-02，PR #276，已合并，未部署）
+
+- 修复 Slack Socket Mode 在代理环境与断连/卡死场景下的状态残留与日志泄露（`crabot-channel-slack/src/slack-client.ts`，merge `0b95c00d`）：新增脱敏 `socketLogger`（`LogLevel.WARN`）、仅记录 origin 的生命周期日志，并在 `close` 事件时重置 `connected`。
+- 新增 upgrade-only `Proxy` socket/abort 跟踪、`connectTimeoutMs`/`reconnectTimeoutMs` 握手看门狗，以及 `stop()` clean-first 500ms 兜底终止逻辑。
+- 验证：`crabot-channel-slack` `tsc` 构建通过；`tests/client.test.ts`（16/16）、`tests/proxy-socket.test.ts`（4/4）、`tests/sdk-reconnect.test.ts`（4/4）及全部可运行文件 14/14（145/145）通过（仅限 Windows 用例 1 文件/5 用例跳过；未改动的 `tests/proxy-https.test.ts:42` 存在 Node v24.10.0 基线既有 `ERR_STREAM_WRITE_AFTER_END`）。
+
+### 派工复核后台异步化、失败直放行与 Manager 流式/待回复修复（2026-12-02，PR #275，已合并，未部署）
+
+- `delegation_review` 改为后台异步复核与失败直放行（merge `b63c153d`）：`spawn_worker`/`send_to_worker` 立即返回 `review_pending`，后台复核按 `retryPolicy`（`maxRetries: 1`、`disableConnectionRecovery: true`）执行；技术故障直放行后显式唤醒 Manager 并附报错状态，语义拒绝保持不派发并沿用会话级熔断。
+- 新增 `cancel_pending_delegation` 核心工具与两阶段 `pending-delegations.json`（`reviewing`/`dispatching`），`recoverInterruptedDelegations()` 通过 `inFlight`/`ownedReviewIds`/`recentSettled` 跳过本进程在途或刚结算任务防误扫；写入独立 `delegation-review-<reviewId>` 后台 trace，Admin Web 保留展示 `failed_open`；同步包含 Manager 流式心跳与待回复（`pending-reply`）边界修复。
+- 协议：Agent v3.23.6；spec `2026-12-02-delegation-review-async-fail-open-design.md`（`crabot-docs` `3e8670e`）及 `2026-12-01-manager-pending-reply-edge-gaps-design.md`。
+- 验证：合并 `origin/main` 与 `c6a7ad60` 后 `tsc --noEmit` 通过、`delegation-review.test.ts` 15/15 通过；合并前已通过 Web build / `ManagerActivity.test.tsx`（5/5）、`tool-face.test.ts`（90/90）、agent 16 套 Vitest（431/431）及 `registry.test.ts`/`call-non-streaming.test.ts` 定向用例。
+
+### 桌面包 desktop.41-local 构建并部署本机（2026-12-02，main `536d1f5e`，已安装）
+
+- 内容：包含 PR #274（脚本计划 `deliver_condition` 条件投递）与 PR #273（工作看板日常清洁与空闲复盘聚焦）。
+- 构建：`0.1.0-desktop.41-local` 未签名单层候选，EXE 564,694,380 字节，SHA-256 `debff8d225ac1356a8aeb928522ef942c8760119cb971b82b6fd8d40bbee4b41`，位于 `.desktop-build/manual-41/installer-dist/distribution/`；stage-core 记录 commit `536d1f5e`、`source_dirty=false`。
+- 安装验证：`crabot stop` 后按精确 PID 结束 4 个残留 GUI，`/S` 静默安装成功；`program/core/core-release.json` 为 41；GUI 启动后 admin/agent/memory/slack 四模块 running/healthy、PID 稳定，Admin UI HTTP 200；安装后的 agent dist 含 `work_item_ids`/`buildIdleReviewSummary`，admin dist、web bundle 与 CLI `schedule.js` 含 `deliver_condition`；无新增 `promoted-exit registry update failed`（历史计数保持 284，最后一条仍为 11-29）。
+
+### 脚本计划任务条件投递（2026-12-02，PR #274，已合并，已部署 desktop.41-local）
+
+- `deliver_condition?: 'always' | 'non_empty' | 'on_error'`：`deliver_result=false` 时禁止非 `always`；缺省按 `always` 归一化。`non_empty` 在成功且 stdout 仅空白时跳过投递；`on_error` 仅在 failed/interrupted 投递。跳过时 trace 记 `delivery_skipped`，不生成 `schedule_result_delivery` span、不唤醒 Manager。
+- 覆盖 Admin 校验、Agent `handleTriggerSchedule`、Manager `create_schedule`/`update_schedule`、CLI `--deliver-condition`、Web「结果投递」下拉。
+- 协议：Admin v0.5.13、Agent v3.23.7；spec `2026-12-02-schedule-script-deliver-condition-design.md`（`crabot-docs` `745c3dc`）。
+- 验证：`schedule-script-runner.test.ts`、`rpc-handlers.test.ts`、`crabot-info.test.ts`、CLI `schedule.test.ts`、`ScheduleList.test.tsx` 及 Web build 通过。
+
+### 工作看板日常清洁与空闲复盘聚焦（2026-12-02，PR #273，已合并，已部署 desktop.41-local）
+
+- `workboard_idle_review` transient prompt 注入客观计数与 Top-10 超期（≥1h）只读索引，明确静默收口；`inspect_workboard` 新增 active-only `detail=full|summary`、`sort=oldest_updated`、`work_item_ids`（1..20 UUID，互斥 query/page/page_size/summary）；`acknowledgeWorkItemReads` 只清匹配项的 read fence；active 条目 ≥30 时 `create_work_item` 附 `system_reminder`。
+- 协议：Agent v3.23.5；spec `2026-12-02-workboard-daily-hygiene-and-idle-review-design.md`（`crabot-docs` `7a821f9`）。
+- 验证：`workboard-tools.test.ts`、`idle-review.test.ts`、`registry.test.ts`、`loop.test.ts`、`loop-trace.test.ts`、`restart-resume.test.ts`、`guidance/catalog.test.ts` 通过；7 案例 `deepseek-flash` A/B 重放通过。
+
+### 桌面包 desktop.40-local 构建并部署本机（2026-12-02，main `8d50a9af`，已安装）
+
+- 内容：包含 PR #272（每日反思有界确定性取证与 72h 周期切片 CAS）、`11ec8717`（反思 WORKER_ACTION_TOOLS 补 `respond_to_worker_ui`/`resolve_worker_turn`）、`71aebf51`（`inspect_project_docs` 请求与历史 O(N²) 扫描消除）、`b9e5b611`（trace/receipt/registry 事件循环卡顿与 Windows 孤儿 tail.exe）、`8d50a9af`（重试阶段 LLM 配置热更丢失）。
+- 构建：`0.1.0-desktop.40-local` 未签名单层候选，EXE 564,685,747 字节，SHA-256 `b3c1358ed2b0a13541d4c7117816fe43be60d1a626eef40b9cbd0918d812c96c`，位于 `.desktop-build/manual-40/installer-dist/distribution/`；stage-core 记录 commit `8d50a9af`、`source_dirty=false`。
+- 安装验证：`crabot stop` 后按精确 PID 结束 4 个残留 GUI，`/S` 静默安装成功；`program/core/core-release.json` 为 40；GUI 启动后 admin/agent/memory/slack 四模块 running/healthy、PID 稳定，Admin UI HTTP 200；安装后的 agent dist 含 `compactOversizedManifest`/`expected_watermark`/`spanIndices`/`interruptibleSleep`/`hasWorkspaceHistory`，admin dist 含 `expected_watermark`；无新增 `promoted-exit registry update failed`（历史计数保持 284，最后一条仍为 11-29）。
+
+### 每日反思有界确定性取证与周期切片封顶（2026-12-01，PR #272，已合并，已部署 desktop.40-local）
+
+- 现象与根因：`192.168.28.250` 实例长期积压形成 `11/02–11/29` 共 27 天、11,083 条记录的超大冻结反思目录；`list_reflection_records` 受 100 条 / 80 KiB 单页上限限制需 110+ 轮翻完，叠加 `validateFinish`「目录未翻完即拒绝 `completed`/`partial` 退出」守卫与 200 turns 上限导致反复 `completion_not_submitted`、水位无法推进；单条详情同样缺少 128 KiB 封顶保护。
+- 改动：
+  - 目录源头过滤与 300 条分桶封顶（`episode-projection.ts`、`daily-reflection-types.ts`、`daily-reflection-evidence.ts`）：`manager_episode` 仅保留报错/缺口/running/failed、含直接人类输入（含 `requires_reply` 与群 `@`/引用回退识别）、或有对外回复/Worker 操作工具调用者，其余纯静默正常后台唤醒在 `readSource()` 前即过滤并计入 `filtered_record_count`；活跃 `worker` 与未关联 `human_input` 全部保留；目录上限 **300 条**，超限按 `error(100) / human(100) / other(100)` 桶保底、桶内最新优先及 `error → human → other` 顺延回填，裁掉数记入 `truncated_record_count`。
+  - 单条 128 KiB 头尾截断与存量超大目录瘦身（`daily-reflection.ts`）：`read()` 先对原文校验冻结 `digest`（不削弱 `frozen_evidence_changed` 与 `cleanupConfirmed()`），再通过 `boundReflectionDetailContent` 沿 UTF-8 字符边界截取头尾 + 省略提示封顶 128 KiB 并附 `truncated: true`；加载 `records.length > 300` 的未完成旧 manifest 时执行 `compactOversizedManifest` 保留已读/在读 `read_records` 后按同规则裁剪至 `<= 300` 条并从头重置目录游标。
+  - Admin 周期切片与 `expected_watermark` CAS（`crabot-admin/src/index.ts`、`crabot-admin/src/types.ts`、`unified-agent.ts`）：`buildDailyReflectionWindow` 封顶单次跨度 72h、最大回溯 7d，超长积压截断时附 `expected_watermark`；`handleCompleteDailyReflection` 与 Agent `admit()`/`trigger_schedule` 校验 `expected_watermark < window_start` 并按 `expected_watermark ?? window_start` 执行 CAS 推进与幂等/冲突拒绝。
+- 协议与文档：`protocol-agent-v3.md` v3.23.4、`protocol-admin.md` v0.5.12、spec `2026-12-01-daily-reflection-bounded-deterministic-design.md`（`crabot-docs` `d4a8924`）。
+- 验证：`crabot-agent` `tsc --noEmit` 0 错，`daily-reflection.test.ts` 75/75、`daily-reflection-evidence.test.ts` 39/39、`daily-reflection-pagination.test.ts` 15/15 全通过；`crabot-admin` `tsc --noEmit` 0 错，`daily-reflection-completion.test.ts` 11/11、`task-schedule.test.ts` 45/45 全通过。已合并 #272 并部署 desktop.40-local。
+
+### 桌面包 desktop.39-local 构建并部署本机（2026-12-01，main `02aa87e8`，已安装）
+
+- 内容：包含 #271（Manager 连续时间流、未回复标记、静默唤醒折叠）、#270（派工复核范围澄清与分层熔断）及 2026-11-30「待回复义务补齐群聊直接交互与 silent end_turn」修复。
+- 构建：`0.1.0-desktop.39-local` 未签名单层候选，EXE 564,667,866 字节，SHA-256 `634b19385cae0d9bb434edd98f69e459ffa5746c873c4fd19e539af024e7ced0`，位于 `.desktop-build/manual-39/installer-dist/distribution/`；stage-core 记录 commit `02aa87e8`、`source_dirty=false`。
+- 安装验证：`crabot stop` 后按精确 PID 结束 4 个残留 GUI，`/S` 静默安装成功；`program/core/core-release.json` 为 39；GUI 启动后 admin/agent/memory/slack 四模块 running/healthy、PID 稳定，Admin UI HTTP 200；安装后的 agent dist 含 `closed_reason`/`target_stalled`/`replies`，web bundle 含「显示静默后台唤醒」等新文案；无新增 `promoted-exit registry update failed`（现存记录均为 11-29 历史）。
+- 观察（非本次改动）：`rea` MCP 因随包 Node 22.22.3 低于其要求的 22.23.4 连接失败。
+
+### Manager 对话与操作连续时间流、精确未回复标记与静默唤醒折叠（2026-12-01，PR #271，已合并，已部署 desktop.39-local）
+
+- 现象与目标：原「对话与操作」页面把技术分段的 `episode` 当主视觉容器并以 `groupEpisodes`/`WorkerProgress` 按 `spawn` 因果树多层折叠，长任务跨多个 `episode` 时割裂难读，无法区分需回复消息是否已确认送达回复，且大量静默后台巡检挤占首屏。
+- 改动：
+  - 服务端投影与追踪：`trace-types.ts`、`trace-store.ts`、`loop.ts` 为 `ManagerEpisodeHumanInput` 新增可选 `requires_reply`（复用 `isDirectHumanMessage` 对私聊和群 `@`/引用置 `true`，旁观群消息置 `false`）；`episode-projection.ts` 新增按 `sent_at` 升序收集已核实回复的 `replies[]`（兼容保留 `reply_excerpt`/`latest_reply_excerpt`/`latest_reply_at` 并在 `withCausalParent` 同步透传）。
+  - 前端连续时间流：`agent-observability.ts`、`ManagerDetail.tsx`、`ManagerDetail.css` 移除 `groupEpisodes`/`WorkerProgress`/`EpisodeActivity` 因果套娃，用 `buildContinuousTimeline` 将人类消息、在途排队/处理中消息、已确认/历史回复、主控操作、运行中进度和失败展开为最新在上的连续事件流（`episode` 降级为 `ep · <shortId>` + 「查看技术详情」）；新增 `computeUnrepliedHumanIds` 在 `requires_reply` 已结束且本回合及下条需回复消息前无已核实回复时标出「未回复」（运行中、旁观、旧 `attention_flush` 及第 2 页顶部无更晚同页边界时保守不标）；连续静默 `completed` 后台唤醒（`schedule`/`system`/`worker_event` 且无人类输入/回复/操作）默认合并为可局部展开的摘要行，流标题栏提供「显示静默后台唤醒（N）」开关，非静默 `worker_event` 绝不折叠。
+- 协议与文档：`protocol-agent-v3.md` v3.23.3、`protocol-admin.md` v0.5.11、spec `2026-12-01-manager-continuous-timeline-ui-design.md`（`crabot-docs` `9e38cfb`）。
+- 验证：Agent `tsc --noEmit` 0 错，`episode-projection.test.ts` 15/15、`manager-trace.test.ts` 14/14、`loop.test.ts` 160/160、`manager-integration.test.ts` 7/7 全部通过，`loop-trace.test.ts` 22/24 通过（含新增 `requires_reply` 持久化回归，其余 2 项为 `origin/main` 既有 `first.next_cursor` 旧失败）；Admin Web `ManagerActivity.test.tsx` 4/4、`ManagersView.test.tsx` 27/27 全通过，Web `pnpm build` 通过。已合并 #271 并部署 desktop.39-local。
+
+### 派工语义复核范围澄清与分层熔断门（2026-12-01，PR #270，已合并，已部署 desktop.39-local）
+
+- 现象与根因：192.168.28.250 3 天生产数据（338 episodes / 644 次复核）中 11/17 次 `gate_closed:budget` 属无辜连坐（其中 4 次 5/5 全 `allow`）；94.4% 派工为纯串行单调用，`2026-11-10` 复核提示词易把“未同批列出其它独立任务”误判为遗漏并触发乒乓拒绝，300K 上下文下 `originalSource` 前置还导致前缀缓存击穿与高延迟。
+- 改动：按已确认 Spec（1–10）实施——`delegation-review-prompt.ts` 明确兼容纯串行单调用、先停后派交接与先查后改，保留任务内缺漏/主动缩窄/多任务漏项/事实基线错/重叠写入冲突拦截（JSON schema 不变）；`delegation-review.ts` 移除 5 次总配额，改为 `repeat_batch(2)` / `target_stalled(3)` / `episode_reject_limit(8)` / `interface_unavailable(3)` 分层熔断与独立技术失败计数，修复 `technical_error` 污染 `batchRejects` 与输入失效后泄漏过期 `verdict`，重排 `buildSnapshot` 键序保 300K 前缀缓存，回执新增 `closed_reason` 并禁用“额度/配额”措辞；`loop.ts` 跨主 attempt 与 post-send continuation 共享同一复核门；保留 `2026-11-10` 冻结基线并新增 `2026-12-01` prompt 基线。
+- 协议与文档：`protocol-agent-v3.md` v3.23.2（`crabot-docs` `ff3b6ad`）、spec `2026-12-01-delegation-review-scope-and-gate-design.md`（`crabot-docs` `213c301`）。
+- 验证：本地 5 套件 254 项全过（`delegation-review` 20、`loop` 160、`evaluated-workflows` 3、`manager-integration` 7、`rpc-handlers` 64），`p5-integration.test.ts` 21/22（1 项为 `main` `9a04e91a` 既有失败），`2026-11-10/verify.mjs` 通过（mean `85.41`），Agent `tsc --noEmit` 0 错；真实生产 `deepseek-flash` 6 案例 A/B 定向重放验证单发/乒乓/第 6 项解除误杀且保留缩窄、0-1/3-1 混用、基线错误、BUG-0505 双实现拦截。已合并 #270 并部署 desktop.39-local。
+
+### Manager 待回复义务补齐群聊直接交互与 silent end_turn（2026-11-30，main `0960d852`，已部署 desktop.39-local）
 
 - 现象：本机实例连续两个 episode 收到人类消息后只产出 reasoning 并 `end_turn`，没有任何外发；私聊和群聊 @ 均可能复现。
 - 根因：Manager 的待回复义务只识别 `human_messages`；P7 后群聊 @/引用全部走 `attention_flush`，不建义务。silent `end_turn` 又被 `suppressForcedSummary: () => true` 当作正常完成，文字交付复核只覆盖非空 assistant text。
 - 修复：按消息语义识别直接人类输入（`human_messages`；群聊 `attention_flush` 中 @ Manager 或引用/回复 Manager 消息）。本 episode 含直接输入且义务未清除时，恢复 Engine forced-summary 追问（最多 3 次）；语音会话和缺少 `send_message` 的工具面保持静默完成。纯后台补齐、Worker 事件、Schedule、自省仍可静默收口。
 - 验证：loop 159 项、registry 97 项（其中 2 项为 main 同机基线失败）、bootstrap 55 项、manager-integration/restart-resume/unified-agent 定向套件通过；Agent `tsc --noEmit` 通过。新增私聊 reasoning-only、群聊 @/引用、后台补齐、运行中注入、成功发送清除义务、语音/无工具边界测试；bootstrap 生产装配用例补当前会话确认并同步请求计数。
-- 协议：protocol-agent-v3 3.23.1；2026-09-08 spec 增加 2026-11-30 修订（文档仓 `875774d`）。未构建/安装新桌面包。
+- 协议：protocol-agent-v3 3.23.1；2026-09-08 spec 增加 2026-11-30 修订（文档仓 `875774d`）。已随 desktop.39-local 部署。
 
 ### 非交互子进程静默执行（2026-11-29，main `fef756a6`，已部署 desktop.38-local）
 
@@ -61,67 +132,10 @@
 - 补上既有设计漏接线：worker task 进入 `closed` 时调用 `removeTerminalShellsByTask`，清该 task 名下终态 shell；7d GC 仍作兜底。
 - 定向验证：`workerBecameClosed` + `cleanupTerminalBackgroundForTask` 相关测试通过。未部署到本机 release 实例（实例此前已手工压库恢复）。
 
-### Harness 安全执行与资源治理｜ARM64 停止复用实测通过，自动收口及整机复验待完成（2026-12-02）
+### Harness 安全执行与资源治理：第一关已测，后端未定
 
-- 已确认[产品设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-24-harness-sandbox-product-design.md)：Linux OpenSandbox＋专用 engine/cgroup v2/私有管理网络，Mac 受管 Linux VM，Windows 原生资格未通过。system 强制保护，user 默认开且本人可明确关闭；支持 root 批量启动。注册上限仍 99，200 仅调度模型。
-- 总账、公平准入、固定 work/control 位及有界 helper 已接；B 持续计账，C 仅在实际缩额/持久封存后归还，完整弹性/容量待验收。按用户决定暂缓持久磁盘配额和存储迁移；原路径/权限、CPU/内存/PIDs及 tmpfs 限额保持。
-- 固定 Root 装配、原 SQLite/父代际恢复、五角色模板和 native 入口已接。[首次准备及有界记录设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-29-execution-platform-first-install-design.md)已确认；同一原生写锁、有限准备记录、固定 native 安装入口和阶段诊断已接，真实首次准备已通过父组、anchor、engine/API及固定镜像导入；旧uplink读取PID1网络身份被受限权限拒绝。用户已确认只读引用及宿主准备前提，正式契约、实现及实际降权交接已通过，容量未资格；不借研究目录、手填身份或资格 true 回调替代正式安装。
-- Core Main→MM 当前 child/bearer→Agent IPC/SDK MCP 接线保持，环境准备进入工作域。每 UID 有界阶段/修复诊断已接，管理后台展示与全执行入口纳管仍待完成。
-- 固定 seccomp/AppArmor、engine 无 MAC_ADMIN/NNP、有头及跨桌面拒绝、同父位复用及原 Core 停止恢复见[实测§53–60](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)。原目录 FD/UID 换链和诊断20项，OS准备/原收据恢复7+11项，native拒绝9项；兄弟仍为真实UID进程，非另一实际Crabot，未算正式全链。
-- [实测§63–66](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)：实际ARM64完整Core构建、Root安装核验、原生锁/固定入口拒绝、首次准备未知显式重试不重放均有实机证据；专用engine已实际导入三份固定镜像，无业务容器。容量仍为待测候选，Agent/MCP未验收。
-- y 正式包经安装、Root 核验及两个真实 UID 开通。旧批量授权 TDZ 拒绝已局部修复，真实 UID、原 FD3 及受限协调单元对照通过；第四版正式批量结果见下。
-- 本人正式启动创建真实受限controller，0.75CPU候选冷初始化耗用126.148s CPU/约184s墙钟；整请求90s先返回未知，Core出生观察90s随后产生observe_core/DEADLINE_EXCEEDED。原controller退出64后，本人正式stop按原startup_id收口idle，六基线2281701376B/520PIDs保持，无业务重放。实际Core Main/Agent/MCP尚未启动。
-- 原5分钟启动预算草案暂缓。独立同限额剖析中，controller核验1次23.907s，首次数据准备7次200.713s；8次全量扫描耗223.313s，占224.621s的99.418%。新凭据使Admin目录非空且无schema，触发v0→v1升级。用户确认后，`9213e566`在已核空的首次开通点写当前Admin初始版本；Root仍全量核验每次受管启动，controller在同次原生身份与所选发行下复核元数据，真实旧数据保留维护围栏及范围备份。启动、完整性和恢复169项通过。超时和资源限额保持，参见[实测§75](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)。
-- 已合入 `origin/main` 的 `9ac4973f`（合并提交 `a04500b8`），Git无冲突，Core/Agent类型检查通过。Agent相关283项通过，3项Worker用例在合并前对照提交也失败，1项实际模型用例跳过。
-- 修复后ARM64候选 `39b8e70d` 用正式安装器安装并启动Root；新开通Admin已是v1、初始凭据保持，无旧数据迁移。正式冷启动22.113s到管理/必要模块就绪，controller准备约0.46s；实读1GiB/3CPU/256PIDs/swap0，与旧0.75CPU剖析不是等限额对照。原Core通过本人stop实际退出；Root停止时本人启动拒绝且未派发新Core。
-- `905bd72a` 修复实际Agent启动和配置刷新遗漏Core认证通道，定向93项通过。候选 `c2cbb8cb` 经正式安装及Root全量校验。从空实例冷启动22.054s，controller准备0.45s，v1、默认配置和凭据符合预期，迁移记录为空。
-- [实测§78](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md) 捕获真实 Root 的 `CAPACITY_WAIT`：单连接需要读、写、复验三路，旧空闲域约9.2次读取/s，另有约350ms内16次通用就绪检查争用原每UID 20/s预算。修复发行配置、空闲退避、只读复验的一次有界等待、通用检查节流和镜像 Git 入口。发行 Node 22 验证 Core 944、MM 22、Agent MCP 47、脚本21项通过。
-- 正式 ARM64 候选 `4916ae2f`（源码 `f32c5000`）经 ext4 正式安装、独立核验、Root 准备，冷启动22.207s。两次真实 `git_status` 均读出本人工作区独立标记并完成投递。稳定空闲输出读取约1/s，cgroup v2 实读 Core、工作和出口限额与预期一致。Root 服务停用时启动拒绝并提示诊断，同一 boot 恢复后以新运行代在24.560s启动，第二次 Git 调用通过。两轮正常停止均回收原进程树和 cgroup，最终活动容器、工作租约和承诺清零，原基础预算保持。
-- [实测§79](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md) 沿用同一正式包，管理员批量启动两个真实实例用时43.901s，再次启动正确跳过。两实例并跑真实 Git MCP 与普通对话。5GiB/1024 PIDs 共享池下，两套标准工作域需6.375GiB/1096 PIDs，B 的第二份工作域请求30.046s后收到 Root `CAPACITY_WAIT`。A 停止后原工作租约归还，B 同一 Core 取得同量2.125GiB/288 PIDs，新的真实 Git 调用成功。最后批量停止，两 Core idle，零活动容器/租约/承诺。
-- 原单实例平台及双实例平台实际整机启动均为安全拒绝，Root 手动启动失败，双实例的批量启动逐项返回 `CRABOT_EXECUTION_UNAVAILABLE`。原注册、账本及成果摘要一致，易失的控制/工作位及网络挂载已消失，开通收据仍绑定上一 boot。用户已确认 `2026-11-30-linux-system-cross-boot-recovery-design.md`。
-- 双工作域测试候选 `e4a7b633` 沿用 `f32c5000` 程序及三份原镜像 ID，32 层逐层比对。压缩导入归档并沿用原共享上限，只收紧单工作域内存和 PIDs。VM 实测资料峰值 63.81GiB，宿主可用最低 36.03GiB。覆盖挂载被出口规范路径校验拒绝，封存该次记录后以 ext4 上的正式程序路径完成初始化。
-- 管理员批量启动两个实例 34.296s，两个真实工作域及四个容器同时就绪，cgroup v2 与 4.875GiB/968 PIDs 的账本承诺一致。两次握手/调用复验分别在 365ms、374ms 观察到同连接第 21 个请求及 `CAPACITY_WAIT`，两路真实 Git MCP 的结果未全部投递。B 未知时原额度保留，本人停止 1.742s 后清理其进程与额度，A 的 Core 和工作域未换代。最终批量停止 3.802s，两个 Core idle、容器/租约/承诺均归零，原程序路径已复位并全量核验。
-- `5f4d327d` 在原有有限队列内错开 MCP 所有者和工作域的整组复验时机。第 21 个请求被原 Root 限流的回归先红后绿，Core 执行保护 47 文件 969 项及类型检查通过。ARM64 正式候选 `bae8b13b` 重封后通过受保护安装与 Root 首次初始化，两实例批量启动 33.377s。本轮控制面未见 `CAPACITY_WAIT`。两份同时创建命中专用 Docker 的 128 PIDs 硬上限，A 的创建结果未知并保留原承诺。B 正常完成真实 `git_status`，退出归还 1.375GiB/224 PIDs，以新域复用同量后再次得到真实回执。
-- 同一次开机内 Root 停止期间拒绝业务启动，重启后控制入口和 B 的 Core 恢复。B 工作域的资源 helper 在 OpenSandbox 创建请求前以状态码 1 退出，原申请和租约一致，Git 工具目录复验未通过。两 Core 已停止，专用容器为零，两个未知域及原租约继续计账。已封存原账本和候选镜像并恢复原程序树。测试资料峰值 63.82GiB，宿主可用最低 35.94GiB。
-- ARM64 VM 使用真实 cgroup v2、systemd 和发行 helper 复现了一个相同失败形态：派发前允许两个待回收 cgroup，helper 启动后触发容量检查并退出。原 B 失败时的计数未留存。修复 `6b537d1c` 在派发前计入即将启动及已派发但尚未出现在 cgroup 树中的 helper。VM 实测满额返回 `CAPACITY_WAIT` 且未派发，释放一位后新申请经原 helper 成功，原两笔未知租约继续保留。Core 执行保护 47 文件 974 项及类型检查通过，正式链路仍待复验。
-- ARM64 正式候选 `ded13911` 通过全量核验及实际首次准备。管理员批量启动两个实例 35.406s。工作域分开建好后，两个实际 Agent 的 Git MCP 并行完成 `git_status` 及投递，各读到自己的工作区标记。内核限额与账本实读一致，承诺合计 4.875GiB/968 PIDs，工作池为 5GiB/1,024 PIDs。
-- A 正常停止归还 1.375GiB/224 PIDs，B 在原工作域继续完成真实 Git。A 后来拿到同量额度且容器启动，但 Git 执行通道未就绪，具体原因未证实。正常停止收口该笔以及 B 的工作，两 Core idle，容器、租约和工作承诺清零。Root 服务停用时启动安全拒绝；同一次开机内 Root 13.744s 恢复，六项原数据摘要保持，B 新工作域复用同量额度并成功完成真实 Git 和投递，停止后二次归零。整机重启后的产品恢复仍待实现及正式包验收。
-- 隔离后端的128/192两组 PIDs 对照均创建两份沙盒，Docker 峰值127。ARM64 VM 用发行 Node 22 另复现桥接 socket 创建时0755、稍后0600的就绪竞态。现有 Root 门禁在初始时刻拒绝。局部修复 `21c8ecb4` 让 socket 始终以0600发布并恢复原 umask。相同 Linux 用例从红转绿。上轮 A 未就绪的具体原因仍未证实。
-- 正式候选 `ff0552f0` 两次通过双实例同时冷建及并行真实 Git。完整复验批量启动35.421s，两份域均在首个工作容器启动前派发，重叠证据1.616s。专用 Docker 测试上限192、上级384、整机1,536、工作池1,024。峰值128，零上限事件。实际工作承诺加基础额度4.875GiB/968 PIDs，两用户各读本人工作区并投递。此配置仍用作资格测试。
-- A 停止1.764s，原角色进程和 cgroup 消失，归还1.375GiB/224 PIDs。B 在原域继续完成 Git。A 重新取得同量，以新域和新 Admin 登录实际完成 Git 及投递。批量停止4.031s，两实例 idle，工作容器、租约及承诺为零。另一次刷新测试模型配置时，两笔新建停在 helper 已准备、尚未派发，额度保留。原因及针对性诊断待补。
-- 本轮使用临时内存ext4存放专用引擎。原程序、SQL、注册和准备记录已复位核验，原档案保留。资料峰值63.92GiB，宿主可用最低35.68GiB。完整脱敏回执 `linux-arm64-bridge-cold-reuse-20261201.json`。整机复验需要持久化原引擎和发行材料。
-- 整机恢复已接入固定 Root 开机入口、原设施和镜像核验、逐实例额度收据、自启及90秒关机收口。ARM64 VM 用真实归档账本的副本恢复了两实例六资源位和两工作区挂载；带未结算记录的两实例保留原承诺。隔离工作区故障只阻断一个实例，修复后按原操作恢复，兄弟实例的资源位和 Core 记录不变。
-- ARM64 VM 的 systemd 对照证实，关机信号需先交给 Root 主进程，专用后端和受限回收位需在收口阶段保留。默认依赖下回收 helper 被关机事务拒绝，用依赖范围明确的固定回收单元可以启动。已据此更新配置，并修正开机单元自身 CPU 上限导致的宿主资源误判。自启收据只选明确开启且已核验的实例，同一开机重复读取以及替代 unit invocation 均拒绝再次派发。
-- ARM64 VM 用与正式候选逐字节一致的 8 个恢复模块，在账本副本上实测两处进程中断。分别在 cgroup 和挂载已建立但回执未写入、SQLite 已提交但实例尚未发布时终止写者；新写者取得原生锁，核实并沿用原操作、systemd 实例和挂载，两次均恢复两个实例，重复进入时回执和账本摘要一致。完整回执见 `linux-arm64-cross-boot-components-20261201.json`。
-- ARM64 完整候选 `16311dfd`（源码 `d49b2cfa`）经 ext4 正式安装及 15 项 Root 准备。两实例批量启动 34.342 秒，两工作域同时冷建并各自完成真实 Git MCP 和投递。Docker 进程峰值 130/192，零上限事件。A 停止归还 1.375 GiB/224 PIDs，B 在原域继续完成 Git，A 取得同量开新域后再次成功。批量停止后两个 Core idle，工作容器、租约和承诺均归零。
-- 同次开机内 Root 停用期间拒绝新启动，恢复后重发控制入口并启动 B 的 Core。B 未取得 Git 目录就绪，未发出新业务任务。一个回收 helper 停在准备阶段，原额度继续计账。实读 helper cgroup 活跃对象 0、待回收对象 2、上限 4，计入原预留和新派发后复现 `CAPACITY_WAIT`。后续源码已给这条派发前门禁补上 Root 日志计数，每分钟最多一条，Core 执行相关 48 文件 992 项及类型检查通过。
-- 真实关机回执记录 1 笔待核验，重启后原承诺和租约仍在。临时引擎和镜像挂载随关机消失，开机单元安全拒绝并给出管理员复验命令。源码已进一步区分发行核验失败并给出匹配安装包修复提示，安装、材料核验及启动 53 项通过。
-- ARM64 候选 `16311dfd` 保持实际 Git 工作域时正常关机，两 Core 都已退出，原工作域仍需核验。一笔 1.375 GiB/224 PIDs 原承诺和租约继续计账，用户 Git 标记和基础额度保持。原租约仍为 assigned，只有原 activate helper 成功回执，回收 helper 还未派发。容器 scope 先退出，Root 汇报之后专用引擎才停、工作域挂载才卸载。已补工作域停止阶段日志，Core 执行 993 项及类型检查通过，具体失败检查和修复后实机复验待完成。脱敏回执 `linux-arm64-p8-active-work-shutdown-20261201.json`。
-- 正式 ARM64 候选 `2aff4a7f` 对照确认，实际 Git 工作域关机时，原工作位和工作父组比 Root 首次退出核验提前约 206 毫秒撤下。两次 `observe_exit` 返回 `OUTCOME_UNKNOWN`，回收 helper 未派发，原承诺和租约继续计账。两 Core idle，Root 汇报后专用后端才停止。
-- VM 的 systemd 255 对照确认，在第一次加载前预置 Root 配置可保留原工作位身份。获批后由 `1fd04614` 接入正式开通和开机恢复。两份指定旧试验归档再次逐字节重建校验后，已换成紧凑副本；宿主实际释放约 2.68 GiB。沿用原 ext4、前一版的固定辅助镜像和原资源限额。
-- ARM64 正式候选 `8e27abc8` 经校验安装和 15 项 Root 初始化，两实例批量启动 35.304 秒。两工作域冷建重叠 1.791 秒，Docker PID 峰值 128/192，两次真实 Git 同时完成。停止 A 后返还 1.375 GiB/224 PIDs，B 在原 Core 和工作域继续完成 Git，A 新域按同量复用。正常关机时 B 的真实工作域仍在运行，Root 核实停止 1 项、待核验 0 项。
-- 同一候选整机重启后核实原引擎设备号和 inode、原登记、凭据和工作区，恢复六个资源位，原租约已归还。显式自启的 A 自动启动，B 在管理员批量启动前保持停止。重启后两实例完成真实 Git MCP 和交付，最终两 Core idle、工作承诺及租约归零。同次开机停用 Root 时新增 Core 拒绝，Root 恢复后 B 也再次完成真实 Git 和退出回收。
-- `ab1d8d82` 读取固定关机配置时仅兼容原 helper 的三份受信限额文件，确认其保护、内容与 systemd 读回一致。980 项及类型检查通过，正式候选 `8e69ad33` 已封装并用自身产物在 VM 实读复验两个实例的四个原工作位。完整整机循环实测对应 `8e27abc8`，最新包的整机重跑及管理后台、跨平台仍待各自验收。原基线字节和 inode 相同，VM 已停。脱敏回执 `linux-arm64-p10-p11-formal-power-recovery-20261201.json`。
-- 12 月 2 日复位 Git 工作树缺失文件及原 VM 管理元数据。原 `8e27abc8` 再次冷开机后，A 按设置自启并完成实际 Git MCP 和投递，B 保持停止。停止 A 后两 Core idle、工作容器／承诺／租约归零。冻结输入重新封装得到相同 `8e69ad33`，共 32,667 个文件。两份工作归档仅末层变化，单独加载新版会增加约 1.4 GiB，64 GiB 测试预算仅余约 74 MiB。31.13 MiB 双向差分已保存在测试 VM，两个方向均逐字节验证。原工作归档保持，VM 正常退出。最新包完整验收待测试镜像轮换确认。脱敏回执 `linux-arm64-p11-rebuild-storage-20261202.json`。
-- ARM64 正式 P11 `8e69ad33` 用原生 ext4 程序路径和临时 ext4 专用引擎通过 15 步 Root 首次准备。管理员批量启动 36.418 秒，两工作域冷建重叠 1.717 秒，两个真实 Git 均投递。Docker PIDs 峰值 131/192，零上限事件。A 再次申请遇辅助组 0 可见、2 待回收、预留 3、上限 4，Root 派发前返回 `CAPACITY_WAIT`。这一组验证最终容器、承诺和租约归零。
-- P11 同次开机 Root 关闭时拒绝新 Core，15.880 秒恢复两控制入口，B 完成真实 Git 与投递。随后收口有一笔 `1.375 GiB/224 PIDs` 留账。一次限定空辅助组的缓存回收使 60 KiB 和两个待回收对象归零；显式停止又在 `dispose_preparation` 遇到同租约的未派发回收收据。源码 `c38b22c5` 修复该项，回归先红后绿，ARM64 定向 206 项和 Core 类型检查通过。共享辅助组自动回收仍待设计确认，修复后正式整链与最新包整机重启待验收。
-- 原 P10 镜像、归档、包校验和、数据 inode 及字节全量复核，P11 的原待确认租约和账本保留，VM 已正常关机。未轮换原测试镜像。脱敏实测 `linux-arm64-p11-dual-root-reclaim-20261202.json`。
-- ARM64 正式候选 `54f3f28b`（`c38b22c5`）通过整包校验、15 步 Root 准备和 37.418 秒双实例批量启动。原限额下做受控容量对照，B 同一租约的启动和回收均在实际派发前拒绝。容量恢复后正式停止 0.637 秒确认并返还 1.375 GiB／224 PIDs，A 保持原 Core 和工作域。B 新工作取得同量，两人在原限制下真实 Git MCP 并行重叠 3.478 秒并分别投递，最终两 Core idle、容器／承诺／租约归零。
-- P12 的同次开机 Root 关闭时新 Core 启动拒绝，15.650 秒重新发布两个控制入口，核对持久文件字节和 inode 相同。新 Git 初始化又遇两个自然残留触发原 `CAPACITY_WAIT`。人工处理空辅助组后原停止、新 Git 与结果投递、最终正常停止均通过。后来一组新残留未在首次观察窗内及时归零，到实际最后停止时降为一，Helper 硬上限仍为 4。自动回收仍待书面设计确认，最新版在持久引擎上的整机复验仍待完成。
-- 已校验并复位原 P10 发行与全部旧测试镜像，P11 原报告账本字节保持，P12 独立账本归零后封存；原 ARM64 VM 正常关机。脱敏回执 `linux-arm64-p12-stop-reuse-and-recovery-20261202.json` 与精简构建输入 `linux-arm64-p12-build-overrides-20261202.tgz` 已保留。
-- 局部授权修复已进入z完整包（32578项/约3.815GB、inventory4c4c941f、源码bd4c62d8），正式安装＋独立Root核验通过，z平台/业务未启动。原y程序已实际重建核验、engine完整归档比较后保留，原SQL/计账/注册/维护/key同inode封存，原实例数据和workspace源目录保持。
-- Scrapling 新缓存沿本人原工作区 `.crabot-mcp/scrapling`，原缓存保留。标准内置及自定义边界 48 项、诊断及元数据 29 项、本地 ARM64 入口 6 项通过。P12 正式包实测内置 MCP 启动、本人 UID 和 0700 权限、无桌面时拒绝显式有头请求。另一实例的受管 MCP 写入文件，本人在原工作区读取并修改，Agent 读到最新内容。两个视图 inode 相同，停止后成果仍在。
-- P12 的公开 HTTPS 请求返回通用 MCP 错误。P22 核验该次两份实际派发计划，均为默认拒绝且无出口放行规则。P10 实域读回同样的出口策略，已封装的 Scrapling 7,384 个清单项与 P12 一致。原 ARM64 VM 独立私网实测带证书校验的本地 HTTPS 并返回预期正文；连接拒绝和证书错误均对外返回同一通用错误。实际浏览器渲染与正式出网能力仍待验收。
-- P12 两实例正常停止，容器、租约和工作承诺归零，Scrapling 留一个 0700 空临时目录。P22 本地对照确认 EOF 正常清理，强制终止可留下同样的空目录；空闲 SIGTERM 不能及时唤醒事件循环。仅在夹具内改用线程安全调度原取消，进程自行退出且目录清理。正式 Root 停止仍调用 OpenSandbox 的强制删除；此路径的临时数据收口尚未完成。两工作容器的私有根实测为可写，与缓存 spec 的只读描述有出入。原安装及归档核验完成，VM 正常关闭。脱敏回执 `linux-arm64-p12-scrapling-workspace-20261202.json` 和 `linux-arm64-p12-scrapling-egress-and-stop-20261202.json`。最新包持久引擎整机复验、管理后台和跨平台仍待验收。
-- P23 在 ARM64 VM 用与 P12 校验一致的 13 个发行组件和实际 MCP SDK 做合成后端对照。同一连接可并行两个调用，工作域只计一份承诺，申请第二工作域返回 `CAPACITY_WAIT`。服务收到了取消但原调用仍在执行时，新调用仍被派发，兄弟调用正常返回。按调用的额度准入和取消待确认时暂停新派发尚未接上。合成服务正常退出并清空实验承诺。
-- P23 收尾时，原 P10 自启测试实例的 Core 已退出，正式停止及一次同实例重试仍失败。独立实查原工作域无进程、无容器，原创建记录仍为 `dispatching` 且未取得 sandbox ID。关机前保留一笔 1.375 GiB／224 PIDs 承诺及原租约。P10 与 P12 中该 OpenSandbox 后端模块字节一致；本次正式停止失败实测只对应 P10，具体创建失败原因未确认。原 P10 安装及过去归档复核通过，VM 已正常关闭。脱敏回执 `linux-arm64-mcp-call-admission-and-stop-20261202.json`。
-- P24 用固定 OpenSandbox 1.2.1 的实际创建方法和合成后端确认，调用者取消后原创建线程仍可完成。现有按 sandbox ID 保存的元数据缺少原创建完成证明。独立回执原型在丢回复时保留了原 ID，写入中断、清理未知和身份不符仍保持未知；排他领受及退休后迟到请求分别通过有限对照。创建回执方案 `2026-12-02-opensandbox-create-receipt-design.md` 已确认，原 P10 账本保持。脱敏验证 `linux-arm64-opensandbox-create-receipt-probe-20261202.json`。
-- P25 用 SDK 1.29.0 的独立对照确认，显式取消或超时后，原处理器后来完成也不会发出该请求的回复，兄弟调用仍可完成。共享 stdio 调用级额度及取消待确认时暂停该服务新派发的方案待确认。脱敏验证 `linux-mcp-cancellation-wire-and-admission-probe-20261202.json`。
-- 已把确认的创建回执接入正式 Root 和固定 OpenSandbox 入口。恢复可补绑原 ID，先核容器和 cgroup，再走原退出与额度归还。未受理请求可被封闭；受理无结果、写入未确认及原身份冲突继续留账。Core 46 文件 993 项、Python 27 项、类型检查及实际 JS/Python 文件交接通过。最新正式 ARM64 包整机验收等待测试镜像轮换确认。脱敏回执 `linux-opensandbox-create-receipt-source-verification-20261202.json`。
-- 从关机的 ARM64 测试盘只读提取原 P10 发行清单，内外两份记录的 3,298 个后端文件一致。复算原 P12 的制镜前 Core 摘要一致。新版回执代码的 Core 和固定 OpenSandbox 已冻结为一份构建输入，128 个载荷文件逐字节校验，两次独立重建归档完全一致。未来实际封包需先匹配该 Core 摘要与后端指纹。构建输入 `cq-p27-arm64-receipt-build-input-20261202.tgz`，回执 `linux-arm64-receipt-build-input-verification-20261202.json`。VM 未开机，累计测试资料余额约 10.8 MiB，最新包整机验证等待可逆试验镜像轮换确认。
-- 关机盘只读复算原工作镜像，P12 对照的实际镜像 ID 完全一致。新版制镜前 Core 对应预期工作镜像 `sha256:c4abec99…`，新末层展开为 1,461,319,680 B。宿主实占且在测试盘标为空闲的块约 13.4 MiB，已核重复公开输入约 209 MiB；按全回收高估并计入现有余额也仅约 233 MiB。保持 64 GiB 测试上限，近端仍需镜像轮换授权。未开机、删除材料或改变原账本。脱敏回执 `linux-arm64-p27-work-layer-and-storage-headroom-20261202.json`。
-- 关机盘只读逐项核验 P10 原安装 32,667 项。仅用原程序和独立 Python 底镜像重建 P10 工作归档，大小和原 SHA-256 一致。相同方式复现 P12 实机包的工作归档及完整 Core 摘要。新版流式复算预期完整 Core 摘要 `8b69c9c6…`、32,671 项，工作归档摘要 `b836bc5b…`。脱敏回执 `linux-arm64-p27-full-core-preview-and-original-restore-20261202.json`。实际落盘、正式安装与整机测试仍待旧测试镜像可逆轮换确认。
-- 沿用 4 CPU／12 GiB／40 GiB 隔离 VM。P23 关机资料余额约 13.4 MiB，宿主可用约 35.8 GiB，保持 30 GiB 停止线。旧原始记录及未确认账目保留。产品提交仍在本地，PR 未提交。
+- [架构草案](crabot-docs/superpowers/specs/2026-11-21-harness-sandbox-and-resource-governance-design.md)覆盖宿主变更门禁、知情例外、实例总预算/弹性、普通人/专家可用性和持久文件交接；正式协议和产品执行策略尚未修改。
+- 2026-11-22 按用户所选独立本机 Linux VM 完成[第一关基础验证](crabot-docs/superpowers/research/2026-11-22-sandbox-qualification-phase1-results.md)：N 的基本资源/文件/合成桌面部分通过，但 work 整组 OOM 未通过；P 首次带 disk 配额创建被 Docker 拒绝后停止，资源/网络压力未测。42 项研究脚本测试通过，登记预算全部清零、VM 已 Stopped；真实 Crabot、动态弹性、Windows/Mac 和最终后端未定，未改现有业务 Docker 或连接事发机器。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）
 

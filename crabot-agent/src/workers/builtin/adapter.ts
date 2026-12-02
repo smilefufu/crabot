@@ -409,6 +409,9 @@ export class BuiltinWorkerAdapter implements WorkerAdapter {
        * 跨重启不可用），供契约套件与单测使用。
        */
       readonly resolveRuntime?: BuiltinRuntimeFactory
+      readonly onRuntimeConfigApplied?: (listener: () => void) => () => void
+      readonly runtimeConfigAppliedGeneration?: () => number
+      readonly resolveModelConfig?: () => import('../../engine/llm-adapter-types.js').LLMConfigSwap | Promise<import('../../engine/llm-adapter-types.js').LLMConfigSwap>
     },
   ) {}
 
@@ -1220,6 +1223,9 @@ export class BuiltinWorkerAdapter implements WorkerAdapter {
     instance.activeTools = activeTools
     const clearActiveTools = () => activeTools.clear()
     abortController.signal.addEventListener('abort', clearActiveTools, { once: true })
+    let currentBuiltin = builtin
+    const initialConfigGeneration = builtin.configGeneration ?? this.deps.runtimeConfigAppliedGeneration?.()
+    const resolveModelConfig = this.deps.resolveModelConfig
     let result: EngineResult = await withChildExecutionEnv(instance.executionEnv, () => runEngine({
       prompt: '',
       adapter: builtin.adapter,
@@ -1233,6 +1239,26 @@ export class BuiltinWorkerAdapter implements WorkerAdapter {
         getResolvedPermissions: builtin.getResolvedPermissions,
         onBeforeLlmCall: builtin.observeTools,
         ...(!branch && builtin.maxTurnsPerBurst !== undefined ? { maxTurns: builtin.maxTurnsPerBurst } : {}),
+        ...(resolveModelConfig ? {
+          subscribeConfigChanged: this.deps.onRuntimeConfigApplied,
+          configGeneration: this.deps.runtimeConfigAppliedGeneration,
+          initialConfigGeneration,
+          onConfigChanged: async () => {
+            const nextGen = this.deps.runtimeConfigAppliedGeneration?.()
+            const update = await resolveModelConfig()
+            if (update) {
+              currentBuiltin = {
+                ...currentBuiltin,
+                ...(update.adapter ? { adapter: update.adapter } : {}),
+                ...(update.model !== undefined ? { model: update.model } : {}),
+                ...('maxTokens' in update ? { maxTokens: update.maxTokens } : {}),
+                ...('thinking' in update ? { thinking: update.thinking } : {}),
+                ...(nextGen !== undefined ? { configGeneration: nextGen } : {}),
+              }
+            }
+            return update
+          },
+        } : {}),
         // 每次实际主推理请求前（包括内部重试），消费本执行线排队的输入。
         drainExternalInputs: () => this.takeQueuedInputsAsExternal(instance),
         hasPendingExternalInputs: () =>
@@ -1431,7 +1457,7 @@ export class BuiltinWorkerAdapter implements WorkerAdapter {
     })
 
     if (continueBurst) {
-      await this.runBurst(instance, handle, builtin)
+      await this.runBurst(instance, handle, currentBuiltin)
     }
   }
 

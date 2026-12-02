@@ -4,7 +4,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { BgEntityRegistry } from '../../../src/engine/bg-entities/registry'
-import { spawnPersistentShell, readProcStartTime, runShellWithGrace, exitcodeFileForLog, killShellTree } from '../../../src/engine/bg-entities/bg-shell'
+import { spawnPersistentShell, readProcStartTime, runShellWithGrace, exitcodeFileForLog, killShellTree, wrapCommandWithInlineStreamCapture } from '../../../src/engine/bg-entities/bg-shell'
 import type { BgShellRegistryRecord } from '../../../src/engine/bg-entities/types'
 import * as resolveBashPathModule from '../../../src/utils/resolve-bash-path'
 
@@ -472,4 +472,35 @@ describe('runShellWithGrace', () => {
     expect(result.stdout).toBe(stdoutChunk)
     expect(result.stderr).toBe(stderrChunk)
   }, 5_000)
+
+  it('adds --pid=$$ to tail -f only on Windows and emits kill -9 fallback in drain/cleanup', () => {
+    const winScript = wrapCommandWithInlineStreamCapture(
+      'echo hi',
+      '/tmp/ec',
+      '/tmp/out',
+      '/tmp/err',
+      '/tmp/out.fifo',
+      '/tmp/err.fifo',
+      'win32',
+    )
+    expect(winScript).toContain("tail -n +1 -f --pid=$$ '/tmp/out' &")
+    expect(winScript).toContain("tail -n +1 -f --pid=$$ '/tmp/err' >&2 &")
+    expect(winScript).toContain('kill -9 "$__crabot_stdout_tail" "$__crabot_stderr_tail" 2>/dev/null')
+
+    for (const posix of ['darwin', 'linux'] as const) {
+      const posixScript = wrapCommandWithInlineStreamCapture(
+        'echo hi',
+        '/tmp/ec',
+        '/tmp/out',
+        '/tmp/err',
+        '/tmp/out.fifo',
+        '/tmp/err.fifo',
+        posix,
+      )
+      expect(posixScript).not.toContain('--pid=')
+      expect(posixScript).toContain("tail -n +1 -f '/tmp/out' &")
+      expect(posixScript).toContain("tail -n +1 -f '/tmp/err' >&2 &")
+      expect(posixScript).toContain('kill -9 "$__crabot_stdout_tail" "$__crabot_stderr_tail" 2>/dev/null')
+    }
+  })
 })

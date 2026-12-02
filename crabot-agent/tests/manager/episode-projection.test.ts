@@ -40,10 +40,36 @@ describe('projectManagerEpisode', () => {
     expect(result.reply_excerpt).toBe('first reply')
     expect(result.latest_reply_excerpt).toBe('latest delivered')
     expect(result.latest_reply_at).toBe('2026-09-20T14:10:13.000Z')
+    expect(result.replies).toEqual([
+      { excerpt: 'first reply', sent_at: '2026-09-20T13:12:46.000Z', tool_name: 'send_message' },
+      { excerpt: 'latest delivered', sent_at: '2026-09-20T14:10:13.000Z', tool_name: 'send_message' },
+    ])
     const parent = { ...result, human_inputs: { coverage: 'complete' as const, items: [{ platform_message_id: 'm1', platform_timestamp: '2026-09-20T14:05:00.000Z', preview: 'latest input' }] } }
     const child = withCausalParent({ ...trace(), trigger: { type: 'worker_event', summary: 'worker' } }, parent)
     expect(child.causal_parent?.human_inputs).toEqual(parent.human_inputs)
     expect(child.causal_parent?.latest_reply_excerpt).toBe('latest delivered')
+    expect(child.causal_parent?.replies).toEqual(result.replies)
+  })
+
+  it('replies[] 按 sent_at 升序收集多种已核实回复工具并忽略未确认回执', () => {
+    const priv = {
+      ...tool('send_private_message', JSON.stringify({ content: '私聊回复在后' }), JSON.stringify({ platform_message_id: 'pm-priv-1' })),
+      ended_at: '2026-09-20T14:12:00.000Z',
+    }
+    const text = {
+      ...tool('send_message', JSON.stringify({ content: '文本回复在先' }), JSON.stringify({ sent_at: '2026-09-20T14:10:00.000Z' })),
+      ended_at: '2026-09-20T14:10:00.000Z',
+    }
+    const summary = {
+      ...tool('send_daily_reflection_summary', JSON.stringify({ content: '总结' }), JSON.stringify({ sent_at: '2026-09-20T14:15:00.000Z' })),
+      ended_at: '2026-09-20T14:15:00.000Z',
+    }
+    const result = projectManagerEpisode(trace({ spans: [priv, text, summary] }), facts)
+    expect(result.replies).toEqual([
+      { excerpt: '文本回复在先', sent_at: '2026-09-20T14:10:00.000Z', tool_name: 'send_message' },
+      { excerpt: '私聊回复在后', sent_at: '2026-09-20T14:12:00.000Z', tool_name: 'send_private_message' },
+      { excerpt: '总结', sent_at: '2026-09-20T14:15:00.000Z', tool_name: 'send_daily_reflection_summary' },
+    ])
   })
 
   it('提取回复、派活/跟进/取消/请求中断，并 join worker 标题', () => {
@@ -60,6 +86,18 @@ describe('projectManagerEpisode', () => {
       { occurred_at: '2026-08-17T00:00:00.000Z', kind: 'send_to_worker', label: '跟进：部署 Minecraft', worker_id: 'w-1' },
       { occurred_at: '2026-08-17T00:00:00.000Z', kind: 'cancel_worker', label: '取消：部署 Minecraft', worker_id: 'w-1' },
       { occurred_at: '2026-08-17T00:00:00.000Z', kind: 'other', label: '请求中断：部署 Minecraft', worker_id: 'w-1' },
+    ])
+  })
+
+  it('忽略 review_pending/dispatched=false/失败的未实际派发 span，只投影实际成功派工', () => {
+    const result = projectManagerEpisode(trace({ spans: [
+      tool('spawn_worker', JSON.stringify({ title: '延迟任务', prompt: 'p' }), JSON.stringify({ status: 'review_pending', review_id: 'rev-1', dispatched: false })),
+      tool('send_to_worker', JSON.stringify({ worker_id: 'w-1', text: '被关闸' }), JSON.stringify({ status: 'gate_closed', dispatched: false })),
+      { ...tool('spawn_worker', JSON.stringify({ title: '失败任务', prompt: 'p' }), JSON.stringify({ error: 'boom' })), status: 'failed' },
+      tool('spawn_worker', JSON.stringify({ title: '部署 Minecraft', prompt: '实际派发' }), JSON.stringify({ worker_id: 'w-1' })),
+    ] }), facts)
+    expect(result.actions).toEqual([
+      { occurred_at: '2026-08-17T00:00:00.000Z', kind: 'spawn_worker', label: '派活：部署 Minecraft', worker_id: 'w-1' },
     ])
   })
 

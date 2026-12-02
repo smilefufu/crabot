@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest'
 import { runEngine } from '../../src/engine/query-loop.js'
 import { defineTool } from '../../src/engine/tool-framework.js'
-import type { LLMAdapter, LLMStreamParams } from '../../src/engine/llm-adapter.js'
+import { callNonStreaming, type LLMAdapter, type LLMStreamParams } from '../../src/engine/llm-adapter.js'
 import type { LLMConfigSwap } from '../../src/engine/llm-adapter-types.js'
 import { StreamTimeoutError } from '../../src/engine/retry-utils.js'
 import type {
@@ -1856,5 +1856,127 @@ describe('tool-use closure at Engine boundaries', () => {
       { type: 'tool_use', id: 'duplicate', name: 'Read', input: {} },
     ], 'tool_use')]), options: baseOptions({ tools: [tool] }) })).rejects.toThrow('duplicate')
     expect(tool.call).not.toHaveBeenCalled()
+  })
+
+  it('switches on a later-turn retry when config changed during an earlier non-retrying turn', async () => {
+    let generation = 1
+    let oldCalls = 0
+    let newCalls = 0
+    const requests: Array<{ provider: string; model: string; maxTokens?: number; thinking?: unknown }> = []
+    const readTool = defineTool({
+      name: 'Read', description: 'Read', inputSchema: {}, isReadOnly: true,
+      call: async () => ({ output: 'ok', isError: false }),
+    })
+    const oldAdapter: LLMAdapter = {
+      async *stream(params) {
+        requests.push({ provider: 'old', model: params.model, maxTokens: params.maxTokens, thinking: params.thinking })
+        if (++oldCalls === 1) {
+          generation = 2
+          yield* toolUseResponse('c1', 'Read', {})
+          return
+        }
+        throw new StreamTimeoutError('ttfb', 90000)
+      },
+      updateConfig() {},
+    }
+    const newAdapter: LLMAdapter = {
+      async *stream(params) {
+        requests.push({ provider: 'new', model: params.model, maxTokens: params.maxTokens, thinking: params.thinking })
+        yield* ++newCalls === 1 ? toolUseResponse('c2', 'Read', {}) : textResponse('Done after later turn switch')
+      },
+      updateConfig() {},
+    }
+    const onConfigChanged = vi.fn(async (): Promise<LLMConfigSwap> => ({
+      adapter: newAdapter,
+      model: 'new-model',
+      maxTokens: undefined,
+      thinking: undefined,
+    }))
+
+    const result = await runEngine({
+      prompt: 'Read twice',
+      adapter: oldAdapter,
+      options: baseOptions({
+        tools: [readTool],
+        model: 'old-model',
+        maxTokens: 8192,
+        thinking: { level: 'high' },
+        initialConfigGeneration: 1,
+        configGeneration: () => generation,
+        onConfigChanged,
+      }),
+    })
+
+    expect(result.outcome).toBe('completed')
+    expect(result.finalText).toBe('Done after later turn switch')
+    expect(requests).toEqual([
+      { provider: 'old', model: 'old-model', maxTokens: 8192, thinking: { level: 'high' } },
+      { provider: 'old', model: 'old-model', maxTokens: 8192, thinking: { level: 'high' } },
+      { provider: 'new', model: 'new-model', maxTokens: undefined, thinking: undefined },
+      { provider: 'new', model: 'new-model', maxTokens: undefined, thinking: undefined },
+    ])
+    expect(onConfigChanged).toHaveBeenCalledTimes(1)
+  })
+
+  it('forwards initialConfigGeneration and subscribeConfigChanged into prepareToolBatch retries and keeps swap for later turns', async () => {
+    let generation = 1
+    let oldCalls = 0
+    let newCalls = 0
+    const modelsSeen: string[] = []
+    const readTool = defineTool({
+      name: 'Read', description: 'Read', inputSchema: {}, isReadOnly: true,
+      call: async () => ({ output: 'ok', isError: false }),
+    })
+    const oldAdapter: LLMAdapter = {
+      async *stream(params) {
+        modelsSeen.push(`old:${params.model}`)
+        if (++oldCalls === 1) {
+          generation = 2
+          yield* toolUseResponse('c1', 'Read', {})
+          return
+        }
+        throw new StreamTimeoutError('ttfb', 90000)
+      },
+      updateConfig() {},
+    }
+    const newAdapter: LLMAdapter = {
+      async *stream(params) {
+        modelsSeen.push(`new:${params.model}`)
+        yield* ++newCalls === 1 ? textResponse('review-ok') : textResponse('Turn 2 done')
+      },
+      updateConfig() {},
+    }
+
+    const result = await runEngine({
+      prompt: 'Review then answer',
+      adapter: oldAdapter,
+      options: baseOptions({
+        tools: [readTool],
+        model: 'old-model',
+        initialConfigGeneration: 1,
+        configGeneration: () => generation,
+        onConfigChanged: async () => ({ adapter: newAdapter, model: 'new-model' }),
+        prepareToolBatch: async (ctx) => {
+          await callNonStreaming(ctx.adapter, {
+            messages: [{ id: 'rev', role: 'user', timestamp: 0, content: 'review' }],
+            systemPrompt: 'review',
+            tools: [],
+            model: ctx.model,
+            thinking: ctx.thinking,
+            signal: ctx.signal,
+            configChangedSignal: ctx.configChangedSignal,
+            subscribeConfigChanged: ctx.subscribeConfigChanged,
+            configGeneration: ctx.configGeneration,
+            initialConfigGeneration: ctx.initialConfigGeneration,
+            onConfigChanged: ctx.onConfigChanged,
+          })
+          return ctx.tools
+        },
+      }),
+    })
+
+    expect(result.outcome).toBe('completed')
+    expect(result.finalText).toBe('Turn 2 done')
+    expect(modelsSeen).toEqual(['old:old-model', 'old:old-model', 'new:new-model', 'new:new-model'])
   })
 })

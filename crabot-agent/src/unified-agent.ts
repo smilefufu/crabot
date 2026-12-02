@@ -95,7 +95,11 @@ import { WorkerOperationStore } from './workers/operations/store.js'
 import { resolveUserLevelBinary } from './workers/cli-binary.js'
 import { UserLevelInstaller } from './workers/install/user-level-installer.js'
 import { GrandfatherBootstrapStore } from './workers/operations/bootstrap.js'
-import { ScheduleScriptRunner, type ScheduleScriptDelivery } from './schedule-script-runner.js'
+import {
+  ScheduleScriptRunner,
+  type ScheduleScriptDeliverCondition,
+  type ScheduleScriptDelivery,
+} from './schedule-script-runner.js'
 
 function sanitizeWorkerOperationError(error: unknown): string {
   return (error instanceof Error ? error.message : String(error))
@@ -568,6 +572,7 @@ export interface TriggerScheduleParams {
     source_sha256: string
     timeout_seconds: number
     deliver_result: boolean
+    deliver_condition?: ScheduleScriptDeliverCondition
   }
   is_builtin?: boolean
 }
@@ -1359,6 +1364,15 @@ export class UnifiedAgent extends ModuleBase {
       // LLM 重试期间配置热切换的通知源与代数探针（spec 2026-08-30-llm-retry-config-hotreload）
       onRuntimeConfigApplied: (listener) => this.addRuntimeConfigAppliedListener(listener),
       runtimeConfigAppliedGeneration: () => this.getRuntimeConfigAppliedGeneration(),
+      resolveBuiltinModelConfig: () => {
+        const { sdkEnv } = this.resolveBuiltinWorkerSdkEnv()
+        return {
+          adapter: adapterFromSdkEnv(sdkEnv),
+          model: sdkEnv.modelId,
+          maxTokens: sdkEnv.maxTokens,
+          thinking: sdkEnv.thinking,
+        }
+      },
       onLlmRetry: (key, event) => { void this.sendManagerLlmRetry(key, event) },
       // Manager 消息工具不绑定旧 task context。
       messagingDeps: {
@@ -1565,17 +1579,22 @@ export class UnifiedAgent extends ModuleBase {
    * 加一条 `spawn_failed` 事件，manager 的 `spawn_worker` 拿到错误文本。静默降级只会让
    * manager 以为派活成功。
    */
-  private buildBuiltinWorkerRuntime(ctx: BuiltinRuntimeContext): SpawnSpec['builtin'] {
-    if (ctx.origin?.request && !ctx.request_runtime) throw new Error('CAPABILITY_UNKNOWN: Verified request runtime is required')
-    // 与现网 worker loop 同一个 slot（`initializeAgentLayer` 的 `model_config.cost_effective`），
-    // 但取值时机不同：那边在装配期解析成 `sdkEnvWorker` 字段，这里每次起化身现读现解析。
+  private resolveBuiltinWorkerSdkEnv(): { readonly sdkEnv: SdkEnvConfig; readonly configGeneration: number } {
+    const configGeneration = this.getRuntimeConfigAppliedGeneration()
     const connInfo = this.agentConfig?.model_config?.cost_effective
     if (!connInfo) {
       throw new Error(
         "[builtin-worker] model_config 缺少 'cost_effective' slot，无法解析 builtin worker 的 LLM 连接信息",
       )
     }
-    const sdkEnv = this.buildSdkEnv(connInfo)
+    return { sdkEnv: this.buildSdkEnv(connInfo), configGeneration }
+  }
+
+  private buildBuiltinWorkerRuntime(ctx: BuiltinRuntimeContext): SpawnSpec['builtin'] {
+    if (ctx.origin?.request && !ctx.request_runtime) throw new Error('CAPABILITY_UNKNOWN: Verified request runtime is required')
+    // 与现网 worker loop 同一个 slot（`initializeAgentLayer` 的 `model_config.cost_effective`），
+    // 但取值时机不同：那边在装配期解析成 `sdkEnvWorker` 字段，这里每次起化身现读现解析。
+    const { sdkEnv, configGeneration } = this.resolveBuiltinWorkerSdkEnv()
     let current = ctx
     const prepareTools = async () => {
       const permissions = ctx.resolve_permissions ? await ctx.resolve_permissions() : ctx.principal_permissions ?? null
@@ -1589,6 +1608,7 @@ export class UnifiedAgent extends ModuleBase {
       getResolvedPermissions: () => ({ ...narrowWorkerPermissions(BUILTIN_WORKER_PERMISSIONS, current.principal_permissions ?? null), cli_access: workerCliExecutionPermissions(current.principal_permissions).cli_access }),
       adapter: adapterFromSdkEnv(sdkEnv),
       model: sdkEnv.modelId,
+      configGeneration,
       // systemPrompt / tools 都给 thunk：engine 每轮 turn 重新 resolve，admin 中途 push 的
       // 人格 / skills / MCP 变更因此在同一个 burst 内即时生效（与现网 worker loop 的
       // buildSystemPromptDynamic / buildToolsDynamic 同款语义）。
@@ -3855,7 +3875,11 @@ export class UnifiedAgent extends ModuleBase {
     if (daily && (!params.reflection_window
       || !Number.isFinite(Date.parse(params.reflection_window.window_start))
       || !Number.isFinite(Date.parse(params.reflection_window.window_end))
-      || Date.parse(params.reflection_window.window_end) <= Date.parse(params.reflection_window.window_start))) {
+      || Date.parse(params.reflection_window.window_end) <= Date.parse(params.reflection_window.window_start)
+      || (params.reflection_window.expected_watermark !== undefined && (
+        !Number.isFinite(Date.parse(params.reflection_window.expected_watermark))
+        || Date.parse(params.reflection_window.expected_watermark) >= Date.parse(params.reflection_window.window_start)
+      )))) {
       throw new RpcError('INVALID_PARAMS', 'Builtin daily reflection requires a trusted window')
     }
     if (!daily && (params.reflection_window || params.reflection_proof)) throw new RpcError('INVALID_PARAMS', 'Reflection window requires builtin daily identity')
@@ -3882,9 +3906,15 @@ export class UnifiedAgent extends ModuleBase {
     }
     if (params.script) {
       const hash = createHash('sha256').update(params.script.source, 'utf8').digest('hex')
+      const cond = params.script.deliver_condition
+      const validCondition = cond === undefined || cond === 'always' || cond === 'non_empty' || cond === 'on_error'
+      const validCombination = typeof params.script.deliver_result === 'boolean'
+        && validCondition
+        && (params.script.deliver_result || cond === undefined || cond === 'always')
       if (hash !== params.script.source_sha256
         || !Number.isInteger(params.script.timeout_seconds)
-        || params.script.timeout_seconds < 1 || params.script.timeout_seconds > 600) {
+        || params.script.timeout_seconds < 1 || params.script.timeout_seconds > 600
+        || !validCombination) {
         throw new RpcError('INVALID_PARAMS', 'Schedule script snapshot is invalid', {
           disable_schedule: false,
           reason: 'invalid script snapshot',
@@ -4014,6 +4044,7 @@ export class UnifiedAgent extends ModuleBase {
       sourceSha256: script.source_sha256,
       timeoutSeconds: script.timeout_seconds,
       deliverResult: script.deliver_result,
+      ...(script.deliver_condition ? { deliverCondition: script.deliver_condition } : {}),
       targetSession: params.target_session,
       creatorFriendId: params.creator_friend_id,
       isBuiltin: params.is_builtin,
@@ -4050,11 +4081,31 @@ export class UnifiedAgent extends ModuleBase {
   private async handleListWorkersAdmin(params: ListWorkersAdminParams): Promise<ListWorkersAdminResult> {
     const stack = this.requireManagerStack()
     const all = await stack.ledger.listAllWorkers()
-    const managerKeys = new Set(all.map((entry) => entry.managerKey))
+    const workersByManager = new Map<ManagerKey, import('./workers/harness/ledger-types.js').LedgerWorker[]>()
+    const activeWorkerIds = new Set<string>()
+    for (const entry of all) {
+      const list = workersByManager.get(entry.managerKey)
+      if (list) list.push(entry.worker)
+      else workersByManager.set(entry.managerKey, [entry.worker])
+      if (entry.worker.task.status !== 'closed') activeWorkerIds.add(entry.worker.worker_id)
+    }
+    let backgroundRecords: Promise<BgEntityRecord[]> | undefined
+    const readBackgrounds = () => {
+      if (!this.agentHandler) throw new Error('Worker background registry is not initialized')
+      return backgroundRecords ??= activeWorkerIds.size === 0
+        ? Promise.resolve([])
+        : this.builtinBgRegistry.list({ owner_worker_ids: activeWorkerIds })
+    }
+    const background = this.agentHandler && this.builtinBgRegistry ? {
+      hasRunningBg: async (workerId: string) => {
+        const records = await readBackgrounds()
+        return this.agentHandler!.hasRunningBgForWorker(workerId, undefined, 'all', records)
+      },
+    } : undefined
     const views = new Map<ManagerKey, WorkerViewSelection>()
-    await Promise.all([...managerKeys].map(async (managerKey) => {
+    await Promise.all([...workersByManager].map(async ([managerKey, workers]) => {
       try {
-        views.set(managerKey, await stack.harness.workerView(all.filter(entry => entry.managerKey === managerKey).map(entry => entry.worker), await stack.workboard.load(managerKey)))
+        views.set(managerKey, await stack.harness.workerView(workers, await stack.workboard.load(managerKey), undefined, background))
       } catch {
         // The read model retains the old nonterminal view when the board cannot be read;
         // it must not silently treat the failure as an empty project set.

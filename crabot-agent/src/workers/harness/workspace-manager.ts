@@ -63,13 +63,17 @@ export class WorkspaceManager {
 
   markUsed(id: string, at: string): Promise<void> { return this.records().markUsed(id, at) }
 
-  /** Coordinates only; the caller retains original query ownership and read authorization. */
-  async locateHistory(managerKey: string, workerId: string, incarnationId: string): Promise<WorkspaceHistoryLocation | null> {
-    try { await fs.lstat(path.join(this.dataRoot, 'workspace-control', 'relocation-history')) }
+  async hasHistory(): Promise<boolean> {
+    try { await fs.lstat(path.join(this.dataRoot, 'workspace-control', 'relocation-history')); return true }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-      if (!workspaceMaintenancePending(this.dataRoot)) return null
+      return workspaceMaintenancePending(this.dataRoot)
     }
+  }
+
+  /** Coordinates only; the caller retains original query ownership and read authorization. */
+  async locateHistory(managerKey: string, workerId: string, incarnationId: string): Promise<WorkspaceHistoryLocation | null> {
+    if (!await this.hasHistory()) return null
     const { locateWorkspaceRelocationHistory } = require('../../../../scripts/lib/workspace-relocation-history.mjs')
     return locateWorkspaceRelocationHistory({ dataDir: this.dataRoot, managerKey, workerId, incarnationId })
   }

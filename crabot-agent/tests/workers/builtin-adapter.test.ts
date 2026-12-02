@@ -12,6 +12,7 @@ import type { SpawnSpec, IncarnationHandle, IncarnationRef, StateChangeReport, W
 import type { LLMAdapter, LLMStreamParams } from '../../src/engine/llm-adapter-types.js'
 import { createUserMessage, defineTool } from '../../src/engine/index.js'
 import type { EngineMessage, EngineResult, ToolDefinition } from '../../src/engine/index.js'
+import { HttpResponseError } from '../../src/engine/retry-utils.js'
 import type { AgentTrace } from '../../src/types.js'
 import * as engineModule from '../../src/engine/query-loop.js'
 import { chunksFromContent } from '../engine/helpers/mock-stream.js'
@@ -3668,5 +3669,121 @@ describe('BuiltinWorkerAdapter', () => {
     }
     expect(forkMeta.ended_reason).toBe('failed')
     expect(forkMeta.outcome).toBe('failed')
+  })
+
+  it('runBurst: 前一轮正常期间配置变更后在后续轮重试切换，并在 continueBurst 中延续及支持睡眠唤醒', async () => {
+    const listeners = new Set<() => void>()
+    const seen: string[] = []
+    let generation = 1
+    let turn1ToolRan = false
+    const burst1FinalTurnEntered = deferred<void>()
+    const holdGate = deferred<void>()
+    let adapterRef!: BuiltinWorkerAdapter
+    let handleRef!: IncarnationHandle
+
+    const echoTool = defineTool({
+      name: 'echo',
+      description: 'echo tool',
+      inputSchema: {},
+      isReadOnly: true,
+      call: async () => {
+        if (!turn1ToolRan) {
+          turn1ToolRan = true
+          generation = 2
+          for (const listener of [...listeners]) listener()
+          return { output: 'step1-ok', isError: false }
+        }
+        return { output: 'step2-ok', isError: false }
+      },
+    })
+
+    let aCalls = 0
+    const adapterA: LLMAdapter = {
+      stream: vi.fn(async function* (params: LLMStreamParams) {
+        seen.push(`A:${params.model}:${params.maxTokens ?? 'none'}:${(params.thinking as { level?: string } | undefined)?.level ?? 'none'}`)
+        if (aCalls++ === 0) {
+          yield* chunksFromContent([{ type: 'tool_use', id: 'tc-1', name: 'echo', input: {} }], 'tool_use',
+            { inputTokens: 10, outputTokens: 2 })
+          return
+        }
+        throw new HttpResponseError(429, 'rate limited', 'test', 60_000)
+      }),
+      updateConfig: () => {},
+    }
+
+    let bCalls = 0
+    const adapterB: LLMAdapter = {
+      stream: vi.fn(async function* (params: LLMStreamParams) {
+        seen.push(`B:${params.model}:${params.maxTokens ?? 'none'}:${(params.thinking as { level?: string } | undefined)?.level ?? 'none'}`)
+        bCalls++
+        if (bCalls === 1) {
+          yield* chunksFromContent([{ type: 'tool_use', id: 'tc-2', name: 'echo', input: {} }], 'tool_use',
+            { inputTokens: 10, outputTokens: 2 })
+          return
+        }
+        if (bCalls === 2) {
+          burst1FinalTurnEntered.resolve()
+          await holdGate.promise
+          yield* chunksFromContent([{ type: 'text', text: 'burst-1-done' }], 'end_turn',
+            { inputTokens: 10, outputTokens: 2 })
+          return
+        }
+        setTimeout(() => {
+          generation = 3
+          for (const listener of [...listeners]) listener()
+        }, 15)
+        throw new HttpResponseError(429, 'rate limited', 'test', 60_000)
+      }),
+      updateConfig: () => {},
+    }
+
+    const adapterC: LLMAdapter = {
+      stream: vi.fn(async function* (params: LLMStreamParams) {
+        seen.push(`C:${params.model}:${params.maxTokens ?? 'none'}:${(params.thinking as { level?: string } | undefined)?.level ?? 'none'}`)
+        yield* chunksFromContent([{ type: 'text', text: 'burst-2-done' }], 'end_turn',
+          { inputTokens: 10, outputTokens: 2 })
+      }),
+      updateConfig: () => {},
+    }
+
+    adapterRef = new BuiltinWorkerAdapter({
+      dataDir: tmp,
+      onRuntimeConfigApplied: (listener) => { listeners.add(listener); return () => { listeners.delete(listener) } },
+      runtimeConfigAppliedGeneration: () => generation,
+      resolveModelConfig: () => generation === 2
+        ? { adapter: adapterB, model: 'model-b', maxTokens: undefined, thinking: undefined }
+        : { adapter: adapterC, model: 'model-c', maxTokens: undefined, thinking: undefined },
+    })
+
+    const workerId = randomUUID()
+    handleRef = await adapterRef.spawn({
+      worker_id: workerId,
+      prompt: '热更测试',
+      workspace: { root: '/tmp/ws' },
+      builtin: {
+        adapter: adapterA,
+        model: 'model-a',
+        maxTokens: 1024,
+        thinking: { level: 'high' },
+        configGeneration: 1,
+        systemPrompt: '',
+        tools: [echoTool],
+      },
+    })
+
+    await burst1FinalTurnEntered.promise
+    await adapterRef.sendInput(handleRef, 'follow-up burst')
+    holdGate.resolve()
+    await waitState(adapterRef, handleRef, 'idle')
+
+    expect(seen).toEqual([
+      'A:model-a:1024:high',
+      'A:model-a:1024:high',
+      'B:model-b:none:none',
+      'B:model-b:none:none',
+      'B:model-b:none:none',
+      'C:model-c:none:none',
+    ])
+    expect(listeners.size).toBe(0)
   })
 })

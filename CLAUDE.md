@@ -1,6 +1,6 @@
 ## crabot-docs 目录下有设计文档和协议文档。Crabot 项目是一个文档驱动的项目。文档目录是独立仓库。
 
-## PROGRESS.md 记录了项目进度，包括一些待办事项等。做好对该文件的维护，及时清理或压缩不再需要的已完成事项，以确保文件不会过长
+## PROGRESS.md 记录了项目进度，包括一些待办事项等。做好对该文件的维护，及时清理或压缩不再需要的已完成事项，以确保文件不会过长。**PR 分支禁止修改 PROGRESS.md**——统一在 PR 合并或部署后按纯文档小改动直推 main，避免多个 PR 与 main 顶行互相冲突导致 GitHub 静默跳过 auto review。
 
 ## 写代码时必须要注意的核心原则
 
@@ -128,7 +128,8 @@ Spec 是设计决策记录，不能取代协议文档。正式协议只记录跨
 
 PR 范围以本文前面的“任务分级与 Spec 前置门禁”为准，不按文件类型或改动行数一刀切：
 
-- **设计型任务**：必须走 PR 流程：开分支 → commit → push → 建 PR。**不要自己 merge PR**。
+- **设计型任务**：必须走 PR 流程：`git fetch origin main` → 基于 `origin/main` 开分支 → commit → push 前再次核对并同步 `origin/main` → 建 PR → **核验 PR 状态为 `MERGEABLE` 且 `Claude PR Review` workflow run 已实际启动**（GitHub Actions `on: pull_request` 遇合并冲突会静默不触发；若出现 `CONFLICTING` 或未启动，必须立即解冲突重推至确认启动后才可交付）。**不要自己 merge PR**。
+- **PR 分支不改 `PROGRESS.md`**：设计型 PR 分支严禁修改 `PROGRESS.md`；进度记录统一在 PR 合并或部署后按纯文档小改动直推 `main` 维护（彻底避免与 `main` 顶行进度提交冲突并阻断 auto review）。
 - **小改动**：不走 PR；在本地分支上上完成定向验证与 diff review 后直接合并到 main 。push 前先确认本地 `main` 已同步；远端前进导致 push 被拒时，先 rebase `origin/main` 再推。
 - **worktree 优先**：无论是否走PR 流程，考虑到本地有可能多项工作同时开发，尽量都在 worktree 上开发和验证。
 - **未提交工作先落 commit 再切分支**：任何 `git stash` / `git checkout` / `git reset --hard` / cherry-pick 之前，工作区未提交改动必须先以 WIP commit 落到当前分支（可事后 squash）——本仓已两次因 reset/stash 往返抹掉整批修复（含一次页面路由丢失导致生产空白）。

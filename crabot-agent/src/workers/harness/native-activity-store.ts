@@ -4,6 +4,7 @@ import { dirname, join } from 'path'
 import { AsyncMutex } from '../async-mutex.js'
 import type { IncarnationId, NormalizedTraceEvent, WorkerImplId } from '../types.js'
 import type { ManagerKey } from './ledger-types.js'
+import { WorkerFileCache } from './receipt-store-io.js'
 import type { HarnessEvent } from './worker-events.js'
 
 export interface NativeActivityCursor {
@@ -74,6 +75,8 @@ async function writeAtomic(path: string, contents: string): Promise<void> {
  */
 export class NativeActivityStore {
   private readonly mutexes = new Map<string, AsyncMutex>()
+  /** Cache only unconsumed notifications (not historical activities arrays). */
+  private readonly pendingCache = new WorkerFileCache<PendingActivityNotification[]>()
 
   constructor(private readonly workersDir: string) {}
 
@@ -199,15 +202,13 @@ export class NativeActivityStore {
   }
 
   async pending(workerId: string): Promise<PendingActivityNotification[]> {
-    return this.mutex(workerId).run(async () =>
-      (await this.read(workerId)).notifications.filter((item) => item.consumed_at === undefined),
-    )
+    return this.mutex(workerId).run(() => this.readPendingCached(workerId))
   }
 
   async due(workerId: string, now: string): Promise<PendingActivityNotification[]> {
     const nowMs = Date.parse(now)
     return this.mutex(workerId).run(async () =>
-      (await this.read(workerId)).notifications.filter((item) =>
+      (await this.readPendingCached(workerId)).filter((item) =>
         item.consumed_at === undefined &&
         (item.retry_after_at === undefined || !Number.isFinite(Date.parse(item.retry_after_at)) || Date.parse(item.retry_after_at) <= nowMs),
       ),
@@ -312,6 +313,17 @@ export class NativeActivityStore {
     return join(this.workersDir, workerId, 'native-activity.json')
   }
 
+  private async readPendingCached(workerId: string): Promise<PendingActivityNotification[]> {
+    return this.pendingCache.read(
+      workerId,
+      this.path(workerId),
+      () => [],
+      async () => ({
+        value: (await this.read(workerId)).notifications.filter((item) => item.consumed_at === undefined),
+      }),
+    )
+  }
+
   private async read(workerId: string): Promise<ActivityState> {
     try {
       const parsed = JSON.parse(await fs.readFile(this.path(workerId), 'utf8')) as Partial<ActivityState>
@@ -333,6 +345,7 @@ export class NativeActivityStore {
   }
 
   private async write(workerId: string, state: ActivityState): Promise<void> {
+    this.pendingCache.invalidate(workerId)
     await writeAtomic(this.path(workerId), JSON.stringify(state, null, 2) + '\n')
   }
 }

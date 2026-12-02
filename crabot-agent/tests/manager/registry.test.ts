@@ -2622,6 +2622,64 @@ describe('ManagerRegistry', () => {
       await waitForIdleReview('wechat::idle-race' as ManagerKey, calls, 3)
       const idlePrompts = calls.filter((call) => JSON.stringify(call.messages).includes('任务板中至少有一项尚未收口的工作已一小时没有更新'))
       expect(idlePrompts).toHaveLength(1)
+      registry.dispose()
+    })
+
+    it('自省触发时附带最久未更新 Top-10 只读索引与客观计数，且不注入事项正文', async () => {
+      const key = 'wechat::idle-index' as ManagerKey
+      let nowMs = Date.parse('2026-09-07T00:00:00.000Z')
+      vi.setSystemTime(new Date(nowMs))
+      const board = new ManagerWorkboardStore(join(dataDir, 'workboards'), () => new Date(nowMs).toISOString())
+      const obj = await board.createObjective(key, { title: '多事项积压目标', completion_criteria: ['清理归档'] })
+      const staleIds: string[] = []
+      for (let idx = 1; idx <= 11; idx++) {
+        nowMs += 60_000
+        vi.setSystemTime(new Date(nowMs))
+        const isBlocked = idx % 2 === 1
+        const item = await board.createWorkItem(key, obj.value.objective_id, {
+          title: idx === 1 ? '最老事项\n换行标题' : `陈旧事项-${String(idx).padStart(2, '0')}`,
+          status: isBlocked ? 'blocked' : 'in_progress',
+          current_judgement: `正文秘密判断-${idx}`,
+          next_action: `正文秘密动作-${idx}`,
+          ...(isBlocked ? { blocker: `正文秘密阻塞-${idx}` } : {}),
+        })
+        staleIds.push(item.value.work_item_id)
+      }
+      const { adapter, queue, calls } = makeAdapter()
+      queue.push({ stopReason: 'end_turn' }, { stopReason: 'end_turn' })
+      const registry = new ManagerRegistry(baseRegistryDeps({
+        adapter,
+        now: () => new Date(nowMs),
+        readCurrentWorkboard: () => board.load(key),
+      }))
+
+      await registry.routeHumanMessages('wechat', 'idle-index', [makeChannelMessage('先停一下')])
+      nowMs += HOUR_MS / 2
+      vi.setSystemTime(new Date(nowMs))
+      await vi.advanceTimersByTimeAsync(HOUR_MS / 2)
+      const freshItem = await board.createWorkItem(key, obj.value.objective_id, {
+        title: '刚新建热事项',
+        status: 'in_progress',
+        current_judgement: '刚建立继续中',
+        next_action: '立即推进',
+      })
+      nowMs += HOUR_MS / 2
+      vi.setSystemTime(new Date(nowMs))
+      await vi.advanceTimersByTimeAsync(HOUR_MS / 2)
+      await waitForIdleReview(key, calls, 2)
+
+      const tail = calls[1].messages.at(-1)?.content
+      expect(typeof tail).toBe('string')
+      expect(tail).toContain('当前活跃：共 1 个目标、12 个事项，其中 11 项已超 1 小时未更新。')
+      expect(tail).toContain(`- [事项 ${staleIds[0]}]`)
+      expect(tail).toContain('最老事项 换行标题')
+      expect(tail).not.toContain(staleIds[10])
+      expect(tail).not.toContain(freshItem.value.work_item_id)
+      expect(tail).toContain('另有 1 项超期未列出')
+      expect(tail).not.toContain('正文秘密判断-')
+      expect(tail).not.toContain('正文秘密动作-')
+      expect(tail).not.toContain('正文秘密阻塞-')
+      registry.dispose()
     })
   })
 
@@ -2804,6 +2862,238 @@ describe('inbound-adapters', () => {
       expect(shouldWakeOnHarnessEvent({ ...base, kind })).toBe(true)
     }
   })
+})
 
+describe('ManagerRegistry pending-reply edge gaps & async delegation lifecycle', () => {
+  let dataDir: string
+  let store: ManagerSessionStore
 
+  beforeEach(async () => {
+    dataDir = await fs.mkdtemp(join(tmpdir(), 'manager-registry-async-'))
+    store = new ManagerSessionStore(join(dataDir, 'manager-sessions'))
+  })
+
+  afterEach(async () => {
+    await fs.rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
+
+  function localBaseDeps(adapter: LLMAdapter, nowMs = Date.parse('2026-01-01T00:00:00.000Z')): ManagerRegistryDeps {
+    return {
+      store,
+      policy: { keepRecent: 100, hardCapTokens: 1_000_000 },
+      harness: FAKE_HARNESS,
+      ledger: fakeLedger({}),
+      now: () => new Date(nowMs),
+      readCurrentWorkboard: async (key) => ({ manager_key: key, objectives: [], archive: [] }),
+      managerKeyFor: (key) => key,
+      toolFace: () => [],
+      promptInputs: () => ({}),
+      adapter: () => adapter,
+      model: () => 'test-model',
+    }
+  }
+
+  it('retains pendingReplies epoch and recent input summaries across evictIdle, then clears on send_message', async () => {
+    const { adapter, queue, calls } = makeAdapter()
+    const stream = adapter.stream.bind(adapter)
+    const nonSettlingAdapter: LLMAdapter = {
+      updateConfig() {},
+      async *stream(params) {
+        if (isAssistantTextEndTurnReminder(params)) {
+          calls.push({ ...params, messages: [...params.messages] })
+          yield* chunksFromContent(
+            [{ type: 'tool_use', id: 'send-after-evict', name: 'send_message', input: { channel_id: 'wechat', session_id: 'sess-evict-epoch', content: '补发答复' } }],
+            'tool_use',
+          )
+          return
+        }
+        yield* stream(params)
+      },
+    }
+    let sendCalls = 0
+    const registry = new ManagerRegistry({
+      ...localBaseDeps(nonSettlingAdapter),
+      toolFace: (_k, _sys, _id, _hp, _perms, hooks) => [
+        defineTool({
+          name: 'send_message',
+          description: 'send',
+          inputSchema: { type: 'object', properties: { content: { type: 'string' } } },
+          call: async () => {
+            sendCalls++
+            hooks?.onSuccessfulSendMessage({ channel_id: 'wechat', session_id: 'sess-evict-epoch' })
+            return { output: 'sent' }
+          },
+        }),
+      ],
+    })
+    queue.push(
+      { text: '首轮只写了纯文本', stopReason: 'end_turn' },
+      { stopReason: 'end_turn' },
+      // evictIdle 后的 worker_event 唤醒产生纯文本，跨 loop 仍携带原待回复摘要
+      { text: '跨回收后的内部文字', stopReason: 'end_turn' },
+      { stopReason: 'end_turn' },
+    )
+    const msg = {
+      ...makeChannelMessage('查一下账号状态'),
+      session: { channel_id: 'wechat', session_id: 'sess-evict-epoch', type: 'private' as const },
+      sender: { platform_user_id: 'u1', platform_display_name: '陈明' },
+    }
+    // 第一轮模拟模型在 reminder 仍忽略发送（或改由后续 worker_event 才发送）——用 autoSettle false 的单独场景先测试跨 evict
+    queue.length = 0
+    let turn = 0
+    const epAdapter: LLMAdapter = {
+      updateConfig() {},
+      async *stream(params) {
+        calls.push({ ...params, messages: [...params.messages] })
+        turn++
+        if (turn === 1) yield* chunksFromContent([{ type: 'text', text: '内部判断' }], 'end_turn')
+        else if (turn === 2) yield* chunksFromContent([{ type: 'text', text: '仍不调用工具' }], 'end_turn')
+        else if (turn === 3) yield* chunksFromContent([{ type: 'text', text: 'worker 后纯文本' }], 'end_turn')
+        else if (turn === 4) yield* chunksFromContent([{ type: 'tool_use', id: 'send-2', name: 'send_message', input: { content: '终于发出' } }], 'tool_use')
+        else yield* chunksFromContent([], 'end_turn')
+      },
+    }
+    const registry2 = new ManagerRegistry({
+      ...localBaseDeps(epAdapter),
+      toolFace: (_k, _sys, _id, _perms, hooks) => [
+        defineTool({
+          name: 'send_message',
+          description: 'send',
+          inputSchema: { type: 'object', properties: { content: { type: 'string' } } },
+          call: async () => {
+            sendCalls++
+            hooks?.onSuccessfulSendMessage({ channel_id: 'wechat', session_id: 'sess-evict-epoch' })
+            return { output: 'sent' }
+          },
+        }),
+      ],
+    })
+    try {
+      await registry2.routeHumanMessages('wechat', 'sess-evict-epoch', [msg])
+      expect(sendCalls).toBe(0)
+      expect(registry2.evictIdle(0, Date.parse('2026-01-01T00:00:01.000Z'))).toBe(1)
+
+      await registry2.routeWorkerEvent({
+        kind: 'state_changed',
+        worker_id: 'w-evict',
+        seq: 1,
+        ts: '2026-01-01T00:00:02.000Z',
+        detail: { to: 'idle' },
+      }).catch(() => {})
+      // 用 exact key 的 schedule 或 worker ledger 触发同一 key
+      const loop2 = registry2.getOrCreate('wechat::sess-evict-epoch' as ManagerKey)
+      expect(loop2).toBeDefined()
+      await registry2.routeAttentionFlush('wechat', 'sess-evict-epoch', [{
+        ...makeChannelMessage('旁观群消息不应递增 epoch 或破坏原有摘要'),
+        platform_message_id: 'pm-bystander',
+        session: { channel_id: 'wechat', session_id: 'sess-evict-epoch', type: 'group' },
+      }])
+      const reminderCall = calls.find(c => String(c.messages.at(-1)?.content ?? '').includes('陈明: 查一下账号状态'))
+      expect(reminderCall).toBeDefined()
+      expect(sendCalls).toBe(1)
+    } finally {
+      await registry.dispose()
+      await registry2.dispose()
+    }
+  })
+
+  it('evictIdle refuses to evict a key with an in-flight background delegation review until it finishes', async () => {
+    let releaseReview!: () => void
+    const reviewGate = new Promise<void>(resolve => { releaseReview = resolve })
+    const adapter: LLMAdapter = {
+      updateConfig() {},
+      async *stream(params) {
+        if (params.systemPrompt.startsWith('DELEGATION_FIDELITY_REVIEW')) {
+          await reviewGate
+          yield* chunksFromContent([{ type: 'text', text: '{"verdict":"allow","issues":[]}' }], 'end_turn')
+          return
+        }
+        const hasToolResult = params.messages.some(m => 'toolResults' in m)
+        if (!hasToolResult) {
+          yield* chunksFromContent([{ type: 'tool_use', id: 'sp-ev', name: 'spawn_worker', input: { title: '长任务', prompt: 'run' } }], 'tool_use')
+        } else {
+          yield* chunksFromContent([{ type: 'text', text: '已交给后台复核。' }], 'end_turn')
+        }
+      },
+    }
+    const registry = new ManagerRegistry({
+      ...localBaseDeps(adapter),
+      toolFace: () => [
+        defineTool({
+          name: 'spawn_worker',
+          description: 'spawn',
+          inputSchema: { type: 'object', properties: {} },
+          call: async () => ({ output: JSON.stringify({ worker_id: 'w-ev', status: 'spawned' }) }),
+        }),
+      ],
+    })
+    try {
+      const ep = await registry.routeHumanMessages('wechat', 'sess-inflight-evict', [makeChannelMessage('派工')])
+      expect(ep.outcome).toBe('completed')
+      expect(registry.isExecuting('wechat::sess-inflight-evict' as ManagerKey)).toBe(false)
+      // 在途复核未完成时，evictIdle 必须跳过
+      expect(registry.evictIdle(-1, Date.parse('2026-01-01T01:00:00.000Z'))).toBe(0)
+
+      releaseReview()
+      await registry.waitForPendingDelegations('wechat::sess-inflight-evict' as ManagerKey)
+      expect(registry.evictIdle(-1, Date.parse('2026-01-01T01:00:00.000Z'))).toBe(1)
+    } finally {
+      releaseReview()
+      await registry.waitForPendingDelegations().catch(() => {})
+      registry.dispose()
+    }
+  })
+
+  it('preserves pending-delegations.json on dispose() and wakes manager with interrupted_by_restart on resumeInterruptedEpisodes()', async () => {
+    let releaseReview!: () => void
+    const reviewGate = new Promise<void>(resolve => { releaseReview = resolve })
+    const slowAdapter: LLMAdapter = {
+      updateConfig() {},
+      async *stream(params) {
+        if (params.systemPrompt.startsWith('DELEGATION_FIDELITY_REVIEW')) {
+          await reviewGate
+          yield* chunksFromContent([{ type: 'text', text: '{"verdict":"allow","issues":[]}' }], 'end_turn')
+          return
+        }
+        const hasToolResult = params.messages.some(m => 'toolResults' in m)
+        if (!hasToolResult) {
+          yield* chunksFromContent([{ type: 'tool_use', id: 'sp-rs', name: 'spawn_worker', input: { title: '重启测试', prompt: 'run' } }], 'tool_use')
+        } else {
+          yield* chunksFromContent([{ type: 'text', text: '正在复核。' }], 'end_turn')
+        }
+      },
+    }
+    const dispatchSpy = vi.fn(async () => ({ output: JSON.stringify({ worker_id: 'w-rs' }) }))
+    const registry1 = new ManagerRegistry({
+      ...localBaseDeps(slowAdapter),
+      toolFace: () => [
+        defineTool({ name: 'spawn_worker', description: 'spawn', inputSchema: { type: 'object', properties: {} }, call: dispatchSpy }),
+      ],
+    })
+    const key = 'wechat::sess-restart-delegation' as ManagerKey
+    await registry1.routeHumanMessages('wechat', 'sess-restart-delegation', [makeChannelMessage('帮我重启测试派工')])
+    expect(await store.loadPendingDelegations(key)).toHaveLength(1)
+
+    registry1.dispose()
+    releaseReview()
+    await registry1.waitForPendingDelegations(key)
+    expect(dispatchSpy).not.toHaveBeenCalled()
+    expect(await store.loadPendingDelegations(key)).toHaveLength(1)
+
+    // 重启后恢复注册表
+    const { adapter: awakeAdapter, calls: awakeCalls, queue: awakeQueue } = makeAdapter()
+    awakeQueue.push({ text: '已了解重启中断，未重复派工。', stopReason: 'end_turn' })
+    const registry2 = new ManagerRegistry(localBaseDeps(awakeAdapter))
+    try {
+      await registry2.resumeInterruptedEpisodes()
+      expect(await store.loadPendingDelegations(key)).toEqual([])
+      expect(awakeCalls.length).toBeGreaterThanOrEqual(1)
+      const wakeText = JSON.stringify(awakeCalls[0].messages)
+      expect(wakeText).toContain('[后台派工复核结果]')
+      expect(wakeText).toContain('interrupted_by_restart')
+      expect(wakeText).toContain('reviewing')
+    } finally {
+      registry2.dispose()
+    }
+  })
 })

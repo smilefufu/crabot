@@ -49,10 +49,11 @@ export function createConversationRequestLoop(context: RequestRunContext, deps: 
       await deps.guard.authorizeControl(id, context.authority, async () => allowed)
       return found
     },
-    listWorkers: async managerKey => {
+    listWorkers: async (managerKey, filter) => {
       if (managerKey !== key) return []
       const result = []
       for (const worker of await deps.ledger.listWorkers(key)) {
+        if (filter && !filter(worker)) continue
         try { await deps.guard.authorizeControl(worker.worker_id, context.authority, async () => allowed); result.push(worker) } catch { /* No cross-owner metadata. */ }
       }
       return result
@@ -154,7 +155,7 @@ export function createConversationRequestLoop(context: RequestRunContext, deps: 
       schedule: { targetSession: target, ...(source.sender_friend_id ? { creatorFriendId: source.sender_friend_id } : {}),
         canCreate: !!source.sender_friend_id, resolvePermissions: async () => (recheck ? await recheck() : actor).resolved },
       isSystemThread: false, workboard: { store: board, managerKey: key },
-      projectDocs: { ledger: visibleLedger, historyWorkspace: (id, incarnation) => deps.harness.workspaceHistoryRead(id, incarnation), managedWorkspace: (id, workspace) => deps.harness.managedWorkspaceScope(id, workspace), readWorkerContext: id => deps.contexts.read(id), managerKey: key, managerPrincipalPermissions: permissions,
+      projectDocs: { ledger: visibleLedger, historyWorkspace: (id, incarnation) => deps.harness.workspaceHistoryRead(id, incarnation), hasHistoryWorkspace: () => deps.harness.hasWorkspaceHistory(), managedWorkspace: (id, workspace) => deps.harness.managedWorkspaceScope(id, workspace), readWorkerContext: id => deps.contexts.read(id), managerKey: key, managerPrincipalPermissions: permissions,
         ...(projectDocSummarizer ? { summarizer: projectDocSummarizer } : {}) },
     }
   }

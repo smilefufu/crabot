@@ -1,7 +1,7 @@
 import { promises as fs } from 'fs'
 import { AsyncMutex } from '../async-mutex'
 import type { ManagerKey } from './ledger-types'
-import { normalizeReceiptPreview, readReceiptFile, receiptFilePath, writeReceiptFile } from './receipt-store-io'
+import { normalizeReceiptPreview, readReceiptFile, receiptFilePath, WorkerFileCache, writeReceiptFile } from './receipt-store-io'
 
 export type InputDeliveryFailureCode =
   | 'target_unavailable'
@@ -58,6 +58,7 @@ const FILENAME = 'input-deliveries.json'
 
 export class InputDeliveryStore {
   private readonly mutexes = new Map<string, AsyncMutex>()
+  private readonly receiptCache = new WorkerFileCache<WorkerInputDeliveryReceipt[]>()
 
   constructor(private readonly workersDir: string) {}
 
@@ -99,13 +100,13 @@ export class InputDeliveryStore {
 
   async get(workerId: string, deliveryId: string): Promise<WorkerInputDeliveryReceipt | undefined> {
     return this.getMutex(workerId).run(async () => {
-      const receipts = await this.read(workerId)
+      const receipts = await this.readCached(workerId)
       return receipts.find((receipt) => receipt.delivery_id === deliveryId)
     })
   }
 
   async list(workerId: string): Promise<WorkerInputDeliveryReceipt[]> {
-    return this.getMutex(workerId).run(() => this.read(workerId))
+    return this.getMutex(workerId).run(() => this.readCached(workerId))
   }
 
   async listPendingNotifications(): Promise<WorkerInputDeliveryReceipt[]> {
@@ -139,6 +140,7 @@ export class InputDeliveryStore {
 
   async readForToolResult(workerId: string, deliveryId: string, updatedAt: string): Promise<WorkerInputDeliveryReceipt> {
     return this.getMutex(workerId).run(async () => {
+      this.receiptCache.invalidate(workerId)
       const receipts = await this.read(workerId)
       const index = receipts.findIndex((receipt) => receipt.delivery_id === deliveryId)
       if (index < 0) throw new Error(`delivery receipt not found: ${deliveryId}`)
@@ -245,11 +247,21 @@ export class InputDeliveryStore {
     mutator: (receipts: WorkerInputDeliveryReceipt[]) => T,
   ): Promise<T> {
     return this.getMutex(workerId).run(async () => {
+      this.receiptCache.invalidate(workerId)
       const receipts = await this.read(workerId)
       const result = mutator(receipts)
       await writeReceiptFile(this.path(workerId), receipts)
       return result
     })
+  }
+
+  private readCached(workerId: string): Promise<WorkerInputDeliveryReceipt[]> {
+    return this.receiptCache.read(
+      workerId,
+      this.path(workerId),
+      () => [],
+      async () => ({ value: await this.read(workerId) }),
+    )
   }
 
   private read(workerId: string): Promise<WorkerInputDeliveryReceipt[]> {

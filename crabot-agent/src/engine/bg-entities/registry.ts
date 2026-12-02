@@ -85,12 +85,27 @@ interface ShellProcessBinding {
   removed: boolean
 }
 
+function indexByWorkerId(file: RegistryFile): Map<string, BgEntityRecord[]> {
+  const byWorkerId = new Map<string, BgEntityRecord[]>()
+  for (const record of Object.values(file.entities)) {
+    const workerId = record.owner.worker_id
+    if (!workerId) continue
+    let list = byWorkerId.get(workerId)
+    if (!list) {
+      list = []
+      byWorkerId.set(workerId, list)
+    }
+    list.push(record)
+  }
+  return byWorkerId
+}
+
 export class BgEntityRegistry {
   private readonly mutex = new AsyncMutex()
   private readonly executionAdmissions = new ExecutionAdmissions()
   private readonly shellProcesses = new Map<string, ShellProcessBinding>()
   /** 按文件版本校验的解析快照；读与写都经 mutex 串行，rename 时进程内不存在读句柄。 */
-  private cache?: { version: string; file: RegistryFile }
+  private cache?: { version: string; file: RegistryFile; byWorkerId: Map<string, BgEntityRecord[]> }
 
   constructor(private readonly registryPath: string = getBgEntitiesRegistryPath()) {}
 
@@ -281,13 +296,38 @@ export class BgEntityRegistry {
 
   async list(filter?: {
     owner_friend_id?: string
+    owner_worker_id?: string
+    owner_worker_ids?: ReadonlySet<string>
     status?: ReadonlyArray<BgEntityStatus>
     type?: BgEntityType
     spawned_by_task_id?: string
   }): Promise<BgEntityRecord[]> {
     return this.mutex.run(async () => {
       const file = await this.readFileUnlocked()
-      let records = Object.values(file.entities)
+      const index = this.cache?.file === file ? this.cache.byWorkerId : undefined
+      let records: BgEntityRecord[]
+      if (filter?.owner_worker_id !== undefined) {
+        records = index
+          ? [...(index.get(filter.owner_worker_id) ?? [])]
+          : Object.values(file.entities).filter((r) => r.owner.worker_id === filter.owner_worker_id)
+        if (filter.owner_worker_ids !== undefined && !filter.owner_worker_ids.has(filter.owner_worker_id)) {
+          records = []
+        }
+      } else if (filter?.owner_worker_ids !== undefined) {
+        if (index) {
+          records = []
+          for (const workerId of filter.owner_worker_ids) {
+            const matched = index.get(workerId)
+            if (matched) records.push(...matched)
+          }
+        } else {
+          records = Object.values(file.entities).filter(
+            (r) => r.owner.worker_id !== undefined && filter.owner_worker_ids!.has(r.owner.worker_id),
+          )
+        }
+      } else {
+        records = Object.values(file.entities)
+      }
 
       if (filter?.owner_friend_id !== undefined) {
         const ownerId = filter.owner_friend_id
@@ -539,11 +579,14 @@ export class BgEntityRegistry {
       return { entities: {} }
     }
     if (this.cache?.version === version) return this.cache.file
+    this.cache = undefined
 
     const raw = await fs.readFile(this.registryPath, 'utf8')
     const file = JSON.parse(raw) as RegistryFile
     // 读取期间文件被替换则不发布缓存；本次仍按已读内容返回，与既有严格读取一致。
-    this.cache = (await this.registryFileVersion()) === version ? { version, file } : undefined
+    this.cache = (await this.registryFileVersion()) === version
+      ? { version, file, byWorkerId: indexByWorkerId(file) }
+      : undefined
     return file
   }
 

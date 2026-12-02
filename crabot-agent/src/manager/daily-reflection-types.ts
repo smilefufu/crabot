@@ -1,6 +1,7 @@
 export interface ReflectionWindow {
   window_start: string
   window_end: string
+  expected_watermark?: string
 }
 
 export interface ListReflectionRecordsInput { restart?: boolean }
@@ -33,6 +34,8 @@ export interface ReflectionProgress {
   evidence_gap_count: number
   evidence_gap_records: Array<{ record_ref: string }>
   skipped_record_count: number
+  filtered_record_count?: number
+  truncated_record_count?: number
 }
 
 export interface ListReflectionRecordsOutput extends ReflectionWindow {
@@ -51,6 +54,7 @@ export interface ReadReflectionRecordOutput {
   has_more: boolean
   gaps: string[]
   skipped?: 'source_unavailable'
+  truncated?: boolean
 }
 
 /** Internal positions and receipts never enter the model's tool payload. */
@@ -72,9 +76,13 @@ export type ReflectionSource =
   | { kind: 'human_input'; manager_key: string; message_ids: string[] }
   | { kind: 'worker'; worker_id: string; traces: ReflectionWorkerTrace[]; turn_ids: string[]; event_count: number; gaps: string[] }
 
+export type ReflectionSignalBucket = 'error' | 'human' | 'other'
+
 export interface ReflectionRecord extends ReflectionRecordSummary {
   source: ReflectionSource
   digest: string
+  /** Host-only bucketing tag used for bounded truncation; stripped before returning summaries. */
+  signal_bucket?: ReflectionSignalBucket
 }
 
 export interface ReflectionEvidence {
@@ -85,6 +93,8 @@ export interface ReflectionEvidence {
 export interface ReflectionManifest {
   records: ReflectionRecord[]
   gaps: string[]
+  filtered_count?: number
+  truncated_count?: number
 }
 
 export interface DailyReflectionResult extends FinishDailyReflectionInput, ReflectionWindow {

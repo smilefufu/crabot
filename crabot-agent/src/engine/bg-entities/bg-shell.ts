@@ -112,25 +112,27 @@ export function stderrFifoForLog(logFile: string): string {
   return logFile.replace(/\.log$/, '.stderr.fifo')
 }
 
-function wrapCommandWithInlineStreamCapture(
+export function wrapCommandWithInlineStreamCapture(
   command: string,
   exitcodeFile: string,
   stdoutFile: string,
   stderrFile: string,
   stdoutFifo: string,
   stderrFifo: string,
+  platform: NodeJS.Platform = process.platform,
 ): string {
+  const tailPidFlag = platform === 'win32' ? '--pid=$$ ' : ''
   return (
     `rm -f ${shSingleQuote(stdoutFifo)} ${shSingleQuote(stderrFifo)}\n` +
     `: > ${shSingleQuote(stdoutFile)}\n` +
     `: > ${shSingleQuote(stderrFile)}\n` +
-    `tail -n +1 -f ${shSingleQuote(stdoutFile)} &\n` +
+    `tail -n +1 -f ${tailPidFlag}${shSingleQuote(stdoutFile)} &\n` +
     `__crabot_stdout_tail=$!\n` +
-    `tail -n +1 -f ${shSingleQuote(stderrFile)} >&2 &\n` +
+    `tail -n +1 -f ${tailPidFlag}${shSingleQuote(stderrFile)} >&2 &\n` +
     `__crabot_stderr_tail=$!\n` +
     `__crabot_drain_tails() {\n` +
     `  local __timer\n` +
-    `  ( sleep ${INLINE_TEE_DRAIN_TIMEOUT_SECONDS}; kill "$__crabot_stdout_tail" "$__crabot_stderr_tail" 2>/dev/null ) &\n` +
+    `  ( sleep ${INLINE_TEE_DRAIN_TIMEOUT_SECONDS}; kill "$__crabot_stdout_tail" "$__crabot_stderr_tail" 2>/dev/null; sleep 0.2; kill -9 "$__crabot_stdout_tail" "$__crabot_stderr_tail" 2>/dev/null ) &\n` +
     `  __timer=$!\n` +
     `  wait "$__crabot_stdout_tail" 2>/dev/null\n` +
     `  wait "$__crabot_stderr_tail" 2>/dev/null\n` +
@@ -140,6 +142,7 @@ function wrapCommandWithInlineStreamCapture(
     `}\n` +
     `cleanup() {\n` +
     `  kill "$__crabot_stdout_tail" "$__crabot_stderr_tail" 2>/dev/null\n` +
+    `  kill -9 "$__crabot_stdout_tail" "$__crabot_stderr_tail" 2>/dev/null\n` +
     `  rm -f ${shSingleQuote(stdoutFifo)} ${shSingleQuote(stderrFifo)}\n` +
     `}\n` +
     `trap cleanup EXIT\n` +

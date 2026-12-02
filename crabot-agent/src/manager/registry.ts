@@ -29,9 +29,22 @@ import { requestInputsForMessages, type TrustedHumanInput } from './trusted-huma
  * @see crabot-docs/protocols/protocol-agent-v3.md §4.4
  */
 
-import { ManagerLoop, type WakeEvent, type TimedWakeEnvelope, type EpisodeResult, type ManagerLoopDeps } from './loop.js'
+import {
+  ManagerLoop,
+  type WakeEvent,
+  type TimedWakeEnvelope,
+  type EpisodeResult,
+  type ManagerLoopDeps,
+  type PendingReplyInputSummary,
+  type PendingReplyObligation,
+} from './loop.js'
+import {
+  DelegationReviewCoordinator,
+  type CancelPendingDelegationResult,
+  type DelegationReviewWakePayload,
+} from './delegation-review.js'
 import { CompactionFailedError } from '../engine/context-manager.js'
-import { IdleReviewRead, boardReviewFingerprint } from './idle-review.js'
+import { IdleReviewRead, boardReviewFingerprint, buildIdleReviewSummary } from './idle-review.js'
 import type { IdleReviewFacts } from '../workers/harness/idle-review-facts.js'
 import type { ManagerSessionStore } from './session-store.js'
 import type { CompactionPolicy } from './compaction.js'
@@ -253,6 +266,7 @@ export interface ManagerRegistryDeps {
       onObservedSessionTargets: (targets: ReadonlyArray<SessionTarget>) => void
       hasContinuedWorker: (workerId: string) => boolean
       onWorkerContinuation: (workerId: string) => void
+      cancelPendingDelegation?: (reviewId: string, reason?: string) => Promise<CancelPendingDelegationResult>
     },
     /** 当前 episode 的原始唤醒事件；仅供工具调用时授权，不进入 schema 或 history。 */
     wakeEvent?: WakeEvent,
@@ -299,14 +313,24 @@ export class ManagerRegistry {
   private readonly lastIdleReviewCompletedAtMs = new Map<ManagerKey, number>()
   private readonly idleReviewBaselines = new Map<ManagerKey, IdleReviewBaseline>()
   private readonly idleReviewReads = new Map<ManagerKey, IdleReviewRead>()
-  /** 已接收直接人类消息、但尚未成功回复当前会话的 ManagerKey。Loop 回收不清除。 */
-  private readonly pendingReplies = new Set<ManagerKey>()
+  /** 已接收直接人类消息、但尚未成功回复当前会话的待回复义务批次与摘要。Loop 回收不清除。 */
+  private readonly pendingReplies = new Map<ManagerKey, PendingReplyObligation>()
+  private nextPendingReplyEpoch = 0
+  private readonly delegationReviews: DelegationReviewCoordinator
   private readonly scheduleAdmissions = new Map<string, Promise<{ completion: Promise<EpisodeResult> }>>()
   private resumeReady: Promise<void> = Promise.resolve()
   private releaseResumes?: () => void
   private disposed = false
 
-  constructor(private readonly deps: ManagerRegistryDeps) {}
+  constructor(private readonly deps: ManagerRegistryDeps) {
+    this.delegationReviews = new DelegationReviewCoordinator({
+      store: deps.store,
+      traceWriter: deps.traceWriter,
+      managerKeyForTrace: (key) => this.deps.managerKeyFor(key),
+      now: deps.now,
+      onWakeResult: (key, payload) => this.routeDelegationReviewResult(key, payload),
+    })
+  }
 
   registerResumeCheckpoints(checkpoints: ReadonlyArray<ManagerResumeCheckpoint>): void {
     for (const checkpoint of checkpoints) this.setPendingResume(checkpoint.state.key, checkpoint)
@@ -323,6 +347,7 @@ export class ManagerRegistry {
         console.error(`[ManagerRegistry] resume failed for ${key}:`, error)
       }
     }))
+    await this.delegationReviews.recoverInterruptedDelegations()
   }
 
   private setPendingResume(key: ManagerKey, checkpoint: ManagerResumeCheckpoint | undefined): void {
@@ -497,6 +522,7 @@ export class ManagerRegistry {
             onObservedSessionTargets: (targets) => this.loops.get(key)?.recordObservedSessionTargets(targets),
             hasContinuedWorker: (workerId) => this.loops.get(key)?.hasContinuedWorker(workerId) ?? false,
             onWorkerContinuation: (workerId) => this.loops.get(key)?.recordWorkerContinuation(workerId),
+            cancelPendingDelegation: (reviewId, reason) => this.delegationReviews.cancel(key, reviewId, reason),
           },
           wakeEvent,
           faceState,
@@ -505,8 +531,10 @@ export class ManagerRegistry {
       harness: this.deps.harness,
       now: this.deps.now,
       timezone: this.deps.timezone,
-      markPendingReply: () => { this.pendingReplies.add(key) },
+      markPendingReply: (inputs) => { this.markPendingReply(key, inputs) },
       hasPendingReply: () => this.pendingReplies.has(key),
+      getPendingReply: () => this.pendingReplies.get(key),
+      delegationReviewCoordinator: this.delegationReviews,
       onLlmRetry: (event) => this.deps.onLlmRetry?.(key, event),
       onEpisodeEnd: () => this.lastActiveAtMs.set(key, this.deps.now().getTime()),
       onToolFinished: (event, readOnly) => this.idleReviewReads.get(key)?.record(event, readOnly),
@@ -1019,6 +1047,7 @@ export class ManagerRegistry {
     for (const [key, loop] of this.loops) {
       if (this.isEpisodeActive(key)) continue
       if (loop.hasPendingMailbox) continue
+      if (this.delegationReviews.hasInFlight(key)) continue
       const lastActive = this.lastActiveAtMs.get(key) ?? 0
       if (nowMs - lastActive <= idleMs) continue
       this.loops.delete(key)
@@ -1028,10 +1057,42 @@ export class ManagerRegistry {
     return evicted
   }
 
+  async waitForPendingDelegations(key?: ManagerKey): Promise<void> {
+    await this.delegationReviews.waitForPending(key)
+  }
+
+  private markPendingReply(key: ManagerKey, inputs?: ReadonlyArray<PendingReplyInputSummary>): void {
+    const existing = this.pendingReplies.get(key)
+    const epoch = ++this.nextPendingReplyEpoch
+    const merged = inputs?.length
+      ? [...(existing?.inputs ?? []), ...inputs].slice(-5)
+      : [...(existing?.inputs ?? [])]
+    this.pendingReplies.set(key, { epoch, inputs: merged })
+  }
+
+  private routeDelegationReviewResult(key: ManagerKey, payload: DelegationReviewWakePayload): Promise<void> {
+    if (this.disposed || this.deps.isClosing?.()) return Promise.resolve()
+    const envelope = this.makeEnvelope(this.captureIngress(), {
+      kind: 'delegation_review_result',
+      payload,
+    })
+    this.noteExternalInput(key, envelope.wake)
+    const loop = this.getOrCreate(key)
+    if (this.isEpisodeActive(key) && loop.acceptsWakeDuringEpisode(envelope.wake)) {
+      loop.enqueueDuringEpisode(envelope)
+      return Promise.resolve()
+    }
+    return this.runWake(key, envelope).then(() => undefined).catch((error) => {
+      console.error(`[ManagerRegistry] delegation review result wake failed for ${key}:`, error)
+    })
+  }
+
   /** 使尚未触发的一小时检查全部失效；已经准入的 episode 仍按既有关闭流程收口。 */
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    this.delegationReviews.dispose()
+    for (const loop of this.loops.values()) loop.dispose()
     for (const timer of this.idleReviewTimers.values()) clearTimeout(timer.handle)
     this.idleReviewTimers.clear()
     this.pendingIdleReviewCycles.clear()
@@ -1408,7 +1469,11 @@ export class ManagerRegistry {
     this.idleReviewReads.set(key, read)
     try {
       this.completedIdleReviewCycles.delete(key)
-      const envelope = this.makeEnvelope(this.captureIngress(), { kind: 'workboard_idle_review' })
+      const overdueSummary = buildIdleReviewSummary(board, now, WORKBOARD_IDLE_REVIEW_DELAY_MS)
+      const envelope = this.makeEnvelope(this.captureIngress(), {
+        kind: 'workboard_idle_review',
+        ...(overdueSummary ? { overdueSummary } : {}),
+      })
       const result = await this.runWake(
         key,
         envelope,

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest'
 import { callNonStreaming, type LLMAdapter, type LLMStreamParams } from '../../src/engine/llm-adapter'
-import { HttpResponseError, OVERLOADED_WITHOUT_RETRY_AFTER_MAX_RETRIES } from '../../src/engine/retry-utils'
+import { HttpResponseError, OVERLOADED_WITHOUT_RETRY_AFTER_MAX_RETRIES, StreamTimeoutError } from '../../src/engine/retry-utils'
 import type { StreamChunk } from '../../src/engine/types'
 
 function makeMockAdapter(chunks: StreamChunk[]): LLMAdapter {
@@ -544,5 +544,157 @@ describe('callNonStreaming', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('switches immediately on retry when initialConfigGeneration lags behind current configGeneration', async () => {
+    vi.useFakeTimers()
+    try {
+      let generation = 2
+      let attempt = 0
+      const modelsSeen: string[] = []
+      const adapterA: LLMAdapter = {
+        async *stream(params: LLMStreamParams): AsyncGenerator<StreamChunk> {
+          attempt++
+          modelsSeen.push(params.model)
+          yield { type: 'message_start', messageId: 'msg' }
+          throw new HttpResponseError(429, 'rate limited', 'test', 60_000)
+        },
+        updateConfig() {},
+      }
+      const adapterB: LLMAdapter = {
+        async *stream(params: LLMStreamParams): AsyncGenerator<StreamChunk> {
+          attempt++
+          modelsSeen.push(params.model)
+          yield { type: 'message_start', messageId: 'msg' }
+          yield { type: 'text_delta', text: 'from-' + params.model }
+          yield { type: 'message_end', stopReason: 'end_turn' }
+        },
+        updateConfig() {},
+      }
+
+      const result = await callNonStreaming(adapterA, {
+        ...defaultParams,
+        model: 'old-model',
+        initialConfigGeneration: 1,
+        configGeneration: () => generation,
+        onConfigChanged: async () => ({ adapter: adapterB, model: 'new-model' }),
+      })
+
+      expect(attempt).toBe(2)
+      expect(modelsSeen).toEqual(['old-model', 'new-model'])
+      expect(result.content).toEqual([{ type: 'text', text: 'from-new-model' }])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('subscribeConfigChanged wakes multiple consecutive retry sleeps and unsubscribes cleanly', async () => {
+    vi.useFakeTimers()
+    try {
+      const listeners = new Set<() => void>()
+      const subscribe = (listener: () => void) => {
+        listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      }
+      let generation = 1
+      let attempt = 0
+      const modelsSeen: string[] = []
+      const failAdapter = (label: string): LLMAdapter => ({
+        async *stream(params: LLMStreamParams): AsyncGenerator<StreamChunk> {
+          attempt++
+          modelsSeen.push(`${label}:${params.model}`)
+          yield { type: 'message_start', messageId: 'msg' }
+          throw new HttpResponseError(429, 'rate limited', 'test', 60_000)
+        },
+        updateConfig() {},
+      })
+      const adapterA = failAdapter('A')
+      const adapterB = failAdapter('B')
+      const adapterC: LLMAdapter = {
+        async *stream(params: LLMStreamParams): AsyncGenerator<StreamChunk> {
+          attempt++
+          modelsSeen.push(`C:${params.model}`)
+          yield { type: 'message_start', messageId: 'msg' }
+          yield { type: 'text_delta', text: 'ok-' + params.model }
+          yield { type: 'message_end', stopReason: 'end_turn' }
+        },
+        updateConfig() {},
+      }
+
+      const resultPromise = callNonStreaming(adapterA, {
+        ...defaultParams,
+        model: 'model-a',
+        initialConfigGeneration: 1,
+        configGeneration: () => generation,
+        subscribeConfigChanged: subscribe,
+        onConfigChanged: async () => generation === 2
+          ? { adapter: adapterB, model: 'model-b' }
+          : { adapter: adapterC, model: 'model-c' },
+      })
+
+      await vi.advanceTimersByTimeAsync(10)
+      expect(attempt).toBe(1)
+      generation = 2
+      for (const listener of [...listeners]) listener()
+      await vi.advanceTimersByTimeAsync(10)
+      expect(attempt).toBe(2)
+      generation = 3
+      for (const listener of [...listeners]) listener()
+      const result = await resultPromise
+
+      expect(attempt).toBe(3)
+      expect(modelsSeen).toEqual(['A:model-a', 'B:model-b', 'C:model-c'])
+      expect(result.content).toEqual([{ type: 'text', text: 'ok-model-c' }])
+      expect(listeners.size).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('caps StreamTimeoutError and connection errors at maxRetries=1 when disableConnectionRecovery is set', async () => {
+    vi.useFakeTimers()
+    try {
+      let attempt = 0
+      const adapter: LLMAdapter = {
+        async *stream(): AsyncGenerator<StreamChunk> {
+          attempt++
+          if (attempt === 1) throw new StreamTimeoutError('idle', 120_000)
+          const netErr = new Error('socket reset') as Error & { code?: string }
+          netErr.code = 'ECONNRESET'
+          throw netErr
+        },
+        updateConfig() {},
+      }
+
+      const promise = callNonStreaming(adapter, {
+        ...defaultParams,
+        retryPolicy: { maxRetries: 1, disableConnectionRecovery: true },
+      }).catch((err) => err)
+
+      await vi.runAllTimersAsync()
+      const caught = await promise
+      expect(attempt).toBe(2)
+      expect(caught).toBeInstanceOf(Error)
+      expect((caught as Error).message).toContain('socket reset')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not retry non-retryable 401 errors even with retryPolicy maxRetries=1', async () => {
+    let attempt = 0
+    const adapter: LLMAdapter = {
+      async *stream(): AsyncGenerator<StreamChunk> {
+        attempt++
+        throw new HttpResponseError(401, 'unauthorized', 'test')
+      },
+      updateConfig() {},
+    }
+
+    await expect(callNonStreaming(adapter, {
+      ...defaultParams,
+      retryPolicy: { maxRetries: 1, disableConnectionRecovery: true },
+    })).rejects.toMatchObject({ status: 401 })
+    expect(attempt).toBe(1)
   })
 })

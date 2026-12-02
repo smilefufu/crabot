@@ -1,0 +1,9 @@
+{
+  "base_frozen_baseline": "2026-11-10",
+  "spec": "superpowers/specs/2026-12-01-delegation-review-scope-and-gate-design.md",
+  "protocol_version": "3.23.2",
+  "claims_2026_11_10_workbuddy_scores": false,
+  "inputs": {
+    "reviewer.txt": "e81e534715f16a07b302400dafa6214a040c4410a94e414e62e57cd9735c966d"
+  }
+}

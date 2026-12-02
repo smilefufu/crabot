@@ -70,6 +70,13 @@ export interface ManagerEpisodeHumanInput {
   platform_timestamp: string
   preview: string
   sender_display_name?: string
+  requires_reply?: boolean
+}
+
+export interface ManagerEpisodeReply {
+  excerpt: string
+  sent_at: string
+  tool_name?: string
 }
 
 export interface ManagerEpisodeHumanInputs {
@@ -91,6 +98,7 @@ export interface ManagerEpisodeTrace {
   total_usage?: ManagerEpisodeUsage
   latest_reply_excerpt?: string
   latest_reply_at?: string
+  replies?: ManagerEpisodeReply[]
   human_inputs?: ManagerEpisodeHumanInputs
   reply_excerpt?: string
   actions?: Array<{
@@ -108,6 +116,7 @@ export interface ManagerEpisodeTrace {
     outcome?: ManagerEpisodeTrace['outcome']
     latest_reply_excerpt?: string
     latest_reply_at?: string
+    replies?: ManagerEpisodeReply[]
     human_inputs?: ManagerEpisodeHumanInputs
     reply_excerpt?: string
     actions?: ManagerEpisodeTrace['actions']

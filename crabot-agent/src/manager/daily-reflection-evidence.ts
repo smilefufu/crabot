@@ -10,10 +10,123 @@ import type { CompositeTraceResult } from '../workers/trace/composite-reader.js'
 import type { ManagerSessionStore } from './session-store.js'
 import type { ManagerEpisodeTrace } from './trace-types.js'
 import type { ManagerKey } from './types.js'
-import type { DailyReflectionState, ReflectionEvidence, ReflectionManifest, ReflectionRecord, ReflectionSource, ReflectionWindow, ReflectionWorkerTrace } from './daily-reflection-types.js'
+import type { DailyReflectionState, ReflectionEvidence, ReflectionManifest, ReflectionRecord, ReflectionSignalBucket, ReflectionSource, ReflectionWindow, ReflectionWorkerTrace } from './daily-reflection-types.js'
 import { retentionPath } from '../core/retention-files.js'
 import { reflectionDigest } from './daily-reflection.js'
 import { isWorkerRuntimeEvent } from '../workers/builtin/runtime-observation.js'
+import { REPLY_TOOLS, WORKER_ACTION_TOOLS } from './episode-projection.js'
+
+export const MAX_REFLECTION_MANIFEST_RECORDS = 300
+export const REFLECTION_BUCKET_GUARANTEE = 100
+
+function inferSignalBucket(record: ReflectionRecord): ReflectionSignalBucket {
+  if (record.gaps.length > 0 || record.summary.includes('status=failed')
+    || record.summary.includes('status=in_progress') || record.summary.includes('\nerror: ')) {
+    return 'error'
+  }
+  if (record.kind === 'human_input' || record.summary.includes('[人类消息]')
+    || record.summary.startsWith('人类消息') || record.summary.includes('用户')) {
+    return 'human'
+  }
+  return 'other'
+}
+
+export function selectBoundedReflectionRecords(
+  records: ReadonlyArray<ReflectionRecord>,
+  options: { maxRecords?: number; bucketGuarantee?: number; preferWorkersInOther?: boolean } = {},
+): { records: ReflectionRecord[]; truncatedCount: number } {
+  const maxRecords = Math.max(0, options.maxRecords ?? MAX_REFLECTION_MANIFEST_RECORDS)
+  const sortedAsc = [...records].sort((left, right) =>
+    left.activity_at.localeCompare(right.activity_at) || left.source_id.localeCompare(right.source_id),
+  )
+  if (sortedAsc.length <= maxRecords) {
+    return { records: sortedAsc, truncatedCount: 0 }
+  }
+  const guarantee = Math.max(0, options.bucketGuarantee ?? Math.floor(maxRecords / 3))
+  const buckets: Record<ReflectionSignalBucket, ReflectionRecord[]> = { error: [], human: [], other: [] }
+  for (const record of sortedAsc) {
+    buckets[record.signal_bucket ?? inferSignalBucket(record)].push(record)
+  }
+  const sortDesc = (items: ReflectionRecord[], preferWorkers = false): ReflectionRecord[] =>
+    items.sort((left, right) => {
+      if (preferWorkers) {
+        const leftWorker = left.kind === 'worker' ? 1 : 0
+        const rightWorker = right.kind === 'worker' ? 1 : 0
+        if (leftWorker !== rightWorker) return rightWorker - leftWorker
+      }
+      return right.activity_at.localeCompare(left.activity_at) || right.source_id.localeCompare(left.source_id)
+    })
+
+  const order: ReflectionSignalBucket[] = ['error', 'human', 'other']
+  const sortedBuckets = {
+    error: sortDesc(buckets.error),
+    human: sortDesc(buckets.human),
+    other: sortDesc(buckets.other, options.preferWorkersInOther === true),
+  }
+  const kept: ReflectionRecord[] = []
+  const offsets: Record<ReflectionSignalBucket, number> = { error: 0, human: 0, other: 0 }
+
+  for (const key of order) {
+    const take = Math.min(sortedBuckets[key].length, guarantee, maxRecords - kept.length)
+    kept.push(...sortedBuckets[key].slice(0, take))
+    offsets[key] = take
+  }
+  for (const key of order) {
+    if (kept.length >= maxRecords) break
+    const remaining = maxRecords - kept.length
+    const extra = sortedBuckets[key].slice(offsets[key], offsets[key] + remaining)
+    kept.push(...extra)
+    offsets[key] += extra.length
+  }
+
+  kept.sort((left, right) =>
+    left.activity_at.localeCompare(right.activity_at) || left.source_id.localeCompare(right.source_id),
+  )
+  return { records: kept, truncatedCount: sortedAsc.length - kept.length }
+}
+
+function hasDirectChannelSource(message: EngineMessage): boolean {
+  if (message.role !== 'user' || !('managerHumanSource' in message) || !Array.isArray(message.managerHumanSource)) {
+    return false
+  }
+  return message.managerHumanSource.some((src) =>
+    src.session.type !== 'group'
+    || src.features.is_mention_crab
+    || src.features.quote_message_id !== undefined
+    || src.features.reply_to_message_id !== undefined,
+  )
+}
+
+function classifyManagerEpisode(
+  episode: ManagerEpisodeTrace | undefined,
+  currentMessages: readonly EngineMessage[],
+): ReflectionSignalBucket | undefined {
+  if (!episode || episode.status === 'failed' || episode.status === 'running') return 'error'
+  for (const span of episode.spans) {
+    if (span.status === 'failed' || (span.details as { is_error?: boolean } | undefined)?.is_error === true) {
+      return 'error'
+    }
+  }
+  const recordedInputs = episode.human_inputs?.items
+  if (recordedInputs?.length) {
+    if (recordedInputs.some((item) => item.requires_reply === true)) return 'human'
+    if (!recordedInputs.every((item) => item.requires_reply === false)
+      && (episode.trigger.type === 'human_message' || currentMessages.some(hasDirectChannelSource))) {
+      return 'human'
+    }
+  } else if (episode.trigger.type === 'human_message'
+    || (episode.trigger.type === 'attention_flush' && currentMessages.some(hasDirectChannelSource))) {
+    return 'human'
+  }
+  for (const span of episode.spans) {
+    if (span.type !== 'tool_call') continue
+    const toolName = (span.details as { name?: string } | undefined)?.name
+    if (toolName && (REPLY_TOOLS.has(toolName) || WORKER_ACTION_TOOLS.has(toolName))) {
+      return 'other'
+    }
+  }
+  return undefined
+}
 
 export interface ReflectionEvidenceDeps {
   managersDir: string
@@ -135,6 +248,7 @@ export class DailyReflectionEvidence {
   async capture(state: DailyReflectionState): Promise<ReflectionManifest> {
     const records: ReflectionRecord[] = []
     const gaps: string[] = []
+    let filteredCount = 0
     const reflectionEpisodes = new Set(state.episode_ids)
     await this.deps.traces.whenIndexed()
     const keys = new Set([...await this.deps.store.listManagerKeys(), ...this.deps.traces.listTraceManagerKeys()])
@@ -148,11 +262,18 @@ export class DailyReflectionEvidence {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') gaps.push('manager_inventory_unavailable')
     }
-    const add = async (source: ReflectionSource, activityAt: string, summary: string, episode?: ManagerEpisodeTrace): Promise<void> => {
+    const add = async (
+      source: ReflectionSource,
+      activityAt: string,
+      summary: string,
+      signalBucket: ReflectionSignalBucket,
+      episode?: ManagerEpisodeTrace,
+    ): Promise<void> => {
       const evidence = await this.readSource(source, state, episode)
       records.push({ record_ref: randomUUID(), kind: source.kind, source_id: source.kind === 'worker' ? source.worker_id
         : source.kind === 'manager_episode' ? source.episode_id : source.manager_key,
-      activity_at: activityAt, summary: this.deps.redact(summary), gaps: evidence.gaps, source,
+      activity_at: activityAt, summary: this.deps.redact(summary), gaps: evidence.gaps,
+      signal_bucket: evidence.gaps.length ? 'error' : signalBucket, source,
       digest: evidence.gaps.length ? '' : reflectionDigest(evidence.content) })
     }
 
@@ -178,6 +299,15 @@ export class DailyReflectionEvidence {
       if (reflectionEpisodes.has(id)) return
       if (episode && (Date.parse(episode.started_at) >= Date.parse(state.window_end)
         || (episode.ended_at && Date.parse(episode.ended_at) < Date.parse(state.window_start)))) return
+      const episodeTimes = episode
+        ? [episode.started_at, episode.ended_at, ...episode.spans.flatMap(span => [span.started_at, span.ended_at])]
+            .filter((time): time is string => !!time && inWindow(time, state))
+        : []
+      if (episode && episode.trigger.type !== 'attention_flush' && episodeTimes.length > 0
+        && !classifyManagerEpisode(episode, [])) {
+        filteredCount += 1
+        return
+      }
       let bytes = 0
       try { bytes = (await fs.stat(this.episodePath(key, id))).size } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
@@ -187,19 +317,25 @@ export class DailyReflectionEvidence {
         span_ids: episode?.spans.filter(span => ['tool_call', 'decision', 'memory_write', 'rpc_call'].includes(span.type)
           && !!span.ended_at && inWindow(span.ended_at, state)).map(span => span.span_id) ?? [] }
       let messages: EngineMessage[] = []
+      let historyReadError = false
       try { messages = await this.messages(source) } catch {
+        historyReadError = true
         if (!episode) gaps.push(`manager_history_unreadable:${id}`)
         // With a known episode, readSource reports the detail gap at the frozen byte boundary.
       }
       const currentMessages = messages.filter(message => inWindow(message.timestamp, state))
       currentMessages.forEach(message => anchored.get(key)?.add(message.id))
-      const times = [episode?.started_at, episode?.ended_at, ...episode?.spans.flatMap(span => [span.started_at, span.ended_at]) ?? [],
-        ...currentMessages.map(message => new Date(message.timestamp).toISOString())]
+      const times = [...episodeTimes, ...currentMessages.map(message => new Date(message.timestamp).toISOString())]
         .filter((time): time is string => !!time && inWindow(time, state)).sort()
       if (!times.length) return
+      const signalBucket = historyReadError ? 'error' : classifyManagerEpisode(episode, currentMessages)
+      if (!signalBucket) {
+        filteredCount += 1
+        return
+      }
       const userPreview = currentMessages.filter(message => isHumanInput(message))
         .map(message => (message as { content: string }).content.slice(0, 200)).slice(-3).join('\n')
-      await add(source, times.at(-1)!, `${episode?.trigger.summary ?? 'persisted episode'}; status=${episode?.ended_at && inWindow(episode.ended_at, state) ? episode.status : 'in_progress'}; llm_turns=${episode?.spans.filter(span => span.type === 'llm_call' && inWindow(span.started_at, state)).length ?? 'unknown'}\n${userPreview}`, episode)
+      await add(source, times.at(-1)!, `${episode?.trigger.summary ?? 'persisted episode'}; status=${episode?.ended_at && inWindow(episode.ended_at, state) ? episode.status : 'in_progress'}; llm_turns=${episode?.spans.filter(span => span.type === 'llm_call' && inWindow(span.started_at, state)).length ?? 'unknown'}\n${userPreview}`, signalBucket, episode)
     }
     for await (const episode of this.deps.traces.readManagerEpisodes()) {
       histories.get(episode.manager_key)?.delete(episode.trace_id)
@@ -212,7 +348,7 @@ export class DailyReflectionEvidence {
         && inWindow(message.timestamp, state) && !anchored.get(key)?.has(message.id))
       if (unanchored.length) {
         await add({ kind: 'human_input', manager_key: key, message_ids: unanchored.map(message => message.id) },
-          new Date(unanchored.at(-1)!.timestamp).toISOString(), '尚未关联完整 episode 的持久入站内容')
+          new Date(unanchored.at(-1)!.timestamp).toISOString(), '尚未关联完整 episode 的持久入站内容', 'human')
       }
     }
 
@@ -257,16 +393,28 @@ export class DailyReflectionEvidence {
       }
       const migrationOnlyUpdate = worker.updated_at === importedAt
       if (!times.length && (migrationOnlyUpdate || !inWindow(worker.updated_at, state))) continue
+      const haltEvidence = worker.task.halt
+      const workerSignalBucket: ReflectionSignalBucket = (errors.size > 0 || traceGaps.length > 0
+        || haltEvidence?.halt_reason === 'crashed'
+        || haltEvidence?.halt_reason === 'unknown'
+        || haltEvidence?.stop_unverified === true
+        || haltEvidence?.worker_self_report?.outcome === 'failed'
+        || worker.incarnations.some((incarnation) => incarnation.ended_reason === 'failed')) ? 'error' : 'other'
       await add({ kind: 'worker', worker_id: worker.worker_id, traces,
         turn_ids: periodTurns.map(turn => turn.turn_id), event_count: events.length, gaps: traceGaps },
       times.sort().at(-1) ?? worker.updated_at, [
         `${worker.task.title}; turns=${periodTurns.length}; recorded_llm_calls_by_seq=${llmCallsBySeq.join(',') || 'unknown'}`,
         ...[...errors].slice(-3).map(error => `error: ${error}`),
         ...periodTurns.slice(-2).map(turn => `result(${turn.completion_result?.source ?? 'unavailable'}): ${turn.completion_result?.content.slice(0, 200) ?? ''}`),
-      ].join('\n'))
+      ].join('\n'), workerSignalBucket)
     }
-    records.sort((left, right) => left.activity_at.localeCompare(right.activity_at) || left.source_id.localeCompare(right.source_id))
-    return { records, gaps }
+    const bounded = selectBoundedReflectionRecords(records)
+    return {
+      records: bounded.records,
+      gaps,
+      ...(filteredCount > 0 ? { filtered_count: filteredCount } : {}),
+      ...(bounded.truncatedCount > 0 ? { truncated_count: bounded.truncatedCount } : {}),
+    }
   }
 
   async read(record: ReflectionRecord, state: DailyReflectionState): Promise<ReflectionEvidence> {

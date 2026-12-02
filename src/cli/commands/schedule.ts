@@ -15,6 +15,8 @@ const COLUMNS: Column[] = [
 ]
 
 const ALLOWED_PRIORITIES = ['low', 'normal', 'high', 'urgent'] as const
+const ALLOWED_DELIVER_CONDITIONS = ['always', 'non_empty', 'on_error'] as const
+type DeliverCondition = (typeof ALLOWED_DELIVER_CONDITIONS)[number]
 
 export interface ScheduleAddOpts {
   readonly title?: string
@@ -22,6 +24,7 @@ export interface ScheduleAddOpts {
   readonly script?: string
   readonly timeoutSeconds?: string
   readonly deliverResult?: string
+  readonly deliverCondition?: string
   readonly name?: string
   readonly description?: string
   readonly taskDescription?: string
@@ -58,6 +61,7 @@ export interface ScheduleSnapshot {
     readonly source?: string
     readonly timeout_seconds: number
     readonly deliver_result: boolean
+    readonly deliver_condition?: DeliverCondition
     readonly source_sha256: string
   }
 }
@@ -83,6 +87,7 @@ export interface ScheduleUpdateOpts {
   readonly script?: string
   readonly timeoutSeconds?: string
   readonly deliverResult?: string
+  readonly deliverCondition?: string
 }
 
 export function buildShowSchedulePath(id: string, includeScriptSource = false): string {
@@ -156,12 +161,23 @@ export function buildCreateScheduleBody(opts: ScheduleAddOpts): Record<string, u
     if (opts.deliverResult !== undefined && opts.deliverResult !== 'true' && opts.deliverResult !== 'false') {
       throw new CliError('INVALID_ARGUMENT', '--deliver-result 必须是 true 或 false')
     }
+    const deliverCondition = opts.deliverCondition === undefined
+      ? undefined
+      : assertEnum('--deliver-condition', opts.deliverCondition, ALLOWED_DELIVER_CONDITIONS)
+    const deliverResult = opts.deliverResult === 'true'
+    if (!deliverResult && deliverCondition !== undefined && deliverCondition !== 'always') {
+      throw new CliError('INVALID_ARGUMENT', '--deliver-condition 为 non_empty/on_error 时必须同时指定 --deliver-result true')
+    }
     content['script'] = {
       source,
       ...(timeout === undefined ? {} : { timeout_seconds: timeout }),
-      ...(opts.deliverResult === undefined ? {} : { deliver_result: opts.deliverResult === 'true' }),
+      ...(opts.deliverResult === undefined ? {} : { deliver_result: deliverResult }),
+      ...(deliverResult && deliverCondition !== undefined ? { deliver_condition: deliverCondition } : {}),
     }
   } else {
+    if (opts.deliverCondition !== undefined) {
+      throw new CliError('INVALID_ARGUMENT', '--deliver-condition 仅适用于 --script 脚本 Schedule')
+    }
     const taskTemplate: Record<string, unknown> = {
       title,
       priority,
@@ -333,7 +349,10 @@ export function buildUpdateScheduleBody(
     if (current.script) body['script'] = null
   }
 
-  const hasScriptOpt = opts.script !== undefined || opts.timeoutSeconds !== undefined || opts.deliverResult !== undefined
+  const hasScriptOpt = opts.script !== undefined
+    || opts.timeoutSeconds !== undefined
+    || opts.deliverResult !== undefined
+    || opts.deliverCondition !== undefined
   if (hasScriptOpt) {
     if (hasTemplateOpt) throw new CliError('INVALID_ARGUMENT', 'instruction 与 script 修改不能同时提供')
     const source = opts.script ?? current.script?.source
@@ -347,12 +366,23 @@ export function buildUpdateScheduleBody(
     if (opts.deliverResult !== undefined && opts.deliverResult !== 'true' && opts.deliverResult !== 'false') {
       throw new CliError('INVALID_ARGUMENT', '--deliver-result 必须是 true 或 false')
     }
+    const deliverConditionOpt = opts.deliverCondition === undefined
+      ? undefined
+      : assertEnum('--deliver-condition', opts.deliverCondition, ALLOWED_DELIVER_CONDITIONS)
+    const deliverResult = opts.deliverResult === undefined
+      ? current.script?.deliver_result ?? false
+      : opts.deliverResult === 'true'
+    if (!deliverResult && deliverConditionOpt !== undefined && deliverConditionOpt !== 'always') {
+      throw new CliError('INVALID_ARGUMENT', '--deliver-condition 为 non_empty/on_error 时必须启用 --deliver-result true')
+    }
+    const deliverCondition = deliverResult
+      ? (deliverConditionOpt ?? current.script?.deliver_condition)
+      : undefined
     body['script'] = {
       source: assertNonEmpty('--script', source),
       ...(timeout === undefined ? {} : { timeout_seconds: timeout }),
-      deliver_result: opts.deliverResult === undefined
-        ? current.script?.deliver_result ?? false
-        : opts.deliverResult === 'true',
+      deliver_result: deliverResult,
+      ...(deliverCondition !== undefined ? { deliver_condition: deliverCondition } : {}),
     }
     if (current.task_template) body['task_template'] = null
   }
@@ -401,6 +431,7 @@ export function registerScheduleCommands(parent: Command): void {
     .option('--script <source>', 'Inline Bash source（与 --title 二选一）')
     .option('--timeout-seconds <n>', 'Script timeout，1-600 秒')
     .option('--deliver-result <true|false>', '是否把脚本结果投递给目标 Manager')
+    .option('--deliver-condition <always|non_empty|on_error>', '脚本投递条件（仅 --deliver-result true 时生效：always|non_empty|on_error）')
     .option('--name <name>', 'Schedule 名称（不传则 fallback 到 --title）')
     .option('--description <desc>', 'Schedule 描述（人读层面，给 master 看）')
     .option('--task-description <desc>', 'Task 描述（任务触发时给 LLM 的 prompt）')
@@ -424,6 +455,8 @@ export function registerScheduleCommands(parent: Command): void {
       if (opts.title) cmdParts.push(`--title ${JSON.stringify(opts.title)}`)
       if (opts.priority) cmdParts.push(`--priority ${opts.priority}`)
       if (opts.script !== undefined) cmdParts.push('--script [redacted]')
+      if (opts.deliverResult !== undefined) cmdParts.push(`--deliver-result ${opts.deliverResult}`)
+      if (opts.deliverCondition !== undefined) cmdParts.push(`--deliver-condition ${opts.deliverCondition}`)
       if (opts.name) cmdParts.push(`--name ${JSON.stringify(opts.name)}`)
       if (opts.cron) cmdParts.push(`--cron ${JSON.stringify(opts.cron)}`)
       if (opts.intervalSeconds) cmdParts.push(`--interval-seconds ${opts.intervalSeconds}`)
@@ -472,6 +505,7 @@ export function registerScheduleCommands(parent: Command): void {
     .option('--script <source>', '替换为 inline Bash 或更新 source')
     .option('--timeout-seconds <n>', 'Script timeout，1-600 秒')
     .option('--deliver-result <true|false>', '是否把脚本结果投递给目标 Manager')
+    .option('--deliver-condition <always|non_empty|on_error>', '脚本投递条件（仅 --deliver-result true 时生效：always|non_empty|on_error）')
     .option('--confirm <token>', 'Confirmation token from preview response')
     .action(async (ref: string, opts: ScheduleUpdateOpts & { confirm?: string }) => {
       const ctx = createContext(parent)
@@ -485,7 +519,7 @@ export function registerScheduleCommands(parent: Command): void {
       )
 
       const needsScriptSource = before.script
-        && (opts.script !== undefined || opts.timeoutSeconds !== undefined || opts.deliverResult !== undefined)
+        && (opts.script !== undefined || opts.timeoutSeconds !== undefined || opts.deliverResult !== undefined || opts.deliverCondition !== undefined)
       const current = needsScriptSource
         ? await ctx.client.getUnwrap<ScheduleSnapshot & Record<string, unknown>>(
             `/api/schedules/${id}?include_script_source=true`, 'schedule',
@@ -514,6 +548,7 @@ export function registerScheduleCommands(parent: Command): void {
       if (opts.script !== undefined) setParts.push('--script [redacted]')
       if (opts.timeoutSeconds !== undefined) setParts.push(`--timeout-seconds ${opts.timeoutSeconds}`)
       if (opts.deliverResult) setParts.push('--deliver-result')
+      if (opts.deliverCondition !== undefined) setParts.push(`--deliver-condition ${opts.deliverCondition}`)
       const cmdText = opts.confirm
         ? `schedule update ${ref} ${setParts.join(' ')} --confirm ${opts.confirm}`
         : `schedule update ${ref} ${setParts.join(' ')}`

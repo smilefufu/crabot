@@ -435,7 +435,9 @@ export interface ToolBatchContext {
   readonly thinking?: import('./llm-adapter-types.js').LLMThinkingConfig
   readonly signal?: AbortSignal
   readonly configChangedSignal?: AbortSignal
+  readonly subscribeConfigChanged?: (listener: () => void) => () => void
   readonly configGeneration?: () => number
+  readonly initialConfigGeneration?: number
   readonly onConfigChanged?: () => Promise<import('./llm-adapter-types.js').LLMConfigSwap | void>
 }
 
@@ -526,7 +528,9 @@ export interface EngineOptions {
    * 交付 chunk 的调用不中断。不传时行为与现状一致（重试始终用调用时的 adapter）。
    */
   readonly configChangedSignal?: AbortSignal
+  readonly subscribeConfigChanged?: (listener: () => void) => () => void
   readonly configGeneration?: () => number
+  readonly initialConfigGeneration?: number
   readonly onConfigChanged?: () => Promise<LLMConfigSwap | void>
   /** Refresh host authorization before resolving this turn’s tool candidates. */
   readonly prepareTools?: () => void | Promise<void>
@@ -552,9 +556,15 @@ export interface EngineOptions {
    *
    * 不传时 engine 保持原行为：assistant text 作为 finalText 返回，不做任何交付假设。
    */
+  /** 非空纯文本 end_turn 被并发 humanMessageQueue 事件抢占时通知上层暂存草稿（不自动外发）。 */
+  readonly onAssistantTextPreempted?: (event: {
+    readonly assistantText: string
+    readonly turnNumber: number
+  }) => void
   readonly assistantTextEndTurnHandler?: (event: {
     readonly assistantText: string
     readonly turnNumber: number
+    readonly preempted?: boolean
   }) => Promise<
     | { readonly kind: 'complete' }
     | { readonly kind: 'inject'; readonly text: string }

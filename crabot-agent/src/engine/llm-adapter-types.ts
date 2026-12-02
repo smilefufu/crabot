@@ -127,6 +127,8 @@ export interface LLMStreamParams {
    * 不是变更事件，否则会永久归零后续退避）。
    */
   readonly configChangedSignal?: AbortSignal
+  /** Repeatable config-change subscription scoped to each active retry sleep. */
+  readonly subscribeConfigChanged?: (listener: () => void) => () => void
   /**
    * 当前已应用的配置代数 getter（与 configChangedSignal 同源，均来自运行时配置
    * 原子替换通知）。callNonStreaming 自己记账「上次消费到的代数」：本次 attempt
@@ -134,6 +136,8 @@ export interface LLMStreamParams {
    * 这样 sleep 窗口之外的变更也不会丢，且退避只被跳过一次。
    */
   readonly configGeneration?: () => number
+  /** Generation at which the initial adapter/model passed to callNonStreaming was resolved. */
+  readonly initialConfigGeneration?: number
   /**
    * 配置变更后的刷新回调。返回新配置的 adapter 与 per-attempt 请求参数
    * （model/maxTokens/thinking 是 per-model 字段，换 provider 后必须一并替换——
@@ -147,6 +151,11 @@ export interface LLMStreamParams {
   readonly onRetry?: (event: LLMRetryEvent) => void
   /** 原始流诊断；只用于失败现场持久化，不进入模型上下文。 */
   readonly onStreamDiagnostic?: (event: LLMStreamDiagnostic) => void
+  /** Optional per-call retry override (e.g. delegation_review: maxRetries=1, disableConnectionRecovery=true). */
+  readonly retryPolicy?: {
+    readonly maxRetries?: number
+    readonly disableConnectionRecovery?: boolean
+  }
 }
 
 export interface LLMStreamDiagnostic {
@@ -211,7 +220,7 @@ async function withStreamConsumptionRetry(
   adapter: LLMAdapter,
   params: LLMStreamParams,
 ): Promise<LLMCallResponse> {
-  const maxRetries = DEFAULT_MAX_RETRIES
+  const maxRetries = params.retryPolicy?.maxRetries ?? DEFAULT_MAX_RETRIES
   const delayMs = DEFAULT_RETRY_DELAY_MS
   const startedAt = Date.now()
 
@@ -227,17 +236,18 @@ async function withStreamConsumptionRetry(
     ...(params.thinking !== undefined ? { thinking: params.thinking } : {}),
   }
   let generic429Count = 0
-  let appliedGeneration = params.configGeneration?.()
+  let appliedGeneration = params.initialConfigGeneration ?? params.configGeneration?.()
   // 每次消费配置变更授予 1 次额外 attempt 预算（封顶 maxRetries）——变更本身不挤占
   // 旧 provider 已消耗的配额（协议 3.6.17「不消耗 attempt 配额」），且配置抖动下
   // 总尝试仍有界（≤ 2×(maxRetries+1)）。新 provider 的 429 计数独立起算。
   let configSwitchBudget = 0
 
   const applyConfigChange = async (): Promise<void> => {
-    appliedGeneration = params.configGeneration?.()
+    const nextGeneration = params.configGeneration?.()
+    const update = await params.onConfigChanged?.()
+    appliedGeneration = nextGeneration
     configSwitchBudget = Math.min(configSwitchBudget + 1, maxRetries)
     generic429Count = 0
-    const update = await params.onConfigChanged?.()
     if (!update) return
     if (update.adapter) currentAdapter = update.adapter
     const next = { ...currentRequestParams } as { model: string; maxTokens?: number; thinking?: LLMThinkingConfig }
@@ -361,7 +371,7 @@ async function withStreamConsumptionRetry(
         recoveryAttempt = 0
         continue
       }
-      const connectionRecovery = isConnectionRecoveryError(err)
+      const connectionRecovery = params.retryPolicy?.disableConnectionRecovery ? false : isConnectionRecoveryError(err)
       if (connectionRecovery) {
         const actualDelay = computeConnectionRecoveryDelayMs(recoveryAttempt++)
         observeRetry(err, 'connection_recovery', actualDelay)
@@ -383,6 +393,7 @@ async function withStreamConsumptionRetry(
         await interruptibleSleep(actualDelay, {
           abortSignal: params.signal,
           configChangedSignal: params.configChangedSignal,
+          subscribeConfigChanged: params.subscribeConfigChanged,
           onConfigChanged: async () => {
             await applyConfigChange()
             recoveryAttempt = 0
@@ -430,6 +441,7 @@ async function withStreamConsumptionRetry(
       await interruptibleSleep(actualDelay, {
         abortSignal: params.signal,
         configChangedSignal: params.configChangedSignal,
+        subscribeConfigChanged: params.subscribeConfigChanged,
         onConfigChanged: applyConfigChange,
       })
       attempt++

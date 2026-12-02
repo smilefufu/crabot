@@ -281,14 +281,23 @@ describe('execution-time protection', () => {
 
   it('does not turn a delegation-review protection refusal into a business rejection or retry', async () => {
     const policy = protection(); policy.fail()
-    const stream = vi.fn(success.stream), observe = vi.fn()
-    const gate = createDelegationReview({ sources: () => [], inputRevision: () => 'original', observe })
-    await expect(gate({
-      systemPrompt: '', messages: [createUserMessage('original')], tools: [],
-      calls: [{ type: 'tool_use', id: 'dispatch', name: 'spawn_worker', input: { prompt: 'original' } }],
+    const stream = vi.fn(success.stream), observe = vi.fn(), onWakeResult = vi.fn()
+    const dispatch = vi.fn(async () => ({ output: 'spawned' }))
+    const tool = defineTool({ name: 'spawn_worker', description: '', inputSchema: {}, call: dispatch })
+    const gate = createDelegationReview({ sources: () => [], observe, onWakeResult })
+    const [deferredTool] = await gate({
+      systemPrompt: '', messages: [createUserMessage('original')], tools: [tool],
+      calls: [{ type: 'tool_use', id: 'dispatch', name: tool.name, input: { prompt: 'original' } }],
       callIds: new Map([['dispatch', 'original-call']]), adapter: { ...success, stream }, model: 'fixture',
       assertExecutionProtectionReady: policy.verify,
-    })).rejects.toThrow('执行保护不可用')
-    expect(stream).not.toHaveBeenCalled(); expect(observe).not.toHaveBeenCalled()
+    })
+    await deferredTool.call({ prompt: 'original' }, { toolCallId: 'original-call' })
+    await gate.waitForPending()
+    expect(stream).not.toHaveBeenCalled()
+    expect(dispatch).not.toHaveBeenCalled()
+    expect(onWakeResult).not.toHaveBeenCalled()
+    expect(observe).toHaveBeenCalledWith(expect.objectContaining({
+      outcome: 'cancelled', technical_error: expect.stringContaining('执行保护不可用'),
+    }))
   })
 })

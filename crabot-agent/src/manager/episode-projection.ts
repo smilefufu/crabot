@@ -18,6 +18,12 @@ export interface WorkerProjectionRef {
   state_to?: string
 }
 
+export interface EpisodeReply {
+  excerpt: string
+  sent_at: string
+  tool_name?: string
+}
+
 export interface CausalParentProjection {
   trace_id: string
   started_at: string
@@ -26,6 +32,7 @@ export interface CausalParentProjection {
   outcome?: ManagerEpisodeTrace['outcome']
   latest_reply_excerpt?: string
   latest_reply_at?: string
+  replies?: EpisodeReply[]
   human_inputs?: ManagerEpisodeTrace['human_inputs']
   reply_excerpt?: string
   actions?: EpisodeAction[]
@@ -34,6 +41,7 @@ export interface CausalParentProjection {
 export interface ManagerEpisodeProjection extends ManagerEpisodeTrace {
   latest_reply_excerpt?: string
   latest_reply_at?: string
+  replies?: EpisodeReply[]
   reply_excerpt?: string
   actions?: EpisodeAction[]
   worker_ref?: WorkerProjectionRef
@@ -48,11 +56,22 @@ export interface EpisodeWorkerFact {
   spawned_by_episode?: string
 }
 
-const REPLY_TOOLS = new Set([
+export const REPLY_TOOLS = new Set([
   'send_message',
   'send_private_message',
   'send_master_private',
   'send_daily_reflection_summary',
+])
+
+export const WORKER_ACTION_TOOLS = new Set([
+  'spawn_worker',
+  'send_to_worker',
+  'request_worker_stop',
+  'request_worker_interrupt',
+  'respond_to_worker_ui',
+  'resolve_worker_turn',
+  'kill_worker',
+  'cancel_worker',
 ])
 
 export function projectManagerEpisode(
@@ -61,24 +80,29 @@ export function projectManagerEpisode(
 ): ManagerEpisodeProjection {
   let replyExcerpt: string | undefined
   let latestReply: { text: string; at: string } | undefined
+  const replies: EpisodeReply[] = []
   const actions: EpisodeAction[] = []
 
   for (const span of trace.spans ?? []) {
     const detail = toolDetail(span)
     if (!detail) continue
     const { name, inputSummary, outputSummary } = detail
-    if (!replyExcerpt && REPLY_TOOLS.has(name)) {
-      const content = extractStringField(inputSummary, 'content')
-      if (content) replyExcerpt = truncate(content, 120)
-    }
     if (REPLY_TOOLS.has(name)) {
-      const at = deliveredAt(span, outputSummary)
       const content = extractStringField(inputSummary, 'content')
-      if (at && content && (!latestReply || Date.parse(at) >= Date.parse(latestReply.at))) {
-        latestReply = { text: truncate(content, 120), at }
+      if (content) {
+        const excerpt = truncate(content, 120)
+        if (!replyExcerpt) replyExcerpt = excerpt
+        const at = deliveredAt(span, outputSummary)
+        if (at) {
+          replies.push({ excerpt, sent_at: at, tool_name: name })
+          if (!latestReply || Date.parse(at) >= Date.parse(latestReply.at)) {
+            latestReply = { text: excerpt, at }
+          }
+        }
       }
     }
     if (name === 'spawn_worker') {
+      if (isDeferredOrFailedDispatch(span, outputSummary)) continue
       const workerId = extractWorkerIdField(outputSummary)
       const title = extractStringField(inputSummary, 'title')
         ?? (workerId ? workerFacts.get(workerId)?.title : undefined)
@@ -89,6 +113,7 @@ export function projectManagerEpisode(
         ...(workerId ? { worker_id: workerId } : {}),
       })
     } else if (name === 'send_to_worker') {
+      if (isDeferredOrFailedDispatch(span, outputSummary)) continue
       const workerId = extractWorkerIdField(inputSummary) ?? extractWorkerIdField(outputSummary)
       const title = workerId ? workerFacts.get(workerId)?.title : undefined
       actions.push({
@@ -128,10 +153,20 @@ export function projectManagerEpisode(
     ...(fact?.status ? { state_to: fact.status } : {}),
   } : undefined
 
+  replies.sort((a, b) => {
+    const timeA = Date.parse(a.sent_at)
+    const timeB = Date.parse(b.sent_at)
+    if (Number.isFinite(timeA) && Number.isFinite(timeB) && timeA !== timeB) {
+      return timeA - timeB
+    }
+    return a.sent_at.localeCompare(b.sent_at)
+  })
+
   return {
     ...trace,
     ...(replyExcerpt ? { reply_excerpt: replyExcerpt } : {}),
     ...(latestReply ? { latest_reply_excerpt: latestReply.text, latest_reply_at: latestReply.at } : {}),
+    ...(replies.length > 0 ? { replies } : {}),
     ...(actions.length > 0 ? { actions } : {}),
     ...(workerRef ? { worker_ref: workerRef } : {}),
   }
@@ -152,6 +187,7 @@ export function withCausalParent(
       ...(parent.outcome ? { outcome: parent.outcome } : {}),
       ...(parent.human_inputs ? { human_inputs: parent.human_inputs } : {}),
       ...(parent.latest_reply_excerpt ? { latest_reply_excerpt: parent.latest_reply_excerpt, latest_reply_at: parent.latest_reply_at } : {}),
+      ...(parent.replies ? { replies: parent.replies } : {}),
       ...(parent.reply_excerpt ? { reply_excerpt: parent.reply_excerpt } : {}),
       ...(parent.actions ? { actions: parent.actions } : {}),
     },
@@ -248,6 +284,19 @@ export function extractStringField(summary: string, field: string): string | und
     const partial = output.endsWith('…') ? output.slice(0, -1) : output
     return partial ? `${partial}…` : undefined
   }
+}
+
+function isDeferredOrFailedDispatch(span: ManagerEpisodeSpan, outputSummary: string): boolean {
+  if ((span.details as Record<string, unknown> | undefined)?.is_error === true || span.status === 'failed') return true
+  const status = extractStringField(outputSummary, 'status')
+  if (status === 'review_pending' || status === 'gate_closed' || status === 'revise' || status === 'uncertain') return true
+  try {
+    const parsed = JSON.parse(outputSummary) as Record<string, unknown>
+    if (parsed && parsed.dispatched === false) return true
+  } catch {
+    if (/"dispatched"\s*:\s*false/.test(outputSummary)) return true
+  }
+  return false
 }
 
 function workerIdFromTrigger(source: string | undefined, summary: string): string | undefined {

@@ -38,14 +38,38 @@ export interface FoldedTrace {
 }
 
 const END_MARKER_BYTES = 16 * 1024
+const WINDOW_CACHE_LIMIT = 64
+
+interface WindowCacheEntry {
+  file: string
+  dev: bigint
+  ino: bigint
+  size: number
+  mtimeNs: bigint
+  ctimeNs: bigint
+  /** Byte offset immediately after the last complete '\n' applied into `state`. */
+  offset: number
+  state: FoldedTrace | undefined
+  spanIndices: Map<string, number>
+  lastSeq: number
+}
 
 function clone<T>(value: T): T { return structuredClone(value) }
 
 /** Folds complete records; malformed lines and a partial trailing line are skipped. */
-function apply(state: FoldedTrace | undefined, record: TraceLogRecord): FoldedTrace | undefined {
+function apply(
+  state: FoldedTrace | undefined,
+  record: TraceLogRecord,
+  spanIndices?: Map<string, number>,
+): FoldedTrace | undefined {
   if (record.type === 'trace_start' || record.type === 'snapshot') {
     const next: FoldedTrace = { kind: record.kind, trace: clone(record.trace), ended: false, seqs: new Map() }
     if (record.type === 'trace_start') next.trace.status = 'running'
+    if (spanIndices) {
+      spanIndices.clear()
+      const spans = next.trace.spans as Span[]
+      for (let i = 0; i < spans.length; i++) spanIndices.set(spans[i].span_id, i)
+    }
     return next
   }
   if (!state) return undefined
@@ -53,19 +77,31 @@ function apply(state: FoldedTrace | undefined, record: TraceLogRecord): FoldedTr
   switch (record.type) {
     case 'span_upsert': {
       const spans = trace.spans as Span[]
-      const index = spans.findIndex((span) => span.span_id === record.span.span_id)
-      if (index < 0) spans.push(clone(record.span))
-      else spans[index] = clone(record.span)
+      const index = spanIndices
+        ? (spanIndices.get(record.span.span_id) ?? -1)
+        : spans.findIndex((span) => span.span_id === record.span.span_id)
+      const cloned = clone(record.span)
+      if (index < 0) {
+        if (spanIndices) spanIndices.set(cloned.span_id, spans.length)
+        spans.push(cloned)
+      } else {
+        spans[index] = cloned
+      }
       state.seqs.set(record.span.span_id, record.seq)
       break
     }
     case 'span_patch': {
-      const span = (trace.spans as Span[]).find((item) => item.span_id === record.span_id)
-      if (!span) break
+      const spans = trace.spans as Span[]
+      const index = spanIndices
+        ? (spanIndices.get(record.span_id) ?? -1)
+        : spans.findIndex((item) => item.span_id === record.span_id)
+      if (index < 0) break
+      const span = { ...spans[index] }
       if (record.patch.status) span.status = record.patch.status
       if (record.patch.ended_at) span.ended_at = record.patch.ended_at
       if (record.patch.duration_ms !== undefined) span.duration_ms = record.patch.duration_ms
-      if (record.patch.details !== undefined) span.details = record.patch.details as AgentSpanDetails
+      if (record.patch.details !== undefined) span.details = clone(record.patch.details) as AgentSpanDetails
+      spans[index] = span
       break
     }
     case 'checkpoint': trace.resume_checkpoint = clone(record.checkpoint); break
@@ -82,10 +118,12 @@ function apply(state: FoldedTrace | undefined, record: TraceLogRecord): FoldedTr
   return state
 }
 
-function parseRecords(content: string): TraceLogRecord[] {
+function parseRecords(content: string, completeOnly = false): TraceLogRecord[] {
   const records: TraceLogRecord[] = []
   const lines = content.split('\n')
-  for (let index = 0; index < lines.length; index++) {
+  const limit = completeOnly ? lines.length - 1 : lines.length
+  const warnBefore = completeOnly ? limit : lines.length - 2
+  for (let index = 0; index < limit; index++) {
     const line = lines[index]
     if (!line.trim()) continue
     try {
@@ -94,10 +132,42 @@ function parseRecords(content: string): TraceLogRecord[] {
       records.push(parsed)
     } catch {
       // A tail left by a crash is expected; any other bad line is reported but never blocks the trace.
-      if (index < lines.length - 2) console.warn(`[TraceLog] skipping corrupt line ${index + 1}`)
+      if (index < warnBefore) console.warn(`[TraceLog] skipping corrupt line ${index + 1}`)
     }
   }
   return records
+}
+
+function applyCompleteBuffer(
+  buffer: Buffer,
+  lastNl: number,
+  state: FoldedTrace | undefined,
+  spanIndices: Map<string, number>,
+  lastSeq: number,
+): { state: FoldedTrace | undefined; lastSeq: number } {
+  for (const record of parseRecords(buffer.toString('utf-8', 0, lastNl + 1), true)) {
+    state = apply(state, record, spanIndices)
+    lastSeq = record.seq
+  }
+  return { state, lastSeq }
+}
+
+function readHandleRangeSync(handle: number, offset: number, length: number): Buffer {
+  if (length <= 0) return Buffer.alloc(0)
+  const buffer = Buffer.allocUnsafe(length)
+  let total = 0
+  while (total < length) {
+    const read = fs.readSync(handle, buffer, total, length - total, offset + total)
+    if (read === 0) break
+    total += read
+  }
+  return total === length ? buffer : buffer.subarray(0, total)
+}
+
+function readRangeSync(file: string, offset: number, length: number): Buffer {
+  if (length <= 0) return Buffer.alloc(0)
+  const handle = fs.openSync(file, 'r')
+  try { return readHandleRangeSync(handle, offset, length) } finally { fs.closeSync(handle) }
 }
 
 export class TraceLog {
@@ -105,7 +175,7 @@ export class TraceLog {
   private readonly handles = new Map<string, number>()
   private readonly known = new Set<string>()
   private readonly directories = new Set<string>()
-  private readonly windowCache = new Map<string, { size: number; state: FoldedTrace | undefined }>()
+  private readonly windowCache = new Map<string, WindowCacheEntry>()
   constructor(private readonly root: string) {}
 
   /** Whether this process already created the file (still verified by the caller on first use). */
@@ -143,13 +213,30 @@ export class TraceLog {
         const newline = buffer.lastIndexOf(0x0a)
         if (newline >= 0) {
           fs.truncateSync(file, start + newline + 1)
+          this.invalidateWindowFile(file)
           console.warn(`[TraceLog] truncated partial tail in ${path.basename(file)}`)
           return
         }
         end = start
       }
       fs.truncateSync(file, 0)
+      this.invalidateWindowFile(file)
     } finally { fs.closeSync(handle) }
+  }
+
+  private invalidateWindowFile(file: string): void {
+    for (const [id, entry] of this.windowCache) {
+      if (entry.file === file) this.windowCache.delete(id)
+    }
+  }
+
+  private setWindowCache(traceId: string, entry: WindowCacheEntry): void {
+    this.windowCache.delete(traceId)
+    this.windowCache.set(traceId, entry)
+    if (this.windowCache.size > WINDOW_CACHE_LIMIT) {
+      const oldest = this.windowCache.keys().next().value
+      if (oldest !== undefined) this.windowCache.delete(oldest)
+    }
   }
 
   private write(file: string, line: string): void {
@@ -224,8 +311,9 @@ export class TraceLog {
 
   fold(traceId: string, startedAt: string): FoldedTrace | undefined {
     let state: FoldedTrace | undefined
+    const spanIndices = new Map<string, number>()
     const records = this.read(traceId, startedAt)
-    for (const record of records) state = apply(state, record)
+    for (const record of records) state = apply(state, record, spanIndices)
     const last = records.at(-1)
     if (last) this.nextSeq.set(traceId, last.seq + 1)
     return state
@@ -234,30 +322,97 @@ export class TraceLog {
   /** Spans upserted at or after fromSeq, with their seqs; undefined when the file is missing. */
   window(traceId: string, startedAt: string, fromSeq: number): { spans: Array<{ span: Span; seq: number }>; lastSeq: number } | undefined {
     const file = this.file(traceId, startedAt)
-    let stat: fs.Stats
-    try { stat = fs.statSync(file) } catch { return undefined }
+    let stat: fs.BigIntStats
+    try { stat = fs.statSync(file, { bigint: true }) } catch {
+      this.windowCache.delete(traceId)
+      return undefined
+    }
+    const size = Number(stat.size)
     let cached = this.windowCache.get(traceId)
-    if (!cached || cached.size !== stat.size) {
-      const records = this.read(traceId, startedAt)
-      let state: FoldedTrace | undefined
-      for (const record of records) state = apply(state, record)
-      cached = { size: stat.size, state }
+    if (
+      cached &&
+      cached.file === file &&
+      cached.dev === stat.dev &&
+      cached.ino === stat.ino &&
+      cached.size === size &&
+      cached.mtimeNs === stat.mtimeNs &&
+      cached.ctimeNs === stat.ctimeNs
+    ) {
+      this.windowCache.delete(traceId)
       this.windowCache.set(traceId, cached)
+    } else if (
+      cached &&
+      cached.file === file &&
+      cached.dev === stat.dev &&
+      cached.ino === stat.ino &&
+      size >= cached.offset
+    ) {
+      const expectedDelta = size - cached.offset
+      const delta = readRangeSync(file, cached.offset, expectedDelta)
+      if (delta.length === expectedDelta) {
+        const lastNl = delta.lastIndexOf(0x0a)
+        if (lastNl >= 0) {
+          const foldedDelta = applyCompleteBuffer(delta, lastNl, cached.state, cached.spanIndices, cached.lastSeq)
+          cached.state = foldedDelta.state
+          cached.lastSeq = foldedDelta.lastSeq
+          cached.offset += lastNl + 1
+        }
+        cached.size = size
+        cached.mtimeNs = stat.mtimeNs
+        cached.ctimeNs = stat.ctimeNs
+        this.windowCache.delete(traceId)
+        this.windowCache.set(traceId, cached)
+      } else {
+        cached = undefined
+      }
+    } else {
+      cached = undefined
+    }
+    if (!cached) {
+      let raw: Buffer
+      try { raw = readRangeSync(file, 0, size) } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          this.windowCache.delete(traceId)
+          return undefined
+        }
+        throw error
+      }
+      const lastNl = raw.lastIndexOf(0x0a)
+      const spanIndices = new Map<string, number>()
+      const folded = lastNl >= 0
+        ? applyCompleteBuffer(raw, lastNl, undefined, spanIndices, 0)
+        : { state: undefined, lastSeq: 0 }
+      cached = {
+        file,
+        dev: stat.dev,
+        ino: stat.ino,
+        size: raw.length,
+        mtimeNs: stat.mtimeNs,
+        ctimeNs: stat.ctimeNs,
+        offset: lastNl >= 0 ? lastNl + 1 : 0,
+        state: folded.state,
+        spanIndices,
+        lastSeq: folded.lastSeq,
+      }
+      this.setWindowCache(traceId, cached)
     }
     const folded = cached.state
     if (!folded) return undefined
-    const spans = (folded.trace.spans as Span[])
-      .map((span) => ({ span, seq: folded.seqs.get(span.span_id) ?? 0 }))
-      .filter((item) => item.seq >= fromSeq)
-    const lastSeq = this.lastSeq(traceId, startedAt)
+    const spans: Array<{ span: Span; seq: number }> = []
+    for (const span of folded.trace.spans as Span[]) {
+      const seq = folded.seqs.get(span.span_id) ?? 0
+      if (seq >= fromSeq) spans.push({ span, seq })
+    }
+    const lastSeq = cached.lastSeq
     this.nextSeq.set(traceId, lastSeq + 1)
     return { spans, lastSeq }
   }
 
   foldFile(file: string): FoldedTrace | undefined {
     let state: FoldedTrace | undefined
+    const spanIndices = new Map<string, number>()
     const records = parseRecords(fs.readFileSync(file, 'utf-8'))
-    for (const record of records) state = apply(state, record)
+    for (const record of records) state = apply(state, record, spanIndices)
     const last = records.at(-1)
     if (last) this.nextSeq.set(last.trace_id, last.seq + 1)
     return state
@@ -266,10 +421,11 @@ export class TraceLog {
   /** Background-index variant of foldFile: yields the event loop in bounded slices. */
   async foldFileChunked(file: string, budgetMs = 50): Promise<FoldedTrace | undefined> {
     let state: FoldedTrace | undefined
+    const spanIndices = new Map<string, number>()
     const records = parseRecords(fs.readFileSync(file, 'utf-8'))
     let lastYield = Date.now()
     for (const record of records) {
-      state = apply(state, record)
+      state = apply(state, record, spanIndices)
       if (Date.now() - lastYield >= budgetMs) {
         await new Promise<void>((resolve) => setImmediate(resolve))
         lastYield = Date.now()
@@ -283,17 +439,39 @@ export class TraceLog {
   /** Last complete record's seq; a partial tail is ignored. */
   lastSeq(traceId: string, startedAt: string): number {
     const file = this.file(traceId, startedAt)
-    try {
-      const content = fs.readFileSync(file, 'utf-8')
-      const lines = content.split('\n').filter((line) => line.trim())
-      for (let index = lines.length - 1; index >= 0; index--) {
-        try { return (JSON.parse(lines[index]) as TraceLogRecord).seq } catch { continue }
-      }
-      return 0
-    } catch (error) {
+    let handle: number
+    try { handle = fs.openSync(file, 'r') } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0
       throw error
     }
+    try {
+      const size = fs.fstatSync(handle).size
+      if (!size) return 0
+      for (let windowSize = 64 * 1024; ; windowSize *= 2) {
+        const start = Math.max(0, size - windowSize)
+        const buffer = readHandleRangeSync(handle, start, size - start)
+        let text: string
+        if (start > 0) {
+          const firstNl = buffer.indexOf(0x0a)
+          if (firstNl < 0) continue
+          text = buffer.toString('utf-8', firstNl + 1)
+        } else {
+          text = buffer.toString('utf-8')
+        }
+        const lines = text.split('\n')
+        for (let index = lines.length - 1; index >= 0; index--) {
+          const line = lines[index]
+          if (!line.trim()) continue
+          try {
+            const parsed = JSON.parse(line) as Partial<TraceLogRecord>
+            if (parsed.v === 1 && typeof parsed.type === 'string' && typeof parsed.seq === 'number') {
+              return parsed.seq
+            }
+          } catch { continue }
+        }
+        if (start === 0) return 0
+      }
+    } finally { fs.closeSync(handle) }
   }
 
   ended(file: string): { ended: boolean; ended_at?: string; size: number } {
@@ -348,7 +526,7 @@ export class TraceLog {
     const temporary = `${file}.compact-${process.pid}`
     fs.writeFileSync(temporary, kept.map((record) => JSON.stringify(record)).join('\n') + '\n', 'utf-8')
     for (let attempt = 0; ; attempt++) {
-      try { fs.renameSync(temporary, file); return true }
+      try { fs.renameSync(temporary, file); this.windowCache.delete(traceId); return true }
       catch (error) {
         const code = (error as NodeJS.ErrnoException).code ?? ''
         if (process.platform !== 'win32' || !['EPERM', 'EBUSY', 'EACCES'].includes(code) || attempt >= 8) {
