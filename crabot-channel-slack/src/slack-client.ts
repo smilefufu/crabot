@@ -1,10 +1,84 @@
+import type { Duplex } from 'node:stream'
+import type { Dispatcher } from 'undici'
 import { SocketModeClient } from '@slack/socket-mode'
 import { WebClient, LogLevel } from '@slack/web-api'
 import { RpcError, proxyManager } from 'crabot-shared'
 import type { SlackApi, SlackEnvelope, SlackResult } from './types.js'
 
+const DEFAULT_CONNECT_TIMEOUT_MS = 30_000
+const DEFAULT_RECONNECT_TIMEOUT_MS = 30_000
+const STOP_DISCONNECT_GRACE_MS = 500
+
+export interface SlackClientOptions {
+  connectTimeoutMs?: number
+  reconnectTimeoutMs?: number
+  clientPingTimeoutMs?: number
+  serverPingTimeoutMs?: number
+}
+
 // Do not let SDK logs expose tokens, websocket URLs, or raw message payloads.
-const logger = { debug() {}, info() {}, warn() {}, error() {}, setLevel() {}, getLevel: () => LogLevel.ERROR, setName() {} }
+const silentLogger = { debug() {}, info() {}, warn() {}, error() {}, setLevel() {}, getLevel: () => LogLevel.ERROR, setName() {} }
+
+function effectiveProxy(): string {
+  try {
+    const url = proxyManager.getProxyUrl()
+    if (url) return new URL(url).origin
+    return 'direct'
+  } catch {
+    return 'invalid'
+  }
+}
+
+function formatSdkLogArg(arg: unknown): string {
+  if (arg instanceof Error) {
+    const code = (arg as { code?: unknown }).code
+    return typeof code === 'string' ? `${code}: ${arg.message}` : arg.message
+  }
+  if (typeof arg === 'string') return arg
+  if (typeof arg === 'number' || typeof arg === 'boolean') return String(arg)
+  if (arg && typeof arg === 'object') {
+    const code = (arg as { code?: unknown }).code
+    const msg = (arg as { message?: unknown }).message
+    if (typeof code === 'string' || typeof msg === 'string') {
+      return [typeof code === 'string' ? code : '', typeof msg === 'string' ? msg : ''].filter(Boolean).join(': ')
+    }
+    return '[object]'
+  }
+  return ''
+}
+
+function sanitizeSdkLogArgs(args: unknown[]): string {
+  const joined = args.map(formatSdkLogArg).filter(Boolean).join(' ')
+  if (!joined) return ''
+  const scrubbed = joined
+    .replace(/\b(?:wss?|https?):\/\/[^\s)'"<>]+/gi, '[redacted-url]')
+    .replace(/\b(?:xox[a-zA-Z0-9-]*|xapp-[a-zA-Z0-9-]*)\b/g, '[redacted-token]')
+    .replace(/\bBearer\s+\S+/gi, 'Bearer [redacted-token]')
+    .replace(/\b(?:token|ticket|secret|authorization|password)\s*[=:]\s*[^\s,;)'"}]+/gi, '[redacted]')
+    .replace(/[\r\n]+/g, ' ')
+    .trim()
+  return scrubbed.length > 240 ? `${scrubbed.slice(0, 237)}...` : scrubbed
+}
+
+function createSocketLogger() {
+  const warnLevel = LogLevel.WARN ?? ('warn' as LogLevel)
+  return {
+    debug() {},
+    info() {},
+    warn(...args: unknown[]) {
+      const msg = sanitizeSdkLogArgs(args)
+      if (msg) console.warn(`[Slack] SDK warn: ${msg}`)
+    },
+    error(...args: unknown[]) {
+      const msg = sanitizeSdkLogArgs(args)
+      if (msg) console.error(`[Slack] SDK error: ${msg}`)
+    },
+    setLevel() {},
+    getLevel: () => warnLevel,
+    setName() {},
+  }
+}
+
 function logConnectionError(error: unknown) {
   const codes: string[] = []
   let cause = error as { code?: unknown; original?: unknown; cause?: unknown } | undefined
@@ -12,10 +86,9 @@ function logConnectionError(error: unknown) {
     if (typeof cause.code === 'string' && /^(?:[A-Z][A-Z0-9_]+|slack_[a-z_]+)$/.test(cause.code)) codes.push(cause.code)
     cause = (cause.original ?? cause.cause) as typeof cause
   }
-  let proxy = 'direct'
-  try { const url = proxyManager.getProxyUrl(); if (url) proxy = new URL(url).origin } catch { proxy = 'invalid' }
-  console.error(`[Slack] Socket connection failed: code=${codes.join('>') || 'unknown'}, proxy=${proxy}`)
+  console.error(`[Slack] Socket connection failed: code=${codes.join('>') || 'unknown'}, proxy=${effectiveProxy()}`)
 }
+
 export function platformError(error: unknown, fallback = 'CHANNEL_SEND_FAILED'): RpcError {
   const e = error as { code?: string; data?: { error?: string; needed?: string }; retryAfter?: number }
   const reason = e?.data?.error
@@ -26,18 +99,219 @@ export function platformError(error: unknown, fallback = 'CHANNEL_SEND_FAILED'):
   // Unknown write outcomes must not expose network strings that upstream retries automatically.
   return new RpcError(fallback, 'Slack 操作失败；发送结果可能未知，请核查后再重试')
 }
+
+interface InternalSocketHandle {
+  websocket?: {
+    readyState?: number
+    disconnect?: () => void
+    cleanup?: () => void
+  }
+}
+
 export class SlackClient implements SlackApi {
   connected = false
   private readonly web: WebClient
   private readonly socket: SocketModeClient
-  constructor(botToken: string, appToken: string) {
-    this.web = new WebClient(botToken, { logger, timeout: 15000, maxRequestConcurrency: 1, retryConfig: { retries: 0 }, rejectRateLimitedCalls: true, allowAbsoluteUrls: false })
-    this.socket = new SocketModeClient({ appToken, logger, autoReconnectEnabled: true,
-      dispatcher: { dispatch: (options, handler) => proxyManager.getDispatcher().dispatch(options, handler) }, clientOptions: { timeout: 15000, retryConfig: { retries: 2 }, rejectRateLimitedCalls: true } })
-    this.socket.on('connected', () => { this.connected = true })
-    for (const name of ['disconnected', 'reconnecting']) this.socket.on(name, () => { this.connected = false })
-    this.socket.on('error', error => { this.connected = false; logConnectionError(error) })
+  private readonly connectTimeoutMs: number
+  private readonly reconnectTimeoutMs: number
+  private readonly activeSockets = new Set<Duplex>()
+  private readonly activeUpgrades = new Set<(err?: Error) => void>()
+  private handshakeTimer?: ReturnType<typeof setTimeout>
+  private stopped = false
+  private eventHandler?: (body: SlackEnvelope) => Promise<void>
+  private eventListenerAttached = false
+
+  constructor(botToken: string, appToken: string, options: SlackClientOptions = {}) {
+    this.connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS
+    this.reconnectTimeoutMs = options.reconnectTimeoutMs ?? DEFAULT_RECONNECT_TIMEOUT_MS
+    this.web = new WebClient(botToken, { logger: silentLogger, timeout: 15000, maxRequestConcurrency: 1, retryConfig: { retries: 0 }, rejectRateLimitedCalls: true, allowAbsoluteUrls: false })
+    const socketLogger = createSocketLogger()
+    this.socket = new SocketModeClient({
+      appToken,
+      logger: socketLogger,
+      autoReconnectEnabled: true,
+      ...(options.clientPingTimeoutMs !== undefined ? { clientPingTimeout: options.clientPingTimeoutMs } : {}),
+      ...(options.serverPingTimeoutMs !== undefined ? { serverPingTimeout: options.serverPingTimeoutMs } : {}),
+      dispatcher: {
+        dispatch: (dispatchOptions: Dispatcher.DispatchOptions, handler: Dispatcher.DispatchHandler) => {
+          const target = proxyManager.getDispatcher()
+          // Preserve exact handler identity for plain HTTP calls; only intercept WebSocket upgrades.
+          if (!dispatchOptions?.upgrade) return target.dispatch(dispatchOptions, handler)
+          return target.dispatch(dispatchOptions, this.wrapUpgradeHandler(handler))
+        },
+      },
+      clientOptions: { timeout: 15000, retryConfig: { retries: 2 }, rejectRateLimitedCalls: true },
+    })
+
+    this.socket.on('connecting', () => {
+      if (this.stopped) {
+        this.abortStalledConnection('Slack client stopped')
+        return
+      }
+      this.armHandshakeWatchdog()
+    })
+    this.socket.on('connected', () => {
+      this.clearHandshakeTimer()
+      if (this.stopped) {
+        this.destroyTrackedTransports(new Error('Slack client stopped'))
+        void Promise.resolve(this.socket.disconnect()).catch(() => {})
+        return
+      }
+      this.connected = true
+      console.log(`[Slack] Socket connected (proxy=${effectiveProxy()})`)
+    })
+    this.socket.on('reconnecting', () => {
+      this.connected = false
+      this.clearHandshakeTimer()
+      console.warn(`[Slack] Socket reconnecting (proxy=${effectiveProxy()})`)
+    })
+    this.socket.on('close', () => {
+      this.connected = false
+      this.clearHandshakeTimer()
+      this.destroyTrackedSockets()
+      console.warn(`[Slack] Socket closed (proxy=${effectiveProxy()})`)
+    })
+    this.socket.on('disconnected', () => {
+      this.connected = false
+      this.clearHandshakeTimer()
+      this.destroyTrackedTransports()
+      console.warn(`[Slack] Socket disconnected (proxy=${effectiveProxy()})`)
+    })
+    this.socket.on('error', error => {
+      this.connected = false
+      logConnectionError(error)
+    })
   }
+
+  private clearHandshakeTimer() {
+    if (this.handshakeTimer) {
+      clearTimeout(this.handshakeTimer)
+      this.handshakeTimer = undefined
+    }
+  }
+
+  private armHandshakeWatchdog() {
+    this.clearHandshakeTimer()
+    this.handshakeTimer = setTimeout(() => {
+      this.handshakeTimer = undefined
+      if (this.stopped || this.connected) return
+      console.warn(`[Slack] Socket handshake timed out after ${this.reconnectTimeoutMs}ms; forcing reconnect (proxy=${effectiveProxy()})`)
+      this.abortStalledConnection('Slack socket handshake timed out')
+    }, this.reconnectTimeoutMs)
+    this.handshakeTimer.unref?.()
+  }
+
+  private trackUpgradedSocket(socket: unknown, onSettled: () => void) {
+    onSettled()
+    if (!socket || typeof (socket as Duplex).destroy !== 'function') return
+    const stream = socket as Duplex
+    if (this.stopped) {
+      if (!stream.destroyed) stream.destroy(new Error('Slack client stopped'))
+      return
+    }
+    if (!stream.destroyed && !this.activeSockets.has(stream)) {
+      this.activeSockets.add(stream)
+      stream.once('close', () => { this.activeSockets.delete(stream) })
+    }
+  }
+
+  private wrapUpgradeHandler(handler: Dispatcher.DispatchHandler): Dispatcher.DispatchHandler {
+    const raw = handler as unknown as Record<PropertyKey, unknown>
+    let attemptCancel: ((err?: Error) => void) | undefined
+    const clearAttemptCancel = () => {
+      if (!attemptCancel) return
+      this.activeUpgrades.delete(attemptCancel)
+      attemptCancel = undefined
+    }
+
+    return new Proxy(raw, {
+      set: (target, prop, value) => Reflect.set(target, prop, value, target),
+      get: (target, prop) => {
+        const orig = Reflect.get(target, prop, target)
+        if (typeof orig !== 'function') return orig
+
+        if (prop === 'onConnect') {
+          return (abort: (err?: Error) => void) => {
+            clearAttemptCancel()
+            const cancel = (err?: Error) => {
+              if (attemptCancel !== cancel) return
+              clearAttemptCancel()
+              try { abort(err) } catch {}
+            }
+            attemptCancel = cancel
+            this.activeUpgrades.add(cancel)
+            if (this.stopped) {
+              cancel(new Error('Slack client stopped'))
+              return
+            }
+            return (orig as (abortFn: (err?: Error) => void) => unknown).call(target, cancel)
+          }
+        }
+
+        if (prop === 'onUpgrade') {
+          return (statusCode: number, rawHeaders: unknown, socket: unknown) => {
+            this.trackUpgradedSocket(socket, clearAttemptCancel)
+            return (orig as (...args: unknown[]) => unknown).call(target, statusCode, rawHeaders, socket)
+          }
+        }
+
+        if (prop === 'onRequestUpgrade') {
+          return (controller: unknown, statusCode: number, headers: unknown, socket: unknown) => {
+            this.trackUpgradedSocket(socket, clearAttemptCancel)
+            return (orig as (...args: unknown[]) => unknown).call(target, controller, statusCode, headers, socket)
+          }
+        }
+
+        if (prop === 'onHeaders') {
+          return (statusCode: number, rawHeaders: unknown, resume: unknown, statusText: unknown) => {
+            if (statusCode >= 200) clearAttemptCancel()
+            return (orig as (...args: unknown[]) => unknown).call(target, statusCode, rawHeaders, resume, statusText)
+          }
+        }
+
+        if (prop === 'onComplete' || prop === 'onError') {
+          return (...args: unknown[]) => {
+            clearAttemptCancel()
+            return (orig as (...args: unknown[]) => unknown).apply(target, args)
+          }
+        }
+
+        return (orig as (...args: unknown[]) => unknown).bind(target)
+      },
+    }) as unknown as Dispatcher.DispatchHandler
+  }
+
+  private destroyTrackedSockets(reason?: Error) {
+    const sockets = [...this.activeSockets]
+    this.activeSockets.clear()
+    for (const socket of sockets) {
+      if (!socket.destroyed) socket.destroy(reason)
+    }
+  }
+
+  private destroyTrackedTransports(reason?: Error) {
+    const cancels = [...this.activeUpgrades]
+    this.activeUpgrades.clear()
+    for (const cancel of cancels) {
+      try { cancel(reason) } catch {}
+    }
+    this.destroyTrackedSockets(reason)
+  }
+
+  private abortStalledConnection(reason: string) {
+    const err = new Error(reason)
+    const hadTracked = this.activeSockets.size > 0 || this.activeUpgrades.size > 0
+    this.destroyTrackedTransports(err)
+    const ws = (this.socket as unknown as InternalSocketHandle).websocket
+    if (!hadTracked && ws) {
+      // Covers HTTP CONNECT stalls (before onConnect/onUpgrade) or mock dispatchers without real sockets.
+      ws.disconnect?.()
+      if ((this.socket as unknown as InternalSocketHandle).websocket === ws && ws.readyState === 2) {
+        ws.disconnect?.()
+      }
+    }
+  }
+
   async call(method: string, args: Record<string, unknown> = {}): Promise<SlackResult> {
     try { return await this.web.apiCall(method, args) as SlackResult }
     catch (error) {
@@ -54,18 +328,70 @@ export class SlackClient implements SlackApi {
       throw mapped
     }
   }
+
   async start(onEvent: (body: SlackEnvelope) => Promise<void>) {
-    this.socket.on('slack_event', async ({ type, body, ack }: { type: string; body: SlackEnvelope; ack: () => Promise<void> }) => {
-      if (type !== 'events_api') { await ack().catch(() => {}); return }
-      try {
-        await ack() // Transport receipt only; neither authorization nor Agent consumption.
-        for (let attempt = 0; attempt < 3; attempt++) {
-          try { await onEvent(body); return }
-          catch { if (attempt === 2) console.error('[Slack] inbound delivery failed after bounded retries') }
-        }
-      } catch { console.error('[Slack] event acknowledgement failed') }
-    })
-    try { await this.socket.start() } catch (error) { await this.stop(); throw platformError(error, 'SERVICE_UNAVAILABLE') }
+    this.stopped = false
+    this.eventHandler = onEvent
+    if (!this.eventListenerAttached) {
+      this.eventListenerAttached = true
+      this.socket.on('slack_event', async ({ type, body, ack }: { type: string; body: SlackEnvelope; ack: () => Promise<void> }) => {
+        if (type !== 'events_api') { await ack().catch(() => {}); return }
+        try {
+          await ack() // Transport receipt only; neither authorization nor Agent consumption.
+          for (let attempt = 0; attempt < 3; attempt++) {
+            try { await this.eventHandler!(body); return }
+            catch { if (attempt === 2) console.error('[Slack] inbound delivery failed after bounded retries') }
+          }
+        } catch { console.error('[Slack] event acknowledgement failed') }
+      })
+    }
+
+    const startPromise = Promise.resolve(this.socket.start())
+    startPromise.catch(() => {}) // Prevent unhandled rejection when start timeout triggers stop().
+    let startTimer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        startPromise,
+        new Promise<never>((_resolve, reject) => {
+          startTimer = setTimeout(() => {
+            console.error(`[Slack] Socket start timed out after ${this.connectTimeoutMs}ms (proxy=${effectiveProxy()})`)
+            reject(new Error('SLACK_SOCKET_START_TIMEOUT'))
+          }, this.connectTimeoutMs)
+        }),
+      ])
+    } catch (error) {
+      await this.stop()
+      throw platformError(error, 'SERVICE_UNAVAILABLE')
+    } finally {
+      if (startTimer) clearTimeout(startTimer)
+    }
   }
-  async stop() { this.connected = false; await this.socket.disconnect() }
+
+  async stop() {
+    const wasConnected = this.connected
+    this.stopped = true
+    this.connected = false
+    this.clearHandshakeTimer()
+    if (!wasConnected) {
+      this.destroyTrackedTransports(new Error('Slack client stopped'))
+    }
+    let stopTimer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        Promise.resolve(this.socket.disconnect()),
+        new Promise<void>(resolve => {
+          stopTimer = setTimeout(() => {
+            this.destroyTrackedTransports(new Error('Slack client stopped'))
+            const ws = (this.socket as unknown as InternalSocketHandle).websocket
+            ws?.cleanup?.()
+            resolve()
+          }, STOP_DISCONNECT_GRACE_MS)
+          stopTimer.unref?.()
+        }),
+      ])
+    } finally {
+      if (stopTimer) clearTimeout(stopTimer)
+      this.destroyTrackedTransports(new Error('Slack client stopped'))
+    }
+  }
 }
