@@ -1216,7 +1216,7 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
         onSuccessfulSendMessage: traceHooks?.onSuccessfulSendMessage,
         hasContinuedWorker: traceHooks?.hasContinuedWorker,
         onWorkerContinuation: traceHooks?.onWorkerContinuation,
-        workboard: { store: workboardStore, managerKey: key },
+        workboard: { store: workboardStore, managerKey: key, now: () => Date.parse(deps.now()) },
         projectDocs: {
           ledger: sharedProjectLedger,
           managedWorkspace: (id, workspace) => harness.managedWorkspaceScope(id, workspace),

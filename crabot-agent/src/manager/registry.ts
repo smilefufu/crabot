@@ -31,7 +31,7 @@ import { requestInputsForMessages, type TrustedHumanInput } from './trusted-huma
 
 import { ManagerLoop, type WakeEvent, type TimedWakeEnvelope, type EpisodeResult, type ManagerLoopDeps } from './loop.js'
 import { CompactionFailedError } from '../engine/context-manager.js'
-import { IdleReviewRead, boardReviewFingerprint } from './idle-review.js'
+import { IdleReviewRead, boardReviewFingerprint, buildIdleReviewSummary } from './idle-review.js'
 import type { IdleReviewFacts } from '../workers/harness/idle-review-facts.js'
 import type { ManagerSessionStore } from './session-store.js'
 import type { CompactionPolicy } from './compaction.js'
@@ -1404,7 +1404,11 @@ export class ManagerRegistry {
     this.idleReviewReads.set(key, read)
     try {
       this.completedIdleReviewCycles.delete(key)
-      const envelope = this.makeEnvelope(this.captureIngress(), { kind: 'workboard_idle_review' })
+      const overdueSummary = buildIdleReviewSummary(board, now, WORKBOARD_IDLE_REVIEW_DELAY_MS)
+      const envelope = this.makeEnvelope(this.captureIngress(), {
+        kind: 'workboard_idle_review',
+        ...(overdueSummary ? { overdueSummary } : {}),
+      })
       const result = await this.runWake(
         key,
         envelope,

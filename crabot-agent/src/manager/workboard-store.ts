@@ -843,6 +843,27 @@ export class ManagerWorkboardStore {
     this.assertKey(key)
     assertRevision(observedRevision)
     const visible = new Set(visibleLocations(view, visibleEntries).map(locationKey))
+    await this.clearReadFences(key, view, visible, observedRevision)
+  }
+
+  /** Targeted item reads clear only item-level read fences and never clear parent objective fences. */
+  async acknowledgeWorkItemReads(
+    key: ManagerKey,
+    workItemIds: ReadonlyArray<WorkItemId>,
+    observedRevision: number,
+  ): Promise<void> {
+    this.assertKey(key)
+    assertRevision(observedRevision)
+    const visible = new Set(workItemIds.map((id) => locationKey(itemLocation(id))))
+    await this.clearReadFences(key, 'active', visible, observedRevision)
+  }
+
+  private async clearReadFences(
+    key: ManagerKey,
+    view: WorkboardView,
+    visible: ReadonlySet<string>,
+    observedRevision: number,
+  ): Promise<void> {
     if (visible.size === 0) return
     await this.mutexFor(key).run(async () => {
       const board = await this.readUnlocked(key)

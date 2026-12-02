@@ -19,13 +19,18 @@ function item(title: string, nextAction = '开始推进') {
 
 describe('workboard tools', () => {
   let root: string
+  let nowMs: number
+  let store: ManagerWorkboardStore
   let tools: ReturnType<typeof buildWorkboardTools>
 
   beforeEach(async () => {
     root = await fs.mkdtemp(join(tmpdir(), 'workboard-tools-'))
+    nowMs = Date.parse('2026-09-06T00:00:00.000Z')
+    store = new ManagerWorkboardStore(root, () => new Date(nowMs).toISOString())
     tools = buildWorkboardTools({
-      store: new ManagerWorkboardStore(root, () => '2026-09-06T00:00:00.000Z'),
+      store,
       managerKey: KEY,
+      now: () => nowMs,
     })
   })
 
@@ -223,5 +228,180 @@ describe('workboard tools', () => {
       current_objective_title: '旧标题定位',
       objective: objective('新标题'),
     }, {} as never)).isError).toBe(true)
+  })
+
+  it('缺省 inspect_workboard 保持原有输出字段，detail=summary 与 sort=oldest_updated 精简浏览且不解除管理员未读栅栏', async () => {
+    const objLater = await change({ action: 'create_objective', objective: objective('目标较新') })
+    const objOlder = await change({ action: 'create_objective', objective: objective('目标更老') })
+    const laterId = (objLater.objective as { objective_id: string }).objective_id
+    const olderId = (objOlder.objective as { objective_id: string }).objective_id
+
+    nowMs += 60_000
+    const oldestItemRes = await change({
+      action: 'create_work_item',
+      objective_id: olderId,
+      work_item: {
+        title: '最老事项',
+        status: 'blocked',
+        project_root: '/tmp/repo-old',
+        current_judgement: '这段正文不应出现在 summary 里',
+        next_action: '下一步也不应出现在 summary 里',
+        blocker: '阻塞文本同样隐藏',
+      },
+    })
+    nowMs += 60_000
+    const newerItemRes = await change({
+      action: 'create_work_item',
+      objective_id: laterId,
+      work_item: { title: '较新事项', status: 'in_progress', current_judgement: '较新判断', next_action: '继续' },
+    })
+    const oldestItemId = (oldestItemRes.work_item as { work_item_id: string }).work_item_id
+
+    const defaultRes = await tool('inspect_workboard').call({}, {} as never)
+    expect(defaultRes.isError).toBe(false)
+    const defaultParsed = JSON.parse(defaultRes.output) as Record<string, unknown>
+    expect(Object.keys(defaultParsed).sort()).toEqual(['counts', 'objectives', 'pagination', 'view'])
+
+    const summaryRes = await tool('inspect_workboard').call({ detail: 'summary', sort: 'oldest_updated' }, {} as never)
+    expect(summaryRes.isError).toBe(false)
+    const summary = JSON.parse(summaryRes.output) as {
+      view: string
+      detail: string
+      objectives: Array<{ objective_id: string; total_work_items: number; work_items: Array<Record<string, unknown>> }>
+    }
+    expect(summary.view).toBe('active')
+    expect(summary.detail).toBe('summary')
+    expect(summary.objectives.map((entry) => entry.objective_id)).toEqual([olderId, laterId])
+    expect(summary.objectives[0].total_work_items).toBe(1)
+    expect(summary.objectives[0].work_items[0]).toEqual({
+      work_item_id: oldestItemId,
+      title: '最老事项',
+      status: 'blocked',
+      updated_at: expect.any(String),
+      project_root: '/tmp/repo-old',
+    })
+    expect(summary.objectives[0].work_items[0]).not.toHaveProperty('current_judgement')
+    expect(summary.objectives[0].work_items[0]).not.toHaveProperty('next_action')
+    expect(summary.objectives[0].work_items[0]).not.toHaveProperty('blocker')
+    expect(newerItemRes).toBeDefined()
+
+    const adminBoard = await store.loadAdmin(KEY)
+    await store.adminReviseWorkItem(KEY, adminBoard.revision, oldestItemId, undefined, {
+      title: '管理员调整最老事项',
+      status: 'ready',
+      next_action: '复核正文',
+    })
+    expect((await tool('inspect_workboard').call({ detail: 'summary' }, {} as never)).isError).toBe(false)
+
+    const blockedWrite = await tool('change_workboard').call({
+      action: 'revise_work_item',
+      work_item_id: oldestItemId,
+      work_item: item('summary 后尝试写入'),
+    }, {} as never)
+    expect(blockedWrite.isError).toBe(true)
+
+    await tool('inspect_workboard').call({}, {} as never)
+    const unblockedWrite = await tool('change_workboard').call({
+      action: 'revise_work_item',
+      work_item_id: oldestItemId,
+      work_item: item('full 读取后写入成功'),
+    }, {} as never)
+    expect(unblockedWrite.isError).toBe(false)
+  })
+
+  it('work_item_ids 精准读取仅清除命中事项栅栏、不清除父目标栅栏，并严格校验互斥与合法性', async () => {
+    const obj = await change({ action: 'create_objective', objective: objective('精准读取目标') })
+    const objectiveId = (obj.objective as { objective_id: string }).objective_id
+    const i1 = await change({ action: 'create_work_item', objective_id: objectiveId, work_item: item('事项一') })
+    const i2 = await change({ action: 'create_work_item', objective_id: objectiveId, work_item: item('事项二') })
+    const id1 = (i1.work_item as { work_item_id: string }).work_item_id
+    const id2 = (i2.work_item as { work_item_id: string }).work_item_id
+    const missingId = '00000000-0000-4000-8000-000000000099'
+
+    let adminBoard = await store.loadAdmin(KEY)
+    await store.adminReviseWorkItem(KEY, adminBoard.revision, id1, undefined, { title: '管理员改一', status: 'ready', next_action: '查一' })
+    adminBoard = await store.loadAdmin(KEY)
+    await store.adminReviseWorkItem(KEY, adminBoard.revision, id2, undefined, { title: '管理员改二', status: 'ready', next_action: '查二' })
+
+    const partial = await tool('inspect_workboard').call({ work_item_ids: [id1, missingId] }, {} as never)
+    expect(partial.isError).toBe(false)
+    const partialParsed = JSON.parse(partial.output) as {
+      view: string
+      objectives: Array<{ work_items: Array<{ work_item_id: string }> }>
+      missing_work_item_ids?: string[]
+    }
+    expect(partialParsed.view).toBe('active')
+    expect(partialParsed.objectives[0].work_items.map((w) => w.work_item_id)).toEqual([id1])
+    expect(partialParsed.missing_work_item_ids).toEqual([missingId])
+
+    // 仅事项一栅栏解除，事项二仍受管理员未读保护
+    expect((await tool('change_workboard').call({ action: 'revise_work_item', work_item_id: id1, work_item: item('改一成功') }, {} as never)).isError).toBe(false)
+    expect((await tool('change_workboard').call({ action: 'revise_work_item', work_item_id: id2, work_item: item('改二受阻') }, {} as never)).isError).toBe(true)
+
+    // 管理员同时修改父目标后，按 work_item_ids 读取仅清除事项栅栏，保留父目标栅栏
+    adminBoard = await store.loadAdmin(KEY)
+    await store.adminReviseObjective(KEY, adminBoard.revision, objectiveId, objective('管理员改目标'))
+    const noMissing = await tool('inspect_workboard').call({ work_item_ids: [id2] }, {} as never)
+    expect(noMissing.isError).toBe(false)
+    expect(JSON.parse(noMissing.output)).not.toHaveProperty('missing_work_item_ids')
+    const [sessionDir] = await fs.readdir(root)
+    const rawBoard = JSON.parse(await fs.readFile(join(root, sessionDir, 'workboard.json'), 'utf-8')) as {
+      admin_read_fences?: Array<{ location: unknown }>
+    }
+    expect(rawBoard.admin_read_fences?.map((f) => f.location)).toEqual([{ objective_id: objectiveId }])
+    expect((await tool('change_workboard').call({ action: 'revise_objective', objective_id: objectiveId, objective: objective('尝试直接改目标') }, {} as never)).isError).toBe(true)
+
+    const tooManyIds = Array.from({ length: 21 }, (_, idx) => `00000000-0000-4000-8000-${String(idx + 1).padStart(12, '0')}`)
+    for (const badInput of [
+      { work_item_ids: [] },
+      { work_item_ids: tooManyIds },
+      { work_item_ids: ['not-a-uuid'] },
+      { work_item_ids: [id1], query: '事项' },
+      { work_item_ids: [id1], page: 1 },
+      { work_item_ids: [id1], page_size: 10 },
+      { work_item_ids: [id1], detail: 'summary' },
+      { view: 'archive', detail: 'summary' },
+      { view: 'archive', sort: 'oldest_updated' },
+      { view: 'archive', work_item_ids: [id1] },
+    ]) {
+      expect((await tool('inspect_workboard').call(badInput, {} as never)).isError).toBe(true)
+    }
+  })
+
+  it('活跃事项第 29 项静默，第 30 项建项成功并附带非阻断精简提醒，失败写入不附带', async () => {
+    const obj = await change({ action: 'create_objective', objective: objective('规模治理目标') })
+    const objectiveId = (obj.objective as { objective_id: string }).objective_id
+    let oldestUpdatedAt = ''
+    for (let idx = 1; idx <= 29; idx++) {
+      nowMs += 60_000
+      const created = await change({
+        action: 'create_work_item',
+        objective_id: objectiveId,
+        work_item: item(`事项-${String(idx).padStart(2, '0')}`),
+      })
+      if (idx === 1) oldestUpdatedAt = (created.work_item as { updated_at: string }).updated_at
+      expect(created).not.toHaveProperty('system_reminder')
+    }
+
+    nowMs += 60_000
+    const thirtieth = await change({
+      action: 'create_work_item',
+      objective_id: objectiveId,
+      work_item: item('事项-30'),
+    })
+    expect(thirtieth.counts).toMatchObject({ current_work_items: 30 })
+    expect(thirtieth.system_reminder).toEqual({
+      current_work_items: 30,
+      oldest_updated_at: oldestUpdatedAt,
+      message: expect.stringContaining('inspect_workboard(detail="summary", sort="oldest_updated")'),
+    })
+
+    const duplicate = await tool('change_workboard').call({
+      action: 'create_work_item',
+      objective_id: objectiveId,
+      work_item: item('事项-01'),
+    }, {} as never)
+    expect(duplicate.isError).toBe(true)
+    expect(duplicate.output).not.toContain('system_reminder')
   })
 })

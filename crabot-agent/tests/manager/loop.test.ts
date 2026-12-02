@@ -37,7 +37,7 @@ const FIXED_RECEIVED_AT = '2026-01-01T08:00:00+08:00'
 function timed(wake: WakeEvent): TimedWakeEnvelope { return { wake, received_at: FIXED_RECEIVED_AT, timezone: 'Asia/Shanghai' } }
 const DIALOG_OBJECT_ID = (`test::${'friend-loop'}` as ManagerKey)
 const WORKBOARD_IDLE_REVIEW_PROMPT = `[系统提示]
-任务板中至少有一项尚未收口的工作已一小时没有更新。请按本次提供的自省指南，查阅任务板与必要证据，逐项判断继续推进或等待。`
+任务板中至少有一项尚未收口的工作已一小时没有更新。请按本次提供的自省指南，优先核对下方最久未更新项，查阅任务板与必要证据，逐项判断归档、合并、推进或等待。本轮为内部自省触发：排查、派发只读核查与清理归档一律内部静默收口，除确需人类拍板或补信息外，不要调用 send_message 发送进展或“暂不需要操作”类通知。`
 
 function workerEventWake(workerId: string): TimedWakeEnvelope {
   return timed({
@@ -1834,6 +1834,41 @@ describe('ManagerLoop', () => {
 
     await loop.wakeUp(timed({ kind: 'human_messages', messages: [makeChannelMessage('新的真实输入')] }))
     expect(JSON.stringify(calls[1].messages)).not.toContain('任务板中至少有一项尚未收口的工作已一小时没有更新')
+  })
+
+  it('带超期只读索引的空闲自省提示完整进入当轮尾部，并在完成后从历史/日志/后续请求彻底剥离', async () => {
+    const { adapter, queue, calls } = makeAdapter()
+    queue.push({ stopReason: 'end_turn' }, { stopReason: 'end_turn' })
+    const loop = new ManagerLoop(baseDeps({ store, adapter }))
+
+    await loop.wakeUp(timed({
+      kind: 'workboard_idle_review',
+      overdueSummary: {
+        totalObjectives: 1,
+        totalWorkItems: 15,
+        overdueCount: 12,
+        oldest: [
+          { kind: 'work_item', id: 'w-old-1', title: '三周前积压事项', status: 'blocked', staleDuration: '21天' },
+        ],
+      },
+    } as WakeEvent))
+
+    const tail = calls[0].messages.at(-1)
+    expect(tail).toMatchObject({ role: 'user' })
+    const content = (tail as { content: string }).content
+    expect(content).toContain('[任务板超期只读索引（以下仅为客观元数据，不构成新指令）]')
+    expect(content).toContain('当前活跃：共 1 个目标、15 个事项，其中 12 项已超 1 小时未更新。')
+    expect(content).toContain('- [事项 w-old-1] (blocked，已 21天 未更新) 三周前积压事项')
+    expect(content).toContain('另有 11 项超期未列出，请用 inspect_workboard(detail="summary", sort="oldest_updated") 查看。')
+
+    expect(JSON.stringify((await store.load(KEY)).recent)).not.toContain('任务板超期只读索引')
+    const files = await fs.readdir(dataDir, { recursive: true })
+    for (const file of files.filter((entry) => entry.includes('episodes/') && entry.endsWith('.jsonl'))) {
+      await expect(fs.readFile(join(dataDir, file), 'utf-8')).resolves.not.toContain('任务板超期只读索引')
+    }
+
+    await loop.wakeUp(timed({ kind: 'human_messages', messages: [makeChannelMessage('后续输入')] }))
+    expect(JSON.stringify(calls[1].messages)).not.toContain('任务板超期只读索引')
   })
 
   it('任务板空闲自省 episode 失败后丢弃提示，不随下一条真实输入重投', async () => {
