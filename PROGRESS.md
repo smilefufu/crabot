@@ -61,7 +61,7 @@
 - 补上既有设计漏接线：worker task 进入 `closed` 时调用 `removeTerminalShellsByTask`，清该 task 名下终态 shell；7d GC 仍作兜底。
 - 定向验证：`workerBecameClosed` + `cleanupTerminalBackgroundForTask` 相关测试通过。未部署到本机 release 实例（实例此前已手工压库恢复）。
 
-### Harness 安全执行与资源治理｜ARM64 整机恢复通过，最新包待整链复验（2026-12-02）
+### Harness 安全执行与资源治理｜ARM64 P11 双实例通过，完整回收和整机复验待收口（2026-12-02）
 
 - 已确认[产品设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-24-harness-sandbox-product-design.md)：Linux OpenSandbox＋专用 engine/cgroup v2/私有管理网络，Mac 受管 Linux VM，Windows 原生资格未通过。system 强制保护，user 默认开且本人可明确关闭；支持 root 批量启动。注册上限仍 99，200 仅调度模型。
 - 总账、公平准入、固定 work/control 位及有界 helper 已接；B 持续计账，C 仅在实际缩额/持久封存后归还，完整弹性/容量待验收。按用户决定暂缓持久磁盘配额和存储迁移；原路径/权限、CPU/内存/PIDs及 tmpfs 限额保持。
@@ -103,6 +103,9 @@
 - 同一候选整机重启后核实原引擎设备号和 inode、原登记、凭据和工作区，恢复六个资源位，原租约已归还。显式自启的 A 自动启动，B 在管理员批量启动前保持停止。重启后两实例完成真实 Git MCP 和交付，最终两 Core idle、工作承诺及租约归零。同次开机停用 Root 时新增 Core 拒绝，Root 恢复后 B 也再次完成真实 Git 和退出回收。
 - `ab1d8d82` 读取固定关机配置时仅兼容原 helper 的三份受信限额文件，确认其保护、内容与 systemd 读回一致。980 项及类型检查通过，正式候选 `8e69ad33` 已封装并用自身产物在 VM 实读复验两个实例的四个原工作位。完整整机循环实测对应 `8e27abc8`，最新包的整机重跑及管理后台、跨平台仍待各自验收。原基线字节和 inode 相同，VM 已停。脱敏回执 `linux-arm64-p10-p11-formal-power-recovery-20261201.json`。
 - 12 月 2 日复位 Git 工作树缺失文件及原 VM 管理元数据。原 `8e27abc8` 再次冷开机后，A 按设置自启并完成实际 Git MCP 和投递，B 保持停止。停止 A 后两 Core idle、工作容器／承诺／租约归零。冻结输入重新封装得到相同 `8e69ad33`，共 32,667 个文件。两份工作归档仅末层变化，单独加载新版会增加约 1.4 GiB，64 GiB 测试预算仅余约 74 MiB。31.13 MiB 双向差分已保存在测试 VM，两个方向均逐字节验证。原工作归档保持，VM 正常退出。最新包完整验收待测试镜像轮换确认。脱敏回执 `linux-arm64-p11-rebuild-storage-20261202.json`。
+- ARM64 正式 P11 `8e69ad33` 用原生 ext4 程序路径和临时 ext4 专用引擎通过 15 步 Root 首次准备。管理员批量启动 36.418 秒，两工作域冷建重叠 1.717 秒，两个真实 Git 均投递。Docker PIDs 峰值 131/192，零上限事件。A 再次申请遇辅助组 0 可见、2 待回收、预留 3、上限 4，Root 派发前返回 `CAPACITY_WAIT`。这一组验证最终容器、承诺和租约归零。
+- P11 同次开机 Root 关闭时拒绝新 Core，15.880 秒恢复两控制入口，B 完成真实 Git 与投递。随后收口有一笔 `1.375 GiB/224 PIDs` 留账。一次限定空辅助组的缓存回收使 60 KiB 和两个待回收对象归零；显式停止又在 `dispose_preparation` 遇到同租约的未派发回收收据。源码 `c38b22c5` 修复该项，回归先红后绿，ARM64 定向 206 项和 Core 类型检查通过。共享辅助组自动回收仍待设计确认，修复后正式整链与最新包整机重启待验收。
+- 原 P10 镜像、归档、包校验和、数据 inode 及字节全量复核，P11 的原待确认租约和账本保留，VM 已正常关机。未轮换原测试镜像。脱敏实测 `linux-arm64-p11-dual-root-reclaim-20261202.json`。
 - 局部授权修复已进入z完整包（32578项/约3.815GB、inventory4c4c941f、源码bd4c62d8），正式安装＋独立Root核验通过，z平台/业务未启动。原y程序已实际重建核验、engine完整归档比较后保留，原SQL/计账/注册/维护/key同inode封存，原实例数据和workspace源目录保持。
 - 用户已确认 Scrapling 新缓存沿本人原工作区 `.crabot-mcp/scrapling`，旧缓存不迁移、不增加 Root 挂载。标准内置适配与自定义边界等48项、诊断及元数据29项、本地 ARM64 入口6项通过。Scrapling 浏览器、管理后台和跨平台仍待各自验收。
 - 沿用4CPU/12GiB/40GiB隔离 VM，第四版运行中测试资料预算实测63.58GiB，宿主30GiB停止线保持。旧失败原记录与数据保留，完整清单、可还原备份和零引用证据齐全后回收冗余副本。产品提交仍在本地，PR 未提交。
