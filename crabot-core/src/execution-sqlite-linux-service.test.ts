@@ -9,6 +9,7 @@ import type { ExecutionPlatformStoreLimits } from './execution-platform-state-ty
 import type { ExecutionStartupControl } from './execution-startup-control.js'
 import type { ExecutionControlDispatch } from './execution-control-dispatch.js'
 import type { LinuxExecutionResources } from './execution-linux-resources.js'
+import type { ExecutionOpenSandboxBackend } from './execution-opensandbox-backend.js'
 import type { LinuxExecutionPreparedInstance, LinuxExecutionInstancePlan } from './execution-linux-instance-provisioner.js'
 
 const captured = vi.hoisted(() => ({ startup: null as ExecutionStartupControl | null, dispatch: null as ExecutionControlDispatch | null,
@@ -31,7 +32,7 @@ vi.mock('./execution-linux-resources.js', () => ({ LinuxExecutionResources: clas
   constructor(_installation: unknown, inventory: ConstructorParameters<typeof LinuxExecutionResources>[1]) { captured.inventory = inventory }
 } }))
 vi.mock('./execution-opensandbox-backend.js', () => ({ ExecutionOpenSandboxBackend: class {
-  constructor() { captured.constructBackend() }
+  constructor(...args: ConstructorParameters<typeof ExecutionOpenSandboxBackend>) { captured.constructBackend(...args) }
   close = captured.clientClose
 } }))
 vi.mock('./execution-control-server.js', () => ({ ExecutionControlServer: class {
@@ -100,6 +101,20 @@ function fixture() {
 }
 
 describe.skipIf(process.platform === 'win32')('SQLite product graph storage ownership; OS and backend mocked', () => {
+  it('binds the canonical boot ID to the verified server whose native identity retains the kernel newline', async () => {
+    const f = fixture(), roles = f.dependencies.network.backend()!
+    let started = f.configuration.boot_id + '\n:40120'
+    f.dependencies.network.backend = () => ({ ...roles, server: { ...roles.server, started } })
+    const graph = await f.open()
+    try {
+      const captureServer = captured.constructBackend.mock.calls[0][4]
+      expect(captureServer()).toEqual({ boot_id: f.configuration.boot_id, core_id: f.dependencies.installedCoreId,
+        server_pid: roles.server.pid, server_start_ticks: '40120' })
+      started = 'b0000000-0000-4000-8000-000000000002\n:40120'
+      expect(captureServer).toThrow('NOT_READY')
+    } finally { await graph.close() }
+  })
+
   it('opens a newly registered A in the live factory without rebuilding B or starting Core, and publishes the same resources to the work factory', async () => {
     const f = fixture(), uid = 62003, account = { ...f.accounts[0], uid, gid: uid, user: 'fixture-c', home: '/home/fixture-c', data_dir: '/home/fixture-c/.crabot/data-300', port_offset: 300 }
     const instance_id = createHash('sha256').update(uid + '\0' + account.data_dir).digest('hex')

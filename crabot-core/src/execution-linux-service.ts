@@ -191,7 +191,8 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       assertOwner()
       if (!roles || storage.kind !== 'sqlite' || !network.verifyBackend(roles.engine, roles.server, c.platform.port)) throw new ExecutionControlError('NOT_READY')
       const start = roles.server.started.split(':')
-      if (start.length !== 2 || start[0] !== c.boot_id) throw new ExecutionControlError('NOT_READY')
+      // Native process identity retains the kernel boot_id file's trailing newline.
+      if (start.length !== 2 || start[0].replace(/\n$/, '') !== c.boot_id) throw new ExecutionControlError('NOT_READY')
       assertOwner()
       return { boot_id: c.boot_id, core_id: storage.coreId, server_pid: roles.server.pid, server_start_ticks: start[1] }
     }
