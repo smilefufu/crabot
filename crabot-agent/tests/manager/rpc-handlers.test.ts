@@ -311,6 +311,42 @@ describe('trigger_schedule(§8.2)', () => {
       /Manager stack not initialized/,
     )
   })
+
+  it('拒绝无效或冲突的 script.deliver_condition 快照且不禁用 schedule', async () => {
+    const authorizeSchedule = vi.fn()
+    const agent = buildAgent({ registry: { authorizeSchedule } })
+    const source = 'echo ok'
+    const source_sha256 = createHash('sha256').update(source, 'utf8').digest('hex')
+
+    await expect(agent.handleTriggerSchedule(scheduleTrigger({
+      schedule_id: 'sc-script-bad-combo',
+      script: {
+        source,
+        source_sha256,
+        timeout_seconds: 60,
+        deliver_result: false,
+        deliver_condition: 'non_empty',
+      },
+    }))).rejects.toMatchObject({
+      code: 'INVALID_PARAMS',
+      details: { disable_schedule: false },
+    })
+
+    await expect(agent.handleTriggerSchedule(scheduleTrigger({
+      schedule_id: 'sc-script-bad-enum',
+      script: {
+        source,
+        source_sha256,
+        timeout_seconds: 60,
+        deliver_result: true,
+        deliver_condition: 'invalid_cond' as 'always',
+      },
+    }))).rejects.toMatchObject({
+      code: 'INVALID_PARAMS',
+      details: { disable_schedule: false },
+    })
+    expect(authorizeSchedule).not.toHaveBeenCalled()
+  })
 })
 
 // ============================================================================

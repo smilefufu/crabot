@@ -367,6 +367,72 @@ describe('buildCreateScheduleBody', () => {
       expect(body['task_template']).toBeUndefined()
       expect(body['creator_friend_id']).toBeUndefined()
     })
+
+    it('支持 --deliver-condition 并校验必须开启 --deliver-result true 且仅限 script', () => {
+      const nonEmptyBody = buildCreateScheduleBody({
+        name: 'poll hub',
+        script: './poll.sh',
+        intervalSeconds: '30',
+        deliverResult: 'true',
+        deliverCondition: 'non_empty',
+      })
+      expect(nonEmptyBody['script']).toEqual({
+        source: './poll.sh',
+        deliver_result: true,
+        deliver_condition: 'non_empty',
+      })
+
+      const onErrorBody = buildCreateScheduleBody({
+        name: 'watch err',
+        script: './watch.sh',
+        intervalSeconds: '60',
+        deliverResult: 'true',
+        deliverCondition: 'on_error',
+      })
+      expect(onErrorBody['script']).toEqual({
+        source: './watch.sh',
+        deliver_result: true,
+        deliver_condition: 'on_error',
+      })
+
+      expect(() =>
+        buildCreateScheduleBody({
+          name: 'bad1',
+          script: './poll.sh',
+          intervalSeconds: '30',
+          deliverCondition: 'non_empty',
+        })
+      ).toThrow(/--deliver-result true/)
+
+      expect(() =>
+        buildCreateScheduleBody({
+          name: 'bad2',
+          script: './poll.sh',
+          intervalSeconds: '30',
+          deliverResult: 'false',
+          deliverCondition: 'on_error',
+        })
+      ).toThrow(/--deliver-result true/)
+
+      expect(() =>
+        buildCreateScheduleBody({
+          name: 'bad3',
+          script: './poll.sh',
+          intervalSeconds: '30',
+          deliverResult: 'true',
+          deliverCondition: 'bogus',
+        })
+      ).toThrow(/--deliver-condition/)
+
+      expect(() =>
+        buildCreateScheduleBody({
+          title: 'normal job',
+          priority: 'normal',
+          intervalSeconds: '60',
+          deliverCondition: 'non_empty',
+        })
+      ).toThrow(/--script/)
+    })
   })
 
   describe('与现存 schedule 数据 shape 对齐回归测试', () => {
@@ -632,5 +698,49 @@ describe('buildUpdateScheduleBody — content branch', () => {
       task_template: { title: '巡检', priority: 'normal', tags: [] },
       script: null,
     })
+  })
+
+  it('更新 --deliver-condition、保留既有条件、关闭投递时清理旧条件并拒绝无效组合', () => {
+    const enabledNonEmpty: ScheduleSnapshot = {
+      trigger: { type: 'interval', seconds: 30 },
+      script: {
+        source: 'echo old',
+        source_sha256: 'old-hash',
+        timeout_seconds: 60,
+        deliver_result: true,
+        deliver_condition: 'non_empty',
+      },
+    }
+
+    expect(buildUpdateScheduleBody(enabledNonEmpty, { timeoutSeconds: '45' })).toEqual({
+      script: {
+        source: 'echo old',
+        timeout_seconds: 45,
+        deliver_result: true,
+        deliver_condition: 'non_empty',
+      },
+    })
+
+    expect(buildUpdateScheduleBody(enabledNonEmpty, { deliverCondition: 'on_error' })).toEqual({
+      script: {
+        source: 'echo old',
+        timeout_seconds: 60,
+        deliver_result: true,
+        deliver_condition: 'on_error',
+      },
+    })
+
+    // Toggling --deliver-result false strips stale deliver_condition
+    expect(buildUpdateScheduleBody(enabledNonEmpty, { deliverResult: 'false' })).toEqual({
+      script: {
+        source: 'echo old',
+        timeout_seconds: 60,
+        deliver_result: false,
+      },
+    })
+
+    expect(() =>
+      buildUpdateScheduleBody(makeScriptSchedule(), { deliverCondition: 'non_empty' })
+    ).toThrow(/--deliver-result true/)
   })
 })

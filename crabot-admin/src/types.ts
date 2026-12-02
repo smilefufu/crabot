@@ -863,10 +863,13 @@ export interface ScheduleTaskTemplate {
   tags: string[]
 }
 
+export type ScheduleScriptDeliverCondition = 'always' | 'non_empty' | 'on_error'
+
 export interface ScheduleScriptInput {
   source: string
   timeout_seconds?: number
   deliver_result?: boolean
+  deliver_condition?: ScheduleScriptDeliverCondition
 }
 
 export interface ScheduleScript {
@@ -874,6 +877,7 @@ export interface ScheduleScript {
   source_sha256: string
   timeout_seconds: number
   deliver_result: boolean
+  deliver_condition?: ScheduleScriptDeliverCondition
 }
 
 /**

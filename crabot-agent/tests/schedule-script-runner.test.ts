@@ -252,4 +252,166 @@ describe('ScheduleScriptRunner', () => {
     expect(await fs.readdir(f.markerDir)).toEqual(['t-unknown.json'])
   })
 
+  it('skips delivery and omits output_tail when non_empty exits 0 with empty or whitespace stdout (ignoring stderr)', async () => {
+    const f = await fixture()
+    await f.runner.admit({
+      scheduleId: 's-empty-ws', triggerId: 't-empty-ws', scheduleName: 'empty-ws',
+      source: "printf '  \\n\\t\\r\\n'; printf 'warn on stderr\\n' >&2",
+      sourceSha256: 'hash-empty-ws', timeoutSeconds: 2, deliverResult: true, deliverCondition: 'non_empty',
+      targetSession: { channel_id: 'telegram', session_id: 'private-1', type: 'private' },
+    })
+    await waitUntil(async () => (await fs.readdir(f.markerDir)).length === 0)
+
+    expect(f.deliver).not.toHaveBeenCalled()
+    const trace = f.traceStore.getTraces(10, 0).traces[0]
+    expect(trace.status).toBe('completed')
+    expect(trace.spans.map((span) => [span.type, span.status])).toEqual([
+      ['schedule_script_execution', 'completed'],
+    ])
+    const details = trace.spans[0].details as Record<string, unknown>
+    expect(details.delivery_skipped).toBe('empty_output')
+    expect(details.stderr_bytes).toBeGreaterThan(0)
+    expect(details).not.toHaveProperty('output_tail')
+  })
+
+  it('delivers under non_empty when stdout has early content followed by >50KB trailing whitespace', async () => {
+    const f = await fixture()
+    await f.runner.admit({
+      scheduleId: 's-tail-ws', triggerId: 't-tail-ws', scheduleName: 'tail-ws',
+      source: "printf 'ALERT'; printf ' %.0s' {1..50500}; printf 'err-note' >&2",
+      sourceSha256: 'hash-tail-ws', timeoutSeconds: 5, deliverResult: true, deliverCondition: 'non_empty',
+      targetSession: { channel_id: 'telegram', session_id: 'private-1', type: 'private' },
+    })
+    await waitUntil(async () => (await fs.readdir(f.markerDir)).length === 0)
+
+    expect(f.deliver).toHaveBeenCalledTimes(1)
+    expect(f.deliver.mock.calls[0][0]).toMatchObject({
+      outcome: 'succeeded',
+      outputTail: expect.stringContaining('err-note'),
+    })
+    const trace = f.traceStore.getTraces(10, 0).traces[0]
+    expect(trace.spans.map((span) => [span.type, span.status])).toEqual([
+      ['schedule_script_execution', 'completed'],
+      ['schedule_result_delivery', 'completed'],
+    ])
+    expect(trace.spans[0].details).toHaveProperty('output_tail')
+    expect(trace.spans[0].details).not.toHaveProperty('delivery_skipped')
+  })
+
+  it('handles multi-byte UTF-8 split across stdout chunks for non_empty', async () => {
+    const ideographicSpace = Buffer.from('\u3000', 'utf8') // E3 80 80
+    const fBlank = await fixture(undefined, {
+      runProcess: async (spec) => {
+        await spec.beforeStdin?.({ pid: 778 } as import('node:child_process').ChildProcess)
+        spec.onStdoutChunk?.(ideographicSpace.subarray(0, 2))
+        spec.onStdoutChunk?.(ideographicSpace.subarray(2))
+        return { kind: 'exit', exitCode: 0, signal: null, stdout: '\u3000', stderr: '', stdoutBytes: 3, stderrBytes: 0 }
+      },
+    })
+    await fBlank.runner.admit({
+      scheduleId: 's-utf8-ws', triggerId: 't-utf8-ws', scheduleName: 'utf8-ws',
+      source: 'fixture', sourceSha256: 'hash-utf8-ws', timeoutSeconds: 2,
+      deliverResult: true, deliverCondition: 'non_empty',
+      targetSession: { channel_id: 'telegram', session_id: 'private-1', type: 'private' },
+    })
+    await waitUntil(async () => (await fs.readdir(fBlank.markerDir)).length === 0)
+    expect(fBlank.deliver).not.toHaveBeenCalled()
+    expect((fBlank.traceStore.getTraces(10, 0).traces[0].spans[0].details as Record<string, unknown>).delivery_skipped).toBe('empty_output')
+
+    const cjkChar = Buffer.from('中', 'utf8') // E4 B8 AD
+    const fNonBlank = await fixture(undefined, {
+      runProcess: async (spec) => {
+        await spec.beforeStdin?.({ pid: 779 } as import('node:child_process').ChildProcess)
+        spec.onStdoutChunk?.(cjkChar.subarray(0, 2))
+        spec.onStdoutChunk?.(cjkChar.subarray(2))
+        return { kind: 'exit', exitCode: 0, signal: null, stdout: '中', stderr: '', stdoutBytes: 3, stderrBytes: 0 }
+      },
+    })
+    await fNonBlank.runner.admit({
+      scheduleId: 's-utf8-ok', triggerId: 't-utf8-ok', scheduleName: 'utf8-ok',
+      source: 'fixture', sourceSha256: 'hash-utf8-ok', timeoutSeconds: 2,
+      deliverResult: true, deliverCondition: 'non_empty',
+      targetSession: { channel_id: 'telegram', session_id: 'private-1', type: 'private' },
+    })
+    await waitUntil(async () => (await fs.readdir(fNonBlank.markerDir)).length === 0)
+    expect(fNonBlank.deliver).toHaveBeenCalledWith(expect.objectContaining({ outputTail: '中' }))
+  })
+
+  it('delivers under non_empty on nonzero exit, timeout, and stop() interruption even when stdout is empty', async () => {
+    const f = await fixture()
+    await f.runner.admit({
+      scheduleId: 's-nonzero', triggerId: 't-nonzero', scheduleName: 'nonzero',
+      source: 'exit 2', sourceSha256: 'hash-nonzero', timeoutSeconds: 2,
+      deliverResult: true, deliverCondition: 'non_empty',
+      targetSession: { channel_id: 'telegram', session_id: 'private-1', type: 'private' },
+    })
+    await waitUntil(async () => (await fs.readdir(f.markerDir)).length === 0)
+    expect(f.deliver).toHaveBeenLastCalledWith(expect.objectContaining({
+      triggerId: 't-nonzero', outcome: 'failed', exitCode: 2,
+    }))
+
+    await f.runner.admit({
+      scheduleId: 's-timeout', triggerId: 't-timeout', scheduleName: 'timeout',
+      source: 'sleep 5', sourceSha256: 'hash-timeout', timeoutSeconds: 0.1,
+      deliverResult: true, deliverCondition: 'non_empty',
+      targetSession: { channel_id: 'telegram', session_id: 'private-1', type: 'private' },
+    })
+    await waitUntil(() => f.deliver.mock.calls.length === 2, 4_000)
+    await waitUntil(async () => (await fs.readdir(f.markerDir)).length === 0)
+    expect(f.deliver).toHaveBeenLastCalledWith(expect.objectContaining({
+      triggerId: 't-timeout', outcome: 'failed',
+    }))
+
+    await f.runner.admit({
+      scheduleId: 's-interrupt', triggerId: 't-interrupt', scheduleName: 'interrupt',
+      source: 'sleep 5', sourceSha256: 'hash-interrupt', timeoutSeconds: 10,
+      deliverResult: true, deliverCondition: 'non_empty',
+      targetSession: { channel_id: 'telegram', session_id: 'private-1', type: 'private' },
+    })
+    await f.runner.stop()
+    await waitUntil(async () => (await fs.readdir(f.markerDir)).length === 0)
+    expect(f.deliver).toHaveBeenLastCalledWith(expect.objectContaining({
+      triggerId: 't-interrupt', outcome: 'interrupted',
+    }))
+  })
+
+  it('supports on_error (skips succeeded even with stdout, delivers on failure) and preserves always default', async () => {
+    const f = await fixture()
+    await f.runner.admit({
+      scheduleId: 's-on-err-ok', triggerId: 't-on-err-ok', scheduleName: 'on-err-ok',
+      source: "printf 'non-empty-but-ok'", sourceSha256: 'hash-on-err-ok', timeoutSeconds: 2,
+      deliverResult: true, deliverCondition: 'on_error',
+      targetSession: { channel_id: 'telegram', session_id: 'private-1', type: 'private' },
+    })
+    await waitUntil(async () => (await fs.readdir(f.markerDir)).length === 0)
+    expect(f.deliver).not.toHaveBeenCalled()
+    const skippedTrace = f.traceStore.getTraces(10, 0).traces[0]
+    expect(skippedTrace.spans.map((span) => [span.type, span.status])).toEqual([
+      ['schedule_script_execution', 'completed'],
+    ])
+    expect(skippedTrace.spans[0].details).toMatchObject({ delivery_skipped: 'succeeded_on_error' })
+    expect(skippedTrace.spans[0].details).not.toHaveProperty('output_tail')
+
+    await f.runner.admit({
+      scheduleId: 's-on-err-fail', triggerId: 't-on-err-fail', scheduleName: 'on-err-fail',
+      source: 'exit 1', sourceSha256: 'hash-on-err-fail', timeoutSeconds: 2,
+      deliverResult: true, deliverCondition: 'on_error',
+      targetSession: { channel_id: 'telegram', session_id: 'private-1', type: 'private' },
+    })
+    await waitUntil(async () => (await fs.readdir(f.markerDir)).length === 0)
+    expect(f.deliver).toHaveBeenCalledTimes(1)
+    expect(f.deliver.mock.calls[0][0]).toMatchObject({ triggerId: 't-on-err-fail', outcome: 'failed' })
+
+    // Backward compatibility: deliverResult: true without deliverCondition defaults to 'always'
+    await f.runner.admit({
+      scheduleId: 's-default-always', triggerId: 't-default-always', scheduleName: 'default-always',
+      source: 'exit 0', sourceSha256: 'hash-always', timeoutSeconds: 2,
+      deliverResult: true,
+      targetSession: { channel_id: 'telegram', session_id: 'private-1', type: 'private' },
+    })
+    await waitUntil(async () => (await fs.readdir(f.markerDir)).length === 0)
+    expect(f.deliver).toHaveBeenCalledTimes(2)
+    expect(f.deliver.mock.calls[1][0]).toMatchObject({ triggerId: 't-default-always', outcome: 'succeeded' })
+  })
+
 })
