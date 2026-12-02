@@ -552,6 +552,146 @@ describe('async background delegation review & fail-open coordinator', () => {
     })
   })
 
+  it('skips in-flight current-process jobs during startup recoverInterruptedDelegations()', async () => {
+    const dir = makeTempDir()
+    const store = new ManagerSessionStore(join(dir, 'sessions'))
+    const key = 'wechat::live-recovery' as ManagerKey
+    await store.upsertPendingDelegation(key, {
+      review_id: 'rev-stale-before-restart',
+      episode_id: 'ep-old',
+      phase: 'reviewing',
+      created_at: new Date().toISOString(),
+      calls: [{ call_id: 'old-c1', name: 'spawn_worker', target: 'spawn', summary: '旧任务' }],
+    })
+
+    let releaseReview!: () => void
+    const reviewWait = new Promise<void>(resolve => { releaseReview = resolve })
+    const slowAdapter: LLMAdapter = {
+      updateConfig() {},
+      async *stream() {
+        await reviewWait
+        yield* chunksFromContent([{ type: 'text', text: allow }], 'end_turn')
+      },
+    }
+    const dispatchSpy = vi.fn(async () => ({ output: JSON.stringify({ worker_id: 'w-live' }) }))
+    const recovered: Array<{ key: ManagerKey; payload: DelegationReviewWakePayload }> = []
+    const coord = new DelegationReviewCoordinator({
+      store,
+      onWakeResult: (k, payload) => { recovered.push({ key: k, payload }) },
+    })
+
+    const gate = coord.gateForSession({ key, episodeId: 'ep-live', sources: () => [] })
+    const wrapped = await gate({
+      systemPrompt: 'sys',
+      messages: [createUserMessage('go')],
+      tools: [defineTool({ name: 'spawn_worker', description: 'spawn', inputSchema: {}, call: dispatchSpy })],
+      calls: [{ type: 'tool_use', id: 'live-1', name: 'spawn_worker', input: { title: '新任务', prompt: 'run' } }],
+      callIds: new Map([['live-1', 'int-live-1']]),
+      adapter: slowAdapter,
+      model: 'm',
+    })
+    const submitted = JSON.parse((await wrapped[0].call({ title: '新任务', prompt: 'run' }, { toolCallId: 'int-live-1' })).output)
+    const liveReviewId = submitted.review_id as string
+
+    expect(coord.hasInFlight(key)).toBe(true)
+    expect((await store.loadPendingDelegations(key)).map(r => r.review_id)).toEqual(['rev-stale-before-restart', liveReviewId])
+
+    await coord.recoverInterruptedDelegations()
+
+    expect(recovered).toHaveLength(1)
+    expect(recovered[0]?.payload).toMatchObject({
+      reviewId: 'rev-stale-before-restart',
+      outcome: 'interrupted_by_restart',
+      reviewStatus: 'interrupted',
+      interruptedPhase: 'reviewing',
+    })
+    expect(dispatchSpy).not.toHaveBeenCalled()
+    expect(await store.loadPendingDelegations(key)).toMatchObject([{ review_id: liveReviewId, phase: 'reviewing' }])
+
+    releaseReview()
+    await coord.waitForPending(key)
+
+    expect(dispatchSpy).toHaveBeenCalledTimes(1)
+    expect(recovered).toHaveLength(1)
+    expect(coord.takeSilentReceipts(key)).toMatchObject([{ review_id: liveReviewId }])
+    expect(await store.loadPendingDelegations(key)).toEqual([])
+  })
+
+  it('skips a current-process job that settles mid-recovery before recoverInterruptedDelegations() reaches its record', async () => {
+    const dir = makeTempDir()
+    const store = new ManagerSessionStore(join(dir, 'sessions'))
+    const key = 'wechat::mid-recovery-race' as ManagerKey
+    await store.upsertPendingDelegation(key, {
+      review_id: 'rev-stale-before-restart',
+      episode_id: 'ep-old',
+      phase: 'reviewing',
+      created_at: new Date().toISOString(),
+      calls: [{ call_id: 'old-c1', name: 'spawn_worker', target: 'spawn', summary: '旧任务' }],
+    })
+
+    let onStaleRemoved: (() => Promise<void>) | undefined
+    const spyStore: Pick<ManagerSessionStore, 'loadPendingDelegations' | 'upsertPendingDelegation' | 'removePendingDelegation' | 'listKeysWithPendingDelegations'> = {
+      listKeysWithPendingDelegations: () => store.listKeysWithPendingDelegations(),
+      loadPendingDelegations: k => store.loadPendingDelegations(k),
+      upsertPendingDelegation: (k, record) => store.upsertPendingDelegation(k, record),
+      removePendingDelegation: async (k, reviewId) => {
+        const removed = await store.removePendingDelegation(k, reviewId)
+        if (reviewId === 'rev-stale-before-restart' && onStaleRemoved) {
+          const hook = onStaleRemoved
+          onStaleRemoved = undefined
+          await hook()
+        }
+        return removed
+      },
+    }
+
+    let releaseReview!: () => void
+    const reviewWait = new Promise<void>(resolve => { releaseReview = resolve })
+    const slowAdapter: LLMAdapter = {
+      updateConfig() {},
+      async *stream() {
+        await reviewWait
+        yield* chunksFromContent([{ type: 'text', text: allow }], 'end_turn')
+      },
+    }
+    const dispatchSpy = vi.fn(async () => ({ output: JSON.stringify({ worker_id: 'w-race' }) }))
+    const recovered: Array<{ key: ManagerKey; payload: DelegationReviewWakePayload }> = []
+    const coord = new DelegationReviewCoordinator({
+      store: spyStore,
+      onWakeResult: (k, payload) => { recovered.push({ key: k, payload }) },
+    })
+
+    const gate = coord.gateForSession({ key, episodeId: 'ep-race', sources: () => [] })
+    const wrapped = await gate({
+      systemPrompt: 'sys',
+      messages: [createUserMessage('go')],
+      tools: [defineTool({ name: 'spawn_worker', description: 'spawn', inputSchema: {}, call: dispatchSpy })],
+      calls: [{ type: 'tool_use', id: 'race-1', name: 'spawn_worker', input: { title: '并发任务', prompt: 'run' } }],
+      callIds: new Map([['race-1', 'int-race-1']]),
+      adapter: slowAdapter,
+      model: 'm',
+    })
+    const submitted = JSON.parse((await wrapped[0].call({ title: '并发任务', prompt: 'run' }, { toolCallId: 'int-race-1' })).output)
+    const liveReviewId = submitted.review_id as string
+
+    onStaleRemoved = async () => {
+      releaseReview()
+      await coord.waitForPending(key)
+    }
+
+    await coord.recoverInterruptedDelegations()
+
+    expect(dispatchSpy).toHaveBeenCalledTimes(1)
+    expect(coord.hasInFlight(key)).toBe(false)
+    expect(recovered).toHaveLength(1)
+    expect(recovered[0]?.payload).toMatchObject({
+      reviewId: 'rev-stale-before-restart',
+      outcome: 'interrupted_by_restart',
+    })
+    expect(coord.takeSilentReceipts(key)).toMatchObject([{ review_id: liveReviewId }])
+    expect(await store.loadPendingDelegations(key)).toEqual([])
+  })
+
   it('ignores non-dispatch batches', async () => {
     const f = fixture()
     expect(await f.gate({ ...f.context, calls: [{ type: 'tool_use', id: 'read', name: 'Read', input: {} }] })).toBe(f.context.tools)

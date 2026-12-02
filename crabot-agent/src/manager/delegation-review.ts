@@ -399,6 +399,7 @@ export class DelegationReviewCoordinator {
   private readonly inFlight = new Map<ManagerKey, Map<string, InFlightDelegationJob>>()
   private readonly silentReceipts = new Map<ManagerKey, SettledDelegationReceipt[]>()
   private readonly recentSettled = new Map<ManagerKey, Map<string, 'completed' | 'cancelled'>>()
+  private readonly ownedReviewIds = new Set<string>()
   private disposed = false
 
   constructor(private readonly options: DelegationReviewCoordinatorOptions = {}) {}
@@ -510,6 +511,7 @@ export class DelegationReviewCoordinator {
     this.inFlight.get(key)?.delete(reviewId)
     this.recordSettledState(key, reviewId, 'cancelled')
     await this.options.store?.removePendingDelegation(key, reviewId)
+    this.ownedReviewIds.delete(reviewId)
     return {
       status: 'cancelled',
       review_id: reviewId,
@@ -528,6 +530,13 @@ export class DelegationReviewCoordinator {
       const records = await this.options.store.loadPendingDelegations(key)
       for (const record of records) {
         if (this.disposed) return
+        if (
+          this.inFlight.get(key)?.has(record.review_id) ||
+          this.ownedReviewIds.has(record.review_id) ||
+          this.recentSettled.get(key)?.has(record.review_id)
+        ) {
+          continue
+        }
         await this.options.store.removePendingDelegation(key, record.review_id)
         const instruction = record.phase === 'dispatching'
           ? '进程在后台派工执行阶段重启，不确定本次派工是否已送达执行器。请先使用 get_worker_state / list_workers 核实目标执行器状态，再决定是否补派或向人类说明。'
@@ -646,7 +655,13 @@ export class DelegationReviewCoordinator {
             created_at: createdAt,
             calls: callSummaries,
           }
-          await this.options.store?.upsertPendingDelegation(key, record)
+          this.ownedReviewIds.add(reviewId)
+          try {
+            await this.options.store?.upsertPendingDelegation(key, record)
+          } catch (error) {
+            this.ownedReviewIds.delete(reviewId)
+            throw error
+          }
           if (this.disposed) return
           if (hasSpawnCall) sessionOptions.onPendingSpawnSubmitted?.()
 
@@ -850,6 +865,7 @@ export class DelegationReviewCoordinator {
 
       await this.options.store?.removePendingDelegation(key, job.reviewId)
       this.recordSettledState(key, job.reviewId, 'completed')
+      this.ownedReviewIds.delete(job.reviewId)
 
       const anyDispatchError = dispatchResults.some(item => item.is_error || !item.dispatched)
       if (!technicalError && verdict?.verdict === 'allow') {
@@ -928,6 +944,7 @@ export class DelegationReviewCoordinator {
     )
     await this.options.store?.removePendingDelegation(key, job.reviewId)
     this.recordSettledState(key, job.reviewId, 'completed')
+    this.ownedReviewIds.delete(job.reviewId)
 
     const outcome: Exclude<DelegationReviewOutcome, 'allow' | 'cancelled'> = closedReason ? 'gate_closed' : rejectOutcome
     const observation: DelegationReviewObservation = {
