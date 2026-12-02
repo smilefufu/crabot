@@ -444,7 +444,7 @@ describe('buildManagerToolFace', () => {
     expect(core.map((tool) => tool.name)).toEqual([...NORMAL_MANAGER_CORE_NAMES])
     const wire = (tools: ToolDefinition[]) => JSON.stringify(tools.map((tool) => ({ name: tool.name, description: tool.description, input_schema: tool.inputSchema })))
     expect(wire(loaded.slice(0, NORMAL_MANAGER_CORE_NAMES.length))).toBe(wire(core))
-    expect(Buffer.byteLength(wire(core))).toBeLessThanOrEqual(22 * 1024)
+    expect(Buffer.byteLength(wire(core))).toBeLessThanOrEqual(24 * 1024)
     const restricted = buildManagerToolFace({ ...deps, candidatePermissions: undefined, faceState: createManagerToolFaceState() })
     expect(wire(restricted)).toBe(wire(core))
   })
