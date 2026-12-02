@@ -145,6 +145,7 @@ export async function runEngine(params: RunEngineParams): Promise<EngineResult> 
   let finalText = ''
   let silentEndTurnCount = 0
   let maxTokensCompactRetryCount = 0
+  let preemptedAssistantText = false
   // 由上一轮追问设置、下一轮 onTurn 消费一次后清零。
   let pendingForcedSummaryAttempt: number | undefined = undefined
 
@@ -432,6 +433,13 @@ export async function runEngine(params: RunEngineParams): Promise<EngineResult> 
         // end_turn 收口前最后一次 supplement check：防止 LLM end_turn 与 finalize 落盘之间
         // 的微秒级窗口漏掉人类补充。补充消息自然取代 forced summary，继续下一轮响应。
         if (hasRemainingTurn && options.humanMessageQueue?.hasPending) {
+          if (stopReason === 'end_turn' && processed.text.trim().length > 0) {
+            preemptedAssistantText = true
+            options.onAssistantTextPreempted?.({
+              assistantText: processed.text,
+              turnNumber: totalTurns,
+            })
+          }
           const supplements = options.humanMessageQueue.drainPending()
           if (supplements.length > 0) sendMessageGuard.reset()
           for (const content of supplements) {
@@ -527,6 +535,25 @@ export async function runEngine(params: RunEngineParams): Promise<EngineResult> 
               return finishResult('failed', gateResult.reason)
             }
           }
+          if (preemptedAssistantText && options.assistantTextEndTurnHandler) {
+            const wasPreempted = preemptedAssistantText
+            preemptedAssistantText = false
+            const assistantTextResult = await options.assistantTextEndTurnHandler({
+              assistantText: processed.text,
+              turnNumber: totalTurns,
+              preempted: wasPreempted,
+            })
+            if (assistantTextResult.kind === 'inject') {
+              messages.push(createUserMessage(assistantTextResult.text))
+              options.onSystemInjection?.({
+                type: 'assistant_text_end_turn',
+                text: assistantTextResult.text,
+                turnNumber: totalTurns,
+                injectedAtMs: Date.now(),
+              })
+              continue
+            }
+          }
           return finishTask()
         }
         if (isSilentText && silentEndTurnCount < MAX_SILENT_END_TURN_RETRIES) {
@@ -563,9 +590,12 @@ export async function runEngine(params: RunEngineParams): Promise<EngineResult> 
           }
         }
         if (!isSilentText && stopReason === 'end_turn' && options.assistantTextEndTurnHandler) {
+          const wasPreempted = preemptedAssistantText
+          preemptedAssistantText = false
           const assistantTextResult = await options.assistantTextEndTurnHandler({
             assistantText: processed.text,
             turnNumber: totalTurns,
+            ...(wasPreempted ? { preempted: true } : {}),
           })
           if (assistantTextResult.kind === 'inject') {
             messages.push(createUserMessage(assistantTextResult.text))

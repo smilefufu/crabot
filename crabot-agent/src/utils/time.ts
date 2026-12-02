@@ -90,6 +90,13 @@ function getOffset(date: Date, timezone: string): string {
   return '+00:00'
 }
 
+/** ISO 8601 timestamp with numeric timezone offset (e.g. `2026-12-02T14:00:00+08:00`). */
+export function formatOffsetIso(date: Date, timezone: string): string {
+  const p = getParts(date, timezone)
+  const offset = getOffset(date, timezone)
+  return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}:${p.second}${offset}`
+}
+
 function sameDate(a: DateParts, b: DateParts): boolean {
   return a.year === b.year && a.month === b.month && a.day === b.day
 }

@@ -28,8 +28,9 @@ import type {
   SessionChannelLookup,
   SessionTarget,
 } from '../../mcp/crab-messaging.js'
-import { buildWorkerTools } from './worker-tools.js'
+import { buildWorkerTools, getEffectiveWorkerContext, isFrozenWorkerContext } from './worker-tools.js'
 import type { WorkerHarness } from '../../workers/harness/harness'
+import type { CancelPendingDelegationResult } from '../delegation-review.js'
 import { buildCrabotInfoTools, type ManagerScheduleToolsContext } from './crabot-info.js'
 import type { MasterAuthorization } from '../principal.js'
 import { buildWorkboardTools } from './workboard-tools.js'
@@ -96,6 +97,8 @@ export interface ToolFaceDeps {
   readonly onSuccessfulSendMessage?: (target: { channel_id: string; session_id: string }) => void
   readonly hasContinuedWorker?: (workerId: string) => boolean
   readonly onWorkerContinuation?: (workerId: string) => void
+  /** Cancel an in-flight background delegation review still in `reviewing` phase. */
+  readonly cancelPendingDelegation?: (reviewId: string, reason?: string) => Promise<CancelPendingDelegationResult>
   /** 当前 ManagerKey 的独立任务板；不进入 ManagerSessionState 或自动上下文。 */
   readonly workboard: {
     readonly store: ManagerWorkboardStore
@@ -590,7 +593,8 @@ function hasUnsafeMetadata(value: unknown): boolean {
 export function buildManagerToolFace(deps: ToolFaceDeps): ToolDefinition[] {
   if (deps.faceState) deps.faceState.authorizationContext = deps
   const currentDeps = () => deps.faceState?.authorizationContext ?? deps
-  const currentPrincipal = () => currentDeps().workerContext().principalPermissions
+  const currentWorkerContext = () => getEffectiveWorkerContext(currentDeps().workerContext)
+  const currentPrincipal = () => currentWorkerContext().principalPermissions
   const authorizeExternal: ToolFaceDeps['authorizeExternalMcpTool'] = tool => currentDeps().authorizeExternalMcpTool?.(tool) ?? Promise.resolve(false)
   const selectedProfile = deps.faceState?.catalog?.profile ?? deps.profile ?? (deps.isBuiltinDailyReflection ? 'daily_reflection' : 'normal')
   const externalMcpTools = deps.faceState && selectedProfile === 'normal'
@@ -622,7 +626,7 @@ export function buildManagerToolFace(deps: ToolFaceDeps): ToolDefinition[] {
     harness: deps.harness,
     voice: deps.voice,
     readWorkboard: (managerKey) => deps.workboard.store.load(managerKey),
-    context: () => currentDeps().workerContext(),
+    context: () => currentWorkerContext(),
     authorization: deps.authorization,
     validateMasterAuthorization: deps.validateMasterAuthorization,
     ...(deps.workerImplSnapshot ? { workerImplSnapshot: deps.workerImplSnapshot } : {}),
@@ -646,11 +650,40 @@ export function buildManagerToolFace(deps: ToolFaceDeps): ToolDefinition[] {
   const workboardTools = buildWorkboardTools(deps.workboard)
   const projectDocTools = buildProjectDocTools({ ...deps.projectDocs, get managerPrincipalPermissions() { return currentPrincipal() } })
 
-  let executionCapabilities = normalProfile || dailyProfile ? createExecutionCapabilitiesTool({ ...deps, workerContext: () => currentDeps().workerContext() }) : undefined
+  let executionCapabilities = normalProfile || dailyProfile ? createExecutionCapabilitiesTool({ ...deps, workerContext: () => currentWorkerContext() }) : undefined
   if (executionCapabilities && deps.workerRequestControl) executionCapabilities = bindWorkerRequestTool(executionCapabilities, deps.workerRequestControl)
+  const cancelPendingDelegationTool = normalProfile ? defineTool({
+    name: 'cancel_pending_delegation',
+    description: '取消尚处于后台复核阶段（reviewing）的在途派工，阻止其后续自动派发；若已开始派工或已结算则返回真实状态。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        review_id: { type: 'string', minLength: 1, description: '在途后台复核的 review_id' },
+        reason: { type: 'string', maxLength: 300, description: '取消原因摘要' },
+      },
+      required: ['review_id'],
+    },
+    isReadOnly: false,
+    call: async (input): Promise<ToolCallResult> => {
+      const reviewId = typeof input.review_id === 'string' ? input.review_id.trim() : ''
+      if (!reviewId) return { output: 'cancel_pending_delegation: review_id 必填且为非空字符串', isError: true }
+      const handler = currentDeps().cancelPendingDelegation
+      if (!handler) {
+        return {
+          output: JSON.stringify({ status: 'unavailable', review_id: reviewId, message: '当前环境未启用异步派工复核取消入口' }),
+          isError: true,
+        }
+      }
+      const reason = typeof input.reason === 'string' ? input.reason.trim() : undefined
+      const result = await handler(reviewId, reason || undefined)
+      return { output: JSON.stringify(result), isError: result.status === 'unavailable' }
+    },
+  }) : undefined
   const builtinTools = [
     ...(normalProfile && deps.requestAuthorization === 'request' && deps.voiceManagement ? buildVoiceTools({ context: deps.voiceManagement.context, call: input => currentDeps().voiceManagement!.call(input) }) : []),
     ...(normalProfile ? [guidanceTool] : []),
+    ...(cancelPendingDelegationTool ? [cancelPendingDelegationTool] : []),
     ...(executionCapabilities ? [executionCapabilities] : []),
     ...(dailyProfile ? buildDailyReflectionTools(deps.dailyReflection) : []),
     ...(normalProfile && deps.requestAuthorization === 'shared' && deps.executeRequest ? [buildExecuteRequestTool(input => currentDeps().executeRequest!(input))] : []),
@@ -682,7 +715,7 @@ export function buildManagerToolFace(deps: ToolFaceDeps): ToolDefinition[] {
       } }
     } else if (original.name === 'get_friend_permissions') {
       policy = { ...policy, async check(input) {
-        const context = currentDeps().workerContext()
+        const context = currentWorkerContext()
         if (context.targetSession?.type === 'private' && context.creatorFriendId && input.friend_id === context.creatorFriendId) return allowed
         const access = principal()?.cli_access.permission
         return access === 'read' || access === 'write' ? allowed : denied('PERMISSION_DENIED', '查询其他主体需要 permission 域读取授权')
@@ -690,7 +723,7 @@ export function buildManagerToolFace(deps: ToolFaceDeps): ToolDefinition[] {
     }
     const currentPolicy = policy
     const tool = authorizeTool(original, { ...currentPolicy, async check(input) {
-      await currentDeps().preparePermissions?.()
+      if (!isFrozenWorkerContext()) await currentDeps().preparePermissions?.()
       return currentPolicy.check(input)
     } })
     if (!dailyProfile || !deps.dailyReflection || tool.name !== 'send_daily_reflection_summary') return tool
@@ -734,7 +767,7 @@ export function buildManagerToolFace(deps: ToolFaceDeps): ToolDefinition[] {
     {
       memory: memoryTools.map(tool => tool.name),
       messaging: messagingTools.map(tool => tool.name),
-      worker: [...workerTools.map(tool => tool.name), 'get_execution_capabilities'],
+      worker: [...workerTools.map(tool => tool.name), 'get_execution_capabilities', 'cancel_pending_delegation'],
       schedule: infoTools.filter(tool => tool.name.endsWith('_schedule') || tool.name === 'list_schedules').map(tool => tool.name),
       crabot: ['inspect_crabot', 'get_friend_permissions', 'execute_request'],
       voice: deps.voiceManagement ? [...VOICE_TOOL_NAMES] : [],

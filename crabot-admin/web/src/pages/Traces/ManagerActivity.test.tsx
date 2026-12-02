@@ -82,4 +82,43 @@ describe('Manager activity evidence', () => {
     expect(screen.getByText('回合未结束')).toBeInTheDocument()
     expect(screen.getByText('最后记录：工具调用 get_worker_turn · 失败')).toBeInTheDocument()
   })
+
+  it('surfaces failed_open delegation review background traces instead of folding them as silent wakes', async () => {
+    const failedOpenEpisode: ManagerEpisodeTrace = {
+      trace_id: 'delegation-review-rev-fail-open',
+      manager_key: 'test::session',
+      started_at: '2026-09-21T06:00:00Z',
+      ended_at: '2026-09-21T06:00:02Z',
+      status: 'completed',
+      trigger: { type: 'system', source: 'delegation_review:rev-fail-open', summary: '派工复核失败（已放行）' },
+      spawned_worker_ids: ['w-open-1'],
+      outcome: { summary: '派工复核失败（已放行）', error: 'upstream 503 redacted' },
+      spans: [
+        {
+          span_id: 'delegation-review-rev-fail-open',
+          parent_span_id: 'root-delegation-review-rev-fail-open',
+          type: 'decision',
+          started_at: '2026-09-21T06:00:00Z',
+          ended_at: '2026-09-21T06:00:02Z',
+          duration_ms: 2000,
+          status: 'failed',
+          details: {
+            kind: 'delegation_review',
+            reviewId: 'rev-fail-open',
+            outcome: 'failed_open',
+            technical_error: 'upstream 503 redacted',
+            callIds: ['c1'],
+          },
+        },
+      ],
+    }
+    vi.mocked(service.listManagerEpisodes).mockResolvedValue({ items: [failedOpenEpisode], pagination })
+    await open()
+    expect(screen.getByText('派工复核失败（已放行）')).toBeInTheDocument()
+    expect(screen.getByText(/upstream 503 redacted/)).toBeInTheDocument()
+    expect(screen.getByText(/rev-fail-open/)).toBeInTheDocument()
+    expect(screen.queryByText(/静默后台/)).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '查看技术详情' }))
+    expect(screen.getByText(/decision/i)).toBeInTheDocument()
+  })
 })

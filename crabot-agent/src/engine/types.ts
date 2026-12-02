@@ -552,9 +552,15 @@ export interface EngineOptions {
    *
    * 不传时 engine 保持原行为：assistant text 作为 finalText 返回，不做任何交付假设。
    */
+  /** 非空纯文本 end_turn 被并发 humanMessageQueue 事件抢占时通知上层暂存草稿（不自动外发）。 */
+  readonly onAssistantTextPreempted?: (event: {
+    readonly assistantText: string
+    readonly turnNumber: number
+  }) => void
   readonly assistantTextEndTurnHandler?: (event: {
     readonly assistantText: string
     readonly turnNumber: number
+    readonly preempted?: boolean
   }) => Promise<
     | { readonly kind: 'complete' }
     | { readonly kind: 'inject'; readonly text: string }

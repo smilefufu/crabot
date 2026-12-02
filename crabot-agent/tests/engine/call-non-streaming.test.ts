@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest'
 import { callNonStreaming, type LLMAdapter, type LLMStreamParams } from '../../src/engine/llm-adapter'
-import { HttpResponseError, OVERLOADED_WITHOUT_RETRY_AFTER_MAX_RETRIES } from '../../src/engine/retry-utils'
+import { HttpResponseError, OVERLOADED_WITHOUT_RETRY_AFTER_MAX_RETRIES, StreamTimeoutError } from '../../src/engine/retry-utils'
 import type { StreamChunk } from '../../src/engine/types'
 
 function makeMockAdapter(chunks: StreamChunk[]): LLMAdapter {
@@ -649,5 +649,52 @@ describe('callNonStreaming', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('caps StreamTimeoutError and connection errors at maxRetries=1 when disableConnectionRecovery is set', async () => {
+    vi.useFakeTimers()
+    try {
+      let attempt = 0
+      const adapter: LLMAdapter = {
+        async *stream(): AsyncGenerator<StreamChunk> {
+          attempt++
+          if (attempt === 1) throw new StreamTimeoutError('idle', 120_000)
+          const netErr = new Error('socket reset') as Error & { code?: string }
+          netErr.code = 'ECONNRESET'
+          throw netErr
+        },
+        updateConfig() {},
+      }
+
+      const promise = callNonStreaming(adapter, {
+        ...defaultParams,
+        retryPolicy: { maxRetries: 1, disableConnectionRecovery: true },
+      }).catch((err) => err)
+
+      await vi.runAllTimersAsync()
+      const caught = await promise
+      expect(attempt).toBe(2)
+      expect(caught).toBeInstanceOf(Error)
+      expect((caught as Error).message).toContain('socket reset')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not retry non-retryable 401 errors even with retryPolicy maxRetries=1', async () => {
+    let attempt = 0
+    const adapter: LLMAdapter = {
+      async *stream(): AsyncGenerator<StreamChunk> {
+        attempt++
+        throw new HttpResponseError(401, 'unauthorized', 'test')
+      },
+      updateConfig() {},
+    }
+
+    await expect(callNonStreaming(adapter, {
+      ...defaultParams,
+      retryPolicy: { maxRetries: 1, disableConnectionRecovery: true },
+    })).rejects.toMatchObject({ status: 401 })
+    expect(attempt).toBe(1)
   })
 })

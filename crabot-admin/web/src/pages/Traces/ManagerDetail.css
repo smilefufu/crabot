@@ -433,6 +433,35 @@
   overflow-wrap: anywhere;
 }
 
+.manager-detail__event.is-warning .manager-detail__episode-status,
+.manager-detail__event.is-warning .manager-detail__event-header {
+  color: var(--warning);
+}
+
+.manager-detail__event.is-warning .manager-detail__event-body::before {
+  border-color: var(--warning);
+}
+
+.manager-detail__warning {
+  background: var(--warning-bg);
+  border-left: 2px solid var(--warning);
+  border-radius: 4px;
+  color: var(--warning);
+  font-size: 12px;
+  line-height: 1.6;
+  margin-top: 7px;
+  overflow-wrap: anywhere;
+  padding: 6px 10px;
+}
+
+.manager-detail__warning-detail {
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
+
 .manager-detail__unreplied-badge {
   background: var(--warning-bg);
   border: 1px solid var(--warning);

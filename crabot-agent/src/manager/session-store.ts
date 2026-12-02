@@ -27,6 +27,32 @@ import { assertToolMessageIntegrity, completeToolUseMessages, unknownToolResult 
 const STATE_FILE = 'state.json'
 const EPISODES_DIR = 'episodes'
 const CHECKPOINT_FILE = 'running.json'
+const PENDING_DELEGATIONS_FILE = 'pending-delegations.json'
+
+export interface PendingDelegationCallSummary {
+  readonly call_id: string
+  readonly name: 'spawn_worker' | 'send_to_worker'
+  readonly target: string
+  readonly summary: string
+}
+
+export interface PendingDelegationRecord {
+  readonly review_id: string
+  readonly episode_id: string
+  readonly phase: 'reviewing' | 'dispatching'
+  readonly created_at: string
+  readonly calls: ReadonlyArray<PendingDelegationCallSummary>
+}
+
+function isValidPendingDelegationRecord(value: unknown): value is PendingDelegationRecord {
+  if (!value || typeof value !== 'object') return false
+  const rec = value as Record<string, unknown>
+  return typeof rec.review_id === 'string' && rec.review_id.length > 0
+    && typeof rec.episode_id === 'string' && rec.episode_id.length > 0
+    && (rec.phase === 'reviewing' || rec.phase === 'dispatching')
+    && typeof rec.created_at === 'string' && rec.created_at.length > 0
+    && Array.isArray(rec.calls)
+}
 
 async function writeJsonAtomic(path: string, data: unknown, mode?: number): Promise<void> {
   const tmpPath = join(dirname(path), `.tmp-${randomUUID()}.json`)
@@ -396,5 +422,84 @@ export class ManagerSessionStore {
 
   private statePathFor(key: ManagerKey): string {
     return join(this.dirFor(key), STATE_FILE)
+  }
+
+  private pendingDelegationsPathFor(key: ManagerKey): string {
+    return join(this.dirFor(key), PENDING_DELEGATIONS_FILE)
+  }
+
+  private async readPendingDelegationsUnlocked(key: ManagerKey): Promise<PendingDelegationRecord[]> {
+    const file = this.pendingDelegationsPathFor(key)
+    let raw: string
+    try {
+      raw = await fs.readFile(file, 'utf-8')
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return []
+      throw err
+    }
+    try {
+      const parsed = JSON.parse(raw) as unknown
+      if (!Array.isArray(parsed)) throw new Error('expected JSON array')
+      return parsed.filter(isValidPendingDelegationRecord)
+    } catch (err) {
+      console.warn(`[ManagerSessionStore] pending-delegations.json 损坏，已清理避免卡死恢复 (${key}):`, (err as Error).message)
+      await fs.unlink(file).catch(() => {})
+      return []
+    }
+  }
+
+  async loadPendingDelegations(key: ManagerKey): Promise<PendingDelegationRecord[]> {
+    return this.getMutex(key).run(() => this.readPendingDelegationsUnlocked(key))
+  }
+
+  async upsertPendingDelegation(key: ManagerKey, record: PendingDelegationRecord): Promise<void> {
+    await this.getMutex(key).run(async () => {
+      await fs.mkdir(this.dirFor(key), { recursive: true })
+      const current = await this.readPendingDelegationsUnlocked(key)
+      const next = [...current.filter(item => item.review_id !== record.review_id), record]
+      await writeJsonAtomic(this.pendingDelegationsPathFor(key), next, 0o600)
+    })
+  }
+
+  async removePendingDelegation(key: ManagerKey, reviewId: string): Promise<boolean> {
+    return this.getMutex(key).run(async () => {
+      const file = this.pendingDelegationsPathFor(key)
+      const current = await this.readPendingDelegationsUnlocked(key)
+      const next = current.filter(item => item.review_id !== reviewId)
+      if (next.length === current.length) return false
+      if (next.length === 0) {
+        await fs.unlink(file).catch((err: NodeJS.ErrnoException) => {
+          if (err.code !== 'ENOENT') throw err
+        })
+      } else {
+        await writeJsonAtomic(file, next, 0o600)
+      }
+      return true
+    })
+  }
+
+  async listKeysWithPendingDelegations(): Promise<ManagerKey[]> {
+    let entries: import('fs').Dirent[]
+    try {
+      entries = await fs.readdir(this.rootDir, { withFileTypes: true })
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return []
+      throw err
+    }
+    const keys: ManagerKey[] = []
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue
+      let decoded: string
+      try {
+        decoded = decodeSegment(entry.name)
+      } catch {
+        continue
+      }
+      try {
+        await fs.access(join(this.rootDir, entry.name, PENDING_DELEGATIONS_FILE))
+        keys.push(decoded as ManagerKey)
+      } catch { /* no pending delegations file */ }
+    }
+    return keys
   }
 }

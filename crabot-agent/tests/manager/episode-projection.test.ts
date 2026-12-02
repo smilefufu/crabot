@@ -89,6 +89,18 @@ describe('projectManagerEpisode', () => {
     ])
   })
 
+  it('忽略 review_pending/dispatched=false/失败的未实际派发 span，只投影实际成功派工', () => {
+    const result = projectManagerEpisode(trace({ spans: [
+      tool('spawn_worker', JSON.stringify({ title: '延迟任务', prompt: 'p' }), JSON.stringify({ status: 'review_pending', review_id: 'rev-1', dispatched: false })),
+      tool('send_to_worker', JSON.stringify({ worker_id: 'w-1', text: '被关闸' }), JSON.stringify({ status: 'gate_closed', dispatched: false })),
+      { ...tool('spawn_worker', JSON.stringify({ title: '失败任务', prompt: 'p' }), JSON.stringify({ error: 'boom' })), status: 'failed' },
+      tool('spawn_worker', JSON.stringify({ title: '部署 Minecraft', prompt: '实际派发' }), JSON.stringify({ worker_id: 'w-1' })),
+    ] }), facts)
+    expect(result.actions).toEqual([
+      { occurred_at: '2026-08-17T00:00:00.000Z', kind: 'spawn_worker', label: '派活：部署 Minecraft', worker_id: 'w-1' },
+    ])
+  })
+
   it('每日反思固定摘要也投影为人类回复', () => {
     const result = projectManagerEpisode(trace({ spans: [
       tool('send_daily_reflection_summary', JSON.stringify({ content: '今日已完成记忆整理。' })),

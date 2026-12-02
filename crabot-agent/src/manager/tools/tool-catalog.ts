@@ -19,6 +19,7 @@ export const NORMAL_MANAGER_CORE_NAMES = [
   'resolve_worker_turn',
   'get_worker_terminal',
   'spawn_worker',
+  'cancel_pending_delegation',
   'inspect_workboard',
   'change_workboard',
   'inspect_project_docs',

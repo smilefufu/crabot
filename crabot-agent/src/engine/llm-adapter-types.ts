@@ -148,6 +148,11 @@ export interface LLMStreamParams {
   readonly onRetry?: (event: LLMRetryEvent) => void
   /** 原始流诊断；只用于失败现场持久化，不进入模型上下文。 */
   readonly onStreamDiagnostic?: (event: LLMStreamDiagnostic) => void
+  /** Optional per-call retry override (e.g. delegation_review: maxRetries=1, disableConnectionRecovery=true). */
+  readonly retryPolicy?: {
+    readonly maxRetries?: number
+    readonly disableConnectionRecovery?: boolean
+  }
 }
 
 export interface LLMStreamDiagnostic {
@@ -212,7 +217,7 @@ async function withStreamConsumptionRetry(
   adapter: LLMAdapter,
   params: LLMStreamParams,
 ): Promise<LLMCallResponse> {
-  const maxRetries = DEFAULT_MAX_RETRIES
+  const maxRetries = params.retryPolicy?.maxRetries ?? DEFAULT_MAX_RETRIES
   const delayMs = DEFAULT_RETRY_DELAY_MS
   const startedAt = Date.now()
 
@@ -360,7 +365,7 @@ async function withStreamConsumptionRetry(
         recoveryAttempt = 0
         continue
       }
-      const connectionRecovery = isConnectionRecoveryError(err)
+      const connectionRecovery = params.retryPolicy?.disableConnectionRecovery ? false : isConnectionRecoveryError(err)
       if (connectionRecovery) {
         const actualDelay = computeConnectionRecoveryDelayMs(recoveryAttempt++)
         observeRetry(err, 'connection_recovery', actualDelay)

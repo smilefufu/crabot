@@ -54,7 +54,7 @@ const MESSAGING_NORMAL = [
 /** protocol-crab-messaging.md §2.10 的 channel 透传只读三件套（仅当存在飞书 channel 实例）。 */
 const FEISHU_READ_ONLY_TOOLS = ['read_feishu_document', 'feishu_raw_get', 'feishu_download_file']
 
-const WORKER_TOOLS = ['list_worker_subagents', 'get_worker_subagent_detail', 'get_worker_subagent_trace', 'spawn_worker', 'send_to_worker', 'query_worker', 'get_worker_state', 'get_worker_activity', 'get_worker_turn', 'resolve_worker_turn', 'get_worker_terminal', 'request_worker_interrupt', 'request_worker_stop', 'respond_to_worker_ui', 'list_workers', 'get_worker_detail', 'list_worker_implementations']
+const WORKER_TOOLS = ['list_worker_subagents', 'get_worker_subagent_detail', 'get_worker_subagent_trace', 'spawn_worker', 'cancel_pending_delegation', 'send_to_worker', 'query_worker', 'get_worker_state', 'get_worker_activity', 'get_worker_turn', 'resolve_worker_turn', 'get_worker_terminal', 'request_worker_interrupt', 'request_worker_stop', 'respond_to_worker_ui', 'list_workers', 'get_worker_detail', 'list_worker_implementations']
 
 const CRABOT_INFO_TOOLS = [
   'inspect_crabot',
@@ -437,14 +437,14 @@ describe('buildManagerToolFace', () => {
 
   it('显式加载完整内置族后保持核心字节和权限边界', () => {
     const deps = makeDeps({ schedule, candidatePermissions: permissions })
-    expect(buildManagerToolFace(deps)).toHaveLength(60)
+    expect(buildManagerToolFace(deps)).toHaveLength(61)
     const loaded = loadedBuiltinTools(deps)
     const core = buildManagerToolFace({ ...deps, faceState: createManagerToolFaceState() })
-    expect(loaded).toHaveLength(62)
+    expect(loaded).toHaveLength(63)
     expect(core.map((tool) => tool.name)).toEqual([...NORMAL_MANAGER_CORE_NAMES])
     const wire = (tools: ToolDefinition[]) => JSON.stringify(tools.map((tool) => ({ name: tool.name, description: tool.description, input_schema: tool.inputSchema })))
     expect(wire(loaded.slice(0, NORMAL_MANAGER_CORE_NAMES.length))).toBe(wire(core))
-    expect(Buffer.byteLength(wire(core))).toBeLessThanOrEqual(22 * 1024)
+    expect(Buffer.byteLength(wire(core))).toBeLessThanOrEqual(24 * 1024)
     const restricted = buildManagerToolFace({ ...deps, candidatePermissions: undefined, faceState: createManagerToolFaceState() })
     expect(wire(restricted)).toBe(wire(core))
   })
@@ -545,7 +545,7 @@ describe('buildManagerToolFace', () => {
       for (const tools of [loaded, core, expanded]) {
         await callNonStreaming(adapter, { model: 'fixture', systemPrompt: 'Stable Manager instructions', messages: [createUserMessage('fixture')], tools, maxTokens: 64 })
       }
-      expect(bodies.map(body => body.tools.length)).toEqual([62, 15, 21])
+      expect(bodies.map(body => body.tools.length)).toEqual([63, 16, 22])
       expect(JSON.stringify(bodies[0].tools.slice(0, NORMAL_MANAGER_CORE_NAMES.length))).toBe(JSON.stringify(bodies[1].tools))
       expect(JSON.stringify(bodies[2].tools.slice(0, NORMAL_MANAGER_CORE_NAMES.length))).toBe(JSON.stringify(bodies[1].tools))
       if (format === 'anthropic') {
@@ -867,19 +867,42 @@ describe('buildManagerToolFace', () => {
     for (const tool of external) expect(tool.call).not.toHaveBeenCalled()
   })
 
-  it('未启用渐进加载时提供完整 60 项，不装配 search_tools 或外部 MCP', () => {
+  it('未启用渐进加载时提供完整 61 项，不装配 search_tools 或外部 MCP', () => {
     const tools = buildManagerToolFace(makeDeps({ schedule: {
       targetSession: { channel_id: 'ch-1', session_id: 'sess-1', type: 'private' },
       creatorFriendId: 'creator', canCreate: true, resolvePermissions: async () => null,
     } }))
-    expect(tools).toHaveLength(60)
+    expect(tools).toHaveLength(61)
     expect(tools.map(tool => tool.name).filter(name => name.startsWith('mcp__') && !name.startsWith('mcp__crab-memory__'))).toEqual([])
     for (const name of ['search_tools', 'get_system_status', 'get_deployment_info', 'get_config_summary', 'list_capabilities']) {
       expect(tools.map(tool => tool.name)).not.toContain(name)
     }
-    for (const name of ['inspect_crabot', 'create_schedule', 'get_schedule', 'list_schedules', 'update_schedule', 'delete_schedule', 'trigger_schedule', 'send_private_message']) {
+    for (const name of ['inspect_crabot', 'create_schedule', 'get_schedule', 'list_schedules', 'update_schedule', 'delete_schedule', 'trigger_schedule', 'send_private_message', 'cancel_pending_delegation']) {
       expect(tools.map(tool => tool.name)).toContain(name)
     }
+  })
+
+  it('cancel_pending_delegation 调用 handler 并校验入参与未启用降级', async () => {
+    const cancelPendingDelegation = vi.fn(async (reviewId: string, reason?: string) => ({
+      status: 'cancelled' as const,
+      review_id: reviewId,
+      phase: 'reviewing' as const,
+      message: `cancelled:${reason ?? ''}`,
+    }))
+    const toolsWithHandler = buildManagerToolFace(makeDeps({ cancelPendingDelegation }))
+    const cancelTool = toolsWithHandler.find((tool) => tool.name === 'cancel_pending_delegation')!
+    const okRes = await cancelTool.call({ review_id: 'rev-1', reason: '需求已改' }, {})
+    expect(okRes.isError).toBe(false)
+    expect(JSON.parse(okRes.output)).toMatchObject({ status: 'cancelled', review_id: 'rev-1', message: 'cancelled:需求已改' })
+    expect(cancelPendingDelegation).toHaveBeenCalledWith('rev-1', '需求已改')
+
+    const emptyRes = await cancelTool.call({ review_id: '   ' }, {})
+    expect(emptyRes.isError).toBe(true)
+
+    const toolsWithoutHandler = buildManagerToolFace(makeDeps())
+    const unavailableRes = await toolsWithoutHandler.find((tool) => tool.name === 'cancel_pending_delegation')!.call({ review_id: 'rev-2' }, {})
+    expect(unavailableRes.isError).toBe(true)
+    expect(JSON.parse(unavailableRes.output)).toMatchObject({ status: 'unavailable', review_id: 'rev-2' })
   })
 
   it('普通 manager 工具名集合精确匹配预期清单', () => {

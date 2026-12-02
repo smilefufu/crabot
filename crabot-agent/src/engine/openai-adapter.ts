@@ -352,8 +352,10 @@ export class OpenAIAdapter implements LLMAdapter {
         )
       }
 
+      let emittedChunk = false
       if (!messageStarted) {
         messageStarted = true
+        emittedChunk = true
         yield { type: 'message_start', messageId: (data as { id?: string }).id ?? 'msg_openai' }
       }
 
@@ -380,15 +382,18 @@ export class OpenAIAdapter implements LLMAdapter {
           // DeepSeek thinking mode：reasoning_content fragment 先发，保证 reasoning → text → tool_use
           // 的顺序（query-loop.buildAssistantContent 依赖 raw_reasoning 在前）
           if (delta.reasoning_content) {
+            emittedChunk = true
             yield { type: 'raw_reasoning', data: { reasoning_content: delta.reasoning_content } }
           }
 
           if (delta.content) {
             const normalized = consumeTaggedThinking(taggedThinking, delta.content)
             for (const reasoning of normalized.reasoning) {
+              emittedChunk = true
               yield { type: 'raw_reasoning', data: { reasoning_content: reasoning } }
             }
             for (const text of normalized.text) {
+              emittedChunk = true
               yield { type: 'text_delta', text }
             }
           }
@@ -397,9 +402,11 @@ export class OpenAIAdapter implements LLMAdapter {
             for (const tc of delta.tool_calls) {
               if (tc.id) {
                 activeToolCalls.set(tc.index, tc.id)
+                emittedChunk = true
                 yield { type: 'tool_use_start', id: tc.id, name: tc.function?.name ?? '' }
               }
               if (tc.function?.arguments) {
+                emittedChunk = true
                 yield { type: 'tool_use_delta', id: activeToolCalls.get(tc.index) ?? '', inputJson: tc.function.arguments }
               }
             }
@@ -422,9 +429,20 @@ export class OpenAIAdapter implements LLMAdapter {
           finalStopReason = stopReason
           if (choice.finish_reason === 'tool_calls') {
             for (const [, id] of activeToolCalls) {
+              emittedChunk = true
               yield { type: 'tool_use_end', id }
             }
             activeToolCalls.clear()
+          }
+        }
+
+        if (!emittedChunk && delta) {
+          const extraDelta = delta as Record<string, unknown>
+          const hasBufferedOrUnmappedActivity = Boolean(delta.content)
+            || (typeof extraDelta.reasoning === 'string' && extraDelta.reasoning.length > 0)
+            || (Array.isArray(extraDelta.reasoning_details) && extraDelta.reasoning_details.length > 0)
+          if (hasBufferedOrUnmappedActivity) {
+            yield { type: 'heartbeat' }
           }
         }
       }
