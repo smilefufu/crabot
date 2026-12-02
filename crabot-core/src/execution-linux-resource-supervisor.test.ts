@@ -362,6 +362,22 @@ describe('durable bounded native resource supervisor', () => {
     f.slot.lease!.state='unknown'
     await expect(supervisor.verifyUnstarted(f.record)).rejects.toThrow('OUTCOME_UNKNOWN')
   })
+  it('observes the original base limits after both activation and reclaim were rejected before launch',async()=>{
+    const f=fixture(),objects={inventory:vi.fn(),verify:vi.fn(async()=>{}),
+      verifyHelperLaunch:vi.fn(()=>{throw new ExecutionControlError('CAPACITY_WAIT')})}
+    const supervisor=f.open(undefined,objects as unknown as LinuxExecutionObjectCapacity)
+    await expect(supervisor.run(f.record,'activate')).rejects.toThrow('CAPACITY_WAIT')
+    await expect(supervisor.reconcile(f.record)).resolves.toBeNull()
+    f.slot.lease!.state='reclaiming'
+    await expect(supervisor.run(f.record,'reclaim')).rejects.toThrow('CAPACITY_WAIT')
+    expect(f.json(f.dispatchFile)).toMatchObject({phase:'prepared',request:{kind:'reclaim'}})
+    await expect(supervisor.reconcile(f.record)).resolves.toBeNull()
+    expect(f.json(f.dispatchFile)).toMatchObject({phase:'retired',helper_invocation_id:null,helper_exit:null,observed_result:null})
+    await expect(supervisor.verifyUnstarted(f.record)).resolves.toBeUndefined()
+    expect(f.commands.some(call=>call.file==='/usr/bin/systemd-run')).toBe(false)
+    f.slot.lease!.state='unknown'
+    await expect(supervisor.verifyUnstarted(f.record)).rejects.toThrow('OUTCOME_UNKNOWN')
+  })
   it('projects an earlier unconfirmed control helper before launching another work helper',async()=>{
     const f=fixture(),c=f.control()
     f.policy.max_in_flight=2

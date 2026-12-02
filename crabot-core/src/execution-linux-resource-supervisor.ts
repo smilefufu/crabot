@@ -268,7 +268,8 @@ export class LinuxExecutionResourceSupervisor {
     if (!slot?.lease || !['assigned', 'reclaiming'].includes(slot.lease.state) || slot.lease.resource_floor
       || this.busy.has(slot.baseline_id) || dispatch && (dispatch.value.phase !== 'retired'
         || dispatch.value.request.slot.lease!.lease_id === slot.lease.lease_id
-          && (dispatch.value.request.kind !== 'activate' || dispatch.value.observed_result !== null)
+          && (dispatch.value.helper_invocation_id !== null || dispatch.value.helper_exit !== null
+            || dispatch.value.observed_result !== null)
         || !this.collected(dispatch.value.request))) return unknown()
     const memory = await this.target({ slot, operation_id: '' }, slot.parent.memory_bytes, slot.parent.pids, false)
     if (memory > slot.parent.memory_bytes) return unknown()
