@@ -118,6 +118,7 @@
 - P24 用固定 OpenSandbox 1.2.1 的实际创建方法和合成后端确认，调用者取消后原创建线程仍可完成。现有按 sandbox ID 保存的元数据缺少原创建完成证明。独立回执原型在丢回复时保留了原 ID，写入中断、清理未知和身份不符仍保持未知；排他领受及退休后迟到请求分别通过有限对照。创建回执方案 `2026-12-02-opensandbox-create-receipt-design.md` 已确认，原 P10 账本保持。脱敏验证 `linux-arm64-opensandbox-create-receipt-probe-20261202.json`。
 - P25 用 SDK 1.29.0 的独立对照确认，显式取消或超时后，原处理器后来完成也不会发出该请求的回复，兄弟调用仍可完成。共享 stdio 调用级额度及取消待确认时暂停该服务新派发的方案待确认。脱敏验证 `linux-mcp-cancellation-wire-and-admission-probe-20261202.json`。
 - 已把确认的创建回执接入正式 Root 和固定 OpenSandbox 入口。恢复可补绑原 ID，先核容器和 cgroup，再走原退出与额度归还。未受理请求可被封闭；受理无结果、写入未确认及原身份冲突继续留账。Core 46 文件 993 项、Python 27 项、类型检查及实际 JS/Python 文件交接通过。最新正式 ARM64 包整机验收等待测试镜像轮换确认。脱敏回执 `linux-opensandbox-create-receipt-source-verification-20261202.json`。
+- 从关机的 ARM64 测试盘只读提取原 P10 发行清单，内外两份记录的 3,298 个后端文件一致。复算原 P12 的制镜前 Core 摘要一致。新版回执代码的 Core 和固定 OpenSandbox 已冻结为一份构建输入，128 个载荷文件逐字节校验，两次独立重建归档完全一致。未来实际封包需先匹配该 Core 摘要与后端指纹。构建输入 `cq-p27-arm64-receipt-build-input-20261202.tgz`，回执 `linux-arm64-receipt-build-input-verification-20261202.json`。VM 未开机，累计测试资料余额约 10.8 MiB，最新包整机验证等待可逆试验镜像轮换确认。
 - 沿用 4 CPU／12 GiB／40 GiB 隔离 VM。P23 关机资料余额约 13.4 MiB，宿主可用约 35.8 GiB，保持 30 GiB 停止线。旧原始记录及未确认账目保留。产品提交仍在本地，PR 未提交。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）
