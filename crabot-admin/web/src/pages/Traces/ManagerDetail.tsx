@@ -469,6 +469,73 @@ function FailureEntry({
   )
 }
 
+interface FailedOpenDelegationReview {
+  spanId: string
+  reviewId?: string
+  timestamp: string
+  error: string
+  callCount: number
+}
+
+function extractFailedOpenDelegationReviews(episode: ManagerEpisodeTrace): FailedOpenDelegationReview[] {
+  return episode.spans
+    .filter((span) => {
+      if (span.type !== 'decision' || !span.details || typeof span.details !== 'object') return false
+      const details = span.details as Record<string, unknown>
+      return details.kind === 'delegation_review' && details.outcome === 'failed_open'
+    })
+    .map((span) => {
+      const details = span.details as Record<string, unknown>
+      const error = typeof details.technical_error === 'string' && details.technical_error.trim()
+        ? details.technical_error
+        : '派工复核服务异常，已按 failed-open 直放行'
+      const reviewId = typeof details.reviewId === 'string' && details.reviewId
+        ? details.reviewId
+        : undefined
+      const callIds = Array.isArray(details.callIds) ? details.callIds : []
+      return {
+        spanId: span.span_id,
+        ...(reviewId ? { reviewId } : {}),
+        timestamp: span.ended_at ?? span.started_at,
+        error,
+        callCount: callIds.length,
+      }
+    })
+}
+
+function DelegationReviewWarningEntry({
+  episode,
+  review,
+}: {
+  episode: ManagerEpisodeTrace
+  review: FailedOpenDelegationReview
+}) {
+  return (
+    <article className="manager-detail__event is-warning">
+      <time className="manager-detail__event-time" dateTime={review.timestamp}>{displayTime(review.timestamp)}</time>
+      <div className="manager-detail__event-body">
+        <div className="manager-detail__event-header">
+          <div className="manager-detail__event-labels">
+            <span className="manager-detail__episode-status">派工复核失败（已放行）</span>
+            <span>{TRIGGER_LABEL[episode.trigger.type]}</span>
+          </div>
+          <TechnicalDetails episode={episode} />
+        </div>
+        <div className="manager-detail__event-title">
+          后台派工复核异常{review.callCount > 0 ? `（涉及 ${review.callCount} 个派工调用已直放行）` : '（已直放行）'}
+        </div>
+        <div className="manager-detail__warning">
+          复核报错：{review.error}
+          {review.reviewId && <div className="manager-detail__warning-detail">复核 ID：{review.reviewId}</div>}
+        </div>
+        <div className="manager-detail__message-meta">
+          <EpisodeIdChip traceId={episode.trace_id} />
+        </div>
+      </div>
+    </article>
+  )
+}
+
 function SilentWakeSummary({ episode, nested }: { episode: ManagerEpisodeTrace; nested: boolean }) {
   const body = (
     <>
@@ -625,6 +692,7 @@ type RawTimelineItem =
   | { kind: 'action'; id: string; timestamp: string; action: ManagerAction; episode: ManagerEpisodeTrace }
   | { kind: 'execution'; id: string; timestamp: string; episode: ManagerEpisodeTrace; hasHumanEntries: boolean }
   | { kind: 'failure'; id: string; timestamp: string; episode: ManagerEpisodeTrace; hasHumanEntries: boolean }
+  | { kind: 'delegation_review_warning'; id: string; timestamp: string; episode: ManagerEpisodeTrace; review: FailedOpenDelegationReview }
   | { kind: 'system_event'; id: string; timestamp: string; episode: ManagerEpisodeTrace }
   | { kind: 'silent_wake'; id: string; timestamp: string; episode: ManagerEpisodeTrace }
 
@@ -636,6 +704,7 @@ const TIMELINE_KIND_RANK: Record<RawTimelineItem['kind'], number> = {
   inbound: 6,
   execution: 5,
   failure: 5,
+  delegation_review_warning: 5,
   action: 4,
   reply: 3,
   human: 2,
@@ -694,6 +763,7 @@ function isSilentBackgroundWake(episode: ManagerEpisodeTrace): boolean {
   if (episode.human_inputs?.items.length) return false
   if (episode.replies?.length || episode.latest_reply_excerpt || episode.reply_excerpt) return false
   if (episode.actions?.length) return false
+  if (extractFailedOpenDelegationReviews(episode).length > 0) return false
   return true
 }
 
@@ -879,6 +949,17 @@ function buildContinuousTimeline(
       })
     })
 
+    const failedOpenReviews = extractFailedOpenDelegationReviews(episode)
+    failedOpenReviews.forEach((review, index) => {
+      rawItems.push({
+        kind: 'delegation_review_warning',
+        id: `${episode.trace_id}:delegation-review-warning:${review.spanId}:${index}`,
+        timestamp: review.timestamp,
+        episode,
+        review,
+      })
+    })
+
     if (episode.status === 'running') {
       rawItems.push({
         kind: 'execution',
@@ -895,7 +976,7 @@ function buildContinuousTimeline(
         episode,
         hasHumanEntries,
       })
-    } else if (!hasHumanEntries && displayReplies.length === 0 && actions.length === 0) {
+    } else if (!hasHumanEntries && displayReplies.length === 0 && actions.length === 0 && failedOpenReviews.length === 0) {
       rawItems.push({
         kind: 'system_event',
         id: `system:${episode.trace_id}`,
@@ -1209,6 +1290,12 @@ const ManagerDetailContent: React.FC = () => {
                           episode={row.episode}
                           timestamp={row.timestamp}
                           hasHumanEntries={row.hasHumanEntries}
+                        />
+                      case 'delegation_review_warning':
+                        return <DelegationReviewWarningEntry
+                          key={row.id}
+                          episode={row.episode}
+                          review={row.review}
                         />
                       case 'silent_group':
                         return <SilentWakeGroupEntry

@@ -549,6 +549,7 @@ describe('trigger_schedule 的 fail-loud 兜底', () => {
 
 describe('trigger_schedule 端到端(真实 manager 栈 + mock LLM)', () => {
   let tmpRoot: string
+  const activeRegistries: Array<{ waitForPendingDelegations: () => Promise<void>; dispose: () => void }> = []
   const managerKeyFor = (key: ManagerKey): ManagerKey => `test::friend-of-${key}` as ManagerKey
 
   beforeEach(async () => {
@@ -556,8 +557,12 @@ describe('trigger_schedule 端到端(真实 manager 栈 + mock LLM)', () => {
   })
 
   afterEach(async () => {
+    for (const registry of activeRegistries.splice(0)) {
+      await registry.waitForPendingDelegations().catch(() => {})
+      registry.dispose()
+    }
     vi.restoreAllMocks()
-    await fs.rm(tmpRoot, { recursive: true, force: true })
+    await fs.rm(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
   })
 
   function makeStack(llm: LLMAdapter): ManagerStack {
@@ -571,7 +576,9 @@ describe('trigger_schedule 端到端(真实 manager 栈 + mock LLM)', () => {
       callAdmin: async () => ({}) as never,
       principalResolver: makePrincipalResolver(),
     }
-    return buildManagerStack(deps)
+    const stack = buildManagerStack(deps)
+    activeRegistries.push(stack.registry)
+    return stack
   }
 
   /** 第一轮调 spawn_worker、第二轮收工的 manager 脚本。 */
@@ -713,7 +720,7 @@ describe('trigger_schedule 端到端(真实 manager 栈 + mock LLM)', () => {
   }
 
   function makeStackWith(llm: LLMAdapter, principalResolver: PrincipalResolverDeps): ManagerStack {
-    return buildManagerStack({
+    const stack = buildManagerStack({
       dataRoot: join(tmpRoot, 'data'),
       now: () => new Date().toISOString(),
       managerAdapter: () => llm,
@@ -723,6 +730,8 @@ describe('trigger_schedule 端到端(真实 manager 栈 + mock LLM)', () => {
       callAdmin: async () => ({}) as never,
       principalResolver,
     })
+    activeRegistries.push(stack.registry)
+    return stack
   }
 
   it('打进人类会话的 scheduled：档位按 Schedule.creator_friend_id 解析，不是该会话最近的发言人', async () => {

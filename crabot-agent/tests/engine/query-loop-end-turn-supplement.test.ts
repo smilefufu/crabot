@@ -65,4 +65,65 @@ describe('query-loop: end_turn 收口前再 check humanMessageQueue', () => {
     expect((adapter.stream as unknown as ReturnType<typeof vi.fn>).mock.calls.length).toBe(1)
     expect(result.finalText).toBe('结束')
   })
+
+  it('非空 end_turn 被 mailbox 抢占时触发 onAssistantTextPreempted，且后续静默收口仍触发 handler', async () => {
+    const queue = new HumanMessageQueue()
+    queue.push('[worker event] w-1 finished')
+
+    const onPreempted = vi.fn()
+    const handlerCalls: Array<{ assistantText: string; turnNumber: number; preempted?: boolean }> = []
+    const adapter = makeAdapter([
+      { text: '好的，我先给你回复这一段。', stopReason: 'end_turn' },
+      { text: '', stopReason: 'end_turn' },
+      { text: '', stopReason: 'end_turn' },
+    ])
+
+    const result = await runEngine({
+      prompt: 'test',
+      adapter,
+      options: {
+        humanMessageQueue: queue,
+        tools: [],
+        systemPrompt: '',
+        model: 'test',
+        suppressForcedSummary: () => true,
+        onAssistantTextPreempted: onPreempted,
+        assistantTextEndTurnHandler: async (event) => {
+          handlerCalls.push(event)
+          if (handlerCalls.length === 1) {
+            return { kind: 'inject', text: '[系统提醒] 请通过 send_message 回复。' }
+          }
+          return { kind: 'complete' }
+        },
+      },
+    })
+
+    expect(onPreempted).toHaveBeenCalledTimes(1)
+    expect(onPreempted).toHaveBeenCalledWith({ assistantText: '好的，我先给你回复这一段。', turnNumber: 1 })
+    expect(handlerCalls).toEqual([{ assistantText: '', turnNumber: 2, preempted: true }])
+    expect(result.outcome).toBe('completed')
+    expect((adapter.stream as unknown as ReturnType<typeof vi.fn>).mock.calls.length).toBe(3)
+  })
+
+  it('未发生 mailbox 抢占的普通静默 end_turn 仍受 suppressForcedSummary 保护，不触发 handler', async () => {
+    const queue = new HumanMessageQueue()
+    const handler = vi.fn(async () => ({ kind: 'inject' as const, text: 'unexpected' }))
+    const adapter = makeAdapter([{ text: '', stopReason: 'end_turn' }])
+
+    const result = await runEngine({
+      prompt: 'test',
+      adapter,
+      options: {
+        humanMessageQueue: queue,
+        tools: [],
+        systemPrompt: '',
+        model: 'test',
+        suppressForcedSummary: () => true,
+        assistantTextEndTurnHandler: handler,
+      },
+    })
+
+    expect(handler).not.toHaveBeenCalled()
+    expect(result.outcome).toBe('completed')
+  })
 })

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { bindWorkerRequestTool, workerRequestCaller, type WorkerRequestControl } from './worker-request-context.js'
 import type { WorkerRequestGuard } from '../../workers/harness/request-guard.js'
 import { allowed } from '../../permissions/tool-authorization.js'
@@ -297,8 +298,24 @@ async function workerState(harness: WorkerHarness, worker: LedgerWorker) {
   }
 }
 
+const frozenWorkerContextStorage = new AsyncLocalStorage<WorkerToolsContext>()
+
+/** Execute deferred background dispatch calls under the originating turn's frozen worker context. */
+export function runWithFrozenWorkerContext<T>(frozen: WorkerToolsContext, fn: () => Promise<T>): Promise<T> {
+  return frozenWorkerContextStorage.run(frozen, fn)
+}
+
+export function getEffectiveWorkerContext(live: () => WorkerToolsContext): WorkerToolsContext {
+  return frozenWorkerContextStorage.getStore() ?? live()
+}
+
+export function isFrozenWorkerContext(): boolean {
+  return frozenWorkerContextStorage.getStore() !== undefined
+}
+
 export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
-  const { harness, context, authorization, validateMasterAuthorization } = deps
+  const { harness, context: liveContext, authorization, validateMasterAuthorization } = deps
+  const context = (): WorkerToolsContext => getEffectiveWorkerContext(liveContext)
   // Capture exactly once: a tool definition belongs to one model turn. A later
   // regrant must not make an already-issued privileged closure usable again.
   const capturedAuthorization = authorization?.()
@@ -452,7 +469,7 @@ export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
           ...(immediate_redirect !== undefined ? { immediate_redirect } : {}),
           ...(legacyContinuationAuth ? { legacyContinuationAuth } : {}),
         })
-        if (result.status === 'delivered') deps.onWorkerContinuation?.(worker_id)
+        if (result.status === 'delivered' && !isFrozenWorkerContext()) deps.onWorkerContinuation?.(worker_id)
         return ok(result)
       } catch (error) {
         return mapError(`send_to_worker(${worker_id})`, error)

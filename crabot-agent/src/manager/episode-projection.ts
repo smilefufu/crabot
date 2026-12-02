@@ -102,6 +102,7 @@ export function projectManagerEpisode(
       }
     }
     if (name === 'spawn_worker') {
+      if (isDeferredOrFailedDispatch(span, outputSummary)) continue
       const workerId = extractWorkerIdField(outputSummary)
       const title = extractStringField(inputSummary, 'title')
         ?? (workerId ? workerFacts.get(workerId)?.title : undefined)
@@ -112,6 +113,7 @@ export function projectManagerEpisode(
         ...(workerId ? { worker_id: workerId } : {}),
       })
     } else if (name === 'send_to_worker') {
+      if (isDeferredOrFailedDispatch(span, outputSummary)) continue
       const workerId = extractWorkerIdField(inputSummary) ?? extractWorkerIdField(outputSummary)
       const title = workerId ? workerFacts.get(workerId)?.title : undefined
       actions.push({
@@ -282,6 +284,19 @@ export function extractStringField(summary: string, field: string): string | und
     const partial = output.endsWith('…') ? output.slice(0, -1) : output
     return partial ? `${partial}…` : undefined
   }
+}
+
+function isDeferredOrFailedDispatch(span: ManagerEpisodeSpan, outputSummary: string): boolean {
+  if ((span.details as Record<string, unknown> | undefined)?.is_error === true || span.status === 'failed') return true
+  const status = extractStringField(outputSummary, 'status')
+  if (status === 'review_pending' || status === 'gate_closed' || status === 'revise' || status === 'uncertain') return true
+  try {
+    const parsed = JSON.parse(outputSummary) as Record<string, unknown>
+    if (parsed && parsed.dispatched === false) return true
+  } catch {
+    if (/"dispatched"\s*:\s*false/.test(outputSummary)) return true
+  }
+  return false
 }
 
 function workerIdFromTrigger(source: string | undefined, summary: string): string | undefined {
