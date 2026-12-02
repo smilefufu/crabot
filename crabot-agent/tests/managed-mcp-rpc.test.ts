@@ -15,7 +15,7 @@ import type { ExecutionControlDomain, ExecutionControlOutputChunk } from '../../
 import type { AgentMcpRequest } from 'crabot-shared'
 
 /** Actual SDK, Agent factory, Core broker/registry/factory/channel. Root/OS and authentication are explicit doubles. */
-async function fixture(loseOpenReply = false) {
+async function fixture(loseOpenReply = false, echo = async (text: string) => text) {
   const input = new PassThrough(), output = new PassThrough(), owner = {}, rootOwner = { instance_id: 'a'.repeat(64), runtime_id: 'b'.repeat(64) }
   const registry = new ExecutionAgentMcpRegistry(4), queue: Array<{ offset: number; stream: 'stdout' | 'stderr'; data: Buffer }> = []
   let end = 0, launch: unknown, record: ExecutionControlDomain | undefined
@@ -23,7 +23,12 @@ async function fixture(loseOpenReply = false) {
   output.on('data', (data: Buffer) => emit('stdout', data))
   const server = new Server({ name: 'rpc-domain-fixture', version: '1' }, { capabilities: { tools: {} } })
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: ['echo', 'large'].map(name => ({ name, inputSchema: { type: 'object', properties: { text: { type: 'string' } } } })) }))
-  server.setRequestHandler(CallToolRequestSchema, async r => ({ content: [{ type: 'text', text: r.params.name === 'large' ? 'x'.repeat(100000) : String(r.params.arguments?.text ?? '') }] }))
+  server.setRequestHandler(CallToolRequestSchema, async r => ({
+    content: [{
+      type: 'text',
+      text: r.params.name === 'large' ? 'x'.repeat(100000) : await echo(String(r.params.arguments?.text ?? '')),
+    }],
+  }))
   await server.connect(new StdioServerTransport(input, output))
   const creates = vi.fn(), stops = vi.fn()
   const connect = async (): Promise<Awaited<ReturnType<typeof connectExecutionControl>>> => {
@@ -77,18 +82,38 @@ async function fixture(loseOpenReply = false) {
 
 describe('Agent stdio through actual Core MCP wiring', () => {
   it('runs the production Connector SDK discovery and concurrent calls without exposing Root capabilities', async () => {
-    const f = await fixture(), connector = new McpConnector(f.factory)
+    const received: string[] = []
+    let releaseResponses!: () => void
+    const canRespond = new Promise<void>(resolve => { releaseResponses = resolve })
+    const f = await fixture(false, async text => {
+      received.push(text)
+      await canRespond
+      return text
+    })
+    const connector = new McpConnector(f.factory)
     try {
       await connector.connectAll([{ name: 'service', command: 'node', args: ['/fixed/release/server.js'] }])
       expect(connector.count).toBe(1)
       const tool = connector.getAllTools().find(t => t.name === 'mcp__service__echo')!
-      const values = await Promise.all([tool.call({ text: 'one' }, {} as never), tool.call({ text: 'two' }, {} as never)])
-      expect(values.map(v => v.output)).toEqual(['one', 'two']);expect(f.creates).toHaveBeenCalledOnce();expect(f.stops).not.toHaveBeenCalled()
+      const [first, second] = await Promise.all([
+        tool.call({ text: 'one' }, {} as never),
+        tool.call({ text: 'two' }, {} as never),
+        vi.waitFor(() => expect([...received].sort()).toEqual(['one', 'two']), { timeout: 4_000 })
+          .finally(releaseResponses),
+      ])
+      expect([first.output, second.output]).toEqual(['one', 'two'])
+      expect(f.creates).toHaveBeenCalledOnce()
+      expect(f.stops).not.toHaveBeenCalled()
       expect(f.launch()).toMatchObject({ argv: ['/opt/crabot-runtime/bin/node', '/opt/crabot-runtime/server.js'], cwd: '/workspace' })
       expect(f.requests.every(r => !('domain_id' in r) && !('owner' in r) && !('profile_id' in r))).toBe(true)
-    } finally { await connector.disconnectAll();await f.cleanup() }
+    } finally {
+      releaseResponses()
+      await connector.disconnectAll()
+      await f.cleanup()
+    }
     expect(f.stops).toHaveBeenCalledOnce()
-  })
+    // Initialization, tool discovery, concurrent calls and cleanup observe the broker's real timer.
+  }, 15_000)
   it('carries a bounded MCP result larger than one 64 KiB transport buffer', async () => {
     const f = await fixture()
     try {
