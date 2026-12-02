@@ -383,7 +383,15 @@ describe('ManagerLoop episode trace wiring', () => {
     await loop.wakeUp(timed({ kind: 'schedule', scheduleId: 'sc-1', title: '日报', description: 'd' }))
     await loop.wakeUp(timed({ kind: 'worker_event', event: { kind: 'exited', worker_id: 'w-9', ts: new Date().toISOString() } as never }))
     await loop.wakeUp(timed({ kind: 'attention_flush', messages: [makeMessage('群消息')] }))
-    await loop.wakeUp(timed({ kind: 'workboard_idle_review' }))
+    await loop.wakeUp(timed({
+      kind: 'workboard_idle_review',
+      overdueSummary: {
+        totalObjectives: 1,
+        totalWorkItems: 2,
+        overdueCount: 1,
+        oldest: [{ kind: 'work_item', id: '00000000-0000-4000-8000-000000000011', title: '陈旧事项', status: 'blocked', staleDuration: '3天' }],
+      },
+    }))
     const episodes = traceStore.listManagerEpisodes(KEY, { page: 1, page_size: 20 })
     expect(episodes.items.map((item) => item.trigger.type).sort()).toEqual(['attention_flush', 'schedule', 'system', 'worker_event'])
     expect(episodes.items.find((item) => item.trigger.type === 'system')?.trigger.summary).toBe('任务板空闲自省')

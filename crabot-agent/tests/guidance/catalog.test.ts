@@ -33,13 +33,31 @@ describe('product guidance boundaries', () => {
   })
   it('任务板规范常驻，自省只在自己的入口自动提供', () => {
     const prompt = assembleManagerSystemPrompt(base)
-    for (const rule of ['任务板是持续工作的管理摘要', '实质变化才更新', '完成或放弃即归档', '项目事实由执行器维护文档', '内部检查不主动外发']) {
+    for (const rule of [
+      '任务板是持续工作的管理摘要',
+      '实质变化才更新',
+      '不按单号逐条镜像',
+      '先查摘要去重',
+      '完成、交付并转交外部追踪等待复验、已并入其它项、交他人接手或放弃即归档',
+      '项目事实由执行器维护文档',
+      '内部检查不主动外发',
+    ]) {
       expect(prompt).toContain(rule)
     }
     expect(automaticGuidanceForWake({ kind: 'workboard_admin_update', noticeRevision: 1 })).toBeUndefined()
     expect(automaticGuidanceForWake({ kind: 'workboard_idle_review' })).toBe('manager.workboard')
-    expect(renderGuidance('manager', 'manager.workboard')).toContain('只有确需人类决策、授权或提供系统无法取得的信息时')
-    expect(renderGuidance('manager', 'manager.workboard')).toContain('对没有当前事项的目标，也要结合最新的人类要求和已有结果判断是否应收口')
+    const workboardGuidance = renderGuidance('manager', 'manager.workboard')
+    for (const phrase of [
+      '只有确需人类决策、授权或提供系统无法取得的信息时',
+      '对没有当前事项的目标，也要结合最新的人类要求和已有结果判断是否应收口',
+      '优先核对唤醒索引中的最久未更新事项',
+      'detail="summary"',
+      '按需派只读执行器核实外部最新状态',
+      '不要调用 send_message 对外通报排查进展',
+      '其余检查与清理过程内部静默收口',
+    ]) {
+      expect(workboardGuidance).toContain(phrase)
+    }
     expect(prompt).toContain('执行器完成不自动产生对外汇报义务')
   })
   it('正常子任务执行不催办，缺少工作时继续安排而非只补证据', () => {

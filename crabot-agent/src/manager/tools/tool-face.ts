@@ -100,6 +100,7 @@ export interface ToolFaceDeps {
   readonly workboard: {
     readonly store: ManagerWorkboardStore
     readonly managerKey: import('../types.js').ManagerKey
+    readonly now?: () => number
   }
   /** 当前 episode 的项目文档授权上下文；原始 WakeEvent 仅作控制面输入。 */
   readonly projectDocs: ProjectDocToolDeps
