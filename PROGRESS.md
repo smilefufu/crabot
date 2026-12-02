@@ -119,6 +119,7 @@
 - P25 用 SDK 1.29.0 的独立对照确认，显式取消或超时后，原处理器后来完成也不会发出该请求的回复，兄弟调用仍可完成。共享 stdio 调用级额度及取消待确认时暂停该服务新派发的方案待确认。脱敏验证 `linux-mcp-cancellation-wire-and-admission-probe-20261202.json`。
 - 已把确认的创建回执接入正式 Root 和固定 OpenSandbox 入口。恢复可补绑原 ID，先核容器和 cgroup，再走原退出与额度归还。未受理请求可被封闭；受理无结果、写入未确认及原身份冲突继续留账。Core 46 文件 993 项、Python 27 项、类型检查及实际 JS/Python 文件交接通过。最新正式 ARM64 包整机验收等待测试镜像轮换确认。脱敏回执 `linux-opensandbox-create-receipt-source-verification-20261202.json`。
 - 从关机的 ARM64 测试盘只读提取原 P10 发行清单，内外两份记录的 3,298 个后端文件一致。复算原 P12 的制镜前 Core 摘要一致。新版回执代码的 Core 和固定 OpenSandbox 已冻结为一份构建输入，128 个载荷文件逐字节校验，两次独立重建归档完全一致。未来实际封包需先匹配该 Core 摘要与后端指纹。构建输入 `cq-p27-arm64-receipt-build-input-20261202.tgz`，回执 `linux-arm64-receipt-build-input-verification-20261202.json`。VM 未开机，累计测试资料余额约 10.8 MiB，最新包整机验证等待可逆试验镜像轮换确认。
+- 关机盘只读复算原工作镜像，P12 对照的实际镜像 ID 完全一致。新版制镜前 Core 对应预期工作镜像 `sha256:c4abec99…`，新末层展开为 1,461,319,680 B。宿主实占且在测试盘标为空闲的块约 13.4 MiB，已核重复公开输入约 209 MiB；按全回收高估并计入现有余额也仅约 233 MiB。保持 64 GiB 测试上限，近端仍需镜像轮换授权。未开机、删除材料或改变原账本。脱敏回执 `linux-arm64-p27-work-layer-and-storage-headroom-20261202.json`。
 - 沿用 4 CPU／12 GiB／40 GiB 隔离 VM。P23 关机资料余额约 13.4 MiB，宿主可用约 35.8 GiB，保持 30 GiB 停止线。旧原始记录及未确认账目保留。产品提交仍在本地，PR 未提交。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）
