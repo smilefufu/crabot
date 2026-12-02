@@ -21,6 +21,7 @@ import type { ExecutionBootContext } from './execution-platform-boot.js'
 type Dependencies = Parameters<typeof createLinuxExecutionServices>[1]
 interface InstalledRuntime {
   root: string
+  core_id: string
   python: string
   programs: Parameters<typeof createLinuxExecutionServices>[0]['programs'] & { helper: string }
   native: Dependencies['native']
@@ -151,7 +152,7 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
         },
         assertAvailable: input.assertAvailable,
         provisioning: installedExecutionProvisioning(profile, objects, registry, assertOwner),
-        bootRepair,
+        bootRepair, installedCoreId: input.core_id,
       }, generation, assertOwner)
       return { ...services, close: async () => { try { await services.close() } finally { inspection.close() } } }
     } catch (error) { inspection.close();throw error }

@@ -1,17 +1,22 @@
-"""Exercise actual patched upstream image methods without Docker or networking."""
+"""Exercise actual patched upstream methods without Docker or networking."""
 import argparse
 import ast
+import asyncio
 from contextlib import nullcontext
 import importlib.util
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
+from unittest.mock import patch
+import crabot_policy as policy
 
 spec = importlib.util.spec_from_file_location('crabot_fixed_patch', Path(__file__).with_name('patch.py'))
 patcher = importlib.util.module_from_spec(spec)
@@ -119,6 +124,160 @@ class PatchProvenanceTests(unittest.TestCase):
                 result = subprocess.run(command + ['--check'], capture_output=True, text=True, timeout=5)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('different adapter', result.stderr)
+
+
+class CreationReceiptTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        source = SOURCE / 'server/opensandbox_server/services/docker/docker_service.py'
+        method, = [node for node in ast.walk(ast.parse(patcher.patched_files(SOURCE)[source]))
+                   if isinstance(node, ast.AsyncFunctionDef) and node.name == 'create_sandbox']
+        directory = tempfile.TemporaryDirectory(prefix='crabot-create-receipt-')
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        self.sandbox = '80000000-0000-4000-8000-000000000001'
+        domain = '70000000-0000-4000-8000-000000000001'
+        self.receipt = self.directory / ('create-receipt-' + domain + '.json')
+        self.stage = self.directory / ('creation-' + domain + '.json')
+        plan = {'domain_id': domain, 'owner': {'instance_id': 'test', 'runtime_id': 'a'},
+                'execution_id': 'work', 'commitment_id': 'commit'}
+        self.backend = {'boot_id': 'b0000000-0000-4000-8000-000000000001', 'core_id': 'a' * 64,
+                        'server_pid': 1402, 'server_start_ticks': '40120'}
+        self.identity = dict(plan, plan_sha256='b' * 64, backend=self.backend)
+        self.write_stage('dispatching')
+
+        def local_snapshot(file, maximum):
+            data = file.read_bytes()
+            self.assertLessEqual(len(data), maximum)
+            return json.loads(data), hashlib.sha256(data).hexdigest()
+
+        for name, value in {'platform': lambda: {'plans_directory': str(self.directory)},
+                            'validate_request': lambda _request: (plan, self.identity['plan_sha256']),
+                            '_creation_peer': lambda: self.backend, '_private_json': local_snapshot,
+                            'bind': lambda *_: None}.items():
+            fixture = patch.object(policy, name, value)
+            fixture.start()
+            self.addCleanup(fixture.stop)
+        self.request = types.SimpleNamespace(lifecycle=None, extensions=None, entrypoint=['fixture'],
+                                             metadata={'crabot.domain_id': domain}, platform='linux', timeout=None, env={})
+        self.started, self.release, self.finished = threading.Event(), threading.Event(), threading.Event()
+        self.effects = []
+        self.fail_preflight = False
+        self.fail_after_effect = False
+        self.threads = []
+
+        def worker(*args, **kwargs):
+            thread = threading.Thread(*args, **kwargs)
+            self.threads.append(thread)
+            return thread
+
+        async def resolve(request):
+            if self.fail_preflight:
+                raise RuntimeError('fixture validation failed')
+            return request
+
+        self.service = types.SimpleNamespace(
+            app_config=types.SimpleNamespace(server=types.SimpleNamespace(max_sandbox_timeout_seconds=600)),
+            _ensure_secure_access_support=lambda *_: None, _ensure_network_policy_support=lambda *_: None,
+            _prepare_resource_limits=lambda *_: (), _validate_volume_definitions=lambda *_: None,
+            _validate_network_exists=lambda: None, _prepare_creation_context=lambda *_: (self.sandbox, None, None),
+            _validate_volumes=lambda *_: ({}, []), _provision_sandbox=self.provision,
+            _cleanup_managed_volumes=lambda _sandbox, volumes: self.effects.extend(volumes),
+        )
+        namespace = {'asyncio': asyncio, 'Thread': worker, 'HTTPException': HTTPException,
+                     'resolve_sandbox_image_from_request': resolve, 'split_egress_env': lambda *_: ({}, {}),
+                     'crabot_bind': policy.bind, 'crabot_clear': self.finished.set}
+        for name in ('ensure_entrypoint', 'ensure_metadata_labels', 'ensure_platform_valid', 'ensure_timeout_within_limit'):
+            namespace[name] = lambda *_: None
+        for name in ('accept_create', 'require_accepted_create', 'reject_create', 'created', 'create_outcome_unknown'):
+            namespace['crabot_' + name] = getattr(policy, name)
+        exec(compile('from __future__ import annotations\n' + ast.unparse(method), str(source), 'exec'), namespace)
+        self.create = namespace['create_sandbox']
+
+    def write_stage(self, phase, **changes):
+        self.stage.write_text(json.dumps({**self.identity, 'version': 2, 'phase': phase, **changes}))
+
+    def provision(self, *_args, **_kwargs):
+        self.effects.append('fixture-original-create')
+        self.started.set()
+        if not self.release.wait(3) or self.fail_after_effect:
+            raise RuntimeError('fixture original backend failed')
+        return types.SimpleNamespace(id=self.sandbox)
+
+    async def asyncTearDown(self):
+        self.release.set()
+        for thread in self.threads:
+            await asyncio.to_thread(thread.join, 3)
+            self.assertFalse(thread.is_alive())
+
+    async def test_lost_http_waiter_preserves_original_creation_and_excludes_second_writer(self):
+        caller = asyncio.create_task(self.create(self.service, self.request))
+        self.assertTrue(await asyncio.to_thread(self.started.wait, 2))
+        with self.assertRaises(FileExistsError):
+            policy._create_receipt_file(self.receipt, {'state': 'closed_before_acceptance'})
+        self.assertEqual(json.loads(self.receipt.read_bytes())['state'], 'accepted')
+        caller.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await caller
+        self.release.set()
+        self.assertTrue(await asyncio.to_thread(self.finished.wait, 2))
+        self.assertEqual(json.loads(self.receipt.read_bytes()),
+                         dict(self.identity, version=1, state='created', sandbox_id=self.sandbox, reason_code=None))
+        with self.assertRaises(FileExistsError):
+            await self.create(self.service, self.request)
+        self.assertEqual(self.effects, ['fixture-original-create'])
+
+    async def test_original_close_and_legacy_or_foreign_stage_prevent_all_effects(self):
+        self.write_stage('dispatching', version=1)
+        with self.assertRaisesRegex(RuntimeError, 'stage is not verified'):
+            await self.create(self.service, self.request)
+        self.assertFalse(self.receipt.exists())
+        self.write_stage('dispatching', backend=dict(self.backend, server_start_ticks='71'))
+        with self.assertRaisesRegex(RuntimeError, 'stage is not verified'):
+            await self.create(self.service, self.request)
+        self.write_stage('dispatching')
+        policy._create_receipt_file(self.receipt, dict(self.identity, version=1, state='closed_before_acceptance',
+                                                      sandbox_id=None, reason_code=None))
+        with self.assertRaises(FileExistsError):
+            await self.create(self.service, self.request)
+        self.assertEqual(self.threads, [])
+        self.assertEqual(self.effects, [])
+
+    async def test_preflight_and_post_dispatch_failures_have_distinct_outcomes(self):
+        self.fail_preflight = True
+        with self.assertRaisesRegex(RuntimeError, 'validation failed'):
+            await self.create(self.service, self.request)
+        self.assertEqual(json.loads(self.receipt.read_bytes())['state'], 'rejected_before_effect')
+        self.assertFalse(self.effects)
+        self.receipt.unlink()
+        self.fail_preflight = False
+        self.fail_after_effect = True
+        self.release.set()
+        with self.assertRaisesRegex(RuntimeError, 'original backend failed'):
+            await self.create(self.service, self.request)
+        self.assertEqual(json.loads(self.receipt.read_bytes()), dict(self.identity, version=1, state='accepted',
+                         sandbox_id=self.sandbox, reason_code='backend_outcome_unknown'))
+
+    async def test_failed_durable_publication_keeps_accepted_and_never_repeats_the_work(self):
+        self.release.set()
+        with patch.object(os, 'replace', side_effect=OSError('fixture publication stopped')):
+            with self.assertRaisesRegex(OSError, 'publication stopped'):
+                await self.create(self.service, self.request)
+        self.assertEqual(json.loads(self.receipt.read_bytes())['state'], 'accepted')
+        self.assertEqual(len(list(self.directory.glob('.*.tmp'))), 1)
+        self.assertEqual(self.effects, ['fixture-original-create'])
+
+    async def test_late_claim_after_retirement_never_starts_creation(self):
+        write = policy._create_receipt_file
+
+        def interleave(file, value):
+            self.write_stage('retired')
+            write(file, value)
+
+        with patch.object(policy, '_create_receipt_file', interleave):
+            with self.assertRaisesRegex(RuntimeError, 'creation is retired'):
+                await self.create(self.service, self.request)
+        self.assertFalse(self.receipt.exists())
+        self.assertEqual(self.effects, [])
 
 
 if __name__ == '__main__':

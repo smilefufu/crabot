@@ -44,7 +44,7 @@ try {
       boot = assertExecutionBootPrepared(install, new ExecutionPlatformBootJournal(executionBootRecoveryFile, assertOwner), binding)
     } else assertExecutionPlatformPrepared(install, binding)
     stage = 'recover_original_platform'
-    return createInstalledLinuxExecutionServices({ root,
+    return createInstalledLinuxExecutionServices({ root, core_id: installed.core_id,
       programs: installed.programs, python, native, registry, uplink, boot,
       qualifyInstallation: async () => (await verifySystemExecutionInstallation(root)).core_id === installed.core_id,
       assertAvailable: (peer, uid, method) => assertExecutionStartupAvailable(peer, uid, method, { registry, inspect: native.inspectProcess, root }),

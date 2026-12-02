@@ -14,10 +14,11 @@ import type { ExecutionControlCreateRequest } from './execution-control-types.js
 
 const roots:string[]=[]
 afterEach(()=>{vi.restoreAllMocks();for(const root of roots.splice(0))fs.rmSync(root,{recursive:true,force:true})})
-function fixture() {
+function fixture(receiptBound=false) {
   const directory=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'crabot-osb-backend-')));fs.chmodSync(directory,0o700);roots.push(directory)
   const record:ExecutionDomainRecord={domain_id:'70000000-0000-4000-8000-000000000001',owner:{instance_id:'a',runtime_id:'one'},execution_id:'work',commitment_id:'commit',sandbox_id:null,state:'preparing',stop_requested:false}
   const sandbox='80000000-0000-4000-8000-000000000001'
+  const binding={boot_id:'b0000000-0000-4000-8000-000000000001',core_id:'a'.repeat(64),server_pid:1402,server_start_ticks:'40120'}
   const role={parent:'crabot-work.slice',cgroup_path:'/crabot.slice/crabot-work.slice',memory_bytes:1024,nano_cpus:100000000,pids:32}
   const plan:OpenSandboxExecutionPlan={version:1,domain_id:record.domain_id,owner:record.owner,execution_id:record.execution_id,commitment_id:record.commitment_id,
     request_json:JSON.stringify({env:{CRABOT_BRIDGE_TOKEN:'a'.repeat(64)}}),workload_uid:62001,workload_gid:62001,roles:{work:{...role},auxiliary:{...role}}}
@@ -27,26 +28,151 @@ function fixture() {
     preparationSettled:vi.fn(()=>true),releasePreparation:vi.fn()}
   const resources:OpenSandboxResources={prepare:vi.fn(async()=>prepared),
     inspect:vi.fn(async actual=>proof(actual)),inspectPreparation:vi.fn(async actual=>({...proof(actual),state:'stopped' as const})),disposePreparation:vi.fn(async()=>{}),
+    verifySandboxObjects:vi.fn(async()=>{}),
     bridgeSocket:vi.fn(()=>'/private/domain/control.sock'),waitBridge:vi.fn(async()=>{}),verifyBridgePeer:vi.fn(async()=>{}),dispose:vi.fn(async()=>{}),reconcile:vi.fn(async()=>{}),
     reclaim:vi.fn(async actual=>({...proof(actual),state:'stopped' as const})),retire:vi.fn(async()=>{})}
   const bridge={write:vi.fn(async()=>{}),read:vi.fn(async()=>({chunks:[],next_offset:0,eof:false,exit_code:null})),close:vi.fn()}
   const connect=vi.spyOn(ExecutionBridgeClient,'connect').mockResolvedValue(bridge as unknown as ExecutionBridgeClient)
-  const unknown=vi.fn(),backend=new ExecutionOpenSandboxBackend(directory,platform as unknown as ExecutionOpenSandboxClient,resources,unknown)
+  const captureServer=vi.fn(()=>binding)
+  const unknown=vi.fn(),backend=new ExecutionOpenSandboxBackend(directory,platform as unknown as ExecutionOpenSandboxClient,resources,unknown,
+    receiptBound?captureServer:undefined)
   let current=true
   const context:ExecutionControlContext={uid:62001,peer:{pid:123,parent:1,owner:'62001',started:'boot:start',executable:'/opt/node'},owner:record.owner,connection_id:'connection',isCurrent:()=>current}
   const request:ExecutionControlCreateRequest={version:1,id:1,generation:'90000000-0000-4000-8000-000000000001',method:'create_domain',execution_id:'work',profile_id:'fixture',workspace_id:'default'}
   const remember=vi.fn((id:string)=>{record.sandbox_id=id;return {...record}})
   const begin=vi.fn()
   const create=async()=>{const prepared=await backend.prepare(context,request);try{return await prepared.create(record,remember,begin)}finally{prepared.releasePreparation()}}
+  const identity={domain_id:record.domain_id,owner:record.owner,execution_id:record.execution_id,
+    commitment_id:record.commitment_id,plan_sha256:createHash('sha256').update(JSON.stringify(plan)+'\n').digest('hex')}
+  const creationFile='creation-'+record.domain_id+'.json',receiptFile='create-receipt-'+record.domain_id+'.json'
   const persist=(phase:'preparing'|'prepared'|'dispatching'='dispatching')=>{
     PrivateExecutionJournal.initialize(directory,'domain-'+record.domain_id+'.json',plan)
-    PrivateExecutionJournal.initialize(directory,'creation-'+record.domain_id+'.json',{version:1,domain_id:record.domain_id,owner:record.owner,execution_id:record.execution_id,
-      commitment_id:record.commitment_id,plan_sha256:createHash('sha256').update(JSON.stringify(plan)+'\n').digest('hex'),phase})
+    PrivateExecutionJournal.initialize(directory,creationFile,receiptBound?{version:2,...identity,phase,backend:binding}:{version:1,...identity,phase})
   }
-  return {directory,record,sandbox,plan,proof,prepared,platform,resources,bridge,connect,unknown,backend,context,request,remember,begin,create,persist,expire:()=>{current=false}}
+  const persistReceipt=(value:Record<string,unknown>)=>PrivateExecutionJournal.initialize(directory,receiptFile,
+    {version:1,...identity,backend:binding,sandbox_id:null,reason_code:null,...value})
+  return {directory,record,sandbox,plan,proof,prepared,platform,resources,bridge,connect,unknown,backend,context,request,remember,begin,create,persist,
+    persistReceipt,creationFile,receiptFile,binding,captureServer,expire:()=>{current=false}}
 }
 
 describe.skipIf(process.platform==='win32')('trusted OpenSandbox lifecycle assembly',()=>{
+  it('requires a matching durable creation receipt before publishing ready or attaching the HTTP ID',async()=>{
+    const missing=fixture(true)
+    await expect(missing.create()).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(missing.remember).not.toHaveBeenCalled();expect(missing.connect).not.toHaveBeenCalled()
+    const complete=fixture(true)
+    complete.platform.createSandbox.mockImplementationOnce(async()=>{
+      complete.persistReceipt({state:'created',sandbox_id:complete.sandbox})
+      return complete.sandbox
+    })
+    await expect(complete.create()).resolves.toBe(complete.sandbox)
+    expect(complete.remember).toHaveBeenCalledOnce()
+  })
+
+  it('attaches the original durable ID after a lost reply only during stop and checks the objects before deletion',async()=>{
+    const f=fixture(true)
+    f.platform.createSandbox.mockImplementationOnce(async()=>{
+      f.persistReceipt({state:'created',sandbox_id:f.sandbox})
+      throw new Error('controlled lost response')
+    })
+    await expect(f.create()).rejects.toThrow('controlled lost response')
+    expect(f.remember).not.toHaveBeenCalled()
+    await f.backend.observe(f.record)
+    expect(f.remember).not.toHaveBeenCalled()
+    f.record.stop_requested=true
+    vi.mocked(f.resources.inspect).mockImplementation(async actual=>({...f.proof(actual),state:'stopped'}))
+    let checked=false
+    vi.mocked(f.resources.verifySandboxObjects).mockImplementation(async actual=>{
+      expect(f.remember).toHaveBeenCalledWith(f.sandbox)
+      expect(actual.sandbox_id).toBe(f.sandbox)
+      checked=true
+    })
+    f.platform.deleteSandbox.mockImplementation(async()=>{expect(checked).toBe(true)})
+    expect(await f.backend.stop(f.record,f.remember)).toMatchObject({sandbox_id:f.sandbox,state:'stopped',creation_settled:true})
+    expect(f.platform.deleteSandbox).toHaveBeenCalledOnce()
+    expect(f.platform.createSandbox).toHaveBeenCalledOnce()
+  })
+
+  it('closes a dispatch with no acceptance only under durable original stop intent',async()=>{
+    const f=fixture(true);f.persist()
+    const receipt=path.join(f.directory,f.receiptFile)
+    expect(await f.backend.observe(f.record)).toMatchObject({creation_settled:false})
+    expect(fs.existsSync(receipt)).toBe(false)
+    expect(await f.backend.stop(f.record,f.remember)).toMatchObject({creation_settled:false})
+    expect(fs.existsSync(receipt)).toBe(false)
+    f.record.stop_requested=true
+    expect(await f.backend.stop(f.record,f.remember)).toMatchObject({creation_settled:true,state:'stopped',sandbox_id:null})
+    expect(JSON.parse(fs.readFileSync(receipt,'utf8'))).toMatchObject({state:'closed_before_acceptance',sandbox_id:null})
+    expect(f.resources.disposePreparation).toHaveBeenCalledOnce();expect(f.platform.deleteSandbox).not.toHaveBeenCalled()
+    f.record.state='stopped'
+    await f.backend.retire(f.record)
+    expect(JSON.parse(fs.readFileSync(path.join(f.directory,f.creationFile),'utf8')).phase).toBe('retired')
+    expect(fs.existsSync(receipt)).toBe(false)
+    expect(await f.backend.prepareResourceReturn(f.record)).toMatchObject({creation_settled:false,resources_reclaimed:false})
+  })
+
+  it('leaves accepted or mismatched original work unsettled without running a destructive operation',async()=>{
+    const accepted=fixture(true);accepted.persist();accepted.record.stop_requested=true
+    accepted.persistReceipt({state:'accepted',reason_code:'backend_outcome_unknown',sandbox_id:accepted.sandbox})
+    expect(await accepted.backend.stop(accepted.record,accepted.remember)).toMatchObject({creation_settled:false})
+    expect(accepted.remember).not.toHaveBeenCalled();expect(accepted.resources.reclaim).not.toHaveBeenCalled()
+    const mismatched=fixture(true);mismatched.persist();mismatched.record.stop_requested=true
+    mismatched.persistReceipt({state:'created',sandbox_id:mismatched.sandbox,backend:{}})
+    await expect(mismatched.backend.stop(mismatched.record,mismatched.remember)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(mismatched.remember).not.toHaveBeenCalled();expect(mismatched.platform.deleteSandbox).not.toHaveBeenCalled()
+  })
+
+  it('refuses dispatch if the verified Server changed during original preparation',async()=>{
+    const f=fixture(true)
+    f.captureServer.mockReturnValueOnce(f.binding).mockReturnValueOnce({...f.binding,server_start_ticks:'40121'})
+    await expect(f.create()).rejects.toThrow('NOT_READY')
+    expect(f.platform.createSandbox).not.toHaveBeenCalled()
+    expect(JSON.parse(fs.readFileSync(path.join(f.directory,f.creationFile),'utf8')).phase).toBe('prepared')
+  })
+
+  it('keeps damaged or unverified receipts out of reclamation',async()=>{
+    const f=fixture(true);f.persist();f.record.stop_requested=true
+    f.persistReceipt({state:'rejected_before_effect',reason_code:'preflight_failed'})
+    const fault=vi.spyOn(fs,'fsyncSync').mockImplementationOnce(()=>{throw new Error('controlled sync failure')})
+    await expect(f.backend.stop(f.record,f.remember)).rejects.toThrow('controlled sync failure')
+    expect(f.resources.reclaim).not.toHaveBeenCalled()
+    fault.mockRestore()
+    expect(await f.backend.stop(f.record,f.remember)).toMatchObject({creation_settled:true,sandbox_id:null,state:'stopped'})
+    expect(f.platform.deleteSandbox).not.toHaveBeenCalled()
+
+    const partial=fixture(true);partial.persist();partial.record.stop_requested=true
+    fs.writeFileSync(path.join(partial.directory,partial.receiptFile),'{',{mode:0o600})
+    await expect(partial.backend.stop(partial.record,partial.remember)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(partial.resources.reclaim).not.toHaveBeenCalled()
+    expect(fs.readFileSync(path.join(partial.directory,partial.receiptFile),'utf8')).toBe('{')
+  })
+
+  it('keeps a valid created receipt when the objects no longer match the original sandbox',async()=>{
+    const f=fixture(true);f.persist();f.record.stop_requested=true
+    f.persistReceipt({state:'created',sandbox_id:f.sandbox})
+    vi.mocked(f.resources.verifySandboxObjects).mockRejectedValueOnce(new Error('foreign objects'))
+    await expect(f.backend.stop(f.record,f.remember)).rejects.toThrow('foreign objects')
+    expect(f.platform.deleteSandbox).not.toHaveBeenCalled();expect(f.resources.reclaim).not.toHaveBeenCalled()
+    expect(fs.existsSync(path.join(f.directory,f.receiptFile))).toBe(true)
+  })
+
+  it('retries receipt retirement only after the retired phase can be synchronized',async()=>{
+    const f=fixture(true);f.persist();f.record.stop_requested=true;f.record.state='stopped'
+    f.persistReceipt({state:'closed_before_acceptance'})
+    const fsync=fs.fsyncSync
+    const fault=vi.spyOn(fs,'fsyncSync').mockImplementation(fd=>{
+      if(fs.fstatSync(fd).isDirectory())throw new Error('controlled retirement sync failure')
+      return fsync(fd)
+    })
+    await expect(f.backend.retire(f.record)).rejects.toThrow('controlled retirement sync failure')
+    expect(fs.existsSync(path.join(f.directory,f.receiptFile))).toBe(true)
+    expect(f.resources.retire).not.toHaveBeenCalled()
+    fault.mockRestore()
+    await f.backend.retire(f.record)
+    expect(f.resources.retire).toHaveBeenCalledOnce()
+    expect(fs.existsSync(path.join(f.directory,f.receiptFile))).toBe(false)
+  })
+
   it('reseals a durable stopped domain before a held credit return without platform deletion or business dispatch',async()=>{
     const f=fixture();f.persist('prepared');f.record.state='stopped';f.record.stop_requested=true
     expect(await f.backend.prepareResourceReturn(f.record)).toMatchObject({state:'stopped',creation_settled:true})

@@ -48,6 +48,18 @@ describe('private fixed OpenSandbox routes',()=>{
     const inspected=connection.container('a'.repeat(64));requests[1].reply(404,{error:'missing'})
     await expect(inspected).resolves.toBeNull()
   })
+  it('finds both possible original objects by sandbox identity on the dedicated engine before deletion',async()=>{
+    const connection=client({maxRequests:1}),checking=connection.sandboxContainers(id)
+    expect(requests[0].options).toMatchObject({socketPath:config.engineSocket,method:'GET'})
+    expect(requests[0].options.path).toContain(encodeURIComponent(JSON.stringify({label:['opensandbox.io/id='+id]})))
+    const work={Id:'a'.repeat(64)},auxiliary={Id:'b'.repeat(64)}
+    requests[0].reply(200,[work])
+    await new Promise<void>(resolve=>setImmediate(resolve))
+    expect(requests[1].options).toMatchObject({socketPath:config.engineSocket,method:'GET'})
+    expect(requests[1].options.path).toContain(encodeURIComponent(JSON.stringify({label:['opensandbox.io/egress-sidecar-for='+id]})))
+    requests[1].reply(200,[auxiliary])
+    await expect(checking).resolves.toEqual([work,auxiliary])
+  })
   it('refuses endpoint substitution and extra credentials outside the private loopback transport',async()=>{
     const connection=client()
     for(const endpoint of ['169.254.169.254:80','127.0.0.1:12/arbitrary','user:pass@127.0.0.1:12','example.com:12']) {

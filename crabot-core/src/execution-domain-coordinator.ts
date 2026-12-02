@@ -16,7 +16,7 @@ export interface PreparedExecutionDomain {
 export interface ExecutionDomainBackend {
   prepare(context: ExecutionControlContext, request: ExecutionControlCreateRequest): Promise<PreparedExecutionDomain>
   observe(record: ExecutionDomainRecord): Promise<ExecutionDomainEvidence>
-  stop(record: ExecutionDomainRecord): Promise<ExecutionDomainEvidence>
+  stop(record: ExecutionDomainRecord, remember: (sandbox_id: string) => ExecutionDomainRecord): Promise<ExecutionDomainEvidence>
   prepareResourceReturn(record: ExecutionDomainRecord): Promise<ExecutionDomainEvidence>
   write(context: ExecutionControlContext, record: ExecutionDomainRecord, data: Buffer): Promise<void>
   read(context: ExecutionControlContext, record: ExecutionDomainRecord, offset: number, max_bytes: number): Promise<ExecutionControlOutput>
@@ -218,10 +218,13 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
   private async stopOriginal(record:ExecutionDomainRecord):Promise<ExecutionDomainRecord> {
     const pending=this.creating.get(key(record.owner.instance_id,record.owner.runtime_id,record.execution_id))
     if(pending)await pending.settled
-    const actual=this.lookup(record.domain_id)!
+    let actual=this.lookup(record.domain_id)!
     if(actual.state==='stopped')return this.retireStopped(actual)
     try {
-      const evidence=await this.backend.stop(actual)
+      const evidence=await this.backend.stop(actual,id=>{
+        actual=this.domains.attachSandbox(actual,id)
+        return actual
+      })
       const result=this.domains.confirmStopped(evidence)
       return await this.retireStopped(result)
     }catch{this.uncertain(actual);throw new ExecutionControlError('OUTCOME_UNKNOWN')}

@@ -244,12 +244,103 @@ def plan(domain_id):
 def validate_request(request):
     if set(request.metadata or {}) != {"crabot.domain_id"}:
         raise RuntimeError("backend request requires an exact protected plan reference")
-    value, _ = plan(request.metadata["crabot.domain_id"])
+    value, digest = plan(request.metadata["crabot.domain_id"])
     expected = type(request).model_validate(json.loads(value["request_json"]))
     actual = request.model_dump(by_alias=True, exclude_none=True)
     actual.pop("metadata", None)
     if expected.model_dump(by_alias=True, exclude_none=True) != actual:
         raise RuntimeError("backend request differs from its protected plan")
+    return value, digest
+
+
+def _creation_peer():
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    fields = Path("/proc/self/stat").read_bytes().rpartition(b") ")[2].split()
+    ticks = fields[19].decode("ascii")
+    core = os.environ.get("CRABOT_EXECUTION_CORE_ID", "")
+    if not _UUID.fullmatch(boot) or not re.fullmatch(r"[a-f0-9]{64}", core) or not re.fullmatch(r"[1-9][0-9]{0,19}", ticks):
+        raise RuntimeError("backend creation peer is not verified")
+    return {"boot_id": boot, "core_id": core, "server_pid": os.getpid(), "server_start_ticks": ticks}
+
+
+def _sync_receipt_directory(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _create_receipt_file(path, value):
+    data = (json.dumps(value, separators=(",", ":")) + "\n").encode("utf-8")
+    if len(data) > 4096:
+        raise RuntimeError("backend creation receipt exceeds its bound")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as file:
+        file.write(data)
+        file.flush()
+        os.fsync(file.fileno())
+
+
+def _creation_phase(directory, identity):
+    stage, _ = _private_json(directory / ("creation-" + identity["domain_id"] + ".json"), 4096)
+    phase = stage.get("phase")
+    if stage != dict(identity, version=2, phase=phase) or phase not in ("dispatching", "retired"):
+        raise RuntimeError("backend creation stage is not verified")
+    return phase
+
+
+def accept_create(request):
+    value, digest = validate_request(request)
+    directory = Path(platform()["plans_directory"])
+    identity = {key: value[key] for key in ("domain_id", "owner", "execution_id", "commitment_id")}
+    identity.update(plan_sha256=digest, backend=_creation_peer())
+    if _creation_phase(directory, identity) != "dispatching":
+        raise RuntimeError("backend creation is retired")
+    path = directory / ("create-receipt-" + identity["domain_id"] + ".json")
+    accepted = dict(identity, version=1, state="accepted", sandbox_id=None, reason_code=None)
+    _create_receipt_file(path, accepted)
+    _sync_receipt_directory(directory)
+    return path, identity, accepted
+
+
+def require_accepted_create(claim):
+    path, identity, accepted = claim
+    if _private_json(path, 4096)[0] != accepted:
+        raise RuntimeError("backend creation receipt changed")
+    if _creation_phase(path.parent, identity) == "retired":
+        # A delayed claimant can only have created this file after retirement unlinked the original receipt.
+        path.unlink()
+        _sync_receipt_directory(path.parent)
+        raise RuntimeError("backend creation is retired")
+
+
+def _publish_create_receipt(claim, state, sandbox_id, reason_code):
+    require_accepted_create(claim)
+    path, _, accepted = claim
+    temporary = path.with_name("." + path.stem + ".tmp")
+    _create_receipt_file(temporary, dict(accepted, state=state, sandbox_id=sandbox_id, reason_code=reason_code))
+    os.replace(temporary, path)
+    _sync_receipt_directory(path.parent)
+
+
+def reject_create(claim):
+    _publish_create_receipt(claim, "rejected_before_effect", None, "preflight_failed")
+
+
+def created(claim, sandbox_id, response_id):
+    if not isinstance(response_id, str) or not _UUID.fullmatch(response_id) or sandbox_id != response_id:
+        raise RuntimeError("backend creation returned a different identity")
+    _publish_create_receipt(claim, "created", sandbox_id, None)
+
+
+def create_outcome_unknown(claim, sandbox_id):
+    if isinstance(sandbox_id, str) and _UUID.fullmatch(sandbox_id):
+        try:
+            _publish_create_receipt(claim, "accepted", sandbox_id, "backend_outcome_unknown")
+        except (OSError, RuntimeError, ValueError):
+            # The original accepted record still cannot prove settlement.
+            pass
 
 
 def bind(metadata, sandbox_id):

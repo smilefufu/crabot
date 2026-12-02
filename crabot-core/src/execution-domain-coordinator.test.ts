@@ -122,6 +122,25 @@ describe.skipIf(process.platform==='win32')('durable real-backend dispatch order
     expect(f.ledger.used()).toEqual({memory_bytes:600,pids:1})
     expect(f.backend.retire).not.toHaveBeenCalled()
   })
+  it('durably binds the original sandbox during stop and waits for actual exit before returning credit',async()=>{
+    const f=fixture()
+    f.create.mockRejectedValueOnce(new Error('lost reply'))
+    await expect(f.coordinator.create(f.context,f.request)).rejects.toThrow('OUTCOME_UNKNOWN')
+    const [original]=f.domains.snapshot().domains
+    expect(original.sandbox_id).toBeNull()
+    vi.mocked(f.backend.stop).mockImplementationOnce(async (record,remember)=>{
+      expect(record.stop_requested).toBe(true)
+      const attached=remember('original-sandbox')
+      expect(JSON.parse(fs.readFileSync(path.join(f.directory,'execution-domains.json'),'utf8')).domains[0].sandbox_id).toBe('original-sandbox')
+      expect(f.ledger.used()).toEqual({memory_bytes:600,pids:1})
+      return {...proof(attached,'stopped'),resources_reclaimed:false}
+    })
+    await expect(f.coordinator.stop(f.context,original)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.ledger.used()).toEqual({memory_bytes:600,pids:1})
+    expect(await f.coordinator.stop(f.context,original)).toMatchObject({sandbox_id:'original-sandbox',state:'stopped'})
+    expect(f.ledger.used()).toEqual({memory_bytes:0,pids:0})
+    expect(f.create).toHaveBeenCalledOnce()
+  })
   it('retires kernel proof anchors only after durable stopped and exact resource return',async()=>{
     const f=fixture(),record=await f.coordinator.create(f.context,f.request)
     vi.mocked(f.backend.retire).mockImplementationOnce(async retired=>{

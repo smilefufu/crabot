@@ -43,7 +43,18 @@ export class ExecutionOpenSandboxClient {
   }
 
   async containers(domain_id:string):Promise<unknown[]> {
-    const filters=encodeURIComponent(JSON.stringify({label:['crabot.domain_id='+this.uuid(domain_id)]}))
+    return this.containersWithLabel('crabot.domain_id='+this.uuid(domain_id))
+  }
+
+  async sandboxContainers(sandbox_id:string):Promise<unknown[]> {
+    const id=this.uuid(sandbox_id)
+    const work=await this.containersWithLabel('opensandbox.io/id='+id)
+    const auxiliary=await this.containersWithLabel('opensandbox.io/egress-sidecar-for='+id)
+    return [...work,...auxiliary]
+  }
+
+  private async containersWithLabel(label:string):Promise<unknown[]> {
+    const filters=encodeURIComponent(JSON.stringify({label:[label]}))
     const response=await this.exchange(true,'/containers/json?all=true&filters='+filters,'GET')
     this.success(response.status,false)
     const value=response.value

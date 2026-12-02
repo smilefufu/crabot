@@ -86,6 +86,7 @@ function fixture() {
     }, profile: () => undefined } }, wire: { control: {}, startup: {} } } as unknown as Parameters<typeof createLinuxExecutionServices>[0]
   const checkPolicy = vi.fn(async () => ({ state: 'ready' as const, reason_codes: [] })), assertOwner = vi.fn()
   const dependencies = { native: { inspectProcess: vi.fn((pid: number) => pid === process.pid ? root : peer), inspectProcessArguments: vi.fn(() => []), inspectPeer: vi.fn(() => peer) },
+    installedCoreId: 'a'.repeat(64),
     registry: { read: () => accounts, verifyAccount: (value: unknown) => value }, qualifyControl: async () => true, qualifyInstallation: async () => false,
     network: { anchor: { ...root, pid: 1400 }, backend: () => ({ engine: { ...root, pid: 1401 }, server: { ...root, pid: 1402 }, uplink: { ...root, pid: 1403, owner: '63001' }, uid: 63001, gid: 63002 }) },
     checkPolicy, assertAvailable: () => {} } as unknown as Parameters<typeof createLinuxExecutionServices>[1]

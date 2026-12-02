@@ -4,7 +4,7 @@ import type { ExecutionResourceBaseline, ExecutionResourceVector } from './execu
 import type { ExecutionControlContext } from './execution-control-dispatch.js'
 import type { ExecutionControlStatus } from './execution-control-types.js'
 import type { ExecutionControlLimits } from './execution-control-server.js'
-import type { LinuxExecutionResourceHelperPolicy } from './execution-opensandbox-types.js'
+import type { LinuxExecutionResourceHelperPolicy, OpenSandboxCreationBinding } from './execution-opensandbox-types.js'
 import { DurableExecutionResourceLedger } from './durable-execution-resource-ledger.js'
 import { DurableExecutionDomainRegistry } from './durable-execution-domain-registry.js'
 import { LinuxExecutionSlots } from './execution-linux-slots.js'
@@ -57,7 +57,7 @@ interface SharedConfiguration {
 }
 export type LinuxExecutionServiceConfiguration = SharedConfiguration & { state_limits: ExecutionPlatformStoreLimits }
 type LegacyConfiguration = SharedConfiguration & { records: { ledger_bytes: number; domain_bytes: number; slot_bytes: number } }
-type Storage = { kind: 'sqlite'; limits: ExecutionPlatformStoreLimits } | { kind: 'legacy'; records: LegacyConfiguration['records'] }
+type Storage = { kind: 'sqlite'; limits: ExecutionPlatformStoreLimits; coreId: string } | { kind: 'legacy'; records: LegacyConfiguration['records'] }
 interface Dependencies {
   native: Native
   registry: { read(): ReadonlyArray<Account>; verifyAccount(account: Account): Pick<Account, 'uid' | 'gid' | 'user' | 'home'> }
@@ -73,10 +73,14 @@ interface Dependencies {
   provisioning?: Pick<ConstructorParameters<typeof LinuxExecutionInstanceProvisioner>[2], 'resolve' | 'prepare' | 'observe'>
   bootRepair?: ReturnType<typeof installedBootInstances.openRepair>
 }
+type InstalledDependencies = Dependencies & { installedCoreId: string }
 
 /** The fixed entrypoint calls this only inside listenExecutionServices' OS-lock factory. Recovery loads, never initializes. */
-export async function createLinuxExecutionServices(configuration: LinuxExecutionServiceConfiguration, dependencies: Dependencies, generation: string, assertOwner: () => void) {
-  return assembleLinuxExecutionServices(configuration, dependencies, generation, assertOwner, { kind: 'sqlite', limits: configuration.state_limits })
+export async function createLinuxExecutionServices(configuration: LinuxExecutionServiceConfiguration, dependencies: InstalledDependencies, generation: string, assertOwner: () => void) {
+  if (!/^[a-f0-9]{64}$/.test(dependencies.installedCoreId)) throw new ExecutionControlError('NOT_READY')
+  return assembleLinuxExecutionServices(configuration, dependencies, generation, assertOwner, {
+    kind: 'sqlite', limits: configuration.state_limits, coreId: dependencies.installedCoreId,
+  })
 }
 
 /** Explicit old research-fixture composition. The fixed product entrypoint does not select JSON persistence. */
@@ -182,6 +186,15 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       account: id => provisionedAccounts.get(id) ?? c.resources.inventory.account(id),
       profile: id => c.resources.inventory.profile(id),
     }, platform, d.native, slots, supervisor)
+    const captureServer = (): OpenSandboxCreationBinding => {
+      const roles = d.network.backend()
+      assertOwner()
+      if (!roles || storage.kind !== 'sqlite' || !network.verifyBackend(roles.engine, roles.server, c.platform.port)) throw new ExecutionControlError('NOT_READY')
+      const start = roles.server.started.split(':')
+      if (start.length !== 2 || start[0] !== c.boot_id) throw new ExecutionControlError('NOT_READY')
+      assertOwner()
+      return { boot_id: c.boot_id, core_id: storage.coreId, server_pid: roles.server.pid, server_start_ticks: start[1] }
+    }
     backend = new ExecutionOpenSandboxBackend(c.plans, platform, resources, record => {
       assertOwner()
       const actual = domains.snapshot().domains.find(r => r.domain_id === record.domain_id)
@@ -189,7 +202,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       domains.markUnknown(actual)
       const held = ledger.snapshot().commitments.find(commitment => commitment.commitment_id === actual.commitment_id)
       if (held && held.state !== 'reserved') ledger.markUnknown(actual)
-    })
+    }, storage.kind === 'sqlite' ? captureServer : undefined)
     const coordinator = new ExecutionDomainCoordinator(ledger, domains, admission, backend, async context => {
       assertOwner()
       if (!stateAvailable()) return { state: 'not_ready', reason_codes: ['STORAGE_UNAVAILABLE'] }

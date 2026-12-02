@@ -98,15 +98,7 @@ export class LinuxExecutionObserver {
     const result=initialEvidence(record)
     try {
       const domain=this.originalDomain(record,plan)
-      if(inventory.length>2)throw new Error('unexpected domain objects')
-      const facts:ContainerFacts[]=[]
-      for(const summary of inventory) {
-        const id=object(summary).Id
-        if(typeof id!=='string'||!/^[a-f0-9]{64}$/.test(id)||facts.some(value=>value.id===id))throw new Error('invalid original engine identity')
-        const actual=await this.platform.container(id)
-        if(actual===null)throw new Error('engine inventory changed')
-        facts.push(this.container(record,plan,id,object(actual)))
-      }
+      const facts=await this.containerFacts(record,plan,inventory)
       const workEmpty=emptyGroup(plan.roles.work),auxEmpty=emptyGroup(plan.roles.auxiliary),domainEmpty=emptyGroup(domain)
       if(facts.every(value=>!value.running)&&workEmpty&&auxEmpty&&domainEmpty) {
         result.state='stopped';result.ownership_verified=true
@@ -122,6 +114,25 @@ export class LinuxExecutionObserver {
       result.state='running';result.ownership_verified=true;result.isolation_verified=true;result.resource_limits_verified=true
       return result
     }catch{return result}
+  }
+
+  async verifySandboxObjects(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan,inventory:ReadonlyArray<unknown>):Promise<void> {
+    this.originalDomain(record,plan)
+    const facts=await this.containerFacts(record,plan,inventory)
+    if(facts.length===2&&facts[0].role===facts[1].role)throw new Error('duplicate domain role')
+  }
+
+  private async containerFacts(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan,inventory:ReadonlyArray<unknown>):Promise<ContainerFacts[]> {
+    if(inventory.length>2)throw new Error('unexpected domain objects')
+    const facts:ContainerFacts[]=[]
+    for(const summary of inventory) {
+      const id=object(summary).Id
+      if(typeof id!=='string'||!/^[a-f0-9]{64}$/.test(id)||facts.some(value=>value.id===id))throw new Error('invalid original engine identity')
+      const actual=await this.platform.container(id)
+      if(actual===null)throw new Error('engine inventory changed')
+      facts.push(this.container(record,plan,id,object(actual)))
+    }
+    return facts
   }
 
   /** Only the unique lifecycle owner can establish that no platform POST was attempted. */

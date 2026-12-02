@@ -41,7 +41,7 @@ def patched_files(source):
             raise ValueError(f"not the pinned stable source: {name}")
         value = content.decode()
         value = replace_once(value, "logger = logging.getLogger(__name__)",
-            "from .crabot_policy import host_config as crabot_host_config, verify as crabot_verify, verify_restore as crabot_verify_restore, bind as crabot_bind, clear as crabot_clear, validate_request as crabot_validate_request, labels as crabot_labels, workload_user as crabot_workload_user\n\nlogger = logging.getLogger(__name__)", name + " import")
+            "from .crabot_policy import host_config as crabot_host_config, verify as crabot_verify, verify_restore as crabot_verify_restore, bind as crabot_bind, clear as crabot_clear, labels as crabot_labels, workload_user as crabot_workload_user\n\nlogger = logging.getLogger(__name__)", name + " import")
         if name == "container_ops.py":
             value = replace_once(value, '                self.docker_client.images.pull(image_uri, **pull_kwargs)',
                 '                raise HTTPException(\n                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,\n                    detail={"code": SandboxErrorCodes.IMAGE_PULL_FAILED,\n                            "message": "Required bundled sandbox image is unavailable or incompatible; repair the installed sandbox payload."},\n                )', "offline-only image availability")
@@ -65,12 +65,60 @@ def patched_files(source):
                 '                    create_kwargs = crabot_host_config("infrastructure", create_kwargs)\n                    container = self.docker_client.containers.create(**create_kwargs)\n                    crabot_verify(container, "infrastructure")', "cache create")
             value = replace_once(value, "                    container.start()", '                    container.start()\n                    crabot_verify(container, "infrastructure", running=True)', "cache start")
         else:
-            value = replace_once(value, "        ensure_metadata_labels(request.metadata)",
-                "        ensure_metadata_labels(request.metadata)\n        crabot_validate_request(request)", "protected create request")
+            value = replace_once(value, "logger = logging.getLogger(__name__)", """from .crabot_policy import (
+    accept_create as crabot_accept_create, require_accepted_create as crabot_require_accepted_create,
+    reject_create as crabot_reject_create, created as crabot_created,
+    create_outcome_unknown as crabot_create_outcome_unknown,
+)
+
+logger = logging.getLogger(__name__)""", "creation receipts")
+            start = "        request = await resolve_sandbox_image_from_request(request)\n"
+            end = "        def _run() -> None:\n"
+            before, after = value.split(start, 1)
+            preflight, tail = (start + after).split(end, 1)
+            preflight = replace_once(preflight, "        ensure_metadata_labels(request.metadata)\n", "", "metadata validation before acceptance")
+            value = (before + "        ensure_metadata_labels(request.metadata)\n        claim = crabot_accept_create(request)\n        try:\n"
+                     + "".join("    " + line if line.strip() else line for line in preflight.splitlines(keepends=True))
+                     + """        except (Exception, asyncio.CancelledError):
+            crabot_reject_create(claim)
+            raise
+
+        def _notify(result=None, error=None):
+            def complete():
+                if future.done():
+                    return
+                if error is None:
+                    future.set_result(result)
+                else:
+                    future.set_exception(error)
+            try:
+                loop.call_soon_threadsafe(complete)
+            except RuntimeError:
+                pass
+
+""" + end + tail)
+            value = replace_once(value, "            auto_created_volumes: list[str] = []\n",
+                "            auto_created_volumes: list[str] = []\n            entered_backend = False\n", "pre-effect boundary")
             value = replace_once(value, "                pvc_inspect_cache, auto_created_volumes = self._validate_volumes(request)",
-                "                crabot_bind(request.metadata, sandbox_id)\n                pvc_inspect_cache, auto_created_volumes = self._validate_volumes(request)", "creation thread plan")
-            value = replace_once(value, "                except RuntimeError:\n                    pass\n\n        Thread(target=_run, daemon=True).start()",
-                "                except RuntimeError:\n                    pass\n            finally:\n                crabot_clear()\n\n        Thread(target=_run, daemon=True).start()", "creation thread cleanup")
+                "                crabot_require_accepted_create(claim)\n                crabot_bind(request.metadata, sandbox_id)\n                entered_backend = True\n                pvc_inspect_cache, auto_created_volumes = self._validate_volumes(request)", "creation thread plan")
+            value = replace_once(value, "                loop.call_soon_threadsafe(future.set_result, result)\n", "", "reply after durable receipt")
+            value = replace_once(value, """                try:
+                    loop.call_soon_threadsafe(future.set_exception, exc)
+                except RuntimeError:
+                    pass
+""", """                if entered_backend:
+                    crabot_create_outcome_unknown(claim, sandbox_id)
+                _notify(error=exc)
+            else:
+                try:
+                    crabot_created(claim, sandbox_id, result.id)
+                except Exception as exc:
+                    _notify(error=exc)
+                else:
+                    _notify(result=result)
+            finally:
+                crabot_clear()
+""", "publish original creation outcome")
             value = replace_once(value, "        self._restore_existing_sandboxes()", "        crabot_verify_restore(self)\n        self._restore_existing_sandboxes()", "restore verification")
         ast.parse(value, filename=name)
         result[path] = value

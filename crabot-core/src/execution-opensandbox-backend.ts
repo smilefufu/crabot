@@ -1,12 +1,12 @@
 import path from 'node:path'
-import { createHash } from 'node:crypto'
 import type { ExecutionControlContext } from './execution-control-dispatch.js'
 import type { ExecutionControlCreateRequest, ExecutionControlOutput } from './execution-control-types.js'
 import type { ExecutionDomainBackend, PreparedExecutionDomain } from './execution-domain-coordinator.js'
 import type { ExecutionDomainEvidence, ExecutionDomainRecord } from './execution-domain-types.js'
 import type { ExecutionResourceVector } from './execution-resource-types.js'
-import type { OpenSandboxCreationRecord, OpenSandboxExecutionPlan } from './execution-opensandbox-types.js'
+import type { OpenSandboxCreationBinding, OpenSandboxCreationRecord, OpenSandboxExecutionPlan } from './execution-opensandbox-types.js'
 import { PrivateExecutionJournal } from './private-execution-journal.js'
+import { OpenSandboxCreationJournal, sameOpenSandboxCreationBinding, validOpenSandboxCreationBinding } from './execution-opensandbox-creation.js'
 import { ExecutionOpenSandboxClient } from './execution-opensandbox-client.js'
 import { ExecutionBridgeClient } from './execution-bridge-client.js'
 import { controlErrorCode, controlUuid, ExecutionControlError } from './execution-control-protocol.js'
@@ -22,6 +22,7 @@ export interface PreparedOpenSandboxResources {
 export interface OpenSandboxResources {
   prepare(context:ExecutionControlContext,request:ExecutionControlCreateRequest):Promise<PreparedOpenSandboxResources>
   inspect(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan,containers:ReadonlyArray<unknown>):Promise<ExecutionDomainEvidence>
+  verifySandboxObjects(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<void>
   inspectPreparation(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<ExecutionDomainEvidence>
   disposePreparation(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<void>
   bridgeSocket(record:ExecutionDomainRecord):string
@@ -33,14 +34,16 @@ export interface OpenSandboxResources {
   retire(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<void>
 }
 interface Creation {active:boolean;owned:boolean;attempted:boolean;settled:boolean;preparationSettled():boolean}
-type StopStage='verify_plan'|'observe_preparation'|'reconcile_slot'|'dispose_preparation'
-  |'delete_sandbox'|'observe_exit'|'dispose_volumes'|'reclaim_slot'
+type StopStage='verify_plan'|'observe_creation'|'observe_preparation'|'reconcile_slot'|'dispose_preparation'
+  |'verify_created_sandbox'|'delete_sandbox'|'observe_exit'|'dispose_volumes'|'reclaim_slot'
 
 function reportUnsettledStop(record:ExecutionDomainRecord,stage:StopStage,error?:unknown):void {
   const code=error instanceof ExecutionControlError&&controlErrorCode(error.code)?error.code:'OUTCOME_UNKNOWN'
   const domain=controlUuid(record.domain_id)?record.domain_id:'unknown'
+  const hint=stage==='observe_creation'?'请管理员检查专用 OpenSandbox 和原创建回执，待原结果可核验后重试停止。'
+    :'请核对原停止记录和实际资源状态。'
   try {
-    console.warn('[crabot-execution] 工作域停止尚未确认。domain='+domain+' stage='+stage+' code='+code+'。请核对原停止记录和实际资源状态。')
+    console.warn('[crabot-execution] 工作域停止尚未确认。domain='+domain+' stage='+stage+' code='+code+'。'+hint)
   } catch { /* Diagnostic output does not determine settlement. */ }
 }
 
@@ -52,7 +55,8 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
   private readonly creations=new Map<string,Creation>()
 
   constructor(private readonly plans:string,private readonly platform:ExecutionOpenSandboxClient,private readonly resources:OpenSandboxResources,
-    private readonly unknown:(record:ExecutionDomainRecord)=>void) {}
+    private readonly unknown:(record:ExecutionDomainRecord)=>void,
+    private readonly captureServer?:()=>OpenSandboxCreationBinding) {}
 
   async prepare(context:ExecutionControlContext,request:ExecutionControlCreateRequest):Promise<PreparedExecutionDomain> {
     this.assertOpen()
@@ -72,20 +76,27 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
         if(bytes.length>65536)throw new ExecutionControlError('NOT_READY')
         const body=JSON.parse(plan.request_json)
         if(body.metadata!==undefined)throw new ExecutionControlError('NOT_READY')
+        const server=this.captureServer?.()
+        if(this.captureServer&&(!server||!validOpenSandboxCreationBinding(server)))throw new ExecutionControlError('NOT_READY')
+        const creator=new OpenSandboxCreationJournal(this.plans,plan)
         PrivateExecutionJournal.initialize(this.plans,this.filename(record),plan)
-        const stage:OpenSandboxCreationRecord={version:1,domain_id:record.domain_id,owner:{...record.owner},execution_id:record.execution_id,
-          commitment_id:record.commitment_id,plan_sha256:this.planHash(plan),phase:'preparing'}
-        PrivateExecutionJournal.initialize(this.plans,this.creationFilename(record),stage)
+        const journal=creator.initialize(server),stage=journal.initial
         creation.owned=true
-        const journal=new PrivateExecutionJournal<OpenSandboxCreationRecord>(this.plans,this.creationFilename(record),4096)
         begin()
         await prepared.materialize(record,plan)
         journal.write({...stage,phase:'prepared'})
         this.assertOpen()
         if(!context.isCurrent())throw new ExecutionControlError('STALE_INSTANCE')
-        journal.write({...stage,phase:'dispatching'})
+        if(stage.version===2&&!sameOpenSandboxCreationBinding(stage.backend,this.captureServer!()))throw new ExecutionControlError('NOT_READY')
+        const dispatch={...stage,phase:'dispatching' as const}
+        journal.write(dispatch)
         creation.attempted=true
         const sandbox=await this.platform.createSandbox({...body,metadata:{'crabot.domain_id':record.domain_id}})
+        if(dispatch.version===2) {
+          const receipt=creator.receipt(dispatch)
+          if(receipt?.initial.state!=='created'||receipt.initial.sandbox_id!==sandbox)throw new ExecutionControlError('OUTCOME_UNKNOWN')
+          receipt.confirmDurable()
+        }
         creation.settled=true
         const attached=remember(sandbox)
         if(attached.stop_requested||!context.isCurrent())return sandbox
@@ -106,24 +117,44 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
 
   async observe(record:ExecutionDomainRecord):Promise<ExecutionDomainEvidence> {
     const plan=this.load(record)
-    const stage=this.creation(record,plan)
-    const settled=this.creationSettled(record,stage)
+    const creator=new OpenSandboxCreationJournal(this.plans,plan),stage=creator.load(record).initial
+    if(stage.phase==='retired')return this.uncertain(record)
+    let settled=this.creationSettled(record,stage)
     if(this.preDispatch(record,stage)) {
       if(!settled)return this.uncertain(record)
       return {...await this.resources.inspectPreparation(record,plan),creation_settled:true}
+    }
+    if(stage.version===2) {
+      const receipt=creator.receipt(stage)?.initial
+      if(receipt?.state!=='created'||receipt.sandbox_id!==record.sandbox_id)return this.uncertain(record)
+      settled=true
     }
     const containers=await this.platform.containers(record.domain_id)
     const evidence=await this.resources.inspect(record,plan,containers)
     return {...evidence,creation_settled:settled}
   }
 
-  async stop(record:ExecutionDomainRecord):Promise<ExecutionDomainEvidence> {
+  async stop(record:ExecutionDomainRecord,remember?:(sandbox_id:string)=>ExecutionDomainRecord):Promise<ExecutionDomainEvidence> {
     let stage:StopStage='verify_plan'
     try {
       const plan=this.load(record)
-      const creation=this.creation(record,plan)
-      const preparing=this.preDispatch(record,creation)
-      const settled=this.creationSettled(record,creation)
+      const creator=new OpenSandboxCreationJournal(this.plans,plan),creation=creator.load(record).initial
+      if(creation.phase==='retired')return this.uncertain(record)
+      let preparing=this.preDispatch(record,creation),settled=this.creationSettled(record,creation)
+      if(creation.version===2&&!preparing) {
+        stage='observe_creation'
+        const receipt=this.stopReceipt(record,creator,creation,true)
+        if(!receipt) {
+          reportUnsettledStop(record,stage)
+          return this.uncertain(record)
+        }
+        if(receipt.state!=='created')preparing=true
+        else if(record.sandbox_id===null) {
+          if(!remember)return this.uncertain(record)
+          record=remember(receipt.sandbox_id)
+        }
+        settled=true
+      }
       if(preparing) {
         if(!settled) {
           reportUnsettledStop(record,'observe_preparation')
@@ -136,6 +167,10 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
       } else {
         stage='reconcile_slot'
         if(settled)await this.resources.reconcile(record,plan)
+        if(creation.version===2&&record.sandbox_id) {
+          stage='verify_created_sandbox'
+          await this.resources.verifySandboxObjects(record,plan)
+        }
         stage='delete_sandbox'
         if(record.sandbox_id)await this.platform.deleteSandbox(record.sandbox_id)
         stage='observe_exit'
@@ -162,15 +197,25 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
     if(record.state!=='stopped')throw new ExecutionControlError('NOT_READY')
     let plan:OpenSandboxExecutionPlan
     try{plan=this.load(record)}catch(error){if(record.sandbox_id===null&&(error as NodeJS.ErrnoException).code==='ENOENT')return;throw error}
-    this.creation(record,plan)
+    const creator=new OpenSandboxCreationJournal(this.plans,plan),journal=creator.load(record),stage=journal.initial
+    const receipt=stage.version===2?creator.receipt(stage):undefined
+    if(receipt&&(receipt.initial.state==='accepted'||receipt.initial.sandbox_id!==record.sandbox_id))throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    if(stage.version===2) {
+      if(stage.phase!=='retired')journal.write({...stage,phase:'retired'})
+      else journal.confirmDurable()
+    }
     await this.resources.retire(record,plan)
+    receipt?.remove()
     this.creations.delete(record.domain_id)
   }
 
   async prepareResourceReturn(record:ExecutionDomainRecord):Promise<ExecutionDomainEvidence> {
     if(record.state!=='stopped')throw new ExecutionControlError('NOT_READY')
-    const plan=this.load(record),stage=this.creation(record,plan)
-    if(!this.creationSettled(record,stage))return this.uncertain(record)
+    const plan=this.load(record)
+    const creator=new OpenSandboxCreationJournal(this.plans,plan),stage=creator.load(record).initial
+    if(stage.phase==='retired')return this.uncertain(record)
+    const settled=stage.version===2&&!this.preDispatch(record,stage) ? !!this.stopReceipt(record,creator,stage,false) : this.creationSettled(record,stage)
+    if(!settled)return this.uncertain(record)
     await this.resources.reconcile(record,plan)
     return {...await this.resources.reclaim(record,plan),creation_settled:true}
   }
@@ -224,18 +269,16 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
     if(!controlUuid(record.domain_id))throw new ExecutionControlError('UNAUTHORIZED')
     return 'domain-'+record.domain_id+'.json'
   }
-  private creationFilename(record:ExecutionDomainRecord):string {
-    this.filename(record)
-    return 'creation-'+record.domain_id+'.json'
-  }
-  private planHash(plan:OpenSandboxExecutionPlan):string {return createHash('sha256').update(JSON.stringify(plan)+'\n').digest('hex')}
-  private creation(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):OpenSandboxCreationRecord {
-    const value=new PrivateExecutionJournal<OpenSandboxCreationRecord>(this.plans,this.creationFilename(record),4096).initial
-    if(!value||Object.keys(value).sort().join(',')!=='commitment_id,domain_id,execution_id,owner,phase,plan_sha256,version'
-      ||value.version!==1||value.domain_id!==record.domain_id||value.owner?.instance_id!==record.owner.instance_id||value.owner.runtime_id!==record.owner.runtime_id
-      ||Object.keys(value.owner).sort().join(',')!=='instance_id,runtime_id'||value.execution_id!==record.execution_id||value.commitment_id!==record.commitment_id
-      ||value.plan_sha256!==this.planHash(plan)||!['preparing','prepared','dispatching'].includes(value.phase)
-      ||value.phase!=='dispatching'&&record.sandbox_id!==null)throw new ExecutionControlError('OUTCOME_UNKNOWN')
+  private stopReceipt(record:ExecutionDomainRecord,creator:OpenSandboxCreationJournal,stage:Extract<OpenSandboxCreationRecord,{version:2}>,stopping:boolean) {
+    const local=this.creations.get(record.domain_id)
+    if(local?.active&&!local.settled)return
+    const recovering=stopping&&record.stop_requested&&record.sandbox_id===null
+    let journal=creator.receipt(stage)
+    if(!journal&&recovering)journal=creator.closeBeforeAcceptance(stage)
+    if(!journal||journal.initial.state==='accepted')return
+    const value=journal.initial
+    if(!recovering&&record.sandbox_id!==value.sandbox_id)throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    journal.confirmDurable()
     return value
   }
   private creationSettled(record:ExecutionDomainRecord,stage:OpenSandboxCreationRecord):boolean {

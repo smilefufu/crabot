@@ -30,15 +30,29 @@ export interface OpenSandboxPlatformPolicy {
   object_capacity_file: string
 }
 
-export interface OpenSandboxCreationRecord {
-  version: 1
+interface OpenSandboxCreationIdentity {
   domain_id: string
   owner: ExecutionResourceOwner
   execution_id: string
   commitment_id: string
   plan_sha256: string
-  phase: 'preparing' | 'prepared' | 'dispatching'
 }
+export interface OpenSandboxCreationBinding {
+  boot_id: string
+  core_id: string
+  server_pid: number
+  server_start_ticks: string
+}
+export type OpenSandboxCreationRecord = OpenSandboxCreationIdentity & (
+  | { version: 1; phase: 'preparing' | 'prepared' | 'dispatching' }
+  | { version: 2; phase: 'preparing' | 'prepared' | 'dispatching' | 'retired'; backend: OpenSandboxCreationBinding }
+)
+export type OpenSandboxCreateReceipt = OpenSandboxCreationIdentity & { version: 1; backend: OpenSandboxCreationBinding } & (
+  | { state: 'accepted' | 'closed_before_acceptance'; sandbox_id: null; reason_code: null }
+  | { state: 'accepted'; sandbox_id: string; reason_code: 'backend_outcome_unknown' }
+  | { state: 'created'; sandbox_id: string; reason_code: null }
+  | { state: 'rejected_before_effect'; sandbox_id: null; reason_code: 'preflight_failed' }
+)
 
 export interface LinuxExecutionResourceLease {
   lease_id: string

@@ -15,6 +15,7 @@ try:
     os.environ.update({'PATH': str(ROOT / '.execution-runtime/bin') + ':/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8',
                        'HOME': str(STATE), 'DOCKER_HOST': 'unix:///run/crabot-execution-engine/engine.sock',
                        'SANDBOX_CONFIG_PATH': str(STATE / 'server.toml'), 'CRABOT_EXECUTION_PLATFORM': str(STATE / 'platform.json'),
+                       'CRABOT_EXECUTION_CORE_ID': ROOT.name,
                        'PYTHONDONTWRITEBYTECODE': '1'})
     # Upstream logging can contain exception/request bodies. Only fixed bootstrap diagnostics reach the journal.
     logging.disable(logging.CRITICAL)

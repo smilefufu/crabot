@@ -120,7 +120,7 @@ export class LinuxExecutionResources implements OpenSandboxResources {
   private readonly reservations=new Set<string>()
   private readonly preparationScopes=new Map<string,PreparationScope>()
   constructor(private readonly installation:FixedLinuxInstallation,private readonly inventory:LinuxExecutionInventory,
-    platform:ExecutionOpenSandboxClient,native:NativeInspector,private readonly slots:LinuxExecutionSlots,
+    private readonly platform:ExecutionOpenSandboxClient,native:NativeInspector,private readonly slots:LinuxExecutionSlots,
     private readonly supervisor:LinuxExecutionResourceSupervisor) {
     this.root();protectedDirectory(installation.runtime_directory)
     if(!slots||!supervisor)throw new ExecutionControlError('NOT_READY')
@@ -226,11 +226,18 @@ export class LinuxExecutionResources implements OpenSandboxResources {
       if(containers.length!==0)throw new ExecutionControlError('OUTCOME_UNKNOWN')
       return this.stoppedEvidence(record)
     }
-    await this.supervisor.verifyActive(record)
-    const roles=[linuxExecutionDomainLimit(plan),plan.roles.work,plan.roles.auxiliary],facts=await this.unitFacts(roles)
-    for(const role of roles)this.transientUnit(role,facts.get(role.parent)!)
+    await this.verifyActiveRoles(record,plan)
     const evidence=await this.observer.inspect(record,plan,containers)
     return {...evidence,resources_reclaimed:false,resource_floor:null}
+  }
+  async verifySandboxObjects(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<void> {
+    this.root()
+    this.originalSlot(record,plan)
+    if(record.sandbox_id===null)throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    const objects=await this.platform.sandboxContainers(record.sandbox_id)
+    if(!objects.length)return
+    await this.verifyActiveRoles(record,plan)
+    await this.observer.verifySandboxObjects(record,plan,objects)
   }
   async inspectPreparation(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan) {
     this.root()
@@ -334,6 +341,11 @@ export class LinuxExecutionResources implements OpenSandboxResources {
   }
 
   private roles(plan:OpenSandboxExecutionPlan):ExecutionBackendRoleLimit[] {return [plan.roles.work,plan.roles.auxiliary,linuxExecutionDomainLimit(plan)]}
+  private async verifyActiveRoles(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<void> {
+    await this.supervisor.verifyActive(record)
+    const roles=[linuxExecutionDomainLimit(plan),plan.roles.work,plan.roles.auxiliary],facts=await this.unitFacts(roles)
+    for(const role of roles)this.transientUnit(role,facts.get(role.parent)!)
+  }
   private async collectRoles(plan:OpenSandboxExecutionPlan,scope:PreparationScope):Promise<void> {
     const roles=this.roles(plan)
     const pending=roles.filter(role=>!this.unitCollected(role))

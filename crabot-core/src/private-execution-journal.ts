@@ -32,7 +32,7 @@ function openRecord(directory: string, file: string, maxBytes: number): number {
   } catch (error) { fs.closeSync(fd); throw error }
 }
 
-function load<T>(directory: string, file: string, maxBytes: number): { snapshot: T; sha256: string } {
+function load<T>(directory: string, file: string, maxBytes: number, sync = false): { snapshot: T; sha256: string } {
   const fd = openRecord(directory, file, maxBytes)
   try {
     const bytes = Buffer.alloc(maxBytes+1)
@@ -40,6 +40,7 @@ function load<T>(directory: string, file: string, maxBytes: number): { snapshot:
     while (length < bytes.length && (read = fs.readSync(fd, bytes, length, bytes.length-length, null)) > 0) length += read
     if (length > maxBytes) throw new Error('Execution journal record exceeds its byte limit')
     const content = bytes.subarray(0, length)
+    if (sync) fs.fsyncSync(fd)
     return { snapshot: JSON.parse(content.toString('utf8')), sha256: createHash('sha256').update(content).digest('hex') }
   } finally { fs.closeSync(fd) }
 }
@@ -71,7 +72,7 @@ export class PrivateExecutionJournal<T> {
     const temporary=path.join(this.directory,'.'+this.file+'.'+randomUUID()+'.tmp')
     let created=false
     try {
-      if(load<T>(this.directory,this.file,this.maxBytes).sha256!==this.recordHash)throw new Error('Execution journal changed outside its owner')
+      this.requireCurrent()
       const bytes=Buffer.from(JSON.stringify(snapshot)+'\n')
       if(bytes.length>this.maxBytes)throw new Error('Execution journal exceeds byte limit')
       const fd=fs.openSync(temporary,fs.constants.O_WRONLY|fs.constants.O_CREAT|fs.constants.O_EXCL|fs.constants.O_NOFOLLOW,0o600)
@@ -83,6 +84,21 @@ export class PrivateExecutionJournal<T> {
     }finally{
       if(created)try{fs.unlinkSync(temporary)}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error}
     }
+  }
+
+  confirmDurable(): void {
+    this.requireCurrent(true)
+    syncDirectory(this.directory)
+  }
+
+  remove(): void {
+    this.requireCurrent()
+    fs.unlinkSync(path.join(this.directory, this.file))
+    syncDirectory(this.directory)
+  }
+
+  private requireCurrent(sync = false): void {
+    if (load<T>(this.directory, this.file, this.maxBytes, sync).sha256 !== this.recordHash) throw new Error('Execution journal changed outside its owner')
   }
 }
 
