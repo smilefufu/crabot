@@ -1,5 +1,24 @@
 # Crabot 项目进度
 
+### 桌面包 desktop.41-local 构建并部署本机（2026-12-02，main `536d1f5e`，已安装）
+
+- 内容：包含 PR #274（脚本计划 `deliver_condition` 条件投递）与 PR #273（工作看板日常清洁与空闲复盘聚焦）。
+- 构建：`0.1.0-desktop.41-local` 未签名单层候选，EXE 564,694,380 字节，SHA-256 `debff8d225ac1356a8aeb928522ef942c8760119cb971b82b6fd8d40bbee4b41`，位于 `.desktop-build/manual-41/installer-dist/distribution/`；stage-core 记录 commit `536d1f5e`、`source_dirty=false`。
+- 安装验证：`crabot stop` 后按精确 PID 结束 4 个残留 GUI，`/S` 静默安装成功；`program/core/core-release.json` 为 41；GUI 启动后 admin/agent/memory/slack 四模块 running/healthy、PID 稳定，Admin UI HTTP 200；安装后的 agent dist 含 `work_item_ids`/`buildIdleReviewSummary`，admin dist、web bundle 与 CLI `schedule.js` 含 `deliver_condition`；无新增 `promoted-exit registry update failed`（历史计数保持 284，最后一条仍为 11-29）。
+
+### 脚本计划任务条件投递（2026-12-02，PR #274，已合并，已部署 desktop.41-local）
+
+- `deliver_condition?: 'always' | 'non_empty' | 'on_error'`：`deliver_result=false` 时禁止非 `always`；缺省按 `always` 归一化。`non_empty` 在成功且 stdout 仅空白时跳过投递；`on_error` 仅在 failed/interrupted 投递。跳过时 trace 记 `delivery_skipped`，不生成 `schedule_result_delivery` span、不唤醒 Manager。
+- 覆盖 Admin 校验、Agent `handleTriggerSchedule`、Manager `create_schedule`/`update_schedule`、CLI `--deliver-condition`、Web「结果投递」下拉。
+- 协议：Admin v0.5.13、Agent v3.23.7；spec `2026-12-02-schedule-script-deliver-condition-design.md`（`crabot-docs` `745c3dc`）。
+- 验证：`schedule-script-runner.test.ts`、`rpc-handlers.test.ts`、`crabot-info.test.ts`、CLI `schedule.test.ts`、`ScheduleList.test.tsx` 及 Web build 通过。
+
+### 工作看板日常清洁与空闲复盘聚焦（2026-12-02，PR #273，已合并，已部署 desktop.41-local）
+
+- `workboard_idle_review` transient prompt 注入客观计数与 Top-10 超期（≥1h）只读索引，明确静默收口；`inspect_workboard` 新增 active-only `detail=full|summary`、`sort=oldest_updated`、`work_item_ids`（1..20 UUID，互斥 query/page/page_size/summary）；`acknowledgeWorkItemReads` 只清匹配项的 read fence；active 条目 ≥30 时 `create_work_item` 附 `system_reminder`。
+- 协议：Agent v3.23.5；spec `2026-12-02-workboard-daily-hygiene-and-idle-review-design.md`（`crabot-docs` `7a821f9`）。
+- 验证：`workboard-tools.test.ts`、`idle-review.test.ts`、`registry.test.ts`、`loop.test.ts`、`loop-trace.test.ts`、`restart-resume.test.ts`、`guidance/catalog.test.ts` 通过；7 案例 `deepseek-flash` A/B 重放通过。
+
 ### 桌面包 desktop.40-local 构建并部署本机（2026-12-02，main `8d50a9af`，已安装）
 
 - 内容：包含 PR #272（每日反思有界确定性取证与 72h 周期切片 CAS）、`11ec8717`（反思 WORKER_ACTION_TOOLS 补 `respond_to_worker_ui`/`resolve_worker_turn`）、`71aebf51`（`inspect_project_docs` 请求与历史 O(N²) 扫描消除）、`b9e5b611`（trace/receipt/registry 事件循环卡顿与 Windows 孤儿 tail.exe）、`8d50a9af`（重试阶段 LLM 配置热更丢失）。
