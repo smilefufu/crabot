@@ -25,6 +25,8 @@ import {
   type GetExecutionProtectionStatusParams,
   type GetExecutionProtectionStatusResult,
   isExecutionProtectionStatus,
+  parseManagedDesktopRequest,
+  type ManagedDesktopResult,
   type ModuleId,
   type ModuleDefinition,
   type ModuleInfo,
@@ -108,6 +110,7 @@ import {
   runtimeToResolved,
 } from './types.js'
 import { PortAllocator } from './port-allocator.js'
+import { ExecutionManagedDesktopAdmin } from './execution-managed-desktop-admin.js'
 import { MemoryPipeChannel } from './memory-pipe.js'
 import { scheduleRestart } from './restart-policy.js'
 import { checkDiskLow } from './disk-watcher.js'
@@ -469,6 +472,7 @@ export class ModuleManager {
   private readonly observeExecutionProtection?: () => Promise<ExecutionProtectionStatus>
   private readonly agentMcpDomains?: import('./execution-agent-mcp-registry.js').ExecutionAgentMcpRegistry
   private readonly agentMcpBroker?: import('./execution-agent-mcp-broker.js').ExecutionAgentMcpBroker
+  private readonly managedDesktopAdmin?: ExecutionManagedDesktopAdmin
   private readonly agentScheduleBroker?: import('./execution-agent-schedule-broker.js').ExecutionAgentScheduleBroker
   private readonly agentBuiltinShellBroker?: import('./execution-agent-builtin-shell-broker.js').ExecutionAgentBuiltinShellBroker
   private readonly agentBuiltinFileBroker?: import('./execution-agent-builtin-file-broker.js').ExecutionAgentBuiltinFileBroker
@@ -484,6 +488,7 @@ export class ModuleManager {
     this.observeExecutionProtection = options.observeExecutionProtection
     this.agentMcpDomains = options.agentMcpDomains
     this.agentMcpBroker = options.agentMcpBroker
+    this.managedDesktopAdmin = this.agentMcpBroker && new ExecutionManagedDesktopAdmin(this.agentMcpBroker, dataDir)
     this.agentScheduleBroker = options.agentScheduleBroker
     this.agentBuiltinShellBroker = options.agentBuiltinShellBroker
     this.agentBuiltinFileBroker = options.agentBuiltinFileBroker
@@ -532,6 +537,7 @@ export class ModuleManager {
     this.registerMethod('verify_core_agent_runtime', this.handleVerifyCoreAgentRuntime.bind(this))
     this.registerMethod('verify_execution_ready', this.handleVerifyExecutionReady.bind(this))
     this.registerMethod('get_execution_protection_status', this.handleGetExecutionProtectionStatus.bind(this))
+    this.registerMethod('managed_desktop', this.handleManagedDesktop.bind(this))
     this.registerMethod('agent_mcp', this.handleAgentMcp.bind(this))
     this.registerMethod('agent_schedule_script', this.handleAgentScheduleScript.bind(this))
     this.registerMethod('agent_builtin_shell', this.handleAgentBuiltinShell.bind(this))
@@ -680,7 +686,8 @@ export class ModuleManager {
       if (!handler) throw new RuntimeRpcError(GlobalErrorCode.METHOD_NOT_FOUND, `Method "${call.method}" not found`)
       return handler(call.params, { authorizationBearer: call.metadata?.authorizationBearer,
         ...(runtimeChild && (call.method === 'agent_mcp' || call.method === 'agent_schedule_script' || call.method === 'agent_builtin_shell'
-          || call.method === 'agent_builtin_file' || call.method === 'get_execution_protection_status') ? { runtimeChild } : {}),
+          || call.method === 'agent_builtin_file' || call.method === 'get_execution_protection_status'
+          || call.method === 'managed_desktop') ? { runtimeChild } : {}),
       })
     }
     const runtime = Array.from(this.modules.values()).find(module => module.port === call.target)
@@ -936,6 +943,38 @@ export class ModuleManager {
     if (!broker) throw Object.assign(new Error('Original direct Agent IPC is required'), { code: 'FORBIDDEN' })
     const { state, current, workAllowed } = this.agentExecutionCaller(context)
     return broker.call(state, params, current, workAllowed)
+  }
+
+  private desktopRuntime(moduleId: 'admin-web' | 'crabot-agent', child?: ChildProcess) {
+    const verifyState = this.pinMcpStatusChild(moduleId, moduleId === 'admin-web' ? 'admin' : 'agent', child)
+    const original = child && this.childStates.get(child)
+    const identity = original?.mcpIdentity
+    const forbidden = () => new RuntimeRpcError('FORBIDDEN', 'The original protected desktop runtime is required')
+    if (!child?.pid || !original || !identity) throw forbidden()
+    const pid = child.pid
+    const native = require('../../scripts/lib/process-identity.cjs')
+    const assertCurrent = (): void => {
+      verifyState()
+      let sameProcess = false
+      try { sameProcess = native.sameProcess(identity, native.inspectProcess(pid)) } catch { /* Fail closed. */ }
+      if (!sameProcess) throw forbidden()
+    }
+    assertCurrent()
+    return { original, assertCurrent }
+  }
+
+  private async handleManagedDesktop(params: unknown, context?: RpcHandlerContext): Promise<ManagedDesktopResult> {
+    const desktop = this.managedDesktopAdmin
+    if (!desktop) throw new RuntimeRpcError('NOT_READY', 'Managed desktop protection is unavailable')
+    const admin = this.desktopRuntime('admin-web', context?.runtimeChild)
+    const request = parseManagedDesktopRequest(params)
+    if (request.operation !== 'prepare') return desktop.call(request, admin)
+    if (!this.assertExecutionReady || this.managementOnly) throw new RuntimeRpcError('NOT_READY', 'Execution protection is unavailable')
+    const agent = this.desktopRuntime('crabot-agent', this.processes.get('crabot-agent'))
+    this.assertWorkspaceStartAllowed('crabot-agent')
+    await this.assertExecutionReady()
+    this.assertWorkspaceStartAllowed('crabot-agent')
+    return desktop.call(request, admin, { agent: agent.original, current: agent.assertCurrent })
   }
 
   private async handleAgentScheduleScript(params: unknown, context?: RpcHandlerContext): Promise<import('crabot-shared').AgentScheduleScriptResult> {
@@ -5275,11 +5314,11 @@ export class ModuleManager {
       logEnded: false,
     }
     this.childStates.set(proc, childState)
-    if (this.agentMcpBroker && moduleId === 'crabot-agent') {
+    if (this.agentMcpBroker && (moduleId === 'crabot-agent' || moduleId === 'admin-web')) {
       try {
         const identity = require('../../scripts/lib/process-identity.cjs').inspectProcess(proc.pid)
         if (identity?.parent === process.pid) childState.mcpIdentity = Object.freeze({ ...identity })
-      } catch { /* Missing native birth keeps this Agent's MCP interface closed. */ }
+      } catch { /* Missing native birth leaves the corresponding execution interface closed. */ }
     }
     admitRuntime()
 
@@ -5609,6 +5648,7 @@ export class ModuleManager {
     const runtime = this.modules.get(state.moduleId)
     const bearer = this.runtimeBearers.get(state.moduleId)
     if (bearer && bearer.child === state.child) bearer.revoked = true
+    if (state.moduleId === 'admin-web') this.managedDesktopAdmin?.retireAdmin(state)
     if (state.moduleId === 'crabot-agent') {
       this.agentMcpBroker?.revokeDesktopPreparation(state)
       this.agentMcpDomains?.revokeOwner(state)

@@ -5,6 +5,8 @@ import { pathToFileURL } from 'node:url'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { ExecutionProtectionStatus } from 'crabot-shared'
 import ModuleManager from './index.js'
+import { ExecutionAgentMcpBroker } from './execution-agent-mcp-broker.js'
+import { ExecutionAgentMcpRegistry } from './execution-agent-mcp-registry.js'
 
 const status: ExecutionProtectionStatus = {
   deployment_mode: 'system', state: 'not_ready', reason_codes: ['PRIOR_RUNTIME_UNSETTLED'],
@@ -52,6 +54,25 @@ it('requires the directly bound child and accepts only an empty request', async 
   expect(f.observe).not.toHaveBeenCalled()
 })
 
+it('admits desktop RPC only from the original native Admin on its direct IPC', async () => {
+  const f = fixture()
+  const native = require('../../scripts/lib/process-identity.cjs')
+  const call = vi.fn(async () => ({ state: 'idle' }))
+  f.manager.managedDesktopAdmin = { call }
+  f.manager.runtimePeers.set(f.child, {})
+  Object.assign(f.state, { mcpIdentity: native.inspectProcess(process.pid) })
+  const request = { target: 19999, source: 'admin-web', method: 'managed_desktop',
+    params: { operation: 'status', session_id: 'a'.repeat(64) } }
+  await expect(f.manager.dispatchRuntimeCall(request)).rejects.toHaveProperty('code', 'FORBIDDEN')
+  await expect(f.manager.dispatchRuntimeCall(request, undefined, { ...f.child })).rejects.toHaveProperty('code', 'FORBIDDEN')
+  expect(call).not.toHaveBeenCalled()
+  await expect(f.manager.dispatchRuntimeCall(request, undefined, f.child)).resolves.toEqual({ state: 'idle' })
+  expect(call).toHaveBeenCalledOnce()
+  Object.assign(f.state, { mcpIdentity: { ...native.inspectProcess(process.pid), pid: 1 } })
+  await expect(f.manager.dispatchRuntimeCall(request, undefined, f.child)).rejects.toHaveProperty('code', 'FORBIDDEN')
+  expect(call).toHaveBeenCalledOnce()
+})
+
 it.each(['child', 'generation'])('withholds the result when Admin %s changes during the root query', async (changed) => {
   const f = fixture()
   let resolve!: (value: ExecutionProtectionStatus) => void
@@ -64,7 +85,7 @@ it.each(['child', 'generation'])('withholds the result when Admin %s changes dur
   await expect(pending).rejects.toMatchObject({ code: 'FORBIDDEN' })
 })
 
-it('carries a protection observation through the actual registered Admin child IPC', async () => {
+it('carries protection and desktop status through the actual registered Admin child IPC', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'crabot-admin-protection-ipc-'))
   const script = path.join(directory, 'admin.mjs'), receipt = path.join(directory, 'result.json')
   const shared = pathToFileURL(require.resolve('crabot-shared')).href
@@ -77,8 +98,10 @@ it('carries a protection observation through the actual registered Admin child I
     try {
       await rpc.callModuleManager('register', { module_id:'admin-web', module_type:'admin', version:'1.0.0',
         protocol_version:'3.4.0', port:Number(process.env.Crabot_PORT), subscriptions:[] }, 'admin-web')
-      const result = await rpc.callModuleManagerSensitive('get_execution_protection_status', {}, 'admin-web')
-      fs.writeFileSync(${JSON.stringify(receipt)}, JSON.stringify(result))
+      const protection = await rpc.callModuleManagerSensitive('get_execution_protection_status', {}, 'admin-web')
+      const desktop = await rpc.callModuleManagerSensitive('managed_desktop',
+        { operation: 'status', session_id: 'a'.repeat(64) }, 'admin-web')
+      fs.writeFileSync(${JSON.stringify(receipt)}, JSON.stringify({ protection, desktop }))
     } catch (error) {
       fs.writeFileSync(${JSON.stringify(receipt)}, JSON.stringify({ code:error.code ?? 'error', message:error.message }))
     }
@@ -88,13 +111,16 @@ it('carries a protection observation through the actual registered Admin child I
     module_id: 'admin-web', module_type: 'admin' as const, entry: `"${process.execPath}" "${script}"`, cwd: directory,
     auto_start: false, auto_restart: false, skip_health_check: false, start_priority: 1,
   }
+  const broker = new ExecutionAgentMcpBroker(new ExecutionAgentMcpRegistry(1), () => {
+    throw new Error('Read-only status must not start a domain')
+  }, 1, 1)
   const mm = new ModuleManager({ port: 19999, modules: [definition], shutdown_timeout: 0.1 }, directory, {
-    transport: 'ipc', observeExecutionProtection: observe,
+    transport: 'ipc', observeExecutionProtection: observe, agentMcpBroker: broker,
   }) as any
   mm.modules.set('admin-web', { ...definition, status: 'stopped', port: mm.portAllocator.allocate('admin-web') })
   try {
     await mm.startModuleProcess('admin-web')
-    await vi.waitFor(() => expect(JSON.parse(fs.readFileSync(receipt, 'utf8'))).toEqual(status), { timeout: 5000 })
+    await vi.waitFor(() => expect(JSON.parse(fs.readFileSync(receipt, 'utf8'))).toEqual({ protection: status, desktop: { state: 'idle' } }), { timeout: 5000 })
     expect(observe).toHaveBeenCalledOnce()
   } finally {
     await mm.stop()

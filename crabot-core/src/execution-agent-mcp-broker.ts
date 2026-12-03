@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { Readable, Writable } from 'node:stream'
-import { decodeAgentMcpBytes, parseAgentMcpRequest, type AgentMcpRequest, type AgentMcpResult } from 'crabot-shared'
+import { decodeAgentMcpBytes, parseAgentMcpRequest, type AgentMcpRequest, type AgentMcpResult, type ManagedDesktopState } from 'crabot-shared'
 import type { ExecutionAgentMcpHandle } from './execution-agent-mcp-types.js'
 import type { ManagedScraplingDesktopPreparation } from './execution-agent-mcp-factory.js'
 import type { ExecutionManagedDesktopChannel, ExecutionManagedDesktopViewer } from './execution-managed-desktop-channel.js'
@@ -32,7 +32,6 @@ interface DesktopGrant {
   row?: Row
   channel?: ExecutionManagedDesktopChannel
 }
-export type ManagedDesktopState = 'idle' | 'pending' | 'preparing' | 'ready' | 'stopping'
 const workKey = (server: string): string => createHash('sha256').update(JSON.stringify(['default', server])).digest('hex')
 const scraplingKey = workKey('scrapling')
 const unavailable = (code = 'SERVICE_UNAVAILABLE'): never => { throw Object.assign(new Error('Managed MCP execution is unavailable; original cleanup may remain unconfirmed'), { code }) }

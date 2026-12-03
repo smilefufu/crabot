@@ -5,6 +5,7 @@ import { Button } from '../../components/Common/Button'
 import { Card } from '../../components/Common/Card'
 import { useToast } from '../../contexts/ToastContext'
 import { getWebClient } from '../../services/api'
+import { ManagedDesktopPanel } from './ManagedDesktopPanel'
 
 const statusMessages = {
   ready: '基础执行保护已就绪',
@@ -62,6 +63,7 @@ export function ExecutionProtectionCard() {
   const [status, setStatus] = useState<ExecutionProtectionStatus>()
   const [checking, setChecking] = useState(true)
   const [refreshCount, setRefreshCount] = useState(0)
+  const [desktopOpen, setDesktopOpen] = useState(false)
   useEffect(() => {
     const controller = new AbortController()
     async function readStatus() {
@@ -110,6 +112,10 @@ export function ExecutionProtectionCard() {
     }>
       <p role="status" className="settings-card__hint">{message}</p>
       {status?.deployment_mode === 'system' && <p className="settings-card__hint">此安装要求使用沙盒。管理后台已连接。</p>}
+      {status?.deployment_mode === 'system' && <>
+        <Button variant="secondary" aria-expanded={desktopOpen} onClick={() => setDesktopOpen(open => !open)}>专属桌面</Button>
+        {desktopOpen && <ManagedDesktopPanel executionReady={state === 'ready' && !checking} />}
+      </>}
       {needsRepair && <>
         {state === 'not_ready' && <p className="settings-card__hint">当前无法启动需要沙盒的新任务。</p>}
         {reasons.length ? (

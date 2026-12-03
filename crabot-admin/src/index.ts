@@ -13,6 +13,7 @@ import { resolveManagedMcpConfig } from './managed-mcp-runtime.js'
 import type { ConversationRequestSource } from 'crabot-shared'
 import type { VerifyMemoryAccessResult, VerifyMemoryRequestAccessResult } from 'crabot-shared'
 import { adminWebTransport } from './admin-web-transport.js'
+import { ManagedDesktopWeb } from './managed-desktop-web.js'
 import { parseChatMultipartMetadata } from 'crabot-client'
 import { correlateHttpRequest } from './http-diagnostics.js'
 import { DesktopSessions, type DesktopClaims } from './desktop-session.js'
@@ -755,6 +756,7 @@ export class AdminModule extends ModuleBase {
   private cutoverRetryStopped = false
   private webServer: NetServer | null = null
   private closeWebTransport?: () => void
+  private managedDesktopWeb?: ManagedDesktopWeb
   private voiceFingerprint?: string
   private voiceGateway!: VoiceGateway
   private jwtSecret: string = ''
@@ -1505,6 +1507,7 @@ export class AdminModule extends ModuleBase {
     }
 
     // 停止 Web 服务器
+    this.managedDesktopWeb?.close()
     this.voiceGateway.close()
     this.closeWebTransport?.()
     if (this.webServer) {
@@ -1653,6 +1656,14 @@ export class AdminModule extends ModuleBase {
     let tls
     try { tls = await loadVoiceTls(this.adminConfig.data_dir); this.voiceFingerprint = tls.fingerprint }
     catch { console.warn('[Admin] Direct voice WSS is unavailable; HTTP/WS remain available') }
+    const managedDesktop = new ManagedDesktopWeb(async bearer => !!await this.verifyHumanToken(bearer), request => {
+      if (!this.cutoverActivated && request.operation !== 'status' && request.operation !== 'stop') {
+        throw new RpcError('NOT_READY', 'Execution is unavailable')
+      }
+      const timeoutMs = request.operation === 'stop' ? 60_000 : request.operation === 'open_view' ? 15_000 : 5_000
+      return this.rpcClient.callModuleManagerSensitive('managed_desktop', request, this.config.moduleId, { timeoutMs })
+    })
+    this.managedDesktopWeb = managedDesktop
     const transport = adminWebTransport(tls, (req, res) => {
       this.handleWebRequest(req, res).catch((error) => {
         console.error('[Admin] Web request error:', error)
@@ -1662,6 +1673,7 @@ export class AdminModule extends ModuleBase {
     }, (req, socket, head) => {
       const handleAsync = async (): Promise<void> => {
         if (!this.cutoverActivated) { socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n'); socket.destroy(); return }
+        if (await managedDesktop.upgrade(req, socket, head)) return
         if (await this.voiceGateway.upgrade(req, socket, head)) return
         if (this.chatManager) await this.chatManager.handleUpgrade(req, socket, head)
         else { socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n'); socket.destroy() }
@@ -1680,6 +1692,7 @@ export class AdminModule extends ModuleBase {
   }
 
   private async handleWebRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (await this.managedDesktopWeb?.http(req, res)) return
     // 设置 CORS 头
     res.setHeader('Access-Control-Allow-Origin', '*')
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS')
