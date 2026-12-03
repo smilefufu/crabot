@@ -41,6 +41,7 @@ async function build(root, directory, signal) {
   await run(python, ['-m', 'patchright', 'install', '--no-shell', 'chromium'])
   await fs.copyFile(join(input, 'server.py'), join(directory, 'server.py'))
   await fs.copyFile(join(input, 'managed_display.py'), join(directory, 'packages/crabot_managed_display.py'), constants.COPYFILE_EXCL)
+  await fs.copyFile(join(input, 'managed_desktop_stdio.py'), join(directory, 'packages/crabot_managed_desktop_stdio.py'), constants.COPYFILE_EXCL)
   await run(python, [join(input, 'build.py'), directory, input])
   await fs.rm(download, { recursive: true, force: true })
   await fs.rm(env.UV_CACHE_DIR, { recursive: true, force: true })

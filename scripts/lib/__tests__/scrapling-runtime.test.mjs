@@ -19,7 +19,7 @@ async function fixture() {
 async function builder(root, directory) {
   const files = {}
   await fs.mkdir(join(directory, 'packages'))
-  for (const name of ['python-launcher', 'node-launcher', 'chromium-launcher', 'server.py', 'packages/crabot_managed_display.py']) {
+  for (const name of ['python-launcher', 'node-launcher', 'chromium-launcher', 'server.py', 'packages/crabot_managed_display.py', 'packages/crabot_managed_desktop_stdio.py']) {
     const body = Buffer.from(name)
     await fs.writeFile(join(directory, name), body)
     files[name] = { size: body.length, sha256: createHash('sha256').update(body).digest('hex') }

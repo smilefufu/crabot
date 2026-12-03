@@ -3,8 +3,8 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { createHash } = require('node:crypto')
 
-const INPUTS = ['runtime.json', 'requirements.lock', 'linux-resources.json', 'python-archives.json', 'server.py', 'managed_display.py', 'build.py']
-const RUNTIME_SCRIPTS = ['server.py', 'packages/crabot_managed_display.py']
+const INPUTS = ['runtime.json', 'requirements.lock', 'linux-resources.json', 'python-archives.json', 'server.py', 'managed_display.py', 'managed_desktop_stdio.py', 'build.py']
+const RUNTIME_SCRIPTS = ['server.py', 'packages/crabot_managed_display.py', 'packages/crabot_managed_desktop_stdio.py']
 function fingerprint(root) {
   const hash = createHash('sha256')
   for (const file of INPUTS) {

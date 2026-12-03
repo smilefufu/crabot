@@ -137,11 +137,22 @@ def apply_browser_policy(upstream, bundled_executable, *, managed_display=None):
             ))
 
 
-async def run_stdio(server):
+async def run_stdio(server, *, desktop_viewer=None, desktop_output=None):
     if sys.platform == "win32":
         await server.run_stdio_async()
         return
     from mcp.server.stdio import stdio_server
+
+    async def run_mcp(stdin, stdout=None):
+        async with stdio_server(stdin=stdin, stdout=stdout) as (read_stream, write_stream):
+            lowlevel = server._lowlevel_server
+            await lowlevel.run(read_stream, write_stream, lowlevel.create_initialization_options())
+
+    if desktop_viewer is not None:
+        from crabot_managed_desktop_stdio import run_managed_stdio
+        await run_managed_stdio(desktop_viewer, desktop_output, run_mcp)
+        return
+
     # SDK 的文件读取线程会一直等 stdin，即使已收到 SIGTERM；POSIX 用可取消的 pipe。
     reader = asyncio.StreamReader()
     with os.fdopen(os.dup(0), "rb", buffering=0) as incoming:
@@ -151,25 +162,22 @@ async def run_stdio(server):
         try:
             with open(os.devnull, "rb") as null:
                 os.dup2(null.fileno(), 0)  # 子进程不能读取 MCP wire。
-            async with stdio_server(stdin=reader) as (read_stream, write_stream):
-                lowlevel = server._lowlevel_server
-                await lowlevel.run(read_stream, write_stream, lowlevel.create_initialization_options())
+            await run_mcp(reader)
         finally:
             transport.close()
 
 
-async def serve(*, prepare_managed_display=False):
+async def serve(*, prepare_managed_display=False, desktop_output=None):
     from scrapling.core.ai import ScraplingMCPServer
     from anyio import move_on_after
     display = None
-    if prepare_managed_display:
+    if prepare_managed_display or desktop_output is not None:
         if sys.platform != "linux" or os.environ.get("CRABOT_SCRAPLING_SYSTEM") != "1":
             raise RuntimeError("MANAGED_DISPLAY_UNQUALIFIED_PLATFORM")
         from crabot_managed_display import ManagedDisplay
         display = ManagedDisplay.start()
     try:
-        if display is not None:
-            display.enable_viewer()
+        viewer = display.enable_viewer() if display is not None else None
         manifest = json.loads((RUNTIME / "ready.json").read_text())
         os.environ["PLAYWRIGHT_NODEJS_PATH"] = str(RUNTIME / manifest["node"])
         if sys.platform == "linux":
@@ -181,7 +189,8 @@ async def serve(*, prepare_managed_display=False):
         running = asyncio.current_task()
         previous = signal.signal(signal.SIGTERM, lambda *_: running.cancel())
         try:
-            await run_stdio(server)
+            await run_stdio(server, desktop_viewer=viewer if desktop_output is not None else None,
+                            desktop_output=desktop_output)
         finally:
             # shield 防止取消截断清理；只关闭本进程创建的 session。
             with move_on_after(10, shield=True):
@@ -232,7 +241,12 @@ def main():
         original_cwd = None
         try:
             original_cwd = prepare_windows_ca(temporary)
-            asyncio.run(serve())
+            if sys.argv[1:] == ["--crabot-desktop-stdio-v1"]:
+                with os.fdopen(os.dup(1), "wb", buffering=0) as desktop_output:
+                    os.dup2(2, 1)  # 子进程日志不进入专属通道。
+                    asyncio.run(serve(desktop_output=desktop_output))
+            else:
+                asyncio.run(serve())
         except asyncio.CancelledError:
             pass
         finally:
