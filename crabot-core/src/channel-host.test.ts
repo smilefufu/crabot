@@ -1,4 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import { ModuleBase, mountChannel, RpcError } from 'crabot-shared'
 import { CordisChannelHost } from './channel-host.js'
 vi.mock('crabot-shared', async original => ({ ...await original<typeof import('crabot-shared')>(), getProcessRpcPeer: () => ({}) }))
@@ -36,5 +41,91 @@ describe('Cordis platform business adapter', () => {
     expect(await (second as any).getHealthDetails()).toEqual({ platform_connected: true })
     await second.stop()
     expect(stopped).toHaveBeenCalledTimes(2)
+  })
+})
+
+async function runChannelHostChild(
+  pluginCode: string,
+  onRpcCall?: (msg: { id: string; call: { method: string } }, reply: (error: { code: string; message: string }) => void) => void,
+  timeoutMs = 3000,
+): Promise<{ code: number | null; signal: NodeJS.Signals | null; stderr: string }> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'crabot-channel-host-'))
+  const pluginPath = path.join(dir, 'plugin.cjs')
+  await fs.writeFile(pluginPath, pluginCode, 'utf8')
+  const child = spawn(process.execPath, [path.resolve('dist/channel-host.js')], {
+    env: {
+      ...process.env,
+      CRABOT_RPC_TRANSPORT: 'ipc',
+      Crabot_PORT: '21099',
+      CRABOT_CHANNEL_PLUGIN_PATH: pluginPath,
+    },
+    stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+    serialization: 'advanced',
+  })
+  let stderr = ''
+  child.stderr!.on('data', chunk => { stderr += String(chunk) })
+  if (onRpcCall) {
+    child.on('message', (msg: unknown) => {
+      const rpc = msg as { type?: string; kind?: string; id?: string; call?: { method: string } }
+      if (rpc?.type === 'crabot:rpc' && rpc.kind === 'call' && rpc.id && rpc.call) {
+        onRpcCall({ id: rpc.id, call: rpc.call }, error => {
+          if (child.connected) child.send({ type: 'crabot:rpc', kind: 'error', id: rpc.id, error })
+        })
+      }
+    })
+  }
+  const closed = once(child, 'close') as Promise<[number | null, NodeJS.Signals | null]>
+  try {
+    const [code, signal] = await Promise.race([
+      closed,
+      new Promise<never>((_resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`channel-host hung on startup failure (stderr=${stderr})`)), timeoutMs)
+        closed.finally(() => clearTimeout(timer))
+      }),
+    ])
+    return { code, signal, stderr }
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+    await closed
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+}
+
+describe('CordisChannelHost startup failure process exit', () => {
+  it('exits with code 1 instead of hanging on IPC when plugin startup fails', async () => {
+    const result = await runChannelHostChild(`
+      exports.createConfig = () => ({ module_id: 'slack-fixture', module_type: 'channel', version: '0.1.0', protocol_version: '0.2.0' });
+      exports.apply = async () => { throw new Error('simulated auth.test failure'); };
+    `)
+    expect(result.code).toBe(1)
+    expect(result.signal).toBeNull()
+    expect(result.stderr).toContain('Cordis Channel startup failed:')
+    expect(result.stderr).toContain('simulated auth.test failure')
+  })
+
+  it('logs cleanup failure without masking startup error and still exits with code 1', async () => {
+    const result = await runChannelHostChild(
+      `
+        exports.createConfig = () => ({ module_id: 'cleanup-fail-fixture', module_type: 'channel', version: '0.1.0', protocol_version: '0.2.0' });
+        exports.apply = async (ctx, config) => {
+          ctx.logger.error = err => { throw err; };
+          await ctx.effect(() => {
+            ctx.crabotChannels.set(config.module_id, {
+              methods: {},
+              getHealthDetails: async () => ({}),
+            });
+            return async () => { throw new Error('cleanup boom'); };
+          });
+        };
+      `,
+      ({ call }, reply) => {
+        if (call.method === 'register') reply({ code: 'SERVICE_UNAVAILABLE', message: 'register rejected' })
+      },
+    )
+    expect(result.code).toBe(1)
+    expect(result.signal).toBeNull()
+    expect(result.stderr).toContain('Cordis Channel cleanup failed:')
+    expect(result.stderr).toContain('Cordis Channel startup failed:')
+    expect(result.stderr).toContain('register rejected')
   })
 })

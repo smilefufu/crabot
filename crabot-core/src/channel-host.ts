@@ -75,11 +75,15 @@ export async function startCordisChannel(): Promise<CordisChannelHost> {
   } catch (error) {
     process.removeListener('SIGINT', shutdown)
     process.removeListener('SIGTERM', shutdown)
-    await host.stop()
+    await host.stop().catch(stopError => { console.error('Cordis Channel cleanup failed:', stopError) })
     throw error
   }
 }
 
 if (require.main === module) {
-  startCordisChannel().catch(error => { console.error('Cordis Channel startup failed:', error); process.exitCode = 1 })
+  startCordisChannel().catch(error => {
+    console.error('Cordis Channel startup failed:', error)
+    process.exitCode = 1
+    process.channel?.unref()
+  })
 }
