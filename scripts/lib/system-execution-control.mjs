@@ -10,6 +10,7 @@ import { connectExecutionControl } from '../../crabot-core/dist/execution-contro
 import { readSystemUserPermit, verifyRootDirectory } from './system-user.mjs'
 import { coordinatorIsRunning } from './system-coordinator.mjs'
 import { connectExecutionStartup } from '../../crabot-core/dist/execution-startup-client.js'
+import { isExecutionProtectionStatus } from '../../crabot-shared/dist/execution-protection-status.js'
 import { readInstalledCoreRelease } from './core-release.mjs'
 
 const directory = '/run/crabot-execution-startup'
@@ -75,8 +76,8 @@ export async function verifyManagedSystemCoreStartup(root, { required, entry, op
   }
 }
 
-/** Business readiness is fresh and bound to this exact Core run, independently of its birth proof. */
-export async function assertManagedSystemExecutionReady(root, original, { entry, open } = {}) {
+/** Read back the original Core's own protection facts using the existing bounded query. */
+async function readManagedSystemExecutionStatus(root, original, { entry, open } = {}) {
   // Reserve time before opening a socket so status bursts leave Root capacity for work I/O.
   await waitForReadinessSlot()
   cliLocation.assertSelectedCli(root)
@@ -87,10 +88,30 @@ export async function assertManagedSystemExecutionReady(root, original, { entry,
       { ...limits, requestMs: 2000 })))()
     const status = await client.call({ method: 'get_status' })
     if (original?.owner?.instance_id !== instance(bound) || !/^[a-f0-9]{64}$/.test(original?.owner?.runtime_id)
-      || status?.owner?.instance_id !== original.owner.instance_id || status.owner.runtime_id !== original.owner.runtime_id
-      || status.state !== 'ready' || !Array.isArray(status.reason_codes) || status.reason_codes.length !== 0) throw unavailable()
+      || status?.owner?.instance_id !== original.owner.instance_id || status.owner.runtime_id !== original.owner.runtime_id) throw unavailable()
+    return status
   } catch { throw unavailable() }
   finally { client?.close() }
+}
+
+/** Business readiness is fresh and bound to this exact Core run, independently of its birth proof. */
+export async function assertManagedSystemExecutionReady(root, original, options) {
+  const status = await readManagedSystemExecutionStatus(root, original, options)
+  if (status.state !== 'ready' || !Array.isArray(status.reason_codes) || status.reason_codes.length !== 0) throw unavailable()
+}
+
+export async function observeManagedSystemExecutionProtection(root, original, options) {
+  let coreVersion = null
+  try { coreVersion = cliLocation.readCoreVersion(root) } catch { /* Version details are unavailable. */ }
+  const snapshot = (state, reason_codes) => ({
+    deployment_mode: 'system', state, reason_codes, core_version: coreVersion, observed_at: new Date().toISOString(),
+  })
+  try {
+    const status = await readManagedSystemExecutionStatus(root, original, options)
+    const diagnostic = snapshot(status.state, status.reason_codes)
+    if (isExecutionProtectionStatus(diagnostic)) return diagnostic
+  } catch { /* Treat any failed observation as unknown. */ }
+  return snapshot('unknown', [])
 }
 
 /** Fixed request channel only. It never accepts a program, environment or host path. */

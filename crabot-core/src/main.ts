@@ -178,6 +178,8 @@ async function main(): Promise<void> {
     agentMcpBroker,
     assertExecutionReady: managedSystem ? () => require('../../scripts/lib/system-execution-control.mjs')
       .assertManagedSystemExecutionReady(CRABOT_ROOT, managedSystem) : undefined,
+    observeExecutionProtection: managedSystem ? () => require('../../scripts/lib/system-execution-control.mjs')
+      .observeManagedSystemExecutionProtection(CRABOT_ROOT, managedSystem) : undefined,
   })
 
   // 优雅关闭

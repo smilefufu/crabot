@@ -1,0 +1,60 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import type { ExecutionProtectionStatus } from 'crabot-shared'
+import { beforeEach, expect, it, vi } from 'vitest'
+import { ExecutionProtectionCard } from './ExecutionProtectionCard'
+
+const request = vi.hoisted(() => vi.fn())
+vi.mock('../../services/api', () => ({ getWebClient: () => ({ request }) }))
+vi.mock('../../contexts/ToastContext', () => ({ useToast: () => ({ success: vi.fn(), error: vi.fn() }) }))
+
+const status: ExecutionProtectionStatus = {
+  deployment_mode: 'system', state: 'not_ready', reason_codes: ['PRIOR_RUNTIME_UNSETTLED'],
+  core_version: '1.0.0', observed_at: '2026-12-03T03:00:00.000Z',
+}
+
+function mount() {
+  const client = new QueryClient()
+  render(<QueryClientProvider client={client}><ExecutionProtectionCard /></QueryClientProvider>)
+}
+
+beforeEach(() => request.mockReset())
+
+it('explains the current instance problem and refreshes only the fresh observation', async () => {
+  request.mockResolvedValueOnce(status).mockResolvedValueOnce({ ...status, state: 'ready', reason_codes: [] })
+  mount()
+  expect(await screen.findByText('本实例的上次工作仍待核对')).toBeVisible()
+  expect(screen.getByText(/system status 查看本实例/)).toBeVisible()
+  expect(screen.queryByRole('button', { name: '关闭沙盒' })).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: '重新核验' }))
+  expect(await screen.findByText('基础执行保护已就绪')).toBeVisible()
+  expect(request.mock.calls.map(args => args[0])).toEqual(['/execution-protection/status', '/execution-protection/status'])
+})
+
+it('reports an unknown observation after a failed check and hides the system card for unverified modes', async () => {
+  request.mockRejectedValueOnce(new Error('/private/raw-socket'))
+    .mockResolvedValueOnce({ ...status, deployment_mode: 'unverified', state: 'unknown', reason_codes: [], core_version: null })
+  mount()
+  expect(await screen.findByText('当前执行保护状态暂无法核验')).toBeVisible()
+  expect(screen.queryByText('/private/raw-socket')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: '重新核验' }))
+  await waitFor(() => expect(screen.queryByRole('button', { name: '重新核验' })).toBeNull())
+})
+
+it('copies the bounded diagnostics from the current result', async () => {
+  request.mockResolvedValueOnce(status)
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+  const writeText = vi.fn().mockResolvedValue(undefined)
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+  try {
+    mount()
+    fireEvent.click(await screen.findByText('诊断详情'))
+    fireEvent.click(screen.getByRole('button', { name: '复制脱敏诊断' }))
+    await waitFor(() => expect(writeText).toHaveBeenCalledOnce())
+    expect(writeText.mock.calls[0][0]).toContain('PRIOR_RUNTIME_UNSETTLED')
+    expect(writeText.mock.calls[0][0]).toContain(status.observed_at)
+  } finally {
+    if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard)
+    else Reflect.deleteProperty(navigator, 'clipboard')
+  }
+})

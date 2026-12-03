@@ -1,0 +1,85 @@
+import { useQuery } from '@tanstack/react-query'
+import { z } from 'crabot-client'
+import { isExecutionProtectionStatus, type ExecutionControlReasonCode } from 'crabot-shared/dist/execution-protection-status.js'
+import { Button } from '../../components/Common/Button'
+import { Card } from '../../components/Common/Card'
+import { useToast } from '../../contexts/ToastContext'
+import { getWebClient } from '../../services/api'
+
+const statusMessages = {
+  ready: '基础执行保护已就绪',
+  not_ready: '基础执行保护暂未就绪',
+  unknown: '当前执行保护状态暂无法核验',
+}
+
+const repairs: Record<ExecutionControlReasonCode, { title: string; action: string }> = {
+  CONTROL_UNVERIFIED: { title: '控制服务待核验', action: '请系统管理员查看 crabot-execution.service 的状态和最近日志。' },
+  BACKEND_UNAVAILABLE: { title: '专用沙盒服务暂不可用', action: '依赖这套沙盒的实例可能受影响。请系统管理员查看 crabot-execution-server.service 和 crabot-execution-engine.service。' },
+  PROFILE_UNQUALIFIED: { title: '当前发行或宿主的保护配置待核验', action: '请系统管理员核对当前发行支持的架构及容量配置，并使用匹配的完整安装包。' },
+  RESOURCE_UNVERIFIED: { title: '实际资源限额待核验', action: '请系统管理员查看本实例的执行诊断，核对 CPU、内存和进程数的实际限制。' },
+  CAPACITY_EXHAUSTED: { title: '可用额度暂时不足', action: '等待正在执行的任务释放额度，再重新核验。持续出现时请系统管理员核对实例与平台的额度。' },
+  PRIOR_RUNTIME_UNSETTLED: { title: '本实例的上次工作仍待核对', action: '请系统管理员用服务器当前发行的 crabot system status 查看本实例，按诊断核对原工作域和额度。' },
+  STORAGE_UNAVAILABLE: { title: '执行账本暂不可用', action: '请系统管理员检查原执行账本的权限和磁盘可用空间，保留原记录，修复后重新核验。' },
+  OWNER_UNVERIFIED: { title: '本实例归属待核验', action: '请系统管理员使用服务器当前发行的 crabot system status 核对 Linux 用户和实例绑定。' },
+}
+
+const unknownRepair = '请系统管理员用服务器当前发行的 crabot system status 核对实际状态，修复后再点「重新核验」。'
+
+export function ExecutionProtectionCard() {
+  const toast = useToast()
+  const query = useQuery({
+    queryKey: ['execution-protection-status'],
+    queryFn: async ({ signal }) => {
+      const result = await getWebClient().request('/execution-protection/status', z.unknown(), { signal, timeoutMs: 5000 })
+      if (!isExecutionProtectionStatus(result)) throw new Error('保护状态回执无法核验')
+      return result
+    },
+    retry: false,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  })
+  const status = query.isError ? undefined : query.data
+  if (status?.deployment_mode === 'unverified') return null
+
+  const state = status?.state ?? 'unknown'
+  const message = query.isFetching ? '正在核验执行保护' : statusMessages[state]
+  const reasons = [...new Set(status?.reason_codes ?? [])]
+  const details = status ? [
+    statusMessages[state],
+    '部署模式  system mode',
+    '当前发行  ' + (status.core_version ?? '尚未核验'),
+    '核验时间  ' + status.observed_at,
+    ...reasons.map(code => code + '  ' + repairs[code].title),
+  ].join('\n') : ''
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(details)
+      toast.success('已复制脱敏诊断')
+    } catch { toast.error('请选中详情中的诊断文本复制') }
+  }
+
+  return (
+    <Card title="执行保护" className="settings-card" actions={
+      <Button variant="secondary" disabled={query.isFetching} onClick={() => void query.refetch()}>重新核验</Button>
+    }>
+      <p role="status" className="settings-card__hint">{message}</p>
+      {status?.deployment_mode === 'system' && <p className="settings-card__hint">此安装要求使用沙盒。管理后台已连接。</p>}
+      {!query.isFetching && state !== 'ready' && (reasons.length ? (
+        <ul>
+          {reasons.map(code => (
+            <li key={code}>
+              <strong>{repairs[code].title}</strong>
+              <p>{repairs[code].action}</p>
+            </li>
+          ))}
+        </ul>
+      ) : <p className="settings-card__hint">{unknownRepair}</p>)}
+      {status && <details>
+        <summary>诊断详情</summary>
+        <pre style={{ whiteSpace: 'pre-wrap' }}>{details}</pre>
+        <Button variant="secondary" onClick={() => void copy()}>复制脱敏诊断</Button>
+      </details>}
+    </Card>
+  )
+}

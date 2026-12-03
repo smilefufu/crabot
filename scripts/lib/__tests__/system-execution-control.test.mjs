@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { requestSystemExecution, assertManagedSystemController, reconcileManagedCoreState, invokeManagedCore, verifyManagedSystemCoreStartup, assertManagedSystemExecutionReady, prepareSystemExecutionInstance } from '../system-execution-control.mjs'
+import { requestSystemExecution, assertManagedSystemController, reconcileManagedCoreState, invokeManagedCore, verifyManagedSystemCoreStartup, assertManagedSystemExecutionReady, observeManagedSystemExecutionProtection, prepareSystemExecutionInstance } from '../system-execution-control.mjs'
 import { systemMaintenanceAllowsServiceStart } from '../system-context.mjs'
 
 const entry = { uid: 62001, data_dir: '/srv/employee-a' }
@@ -147,6 +147,30 @@ test('business readiness does not replay or retry a failed root query and does n
     entry, open: async () => ({ call: async () => { calls++;throw new Error('backend-secret') },close: () => closed++ }),
   }), error => error.code === 'CRABOT_EXECUTION_UNAVAILABLE' && !error.message.includes('backend-secret'))
   assert.equal(calls, 1);assert.equal(closed, 1)
+})
+
+test('observation reports the original own failure and keeps foreign or missing facts unknown', async () => {
+  const original = { owner: { instance_id, runtime_id: 'd'.repeat(64) } }
+  const valid = { owner: { ...original.owner }, state: 'not_ready', reason_codes: ['PRIOR_RUNTIME_UNSETTLED'], secret: 'fixture-private' }
+  const results = [valid, { ...valid, owner: { ...valid.owner, runtime_id: 'e'.repeat(64) } },
+    { ...valid, reason_codes: ['fixture-unrecognized'] }, undefined]
+  for (const result of results) {
+    let closed = 0
+    const observation = await observeManagedSystemExecutionProtection(process.cwd(), original, { entry, open: async () => ({
+      call: async frame => {
+        assert.deepEqual(frame, { method: 'get_status' })
+        if (!result) throw new Error('fixture-private')
+        return result
+      },
+      close: () => { closed++ },
+    }) })
+    assert.equal(closed, 1)
+    assert.deepEqual(Object.keys(observation).sort(), ['core_version', 'deployment_mode', 'observed_at', 'reason_codes', 'state'])
+    assert.equal(observation.deployment_mode, 'system')
+    assert.equal(observation.state, result === valid ? 'not_ready' : 'unknown')
+    assert.deepEqual(observation.reason_codes, result === valid ? ['PRIOR_RUNTIME_UNSETTLED'] : [])
+    assert.equal(new Date(observation.observed_at).toISOString(), observation.observed_at)
+  }
 })
 
 test('bursts of fresh Core readiness checks leave a bounded number of spaced Root queries', async () => {

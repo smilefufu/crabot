@@ -1,5 +1,6 @@
+import { EXECUTION_CONTROL_REASON_CODES } from 'crabot-shared'
 import type { ExecutionControlActor } from './execution-control-authority.js'
-import type { ExecutionControlDomain, ExecutionControlOutput, ExecutionControlReasonCode, ExecutionControlRequest, ExecutionControlResult, ExecutionControlStatus } from './execution-control-types.js'
+import type { ExecutionControlDomain, ExecutionControlOutput, ExecutionControlRequest, ExecutionControlResult, ExecutionControlStatus } from './execution-control-types.js'
 import type { ExecutionDomainRecord } from './execution-domain-types.js'
 import { controlBase64, controlId, ExecutionControlError, validateExecutionOutput } from './execution-control-protocol.js'
 
@@ -22,8 +23,6 @@ export interface ExecutionControlOperations {
   disconnected(context: ExecutionControlContext, domain_ids: ReadonlyArray<string>): void
 }
 
-const reasons: ReadonlyArray<ExecutionControlReasonCode> = ['CONTROL_UNVERIFIED','BACKEND_UNAVAILABLE','PROFILE_UNQUALIFIED','RESOURCE_UNVERIFIED',
-  'CAPACITY_EXHAUSTED','PRIOR_RUNTIME_UNSETTLED','STORAGE_UNAVAILABLE','OWNER_UNVERIFIED']
 const states = ['preparing','ready','stopping','unknown','stopped']
 const unavailable = (): never => { throw new ExecutionControlError('SERVICE_UNAVAILABLE') }
 const unauthorized = (): never => { throw new ExecutionControlError('UNAUTHORIZED') }
@@ -37,8 +36,10 @@ export class ExecutionControlDispatch {
     if (request.method === 'get_status') {
       const status = await this.operations.status(context)
       this.current(context)
-      if (!['not_ready','ready','unknown'].includes(status.state) || !Array.isArray(status.reason_codes) || status.reason_codes.length > reasons.length
-        || status.reason_codes.some(reason => !reasons.includes(reason)) || status.state === 'ready' && status.reason_codes.length) return unavailable()
+      if (!['not_ready','ready','unknown'].includes(status.state) || !Array.isArray(status.reason_codes)
+        || status.reason_codes.length > EXECUTION_CONTROL_REASON_CODES.length
+        || status.reason_codes.some(reason => !EXECUTION_CONTROL_REASON_CODES.includes(reason))
+        || status.state === 'ready' && status.reason_codes.length) return unavailable()
       return { owner: { ...context.owner }, state: status.state, reason_codes: [...status.reason_codes] }
     }
     if (request.method === 'create_domain') {

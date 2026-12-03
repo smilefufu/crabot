@@ -21,6 +21,10 @@ import {
   type HealthResult,
   type VerifyExecutionReadyParams,
   type VerifyExecutionReadyResult,
+  type ExecutionProtectionStatus,
+  type GetExecutionProtectionStatusParams,
+  type GetExecutionProtectionStatusResult,
+  isExecutionProtectionStatus,
   type ModuleId,
   type ModuleDefinition,
   type ModuleInfo,
@@ -215,6 +219,7 @@ export interface ModuleManagerOptions {
   confirmOrphanTermination?: (candidate: OrphanTerminationCandidate) => Promise<boolean>
   /** Trusted startup hook; never provided by an RPC or module definition. */
   assertExecutionReady?: () => Promise<void>
+  observeExecutionProtection?: () => Promise<ExecutionProtectionStatus>
   /** Trusted local-domain owner; never supplied by an Agent RPC or module definition. */
   agentMcpDomains?: import('./execution-agent-mcp-registry.js').ExecutionAgentMcpRegistry
   agentMcpBroker?: import('./execution-agent-mcp-broker.js').ExecutionAgentMcpBroker
@@ -458,6 +463,7 @@ export class ModuleManager {
   private readonly logsDir: string
   private readonly dataDir: string
   private readonly assertExecutionReady?: () => Promise<void>
+  private readonly observeExecutionProtection?: () => Promise<ExecutionProtectionStatus>
   private readonly agentMcpDomains?: import('./execution-agent-mcp-registry.js').ExecutionAgentMcpRegistry
   private readonly agentMcpBroker?: import('./execution-agent-mcp-broker.js').ExecutionAgentMcpBroker
 
@@ -469,6 +475,7 @@ export class ModuleManager {
     this.config = { ...DEFAULT_CONFIG, ...config }
     this.useIpc = options.transport === 'ipc'
     this.assertExecutionReady = options.assertExecutionReady
+    this.observeExecutionProtection = options.observeExecutionProtection
     this.agentMcpDomains = options.agentMcpDomains
     this.agentMcpBroker = options.agentMcpBroker
     if (this.config.hotplug_allowed_types.includes('agent')) {
@@ -515,6 +522,7 @@ export class ModuleManager {
     this.registerMethod('complete_workspace_relocation_worker_stops', this.handleCompleteWorkspaceRelocationWorkerStops.bind(this))
     this.registerMethod('verify_core_agent_runtime', this.handleVerifyCoreAgentRuntime.bind(this))
     this.registerMethod('verify_execution_ready', this.handleVerifyExecutionReady.bind(this))
+    this.registerMethod('get_execution_protection_status', this.handleGetExecutionProtectionStatus.bind(this))
     this.registerMethod('agent_mcp', this.handleAgentMcp.bind(this))
     this.registerMethod('verify_voice_runtime', this.handleVerifyVoiceRuntime.bind(this))
     this.registerMethod('register_voice_runtime', this.handleRegisterVoiceRuntime.bind(this))
@@ -659,7 +667,7 @@ export class ModuleManager {
       const handler = this.methodHandlers.get(call.method)
       if (!handler) throw new RuntimeRpcError(GlobalErrorCode.METHOD_NOT_FOUND, `Method "${call.method}" not found`)
       return handler(call.params, { authorizationBearer: call.metadata?.authorizationBearer,
-        ...(call.method === 'agent_mcp' && runtimeChild ? { runtimeChild } : {}),
+        ...(runtimeChild && (call.method === 'agent_mcp' || call.method === 'get_execution_protection_status') ? { runtimeChild } : {}),
       })
     }
     const runtime = Array.from(this.modules.values()).find(module => module.port === call.target)
@@ -914,6 +922,41 @@ export class ModuleManager {
   private isVoiceModule(moduleId: ModuleId): boolean {
     const runtime = this.modules.get(moduleId)
     return runtime?.module_type === 'channel' && runtime.env?.CRABOT_CHANNEL_IMPLEMENTATION_ID === 'channel-voice'
+  }
+
+  private async handleGetExecutionProtectionStatus(
+    params: GetExecutionProtectionStatusParams, context?: RpcHandlerContext,
+  ): Promise<GetExecutionProtectionStatusResult> {
+    if (!params || typeof params !== 'object' || Array.isArray(params) || Object.keys(params).length !== 0) {
+      throw new RuntimeRpcError('INVALID_PARAMS', 'Execution protection status accepts an empty request only')
+    }
+    const forbidden = () => new RuntimeRpcError('FORBIDDEN', 'Current direct Admin IPC is required')
+    const child = context?.runtimeChild, state = child && this.childStates.get(child)
+    const runtime = this.modules.get('admin-web')
+    if (!this.useIpc || !child?.pid || !state?.runtimeId || state.moduleId !== 'admin-web'
+      || this.processes.get('admin-web') !== child || !runtime) throw forbidden()
+    const pid = child.pid, runtimeId = state.runtimeId, native = require('../../scripts/lib/process-identity.cjs')
+    const inspect = () => {
+      try { return native.inspectProcess(pid) }
+      catch { return null }
+    }
+    const original = inspect()
+    const verify = (): void => {
+      const current = inspect()
+      if (this.isShuttingDown || this.processes.get('admin-web') !== child || this.childStates.get(child) !== state
+        || this.modules.get('admin-web') !== runtime || runtime.module_type !== 'admin' || runtime.is_installed
+        || runtime.status !== 'running' || runtime.pid !== pid || state.child !== child || state.rootPid !== pid || state.runtimeId !== runtimeId
+        || !state.reachedRunning || state.rootExited || state.finalizeStarted || state.termination
+        || child.pid !== pid || child.exitCode !== null || child.signalCode !== null || !original || !current
+        || !native.sameProcess(original, current)) throw forbidden()
+    }
+    verify()
+    const result: ExecutionProtectionStatus = this.observeExecutionProtection ? await this.observeExecutionProtection() : {
+      deployment_mode: 'unverified', state: 'unknown', reason_codes: [], core_version: null, observed_at: new Date().toISOString(),
+    }
+    verify()
+    if (!isExecutionProtectionStatus(result)) throw new RuntimeRpcError('SERVICE_UNAVAILABLE', 'Execution protection observation is unavailable')
+    return result
   }
 
   private async handleVerifyExecutionReady(params: VerifyExecutionReadyParams, context?: RpcHandlerContext): Promise<VerifyExecutionReadyResult> {

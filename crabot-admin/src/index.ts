@@ -1,5 +1,5 @@
 import { verifyWorkspaceRecoveryAdmin } from './workspace-recovery-auth.js'
-import { assertWorkspaceExecutionAllowed, workspaceMaintenancePending } from 'crabot-shared'
+import { assertWorkspaceExecutionAllowed, isExecutionProtectionStatus, workspaceMaintenancePending } from 'crabot-shared'
 import { createWorkspaceFinalizationWeb } from './workspace-finalization-web.js'
 import { createWorkspaceRecoveryFinalizationWeb } from './workspace-recovery-finalization-web.js'
 import { createWorkspaceInterruptedFinalizationWeb } from './workspace-interrupted-finalization-web.js'
@@ -1646,6 +1646,8 @@ export class AdminModule extends ModuleBase {
     const url = new URL(req.url ?? '/', `http://localhost:${this.adminConfig.web_port}`)
     const pathname = url.pathname
     const workspaceRequest = pathname === '/api/workspaces' || pathname.startsWith('/api/workspaces/')
+    const executionProtectionRequest = pathname === '/api/execution-protection/status'
+    if (executionProtectionRequest) res.setHeader('Cache-Control', 'no-store')
     if (pathname.startsWith('/api/')) correlateHttpRequest(req, res)
     if (pathname === '/api/workspaces/relocation/recover' || /^\/api\/workspaces\/relocation\/jobs\/[^/]+\/recovery$/.test(pathname)) res.setHeader('Cache-Control', 'no-store')
     let agentCliAuth: AgentCliWebAuth | undefined
@@ -1675,7 +1677,7 @@ export class AdminModule extends ModuleBase {
 
       const basicPayload = verifyJwt(token, this.jwtSecret)
       if (basicPayload?.sub === 'agent-cli') {
-        if (workspaceRequest) { sendJson(res, 403, { error: 'Human Admin credential required' }); return }
+        if (workspaceRequest || executionProtectionRequest) { sendJson(res, 403, { error: 'Human Admin credential required' }); return }
         try {
           agentCliAuth = await this.authorizeAgentCliRequest(basicPayload, req.method, pathname)
         } catch (error) {
@@ -1705,13 +1707,14 @@ export class AdminModule extends ModuleBase {
         }
         return
         }
-        if ((pathname.startsWith('/api/chat/') || workspaceRequest) && (payload.sub !== 'admin' || payload.agent_cli)) {
+        if ((pathname.startsWith('/api/chat/') || workspaceRequest || executionProtectionRequest) && (payload.sub !== 'admin' || payload.agent_cli)) {
           sendJson(res, 403, { error: 'Human Admin credential required' })
           return
         }
       }
     }
 
+    if (executionProtectionRequest) return this.handleExecutionProtectionStatusHttp(req, res, url)
     const route = () => this.routeWebRequest(req, res, url, agentCliAuth, onboardingHuman)
     if (requiresWorkspaceWebAdmission(req.method, pathname)) return this.withWorkspaceWebAccess(res, route)
     return route()
@@ -3238,6 +3241,26 @@ export class AdminModule extends ModuleBase {
       res.writeHead(500)
       res.end(JSON.stringify({ error: 'Internal server error' }))
     }
+  }
+
+  private async handleExecutionProtectionStatusHttp(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+    if (req.method !== 'GET') {
+      res.setHeader('Allow', 'GET')
+      sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', message: '执行保护状态仅支持读取。' })
+      return
+    }
+    if (url.search) {
+      sendJson(res, 400, { code: 'INVALID_PARAMS', message: '执行保护状态读取无需查询参数。' })
+      return
+    }
+    try {
+      const status = await this.rpcClient.callModuleManagerSensitive('get_execution_protection_status', {}, this.config.moduleId, { timeoutMs: 4000 })
+      if (isExecutionProtectionStatus(status)) {
+        sendJson(res, 200, status)
+        return
+      }
+    } catch { /* A failed observation exposes only the fixed response. */ }
+    sendJson(res, 503, { code: 'SERVICE_UNAVAILABLE', message: '当前执行保护状态暂无法核验。' })
   }
 
   private async handleWorkspaceRelocationStatusHttp(req: IncomingMessage, res: ServerResponse, url: URL, intentId?: string): Promise<void> {

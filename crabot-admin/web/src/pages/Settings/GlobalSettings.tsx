@@ -11,6 +11,7 @@ import { ProxyConfigCard } from './ProxyConfigCard'
 import { PublicBaseUrlCard } from './PublicBaseUrlCard'
 import { VersionUpgradeCard } from './VersionUpgradeCard'
 import { ComputerUseSetupCard } from './ComputerUseSetupCard'
+import { ExecutionProtectionCard } from './ExecutionProtectionCard'
 
 interface ConfigStatus {
   configured: boolean
@@ -125,6 +126,7 @@ export const GlobalSettings: React.FC = () => {
         </p>
       </Card>
 
+      <ExecutionProtectionCard />
       <ComputerUseSetupCard />
 
       <Card title="浏览器管理" className="settings-card">

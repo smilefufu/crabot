@@ -1,11 +1,11 @@
 /** Canonical fields: protocol-execution-control. */
-import type { WorkerProcessIdentity } from 'crabot-shared'
+import type { ExecutionControlReasonCode, WorkerProcessIdentity } from 'crabot-shared'
 import type { ExecutionResourceOwner } from './execution-resource-types.js'
 import type { ExecutionDomainRecord } from './execution-domain-types.js'
 
 export type ExecutionControlMethod = 'get_status' | 'create_domain' | 'get_domain' | 'inspect_execution' | 'stop_domain' | 'write_input' | 'read_output'
 export type ExecutionControlErrorCode = 'INVALID_REQUEST' | 'UNAUTHORIZED' | 'STALE_INSTANCE' | 'NOT_READY' | 'CAPACITY_WAIT' | 'OUTCOME_UNKNOWN' | 'SERVICE_UNAVAILABLE'
-export type ExecutionControlReasonCode = 'CONTROL_UNVERIFIED' | 'BACKEND_UNAVAILABLE' | 'PROFILE_UNQUALIFIED' | 'RESOURCE_UNVERIFIED' | 'CAPACITY_EXHAUSTED' | 'PRIOR_RUNTIME_UNSETTLED' | 'STORAGE_UNAVAILABLE' | 'OWNER_UNVERIFIED'
+export type { ExecutionControlReasonCode } from 'crabot-shared'
 
 export interface ExecutionControlRequestBase {
   version: 1
