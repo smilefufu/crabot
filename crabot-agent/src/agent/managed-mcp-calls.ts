@@ -39,9 +39,11 @@ export class ManagedMcpCalls {
     return this.unavailable?.code === 'outcome_unknown' ? this.unavailable.message : undefined
   }
 
+  allowsParallelRead(name: string): boolean { return this.capacity === 2 && name === 'git_log' }
+
   async run<T>(name: string, controller: AbortController, assertCurrent: () => void, invoke: () => Promise<T>): Promise<T> {
     const { signal } = controller
-    const call: Call = { name, shared: this.capacity === 2 && name === 'git_log', signal, assertCurrent, state: 'unsent' }
+    const call: Call = { name, shared: this.allowsParallelRead(name), signal, assertCurrent, state: 'unsent' }
     await this.admit(call)
     const cancel = () => { if (call.state === 'dispatched') this.pause(call) }
     signal.addEventListener('abort', cancel, { once: true })

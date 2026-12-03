@@ -518,6 +518,7 @@ export class McpConnector {
       const serverStart = tools.length
       try {
         const catalog = this.borrowedCatalogs.get(serverName) ?? { client, tools: await this.discoverServerTools(client, serverName) }
+        const catalogTransport = client.transport
         for (const mcpTool of catalog.tools) {
           const inputValidator = schemaValidatorFor(mcpTool.inputSchema, `input schema for ${mcpTool.name}`)
           const outputValidator = mcpTool.outputSchema
@@ -542,7 +543,7 @@ export class McpConnector {
             category: mcpCategoryFor(serverName),
             description: mcpTool.description ?? '',
             inputSchema: mcpTool.inputSchema as Record<string, unknown>,
-            isReadOnly: false,
+            isReadOnly: catalogTransport instanceof ManagedMcpTransport && catalogTransport.allowsParallelRead(mcpTool.name),
             searchMetadata: { namespace: `mcp__${serverName}`, namespaceDescription: this.serverDescriptions.get(serverName) },
             traceMetadata: {
               mcp_server: serverName,

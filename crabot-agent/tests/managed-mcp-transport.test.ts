@@ -6,6 +6,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 import { ManagedMcpTransport } from '../src/agent/managed-mcp-transport.js'
 import { McpConnector } from '../src/agent/mcp-connector.js'
+import { partitionToolCalls } from '../src/engine/tool-framework.js'
 
 function deferred<T = void>() {
   let resolve!: (value: T) => void
@@ -79,6 +80,11 @@ describe('managed MCP byte transport', () => {
       await connector.connectAll([{ name: 'git', command: 'node' }])
       const tools = connector.getAllTools(), log = tools.find(tool => tool.name === 'mcp__git__git_log')!
       const commit = tools.find(tool => tool.name === 'mcp__git__git_commit')!
+      const blocks = [log, log, commit].map((tool, index) => ({
+        type: 'tool_use' as const, id: String(index), name: tool.name, input: {},
+      }))
+      expect(partitionToolCalls(blocks, tools).map(batch => [batch.parallel, batch.blocks.length]))
+        .toEqual(callConcurrency === 2 ? [[true, 2], [false, 1]] : [[false, 1], [false, 1], [false, 1]])
       const stop = new AbortController()
       const first = log.call({ id: 'first' })
       await vi.waitFor(() => expect(seen).toEqual(['first']))

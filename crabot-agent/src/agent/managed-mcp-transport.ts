@@ -51,6 +51,8 @@ export class ManagedMcpTransport implements Transport {
   get stderr(): Readable { return this.channel.stderr }
   get pausedCalls(): string | undefined { return this.calls.paused }
 
+  allowsParallelRead(name: string): boolean { return this.calls.allowsParallelRead(name) }
+
   runToolCall<T>(name: string, controller: AbortController, assertCurrent: () => void, invoke: () => Promise<T>): Promise<T> {
     return this.calls.run(name, controller, assertCurrent, invoke)
   }
