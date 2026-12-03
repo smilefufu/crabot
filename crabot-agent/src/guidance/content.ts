@@ -49,6 +49,16 @@ export const GUIDANCE = {
 
 完成：本次检查的陈旧或未收口事项已按证据归档、合并、推进或有依据继续等待；确需人类介入的事项已按上述规则处理提醒。其余检查与清理过程内部静默收口，不发送自省或清理报告。`,
   },
+  'manager.self-management': {
+    title: 'Crabot 自查与自助管理',
+    body: `适用：需要查看实时运行健康、模块/MCP/Skill/配置状态，或按权限自助修改、启停、重启 MCP / Skill 或撤回近期变更。禁止让人类手动编辑 data/admin/*.json 或要求整机重启（除非当前权限明确不足）。
+
+流程：
+1. 只读自查：按需加载 crabot 工具族，调用 inspect_crabot({ view: 'status' | 'mcp' | 'skill' | 'provider' | 'agent' | 'channel' | 'friend' | 'permission' | 'undo' | 'deployment' | 'config' | 'capabilities', ref? })。敏感值已由 Admin 统一脱敏，不请求明文密钥。
+2. 受权修改：加载 crabot_manage 族。改配置优先增量补丁（如 manage_mcp update 传 env_set/env_unset 保留既有密钥）；仅改外置 env 文件/本地脚本或单服故障恢复时直接调用 manage_mcp({ action: 'restart', ref }) 原子重连单台 MCP，不影响其它健康 MCP 或重启 core Agent。
+3. 不可逆删除：首次不传 confirmation_token 查看 side_effects 预览，经用户确认后再携同一 token 提交。可撤回修改会返回 undo_id，可用 undo_crabot_change 撤回。
+4. 热重载生效范围：Manager 下一轮与新建 builtin Worker 立即生效；已在途外部 CLI Worker 保持启动快照，新派发立即生效。群共享会话缺权限或需发起人个人授权时，通过 execute_request 交由独立请求处理。`,
+  },
   'worker.project-context': {
     title: '项目接手、修改与交付',
     body: `适用：持续项目开发需要接手规则、确认版本基线、同步文档或准备交付。只读、问答和一次性文件处理不初始化项目，只读取当前动作所需规则，不默认检查完整开发与部署基线。

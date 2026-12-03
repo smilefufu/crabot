@@ -17,10 +17,47 @@
 
 import { defineTool } from '../../engine/index.js'
 import type { ToolCallContext, ToolDefinition } from '../../engine/index.js'
+import {
+  MCP_RELOAD_SCOPE_DESCRIPTION,
+  type CliDomain,
+  type McpServerLiveStatus,
+  type UndoExecutionResult,
+} from 'crabot-shared'
 import type { ScheduleScriptDeliverCondition } from '../../schedule-script-runner.js'
 import type { ResolvedPermissions } from '../../types.js'
 import type { MasterAuthorization } from '../principal.js'
 import { stringifyPermissionAwareness } from './permission-awareness.js'
+
+export const INSPECT_CRABOT_DOMAIN_VIEWS = [
+  'mcp',
+  'skill',
+  'provider',
+  'agent',
+  'channel',
+  'friend',
+  'permission',
+  'undo',
+] as const
+
+export type InspectCrabotDomainView = (typeof INSPECT_CRABOT_DOMAIN_VIEWS)[number]
+
+export const INSPECT_CRABOT_VIEWS = [
+  'deployment',
+  'config',
+  'capabilities',
+  'status',
+  ...INSPECT_CRABOT_DOMAIN_VIEWS,
+] as const
+
+const DOMAIN_VIEW_SET: ReadonlySet<string> = new Set(INSPECT_CRABOT_DOMAIN_VIEWS)
+
+export interface ManagerSelfManagementContext {
+  /** 每次工具调用都实时解析当前主体权限，不得传过期快照。 */
+  readonly resolvePermissions: () => Promise<ResolvedPermissions | null>
+  readonly actorLabel?: string
+  readonly getMcpLiveStatuses?: () => ReadonlyArray<McpServerLiveStatus>
+  readonly syncRuntimeConfig?: () => Promise<void>
+}
 
 interface ManagerScheduleTarget {
   readonly channel_id: string
@@ -66,6 +103,7 @@ export interface CrabotInfoToolsDeps {
     statuses: Array<{ impl: string; ready: boolean; enabled: boolean; capabilities?: unknown }>
   }
   readonly schedule?: ManagerScheduleToolsContext
+  readonly selfManagement?: ManagerSelfManagementContext
 }
 
 // --- 掩码:get_config_summary 的责任,防御性做,不依赖 admin 端已掩码 ---
@@ -747,28 +785,303 @@ export function buildCrabotInfoTools(deps: CrabotInfoToolsDeps): ToolDefinition[
   const inspectCrabot = defineTool({
     name: 'inspect_crabot',
     description:
-      '查询 crabot 的只读自省信息。view=deployment 查看部署拓扑，view=config 查看已脱敏运行配置，' +
-      'view=capabilities 查看已安装的 Agent/Worker/Channel 能力清单。',
+      '查询 crabot 的只读自省信息。view=deployment|config|capabilities|status 查拓扑/脱敏配置/能力/实时健康，' +
+      'view=mcp|skill|provider|agent|channel|friend|permission|undo 按当前权限查询 Admin 脱敏详情（可传 ref/include_content）。',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        view: { type: 'string', enum: ['deployment', 'config', 'capabilities'] },
+        view: { type: 'string', enum: [...INSPECT_CRABOT_VIEWS] },
+        ref: { type: 'string', description: '可选：按 ID 或名称查询单条记录（仅域视图生效）' },
+        include_content: { type: 'boolean', description: '仅 view=skill 且传 ref 时返回 SKILL.md 正文' },
       },
       required: ['view'],
     },
     isReadOnly: true,
-    call: async (input, context: ToolCallContext) => {
-      const view = input.view
-      const target = view === 'deployment'
-        ? getDeploymentInfo
-        : view === 'config'
-          ? getConfigSummary
-          : view === 'capabilities' ? listCapabilities : undefined
-      if (!target) return fail(new Error('inspect_crabot.view 必须是 deployment、config 或 capabilities'))
-      return target.call({}, context)
+    call: async (rawInput, context: ToolCallContext) => {
+      const input = asRecord(rawInput)
+      const view = typeof input.view === 'string' ? input.view : ''
+      if (view === 'deployment') return getDeploymentInfo.call({}, context)
+      if (view === 'config') return getConfigSummary.call({}, context)
+      if (view === 'capabilities') return listCapabilities.call({}, context)
+      if (view === 'status') {
+        try {
+          const health = await callAdmin<Record<string, never>, Record<string, unknown>>('get_system_health', {})
+          return ok({
+            ...health,
+            mcp_live_statuses: deps.selfManagement?.getMcpLiveStatuses?.() ?? [],
+          })
+        } catch (error) {
+          return fail(error)
+        }
+      }
+      if (DOMAIN_VIEW_SET.has(view)) {
+        try {
+          const domain = view as InspectCrabotDomainView
+          if (!deps.selfManagement) {
+            return fail(new Error('PERMISSION_DENIED: 缺少当前主体权限上下文'))
+          }
+          const permissions = await deps.selfManagement.resolvePermissions()
+          if (!permissions || !hasScheduleAccess(permissions.cli_access[domain as CliDomain], 'read')) {
+            return fail(new Error(`PERMISSION_DENIED: 需要 cli_access.${domain} 读取或写入权限`))
+          }
+          const ref = typeof input.ref === 'string' && input.ref.trim() ? input.ref.trim() : undefined
+          if (domain === 'mcp') {
+            const liveMap = new Map(
+              (deps.selfManagement.getMcpLiveStatuses?.() ?? []).map((s) => [s.name, s] as const),
+            )
+            const res = await callAdmin<{ ref?: string }, { items?: Array<Record<string, unknown> & { name: string }>; server?: Record<string, unknown> & { name: string } }>(
+              'inspect_mcp_servers',
+              ref ? { ref } : {},
+            )
+            if (res.server) {
+              return ok({ server: { ...res.server, live_status: liveMap.get(res.server.name) ?? null } })
+            }
+            return ok({
+              items: (res.items ?? []).map((item) => ({ ...item, live_status: liveMap.get(item.name) ?? null })),
+              live_statuses: Array.from(liveMap.values()),
+            })
+          }
+          if (domain === 'skill') {
+            const includeContent = input.include_content === true
+            return ok(await callAdmin('inspect_skills', { ...(ref ? { ref } : {}), ...(includeContent ? { include_content: true } : {}) }))
+          }
+          if (domain === 'undo') {
+            return ok(await callAdmin('list_undo_entries', {}))
+          }
+          return ok(await callAdmin('inspect_domain_summary', { domain, ...(ref ? { ref } : {}) }))
+        } catch (error) {
+          return fail(error)
+        }
+      }
+      return fail(new Error(`inspect_crabot.view 非法，允许值：${INSPECT_CRABOT_VIEWS.join(', ')}`))
     },
   })
+
+  // --- 自管理写工具（仅在注入 selfManagement 上下文后按权限开放） ---
+  const selfMgmt = deps.selfManagement
+  const requireSelfMgmtWrite = async (domain: CliDomain): Promise<NonNullable<typeof selfMgmt>> => {
+    if (!selfMgmt) throw new Error('PERMISSION_DENIED: 当前上下文不支持 Crabot 自管理操作')
+    const permissions = await selfMgmt.resolvePermissions()
+    if (!permissions || permissions.cli_access[domain] !== 'write') {
+      throw new Error(`PERMISSION_DENIED: 需要 cli_access.${domain}='write' 权限`)
+    }
+    return selfMgmt
+  }
+  const actorLabelFor = (ctx: NonNullable<typeof selfMgmt>): string => ctx.actorLabel ?? 'manager'
+
+  const undoCrabotChange = selfMgmt ? defineTool({
+    name: 'undo_crabot_change',
+    description: '撤回一条 24 小时内的 Crabot 自管理变更（默认撤回最近一条；dry_run=true 可预览不执行）。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        undo_id: { type: 'string', description: '可选：指定要撤回的 undo_id，缺省为最近一条' },
+        dry_run: { type: 'boolean', description: '仅预览将要执行的回滚说明，不实际修改' },
+      },
+    },
+    isReadOnly: false,
+    call: async (rawInput) => {
+      try {
+        const ctx = await requireSelfMgmtWrite('undo')
+        const input = asRecord(rawInput)
+        const undoId = typeof input.undo_id === 'string' && input.undo_id.trim() ? input.undo_id.trim() : undefined
+        const result = await callAdmin<{ undo_id?: string; dry_run?: boolean }, UndoExecutionResult>('execute_undo', {
+          ...(undoId ? { undo_id: undoId } : {}),
+          ...(input.dry_run === true ? { dry_run: true } : {}),
+        })
+        if (result.undone && result.affected_domains.length > 0) {
+          await ctx.syncRuntimeConfig?.()
+        }
+        return ok({
+          ...result,
+          ...(result.undone ? { reload_scope: MCP_RELOAD_SCOPE_DESCRIPTION } : {}),
+        })
+      } catch (error) {
+        return fail(error)
+      }
+    },
+  }) : undefined
+
+  const stringMapSchema = { type: 'object', additionalProperties: { type: 'string' } }
+  const manageMcp = selfMgmt ? defineTool({
+    name: 'manage_mcp',
+    description:
+      '受权管理 MCP Server：create（新增）、update（改命令/参数/增量环境变量 env_set/env_unset 等）、' +
+      'toggle（启停）、restart（仅原子重连目标单台 MCP，不打断其它健康服务）、delete（两步确认删除）。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['create', 'update', 'toggle', 'restart', 'delete'] },
+        ref: { type: 'string', description: 'update/toggle/restart/delete 必填：MCP Server ID 或名称' },
+        name: { type: 'string' },
+        transport: { type: 'string', enum: ['stdio', 'streamable-http', 'sse'] },
+        command: { type: 'string' },
+        args: { type: 'array', items: { type: 'string' } },
+        url: { type: 'string' },
+        description: { type: 'string' },
+        enabled: { type: 'boolean' },
+        managed_runtime: { type: ['string', 'null'], enum: ['python', 'node', null] },
+        env: stringMapSchema,
+        env_set: stringMapSchema,
+        env_unset: { type: 'array', items: { type: 'string' } },
+        headers: stringMapSchema,
+        headers_set: stringMapSchema,
+        headers_unset: { type: 'array', items: { type: 'string' } },
+        confirmation_token: { type: 'string', description: 'delete 二次确认令牌（首次不传获取 side_effects 预览）' },
+      },
+      required: ['action'],
+    },
+    isReadOnly: false,
+    call: async (rawInput) => {
+      try {
+        const ctx = await requireSelfMgmtWrite('mcp')
+        const input = asRecord(rawInput)
+        const action = typeof input.action === 'string' ? input.action : ''
+        const actor = actorLabelFor(ctx)
+        const ref = typeof input.ref === 'string' ? input.ref.trim() : ''
+
+        if (action === 'restart') {
+          if (!ref) throw new Error('manage_mcp(restart) 需要提供 ref')
+          return ok(await callAdmin('restart_mcp_server', { ref }))
+        }
+        if (action === 'delete') {
+          if (!ref) throw new Error('manage_mcp(delete) 需要提供 ref')
+          const res = await callAdmin<{ ref: string; confirmation_token?: string }, { deleted?: boolean }>(
+            'delete_mcp_server',
+            {
+              ref,
+              ...(typeof input.confirmation_token === 'string' ? { confirmation_token: input.confirmation_token } : {}),
+            },
+          )
+          if (res.deleted) {
+            await ctx.syncRuntimeConfig?.()
+            return ok({ ...res, reload_scope: MCP_RELOAD_SCOPE_DESCRIPTION })
+          }
+          return ok(res)
+        }
+        if (action === 'toggle') {
+          if (!ref || typeof input.enabled !== 'boolean') {
+            throw new Error('manage_mcp(toggle) 需要提供 ref 和 boolean 类型 enabled')
+          }
+          const updated = await callAdmin<Record<string, unknown>, { server: { name: string }; undo_id: string }>(
+            'update_mcp_server',
+            { ref, enabled: input.enabled, actor },
+          )
+          await ctx.syncRuntimeConfig?.()
+          const live = ctx.getMcpLiveStatuses?.().find((s) => s.name === updated.server.name) ?? null
+          return ok({ ...updated, live_status: live, reload_scope: MCP_RELOAD_SCOPE_DESCRIPTION })
+        }
+        if (action === 'create') {
+          if (typeof input.name !== 'string' || !input.name.trim()) throw new Error('manage_mcp(create) 需要 name')
+          const { action: _a, ref: _r, confirmation_token: _c, env_set: _es, env_unset: _eu, headers_set: _hs, headers_unset: _hu, ...fields } = input
+          const created = await callAdmin<Record<string, unknown>, { server: { name: string }; undo_id: string }>(
+            'create_mcp_server',
+            { ...fields, actor },
+          )
+          await ctx.syncRuntimeConfig?.()
+          const live = ctx.getMcpLiveStatuses?.().find((s) => s.name === created.server.name) ?? null
+          return ok({ ...created, live_status: live, reload_scope: MCP_RELOAD_SCOPE_DESCRIPTION })
+        }
+        if (action === 'update') {
+          if (!ref) throw new Error('manage_mcp(update) 需要提供 ref')
+          const { action: _a, confirmation_token: _c, ...fields } = input
+          const updated = await callAdmin<Record<string, unknown>, { server: { name: string }; undo_id: string; runtime_changed: boolean }>(
+            'update_mcp_server',
+            { ...fields, ref, actor },
+          )
+          await ctx.syncRuntimeConfig?.()
+          const live = ctx.getMcpLiveStatuses?.().find((s) => s.name === updated.server.name) ?? null
+          return ok({ ...updated, live_status: live, reload_scope: MCP_RELOAD_SCOPE_DESCRIPTION })
+        }
+        throw new Error(`manage_mcp.action 非法: ${action}`)
+      } catch (error) {
+        return fail(error)
+      }
+    },
+  }) : undefined
+
+  const manageSkill = selfMgmt ? defineTool({
+    name: 'manage_skill',
+    description:
+      '受权管理 Agent Skill：create（创建）、update（更新内容/描述/标签）、toggle（启停）、' +
+      'restore（回滚至上一版本）、delete（两步确认删除）。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['create', 'update', 'toggle', 'restore', 'delete'] },
+        ref: { type: 'string', description: 'update/toggle/restore/delete 必填：Skill ID 或名称' },
+        name: { type: 'string' },
+        description: { type: 'string' },
+        version: { type: 'string' },
+        content: { type: 'string' },
+        trigger_phrases: { type: 'array', items: { type: 'string' } },
+        enabled: { type: 'boolean' },
+        is_essential: { type: 'boolean' },
+        confirmation_token: { type: 'string', description: 'delete 二次确认令牌（首次不传获取预览）' },
+      },
+      required: ['action'],
+    },
+    isReadOnly: false,
+    call: async (rawInput) => {
+      try {
+        const ctx = await requireSelfMgmtWrite('skill')
+        const input = asRecord(rawInput)
+        const action = typeof input.action === 'string' ? input.action : ''
+        const actor = actorLabelFor(ctx)
+        const ref = typeof input.ref === 'string' ? input.ref.trim() : ''
+
+        if (action === 'restore') {
+          if (!ref) throw new Error('manage_skill(restore) 需要提供 ref')
+          const res = await callAdmin('restore_skill', { ref, actor })
+          await ctx.syncRuntimeConfig?.()
+          return ok(res)
+        }
+        if (action === 'delete') {
+          if (!ref) throw new Error('manage_skill(delete) 需要提供 ref')
+          const res = await callAdmin<{ ref: string; confirmation_token?: string }, { deleted?: boolean }>(
+            'delete_skill',
+            {
+              ref,
+              ...(typeof input.confirmation_token === 'string' ? { confirmation_token: input.confirmation_token } : {}),
+            },
+          )
+          if (res.deleted) await ctx.syncRuntimeConfig?.()
+          return ok(res)
+        }
+        if (action === 'toggle') {
+          if (!ref || typeof input.enabled !== 'boolean') {
+            throw new Error('manage_skill(toggle) 需要提供 ref 和 boolean 类型 enabled')
+          }
+          const res = await callAdmin('update_skill', { ref, enabled: input.enabled, actor })
+          await ctx.syncRuntimeConfig?.()
+          return ok(res)
+        }
+        if (action === 'create') {
+          if (typeof input.name !== 'string' || typeof input.description !== 'string' || typeof input.content !== 'string') {
+            throw new Error('manage_skill(create) 需要 name、description、content')
+          }
+          const { action: _a, ref: _r, confirmation_token: _c, ...fields } = input
+          const res = await callAdmin('create_skill', { ...fields, actor })
+          await ctx.syncRuntimeConfig?.()
+          return ok(res)
+        }
+        if (action === 'update') {
+          if (!ref) throw new Error('manage_skill(update) 需要提供 ref')
+          const { action: _a, confirmation_token: _c, ...fields } = input
+          const res = await callAdmin('update_skill', { ...fields, ref, actor })
+          await ctx.syncRuntimeConfig?.()
+          return ok(res)
+        }
+        throw new Error(`manage_skill.action 非法: ${action}`)
+      } catch (error) {
+        return fail(error)
+      }
+    },
+  }) : undefined
 
   // --- get_friend_permissions ---
   // 直接对应 admin RPC `get_friend_permissions`，只在模型可见结果中省略未实装权限类别。
@@ -803,6 +1116,9 @@ export function buildCrabotInfoTools(deps: CrabotInfoToolsDeps): ToolDefinition[
 
   return [
     inspectCrabot,
+    ...(undoCrabotChange ? [undoCrabotChange] : []),
+    ...(manageMcp ? [manageMcp] : []),
+    ...(manageSkill ? [manageSkill] : []),
     ...(createSchedule && getSchedule ? [createSchedule, getSchedule] : []),
     listSchedules,
     ...(updateSchedule && deleteSchedule && triggerSchedule

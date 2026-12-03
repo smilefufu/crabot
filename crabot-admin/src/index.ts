@@ -76,6 +76,17 @@ import { canonicalizeJson,
   type ScheduleId,
   type AgentCliExecutionRef,
   type CliDomain,
+  MCP_RELOAD_SCOPE_DESCRIPTION,
+  type AdminUndoEntryView,
+  type ConfirmationRequiredResult,
+  type MaskedMCPServerView,
+  type MaskedSkillDetailView,
+  type MaskedSkillView,
+  type McpRestartResult,
+  type ReconnectMcpServerParams,
+  type ReconnectMcpServerResult,
+  type SystemHealthSummary,
+  type UndoExecutionResult,
   generateId,
   generateTimestamp,
   proxyManager,
@@ -97,6 +108,16 @@ import { canonicalizeJson,
   GOAL_SHOW_BARE,
   GOAL_CLEAR_BARE,
 } from 'crabot-shared'
+import {
+  isRetiredNonAgentSkill,
+  maskDomainSummary,
+  maskTextSecrets,
+  SelfManagementService,
+  type SkillMetaSnapshot,
+  toAdminUndoEntryView,
+  toMaskedMcpServerView,
+  toMaskedSkillView,
+} from './self-management-service.js'
 import {
   type CompleteDailyReflectionParams,
   type CompleteDailyReflectionResult,
@@ -280,6 +301,7 @@ import {
   EssentialToolsManager,
   DuplicateSkillError,
   type MCPServerRegistryEntry,
+  type SkillRegistryEntry,
 } from './mcp-skill-manager.js'
 import { SubAgentManager, resolveSubAgentModel } from './subagent-manager.js'
 import { getPresetVendors, initVendorRegistry } from './vendor-registry.js'
@@ -362,7 +384,7 @@ function classifyAgentCliRoute(method: string | undefined, pathname: string): Ag
   return allowed('provider', ['GET', 'POST', 'DELETE'], /^\/api\/model-providers(?:\/[^/]+(?:\/(?:test|refresh-models))?)?$/)
     ?? allowed('agent', ['GET', 'PATCH'], /^\/api\/agent-instances(?:\/[^/]+(?:\/config)?)?$/)
     ?? allowed('agent', ['POST'], /^\/api\/modules\/crabot-agent\/restart$/)
-    ?? allowed('mcp', ['GET', 'POST', 'PATCH', 'DELETE'], /^\/api\/mcp-servers(?:\/import-json|\/[^/]+)?$/)
+    ?? allowed('mcp', ['GET', 'POST', 'PATCH', 'DELETE'], /^\/api\/mcp-servers(?:\/import-json|\/[^/]+(?:\/restart)?)?$/)
     ?? allowed('skill', ['GET', 'POST', 'PATCH', 'DELETE'], /^\/api\/skills(?:\/import-git\/(?:scan|install)|\/import-local|\/[^/]+(?:\/restore)?)?$/)
     ?? allowed('schedule', ['GET', 'POST', 'PATCH', 'DELETE'], /^\/api\/schedules(?:\/[^/]+(?:\/trigger)?)?$/)
     ?? allowed('channel', ['GET', 'POST', 'PATCH'], /^\/api\/channel-instances(?:\/[^/]+(?:\/(?:config|start|stop|restart))?)?$/)
@@ -370,6 +392,7 @@ function classifyAgentCliRoute(method: string | undefined, pathname: string): Ag
     ?? allowed('permission', ['GET', 'POST', 'PATCH', 'DELETE'], /^\/api\/permission-templates(?:\/[^/]+)?$/)
     ?? allowed('config', ['GET', 'PATCH'], /^\/api\/(?:model-config\/global|proxy-config)$/)
     ?? allowed('config', ['GET'], /^\/api\/model-config\/agents\/crabot-agent$/)
+    ?? allowed('undo', ['GET', 'POST'], /^\/api\/undo$/)
 }
 
 function hasCliAccess(actual: 'none' | 'read' | 'write', required: 'read' | 'write'): boolean {
@@ -803,6 +826,7 @@ export class AdminModule extends ModuleBase {
 
   // 版本检查与升级服务
   private versionService!: VersionService
+  private readonly selfManagementService: SelfManagementService
 
   // 模块 env 配置缓存
   private moduleEnvConfigCache: Map<string, Record<string, string>> = new Map()
@@ -988,6 +1012,7 @@ export class AdminModule extends ModuleBase {
       dataDir: this.adminConfig.data_dir,
       proxyUrlProvider: () => proxyManager.getProxyUrl(),
     })
+    this.selfManagementService = new SelfManagementService(this.adminConfig.data_dir, () => this.jwtSecret)
 
     this.memoryV2Router = createMemoryV2RestRouter({
       rpcClient: this.rpcClient,
@@ -1188,6 +1213,22 @@ export class AdminModule extends ModuleBase {
     this.registerMethod('increment_task_goal_tokens', this.handleIncrementTaskGoalTokens.bind(this))
     this.registerMethod('complete_task_goal', this.handleCompleteTaskGoal.bind(this))
     this.registerMethod('clear_task_goal', this.handleClearTaskGoal.bind(this))
+
+    // 自我认知与自我管理服务契约（2026-12-03）
+    this.registerMethod('get_system_health', this.handleGetSystemHealth.bind(this))
+    this.registerMethod('inspect_mcp_servers', this.handleInspectMcpServers.bind(this))
+    this.registerMethod('inspect_skills', this.handleInspectSkills.bind(this))
+    this.registerMethod('inspect_domain_summary', this.handleInspectDomainSummary.bind(this))
+    this.registerMethod('create_mcp_server', this.handleCreateMcpServerSelfMgmt.bind(this))
+    this.registerMethod('update_mcp_server', this.handleUpdateMcpServerSelfMgmt.bind(this))
+    this.registerMethod('delete_mcp_server', this.handleDeleteMcpServerSelfMgmt.bind(this))
+    this.registerMethod('restart_mcp_server', this.handleRestartMcpServerSelfMgmt.bind(this))
+    this.registerMethod('create_skill', this.handleCreateSkillSelfMgmt.bind(this))
+    this.registerMethod('update_skill', this.handleUpdateSkillSelfMgmt.bind(this))
+    this.registerMethod('restore_skill', this.handleRestoreSkillSelfMgmt.bind(this))
+    this.registerMethod('delete_skill', this.handleDeleteSkillSelfMgmt.bind(this))
+    this.registerMethod('list_undo_entries', this.handleListUndoEntries.bind(this))
+    this.registerMethod('execute_undo', this.handleExecuteUndoSelfMgmt.bind(this))
   }
 
   // ============================================================================
@@ -2202,6 +2243,23 @@ export class AdminModule extends ModuleBase {
       // MCP Server JSON 批量导入
       if (pathname === '/api/mcp-servers/import-json' && req.method === 'POST') {
         await this.handleImportMCPServersFromJsonApi(req, res)
+        return
+      }
+
+      if (pathname.match(/^\/api\/mcp-servers\/[^/]+\/restart$/) && req.method === 'POST') {
+        const id = decodeURIComponent(pathname.split('/')[3])
+        await this.handleRestartMCPServerApi(req, res, id)
+        return
+      }
+
+      if (pathname === '/api/undo' && req.method === 'GET') {
+        const items = await this.selfManagementService.undoStore.listViews(50)
+        sendJson(res, 200, { items })
+        return
+      }
+
+      if (pathname === '/api/undo' && req.method === 'POST') {
+        await this.handleExecuteUndoApi(req, res)
         return
       }
 
@@ -12967,6 +13025,638 @@ export class AdminModule extends ModuleBase {
     } finally {
       await fs.rm(outPath, { force: true })
       await fs.rm(stagingRoot, { recursive: true, force: true })
+    }
+  }
+
+  // ============================================================================
+  // 自我认知与自我管理服务实现（2026-12-03）
+  // ============================================================================
+
+  private resolveMcpServerByRef(ref: string): MCPServerRegistryEntry {
+    const trimmed = typeof ref === 'string' ? ref.trim() : ''
+    if (!trimmed) throw new RpcError('INVALID_PARAMS', 'MCP ref 必填')
+    const direct = this.mcpServerManager.get(trimmed)
+    if (direct) return direct
+    const all = this.mcpServerManager.list()
+    const exact = all.filter((s) => s.name === trimmed)
+    if (exact.length === 1) return exact[0]
+    const lower = trimmed.toLowerCase()
+    const ci = all.filter((s) => s.name.toLowerCase() === lower)
+    if (ci.length === 1) return ci[0]
+    if (ci.length > 1) throw new RpcError('INVALID_PARAMS', `MCP 名称 "${trimmed}" 匹配多条记录，请使用精确 ID`)
+    throw new RpcError('NOT_FOUND', `MCP Server not found: ${trimmed}`)
+  }
+
+  private resolveSkillByRef(ref: string): SkillRegistryEntry {
+    const trimmed = typeof ref === 'string' ? ref.trim() : ''
+    if (!trimmed) throw new RpcError('INVALID_PARAMS', 'Skill ref 必填')
+    const direct = this.skillManager.get(trimmed)
+    const resolveMatch = (entry: SkillRegistryEntry): SkillRegistryEntry => {
+      if (isRetiredNonAgentSkill(entry.name)) {
+        throw new RpcError('FORBIDDEN', `Skill "${entry.name}" 已退役且不作为 Agent Skill 管理`)
+      }
+      return entry
+    }
+    if (direct) return resolveMatch(direct)
+    const active = this.skillManager.list().filter((s) => !isRetiredNonAgentSkill(s.name))
+    const exact = active.filter((s) => s.name === trimmed)
+    if (exact.length === 1) return exact[0]
+    const lower = trimmed.toLowerCase()
+    const ci = active.filter((s) => s.name.toLowerCase() === lower)
+    if (ci.length === 1) return ci[0]
+    if (ci.length > 1) throw new RpcError('INVALID_PARAMS', `Skill 名称 "${trimmed}" 匹配多条记录，请使用精确 ID`)
+    const retired = this.skillManager.list().find((s) => isRetiredNonAgentSkill(s.name) && s.name.toLowerCase() === lower)
+    if (retired) throw new RpcError('FORBIDDEN', `Skill "${retired.name}" 已退役且不作为 Agent Skill 管理`)
+    throw new RpcError('NOT_FOUND', `Skill not found: ${trimmed}`)
+  }
+
+  private mergeRecordPatch(
+    existing: Record<string, string> | undefined,
+    replacement: Record<string, string> | undefined,
+    setPatch: Record<string, string> | undefined,
+    unsetKeys: readonly string[] | undefined,
+  ): Record<string, string> | undefined {
+    if (replacement === undefined && setPatch === undefined && (!unsetKeys || unsetKeys.length === 0)) {
+      return existing
+    }
+    const merged: Record<string, string> = replacement !== undefined ? { ...replacement } : { ...(existing ?? {}) }
+    for (const key of unsetKeys ?? []) delete merged[key]
+    if (setPatch) {
+      for (const [k, v] of Object.entries(setPatch)) merged[k] = v
+    }
+    return Object.keys(merged).length > 0 ? merged : undefined
+  }
+
+  private async handleGetSystemHealth(): Promise<SystemHealthSummary> {
+    let moduleManagerAvailable = true
+    const warnings: string[] = []
+    let modules: Array<{ module_id: string; module_type: string; status: string; port?: number }> = []
+    try {
+      const mmResult = await this.rpcClient.callModuleManager<
+        Record<string, never>,
+        { modules: Array<{ module_id: string; module_type: string; status: string; port?: number }> }
+      >('list_modules', {}, this.config.moduleId)
+      modules = (mmResult.modules ?? []).map((m) => ({
+        module_id: m.module_id,
+        module_type: m.module_type,
+        status: m.status,
+        ...(typeof m.port === 'number' ? { port: m.port } : {}),
+      }))
+    } catch (error) {
+      moduleManagerAvailable = false
+      warnings.push(`Module Manager 暂不可用: ${maskTextSecrets(error instanceof Error ? error.message : String(error))}`)
+    }
+
+    let configRevision: number | null = null
+    try {
+      configRevision = (await this.configMutationCoordinator.current())?.revision ?? null
+    } catch {
+      warnings.push('配置修订版本号暂不可读取')
+    }
+
+    const channels = this.channelManager.listInstances({ page: 1, page_size: 100 }).items.map((c) => ({
+      id: c.id,
+      name: c.name,
+      platform: c.platform,
+      auto_start: Boolean(c.auto_start),
+      module_registered: Boolean(c.module_registered),
+    }))
+    const mcpServers = this.mcpServerManager.list()
+    const skills = this.skillManager.list().filter((s) => !isRetiredNonAgentSkill(s.name))
+    const hasErrorModule = modules.some((m) => m.status === 'error' || m.status === 'stopped')
+
+    return {
+      status: !moduleManagerAvailable || hasErrorModule ? 'degraded' : 'healthy',
+      checked_at: generateTimestamp(),
+      config_revision: configRevision,
+      module_manager_available: moduleManagerAvailable,
+      modules,
+      channels,
+      counts: {
+        mcp_servers_total: mcpServers.length,
+        mcp_servers_enabled: mcpServers.filter((s) => s.enabled).length,
+        skills_total: skills.length,
+        skills_enabled: skills.filter((s) => s.enabled).length,
+        providers_total: this.modelProviderManager.listProviders().length,
+        schedules_total: this.schedules.size,
+        friends_total: this.friends.size,
+        permission_templates_total: this.permissionTemplateManager.list().length,
+      },
+      ...(warnings.length > 0 ? { warnings } : {}),
+    }
+  }
+
+  private async handleInspectMcpServers(params: { ref?: string } = {}): Promise<{
+    items?: MaskedMCPServerView[]
+    server?: MaskedMCPServerView
+  }> {
+    if (params.ref) {
+      const entry = this.resolveMcpServerByRef(params.ref)
+      return { server: toMaskedMcpServerView(entry) }
+    }
+    return {
+      items: this.mcpServerManager.list().map(toMaskedMcpServerView),
+    }
+  }
+
+  private async handleInspectSkills(params: { ref?: string; include_content?: boolean } = {}): Promise<{
+    items?: MaskedSkillView[]
+    skill?: MaskedSkillView | MaskedSkillDetailView
+  }> {
+    if (params.ref) {
+      const entry = this.resolveSkillByRef(params.ref)
+      if (params.include_content) {
+        const restEntry = await this.skillManager.toRestEntry(entry)
+        return { skill: toMaskedSkillView(entry, restEntry.content) }
+      }
+      return { skill: toMaskedSkillView(entry) }
+    }
+    const items = this.skillManager
+      .list()
+      .filter((s) => !isRetiredNonAgentSkill(s.name))
+      .map((s) => toMaskedSkillView(s))
+    return { items }
+  }
+
+  private matchRefByIdOrName<T extends { id: string; name?: string; display_name?: string }>(items: readonly T[], ref: string): T {
+    const trimmed = ref.trim()
+    const direct = items.find((item) => item.id === trimmed)
+    if (direct) return direct
+    const lower = trimmed.toLowerCase()
+    const ci = items.filter((item) => (item.name ?? item.display_name ?? '').toLowerCase() === lower)
+    if (ci.length === 1) return ci[0]
+    if (ci.length > 1) throw new RpcError('INVALID_PARAMS', `名称 "${trimmed}" 匹配多条记录，请使用精确 ID`)
+    throw new RpcError('NOT_FOUND', `Not found: ${trimmed}`)
+  }
+
+  private async handleInspectDomainSummary(params: {
+    domain: 'provider' | 'agent' | 'channel' | 'friend' | 'permission'
+    ref?: string
+  }): Promise<{ domain: string; items?: unknown[]; item?: unknown }> {
+    const { domain, ref } = params
+    switch (domain) {
+      case 'provider': {
+        const providers = this.modelProviderManager.listProviders().map((p) => this.sanitizeProviderForApi(p) as { id: string; name?: string })
+        if (ref) return { domain, item: maskDomainSummary(this.matchRefByIdOrName(providers, ref)) }
+        return { domain, items: providers.map((p) => maskDomainSummary(p)) }
+      }
+      case 'agent': {
+        const core = this.agentManager.getInstance('crabot-agent')
+        if (ref && ref.trim() !== 'crabot-agent' && ref.trim().toLowerCase() !== (core?.name?.toLowerCase() ?? '')) {
+          throw new RpcError('NOT_FOUND', `Agent instance not found: ${ref}`)
+        }
+        const stored = this.agentManager.getConfig('crabot-agent')
+        const summary = {
+          instance: core ? { id: core.id, name: core.name, implementation_id: core.implementation_id, module_registered: core.module_registered } : null,
+          model_slots: stored?.model_config ?? {},
+          thinking: stored?.thinking ?? null,
+          global_defaults: this.modelProviderManager.getGlobalConfig(),
+          proxy: this.modelProviderManager.getProxyConfig(),
+        }
+        return ref ? { domain, item: maskDomainSummary(summary) } : { domain, items: [maskDomainSummary(summary)] }
+      }
+      case 'channel': {
+        const channels = this.channelManager.listInstances({ page: 1, page_size: 100 }).items
+        if (ref) return { domain, item: maskDomainSummary(this.matchRefByIdOrName(channels, ref)) }
+        return { domain, items: channels.map((c) => maskDomainSummary(c)) }
+      }
+      case 'friend': {
+        const friends = Array.from(this.friends.values())
+        if (ref) return { domain, item: maskDomainSummary(this.matchRefByIdOrName(friends, ref)) }
+        return { domain, items: friends.map((f) => maskDomainSummary(f)) }
+      }
+      case 'permission': {
+        const templates = this.permissionTemplateManager.list()
+        if (ref) return { domain, item: maskDomainSummary(this.matchRefByIdOrName(templates, ref)) }
+        return { domain, items: templates.map((t) => maskDomainSummary(t)) }
+      }
+      default:
+        throw new RpcError('INVALID_PARAMS', `Unsupported domain summary: ${String(domain)}`)
+    }
+  }
+
+  private async handleCreateMcpServerSelfMgmt(params: {
+    name: string
+    transport?: 'stdio' | 'streamable-http' | 'sse'
+    command?: string
+    args?: string[]
+    env?: Record<string, string>
+    url?: string
+    headers?: Record<string, string>
+    description?: string
+    managed_runtime?: 'python' | 'node' | null
+    actor?: string
+  }): Promise<{ server: MaskedMCPServerView; undo_id: string }> {
+    const name = typeof params.name === 'string' ? params.name.trim() : ''
+    if (!name) throw new RpcError('INVALID_PARAMS', 'MCP name 必填')
+    if (this.mcpServerManager.list().some((s) => s.name === name)) {
+      throw new RpcError('ADMIN_MCP_SERVER_NAME_EXISTS', `MCP Server "${name}" 已存在`)
+    }
+    const created = await this.mcpServerManager.create({ ...params, name })
+    const undo = await this.selfManagementService.undoStore.append({
+      actor: params.actor ?? 'manager',
+      operation: 'mcp:create',
+      summary: `创建 MCP Server "${created.name}"`,
+      preview_description: `删除 MCP Server "${created.name}" (${created.id})`,
+      reverse: { kind: 'delete_mcp', server_id: created.id, server_name: created.name },
+    })
+    return { server: toMaskedMcpServerView(created), undo_id: undo.id }
+  }
+
+  private async handleUpdateMcpServerSelfMgmt(params: {
+    ref?: string
+    server_id?: string
+    name?: string
+    transport?: 'stdio' | 'streamable-http' | 'sse'
+    command?: string
+    args?: string[]
+    url?: string
+    description?: string
+    enabled?: boolean
+    is_essential?: boolean
+    managed_runtime?: 'python' | 'node' | null
+    env?: Record<string, string>
+    env_set?: Record<string, string>
+    env_unset?: string[]
+    headers?: Record<string, string>
+    headers_set?: Record<string, string>
+    headers_unset?: string[]
+    actor?: string
+  }): Promise<{ server: MaskedMCPServerView; undo_id: string; runtime_changed: boolean }> {
+    const entry = this.resolveMcpServerByRef(params.ref ?? params.server_id ?? '')
+    const before = structuredClone(entry)
+    if (params.name !== undefined && params.name.trim() !== entry.name) {
+      const nextName = params.name.trim()
+      if (!nextName) throw new RpcError('INVALID_PARAMS', 'MCP name 不能为空')
+      if (this.mcpServerManager.list().some((s) => s.name === nextName && s.id !== entry.id)) {
+        throw new RpcError('ADMIN_MCP_SERVER_NAME_EXISTS', `MCP Server "${nextName}" 已存在`)
+      }
+    }
+    const nextEnv = this.mergeRecordPatch(entry.env, params.env, params.env_set, params.env_unset)
+    const nextHeaders = this.mergeRecordPatch(entry.headers, params.headers, params.headers_set, params.headers_unset)
+    const beforeRuntime = canonicalizeJson(this.mcpServerManager.runtimeSemanticEntries())
+    const updated = await this.mcpServerManager.update(entry.id, {
+      ...(params.name !== undefined ? { name: params.name.trim() } : {}),
+      ...(params.transport !== undefined ? { transport: params.transport } : {}),
+      ...(params.command !== undefined ? { command: params.command } : {}),
+      ...(params.args !== undefined ? { args: params.args } : {}),
+      ...(params.url !== undefined ? { url: params.url } : {}),
+      ...(params.description !== undefined ? { description: params.description } : {}),
+      ...(params.enabled !== undefined ? { enabled: params.enabled } : {}),
+      ...(params.is_essential !== undefined ? { is_essential: params.is_essential } : {}),
+      ...(params.managed_runtime !== undefined ? { managed_runtime: params.managed_runtime } : {}),
+      ...(nextEnv !== entry.env ? { env: nextEnv ?? {} } : {}),
+      ...(nextHeaders !== entry.headers ? { headers: nextHeaders ?? {} } : {}),
+    })
+    const afterRuntime = canonicalizeJson(this.mcpServerManager.runtimeSemanticEntries())
+    const undo = await this.selfManagementService.undoStore.append({
+      actor: params.actor ?? 'manager',
+      operation: 'mcp:update',
+      summary: `更新 MCP Server "${updated.name}"`,
+      preview_description: `恢复 MCP Server "${before.name}" 更新前的配置`,
+      reverse: { kind: 'restore_mcp', server_id: before.id, snapshot: before },
+    })
+    return {
+      server: toMaskedMcpServerView(updated),
+      undo_id: undo.id,
+      runtime_changed: beforeRuntime !== afterRuntime,
+    }
+  }
+
+  private async handleDeleteMcpServerSelfMgmt(params: {
+    ref?: string
+    server_id?: string
+    confirmation_token?: string
+  }): Promise<ConfirmationRequiredResult | { status: 'deleted'; deleted: true; server_id: string; server_name: string }> {
+    const entry = this.resolveMcpServerByRef(params.ref ?? params.server_id ?? '')
+    if (entry.is_builtin) {
+      throw new RpcError('FORBIDDEN', `内置 MCP Server "${entry.name}" 不可删除`)
+    }
+    const targetParams = { server_id: entry.id }
+    if (!params.confirmation_token) {
+      return this.selfManagementService.confirmTokens.issue(
+        'mcp:delete',
+        targetParams,
+        [{ type: entry.enabled ? 'mcp_tools_removed' : 'mcp_entry_removed', summary: `将永久删除 MCP "${entry.name}" (${entry.id})`, targets: [entry.id] }],
+        '删除将丢失现有命令/参数/环境变量配置，且不记入 Undo 撤回队列。',
+      )
+    }
+    const verify = this.selfManagementService.confirmTokens.verifyAndConsume(params.confirmation_token, 'mcp:delete', targetParams)
+    if (!verify.valid) {
+      throw new RpcError('INVALID_PARAMS', `确认令牌无效（${verify.reason}），请重新获取预览确认`)
+    }
+    await this.mcpServerManager.delete(entry.id)
+    return { status: 'deleted', deleted: true, server_id: entry.id, server_name: entry.name }
+  }
+
+  private async handleRestartMcpServerSelfMgmt(params: { ref?: string; server_id?: string }): Promise<McpRestartResult> {
+    const entry = this.resolveMcpServerByRef(params.ref ?? params.server_id ?? '')
+    if (!entry.enabled) {
+      throw new RpcError('ADMIN_MCP_SERVER_DISABLED', `MCP Server "${entry.name}" 当前未启用，请先启用后再重启`)
+    }
+    try {
+      const rpcResult = await this.callAgentRpc<ReconnectMcpServerParams, ReconnectMcpServerResult>(
+        'reconnect_mcp_server',
+        { server_id: entry.id, server_name: entry.name },
+      )
+      return {
+        restarted: rpcResult.reconnected,
+        status: rpcResult.status,
+        server_id: entry.id,
+        server_name: entry.name,
+        tool_count: rpcResult.tool_count,
+        ...(rpcResult.error ? { error: maskTextSecrets(rpcResult.error) } : {}),
+        reload_scope: MCP_RELOAD_SCOPE_DESCRIPTION,
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error)
+      const isAgentDown = msg.includes('Agent not available')
+        || msg.includes('ECONNREFUSED')
+        || msg.includes('connect failed')
+        || msg.includes('cutover')
+        || msg.includes('RUNTIME_CLOSING')
+      if (!isAgentDown) throw error
+      return {
+        restarted: false,
+        status: 'agent_unavailable',
+        server_id: entry.id,
+        server_name: entry.name,
+        tool_count: 0,
+        error: maskTextSecrets(msg),
+        reload_scope: MCP_RELOAD_SCOPE_DESCRIPTION,
+      }
+    }
+  }
+
+  private async handleRestartMCPServerApi(req: IncomingMessage, res: ServerResponse, id: string): Promise<void> {
+    try {
+      await this.readJsonBody<Record<string, unknown>>(req).catch(() => ({}))
+      const result = await this.handleRestartMcpServerSelfMgmt({ ref: id })
+      sendJson(res, result.status === 'agent_unavailable' ? 503 : 200, result)
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'restart failed'
+      const code = (error as { code?: unknown }).code
+      const status = code === 'NOT_FOUND' ? 404 : code === 'ADMIN_MCP_SERVER_DISABLED' ? 400 : 500
+      sendJson(res, status, { error: msg, code })
+    }
+  }
+
+  private async handleCreateSkillSelfMgmt(params: {
+    name: string
+    description: string
+    content: string
+    version?: string
+    trigger_phrases?: string[]
+    actor?: string
+  }): Promise<{ skill: MaskedSkillDetailView; undo_id: string }> {
+    const name = typeof params.name === 'string' ? params.name.trim() : ''
+    if (!name || isRetiredNonAgentSkill(name)) {
+      throw new RpcError('FORBIDDEN', `禁止创建保留或退役 Skill 名称 "${name}"`)
+    }
+    if (this.skillManager.findByName(name)) {
+      throw new RpcError('ADMIN_SKILL_NAME_EXISTS', `Skill "${name}" 已存在`)
+    }
+    const created = await this.skillManager.create({
+      name,
+      description: params.description,
+      content: params.content,
+      version: params.version,
+      trigger_phrases: params.trigger_phrases,
+    })
+    const undo = await this.selfManagementService.undoStore.append({
+      actor: params.actor ?? 'manager',
+      operation: 'skill:create',
+      summary: `创建 Skill "${created.name}"`,
+      preview_description: `删除 Skill "${created.name}" (${created.id})`,
+      reverse: { kind: 'delete_skill', skill_id: created.id, skill_name: created.name },
+    })
+    return { skill: toMaskedSkillView(created, params.content), undo_id: undo.id }
+  }
+
+  private async handleUpdateSkillSelfMgmt(params: {
+    ref?: string
+    skill_id?: string
+    name?: string
+    description?: string
+    version?: string
+    content?: string
+    trigger_phrases?: string[]
+    enabled?: boolean
+    is_essential?: boolean
+    actor?: string
+  }): Promise<{ skill: MaskedSkillView | MaskedSkillDetailView; undo_id: string }> {
+    const entry = this.resolveSkillByRef(params.ref ?? params.skill_id ?? '')
+    if (params.content !== undefined && entry.source_type === 'scanned') {
+      throw new RpcError('FORBIDDEN', `Skill "${entry.name}" 来自工作区扫描，请直接维护工作区源文件或导入为管理版 Skill`)
+    }
+    if (params.name !== undefined && isRetiredNonAgentSkill(params.name.trim())) {
+      throw new RpcError('FORBIDDEN', `禁止重命名为退役内部 Skill "${params.name}"`)
+    }
+    const beforeMeta = {
+      name: entry.name,
+      description: entry.description,
+      version: entry.version,
+      ...(entry.trigger_phrases ? { trigger_phrases: [...entry.trigger_phrases] } : {}),
+      is_essential: entry.is_essential,
+      enabled: entry.enabled,
+    }
+    const beforeSnapshotAt = entry.previous_snapshot?.snapshotted_at
+    const updated = await this.skillManager.update(entry.id, {
+      ...(params.name !== undefined ? { name: params.name.trim() } : {}),
+      ...(params.description !== undefined ? { description: params.description } : {}),
+      ...(params.version !== undefined ? { version: params.version } : {}),
+      ...(params.content !== undefined ? { content: params.content } : {}),
+      ...(params.trigger_phrases !== undefined ? { trigger_phrases: params.trigger_phrases } : {}),
+      ...(params.enabled !== undefined ? { enabled: params.enabled } : {}),
+      ...(params.is_essential !== undefined ? { is_essential: params.is_essential } : {}),
+    })
+    const snapshotCreated = updated.previous_snapshot?.snapshotted_at !== undefined
+      && updated.previous_snapshot.snapshotted_at !== beforeSnapshotAt
+    const contentChanged = params.content !== undefined && snapshotCreated
+    const undo = await this.selfManagementService.undoStore.append({
+      actor: params.actor ?? 'manager',
+      operation: 'skill:update',
+      summary: `更新 Skill "${updated.name}"`,
+      preview_description: contentChanged
+        ? `恢复 Skill "${beforeMeta.name}" 至更新前的内容与元数据状态`
+        : `恢复 Skill "${beforeMeta.name}" 更新前的元数据/启停状态`,
+      reverse: contentChanged
+        ? { kind: 'restore_skill_snapshot', skill_id: updated.id, skill_name: updated.name, before_meta: beforeMeta }
+        : { kind: 'restore_skill_meta', skill_id: updated.id, snapshot: beforeMeta },
+    })
+    const view = params.content !== undefined
+      ? toMaskedSkillView(updated, (await this.skillManager.toRestEntry(updated)).content)
+      : toMaskedSkillView(updated)
+    return { skill: view, undo_id: undo.id }
+  }
+
+  private async handleRestoreSkillSelfMgmt(params: { ref?: string; skill_id?: string; actor?: string }): Promise<{
+    skill: MaskedSkillDetailView
+    undo_id: string
+  }> {
+    const entry = this.resolveSkillByRef(params.ref ?? params.skill_id ?? '')
+    const restored = await this.skillManager.restore(entry.id)
+    const restEntry = await this.skillManager.toRestEntry(restored)
+    const undo = await this.selfManagementService.undoStore.append({
+      actor: params.actor ?? 'manager',
+      operation: 'skill:restore',
+      summary: `回滚 Skill "${restored.name}" 到上一版本`,
+      preview_description: `再次回滚恢复 Skill "${restored.name}" 的前一个快照`,
+      reverse: { kind: 'restore_skill_snapshot', skill_id: restored.id, skill_name: restored.name },
+    })
+    return { skill: toMaskedSkillView(restored, restEntry.content), undo_id: undo.id }
+  }
+
+  private async handleDeleteSkillSelfMgmt(params: {
+    ref?: string
+    skill_id?: string
+    confirmation_token?: string
+  }): Promise<ConfirmationRequiredResult | { status: 'deleted'; deleted: true; skill_id: string; skill_name: string }> {
+    const entry = this.resolveSkillByRef(params.ref ?? params.skill_id ?? '')
+    if (entry.is_builtin) {
+      throw new RpcError('FORBIDDEN', `内置 Skill "${entry.name}" 不可删除`)
+    }
+    const targetParams = { skill_id: entry.id }
+    if (!params.confirmation_token) {
+      return this.selfManagementService.confirmTokens.issue(
+        'skill:delete',
+        targetParams,
+        [{ type: 'skill_removed', summary: `将永久删除 Skill "${entry.name}" (${entry.id}) 及其目录内容`, targets: [entry.id] }],
+        '删除将清除 Skill 目录文件与历史快照，且不记入 Undo 撤回队列。',
+      )
+    }
+    const verify = this.selfManagementService.confirmTokens.verifyAndConsume(params.confirmation_token, 'skill:delete', targetParams)
+    if (!verify.valid) {
+      throw new RpcError('INVALID_PARAMS', `确认令牌无效（${verify.reason}），请重新获取预览确认`)
+    }
+    await this.skillManager.delete(entry.id)
+    return { status: 'deleted', deleted: true, skill_id: entry.id, skill_name: entry.name }
+  }
+
+  private async handleListUndoEntries(params: { limit?: number } = {}): Promise<{ items: AdminUndoEntryView[] }> {
+    return { items: await this.selfManagementService.undoStore.listViews(params.limit ?? 20) }
+  }
+
+  private buildSkillMetaRestorePatch(
+    current: SkillRegistryEntry,
+    target: SkillMetaSnapshot,
+  ): Partial<Pick<SkillRegistryEntry, 'name' | 'description' | 'version' | 'trigger_phrases' | 'is_essential' | 'enabled'>> {
+    const patch: Partial<Pick<SkillRegistryEntry, 'name' | 'description' | 'version' | 'trigger_phrases' | 'is_essential' | 'enabled'>> = {}
+    if (target.name !== current.name) patch.name = target.name
+    if (target.description !== current.description) patch.description = target.description
+    if (target.version !== current.version) patch.version = target.version
+    if (target.is_essential !== current.is_essential) patch.is_essential = target.is_essential
+    if (target.enabled !== current.enabled) patch.enabled = target.enabled
+    if (JSON.stringify(current.trigger_phrases ?? []) !== JSON.stringify(target.trigger_phrases ?? [])) {
+      patch.trigger_phrases = target.trigger_phrases ? [...target.trigger_phrases] : []
+    }
+    return patch
+  }
+
+  private async handleExecuteUndoSelfMgmt(params: { undo_id?: string; dry_run?: boolean } = {}): Promise<UndoExecutionResult> {
+    const target = params.undo_id
+      ? await this.selfManagementService.undoStore.findById(params.undo_id)
+      : await this.selfManagementService.undoStore.latest()
+    if (!target) {
+      throw new RpcError(
+        params.undo_id ? 'NOT_FOUND' : 'UNDO_EMPTY',
+        params.undo_id ? `Undo record not found or expired: ${params.undo_id}` : '当前没有可撤回的变更记录',
+      )
+    }
+    const affectedDomains: Array<'mcp' | 'skills'> =
+      target.reverse.kind === 'delete_mcp' || target.reverse.kind === 'restore_mcp' ? ['mcp'] : ['skills']
+    const view = toAdminUndoEntryView(target)
+    if (params.dry_run) {
+      return { undone: false, dry_run: true, entry: view, affected_domains: affectedDomains }
+    }
+    try {
+      let result: unknown
+      switch (target.reverse.kind) {
+        case 'delete_mcp': {
+          await this.mcpServerManager.delete(target.reverse.server_id)
+          result = { deleted_server_id: target.reverse.server_id }
+          break
+        }
+        case 'restore_mcp': {
+          const snap = target.reverse.snapshot
+          const restored = await this.mcpServerManager.update(snap.id, {
+            name: snap.name,
+            transport: snap.transport,
+            command: snap.command,
+            args: snap.args,
+            env: snap.env ?? {},
+            url: snap.url,
+            headers: snap.headers ?? {},
+            description: snap.description,
+            is_essential: snap.is_essential,
+            enabled: snap.enabled,
+            managed_runtime: snap.managed_runtime ?? null,
+          })
+          result = { server: toMaskedMcpServerView(restored) }
+          break
+        }
+        case 'delete_skill': {
+          await this.skillManager.delete(target.reverse.skill_id)
+          result = { deleted_skill_id: target.reverse.skill_id }
+          break
+        }
+        case 'restore_skill_snapshot': {
+          const current = this.skillManager.get(target.reverse.skill_id)
+          if (!current) throw new Error(`Skill not found: ${target.reverse.skill_id}`)
+          const beforeMeta = target.reverse.before_meta
+          if (beforeMeta) {
+            if (beforeMeta.name !== current.name) {
+              const conflict = this.skillManager.findByName(beforeMeta.name)
+              if (conflict && conflict.id !== current.id) {
+                throw new Error(`Skill name "${beforeMeta.name}" 已被其他 entry 使用`)
+              }
+            }
+            if (!current.can_disable && beforeMeta.enabled === false) {
+              throw new Error(`Skill "${current.name}" cannot be disabled`)
+            }
+          }
+          let restored = await this.skillManager.restore(target.reverse.skill_id)
+          if (beforeMeta) {
+            const metaPatch = this.buildSkillMetaRestorePatch(restored, beforeMeta)
+            if (Object.keys(metaPatch).length > 0) {
+              restored = await this.skillManager.update(restored.id, metaPatch)
+            }
+          }
+          result = { skill: toMaskedSkillView(restored) }
+          break
+        }
+        case 'restore_skill_meta': {
+          const current = this.skillManager.get(target.reverse.skill_id)
+          if (!current) throw new Error(`Skill not found: ${target.reverse.skill_id}`)
+          const metaPatch = this.buildSkillMetaRestorePatch(current, target.reverse.snapshot)
+          const restored = Object.keys(metaPatch).length > 0
+            ? await this.skillManager.update(current.id, metaPatch)
+            : current
+          result = { skill: toMaskedSkillView(restored) }
+          break
+        }
+      }
+      await this.selfManagementService.undoStore.removeById(target.id)
+      return { undone: true, dry_run: false, entry: view, affected_domains: affectedDomains, result }
+    } catch (error) {
+      await this.selfManagementService.undoStore.removeById(target.id).catch(() => {})
+      throw new RpcError(
+        'UNDO_STALE',
+        `无法撤回（${error instanceof Error ? maskTextSecrets(error.message) : '目标已变更或删除'}），已移除失效撤回记录`,
+      )
+    }
+  }
+
+  private async handleExecuteUndoApi(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    try {
+      const body = await this.readJsonBody<{ undo_id?: string; dry_run?: boolean }>(req).catch(() => ({}))
+      const result = await this.handleExecuteUndoSelfMgmt(body)
+      sendJson(res, 200, result)
+    } catch (error) {
+      const code = (error as { code?: unknown }).code
+      const msg = error instanceof Error ? error.message : 'undo failed'
+      const status = code === 'NOT_FOUND' ? 404 : code === 'UNDO_EMPTY' || code === 'UNDO_STALE' ? 409 : 400
+      sendJson(res, status, { error: msg, code })
     }
   }
 }

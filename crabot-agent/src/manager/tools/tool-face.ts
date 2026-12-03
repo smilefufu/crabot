@@ -14,7 +14,7 @@ import { buildDailyReflectionTools, type DailyReflection } from '../daily-reflec
 import { createExecutionCapabilitiesTool, type DescribeExecutionTools } from './execution-capabilities.js'
 import { createGuidanceTool } from '../../guidance/catalog.js'
 import { z } from 'zod/v4'
-import { RpcError } from 'crabot-shared'
+import { RpcError, type CliDomain } from 'crabot-shared'
 import { defineTool } from '../../engine/index.js'
 import type { ToolDefinition, ToolCallResult } from '../../engine/index.js'
 import type { McpServer } from '../../mcp/mcp-helpers.js'
@@ -31,7 +31,12 @@ import type {
 import { buildWorkerTools, getEffectiveWorkerContext, isFrozenWorkerContext } from './worker-tools.js'
 import type { WorkerHarness } from '../../workers/harness/harness'
 import type { CancelPendingDelegationResult } from '../delegation-review.js'
-import { buildCrabotInfoTools, type ManagerScheduleToolsContext } from './crabot-info.js'
+import {
+  buildCrabotInfoTools,
+  INSPECT_CRABOT_DOMAIN_VIEWS,
+  type ManagerScheduleToolsContext,
+  type ManagerSelfManagementContext,
+} from './crabot-info.js'
 import type { MasterAuthorization } from '../principal.js'
 import { buildWorkboardTools } from './workboard-tools.js'
 import type { ManagerWorkboardStore } from '../workboard-store.js'
@@ -81,6 +86,7 @@ export interface ToolFaceDeps {
   readonly callAdmin: <P, R>(m: string, p: P) => Promise<R>
   readonly getRuntimeConfigSummary?: () => unknown
   readonly schedule?: ManagerScheduleToolsContext
+  readonly selfManagement?: ManagerSelfManagementContext
   /** 该 manager 是否为保留的"系统任务"线程（决定 send_master_private / send_private_message 可见性）。 */
   readonly isSystemThread: boolean
   /** Daily reflection keeps send_message plus its fixed-target final summary action. */
@@ -528,7 +534,7 @@ function buildLoadToolFamilyTool(catalog: ManagerToolCatalog, state: ManagerTool
       properties: { family: { type: 'string', minLength: 1, maxLength: 128,
         description: catalog.profile === 'daily_reflection'
           ? 'memory：记忆正文与已有 links 读取、候选写入、更新和增量建链（含 get_memory_detail、quick_capture、set_memory_links）；worker：执行器管理与执行条件。'
-          : 'memory：记忆；messaging：消息/历史/联系人/媒体；worker：执行器管理与执行条件；schedule：定时任务；crabot：部署/配置/权限查询。mcp：只列可用外部服务；mcp__服务名：完整加载该服务。' + (catalog.tools.some(tool => (VOICE_TOOL_NAMES as readonly string[]).includes(tool.name)) ? '\n' + VOICE_FAMILY_DESCRIPTION : ''),
+          : 'memory：记忆；messaging：消息/历史/联系人/媒体；worker：执行器管理与执行条件；schedule：定时任务；crabot：运行状态/配置/权限自省与撤回；crabot_manage：受权自助管理(MCP/Skill等)。mcp：只列可用外部服务；mcp__服务名：完整加载该服务。' + (catalog.tools.some(tool => (VOICE_TOOL_NAMES as readonly string[]).includes(tool.name)) ? '\n' + VOICE_FAMILY_DESCRIPTION : ''),
       } },
       required: ['family'],
     },
@@ -645,6 +651,7 @@ export function buildManagerToolFace(deps: ToolFaceDeps): ToolDefinition[] {
     getRuntimeConfigSummary: deps.getRuntimeConfigSummary,
     ...(deps.workerImplSnapshot ? { workerImplSnapshot: deps.workerImplSnapshot } : {}),
     ...(deps.schedule ? { schedule: deps.schedule } : {}),
+    ...(deps.selfManagement ? { selfManagement: deps.selfManagement } : {}),
   })
   const guidanceTool = createGuidanceTool('manager', { requestAware: deps.requestAuthorization !== undefined, computerUse: deps.externalMcpTools?.some(tool => tool.traceMetadata?.computer_use_standard === true) })
   const workboardTools = buildWorkboardTools(deps.workboard)
@@ -720,6 +727,22 @@ export function buildManagerToolFace(deps: ToolFaceDeps): ToolDefinition[] {
         const access = principal()?.cli_access.permission
         return access === 'read' || access === 'write' ? allowed : denied('PERMISSION_DENIED', '查询其他主体需要 permission 域读取授权')
       } }
+    } else if (original.name === 'inspect_crabot') {
+      policy = { ...policy, async check(input) {
+        const view = typeof input?.view === 'string' ? input.view : ''
+        if (!(INSPECT_CRABOT_DOMAIN_VIEWS as readonly string[]).includes(view)) return allowed
+        const access = principal()?.cli_access[view as CliDomain]
+        return access === 'read' || access === 'write'
+          ? allowed
+          : denied('PERMISSION_DENIED', `查询 ${view} 域需要 cli_access.${view} 读取或写入权限`)
+      } }
+    } else if (original.name === 'manage_mcp' || original.name === 'manage_skill' || original.name === 'undo_crabot_change') {
+      const domain: CliDomain = original.name === 'manage_mcp' ? 'mcp' : original.name === 'manage_skill' ? 'skill' : 'undo'
+      policy = { ...policy, async check() {
+        return principal()?.cli_access[domain] === 'write'
+          ? allowed
+          : denied('PERMISSION_DENIED', `执行 ${original.name} 需要 cli_access.${domain}='write' 权限`)
+      } }
     }
     const currentPolicy = policy
     const tool = authorizeTool(original, { ...currentPolicy, async check(input) {
@@ -762,6 +785,9 @@ export function buildManagerToolFace(deps: ToolFaceDeps): ToolDefinition[] {
         return access === 'write' || (access === 'read' && (tool.name === 'get_schedule' || tool.name === 'list_schedules'))
       }
       if (tool.name === 'get_friend_permissions') return true
+      if (tool.name === 'undo_crabot_change') return permissions?.cli_access.undo === 'write'
+      if (tool.name === 'manage_mcp') return permissions?.cli_access.mcp === 'write'
+      if (tool.name === 'manage_skill') return permissions?.cli_access.skill === 'write'
       return true
     },
     {
@@ -769,7 +795,8 @@ export function buildManagerToolFace(deps: ToolFaceDeps): ToolDefinition[] {
       messaging: messagingTools.map(tool => tool.name),
       worker: [...workerTools.map(tool => tool.name), 'get_execution_capabilities', 'cancel_pending_delegation'],
       schedule: infoTools.filter(tool => tool.name.endsWith('_schedule') || tool.name === 'list_schedules').map(tool => tool.name),
-      crabot: ['inspect_crabot', 'get_friend_permissions', 'execute_request'],
+      crabot: ['inspect_crabot', 'get_friend_permissions', 'execute_request', 'undo_crabot_change'],
+      crabot_manage: ['manage_mcp', 'manage_skill'],
       voice: deps.voiceManagement ? [...VOICE_TOOL_NAMES] : [],
     },
   )

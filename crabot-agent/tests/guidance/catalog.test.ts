@@ -20,7 +20,8 @@ describe('product guidance boundaries', () => {
   it('keeps role-specific catalogs; ordinary tasks receive no specialized workflows', () => {
     expect(BUILTIN_WORKER_PROMPT.replace(/\s/g, '').length).toBeLessThanOrEqual(420)
     expect(BUILTIN_WORKER_PROMPT).not.toMatch(/主控|执行器|调用方/)
-    expect(guidanceNames('manager')).toHaveLength(3)
+    expect(guidanceNames('manager')).toHaveLength(4)
+    expect(guidanceNames('manager')).toContain('manager.self-management')
     expect(guidanceNames('worker')).toHaveLength(3)
     const manager = assembleManagerSystemPrompt(base)
     expect(manager).toContain(guidanceCatalog('manager'))

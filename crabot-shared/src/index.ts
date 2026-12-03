@@ -69,12 +69,33 @@ export { SYSTEM_SESSION, SYSTEM_SESSION_ID, SYSTEM_CHANNEL_ID } from './system-s
 export { CLI_WRITE_SUBCOMMANDS, CLI_MUST_CONFIRM_SUBCOMMANDS } from './cli-write-commands.js'
 
 export {
+  CLI_DOMAINS,
   classifyCliSubcommand,
   REQUIRES_CONTENT_REVIEW,
   type CliKind,
   type CliClassification,
   type CliDomain,
 } from './cli-domains.js'
+
+export {
+  NON_AGENT_CRABOT_SKILL_NAMES,
+  IRREVERSIBLE_CONFIRM_OPERATIONS,
+  MCP_RELOAD_SCOPE_DESCRIPTION,
+  type IrreversibleConfirmOperation,
+  type McpServerRuntimeConnectionState,
+  type McpServerLiveStatus,
+  type MaskedMCPServerView,
+  type MaskedSkillView,
+  type MaskedSkillDetailView,
+  type AdminUndoEntryView,
+  type UndoExecutionResult,
+  type ConfirmationSideEffect,
+  type ConfirmationRequiredResult,
+  type McpRestartResult,
+  type ReconnectMcpServerParams,
+  type ReconnectMcpServerResult,
+  type SystemHealthSummary,
+} from './self-management.js'
 
 export {
   CLAIM_COMMANDS,

@@ -6,8 +6,8 @@
 export const CLI_WRITE_SUBCOMMANDS: ReadonlySet<string> = new Set([
   'provider add', 'provider delete',
   'agent config', 'agent restart', 'agent set-model',
-  'mcp add', 'mcp delete', 'mcp toggle', 'mcp import',
-  'skill add', 'skill delete',
+  'mcp add', 'mcp update', 'mcp restart', 'mcp delete', 'mcp toggle', 'mcp import',
+  'skill add', 'skill update', 'skill restore', 'skill delete',
   'schedule add', 'schedule delete', 'schedule pause', 'schedule resume', 'schedule trigger',
   'channel start', 'channel stop', 'channel restart', 'channel config',
   'friend add', 'friend update', 'friend delete',
