@@ -14,6 +14,9 @@ import tarfile
 PREFIX = 'opt/crabot-runtime'
 LINUX_ARCHES = {'aarch64': ('arm64', 'arm64'), 'x86_64': ('x64', 'amd64')}
 DISPLAY_ARCHES = {'arm64': ('aarch64-linux-gnu', 183), 'amd64': ('x86_64-linux-gnu', 62)}
+X11_PROGRAMS = ('usr/bin/Xvfb', 'usr/bin/xkbcomp')
+TIGERVNC_PROGRAMS = ('usr/bin/X0tigervnc', 'usr/bin/tigervncpasswd')
+TIGERVNC_PREFIX = PREFIX + '/tigervnc'
 
 
 def checksum(file):
@@ -53,6 +56,11 @@ def display_files(directory, architecture):
     entries = {}
     total = 0
     for package, record in sorted(packages.items()):
+        component = record.get('component', 'x11')
+        if component not in ('x11', 'tigervnc'):
+            raise ValueError(f'invalid display package component: {package}')
+        tigervnc = component == 'tigervnc'
+        programs = TIGERVNC_PROGRAMS if tigervnc else X11_PROGRAMS
         archive = directory / PurePosixPath(record['source']).name
         with archive.open('rb') as src:
             data = src.read(record['bytes'] + 1)
@@ -68,10 +76,13 @@ def display_files(directory, architecture):
                 name = member.name.removeprefix('./')
                 path = PurePosixPath(name)
                 library = path.parent == PurePosixPath('usr/lib') / triplet and '.so' in path.name
-                if member.isdir() or not (library or name in ('usr/bin/Xvfb', 'usr/bin/xkbcomp', notice)
-                                          or name.startswith(('usr/share/X11/xkb/', 'usr/share/X11/locale/'))):
+                x11_data = not tigervnc and name.startswith(('usr/share/X11/xkb/', 'usr/share/X11/locale/'))
+                if member.isdir() or not (library or name in programs or name == notice or x11_data):
                     continue
                 safe_name(name)
+                if tigervnc and name != notice:
+                    location = '/lib/' if library else '/bin/'
+                    name = TIGERVNC_PREFIX + location + path.name
                 if name in entries:
                     raise ValueError(f'duplicate display material: {name}')
                 if member.issym() and name != notice and PurePosixPath(member.linkname).name == member.linkname:
@@ -89,7 +100,8 @@ def display_files(directory, architecture):
     for name, entry in entries.items():
         if 'link' in entry and 'data' not in entries.get(str(PurePosixPath(name).with_name(entry['link'])), {}):
             raise ValueError(f'missing display link target: {name}')
-    for executable in ('usr/bin/Xvfb', 'usr/bin/xkbcomp'):
+    executables = (*X11_PROGRAMS, *(TIGERVNC_PREFIX + '/bin/' + PurePosixPath(name).name for name in TIGERVNC_PROGRAMS))
+    for executable in executables:
         entry = entries.get(executable, {})
         header = entry.get('data', b'')[:20]
         if (len(header) != 20 or not header.startswith(b'\x7fELF\x02\x01')

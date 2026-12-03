@@ -7,7 +7,7 @@ import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 
 def sha(data):
@@ -52,9 +52,13 @@ class WorkImageTests(unittest.TestCase):
         packages = root / 'display-debs'
         packages.mkdir()
         archive = b'display package fixture'
+        rfb_archive = b'tigervnc package fixture'
         (packages / 'display.deb').write_bytes(archive)
+        (packages / 'tigervnc.deb').write_bytes(rfb_archive)
         data_tar = io.BytesIO()
+        rfb_tar = io.BytesIO()
         machine = {'arm64': 183, 'amd64': 62}[image_arch]
+        triplet = {'arm64': 'aarch64-linux-gnu', 'amd64': 'x86_64-linux-gnu'}[image_arch]
         program = b'\x7fELF\x02\x01'.ljust(18, b'\0') + machine.to_bytes(2, 'little')
         with tarfile.open(fileobj=data_tar, mode='w') as data:
             add(data, './usr/bin/Xvfb', program, mode=0o755)
@@ -62,10 +66,19 @@ class WorkImageTests(unittest.TestCase):
             add(data, './usr/share/X11/xkb/rules/evdev', b'fixed layout')
             add(data, './usr/share/doc/display/copyright', b'display license')
             add(data, './usr/bin/unrelated-helper', b'excluded', mode=0o755)
+        with tarfile.open(fileobj=rfb_tar, mode='w') as data:
+            add(data, './usr/bin/X0tigervnc', program, mode=0o755)
+            add(data, './usr/bin/tigervncpasswd', program, mode=0o755)
+            add(data, './usr/bin/x0tigervncserver', b'excluded wrapper', mode=0o755)
+            add(data, './usr/lib/' + triplet + '/librfb.so.0', program)
+            add(data, './usr/share/doc/tigervnc/copyright', b'tigervnc license')
         (root / 'display-packages.json').write_text(json.dumps({'packages': {image_arch: {
-            'display': {'source': 'pool/main/x/display.deb', 'bytes': len(archive), 'sha256': sha(archive)}
+            'display': {'source': 'pool/main/x/display.deb', 'bytes': len(archive), 'sha256': sha(archive)},
+            'tigervnc': {'source': 'pool/main/t/tigervnc.deb', 'bytes': len(rfb_archive), 'sha256': sha(rfb_archive), 'component': 'tigervnc'},
         }}}))
-        return runpy.run_path(str(builder))['build'], core, base, packages, data_tar.getvalue(), {
+        return runpy.run_path(str(builder))['build'], core, base, packages, {
+            archive: data_tar.getvalue(), rfb_archive: rfb_tar.getvalue(),
+        }, {
             'id': 'sha256:' + sha(config), 'sha256': sha(base.read_bytes())
         }
 
@@ -75,15 +88,17 @@ class WorkImageTests(unittest.TestCase):
                 root = Path(temp)
                 build, core, base, packages, payload, fixed = self.make_input(root, core_arch, image_arch)
                 (root / 'image-assets.json').write_text(json.dumps({image_arch: {'python': fixed}}))
+                def unpack_payload(*_, input, **__):
+                    return SimpleNamespace(stdout=payload[input])
                 with (patch('os.uname', return_value=SimpleNamespace(sysname='Linux', machine=machine)),
                       patch.dict('os.environ', {'LD_LIBRARY_PATH': '/fixture/python-libraries'}),
-                      patch('subprocess.run', return_value=SimpleNamespace(stdout=payload)) as unpack):
+                      patch('subprocess.run', side_effect=unpack_payload) as unpack):
                     result = build(core, base, root / 'work.tar', packages)
-                unpack.assert_called_once_with(
+                self.assertEqual(unpack.call_args_list, [call(
                     ['/usr/bin/dpkg-deb', '--fsys-tarfile', '-'],
-                    input=(packages / 'display.deb').read_bytes(), capture_output=True, timeout=30, check=True,
+                    input=(packages / name).read_bytes(), capture_output=True, timeout=30, check=True,
                     env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'},
-                )
+                ) for name in ('display.deb', 'tigervnc.deb')])
                 with tarfile.open(root / 'work.tar') as output:
                     item, = json.load(output.extractfile('manifest.json'))
                     config = json.load(output.extractfile(item['Config']))
@@ -96,6 +111,14 @@ class WorkImageTests(unittest.TestCase):
                         self.assertEqual(layer.extractfile('usr/share/X11/xkb/rules/evdev').read(), b'fixed layout')
                         self.assertEqual(layer.extractfile('usr/share/doc/display/copyright').read(), b'display license')
                         self.assertNotIn('usr/bin/unrelated-helper', layer.getnames())
+                        rfb = 'opt/crabot-runtime/tigervnc/'
+                        self.assertEqual(layer.getmember(rfb + 'bin/X0tigervnc').mode, 0o755)
+                        self.assertEqual(layer.getmember(rfb + 'bin/tigervncpasswd').mode, 0o755)
+                        self.assertEqual(layer.getmember(rfb + 'lib/librfb.so.0').mode, 0o644)
+                        self.assertEqual(layer.extractfile('usr/share/doc/tigervnc/copyright').read(), b'tigervnc license')
+                        self.assertFalse(any(name.startswith('usr/lib/') and name.endswith('/librfb.so.0')
+                                             for name in layer.getnames()))
+                        self.assertNotIn(rfb + 'bin/x0tigervncserver', layer.getnames())
                 self.assertEqual(result['id'], 'sha256:' + item['Config'].removesuffix('.json'))
 
     def test_refuses_the_wrong_core_and_the_wrong_base_on_linux_x64(self):
