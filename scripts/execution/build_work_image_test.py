@@ -14,9 +14,10 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def add(tar, name, data):
+def add(tar, name, data, mode=0o644):
     entry = tarfile.TarInfo(name)
     entry.size = len(data)
+    entry.mode = mode
     tar.addfile(entry, io.BytesIO(data))
 
 
@@ -48,18 +49,39 @@ class WorkImageTests(unittest.TestCase):
             add(archive, diff + '/layer.tar', content)
             add(archive, config_file, config)
             add(archive, 'manifest.json', json.dumps([{'Config': config_file, 'Layers': [diff + '/layer.tar']}]).encode())
-        return runpy.run_path(str(builder))['build'], core, base, {
+        packages = root / 'display-debs'
+        packages.mkdir()
+        archive = b'display package fixture'
+        (packages / 'display.deb').write_bytes(archive)
+        data_tar = io.BytesIO()
+        machine = {'arm64': 183, 'amd64': 62}[image_arch]
+        program = b'\x7fELF\x02\x01'.ljust(18, b'\0') + machine.to_bytes(2, 'little')
+        with tarfile.open(fileobj=data_tar, mode='w') as data:
+            add(data, './usr/bin/Xvfb', program, mode=0o755)
+            add(data, './usr/bin/xkbcomp', program, mode=0o755)
+            add(data, './usr/share/X11/xkb/rules/evdev', b'fixed layout')
+            add(data, './usr/share/doc/display/copyright', b'display license')
+            add(data, './usr/bin/unrelated-helper', b'excluded', mode=0o755)
+        (root / 'display-packages.json').write_text(json.dumps({'packages': {image_arch: {
+            'display': {'source': 'pool/main/x/display.deb', 'bytes': len(archive), 'sha256': sha(archive)}
+        }}}))
+        return runpy.run_path(str(builder))['build'], core, base, packages, data_tar.getvalue(), {
             'id': 'sha256:' + sha(config), 'sha256': sha(base.read_bytes())
         }
 
-    def test_builds_native_work_images_and_preserves_the_base_architecture(self):
+    def test_builds_native_work_images_with_the_fixed_display_on_each_architecture(self):
         for machine, core_arch, image_arch in [('aarch64', 'arm64', 'arm64'), ('x86_64', 'x64', 'amd64')]:
             with self.subTest(machine=machine), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
-                build, core, base, fixed = self.make_input(root, core_arch, image_arch)
+                build, core, base, packages, payload, fixed = self.make_input(root, core_arch, image_arch)
                 (root / 'image-assets.json').write_text(json.dumps({image_arch: {'python': fixed}}))
-                with patch('os.uname', return_value=SimpleNamespace(sysname='Linux', machine=machine)):
-                    result = build(core, base, root / 'work.tar')
+                with (patch('os.uname', return_value=SimpleNamespace(sysname='Linux', machine=machine)),
+                      patch('subprocess.run', return_value=SimpleNamespace(stdout=payload)) as unpack):
+                    result = build(core, base, root / 'work.tar', packages)
+                unpack.assert_called_once_with(
+                    ['/usr/bin/dpkg-deb', '--fsys-tarfile', '-'],
+                    input=(packages / 'display.deb').read_bytes(), capture_output=True, timeout=30, check=True,
+                )
                 with tarfile.open(root / 'work.tar') as output:
                     item, = json.load(output.extractfile('manifest.json'))
                     config = json.load(output.extractfile(item['Config']))
@@ -67,21 +89,39 @@ class WorkImageTests(unittest.TestCase):
                     self.assertEqual(config['config']['User'], '65534:65534')
                     self.assertEqual(config['config']['Labels']['org.crabot.workload.core'], result['source_core_id'])
                     self.assertEqual(len(item['Layers']), 2)
+                    with tarfile.open(fileobj=output.extractfile(item['Layers'][-1]), mode='r:') as layer:
+                        self.assertEqual(layer.getmember('usr/bin/Xvfb').mode, 0o755)
+                        self.assertEqual(layer.extractfile('usr/share/X11/xkb/rules/evdev').read(), b'fixed layout')
+                        self.assertEqual(layer.extractfile('usr/share/doc/display/copyright').read(), b'display license')
+                        self.assertNotIn('usr/bin/unrelated-helper', layer.getnames())
                 self.assertEqual(result['id'], 'sha256:' + item['Config'].removesuffix('.json'))
 
     def test_refuses_the_wrong_core_and_the_wrong_base_on_linux_x64(self):
         with tempfile.TemporaryDirectory() as temp, patch('os.uname', return_value=SimpleNamespace(sysname='Linux', machine='x86_64')):
             root = Path(temp)
-            build, core, base, fixed = self.make_input(root, 'arm64', 'arm64')
+            build, core, base, packages, _, fixed = self.make_input(root, 'arm64', 'arm64')
             output = root / 'work.tar'
             (root / 'image-assets.json').write_text(json.dumps({'amd64': {'python': fixed}}))
             with self.assertRaisesRegex(ValueError, 'Core inventory or architecture'):
-                build(core, base, output)
+                build(core, base, output, packages)
             release = core / 'core-release.json'
             release.write_text(release.read_text().replace('"arm64"', '"x64"'))
-            with self.assertRaisesRegex(ValueError, 'base image architecture/layers'):
-                build(core, base, output)
+            with patch.dict(build.__globals__, {'display_files': lambda *_: {}}):
+                with self.assertRaisesRegex(ValueError, 'base image architecture/layers'):
+                    build(core, base, output, packages)
             self.assertFalse(output.exists())
+
+    def test_rejects_modified_display_archives_before_decompression(self):
+        with tempfile.TemporaryDirectory() as temp, patch('os.uname', return_value=SimpleNamespace(sysname='Linux', machine='aarch64')):
+            root = Path(temp)
+            build, core, base, packages, _, fixed = self.make_input(root, 'arm64', 'arm64')
+            (root / 'image-assets.json').write_text(json.dumps({'arm64': {'python': fixed}}))
+            archive = packages / 'display.deb'
+            archive.write_bytes(b'!' * archive.stat().st_size)
+            with patch('subprocess.run') as unpack, self.assertRaisesRegex(ValueError, 'display package checksum'):
+                build(core, base, root / 'work.tar', packages)
+            unpack.assert_not_called()
+            self.assertFalse((root / 'work.layer.tar').exists())
 
 
 if __name__ == '__main__':

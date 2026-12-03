@@ -7,11 +7,13 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import shlex
+import subprocess
 import tarfile
 
 
 PREFIX = 'opt/crabot-runtime'
 LINUX_ARCHES = {'aarch64': ('arm64', 'arm64'), 'x86_64': ('x64', 'amd64')}
+DISPLAY_ARCHES = {'arm64': ('aarch64-linux-gnu', 183), 'amd64': ('x86_64-linux-gnu', 62)}
 
 
 def checksum(file):
@@ -45,7 +47,59 @@ def add(tar, name, *, data=None, file=None, mode=0o644, link=None, directory=Fal
     tar.addfile(info, io.BytesIO(data) if data is not None else None)
 
 
-def build(core, base_archive, output):
+def display_files(directory, architecture):
+    packages = json.loads(Path(__file__).with_name('display-packages.json').read_bytes())['packages'][architecture]
+    triplet, machine = DISPLAY_ARCHES[architecture]
+    entries = {}
+    total = 0
+    for package, record in sorted(packages.items()):
+        archive = directory / PurePosixPath(record['source']).name
+        with archive.open('rb') as src:
+            data = src.read(record['bytes'] + 1)
+        if len(data) != record['bytes'] or hashlib.sha256(data).hexdigest() != record['sha256']:
+            raise ValueError(f'fixed display package checksum failed: {package}')
+        # Decompress the bytes whose digest was checked, without installing Debian maintainer scripts.
+        unpacked = subprocess.run(['/usr/bin/dpkg-deb', '--fsys-tarfile', '-'], input=data,
+                                  capture_output=True, timeout=30, check=True).stdout
+        notice = 'usr/share/doc/' + package + '/copyright'
+        with tarfile.open(fileobj=io.BytesIO(unpacked), mode='r:') as deb:
+            for member in deb:
+                name = member.name.removeprefix('./')
+                path = PurePosixPath(name)
+                library = path.parent == PurePosixPath('usr/lib') / triplet and '.so' in path.name
+                if member.isdir() or not (library or name in ('usr/bin/Xvfb', 'usr/bin/xkbcomp', notice)
+                                          or name.startswith(('usr/share/X11/xkb/', 'usr/share/X11/locale/'))):
+                    continue
+                safe_name(name)
+                if name in entries:
+                    raise ValueError(f'duplicate display material: {name}')
+                if member.issym() and name != notice and PurePosixPath(member.linkname).name == member.linkname:
+                    entries[name] = {'link': safe_name(member.linkname), 'mode': 0o777}
+                elif member.isfile():
+                    total += member.size
+                    if total > 32 * 1024**2 or member.mode & 0o7022:
+                        raise ValueError(f'invalid display material size or mode: {name}')
+                    entries[name] = {'data': deb.extractfile(member).read(),
+                                     'mode': 0o755 if member.mode & 0o111 else 0o644}
+                else:
+                    raise ValueError(f'invalid display material type: {name}')
+        if notice not in entries:
+            raise ValueError(f'missing display package license: {package}')
+    for name, entry in entries.items():
+        if 'link' in entry and 'data' not in entries.get(str(PurePosixPath(name).with_name(entry['link'])), {}):
+            raise ValueError(f'missing display link target: {name}')
+    for executable in ('usr/bin/Xvfb', 'usr/bin/xkbcomp'):
+        entry = entries.get(executable, {})
+        header = entry.get('data', b'')[:20]
+        if (len(header) != 20 or not header.startswith(b'\x7fELF\x02\x01')
+                or int.from_bytes(header[18:20], 'little') != machine or entry.get('mode') != 0o755):
+            raise ValueError(f'invalid native display executable: {executable}')
+    if 'usr/share/X11/xkb/rules/evdev' not in entries:
+        raise ValueError('missing XKB rules')
+    return entries
+
+
+def build(core, base_archive, output, display_packages):
     host = os.uname()
     if host.sysname != 'Linux' or host.machine not in LINUX_ARCHES:
         raise ValueError('work image requires a native supported Linux architecture')
@@ -73,11 +127,14 @@ def build(core, base_archive, output):
                 raise ValueError('Core link changed or escaped during image preparation')
         else:
             raise ValueError('unsupported Core entry')
+    display = display_files(display_packages, image_arch)
     layer = output.with_suffix('.layer.tar')
     with layer.open('xb') as stream, tarfile.open(fileobj=stream, mode='w', format=tarfile.PAX_FORMAT) as tar:
         directories = {'opt', PREFIX, PREFIX + '/bin', 'usr', 'usr/bin'}
-        for name in files:
-            directory = PurePosixPath(PREFIX + '/' + name).parent
+        payload_paths = [PREFIX + '/' + name for name in files]
+        payload_paths.extend(display)
+        for name in payload_paths:
+            directory = PurePosixPath(name).parent
             while str(directory) != '.':
                 directories.add(str(directory))
                 directory = directory.parent
@@ -85,6 +142,8 @@ def build(core, base_archive, output):
             add(tar, directory, directory=True, mode=0o755)
         for name, value in sorted(files.items()):
             add(tar, PREFIX + '/' + name, **({'file': core / name, 'mode': value['mode']} if value['type'] == 'file' else {'link': value['target']}))
+        for name, entry in sorted(display.items()):
+            add(tar, name, **entry)
         for name, target in runtime['executables'].items():
             safe_name(target)
             if name not in ('node', 'python', 'uv', 'bash', 'git', 'rg') or target not in files or PREFIX + '/bin/' + name in directories or 'bin/' + name in files:
@@ -151,7 +210,9 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--core', type=Path, required=True)
     parser.add_argument('--base', type=Path, required=True)
+    parser.add_argument('--display-packages', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
-    result = build(args.core.resolve(strict=True), args.base.resolve(strict=True), args.out.absolute())
+    result = build(args.core.resolve(strict=True), args.base.resolve(strict=True), args.out.absolute(),
+                   args.display_packages.resolve(strict=True))
     print(json.dumps(result, separators=(',', ':')))

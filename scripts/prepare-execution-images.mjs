@@ -16,10 +16,10 @@ try {
   const options = new Map()
   for (const argument of process.argv.slice(2)) {
     const index = argument.indexOf('='), key = argument.slice(0, index)
-    if (index < 0 || !['--core', '--base', '--execd', '--egress', '--candidate'].includes(key) || options.has(key) || !argument.slice(index + 1)) throw new Error('只接受 --core/--base/--execd/--egress/--candidate=<构建输入>。')
+    if (index < 0 || !['--core', '--base', '--execd', '--egress', '--candidate', '--display-packages'].includes(key) || options.has(key) || !argument.slice(index + 1)) throw new Error('只接受 --core/--base/--execd/--egress/--candidate/--display-packages=<构建输入>。')
     options.set(key, argument.slice(index + 1))
   }
-  if (options.size !== 5) throw new Error('需要 Linux ARM64 或 x64 构建机和全部五个固定输入。')
+  if (options.size !== 6) throw new Error('需要 Linux ARM64 或 x64 构建机，提供全部固定镜像、容量和桌面包材料。')
   const arch = currentExecutionImageArch()
   try { await fs.lstat(path.join(root, '.execution-images'));throw new Error('固定镜像已存在；请使用新的构建目录，不覆盖原材料。') }
   catch (error) { if (error.code !== 'ENOENT') throw error }
@@ -42,7 +42,8 @@ try {
   const building = path.join(root, '.execution-images.building-' + randomUUID()), directory = path.join(building, '.execution-images')
   await fs.mkdir(building);await fs.mkdir(directory)
   const { stdout } = await promisify(execFile)(runtime.executables.python, ['-I', '-B', path.join(root, 'scripts/execution/build-work-image.py'),
-    '--core', core, '--base', await fs.realpath(options.get('--base')), '--out', path.join(directory, 'work.tar')],
+    '--core', core, '--base', await fs.realpath(options.get('--base')), '--display-packages', await fs.realpath(options.get('--display-packages')),
+    '--out', path.join(directory, 'work.tar')],
   { cwd: '/', env: { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' }, timeout: 300000, maxBuffer: 32768 })
   const work = JSON.parse(stdout), { source_core_id, ...material } = work
   if (source_core_id !== release.inventory_sha256) throw new Error('工作载荷源 Core 身份不匹配。')

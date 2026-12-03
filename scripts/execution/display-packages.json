@@ -1,0 +1,237 @@
+{
+  "in_release_sha256": "bfacad4ca61899ce20d4a0d439f29339f66541561b67506364efb88e27dee870",
+  "packages": {
+    "amd64": {
+      "libbrotli1": {
+        "version": "1.1.0-2+deb13u1",
+        "source": "pool/main/b/brotli/libbrotli1_1.1.0-2+deb13u1_amd64.deb",
+        "bytes": 303640,
+        "sha256": "db46824c60fee46aff3cc0be3e5f736bc606cae669b1fb17516a41e8073251a9"
+      },
+      "libfontenc1": {
+        "version": "1:1.1.8-1+b2",
+        "source": "pool/main/libf/libfontenc/libfontenc1_1.1.8-1+b2_amd64.deb",
+        "bytes": 23328,
+        "sha256": "49f7330e1bbe3f48946fee5c07870df660374f9f77b378840d6edf1a3b3444cd"
+      },
+      "libfreetype6": {
+        "version": "2.13.3+dfsg-1+deb13u2",
+        "source": "pool/main/f/freetype/libfreetype6_2.13.3+dfsg-1+deb13u2_amd64.deb",
+        "bytes": 452256,
+        "sha256": "b57a449c874f2cc126a48149daa27b8d1a8935fbf1609ccfe28ca1610d00ee29"
+      },
+      "libgl1": {
+        "version": "1.7.0-1+b2",
+        "source": "pool/main/libg/libglvnd/libgl1_1.7.0-1+b2_amd64.deb",
+        "bytes": 89504,
+        "sha256": "87fa2f6e5abaed4ed385fac879c8dd735af719ee2300222d901793c66e041678"
+      },
+      "libglvnd0": {
+        "version": "1.7.0-1+b2",
+        "source": "pool/main/libg/libglvnd/libglvnd0_1.7.0-1+b2_amd64.deb",
+        "bytes": 51960,
+        "sha256": "887f74008166549ce9e100c906aa937e95d6e5ce1c8d86efe8c95fd953359b9c"
+      },
+      "libglx0": {
+        "version": "1.7.0-1+b2",
+        "source": "pool/main/libg/libglvnd/libglx0_1.7.0-1+b2_amd64.deb",
+        "bytes": 34892,
+        "sha256": "2721fdca0fe3bd963cb39482eabc253af52b88f4a7f6dbb69e475549daf5af3b"
+      },
+      "libpixman-1-0": {
+        "version": "0.44.0-3",
+        "source": "pool/main/p/pixman/libpixman-1-0_0.44.0-3_amd64.deb",
+        "bytes": 247888,
+        "sha256": "3862c87596f6b4b60fc916395fd69aa10af28a875a8e5c081a8cf30ddd120bd6"
+      },
+      "libpng16-16t64": {
+        "version": "1.6.48-1+deb13u6",
+        "source": "pool/main/libp/libpng1.6/libpng16-16t64_1.6.48-1+deb13u6_amd64.deb",
+        "bytes": 283368,
+        "sha256": "0f8034d1c2547760430c81e8d87e5d6acd533a3493c80cf76dbecd0343b6773c"
+      },
+      "libunwind8": {
+        "version": "1.8.1-0.1",
+        "source": "pool/main/libu/libunwind/libunwind8_1.8.1-0.1_amd64.deb",
+        "bytes": 56252,
+        "sha256": "db21a86dd05c93413f0ef36282a9c64d32410d240f332273a53be1408bec1f62"
+      },
+      "libx11-6": {
+        "version": "2:1.8.12-1",
+        "source": "pool/main/libx/libx11/libx11-6_1.8.12-1_amd64.deb",
+        "bytes": 815292,
+        "sha256": "b5a3fd3bf8c8fd0364bfb9bea00dcba7fc301229bd02dded084632d31f5b0fb3"
+      },
+      "libx11-data": {
+        "version": "2:1.8.12-1",
+        "source": "pool/main/libx/libx11/libx11-data_1.8.12-1_all.deb",
+        "bytes": 343072,
+        "sha256": "c54f87069888f80ba4da586da6147d74c7598ccdd8b90906dbc4271fa414c738"
+      },
+      "libxau6": {
+        "version": "1:1.0.11-1",
+        "source": "pool/main/libx/libxau/libxau6_1.0.11-1_amd64.deb",
+        "bytes": 20392,
+        "sha256": "689a9f0e0ba3e2c65431f864871e303ee904de69dd28abfc462663fae030227f"
+      },
+      "libxcb1": {
+        "version": "1.17.0-2+b1",
+        "source": "pool/main/libx/libxcb/libxcb1_1.17.0-2+b1_amd64.deb",
+        "bytes": 144340,
+        "sha256": "5c222a72d11b866447da31693254f738430726e3e065a384e82687b2fd2f978b"
+      },
+      "libxdmcp6": {
+        "version": "1:1.1.5-1",
+        "source": "pool/main/libx/libxdmcp/libxdmcp6_1.1.5-1_amd64.deb",
+        "bytes": 27756,
+        "sha256": "0740dc760916b2008b45417a42a8fd7dd5de370fb57d31373f15034cda8acf0b"
+      },
+      "libxfont2": {
+        "version": "1:2.0.6-1+deb13u1",
+        "source": "pool/main/libx/libxfont/libxfont2_2.0.6-1+deb13u1_amd64.deb",
+        "bytes": 132904,
+        "sha256": "79a7f56e4a0c7b1defa706c7b1f3076f7d80aaeea9de253b2a87406253319681"
+      },
+      "libxkbfile1": {
+        "version": "1:1.1.0-1+b4",
+        "source": "pool/main/libx/libxkbfile/libxkbfile1_1.1.0-1+b4_amd64.deb",
+        "bytes": 76516,
+        "sha256": "989b61e0eb7f1f99d0e969a5957e9a857a95941d5c0e86d5e2b502008b4ac28e"
+      },
+      "x11-xkb-utils": {
+        "version": "7.7+9",
+        "source": "pool/main/x/x11-xkb-utils/x11-xkb-utils_7.7+9_amd64.deb",
+        "bytes": 158552,
+        "sha256": "745e29c79bb435d057cdbf8bb59a35fa33e818e566cb754674f44d381ccd4317"
+      },
+      "xkb-data": {
+        "version": "2.42-1",
+        "source": "pool/main/x/xkeyboard-config/xkb-data_2.42-1_all.deb",
+        "bytes": 789736,
+        "sha256": "196ff18533382f64e057ea49df2bb486bd4275a4cc0917361edb560b8756dada"
+      },
+      "xvfb": {
+        "version": "2:21.1.16-1.3+deb13u4",
+        "source": "pool/main/x/xorg-server/xvfb_21.1.16-1.3+deb13u4_amd64.deb",
+        "bytes": 3198660,
+        "sha256": "893d87bf159b6de077a929fc796a73c39f837d45310b2076e3eeebebb80552b6"
+      }
+    },
+    "arm64": {
+      "libbrotli1": {
+        "version": "1.1.0-2+deb13u1",
+        "source": "pool/main/b/brotli/libbrotli1_1.1.0-2+deb13u1_arm64.deb",
+        "bytes": 293896,
+        "sha256": "a8caceeddd3a407888234ef488e0a773299e05fac703c8695166a0a9bc86587f"
+      },
+      "libfontenc1": {
+        "version": "1:1.1.8-1+b2",
+        "source": "pool/main/libf/libfontenc/libfontenc1_1.1.8-1+b2_arm64.deb",
+        "bytes": 22528,
+        "sha256": "f78823e2d6f77708ed8adf72b5af721a46adabbc282243368063d77f2fd7ca4b"
+      },
+      "libfreetype6": {
+        "version": "2.13.3+dfsg-1+deb13u2",
+        "source": "pool/main/f/freetype/libfreetype6_2.13.3+dfsg-1+deb13u2_arm64.deb",
+        "bytes": 422360,
+        "sha256": "e743a5b04183fcc2fc8347abadcecb30c82528012bd446f8168195bd1552721a"
+      },
+      "libgl1": {
+        "version": "1.7.0-1+b2",
+        "source": "pool/main/libg/libglvnd/libgl1_1.7.0-1+b2_arm64.deb",
+        "bytes": 90876,
+        "sha256": "7943f99962aa3316515760bf44e66f0c15a3c813ad750b784b43e319fa2e6003"
+      },
+      "libglvnd0": {
+        "version": "1.7.0-1+b2",
+        "source": "pool/main/libg/libglvnd/libglvnd0_1.7.0-1+b2_arm64.deb",
+        "bytes": 41588,
+        "sha256": "29ec7b8cf1c9a47055de643eb0a1921854e762b4789a7f3bc3b0dea498fd4da9"
+      },
+      "libglx0": {
+        "version": "1.7.0-1+b2",
+        "source": "pool/main/libg/libglvnd/libglx0_1.7.0-1+b2_arm64.deb",
+        "bytes": 31080,
+        "sha256": "0245aafaac5e68ca9511f23c5bebf010327e63c65790c03dbb80bf14d485956d"
+      },
+      "libpixman-1-0": {
+        "version": "0.44.0-3",
+        "source": "pool/main/p/pixman/libpixman-1-0_0.44.0-3_arm64.deb",
+        "bytes": 168440,
+        "sha256": "b502cd8b1ece222f42b44c42c33a300d84152c20089660167b9422ad2ebb6132"
+      },
+      "libpng16-16t64": {
+        "version": "1.6.48-1+deb13u6",
+        "source": "pool/main/libp/libpng1.6/libpng16-16t64_1.6.48-1+deb13u6_arm64.deb",
+        "bytes": 275220,
+        "sha256": "57177299a638e30032a7191cc32a1b25fe4de7565164d770685d6d7f56771317"
+      },
+      "libunwind8": {
+        "version": "1.8.1-0.1",
+        "source": "pool/main/libu/libunwind/libunwind8_1.8.1-0.1_arm64.deb",
+        "bytes": 55240,
+        "sha256": "bcf2d49ba4226aa321816ddbbfb3f3dde09594b814bd7afa81191a2d583bae95"
+      },
+      "libx11-6": {
+        "version": "2:1.8.12-1",
+        "source": "pool/main/libx/libx11/libx11-6_1.8.12-1_arm64.deb",
+        "bytes": 794952,
+        "sha256": "646f2d3f2165c8eebceb7f4aaca31e97a818bb11a045964833a9f764b738bac2"
+      },
+      "libx11-data": {
+        "version": "2:1.8.12-1",
+        "source": "pool/main/libx/libx11/libx11-data_1.8.12-1_all.deb",
+        "bytes": 343072,
+        "sha256": "c54f87069888f80ba4da586da6147d74c7598ccdd8b90906dbc4271fa414c738"
+      },
+      "libxau6": {
+        "version": "1:1.0.11-1",
+        "source": "pool/main/libx/libxau/libxau6_1.0.11-1_arm64.deb",
+        "bytes": 20576,
+        "sha256": "ac1061728670f4626adaa1288953a0e6fb801c9cae72ee1c3231e63e2609d23a"
+      },
+      "libxcb1": {
+        "version": "1.17.0-2+b1",
+        "source": "pool/main/libx/libxcb/libxcb1_1.17.0-2+b1_arm64.deb",
+        "bytes": 143168,
+        "sha256": "d0178198e80ed4cacdececabe2c112ec88c7a9258cc11a55b8e267ab14a90d82"
+      },
+      "libxdmcp6": {
+        "version": "1:1.1.5-1",
+        "source": "pool/main/libx/libxdmcp/libxdmcp6_1.1.5-1_arm64.deb",
+        "bytes": 27752,
+        "sha256": "e10bbb0802181992ecf091e9425171850eee16068729c109214ba4924f81fb52"
+      },
+      "libxfont2": {
+        "version": "1:2.0.6-1+deb13u1",
+        "source": "pool/main/libx/libxfont/libxfont2_2.0.6-1+deb13u1_arm64.deb",
+        "bytes": 124836,
+        "sha256": "bd15438e61e968518e26f5f4a2523329f16e066652395db915d8b941bf71b5ba"
+      },
+      "libxkbfile1": {
+        "version": "1:1.1.0-1+b4",
+        "source": "pool/main/libx/libxkbfile/libxkbfile1_1.1.0-1+b4_arm64.deb",
+        "bytes": 72440,
+        "sha256": "b63a122db743b338f65c9d50a15185aa1595f74cdcd42d70e61b48dcf6fd10ce"
+      },
+      "x11-xkb-utils": {
+        "version": "7.7+9",
+        "source": "pool/main/x/x11-xkb-utils/x11-xkb-utils_7.7+9_arm64.deb",
+        "bytes": 149276,
+        "sha256": "10ed52feb9520bddc6ecaa77fafb47e961b5f6310c539848ca478b31fe110cac"
+      },
+      "xkb-data": {
+        "version": "2.42-1",
+        "source": "pool/main/x/xkeyboard-config/xkb-data_2.42-1_all.deb",
+        "bytes": 789736,
+        "sha256": "196ff18533382f64e057ea49df2bb486bd4275a4cc0917361edb560b8756dada"
+      },
+      "xvfb": {
+        "version": "2:21.1.16-1.3+deb13u4",
+        "source": "pool/main/x/xorg-server/xvfb_21.1.16-1.3+deb13u4_arm64.deb",
+        "bytes": 3123132,
+        "sha256": "2d1cfb5cd9ab9c453a3cdb8193e737deb1d89165213c5b94671f26bb7afa839b"
+      }
+    }
+  }
+}
