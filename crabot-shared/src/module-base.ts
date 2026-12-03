@@ -138,6 +138,7 @@ type WorkspaceInterruptedExecutionRpcMethod = 'verify_workspace_interrupted_reco
 
 const SENSITIVE_RPC_METHODS = new Set<SensitiveRpcMethod>([
   'get_execution_protection_status',
+  'get_mcp_call_admission_status',
   'agent_mcp',
   'agent_schedule_script',
   'verify_workspace_interrupted_recovery_execution', 'capture_workspace_interrupted_recovery_execution', 'stop_workspace_interrupted_recovery_workers', 'prepare_workspace_interrupted_recovery_worker_stops', 'complete_workspace_interrupted_recovery_worker_stops',

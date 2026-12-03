@@ -15,6 +15,7 @@ import { MEMORY_DATA_RPC_METHODS } from './memory-access.js'
 
 const SENSITIVE_METHODS: SensitiveRpcMethod[] = [
   'agent_mcp',
+  'get_mcp_call_admission_status',
   'verify_workspace_interrupted_recovery_execution', 'capture_workspace_interrupted_recovery_execution', 'stop_workspace_interrupted_recovery_workers', 'prepare_workspace_interrupted_recovery_worker_stops', 'complete_workspace_interrupted_recovery_worker_stops',
   'verify_workspace_interrupted_recovery_runtime', 'verify_workspace_interrupted_recovery_root', 'prepare_workspace_interrupted_recovery_web', 'resume_workspace_interrupted_recovery_web', 'verify_workspace_interrupted_recovery_web',
   'resolve_request_permission_source', 'resolve_request_permission_sources',
