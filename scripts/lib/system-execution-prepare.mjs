@@ -11,7 +11,7 @@ import { SystemOperationStore } from './system-operation.mjs'
 import { verifySystemExecutionInstallation } from './system-execution-installation.mjs'
 import location from './cli-location.cjs'
 import product from './product-runtime.cjs'
-import { parseExecutionImages } from './execution-images.mjs'
+import { currentExecutionImageArch, parseExecutionImages } from './execution-images.mjs'
 import { assertExecutionHostMountNamespace, parseExecutionHostNamespace, readExecutionHostNamespace } from './execution-host-namespace.mjs'
 import { proveBootInventory } from './execution-boot-backend.mjs'
 import { activeExecutionBootInvocation, executionManagerState } from './execution-systemd-boot.mjs'
@@ -249,7 +249,7 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances) 
     const ids = {}
     for (const [kind, material] of Object.entries(imageSet.images)) {
       const result = JSON.parse(await docker(['image', 'inspect', material.id]))[0]
-      if (result.Id !== material.id || result.Os !== 'linux' || result.Architecture !== 'arm64') fail()
+      if (result.Id !== material.id || result.Os !== 'linux' || result.Architecture !== imageSet.arch) fail()
       ids[kind] = result.Id
     }
     return fingerprint(ids)
@@ -379,7 +379,7 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances) 
   }
   const preflight = async () => {
     assert()
-    if ((await verifySystemExecutionInstallation(root)).core_id !== installed.core_id || profile.arch !== 'arm64') fail()
+    if ((await verifySystemExecutionInstallation(root)).core_id !== installed.core_id || profile.arch !== currentExecutionImageArch()) fail()
     if (!fs.existsSync('/run/systemd/system') || fs.statfsSync('/sys/fs/cgroup', { bigint: true }).type !== 0x63677270n) fail('systemd_cgroup_unavailable')
     registry.authority();const entries = registry.read()
     if (!recoverInstances && entries.length) {

@@ -1,5 +1,5 @@
-"""Pinned public arm64 images; no Docker calls or layer-tar extraction.
-Usage: python3 pull_fixed_images.py --root TASK_ROOT [--image execd|egress|python]."""
+"""Pinned public Linux images; no Docker calls or layer-tar extraction.
+Usage: python3 pull_fixed_images.py --root TASK_ROOT [--arch arm64|amd64] [--image execd|egress|python]."""
 import argparse
 import fcntl
 import gzip
@@ -14,11 +14,8 @@ import tarfile
 import urllib.parse
 import urllib.request
 
-IMAGES = {
-    'execd': ('opensandbox/execd', 'sha256:49b717e2c43b242f80bcd350403186ee8ec8a28576b2cb45471b015d5120f28f'),
-    'egress': ('opensandbox/egress', 'sha256:2741d5fb796ab859a855e99b5255e740e3562fbaaa2a6d85428e2ed6d3eb19e3'),
-    'python': ('library/python', 'sha256:c61cffc3bacb94ed026ff8b45d5114b7693dd0420baca0a1ace0e3d0ce9035fd'),
-}
+IMAGE_ASSETS = json.loads((Path(__file__).resolve().parents[2] / 'execution/image-assets.json').read_bytes())
+ROLES = ('execd', 'egress', 'python')
 META = 4 * 1024 * 1024
 MANIFESTS = ('application/vnd.oci.image.manifest.v1+json', 'application/vnd.docker.distribution.manifest.v2+json')
 CONFIGS = ('application/vnd.oci.image.config.v1+json', 'application/vnd.docker.container.image.v1+json')
@@ -97,7 +94,7 @@ def metadata(store, url, token=None):
     require(len(raw) <= META, 'metadata exceeds 4 MiB')
     return raw
 
-def pull(store, name, repo, digest):
+def pull(store, name, repo, digest, arch='arm64', *, fixed=None):
     query = urllib.parse.urlencode({'service': 'registry.docker.io', 'scope': 'repository:' + repo + ':pull'})
     token = json.loads(metadata(store, 'https://auth.docker.io/token?' + query))['token']
     base = 'https://registry-1.docker.io/v2/' + repo
@@ -107,6 +104,8 @@ def pull(store, name, repo, digest):
     require(manifest.get('schemaVersion') == 2 and manifest.get('mediaType') in MANIFESTS, 'unsupported manifest media type')
     config = manifest['config']
     require(config.get('mediaType') in CONFIGS and 0 < config['size'] <= META, 'unsupported/oversized config')
+    if fixed:
+        require(config['digest'] == fixed['id'], 'config does not match fixed image')
     def blob(descriptor):
         require(not descriptor.get('urls') and isinstance(descriptor['size'], int) and descriptor['size'] >= 0, 'unsupported blob descriptor')
         if (store.path / (hexdigest(descriptor['digest']) + '.blob')).exists():
@@ -115,7 +114,7 @@ def pull(store, name, repo, digest):
             return store.copy(response, descriptor['digest'], '.blob', 0, descriptor['size'])
     config_path = blob(config)
     info = json.loads(config_path.read_bytes())
-    require(info.get('os') == 'linux' and info.get('architecture') == 'arm64', 'config is not linux/arm64')
+    require(info.get('os') == 'linux' and info.get('architecture') == arch, 'config does not match Linux architecture')
     diffs = info['rootfs']['diff_ids']
     require(info['rootfs'].get('type') == 'layers' and len(diffs) == len(manifest['layers']) <= 128, 'invalid rootfs/layer list')
     layers = []
@@ -126,14 +125,14 @@ def pull(store, name, repo, digest):
             reader = gzip.GzipFile(fileobj=source) if descriptor['mediaType'] in GZIP else source
             with reader:
                 layers.append(store.copy(reader, diff, '.layer', 1))
-    tag = 'crabot-qualification/' + name + ':fixed-arm64'
+    tag = 'crabot-qualification/' + name + ':fixed-' + arch
     entry = {'Config': hexdigest(config['digest']) + '.json', 'RepoTags': [tag], 'Layers': [hexdigest(d) + '/layer.tar' for d in diffs]}
     files = dict(zip(entry['Layers'], layers))
     files[entry['Config']] = config_path
     payload = json.dumps([entry], separators=(',', ':')).encode()
     total = sum(512 + ((p.stat().st_size + 511) // 512) * 512 for p in files.values()) + 512 + ((len(payload) + 511) // 512) * 512
     store.reserve(2, ((total + 1024 + 10239) // 10240) * 10240)
-    archive = store.path / (name + '-arm64.tar')
+    archive = store.path / (name + '-' + arch + '.tar')
     partial = archive.with_name(archive.name + '.part')
     try:
         with tarfile.open(partial, 'x', format=tarfile.USTAR_FORMAT) as output:
@@ -142,22 +141,31 @@ def pull(store, name, repo, digest):
                 with path.open('rb') as source: output.addfile(header, source)
             header = tarfile.TarInfo('manifest.json'); header.size = len(payload); header.mode = 0o644
             output.addfile(header, io.BytesIO(payload))
+        archive_sha256 = sha(partial)
+        if fixed:
+            require(archive_sha256 == fixed['sha256'], 'archive does not match fixed image')
         partial.replace(archive)
     finally:
         partial.unlink(missing_ok=True)
-    return {'source_manifest': digest, 'source_ref': repo + '@' + digest, 'config_id': config['digest'], 'diff_ids': diffs, 'local_tag': tag, 'archive': str(archive), 'archive_sha256': sha(archive)}
+    return {'source_manifest': digest, 'source_ref': repo + '@' + digest, 'config_id': config['digest'], 'diff_ids': diffs, 'local_tag': tag, 'archive': str(archive), 'archive_sha256': archive_sha256}
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, required=True)
-    parser.add_argument('--image', choices=tuple(IMAGES), action='append')
+    parser.add_argument('--arch', choices=tuple(IMAGE_ASSETS), default='arm64')
+    parser.add_argument('--image', choices=ROLES, action='append')
     args = parser.parse_args()
     def expired(*_): raise TimeoutError('whole-run timeout')
     signal.signal(signal.SIGALRM, expired); signal.alarm(1200)
     store = Store(args.root)
     with store.lock:
-        result = {name: pull(store, name, *IMAGES[name]) for name in dict.fromkeys(args.image or IMAGES)}
-        (store.path / 'provenance.json').write_text(json.dumps(result, indent=2) + '\n')
+        result = {}
+        for name in dict.fromkeys(args.image or ROLES):
+            fixed = IMAGE_ASSETS[args.arch][name]
+            repo, digest = fixed['source'].split('@')
+            result[name] = pull(store, name, repo, digest, args.arch, fixed=fixed)
+        provenance = 'provenance.json' if args.arch == 'arm64' else 'provenance-' + args.arch + '.json'
+        (store.path / provenance).write_text(json.dumps(result, indent=2) + '\n')
         print(json.dumps(result, indent=2))
 
 if __name__ == '__main__':

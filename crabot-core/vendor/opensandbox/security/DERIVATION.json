@@ -1,5 +1,5 @@
 {
-  "modified_by": "Crabot: append exactly six ARM64 namespace rules for browser inner sandbox; original baseline remains unchanged",
+  "modified_by": "Crabot: append six architecture-specific namespace rules to each work profile; original baseline remains unchanged",
   "source": "https://raw.githubusercontent.com/moby/profiles/seccomp/v0.3.0/seccomp/default.json",
   "base_sha256": "6416b47770785a41ac59073cdc77d9fe98517df2799dc83ef207e622de3053f6",
   "work_sha256": "5697fef885a4c2b9614722ccf757d67ab9f2be7fd7219e0a0d5e0f01c2913677",
@@ -119,6 +119,10 @@
       ]
     }
   ],
+  "amd64_work": {
+    "work_sha256": "25177e883cf046a7ed1f46838c9c63c27e69d144b0ecda708a62a35855dae6c1",
+    "derivation": "Reuse additional_rules with amd64 architecture selectors and the matching architecture in the attribution."
+  },
   "apparmor": {
     "source": "https://raw.githubusercontent.com/moby/profiles/apparmor/v0.3.0/apparmor/template.go",
     "source_sha256": "7da15d81aa5c507f5002b844fdc49a969904681447a2cc29222bd6cbe797163b",

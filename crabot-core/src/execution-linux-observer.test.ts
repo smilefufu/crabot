@@ -8,13 +8,14 @@ import type { ExecutionDomainRecord } from './execution-domain-types.js'
 import type { OpenSandboxExecutionPlan } from './execution-opensandbox-types.js'
 
 const securityDirectory=path.resolve(__dirname,'../vendor/opensandbox/security')
-const securityFiles=new Map(['seccomp-base.json','seccomp-work-arm64.json','apparmor.profile'].map(name=>[
+const securityFiles=new Map(['seccomp-base.json','seccomp-work-arm64.json','seccomp-work-amd64.json','apparmor.profile'].map(name=>[
   path.join(securityDirectory,name),fs.readFileSync(path.join(securityDirectory,name),'utf8')]))
 
 afterEach(()=>{vi.restoreAllMocks()})
-function fixture() {
+function fixture(arch: 'arm64' | 'x64' = 'arm64') {
   vi.spyOn(process,'platform','get').mockReturnValue('linux');vi.spyOn(process,'getuid').mockReturnValue(0)
-  vi.spyOn(process,'arch','get').mockReturnValue('arm64')
+  vi.spyOn(process,'arch','get').mockReturnValue(arch)
+  const workProfile=arch==='x64'?'seccomp-work-amd64.json':'seccomp-work-arm64.json'
   const record:ExecutionDomainRecord={domain_id:'70000000-0000-4000-8000-000000000001',owner:{instance_id:'a',runtime_id:'one'},execution_id:'work',commitment_id:'commit',sandbox_id:'80000000-0000-4000-8000-000000000001',state:'preparing',stop_requested:false}
   const domainUnit='crabot-a-'+record.domain_id.replace(/-/g,'')+'.slice'
   const domainPath='/crabot.slice/crabot-a.slice/'+domainUnit
@@ -55,7 +56,7 @@ function fixture() {
       State:{Running:true,Pid:pid,Restarting:false,Paused:false},Mounts:index?[]:[{Source:'/bounded/a/work',Destination:'/workspace',RW:true,Type:'bind'}],
       HostConfig:{CgroupParent:limit.parent,Memory:limit.memory_bytes,MemorySwap:limit.memory_bytes,NanoCpus:limit.nano_cpus,PidsLimit:limit.pids,Privileged:false,PidMode:'',IpcMode:'private',AutoRemove:false,
         RestartPolicy:{Name:'no'},SecurityOpt:['no-new-privileges=true','apparmor=crabot-sandbox-v1',
-          'seccomp='+securityFiles.get(path.join(securityDirectory,index?'seccomp-base.json':'seccomp-work-arm64.json'))],CapDrop:['SYS_ADMIN'],CapAdd:index?['NET_ADMIN']:[],LogConfig:{Type:'local',Config:{'max-size':'1m','max-file':'2'}},
+          'seccomp='+securityFiles.get(path.join(securityDirectory,index?'seccomp-base.json':workProfile))],CapDrop:['SYS_ADMIN'],CapAdd:index?['NET_ADMIN']:[],LogConfig:{Type:'local',Config:{'max-size':'1m','max-file':'2'}},
         StorageOpt:{size:'1048576'},NetworkMode:index?'bridge':'container:'+'2'.repeat(64)}}
   })
   const identity=(pid:number)=>({pid,parent:1,owner:pid===456?'0':'62001',started:'boot:'+pid,executable:'/fixed/runtime'})
@@ -67,6 +68,16 @@ function fixture() {
 }
 
 describe('Linux native domain observations',()=>{
+  it('verifies running work against the fixed native x64 policy',async()=>{
+    const f=fixture('x64')
+    expect(await f.inspect()).toMatchObject({state:'running',isolation_verified:true,resource_limits_verified:true})
+  })
+  it('refuses an ARM64 work policy on x64 even when its other limits match',async()=>{
+    const f=fixture('x64')
+    f.containers[0].HostConfig.SecurityOpt[2]='seccomp='+securityFiles.get(path.join(securityDirectory,'seccomp-work-arm64.json'))
+    expect(await f.inspect()).toMatchObject({state:'unknown',isolation_verified:false})
+  })
+
   it('checks never-dispatched preparation with a preserved empty domain and not-yet-created roles',()=>{
     const f=fixture();f.record.sandbox_id=null
     f.files.set('/sys/fs/cgroup'+f.domainPath+'/cgroup.events','populated 0\nfrozen 0')

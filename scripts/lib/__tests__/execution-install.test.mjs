@@ -1,20 +1,36 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { parseExecutionImages } from '../execution-images.mjs'
 import { executionInstallDiagnostic, executionInstallRetry } from '../execution-install-diagnostics.mjs'
 
 // Shape and refusal fixtures only, never deployment capacity qualification.
 const profile = { arch: 'arm64', image: 'sha256:' + '1'.repeat(64) }
-function material() {
-  const row = id => ({ id, bytes: 1024, sha256: 'a'.repeat(64) })
-  return { version: 1, arch: 'arm64', source_core_id: 'b'.repeat(64), host_reserve: { memory_bytes: 1024, nano_cpus: 1000, pids: 1 },
-    images: { work: row(profile.image), execd: row('sha256:e61e0af34f0be14f9e113fe28119fc4543c0985578ccc77ee1967274f1cd56fc'),
-      egress: row('sha256:da431f781e7a9018a5c03e5d685476e85c89fd9a6986a4e918782f4a676f6310') } }
+const locks = JSON.parse(readFileSync(new URL('../../execution/image-assets.json', import.meta.url), 'utf8'))
+function material(arch = profile.arch) {
+  const row = ({ id, sha256 }) => ({ id, bytes: 1024, sha256 })
+  return { version: 1, arch, source_core_id: 'b'.repeat(64), host_reserve: { memory_bytes: 1024, nano_cpus: 1000, pids: 1 },
+    images: { work: row({ id: profile.image, sha256: 'a'.repeat(64) }), execd: row(locks[arch].execd), egress: row(locks[arch].egress) } }
 }
 test('fixed image material is copied and cannot change runtime paths or supply commands', () => {
   const input = material(), result = parseExecutionImages(input, profile)
   input.images.work.id = 'sha256:' + '2'.repeat(64)
   assert.equal(result.images.work.id, profile.image)
+})
+test('accepts only the corresponding architecture and fixed backend archives', () => {
+  const amd = { ...profile, arch: 'amd64' }
+  const value = material(amd.arch)
+  assert.deepEqual(parseExecutionImages(value, amd), value)
+  for (const role of ['execd', 'egress']) {
+    const mixed = material(amd.arch)
+    mixed.images[role] = material().images[role]
+    assert.throws(() => parseExecutionImages(mixed, amd), { code: 'CRABOT_EXECUTION_INSTALL_UNVERIFIED' })
+    const repacked = material(amd.arch)
+    repacked.images[role].sha256 = '0'.repeat(64)
+    assert.throws(() => parseExecutionImages(repacked, amd), { code: 'CRABOT_EXECUTION_INSTALL_UNVERIFIED' })
+  }
+  assert.throws(() => parseExecutionImages({ ...value, arch: 'riscv64' }, { ...amd, arch: 'riscv64' }),
+    { code: 'CRABOT_EXECUTION_INSTALL_UNVERIFIED' })
 })
 for (const [name, change] of Object.entries({
   architecture: v => { v.arch = 'amd64' }, source: v => { v.source_core_id = '../other' },

@@ -67,7 +67,7 @@ class PolicyTests(unittest.TestCase):
         mock.start(); self.addCleanup(mock.stop)
         mock = patch.object(policy, "_security_asset", side_effect=lambda name: (Path(__file__).with_name("security") / name).read_bytes())
         mock.start(); self.addCleanup(mock.stop)
-        mock = patch.object(policy.os, "uname", return_value=types.SimpleNamespace(machine="aarch64"))
+        mock = patch.object(policy.os, "uname", return_value=types.SimpleNamespace(sysname="Linux", machine="aarch64"))
         mock.start(); self.addCleanup(mock.stop)
         mock = patch.object(policy, "_object_capacity", return_value=None)
         mock.start(); self.addCleanup(mock.stop)
@@ -221,7 +221,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_unknown_arch_and_missing_asset_are_not_silently_replaced(self):
         policy.bind({"crabot.domain_id": DOMAINS[0]}, "sandbox-a")
-        with patch.object(policy.os, "uname", return_value=types.SimpleNamespace(machine="x86_64")), self.assertRaises(RuntimeError):
+        with patch.object(policy.os, "uname", return_value=types.SimpleNamespace(sysname="Linux", machine="riscv64")), self.assertRaises(RuntimeError):
             policy.host_config("work", {})
         with patch.object(policy, "_security_asset", side_effect=FileNotFoundError), self.assertRaises(FileNotFoundError):
             policy.host_config("work", {})
@@ -307,9 +307,31 @@ class SecurityAssetTests(unittest.TestCase):
         self.assertEqual(len(derivation["additional_rules"]), 6)
         self.assertEqual({**base, "syscalls": base["syscalls"] + derivation["additional_rules"]}, work)
         self.assertIn("Modified by Crabot", work["syscalls"][-6]["comment"])
+        amd64_bytes = (directory / "seccomp-work-amd64.json").read_bytes()
+        amd64_rules = copy.deepcopy(derivation["additional_rules"])
+        for rule in amd64_rules:
+            rule["includes"] = {"arches": ["amd64"]}
+            if "comment" in rule:
+                rule["comment"] = rule["comment"].replace("ARM64", "AMD64")
+        self.assertEqual({**base, "syscalls": base["syscalls"] + amd64_rules}, json.loads(amd64_bytes))
+        self.assertEqual(hashlib.sha256(amd64_bytes).hexdigest(), derivation["amd64_work"]["work_sha256"])
         for name, digest in policy.SECURITY_ASSETS.items():
             self.assertEqual(hashlib.sha256((directory / name).read_bytes()).hexdigest(), digest)
         self.assertIn('profile "crabot-sandbox-v1"', (directory / "apparmor.profile").read_text())
+
+    def test_fixed_amd64_profile_is_selected_for_work_and_other_roles_use_the_baseline(self):
+        directory = Path(__file__).with_name("security")
+        with (
+            patch.object(policy, "_security_asset", side_effect=lambda name: (directory / name).read_bytes()),
+            patch.object(policy.os, "uname", return_value=types.SimpleNamespace(sysname="Linux", machine="x86_64")),
+        ):
+            self.assertEqual(policy._security_policy("work"), json.loads((directory / "seccomp-work-amd64.json").read_bytes()))
+            for role in ("auxiliary", "infrastructure"):
+                self.assertEqual(policy._security_policy(role), json.loads((directory / "seccomp-base.json").read_bytes()))
+        for host in [types.SimpleNamespace(sysname="Darwin", machine="x86_64"), types.SimpleNamespace(sysname="Linux", machine="i686")]:
+            with patch.object(policy.os, "uname", return_value=host):
+                with self.assertRaisesRegex(RuntimeError, "unqualified"):
+                    policy._security_policy("work")
 
     def test_asset_reader_enforces_fixed_bytes_and_root_file_metadata(self):
         original_fstat = policy.os.fstat

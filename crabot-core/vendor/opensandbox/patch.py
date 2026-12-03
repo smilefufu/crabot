@@ -20,7 +20,7 @@ FILES = {
 
 POLICY = Path(__file__).with_name('crabot_policy.py').read_text()
 SECURITY = {name: (Path(__file__).with_name('security') / name).read_text()
-            for name in ('seccomp-base.json', 'seccomp-work-arm64.json', 'apparmor.profile', 'DERIVATION.json', 'LICENSE')}
+            for name in ('seccomp-base.json', 'seccomp-work-arm64.json', 'seccomp-work-amd64.json', 'apparmor.profile', 'DERIVATION.json', 'LICENSE')}
 ADAPTER_SHA256 = hashlib.sha256(Path(__file__).read_bytes() + b'\0' + POLICY.encode()
     + b''.join(b'\0' + name.encode() + b'\0' + SECURITY[name].encode() for name in sorted(SECURITY))).hexdigest()
 

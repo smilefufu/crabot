@@ -13,5 +13,19 @@
       "url": "https://github.com/rootless-containers/slirp4netns/releases/download/v1.3.7/slirp4netns-aarch64",
       "sha256": "674e84649eeeac9603449c4f2b6e104531341dc2c720c70276029c62ace17a02"
     }
+  },
+  "linux-x64": {
+    "opensandbox": {
+      "url": "https://github.com/opensandbox-group/OpenSandbox/archive/refs/tags/release-1.2.1.tar.gz",
+      "sha256": "8fa82c0be057a6024fb740451fecd7111ea636c3ca18dde090a74b1a673eead2"
+    },
+    "docker": {
+      "url": "https://download.docker.com/linux/static/stable/x86_64/docker-29.10.0.tgz",
+      "sha256": "7c1ebadc65c716cdc6d35fc78759ed0e4317debf43c21dd12f066f2006999def"
+    },
+    "slirp4netns": {
+      "url": "https://github.com/rootless-containers/slirp4netns/releases/download/v1.3.7/slirp4netns-x86_64",
+      "sha256": "1c177694fe6bf299debfd8ff601a2ee3c4f7554d9983acdf1f854a6b34d53e70"
+    }
   }
 }

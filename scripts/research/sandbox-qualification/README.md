@@ -10,7 +10,7 @@
 | --- | --- |
 | `lima.yaml`、`host_vm.py` | 固定 4 vCPU/12 GiB/40 GiB 的专用 VZ VM；独立 runtime、环境白名单、无 home/agent/X11 共享和业务端口转发 |
 | `verify_images.py` | Lima/Ubuntu 固定 SHA-256、Canonical 公钥指纹与校验清单签名；需要 PGPy 0.6.0。PGPy 不是完整撤销/PKI 验证器 |
-| `pull_fixed_images.py` | 宿主仅经官方 Registry v2 下载三个固定 arm64 child manifest、config 和 layer，验 hash/size/diff ID；生成离线导入归档与 provenance。无 Docker 调用，不解包镜像层 tar |
+| `pull_fixed_images.py` | 从官方 Registry v2 下载锁定的 Linux 子清单、配置和层，核对摘要与大小后生成离线导入归档与 provenance |
 | `pull_fixed_images_test.py` | 无网络的假 Registry/blob 测试：opaque 封装、manifest/config/diff 身份、坏 hash、缓存、限额与 HTTPS；不运行镜像 |
 | `guest_bootstrap.sh` | 从已绑定的 host_vm shell 进入专用 VM 后，一次性建立测试根、marker、脚本及预算；禁止在其他 Linux 机器直接调用 |
 | `native_route.sh` | 原生 N 路线：固定 NsJail 3.6、systemd/cgroup v2、受限卷、私有 namespace、有限输出和精确收口 |
@@ -72,6 +72,8 @@ guest 访问 Registry 受阻时，可以在本次宿主任务目录准备下列�
 # 仅下载、校验与封装；不访问任何 Docker engine。
 python3 pull_fixed_images.py --root "$QUAL_ROOT"
 ```
+
+构建 x64 发行材料时使用 `--arch amd64`。两种架构的官方子清单、镜像 ID 和归档摘要均收录在[固定镜像清单](../../execution/image-assets.json)。x64 输出使用 `*-amd64.tar` 与 `provenance-amd64.json`。
 
 缓存与输出在 `downloads/fixed-images`：压缩 blob 累计上限 1 GiB，展开层 2 GiB，归档 3 GiB，宿主至少保留 30 GiB；每个请求 60 秒，整轮 20 分钟。gzip 仅展开成 opaque `layer.tar`，不解析或提取层内路径。已验证的完整 blob/layer 可以复用；不接受 hash 不符的缓存，不承诺未完成 blob 的 Range 续传。不支持的 manifest/layer 媒体类型直接拒绝。
 

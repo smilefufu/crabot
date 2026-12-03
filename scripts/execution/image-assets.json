@@ -1,0 +1,36 @@
+{
+  "arm64": {
+    "python": {
+      "source": "library/python@sha256:c61cffc3bacb94ed026ff8b45d5114b7693dd0420baca0a1ace0e3d0ce9035fd",
+      "id": "sha256:3617028275c0b0ffabe98f1d7eaa6b85624af2f457678f185c307ff3c1d31ae6",
+      "sha256": "74634fd2ec698fe812f49a804326c93a0a2c92d72a16a826a667922c8f3f7edf"
+    },
+    "execd": {
+      "source": "opensandbox/execd@sha256:49b717e2c43b242f80bcd350403186ee8ec8a28576b2cb45471b015d5120f28f",
+      "id": "sha256:e61e0af34f0be14f9e113fe28119fc4543c0985578ccc77ee1967274f1cd56fc",
+      "sha256": "071341c5aff1cc25fa342278c147ccc753d3ef79abdaa762e800362012bcda6b"
+    },
+    "egress": {
+      "source": "opensandbox/egress@sha256:2741d5fb796ab859a855e99b5255e740e3562fbaaa2a6d85428e2ed6d3eb19e3",
+      "id": "sha256:da431f781e7a9018a5c03e5d685476e85c89fd9a6986a4e918782f4a676f6310",
+      "sha256": "b0bb80f2261f5d66fde18a9c98d179f5a3325bf8b8ce7192cb1d76040d41ad9d"
+    }
+  },
+  "amd64": {
+    "python": {
+      "source": "library/python@sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217",
+      "id": "sha256:d497f3e5689c500c07dd6c13dee73cd21ed4da604e09ecd99059843c09ab8cd6",
+      "sha256": "83efbbecd7cb61c0a0c5cadde0d98d359cfda61fa39338ba6e67c691a0564196"
+    },
+    "execd": {
+      "source": "opensandbox/execd@sha256:08bf71fda668282fd4a51ac38528eb571a42a03a2b67cca542d539b4280bd39c",
+      "id": "sha256:60fc3b394c1e6f94e27cd0cb831e9fae5d80f232e7775313e79b6160f5b8aeec",
+      "sha256": "9d85a5df06f19ce9e76015f03a3ea5fb11fc410db4409e35228416452c4a7607"
+    },
+    "egress": {
+      "source": "opensandbox/egress@sha256:290dd7f1a3bdeb75c97569fee6f13e6cb1c07f14f4f490b9977f6a819ee30e20",
+      "id": "sha256:372af7e6aa91e96d97743ae0455e762330d0337895d25273e6fc384b1af0e80f",
+      "sha256": "ed92f606172eb8222bbfb745b36ef575ebfe9c9f86e1c7fa3ebcc7a96056305b"
+    }
+  }
+}

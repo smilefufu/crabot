@@ -7,6 +7,7 @@ export const LINUX_EXECUTION_APPARMOR = 'crabot-sandbox-v1'
 const assets = {
   'seccomp-base.json':'6416b47770785a41ac59073cdc77d9fe98517df2799dc83ef207e622de3053f6',
   'seccomp-work-arm64.json':'5697fef885a4c2b9614722ccf757d67ab9f2be7fd7219e0a0d5e0f01c2913677',
+  'seccomp-work-amd64.json':'25177e883cf046a7ed1f46838c9c63c27e69d144b0ecda708a62a35855dae6c1',
   'apparmor.profile':'f845d721ea7bbc439fef868c9a27c918c0f682f5566cb18e4ebc624d015866c2',
 } as const
 
@@ -33,9 +34,11 @@ function asset(name:keyof typeof assets):Buffer {
 }
 
 export function verifyLinuxExecutionSecurity(role:'work'|'auxiliary',options:unknown):void {
-  if(process.platform!=='linux'||process.arch!=='arm64'||!['work','auxiliary'].includes(role))throw new Error('unqualified workload security platform or role')
+  const arch=process.arch
+  if(process.platform!=='linux'||!['arm64','x64'].includes(arch)||!['work','auxiliary'].includes(role))throw new Error('unqualified workload security platform or role')
   asset('apparmor.profile')
-  const expected=JSON.parse(asset(role==='work'?'seccomp-work-arm64.json':'seccomp-base.json').toString('utf8'))
+  const workProfile=arch==='x64'?'seccomp-work-amd64.json':'seccomp-work-arm64.json'
+  const expected=JSON.parse(asset(role==='work'?workProfile:'seccomp-base.json').toString('utf8'))
   if(!Array.isArray(options)||options.length!==3||options.some(value=>typeof value!=='string')
     ||options.filter(value=>value==='no-new-privileges=true').length!==1
     ||options.filter(value=>value==='apparmor='+LINUX_EXECUTION_APPARMOR).length!==1)throw new Error('fixed workload security options differ')

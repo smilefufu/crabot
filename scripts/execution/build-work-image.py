@@ -10,9 +10,8 @@ import shlex
 import tarfile
 
 
-BASE_ID = '3617028275c0b0ffabe98f1d7eaa6b85624af2f457678f185c307ff3c1d31ae6'
-BASE_ARCHIVE = '74634fd2ec698fe812f49a804326c93a0a2c92d72a16a826a667922c8f3f7edf'
 PREFIX = 'opt/crabot-runtime'
+LINUX_ARCHES = {'aarch64': ('arm64', 'arm64'), 'x86_64': ('x64', 'amd64')}
 
 
 def checksum(file):
@@ -47,11 +46,17 @@ def add(tar, name, *, data=None, file=None, mode=0o644, link=None, directory=Fal
 
 
 def build(core, base_archive, output):
-    if output.exists() or checksum(base_archive) != BASE_ARCHIVE:
+    host = os.uname()
+    if host.sysname != 'Linux' or host.machine not in LINUX_ARCHES:
+        raise ValueError('work image requires a native supported Linux architecture')
+    core_arch, image_arch = LINUX_ARCHES[host.machine]
+    fixed = json.loads(Path(__file__).with_name('image-assets.json').read_bytes())[image_arch]['python']
+    base_id = fixed['id'].removeprefix('sha256:')
+    if output.exists() or checksum(base_archive) != fixed['sha256']:
         raise ValueError('output exists or fixed Python base archive does not match')
     release = json.loads((core / 'core-release.json').read_bytes())
     index_bytes = (core / 'core-files.json').read_bytes()
-    if release['platform'] != 'linux' or release['arch'] != 'arm64' or hashlib.sha256(index_bytes).hexdigest() != release['inventory_sha256']:
+    if release['platform'] != 'linux' or release['arch'] != core_arch or hashlib.sha256(index_bytes).hexdigest() != release['inventory_sha256']:
         raise ValueError('Core inventory or architecture mismatch')
     index = json.loads(index_bytes)['files']
     runtime = json.loads((core / 'product-runtime.json').read_bytes())
@@ -103,13 +108,13 @@ def build(core, base_archive, output):
         for member in members:
             safe_name(member.name)
         manifest = json.load(source.extractfile('manifest.json'))
-        if len(manifest) != 1 or manifest[0]['Config'] != BASE_ID + '.json':
+        if len(manifest) != 1 or manifest[0]['Config'] != base_id + '.json':
             raise ValueError('fixed base image ID mismatch')
         config_bytes = source.extractfile(manifest[0]['Config']).read()
-        if hashlib.sha256(config_bytes).hexdigest() != BASE_ID:
+        if hashlib.sha256(config_bytes).hexdigest() != base_id:
             raise ValueError('base image config changed')
         config = json.loads(config_bytes)
-        if config['os'] != 'linux' or config['architecture'] != 'arm64' or config['rootfs']['type'] != 'layers' or len(config['rootfs']['diff_ids']) != len(manifest[0]['Layers']):
+        if config['os'] != 'linux' or config['architecture'] != image_arch or config['rootfs']['type'] != 'layers' or len(config['rootfs']['diff_ids']) != len(manifest[0]['Layers']):
             raise ValueError('base image architecture/layers mismatch')
         for name, expected in zip(manifest[0]['Layers'], config['rootfs']['diff_ids']):
             h = hashlib.sha256()

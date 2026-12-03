@@ -22,6 +22,7 @@ APPARMOR_PROFILE = "crabot-sandbox-v1"
 SECURITY_ASSETS = {
     "seccomp-base.json": "6416b47770785a41ac59073cdc77d9fe98517df2799dc83ef207e622de3053f6",
     "seccomp-work-arm64.json": "5697fef885a4c2b9614722ccf757d67ab9f2be7fd7219e0a0d5e0f01c2913677",
+    "seccomp-work-amd64.json": "25177e883cf046a7ed1f46838c9c63c27e69d144b0ecda708a62a35855dae6c1",
     "apparmor.profile": "f845d721ea7bbc439fef868c9a27c918c0f682f5566cb18e4ebc624d015866c2",
 }
 
@@ -53,10 +54,12 @@ def _security_asset(name):
 
 
 def _security_policy(role):
-    if os.uname().machine != "aarch64" or role not in ("work", "auxiliary", "infrastructure"):
+    host = os.uname()
+    if host.sysname != "Linux" or host.machine not in ("aarch64", "x86_64") or role not in ("work", "auxiliary", "infrastructure"):
         raise RuntimeError("unqualified workload security platform or role")
     _security_asset("apparmor.profile")
-    return json.loads(_security_asset("seccomp-work-arm64.json" if role == "work" else "seccomp-base.json"))
+    work_profile = "seccomp-work-amd64.json" if host.machine == "x86_64" else "seccomp-work-arm64.json"
+    return json.loads(_security_asset(work_profile if role == "work" else "seccomp-base.json"))
 
 
 def _verify_security(attrs, role, pid):
