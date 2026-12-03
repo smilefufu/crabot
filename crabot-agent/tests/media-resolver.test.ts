@@ -1,10 +1,44 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest'
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { resolveImageBlocks, formatMessageContent } from '../src/agent/media-resolver.js'
+import { fetchRemoteImage, MAX_IMAGE_SIZE, resolveImageBlocks, formatMessageContent } from '../src/agent/media-resolver.js'
+import * as protection from '../src/engine/execution-protection.js'
 import type { ChannelMessage } from '../src/types.js'
 
 const TMP = './test-data/media-resolver-test'
+
+describe('remote image execution boundary', () => {
+  const url = 'https://example.invalid/image.png'
+  afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
+
+  it('refuses unqualified host downloads before making the request', async () => {
+    const fetch = vi.fn()
+    vi.stubGlobal('fetch', fetch)
+    vi.spyOn(protection, 'assertHostExecutionAllowed').mockImplementation(() => { throw new Error('host connection unavailable') })
+    await expect(fetchRemoteImage(url)).resolves.toBeNull()
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('cancels the response when the decoded body crosses the byte limit', async () => {
+    const chunk = new Uint8Array(MAX_IMAGE_SIZE / 2)
+    let remaining = 3
+    const cancel = vi.fn()
+    const pull = vi.fn((controller: ReadableStreamDefaultController<Uint8Array>) => {
+      if (remaining-- > 0) controller.enqueue(chunk)
+      else controller.close()
+    })
+    const body = new ReadableStream({ pull, cancel }, { highWaterMark: 0 })
+    // A small header cannot be used as proof of the actual content length.
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(body, { headers: { 'content-length': '42' } })))
+    try {
+      await expect(fetchRemoteImage(url)).resolves.toBeNull()
+      expect(pull).toHaveBeenCalledTimes(3)
+      expect(cancel).toHaveBeenCalledOnce()
+    } finally {
+      if (!body.locked) await body.cancel()
+    }
+  })
+})
 
 function msg(content: ChannelMessage['content']): ChannelMessage {
   return {

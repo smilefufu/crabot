@@ -5,6 +5,7 @@ import path from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { WorkspaceGitInspector } from '../../../src/workers/harness/workspace-git-inspector.js'
+import * as protection from '../../../src/engine/execution-protection.js'
 
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>()
@@ -49,6 +50,15 @@ afterEach(async () => {
 })
 
 describe('WorkspaceGitInspector real Git', () => {
+  it('reports unqualified host inspection as unavailable without spawning Git', async () => {
+    vi.mocked(execFile).mockClear()
+    vi.spyOn(protection, 'assertHostExecutionAllowed').mockImplementation(() => { throw new Error('host execution unavailable') })
+    const state = await inspector.inspect(workspace)
+    expect(state).toMatchObject({ comparison: 'unavailable', comparison_reason: 'access_denied', current: { state: { status: 'error' } } })
+    await expect(inspector.projectIdentity(workspace)).rejects.toThrow('access_denied')
+    expect(execFile).not.toHaveBeenCalled()
+  })
+
   it('distinguishes absent, unborn and newly initialized repositories without writing files', async () => {
     const absent = await inspector.inspect(workspace)
     expect(absent.current.state).toEqual({ status: 'not_repository' })
