@@ -7,6 +7,8 @@ const actions = new Set(['start', 'stop', 'restart'])
 const fail = message => { throw systemError(message, 'CRABOT_SYSTEM_BATCH_INVALID') }
 const uncertain = new Set(['CRABOT_SYSTEM_USER_UNKNOWN', 'CRABOT_SYSTEM_STOP_UNKNOWN', 'CRABOT_SYSTEM_SERVICE_FAILED', 'CRABOT_STOP_UNKNOWN', 'CRABOT_STOP_INCOMPLETE'])
 const errorResult = error => ({ state: uncertain.has(error.code) ? 'unknown' : 'failed', code: error.code ?? 'CRABOT_SYSTEM_USER_FAILED', message: error.message })
+const settlesIdleWork = (action, observation) => action === 'stop' && observation.state === 'failed'
+  && observation.code === 'CRABOT_SYSTEM_WORK_UNSETTLED'
 
 export async function planSystemBatch(action, entries, inspect) {
   if (!actions.has(action)) fail('批量动作不兼容。')
@@ -19,7 +21,7 @@ export async function planSystemBatch(action, entries, inspect) {
       if (!observation || !['running', 'starting', 'stopped'].includes(observation.state)
         || observation.state !== 'stopped' && (typeof observation.generation !== 'string' || !observation.generation)) fail('实例身份或运行状态无法核验。')
     } catch (error) { observation = errorResult(error) }
-    let mutate = false
+    let mutate = settlesIdleWork(action, observation)
     if (!['failed', 'unknown'].includes(observation.state)) {
       if (action === 'start') mutate = observation.state === 'stopped'
       else if (action === 'stop') mutate = observation.state !== 'stopped'
@@ -43,7 +45,8 @@ export async function executeSystemBatch(plan, { apply, save = async () => {}, p
   await save(structuredClone(result))
   for (const item of plan.items) {
     let outcome
-    if (['failed', 'unknown'].includes(item.observation.state)) outcome = item.observation
+    if (['failed', 'unknown'].includes(item.observation.state)
+      && !(item.mutate && settlesIdleWork(plan.action, item.observation))) outcome = item.observation
     else {
       // Persist intent before dispatch. If the coordinator disappears after this
       // point, this user remains unknown until inspected, never automatically replayed.

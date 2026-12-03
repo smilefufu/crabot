@@ -38,6 +38,7 @@ test('status compares the root original controller with actual native identity a
   assert.deepEqual(reconcileManagedCoreState(current, service, entry.uid, () => controller), { state: 'running', generation: 'execution:' + startup_id })
   assert.throws(() => reconcileManagedCoreState(current, service, entry.uid, () => ({ ...controller, started: 'replacement' })), { code: 'CRABOT_SYSTEM_INSTANCE_CHANGED' })
   assert.throws(() => reconcileManagedCoreState({ state: 'stopped' }, { ...service, phase: 'idle', startup_id: null, controller: null, work_settled: false }, entry.uid), { code: 'CRABOT_SYSTEM_WORK_UNSETTLED' })
+  assert.throws(() => reconcileManagedCoreState(current, { ...service, phase: 'idle', startup_id: null, controller: null, work_settled: false }, entry.uid), { code: 'CRABOT_SYSTEM_INSTANCE_CHANGED' })
 })
 test('the CLI adapter stops only its previewed root startup, without systemctl or host commands', async () => {
   const requests = [], request = async (_, frame) => { requests.push(frame);return { uid: entry.uid, phase: 'running', startup_id } }

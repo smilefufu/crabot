@@ -151,8 +151,8 @@ export function reconcileManagedCoreState(current, service, uid, inspect = nativ
   const generation = service.startup_id ? 'execution:' + service.startup_id : null
   if (service.uid !== uid) throw systemError('执行保护实例身份不一致。', 'CRABOT_SYSTEM_INSTANCE_CHANGED')
   if (service.phase === 'idle') {
-    if (!service.work_settled) throw systemError('本人旧沙盒工作尚未收口，请运行 crabot stop；确认停止后再启动或升级。', 'CRABOT_SYSTEM_WORK_UNSETTLED')
     if (current.state !== 'stopped') throw systemError('执行保护与原实例记录不一致，未操作替换进程。', 'CRABOT_SYSTEM_INSTANCE_CHANGED')
+    if (!service.work_settled) throw systemError('本人旧沙盒工作尚未收口，请运行 crabot stop；确认停止后再启动或升级。', 'CRABOT_SYSTEM_WORK_UNSETTLED')
     return { state: 'stopped', generation: null }
   }
   if (service.phase === 'stopping') throw systemError('本人原执行保护操作仍在停止，请先检查状态与诊断。', 'CRABOT_SYSTEM_SERVICE_UNSETTLED')

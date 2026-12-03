@@ -356,12 +356,29 @@ describe('durable bounded native resource supervisor', () => {
     const supervisor=f.open(undefined,objects as unknown as LinuxExecutionObjectCapacity)
     await expect(supervisor.run(f.record,'activate')).rejects.toThrow('CAPACITY_WAIT')
     expect(f.commands.some(call=>call.file==='/usr/bin/systemd-run')).toBe(false)
-    expect(f.json(f.dispatchFile).phase).toBe('prepared')
+    expect(f.json(f.dispatchFile).phase).toBe('retired')
     await expect(supervisor.reconcile(f.record)).resolves.toBeNull()
     expect(f.json(f.dispatchFile)).toMatchObject({phase:'retired',helper_invocation_id:null,observed_result:null})
     await expect(supervisor.verifyUnstarted(f.record)).resolves.toBeUndefined()
     f.slot.lease!.state='unknown'
     await expect(supervisor.verifyUnstarted(f.record)).rejects.toThrow('OUTCOME_UNKNOWN')
+  })
+  it('does not retain a shared helper reservation for a verified undispatched capacity refusal', async () => {
+    const f = fixture(), other = f.another(), sql = sqliteFixtureStore()
+    const objects = { inventory: vi.fn(), verify: vi.fn(async () => {}),
+      verifyHelperLaunch: vi.fn().mockImplementationOnce(() => { throw new ExecutionControlError('CAPACITY_WAIT') }),
+      recoverIdleHelperCache: vi.fn(async () => false) }
+    const supervisor = f.open(sql.store, objects as unknown as LinuxExecutionObjectCapacity)
+    await expect(supervisor.run(f.record, 'activate')).rejects.toThrow('CAPACITY_WAIT')
+    expect(sql.rows.get('work_dispatch:' + f.slot.baseline_id)).toMatchObject({
+      phase: 'retired', helper_invocation_id: null, helper_exit: null, observed_result: null,
+    })
+    expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(0)
+    f.mode('lost-start')
+    await expect(supervisor.run(other, 'activate')).rejects.toThrow('OUTCOME_UNKNOWN')
+    const next = [...sql.rows.values()].find(row => row.request?.slot.lease?.domain_id === other.domain_id)
+    expect(next).toMatchObject({ phase: 'dispatching' })
+    expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(1)
   })
   it('observes the original base limits after both activation and reclaim were rejected before launch',async()=>{
     const f=fixture(),objects={inventory:vi.fn(),verify:vi.fn(async()=>{}),
@@ -372,7 +389,7 @@ describe('durable bounded native resource supervisor', () => {
     await expect(supervisor.reconcile(f.record)).resolves.toBeNull()
     f.slot.lease!.state='reclaiming'
     await expect(supervisor.run(f.record,'reclaim')).rejects.toThrow('CAPACITY_WAIT')
-    expect(f.json(f.dispatchFile)).toMatchObject({phase:'prepared',request:{kind:'reclaim'}})
+    expect(f.json(f.dispatchFile)).toMatchObject({phase:'retired',request:{kind:'reclaim'}})
     await expect(supervisor.reconcile(f.record)).resolves.toBeNull()
     expect(f.json(f.dispatchFile)).toMatchObject({phase:'retired',helper_invocation_id:null,helper_exit:null,observed_result:null})
     await expect(supervisor.verifyUnstarted(f.record)).resolves.toBeUndefined()
@@ -393,9 +410,8 @@ describe('durable bounded native resource supervisor', () => {
     objects.verifyHelperLaunch.mockImplementationOnce(() => { throw new ExecutionControlError('CAPACITY_WAIT') })
     await expect(supervisor.run(f.record, 'reclaim')).rejects.toThrow('CAPACITY_WAIT')
     const first = f.json(f.dispatchFile)
-    expect(first).toMatchObject({ phase: 'prepared', helper_invocation_id: null, observed_result: null })
+    expect(first).toMatchObject({ phase: 'retired', helper_invocation_id: null, observed_result: null })
     const reopened = f.open(undefined, capacity)
-    await expect(reopened.verifyStopped(f.record)).rejects.toThrow('OUTCOME_UNKNOWN')
     await expect(reopened.reconcile(f.record)).resolves.toBeNull()
     f.files.set(f.target + '/memory.current', String(2 * f.slot.parent.memory_bytes))
     f.files.set(f.target + '/cgroup.stat', 'nr_descendants 0\nnr_dying_descendants 3')
@@ -494,10 +510,9 @@ describe('durable bounded native resource supervisor', () => {
     objects.verifyHelperLaunch.mockImplementation(() => { throw new ExecutionControlError('CAPACITY_WAIT') })
     await expect(supervisor.run(f.record, 'reclaim')).rejects.toThrow('CAPACITY_WAIT')
     const original = f.json(f.dispatchFile)
-    expect(original.phase).toBe('prepared')
+    expect(original.phase).toBe('retired')
 
     const reopened = f.open(undefined, capacity)
-    await expect(reopened.verifyFloor(f.record)).rejects.toThrow('OUTCOME_UNKNOWN')
     await expect(reopened.reconcile(f.record)).resolves.toBeNull()
     f.files.set(f.target + '/memory.current', '12288')
     await expect(reopened.verifyFloor(f.record)).resolves.toMatchObject({ floor: { memory_current_bytes: 12288 }, reusable: true })

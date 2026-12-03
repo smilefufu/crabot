@@ -58,6 +58,34 @@ test('failed user observation never dispatches but later independently safe user
   assert.deepEqual(calls, [1001, 1003]); assert.equal(result.exit_code, 1)
 })
 
+test('explicit batch stop settles the original idle work without visiting a replacement or enabling restart', async () => {
+  const list = entries().slice(0, 1)
+  const inspect = () => { throw Object.assign(new Error('work pending'), { code: 'CRABOT_SYSTEM_WORK_UNSETTLED' }) }
+  const stop = await planSystemBatch('stop', list, inspect)
+  assert.equal(stop.items[0].mutate, true)
+  assert.throws(() => requireBatchConfirmation(stop), { code: 'CRABOT_SYSTEM_CONFIRMATION_REQUIRED' })
+  const saved = []
+  const result = await executeSystemBatch(stop, {
+    save: state => saved.push(state),
+    apply: (entry, action, previous) => {
+      assert.equal(saved.at(-1).current_uid, entry.uid)
+      assert.equal(action, 'stop')
+      assert.equal(previous.code, 'CRABOT_SYSTEM_WORK_UNSETTLED')
+      assert.equal(selectSystemUserAction(action, previous, stopped), 'skip')
+      assert.throws(() => selectSystemUserAction(action, previous, running(2)), { code: 'CRABOT_SYSTEM_INSTANCE_CHANGED' })
+      return { state: 'stopped' }
+    },
+  })
+  assert.equal(result.exit_code, 0)
+  assert.deepEqual(result.dispatched, [1001])
+  for (const action of ['start', 'restart']) {
+    const plan = await planSystemBatch(action, list, inspect)
+    assert.equal(plan.items[0].mutate, false)
+    const blocked = await executeSystemBatch(plan, { apply: () => assert.fail('must not dispatch') })
+    assert.equal(blocked.results[0].code, 'CRABOT_SYSTEM_WORK_UNSETTLED')
+  }
+})
+
 test('journal failure prevents dispatch or later mutation instead of losing crash evidence', async () => {
   const plan = await planSystemBatch('restart', entries(), entry => running(entry.uid))
   let dispatched = 0, writes = 0

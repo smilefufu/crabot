@@ -116,7 +116,12 @@ try {
     const plan = await planSystemBatch(args.action, registry.read(), async entry => {
       registry.verifyAccount(entry); return runSystemUser(entry, { root, action: 'inspect' })
     })
-    for (const item of plan.items) console.log(item.entry.user + '\t' + item.observation.state + '\t' + (item.mutate ? args.action : '核对/跳过'))
+    for (const item of plan.items) {
+      const settling = item.mutate && item.observation.code === 'CRABOT_SYSTEM_WORK_UNSETTLED'
+      const state = settling ? '旧沙盒待回收' : item.observation.state
+      const action = settling ? '回收本人旧沙盒' : item.mutate ? args.action : '核对/跳过'
+      console.log(item.entry.user + '\t' + state + '\t' + action)
+    }
     const interactive = process.stdin.isTTY === true
     if (requireBatchConfirmation(plan, { yes: args.yes, interactive })) {
       const prompt = createInterface({ input: process.stdin, output: process.stdout })
