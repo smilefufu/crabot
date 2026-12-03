@@ -59,12 +59,14 @@ describe('production MCP trusted stdio factory', () => {
   })
 
   it('passes the original trusted config and preparation signal to the injected factory', async () => {
-    const transport = owned(), factory = vi.fn(async (_config: MCPServerConfig) => transport), value = connector(factory), original = config()
+    const transport = owned()
+    const factory = vi.fn(async (_config: MCPServerConfig, _context: { signal: AbortSignal }) => transport)
+    const value = connector(factory), original = config()
     await value.connectAll([original])
     expect(factory).toHaveBeenCalledTimes(1)
     expect(factory).toHaveBeenCalledWith(original, { signal: expect.any(AbortSignal) })
     expect(factory.mock.calls[0][0]).toBe(original)
-    expect(value.getClient('service')!.connect).toHaveBeenCalledWith(transport)
+    expect(value.getClient('service')!.connect).toHaveBeenCalledWith(transport, { signal: factory.mock.calls[0][1].signal })
     expect(StdioClientTransport).not.toHaveBeenCalled()
   })
 

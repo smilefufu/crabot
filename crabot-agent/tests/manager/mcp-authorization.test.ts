@@ -61,7 +61,13 @@ describe('Manager MCP production authorization wiring', () => {
         worker_long_term_memory_limit: 10, front_agent_timeout: 60, session_state_ttl: 3600,
         worker_config_refresh_interval: 300, front_agent_queue_max_length: 10, front_agent_queue_timeout: 60,
       },
-      agent_config: { instance_id: 'mcp-test', roles: [], system_prompt: 'test', model_config: {} },
+      agent_config: {
+        instance_id: 'mcp-test', roles: [], system_prompt: 'test',
+        model_config: { powerful: {
+          endpoint: 'https://provider.invalid/v1', apikey: 'fixture-key', provider_id: 'fixture-provider',
+          model_id: 'fixture-model', format: 'openai',
+        } },
+      },
     } as UnifiedAgentConfig)
     agent.adminPort = 1
     agent.memoryPort = 2
@@ -176,7 +182,7 @@ describe('Manager MCP production authorization wiring', () => {
     }, 'manager-mcp-test')
   })
 
-  it.each(['revoke', 'delete', 'offline'])('loaded private MCP fails closed after %s without repeating a side effect', async (change) => {
+  it.each(['revoke', 'delete', 'permission source outage'])('loaded private MCP fails closed after %s without repeating a side effect', async (change) => {
     grantPrivate()
     const identity = { targetSession: target, creatorFriendId: 'creator' }
     const episode = await scheduled(identity)
@@ -184,7 +190,7 @@ describe('Manager MCP production authorization wiring', () => {
     const tool = episode.tools().find(tool => tool.name === mcpName)!
     if (change === 'revoke') grantPrivate(false)
     if (change === 'delete') admin.friends.delete('creator')
-    if (change === 'offline') admin.resolveChannelSession.mockRejectedValue(new Error('offline'))
+    if (change === 'permission source outage') vi.spyOn(admin, 'resolvePrincipalPermissions').mockRejectedValue(new Error('permissions unavailable'))
     expect(await tool.call({}, {} as never)).toMatchObject({ isError: true, output: expect.stringContaining('PERMISSION_DENIED') })
     expect(execute).not.toHaveBeenCalled()
     if (change === 'revoke') await (await scheduled(identity)).expectHidden(mcpName)
@@ -226,6 +232,10 @@ describe('Manager MCP production authorization wiring', () => {
     await deps.beforeWake!(key, undefined)
     expect((await face().search(mcpName)).loaded).toContain(mcpName)
     admin.resolveChannelSession.mockRejectedValue(new Error('offline'))
+    await deps.beforeWake!(key, undefined)
+    expect((await face().search(mcpName)).loaded).toContain(mcpName)
+    expect(admin.resolveChannelSession).not.toHaveBeenCalled()
+    vi.spyOn(admin, 'resolvePrincipalPermissions').mockRejectedValue(new Error('permissions unavailable'))
     await deps.beforeWake!(key, undefined)
     await face().expectHidden(mcpName)
   })

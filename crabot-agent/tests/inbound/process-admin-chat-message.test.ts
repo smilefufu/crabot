@@ -31,6 +31,7 @@
  * 全仓唯一生产调用方 `crabot-admin/src/chat-manager.ts` 固定传 `source_type:'admin_chat'`。
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import { fileURLToPath } from 'node:url'
 
 import type {
   ChannelMessage,
@@ -42,7 +43,9 @@ import type {
 } from '../../src/types.js'
 import { makeAgentConfig, makeMessage, useTmpDataDir, type DataDirGuard } from './harness.js'
 import { makeManagerScript, searchMemoryBlock, sendMessageBlock, type ManagerScript } from './manager-script.js'
+import { ConfigLoader } from '../../src/core/config-loader.js'
 import { StreamTimeoutError } from '../../src/engine/retry-utils.js'
+import { REQUIRED_MAINLINE_WORKER_SKILL_NAMES } from '../../src/workers/capability-policy.js'
 
 const hoisted = vi.hoisted(() => ({ managerAdapter: undefined as unknown }))
 vi.mock('../../src/agent/agent-handler.js', async (importOriginal) => {
@@ -126,7 +129,10 @@ interface Internals {
   }): Promise<{ decision_types: string[]; task_ids?: string[] }>
   processDirectBatch(batch: unknown): Promise<void>
   processGroupLaneBatch(batch: unknown): Promise<void>
-  buildBuiltinWorkerRuntime(ctx: unknown): { tools: () => ReadonlyArray<{ name: string }> }
+  buildBuiltinWorkerRuntime(ctx: unknown): {
+    prepareTools: () => Promise<void>
+    tools: () => ReadonlyArray<{ name: string }>
+  }
   directLaneRegistry: { getOrCreate(key: string): unknown; size(): number }
   groupLaneRegistry: { getOrCreate(key: string): unknown; size(): number }
   contextAssembler: unknown
@@ -147,6 +153,8 @@ interface Internals {
   }
   rpcClient: {
     call: (port: number, method: string, params: unknown, from?: string) => Promise<unknown>
+    callSensitive: (port: number, method: string, params: unknown, from?: string) => Promise<unknown>
+    callModuleManagerSensitive: (method: string, params: unknown, from: string, options: unknown) => Promise<unknown>
     resolve: (filter: unknown, from?: string) => Promise<unknown[]>
   }
 }
@@ -169,6 +177,7 @@ describe('processAdminChatMessage —— admin chat 入站（cutover 后下游�
   function boot(
     opts: {
       configured?: boolean
+      executionReady?: boolean
       turns?: ReadonlyArray<ReadonlyArray<Record<string, unknown>>>
       consumeResult?: unknown
       consumeError?: Error
@@ -183,15 +192,28 @@ describe('processAdminChatMessage —— admin chat 入站（cutover 后下游�
       updateConfig: () => {},
     }
 
-    agent = new UnifiedAgent(
-      makeAgentConfig({
-        configured: opts.configured !== false,
-        moduleId: 'admin-chat-agent',
-        port: 19995,
-      }),
-    )
+    const config = makeAgentConfig({
+      configured: opts.configured !== false,
+      moduleId: 'admin-chat-agent',
+      port: 19995,
+    })
+    const settings = config.agent_config
+    if (settings?.model_config?.powerful) {
+      const models = settings.model_config
+      settings.model_config = { ...models, cost_effective: { ...models.powerful } }
+      settings.skills = REQUIRED_MAINLINE_WORKER_SKILL_NAMES.map(name => ({
+        id: 'builtin-' + name, name, description: name,
+        skill_dir: fileURLToPath(new URL('../../../crabot-admin/builtins/skills/' + name + '/', import.meta.url)),
+      }))
+    }
+    agent = new UnifiedAgent(config)
     internals = agent as unknown as Internals
     internals.agentHandler = { createBuiltinBgToolOptions: () => undefined }
+    vi.spyOn(ConfigLoader, 'getRuntimeBearer').mockReturnValue('fixture-runtime-bearer')
+    vi.spyOn(internals.rpcClient, 'callModuleManagerSensitive').mockImplementation(async (method) => {
+      if (method !== 'verify_execution_ready') throw new Error(`Unexpected Module Manager RPC: ${method}`)
+      return { ready: opts.executionReady !== false }
+    })
 
     internals.rpcClient.resolve = async (filter) => {
       const f = filter as { module_type?: string; module_id?: string }
@@ -298,6 +320,14 @@ describe('processAdminChatMessage —— admin chat 入站（cutover 后下游�
     return internals.managerStack.principals.get(MANAGER_KEY)
   }
 
+  it('执行保护未就绪时拒绝入站，模型调用不发出', async () => {
+    boot({ executionReady: false })
+    await expect(runAdminChat()).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
+    expect(internals.rpcClient.callModuleManagerSensitive).toHaveBeenCalledWith('verify_execution_ready', {},
+      'admin-chat-agent', { authorizationBearer: 'fixture-runtime-bearer', timeoutMs: 2000 })
+    expect(calls).not.toContain('manager_llm')
+  })
+
   it.each([5_000, 30_000])('真实连接重试已用%s毫秒：聊天按门槛提示、Admin trace和日志保留详情', async (elapsedMs) => {
     boot({ turns: [[sendMessageBlock({ channelId: 'admin-web', sessionId: 'admin-chat', text: '正式结果' })]] })
     const appendSpan = vi.spyOn(internals.traceStore, 'appendManagerSpan')
@@ -346,15 +376,15 @@ describe('processAdminChatMessage —— admin chat 入站（cutover 后下游�
     }
   }, 15_000)
 
-  function workerToolNames(): string[] {
-    return internals
-      .buildBuiltinWorkerRuntime({
-        worker_id: 'w-probe',
-        workspace: { root: dataDir.root },
-        origin: { spawned_by_episode: MANAGER_KEY, trigger_type: 'message' },
-      })
-      .tools()
-      .map((t) => t.name)
+  async function workerToolNames(): Promise<string[]> {
+    const runtime = internals.buildBuiltinWorkerRuntime({
+      worker_id: 'w-probe',
+      workspace: { root: dataDir.root },
+      origin: { spawned_by_episode: MANAGER_KEY, trigger_type: 'message' },
+      resolve_permissions: async () => principal()?.permissions ?? null,
+    })
+    await runtime.prepareTools()
+    return runtime.tools().map(tool => tool.name)
   }
 
   /** 三不：不进 lane、不进 attention、无 reaction。 */
@@ -395,7 +425,7 @@ describe('processAdminChatMessage —— admin chat 入站（cutover 后下游�
 
   describe('RPC 入口路由（handleProcessMessage）', () => {
     it('带回执信息的 admin_chat 消息固定落在 admin-web / admin-chat 的 manager 上', async () => {
-      boot()
+      boot({ turns: [[{ type: 'tool_use', id: 'load-workers', name: 'load_tool_family', input: { family: 'worker' } }]] })
       await runAdminChat(amsg({ id: 'a-1', text: '帮我看下季度报表' }))
 
       // 处理端不看消息自带的 session（入参故意给了 wechat / some-other-session）
@@ -409,7 +439,7 @@ describe('processAdminChatMessage —— admin chat 入站（cutover 后下游�
       expect(rpcCalls.find((c) => c.method === 'resolve_principal_permissions')!.params).toMatchObject({
         session_id: ADMIN_CHAT_SESSION,
       })
-      expect(script.streams[0].tools.map((tool) => tool.name)).toContain('list_all_workers')
+      expect(script.streams[1].tools.map((tool) => tool.name)).toContain('list_all_workers')
       expect(String(script.streams[0].messages[0].content)).toContain('帮我看下季度报表')
     })
 
@@ -606,7 +636,7 @@ describe('processAdminChatMessage —— admin chat 入站（cutover 后下游�
         session_type: 'private',
       })
 
-      const names = workerToolNames()
+      const names = await workerToolNames()
       // master 的 file_io / shell 开着 → worker 拿得到
       expect(names).toContain('Bash')
       expect(names).toContain('Write')
@@ -623,25 +653,31 @@ describe('processAdminChatMessage —— admin chat 入站（cutover 后下游�
     })
 
     it('记忆档位按 master 身份解析出的 scopes 走（不再是硬编码的私有档）', async () => {
-      boot({ turns: [[searchMemoryBlock()]] })
+      boot({ turns: [
+        [{ type: 'tool_use', id: 'load-memory', name: 'load_tool_family', input: { family: 'memory' } }],
+        [searchMemoryBlock()],
+      ] })
       await runAdminChat()
 
       const search = rpcCalls.find((c) => c.method === 'search_short_term')
       expect(search!.port).toBe(MEMORY_PORT)
       expect(search!.params.accessible_scopes).toEqual(['master-scope'])
-      expect(search!.params.min_visibility).toBe('internal')
+      expect(search!.params.access_context).toMatchObject({
+        actor_kind: 'master_private', memory_enabled: true, scene: { type: 'friend', friend_id: 'master' },
+      })
       expect(principal()!.memory.write_scopes).toEqual(['master-scope'])
     })
 
-    it('身份解析失败时不写入身份，worker 退回固定档位（不是放开）', async () => {
+    it('权限解析失败时，worker 不获得需要主体授权的工具', async () => {
       boot()
       permsResponse = 'throw'
       await runAdminChat()
 
       expect(principal()!.permissions).toBeNull()
-      const names = workerToolNames()
+      const names = await workerToolNames()
       expect(names).not.toContain('send_message')
-      expect(names).toContain('Bash')
+      expect(names).not.toContain('Bash')
+      expect(names).not.toContain('Write')
     })
   })
 

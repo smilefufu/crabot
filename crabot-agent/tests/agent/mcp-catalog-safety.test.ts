@@ -8,13 +8,18 @@ vi.mock('@modelcontextprotocol/sdk/client/stdio.js', () => ({ StdioClientTranspo
 
 const echo = { name: 'echo', description: 'Echo', inputSchema: { type: 'object', properties: {} } }
 const ownedStdio = async () => ({ start: async () => {}, send: async () => {}, close: async () => {} })
-function fixture(name = 'server') {
+function mockClient() {
   const client = {
     connect: vi.fn().mockResolvedValue(undefined), close: vi.fn().mockResolvedValue(undefined),
     listTools: vi.fn().mockResolvedValue({ tools: [echo] }),
     callTool: vi.fn().mockResolvedValue({ content: [{ type: 'text', text: 'ok' }] }),
   }
   vi.mocked(Client).mockImplementationOnce(() => client as never)
+  return client
+}
+
+function fixture(name = 'server') {
+  const client = mockClient()
   const connector = new McpConnector(ownedStdio)
   return { connector, client, connect: () => connector.connectAll([{ name, transport: 'stdio', command: 'fixture' }]) }
 }
@@ -28,7 +33,7 @@ describe('MCP catalog and execution safety', () => {
       .mockResolvedValueOnce({ tools: [], nextCursor: 'page-3' })
       .mockResolvedValueOnce({ tools: [{ ...echo, name: 'a' }] })
     await connect()
-    expect(client.listTools.mock.calls).toEqual([[undefined], [{ cursor: 'page-2' }], [{ cursor: 'page-3' }]])
+    expect(client.listTools.mock.calls.map(([params]) => params)).toEqual([undefined, { cursor: 'page-2' }, { cursor: 'page-3' }])
     expect(connector.getAllTools().map((tool) => tool.name)).toEqual(['mcp__server__a', 'mcp__server__z'])
     expect(connector.getToolDefinitionDigest('mcp__server__a')).toBe(sha256CanonicalJson({
       name: 'mcp__server__a', description: 'Echo', inputSchema: echo.inputSchema,
@@ -107,15 +112,15 @@ describe('MCP catalog and execution safety', () => {
     let rejectList!: (error: Error) => void
     client.listTools.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectList = reject }))
     const refreshing = (connector as any).refreshToolCache()
-    const replacement = fixture()
-    await replacement.connect()
-    await connector.replaceWith(replacement.connector)
+    const replacement = mockClient()
+    const candidate = await connector.prepareReplacement([{ name: 'server', transport: 'stdio', command: 'replacement' }])
+    await connector.replaceWith(candidate)
 
     rejectList(new Error('retired connection'))
     await refreshing
     expect(connector.getAllTools()).toHaveLength(1)
     await expect(connector.getAllTools()[0].call({}, {})).resolves.toMatchObject({ output: 'ok', isError: false })
-    expect(replacement.client.callTool).toHaveBeenCalledOnce()
+    expect(replacement.callTool).toHaveBeenCalledOnce()
     expect(client.callTool).not.toHaveBeenCalled()
   })
 
