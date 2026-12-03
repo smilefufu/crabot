@@ -686,7 +686,32 @@ export class ModuleManager {
       throw new RuntimeRpcError('STALE_INSTANCE', 'Pinned module runtime has changed')
     }
     bindings?.set(call.target, { child, peer })
-    return peer.call(call)
+    if (call.method !== 'get_mcp_call_admission_status') return peer.call(call)
+    if (runtime.module_id !== 'crabot-agent') throw new RuntimeRpcError('FORBIDDEN', 'Current direct Admin to Agent IPC is required')
+    const verifyAdmin = this.pinMcpStatusChild('admin-web', 'admin', runtimeChild)
+    const verifyAgent = this.pinMcpStatusChild('crabot-agent', 'agent', child)
+    const result = await peer.call(call)
+    verifyAdmin()
+    verifyAgent()
+    return result
+  }
+
+  private pinMcpStatusChild(moduleId: 'admin-web' | 'crabot-agent', type: 'admin' | 'agent', child?: ChildProcess): () => void {
+    const forbidden = () => new RuntimeRpcError('FORBIDDEN', 'Current direct Admin to Agent IPC is required')
+    const runtime = this.modules.get(moduleId), pid = child?.pid
+    const peer = child && this.runtimePeers.get(child), state = child && this.childStates.get(child)
+    const generation = state?.runtimeId
+    if (!this.useIpc || !runtime || !child || !pid || !peer || !state || !generation) throw forbidden()
+    const verify = (): void => {
+      if (this.isShuttingDown || this.modules.get(moduleId) !== runtime || runtime.module_type !== type || runtime.is_installed
+        || runtime.pid !== pid || runtime.status !== 'running' || this.processes.get(moduleId) !== child
+        || this.runtimePeers.get(child) !== peer || this.childStates.get(child) !== state || state.moduleId !== moduleId
+        || state.child !== child || state.rootPid !== pid || state.runtimeId !== generation || !state.reachedRunning
+        || state.rootExited || state.finalizeStarted || state.termination || child.pid !== pid
+        || child.exitCode !== null || child.signalCode !== null) throw forbidden()
+    }
+    verify()
+    return verify
   }
 
   /**

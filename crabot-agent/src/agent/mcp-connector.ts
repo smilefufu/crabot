@@ -828,6 +828,13 @@ export class McpConnector {
     })
   }
 
+  getPausedCallServerNames(): string[] {
+    return [...this.clients].flatMap(([name, client]) => {
+      const transport = client.transport
+      return transport instanceof ManagedMcpTransport && transport.pausedCalls ? [name] : []
+    })
+  }
+
   getServerStatuses(): McpServerLiveStatus[] {
     return Array.from(this.serverStatuses.values(), status => {
       const transport = this.clients.get(status.name)?.transport

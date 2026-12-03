@@ -95,6 +95,8 @@ export {
   type UndoExecutionResult,
   type ConfirmationSideEffect,
   type ConfirmationRequiredResult,
+  type AgentMcpCallStatusResult,
+  type McpCallStatusResult,
   type McpRestartResult,
   type ReconnectMcpServerParams,
   type ReconnectMcpServerResult,

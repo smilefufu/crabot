@@ -17,6 +17,7 @@ const status: ExecutionProtectionStatus = {
 }
 let root: string, server: http.Server, endpoint: string
 const call = vi.fn()
+const callAgent = vi.fn()
 const desktop = { session_id: 'test-session', instance_id: 'test-instance', generation: 'test-generation' }
 
 function authorization(sub: string, session?: DesktopClaims) {
@@ -30,9 +31,17 @@ beforeEach(async () => {
   root = await fs.mkdtemp(path.join(os.tmpdir(), 'crabot-execution-protection-http-'))
   await writeCredentials(root, await newCredentialsFromPassword('fixture-only', { is_temp: false, changed_via: 'start' }))
   call.mockReset().mockResolvedValue(status)
+  callAgent.mockReset().mockResolvedValue({ config_revision: 7, paused_server_names: ['git', 'disabled', 'unregistered'] })
   const app = Object.assign(Object.create(AdminModule.prototype), {
     adminConfig: { data_dir: root, web_port: 0 }, config: { moduleId: 'admin-web' },
-    jwtSecret: secret, rpcClient: { callModuleManagerSensitive: call },
+    jwtSecret: secret, rpcClient: { callModuleManagerSensitive: call, callSensitive: callAgent },
+    ensureAgentPort: async () => 20001,
+    configMutationCoordinator: { current: async () => ({ revision: 7 }) },
+    mcpServerManager: { list: () => [
+      { id: 'git-id', name: 'git', enabled: true },
+      { id: 'disabled-id', name: 'disabled', enabled: false },
+      { id: 'healthy-id', name: 'healthy', enabled: true },
+    ] },
     desktopSessions: { validate: (claims: DesktopClaims) => claims.session_id === desktop.session_id && claims.generation === desktop.generation },
   })
   server = http.createServer((req, res) => {
@@ -80,4 +89,27 @@ it('accepts a current desktop session and rejects a replaced desktop generation'
   const current = await fetch(endpoint, { headers: authorization('admin', desktop) })
   expect(current.status).toBe(200)
   expect(await current.json()).toEqual(status)
+})
+
+it('projects only the current human Admin’s paused MCP rows and uses a bounded read', async () => {
+  const target = endpoint.replace(route, '/api/mcp-servers/runtime/call-status')
+  expect((await fetch(target)).status).toBe(401)
+  for (const sub of ['internal', 'agent-cli']) {
+    expect((await fetch(target, { headers: authorization(sub) })).status).toBe(403)
+  }
+  const headers = authorization('admin')
+  expect((await fetch(target + '?server=git', { headers })).status).toBe(400)
+  expect((await fetch(target, { method: 'POST', headers })).status).toBe(405)
+  expect(callAgent).not.toHaveBeenCalled()
+  const result = await fetch(target, { headers })
+  expect(result.headers.get('Cache-Control')).toBe('no-store')
+  expect(await result.json()).toEqual({ paused_server_ids: ['git-id'] })
+  expect(callAgent).toHaveBeenCalledTimes(1)
+  expect(callAgent).toHaveBeenCalledWith(20001, 'get_mcp_call_admission_status', {}, 'admin-web', { timeoutMs: 4000 })
+  callAgent.mockResolvedValueOnce({ config_revision: 6, paused_server_names: ['git'] })
+  expect((await fetch(target, { headers })).status).toBe(503)
+  callAgent.mockResolvedValueOnce({ config_revision: 7, paused_server_names: ['git'], local_path: '/private/fixture' })
+  const unavailable = await fetch(target, { headers })
+  expect(unavailable.status).toBe(503)
+  expect(await unavailable.text()).not.toContain('/private/fixture')
 })

@@ -114,6 +114,33 @@ describe('managed MCP byte transport', () => {
     } finally { await connector.disconnectAll(); await server.close() }
   })
 
+  it('publishes only the actual managed service that needs a reconnect', async () => {
+    const { stdin, stdout, transport, close } = create()
+    const server = new Server({ name: 'uncertain-catalog', version: '1' }, { capabilities: { tools: {} } })
+    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [{ name: 'git_log', inputSchema: { type: 'object' } }] }))
+    const entered = deferred()
+    const done = deferred<{ content: Array<{ type: 'text'; text: string }> }>()
+    server.setRequestHandler(CallToolRequestSchema, () => { entered.resolve();return done.promise })
+    const connector = new McpConnector(async () => transport)
+    try {
+      await server.connect(new StdioServerTransport(stdin as PassThrough, stdout))
+      await connector.connectAll([{ name: 'git', command: 'node' }])
+      expect(connector.getPausedCallServerNames()).toEqual([])
+      const controller = new AbortController()
+      const output = connector.getAllTools()[0].call({}, { abortSignal: controller.signal })
+      await entered.promise
+      controller.abort()
+      expect(await output).toMatchObject({ isError: true, traceMetadata: { mcp_status: 'outcome_unknown' } })
+      expect(connector.getPausedCallServerNames()).toEqual(['git'])
+      expect(connector.getServerStatuses()[0].last_error).toContain('MCP_CALL_OUTCOME_UNKNOWN')
+      expect(close).not.toHaveBeenCalled()
+    } finally {
+      done.resolve({ content: [] })
+      await connector.disconnectAll()
+      await server.close()
+    }
+  })
+
   it('refuses a full waiting list and times out without asking the SDK to send', async () => {
     vi.useFakeTimers()
     const { transport } = create()

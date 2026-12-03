@@ -101,3 +101,29 @@ it('carries a protection observation through the actual registered Admin child I
     fs.rmSync(directory, { recursive: true, force: true })
   }
 }, 10000)
+
+it.each(['admin-web', 'crabot-agent'] as const)('binds MCP status IPC to the original Admin and Agent through %s replacement', async changed => {
+  const f = fixture(), adminPeer = {}, agentPeer = { call: vi.fn() }
+  const agent = { pid: process.pid, exitCode: null, signalCode: null }
+  f.manager.runtimePeers.set(f.child, adminPeer)
+  f.manager.modules.set('crabot-agent', { module_id: 'crabot-agent', module_type: 'agent', status: 'running', port: 20001, pid: agent.pid })
+  f.manager.processes.set('crabot-agent', agent)
+  const state = { child: agent, rootPid: agent.pid, moduleId: 'crabot-agent', runtimeId: 'agent-original', reachedRunning: true }
+  f.manager.childStates.set(agent, state)
+  f.manager.runtimePeers.set(agent, agentPeer)
+  const request = { target: 20001, source: 'admin-web', method: 'get_mcp_call_admission_status', params: {} }
+  await expect(f.manager.dispatchRuntimeCall(request)).rejects.toHaveProperty('code', 'FORBIDDEN')
+  expect(agentPeer.call).not.toHaveBeenCalled()
+  agentPeer.call.mockResolvedValueOnce({ config_revision: 7, paused_server_names: ['git'] })
+  await expect(f.manager.dispatchRuntimeCall(request, undefined, f.child)).resolves.toEqual({
+    config_revision: 7, paused_server_names: ['git'],
+  })
+
+  let finish!: (value: unknown) => void
+  agentPeer.call.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  const pending = f.manager.dispatchRuntimeCall(request, undefined, f.child)
+  await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+  f.manager.processes.set(changed, { ...f.manager.processes.get(changed) })
+  finish({ config_revision: 7, paused_server_names: ['git'] })
+  await expect(pending).rejects.toHaveProperty('code', 'FORBIDDEN')
+})

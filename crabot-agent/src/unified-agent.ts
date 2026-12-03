@@ -11,7 +11,7 @@ import { WorkerRequestToolScope } from './workers/harness/request-tools.js'
 import { selectSubAgentSkills } from './agent/subagent-tool-filter.js'
 import { getInternalHandler } from './hooks/internal-handlers.js'
 import { VoiceInbox } from './manager/voice-inbox.js'
-import type { VoiceTurnAuthorizedPayload, VoiceTurnResult } from 'crabot-shared'
+import { getProcessRpcPeer, type AgentMcpCallStatusResult, type VoiceTurnAuthorizedPayload, type VoiceTurnResult } from 'crabot-shared'
 import { retireLegacyWorkerComputerUse } from './agent/computer-use-legacy.js'
 import { ComputerUseOwner, isStandardComputerUse } from './agent/computer-use-owner.js'
 import { executionObservation, requestObservation, persistObservation, observationFile, readObservation } from './permissions/execution-observation.js'
@@ -2091,6 +2091,15 @@ export class UnifiedAgent extends ModuleBase {
     this.registerMethod('get_worker_subagent_detail', this.handleGetWorkerSubagentDetail.bind(this))
     this.registerMethod('get_worker_subagent_trace', this.handleGetWorkerSubagentTrace.bind(this))
     this.registerMethod('reconnect_mcp_server', this.handleReconnectMcpServer.bind(this))
+    if (getProcessRpcPeer()) this.registerMethod('get_mcp_call_admission_status', (params: unknown): AgentMcpCallStatusResult => {
+      if (this.runtimeClosing || this.configStale || !this.configAuthenticated || this.configResourcesDetached) {
+        throw new RpcError('SERVICE_UNAVAILABLE', 'Tool call status unavailable')
+      }
+      if (!params || typeof params !== 'object' || Array.isArray(params) || Object.keys(params).length !== 0) {
+        throw new RpcError('INVALID_PARAMS', 'Tool call status accepts an empty request only')
+      }
+      return { config_revision: this.configRevision, paused_server_names: this.mcpConnector.getPausedCallServerNames() }
+    })
   }
 
   // ============================================================================

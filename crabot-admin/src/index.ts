@@ -82,6 +82,8 @@ import { canonicalizeJson,
   type MaskedMCPServerView,
   type MaskedSkillDetailView,
   type MaskedSkillView,
+  type AgentMcpCallStatusResult,
+  type McpCallStatusResult,
   type McpRestartResult,
   type ReconnectMcpServerParams,
   type ReconnectMcpServerResult,
@@ -1688,7 +1690,9 @@ export class AdminModule extends ModuleBase {
     const pathname = url.pathname
     const workspaceRequest = pathname === '/api/workspaces' || pathname.startsWith('/api/workspaces/')
     const executionProtectionRequest = pathname === '/api/execution-protection/status'
-    if (executionProtectionRequest) res.setHeader('Cache-Control', 'no-store')
+    const mcpCallStatusRequest = pathname === '/api/mcp-servers/runtime/call-status'
+    const humanDiagnosticRequest = executionProtectionRequest || mcpCallStatusRequest
+    if (humanDiagnosticRequest) res.setHeader('Cache-Control', 'no-store')
     if (pathname.startsWith('/api/')) correlateHttpRequest(req, res)
     if (pathname === '/api/workspaces/relocation/recover' || /^\/api\/workspaces\/relocation\/jobs\/[^/]+\/recovery$/.test(pathname)) res.setHeader('Cache-Control', 'no-store')
     let agentCliAuth: AgentCliWebAuth | undefined
@@ -1718,7 +1722,7 @@ export class AdminModule extends ModuleBase {
 
       const basicPayload = verifyJwt(token, this.jwtSecret)
       if (basicPayload?.sub === 'agent-cli') {
-        if (workspaceRequest || executionProtectionRequest) { sendJson(res, 403, { error: 'Human Admin credential required' }); return }
+        if (workspaceRequest || humanDiagnosticRequest) { sendJson(res, 403, { error: 'Human Admin credential required' }); return }
         try {
           agentCliAuth = await this.authorizeAgentCliRequest(basicPayload, req.method, pathname)
         } catch (error) {
@@ -1748,7 +1752,7 @@ export class AdminModule extends ModuleBase {
         }
         return
         }
-        if ((pathname.startsWith('/api/chat/') || workspaceRequest || executionProtectionRequest) && (payload.sub !== 'admin' || payload.agent_cli)) {
+        if ((pathname.startsWith('/api/chat/') || workspaceRequest || humanDiagnosticRequest) && (payload.sub !== 'admin' || payload.agent_cli)) {
           sendJson(res, 403, { error: 'Human Admin credential required' })
           return
         }
@@ -1756,6 +1760,7 @@ export class AdminModule extends ModuleBase {
     }
 
     if (executionProtectionRequest) return this.handleExecutionProtectionStatusHttp(req, res, url)
+    if (mcpCallStatusRequest) return this.handleMcpCallStatusHttp(req, res, url)
     const route = () => this.routeWebRequest(req, res, url, agentCliAuth, onboardingHuman)
     if (requiresWorkspaceWebAdmission(req.method, pathname)) return this.withWorkspaceWebAccess(res, route)
     return route()
@@ -3319,6 +3324,38 @@ export class AdminModule extends ModuleBase {
       }
     } catch { /* A failed observation exposes only the fixed response. */ }
     sendJson(res, 503, { code: 'SERVICE_UNAVAILABLE', message: '当前执行保护状态暂无法核验。' })
+  }
+
+  private async handleMcpCallStatusHttp(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+    if (req.method !== 'GET') {
+      res.setHeader('Allow', 'GET')
+      sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', message: '工具调用状态仅支持读取。' })
+      return
+    }
+    if (url.search) {
+      sendJson(res, 400, { code: 'INVALID_PARAMS', message: '工具调用状态读取无需查询参数。' })
+      return
+    }
+    try {
+      const port = await this.ensureAgentPort()
+      if (!port) throw new Error('Unavailable')
+      const result = await this.rpcClient.callSensitive<Record<string, never>, AgentMcpCallStatusResult>(
+        port, 'get_mcp_call_admission_status', {}, this.config.moduleId, { timeoutMs: 4000 })
+      const revision = (await this.configMutationCoordinator.current())?.revision
+      if (result && typeof result === 'object' && Object.keys(result).sort().join(',') === 'config_revision,paused_server_names'
+        && Number.isSafeInteger(result.config_revision) && result.config_revision >= 0 && result.config_revision === revision
+        && Array.isArray(result.paused_server_names) && result.paused_server_names.length <= 32
+        && result.paused_server_names.every(name => typeof name === 'string' && name.length > 0 && name.length <= 128
+          && name.trim() === name && !/[\u0000-\u001f\u007f]/u.test(name))) {
+        const paused = new Set(result.paused_server_names)
+        const response: McpCallStatusResult = {
+          paused_server_ids: this.mcpServerManager.list().filter(entry => entry.enabled && paused.has(entry.name)).map(entry => entry.id),
+        }
+        sendJson(res, 200, response)
+        return
+      }
+    } catch { this.agentPort = 0 }
+    sendJson(res, 503, { code: 'SERVICE_UNAVAILABLE', message: '当前工具调用状态暂无法核验。' })
   }
 
   private async handleWorkspaceRelocationStatusHttp(req: IncomingMessage, res: ServerResponse, url: URL, intentId?: string): Promise<void> {

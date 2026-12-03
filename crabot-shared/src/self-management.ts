@@ -106,6 +106,15 @@ export interface ConfirmationRequiredResult {
   readonly rollback_difficulty: string
 }
 
+export interface AgentMcpCallStatusResult {
+  config_revision: number
+  paused_server_names: string[]
+}
+
+export interface McpCallStatusResult {
+  paused_server_ids: string[]
+}
+
 export interface McpRestartResult {
   readonly restarted: boolean
   readonly status: 'connected' | 'error' | 'disabled' | 'agent_unavailable'
