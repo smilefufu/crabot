@@ -224,6 +224,7 @@ export interface ModuleManagerOptions {
   agentMcpDomains?: import('./execution-agent-mcp-registry.js').ExecutionAgentMcpRegistry
   agentMcpBroker?: import('./execution-agent-mcp-broker.js').ExecutionAgentMcpBroker
   agentScheduleBroker?: import('./execution-agent-schedule-broker.js').ExecutionAgentScheduleBroker
+  agentBuiltinShellBroker?: import('./execution-agent-builtin-shell-broker.js').ExecutionAgentBuiltinShellBroker
 }
 
 // Internal maintenance observations; not an RPC payload or a global exit receipt.
@@ -468,6 +469,7 @@ export class ModuleManager {
   private readonly agentMcpDomains?: import('./execution-agent-mcp-registry.js').ExecutionAgentMcpRegistry
   private readonly agentMcpBroker?: import('./execution-agent-mcp-broker.js').ExecutionAgentMcpBroker
   private readonly agentScheduleBroker?: import('./execution-agent-schedule-broker.js').ExecutionAgentScheduleBroker
+  private readonly agentBuiltinShellBroker?: import('./execution-agent-builtin-shell-broker.js').ExecutionAgentBuiltinShellBroker
 
   constructor(
     config: Partial<ModuleManagerConfig> = {},
@@ -481,6 +483,7 @@ export class ModuleManager {
     this.agentMcpDomains = options.agentMcpDomains
     this.agentMcpBroker = options.agentMcpBroker
     this.agentScheduleBroker = options.agentScheduleBroker
+    this.agentBuiltinShellBroker = options.agentBuiltinShellBroker
     if (this.config.hotplug_allowed_types.includes('agent')) {
       throw new Error('Invalid Module Manager config: hotplug_allowed_types must not contain reserved type "agent"')
     }
@@ -528,6 +531,7 @@ export class ModuleManager {
     this.registerMethod('get_execution_protection_status', this.handleGetExecutionProtectionStatus.bind(this))
     this.registerMethod('agent_mcp', this.handleAgentMcp.bind(this))
     this.registerMethod('agent_schedule_script', this.handleAgentScheduleScript.bind(this))
+    this.registerMethod('agent_builtin_shell', this.handleAgentBuiltinShell.bind(this))
     this.registerMethod('verify_voice_runtime', this.handleVerifyVoiceRuntime.bind(this))
     this.registerMethod('register_voice_runtime', this.handleRegisterVoiceRuntime.bind(this))
     this.registerMethod('complete_core_agent_cutover', this.handleCompleteCoreAgentCutover.bind(this))
@@ -671,7 +675,7 @@ export class ModuleManager {
       const handler = this.methodHandlers.get(call.method)
       if (!handler) throw new RuntimeRpcError(GlobalErrorCode.METHOD_NOT_FOUND, `Method "${call.method}" not found`)
       return handler(call.params, { authorizationBearer: call.metadata?.authorizationBearer,
-        ...(runtimeChild && (call.method === 'agent_mcp' || call.method === 'agent_schedule_script'
+        ...(runtimeChild && (call.method === 'agent_mcp' || call.method === 'agent_schedule_script' || call.method === 'agent_builtin_shell'
           || call.method === 'get_execution_protection_status') ? { runtimeChild } : {}),
       })
     }
@@ -772,7 +776,7 @@ export class ModuleManager {
         () => this.stopModuleProcess(moduleId, 'shutdown'),
       )),
     )
-    await Promise.all([this.agentMcpDomains?.drain(), this.agentScheduleBroker?.drain()])
+    await Promise.all([this.agentMcpDomains?.drain(), this.agentScheduleBroker?.drain(), this.agentBuiltinShellBroker?.drain()])
 
     await this.localControl?.close()
     this.localControl = undefined
@@ -931,6 +935,13 @@ export class ModuleManager {
 
   private async handleAgentScheduleScript(params: unknown, context?: RpcHandlerContext): Promise<import('crabot-shared').AgentScheduleScriptResult> {
     const broker = this.agentScheduleBroker
+    if (!broker) throw Object.assign(new Error('Original direct Agent IPC is required'), { code: 'FORBIDDEN' })
+    const { state, current, workAllowed } = this.agentExecutionCaller(context)
+    return broker.call(state, params, current, workAllowed)
+  }
+
+  private async handleAgentBuiltinShell(params: unknown, context?: RpcHandlerContext): Promise<import('crabot-shared').AgentBuiltinShellResult> {
+    const broker = this.agentBuiltinShellBroker
     if (!broker) throw Object.assign(new Error('Original direct Agent IPC is required'), { code: 'FORBIDDEN' })
     const { state, current, workAllowed } = this.agentExecutionCaller(context)
     return broker.call(state, params, current, workAllowed)
@@ -5589,6 +5600,7 @@ export class ModuleManager {
     if (state.moduleId === 'crabot-agent') {
       this.agentMcpDomains?.revokeOwner(state)
       this.agentScheduleBroker?.revokeOwner(state)
+      this.agentBuiltinShellBroker?.revokeOwner(state)
     }
     const cutover = this.cutoverBearers.get(state.moduleId)
     if (cutover && cutover.child === state.child) cutover.revoked = true

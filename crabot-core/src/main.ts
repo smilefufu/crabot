@@ -13,6 +13,7 @@ import { createOrphanTerminationConfirmer } from './orphan-recovery-prompt.js'
 import { ExecutionAgentMcpRegistry } from './execution-agent-mcp-registry.js'
 import { ExecutionAgentMcpBroker } from './execution-agent-mcp-broker.js'
 import { ExecutionAgentScheduleBroker } from './execution-agent-schedule-broker.js'
+import { ExecutionAgentBuiltinShellBroker } from './execution-agent-builtin-shell-broker.js'
 import { beginAgentMcpDomain } from './execution-agent-mcp-factory.js'
 import { connectExecutionControl } from './execution-control-client.js'
 import { parseLinuxExecutionInstalledProfile } from './execution-installed-profile.js'
@@ -166,6 +167,7 @@ async function main(): Promise<void> {
   const agentMcpBroker = work && agentMcpDomains ? new ExecutionAgentMcpBroker(agentMcpDomains, (request, signal) =>
     beginAgentMcpDomain(CRABOT_ROOT, connectAgentDomain, request, signal, managedSystem.owner, work), 32, 64) : undefined
   const agentScheduleBroker = managedSystem ? new ExecutionAgentScheduleBroker(connectAgentDomain, managedSystem.owner) : undefined
+  const agentBuiltinShellBroker = managedSystem ? new ExecutionAgentBuiltinShellBroker(connectAgentDomain, managedSystem.owner) : undefined
   const manager = new ModuleManager({
     port: PORT,
     port_range: {
@@ -184,6 +186,7 @@ async function main(): Promise<void> {
     agentMcpDomains,
     agentMcpBroker,
     agentScheduleBroker,
+    agentBuiltinShellBroker,
     assertExecutionReady: managedSystem ? () => require('../../scripts/lib/system-execution-control.mjs')
       .assertManagedSystemExecutionReady(CRABOT_ROOT, managedSystem) : undefined,
     observeExecutionProtection: managedSystem ? () => require('../../scripts/lib/system-execution-control.mjs')

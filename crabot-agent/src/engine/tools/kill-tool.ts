@@ -31,6 +31,13 @@ async function killShell(
     return { output: `Already ${record.status}, no-op`, isError: false }
   }
 
+  if (record.managed_domain !== undefined) {
+    const stopped = await deps.registry.stopManagedShell(record)
+    return stopped
+      ? { output: `已核实原受管 Bash 工作域停止（${entityId}）`, isError: false }
+      : { output: '原受管 Bash 工作域尚未确认停止，请在管理后台检查执行保护状态。', isError: true }
+  }
+
   // Cross-platform: POSIX sends SIGTERM (+ SIGKILL after 3s) to the process
   // group; Windows runs `taskkill /F /T /PID` to forcefully terminate the
   // whole child tree in one call.

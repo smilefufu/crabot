@@ -16,6 +16,7 @@ import { getBgEntitiesLogsDir } from '../../core/data-paths.js'
 import { buildChildEnv } from '../../core/runtime-env.js'
 import { resolveBashPath, BASH_NOT_FOUND_MESSAGE } from '../../utils/resolve-bash-path.js'
 import type { BgEntityOwner, BgShellRegistryRecord } from './types.js'
+import { runManagedShellWithGrace } from './managed-bash.js'
 import type { BgEntityRegistry } from './registry.js'
 import { emitInstantSpan, type BgEntityTraceContext } from './trace.js'
 import { launchHostProcess, terminateHostProcessTree } from '../host-process.js'
@@ -377,6 +378,7 @@ export type RunShellWithGraceResult =
   | { kind: 'background'; entity_id: string }
   | { kind: 'aborted'; resources?: ToolResourceResult }
   | { kind: 'spawn_error'; message: string }
+  | { kind: 'execution_unknown'; message: string; stdout: string; stderr: string }
 
 async function unlinkQuiet(file: string): Promise<void> {
   try {
@@ -420,7 +422,8 @@ async function retainMissingBackgroundOutput(logFile: string, stdoutFile: string
  */
 export async function runShellWithGrace(opts: RunShellWithGraceOpts): Promise<RunShellWithGraceResult> {
   try {
-    return await opts.registry.runExecutionAdmission(() => startShellWithGrace(opts))
+    const managed = opts.registry.managedShellRpc()
+    return await opts.registry.runExecutionAdmission(() => managed ? runManagedShellWithGrace(opts, managed) : startShellWithGrace(opts))
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code !== 'WORKSPACE_MAINTENANCE') throw error
     return { kind: 'spawn_error', message: error instanceof Error ? error.message : String(error) }

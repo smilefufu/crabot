@@ -3,6 +3,9 @@ export type { VerifyExecutionReadyParams, VerifyExecutionReadyResult } from './e
 export { parseAgentMcpRequest, parseAgentMcpResult, decodeAgentMcpBytes, type AgentMcpRequest, type AgentMcpResult, type AgentMcpOutputChunk } from './agent-mcp.js'
 export { isAgentScheduleScriptDomain, isAgentScheduleScriptOutcome, parseAgentScheduleScriptRequest, type AgentScheduleScriptDomain,
   type AgentScheduleScriptOutcome, type AgentScheduleScriptRequest, type AgentScheduleScriptResult } from './agent-schedule-script.js'
+export { isAgentBuiltinShellDomain, isExecutionTaskWorkspaceBinding, parseAgentBuiltinShellRequest,
+  type AgentBuiltinShellDomain, type AgentBuiltinShellOutput, type AgentBuiltinShellRequest, type AgentBuiltinShellResult,
+  type ExecutionTaskWorkspaceBinding } from './agent-builtin-shell.js'
 // crabot-shared/src/index.ts
 export type { ExecutionObservation, ExecutionResources } from './execution-observation.js'
 export { MEMORY_DATA_RPC_METHODS, type MemoryAccessContext, type MemoryRequestContext, type VerifyMemoryAccessParams, type VerifyMemoryAccessResult, type VerifyMemoryRequestAccessResult, type MemoryDataRpcMethod } from './memory-access.js'

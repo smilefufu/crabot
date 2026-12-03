@@ -75,7 +75,10 @@ export class ChildShellSession {
 
   async close(): Promise<void> {
     for (const shell of await this.shells()) {
-      if (shell.status === 'running') killShellTree(shell.pgid)
+      if (shell.status === 'running') {
+        if (shell.managed_domain !== undefined) await this.registry.stopManagedShell(shell)
+        else killShellTree(shell.pgid)
+      }
       if (shell.exit_notification?.status === 'pending') {
         await this.registry.settleExitNotification(shell.entity_id,
           this.consumed.has(shell.entity_id) ? 'delivered' : 'dead_letter',

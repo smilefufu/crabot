@@ -223,6 +223,8 @@ async function runForegroundWithGrace(
       return { output: resourceFailure(result.resources) ?? 'Command execution result is unknown: command aborted', isError: true }
     case 'spawn_error':
       return { output: result.message, isError: true }
+    case 'execution_unknown':
+      return { output: await formatBashToolExecutionError(result.message, result.stdout, result.stderr), isError: true }
     case 'background': {
       // 行为指导（去干别的 / end_turn 等唤醒 / blocking Output）在工具描述与 worker
       // system prompt 里已有静态版本，这里只回事件本身 + entity_id，不重复引导。

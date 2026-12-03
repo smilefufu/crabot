@@ -1,4 +1,5 @@
 import type { ToolResourceScope, ToolResourceResult } from '../tool-resource-scope.js'
+import type { AgentBuiltinShellDomain } from 'crabot-shared'
 /**
  * Background entity 抽象：bg shell 和 bg sub-agent 共用同一组类型。
  * Spec: crabot-docs/superpowers/specs/2026-05-01-long-running-agent-design.md §6.1
@@ -41,20 +42,21 @@ interface BgEntityBase {
   last_activity_at: string
 }
 
-export interface BgShellRegistryRecord extends BgEntityBase {
+interface BgShellBase extends BgEntityBase {
   readonly type: 'shell'
   readonly resource_scope?: ToolResourceScope
   resource_result?: ToolResourceResult
   stop_requested_at?: string
   readonly command: string
   readonly log_file: string
-  readonly pid: number
-  readonly pgid: number
-  /** 进程实际启动时间（防 PID reuse） */
-  readonly process_started_at: string
   /** Worker-owned shell exit delivery receipt; absent on legacy/friend-owned records. */
   exit_notification?: BgExitNotificationState
 }
+
+export type BgShellRegistryRecord = BgShellBase & (
+  | { readonly pid: number; readonly pgid: number; readonly process_started_at: string; readonly managed_domain?: never; managed_cleanup_unknown?: never }
+  | { readonly managed_domain: AgentBuiltinShellDomain; managed_cleanup_unknown?: true; readonly pid?: never; readonly pgid?: never; readonly process_started_at?: never }
+)
 
 export interface BgAgentRegistryRecord extends BgEntityBase {
   readonly type: 'agent'

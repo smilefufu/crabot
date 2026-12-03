@@ -9,7 +9,8 @@ import { finishResourceScope, resourceFailure } from '../tool-resource-scope.js'
 
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { sha256CanonicalJson, type WorkerProcessIdentity } from 'crabot-shared'
+import { isAgentBuiltinShellDomain, sha256CanonicalJson, type AgentBuiltinShellRequest, type AgentBuiltinShellResult,
+  type WorkerProcessIdentity } from 'crabot-shared'
 import { renameWithRetry } from '../../core/atomic-file.js'
 import { captureHeadlessNativeProcesses } from '../../workers/headless-native-processes.js'
 import { ExecutionAdmissions } from '../../core/execution-admissions.js'
@@ -100,14 +101,18 @@ function indexByWorkerId(file: RegistryFile): Map<string, BgEntityRecord[]> {
   return byWorkerId
 }
 
+export type ManagedBuiltinShellRpc = (request: AgentBuiltinShellRequest) => Promise<AgentBuiltinShellResult>
+
 export class BgEntityRegistry {
   private readonly mutex = new AsyncMutex()
   private readonly executionAdmissions = new ExecutionAdmissions()
   private readonly shellProcesses = new Map<string, ShellProcessBinding>()
+  private readonly managedShells = new Map<string, () => Promise<boolean>>()
   /** 按文件版本校验的解析快照；读与写都经 mutex 串行，rename 时进程内不存在读句柄。 */
   private cache?: { version: string; file: RegistryFile; byWorkerId: Map<string, BgEntityRecord[]> }
 
-  constructor(private readonly registryPath: string = getBgEntitiesRegistryPath()) {}
+  constructor(private readonly registryPath: string = getBgEntitiesRegistryPath(),
+    private readonly resolveManagedShellRpc?: () => ManagedBuiltinShellRpc | undefined) {}
 
   // -------------------------------------------------------------------------
   // Public API
@@ -122,9 +127,36 @@ export class BgEntityRegistry {
     return this.executionAdmissions.closeAndDrain()
   }
 
+  managedShellRpc(): ManagedBuiltinShellRpc | undefined { return this.resolveManagedShellRpc?.() }
+
+  trackManagedShell(entityId: string, cancel: () => Promise<boolean>): () => void {
+    if (this.managedShells.has(entityId)) throw new Error('Managed Bash identity already exists')
+    this.managedShells.set(entityId, cancel)
+    return () => {
+      if (this.managedShells.get(entityId) === cancel) this.managedShells.delete(entityId)
+    }
+  }
+
+  async stopManagedShell(record: BgShellRegistryRecord): Promise<boolean> {
+    const original = record.managed_domain
+    if (!isAgentBuiltinShellDomain(original)) return false
+    const current = await this.get(record.entity_id)
+    if (current?.type !== 'shell' || !isAgentBuiltinShellDomain(current.managed_domain)
+      || current.managed_domain.domain_id !== original.domain_id
+      || current.managed_domain.execution_id !== original.execution_id) return false
+    if (current.status !== 'running') return current.managed_cleanup_unknown !== true
+    const marked = await this.update(current.entity_id, { stop_requested_at: new Date().toISOString() })
+    if (marked?.type !== 'shell' || marked.status !== 'running') return marked?.type === 'shell' && marked.managed_cleanup_unknown !== true
+    const live = this.managedShells.get(current.entity_id)
+    if (!live) return (await this.reapShellIfDead(marked)) !== null
+    const stopped = await live().catch(() => false)
+    if (!stopped) await this.update(current.entity_id, { managed_cleanup_unknown: true })
+    return stopped
+  }
+
   /** Current real child only; stable registration is bound before startup admission settles. */
   trackShellProcess(record: BgShellRegistryRecord, child: Parameters<typeof captureHeadlessNativeProcesses>[0]): void {
-    if (child.pid !== record.pid || this.shellProcesses.has(record.entity_id)) {
+    if (record.managed_domain !== undefined || child.pid !== record.pid || this.shellProcesses.has(record.entity_id)) {
       throw Object.assign(new Error('后台Shell载体不能更换。'), { code: 'WORKSPACE_MAINTENANCE' })
     }
     const binding: ShellProcessBinding = { fingerprint: this.shellFingerprint(record), pid: record.pid, child, exited: false, removed: false }
@@ -142,7 +174,7 @@ export class BgEntityRegistry {
   }
 
   private shellFingerprint(record: BgShellRegistryRecord): string {
-    const { status, exit_code, ended_at, last_activity_at, exit_notification, resource_result, stop_requested_at, ...stable } = record
+    const { status, exit_code, ended_at, last_activity_at, exit_notification, resource_result, stop_requested_at, managed_cleanup_unknown, ...stable } = record
     return sha256CanonicalJson(stable)
   }
 
@@ -151,6 +183,7 @@ export class BgEntityRegistry {
     const failure = () => Object.assign(new Error('后台Shell原生范围无法核实，已保留维护保护。'), { code: 'WORKSPACE_MAINTENANCE' })
     try {
       await this.quiesceExecutionAdmissions()
+      if (this.managedShells.size) throw failure()
       const read = async () => {
         const file = await this.readFileFromDisk()
         if (!file || !file.entities || typeof file.entities !== 'object' || Array.isArray(file.entities)) throw failure()
@@ -162,6 +195,10 @@ export class BgEntityRegistry {
       const records = await read(), fingerprint = (items: BgShellRegistryRecord[]) => sha256CanonicalJson(items.map(record => this.shellFingerprint(record)))
       const original = fingerprint(records), bindings = new Map(this.shellProcesses), processes: WorkerProcessIdentity[] = []
       for (const record of records) {
+        if (record.managed_domain !== undefined) {
+          if (!isAgentBuiltinShellDomain(record.managed_domain) || record.status === 'running' || record.managed_cleanup_unknown) throw failure()
+          continue
+        }
         if (!Number.isInteger(record.pid) || record.pid < 1 || record.pid > 2147483647) throw failure()
         const current = bindings.get(record.entity_id)
         if (current) {
@@ -195,6 +232,9 @@ export class BgEntityRegistry {
   async register(record: BgEntityRecord): Promise<void> {
     await this.mutex.run(async () => {
       const file = await this.readFileUnlocked()
+      if (record.type === 'shell' && record.managed_domain !== undefined && file.entities[record.entity_id]) {
+        throw new Error('Managed Bash identity already exists')
+      }
       const updated: RegistryFile = {
         entities: {
           ...file.entities,
@@ -210,6 +250,8 @@ export class BgEntityRegistry {
       const file = await this.readFileUnlocked()
       const existing = file.entities[entity_id]
       if (!existing) return null
+      if (existing.type === 'shell' && existing.managed_domain !== undefined && existing.status !== 'running'
+        && (patch.status !== undefined || 'stop_requested_at' in patch || 'managed_cleanup_unknown' in patch)) return structuredClone(existing)
 
       if (isWorkerOwnedBuiltinAgent(existing) && existing.status !== 'running' &&
         (patch.status !== undefined || ('stop_requested_at' in patch))) return structuredClone(existing)
@@ -226,7 +268,8 @@ export class BgEntityRegistry {
       }
 
       const next = { ...existing, ...patch } as BgEntityRecord
-      if (next.type === 'shell' && next.stop_requested_at && next.status !== 'running' && next.resource_result?.cleanup === 'complete') next.status = 'killed'
+      if (next.type === 'shell' && next.stop_requested_at && next.status !== 'running'
+        && (next.resource_result?.cleanup === 'complete' || next.managed_domain !== undefined && !next.managed_cleanup_unknown)) next.status = 'killed'
       if (next.type === 'agent' && isWorkerOwnedBuiltinAgent(next) && existing.status === 'running' && next.status !== 'running') {
         if (next.stop_requested_at) next.status = 'killed'
         else if (!next.exit_notification) {
@@ -436,6 +479,7 @@ export class BgEntityRegistry {
     // 以当前记录为准：reaper / 巡检 / 退出处理可能持不同快照并发收口同一条记录。
     const current = await this.get(rec.entity_id)
     if (!current || current.type !== 'shell' || current.status !== 'running') return null
+    if (current.managed_domain !== undefined) return this.reapManagedShell(current)
     if (await this.isShellAlive(current)) return null
     const sentinelEc = await this.readSentinelExitCode(current)
     const status: 'completed' | 'failed' = sentinelEc === 0 ? 'completed' : 'failed'
@@ -450,6 +494,20 @@ export class BgEntityRegistry {
       return { status: settledStatus, exit_code: updated.exit_code ?? exit_code }
     }
     return { status, exit_code }
+  }
+
+  private async reapManagedShell(record: BgShellRegistryRecord): Promise<{ status: 'failed' | 'killed'; exit_code: number } | null> {
+    if (this.managedShells.has(record.entity_id) || !isAgentBuiltinShellDomain(record.managed_domain)) return null
+    const rpc = this.managedShellRpc()
+    const result = await rpc?.({ operation: 'reconcile', domain: record.managed_domain }).catch(() => undefined)
+    if (!result || !('stopped' in result) || result.stopped !== true) {
+      if (!record.managed_cleanup_unknown) await this.update(record.entity_id, { managed_cleanup_unknown: true })
+      return null
+    }
+    const updated = await this.update(record.entity_id, { status: 'failed', exit_code: -1,
+      ended_at: new Date().toISOString(), managed_cleanup_unknown: undefined })
+    if (updated?.type !== 'shell') return null
+    return { status: updated.status === 'killed' ? 'killed' : 'failed', exit_code: updated.exit_code ?? -1 }
   }
 
   async gcDeadEntities(now: Date): Promise<{ removed: string[] }> {
@@ -631,7 +689,7 @@ export class BgEntityRegistry {
     }
   }
 
-  private async isShellAlive(rec: BgShellRegistryRecord): Promise<boolean> {
+  private async isShellAlive(rec: Extract<BgShellRegistryRecord, { pid: number }>): Promise<boolean> {
     // Step 1: check process exists via kill -0
     try {
       process.kill(rec.pid, 0)

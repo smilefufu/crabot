@@ -3,11 +3,21 @@ import path from 'node:path'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { ExecutionControlError } from './execution-control-protocol.js'
 
-interface WorkspaceAnchor { source: string; target: string; uid: number; gid: number }
+interface WorkspaceAnchor {
+  source: string
+  target: string
+  uid: number
+  gid: number
+  identity?: { device: string; inode: string }
+}
 const preparing = new Set<string>(), producers = new Map<string, Set<ChildProcess>>()
 const failure = (stage: string): never => { throw Object.assign(new ExecutionControlError('NOT_READY'), { stage }) }
 const same = (a: fs.BigIntStats, b: fs.BigIntStats) => a.dev === b.dev && a.ino === b.ino
 const canonical = (s: string) => typeof s === 'string' && s !== '/' && s === path.resolve(s) && !/[\0\r\n]/.test(s)
+
+function matchesIdentity(stat: fs.BigIntStats, identity: NonNullable<WorkspaceAnchor['identity']>): boolean {
+  return stat.dev.toString() === identity.device && stat.ino.toString() === identity.inode
+}
 
 function root(value: WorkspaceAnchor): void {
   if (process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0
@@ -30,6 +40,7 @@ function openSource(value: WorkspaceAnchor): number {
     }
     const s = fs.fstatSync(fd, { bigint: true })
     if (s.uid !== BigInt(value.uid) || s.gid !== BigInt(value.gid) || s.mode & 0o077n) failure('workspace_source')
+    if (value.identity && !matchesIdentity(s, value.identity)) failure('workspace_source')
     return fd
   } catch (error) { fs.closeSync(fd);throw error }
 }
@@ -67,8 +78,27 @@ function mount(target: string): { options: string[] } | null {
 /** Read-only source/anchor binding. A path replacement never adopts a different directory. */
 export function observeLinuxExecutionWorkspaceAnchor(value: WorkspaceAnchor, assertCurrent: () => void): boolean {
   root(value);assertCurrent()
-  if (preparing.has(value.target) || producers.has(value.target)) return false
+  if (!linuxExecutionWorkspaceAnchorSettled(value.target)) return false
   return verifyAnchor(value, assertCurrent)
+}
+
+export function linuxExecutionWorkspaceAnchorSettled(target: string): boolean {
+  return !preparing.has(target) && !producers.has(target)
+}
+
+/** Cleanup checks the sealed mount even when the original task directory has moved. */
+export function observeLinuxExecutionTaskWorkspaceForCleanup(target: string, identity: NonNullable<WorkspaceAnchor['identity']>): boolean {
+  if (process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0 || !canonical(target)) return failure('workspace_binding')
+  protectedParent(target)
+  if (!linuxExecutionWorkspaceAnchorSettled(target)) throw new ExecutionControlError('OUTCOME_UNKNOWN')
+  const info = fs.lstatSync(target, { bigint: true })
+  if (!info.isDirectory() || info.isSymbolicLink()) return failure('workspace_anchor')
+  if (!mount(target)) {
+    if (info.uid !== 0n || info.mode & 0o077n || fs.readdirSync(target).length) return failure('workspace_anchor')
+    return false
+  }
+  if (!matchesIdentity(info, identity)) return failure('workspace_anchor')
+  return true
 }
 
 function verifyAnchor(value: WorkspaceAnchor, assertCurrent: () => void): boolean {

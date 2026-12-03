@@ -817,7 +817,11 @@ export class UnifiedAgent extends ModuleBase {
   /** Per-worker serialization preserves background-shell exit order across async log rendering. */
   private readonly builtinBgDeliveryTails = new Map<string, Promise<void>>()
   /** One registry instance serializes Worker shells and builtin children across startup recovery. */
-  private readonly builtinBgRegistry = new BgEntityRegistry()
+  private readonly builtinBgRegistry = new BgEntityRegistry(undefined, () => requiresManagedSystemExecution() ? request =>
+    this.rpcClient.callModuleManagerSensitive('agent_builtin_shell', request, this.config.moduleId, {
+      authorizationBearer: ConfigLoader.getRuntimeBearer(),
+      timeoutMs: request.operation === 'read' ? 5000 : request.operation === 'start' ? 15000 : 95000,
+    }) : undefined)
 
   /** fail-loud 兜底回复的按 key 冷却台账：`channel::session` → 上一条兜底回复发出的时刻。 */
   private readonly failLoudSentAt: Map<string, number> = new Map()

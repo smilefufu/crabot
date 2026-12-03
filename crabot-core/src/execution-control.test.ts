@@ -59,6 +59,20 @@ describe('restricted execution protocol',()=>{
     expect(controlBase64(bytes.toString('base64'))).toEqual(bytes)
     expect(()=>controlBase64(Buffer.alloc(32769).toString('base64'))).toThrow('INVALID_REQUEST')
   })
+  it('requires the original task directory identity only on the fixed Bash profile', () => {
+    const original = { layout: 'default_task', worker_id: 'w-' + generation, device: '0', inode: '18446744073709551615' }
+    const create = { ...base, method: 'create_domain', execution_id: 'shell', profile_id: 'builtin-shell-v1', workspace_id: 'default' }
+    expect(parseExecutionControlRequest({ ...create, task_workspace: original })).toEqual({ ...create, task_workspace: original })
+    expect(() => parseExecutionControlRequest(create)).toThrow('INVALID_REQUEST')
+    expect(() => parseExecutionControlRequest({ ...create, profile_id: 'mcp-stdio-v1', task_workspace: original })).toThrow('INVALID_REQUEST')
+    expect(() => parseExecutionControlRequest({ ...create, workspace_id: generation, task_workspace: original })).toThrow('INVALID_REQUEST')
+    for (const overrides of [
+      { worker_id: 'w-../private' }, { worker_id: 'default' }, { layout: 'project' }, { inode: '0' },
+      { inode: '01' }, { inode: '18446744073709551616' }, { device: 0 }, { source: '/tmp/project' },
+    ]) {
+      expect(() => parseExecutionControlRequest({ ...create, task_workspace: { ...original, ...overrides } })).toThrow('INVALID_REQUEST')
+    }
+  })
 })
 
 describe('kernel process and registered instance authority',()=>{

@@ -398,7 +398,7 @@ export class AgentHandler {
         )
         // 分支在重启后按原 query receipt 失败收口，不能重新接管其后台任务继续执行。
         for (const shell of aliveShells) {
-          if (shell.owner.incarnation_id) killShellTree(shell.pgid)
+          if (shell.owner.incarnation_id && shell.managed_domain === undefined) killShellTree(shell.pgid)
         }
         this.readoptReaper.watch(aliveShells)
       })
@@ -728,7 +728,8 @@ export class AgentHandler {
     for (const entity of await this.bgRegistry.list({ type: 'shell', status: ['running'] })) {
       if (entity.type === 'shell' && entity.owner.worker_id === workerId && entity.owner.incarnation_id === incarnationId) {
         // 发停止信号；真实 exit/reaper 更新状态，不能把请求停止当作已经退出。
-        killShellTree(entity.pgid)
+        if (entity.managed_domain !== undefined) await this.bgRegistry.stopManagedShell(entity)
+        else killShellTree(entity.pgid)
       }
     }
   }
@@ -1311,6 +1312,10 @@ export class AgentHandler {
       if (!rec) return { ok: false, message: 'Entity not found' }
       if (rec.status !== 'running') return { ok: false, message: `Already ${rec.status}` }
       if (rec.type !== 'shell') return { ok: false, message: 'Mismatched type' }
+      if (rec.managed_domain !== undefined) {
+        const stopped = await this.bgRegistry.stopManagedShell(rec)
+        return stopped ? { ok: true } : { ok: false, message: '原受管 Bash 工作域尚未确认停止，请在管理后台检查执行保护状态。' }
+      }
       killShellTree(rec.pgid)
       await this.bgRegistry.update(entity_id, {
         status: 'killed',

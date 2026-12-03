@@ -1,11 +1,12 @@
 /** Canonical fields: protocol-execution-control. */
-import type { ExecutionControlReasonCode, WorkerProcessIdentity } from 'crabot-shared'
+import type { ExecutionControlReasonCode, ExecutionTaskWorkspaceBinding, WorkerProcessIdentity } from 'crabot-shared'
 import type { ExecutionResourceOwner } from './execution-resource-types.js'
 import type { ExecutionDomainRecord } from './execution-domain-types.js'
 
 export type ExecutionControlMethod = 'get_status' | 'create_domain' | 'get_domain' | 'inspect_execution' | 'stop_domain' | 'write_input' | 'read_output'
 export type ExecutionControlErrorCode = 'INVALID_REQUEST' | 'UNAUTHORIZED' | 'STALE_INSTANCE' | 'NOT_READY' | 'CAPACITY_WAIT' | 'OUTCOME_UNKNOWN' | 'SERVICE_UNAVAILABLE'
 export type { ExecutionControlReasonCode } from 'crabot-shared'
+export type { ExecutionTaskWorkspaceBinding } from 'crabot-shared'
 
 export interface ExecutionControlRequestBase {
   version: 1
@@ -20,6 +21,7 @@ export interface ExecutionControlCreateRequest extends ExecutionControlRequestBa
   execution_id: string
   profile_id: string
   workspace_id: string
+  task_workspace?: ExecutionTaskWorkspaceBinding
 }
 export interface ExecutionControlDomainRequest extends ExecutionControlRequestBase {
   method: 'get_domain' | 'stop_domain'

@@ -1,14 +1,14 @@
 import { Readable, Writable } from 'node:stream'
 import type { connectExecutionControl } from './execution-control-client.js'
-import type { ExecutionControlDomain, ExecutionControlResult } from './execution-control-types.js'
+import type { ExecutionControlCreateRequest, ExecutionControlDomain, ExecutionControlResult } from './execution-control-types.js'
 import type { ExecutionResourceOwner } from './execution-resource-types.js'
 import type { ExecutionWorkloadRequest } from './execution-workload-types.js'
-import { controlId, controlUuid, ExecutionControlError, validateExecutionOutput } from './execution-control-protocol.js'
+import { controlId, controlUuid, ExecutionControlError, parseExecutionDomainCreation, validateExecutionOutput } from './execution-control-protocol.js'
 import { encodeExecutionWorkloadRequest } from './execution-workload.js'
 
 type Client = Awaited<ReturnType<typeof connectExecutionControl>>
 type Command = Parameters<Client['call']>[0]
-interface Creation { execution_id: string; profile_id: string; workspace_id: string }
+type Creation = Omit<ExecutionControlCreateRequest, 'version' | 'id' | 'generation' | 'method'>
 interface Limits { inputBytes: number; outputBytes: number; pollMs: number; openMs: number; closeMs: number; checks: number }
 type WriteCallback = (error?: Error | null) => void
 const failure = (error: unknown): ExecutionControlError => new ExecutionControlError(error instanceof ExecutionControlError ? error.code : 'SERVICE_UNAVAILABLE')
@@ -63,15 +63,13 @@ export class ExecutionDomainChannel {
       if (![limits.inputBytes, limits.outputBytes, limits.pollMs, limits.openMs, limits.closeMs, limits.checks].every(n => Number.isSafeInteger(n) && n > 0)
         || limits.inputBytes > 1048576 || limits.outputBytes > 1048576 || limits.pollMs > 1000
         || limits.openMs > 2147483647 || limits.closeMs > 2147483647 || limits.checks > 128
-        || Object.keys(creation).sort().join(',') !== 'execution_id,profile_id,workspace_id'
         || Object.keys(owner).sort().join(',') !== 'instance_id,runtime_id'
-        || !/^[a-f0-9]{64}$/.test(owner.instance_id) || !/^[a-f0-9]{64}$/.test(owner.runtime_id)
-        || !controlId(creation.execution_id) || !controlId(creation.profile_id)
-        || creation.workspace_id !== 'default' && !controlUuid(creation.workspace_id)) throw new ExecutionControlError('INVALID_REQUEST')
+        || !/^[a-f0-9]{64}$/.test(owner.instance_id) || !/^[a-f0-9]{64}$/.test(owner.runtime_id)) throw new ExecutionControlError('INVALID_REQUEST')
+      const verifiedCreation = parseExecutionDomainCreation(creation)
       let frame: Buffer
       try { frame = encodeExecutionWorkloadRequest(launch) } catch { throw new ExecutionControlError('INVALID_REQUEST') }
       if (frame.length > limits.inputBytes) throw new ExecutionControlError('CAPACITY_WAIT')
-      channel = new ExecutionDomainChannel(client, { ...owner }, { ...creation }, { ...limits })
+      channel = new ExecutionDomainChannel(client, { ...owner }, structuredClone(verifiedCreation), { ...limits })
       const current = channel
       onPreparing?.(current)
       // Only preparation owns this signal; published service cancellation is separate.

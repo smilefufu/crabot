@@ -3,7 +3,8 @@ import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import { afterEach, expect, it, vi } from 'vitest'
-import { observeLinuxExecutionWorkspaceAnchor, prepareLinuxExecutionWorkspaceAnchor } from './execution-linux-workspace-anchor.js'
+import { observeLinuxExecutionTaskWorkspaceForCleanup, observeLinuxExecutionWorkspaceAnchor, prepareLinuxExecutionWorkspaceAnchor,
+  verifyLinuxExecutionWorkspaceSource } from './execution-linux-workspace-anchor.js'
 
 vi.mock('node:child_process', () => ({ spawn: vi.fn() }))
 const children: Array<EventEmitter> = [], operations: Promise<void>[] = []
@@ -96,4 +97,25 @@ it('passes only pinned source fd 3 to internal mount and publishes after both or
   expect(observeLinuxExecutionWorkspaceAnchor(binding, () => {})).toBe(false)
   children[1].emit('exit', 0, null);await original
   expect(observeLinuxExecutionWorkspaceAnchor(binding, () => {})).toBe(true)
+})
+
+it('rejects a replaced task directory before making a mount and closes all lookup descriptors', () => {
+  kernelFixture()
+  expect(() => verifyLinuxExecutionWorkspaceSource({ ...binding, identity: { device: '1', inode: '111' } }, () => {})).not.toThrow()
+  const close = vi.mocked(fs.closeSync)
+  close.mockClear()
+  expect(() => verifyLinuxExecutionWorkspaceSource({ ...binding, identity: { device: '1', inode: '112' } }, () => {})).toThrow('NOT_READY')
+  expect(close).toHaveBeenCalledTimes(binding.source.split('/').length)
+  expect(spawn).not.toHaveBeenCalled()
+})
+
+it('clears only the sealed task mount when its original source can no longer be opened', () => {
+  const f = kernelFixture()
+  const original = { device: '1', inode: '111' }
+  expect(observeLinuxExecutionTaskWorkspaceForCleanup(binding.target, original)).toBe(false)
+  f.mounted()
+  vi.mocked(fs.openSync).mockImplementationOnce(() => { throw new Error('source gone') })
+  expect(() => observeLinuxExecutionWorkspaceAnchor({ ...binding, identity: original }, () => {})).toThrow('source gone')
+  expect(observeLinuxExecutionTaskWorkspaceForCleanup(binding.target, original)).toBe(true)
+  expect(() => observeLinuxExecutionTaskWorkspaceForCleanup(binding.target, { device: '1', inode: '222' })).toThrow('NOT_READY')
 })

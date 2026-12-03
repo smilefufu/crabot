@@ -29,7 +29,8 @@ export function installedExecutionInstancePlan(account: Account, profile: LinuxE
   return { account: structuredClone(account), instance_id: id, profile_sha256: hash(JSON.stringify(profile)),
     limit: { memory_bytes: profile.work_parent.memory_bytes + profile.core_budget.memory_bytes, pids: profile.work_parent.pids + profile.core_budget.pids },
     baselines, control_baseline_id: control, wait_ms: profile.core_wait_ms,
-    resources: { uid: account.uid, gid: account.gid, parent, workspaces: new Map([['default', { path: target, volume: workspaceRoot }]]) } }
+    resources: { uid: account.uid, gid: account.gid, parent, workspaces: new Map([['default', { path: target, volume: workspaceRoot }]]),
+      taskWorkspacesRoot: path.join(account.data_dir, 'workspaces') } }
 }
 
 export function installedExecutionInstanceParents(plan: LinuxExecutionInstancePlan, profile: LinuxExecutionInstalledProfile): {

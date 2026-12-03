@@ -1,4 +1,5 @@
-import type { ExecutionControlErrorCode, ExecutionControlRequest, ExecutionControlOutput } from './execution-control-types.js'
+import { isExecutionTaskWorkspaceBinding } from 'crabot-shared'
+import type { ExecutionControlCreateRequest, ExecutionControlErrorCode, ExecutionControlRequest, ExecutionControlOutput } from './execution-control-types.js'
 
 export class ExecutionControlError extends Error {
   constructor(readonly code: ExecutionControlErrorCode) { super(code) }
@@ -10,6 +11,19 @@ export const controlUuid = (value: unknown): value is string => typeof value ===
 export const controlId = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(value)
 export const controlInteger = (value: unknown, minimum = 0): value is number => Number.isSafeInteger(value) && (value as number) >= minimum
 const invalid = (): never => { throw new ExecutionControlError('INVALID_REQUEST') }
+
+type DomainCreation = Omit<ExecutionControlCreateRequest, 'version' | 'id' | 'generation' | 'method'>
+
+export function parseExecutionDomainCreation(value: unknown): DomainCreation {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return invalid()
+  const request = value as Record<string, unknown>
+  const shell = request.profile_id === 'builtin-shell-v1'
+  const expected = shell ? 'execution_id,profile_id,task_workspace,workspace_id' : 'execution_id,profile_id,workspace_id'
+  if (Object.keys(request).sort().join(',') !== expected || !controlId(request.execution_id) || !controlId(request.profile_id)
+    || (request.workspace_id !== 'default' && !controlUuid(request.workspace_id))) return invalid()
+  if (shell && (request.workspace_id !== 'default' || !isExecutionTaskWorkspaceBinding(request.task_workspace))) return invalid()
+  return request as unknown as DomainCreation
+}
 
 export function controlBase64(value: unknown, maxBytes = 32768): Buffer {
   if (typeof value !== 'string' || value.length > Math.ceil(maxBytes / 3) * 4 || value.length % 4 !== 0) return invalid()
@@ -27,11 +41,10 @@ export function parseExecutionControlRequest(value: unknown): ExecutionControlRe
   let fields: string[]
   switch (input.method) {
     case 'get_status': fields = []; break
-    case 'create_domain':
-      fields = ['execution_id','profile_id','workspace_id']
-      if (!controlId(input.execution_id) || !controlId(input.profile_id)
-        || input.workspace_id !== 'default' && !controlUuid(input.workspace_id)) return invalid()
-      break
+    case 'create_domain': {
+      const { version, id, generation, method, ...creation } = input
+      return { version, id, generation, method, ...parseExecutionDomainCreation(creation) }
+    }
     case 'get_domain': case 'stop_domain':
       fields = ['domain_id']
       if (!controlId(input.domain_id)) return invalid()

@@ -89,7 +89,8 @@ export function createOutputTool(deps: BgToolDeps): ToolDefinition {
         for (;;) {
           const record = await deps.registry.get(id)
           if (!record || !ownsBgEntity(record, deps)) return { output: 'Entity not found or not accessible', isError: true }
-          const header = `[status: ${record.status}, exit_code: ${record.exit_code ?? 'null'}]\n[entity_id: ${id}, type: ${record.type}]`
+          const cleanupUnknown = record.type === 'shell' && record.managed_cleanup_unknown === true
+          const header = `[status: ${cleanupUnknown ? 'unknown' : record.status}, exit_code: ${record.exit_code ?? 'null'}]\n[entity_id: ${id}, type: ${record.type}]`
           const reply = (reason: string, text = '(no new output)') => ({ output: `${header}\n[reason: ${reason}]\n${text}`, isError: false })
           if (context.abortSignal?.aborted) return reply('aborted')
           if (context.hasPendingExternalInput?.()) return reply('external_input')
@@ -104,7 +105,7 @@ export function createOutputTool(deps: BgToolDeps): ToolDefinition {
           }
           // Do not consume a page if input arrived during file I/O.
           if (context.hasPendingExternalInput?.()) return reply('external_input')
-          if (chunk.text || terminal) {
+          if (chunk.text || terminal || cleanupUnknown) {
             await deps.registry.update(id, { last_activity_at: new Date().toISOString() })
             if (context.hasPendingExternalInput?.()) return reply('external_input')
             if (file) deps.cursorMap.set(key, chunk.next)
@@ -113,7 +114,7 @@ export function createOutputTool(deps: BgToolDeps): ToolDefinition {
               waitState.set(key, { waitMs: initialWait, readOffset: chunk.next })
             }
             const error = record.type === 'agent' && record.error ? `\nerror: ${(deps.redactText?.(record.error) ?? record.error).slice(0, 3000)}` : ''
-            return reply(terminal ? 'terminal' : 'new_output',
+            return reply(terminal ? 'terminal' : cleanupUnknown ? 'outcome_unknown' : 'new_output',
               `${record.type === 'agent' && !terminal ? '[progress]\n' : ''}${chunk.text || '(no new output)'}${error}\n[next_offset: ${chunk.next}${chunk.more ? ', truncated; more available' : ''}]`)
           }
           const remaining = deadline - Date.now()
