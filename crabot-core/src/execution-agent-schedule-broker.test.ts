@@ -102,10 +102,32 @@ describe('managed schedule script ownership and output', () => {
     f.call.mockResolvedValueOnce({ ...domain, execution_id: 'mcp-other', state: 'ready', stop_requested: false })
       .mockResolvedValueOnce({ ...domain, state: 'unknown', stop_requested: true })
       .mockResolvedValueOnce({ ...domain, state: 'stopped', stop_requested: true })
+      .mockRejectedValueOnce(Object.assign(new Error('Original work slot remains sealed'), { code: 'OUTCOME_UNKNOWN' }))
+      .mockResolvedValueOnce({ ...domain, state: 'stopped', stop_requested: true })
+      .mockResolvedValueOnce({ ...domain, state: 'stopped', stop_requested: true })
     const same = () => f.broker.call(f.owner, { operation: 'reconcile', domain }, f.current, f.workAllowed)
     await expect(same()).resolves.toEqual({ stopped: false })
     await expect(same()).resolves.toEqual({ stopped: false })
+    await expect(same()).resolves.toEqual({ stopped: false })
     await expect(same()).resolves.toEqual({ stopped: true })
-    expect(f.call.mock.calls.map(([req]) => req.method)).toEqual(['get_domain', 'get_domain', 'get_domain'])
+    expect(f.call.mock.calls.map(([req]) => req.method)).toEqual(['get_domain', 'get_domain', 'get_domain',
+      'stop_domain', 'get_domain', 'stop_domain'])
+  })
+
+  it('confirms the original terminal retirement after a failed close without resending input', async () => {
+    const f = fixture(), prepared = await f.prepare()
+    const stopped = { ...prepared.domain, state: 'stopped', stop_requested: true }
+    f.call.mockResolvedValue(stopped)
+    f.channel.close.mockRejectedValueOnce(Object.assign(new Error('Retirement interrupted'), { code: 'OUTCOME_UNKNOWN' }))
+    const pending = f.broker.call(f.owner, { operation: 'run', handle_id: prepared.handle_id, source }, f.current, f.workAllowed)
+    await vi.waitFor(() => expect(f.written).toHaveBeenCalledOnce())
+    f.channel.stdout.end()
+    f.channel.stderr.end()
+    await expect(pending).resolves.toMatchObject({ outcome: { kind: 'exit', cleanup: 'complete' } })
+    expect(f.channel.close).toHaveBeenCalledOnce()
+    expect(f.call.mock.calls.map(([req]) => req)).toEqual([
+      { method: 'get_domain', domain_id: domainId }, { method: 'stop_domain', domain_id: domainId },
+    ])
+    expect(f.written).toHaveBeenCalledOnce()
   })
 })

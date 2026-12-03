@@ -68,7 +68,7 @@ export class ExecutionAgentScheduleBroker {
         return { cancelled: true }
       }
       case 'reconcile':
-        return { stopped: await this.reconcile(request.domain, current) }
+        return { stopped: await this.reconcile(request.domain, current, true) }
     }
   }
 
@@ -167,7 +167,7 @@ export class ExecutionAgentScheduleBroker {
       channel.stdout.off('data', stdout)
       channel.stderr.off('data', stderr)
     }
-    const cleanup = await this.cancel(run)
+    const cleanup = await this.cancel(run) || (run.domain !== undefined && await this.reconcile(run.domain, current, false))
     current()
     // A replacement character can occupy more bytes than the invalid input it represents.
     const outputTail = boundedTail(Buffer.from(tail.toString('utf8'))).toString('utf8')
@@ -196,7 +196,7 @@ export class ExecutionAgentScheduleBroker {
     return run.closing
   }
 
-  private async reconcile(domain: AgentScheduleScriptDomain, current: () => void): Promise<boolean> {
+  private async reconcile(domain: AgentScheduleScriptDomain, current: () => void, allowInitialStop: boolean): Promise<boolean> {
     let client: Client | undefined
     try {
       client = await this.connect()
@@ -204,12 +204,13 @@ export class ExecutionAgentScheduleBroker {
       const result = await client.call({ method: 'get_domain', domain_id: domain.domain_id })
       current()
       if (!result || !('domain_id' in result) || result.domain_id !== domain.domain_id || result.execution_id !== domain.execution_id) return false
-      if (result.state !== 'stopped' && result.stop_requested === false) {
-        const stopped = await client.call({ method: 'stop_domain', domain_id: domain.domain_id })
-        current()
-        return this.observedStopped(stopped, domain)
-      }
-      return this.observedStopped(result, domain)
+      const terminal = result.state === 'stopped' && result.stop_requested === true
+      const initial = allowInitialStop && result.state !== 'stopped' && result.stop_requested === false
+      if (!terminal && !initial) return false
+      // A stopped domain can still own a sealed work slot until Root retires it.
+      const stopped = await client.call({ method: 'stop_domain', domain_id: domain.domain_id })
+      current()
+      return this.observedStopped(stopped, domain)
     } catch { return false }
     finally { client?.close() }
   }
