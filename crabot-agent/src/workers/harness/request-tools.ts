@@ -79,7 +79,23 @@ export class WorkerRequestToolScope {
             const tool = this.actual(definition.name, frame.current, includeDelegation, childIds)
             if (!tool) return { output: 'CAPABILITY_UNAVAILABLE', isError: true }
             invoked = true
-            return (rebound ?? tool).call(args, context)
+            const actual = rebound ?? tool
+            if (actual.traceMetadata?.mcp_on_demand !== true) return actual.call(args, context)
+            return actual.call(args, {
+              ...context,
+              authorizeMcpCall: async () => {
+                if (context?.authorizeMcpCall && !await context.authorizeMcpCall()) return false
+                await this.deps.guard.runResource(this.deps.workerId, source =>
+                  source.kind === frame.current.kind && source.subject_id === frame.current.subject_id
+                    ? this.check(definition.name, args, source, includeDelegation, childIds)
+                    : Promise.resolve(denied('PERMISSION_DENIED', '不能在操作中切换来源')), async current => {
+                  if (current.request.request_id !== frame.request.request_id || current.request.source_sha256 !== frame.request.source_sha256) {
+                    throw new Error('Worker request changed')
+                  }
+                })
+                return true
+              },
+            })
           })
         } catch (error) {
           if (invoked) return { output: 'TOOL_EXECUTION_OUTCOME_UNKNOWN', isError: true }

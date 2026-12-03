@@ -32,7 +32,7 @@ export class ExecutionAgentMcpRegistry {
       || typeof current !== 'function') throw unavailable()
     this.verifyCurrent(current)
     if (this.revoked.has(owner) || this.records.size >= this.maximum
-      || [...this.records.values()].some(row => row.key === key && row.owner !== owner)) throw unavailable()
+      || [...this.records.values()].some(row => row.key === key && (row.owner !== owner || row.revoked))) throw unavailable()
     const id = randomUUID()
     if (this.records.has(id)) throw unavailable()
     const record: Record = { id, owner, key, domain, current, revoked: false, closed: false }

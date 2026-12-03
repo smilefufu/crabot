@@ -143,6 +143,11 @@ try {
     }
   }
   console.log('Core slimming: ' + JSON.stringify(await slimCore(output)))
+  if (process.platform === 'linux') {
+    await runBounded(runtime.executables.node, [path.join(root, 'scripts/desktop/capture-builtin-mcp-catalog.mjs'),
+      output, path.join(output, 'builtin-mcp-catalog.json')],
+      { cwd: output, timeout: 60_000 })
+  }
   await preparePayload(output)
   product.loadProductRuntime(output, { required: true, full: true })
   scrapling.loadRuntime(output, { full: true })

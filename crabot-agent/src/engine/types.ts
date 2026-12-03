@@ -140,6 +140,8 @@ export interface OutputWaitEntry {
 export interface ToolCallContext {
   /** Trusted assembly only; never a model argument or cached readiness result. */
   readonly assertExecutionProtectionReady?: () => Promise<void>
+  /** Current original business authorization before an on-demand MCP dispatch. */
+  readonly authorizeMcpCall?: () => Promise<boolean>
   /** Trusted assembly fields; never part of model tool arguments. */
   readonly computerUseCredential?: string
   readonly computerUseCaller?: { readonly worker_id: string; readonly incarnation_id: string }

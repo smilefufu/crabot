@@ -30,6 +30,15 @@ export function authorizeTool(tool: ToolDefinition, authorization: ToolAuthoriza
   return { ...tool, authorization, async call(input, context) {
     const decision = await authorization.check(input)
     if (!decision.allowed) return { isError: true, output: decision.reason }
+    if (tool.traceMetadata?.mcp_on_demand === true) {
+      return tool.call(input, {
+        ...context,
+        authorizeMcpCall: async () => {
+          if (context?.authorizeMcpCall && !await context.authorizeMcpCall()) return false
+          return authorization.available() && (await authorization.check(input)).allowed
+        },
+      })
+    }
     return tool.call(input, context)
   } }
 }

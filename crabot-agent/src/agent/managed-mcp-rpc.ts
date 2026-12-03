@@ -3,6 +3,7 @@ import { Readable, Writable } from 'node:stream'
 import { decodeAgentMcpBytes, parseAgentMcpResult, type AgentMcpRequest, type AgentMcpResult } from 'crabot-shared'
 import type { McpStdioTransportFactory } from './mcp-connector.js'
 import { ManagedMcpTransport } from './managed-mcp-transport.js'
+import { ManagedMcpCallError } from './managed-mcp-calls.js'
 
 type Call = (request: AgentMcpRequest) => Promise<AgentMcpResult>
 const failure = () => new Error('MCP执行通道不可用或原清理尚未确认，请检查本实例执行保护与诊断。')
@@ -104,13 +105,21 @@ export function createAgentMcpTransportFactory(call: Call): McpStdioTransportFac
       const result = parseAgentMcpResult(request, await opening)
       if (!('opened' in result)) throw failure()
       channel = new AgentMcpRpcChannel(call, result.handle_id)
-      if (context.signal.aborted) { await channel.close();throw failure() }
+      if (context.signal.aborted) throw new ManagedMcpCallError('cancelled')
       // Two existing 8 MiB image results plus base64/JSON overhead; wire chunks stay 32 KiB.
       return new ManagedMcpTransport(channel, {
         max_message_bytes: 24 * 1024 * 1024, max_pending_write_bytes: 65536, call_concurrency: result.call_concurrency,
       })
-    } catch {
-      cancel();await channel?.close().catch(() => {});throw failure()
+    } catch (error) {
+      cancel()
+      try { await channel?.close() } catch { throw new ManagedMcpCallError('cleanup_unknown') }
+      if (error instanceof ManagedMcpCallError) throw error
+      const code = (error as { code?: unknown } | null)?.code
+      if (code === 'CAPACITY_WAIT') throw new ManagedMcpCallError('capacity_wait')
+      if (context.signal.aborted && code === 'NOT_READY') throw new ManagedMcpCallError('cancelled')
+      if (code === 'NOT_READY' || code === 'FORBIDDEN' || code === 'INVALID_PARAMS') throw new ManagedMcpCallError('not_ready')
+      // A lost open reply may leave an original domain even after cancellation is requested.
+      throw new ManagedMcpCallError('cleanup_unknown')
     } finally { context.signal.removeEventListener('abort', cancel) }
   }
 }

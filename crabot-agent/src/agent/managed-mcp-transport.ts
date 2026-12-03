@@ -2,7 +2,7 @@ import type { Readable, Writable } from 'node:stream'
 import { ReadBuffer, serializeMessage } from '@modelcontextprotocol/sdk/shared/stdio.js'
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js'
-import { ManagedMcpCalls } from './managed-mcp-calls.js'
+import { ManagedMcpCallError, ManagedMcpCalls } from './managed-mcp-calls.js'
 
 interface ManagedMcpChannel {
   stdin: Writable
@@ -53,8 +53,8 @@ export class ManagedMcpTransport implements Transport {
 
   allowsParallelRead(name: string): boolean { return this.calls.allowsParallelRead(name) }
 
-  runToolCall<T>(name: string, controller: AbortController, assertCurrent: () => void, invoke: () => Promise<T>): Promise<T> {
-    return this.calls.run(name, controller, assertCurrent, invoke)
+  runToolCall<T>(name: string, controller: AbortController, assertCurrent: () => void, invoke: () => Promise<T>, authorize?: () => Promise<void>): Promise<T> {
+    return this.calls.run(name, controller, assertCurrent, invoke, authorize)
   }
 
   async start(): Promise<void> {
@@ -103,7 +103,7 @@ export class ManagedMcpTransport implements Transport {
       }
       const fail = (error: Error) => finish(error)
       this.pending.add(fail)
-      void Promise.resolve().then(() => this.channel.assertCurrent()).then(() => {
+      void Promise.resolve().then(() => this.channel.assertCurrent()).then(() => call?.authorize?.()).then(() => {
         if (!this.pending.has(fail)) return
         if (this.state !== 'open') { finish(new Error('Managed MCP transport closed before write')); return }
         if (call) {
@@ -113,7 +113,7 @@ export class ManagedMcpTransport implements Transport {
         try {
           this.channel.stdin.write(data, error => finish(error ? new Error('Managed MCP channel write failed') : undefined))
         } catch { finish(new Error('Managed MCP channel write failed')) }
-      }, () => finish(new Error('Managed MCP runtime could not be verified')))
+      }, error => finish(error instanceof ManagedMcpCallError ? error : new Error('Managed MCP runtime could not be verified')))
     })
   }
 

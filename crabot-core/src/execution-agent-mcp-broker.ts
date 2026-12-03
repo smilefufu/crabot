@@ -117,8 +117,9 @@ export class ExecutionAgentMcpBroker {
       return { opened: true, handle_id: row.handle.handle_id, call_concurrency: row.preparation.call_concurrency }
     } catch (error) {
       this.revoke(row)
-      if (row.handle) await row.handle.close().catch(() => {})
-      else this.forget(row)
+      if (row.handle) {
+        try { await row.handle.close() } catch { return unavailable('OUTCOME_UNKNOWN') }
+      } else this.forget(row)
       throw error
     }
   }

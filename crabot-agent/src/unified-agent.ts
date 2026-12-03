@@ -71,6 +71,7 @@ import { filterToolsByPermission } from './engine/index.js'
 import { getConfiguredBuiltinTools, filterMcpToolsByConfig } from './engine/tools/index.js'
 import { McpConnector, filterMcpServersForWorker } from './agent/mcp-connector.js'
 import { createAgentMcpTransportFactory } from './agent/managed-mcp-rpc.js'
+import { createBuiltinMcpCatalogue } from './agent/builtin-mcp-catalog.js'
 import { createTmpPageTools } from './agent/tmp-page-tools.js'
 import { createWorkspaceGitTool } from './workers/workspace-git-capability.js'
 import { createDelegateTaskTool } from './agent/delegate-task-tool.js'
@@ -919,9 +920,12 @@ export class UnifiedAgent extends ModuleBase {
     }
 
     super(moduleConfig)
-    this.mcpConnector = new McpConnector(createAgentMcpTransportFactory(request =>
+    const builtinMcpCatalogue = createBuiltinMcpCatalogue(path.resolve(__dirname, '../..'), getDataRootDir())
+    const mcpTransport = createAgentMcpTransportFactory(request =>
       this.rpcClient.callModuleManagerSensitive('agent_mcp', request, this.config.moduleId,
-        { authorizationBearer: ConfigLoader.getRuntimeBearer(), timeoutMs: request.operation === 'open' || request.operation === 'close' ? 95000 : 5000 })))
+        { authorizationBearer: ConfigLoader.getRuntimeBearer(), timeoutMs: request.operation === 'open' || request.operation === 'close' ? 95000 : 5000 }))
+    this.mcpConnector = new McpConnector(mcpTransport,
+      config => requiresManagedSystemExecution() ? builtinMcpCatalogue(config) : undefined)
 
     this.traceStore = new TraceStore(
       100,

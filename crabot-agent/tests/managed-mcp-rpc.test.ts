@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { createAgentMcpTransportFactory } from '../src/agent/managed-mcp-rpc.js'
 import { ManagedMcpTransport } from '../src/agent/managed-mcp-transport.js'
 import { McpConnector } from '../src/agent/mcp-connector.js'
+import { authorizeTool, allowed, denied } from '../src/permissions/tool-authorization.js'
 import { ExecutionAgentMcpRegistry } from '../../crabot-core/src/execution-agent-mcp-registry.js'
 import { ExecutionAgentMcpBroker } from '../../crabot-core/src/execution-agent-mcp-broker.js'
 import { beginAgentMcpDomain } from '../../crabot-core/src/execution-agent-mcp-factory.js'
@@ -14,6 +15,12 @@ import { ExecutionControlError } from '../../crabot-core/src/execution-control-p
 import type { connectExecutionControl } from '../../crabot-core/src/execution-control-client.js'
 import type { ExecutionControlDomain, ExecutionControlOutputChunk } from '../../crabot-core/src/execution-control-types.js'
 import type { AgentMcpRequest } from 'crabot-shared'
+
+const tools = ['echo', 'large', 'git_log'].map(name => ({
+  name,
+  inputSchema: { type: 'object', properties: { text: { type: 'string' } } },
+}))
+const fixedGit = { name: 'git', transport: 'stdio', command: 'node', args: ['/fixed/release/crabot-mcp-tools/dist/git/main.js'] } as const
 
 /** Actual SDK, Agent factory, Core broker/registry/factory/channel. Root/OS and authentication are explicit doubles. */
 async function fixture(loseOpenReply = false, echo = async (text: string) => text) {
@@ -23,7 +30,7 @@ async function fixture(loseOpenReply = false, echo = async (text: string) => tex
   const emit = (stream: 'stdout' | 'stderr', data: Buffer) => { expect(end + data.length).toBeLessThan(2 * 1024 * 1024);queue.push({ offset: end, stream, data });end += data.length }
   output.on('data', (data: Buffer) => emit('stdout', data))
   const server = new Server({ name: 'rpc-domain-fixture', version: '1' }, { capabilities: { tools: {} } })
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: ['echo', 'large', 'git_log'].map(name => ({ name, inputSchema: { type: 'object', properties: { text: { type: 'string' } } } })) }))
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }))
   server.setRequestHandler(CallToolRequestSchema, async r => ({
     content: [{
       type: 'text',
@@ -89,6 +96,76 @@ async function fixture(loseOpenReply = false, echo = async (text: string) => tex
 }
 
 describe('Agent stdio through actual Core MCP wiring', () => {
+  it('lists the standard Git tools before any open and shares the first domain only for still authorized calls', async () => {
+    const received = vi.fn(async (text: string) => text)
+    const f = await fixture(false, received)
+    let release!: () => void
+    const whenOpen = new Promise<void>(resolve => { release = resolve })
+    const factory = vi.fn(async (...args: Parameters<typeof f.factory>) => {
+      await whenOpen
+      return f.factory(...args)
+    })
+    const connector = new McpConnector(factory, () => tools)
+    const config = { ...fixedGit, args: [...fixedGit.args] }
+    try {
+      await connector.replaceWith(await connector.prepareReplacement([config]))
+      expect(connector.count).toBe(0)
+      expect(connector.getServerStatuses()).toMatchObject([{ name: 'git', status: 'on_demand', tool_count: 3 }])
+      const tool = connector.getAllTools().find(tool => tool.name === 'mcp__git__git_log')!
+      expect(tool.isReadOnly).toBe(false)
+      await expect(tool.call({}, {})).resolves.toMatchObject({ traceMetadata: { mcp_status: 'permission_changed' } })
+      expect(factory).not.toHaveBeenCalled()
+      let permission = true
+      const authorization = { role: 'manager', entry: 'mcp_skill', available: () => true } as const
+      const revocable = authorizeTool(tool, { ...authorization, check: async () => permission ? allowed : denied('PERMISSION_DENIED', 'revoked') })
+      const retained = authorizeTool(tool, { ...authorization, check: async () => allowed })
+      const first = revocable.call({ text: 'revoked' }, {})
+      const second = retained.call({ text: 'still authorized' }, {})
+      await vi.waitFor(() => expect(factory).toHaveBeenCalledOnce())
+      permission = false
+      release()
+      await expect(first).resolves.toMatchObject({ traceMetadata: { mcp_status: 'permission_changed' } })
+      await expect(second).resolves.toMatchObject({ output: 'still authorized', isError: false })
+      expect(received.mock.calls).toEqual([['still authorized']])
+      expect(f.creates).toHaveBeenCalledOnce()
+      expect(connector.getAllTools().find(tool => tool.name === 'mcp__git__git_log')?.isReadOnly).toBe(true)
+      expect(connector.getServerStatuses()).toMatchObject([{ name: 'git', status: 'connected', tool_count: 3 }])
+      const lostAtDispatch = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false)
+      await expect(tool.call({ text: 'expired in dispatch' }, { authorizeMcpCall: lostAtDispatch })).resolves.toMatchObject({
+        isError: true, traceMetadata: { mcp_status: 'permission_changed' },
+      })
+      expect(lostAtDispatch).toHaveBeenCalledTimes(2)
+      expect(received.mock.calls).toEqual([['still authorized']])
+    } finally {
+      release()
+      await connector.disconnectAll()
+      await f.cleanup()
+    }
+    expect(f.stops).toHaveBeenCalledOnce()
+  }, 10_000)
+
+  it('closes the original prepared domain without any business dispatch when the released catalogue differs', async () => {
+    const received = vi.fn(async (text: string) => text)
+    const f = await fixture(false, received)
+    const connector = new McpConnector(f.factory, () => tools.slice(0, 1))
+    try {
+      await connector.connectAll([{ ...fixedGit, args: [...fixedGit.args] }])
+      const tool = connector.getAllTools()[0]
+      const authorization = { authorizeMcpCall: async () => true }
+      await expect(tool.call({ text: 'must not dispatch' }, authorization)).resolves.toMatchObject({
+        isError: true, traceMetadata: { mcp_status: 'catalog_changed' },
+      })
+      expect(connector.getAllTools()).toHaveLength(0)
+      expect(f.creates).toHaveBeenCalledOnce()
+      expect(f.stops).toHaveBeenCalledOnce()
+      expect(f.registry.size).toBe(0)
+      expect(received).not.toHaveBeenCalled()
+    } finally {
+      await connector.disconnectAll()
+      await f.cleanup()
+    }
+  }, 10_000)
+
   it('runs the production Connector SDK discovery and concurrent calls without exposing Root capabilities', async () => {
     const received: string[] = []
     let releaseResponses!: () => void

@@ -9,8 +9,11 @@ export const managedMcpParallelRead = Symbol('managed MCP parallel read')
 const messages = {
   capacity_wait: 'MCP_CAPACITY_WAIT 本服务的调用名额暂满，请稍后发起新请求。',
   outcome_unknown: 'MCP_CALL_OUTCOME_UNKNOWN 原调用是否结束尚未确认。请在管理后台查看此服务。手动重连会结束此服务上的其它调用。',
+  cleanup_unknown: 'MCP_CLEANUP_OUTCOME_UNKNOWN 原工作域的资源归还尚未确认。请管理员核对本实例的执行保护和停止状态。',
   cancelled: 'MCP_CANCELLED',
   catalog_changed: 'TOOL_CATALOG_CHANGED',
+  catalog_unavailable: 'MCP_CATALOG_UNAVAILABLE 内置工具目录无法核验，请管理员修复当前安装。',
+  permission_changed: 'MCP_PERMISSION_CHANGED 原请求当前未获工具调用授权。',
   not_ready: 'MCP 执行通道未就绪，请在管理后台查看此服务。',
 } as const
 
@@ -23,6 +26,7 @@ interface Call {
   shared: boolean
   signal: AbortSignal
   assertCurrent: () => void
+  authorize?: () => Promise<void>
   id?: RequestId
   state: 'unsent' | 'dispatched' | 'completed' | 'unknown'
 }
@@ -43,9 +47,9 @@ export class ManagedMcpCalls {
 
   allowsParallelRead(name: string): boolean { return this.capacity === 2 && name === 'git_log' }
 
-  async run<T>(name: string, controller: AbortController, assertCurrent: () => void, invoke: () => Promise<T>): Promise<T> {
+  async run<T>(name: string, controller: AbortController, assertCurrent: () => void, invoke: () => Promise<T>, authorize?: () => Promise<void>): Promise<T> {
     const { signal } = controller
-    const call: Call = { name, shared: this.allowsParallelRead(name), signal, assertCurrent, state: 'unsent' }
+    const call: Call = { name, shared: this.allowsParallelRead(name), signal, assertCurrent, authorize, state: 'unsent' }
     await this.admit(call)
     const cancel = () => { if (call.state === 'dispatched') this.pause(call) }
     signal.addEventListener('abort', cancel, { once: true })
