@@ -14,6 +14,7 @@ import { buildScrubbedChildEnv } from './workers/connections/secret-env.js'
 
 const OUTPUT_LIMIT_BYTES = 1024 * 1024
 const DELIVERY_TAIL_BYTES = 50_000
+const MANAGED_SETTLEMENT_DELAY_MS = 90_000
 const SCHEDULE_LAUNCHER_ARG = '--crabot-schedule-launcher'
 const SCHEDULE_LAUNCHER_NONCE = /--crabot-schedule-launcher=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
 
@@ -87,6 +88,12 @@ interface ManagedScheduleScriptActiveMarker {
 
 type ScriptMarker = ScheduleScriptActiveMarker | ManagedScheduleScriptActiveMarker
 type ManagedScript = (request: AgentScheduleScriptRequest, timeoutMs: number) => Promise<AgentScheduleScriptResult>
+interface PendingManagedSettlement {
+  marker: ManagedScheduleScriptActiveMarker
+  markerPath: string
+  timer: ReturnType<typeof setTimeout>
+  checking?: Promise<void>
+}
 type ScheduleProcessOutcome = Omit<HostProcessOutcome, 'kind'> & { kind: HostProcessOutcome['kind'] | 'outcome_unknown' }
 
 export interface ScheduleScriptRunnerDeps {
@@ -201,6 +208,7 @@ function isMarker(value: unknown): value is ScriptMarker {
 export class ScheduleScriptRunner {
   private readonly active = new Map<string, { abort: AbortController; completion: Promise<void> }>()
   private readonly unresolvedManagedSchedules = new Set<string>()
+  private readonly pendingManagedSettlements = new Map<string, PendingManagedSettlement>()
   private readonly admissions = new Map<string, Promise<void>>()
   private closing = false
 
@@ -216,6 +224,10 @@ export class ScheduleScriptRunner {
 
   private async admitOnce(run: ScheduleScriptRun, authorizeManagedInput?: () => Promise<void>): Promise<void> {
     if (this.closing) throw new Error('Schedule script runner is closing')
+    if (this.pendingManagedSettlements.has(run.scheduleId)) {
+      await this.recheckManagedSettlement(run.scheduleId)
+      if (this.closing) throw new Error('Schedule script runner is closing')
+    }
     const trace = this.deps.traceStore.startTrace({
       module_id: this.deps.moduleId,
       trigger: {
@@ -274,6 +286,7 @@ export class ScheduleScriptRunner {
     let stdoutHasNonWhitespace = false
     let sawStdoutChunk = false
     let markerPath: string | undefined
+    let managedMarker: ManagedScheduleScriptActiveMarker | undefined
     let admissionSettled = false
     let admissionAccepted = false
     let resolveAdmission!: () => void
@@ -297,14 +310,15 @@ export class ScheduleScriptRunner {
     }
     const processRun: Promise<ScheduleProcessOutcome> = managed
       ? this.runManaged(managed, run, abort.signal, async (domain) => {
-        markerPath = await this.writeMarker({
+        managedMarker = {
           schema_version: 2,
           schedule_id: run.scheduleId,
           trigger_id: run.triggerId,
           source_sha256: run.sourceSha256,
           domain,
           created_at: new Date().toISOString(),
-        })
+        }
+        markerPath = await this.writeMarker(managedMarker)
         resourceCleanupUnknown = true
         try {
           await authorizeManagedInput?.()
@@ -436,7 +450,12 @@ export class ScheduleScriptRunner {
       }
     }).finally(async () => {
       if (!resourceCleanupUnknown) this.active.delete(run.scheduleId)
-      else if (managed) this.unresolvedManagedSchedules.add(run.scheduleId)
+      else if (managed) {
+        this.unresolvedManagedSchedules.add(run.scheduleId)
+        if (managedMarker && markerPath && !this.closing) {
+          this.deferManagedSettlement(managedMarker, markerPath)
+        }
+      }
       if (markerPath && !resourceCleanupUnknown) {
         await fs.unlink(markerPath).catch(() => {
           console.warn(`[ScheduleScriptRunner] failed to remove active marker for trigger ${run.triggerId}`)
@@ -449,6 +468,37 @@ export class ScheduleScriptRunner {
       console.error(`[ScheduleScriptRunner] execution settlement failed for trigger ${run.triggerId}:`, error)
     })
     return admission
+  }
+
+  private deferManagedSettlement(marker: ManagedScheduleScriptActiveMarker, markerPath: string): void {
+    const id = marker.schedule_id
+    const timer = setTimeout(() => { void this.recheckManagedSettlement(id) }, MANAGED_SETTLEMENT_DELAY_MS)
+    timer.unref()
+    this.pendingManagedSettlements.set(id, { marker, markerPath, timer })
+  }
+
+  private async recheckManagedSettlement(id: string): Promise<void> {
+    const pending = this.pendingManagedSettlements.get(id)
+    if (!pending || this.closing) return
+    if (pending.checking) return pending.checking
+
+    const original = JSON.stringify(pending.marker) + '\n'
+    const sameMarker = async () => {
+      const contents = await fs.readFile(pending.markerPath, 'utf8')
+      return !this.closing && this.pendingManagedSettlements.get(id) === pending && contents === original
+    }
+    pending.checking = (async () => {
+      if (!await sameMarker() || this.closing) return
+      const result = await this.deps.managedScript?.()?.({ operation: 'reconcile', domain: pending.marker.domain }, 55000)
+      if (!result || !('stopped' in result) || result.stopped !== true || !await sameMarker() || this.closing) return
+      await fs.unlink(pending.markerPath)
+      clearTimeout(pending.timer)
+      this.pendingManagedSettlements.delete(id)
+      this.unresolvedManagedSchedules.delete(id)
+      this.active.delete(id)
+    })().catch(() => { /* Preserve the marker and the overlap guard until a later verified observation. */ })
+      .finally(() => { pending.checking = undefined })
+    return pending.checking
   }
 
   private async runManaged(managed: ManagedScript, run: ScheduleScriptRun, signal: AbortSignal,
@@ -590,6 +640,8 @@ export class ScheduleScriptRunner {
 
   async stop(): Promise<void> {
     this.closing = true
+    for (const pending of this.pendingManagedSettlements.values()) clearTimeout(pending.timer)
+    this.pendingManagedSettlements.clear()
     const active = [...this.active.values()]
     for (const item of active) item.abort.abort()
     await Promise.allSettled(active.map((item) => item.completion))
