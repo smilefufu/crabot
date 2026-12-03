@@ -1,4 +1,3 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type { ExecutionProtectionStatus } from 'crabot-shared'
 import { beforeEach, expect, it, vi } from 'vitest'
@@ -13,16 +12,11 @@ const status: ExecutionProtectionStatus = {
   core_version: '1.0.0', observed_at: '2026-12-03T03:00:00.000Z',
 }
 
-function mount() {
-  const client = new QueryClient()
-  render(<QueryClientProvider client={client}><ExecutionProtectionCard /></QueryClientProvider>)
-}
-
 beforeEach(() => request.mockReset())
 
 it('explains the current instance problem and refreshes only the fresh observation', async () => {
   request.mockResolvedValueOnce(status).mockResolvedValueOnce({ ...status, state: 'ready', reason_codes: [] })
-  mount()
+  render(<ExecutionProtectionCard />)
   expect(await screen.findByText('本实例的上次工作仍待核对')).toBeVisible()
   expect(screen.getByText(/system status 查看本实例/)).toBeVisible()
   expect(screen.queryByRole('button', { name: '关闭沙盒' })).toBeNull()
@@ -31,10 +25,18 @@ it('explains the current instance problem and refreshes only the fresh observati
   expect(request.mock.calls.map(args => args[0])).toEqual(['/execution-protection/status', '/execution-protection/status'])
 })
 
+it('shows the verified repair order when the shared backend was replaced', async () => {
+  request.mockResolvedValueOnce({ ...status, reason_codes: ['BACKEND_UNAVAILABLE'] })
+  render(<ExecutionProtectionCard />)
+  expect(await screen.findByText('专用沙盒服务暂不可用')).toBeVisible()
+  expect(screen.getByText(/确认在途工作已收口，再重启 crabot-execution\.service/)).toBeVisible()
+  expect(screen.getByRole('button', { name: '重新核验' })).toBeVisible()
+})
+
 it('reports an unknown observation after a failed check and hides the system card for unverified modes', async () => {
   request.mockRejectedValueOnce(new Error('/private/raw-socket'))
     .mockResolvedValueOnce({ ...status, deployment_mode: 'unverified', state: 'unknown', reason_codes: [], core_version: null })
-  mount()
+  render(<ExecutionProtectionCard />)
   expect(await screen.findByText('当前执行保护状态暂无法核验')).toBeVisible()
   expect(screen.queryByText('/private/raw-socket')).toBeNull()
   fireEvent.click(screen.getByRole('button', { name: '重新核验' }))
@@ -47,7 +49,7 @@ it('copies the bounded diagnostics from the current result', async () => {
   const writeText = vi.fn().mockResolvedValue(undefined)
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
   try {
-    mount()
+    render(<ExecutionProtectionCard />)
     fireEvent.click(await screen.findByText('诊断详情'))
     fireEvent.click(screen.getByRole('button', { name: '复制脱敏诊断' }))
     await waitFor(() => expect(writeText).toHaveBeenCalledOnce())

@@ -1,6 +1,6 @@
-import { useQuery } from '@tanstack/react-query'
+import { useEffect, useState } from 'react'
 import { z } from 'crabot-client'
-import { isExecutionProtectionStatus, type ExecutionControlReasonCode } from 'crabot-shared/dist/execution-protection-status.js'
+import { isExecutionProtectionStatus, type ExecutionControlReasonCode, type ExecutionProtectionStatus } from 'crabot-shared/dist/execution-protection-status.js'
 import { Button } from '../../components/Common/Button'
 import { Card } from '../../components/Common/Card'
 import { useToast } from '../../contexts/ToastContext'
@@ -14,7 +14,10 @@ const statusMessages = {
 
 const repairs: Record<ExecutionControlReasonCode, { title: string; action: string }> = {
   CONTROL_UNVERIFIED: { title: '控制服务待核验', action: '请系统管理员查看 crabot-execution.service 的状态和最近日志。' },
-  BACKEND_UNAVAILABLE: { title: '专用沙盒服务暂不可用', action: '依赖这套沙盒的实例可能受影响。请系统管理员查看 crabot-execution-server.service 和 crabot-execution-engine.service。' },
+  BACKEND_UNAVAILABLE: {
+    title: '专用沙盒服务暂不可用',
+    action: '共用这套沙盒的实例可能受影响。请系统管理员检查 crabot-execution-server.service、crabot-execution-engine.service 和 crabot-execution-uplink.service。若更换后端进程后仍未就绪，请先通过维护流程停止受影响的实例，确认在途工作已收口，再重启 crabot-execution.service。启动实例后重新核验。',
+  },
   PROFILE_UNQUALIFIED: { title: '当前发行或宿主的保护配置待核验', action: '请系统管理员核对当前发行支持的架构及容量配置，并使用匹配的完整安装包。' },
   RESOURCE_UNVERIFIED: { title: '实际资源限额待核验', action: '请系统管理员查看本实例的执行诊断，核对 CPU、内存和进程数的实际限制。' },
   CAPACITY_EXHAUSTED: { title: '可用额度暂时不足', action: '等待正在执行的任务释放额度，再重新核验。持续出现时请系统管理员核对实例与平台的额度。' },
@@ -27,22 +30,28 @@ const unknownRepair = '请系统管理员用服务器当前发行的 crabot syst
 
 export function ExecutionProtectionCard() {
   const toast = useToast()
-  const query = useQuery({
-    queryKey: ['execution-protection-status'],
-    queryFn: async ({ signal }) => {
-      const result = await getWebClient().request('/execution-protection/status', z.unknown(), { signal, timeoutMs: 5000 })
-      if (!isExecutionProtectionStatus(result)) throw new Error('保护状态回执无法核验')
-      return result
-    },
-    retry: false,
-    refetchOnWindowFocus: false,
-    refetchOnReconnect: false,
-  })
-  const status = query.isError ? undefined : query.data
+  const [status, setStatus] = useState<ExecutionProtectionStatus>()
+  const [checking, setChecking] = useState(true)
+  const [refreshCount, setRefreshCount] = useState(0)
+  useEffect(() => {
+    const controller = new AbortController()
+    async function readStatus() {
+      try {
+        const result = await getWebClient().request('/execution-protection/status', z.unknown(), { signal: controller.signal, timeoutMs: 5000 })
+        if (!controller.signal.aborted) setStatus(isExecutionProtectionStatus(result) ? result : undefined)
+      } catch {
+        if (!controller.signal.aborted) setStatus(undefined)
+      } finally {
+        if (!controller.signal.aborted) setChecking(false)
+      }
+    }
+    void readStatus()
+    return () => controller.abort()
+  }, [refreshCount])
   if (status?.deployment_mode === 'unverified') return null
 
   const state = status?.state ?? 'unknown'
-  const message = query.isFetching ? '正在核验执行保护' : statusMessages[state]
+  const message = checking ? '正在核验执行保护' : statusMessages[state]
   const reasons = [...new Set(status?.reason_codes ?? [])]
   const details = status ? [
     statusMessages[state],
@@ -59,13 +68,18 @@ export function ExecutionProtectionCard() {
     } catch { toast.error('请选中详情中的诊断文本复制') }
   }
 
+  const recheck = () => {
+    setChecking(true)
+    setRefreshCount(count => count + 1)
+  }
+
   return (
     <Card title="执行保护" className="settings-card" actions={
-      <Button variant="secondary" disabled={query.isFetching} onClick={() => void query.refetch()}>重新核验</Button>
+      <Button variant="secondary" disabled={checking} onClick={recheck}>重新核验</Button>
     }>
       <p role="status" className="settings-card__hint">{message}</p>
       {status?.deployment_mode === 'system' && <p className="settings-card__hint">此安装要求使用沙盒。管理后台已连接。</p>}
-      {!query.isFetching && state !== 'ready' && (reasons.length ? (
+      {!checking && state !== 'ready' && (reasons.length ? (
         <ul>
           {reasons.map(code => (
             <li key={code}>
