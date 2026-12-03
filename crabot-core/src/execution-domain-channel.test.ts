@@ -117,6 +117,86 @@ describe('Core owned-domain byte channel', () => {
     expect(f.client.close).toHaveBeenCalledTimes(1)
   })
 
+  it('settles the exact recorded attempt when creation was rejected for capacity', async () => {
+    const f = fixture(), original = f.call.getMockImplementation()!
+    const domain_id = 'b226f13f-c4fa-469e-af76-a44e6e47d8a5'
+    f.setDomain({ domain_id, state: 'unknown' })
+    f.call.mockImplementation(async request => {
+      if (request.method === 'create_domain') throw new ExecutionControlError('CAPACITY_WAIT')
+      if (request.method === 'inspect_execution') {
+        expect(request.execution_id).toBe(create.execution_id)
+        return original({ method: 'get_domain', domain_id })
+      }
+      return original(request)
+    })
+    await expect(f.open()).rejects.toThrow('CAPACITY_WAIT')
+    const methods = f.call.mock.calls.map(([request]) => request.method)
+    expect(methods).toEqual(['get_status', 'create_domain', 'inspect_execution', 'stop_domain'])
+    expect(f.call).toHaveBeenLastCalledWith({ method: 'stop_domain', domain_id })
+    expect(f.client.close).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    { execution_id: 'some-other-execution' },
+    { prior_runtime: true },
+    { stop_requested: true },
+  ])('keeps the result unknown without stopping an unverified capacity record %o', async fields => {
+    const f = fixture(), original = f.call.getMockImplementation()!
+    f.call.mockImplementation(async request => {
+      if (request.method === 'create_domain') throw new ExecutionControlError('CAPACITY_WAIT')
+      if (request.method === 'inspect_execution') return {
+        domain_id: 'b226f13f-c4fa-469e-af76-a44e6e47d8a5',
+        execution_id: create.execution_id, prior_runtime: false, state: 'unknown', stop_requested: false, ...fields,
+      }
+      return original(request)
+    })
+    await expect(f.open()).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(count(f, 'stop_domain')).toBe(0)
+    expect(writes(f)).toHaveLength(0)
+  })
+
+  it('reports an ordinary capacity rejection when no attempt was recorded', async () => {
+    const f = fixture(), original = f.call.getMockImplementation()!
+    f.call.mockImplementation(async request => {
+      if (request.method === 'create_domain') throw new ExecutionControlError('CAPACITY_WAIT')
+      if (request.method === 'inspect_execution') return null
+      return original(request)
+    })
+    await expect(f.open()).rejects.toThrow('CAPACITY_WAIT')
+    expect(count(f, 'inspect_execution')).toBe(1)
+    expect(count(f, 'stop_domain')).toBe(0)
+  })
+
+  it('accepts a known stopped capacity record without issuing another stop', async () => {
+    const f = fixture(), original = f.call.getMockImplementation()!
+    f.call.mockImplementation(async request => {
+      if (request.method === 'create_domain') throw new ExecutionControlError('CAPACITY_WAIT')
+      if (request.method === 'inspect_execution') return {
+        domain_id: 'b226f13f-c4fa-469e-af76-a44e6e47d8a5',
+        execution_id: create.execution_id, prior_runtime: false, state: 'stopped', stop_requested: true,
+      }
+      return original(request)
+    })
+    await expect(f.open()).rejects.toThrow('CAPACITY_WAIT')
+    expect(count(f, 'stop_domain')).toBe(0)
+  })
+
+  it('keeps a stop failure after a recorded capacity rejection unknown', async () => {
+    const f = fixture(), original = f.call.getMockImplementation()!
+    f.call.mockImplementation(async request => {
+      if (request.method === 'create_domain') throw new ExecutionControlError('CAPACITY_WAIT')
+      if (request.method === 'inspect_execution') return {
+        domain_id: 'b226f13f-c4fa-469e-af76-a44e6e47d8a5',
+        execution_id: create.execution_id, prior_runtime: false, state: 'unknown', stop_requested: false,
+      }
+      if (request.method === 'stop_domain') throw new ExecutionControlError('OUTCOME_UNKNOWN')
+      return original(request)
+    })
+    await expect(f.open()).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(count(f, 'stop_domain')).toBe(1)
+    expect(writes(f)).toHaveLength(0)
+  })
+
   it('does not create from an already cancelled preparation', async () => {
     const f = fixture(), abort = new AbortController(); abort.abort('private-reason')
     await expect(f.open(limits, abort.signal)).rejects.toThrow('NOT_READY')

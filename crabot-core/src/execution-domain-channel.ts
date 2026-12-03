@@ -37,6 +37,7 @@ export class ExecutionDomainChannel {
   private ended = false
   private observedExit: number | null = null
   private openingUntil: number | null = null
+  private createCapacityRejected = false
   private disposed = false
   private closing?: Promise<void>
 
@@ -80,7 +81,7 @@ export class ExecutionDomainChannel {
       current.openingUntil = Date.now() + limits.openMs
       timer = setTimeout(() => { current.fail(new ExecutionControlError('OUTCOME_UNKNOWN')); current.disposeClient() }, limits.openMs)
       await current.ownerReady()
-      const created = current.domainResult(await current.call({ method: 'create_domain', ...current.creation }))
+      const created = await current.createDomain()
       if (created.prior_runtime) throw new ExecutionControlError('STALE_INSTANCE')
       current.domain = created
       current.operating()
@@ -96,9 +97,11 @@ export class ExecutionDomainChannel {
       return current
     } catch (error) {
       clearTimeout(timer)
-      if (channel) await channel.close().catch(() => {})
-      else client.close()
-      if (channel && channel.sequence > 0) throw new ExecutionControlError('OUTCOME_UNKNOWN')
+      const cleanupFailed = channel ? await channel.close().then(() => false, () => true) : false
+      if (!channel) client.close()
+      if (channel && (channel.sequence > 0 || channel.createCapacityRejected && cleanupFailed)) {
+        throw new ExecutionControlError('OUTCOME_UNKNOWN')
+      }
       throw failure(error)
     } finally { clearTimeout(timer); if (cancel) signal?.removeEventListener('abort', cancel) }
   }
@@ -122,6 +125,7 @@ export class ExecutionDomainChannel {
       const timer = setTimeout(() => this.disposeClient(), this.limits.closeMs)
       try {
         while (this.active) { if (Date.now() >= deadline) throw new ExecutionControlError('OUTCOME_UNKNOWN'); await wait(this.limits.pollMs) }
+        if (!this.domain && this.createCapacityRejected) this.domain = await this.failedCapacityDomain()
         if (!this.domain) return
         let domain = this.domainResult(await this.call({ method: 'stop_domain', domain_id: this.domain.domain_id }))
         while (domain.state !== 'stopped') {
@@ -129,10 +133,32 @@ export class ExecutionDomainChannel {
           await wait(this.limits.pollMs)
           domain = this.domainResult(await this.call({ method: 'get_domain', domain_id: this.domain.domain_id }))
         }
+        if (this.createCapacityRejected && (domain.prior_runtime || !domain.stop_requested)) {
+          throw new ExecutionControlError('OUTCOME_UNKNOWN')
+        }
       } catch { throw new ExecutionControlError('OUTCOME_UNKNOWN') }
       finally { clearTimeout(timer); this.disposeClient(); this.phase = 'closed' }
     })
     return this.closing
+  }
+
+  private async createDomain(): Promise<ExecutionControlDomain> {
+    try {
+      return this.domainResult(await this.call({ method: 'create_domain', ...this.creation }))
+    } catch (error) {
+      if (error instanceof ExecutionControlError && error.code === 'CAPACITY_WAIT') this.createCapacityRejected = true
+      throw error
+    }
+  }
+
+  private async failedCapacityDomain(): Promise<ExecutionControlDomain | undefined> {
+    const result = await this.call({ method: 'inspect_execution', execution_id: this.creation.execution_id })
+    if (result === null) return
+    const domain = this.domainResult(result)
+    if (!controlUuid(domain.domain_id) || domain.prior_runtime) throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    if (domain.state === 'stopped' && domain.stop_requested) return
+    if (domain.state !== 'unknown' || domain.stop_requested) throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    return domain
   }
 
   private verify(writer: boolean): Promise<void> {
