@@ -334,13 +334,58 @@ def created(claim, sandbox_id, response_id):
     _publish_create_receipt(claim, "created", sandbox_id, None)
 
 
-def create_outcome_unknown(claim, sandbox_id):
-    if isinstance(sandbox_id, str) and _UUID.fullmatch(sandbox_id):
+def create_tracked_container(api, **kwargs):
+    _bound()
+    attempts = _current.create_attempts
+    if not attempts:
+        _current.container_api = api
+    index = len(attempts)
+    attempts.append(None)
+    result = api.create_container(**kwargs)
+    container_id = result.get("Id") if isinstance(result, dict) else None
+    if api is _current.container_api and isinstance(container_id, str) and re.fullmatch(r"[a-f0-9]{64}", container_id):
+        attempts[index] = container_id
+    return result
+
+
+def _rollback_observed(claim, sandbox_id, api, missing_object):
+    bound = getattr(_current, "value", None)
+    attempts = getattr(_current, "create_attempts", ())
+    if not bound or not attempts or None in attempts or len(set(attempts)) != len(attempts) or api is not _current.container_api:
+        return False
+    value, digest, original_sandbox = bound
+    if original_sandbox != sandbox_id or value["domain_id"] != claim[1]["domain_id"] or digest != claim[1]["plan_sha256"]:
+        return False
+    volumes = json.loads(value["request_json"]).get("volumes")
+    if not isinstance(volumes, list) or not volumes or any(
+        not isinstance(volume, dict) or set(volume) - {"name", "host", "mountPath", "readOnly"}
+        or not isinstance(volume.get("host"), dict) or set(volume["host"]) != {"path"}
+        or not isinstance(volume["host"]["path"], str) or not volume["host"]["path"].startswith("/")
+        for volume in volumes
+    ):
+        return False
+    for container_id in attempts:
         try:
+            api.inspect_container(container_id)
+        except missing_object:
+            continue
+        except Exception:
+            return False
+        return False
+    return True
+
+
+def record_failed_create(claim, sandbox_id, api, missing_object):
+    if not isinstance(sandbox_id, str) or not _UUID.fullmatch(sandbox_id):
+        return
+    try:
+        if _rollback_observed(claim, sandbox_id, api, missing_object):
+            _publish_create_receipt(claim, "rolled_back", sandbox_id, "backend_create_rolled_back")
+        else:
             _publish_create_receipt(claim, "accepted", sandbox_id, "backend_outcome_unknown")
-        except (OSError, RuntimeError, ValueError):
-            # The original accepted record still cannot prove settlement.
-            pass
+    except Exception:
+        # The original accepted record still cannot prove settlement.
+        pass
 
 
 def bind(metadata, sandbox_id):
@@ -348,10 +393,14 @@ def bind(metadata, sandbox_id):
         raise RuntimeError("backend creation context already occupied")
     value, digest = plan((metadata or {}).get("crabot.domain_id"))
     _current.value = (value, digest, sandbox_id)
+    _current.create_attempts = []
+    _current.container_api = None
 
 
 def clear():
     _current.value = None
+    _current.create_attempts = []
+    _current.container_api = None
 
 
 def labels():

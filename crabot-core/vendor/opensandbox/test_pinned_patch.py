@@ -15,7 +15,7 @@ import tempfile
 import threading
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import crabot_policy as policy
 
 spec = importlib.util.spec_from_file_location('crabot_fixed_patch', Path(__file__).with_name('patch.py'))
@@ -98,6 +98,14 @@ class PinnedImageTests(unittest.TestCase):
 
 
 class PatchProvenanceTests(unittest.TestCase):
+    def test_tracks_all_three_fixed_workload_create_sites(self):
+        files = patcher.patched_files(SOURCE)
+        for name, expected in (("container_ops.py", 1), ("networking.py", 2)):
+            tree = ast.parse(files[SOURCE / "server/opensandbox_server/services/docker" / name])
+            calls = [node.func for node in ast.walk(tree) if isinstance(node, ast.Call)]
+            self.assertEqual(sum(isinstance(call, ast.Name) and call.id == "crabot_create_container" for call in calls), expected)
+            self.assertFalse(any(isinstance(call, ast.Attribute) and call.attr == "create_container" for call in calls))
+
     def test_matching_adapter_is_idempotent_but_old_or_changed_markers_are_rejected(self):
         with tempfile.TemporaryDirectory(prefix='crabot-osb-patch-test-') as directory:
             source = Path(directory) / 'source'
@@ -144,6 +152,7 @@ class CreationReceiptTests(unittest.IsolatedAsyncioTestCase):
                         'server_pid': 1402, 'server_start_ticks': '40120'}
         self.identity = dict(plan, plan_sha256='b' * 64, backend=self.backend)
         self.write_stage('dispatching')
+        self.bind_policy = policy.bind
 
         def local_snapshot(file, maximum):
             data = file.read_bytes()
@@ -182,13 +191,14 @@ class CreationReceiptTests(unittest.IsolatedAsyncioTestCase):
             _validate_network_exists=lambda: None, _prepare_creation_context=lambda *_: (self.sandbox, None, None),
             _validate_volumes=lambda *_: ({}, []), _provision_sandbox=self.provision,
             _cleanup_managed_volumes=lambda _sandbox, volumes: self.effects.extend(volumes),
+            docker_client=types.SimpleNamespace(api=object()),
         )
-        namespace = {'asyncio': asyncio, 'Thread': worker, 'HTTPException': HTTPException,
+        namespace = {'asyncio': asyncio, 'Thread': worker, 'HTTPException': HTTPException, 'DockerNotFound': FileNotFoundError,
                      'resolve_sandbox_image_from_request': resolve, 'split_egress_env': lambda *_: ({}, {}),
                      'crabot_bind': policy.bind, 'crabot_clear': self.finished.set}
         for name in ('ensure_entrypoint', 'ensure_metadata_labels', 'ensure_platform_valid', 'ensure_timeout_within_limit'):
             namespace[name] = lambda *_: None
-        for name in ('accept_create', 'require_accepted_create', 'reject_create', 'created', 'create_outcome_unknown'):
+        for name in ('accept_create', 'require_accepted_create', 'reject_create', 'created', 'record_failed_create'):
             namespace['crabot_' + name] = getattr(policy, name)
         exec(compile('from __future__ import annotations\n' + ast.unparse(method), str(source), 'exec'), namespace)
         self.create = namespace['create_sandbox']
@@ -256,6 +266,28 @@ class CreationReceiptTests(unittest.IsolatedAsyncioTestCase):
             await self.create(self.service, self.request)
         self.assertEqual(json.loads(self.receipt.read_bytes()), dict(self.identity, version=1, state='accepted',
                          sandbox_id=self.sandbox, reason_code='backend_outcome_unknown'))
+
+    async def test_failed_creator_publishes_verified_rollback_after_both_acknowledged_creates_are_absent(self):
+        api = Mock()
+        api.create_container.side_effect = [{'Id': 'e' * 64}, {'Id': 'f' * 64}]
+        api.inspect_container.side_effect = FileNotFoundError()
+        self.service.docker_client.api = api
+        self.create.__globals__['crabot_bind'] = self.bind_policy
+        plan = {'domain_id': self.identity['domain_id'], 'request_json': json.dumps({
+            'volumes': [{'name': 'workspace', 'host': {'path': '/fixed/workspace'}, 'mountPath': '/workspace'}],
+        })}
+
+        def fail_after_reclaim(*_args, **_kwargs):
+            policy.create_tracked_container(api, name='fixture-egress')
+            policy.create_tracked_container(api, name='fixture-work')
+            raise RuntimeError('fixture post-create failure')
+
+        self.service._provision_sandbox = fail_after_reclaim
+        with patch.object(policy, 'plan', return_value=(plan, self.identity['plan_sha256'])):
+            with self.assertRaisesRegex(RuntimeError, 'fixture post-create failure'):
+                await self.create(self.service, self.request)
+        self.assertEqual(json.loads(self.receipt.read_bytes()), dict(self.identity, version=1, state='rolled_back',
+                         sandbox_id=self.sandbox, reason_code='backend_create_rolled_back'))
 
     async def test_failed_durable_publication_keeps_accepted_and_never_repeats_the_work(self):
         self.release.set()

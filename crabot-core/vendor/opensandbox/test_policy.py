@@ -10,7 +10,7 @@ import tempfile
 import threading
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 spec = importlib.util.spec_from_file_location("crabot_backend_policy", Path(__file__).with_name("crabot_policy.py"))
 policy = importlib.util.module_from_spec(spec)
@@ -46,6 +46,10 @@ class Request:
         return copy.deepcopy(self.data)
 
 
+class MissingDockerObject(Exception):
+    pass
+
+
 class PolicyTests(unittest.TestCase):
     def setUp(self):
         self.plans = {domain: (plan(owner, domain), owner * 64) for owner, domain in zip("ab", DOMAINS)}
@@ -72,6 +76,50 @@ class PolicyTests(unittest.TestCase):
         mock = patch.dict(sys.modules, {"docker": types.ModuleType("docker"), "docker.types": docker_types})
         mock.start(); self.addCleanup(mock.stop)
         self.addCleanup(policy.clear)
+
+    def test_failed_create_confirms_both_acknowledged_ids_are_gone(self):
+        sandbox = DOMAINS[1]
+        claim = (None, {"domain_id": DOMAINS[0], "plan_sha256": "a" * 64}, None)
+        policy.bind({"crabot.domain_id": DOMAINS[0]}, sandbox)
+        api = Mock()
+        api.create_container.side_effect = [{"Id": "e" * 64}, {"Id": "f" * 64}]
+        api.inspect_container.side_effect = MissingDockerObject()
+        policy.create_tracked_container(api, name="fixture-egress")
+        policy.create_tracked_container(api, name="fixture-work")
+        with patch.object(policy, "_publish_create_receipt") as publish:
+            policy.record_failed_create(claim, sandbox, api, MissingDockerObject)
+        publish.assert_called_once_with(claim, "rolled_back", sandbox, "backend_create_rolled_back")
+        self.assertEqual([call.args[0] for call in api.inspect_container.call_args_list], ["e" * 64, "f" * 64])
+
+    def test_ambiguous_creation_or_inspection_keeps_the_original_charge(self):
+        for scenario in ("lost-create", "no-acknowledgment", "still-present", "inspect-timeout", "other-volume"):
+            with self.subTest(scenario=scenario):
+                original = copy.deepcopy(self.plans[DOMAINS[0]][0])
+                claim = (None, {"domain_id": DOMAINS[0], "plan_sha256": "a" * 64}, None)
+                if scenario == "other-volume":
+                    request = json.loads(self.plans[DOMAINS[0]][0]["request_json"])
+                    request["volumes"].append({"name": "other", "pvc": {"claimName": "fixture-volume"}})
+                    self.plans[DOMAINS[0]][0]["request_json"] = json.dumps(request)
+                api = Mock()
+                api.create_container.return_value = {"Id": "e" * 64}
+                policy.bind({"crabot.domain_id": DOMAINS[0]}, DOMAINS[1])
+                try:
+                    if scenario == "lost-create":
+                        api.create_container.side_effect = TimeoutError("create result lost")
+                        with self.assertRaises(TimeoutError):
+                            policy.create_tracked_container(api)
+                    elif scenario != "no-acknowledgment":
+                        policy.create_tracked_container(api)
+                    if scenario == "inspect-timeout":
+                        api.inspect_container.side_effect = TimeoutError("inspection lost")
+                    elif scenario != "still-present":
+                        api.inspect_container.side_effect = MissingDockerObject()
+                    with patch.object(policy, "_publish_create_receipt") as publish:
+                        policy.record_failed_create(claim, DOMAINS[1], api, MissingDockerObject)
+                    publish.assert_called_once_with(claim, "accepted", DOMAINS[1], "backend_outcome_unknown")
+                finally:
+                    policy.clear()
+                    self.plans[DOMAINS[0]] = (original, "a" * 64)
 
     def container(self, owner, domain):
         labels = {"crabot.domain_id": domain, "crabot.plan_sha256": owner * 64, "crabot.instance_id": owner,

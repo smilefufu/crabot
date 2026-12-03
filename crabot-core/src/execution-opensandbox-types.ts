@@ -52,6 +52,7 @@ export type OpenSandboxCreateReceipt = OpenSandboxCreationIdentity & { version: 
   | { state: 'accepted'; sandbox_id: string; reason_code: 'backend_outcome_unknown' }
   | { state: 'created'; sandbox_id: string; reason_code: null }
   | { state: 'rejected_before_effect'; sandbox_id: null; reason_code: 'preflight_failed' }
+  | { state: 'rolled_back'; sandbox_id: string; reason_code: 'backend_create_rolled_back' }
 )
 
 export interface LinuxExecutionResourceLease {

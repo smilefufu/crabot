@@ -148,10 +148,17 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
           reportUnsettledStop(record,stage)
           return this.uncertain(record)
         }
-        if(receipt.state!=='created')preparing=true
-        else if(record.sandbox_id===null) {
-          if(!remember)return this.uncertain(record)
-          record=remember(receipt.sandbox_id)
+        if(receipt.state==='created'||receipt.state==='rolled_back') {
+          if(receipt.state==='rolled_back') {
+            await this.assertRollbackObjectsAbsent(record,receipt.sandbox_id)
+            preparing=true
+          }
+          if(record.sandbox_id===null) {
+            if(!remember)return this.uncertain(record)
+            record=remember(receipt.sandbox_id)
+          }
+        } else {
+          preparing=true
         }
         settled=true
       }
@@ -214,8 +221,11 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
     const plan=this.load(record)
     const creator=new OpenSandboxCreationJournal(this.plans,plan),stage=creator.load(record).initial
     if(stage.phase==='retired')return this.uncertain(record)
-    const settled=stage.version===2&&!this.preDispatch(record,stage) ? !!this.stopReceipt(record,creator,stage,false) : this.creationSettled(record,stage)
+    const needsReceipt=stage.version===2&&!this.preDispatch(record,stage)
+    const receipt=needsReceipt ? this.stopReceipt(record,creator,stage,false) : undefined
+    const settled=needsReceipt ? !!receipt : this.creationSettled(record,stage)
     if(!settled)return this.uncertain(record)
+    if(receipt?.state==='rolled_back')await this.assertRollbackObjectsAbsent(record,receipt.sandbox_id)
     await this.resources.reconcile(record,plan)
     return {...await this.resources.reclaim(record,plan),creation_settled:true}
   }
@@ -269,6 +279,10 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
     if(!controlUuid(record.domain_id))throw new ExecutionControlError('UNAUTHORIZED')
     return 'domain-'+record.domain_id+'.json'
   }
+  private async assertRollbackObjectsAbsent(record:ExecutionDomainRecord,sandbox_id:string):Promise<void> {
+    const [bySandbox,byDomain]=await Promise.all([this.platform.sandboxContainers(sandbox_id),this.platform.containers(record.domain_id)])
+    if(bySandbox.length||byDomain.length)throw new ExecutionControlError('OUTCOME_UNKNOWN')
+  }
   private stopReceipt(record:ExecutionDomainRecord,creator:OpenSandboxCreationJournal,stage:Extract<OpenSandboxCreationRecord,{version:2}>,stopping:boolean) {
     const local=this.creations.get(record.domain_id)
     if(local?.active&&!local.settled)return
@@ -277,6 +291,7 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
     if(!journal&&recovering)journal=creator.closeBeforeAcceptance(stage)
     if(!journal||journal.initial.state==='accepted')return
     const value=journal.initial
+    if(value.state==='rolled_back'&&!record.stop_requested)return
     if(!recovering&&record.sandbox_id!==value.sandbox_id)throw new ExecutionControlError('OUTCOME_UNKNOWN')
     journal.confirmDurable()
     return value

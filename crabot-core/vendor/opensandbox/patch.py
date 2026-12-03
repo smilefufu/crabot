@@ -42,6 +42,14 @@ def patched_files(source):
         value = content.decode()
         value = replace_once(value, "logger = logging.getLogger(__name__)",
             "from .crabot_policy import host_config as crabot_host_config, verify as crabot_verify, verify_restore as crabot_verify_restore, bind as crabot_bind, clear as crabot_clear, labels as crabot_labels, workload_user as crabot_workload_user\n\nlogger = logging.getLogger(__name__)", name + " import")
+        if name in ("container_ops.py", "networking.py"):
+            value = replace_once(value, "logger = logging.getLogger(__name__)",
+                "from .crabot_policy import create_tracked_container as crabot_create_container\n\nlogger = logging.getLogger(__name__)", name + " create tracking import")
+            create_call = "self.docker_client.api.create_container("
+            if value.count(create_call) != (1 if name == "container_ops.py" else 2):
+                raise ValueError("stable patch anchor mismatch: workload Docker creates")
+            separator = " " if name == "container_ops.py" else ""
+            value = value.replace(create_call, "crabot_create_container(self.docker_client.api," + separator)
         if name == "container_ops.py":
             value = replace_once(value, '                self.docker_client.images.pull(image_uri, **pull_kwargs)',
                 '                raise HTTPException(\n                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,\n                    detail={"code": SandboxErrorCodes.IMAGE_PULL_FAILED,\n                            "message": "Required bundled sandbox image is unavailable or incompatible; repair the installed sandbox payload."},\n                )', "offline-only image availability")
@@ -68,7 +76,7 @@ def patched_files(source):
             value = replace_once(value, "logger = logging.getLogger(__name__)", """from .crabot_policy import (
     accept_create as crabot_accept_create, require_accepted_create as crabot_require_accepted_create,
     reject_create as crabot_reject_create, created as crabot_created,
-    create_outcome_unknown as crabot_create_outcome_unknown,
+    record_failed_create as crabot_record_failed_create,
 )
 
 logger = logging.getLogger(__name__)""", "creation receipts")
@@ -107,7 +115,7 @@ logger = logging.getLogger(__name__)""", "creation receipts")
                 except RuntimeError:
                     pass
 """, """                if entered_backend:
-                    crabot_create_outcome_unknown(claim, sandbox_id)
+                    crabot_record_failed_create(claim, sandbox_id, self.docker_client.api, DockerNotFound)
                 _notify(error=exc)
             else:
                 try:

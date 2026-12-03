@@ -24,7 +24,8 @@ function fixture(receiptBound=false) {
   const plan:OpenSandboxExecutionPlan={version:1,domain_id:record.domain_id,owner:record.owner,execution_id:record.execution_id,commitment_id:record.commitment_id,
     request_json:JSON.stringify({env:{CRABOT_BRIDGE_TOKEN:'a'.repeat(64)}}),workload_uid:62001,workload_gid:62001,roles:{work:{...role},auxiliary:{...role}}}
   const proof=(actual:ExecutionDomainRecord):ExecutionDomainEvidence=>({...actual,state:'running',creation_settled:false,ownership_verified:true,isolation_verified:true,resource_limits_verified:true,resources_reclaimed:false,resource_floor:null})
-  const platform={createSandbox:vi.fn(async(_request:object)=>sandbox),deleteSandbox:vi.fn(async(_id:string)=>{}),containers:vi.fn(async()=>[]),close:vi.fn()}
+  const platform={createSandbox:vi.fn(async(_request:object)=>sandbox),deleteSandbox:vi.fn(async(_id:string)=>{}),
+    containers:vi.fn<[string],Promise<unknown[]>>(async()=>[]),sandboxContainers:vi.fn<[string],Promise<unknown[]>>(async()=>[]),close:vi.fn()}
   const prepared={resources:{memory_bytes:2048,pids:64},plan:vi.fn(()=>plan),materialize:vi.fn(async()=>{}),
     preparationSettled:vi.fn(()=>true),releasePreparation:vi.fn()}
   const resources:OpenSandboxResources={prepare:vi.fn(async()=>prepared),
@@ -134,6 +135,36 @@ describe.skipIf(process.platform==='win32')('trusted OpenSandbox lifecycle assem
     mismatched.persistReceipt({state:'created',sandbox_id:mismatched.sandbox,backend:{}})
     await expect(mismatched.backend.stop(mismatched.record,mismatched.remember)).rejects.toThrow('OUTCOME_UNKNOWN')
     expect(mismatched.remember).not.toHaveBeenCalled();expect(mismatched.platform.deleteSandbox).not.toHaveBeenCalled()
+  })
+
+  it('reclaims a rolled-back create only after checking the two original object identities',async()=>{
+    const f=fixture(true);f.persist()
+    f.persistReceipt({state:'rolled_back',reason_code:'backend_create_rolled_back',sandbox_id:f.sandbox})
+    await expect(f.backend.stop(f.record,f.remember)).resolves.toMatchObject({creation_settled:false})
+    expect(f.platform.sandboxContainers).not.toHaveBeenCalled()
+    f.record.stop_requested=true
+    await expect(f.backend.stop(f.record,f.remember)).resolves.toMatchObject({state:'stopped',creation_settled:true,sandbox_id:f.sandbox})
+    expect(f.platform.sandboxContainers).toHaveBeenCalledWith(f.sandbox)
+    expect(f.platform.containers).toHaveBeenCalledWith(f.record.domain_id)
+    expect(f.resources.disposePreparation).toHaveBeenCalledOnce()
+    expect(f.resources.reclaim).toHaveBeenCalledOnce()
+    expect(f.platform.createSandbox).not.toHaveBeenCalled()
+    expect(f.platform.deleteSandbox).not.toHaveBeenCalled()
+    f.record.state='stopped'
+    await expect(f.backend.prepareResourceReturn(f.record)).resolves.toMatchObject({state:'stopped',creation_settled:true})
+    expect(f.platform.sandboxContainers).toHaveBeenCalledTimes(2)
+    await f.backend.retire(f.record)
+    expect(fs.existsSync(path.join(f.directory,f.receiptFile))).toBe(false)
+  })
+
+  it.each(['containers','sandboxContainers'] as const)('retains a rollback commitment while %s still lists an object',async method=>{
+    const f=fixture(true);f.persist();f.record.stop_requested=true
+    f.persistReceipt({state:'rolled_back',reason_code:'backend_create_rolled_back',sandbox_id:f.sandbox})
+    f.platform[method].mockResolvedValueOnce([{id:'fixture-still-present'}])
+    await expect(f.backend.stop(f.record,f.remember)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.remember).not.toHaveBeenCalled()
+    expect(f.resources.disposePreparation).not.toHaveBeenCalled()
+    expect(f.resources.reclaim).not.toHaveBeenCalled()
   })
 
   it('refuses dispatch if the verified Server changed during original preparation',async()=>{

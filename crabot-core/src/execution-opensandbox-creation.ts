@@ -87,6 +87,9 @@ export class OpenSandboxCreationJournal {
       case 'rejected_before_effect':
         if (value.sandbox_id !== null || value.reason_code !== 'preflight_failed') return unknown()
         break
+      case 'rolled_back':
+        if (!controlUuid(value.sandbox_id) || value.reason_code !== 'backend_create_rolled_back') return unknown()
+        break
       default: return unknown()
     }
     return journal
