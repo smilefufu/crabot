@@ -64,10 +64,12 @@ async function fixture(connectClient = true) {
   const channel = await ExecutionDomainChannel.open(root, owner, { execution_id: 'mcp-service', profile_id: 'mcp-fixed', workspace_id: 'default' },
     { version: 1, argv: ['node', 'fixed-mcp.js'], cwd: '/workspace', env: {} },
     { inputBytes: 65536, outputBytes: 65536, checks: 8, pollMs: 5, openMs: 1000, closeMs: 100 })
-  const transport = new ManagedMcpTransport(channel, { max_message_bytes: 8192, max_pending_write_bytes: 32768 })
+  const transport = new ManagedMcpTransport(channel, { max_message_bytes: 8192, max_pending_write_bytes: 32768, call_concurrency: 2 })
   const client = new Client({ name: 'domain-client', version: '1' })
   if (connectClient) await client.connect(transport)
-  return { client, server, transport, channel, root, call, operations, listed, peak: () => peak,
+  const callTool = (id: string, controller = new AbortController()) => transport.runToolCall('git_log', controller, () => {},
+    () => client.callTool({ name: 'git_log', arguments: { id } }, undefined, { signal: controller.signal }))
+  return { client, callTool, server, transport, channel, root, call, operations, listed, peak: () => peak,
     setReady: (value: boolean) => { ready = value }, setUnknownStop: () => { unknownStop = true }, record: () => record,
     cleanup: async () => { await client.close().catch(() => {}); await transport.close().catch(() => {}); await server.close(); input.destroy(); output.destroy() } }
 }
@@ -75,14 +77,14 @@ async function fixture(connectClient = true) {
 describe('MCP over the original Core domain channel', () => {
   it('uses the production Connector factory for real SDK discovery and parallel tool calls over the original domain', async () => {
     const f = await fixture(false), running = new Map<string, (value: any) => void>()
-    f.listed.mockResolvedValue({ tools: [{ name: 'echo', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } }] })
+    f.listed.mockResolvedValue({ tools: [{ name: 'git_log', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } }] })
     f.server.setRequestHandler(CallToolRequestSchema, request => new Promise(resolve => { running.set(String(request.params.arguments?.id), resolve) }))
     const factory = vi.fn(async () => f.transport), connector = new McpConnector(factory)
     try {
       await connector.connectAll([{ name: 'scoped', command: 'node', args: ['fixed-mcp.js'] }])
       expect(connector.count).toBe(1)
       expect(factory).toHaveBeenCalledTimes(1)
-      const tool = connector.getAllTools().find(value => value.name === 'mcp__scoped__echo')!
+      const tool = connector.getAllTools().find(value => value.name === 'mcp__scoped__git_log')!
       const first = tool.call({ id: 'first' }, {} as never), second = tool.call({ id: 'second' }, {} as never)
       await vi.waitFor(() => expect(running.size).toBe(2))
       running.get('first')!({ content: [{ type: 'text', text: '第一个结果' }] })
@@ -98,15 +100,15 @@ describe('MCP over the original Core domain channel', () => {
   it('keeps business calls parallel and cancellation on the original domain without resetting its sibling', async () => {
     const f = await fixture(), running = new Map<string, (value: any) => void>()
     f.server.setRequestHandler(CallToolRequestSchema, (request, extra) => new Promise(resolve => {
-      const name = request.params.name; running.set(name, resolve)
+      const name = String(request.params.arguments?.id); running.set(name, resolve)
       if (name === 'cooperative') extra.signal.addEventListener('abort', () => running.delete(name), { once: true })
     }))
     try {
       const abort = new AbortController()
-      const first = f.client.callTool({ name: 'cooperative' }, undefined, { signal: abort.signal }).catch(() => 'cancelled')
-      const sibling = f.client.callTool({ name: 'sibling' })
+      const first = f.callTool('cooperative', abort).catch(error => error.code)
+      const sibling = f.callTool('sibling')
       await vi.waitFor(() => expect(running.size).toBe(2))
-      abort.abort(); expect(await first).toBe('cancelled')
+      abort.abort(); expect(await first).toBe('outcome_unknown')
       await vi.waitFor(() => expect(running.has('cooperative')).toBe(false))
       running.get('sibling')!({ content: [{ type: 'text', text: '兄弟完成' }] })
       expect((await sibling).content).toEqual([{ type: 'text', text: '兄弟完成' }])
@@ -114,14 +116,8 @@ describe('MCP over the original Core domain channel', () => {
       expect(f.operations.stop).not.toHaveBeenCalled()
       expect(f.operations.create).toHaveBeenCalledTimes(1)
       expect(f.peak()).toBeLessThanOrEqual(3)
-      const unknownAbort = new AbortController()
-      const unknown = f.client.callTool({ name: 'uncooperative' }, undefined, { signal: unknownAbort.signal }).catch(() => 'cancelled')
-      await vi.waitFor(() => expect(running.has('uncooperative')).toBe(true))
-      unknownAbort.abort(); expect(await unknown).toBe('cancelled')
-      expect(running.has('uncooperative')).toBe(true)
-      expect(await f.client.listTools()).toEqual({ tools: [] })
-      expect(f.operations.stop).not.toHaveBeenCalled()
-      running.get('uncooperative')!({ content: [] })
+      await expect(f.callTool('uncooperative')).rejects.toHaveProperty('code', 'outcome_unknown')
+      expect(running.has('uncooperative')).toBe(false)
     } finally { await f.cleanup() }
     expect(f.operations.stop).toHaveBeenCalledTimes(1)
     expect(f.root.close).toHaveBeenCalledTimes(1)
@@ -132,7 +128,7 @@ describe('MCP over the original Core domain channel', () => {
     let finish!: (value: any) => void
     f.server.setRequestHandler(CallToolRequestSchema, () => new Promise(resolve => { finish = resolve }))
     try {
-      const running = f.client.callTool({ name: 'already-running' })
+      const running = f.callTool('already-running')
       await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
       f.setReady(false)
       const before = (f.operations.write as ReturnType<typeof vi.fn>).mock.calls.length

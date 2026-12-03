@@ -28,4 +28,11 @@ test('managed MCP replies bind byte offsets, sequence, channel and exact fields'
   }
   assert.throws(() => parseAgentMcpResult({ operation: 'write', handle_id: id, input_sequence: 3, data_base64: 'eA==' }, { accepted: true, input_sequence: 2 }))
   assert.throws(() => parseAgentMcpResult(open, { opened: true, handle_id: 'forged' }))
+  for (const call_concurrency of [1, 2] as const) {
+    const reply = { opened: true, handle_id: id, call_concurrency }
+    assert.deepEqual(parseAgentMcpResult(open, reply), reply)
+  }
+  for (const call_concurrency of [undefined, 0, 3, '2']) {
+    assert.throws(() => parseAgentMcpResult(open, { opened: true, handle_id: id, call_concurrency }))
+  }
 })

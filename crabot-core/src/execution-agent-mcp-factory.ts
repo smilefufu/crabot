@@ -3,7 +3,7 @@ import path from 'node:path'
 import type { AgentMcpRequest } from 'crabot-shared'
 import type { AgentMcpPreparation } from './execution-agent-mcp-broker.js'
 import type { connectExecutionControl } from './execution-control-client.js'
-import type { ExecutionResourceOwner } from './execution-resource-types.js'
+import type { ExecutionResourceOwner, ExecutionResourceVector } from './execution-resource-types.js'
 import { ExecutionDomainChannel } from './execution-domain-channel.js'
 import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
 
@@ -12,7 +12,11 @@ type Open = Extract<AgentMcpRequest, { operation: 'open' }>
 
 /** Fixed installed programs are interpreted only inside the non-root domain. No host spawn. */
 export function beginAgentMcpDomain(root: string, connect: () => Promise<Client>, request: Open, signal: AbortSignal,
-  expectedOwner: ExecutionResourceOwner): AgentMcpPreparation {
+  expectedOwner: ExecutionResourceOwner, work: ExecutionResourceVector): AgentMcpPreparation {
+  const bundledGit = request.server_name === 'git' && request.command === 'node'
+    && request.args.length === 1 && request.args[0] === path.join(root, 'crabot-mcp-tools/dist/git/main.js')
+    && Object.keys(request.env).length === 0
+  const call_concurrency = bundledGit && work.memory_bytes >= 1024 ** 3 && work.pids >= 128 ? 2 : 1
   const execution_id = 'mcp-' + randomUUID()
   let owner: ExecutionResourceOwner | undefined, channel: ExecutionDomainChannel | undefined
   let sent = false, knownFailure = false
@@ -54,6 +58,7 @@ export function beginAgentMcpDomain(root: string, connect: () => Promise<Client>
   // Observation/cleanup owns rejection as well as the initiating RPC.
   void prepared.catch(() => {})
   return {
+    call_concurrency,
     channel: prepared,
     revokeInput: () => channel?.revokeInput(),
     stop: async () => { await prepared.catch(() => {});await channel?.close() },

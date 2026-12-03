@@ -2,6 +2,7 @@ import type { Readable, Writable } from 'node:stream'
 import { ReadBuffer, serializeMessage } from '@modelcontextprotocol/sdk/shared/stdio.js'
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js'
+import { ManagedMcpCalls } from './managed-mcp-calls.js'
 
 interface ManagedMcpChannel {
   stdin: Writable
@@ -14,6 +15,7 @@ interface ManagedMcpChannel {
 interface ManagedMcpTransportLimits {
   max_message_bytes: number
   max_pending_write_bytes: number
+  call_concurrency: 1 | 2
 }
 
 /** Adapts an already owned, protected byte channel. Never spawns a host MCP. */
@@ -27,13 +29,16 @@ export class ManagedMcpTransport implements Transport {
   private pendingBytes = 0
   private readonly pending = new Set<(error: Error) => void>()
   private readonly limits: ManagedMcpTransportLimits
+  private readonly calls: ManagedMcpCalls
   private closing?: Promise<void>
 
   constructor(private readonly channel: ManagedMcpChannel, limits: ManagedMcpTransportLimits) {
     if (![limits.max_message_bytes, limits.max_pending_write_bytes].every(value => Number.isSafeInteger(value) && value > 0)) {
       throw new Error('Managed MCP transport requires finite byte limits')
     }
+    if (limits.call_concurrency !== 1 && limits.call_concurrency !== 2) throw new Error('Managed MCP call capacity is unavailable')
     this.limits = { ...limits }
+    this.calls = new ManagedMcpCalls(limits.call_concurrency)
     if (channel.stdin.writableObjectMode || channel.stdout.readableObjectMode || channel.stderr.readableObjectMode) {
       throw new Error('Managed MCP transport requires byte streams')
     }
@@ -44,6 +49,11 @@ export class ManagedMcpTransport implements Transport {
   }
 
   get stderr(): Readable { return this.channel.stderr }
+  get pausedCalls(): string | undefined { return this.calls.paused }
+
+  runToolCall<T>(name: string, controller: AbortController, assertCurrent: () => void, invoke: () => Promise<T>): Promise<T> {
+    return this.calls.run(name, controller, assertCurrent, invoke)
+  }
 
   async start(): Promise<void> {
     if (this.state !== 'new') throw new Error('Managed MCP transport already started or closed')
@@ -75,6 +85,8 @@ export class ManagedMcpTransport implements Transport {
 
   async send(message: JSONRPCMessage): Promise<void> {
     if (this.state !== 'open') throw new Error('Managed MCP transport is not connected')
+    if (this.calls.suppressCancellation(message)) return
+    const call = this.calls.bind(message)
     const data = Buffer.from(serializeMessage(message))
     if (data.length > this.limits.max_message_bytes) throw new Error('Managed MCP message exceeds byte limit')
     if (data.length > this.limits.max_pending_write_bytes - this.pendingBytes) throw new Error('Managed MCP pending writes exceed byte limit')
@@ -92,6 +104,10 @@ export class ManagedMcpTransport implements Transport {
       void Promise.resolve().then(() => this.channel.assertCurrent()).then(() => {
         if (!this.pending.has(fail)) return
         if (this.state !== 'open') { finish(new Error('Managed MCP transport closed before write')); return }
+        if (call) {
+          try { this.calls.dispatch(call) }
+          catch (error) { finish(error as Error);return }
+        }
         try {
           this.channel.stdin.write(data, error => finish(error ? new Error('Managed MCP channel write failed') : undefined))
         } catch { finish(new Error('Managed MCP channel write failed')) }
@@ -102,6 +118,7 @@ export class ManagedMcpTransport implements Transport {
   close(): Promise<void> {
     if (this.closing) return this.closing
     this.state = 'closed'
+    this.calls.close()
     this.channel.stderr.pause()
     this.channel.stdout.off('data', this.receive)
     this.channel.stdout.off('end', this.streamEnd)
@@ -143,6 +160,7 @@ export class ManagedMcpTransport implements Transport {
       while (this.state === 'open') {
         const message = this.buffer.readMessage()
         if (!message) break
+        this.calls.receive(message)
         this.onmessage?.(message)
       }
     } catch {

@@ -10,6 +10,7 @@ export interface AgentMcpByteChannel {
   assertCurrent(): Promise<void>
 }
 export interface AgentMcpPreparation {
+  readonly call_concurrency: 1 | 2
   channel: Promise<AgentMcpByteChannel>
   revokeInput(): void
   stop(): Promise<void>
@@ -113,7 +114,7 @@ export class ExecutionAgentMcpBroker {
       await row.handle.assertCurrent();current()
       if (row.abort.signal.aborted) return unavailable('NOT_READY')
       row.phase = 'prepared';this.handles.set(row.handle.handle_id, row)
-      return { opened: true, handle_id: row.handle.handle_id }
+      return { opened: true, handle_id: row.handle.handle_id, call_concurrency: row.preparation.call_concurrency }
     } catch (error) {
       this.revoke(row)
       if (row.handle) await row.handle.close().catch(() => {})

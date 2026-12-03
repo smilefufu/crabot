@@ -13,7 +13,7 @@ function fixture(maximum = 4) {
   function prepare() {
     const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough()
     const channel = { stdin, stdout, stderr, assertCurrent: vi.fn(async () => {}) }
-    const result: AgentMcpPreparation = { channel: Promise.resolve(channel), revokeInput: vi.fn(), stop: vi.fn(async () => {}), observeStopped: vi.fn(async () => stopped) }
+    const result: AgentMcpPreparation = { call_concurrency: 1, channel: Promise.resolve(channel), revokeInput: vi.fn(), stop: vi.fn(async () => {}), observeStopped: vi.fn(async () => stopped) }
     return { result, channel }
   }
   const begin = vi.fn(() => { const p = prepare();preparations.push(p);return p.result })
@@ -37,7 +37,7 @@ describe('Core Agent MCP bounded broker', () => {
   })
   it('cleans an opened but unclaimed original when its reply was lost', async () => {
     const f = fixture(), opened = await f.call(request())
-    expect(opened).toHaveProperty('handle_id');expect(f.registry.size).toBe(1)
+    expect(opened).toMatchObject({ opened: true, call_concurrency: 1 });expect(f.registry.size).toBe(1)
     await f.call({ operation: 'cancel', preparation_id: id() });await f.registry.drain()
     expect(f.preparations[0].result.stop).toHaveBeenCalledOnce();expect(f.registry.size).toBe(0)
   })

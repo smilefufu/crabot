@@ -38,7 +38,7 @@ function fixture() {
     server_name: 'scrapling', command: resolved.command, args: resolved.args, env: resolved.env }
   const client = { call: vi.fn(async () => ({ owner, state: 'ready', reason_codes: [] })), close: vi.fn() }
   const open = vi.spyOn(ExecutionDomainChannel, 'open').mockResolvedValue({} as ExecutionDomainChannel)
-  const start = async () => beginAgentMcpDomain(root, async () => client as any, request, new AbortController().signal, owner).channel
+  const start = async () => beginAgentMcpDomain(root, async () => client as any, request, new AbortController().signal, owner, { memory_bytes: 1024 ** 3, pids: 192 }).channel
   return { parent, root, oldData, request, client, open, start }
 }
 
@@ -73,5 +73,32 @@ describe('standard Scrapling domain cache adaptation', () => {
     const f = fixture();fs.unlinkSync(path.join(f.root, '.scrapling-runtime-fixture/server.py'))
     await expect(f.start()).rejects.toThrow(/Scrapling runtime unavailable/)
     expect(f.open).not.toHaveBeenCalled();expect(f.client.close).toHaveBeenCalledOnce()
+  })
+})
+
+describe('bundled Git call capacity', () => {
+  it.each([
+    ['matching installation', 1024 ** 3, 128, '', 2],
+    ['less memory', 1024 ** 3 - 1, 128, '', 1],
+    ['fewer PIDs', 1024 ** 3, 127, '', 1],
+    ['custom script', 1024 ** 3, 128, 'args', 1],
+    ['custom interpreter', 1024 ** 3, 128, 'command', 1],
+    ['custom environment', 1024 ** 3, 128, 'env', 1],
+    ['alias', 1024 ** 3, 128, 'server_name', 1],
+  ] as const)('uses the original workload limits for %s', async (_case, memory_bytes, pids, field, expected) => {
+    const root = '/fixed/installation'
+    const request: Extract<AgentMcpRequest, { operation: 'open' }> = {
+      operation: 'open', preparation_id: 'a0000000-0000-4000-8000-000000000001',
+      server_name: 'git', command: 'node', args: [path.join(root, 'crabot-mcp-tools/dist/git/main.js')], env: {},
+    }
+    if (field === 'args') request.args = [path.join(root, 'custom.js')]
+    if (field === 'command') request.command = 'nodejs'
+    if (field === 'env') request.env = { CUSTOM: '1' }
+    if (field === 'server_name') request.server_name = 'custom'
+    const client = { call: vi.fn(async () => ({ owner, state: 'ready', reason_codes: [] })), close: vi.fn() }
+    vi.spyOn(ExecutionDomainChannel, 'open').mockResolvedValue({} as ExecutionDomainChannel)
+    const prepared = beginAgentMcpDomain(root, async () => client as any, request, new AbortController().signal, owner, { memory_bytes, pids })
+    await prepared.channel
+    expect(prepared.call_concurrency).toBe(expected)
   })
 })

@@ -17,6 +17,8 @@ import type { MCPServerConfig, ResolvedPermissions } from '../types.js'
 import { capWithMarker, truncateUtf8 } from '../engine/byte-cap.js'
 import { isManagedComputerUse } from './computer-use-owner.js'
 import { assertHostExecutionAllowed } from '../engine/execution-protection.js'
+import { ManagedMcpCallError } from './managed-mcp-calls.js'
+import { ManagedMcpTransport } from './managed-mcp-transport.js'
 
 /**
  * 根据 MCP server 名称决定工具类别。
@@ -580,12 +582,28 @@ export class McpConnector {
                 }, MCP_CALL_TIMEOUT_MS)
                 const abort = (): void => controller.abort(context.abortSignal?.reason)
                 context.abortSignal?.addEventListener('abort', abort, { once: true })
+                const invoke = () => client.callTool({ name: mcpTool.name, arguments: merged,
+                  ...(this.standardDesktopServers.has(serverName) && context.computerUseCredential ? { _meta: { crabot_computer_use_token: context.computerUseCredential } } : {}),
+                }, undefined, { signal: controller.signal, timeout: MCP_CALL_TIMEOUT_MS })
+                const owner = this.refreshTarget ?? this
+                const generation = owner.catalogGeneration
+                const assertCurrent = () => {
+                  if (owner.catalogGeneration !== generation || owner.clients.get(serverName) !== client
+                    || owner.staleServers.has(serverName) || owner.toolDigests.get(qualifiedName) !== digest) {
+                    throw new ManagedMcpCallError('catalog_changed')
+                  }
+                }
+                const transport = client.transport
                 let result
                 try {
-                  result = await client.callTool({ name: mcpTool.name, arguments: merged, ...(this.standardDesktopServers.has(serverName) && context.computerUseCredential ? { _meta: { crabot_computer_use_token: context.computerUseCredential } } : {}) }, undefined, {
-                    signal: controller.signal, timeout: MCP_CALL_TIMEOUT_MS,
-                  })
+                  result = transport instanceof ManagedMcpTransport
+                    ? await transport.runToolCall(mcpTool.name, controller, assertCurrent, invoke)
+                    : await invoke()
                 } catch (error) {
+                  if (timedOut && error instanceof ManagedMcpCallError && error.code === 'outcome_unknown') return {
+                    output: error.message, isError: true,
+                    traceMetadata: { mcp_status: error.code, mcp_timed_out: true },
+                  }
                   if (timedOut) return {
                     output: 'MCP_TIMEOUT',
                     isError: true,
@@ -688,7 +706,8 @@ export class McpConnector {
                   traceMetadata: { mcp_status: 'error', computer_use_effect: 'unknown' },
                 }
                 const msg = error instanceof Error ? error.message : String(error)
-                return { output: msg, isError: true, traceMetadata: { mcp_status: 'error' } }
+                return { output: msg, isError: true,
+                  traceMetadata: { mcp_status: error instanceof ManagedMcpCallError ? error.code : 'error' } }
               }
             },
           }))
@@ -806,7 +825,11 @@ export class McpConnector {
   }
 
   getServerStatuses(): McpServerLiveStatus[] {
-    return Array.from(this.serverStatuses.values()).sort((a, b) => a.name.localeCompare(b.name))
+    return Array.from(this.serverStatuses.values(), status => {
+      const transport = this.clients.get(status.name)?.transport
+      const paused = transport instanceof ManagedMcpTransport ? transport.pausedCalls : undefined
+      return paused ? { ...status, last_error: paused } : status
+    }).sort((a, b) => a.name.localeCompare(b.name))
   }
 
   private runWithServerLock<T>(serverName: string, fn: () => Promise<T>): Promise<T> {

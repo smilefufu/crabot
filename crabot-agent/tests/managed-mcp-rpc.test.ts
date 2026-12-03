@@ -5,6 +5,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 import { describe, expect, it, vi } from 'vitest'
 import { createAgentMcpTransportFactory } from '../src/agent/managed-mcp-rpc.js'
+import { ManagedMcpTransport } from '../src/agent/managed-mcp-transport.js'
 import { McpConnector } from '../src/agent/mcp-connector.js'
 import { ExecutionAgentMcpRegistry } from '../../crabot-core/src/execution-agent-mcp-registry.js'
 import { ExecutionAgentMcpBroker } from '../../crabot-core/src/execution-agent-mcp-broker.js'
@@ -22,7 +23,7 @@ async function fixture(loseOpenReply = false, echo = async (text: string) => tex
   const emit = (stream: 'stdout' | 'stderr', data: Buffer) => { expect(end + data.length).toBeLessThan(2 * 1024 * 1024);queue.push({ offset: end, stream, data });end += data.length }
   output.on('data', (data: Buffer) => emit('stdout', data))
   const server = new Server({ name: 'rpc-domain-fixture', version: '1' }, { capabilities: { tools: {} } })
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: ['echo', 'large'].map(name => ({ name, inputSchema: { type: 'object', properties: { text: { type: 'string' } } } })) }))
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: ['echo', 'large', 'git_log'].map(name => ({ name, inputSchema: { type: 'object', properties: { text: { type: 'string' } } } })) }))
   server.setRequestHandler(CallToolRequestSchema, async r => ({
     content: [{
       type: 'text',
@@ -62,7 +63,7 @@ async function fixture(loseOpenReply = false, echo = async (text: string) => tex
       throw new Error('fixture command')
     } }
   }
-  const broker = new ExecutionAgentMcpBroker(registry, (request, signal) => beginAgentMcpDomain('/fixed/release', connect, request, signal, rootOwner), 4, 16)
+  const broker = new ExecutionAgentMcpBroker(registry, (request, signal) => beginAgentMcpDomain('/fixed/release', connect, request, signal, rootOwner, { memory_bytes: 1024 ** 3, pids: 128 }), 4, 16)
   const requests: AgentMcpRequest[] = []
   const factory = createAgentMcpTransportFactory(async request => {
     requests.push(structuredClone(request))
@@ -73,9 +74,16 @@ async function fixture(loseOpenReply = false, echo = async (text: string) => tex
   const client = new Client({ name: 'agent-rpc-fixture', version: '1' })
   const connectClient = async () => {
     const transport = await factory({ name: 'service', command: 'node', args: ['/fixed/release/server.js'] }, { signal: new AbortController().signal })
-    await client.connect(transport);return transport
+    await client.connect(transport)
   }
-  return { factory, client, connectClient, requests, registry, creates, stops, launch: () => launch,
+  const callTool = (name: string, args?: Record<string, unknown>) => {
+    const transport = client.transport
+    if (!(transport instanceof ManagedMcpTransport)) throw new Error('Expected original managed transport')
+    const controller = new AbortController()
+    return transport.runToolCall(name, controller, () => {}, () => client.callTool({ name, arguments: args },
+      undefined, { timeout: 2000, signal: controller.signal }))
+  }
+  return { factory, callTool, connectClient, requests, registry, creates, stops, launch: () => launch,
     stderr: (data: Buffer) => emit('stderr', data),
     cleanup: async () => { await client.close().catch(() => {});registry.retireOwner(owner);await registry.drain();await server.close();input.destroy();output.destroy() } }
 }
@@ -92,9 +100,9 @@ describe('Agent stdio through actual Core MCP wiring', () => {
     })
     const connector = new McpConnector(f.factory)
     try {
-      await connector.connectAll([{ name: 'service', command: 'node', args: ['/fixed/release/server.js'] }])
+      await connector.connectAll([{ name: 'git', command: 'node', args: ['/fixed/release/crabot-mcp-tools/dist/git/main.js'] }])
       expect(connector.count).toBe(1)
-      const tool = connector.getAllTools().find(t => t.name === 'mcp__service__echo')!
+      const tool = connector.getAllTools().find(t => t.name === 'mcp__git__git_log')!
       const [first, second] = await Promise.all([
         tool.call({ text: 'one' }, {} as never),
         tool.call({ text: 'two' }, {} as never),
@@ -104,7 +112,7 @@ describe('Agent stdio through actual Core MCP wiring', () => {
       expect([first.output, second.output]).toEqual(['one', 'two'])
       expect(f.creates).toHaveBeenCalledOnce()
       expect(f.stops).not.toHaveBeenCalled()
-      expect(f.launch()).toMatchObject({ argv: ['/opt/crabot-runtime/bin/node', '/opt/crabot-runtime/server.js'], cwd: '/workspace' })
+      expect(f.launch()).toMatchObject({ argv: ['/opt/crabot-runtime/bin/node', '/opt/crabot-runtime/crabot-mcp-tools/dist/git/main.js'], cwd: '/workspace' })
       expect(f.requests.every(r => !('domain_id' in r) && !('owner' in r) && !('profile_id' in r))).toBe(true)
     } finally {
       releaseResponses()
@@ -118,7 +126,7 @@ describe('Agent stdio through actual Core MCP wiring', () => {
     const f = await fixture()
     try {
       await f.connectClient()
-      const result = await f.client.callTool({ name: 'large' }, undefined, { timeout: 2000 })
+      const result = await f.callTool('large')
       expect(result.content).toEqual([{ type: 'text', text: 'x'.repeat(100000) }])
       expect(f.requests.filter(r => r.operation === 'read').every(r => r.operation === 'read' && r.max_bytes <= 32768)).toBe(true)
     } finally { await f.cleanup() }
@@ -127,7 +135,7 @@ describe('Agent stdio through actual Core MCP wiring', () => {
     const f = await fixture()
     try {
       await f.connectClient();f.stderr(Buffer.alloc(96000, 120))
-      const result = await f.client.callTool({ name: 'echo', arguments: { text: 'not-starved' } }, undefined, { timeout: 2000 })
+      const result = await f.callTool('echo', { text: 'not-starved' })
       expect(result.content).toEqual([{ type: 'text', text: 'not-starved' }]);expect(f.stops).not.toHaveBeenCalled()
     } finally { await f.cleanup() }
   })

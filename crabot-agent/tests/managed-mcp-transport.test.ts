@@ -13,51 +13,146 @@ function deferred<T = void>() {
   return { promise, resolve }
 }
 
-function create(options: { stdin?: Writable; assertCurrent?: () => void | Promise<void>; max?: number; pending?: number; close?: () => Promise<void> } = {}) {
+function create(options: { stdin?: Writable; assertCurrent?: () => void | Promise<void>; max?: number; pending?: number; close?: () => Promise<void>; callConcurrency?: 1 | 2 } = {}) {
   const stdin = options.stdin ?? new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough()
   const close = vi.fn(options.close ?? (async () => { stdin.destroy(); stdout.destroy(); stderr.destroy() }))
   const transport = new ManagedMcpTransport({ stdin, stdout, stderr, close, assertCurrent: options.assertCurrent ?? (() => {}) },
-    { max_message_bytes: options.max ?? 1024, max_pending_write_bytes: options.pending ?? 4096 })
+    { max_message_bytes: options.max ?? 1024, max_pending_write_bytes: options.pending ?? 4096, call_concurrency: options.callConcurrency ?? 1 })
   return { stdin, stdout, stderr, close, transport }
 }
 
 const notification = { jsonrpc: '2.0', method: 'notifications/test' } as const
 
 describe('managed MCP byte transport', () => {
-  it('runs a real MCP client/server with parallel calls and cancellation without closing siblings', async () => {
-    const { stdin, stdout, transport, close } = create()
+  it.each([true, false])('pauses only the original service after dispatched cancellation, cooperative=%s', async cooperative => {
+    const { stdin, stdout, transport, close } = create({ callConcurrency: 2 })
     const server = new Server({ name: 'finite-fixture', version: '1' }, { capabilities: { tools: {} } })
     const running = new Map<string, (value: any) => void>()
     server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [] }))
     server.setRequestHandler(CallToolRequestSchema, (request, extra) => new Promise(resolve => {
-      const name = request.params.name
-      running.set(name, resolve)
-      if (name === 'cooperative') extra.signal.addEventListener('abort', () => running.delete(name), { once: true })
+      const id = String(request.params.arguments?.id)
+      running.set(id, resolve)
+      if (id === 'first' && cooperative) extra.signal.addEventListener('abort', () => running.delete(id), { once: true })
     }))
     const client = new Client({ name: 'managed-client', version: '1' })
+    const invoke = (id: string, controller = new AbortController()) => transport.runToolCall('git_log', controller, () => {},
+      () => client.callTool({ name: 'git_log', arguments: { id } }, undefined, { signal: controller.signal }))
     try {
       await server.connect(new StdioServerTransport(stdin as PassThrough, stdout))
       await client.connect(transport)
       const abort = new AbortController()
-      const first = client.callTool({ name: 'cooperative' }, undefined, { signal: abort.signal }).then(() => 'resolved', () => 'cancelled')
-      const second = client.callTool({ name: 'sibling' })
+      const first = invoke('first', abort)
+      const second = invoke('sibling')
       await vi.waitFor(() => expect(running.size).toBe(2))
+      const unknown = expect(first).rejects.toHaveProperty('code', 'outcome_unknown')
       abort.abort()
-      expect(await first).toBe('cancelled')
+      await unknown
+      await vi.waitFor(() => expect(running.has('first')).toBe(!cooperative))
+      running.get('first')?.({ content: [{ type: 'text', text: '迟到响应' }] })
       running.get('sibling')!({ content: [{ type: 'text', text: '兄弟完成' }] })
       expect((await second).content).toEqual([{ type: 'text', text: '兄弟完成' }])
-      expect(close).not.toHaveBeenCalled()
-      const unknownAbort = new AbortController()
-      const unknown = client.callTool({ name: 'uncooperative' }, undefined, { signal: unknownAbort.signal }).catch(() => 'cancelled')
-      await vi.waitFor(() => expect(running.has('uncooperative')).toBe(true))
-      unknownAbort.abort()
-      expect(await unknown).toBe('cancelled')
-      expect(running.has('uncooperative')).toBe(true)
+      await expect(invoke('must-not-send')).rejects.toHaveProperty('code', 'outcome_unknown')
+      expect(running.has('must-not-send')).toBe(false)
+      expect(transport.pausedCalls).toMatch(/MCP_CALL_OUTCOME_UNKNOWN/)
       expect(await client.listTools()).toEqual({ tools: [] })
       expect(close).not.toHaveBeenCalled()
-      running.get('uncooperative')!({ content: [] })
     } finally { await client.close(); await server.close() }
     expect(close).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([1, 2] as const)('applies the original connection grant of %i before SDK dispatch', async callConcurrency => {
+    const { stdin, stdout, transport } = create({ callConcurrency })
+    const server = new Server({ name: 'managed-test', version: '1' }, { capabilities: { tools: {} } })
+    const running = new Map<string, () => void>()
+    const seen: string[] = []
+    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: ['git_log', 'git_commit'].map(name => ({
+      name, inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
+    })) }))
+    server.setRequestHandler(CallToolRequestSchema, request => new Promise(resolve => {
+      const id = String(request.params.arguments?.id)
+      seen.push(id)
+      running.set(id, () => resolve({ content: [{ type: 'text', text: id }] }))
+    }))
+    const connector = new McpConnector(async () => transport)
+    try {
+      await server.connect(new StdioServerTransport(stdin as PassThrough, stdout))
+      await connector.connectAll([{ name: 'git', command: 'node' }])
+      const tools = connector.getAllTools(), log = tools.find(tool => tool.name === 'mcp__git__git_log')!
+      const commit = tools.find(tool => tool.name === 'mcp__git__git_commit')!
+      const stop = new AbortController()
+      const first = log.call({ id: 'first' })
+      await vi.waitFor(() => expect(seen).toEqual(['first']))
+      const second = log.call({ id: 'second' })
+      const exclusive = commit.call({ id: 'exclusive' })
+      const cancelled = log.call({ id: 'must-not-send' }, { abortSignal: stop.signal })
+      stop.abort()
+      expect(await cancelled).toMatchObject({ isError: true, traceMetadata: { mcp_status: 'cancelled' } })
+      if (callConcurrency === 2) {
+        await vi.waitFor(() => expect(seen).toEqual(['first', 'second']))
+        running.get('first')!()
+      } else {
+        expect(seen).toEqual(['first'])
+        running.get('first')!()
+        await vi.waitFor(() => expect(seen).toEqual(['first', 'second']))
+      }
+      expect(await first).toMatchObject({ output: 'first', isError: false })
+      expect(seen).toEqual(['first', 'second'])
+      running.get('second')!()
+      expect(await second).toMatchObject({ output: 'second', isError: false })
+      await vi.waitFor(() => expect(seen).toEqual(['first', 'second', 'exclusive']))
+      running.get('exclusive')!()
+      expect(await exclusive).toMatchObject({ output: 'exclusive', isError: false })
+    } finally { await connector.disconnectAll(); await server.close() }
+  })
+
+  it('refuses a full waiting list and times out without asking the SDK to send', async () => {
+    vi.useFakeTimers()
+    const { transport } = create()
+    const hold = deferred()
+    const queued = vi.fn(async () => {})
+    const start = (invoke: () => Promise<void>) => transport.runToolCall('git_log', new AbortController(), () => {}, invoke)
+    try {
+      const active = start(() => hold.promise)
+      const waiting = Array.from({ length: 8 }, () => start(queued).catch(error => error.code))
+      await expect(start(queued)).rejects.toHaveProperty('code', 'capacity_wait')
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(await Promise.all(waiting)).toEqual(Array(8).fill('capacity_wait'))
+      hold.resolve()
+      await active
+      expect(queued).not.toHaveBeenCalled()
+    } finally { hold.resolve();await transport.close();vi.useRealTimers() }
+  })
+
+  it('rechecks the original tool after transport verification waits and allows a new call', async () => {
+    const verification = deferred()
+    let blocked = false, valid = true
+    const { stdin, stdout, transport } = create({ assertCurrent: () => blocked ? verification.promise : undefined })
+    const server = new Server({ name: 'delayed-verify', version: '1' }, { capabilities: { tools: {} } })
+    const seen = vi.fn(async () => ({ content: [{ type: 'text' as const, text: '新调用' }] }))
+    server.setRequestHandler(CallToolRequestSchema, seen)
+    const client = new Client({ name: 'delayed-client', version: '1' })
+    const invoke = (guard: () => void) => {
+      const abort = new AbortController()
+      return transport.runToolCall('git_log', abort, guard,
+        () => client.callTool({ name: 'git_log' }, undefined, { signal: abort.signal }))
+    }
+    try {
+      await server.connect(new StdioServerTransport(stdin as PassThrough, stdout))
+      await client.connect(transport)
+      blocked = true
+      const checked = vi.fn(() => { if (!valid) throw new Error('stale tool') })
+      const writing = invoke(checked)
+      const rejected = expect(writing).rejects.toThrow('stale tool')
+      await vi.waitFor(() => expect(checked).toHaveBeenCalledTimes(2))
+      valid = false
+      blocked = false
+      verification.resolve()
+      await rejected
+      expect(seen).not.toHaveBeenCalled()
+      expect(transport.pausedCalls).toBeUndefined()
+      expect((await invoke(() => {})).content).toEqual([{ type: 'text', text: '新调用' }])
+      expect(seen).toHaveBeenCalledOnce()
+    } finally { verification.resolve();await client.close();await server.close() }
   })
 
   it('preserves split UTF-8 and multiple JSON-RPC frames while keeping stderr separate', async () => {

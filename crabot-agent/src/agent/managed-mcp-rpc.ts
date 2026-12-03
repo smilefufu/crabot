@@ -106,7 +106,9 @@ export function createAgentMcpTransportFactory(call: Call): McpStdioTransportFac
       channel = new AgentMcpRpcChannel(call, result.handle_id)
       if (context.signal.aborted) { await channel.close();throw failure() }
       // Two existing 8 MiB image results plus base64/JSON overhead; wire chunks stay 32 KiB.
-      return new ManagedMcpTransport(channel, { max_message_bytes: 24 * 1024 * 1024, max_pending_write_bytes: 65536 })
+      return new ManagedMcpTransport(channel, {
+        max_message_bytes: 24 * 1024 * 1024, max_pending_write_bytes: 65536, call_concurrency: result.call_concurrency,
+      })
     } catch {
       cancel();await channel?.close().catch(() => {});throw failure()
     } finally { context.signal.removeEventListener('abort', cancel) }

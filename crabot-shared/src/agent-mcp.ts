@@ -7,7 +7,7 @@ export type AgentMcpRequest =
   | { operation: 'read'; handle_id: string; offset: number; max_bytes: number }
 export interface AgentMcpOutputChunk { stream: 'stdout' | 'stderr'; data_base64: string }
 export type AgentMcpResult =
-  | { opened: true; handle_id: string }
+  | { opened: true; handle_id: string; call_concurrency: 1 | 2 }
   | { cancelled: true }
   | { verified: true }
   | { closed: true }
@@ -61,7 +61,8 @@ export function parseAgentMcpResult(request: AgentMcpRequest, value: unknown): A
   if (!value || typeof value !== 'object' || Array.isArray(value)) return invalid()
   const v = value as AgentMcpResult
   if (request.operation === 'open') {
-    fields(v, 'handle_id,opened');if (!('opened' in v) || v.opened !== true || !uuid(v.handle_id)) return invalid()
+    fields(v, 'call_concurrency,handle_id,opened')
+    if (!('opened' in v) || v.opened !== true || !uuid(v.handle_id) || v.call_concurrency !== 1 && v.call_concurrency !== 2) return invalid()
   } else if (request.operation === 'read') {
     fields(v, 'chunks,eof,next_offset')
     if (!('chunks' in v) || !Array.isArray(v.chunks) || v.chunks.length > 2 || typeof v.eof !== 'boolean' || !integer(v.next_offset)) return invalid()

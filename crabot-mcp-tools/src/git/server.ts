@@ -24,11 +24,13 @@ interface GitExecResult {
 async function runGit(
   args: string[],
   cwd: string,
+  env?: NodeJS.ProcessEnv,
 ): Promise<GitExecResult> {
   try {
     const result = await execFileAsync('git', args, {
       cwd,
       encoding: 'utf-8',
+      env,
       maxBuffer: 10 * 1024 * 1024,
       windowsHide: true,
     })
@@ -152,7 +154,11 @@ export function createGitServer(cwd: string): McpServer {
       const count = args.count ?? 20
       const gitArgs = ['log', '--oneline', `-n`, `${count}`]
 
-      const result = await runGit(gitArgs, dir)
+      const managed = process.env.CRABOT_SANDBOX === '1'
+      // A managed read may share its connection with another log request.
+      if (managed) gitArgs.push('--no-show-signature', '--no-ext-diff', '--no-textconv')
+      const result = await runGit(gitArgs, dir, managed
+        ? { ...process.env, GIT_ALLOW_PROTOCOL: '', GIT_NO_LAZY_FETCH: '1' } : undefined)
       return jsonResponse({ log: result.stdout.trim() })
     },
   )

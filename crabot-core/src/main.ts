@@ -15,6 +15,7 @@ import { ExecutionAgentMcpBroker } from './execution-agent-mcp-broker.js'
 import { ExecutionAgentScheduleBroker } from './execution-agent-schedule-broker.js'
 import { beginAgentMcpDomain } from './execution-agent-mcp-factory.js'
 import { connectExecutionControl } from './execution-control-client.js'
+import { parseLinuxExecutionInstalledProfile } from './execution-installed-profile.js'
 
 async function main(): Promise<void> {
   // 获取模块路径
@@ -159,8 +160,11 @@ async function main(): Promise<void> {
     require('../../scripts/lib/process-identity.cjs').inspectPeerCredentials,
     { inFlight: 4, frameBytes: 65536, pendingBytes: 131080, requestMs: 45000 })
   const agentMcpDomains = managedSystem ? new ExecutionAgentMcpRegistry(32) : undefined
-  const agentMcpBroker = managedSystem && agentMcpDomains ? new ExecutionAgentMcpBroker(agentMcpDomains, (request, signal) =>
-    beginAgentMcpDomain(CRABOT_ROOT, connectAgentDomain, request, signal, managedSystem.owner), 32, 64) : undefined
+  const work = managedSystem
+    ? parseLinuxExecutionInstalledProfile(JSON.parse(fs.readFileSync(path.join(CRABOT_ROOT, 'execution-profile.json'), 'utf-8'))).workload.work
+    : undefined
+  const agentMcpBroker = work && agentMcpDomains ? new ExecutionAgentMcpBroker(agentMcpDomains, (request, signal) =>
+    beginAgentMcpDomain(CRABOT_ROOT, connectAgentDomain, request, signal, managedSystem.owner, work), 32, 64) : undefined
   const agentScheduleBroker = managedSystem ? new ExecutionAgentScheduleBroker(connectAgentDomain, managedSystem.owner) : undefined
   const manager = new ModuleManager({
     port: PORT,
