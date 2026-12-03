@@ -12,7 +12,7 @@ export interface ManagedFileToolAccess {
   rpc: (request: AgentBuiltinFileRequest) => Promise<AgentBuiltinFileResult>
 }
 
-type Completion = { stdout: string } | { error: string }
+type Completion = { stdout: string; cleanupUnknown: boolean } | { error: string }
 const aborted = { error: '文件操作已取消。' }
 const pending = { error: '文件操作结果或沙盒清理尚未确认。请先查看文件状态和管理后台的执行保护诊断。' }
 
@@ -78,8 +78,8 @@ export async function executeManagedFileTool(original: LocalHostRequest, access:
       offset = output.next_offset
       if (bytes.length) chunks.push(bytes)
       if (output.outcome !== 'running' && output.cleanup !== 'pending') {
-        if (output.outcome === 'exited' && output.exit_code === 0 && output.cleanup === 'complete') {
-          return { stdout: Buffer.concat(chunks, offset).toString('utf8') }
+        if (output.outcome === 'exited' && output.exit_code === 0) {
+          return { stdout: Buffer.concat(chunks, offset).toString('utf8'), cleanupUnknown: output.cleanup === 'unknown' }
         }
         return pending
       }

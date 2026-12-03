@@ -32,7 +32,7 @@ it('sends the unchanged content to the fixed workspace only after its original a
     expect(rpc.mock.calls.map(([request]) => request.operation)).toEqual(['prepare'])
     return true
   })
-  expect(await executeManagedFileTool(operation, { worker_id, authorize, rpc })).toEqual({ stdout: answer.toString() })
+  expect(await executeManagedFileTool(operation, { worker_id, authorize, rpc })).toEqual({ stdout: answer.toString(), cleanupUnknown: false })
   expect(authorize).toHaveBeenCalledOnce()
 })
 
@@ -43,6 +43,20 @@ it('does not send content after authority changes during preparation', async () 
     error: expect.stringContaining('未执行'),
   })
   expect(rpc.mock.calls.map(([request]) => request.operation)).toEqual(['prepare', 'cancel'])
+})
+
+it('keeps a complete original business result when cleanup still cannot be confirmed', async () => {
+  const answer = Buffer.from('original file result')
+  const rpc = vi.fn(async (request: AgentBuiltinFileRequest): Promise<AgentBuiltinFileResult> => {
+    if (request.operation === 'prepare') return { prepared: true }
+    if (request.operation === 'start') return { started: true }
+    if (request.operation === 'read') return { output: { data_base64: answer.toString('base64'),
+      next_offset: answer.length, outcome: 'exited', exit_code: 0, cleanup: 'unknown' } }
+    return { stopped: false }
+  })
+  expect(await executeManagedFileTool(operation, { worker_id, authorize: async () => true, rpc }))
+    .toEqual({ stdout: answer.toString(), cleanupUnknown: true })
+  expect(rpc.mock.calls.map(([request]) => request.operation)).toEqual(['prepare', 'start', 'read'])
 })
 
 it('refuses an outside path or oversized operation without opening a domain', async () => {

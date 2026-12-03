@@ -7,18 +7,20 @@ import { ExecutionDomainChannel } from './execution-domain-channel.js'
 const attempt_id = 'c1e3cd4a-a49c-4e62-813d-485945ec8de7'
 const task_workspace = { layout: 'default_task', worker_id: 'w-fb734490-5915-47d2-9e35-42a633ea91b2', device: '17', inode: '100' }
 const input_json = '{"input":{"file_path":"/workspace/file.txt","content":"本人工作区"}}\n'
+const owner = { instance_id: 'a'.repeat(64), runtime_id: 'b'.repeat(64) }
 const prepare = { operation: 'prepare', attempt_id, task_workspace, stdin_bytes: Buffer.byteLength(input_json),
   input_sha256: createHash('sha256').update(input_json).digest('hex') }
 const start = { operation: 'start', attempt_id, input_json }
 
 function fixture() {
   const child = {}, current = vi.fn(), allowed = vi.fn()
-  const rpc = { close: vi.fn() }
+  const rpc = { call: vi.fn(), close: vi.fn() }
   const channel = { stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough(),
+    domainId: undefined as string | undefined,
     assertCurrent: vi.fn(async () => {}), revokeInput: vi.fn(), close: vi.fn(async () => {}), exitCode: null as number | null }
   const open = vi.spyOn(ExecutionDomainChannel, 'open').mockResolvedValue(channel as unknown as ExecutionDomainChannel)
-  const broker = new ExecutionAgentBuiltinFileBroker(async () => rpc as never, { instance_id: 'a'.repeat(64), runtime_id: 'b'.repeat(64) })
-  return { channel, open, current, allowed, broker, child, call: (request: unknown) => broker.call(child, request, current, allowed) }
+  const broker = new ExecutionAgentBuiltinFileBroker(async () => rpc as never, owner)
+  return { channel, open, current, allowed, rpc, broker, child, call: (request: unknown) => broker.call(child, request, current, allowed) }
 }
 
 afterEach(() => vi.restoreAllMocks())
@@ -68,4 +70,27 @@ it('withdraws a revoked child before writing and leaves uncertain cleanup visibl
   await dispatched
   expect(await f.call({ operation: 'cancel', attempt_id })).toEqual({ stopped: false })
   expect(f.channel.stdin.read()).toBeNull()
+})
+
+it.each([false, true])('rechecks only the original stopped domain on a retained lease, current runtime %s', async sameRuntime => {
+  vi.useFakeTimers()
+  try {
+    const f = fixture()
+    const domain_id = '4eea7301-1f5f-4429-8d5d-985248847016'
+    const original = { domain_id, execution_id: 'builtin-file-' + attempt_id, prior_runtime: false, stop_requested: true }
+    f.channel.domainId = domain_id
+    f.channel.close.mockRejectedValueOnce(new Error('original reclaim not yet confirmed'))
+    f.rpc.call.mockResolvedValueOnce({ owner: sameRuntime ? owner : { ...owner, runtime_id: 'c'.repeat(64) } })
+      .mockResolvedValueOnce({ ...original, state: 'unknown' })
+      .mockResolvedValueOnce({ ...original, state: 'stopped' })
+    await f.call(prepare)
+    const aborting = f.call({ operation: 'cancel', attempt_id })
+    await vi.advanceTimersByTimeAsync(1000)
+    await expect(aborting).resolves.toEqual({ stopped: sameRuntime })
+    expect(f.rpc.call.mock.calls.map(([request]) => request)).toEqual(sameRuntime ? [
+      { method: 'get_status' }, { method: 'get_domain', domain_id }, { method: 'stop_domain', domain_id },
+    ] : [{ method: 'get_status' }])
+    expect(f.open).toHaveBeenCalledOnce()
+    expect(f.channel.stdin.read()).toBeNull()
+  } finally { vi.useRealTimers() }
 })

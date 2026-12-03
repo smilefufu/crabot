@@ -380,6 +380,39 @@ describe('durable bounded native resource supervisor', () => {
     f.slot.lease!.state='unknown'
     await expect(supervisor.verifyUnstarted(f.record)).rejects.toThrow('OUTCOME_UNKNOWN')
   })
+  it('allows safe observation of the original expanded work slot after its first reclaim was denied before launch', async () => {
+    const f = fixture()
+    const objects = { inventory: vi.fn(), verify: vi.fn(async () => {}), verifyHelperLaunch: vi.fn(),
+      recoverIdleHelperCache: vi.fn(async () => false) }
+    const capacity = objects as unknown as LinuxExecutionObjectCapacity
+    const supervisor = f.open(undefined, capacity)
+    const active = await supervisor.run(f.record, 'activate')
+    f.slot.lease!.state = 'reclaiming'
+    f.record.state = 'unknown'
+    f.record.stop_requested = true
+    objects.verifyHelperLaunch.mockImplementationOnce(() => { throw new ExecutionControlError('CAPACITY_WAIT') })
+    await expect(supervisor.run(f.record, 'reclaim')).rejects.toThrow('CAPACITY_WAIT')
+    const first = f.json(f.dispatchFile)
+    expect(first).toMatchObject({ phase: 'prepared', helper_invocation_id: null, observed_result: null })
+    const reopened = f.open(undefined, capacity)
+    await expect(reopened.verifyStopped(f.record)).rejects.toThrow('OUTCOME_UNKNOWN')
+    await expect(reopened.reconcile(f.record)).resolves.toBeNull()
+    f.files.set(f.target + '/memory.current', String(2 * f.slot.parent.memory_bytes))
+    f.files.set(f.target + '/cgroup.stat', 'nr_descendants 0\nnr_dying_descendants 3')
+    await expect(reopened.verifyStopped(f.record)).resolves.toEqual({ floor: null, reusable: false })
+    await expect(reopened.verifyFloor(f.record)).rejects.toThrow('OUTCOME_UNKNOWN')
+
+    const group = f.unitFacts.get(f.slot.parent.parent)!
+    group.Description = 'crabot-resource-operation-' + first.request.operation_id
+    await expect(reopened.verifyStopped(f.record)).rejects.toThrow('OUTCOME_UNKNOWN')
+    group.Description = 'crabot-resource-operation-' + active.operation_id
+    f.files.set(f.target + '/cgroup.events', 'populated 1\nfrozen 0')
+    await expect(reopened.verifyStopped(f.record)).rejects.toThrow('OUTCOME_UNKNOWN')
+    f.files.set(f.target + '/cgroup.events', 'populated 0\nfrozen 0')
+    const reclaimed = await reopened.run(f.record, 'reclaim')
+    expect(reclaimed.resource_floor).toMatchObject({ lease_id: f.slot.lease!.lease_id, limit: { memory_bytes: f.slot.parent.memory_bytes } })
+    expect(f.commands.filter(command => command.file === '/usr/bin/systemd-run')).toHaveLength(2)
+  })
   it('projects an earlier unconfirmed control helper before launching another work helper',async()=>{
     const f=fixture(),c=f.control()
     f.policy.max_in_flight=2

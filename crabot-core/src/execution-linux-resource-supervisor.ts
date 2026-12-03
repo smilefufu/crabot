@@ -289,9 +289,20 @@ export class LinuxExecutionResourceSupervisor {
     const expected = request.slot.lease!
     const current = { ...slot, lease: { ...slot.lease, state: expected.state, resource_floor: expected.resource_floor } }
     if (!isDeepStrictEqual(current, request.slot)) return unknown()
-    // A subsequent unissued reclaim has no exit receipt and cannot replace the already attested base.
-    const unissuedAfterSeal = observed === null && helper_invocation_id === null && helper_exit === null
-      && request.kind === 'reclaim' && record.state === 'stopped' && record.stop_requested
+    const unissuedReclaim = observed === null && helper_invocation_id === null && helper_exit === null
+      && request.kind === 'reclaim' && record.stop_requested
+    if (unissuedReclaim && ['stopping', 'unknown', 'stopped'].includes(record.state)
+      && expected.state === 'reclaiming' && slot.lease.state === 'reclaiming'
+      && expected.resource_floor === null && slot.lease.resource_floor === null) {
+      const expandedMemory = slot.parent.memory_bytes + slot.lease.resources.memory_bytes
+      const expandedPids = slot.parent.pids + slot.lease.resources.pids
+      const memory = await this.target(request, expandedMemory, expandedPids, 'previous')
+      this.writable()
+      if (memory > expandedMemory || this.busy.has(slot.baseline_id) || !isDeepStrictEqual(this.slots.lookup(record), slot)) return unknown()
+      return { floor: null, reusable: false }
+    }
+    // A later unissued reclaim retains the previously attested base.
+    const unissuedAfterSeal = unissuedReclaim && record.state === 'stopped'
       && ['reclaiming', 'sealed'].includes(slot.lease.state) && slot.lease.resource_floor !== null
       && isDeepStrictEqual(slot.lease.resource_floor, expected.resource_floor)
     if (!observed && !unissuedAfterSeal) return unknown()

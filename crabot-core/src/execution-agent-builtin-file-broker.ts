@@ -9,6 +9,7 @@ type Client = Awaited<ReturnType<typeof connectExecutionControl>>
 type Prepare = Extract<AgentBuiltinFileRequest, { operation: 'prepare' }>
 type Outcome = AgentBuiltinFileOutput['outcome']
 const helper = '/opt/crabot-runtime/crabot-agent/dist/engine/tools/local-host-helper.js'
+const capacityWindowMs = 1000
 const unavailable = (code = 'NOT_READY'): never => {
   throw Object.assign(new Error('Managed file execution is unavailable'), { code })
 }
@@ -169,10 +170,33 @@ export class ExecutionAgentBuiltinFileBroker {
       await channel.close()
       entry.cleanup = 'complete'
       return true
-    }).catch(() => {
-      entry.cleanup = 'unknown'
-      return false
+    }).catch(async () => {
+      const stopped = !!entry.channel?.domainId && await this.recheckStop(entry.channel.domainId, entry.request.attempt_id)
+      entry.cleanup = stopped ? 'complete' : 'unknown'
+      return stopped
     }).finally(() => this.expire(entry, 60000))
     return entry.closing
+  }
+
+  private async recheckStop(domain_id: string, attempt_id: string): Promise<boolean> {
+    await new Promise<void>(resolve => setTimeout(resolve, capacityWindowMs))
+    let client: Client | undefined
+    let timer: NodeJS.Timeout | undefined
+    try {
+      client = await this.connect()
+      const connection = client
+      timer = setTimeout(() => connection.close(), 20000)
+      const status = await connection.call({ method: 'get_status' })
+      if (!status || !('owner' in status) || status.owner?.instance_id !== this.owner.instance_id
+        || status.owner.runtime_id !== this.owner.runtime_id) return false
+      const expected = 'builtin-file-' + attempt_id
+      const original = await connection.call({ method: 'get_domain', domain_id })
+      if (!original || !('domain_id' in original) || original.domain_id !== domain_id || original.execution_id !== expected
+        || original.prior_runtime !== false || original.stop_requested !== true) return false
+      const stopped = await connection.call({ method: 'stop_domain', domain_id })
+      return !!stopped && 'domain_id' in stopped && stopped.domain_id === domain_id && stopped.execution_id === expected
+        && stopped.prior_runtime === false && stopped.stop_requested === true && stopped.state === 'stopped'
+    } catch { return false }
+    finally { clearTimeout(timer); client?.close() }
   }
 }

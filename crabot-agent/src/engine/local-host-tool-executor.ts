@@ -101,8 +101,11 @@ export class LocalHostToolExecutor {
     }
     if (context.managedFile) {
       const execution = await executeManagedFileTool(request, context.managedFile, context.abortSignal)
-      return 'stdout' in execution ? parseResponse(execution.stdout, callId, operation)
-        : { result: { output: execution.error, isError: true } }
+      if ('error' in execution) return { result: { output: execution.error, isError: true } }
+      const result = parseResponse(execution.stdout, callId, operation)
+      if (!execution.cleanupUnknown) return result
+      return { ...result, result: { ...result.result,
+        output: result.result.output + '\n沙盒退出回收待确认，原额度暂保留。请在管理后台查看执行保护诊断。' } }
     }
     let launch: { readonly argv: readonly [string, ...string[]]; readonly env?: Record<string, string> }
     try {
