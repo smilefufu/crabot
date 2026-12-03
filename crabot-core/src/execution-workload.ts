@@ -5,7 +5,8 @@ import { TextDecoder } from 'node:util'
 import type { ExecutionWorkloadRequest } from './execution-workload-types.js'
 
 const maxBodyBytes = 32764
-const initialFrameMs = 10000
+const maxFiniteStdinBytes = 65536
+const inputWaitMs = 10000
 const environment = { PATH: '/opt/crabot-runtime/bin:/usr/local/bin:/usr/bin:/bin', HOME: '/workspace', LANG: 'C.UTF-8', CRABOT_SANDBOX: '1' }
 const failure = (): Error => new Error('WORKLOAD_START_FAILED')
 
@@ -14,8 +15,15 @@ export const executionWorkloadCommand = 'exec /usr/bin/env -i PATH=/opt/crabot-r
 
 export function parseExecutionWorkloadRequest(value: unknown): ExecutionWorkloadRequest {
   try {
-    if (!record(value) || Object.keys(value).sort().join(',') !== 'argv,cwd,env,version' || value.version !== 1
-      || !Array.isArray(value.argv) || value.argv.length < 1 || value.argv.length > 256
+    if (!record(value)) throw failure()
+    const keys = Object.keys(value).sort().join(',')
+    let stdinBytes: number | undefined
+    if (value.version === 2) {
+      if (keys !== 'argv,cwd,env,stdin_bytes,version' || typeof value.stdin_bytes !== 'number'
+        || !Number.isSafeInteger(value.stdin_bytes) || value.stdin_bytes < 0 || value.stdin_bytes > maxFiniteStdinBytes) throw failure()
+      stdinBytes = value.stdin_bytes
+    } else if (value.version !== 1 || keys !== 'argv,cwd,env,version') throw failure()
+    if (!Array.isArray(value.argv) || value.argv.length < 1 || value.argv.length > 256
       || !Array.from(value.argv).every(text) || value.argv[0] === '' || !text(value.cwd) || !value.cwd.startsWith('/')
       || Buffer.byteLength(value.cwd) > 4096 || !record(value.env)) throw failure()
     const entries = Object.entries(value.env)
@@ -25,7 +33,10 @@ export function parseExecutionWorkloadRequest(value: unknown): ExecutionWorkload
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || !text(value)) throw failure()
       env[key] = value
     }
-    const parsed: ExecutionWorkloadRequest = { version: 1, argv: [...value.argv], cwd: value.cwd, env }
+    const program = { argv: [...value.argv], cwd: value.cwd, env }
+    const parsed: ExecutionWorkloadRequest = stdinBytes === undefined
+      ? { version: 1, ...program }
+      : { version: 2, ...program, stdin_bytes: stdinBytes }
     if (Buffer.byteLength(JSON.stringify(parsed)) > maxBodyBytes) throw failure()
     return parsed
   } catch { throw failure() }
@@ -40,9 +51,35 @@ export function encodeExecutionWorkloadRequest(value: ExecutionWorkloadRequest):
 
 /** Consumes exactly the launch frame, leaving all following bytes for the program's stdin. */
 export function readExecutionWorkloadRequest(input: Readable): Promise<ExecutionWorkloadRequest> {
+  let length: number | undefined
+  return readBeforeDeadline(input, () => {
+    if (length === undefined) {
+      const header: Buffer | null = input.read(4)
+      if (!header) return
+      if (header.length !== 4) throw failure()
+      length = header.readUInt32BE()
+      if (length < 1 || length > maxBodyBytes) throw failure()
+    }
+    const body: Buffer | null = input.read(length)
+    if (!body) return
+    if (body.length !== length) throw failure()
+    return parseExecutionWorkloadRequest(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body)))
+  })
+}
+
+function readFiniteStdin(input: Readable, length: number): Promise<Buffer> {
+  if (length === 0) return Promise.resolve(Buffer.alloc(0))
+  return readBeforeDeadline(input, () => {
+    const bytes: Buffer | null = input.read(length)
+    if (!bytes) return
+    if (bytes.length !== length) throw failure()
+    return bytes
+  })
+}
+
+function readBeforeDeadline<T>(input: Readable, attempt: () => T | undefined): Promise<T> {
   if (input.destroyed || input.readableEnded || input.readableObjectMode || input.readableEncoding) return Promise.reject(failure())
   return new Promise((resolve, reject) => {
-    let length: number | undefined
     let settled = false
     const clean = () => {
       clearTimeout(timer)
@@ -61,23 +98,14 @@ export function readExecutionWorkloadRequest(input: Readable): Promise<Execution
     const read = () => {
       if (settled) return
       try {
-        if (length === undefined) {
-          const header: Buffer | null = input.read(4)
-          if (!header) return
-          if (header.length !== 4) throw failure()
-          length = header.readUInt32BE()
-          if (length < 1 || length > maxBodyBytes) throw failure()
-        }
-        const body: Buffer | null = input.read(length)
-        if (!body) return
-        if (body.length !== length) throw failure()
-        const request = parseExecutionWorkloadRequest(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body)))
+        const result = attempt()
+        if (result === undefined) return
         settled = true
         clean()
-        resolve(request)
+        resolve(result)
       } catch { fail() }
     }
-    const timer = setTimeout(fail, initialFrameMs)
+    const timer = setTimeout(fail, inputWaitMs)
     input.on('readable', read)
     input.once('end', fail)
     input.once('close', fail)
@@ -89,6 +117,7 @@ export function readExecutionWorkloadRequest(input: Readable): Promise<Execution
 /** In-domain byte adapter only. It is not a host executor or an execution-tree supervisor. */
 export async function runExecutionWorkload(input: Readable): Promise<number> {
   const request = await readExecutionWorkloadRequest(input)
+  const finiteStdin = request.version === 2 ? await readFiniteStdin(input, request.stdin_bytes) : undefined
   return new Promise((resolve, reject) => {
     try {
       const child = spawn(request.argv[0], request.argv.slice(1), {
@@ -104,7 +133,8 @@ export async function runExecutionWorkload(input: Readable): Promise<number> {
         input.destroy()
         resolve(code ?? (signal ? 128 + constants.signals[signal] : 125))
       })
-      input.pipe(child.stdin)
+      if (finiteStdin === undefined) input.pipe(child.stdin)
+      else child.stdin.end(finiteStdin)
     } catch { input.destroy(); reject(failure()) }
   })
 }

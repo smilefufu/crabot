@@ -1,11 +1,12 @@
 import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir, constants } from 'node:os'
 import path from 'node:path'
 import { PassThrough, Readable } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import ts from 'typescript'
-import { encodeExecutionWorkloadRequest, parseExecutionWorkloadRequest, readExecutionWorkloadRequest } from './execution-workload.js'
+import { encodeExecutionWorkloadRequest, parseExecutionWorkloadRequest, readExecutionWorkloadRequest, runExecutionWorkload } from './execution-workload.js'
 import type { ExecutionWorkloadRequest } from './execution-workload-types.js'
 
 const request = (): ExecutionWorkloadRequest => ({ version: 1, argv: ['node', 'one'], cwd: '/workspace', env: {} })
@@ -131,6 +132,47 @@ describe('structured in-domain workload launch', () => {
     expect(result).toEqual({ code: 0, stdout: '1048576', stderr: '' })
   })
 
+  it.each([0, 65536])('closes only the child stdin after %s declared bytes with the transport still open', async size => {
+    const payload = Buffer.alloc(size, 0xa5)
+    const script = "const hash=require('node:crypto').createHash('sha256');process.stdin.on('data',x=>hash.update(x));process.stdin.on('end',()=>process.stdout.write(hash.digest('hex')))"
+    const result = await run({ ...request(), version: 2, stdin_bytes: size, cwd: tmpdir(), argv: [process.execPath, '-e', script] },
+      Buffer.concat([payload, Buffer.from('unconsumed')]), true)
+    expect(result).toEqual({ code: 0, stdout: createHash('sha256').update(payload).digest('hex'), stderr: '' })
+  })
+
+  it.each([-1, 1.1, 65537, '64', null])('rejects an invalid finite stdin length %s', size => {
+    expect(() => parseExecutionWorkloadRequest({ ...request(), version: 2, stdin_bytes: size })).toThrow(/^WORKLOAD_START_FAILED$/)
+  })
+
+  it('keeps the original streaming frame strict', () => {
+    expect(() => parseExecutionWorkloadRequest({ ...request(), stdin_bytes: 0 })).toThrow(/^WORKLOAD_START_FAILED$/)
+  })
+
+  it('does not start a child if finite stdin ends before the declared byte count', async () => {
+    const directory = mkdtempSync(path.join(tmpdir(), 'workload-short-')); directories.push(directory)
+    const value = { ...request(), version: 2 as const, stdin_bytes: 5, cwd: directory,
+      argv: [process.execPath, '-e', "require('fs').writeFileSync('marker','executed')"] }
+    const result = await run(value, Buffer.from('abc'))
+    expect(result).toEqual({ code: 125, stdout: '', stderr: 'WORKLOAD_START_FAILED\n' })
+    expect(existsSync(path.join(directory, 'marker'))).toBe(false)
+  })
+
+  it('waits for fragmented finite stdin and releases listeners when the input deadline expires', async () => {
+    vi.useFakeTimers()
+    const input = new PassThrough()
+    const frame = encodeExecutionWorkloadRequest({ ...request(), version: 2, stdin_bytes: 4 })
+    const outcome = expect(runExecutionWorkload(input)).rejects.toThrow(/^WORKLOAD_START_FAILED$/)
+    input.write(frame.subarray(0, 3))
+    input.write(Buffer.concat([frame.subarray(3), Buffer.from([0, 255])]))
+    await vi.advanceTimersByTimeAsync(0)
+    input.write(Buffer.from([13]))
+    await vi.advanceTimersByTimeAsync(10000)
+    await outcome
+    expect(input.listenerCount('readable')).toBe(0)
+    expect(input.listenerCount('end')).toBe(0)
+    input.destroy()
+  })
+
   it('settles early child exit while input is still being written', async () => {
     const result = await run({ ...request(), cwd: tmpdir(), argv: [process.execPath, '-e', 'process.exit(4)'] }, Buffer.alloc(1024 * 1024, 255))
     expect(result).toEqual({ code: 4, stdout: '', stderr: '' })
@@ -149,12 +191,13 @@ describe('structured in-domain workload launch', () => {
   })
 })
 
-function run(value: ExecutionWorkloadRequest | Buffer, tail = Buffer.alloc(0)): Promise<{ code: number | null; stdout: string; stderr: string }> {
+function run(value: ExecutionWorkloadRequest | Buffer, tail = Buffer.alloc(0), keepInputOpen = false): Promise<{ code: number | null; stdout: string; stderr: string }> {
   const directory = mkdtempSync(path.join(tmpdir(), 'workload-fixture-')); directories.push(directory)
   const source = readFileSync(path.join(__dirname, 'execution-workload.ts'), 'utf8')
   const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText
   const compiled = path.join(directory, 'execution-workload.cjs')
   writeFileSync(compiled, code)
+  const bytes = Buffer.concat([Buffer.isBuffer(value) ? value : encodeExecutionWorkloadRequest(value), tail])
   const bootstrap = `const {runExecutionWorkload}=require(${JSON.stringify(compiled)});runExecutionWorkload(process.stdin).then(code=>{process.exitCode=code},()=>{process.stderr.write('WORKLOAD_START_FAILED\\n');process.exitCode=125})`
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ['-e', bootstrap], {
@@ -169,6 +212,7 @@ function run(value: ExecutionWorkloadRequest | Buffer, tail = Buffer.alloc(0)): 
     child.stderr.on('data', bytes => { stderr += bytes.toString() })
     child.stdin.on('error', () => {})
     child.once('close', code => { clearTimeout(timeout); resolve({ code, stdout, stderr }) })
-    child.stdin.end(Buffer.concat([Buffer.isBuffer(value) ? value : encodeExecutionWorkloadRequest(value), tail]))
+    if (keepInputOpen) child.stdin.write(bytes)
+    else child.stdin.end(bytes)
   })
 }
