@@ -447,6 +447,41 @@ describe('durable bounded native resource supervisor', () => {
     objects.verify.mockRejectedValue(new ExecutionControlError('CAPACITY_WAIT'))
     expect(await supervisor.verifyFloor(f.record)).toMatchObject({floor:{memory_current_bytes:16384},reusable:false})
   })
+  it('re-observes the exact sealed floor when a later reclaim was never dispatched', async () => {
+    const f = fixture('reclaim'), objects = {
+      inventory: vi.fn(), verify: vi.fn(async () => {}), verifyHelperLaunch: vi.fn(),
+      recoverIdleHelperCache: vi.fn(async () => false),
+    }
+    const capacity = objects as unknown as LinuxExecutionObjectCapacity
+    const supervisor = f.open(undefined, capacity)
+    const initial = await supervisor.run(f.record, 'reclaim')
+    f.slot.lease!.resource_floor = initial.resource_floor
+    f.record.state = 'stopped'
+    f.record.stop_requested = true
+    objects.verifyHelperLaunch.mockImplementation(() => { throw new ExecutionControlError('CAPACITY_WAIT') })
+    await expect(supervisor.run(f.record, 'reclaim')).rejects.toThrow('CAPACITY_WAIT')
+    const original = f.json(f.dispatchFile)
+    expect(original.phase).toBe('prepared')
+
+    const reopened = f.open(undefined, capacity)
+    await expect(reopened.verifyFloor(f.record)).rejects.toThrow('OUTCOME_UNKNOWN')
+    await expect(reopened.reconcile(f.record)).resolves.toBeNull()
+    f.files.set(f.target + '/memory.current', '12288')
+    await expect(reopened.verifyFloor(f.record)).resolves.toMatchObject({ floor: { memory_current_bytes: 12288 }, reusable: true })
+    objects.verify.mockRejectedValueOnce(new ExecutionControlError('CAPACITY_WAIT'))
+    await expect(reopened.verifyFloor(f.record)).resolves.toMatchObject({ reusable: false })
+
+    const unit = f.unitFacts.get(f.slot.parent.parent)!
+    unit.Description = 'crabot-resource-operation-' + original.request.operation_id
+    await expect(reopened.verifyFloor(f.record)).rejects.toThrow('OUTCOME_UNKNOWN')
+    unit.Description = 'crabot-resource-operation-' + initial.operation_id
+    f.slot.lease!.resource_floor = { ...initial.resource_floor!, memory_current_bytes: 1 }
+    await expect(reopened.verifyFloor(f.record)).rejects.toThrow('OUTCOME_UNKNOWN')
+    f.slot.lease!.resource_floor = initial.resource_floor
+    f.files.set(f.target + '/cgroup.events', 'populated 1\nfrozen 0')
+    await expect(reopened.verifyFloor(f.record)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(1)
+  })
   it('does not oversubscribe helpers while the first original request awaits capacity observation',async()=>{
     const f=fixture(),other=f.another();let release!:()=>void
     const objects={inventory:vi.fn(),verify:vi.fn(()=>new Promise<void>(resolve=>{release=resolve})),verifyHelperLaunch:vi.fn()}

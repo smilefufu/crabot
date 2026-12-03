@@ -284,15 +284,23 @@ export class LinuxExecutionResourceSupervisor {
   async verifyStopped(record: ExecutionDomainRecord): Promise<{ floor: ExecutionResourceFloorEvidence | null; reusable: boolean }> {
     const slot = this.slots.lookup(record), dispatch = slot && this.workDispatch(this.dispatches.get(slot.baseline_id))
     if (!slot?.lease || !dispatch || this.busy.has(slot.baseline_id) || dispatch.value.phase !== 'retired'
-      || !dispatch.value.observed_result
       || !this.collected(dispatch.value.request)) return unknown()
-    const request = dispatch.value.request, expected = request.slot.lease!, state = dispatch.value.observed_result.state
+    const { request, observed_result: observed, helper_invocation_id, helper_exit } = dispatch.value
+    const expected = request.slot.lease!
     const current = { ...slot, lease: { ...slot.lease, state: expected.state, resource_floor: expected.resource_floor } }
     if (!isDeepStrictEqual(current, request.slot)) return unknown()
+    // A subsequent unissued reclaim has no exit receipt and cannot replace the already attested base.
+    const unissuedAfterSeal = observed === null && helper_invocation_id === null && helper_exit === null
+      && request.kind === 'reclaim' && record.state === 'stopped' && record.stop_requested
+      && ['reclaiming', 'sealed'].includes(slot.lease.state) && slot.lease.resource_floor !== null
+      && isDeepStrictEqual(slot.lease.resource_floor, expected.resource_floor)
+    if (!observed && !unissuedAfterSeal) return unknown()
+    const state = observed?.state ?? 'sealed'
     if (!['active', 'reclaiming', 'sealed'].includes(state)) return unknown()
     const sealed = state === 'sealed'
+    const marker = unissuedAfterSeal ? 'previous' : state !== 'reclaiming'
     let memory = await this.target(request, slot.parent.memory_bytes + (sealed ? 0 : slot.lease.resources.memory_bytes),
-      slot.parent.pids + (sealed ? 0 : slot.lease.resources.pids), state !== 'reclaiming')
+      slot.parent.pids + (sealed ? 0 : slot.lease.resources.pids), marker)
     if (sealed && memory > slot.parent.memory_bytes) return unknown()
     const dying = flat('/sys/fs/cgroup' + slot.parent.cgroup_path + '/cgroup.stat').get('nr_dying_descendants')
     if (!/^(0|[1-9][0-9]*)$/.test(dying ?? '') || !Number.isSafeInteger(Number(dying))) return unknown()
@@ -302,7 +310,7 @@ export class LinuxExecutionResourceSupervisor {
       catch { reusable=false }
       this.writable();this.store?.assertAvailable()
       if(!isDeepStrictEqual(this.slots.lookup(record),slot))return unknown()
-      memory=await this.target(request,slot.parent.memory_bytes,slot.parent.pids,true)
+      memory=await this.target(request,slot.parent.memory_bytes,slot.parent.pids,marker)
       if(memory>slot.parent.memory_bytes)return unknown()
     }
     return { floor: sealed ? { baseline_id: slot.baseline_id, lease_id: slot.lease.lease_id, identity: { ...slot.identity },
@@ -493,16 +501,19 @@ export class LinuxExecutionResourceSupervisor {
     return structuredClone(observed)
   }
 
-  private async target(request: Pick<LinuxExecutionResourceOperationRequest,'slot'|'operation_id'>, memory: number, pids: number, marker: boolean, empty = true): Promise<number> {
+  private async target(request: Pick<LinuxExecutionResourceOperationRequest,'slot'|'operation_id'>, memory: number, pids: number, marker: boolean | 'previous', empty = true): Promise<number> {
     const { slot } = request, group = '/sys/fs/cgroup' + slot.parent.cgroup_path
     this.limits(slot.parent.cgroup_path, memory, pids, slot.parent.nano_cpus)
     if (read('/proc/sys/kernel/random/boot_id', 64) !== slot.identity.boot_id || fs.statSync(group, { bigint: true }).ino.toString() !== slot.identity.cgroup_inode
       || empty && (flat(group + '/cgroup.events').get('populated') !== '0' || flat(group + '/cgroup.stat').get('nr_descendants') !== '0')) return unknown()
     const facts = await this.unit(slot.parent.parent)
     this.transient(facts, slot.parent.parent)
+    const prefix = 'crabot-resource-operation-', description = facts.get('Description') ?? ''
     if (facts.get('InvocationID') !== slot.identity.invocation_id || facts.get('ControlGroup') !== slot.parent.cgroup_path || facts.get('Job') !== ''
       || facts.get('MemoryMax') !== String(memory) || facts.get('TasksMax') !== String(pids)
-      || marker && facts.get('Description') !== 'crabot-resource-operation-' + request.operation_id) return unknown()
+      || marker === true && description !== prefix + request.operation_id
+      || marker === 'previous' && (!description.startsWith(prefix) || !controlUuid(description.slice(prefix.length))
+        || description === prefix + request.operation_id)) return unknown()
     if (fs.statSync(group, { bigint: true }).ino.toString() !== slot.identity.cgroup_inode) return unknown()
     return numeric(group + '/memory.current')
   }

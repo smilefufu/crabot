@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import { execFile } from 'node:child_process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LinuxExecutionResources } from './execution-linux-resources.js'
+import { ExecutionControlError } from './execution-control-protocol.js'
 import { linuxExecutionDomainLimit } from './execution-linux-observer.js'
 import type { ExecutionDomainRecord, ExecutionResourceFloorEvidence } from './execution-domain-types.js'
 import type { OpenSandboxExecutionPlan, LinuxExecutionResourceSlot } from './execution-opensandbox-types.js'
@@ -219,6 +220,18 @@ describe('Linux execution transient unit retirement',()=>{
     expect(f.slot.lease).toMatchObject({state:'sealed',domain_id:f.record.domain_id})
     f.reuse(true);await f.resources.retire({...f.record,state:'stopped'},f.plan)
     expect(f.reclaimNative).toHaveBeenCalledOnce();expect(f.complete).toHaveBeenCalledOnce()
+  })
+
+  it('reads the original sealed work slot after a further helper is refused before dispatch',async()=>{
+    const f=fixture();await f.resources.reclaim(f.record,f.plan)
+    f.reuse(false);f.reclaimNative.mockClear()
+    f.reclaimNative.mockImplementationOnce(async()=>{
+      f.reuse(true)
+      throw new ExecutionControlError('CAPACITY_WAIT')
+    })
+    await f.resources.retire({...f.record,state:'stopped'},f.plan)
+    expect(f.reclaimNative).toHaveBeenCalledOnce()
+    expect(f.complete).toHaveBeenCalledOnce()
   })
 
   it('does not reuse a historical floor or touch definitions while the original helper remains unknown',async()=>{

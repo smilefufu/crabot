@@ -339,7 +339,11 @@ export class LinuxExecutionResources implements OpenSandboxResources {
     let actual=await this.waitForReusableFloor(record)
     if(!actual.reusable) {
       this.slots.reclaim(record,slot.lease!.lease_id)
-      await this.supervisor.run(record,'reclaim')
+      try { await this.supervisor.run(record,'reclaim') }
+      catch(error) {
+        if(!(error instanceof ExecutionControlError)||error.code!=='CAPACITY_WAIT')throw error
+        await this.supervisor.reconcile(record)
+      }
       actual=await this.waitForReusableFloor(record)
     }
     if(slot.lease!.state==='unknown')this.slots.reclaim(record,slot.lease!.lease_id)
