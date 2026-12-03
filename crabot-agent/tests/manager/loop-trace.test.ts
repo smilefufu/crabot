@@ -23,7 +23,7 @@ import type { LLMAdapter, LLMStreamParams } from '../../src/engine/index.js'
 import { chunksFromContent } from '../engine/helpers/mock-stream.js'
 import { createUserMessage } from '../../src/engine/types.js'
 import { defineTool } from '../../src/engine/tool-framework.js'
-import { HttpResponseError } from '../../src/engine/retry-utils.js'
+import { HttpResponseError, StreamTimeoutError } from '../../src/engine/retry-utils.js'
 
 const KEY: ManagerKey = 'wechat::sess-trace'
 const FIXED_RECEIVED_AT = '2026-01-01T08:00:00+08:00'
@@ -672,4 +672,139 @@ describe('ManagerLoop episode trace wiring', () => {
     ])
     expect(listeners.size).toBe(0)
   })
+
+  it('Turn 间 turn_compaction 重试期间切换模型，唤醒切到新 provider 且后续推理延续新模型', async () => {
+    const listeners = new Set<() => void>()
+    let generation = 0
+    let turnCount = 0
+    const readTool = defineTool({
+      name: 'Read', description: 'Read', inputSchema: {}, isReadOnly: true,
+      call: async () => ({ output: '详细上下文内容 '.repeat(200), isError: false }),
+    })
+    const { adapter } = makeAdapter()
+    adapter.stream = async function* (params) {
+      if (params.tools.length === 0) {
+        setTimeout(() => {
+          generation = 1
+          for (const listener of [...listeners]) listener()
+        }, 15)
+        throw new StreamTimeoutError('idle', 120_000)
+      }
+      if (turnCount++ === 0) {
+        yield* chunksFromContent([{ type: 'tool_use', id: 'tc-1', name: 'Read', input: {} }], 'tool_use',
+          { inputTokens: 90_000, outputTokens: 20 })
+        return
+      }
+      throw new Error('unexpected inference call on old provider after compaction swap')
+    }
+    const replacement: LLMAdapter = {
+      traceIdentity: { providerId: 'provider-b', format: 'anthropic' },
+      async *stream(params) {
+        if (params.tools.length === 0) {
+          yield* chunksFromContent([{ type: 'text', text: '摘要' }], 'end_turn', { inputTokens: 10, outputTokens: 2 })
+          return
+        }
+        yield* chunksFromContent(isAssistantTextEndTurnReminder(params) ? [] : [{ type: 'text', text: '压缩切配完成' }],
+          'end_turn', { inputTokens: 10, outputTokens: 2 })
+      },
+      updateConfig() {},
+    }
+    const loop = new ManagerLoop({
+      ...deps(adapter, traceWriter),
+      toolFace: () => [readTool],
+      contextWindowTokens: () => 100_000,
+      adapter: () => generation >= 1 ? replacement : adapter,
+      model: () => generation >= 1 ? 'model-b' : 'model-a',
+      onRuntimeConfigApplied: (listener) => { listeners.add(listener); return () => { listeners.delete(listener) } },
+      runtimeConfigAppliedGeneration: () => generation,
+    })
+
+    const result = await loop.wakeUp(timed({ kind: 'human_messages', messages: [makeMessage('上下文 '.repeat(200))] }))
+
+    expect(result.outcome).toBe('completed')
+    const episode = traceStore.listManagerEpisodes(KEY, {}).items[0]
+    const requests = episode.spans.filter(span => (span.details as any)?.kind === 'llm_request')
+    expect(requests.map(span => ({
+      purpose: (span.details as any).purpose,
+      status: span.status,
+      provider_id: (span.details as any).provider_id,
+      model_id: (span.details as any).model_id,
+    }))).toEqual([
+      { purpose: 'inference', status: 'completed', provider_id: 'provider-a', model_id: 'model-a' },
+      { purpose: 'compaction', status: 'failed', provider_id: 'provider-a', model_id: 'model-a' },
+      { purpose: 'compaction', status: 'completed', provider_id: 'provider-b', model_id: 'model-b' },
+      { purpose: 'inference', status: 'completed', provider_id: 'provider-b', model_id: 'model-b' },
+      { purpose: 'inference', status: 'completed', provider_id: 'provider-b', model_id: 'model-b' },
+    ])
+    const retrySpans = episode.spans.filter(span => (span.details as any)?.kind === 'llm_retry')
+    expect(retrySpans.length).toBeGreaterThanOrEqual(1)
+    expect(listeners.size).toBe(0)
+  }, 5_000)
+
+  it('唤醒前 applyFoldWithSpan 压缩重试期间切换模型，后续 runAttempt 推理直接使用新模型', async () => {
+    const listeners = new Set<() => void>()
+    let generation = 0
+    const onLlmRetry = vi.fn()
+    await store.save({
+      key: KEY,
+      foldedCount: 0,
+      recent: [
+        createUserMessage('旧背景 '.repeat(4_000)),
+        ...Array.from({ length: 3 }, (_, idx) => createUserMessage(`保留近期消息 ${idx}`)),
+      ],
+    })
+    const { adapter } = makeAdapter()
+    adapter.stream = async function* (params) {
+      if (params.tools.length === 0) {
+        setTimeout(() => {
+          generation = 1
+          for (const listener of [...listeners]) listener()
+        }, 15)
+        throw new StreamTimeoutError('idle', 120_000)
+      }
+      throw new Error('unexpected inference call on old provider after wake fold swap')
+    }
+    const replacement: LLMAdapter = {
+      traceIdentity: { providerId: 'provider-b', format: 'anthropic' },
+      async *stream(params) {
+        if (params.tools.length === 0) {
+          yield* chunksFromContent([{ type: 'text', text: '摘要' }], 'end_turn', { inputTokens: 10, outputTokens: 2 })
+          return
+        }
+        yield* chunksFromContent(isAssistantTextEndTurnReminder(params) ? [] : [{ type: 'text', text: '唤醒折叠切配完成' }],
+          'end_turn', { inputTokens: 10, outputTokens: 2 })
+      },
+      updateConfig() {},
+    }
+    const loop = new ManagerLoop({
+      ...deps(adapter, traceWriter),
+      policy: { keepRecent: 3, hardCapTokens: 2_500 },
+      adapter: () => generation >= 1 ? replacement : adapter,
+      model: () => generation >= 1 ? 'model-b' : 'model-a',
+      onRuntimeConfigApplied: (listener) => { listeners.add(listener); return () => { listeners.delete(listener) } },
+      runtimeConfigAppliedGeneration: () => generation,
+      onLlmRetry,
+    })
+
+    const result = await loop.wakeUp(timed({ kind: 'human_messages', messages: [makeMessage('继续')] }))
+
+    expect(result.outcome).toBe('completed')
+    const episode = traceStore.listManagerEpisodes(KEY, {}).items[0]
+    const requests = episode.spans.filter(span => (span.details as any)?.kind === 'llm_request')
+    expect(requests.map(span => ({
+      purpose: (span.details as any).purpose,
+      status: span.status,
+      provider_id: (span.details as any).provider_id,
+      model_id: (span.details as any).model_id,
+    }))).toEqual([
+      { purpose: 'compaction', status: 'failed', provider_id: 'provider-a', model_id: 'model-a' },
+      { purpose: 'compaction', status: 'completed', provider_id: 'provider-b', model_id: 'model-b' },
+      { purpose: 'inference', status: 'completed', provider_id: 'provider-b', model_id: 'model-b' },
+      { purpose: 'inference', status: 'completed', provider_id: 'provider-b', model_id: 'model-b' },
+    ])
+    const retrySpans = episode.spans.filter(span => (span.details as any)?.kind === 'llm_retry')
+    expect(retrySpans.length).toBeGreaterThanOrEqual(1)
+    expect(onLlmRetry).toHaveBeenCalledTimes(1)
+    expect(listeners.size).toBe(0)
+  }, 5_000)
 })

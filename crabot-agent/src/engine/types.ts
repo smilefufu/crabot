@@ -624,6 +624,7 @@ export interface EngineOptions {
     readonly state: import('./context-manager').CompactionState
     readonly profile: import('./context-manager').CompactionProfile
     readonly adapter?: import('./llm-adapter').LLMAdapter
+    readonly wrapAdapter?: (adapter: import('./llm-adapter').LLMAdapter) => import('./llm-adapter').LLMAdapter
   }
 
   /**

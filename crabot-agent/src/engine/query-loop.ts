@@ -17,7 +17,7 @@ import {
   createAssistantMessage,
   createBatchToolResultMessage,
 } from './types'
-import { CompactionFailedError, ContextManager } from './context-manager'
+import { CompactionFailedError, ContextManager, type CompactionRetryOptions } from './context-manager'
 import { partitionToolCalls } from './tool-framework'
 import { checkToolPermission } from './permission-checker'
 import { executeToolBatches, SendMessageGuard, type HookConfig, type ToolResultEntry } from './tool-orchestration'
@@ -159,6 +159,30 @@ export async function runEngine(params: RunEngineParams): Promise<EngineResult> 
   // 早退工具：调用后 engine 立刻退出 loop
   let exitToolCall: { name: string; input: Record<string, unknown> } | undefined = undefined
 
+  const emitRetryProgress = options.onLiveProgress
+    ? (event: import('./llm-adapter-types').LLMRetryEvent): void => {
+        options.onLiveProgress!({
+          type: 'llm_retry',
+          retryMode: event.retryMode,
+          elapsedMs: event.elapsedMs,
+          delayMs: event.delayMs,
+          turn: totalTurns + 1,
+          attempt: event.attempt,
+          maxAttempts: event.maxAttempts,
+          source: event.source,
+          error: formatError(event.error),
+        })
+      }
+    : undefined
+  const compactionRetry = (): CompactionRetryOptions => ({
+    ...(options.configChangedSignal ? { configChangedSignal: options.configChangedSignal } : {}),
+    ...(options.subscribeConfigChanged ? { subscribeConfigChanged: options.subscribeConfigChanged } : {}),
+    ...(options.configGeneration ? { configGeneration: options.configGeneration } : {}),
+    ...(appliedConfigGeneration !== undefined ? { initialConfigGeneration: appliedConfigGeneration } : {}),
+    ...(onConfigChanged ? { onConfigChanged } : {}),
+    ...(emitRetryProgress ? { onRetry: emitRetryProgress } : {}),
+  })
+
   const finishResult = (outcome: EngineResult['outcome'], error?: string): EngineResult => {
     closeToolCalls()
     refreshMessagesRef()
@@ -216,6 +240,7 @@ export async function runEngine(params: RunEngineParams): Promise<EngineResult> 
           // 至少应用一批；后续 hardCap 判断沿用真实 usage 校准，不能退回偏低的裸估算。
           { systemPrompt: currentSystemPrompt, tools: currentTools, force: true },
           abortSignal,
+          compactionRetry(),
         )
         if (compaction.batchesApplied > 0) {
           lastObservedContextTokens = undefined
@@ -267,6 +292,9 @@ export async function runEngine(params: RunEngineParams): Promise<EngineResult> 
           beforeAttempt: async (requestAdapter, requestModel) => {
             assertToolMessageIntegrity(messages)
             if (!options.drainExternalInputs) return
+            const beforeAdapter = adapter
+            const beforeOptions = options
+            const beforeGeneration = appliedConfigGeneration
             const protectedIds = new Set<string>()
             for (;;) {
               const drained = options.drainExternalInputs!()
@@ -283,8 +311,10 @@ export async function runEngine(params: RunEngineParams): Promise<EngineResult> 
               if (options.disableCompaction || !contextManager.shouldCompact(messages, {
                 lastObservedContextTokens, messageCountAtObservation, systemPrompt: currentSystemPrompt, tools: currentTools,
               })) break
-              const compacted = await compactInPlace(messages, contextManager, requestAdapter, { ...options, model: requestModel },
-                { systemPrompt: currentSystemPrompt, tools: currentTools, force: true, protectedMessageIds: protectedIds }, abortSignal)
+              const activeAdapter = adapter !== beforeAdapter ? adapter : requestAdapter
+              const activeModel = options !== beforeOptions ? options.model : requestModel
+              const compacted = await compactInPlace(messages, contextManager, activeAdapter, { ...options, model: activeModel },
+                { systemPrompt: currentSystemPrompt, tools: currentTools, force: true, protectedMessageIds: protectedIds }, abortSignal, compactionRetry())
               if (compacted.batchesApplied > 0) lastObservedContextTokens = undefined
               refreshMessagesRef()
               if (!compacted.ok) {
@@ -295,22 +325,17 @@ export async function runEngine(params: RunEngineParams): Promise<EngineResult> 
             requestEstimatedTokens = contextManager.estimateStaticPromptTokens(currentSystemPrompt, currentTools)
               + contextManager.estimateTotalTokens(messages)
             assertToolMessageIntegrity(messages)
-          },
-          onRetry: (event) => {
-            if (options.onLiveProgress) {
-              options.onLiveProgress({
-                type: 'llm_retry',
-                retryMode: event.retryMode,
-                elapsedMs: event.elapsedMs,
-                delayMs: event.delayMs,
-                turn: totalTurns + 1,                  // 即将开始的这一轮
-                attempt: event.attempt,
-                maxAttempts: event.maxAttempts,
-                source: event.source,
-                error: formatError(event.error),
-              })
+            if (adapter !== beforeAdapter || options !== beforeOptions || appliedConfigGeneration !== beforeGeneration) {
+              return {
+                adapter,
+                model: options.model,
+                maxTokens: options.maxTokens,
+                thinking: options.thinking,
+                ...(appliedConfigGeneration !== undefined ? { appliedGeneration: appliedConfigGeneration } : {}),
+              }
             }
           },
+          onRetry: emitRetryProgress,
           onStreamDiagnostic: options.onStreamDiagnostic,
         })
         llmCallMs = Date.now() - llmStartedAtMs
@@ -325,7 +350,7 @@ export async function runEngine(params: RunEngineParams): Promise<EngineResult> 
           'content' in message && (typeof message.content === 'string' ? message.content.trim().length > 0 : message.content.length > 0))
         if (!options.disableCompaction && isContextWindowError(error, nonEmptyInput)) {
           const compacted = await compactInPlace(messages, contextManager, adapter, options,
-            { systemPrompt: currentSystemPrompt, tools: currentTools, force: true }, abortSignal)
+            { systemPrompt: currentSystemPrompt, tools: currentTools, force: true }, abortSignal, compactionRetry())
           if (compacted.batchesApplied > 0) {
             lastObservedContextTokens = undefined
             refreshMessagesRef()
@@ -493,6 +518,7 @@ export async function runEngine(params: RunEngineParams): Promise<EngineResult> 
               options,
               { systemPrompt: currentSystemPrompt, tools: currentTools, force: true },
               abortSignal,
+              compactionRetry(),
             )
             if (compaction.batchesApplied > 0) {
               lastObservedContextTokens = undefined
@@ -930,6 +956,7 @@ async function compactInPlace(
     readonly protectedMessageIds?: ReadonlySet<string>
   },
   abortSignal?: AbortSignal,
+  retry?: CompactionRetryOptions,
 ): Promise<CompactionOutcome> {
   const startedAtMs = Date.now()
   const beforeCount = messages.length
@@ -940,6 +967,20 @@ async function compactInPlace(
   try {
     const fixedTokens = contextManager.estimateStaticPromptTokens(request.systemPrompt, request.tools)
     const assembly = options.prepareCompaction?.(messages, fixedTokens, adapter)
+    const wrapAdapter = assembly?.wrapAdapter
+    const onConfigChanged = retry?.onConfigChanged
+      ? async () => {
+          const update = await retry.onConfigChanged!()
+          if (!update) return undefined
+          return wrapAdapter && update.adapter
+            ? { ...update, adapter: wrapAdapter(update.adapter) }
+            : update
+        }
+      : undefined
+    const compactionRetry: CompactionRetryOptions = {
+      ...retry,
+      ...(onConfigChanged ? { onConfigChanged } : {}),
+    }
     const target = {
       kind: 'fit_hard_cap' as const,
       hardCapTokens: contextManager.getHardCapTokens(),
@@ -958,6 +999,7 @@ async function compactInPlace(
         } },
         target, adapter: assembly.adapter ?? adapter, model: options.model,
         onRequestLifecycle: options.onRequestLifecycle ? (event) => options.onRequestLifecycle!(event, 'compaction') : undefined,
+        ...compactionRetry,
         ...(abortSignal ? { signal: abortSignal } : {}),
       })
       : await contextManager.compactBuiltinMessages({
@@ -965,6 +1007,7 @@ async function compactInPlace(
         mainRequestFixedTokens: fixedTokens,
         protectedMessageIds: request.protectedMessageIds,
         onRequestLifecycle: options.onRequestLifecycle ? (event) => options.onRequestLifecycle!(event, 'compaction') : undefined,
+        ...compactionRetry,
         ...(abortSignal ? { signal: abortSignal } : {}),
         onBatchApplied: applyMessages,
       })

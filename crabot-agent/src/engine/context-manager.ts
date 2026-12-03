@@ -66,6 +66,15 @@ export interface IncrementalCompactionResult {
   readonly cause?: unknown
 }
 
+export interface CompactionRetryOptions {
+  readonly configChangedSignal?: AbortSignal
+  readonly subscribeConfigChanged?: (listener: () => void) => () => void
+  readonly configGeneration?: () => number
+  readonly initialConfigGeneration?: number
+  readonly onConfigChanged?: () => Promise<import('./llm-adapter-types.js').LLMConfigSwap | void>
+  readonly onRetry?: import('./llm-adapter-types.js').LLMStreamParams['onRetry']
+}
+
 /**
  * shouldCompact 的触发上下文。spec: 2026-07-21-agent-token-efficiency-design.md 改动 3。
  *
@@ -402,7 +411,7 @@ export class ContextManager {
     readonly onBatchApplied?: CompactionProfile['onBatchApplied']
     readonly protectedMessageIds?: ReadonlySet<string>
     readonly onRequestLifecycle?: import('./llm-adapter-types.js').LLMStreamParams['onRequestLifecycle']
-  }): Promise<IncrementalCompactionResult> {
+  } & CompactionRetryOptions): Promise<IncrementalCompactionResult> {
     const state = this.projectBuiltinState(args.messages)
     const latestInput = [...state.history].reverse().find(message => message.role === 'user' && 'content' in message)
     const protectedMessageIds = new Set(args.protectedMessageIds)
@@ -421,6 +430,12 @@ export class ContextManager {
       model: args.model,
       onRequestLifecycle: args.onRequestLifecycle,
       ...(args.signal ? { signal: args.signal } : {}),
+      ...(args.configChangedSignal ? { configChangedSignal: args.configChangedSignal } : {}),
+      ...(args.subscribeConfigChanged ? { subscribeConfigChanged: args.subscribeConfigChanged } : {}),
+      ...(args.configGeneration ? { configGeneration: args.configGeneration } : {}),
+      ...(args.initialConfigGeneration !== undefined ? { initialConfigGeneration: args.initialConfigGeneration } : {}),
+      ...(args.onConfigChanged ? { onConfigChanged: args.onConfigChanged } : {}),
+      ...(args.onRetry ? { onRetry: args.onRetry } : {}),
     })
     return result.batchesApplied === 0
       ? { ...result, messages: [...args.messages] }
@@ -435,7 +450,7 @@ export class ContextManager {
     readonly model: string
     readonly signal?: AbortSignal
     readonly onRequestLifecycle?: import('./llm-adapter-types.js').LLMStreamParams['onRequestLifecycle']
-  }): Promise<IncrementalCompactionResult> {
+  } & CompactionRetryOptions): Promise<IncrementalCompactionResult> {
     if (args.profile.immutableMessageIds) {
       args = { ...args, profile: { ...args.profile, protectedMessageIds: new Set([
         ...args.profile.protectedMessageIds ?? [], ...args.profile.immutableMessageIds,
@@ -446,9 +461,41 @@ export class ContextManager {
       return { state: args.state, messages: this.materializeCompactionState(args.state, args.profile),
         batchesApplied: 0, consumedMessages: 0, failedReason: '系统指令与工具固定开销超过上下文容量，请修正模型窗口配置' }
     }
-    const result = await this.compactBatches(args)
+    const runtime = {
+      adapter: args.adapter,
+      model: args.model,
+      appliedConfigGeneration: args.initialConfigGeneration ?? args.configGeneration?.(),
+    }
+    const onConfigChanged = args.onConfigChanged
+      ? async (): Promise<import('./llm-adapter-types.js').LLMConfigSwap | void> => {
+          const nextGeneration = args.configGeneration?.()
+          const update = await args.onConfigChanged!()
+          if (nextGeneration !== undefined) runtime.appliedConfigGeneration = nextGeneration
+          if (!update) return undefined
+          if ((update.adapter && update.adapter !== runtime.adapter)
+            || (update.model !== undefined && update.model !== runtime.model)) {
+            this.resetTokenEstimate()
+          }
+          if (update.adapter) runtime.adapter = update.adapter
+          if (update.model !== undefined) runtime.model = update.model
+          // Keep compaction summaries free of main-turn maxTokens / thinking parameters.
+          return {
+            ...(update.adapter ? { adapter: update.adapter } : {}),
+            ...(update.model !== undefined ? { model: update.model } : {}),
+          }
+        }
+      : undefined
+    const retryParams = (): CompactionRetryOptions => ({
+      ...(args.configChangedSignal ? { configChangedSignal: args.configChangedSignal } : {}),
+      ...(args.subscribeConfigChanged ? { subscribeConfigChanged: args.subscribeConfigChanged } : {}),
+      ...(args.configGeneration ? { configGeneration: args.configGeneration } : {}),
+      ...(runtime.appliedConfigGeneration !== undefined ? { initialConfigGeneration: runtime.appliedConfigGeneration } : {}),
+      ...(onConfigChanged ? { onConfigChanged } : {}),
+      ...(args.onRetry ? { onRetry: args.onRetry } : {}),
+    })
+    const result = await this.compactBatches({ ...args, runtime, retryParams })
     if (args.target.kind !== 'fit_hard_cap' || !result.failedReason || result.aborted || result.cause) return result
-    return this.recoverCapacity(args, result)
+    return this.recoverCapacity({ ...args, runtime, retryParams }, result)
   }
 
   private async compactBatches(args: {
@@ -459,8 +506,10 @@ export class ContextManager {
     readonly model: string
     readonly signal?: AbortSignal
     readonly onRequestLifecycle?: import('./llm-adapter-types.js').LLMStreamParams['onRequestLifecycle']
+    readonly runtime: { adapter: LLMAdapter; model: string }
+    readonly retryParams: () => CompactionRetryOptions
   }): Promise<IncrementalCompactionResult> {
-    const { profile, target, adapter, model, signal } = args
+    const { profile, target, signal, runtime, retryParams } = args
     let state = this.copyState(args.state)
     let messages = this.materializeCompactionState(state, profile)
     let batchesApplied = 0
@@ -550,12 +599,13 @@ export class ContextManager {
 
         let response
         try {
-          response = await callNonStreaming(adapter, {
+          response = await callNonStreaming(runtime.adapter, {
             messages: [createUserMessage(candidate.prompt)],
             systemPrompt: profile.summarySystemPrompt,
             tools: [],
-            model,
+            model: runtime.model,
             onRequestLifecycle: args.onRequestLifecycle,
+            ...retryParams(),
             ...(signal ? { signal } : {}),
           })
         } catch (error) {
@@ -643,10 +693,10 @@ export class ContextManager {
 
   /** Only entered after ordinary safe-group compaction cannot make progress. */
   private async recoverCapacity(
-    args: Parameters<ContextManager['compactIncrementally']>[0],
+    args: Parameters<ContextManager['compactBatches']>[0],
     previous: IncrementalCompactionResult,
   ): Promise<IncrementalCompactionResult> {
-    const { profile, adapter, model, signal, target } = args
+    const { profile, signal, target, runtime, retryParams } = args
     if (target.kind !== 'fit_hard_cap' || hasDanglingToolUse(previous.messages)) return previous
     let result = previous
     const apply = async (state: CompactionState, consumed: number): Promise<void> => {
@@ -665,7 +715,7 @@ export class ContextManager {
         const state = result.state
         const history = state.history.slice(region.start, region.end)
         const source = this.buildSummaryPrompt(region.start === 0 ? state.previousSummary : undefined, history, profile)
-        const summary = await this.reduceOversizedText(source, profile, adapter, model, signal, args.onRequestLifecycle)
+        const summary = await this.reduceOversizedText(source, profile, runtime, retryParams, signal, args.onRequestLifecycle)
         const summaryMessage = createAssistantMessage([{ type: 'text', text: profile.summaryMessagePrefix + summary }], 'end_turn')
         const next: CompactionState = region.start === 0
           ? { ...state, previousSummary: summary, history: state.history.slice(region.end) }
@@ -676,7 +726,7 @@ export class ContextManager {
       if (result.state.previousSummary
         && this.estimateCompactionStateTokens(result.state, profile) > target.hardCapTokens) {
         await apply({ ...result.state, previousSummary: await this.reduceOversizedText(
-          result.state.previousSummary, profile, adapter, model, signal, args.onRequestLifecycle,
+          result.state.previousSummary, profile, runtime, retryParams, signal, args.onRequestLifecycle,
         ) }, 0)
       }
       // Protected input stays in its original role and position. Only its working body is shortened.
@@ -729,7 +779,11 @@ export class ContextManager {
   }
 
   private async reduceOversizedText(
-    source: string, profile: CompactionProfile, adapter: LLMAdapter, model: string, signal?: AbortSignal,
+    source: string,
+    profile: CompactionProfile,
+    runtime: { adapter: LLMAdapter; model: string },
+    retryParams: () => CompactionRetryOptions,
+    signal?: AbortSignal,
     onRequestLifecycle?: import('./llm-adapter-types.js').LLMStreamParams['onRequestLifecycle'],
   ): Promise<string> {
     const ceiling = Math.floor(this.maxContextTokens * SUMMARY_INPUT_BUDGET_RATIO / this.tokenEstimateRatio)
@@ -743,9 +797,9 @@ export class ContextManager {
         if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
         const fragment = source.slice(position, position + length)
         try {
-          const response = await callNonStreaming(adapter, { messages: [createUserMessage(render(fragment))],
-            systemPrompt: profile.summarySystemPrompt, tools: [], model, onRequestLifecycle,
-            ...(signal ? { signal } : {}) })
+          const response = await callNonStreaming(runtime.adapter, { messages: [createUserMessage(render(fragment))],
+            systemPrompt: profile.summarySystemPrompt, tools: [], model: runtime.model, onRequestLifecycle,
+            ...retryParams(), ...(signal ? { signal } : {}) })
           const text = response.content.filter((b): b is { type: 'text'; text: string } => b.type === 'text').map(b => b.text).join('')
           if (response.stopReason !== 'max_tokens' && text.trim().length > 0
             && text.length < summary.length + fragment.length) {

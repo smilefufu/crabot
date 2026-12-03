@@ -108,7 +108,10 @@ export interface AssistantTextConsumer {
 export interface LLMStreamParams {
   readonly createTextConsumer?: () => AssistantTextConsumer
   /** Runs outside provider retry handling; may update messages before each actual attempt. */
-  readonly beforeAttempt?: (adapter: LLMAdapter, model: string) => void | Promise<void>
+  readonly beforeAttempt?: (
+    adapter: LLMAdapter,
+    model: string,
+  ) => (LLMConfigSwap & { readonly appliedGeneration?: number }) | void | Promise<(LLMConfigSwap & { readonly appliedGeneration?: number }) | void>
   readonly onRequestLifecycle?: (event: LLMRequestEvent) => void
   readonly messages: EngineMessage[]
   readonly systemPrompt: string
@@ -239,13 +242,7 @@ async function withStreamConsumptionRetry(
   // 总尝试仍有界（≤ 2×(maxRetries+1)）。新 provider 的 429 计数独立起算。
   let configSwitchBudget = 0
 
-  const applyConfigChange = async (): Promise<void> => {
-    const nextGeneration = params.configGeneration?.()
-    const update = await params.onConfigChanged?.()
-    appliedGeneration = nextGeneration
-    configSwitchBudget = Math.min(configSwitchBudget + 1, maxRetries)
-    generic429Count = 0
-    if (!update) return
+  const applySwap = (update: LLMConfigSwap): void => {
     if (update.adapter) currentAdapter = update.adapter
     const next = { ...currentRequestParams } as { model: string; maxTokens?: number; thinking?: LLMThinkingConfig }
     if (update.model !== undefined) next.model = update.model
@@ -261,6 +258,15 @@ async function withStreamConsumptionRetry(
     currentRequestParams = next
   }
 
+  const applyConfigChange = async (): Promise<void> => {
+    const nextGeneration = params.configGeneration?.()
+    const update = await params.onConfigChanged?.()
+    appliedGeneration = nextGeneration
+    configSwitchBudget = Math.min(configSwitchBudget + 1, maxRetries)
+    generic429Count = 0
+    if (update) applySwap(update)
+  }
+
   let lastError: unknown
   let attempt = 0
   let recoveryAttempt = 0
@@ -269,7 +275,12 @@ async function withStreamConsumptionRetry(
   for (;;) {
     if (params.signal?.aborted) throw new DOMException('Aborted', 'AbortError')
     const preparation = params.beforeAttempt?.(currentAdapter, currentRequestParams.model)
-    if (preparation) await preparation
+    const preparationSwap = preparation ? await preparation : undefined
+    if (preparationSwap) {
+      applySwap(preparationSwap)
+      if (preparationSwap.appliedGeneration !== undefined) appliedGeneration = preparationSwap.appliedGeneration
+      generic429Count = 0
+    }
     if (params.signal?.aborted) throw new DOMException('Aborted', 'AbortError')
     const attemptStart = Date.now()
     requestAttempt++
