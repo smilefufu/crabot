@@ -11,6 +11,7 @@ import type { LinuxExecutionSlots } from './execution-linux-slots.js'
 import type { LinuxExecutionResourceSupervisor } from './execution-linux-resource-supervisor.js'
 import type { LinuxExecutionResourceSlot } from './execution-opensandbox-types.js'
 import { ExecutionControlError } from './execution-control-protocol.js'
+import { executionSystemdDirectory } from './execution-systemd-shutdown.js'
 
 vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
 afterEach(() => { vi.restoreAllMocks() })
@@ -23,7 +24,9 @@ function fixture() {
     ['/sys/fs/cgroup' + group + '/pids.max', '64'], ['/sys/fs/cgroup' + group + '/cpu.max', '100000 100000'],
   ])
   const directories = new Set<string>(['/', '/volume/work'])
-  for (const value of ['/run/cqresources', '/volume', '/sys/fs/cgroup' + group]) for (let current = value; current !== '/'; current = path.dirname(current)) directories.add(current)
+  for (const value of ['/run/cqresources', '/volume', '/sys/fs/cgroup' + group, executionSystemdDirectory]) {
+    for (let current = value; current !== '/'; current = path.dirname(current)) directories.add(current)
+  }
   vi.spyOn(fs, 'realpathSync').mockImplementation(file => String(file))
   vi.spyOn(fs, 'lstatSync').mockImplementation(file => {
     const name = String(file)
@@ -33,6 +36,12 @@ function fixture() {
   })
   vi.spyOn(fs, 'statfsSync').mockImplementation(() => ({ blocks: 16n, bsize: BigInt(memory), files: 128n }) as fs.BigIntStatsFs)
   vi.spyOn(fs, 'mkdirSync').mockImplementation(value => { directories.add(String(value));return undefined })
+  vi.spyOn(fs, 'writeFileSync').mockImplementation((file, data, options) => {
+    const name = String(file)
+    expect(directories.has(path.dirname(name))).toBe(true)
+    expect(options).toEqual({ flag: 'wx', mode: 0o600 })
+    files.set(name, String(data))
+  })
   const descriptors = new Map<number, { bytes: Buffer; offset: number }>();let next = 10
   vi.spyOn(fs, 'openSync').mockImplementation(value => {
     const file = String(value)

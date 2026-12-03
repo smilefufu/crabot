@@ -132,10 +132,11 @@
 - 补上既有设计漏接线：worker task 进入 `closed` 时调用 `removeTerminalShellsByTask`，清该 task 名下终态 shell；7d GC 仍作兜底。
 - 定向验证：`workerBecameClosed` + `cleanupTerminalBackgroundForTask` 相关测试通过。未部署到本机 release 实例（实例此前已手工压库恢复）。
 
-### Harness 安全执行与资源治理：第一关已测，后端未定
+### Harness 安全执行与资源治理（2026-12-03，Linux ARM64 Git 链路已验收）
 
-- [架构草案](crabot-docs/superpowers/specs/2026-11-21-harness-sandbox-and-resource-governance-design.md)覆盖宿主变更门禁、知情例外、实例总预算/弹性、普通人/专家可用性和持久文件交接；正式协议和产品执行策略尚未修改。
-- 2026-11-22 按用户所选独立本机 Linux VM 完成[第一关基础验证](crabot-docs/superpowers/research/2026-11-22-sandbox-qualification-phase1-results.md)：N 的基本资源/文件/合成桌面部分通过，但 work 整组 OOM 未通过；P 首次带 disk 配额创建被 Docker 拒绝后停止，资源/网络压力未测。42 项研究脚本测试通过，登记预算全部清零、VM 已 Stopped；真实 Crabot、动态弹性、Windows/Mac 和最终后端未定，未改现有业务 Docker 或连接事发机器。
+- Linux system mode 已接入受限 Root 控制服务、固定 Core、Agent 和 OpenSandbox。独立 ARM64 VM 已验证管理员批量启动、双实例真实 Git、原工作区文件交接及同次开机的 Root 服务恢复。较早的正式候选另通过整机重启恢复和自动启动。
+- 候选 `0.0.0-sandbox-arm64-20261203p40` 通过[热更新](crabot-docs/superpowers/specs/2026-12-03-sandbox-mcp-config-reload-design.md)和[创建失败回滚](crabot-docs/superpowers/specs/2026-12-03-opensandbox-failed-create-rollback-design.md)实测。两个 Git 域保留原进程和额度，未资格 HTTP MCP 发出零请求。已核实回滚的原域归还 1476395008 字节和 224 PIDs，新工作域实际复用，另一实例保持可用。
+- 管理后台已有本人保护状态、修复提示和重新核验。受管 shell、脚本计划、CLI、浏览器和桌面仍需逐个接通并验收。MCP 请求级并发、user mode 的默认开启及本人关闭、其余系统和架构的实际后端继续验证。磁盘限额和存储迁移暂缓，产品 PR 尚未提交。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）
 
