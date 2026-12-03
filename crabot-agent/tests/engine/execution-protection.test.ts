@@ -45,13 +45,19 @@ describe('execution-time protection', () => {
     expect(receipts[0].content).not.toContain('tool was not executed')
     expect(receipts[0].content).toContain('Do not automatically replay')
   })
-  it('rechecks after request preparation without contacting the Provider', async () => {
+  it('rechecks after request preparation swaps the Provider configuration', async () => {
     const policy = protection(), stream = vi.fn(success.stream)
+    const replacement = vi.fn(success.stream)
     await expect(callNonStreaming({ ...success, stream }, {
       messages: [createUserMessage('original input')], systemPrompt: '', model: 'fixture', tools: [],
-      assertExecutionProtectionReady: policy.verify, beforeAttempt: async () => policy.fail(),
+      assertExecutionProtectionReady: policy.verify,
+      beforeAttempt: async () => {
+        policy.fail()
+        return { adapter: { ...success, stream: replacement }, model: 'new fixture', appliedGeneration: 2 }
+      },
     })).rejects.toThrow('执行保护不可用')
     expect(stream).not.toHaveBeenCalled()
+    expect(replacement).not.toHaveBeenCalled()
   })
 
   it('does not prepare or dispatch a request cancelled during the protection check', async () => {

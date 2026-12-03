@@ -73,10 +73,12 @@ import {
   MANAGER_SUMMARY_MESSAGE_PREFIX as SUMMARY_MESSAGE_PREFIX,
   createManagerCompactionProfile,
   type CompactionProfile,
+  type CompactionRetryOptions,
   type CompactionState,
   type CompactionTarget,
   type IncrementalCompactionResult,
 } from '../engine/context-manager.js'
+import { formatError } from '../engine/error-utils.js'
 import { DEFAULT_MAX_CONTEXT_TOKENS } from '../engine/query-loop.js'
 import { REMOTE_IMAGE_PREFETCH_TIMEOUT_MS, GroupInboundImageProjection, collectInboundImages, injectInboundImages, pruneImageRefs, readImageFileSync, stripToolResultImages, toImageBlock, type ManagerImageRef } from './image-vision.js'
 import { fetchRemoteImage } from '../agent/media-resolver.js'
@@ -404,6 +406,7 @@ interface ManagerCompactionRequest {
   readonly adapter: LLMAdapter
   readonly model: string
   readonly protectedTail: ReadonlyArray<EngineMessage>
+  readonly retry?: CompactionRetryOptions
 }
 
 export class ManagerLoop {
@@ -1595,6 +1598,12 @@ export class ManagerLoop {
 
     let state = initialState
     let historyState = withoutProtectedTail(state, protectedTail.length)
+    let episodeModel: {
+      readonly adapter: LLMAdapter
+      readonly model: string
+      readonly thinking?: import('../engine/llm-adapter-types.js').LLMThinkingConfig
+      readonly configGeneration?: number
+    } = { adapter, model, thinking, configGeneration: initialConfigGeneration }
 
     const wakeDecision = decideCompaction({
       policy,
@@ -1611,9 +1620,11 @@ export class ManagerLoop {
         contextManager,
         profile: compactionProfile,
         target: { kind: 'fit_hard_cap', hardCapTokens: policy.hardCapTokens },
-        adapter,
-        model,
+        adapter: episodeModel.adapter,
+        model: episodeModel.model,
         protectedTail,
+        initialConfigGeneration: episodeModel.configGeneration,
+        onModelSwapped: (next) => { episodeModel = next },
       })
       historyState = withoutProtectedTail(state, protectedTail.length)
     }
@@ -1648,12 +1659,6 @@ export class ManagerLoop {
     const tailMessages: EngineMessage[] = injectedTail?.messages ?? baseTailMessages
     const originalsById: ReadonlyMap<string, EngineMessage> = injectedTail?.originals ?? new Map()
 
-    let episodeModel: {
-      readonly adapter: LLMAdapter
-      readonly model: string
-      readonly thinking?: import('../engine/llm-adapter-types.js').LLMThinkingConfig
-      readonly configGeneration?: number
-    } = { adapter, model, thinking, configGeneration: initialConfigGeneration }
     const delegationReview = this.createEpisodeDelegationReview(episodeId)
     let attempt = await this.runAttempt(episodeId, state, tailMessages, episodeModel.adapter, episodeModel.model, {
       thinking: episodeModel.thinking,
@@ -2409,15 +2414,69 @@ export class ManagerLoop {
     }
   }
 
+  private recordRetryProgress(
+    episodeId: string,
+    event: Extract<import('../engine/types.js').LiveProgressEvent, { type: 'llm_retry' }>,
+  ): void {
+    const now = this.deps.now().toISOString()
+    this.deps.traceWriter?.appendSpan(episodeId, {
+      span_id: `retry-${randomUUID()}`, parent_span_id: `root-${episodeId}`,
+      type: 'decision', status: 'completed', started_at: now, ended_at: now,
+      details: { kind: 'llm_retry', ...event },
+    })
+    this.deps.onLlmRetry?.(event)
+  }
+
   /** 共享压缩器 + context_assembly span：只记录计数/耗时/结果，不存摘要全文（§6.5）。 */
   private async applyFoldWithSpan(
-    args: ManagerCompactionRequest & { readonly episodeId: string },
+    args: ManagerCompactionRequest & {
+      readonly episodeId: string
+      readonly initialConfigGeneration?: number
+      readonly onModelSwapped?: (next: {
+        readonly adapter: LLMAdapter
+        readonly model: string
+        readonly thinking?: import('../engine/llm-adapter-types.js').LLMThinkingConfig
+        readonly configGeneration?: number
+      }) => void
+    },
   ): Promise<ManagerSessionState> {
     const { episodeId, decision } = args
     const writer = this.deps.traceWriter
     const startedAt = new Date().toISOString()
+    const retry: CompactionRetryOptions = {
+      subscribeConfigChanged: this.deps.onRuntimeConfigApplied,
+      configGeneration: this.deps.runtimeConfigAppliedGeneration,
+      initialConfigGeneration: args.initialConfigGeneration ?? this.deps.runtimeConfigAppliedGeneration?.(),
+      onConfigChanged: async () => {
+        const nextGeneration = this.deps.runtimeConfigAppliedGeneration?.()
+        const rawAdapter = this.deps.adapter()
+        const nextModel = this.deps.model()
+        const nextThinking = this.deps.thinking?.()
+        args.onModelSwapped?.({
+          adapter: rawAdapter,
+          model: nextModel,
+          ...(this.deps.thinking ? { thinking: nextThinking } : {}),
+          ...(nextGeneration !== undefined ? { configGeneration: nextGeneration } : {}),
+        })
+        return {
+          adapter: this.observeAdapter(episodeId, rawAdapter, 'compaction'),
+          model: nextModel,
+        }
+      },
+      onRetry: (event) => this.recordRetryProgress(episodeId, {
+        type: 'llm_retry',
+        retryMode: event.retryMode,
+        elapsedMs: event.elapsedMs,
+        delayMs: event.delayMs,
+        turn: 1,
+        attempt: event.attempt,
+        maxAttempts: event.maxAttempts,
+        source: event.source,
+        error: formatError(event.error),
+      }),
+    }
     try {
-      const applied = await this.applyFold({ ...args, adapter: this.observeAdapter(episodeId, args.adapter, 'compaction') })
+      const applied = await this.applyFold({ ...args, adapter: this.observeAdapter(episodeId, args.adapter, 'compaction'), retry })
       if (writer && this.currentTraceId === episodeId) {
         const endedAt = new Date().toISOString()
         writer.appendSpan(episodeId, {
@@ -2490,6 +2549,7 @@ export class ManagerLoop {
       target: args.target,
       adapter: args.adapter,
       model: args.model,
+      ...(args.retry ?? {}),
     })
     if (result.aborted) {
       throw result.cause instanceof Error ? result.cause : new Error('上下文压缩已中止')
@@ -2762,6 +2822,7 @@ export class ManagerLoop {
           state: { protectedHead: [], previousSummary: state.rollingSummary,
             history: raw, protectedTail: [] },
           adapter: this.observeAdapter(episodeId, currentAdapter, 'compaction'),
+          wrapAdapter: (nextAdapter) => this.observeAdapter(episodeId, nextAdapter, 'compaction'),
           profile: createManagerCompactionProfile({
             preferredKeepRecent: this.deps.policy.keepRecent,
             mainRequestFixedTokens: fixedTokens,
@@ -2921,13 +2982,7 @@ export class ManagerLoop {
       },
       onLiveProgress: (event) => {
         if (event.type !== 'llm_retry') return
-        const now = this.deps.now().toISOString()
-        this.deps.traceWriter?.appendSpan(episodeId, {
-          span_id: `retry-${randomUUID()}`, parent_span_id: `root-${episodeId}`,
-          type: 'decision', status: 'completed', started_at: now, ended_at: now,
-          details: { kind: 'llm_retry', ...event },
-        })
-        this.deps.onLlmRetry?.(event)
+        this.recordRetryProgress(episodeId, event)
       },
       // LLM 重试期间配置热切换（spec 2026-08-30-llm-retry-config-hotreload）：
       // onRuntimeConfigApplied 在 agentConfig 原子替换完成后触发 → 唤醒重试 sleep；
