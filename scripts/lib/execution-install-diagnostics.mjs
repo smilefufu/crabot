@@ -19,8 +19,10 @@ const repairs = {
   preflight: '检查当前选中的完整 system 发行、systemd/cgroup v2、AppArmor、宿主资源预留及原维护停机证明。',
 }
 const serverManagementRepair = '检查 crabot-execution-server.service 是否持续运行、私有管理网络和固定鉴权接口是否真实应答。'
+const controlPublicationRepair = '在等待期限内未能认证可信控制入口。请先核对实际发布情况和控制服务日志，再继续原操作。'
 const reasons = {
   server_management_unavailable: serverManagementRepair,
+  service_unverified: controlPublicationRepair,
   host_mount_namespace_unverified: '初始化器不在可核验的宿主挂载 namespace。请在服务器普通宿主管理员终端/脚本执行原安装命令，不在隔离挂载环境重试。',
   host_namespace_unverified: '原 host-netns/host-netns.json 无法核验。请检查 root 私有只读引用及当前 boot/Core/profile 绑定；保留原记录，不自动补建。',
   host_reserve_insufficient: '宿主剩余容量不满足本发行的资源预留。请管理员选择匹配容量的完整发行或释放其它占用后重试。',
@@ -64,6 +66,7 @@ const bootRepairs = {
 }
 const bootReasons = {
   server_management_unavailable: serverManagementRepair,
+  service_unverified: controlPublicationRepair,
   boot_persistent_state_unverified: '持久材料与原准备记录不一致，请核对原文件和对应摘要。',
   boot_engine_storage_unverified: '原专用引擎存储身份无法确认，请核对已安装数据目录的实际挂载、归属和权限。',
   boot_backend_unverified: '专用引擎的遗留容器或镜像没有通过核验。',

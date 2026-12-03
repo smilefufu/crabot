@@ -87,6 +87,31 @@ export function executionHostCpuCount(list) {
   if (!Number.isSafeInteger(count) || count <= 0) fail('host_reserve_unverified')
   return count
 }
+
+/** Successful systemd activation may precede publication of the authenticated Root socket. */
+export async function waitForExecutionControlPublication(open, assertCurrent, {
+  now = () => performance.now(), wait = ms => new Promise(resolve => setTimeout(resolve, ms)),
+} = {}) {
+  const deadline = now() + 45_000
+  for (;;) {
+    assertCurrent()
+    const remaining = Math.floor(deadline - now())
+    if (remaining <= 0) fail('service_unverified')
+    let client
+    try {
+      client = await open(Math.min(1000, remaining))
+    } catch {
+      await wait(Math.min(250, Math.max(0, deadline - now())))
+      continue
+    }
+    try {
+      assertCurrent()
+      if (now() > deadline) fail('service_unverified')
+      return
+    } finally { client.close() }
+  }
+}
+
 function stat(file) {
   const s = fs.statSync(file, { bigint: true })
   return { dev: s.dev.toString(), inode: s.ino.toString() }
@@ -566,24 +591,12 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances) 
     // One explicit infrastructure start, never a business replay or an automatic retry loop.
     stage = 'control_start'
     await run('/usr/bin/systemctl', ['start', executionUnitNames.control], 90000)
-    if (recoverInstances) {
-      const { connectExecutionStartup } = await import('../../crabot-core/dist/execution-startup-client.js')
-      const deadline = performance.now() + 45000
-      for (;;) {
-        try {
-          const client = await connectExecutionStartup('/run/crabot-execution-startup', native.inspectPeerCredentials,
-            { inFlight: 1, frameBytes: 8192, pendingBytes: 16392, requestMs: 1000 })
-          client.close()
-          break
-        } catch {
-          if (performance.now() >= deadline) fail('service_unverified')
-          await new Promise(resolve => setTimeout(resolve, 250))
-        }
-      }
-    }
+    const { connectExecutionStartup } = await import('../../crabot-core/dist/execution-startup-client.js')
+    await waitForExecutionControlPublication(requestMs => connectExecutionStartup('/run/crabot-execution-startup',
+      native.inspectPeerCredentials, { inFlight: 1, frameBytes: 8192, pendingBytes: 16392, requestMs }), assert)
     console.log(recoverInstances
       ? '[crabot-execution] 本次开机恢复收据已核验，正式控制入口已发布。'
-      : '[crabot-execution] 平台首次准备已完成；正式控制服务已请求启动，业务仍须逐项核验。')
+      : '[crabot-execution] 平台首次准备已完成，正式控制入口已核验。可以继续开通实例。')
     return result
   } catch (error) {
     if (error && typeof error === 'object' && Object.isExtensible(error)) error.install_step ??= stage

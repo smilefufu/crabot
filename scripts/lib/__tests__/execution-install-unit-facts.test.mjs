@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { executionHostCpuCount, parseExecutionInstallUnitFacts } from '../system-execution-prepare.mjs'
+import { executionHostCpuCount, parseExecutionInstallUnitFacts, waitForExecutionControlPublication } from '../system-execution-prepare.mjs'
+import { executionInstallDiagnostic } from '../execution-install-diagnostics.mjs'
 
 test('counts the real host CPU set rather than the boot helper quota', () => {
   assert.equal(executionHostCpuCount('0-3\n'), 4)
@@ -40,4 +41,41 @@ for (const [label, output] of [
   ['reload needed', slice.replace('NeedDaemonReload=no', 'NeedDaemonReload=yes')],
 ]) test('refuses slice with ' + label, () => {
   assert.throws(() => parseExecutionInstallUnitFacts('crabot-execution.slice', output))
+})
+
+test('waits for an authenticated control socket after systemd has started the service', async () => {
+  let now = 0, checks = 0, closed = false
+  const observed = []
+  await waitForExecutionControlPublication(async requestMs => {
+    observed.push([now, requestMs])
+    if (now === 0) throw new Error('publication not yet present')
+    return { close() { closed = true } }
+  }, () => { checks++ }, { now: () => now, wait: async delay => { now += delay } })
+  assert.deepEqual(observed, [[0, 1000], [250, 1000]])
+  assert.equal(checks, 3)
+  assert.equal(closed, true)
+})
+
+test('fails at the original publication deadline and directs the administrator to the control log', async () => {
+  let now = 0, checks = 0
+  const observed = []
+  await assert.rejects(waitForExecutionControlPublication(async requestMs => {
+    observed.push(requestMs)
+    now += requestMs
+    throw new Error('unverified socket')
+  }, () => { if (++checks === 1) now += 44_995 }, { now: () => now, wait: async delay => { now += delay } }),
+  { code: 'CRABOT_EXECUTION_INSTALL_UNVERIFIED', install_reason: 'service_unverified' })
+  assert.deepEqual(observed, [5])
+  const diagnostic = executionInstallDiagnostic({ install_step: 'control_start', install_reason: 'service_unverified' }, '/opt/crabot')
+  assert.match(diagnostic, /可信控制入口/)
+  assert.match(diagnostic, /journalctl -u crabot-execution\.service/)
+})
+
+test('rejects a changed installation binding even after connecting and closes the observation', async () => {
+  let checks = 0, closed = false
+  const stale = new Error('current release changed')
+  await assert.rejects(waitForExecutionControlPublication(async () => ({ close() { closed = true } }), () => {
+    if (++checks === 2) throw stale
+  }), error => error === stale)
+  assert.equal(closed, true)
 })
