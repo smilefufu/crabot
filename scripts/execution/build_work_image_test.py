@@ -107,6 +107,12 @@ class WorkImageTests(unittest.TestCase):
                     self.assertEqual(config['config']['Labels']['org.crabot.workload.core'], result['source_core_id'])
                     self.assertEqual(len(item['Layers']), 2)
                     with tarfile.open(fileobj=output.extractfile(item['Layers'][-1]), mode='r:') as layer:
+                        for alias in ('opt/crabot-runtime/bin/python', 'usr/bin/python3'):
+                            entry = layer.getmember(alias)
+                            self.assertTrue(entry.isfile(), alias)
+                            self.assertEqual(entry.mode, 0o755)
+                            self.assertEqual(layer.extractfile(entry).read(),
+                                             b'#!/bin/sh\nexec /opt/crabot-runtime/python "$@"\n')
                         self.assertEqual(layer.getmember('usr/bin/Xvfb').mode, 0o755)
                         self.assertEqual(layer.extractfile('usr/share/X11/xkb/rules/evdev').read(), b'fixed layout')
                         self.assertEqual(layer.extractfile('usr/share/doc/display/copyright').read(), b'display license')

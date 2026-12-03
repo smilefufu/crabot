@@ -50,6 +50,11 @@ def add(tar, name, *, data=None, file=None, mode=0o644, link=None, directory=Fal
     tar.addfile(info, io.BytesIO(data) if data is not None else None)
 
 
+def add_runtime_launcher(tar, alias, target):
+    command = shlex.quote('/' + PREFIX + '/' + target)
+    add(tar, alias, data=f'#!/bin/sh\nexec {command} "$@"\n'.encode(), mode=0o755)
+
+
 def display_files(directory, architecture):
     packages = json.loads(Path(__file__).with_name('display-packages.json').read_bytes())['packages'][architecture]
     triplet, machine = DISPLAY_ARCHES[architecture]
@@ -162,16 +167,15 @@ def build(core, base_archive, output, display_packages):
             if name not in ('node', 'python', 'uv', 'bash', 'git', 'rg') or target not in files or PREFIX + '/bin/' + name in directories or 'bin/' + name in files:
                 raise ValueError('invalid or conflicting runtime command')
             alias = PREFIX + '/bin/' + name
-            if name == 'git':
-                # The bundled Git wrapper locates its runtime relative to argv[0].
-                command = shlex.quote('/' + PREFIX + '/' + target)
-                add(tar, alias, data=f'#!/bin/sh\nexec {command} "$@"\n'.encode(), mode=0o755)
+            if name in ('git', 'python'):
+                # These bundled wrappers locate support files relative to their invoked path.
+                add_runtime_launcher(tar, alias, target)
             else:
                 add(tar, alias, link='../' + target, mode=0o777)
         if 'bridge' in files or PREFIX + '/bridge' in directories:
             raise ValueError('bridge path conflict')
         add(tar, PREFIX + '/bridge', link='crabot-core/dist', mode=0o777)
-        add(tar, 'usr/bin/python3', link='/' + PREFIX + '/' + runtime['executables']['python'], mode=0o777)
+        add_runtime_launcher(tar, 'usr/bin/python3', runtime['executables']['python'])
     layer_sha = checksum(layer)
     with tarfile.open(base_archive, 'r:') as source:
         members = source.getmembers()
