@@ -12,7 +12,7 @@ import { createRequestId, ClientError } from 'crabot-client'
 import { ChatSnapshotController, useServerScope, getServerScope } from '../../services/server-state'
 import { isDesktop } from '../../services/desktop-host'
 
-const STARTUP_GRACE_MS = 15_000
+const STARTUP_GRACE_MS = 30_000
 
 export function chatConnectionLabel(
   status: ConnectionStatus,

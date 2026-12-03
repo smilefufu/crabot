@@ -123,6 +123,9 @@ export class TraceStore {
   /** 历史索引可用：同步模式恒为 true，后台构建完成（含失败）后也置 true。 */
   private historicalIndexReady: boolean
   private historyIndexPromise?: Promise<void>
+  private deferredBuiltinReconciled = false
+  /** 本进程启动后创建或接管的 trace/episode ID，后台历史扫描绝不将其误收口。 */
+  private readonly sessionCreatedTraceIds = new Set<string>()
   /** 延迟裁决的全局 running 快照项；历史索引完成后按归档状态收口。 */
   private readonly deferredRunningSnapshot = new Map<string, 'legacy' | 'builtin'>()
   /** 索引从归档新载入的 running manager episode：只存在于归档、首次 flush 前崩溃的场景。 */
@@ -146,7 +149,7 @@ export class TraceStore {
     this.historicalIndexReady = !(persistDir && deferHistoricalIndex)
     if (persistDir) {
       fs.mkdirSync(persistDir, { recursive: true })
-      this.recoverTraceLog()
+      this.recoverTraceLog(deferHistoricalIndex)
       if (!deferHistoricalIndex) this.rebuildIndex()
       this.loadResumableCheckpoints()
       this.loadRunningTraces(deferHistoricalIndex)
@@ -308,7 +311,10 @@ export class TraceStore {
         const wasRunning = resident?.status === 'running'
         this.loadManagerEpisode(episode)
         // 只存在于归档的 running episode（首次 15s flush 前崩溃）必须进入二次收口候选。
-        if (episode.status === 'running' && !wasRunning) this.indexedArchivedRunningEpisodeIds.add(episode.trace_id)
+        if (episode.status === 'running' && !wasRunning) {
+          this.indexedArchivedRunningEpisodeIds.add(episode.trace_id)
+          this.log?.ensureActive(episode.trace_id, episode.started_at)
+        }
       }
     }
   }
@@ -441,7 +447,7 @@ export class TraceStore {
         trace.ended_at = now.toISOString()
         trace.duration_ms = now.getTime() - new Date(trace.started_at).getTime()
         trace.outcome = { summary: '[已被 resume 接管，见新 trace]' }
-        this.persistTrace(trace)
+        this.appendTraceEnd(trace, 'completed')
       }
     }
     this.resumableCheckpoints.delete(taskId)
@@ -466,6 +472,7 @@ export class TraceStore {
     const trace = this.traces.get(entry.traceId)
     if (!trace) return null
     this.resumableCheckpoints.delete(taskId)
+    this.sessionCreatedTraceIds.add(trace.trace_id)
     return trace
   }
 
@@ -481,6 +488,7 @@ export class TraceStore {
     trace.ended_at = undefined
     trace.duration_ms = undefined
     trace.outcome = undefined
+    this.sessionCreatedTraceIds.add(trace.trace_id)
     this.traces.set(trace.trace_id, trace)
     if (!this.order.includes(trace.trace_id)) this.order.push(trace.trace_id)
     this.refreshTraceIndexFromMemory(trace)
@@ -496,8 +504,9 @@ export class TraceStore {
         const now = new Date()
         trace.status = 'failed'
         trace.ended_at = now.toISOString()
+        trace.duration_ms = now.getTime() - new Date(trace.started_at).getTime()
         trace.outcome = { summary: '[interrupted: agent restarted, not resumed]' }
-        this.persistTrace(trace)
+        this.appendTraceEnd(trace, 'failed')
       }
     }
     this.consumeResumableCheckpoint(taskId)
@@ -529,17 +538,28 @@ export class TraceStore {
     }
   }
 
-  /** 把重启遗留的 running trace 收口为 interrupted 并落盘（同步启动与延迟索引共用）。 */
-  private finalizeInterruptedTrace(trace: AgentTrace, now: Date): void {
+  /** 把重启遗留的 running trace 收口为 interrupted 并追加 trace_end 落盘。 */
+  private finalizeInterruptedTrace(
+    trace: AgentTrace,
+    now: Date,
+    options: { cacheInMemory?: boolean; refreshIndex?: boolean } = {},
+  ): void {
+    const { cacheInMemory = true, refreshIndex = true } = options
+    const beforeCount = trace.spans.length
     this.appendInterruptedToolResults(trace, now.toISOString())
+    for (const span of trace.spans.slice(beforeCount)) {
+      this.appendLog(trace, { type: 'span_upsert', span })
+    }
     trace.status = 'failed'
     if (!trace.ended_at) {
       trace.ended_at = now.toISOString()
       trace.duration_ms = now.getTime() - new Date(trace.started_at).getTime()
+    } else if (trace.duration_ms === undefined) {
+      trace.duration_ms = new Date(trace.ended_at).getTime() - new Date(trace.started_at).getTime()
     }
     if (!trace.outcome) trace.outcome = { summary: '[interrupted: agent restarted]' }
-    this.traces.set(trace.trace_id, trace)
-    this.persistTrace(trace)
+    if (cacheInMemory) this.traces.set(trace.trace_id, trace)
+    this.appendTraceEnd(trace, 'failed', refreshIndex)
   }
 
   /**
@@ -706,18 +726,43 @@ export class TraceStore {
   }
 
   /** Startup pass over v4 files: fold unfinished traces so resume/interrupted handling sees them. */
-  private recoverTraceLog(): void {
-    for (const file of this.log?.files() ?? []) {
+  private recoverTraceLog(deferHistoricalIndex = false): void {
+    if (!this.log) return
+    const activeEntries = this.log.activeFiles()
+    const activeReady = this.log.isActiveIndexReady()
+    let files: string[]
+    let shouldMarkReady = false
+    if (activeReady) {
+      files = activeEntries.map((entry) => entry.file)
+    } else if (!deferHistoricalIndex) {
+      files = Array.from(new Set([...activeEntries.map((entry) => entry.file), ...this.log.files()]))
+      shouldMarkReady = true
+    } else {
+      const recent = this.log.recentFiles(2)
+      files = Array.from(new Set([...activeEntries.map((entry) => entry.file), ...recent.files]))
+      shouldMarkReady = !recent.hasOlderDates
+    }
+    const activeRefByFile = new Map(activeEntries.map((entry) => [entry.file, entry.refFile]))
+    for (const file of files) {
       try {
-        if (this.log!.ended(file).ended) continue
-        const folded = this.log!.foldFile(file)
-        if (!folded) continue
+        if (this.log.ended(file).ended) {
+          const refFile = activeRefByFile.get(file)
+          if (refFile) this.log.removeActiveRef(refFile)
+          continue
+        }
+        const folded = this.log.foldFile(file)
+        if (!folded) {
+          const refFile = activeRefByFile.get(file)
+          if (refFile && !this.log.hasHeader(file)) this.log.removeActiveRef(refFile)
+          continue
+        }
         if (folded.kind === 'manager_episode') {
           const episode = folded.trace as ManagerEpisodeTrace
           if (!this.managerEpisodes.has(episode.trace_id)) {
             this.loadManagerEpisode(episode)
             this.indexedArchivedRunningEpisodeIds.add(episode.trace_id)
           }
+          this.log.ensureActive(episode.trace_id, episode.started_at)
           continue
         }
         const trace = folded.trace as AgentTrace
@@ -726,10 +771,12 @@ export class TraceStore {
           this.traces.set(trace.trace_id, trace)
           this.order.push(trace.trace_id)
           this.deferredBuiltinTraces.add(trace.trace_id)
+          this.log.ensureActive(trace.trace_id, trace.started_at)
         } else if (trace.resume_checkpoint && trace.related_task_id) {
           this.resumableCheckpoints.set(trace.related_task_id, { traceId: trace.trace_id, checkpoint: trace.resume_checkpoint })
           this.traces.set(trace.trace_id, trace)
           this.order.push(trace.trace_id)
+          this.log.ensureActive(trace.trace_id, trace.started_at)
         } else {
           this.finalizeInterruptedTrace(trace, new Date())
         }
@@ -738,6 +785,7 @@ export class TraceStore {
           error instanceof Error ? error.message : String(error))
       }
     }
+    if (shouldMarkReady) this.log.markActiveIndexReady()
   }
 
   private indexFoldedTrace(filePath: string, replace: boolean): void {
@@ -756,9 +804,28 @@ export class TraceStore {
     if (trace.related_task_id) this.addToTaskIndex(trace.related_task_id, trace.trace_id)
   }
 
+  private shouldHealHistoricalTrace(trace: AgentTrace): boolean {
+    if (this.sessionCreatedTraceIds.has(trace.trace_id)) return false
+    if (this.traces.has(trace.trace_id)) return false
+    if (this.activeTraceWriters.has(trace.trace_id) || this.idleBuiltinTraces.has(trace.trace_id)) return false
+    for (const entry of this.resumableCheckpoints.values()) {
+      if (entry.traceId === trace.trace_id) return false
+    }
+    if (this.deferBuiltinRecovery && trace.trigger.type === 'task' && !trace.related_task_id && !this.deferredBuiltinReconciled) {
+      this.traces.set(trace.trace_id, trace)
+      if (!this.order.includes(trace.trace_id)) this.order.push(trace.trace_id)
+      this.deferredBuiltinTraces.add(trace.trace_id)
+      this.log?.ensureActive(trace.trace_id, trace.started_at)
+      return false
+    }
+    return true
+  }
+
   private async foldHistoricalTraceLogs(episodes: Map<string, ManagerEpisodeTrace>): Promise<TraceIndexEntry[]> {
     const entries: TraceIndexEntry[] = []
     for (const filePath of this.log?.files() ?? []) {
+      if (!fs.existsSync(filePath)) continue
+      const initiallyEnded = this.log!.ended(filePath).ended
       const folded = await this.log!.foldFileChunked(filePath)
       // 后台索引必须让出事件循环：v4 每 trace 一个文件，连续同步折叠会阻塞
       // 健康检查 RPC；大文件内部另由 foldFileChunked 分片让出。
@@ -770,8 +837,12 @@ export class TraceStore {
         continue
       }
       const trace = folded.trace as AgentTrace
+      if (!initiallyEnded && fs.existsSync(filePath) && !this.log!.ended(filePath).ended && this.shouldHealHistoricalTrace(trace)) {
+        this.finalizeInterruptedTrace(trace, new Date(), { cacheInMemory: false, refreshIndex: false })
+      }
       entries.push(this.traceToIndexEntry(trace, path.relative(this.persistDir!, filePath), 0))
     }
+    this.log?.markActiveIndexReady()
     return entries
   }
 
@@ -914,6 +985,7 @@ export class TraceStore {
     // Ring Buffer：超出容量时淘汰最旧的
     this.evictHistory()
 
+    this.sessionCreatedTraceIds.add(trace.trace_id)
     this.traces.set(trace.trace_id, trace)
     this.order.push(trace.trace_id)
     if (this.log) {
@@ -963,6 +1035,7 @@ export class TraceStore {
     delete trace.duration_ms
     delete trace.outcome
     if (reopen) this.persistTrace(trace, true)
+    this.sessionCreatedTraceIds.add(traceId)
     this.traces.set(traceId, trace)
     if (!this.order.includes(traceId)) this.order.push(traceId)
     this.activeTraceWriters.add(traceId)
@@ -979,6 +1052,7 @@ export class TraceStore {
   }
 
   reconcileDeferredBuiltinTraces(): void {
+    this.deferredBuiltinReconciled = true
     for (const id of this.deferredBuiltinTraces) {
       const trace = this.traces.get(id)
       if (!trace) continue
@@ -1045,6 +1119,17 @@ export class TraceStore {
       patch: { status, ended_at: span.ended_at, duration_ms: span.duration_ms, details: span.details } })
   }
 
+  private appendTraceEnd(trace: AgentTrace, status: 'completed' | 'failed', refreshIndex = true): void {
+    const totalUsage = aggregateUsage(trace.spans)
+    if (totalUsage) {
+      trace.total_usage = totalUsage
+    }
+    this.appendLog(trace, { type: 'trace_end', status, ended_at: trace.ended_at!, duration_ms: trace.duration_ms ?? 0,
+      ...(trace.outcome ? { outcome: trace.outcome } : {}), ...(trace.total_usage ? { total_usage: trace.total_usage } : {}) })
+    this.log?.close(trace.trace_id, trace.started_at)
+    if (refreshIndex) this.refreshTraceIndexFromMemory(trace)
+  }
+
   endTrace(
     traceId: string,
     status: 'completed' | 'failed',
@@ -1060,15 +1145,7 @@ export class TraceStore {
     if (outcome) {
       trace.outcome = outcome
     }
-    const totalUsage = aggregateUsage(trace.spans)
-    if (totalUsage) {
-      trace.total_usage = totalUsage
-    }
-
-    this.appendLog(trace, { type: 'trace_end', status, ended_at: trace.ended_at!, duration_ms: trace.duration_ms,
-      ...(trace.outcome ? { outcome: trace.outcome } : {}), ...(trace.total_usage ? { total_usage: trace.total_usage } : {}) })
-    this.log?.close(traceId, trace.started_at)
-    this.refreshTraceIndexFromMemory(trace)
+    this.appendTraceEnd(trace, status)
     this.activeTraceWriters.delete(traceId)
     this.idleBuiltinTraces.delete(traceId)
   }
@@ -1461,10 +1538,17 @@ export class TraceStore {
   /** 活跃日志超阈值时截断旧记录；checkpoint 与 seq 不变，resume 不受影响。 */
   private compactActiveTraceLogs(): void {
     if (!this.log) return
-    for (const file of this.log.files()) {
+    const candidates: Array<{ file: string; refFile?: string }> = this.log.isActiveIndexReady()
+      ? this.log.activeFiles()
+      : this.log.files().map((file) => ({ file }))
+    for (const { file, refFile } of candidates) {
       try {
         const state = this.log.ended(file)
-        if (state.ended || state.size < TraceStore.COMPACT_THRESHOLD_BYTES) continue
+        if (state.ended) {
+          if (refFile) this.log.removeActiveRef(refFile)
+          continue
+        }
+        if (state.size < TraceStore.COMPACT_THRESHOLD_BYTES) continue
         const date = path.basename(path.dirname(file))
         this.log.compact(path.basename(file, '.jsonl'), date, TraceStore.COMPACT_TAIL_BYTES)
       } catch (error) {
@@ -1765,6 +1849,7 @@ export class TraceStore {
     }
     // 先落盘成功才进内存索引（严格路径），保证「disk 可枚举」这一协议不变量。
     this.appendManagerLog(episode, { type: 'trace_start', kind: 'manager_episode', trace: episode }, true)
+    this.sessionCreatedTraceIds.add(traceId)
     this.managerEpisodes.set(traceId, episode)
     this.managerEpisodeDates.set(traceId, episode.started_at.slice(0, 10))
     this.runningManagerEpisodeIds.add(traceId)
@@ -1996,6 +2081,7 @@ export class TraceStore {
       if (!resumable) {
         this.appendManagerLog(episode, { type: 'trace_end', status: 'failed', ended_at: endedAt,
           duration_ms: episode.duration_ms, outcome: episode.outcome })
+        this.log?.close(episode.trace_id, episode.started_at)
         this.runningManagerEpisodeIds.delete(id)
         this.trackFinishedManagerEpisode(id)
       }

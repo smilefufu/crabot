@@ -73,16 +73,13 @@ async function main(): Promise<void> {
       // Keep the registered management/recovery surface alive and retry in this exact runtime.
       // Ingress remains 503 and health remains unhealthy until one attempt completes readiness.
       console.error('Core Agent cutover is pending recovery:', error)
-      const retryTimer = setInterval(() => {
-        admin.completeCoreAgentCutover()
-          .then(() => {
-            clearInterval(retryTimer)
-            void admin.reconcileRunningModuleConfigs()
-            console.log('Admin core Agent cutover recovery completed')
-          })
-          .catch((retryError) => console.error('Core Agent cutover retry failed:', retryError))
-      }, 5_000)
-      retryTimer.unref?.()
+      admin.scheduleCoreAgentCutoverRetry({
+        retryDelayMs: 5_000,
+        onRecovered: () => {
+          void admin.reconcileRunningModuleConfigs()
+          console.log('Admin core Agent cutover recovery completed')
+        },
+      })
     }
   } catch (error) {
     console.error('Failed to start Admin module:', error)

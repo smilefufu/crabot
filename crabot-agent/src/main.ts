@@ -107,6 +107,7 @@ async function main(): Promise<void> {
     agent.startManagerStackReconciliation()
     agent.startMcpConnections()
     agent.startTraceIndexBackground()
+    agent.startWorkerImplementationDetection()
     console.log('Unified Agent module started successfully')
     console.log(`- Module ID: ${config.module_id}`)
     console.log(`- Port: ${config.port}`)

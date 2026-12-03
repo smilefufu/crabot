@@ -236,4 +236,48 @@ describe('append-only trace log', () => {
     fs.writeFileSync(emptyFile, '', 'utf-8')
     expect(new TraceLog(root).lastSeq('t-empty', started_at)).toBe(0)
   })
+
+  it('tracks _active refs, .active-ready, outcome_patch, and cleans invalid refs', () => {
+    expect(log.isActiveIndexReady()).toBe(false)
+    // Does not create traces-v4 directory eagerly when absent.
+    log.markActiveIndexReady()
+    expect(fs.existsSync(path.join(root, 'traces-v4'))).toBe(false)
+
+    log.start('t-1', started_at, 'agent', trace())
+    expect(log.isActiveIndexReady()).toBe(true)
+    expect(log.activeFiles().map((entry) => entry.traceId)).toEqual(['t-1'])
+
+    log.append('t-1', started_at, { type: 'trace_end', status: 'completed', ended_at: started_at })
+    expect(log.activeFiles()).toEqual([])
+
+    log.append('t-1', started_at, { type: 'outcome_patch', outcome: { summary: 'patched after end' } })
+    expect(log.activeFiles()).toEqual([])
+
+    log.ensureActive('t-1', started_at)
+    expect(log.activeFiles().map((entry) => entry.traceId)).toEqual(['t-1'])
+    log.remove(log.file('t-1', started_at))
+    expect(log.activeFiles()).toEqual([])
+
+    const activeDir = path.join(root, 'traces-v4', '_active')
+    fs.mkdirSync(activeDir, { recursive: true })
+    fs.writeFileSync(path.join(activeDir, 'escape.ref'), JSON.stringify({ file: '../outside.jsonl' }))
+    fs.writeFileSync(path.join(activeDir, 'broken.ref'), '{bad json')
+    fs.writeFileSync(path.join(activeDir, 'missing.ref'), JSON.stringify({ file: '2026-11-16/missing.jsonl' }))
+    expect(log.activeFiles()).toEqual([])
+    expect(fs.readdirSync(activeDir)).toEqual([])
+  })
+
+  it('recentFiles(days) filters UTC date directories and reports hasOlderDates', () => {
+    log.start('t-old', '2026-11-10T01:02:03.000Z', 'agent', { ...trace(), trace_id: 't-old', started_at: '2026-11-10T01:02:03.000Z' })
+    log.start('t-yest', '2026-11-15T01:02:03.000Z', 'agent', { ...trace(), trace_id: 't-yest', started_at: '2026-11-15T01:02:03.000Z' })
+    log.start('t-today', '2026-11-16T01:02:03.000Z', 'agent', { ...trace(), trace_id: 't-today', started_at: '2026-11-16T01:02:03.000Z' })
+
+    const recent2 = log.recentFiles(2, new Date('2026-11-16T08:00:00.000Z'))
+    expect(recent2.hasOlderDates).toBe(true)
+    expect(recent2.files.map((f) => path.basename(f, '.jsonl')).sort()).toEqual(['t-today', 't-yest'])
+
+    const recent10 = log.recentFiles(10, new Date('2026-11-16T08:00:00.000Z'))
+    expect(recent10.hasOlderDates).toBe(false)
+    expect(recent10.files.map((f) => path.basename(f, '.jsonl')).sort()).toEqual(['t-old', 't-today', 't-yest'])
+  })
 })
