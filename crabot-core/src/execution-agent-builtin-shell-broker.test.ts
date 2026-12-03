@@ -88,4 +88,3 @@ it('does not claim cleanup until Root confirms the exact original execution', as
   expect(await f.call({ operation: 'reconcile', domain })).toEqual({ stopped: true })
   expect(f.rpc.call).toHaveBeenLastCalledWith({ method: 'stop_domain', domain_id: domainId })
 })
-

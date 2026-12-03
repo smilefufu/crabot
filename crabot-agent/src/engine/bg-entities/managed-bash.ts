@@ -179,4 +179,3 @@ export async function runManagedShellWithGrace(opts: RunShellWithGraceOpts, rpc:
     if (!detached) await dispose().catch(() => {})
   }
 }
-

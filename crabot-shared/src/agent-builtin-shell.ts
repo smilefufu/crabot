@@ -82,4 +82,3 @@ export function parseAgentBuiltinShellRequest(value: unknown): AgentBuiltinShell
       return invalid()
   }
 }
-

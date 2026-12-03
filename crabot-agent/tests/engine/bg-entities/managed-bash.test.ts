@@ -97,4 +97,3 @@ it('rejects a sibling or unqualified directory before any domain request', async
   expect(result.output).toContain('工作区')
   expect(f.rpc).not.toHaveBeenCalled()
 })
-
