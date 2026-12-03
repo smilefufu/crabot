@@ -2,7 +2,7 @@ import { spawn } from 'child_process'
 import type { HookDefinition, HookInput, HookResult, InternalHandlerContext } from './types'
 import { getInternalHandler } from './internal-handlers'
 import { buildChildEnv } from '../core/runtime-env.js'
-import { assertExecutionProtection } from '../engine/execution-protection.js'
+import { assertExecutionProtection, assertHostExecutionAllowed } from '../engine/execution-protection.js'
 
 const DEFAULT_TIMEOUT_SECONDS = 30
 
@@ -27,6 +27,7 @@ export async function executeCommandHook(
     return handler(input, context)
   }
 
+  assertHostExecutionAllowed()
   // Execute shell command
   const timeoutMs = (hook.timeout ?? DEFAULT_TIMEOUT_SECONDS) * 1000
   const inputJson = JSON.stringify(input)

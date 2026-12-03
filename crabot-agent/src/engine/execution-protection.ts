@@ -1,3 +1,11 @@
+import path from 'node:path'
+
+const coreRoot = path.resolve(__dirname, '../../..')
+
+export function assertHostExecutionAllowed(): void {
+  require('../../../scripts/lib/system-host-execution.cjs').assertHostExecutionAllowed(coreRoot)
+}
+
 /** Local refusal; never a Provider outage or a reason for lossy context recovery. */
 export class ExecutionProtectionError extends Error {
   readonly cause: unknown

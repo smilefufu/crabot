@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { runHostProcess } from '../../src/engine/host-process'
+import * as protection from '../../src/engine/execution-protection'
 import { resolveBashPath } from '../../src/utils/resolve-bash-path'
 
 const bashPath = resolveBashPath()
@@ -29,6 +30,24 @@ describe('runHostProcess', () => {
 
     const nonzero = await shell('exit 7')
     expect(nonzero).toMatchObject({ kind: 'exit', exitCode: 7 })
+  })
+
+  it('rejects an unqualified host launch before the child can write a result', async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'crabot-host-refusal-'))
+    temporaryPaths.push(directory)
+    const marker = path.join(directory, 'ran')
+    const gate = vi.spyOn(protection, 'assertHostExecutionAllowed').mockImplementation(() => { throw new Error('execution protection denied') })
+    try {
+      const result = await runHostProcess({
+        argv: [process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'started')`],
+        limits: { timeoutMs: 1000, stdoutBytes: 1024, stderrBytes: 1024 },
+      })
+      expect(result).toMatchObject({ kind: 'spawn_error', message: 'execution protection denied' })
+      await expect(fs.access(marker)).rejects.toMatchObject({ code: 'ENOENT' })
+      expect(gate).toHaveBeenCalledOnce()
+    } finally {
+      gate.mockRestore()
+    }
   })
 
   it('terminates the entire process group on timeout and leaves later calls usable', async () => {
