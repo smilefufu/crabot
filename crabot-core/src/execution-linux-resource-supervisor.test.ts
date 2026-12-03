@@ -460,6 +460,16 @@ describe('durable bounded native resource supervisor', () => {
     expect(objects.verifyHelperLaunch).toHaveBeenCalledTimes(2)
     expect(f.commands.filter(call=>call.file==='/usr/bin/systemd-run')).toHaveLength(1)
   })
+  it('retires an undispatched preparation when capacity is still unavailable after recovery',async()=>{
+    const f=fixture(),objects={inventory:vi.fn(),verify:vi.fn(async()=>{}),
+      verifyHelperLaunch:vi.fn(()=>{throw new ExecutionControlError('CAPACITY_WAIT')}),
+      recoverIdleHelperCache:vi.fn(async()=>true)}
+    const supervisor=f.open(undefined,objects as unknown as LinuxExecutionObjectCapacity)
+    await expect(supervisor.run(f.record,'activate')).rejects.toThrow('CAPACITY_WAIT')
+    expect(objects.verifyHelperLaunch).toHaveBeenCalledTimes(2)
+    expect(f.json(f.dispatchFile)).toMatchObject({phase:'retired',helper_invocation_id:null,observed_result:null})
+    expect(f.commands.some(call=>call.file==='/usr/bin/systemd-run')).toBe(false)
+  })
   it('can observe a locally unstarted assignment at B but never imports that knowledge into a restored unknown lease',async()=>{
     const f=fixture(),supervisor=f.open()
     await supervisor.verifyUnstarted(f.record)

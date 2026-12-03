@@ -73,7 +73,7 @@ const argumentsFor=(s:LinuxExecutionObjectScope)=>['show',s.parent,...properties
 export class LinuxExecutionObjectCapacity {
   private original?:LinuxExecutionObjectCapacityProfile
   private nextHelperCapacityDiagnosticAt=0
-  private helperCacheReclaiming=false
+  private helperCacheRecovery?:Promise<boolean>
   private nextHelperCacheReclaimAt=0
   constructor(private readonly state:string,private readonly assertOwner:()=>void=()=>{}) {}
 
@@ -94,7 +94,7 @@ export class LinuxExecutionObjectCapacity {
   /** Observe the object about to be created while retaining the full in-helper reserve. */
   verifyHelperLaunch(pending:ReadonlyArray<string>):void {
     const p=this.profile()
-    if(this.helperCacheReclaiming||pending.length>=p.max_helpers)full()
+    if(this.helperCacheRecovery||pending.length>=p.max_helpers)full()
     let additional=1
     for(const unit of pending) {
       if(!/^crabot-resource-[a-f0-9]{32}\.service$/.test(unit))invalid()
@@ -108,8 +108,10 @@ export class LinuxExecutionObjectCapacity {
   }
 
   async recoverIdleHelperCache(pending:ReadonlyArray<string>):Promise<boolean> {
+    if(pending.length)return false
+    if(this.helperCacheRecovery)return this.helperCacheRecovery
     const now=performance.now()
-    if(pending.length||this.helperCacheReclaiming||now<this.nextHelperCacheReclaimAt)return false
+    if(now<this.nextHelperCacheReclaimAt)return false
     const p=this.profile(),check={scope:p.helpers,reserve:0}
     const group='/sys/fs/cgroup'+p.helpers.cgroup_path
     const sample=()=>{this.assertOwner();return this.kernel(check)}
@@ -118,9 +120,8 @@ export class LinuxExecutionObjectCapacity {
       &&fields(read(group+'/cgroup.events',128),' ').get('populated')==='0'
     const before=sample()
     if(hasRoom(before)||!canReclaim(before))return false
-    this.helperCacheReclaiming=true
     this.nextHelperCacheReclaimAt=now+helperReclaimIntervalMs
-    try {
+    const recovery=(async()=>{
       await this.observe([check])
       let handle
       try { handle=await fs.promises.open(group+'/memory.reclaim',fs.constants.O_WRONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK) }
@@ -147,7 +148,9 @@ export class LinuxExecutionObjectCapacity {
         if(performance.now()>=until)return false
         await new Promise<void>(resolve=>setTimeout(resolve,helperReclaimPollMs))
       }
-    } finally { this.helperCacheReclaiming=false }
+    })().finally(()=>{this.helperCacheRecovery=undefined})
+    this.helperCacheRecovery=recovery
+    return recovery
   }
 
   private async observe(checks:Check[]):Promise<void> {

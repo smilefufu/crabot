@@ -164,7 +164,7 @@ describe('bounded Linux object capacity',()=>{
     expect(handle.write).not.toHaveBeenCalled()
     expect(handle.close).toHaveBeenCalledOnce()
   })
-  it('blocks concurrent helper dispatch until the original cache write has settled',async()=>{
+  it('keeps dispatch blocked while both preparations await the same cache recovery',async()=>{
     const f=fixture(),role=f.profile.helpers
     f.stats(role,0,6)
     f.files.set('/sys/fs/cgroup'+role.cgroup_path+'/cgroup.events','populated 0\nfrozen 0')
@@ -179,10 +179,18 @@ describe('bounded Linux object capacity',()=>{
     await vi.waitFor(()=>expect(finish).toBeTypeOf('function'))
     f.stats(role,0,0)
     expect(()=>f.capacity.verifyHelperLaunch([])).toThrow('CAPACITY_WAIT')
-    await expect(f.capacity.recoverIdleHelperCache([])).resolves.toBe(false)
-    finish()
-    await expect(pending).resolves.toBe(true)
+    const sibling=f.capacity.recoverIdleHelperCache([])
+    try {
+      expect(await Promise.race([sibling,Promise.resolve('waiting')])).toBe('waiting')
+      await expect(f.capacity.recoverIdleHelperCache(['crabot-resource-'+'c'.repeat(32)+'.service'])).resolves.toBe(false)
+    } finally {
+      finish()
+      await Promise.allSettled([pending,sibling])
+    }
+    await expect(Promise.all([pending,sibling])).resolves.toEqual([true,true])
     expect(open).toHaveBeenCalledOnce()
+    expect(write).toHaveBeenCalledOnce()
+    expect(handle.close).toHaveBeenCalledOnce()
     expect(()=>f.capacity.verifyHelperLaunch([])).not.toThrow()
   })
   it.each(['missing','duplicate','negative','unsafe','max','inode','boot','invocation','job','alias'] as const)('rejects unknown or changed %s facts',async reason=>{
