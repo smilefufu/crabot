@@ -432,10 +432,12 @@ describe('UnifiedAgent runtime config invalidation', () => {
     // onStart 给降级 Agent 挂退避 pull；无需任何 invalidation 事件即可自愈。
     agent.lspManager.start = vi.fn().mockResolvedValue(undefined)
     await agent.onStart()
-    await new Promise((resolve) => setTimeout(resolve, 1300))
+    await vi.waitFor(() => {
+      expect(agent.configRevision).toBe(2)
+      expect(agent.configAuthenticated).toBe(true)
+    }, { timeout: 4000 })
     expect(pull).toHaveBeenCalled()
     expect(agent.configStale).toBe(false)
-    expect(agent.configAuthenticated).toBe(true)
     expect(agent.agentConfig.system_prompt).toBe('healed')
     // worker 层必须真正建起来：roles 补齐、handler 安装，入口放开后不是残废状态。
     expect(agent.roles.has('worker')).toBe(true)
