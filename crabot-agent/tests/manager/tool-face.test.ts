@@ -14,6 +14,7 @@ import { VOICE_TOOL_NAMES, VOICE_FAMILY_DESCRIPTION } from '../../src/manager/to
  */
 import { describe, it, expect, vi } from 'vitest'
 import { executeToolBatches } from '../../src/engine/tool-orchestration'
+import { managedMcpParallelRead } from '../../src/agent/managed-mcp-calls.js'
 import { buildManagerToolFace, assertClosedToolFace, type ToolFaceDeps } from '../../src/manager/tools/tool-face'
 import { CRAB_MEMORY_MANAGER_TOOL_NAMES, createCrabMemoryServer } from '../../src/mcp/crab-memory'
 import { createCrabMessagingServer } from '../../src/mcp/crab-messaging'
@@ -789,6 +790,24 @@ describe('buildManagerToolFace', () => {
     expect(current.call).toHaveBeenCalledOnce()
     expect(call).not.toHaveBeenCalled()
     expect(buildManagerToolFace({ ...deps, externalMcpTools: [current] })).toEqual(restored)
+  })
+
+  it('keeps the managed Git read qualification through the Manager authorization wrapper', async () => {
+    let permitted = true
+    const call = vi.fn(async () => ({ output: 'qualified read', isError: false }))
+    const git = { name: 'mcp__git__git_log', description: 'read repository history', category: 'mcp_skill' as const,
+      inputSchema: { type: 'object' }, isReadOnly: true, [managedMcpParallelRead]: true, call }
+    const state = createManagerToolFaceState()
+    const deps = makeDeps({ faceState: state, candidatePermissions: permissions, externalMcpTools: [git],
+      authorizeExternalMcpTool: async () => permitted })
+    const face = buildManagerToolFace(deps)
+    await face.find(tool => tool.name === 'load_tool_family')!.call({ family: 'mcp__git' }, {})
+    const exposed = buildManagerToolFace(deps).find(tool => tool.name === git.name)!
+    expect(exposed.isReadOnly).toBe(true)
+    expect(await exposed.call({}, {})).toEqual({ output: 'qualified read', isError: false })
+    permitted = false
+    expect(await exposed.call({}, {})).toMatchObject({ isError: true, output: expect.stringContaining('PERMISSION_DENIED') })
+    expect(call).toHaveBeenCalledOnce()
   })
 
   it('外部 MCP 先按最低类别权限过滤，拒绝不安全 metadata，忽略只读 annotation', async () => {

@@ -17,7 +17,7 @@ import type { MCPServerConfig, ResolvedPermissions } from '../types.js'
 import { capWithMarker, truncateUtf8 } from '../engine/byte-cap.js'
 import { isManagedComputerUse } from './computer-use-owner.js'
 import { assertHostExecutionAllowed } from '../engine/execution-protection.js'
-import { ManagedMcpCallError } from './managed-mcp-calls.js'
+import { ManagedMcpCallError, managedMcpParallelRead } from './managed-mcp-calls.js'
 import { ManagedMcpTransport } from './managed-mcp-transport.js'
 
 /**
@@ -538,12 +538,13 @@ export class McpConnector {
             ...(mcpTool.outputSchema !== undefined ? { outputSchema: mcpTool.outputSchema } : {}),
           })
           digests.set(qualifiedName, digest)
-          tools.push(defineTool({
+          const parallelRead = catalogTransport instanceof ManagedMcpTransport && catalogTransport.allowsParallelRead(mcpTool.name)
+          const definition = defineTool({
             name: qualifiedName,
             category: mcpCategoryFor(serverName),
             description: mcpTool.description ?? '',
             inputSchema: mcpTool.inputSchema as Record<string, unknown>,
-            isReadOnly: catalogTransport instanceof ManagedMcpTransport && catalogTransport.allowsParallelRead(mcpTool.name),
+            isReadOnly: parallelRead,
             searchMetadata: { namespace: `mcp__${serverName}`, namespaceDescription: this.serverDescriptions.get(serverName) },
             traceMetadata: {
               mcp_server: serverName,
@@ -711,7 +712,9 @@ export class McpConnector {
                   traceMetadata: { mcp_status: error instanceof ManagedMcpCallError ? error.code : 'error' } }
               }
             },
-          }))
+          })
+          if (parallelRead) Object.assign(definition, { [managedMcpParallelRead]: true })
+          tools.push(definition)
         }
         catalogs.set(serverName, catalog)
       } catch (error) {

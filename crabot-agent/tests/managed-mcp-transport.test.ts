@@ -5,6 +5,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 import { ManagedMcpTransport } from '../src/agent/managed-mcp-transport.js'
+import { managedMcpParallelRead } from '../src/agent/managed-mcp-calls.js'
 import { McpConnector } from '../src/agent/mcp-connector.js'
 import { partitionToolCalls } from '../src/engine/tool-framework.js'
 
@@ -80,6 +81,8 @@ describe('managed MCP byte transport', () => {
       await connector.connectAll([{ name: 'git', command: 'node' }])
       const tools = connector.getAllTools(), log = tools.find(tool => tool.name === 'mcp__git__git_log')!
       const commit = tools.find(tool => tool.name === 'mcp__git__git_commit')!
+      expect(managedMcpParallelRead in log).toBe(callConcurrency === 2)
+      expect(managedMcpParallelRead in commit).toBe(false)
       const blocks = [log, log, commit].map((tool, index) => ({
         type: 'tool_use' as const, id: String(index), name: tool.name, input: {},
       }))

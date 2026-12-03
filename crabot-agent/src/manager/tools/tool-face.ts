@@ -19,6 +19,7 @@ import { defineTool } from '../../engine/index.js'
 import type { ToolDefinition, ToolCallResult } from '../../engine/index.js'
 import type { McpServer } from '../../mcp/mcp-helpers.js'
 import { mcpServerToToolDefinitions } from '../../agent/mcp-tool-bridge.js'
+import { managedMcpParallelRead } from '../../agent/managed-mcp-calls.js'
 import { CRAB_MEMORY_MANAGER_TOOL_NAMES } from '../../mcp/crab-memory.js'
 import { buildMessagingTools, createSendMessageChannelRepair } from '../../mcp/crab-messaging.js'
 import type {
@@ -568,7 +569,7 @@ function wrapExternalMcpTool(
     || serializedToolBytes(tool) > 64 * 1024) return undefined
   return authorizeTool({
     ...tool,
-    isReadOnly: false,
+    isReadOnly: tool.isReadOnly && managedMcpParallelRead in tool && tool[managedMcpParallelRead] === true,
     call: async (input, context) => {
       let allowed = false
       try {
