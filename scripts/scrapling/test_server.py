@@ -3,7 +3,7 @@ import inspect
 import os
 from pathlib import Path
 import tempfile
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import server
 import unittest
 from server import enforce_headless
@@ -57,7 +57,7 @@ class ManagedSandboxPolicyTest(unittest.TestCase):
         }), patch.object(server, "paired_linux_core", return_value=False), patch.object(server, "enable_managed_browser_sandbox") as enable:
             server.apply_browser_policy(upstream, "/fixed/chromium")
 
-        enable.assert_called_once_with(fixed_executable="/fixed/chromium")
+        enable.assert_called_once_with(fixed_executable="/fixed/chromium", managed_display=None)
         for method in vars(upstream).values():
             self.assertEqual(inspect.signature(method), inspect.signature(browser))
             self.assertTrue(asyncio.run(method()))
@@ -78,6 +78,39 @@ class ManagedSandboxPolicyTest(unittest.TestCase):
         for options in ({"executable_path": "/unqualified/browser"}, {"channel": "chrome"}):
             with self.assertRaisesRegex(Exception, "随发行的 Chromium"):
                 asyncio.run(guarded(chromium, **options))
+
+    def test_system_headed_launch_has_only_the_verified_display_and_keeps_the_sandbox(self):
+        async def launch(browser, **kwargs):
+            return kwargs
+
+        chromium = type("BrowserType", (), {"name": "chromium"})()
+        display = Mock()
+        display.client_environment.return_value = {"DISPLAY": ":99", "XAUTHORITY": "/tmp/private/Xauthority"}
+        guarded = server.enforce_browser_sandbox(launch, fixed_executable="/fixed/chromium", managed_display=display)
+        result = asyncio.run(guarded(chromium, headless=False, env={
+            "DISPLAY": ":17", "XAUTHORITY": "/unverified", "WAYLAND_DISPLAY": "wayland-0", "OTHER": "kept",
+        }, args=["--lang=zh"]))
+        self.assertEqual(result["env"], {"DISPLAY": ":99", "XAUTHORITY": "/tmp/private/Xauthority", "OTHER": "kept"})
+        self.assertEqual(result["args"], ["--lang=zh", "--ozone-platform=x11"])
+        self.assertEqual(result["executable_path"], "/fixed/chromium")
+        self.assertTrue(result["chromium_sandbox"])
+        for flag in ("--display=:17", "--ozone-platform=wayland", "--ozone-platform-hint=auto"):
+            with self.assertRaisesRegex(Exception, "受管桌面"):
+                asyncio.run(guarded(chromium, headless=False, args=[flag]))
+        display.client_environment.assert_called_once()
+        display.client_environment.side_effect = RuntimeError("MANAGED_DISPLAY_EXITED")
+        with self.assertRaisesRegex(RuntimeError, "MANAGED_DISPLAY_EXITED"):
+            asyncio.run(guarded(chromium, headless=False))
+
+    def test_explicit_headed_method_preserves_ordinary_headless_default_and_denies_cdp(self):
+        async def browser(headless=True, cdp_url=None):
+            return headless
+
+        guarded = enforce_headless(browser, managed_system=True, allow_headed=True)
+        self.assertTrue(asyncio.run(guarded()))
+        self.assertFalse(asyncio.run(guarded(headless=False)))
+        with self.assertRaisesRegex(Exception, "随发行的 Chromium"):
+            asyncio.run(guarded(headless=False, cdp_url="http://other.invalid"))
 
     @unittest.skipUnless(hasattr(os, 'getuid'), 'Unix package identity')
     def test_deb_identity_enables_guard_only_for_root_owned_fixed_package(self):

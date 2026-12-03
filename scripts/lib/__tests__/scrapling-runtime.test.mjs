@@ -18,7 +18,8 @@ async function fixture() {
 }
 async function builder(root, directory) {
   const files = {}
-  for (const name of ['python-launcher', 'node-launcher', 'chromium-launcher', 'server.py']) {
+  await fs.mkdir(join(directory, 'packages'))
+  for (const name of ['python-launcher', 'node-launcher', 'chromium-launcher', 'server.py', 'packages/crabot_managed_display.py']) {
     const body = Buffer.from(name)
     await fs.writeFile(join(directory, name), body)
     files[name] = { size: body.length, sha256: createHash('sha256').update(body).digest('hex') }
@@ -42,6 +43,11 @@ test('sealed runtime relocates; custom commands and nonbuiltin names preserve th
     assert.equal(runtime.resolveScraplingConfig(moved, '', { ...entry, is_builtin: false }, config), config)
     assert.equal(runtime.resolveScraplingConfig(moved, '', { ...entry, args: ['mcp', '--http'] }, config), config)
     const warm = await prepareRuntime(moved, { builder: () => { throw Error('must not download') } })
+    const display = join(warm.directory, 'packages/crabot_managed_display.py')
+    const source = await fs.readFile(display)
+    await fs.writeFile(display, Buffer.alloc(source.length))
+    assert.throws(() => runtime.loadRuntime(moved), /checksum.*crabot_managed_display/)
+    await fs.writeFile(display, source)
     await fs.writeFile(join(warm.directory, 'node-launcher'), 'damaged')
     assert.throws(() => runtime.loadRuntime(moved, { full: true }), /damaged|checksum/)
   } finally { await fs.rm(root, { recursive: true, force: true }); await fs.rm(moved, { recursive: true, force: true }) }

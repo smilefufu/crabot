@@ -15,6 +15,8 @@ import tempfile
 
 RUNTIME = Path(__file__).resolve().parent
 SYSTEM_BROWSER_TARGET_ERROR = "系统实例使用随发行的 Chromium。请移除自选浏览器或远程连接参数后重试。"
+SYSTEM_DISPLAY_TARGET_ERROR = "有头浏览器需要本人已核验的受管桌面。"
+DISPLAY_ENV = {"DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"}
 sys.path.insert(0, str(RUNTIME / "packages"))
 if sys.platform == "win32":
     site.addsitedir(str(RUNTIME / "packages"))  # 加载锁定 pywin32 的相对路径与 DLL bootstrap。
@@ -22,7 +24,7 @@ os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(RUNTIME / "browsers")
 
 
-def enforce_headless(method, *, managed_system=False):
+def enforce_headless(method, *, managed_system=False, allow_headed=False):
     signature = inspect.signature(method)
 
     @functools.wraps(method)
@@ -33,10 +35,11 @@ def enforce_headless(method, *, managed_system=False):
             raise ToolError(SYSTEM_BROWSER_TARGET_ERROR)
         # 显式 CDP 由远端拥有浏览器生命周期，保持上游语义。
         if not parameters.arguments.get("cdp_url"):
-            if parameters.arguments.get("headless") is False:
+            if parameters.arguments.get("headless") is False and not allow_headed:
                 from mcp.server.mcpserver.exceptions import ToolError
                 raise ToolError("This Crabot instance has no desktop; local Scrapling browsers require headless=true")
-            parameters.arguments["headless"] = True
+            if parameters.arguments.get("headless") is not False:
+                parameters.arguments["headless"] = True
         return await method(*parameters.args, **parameters.kwargs)
 
     return guarded
@@ -72,7 +75,7 @@ def paired_linux_core():
     return True
 
 
-def enforce_browser_sandbox(method, *, fixed_executable=None):
+def enforce_browser_sandbox(method, *, fixed_executable=None, managed_display=None):
     @functools.wraps(method)
     async def guarded(browser_type, *args, **kwargs):
         if browser_type.name == "chromium":
@@ -82,7 +85,8 @@ def enforce_browser_sandbox(method, *, fixed_executable=None):
                     from mcp.server.mcpserver.exceptions import ToolError
                     raise ToolError(SYSTEM_BROWSER_TARGET_ERROR)
                 kwargs["executable_path"] = fixed_executable
-            flags = [str(flag).partition("=")[0] for flag in kwargs.get("args") or ()]
+            arguments = list(kwargs.get("args") or ())
+            flags = [str(flag).partition("=")[0] for flag in arguments]
             if kwargs.get("chromium_sandbox") is False or any(
                 flag in ("--no-sandbox", "--single-process")
                 or (flag.startswith("--disable-") and "sandbox" in flag and flag != "--disable-setuid-sandbox")
@@ -91,32 +95,46 @@ def enforce_browser_sandbox(method, *, fixed_executable=None):
                 from mcp.server.mcpserver.exceptions import ToolError
                 raise ToolError("受管桌面浏览器必须启用 Chromium 沙箱，不能传入关闭沙箱的选项。")
             kwargs["chromium_sandbox"] = True
+            if fixed_executable is not None and kwargs.get("headless") is False:
+                if managed_display is None or any(flag in ("--display", "--ozone-platform", "--ozone-platform-hint") for flag in flags):
+                    from mcp.server.mcpserver.exceptions import ToolError
+                    raise ToolError(SYSTEM_DISPLAY_TARGET_ERROR)
+                original_env = kwargs.get("env")
+                if original_env is None:
+                    original_env = os.environ
+                env = {name: value for name, value in original_env.items() if name not in DISPLAY_ENV}
+                kwargs["env"] = {**env, **managed_display.client_environment()}
+                kwargs["args"] = [*arguments, "--ozone-platform=x11"]
         return await method(browser_type, *args, **kwargs)
     guarded._crabot_managed_sandbox = True
     return guarded
 
 
-def enable_managed_browser_sandbox(*, fixed_executable=None):
+def enable_managed_browser_sandbox(*, fixed_executable=None, managed_display=None):
     from playwright.async_api import BrowserType as PlaywrightBrowserType
     from patchright.async_api import BrowserType as PatchrightBrowserType
     for browser_type in (PlaywrightBrowserType, PatchrightBrowserType):
         for name in ("launch", "launch_persistent_context"):
             method = getattr(browser_type, name)
             if not getattr(method, "_crabot_managed_sandbox", False):
-                setattr(browser_type, name, enforce_browser_sandbox(method, fixed_executable=fixed_executable))
+                setattr(browser_type, name, enforce_browser_sandbox(method, fixed_executable=fixed_executable, managed_display=managed_display))
 
 
-def apply_browser_policy(upstream, bundled_executable):
+def apply_browser_policy(upstream, bundled_executable, *, managed_display=None):
     system_requested = os.environ.get("CRABOT_SCRAPLING_SYSTEM") == "1"
     managed_system = sys.platform == "linux" and system_requested
+    if managed_display is not None and not managed_system:
+        raise RuntimeError("MANAGED_DISPLAY_UNQUALIFIED_PLATFORM")
     if managed_system or paired_linux_core():
-        enable_managed_browser_sandbox(fixed_executable=bundled_executable if managed_system else None)
+        enable_managed_browser_sandbox(fixed_executable=bundled_executable if managed_system else None, managed_display=managed_display)
     headless = system_requested or (
         sys.platform == "linux" and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
     )
     if headless:
         for name in ("open_session", "fetch", "bulk_fetch", "stealthy_fetch", "bulk_stealthy_fetch"):
-            setattr(upstream, name, enforce_headless(getattr(upstream, name), managed_system=managed_system))
+            setattr(upstream, name, enforce_headless(
+                getattr(upstream, name), managed_system=managed_system, allow_headed=managed_display is not None,
+            ))
 
 
 async def run_stdio(server):
@@ -140,30 +158,40 @@ async def run_stdio(server):
             transport.close()
 
 
-async def serve():
+async def serve(*, prepare_managed_display=False):
     from scrapling.core.ai import ScraplingMCPServer
     from anyio import move_on_after
-    manifest = json.loads((RUNTIME / "ready.json").read_text())
-    os.environ["PLAYWRIGHT_NODEJS_PATH"] = str(RUNTIME / manifest["node"])
-    if sys.platform == "linux":
-        os.environ["FONTCONFIG_FILE"] = str(RUNTIME / "fonts.conf")
-    bundled_executable = str(RUNTIME / manifest["browser"])
-    upstream = ScraplingMCPServer(executable_path=bundled_executable)
-    apply_browser_policy(upstream, bundled_executable)
-    server = upstream._build_server("127.0.0.1", 8000)
-    running = asyncio.current_task()
-    previous = signal.signal(signal.SIGTERM, lambda *_: running.cancel())
+    display = None
+    if prepare_managed_display:
+        if sys.platform != "linux" or os.environ.get("CRABOT_SCRAPLING_SYSTEM") != "1":
+            raise RuntimeError("MANAGED_DISPLAY_UNQUALIFIED_PLATFORM")
+        from crabot_managed_display import ManagedDisplay
+        display = ManagedDisplay.start()
     try:
-        await run_stdio(server)
+        manifest = json.loads((RUNTIME / "ready.json").read_text())
+        os.environ["PLAYWRIGHT_NODEJS_PATH"] = str(RUNTIME / manifest["node"])
+        if sys.platform == "linux":
+            os.environ["FONTCONFIG_FILE"] = str(RUNTIME / "fonts.conf")
+        bundled_executable = str(RUNTIME / manifest["browser"])
+        upstream = ScraplingMCPServer(executable_path=bundled_executable)
+        apply_browser_policy(upstream, bundled_executable, managed_display=display)
+        server = upstream._build_server("127.0.0.1", 8000)
+        running = asyncio.current_task()
+        previous = signal.signal(signal.SIGTERM, lambda *_: running.cancel())
+        try:
+            await run_stdio(server)
+        finally:
+            # shield 防止取消截断清理；只关闭本进程创建的 session。
+            with move_on_after(10, shield=True):
+                for session_id in list(upstream._sessions):
+                    try:
+                        await upstream.close_session(session_id)
+                    except Exception as exc:
+                        print(f"Scrapling session cleanup failed: {exc}", file=sys.stderr)
+            signal.signal(signal.SIGTERM, previous)
     finally:
-        # shield 防止取消截断清理；只关闭本进程创建的 session。
-        with move_on_after(10, shield=True):
-            for session_id in list(upstream._sessions):
-                try:
-                    await upstream.close_session(session_id)
-                except Exception as exc:
-                    print(f"Scrapling session cleanup failed: {exc}", file=sys.stderr)
-        signal.signal(signal.SIGTERM, previous)
+        if display is not None:
+            display.close()
 
 
 def prepare_windows_ca(temporary):

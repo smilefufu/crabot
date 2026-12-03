@@ -1,6 +1,6 @@
 import { runBounded } from './run-bounded.mjs'
 export { runBounded } from './run-bounded.mjs'
-import { promises as fs, existsSync } from 'node:fs'
+import { promises as fs, existsSync, constants } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
@@ -40,6 +40,7 @@ async function build(root, directory, signal) {
   await run(python, ['-m', 'playwright', 'install', '--no-shell', 'chromium'])
   await run(python, ['-m', 'patchright', 'install', '--no-shell', 'chromium'])
   await fs.copyFile(join(input, 'server.py'), join(directory, 'server.py'))
+  await fs.copyFile(join(input, 'managed_display.py'), join(directory, 'packages/crabot_managed_display.py'), constants.COPYFILE_EXCL)
   await run(python, [join(input, 'build.py'), directory, input])
   await fs.rm(download, { recursive: true, force: true })
   await fs.rm(env.UV_CACHE_DIR, { recursive: true, force: true })
