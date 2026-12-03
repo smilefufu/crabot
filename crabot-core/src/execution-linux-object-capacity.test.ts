@@ -119,6 +119,72 @@ describe('bounded Linux object capacity',()=>{
     const f=fixture();f.capacity.inventory(2,2,2)
     for(const row of [[3,2,2],[2,3,2],[2,2,3],[-1,0,0],[NaN,0,0]])expect(()=>f.capacity.inventory(...row as [number,number,number])).toThrow('CAPACITY_WAIT')
   })
+  it('recovers budget for a verified empty helper group after a bounded cache write reports EAGAIN', async () => {
+    const f=fixture(), role=f.profile.helpers
+    const group='/sys/fs/cgroup'+role.cgroup_path
+    f.stats(role,0,6)
+    f.files.set(group+'/cgroup.events','populated 0\nfrozen 0')
+    const write=vi.fn(async () => {
+      f.stats(role,0,2)
+      throw Object.assign(new Error('partial reclaim'),{code:'EAGAIN'})
+    })
+    const close=vi.fn(async()=>{})
+    const stat=vi.fn(async()=>({isFile:()=>true,uid:0,mode:0o100200}))
+    const open=vi.spyOn(fs.promises,'open').mockResolvedValue({write,close,stat} as unknown as Awaited<ReturnType<typeof fs.promises.open>>)
+    expect(()=>f.capacity.verifyHelperLaunch([])).toThrow('CAPACITY_WAIT')
+    await expect(f.capacity.recoverIdleHelperCache([])).resolves.toBe(true)
+    expect(open).toHaveBeenCalledOnce()
+    expect(open).toHaveBeenCalledWith(group+'/memory.reclaim',
+      fs.constants.O_WRONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK)
+    expect(write).toHaveBeenCalledOnce()
+    expect(write).toHaveBeenCalledWith(Buffer.from('262144'))
+    expect(close).toHaveBeenCalledOnce()
+    expect(()=>f.capacity.verifyHelperLaunch([])).not.toThrow()
+  })
+  it('does not write helper cache with live or in-flight work', async () => {
+    const f=fixture(), role=f.profile.helpers
+    const group='/sys/fs/cgroup'+role.cgroup_path
+    const open=vi.spyOn(fs.promises,'open')
+    f.stats(role,0,6)
+    f.files.set(group+'/cgroup.events','populated 0\nfrozen 0')
+    await expect(f.capacity.recoverIdleHelperCache(['crabot-resource-'+'c'.repeat(32)+'.service'])).resolves.toBe(false)
+    f.files.set(group+'/cgroup.events','populated 1\nfrozen 0')
+    await expect(f.capacity.recoverIdleHelperCache([])).resolves.toBe(false)
+    f.stats(role,1,5)
+    await expect(f.capacity.recoverIdleHelperCache([])).resolves.toBe(false)
+    expect(open).not.toHaveBeenCalled()
+  })
+  it('closes the cache file without writing if the file is not root protected',async()=>{
+    const f=fixture(),role=f.profile.helpers
+    f.stats(role,0,6)
+    f.files.set('/sys/fs/cgroup'+role.cgroup_path+'/cgroup.events','populated 0\nfrozen 0')
+    const handle={write:vi.fn(),close:vi.fn(async()=>{}),stat:vi.fn(async()=>({isFile:()=>true,uid:0,mode:0o100222}))}
+    vi.spyOn(fs.promises,'open').mockResolvedValue(handle as unknown as Awaited<ReturnType<typeof fs.promises.open>>)
+    await expect(f.capacity.recoverIdleHelperCache([])).resolves.toBe(false)
+    expect(handle.write).not.toHaveBeenCalled()
+    expect(handle.close).toHaveBeenCalledOnce()
+  })
+  it('blocks concurrent helper dispatch until the original cache write has settled',async()=>{
+    const f=fixture(),role=f.profile.helpers
+    f.stats(role,0,6)
+    f.files.set('/sys/fs/cgroup'+role.cgroup_path+'/cgroup.events','populated 0\nfrozen 0')
+    let finish!:()=>void
+    const write=vi.fn(async(data:Buffer)=>{
+      await new Promise<void>(resolve=>{finish=resolve})
+      return {bytesWritten:data.length}
+    })
+    const handle={write,close:vi.fn(async()=>{}),stat:vi.fn(async()=>({isFile:()=>true,uid:0,mode:0o100200}))}
+    const open=vi.spyOn(fs.promises,'open').mockResolvedValue(handle as unknown as Awaited<ReturnType<typeof fs.promises.open>>)
+    const pending=f.capacity.recoverIdleHelperCache([])
+    await vi.waitFor(()=>expect(finish).toBeTypeOf('function'))
+    f.stats(role,0,0)
+    expect(()=>f.capacity.verifyHelperLaunch([])).toThrow('CAPACITY_WAIT')
+    await expect(f.capacity.recoverIdleHelperCache([])).resolves.toBe(false)
+    finish()
+    await expect(pending).resolves.toBe(true)
+    expect(open).toHaveBeenCalledOnce()
+    expect(()=>f.capacity.verifyHelperLaunch([])).not.toThrow()
+  })
   it.each(['missing','duplicate','negative','unsafe','max','inode','boot','invocation','job','alias'] as const)('rejects unknown or changed %s facts',async reason=>{
     const f=fixture(),s=f.profile.platform,dir='/sys/fs/cgroup'+s.cgroup_path
     if(reason==='missing')f.files.delete(dir+'/cgroup.stat')

@@ -13,6 +13,9 @@ interface Target { parent: { parent: string; cgroup_path: string }; identity: Li
 interface Check { scope: LinuxExecutionObjectScope; reserve: number }
 const environment={PATH:'/usr/bin:/bin',LANG:'C',SYSTEMD_COLORS:'0',SYSTEMD_PAGER:'cat'}
 const properties=['Id','LoadState','Transient','FragmentPath','ControlGroup','InvocationID','Job']
+const helperReclaimBytes=Buffer.from('262144')
+const helperReclaimIntervalMs=1000
+const helperReclaimPollMs=100
 const invalid=():never=>{throw new ExecutionControlError('NOT_READY')}
 const full=():never=>{throw new ExecutionControlError('CAPACITY_WAIT')}
 const positive=(v:unknown):v is number=>Number.isSafeInteger(v)&&Number(v)>0
@@ -70,6 +73,8 @@ const argumentsFor=(s:LinuxExecutionObjectScope)=>['show',s.parent,...properties
 export class LinuxExecutionObjectCapacity {
   private original?:LinuxExecutionObjectCapacityProfile
   private nextHelperCapacityDiagnosticAt=0
+  private helperCacheReclaiming=false
+  private nextHelperCacheReclaimAt=0
   constructor(private readonly state:string,private readonly assertOwner:()=>void=()=>{}) {}
 
   inventory(work:number,control:number,helpers:number):void {
@@ -89,7 +94,7 @@ export class LinuxExecutionObjectCapacity {
   /** Observe the object about to be created while retaining the full in-helper reserve. */
   verifyHelperLaunch(pending:ReadonlyArray<string>):void {
     const p=this.profile()
-    if(pending.length>=p.max_helpers)full()
+    if(this.helperCacheReclaiming||pending.length>=p.max_helpers)full()
     let additional=1
     for(const unit of pending) {
       if(!/^crabot-resource-[a-f0-9]{32}\.service$/.test(unit))invalid()
@@ -100,6 +105,49 @@ export class LinuxExecutionObjectCapacity {
       const scope=check.scope===p.platform?'platform':check.scope===p.helpers?'helpers':undefined
       if(scope)this.kernel({...check,reserve:check.reserve+additional},scope)
     }
+  }
+
+  async recoverIdleHelperCache(pending:ReadonlyArray<string>):Promise<boolean> {
+    const now=performance.now()
+    if(pending.length||this.helperCacheReclaiming||now<this.nextHelperCacheReclaimAt)return false
+    const p=this.profile(),check={scope:p.helpers,reserve:0}
+    const group='/sys/fs/cgroup'+p.helpers.cgroup_path
+    const sample=()=>{this.assertOwner();return this.kernel(check)}
+    const hasRoom=({visible,dying}:ReturnType<typeof sample>)=>visible+dying+p.max_helpers+1<=p.helpers.max_descendants
+    const canReclaim=({visible,dying}:ReturnType<typeof sample>)=>visible===0&&dying>0
+      &&fields(read(group+'/cgroup.events',128),' ').get('populated')==='0'
+    const before=sample()
+    if(hasRoom(before)||!canReclaim(before))return false
+    this.helperCacheReclaiming=true
+    this.nextHelperCacheReclaimAt=now+helperReclaimIntervalMs
+    try {
+      await this.observe([check])
+      let handle
+      try { handle=await fs.promises.open(group+'/memory.reclaim',fs.constants.O_WRONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK) }
+      catch { return false }
+      try {
+        const file=await handle.stat()
+        if(!file.isFile()||file.uid!==0||file.mode&0o022)return false
+        const current=sample()
+        if(hasRoom(current))return true
+        if(!canReclaim(current))return false
+        try {
+          const {bytesWritten}=await handle.write(helperReclaimBytes)
+          if(bytesWritten!==helperReclaimBytes.length)return false
+        } catch(error) {
+          if((error as NodeJS.ErrnoException).code!=='EAGAIN')return false
+        }
+      } finally { await handle.close() }
+      const until=performance.now()+helperReclaimIntervalMs
+      for(;;) {
+        if(hasRoom(sample())) {
+          try{console.info('[crabot-execution] 空闲辅助进程组的对象容量已恢复。')}catch{ /* Diagnostics cannot change admission. */ }
+          return true
+        }
+        if(performance.now()>=until)return false
+        await new Promise<void>(resolve=>setTimeout(resolve,helperReclaimPollMs))
+      }
+    } finally { this.helperCacheReclaiming=false }
   }
 
   private async observe(checks:Check[]):Promise<void> {
@@ -170,7 +218,7 @@ export class LinuxExecutionObjectCapacity {
       ||f.get('InvocationID')!==s.identity.invocation_id||f.get('Job')!=='')invalid()
     this.kernel(check)
   }
-  private kernel({scope:s,reserve}:Check,helperLaunchScope?:'platform'|'helpers'):void {
+  private kernel({scope:s,reserve}:Check,helperLaunchScope?:'platform'|'helpers'):{visible:number;dying:number} {
     const dir='/sys/fs/cgroup'+s.cgroup_path
     if(fs.statfsSync(dir,{bigint:true}).type!==0x63677270n)invalid()
     if(fs.realpathSync(dir)!==dir)invalid()
@@ -184,7 +232,7 @@ export class LinuxExecutionObjectCapacity {
       ||read(dir+'/cgroup.max.descendants',128)!==String(s.max_descendants))invalid()
     const f=fields(read(dir+'/cgroup.stat'),' '),visible=count(f.get('nr_descendants')),dying=count(f.get('nr_dying_descendants'))
     const total=visible+dying+reserve
-    if(Number.isSafeInteger(total)&&total<=s.max_descendants)return
+    if(Number.isSafeInteger(total)&&total<=s.max_descendants)return {visible,dying}
     const now=performance.now()
     if(helperLaunchScope&&now>=this.nextHelperCapacityDiagnosticAt) {
       this.nextHelperCapacityDiagnosticAt=now+60_000
@@ -192,6 +240,6 @@ export class LinuxExecutionObjectCapacity {
         console.warn(`[crabot-execution] CAPACITY_WAIT。资源辅助进程尚未派发。scope=${helperLaunchScope} visible=${visible} dying=${dying} reserve=${reserve} limit=${s.max_descendants}。核对对应 cgroup 的活跃与待回收对象，容量恢复后检查原操作状态。`)
       } catch { /* Diagnostics cannot change admission. */ }
     }
-    full()
+    return full()
   }
 }

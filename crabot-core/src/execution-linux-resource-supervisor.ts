@@ -433,15 +433,27 @@ export class LinuxExecutionResourceSupervisor {
   private async launch<T extends HelperRecord>(dispatch: Dispatch<T>,record?:ExecutionDomainRecord): Promise<void> {
     const { request } = dispatch.value
     const { helper, slot } = request
-    if (dispatch.value.phase !== 'prepared' || !this.collected(request)) return unknown()
-    this.objects?.inventory(this.slots.snapshot().slots.length,this.controls.size,this.policy.max_in_flight)
-    await this.objects?.verify('helper')
-    if(request.kind==='reclaim_control')this.controlCurrent(request.slot)
-    else {if(!record)return unknown();this.current(record,request)}
-    if(this.objects) {
-      const pending=[...this.dispatches.values()].filter(item=>item.value.phase==='dispatching')
+    const assertPrepared=()=>{
+      if(dispatch.value.phase!=='prepared'||!this.collected(request))return unknown()
+      if(request.kind==='reclaim_control')this.controlCurrent(request.slot)
+      else {if(!record)return unknown();this.current(record,request)}
+    }
+    assertPrepared()
+    const objects=this.objects
+    objects?.inventory(this.slots.snapshot().slots.length,this.controls.size,this.policy.max_in_flight)
+    await objects?.verify('helper')
+    assertPrepared()
+    if(objects) {
+      const pending=()=>[...this.dispatches.values()].filter(item=>item.value.phase==='dispatching')
         .map(item=>item.value.request.helper.unit)
-      this.objects.verifyHelperLaunch(pending)
+      try { objects.verifyHelperLaunch(pending()) }
+      catch(error) {
+        if(!(error instanceof ExecutionControlError)||error.code!=='CAPACITY_WAIT'
+          ||!await objects.recoverIdleHelperCache(pending()))throw error
+        await objects.verify('helper')
+        assertPrepared()
+        objects.verifyHelperLaunch(pending())
+      }
     }
     // No await between the last census, durable dispatch stage, and the actual launch.
     this.save(dispatch,{...dispatch.value,phase:'dispatching'})

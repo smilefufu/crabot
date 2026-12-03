@@ -351,7 +351,8 @@ describe('shared bounded helper lifecycle for idle control parents', () => {
 describe('durable bounded native resource supervisor', () => {
   it('keeps a capacity denial before helper launch unissued and observes the original base limits',async()=>{
     const f=fixture(),objects={inventory:vi.fn(),verify:vi.fn(async()=>{}),
-      verifyHelperLaunch:vi.fn(()=>{throw new ExecutionControlError('CAPACITY_WAIT')})}
+      verifyHelperLaunch:vi.fn(()=>{throw new ExecutionControlError('CAPACITY_WAIT')}),
+      recoverIdleHelperCache:vi.fn(async()=>false)}
     const supervisor=f.open(undefined,objects as unknown as LinuxExecutionObjectCapacity)
     await expect(supervisor.run(f.record,'activate')).rejects.toThrow('CAPACITY_WAIT')
     expect(f.commands.some(call=>call.file==='/usr/bin/systemd-run')).toBe(false)
@@ -364,7 +365,8 @@ describe('durable bounded native resource supervisor', () => {
   })
   it('observes the original base limits after both activation and reclaim were rejected before launch',async()=>{
     const f=fixture(),objects={inventory:vi.fn(),verify:vi.fn(async()=>{}),
-      verifyHelperLaunch:vi.fn(()=>{throw new ExecutionControlError('CAPACITY_WAIT')})}
+      verifyHelperLaunch:vi.fn(()=>{throw new ExecutionControlError('CAPACITY_WAIT')}),
+      recoverIdleHelperCache:vi.fn(async()=>false)}
     const supervisor=f.open(undefined,objects as unknown as LinuxExecutionObjectCapacity)
     await expect(supervisor.run(f.record,'activate')).rejects.toThrow('CAPACITY_WAIT')
     await expect(supervisor.reconcile(f.record)).resolves.toBeNull()
@@ -382,7 +384,7 @@ describe('durable bounded native resource supervisor', () => {
     const f=fixture(),c=f.control()
     f.policy.max_in_flight=2
     f.files.set(c.group+'/memory.current',String(c.slot.parent.memory_bytes+4096))
-    const objects={inventory:vi.fn(),verify:vi.fn(async()=>{}),verifyHelperLaunch:vi.fn()}
+    const objects={inventory:vi.fn(),verify:vi.fn(async()=>{}),verifyHelperLaunch:vi.fn(),recoverIdleHelperCache:vi.fn(async()=>false)}
     const supervisor=f.open(undefined,objects as unknown as LinuxExecutionObjectCapacity)
     f.mode('lost-start')
     await expect(supervisor.prepareControl(c.slot.baseline_id)).rejects.toThrow('OUTCOME_UNKNOWN')
@@ -392,6 +394,21 @@ describe('durable bounded native resource supervisor', () => {
     await expect(supervisor.run(f.record,'activate')).rejects.toThrow('CAPACITY_WAIT')
     expect(objects.verifyHelperLaunch).toHaveBeenNthCalledWith(2,[pending])
     expect(f.json(c.dispatchFile).phase).toBe('dispatching')
+    expect(f.commands.filter(call=>call.file==='/usr/bin/systemd-run')).toHaveLength(1)
+  })
+  it('rechecks capacity and dispatches the same prepared helper once after idle cache recovery',async()=>{
+    const f=fixture(),objects={inventory:vi.fn(),verify:vi.fn(async()=>{}),
+      verifyHelperLaunch:vi.fn().mockImplementationOnce(()=>{throw new ExecutionControlError('CAPACITY_WAIT')}),
+      recoverIdleHelperCache:vi.fn(async()=>{
+        expect(f.json(f.dispatchFile).phase).toBe('prepared')
+        expect(f.commands.some(call=>call.file==='/usr/bin/systemd-run')).toBe(false)
+        return true
+      })}
+    const supervisor=f.open(undefined,objects as unknown as LinuxExecutionObjectCapacity)
+    expect((await supervisor.run(f.record,'activate')).state).toBe('active')
+    expect(objects.recoverIdleHelperCache).toHaveBeenCalledOnce()
+    expect(objects.recoverIdleHelperCache).toHaveBeenCalledWith([])
+    expect(objects.verifyHelperLaunch).toHaveBeenCalledTimes(2)
     expect(f.commands.filter(call=>call.file==='/usr/bin/systemd-run')).toHaveLength(1)
   })
   it('can observe a locally unstarted assignment at B but never imports that knowledge into a restored unknown lease',async()=>{
