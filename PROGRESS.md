@@ -158,7 +158,10 @@
 - [私有虚拟显示](crabot-docs/superpowers/specs/2026-12-04-managed-private-display-design.md)在 ARM64 测试 VM 实测两账号同时使用独立显示。空凭据和错误凭据均被拒绝，显示只接受本域 Unix 连接，退出后认证目录和原进程树已回收。沿用先前正式包封存的浏览器载荷和固定 SDK，实际有头 Scrapling 调用读到 JavaScript 渲染结果。三个 renderer 的内层 seccomp 和独立命名空间已核对。
 - Work 离线构建已接入两种架构的签名显示材料，保留原安装和随包依赖的摘要核验。ARM64 在固定 Debian 底座通过 Xvfb 认证、依赖和回收验证，x64 通过依赖和 ELF 核验。系统解包器使用独立环境，避免随包 Python 的库路径影响宿主程序。管理后台的有头授权及人类连接待接入。
 - 合并 main 的 P66r3 ARM64 候选通过 15 步正式初始化。管理员批量启动的双实例同时冷建真实 Git，两条结果送达且原额度归还。文件成果保留原属主和人类编辑。出现辅助组对象容量紧张时保留原租约，经正式管理员重试结算归零。Root 服务在同次开机内重启后，新任务完成真实无头 Chromium 和 Git 并跑、Admin 投递及整树回收。四个 renderer 的原工作组、内层 seccomp 和独立命名空间均通过核验。
-- [辅助组并发回收](crabot-docs/superpowers/specs/2026-12-03-idle-helper-cache-recovery-design.md)允许两项原准备等待同一次有界回收，再独立核对容量和身份。Core 139 项定向回归和类型检查通过，正式包复验继续。合并后的 Agent 175 项定向回归通过。Agent 全量 5,557 项通过、71 项失败，失败项均已在既有记录或同条件基线复现。
+- [辅助组并发回收](crabot-docs/superpowers/specs/2026-12-03-idle-helper-cache-recovery-design.md)允许两项原准备等待同一次有界回收，再独立核对容量和身份。Core 139 项和合并后 Agent 175 项定向回归通过，Core 与 Agent 类型检查通过。Agent 全量 5,557 项通过、71 项失败，失败项均已在既有记录或同条件基线复现。
+- P67 ARM64 候选通过正式初始化、双实例冷建和两条真实 Git 投递。连续文件任务在 `Glob` 遇到容量等待，原租约按原规则保留。正式管理员重试后，任务承诺、租约和容器均为零。同版 Root 在同次开机内重启后，新浏览器任务完成抓取和关闭，独立 Admin 记录确认投递。验收脚本等待送达后的任务收尾时超时，自动回收与完整流程仍待修复复验。
+- 独立 ARM64 VM 使用签名材料验证专属 Xvfb 的 TigerVNC 连接。仅开放模式为 `0600` 的 Unix socket，拒绝错误凭据，授权连接取得真实屏幕像素。测试结束清理服务和原认证资料。人类连接入口和端到端权限验收仍待完成。
+- [文件域短时复用](crabot-docs/superpowers/specs/2026-12-04-managed-file-work-domain-reuse-design.md)减少连续文件操作重复开域。ARM64 对照试验回收文件缓存后 36 秒仍有 12 个待销毁对象。新编译的固定 helper 在同一独立 ARM64 服务完成 16 次真实操作，分段 UTF-8、权限范围、调用上限和退出通过。Core 227 项、Agent 16 项定向回归及 Shared、Core、Agent 类型构建通过。正式 Root→Core→Agent 文件复用及额度结算待新封签复验。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）
 

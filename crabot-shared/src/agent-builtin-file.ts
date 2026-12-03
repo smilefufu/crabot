@@ -2,9 +2,10 @@ import { isExecutionTaskWorkspaceBinding, type ExecutionTaskWorkspaceBinding } f
 
 export const BUILTIN_FILE_INPUT_BYTES = 65536
 export const BUILTIN_FILE_OUTPUT_BYTES = 32 * 1024 * 1024
+export const BUILTIN_FILE_DOMAIN_CALLS = 16
 
 export type AgentBuiltinFileRequest =
-  | { operation: 'prepare'; attempt_id: string; task_workspace: ExecutionTaskWorkspaceBinding; input_sha256: string; stdin_bytes: number }
+  | { operation: 'prepare'; attempt_id: string; task_workspace: ExecutionTaskWorkspaceBinding; input_sha256: string; stdin_bytes: number; incarnation_id?: string }
   | { operation: 'start'; attempt_id: string; input_json: string }
   | { operation: 'read'; attempt_id: string; offset: number }
   | { operation: 'cancel'; attempt_id: string }
@@ -14,7 +15,7 @@ export interface AgentBuiltinFileOutput {
   next_offset: number
   outcome: 'running' | 'exited' | 'outcome_unknown'
   exit_code: number | null
-  cleanup: 'pending' | 'complete' | 'unknown'
+  cleanup: 'pending' | 'complete' | 'unknown' | 'retained'
 }
 
 export type AgentBuiltinFileResult =
@@ -27,20 +28,26 @@ const exact = (value: object, keys: string): boolean => Object.keys(value).sort(
 const integer = (value: unknown, minimum: number, maximum: number): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= minimum && value <= maximum
 const invalid = (): never => { throw Object.assign(new Error('Invalid managed file request'), { code: 'INVALID_PARAMS' }) }
+const uuid = (value: unknown): value is string =>
+  typeof value === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(value)
 
 export function parseAgentBuiltinFileRequest(input: unknown): AgentBuiltinFileRequest {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return invalid()
   const value = input as Record<string, unknown>
   const attempt_id = value.attempt_id
-  if (typeof attempt_id !== 'string' || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(attempt_id)) return invalid()
+  if (!uuid(attempt_id)) return invalid()
   switch (value.operation) {
-    case 'prepare':
-      if (!exact(value, 'attempt_id,input_sha256,operation,stdin_bytes,task_workspace')
+    case 'prepare': {
+      const fields = 'input_sha256,operation,stdin_bytes,task_workspace'
+      const { incarnation_id } = value
+      if (!(exact(value, 'attempt_id,' + fields) || uuid(incarnation_id) && exact(value, 'attempt_id,incarnation_id,' + fields))
         || typeof value.input_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(value.input_sha256)
         || !integer(value.stdin_bytes, 1, BUILTIN_FILE_INPUT_BYTES)
         || !isExecutionTaskWorkspaceBinding(value.task_workspace)) return invalid()
       return { operation: 'prepare', attempt_id, input_sha256: value.input_sha256,
-        stdin_bytes: value.stdin_bytes, task_workspace: { ...value.task_workspace } }
+        stdin_bytes: value.stdin_bytes, task_workspace: { ...value.task_workspace },
+        ...(uuid(incarnation_id) ? { incarnation_id } : {}) }
+    }
     case 'start': {
       const input_json = value.input_json
       if (!exact(value, 'attempt_id,input_json,operation') || typeof input_json !== 'string'

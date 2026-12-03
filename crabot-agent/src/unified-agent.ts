@@ -1909,6 +1909,7 @@ export class UnifiedAgent extends ModuleBase {
         return result.action === 'continue' ? { allowed: true } : { allowed: false, reason: result.message ?? 'CLI permission denied' }
       }
       if (managedFiles && file) {
+        const incarnationId = ctx.incarnation_id ?? ctx.workspace_git?.incarnation_id
         actual = {
           ...tool,
           traceMetadata: { ...tool.traceMetadata, managed_file_tool: true },
@@ -1916,6 +1917,7 @@ export class UnifiedAgent extends ModuleBase {
             ...context,
             managedFile: {
               worker_id: ctx.worker_id,
+              ...(/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(incarnationId ?? '') ? { incarnation_id: incarnationId } : {}),
               authorize: async () => (!context.authorizeManagedFileCall || await context.authorizeManagedFileCall()) && (await check(input)).allowed,
               rpc: request => this.rpcClient.callModuleManagerSensitive('agent_builtin_file', request, this.config.moduleId, {
                 authorizationBearer: ConfigLoader.getRuntimeBearer(),

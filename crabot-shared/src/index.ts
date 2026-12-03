@@ -7,7 +7,7 @@ export { isAgentBuiltinShellDomain, isExecutionTaskWorkspaceBinding, parseAgentB
   type AgentBuiltinShellDomain, type AgentBuiltinShellOutput, type AgentBuiltinShellRequest, type AgentBuiltinShellResult,
   type ExecutionTaskWorkspaceBinding } from './agent-builtin-shell.js'
 export { BUILTIN_FILE_INPUT_BYTES, BUILTIN_FILE_OUTPUT_BYTES, parseAgentBuiltinFileRequest,
-  type AgentBuiltinFileOutput, type AgentBuiltinFileRequest, type AgentBuiltinFileResult } from './agent-builtin-file.js'
+  BUILTIN_FILE_DOMAIN_CALLS, type AgentBuiltinFileOutput, type AgentBuiltinFileRequest, type AgentBuiltinFileResult } from './agent-builtin-file.js'
 // crabot-shared/src/index.ts
 export type { ExecutionObservation, ExecutionResources } from './execution-observation.js'
 export { MEMORY_DATA_RPC_METHODS, type MemoryAccessContext, type MemoryRequestContext, type VerifyMemoryAccessParams, type VerifyMemoryAccessResult, type VerifyMemoryRequestAccessResult, type MemoryDataRpcMethod } from './memory-access.js'

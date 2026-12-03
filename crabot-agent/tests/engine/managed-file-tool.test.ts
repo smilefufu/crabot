@@ -6,9 +6,11 @@ import type { LocalHostRequest } from '../../src/engine/tools/local-host-protoco
 const worker_id = 'w-fb734490-5915-47d2-9e35-42a633ea91b2'
 const cwd = '/home/owner/.crabot/data/workspaces/default/tasks/' + worker_id
 const binding = { layout: 'default_task', worker_id, device: '17', inode: '100' }
+const bindWorkspace = vi.hoisted(() => vi.fn())
 vi.mock('../../src/engine/execution-task-workspace.js', () => ({
-  bindExecutionTaskWorkspace: async () => binding,
+  bindExecutionTaskWorkspace: bindWorkspace,
 }))
+bindWorkspace.mockImplementation(async () => binding)
 const operation: LocalHostRequest = {
   protocol_version: 1, call_id: 'file-call', operation: 'write',
   input: { file_path: cwd + '/report.txt', content: '验收内容' }, context: { cwd, timezone: 'Asia/Shanghai' },
@@ -42,6 +44,17 @@ it('does not send content after authority changes during preparation', async () 
   expect(await executeManagedFileTool(operation, { worker_id, authorize: async () => false, rpc })).toMatchObject({
     error: expect.stringContaining('未执行'),
   })
+  expect(rpc.mock.calls.map(([request]) => request.operation)).toEqual(['prepare', 'cancel'])
+})
+
+it('rechecks the original task directory after the reused domain is prepared', async () => {
+  const incarnation_id = '40d6f507-9ed3-4d9d-9ba0-e36365ac2811'
+  bindWorkspace.mockResolvedValueOnce(binding).mockResolvedValueOnce({ ...binding, inode: '101' })
+  const rpc = vi.fn(async (request: AgentBuiltinFileRequest): Promise<AgentBuiltinFileResult> =>
+    request.operation === 'prepare' ? { prepared: true } : { stopped: true })
+  const result = await executeManagedFileTool(operation, { worker_id, incarnation_id, authorize: async () => true, rpc })
+  expect(result).toMatchObject({ error: expect.stringContaining('工作目录已变化') })
+  expect(rpc.mock.calls[0][0]).toMatchObject({ incarnation_id })
   expect(rpc.mock.calls.map(([request]) => request.operation)).toEqual(['prepare', 'cancel'])
 })
 

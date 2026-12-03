@@ -1,6 +1,7 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { PassThrough } from 'node:stream'
 import { afterEach, expect, it, vi } from 'vitest'
+import { BUILTIN_FILE_DOMAIN_CALLS } from 'crabot-shared'
 import { ExecutionAgentBuiltinFileBroker } from './execution-agent-builtin-file-broker.js'
 import { ExecutionDomainChannel } from './execution-domain-channel.js'
 
@@ -11,6 +12,19 @@ const owner = { instance_id: 'a'.repeat(64), runtime_id: 'b'.repeat(64) }
 const prepare = { operation: 'prepare', attempt_id, task_workspace, stdin_bytes: Buffer.byteLength(input_json),
   input_sha256: createHash('sha256').update(input_json).digest('hex') }
 const start = { operation: 'start', attempt_id, input_json }
+const incarnation_id = '40d6f507-9ed3-4d9d-9ba0-e36365ac2811'
+
+function streamCall(attempt: string, workspace = task_workspace, incarnation = incarnation_id) {
+  const body = JSON.stringify({ call_id: attempt, input: { file_path: '/workspace/report.txt' } }) + '\n'
+  const answer = Buffer.from(JSON.stringify({ protocol_version: 1, call_id: attempt, ok: true, result: { output: '完成', isError: false } }) + '\n')
+  return {
+    prepare: { operation: 'prepare', attempt_id: attempt, task_workspace: workspace, incarnation_id: incarnation,
+      stdin_bytes: Buffer.byteLength(body), input_sha256: createHash('sha256').update(body).digest('hex') },
+    start: { operation: 'start', attempt_id: attempt, input_json: body },
+    read: { operation: 'read', attempt_id: attempt, offset: 0 },
+    answer,
+  }
+}
 
 function fixture() {
   const child = {}, current = vi.fn(), allowed = vi.fn()
@@ -93,4 +107,93 @@ it.each([false, true])('rechecks only the original stopped domain on a retained 
     expect(f.open).toHaveBeenCalledOnce()
     expect(f.channel.stdin.read()).toBeNull()
   } finally { vi.useRealTimers() }
+})
+
+it('reuses a completed file domain for the same execution, with distinct authorizations and results', async () => {
+  const f = fixture()
+  const one = streamCall(attempt_id)
+  const two = streamCall('5957ae60-cc19-4820-8a5f-e66a12245f5b')
+  expect(await f.call(one.prepare)).toEqual({ prepared: true })
+  expect(f.open.mock.calls[0][3]).toMatchObject({ version: 1, argv: expect.arrayContaining(['--task-workspace-stream']) })
+  expect(await f.call(one.start)).toEqual({ started: true })
+  expect(f.channel.stdin.read()).toEqual(Buffer.from(one.start.input_json))
+  f.channel.stdout.write(one.answer.subarray(0, 13))
+  expect(await f.call(one.read)).toMatchObject({ output: { outcome: 'running', cleanup: 'pending', next_offset: 13 } })
+  f.channel.stdout.write(one.answer.subarray(13))
+  expect(await f.call({ ...one.read, offset: 13 })).toMatchObject({ output: {
+    outcome: 'exited', exit_code: 0, cleanup: 'retained', next_offset: one.answer.length,
+  } })
+  await expect(f.call(one.prepare)).rejects.toHaveProperty('code', 'CAPACITY_WAIT')
+  expect(await f.call(two.prepare)).toEqual({ prepared: true })
+  expect(await f.call({ operation: 'cancel', attempt_id })).toEqual({ stopped: false })
+  expect(await f.call(two.start)).toEqual({ started: true })
+  expect(f.channel.stdin.read()).toEqual(Buffer.from(two.start.input_json))
+  f.channel.stdout.write(two.answer)
+  expect(await f.call(two.read)).toMatchObject({ output: {
+    data_base64: two.answer.toString('base64'), outcome: 'exited', exit_code: 0, cleanup: 'retained',
+  } })
+  expect(f.open).toHaveBeenCalledOnce()
+  expect(f.channel.assertCurrent).toHaveBeenCalledTimes(2)
+  expect(f.channel.close).not.toHaveBeenCalled()
+  await f.broker.drain()
+  expect(f.channel.close).toHaveBeenCalledOnce()
+})
+
+it.each(['workspace', 'incarnation', 'agent'] as const)('never borrows an idle file domain across a changed %s', async changed => {
+  const f = fixture()
+  const nextChannel = { ...f.channel, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), close: vi.fn(async () => {}) }
+  const one = streamCall(attempt_id)
+  const two = streamCall('5957ae60-cc19-4820-8a5f-e66a12245f5b',
+    changed === 'workspace' ? { ...task_workspace, inode: '101' } : task_workspace,
+    changed === 'incarnation' ? 'c118930c-4078-470c-bd31-cf05a6e189f6' : incarnation_id)
+  await f.call(one.prepare)
+  await f.call(one.start)
+  f.channel.stdout.write(one.answer)
+  expect(await f.call(one.read)).toMatchObject({ output: { cleanup: 'retained' } })
+  f.open.mockResolvedValueOnce(nextChannel as unknown as ExecutionDomainChannel)
+  await f.broker.call(changed === 'agent' ? {} : f.child, two.prepare, f.current, f.allowed)
+  expect(f.open).toHaveBeenCalledTimes(2)
+  expect(f.channel.close).not.toHaveBeenCalled()
+  await f.broker.drain()
+})
+
+it('closes the idle domain at the time bound and keeps unexpected replies from being reused', async () => {
+  vi.useFakeTimers()
+  try {
+    const f = fixture()
+    const one = streamCall(attempt_id)
+    await f.call(one.prepare)
+    await f.call(one.start)
+    f.channel.stdout.write(one.answer)
+    await f.call(one.read)
+    await vi.advanceTimersByTimeAsync(5999)
+    expect(f.channel.close).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(f.channel.close).toHaveBeenCalledOnce()
+    const broken = fixture()
+    await broken.call(one.prepare)
+    await broken.call(one.start)
+    broken.channel.stdout.write(one.answer.toString().replace(attempt_id, incarnation_id))
+    expect(await broken.call(one.read)).toMatchObject({
+      output: { outcome: 'outcome_unknown', data_base64: '', exit_code: null },
+    })
+    await broken.broker.drain()
+    expect(broken.channel.close).toHaveBeenCalledOnce()
+  } finally { vi.useRealTimers() }
+})
+
+it('retires the domain after the last allowed operation and reports its actual cleanup', async () => {
+  const f = fixture()
+  for (let count = 1; count <= BUILTIN_FILE_DOMAIN_CALLS; count++) {
+    const request = streamCall(randomUUID())
+    await f.call(request.prepare)
+    await f.call(request.start)
+    f.channel.stdout.write(request.answer)
+    const result = await f.call(request.read)
+    const cleanup = count < BUILTIN_FILE_DOMAIN_CALLS ? 'retained' : 'pending'
+    expect(result).toMatchObject({ output: { outcome: 'exited', exit_code: 0, cleanup } })
+  }
+  await f.broker.drain()
+  expect(f.open).toHaveBeenCalledOnce()
+  expect(f.channel.close).toHaveBeenCalledOnce()
 })
