@@ -26,6 +26,17 @@ afterEach(()=>{for(const client of clients)client.close();vi.useRealTimers();vi.
 function client(overrides={}) {const result=new ExecutionOpenSandboxClient({...config,...overrides});clients.push(result);return result}
 
 describe('private fixed OpenSandbox routes',()=>{
+  it('checks the fixed authenticated management route and requires an actual list response',async()=>{
+    const connection=client(),ready=connection.verifyManagement()
+    expect(requests[0].options).toMatchObject({hostname:'127.0.0.1',port:17680,path:'/sandboxes?page=1&pageSize=1',
+      method:'GET',headers:{'OPEN-SANDBOX-API-KEY':config.apiKey}})
+    requests[0].reply(200,{items:[],pagination:{page:1,pageSize:1,totalItems:0,totalPages:0,hasNextPage:false}})
+    await expect(ready).resolves.toBeUndefined()
+    const denied=connection.verifyManagement();requests[1].reply(401,{status:'healthy'})
+    await expect(denied).rejects.toThrow('SERVICE_UNAVAILABLE')
+    const wrongRoute=connection.verifyManagement();requests[2].reply(200,{status:'healthy'})
+    await expect(wrongRoute).rejects.toThrow('SERVICE_UNAVAILABLE')
+  })
   it('keeps the root API key on the platform request and returns only the environment ID',async()=>{
     const connection=client(),created=connection.createSandbox({image:{uri:'sha256:'+'1'.repeat(64)}})
     expect(requests[0].options).toMatchObject({hostname:'127.0.0.1',port:17680,path:'/sandboxes',method:'POST',headers:{'OPEN-SANDBOX-API-KEY':config.apiKey}})

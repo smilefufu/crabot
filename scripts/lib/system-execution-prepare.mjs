@@ -17,6 +17,7 @@ import { proveBootInventory } from './execution-boot-backend.mjs'
 import { activeExecutionBootInvocation, executionManagerState } from './execution-systemd-boot.mjs'
 
 const state = '/var/lib/crabot-execution', base = '/crabot.slice/crabot-execution.slice'
+const bootInventoryFile = '/run/crabot-execution-domains/boot-inventory.json', bootInventoryMaximum = 1048576
 const runtimeDirectories = [['/run/crabot-execution-startup', 0o755], ['/run/crabot-execution-workspaces', 0o700],
   ['/run/crabot-execution-domains', 0o700], ['/run/crabot-execution-engine', 0o700]]
 const names = { platform: 'crabot-execution.slice', infrastructure: 'crabot-execution-infrastructure.slice', helpers: 'crabot-execution-helpers.slice' }
@@ -229,6 +230,7 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances) 
     return fingerprint(ids)
   }
   const services = new Map(), authorities = new Map()
+  let serverDeadline
   const serviceFacts = async kind => {
     const name = executionUnitNames[kind], f = await show(name)
     const expected = kind === 'anchor' ? '/usr/bin/sleep' : kind === 'engine' ? path.join(root, '.execution-runtime/bin/dockerd')
@@ -245,6 +247,22 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances) 
     const group = '/sys/fs/cgroup' + f.ControlGroup
     return { ...peer, invocation_id: f.InvocationID, cgroup_inode: stat(group).inode, boot_id: binding.boot_id,
       ...(kind === 'engine' ? engineStorage() : {}) }
+  }
+  const verifyServerManagement = async original => {
+    const anchor = await serviceFacts('anchor')
+    const anchorNetwork = '/proc/' + anchor.pid + '/ns/net'
+    const network = stat(anchorNetwork), serverNetwork = '/proc/' + original.pid + '/ns/net'
+    if (!isDeepStrictEqual(network, stat(serverNetwork)) || isDeepStrictEqual(network, stat('/proc/1/ns/net'))) fail('server_management_unavailable')
+    const window = Math.min(90000, Math.floor((serverDeadline ?? (Date.now() + 6000)) - Date.now()))
+    serverDeadline = undefined
+    if (window < 1) fail('server_management_unavailable')
+    try {
+      await run('/usr/bin/nsenter', ['--net=' + anchorNetwork, '--', installed.programs.node,
+        path.join(root, 'scripts/execution-server-ready.mjs'), String(original.pid), String(window)], window)
+    } catch { fail('server_management_unavailable') }
+    if (!isDeepStrictEqual(original, await serviceFacts('server')) || !isDeepStrictEqual(anchor, await serviceFacts('anchor'))
+      || !isDeepStrictEqual(network, stat(anchorNetwork)) || !isDeepStrictEqual(network, stat(serverNetwork))) fail('server_management_unavailable')
+    assert()
   }
   const observe = async step => {
     if (step === 'state') {
@@ -276,7 +294,9 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances) 
     }
     if (step === 'images') return imageFacts()
     if (step === 'engine') await verifyEngine()
-    return serviceFacts(step)
+    const facts = await serviceFacts(step)
+    if (step === 'server') await verifyServerManagement(facts)
+    return facts
   }
   const apply = async step => {
     stage = step;assert()
@@ -317,6 +337,7 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances) 
       const started = await show(executionUnitNames[step]), original = native.inspectProcess(Number(started.MainPID))
       if (!original) fail()
       const deadline = Date.now() + 90000
+      if (step === 'server') serverDeadline = deadline
       while (true) {
         const current = native.inspectProcess(original.pid)
         if (!current || current.started !== original.started || current.parent !== original.parent) fail()
@@ -432,7 +453,8 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances) 
       blockedUids = blockedAccounts()
       assert()
     }
-    const backendFacts = async () => {
+    const { OpenSandboxCreationJournal } = await import('../../crabot-core/dist/execution-opensandbox-creation.js')
+    const backendFacts = async (context, publish = false) => {
       const pinned = await imageFacts(), listing = await docker(['ps', '--all', '--no-trunc', '--format', '{{.ID}}'])
       const ids = listing ? listing.split('\n') : []
       if (ids.length > slots * 2 || ids.some(id => !/^[a-f0-9]{64}$/.test(id))) fail('boot_backend_unverified')
@@ -447,8 +469,23 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances) 
       }
       const store = new ExecutionPlatformState(state, profile.state_limits, assert, true)
       try {
-        return { image_sha256: pinned.sha256, ...proveBootInventory(observed, store.list('domain'),
-          id => JSON.parse(read(state + '/plans/domain-' + id + '.json', 65536).toString()), imageSet.images.egress.id) }
+        const originals = store.list('domain'), domains = new Map(originals.map(row => [row.domain_id, row]))
+        const verifiedPlans = new Map()
+        const planFor = id => {
+          if (verifiedPlans.has(id)) return verifiedPlans.get(id)
+          const plan = JSON.parse(read(state + '/plans/domain-' + id + '.json', 65536).toString())
+          new OpenSandboxCreationJournal(state + '/plans', plan).verifyOriginalForBoot(domains.get(id), binding.boot_id, binding.core_id)
+          verifiedPlans.set(id, plan)
+          return plan
+        }
+        const { retained_object_ids, ...proof } = proveBootInventory(observed, originals, planFor, imageSet.images.egress.id)
+        const inventory = JSON.stringify({ version: 1, binding: context.binding, operation_id: context.operation_id,
+          object_ids: retained_object_ids }) + '\n'
+        if (Buffer.byteLength(inventory) > bootInventoryMaximum) fail('boot_backend_unverified')
+        assert()
+        if (publish) create(bootInventoryFile, inventory)
+        if (!read(bootInventoryFile, bootInventoryMaximum).equals(Buffer.from(inventory))) fail('boot_backend_unverified')
+        return { image_sha256: pinned.sha256, ...proof, inventory_record_sha256: digest(inventory) }
       } finally { store.close() }
     }
     const instanceContext = context => {
@@ -466,7 +503,7 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances) 
         return { ...fingerprint(paths), persistent_config_sha256: protectedConfig() }
       }
       if (name === 'host_network') { readExecutionHostNamespace(binding);return diskFacts(['host-netns.json']) }
-      if (name === 'backend_images') return backendFacts()
+      if (name === 'backend_images') return backendFacts(context)
       if (name === 'instances') {
         const { instances, instances_sha256 } = await recoverInstances.verify(instanceContext(context))
         return { instances, instances_sha256 }
@@ -482,7 +519,8 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances) 
         } else if (name === 'host_network') await bindHostNetwork(priorNetwork)
         else if (name === 'object_capacity') replace(objectFile, await objectCapacity(), priorCapacity, 8192)
         else if (name === 'instances') await recoverInstances.restore(instanceContext(context))
-        else if (name !== 'backend_images') return apply(name)
+        else if (name === 'backend_images') return backendFacts(context, true)
+        else return apply(name)
         return bootFacts(name, context)
       },
       resume: async (name, context) => {

@@ -12,6 +12,9 @@ import type { LinuxExecutionResourceSupervisor } from './execution-linux-resourc
 vi.mock('node:child_process',()=>({execFile:vi.fn()}))
 afterEach(()=>{vi.restoreAllMocks();vi.useRealTimers()})
 
+const shutdownText = '[Unit]\nDefaultDependencies=no\n'
+const shutdownPath = (unit: string) => '/run/systemd/system/' + unit + '.d/00-crabot-shutdown.conf'
+
 function fixture() {
   vi.spyOn(process,'platform','get').mockReturnValue('linux');vi.spyOn(process,'getuid').mockReturnValue(0)
   const record:ExecutionDomainRecord={domain_id:'70000000-0000-4000-8000-000000000001',owner:{instance_id:'a',runtime_id:'one'},
@@ -24,17 +27,39 @@ function fixture() {
   const nodes=new Map<string,fs.Stats>(),files=new Map<string,string>(),descriptors=new Map<number,{data:Buffer;offset:number}>()
   const directory={uid:0,mode:0o40755,isDirectory:()=>true} as fs.Stats
   const fragment={uid:0,mode:0o100644,nlink:1,size:512,isFile:()=>true} as fs.Stats
-  for(const name of ['/','/run','/run/cqresources','/run/systemd','/run/systemd/transient'])nodes.set(name,directory)
-  const facts=new Map(roles.map(role=>[role.parent,{Id:role.parent,Job:'',Transient:'yes',FragmentPath:'/run/systemd/transient/'+role.parent,ControlGroup:role.cgroup_path}]))
+  for(const name of ['/','/run','/run/cqresources','/run/systemd','/run/systemd/transient','/run/systemd/system'])nodes.set(name,directory)
+  const facts=new Map(roles.map(role=>[role.parent,{Id:role.parent,Job:'',Transient:'yes',FragmentPath:'/run/systemd/transient/'+role.parent,ControlGroup:role.cgroup_path,
+    DefaultDependencies:'no',DropInPaths:'',Before:'shutdown.target',Conflicts:'shutdown.target',NeedDaemonReload:'no'}]))
   for(const role of roles) {
     nodes.set('/sys/fs/cgroup'+role.cgroup_path,directory);nodes.set(facts.get(role.parent)!.FragmentPath,{...fragment} as fs.Stats)
     files.set('/sys/fs/cgroup'+role.cgroup_path+'/cgroup.events','populated 0\nfrozen 0')
   }
   vi.spyOn(fs,'realpathSync').mockImplementation(file=>String(file))
   vi.spyOn(fs,'lstatSync').mockImplementation(file=>{const value=nodes.get(String(file));if(value)return value;throw Object.assign(new Error('missing fixture fact'),{code:'ENOENT'})})
+  const prepareConfig = (unit: string, value = shutdownText) => {
+    const location = shutdownPath(unit), fact = facts.get(unit)!
+    nodes.set(location.slice(0, location.lastIndexOf('/')), directory)
+    nodes.set(location, { ...fragment, size: Buffer.byteLength(value) } as fs.Stats)
+    files.set(location, value)
+    Object.assign(fact, { DropInPaths: location, Before: '', Conflicts: '' })
+  }
+  vi.spyOn(fs,'mkdirSync').mockImplementation(((target:string) => {
+    if(nodes.has(target))throw Object.assign(new Error('existing fixture directory'),{code:'EEXIST'})
+    nodes.set(target,directory)
+  }) as typeof fs.mkdirSync)
+  vi.spyOn(fs,'writeFileSync').mockImplementation((target, data)=>{
+    const name=String(target), value=String(data)
+    if(nodes.has(name))throw Object.assign(new Error('existing fixture file'),{code:'EEXIST'})
+    nodes.set(name,{...fragment,size:Buffer.byteLength(value)} as fs.Stats);files.set(name,value)
+  })
+  vi.spyOn(fs,'readdirSync').mockImplementation(((dir:string)=>{
+    return [...nodes.keys()].filter(f=>f.startsWith(dir+'/')&&!f.slice(dir.length+1).includes('/')).map(f=>f.slice(dir.length+1))
+  }) as typeof fs.readdirSync)
+  vi.spyOn(fs,'unlinkSync').mockImplementation(file=>{nodes.delete(String(file));files.delete(String(file))})
+  vi.spyOn(fs,'rmdirSync').mockImplementation(file=>{nodes.delete(String(file))})
   let next=10
   vi.spyOn(fs,'openSync').mockImplementation(file=>{const value=files.get(String(file));if(value===undefined)throw new Error('missing kernel fact');const fd=next++;descriptors.set(fd,{data:Buffer.from(value),offset:0});return fd})
-  vi.spyOn(fs,'fstatSync').mockImplementation(()=>({isFile:()=>true}) as fs.Stats)
+  vi.spyOn(fs,'fstatSync').mockImplementation(()=>fragment)
   vi.spyOn(fs,'readSync').mockImplementation(((fd:number,buffer:Buffer,offset:number,length:number)=>{const value=descriptors.get(fd)!;const size=Math.min(length,value.data.length-value.offset);value.data.copy(buffer,offset,value.offset,value.offset+size);value.offset+=size;return size}) as typeof fs.readSync)
   vi.spyOn(fs,'closeSync').mockImplementation(fd=>{descriptors.delete(fd)})
   const stopped:string[]=[],commands:Array<{file:string;args:string[]}>=[]
@@ -46,11 +71,25 @@ function fixture() {
   }
   vi.mocked(execFile).mockImplementation(((file:string,args:string[],_options:unknown,callback:(error:Error|null,stdout:string)=>void)=>{
     commands.push({file,args})
+    if(file==='/usr/bin/busctl') {
+      const unit=args[7], fact=facts.get(unit)!,role=roles.find(value=>value.parent===unit)!
+      expect(files.get(shutdownPath(unit))).toBe(shutdownText)
+      nodes.set(fact.FragmentPath,fragment)
+      nodes.set('/sys/fs/cgroup'+fact.ControlGroup,directory)
+      for(const [name,value] of Object.entries({'memory.max':role.memory_bytes,'memory.swap.max':0,'pids.max':role.pids,'cpu.max':(role.nano_cpus/10000)+' 100000'}))
+        files.set('/sys/fs/cgroup'+fact.ControlGroup+'/'+name,String(value))
+      for(const parent of ['/sys','/sys/fs','/sys/fs/cgroup','/sys/fs/cgroup/crabot.slice','/sys/fs/cgroup/crabot.slice/crabot-a.slice',
+        '/sys/fs/cgroup/crabot.slice/crabot-a.slice/crabot-a-slot.slice'])nodes.set(parent,directory)
+      fact.DropInPaths=shutdownPath(unit)
+      callback(null,'queued')
+      return {} as ReturnType<typeof execFile>
+    }
     if(file!=='/usr/bin/systemctl')throw new Error('unexpected executable')
     if(args[0]==='show') {
       const output=args.filter(arg=>!arg.startsWith('--')&&arg!=='show').map(unit=>Object.entries(facts.get(unit)!).map(([key,value])=>key+'='+value).join('\n')).join('\n\n')
       callback(null,showOutput?showOutput(output):output)
-    }else if(args[0]==='stop') {
+    }else if(args[0]==='start') callback(null,'')
+    else if(args[0]==='stop') {
       if(stopFailure)callback(Object.assign(new Error('stop failed'),{code:1}),'')
       else{stopped.push(args[1]);collect(args[1]);callback(null,'')}
     }else throw new Error('unexpected systemctl operation')
@@ -72,7 +111,7 @@ function fixture() {
     verifyActive:vi.fn(async()=>{}),verifyStopped:vi.fn(async()=>({floor,reusable})),verifyFloor:vi.fn(async()=>{if(!floor)throw new Error('missing floor');return {floor,reusable}})} as unknown as LinuxExecutionResourceSupervisor
   const resources=new LinuxExecutionResources({runtime_directory:'/run/cqresources',image:'sha256:'+'1'.repeat(64),arch:'arm64'},
     {account:()=>undefined,profile:()=>undefined},{} as ExecutionOpenSandboxClient,{inspectPeer:()=>null,inspectProcess:()=>null},slots,supervisor)
-  return {record,plan,roles,nodes,files,facts,commands,stopped,resources,collect,fragment,directory,slot,reclaim,seal,complete,reclaimNative,supervisor,
+  return {record,plan,roles,nodes,files,facts,commands,stopped,resources,collect,prepareConfig,fragment,directory,slot,reclaim,seal,complete,reclaimNative,supervisor,
     reuse:(value:boolean)=>{reusable=value},
     keep:()=>{keepFragment=true},failStop:()=>{stopFailure=true},alterOutput:(change:(output:string)=>string)=>{showOutput=change}}
 }
@@ -97,6 +136,44 @@ describe('Linux persistent workspace without a disk quota prerequisite',()=>{
     if(change==='ancestor')f.nodes.set(f.location.volume,{...f.directory,mode:0o40777} as fs.Stats)
     if(change==='replacement')vi.mocked(fs.realpathSync).mockImplementation(file=>String(file)===f.location.path?'/other-user':String(file))
     expect(f.verify).toThrow('NOT_READY');expect(f.commands).toEqual([])
+  })
+})
+
+describe('Linux work-domain shutdown ordering',()=>{
+  it('publishes the fixed config before creating a slice and reads back both shutdown dependencies',async()=>{
+    const f=fixture(), role=f.roles[2], fact=f.facts.get(role.parent)!
+    f.collect(role.parent)
+    Object.assign(fact,{Before:'',Conflicts:''})
+    await Reflect.get(f.resources,'createRole').call(f.resources,role,{pending:0,uncertain:false})
+    expect(f.files.get(shutdownPath(role.parent))).toBe(shutdownText)
+    expect(f.commands.map(row=>row.file)).toEqual(['/usr/bin/busctl','/usr/bin/systemctl','/usr/bin/systemctl'])
+  })
+  it('retains the original scopes and quotas when the actual unit still conflicts with shutdown',async()=>{
+    const f=fixture(),role=f.roles[0]
+    f.prepareConfig(role.parent)
+    f.facts.get(role.parent)!.Conflicts='shutdown.target'
+    await expect(f.resources.reclaim(f.record,f.plan)).rejects.toMatchObject({code:'OUTCOME_UNKNOWN'})
+    expect(f.stopped).toEqual([])
+    expect(f.files.get(shutdownPath(role.parent))).toBe(shutdownText)
+    expect(f.seal).not.toHaveBeenCalled()
+  })
+  it('removes the original configurations after collecting all three slices, before returning capacity',async()=>{
+    const f=fixture()
+    for(const role of f.roles)f.prepareConfig(role.parent)
+    f.reclaimNative.mockImplementationOnce(async()=>{
+      expect(f.roles.every(role=>!f.files.has(shutdownPath(role.parent)))).toBe(true)
+      throw new Error('controlled proof boundary')
+    })
+    await expect(f.resources.reclaim(f.record,f.plan)).rejects.toThrow('controlled proof boundary')
+    expect(f.stopped).toEqual(f.roles.map(role=>role.parent))
+  })
+  it('finishes a partial retirement after collecting the last definitions',async()=>{
+    const f=fixture(),role=f.roles[0]
+    f.prepareConfig(role.parent)
+    for(const item of f.roles)f.collect(item.parent)
+    await f.resources.reclaim(f.record,f.plan)
+    expect(f.stopped).toEqual([])
+    expect(f.files.has(shutdownPath(role.parent))).toBe(false)
   })
 })
 

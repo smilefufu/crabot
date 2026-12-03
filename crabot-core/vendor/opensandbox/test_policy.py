@@ -52,7 +52,12 @@ class PolicyTests(unittest.TestCase):
         self.platform = {"plans_directory": "/root/plans", "infrastructure": role("infra")}
         mock = patch.object(policy, "platform", return_value=self.platform)
         mock.start(); self.addCleanup(mock.stop)
-        mock = patch.object(policy, "_private_json", side_effect=lambda file: copy.deepcopy(self.plans[str(file).removeprefix("/root/plans/domain-").removesuffix(".json")]))
+        def read_policy(file, maximum=65536):
+            if str(file).startswith("/root/plans/domain-"):
+                return copy.deepcopy(self.plans[str(file).removeprefix("/root/plans/domain-").removesuffix(".json")])
+            raise FileNotFoundError(str(file))
+
+        mock = patch.object(policy, "_private_json", side_effect=read_policy)
         mock.start(); self.addCleanup(mock.stop)
         mock = patch.object(Path, "is_file", return_value=True)
         mock.start(); self.addCleanup(mock.stop)
@@ -76,7 +81,7 @@ class PolicyTests(unittest.TestCase):
                 "NanoCpus": limits["nano_cpus"], "PidsLimit": limits["pids"], "SecurityOpt": ["no-new-privileges=true", "apparmor=" + policy.APPARMOR_PROFILE,
                 "seccomp=" + json.dumps(policy._security_policy("work"))],
                 "CapDrop": ["SYS_ADMIN"], "LogConfig": {"Type": "local", "Config": {"max-size": "1m", "max-file": "2"}}}
-        return types.SimpleNamespace(reload=lambda: None, name="sandbox-" + domain,
+        return types.SimpleNamespace(id=owner * 64, reload=lambda: None, name="sandbox-" + domain,
                                      attrs={"Config": {"Labels": labels, "User": "62001:62001" if owner == "a" else "62002:62002"}, "HostConfig": host, "State": {"Pid": 0, "Status": "created"}, "AppArmorProfile": ""})
 
     def test_one_server_keeps_parallel_thread_plans_separate(self):
@@ -187,6 +192,48 @@ class PolicyTests(unittest.TestCase):
         container.attrs["Config"]["Labels"] = {}
         service = types.SimpleNamespace(docker_client=types.SimpleNamespace(containers=types.SimpleNamespace(list=lambda **kwargs: [container])))
         with self.assertRaisesRegex(RuntimeError, "unrecognized"): policy.verify_restore(service)
+
+    def test_retained_auxiliary_is_statically_verified_and_excluded_from_native_restore(self):
+        aux = self.container("a", DOMAINS[0])
+        aux.attrs["Config"]["Labels"].pop("opensandbox.io/id")
+        aux.attrs["Config"]["Labels"]["opensandbox.io/egress-sidecar-for"] = DOMAINS[0]
+        aux.attrs["HostConfig"].update(Privileged=False, RestartPolicy={"Name":"no","MaximumRetryCount":0})
+        aux.attrs["HostConfig"]["SecurityOpt"][2] = "seccomp=" + json.dumps(policy._security_policy("auxiliary"))
+        aux.attrs["State"] = {"Pid":0,"Status":"exited","Running":False,"Paused":False,"Restarting":False,"Dead":False}
+        aux.attrs["AppArmorProfile"] = policy.APPARMOR_PROFILE
+        service = types.SimpleNamespace(docker_client=types.SimpleNamespace(containers=types.SimpleNamespace(list=lambda **kwargs: [aux])))
+        with patch.object(policy, "_retained_boot_ids", return_value={aux.id}), patch.object(Path, "is_file", return_value=False):
+            self.assertEqual(policy.verify_restore(service), [])
+            aux.attrs["State"]["Pid"] = 10
+            with self.assertRaises(RuntimeError):
+                policy.verify_restore(service)
+            aux.attrs["State"]["Pid"] = 0
+            aux.attrs["HostConfig"]["RestartPolicy"]["Name"] = "always"
+            with self.assertRaises(RuntimeError):
+                policy.verify_restore(service)
+        aux.attrs["HostConfig"]["RestartPolicy"]["Name"] = "no"
+        with patch.object(Path, "is_file", return_value=False), self.assertRaisesRegex(RuntimeError, "cgroup is not prepared"):
+            policy.verify_restore(service)
+
+    def test_retained_inventory_requires_the_current_boot_record_and_completed_inventory(self):
+        identity = {"boot_id": DOMAINS[0], "core_id": "a" * 64, "profile_sha256": "b" * 64}
+        record = {"version": 1, "binding": identity, "operation_id": DOMAINS[1], "object_ids": ["a" * 64]}
+        digest = "c" * 64
+        current = {"binding": identity, "operation_id": DOMAINS[1], "steps": [
+            {"step":"backend_images","status":"completed","facts":{"stopped_objects":1,"inventory_record_sha256":digest}},
+            {"step":"server","status":"dispatching"},
+        ]}
+
+        def mock_read(file, maximum):
+            if str(file).endswith("/boot-inventory.json"):
+                return copy.deepcopy(record), digest
+            return {"version":1, "current":copy.deepcopy(current)}, "f" * 64
+
+        with patch.object(policy, "_private_json", side_effect=mock_read), patch.object(policy, "_creation_peer", return_value=identity):
+            self.assertEqual(policy._retained_boot_ids(), {"a" * 64})
+            current["steps"][0]["facts"]["inventory_record_sha256"] = "d" * 64
+            with self.assertRaises(RuntimeError):
+                policy._retained_boot_ids()
 
     def test_security_log_and_actual_cgroup_readback_are_required(self):
         for change in [{"SecurityOpt": []}, {"CapAdd": ["SYS_ADMIN"]}, {"CapDrop": []}, {"LogConfig": {"Type": "json-file"}}]:

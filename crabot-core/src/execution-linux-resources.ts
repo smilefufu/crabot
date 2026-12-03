@@ -14,6 +14,8 @@ import { controlUuid, ExecutionControlError } from './execution-control-protocol
 import { LinuxExecutionSlots } from './execution-linux-slots.js'
 import { LinuxExecutionResourceSupervisor } from './execution-linux-resource-supervisor.js'
 import type { LinuxExecutionControlBudget } from './execution-managed-core-types.js'
+import { executionSystemdDirectory, executionShutdownConfig, executionShutdownDropIn,
+  hasExecutionShutdownOrdering } from './execution-systemd-shutdown.js'
 
 type RoleBudget = LinuxExecutionControlBudget
 export interface LinuxExecutionProfile {
@@ -44,7 +46,9 @@ interface FixedLinuxInstallation {
   image:string
   arch:'arm64'|'amd64'
 }
-interface LinuxUnitFacts {Id:string;Job:string;Transient:string;FragmentPath:string;ControlGroup:string}
+const unitProperties = ['Id', 'Job', 'Transient', 'FragmentPath', 'ControlGroup', 'DefaultDependencies',
+  'DropInPaths', 'Before', 'Conflicts', 'NeedDaemonReload'] as const
+type LinuxUnitFacts = Record<typeof unitProperties[number], string>
 interface PreparationScope {pending:number;uncertain:boolean;unstarted?:boolean}
 const environment={PATH:'/usr/bin:/bin',LANG:'C',SYSTEMD_COLORS:'0',SYSTEMD_PAGER:'cat'}
 const integer=(value:number)=>Number.isSafeInteger(value)&&value>0
@@ -79,14 +83,16 @@ function protectedDirectory(directory:string):void {
     if(current===path.dirname(current))break
   }
 }
-function boundedRead(file:string,max=1024*1024):string {
+function boundedRead(file:string,max=1024*1024,rootConfiguration=false):string {
   const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK)
   try {
-    if(!fs.fstatSync(fd).isFile())throw new ExecutionControlError('NOT_READY')
+    const info=fs.fstatSync(fd)
+    if(!info.isFile()||rootConfiguration&&(info.uid!==0||info.mode&0o022||info.nlink!==1))throw new ExecutionControlError('NOT_READY')
     const bytes=Buffer.alloc(max+1);let size=0,count=0
     while(size<bytes.length&&(count=fs.readSync(fd,bytes,size,bytes.length-size,null))>0)size+=count
     if(size>max)throw new ExecutionControlError('NOT_READY')
-    return bytes.subarray(0,size).toString('utf8').trim()
+    const value=bytes.subarray(0,size).toString('utf8')
+    return rootConfiguration?value:value.trim()
   }finally{fs.closeSync(fd)}
 }
 function mountFact(directory:string):{device:string;root:string;type:string;options:string[]}|null {
@@ -325,7 +331,8 @@ export class LinuxExecutionResources implements OpenSandboxResources {
     const slot=this.slots.lookup(record)
     if(!slot)return
     this.originalSlot(record,plan)
-    if(!this.roles(plan).every(role=>this.unitCollected(role)))throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    if(!this.roles(plan).every(role=>this.unitCollected(role)&&!present(path.dirname(executionShutdownDropIn(role.parent)))))
+      throw new ExecutionControlError('OUTCOME_UNKNOWN')
     await this.supervisor.reconcile(record)
     let actual=await this.supervisor.verifyFloor(record)
     if(!actual.reusable) {
@@ -348,18 +355,30 @@ export class LinuxExecutionResources implements OpenSandboxResources {
   }
   private async collectRoles(plan:OpenSandboxExecutionPlan,scope:PreparationScope):Promise<void> {
     const roles=this.roles(plan)
-    const pending=roles.filter(role=>!this.unitCollected(role))
-    if(pending.length===0)return
-    const facts=await this.unitFacts(pending)
-    for(const role of pending) {
-      this.transientUnit(role,facts.get(role.parent)!)
-      if(present('/sys/fs/cgroup'+role.cgroup_path)&&!groupEmpty(role))throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    const affected=roles.map(role=>{
+      const config=executionShutdownDropIn(role.parent)
+      return {role,config,pending:!this.unitCollected(role),configured:present(path.dirname(config))}
+    }).filter(item=>item.pending||item.configured)
+    if(affected.length===0)return
+    const facts=await this.unitFacts(affected.map(item=>item.role))
+    for(const {role,pending} of affected) {
+      const actual=facts.get(role.parent)!
+      if(actual.Job!=='')throw new ExecutionControlError('OUTCOME_UNKNOWN')
+      if(pending) {
+        this.transientUnit(role,actual)
+        if(present('/sys/fs/cgroup'+role.cgroup_path)&&!groupEmpty(role))throw new ExecutionControlError('OUTCOME_UNKNOWN')
+      } else this.readShutdownConfig(role, true)
     }
-    for(const role of pending)await preparationCommand(scope,'/usr/bin/systemctl',['stop',role.parent])
+    for(const {role,pending} of affected)if(pending)await preparationCommand(scope,'/usr/bin/systemctl',['stop',role.parent])
     const deadline=Date.now()+5000
     while(!roles.every(role=>this.unitCollected(role))) {
       if(Date.now()>=deadline)throw new ExecutionControlError('OUTCOME_UNKNOWN')
       await new Promise(resolve=>setTimeout(resolve,50))
+    }
+    for(const {role,config,configured} of affected) {
+      if(!configured)continue
+      if(this.readShutdownConfig(role,true))fs.unlinkSync(config)
+      fs.rmdirSync(path.dirname(config))
     }
   }
 
@@ -393,7 +412,17 @@ export class LinuxExecutionResources implements OpenSandboxResources {
   }
   private async createRole(role:ExecutionBackendRoleLimit,scope:PreparationScope):Promise<void> {
     const unit=role.parent
-    if(!/^[a-zA-Z0-9_-]{1,220}\.slice$/.test(unit)||![role.memory_bytes,role.nano_cpus,role.pids].every(integer)||role.nano_cpus%1000!==0)throw new ExecutionControlError('NOT_READY')
+    if(![role.memory_bytes,role.nano_cpus,role.pids].every(integer)||role.nano_cpus%1000!==0)throw new ExecutionControlError('NOT_READY')
+    const config=executionShutdownDropIn(unit)
+    const locations=['/etc/systemd/system',executionSystemdDirectory,'/run/systemd/transient',
+      '/usr/local/lib/systemd/system','/usr/lib/systemd/system','/lib/systemd/system']
+    try {
+      protectedDirectory(executionSystemdDirectory)
+      if(!this.unitCollected(role)||locations.some(directory=>present(path.join(directory,unit))||present(path.join(directory,unit+'.d'))))
+        throw new ExecutionControlError('OUTCOME_UNKNOWN')
+      fs.mkdirSync(path.dirname(config),{mode:0o700})
+      fs.writeFileSync(config,executionShutdownConfig,{flag:'wx',mode:0o600})
+    } catch(error) {scope.uncertain=true;throw error}
     const properties=[['DefaultDependencies','b','false'],['MemoryAccounting','b','true'],['CPUAccounting','b','true'],['TasksAccounting','b','true'],
       ['MemoryMax','t',String(role.memory_bytes)],['MemorySwapMax','t','0'],['TasksMax','t',String(role.pids)],['CPUWeight','t','100'],
       ['CPUQuotaPerSecUSec','t',String(role.nano_cpus/1000)],['CPUQuotaPeriodUSec','t','100000'],['StopWhenUnneeded','b','false'],['CollectMode','s','inactive-or-failed']]
@@ -401,7 +430,7 @@ export class LinuxExecutionResources implements OpenSandboxResources {
       'StartTransientUnit','ssa(sv)a(sa(sv))',unit,'fail',String(properties.length),...properties.flat(),'0'])
     // StartTransientUnit queues a job; wait for the original unit before accepting its readback.
     await preparationCommand(scope,'/usr/bin/systemctl',['start',unit])
-    this.transientUnit(role,(await this.unitFacts([role])).get(unit)!)
+    this.transientUnit(role,(await this.unitFacts([role])).get(unit)!,true)
     this.role(role)
   }
   private async assertPreparationIdle(plan:OpenSandboxExecutionPlan):Promise<void> {
@@ -415,10 +444,11 @@ export class LinuxExecutionResources implements OpenSandboxResources {
   private async unitFacts(roles:ReadonlyArray<ExecutionBackendRoleLimit>):Promise<Map<string,LinuxUnitFacts>> {
     const expected=new Set(roles.map(role=>role.parent)),facts=new Map<string,LinuxUnitFacts>()
     if(roles.length<1||roles.length>3||expected.size!==roles.length)throw new ExecutionControlError('NOT_READY')
-    const output=await command('/usr/bin/systemctl',['show','--property=Id','--property=Job','--property=Transient','--property=FragmentPath','--property=ControlGroup',...expected])
+    const output=await command('/usr/bin/systemctl',['show',...unitProperties.map(key=>'--property='+key),...expected])
     for(const block of output.split(/\n\s*\n/)) {
       const lines=block.split('\n'),value=Object.fromEntries(lines.map(line=>{const at=line.indexOf('=');return [line.slice(0,at),line.slice(at+1)]})) as unknown as LinuxUnitFacts
-      if(lines.length!==5||Object.keys(value).sort().join(',')!=='ControlGroup,FragmentPath,Id,Job,Transient'||!expected.delete(value.Id))throw new ExecutionControlError('OUTCOME_UNKNOWN')
+      if(lines.length!==unitProperties.length||Object.keys(value).length!==unitProperties.length
+        ||!unitProperties.every(key=>Object.prototype.hasOwnProperty.call(value,key))||!expected.delete(value.Id))throw new ExecutionControlError('OUTCOME_UNKNOWN')
       facts.set(value.Id,value)
     }
     if(expected.size!==0)throw new ExecutionControlError('OUTCOME_UNKNOWN')
@@ -429,13 +459,31 @@ export class LinuxExecutionResources implements OpenSandboxResources {
     return !present('/sys/fs/cgroup'+role.cgroup_path)&&!present(this.unitFragment(role))&&!present(this.unitFragment(role)+'.d')
       &&!present('/run/systemd/system.control/'+role.parent+'.d')
   }
-  private transientUnit(role:ExecutionBackendRoleLimit,facts:LinuxUnitFacts):void {
+  private readShutdownConfig(role:ExecutionBackendRoleLimit, allowEmpty=false):boolean {
+    const config=executionShutdownDropIn(role.parent), directory=path.dirname(config)
+    if(!present(directory))return false
+    try {
+      protectedDirectory(directory)
+      const names=fs.readdirSync(directory)
+      if(allowEmpty&&names.length===0)return false
+      if(names.length!==1||names[0]!==path.basename(config)
+        ||boundedRead(config,Buffer.byteLength(executionShutdownConfig),true)!==executionShutdownConfig)
+        throw new ExecutionControlError('OUTCOME_UNKNOWN')
+      return true
+    } catch {throw new ExecutionControlError('OUTCOME_UNKNOWN')}
+  }
+  private transientUnit(role:ExecutionBackendRoleLimit,facts:LinuxUnitFacts,requireShutdown=false):void {
     const fragment=this.unitFragment(role),groupExists=present('/sys/fs/cgroup'+role.cgroup_path)
     if(facts.Id!==role.parent||facts.Job!==''||facts.Transient!=='yes'||facts.FragmentPath!==fragment
       ||facts.ControlGroup!==role.cgroup_path&&(groupExists||facts.ControlGroup!=='')||present('/run/systemd/system.control/'+role.parent+'.d'))throw new ExecutionControlError('OUTCOME_UNKNOWN')
     protectedDirectory(path.dirname(fragment))
     const info=fs.lstatSync(fragment)
     if(!info.isFile()||info.uid!==0||info.mode&0o022||info.nlink!==1||info.size>16384)throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    const configured=this.readShutdownConfig(role)
+    if((requireShutdown||configured||facts.DropInPaths!=='')&&(!configured
+      ||facts.DropInPaths!==executionShutdownDropIn(role.parent)||facts.NeedDaemonReload!=='no'
+      ||!hasExecutionShutdownOrdering(facts.DefaultDependencies,facts.Before,facts.Conflicts)))
+      throw new ExecutionControlError('OUTCOME_UNKNOWN')
   }
   private role(role:ExecutionBackendRoleLimit):void {
     if(!/^[A-Za-z0-9_-]+\.slice$/.test(role.parent)||!path.isAbsolute(role.cgroup_path)||path.normalize(role.cgroup_path)!==role.cgroup_path||role.cgroup_path==='/')throw new ExecutionControlError('NOT_READY')

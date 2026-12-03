@@ -30,6 +30,8 @@ test('recognizes original inert objects without touching the unknown domain or i
   const f = original(), before = structuredClone(f.domain)
   const proof = f.prove([f.sidecar, f.work])
   assert.equal(proof.stopped_objects, 2)
+  assert.deepEqual(proof.retained_object_ids, [f.work.id, f.sidecar.id])
+  assert.deepEqual(f.prove([f.sidecar]).retained_object_ids, [f.sidecar.id])
   assert.deepEqual(f.prove([f.work, f.sidecar]), proof)
   assert.deepEqual(f.domain, before)
 })

@@ -14,6 +14,8 @@ import { ExecutionPlatformState } from './execution-platform-state.js'
 import { observeLinuxExecutionWorkspaceAnchor, prepareLinuxExecutionWorkspaceAnchor, verifyLinuxExecutionWorkspaceSource } from './execution-linux-workspace-anchor.js'
 import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
 import { PrivateExecutionJournal } from './private-execution-journal.js'
+import { executionSystemdDirectory as systemdRuntime, executionShutdownConfig, executionShutdownDropIn as shutdownDropIn,
+  hasExecutionShutdownOrdering } from './execution-systemd-shutdown.js'
 
 type Registry = Parameters<typeof createLinuxExecutionServices>[1]['registry']
 type Account = LinuxExecutionServiceConfiguration['controls'][number]['account']
@@ -36,9 +38,7 @@ function diagnose(uid: number, stage: Stage, error: unknown): void {
 }
 const environment = { PATH: '/usr/sbin:/usr/bin:/sbin:/bin', LANG: 'C', SYSTEMD_COLORS: '0', SYSTEMD_PAGER: 'cat' }
 const unknown = (): never => { throw new ExecutionControlError('OUTCOME_UNKNOWN') }
-const systemdRuntime = '/run/systemd/system'
-const shutdownConfig = Buffer.from('[Unit]\nDefaultDependencies=no\n')
-const shutdownDropIn = (unit: string) => path.join(systemdRuntime, unit + '.d', '00-crabot-shutdown.conf')
+const shutdownConfig = Buffer.from(executionShutdownConfig)
 const helperSettings = ['MemoryMax', 'TasksMax', 'Description'] as const
 const properties = ['Id', 'LoadState', 'Transient', 'FragmentPath', 'ControlGroup', 'InvocationID', 'Job', 'Description',
   'DefaultDependencies', 'DropInPaths', 'Before', 'Conflicts', 'MemoryMax', 'TasksMax']
@@ -87,8 +87,8 @@ async function parentFacts(role: ExecutionBackendRoleLimit, current: () => void)
   const dropIns = new Set(paths)
   if (f.get('LoadState') !== 'loaded' || f.get('Transient') !== 'yes' || f.get('ControlGroup') !== role.cgroup_path
     || f.get('FragmentPath') !== '/run/systemd/transient/' + role.parent || !/^[a-f0-9]{32}$/.test(f.get('InvocationID') ?? '')
-    || f.get('DefaultDependencies') !== 'no' || dropIns.size !== paths.length || !dropIns.delete(config)
-    || ['Before', 'Conflicts'].some(key => f.get(key)!.split(/\s+/).includes('shutdown.target'))) return unknown()
+    || !hasExecutionShutdownOrdering(f.get('DefaultDependencies')!, f.get('Before')!, f.get('Conflicts')!)
+    || dropIns.size !== paths.length || !dropIns.delete(config)) return unknown()
   try {
     protectedDirectory(path.dirname(config))
     if (!readProtected(config, shutdownConfig.length, true).equals(shutdownConfig)) return unknown()

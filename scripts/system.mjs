@@ -14,6 +14,7 @@ import { recoverSystemOperation } from './lib/system-recovery-cli.mjs'
 import { submitSystemOperation, systemOperationStage } from './lib/system-job-client.mjs'
 import { prepareSystemExecutionInstance } from './lib/system-execution-control.mjs'
 import { readSystemBootId } from './lib/system-context.mjs'
+import { failedSharedExecutionUnit } from './lib/execution-systemd-boot.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 
@@ -25,6 +26,12 @@ try {
   verifyRootExecutable(path.join(root, 'scripts/system-user-helper.mjs'))
   const store = new SystemOperationStore(registry)
   if (args.action === 'status') {
+    const sharedFailure = await failedSharedExecutionUnit()
+    if (sharedFailure) {
+      console.log('共享执行设施待恢复。请检查 journalctl -u ' + sharedFailure + ' -n 80 --no-pager，保留原账本和收据。'
+        + '修复原故障后执行 sudo systemctl start crabot-execution-boot.service。成功时会报告本次开机恢复收据及正式控制入口已核验。')
+      process.exitCode = 1
+    }
     const recoveryRepairs = {
       MAINTENANCE: '请先核对并完成影响本实例的原管理员作业。',
       ACCOUNT_UNVERIFIED: '请核对本人的 Linux UID、GID、主目录和原登记。',

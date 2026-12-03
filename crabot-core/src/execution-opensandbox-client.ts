@@ -23,6 +23,12 @@ export class ExecutionOpenSandboxClient {
     this.http=new BoundedExecutionHttp(connection)
   }
 
+  async verifyManagement():Promise<void> {
+    const value=await this.api('/sandboxes?page=1&pageSize=1','GET') as {items?:unknown;pagination?:{page?:unknown;pageSize?:unknown}}|null
+    if(!Array.isArray(value?.items)||value.items.length>1||value.pagination?.page!==1||value.pagination.pageSize!==1)
+      throw new ExecutionControlError('SERVICE_UNAVAILABLE')
+  }
+
   async createSandbox(request:object):Promise<string> {
     const result=await this.api('/sandboxes','POST',request)
     if(!result||typeof result!=='object'||!controlUuid((result as {id?:unknown}).id))throw new ExecutionControlError('OUTCOME_UNKNOWN')

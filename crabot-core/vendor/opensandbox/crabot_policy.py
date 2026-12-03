@@ -102,7 +102,7 @@ def _private_json(path, maximum=65536):
         os.close(fd)
 
 
-def _role(value):
+def _role(value, require_cgroup=True):
     if set(value) != {"parent", "cgroup_path", "memory_bytes", "nano_cpus", "pids"}:
         raise RuntimeError("invalid backend role")
     if not re.fullmatch(r"[A-Za-z0-9_-]+\.slice", value["parent"]):
@@ -112,7 +112,7 @@ def _role(value):
         raise RuntimeError("invalid backend cgroup path")
     if any(type(value[key]) is not int or not 0 < value[key] <= 9007199254740991 for key in ("memory_bytes", "nano_cpus", "pids")):
         raise RuntimeError("backend role limits must be positive safe integers")
-    if not (Path("/sys/fs/cgroup") / str(group).lstrip("/") / "cgroup.procs").is_file():
+    if require_cgroup and not (Path("/sys/fs/cgroup") / str(group).lstrip("/") / "cgroup.procs").is_file():
         raise RuntimeError("backend role cgroup is not prepared")
     return value
 
@@ -214,7 +214,7 @@ def _object_capacity():
     if _private_json(source, 8192)[1] != digest: raise RuntimeError("object capacity source changed during observation")
 
 
-def plan(domain_id):
+def plan(domain_id, *, require_cgroup=True):
     if not isinstance(domain_id, str) or not _UUID.fullmatch(domain_id):
         raise RuntimeError("invalid backend domain reference")
     value, digest = _private_json(Path(platform()["plans_directory"]) / ("domain-" + domain_id + ".json"))
@@ -226,7 +226,7 @@ def plan(domain_id):
     if set(value["roles"]) != {"work", "auxiliary"}:
         raise RuntimeError("invalid backend role set")
     for role in value["roles"].values():
-        _role(role)
+        _role(role, require_cgroup)
     if type(value["workload_uid"]) is not int or not 0 < value["workload_uid"] <= 0xfffffffe or type(value["workload_gid"]) is not int or not 0 <= value["workload_gid"] <= 0xfffffffe:
         raise RuntimeError("backend workload identity must be unprivileged")
     if not isinstance(value["request_json"], str) or len(value["request_json"].encode()) > 49152:
@@ -407,14 +407,25 @@ def host_config(role, original):
     return result
 
 
-def verify(container, role, running=False):
+def verify(container, role, running=False, *, retained=False):
     container.reload()
+    state = container.attrs.get("State") or {}
+    actual = container.attrs.get("HostConfig") or {}
+    if retained:
+        restart = actual.get("RestartPolicy") or {}
+        if (running or role not in ("work", "auxiliary") or state.get("Running") is not False
+                or type(state.get("Pid")) is not int or state["Pid"] != 0
+                or state.get("Status") not in ("created", "exited")
+                or any(state.get(key) for key in ("Paused", "Restarting", "Dead"))
+                or actual.get("Privileged") is not False or restart.get("Name") not in ("", "no")
+                or restart.get("MaximumRetryCount") != 0):
+            raise RuntimeError("retained backend object changed since boot inventory")
     config = container.attrs.get("Config", {})
     actual_labels = config.get("Labels") or {}
     if role == "infrastructure":
         value = platform()["infrastructure"]
     else:
-        data, digest = plan(actual_labels.get("crabot.domain_id"))
+        data, digest = plan(actual_labels.get("crabot.domain_id"), require_cgroup=not retained)
         expected_labels = {"crabot.plan_sha256": digest, "crabot.instance_id": data["owner"]["instance_id"],
                            "crabot.runtime_id": data["owner"]["runtime_id"], "crabot.commitment_id": data["commitment_id"]}
         if any(actual_labels.get(key) != expected for key, expected in expected_labels.items()):
@@ -422,7 +433,6 @@ def verify(container, role, running=False):
         value = data["roles"][role]
         if role == "work" and config.get("User") != str(data["workload_uid"]) + ":" + str(data["workload_gid"]):
             raise RuntimeError("backend workload identity inspection mismatch")
-    actual = container.attrs.get("HostConfig", {})
     expected = {"CgroupParent": value["parent"], "Memory": value["memory_bytes"], "MemorySwap": value["memory_bytes"],
                 "NanoCpus": value["nano_cpus"], "PidsLimit": value["pids"]}
     if any(actual.get(key) != wanted for key, wanted in expected.items()) or actual.get("Privileged"):
@@ -434,7 +444,7 @@ def verify(container, role, running=False):
     log_config = actual.get("LogConfig") or {}
     if log_config.get("Type") != "local" or log_config.get("Config") != {"max-size": "1m", "max-file": "2"}:
         raise RuntimeError("backend log limit inspection mismatch")
-    pid = container.attrs.get("State", {}).get("Pid", 0)
+    pid = state.get("Pid", 0)
     _verify_security(container.attrs, role, pid)
     if running and not pid:
         raise RuntimeError("backend container exited before verification")
@@ -449,15 +459,48 @@ def verify(container, role, running=False):
             raise RuntimeError("backend process escaped its protected resource parent")
 
 
+def _retained_boot_ids():
+    file = Path("/run/crabot-execution-domains/boot-inventory.json")
+    try:
+        record, digest = _private_json(file, 1048576)
+    except FileNotFoundError:
+        return set()
+    journal, _ = _private_json(Path("/var/lib/crabot-execution/boot-recovery.json"), 262144)
+    current = journal.get("current") or {}
+    binding = record.get("binding") or {}
+    peer = _creation_peer()
+    steps = {row["step"]: row for row in current.get("steps", [])}
+    inventory = steps.get("backend_images") or {}
+    ids = record.get("object_ids")
+    if (set(record) != {"version", "binding", "operation_id", "object_ids"} or record["version"] != 1
+            or journal.get("version") != 1 or binding != current.get("binding")
+            or binding.get("boot_id") != peer["boot_id"] or binding.get("core_id") != peer["core_id"]
+            or not _UUID.fullmatch(record.get("operation_id", "")) or record["operation_id"] != current.get("operation_id")
+            or inventory.get("status") != "completed" or inventory.get("facts", {}).get("inventory_record_sha256") != digest
+            or (steps.get("server") or {}).get("status") not in ("dispatching", "completed")
+            or not isinstance(ids, list) or len(ids) > 12672
+            or any(not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}", value) for value in ids)
+            or ids != sorted(set(ids)) or len(ids) != inventory["facts"].get("stopped_objects")):
+        raise RuntimeError("retained backend boot inventory is not verified")
+    return set(ids)
+
+
 def verify_restore(service):
     platform()
+    retained = _retained_boot_ids()
+    restoring = []
     for container in service.docker_client.containers.list(all=True, ignore_removed=True):
         metadata = (container.attrs.get("Config") or {}).get("Labels") or {}
         if metadata.get("opensandbox.io/egress-sidecar-for"):
-            verify(container, "auxiliary")
+            role = "auxiliary"
         elif metadata.get("opensandbox.io/id"):
-            verify(container, "work")
+            role = "work"
         elif container.name.startswith("sandbox-execd-"):
-            verify(container, "infrastructure")
+            role = "infrastructure"
         else:
             raise RuntimeError("dedicated backend contains an unrecognized object")
+        keep = container.id in retained
+        verify(container, role, retained=keep)
+        if not keep:
+            restoring.append(container)
+    return restoring

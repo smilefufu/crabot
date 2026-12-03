@@ -119,7 +119,14 @@ logger = logging.getLogger(__name__)""", "creation receipts")
             finally:
                 crabot_clear()
 """, "publish original creation outcome")
-            value = replace_once(value, "        self._restore_existing_sandboxes()", "        crabot_verify_restore(self)\n        self._restore_existing_sandboxes()", "restore verification")
+            value = replace_once(value, "        self._restore_existing_sandboxes()",
+                "        self._restore_existing_sandboxes(crabot_verify_restore(self))", "restore verified live inventory")
+            start = value.index("    def _restore_existing_sandboxes(self) -> None:\n")
+            end = value.index("        restored = 0\n", start)
+            value = replace_once(value, value[start:end],
+                "    def _restore_existing_sandboxes(self, containers) -> None:\n"
+                '        """Restore the inventory verified by the fixed Crabot policy."""\n\n',
+                "restore without rediscovering retained objects")
         ast.parse(value, filename=name)
         result[path] = value
     ast.parse(POLICY)

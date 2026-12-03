@@ -92,6 +92,14 @@ export class OpenSandboxCreationJournal {
     return journal
   }
 
+  verifyOriginalForBoot(record: ExecutionDomainRecord, boot_id: string, core_id: string): void {
+    const stage = this.load(record).initial
+    if (stage.version !== 2 || stage.phase !== 'dispatching' || stage.backend.boot_id === boot_id
+      || stage.backend.core_id !== core_id) return unknown()
+    const receipt = this.receipt(stage)?.initial
+    if (receipt?.state !== 'created' || receipt.sandbox_id !== record.sandbox_id) return unknown()
+  }
+
   closeBeforeAcceptance(stage: BoundCreation): PrivateExecutionJournal<OpenSandboxCreateReceipt> | undefined {
     const value: OpenSandboxCreateReceipt = { version: 1, ...this.identity, backend: stage.backend, state: 'closed_before_acceptance', sandbox_id: null, reason_code: null }
     try { PrivateExecutionJournal.initialize(this.directory, this.receiptFile, value) }

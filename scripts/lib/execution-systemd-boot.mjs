@@ -15,6 +15,14 @@ export function executionManagerState() {
   return show(['--property=SystemState', '--value'])
 }
 
+/** Diagnostics only. The actual readiness decision still belongs to the Root boot verifier. */
+export async function failedSharedExecutionUnit() {
+  for (const unit of ['crabot-execution-server.service', 'crabot-execution-boot.service']) {
+    if (await show([unit, '--property=ActiveState', '--value']) === 'failed') return unit
+  }
+  return null
+}
+
 /** The boot helper holds its systemd activation open until the protected Root publishes its socket. */
 export async function activeExecutionBootInvocation() {
   const unit = 'crabot-execution-boot.service'

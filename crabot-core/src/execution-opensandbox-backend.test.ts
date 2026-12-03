@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ExecutionOpenSandboxBackend, type OpenSandboxResources } from './execution-opensandbox-backend.js'
 import { ExecutionBridgeClient } from './execution-bridge-client.js'
 import { PrivateExecutionJournal } from './private-execution-journal.js'
+import { OpenSandboxCreationJournal } from './execution-opensandbox-creation.js'
 import type { ExecutionOpenSandboxClient } from './execution-opensandbox-client.js'
 import type { OpenSandboxExecutionPlan } from './execution-opensandbox-types.js'
 import type { ExecutionDomainEvidence, ExecutionDomainRecord } from './execution-domain-types.js'
@@ -56,6 +57,19 @@ function fixture(receiptBound=false) {
 }
 
 describe.skipIf(process.platform==='win32')('trusted OpenSandbox lifecycle assembly',()=>{
+  it('certifies a boot-retained object only from the original completed creation',()=>{
+    const f=fixture(true),boot='b0000000-0000-4000-8000-000000000002'
+    f.persist()
+    const journal=new OpenSandboxCreationJournal(f.directory,f.plan)
+    const record={...f.record,state:'unknown' as const,sandbox_id:f.sandbox}
+    expect(()=>journal.verifyOriginalForBoot(record,boot,f.binding.core_id)).toThrow('OUTCOME_UNKNOWN')
+    f.persistReceipt({state:'created',sandbox_id:f.sandbox})
+    expect(()=>journal.verifyOriginalForBoot(record,boot,f.binding.core_id)).not.toThrow()
+    expect(()=>journal.verifyOriginalForBoot(record,f.binding.boot_id,f.binding.core_id)).toThrow('OUTCOME_UNKNOWN')
+    expect(()=>journal.verifyOriginalForBoot(record,boot,'b'.repeat(64))).toThrow('OUTCOME_UNKNOWN')
+    expect(()=>journal.verifyOriginalForBoot({...record,sandbox_id:null},boot,f.binding.core_id)).toThrow('OUTCOME_UNKNOWN')
+  })
+
   it('requires a matching durable creation receipt before publishing ready or attaching the HTTP ID',async()=>{
     const missing=fixture(true)
     await expect(missing.create()).rejects.toThrow('OUTCOME_UNKNOWN')

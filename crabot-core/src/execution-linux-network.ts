@@ -75,8 +75,11 @@ function sockets(pid: number): Set<string> {
   } finally { directory.closeSync() }
   return result
 }
-function listeners(server: WorkerProcessIdentity, port: number): void {
-  const owned = sockets(server.pid), found = new Set<string>()
+export function assertExecutionManagementListener(pid: number, port: number): void {
+  if (!positive(pid) || pid === 1 || !positive(port) || port > 65535) return fail('OBSERVATION_UNAVAILABLE')
+  proc()
+  if (namespace(pid, 'net') !== namespace(process.pid, 'net')) return fail('BACKEND_NAMESPACE')
+  const owned = sockets(pid), found = new Set<string>()
   // Kernel ABI: docs.kernel.org/networking/proc_net_tcp.html. Both tables must be observable.
   for (const kind of ['tcp', 'tcp6'] as const) {
     const lines = read('/proc/self/net/' + kind, 256 * 1024).split('\n')
@@ -91,7 +94,7 @@ function listeners(server: WorkerProcessIdentity, port: number): void {
       if (parseInt(parts[1], 16) === port && owned.has(fields[9])) found.add(fields[9])
     }
   }
-  if (!found.size || ![...sockets(server.pid)].some(inode => found.has(inode))) fail('SERVER_LISTENER_MISSING')
+  if (!found.size || ![...sockets(pid)].some(inode => found.has(inode))) fail('SERVER_LISTENER_MISSING')
 }
 
 /** Necessary readback only. Trusted launchers still prove programs, units, budgets and TAP/egress policy. */
@@ -131,7 +134,7 @@ export class LinuxExecutionManagementNetwork {
           const value=status.get(key)
           return !/^[a-f0-9]{16}$/.test(value??'')||(BigInt('0x'+value)&(1n<<33n))!==0n
         })||read('/proc/'+peers[0].pid+'/attr/current',1024)!=='unconfined')return fail('BACKEND_PRIVILEGES')
-      listeners(peers[1], port)
+      assertExecutionManagementListener(peers[1].pid, port)
       for (const p of peers) this.original(p)
       this.foundation()
     })

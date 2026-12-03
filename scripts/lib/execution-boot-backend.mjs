@@ -32,5 +32,7 @@ export function proveBootInventory(objects, domains, planFor, egressImage) {
       || image !== (sidecar ? egressImage : JSON.parse(plan.request_json).image?.uri)) return unverified()
     seen.add(id);roles.add(key);facts.push([id, key])
   }
-  return { stopped_objects: facts.length, inventory_sha256: hash(JSON.stringify(facts.sort(([a], [b]) => a.localeCompare(b)))) }
+  facts.sort(([a], [b]) => a.localeCompare(b))
+  return { stopped_objects: facts.length, inventory_sha256: hash(JSON.stringify(facts)),
+    retained_object_ids: facts.map(([id]) => id) }
 }
