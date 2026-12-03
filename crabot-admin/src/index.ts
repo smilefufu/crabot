@@ -113,6 +113,7 @@ import {
   maskDomainSummary,
   maskTextSecrets,
   SelfManagementService,
+  type SkillMetaSnapshot,
   toAdminUndoEntryView,
   toMaskedMcpServerView,
   toMaskedSkillView,
@@ -13471,15 +13472,16 @@ export class AdminModule extends ModuleBase {
     })
     const snapshotCreated = updated.previous_snapshot?.snapshotted_at !== undefined
       && updated.previous_snapshot.snapshotted_at !== beforeSnapshotAt
+    const contentChanged = params.content !== undefined && snapshotCreated
     const undo = await this.selfManagementService.undoStore.append({
       actor: params.actor ?? 'manager',
       operation: 'skill:update',
       summary: `更新 Skill "${updated.name}"`,
-      preview_description: snapshotCreated
-        ? `恢复 Skill "${updated.name}" 至上一内容版本`
+      preview_description: contentChanged
+        ? `恢复 Skill "${beforeMeta.name}" 至更新前的内容与元数据状态`
         : `恢复 Skill "${beforeMeta.name}" 更新前的元数据/启停状态`,
-      reverse: snapshotCreated
-        ? { kind: 'restore_skill_snapshot', skill_id: updated.id, skill_name: updated.name }
+      reverse: contentChanged
+        ? { kind: 'restore_skill_snapshot', skill_id: updated.id, skill_name: updated.name, before_meta: beforeMeta }
         : { kind: 'restore_skill_meta', skill_id: updated.id, snapshot: beforeMeta },
     })
     const view = params.content !== undefined
@@ -13535,6 +13537,22 @@ export class AdminModule extends ModuleBase {
     return { items: await this.selfManagementService.undoStore.listViews(params.limit ?? 20) }
   }
 
+  private buildSkillMetaRestorePatch(
+    current: SkillRegistryEntry,
+    target: SkillMetaSnapshot,
+  ): Partial<Pick<SkillRegistryEntry, 'name' | 'description' | 'version' | 'trigger_phrases' | 'is_essential' | 'enabled'>> {
+    const patch: Partial<Pick<SkillRegistryEntry, 'name' | 'description' | 'version' | 'trigger_phrases' | 'is_essential' | 'enabled'>> = {}
+    if (target.name !== current.name) patch.name = target.name
+    if (target.description !== current.description) patch.description = target.description
+    if (target.version !== current.version) patch.version = target.version
+    if (target.is_essential !== current.is_essential) patch.is_essential = target.is_essential
+    if (target.enabled !== current.enabled) patch.enabled = target.enabled
+    if (JSON.stringify(current.trigger_phrases ?? []) !== JSON.stringify(target.trigger_phrases ?? [])) {
+      patch.trigger_phrases = target.trigger_phrases ? [...target.trigger_phrases] : []
+    }
+    return patch
+  }
+
   private async handleExecuteUndoSelfMgmt(params: { undo_id?: string; dry_run?: boolean } = {}): Promise<UndoExecutionResult> {
     const target = params.undo_id
       ? await this.selfManagementService.undoStore.findById(params.undo_id)
@@ -13583,12 +13601,37 @@ export class AdminModule extends ModuleBase {
           break
         }
         case 'restore_skill_snapshot': {
-          const restored = await this.skillManager.restore(target.reverse.skill_id)
+          const current = this.skillManager.get(target.reverse.skill_id)
+          if (!current) throw new Error(`Skill not found: ${target.reverse.skill_id}`)
+          const beforeMeta = target.reverse.before_meta
+          if (beforeMeta) {
+            if (beforeMeta.name !== current.name) {
+              const conflict = this.skillManager.findByName(beforeMeta.name)
+              if (conflict && conflict.id !== current.id) {
+                throw new Error(`Skill name "${beforeMeta.name}" 已被其他 entry 使用`)
+              }
+            }
+            if (!current.can_disable && beforeMeta.enabled === false) {
+              throw new Error(`Skill "${current.name}" cannot be disabled`)
+            }
+          }
+          let restored = await this.skillManager.restore(target.reverse.skill_id)
+          if (beforeMeta) {
+            const metaPatch = this.buildSkillMetaRestorePatch(restored, beforeMeta)
+            if (Object.keys(metaPatch).length > 0) {
+              restored = await this.skillManager.update(restored.id, metaPatch)
+            }
+          }
           result = { skill: toMaskedSkillView(restored) }
           break
         }
         case 'restore_skill_meta': {
-          const restored = await this.skillManager.update(target.reverse.skill_id, target.reverse.snapshot)
+          const current = this.skillManager.get(target.reverse.skill_id)
+          if (!current) throw new Error(`Skill not found: ${target.reverse.skill_id}`)
+          const metaPatch = this.buildSkillMetaRestorePatch(current, target.reverse.snapshot)
+          const restored = Object.keys(metaPatch).length > 0
+            ? await this.skillManager.update(current.id, metaPatch)
+            : current
           result = { skill: toMaskedSkillView(restored) }
           break
         }

@@ -1,7 +1,8 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import AdminModule from './index.js'
 import {
   AdminUndoStore,
   ConfirmationTokenService,
@@ -254,5 +255,128 @@ describe('SelfManagementService (Admin 统一脱敏、HMAC Confirm 与 Undo 存�
     // 验证 24h 后自动过期
     nowMs += 25 * 60 * 60 * 1000
     expect(await store.listViews()).toEqual([])
+  })
+
+  async function createTestAdminModule(dataDir: string): Promise<AdminModule> {
+    const admin = new AdminModule(
+      { moduleId: 'admin-self-mgmt-test', moduleType: 'admin', version: '0.1.0', protocolVersion: '0.1.0', port: 0, subscriptions: [] },
+      { web_port: 0, data_dir: dataDir, password_env: 'UNUSED_SELF_MGMT_PW', jwt_secret_env: 'UNUSED_SELF_MGMT_JWT', token_ttl: 3600 },
+    )
+    const internal = admin as unknown as {
+      rpcClient: { publishEvent: ReturnType<typeof vi.fn> }
+      skillManager: { load: () => Promise<void> }
+      mcpServerManager: { load: () => Promise<void> }
+      configMutationCoordinator: { initialize: () => Promise<unknown> }
+    }
+    internal.rpcClient.publishEvent = vi.fn(async () => {})
+    await internal.configMutationCoordinator.initialize()
+    await internal.mcpServerManager.load()
+    await internal.skillManager.load()
+    return admin
+  }
+
+  it('仅重命名 Skill（不传 content）后 Undo 完整恢复名称与目录', async () => {
+    const admin = await createTestAdminModule(tmpDir)
+    const api = admin as unknown as {
+      handleCreateSkillSelfMgmt: (p: Record<string, unknown>) => Promise<{ skill: { id: string; name: string }; undo_id: string }>
+      handleUpdateSkillSelfMgmt: (p: Record<string, unknown>) => Promise<{ skill: { id: string; name: string }; undo_id: string }>
+      handleExecuteUndoSelfMgmt: (p?: Record<string, unknown>) => Promise<{ undone: boolean; result?: { skill?: { id: string; name: string } } }>
+      handleInspectSkills: (p?: Record<string, unknown>) => Promise<{ skill?: { id: string; name: string; content?: string } }>
+      skillManager: { get: (id: string) => SkillRegistryEntry | undefined }
+    }
+
+    const created = await api.handleCreateSkillSelfMgmt({
+      name: 'foo',
+      description: 'Foo skill',
+      content: '---\nname: foo\ndescription: Foo skill\nversion: 1.0.0\n---\n# foo v1\n',
+      version: '1.0.0',
+    })
+    const renamed = await api.handleUpdateSkillSelfMgmt({ ref: 'foo', name: 'bar' })
+    expect(renamed.skill.name).toBe('bar')
+
+    const undone = await api.handleExecuteUndoSelfMgmt({ undo_id: renamed.undo_id })
+    expect(undone.undone).toBe(true)
+    expect(undone.result?.skill?.name).toBe('foo')
+
+    const inspected = await api.handleInspectSkills({ ref: 'foo', include_content: true })
+    expect(inspected.skill?.name).toBe('foo')
+    expect(inspected.skill?.content).toContain('# foo v1')
+    const entry = api.skillManager.get(created.skill.id)
+    expect(entry?.skill_dir).toBe(path.join(tmpDir, 'skills', 'foo'))
+  })
+
+  it('同时修改 Skill 内容与元数据后 Undo 同时恢复正文、名称、启停、描述与触发词', async () => {
+    const admin = await createTestAdminModule(tmpDir)
+    const api = admin as unknown as {
+      handleCreateSkillSelfMgmt: (p: Record<string, unknown>) => Promise<{ skill: { id: string }; undo_id: string }>
+      handleUpdateSkillSelfMgmt: (p: Record<string, unknown>) => Promise<{ skill: { id: string; name: string; enabled: boolean }; undo_id: string }>
+      handleExecuteUndoSelfMgmt: (p?: Record<string, unknown>) => Promise<{ undone: boolean }>
+      handleInspectSkills: (p?: Record<string, unknown>) => Promise<{
+        skill?: {
+          name: string
+          description: string
+          enabled: boolean
+          trigger_phrases?: string[]
+          content?: string
+        }
+      }>
+    }
+
+    await api.handleCreateSkillSelfMgmt({
+      name: 'foo',
+      description: 'Original desc',
+      content: '---\nname: foo\ndescription: Original desc\nversion: 1.0.0\n---\n# v1\n',
+      version: '1.0.0',
+    })
+    const updated = await api.handleUpdateSkillSelfMgmt({
+      ref: 'foo',
+      name: 'bar',
+      description: 'Changed desc',
+      content: '---\nname: bar\ndescription: Changed desc\nversion: 1.0.1\n---\n# v2\n',
+      enabled: false,
+      trigger_phrases: ['new-trig'],
+    })
+    expect(updated.skill.name).toBe('bar')
+    expect(updated.skill.enabled).toBe(false)
+
+    const undone = await api.handleExecuteUndoSelfMgmt({ undo_id: updated.undo_id })
+    expect(undone.undone).toBe(true)
+
+    const inspected = await api.handleInspectSkills({ ref: 'foo', include_content: true })
+    expect(inspected.skill?.name).toBe('foo')
+    expect(inspected.skill?.description).toBe('Original desc')
+    expect(inspected.skill?.enabled).toBe(true)
+    expect(inspected.skill?.trigger_phrases ?? []).toEqual([])
+    expect(inspected.skill?.content).toContain('# v1')
+  })
+
+  it('重命名并改内容后原名被复用时，Undo 预检查拒绝且不破坏磁盘现有正文', async () => {
+    const admin = await createTestAdminModule(tmpDir)
+    const api = admin as unknown as {
+      handleCreateSkillSelfMgmt: (p: Record<string, unknown>) => Promise<{ skill: { id: string }; undo_id: string }>
+      handleUpdateSkillSelfMgmt: (p: Record<string, unknown>) => Promise<{ skill: { id: string }; undo_id: string }>
+      handleExecuteUndoSelfMgmt: (p?: Record<string, unknown>) => Promise<unknown>
+      handleInspectSkills: (p?: Record<string, unknown>) => Promise<{ skill?: { content?: string } }>
+    }
+
+    await api.handleCreateSkillSelfMgmt({
+      name: 'foo',
+      description: 'Orig',
+      content: '# v1\n',
+    })
+    const updated = await api.handleUpdateSkillSelfMgmt({
+      ref: 'foo',
+      name: 'bar',
+      content: '# v2-current\n',
+    })
+    await api.handleCreateSkillSelfMgmt({
+      name: 'foo',
+      description: 'Reclaimed',
+      content: '# new-foo\n',
+    })
+
+    await expect(api.handleExecuteUndoSelfMgmt({ undo_id: updated.undo_id })).rejects.toThrow('无法撤回')
+    const barAfter = await api.handleInspectSkills({ ref: 'bar', include_content: true })
+    expect(barAfter.skill?.content).toContain('# v2-current')
   })
 })

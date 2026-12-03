@@ -200,19 +200,17 @@ export function toMaskedSkillView(entry: SkillRegistryEntry, content?: string): 
   return content !== undefined ? { ...base, content } : base
 }
 
+export type SkillMetaSnapshot = Pick<
+  SkillRegistryEntry,
+  'name' | 'description' | 'version' | 'trigger_phrases' | 'is_essential' | 'enabled'
+>
+
 export type AdminUndoReverseAction =
   | { readonly kind: 'delete_mcp'; readonly server_id: string; readonly server_name: string }
   | { readonly kind: 'restore_mcp'; readonly server_id: string; readonly snapshot: MCPServerRegistryEntry }
   | { readonly kind: 'delete_skill'; readonly skill_id: string; readonly skill_name: string }
-  | { readonly kind: 'restore_skill_snapshot'; readonly skill_id: string; readonly skill_name: string }
-  | {
-      readonly kind: 'restore_skill_meta'
-      readonly skill_id: string
-      readonly snapshot: Pick<
-        SkillRegistryEntry,
-        'name' | 'description' | 'version' | 'trigger_phrases' | 'is_essential' | 'enabled'
-      >
-    }
+  | { readonly kind: 'restore_skill_snapshot'; readonly skill_id: string; readonly skill_name: string; readonly before_meta?: SkillMetaSnapshot }
+  | { readonly kind: 'restore_skill_meta'; readonly skill_id: string; readonly snapshot: SkillMetaSnapshot }
 
 export interface AdminUndoEntry {
   readonly id: string
