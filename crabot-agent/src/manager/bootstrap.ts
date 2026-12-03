@@ -252,6 +252,8 @@ export interface BootstrapDeps {
   readonly memoryServerFor: (ctx: MemoryTaskContext) => McpServer
   readonly callAdmin: <P, R>(m: string, p: P) => Promise<R>
   readonly getRuntimeConfigSummary?: () => unknown
+  readonly getMcpLiveStatuses?: () => ReadonlyArray<import('crabot-shared').McpServerLiveStatus>
+  readonly syncRuntimeConfig?: () => Promise<void>
   /** 返回当前已连接、供 Manager 按 episode 权限过滤的外部 MCP 工具定义。 */
   readonly managerMcpToolsFor?: (context: ManagerMcpAccessContext) => ReadonlyArray<ToolDefinition>
   /** 每次 Manager 实际调用外部 MCP 前重新复核当前主体和目标权限。 */
@@ -1207,6 +1209,27 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
           },
           ...(scheduleMasterAuthorization ? { masterAuthorization: scheduleMasterAuthorization } : {}),
           validateMasterAuthorization: (auth) => principals.validateMasterAuthorization(auth),
+        },
+        selfManagement: {
+          actorLabel: scheduleCreatorFriendId ? `friend:${scheduleCreatorFriendId}` : `manager:${key}`,
+          ...(deps.getMcpLiveStatuses ? { getMcpLiveStatuses: deps.getMcpLiveStatuses } : {}),
+          ...(deps.syncRuntimeConfig ? { syncRuntimeConfig: deps.syncRuntimeConfig } : {}),
+          resolvePermissions: async () => {
+            if (scheduleIdentity?.isBuiltin) return builtinPermissions ?? null
+            if (scheduleTarget && (scheduleTarget.type !== 'private' || scheduleCreatorFriendId)) {
+              return applyGroupScopeFallback(
+                await deps.principalResolver.resolvePermissions({
+                  ...(scheduleTarget.type === 'private' ? { senderFriendId: scheduleCreatorFriendId! } : {}),
+                  channelId: scheduleTarget.channel_id,
+                  sessionId: scheduleTarget.session_id,
+                  sessionType: scheduleTarget.type,
+                }),
+                scheduleTarget.type,
+                scheduleTarget.session_id,
+              )
+            }
+            return principals.get(key)?.permissions ?? managerPermissions ?? null
+          },
         },
         isSystemThread,
         isBuiltinDailyReflection:

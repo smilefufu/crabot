@@ -2,7 +2,7 @@
 
 > 此文件由 `scripts/gen-skill-ref.mjs` 自动生成（基于 `crabot --schema` 输出）。请勿手动编辑。
 
-生成时间：2026-08-16T10:14:11.791Z  CLI 版本：1.0.0
+生成时间：2026-12-03T04:08:49.434Z  CLI 版本：1.0.0
 
 ## 命令清单
 
@@ -23,6 +23,8 @@
 | `crabot mcp list` | List all MCP servers | read | ❌ |
 | `crabot mcp show` | Show an MCP server | read | ❌ |
 | `crabot mcp add` | Add an MCP server | write | ❌ |
+| `crabot mcp update` | Update an MCP server configuration | write | ❌ |
+| `crabot mcp restart` | Atomically reconnect a single enabled MCP server without restarting Agent | write | ❌ |
 | `crabot mcp import` | Import MCP servers from a JSON file | write | ❌ |
 | `crabot mcp delete` | Delete an MCP server | write | ✅ |
 | `crabot mcp toggle` | Enable or disable an MCP server (composite) | write | ❌ |
@@ -158,6 +160,41 @@ Add an MCP server
 | `--name <name>` | Server name | ✅ |
 | `--command <cmd>` | Command to run | ✅ |
 | `--args <args>` | Comma-separated arguments |  |
+| `--arg <value>` | Single argument (repeatable; overrides --args) |  |
+| `--env <KEY=VAL>` | Environment variable (repeatable) |  |
+| `--description <desc>` | Server description |  |
+| `--managed-runtime <runtime>` | Managed runtime (python\|node\|none) |  |
+
+### `crabot mcp update`
+
+Update an MCP server configuration
+
+**位置参数**:
+
+- `<ref>`（必填）
+
+**Flag**:
+
+| Flag | 说明 | 必填 |
+|---|---|---|
+| `--name <name>` | Server name |  |
+| `--transport <type>` | Transport type (stdio\|streamable-http\|sse) |  |
+| `--command <cmd>` | Command to run |  |
+| `--args <args>` | Comma-separated arguments |  |
+| `--arg <value>` | Single argument (repeatable; overrides --args) |  |
+| `--url <url>` | HTTP/SSE URL |  |
+| `--description <desc>` | Server description |  |
+| `--env <KEY=VAL>` | Merge/set environment variable (repeatable) |  |
+| `--unset-env <KEY>` | Remove environment variable (repeatable) |  |
+| `--managed-runtime <runtime>` | Managed runtime (python\|node\|none) |  |
+
+### `crabot mcp restart`
+
+Atomically reconnect a single enabled MCP server without restarting Agent
+
+**位置参数**:
+
+- `<ref>`（必填）
 
 ### `crabot mcp import`
 
@@ -259,8 +296,12 @@ Add a schedule
 
 | Flag | 说明 | 必填 |
 |---|---|---|
-| `--title <title>` | Task template title (会作为触发任务的标题，可含 {{date}}/{{datetime}} 占位符) | ✅ |
-| `--priority <priority>` | Task priority (low\|normal\|high\|urgent) | ✅ |
+| `--title <title>` | Instruction title（与 --script 二选一） |  |
+| `--priority <priority>` | Instruction priority (low\|normal\|high\|urgent) |  |
+| `--script <source>` | Inline Bash source（与 --title 二选一） |  |
+| `--timeout-seconds <n>` | Script timeout，1-600 秒 |  |
+| `--deliver-result <true|false>` | 是否把脚本结果投递给目标 Manager |  |
+| `--deliver-condition <always|non_empty|on_error>` | 脚本投递条件（仅 --deliver-result true 时生效：always\|non_empty\|on_error） |  |
 | `--name <name>` | Schedule 名称（不传则 fallback 到 --title） |  |
 | `--description <desc>` | Schedule 描述（人读层面，给 master 看） |  |
 | `--task-description <desc>` | Task 描述（任务触发时给 LLM 的 prompt） |  |
@@ -300,10 +341,10 @@ Update a schedule
 | `--task-type <type>` | Task 类型 |  |
 | `--tag <tag>` | Task 标签（覆盖原 tags；可重复 --tag a --tag b） |  |
 | `--clear-tags` | 清空 task tags |  |
-| `--target-channel <id>` | 目标 channel instance id（三个 target-* 必须同时提供） |  |
-| `--target-session <id>` | 目标 session id |  |
-| `--target-type <type>` | 目标 session 类型 (private\|group) |  |
-| `--clear-target` | 清除已配置的 target_session（与三个 target-* 互斥） |  |
+| `--script <source>` | 替换为 inline Bash 或更新 source |  |
+| `--timeout-seconds <n>` | Script timeout，1-600 秒 |  |
+| `--deliver-result <true|false>` | 是否把脚本结果投递给目标 Manager |  |
+| `--deliver-condition <always|non_empty|on_error>` | 脚本投递条件（仅 --deliver-result true 时生效：always\|non_empty\|on_error） |  |
 | `--confirm <token>` | Confirmation token from preview response |  |
 
 ### `crabot schedule trigger`

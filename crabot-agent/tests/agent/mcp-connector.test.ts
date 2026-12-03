@@ -92,6 +92,7 @@ describe('McpConnector.reconnect', () => {
     try {
       await live.connectAll([git])
       const original = live.getClient('git') as any
+      const status = live.getServerStatuses().find(item => item.name === 'git')
       original.callTool.mockImplementationOnce(() => new Promise(resolve => { complete = resolve }))
       const pending = live.getAllTools()[0].call({})
       const candidate = await live.prepareReplacement([git, { name: 'unqualified', url: 'http://127.0.0.1:1/mcp' }])
@@ -100,6 +101,12 @@ describe('McpConnector.reconnect', () => {
       expect(original.listTools).toHaveBeenCalledOnce()
       expect(live.getClient('git')).toBe(original)
       expect(original.close).not.toHaveBeenCalled()
+      expect(live.getServerStatuses()).toContainEqual(expect.objectContaining({
+        name: 'git', status: 'connected', last_connected_at: status?.last_connected_at,
+      }))
+      expect(live.getServerStatuses()).toContainEqual(expect.objectContaining({
+        name: 'unqualified', status: 'error', tool_count: 0,
+      }))
       expect(complete).toBeTypeOf('function')
       complete!({ content: [{ type: 'text', text: 'original call kept running' }] })
       await expect(pending).resolves.toMatchObject({ output: 'original call kept running' })
@@ -108,6 +115,29 @@ describe('McpConnector.reconnect', () => {
     } finally {
       complete?.({ content: [] })
       gate.mockRestore()
+      await live.disconnectAll()
+    }
+  })
+
+  it('does not reopen a removed service when explicit reconnect crosses a config replacement', async () => {
+    const open = vi.fn(ownedStdio)
+    const live = new McpConnector(open)
+    await live.connectAll([cfgA])
+    const original = live.getClient('A') as any
+    let finish!: () => void
+    original.close.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve }))
+    const reconnect = live.reconnectOne(cfgA)
+    void reconnect.catch(() => {})
+    try {
+      await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+      await live.replaceWith(await live.prepareReplacement([cfgB]))
+      finish()
+      await expect(reconnect).rejects.toThrow('MCP_CATALOG_CHANGED')
+      expect(live.getClient('A')).toBeUndefined()
+      expect(live.getClient('B')).toBeDefined()
+      expect(open).toHaveBeenCalledTimes(2)
+    } finally {
+      finish?.()
       await live.disconnectAll()
     }
   })

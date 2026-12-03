@@ -5,6 +5,7 @@ import { renderResult, type Column, shortId } from '../output.js'
 import { resolveRef } from '../resolve.js'
 import { maskSensitive } from '../mask.js'
 import { runWrite } from '../run-write.js'
+import { CliError } from '../errors.js'
 import { buildDeleteParams } from './_utils.js'
 
 const COLUMNS: Column[] = [
@@ -13,6 +14,33 @@ const COLUMNS: Column[] = [
   { key: 'transport', header: 'TRANSPORT' },
   { key: 'enabled', header: 'ENABLED', transform: (v) => (v ? 'yes' : 'no') },
 ]
+
+function collectValues(value: string, prev: string[] = []): string[] {
+  return [...prev, value]
+}
+
+function parseEnvEntries(entries: string[] = []): Record<string, string> {
+  const env: Record<string, string> = {}
+  for (const raw of entries) {
+    const idx = raw.indexOf('=')
+    if (idx <= 0) {
+      throw new CliError('INVALID_ARGUMENT', `Invalid --env entry "${raw}": expected KEY=VAL`)
+    }
+    const key = raw.slice(0, idx).trim()
+    if (!key) {
+      throw new CliError('INVALID_ARGUMENT', `Invalid --env entry "${raw}": empty key`)
+    }
+    env[key] = raw.slice(idx + 1)
+  }
+  return env
+}
+
+function parseManagedRuntime(raw?: string): 'python' | 'node' | null | undefined {
+  if (raw === undefined) return undefined
+  if (raw === 'none' || raw === 'null') return null
+  if (raw === 'python' || raw === 'node') return raw
+  throw new CliError('INVALID_ARGUMENT', `Invalid --managed-runtime "${raw}": expected python | node | none`)
+}
 
 export function registerMcpCommands(parent: Command): void {
   const mcp = parent.command('mcp').description('Manage MCP servers')
@@ -42,13 +70,30 @@ export function registerMcpCommands(parent: Command): void {
     .requiredOption('--name <name>', 'Server name')
     .requiredOption('--command <cmd>', 'Command to run')
     .option('--args <args>', 'Comma-separated arguments')
-    .action(async (opts: { name: string; command: string; args?: string }) => {
+    .option('--arg <value>', 'Single argument (repeatable; overrides --args)', collectValues)
+    .option('--env <KEY=VAL>', 'Environment variable (repeatable)', collectValues)
+    .option('--description <desc>', 'Server description')
+    .option('--managed-runtime <runtime>', 'Managed runtime (python|node|none)')
+    .action(async (opts: {
+      name: string
+      command: string
+      args?: string
+      arg?: string[]
+      env?: string[]
+      description?: string
+      managedRuntime?: string
+    }) => {
       const ctx = createContext(parent)
+      const parsedEnv = opts.env?.length ? parseEnvEntries(opts.env) : undefined
+      const managedRuntime = parseManagedRuntime(opts.managedRuntime)
       const body = {
         name: opts.name,
         transport: 'stdio',
         command: opts.command,
-        args: opts.args ? opts.args.split(',') : [],
+        args: opts.arg?.length ? opts.arg : (opts.args ? opts.args.split(',') : []),
+        ...(parsedEnv ? { env: parsedEnv } : {}),
+        ...(opts.description !== undefined ? { description: opts.description } : {}),
+        ...(managedRuntime !== undefined ? { managed_runtime: managedRuntime } : {}),
       }
       const result = await runWrite({
         subcommand: 'mcp add',
@@ -66,6 +111,104 @@ export function registerMcpCommands(parent: Command): void {
         actor: ctx.actor,
         mode: ctx.mode,
       })
+      renderResult(maskSensitive(result), { mode: ctx.mode })
+    })
+
+  mcp
+    .command('update <ref>')
+    .description('Update an MCP server configuration')
+    .option('--name <name>', 'Server name')
+    .option('--transport <type>', 'Transport type (stdio|streamable-http|sse)')
+    .option('--command <cmd>', 'Command to run')
+    .option('--args <args>', 'Comma-separated arguments')
+    .option('--arg <value>', 'Single argument (repeatable; overrides --args)', collectValues)
+    .option('--url <url>', 'HTTP/SSE URL')
+    .option('--description <desc>', 'Server description')
+    .option('--env <KEY=VAL>', 'Merge/set environment variable (repeatable)', collectValues)
+    .option('--unset-env <KEY>', 'Remove environment variable (repeatable)', collectValues)
+    .option('--managed-runtime <runtime>', 'Managed runtime (python|node|none)')
+    .action(async (ref: string, opts: {
+      name?: string
+      transport?: 'stdio' | 'streamable-http' | 'sse'
+      command?: string
+      args?: string
+      arg?: string[]
+      url?: string
+      description?: string
+      env?: string[]
+      unsetEnv?: string[]
+      managedRuntime?: string
+    }) => {
+      const ctx = createContext(parent)
+      const { id, name } = await resolveRef(ctx.client, 'mcp', ref)
+      const existing = await ctx.client.get<{
+        id: string
+        name: string
+        transport: string
+        command?: string
+        args?: string[]
+        env?: Record<string, string>
+        url?: string
+        headers?: Record<string, string>
+        description?: string
+        managed_runtime?: 'python' | 'node'
+      }>(`/api/mcp-servers/${id}`)
+
+      const patch: Record<string, unknown> = {}
+      if (opts.name !== undefined) patch.name = opts.name
+      if (opts.transport !== undefined) patch.transport = opts.transport
+      if (opts.command !== undefined) patch.command = opts.command
+      if (opts.arg?.length) patch.args = opts.arg
+      else if (opts.args !== undefined) patch.args = opts.args ? opts.args.split(',') : []
+      if (opts.url !== undefined) patch.url = opts.url
+      if (opts.description !== undefined) patch.description = opts.description
+      const managedRuntime = parseManagedRuntime(opts.managedRuntime)
+      if (managedRuntime !== undefined) patch.managed_runtime = managedRuntime
+      if (opts.env?.length || opts.unsetEnv?.length) {
+        const nextEnv: Record<string, string> = { ...(existing.env ?? {}) }
+        for (const k of opts.unsetEnv ?? []) delete nextEnv[k]
+        if (opts.env?.length) Object.assign(nextEnv, parseEnvEntries(opts.env))
+        patch.env = nextEnv
+      }
+      if (Object.keys(patch).length === 0) {
+        throw new CliError('INVALID_ARGUMENT', 'No update fields specified')
+      }
+
+      const snapshot = {
+        name: existing.name,
+        transport: existing.transport,
+        ...(existing.command !== undefined ? { command: existing.command } : {}),
+        ...(existing.args !== undefined ? { args: existing.args } : {}),
+        ...(existing.env !== undefined ? { env: existing.env } : {}),
+        ...(existing.url !== undefined ? { url: existing.url } : {}),
+        ...(existing.headers !== undefined ? { headers: existing.headers } : {}),
+        ...(existing.description !== undefined ? { description: existing.description } : {}),
+        managed_runtime: existing.managed_runtime ?? null,
+      }
+      const result = await runWrite({
+        subcommand: 'mcp update',
+        args: { _positional: ref, ...patch },
+        command_text: `mcp update ${ref}`,
+        execute: () => ctx.client.patch(`/api/mcp-servers/${id}`, patch),
+        reverse: {
+          command: `mcp update ${id} --restore-snapshot`,
+          preview_description: `restore MCP server ${name} (${id}) to previous configuration`,
+        },
+        snapshot,
+        dataDir: ctx.dataDir,
+        actor: ctx.actor,
+        mode: ctx.mode,
+      })
+      renderResult(maskSensitive(result), { mode: ctx.mode })
+    })
+
+  mcp
+    .command('restart <ref>')
+    .description('Atomically reconnect a single enabled MCP server without restarting Agent')
+    .action(async (ref: string) => {
+      const ctx = createContext(parent)
+      const { id } = await resolveRef(ctx.client, 'mcp', ref)
+      const result = await ctx.client.post<unknown>(`/api/mcp-servers/${id}/restart`, {})
       renderResult(maskSensitive(result), { mode: ctx.mode })
     })
 

@@ -13,17 +13,20 @@
  * admin 类型以保持 shared 独立。修改任一侧时确保两侧同步。
  */
 
-export type CliDomain =
-  | 'provider'
-  | 'agent'
-  | 'mcp'
-  | 'skill'
-  | 'schedule'
-  | 'channel'
-  | 'friend'
-  | 'permission'
-  | 'config'
-  | 'undo'
+export const CLI_DOMAINS = [
+  'provider',
+  'agent',
+  'mcp',
+  'skill',
+  'schedule',
+  'channel',
+  'friend',
+  'permission',
+  'config',
+  'undo',
+] as const
+
+export type CliDomain = (typeof CLI_DOMAINS)[number]
 
 export type CliKind = 'read' | 'write'
 
@@ -51,6 +54,8 @@ const SUBCOMMAND_TO_CLASSIFICATION: ReadonlyMap<string, CliClassification> = new
   ['mcp list',              { domain: 'mcp',        kind: 'read'  }],
   ['mcp show',              { domain: 'mcp',        kind: 'read'  }],
   ['mcp add',               { domain: 'mcp',        kind: 'write' }],
+  ['mcp update',            { domain: 'mcp',        kind: 'write' }],
+  ['mcp restart',           { domain: 'mcp',        kind: 'write' }],
   ['mcp delete',            { domain: 'mcp',        kind: 'write' }],
   ['mcp toggle',            { domain: 'mcp',        kind: 'write' }],
   ['mcp import',            { domain: 'mcp',        kind: 'write' }],

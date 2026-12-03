@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test'
 import { strict as assert } from 'node:assert'
-import { classifyCliSubcommand, REQUIRES_CONTENT_REVIEW } from './cli-domains.js'
+import { CLI_DOMAINS, classifyCliSubcommand, REQUIRES_CONTENT_REVIEW } from './cli-domains.js'
 
 describe('classifyCliSubcommand', () => {
   it('write 类命令', () => {
@@ -9,6 +9,8 @@ describe('classifyCliSubcommand', () => {
     assert.deepEqual(classifyCliSubcommand('provider refresh'), { domain: 'provider', kind: 'write' })
     assert.deepEqual(classifyCliSubcommand('schedule add'), { domain: 'schedule', kind: 'write' })
     assert.deepEqual(classifyCliSubcommand('mcp toggle'), { domain: 'mcp', kind: 'write' })
+    assert.deepEqual(classifyCliSubcommand('mcp update'), { domain: 'mcp', kind: 'write' })
+    assert.deepEqual(classifyCliSubcommand('mcp restart'), { domain: 'mcp', kind: 'write' })
     assert.deepEqual(classifyCliSubcommand('agent set-model'), { domain: 'agent', kind: 'write' })
     assert.deepEqual(classifyCliSubcommand('config switch-default'), { domain: 'config', kind: 'write' })
     assert.deepEqual(classifyCliSubcommand('undo'), { domain: 'undo', kind: 'write' })
@@ -58,6 +60,8 @@ describe('classifyCliSubcommand', () => {
       assert.equal(cls!.domain, domain, `command "${cmd}" should map to domain ${domain}`)
     }
     assert.equal(samples.length, expectedDomains.size)
+    assert.equal(CLI_DOMAINS.length, 10)
+    assert.deepEqual(new Set(CLI_DOMAINS), expectedDomains)
   })
 })
 

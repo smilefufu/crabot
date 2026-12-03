@@ -74,6 +74,25 @@ describe('UnifiedAgent runtime config invalidation', () => {
     await expect(agent.assertRuntimeExecutionProtection()).rejects.toThrow('AGENT_RUNTIME_CONFIG_STALE')
   })
 
+  it('does not reconnect a service prepared under a superseded authenticated configuration', async () => {
+    const cfg = config()
+    const server = { name: 'target', transport: 'stdio' as const, command: 'node' }
+    cfg.agent_config!.mcp_servers = [server]
+    const agent = boot(cfg) as any
+    agent.adminPort = 19998
+    agent.configRevision = 4
+    vi.spyOn(ConfigLoader, 'pull').mockResolvedValue({ config: cfg, revision: 4 })
+    vi.spyOn(agent.computerUseOwner, 'prepare').mockImplementation(async () => {
+      agent.configRevision = 5
+      return [server]
+    })
+    const reconnect = vi.spyOn(agent.mcpConnector, 'reconnectOne')
+    await expect(agent.handleReconnectMcpServer({ server_name: 'target' })).rejects.toMatchObject({
+      code: 'AGENT_RUNTIME_CONFIG_STALE',
+    })
+    expect(reconnect).not.toHaveBeenCalled()
+  })
+
   it('does not retry or expose the body of a failed protection read',async()=>{
     const agent=boot(config()) as any
     const read=vi.spyOn(agent.rpcClient,'callModuleManagerSensitive').mockRejectedValue(new Error('private platform response'))

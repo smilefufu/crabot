@@ -15,6 +15,8 @@ import { ManagerWorkboardStore } from './workboard-store.js'
 import { requestSourceFor } from './conversation-request-store.js'
 import { RequestManagerToolScope, requestMemoryScopes } from './tools/request-tool-scope.js'
 import { buildManagerToolFace, type ToolFaceDeps } from './tools/tool-face.js'
+import { INSPECT_CRABOT_DOMAIN_VIEWS } from './tools/crabot-info.js'
+import type { CliDomain } from '../types.js'
 import { readObservation, observationFile, executionObservation, persistObservation, requestObservation } from '../permissions/execution-observation.js'
 import { checkProjectFileAccess } from './tools/project-doc-tools.js'
 import { allowed, denied } from '../permissions/tool-authorization.js'
@@ -154,6 +156,12 @@ export function createConversationRequestLoop(context: RequestRunContext, deps: 
       },
       schedule: { targetSession: target, ...(source.sender_friend_id ? { creatorFriendId: source.sender_friend_id } : {}),
         canCreate: !!source.sender_friend_id, resolvePermissions: async () => (recheck ? await recheck() : actor).resolved },
+      selfManagement: {
+        actorLabel: source.sender_friend_id ? `friend:${source.sender_friend_id}` : `request:${request.request_id}`,
+        ...(host.getMcpLiveStatuses ? { getMcpLiveStatuses: host.getMcpLiveStatuses } : {}),
+        ...(host.syncRuntimeConfig ? { syncRuntimeConfig: host.syncRuntimeConfig } : {}),
+        resolvePermissions: async () => (recheck ? await recheck() : actor).resolved,
+      },
       isSystemThread: false, workboard: { store: board, managerKey: key },
       projectDocs: { ledger: visibleLedger, historyWorkspace: (id, incarnation) => deps.harness.workspaceHistoryRead(id, incarnation), hasHistoryWorkspace: () => deps.harness.hasWorkspaceHistory(), managedWorkspace: (id, workspace) => deps.harness.managedWorkspaceScope(id, workspace), readWorkerContext: id => deps.contexts.read(id), managerKey: key, managerPrincipalPermissions: permissions,
         ...(projectDocSummarizer ? { summarizer: projectDocSummarizer } : {}) },
@@ -183,6 +191,19 @@ export function createConversationRequestLoop(context: RequestRunContext, deps: 
         shell ||= !!result.schedule.script && !disable
       }
       if (shell && !actor.resolved.tool_access.shell) return denied('PERMISSION_DENIED', '同一Schedule来源需要Shell授权')
+    }
+    if (name === 'manage_mcp' || name === 'manage_skill' || name === 'undo_crabot_change') {
+      const domain: CliDomain = name === 'manage_mcp' ? 'mcp' : name === 'manage_skill' ? 'skill' : 'undo'
+      if (actor.resolved.cli_access[domain] !== 'write') {
+        return denied('PERMISSION_DENIED', `执行 ${name} 需要 cli_access.${domain}='write' 权限`)
+      }
+    }
+    if (name === 'inspect_crabot' && typeof input.view === 'string' && (INSPECT_CRABOT_DOMAIN_VIEWS as readonly string[]).includes(input.view)) {
+      const domain = input.view as CliDomain
+      const access = actor.resolved.cli_access[domain]
+      if (access !== 'read' && access !== 'write') {
+        return denied('PERMISSION_DENIED', `查询 ${domain} 域需要 cli_access.${domain} 读取或写入权限`)
+      }
     }
     // Preserve configured query/label scopes without changing Memory's coarse visibility policy.
     if (name.startsWith('mcp__crab-memory__')) {

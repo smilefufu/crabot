@@ -31,7 +31,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
-import { assertWorkspaceExecutionAllowed, ModuleBase, RpcError, generateId, sha256CanonicalJson, type VerifyExecutionReadyParams, type VerifyExecutionReadyResult, type AgentCliExecutionRef, type ModuleConfig, type Event, type ModuleId } from 'crabot-shared'
+import { assertWorkspaceExecutionAllowed, ModuleBase, RpcError, generateId, sha256CanonicalJson, type VerifyExecutionReadyParams,
+  type VerifyExecutionReadyResult, type AgentCliExecutionRef, type ModuleConfig, type Event, type ModuleId,
+  type ReconnectMcpServerParams, type ReconnectMcpServerResult } from 'crabot-shared'
 import { resolveTimezone } from './utils/time.js'
 import type {
   UnifiedAgentConfig,
@@ -1410,6 +1412,8 @@ export class UnifiedAgent extends ModuleBase {
       callAdmin: async <P, R>(method: string, params: P): Promise<R> =>
         this.rpcClient.call<P, R>(await this.getAdminPort(), method, params, this.config.moduleId),
       getRuntimeConfigSummary: () => this.agentConfig,
+      getMcpLiveStatuses: () => this.mcpConnector.getServerStatuses(),
+      syncRuntimeConfig: () => this.syncRuntimeConfigNow(),
       managerMcpToolsFor: (access) => {
         const { permissions } = access
         if (!permissions) return []
@@ -2086,6 +2090,7 @@ export class UnifiedAgent extends ModuleBase {
     this.registerMethod('list_worker_subagents', this.handleListWorkerSubagents.bind(this))
     this.registerMethod('get_worker_subagent_detail', this.handleGetWorkerSubagentDetail.bind(this))
     this.registerMethod('get_worker_subagent_trace', this.handleGetWorkerSubagentTrace.bind(this))
+    this.registerMethod('reconnect_mcp_server', this.handleReconnectMcpServer.bind(this))
   }
 
   // ============================================================================
@@ -2206,6 +2211,81 @@ export class UnifiedAgent extends ModuleBase {
         }
       })
     this.configPullInFlight = run
+  }
+
+  private async syncRuntimeConfigNow(): Promise<void> {
+    if (this.runtimeClosing) return
+    if (this.configPullTimer) {
+      clearTimeout(this.configPullTimer)
+      this.configPullTimer = undefined
+    }
+    while (this.configPullInFlight) {
+      await this.configPullInFlight.catch(() => undefined)
+    }
+    this.configPullDirty = false
+    const run = this.pullRuntimeConfig()
+      .then(() => { this.configPullRetryDelayMs = 1_000 })
+      .finally(() => {
+        if (this.configPullInFlight === run) this.configPullInFlight = undefined
+      })
+    this.configPullInFlight = run
+    await run
+    while (this.configPullDirty) {
+      this.configPullDirty = false
+      const follow = this.pullRuntimeConfig()
+        .then(() => { this.configPullRetryDelayMs = 1_000 })
+        .finally(() => {
+          if (this.configPullInFlight === follow) this.configPullInFlight = undefined
+        })
+      this.configPullInFlight = follow
+      await follow
+    }
+  }
+
+  private async handleReconnectMcpServer(params: ReconnectMcpServerParams): Promise<ReconnectMcpServerResult> {
+    if (this.runtimeClosing) throw new RpcError('RUNTIME_CLOSING', 'Agent is shutting down')
+    const serverName = typeof params?.server_name === 'string' ? params.server_name.trim() : ''
+    if (!serverName) throw new RpcError('INVALID_PARAMS', 'server_name is required')
+    const adminPort = await this.getAdminPort()
+    const loaded = await ConfigLoader.pull(this.config.moduleId, this.rpcClient, `http://localhost:${adminPort}`)
+    const prevRevision = this.configRevision
+    if (loaded.revision < prevRevision) throw new RpcError('AGENT_RUNTIME_CONFIG_STALE', 'MCP 配置已更新，请重试。')
+    const prevConnectedAt = this.mcpConnector.getServerStatuses().find((s) => s.name === serverName)?.last_connected_at
+    const revisionAdvanced = loaded.revision > prevRevision
+    if (revisionAdvanced) {
+      await this.syncRuntimeConfigNow()
+    }
+    const revision = this.configRevision
+    this.assertRuntimeExecutionAdmission()
+    if (revision < loaded.revision) throw new RpcError('AGENT_RUNTIME_CONFIG_STALE', 'MCP 配置正在更新，请重试。')
+    const target = (revisionAdvanced ? this.agentConfig?.mcp_servers : loaded.config.agent_config?.mcp_servers)
+      ?.find((s) => s.name === serverName)
+    if (!target) {
+      return { reconnected: false, status: 'disabled', server_name: serverName, tool_count: 0 }
+    }
+    if (revisionAdvanced) {
+      const afterSync = this.mcpConnector.getServerStatuses().find((s) => s.name === target.name)
+      if (afterSync?.status === 'connected' && afterSync.last_connected_at && afterSync.last_connected_at !== prevConnectedAt) {
+        return {
+          reconnected: true,
+          status: 'connected',
+          server_name: target.name,
+          tool_count: afterSync.tool_count,
+        }
+      }
+    }
+    const prepared = await this.computerUseOwner.prepare([target])
+    this.assertRuntimeExecutionAdmission()
+    if (this.configRevision !== revision) throw new RpcError('AGENT_RUNTIME_CONFIG_STALE', 'MCP 配置已更新，请重试。')
+    const live = prepared[0] ? await this.mcpConnector.reconnectOne(prepared[0]) : undefined
+    this.notifyRuntimeConfigApplied()
+    return {
+      reconnected: live?.status === 'connected',
+      status: live?.status === 'connected' ? 'connected' : 'error',
+      server_name: target.name,
+      tool_count: live?.tool_count ?? 0,
+      ...(live?.last_error ? { error: live.last_error } : {}),
+    }
   }
 
   private scheduleRuntimeConfigPullRetry(): void {

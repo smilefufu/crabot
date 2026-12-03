@@ -10,7 +10,7 @@ import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
-import { sha256CanonicalJson } from 'crabot-shared'
+import { sha256CanonicalJson, type McpServerLiveStatus } from 'crabot-shared'
 import { defineTool } from '../engine/tool-framework.js'
 import type { ToolDefinition, ToolCategory } from '../engine/types.js'
 import type { MCPServerConfig, ResolvedPermissions } from '../types.js'
@@ -100,6 +100,14 @@ function decodeImageData(data: string): Buffer | undefined {
   return data === decoded.toString('base64') ? decoded : undefined
 }
 
+function sanitizeConnectorError(message: string): string {
+  return message
+    .replace(/(https?:\/\/)([^\s/@]+@)/gi, '$1')
+    .replace(/([?&](?:api[-_]?key|token|secret|password|auth|access_token)=)[^&\s]+/gi, '$1***')
+    .replace(/(--?(?:api[-_]?key|token|secret|password|passwd|auth|bearer|credential))(=|\s+)([^\s]+)/gi, '$1$2***')
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|xox[abpr]-[A-Za-z0-9-]+|gh[pousr]_[A-Za-z0-9_]+|AIza[0-9A-Za-z_-]{12,})/g, '***')
+}
+
 export class McpConnector {
   private readonly clients: Map<string, Client> = new Map()
   private readonly configDigests = new Map<string, string>()
@@ -114,6 +122,8 @@ export class McpConnector {
   private readonly toolDigests = new Map<string, string>()
   private readonly staleServers = new Set<string>()
   private readonly serverDescriptions = new Map<string, string>()
+  private readonly serverStatuses = new Map<string, McpServerLiveStatus>()
+  private readonly serverLocks = new Map<string, Promise<unknown>>()
   private refreshInFlight?: Promise<void>
   private refreshRequested = false
   /** Candidate connectors redirect list-changed callbacks to the live owner after adoption. */
@@ -156,7 +166,9 @@ export class McpConnector {
         if (results[i].status === 'rejected') {
           const reason = (results[i] as PromiseRejectedResult).reason
           const msg = reason instanceof Error ? reason.message : String(reason)
-          console.error(`[McpConnector] Failed to connect MCP server "${unique[i].name}": ${msg}`)
+          const diagnostic = sanitizeConnectorError(msg)
+          candidate.setServerStatus(unique[i].name, { status: 'error', tool_count: 0, last_error: diagnostic })
+          console.error(`[McpConnector] Failed to connect MCP server "${unique[i].name}": ${diagnostic}`)
         }
       }
       await candidate.refreshToolCache()
@@ -184,6 +196,8 @@ export class McpConnector {
     this.clients.set(name, catalog.client)
     this.configDigests.set(name, digest)
     this.borrowedCatalogs.set(name, catalog)
+    const status = owner.serverStatuses.get(name)
+    if (status) this.serverStatuses.set(name, { ...status })
     return true
   }
 
@@ -205,6 +219,7 @@ export class McpConnector {
       else {
         candidate.clients.delete(name)
         candidate.configDigests.delete(name)
+        candidate.setServerStatus(name, { status: 'disconnected', tool_count: 0 })
       }
     }
     this.cancelPendingConnections()
@@ -243,6 +258,8 @@ export class McpConnector {
     for (const [name, description] of candidate.serverDescriptions) this.serverDescriptions.set(name, description)
     this.standardDesktopServers.clear()
     for (const name of candidate.standardDesktopServers) this.standardDesktopServers.add(name)
+    this.serverStatuses.clear()
+    for (const [name, status] of candidate.serverStatuses) this.serverStatuses.set(name, status)
     candidate.clients.clear()
     candidate.borrowedCatalogs.clear()
     candidate.replacement = undefined
@@ -281,6 +298,11 @@ export class McpConnector {
       if (results[i].status === 'rejected') {
         const reason = (results[i] as PromiseRejectedResult).reason
         const msg = reason instanceof Error ? reason.message : String(reason)
+        this.setServerStatus(unique[i].name, {
+          status: 'error',
+          tool_count: 0,
+          last_error: sanitizeConnectorError(msg),
+        })
         console.error(`[McpConnector] Failed to connect MCP server "${unique[i].name}": ${msg}`)
       }
     }
@@ -346,6 +368,13 @@ export class McpConnector {
       owner.configDigests.delete(config.name)
       owner.serverCatalogs.delete(config.name)
       owner.markServerStale(config.name)
+      const prev = owner.serverStatuses.get(config.name)
+      owner.setServerStatus(config.name, {
+        status: prev?.status === 'error' ? 'error' : 'disconnected',
+        tool_count: 0,
+        ...(prev?.last_error ? { last_error: prev.last_error } : {}),
+        ...(prev?.last_connected_at ? { last_connected_at: prev.last_connected_at } : {}),
+      })
     }
 
     const stdio = (config.transport ?? (config.command ? 'stdio' : undefined)) === 'stdio'
@@ -369,6 +398,15 @@ export class McpConnector {
       const digest = configDigest(config)
       if (digest) this.configDigests.set(config.name, digest)
       this.clients.set(config.name, client)
+      this.staleServers.delete(config.name)
+      const now = new Date().toISOString()
+      this.serverStatuses.set(config.name, {
+        name: config.name,
+        status: 'connected',
+        tool_count: this.serverStatuses.get(config.name)?.tool_count ?? 0,
+        last_connected_at: now,
+        last_updated_at: now,
+      })
       console.log(`[McpConnector] Connected to "${config.name}" (${config.transport ?? 'auto'})`)
     } catch (error) {
       // Clean up on partial failure
@@ -666,6 +704,11 @@ export class McpConnector {
         console.error(`[McpConnector] Failed to list tools from "${serverName}": ${msg}`)
         this.staleServers.add(serverName)
         failedServers.add(serverName)
+        this.setServerStatus(serverName, {
+          status: 'error',
+          tool_count: 0,
+          last_error: sanitizeConnectorError(msg),
+        })
       }
     }
 
@@ -685,6 +728,20 @@ export class McpConnector {
     this.catalogGeneration = nextGeneration
     this.staleServers.clear()
     for (const serverName of failedServers) this.staleServers.add(serverName)
+    const countByServer = new Map<string, number>()
+    for (const tool of tools) {
+      const serverName = tool.traceMetadata?.mcp_server
+      if (typeof serverName === 'string') countByServer.set(serverName, (countByServer.get(serverName) ?? 0) + 1)
+    }
+    for (const serverName of clients.keys()) {
+      if (failedServers.has(serverName)) continue
+      const prev = this.serverStatuses.get(serverName)
+      this.setServerStatus(serverName, {
+        status: 'connected',
+        tool_count: countByServer.get(serverName) ?? 0,
+        ...(prev?.last_connected_at ? { last_connected_at: prev.last_connected_at } : {}),
+      })
+    }
   }
 
   /** Get all tools (cached — no network calls) */
@@ -731,6 +788,84 @@ export class McpConnector {
     }
   }
 
+  private setServerStatus(
+    serverName: string,
+    patch: Omit<McpServerLiveStatus, 'name' | 'last_updated_at'>,
+  ): void {
+    const prev = this.serverStatuses.get(serverName)
+    this.serverStatuses.set(serverName, {
+      name: serverName,
+      status: patch.status,
+      tool_count: patch.tool_count,
+      ...(patch.last_error !== undefined ? { last_error: patch.last_error } : {}),
+      ...(patch.last_connected_at ?? prev?.last_connected_at
+        ? { last_connected_at: patch.last_connected_at ?? prev?.last_connected_at }
+        : {}),
+      last_updated_at: new Date().toISOString(),
+    })
+  }
+
+  getServerStatuses(): McpServerLiveStatus[] {
+    return Array.from(this.serverStatuses.values()).sort((a, b) => a.name.localeCompare(b.name))
+  }
+
+  private runWithServerLock<T>(serverName: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.serverLocks.get(serverName) ?? Promise.resolve()
+    const next = prev.then(fn, fn)
+    const cleanup = next.then(() => undefined, () => undefined)
+    this.serverLocks.set(serverName, cleanup)
+    void cleanup.finally(() => {
+      if (this.serverLocks.get(serverName) === cleanup) this.serverLocks.delete(serverName)
+    })
+    return next
+  }
+
+  /** Atomically disconnect and reconnect ONLY the target MCP server without disrupting siblings. */
+  async reconnectOne(config: MCPServerConfig): Promise<McpServerLiveStatus> {
+    assertMcpName(config.name, 'MCP server name')
+    const signal = this.connectionEpoch.signal
+    return this.runWithServerLock(config.name, async () => {
+      if (signal.aborted) throw new Error('MCP_CATALOG_CHANGED')
+      const prevClient = this.clients.get(config.name)
+      if (prevClient) {
+        this.clients.delete(config.name)
+        this.markServerStale(config.name)
+        try { await prevClient.close() } catch { /* ignore old close error */ }
+      }
+      if (signal.aborted) throw new Error('MCP_CATALOG_CHANGED')
+
+      if (config.description) this.serverDescriptions.set(config.name, config.description)
+      else this.serverDescriptions.delete(config.name)
+      if (config.tool_defaults) this.toolDefaultsMap.set(config.name, config.tool_defaults)
+      else this.toolDefaultsMap.delete(config.name)
+      if (!isManagedComputerUse(config)) this.standardDesktopServers.delete(config.name)
+
+      try {
+        await this.connectOne(config)
+      } catch (error) {
+        if (signal.aborted) throw new Error('MCP_CATALOG_CHANGED')
+        const msg = error instanceof Error ? error.message : String(error)
+        this.setServerStatus(config.name, {
+          status: 'error',
+          tool_count: 0,
+          last_error: sanitizeConnectorError(msg),
+        })
+        await this.refreshToolCache().catch(() => undefined)
+        if (signal.aborted) throw new Error('MCP_CATALOG_CHANGED')
+        return this.serverStatuses.get(config.name)!
+      }
+
+      await this.refreshToolCache()
+      if (signal.aborted) throw new Error('MCP_CATALOG_CHANGED')
+      return this.serverStatuses.get(config.name) ?? {
+        name: config.name,
+        status: 'connected',
+        tool_count: 0,
+        last_updated_at: new Date().toISOString(),
+      }
+    })
+  }
+
   private markServerStale(serverName: string): void {
     this.staleServers.add(serverName)
   }
@@ -761,6 +896,9 @@ export class McpConnector {
     this.catalogGeneration += 1
     this.toolDigests.clear()
     this.staleServers.clear()
+    for (const [name] of entries) {
+      this.setServerStatus(name, { status: 'disconnected', tool_count: 0 })
+    }
 
     await Promise.allSettled(
       entries.map(async ([name, client]) => {
