@@ -509,41 +509,25 @@ describe('callNonStreaming', () => {
     }
   })
 
-  it('grants one extra attempt per config change, bounded at maxRetries', async () => {
-    vi.useFakeTimers()
-    try {
-      // 配置连续抖动：每次消费 +1 额外预算但封顶 maxRetries(5)，
-      // 总尝试 ≤ maxRetries + budget + 1 = 11（有界，不死循环）。
-      let generation = 1
-      let attempt = 0
-      const adapter: LLMAdapter = {
-        async *stream(): AsyncGenerator<StreamChunk> {
-          attempt++
-          // Fail this invariant in finite time even if configuration churn loops.
-          if (attempt > 11) throw new Error('config churn exceeded the 11-attempt budget')
-          yield { type: 'message_start', messageId: 'msg' }
-          throw new HttpResponseError(429, 'always failing', 'test')
-        },
-        updateConfig() {},
-      }
-
-      const expectation = expect(callNonStreaming(adapter, {
-        ...defaultParams,
-        configGeneration: () => generation,
-        onConfigChanged: async () => undefined,
-      })).rejects.toThrow(/次尝试/)
-
-      // 每次退避间隙都推进 generation（模拟抖动），推进足够多的假时间让全部 attempt 跑完
-      const churn = setInterval(() => { generation += 1 }, 500)
-      await vi.advanceTimersByTimeAsync(120_000)
-      clearInterval(churn)
-      await expectation
-
-      expect(attempt).toBeLessThanOrEqual(11)
-      expect(attempt).toBeGreaterThanOrEqual(7)
-    } finally {
-      vi.useRealTimers()
+  it.each([10, 11])('caps extra retries when config changes through attempt %i', async (changeThroughAttempt) => {
+    let generation = 1
+    let attempt = 0
+    const adapter: LLMAdapter = {
+      async *stream(): AsyncGenerator<StreamChunk> {
+        if (++attempt > 11) throw new Error('config churn exceeded the 11-attempt budget')
+        if (attempt <= changeThroughAttempt) generation++
+        yield { type: 'message_start', messageId: 'msg' }
+        throw new HttpResponseError(429, 'always failing', 'test')
+      },
+      updateConfig() {},
     }
+
+    await expect(callNonStreaming(adapter, {
+      ...defaultParams,
+      configGeneration: () => generation,
+      onConfigChanged: async () => undefined,
+    })).rejects.toThrow(/11 次尝试/)
+    expect(attempt).toBe(11)
   })
 
   it('switches immediately on retry when initialConfigGeneration lags behind current configGeneration', async () => {

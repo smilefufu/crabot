@@ -373,16 +373,18 @@ async function withStreamConsumptionRetry(
       if (consumer?.externallyCommitted) throw err
       if (params.signal?.aborted) throw err
       if (!isRetryableError(err)) throw err
+      const connectionRecovery = params.retryPolicy?.disableConnectionRecovery ? false : isConnectionRecoveryError(err)
       // 配置变更消费必须先于所有放弃判定（review 3rd）：变更落在最后一次失败上时，
-      // 新 provider 也要拿到尝试机会——旧 provider 的 Retry-After 结论 / 退避结论 /
-      // attempt 配额都不应结束本次调用。
+      // 先计入新配置提供的额外名额，再核对当前实际请求用掉的尝试次数。
       if (params.configGeneration && params.configGeneration() !== appliedGeneration) {
         // 立即换新配置重试：跳过本次 sleep（旧 provider 的等待指示不适用于新 provider）
         await applyConfigChange()
         recoveryAttempt = 0
+        if (!connectionRecovery && requestAttempt >= maxRetries + configSwitchBudget + 1) {
+          throw enrichGiveUp(err, requestAttempt, Date.now() - startedAt)
+        }
         continue
       }
-      const connectionRecovery = params.retryPolicy?.disableConnectionRecovery ? false : isConnectionRecoveryError(err)
       if (connectionRecovery) {
         const actualDelay = computeConnectionRecoveryDelayMs(recoveryAttempt++)
         observeRetry(err, 'connection_recovery', actualDelay)
@@ -417,20 +419,20 @@ async function withStreamConsumptionRetry(
       // （错误上带尝试次数/总耗时，可诊断）。
       const retryAfterMs = getRetryAfterMs(err)
       if (retryAfterMs !== undefined && retryAfterMs > RETRY_AFTER_MAX_MS) {
-        throw enrichGiveUp(err, attempt + 1, Date.now() - startedAt)
+        throw enrichGiveUp(err, requestAttempt, Date.now() - startedAt)
       }
       // 无 Retry-After 的通用 429 单独限制次数，避免额度耗尽类伪装成通用 429 时无限拖。
       if (isOverloadedWithoutRetryAfter(err)) {
         generic429Count++
         if (generic429Count > OVERLOADED_WITHOUT_RETRY_AFTER_MAX_RETRIES) {
-          throw enrichGiveUp(err, attempt + 1, Date.now() - startedAt)
+          throw enrichGiveUp(err, requestAttempt, Date.now() - startedAt)
         }
       }
       // 放弃可重试错误时把"尝试次数/总耗时"写进错误，让失败 trace 可诊断
       // （否则 outcome 只剩一句裸 "fetch failed"，看不出是重试耗尽还是首次即挂）。
-      // 配额 = maxRetries + 每次配置变更授予的额外预算（applyConfigChange 内累计）。
-      if (attempt >= maxRetries + configSwitchBudget) {
-        throw enrichGiveUp(err, attempt + 1, Date.now() - startedAt)
+      // 请求总数含立即切换后的调用；attempt 继续用于计算退避。
+      if (requestAttempt >= maxRetries + configSwitchBudget + 1) {
+        throw enrichGiveUp(err, requestAttempt, Date.now() - startedAt)
       }
       const actualDelay = computeRetryDelayMs(attempt, delayMs, true, retryAfterMs)
       observeRetry(err, 'bounded_retry', actualDelay, maxRetries + configSwitchBudget + 1)
