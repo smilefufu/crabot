@@ -197,6 +197,20 @@ describe('Linux execution transient unit retirement',()=>{
     expect(f.commands).toEqual([]);expect(f.complete).toHaveBeenCalledOnce()
   })
 
+  it('waits for a fresh reusable floor without dispatching another reclaim for a brief object delay',async()=>{
+    const f=fixture()
+    await f.resources.reclaim(f.record,f.plan)
+    const observe=vi.mocked(f.supervisor.verifyFloor)
+    const floor=(await observe(f.record)).floor
+    observe.mockClear()
+    observe.mockResolvedValueOnce({floor,reusable:false})
+    f.reclaimNative.mockClear()
+    await f.resources.retire({...f.record,state:'stopped'},f.plan)
+    expect(observe).toHaveBeenCalledTimes(2)
+    expect(f.reclaimNative).not.toHaveBeenCalled()
+    expect(f.complete).toHaveBeenCalledOnce()
+  })
+
   it('bounds post-credit controller collection to one helper per explicit retry and keeps the original lease if still dying',async()=>{
     const f=fixture();await f.resources.reclaim(f.record,f.plan)
     f.reuse(false);f.reclaimNative.mockClear()

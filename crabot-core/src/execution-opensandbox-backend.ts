@@ -35,15 +35,16 @@ export interface OpenSandboxResources {
 }
 interface Creation {active:boolean;owned:boolean;attempted:boolean;settled:boolean;preparationSettled():boolean}
 type StopStage='verify_plan'|'observe_creation'|'observe_preparation'|'reconcile_slot'|'dispose_preparation'
-  |'verify_created_sandbox'|'delete_sandbox'|'observe_exit'|'dispose_volumes'|'reclaim_slot'
+  |'verify_created_sandbox'|'delete_sandbox'|'observe_exit'|'dispose_volumes'|'reclaim_slot'|'retire_slot'
 
 function reportUnsettledStop(record:ExecutionDomainRecord,stage:StopStage,error?:unknown):void {
   const code=error instanceof ExecutionControlError&&controlErrorCode(error.code)?error.code:'OUTCOME_UNKNOWN'
   const domain=controlUuid(record.domain_id)?record.domain_id:'unknown'
   const hint=stage==='observe_creation'?'请管理员检查专用 OpenSandbox 和原创建回执，待原结果可核验后重试停止。'
-    :'请核对原停止记录和实际资源状态。'
+    :stage==='retire_slot'?'请检查原工作位和辅助进程组的对象容量，再重试原实例的停止。':'请核对原停止记录和实际资源状态。'
+  const message=stage==='retire_slot'?'原工作位尚未完成归还。':'工作域停止尚未确认。'
   try {
-    console.warn('[crabot-execution] 工作域停止尚未确认。domain='+domain+' stage='+stage+' code='+code+'。'+hint)
+    console.warn('[crabot-execution] '+message+'domain='+domain+' stage='+stage+' code='+code+'。'+hint)
   } catch { /* Diagnostic output does not determine settlement. */ }
 }
 
@@ -213,7 +214,11 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
       if(stage.phase!=='retired')journal.write({...stage,phase:'retired'})
       else journal.confirmDurable()
     }
-    await this.resources.retire(record,plan)
+    try { await this.resources.retire(record,plan) }
+    catch(error) {
+      reportUnsettledStop(record,'retire_slot',error)
+      throw error
+    }
     receipt?.remove()
     this.creations.delete(record.domain_id)
   }

@@ -228,6 +228,19 @@ describe.skipIf(process.platform==='win32')('trusted OpenSandbox lifecycle assem
     expect(fs.existsSync(path.join(f.directory,f.receiptFile))).toBe(false)
   })
 
+  it('reports a pending original work slot without printing backend details or repeating deletion',async()=>{
+    const f=fixture(true)
+    f.persist();f.record.stop_requested=true;f.record.state='stopped'
+    f.persistReceipt({state:'closed_before_acceptance'})
+    vi.mocked(f.resources.retire).mockRejectedValueOnce(new Error('private fixture response'))
+    const warn=vi.spyOn(console,'warn').mockImplementation(()=>{})
+    await expect(f.backend.retire(f.record)).rejects.toThrow('private fixture response')
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('stage=retire_slot code=OUTCOME_UNKNOWN'))
+    expect(warn.mock.calls[0][0]).not.toContain('private fixture response')
+    expect(fs.existsSync(path.join(f.directory,f.receiptFile))).toBe(true)
+    expect(f.platform.deleteSandbox).not.toHaveBeenCalled()
+  })
+
   it('reseals a durable stopped domain before a held credit return without platform deletion or business dispatch',async()=>{
     const f=fixture();f.persist('prepared');f.record.state='stopped';f.record.stop_requested=true
     expect(await f.backend.prepareResourceReturn(f.record)).toMatchObject({state:'stopped',creation_settled:true})

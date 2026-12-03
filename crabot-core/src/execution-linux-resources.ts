@@ -336,17 +336,27 @@ export class LinuxExecutionResources implements OpenSandboxResources {
     if(!this.roles(plan).every(role=>this.unitCollected(role)&&!present(path.dirname(executionShutdownDropIn(role.parent)))))
       throw new ExecutionControlError('OUTCOME_UNKNOWN')
     await this.supervisor.reconcile(record)
-    let actual=await this.supervisor.verifyFloor(record)
+    let actual=await this.waitForReusableFloor(record)
     if(!actual.reusable) {
       this.slots.reclaim(record,slot.lease!.lease_id)
       await this.supervisor.run(record,'reclaim')
-      actual=await this.supervisor.verifyFloor(record)
+      actual=await this.waitForReusableFloor(record)
     }
     if(slot.lease!.state==='unknown')this.slots.reclaim(record,slot.lease!.lease_id)
     this.slots.seal(record,actual.floor)
     if(!actual.reusable)throw new ExecutionControlError('OUTCOME_UNKNOWN')
     this.slots.complete(record,slot.lease!.lease_id)
     this.preparationScopes.delete(record.domain_id)
+  }
+
+  private async waitForReusableFloor(record:ExecutionDomainRecord) {
+    const deadline=performance.now()+1500
+    let proof=await this.supervisor.verifyFloor(record)
+    while(!proof.reusable&&performance.now()<deadline) {
+      await new Promise<void>(resolve=>setTimeout(resolve,100))
+      proof=await this.supervisor.verifyFloor(record)
+    }
+    return proof
   }
 
   private roles(plan:OpenSandboxExecutionPlan):ExecutionBackendRoleLimit[] {return [plan.roles.work,plan.roles.auxiliary,linuxExecutionDomainLimit(plan)]}
