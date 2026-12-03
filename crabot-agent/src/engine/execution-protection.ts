@@ -6,6 +6,11 @@ export function assertHostExecutionAllowed(): void {
   require('../../../scripts/lib/system-host-execution.cjs').assertHostExecutionAllowed(coreRoot)
 }
 
+export function requiresManagedSystemExecution(): boolean {
+  const { assertSelectedCli } = require('../../../scripts/lib/cli-location.cjs')
+  return require('../../../scripts/lib/system-host-execution.cjs').requiresManagedSystemExecution(assertSelectedCli(coreRoot))
+}
+
 /** Local refusal; never a Provider outage or a reason for lossy context recovery. */
 export class ExecutionProtectionError extends Error {
   readonly cause: unknown

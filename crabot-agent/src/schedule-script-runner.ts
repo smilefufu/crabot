@@ -2,6 +2,8 @@ import { execFile, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { isAgentScheduleScriptDomain, isAgentScheduleScriptOutcome, type AgentScheduleScriptDomain, type AgentScheduleScriptOutcome,
+  type AgentScheduleScriptRequest, type AgentScheduleScriptResult } from 'crabot-shared'
 
 import { buildChildEnv } from './core/runtime-env.js'
 import type { TraceStore } from './core/trace-store.js'
@@ -74,6 +76,19 @@ interface ScheduleScriptActiveMarker {
   created_at: string
 }
 
+interface ManagedScheduleScriptActiveMarker {
+  schema_version: 2
+  schedule_id: string
+  trigger_id: string
+  source_sha256: string
+  domain: AgentScheduleScriptDomain
+  created_at: string
+}
+
+type ScriptMarker = ScheduleScriptActiveMarker | ManagedScheduleScriptActiveMarker
+type ManagedScript = (request: AgentScheduleScriptRequest, timeoutMs: number) => Promise<AgentScheduleScriptResult>
+type ScheduleProcessOutcome = Omit<HostProcessOutcome, 'kind'> & { kind: HostProcessOutcome['kind'] | 'outcome_unknown' }
+
 export interface ScheduleScriptRunnerDeps {
   traceStore: TraceStore
   moduleId: string
@@ -83,6 +98,7 @@ export interface ScheduleScriptRunnerDeps {
   runProcess?: typeof runHostProcess
   readProcessIdentity?: (pid: number) => Promise<string>
   terminateProcess?: (pid: number) => Promise<void>
+  managedScript?: () => ManagedScript | undefined
 }
 
 function execText(file: string, args: string[]): Promise<string> {
@@ -153,10 +169,11 @@ function evaluateDelivery(
   return stdoutHasNonWhitespace ? { shouldDeliver: true } : { shouldDeliver: false, skipReason: 'empty_output' }
 }
 
-function classifyOutcome(outcome: HostProcessOutcome): {
+function classifyOutcome(outcome: ScheduleProcessOutcome): {
   status: 'succeeded' | 'failed' | 'interrupted'
-  failureKind?: 'spawn_error' | 'nonzero_exit' | 'signal' | 'timeout' | 'output_limit' | 'aborted' | 'resource_limit'
+  failureKind?: 'spawn_error' | 'nonzero_exit' | 'signal' | 'timeout' | 'output_limit' | 'aborted' | 'resource_limit' | 'outcome_unknown'
 } {
+  if (outcome.kind === 'outcome_unknown') return { status: 'failed', failureKind: 'outcome_unknown' }
   if (outcome.kind === 'aborted') return { status: 'interrupted', failureKind: 'aborted' }
   if (outcome.kind === 'spawn_error') return { status: 'failed', failureKind: 'spawn_error' }
   if (outcome.kind === 'timed_out') return { status: 'failed', failureKind: 'timeout' }
@@ -171,34 +188,33 @@ function markerName(triggerId: string): string {
   return `${encodeURIComponent(triggerId)}.json`
 }
 
-function isMarker(value: unknown): value is ScheduleScriptActiveMarker {
+function isMarker(value: unknown): value is ScriptMarker {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
-  const marker = value as Partial<ScheduleScriptActiveMarker>
-  return marker.schema_version === 1
-    && typeof marker.schedule_id === 'string'
-    && typeof marker.trigger_id === 'string'
-    && typeof marker.source_sha256 === 'string'
-    && typeof marker.pid === 'number'
-    && typeof marker.process_start_identity === 'string'
-    && typeof marker.created_at === 'string'
+  const marker = value as Partial<ScriptMarker>
+  if (typeof marker.schedule_id !== 'string' || typeof marker.trigger_id !== 'string'
+    || typeof marker.source_sha256 !== 'string' || typeof marker.created_at !== 'string') return false
+  if (marker.schema_version === 2) return /^[0-9a-f]{64}$/.test(marker.source_sha256)
+    && isAgentScheduleScriptDomain(marker.domain)
+  return marker.schema_version === 1 && typeof marker.pid === 'number' && typeof marker.process_start_identity === 'string'
 }
 
 export class ScheduleScriptRunner {
   private readonly active = new Map<string, { abort: AbortController; completion: Promise<void> }>()
+  private readonly unresolvedManagedSchedules = new Set<string>()
   private readonly admissions = new Map<string, Promise<void>>()
   private closing = false
 
   constructor(private readonly deps: ScheduleScriptRunnerDeps) {}
 
-  admit(run: ScheduleScriptRun): Promise<void> {
+  admit(run: ScheduleScriptRun, authorizeManagedInput?: () => Promise<void>): Promise<void> {
     const previous = this.admissions.get(run.triggerId)
     if (previous) return previous
-    const admission = this.admitOnce(run)
+    const admission = this.admitOnce(run, authorizeManagedInput)
     this.admissions.set(run.triggerId, admission)
     return admission
   }
 
-  private async admitOnce(run: ScheduleScriptRun): Promise<void> {
+  private async admitOnce(run: ScheduleScriptRun, authorizeManagedInput?: () => Promise<void>): Promise<void> {
     if (this.closing) throw new Error('Schedule script runner is closing')
     const trace = this.deps.traceStore.startTrace({
       module_id: this.deps.moduleId,
@@ -221,25 +237,35 @@ export class ScheduleScriptRunner {
       },
     })
 
-    if (this.active.has(run.scheduleId)) {
+    const unresolved = this.unresolvedManagedSchedules.has(run.scheduleId)
+    if (this.active.has(run.scheduleId) || unresolved) {
       const endedAt = new Date().toISOString()
       this.deps.traceStore.endSpan(trace.trace_id, executionSpan.span_id, 'completed', {
         outcome: 'skipped',
         ended_at: endedAt,
       })
-      this.deps.traceStore.endTrace(trace.trace_id, 'completed', { summary: 'Schedule script skipped: already running' })
+      this.deps.traceStore.endTrace(trace.trace_id, 'completed', {
+        summary: unresolved ? 'Schedule script skipped: original work domain cleanup unconfirmed' : 'Schedule script skipped: already running',
+      })
       return
     }
 
-    const bash = resolveBashPath()
-    if (!bash) {
+    let managed: ManagedScript | undefined
+    let selectionError: string | undefined
+    try {
+      managed = this.deps.managedScript?.()
+    } catch {
+      selectionError = 'Schedule script execution protection is unavailable'
+    }
+    const bash = managed || selectionError ? null : resolveBashPath()
+    if (!managed && !bash) {
       this.deps.traceStore.endSpan(trace.trace_id, executionSpan.span_id, 'failed', {
         outcome: 'failed',
         ended_at: new Date().toISOString(),
         failure_kind: 'spawn_error',
       })
       this.deps.traceStore.endTrace(trace.trace_id, 'failed', { summary: 'Schedule script failed to start' })
-      throw new Error(BASH_NOT_FOUND_MESSAGE)
+      throw new Error(selectionError ?? BASH_NOT_FOUND_MESSAGE)
     }
 
     const abort = new AbortController()
@@ -265,14 +291,41 @@ export class ScheduleScriptRunner {
 
     let resourceCleanupUnknown = false
     const nonce = randomUUID()
-    const processRun = (this.deps.runProcess ?? runHostProcess)({
+    const sourceAdmitted = () => {
+      admissionAccepted = true
+      settleAdmission()
+    }
+    const processRun: Promise<ScheduleProcessOutcome> = managed
+      ? this.runManaged(managed, run, abort.signal, async (domain) => {
+        markerPath = await this.writeMarker({
+          schema_version: 2,
+          schedule_id: run.scheduleId,
+          trigger_id: run.triggerId,
+          source_sha256: run.sourceSha256,
+          domain,
+          created_at: new Date().toISOString(),
+        })
+        resourceCleanupUnknown = true
+        try {
+          await authorizeManagedInput?.()
+        } catch (error) {
+          settleAdmission(error instanceof Error ? error : new Error('Schedule script authorization unavailable'))
+          throw error
+        }
+        if (abort.signal.aborted) throw new Error('Schedule script admission cancelled')
+        sourceAdmitted()
+      }, outcome => {
+        outputTail = Buffer.from(outcome.output_tail, 'utf8')
+        stdoutHasNonWhitespace = outcome.stdout_has_non_whitespace
+        resourceCleanupUnknown = outcome.cleanup !== 'complete'
+      }) : (this.deps.runProcess ?? runHostProcess)({
       argv: [
         process.execPath,
         '-e',
         SCHEDULE_SCRIPT_LAUNCHER_SOURCE,
         '--',
         `${SCHEDULE_LAUNCHER_ARG}=${nonce}`,
-        bash,
+        bash!,
       ],
       cwd: this.deps.cwd,
       env: buildScrubbedChildEnv(),
@@ -305,8 +358,7 @@ export class ScheduleScriptRunner {
             ...(toolScopeForChild(child) ? { resource_scope: toolScopeForChild(child) } : {}),
             created_at: new Date().toISOString(),
           })
-          admissionAccepted = true
-          settleAdmission()
+          sourceAdmitted()
         } catch {
           settleAdmission(new Error('Schedule script admission failed'))
           throw new Error('Schedule script admission failed')
@@ -315,7 +367,7 @@ export class ScheduleScriptRunner {
     })
 
     const completion = processRun.then(async (outcome) => {
-      resourceCleanupUnknown = outcome.resources?.cleanup === 'unknown'
+      resourceCleanupUnknown ||= outcome.resources?.cleanup === 'unknown'
       if (!admissionSettled) settleAdmission(new Error('Schedule script admission failed'))
       if (!stdoutHasNonWhitespace) {
         if (sawStdoutChunk) {
@@ -384,6 +436,7 @@ export class ScheduleScriptRunner {
       }
     }).finally(async () => {
       if (!resourceCleanupUnknown) this.active.delete(run.scheduleId)
+      else if (managed) this.unresolvedManagedSchedules.add(run.scheduleId)
       if (markerPath && !resourceCleanupUnknown) {
         await fs.unlink(markerPath).catch(() => {
           console.warn(`[ScheduleScriptRunner] failed to remove active marker for trigger ${run.triggerId}`)
@@ -398,12 +451,50 @@ export class ScheduleScriptRunner {
     return admission
   }
 
+  private async runManaged(managed: ManagedScript, run: ScheduleScriptRun, signal: AbortSignal,
+    onPrepared: (domain: AgentScheduleScriptDomain) => Promise<void>, onOutcome: (outcome: AgentScheduleScriptOutcome) => void): Promise<ScheduleProcessOutcome> {
+    const preparation_id = randomUUID()
+    let cancelled = false
+    const cancel = () => {
+      if (cancelled) return
+      cancelled = true
+      void managed({ operation: 'cancel', preparation_id }, 5000).catch(() => {})
+    }
+    let submitted = false, finished = false
+    signal.addEventListener('abort', cancel, { once: true })
+    try {
+      if (signal.aborted) throw new Error('Schedule script admission cancelled')
+      const prepared = await managed({ operation: 'prepare', preparation_id, source_sha256: run.sourceSha256,
+        stdin_bytes: Buffer.byteLength(run.source, 'utf8'), timeout_seconds: run.timeoutSeconds }, 95000)
+      if (!('prepared' in prepared) || prepared.prepared !== true || !isAgentScheduleScriptDomain(prepared.domain)) {
+        throw new Error('Original schedule script domain is unavailable')
+      }
+      if (signal.aborted) throw new Error('Schedule script admission cancelled')
+      await onPrepared(prepared.domain)
+      if (signal.aborted) throw new Error('Schedule script admission cancelled')
+      submitted = true
+      const result = await managed({ operation: 'run', handle_id: prepared.handle_id, source: run.source }, run.timeoutSeconds * 1000 + 55000)
+      if (!('outcome' in result) || !isAgentScheduleScriptOutcome(result.outcome)) throw new Error('Managed schedule script result is unavailable')
+      const outcome = result.outcome
+      onOutcome(outcome)
+      finished = true
+      return { kind: outcome.kind, exitCode: outcome.exit_code, signal: null, stdout: '', stderr: '',
+        stdoutBytes: outcome.stdout_bytes, stderrBytes: outcome.stderr_bytes }
+    } catch {
+      return { kind: signal.aborted ? 'aborted' : submitted ? 'outcome_unknown' : 'spawn_error', exitCode: null, signal: null, stdout: '', stderr: '',
+        stdoutBytes: 0, stderrBytes: 0 }
+    } finally {
+      signal.removeEventListener('abort', cancel)
+      if (!finished) cancel()
+    }
+  }
+
   async recover(): Promise<void> {
     await fs.mkdir(this.deps.markerDir, { recursive: true, mode: 0o700 })
     const files = (await fs.readdir(this.deps.markerDir)).filter((file) => file.endsWith('.json'))
     for (const file of files) {
       const markerPath = path.join(this.deps.markerDir, file)
-      let marker: ScheduleScriptActiveMarker
+      let marker: ScriptMarker
       try {
         const parsed: unknown = JSON.parse(await fs.readFile(markerPath, 'utf8'))
         if (!isMarker(parsed)) throw new Error('invalid marker')
@@ -420,7 +511,17 @@ export class ScheduleScriptRunner {
       const executionSpan = trace?.spans.find((span) => span.type === 'schedule_script_execution')
       const deliverySpan = trace?.spans.find((span) => span.type === 'schedule_result_delivery' && span.status === 'running')
 
-      if (!executionSpan || executionSpan.status === 'running') {
+      if (marker.schema_version === 2) {
+        let stopped = false
+        try {
+          const status = await this.deps.managedScript?.()?.({ operation: 'reconcile', domain: marker.domain }, 55000)
+          stopped = !!status && 'stopped' in status && status.stopped === true
+        } catch { /* Retain the original marker and stop accepting this schedule. */ }
+        if (!stopped) {
+          this.unresolvedManagedSchedules.add(marker.schedule_id)
+          continue
+        }
+      } else if (!executionSpan || executionSpan.status === 'running') {
         if (marker.resource_scope !== undefined) {
           const result = await finishResourceScope(marker.resource_scope, null, null)
           if (result.cleanup !== 'complete') {
@@ -494,14 +595,24 @@ export class ScheduleScriptRunner {
     await Promise.allSettled(active.map((item) => item.completion))
   }
 
-  private async writeMarker(marker: ScheduleScriptActiveMarker): Promise<string> {
+  private async writeMarker(marker: ScriptMarker): Promise<string> {
     await fs.mkdir(this.deps.markerDir, { recursive: true, mode: 0o700 })
     const target = path.join(this.deps.markerDir, markerName(marker.trigger_id))
     const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`
-    await fs.writeFile(temporary, `${JSON.stringify(marker)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+    const body = `${JSON.stringify(marker)}\n`
     try {
-      await fs.rename(temporary, target)
-      await fs.chmod(target, 0o600)
+      if (marker.schema_version === 2) {
+        const file = await fs.open(temporary, 'wx', 0o600)
+        try { await file.writeFile(body); await file.sync() } finally { await file.close() }
+        await fs.link(temporary, target)
+        await fs.unlink(temporary)
+        const directory = await fs.open(this.deps.markerDir, 'r')
+        try { await directory.sync() } finally { await directory.close() }
+      } else {
+        await fs.writeFile(temporary, body, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+        await fs.rename(temporary, target)
+        await fs.chmod(target, 0o600)
+      }
     } catch (error) {
       await fs.unlink(temporary).catch(() => {})
       throw error

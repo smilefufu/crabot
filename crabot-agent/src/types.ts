@@ -1072,7 +1072,7 @@ export interface ScheduleScriptExecutionDetails {
   ended_at?: string
   exit_code?: number
   signal?: string
-  failure_kind?: 'spawn_error' | 'nonzero_exit' | 'signal' | 'timeout' | 'output_limit' | 'aborted' | 'recovery' | 'resource_limit'
+  failure_kind?: 'spawn_error' | 'nonzero_exit' | 'signal' | 'timeout' | 'output_limit' | 'aborted' | 'recovery' | 'resource_limit' | 'outcome_unknown'
   stdout_bytes: number
   stderr_bytes: number
   output_tail?: string

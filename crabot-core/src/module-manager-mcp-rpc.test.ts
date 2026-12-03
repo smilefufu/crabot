@@ -10,26 +10,30 @@ afterEach(async () => {
   for (const f of fixtures.splice(0)) { f.mm.processes.clear();f.mm.modules.clear();await f.mm.stop();fs.rmSync(f.directory, { recursive: true, force: true }) }
   vi.restoreAllMocks()
 })
-function fixture() {
+function fixture(method: 'agent_mcp' | 'agent_schedule_script' = 'agent_mcp') {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'crabot-mm-mcp-rpc-'))
-  const broker = { call: vi.fn(async (_owner, _params, current, work) => { current();work();return { verified: true } }) }
-  const mm = new ModuleManager({ port: 19999, modules: [], shutdown_timeout: 0.1 }, directory, { transport: 'ipc', agentMcpBroker: broker as any }) as any
+  const broker = {
+    call: vi.fn(async (_owner, _params, current, work) => { current();work();return { verified: true } }),
+    drain: async () => {},
+  }
+  const brokers = method === 'agent_mcp' ? { agentMcpBroker: broker as any } : { agentScheduleBroker: broker as any }
+  const mm = new ModuleManager({ port: 19999, modules: [], shutdown_timeout: 0.1 }, directory, { transport: 'ipc', ...brokers }) as any
   fixtures.push({ mm, directory })
   const native = require('../../scripts/lib/process-identity.cjs'), identity = native.inspectProcess(process.pid)
   const child = { pid: process.pid, exitCode: null, signalCode: null }, state = { moduleId: 'crabot-agent', child, runtimeId: 'original', rootExited: false, finalizeStarted: false, mcpIdentity: { ...identity } }
   const credential = { child, token: 'private-original-bearer', revoked: false }
   mm.processes.set('crabot-agent', child);mm.childStates.set(child, state);mm.runtimeBearers.set('crabot-agent', credential)
-  const request = { target: 19999, source: 'forged-source-is-ignored', method: 'agent_mcp', params: { operation: 'cancel', preparation_id: 'a0000000-0000-4000-8000-000000000001' }, metadata: { authorizationBearer: credential.token } }
+  const request = { target: 19999, source: 'forged-source-is-ignored', method, params: { operation: 'cancel', preparation_id: 'a0000000-0000-4000-8000-000000000001' }, metadata: { authorizationBearer: credential.token } }
   return { mm, broker, child, state, credential, request, call: (c: object | undefined = child) => mm.dispatchRuntimeCall(request, undefined, c) }
 }
-describe('MM direct original-Agent MCP RPC authorization', () => {
-  it('passes the actual original child state capability rather than a claimed source', async () => {
-    const f = fixture();await f.call()
+describe('MM direct original-Agent execution RPC authorization', () => {
+  it.each(['agent_mcp', 'agent_schedule_script'] as const)('%s uses the actual original child state capability', async method => {
+    const f = fixture(method);await f.call()
     expect(f.broker.call.mock.calls[0][0]).toBe(f.state)
     expect(f.broker.call).toHaveBeenCalledOnce()
   })
-  it('rejects HTTP/management forwarding and another child even with the original bearer', async () => {
-    const f = fixture()
+  it.each(['agent_mcp', 'agent_schedule_script'] as const)('%s rejects forwarding and another child with the original bearer', async method => {
+    const f = fixture(method)
     await expect(f.mm.dispatchRuntimeCall(f.request)).rejects.toHaveProperty('code', 'FORBIDDEN')
     const other = { ...f.child };f.mm.childStates.set(other, { ...f.state, child: other, moduleId: 'admin-web' })
     await expect(f.call(other)).rejects.toHaveProperty('code', 'FORBIDDEN')

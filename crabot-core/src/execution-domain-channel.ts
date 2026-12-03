@@ -104,6 +104,7 @@ export class ExecutionDomainChannel {
   }
 
   get exitCode(): number | null { return this.observedExit }
+  get domainId(): string | undefined { return this.domain?.domain_id }
 
   /** Serializes only short fresh proofs, not MCP/business requests; one private writer slot is reserved. */
   assertCurrent = (): Promise<void> => this.verify(false)

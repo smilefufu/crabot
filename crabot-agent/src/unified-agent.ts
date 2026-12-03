@@ -16,7 +16,7 @@ import { retireLegacyWorkerComputerUse } from './agent/computer-use-legacy.js'
 import { ComputerUseOwner, isStandardComputerUse } from './agent/computer-use-owner.js'
 import { executionObservation, requestObservation, persistObservation, observationFile, readObservation } from './permissions/execution-observation.js'
 import { assertExecutionPolicy, executionAdmission } from './workers/execution-policy.js'
-import { assertHostExecutionAllowed } from './engine/execution-protection.js'
+import { assertHostExecutionAllowed, requiresManagedSystemExecution } from './engine/execution-protection.js'
 import { authorizeTool, roleAuthorization, entryAuthorization, fileAuthorization, assertAuthorizedTools } from './permissions/tool-authorization.js'
 /**
  * UnifiedAgent - 合并 Flow + Agent 的统一智能体模块
@@ -933,6 +933,9 @@ export class UnifiedAgent extends ModuleBase {
       markerDir: path.join(getAgentDataDir(), 'schedule-script-active'),
       cwd: process.env.CRABOT_HOME ?? path.resolve(__dirname, '../..'),
       deliver: (result) => this.deliverScheduleScriptResult(result),
+      managedScript: () => requiresManagedSystemExecution() ? (request, timeoutMs) =>
+        this.rpcClient.callModuleManagerSensitive('agent_schedule_script', request, this.config.moduleId,
+          { authorizationBearer: ConfigLoader.getRuntimeBearer(), timeoutMs }) : undefined,
     })
     this.lspManager = createLSPManager()
     this.builtinSubagentRunner = new BuiltinSubagentRunner(
@@ -3942,13 +3945,14 @@ export class UnifiedAgent extends ModuleBase {
 
     const { registry } = this.requireManagerStack()
     if (params.script) {
-      await registry.authorizeSchedule({
+      const authorize = () => registry.authorizeSchedule({
         targetSession: params.target_session,
         creatorFriendId: params.creator_friend_id,
         isBuiltin: params.is_builtin,
         requireShell: true,
       })
-      await this.startScheduleScript(params)
+      await authorize()
+      await this.startScheduleScript(params, async () => { await authorize() })
       return { accepted: true }
     }
     const target = params.target_session
@@ -4035,7 +4039,7 @@ export class UnifiedAgent extends ModuleBase {
     throw new RpcError('FORBIDDEN', 'Agent execution is not authorized')
   }
 
-  private async startScheduleScript(params: TriggerScheduleParams): Promise<void> {
+  private async startScheduleScript(params: TriggerScheduleParams, authorizeManagedInput: () => Promise<void>): Promise<void> {
     const script = params.script!
     await this.scheduleScriptRunner.admit({
       scheduleId: params.schedule_id,
@@ -4049,7 +4053,7 @@ export class UnifiedAgent extends ModuleBase {
       targetSession: params.target_session,
       creatorFriendId: params.creator_friend_id,
       isBuiltin: params.is_builtin,
-    })
+    }, authorizeManagedInput)
   }
 
   private async deliverScheduleScriptResult(result: ScheduleScriptDelivery): Promise<void> {

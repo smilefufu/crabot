@@ -12,6 +12,7 @@ import { ensureAgentVenv } from './agent-venv.js'
 import { createOrphanTerminationConfirmer } from './orphan-recovery-prompt.js'
 import { ExecutionAgentMcpRegistry } from './execution-agent-mcp-registry.js'
 import { ExecutionAgentMcpBroker } from './execution-agent-mcp-broker.js'
+import { ExecutionAgentScheduleBroker } from './execution-agent-schedule-broker.js'
 import { beginAgentMcpDomain } from './execution-agent-mcp-factory.js'
 import { connectExecutionControl } from './execution-control-client.js'
 
@@ -154,11 +155,13 @@ async function main(): Promise<void> {
   })
 
 
+  const connectAgentDomain = () => connectExecutionControl('/run/crabot-execution-control',
+    require('../../scripts/lib/process-identity.cjs').inspectPeerCredentials,
+    { inFlight: 4, frameBytes: 65536, pendingBytes: 131080, requestMs: 45000 })
   const agentMcpDomains = managedSystem ? new ExecutionAgentMcpRegistry(32) : undefined
-  const agentMcpBroker = agentMcpDomains ? new ExecutionAgentMcpBroker(agentMcpDomains, (request, signal) =>
-    beginAgentMcpDomain(CRABOT_ROOT, () => connectExecutionControl('/run/crabot-execution-control',
-      require('../../scripts/lib/process-identity.cjs').inspectPeerCredentials,
-      { inFlight: 4, frameBytes: 65536, pendingBytes: 131080, requestMs: 45000 }), request, signal, managedSystem.owner), 32, 64) : undefined
+  const agentMcpBroker = managedSystem && agentMcpDomains ? new ExecutionAgentMcpBroker(agentMcpDomains, (request, signal) =>
+    beginAgentMcpDomain(CRABOT_ROOT, connectAgentDomain, request, signal, managedSystem.owner), 32, 64) : undefined
+  const agentScheduleBroker = managedSystem ? new ExecutionAgentScheduleBroker(connectAgentDomain, managedSystem.owner) : undefined
   const manager = new ModuleManager({
     port: PORT,
     port_range: {
@@ -176,6 +179,7 @@ async function main(): Promise<void> {
     transport: 'ipc',
     agentMcpDomains,
     agentMcpBroker,
+    agentScheduleBroker,
     assertExecutionReady: managedSystem ? () => require('../../scripts/lib/system-execution-control.mjs')
       .assertManagedSystemExecutionReady(CRABOT_ROOT, managedSystem) : undefined,
     observeExecutionProtection: managedSystem ? () => require('../../scripts/lib/system-execution-control.mjs')

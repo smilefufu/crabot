@@ -1,6 +1,8 @@
 export type { ConversationRequestSource } from './conversation-request-source.js'
 export type { VerifyExecutionReadyParams, VerifyExecutionReadyResult } from './execution-safety.js'
 export { parseAgentMcpRequest, parseAgentMcpResult, decodeAgentMcpBytes, type AgentMcpRequest, type AgentMcpResult, type AgentMcpOutputChunk } from './agent-mcp.js'
+export { isAgentScheduleScriptDomain, isAgentScheduleScriptOutcome, parseAgentScheduleScriptRequest, type AgentScheduleScriptDomain,
+  type AgentScheduleScriptOutcome, type AgentScheduleScriptRequest, type AgentScheduleScriptResult } from './agent-schedule-script.js'
 // crabot-shared/src/index.ts
 export type { ExecutionObservation, ExecutionResources } from './execution-observation.js'
 export { MEMORY_DATA_RPC_METHODS, type MemoryAccessContext, type MemoryRequestContext, type VerifyMemoryAccessParams, type VerifyMemoryAccessResult, type VerifyMemoryRequestAccessResult, type MemoryDataRpcMethod } from './memory-access.js'

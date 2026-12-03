@@ -128,7 +128,8 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
           slots_max_bytes: profile.slots_max_bytes, node_path: programs.node, node_sha256: await digest(programs.node),
           program_path: programs.helper, program_sha256: await digest(programs.helper) },
         platform, resources: { installation: { runtime_directory: '/run/crabot-execution-domains', image: profile.image, arch: profile.arch },
-          inventory: { account: id => catalog.resources.get(id), profile: id => id === 'mcp-stdio-v1' ? profile.workload : undefined } },
+          inventory: { account: id => catalog.resources.get(id),
+            profile: id => id === 'mcp-stdio-v1' || id === 'schedule-script-v1' ? profile.workload : undefined } },
         admission: profile.admission, wire: profile.wire, state_limits: profile.state_limits }, {
         native, registry, network: { anchor, backend: () => {
           const engine = peer('engine'), server = peer('server'), uplink = peer('uplink')
