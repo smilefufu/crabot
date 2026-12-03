@@ -76,11 +76,13 @@ class WorkImageTests(unittest.TestCase):
                 build, core, base, packages, payload, fixed = self.make_input(root, core_arch, image_arch)
                 (root / 'image-assets.json').write_text(json.dumps({image_arch: {'python': fixed}}))
                 with (patch('os.uname', return_value=SimpleNamespace(sysname='Linux', machine=machine)),
+                      patch.dict('os.environ', {'LD_LIBRARY_PATH': '/fixture/python-libraries'}),
                       patch('subprocess.run', return_value=SimpleNamespace(stdout=payload)) as unpack):
                     result = build(core, base, root / 'work.tar', packages)
                 unpack.assert_called_once_with(
                     ['/usr/bin/dpkg-deb', '--fsys-tarfile', '-'],
                     input=(packages / 'display.deb').read_bytes(), capture_output=True, timeout=30, check=True,
+                    env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'},
                 )
                 with tarfile.open(root / 'work.tar') as output:
                     item, = json.load(output.extractfile('manifest.json'))

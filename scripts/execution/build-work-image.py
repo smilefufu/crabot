@@ -58,9 +58,10 @@ def display_files(directory, architecture):
             data = src.read(record['bytes'] + 1)
         if len(data) != record['bytes'] or hashlib.sha256(data).hexdigest() != record['sha256']:
             raise ValueError(f'fixed display package checksum failed: {package}')
-        # Decompress the bytes whose digest was checked, without installing Debian maintainer scripts.
+        # Use the host package tool with host libraries, including from the bundled Python launcher.
         unpacked = subprocess.run(['/usr/bin/dpkg-deb', '--fsys-tarfile', '-'], input=data,
-                                  capture_output=True, timeout=30, check=True).stdout
+                                  capture_output=True, timeout=30, check=True,
+                                  env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}).stdout
         notice = 'usr/share/doc/' + package + '/copyright'
         with tarfile.open(fileobj=io.BytesIO(unpacked), mode='r:') as deb:
             for member in deb:
