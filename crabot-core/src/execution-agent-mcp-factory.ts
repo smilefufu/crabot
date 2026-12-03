@@ -1,18 +1,28 @@
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
-import type { AgentMcpRequest } from 'crabot-shared'
+import { RuntimeRpcError, type AgentMcpRequest } from 'crabot-shared'
 import type { AgentMcpPreparation } from './execution-agent-mcp-broker.js'
 import type { connectExecutionControl } from './execution-control-client.js'
 import type { ExecutionResourceOwner, ExecutionResourceVector } from './execution-resource-types.js'
 import { ExecutionDomainChannel } from './execution-domain-channel.js'
+import { ExecutionManagedDesktopChannel } from './execution-managed-desktop-channel.js'
 import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
 
 type Client = Awaited<ReturnType<typeof connectExecutionControl>>
 type Open = Extract<AgentMcpRequest, { operation: 'open' }>
+const desktopArgument = '--crabot-desktop-stdio-v1'
+const forbiddenDesktop = () => new RuntimeRpcError('FORBIDDEN', 'Managed desktop requires the fixed service and its current Admin authorization')
+
+export interface ManagedScraplingDesktopPreparation {
+  readonly dataDirectory: string
+  assertCurrent(): void
+  publish(channel: ExecutionManagedDesktopChannel): void
+}
 
 /** Fixed installed programs are interpreted only inside the non-root domain. No host spawn. */
 export function beginAgentMcpDomain(root: string, connect: () => Promise<Client>, request: Open, signal: AbortSignal,
-  expectedOwner: ExecutionResourceOwner, work: ExecutionResourceVector): AgentMcpPreparation {
+  expectedOwner: ExecutionResourceOwner, work: ExecutionResourceVector,
+  desktop?: ManagedScraplingDesktopPreparation): AgentMcpPreparation {
   const bundledGit = request.server_name === 'git' && request.command === 'node'
     && request.args.length === 1 && request.args[0] === path.join(root, 'crabot-mcp-tools/dist/git/main.js')
     && Object.keys(request.env).length === 0
@@ -26,6 +36,7 @@ export function beginAgentMcpDomain(root: string, connect: () => Promise<Client>
     : ['python', 'python3'].includes(request.command) ? '/usr/bin/python3' : map(request.command)
   const prepared = Promise.resolve().then(async () => {
     if (signal.aborted) throw new ExecutionControlError('NOT_READY')
+    if (request.args.includes(desktopArgument)) throw forbiddenDesktop()
     const client = await connect()
     try {
       const status = await client.call({ method: 'get_status' })
@@ -33,13 +44,30 @@ export function beginAgentMcpDomain(root: string, connect: () => Promise<Client>
         || status.state !== 'ready' || status.reason_codes.length) throw new ExecutionControlError('NOT_READY')
       owner = { ...status.owner }
       let env = request.env
+      const argv = [command, ...request.args.map(map)]
       if (request.server_name === 'scrapling' && request.command.startsWith(root + '/.scrapling-runtime-')
         && request.args.length === 3 && request.args[0] === '-I' && request.args[1] === '-B') {
         const { directory, manifest } = require('../../scripts/lib/scrapling-runtime.cjs').loadRuntime(root)
         if (request.command === path.join(directory, manifest.command) && request.args[2] === path.join(directory, 'server.py')) {
           env = { ...request.env, CRABOT_SCRAPLING_DATA_DIR: '/workspace/.crabot-mcp', CRABOT_SCRAPLING_SYSTEM: '1' }
+          if (desktop) {
+            const ordinary = {
+              CRABOT_SCRAPLING_DATA_DIR: path.resolve(desktop.dataDirectory), CRABOT_SCRAPLING_SYSTEM: '1',
+              PLAYWRIGHT_BROWSERS_PATH: path.join(directory, 'browsers'),
+              PYTHONNOUSERSITE: '1', PYTHONDONTWRITEBYTECODE: '1',
+            }
+            if (Object.keys(request.env).length !== Object.keys(ordinary).length
+              || !Object.entries(ordinary).every(([name, value]) => request.env[name] === value)) {
+              throw forbiddenDesktop()
+            }
+            desktop.assertCurrent()
+            argv.push(desktopArgument)
+            env = { ...ordinary, CRABOT_SCRAPLING_DATA_DIR: '/workspace/.crabot-mcp',
+              PLAYWRIGHT_BROWSERS_PATH: map(ordinary.PLAYWRIGHT_BROWSERS_PATH) }
+          }
         }
       }
+      if (desktop && argv[argv.length - 1] !== desktopArgument) throw forbiddenDesktop()
       const call = client.call.bind(client)
       client.call = async request => {
         if (request.method !== 'create_domain') return call(request)
@@ -49,11 +77,18 @@ export function beginAgentMcpDomain(root: string, connect: () => Promise<Client>
           throw error
         }
       }
-      return await ExecutionDomainChannel.open(client, owner, { execution_id, profile_id: 'mcp-stdio-v1', workspace_id: 'default' },
-        { version: 1, argv: [command, ...request.args.map(map)], cwd: '/workspace', env },
+      const original = await ExecutionDomainChannel.open(client, owner, { execution_id, profile_id: 'mcp-stdio-v1', workspace_id: 'default' },
+        { version: 1, argv, cwd: '/workspace', env },
         { inputBytes: 65536, outputBytes: 65536, checks: 8, pollMs: 100, openMs: 45000, closeMs: 45000 }, signal,
         original => { channel = original })
-    } catch (error) { client.close();throw error }
+      if (!desktop) return original
+      const channelWithDesktop = new ExecutionManagedDesktopChannel(original)
+      await channelWithDesktop.waitForDesktop()
+      await channelWithDesktop.assertCurrent()
+      desktop.assertCurrent()
+      desktop.publish(channelWithDesktop)
+      return channelWithDesktop
+    } catch (error) { if (!channel) client.close();throw error }
   })
   // Observation/cleanup owns rejection as well as the initiating RPC.
   void prepared.catch(() => {})

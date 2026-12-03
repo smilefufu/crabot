@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto'
 import type { Readable, Writable } from 'node:stream'
 import { decodeAgentMcpBytes, parseAgentMcpRequest, type AgentMcpRequest, type AgentMcpResult } from 'crabot-shared'
 import type { ExecutionAgentMcpHandle } from './execution-agent-mcp-types.js'
+import type { ManagedScraplingDesktopPreparation } from './execution-agent-mcp-factory.js'
+import type { ExecutionManagedDesktopChannel, ExecutionManagedDesktopViewer } from './execution-managed-desktop-channel.js'
 import { ExecutionAgentMcpRegistry } from './execution-agent-mcp-registry.js'
 
 type Open = Extract<AgentMcpRequest, { operation: 'open' }>
@@ -16,12 +18,23 @@ export interface AgentMcpPreparation {
   stop(): Promise<void>
   observeStopped(): Promise<boolean>
 }
-type Begin = (request: Open, signal: AbortSignal) => AgentMcpPreparation
+type Begin = (request: Open, signal: AbortSignal, desktop?: ManagedScraplingDesktopPreparation) => AgentMcpPreparation
 interface Row {
   owner: object; preparation_id: string; key: string; current: () => void; workAllowed: () => void; abort: AbortController
   phase: 'preparing' | 'prepared' | 'open' | 'closing'; offset: number; sequence: number; writing: boolean
   handle?: ExecutionAgentMcpHandle; preparation?: AgentMcpPreparation; channel?: AgentMcpByteChannel
 }
+interface DesktopGrant {
+  readonly agent: object
+  readonly dataDirectory: string
+  readonly current: () => void
+  readonly expiresAt: number
+  row?: Row
+  channel?: ExecutionManagedDesktopChannel
+}
+export type ManagedDesktopState = 'idle' | 'pending' | 'preparing' | 'ready' | 'stopping'
+const workKey = (server: string): string => createHash('sha256').update(JSON.stringify(['default', server])).digest('hex')
+const scraplingKey = workKey('scrapling')
 const unavailable = (code = 'SERVICE_UNAVAILABLE'): never => { throw Object.assign(new Error('Managed MCP execution is unavailable; original cleanup may remain unconfirmed'), { code }) }
 
 /** Direct authenticated child IPC only. The Agent never sees the Root domain or its connection. */
@@ -30,10 +43,74 @@ export class ExecutionAgentMcpBroker {
   private readonly handles = new Map<string, Row>()
   private readonly preparations = new WeakMap<object, Map<string, Row>>()
   private active = 0
+  private desktop?: DesktopGrant
 
   constructor(private readonly registry: ExecutionAgentMcpRegistry, private readonly begin: Begin,
     private readonly maximum: number, private readonly inFlight: number) {
     if (![maximum, inFlight].every(n => Number.isSafeInteger(n) && n > 0 && n <= 256)) throw new Error('Finite MCP broker capacity required')
+  }
+
+  get desktopState(): ManagedDesktopState {
+    const grant = this.desktopGrant()
+    if (!grant) return 'idle'
+    if (!grant.row) return 'pending'
+    if (grant.row.phase === 'closing') return 'stopping'
+    return grant.channel && grant.row.phase === 'open' ? 'ready' : 'preparing'
+  }
+
+  /** Called only by the original human Admin about the current Agent. */
+  prepareDesktop(agent: object, dataDirectory: string, current: () => void): void {
+    current()
+    if (this.desktopGrant() || [...this.rows].some(row => row.key === scraplingKey)) return unavailable('CAPACITY_WAIT')
+    this.desktop = { agent, dataDirectory, current, expiresAt: performance.now() + 120_000 }
+  }
+
+  connectDesktopViewer(verifyHuman: () => void): Promise<ExecutionManagedDesktopViewer> {
+    const grant = this.desktopGrant(), row = grant?.row
+    if (!grant?.channel || !row || row.phase !== 'open') return Promise.reject(Object.assign(new Error('Managed desktop is not ready'), { code: 'NOT_READY' }))
+    return grant.channel.connectViewer(() => {
+      verifyHuman()
+      this.verifyDesktop(grant, row)
+    })
+  }
+
+  async stopDesktop(): Promise<void> {
+    const grant = this.desktopGrant()
+    if (!grant) return
+    const row = grant.row
+    if (!row) { this.desktop = undefined;return }
+    this.revoke(row)
+    try { await row.handle!.close() } catch {
+      await this.registry.reconcile(row.key)
+      if (this.rows.has(row)) return unavailable('OUTCOME_UNKNOWN')
+    }
+  }
+
+  revokeDesktopPreparation(agent: object): void {
+    if (this.desktop?.agent === agent && !this.desktop.row) this.desktop = undefined
+  }
+
+  private desktopGrant(): DesktopGrant | undefined {
+    if (this.desktop && !this.desktop.row && this.desktop.expiresAt <= performance.now()) this.desktop = undefined
+    return this.desktop
+  }
+
+  private verifyDesktop(grant: DesktopGrant, row: Row): void {
+    if (this.desktop !== grant || grant.row !== row || row.phase === 'closing' || !this.rows.has(row)) return unavailable('NOT_READY')
+    row.current()
+    row.workAllowed()
+    grant.current()
+  }
+
+  private claimDesktop(row: Row): ManagedScraplingDesktopPreparation | undefined {
+    const grant = this.desktopGrant()
+    if (!grant || grant.row || grant.agent !== row.owner || row.key !== scraplingKey) return
+    grant.row = row
+    return {
+      dataDirectory: grant.dataDirectory,
+      assertCurrent: () => this.verifyDesktop(grant, row),
+      publish: channel => { this.verifyDesktop(grant, row);grant.channel = channel },
+    }
   }
 
   async call(owner: object, input: unknown, current: () => void, workAllowed: () => void = () => {}): Promise<AgentMcpResult> {
@@ -91,7 +168,7 @@ export class ExecutionAgentMcpBroker {
     let entries = this.preparations.get(owner)
     if (!entries) { entries = new Map();this.preparations.set(owner, entries) }
     if (entries.has(request.preparation_id) || this.rows.size >= this.maximum) return unavailable('CAPACITY_WAIT')
-    const key = createHash('sha256').update(JSON.stringify(['default', request.server_name])).digest('hex')
+    const key = workKey(request.server_name)
     const row: Row = { owner, preparation_id: request.preparation_id, key, current, workAllowed, abort: new AbortController(), phase: 'preparing', offset: 0, sequence: 0, writing: false }
     // Register cancellation and finite occupancy before the first asynchronous observation.
     this.rows.add(row);entries.set(request.preparation_id, row)
@@ -108,7 +185,7 @@ export class ExecutionAgentMcpBroker {
           return stopped === true
         },
       }, current)
-      row.preparation = this.begin(request, row.abort.signal)
+      row.preparation = this.begin(request, row.abort.signal, this.claimDesktop(row))
       row.channel = await row.preparation.channel;current();workAllowed()
       if (row.abort.signal.aborted) return unavailable('NOT_READY')
       await row.handle.assertCurrent();current()
@@ -149,5 +226,6 @@ export class ExecutionAgentMcpBroker {
   private forget(row: Row): void {
     this.rows.delete(row);this.preparations.get(row.owner)?.delete(row.preparation_id)
     if (row.handle) this.handles.delete(row.handle.handle_id)
+    if (this.desktop?.row === row) this.desktop = undefined
   }
 }

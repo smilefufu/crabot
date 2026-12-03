@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
+import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentMcpRequest } from 'crabot-shared'
 import { beginAgentMcpDomain } from './execution-agent-mcp-factory.js'
@@ -23,7 +24,9 @@ function fixture() {
   // Resolver shape fixture only. No Python/browser or actual domain is executed by this test.
   const runtime = require('../../scripts/lib/scrapling-runtime.cjs'), directory = path.join(root, '.scrapling-runtime-fixture'), files: Record<string, unknown> = {}
   fs.mkdirSync(directory)
-  for (const name of ['python-launcher', 'node-launcher', 'chromium-launcher', 'server.py']) {
+  fs.mkdirSync(path.join(directory, 'packages'))
+  for (const name of ['python-launcher', 'node-launcher', 'chromium-launcher', 'server.py',
+    'packages/crabot_managed_display.py', 'packages/crabot_managed_desktop_stdio.py']) {
     fs.writeFileSync(path.join(directory, name), name)
     files[name] = { size: Buffer.byteLength(name), sha256: createHash('sha256').update(name).digest('hex') }
   }
@@ -75,6 +78,73 @@ describe('standard Scrapling domain cache adaptation', () => {
     const f = fixture();fs.unlinkSync(path.join(f.root, '.scrapling-runtime-fixture/server.py'))
     await expect(f.start()).rejects.toThrow(/Scrapling runtime unavailable/)
     expect(f.open).not.toHaveBeenCalled();expect(f.client.close).toHaveBeenCalledOnce()
+  })
+})
+
+describe('authorized standard Scrapling desktop preparation', () => {
+  const flag = '--crabot-desktop-stdio-v1'
+  function desktopFixture() {
+    const f = fixture()
+    delete f.request.env.PRIVATE
+    f.request.env.CRABOT_SCRAPLING_SYSTEM = '1'
+    const raw = { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+      assertCurrent: vi.fn(async () => {}), close: vi.fn(async () => {}), revokeInput: vi.fn() }
+    f.open.mockImplementation(async (_client, _owner, _creation, _launch, _limits, _signal, onPreparing) => {
+      const domain = raw as unknown as ExecutionDomainChannel
+      onPreparing?.(domain)
+      return domain
+    })
+    const grant = { dataDirectory: f.oldData, assertCurrent: vi.fn(), publish: vi.fn() }
+    const begin = () => beginAgentMcpDomain(f.root, async () => f.client as any, f.request,
+      new AbortController().signal, owner, { memory_bytes: 1024 ** 3, pids: 192 }, grant)
+    return { ...f, raw, grant, begin }
+  }
+
+  it('does not take a desktop flag from the Agent', async () => {
+    const f = fixture()
+    f.request.args.push(flag)
+    await expect(f.start()).rejects.toHaveProperty('code', 'FORBIDDEN')
+    expect(f.open).not.toHaveBeenCalled()
+  })
+
+  it('publishes only once the original fixed work domain reports a prepared desktop', async () => {
+    const f = desktopFixture()
+    const preparation = f.begin()
+    await vi.waitFor(() => expect(f.open).toHaveBeenCalledOnce())
+    expect(f.open.mock.calls[0][3].argv).toEqual([
+      '/opt/crabot-runtime/.scrapling-runtime-fixture/python-launcher', '-I', '-B',
+      '/opt/crabot-runtime/.scrapling-runtime-fixture/server.py', flag,
+    ])
+    expect(f.open.mock.calls[0][3].env).toEqual({
+      CRABOT_SCRAPLING_DATA_DIR: '/workspace/.crabot-mcp', CRABOT_SCRAPLING_SYSTEM: '1',
+      PLAYWRIGHT_BROWSERS_PATH: '/opt/crabot-runtime/.scrapling-runtime-fixture/browsers',
+      PYTHONNOUSERSITE: '1', PYTHONDONTWRITEBYTECODE: '1',
+    })
+    expect(f.grant.publish).not.toHaveBeenCalled()
+    f.raw.stdout.write(Buffer.from([5, 0, 0, 0, 0]))
+    const channel = await preparation.channel
+    expect(f.grant.publish).toHaveBeenCalledOnce()
+    expect(f.grant.publish).toHaveBeenCalledWith(channel)
+    f.raw.stdout.end()
+  })
+
+  it('rejects altered launch environments and keeps an already created domain closable on revocation', async () => {
+    const unsafe = desktopFixture()
+    unsafe.request.env.PYTHONPATH = '/workspace/custom'
+    await expect(unsafe.begin().channel).rejects.toHaveProperty('code', 'FORBIDDEN')
+    expect(unsafe.open).not.toHaveBeenCalled()
+
+    const revoked = desktopFixture()
+    const preparation = revoked.begin()
+    await vi.waitFor(() => expect(revoked.open).toHaveBeenCalledOnce())
+    revoked.grant.assertCurrent.mockImplementation(() => { throw new Error('human grant revoked') })
+    revoked.raw.stdout.write(Buffer.from([5, 0, 0, 0, 0]))
+    await expect(preparation.channel).rejects.toThrow('human grant revoked')
+    expect(revoked.grant.publish).not.toHaveBeenCalled()
+    expect(revoked.client.close).not.toHaveBeenCalled()
+    await preparation.stop()
+    expect(revoked.raw.close).toHaveBeenCalledOnce()
+    revoked.raw.stdout.end()
   })
 })
 

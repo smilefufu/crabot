@@ -2,6 +2,7 @@ import { PassThrough } from 'node:stream'
 import { describe, expect, it, vi } from 'vitest'
 import { ExecutionAgentMcpBroker, type AgentMcpPreparation } from './execution-agent-mcp-broker.js'
 import { ExecutionAgentMcpRegistry } from './execution-agent-mcp-registry.js'
+import type { ManagedScraplingDesktopPreparation } from './execution-agent-mcp-factory.js'
 import type { AgentMcpRequest } from 'crabot-shared'
 
 const id = (n = 1) => 'a0000000-0000-4000-8000-' + String(n).padStart(12, '0')
@@ -16,7 +17,10 @@ function fixture(maximum = 4) {
     const result: AgentMcpPreparation = { call_concurrency: 1, channel: Promise.resolve(channel), revokeInput: vi.fn(), stop: vi.fn(async () => {}), observeStopped: vi.fn(async () => stopped) }
     return { result, channel }
   }
-  const begin = vi.fn(() => { const p = prepare();preparations.push(p);return p.result })
+  const begin = vi.fn((_request: ReturnType<typeof request>,
+    _signal: AbortSignal, _desktop?: ManagedScraplingDesktopPreparation) => {
+    const p = prepare();preparations.push(p);return p.result
+  })
   const broker = new ExecutionAgentMcpBroker(registry, begin, maximum, 8)
   const guard = () => { if (!current) throw Object.assign(new Error('old'), { code: 'FORBIDDEN' }) }
   const workAllowed = () => { if (!work) throw new Error('maintenance') }
@@ -91,5 +95,58 @@ describe('Core Agent MCP bounded broker', () => {
     expect(r).toMatchObject({ next_offset: 5, chunks: [{ stream: 'stdout', data_base64: Buffer.from('中').toString('base64') }, { stream: 'stderr', data_base64: Buffer.from('er').toString('base64') }] })
     await expect(f.call({ operation: 'read', handle_id: handle, offset: 0, max_bytes: 5 })).rejects.toHaveProperty('code', 'OUTCOME_UNKNOWN')
     await f.call({ operation: 'close', handle_id: handle })
+  })
+})
+
+describe('an original desktop preparation authorization', () => {
+  it('leaves unrelated services and a different Agent outside the original authorization', async () => {
+    const f = fixture(), directory = '/fixed/test-data'
+    const current = vi.fn()
+    f.broker.prepareDesktop(f.owner, directory, current)
+    expect(f.broker.desktopState).toBe('pending')
+    await f.open()
+    expect(f.begin.mock.calls[0][2]).toBeUndefined()
+    await f.call(request(2, 'scrapling'), {})
+    expect(f.begin.mock.calls[1][2]).toBeUndefined()
+    expect(f.broker.desktopState).toBe('pending')
+    await expect(f.call(request(3, 'scrapling'), f.owner)).resolves.toHaveProperty('opened', true)
+    expect(f.begin.mock.calls[2][2]?.dataDirectory).toBe(directory)
+    await f.broker.stopDesktop()
+    expect(f.broker.desktopState).toBe('idle')
+  })
+
+  it('retains the original claimed domain until its stop is confirmed', async () => {
+    const f = fixture(), directory = '/fixed/test-data'
+    f.broker.prepareDesktop(f.owner, directory, f.guard)
+    await f.call(request(1, 'scrapling'))
+    const original = f.begin.mock.calls[0][2]
+    expect(original?.dataDirectory).toBe(directory)
+    original?.assertCurrent()
+    expect(f.broker.desktopState).toBe('preparing')
+    f.unknown()
+    await expect(f.broker.stopDesktop()).rejects.toHaveProperty('code', 'OUTCOME_UNKNOWN')
+    expect(f.broker.desktopState).toBe('stopping')
+    expect(() => original?.assertCurrent()).toThrow()
+    await expect(f.call(request(2, 'scrapling'), {})).rejects.toThrow()
+    expect(f.preparations[0].result.stop).toHaveBeenCalledOnce()
+    f.confirmed()
+    await f.broker.stopDesktop()
+    expect(f.broker.desktopState).toBe('idle')
+  })
+
+  it('expires pending authorization without starting or interrupting a browser service', async () => {
+    const f = fixture()
+    const original = vi.spyOn(performance, 'now').mockReturnValue(1)
+    try {
+      f.broker.prepareDesktop(f.owner, '/fixed/test-data', f.guard)
+      original.mockReturnValue(120_002)
+      expect(f.broker.desktopState).toBe('idle')
+      await f.call(request(1, 'scrapling'))
+      expect(f.begin.mock.calls[0][2]).toBeUndefined()
+      expect(() => f.broker.prepareDesktop(f.owner, '/fixed/test-data', f.guard)).toThrow()
+      expect(f.preparations[0].result.stop).not.toHaveBeenCalled()
+    } finally {
+      original.mockRestore()
+    }
   })
 })

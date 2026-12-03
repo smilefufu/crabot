@@ -5610,6 +5610,7 @@ export class ModuleManager {
     const bearer = this.runtimeBearers.get(state.moduleId)
     if (bearer && bearer.child === state.child) bearer.revoked = true
     if (state.moduleId === 'crabot-agent') {
+      this.agentMcpBroker?.revokeDesktopPreparation(state)
       this.agentMcpDomains?.revokeOwner(state)
       this.agentScheduleBroker?.revokeOwner(state)
       this.agentBuiltinShellBroker?.revokeOwner(state)
