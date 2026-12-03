@@ -68,6 +68,7 @@ export class ActivationRegistry {
   private snapshots: Map<WorkerImplId, WorkerImplementationStatus> = new Map()
   private degradedReasons: Map<CLIWorkerImplId, string> = new Map()
   private hmacKey: Buffer | null = null
+  private recomputeGeneration = 0
 
   constructor(agentDataDir: string) {
     this.statePath = path.join(agentDataDir, 'worker-impls', 'state.json')
@@ -110,6 +111,7 @@ export class ActivationRegistry {
    */
   seedDesired(config: WorkerImplementationRuntimeConfig): void {
     if (this.desired && config.config.revision < this.desired.config.revision) return
+    this.recomputeGeneration += 1
     this.desired = config
     const snapshots = new Map<WorkerImplId, WorkerImplementationStatus>()
     for (const impl of ['builtin', 'claude-code', 'codex'] as const) {
@@ -159,8 +161,11 @@ export class ActivationRegistry {
 
   /** 单 impl 低成本 re-detect 并更新快照（verify/显式操作入口的 operation-time 重校验）。 */
   async refreshImpl(impl: WorkerImplId): Promise<WorkerImplementationStatus> {
+    const generation = this.recomputeGeneration
     const status = await this.computeStatus(impl)
-    this.snapshots.set(impl, status)
+    if (generation === this.recomputeGeneration) {
+      this.snapshots.set(impl, status)
+    }
     return status
   }
 
@@ -277,16 +282,20 @@ export class ActivationRegistry {
   }
 
   private async recompute(): Promise<void> {
-    if (!this.desired) return
-    const next = new Map<WorkerImplId, WorkerImplementationStatus>()
-    for (const impl of ['builtin', 'claude-code', 'codex'] as const) {
-      next.set(impl, await this.computeStatus(impl))
-    }
-    this.snapshots = next
+    const desired = this.desired
+    if (!desired) return
+    const generation = ++this.recomputeGeneration
+    const entries = await Promise.all(
+      (['builtin', 'claude-code', 'codex'] as const).map(async (impl) => [
+        impl,
+        await this.computeStatus(impl, desired),
+      ] as const),
+    )
+    if (generation !== this.recomputeGeneration) return
+    this.snapshots = new Map(entries)
   }
 
-  private async computeStatus(impl: WorkerImplId): Promise<WorkerImplementationStatus> {
-    const desired = this.desired!
+  private async computeStatus(impl: WorkerImplId, desired = this.desired!): Promise<WorkerImplementationStatus> {
     const policy = desired.config.implementations[impl]
     const adapter = this.adapters.get(impl)
     const observedAt = new Date().toISOString()

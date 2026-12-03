@@ -235,6 +235,8 @@ describe('DailyReflection host', () => {
     'episode_history_truncated', 'ENOENT: no such file or directory, open /old/episode.jsonl',
     'native unavailable: Codex native rollout is unavailable',
     'native degraded (served from agent-owned copy): builtin trace source unavailable',
+    'native degraded (served from agent-owned copy): builtin trace source incomplete',
+    'native degraded (served from agent-owned copy + harness persisted activity): builtin trace source incomplete',
     'native unavailable: CodexWorkerAdapter.readTrace: no such incarnation w-old#1 resident in this process',
     '2 legacy trace reference(s) unavailable',
   ])('handles a missing detail discovered on read while retaining its frozen digest: %s', async gap => {
@@ -246,6 +248,34 @@ describe('DailyReflection host', () => {
     expect(current.manifest!.records[0].digest).toBe(records[0].digest)
     expect(current.read_records['ref-0']).not.toBe(true)
     expect((await host.finish(completion()))?.outcome).toBe('completed')
+  })
+
+  it('recovers a previously persisted manifest stuck on builtin trace source incomplete and lets finish complete', async () => {
+    const { deps, store, records } = await setup()
+    const incompleteGap = 'native degraded (served from agent-owned copy): builtin trace source incomplete'
+    await store.updateDailyReflection(key, state => ({
+      ...state!,
+      manifest: { records: [{ ...records[0], gaps: [incompleteGap] }], gaps: [] },
+      directory_complete: true,
+      read_records: { [records[0].record_ref]: false },
+      result: {
+        ...completion().exitToolCall.input,
+        outcome: 'partial',
+        run_id: state!.run_id,
+        window_start: state!.window_start,
+        window_end: state!.window_end,
+        completed_at: admission.window_end,
+        validation_errors: ['known_evidence_gaps'],
+      },
+    }))
+
+    const restarted = new DailyReflection(deps)
+    const page = await listPage(restarted)
+    expect(page.progress).toMatchObject({ skipped_record_count: 1, pending_record_count: 0, evidence_gap_count: 0 })
+    const result = await restarted.finish(completion())
+    expect(result?.outcome).toBe('completed')
+    expect(result?.validation_errors).toEqual([])
+    expect(deps.confirm).toHaveBeenCalledTimes(1)
   })
 
   it('handles a historical capture whose frozen trace bound is absent without treating a fresh read error as absence', async () => {

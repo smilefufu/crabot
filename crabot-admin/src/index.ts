@@ -749,6 +749,10 @@ export class AdminModule extends ModuleBase {
   private configDrainRetryDelayMs = 1_000
   private cutoverAttempt: Promise<void> | null = null
   private cutoverRecoveryReason: string | null = null
+  private cutoverWakeSleep: (() => void) | null = null
+  private cutoverRetryTimer?: ReturnType<typeof setTimeout>
+  private cutoverRetryTrigger: (() => void) | null = null
+  private cutoverRetryStopped = false
   private webServer: NetServer | null = null
   private closeWebTransport?: () => void
   private voiceFingerprint?: string
@@ -1467,6 +1471,7 @@ export class AdminModule extends ModuleBase {
   }
 
   protected override async onStop(): Promise<void> {
+    this.stopCoreAgentCutoverRetry()
     const onboardingStop = this.onboardingManager.shutdown()
     void onboardingStop.catch(() => {})
     await this.workspaceService.close()
@@ -1550,6 +1555,7 @@ export class AdminModule extends ModuleBase {
           if (typeof port === 'number' && port > 0) {
             this.agentPort = port
           }
+          this.wakeCoreAgentCutover()
           this.voiceAdmin.replayPending().catch(() => console.warn('[Admin] Voice pending batches remain durable; replay will retry'))
           console.log(`[Admin] Core Agent started (port=${port}), publishing invalidation hint...`)
           this.publishAgentConfigInvalidation().catch((err: Error) => {
@@ -8285,11 +8291,50 @@ export class AdminModule extends ModuleBase {
     return { instance }
   }
 
+  private sleepForCoreAgentReady(delayMs: number): Promise<void> {
+    return new Promise((resolve) => {
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const wake = () => {
+        if (settled) return
+        settled = true
+        if (timer) clearTimeout(timer)
+        if (this.cutoverWakeSleep === wake) this.cutoverWakeSleep = null
+        resolve()
+      }
+      this.cutoverWakeSleep?.()
+      this.cutoverWakeSleep = wake
+      timer = setTimeout(wake, delayMs)
+      timer.unref?.()
+    })
+  }
+
+  private wakeCoreAgentCutover(): void {
+    this.cutoverWakeSleep?.()
+    if (!this.cutoverActivated && this.managementOnly) {
+      this.cutoverRetryTrigger?.()
+    }
+  }
+
+  private stopCoreAgentCutoverRetry(): void {
+    this.cutoverRetryStopped = true
+    if (this.cutoverRetryTimer) {
+      clearTimeout(this.cutoverRetryTimer)
+      this.cutoverRetryTimer = undefined
+    }
+    this.cutoverRetryTrigger = null
+    this.cutoverWakeSleep?.()
+  }
+
   private async waitForCoreAgentReady(options: { attempts?: number; delayMs?: number } = {}): Promise<void> {
     const attempts = options.attempts ?? 30
     const delayMs = options.delayMs ?? 500
     let lastReason = 'core Agent has not registered'
     for (let attempt = 0; attempt < attempts; attempt += 1) {
+      if (this.cutoverRetryStopped) {
+        lastReason = 'admin module stopped'
+        break
+      }
       try {
         const port = await this.ensureAgentPort()
         if (!port) throw new Error('core Agent port unavailable')
@@ -8299,9 +8344,81 @@ export class AdminModule extends ModuleBase {
       } catch (error) {
         lastReason = error instanceof Error ? error.message : String(error)
       }
-      await new Promise((resolve) => setTimeout(resolve, delayMs))
+      if (this.cutoverRetryStopped) {
+        lastReason = 'admin module stopped'
+        break
+      }
+      if (attempt + 1 < attempts) {
+        await this.sleepForCoreAgentReady(delayMs)
+        if (this.cutoverRetryStopped) {
+          lastReason = 'admin module stopped'
+          break
+        }
+      }
     }
     throw new Error(`Core Agent readiness timed out: ${lastReason}`)
+  }
+
+  /** Serialized single-flight retry loop for pending core Agent cutover recovery. */
+  scheduleCoreAgentCutoverRetry(options: { retryDelayMs?: number; onRecovered?: () => void } = {}): void {
+    if (this.cutoverActivated || !this.managementOnly || this.cutoverRetryStopped || this.cutoverRetryTrigger) return
+    const retryDelayMs = options.retryDelayMs ?? 5_000
+    let inFlight = false
+    let wakeRequested = false
+
+    const armTimer = () => {
+      if (this.cutoverActivated || this.cutoverRetryStopped || inFlight || this.cutoverRetryTimer) return
+      this.cutoverRetryTimer = setTimeout(() => {
+        this.cutoverRetryTimer = undefined
+        void runAttempt()
+      }, retryDelayMs)
+      this.cutoverRetryTimer.unref?.()
+    }
+
+    const runAttempt = async (): Promise<void> => {
+      if (this.cutoverActivated || this.cutoverRetryStopped) {
+        this.cutoverRetryTrigger = null
+        return
+      }
+      if (inFlight) {
+        wakeRequested = true
+        return
+      }
+      if (this.cutoverRetryTimer) {
+        clearTimeout(this.cutoverRetryTimer)
+        this.cutoverRetryTimer = undefined
+      }
+      inFlight = true
+      try {
+        await this.completeCoreAgentCutover()
+      } catch (retryError) {
+        console.error('Core Agent cutover retry failed:', retryError)
+      } finally {
+        inFlight = false
+      }
+      if (this.cutoverActivated) {
+        if (this.cutoverRetryTimer) {
+          clearTimeout(this.cutoverRetryTimer)
+          this.cutoverRetryTimer = undefined
+        }
+        this.cutoverRetryTrigger = null
+        options.onRecovered?.()
+        return
+      }
+      if (this.cutoverRetryStopped) {
+        this.cutoverRetryTrigger = null
+        return
+      }
+      if (wakeRequested) {
+        wakeRequested = false
+        void runAttempt()
+        return
+      }
+      armTimer()
+    }
+
+    this.cutoverRetryTrigger = () => { void runAttempt() }
+    armTimer()
   }
 
   async completeCoreAgentCutover(): Promise<void> {

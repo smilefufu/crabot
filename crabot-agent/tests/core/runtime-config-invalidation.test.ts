@@ -143,6 +143,37 @@ describe('UnifiedAgent runtime config invalidation', () => {
     expect(agent.mcpConnector.count).toBe(0)
   })
 
+  it('does not run worker implementation CLI detect during onStart and runs refresh in background', async () => {
+    const agent = boot(config()) as any
+    agent.importLegacyV2Tasks = vi.fn().mockResolvedValue(undefined)
+    agent.managerStack.principals.init = vi.fn().mockResolvedValue(undefined)
+    agent.startEventLoopWatchdog = vi.fn()
+    agent.detectFeishuChannel = vi.fn().mockResolvedValue(undefined)
+    agent.sessionManager.startCleanup = vi.fn()
+    agent.replayPendingAdminChatOutbounds = vi.fn().mockResolvedValue(undefined)
+    agent.replayPendingAdminChatWakes = vi.fn().mockResolvedValue(undefined)
+    agent.sweepOrphanedConnectionRuntimes = vi.fn().mockResolvedValue(undefined)
+
+    const applySpy = vi.spyOn(agent.activationRegistry, 'applyRuntimeConfig')
+    const refreshSpy = vi.spyOn(agent.activationRegistry, 'refresh')
+      .mockRejectedValueOnce(new Error('detect failed'))
+      .mockResolvedValueOnce(undefined)
+
+    await agent.onStart()
+
+    expect(applySpy).not.toHaveBeenCalled()
+    expect(refreshSpy).not.toHaveBeenCalled()
+    expect(agent.activationRegistry.getStatus('builtin').ready).toBe(true)
+
+    agent.startWorkerImplementationDetection()
+    await vi.waitFor(() => expect(refreshSpy).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => expect(agent.workerImplDetectionPromise).toBeUndefined())
+
+    agent.startWorkerImplementationDetection()
+    await vi.waitFor(() => expect(refreshSpy).toHaveBeenCalledTimes(2))
+    await vi.waitFor(() => expect(agent.workerImplDetectionPromise).toBeUndefined())
+  })
+
   it('discards a startup MCP candidate when config advances before it is adopted', async () => {
     const cfg = config()
     cfg.agent_config!.mcp_servers = [{ name: 'slow', transport: 'stdio', command: 'echo' }]

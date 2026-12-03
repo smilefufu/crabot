@@ -212,4 +212,88 @@ describe('ActivationRegistry（P6-B §6）', () => {
     expect(registry.getStatus('claude-code').ready).toBe(true)
     expect(registry.getStatus('claude-code').degraded).toBeUndefined()
   })
+
+  it('recompute() runs claude-code and codex detect() in parallel', async () => {
+    const registry = new ActivationRegistry(dir)
+    const entered: string[] = []
+    let releaseClaude!: (r: DetectResult) => void
+    let releaseCodex!: (r: DetectResult) => void
+    const claudeAdapter = {
+      implId: 'claude-code',
+      detect: () => {
+        entered.push('claude-code')
+        return new Promise<DetectResult>((resolve) => { releaseClaude = resolve })
+      },
+      capabilities: () => ({ fork: false, revive: false, goalMode: false, subagent: false, structuredTrace: false }),
+      connectionCapabilities: () => [],
+    } as unknown as WorkerAdapter
+    const codexAdapter = {
+      implId: 'codex',
+      detect: () => {
+        entered.push('codex')
+        return new Promise<DetectResult>((resolve) => { releaseCodex = resolve })
+      },
+      capabilities: () => ({ fork: false, revive: false, goalMode: false, subagent: false, structuredTrace: false }),
+      connectionCapabilities: () => [],
+    } as unknown as WorkerAdapter
+
+    registry.setAdapters(new Map([
+      ['builtin', fakeAdapter('builtin', { installed: true, activated: true })],
+      ['claude-code', claudeAdapter],
+      ['codex', codexAdapter],
+    ]))
+    registry.setModelSlotResolvable(() => true)
+
+    const applying = registry.applyRuntimeConfig(runtimeConfig())
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(entered.sort()).toEqual(['claude-code', 'codex'])
+
+    releaseClaude({ installed: true, activated: false, version: '2.1.0' })
+    releaseCodex({ installed: false, activated: false })
+    await applying
+
+    expect(registry.getStatus('claude-code').version).toBe('2.1.0')
+    expect(registry.getStatus('codex').installed).toBe(false)
+  })
+
+  it('stale recomputeGeneration guard prevents slow earlier revision from clobbering newer snapshots', async () => {
+    const registry = new ActivationRegistry(dir)
+    let callCount = 0
+    let releaseSlow!: (r: DetectResult) => void
+    const claudeAdapter = {
+      implId: 'claude-code',
+      detect: () => {
+        callCount += 1
+        if (callCount === 1) {
+          return new Promise<DetectResult>((resolve) => { releaseSlow = resolve })
+        }
+        return Promise.resolve({ installed: true, activated: true, version: '2.0.0' })
+      },
+      capabilities: () => ({ fork: false, revive: false, goalMode: false, subagent: false, structuredTrace: false }),
+      connectionCapabilities: () => [EXISTING_HOST_TRANSLATOR],
+    } as unknown as WorkerAdapter
+
+    registry.setAdapters(new Map([
+      ['builtin', fakeAdapter('builtin', { installed: true, activated: true })],
+      ['claude-code', claudeAdapter],
+    ]))
+    registry.setModelSlotResolvable(() => true)
+
+    const rev1 = runtimeConfig({ 'claude-code': { enabled: true, connection: { mode: 'existing_host' } } })
+    const rev2 = {
+      ...runtimeConfig({ 'claude-code': { enabled: true, connection: { mode: 'existing_host' } } }),
+      config: { ...runtimeConfig({ 'claude-code': { enabled: true, connection: { mode: 'existing_host' } } }).config, revision: 2 },
+    }
+
+    const p1 = registry.applyRuntimeConfig(rev1)
+    await registry.applyRuntimeConfig(rev2)
+    expect(registry.getStatus('claude-code').policy_revision).toBe(2)
+    expect(registry.getStatus('claude-code').version).toBe('2.0.0')
+
+    releaseSlow({ installed: true, activated: true, version: '1.0.0' })
+    await p1
+
+    expect(registry.getStatus('claude-code').policy_revision).toBe(2)
+    expect(registry.getStatus('claude-code').version).toBe('2.0.0')
+  })
 })

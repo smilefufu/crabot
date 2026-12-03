@@ -20,6 +20,9 @@ class ChatService extends ChatConnection {
         return url.href
       },
       socket: url => new WebSocket(url),
+      maxReconnectDelayMs: 2_000,
+      continuedReconnectDelayMs: 3_000,
+      shouldContinueReconnecting: () => isDesktop && getDesktopState()?.phase === 'ready',
     })
   }
   private get client() { return new ChatClient(getWebClient()) }

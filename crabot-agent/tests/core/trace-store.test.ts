@@ -1273,3 +1273,164 @@ it('persists and redacts the daily product result through the production Manager
     expect(JSON.stringify(outcome)).not.toContain('test-secret')
   } finally { fs.rmSync(dir, { recursive: true, force: true }) }
 })
+
+describe('TraceStore D1A active recovery and historical healing', () => {
+  it('finalizes unended snapshot sub_agent_call with trace_end and stops restart snowball growth', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'trace-snowball-'))
+    try {
+      const today = new Date().toISOString().slice(0, 10)
+      const startedAt = `${today}T01:00:00.000Z`
+      const endedAt = `${today}T01:00:05.000Z`
+      const log = new TraceLog(dir)
+      const initialTrace = {
+        trace_id: 'sub-snowball-1',
+        module_id: 'agent',
+        started_at: startedAt,
+        status: 'running' as const,
+        trigger: { type: 'sub_agent_call' as const, summary: 'sub' },
+        spans: [],
+      }
+      log.start(initialTrace.trace_id, startedAt, 'agent', initialTrace)
+      // Simulate historical bug: snapshot wrote failed state without trace_end.
+      log.append(initialTrace.trace_id, startedAt, {
+        type: 'snapshot',
+        kind: 'agent',
+        trace: {
+          ...initialTrace,
+          status: 'failed',
+          ended_at: endedAt,
+          duration_ms: 5000,
+          outcome: { summary: '[interrupted: agent restarted]' },
+        },
+      })
+      log.close(initialTrace.trace_id, startedAt)
+
+      const file = log.file(initialTrace.trace_id, startedAt)
+      expect(log.ended(file).ended).toBe(false)
+
+      const store1 = new TraceStore(10, dir)
+      const healed = store1.getTrace('sub-snowball-1')
+      expect(healed?.status).toBe('failed')
+      expect(healed?.ended_at).toBe(endedAt)
+      expect(healed?.outcome?.summary).toBe('[interrupted: agent restarted]')
+      expect(log.ended(file).ended).toBe(true)
+      expect(log.activeFiles()).toEqual([])
+
+      const sizeAfterFirstRestart = fs.statSync(file).size
+      const store2 = new TraceStore(10, dir)
+      expect(fs.statSync(file).size).toBe(sizeAfterFirstRestart)
+      expect(store2.searchTraces({}).traces[0]?.trace_id).toBe('sub-snowball-1')
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('consumeResumableCheckpoint and finalizeUnresumedCheckpoint write trace_end and clear _active', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'trace-checkpoint-end-'))
+    try {
+      const store1 = new TraceStore(10, dir)
+      const tA = store1.startTrace({ module_id: 'agent', trigger: { type: 'task', summary: 'A' }, related_task_id: 'task-a' })
+      const tB = store1.startTrace({ module_id: 'agent', trigger: { type: 'task', summary: 'B' }, related_task_id: 'task-b' })
+      const checkpoint = { agent_version: '1', system_prompt: 's', messages: [], worker_state: { todo_items: [] } }
+      store1.flushWorkerCheckpoint('task-a', tA.trace_id, checkpoint)
+      store1.flushWorkerCheckpoint('task-b', tB.trace_id, checkpoint)
+
+      const store2 = new TraceStore(10, dir)
+      store2.consumeResumableCheckpoint('task-a')
+      store2.finalizeUnresumedCheckpoint('task-b')
+
+      const log = new TraceLog(dir)
+      expect(log.ended(log.file(tA.trace_id, tA.started_at)).ended).toBe(true)
+      expect(log.ended(log.file(tB.trace_id, tB.started_at)).ended).toBe(true)
+      expect(log.activeFiles()).toEqual([])
+      expect(store2.getTrace(tA.trace_id)?.status).toBe('completed')
+      expect(store2.getTrace(tB.trace_id)?.status).toBe('failed')
+      expect(store2.getTrace(tB.trace_id)?.duration_ms).toBeTypeOf('number')
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('skips non-active historical traces at startup once .active-ready exists, then heals them in background', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'trace-ready-skip-'))
+    try {
+      const store1 = new TraceStore(10, dir)
+      const done = store1.startTrace({ module_id: 'agent', trigger: { type: 'message', summary: 'done' } })
+      store1.endTrace(done.trace_id, 'completed', { summary: 'ok' })
+
+      const log = new TraceLog(dir)
+      expect(log.isActiveIndexReady()).toBe(true)
+
+      const oldStartedAt = '2020-01-01T00:00:00.000Z'
+      const stale = {
+        trace_id: 'old-non-active-1',
+        module_id: 'agent',
+        started_at: oldStartedAt,
+        status: 'running' as const,
+        trigger: { type: 'sub_agent_call' as const, summary: 'stale' },
+        spans: [],
+      }
+      log.start(stale.trace_id, oldStartedAt, 'agent', stale)
+      log.close(stale.trace_id, oldStartedAt)
+      fs.rmSync(path.join(dir, 'traces-v4', '_active'), { recursive: true, force: true })
+
+      const foldSpy = vi.spyOn(TraceLog.prototype, 'foldFile')
+      const store2 = new TraceStore(10, dir, 'traces-running.jsonl', 'traces-', ['traces-'], true, true)
+      expect(foldSpy.mock.calls.some(([f]) => String(f).includes('old-non-active-1'))).toBe(false)
+      foldSpy.mockRestore()
+
+      await store2.whenIndexed()
+      expect(log.ended(log.file('old-non-active-1', oldStartedAt)).ended).toBe(true)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('scans recent 2 days on first upgrade, heals old traces in background, and spares sessionCreatedTraceIds', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'trace-first-upgrade-'))
+    try {
+      const today = new Date().toISOString().slice(0, 10)
+      const oldStartedAt = '2020-01-01T00:00:00.000Z'
+      const recentStartedAt = `${today}T01:00:00.000Z`
+      const log = new TraceLog(dir)
+      log.start('old-unended', oldStartedAt, 'agent', {
+        trace_id: 'old-unended',
+        module_id: 'agent',
+        started_at: oldStartedAt,
+        status: 'running',
+        trigger: { type: 'sub_agent_call', summary: 'old' },
+        spans: [],
+      })
+      log.start('recent-unended', recentStartedAt, 'agent', {
+        trace_id: 'recent-unended',
+        module_id: 'agent',
+        started_at: recentStartedAt,
+        status: 'running',
+        trigger: { type: 'sub_agent_call', summary: 'recent' },
+        spans: [],
+      })
+      log.close('old-unended', oldStartedAt)
+      log.close('recent-unended', recentStartedAt)
+      // Simulate pre-upgrade state without .active-ready and _active/
+      fs.rmSync(path.join(dir, 'traces-v4', '_active'), { recursive: true, force: true })
+      fs.rmSync(path.join(dir, 'traces-v4', '.active-ready'), { force: true })
+
+      const foldSpy = vi.spyOn(TraceLog.prototype, 'foldFile')
+      const store = new TraceStore(10, dir, 'traces-running.jsonl', 'traces-', ['traces-'], true, true)
+      expect(foldSpy.mock.calls.some(([f]) => String(f).includes('recent-unended'))).toBe(true)
+      expect(foldSpy.mock.calls.some(([f]) => String(f).includes('old-unended'))).toBe(false)
+      expect(log.isActiveIndexReady()).toBe(false)
+      foldSpy.mockRestore()
+
+      const live = store.startTrace({ module_id: 'agent', trigger: { type: 'message', summary: 'live' } })
+      await store.whenIndexed()
+
+      expect(log.isActiveIndexReady()).toBe(true)
+      expect(log.ended(log.file('old-unended', oldStartedAt)).ended).toBe(true)
+      expect(store.getTrace(live.trace_id)?.status).toBe('running')
+      expect(log.ended(log.file(live.trace_id, live.started_at)).ended).toBe(false)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
