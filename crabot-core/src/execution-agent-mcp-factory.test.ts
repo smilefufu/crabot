@@ -44,11 +44,13 @@ function fixture() {
 
 describe('standard Scrapling domain cache adaptation', () => {
   it('uses the existing private workspace cache without migrating or modifying the original config', async () => {
-    const f = fixture(), original = structuredClone(f.request)
+    const f = fixture()
+    f.request.env.CRABOT_SCRAPLING_SYSTEM = '0'
+    const original = structuredClone(f.request)
     await f.start()
     const launch = f.open.mock.calls[0][3]
     expect(launch.env.CRABOT_SCRAPLING_DATA_DIR).toBe('/workspace/.crabot-mcp')
-    expect(launch.env).toEqual({ ...original.env, CRABOT_SCRAPLING_DATA_DIR: '/workspace/.crabot-mcp' })
+    expect(launch.env).toEqual({ ...original.env, CRABOT_SCRAPLING_DATA_DIR: '/workspace/.crabot-mcp', CRABOT_SCRAPLING_SYSTEM: '1' })
     expect(launch.argv.slice(1, 3)).toEqual(['-I', '-B'])
     expect(launch.argv[0]).toBe('/opt/crabot-runtime/.scrapling-runtime-fixture/python-launcher')
     expect(f.request).toEqual(original)

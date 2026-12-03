@@ -43,6 +43,42 @@ class PrivateBrowserPathsTest(unittest.TestCase):
 
 
 class ManagedSandboxPolicyTest(unittest.TestCase):
+    def test_standard_system_browser_enables_nested_sandbox_and_keeps_fixed_target(self):
+        from types import SimpleNamespace
+
+        async def browser(headless=True, cdp_url=None, executable_path=None, real_chrome=False):
+            return headless
+
+        upstream = SimpleNamespace(**{
+            name: browser for name in ("open_session", "fetch", "bulk_fetch", "stealthy_fetch", "bulk_stealthy_fetch")
+        })
+        with patch.object(server.sys, "platform", "linux"), patch.dict(os.environ, {
+            "CRABOT_SCRAPLING_SYSTEM": "1", "DISPLAY": ":63",
+        }), patch.object(server, "paired_linux_core", return_value=False), patch.object(server, "enable_managed_browser_sandbox") as enable:
+            server.apply_browser_policy(upstream, "/fixed/chromium")
+
+        enable.assert_called_once_with(fixed_executable="/fixed/chromium")
+        for method in vars(upstream).values():
+            self.assertEqual(inspect.signature(method), inspect.signature(browser))
+            self.assertTrue(asyncio.run(method()))
+            with self.assertRaisesRegex(Exception, "headless=true"):
+                asyncio.run(method(headless=False))
+            for options in ({"cdp_url": "https://remote.invalid"}, {"executable_path": "/custom/browser"}, {"real_chrome": True}):
+                with self.assertRaisesRegex(Exception, "随发行的 Chromium"):
+                    asyncio.run(method(**options))
+
+    def test_system_launch_keeps_the_bundled_executable_when_context_options_are_merged(self):
+        async def launch(browser, *, executable_path=None, channel=None, chromium_sandbox=False, args=()):
+            return executable_path, chromium_sandbox
+
+        chromium = type("BrowserType", (), {"name": "chromium"})()
+        guarded = server.enforce_browser_sandbox(launch, fixed_executable="/fixed/chromium")
+        self.assertEqual(asyncio.run(guarded(chromium)), ("/fixed/chromium", True))
+        self.assertEqual(asyncio.run(guarded(chromium, executable_path="/fixed/chromium")), ("/fixed/chromium", True))
+        for options in ({"executable_path": "/unqualified/browser"}, {"channel": "chrome"}):
+            with self.assertRaisesRegex(Exception, "随发行的 Chromium"):
+                asyncio.run(guarded(chromium, **options))
+
     @unittest.skipUnless(hasattr(os, 'getuid'), 'Unix package identity')
     def test_deb_identity_enables_guard_only_for_root_owned_fixed_package(self):
         import json

@@ -14,6 +14,7 @@ import sys
 import tempfile
 
 RUNTIME = Path(__file__).resolve().parent
+SYSTEM_BROWSER_TARGET_ERROR = "系统实例使用随发行的 Chromium。请移除自选浏览器或远程连接参数后重试。"
 sys.path.insert(0, str(RUNTIME / "packages"))
 if sys.platform == "win32":
     site.addsitedir(str(RUNTIME / "packages"))  # 加载锁定 pywin32 的相对路径与 DLL bootstrap。
@@ -21,12 +22,15 @@ os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(RUNTIME / "browsers")
 
 
-def enforce_headless(method):
+def enforce_headless(method, *, managed_system=False):
     signature = inspect.signature(method)
 
     @functools.wraps(method)
     async def guarded(*args, **kwargs):
         parameters = signature.bind(*args, **kwargs)
+        if managed_system and any(parameters.arguments.get(key) for key in ("cdp_url", "executable_path", "real_chrome")):
+            from mcp.server.mcpserver.exceptions import ToolError
+            raise ToolError(SYSTEM_BROWSER_TARGET_ERROR)
         # 显式 CDP 由远端拥有浏览器生命周期，保持上游语义。
         if not parameters.arguments.get("cdp_url"):
             if parameters.arguments.get("headless") is False:
@@ -68,10 +72,16 @@ def paired_linux_core():
     return True
 
 
-def enforce_browser_sandbox(method):
+def enforce_browser_sandbox(method, *, fixed_executable=None):
     @functools.wraps(method)
     async def guarded(browser_type, *args, **kwargs):
         if browser_type.name == "chromium":
+            if fixed_executable is not None:
+                requested = kwargs.get("executable_path")
+                if (requested is not None and str(requested) != fixed_executable) or kwargs.get("channel") not in (None, "chromium"):
+                    from mcp.server.mcpserver.exceptions import ToolError
+                    raise ToolError(SYSTEM_BROWSER_TARGET_ERROR)
+                kwargs["executable_path"] = fixed_executable
             flags = [str(flag).partition("=")[0] for flag in kwargs.get("args") or ()]
             if kwargs.get("chromium_sandbox") is False or any(
                 flag in ("--no-sandbox", "--single-process")
@@ -86,14 +96,27 @@ def enforce_browser_sandbox(method):
     return guarded
 
 
-def enable_managed_browser_sandbox():
+def enable_managed_browser_sandbox(*, fixed_executable=None):
     from playwright.async_api import BrowserType as PlaywrightBrowserType
     from patchright.async_api import BrowserType as PatchrightBrowserType
     for browser_type in (PlaywrightBrowserType, PatchrightBrowserType):
         for name in ("launch", "launch_persistent_context"):
             method = getattr(browser_type, name)
             if not getattr(method, "_crabot_managed_sandbox", False):
-                setattr(browser_type, name, enforce_browser_sandbox(method))
+                setattr(browser_type, name, enforce_browser_sandbox(method, fixed_executable=fixed_executable))
+
+
+def apply_browser_policy(upstream, bundled_executable):
+    system_requested = os.environ.get("CRABOT_SCRAPLING_SYSTEM") == "1"
+    managed_system = sys.platform == "linux" and system_requested
+    if managed_system or paired_linux_core():
+        enable_managed_browser_sandbox(fixed_executable=bundled_executable if managed_system else None)
+    headless = system_requested or (
+        sys.platform == "linux" and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    )
+    if headless:
+        for name in ("open_session", "fetch", "bulk_fetch", "stealthy_fetch", "bulk_stealthy_fetch"):
+            setattr(upstream, name, enforce_headless(getattr(upstream, name), managed_system=managed_system))
 
 
 async def run_stdio(server):
@@ -124,15 +147,9 @@ async def serve():
     os.environ["PLAYWRIGHT_NODEJS_PATH"] = str(RUNTIME / manifest["node"])
     if sys.platform == "linux":
         os.environ["FONTCONFIG_FILE"] = str(RUNTIME / "fonts.conf")
-    if paired_linux_core():
-        enable_managed_browser_sandbox()
-    upstream = ScraplingMCPServer(executable_path=str(RUNTIME / manifest["browser"]))
-    headless = os.environ.get("CRABOT_SCRAPLING_SYSTEM") == "1" or (
-        sys.platform == "linux" and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
-    )
-    if headless:
-        for name in ("open_session", "fetch", "bulk_fetch", "stealthy_fetch", "bulk_stealthy_fetch"):
-            setattr(upstream, name, enforce_headless(getattr(upstream, name)))
+    bundled_executable = str(RUNTIME / manifest["browser"])
+    upstream = ScraplingMCPServer(executable_path=bundled_executable)
+    apply_browser_policy(upstream, bundled_executable)
     server = upstream._build_server("127.0.0.1", 8000)
     running = asyncio.current_task()
     previous = signal.signal(signal.SIGTERM, lambda *_: running.cancel())

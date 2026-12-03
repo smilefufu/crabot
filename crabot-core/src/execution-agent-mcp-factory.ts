@@ -37,7 +37,7 @@ export function beginAgentMcpDomain(root: string, connect: () => Promise<Client>
         && request.args.length === 3 && request.args[0] === '-I' && request.args[1] === '-B') {
         const { directory, manifest } = require('../../scripts/lib/scrapling-runtime.cjs').loadRuntime(root)
         if (request.command === path.join(directory, manifest.command) && request.args[2] === path.join(directory, 'server.py')) {
-          env = { ...request.env, CRABOT_SCRAPLING_DATA_DIR: '/workspace/.crabot-mcp' }
+          env = { ...request.env, CRABOT_SCRAPLING_DATA_DIR: '/workspace/.crabot-mcp', CRABOT_SCRAPLING_SYSTEM: '1' }
         }
       }
       const call = client.call.bind(client)
