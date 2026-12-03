@@ -168,6 +168,8 @@ async def serve(*, prepare_managed_display=False):
         from crabot_managed_display import ManagedDisplay
         display = ManagedDisplay.start()
     try:
+        if display is not None:
+            display.enable_viewer()
         manifest = json.loads((RUNTIME / "ready.json").read_text())
         os.environ["PLAYWRIGHT_NODEJS_PATH"] = str(RUNTIME / manifest["node"])
         if sys.platform == "linux":
