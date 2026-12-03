@@ -54,6 +54,23 @@ const stdioUnavailable = () => new Error('MCP stdio执行通道尚未就绪，�
 /** Trusted runtime wiring only; never loaded from MCPServerConfig or model input. */
 export type McpStdioTransportFactory = (config: MCPServerConfig, context: { signal: AbortSignal }) => Promise<Transport>
 
+interface DiscoveredTool {
+  name: string
+  description?: string
+  inputSchema?: unknown
+  outputSchema?: unknown
+}
+
+interface ServerCatalog {
+  client: Client
+  tools: ReadonlyArray<DiscoveredTool>
+}
+
+function configDigest(config: MCPServerConfig): string | undefined {
+  try { return sha256CanonicalJson(JSON.parse(JSON.stringify(config))) }
+  catch { return undefined }
+}
+
 function assertMcpName(name: string, label: string): void {
   if (
     name.length === 0
@@ -85,6 +102,11 @@ function decodeImageData(data: string): Buffer | undefined {
 
 export class McpConnector {
   private readonly clients: Map<string, Client> = new Map()
+  private readonly configDigests = new Map<string, string>()
+  private readonly serverCatalogs = new Map<string, ServerCatalog>()
+  private readonly borrowedCatalogs = new Map<string, ServerCatalog>()
+  private replacement?: { owner: McpConnector; signal?: AbortSignal }
+  private readyForAdoption = false
   private readonly standardDesktopServers = new Set<string>()
   /** Cached tool definitions — populated at connect time, avoids per-task listTools() */
   private cachedTools: ToolDefinition[] = []
@@ -104,8 +126,9 @@ export class McpConnector {
   constructor(private readonly stdioTransportFactory?: McpStdioTransportFactory) {}
 
   /** Connect a detached candidate without touching the live connector. */
-  static async prepare(configs: ReadonlyArray<MCPServerConfig>, stdioTransportFactory: McpStdioTransportFactory | undefined, signal?: AbortSignal): Promise<McpConnector> {
+  static async prepare(configs: ReadonlyArray<MCPServerConfig>, stdioTransportFactory: McpStdioTransportFactory | undefined, signal?: AbortSignal, retainFrom?: McpConnector): Promise<McpConnector> {
     const candidate = new McpConnector(stdioTransportFactory)
+    if (retainFrom) candidate.replacement = { owner: retainFrom, signal }
     let closing: Promise<void> | undefined
     const closeCandidate = () => closing ??= candidate.disconnectAll()
     const cancel = () => { void closeCandidate().catch(() => {}) }
@@ -123,7 +146,11 @@ export class McpConnector {
       // 与启动路径 connectAll 同样的容错语义：单台第三方 MCP server 不可用只降级该
       // server，不得升级成「配置不可信」把整个 Agent 打下线（configStale + 全入口
       // fail closed + 断开所有连接）。
-      const results = await Promise.allSettled(unique.map((config) => signal?.aborted ? Promise.reject(stdioUnavailable()) : candidate.connectOne(config)))
+      const results = await Promise.allSettled(unique.map(async (config) => {
+        if (signal?.aborted) throw stdioUnavailable()
+        if (retainFrom && candidate.retainConnection(retainFrom, config)) return
+        await candidate.connectOne(config)
+      }))
       if (signal?.aborted) throw stdioUnavailable()
       for (let i = 0; i < results.length; i++) {
         if (results[i].status === 'rejected') {
@@ -134,6 +161,7 @@ export class McpConnector {
       }
       await candidate.refreshToolCache()
       if (signal?.aborted) throw stdioUnavailable()
+      candidate.readyForAdoption = true
       return candidate
     } catch (error) {
       await closeCandidate()
@@ -142,24 +170,60 @@ export class McpConnector {
   }
 
   prepareReplacement(configs: ReadonlyArray<MCPServerConfig>): Promise<McpConnector> {
-    return McpConnector.prepare(configs, this.stdioTransportFactory, this.connectionEpoch.signal)
+    return McpConnector.prepare(configs, this.stdioTransportFactory, this.connectionEpoch.signal, this)
+  }
+
+  /** Borrow only a complete catalog from the current original connection. */
+  private retainConnection(owner: McpConnector, config: MCPServerConfig): boolean {
+    const name = config.name
+    if (isManagedComputerUse(config) || owner.standardDesktopServers.has(name)) return false
+    const digest = configDigest(config)
+    const catalog = owner.serverCatalogs.get(name)
+    if (!digest || !catalog || owner.configDigests.get(name) !== digest
+      || owner.clients.get(name) !== catalog.client || owner.staleServers.has(name)) return false
+    this.clients.set(name, catalog.client)
+    this.configDigests.set(name, digest)
+    this.borrowedCatalogs.set(name, catalog)
+    return true
   }
 
   /** Atomically adopt a fully connected candidate, then retire old clients. */
   async replaceWith(candidate: McpConnector): Promise<void> {
+    if (!candidate.readyForAdoption) throw new Error('MCP_CATALOG_CHANGED')
+    if (candidate.replacement && (candidate.replacement.owner !== this || candidate.replacement.signal?.aborted)) {
+      await candidate.disconnectAll()
+      throw new Error('MCP_CATALOG_CHANGED')
+    }
+    let refreshCatalog = false
+    for (const [name, catalog] of candidate.borrowedCatalogs) {
+      const sameConnection = this.clients.get(name) === catalog.client
+        && this.configDigests.get(name) === candidate.configDigests.get(name)
+      if (sameConnection && this.serverCatalogs.get(name) === catalog && !this.staleServers.has(name)) continue
+      candidate.serverCatalogs.delete(name)
+      candidate.markServerStale(name)
+      if (sameConnection) refreshCatalog = true
+      else {
+        candidate.clients.delete(name)
+        candidate.configDigests.delete(name)
+      }
+    }
     this.cancelPendingConnections()
     const oldClients = new Map(this.clients)
     candidate.refreshTarget = this
     this.clients.clear()
     for (const [name, client] of candidate.clients) this.clients.set(name, client)
+    this.configDigests.clear()
+    for (const [name, digest] of candidate.configDigests) this.configDigests.set(name, digest)
+    this.serverCatalogs.clear()
+    for (const [name, catalog] of candidate.serverCatalogs) this.serverCatalogs.set(name, catalog)
     this.catalogGeneration += 1
     const generation = this.catalogGeneration
     this.staleServers.clear()
     for (const name of candidate.staleServers) this.staleServers.add(name)
     this.toolDigests.clear()
-    for (const [name, digest] of candidate.toolDigests) this.toolDigests.set(name, digest)
-    this.cachedTools = candidate.cachedTools.map((tool) => {
-      const digest = this.toolDigests.get(tool.name)
+    this.cachedTools = candidate.getAllTools().map((tool) => {
+      const digest = candidate.toolDigests.get(tool.name)
+      if (digest) this.toolDigests.set(tool.name, digest)
       return {
         ...tool,
         traceMetadata: { ...tool.traceMetadata, connector_generation: generation },
@@ -180,7 +244,14 @@ export class McpConnector {
     this.standardDesktopServers.clear()
     for (const name of candidate.standardDesktopServers) this.standardDesktopServers.add(name)
     candidate.clients.clear()
-    await Promise.allSettled(Array.from(oldClients.values()).map((client) => client.close()))
+    candidate.borrowedCatalogs.clear()
+    candidate.replacement = undefined
+    candidate.readyForAdoption = false
+    await Promise.allSettled([...oldClients].filter(([name, client]) => this.clients.get(name) !== client)
+      .map(([, client]) => client.close()))
+    if (refreshCatalog) void this.refreshToolCache().catch(error => {
+      console.error('[McpConnector] Tool catalog refresh failed:', error instanceof Error ? error.message : String(error))
+    })
   }
 
   async connectAll(configs: ReadonlyArray<MCPServerConfig>): Promise<void> {
@@ -272,6 +343,8 @@ export class McpConnector {
       const owner = this.refreshTarget ?? this
       if (owner.clients.get(config.name) !== client) return
       owner.clients.delete(config.name)
+      owner.configDigests.delete(config.name)
+      owner.serverCatalogs.delete(config.name)
       owner.markServerStale(config.name)
     }
 
@@ -293,6 +366,8 @@ export class McpConnector {
       if (signal.aborted) throw stdioUnavailable()
       await client.connect(transport)
       if (signal.aborted) throw stdioUnavailable()
+      const digest = configDigest(config)
+      if (digest) this.configDigests.set(config.name, digest)
       this.clients.set(config.name, client)
       console.log(`[McpConnector] Connected to "${config.name}" (${config.transport ?? 'auto'})`)
     } catch (error) {
@@ -367,6 +442,27 @@ export class McpConnector {
     return this.refreshInFlight
   }
 
+  private async discoverServerTools(client: Client, serverName: string): Promise<DiscoveredTool[]> {
+    const tools: DiscoveredTool[] = []
+    const names = new Set<string>()
+    const cursors = new Set<string>()
+    let cursor: string | undefined
+    do {
+      const page = await client.listTools(cursor ? { cursor } : undefined)
+      for (const tool of page.tools) {
+        assertMcpName(tool.name, `MCP tool name from ${serverName}`)
+        if (names.has(tool.name)) throw new Error(`duplicate tool name from server: ${tool.name}`)
+        names.add(tool.name)
+        tools.push(structuredClone(tool))
+        if (tools.length > MAX_SERVER_TOOLS) throw new Error(`MCP server exceeds ${MAX_SERVER_TOOLS} tools`)
+      }
+      cursor = page.nextCursor
+      if (cursor && cursors.has(cursor)) throw new Error(`tools/list cursor loop from server: ${cursor}`)
+      if (cursor) cursors.add(cursor)
+    } while (cursor)
+    return tools
+  }
+
   /** Rebuild tool cache from all connected servers. */
   private async rebuildToolCache(): Promise<void> {
     const tools: ToolDefinition[] = []
@@ -375,39 +471,14 @@ export class McpConnector {
     const qualifiedNames = new Set<string>()
     const failedServers = new Set<string>()
     const clients = new Map(this.clients)
+    const catalogs = new Map<string, ServerCatalog>()
     let nameCollision = false
 
     for (const [serverName, client] of clients) {
       const serverStart = tools.length
       try {
-        const mcpTools: Array<{
-          name: string
-          description?: string
-          inputSchema?: unknown
-          outputSchema?: unknown
-        }> = []
-        const serverToolNames = new Set<string>()
-        const cursors = new Set<string>()
-        let cursor: string | undefined
-        do {
-          const page = await client.listTools(cursor ? { cursor } : undefined)
-          for (const mcpTool of page.tools) {
-            assertMcpName(mcpTool.name, `MCP tool name from ${serverName}`)
-            if (serverToolNames.has(mcpTool.name)) {
-              throw new Error(`duplicate tool name from server: ${mcpTool.name}`)
-            }
-            serverToolNames.add(mcpTool.name)
-            mcpTools.push(structuredClone(mcpTool))
-            if (mcpTools.length > MAX_SERVER_TOOLS) throw new Error(`MCP server exceeds ${MAX_SERVER_TOOLS} tools`)
-          }
-          const nextCursor = page.nextCursor
-          if (!nextCursor) break
-          if (cursors.has(nextCursor)) throw new Error(`tools/list cursor loop from server: ${nextCursor}`)
-          cursors.add(nextCursor)
-          cursor = nextCursor
-        } while (true)
-
-        for (const mcpTool of mcpTools) {
+        const catalog = this.borrowedCatalogs.get(serverName) ?? { client, tools: await this.discoverServerTools(client, serverName) }
+        for (const mcpTool of catalog.tools) {
           const inputValidator = schemaValidatorFor(mcpTool.inputSchema, `input schema for ${mcpTool.name}`)
           const outputValidator = mcpTool.outputSchema
             ? schemaValidatorFor(mcpTool.outputSchema, `output schema for ${mcpTool.name}`)
@@ -584,6 +655,7 @@ export class McpConnector {
             },
           }))
         }
+        catalogs.set(serverName, catalog)
       } catch (error) {
         if (this.clients.get(serverName) !== client || this.catalogGeneration !== nextGeneration - 1) return
         for (const tool of tools.splice(serverStart)) {
@@ -606,6 +678,8 @@ export class McpConnector {
 
     tools.sort((a, b) => a.name.localeCompare(b.name))
     this.cachedTools = tools
+    this.serverCatalogs.clear()
+    for (const [name, catalog] of catalogs) this.serverCatalogs.set(name, catalog)
     this.toolDigests.clear()
     for (const [name, digest] of digests) this.toolDigests.set(name, digest)
     this.catalogGeneration = nextGeneration
@@ -664,7 +738,7 @@ export class McpConnector {
   /** Prepare the new connection set before replacing the live clients. */
   async reconnect(newConfigs: ReadonlyArray<MCPServerConfig>): Promise<void> {
     const epoch = this.connectionEpoch
-    const candidate = await this.prepareReplacement(newConfigs)
+    const candidate = await McpConnector.prepare(newConfigs, this.stdioTransportFactory, epoch.signal)
     try {
       if (epoch !== this.connectionEpoch) throw stdioUnavailable()
       await this.replaceWith(candidate)
@@ -675,9 +749,13 @@ export class McpConnector {
   }
 
   async disconnectAll(): Promise<void> {
+    this.readyForAdoption = false
     this.cancelPendingConnections()
-    const entries = Array.from(this.clients.entries())
+    const entries = [...this.clients].filter(([name, client]) => this.borrowedCatalogs.get(name)?.client !== client)
     this.clients.clear()
+    this.configDigests.clear()
+    this.serverCatalogs.clear()
+    this.borrowedCatalogs.clear()
     this.cachedTools = []
     this.standardDesktopServers.clear()
     this.catalogGeneration += 1

@@ -82,6 +82,101 @@ describe('McpConnector.reconnect', () => {
     connector = new McpConnector(ownedStdio)
   })
 
+  it('keeps an admitted Git call and current tool snapshot when a new network server is refused', async () => {
+    const open = vi.fn(ownedStdio)
+    const live = new McpConnector(open)
+    const git = { ...cfgA, name: 'git' }
+    const gate = vi.spyOn(protection, 'assertHostExecutionAllowed')
+      .mockImplementation(() => { throw new Error('host capability unavailable') })
+    let complete: ((result: unknown) => void) | undefined
+    try {
+      await live.connectAll([git])
+      const original = live.getClient('git') as any
+      original.callTool.mockImplementationOnce(() => new Promise(resolve => { complete = resolve }))
+      const pending = live.getAllTools()[0].call({})
+      const candidate = await live.prepareReplacement([git, { name: 'unqualified', url: 'http://127.0.0.1:1/mcp' }])
+      await live.replaceWith(candidate)
+      expect(open).toHaveBeenCalledOnce()
+      expect(original.listTools).toHaveBeenCalledOnce()
+      expect(live.getClient('git')).toBe(original)
+      expect(original.close).not.toHaveBeenCalled()
+      expect(complete).toBeTypeOf('function')
+      complete!({ content: [{ type: 'text', text: 'original call kept running' }] })
+      await expect(pending).resolves.toMatchObject({ output: 'original call kept running' })
+      original.callTool.mockResolvedValueOnce({ content: [{ type: 'text', text: 'same connection after update' }] })
+      await expect(live.getAllTools()[0].call({})).resolves.toMatchObject({ output: 'same connection after update' })
+    } finally {
+      complete?.({ content: [] })
+      gate.mockRestore()
+      await live.disconnectAll()
+    }
+  })
+
+  it('discards only the new candidate clients and fails if a borrowed connection closed before adoption', async () => {
+    await connector.connectAll([cfgA])
+    const original = connector.getClient('A') as any
+    const discarded = await connector.prepareReplacement([cfgA, cfgB])
+    const firstNew = discarded.getClient('B') as any
+    await discarded.disconnectAll()
+    expect(firstNew.close).toHaveBeenCalledOnce()
+    expect(original.close).not.toHaveBeenCalled()
+    expect(connector.getClient('A')).toBe(original)
+    await expect(connector.replaceWith(discarded)).rejects.toThrow('MCP_CATALOG_CHANGED')
+
+    const stale = await connector.prepareReplacement([cfgA, cfgC])
+    const secondNew = stale.getClient('C') as any
+    await connector.disconnectAll()
+    await expect(connector.replaceWith(stale)).rejects.toThrow()
+    expect(original.close).toHaveBeenCalledOnce()
+    expect(secondNew.close).toHaveBeenCalledOnce()
+    expect(connector.count).toBe(0)
+  })
+
+  it('omits a closed borrowed server without closing its healthy sibling or adopting stale tools', async () => {
+    await connector.connectAll([cfgA, cfgB])
+    const originalA = connector.getClient('A') as any
+    const originalB = connector.getClient('B') as any
+    const candidate = await connector.prepareReplacement([cfgA, cfgB, cfgC])
+    originalA.onclose()
+    await connector.replaceWith(candidate)
+    expect(connector.getClient('B')).toBe(originalB)
+    expect(originalB.close).not.toHaveBeenCalled()
+    expect(connector.getClient('A')).toBeUndefined()
+    expect(connector.getAllTools().map(tool => tool.name)).toEqual(['mcp__B__echo', 'mcp__C__echo'])
+    await connector.disconnectAll()
+  })
+
+  it('opens a new connection and retires the old one when the authenticated configuration changes', async () => {
+    const open = vi.fn(ownedStdio)
+    const live = new McpConnector(open)
+    await live.connectAll([{ ...cfgA, env: { TOKEN: 'fixture-original' } }])
+    const original = live.getClient('A') as any
+    await live.replaceWith(await live.prepareReplacement([{ ...cfgA, env: { TOKEN: 'fixture-replacement' } }]))
+    expect(open).toHaveBeenCalledTimes(2)
+    expect(live.getClient('A')).not.toBe(original)
+    expect(original.close).toHaveBeenCalledOnce()
+    await live.disconnectAll()
+  })
+
+  it('keeps the original client when its trusted catalog changes during candidate preparation', async () => {
+    await connector.connectAll([cfgA])
+    const original = connector.getClient('A') as any
+    const candidate = await connector.prepareReplacement([cfgA, cfgB])
+    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js')
+    const onChanged = vi.mocked(Client).mock.calls[0][1]?.listChanged?.tools?.onChanged
+    expect(onChanged).toBeTypeOf('function')
+    original.listTools.mockResolvedValue({
+      tools: [{ name: 'new-tool', inputSchema: { type: 'object' } }],
+    })
+    onChanged!(null, [])
+    await vi.waitFor(() => expect(connector.getToolDefinitionDigest('mcp__A__new-tool')).toBeDefined())
+    await connector.replaceWith(candidate)
+    expect(connector.getClient('A')).toBe(original)
+    expect(original.close).not.toHaveBeenCalled()
+    await vi.waitFor(() => expect(connector.getAllTools().map(tool => tool.name)).toEqual(['mcp__A__new-tool', 'mcp__B__echo']))
+    await connector.disconnectAll()
+  })
+
   it('adds only the owned desktop bridge and retains other client processes and in-flight calls', async () => {
     await connector.connectAll([cfgA])
     const other = connector.getClient('A') as any
