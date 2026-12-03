@@ -4,6 +4,7 @@ import { captureHeadlessNativeProcesses } from '../headless-native-processes.js'
 import type { WorkerProcessObservation } from '../types.js'
 import { buildScrubbedChildEnv } from '../connections/secret-env.js'
 import { resolveNativeShellPath } from '../../utils/resolve-bash-path.js'
+import { assertHostExecutionAllowed } from '../../engine/execution-protection.js'
 
 type JsonObject = Record<string, unknown>
 
@@ -109,6 +110,7 @@ export class CodexAppServerClient {
     readonly cwd: string
     readonly env: Record<string, string>
   }) {
+    assertHostExecutionAllowed()
     const shell = resolveNativeShellPath()
     this.exitedPromise = new Promise((resolve) => {
       this.resolveExited = resolve
@@ -279,6 +281,7 @@ export class CodexAppServerClient {
   }
 
   private write(message: JsonObject): void {
+    assertHostExecutionAllowed()
     if (this.exited || !this.child.stdin.writable) throw new Error('codex app-server stdin is closed')
     this.child.stdin.write(`${JSON.stringify(message)}\n`)
   }

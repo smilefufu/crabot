@@ -49,6 +49,7 @@ import type { TerminalInteraction } from '../tmux/terminal-interaction.js'
 import { AsyncMutex } from '../async-mutex.js'
 import { writeMetaAtomic, maxSeqOnDisk, latestModifiedMs } from '../meta-store.js'
 import { buildChildEnv } from '../../core/runtime-env.js'
+import { assertHostExecutionAllowed } from '../../engine/execution-protection.js'
 import { resolveNativeShellPath } from '../../utils/resolve-bash-path.js'
 import { buildScrubbedChildEnv } from '../connections/secret-env.js'
 import { workspaceGitBridgeEnv } from '../workspace-git-capability.js'
@@ -417,6 +418,9 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
   }
 
   async detect(): Promise<DetectResult> {
+    try { assertHostExecutionAllowed() } catch {
+      return { installed: false, activated: false, detail: '该外部执行器的宿主运行条件未通过保护检查' }
+    }
     // 只认用户级安装；全局安装忽略（报 global_detected 提示，不静默使用）。
     const binary = await this.resolveBinForCommand()
     if (!binary) {
@@ -424,6 +428,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
     }
     let versionOutput: string
     try {
+      assertHostExecutionAllowed()
       const { stdout } = await execFileAsync(resolveNativeShellPath(), ['-c', `${binary} --version`], { env: buildChildEnv(), windowsHide: true })
       versionOutput = stdout.trim()
     } catch (err) {
@@ -464,7 +469,9 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
 
   async preflightProvision(ws: Workspace, _caps: CapabilityBundle): Promise<void> {
     this.assertActive()
+    assertHostExecutionAllowed()
     await verifyPrivateNativeRuntime(ws)
+    assertHostExecutionAllowed()
     if (!ws.runtime_root) await assertWorkspaceFilesUntracked(ws.root, [MCP_CONFIG_FILE], 'ClaudeCodeAdapter.provision')
   }
 
@@ -473,6 +480,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
     const provisionRoot = nativeRuntimeRoot(ws), claudeDir = join(provisionRoot, '.claude')
     // 先做无副作用 tracked-target 检查，再确保普通 git add 不会收录凭据。
     await this.preflightProvision(ws, caps)
+    assertHostExecutionAllowed()
     if (!ws.runtime_root) await ensureMcpConfigIgnored(ws.root)
     // hook 写入目录必须先 mkdir——printf >> 对缺目录静默失败(Task 2 评审裁决)。
     await fs.mkdir(claudeDir, { recursive: true })
@@ -654,6 +662,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
     let keysSent = false
     try {
       const before = await this.capture(runtime)
+      assertHostExecutionAllowed()
       await this.tmux.sendKeys(runtime.sessionName, [...keys])
       keysSent = true
       let snapshot = await waitForPaneChange(() => this.capture(runtime), before.text)
@@ -730,6 +739,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
     let submitted = false
     try {
       const before = await this.capture(runtime)
+      assertHostExecutionAllowed()
       await this.tmux.sendText(runtime.sessionName, text)
       submitted = true
       const snapshot = await waitForPaneChange(() => this.capture(runtime), before.text)
@@ -814,6 +824,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
               input_text_length: value.length,
             })
             try {
+              assertHostExecutionAllowed()
               await this.tmux.pasteText(runtime.sessionName, value)
               pasted = true
               await appendTmuxControlDiagnostic(controlDiagnosticPath(runtime), 'paste_returned', {
@@ -839,6 +850,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
               key: 'Enter',
             })
             try {
+              assertHostExecutionAllowed()
               await this.tmux.sendKeys(runtime.sessionName, ['Enter'])
               await appendTmuxControlDiagnostic(controlDiagnosticPath(runtime), 'submit_returned', {
                 worker_id: runtime.worker_id,
@@ -938,6 +950,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
 
   async spawn(spec: SpawnSpec): Promise<IncarnationHandle> {
     this.assertActive()
+    assertHostExecutionAllowed()
     await verifyPrivateNativeRuntime(spec.workspace)
     const seq = 1
     const sessionId = randomUUID()
@@ -1033,6 +1046,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
 
   async resume(prev: IncarnationRef, wakeInput: string, opts?: ResumeOptions): Promise<IncarnationHandle> {
     this.assertActive()
+    assertHostExecutionAllowed()
     // API 边界校验:session_ref 必须是有效 UUID 格式,防止 shell 注入
     validateSessionRef(prev.session_ref)
 
@@ -1162,6 +1176,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
 
   async fork(prev: IncarnationRef, forkInput: string, opts: ForkOptions): Promise<IncarnationHandle> {
     this.assertActive()
+    assertHostExecutionAllowed()
     // API 边界校验:session_ref 必须是有效 UUID 格式,防止 shell 注入
     validateSessionRef(prev.session_ref)
     const remainingMs = Date.parse(opts.establishment_deadline_at) - Date.now()
@@ -1242,6 +1257,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
       const inheritedConnectionEnv = opts.connection_env ?? prevRuntime.connectionEnv ?? {}
       const execOpts = { cwd: prevRuntime.workspaceRoot, env: { ...buildScrubbedChildEnv(), [EVENTS_FILE_ENV]: forkEventsFile, ...inheritedConnectionEnv, ...await workspaceGitBridgeEnv(dir, runtime.seq, opts.workspace_git), ...opts.execution_env } }
 
+      assertHostExecutionAllowed()
       child = spawn(resolveNativeShellPath(), ['-c', shellCommand], {
         ...execOpts,
         detached: true,
@@ -1377,6 +1393,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
 
   async sendInput(h: IncarnationHandle, text: string, opts?: SendInputOptions): Promise<void> {
     this.assertActive()
+    assertHostExecutionAllowed()
     const runtime = await this.ensureRuntime(h)
     if (!runtime) throw new WorkerExitedError(h.worker_id, h.seq)
 
@@ -1411,6 +1428,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
 
   async respondToUi(h: IncarnationHandle, response: WorkerUiResponse): Promise<void> {
     this.assertActive()
+    assertHostExecutionAllowed()
     const runtime = await this.ensureRuntime(h)
     if (!runtime) throw new WorkerExitedError(h.worker_id, h.seq)
     await this.syncState(runtime, h)
@@ -2256,6 +2274,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
       }
       const permissionModeBaseline = await this.captureClaudePermissionModeOffsets(runtime)
       try {
+        assertHostExecutionAllowed()
         await this.tmux.sendKeys(runtime.sessionName, ['1', 'Enter'])
       } catch {
         await this.failAutomaticInteraction(runtime, h, interaction, confirmed, forceNotify)

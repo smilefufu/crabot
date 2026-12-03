@@ -3,10 +3,14 @@ import path from 'node:path'
 import { realpathSync } from 'node:fs'
 import type { ResolvedPermissions } from '../types.js'
 import type { WorkerImplId } from './types.js'
+import { assertHostExecutionAllowed } from '../engine/execution-protection.js'
 
 export function executionAdmission(impl: WorkerImplId, principal?: ResolvedPermissions | null, platform = process.platform): { status: 'allowed' | 'blocked' | 'unknown'; reasons: string[] } {
   if (!principal) return { status: 'unknown', reasons: ['缺少可信主体授权'] }
   if (impl === 'builtin') return { status: 'allowed', reasons: [] }
+  try { assertHostExecutionAllowed() } catch {
+    return { status: 'blocked', reasons: ['该执行器的宿主运行条件未通过保护检查'] }
+  }
   if (!isStoragePermission(principal.storage)) return { status: 'blocked', reasons: ['目录范围格式无法核验'] }
   const reasons: string[] = []
   if (!principal.tool_access.file_io || !principal.tool_access.shell) reasons.push('原生 CLI 需要 file_io 与 shell 授权')

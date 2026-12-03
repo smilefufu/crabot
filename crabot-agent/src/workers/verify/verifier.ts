@@ -16,6 +16,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { join } from 'node:path'
 import { execFile } from 'node:child_process'
+import { assertHostExecutionAllowed } from '../../engine/execution-protection.js'
 import type { CLIWorkerImplId, WorkerImplementationStatus } from '../types.js'
 import type { ActivationRegistry, VerificationRecord } from '../activation-registry.js'
 import { findTranslator } from '../connections/registry.js'
@@ -49,6 +50,7 @@ export async function runWorkerVerification(
     now?: () => string
   },
 ): Promise<VerifyOutcome> {
+  assertHostExecutionAllowed()
   // §6.5 operation-time 重校验：verify 也用新鲜 detect（宿主刚升级 CLI 时 binding 记
   // 新 cli_version，不再出现「验证通过却 binding stale」——R7）。
   const status: WorkerImplementationStatus = await registry.refreshImpl(impl)
@@ -109,6 +111,7 @@ export async function runWorkerVerification(
     const args = impl === 'claude-code'
       ? ['-p', MINIMAL_PROMPT, '--output-format', 'text']
       : ['exec', MINIMAL_PROMPT, '--skip-git-repo-check']
+    assertHostExecutionAllowed()
     const result = await runWithTimeout(binary, args, { cwd: workspace, env, timeoutMs: VERIFY_TIMEOUT_MS })
     if (result.timedOut) return { passed: false, detail: 'verify timeout' }
     if (result.exitCode !== 0) return { passed: false, detail: `CLI exited ${result.exitCode}: ${redact(result.stderr.slice(0, 300))}` }

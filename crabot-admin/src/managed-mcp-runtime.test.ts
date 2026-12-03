@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as childProcess from 'node:child_process'
 import fs from 'node:fs'
+import path from 'node:path'
 import { resolveManagedMcpConfig } from './managed-mcp-runtime.js'
 import type { MCPServerRegistryEntry } from './mcp-skill-manager.js'
 
@@ -13,12 +14,16 @@ afterEach(() => { vi.restoreAllMocks(); vi.resetAllMocks(); vi.unstubAllEnvs() }
 
 describe('async managed MCP preparation', () => {
   it('system mode projects only the domain launcher and never executes host preparation', async () => {
-    vi.spyOn(process, 'platform', 'get').mockReturnValue('linux')
-    vi.spyOn(fs, 'existsSync').mockImplementation(file => file === '/etc/crabot/cluster.version')
+    const coreRoot = path.resolve(__dirname, '../..')
+    const cliLocation = require('../../scripts/lib/cli-location.cjs')
+    const selected = vi.spyOn(cliLocation, 'assertSelectedCli').mockReturnValue({ scope: 'system', selected: true })
+    const exists = fs.existsSync
+    vi.spyOn(fs, 'existsSync').mockImplementation(file => String(file).startsWith('/etc/crabot/') ? false : exists(file))
     const server = { ...entry('domain-only'), command: 'uvx', managed_runtime: 'python' as const, args: ['--offline', 'own-package'] }
     const result = await resolveManagedMcpConfig('/product', '/host-data', server, server)
     expect(childProcess.execFile).not.toHaveBeenCalled()
-    expect(result).toMatchObject({ command: 'node', args: ['/product/scripts/lib/managed-mcp-run.cjs',
+    expect(selected).toHaveBeenCalledWith(coreRoot)
+    expect(result).toMatchObject({ command: 'node', args: [path.join(coreRoot, 'scripts/lib/managed-mcp-run.cjs'),
       server.id, 'python', 'uvx', '--offline', 'own-package'], env: server.env })
     expect(JSON.stringify(result)).not.toContain('/host-data')
     expect(server.command).toBe('uvx')

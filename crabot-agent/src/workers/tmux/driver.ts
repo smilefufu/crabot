@@ -11,6 +11,7 @@ import { promisify } from 'node:util'
 import * as fs from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { buildChildEnv, CORE_AGENT_RUNTIME_BEARER_ENV, scrubChildEnv } from '../../core/runtime-env.js'
+import { assertHostExecutionAllowed } from '../../engine/execution-protection.js'
 import os from 'node:os'
 import { join } from 'node:path'
 import { buildScrubbedChildEnv } from '../connections/secret-env.js'
@@ -83,6 +84,7 @@ export class TmuxDriver {
 
   async available(): Promise<boolean> {
     try {
+      assertHostExecutionAllowed()
       await execFileAsync(this.tmuxBin, ['-V'], {
         env: buildChildEnv(),
         timeout: this.commandTimeoutMs,
@@ -95,6 +97,7 @@ export class TmuxDriver {
   }
 
   async newSession(spec: TmuxSessionSpec): Promise<TmuxSession> {
+    assertHostExecutionAllowed()
     const controlEndpoint = await createTmuxControlEndpoint()
 
     // P6-B 安全（两层）：
@@ -134,6 +137,7 @@ exec ${spec.command}
     const pipeCmd = controlMonitorPipeCommand(controlEndpoint, spec.control_log_path)
     let sessionCreated = false
     try {
+      assertHostExecutionAllowed()
       await this.run([
         'new-session',
         '-d',
@@ -199,15 +203,23 @@ exec ${spec.command}
    */
   async sendText(name: string, text: string): Promise<void> {
     await this.pasteText(name, text)
+    assertHostExecutionAllowed()
     await this.run(['send-keys', '-t', name, 'Enter'])
   }
 
   /** Paste exactly one buffer and deliberately do not commit it. */
   async pasteText(name: string, text: string): Promise<void> {
     if (text.length === 0) return
+    assertHostExecutionAllowed()
     const bufferName = `crabot-sendtext-${randomUUID()}`
     await this.loadBufferFromStdin(bufferName, text)
-    await this.run(['paste-buffer', '-p', '-r', '-d', '-b', bufferName, '-t', name])
+    try {
+      assertHostExecutionAllowed()
+      await this.run(['paste-buffer', '-p', '-r', '-d', '-b', bufferName, '-t', name])
+    } catch (error) {
+      await this.run(['delete-buffer', '-b', bufferName]).catch(() => {})
+      throw error
+    }
   }
 
   /** Capture only the current viewport. */

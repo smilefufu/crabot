@@ -6,6 +6,7 @@ import native from './process-identity.cjs'
 import { SystemRegistry, systemError } from './system-registry.mjs'
 import { assertSystemControlAvailable, assertSystemServiceStartAllowed, ownSystemEntry, applySystemUserBinding, systemMaintenanceAllowsStart, readSystemBootId } from './system-context.mjs'
 import cliLocation from './cli-location.cjs'
+import hostExecution from './system-host-execution.cjs'
 import { connectExecutionControl } from '../../crabot-core/dist/execution-control-client.js'
 import { readSystemUserPermit, verifyRootDirectory } from './system-user.mjs'
 import { coordinatorIsRunning } from './system-coordinator.mjs'
@@ -53,8 +54,7 @@ async function waitForReadinessSlot() {
 /** Called before MM creates any employee state. A configuration flag or an own PID file is not a birth proof. */
 export async function verifyManagedSystemCoreStartup(root, { required, entry, open, waitMs = 15000 } = {}) {
   const installation = cliLocation.assertSelectedCli(root)
-  const system = required ?? (installation?.scope === 'system' || process.platform === 'linux'
-    && (fs.existsSync('/etc/crabot/system/instances.json') || fs.existsSync('/etc/crabot/cluster.version')))
+  const system = required ?? hostExecution.requiresManagedSystemExecution(installation)
   if (!system) return null
   if (process.platform !== 'linux' || !Number.isSafeInteger(waitMs) || waitMs < 1 || waitMs > 15000) throw unavailable()
   const bound = entry ?? applySystemUserBinding(ownSystemEntry()), deadline = Date.now() + waitMs

@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { captureWorkspaceRelocationWorkers, assertWorkspaceRelocationWorkersCurrent, type WorkspaceRelocationWorker, type WorkspaceRelocationStopJournal, type WorkspaceRelocationStopResult } from './workspace-relocation-scope.js'
 import { ExecutionAdmissions } from '../../core/execution-admissions.js'
-import { assertExecutionProtection, ExecutionProtectionError } from '../../engine/execution-protection.js'
+import { assertExecutionProtection, assertHostExecutionAllowed, ExecutionProtectionError } from '../../engine/execution-protection.js'
 import { projectWorkspaceExecution } from './workspace-execution.js'
 import { executionAdmission } from '../execution-policy.js'
 import { sha256CanonicalJson } from 'crabot-shared'
@@ -240,7 +240,19 @@ class InputDeliveryDeadlineError extends Error {
 }
 
 /** Local proof refusal. Certainty also requires this operation's actual dispatch facts. */
-class WorkerProtectionRefusal extends ExecutionProtectionError {}
+class WorkerProtectionRefusal extends ExecutionProtectionError {
+  constructor(cause: unknown, message?: string) {
+    super(cause)
+    if (message) this.message = message
+  }
+}
+
+function assertWorkerCarrierProtection(impl: WorkerImplId): void {
+  if (impl === 'builtin') return
+  try { assertHostExecutionAllowed() } catch (error) {
+    throw new WorkerProtectionRefusal(error, '该外部执行器当前没有可用的受保护运行环境。')
+  }
+}
 
 function isInputDeliveryFailureCode(value: string | undefined): value is InputDeliveryFailureCode {
   return value !== undefined && INPUT_DELIVERY_FAILURE_CODES.has(value as InputDeliveryFailureCode)
@@ -3135,6 +3147,7 @@ export class WorkerHarness {
         if (!isExecutableIncarnation(mainline)) {
           throw new Error('WorkerHarness.sendToWorker: legacy worker continuation is not available')
         }
+        assertWorkerCarrierProtection(mainline.impl)
 
         if (mainline.seq !== curSeq || mainline.impl !== curImpl) {
           // 并发窗口:拿锁之前,该 worker 已经被另一次并发触发的接续/切换抢先完成——主线已经
@@ -4293,6 +4306,7 @@ export class WorkerHarness {
 
   /** Original request remains the resource actor for input, resume, fork and handoff. */
   private async assertWorkerExecutionPolicy(workerId: string, impl: WorkerImplId): Promise<void> {
+    assertWorkerCarrierProtection(impl)
     const context = await this.contextStore.read(workerId)
     const guard = this.deps.requestGuard?.()
     const bound = guard ? await guard.load(workerId) : null
@@ -4308,6 +4322,7 @@ export class WorkerHarness {
       }, async () => undefined)
     }
     await this.assertExecutionProtectionReady()
+    assertWorkerCarrierProtection(impl)
   }
 
   async sendToExecutionBranch(

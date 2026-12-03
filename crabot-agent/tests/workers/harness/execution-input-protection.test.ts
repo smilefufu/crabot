@@ -10,6 +10,7 @@ import { QueryReceiptStore } from '../../../src/workers/harness/query-receipt-st
 import { WorkspaceManager } from '../../../src/workers/harness/workspace-manager.js'
 import { WorkerInbox } from '../../../src/workers/harness/inbox.js'
 import { ExecutionProtectionError } from '../../../src/engine/execution-protection.js'
+import * as protection from '../../../src/engine/execution-protection.js'
 import { BUILTIN_WORKER_PERMISSIONS } from '../../../src/workers/builtin/runtime.js'
 import type { WorkerAdapter, WorkerImplId, IncarnationHandle } from '../../../src/workers/types.js'
 
@@ -79,6 +80,25 @@ describe('Worker input/continuation protection', () => {
     expect(next.status).toBe('delivered')
     expect(f.send.mock.calls.map(call => call[1])).toEqual(['explicit new input'])
     expect((await f.ledger.findWorker(workerId))?.worker.origin.creator_friend_id).toBe('original-human')
+  })
+
+  it.each([false, true])('settles native input without dispatch or replay when only its carrier is denied, exited=%s', async exited => {
+    const f = await fixture({}, exited)
+    const gate = vi.spyOn(protection, 'assertHostExecutionAllowed').mockImplementation(() => {
+      throw new Error('private installation detail')
+    })
+    const result = await f.harness.sendToWorker(workerId, 'original input', { managerKey: key })
+    expect(result).toMatchObject({ status: 'failed', reason_code: 'delivery_attempt_failed', certainty: 'not_delivered',
+      reason: '该外部执行器当前没有可用的受保护运行环境。' })
+    expect(f.verify).toHaveBeenCalled()
+    expect(f.send).not.toHaveBeenCalled()
+    expect(f.resume).not.toHaveBeenCalled()
+    expect(f.kill).not.toHaveBeenCalled()
+    gate.mockRestore()
+    await f.flush()
+    expect(f.send).not.toHaveBeenCalled()
+    expect(f.resume).not.toHaveBeenCalled()
+    expect((await f.ledger.findWorker(workerId))?.worker.incarnations).toHaveLength(1)
   })
 
   it('rechecks after authorization waiting before calling the adapter', async () => {

@@ -16,6 +16,7 @@ import { retireLegacyWorkerComputerUse } from './agent/computer-use-legacy.js'
 import { ComputerUseOwner, isStandardComputerUse } from './agent/computer-use-owner.js'
 import { executionObservation, requestObservation, persistObservation, observationFile, readObservation } from './permissions/execution-observation.js'
 import { assertExecutionPolicy, executionAdmission } from './workers/execution-policy.js'
+import { assertHostExecutionAllowed } from './engine/execution-protection.js'
 import { authorizeTool, roleAuthorization, entryAuthorization, fileAuthorization, assertAuthorizedTools } from './permissions/tool-authorization.js'
 /**
  * UnifiedAgent - 合并 Flow + Agent 的统一智能体模块
@@ -4564,6 +4565,7 @@ export class UnifiedAgent extends ModuleBase {
     ) {
       throw new Error('assertion binding mismatch with requested operation')
     }
+    assertHostExecutionAllowed()
     this.reserveWorkerOperation(impl)
     const operationId = params.operation_id
     const operation: import('./workers/operations/store.js').WorkerOperationRecord = {
@@ -4632,6 +4634,7 @@ export class UnifiedAgent extends ModuleBase {
     if (params.expected.action !== 'verify' || params.expected.impl !== impl || params.expected.operation_id !== params.operation_id) {
       throw new Error('assertion binding mismatch with requested operation')
     }
+    assertHostExecutionAllowed()
     this.reserveWorkerOperation(impl)
     try {
       const adminPort = this.adminPort

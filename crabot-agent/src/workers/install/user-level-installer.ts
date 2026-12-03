@@ -6,6 +6,7 @@
  */
 
 import { execFile, type ExecFileOptions } from 'node:child_process'
+import { assertHostExecutionAllowed } from '../../engine/execution-protection.js'
 import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -95,6 +96,7 @@ export class UserLevelInstaller {
   }
 
   async install(impl: CLIWorkerImplId, profile: WorkerInstallProfile): Promise<UserLevelInstallResult> {
+    assertHostExecutionAllowed()
     if (this.inFlight.has(impl)) {
       const error = new Error(`install already in flight for ${impl}`)
       ;(error as Error & { code?: string }).code = 'WORKER_OPERATION_CONFLICT'
@@ -118,6 +120,7 @@ export class UserLevelInstaller {
     const env = buildScrubbedChildEnv()
     const npmCli = await this.resolveNpmCli(env)
     const prefix = userLevelNpmPrefix(this.homeDir)
+    assertHostExecutionAllowed()
     await this.runCommand(process.execPath, [
       npmCli,
       'install',
@@ -131,6 +134,7 @@ export class UserLevelInstaller {
     if (!resolved.binary) {
       throw new Error(`installed ${manifest.impl} but no user-level binary was resolved`)
     }
+    assertHostExecutionAllowed()
     const version = await this.runCommand(resolved.binary, ['--version'], {
       env,
       signal,

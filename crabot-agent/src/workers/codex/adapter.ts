@@ -33,6 +33,7 @@ import { randomUUID } from 'crypto'
 import { homedir, tmpdir } from 'os'
 import { execFile } from 'child_process'
 import { buildChildEnv } from '../../core/runtime-env.js'
+import { assertHostExecutionAllowed } from '../../engine/execution-protection.js'
 import { resolveBashPath, resolveNativeShellPath, BASH_NOT_FOUND_MESSAGE } from '../../utils/resolve-bash-path.js'
 import { connectionCapabilitiesFor } from '../connections/registry.js'
 import { promisify } from 'util'
@@ -229,6 +230,7 @@ async function resolveBinDir(bin: string): Promise<string | undefined> {
     if (token.includes('/')) {
       resolved = await fs.realpath(token)
     } else {
+      assertHostExecutionAllowed()
       const { stdout } = await execFileAsync(resolveNativeShellPath(), ['-c', `command -v ${shQuote(token)}`], { env: buildChildEnv(), windowsHide: true })
       resolved = await fs.realpath(stdout.trim())
     }
@@ -624,6 +626,9 @@ export class CodexWorkerAdapter implements WorkerAdapter {
   }
 
   async detect(): Promise<DetectResult> {
+    try { assertHostExecutionAllowed() } catch {
+      return { installed: false, activated: false, detail: '该外部执行器的宿主运行条件未通过保护检查' }
+    }
     // 只认用户级安装；全局安装忽略（报 global_detected）。
     const resolved = await this.resolveBinForCommand()
     const effectiveBin = resolved?.cmd
@@ -638,6 +643,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
       return { installed: false, activated: false, global_detected: this.lastGlobalDetected, detail: 'codex binary not found at user level' }
     }
     try {
+      assertHostExecutionAllowed()
       const { stdout } = await execFileAsync(resolveNativeShellPath(), ['-c', `${effectiveBin} --version`], { env: versionEnv, windowsHide: true })
       versionOutput = stdout.trim()
     } catch (err) {
@@ -810,6 +816,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
 
   async preflightProvision(ws: Workspace, _caps: CapabilityBundle, connectionEnv?: Record<string, string>): Promise<void> {
     this.assertActive()
+    assertHostExecutionAllowed()
     await verifyPrivateNativeRuntime(ws)
     if (!resolveBashPath()) throw new Error(BASH_NOT_FOUND_MESSAGE)
     if (ws.runtime_root) {
@@ -821,14 +828,17 @@ export class CodexWorkerAdapter implements WorkerAdapter {
       })
       await assertCodexProjectConfiguration(ws, configured, connectionEnv)
     }
+    assertHostExecutionAllowed()
     if (!ws.runtime_root) await assertWorkspaceFilesUntracked(ws.root, CODEX_CREDENTIAL_FILES, 'CodexWorkerAdapter.provision')
   }
 
   async provision(ws: Workspace, caps: CapabilityBundle): Promise<void> {
     this.assertActive()
+    assertHostExecutionAllowed()
     const provisionRoot = nativeRuntimeRoot(ws), codexDir = join(provisionRoot, '.codex')
     // 已跟踪的 credential target 必须在任何 provision 写入前拒绝；ignore 必须先于敏感文件落盘。
     await this.preflightProvision(ws, caps)
+    assertHostExecutionAllowed()
     await fs.mkdir(codexDir, { recursive: true })
     await assertNoCodexHookSources(codexDir)
     await fs.writeFile(join(codexDir, '.gitignore'), '*\n', 'utf-8')
@@ -948,6 +958,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     let keysSent = false
     try {
       const before = await this.capture(runtime)
+      assertHostExecutionAllowed()
       await this.tmux.sendKeys(runtime.sessionName, [...keys])
       keysSent = true
       const snapshot = await waitForPaneChange(() => this.capture(runtime), before.text)
@@ -1010,6 +1021,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     let submitted = false
     try {
       const before = await this.capture(runtime)
+      assertHostExecutionAllowed()
       await this.tmux.sendText(runtime.sessionName, text)
       submitted = true
       const snapshot = await waitForPaneChange(() => this.capture(runtime), before.text)
@@ -1115,6 +1127,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
               input_text_length: value.length,
             })
             try {
+              assertHostExecutionAllowed()
               await this.tmux.pasteText(runtime.sessionName, value)
               pasted = true
               await appendTmuxControlDiagnostic(controlDiagnosticPath(runtime), 'paste_returned', {
@@ -1141,6 +1154,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
               key,
             })
             try {
+              assertHostExecutionAllowed()
               await this.tmux.sendKeys(runtime.sessionName, [key])
               await appendTmuxControlDiagnostic(controlDiagnosticPath(runtime), 'submit_returned', {
                 worker_id: runtime.worker_id,
@@ -1224,6 +1238,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
 
   async spawn(spec: SpawnSpec): Promise<IncarnationHandle> {
     this.assertActive()
+    assertHostExecutionAllowed()
     await verifyPrivateNativeRuntime(spec.workspace)
     const seq = 1
     if (this.runtimes.has(instanceKey({ worker_id: spec.worker_id, seq }))) {
@@ -1371,6 +1386,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
 
   async resume(prev: IncarnationRef, wakeInput: string, opts?: ResumeOptions): Promise<IncarnationHandle> {
     this.assertActive()
+    assertHostExecutionAllowed()
     validateSessionRef(prev.session_ref)
 
     // 四轮 review 修复(同 cc adapter):prevRuntime 不再要求"常驻本进程"——resume 的合法
@@ -1523,6 +1539,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
 
   async fork(prev: IncarnationRef, forkInput: string, opts: ForkOptions): Promise<IncarnationHandle> {
     this.assertActive()
+    assertHostExecutionAllowed()
     validateSessionRef(prev.session_ref)
     if (!this.appServerForkSupported) {
       throw new ForkEstablishmentError('fork_create', 'Codex app-server fork capability is unavailable', 'not_started')
@@ -1748,6 +1765,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
 
   async sendInput(h: IncarnationHandle, text: string, opts?: SendInputOptions): Promise<void> {
     this.assertActive()
+    assertHostExecutionAllowed()
     const runtime = await this.ensureRuntime(h)
     if (!runtime) throw new WorkerExitedError(h.worker_id, h.seq)
     const { state: current } = await this.syncState(runtime, h)
@@ -1782,6 +1800,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
 
   async respondToUi(h: IncarnationHandle, response: WorkerUiResponse): Promise<void> {
     this.assertActive()
+    assertHostExecutionAllowed()
     const runtime = await this.ensureRuntime(h)
     if (!runtime) throw new WorkerExitedError(h.worker_id, h.seq)
     await this.syncState(runtime, h)

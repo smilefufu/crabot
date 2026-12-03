@@ -16,6 +16,7 @@ import type { ToolDefinition, ToolCategory } from '../engine/types.js'
 import type { MCPServerConfig, ResolvedPermissions } from '../types.js'
 import { capWithMarker, truncateUtf8 } from '../engine/byte-cap.js'
 import { isManagedComputerUse } from './computer-use-owner.js'
+import { assertHostExecutionAllowed } from '../engine/execution-protection.js'
 
 /**
  * 根据 MCP server 名称决定工具类别。
@@ -328,19 +329,20 @@ export class McpConnector {
           return transport
         } catch { throw stdioUnavailable() }
       }
-      case 'streamable-http': {
-        if (!config.url) throw new Error(`"${config.name}": streamable-http needs url`)
-        return new StreamableHTTPClientTransport(
-          new URL(config.url),
-          config.headers ? { requestInit: { headers: config.headers } } : undefined,
-        )
-      }
+      case 'streamable-http':
       case 'sse': {
-        if (!config.url) throw new Error(`"${config.name}": sse needs url`)
-        return new SSEClientTransport(
-          new URL(config.url),
-          config.headers ? { requestInit: { headers: config.headers } } : undefined,
-        )
+        if (!config.url) throw new Error(`"${config.name}": ${type} needs url`)
+        assertHostExecutionAllowed()
+        const url = new URL(config.url)
+        const options = {
+          requestInit: config.headers ? { headers: config.headers } : undefined,
+          // Discovery, sends and SDK reconnects all use the same host admission.
+          fetch: async (...args: Parameters<typeof globalThis.fetch>) => {
+            assertHostExecutionAllowed()
+            return globalThis.fetch(...args)
+          },
+        }
+        return type === 'sse' ? new SSEClientTransport(url, options) : new StreamableHTTPClientTransport(url, options)
       }
       default:
         throw new Error(`"${config.name}": unsupported transport "${type}"`)

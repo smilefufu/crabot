@@ -1,5 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { McpConnector } from '../../src/agent/mcp-connector.js'
+import * as protection from '../../src/engine/execution-protection.js'
+import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js'
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { ComputerUseOwner } from '../../src/agent/computer-use-owner.js'
 import type { MCPServerConfig, ResolvedPermissions } from '../../src/types.js'
 import { buildManagerToolFace } from '../../src/manager/tools/tool-face.js'
@@ -30,6 +33,46 @@ const cfgA: MCPServerConfig = { name: 'A', transport: 'stdio', command: 'echo' }
 const cfgB: MCPServerConfig = { name: 'B', transport: 'stdio', command: 'echo' }
 const cfgC: MCPServerConfig = { name: 'C', transport: 'stdio', command: 'echo' }
 const ownedStdio = async () => ({ start: async () => {}, send: async () => {}, close: async () => {} })
+
+describe('McpConnector host network admission', () => {
+  const remote = { name: 'remote', url: 'http://127.0.0.1:1/mcp' }
+
+  it('refuses direct HTTP and SSE during startup and replacement while stdio remains available', async () => {
+    const gate = vi.spyOn(protection, 'assertHostExecutionAllowed').mockImplementation(() => { throw new Error('host capability unavailable') })
+    const connector = new McpConnector(ownedStdio)
+    const configs: MCPServerConfig[] = [cfgA, remote, { ...remote, name: 'events', transport: 'sse' }]
+    try {
+      await connector.connectAll(configs)
+      expect(connector.getAllTools().map(tool => tool.name)).toEqual(['mcp__A__echo'])
+      await connector.reconnect(configs)
+      expect(connector.getAllTools().map(tool => tool.name)).toEqual(['mcp__A__echo'])
+      expect(StreamableHTTPClientTransport).not.toHaveBeenCalled()
+      expect(SSEClientTransport).not.toHaveBeenCalled()
+    } finally {
+      await connector.disconnectAll()
+      gate.mockRestore()
+    }
+  })
+
+  it('rechecks authorization before an established transport makes its next HTTP request', async () => {
+    const gate = vi.spyOn(protection, 'assertHostExecutionAllowed').mockImplementation(() => {})
+    const connector = new McpConnector(ownedStdio)
+    try {
+      await connector.connectAll([remote, { ...remote, name: 'events', transport: 'sse' }])
+      expect(connector.count).toBe(2)
+      gate.mockImplementation(() => { throw new Error('release changed') })
+      for (const transport of [StreamableHTTPClientTransport, SSEClientTransport]) {
+        const fetch = vi.mocked(transport).mock.calls.at(-1)?.[1]?.fetch
+        expect(fetch).toBeTypeOf('function')
+        await expect(Promise.resolve().then(() => fetch!(new URL(remote.url)))).rejects.toThrow('release changed')
+      }
+    } finally {
+      await connector.disconnectAll()
+      gate.mockRestore()
+      vi.clearAllMocks()
+    }
+  })
+})
 
 describe('McpConnector.reconnect', () => {
   let connector: McpConnector
