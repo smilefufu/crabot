@@ -143,7 +143,8 @@
 - [管理后台单服务修复](crabot-docs/superpowers/specs/2026-12-03-managed-mcp-call-repair-admin-design.md)的 P55 封存候选通过真实 Git 超时专项验收。后台在调用发起约 124 秒后只标出 A 的 Git 服务，B 保留原域并完成真实调用。单服务重连触发原进程退出，旧额度和租约清除，新连接复用同一工作位。两实例均完成新的 Git 调用，此后管理员批量停止读回零额度和租约。另一次提前执行的普通重连曾返回失败，未捕获确切错误，重连的全部时序还需验证。
 - [内置 Bash](crabot-docs/superpowers/specs/2026-12-03-managed-builtin-bash-design.md)的 P56 ARM64 正式包沿原 Worker 目录交付了本人可读文件。前台转后台沿同一工作域，Output 读到原输出，Kill 后确认后代进程退出并归还旧额度及租约。B 保留原 Git 域并完成新调用，管理员批量停止后账本无剩余任务承诺或租约。Core 153 项、Agent 91 项定向验证及类型构建通过。
 - P56 保留全部默认内置 MCP 时复现了启动占位。无任务时已有两个原工作位保留 2.75 GiB 和 448 PIDs，普通 Worker Bash 因容量不足无法启动。[内置 MCP 按需启动](crabot-docs/superpowers/specs/2026-12-03-managed-builtin-mcp-demand-design.md)的 P57/P58 ARM64 正式包确认默认配置启动工作域与租约均为零，两实例 Bash 与真实 Git 并跑成功，Git 空闲后原额度归还并被新域复用。P58 合并最新 main 后同样通过常规 Git 重连和停止后账本清零。Scrapling 的首次实际读取在合成 trace 中返回成功，其浏览器启动保护与内核验收另行推进。
-- CLI、浏览器和桌面仍需接通或完成整链验证。user mode 默认开启和本人关闭、其余系统与架构仍待实现或验收。磁盘限额和存储迁移暂缓。完整链路验收之前不提产品 PR。
+- [受管 Chromium](crabot-docs/superpowers/specs/2026-12-03-managed-scrapling-chromium-design.md)的 P59 ARM64 正式包完成真实 Scrapling 会话、工作域内 HTTP 页面提取和关闭。同期间 B 完成真实 Git。核验浏览器主进程外层 cgroup、AppArmor、seccomp 和零有效 capabilities，renderer 内层隔离仍待补内核证据。批量停止后无剩余任务承诺和租约，测试 VM 原安装已恢复。
+- [受管内置文件工具](crabot-docs/superpowers/specs/2026-12-03-managed-worker-file-tools-design.md)已接入固定文件 helper，真实正式包验收继续。CLI、专属桌面、user mode 默认开启和本人关闭、其余系统与架构仍待接通或验收。磁盘限额和存储迁移暂缓。完整链路验收之前不提产品 PR。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）
 

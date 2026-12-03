@@ -142,6 +142,8 @@ export interface ToolCallContext {
   readonly assertExecutionProtectionReady?: () => Promise<void>
   /** Current original business authorization before an on-demand MCP dispatch. */
   readonly authorizeMcpCall?: () => Promise<boolean>
+  readonly authorizeManagedFileCall?: () => Promise<boolean>
+  readonly managedFile?: import('./managed-file-tool.js').ManagedFileToolAccess
   /** Trusted assembly fields; never part of model tool arguments. */
   readonly computerUseCredential?: string
   readonly computerUseCaller?: { readonly worker_id: string; readonly incarnation_id: string }

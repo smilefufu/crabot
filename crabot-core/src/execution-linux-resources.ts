@@ -10,7 +10,7 @@ import type { ExecutionBackendRoleLimit, OpenSandboxExecutionPlan } from './exec
 import type { OpenSandboxResources, PreparedOpenSandboxResources } from './execution-opensandbox-backend.js'
 import { ExecutionOpenSandboxClient } from './execution-opensandbox-client.js'
 import { LinuxExecutionObserver, linuxExecutionDomainLimit, type LinuxExecutionMount } from './execution-linux-observer.js'
-import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
+import { controlUuid, ExecutionControlError, profileUsesTaskWorkspace } from './execution-control-protocol.js'
 import { LinuxExecutionSlots } from './execution-linux-slots.js'
 import { LinuxExecutionResourceSupervisor } from './execution-linux-resource-supervisor.js'
 import type { LinuxExecutionControlBudget } from './execution-managed-core-types.js'
@@ -145,7 +145,7 @@ export class LinuxExecutionResources implements OpenSandboxResources {
     const workspace=account.workspaces.get(request.workspace_id)
     if(!workspace)throw new ExecutionControlError('UNAUTHORIZED')
     const binding=request.task_workspace
-    if ((request.profile_id === 'builtin-shell-v1') !== (binding !== undefined)
+    if (profileUsesTaskWorkspace(request.profile_id) !== (binding !== undefined)
       || binding && (!isExecutionTaskWorkspaceBinding(binding) || request.workspace_id !== 'default' || !account.taskWorkspacesRoot)) {
       throw new ExecutionControlError('UNAUTHORIZED')
     }

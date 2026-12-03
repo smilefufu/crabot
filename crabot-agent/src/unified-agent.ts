@@ -11,7 +11,7 @@ import { WorkerRequestToolScope } from './workers/harness/request-tools.js'
 import { selectSubAgentSkills } from './agent/subagent-tool-filter.js'
 import { getInternalHandler } from './hooks/internal-handlers.js'
 import { VoiceInbox } from './manager/voice-inbox.js'
-import { getProcessRpcPeer, type AgentMcpCallStatusResult, type VoiceTurnAuthorizedPayload, type VoiceTurnResult } from 'crabot-shared'
+import { getProcessRpcPeer, type AgentBuiltinFileResult, type AgentMcpCallStatusResult, type VoiceTurnAuthorizedPayload, type VoiceTurnResult } from 'crabot-shared'
 import { retireLegacyWorkerComputerUse } from './agent/computer-use-legacy.js'
 import { ComputerUseOwner, isStandardComputerUse } from './agent/computer-use-owner.js'
 import { executionObservation, requestObservation, persistObservation, observationFile, readObservation } from './permissions/execution-observation.js'
@@ -66,7 +66,7 @@ import { SessionLaneRegistry } from './orchestration/session-lane.js'
 import { AgentHandler, type SdkEnvConfig, adapterFromSdkEnv } from './agent/agent-handler.js'
 import { thinkingParam } from './engine/llm-adapter-types.js'
 import { recordEngineLlmResponse, recordEngineToolLifecycle, recordSubAgentTurn } from './engine/sub-agent-trace.js'
-import type { ToolPermissionConfig, ToolDefinition as EngineToolDefinition } from './engine/types.js'
+import type { PermissionDecision, ToolPermissionConfig, ToolDefinition as EngineToolDefinition } from './engine/types.js'
 import { filterToolsByPermission } from './engine/index.js'
 import { getConfiguredBuiltinTools, filterMcpToolsByConfig } from './engine/tools/index.js'
 import { McpConnector, filterMcpServersForWorker } from './agent/mcp-connector.js'
@@ -1870,12 +1870,14 @@ export class UnifiedAgent extends ModuleBase {
     // 档位 = worker 固定档位 ∩ 派活人档位（见 `narrowWorkerPermissions`）。
     const fileSpecs: Record<string, [string, boolean]> = { Read: ['file_path', false], Write: ['file_path', true], Edit: ['file_path', true], Glob: ['path', false], Grep: ['path', false] }
     const internalNames = new Set(['Skill', 'Output', 'Kill', 'ListEntities'])
+    const managedFiles = requiresManagedSystemExecution()
     const external = new Set(externalTools)
     const fixedProduct = new Set([...tmpPageTools, ...imageTools])
     const effectiveTools = configFiltered.map(tool => {
       let authorization
-      if (builtinTools.includes(tool)) {
-        const file = fileSpecs[tool.name]
+      const builtin = builtinTools.includes(tool)
+      const file = builtin ? fileSpecs[tool.name] : undefined
+      if (builtin) {
         if (file) authorization = fileAuthorization('worker', () => principalPerms, () => workspaceRoot, file[0], file[1], ctx.managed_workspace)
         else if (tool.name === 'Bash') authorization = entryAuthorization('worker', 'shell', () => principalPerms)
         else if (internalNames.has(tool.name)) authorization = roleAuthorization('worker')
@@ -1885,9 +1887,9 @@ export class UnifiedAgent extends ModuleBase {
       else if (tool === workspaceGitTool) authorization = fileAuthorization('worker', () => principalPerms, () => workspaceRoot, 'workspace_root', false, ctx.managed_workspace)
       if (!authorization) throw new Error(`CAPABILITY_UNAVAILABLE: 未声明的 Worker 工具 ${tool.name}`)
       const policy = authorization
-      const actual = tool.name === 'Skill' ? { ...tool, call: (input: Record<string, unknown>, context: import('./engine/types.js').ToolCallContext) =>
+      let actual = tool.name === 'Skill' ? { ...tool, call: (input: Record<string, unknown>, context: import('./engine/types.js').ToolCallContext) =>
         createSkillTool({ availableSkills: this.resolveMainlineWorkerSkills({ ...ctx, principal_permissions: principalPerms ?? undefined }), getCwd: () => workspaceRoot }).call(input, context) } : tool
-      return authorizeTool(actual, { ...policy, check: async input => {
+      const check = async (input: Record<string, unknown>): Promise<PermissionDecision> => {
         if (!requestTools && ctx.resolve_permissions) principalPerms = await ctx.resolve_permissions()
         const decision = await policy.check(input)
         if (!decision.allowed) return decision
@@ -1903,7 +1905,25 @@ export class UnifiedAgent extends ModuleBase {
         const result = await gate({ event: 'PreToolUse', toolName: 'Bash', toolInput: input, workingDirectory: workspaceRoot },
           { workingDirectory: workspaceRoot, resolvedPermissions: principalPerms ?? undefined, senderIsMaster: false })
         return result.action === 'continue' ? { allowed: true } : { allowed: false, reason: result.message ?? 'CLI permission denied' }
-      } })
+      }
+      if (managedFiles && file) {
+        actual = {
+          ...tool,
+          traceMetadata: { ...tool.traceMetadata, managed_file_tool: true },
+          call: (input, context) => tool.call(input, {
+            ...context,
+            managedFile: {
+              worker_id: ctx.worker_id,
+              authorize: async () => (!context.authorizeManagedFileCall || await context.authorizeManagedFileCall()) && (await check(input)).allowed,
+              rpc: request => this.rpcClient.callModuleManagerSensitive('agent_builtin_file', request, this.config.moduleId, {
+                authorizationBearer: ConfigLoader.getRuntimeBearer(),
+                timeoutMs: request.operation === 'read' ? 5000 : request.operation === 'start' ? 15000 : 95000,
+              }) as Promise<AgentBuiltinFileResult>,
+            },
+          }),
+        }
+      }
+      return authorizeTool(actual, { ...policy, check })
     }).filter(tool => tool.authorization!.available())
     effectiveTools.push(authorizeTool(createGuidanceTool('worker', { computerUse: effectiveTools.some(tool => tool.traceMetadata?.computer_use_standard === true) }), roleAuthorization('worker')))
     assertAuthorizedTools(effectiveTools)

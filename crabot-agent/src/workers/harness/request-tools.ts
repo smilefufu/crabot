@@ -80,22 +80,22 @@ export class WorkerRequestToolScope {
             if (!tool) return { output: 'CAPABILITY_UNAVAILABLE', isError: true }
             invoked = true
             const actual = rebound ?? tool
-            if (actual.traceMetadata?.mcp_on_demand !== true) return actual.call(args, context)
-            return actual.call(args, {
-              ...context,
-              authorizeMcpCall: async () => {
-                if (context?.authorizeMcpCall && !await context.authorizeMcpCall()) return false
-                await this.deps.guard.runResource(this.deps.workerId, source =>
-                  source.kind === frame.current.kind && source.subject_id === frame.current.subject_id
-                    ? this.check(definition.name, args, source, includeDelegation, childIds)
-                    : Promise.resolve(denied('PERMISSION_DENIED', '不能在操作中切换来源')), async current => {
-                  if (current.request.request_id !== frame.request.request_id || current.request.source_sha256 !== frame.request.source_sha256) {
-                    throw new Error('Worker request changed')
-                  }
-                })
-                return true
-              },
-            })
+            const recheckKey = actual.traceMetadata?.mcp_on_demand === true ? 'authorizeMcpCall'
+              : actual.traceMetadata?.managed_file_tool === true ? 'authorizeManagedFileCall' : undefined
+            if (!recheckKey) return actual.call(args, context)
+            return actual.call(args, { ...context, [recheckKey]: async () => {
+              const outer = context?.[recheckKey]
+              if (outer && !await outer()) return false
+              await this.deps.guard.runResource(this.deps.workerId, source =>
+                source.kind === frame.current.kind && source.subject_id === frame.current.subject_id
+                  ? this.check(definition.name, args, source, includeDelegation, childIds)
+                  : Promise.resolve(denied('PERMISSION_DENIED', '不能在操作中切换来源')), async current => {
+                if (current.request.request_id !== frame.request.request_id || current.request.source_sha256 !== frame.request.source_sha256) {
+                  throw new Error('Worker request changed')
+                }
+              })
+              return true
+            } })
           })
         } catch (error) {
           if (invoked) return { output: 'TOOL_EXECUTION_OUTCOME_UNKNOWN', isError: true }

@@ -14,6 +14,7 @@ import { ExecutionAgentMcpRegistry } from './execution-agent-mcp-registry.js'
 import { ExecutionAgentMcpBroker } from './execution-agent-mcp-broker.js'
 import { ExecutionAgentScheduleBroker } from './execution-agent-schedule-broker.js'
 import { ExecutionAgentBuiltinShellBroker } from './execution-agent-builtin-shell-broker.js'
+import { ExecutionAgentBuiltinFileBroker } from './execution-agent-builtin-file-broker.js'
 import { beginAgentMcpDomain } from './execution-agent-mcp-factory.js'
 import { connectExecutionControl } from './execution-control-client.js'
 import { parseLinuxExecutionInstalledProfile } from './execution-installed-profile.js'
@@ -168,6 +169,7 @@ async function main(): Promise<void> {
     beginAgentMcpDomain(CRABOT_ROOT, connectAgentDomain, request, signal, managedSystem.owner, work), 32, 64) : undefined
   const agentScheduleBroker = managedSystem ? new ExecutionAgentScheduleBroker(connectAgentDomain, managedSystem.owner) : undefined
   const agentBuiltinShellBroker = managedSystem ? new ExecutionAgentBuiltinShellBroker(connectAgentDomain, managedSystem.owner) : undefined
+  const agentBuiltinFileBroker = managedSystem ? new ExecutionAgentBuiltinFileBroker(connectAgentDomain, managedSystem.owner) : undefined
   const manager = new ModuleManager({
     port: PORT,
     port_range: {
@@ -187,6 +189,7 @@ async function main(): Promise<void> {
     agentMcpBroker,
     agentScheduleBroker,
     agentBuiltinShellBroker,
+    agentBuiltinFileBroker,
     assertExecutionReady: managedSystem ? () => require('../../scripts/lib/system-execution-control.mjs')
       .assertManagedSystemExecutionReady(CRABOT_ROOT, managedSystem) : undefined,
     observeExecutionProtection: managedSystem ? () => require('../../scripts/lib/system-execution-control.mjs')

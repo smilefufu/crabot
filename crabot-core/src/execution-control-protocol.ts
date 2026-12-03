@@ -14,14 +14,17 @@ const invalid = (): never => { throw new ExecutionControlError('INVALID_REQUEST'
 
 type DomainCreation = Omit<ExecutionControlCreateRequest, 'version' | 'id' | 'generation' | 'method'>
 
+export const profileUsesTaskWorkspace = (profile: unknown): boolean =>
+  profile === 'builtin-shell-v1' || profile === 'builtin-file-v1'
+
 export function parseExecutionDomainCreation(value: unknown): DomainCreation {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return invalid()
   const request = value as Record<string, unknown>
-  const shell = request.profile_id === 'builtin-shell-v1'
-  const expected = shell ? 'execution_id,profile_id,task_workspace,workspace_id' : 'execution_id,profile_id,workspace_id'
+  const task = profileUsesTaskWorkspace(request.profile_id)
+  const expected = task ? 'execution_id,profile_id,task_workspace,workspace_id' : 'execution_id,profile_id,workspace_id'
   if (Object.keys(request).sort().join(',') !== expected || !controlId(request.execution_id) || !controlId(request.profile_id)
     || (request.workspace_id !== 'default' && !controlUuid(request.workspace_id))) return invalid()
-  if (shell && (request.workspace_id !== 'default' || !isExecutionTaskWorkspaceBinding(request.task_workspace))) return invalid()
+  if (task && (request.workspace_id !== 'default' || !isExecutionTaskWorkspaceBinding(request.task_workspace))) return invalid()
   return request as unknown as DomainCreation
 }
 

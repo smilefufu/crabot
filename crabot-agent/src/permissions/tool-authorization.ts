@@ -56,7 +56,7 @@ export function entryAuthorization(role: ToolAuthorization['role'], entry: Effec
 }
 
 /** Canonicalizes new paths and dangling links as well as existing files. */
-async function canonicalPath(value: string, depth = 0): Promise<string> {
+export async function canonicalPath(value: string, depth = 0): Promise<string> {
   if (depth > 40) throw new Error('符号链接层数超限')
   try { return await fs.realpath(value) } catch (error) {
     if (!['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error

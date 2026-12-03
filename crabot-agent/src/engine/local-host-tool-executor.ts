@@ -3,11 +3,12 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { ToolCallContext, ToolCallResult } from './types'
 import { runHostProcess } from './host-process'
-import { buildChildEnv } from '../core/runtime-env'
+import { executeManagedFileTool } from './managed-file-tool'
 import {
   LOCAL_HOST_PROTOCOL_VERSION,
   isReadObservation,
   type LocalHostOperation,
+  type LocalHostRequest,
   type LocalHostResponse,
   type ReadObservation,
 } from './tools/local-host-protocol'
@@ -26,14 +27,12 @@ function helperLaunch(): { readonly argv: readonly [string, ...string[]]; readon
 
   const source = path.join(__dirname, 'tools', 'local-host-helper.ts')
   if (existsSync(source)) {
+    const project = path.resolve(__dirname, '..', '..', 'tsconfig.json')
+    const bootstrap = 'require(process.argv[1]).register({ project: process.argv[2], transpileOnly: true, experimentalResolver: true }); require(process.argv[3])'
     return {
-      argv: [process.execPath, '-r', require.resolve('ts-node/register/transpile-only'), source],
       // The tool cwd is intentionally the caller's workspace, so ts-node must not discover an
       // unrelated parent tsconfig from that directory.
-      env: buildChildEnv({
-        TS_NODE_PROJECT: path.resolve(__dirname, '..', '..', 'tsconfig.json'),
-        TS_NODE_EXPERIMENTAL_RESOLVER: 'true',
-      }),
+      argv: [process.execPath, '-e', bootstrap, require.resolve('ts-node'), project, source],
     }
   }
   throw new Error('local host helper entrypoint is missing')
@@ -93,6 +92,18 @@ export class LocalHostToolExecutor {
     context: ToolCallContext,
   ): Promise<LocalHostExecution> {
     const callId = randomUUID()
+    const request: LocalHostRequest = {
+      protocol_version: LOCAL_HOST_PROTOCOL_VERSION,
+      call_id: callId,
+      operation,
+      input,
+      context: { cwd, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC' },
+    }
+    if (context.managedFile) {
+      const execution = await executeManagedFileTool(request, context.managedFile, context.abortSignal)
+      return 'stdout' in execution ? parseResponse(execution.stdout, callId, operation)
+        : { result: { output: execution.error, isError: true } }
+    }
     let launch: { readonly argv: readonly [string, ...string[]]; readonly env?: Record<string, string> }
     try {
       launch = this.getHelperLaunch()
@@ -100,18 +111,11 @@ export class LocalHostToolExecutor {
       return uncertainFailure(operation, error instanceof Error ? error.message : String(error))
     }
 
-    const request = JSON.stringify({
-      protocol_version: LOCAL_HOST_PROTOCOL_VERSION,
-      call_id: callId,
-      operation,
-      input,
-      context: { cwd, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC' },
-    }) + '\n'
     const outcome = await runHostProcess({
       argv: launch.argv,
       cwd,
       ...(launch.env ? { env: launch.env } : {}),
-      stdin: request,
+      stdin: JSON.stringify(request) + '\n',
       abortSignal: context.abortSignal,
       limits: {
         timeoutMs: operation === 'grep' || operation === 'glob' ? 70_000 : 130_000,

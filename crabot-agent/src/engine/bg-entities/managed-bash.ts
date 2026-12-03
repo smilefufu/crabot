@@ -1,11 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import {
-  isAgentBuiltinShellDomain, isExecutionTaskWorkspaceBinding,
-  type AgentBuiltinShellOutput, type ExecutionTaskWorkspaceBinding,
-} from 'crabot-shared'
-import { getBgEntitiesLogsDir, getDataRootDir } from '../../core/data-paths.js'
+import { isAgentBuiltinShellDomain, type AgentBuiltinShellOutput, type ExecutionTaskWorkspaceBinding } from 'crabot-shared'
+import { getBgEntitiesLogsDir } from '../../core/data-paths.js'
+import { bindExecutionTaskWorkspace } from '../execution-task-workspace.js'
 import { sleep } from '../retry-utils.js'
 import type { RunShellWithGraceOpts, RunShellWithGraceResult } from './bg-shell.js'
 import type { ManagedBuiltinShellRpc } from './registry.js'
@@ -15,22 +13,6 @@ const streamLimit = 1024 * 1024
 const unknownMessage = '受管 Bash 的命令结果或进程清理尚未确认，请在管理后台检查执行保护状态。'
 const workspaceMessage = '当前工作区的受管 Bash 绑定无法核验，请在管理后台检查该实例的工作区。'
 const capacityMessage = '当前执行额度不足，请等待原工作结束后重试。'
-
-async function taskBinding(cwd: string, worker_id?: string): Promise<ExecutionTaskWorkspaceBinding> {
-  if (!worker_id) throw new Error(workspaceMessage)
-  const root = path.join(getDataRootDir(), 'workspaces')
-  const modern = path.join(root, 'default', 'tasks', worker_id)
-  if (cwd !== modern && cwd !== path.join(root, worker_id)) throw new Error(workspaceMessage)
-  const stats = await fs.lstat(cwd, { bigint: true })
-  const binding = {
-    layout: cwd === modern ? 'default_task' : 'legacy_task',
-    worker_id,
-    device: stats.dev.toString(),
-    inode: stats.ino.toString(),
-  }
-  if (!stats.isDirectory() || !isExecutionTaskWorkspaceBinding(binding)) throw new Error(workspaceMessage)
-  return binding
-}
 
 type Output = { stdout: Buffer[]; stderr: Buffer[] }
 type Conclusion = { output: AgentBuiltinShellOutput; inline: Output }
@@ -79,7 +61,7 @@ export async function runManagedShellWithGrace(opts: RunShellWithGraceOpts, rpc:
   const size = Buffer.byteLength(opts.command)
   if (size > 65536 || opts.command.includes('\0')) return { kind: 'spawn_error', message: '受管 Bash 命令需在 64 KiB 以内且不含空字节。' }
   let binding: ExecutionTaskWorkspaceBinding
-  try { binding = await taskBinding(opts.cwd, opts.owner.worker_id) }
+  try { binding = await bindExecutionTaskWorkspace(opts.cwd, opts.owner.worker_id) }
   catch { return { kind: 'spawn_error', message: workspaceMessage } }
   if (opts.abortSignal?.aborted) return { kind: 'aborted' }
 

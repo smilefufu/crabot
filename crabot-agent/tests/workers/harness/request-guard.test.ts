@@ -14,6 +14,7 @@ import { ConversationRequestStore } from '../../../src/manager/conversation-requ
 import { ConversationRequestAuthority } from '../../../src/manager/conversation-request-authority.js'
 import { WorkerRequestGuard } from '../../../src/workers/harness/request-guard.js'
 import { WorkerContextStore } from '../../../src/workers/harness/context-store.js'
+import { REQUIRED_MAINLINE_WORKER_SKILL_NAMES } from '../../../src/workers/capability-policy.js'
 import { LedgerStore } from '../../../src/workers/harness/ledger-store.js'
 import type { ChannelMessage, Friend } from '../../../src/types.js'
 import type { ConversationRequestSource, RequestPermissionSource } from '../../../src/manager/request-permission-sources.js'
@@ -155,7 +156,8 @@ describe('Worker request guard never borrows a neighbouring speaker or legacy sn
   })
   it('production builtin tool assembly uses request scopes for real file writes and live Shell/CLI hooks', async () => {
     const runtimeAgent = Object.create(UnifiedAgent.prototype) as any
-    Object.assign(runtimeAgent, { agentHandler: { createBuiltinBgToolOptions: () => undefined }, agentConfig: { skills: [{ id: 'tmp-page', name: 'tmp-page', description: 'page', skill_dir: path.join(root, 'skills') }], model_config: { powerful: { endpoint: 'https://example.invalid', apikey: 'test', model_id: 'test', format: 'anthropic' } } },
+    const skills = REQUIRED_MAINLINE_WORKER_SKILL_NAMES.map(name => ({ id: name, name, description: name, skill_dir: path.join(root, 'skills') }))
+    Object.assign(runtimeAgent, { agentHandler: { createBuiltinBgToolOptions: () => undefined }, agentConfig: { skills, model_config: { cost_effective: { endpoint: 'https://example.invalid', apikey: 'test', model_id: 'test', format: 'anthropic' } } },
       mcpConnector: { getAllTools: () => [] }, computerUseOwner: { available: false }, imageCapability: { available: false }, config: { moduleId: 'test' }, knownSecrets: new Set() })
     const fixed = (await requests.get(key, ownerRequest))!
     const ctx = { worker_id: 'w-owner', workspace: { root: path.join(root, 'b') }, origin: (await ledger.findWorker('w-owner'))!.worker.origin,
