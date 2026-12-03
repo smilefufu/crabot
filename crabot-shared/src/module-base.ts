@@ -554,6 +554,7 @@ interface ResolveParams {
 export abstract class ModuleBase {
   private removeRuntimeHandler?: () => void
   private removeParentDisconnect?: () => void
+  private managedIpcStarted = false
   protected readonly config: ModuleConfig
   protected readonly rpcClient: RpcClient
   protected readonly methodHandlers: Map<string, MethodHandler> = new Map()
@@ -592,7 +593,14 @@ export abstract class ModuleBase {
    * 启动模块
    */
   async start(): Promise<void> {
-    await this.onStart()
+    const managedIpc = process.env.CRABOT_RPC_TRANSPORT === 'ipc' && Boolean(process.send)
+    if (managedIpc) this.managedIpcStarted = true
+    try {
+      await this.onStart()
+    } catch (error) {
+      if (managedIpc) process.channel?.unref()
+      throw error
+    }
 
     const peer = getProcessRpcPeer()
     if (peer) {
@@ -651,19 +659,28 @@ export abstract class ModuleBase {
   private async performStop(): Promise<void> {
     console.log(`[${this.config.moduleId}] Shutting down...`)
 
-    await this.onStop()
-    this.removeParentDisconnect?.()
-    this.removeParentDisconnect = undefined
-    if (this.removeRuntimeHandler) {
-      this.removeRuntimeHandler()
-      this.removeRuntimeHandler = undefined
-      process.channel?.unref()
-    }
+    try {
+      await this.onStop()
+    } finally {
+      this.removeParentDisconnect?.()
+      this.removeParentDisconnect = undefined
+      const releaseManagedIpc = Boolean(this.removeRuntimeHandler) || this.managedIpcStarted
+      if (this.removeRuntimeHandler) {
+        this.removeRuntimeHandler()
+        this.removeRuntimeHandler = undefined
+      }
+      this.managedIpcStarted = false
+      if (releaseManagedIpc) {
+        process.channel?.unref()
+      }
 
-    if (this.server) {
-      await new Promise<void>((resolve) => {
-        this.server!.close(() => resolve())
-      })
+      if (this.server) {
+        const server = this.server
+        this.server = null
+        await new Promise<void>((resolve) => {
+          server.close(() => resolve())
+        })
+      }
     }
     if (this.exitProcessOnStop) this.exitAfterStop()
   }

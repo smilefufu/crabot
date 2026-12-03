@@ -139,6 +139,85 @@ test('shutdown releases the IPC handle so a service can exit normally', async ()
   }
 })
 
+async function runManagedIpcChild(scriptBody: string, timeoutMs = 2000): Promise<[number | null, NodeJS.Signals | null]> {
+  const service = spawn(process.execPath, ['--input-type=module', '-e', scriptBody], {
+    env: { ...process.env, CRABOT_RPC_TRANSPORT: 'ipc' },
+    stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+    serialization: 'advanced',
+  })
+  let stderr = ''
+  service.stderr!.on('data', bytes => { stderr += bytes })
+  const exited = once(service, 'exit') as Promise<[number | null, NodeJS.Signals | null]>
+  try {
+    return await Promise.race([
+      exited,
+      new Promise<never>((_resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`IPC kept failed/stopped service alive (stderr=${stderr})`)), timeoutMs)
+        exited.finally(() => clearTimeout(timer))
+      }),
+    ])
+  } finally {
+    if (service.exitCode === null && service.signalCode === null) service.kill('SIGKILL')
+    await exited
+  }
+}
+
+test('onStart failure after getProcessRpcPeer with stop() releases IPC handle and exits', async () => {
+  const entryPath = new URL('../dist/index.js', import.meta.url).href
+  const result = await runManagedIpcChild(`
+    import { ModuleBase, getProcessRpcPeer } from ${JSON.stringify(entryPath)}
+    class Fixture extends ModuleBase {
+      async onStart() { getProcessRpcPeer(); throw new Error('start boom') }
+      async onStop() {}
+    }
+    const module = new Fixture({ moduleId: 'fail-stop-fixture', moduleType: 'channel', version: '1', protocolVersion: '1', port: 21002 })
+    try {
+      await module.start()
+    } catch {
+      await module.stop()
+      process.exitCode = 1
+    }
+  `)
+  assert.deepEqual(result, [1, null])
+})
+
+test('onStart failure after getProcessRpcPeer without stop() releases IPC handle and exits', async () => {
+  const entryPath = new URL('../dist/index.js', import.meta.url).href
+  const result = await runManagedIpcChild(`
+    import { ModuleBase, getProcessRpcPeer } from ${JSON.stringify(entryPath)}
+    class Fixture extends ModuleBase {
+      async onStart() { getProcessRpcPeer(); throw new Error('start boom') }
+      async onStop() {}
+    }
+    const module = new Fixture({ moduleId: 'fail-nostop-fixture', moduleType: 'channel', version: '1', protocolVersion: '1', port: 21003 })
+    try {
+      await module.start()
+    } catch {
+      process.exitCode = 1
+    }
+  `)
+  assert.deepEqual(result, [1, null])
+})
+
+test('onStop failure still releases IPC handle so service can exit', async () => {
+  const entryPath = new URL('../dist/index.js', import.meta.url).href
+  const result = await runManagedIpcChild(`
+    import { ModuleBase } from ${JSON.stringify(entryPath)}
+    class Fixture extends ModuleBase {
+      async onStart() {}
+      async onStop() { throw new Error('stop boom') }
+    }
+    const module = new Fixture({ moduleId: 'stop-throw-fixture', moduleType: 'channel', version: '1', protocolVersion: '1', port: 21004 })
+    await module.start()
+    try {
+      await module.stop()
+    } catch {
+      process.exitCode = 1
+    }
+  `)
+  assert.deepEqual(result, [1, null])
+})
+
 test('independent npm Shared copies reuse the child peer and recognize its typed errors', async () => {
   assert.deepEqual(await call('peer_copy'), { samePeer: true, sameError: true })
 })
