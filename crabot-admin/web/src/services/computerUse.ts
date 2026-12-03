@@ -14,6 +14,7 @@ export const setupRunning = (status?: ComputerUseSetupStatus | null): boolean =>
 export function desktopStatusText(status: ComputerUseSetupStatus): string {
   if (!status.standard) return '使用自定义后端'
   if (!status.enabled) return '已禁用'
+  if (status.reason === 'COMPUTER_USE_MANAGED_DESKTOP_REQUIRED') return '缺少受管桌面'
   if (status.host.session !== 'active') return '需要图形登录会话'
   if (status.runtime.state === 'quarantined') return '暂不可用，等待安全恢复'
   if (status.permissions.accessibility === 'missing') return '尚需辅助功能授权'
@@ -33,6 +34,7 @@ export function desktopErrorText(reason?: string): string | undefined {
   const descriptions: Record<string, string> = {
     COMPUTER_USE_DISABLED: '请先在 MCP 页面启用桌面控制，再开始设置。',
     COMPUTER_USE_CUSTOM_BACKEND: '当前使用自定义启动配置，请按该后端的说明设置。',
+    COMPUTER_USE_MANAGED_DESKTOP_REQUIRED: '请管理员在「执行保护」中检查本实例状态，并核对当前发行是否支持实例专属桌面。',
     COMPUTER_USE_INTERACTIVE_SESSION_REQUIRED: '请在运行 Crabot 的电脑上登录图形桌面。',
     COMPUTER_USE_PLATFORM_UNSUPPORTED: '当前系统或处理器尚不支持此桌面组件。',
     COMPUTER_USE_RUNTIME_MISSING: '桌面组件尚未安装完整，请通过 Crabot 安装或升级修复。',

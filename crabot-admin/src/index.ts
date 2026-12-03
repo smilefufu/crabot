@@ -8929,6 +8929,7 @@ export class AdminModule extends ModuleBase {
   private desktopSetup(): ComputerUseSetup {
     if (!this.computerUseSetup) {
       const helper = require(path.join(CRABOT_HOME, 'scripts/lib/computer-use-setup.cjs'))
+      const { assertHostExecutionAllowed } = require(path.join(CRABOT_HOME, 'scripts/lib/system-host-execution.cjs'))
       this.computerUseSetup = new ComputerUseSetup({
         configuration: () => {
           const entry = this.mcpServerManager.list().find(server => server.name === 'computer-use')
@@ -8936,6 +8937,12 @@ export class AdminModule extends ModuleBase {
           return { enabled: entry?.enabled === true, standard,
             root: standard ? path.resolve(path.dirname(entry!.args![0]), '../../..') : CRABOT_HOME,
             key: crypto.createHash('sha256').update(JSON.stringify(entry ? { id: entry.id, enabled: entry.enabled, transport: entry.transport, command: entry.command, args: entry.args, env: entry.env } : null)).digest('hex') }
+        },
+        hostSetupAllowed: () => {
+          try {
+            assertHostExecutionAllowed(CRABOT_HOME)
+            return true
+          } catch { return false }
         },
         host: () => helper.describeHost(),
         runtime: async () => {
@@ -8987,7 +8994,9 @@ export class AdminModule extends ModuleBase {
         body.action === 'reveal_app' ? await setup.reveal() : await setup.start())
     } catch (error) {
       const reason = error instanceof Error && /^COMPUTER_USE_[A-Z_]+$/.test(error.message) ? error.message : 'COMPUTER_USE_SETUP_FAILED'
-      sendJson(res, reason === 'COMPUTER_USE_SETUP_CHANGED' || ['COMPUTER_USE_DISABLED', 'COMPUTER_USE_CUSTOM_BACKEND', 'COMPUTER_USE_INTERACTIVE_SESSION_REQUIRED', 'COMPUTER_USE_PLATFORM_UNSUPPORTED'].includes(reason) ? 409 : 503, { error: reason })
+      const conflict = ['COMPUTER_USE_SETUP_CHANGED', 'COMPUTER_USE_DISABLED', 'COMPUTER_USE_CUSTOM_BACKEND',
+        'COMPUTER_USE_INTERACTIVE_SESSION_REQUIRED', 'COMPUTER_USE_PLATFORM_UNSUPPORTED', 'COMPUTER_USE_MANAGED_DESKTOP_REQUIRED']
+      sendJson(res, conflict.includes(reason) ? 409 : 503, { error: reason })
     }
   }
 
