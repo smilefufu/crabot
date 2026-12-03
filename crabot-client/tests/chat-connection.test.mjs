@@ -64,3 +64,75 @@ test('unavailable sockets retry finitely and stay in error until an explicit use
   assert.equal(connection.status, 'error'); assert.equal(sockets.length, 0)
   connection.disconnect()
 })
+
+test('maxReconnectDelayMs caps exponential backoff delays', async () => {
+  const origSetTimeout = globalThis.setTimeout
+  const pauseOrig = ms => new Promise(resolve => origSetTimeout(resolve, ms))
+  const delays = []
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    delays.push(ms)
+    return origSetTimeout(fn, 1, ...args)
+  }
+  try {
+    let tries = 0
+    const { connection } = fixture({
+      reconnectDelayMs: 500,
+      maxReconnectDelayMs: 1200,
+      maxReconnectAttempts: 4,
+      socket: () => { tries += 1; throw new Error('down') },
+    })
+    connection.connect()
+    await pauseOrig(30)
+    assert.equal(tries, 5)
+    assert.deepEqual(delays, [500, 1000, 1200, 1200])
+    connection.disconnect()
+  } finally {
+    globalThis.setTimeout = origSetTimeout
+  }
+})
+
+test('shouldContinueReconnecting retries past maxReconnectAttempts until predicate stops or socket opens', async () => {
+  let keepGoing = true
+  let mode = 'fail'
+  let created = []
+  const { connection } = fixture({
+    reconnectDelayMs: 2,
+    maxReconnectDelayMs: 4,
+    continuedReconnectDelayMs: 3,
+    maxReconnectAttempts: 1,
+    shouldContinueReconnecting: () => keepGoing,
+    socket: () => {
+      if (mode === 'fail') {
+        const s = { readyState: 0, close() { this.readyState = 3 } }
+        created.push(s)
+        queueMicrotask(() => s.onclose?.({ code: 1006 }))
+        return s
+      }
+      const s = { readyState: 1, close() { this.readyState = 3 } }
+      created.push(s)
+      queueMicrotask(() => s.onopen?.({}))
+      return s
+    },
+  })
+
+  connection.connect()
+  await pause(30)
+  const countBeforeStop = created.length
+  assert.ok(countBeforeStop >= 3)
+
+  mode = 'open'
+  await pause(20)
+  assert.equal(connection.status, 'connected')
+
+  // After onopen resets attempts, drop again then turn keepGoing off after one retry cycle.
+  mode = 'fail'
+  created[created.length - 1].onclose({ code: 1006 })
+  await pause(15)
+  keepGoing = false
+  await pause(20)
+  const finalCount = created.length
+  await pause(20)
+  assert.equal(created.length, finalCount)
+  assert.equal(connection.status, 'error')
+  connection.disconnect()
+})

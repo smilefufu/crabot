@@ -19,6 +19,9 @@ export class ChatConnection {
     socket: (url: string) => Socket
     maxReconnectAttempts?: number
     reconnectDelayMs?: number
+    maxReconnectDelayMs?: number
+    continuedReconnectDelayMs?: number
+    shouldContinueReconnecting?: () => boolean
   }) {}
 
   get status() { return this._status }
@@ -77,8 +80,18 @@ export class ChatConnection {
 
   private retry(epoch: number) {
     this.setStatus('error')
-    if (this.attempts >= (this.options.maxReconnectAttempts ?? 5)) return
-    const delay = (this.options.reconnectDelayMs ?? 1000) * 2 ** this.attempts++
+    const baseDelay = this.options.reconnectDelayMs ?? 1000
+    const maxDelay = this.options.maxReconnectDelayMs
+    const maxAttempts = this.options.maxReconnectAttempts ?? 5
+    let delay: number
+    if (this.attempts < maxAttempts) {
+      const expDelay = baseDelay * 2 ** this.attempts++
+      delay = maxDelay !== undefined ? Math.min(expDelay, maxDelay) : expDelay
+    } else if (this.options.shouldContinueReconnecting?.()) {
+      delay = this.options.continuedReconnectDelayMs ?? maxDelay ?? baseDelay
+    } else {
+      return
+    }
     this.timer = setTimeout(() => { if (this.wanted && epoch === this.epoch) void this.open(epoch) }, delay)
   }
 }

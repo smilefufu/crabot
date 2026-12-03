@@ -174,9 +174,92 @@ export class TraceLog {
   private readonly nextSeq = new Map<string, number>()
   private readonly handles = new Map<string, number>()
   private readonly known = new Set<string>()
+  private readonly activeIds = new Set<string>()
   private readonly directories = new Set<string>()
   private readonly windowCache = new Map<string, WindowCacheEntry>()
   constructor(private readonly root: string) {}
+
+  private v4Root(): string { return path.join(this.root, 'traces-v4') }
+  private activeDir(): string { return path.join(this.v4Root(), '_active') }
+  private activeReadyPath(): string { return path.join(this.v4Root(), '.active-ready') }
+  private activeRefPath(traceId: string): string {
+    return path.join(this.activeDir(), `${encodeURIComponent(traceId)}.ref`)
+  }
+
+  private ensureDir(directory: string): void {
+    if (this.directories.has(directory)) return
+    fs.mkdirSync(directory, { recursive: true })
+    this.directories.add(directory)
+  }
+
+  private markActive(traceId: string, startedAt: string): void {
+    const dir = this.activeDir()
+    this.ensureDir(dir)
+    const rel = `${startedAt.slice(0, 10)}/${traceId}.jsonl`
+    fs.writeFileSync(this.activeRefPath(traceId), JSON.stringify({ file: rel }) + '\n', 'utf-8')
+    this.activeIds.add(traceId)
+  }
+
+  ensureActive(traceId: string, startedAt: string): void {
+    if (this.activeIds.has(traceId)) return
+    if (fs.existsSync(this.activeRefPath(traceId))) {
+      this.activeIds.add(traceId)
+      return
+    }
+    this.markActive(traceId, startedAt)
+  }
+
+  private clearActive(traceId: string): void {
+    this.activeIds.delete(traceId)
+    try { fs.rmSync(this.activeRefPath(traceId), { force: true }) } catch { /* best effort */ }
+  }
+
+  isActiveIndexReady(): boolean {
+    return fs.existsSync(this.activeReadyPath())
+  }
+
+  markActiveIndexReady(): void {
+    const v4 = this.v4Root()
+    if (!fs.existsSync(v4) || !fs.statSync(v4).isDirectory()) return
+    fs.writeFileSync(this.activeReadyPath(), '1\n', 'utf-8')
+  }
+
+  removeActiveRef(refFile: string): void {
+    try { fs.rmSync(refFile, { force: true }) } catch { /* best effort */ }
+  }
+
+  activeFiles(): Array<{ refFile: string; file: string; traceId: string }> {
+    const activeDir = this.activeDir()
+    if (!fs.existsSync(activeDir)) return []
+    const v4Root = path.resolve(this.v4Root())
+    const result: Array<{ refFile: string; file: string; traceId: string }> = []
+    for (const name of fs.readdirSync(activeDir).sort()) {
+      if (!name.endsWith('.ref')) continue
+      const refFile = path.join(activeDir, name)
+      try {
+        const traceId = decodeURIComponent(name.slice(0, -'.ref'.length))
+        const parsed = JSON.parse(fs.readFileSync(refFile, 'utf-8')) as { file?: unknown }
+        if (typeof parsed.file !== 'string' || !parsed.file) {
+          this.removeActiveRef(refFile)
+          continue
+        }
+        const resolved = path.resolve(v4Root, parsed.file)
+        const rel = path.relative(v4Root, resolved)
+        if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || !rel.endsWith('.jsonl')) {
+          this.removeActiveRef(refFile)
+          continue
+        }
+        if (!fs.existsSync(resolved)) {
+          this.removeActiveRef(refFile)
+          continue
+        }
+        result.push({ refFile, file: resolved, traceId })
+      } catch {
+        this.removeActiveRef(refFile)
+      }
+    }
+    return result
+  }
 
   /** Whether this process already created the file (still verified by the caller on first use). */
   has(file: string): boolean { return this.known.has(file) }
@@ -282,21 +365,24 @@ export class TraceLog {
 
   start(traceId: string, startedAt: string, kind: TraceKind, trace: Trace): void {
     const file = this.file(traceId, startedAt)
-    const directory = path.dirname(file)
-    if (!this.directories.has(directory)) {
-      fs.mkdirSync(directory, { recursive: true })
-      this.directories.add(directory)
-    }
+    const freshV4 = !fs.existsSync(this.v4Root())
+    this.ensureDir(path.dirname(file))
     this.known.add(file)
+    // Mark active before creating the log so a crash right after write is discoverable.
+    this.markActive(traceId, startedAt)
+    if (freshV4) this.markActiveIndexReady()
     this.write(file, JSON.stringify({ v: 1, trace_id: traceId, seq: 0, ts: new Date().toISOString(), type: 'trace_start', kind, trace }) + '\n')
     this.nextSeq.set(traceId, 1)
   }
 
   append(traceId: string, startedAt: string, record: RecordInput): number {
     const file = this.file(traceId, startedAt)
+    if (record.type === 'trace_start' || record.type === 'snapshot') this.markActive(traceId, startedAt)
+    else if (record.type !== 'trace_end' && record.type !== 'outcome_patch') this.ensureActive(traceId, startedAt)
     const seq = this.nextSeq.get(traceId) ?? this.lastSeq(traceId, startedAt) + 1
     this.write(file, JSON.stringify({ ...record, v: 1, trace_id: traceId, seq, ts: record.ts ?? new Date().toISOString() }) + '\n')
     this.nextSeq.set(traceId, seq + 1)
+    if (record.type === 'trace_end') this.clearActive(traceId)
     return seq
   }
 
@@ -537,16 +623,42 @@ export class TraceLog {
     }
   }
 
-  files(): string[] {
-    const directory = path.join(this.root, 'traces-v4')
+  private dateDirectories(): Array<{ date: string; dir: string }> {
+    const directory = this.v4Root()
     if (!fs.existsSync(directory)) return []
-    const result: string[] = []
+    const result: Array<{ date: string; dir: string }> = []
     for (const date of fs.readdirSync(directory)) {
       const day = path.join(directory, date)
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !fs.statSync(day).isDirectory()) continue
-      for (const name of fs.readdirSync(day)) if (name.endsWith('.jsonl')) result.push(path.join(day, name))
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue
+      try { if (!fs.statSync(day).isDirectory()) continue } catch { continue }
+      result.push({ date, dir: day })
+    }
+    return result.sort((a, b) => a.date.localeCompare(b.date))
+  }
+
+  files(): string[] {
+    const result: string[] = []
+    for (const { dir } of this.dateDirectories()) {
+      for (const name of fs.readdirSync(dir)) if (name.endsWith('.jsonl')) result.push(path.join(dir, name))
     }
     return result
+  }
+
+  recentFiles(days: number, now = new Date()): { files: string[]; hasOlderDates: boolean } {
+    const span = Math.max(1, Math.floor(days))
+    const cutoffDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - (span - 1)))
+      .toISOString()
+      .slice(0, 10)
+    const files: string[] = []
+    let hasOlderDates = false
+    for (const { date, dir } of this.dateDirectories()) {
+      if (date < cutoffDate) {
+        hasOlderDates = true
+        continue
+      }
+      for (const name of fs.readdirSync(dir)) if (name.endsWith('.jsonl')) files.push(path.join(dir, name))
+    }
+    return { files, hasOlderDates }
   }
 
   /** Finished traces older than cutoff, oldest first. Active files are never returned. */
@@ -567,6 +679,7 @@ export class TraceLog {
     const traceId = path.basename(file, '.jsonl')
     this.nextSeq.delete(traceId)
     this.windowCache.delete(traceId)
+    this.clearActive(traceId)
     for (const [path, handle] of this.handles) {
       if (path !== file) continue
       this.handles.delete(path)

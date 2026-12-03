@@ -91,7 +91,7 @@ function skipUnavailableDetail(record: ReflectionRecord): void {
     // A failed old capture with no trace bound cannot reproduce its original detail window.
     || (source.kind === 'worker' && source.traces.length === 0 && source.gaps.includes(gap)
       && gap.startsWith(`worker_trace_unavailable:${source.worker_id}:`))
-    || /^native (?:unavailable|degraded \(served from agent-owned copy(?: \+ harness persisted activity)?\)): (?:Claude Code native session is unavailable|Codex native rollout is unavailable|builtin trace source unavailable|(?:CodexWorkerAdapter|ClaudeCodeAdapter)\.readTrace: no such incarnation [\w-]+#\d+ resident in this process)$/.test(gap))) {
+    || /^native (?:unavailable|degraded \(served from agent-owned copy(?: \+ harness persisted activity)?\)): (?:Claude Code native session is unavailable|Codex native rollout is unavailable|builtin trace source (?:unavailable|incomplete)|(?:CodexWorkerAdapter|ClaudeCodeAdapter)\.readTrace: no such incarnation [\w-]+#\d+ resident in this process)$/.test(gap))) {
     record.skipped = 'source_unavailable'
   }
 }

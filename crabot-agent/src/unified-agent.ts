@@ -844,6 +844,8 @@ export class UnifiedAgent extends ModuleBase {
   private runtimeClosing = false
   /** register() 后的 MCP 启动连接；关闭时只用于标记，不额外等待。 */
   private mcpStartupPromise?: Promise<void>
+  /** register() 后的 CLI worker implementation 探测；关闭时不额外等待。 */
+  private workerImplDetectionPromise?: Promise<void>
   /** 配置更新代际：旧代际的启动候选完成时直接丢弃，不能覆盖新配置。 */
   private mcpConfigGeneration = 0
   private workspaceRootVerifier?: ReturnType<typeof createWorkspaceRelocationRootVerifier>
@@ -6081,12 +6083,9 @@ export class UnifiedAgent extends ModuleBase {
         this.startupRunningManagerEpisodeIds,
       )
     }
-    // P6-B §6：activation registry 载入持久 verification 状态；runtime config 已在
-    // constructor/pull 路径应用过时 applyRuntimeConfigCandidate 会补 apply（见下）。
+    // P6-B §6：activation registry 载入持久 verification 状态；builtin 已由 constructor seedDesired()
+    // 同步打开，CLI detect 改在 register() 后由 startWorkerImplementationDetection() 后台重算。
     await this.activationRegistry.load()
-    // 启动 pull 的 config 只过了 constructor 的 seedDesired（无 detect）；这里补一次完整
-    // apply——detect 重算 + 与刚 load 的 verification binding 比对，状态面才真正可用。
-    await this.activationRegistry.applyRuntimeConfig(this.initialUnifiedConfig.worker_implementations ?? DEFAULT_SAFE_WORKER_IMPLS)
     // P6-B §8/§9：operation 未终态收口（accepted/running → interrupted）+ staging 清理。
     await this.workerOperationStore.load()
     await this.grandfatherBootstrapStore.load()
@@ -6158,6 +6157,30 @@ export class UnifiedAgent extends ModuleBase {
       }
     })()
     this.mcpStartupPromise = task
+  }
+
+  /**
+   * worker implementation（CLI 工具探活）在 register() 后后台并发执行，**不 await**。
+   *
+   * constructor 里的 seedDesired() 已同步开放 builtin；CLI detect 需要起子进程探活，
+   * 放在 onStart() 会推迟 Agent 注册与 Admin cutover。这里调用 refresh() 而非重放
+   * initialUnifiedConfig，避免 register() 刚拉到新 revision 时被 stale 拒绝。
+   */
+  startWorkerImplementationDetection(): void {
+    if (this.runtimeClosing || this.workerImplDetectionPromise) return
+    const task = (async () => {
+      try {
+        await this.activationRegistry.refresh()
+      } catch (error) {
+        console.warn(
+          `[${this.config.moduleId}] background worker implementation detect failed:`,
+          error instanceof Error ? error.message : String(error),
+        )
+      } finally {
+        this.workerImplDetectionPromise = undefined
+      }
+    })()
+    this.workerImplDetectionPromise = task
   }
 
   /**
