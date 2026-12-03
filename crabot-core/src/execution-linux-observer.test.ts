@@ -88,6 +88,22 @@ describe('Linux native domain observations',()=>{
     if(change==='known_sandbox')f.record.sandbox_id='80000000-0000-4000-8000-000000000001'
     expect(f.observer.inspectPreparation(f.record,f.plan)).toMatchObject({resources_reclaimed:false})
   })
+  it('checks the original empty groups after rollback without losing the bound sandbox identity',()=>{
+    const f=fixture(), sandbox=f.record.sandbox_id!
+    for(const group of [f.domainPath,...Object.values(f.plan.roles).map(role=>role.cgroup_path)]) {
+      f.files.set('/sys/fs/cgroup'+group+'/cgroup.events','populated 0\nfrozen 0')
+      f.files.set('/sys/fs/cgroup'+group+'/memory.current','0')
+    }
+    expect(f.observer.inspectPreparation(f.record,f.plan,sandbox)).toMatchObject({state:'unknown'})
+    f.record.stop_requested=true
+    expect(f.observer.inspectPreparation(f.record,f.plan)).toMatchObject({state:'unknown'})
+    expect(f.observer.inspectPreparation(f.record,f.plan,'80000000-0000-4000-8000-000000000002')).toMatchObject({state:'unknown'})
+    expect(f.observer.inspectPreparation(f.record,f.plan,sandbox)).toMatchObject({
+      state:'stopped',sandbox_id:sandbox,ownership_verified:true,resources_reclaimed:true,
+    })
+    f.files.set('/sys/fs/cgroup'+f.plan.roles.auxiliary.cgroup_path+'/cgroup.events','populated 1\nfrozen 0')
+    expect(f.observer.inspectPreparation(f.record,f.plan,sandbox)).toMatchObject({state:'unknown'})
+  })
   it.each([['memory.max','max'],['memory.max','1048576'],['memory.swap.max','1'],['pids.max','max'],['cpu.max','25000 100000']])('requires the aggregate domain %s in addition to both valid role limits',async(name,value)=>{
     const f=fixture()
     f.files.set('/sys/fs/cgroup'+f.domainPath+'/'+name,value)

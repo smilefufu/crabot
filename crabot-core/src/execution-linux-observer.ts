@@ -135,12 +135,13 @@ export class LinuxExecutionObserver {
     return facts
   }
 
-  /** Only the unique lifecycle owner can establish that no platform POST was attempted. */
-  inspectPreparation(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):ExecutionDomainEvidence {
+  /** Verify the groups after the lifecycle owner confirms preparation or rollback. */
+  inspectPreparation(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan,verifiedRollbackSandboxId?:string):ExecutionDomainEvidence {
     const result=initialEvidence(record)
     try {
       const domain=this.originalDomain(record,plan)
-      if(record.sandbox_id!==null||!emptyGroup(domain))return result
+      if(record.sandbox_id!==(verifiedRollbackSandboxId??null)||verifiedRollbackSandboxId!==undefined&&!record.stop_requested
+        ||!emptyGroup(domain))return result
       const present=[domain]
       for(const role of [plan.roles.work,plan.roles.auxiliary]) {
         try {

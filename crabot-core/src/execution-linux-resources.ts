@@ -245,16 +245,18 @@ export class LinuxExecutionResources implements OpenSandboxResources {
     await this.verifyActiveRoles(record,plan)
     await this.observer.verifySandboxObjects(record,plan,objects)
   }
-  async inspectPreparation(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan) {
+  async inspectPreparation(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan,verifiedRollbackSandboxId?:string) {
     this.root()
     this.originalSlot(record,plan)
+    if(record.sandbox_id!==(verifiedRollbackSandboxId??null)||verifiedRollbackSandboxId!==undefined&&!record.stop_requested)
+      throw new ExecutionControlError('OUTCOME_UNKNOWN')
     await this.assertPreparationIdle(plan)
     if(this.roles(plan).every(role=>this.unitCollected(role)))return this.stoppedEvidence(record)
-    const evidence=this.observer.inspectPreparation(record,plan)
+    const evidence=this.observer.inspectPreparation(record,plan,verifiedRollbackSandboxId)
     return {...evidence,resources_reclaimed:false,resource_floor:null}
   }
-  async disposePreparation(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<void> {
-    const evidence=await this.inspectPreparation(record,plan)
+  async disposePreparation(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan,verifiedRollbackSandboxId?:string):Promise<void> {
+    const evidence=await this.inspectPreparation(record,plan,verifiedRollbackSandboxId)
     if(evidence.state!=='stopped'||!evidence.ownership_verified)throw new ExecutionControlError('OUTCOME_UNKNOWN')
     await this.disposeTemporaryVolumes(record,plan)
   }

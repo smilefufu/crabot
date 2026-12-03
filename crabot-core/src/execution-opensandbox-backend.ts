@@ -24,7 +24,7 @@ export interface OpenSandboxResources {
   inspect(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan,containers:ReadonlyArray<unknown>):Promise<ExecutionDomainEvidence>
   verifySandboxObjects(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<void>
   inspectPreparation(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<ExecutionDomainEvidence>
-  disposePreparation(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<void>
+  disposePreparation(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan,verifiedRollbackSandboxId?:string):Promise<void>
   bridgeSocket(record:ExecutionDomainRecord):string
   waitBridge(record:ExecutionDomainRecord):Promise<void>
   verifyBridgePeer(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan,fd:number):Promise<void>
@@ -141,6 +141,7 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
       const creator=new OpenSandboxCreationJournal(this.plans,plan),creation=creator.load(record).initial
       if(creation.phase==='retired')return this.uncertain(record)
       let preparing=this.preDispatch(record,creation),settled=this.creationSettled(record,creation)
+      let verifiedRollbackSandboxId:string|undefined
       if(creation.version===2&&!preparing) {
         stage='observe_creation'
         const receipt=this.stopReceipt(record,creator,creation,true)
@@ -151,6 +152,7 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
         if(receipt.state==='created'||receipt.state==='rolled_back') {
           if(receipt.state==='rolled_back') {
             await this.assertRollbackObjectsAbsent(record,receipt.sandbox_id)
+            verifiedRollbackSandboxId=receipt.sandbox_id
             preparing=true
           }
           if(record.sandbox_id===null) {
@@ -170,7 +172,7 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
         stage='reconcile_slot'
         await this.resources.reconcile(record,plan)
         stage='dispose_preparation'
-        await this.resources.disposePreparation(record,plan)
+        await this.resources.disposePreparation(record,plan,verifiedRollbackSandboxId)
       } else {
         stage='reconcile_slot'
         if(settled)await this.resources.reconcile(record,plan)

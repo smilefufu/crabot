@@ -147,6 +147,7 @@ describe.skipIf(process.platform==='win32')('trusted OpenSandbox lifecycle assem
     expect(f.platform.sandboxContainers).toHaveBeenCalledWith(f.sandbox)
     expect(f.platform.containers).toHaveBeenCalledWith(f.record.domain_id)
     expect(f.resources.disposePreparation).toHaveBeenCalledOnce()
+    expect(f.resources.disposePreparation).toHaveBeenCalledWith(f.record,f.plan,f.sandbox)
     expect(f.resources.reclaim).toHaveBeenCalledOnce()
     expect(f.platform.createSandbox).not.toHaveBeenCalled()
     expect(f.platform.deleteSandbox).not.toHaveBeenCalled()
@@ -155,6 +156,15 @@ describe.skipIf(process.platform==='win32')('trusted OpenSandbox lifecycle assem
     expect(f.platform.sandboxContainers).toHaveBeenCalledTimes(2)
     await f.backend.retire(f.record)
     expect(fs.existsSync(path.join(f.directory,f.receiptFile))).toBe(false)
+  })
+
+  it('passes the verified rollback identity to cleanup on the original already-bound domain',async()=>{
+    const f=fixture(true);f.persist();f.record.stop_requested=true;f.record.sandbox_id=f.sandbox
+    f.persistReceipt({state:'rolled_back',reason_code:'backend_create_rolled_back',sandbox_id:f.sandbox})
+    await expect(f.backend.stop(f.record)).resolves.toMatchObject({state:'stopped',creation_settled:true,sandbox_id:f.sandbox})
+    expect(f.resources.disposePreparation).toHaveBeenCalledOnce()
+    expect(f.resources.disposePreparation).toHaveBeenCalledWith(f.record,f.plan,f.sandbox)
+    expect(f.platform.deleteSandbox).not.toHaveBeenCalled()
   })
 
   it.each(['containers','sandboxContainers'] as const)('retains a rollback commitment while %s still lists an object',async method=>{
@@ -261,7 +271,7 @@ describe.skipIf(process.platform==='win32')('trusted OpenSandbox lifecycle assem
     const f=fixture();f.prepared.materialize.mockRejectedValueOnce(new Error('mount failed'))
     await expect(f.create()).rejects.toThrow('mount failed')
     expect(await f.backend.stop(f.record)).toMatchObject({state:'stopped',creation_settled:true,resources_reclaimed:false})
-    expect(f.resources.disposePreparation).toHaveBeenCalledWith(f.record,f.plan)
+    expect(f.resources.disposePreparation).toHaveBeenCalledWith(f.record,f.plan,undefined)
     expect(f.platform.containers).not.toHaveBeenCalled();expect(f.platform.deleteSandbox).not.toHaveBeenCalled()
   })
   it('does not observe or dispose preparation while its original Promise is still running',async()=>{
@@ -278,7 +288,7 @@ describe.skipIf(process.platform==='win32')('trusted OpenSandbox lifecycle assem
   it('recovers fully prepared resources for precise cleanup without recreating preparation or a POST',async()=>{
     const f=fixture();f.persist('prepared')
     expect(await f.backend.stop(f.record)).toMatchObject({state:'stopped',creation_settled:true})
-    expect(f.resources.disposePreparation).toHaveBeenCalledWith(f.record,f.plan)
+    expect(f.resources.disposePreparation).toHaveBeenCalledWith(f.record,f.plan,undefined)
     expect(f.resources.prepare).not.toHaveBeenCalled();expect(f.platform.createSandbox).not.toHaveBeenCalled();expect(f.platform.deleteSandbox).not.toHaveBeenCalled()
   })
   it('keeps recovered preparing unsettled without proof that the original creator finished',async()=>{
