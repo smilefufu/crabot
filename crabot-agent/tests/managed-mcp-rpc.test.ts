@@ -216,6 +216,22 @@ describe('Agent stdio through actual Core MCP wiring', () => {
       expect(result.content).toEqual([{ type: 'text', text: 'not-starved' }]);expect(f.stops).not.toHaveBeenCalled()
     } finally { await f.cleanup() }
   })
+  it('reports execution capacity when a sandbox cannot start the requested MCP service', async () => {
+    const call = vi.fn(async (request: AgentMcpRequest) => {
+      if (request.operation === 'open') throw new ExecutionControlError('CAPACITY_WAIT')
+      expect(request.operation).toBe('cancel')
+      return { cancelled: true as const }
+    })
+    const factory = createAgentMcpTransportFactory(call)
+    await expect(factory({ name: 'service', command: 'node' }, { signal: new AbortController().signal })).rejects.toMatchObject({
+      code: 'capacity_wait',
+      message: expect.stringContaining('沙盒工作位'),
+    })
+    expect(call).toHaveBeenCalledTimes(2)
+    const [[open], [cancel]] = call.mock.calls
+    expect(open).toMatchObject({ operation: 'open' })
+    expect(cancel).toMatchObject({ operation: 'cancel', preparation_id: open.operation === 'open' && open.preparation_id })
+  })
   it('cancels an unclaimed original service when its open reply is lost', async () => {
     const f = await fixture(true)
     try {
