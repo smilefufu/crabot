@@ -1,3 +1,4 @@
+import { NON_AGENT_CRABOT_SKILL_NAMES } from 'crabot-shared'
 import { isStandardComputerUse } from '../agent/computer-use-owner.js'
 import { createGuidanceMcpServerConfig, GUIDANCE_MCP_SERVER_NAME } from '../guidance/worker-bridge.js'
 import path from 'node:path'
@@ -26,10 +27,7 @@ export const REQUIRED_MAINLINE_WORKER_SKILL_NAMES = [
   'tmp-page',
 ] as const
 
-export const NON_AGENT_CRABOT_SKILL_NAMES: ReadonlySet<string> = new Set([
-  'memory-graph-linking',
-  'crabot-cli',
-])
+export { NON_AGENT_CRABOT_SKILL_NAMES }
 
 /** Remove Crabot-internal workflows that are not an Agent Skill from a catalog. */
 export function filterNonAgentCrabotSkills(
