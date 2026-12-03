@@ -460,6 +460,74 @@ describe('durable bounded native resource supervisor', () => {
     expect(objects.verifyHelperLaunch).toHaveBeenCalledTimes(2)
     expect(f.commands.filter(call=>call.file==='/usr/bin/systemd-run')).toHaveLength(1)
   })
+
+  it.each([false, true])('waits for an already dispatched helper before retiring a prepared work reclaim, original changed %s', async changed => {
+    const f = fixture('reclaim'), control = f.control()
+    f.policy.max_in_flight = 2
+    f.files.set(control.group + '/memory.current', String(control.slot.parent.memory_bytes + 4096))
+    let release: (() => void) | undefined
+    const execute = vi.mocked(execFile).getMockImplementation() as unknown as (
+      file: string, args: string[], options: unknown, callback: (error: Error | null, stdout: string, stderr: string) => void,
+    ) => void
+    vi.mocked(execFile).mockImplementation(((file: string, args: string[], options: unknown, callback: Parameters<typeof execute>[3]) => {
+      if (file === '/usr/bin/systemd-run' && args.at(-1)?.includes('/core-operation-') && !release) {
+        release = () => execute(file, args, options, callback)
+        return
+      }
+      execute(file, args, options, callback)
+    }) as typeof execFile)
+    const objects = {
+      inventory: vi.fn(), verify: vi.fn(async () => {}), recoverIdleHelperCache: vi.fn(async () => false),
+      verifyHelperLaunch: vi.fn((pending: readonly string[]) => {
+        if (pending.length) throw new ExecutionControlError('CAPACITY_WAIT')
+      }),
+    }
+    const supervisor = f.open(undefined, objects as unknown as LinuxExecutionObjectCapacity)
+    const inFlight = supervisor.prepareControl(control.slot.baseline_id)
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'))
+    const stopping = supervisor.run(f.record, 'reclaim').catch(error => error)
+    try {
+      await vi.waitFor(() => expect(objects.verifyHelperLaunch).toHaveBeenCalledTimes(2))
+      expect(f.json(f.dispatchFile).phase).toBe('prepared')
+      expect(objects.recoverIdleHelperCache).not.toHaveBeenCalled()
+      expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(0)
+      if (changed) f.slot.lease!.lease_id = 'c0000000-0000-4000-8000-000000000002'
+    } finally {
+      release!()
+      await inFlight
+    }
+    const result = await stopping
+    if (changed) expect(result).toHaveProperty('code', 'OUTCOME_UNKNOWN')
+    else {
+      expect(result).toMatchObject({ state: 'sealed' })
+      expect(f.json(f.dispatchFile).phase).toBe('retired')
+    }
+    expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(changed ? 1 : 2)
+  })
+
+  it('keeps an unresolved prior helper and retires a new unissued reclaim when the bounded wait ends', async () => {
+    const f = fixture('reclaim'), control = f.control()
+    f.policy.max_in_flight = 2
+    f.files.set(control.group + '/memory.current', String(control.slot.parent.memory_bytes + 4096))
+    f.mode('lost-start')
+    const objects = {
+      inventory: vi.fn(), verify: vi.fn(async () => {}), recoverIdleHelperCache: vi.fn(async () => false),
+      verifyHelperLaunch: vi.fn((pending: readonly string[]) => {
+        if (pending.length) throw new ExecutionControlError('CAPACITY_WAIT')
+      }),
+    }
+    const supervisor = f.open(undefined, objects as unknown as LinuxExecutionObjectCapacity)
+    await expect(supervisor.prepareControl(control.slot.baseline_id)).rejects.toThrow('OUTCOME_UNKNOWN')
+    const waiting = supervisor.run(f.record, 'reclaim').catch(error => error)
+    await vi.waitFor(() => expect(objects.verifyHelperLaunch).toHaveBeenCalledTimes(2))
+    expect(f.json(f.dispatchFile).phase).toBe('prepared')
+    await expect(waiting).resolves.toHaveProperty('code', 'CAPACITY_WAIT')
+    expect(f.json(f.dispatchFile)).toMatchObject({ phase: 'retired', helper_invocation_id: null, observed_result: null })
+    expect(f.json(control.dispatchFile).phase).toBe('dispatching')
+    expect(objects.recoverIdleHelperCache).not.toHaveBeenCalled()
+    expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(1)
+  })
+
   it('retires an undispatched preparation when capacity is still unavailable after recovery',async()=>{
     const f=fixture(),objects={inventory:vi.fn(),verify:vi.fn(async()=>{}),
       verifyHelperLaunch:vi.fn(()=>{throw new ExecutionControlError('CAPACITY_WAIT')}),

@@ -24,6 +24,8 @@ const unknown = (): never => { throw new ExecutionControlError('OUTCOME_UNKNOWN'
 const serviceResults = ['success', 'resources', 'protocol', 'timeout', 'exit-code', 'signal', 'core-dump', 'watchdog', 'start-limit-hit', 'oom-kill']
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 const controlRetirementMs = 90000
+const helperRetirementWaitMs = 2500
+const helperRetirementPollMs = 100
 
 function exists(file: string): boolean {
   try { fs.lstatSync(file);return true } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;throw error }
@@ -464,15 +466,25 @@ export class LinuxExecutionResourceSupervisor {
       await objects?.verify('helper')
       assertPrepared()
       if(objects) {
-        const pending=()=>[...this.dispatches.values()].filter(item=>item.value.phase==='dispatching')
-          .map(item=>item.value.request.helper.unit)
-        try { objects.verifyHelperLaunch(pending()) }
-        catch(error) {
-          if(!(error instanceof ExecutionControlError)||error.code!=='CAPACITY_WAIT'
-            ||!await objects.recoverIdleHelperCache(pending()))throw error
-          await objects.verify('helper')
-          assertPrepared()
-          objects.verifyHelperLaunch(pending())
+        let waited = false, recovered = false
+        for (;;) {
+          const active = [...this.dispatches.values()].filter(item => item.value.phase === 'dispatching' || item.value.phase === 'confirmed')
+          const pending = active.filter(item => item.value.phase === 'dispatching').map(item => item.value.request.helper.unit)
+          try {
+            objects.verifyHelperLaunch(pending)
+            break
+          } catch (error) {
+            if (!(error instanceof ExecutionControlError) || error.code !== 'CAPACITY_WAIT') throw error
+            if (request.kind === 'reclaim' && active.length && !waited && !recovered) {
+              waited = true
+              if (!await this.waitForHelperRetirement(active)) throw error
+            } else {
+              if (recovered || !await objects.recoverIdleHelperCache(active.map(item => item.value.request.helper.unit))) throw error
+              recovered = true
+            }
+            await objects.verify('helper')
+            assertPrepared()
+          }
         }
       }
     } catch(error) {
@@ -493,6 +505,16 @@ export class LinuxExecutionResourceSupervisor {
       '--property=StandardOutput=null', '--property=StandardError=journal',
       '--property=UnsetEnvironment=NODE_OPTIONS NODE_PATH LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT',
       '--', this.policy.node_path, this.policy.program_path, path.join(this.state, (request.kind === 'reclaim_control' ? 'core' : 'slot') + '-operation-' + slot.baseline_id + '.json')])
+  }
+
+  private async waitForHelperRetirement(prior: ReadonlyArray<Dispatch>): Promise<boolean> {
+    const deadline = performance.now() + helperRetirementWaitMs
+    while (prior.some(item => item.value.phase !== 'retired')) {
+      this.writable()
+      if (performance.now() >= deadline) return false
+      await pause(helperRetirementPollMs)
+    }
+    return true
   }
 
   private async confirmAndRetire(record: ExecutionDomainRecord, dispatch: Dispatch<LinuxExecutionResourceOperationRecord>, facts: Map<string, string>): Promise<LinuxExecutionResourceOperationResult> {
