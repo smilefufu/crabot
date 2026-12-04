@@ -173,6 +173,7 @@
 - macOS ARM64 26.4.1 调用了实际 LocalAuthentication。无交互请求与已失效请求均未通过，本人确认和绑定本次关闭操作仍待验收。
 - 外部 CLI 的 [tmux 离线材料](crabot-docs/superpowers/specs/2026-12-04-work-image-tmux-material-design.md)已接入两架构构建器。P75 验证固定 execd 的实际 PTY、UTF-8 粘贴、单独提交键、缩放和退出；P76 用 ARM64 实际镜像层验证固定 tmux、私有依赖、本人 socket 与真实终端输入。停止后两原进程退出、测试组清空，原 socket 文件在核验后清理。Work 构建 5 项与发行安装 54 项回归通过。外部 Worker 正式接线和 AMD64 原生资格继续推进。
 - [工作域内终端](crabot-docs/superpowers/specs/2026-12-04-managed-worker-terminal-carrier-design.md)使用固定 tmux 和有界终端帧。ARM64 P77 两个 UID 并行观察真实盘面、光标、中文多行和分开的提交、中断键。直接启动保留实际 CLI 的 pane 身份，两个原终端退出并清空受限测试组。目录越界、序号错误和首帧超时均通过。Shared 2 项、Core 97 项、tmux 40 项定向回归通过。正式外部 Worker 的任务准入、整域回收及其他平台待验收。
+- Core 的终端接线使用原任务工作区和受限工作额度，只在等待回执时轮询。派发前复核授权，断连、回执不匹配或整域退出未确认时保留结果未知。Shared 3 项和 Core 156 项定向回归通过，Core、Agent 类型检查通过。外部 Worker 的授权入口、私有运行目录及 CLI 实机验收继续推进。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）
 

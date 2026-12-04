@@ -2,11 +2,12 @@ import type { Readable } from 'node:stream'
 import { TextDecoder } from 'node:util'
 import { EXECUTION_WORKLOAD_MAX_BODY_BYTES, parseExecutionWorkloadRequest, type ExecutionWorkloadRequest } from './execution-workload.js'
 
-export type ExecutionTerminalRequest = { id: number } & (
+export type ExecutionTerminalOperation =
   | { operation: 'start'; workload: Extract<ExecutionWorkloadRequest, { version: 1 }> }
   | { operation: 'read' | 'enter' | 'interrupt' | 'stop' }
   | { operation: 'paste'; text: string }
-)
+
+export type ExecutionTerminalRequest = { id: number } & ExecutionTerminalOperation
 
 export interface ExecutionTerminalViewport {
   text: string
@@ -28,8 +29,7 @@ const nonTextControl = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]|\r
 
 export function parseExecutionTerminalRequest(bytes: Buffer): ExecutionTerminalRequest {
   try {
-    if (bytes.length < 1 || bytes.length > maxBodyBytes) throw invalid()
-    const input = JSON.parse(utf8.decode(bytes)) as Partial<ExecutionTerminalRequest>
+    const input = decodeTerminalBody(bytes) as Partial<ExecutionTerminalRequest>
     if (!input || typeof input.id !== 'number' || !Number.isSafeInteger(input.id) || input.id <= 0) throw invalid()
     const id = input.id
     const keys = Object.keys(input).sort().join(',')
@@ -55,6 +55,45 @@ export function parseExecutionTerminalRequest(bytes: Buffer): ExecutionTerminalR
     }
   } catch { throw invalid() }
   throw invalid()
+}
+
+export function parseExecutionTerminalResponse(bytes: Buffer, request: ExecutionTerminalRequest): ExecutionTerminalResponse {
+  try {
+    const value = decodeTerminalBody(bytes)
+    if (fields(value, 'error,id,ok') && value.id === request.id && value.ok === false
+      && (value.error === 'INVALID_REQUEST' || value.error === 'NOT_READY' || value.error === 'OUTCOME_UNKNOWN')) {
+      return { id: request.id, ok: false, error: value.error }
+    }
+    if (!fields(value, 'id,ok,result') || value.id !== request.id || value.ok !== true) throw invalid()
+    const result = value.result
+    if (request.operation === 'read') {
+      if (!fields(result, 'viewport') || !fields(result.viewport, 'alive,cursor,styled_text,text')) throw invalid()
+      const { text, styled_text, cursor, alive } = result.viewport
+      if (typeof text !== 'string' || Buffer.from(text).toString('utf8') !== text
+        || typeof styled_text !== 'string' || Buffer.from(styled_text).toString('utf8') !== styled_text
+        || typeof alive !== 'boolean' || !fields(cursor, 'x,y')
+        || !isCoordinate(cursor.x) || !isCoordinate(cursor.y)) throw invalid()
+      return { id: request.id, ok: true, result: { viewport: { text, styled_text, cursor: { x: cursor.x, y: cursor.y }, alive } } }
+    }
+    const field = request.operation === 'start' ? 'started' : request.operation === 'stop' ? 'retired' : 'accepted'
+    if (!fields(result, field) || result[field] !== true) throw invalid()
+    if (field === 'started') return { id: request.id, ok: true, result: { started: true } }
+    if (field === 'retired') return { id: request.id, ok: true, result: { retired: true } }
+    return { id: request.id, ok: true, result: { accepted: true } }
+  } catch { throw invalid() }
+}
+
+function decodeTerminalBody(bytes: Buffer): unknown {
+  if (bytes.length < 1 || bytes.length > maxBodyBytes) throw invalid()
+  return JSON.parse(utf8.decode(bytes))
+}
+
+function fields(value: unknown, expected: string): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).sort().join(',') === expected
+}
+
+function isCoordinate(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
 
 export function encodeExecutionTerminalFrame(value: ExecutionTerminalRequest | ExecutionTerminalResponse): Buffer {

@@ -129,7 +129,7 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
           program_path: programs.helper, program_sha256: await digest(programs.helper) },
         platform, resources: { installation: { runtime_directory: '/run/crabot-execution-domains', image: profile.image, arch: profile.arch },
           inventory: { account: id => catalog.resources.get(id),
-            profile: id => ['mcp-stdio-v1', 'schedule-script-v1', 'builtin-shell-v1', 'builtin-file-v1'].includes(id) ? profile.workload : undefined } },
+            profile: id => ['mcp-stdio-v1', 'schedule-script-v1', 'builtin-shell-v1', 'builtin-file-v1', 'worker-terminal-v1'].includes(id) ? profile.workload : undefined } },
         admission: profile.admission, wire: profile.wire, state_limits: profile.state_limits }, {
         native, registry, network: { anchor, backend: () => {
           const engine = peer('engine'), server = peer('server'), uplink = peer('uplink')

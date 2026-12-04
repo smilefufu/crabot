@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
 import { Readable } from 'node:stream'
-import { encodeExecutionTerminalFrame, parseExecutionTerminalRequest, readExecutionTerminalFrames } from './execution-terminal.js'
+import { encodeExecutionTerminalFrame, parseExecutionTerminalRequest, parseExecutionTerminalResponse, readExecutionTerminalFrames } from './execution-terminal.js'
 
 const start = { id: 1, operation: 'start' as const, workload: {
   version: 1 as const, argv: ['codex', '多行\n参数'], cwd: '/workspace/task', env: { TERM: 'xterm-256color' },
@@ -36,4 +36,21 @@ test('terminal requests reject extra fields, malformed launch data and invalid f
       for await (const _ of readExecutionTerminalFrames(Readable.from([bytes]))) assert.fail('Ineligible frame')
     }, /INVALID_REQUEST/)
   }
+})
+
+test('terminal responses must match the original request and carry only a valid result', () => {
+  const read = { id: 2, operation: 'read' as const }
+  const viewport = { text: '窗口', styled_text: '\u001b[32m窗口', cursor: { x: 4, y: 1 }, alive: true }
+  const success = { id: 2, ok: true, result: { viewport } }
+  const bytes = (value: unknown) => Buffer.from(JSON.stringify(value))
+  assert.deepEqual(parseExecutionTerminalResponse(bytes(success), read), success)
+  assert.deepEqual(parseExecutionTerminalResponse(bytes({ id: 2, ok: false, error: 'NOT_READY' }), read),
+    { id: 2, ok: false, error: 'NOT_READY' })
+  for (const response of [
+    { ...success, id: 3 }, { ...success, result: { retired: true } },
+    { ...success, result: { viewport: { ...viewport, cursor: { x: -1, y: 1 } } } },
+    { ...success, result: { viewport: { ...viewport, credential: 'private' } } },
+    { id: 2, ok: false, error: 'NOT_READY', result: { viewport } },
+    { id: 2, ok: false, error: 'unknown detail from Work' },
+  ]) assert.throws(() => parseExecutionTerminalResponse(bytes(response), read), /INVALID_REQUEST/)
 })

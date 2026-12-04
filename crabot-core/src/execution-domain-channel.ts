@@ -33,6 +33,7 @@ export class ExecutionDomainChannel {
   private scheduled = false
   private outputTimer?: NodeJS.Timeout
   private outputPollMs: number
+  private outputReadEnabled = true
   private waitingForReadCapacity = false
   private ended = false
   private observedExit: number | null = null
@@ -42,7 +43,7 @@ export class ExecutionDomainChannel {
   private closing?: Promise<void>
 
   private constructor(private readonly client: Client, private readonly owner: ExecutionResourceOwner,
-    private readonly creation: Creation, private readonly limits: Limits) {
+    private readonly creation: Creation, private readonly limits: Limits, private readonly verifyInput?: () => void) {
     this.outputPollMs = limits.pollMs
     this.stdout = new DomainOutput(limits.outputBytes, () => this.scheduleRead())
     this.stderr = new DomainOutput(limits.outputBytes, () => this.scheduleRead())
@@ -56,7 +57,7 @@ export class ExecutionDomainChannel {
   }
 
   static async open(client: Client, owner: ExecutionResourceOwner, creation: Creation, launch: ExecutionWorkloadRequest, limits: Limits, signal?: AbortSignal,
-    onPreparing?: (channel: ExecutionDomainChannel) => void): Promise<ExecutionDomainChannel> {
+    onPreparing?: (channel: ExecutionDomainChannel) => void, verifyInput?: () => void): Promise<ExecutionDomainChannel> {
     let channel: ExecutionDomainChannel | undefined, timer: NodeJS.Timeout | undefined, cancel: (() => void) | undefined
     try {
       if (signal?.aborted) throw new ExecutionControlError('NOT_READY')
@@ -69,7 +70,7 @@ export class ExecutionDomainChannel {
       let frame: Buffer
       try { frame = encodeExecutionWorkloadRequest(launch) } catch { throw new ExecutionControlError('INVALID_REQUEST') }
       if (frame.length > limits.inputBytes) throw new ExecutionControlError('CAPACITY_WAIT')
-      channel = new ExecutionDomainChannel(client, { ...owner }, structuredClone(verifiedCreation), { ...limits })
+      channel = new ExecutionDomainChannel(client, { ...owner }, structuredClone(verifiedCreation), { ...limits }, verifyInput)
       const current = channel
       onPreparing?.(current)
       // Only preparation owns this signal; published service cancellation is separate.
@@ -109,6 +110,14 @@ export class ExecutionDomainChannel {
 
   /** Serializes only short fresh proofs, not MCP/business requests; one private writer slot is reserved. */
   assertCurrent = (): Promise<void> => this.verify(false)
+
+  /** For request/reply payloads that cannot produce meaningful unsolicited output. */
+  setOutputReadEnabled(enabled: boolean): void {
+    if (this.outputReadEnabled === enabled) return
+    this.outputReadEnabled = enabled
+    if (enabled) this.scheduleRead()
+    else if (!this.waitingForReadCapacity) this.clearOutputTimer()
+  }
 
   /** Withdraw queued and future input without claiming exit or issuing a service stop. */
   revokeInput(): void { this.fail(new ExecutionControlError('STALE_INSTANCE')) }
@@ -207,6 +216,7 @@ export class ExecutionDomainChannel {
     for (let position = 0; position < bytes.length; position += 32768) {
       await this.verify(true)
       this.openForInput()
+      this.verifyInput?.()
       if (!Number.isSafeInteger(this.sequence + 1)) throw new ExecutionControlError('OUTCOME_UNKNOWN')
       const sequence = ++this.sequence
       const result = await this.call({ method: 'write_input', domain_id: this.domain!.domain_id, input_sequence: sequence,
@@ -222,16 +232,16 @@ export class ExecutionDomainChannel {
   }
 
   private scheduleRead(): void {
-    if (this.scheduled || this.outputTimer || this.phase !== 'open' || this.ended) return
+    if (!this.outputReadEnabled || this.scheduled || this.outputTimer || this.phase !== 'open' || this.ended) return
     this.scheduled = true
     queueMicrotask(() => { this.scheduled = false; void this.readOutput() })
   }
 
   private async readOutput(): Promise<void> {
-    if (this.pumping || this.phase !== 'open' || this.ended) return
+    if (!this.outputReadEnabled || this.pumping || this.phase !== 'open' || this.ended) return
     this.pumping = true
     try {
-      while (this.phase === 'open' && !this.ended) {
+      while (this.outputReadEnabled && this.phase === 'open' && !this.ended) {
         const maximum = Math.min(32768, this.limits.outputBytes - this.stdout.readableLength - this.stderr.readableLength)
         if (maximum <= 0) return
         let result: ExecutionControlResult
@@ -259,7 +269,7 @@ export class ExecutionDomainChannel {
         }
         if (output.eof) { this.ended = true; this.stdout.push(null); this.stderr.push(null); return }
         if (!output.chunks.length) {
-          this.deferOutput(this.outputPollMs)
+          if (this.outputReadEnabled) this.deferOutput(this.outputPollMs)
           this.outputPollMs = Math.min(maxIdlePollMs, this.outputPollMs * 2)
           return
         }

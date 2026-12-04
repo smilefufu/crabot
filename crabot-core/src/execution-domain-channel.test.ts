@@ -31,8 +31,8 @@ function fixture() {
     }
   })
   const client = { call, close: vi.fn() } as unknown as Client
-  const open = async (profile = limits, signal?: AbortSignal) => {
-    const channel = await ExecutionDomainChannel.open(client, owner, create, launch, profile, signal)
+  const open = async (profile = limits, signal?: AbortSignal, verifyInput?: () => void) => {
+    const channel = await ExecutionDomainChannel.open(client, owner, create, launch, profile, signal, undefined, verifyInput)
     channels.push(channel)
     return channel
   }
@@ -73,6 +73,52 @@ describe('Core owned-domain byte channel', () => {
     expect(bytes.readUInt32BE()).toBe(bytes.length - 4)
     expect(channel.stdin.writableObjectMode).toBe(false)
     expect(count(f, 'read_output')).toBe(0)
+  })
+
+  it('checks the operation authorization again after the last async proof and before writing to Root', async () => {
+    const f = fixture(), original = f.call.getMockImplementation()!
+    let authorized = true
+    const channel = await f.open(limits, undefined, () => {
+      if (!authorized) throw new ExecutionControlError('STALE_INSTANCE')
+    })
+    f.call.mockImplementation(async request => {
+      const result = await original(request)
+      if (request.method === 'get_domain') authorized = false
+      return result
+    })
+    await expect(write(channel, Buffer.from('withdrawn input'))).rejects.toHaveProperty('code', 'STALE_INSTANCE')
+    expect(writes(f)).toHaveLength(1)
+    await channel.close()
+    expect(count(f, 'stop_domain')).toBe(1)
+  })
+
+  it('leaves an idle request/reply domain free of polling and resumes from its original cursor', async () => {
+    const f = fixture(), channel = await f.open()
+    fakeClock()
+    channel.setOutputReadEnabled(false)
+    channel.stdout.resume(); channel.stderr.resume()
+    await vi.advanceTimersByTimeAsync(2200)
+    expect(count(f, 'read_output')).toBe(0)
+    const seen: Buffer[] = []
+    channel.stdout.on('data', bytes => seen.push(bytes))
+    f.setOutput({ chunks: [{ offset: 0, stream: 'stdout', data_base64: 'YQ==' }], next_offset: 1, eof: false, exit_code: null })
+    const original = f.call.getMockImplementation()!
+    f.call.mockImplementation(async request => {
+      const response = await original(request)
+      if (request.method === 'read_output') {
+        f.setOutput({ chunks: [], next_offset: 1, eof: false, exit_code: null })
+        if (request.offset === 0) channel.setOutputReadEnabled(false)
+      }
+      return response
+    })
+    channel.setOutputReadEnabled(true)
+    await vi.advanceTimersByTimeAsync(2200)
+    expect(seen.map(value => value.toString())).toEqual(['a'])
+    expect(count(f, 'read_output')).toBe(1)
+    channel.setOutputReadEnabled(true)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(f.call.mock.calls.at(-1)?.[0]).toMatchObject({ method: 'read_output', offset: 1 })
+    channel.setOutputReadEnabled(false)
   })
 
   it('does not create or send business data if the original owner is not ready', async () => {

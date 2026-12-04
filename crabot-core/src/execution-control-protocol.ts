@@ -15,7 +15,7 @@ const invalid = (): never => { throw new ExecutionControlError('INVALID_REQUEST'
 type DomainCreation = Omit<ExecutionControlCreateRequest, 'version' | 'id' | 'generation' | 'method'>
 
 export const profileUsesTaskWorkspace = (profile: unknown): boolean =>
-  profile === 'builtin-shell-v1' || profile === 'builtin-file-v1'
+  profile === 'builtin-shell-v1' || profile === 'builtin-file-v1' || profile === 'worker-terminal-v1'
 
 export function parseExecutionDomainCreation(value: unknown): DomainCreation {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return invalid()
