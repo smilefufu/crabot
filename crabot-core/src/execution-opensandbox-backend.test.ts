@@ -7,6 +7,7 @@ import { ExecutionOpenSandboxBackend, type OpenSandboxResources } from './execut
 import { ExecutionBridgeClient } from './execution-bridge-client.js'
 import { PrivateExecutionJournal } from './private-execution-journal.js'
 import { OpenSandboxCreationJournal } from './execution-opensandbox-creation.js'
+import { ExecutionControlError } from './execution-control-protocol.js'
 import type { ExecutionOpenSandboxClient } from './execution-opensandbox-client.js'
 import type { OpenSandboxExecutionPlan } from './execution-opensandbox-types.js'
 import type { ExecutionDomainEvidence, ExecutionDomainRecord } from './execution-domain-types.js'
@@ -272,6 +273,27 @@ describe.skipIf(process.platform==='win32')('trusted OpenSandbox lifecycle assem
     }})
     await expect(f.create()).rejects.toThrow('preparation failed')
     expect(f.platform.createSandbox).not.toHaveBeenCalled()
+  })
+  it('distinguishes capacity rejection during preparation from capacity blocking the original stop',async()=>{
+    const f=fixture(),warning=vi.spyOn(console,'warn').mockImplementation(()=>{})
+    const capacity=new ExecutionControlError('CAPACITY_WAIT')
+    capacity.message='private fixture data'
+    f.prepared.materialize.mockRejectedValueOnce(capacity)
+    await expect(f.create()).rejects.toBe(capacity)
+    expect(f.platform.createSandbox).not.toHaveBeenCalled()
+
+    const stopping:ExecutionDomainRecord={...f.record,state:'unknown',stop_requested:true}
+    vi.mocked(f.resources.reclaim).mockRejectedValueOnce(capacity)
+    await expect(f.backend.stop(stopping)).rejects.toBe(capacity)
+    expect(warning).toHaveBeenCalledTimes(2)
+    expect(warning).toHaveBeenNthCalledWith(1,expect.stringContaining(
+      'domain='+f.record.domain_id+' stage=prepare_resources code=CAPACITY_WAIT'))
+    expect(warning).toHaveBeenNthCalledWith(2,expect.stringContaining(
+      'domain='+f.record.domain_id+' stage=reclaim_slot code=CAPACITY_WAIT'))
+    for(const [message] of warning.mock.calls) {
+      expect(message).toContain('辅助进程组')
+      expect(message).not.toContain(capacity.message)
+    }
   })
   it('does not inherit a prior unknown POST when a duplicate create collides with its journal',async()=>{
     const f=fixture();f.persist('dispatching')

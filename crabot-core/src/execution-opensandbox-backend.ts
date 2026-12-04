@@ -37,12 +37,16 @@ interface Creation {active:boolean;owned:boolean;attempted:boolean;settled:boole
 type StopStage='verify_plan'|'observe_creation'|'observe_preparation'|'reconcile_slot'|'dispose_preparation'
   |'verify_created_sandbox'|'delete_sandbox'|'observe_exit'|'dispose_volumes'|'reclaim_slot'|'retire_slot'
 
-function reportUnsettledStop(record:ExecutionDomainRecord,stage:StopStage,error?:unknown):void {
+function reportDomainDiagnostic(record:ExecutionDomainRecord,stage:StopStage|'prepare_resources',error?:unknown):void {
   const code=error instanceof ExecutionControlError&&controlErrorCode(error.code)?error.code:'OUTCOME_UNKNOWN'
   const domain=controlUuid(record.domain_id)?record.domain_id:'unknown'
+  const capacityHint='请检查原工作位和辅助进程组的对象容量。'
   const hint=stage==='observe_creation'?'请管理员检查专用 OpenSandbox 和原创建回执，待原结果可核验后重试停止。'
-    :stage==='retire_slot'?'请检查原工作位和辅助进程组的对象容量，再重试原实例的停止。':'请核对原停止记录和实际资源状态。'
-  const message=stage==='retire_slot'?'原工作位尚未完成归还。':'工作域停止尚未确认。'
+    :stage==='prepare_resources'?capacityHint+'容量恢复后，核对原域和额度状态。'
+    :stage==='retire_slot'||(stage==='reclaim_slot'&&code==='CAPACITY_WAIT')?capacityHint+'容量恢复后，重试原实例的停止。'
+    :'请核对原停止记录和实际资源状态。'
+  const message=stage==='prepare_resources'?'工作域准备遇到容量等待。'
+    :stage==='retire_slot'?'原工作位尚未完成归还。':'工作域停止尚未确认。'
   try {
     console.warn('[crabot-execution] '+message+'domain='+domain+' stage='+stage+' code='+code+'。'+hint)
   } catch { /* Diagnostic output does not determine settlement. */ }
@@ -84,7 +88,11 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
         const journal=creator.initialize(server),stage=journal.initial
         creation.owned=true
         begin()
-        await prepared.materialize(record,plan)
+        try { await prepared.materialize(record,plan) }
+        catch(error) {
+          if(error instanceof ExecutionControlError&&error.code==='CAPACITY_WAIT')reportDomainDiagnostic(record,'prepare_resources',error)
+          throw error
+        }
         journal.write({...stage,phase:'prepared'})
         this.assertOpen()
         if(!context.isCurrent())throw new ExecutionControlError('STALE_INSTANCE')
@@ -147,7 +155,7 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
         stage='observe_creation'
         const receipt=this.stopReceipt(record,creator,creation,true)
         if(!receipt) {
-          reportUnsettledStop(record,stage)
+          reportDomainDiagnostic(record,stage)
           return this.uncertain(record)
         }
         if(receipt.state==='created'||receipt.state==='rolled_back') {
@@ -167,7 +175,7 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
       }
       if(preparing) {
         if(!settled) {
-          reportUnsettledStop(record,'observe_preparation')
+          reportDomainDiagnostic(record,'observe_preparation')
           return this.uncertain(record)
         }
         stage='reconcile_slot'
@@ -186,7 +194,7 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
         stage='observe_exit'
         const evidence=await this.observe(record)
         if(evidence.state!=='stopped'||!evidence.creation_settled||!evidence.ownership_verified) {
-          reportUnsettledStop(record,stage)
+          reportDomainDiagnostic(record,stage)
           return evidence
         }
         // A pending observer must settle before its late connection can be disposed.
@@ -198,7 +206,7 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
       stage='reclaim_slot'
       return {...await this.resources.reclaim(record,plan),creation_settled:true}
     } catch(error) {
-      reportUnsettledStop(record,stage,error)
+      reportDomainDiagnostic(record,stage,error)
       throw error
     }
   }
@@ -216,7 +224,7 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
     }
     try { await this.resources.retire(record,plan) }
     catch(error) {
-      reportUnsettledStop(record,'retire_slot',error)
+      reportDomainDiagnostic(record,'retire_slot',error)
       throw error
     }
     receipt?.remove()
