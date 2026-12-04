@@ -45,6 +45,7 @@ describe('installed catalog recovery from original SQL facts', () => {
       expect(result.work_slots.map(s => s.identity.cgroup_inode).sort()).toEqual(['124', '125'])
       expect(result.resources.get(f.plan.instance_id)?.workspaces.get('default')).toEqual({
         path: '/run/crabot-execution-workspaces/' + f.plan.instance_id, volume: '/run/crabot-execution-workspaces' })
+      expect(result.resources.get(f.plan.instance_id)?.workerRuntimeRoot).toBe(f.account.data_dir + '/agent/worker-runtime')
       expect(digest(f.file)).toBe(before)
     } finally { f.store.close() }
   })

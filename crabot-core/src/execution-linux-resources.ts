@@ -3,6 +3,7 @@ import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { isExecutionTaskWorkspaceBinding, type WorkerProcessIdentity } from 'crabot-shared'
+import { isExecutionWorkerRuntimeBinding, type ExecutionWorkerRuntimeBinding } from 'crabot-shared/dist/execution-terminal.js'
 import type { ExecutionControlContext } from './execution-control-dispatch.js'
 import type { ExecutionControlCreateRequest, ExecutionTaskWorkspaceBinding } from './execution-control-types.js'
 import type { ExecutionDomainEvidence, ExecutionDomainRecord } from './execution-domain-types.js'
@@ -35,6 +36,7 @@ export interface LinuxExecutionAccount {
   parent:ExecutionBackendRoleLimit
   workspaces:ReadonlyMap<string,LinuxExecutionWorkspace>
   taskWorkspacesRoot?:string
+  workerRuntimeRoot?:string
 }
 interface LinuxExecutionInventory {
   account(instance_id:string):LinuxExecutionAccount|undefined
@@ -145,11 +147,21 @@ export class LinuxExecutionResources implements OpenSandboxResources {
     const workspace=account.workspaces.get(request.workspace_id)
     if(!workspace)throw new ExecutionControlError('UNAUTHORIZED')
     const binding=request.task_workspace
+    const runtimeBinding=request.worker_runtime
     if (profileUsesTaskWorkspace(request.profile_id) !== (binding !== undefined)
       || binding && (!isExecutionTaskWorkspaceBinding(binding) || request.workspace_id !== 'default' || !account.taskWorkspacesRoot)) {
       throw new ExecutionControlError('UNAUTHORIZED')
     }
+    if ((request.profile_id === 'worker-terminal-v1') !== (runtimeBinding !== undefined)
+      || runtimeBinding && (!binding || !isExecutionWorkerRuntimeBinding(runtimeBinding) || !account.workerRuntimeRoot)) {
+      throw new ExecutionControlError('UNAUTHORIZED')
+    }
     const task = binding && { ...binding }
+    const workerRuntime = task && runtimeBinding && { workerId: task.worker_id, binding: { ...runtimeBinding } }
+    const anchors = (domain: string) => ({
+      task: task && this.taskWorkspaceMount(account, task, this.taskWorkspaceTarget(domain, task)),
+      workerRuntime: workerRuntime && this.workerRuntimeMount(account, domain, workerRuntime.workerId, workerRuntime.binding),
+    })
     this.workspace(account,workspace)
     this.role(account.parent)
     for(const role of [profile.work,profile.auxiliary]) {
@@ -169,7 +181,7 @@ export class LinuxExecutionResources implements OpenSandboxResources {
       ||slot.parent.pids+aggregate.pids>parent.pids||aggregate.nano_cpus>slot.parent.nano_cpus)throw new ExecutionControlError('NOT_READY')
     this.reservations.add(slot.baseline_id)
     let released=false
-    let workspaceTarget: string | undefined
+    const anchorTargets = new Set<string>()
     const current=(record:ExecutionDomainRecord)=>{
       this.root()
       if(released||!this.reservations.has(slot.baseline_id))throw new ExecutionControlError('NOT_READY')
@@ -177,16 +189,17 @@ export class LinuxExecutionResources implements OpenSandboxResources {
     }
     const scope:PreparationScope={pending:0,uncertain:false}
     return {resources:{memory_bytes:work.memory_bytes+auxiliary.memory_bytes,pids:work.pids+auxiliary.pids},
-      preparationSettled:()=>scope.pending===0&&!scope.uncertain&&(!workspaceTarget||linuxExecutionWorkspaceAnchorSettled(workspaceTarget)),
+      preparationSettled:()=>scope.pending===0&&!scope.uncertain&&[...anchorTargets].every(linuxExecutionWorkspaceAnchorSettled),
       releasePreparation:()=>{if(!released){released=true;this.reservations.delete(slot.baseline_id)}},plan:record=>{
       current(record)
       this.workspace(account,selected);this.role(parent)
       const domain=this.directory(record)
-      const taskMount = task && this.taskWorkspaceMount(account, task, this.taskWorkspaceTarget(domain, task))
-      if (taskMount) {
+      const { task: taskMount, workerRuntime: runtimeMount } = anchors(domain)
+      for (const anchor of [taskMount, runtimeMount]) {
+        if (!anchor) continue
         // The per-domain target is created only in materialize, after the plan is persisted.
-        verifyLinuxExecutionWorkspaceSource({ ...taskMount, target: domain }, () => current(record))
-        workspaceTarget = taskMount.target
+        verifyLinuxExecutionWorkspaceSource({ ...anchor, target: domain }, () => current(record))
+        anchorTargets.add(anchor.target)
       }
       const io=path.join(domain,'io'),runtime=path.join(domain,'runtime')
       const unit=slot.parent.parent.slice(0,-6)+'-'+record.domain_id.replace(/-/g,'')
@@ -201,7 +214,8 @@ export class LinuxExecutionResources implements OpenSandboxResources {
         env:{HOME:'/var/empty',PATH:'/opt/crabot-runtime/bin:/usr/local/bin:/usr/bin:/bin',LANG:'C.UTF-8',EXECD_INIT:'1',EXECD_ENVS:'/tmp/crabot-execd.env',
           EXECD_ACCESS_TOKEN:execdToken,CRABOT_EXECD_TOKEN:execdToken,CRABOT_DOMAIN_ID:record.domain_id,CRABOT_BRIDGE_TOKEN:token,CRABOT_WORKLOAD_UID:String(uid),CRABOT_WORKLOAD_GID:String(gid)},
         volumes:[volume('workspace',taskMount?.target ?? selected.path,'/workspace'),volume('bridge',path.join(io,'channel'),'/run/crabot-bridge'),
-          volume('passwd',path.join(io,'passwd'),'/etc/passwd',true),volume('group',path.join(io,'group'),'/etc/group',true),volume('runtime',runtime,'/opt/opensandbox')]}
+          volume('passwd',path.join(io,'passwd'),'/etc/passwd',true),volume('group',path.join(io,'group'),'/etc/group',true),volume('runtime',runtime,'/opt/opensandbox'),
+          ...(runtimeMount ? [volume('worker-runtime',runtimeMount.target,'/run/crabot-worker')] : [])]}
       return {version:1,domain_id:record.domain_id,owner,execution_id:record.execution_id,commitment_id:record.commitment_id,request_json:JSON.stringify(body),
         workload_uid:uid,workload_gid:gid,roles:{work:role('work',work),auxiliary:role('auxiliary',auxiliary)}}
     },materialize:async(record,plan)=>{
@@ -236,11 +250,12 @@ export class LinuxExecutionResources implements OpenSandboxResources {
       for(const name of ['passwd','group'])fs.chmodSync(path.join(io,name),0o444)
       // Docker distributes fixed execd into the bounded root-owned runtime before any business input.
       fs.chmodSync(runtime,0o755)
-      if (task) {
+      const { task: taskMount, workerRuntime: runtimeMount } = anchors(domain)
+      for (const anchor of [taskMount, runtimeMount]) {
+        if (!anchor) continue
         current(record)
-        const target = this.taskWorkspaceTarget(domain, task)
-        fs.mkdirSync(target, { mode: 0o700 })
-        await prepareLinuxExecutionWorkspaceAnchor(this.taskWorkspaceMount(account, task, target), () => current(record))
+        fs.mkdirSync(anchor.target, { mode: 0o700 })
+        await prepareLinuxExecutionWorkspaceAnchor(anchor, () => current(record))
       }
       this.verifyStorage(record,plan)
       await this.assertPreparationIdle(plan)
@@ -309,12 +324,13 @@ export class LinuxExecutionResources implements OpenSandboxResources {
     const directory=this.directory(record)
     if(!fs.existsSync(directory))return
     protectedDirectory(directory)
-    const task = this.taskWorkspaceBinding(record, plan)
-    if (task && present(task.target)) {
-      if (observeLinuxExecutionTaskWorkspaceForCleanup(task.target, task.binding)) {
-        await preparationCommand(this.preparationScope(record), '/usr/bin/umount', ['--', task.target])
+    const anchors = [this.workerRuntimeBinding(record, plan), this.taskWorkspaceBinding(record, plan)]
+    for (const anchor of anchors) {
+      if (!anchor || !present(anchor.target)) continue
+      if (observeLinuxExecutionTaskWorkspaceForCleanup(anchor.target, anchor.binding)) {
+        await preparationCommand(this.preparationScope(record), '/usr/bin/umount', ['--', anchor.target])
       }
-      fs.rmdirSync(task.target)
+      fs.rmdirSync(anchor.target)
     }
     for(const [name,bytes,inodes] of [['runtime',this.runtimeBytes(plan),2048],['io',1048576,128]] as const) {
       const target=path.join(directory,name)
@@ -553,14 +569,17 @@ export class LinuxExecutionResources implements OpenSandboxResources {
   private mounts(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan,role:'work'|'auxiliary'):LinuxExecutionMount[] {
     const directory=this.directory(record),request=JSON.parse(plan.request_json)
     const volumes=request.volumes
-    if(!Array.isArray(volumes)||volumes.length!==5)throw new ExecutionControlError('NOT_READY')
+    const runtime = this.workerRuntimeBinding(record, plan)
+    if(!Array.isArray(volumes)||volumes.length!==(runtime?6:5))throw new ExecutionControlError('NOT_READY')
     const expected=new Map([['/run/crabot-bridge',path.join(directory,'io/channel')],['/etc/passwd',path.join(directory,'io/passwd')],
       ['/etc/group',path.join(directory,'io/group')],['/opt/opensandbox',path.join(directory,'runtime')]])
+    if(runtime)expected.set('/run/crabot-worker',runtime.target)
     const result:LinuxExecutionMount[]=[],seen=new Set<string>()
     for(const item of volumes) {
       if(!item||typeof item.mountPath!=='string'||typeof item.host?.path!=='string'||typeof item.readOnly!=='boolean'||seen.has(item.mountPath))throw new ExecutionControlError('NOT_READY')
       seen.add(item.mountPath)
-      if(item.mountPath!=='/workspace'&&expected.get(item.mountPath)!==item.host.path)throw new ExecutionControlError('NOT_READY')
+      if(item.mountPath!=='/workspace'&&expected.get(item.mountPath)!==item.host.path
+        ||item.mountPath==='/run/crabot-worker'&&item.readOnly)throw new ExecutionControlError('NOT_READY')
       if(role==='work'||item.mountPath==='/opt/opensandbox')result.push({source:item.host.path,destination:item.mountPath,writable:!item.readOnly})
     }
     return result
@@ -575,6 +594,14 @@ export class LinuxExecutionResources implements OpenSandboxResources {
       ? path.join(root, 'default', 'tasks', binding.worker_id) : path.join(root, binding.worker_id)
     return { source, target, uid: account.uid, gid: account.gid, identity: binding }
   }
+  private workerRuntimeTarget(domain: string, workerId: string, binding: ExecutionWorkerRuntimeBinding): string {
+    return path.join(domain, ['worker-runtime', workerId, binding.device, binding.inode].join('.'))
+  }
+  private workerRuntimeMount(account: LinuxExecutionAccount, domain: string, workerId: string, binding: ExecutionWorkerRuntimeBinding) {
+    if (!account.workerRuntimeRoot) throw new ExecutionControlError('UNAUTHORIZED')
+    return { source: path.join(account.workerRuntimeRoot, workerId), target: this.workerRuntimeTarget(domain, workerId, binding),
+      uid: account.uid, gid: account.gid, identity: binding, requirePrivateMode: true as const }
+  }
   private taskWorkspaceBinding(record: ExecutionDomainRecord, plan: OpenSandboxExecutionPlan) {
     const directory = this.directory(record)
     const volumes = JSON.parse(plan.request_json).volumes
@@ -588,10 +615,29 @@ export class LinuxExecutionResources implements OpenSandboxResources {
     }
     return { target: source, binding }
   }
+  private workerRuntimeBinding(record: ExecutionDomainRecord, plan: OpenSandboxExecutionPlan) {
+    const directory = this.directory(record)
+    const volumes = JSON.parse(plan.request_json).volumes
+    const matches = Array.isArray(volumes) ? volumes.filter(volume => volume?.mountPath === '/run/crabot-worker') : []
+    if (!matches.length) return undefined
+    const source: unknown = matches[0]?.host?.path
+    const prefix = directory + '/worker-runtime.'
+    const task = this.taskWorkspaceBinding(record, plan)
+    if (matches.length !== 1 || matches[0].readOnly !== false || !task || typeof source !== 'string' || !source.startsWith(prefix)) {
+      throw new ExecutionControlError('NOT_READY')
+    }
+    const [workerId, device, inode] = source.slice(prefix.length).split('.')
+    const binding = { device, inode }
+    if (workerId !== task.binding.worker_id || !isExecutionWorkerRuntimeBinding(binding)
+      || source !== this.workerRuntimeTarget(directory, workerId, binding)) throw new ExecutionControlError('NOT_READY')
+    return { target: source, workerId, binding }
+  }
   private verifyStorage(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):void {
     const account=this.inventory.account(record.owner.instance_id)
     if(!account||account.uid!==plan.workload_uid||account.gid!==plan.workload_gid)throw new ExecutionControlError('NOT_READY')
     const task = this.taskWorkspaceBinding(record, plan)
+    const runtime = this.workerRuntimeBinding(record, plan)
+    const directory=this.directory(record)
     if (task) {
       if (!observeLinuxExecutionWorkspaceAnchor(this.taskWorkspaceMount(account, task.binding, task.target), () => this.root())) {
         throw new ExecutionControlError('NOT_READY')
@@ -602,7 +648,9 @@ export class LinuxExecutionResources implements OpenSandboxResources {
       if(registered.length!==1)throw new ExecutionControlError('NOT_READY')
       this.workspace(account,registered[0])
     }
-    const directory=this.directory(record)
+    if (runtime && !observeLinuxExecutionWorkspaceAnchor(this.workerRuntimeMount(account, directory, runtime.workerId, runtime.binding), () => this.root())) {
+      throw new ExecutionControlError('NOT_READY')
+    }
     boundedVolume(path.join(directory,'io'),1048576,128)
     boundedVolume(path.join(directory,'runtime'),this.runtimeBytes(plan),2048)
   }

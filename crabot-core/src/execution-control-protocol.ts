@@ -1,4 +1,5 @@
 import { isExecutionTaskWorkspaceBinding } from 'crabot-shared'
+import { isExecutionWorkerRuntimeBinding } from 'crabot-shared/dist/execution-terminal.js'
 import type { ExecutionControlCreateRequest, ExecutionControlErrorCode, ExecutionControlRequest, ExecutionControlOutput } from './execution-control-types.js'
 
 export class ExecutionControlError extends Error {
@@ -21,10 +22,13 @@ export function parseExecutionDomainCreation(value: unknown): DomainCreation {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return invalid()
   const request = value as Record<string, unknown>
   const task = profileUsesTaskWorkspace(request.profile_id)
-  const expected = task ? 'execution_id,profile_id,task_workspace,workspace_id' : 'execution_id,profile_id,workspace_id'
+  const terminal = request.profile_id === 'worker-terminal-v1'
+  const expected = terminal ? 'execution_id,profile_id,task_workspace,worker_runtime,workspace_id'
+    : task ? 'execution_id,profile_id,task_workspace,workspace_id' : 'execution_id,profile_id,workspace_id'
   if (Object.keys(request).sort().join(',') !== expected || !controlId(request.execution_id) || !controlId(request.profile_id)
     || (request.workspace_id !== 'default' && !controlUuid(request.workspace_id))) return invalid()
   if (task && (request.workspace_id !== 'default' || !isExecutionTaskWorkspaceBinding(request.task_workspace))) return invalid()
+  if (terminal && !isExecutionWorkerRuntimeBinding(request.worker_runtime)) return invalid()
   return request as unknown as DomainCreation
 }
 

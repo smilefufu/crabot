@@ -9,6 +9,7 @@ import type { OpenSandboxExecutionPlan, LinuxExecutionResourceSlot } from './exe
 import type { ExecutionOpenSandboxClient } from './execution-opensandbox-client.js'
 import type { LinuxExecutionSlots } from './execution-linux-slots.js'
 import type { LinuxExecutionResourceSupervisor } from './execution-linux-resource-supervisor.js'
+import * as workspaceAnchors from './execution-linux-workspace-anchor.js'
 
 vi.mock('node:child_process',()=>({execFile:vi.fn()}))
 afterEach(()=>{vi.restoreAllMocks();vi.useRealTimers()})
@@ -116,6 +117,86 @@ function fixture() {
     reuse:(value:boolean)=>{reusable=value},
     keep:()=>{keepFragment=true},failStop:()=>{stopFailure=true},alterOutput:(change:(output:string)=>string)=>{showOutput=change}}
 }
+
+describe('the original worker runtime mount', () => {
+  function original() {
+    const f = fixture(), directory = '/run/cqresources/' + f.record.domain_id
+    const workerId = 'w-11111111-1111-4111-8111-111111111111'
+    const workspace = directory + '/task-workspace.default_task.' + workerId + '.3.9'
+    const runtime = directory + '/worker-runtime.' + workerId + '.3.20'
+    const volume = (mountPath: string, source: string, readOnly = false) => ({ mountPath, host: { path: source }, readOnly })
+    const volumes = [volume('/workspace', workspace), volume('/run/crabot-bridge', directory + '/io/channel'),
+      volume('/etc/passwd', directory + '/io/passwd', true), volume('/etc/group', directory + '/io/group', true),
+      volume('/opt/opensandbox', directory + '/runtime'), volume('/run/crabot-worker', runtime)]
+    const plan = { ...f.plan, request_json: JSON.stringify({ volumes }) }
+    const mounts = (role: 'work' | 'auxiliary', requested = plan) => Reflect.get(f.resources, 'mounts').call(f.resources, f.record, requested, role)
+    return { ...f, plan, directory, workspace, runtime, workerId, volumes, mounts }
+  }
+
+  it('admits the private mount solely to the original worker role and rejects other task sources', () => {
+    const f = original()
+    expect(f.mounts('work')).toContainEqual({ source: f.runtime, destination: '/run/crabot-worker', writable: true })
+    expect(f.mounts('auxiliary')).toEqual([{ source: f.directory + '/runtime', destination: '/opt/opensandbox', writable: true }])
+    for (const path of [f.runtime.replace(f.workerId, 'w-22222222-2222-4222-8222-222222222222'), '/tmp/foreign']) {
+      const volumes = structuredClone(f.volumes)
+      volumes[5].host.path = path
+      expect(() => f.mounts('work', { ...f.plan, request_json: JSON.stringify({ volumes }) })).toThrow('NOT_READY')
+    }
+  })
+
+  it('removes only the original two verified anchors and keeps their source directories intact', async () => {
+    const f = original()
+    const directoryStat = f.nodes.get('/run')!
+    f.nodes.set(f.directory, directoryStat)
+    f.nodes.set(f.runtime, directoryStat)
+    f.nodes.set(f.workspace, directoryStat)
+    vi.spyOn(fs, 'existsSync').mockImplementation(target => f.nodes.has(String(target)))
+    const observe = vi.spyOn(workspaceAnchors, 'observeLinuxExecutionTaskWorkspaceForCleanup').mockReturnValue(true)
+    const current = vi.mocked(execFile).getMockImplementation()!
+    const retired: string[] = []
+    vi.mocked(execFile).mockImplementation(((file: string, args: string[], options: unknown, callback: (error: Error | null, stdout: string) => void) => {
+      if (file === '/usr/bin/umount') {
+        retired.push(args[1])
+        callback(null, '')
+        return {} as ReturnType<typeof execFile>
+      }
+      return (current as Function)(file, args, options, callback)
+    }) as typeof execFile)
+    await f.resources.dispose(f.record, f.plan)
+    expect(observe.mock.calls).toEqual([
+      [f.runtime, { device: '3', inode: '20' }],
+      [f.workspace, { device: '3', inode: '9', layout: 'default_task', worker_id: f.workerId }],
+    ])
+    expect(retired).toEqual([f.runtime, f.workspace])
+    expect(vi.mocked(fs.rmdirSync).mock.calls.map(([target]) => target)).toEqual([f.runtime, f.workspace, f.directory])
+  })
+
+  it('cleans the original task mount if private runtime preparation never created its anchor', async () => {
+    const f = original(), directoryStat = f.nodes.get('/run')!
+    f.nodes.set(f.directory, directoryStat)
+    f.nodes.set(f.workspace, directoryStat)
+    vi.spyOn(fs, 'existsSync').mockImplementation(target => f.nodes.has(String(target)))
+    const observe = vi.spyOn(workspaceAnchors, 'observeLinuxExecutionTaskWorkspaceForCleanup').mockReturnValue(false)
+    await f.resources.dispose(f.record, f.plan)
+    expect(observe).toHaveBeenCalledOnce()
+    expect(observe.mock.calls[0][0]).toBe(f.workspace)
+    expect(vi.mocked(fs.rmdirSync).mock.calls.map(([target]) => target)).toEqual([f.workspace, f.directory])
+  })
+
+  it('preserves both anchors on an unverified private runtime stop and does not start reclamation', async () => {
+    const f = original(), directoryStat = f.nodes.get('/run')!
+    for (const target of [f.directory, f.workspace, f.runtime]) f.nodes.set(target, directoryStat)
+    vi.spyOn(fs, 'existsSync').mockImplementation(target => f.nodes.has(String(target)))
+    const observe = vi.spyOn(workspaceAnchors, 'observeLinuxExecutionTaskWorkspaceForCleanup').mockImplementation(() => {
+      throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    })
+    await expect(f.resources.dispose(f.record, f.plan)).rejects.toHaveProperty('code', 'OUTCOME_UNKNOWN')
+    expect(observe).toHaveBeenCalledOnce()
+    expect(observe.mock.calls[0][0]).toBe(f.runtime)
+    expect(fs.rmdirSync).not.toHaveBeenCalled()
+    expect(f.reclaim).not.toHaveBeenCalled()
+  })
+})
 
 describe('Linux persistent workspace without a disk quota prerequisite',()=>{
   function workspace() {

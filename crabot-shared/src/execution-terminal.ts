@@ -9,6 +9,11 @@ export type ExecutionTerminalOperation =
 
 export type ExecutionTerminalRequest = { id: number } & ExecutionTerminalOperation
 
+export interface ExecutionWorkerRuntimeBinding {
+  device: string
+  inode: string
+}
+
 export interface ExecutionTerminalViewport {
   text: string
   styled_text: string
@@ -26,6 +31,13 @@ const maxBodyBytes = EXECUTION_WORKLOAD_MAX_BODY_BYTES
 const invalid = (): Error => new Error('INVALID_REQUEST')
 const utf8 = new TextDecoder('utf-8', { fatal: true })
 const nonTextControl = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]|\r(?!\n)/u
+
+const uint64 = (value: unknown): value is string => typeof value === 'string' && /^(?:0|[1-9][0-9]{0,19})$/.test(value)
+  && BigInt(value) <= 18446744073709551615n
+
+export function isExecutionWorkerRuntimeBinding(value: unknown): value is ExecutionWorkerRuntimeBinding {
+  return fields(value, 'device,inode') && uint64(value.device) && uint64(value.inode) && value.inode !== '0'
+}
 
 export function parseExecutionTerminalRequest(bytes: Buffer): ExecutionTerminalRequest {
   try {

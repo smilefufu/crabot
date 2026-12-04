@@ -14,14 +14,14 @@ afterEach(async () => {
 })
 const binding = { source: '/home/one/data/mcp-workspace', target: '/run/crabot/workspace/one', uid: 62001, gid: 62001 }
 
-function kernelFixture() {
+function kernelFixture(sourceMode = 0o40700) {
   vi.spyOn(process, 'platform', 'get').mockReturnValue('linux')
   vi.spyOn(process, 'getuid').mockReturnValue(0);vi.spyOn(process, 'geteuid').mockReturnValue(0)
   let mounted = false, next = 10
   const fds = new Map<number, { source: boolean; offset: number; mountinfo: boolean }>()
   const stats = (source: boolean, big: boolean) => {
     const number = (v: number) => big ? BigInt(v) : v
-    return { uid: number(source ? 62001 : 0), gid: number(source ? 62001 : 0), mode: number(source ? 0o40700 : 0o40755),
+    return { uid: number(source ? 62001 : 0), gid: number(source ? 62001 : 0), mode: number(source ? sourceMode : 0o40755),
       dev: number(1), ino: number(source ? 111 : 222), isDirectory: () => true, isSymbolicLink: () => false }
   }
   vi.spyOn(fs, 'openSync').mockImplementation(file => {
@@ -47,6 +47,12 @@ function kernelFixture() {
   const prepare = () => { const p = prepareLinuxExecutionWorkspaceAnchor(binding, () => {});void p.catch(() => {});operations.push(p);return p }
   return { prepare, mounted: () => { mounted = true } }
 }
+
+it.each([0o40500, 0o42700, 0o40710, 0o40777])('rejects non-private or unusable worker runtime permissions %s', mode => {
+  kernelFixture(mode)
+  expect(() => verifyLinuxExecutionWorkspaceSource({ ...binding, requirePrivateMode: true }, () => {})).toThrow('NOT_READY')
+  expect(spawn).not.toHaveBeenCalled()
+})
 
 it.each(['platform', 'uid', 'gid', 'relative', 'traversal', 'same'] as const)('rejects invalid %s before opening a directory or invoking mount', async change => {
   vi.spyOn(process, 'platform', 'get').mockReturnValue(change === 'platform' ? 'darwin' : 'linux')

@@ -12,6 +12,7 @@ import { ExecutionWorkerTerminal, openExecutionWorkerTerminal } from './executio
 const workload = { version: 1 as const, argv: ['/workspace/bin/tool', '中文'], cwd: '/workspace', env: {} }
 const owner = { instance_id: 'a'.repeat(64), runtime_id: 'b'.repeat(64) }
 const binding = { layout: 'default_task', worker_id: 'w-11111111-1111-4111-8111-111111111111', device: '2', inode: '73' } satisfies ExecutionTaskWorkspaceBinding
+const bindings = { task_workspace: binding, worker_runtime: { device: '2', inode: '41' } }
 const accepted = (id: number): ExecutionTerminalResponse => ({ id, ok: true, result: { accepted: true } })
 const answerStarted = (id: number): ExecutionTerminalResponse => ({ id, ok: true, result: { started: true } })
 
@@ -47,13 +48,16 @@ describe('the Core connection to one original worker terminal', () => {
     const closeClient = vi.fn()
     const client = { close: closeClient } as Awaited<ReturnType<Parameters<typeof openExecutionWorkerTerminal>[0]>>
     const open = vi.spyOn(ExecutionDomainChannel, 'open').mockResolvedValue(f.domain as unknown as ExecutionDomainChannel)
-    const terminal = await openExecutionWorkerTerminal(async () => client, owner, binding, workload, f.verify)
+    const terminal = await openExecutionWorkerTerminal(async () => client, owner, bindings, workload, f.verify)
     const [, observedOwner, creation, launch, , , , verifyInput] = open.mock.calls[0]
     expect(observedOwner).toEqual(owner)
-    expect(creation).toMatchObject({ profile_id: 'worker-terminal-v1', workspace_id: 'default', task_workspace: binding })
+    expect(creation).toMatchObject({ profile_id: 'worker-terminal-v1', workspace_id: 'default', ...bindings })
     expect(creation.execution_id).toMatch(/^worker-terminal-/)
     expect(parseExecutionDomainCreation(creation)).toEqual(creation)
     expect(() => parseExecutionDomainCreation({ ...creation, task_workspace: undefined })).toThrow('INVALID_REQUEST')
+    expect(() => parseExecutionDomainCreation({ ...creation, worker_runtime: undefined })).toThrow('INVALID_REQUEST')
+    expect(() => parseExecutionDomainCreation({ ...creation, worker_runtime: { ...bindings.worker_runtime, path: '/tmp' } })).toThrow('INVALID_REQUEST')
+    expect(() => parseExecutionDomainCreation({ ...creation, profile_id: 'builtin-file-v1' })).toThrow('INVALID_REQUEST')
     expect(() => parseExecutionDomainCreation({ ...creation, workspace_id: '11111111-1111-4111-8111-111111111111' })).toThrow('INVALID_REQUEST')
     expect(launch).toEqual({
       version: 1, argv: ['/opt/crabot-runtime/bin/node', '/opt/crabot-runtime/crabot-agent/dist/workers/tmux/managed-terminal-main.js'],

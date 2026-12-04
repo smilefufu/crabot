@@ -8,6 +8,7 @@ import {
   type ExecutionTerminalOperation,
   type ExecutionTerminalRequest,
   type ExecutionTerminalResponse,
+  type ExecutionWorkerRuntimeBinding,
 } from 'crabot-shared/dist/execution-terminal.js'
 import type { connectExecutionControl } from './execution-control-client.js'
 import { ExecutionControlError } from './execution-control-protocol.js'
@@ -96,14 +97,15 @@ export class ExecutionWorkerTerminal {
 
 /** Preparation owns cancellation until the original terminal is published to its caller. */
 export async function openExecutionWorkerTerminal(connect: () => Promise<Client>, owner: ExecutionResourceOwner,
-  workspace: ExecutionTaskWorkspaceBinding, workload: Start['workload'], verify: () => void, signal?: AbortSignal): Promise<ExecutionWorkerTerminal> {
+  bindings: { task_workspace: ExecutionTaskWorkspaceBinding; worker_runtime: ExecutionWorkerRuntimeBinding },
+  workload: Start['workload'], verify: () => void, signal?: AbortSignal): Promise<ExecutionWorkerTerminal> {
   let published = false
   const verifyPreparing = () => {
     verify()
     if (!published && signal?.aborted) throw new ExecutionControlError('NOT_READY')
   }
   verifyPreparing()
-  const boundWorkspace = { ...workspace }
+  const originalBindings = structuredClone(bindings)
   const originalWorkload = structuredClone(workload)
   const client = await connect()
   let domain: ExecutionDomainChannel | undefined
@@ -111,7 +113,7 @@ export async function openExecutionWorkerTerminal(connect: () => Promise<Client>
     verifyPreparing()
     domain = await ExecutionDomainChannel.open(client, owner, {
       execution_id: 'worker-terminal-' + randomUUID(), profile_id: 'worker-terminal-v1',
-      workspace_id: 'default', task_workspace: boundWorkspace,
+      workspace_id: 'default', task_workspace: originalBindings.task_workspace, worker_runtime: originalBindings.worker_runtime,
     }, {
       version: 1, argv: ['/opt/crabot-runtime/bin/node', '/opt/crabot-runtime/crabot-agent/dist/workers/tmux/managed-terminal-main.js'],
       cwd: '/workspace', env: {},

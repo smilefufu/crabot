@@ -1,7 +1,8 @@
 import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
 import { Readable } from 'node:stream'
-import { encodeExecutionTerminalFrame, parseExecutionTerminalRequest, parseExecutionTerminalResponse, readExecutionTerminalFrames } from './execution-terminal.js'
+import { encodeExecutionTerminalFrame, isExecutionWorkerRuntimeBinding, parseExecutionTerminalRequest,
+  parseExecutionTerminalResponse, readExecutionTerminalFrames } from './execution-terminal.js'
 
 const start = { id: 1, operation: 'start' as const, workload: {
   version: 1 as const, argv: ['codex', '多行\n参数'], cwd: '/workspace/task', env: { TERM: 'xterm-256color' },
@@ -53,4 +54,12 @@ test('terminal responses must match the original request and carry only a valid 
     { id: 2, ok: false, error: 'NOT_READY', result: { viewport } },
     { id: 2, ok: false, error: 'unknown detail from Work' },
   ]) assert.throws(() => parseExecutionTerminalResponse(bytes(response), read), /INVALID_REQUEST/)
+})
+
+test('private worker runtime accepts only a bounded directory identity', () => {
+  assert.equal(isExecutionWorkerRuntimeBinding({ device: '0', inode: '18446744073709551615' }), true)
+  for (const value of [
+    { device: '2', inode: '18446744073709551616' }, { device: '2', inode: '0' }, { device: '02', inode: '1' },
+    { device: '2', inode: '1', owner: 0 }, { device: '2', inode: '1', path: '/home/other' },
+  ]) assert.equal(isExecutionWorkerRuntimeBinding(value), false)
 })

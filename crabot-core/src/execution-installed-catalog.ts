@@ -30,7 +30,8 @@ export function installedExecutionInstancePlan(account: Account, profile: LinuxE
     limit: { memory_bytes: profile.work_parent.memory_bytes + profile.core_budget.memory_bytes, pids: profile.work_parent.pids + profile.core_budget.pids },
     baselines, control_baseline_id: control, wait_ms: profile.core_wait_ms,
     resources: { uid: account.uid, gid: account.gid, parent, workspaces: new Map([['default', { path: target, volume: workspaceRoot }]]),
-      taskWorkspacesRoot: path.join(account.data_dir, 'workspaces') } }
+      taskWorkspacesRoot: path.join(account.data_dir, 'workspaces'),
+      workerRuntimeRoot: path.join(account.data_dir, 'agent', 'worker-runtime') } }
 }
 
 export function installedExecutionInstanceParents(plan: LinuxExecutionInstancePlan, profile: LinuxExecutionInstalledProfile): {

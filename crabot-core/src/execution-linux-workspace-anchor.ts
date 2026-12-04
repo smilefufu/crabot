@@ -9,6 +9,7 @@ interface WorkspaceAnchor {
   uid: number
   gid: number
   identity?: { device: string; inode: string }
+  requirePrivateMode?: true
 }
 const preparing = new Set<string>(), producers = new Map<string, Set<ChildProcess>>()
 const failure = (stage: string): never => { throw Object.assign(new ExecutionControlError('NOT_READY'), { stage }) }
@@ -40,6 +41,7 @@ function openSource(value: WorkspaceAnchor): number {
     }
     const s = fs.fstatSync(fd, { bigint: true })
     if (s.uid !== BigInt(value.uid) || s.gid !== BigInt(value.gid) || s.mode & 0o077n) failure('workspace_source')
+    if (value.requirePrivateMode && (s.mode & 0o7777n) !== 0o700n) failure('workspace_source')
     if (value.identity && !matchesIdentity(s, value.identity)) failure('workspace_source')
     return fd
   } catch (error) { fs.closeSync(fd);throw error }
