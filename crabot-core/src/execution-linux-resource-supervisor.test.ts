@@ -491,11 +491,12 @@ describe('durable bounded native resource supervisor', () => {
   })
 
   it.each([
-    { kind: 'reclaim', changed: false, recoverFirst: false },
-    { kind: 'reclaim', changed: true, recoverFirst: false },
-    { kind: 'activate', changed: false, recoverFirst: false },
-    { kind: 'activate', changed: false, recoverFirst: true },
-  ] as const)('waits for an original helper before prepared $kind (changed $changed, after recovery $recoverFirst)', async ({ kind, changed, recoverFirst }) => {
+    { kind: 'reclaim', changed: false, recoverFirst: false, recoverAfterRetirement: false },
+    { kind: 'reclaim', changed: true, recoverFirst: false, recoverAfterRetirement: false },
+    { kind: 'activate', changed: false, recoverFirst: false, recoverAfterRetirement: false },
+    { kind: 'activate', changed: false, recoverFirst: true, recoverAfterRetirement: false },
+    { kind: 'activate', changed: false, recoverFirst: true, recoverAfterRetirement: true },
+  ] as const)('waits for an original helper before prepared $kind (changed $changed, recovery before $recoverFirst and after $recoverAfterRetirement)', async ({ kind, changed, recoverFirst, recoverAfterRetirement }) => {
     const f = fixture(kind), control = f.control()
     f.policy.max_in_flight = 2
     f.files.set(control.group + '/memory.current', String(control.slot.parent.memory_bytes + 4096))
@@ -515,14 +516,16 @@ describe('durable bounded native resource supervisor', () => {
       originalWork = supervisor.prepareControl(control.slot.baseline_id)
       await vi.waitFor(() => expect(release).toBeTypeOf('function'))
     }
+    const recoverIdleHelperCache = vi.fn(async () => {
+      if (!originalWork) await startOriginal()
+      return true
+    })
     const objects = {
-      inventory: vi.fn(), verify: vi.fn(async () => {}),
-      recoverIdleHelperCache: vi.fn(async () => {
-        await startOriginal()
-        return true
-      }),
+      inventory: vi.fn(), verify: vi.fn(async () => {}), recoverIdleHelperCache,
       verifyHelperLaunch: vi.fn((pending: readonly string[]) => {
         if (pending.length || recoverFirst && !originalWork && !release) throw new ExecutionControlError('CAPACITY_WAIT')
+        if (recoverAfterRetirement && release && f.json(control.dispatchFile).phase === 'retired'
+          && recoverIdleHelperCache.mock.calls.length < 2) throw new ExecutionControlError('CAPACITY_WAIT')
       }),
     }
     const supervisor = f.open(undefined, objects as unknown as LinuxExecutionObjectCapacity)
@@ -544,6 +547,7 @@ describe('durable bounded native resource supervisor', () => {
       expect(result).toMatchObject({ state: kind === 'reclaim' ? 'sealed' : 'active' })
       expect(f.json(f.dispatchFile).phase).toBe('retired')
     }
+    expect(recoverIdleHelperCache).toHaveBeenCalledTimes(Number(recoverFirst) + Number(recoverAfterRetirement))
     expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(changed ? 1 : 2)
   })
 

@@ -478,6 +478,8 @@ export class LinuxExecutionResourceSupervisor {
             if (active.length && !waited) {
               waited = true
               if (!await this.waitForHelperRetirement(active)) throw error
+              // Earlier shared recovery may have made room for the helper that just retired.
+              recovered = false
             } else {
               if (recovered || !await objects.recoverIdleHelperCache(active.map(item => item.value.request.helper.unit))) throw error
               recovered = true
