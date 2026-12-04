@@ -1,5 +1,16 @@
 # Crabot 项目进度
 
+### v2026.12.4.1 / 0.9.0-rc.1 最终预览版（2026-12-04，已公开发包）
+
+- [发布页](https://github.com/smilefufu/crabot/releases/tag/v2026.12.4.1)（标题：`Crabot v2026.12.4.1 · 最终预览版 (0.9.0-rc.1)`，`Latest`），源码固定 `c6e04de8543032e5e0d84355fee6ea481887b762`。定位为接入完整沙盒隔离前的公开最终预览版，已收录 `6c4a21d6..c6e04de8` 全部改动（含 `#277` 自省与 MCP/Skill 自管理 Phase 1、`#278` GUI 启动关键路径 Tier 1 优化、`a686f094` 托管 IPC 句柄释放、`c6e04de8` compaction 重试阶段配置热更及此前已合并的 `#263`–`#276`）。
+- 附件齐备共 17 个：Mac ARM64 / Mac Intel / Windows x64 / Ubuntu x64 桌面 `candidate` 安装包与 4 平台 CLI 归档（8 个主包 + 8 个 `.sha256` 校验文件 + [0.9.0-rc.1-verification.json](https://github.com/smilefufu/crabot/releases/download/v2026.12.4.1/0.9.0-rc.1-verification.json)）。
+- 原生 CI 验收通过：
+  - 桌面包：[Mac ARM](https://github.com/smilefufu/crabot/actions/runs/47268784756)（首轮 [47261710881](https://github.com/smilefufu/crabot/actions/runs/47261710881) 在 `macos-15` 队列未取得执行机即被取消后重试通过）、[Mac Intel](https://github.com/smilefufu/crabot/actions/runs/47261716969)、[Windows](https://github.com/smilefufu/crabot/actions/runs/47268790112)（对齐 `native-foundation.yml` checkout ACL 后通过）、[Ubuntu](https://github.com/smilefufu/crabot/actions/runs/47261728123)。
+  - CLI：[Mac ARM / Mac Intel / Linux 三路通过](https://github.com/smilefufu/crabot/actions/runs/47261732972)、[Windows 单独重跑通过](https://github.com/smilefufu/crabot/actions/runs/47268795534)（对齐 checkout ACL 后通过，未改产品源码字节）。
+  - 实际公开 `0.1.0-desktop.32 → 0.9.0-rc.1` 四平台真实升级验收：[全部 4 平台一次通过](https://github.com/smilefufu/crabot/actions/runs/47273702588)。
+- 发布链路校验：[桌面包 Stage](https://github.com/smilefufu/crabot/actions/runs/47275983518)、[草稿 17 附件全量校验](https://github.com/smilefufu/crabot/actions/runs/47276671092)与[公开匿名下载校验](https://github.com/smilefufu/crabot/actions/runs/47277242286)均通过；tag 推送自动触发的冗余 `release.yml`（[47277109127](https://github.com/smilefufu/crabot/actions/runs/47277109127)）已立即取消，未覆盖已验收附件；发版编排保留在远端审计分支 `origin/release/verify-v2026.12.4.1`，未合入 `main`。
+- 边界与说明：尚无完整产品级沙盒隔离；桌面安装包仍未签名、未公证（`candidate`），自动更新关闭，需手动下载安装升级；CI 验证与用户现场环境（OS 信任弹窗、GNOME/Wayland 手动交互、真实模型长期业务运行）分开记账。
+
 ### Slack Socket 生命周期脱敏日志与代理断连/卡死恢复（2026-12-02，PR #276，已合并，未部署）
 
 - 修复 Slack Socket Mode 在代理环境与断连/卡死场景下的状态残留与日志泄露（`crabot-channel-slack/src/slack-client.ts`，merge `0b95c00d`）：新增脱敏 `socketLogger`（`LogLevel.WARN`）、仅记录 origin 的生命周期日志，并在 `close` 事件时重置 `connected`。
