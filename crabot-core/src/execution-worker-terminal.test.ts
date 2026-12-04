@@ -12,7 +12,8 @@ import { ExecutionWorkerTerminal, openExecutionWorkerTerminal } from './executio
 const workload = { version: 1 as const, argv: ['/workspace/bin/tool', '中文'], cwd: '/workspace', env: {} }
 const owner = { instance_id: 'a'.repeat(64), runtime_id: 'b'.repeat(64) }
 const binding = { layout: 'default_task', worker_id: 'w-11111111-1111-4111-8111-111111111111', device: '2', inode: '73' } satisfies ExecutionTaskWorkspaceBinding
-const bindings = { task_workspace: binding, worker_runtime: { device: '2', inode: '41' } }
+const bindings = { incarnation_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', task_workspace: binding,
+  worker_runtime: { device: '2', inode: '41' } }
 const accepted = (id: number): ExecutionTerminalResponse => ({ id, ok: true, result: { accepted: true } })
 const answerStarted = (id: number): ExecutionTerminalResponse => ({ id, ok: true, result: { started: true } })
 
@@ -51,8 +52,8 @@ describe('the Core connection to one original worker terminal', () => {
     const terminal = await openExecutionWorkerTerminal(async () => client, owner, bindings, workload, f.verify)
     const [, observedOwner, creation, launch, , , , verifyInput] = open.mock.calls[0]
     expect(observedOwner).toEqual(owner)
-    expect(creation).toMatchObject({ profile_id: 'worker-terminal-v1', workspace_id: 'default', ...bindings })
-    expect(creation.execution_id).toMatch(/^worker-terminal-/)
+    expect(creation).toEqual({ execution_id: 'worker-terminal-' + bindings.incarnation_id, profile_id: 'worker-terminal-v1',
+      workspace_id: 'default', task_workspace: bindings.task_workspace, worker_runtime: bindings.worker_runtime })
     expect(parseExecutionDomainCreation(creation)).toEqual(creation)
     expect(() => parseExecutionDomainCreation({ ...creation, task_workspace: undefined })).toThrow('INVALID_REQUEST')
     expect(() => parseExecutionDomainCreation({ ...creation, worker_runtime: undefined })).toThrow('INVALID_REQUEST')
@@ -68,6 +69,16 @@ describe('the Core connection to one original worker terminal', () => {
     expect(verifyInput).toBeTypeOf('function')
     expect(closeClient).not.toHaveBeenCalled()
     await terminal.close()
+  })
+
+  it('uses the same Root execution ID after an uncertain opening without retrying automatically', async () => {
+    const connect = vi.fn(async () => ({ close: vi.fn() } as Awaited<ReturnType<Parameters<typeof openExecutionWorkerTerminal>[0]>>))
+    const open = vi.spyOn(ExecutionDomainChannel, 'open').mockRejectedValue(new ExecutionControlError('OUTCOME_UNKNOWN'))
+    await expect(openExecutionWorkerTerminal(connect, owner, bindings, workload, () => {})).rejects.toHaveProperty('code', 'OUTCOME_UNKNOWN')
+    expect(open).toHaveBeenCalledOnce()
+    const equivalent = { ...bindings, incarnation_id: bindings.incarnation_id.toUpperCase() }
+    await expect(openExecutionWorkerTerminal(connect, owner, equivalent, workload, () => {})).rejects.toHaveProperty('code', 'OUTCOME_UNKNOWN')
+    expect(open.mock.calls.map(args => args[2].execution_id)).toEqual(Array(2).fill('worker-terminal-' + bindings.incarnation_id))
   })
 
   it('serializes only its original terminal and preserves the pre-paste retry result', async () => {

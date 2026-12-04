@@ -5,8 +5,13 @@ import { pathToFileURL } from 'node:url'
 import { expect, it, vi } from 'vitest'
 import ModuleManager from './index.js'
 
-// Real MM spawn/IPC/native child identity. The domain broker is an explicit double; no Root or MCP work is claimed.
-it('binds a real original Agent IPC call to its captured native birth and rejects its old capability after stop', async () => {
+// Real MM spawn, IPC and native child identity. The domain broker is an explicit double.
+it.each([
+  { method: 'agent_mcp', brokerOption: 'agentMcpBroker',
+    params: { operation: 'cancel', preparation_id: 'a0000000-0000-4000-8000-000000000001' }, result: { cancelled: true } },
+  { method: 'agent_worker_terminal', brokerOption: 'agentWorkerTerminalBroker',
+    params: { operation: 'close', terminal_id: 'a0000000-0000-4000-8000-000000000001' }, result: { stopped: true } },
+])('binds $method to the original native Agent child and rejects old authorization after stop', async exchange => {
   const data = await fs.mkdtemp(path.join(os.tmpdir(), 'crabot-real-mcp-ipc-'))
   const childEntry = path.join(data, 'fixture.mjs'), receipt = path.join(data, 'receipt.json')
   const shared = pathToFileURL(require.resolve('crabot-shared')).href
@@ -15,25 +20,29 @@ it('binds a real original Agent IPC call to its captured native birth and reject
     import fs from 'node:fs'
     const timer=setInterval(()=>{},1000)
     try {
-      const result=await new RpcClient().callSensitive(Number(process.env.CRABOT_MM_PORT),'agent_mcp',
-        {operation:'cancel',preparation_id:'a0000000-0000-4000-8000-000000000001'},'claimed-source-ignored',
+      const result=await new RpcClient().callSensitive(Number(process.env.CRABOT_MM_PORT),${JSON.stringify(exchange.method)},
+        ${JSON.stringify(exchange.params)},'claimed-source-ignored',
         {authorizationBearer:process.env.CRABOT_CORE_AGENT_RUNTIME_BEARER,timeoutMs:3000})
       fs.writeFileSync(${JSON.stringify(receipt)},JSON.stringify(result))
     } catch(error) { fs.writeFileSync(${JSON.stringify(receipt)},JSON.stringify({failed:true,code:String(error.code??'unknown')})) }
     process.on('SIGTERM',()=>{clearInterval(timer);process.exit(0)})
   `)
   let guard: (() => void) | undefined, owner: unknown
-  const broker = { call: vi.fn(async (original: object, _params: unknown, current: () => void, work: () => void) => {
-    owner = original;guard = current;current();work();return { cancelled: true }
-  }) }
+  const broker = { call: vi.fn(async (original: object, params: unknown, current: () => void, work: () => void) => {
+    owner = original;guard = current;current();work()
+    expect(params).toEqual(exchange.params)
+    return exchange.result
+  }), revokeDesktopPreparation: vi.fn(), revokeOwner: vi.fn(), drain: vi.fn(async () => {}) }
   const mm = new ModuleManager({ port: 19999, modules: [], shutdown_timeout: 0.2 }, data,
-    { transport: 'ipc', agentMcpBroker: broker as any }) as any
+    { transport: 'ipc', [exchange.brokerOption]: broker }) as any
   mm.modules.set('crabot-agent', { module_id: 'crabot-agent', module_type: 'agent',
     entry: `"${process.execPath}" "${childEntry}"`, cwd: data, env: {}, port: 19998,
     auto_start: false, auto_restart: false, skip_health_check: false, start_priority: 1, status: 'stopped' })
   try {
+    await expect(mm.dispatchRuntimeCall({ target: 19999, method: exchange.method, params: exchange.params }))
+      .rejects.toHaveProperty('code', 'FORBIDDEN')
     await mm.startModuleProcess('crabot-agent')
-    await vi.waitFor(async () => expect(JSON.parse(await fs.readFile(receipt, 'utf8'))).toEqual({ cancelled: true }), { timeout: 5000 })
+    await vi.waitFor(async () => expect(JSON.parse(await fs.readFile(receipt, 'utf8'))).toEqual(exchange.result), { timeout: 5000 })
     const child = mm.processes.get('crabot-agent'), state = mm.childStates.get(child)
     expect(state.mcpIdentity).toMatchObject({ pid: child.pid, parent: process.pid, executable: process.execPath })
     expect(owner).toBe(state);expect(broker.call).toHaveBeenCalledOnce();expect(() => guard!()).not.toThrow()

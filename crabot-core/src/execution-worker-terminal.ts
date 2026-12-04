@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto'
 import type { ExecutionTaskWorkspaceBinding } from 'crabot-shared'
 import {
   encodeExecutionTerminalFrame,
@@ -11,7 +10,7 @@ import {
   type ExecutionWorkerRuntimeBinding,
 } from 'crabot-shared/dist/execution-terminal.js'
 import type { connectExecutionControl } from './execution-control-client.js'
-import { ExecutionControlError } from './execution-control-protocol.js'
+import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
 import { ExecutionDomainChannel } from './execution-domain-channel.js'
 import type { ExecutionResourceOwner } from './execution-resource-types.js'
 
@@ -97,7 +96,7 @@ export class ExecutionWorkerTerminal {
 
 /** Preparation owns cancellation until the original terminal is published to its caller. */
 export async function openExecutionWorkerTerminal(connect: () => Promise<Client>, owner: ExecutionResourceOwner,
-  bindings: { task_workspace: ExecutionTaskWorkspaceBinding; worker_runtime: ExecutionWorkerRuntimeBinding },
+  bindings: { incarnation_id: string; task_workspace: ExecutionTaskWorkspaceBinding; worker_runtime: ExecutionWorkerRuntimeBinding },
   workload: Start['workload'], verify: () => void, signal?: AbortSignal): Promise<ExecutionWorkerTerminal> {
   let published = false
   const verifyPreparing = () => {
@@ -106,13 +105,15 @@ export async function openExecutionWorkerTerminal(connect: () => Promise<Client>
   }
   verifyPreparing()
   const originalBindings = structuredClone(bindings)
+  if (!controlUuid(originalBindings.incarnation_id)) throw new ExecutionControlError('INVALID_REQUEST')
+  const executionId = 'worker-terminal-' + originalBindings.incarnation_id.toLowerCase()
   const originalWorkload = structuredClone(workload)
   const client = await connect()
   let domain: ExecutionDomainChannel | undefined
   try {
     verifyPreparing()
     domain = await ExecutionDomainChannel.open(client, owner, {
-      execution_id: 'worker-terminal-' + randomUUID(), profile_id: 'worker-terminal-v1',
+      execution_id: executionId, profile_id: 'worker-terminal-v1',
       workspace_id: 'default', task_workspace: originalBindings.task_workspace, worker_runtime: originalBindings.worker_runtime,
     }, {
       version: 1, argv: ['/opt/crabot-runtime/bin/node', '/opt/crabot-runtime/crabot-agent/dist/workers/tmux/managed-terminal-main.js'],
