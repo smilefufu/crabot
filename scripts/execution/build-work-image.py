@@ -1,5 +1,6 @@
 """Build-only Docker archive assembler. No daemon, root, network or package scripts."""
 import argparse
+import base64
 import copy
 import hashlib
 import io
@@ -7,8 +8,11 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import shlex
+import shutil
+import stat
 import subprocess
 import tarfile
+from tempfile import TemporaryDirectory
 
 
 PREFIX = 'opt/crabot-runtime'
@@ -18,6 +22,9 @@ X11_PROGRAMS = ('usr/bin/Xvfb', 'usr/bin/xkbcomp')
 TIGERVNC_PROGRAMS = ('usr/bin/X0tigervnc', 'usr/bin/tigervncpasswd')
 TIGERVNC_PREFIX = PREFIX + '/tigervnc'
 TMUX_PREFIX = PREFIX + '/tmux'
+WORKER_EXECUTORS_PREFIX = PREFIX + '/worker-executors'
+CODEX_EXECUTABLES = ('bin/codex', 'bin/codex-code-mode-host', 'codex-resources/bwrap',
+                     'codex-resources/zsh/bin/zsh', 'codex-path/rg')
 
 
 def checksum(file):
@@ -171,7 +178,84 @@ def terminal_files(directory, architecture):
     return entries
 
 
-def build(core, base_archive, output, display_packages, terminal_packages=None):
+def stage_verified_file(source, target, size, algorithm, expected):
+    digest = hashlib.new(algorithm)
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+    with os.fdopen(os.open(source, flags), 'rb') as src, target.open('xb') as dest:
+        info = os.fstat(src.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+            raise ValueError('fixed Worker material size mismatch')
+        remaining = size
+        while remaining:
+            block = src.read(min(1024**2, remaining))
+            if not block:
+                raise ValueError('incomplete fixed Worker material')
+            digest.update(block)
+            dest.write(block)
+            remaining -= len(block)
+        if src.read(1) or digest.digest() != expected:
+            raise ValueError('fixed Worker material checksum mismatch')
+
+
+def require_worker_elf(file, machine):
+    with file.open('rb') as source:
+        header = source.read(20)
+    if (len(header) != 20 or not header.startswith(b'\x7fELF\x02\x01')
+            or int.from_bytes(header[18:20], 'little') != machine):
+        raise ValueError('fixed Worker material ELF architecture mismatch')
+
+
+def stage_worker_executors(staging, architecture, codex_package, claude_executable):
+    if codex_package is None and claude_executable is None:
+        return {}, []
+    pins = json.loads(Path(__file__).with_name('worker-executors.json').read_bytes())['architectures'][architecture]
+    _, machine = DEBIAN_ARCHES[architecture]
+    files, executors = {}, []
+    if claude_executable is not None:
+        pin = pins['claude']
+        program = staging / 'claude'
+        stage_verified_file(claude_executable, program, pin['bytes'], 'sha256', bytes.fromhex(pin['sha256']))
+        require_worker_elf(program, machine)
+        files[WORKER_EXECUTORS_PREFIX + '/bin/claude'] = {'file': program, 'mode': 0o755}
+        executors.append('claude-code')
+    if codex_package is not None:
+        pin = pins['codex']
+        package = staging / 'codex.tgz'
+        stage_verified_file(codex_package, package, pin['bytes'], 'sha512',
+                            base64.b64decode(pin['sha512_sri'].removeprefix('sha512-'), validate=True))
+        vendor = 'package/vendor/' + pin['target'] + '/'
+        mode_by_name = {vendor + name: 0o755 for name in CODEX_EXECUTABLES}
+        mode_by_name.update({vendor + 'codex-package.json': 0o644, 'package/package.json': 0o644, 'package/README.md': 0o644})
+        seen, total = set(), 0
+        with tarfile.open(package, 'r|gz') as archive:
+            for member in archive:
+                mode = mode_by_name.get(member.name)
+                if mode is None or member.name in seen or not member.isfile() or member.mode != mode or member.size <= 0:
+                    raise ValueError('unexpected fixed Codex package member')
+                seen.add(member.name)
+                total += member.size
+                if total > pin['unpacked_bytes']:
+                    raise ValueError('fixed Codex package exceeds its expanded size')
+                if not member.name.startswith(vendor):
+                    continue
+                relative = member.name.removeprefix(vendor)
+                target = staging / PurePosixPath(relative).name
+                with archive.extractfile(member) as source, target.open('xb') as dest:
+                    shutil.copyfileobj(source, dest, 1024**2)
+                if mode == 0o755:
+                    require_worker_elf(target, machine)
+                files[WORKER_EXECUTORS_PREFIX + '/' + relative] = {'file': target, 'mode': mode}
+        if seen != mode_by_name.keys() or total != pin['unpacked_bytes']:
+            raise ValueError('incomplete fixed Codex package')
+        package.unlink()
+        executors.append('codex')
+    return files, executors
+
+
+def build(core, base_archive, output, display_packages, terminal_packages=None, *,
+           codex_package=None, claude_executable=None):
+    if (codex_package is not None or claude_executable is not None) and terminal_packages is None:
+        raise ValueError('fixed Worker material requires the terminal packages')
     host = os.uname()
     if host.sysname != 'Linux' or host.machine not in LINUX_ARCHES:
         raise ValueError('work image requires a native supported Linux architecture')
@@ -189,6 +273,8 @@ def build(core, base_archive, output, display_packages, terminal_packages=None):
     # The image contains the inventoried program payload, not a second host installation.
     files = {name: value for name, value in index.items()
              if not name.startswith(('.execution-runtime/', '.execution-images/')) and name != 'execution-profile.json'}
+    if any(name == 'worker-executors' or name.startswith('worker-executors/') for name in files):
+        raise ValueError('Core inventory contains a reserved Worker executable path')
     for name, value in files.items():
         file = core / safe_name(name)
         if value['type'] == 'file':
@@ -206,35 +292,38 @@ def build(core, base_archive, output, display_packages, terminal_packages=None):
             raise ValueError('native image material path conflict')
         native_payload.update(terminal)
     layer = output.with_suffix('.layer.tar')
-    with layer.open('xb') as stream, tarfile.open(fileobj=stream, mode='w', format=tarfile.PAX_FORMAT) as tar:
-        directories = {'opt', PREFIX, PREFIX + '/bin', 'usr', 'usr/bin'}
-        payload_paths = [PREFIX + '/' + name for name in files]
-        payload_paths.extend(native_payload)
-        for name in payload_paths:
-            directory = PurePosixPath(name).parent
-            while str(directory) != '.':
-                directories.add(str(directory))
-                directory = directory.parent
-        for directory in sorted(directories, key=lambda p: (len(p.split('/')), p)):
-            add(tar, directory, directory=True, mode=0o755)
-        for name, value in sorted(files.items()):
-            add(tar, PREFIX + '/' + name, **({'file': core / name, 'mode': value['mode']} if value['type'] == 'file' else {'link': value['target']}))
-        for name, entry in sorted(native_payload.items()):
-            add(tar, name, **entry)
-        for name, target in runtime['executables'].items():
-            safe_name(target)
-            if name not in ('node', 'python', 'uv', 'bash', 'git', 'rg') or target not in files or PREFIX + '/bin/' + name in directories or 'bin/' + name in files:
-                raise ValueError('invalid or conflicting runtime command')
-            alias = PREFIX + '/bin/' + name
-            if name in ('git', 'python'):
-                # These bundled wrappers locate support files relative to their invoked path.
-                add_runtime_launcher(tar, alias, target)
-            else:
-                add(tar, alias, link='../' + target, mode=0o777)
-        if 'bridge' in files or PREFIX + '/bridge' in directories:
-            raise ValueError('bridge path conflict')
-        add(tar, PREFIX + '/bridge', link='crabot-core/dist', mode=0o777)
-        add_runtime_launcher(tar, 'usr/bin/python3', runtime['executables']['python'])
+    with TemporaryDirectory(prefix='worker-material-', dir=output.parent) as scratch:
+        executables, executor_names = stage_worker_executors(Path(scratch), image_arch, codex_package, claude_executable)
+        native_payload.update(executables)
+        with layer.open('xb') as stream, tarfile.open(fileobj=stream, mode='w', format=tarfile.PAX_FORMAT) as tar:
+            directories = {'opt', PREFIX, PREFIX + '/bin', 'usr', 'usr/bin'}
+            payload_paths = [PREFIX + '/' + name for name in files]
+            payload_paths.extend(native_payload)
+            for name in payload_paths:
+                directory = PurePosixPath(name).parent
+                while str(directory) != '.':
+                    directories.add(str(directory))
+                    directory = directory.parent
+            for directory in sorted(directories, key=lambda p: (len(p.split('/')), p)):
+                add(tar, directory, directory=True, mode=0o755)
+            for name, value in sorted(files.items()):
+                add(tar, PREFIX + '/' + name, **({'file': core / name, 'mode': value['mode']} if value['type'] == 'file' else {'link': value['target']}))
+            for name, entry in sorted(native_payload.items()):
+                add(tar, name, **entry)
+            for name, target in runtime['executables'].items():
+                safe_name(target)
+                if name not in ('node', 'python', 'uv', 'bash', 'git', 'rg') or target not in files or PREFIX + '/bin/' + name in directories or 'bin/' + name in files:
+                    raise ValueError('invalid or conflicting runtime command')
+                alias = PREFIX + '/bin/' + name
+                if name in ('git', 'python'):
+                    # These bundled wrappers locate support files relative to their invoked path.
+                    add_runtime_launcher(tar, alias, target)
+                else:
+                    add(tar, alias, link='../' + target, mode=0o777)
+            if 'bridge' in files or PREFIX + '/bridge' in directories:
+                raise ValueError('bridge path conflict')
+            add(tar, PREFIX + '/bridge', link='crabot-core/dist', mode=0o777)
+            add_runtime_launcher(tar, 'usr/bin/python3', runtime['executables']['python'])
     layer_sha = checksum(layer)
     with tarfile.open(base_archive, 'r:') as source:
         members = source.getmembers()
@@ -264,6 +353,8 @@ def build(core, base_archive, output, display_packages, terminal_packages=None):
         config['config'].update({'User': '65534:65534', 'WorkingDir': '/workspace', 'Entrypoint': None, 'Cmd': ['/bin/sleep', 'infinity']})
         config['config']['Env'] = [v for v in config['config'].get('Env', []) if not v.startswith('PATH=')] + ['PATH=/' + PREFIX + '/bin:/usr/local/bin:/usr/bin:/bin']
         config['config']['Labels'] = {**config['config'].get('Labels', {}), 'org.crabot.workload.core': release['inventory_sha256']}
+        if executor_names:
+            config['config']['Labels']['org.crabot.workload.worker-executors'] = ','.join(executor_names)
         config_bytes = (json.dumps(config, separators=(',', ':'), sort_keys=True) + '\n').encode()
         image_id = hashlib.sha256(config_bytes).hexdigest()
         manifest = [{'Config': image_id + '.json', 'RepoTags': [], 'Layers': manifest[0]['Layers'] + [layer_sha + '/layer.tar']}]
@@ -279,7 +370,8 @@ def build(core, base_archive, output, display_packages, terminal_packages=None):
             add(tar, 'manifest.json', data=(json.dumps(manifest, separators=(',', ':')) + '\n').encode())
     # Only the exact completed intermediate created by this assembler is retired.
     layer.unlink()
-    return {'id': 'sha256:' + image_id, 'bytes': output.stat().st_size, 'sha256': checksum(output), 'source_core_id': release['inventory_sha256']}
+    return {'id': 'sha256:' + image_id, 'bytes': output.stat().st_size, 'sha256': checksum(output),
+            'source_core_id': release['inventory_sha256'], **({'worker_executors': executor_names} if executor_names else {})}
 
 
 if __name__ == '__main__':
@@ -288,9 +380,12 @@ if __name__ == '__main__':
     parser.add_argument('--base', type=Path, required=True)
     parser.add_argument('--display-packages', type=Path, required=True)
     parser.add_argument('--terminal-packages', type=Path)
+    parser.add_argument('--codex-package', type=Path)
+    parser.add_argument('--claude-executable', type=Path)
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
     result = build(args.core.resolve(strict=True), args.base.resolve(strict=True), args.out.absolute(),
                    args.display_packages.resolve(strict=True),
-                   args.terminal_packages.resolve(strict=True) if args.terminal_packages is not None else None)
+                   args.terminal_packages.resolve(strict=True) if args.terminal_packages is not None else None,
+                   codex_package=args.codex_package, claude_executable=args.claude_executable)
     print(json.dumps(result, separators=(',', ':')))

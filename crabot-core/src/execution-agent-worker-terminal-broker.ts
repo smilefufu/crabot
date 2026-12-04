@@ -1,6 +1,4 @@
 import { randomUUID } from 'node:crypto'
-import fs from 'node:fs'
-import path from 'node:path'
 import {
   managedWorkerExecutable,
   parseAgentWorkerTerminalRequest,
@@ -33,7 +31,7 @@ export class ExecutionAgentWorkerTerminalBroker {
   private readonly terminals = new Map<string, Entry>()
 
   constructor(private readonly connect: () => Promise<Client>, private readonly owner: ExecutionResourceOwner,
-    private readonly releaseRoot: string) {}
+    private readonly executors: readonly Open['executor'][]) {}
 
   async call(owner: object, input: unknown, current: () => void, workAllowed: () => void): Promise<AgentWorkerTerminalResult> {
     current()
@@ -77,17 +75,10 @@ export class ExecutionAgentWorkerTerminalBroker {
       && entry.workerId === request.task_workspace.worker_id && entry.incarnation === request.incarnation_id)) {
       throw new ExecutionControlError('CAPACITY_WAIT')
     }
-    const executable = managedWorkerExecutable(request.executor)
-    const available = () => {
-      const relative = executable.slice('/opt/crabot-runtime/'.length)
-      const installed = path.join(this.releaseRoot, relative)
-      const stat = fs.lstatSync(installed)
-      return stat.isFile() && stat.uid === 0 && (stat.mode & 0o111) !== 0 && (stat.mode & 0o022) === 0
-        && fs.realpathSync(installed) === installed
+    if (!this.executors.includes(request.executor)) {
+      throw new RuntimeRpcError('NOT_READY', '当前工作镜像缺少已核验的外部执行器，请由管理员准备匹配的发行。')
     }
-    let qualified = false
-    try { qualified = available() } catch { /* Missing or unverified immutable material. */ }
-    if (!qualified) throw new RuntimeRpcError('NOT_READY', '工作域缺少已核验的外部执行器。')
+    const executable = managedWorkerExecutable(request.executor)
     const id = randomUUID(), abort = new AbortController()
     const verify = () => { current(); workAllowed() }
     const opened = Promise.resolve().then(() => openExecutionWorkerTerminal(this.connect, this.owner, {

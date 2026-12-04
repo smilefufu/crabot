@@ -1,0 +1,30 @@
+{
+  "codex_version": "0.146.0",
+  "claude_version": "2.1.227",
+  "architectures": {
+    "arm64": {
+      "codex": {
+        "target": "aarch64-unknown-linux-musl",
+        "bytes": 129197153,
+        "unpacked_bytes": 320747839,
+        "sha512_sri": "sha512-qiYDxkkEFnXG7joadJW6Q+XcgyDXCpGdpa9nk/c+i0gEomur1j7bHvx12NfWWCF/y8Tqri6ay+FLuC2MjdehtA=="
+      },
+      "claude": {
+        "bytes": 300923832,
+        "sha256": "db47335532cbcab67a4b3ab16d8f3f77976bf85d53c7d79f8296538aa22bfce6"
+      }
+    },
+    "amd64": {
+      "codex": {
+        "target": "x86_64-unknown-linux-musl",
+        "bytes": 137138170,
+        "unpacked_bytes": 366533442,
+        "sha512_sri": "sha512-fswvyGprAPCMiOEue/7MKMk7pCjh9kZIJfJX5i9atmfnmGYbYCcUhZsEH9LEP0+0t5xyPqDbfNXY7NSxIVuXxA=="
+      },
+      "claude": {
+        "bytes": 304282632,
+        "sha256": "6832dc3f1797b890b71116e5f2dbbf9a83fd3d0498c235b4b0f9cd0e6e499ad6"
+      }
+    }
+  }
+}

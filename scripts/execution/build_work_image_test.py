@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import io
 import json
@@ -49,6 +50,29 @@ def terminal_input(root, architecture):
         pins[package] = {'source': 'pool/main/t/' + archive_name, 'bytes': len(key), 'sha256': sha(key)}
     (root / 'terminal-packages.json').write_text(json.dumps({'packages': {architecture: pins}}))
     return packages, payloads
+
+
+def worker_inputs(root, architecture, *, wrong_machine=False):
+    triple, machine = {'arm64': ('aarch64-unknown-linux-musl', 183), 'amd64': ('x86_64-unknown-linux-musl', 62)}[architecture]
+    elf = b'\x7fELF\x02\x01'.ljust(18, b'\0') + (0 if wrong_machine else machine).to_bytes(2, 'little')
+    executables = ('bin/codex', 'bin/codex-code-mode-host', 'codex-resources/bwrap',
+                   'codex-resources/zsh/bin/zsh', 'codex-path/rg')
+    vendor = 'package/vendor/' + triple + '/'
+    resources = {vendor + name: (elf, 0o755) for name in executables}
+    resources.update({vendor + 'codex-package.json': (b'{}', 0o644), 'package/package.json': (b'{}', 0o644),
+                      'package/README.md': (b'release notes', 0o644)})
+    codex = root / 'codex.tgz'
+    with tarfile.open(codex, mode='w:gz') as archive:
+        for name, (data, mode) in resources.items():
+            add(archive, name, data, mode)
+    claude = root / 'claude'
+    claude.write_bytes(elf)
+    pin = {'codex': {'target': triple, 'bytes': codex.stat().st_size,
+                     'unpacked_bytes': sum(len(data) for data, _ in resources.values()),
+                     'sha512_sri': 'sha512-' + base64.b64encode(hashlib.sha512(codex.read_bytes()).digest()).decode()},
+           'claude': {'bytes': claude.stat().st_size, 'sha256': sha(elf)}}
+    (root / 'worker-executors.json').write_text(json.dumps({'architectures': {architecture: pin}}))
+    return codex, claude, executables
 
 
 class WorkImageTests(unittest.TestCase):
@@ -124,6 +148,7 @@ class WorkImageTests(unittest.TestCase):
                       patch.dict('os.environ', {'LD_LIBRARY_PATH': '/fixture/python-libraries'}),
                       patch('subprocess.run', side_effect=unpack_payload) as unpack):
                     result = build(core, base, root / 'work.tar', packages)
+                self.assertNotIn('worker_executors', result)
                 self.assertEqual(unpack.call_args_list, [call(
                     ['/usr/bin/dpkg-deb', '--fsys-tarfile', '-'],
                     input=(packages / name).read_bytes(), capture_output=True, timeout=30, check=True,
@@ -208,6 +233,57 @@ class WorkImageTests(unittest.TestCase):
                         self.assertEqual(layer.extractfile('usr/share/doc/tmux/copyright').read(), b'license')
                         self.assertNotIn('usr/bin/tmux', layer.getnames())
                         self.assertNotIn('etc/ignored.conf', layer.getnames())
+
+    def test_seals_optional_worker_programs_and_native_siblings_in_the_work_image(self):
+        for machine, core_arch, arch in [('aarch64', 'arm64', 'arm64'), ('x86_64', 'x64', 'amd64')]:
+            with self.subTest(arch=arch), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                build, core, base, display, payloads, fixed = self.make_input(root, core_arch, arch)
+                terminal, more = terminal_input(root, arch)
+                payloads.update(more)
+                codex, claude, executables = worker_inputs(root, arch)
+                (root / 'image-assets.json').write_text(json.dumps({arch: {'python': fixed}}))
+                target = root / 'work.tar'
+                with (patch('os.uname', return_value=SimpleNamespace(sysname='Linux', machine=machine)),
+                      patch('subprocess.run', side_effect=lambda *_, input, **__: SimpleNamespace(stdout=payloads[input]))):
+                    result = build(core, base, target, display, terminal, codex_package=codex,
+                                   claude_executable=claude if arch == 'arm64' else None)
+                expected = ['claude-code', 'codex'] if arch == 'arm64' else ['codex']
+                self.assertEqual(result['worker_executors'], expected)
+                self.assertFalse((core / 'worker-executors').exists())
+                self.assertEqual(list(root.glob('worker-material-*')), [])
+                with tarfile.open(target) as output:
+                    item, = json.load(output.extractfile('manifest.json'))
+                    config = json.load(output.extractfile(item['Config']))
+                    self.assertEqual(config['config']['Labels']['org.crabot.workload.worker-executors'], ','.join(expected))
+                    with tarfile.open(fileobj=output.extractfile(item['Layers'][-1])) as layer:
+                        prefix = 'opt/crabot-runtime/worker-executors/'
+                        for name in executables:
+                            self.assertEqual(layer.getmember(prefix + name).mode, 0o755)
+                        self.assertEqual(layer.getmember(prefix + 'codex-package.json').mode, 0o644)
+                        self.assertEqual(prefix + 'bin/claude' in layer.getnames(), arch == 'arm64')
+                        self.assertNotIn(prefix + 'package.json', layer.getnames())
+
+    def test_worker_material_rejects_an_unverified_archive_and_a_foreign_elf(self):
+        for scenario, error in [('checksum', 'checksum mismatch'), ('machine', 'ELF architecture mismatch')]:
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                build, core, base, display, payloads, fixed = self.make_input(root, 'arm64', 'arm64')
+                terminal, more = terminal_input(root, 'arm64')
+                payloads.update(more)
+                codex, claude, _ = worker_inputs(root, 'arm64', wrong_machine=scenario == 'machine')
+                if scenario == 'checksum':
+                    codex.write_bytes(b'!' * codex.stat().st_size)
+                (root / 'image-assets.json').write_text(json.dumps({'arm64': {'python': fixed}}))
+                target = root / 'work.tar'
+                with (patch('os.uname', return_value=SimpleNamespace(sysname='Linux', machine='aarch64')),
+                      patch('subprocess.run', side_effect=lambda *_, input, **__: SimpleNamespace(stdout=payloads[input])),
+                      self.assertRaisesRegex(ValueError, error)):
+                    build(core, base, target, display, terminal, codex_package=codex,
+                          claude_executable=claude if scenario == 'machine' else None)
+                self.assertFalse(target.exists())
+                self.assertFalse(target.with_suffix('.layer.tar').exists())
+                self.assertEqual(list(root.glob('worker-material-*')), [])
 
     def test_terminal_library_link_must_stay_with_its_fixed_target(self):
         with tempfile.TemporaryDirectory() as temp:

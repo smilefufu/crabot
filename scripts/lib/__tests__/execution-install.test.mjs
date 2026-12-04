@@ -1,7 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import { parseExecutionImages } from '../execution-images.mjs'
+import { promises as fs, readFileSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { parseExecutionImages, readInstalledWorkerExecutors } from '../execution-images.mjs'
 import { executionInstallDiagnostic, executionInstallRetry } from '../execution-install-diagnostics.mjs'
 
 // Shape and refusal fixtures only, never deployment capacity qualification.
@@ -42,6 +44,35 @@ for (const [name, change] of Object.entries({
 })) test('image material refuses ' + name, () => {
   const value = material();change(value)
   assert.throws(() => parseExecutionImages(value, profile), { code: 'CRABOT_EXECUTION_INSTALL_UNVERIFIED' })
+})
+
+test('recognizes only the canonical optional executor list tied to the selected Work image', () => {
+  const input = material()
+  assert.equal(parseExecutionImages(input, profile).worker_executors, undefined)
+  for (const allowed of [['codex'], ['claude-code'], ['claude-code', 'codex']]) {
+    assert.deepEqual(parseExecutionImages({ ...input, worker_executors: allowed }, profile).worker_executors, allowed)
+  }
+  for (const invalid of [[], ['shell'], ['codex', 'codex'], ['codex', 'claude-code'], [['codex']], 'codex', null]) {
+    assert.throws(() => parseExecutionImages({ ...input, worker_executors: invalid }, profile), { code: 'CRABOT_EXECUTION_INSTALL_UNVERIFIED' })
+  }
+})
+
+test('Core reads only a protected inventory for the same Work image', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'crabot-work-image-manifest-'))
+  t.after(() => fs.rm(root, { recursive: true, force: true }))
+  const directory = path.join(await fs.realpath(root), '.execution-images')
+  const file = path.join(directory, 'manifest.json'), input = material()
+  await fs.mkdir(directory, { mode: 0o755 })
+  await fs.writeFile(file, JSON.stringify({ ...input, worker_executors: ['codex'] }), { mode: 0o644 })
+  const lstat = fs.lstat
+  if (process.getuid?.() !== 0) {
+    assert.deepEqual(await readInstalledWorkerExecutors(path.dirname(directory), profile), [])
+    t.mock.method(fs, 'lstat', async name => Object.assign(await lstat(name), { uid: 0 }))
+  }
+  assert.deepEqual(await readInstalledWorkerExecutors(path.dirname(directory), profile), ['codex'])
+  assert.deepEqual(await readInstalledWorkerExecutors(path.dirname(directory), { ...profile, image: 'sha256:' + '2'.repeat(64) }), [])
+  await fs.chmod(file, 0o666)
+  assert.deepEqual(await readInstalledWorkerExecutors(path.dirname(directory), profile), [])
 })
 
 test('repair diagnostics select the fixed service and explicit Root retry without printing arbitrary errors', () => {

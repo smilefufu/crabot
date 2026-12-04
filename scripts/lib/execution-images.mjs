@@ -18,9 +18,15 @@ export function fixedExecutionImageAssets(arch) {
 }
 
 export function parseExecutionImages(value, profile) {
-  if (!value || Object.keys(value).sort().join(',') !== 'arch,host_reserve,images,source_core_id,version' || value.version !== 1
+  const keys = value && Object.keys(value).sort().join(',')
+  if ((keys !== 'arch,host_reserve,images,source_core_id,version' && keys !== 'arch,host_reserve,images,source_core_id,version,worker_executors') || value.version !== 1
     || value.arch !== profile.arch || !/^[a-f0-9]{64}$/.test(value.source_core_id ?? '')
     || !value.images || Object.keys(value.images).sort().join(',') !== 'egress,execd,work') fail()
+  if (Object.hasOwn(value, 'worker_executors')) {
+    const executors = value.worker_executors
+    if (!Array.isArray(executors) || !executors.every(name => name === 'claude-code' || name === 'codex')
+      || !['claude-code', 'codex', 'claude-code,codex'].includes(executors.join(','))) fail()
+  }
   const reserve = value.host_reserve
   if (!reserve || Object.keys(reserve).sort().join(',') !== 'memory_bytes,nano_cpus,pids'
     || !Object.values(reserve).every(n => Number.isSafeInteger(n) && n > 0)) fail()
@@ -55,4 +61,18 @@ export async function readExecutionImages(root, { required = false } = {}) {
     if (!info.isFile() || info.size !== row.bytes || await digestFile(file) !== row.sha256) fail()
   }
   return { directory, manifest, profile, files }
+}
+
+// The managed installation already verifies its complete inventory and Work archive.
+// Core only reads sealed metadata to reject absent material before domain admission.
+export async function readInstalledWorkerExecutors(root, profile) {
+  const directory = path.join(root, '.execution-images'), file = path.join(directory, 'manifest.json')
+  try {
+    const [dir, info] = await Promise.all([fs.lstat(directory), fs.lstat(file)])
+    if (!dir.isDirectory() || !info.isFile() || dir.uid !== 0 || info.uid !== 0
+      || (dir.mode | info.mode) & 0o7022 || info.size > 8192 || await fs.realpath(directory) !== directory) return []
+    return parseExecutionImages(JSON.parse(await fs.readFile(file, 'utf8')), profile).worker_executors ?? []
+  } catch {
+    return []
+  }
 }

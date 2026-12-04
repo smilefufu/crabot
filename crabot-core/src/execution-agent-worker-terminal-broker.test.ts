@@ -1,4 +1,3 @@
-import fs from 'node:fs'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentWorkerTerminalRequest } from 'crabot-shared/dist/agent-worker-terminal.js'
 import { ExecutionAgentWorkerTerminalBroker } from './execution-agent-worker-terminal-broker.js'
@@ -13,20 +12,13 @@ const request = {
 } satisfies AgentWorkerTerminalRequest
 
 function fixture() {
-  const installed = '/opt/fixed-release/worker-executors/bin/codex'
-  const unrelated = new Error('missing')
-  const lstat = fs.lstatSync, realpath = fs.realpathSync
-  vi.spyOn(fs, 'lstatSync').mockImplementation(((file: string, ...rest: unknown[]) => file === installed
-    ? { isFile: () => true, uid: 0, mode: 0o100755 } : Reflect.apply(lstat, fs, [file, ...rest])) as typeof fs.lstatSync)
-  vi.spyOn(fs, 'realpathSync').mockImplementation(((file: string, ...rest: unknown[]) => file === installed
-    ? file : Reflect.apply(realpath, fs, [file, ...rest])) as typeof fs.realpathSync)
   const channel = {
     request: vi.fn(async () => ({ id: 2, ok: true, result: { accepted: true } } as const)),
     close: vi.fn(async () => {}),
   }
-  const connect = vi.fn(async (): Promise<never> => { throw unrelated })
+  const connect = vi.fn(async (): Promise<never> => { throw new Error('Unexpected connection') })
   const opened = vi.spyOn(terminal, 'openExecutionWorkerTerminal').mockResolvedValue(channel as unknown as terminal.ExecutionWorkerTerminal)
-  const broker = new ExecutionAgentWorkerTerminalBroker(connect, owner, '/opt/fixed-release')
+  const broker = new ExecutionAgentWorkerTerminalBroker(connect, owner, ['codex'])
   const agent = {}, neighbor = {}, current = vi.fn(() => {}), allowed = vi.fn(() => {})
   return { broker, channel, opened, agent, neighbor, current, allowed }
 }

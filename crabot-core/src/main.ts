@@ -163,15 +163,19 @@ async function main(): Promise<void> {
     require('../../scripts/lib/process-identity.cjs').inspectPeerCredentials,
     { inFlight: 4, frameBytes: 65536, pendingBytes: 131080, requestMs: 45000 })
   const agentMcpDomains = managedSystem ? new ExecutionAgentMcpRegistry(32) : undefined
-  const work = managedSystem
-    ? parseLinuxExecutionInstalledProfile(JSON.parse(fs.readFileSync(path.join(CRABOT_ROOT, 'execution-profile.json'), 'utf-8'))).workload.work
+  const installedExecutionProfile = managedSystem
+    ? parseLinuxExecutionInstalledProfile(JSON.parse(fs.readFileSync(path.join(CRABOT_ROOT, 'execution-profile.json'), 'utf-8')))
     : undefined
+  const work = installedExecutionProfile?.workload.work
   const agentMcpBroker = work && agentMcpDomains ? new ExecutionAgentMcpBroker(agentMcpDomains, (request, signal, desktop) =>
     beginAgentMcpDomain(CRABOT_ROOT, connectAgentDomain, request, signal, managedSystem.owner, work, desktop), 32, 64) : undefined
   const agentScheduleBroker = managedSystem ? new ExecutionAgentScheduleBroker(connectAgentDomain, managedSystem.owner) : undefined
   const agentBuiltinShellBroker = managedSystem ? new ExecutionAgentBuiltinShellBroker(connectAgentDomain, managedSystem.owner) : undefined
   const agentBuiltinFileBroker = managedSystem ? new ExecutionAgentBuiltinFileBroker(connectAgentDomain, managedSystem.owner) : undefined
-  const agentWorkerTerminalBroker = managedSystem ? new ExecutionAgentWorkerTerminalBroker(connectAgentDomain, managedSystem.owner, CRABOT_ROOT) : undefined
+  const agentWorkerTerminalBroker = managedSystem && installedExecutionProfile
+    ? new ExecutionAgentWorkerTerminalBroker(connectAgentDomain, managedSystem.owner,
+      await require('../../scripts/lib/execution-images.mjs').readInstalledWorkerExecutors(CRABOT_ROOT, installedExecutionProfile))
+    : undefined
   const manager = new ModuleManager({
     port: PORT,
     port_range: {

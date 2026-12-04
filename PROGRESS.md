@@ -177,6 +177,7 @@
 - CLI 私有运行目录沿原数据路径派生，仅随本 Worker 绑定到工作域。P78 在 ARM64 实际核验两账号并行的目录 inode、错误所有者拒绝、替换拒绝、第二个挂载失败后的回收和原文件保留，复验通过后验证机正常关闭。Core 178 项及 Shared 4 项定向回归通过。正式 Agent CLI 接线与发行环境验收继续推进。
 - 终端 IPC 已绑定原 Agent 子进程和当前 Worker 化身。Core 仅解析固定镜像中的官方 CLI 入口，同一化身使用固定 Root 执行编号。真实 Agent IPC、旧代拒绝、断连后防重复、退出证明及 Agent 实际目录绑定通过定向回归，Core 89 项、Agent 5 项和两端类型检查通过。真实 Codex、Claude Code 适配器仍待接线和正式包验收。
 - P79 在 ARM64 实际验证两份原终端的就绪读回、中文多行、Tab/Escape 类控制键边界、独立提交和原进程回收。两份官方原生程序在固定 Debian、断网和限额内通过版本探针，Codex 0.146.0 的 npm 校验通过，Claude Code 2.1.227 的 npm 二进制与发行签名摘要一致。Shared 5 项、Agent 44 项定向回归及类型检查通过。此轮覆盖材料和终端，正式 Worker 任务和会话尚在接线。
+- [外部 Worker 发行材料](crabot-docs/superpowers/specs/2026-12-04-work-image-worker-executors-design.md)可按需封入 Work。流式核对两架构的真实 Codex npm 归档、全部文件布局、SHA512 和 ELF，Claude 使用已验签清单中的固定 SHA256。Core 只读取同一镜像的保护清单，缺材料时在申请工作位前拒绝。Work 构建 7 项、发行清单及安装 33 项、Core 43 项定向回归和类型检查通过。正式 Worker 入口及 Provider、授权和会话仍需验收。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）
 
