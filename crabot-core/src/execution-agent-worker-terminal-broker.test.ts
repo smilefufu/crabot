@@ -76,6 +76,18 @@ describe('an original Agent child and its worker terminal', () => {
     expect(codex.opened.mock.lastCall?.[3].env.CRABOT_WORKER_ADMIN_PROVIDER_KEY).toBe('fixture')
   })
 
+  it('routes the original authorized Claude hostname and rejects an unrelated address', async () => {
+    const f = fixture(['claude-code'])
+    const env = { ANTHROPIC_BASE_URL: 'https://api.example.com/v1', ANTHROPIC_AUTH_TOKEN: 'fixture', ANTHROPIC_MODEL: 'model' }
+    const launch = { ...request, executor: 'claude-code', provider_hostname: 'api.example.com', env }
+    await expect(f.broker.call(f.agent, { ...launch, provider_hostname: 'other.example.com' }, f.current, f.allowed))
+      .rejects.toHaveProperty('code', 'INVALID_PARAMS')
+    await expect(f.broker.call(f.agent, { ...launch, env: {} }, f.current, f.allowed)).rejects.toHaveProperty('code', 'INVALID_PARAMS')
+    expect(f.opened).not.toHaveBeenCalled()
+    await f.broker.call(f.agent, launch, f.current, f.allowed)
+    expect(f.opened.mock.calls[0][2]).toMatchObject({ provider_hostname: 'api.example.com' })
+  })
+
   it('rejects host environment and incomplete or unrelated credentials before acquiring a domain', async () => {
     const f = fixture(['codex', 'claude-code'])
     for (const env of [{ PATH: '/home/example/bin' }, { CODEX_HOME: '/home/example/.codex' },

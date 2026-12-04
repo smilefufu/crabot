@@ -24,6 +24,7 @@ export interface ExecutionControlCreateRequest extends ExecutionControlRequestBa
   workspace_id: string
   task_workspace?: ExecutionTaskWorkspaceBinding
   worker_runtime?: ExecutionWorkerRuntimeBinding
+  provider_hostname?: string
 }
 export interface ExecutionControlDomainRequest extends ExecutionControlRequestBase {
   method: 'get_domain' | 'stop_domain'

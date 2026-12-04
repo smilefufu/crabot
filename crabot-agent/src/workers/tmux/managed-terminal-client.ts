@@ -12,7 +12,7 @@ import type { Workspace } from '../types.js'
 
 export type AgentWorkerTerminalRpc = (request: AgentWorkerTerminalRequest) => Promise<AgentWorkerTerminalResult>
 type Start = Extract<AgentWorkerTerminalRequest, { operation: 'open' }>
-type WorkerLaunch = Pick<Start, 'incarnation_id' | 'executor' | 'args' | 'env'> & {
+type WorkerLaunch = Pick<Start, 'incarnation_id' | 'executor' | 'args' | 'env' | 'provider_hostname'> & {
   worker_id: string
   workspace: Workspace
 }
@@ -34,7 +34,7 @@ const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
 export async function openManagedWorkerTerminal(rpc: AgentWorkerTerminalRpc, launch: WorkerLaunch,
   verify: () => Promise<void>): Promise<ManagedWorkerTerminal> {
   await verify()
-  const { worker_id, workspace, incarnation_id, executor, args, env } = launch
+  const { worker_id, workspace, incarnation_id, executor, args, env, provider_hostname } = launch
   const uid = process.getuid?.()
   if (process.platform !== 'linux' || !uid || workspace.workspace_id !== 'default' || !workspace.runtime_root
     || workspace.runtime_root !== path.join(getDataRootDir(), 'agent', 'worker-runtime', worker_id)) throw unverified()
@@ -45,7 +45,8 @@ export async function openManagedWorkerTerminal(rpc: AgentWorkerTerminalRpc, lau
   const worker_runtime = { device: String(runtime.dev), inode: String(runtime.ino) }
   if (!isExecutionWorkerRuntimeBinding(worker_runtime)) throw unverified()
   await verify()
-  const opened = await rpc({ operation: 'open', incarnation_id, executor, args, env, task_workspace, worker_runtime })
+  const opened = await rpc({ operation: 'open', incarnation_id, executor, args, env, task_workspace, worker_runtime,
+    ...(provider_hostname === undefined ? {} : { provider_hostname }) })
   if (!opened || !('terminal_id' in opened) || typeof opened.terminal_id !== 'string' || !uuid.test(opened.terminal_id)) throw unknown()
   const terminal_id = opened.terminal_id
   let closing: Promise<void> | undefined

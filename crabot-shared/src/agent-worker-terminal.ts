@@ -15,7 +15,7 @@ export type AgentWorkerTerminalCommand =
 
 export type AgentWorkerTerminalRequest =
   | { operation: 'open'; incarnation_id: string; executor: 'codex' | 'claude-code'; task_workspace: ExecutionTaskWorkspaceBinding;
-      worker_runtime: ExecutionWorkerRuntimeBinding; args: string[]; env: Record<string, string> }
+      worker_runtime: ExecutionWorkerRuntimeBinding; provider_hostname?: string; args: string[]; env: Record<string, string> }
   | { operation: 'command'; terminal_id: string; command: AgentWorkerTerminalCommand }
   | { operation: 'close'; terminal_id: string }
 
@@ -38,6 +38,22 @@ const binaries = Object.freeze({
 
 export function managedWorkerExecutable(executor: Open['executor']): string {
   return binaries[executor]
+}
+
+export function isManagedProviderHostname(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length > 253) return false
+  const labels = value.split('.'), suffix = labels[labels.length - 1]
+  return labels.length >= 2 && /^[a-z]/.test(suffix)
+    && !['local', 'localhost', 'internal', 'invalid', 'test', 'example'].includes(suffix)
+    && labels.every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))
+}
+
+export function managedProviderHostname(endpoint: string): string | undefined {
+  try {
+    const url = new URL(endpoint)
+    if (url.protocol === 'https:' && !url.port && !url.username && !url.password && !url.hash
+      && isManagedProviderHostname(url.hostname)) return url.hostname
+  } catch { /* The configured Provider address is not usable by this carrier. */ }
 }
 
 /** The child environment for a parsed request in its original Work domain. */
@@ -64,8 +80,11 @@ const uuid = (value: unknown): value is string => typeof value === 'string'
 export function parseAgentWorkerTerminalRequest(value: unknown): AgentWorkerTerminalRequest {
   if (!record(value)) return invalid()
   if (value.operation === 'open') {
-    const { incarnation_id, executor, task_workspace, worker_runtime, args, env } = value
-    if (!fields(value, 'args,env,executor,incarnation_id,operation,task_workspace,worker_runtime')
+    const { incarnation_id, executor, task_workspace, worker_runtime, provider_hostname, args, env } = value
+    const withProvider = Object.hasOwn(value, 'provider_hostname')
+    const expected = withProvider ? 'args,env,executor,incarnation_id,operation,provider_hostname,task_workspace,worker_runtime'
+      : 'args,env,executor,incarnation_id,operation,task_workspace,worker_runtime'
+    if (!fields(value, expected) || (withProvider && !isManagedProviderHostname(provider_hostname))
       || !uuid(incarnation_id) || (executor !== 'codex' && executor !== 'claude-code')
       || !isExecutionTaskWorkspaceBinding(task_workspace) || !isExecutionWorkerRuntimeBinding(worker_runtime)
       || !Array.isArray(args) || args.length > 255) return invalid()
@@ -74,9 +93,12 @@ export function parseAgentWorkerTerminalRequest(value: unknown): AgentWorkerTerm
       const workload = parseExecutionWorkloadRequest({ version: 1, argv: [managedWorkerExecutable(executor), ...args], cwd, env })
       const fields = Object.keys(workload.env)
       const allowed = connectionVariables[executor]
-      if (fields.length > 0 && (fields.length !== allowed.length || !allowed.every(key => workload.env[key]?.trim()))) return invalid()
+      if ((fields.length > 0 || withProvider) && (fields.length !== allowed.length || !allowed.every(key => workload.env[key]?.trim()))) return invalid()
+      if (typeof provider_hostname === 'string' && executor === 'claude-code'
+        && managedProviderHostname(workload.env.ANTHROPIC_BASE_URL) !== provider_hostname) return invalid()
       return { operation: 'open', incarnation_id: incarnation_id.toLowerCase(), executor, task_workspace: { ...task_workspace },
-        worker_runtime: { ...worker_runtime }, args: workload.argv.slice(1), env: workload.env }
+        worker_runtime: { ...worker_runtime }, args: workload.argv.slice(1), env: workload.env,
+        ...(typeof provider_hostname === 'string' ? { provider_hostname } : {}) }
     } catch { return invalid() }
   }
   const terminal_id = value.terminal_id

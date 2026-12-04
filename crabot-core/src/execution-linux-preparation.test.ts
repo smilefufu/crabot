@@ -13,10 +13,13 @@ import type { LinuxExecutionResourceSlot } from './execution-opensandbox-types.j
 import { ExecutionControlError } from './execution-control-protocol.js'
 import { executionSystemdDirectory } from './execution-systemd-shutdown.js'
 
+import type { LinuxExecutionProviderResolver } from './execution-linux-provider-egress.js'
+import * as workspaceAnchors from './execution-linux-workspace-anchor.js'
+
 vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
 afterEach(() => { vi.restoreAllMocks() })
 
-function fixture() {
+function fixture(resolveProvider?: LinuxExecutionProviderResolver) {
   vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');vi.spyOn(process, 'getuid').mockReturnValue(0)
   const memory = 1048576, group = '/crabot.slice/crabot-a.slice', files = new Map<string, string>([
     ['/proc/self/mountinfo', '26 21 7:1 / /volume rw,nodev,nosuid - ext4 /dev/loop1 rw,nodev,nosuid'],
@@ -72,8 +75,9 @@ function fixture() {
   const slots={snapshot:()=>({version:1,slots:[structuredClone(slot)]}),claim,persistenceBlocked:false} as unknown as LinuxExecutionSlots
   const activate=vi.fn(async()=>({state:'active'}))
   const supervisor={run:activate,persistenceBlocked:false} as unknown as LinuxExecutionResourceSupervisor
-  const resources = new LinuxExecutionResources({ runtime_directory: '/run/cqresources', image: 'sha256:' + '1'.repeat(64), arch: 'arm64' }, {
+  const resources = new LinuxExecutionResources({ runtime_directory: '/run/cqresources', image: 'sha256:' + '1'.repeat(64), arch: 'arm64', resolveProvider }, {
     account: () => ({ uid: 62001, gid: 62001, parent: { parent: 'crabot-a.slice', cgroup_path: group, memory_bytes: 16 * memory, pids: 64, nano_cpus: 1000000000 },
+      taskWorkspacesRoot: '/owner/workspaces', workerRuntimeRoot: '/owner/agent/worker-runtime',
       workspaces: new Map([['default', { path: '/volume/work', volume: '/volume', max_bytes: 16 * memory, max_inodes: 128 }]]) }),
     profile: () => ({ work: { memory_bytes: memory, pids: 16, nano_cpus: 250000000 }, auxiliary: { memory_bytes: memory, pids: 16, nano_cpus: 250000000 },
       disk_bytes: memory, runtime_bytes: memory }),
@@ -87,7 +91,46 @@ function fixture() {
   return { resources, context, request, record, slot, claim, activate, commandStarted, finish: (error: Error) => finish(error) }
 }
 
+const providerDomain = (request: ExecutionControlCreateRequest): ExecutionControlCreateRequest => ({
+  ...request, profile_id: 'worker-terminal-v1', provider_hostname: 'api.example.com',
+  task_workspace: { layout: 'default_task', worker_id: 'w-11111111-1111-4111-8111-111111111111', device: '3', inode: '9' },
+  worker_runtime: { device: '3', inode: '20' },
+})
+
 describe('Linux preparation producer settlement', () => {
+  it('prepares exactly the current Provider address and binds its derived hosts file before native dispatch', async () => {
+    const resolver = vi.fn(async () => ['1.1.1.1'])
+    const f = fixture(resolver)
+    vi.spyOn(workspaceAnchors, 'verifyLinuxExecutionWorkspaceSource').mockImplementation(() => {})
+    const prepared = await f.resources.prepare(f.context, providerDomain(f.request))
+    const work = JSON.parse(prepared.plan(f.record).request_json)
+    expect(resolver).toHaveBeenCalledWith('api.example.com', expect.any(Function))
+    expect(work.networkPolicy).toEqual({ defaultAction: 'deny', egress: [{ action: 'allow', target: '1.1.1.1', ports: [443] }] })
+    expect(work.volumes.at(-1)).toEqual({ name: 'provider-hosts', mountPath: '/etc/hosts', readOnly: true,
+      host: { path: expect.stringMatching(/\/io\/provider-hosts\.[a-f0-9]{64}$/) } })
+    expect(f.claim).not.toHaveBeenCalled()
+    expect(execFile).not.toHaveBeenCalled()
+    prepared.releasePreparation()
+    const ordinary = await f.resources.prepare(f.context, f.request)
+    expect(JSON.parse(ordinary.plan(f.record).request_json).networkPolicy).toEqual({ defaultAction: 'deny', egress: [] })
+    expect(resolver).toHaveBeenCalledOnce()
+    ordinary.releasePreparation()
+  })
+
+  it('does not reserve a work slot for another profile or a withdrawn original Provider selection', async () => {
+    const resolver = vi.fn(async () => ['1.1.1.1'])
+    const f = fixture(resolver)
+    await expect(f.resources.prepare(f.context, { ...f.request, provider_hostname: 'api.example.com' }))
+      .rejects.toHaveProperty('code', 'UNAUTHORIZED')
+    expect(resolver).not.toHaveBeenCalled()
+    const current = vi.fn(() => false)
+    await expect(f.resources.prepare({ ...f.context, isCurrent: current }, providerDomain(f.request)))
+      .rejects.toHaveProperty('code', 'STALE_INSTANCE')
+    expect(f.claim).not.toHaveBeenCalled()
+    expect(f.slot.lease).toBeNull()
+    expect(execFile).not.toHaveBeenCalled()
+  })
+
   it('distinguishes finite helper admission from an uncertain launched helper',async()=>{
     const f=fixture(),prepared=await f.resources.prepare(f.context,f.request),plan=prepared.plan(f.record)
     f.activate.mockRejectedValueOnce(new ExecutionControlError('CAPACITY_WAIT'))

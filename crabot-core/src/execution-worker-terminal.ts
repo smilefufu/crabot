@@ -96,7 +96,7 @@ export class ExecutionWorkerTerminal {
 
 /** Preparation owns cancellation until the original terminal is published to its caller. */
 export async function openExecutionWorkerTerminal(connect: () => Promise<Client>, owner: ExecutionResourceOwner,
-  bindings: { incarnation_id: string; task_workspace: ExecutionTaskWorkspaceBinding; worker_runtime: ExecutionWorkerRuntimeBinding },
+  bindings: { incarnation_id: string; task_workspace: ExecutionTaskWorkspaceBinding; worker_runtime: ExecutionWorkerRuntimeBinding; provider_hostname?: string },
   workload: Start['workload'], verify: () => void, signal?: AbortSignal): Promise<ExecutionWorkerTerminal> {
   let published = false
   const verifyPreparing = () => {
@@ -115,6 +115,7 @@ export async function openExecutionWorkerTerminal(connect: () => Promise<Client>
     domain = await ExecutionDomainChannel.open(client, owner, {
       execution_id: executionId, profile_id: 'worker-terminal-v1',
       workspace_id: 'default', task_workspace: originalBindings.task_workspace, worker_runtime: originalBindings.worker_runtime,
+      ...(originalBindings.provider_hostname === undefined ? {} : { provider_hostname: originalBindings.provider_hostname }),
     }, {
       version: 1, argv: ['/opt/crabot-runtime/bin/node', '/opt/crabot-runtime/crabot-agent/dist/workers/tmux/managed-terminal-main.js'],
       cwd: '/workspace', env: {},

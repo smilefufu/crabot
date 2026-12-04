@@ -55,6 +55,11 @@ describe('the Core connection to one original worker terminal', () => {
     expect(creation).toEqual({ execution_id: 'worker-terminal-' + bindings.incarnation_id, profile_id: 'worker-terminal-v1',
       workspace_id: 'default', task_workspace: bindings.task_workspace, worker_runtime: bindings.worker_runtime })
     expect(parseExecutionDomainCreation(creation)).toEqual(creation)
+    const provider = { ...creation, provider_hostname: 'api.example.com' }
+    expect(parseExecutionDomainCreation(provider)).toEqual(provider)
+    expect(() => parseExecutionDomainCreation({ ...provider, profile_id: 'builtin-file-v1' })).toThrow('INVALID_REQUEST')
+    expect(() => parseExecutionDomainCreation({ ...provider, provider_hostname: 'https://api.example.com' })).toThrow('INVALID_REQUEST')
+    expect(() => parseExecutionDomainCreation({ ...provider, provider_hostname: '127.0.0.1' })).toThrow('INVALID_REQUEST')
     expect(() => parseExecutionDomainCreation({ ...creation, task_workspace: undefined })).toThrow('INVALID_REQUEST')
     expect(() => parseExecutionDomainCreation({ ...creation, worker_runtime: undefined })).toThrow('INVALID_REQUEST')
     expect(() => parseExecutionDomainCreation({ ...creation, worker_runtime: { ...bindings.worker_runtime, path: '/tmp' } })).toThrow('INVALID_REQUEST')

@@ -1,4 +1,5 @@
 import { isExecutionTaskWorkspaceBinding } from 'crabot-shared'
+import { isManagedProviderHostname } from 'crabot-shared/dist/agent-worker-terminal.js'
 import { isExecutionWorkerRuntimeBinding } from 'crabot-shared/dist/execution-terminal.js'
 import type { ExecutionControlCreateRequest, ExecutionControlErrorCode, ExecutionControlRequest, ExecutionControlOutput } from './execution-control-types.js'
 
@@ -23,9 +24,14 @@ export function parseExecutionDomainCreation(value: unknown): DomainCreation {
   const request = value as Record<string, unknown>
   const task = profileUsesTaskWorkspace(request.profile_id)
   const terminal = request.profile_id === 'worker-terminal-v1'
-  const expected = terminal ? 'execution_id,profile_id,task_workspace,worker_runtime,workspace_id'
-    : task ? 'execution_id,profile_id,task_workspace,workspace_id' : 'execution_id,profile_id,workspace_id'
-  if (Object.keys(request).sort().join(',') !== expected || !controlId(request.execution_id) || !controlId(request.profile_id)
+  const withProvider = Object.prototype.hasOwnProperty.call(request, 'provider_hostname')
+  if (withProvider && (!terminal || !isManagedProviderHostname(request.provider_hostname))) return invalid()
+  const expected = ['execution_id', 'profile_id']
+  if (withProvider) expected.push('provider_hostname')
+  if (task) expected.push('task_workspace')
+  if (terminal) expected.push('worker_runtime')
+  expected.push('workspace_id')
+  if (Object.keys(request).sort().join(',') !== expected.join(',') || !controlId(request.execution_id) || !controlId(request.profile_id)
     || (request.workspace_id !== 'default' && !controlUuid(request.workspace_id))) return invalid()
   if (task && (request.workspace_id !== 'default' || !isExecutionTaskWorkspaceBinding(request.task_workspace))) return invalid()
   if (terminal && !isExecutionWorkerRuntimeBinding(request.worker_runtime)) return invalid()

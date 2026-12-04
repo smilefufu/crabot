@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LinuxExecutionResources } from './execution-linux-resources.js'
 import { ExecutionControlError } from './execution-control-protocol.js'
@@ -128,7 +129,8 @@ describe('the original worker runtime mount', () => {
     const volumes = [volume('/workspace', workspace), volume('/run/crabot-bridge', directory + '/io/channel'),
       volume('/etc/passwd', directory + '/io/passwd', true), volume('/etc/group', directory + '/io/group', true),
       volume('/opt/opensandbox', directory + '/runtime'), volume('/run/crabot-worker', runtime)]
-    const plan = { ...f.plan, request_json: JSON.stringify({ volumes }) }
+    const policy = { defaultAction: 'deny', egress: [] }
+    const plan = { ...f.plan, request_json: JSON.stringify({ volumes, networkPolicy: policy }) }
     const mounts = (role: 'work' | 'auxiliary', requested = plan) => Reflect.get(f.resources, 'mounts').call(f.resources, f.record, requested, role)
     return { ...f, plan, directory, workspace, runtime, workerId, volumes, mounts }
   }
@@ -140,8 +142,26 @@ describe('the original worker runtime mount', () => {
     for (const path of [f.runtime.replace(f.workerId, 'w-22222222-2222-4222-8222-222222222222'), '/tmp/foreign']) {
       const volumes = structuredClone(f.volumes)
       volumes[5].host.path = path
-      expect(() => f.mounts('work', { ...f.plan, request_json: JSON.stringify({ volumes }) })).toThrow('NOT_READY')
+      expect(() => f.mounts('work', { ...f.plan, request_json: JSON.stringify({ volumes, networkPolicy: { defaultAction: 'deny', egress: [] } }) })).toThrow('NOT_READY')
     }
+  })
+
+  it('only binds the original hashed Provider hosts file read-only into the terminal Work role', () => {
+    const f = original()
+    const content = '127.0.0.1 localhost\\n::1 localhost ip6-localhost ip6-loopback\\n1.1.1.1 api.example.com\\n'
+    const provider = f.directory + '/io/provider-hosts.' + createHash('sha256').update(content).digest('hex')
+    const mapping = { name: 'provider-hosts', mountPath: '/etc/hosts', host: { path: provider }, readOnly: true }
+    const rules = [{ action: 'allow', target: '1.1.1.1', ports: [443] }]
+    const withRoute = (volumes: unknown[], egress: unknown) => ({
+      ...f.plan, request_json: JSON.stringify({ volumes, networkPolicy: { defaultAction: 'deny', egress } }),
+    })
+    const plan = withRoute([...f.volumes, mapping], rules)
+    expect(f.mounts('work', plan)).toContainEqual({ source: provider, destination: '/etc/hosts', writable: false })
+    expect(f.mounts('auxiliary', plan)).not.toContainEqual(expect.objectContaining({ destination: '/etc/hosts' }))
+    expect(() => f.mounts('work', withRoute(f.volumes, rules))).toThrow('NOT_READY')
+    expect(() => f.mounts('work', withRoute([...f.volumes, { ...mapping, readOnly: false }], rules))).toThrow('NOT_READY')
+    expect(() => f.mounts('work', withRoute([...f.volumes, mapping], [{ ...rules[0], ports: [5900] }]))).toThrow('NOT_READY')
+    expect(() => f.mounts('work', withRoute([...f.volumes, mapping], [{ ...rules[0], target: '192.168.0.2' }]))).toThrow('NOT_READY')
   })
 
   it('removes only the original two verified anchors and keeps their source directories intact', async () => {
