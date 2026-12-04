@@ -43,6 +43,7 @@ it('proves the original two local directories while sending only their identitie
   expect(f.rpc.mock.calls[0][0]).toEqual({ operation: 'open', incarnation_id, executor: 'codex',
     args: f.launch.args, env: {}, task_workspace: { layout: 'default_task', worker_id, device: String(project.dev), inode: String(project.ino) },
     worker_runtime: { device: String(cached.dev), inode: String(cached.ino) } })
+  expect(session.worker_runtime).toEqual({ device: String(cached.dev), inode: String(cached.ino) })
   expect(verify).toHaveBeenCalledTimes(3)
   await session.paste('中文\n多行')
   await Promise.all([session.close(), session.close()])
@@ -55,6 +56,9 @@ it('proves the original two local directories while sending only their identitie
 
 it('rejects a different task runtime or a less private directory before Core can create a domain', async () => {
   const f = await fixture()
+  await expect(openManagedWorkerTerminal(f.rpc, { ...f.launch, expected_worker_runtime: {
+    device: '1', inode: '1',
+  } }, async () => {})).rejects.toHaveProperty('code', 'FORBIDDEN')
   await expect(openManagedWorkerTerminal(f.rpc, { ...f.launch, workspace: {
     ...f.launch.workspace, runtime_root: f.launch.workspace.root,
   } }, async () => {})).rejects.toHaveProperty('code', 'FORBIDDEN')

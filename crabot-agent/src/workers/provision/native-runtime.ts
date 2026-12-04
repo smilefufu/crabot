@@ -3,6 +3,8 @@ import path from 'node:path'
 import type { Workspace } from '../types.js'
 import { CliEventChannel } from '../cli-events.js'
 import { isWithin } from '../../permissions/tool-authorization.js'
+import { openManagedNativeFile } from './managed-native-files.js'
+import type { ExecutionWorkerRuntimeBinding } from 'crabot-shared/dist/execution-terminal.js'
 
 export function nativeRuntimeRoot(workspace: Workspace): string { return workspace.runtime_root ?? workspace.root }
 export function nativeEventSource(workspace: Workspace): string | undefined {
@@ -10,6 +12,13 @@ export function nativeEventSource(workspace: Workspace): string | undefined {
 }
 export function nativeEventChannel(workspace: Workspace, directory: string): CliEventChannel {
   return new CliEventChannel(path.join(nativeRuntimeRoot(workspace), directory, 'events-cli.jsonl'), nativeEventSource(workspace))
+}
+
+export function managedCodexEventChannel(workspace: Workspace, original: ExecutionWorkerRuntimeBinding): CliEventChannel {
+  if (!workspace.runtime_root) throw new Error('Codex 工作域缺少原私有运行目录。')
+  const root = workspace.runtime_root
+  const file = path.join(root, '.codex', 'events-cli.jsonl')
+  return new CliEventChannel(file, 'crabot_managed_codex_hook', () => openManagedNativeFile(root, original, file))
 }
 
 /** Verify the host-owned execution area before any provision side effect; historical layouts retain their guards. */

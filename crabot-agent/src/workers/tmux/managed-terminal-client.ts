@@ -2,7 +2,7 @@ import * as fs from 'node:fs/promises'
 import path from 'node:path'
 import { RuntimeRpcError } from 'crabot-shared'
 import type { AgentWorkerTerminalCommand, AgentWorkerTerminalRequest, AgentWorkerTerminalResult } from 'crabot-shared/dist/agent-worker-terminal.js'
-import { isExecutionWorkerRuntimeBinding, parseExecutionTerminalResponse, type ExecutionTerminalResponse } from 'crabot-shared/dist/execution-terminal.js'
+import { isExecutionWorkerRuntimeBinding, parseExecutionTerminalResponse, type ExecutionTerminalResponse, type ExecutionWorkerRuntimeBinding } from 'crabot-shared/dist/execution-terminal.js'
 import type { PasteReadiness } from './control-monitor.js'
 import type { PaneSnapshot } from './driver.js'
 import { getDataRootDir } from '../../core/data-paths.js'
@@ -15,9 +15,11 @@ type Start = Extract<AgentWorkerTerminalRequest, { operation: 'open' }>
 type WorkerLaunch = Pick<Start, 'incarnation_id' | 'executor' | 'args' | 'env' | 'provider_hostname'> & {
   worker_id: string
   workspace: Workspace
+  expected_worker_runtime?: Readonly<ExecutionWorkerRuntimeBinding>
 }
 
 export interface ManagedWorkerTerminal {
+  readonly worker_runtime: Readonly<ExecutionWorkerRuntimeBinding>
   capturePane(): Promise<PaneSnapshot>
   getPasteReadiness(): Promise<PasteReadiness>
   paste(text: string): Promise<void>
@@ -42,8 +44,10 @@ export async function openManagedWorkerTerminal(rpc: AgentWorkerTerminalRpc, lau
   await verifyPrivateNativeRuntime(workspace)
   const runtime = await fs.lstat(workspace.runtime_root, { bigint: true })
   if (!runtime.isDirectory() || (runtime.mode & 0o7777n) !== 0o700n || runtime.uid !== BigInt(uid)) throw unverified()
-  const worker_runtime = { device: String(runtime.dev), inode: String(runtime.ino) }
+  const worker_runtime = Object.freeze({ device: String(runtime.dev), inode: String(runtime.ino) })
   if (!isExecutionWorkerRuntimeBinding(worker_runtime)) throw unverified()
+  const expected = launch.expected_worker_runtime
+  if (expected && (expected.device !== worker_runtime.device || expected.inode !== worker_runtime.inode)) throw unverified()
   await verify()
   const opened = await rpc({ operation: 'open', incarnation_id, executor, args, env, task_workspace, worker_runtime,
     ...(provider_hostname === undefined ? {} : { provider_hostname }) })
@@ -89,6 +93,7 @@ export async function openManagedWorkerTerminal(rpc: AgentWorkerTerminalRpc, lau
 
   return {
     close,
+    worker_runtime,
     capturePane: async () => {
       const result = await request({ operation: 'read' })
       if (!('viewport' in result)) return retireUnknown()

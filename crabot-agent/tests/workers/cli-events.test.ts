@@ -85,6 +85,20 @@ describe('CliEventChannel', () => {
     expect(events).toEqual([])
   })
 
+  it('only accepts complete event markers from the managed file reader', async () => {
+    const source = 'crabot_managed_codex_hook'
+    const record = (kind: string, raw: unknown = null) => JSON.stringify({ ts: '2026-01-01T00:00:00Z', kind, raw, source })
+    const channel = new CliEventChannel(filePath, source, () => fs.open(filePath, 'r'))
+    await expect(channel.endOffset()).resolves.toBe(0)
+    await fs.writeFile(filePath, record('stop') + '\n' + record('notification') + '\n'
+      + record('stop', { body: 'outside the marker format' }) + '\n' + record('permission_request'))
+    expect((await channel.readAll()).map(event => event.kind)).toEqual(['stop'])
+    await fs.appendFile(filePath, '\n')
+    expect((await channel.readAll()).map(event => event.kind)).toEqual(['stop', 'permission_request'])
+    await fs.truncate(filePath, 16 * 1024 * 1024 + 1)
+    await expect(channel.readAll()).rejects.toThrow('大小超出读取上限')
+  })
+
   it('readAll 跳过坏行, 保留好行', async () => {
     await fs.writeFile(
       filePath,
