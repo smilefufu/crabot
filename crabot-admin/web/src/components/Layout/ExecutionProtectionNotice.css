@@ -1,0 +1,75 @@
+.app-header__actions {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-inline-start: auto;
+}
+
+.sandbox-status {
+  position: relative;
+  margin-inline-end: 0.5rem;
+  color: var(--text-primary);
+  color: light-dark(#805300, #e8b44a);
+}
+
+.sandbox-status summary {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  cursor: pointer;
+  background: var(--warning-bg);
+  border: 1px solid var(--warning-border);
+  border-radius: var(--radius-md);
+  padding: 0.25rem 0.5rem;
+  font-size: 0.75rem;
+  line-height: 1.25;
+}
+
+.sandbox-status summary::-webkit-details-marker {
+  display: none;
+}
+
+.sandbox-status summary span {
+  font-size: 0.95rem;
+}
+
+.sandbox-status__panel {
+  position: absolute;
+  z-index: 1;
+  inset-inline-end: 0;
+  top: calc(100% + 0.5rem);
+  width: min(19rem, calc(100vw - 2.5rem));
+  box-sizing: border-box;
+  padding: 0.85rem;
+  border: 1px solid var(--warning-border);
+  border-radius: var(--radius-md);
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  font-size: 0.85rem;
+}
+
+.sandbox-status__panel a {
+  color: var(--primary);
+}
+
+.sandbox-status__panel p {
+  margin: 0 0 0.6rem;
+}
+
+.desktop-welcome > .sandbox-status {
+  position: absolute;
+  top: 1rem;
+  inset-inline-end: 1rem;
+}
+
+#execution-protection {
+  scroll-margin-top: calc(var(--header-height) + 1rem);
+}
+
+@media (max-width: 768px) {
+  .app-header .sandbox-status {
+    position: static;
+    margin-inline-end: 0;
+  }
+}

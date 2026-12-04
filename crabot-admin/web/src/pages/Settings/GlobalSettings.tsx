@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react'
+import { useLocation } from 'react-router-dom'
 import { MainLayout } from '../../components/Layout/MainLayout'
 import { Card } from '../../components/Common/Card'
 import { Button } from '../../components/Common/Button'
@@ -12,6 +13,7 @@ import { PublicBaseUrlCard } from './PublicBaseUrlCard'
 import { VersionUpgradeCard } from './VersionUpgradeCard'
 import { ComputerUseSetupCard } from './ComputerUseSetupCard'
 import { ExecutionProtectionCard } from './ExecutionProtectionCard'
+import { EXECUTION_PROTECTION_SECTION } from '../../components/Layout/ExecutionProtectionNotice'
 
 interface ConfigStatus {
   configured: boolean
@@ -32,6 +34,13 @@ export const GlobalSettings: React.FC = () => {
   const [browserLoading, setBrowserLoading] = useState(true)
   const [browserActionLoading, setBrowserActionLoading] = useState(false)
   const toast = useToast()
+  const { hash, key } = useLocation()
+
+  useEffect(() => {
+    if (!loading && hash === '#' + EXECUTION_PROTECTION_SECTION) {
+      document.getElementById(EXECUTION_PROTECTION_SECTION)?.scrollIntoView?.()
+    }
+  }, [loading, hash, key])
 
   useEffect(() => {
     api.get<ConfigStatus>('/config/status')
@@ -126,7 +135,7 @@ export const GlobalSettings: React.FC = () => {
         </p>
       </Card>
 
-      <ExecutionProtectionCard />
+      <section id={EXECUTION_PROTECTION_SECTION} aria-label="执行保护"><ExecutionProtectionCard /></section>
       <ComputerUseSetupCard />
 
       <Card title="浏览器管理" className="settings-card">

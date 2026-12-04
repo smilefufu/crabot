@@ -40,6 +40,7 @@ import { DesktopGate } from './components/DesktopGate'
 import { DesktopWelcome } from './pages/DesktopWelcome'
 import { DesktopDiagnosticsPanel } from './components/DesktopDiagnosticsPanel'
 import { MainLayout } from './components/Layout/MainLayout'
+import { ExecutionProtectionNoticeProvider } from './components/Layout/ExecutionProtectionNotice'
 import { DesktopPermissions } from './pages/DesktopPermissions'
 import { Workspaces } from './pages/Workspaces'
 
@@ -305,7 +306,9 @@ function App() {
         <ToastProvider>
           <DesktopGate>
             <DialogApplicationsProvider>
-              <AppRoutes />
+              <ExecutionProtectionNoticeProvider>
+                <AppRoutes />
+              </ExecutionProtectionNoticeProvider>
             </DialogApplicationsProvider>
           </DesktopGate>
         </ToastProvider>
