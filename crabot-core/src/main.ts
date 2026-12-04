@@ -202,7 +202,8 @@ async function main(): Promise<void> {
     assertExecutionReady: managedSystem ? () => require('../../scripts/lib/system-execution-control.mjs')
       .assertManagedSystemExecutionReady(CRABOT_ROOT, managedSystem) : userSandbox?.assertReady,
     observeExecutionProtection: managedSystem ? () => require('../../scripts/lib/system-execution-control.mjs')
-      .observeManagedSystemExecutionProtection(CRABOT_ROOT, managedSystem) : userSandbox?.observe,
+      .observeManagedSystemExecutionProtection(CRABOT_ROOT, managedSystem) : undefined,
+    observeUserSandboxProtection: userSandbox?.observe,
   })
 
   // 优雅关闭

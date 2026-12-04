@@ -24,6 +24,7 @@ import {
   type ExecutionProtectionStatus,
   type GetExecutionProtectionStatusParams,
   type GetExecutionProtectionStatusResult,
+  type GetLocalUserSandboxStatusResult,
   isExecutionProtectionStatus,
   parseManagedDesktopRequest,
   type ManagedDesktopResult,
@@ -223,6 +224,7 @@ export interface ModuleManagerOptions {
   /** Trusted startup hook; never provided by an RPC or module definition. */
   assertExecutionReady?: () => Promise<void>
   observeExecutionProtection?: () => Promise<ExecutionProtectionStatus>
+  observeUserSandboxProtection?: () => Promise<NonNullable<GetLocalUserSandboxStatusResult>>
   /** Trusted local-domain owner; never supplied by an Agent RPC or module definition. */
   agentMcpDomains?: import('./execution-agent-mcp-registry.js').ExecutionAgentMcpRegistry
   agentMcpBroker?: import('./execution-agent-mcp-broker.js').ExecutionAgentMcpBroker
@@ -471,6 +473,7 @@ export class ModuleManager {
   private readonly dataDir: string
   private readonly assertExecutionReady?: () => Promise<void>
   private readonly observeExecutionProtection?: () => Promise<ExecutionProtectionStatus>
+  private readonly observeUserSandboxProtection?: () => Promise<NonNullable<GetLocalUserSandboxStatusResult>>
   private readonly agentMcpDomains?: import('./execution-agent-mcp-registry.js').ExecutionAgentMcpRegistry
   private readonly agentMcpBroker?: import('./execution-agent-mcp-broker.js').ExecutionAgentMcpBroker
   private readonly managedDesktopAdmin?: ExecutionManagedDesktopAdmin
@@ -488,6 +491,7 @@ export class ModuleManager {
     this.useIpc = options.transport === 'ipc'
     this.assertExecutionReady = options.assertExecutionReady
     this.observeExecutionProtection = options.observeExecutionProtection
+    this.observeUserSandboxProtection = options.observeUserSandboxProtection
     this.agentMcpDomains = options.agentMcpDomains
     this.agentMcpBroker = options.agentMcpBroker
     this.managedDesktopAdmin = this.agentMcpBroker && new ExecutionManagedDesktopAdmin(this.agentMcpBroker, dataDir)
@@ -613,6 +617,10 @@ export class ModuleManager {
       this.localControl = await require('../../scripts/lib/runtime-control.cjs').startRuntimeControl({
         dataDir: this.dataDir, root: path.resolve(__dirname, '../..'), target: this.config.port,
         dispatch: (call: RuntimeRpcCall, origin: { pid: number }, bindings: Map<number, { child: ChildProcess; peer: RuntimeRpcPeer }>) => {
+          if (call.method === 'get_local_user_sandbox_status') {
+            if (call.target !== this.config.port) throw new RuntimeRpcError('FORBIDDEN', 'Current local Module Manager is required')
+            return this.handleGetLocalUserSandboxStatus(call.params)
+          }
           if (call.target === this.config.port && ['register', 'register_core_agent', 'register_voice_runtime', 'unregister'].includes(call.method)) {
             const moduleId = (call.params as { module_id?: string })?.module_id
             if (!moduleId || this.processes.get(moduleId)?.pid !== origin.pid) {
@@ -685,6 +693,9 @@ export class ModuleManager {
   }
 
   private async dispatchRuntimeCall(call: RuntimeRpcCall, bindings?: Map<number, { child: ChildProcess; peer: RuntimeRpcPeer }>, runtimeChild?: ChildProcess): Promise<unknown> {
+    if (call.method === 'get_local_user_sandbox_status') {
+      throw new RuntimeRpcError('FORBIDDEN', 'Verified local runtime control is required')
+    }
     if (call.target === this.config.port) {
       const handler = this.methodHandlers.get(call.method)
       if (!handler) throw new RuntimeRpcError(GlobalErrorCode.METHOD_NOT_FOUND, `Method "${call.method}" not found`)
@@ -1041,6 +1052,19 @@ export class ModuleManager {
     return runtime?.module_type === 'channel' && runtime.env?.CRABOT_CHANNEL_IMPLEMENTATION_ID === 'channel-voice'
   }
 
+  private async handleGetLocalUserSandboxStatus(params: unknown): Promise<GetLocalUserSandboxStatusResult> {
+    if (!params || typeof params !== 'object' || Array.isArray(params) || Object.keys(params).length !== 0) {
+      throw new RuntimeRpcError('INVALID_PARAMS', 'User sandbox status accepts an empty request only')
+    }
+    const unavailable = () => new RuntimeRpcError('SERVICE_UNAVAILABLE', 'Current user sandbox observation is unavailable')
+    if (this.isShuttingDown) throw unavailable()
+    const status = await this.observeUserSandboxProtection?.()
+    if (this.isShuttingDown) throw unavailable()
+    if (!status) return null
+    if (!isExecutionProtectionStatus(status) || status.deployment_mode !== 'user') throw unavailable()
+    return status
+  }
+
   private async handleGetExecutionProtectionStatus(
     params: GetExecutionProtectionStatusParams, context?: RpcHandlerContext,
   ): Promise<GetExecutionProtectionStatusResult> {
@@ -1068,7 +1092,8 @@ export class ModuleManager {
         || !native.sameProcess(original, current)) throw forbidden()
     }
     verify()
-    const result: ExecutionProtectionStatus = this.observeExecutionProtection ? await this.observeExecutionProtection() : {
+    const observe = this.observeExecutionProtection ?? this.observeUserSandboxProtection
+    const result: ExecutionProtectionStatus = observe ? await observe() : {
       deployment_mode: 'unverified', state: 'unknown', reason_codes: [], core_version: null, observed_at: new Date().toISOString(),
     }
     verify()

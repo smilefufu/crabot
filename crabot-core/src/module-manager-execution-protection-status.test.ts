@@ -153,3 +153,42 @@ it.each(['admin-web', 'crabot-agent'] as const)('binds MCP status IPC to the ori
   finish({ config_revision: 7, paused_server_names: ['git'] })
   await expect(pending).rejects.toHaveProperty('code', 'FORBIDDEN')
 })
+
+it('only gives the verified local pipe the user-mode policy and leaves Admin IPC separate', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'crabot-local-user-sandbox-'))
+  const observeSystem = vi.fn(async () => status)
+  const userStatus = {
+    ...status, deployment_mode: 'user', reason_codes: [],
+    user_sandbox: { platform: 'darwin', desired_policy: 'enabled', running_policy: 'disabled', settings_revision: 2, owner_verification: 'available' },
+  } as const
+  const observeUser = vi.fn(async () => ({ ...userStatus, reason_codes: [] }))
+  const manager = new ModuleManager({ port: 19999, modules: [] }, directory, {
+    transport: 'ipc', observeExecutionProtection: observeSystem, observeUserSandboxProtection: observeUser,
+  }) as any
+  fixtures.push({ directory, manager })
+  await manager.start()
+  const control = require('../../scripts/lib/runtime-control.cjs')
+  const request = { target: 19999, source: 'untrusted', method: 'get_local_user_sandbox_status', params: {} }
+  await expect(manager.dispatchRuntimeCall(request, undefined, { pid: process.pid })).rejects.toHaveProperty('code', 'FORBIDDEN')
+  await expect(control.callRuntimeControl(directory, { ...request, target: 20001 })).rejects.toHaveProperty('code', 'FORBIDDEN')
+  await expect(control.callRuntimeControl(directory, { ...request, params: { uid: 1 } })).rejects.toHaveProperty('code', 'INVALID_PARAMS')
+  await expect(control.callRuntimeControl(directory, { ...request, method: 'get_execution_protection_status' })).rejects.toHaveProperty('code', 'FORBIDDEN')
+  await expect(control.callRuntimeControl(directory, request)).resolves.toEqual(userStatus)
+  expect(observeUser).toHaveBeenCalledOnce()
+  expect(observeSystem).not.toHaveBeenCalled()
+}, 10_000)
+
+it('does not consult the system backend for a local user status query', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'crabot-local-system-sandbox-'))
+  const observe = vi.fn(async () => status)
+  const manager = new ModuleManager({ port: 19999, modules: [] }, directory, {
+    transport: 'ipc', observeExecutionProtection: observe,
+  })
+  fixtures.push({ directory, manager })
+  await manager.start()
+  const control = require('../../scripts/lib/runtime-control.cjs')
+  await expect(control.callRuntimeControl(directory, {
+    target: 19999, source: 'untrusted', method: 'get_local_user_sandbox_status', params: {},
+  })).resolves.toBeNull()
+  expect(observe).not.toHaveBeenCalled()
+}, 10_000)

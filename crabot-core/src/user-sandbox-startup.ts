@@ -1,5 +1,5 @@
 import { RuntimeRpcError } from 'crabot-shared'
-import type { ExecutionProtectionStatus } from 'crabot-shared/dist/execution-protection-status.js'
+import type { GetLocalUserSandboxStatusResult } from 'crabot-shared/dist/execution-protection-status.js'
 
 /** Installed user instances keep management available while no trusted backend has been prepared. */
 export function unpreparedUserSandbox(coreRoot: string) {
@@ -15,7 +15,7 @@ export function unpreparedUserSandbox(coreRoot: string) {
     async assertReady(): Promise<void> {
       throw new RuntimeRpcError('SERVICE_UNAVAILABLE', '默认沙盒暂未就绪，请使用管理后台查看本机的修复说明。')
     },
-    async observe(): Promise<ExecutionProtectionStatus> {
+    async observe(): Promise<NonNullable<GetLocalUserSandboxStatusResult>> {
       return {
         deployment_mode: 'user', state: 'not_ready', reason_codes: ['PROFILE_UNQUALIFIED'],
         core_version: version, observed_at: new Date().toISOString(),

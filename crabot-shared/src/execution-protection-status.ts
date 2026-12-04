@@ -28,6 +28,7 @@ export type ExecutionProtectionStatus = ExecutionProtectionStatusFields & (
 
 export interface GetExecutionProtectionStatusParams {}
 export type GetExecutionProtectionStatusResult = ExecutionProtectionStatus
+export type GetLocalUserSandboxStatusResult = Extract<ExecutionProtectionStatus, { deployment_mode: 'user' }> | null
 
 export interface SetUserSandboxPreferenceRequest {
   desired_policy: 'enabled' | 'disabled'

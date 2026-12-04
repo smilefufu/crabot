@@ -29,6 +29,7 @@ import { verifyCoreRelease } from './lib/core-release.mjs'
 import cliLocation from './lib/cli-location.cjs'
 import { prepareSystemStartupData } from './lib/system-startup-data.mjs'
 import { assertVersionMaintenanceAllowsStart } from './lib/version-maintenance.mjs'
+import { describeInstalledUserSandbox } from './lib/user-sandbox-readback.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const ROOT = resolve(__dirname, '..')
@@ -185,7 +186,7 @@ try {
 catch (error) { console.error(`[crabot] ${error.message}`); process.exit(1) }
 
 if (!DAEMON_MODE) {
-  const { mm } = await runManagedCore({ root: ROOT, dataDir: DATA_DIR, mmPort: MM_PORT,
+  const { mm, record } = await runManagedCore({ root: ROOT, dataDir: DATA_DIR, mmPort: MM_PORT,
     env: process.env, stdio: ['inherit', 'inherit', 'inherit'],
     cleanup: code => process.exit(code), log: message => process.stdout.write(message) })
   // Startup owns the operation lock until the actual child opens ingress or finishes.
@@ -196,17 +197,24 @@ if (!DAEMON_MODE) {
   }
   releaseCliLock(startupLock)
   startupLock = undefined
+  if (mm.exitCode === null && mm.signalCode === null) await printSandboxObservation(record.generation)
 } else {
   try {
     const { record } = await launchBackgroundCore({ root: ROOT, dataDir: DATA_DIR, env: process.env,
       mmPort: MM_PORT, webPort: WEB_PORT, log: message => console.log(`[crabot] ${message}`) })
     console.log(`[crabot] MM ready (local IPC); Admin Web ready (port ${WEB_PORT}).`)
+    await printSandboxObservation(record.generation)
     console.log(`[crabot] Started. PID ${record.controller.pid}. Run \`crabot status\` to check, \`crabot stop\` to stop.`)
     process.exit(0)
   } catch (error) { console.error(`[crabot] ${error.message}`); process.exit(1) }
 }
 
 // ── 辅助函数 ──
+
+async function printSandboxObservation(generation) {
+  const message = await describeInstalledUserSandbox(ROOT, DATA_DIR, generation)
+  if (message) console.log('[crabot] ' + message)
+}
 
 function createPrompter() {
   if (process.stdin.isTTY) {

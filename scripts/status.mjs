@@ -9,6 +9,7 @@ import { homedir } from 'node:os'
 import { hasInstance, readInstance, resolveCliDataDir } from './lib/instance.mjs'
 import { probeMmModules } from './lib/mm-probe.mjs'
 import { inspectInstance } from './lib/instance-runtime.mjs'
+import { describeInstalledUserSandbox } from './lib/user-sandbox-readback.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const ROOT = resolve(__dirname, '..')
@@ -37,7 +38,7 @@ const ENDPOINTS = {
 }
 
 // 受管实例以真实运行身份判定；模块 RPC 可达性单独报告，不能把暂时不可达当成停机。
-let modules = null, running = false, privateControl = false
+let modules = null, running = false, privateControl = false, liveGeneration
 try {
   const instance = inspectInstance(DATA_DIR)
   if (instance.state === 'legacy') {
@@ -51,7 +52,7 @@ try {
     const snapshot = await probeMmModules(instance.record.mm_port, undefined, { dataDir: DATA_DIR })
     const latest = inspectInstance(DATA_DIR)
     if (latest.state === 'running' && latest.record.generation === instance.record.generation) {
-      running = true; modules = snapshot
+      running = true; modules = snapshot; liveGeneration = latest.record.generation
     }
   }
 } catch (error) { console.error(`[crabot] Cannot verify instance identity: ${error.message}`) }
@@ -96,6 +97,10 @@ console.log(`  Port Offset       ${inst.port_offset ?? OFFSET}`)
 console.log(`  DATA_DIR          ${DATA_DIR}`)
 console.log(`  CRABOT_HOME       ${inst.crabot_home ?? ROOT}`)
 if (inst.applied_at) console.log(`  Instance Init     ${inst.applied_at}`)
+if (running) {
+  const message = await describeInstalledUserSandbox(ROOT, DATA_DIR, liveGeneration)
+  if (message) console.log('  ' + message)
+}
 console.log()
 console.log('  ' + c.bold('Endpoints'))
 console.log('  ' + '─'.repeat(54))

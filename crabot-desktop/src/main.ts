@@ -9,7 +9,7 @@ import { homedir } from 'node:os'
 import { access, mkdir, readFile, writeFile, rename, rm } from 'node:fs/promises'
 import { mkdirSync, readFileSync, existsSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
-import type { DesktopDiagnostics } from 'crabot-client'
+import type { DesktopDiagnostics, DesktopHostState } from 'crabot-client'
 import { pathToFileURL, fileURLToPath } from 'node:url'
 import { DesktopController } from './controller.js'
 import { showStartupPage } from './startup-page.js'
@@ -485,7 +485,22 @@ async function boot() {
       finally { if (created) await rm(temporary, { force: true }).catch(() => {}) }
     },
   })
+  let sandboxObservation: { generation: string; disabled: boolean } | undefined
+  let sandboxReading: DesktopHostState | undefined
+  function refreshSandboxStatus(state: DesktopHostState) {
+    if (state.phase === 'stopped') sandboxObservation = undefined
+    if (!app.isPackaged || state.phase !== 'ready' || state === sandboxReading
+      || sandboxObservation?.generation === state.generation) return
+    sandboxReading = state
+    void loadCore('scripts/lib/user-sandbox-readback.mjs').then(({ readLocalUserSandboxStatus }) =>
+      readLocalUserSandboxStatus(dataRoot, state.generation)).then(status => {
+      if (!status || quitting || controller?.host.snapshot() !== state) return
+      sandboxObservation = { generation: state.generation, disabled: status.user_sandbox.running_policy === 'disabled' }
+      updateMenus()
+    }).catch(() => {}).finally(() => { if (sandboxReading === state) sandboxReading = undefined })
+  }
   controller.host.subscribe(state => {
+    refreshSandboxStatus(state)
     console.info(JSON.stringify({ component: 'desktop', phase: state.phase, at: new Date().toISOString(), ...('code' in state && state.code ? { code: state.code } : {}) }))
     if (!window?.isDestroyed() && window?.webContents.mainFrame && isTrustedFrame(window.webContents.mainFrame, window.webContents)) window.webContents.send('desktop:state', state)
     tray?.setToolTip(`CRABOT · ${state.phase === 'ready' ? '运行中' : state.phase === 'stopped' ? '已停止' : '正在检查'}`)
@@ -541,6 +556,13 @@ async function boot() {
     finally { cleaningLegacyPrograms = false; updateMenus() }
   }
   function updateMenus() {
+    const state = controller?.host.snapshot()
+    const sandboxItems = sandboxObservation?.disabled ? [{
+      label: state?.phase === 'ready' && state.generation === sandboxObservation.generation
+        ? '⚠ 沙盒已关闭' : '⚠ 上次核验时沙盒已关闭',
+      enabled: state?.phase === 'ready',
+      click: () => { show(); void window?.loadURL('app://crabot/settings#execution-protection').catch(() => {}) },
+    }] : []
     const legacyCleanupItems = () => installation ? [{ label: cleaningLegacyPrograms ? '正在检查旧程序…' : '清理旧程序…',
       enabled: !cleaningLegacyPrograms && !pendingUninstall && !quitting, click: () => { void cleanupLegacyPrograms() } }] : []
     const cliItems = () => ubuntuDeb ? [] : [{ label: installingCli ? '正在安装 crabot 命令…' : '安装 crabot 命令…',
@@ -550,11 +572,11 @@ async function boot() {
     const startupItem = () => ({ label: '登录后在后台启动' + (startupState.approvalRequired ? '（待系统允许）' : ''), type: 'checkbox' as const,
       checked: startupState.enabled || startupState.approvalRequired, enabled: startupState.supported && controller?.host.snapshot().phase !== 'migration_required',
       click: (item: Electron.MenuItem) => { void changeStartup(item.checked) } })
-    tray?.setContextMenu(Menu.buildFromTemplate([{ label: '打开 CRABOT', click: show }, { type: 'separator' },
+    tray?.setContextMenu(Menu.buildFromTemplate([{ label: '打开 CRABOT', click: show }, ...sandboxItems, { type: 'separator' },
       { label: '启动服务', click: () => { void controller!.start() } }, { label: '停止服务', click: () => { void controller!.stop() } },
       { type: 'separator' }, startupItem(), ...cliItems(), ...legacyCleanupItems(), ...uninstallItems(), { label: '检查更新…', click: () => { void updates!.open() } }, { label: '退出 CRABOT', click: () => { void quit() } }]))
     Menu.setApplicationMenu(Menu.buildFromTemplate([
-      { label: 'CRABOT', submenu: [{ label: '打开 CRABOT', click: show }, startupItem(),
+      { label: 'CRABOT', submenu: [{ label: '打开 CRABOT', click: show }, ...sandboxItems, startupItem(),
         ...cliItems(), ...legacyCleanupItems(), ...uninstallItems(),
         { label: '检查更新…', click: () => { void updates!.open() } }, { type: 'separator' }, { label: '退出 CRABOT', accelerator: 'CommandOrControl+Q', click: () => { void quit() } }] },
       { label: '文件', submenu: [{ label: '保存当前附件…', accelerator: 'CommandOrControl+S', enabled: artifacts?.hasFocused(), click: () => { artifacts?.saveFocused() } }] },
@@ -562,7 +584,10 @@ async function boot() {
     ]))
   }
   updateMenus()
-  window.on('focus', updateMenus)
+  window.on('focus', () => {
+    updateMenus()
+    refreshSandboxStatus(controller!.host.snapshot())
+  })
   tray.on('click', show)
   bootstrapStage('loading-local-interface')
   await window.loadURL('app://crabot/')
