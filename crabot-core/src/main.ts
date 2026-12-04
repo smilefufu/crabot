@@ -208,6 +208,7 @@ async function main(): Promise<void> {
     agentManagedCodexBroker,
     assertExecutionReady: managedSystem ? () => require('../../scripts/lib/system-execution-control.mjs')
       .assertManagedSystemExecutionReady(CRABOT_ROOT, managedSystem) : userSandbox?.assertReady,
+    allowDevelopmentAdminChat: !managedStartup && isDevelopmentTree(CRABOT_ROOT),
     observeExecutionProtection: managedSystem ? () => require('../../scripts/lib/system-execution-control.mjs')
       .observeManagedSystemExecutionProtection(CRABOT_ROOT, managedSystem) : undefined,
     observeUserSandboxProtection: userSandbox?.observe,

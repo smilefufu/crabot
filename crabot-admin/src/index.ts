@@ -15,6 +15,8 @@ import type { VerifyMemoryAccessResult, VerifyMemoryRequestAccessResult } from '
 import { adminWebTransport } from './admin-web-transport.js'
 import { ManagedDesktopWeb } from './managed-desktop-web.js'
 import { verifiedBrowserOrigin } from './private-http-origin.js'
+import { EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE, isExecutionProtectionUnavailable,
+  type VerifyAdminChatExecutionReadyParams, type VerifyAdminChatExecutionReadyResult } from 'crabot-shared'
 import type { UserSandboxSettingController } from './user-sandbox-setting.js'
 import { parseChatMultipartMetadata } from 'crabot-client'
 import { correlateHttpRequest } from './http-diagnostics.js'
@@ -1414,6 +1416,14 @@ export class AdminModule extends ModuleBase {
       this.jwtSecret,
       token => this.verifyHumanToken(token),
       this.mediaStore!,
+      async () => {
+        const result = await this.rpcClient.callModuleManagerSensitive<VerifyAdminChatExecutionReadyParams, VerifyAdminChatExecutionReadyResult>(
+          'verify_admin_chat_execution_ready', {}, this.config.moduleId, { timeoutMs: 4000 },
+        )
+        if (!result || Object.keys(result).join(',') !== 'ready' || result.ready !== true) {
+          throw new RpcError('SERVICE_UNAVAILABLE', 'Admin Chat execution readiness could not be verified')
+        }
+      },
     )
     await this.chatManager.loadData()
     // P6-A §11.12：开放 chat ingress（接受新 inbound/outbound delivery）前先 reconcile
@@ -11300,6 +11310,14 @@ export class AdminModule extends ModuleBase {
       )
       sendJson(res, 200, result)
     } catch (err) {
+      if (isExecutionProtectionUnavailable(err)) {
+        sendJson(res, 503, { code: EXECUTION_PROTECTION_UNAVAILABLE, error: EXECUTION_PROTECTION_RETRY_MESSAGE })
+        return
+      }
+      if (err instanceof RpcError && err.code === 'FORBIDDEN') {
+        sendJson(res, 403, { code: 'FORBIDDEN', error: err.message })
+        return
+      }
       const conflict = (err as { code?: string })?.code === 'ADMIN_CHAT_REQUEST_CONFLICT'
       sendJson(res, conflict ? 409 : 400, { error: err instanceof Error ? err.message : 'invalid multipart request' })
     }

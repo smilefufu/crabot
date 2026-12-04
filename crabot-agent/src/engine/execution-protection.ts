@@ -1,4 +1,5 @@
 import path from 'node:path'
+import { EXECUTION_PROTECTION_RETRY_MESSAGE, RpcError } from 'crabot-shared'
 
 const coreRoot = path.resolve(__dirname, '../../..')
 
@@ -12,11 +13,11 @@ export function requiresManagedSystemExecution(): boolean {
 }
 
 /** Local refusal; never a Provider outage or a reason for lossy context recovery. */
-export class ExecutionProtectionError extends Error {
+export class ExecutionProtectionError extends RpcError {
   readonly cause: unknown
 
   constructor(cause: unknown) {
-    super('执行保护不可用，请在管理后台查看故障原因，修复后重试。')
+    super('SERVICE_UNAVAILABLE', EXECUTION_PROTECTION_RETRY_MESSAGE)
     this.name = 'ExecutionProtectionError'
     this.cause = cause
   }

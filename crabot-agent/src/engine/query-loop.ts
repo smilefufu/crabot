@@ -936,7 +936,7 @@ export async function runEngine(params: RunEngineParams): Promise<EngineResult> 
     // Loop exhausted
     return finishResult('max_turns')
   } catch (error) {
-    if (error instanceof ExecutionProtectionError) return finishResult('failed', error.message)
+    if (error instanceof ExecutionProtectionError) return { ...finishResult('failed', error.message), executionProtectionBlocked: true }
     throw error
   } finally {
     // Also close on thrown host/checkpoint errors, preserving their recovery path.

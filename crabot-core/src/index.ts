@@ -26,6 +26,10 @@ import {
   type GetExecutionProtectionStatusResult,
   type GetLocalUserSandboxStatusResult,
   isExecutionProtectionStatus,
+  EXECUTION_PROTECTION_UNAVAILABLE,
+  EXECUTION_PROTECTION_RETRY_MESSAGE,
+  type VerifyAdminChatExecutionReadyParams,
+  type VerifyAdminChatExecutionReadyResult,
   parseManagedDesktopRequest,
   type ManagedDesktopResult,
   type ModuleId,
@@ -223,6 +227,7 @@ export interface ModuleManagerOptions {
   confirmOrphanTermination?: (candidate: OrphanTerminationCandidate) => Promise<boolean>
   /** Trusted startup hook; never provided by an RPC or module definition. */
   assertExecutionReady?: () => Promise<void>
+  allowDevelopmentAdminChat?: boolean
   observeExecutionProtection?: () => Promise<ExecutionProtectionStatus>
   observeUserSandboxProtection?: () => Promise<NonNullable<GetLocalUserSandboxStatusResult>>
   /** Trusted local-domain owner; never supplied by an Agent RPC or module definition. */
@@ -473,6 +478,7 @@ export class ModuleManager {
   private readonly logsDir: string
   private readonly dataDir: string
   private readonly assertExecutionReady?: () => Promise<void>
+  private readonly allowDevelopmentAdminChat: boolean
   private readonly observeExecutionProtection?: () => Promise<ExecutionProtectionStatus>
   private readonly observeUserSandboxProtection?: () => Promise<NonNullable<GetLocalUserSandboxStatusResult>>
   private readonly agentMcpDomains?: import('./execution-agent-mcp-registry.js').ExecutionAgentMcpRegistry
@@ -492,6 +498,7 @@ export class ModuleManager {
     this.config = { ...DEFAULT_CONFIG, ...config }
     this.useIpc = options.transport === 'ipc'
     this.assertExecutionReady = options.assertExecutionReady
+    this.allowDevelopmentAdminChat = options.allowDevelopmentAdminChat === true
     this.observeExecutionProtection = options.observeExecutionProtection
     this.observeUserSandboxProtection = options.observeUserSandboxProtection
     this.agentMcpDomains = options.agentMcpDomains
@@ -547,6 +554,7 @@ export class ModuleManager {
     this.registerMethod('verify_core_agent_runtime', this.handleVerifyCoreAgentRuntime.bind(this))
     this.registerMethod('verify_execution_ready', this.handleVerifyExecutionReady.bind(this))
     this.registerMethod('get_execution_protection_status', this.handleGetExecutionProtectionStatus.bind(this))
+    this.registerMethod('verify_admin_chat_execution_ready', this.handleVerifyAdminChatExecutionReady.bind(this))
     this.registerMethod('managed_desktop', this.handleManagedDesktop.bind(this))
     this.registerMethod('agent_mcp', this.handleAgentMcp.bind(this))
     this.registerMethod('agent_schedule_script', this.handleAgentScheduleScript.bind(this))
@@ -706,7 +714,8 @@ export class ModuleManager {
       return handler(call.params, { authorizationBearer: call.metadata?.authorizationBearer,
         ...(runtimeChild && (call.method === 'agent_mcp' || call.method === 'agent_schedule_script' || call.method === 'agent_builtin_shell'
           || call.method === 'agent_builtin_file' || call.method === 'agent_worker_terminal' || call.method === 'get_execution_protection_status'
-          || call.method === 'agent_managed_codex_session' || call.method === 'managed_desktop') ? { runtimeChild } : {}),
+          || call.method === 'agent_managed_codex_session' || call.method === 'verify_admin_chat_execution_ready'
+          || call.method === 'managed_desktop') ? { runtimeChild } : {}),
       })
     }
     const runtime = Array.from(this.modules.values()).find(module => module.port === call.target)
@@ -1076,12 +1085,7 @@ export class ModuleManager {
     return status
   }
 
-  private async handleGetExecutionProtectionStatus(
-    params: GetExecutionProtectionStatusParams, context?: RpcHandlerContext,
-  ): Promise<GetExecutionProtectionStatusResult> {
-    if (!params || typeof params !== 'object' || Array.isArray(params) || Object.keys(params).length !== 0) {
-      throw new RuntimeRpcError('INVALID_PARAMS', 'Execution protection status accepts an empty request only')
-    }
+  private requireCurrentAdmin(context?: RpcHandlerContext): () => void {
     const forbidden = () => new RuntimeRpcError('FORBIDDEN', 'Current direct Admin IPC is required')
     const child = context?.runtimeChild, state = child && this.childStates.get(child)
     const runtime = this.modules.get('admin-web')
@@ -1093,7 +1097,7 @@ export class ModuleManager {
       catch { return null }
     }
     const original = inspect()
-    const verify = (): void => {
+    return () => {
       const current = inspect()
       if (this.isShuttingDown || this.processes.get('admin-web') !== child || this.childStates.get(child) !== state
         || this.modules.get('admin-web') !== runtime || runtime.module_type !== 'admin' || runtime.is_installed
@@ -1102,6 +1106,32 @@ export class ModuleManager {
         || child.pid !== pid || child.exitCode !== null || child.signalCode !== null || !original || !current
         || !native.sameProcess(original, current)) throw forbidden()
     }
+  }
+
+  private async handleVerifyAdminChatExecutionReady(
+    params: VerifyAdminChatExecutionReadyParams, context?: RpcHandlerContext,
+  ): Promise<VerifyAdminChatExecutionReadyResult> {
+    if (!params || typeof params !== 'object' || Array.isArray(params) || Object.keys(params).length !== 0) {
+      throw new RuntimeRpcError('INVALID_PARAMS', 'Admin Chat readiness accepts an empty request only')
+    }
+    const verify = this.requireCurrentAdmin(context)
+    const unavailable = () => new RuntimeRpcError(EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE)
+    verify()
+    if (this.managementOnly || (!this.assertExecutionReady && !this.allowDevelopmentAdminChat)) throw unavailable()
+    try { await this.assertExecutionReady?.() }
+    catch { verify(); throw unavailable() }
+    verify()
+    if (this.managementOnly) throw unavailable()
+    return { ready: true }
+  }
+
+  private async handleGetExecutionProtectionStatus(
+    params: GetExecutionProtectionStatusParams, context?: RpcHandlerContext,
+  ): Promise<GetExecutionProtectionStatusResult> {
+    if (!params || typeof params !== 'object' || Array.isArray(params) || Object.keys(params).length !== 0) {
+      throw new RuntimeRpcError('INVALID_PARAMS', 'Execution protection status accepts an empty request only')
+    }
+    const verify = this.requireCurrentAdmin(context)
     verify()
     const observe = this.observeExecutionProtection ?? this.observeUserSandboxProtection
     const result: ExecutionProtectionStatus = observe ? await observe() : {

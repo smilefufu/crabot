@@ -7,7 +7,8 @@ import path from 'node:path'
 import { IncomingMessage } from 'node:http'
 import { Socket } from 'node:net'
 import { WebSocket, WebSocketServer } from 'ws'
-import { generateId, generateTimestamp, sha256CanonicalJson, type RpcClient, type TaskId } from 'crabot-shared'
+import { generateId, generateTimestamp, RpcError, sha256CanonicalJson, type RpcClient, type TaskId,
+  EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE, isExecutionProtectionUnavailable } from 'crabot-shared'
 import { createHash } from 'node:crypto'
 import { ChatClientMessageSchema } from 'crabot-client'
 import { AdminChatAssertions } from './admin-chat-assertions.js'
@@ -77,7 +78,7 @@ interface InboundDispatchJournalRecord {
   /** 入站 fingerprint（§11.3）：reconcile 自愈 index 需要原值重放。 */
   readonly fingerprint: string
   attempt: number
-  status: 'pending_dispatch' | 'agent_accepted' | 'expired'
+  status: 'pending_dispatch' | 'agent_accepted' | 'expired' | 'execution_protection_blocked'
   readonly created_at: string
 }
 
@@ -113,6 +114,7 @@ export class ChatManager {
     private readonly jwtSecret: string,
     private readonly verifyJwt: (token: string, secret: string, dataDir: string) => Promise<unknown>,
     private readonly mediaStore: MediaStore,
+    private readonly verifyExecutionReady?: () => Promise<void>,
   ) {
     this.messagesFilePath = path.join(dataDir, 'chat_messages.json')
     this.assertions = new AdminChatAssertions(dataDir, jwtSecret)
@@ -213,7 +215,7 @@ export class ChatManager {
     ws.on('message', (data) => this.queueClientOperation(ws, 'inbound', async () => {
       try {
         const message = ChatClientMessageSchema.parse(JSON.parse(data.toString()))
-        await this.onMessage(message)
+        await this.onMessage(message, token)
       } catch (error) {
         console.error('[ChatManager] Failed to handle chat frame; no frame contents logged')
         this.pushToClient({
@@ -255,7 +257,7 @@ export class ChatManager {
     }).finally(() => { session.pending-- })
   }
 
-  private async onMessage(data: ChatClientMessage): Promise<void> {
+  private async onMessage(data: ChatClientMessage, jwt: string): Promise<void> {
     if (data.type !== 'chat_message') {
       this.pushToClient({
         type: 'chat_error',
@@ -272,7 +274,14 @@ export class ChatManager {
       files: [],
       agentContent: { type: 'text', text: data.content },
       storeContent: { type: 'text', text: data.content },
+    }, jwt).catch(error => {
+      const reason = isExecutionProtectionUnavailable(error) ? EXECUTION_PROTECTION_RETRY_MESSAGE
+        : error instanceof RpcError && error.code === 'FORBIDDEN' ? '当前管理会话已失效。' : undefined
+      if (!reason) throw error
+      this.pushToClient({ type: 'chat_error', request_id: data.request_id, error: reason })
+      return undefined
     })
+    if (!admission) return
     if (admission.kind === 'duplicate') return
     if (admission.kind === 'conflict') {
       this.pushToClient({ type: 'chat_error', request_id: data.request_id, error: 'request_id 已被不同内容占用（409）' })
@@ -283,6 +292,15 @@ export class ChatManager {
   // ==========================================================================
   // P6-A §11：入站 CAS + dispatch outbox
   // ==========================================================================
+
+  private async verifyNewInboundReady(jwt: string): Promise<void> {
+    try { await this.verifyExecutionReady?.() }
+    catch { throw new RpcError(EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE) }
+    const authorized = await this.verifyJwt(jwt, this.jwtSecret, this.dataDir)
+    if (!authorized || this.inboundAbort.signal.aborted) {
+      throw new RpcError('FORBIDDEN', '当前管理会话已失效。')
+    }
+  }
 
   private inboundJournalPath(requestId: string): string {
     assertValidRequestId(requestId)
@@ -321,7 +339,7 @@ export class ChatManager {
     files: Array<{ buffer: Buffer; filename: string; mime_type: string }>
     storeContent: MessageContent
     agentContent: MessageContent
-  }): Promise<{ kind: 'admitted'; message: ChatMessage } | { kind: 'duplicate' } | { kind: 'conflict' }> {
+  }, jwt: string): Promise<{ kind: 'admitted'; message: ChatMessage } | { kind: 'duplicate' } | { kind: 'conflict' }> {
     assertValidRequestId(params.request_id)
     return this.requestIndex.withMutex(params.request_id, async () => {
       const fingerprint = computeInboundFingerprintV1({ text: params.text, files: params.files })
@@ -336,6 +354,7 @@ export class ChatManager {
         return { kind: 'conflict' }
       }
       if (verdict.kind === 'duplicate') return { kind: 'duplicate' }
+      await this.verifyNewInboundReady(jwt)
 
       // crash-recoverable 事务顺序（P6-A §11.3）：journal → user message → index。
       // 崩在 index 之前：journal 自持完整可重放载荷，startup reconcile 重放 dispatch；
@@ -401,6 +420,7 @@ export class ChatManager {
     const signal = this.inboundAbort.signal
     while (record.status === 'pending_dispatch' && !signal.aborted) {
       try {
+        await this.verifyExecutionReady?.()
         const agentPort = await this.resolveAgentPort()
         if (signal.aborted) return
         if (!agentPort) throw new Error('Agent module not available')
@@ -431,6 +451,12 @@ export class ChatManager {
         return
       } catch (error) {
         if (signal.aborted) return
+        if (isExecutionProtectionUnavailable(error)) {
+          record.status = 'execution_protection_blocked'
+          await this.writeInboundJournal(record)
+          this.pushToClient({ type: 'chat_error', request_id: record.request_id, error: EXECUTION_PROTECTION_RETRY_MESSAGE })
+          return
+        }
         console.error(`[ChatManager] dispatch attempt ${record.attempt} failed for ${record.request_id}:`,
           error instanceof Error ? error.message : String(error))
         // Unknown acceptance never expires a committed input. Retry with bounded
@@ -505,6 +531,7 @@ export class ChatManager {
         return { kind: 'conflict' as const }
       }
       if (verdict.kind === 'duplicate') return { kind: 'duplicate' as const, entry: verdict.entry }
+      await this.verifyNewInboundReady(jwt)
 
       // 新请求：附件落 store（允许不可见可 GC orphan），两个视图照旧。
       const saved = await Promise.all(

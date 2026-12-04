@@ -276,6 +276,7 @@ export interface ManagerRegistryDeps {
   readonly traceWriter?: import('./trace-types.js').ManagerTraceWriter
   /** P6-A §3.2：episode 消费后结算未 claim 的 Admin Chat request IDs。 */
   readonly onAdminChatWakeConsumed?: (key: ManagerKey, requestIds: string[]) => void
+  readonly onAdminChatWakeProtectionBlocked?: (key: ManagerKey, requestIds: string[]) => Promise<void>
   /** 仅在任务板系统输入实际被成功 episode 消费后结算其持久化 notice。 */
   readonly onWorkboardAdminUpdateConsumed?: (key: ManagerKey, noticeRevisions: ReadonlyArray<number>) => void | Promise<void>
   /** Stable system prompt profile material. */
@@ -542,6 +543,9 @@ export class ManagerRegistry {
       onAdminChatWakeConsumed: this.deps.onAdminChatWakeConsumed
         ? (ids) => this.deps.onAdminChatWakeConsumed!(key, ids)
         : undefined,
+      onAdminChatWakeProtectionBlocked: this.deps.onAdminChatWakeProtectionBlocked
+        ? (ids) => this.deps.onAdminChatWakeProtectionBlocked!(key, ids)
+        : undefined,
       onWorkboardAdminUpdateConsumed: this.deps.onWorkboardAdminUpdateConsumed
         ? (revisions) => this.deps.onWorkboardAdminUpdateConsumed!(key, revisions)
         : undefined,
@@ -667,6 +671,9 @@ export class ManagerRegistry {
       // 进入当前 Manager mailbox」同样涵盖人类消息。
       const loop = this.getOrCreate(key)
       await loop.prepareHumanWake({ ...envelope, wake: event })
+      if (correlation?.admin_chat_request_ids?.length && this.isEpisodeActive(key) && loop.acceptsWakeDuringEpisode(event)) {
+        await this.assertWakeProtection()
+      }
       if (this.isEpisodeActive(key) && loop.acceptsWakeDuringEpisode(event)) {
         // 同步入队(check 与 push 之间无 await,与 routeWorkerEvent 同构原子):
         // 提交延后到当前 episode 收尾临界区,由 settle hook 拿真实处理结果。

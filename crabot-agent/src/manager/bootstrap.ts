@@ -332,6 +332,7 @@ export interface BootstrapDeps {
   readonly onNativeActivityCollected?: (handle: import('../workers/types.js').IncarnationHandle) => void
   /** P6-A §3.2：episode 消费后结算未 claim 的 Admin Chat request IDs（写 correlation store）。 */
   readonly onAdminChatWakeConsumed?: (key: import('../workers/harness/ledger-types.js').ManagerKey, requestIds: string[]) => void
+  readonly onAdminChatWakeProtectionBlocked?: (key: import('../workers/harness/ledger-types.js').ManagerKey, requestIds: string[]) => Promise<void>
   /** 任务板系统输入被成功消费后的 notice 结算出口。 */
   readonly onWorkboardAdminUpdateConsumed?: (key: import('../workers/harness/ledger-types.js').ManagerKey, noticeRevisions: ReadonlyArray<number>) => void | Promise<void>
   /**
@@ -861,6 +862,7 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
     dailyReflectionFor,
     traceWriter: deps.traceWriter,
     onAdminChatWakeConsumed: deps.onAdminChatWakeConsumed,
+    onAdminChatWakeProtectionBlocked: deps.onAdminChatWakeProtectionBlocked,
     onWorkboardAdminUpdateConsumed: deps.onWorkboardAdminUpdateConsumed,
     store: sessionStore,
     policy: DEFAULT_MANAGER_COMPACTION_POLICY,

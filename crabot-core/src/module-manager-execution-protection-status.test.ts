@@ -22,11 +22,11 @@ afterEach(async () => {
   }
 })
 
-function fixture() {
+function fixture(assertExecutionReady?: () => Promise<void>) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'crabot-mm-protection-status-'))
   const observe = vi.fn(async () => status)
   const manager = new ModuleManager({ port: 19999, modules: [], shutdown_timeout: 0.1 }, directory, {
-    transport: 'ipc', observeExecutionProtection: observe,
+    transport: 'ipc', observeExecutionProtection: observe, assertExecutionReady,
   }) as any
   fixtures.push({ directory, manager })
   const child = { pid: process.pid, exitCode: null, signalCode: null }
@@ -52,6 +52,37 @@ it('requires the directly bound child and accepts only an empty request', async 
   f.request.params = { uid: 62002 }
   await expect(f.call()).rejects.toMatchObject({ code: 'INVALID_PARAMS' })
   expect(f.observe).not.toHaveBeenCalled()
+})
+
+it('rechecks Chat protection only for the same direct Admin child', async () => {
+  const verify = vi.fn(async () => {})
+  const f = fixture(verify)
+  const request = { ...f.request, method: 'verify_admin_chat_execution_ready' }
+  const check = () => f.manager.dispatchRuntimeCall(request, undefined, f.child)
+  await expect(f.manager.dispatchRuntimeCall(request, undefined, { ...f.child })).rejects.toHaveProperty('code', 'FORBIDDEN')
+  expect(verify).not.toHaveBeenCalled()
+  await expect(check()).resolves.toEqual({ ready: true })
+  verify.mockRejectedValueOnce(new Error('private Root detail'))
+  await expect(check()).rejects.toMatchObject({ code: 'EXECUTION_PROTECTION_UNAVAILABLE', message: expect.not.stringContaining('private Root detail') })
+  let finish!: () => void
+  verify.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve }))
+  const pending = check()
+  await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+  f.state.runtimeId = 'replacement'
+  finish()
+  await expect(pending).rejects.toHaveProperty('code', 'FORBIDDEN')
+})
+
+it('keeps Chat unavailable in management-only mode and without an installed verifier', async () => {
+  const f = fixture()
+  const request = { ...f.request, method: 'verify_admin_chat_execution_ready' }
+  const check = () => f.manager.dispatchRuntimeCall(request, undefined, f.child)
+  await expect(check()).rejects.toHaveProperty('code', 'EXECUTION_PROTECTION_UNAVAILABLE')
+  f.manager.allowDevelopmentAdminChat = true
+  await expect(check()).resolves.toEqual({ ready: true })
+  f.manager.managementOnly = true
+  await expect(check()).rejects.toHaveProperty('code', 'EXECUTION_PROTECTION_UNAVAILABLE')
+  await expect(f.call()).resolves.toEqual(status)
 })
 
 it('admits desktop RPC only from the original native Admin on its direct IPC', async () => {
@@ -99,9 +130,10 @@ it('carries protection and desktop status through the actual registered Admin ch
       await rpc.callModuleManager('register', { module_id:'admin-web', module_type:'admin', version:'1.0.0',
         protocol_version:'3.4.0', port:Number(process.env.Crabot_PORT), subscriptions:[] }, 'admin-web')
       const protection = await rpc.callModuleManagerSensitive('get_execution_protection_status', {}, 'admin-web')
+      const chatReady = await rpc.callModuleManagerSensitive('verify_admin_chat_execution_ready', {}, 'admin-web')
       const desktop = await rpc.callModuleManagerSensitive('managed_desktop',
         { operation: 'status', session_id: 'a'.repeat(64) }, 'admin-web')
-      fs.writeFileSync(${JSON.stringify(receipt)}, JSON.stringify({ protection, desktop }))
+      fs.writeFileSync(${JSON.stringify(receipt)}, JSON.stringify({ protection, desktop, chatReady }))
     } catch (error) {
       fs.writeFileSync(${JSON.stringify(receipt)}, JSON.stringify({ code:error.code ?? 'error', message:error.message }))
     }
@@ -115,12 +147,12 @@ it('carries protection and desktop status through the actual registered Admin ch
     throw new Error('Read-only status must not start a domain')
   }, 1, 1)
   const mm = new ModuleManager({ port: 19999, modules: [definition], shutdown_timeout: 0.1 }, directory, {
-    transport: 'ipc', observeExecutionProtection: observe, agentMcpBroker: broker,
+    transport: 'ipc', observeExecutionProtection: observe, agentMcpBroker: broker, assertExecutionReady: async () => {},
   }) as any
   mm.modules.set('admin-web', { ...definition, status: 'stopped', port: mm.portAllocator.allocate('admin-web') })
   try {
     await mm.startModuleProcess('admin-web')
-    await vi.waitFor(() => expect(JSON.parse(fs.readFileSync(receipt, 'utf8'))).toEqual({ protection: status, desktop: { state: 'idle' } }), { timeout: 5000 })
+    await vi.waitFor(() => expect(JSON.parse(fs.readFileSync(receipt, 'utf8'))).toEqual({ protection: status, desktop: { state: 'idle' }, chatReady: { ready: true } }), { timeout: 5000 })
     expect(observe).toHaveBeenCalledOnce()
   } finally {
     await mm.stop()

@@ -49,6 +49,7 @@ import {
   type ContentBlock,
 } from '../engine/index.js'
 import type { HumanMessageQueueLike, LLMRequestEvent } from '../engine/types.js'
+import { ExecutionProtectionError } from '../engine/execution-protection.js'
 import { AsyncMutex } from '../workers/async-mutex'
 import type { LedgerWorker, TaskPriority } from '../workers/harness/ledger-types.js'
 import { formatChannelMessageLine, type QuotedMessageEntry } from '../prompt-manager.js'
@@ -300,6 +301,7 @@ export interface EpisodeResult {
   readonly error?: string
   /** Confirmed at the adapter request boundary; missing provenance is not an LLM failure. */
   readonly llmFailure?: true
+  readonly executionProtectionBlocked?: true
   readonly contextRecoveryRequired?: true
 }
 
@@ -393,6 +395,7 @@ export interface ManagerLoopDeps {
    * 已 claim 的 ID 由 delivery confirm 路径结算，不在此列。
    */
   readonly onAdminChatWakeConsumed?: (requestIds: string[]) => void
+  readonly onAdminChatWakeProtectionBlocked?: (requestIds: string[]) => Promise<void>
   /** 仅当任务板系统输入被成功 episode 消费后，才允许结算对应的持久化 notice。 */
   readonly onWorkboardAdminUpdateConsumed?: (noticeRevisions: ReadonlyArray<number>) => void | Promise<void>
 }
@@ -1477,13 +1480,10 @@ export class ManagerLoop {
       } catch (commitErr) {
         console.error('[ManagerLoop] episode throw 后注入人类消息补提交失败:', commitErr)
       }
-      await this.settleFailedEpisodeEnvelopes(
-        carriedEnvelopes,
-        envelope,
-        injectedEnvelopes,
-        humanInputsCommitted,
-        injectedHumansCommitted,
-      )
+      const executionProtectionBlocked = err instanceof ExecutionProtectionError
+      await this.settleFailedEpisodeEnvelopes(carriedEnvelopes, envelope, injectedEnvelopes, {
+        humanInputsCommitted, injectedHumansCommitted, executionProtectionBlocked,
+      })
       this.currentEpisodeInjected = null
       this.currentWakeEvent = null
       this.currentToolProfile = undefined
@@ -1500,6 +1500,7 @@ export class ManagerLoop {
         consumedEvents: false,
         repliedToHuman: false,
         successfulSendMessageTargets: [],
+        ...(executionProtectionBlocked ? { executionProtectionBlocked: true } : {}),
       })
       // 失败输入已 requeue 落定后再标终态：若在标记前崩溃，仍沿原路径恢复；
       // 若标记成功但删除失败，下次启动不会重放本 episode。
@@ -1823,8 +1824,15 @@ export class ManagerLoop {
       // 注入的人类消息由 commitPendingHumanInputs 先落 recent(它们随失败一起丢了
       // finalMessages 副本,必须以 recent 形式保留),之后 settle 重投按去重键跳过。
       const injectedEnvelopes = this.currentEpisodeInjected ?? []
-      await this.commitPendingHumanInputs(false)
-      await this.settleFailedEpisodeEnvelopes(carriedEnvelopes, envelope, injectedEnvelopes, true)
+      const executionProtectionBlocked = attempt.result.executionProtectionBlocked === true
+      try { await this.commitPendingHumanInputs(false) }
+      catch (error) {
+        if (executionProtectionBlocked) throw new ExecutionProtectionError(error)
+        throw error
+      }
+      await this.settleFailedEpisodeEnvelopes(carriedEnvelopes, envelope, injectedEnvelopes, {
+        humanInputsCommitted: true, injectedHumansCommitted: true, executionProtectionBlocked,
+      })
     }
 
     const allSuccessfulSendMessageTargets = new Set(
@@ -1854,6 +1862,7 @@ export class ManagerLoop {
         ? `上下文压缩失败：${attempt.result.error}` : attempt.result.error } : {}),
       ...(attempt.result.contextRecoveryRequired ? { contextRecoveryRequired: true } : {}),
       ...(attempt.result.llmFailure ? { llmFailure: true } : {}),
+      ...(attempt.result.executionProtectionBlocked ? { executionProtectionBlocked: true } : {}),
     }
     this.deps.onEpisodeEnd?.(result)
     return result
@@ -2062,11 +2071,11 @@ export class ManagerLoop {
     carriedEnvelopes: ReadonlyArray<TimedWakeEnvelope>,
     envelope: TimedWakeEnvelope | undefined,
     injectedEnvelopes: ReadonlyArray<TimedWakeEnvelope>,
-    humanInputsCommitted: boolean,
-    // 注入的人类 wake 是否已提交(五审):与主 wake 的 humanInputsCommitted 解耦——
-    // catch 分支先跑 commitPendingHumanInputs,注入已提交时此处必须为 true(跳过重投),
-    // 而主 wake 自身的提交状态不变。缺省跟随 humanInputsCommitted(B 分支调用现状)。
-    injectedHumansCommitted: boolean = humanInputsCommitted,
+    progress: {
+      humanInputsCommitted: boolean
+      injectedHumansCommitted: boolean
+      executionProtectionBlocked: boolean
+    },
   ): Promise<void> {
     this.mailbox.drainActiveProfileEnvelopes()
     this.mailbox.clearContextAdmissions()
@@ -2075,9 +2084,18 @@ export class ManagerLoop {
       ...(envelope ? [envelope] : []),
       ...injectedEnvelopes,
     ])
-    this.requeueUncommittedEnvelopes(carriedEnvelopes, humanInputsCommitted)
-    if (envelope) this.requeueUncommittedEnvelopes([envelope], humanInputsCommitted)
-    this.requeueUncommittedEnvelopes(injectedEnvelopes, injectedHumansCommitted)
+    const canRequeue = (item: TimedWakeEnvelope): boolean =>
+      !progress.executionProtectionBlocked || !item.correlation?.admin_chat_request_ids?.length
+    if (progress.executionProtectionBlocked) {
+      const refused = [...this.adminChatClaims].filter(([, state]) => state === 'unclaimed').map(([id]) => id)
+      if (refused.length > 0) {
+        try { await this.deps.onAdminChatWakeProtectionBlocked?.(refused) }
+        catch (error) { throw new ExecutionProtectionError(error) }
+      }
+    }
+    this.requeueUncommittedEnvelopes(carriedEnvelopes.filter(canRequeue), progress.humanInputsCommitted)
+    if (envelope && canRequeue(envelope)) this.requeueUncommittedEnvelopes([envelope], progress.humanInputsCommitted)
+    this.requeueUncommittedEnvelopes(injectedEnvelopes.filter(canRequeue), progress.injectedHumansCommitted)
   }
 
   private admitActivityEnvelopes(envelopes: ReadonlyArray<TimedWakeEnvelope>): void {

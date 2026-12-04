@@ -30,6 +30,9 @@
  *
  * 全仓唯一生产调用方 `crabot-admin/src/chat-manager.ts` 固定传 `source_type:'admin_chat'`。
  */
+import { AdminChatCorrelationStore } from '../../src/manager/chat-correlation-store.js'
+import { getAgentDataDir } from '../../src/core/data-paths.js'
+import { join as joinPath } from 'node:path'
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { fileURLToPath } from 'node:url'
 
@@ -320,11 +323,22 @@ describe('processAdminChatMessage —— admin chat 入站（cutover 后下游�
     return internals.managerStack.principals.get(MANAGER_KEY)
   }
 
-  it('执行保护未就绪时拒绝入站，模型调用不发出', async () => {
+  it.each(['before commit', 'after commit'])('does not replay a Chat input refused by protection %s', async stage => {
     boot({ executionReady: false })
-    await expect(runAdminChat()).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
-    expect(internals.rpcClient.callModuleManagerSensitive).toHaveBeenCalledWith('verify_execution_ready', {},
+    const verify = vi.mocked(internals.rpcClient.callModuleManagerSensitive)
+    if (stage === 'after commit') verify.mockResolvedValueOnce({ ready: true })
+    const request = 'req-protection-refusal'
+    const message = amsg({ id: 'original-protection-message' })
+    await expect(runAdminChat(message, request)).rejects.toMatchObject({ code: 'EXECUTION_PROTECTION_UNAVAILABLE' })
+    expect(verify).toHaveBeenCalledWith('verify_execution_ready', {},
       'admin-chat-agent', { authorizationBearer: 'fixture-runtime-bearer', timeoutMs: 2000 })
+    expect(calls).not.toContain('manager_llm')
+
+    const restored = new AdminChatCorrelationStore(joinPath(getAgentDataDir(), 'managers'))
+    expect((await restored.readRequestIndex(MANAGER_KEY)).get(request)?.status).toBe('execution_protection_blocked')
+    expect(await restored.pendingWakes(MANAGER_KEY)).toEqual([])
+    verify.mockResolvedValue({ ready: true })
+    await expect(runAdminChat(message, request)).rejects.toMatchObject({ code: 'EXECUTION_PROTECTION_UNAVAILABLE' })
     expect(calls).not.toContain('manager_llm')
   })
 

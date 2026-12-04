@@ -16,7 +16,8 @@ import { retireLegacyWorkerComputerUse } from './agent/computer-use-legacy.js'
 import { ComputerUseOwner, isStandardComputerUse } from './agent/computer-use-owner.js'
 import { executionObservation, requestObservation, persistObservation, observationFile, readObservation } from './permissions/execution-observation.js'
 import { assertExecutionPolicy, executionAdmission } from './workers/execution-policy.js'
-import { assertHostExecutionAllowed, requiresManagedSystemExecution } from './engine/execution-protection.js'
+import { assertHostExecutionAllowed, ExecutionProtectionError, requiresManagedSystemExecution } from './engine/execution-protection.js'
+import { EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE } from 'crabot-shared'
 import { authorizeTool, roleAuthorization, entryAuthorization, fileAuthorization, assertAuthorizedTools } from './permissions/tool-authorization.js'
 /**
  * UnifiedAgent - 合并 Flow + Agent 的统一智能体模块
@@ -1185,16 +1186,20 @@ export class UnifiedAgent extends ModuleBase {
 
   private async assertRuntimeExecutionProtection(): Promise<void> {
     this.assertRuntimeExecutionAdmission()
+    await this.verifyRuntimeExecutionProtection()
+    this.assertRuntimeExecutionAdmission()
+  }
+
+  private async verifyRuntimeExecutionProtection(): Promise<void> {
     try {
       const proof = await this.rpcClient.callModuleManagerSensitive<VerifyExecutionReadyParams, VerifyExecutionReadyResult>(
         'verify_execution_ready', {}, this.config.moduleId,
         { authorizationBearer: ConfigLoader.getRuntimeBearer(), timeoutMs: 2000 },
       )
       if (!proof || typeof proof !== 'object' || Array.isArray(proof) || Object.keys(proof).join(',') !== 'ready' || proof.ready !== true) throw new Error('Unverified execution protection')
-    } catch {
-      throw new RpcError('SERVICE_UNAVAILABLE', '执行保护尚未通过核验，请检查本实例状态与管理员诊断后重试。')
+    } catch (error) {
+      throw new ExecutionProtectionError(error)
     }
-    this.assertRuntimeExecutionAdmission()
   }
 
   /**
@@ -1344,6 +1349,7 @@ export class UnifiedAgent extends ModuleBase {
       },
       // P6-A §3.2：episode 消费（含沉默终态）即结算未 claim 的 request IDs。
       onAdminChatWakeConsumed: async (key, ids) => { await this.adminChatCorrelationStore().settleInbound(key, ids) },
+      onAdminChatWakeProtectionBlocked: (key, ids) => this.adminChatCorrelationStore().blockInboundExecution(key, ids),
       onWorkboardAdminUpdateConsumed: (key, revisions) => this.acknowledgeConsumedWorkboardNotices(key, revisions),
       // 人类消息渲染的时区（`formatChannelMessageLine` 的 ts 属性）。与 worker 侧
       // `buildBuiltinWorkerRuntime` 取同一个来源，避免 manager 与 worker 看到的时间对不上。
@@ -3390,6 +3396,7 @@ export class UnifiedAgent extends ModuleBase {
         assertionId: parseAdminChatAssertionId(admin_chat_assertion),
         expiresAt: consumeResult.expires_at,
       })
+      const expiresAt = Date.parse(consumeResult.expires_at)
       const admission = await this.adminChatCorrelationStore().admitInbound({
         kind: 'admin_chat_wake',
         request_id: callback_info.request_id,
@@ -3397,11 +3404,26 @@ export class UnifiedAgent extends ModuleBase {
         message_sha256: sha256CanonicalJson(message),
         message,
         received_at: new Date().toISOString(),
+      }, async () => {
+        let ready = true
+        try { await this.verifyRuntimeExecutionProtection() }
+        catch (error) {
+          if (!(error instanceof ExecutionProtectionError)) throw error
+          ready = false
+        }
+        if (Date.now() >= expiresAt) throw new RpcError('FORBIDDEN', 'Admin Chat assertion expired during readiness validation')
+        return ready
       })
+      if (admission === 'execution_protection_blocked') throw new RpcError(EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE)
       if (admission === 'duplicate') {
         return { decision_types: [] }
       }
-      return this.processAdminChatMessage(message, callback_info)
+      try { return await this.processAdminChatMessage(message, callback_info) }
+      catch (error) {
+        if (!(error instanceof ExecutionProtectionError)) throw error
+        await this.adminChatCorrelationStore().blockInboundExecution('admin-web::admin-chat', [callback_info.request_id])
+        throw new RpcError(EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE)
+      }
     }
 
     if (source_type !== 'admin_chat') {
@@ -3464,6 +3486,11 @@ export class UnifiedAgent extends ModuleBase {
         // 在此补发 fail-loud(否则 consumedEvents=false 不走 settleUnclaimedAdminChatWakes,
         // 失败无声)。占位气泡已随 PR #135 退役,此处 fail-loud 只负责把失败说出口。
         (settled) => {
+          if (settled.executionProtectionBlocked) {
+            void this.deliverDirectAdminChatReply(callbackInfo.request_id, EXECUTION_PROTECTION_RETRY_MESSAGE)
+              .catch(() => console.warn('[Admin Chat] execution protection message could not be delivered'))
+            return
+          }
           if (settled.outcome === 'failed' || settled.outcome === 'aborted') {
             console.error(
               `[${this.config.moduleId}] processAdminChatMessage injected episode outcome=${settled.outcome}`,
@@ -3474,6 +3501,7 @@ export class UnifiedAgent extends ModuleBase {
         },
       )
     } catch (err) {
+      if (err instanceof ExecutionProtectionError) throw err
       // F2：episode 中途抛错。
       console.error(
         `[${this.config.moduleId}] processAdminChatMessage manager episode failed:`,
@@ -3492,6 +3520,7 @@ export class UnifiedAgent extends ModuleBase {
     // fail-loud(见上面回调);noteEpisodeSilence 在注入场景不触发(私聊同,仅影响排障
     // 日志)。RPC 先按"暂无直接回复"返回,真实回复由后续 delivery 推送(chat_push)。
     if (result.episodeId === '') return { decision_types: [] }
+    if (result.executionProtectionBlocked) throw new ExecutionProtectionError(result.error)
 
     if (result.outcome === 'failed' || result.outcome === 'aborted') {
       // F1：`ManagerLoop` 记下 failed/aborted 后**正常 resolve**，不抛。只写 try/catch 抓不住。
@@ -5796,14 +5825,21 @@ export class UnifiedAgent extends ModuleBase {
         for (const wake of pending) {
           if (this.workspaceRetirements().adminChat(key, wake.request_id, wake.message_sha256)) continue
           try {
-            await stack.registry.routeHumanMessages(
+            const outcome = await stack.registry.routeHumanMessages(
               'admin-web',
               'admin-chat',
               [wake.message],
               MASTER_FRIEND,
               { admin_chat_request_ids: [wake.request_id] },
             )
+            if (outcome.executionProtectionBlocked) {
+              await this.adminChatCorrelationStore().blockInboundExecution(key, [wake.request_id])
+            }
           } catch (error) {
+            if (error instanceof ExecutionProtectionError) {
+              await this.adminChatCorrelationStore().blockInboundExecution(key, [wake.request_id])
+              continue
+            }
             console.error(`[${this.config.moduleId}] admin chat wake replay failed for ${wake.request_id}:`,
               error instanceof Error ? error.message : String(error))
           }

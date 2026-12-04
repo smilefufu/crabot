@@ -194,6 +194,11 @@
 
 - 受管 Codex 已接入原 Agent 子进程、Core 和 Root 的专用工作域。覆盖同一 Worker 跨原 Core 换代独占、额度未清不重建、派发后回执不确定和整域回收。Core 151 项定向回归及 Shared、Core、Agent 类型检查通过。受管会话入口尚待正式 Worker 工具、MCP 和实际人类审批链验收。
 
+- ARM64 封签 `f1bc3a7e`（源码 `725ace48`）通过 15 步正式初始化、管理员批量启动和真实双 Git MCP。每个工作域获得 1476395008 字节和 224 PIDs，五项文件工具共用原域。Root 同次开机重启后，真实 Git 复用已归还的文件工作位。整机正常重启使用字节一致的引擎卷和 Work 归档，通过 13 步自动恢复。A 自动启动，B 由管理员启动，A 原运行代保持。两条新 Git 任务均有持久投递回执，原成果及权限保持，工作额度在最终停机前自动归零。
+- 同包在实际 Root 控制服务停止时仍可使用管理后台，未请求模型或启动工作。但 Admin 接收的新测试消息在 Agent 留下待唤醒记录，违反已确认的防自动重投规则。按[聊天入站保护设计](crabot-docs/superpowers/specs/2026-12-04-admin-chat-execution-admission-design.md)修正入队前检查和在途拒绝收口。原测试安装已核对恢复，VM 已正常关闭。
+
+- 聊天入站保护完成源码接线。159 项 Core、Admin、Agent 定向回归和类型检查通过，覆盖原 Admin 子进程、保护失联时 HTTP／WebSocket 拒绝、同一次核验中登录撤销、Agent 终态防重投及原传输未知语义。继续用 ARM64 正式包复验实际失联、修复和新的 Git MCP。
+
 ### 源码升级原生依赖修复（2026-11-22，未部署）
 
 - 按已确认 [spec](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-22-source-upgrade-native-bootstrap-design.md) 修复缺 addon 时升级入口无法加载、目标准备未编译 native、切换清单遗漏三处缺口；升级 helper 隔离构建，普通运行命令只消费已验证产物。

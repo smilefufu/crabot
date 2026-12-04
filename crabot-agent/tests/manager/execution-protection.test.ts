@@ -117,6 +117,28 @@ describe('Manager execution protection',()=>{
     } finally {registry.dispose()}
   })
 
+  it('settles the original Admin Chat wake when protection fails at the model boundary', async () => {
+    const {adapter,calls}=makeAdapter()
+    const blocked=vi.fn(async()=>{})
+    let ready=true
+    const registry=new ManagerRegistry(baseRegistryDeps({
+      adapter, observeTools:async()=>{ready=false},
+      assertExecutionProtectionReady:async()=>{if(!ready)throw new Error('EXECUTION_UNAVAILABLE')},
+      onAdminChatWakeProtectionBlocked:blocked,
+    }))
+    try {
+      const message=makeChannelMessage('执行保护核验')
+      await expect(registry.routeHumanMessages('admin-web','admin-chat',[{
+        ...message,session:{...message.session,channel_id:'admin-web',session_id:'admin-chat'},
+      }],undefined,{admin_chat_request_ids:['fixture-input']})).resolves.toMatchObject({
+        outcome:'failed',executionProtectionBlocked:true,
+      })
+      expect(blocked).toHaveBeenCalledOnce()
+      expect(blocked).toHaveBeenCalledWith('admin-web::admin-chat',['fixture-input'])
+      expect(calls).toHaveLength(0)
+    } finally {registry.dispose()}
+  })
+
   it('passes the same current protection check through the real Manager loop to request dispatch',async()=>{
     const {adapter,calls}=makeAdapter();let ready=true
     const verify=vi.fn(async()=>{if(!ready)throw new Error('EXECUTION_UNAVAILABLE')})

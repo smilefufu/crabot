@@ -39,7 +39,7 @@ export interface AdminChatRequestIndexEntry {
   readonly request_id: string
   readonly message_sha256: string
   readonly manager_key: ManagerKey
-  status: 'pending' | 'settled' | 'expired'
+  status: 'pending' | 'settled' | 'expired' | 'execution_protection_blocked'
   readonly created_at: string
 }
 
@@ -124,7 +124,8 @@ export class AdminChatCorrelationStore {
    */
   async admitInbound(
     record: Omit<AdminChatWakeRecord, 'status'>,
-  ): Promise<'committed' | 'duplicate'> {
+    verifyNew?: () => Promise<boolean>,
+  ): Promise<'committed' | 'duplicate' | 'execution_protection_blocked'> {
     // 判重 + wake journal + index 写是一个 read-modify-write 事务，必须串行
     // （并发入站各自跑 dispatch loop，无锁会互相覆盖 index 条目）。
     return this.withIndexLock(async () => {
@@ -154,7 +155,18 @@ export class AdminChatCorrelationStore {
         if (existing.message_sha256 !== record.message_sha256 || existing.manager_key !== record.manager_key) {
           throw new Error(`admin chat request conflict: ${record.request_id}`)
         }
-        return 'duplicate'
+        return existing.status === 'execution_protection_blocked' ? 'execution_protection_blocked' : 'duplicate'
+      }
+      if (verifyNew && !await verifyNew()) {
+        index.set(record.request_id, {
+          request_id: record.request_id,
+          message_sha256: record.message_sha256,
+          manager_key: record.manager_key,
+          status: 'execution_protection_blocked',
+          created_at: record.received_at,
+        })
+        await this.writeRequestIndex(record.manager_key, index)
+        return 'execution_protection_blocked'
       }
       // 先写 wake journal（完整可重放 envelope），再写 index——崩溃在两者之间时重启靠
       // journal 重放补 index（见 replayPendingWakes 的 index 自愈）。
@@ -202,6 +214,25 @@ export class AdminChatCorrelationStore {
     })
   }
 
+  async blockInboundExecution(managerKey: ManagerKey, requestIds: ReadonlyArray<string>): Promise<void> {
+    if (requestIds.length === 0) return
+    await this.withIndexLock(async () => {
+      const index = await this.readRequestIndex(managerKey)
+      const blocked = new Set<string>()
+      for (const id of requestIds) {
+        const entry = index.get(id)
+        if (entry?.status !== 'pending') continue
+        entry.status = 'execution_protection_blocked'
+        blocked.add(id)
+      }
+      if (blocked.size === 0) return
+      // The terminal index prevents replay even if retiring the stale wake is interrupted.
+      await this.writeRequestIndex(managerKey, index)
+      const wakes = await this.readWakes(managerKey)
+      await this.rewriteWakes(managerKey, wakes.filter(wake => !blocked.has(wake.request_id)))
+    })
+  }
+
   async readWakes(managerKey: ManagerKey): Promise<AdminChatWakeRecord[]> {
     try {
       const raw = await fs.readFile(this.wakesPath(managerKey), 'utf-8')
@@ -228,10 +259,11 @@ export class AdminChatCorrelationStore {
   /** 启动重放：所有未结算 wake（settled 不重放）。同一 request ID 只恢复一次（按序去重）。 */
   async pendingWakes(managerKey: ManagerKey): Promise<AdminChatWakeRecord[]> {
     const wakes = await this.readWakes(managerKey)
+    const index = await this.readRequestIndex(managerKey)
     const seen = new Set<string>()
     const pending: AdminChatWakeRecord[] = []
     for (const wake of wakes) {
-      if (wake.status !== 'pending') continue
+      if (wake.status !== 'pending' || index.get(wake.request_id)?.status === 'execution_protection_blocked') continue
       if (seen.has(wake.request_id)) continue
       seen.add(wake.request_id)
       pending.push(wake)

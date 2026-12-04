@@ -26,6 +26,16 @@ export type ExecutionProtectionStatus = ExecutionProtectionStatusFields & (
   | { deployment_mode: 'user'; user_sandbox: UserSandboxStatus }
 )
 
+export const EXECUTION_PROTECTION_UNAVAILABLE = 'EXECUTION_PROTECTION_UNAVAILABLE'
+export const EXECUTION_PROTECTION_RETRY_MESSAGE = '执行保护不可用，请在管理后台查看故障原因，修复后重试。'
+
+export function isExecutionProtectionUnavailable(error: unknown): boolean {
+  return !!error && typeof error === 'object' && 'code' in error && error.code === EXECUTION_PROTECTION_UNAVAILABLE
+}
+
+export interface VerifyAdminChatExecutionReadyParams {}
+export interface VerifyAdminChatExecutionReadyResult { ready: true }
+
 export interface GetExecutionProtectionStatusParams {}
 export type GetExecutionProtectionStatusResult = ExecutionProtectionStatus
 export type GetLocalUserSandboxStatusResult = Extract<ExecutionProtectionStatus, { deployment_mode: 'user' }> | null
