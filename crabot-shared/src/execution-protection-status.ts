@@ -29,6 +29,35 @@ export type ExecutionProtectionStatus = ExecutionProtectionStatusFields & (
 export interface GetExecutionProtectionStatusParams {}
 export type GetExecutionProtectionStatusResult = ExecutionProtectionStatus
 
+export interface SetUserSandboxPreferenceRequest {
+  desired_policy: 'enabled' | 'disabled'
+  expected_revision: number
+}
+
+export interface SetUserSandboxPreferenceResult {
+  desired_policy: 'enabled' | 'disabled'
+  settings_revision: number
+  restart_required: boolean
+}
+
+const isSandboxPreference = (value: unknown): value is 'enabled' | 'disabled' => value === 'enabled' || value === 'disabled'
+const isSettingsRevision = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+
+export function isSetUserSandboxPreferenceRequest(value: unknown): value is SetUserSandboxPreferenceRequest {
+  if (!value || typeof value !== 'object' || Array.isArray(value)
+    || Object.keys(value).sort().join(',') !== 'desired_policy,expected_revision') return false
+  const preference = value as SetUserSandboxPreferenceRequest
+  return isSandboxPreference(preference.desired_policy) && isSettingsRevision(preference.expected_revision)
+}
+
+export function isSetUserSandboxPreferenceResult(value: unknown): value is SetUserSandboxPreferenceResult {
+  if (!value || typeof value !== 'object' || Array.isArray(value)
+    || Object.keys(value).sort().join(',') !== 'desired_policy,restart_required,settings_revision') return false
+  const preference = value as SetUserSandboxPreferenceResult
+  return isSandboxPreference(preference.desired_policy) && isSettingsRevision(preference.settings_revision)
+    && typeof preference.restart_required === 'boolean'
+}
+
 export function isExecutionProtectionStatus(value: unknown): value is ExecutionProtectionStatus {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const status = value as ExecutionProtectionStatus
@@ -52,9 +81,9 @@ export function isExecutionProtectionStatus(value: unknown): value is ExecutionP
   return !!preferences && typeof preferences === 'object' && !Array.isArray(preferences)
     && Object.keys(preferences).sort().join(',') === 'desired_policy,owner_verification,platform,running_policy,settings_revision'
     && ['linux', 'darwin', 'win32'].includes(preferences.platform)
-    && ['enabled', 'disabled'].includes(preferences.desired_policy)
-    && ['enabled', 'disabled'].includes(preferences.running_policy)
-    && Number.isSafeInteger(preferences.settings_revision) && preferences.settings_revision >= 0
+    && isSandboxPreference(preferences.desired_policy)
+    && isSandboxPreference(preferences.running_policy)
+    && isSettingsRevision(preferences.settings_revision)
     && ['available', 'unavailable'].includes(preferences.owner_verification)
     && (preferences.running_policy === 'enabled' || status.state === 'not_ready' && status.reason_codes.length === 0)
 }

@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { ExecutionProtectionStatus } from 'crabot-shared'
 import { newCredentialsFromPassword, writeCredentials } from './credentials.js'
 import type { DesktopClaims } from './desktop-session.js'
+import { UserSandboxSettingController } from './user-sandbox-setting.js'
 import AdminModule from './index.js'
 
 const secret = 'execution-protection-test'
@@ -16,6 +17,7 @@ const status: ExecutionProtectionStatus = {
   core_version: '1.0.0', observed_at: '2026-12-03T03:00:00.000Z',
 }
 let root: string, server: http.Server, endpoint: string
+let app: { handleWebRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void>; userSandboxSettings?: UserSandboxSettingController }
 const call = vi.fn()
 const callAgent = vi.fn()
 const desktop = { session_id: 'test-session', instance_id: 'test-instance', generation: 'test-generation' }
@@ -32,7 +34,7 @@ beforeEach(async () => {
   await writeCredentials(root, await newCredentialsFromPassword('fixture-only', { is_temp: false, changed_via: 'start' }))
   call.mockReset().mockResolvedValue(status)
   callAgent.mockReset().mockResolvedValue({ config_revision: 7, paused_server_names: ['git', 'disabled', 'unregistered'] })
-  const app = Object.assign(Object.create(AdminModule.prototype), {
+  app = Object.assign(Object.create(AdminModule.prototype), {
     adminConfig: { data_dir: root, web_port: 0 }, config: { moduleId: 'admin-web' },
     jwtSecret: secret, rpcClient: { callModuleManagerSensitive: call, callSensitive: callAgent },
     ensureAgentPort: async () => 20001,
@@ -52,9 +54,42 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  vi.unstubAllEnvs()
   server?.closeAllConnections()
   if (server?.listening) await new Promise<void>(resolve => server.close(() => resolve()))
   if (root) await fs.rm(root, { recursive: true, force: true })
+})
+
+it('uses a same-origin human request and a qualified user setting authority for a new preference', async () => {
+  vi.stubEnv('CRABOT_MODULE_RUNTIME_ID', 'fixture-original-admin')
+  const target = endpoint.replace(route, '/api/execution-protection/user/setting')
+  const headers = { ...authorization('admin'), Origin: new URL(target).origin, 'Content-Type': 'application/json' }
+  const body = JSON.stringify({ desired_policy: 'disabled', expected_revision: 0 })
+  const request = (requestHeaders = headers) => fetch(target, { method: 'POST', headers: requestHeaders, body })
+  expect((await request()).status).toBe(409)
+  expect((await request({ ...headers, ...authorization('agent-cli') })).status).toBe(403)
+  expect(call).not.toHaveBeenCalled()
+
+  const original = { installation_id: 'original-installation', owner: 'original-owner', desired_policy: 'enabled',
+    running_policy: 'enabled', settings_revision: 0 } as const
+  const confirm = vi.fn(async ({ challenge_id }: { challenge_id: string }) => ({ challenge_id, receipt: 'fixture' }))
+  const save = vi.fn(async () => ({ ...original, desired_policy: 'disabled' as const, settings_revision: 1 }))
+  app.userSandboxSettings = new UserSandboxSettingController({ read: async () => original, confirmDisable: confirm, save })
+  expect((await request()).status).toBe(403)
+  call.mockResolvedValue({ ...status, deployment_mode: 'user', user_sandbox: {
+    platform: 'darwin', desired_policy: 'enabled', running_policy: 'enabled', settings_revision: 0, owner_verification: 'available',
+  } })
+  expect((await request({ ...headers, Origin: 'https://outside.invalid' })).status).toBe(403)
+  expect(confirm).not.toHaveBeenCalled()
+  const response = await request()
+  expect(response.status).toBe(200)
+  expect(response.headers.get('Cache-Control')).toBe('no-store')
+  expect(await response.json()).toEqual({ desired_policy: 'disabled', settings_revision: 1, restart_required: true })
+  expect(confirm.mock.calls[0][0]).toMatchObject({
+    installation_id: original.installation_id, owner: original.owner, admin_runtime_id: 'fixture-original-admin',
+    desired_policy: 'disabled', expected_revision: 0,
+  })
+  expect(save).toHaveBeenCalledOnce()
 })
 
 it('requires a human Admin session and sends no credentials or caller parameters to the fixed RPC', async () => {

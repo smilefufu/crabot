@@ -16,6 +16,7 @@ interface ConfirmModalProps {
   message: string
   warning?: ConfirmModalWarning
   confirmText?: string
+  cancelText?: string
   confirmVariant?: 'danger' | 'primary'
   loading?: boolean
 }
@@ -28,6 +29,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
   message,
   warning,
   confirmText = '确认',
+  cancelText = '取消',
   confirmVariant = 'primary',
   loading = false,
 }) => {
@@ -43,7 +45,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
       footer={
         <>
           <Button variant="secondary" onClick={onCancel} disabled={loading}>
-            取消
+            {cancelText}
           </Button>
           <Button
             variant={confirmVariant}

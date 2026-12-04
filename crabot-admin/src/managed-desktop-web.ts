@@ -1,11 +1,11 @@
 import { createHash, randomBytes } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
-import type { TLSSocket } from 'node:tls'
 import { setTimeout as pause } from 'node:timers/promises'
 import { WebSocket, WebSocketServer } from 'ws'
 import { decodeManagedDesktopBytes, managedDesktopByteLimit, parseManagedDesktopResult, RuntimeRpcError,
   type ManagedDesktopRequest } from 'crabot-shared'
+import { verifiedBrowserOrigin } from './private-http-origin.js'
 
 const endpoint = '/api/execution-protection/desktop'
 const socketPath = '/ws/managed-desktop'
@@ -21,21 +21,6 @@ interface ViewerTicket {
   readonly session_id: string
   readonly origin: string
   readonly expiresAt: number
-}
-
-function originOf(request: IncomingMessage): string | undefined {
-  const supplied = request.headers.origin
-  if (!supplied) return
-  try {
-    const origin = new URL(supplied)
-    if (origin.origin !== supplied || origin.host !== request.headers.host?.toLowerCase()) return
-    const peer = request.socket.remoteAddress
-    const loopback = peer === '::1' || peer === '127.0.0.1' || peer === '::ffff:127.0.0.1'
-    const encrypted = (request.socket as TLSSocket).encrypted
-    if (origin.protocol === 'https:' && (encrypted || loopback)) return origin.origin
-    if (origin.protocol !== 'http:' || encrypted || !loopback || !['localhost', '127.0.0.1', '[::1]'].includes(origin.hostname)) return
-    return origin.origin
-  } catch { return undefined }
 }
 
 function reply(response: ServerResponse, status: number, body: unknown): true {
@@ -80,7 +65,7 @@ export class ManagedDesktopWeb {
     if (request.method !== (operation === 'status' ? 'GET' : 'POST')) return reply(response, 405, { error: 'METHOD_NOT_ALLOWED' })
     const bearer = request.headers.authorization?.startsWith('Bearer ') ? request.headers.authorization.slice(7) : ''
     if (!bearer) return reply(response, 401, { error: 'UNAUTHORIZED' })
-    const origin = originOf(request)
+    const origin = verifiedBrowserOrigin(request)
     if (operation !== 'status' && !origin) return reply(response, 403, { error: 'FORBIDDEN' })
 
     try {
@@ -117,7 +102,7 @@ export class ManagedDesktopWeb {
     if (request.url?.split('?', 1)[0] !== socketPath) return false
     const ticket = this.ticket, fields = request.headers['sec-websocket-protocol']?.split(',').map(value => value.trim())
     if (request.url !== socketPath || request.method !== 'GET' || !ticket || this.closed || this.active || this.opening
-      || ticket.expiresAt <= performance.now() || originOf(request) !== ticket.origin
+      || ticket.expiresAt <= performance.now() || verifiedBrowserOrigin(request) !== ticket.origin
       || fields?.length !== 2 || fields[0] !== 'binary' || fields[1] !== ticket.value) return denyUpgrade(socket)
     this.revokeTicket()
     const attempt = this.opening = {}

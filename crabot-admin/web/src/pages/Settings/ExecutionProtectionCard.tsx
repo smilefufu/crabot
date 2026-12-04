@@ -1,8 +1,10 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { z } from 'crabot-client'
-import { isExecutionProtectionStatus, type ExecutionControlReasonCode, type ExecutionProtectionStatus } from 'crabot-shared/dist/execution-protection-status.js'
+import { isExecutionProtectionStatus, isSetUserSandboxPreferenceResult,
+  type ExecutionControlReasonCode, type ExecutionProtectionStatus, type SetUserSandboxPreferenceRequest } from 'crabot-shared/dist/execution-protection-status.js'
 import { Button } from '../../components/Common/Button'
 import { Card } from '../../components/Common/Card'
+import { ConfirmModal } from '../../components/Common/ConfirmModal'
 import { useToast } from '../../contexts/ToastContext'
 import { getWebClient } from '../../services/api'
 import { ManagedDesktopPanel } from './ManagedDesktopPanel'
@@ -80,6 +82,10 @@ export function ExecutionProtectionCard() {
   const [checking, setChecking] = useState(true)
   const [refreshCount, setRefreshCount] = useState(0)
   const [desktopOpen, setDesktopOpen] = useState(false)
+  const [confirmDisable, setConfirmDisable] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const mutation = useRef<AbortController | null>(null)
+  useEffect(() => () => mutation.current?.abort(), [])
   useEffect(() => {
     const controller = new AbortController()
     async function readStatus() {
@@ -132,6 +138,34 @@ export function ExecutionProtectionCard() {
     setRefreshCount(count => count + 1)
   }
 
+  const savePolicy = async (policy: SetUserSandboxPreferenceRequest['desired_policy']) => {
+    if (!user || mutation.current) return
+    const request = new AbortController()
+    mutation.current = request
+    setSaving(true)
+    try {
+      const result = await getWebClient().request('/execution-protection/user/setting', z.unknown(), {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ desired_policy: policy, expected_revision: user.settings_revision }),
+        signal: request.signal, timeoutMs: 65_000,
+      })
+      if (request.signal.aborted) return
+      if (!isSetUserSandboxPreferenceResult(result) || result.desired_policy !== policy) {
+        throw new Error('Unverified sandbox preference')
+      }
+      toast.success(result.restart_required ? '设置已保存，重启 Crabot 后生效。' : '沙盒设置已保存。')
+    } catch {
+      if (!request.signal.aborted) toast.error('无法确认沙盒设置已保存。请核对刷新后的状态再重试。')
+    } finally {
+      mutation.current = null
+      if (!request.signal.aborted) {
+        setSaving(false)
+        setConfirmDisable(false)
+        recheck()
+      }
+    }
+  }
+
   return (
     <Card title="执行保护" className={disabled ? 'settings-card settings-warning-card' : 'settings-card'} actions={
       <Button variant="secondary" disabled={checking} onClick={recheck}>重新核验</Button>
@@ -143,6 +177,12 @@ export function ExecutionProtectionCard() {
       {needsRestart && <p className="settings-card__hint">
         {user.desired_policy === 'enabled' ? '已保存开启沙盒' : '已保存关闭沙盒'}，重启 Crabot 后生效。
       </p>}
+      {user?.desired_policy === 'disabled' && <Button variant="secondary" disabled={checking || saving}
+        onClick={() => void savePolicy('enabled')}>重新开启沙盒</Button>}
+      {user?.desired_policy === 'enabled' && user.owner_verification === 'available' &&
+        <Button variant="secondary" disabled={checking || saving} onClick={() => setConfirmDisable(true)}>关闭沙盒…</Button>}
+      {user?.desired_policy === 'enabled' && user.owner_verification === 'unavailable' &&
+        <p className="settings-card__hint">此安装的本人验证暂不可用，关闭设置保持锁定。</p>}
       {status?.deployment_mode === 'system' && <p className="settings-card__hint">此安装要求使用沙盒。管理后台已连接。</p>}
       {status?.deployment_mode === 'system' && <>
         <Button variant="secondary" aria-expanded={desktopOpen} onClick={() => setDesktopOpen(open => !open)}>专属桌面</Button>
@@ -168,6 +208,17 @@ export function ExecutionProtectionCard() {
         <pre style={{ whiteSpace: 'pre-wrap' }}>{details}</pre>
         <Button variant="secondary" onClick={() => void copy()}>复制脱敏诊断</Button>
       </details>}
+      <ConfirmModal open={!!user && confirmDisable} title="关闭沙盒" loading={saving}
+        message="关闭后，Crabot 会在重启时改为直接用你的账号运行命令和工具。"
+        warning={{
+          title: '关闭前请确认你了解这些风险',
+          items: ['任务可能读取该账号可访问的文件、登录状态和凭据，也可能使用本机服务。',
+            '任务可能改动或删除文件、泄露凭据，也可能启动后台程序并占用本机资源。',
+            '关闭选择会长期保留。部分宿主程序可能无法执行硬性限额。'],
+          note: '重新开启沙盒无法撤销已经发生的影响。继续时需要在本机完成系统身份确认。',
+        }}
+        cancelText="保持开启（推荐）" confirmText="了解风险，关闭沙盒" confirmVariant="danger"
+        onCancel={() => setConfirmDisable(false)} onConfirm={() => void savePolicy('disabled')} />
     </Card>
   )
 }

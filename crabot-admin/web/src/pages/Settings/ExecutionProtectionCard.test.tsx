@@ -102,3 +102,27 @@ it('refuses a mixed system and user preference report', async () => {
   expect(await screen.findByText('当前执行保护状态暂无法核验')).toBeVisible()
   expect(screen.queryByRole('alert')).toBeNull()
 })
+
+it('shows the risks before submitting a user sandbox opt-out, then refreshes the saved policy', async () => {
+  const user: ExecutionProtectionStatus = {
+    ...status, deployment_mode: 'user', state: 'ready', reason_codes: [],
+    user_sandbox: {
+      platform: 'darwin', desired_policy: 'enabled', running_policy: 'enabled', settings_revision: 3, owner_verification: 'available',
+    },
+  }
+  request.mockResolvedValueOnce(user)
+    .mockResolvedValueOnce({ desired_policy: 'disabled', settings_revision: 4, restart_required: true })
+    .mockResolvedValueOnce({ ...user, user_sandbox: { ...user.user_sandbox, desired_policy: 'disabled', settings_revision: 4 } })
+  render(<ExecutionProtectionCard />)
+  fireEvent.click(await screen.findByRole('button', { name: '关闭沙盒…' }))
+  expect(screen.getByText(/任务可能读取该账号可访问的文件、登录状态和凭据/)).toBeVisible()
+  expect(request).toHaveBeenCalledTimes(1)
+  fireEvent.click(screen.getByRole('button', { name: '保持开启（推荐）' }))
+  expect(request).toHaveBeenCalledTimes(1)
+  fireEvent.click(screen.getByRole('button', { name: '关闭沙盒…' }))
+  fireEvent.click(screen.getByRole('button', { name: '了解风险，关闭沙盒' }))
+  expect(await screen.findByText('已保存关闭沙盒，重启 Crabot 后生效。')).toBeVisible()
+  expect(request.mock.calls[1][0]).toBe('/execution-protection/user/setting')
+  expect(JSON.parse(request.mock.calls[1][2].body)).toEqual({ desired_policy: 'disabled', expected_revision: 3 })
+  expect(screen.queryByRole('alert')).toBeNull()
+})

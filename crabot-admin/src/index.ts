@@ -14,6 +14,8 @@ import type { ConversationRequestSource } from 'crabot-shared'
 import type { VerifyMemoryAccessResult, VerifyMemoryRequestAccessResult } from 'crabot-shared'
 import { adminWebTransport } from './admin-web-transport.js'
 import { ManagedDesktopWeb } from './managed-desktop-web.js'
+import { verifiedBrowserOrigin } from './private-http-origin.js'
+import type { UserSandboxSettingController } from './user-sandbox-setting.js'
 import { parseChatMultipartMetadata } from 'crabot-client'
 import { correlateHttpRequest } from './http-diagnostics.js'
 import { DesktopSessions, type DesktopClaims } from './desktop-session.js'
@@ -757,6 +759,7 @@ export class AdminModule extends ModuleBase {
   private webServer: NetServer | null = null
   private closeWebTransport?: () => void
   private managedDesktopWeb?: ManagedDesktopWeb
+  private userSandboxSettings?: UserSandboxSettingController
   private voiceFingerprint?: string
   private voiceGateway!: VoiceGateway
   private jwtSecret: string = ''
@@ -1709,9 +1712,10 @@ export class AdminModule extends ModuleBase {
     const pathname = url.pathname
     const workspaceRequest = pathname === '/api/workspaces' || pathname.startsWith('/api/workspaces/')
     const executionProtectionRequest = pathname === '/api/execution-protection/status'
+    const userSandboxSettingRequest = pathname === '/api/execution-protection/user/setting'
     const mcpCallStatusRequest = pathname === '/api/mcp-servers/runtime/call-status'
-    const humanDiagnosticRequest = executionProtectionRequest || mcpCallStatusRequest
-    if (humanDiagnosticRequest) res.setHeader('Cache-Control', 'no-store')
+    const humanExecutionRequest = executionProtectionRequest || userSandboxSettingRequest || mcpCallStatusRequest
+    if (humanExecutionRequest) res.setHeader('Cache-Control', 'no-store')
     if (pathname.startsWith('/api/')) correlateHttpRequest(req, res)
     if (pathname === '/api/workspaces/relocation/recover' || /^\/api\/workspaces\/relocation\/jobs\/[^/]+\/recovery$/.test(pathname)) res.setHeader('Cache-Control', 'no-store')
     let agentCliAuth: AgentCliWebAuth | undefined
@@ -1741,7 +1745,7 @@ export class AdminModule extends ModuleBase {
 
       const basicPayload = verifyJwt(token, this.jwtSecret)
       if (basicPayload?.sub === 'agent-cli') {
-        if (workspaceRequest || humanDiagnosticRequest) { sendJson(res, 403, { error: 'Human Admin credential required' }); return }
+        if (workspaceRequest || humanExecutionRequest) { sendJson(res, 403, { error: 'Human Admin credential required' }); return }
         try {
           agentCliAuth = await this.authorizeAgentCliRequest(basicPayload, req.method, pathname)
         } catch (error) {
@@ -1771,7 +1775,7 @@ export class AdminModule extends ModuleBase {
         }
         return
         }
-        if ((pathname.startsWith('/api/chat/') || workspaceRequest || humanDiagnosticRequest) && (payload.sub !== 'admin' || payload.agent_cli)) {
+        if ((pathname.startsWith('/api/chat/') || workspaceRequest || humanExecutionRequest) && (payload.sub !== 'admin' || payload.agent_cli)) {
           sendJson(res, 403, { error: 'Human Admin credential required' })
           return
         }
@@ -1779,6 +1783,7 @@ export class AdminModule extends ModuleBase {
     }
 
     if (executionProtectionRequest) return this.handleExecutionProtectionStatusHttp(req, res, url)
+    if (userSandboxSettingRequest) return this.handleUserSandboxSettingHttp(req, res, url)
     if (mcpCallStatusRequest) return this.handleMcpCallStatusHttp(req, res, url)
     const route = () => this.routeWebRequest(req, res, url, agentCliAuth, onboardingHuman)
     if (requiresWorkspaceWebAdmission(req.method, pathname)) return this.withWorkspaceWebAccess(res, route)
@@ -3343,6 +3348,74 @@ export class AdminModule extends ModuleBase {
       }
     } catch { /* A failed observation exposes only the fixed response. */ }
     sendJson(res, 503, { code: 'SERVICE_UNAVAILABLE', message: '当前执行保护状态暂无法核验。' })
+  }
+
+  private async handleUserSandboxSettingHttp(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+    if (req.method !== 'POST') {
+      res.setHeader('Allow', 'POST')
+      sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', message: '沙盒设置只接受提交请求。' })
+      return
+    }
+    if (url.search) {
+      sendJson(res, 400, { code: 'INVALID_PARAMS', message: '沙盒设置无需查询参数。' })
+      return
+    }
+    if (!verifiedBrowserOrigin(req)) {
+      sendJson(res, 403, { code: 'FORBIDDEN', message: '请在当前管理后台提交沙盒设置。' })
+      return
+    }
+    const controller = this.userSandboxSettings
+    const runtime = process.env.CRABOT_MODULE_RUNTIME_ID
+    const bearer = req.headers.authorization?.slice(7)
+    if (!controller || !runtime || !bearer) {
+      sendJson(res, 409, { code: 'NOT_READY', message: '此安装的本机沙盒设置暂不可用。' })
+      return
+    }
+    const lifetime = new AbortController()
+    const onClose = () => lifetime.abort()
+    res.once('close', onClose)
+    const requireCurrent = async () => {
+      if (this.userSandboxSettings !== controller || process.env.CRABOT_MODULE_RUNTIME_ID !== runtime
+        || !(await this.verifyHumanToken(bearer)) || lifetime.signal.aborted) {
+        throw new RpcError('FORBIDDEN', '当前管理会话已失效。')
+      }
+    }
+    try {
+      const status = await this.rpcClient.callModuleManagerSensitive('get_execution_protection_status', {}, this.config.moduleId, { timeoutMs: 4000 })
+      if (!isExecutionProtectionStatus(status) || status.deployment_mode !== 'user') {
+        throw new RpcError('FORBIDDEN', '此安装的执行保护不提供设置入口。')
+      }
+      const body = await this.readJsonBody<unknown>(req, 1024).catch(() => {
+        throw new RpcError('INVALID_PARAMS', '无法识别本次沙盒设置。')
+      })
+      const result = await controller.save(body, {
+        admin_runtime_id: runtime,
+        human_session: crypto.createHash('sha256').update(bearer).digest('hex'),
+        signal: lifetime.signal,
+        requireCurrent,
+      })
+      if (!res.destroyed) sendJson(res, 200, result)
+    } catch (error) {
+      if (res.destroyed) return
+      switch ((error as { code?: string }).code) {
+        case 'INVALID_PARAMS':
+          sendJson(res, 400, { code: 'INVALID_PARAMS', message: '无法识别本次沙盒设置。' })
+          break
+        case 'FORBIDDEN':
+          sendJson(res, 403, { code: 'FORBIDDEN', message: '本次沙盒设置未取得有效授权。' })
+          break
+        case 'NOT_READY':
+          sendJson(res, 409, { code: 'NOT_READY', message: '本次设置暂不可提交，请核验当前选择后重试。' })
+          break
+        case 'OUTCOME_UNKNOWN':
+          sendJson(res, 409, { code: 'OUTCOME_UNKNOWN', message: '无法核对本次保存结果，请重新读取最新沙盒状态。' })
+          break
+        default:
+          sendJson(res, 503, { code: 'SERVICE_UNAVAILABLE', message: '本机沙盒设置服务暂不可用。' })
+      }
+    } finally {
+      res.off('close', onClose)
+    }
   }
 
   private async handleMcpCallStatusHttp(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
