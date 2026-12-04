@@ -111,8 +111,6 @@ export class LinuxExecutionObjectCapacity {
   async recoverIdleHelperCache(pending:ReadonlyArray<string>):Promise<boolean> {
     if(pending.length)return false
     if(this.helperCacheRecovery)return this.helperCacheRecovery
-    const now=performance.now()
-    if(now<this.nextHelperCacheReclaimAt)return false
     const p=this.profile(),check={scope:p.helpers,reserve:0}
     const group='/sys/fs/cgroup'+p.helpers.cgroup_path
     const sample=()=>{this.assertOwner();return this.kernel(check)}
@@ -120,7 +118,10 @@ export class LinuxExecutionObjectCapacity {
     const canReclaim=({visible,dying}:ReturnType<typeof sample>)=>visible===0&&dying>0
       &&fields(read(group+'/cgroup.events',128),' ').get('populated')==='0'
     const before=sample()
-    if(hasRoom(before)||!canReclaim(before))return false
+    // The caller revalidates the prepared operation and all limits before dispatch.
+    if(hasRoom(before))return true
+    const now=performance.now()
+    if(now<this.nextHelperCacheReclaimAt||!canReclaim(before))return false
     this.nextHelperCacheReclaimAt=now+helperReclaimIntervalMs
     const reclaim=async()=>{
       let handle

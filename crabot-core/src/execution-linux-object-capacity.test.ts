@@ -141,6 +141,18 @@ describe('bounded Linux object capacity',()=>{
     expect(close).toHaveBeenCalledOnce()
     expect(()=>f.capacity.verifyHelperLaunch([])).not.toThrow()
   })
+  it('uses a fresh helper census when the kernel frees capacity before any reclaim write', async () => {
+    const f = fixture(), scope = f.profile.helpers
+    const occupied = scope.max_descendants - f.profile.max_helpers
+    const open = vi.spyOn(fs.promises, 'open')
+    f.stats(scope, 0, occupied)
+    expect(() => f.capacity.verifyHelperLaunch([])).toThrow('CAPACITY_WAIT')
+
+    f.stats(scope, 0, occupied - 1)
+    await expect(f.capacity.recoverIdleHelperCache([])).resolves.toBe(true)
+    expect(open).not.toHaveBeenCalled()
+    expect(() => f.capacity.verifyHelperLaunch([])).not.toThrow()
+  })
   it('does not write helper cache with live or in-flight work', async () => {
     const f=fixture(), role=f.profile.helpers
     const group='/sys/fs/cgroup'+role.cgroup_path
