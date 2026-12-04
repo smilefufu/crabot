@@ -190,6 +190,8 @@
 
 - CLI 的启动与人类状态查询、桌面菜单沿原本机运行代读取真实策略。普通模块和其它目标不能转发这项查询，system mode 不因此访问 Root。真实本机管道和退出拒绝通过，Core 13 项、CLI 管道 6 项、健康探针 10 项和类型检查通过。实际桌面菜单正例随本人关闭路径验收。
 
+- ARM64 实测 Codex 0.146.0 的 App Server 可在原 AppArmor、私有网络和限额内执行工具。编译后的固定 Work 入口也通过拒绝审批后无写入、批准后写入本人目录、错号与旧审批拒绝、只读目录拒绝及原单元退出。Agent 9 项、Shared 5 项、Core 15 项定向回归和类型检查通过。正式 Core→Agent、原人类审批、MCP 和发行资格仍在接入。
+
 ### 源码升级原生依赖修复（2026-11-22，未部署）
 
 - 按已确认 [spec](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-22-source-upgrade-native-bootstrap-design.md) 修复缺 addon 时升级入口无法加载、目标准备未编译 native、切换清单遗漏三处缺口；升级 helper 隔离构建，普通运行命令只消费已验证产物。
