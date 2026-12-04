@@ -7,6 +7,10 @@ on:
         description: 'Retry only the ARM CLI job after hosted runner capacity cancellation'
         type: boolean
         default: false
+      windows_only:
+        description: 'Retry only the Windows CLI job'
+        type: boolean
+        default: false
 permissions:
   contents: write
 
@@ -15,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(inputs.arm_only && '[{"os":"macos-15","platform":"darwin","arch":"arm64"}]' || '[{"os":"ubuntu-24.04","platform":"linux","arch":"x64"},{"os":"windows-latest","platform":"windows","arch":"x64"},{"os":"macos-15","platform":"darwin","arch":"arm64"},{"os":"macos-15-intel","platform":"darwin","arch":"x64"}]') }}
+        include: ${{ fromJSON(inputs.arm_only && '[{"os":"macos-15","platform":"darwin","arch":"arm64"}]' || inputs.windows_only && '[{"os":"windows-latest","platform":"windows","arch":"x64"}]' || '[{"os":"ubuntu-24.04","platform":"linux","arch":"x64"},{"os":"windows-latest","platform":"windows","arch":"x64"},{"os":"macos-15","platform":"darwin","arch":"arm64"},{"os":"macos-15-intel","platform":"darwin","arch":"x64"}]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
 
@@ -39,6 +43,21 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           version: '0.13.0'
+
+      - name: Protect the Windows test checkout before source builds
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $acl = New-Object System.Security.AccessControl.DirectorySecurity
+          $owner = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+          $acl.SetOwner($owner)
+          $acl.SetAccessRuleProtection($true, $false)
+          foreach ($sid in @($owner.Value, 'S-1-5-18', 'S-1-5-32-544')) {
+            $identity = New-Object System.Security.Principal.SecurityIdentifier($sid)
+            $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($identity, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+            $acl.AddAccessRule($rule)
+          }
+          Set-Acl -LiteralPath $env:GITHUB_WORKSPACE -AclObject $acl
 
       - name: Install dependencies (with devDeps for build)
         shell: bash
