@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import {
   managedWorkerExecutable,
+  managedWorkerPaneEnvironment,
   parseAgentWorkerTerminalRequest,
   type AgentWorkerTerminalRequest,
   type AgentWorkerTerminalResult,
@@ -83,7 +84,7 @@ export class ExecutionAgentWorkerTerminalBroker {
     const verify = () => { current(); workAllowed() }
     const opened = Promise.resolve().then(() => openExecutionWorkerTerminal(this.connect, this.owner, {
       incarnation_id: request.incarnation_id, task_workspace: request.task_workspace, worker_runtime: request.worker_runtime,
-    }, { version: 1, argv: [executable, ...request.args], cwd: '/workspace', env: request.env }, verify, abort.signal))
+    }, { version: 1, argv: [executable, ...request.args], cwd: '/workspace', env: managedWorkerPaneEnvironment(request) }, verify, abort.signal))
     const entry: Entry = { id, owner, workerId: request.task_workspace.worker_id, incarnation: request.incarnation_id, abort, opened }
     this.terminals.set(id, entry)
     try {

@@ -2,6 +2,7 @@ import * as fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
+import { RuntimeRpcError } from 'crabot-shared'
 import type { AgentWorkerTerminalRequest, AgentWorkerTerminalResult } from 'crabot-shared/dist/agent-worker-terminal.js'
 import { openManagedWorkerTerminal } from '../../src/workers/tmux/managed-terminal-client.js'
 
@@ -43,13 +44,13 @@ it('proves the original two local directories while sending only their identitie
     args: f.launch.args, env: {}, task_workspace: { layout: 'default_task', worker_id, device: String(project.dev), inode: String(project.ino) },
     worker_runtime: { device: String(cached.dev), inode: String(cached.ino) } })
   expect(verify).toHaveBeenCalledTimes(3)
-  await session.request({ operation: 'paste', text: '中文\n多行' })
+  await session.paste('中文\n多行')
   await Promise.all([session.close(), session.close()])
   expect(f.rpc.mock.calls.slice(1).map(([request]) => request)).toEqual([
     { operation: 'command', terminal_id, command: { operation: 'paste', text: '中文\n多行' } },
     { operation: 'close', terminal_id },
   ])
-  await expect(session.request({ operation: 'enter' })).rejects.toHaveProperty('code', 'NOT_READY')
+  await expect(session.enter()).rejects.toHaveProperty('code', 'NOT_READY')
 })
 
 it('rejects a different task runtime or a less private directory before Core can create a domain', async () => {
@@ -68,4 +69,50 @@ it('retires a prepared original handle if the Worker loses authorization before 
   const verify = vi.fn(async () => {}).mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined).mockRejectedValueOnce(denied)
   await expect(openManagedWorkerTerminal(f.rpc, f.launch, verify)).rejects.toBe(denied)
   expect(f.rpc.mock.calls.at(-1)?.[0]).toEqual({ operation: 'close', terminal_id })
+})
+
+it('reads readiness and viewport without fabricating a native process identity, and sends controls separately', async () => {
+  const f = await fixture()
+  const session = await openManagedWorkerTerminal(f.rpc, f.launch, async () => {})
+  f.rpc.mockResolvedValueOnce({ reply: { id: 3, ok: true, result: { readiness: { state: 'ready', observed_at: '2026-12-04T02:30:00.000Z' } } } })
+  await expect(session.getPasteReadiness()).resolves.toEqual({ state: 'ready', observed_at: '2026-12-04T02:30:00.000Z' })
+  f.rpc.mockResolvedValueOnce({ reply: { id: 4, ok: true, result: {
+    viewport: { text: '可用', styled_text: '\x1b[32m可用', cursor: { x: 4, y: 2 }, alive: true },
+  } } })
+  await expect(session.capturePane()).resolves.toMatchObject({ text: '可用', styled_text: '\x1b[32m可用', cursor: { x: 4, y: 2 }, dead: false })
+  await session.paste('正文')
+  await session.enter()
+  await session.sendKeys(['Escape', 'Tab'])
+  await session.interrupt()
+  const commands = f.rpc.mock.calls.map(([input]) => input).filter(input => input.operation === 'command')
+  expect(commands.map(input => input.command)).toEqual([
+    { operation: 'readiness' }, { operation: 'read' }, { operation: 'paste', text: '正文' },
+    { operation: 'enter' }, { operation: 'keys', keys: ['Escape', 'Tab'] }, { operation: 'interrupt' },
+  ])
+})
+
+it('reports a refused paste without submitting or discarding the original terminal', async () => {
+  const f = await fixture()
+  const session = await openManagedWorkerTerminal(f.rpc, f.launch, async () => {})
+  f.rpc.mockResolvedValueOnce({ reply: { id: 2, ok: false, error: 'NOT_READY' } })
+  await expect(session.paste('暂存')).rejects.toHaveProperty('code', 'NOT_READY')
+  expect(f.rpc.mock.calls.slice(1).map(([input]) => input)).toEqual([
+    { operation: 'command', terminal_id, command: { operation: 'paste', text: '暂存' } },
+  ])
+  f.rpc.mockResolvedValueOnce({ reply: { id: 3, ok: true, result: { readiness: { state: 'unknown' } } } })
+  await expect(session.getPasteReadiness()).resolves.toEqual({ state: 'unknown' })
+})
+
+it.each(['timeout', 'unexpected reply'])('keeps a %s after input unknown and stops the original terminal only once', async scenario => {
+  const f = await fixture()
+  const session = await openManagedWorkerTerminal(f.rpc, f.launch, async () => {})
+  if (scenario === 'timeout') f.rpc.mockRejectedValueOnce(new RuntimeRpcError('RPC_TIMEOUT', 'fixture'))
+  else f.rpc.mockResolvedValueOnce({ reply: { id: 2, ok: true, result: { readiness: { state: 'ready' } } } })
+  await expect(session.paste('正文')).rejects.toHaveProperty('code', 'OUTCOME_UNKNOWN')
+  await expect(session.enter()).rejects.toHaveProperty('code', 'NOT_READY')
+  await session.close()
+  expect(f.rpc.mock.calls.slice(1).map(([input]) => input)).toEqual([
+    { operation: 'command', terminal_id, command: { operation: 'paste', text: '正文' } },
+    { operation: 'close', terminal_id },
+  ])
 })

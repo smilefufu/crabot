@@ -10,6 +10,7 @@
  * CLI 版本不作为 translator gate；上游变更由 verify/实际执行报告。
  */
 
+import { CODEX_ADMIN_PROVIDER_KEY_ENV } from 'crabot-shared/dist/agent-worker-terminal.js'
 import type { ConnectionTranslator, ResolvedWorkerConnection, TranslatorInjection } from './types.js'
 import type { CLIWorkerImplId, WorkerConnectionCapability } from '../types.js'
 
@@ -109,9 +110,6 @@ class CodexOpenAIResponsesRuntimeV1 extends BaseTranslator {
     credential_scope: 'admin_runtime',
   }
 
-  /** credential 引用的 env 名固定（值只在本操作的 child env 内存活）。 */
-  static readonly ENV_KEY = 'CRABOT_WORKER_ADMIN_PROVIDER_KEY'
-
   buildInjection(input: { connection?: ResolvedWorkerConnection }): TranslatorInjection {
     const connection = this.assertConnection(input.connection)
     const configToml = [
@@ -122,11 +120,11 @@ class CodexOpenAIResponsesRuntimeV1 extends BaseTranslator {
       'name = "crabot-admin"',
       'wire_api = "responses"',
       `base_url = ${JSON.stringify(connection.endpoint!)}`,
-      `env_key = ${JSON.stringify(CodexOpenAIResponsesRuntimeV1.ENV_KEY)}`,
+      `env_key = ${JSON.stringify(CODEX_ADMIN_PROVIDER_KEY_ENV)}`,
       '',
     ].join('\n')
     return {
-      env: { [CodexOpenAIResponsesRuntimeV1.ENV_KEY]: connection.apikey! },
+      env: { [CODEX_ADMIN_PROVIDER_KEY_ENV]: connection.apikey! },
       runtimeFiles: { 'config.toml': configToml },
     }
   }

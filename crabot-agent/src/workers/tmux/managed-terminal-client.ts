@@ -2,7 +2,9 @@ import * as fs from 'node:fs/promises'
 import path from 'node:path'
 import { RuntimeRpcError } from 'crabot-shared'
 import type { AgentWorkerTerminalCommand, AgentWorkerTerminalRequest, AgentWorkerTerminalResult } from 'crabot-shared/dist/agent-worker-terminal.js'
-import { isExecutionWorkerRuntimeBinding, type ExecutionTerminalResponse } from 'crabot-shared/dist/execution-terminal.js'
+import { isExecutionWorkerRuntimeBinding, parseExecutionTerminalResponse, type ExecutionTerminalResponse } from 'crabot-shared/dist/execution-terminal.js'
+import type { PasteReadiness } from './control-monitor.js'
+import type { PaneSnapshot } from './driver.js'
 import { getDataRootDir } from '../../core/data-paths.js'
 import { bindExecutionTaskWorkspace } from '../../engine/execution-task-workspace.js'
 import { verifyPrivateNativeRuntime } from '../provision/native-runtime.js'
@@ -16,7 +18,12 @@ type WorkerLaunch = Pick<Start, 'incarnation_id' | 'executor' | 'args' | 'env'> 
 }
 
 export interface ManagedWorkerTerminal {
-  request(command: AgentWorkerTerminalCommand): Promise<ExecutionTerminalResponse>
+  capturePane(): Promise<PaneSnapshot>
+  getPasteReadiness(): Promise<PasteReadiness>
+  paste(text: string): Promise<void>
+  enter(): Promise<void>
+  sendKeys(keys: readonly string[]): Promise<void>
+  interrupt(): Promise<void>
   close(): Promise<void>
 }
 
@@ -49,17 +56,52 @@ export async function openManagedWorkerTerminal(rpc: AgentWorkerTerminalRpc, lau
     return closing
   }
   try { await verify() } catch (error) { await close(); throw error }
+  const retireUnknown = (): never => {
+    void close().catch(() => {})
+    throw unknown()
+  }
+  const request = async (command: AgentWorkerTerminalCommand) => {
+    if (closing) throw new RuntimeRpcError('NOT_READY', '工作域终端正在停止。')
+    try { await verify() } catch (error) { await close(); throw error }
+    if (closing) throw new RuntimeRpcError('NOT_READY', '工作域终端正在停止。')
+    let result: AgentWorkerTerminalResult
+    try { result = await rpc({ operation: 'command', terminal_id, command }) }
+    catch (error) {
+      // An occupied carrier did not admit this command. Transport failure can
+      // occur after a write, so do not send another input on such a handle.
+      if (error instanceof RuntimeRpcError && error.code === 'CAPACITY_WAIT') throw error
+      return retireUnknown()
+    }
+    try { await verify() } catch { return retireUnknown() }
+    if (closing || !result || !('reply' in result)
+      || !Number.isSafeInteger(result.reply?.id) || result.reply.id < 1) return retireUnknown()
+    let response: ExecutionTerminalResponse
+    try {
+      response = parseExecutionTerminalResponse(Buffer.from(JSON.stringify(result.reply)), { ...command, id: result.reply.id })
+    } catch { return retireUnknown() }
+    if (response.ok) return response.result
+    if (response.error === 'NOT_READY') throw new RuntimeRpcError('NOT_READY', '本次终端操作暂不可用。')
+    if (response.error === 'OUTCOME_UNKNOWN') return retireUnknown()
+    void close().catch(() => {})
+    throw new RuntimeRpcError('INVALID_REQUEST', '工作域终端拒绝了本次操作。')
+  }
+
   return {
     close,
-    request: async command => {
-      if (closing) throw new RuntimeRpcError('NOT_READY', '工作域终端正在停止。')
-      try { await verify() } catch (error) { await close(); throw error }
-      if (closing) throw new RuntimeRpcError('NOT_READY', '工作域终端正在停止。')
-      const result = await rpc({ operation: 'command', terminal_id, command })
-      if (!result || !('reply' in result)) throw unknown()
-      try { await verify() } catch { await close().catch(() => {}); throw unknown() }
-      if (closing) throw unknown()
-      return result.reply
+    capturePane: async () => {
+      const result = await request({ operation: 'read' })
+      if (!('viewport' in result)) return retireUnknown()
+      const { text, styled_text, cursor, alive } = result.viewport
+      return { text, styled_text, cursor, dead: !alive, captured_at: new Date().toISOString() }
     },
+    getPasteReadiness: async () => {
+      const result = await request({ operation: 'readiness' })
+      if (!('readiness' in result)) return retireUnknown()
+      return result.readiness
+    },
+    paste: async text => { await request({ operation: 'paste', text }) },
+    enter: async () => { await request({ operation: 'enter' }) },
+    sendKeys: async keys => { await request({ operation: 'keys', keys: [...keys] }) },
+    interrupt: async () => { await request({ operation: 'interrupt' }) },
   }
 }

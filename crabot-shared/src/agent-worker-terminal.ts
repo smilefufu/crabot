@@ -1,5 +1,6 @@
 import { isExecutionTaskWorkspaceBinding, type ExecutionTaskWorkspaceBinding } from './agent-builtin-shell.js'
 import {
+  EXECUTION_WORKER_RUNTIME_DIR,
   isExecutionWorkerRuntimeBinding,
   parseExecutionTerminalRequest,
   type ExecutionTerminalOperation,
@@ -23,13 +24,35 @@ export type AgentWorkerTerminalResult =
   | { reply: ExecutionTerminalResponse }
   | { stopped: true }
 
+type Open = Extract<AgentWorkerTerminalRequest, { operation: 'open' }>
+
+export const CODEX_ADMIN_PROVIDER_KEY_ENV = 'CRABOT_WORKER_ADMIN_PROVIDER_KEY'
+const connectionVariables: Record<Open['executor'], readonly string[]> = {
+  codex: [CODEX_ADMIN_PROVIDER_KEY_ENV],
+  'claude-code': ['ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_MODEL'],
+}
 const binaries = Object.freeze({
   codex: '/opt/crabot-runtime/worker-executors/bin/codex',
   'claude-code': '/opt/crabot-runtime/worker-executors/bin/claude',
 })
 
-export function managedWorkerExecutable(executor: Extract<AgentWorkerTerminalRequest, { operation: 'open' }>['executor']): string {
+export function managedWorkerExecutable(executor: Open['executor']): string {
   return binaries[executor]
+}
+
+/** The child environment for a parsed request in its original Work domain. */
+export function managedWorkerPaneEnvironment(request: Pick<Open, 'executor' | 'env'>): Record<string, string> {
+  const home = EXECUTION_WORKER_RUNTIME_DIR
+  const codex = request.executor === 'codex'
+  const native = home + (codex ? '/.codex' : '/.claude')
+  return {
+    ...request.env,
+    HOME: home,
+    PATH: '/opt/crabot-runtime/bin:/usr/local/bin:/usr/bin:/bin',
+    CRABOT_ACTOR: 'agent',
+    CRABOT_CLI_EVENTS_FILE: native + '/events-cli.jsonl',
+    ...(codex ? { CODEX_HOME: native } : { CLAUDE_CONFIG_DIR: native, DISABLE_UPDATES: '1' }),
+  }
 }
 
 const invalid = (): never => { throw Object.assign(new Error('Invalid worker terminal request'), { code: 'INVALID_PARAMS' }) }
@@ -49,6 +72,9 @@ export function parseAgentWorkerTerminalRequest(value: unknown): AgentWorkerTerm
     try {
       const cwd = '/workspace'
       const workload = parseExecutionWorkloadRequest({ version: 1, argv: [managedWorkerExecutable(executor), ...args], cwd, env })
+      const fields = Object.keys(workload.env)
+      const allowed = connectionVariables[executor]
+      if (fields.length > 0 && (fields.length !== allowed.length || !allowed.every(key => workload.env[key]?.trim()))) return invalid()
       return { operation: 'open', incarnation_id: incarnation_id.toLowerCase(), executor, task_workspace: { ...task_workspace },
         worker_runtime: { ...worker_runtime }, args: workload.argv.slice(1), env: workload.env }
     } catch { return invalid() }

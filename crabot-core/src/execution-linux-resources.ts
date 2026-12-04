@@ -3,7 +3,7 @@ import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { isExecutionTaskWorkspaceBinding, type WorkerProcessIdentity } from 'crabot-shared'
-import { isExecutionWorkerRuntimeBinding, type ExecutionWorkerRuntimeBinding } from 'crabot-shared/dist/execution-terminal.js'
+import { EXECUTION_WORKER_RUNTIME_DIR, isExecutionWorkerRuntimeBinding, type ExecutionWorkerRuntimeBinding } from 'crabot-shared/dist/execution-terminal.js'
 import type { ExecutionControlContext } from './execution-control-dispatch.js'
 import type { ExecutionControlCreateRequest, ExecutionTaskWorkspaceBinding } from './execution-control-types.js'
 import type { ExecutionDomainEvidence, ExecutionDomainRecord } from './execution-domain-types.js'
@@ -215,7 +215,7 @@ export class LinuxExecutionResources implements OpenSandboxResources {
           EXECD_ACCESS_TOKEN:execdToken,CRABOT_EXECD_TOKEN:execdToken,CRABOT_DOMAIN_ID:record.domain_id,CRABOT_BRIDGE_TOKEN:token,CRABOT_WORKLOAD_UID:String(uid),CRABOT_WORKLOAD_GID:String(gid)},
         volumes:[volume('workspace',taskMount?.target ?? selected.path,'/workspace'),volume('bridge',path.join(io,'channel'),'/run/crabot-bridge'),
           volume('passwd',path.join(io,'passwd'),'/etc/passwd',true),volume('group',path.join(io,'group'),'/etc/group',true),volume('runtime',runtime,'/opt/opensandbox'),
-          ...(runtimeMount ? [volume('worker-runtime',runtimeMount.target,'/run/crabot-worker')] : [])]}
+          ...(runtimeMount ? [volume('worker-runtime',runtimeMount.target,EXECUTION_WORKER_RUNTIME_DIR)] : [])]}
       return {version:1,domain_id:record.domain_id,owner,execution_id:record.execution_id,commitment_id:record.commitment_id,request_json:JSON.stringify(body),
         workload_uid:uid,workload_gid:gid,roles:{work:role('work',work),auxiliary:role('auxiliary',auxiliary)}}
     },materialize:async(record,plan)=>{
@@ -573,13 +573,13 @@ export class LinuxExecutionResources implements OpenSandboxResources {
     if(!Array.isArray(volumes)||volumes.length!==(runtime?6:5))throw new ExecutionControlError('NOT_READY')
     const expected=new Map([['/run/crabot-bridge',path.join(directory,'io/channel')],['/etc/passwd',path.join(directory,'io/passwd')],
       ['/etc/group',path.join(directory,'io/group')],['/opt/opensandbox',path.join(directory,'runtime')]])
-    if(runtime)expected.set('/run/crabot-worker',runtime.target)
+    if(runtime)expected.set(EXECUTION_WORKER_RUNTIME_DIR,runtime.target)
     const result:LinuxExecutionMount[]=[],seen=new Set<string>()
     for(const item of volumes) {
       if(!item||typeof item.mountPath!=='string'||typeof item.host?.path!=='string'||typeof item.readOnly!=='boolean'||seen.has(item.mountPath))throw new ExecutionControlError('NOT_READY')
       seen.add(item.mountPath)
       if(item.mountPath!=='/workspace'&&expected.get(item.mountPath)!==item.host.path
-        ||item.mountPath==='/run/crabot-worker'&&item.readOnly)throw new ExecutionControlError('NOT_READY')
+        ||item.mountPath===EXECUTION_WORKER_RUNTIME_DIR&&item.readOnly)throw new ExecutionControlError('NOT_READY')
       if(role==='work'||item.mountPath==='/opt/opensandbox')result.push({source:item.host.path,destination:item.mountPath,writable:!item.readOnly})
     }
     return result
@@ -618,7 +618,7 @@ export class LinuxExecutionResources implements OpenSandboxResources {
   private workerRuntimeBinding(record: ExecutionDomainRecord, plan: OpenSandboxExecutionPlan) {
     const directory = this.directory(record)
     const volumes = JSON.parse(plan.request_json).volumes
-    const matches = Array.isArray(volumes) ? volumes.filter(volume => volume?.mountPath === '/run/crabot-worker') : []
+    const matches = Array.isArray(volumes) ? volumes.filter(volume => volume?.mountPath === EXECUTION_WORKER_RUNTIME_DIR) : []
     if (!matches.length) return undefined
     const source: unknown = matches[0]?.host?.path
     const prefix = directory + '/worker-runtime.'

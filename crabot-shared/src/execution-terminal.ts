@@ -3,6 +3,8 @@ import { TextDecoder } from 'node:util'
 import { EXECUTION_WORKLOAD_MAX_BODY_BYTES, parseExecutionWorkloadRequest, type ExecutionWorkloadRequest } from './execution-workload.js'
 import { isTerminalControlKey } from './terminal-control-key.js'
 
+export const EXECUTION_WORKER_RUNTIME_DIR = '/run/crabot-worker'
+
 export type ExecutionTerminalOperation =
   | { operation: 'start'; workload: Extract<ExecutionWorkloadRequest, { version: 1 }> }
   | { operation: 'read' | 'readiness' | 'enter' | 'interrupt' | 'stop' }
