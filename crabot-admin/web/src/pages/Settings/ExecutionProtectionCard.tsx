@@ -57,6 +57,22 @@ const repairs: Record<ExecutionControlReasonCode, { title: string; summary: stri
 }
 
 const unknownRepair = '还无法确定原因。请系统管理员检查服务器上的执行保护状态。'
+const userPlatform = { linux: 'Linux', darwin: 'macOS', win32: 'Windows' }
+const userBackendRepair = {
+  linux: '检查本机是否已完成沙盒安装及资源控制授权。',
+  darwin: '检查本机是否支持虚拟化，以及随包的 Linux 虚拟机是否准备完成。',
+  win32: '检查当前 Windows 版本与安装包是否支持所需的沙盒。',
+}
+const userRepairs: Record<ExecutionControlReasonCode, string> = {
+  CONTROL_UNVERIFIED: '检查 Crabot 当前安装的启动组件和系统授权。',
+  BACKEND_UNAVAILABLE: '检查沙盒是否已经准备并能启动。',
+  PROFILE_UNQUALIFIED: '使用与当前操作系统版本和处理器架构匹配的完整 Crabot 安装包。',
+  RESOURCE_UNVERIFIED: '检查本实例是否已取得所需的 CPU、内存和进程资源控制权限。',
+  CAPACITY_EXHAUSTED: '等待正在使用沙盒的任务结束，再核验可用额度。',
+  PRIOR_RUNTIME_UNSETTLED: '检查上一次运行留下的任务是否已退出，保留任务目录和成果。',
+  STORAGE_UNAVAILABLE: '检查本实例的数据目录是否可访问，以及磁盘是否有可用空间。',
+  OWNER_UNVERIFIED: '用安装 Crabot 的本机账号打开管理后台并重新核验。',
+}
 
 export function ExecutionProtectionCard() {
   const toast = useToast()
@@ -82,16 +98,26 @@ export function ExecutionProtectionCard() {
   if (status?.deployment_mode === 'unverified') return null
 
   const state = status?.state ?? 'unknown'
-  const message = checking ? '正在核验执行保护' : statusMessages[state]
-  const needsRepair = !checking && state !== 'ready'
+  const user = status?.deployment_mode === 'user' ? status.user_sandbox : undefined
+  const disabled = user?.running_policy === 'disabled'
+  const needsRestart = user && user.desired_policy !== user.running_policy
+  const actualMessage = disabled ? '沙盒已关闭' : statusMessages[state]
+  const message = checking ? '正在核验执行保护' : actualMessage
+  const needsRepair = !checking && !disabled && state !== 'ready'
   const reasons = [...new Set(status?.reason_codes ?? [])]
   const details = status ? [
-    statusMessages[state],
-    '部署模式  system mode',
+    actualMessage,
+    user ? '部署模式  user mode · ' + userPlatform[user.platform] : '部署模式  system mode',
     '当前发行  ' + (status.core_version ?? '尚未核验'),
     '核验时间  ' + status.observed_at,
-    ...reasons.map(code => code + '  ' + repairs[code].title + '\n' + repairs[code].action),
-    ...(state === 'unknown' && reasons.length === 0 ? ['用服务器当前发行的 crabot system status 核对实际状态。'] : []),
+    ...(user ? [
+      '当前策略  ' + (disabled ? '关闭沙盒' : '要求沙盒'),
+      '下次启动策略  ' + (user.desired_policy === 'enabled' ? '要求沙盒' : '关闭沙盒'),
+      '设置修订  ' + user.settings_revision,
+    ] : []),
+    ...reasons.map(code => code + '  ' + (user ? userRepairs[code] : repairs[code].title + '\n' + repairs[code].action)),
+    ...(state === 'unknown' && reasons.length === 0
+      ? [user ? userBackendRepair[user.platform] : '用服务器当前发行的 crabot system status 核对实际状态。'] : []),
   ].join('\n') : ''
 
   const copy = async () => {
@@ -107,10 +133,16 @@ export function ExecutionProtectionCard() {
   }
 
   return (
-    <Card title="执行保护" className="settings-card" actions={
+    <Card title="执行保护" className={disabled ? 'settings-card settings-warning-card' : 'settings-card'} actions={
       <Button variant="secondary" disabled={checking} onClick={recheck}>重新核验</Button>
     }>
       <p role="status" className="settings-card__hint">{message}</p>
+      {disabled && <p role="alert" className="settings-card__hint">
+        Crabot 正以你的账号直接运行命令和工具，可以访问该账号可用的文件和凭据。
+      </p>}
+      {needsRestart && <p className="settings-card__hint">
+        {user.desired_policy === 'enabled' ? '已保存开启沙盒' : '已保存关闭沙盒'}，重启 Crabot 后生效。
+      </p>}
       {status?.deployment_mode === 'system' && <p className="settings-card__hint">此安装要求使用沙盒。管理后台已连接。</p>}
       {status?.deployment_mode === 'system' && <>
         <Button variant="secondary" aria-expanded={desktopOpen} onClick={() => setDesktopOpen(open => !open)}>专属桌面</Button>
@@ -118,16 +150,17 @@ export function ExecutionProtectionCard() {
       </>}
       {needsRepair && <>
         {state === 'not_ready' && <p className="settings-card__hint">当前无法启动需要沙盒的新任务。</p>}
+        {user && <p className="settings-card__hint">{userBackendRepair[user.platform]}</p>}
         {reasons.length ? (
           <ul>
             {reasons.map(code => (
               <li key={code}>
                 <strong>{repairs[code].title}</strong>
-                <p>{repairs[code].summary}</p>
+                <p>{user ? userRepairs[code] : repairs[code].summary}</p>
               </li>
             ))}
           </ul>
-        ) : <p className="settings-card__hint">{unknownRepair}</p>}
+        ) : !user && <p className="settings-card__hint">{unknownRepair}</p>}
         <p className="settings-card__hint">处理后点「重新核验」，确认显示「基础执行保护已就绪」。</p>
       </>}
       {status && <details>

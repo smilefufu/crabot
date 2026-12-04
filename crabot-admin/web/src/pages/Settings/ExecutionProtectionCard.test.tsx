@@ -66,3 +66,39 @@ it('copies the bounded diagnostics from the current result', async () => {
     else Reflect.deleteProperty(navigator, 'clipboard')
   }
 })
+
+it('shows the saved user mode choice alongside the sandbox policy that is actually running', async () => {
+  request.mockResolvedValue({
+    ...status, deployment_mode: 'user', reason_codes: [],
+    user_sandbox: {
+      platform: 'darwin', desired_policy: 'enabled', running_policy: 'disabled', settings_revision: 7, owner_verification: 'available',
+    },
+  })
+  render(<ExecutionProtectionCard />)
+  expect(await screen.findByText('沙盒已关闭')).toBeVisible()
+  expect(screen.getByRole('alert')).toHaveTextContent('可以访问该账号可用的文件和凭据')
+  expect(screen.getByText('已保存开启沙盒，重启 Crabot 后生效。')).toBeVisible()
+  expect(screen.queryByText('当前无法启动需要沙盒的新任务。')).toBeNull()
+})
+
+it('gives the installation owner a platform-specific repair while the default protection is unavailable', async () => {
+  request.mockResolvedValue({
+    ...status, deployment_mode: 'user', reason_codes: ['BACKEND_UNAVAILABLE'],
+    user_sandbox: {
+      platform: 'win32', desired_policy: 'enabled', running_policy: 'enabled', settings_revision: 0, owner_verification: 'unavailable',
+    },
+  })
+  render(<ExecutionProtectionCard />)
+  expect(await screen.findByText('检查当前 Windows 版本与安装包是否支持所需的沙盒。')).toBeVisible()
+  expect(screen.getByText('当前无法启动需要沙盒的新任务。')).toBeVisible()
+  expect(screen.queryByText(/请系统管理员检查共享沙盒服务/)).toBeNull()
+})
+
+it('refuses a mixed system and user preference report', async () => {
+  request.mockResolvedValue({ ...status, user_sandbox: {
+    platform: 'linux', desired_policy: 'disabled', running_policy: 'disabled', settings_revision: 9, owner_verification: 'available',
+  } })
+  render(<ExecutionProtectionCard />)
+  expect(await screen.findByText('当前执行保护状态暂无法核验')).toBeVisible()
+  expect(screen.queryByRole('alert')).toBeNull()
+})

@@ -19,6 +19,7 @@ import { ExecutionAgentWorkerTerminalBroker } from './execution-agent-worker-ter
 import { beginAgentMcpDomain } from './execution-agent-mcp-factory.js'
 import { connectExecutionControl } from './execution-control-client.js'
 import { parseLinuxExecutionInstalledProfile } from './execution-installed-profile.js'
+import { unpreparedUserSandbox } from './user-sandbox-startup.js'
 
 async function main(): Promise<void> {
   // 获取模块路径
@@ -26,6 +27,7 @@ async function main(): Promise<void> {
   // A desktop removal fence blocks direct MM startup before any data/PID work.
   require('../../scripts/lib/desktop-installation.cjs').locateDesktopCore(CRABOT_ROOT)
   const managedSystem = await require('../../scripts/lib/system-execution-control.mjs').verifyManagedSystemCoreStartup(CRABOT_ROOT)
+  const userSandbox = managedSystem ? undefined : unpreparedUserSandbox(CRABOT_ROOT)
   const ADMIN_DIR = path.join(CRABOT_ROOT, 'crabot-admin')
   const AGENT_DIR = path.join(CRABOT_ROOT, 'crabot-agent')
   const PORT_OFF = parseInt(process.env.CRABOT_PORT_OFFSET || '0', 10)
@@ -78,7 +80,7 @@ async function main(): Promise<void> {
   const { isDevelopmentTree } = require('../../scripts/lib/development-environment.mjs')
   const productRuntime = isDevelopmentTree(CRABOT_ROOT) ? null : loadProductRuntime(CRABOT_ROOT, { required: process.env.CRABOT_PRODUCT_REQUIRED === '1' })
   if (productRuntime) Object.assign(process.env, productEnvironment(productRuntime, DATA_DIR))
-  const agentVenvPath = managedSystem ? null : ensureAgentVenv(DATA_DIR, undefined, productRuntime)
+  const agentVenvPath = managedSystem || userSandbox ? null : ensureAgentVenv(DATA_DIR, undefined, productRuntime)
   if (agentVenvPath && !productRuntime) {
     process.env.PATH = agentVenvPath
   }
@@ -136,7 +138,7 @@ async function main(): Promise<void> {
   }
 
   const { preparedMemoryPython } = require('../../scripts/lib/memory-deps.mjs')
-  const memoryPython = productRuntime ? null : await preparedMemoryPython(MEMORY_DIR)
+  const memoryPython = productRuntime || userSandbox ? null : await preparedMemoryPython(MEMORY_DIR)
 
   // 核心模块定义（Admin 和 Agent 是核心层模块，需要预定义）
   const CORE_MODULES = buildCoreModules({
@@ -198,9 +200,9 @@ async function main(): Promise<void> {
     agentBuiltinFileBroker,
     agentWorkerTerminalBroker,
     assertExecutionReady: managedSystem ? () => require('../../scripts/lib/system-execution-control.mjs')
-      .assertManagedSystemExecutionReady(CRABOT_ROOT, managedSystem) : undefined,
+      .assertManagedSystemExecutionReady(CRABOT_ROOT, managedSystem) : userSandbox?.assertReady,
     observeExecutionProtection: managedSystem ? () => require('../../scripts/lib/system-execution-control.mjs')
-      .observeManagedSystemExecutionProtection(CRABOT_ROOT, managedSystem) : undefined,
+      .observeManagedSystemExecutionProtection(CRABOT_ROOT, managedSystem) : userSandbox?.observe,
   })
 
   // 优雅关闭

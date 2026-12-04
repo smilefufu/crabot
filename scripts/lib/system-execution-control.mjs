@@ -109,7 +109,7 @@ export async function observeManagedSystemExecutionProtection(root, original, op
   try {
     const status = await readManagedSystemExecutionStatus(root, original, options)
     const diagnostic = snapshot(status.state, status.reason_codes)
-    if (isExecutionProtectionStatus(diagnostic)) return diagnostic
+    if (isExecutionProtectionStatus(diagnostic) && diagnostic.deployment_mode === 'system') return diagnostic
   } catch { /* Treat any failed observation as unknown. */ }
   return snapshot('unknown', [])
 }

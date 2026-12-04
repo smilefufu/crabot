@@ -82,6 +82,21 @@ it('rejects mutations, selectors and any diagnostics that include private materi
   expect(await mismatch.text()).not.toContain('/fixture/private')
 })
 
+it('returns the authenticated user sandbox status and refuses inconsistent runtime policy', async () => {
+  const headers = authorization('admin')
+  const user: ExecutionProtectionStatus = {
+    ...status, deployment_mode: 'user', state: 'not_ready', reason_codes: [],
+    user_sandbox: {
+      platform: 'linux', desired_policy: 'enabled', running_policy: 'disabled', settings_revision: 4, owner_verification: 'available',
+    },
+  }
+  call.mockResolvedValueOnce(user).mockResolvedValueOnce({ ...user, state: 'ready' })
+  const response = await fetch(endpoint, { headers })
+  expect(response.status).toBe(200)
+  expect(await response.json()).toEqual(user)
+  expect((await fetch(endpoint, { headers })).status).toBe(503)
+})
+
 it('accepts a current desktop session and rejects a replaced desktop generation', async () => {
   const stale = { ...desktop, generation: 'stale-generation' }
   expect((await fetch(endpoint, { headers: authorization('admin', stale) })).status).toBe(401)

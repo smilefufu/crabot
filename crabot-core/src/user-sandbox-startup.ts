@@ -1,0 +1,28 @@
+import { RuntimeRpcError } from 'crabot-shared'
+import type { ExecutionProtectionStatus } from 'crabot-shared/dist/execution-protection-status.js'
+
+/** Installed user instances keep management available while no trusted backend has been prepared. */
+export function unpreparedUserSandbox(coreRoot: string) {
+  const { assertSelectedCli, readCoreVersion } = require('../../scripts/lib/cli-location.cjs')
+  const installation = assertSelectedCli(coreRoot)
+  const platform = process.platform
+  if ((installation?.scope !== 'user' && installation?.scope !== 'desktop')
+    || (platform !== 'linux' && platform !== 'darwin' && platform !== 'win32')) return undefined
+
+  let version: string | null = null
+  try { version = readCoreVersion(coreRoot) } catch { /* The current version may be unavailable in diagnostics. */ }
+  return {
+    async assertReady(): Promise<void> {
+      throw new RuntimeRpcError('SERVICE_UNAVAILABLE', '默认沙盒暂未就绪，请使用管理后台查看本机的修复说明。')
+    },
+    async observe(): Promise<ExecutionProtectionStatus> {
+      return {
+        deployment_mode: 'user', state: 'not_ready', reason_codes: ['PROFILE_UNQUALIFIED'],
+        core_version: version, observed_at: new Date().toISOString(),
+        user_sandbox: {
+          platform, desired_policy: 'enabled', running_policy: 'enabled', settings_revision: 0, owner_verification: 'unavailable',
+        },
+      }
+    },
+  }
+}
