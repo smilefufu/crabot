@@ -215,6 +215,8 @@
 - ARM64 封签 `867db093` 再次通过正式初始化和 13 步整机恢复。A 自动恢复健康，管理员批量启动跳过 A 并启动 B，两条新 Git 完成持久投递，原工作区文件核对一致，批量停止前额度已自动归零。同次开机 Root 恢复首轮单边失败，另一次带只读时间线的双实例复验通过。
 - 封签 `6f98755f`（源码 `30a87b68`）通过 1152 项 Core 回归、15 步初始化、两轮真实双 Git 和实际失联入站保护。停机盘核对首轮同次开机恢复时 A 读到预期 Git 提交，B 的工作位未启动辅助进程、未取得沙盒 ID，归还时报容量等待。管理员批量停止收尾核实零承诺、零租约。准备阶段的容量拒绝与归还阶段的修复提示已区分，Core 类型检查通过，执行保护回归 56 个文件共 1153 项通过。宿主低于测试磁盘保护线，已恢复旧测试基线并正常关闭 VM。同封签的新账户时间线复验待恢复测试空间。macOS ARM64 原生虚拟机固件启停已实测，业务 Guest、文件桥、Windows MXC 和各 user mode 发行资格继续验证。
 
+- [受管 MCP 单服务重连](crabot-docs/superpowers/specs/2026-12-04-managed-mcp-verified-reconnect-design.md)接入旧域退出复核。旧工作域活动或清理待确认时拒绝创建，经 Core 核实退出后可由原 Agent 重连目标服务并执行新请求。Shared 2 项、Agent 105 项、Admin 3 项、Core 1154 项执行保护回归及类型检查通过。Linux 双实例首轮恢复和本次重连的正式包实测仍待完成。
+
 ### 源码升级原生依赖修复（2026-11-22，未部署）
 
 - 按已确认 [spec](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-22-source-upgrade-native-bootstrap-design.md) 修复缺 addon 时升级入口无法加载、目标准备未编译 native、切换清单遗漏三处缺口；升级 helper 隔离构建，普通运行命令只消费已验证产物。

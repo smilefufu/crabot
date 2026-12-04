@@ -23,7 +23,7 @@ const tools = ['echo', 'large', 'git_log'].map(name => ({
 const fixedGit = { name: 'git', transport: 'stdio', command: 'node', args: ['/fixed/release/crabot-mcp-tools/dist/git/main.js'] } as const
 
 /** Actual SDK, Agent factory, Core broker/registry/factory/channel. Root/OS and authentication are explicit doubles. */
-async function fixture(loseOpenReply = false, echo = async (text: string) => text) {
+async function fixture(loseOpenReply = false, echo = async (text: string) => text, failFirstPreparation = false) {
   const input = new PassThrough(), output = new PassThrough(), owner = {}, rootOwner = { instance_id: 'a'.repeat(64), runtime_id: 'b'.repeat(64) }
   const registry = new ExecutionAgentMcpRegistry(4), queue: Array<{ offset: number; stream: 'stdout' | 'stderr'; data: Buffer }> = []
   let end = 0, launch: unknown, record: ExecutionControlDomain | undefined
@@ -39,6 +39,7 @@ async function fixture(loseOpenReply = false, echo = async (text: string) => tex
   }))
   await server.connect(new StdioServerTransport(input, output))
   const creates = vi.fn(), stops = vi.fn()
+  let cleanupPending = failFirstPreparation
   const connect = async (): Promise<Awaited<ReturnType<typeof connectExecutionControl>>> => {
     let closed = false
     return { close: () => { closed = true }, call: async command => {
@@ -46,10 +47,18 @@ async function fixture(loseOpenReply = false, echo = async (text: string) => tex
       if (command.method === 'get_status') return { owner: rootOwner, state: 'ready', reason_codes: [] }
       if (command.method === 'create_domain') {
         expect(command.profile_id).toBe('mcp-stdio-v1');expect(command.workspace_id).toBe('default');creates()
-        record = { domain_id: 'c0000000-0000-4000-8000-000000000001', execution_id: command.execution_id, state: 'ready', stop_requested: false, prior_runtime: false };return { ...record }
+        record = { domain_id: 'c0000000-0000-4000-8000-000000000001', execution_id: command.execution_id,
+          state: cleanupPending ? 'unknown' : 'ready', stop_requested: false, prior_runtime: false }
+        if (cleanupPending) throw new ExecutionControlError('CAPACITY_WAIT')
+        return { ...record }
       }
       if (command.method === 'get_domain' || command.method === 'inspect_execution') return record ? { ...record } : null
-      if (command.method === 'stop_domain') { stops();record = { ...record!, state: 'stopped', stop_requested: true };return { ...record } }
+      if (command.method === 'stop_domain') {
+        stops()
+        record = { ...record!, state: cleanupPending ? 'unknown' : 'stopped', stop_requested: true }
+        if (cleanupPending) throw new ExecutionControlError('OUTCOME_UNKNOWN')
+        return { ...record }
+      }
       if (command.method === 'write_input') {
         const bytes = Buffer.from(command.data_base64, 'base64')
         if (!launch) launch = JSON.parse(bytes.subarray(4).toString())
@@ -91,6 +100,11 @@ async function fixture(loseOpenReply = false, echo = async (text: string) => tex
       undefined, { timeout: 2000, signal: controller.signal }))
   }
   return { factory, callTool, connectClient, requests, registry, creates, stops, launch: () => launch,
+    confirmOriginalStop: () => {
+      expect(record).toMatchObject({ state: 'unknown', stop_requested: true })
+      record = { ...record!, state: 'stopped' }
+      cleanupPending = false
+    },
     stderr: (data: Buffer) => emit('stderr', data),
     cleanup: async () => { await client.close().catch(() => {});registry.retireOwner(owner);await registry.drain();await server.close();input.destroy();output.destroy() } }
 }
@@ -199,6 +213,38 @@ describe('Agent stdio through actual Core MCP wiring', () => {
     expect(f.stops).toHaveBeenCalledOnce()
     // Initialization, tool discovery, concurrent calls and cleanup observe the broker's real timer.
   }, 15_000)
+  it('reconnects only the requested Git MCP after Core confirms the previously unknown original stop', async () => {
+    const f = await fixture(false, undefined, true)
+    const connector = new McpConnector(f.factory, () => tools)
+    const config = { ...fixedGit, args: [...fixedGit.args] }
+    try {
+      await connector.connectAll([config])
+      expect(await connector.reconnectOne(config)).toMatchObject({
+        status: 'error', last_error: expect.stringContaining('MCP_CLEANUP_OUTCOME_UNKNOWN'),
+      })
+      const authorization = { role: 'manager', entry: 'mcp_skill', available: () => true, check: async () => allowed } as const
+      const git = () => authorizeTool(connector.getAllTools().find(tool => tool.name === 'mcp__git__git_log')!, authorization)
+      expect(await git().call({ text: 'old-task' }, {})).toMatchObject({
+        isError: true, traceMetadata: { mcp_status: 'cleanup_unknown' },
+      })
+      expect(await connector.reconnectOne(config)).toMatchObject({ status: 'error' })
+      expect(f.creates).toHaveBeenCalledOnce()
+      expect(f.stops).toHaveBeenCalledOnce()
+
+      f.confirmOriginalStop()
+      expect(await connector.reconnectOne(config)).toMatchObject({ name: 'git', status: 'connected' })
+      expect(await git().call({ text: 'new-task' }, {})).toMatchObject({ output: 'new-task' })
+      expect(f.creates).toHaveBeenCalledTimes(2)
+      expect(f.stops).toHaveBeenCalledOnce()
+      const openings = f.requests.filter(request => request.operation === 'open')
+      expect(openings).toHaveLength(3)
+      expect(openings[0]).not.toHaveProperty('require_idle')
+      expect(openings.slice(1)).toEqual(Array(2).fill(expect.objectContaining({ require_idle: true })))
+    } finally {
+      await connector.disconnectAll()
+      await f.cleanup()
+    }
+  }, 10_000)
   it('carries a bounded MCP result larger than one 64 KiB transport buffer', async () => {
     const f = await fixture()
     try {

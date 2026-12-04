@@ -9,7 +9,7 @@ export const managedMcpParallelRead = Symbol('managed MCP parallel read')
 const messages = {
   capacity_wait: 'MCP_CAPACITY_WAIT 沙盒工作位或调用名额暂满，请稍后发起新请求。',
   outcome_unknown: 'MCP_CALL_OUTCOME_UNKNOWN 原调用是否结束尚未确认。请在管理后台查看此服务。手动重连会结束此服务上的其它调用。',
-  cleanup_unknown: 'MCP_CLEANUP_OUTCOME_UNKNOWN 原工作域的资源归还尚未确认。请管理员核对本实例的执行保护和停止状态。',
+  cleanup_unknown: 'MCP_CLEANUP_OUTCOME_UNKNOWN 原工作域的资源归还尚未确认。请管理员在执行保护中核对原工作域退出和额度归还，确认后可重连此服务。',
   cancelled: 'MCP_CANCELLED',
   catalog_changed: 'TOOL_CATALOG_CHANGED',
   catalog_unavailable: 'MCP_CATALOG_UNAVAILABLE 内置工具目录无法核验，请管理员修复当前安装。',

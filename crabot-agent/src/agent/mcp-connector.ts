@@ -55,8 +55,10 @@ const MAX_IMAGE_BASE64_LENGTH = Math.ceil(MAX_IMAGE_BYTES / 3) * 4
 const MCP_CALL_TIMEOUT_MS = 120_000
 const stdioUnavailable = () => new Error('MCP stdio执行通道尚未就绪，请检查本实例执行保护并重试连接。')
 
+interface McpStdioTransportContext { signal: AbortSignal; requireIdle?: true }
+
 /** Trusted runtime wiring only; never loaded from MCPServerConfig or model input. */
-export type McpStdioTransportFactory = (config: MCPServerConfig, context: { signal: AbortSignal }) => Promise<Transport>
+export type McpStdioTransportFactory = (config: MCPServerConfig, context: McpStdioTransportContext) => Promise<Transport>
 
 type ServerConnection = Client | ManagedMcpOnDemand
 interface ServerCatalog {
@@ -357,8 +359,8 @@ export class McpConnector {
       const digest = configDigest(config)
       if (!digest) throw new ManagedMcpCallError('catalog_changed')
       const catalogueDigest = mcpCatalogueDigest(fixedTools)
-      const connection = new ManagedMcpOnDemand(config.name, fixedTools, async (signal, toolsChanged) => {
-        const client = await this.openClient(config, signal, toolsChanged)
+      const connection = new ManagedMcpOnDemand(config.name, fixedTools, async (signal, toolsChanged, requireIdle) => {
+        const client = await this.openClient(config, requireIdle ? { signal, requireIdle } : { signal }, toolsChanged)
         const transport = client.transport
         if (!(transport instanceof ManagedMcpTransport)) {
           await client.close()
@@ -408,7 +410,7 @@ export class McpConnector {
         ...(prev?.last_connected_at ? { last_connected_at: prev.last_connected_at } : {}),
       })
     }
-    const client = await this.openClient(config, signal, refresh, closed)
+    const client = await this.openClient(config, { signal }, refresh, closed)
     if (signal.aborted) { await client.close(); throw stdioUnavailable() }
     const digest = configDigest(config)
     if (digest) this.configDigests.set(config.name, digest)
@@ -422,9 +424,10 @@ export class McpConnector {
     console.log(`[McpConnector] Connected to "${config.name}" (${config.transport ?? 'auto'})`)
   }
 
-  private async openClient(config: MCPServerConfig, signal: AbortSignal,
+  private async openClient(config: MCPServerConfig, context: McpStdioTransportContext,
     onToolsChanged: (client: Client, error: Error | null) => void, onClose?: (client: Client) => void): Promise<Client> {
-    const transport = await this.resolveTransport(config, signal)
+    const { signal } = context
+    const transport = await this.resolveTransport(config, context)
     if (signal.aborted) {
       try { await transport.close() } catch { throw new ManagedMcpCallError('cleanup_unknown') }
       throw new ManagedMcpCallError('cancelled')
@@ -476,7 +479,8 @@ export class McpConnector {
     }
   }
 
-  private async resolveTransport(config: MCPServerConfig, signal: AbortSignal): Promise<Transport> {
+  private async resolveTransport(config: MCPServerConfig, context: McpStdioTransportContext): Promise<Transport> {
+    const { signal, requireIdle } = context
     const type = config.transport
       ?? (config.command ? 'stdio' : config.url ? 'streamable-http' : undefined)
 
@@ -484,12 +488,13 @@ export class McpConnector {
       throw new Error(`"${config.name}": no transport (need command or url)`)
     }
 
+    if (requireIdle && type !== 'stdio') throw new ManagedMcpCallError('not_ready')
     switch (type) {
       case 'stdio': {
         if (!config.command) throw new Error(`"${config.name}": stdio needs command`)
         if (!this.stdioTransportFactory || signal.aborted) throw stdioUnavailable()
         try {
-          const transport = await this.stdioTransportFactory(config, { signal })
+          const transport = await this.stdioTransportFactory(config, context)
           if (!transport || typeof transport.start !== 'function' || typeof transport.send !== 'function' || typeof transport.close !== 'function') {
             if (transport && typeof transport.close === 'function') {
               try { await transport.close() } catch { /* The trusted facility retains unknown cleanup. */ }

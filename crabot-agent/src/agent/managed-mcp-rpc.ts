@@ -94,7 +94,8 @@ export function createAgentMcpTransportFactory(call: Call): McpStdioTransportFac
     if (context.signal.aborted) throw failure()
     const preparation_id = randomUUID()
     const request: AgentMcpRequest = { operation: 'open', preparation_id, server_name: config.name,
-      command: config.command ?? '', args: config.args ?? [], env: config.env ?? {} }
+      command: config.command ?? '', args: config.args ?? [], env: config.env ?? {},
+      ...(context.requireIdle ? { require_idle: true } : {}) }
     // Fixed direct IPC preserves this send before its matching cancellation.
     const opening = call(request)
     const cancel = () => { void call({ operation: 'cancel', preparation_id }).catch(() => {}) }

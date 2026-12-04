@@ -2,6 +2,7 @@ import { PassThrough } from 'node:stream'
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { describe, expect, it, vi } from 'vitest'
 import { ManagedMcpOnDemand } from '../src/agent/managed-mcp-on-demand.js'
+import { ManagedMcpCallError } from '../src/agent/managed-mcp-calls.js'
 import { ManagedMcpTransport } from '../src/agent/managed-mcp-transport.js'
 
 function managedConnection(close = vi.fn(async (): Promise<void> => {})) {
@@ -48,7 +49,10 @@ describe('on-demand managed MCP lifecycle', () => {
   it('preserves unknown cleanup and refuses replacement even after SDK connection closure', async () => {
     vi.useFakeTimers()
     const first = managedConnection(vi.fn(async () => { throw new Error('Original stop unconfirmed') }))
-    const open = vi.fn(async () => first)
+    const open = vi.fn(async (_signal: AbortSignal, _toolsChanged: () => void, requireIdle?: true) => {
+      if (requireIdle) throw new ManagedMcpCallError('capacity_wait')
+      return first
+    })
     const service = new ManagedMcpOnDemand('git', catalogue, open)
     try {
       await service.use(signal(), async () => {})
@@ -57,8 +61,10 @@ describe('on-demand managed MCP lifecycle', () => {
       expect(service.status).toMatchObject({ status: 'error', last_error: expect.stringContaining('MCP_CLEANUP_OUTCOME_UNKNOWN') })
       expect(service.client).toBeUndefined()
       await expect(service.use(signal(), async () => {})).rejects.toMatchObject({ code: 'cleanup_unknown' })
-      await expect(service.restart(signal())).rejects.toMatchObject({ code: 'cleanup_unknown' })
-      expect(open).toHaveBeenCalledOnce()
+      await expect(service.restart(signal())).rejects.toMatchObject({ code: 'capacity_wait' })
+      await expect(service.use(signal(), async () => {})).rejects.toMatchObject({ code: 'cleanup_unknown' })
+      expect(open).toHaveBeenCalledTimes(2)
+      expect(open.mock.calls[1][2]).toBe(true)
     } finally {
       await service.close().catch(() => {})
       vi.useRealTimers()

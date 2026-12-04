@@ -8,8 +8,10 @@ const open = { operation: 'open' as const, preparation_id: id, server_name: 'ser
 test('managed MCP requests are strict, bounded, copied and sensitive', () => {
   assert.equal(isSensitiveRpcCall('agent_mcp', {}), true)
   assert.deepEqual(parseAgentMcpRequest(open), open)
+  assert.deepEqual(parseAgentMcpRequest({ ...open, require_idle: true }), { ...open, require_idle: true })
   const copy = parseAgentMcpRequest(open);assert.notEqual(copy, open)
-  for (const value of [{ ...open, owner: 'forged' }, { ...open, preparation_id: '../file' }, { ...open, command: 'x\0y' },
+  for (const value of [{ ...open, require_idle: false }, { ...open, require_idle: 'true' }, { ...open, require_idle: undefined },
+    { ...open, owner: 'forged' }, { ...open, preparation_id: '../file' }, { ...open, command: 'x\0y' },
     { ...open, args: Array(256).fill('x') }, { ...open, env: { X: 'x'.repeat(32764) } },
     { operation: 'write', handle_id: id, input_sequence: 1, data_base64: 'eB==' },
     { operation: 'write', handle_id: id, input_sequence: 0, data_base64: 'eA==' },

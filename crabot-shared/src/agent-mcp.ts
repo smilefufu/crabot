@@ -1,6 +1,6 @@
 /** Canonical wire fields: protocol-execution-control §6.4. Sensitive direct Agent IPC only. */
 export type AgentMcpRequest =
-  | { operation: 'open'; preparation_id: string; server_name: string; command: string; args: string[]; env: Record<string, string> }
+  | { operation: 'open'; preparation_id: string; server_name: string; command: string; args: string[]; env: Record<string, string>; require_idle?: true }
   | { operation: 'cancel'; preparation_id: string }
   | { operation: 'verify' | 'close'; handle_id: string }
   | { operation: 'write'; handle_id: string; input_sequence: number; data_base64: string }
@@ -33,7 +33,9 @@ export function parseAgentMcpRequest(value: unknown): AgentMcpRequest {
   const v = value as AgentMcpRequest
   if (!v || typeof v !== 'object' || Array.isArray(v)) return invalid()
   if (v.operation === 'open') {
-    fields(v, 'args,command,env,operation,preparation_id,server_name')
+    const strict = Object.hasOwn(v, 'require_idle')
+    fields(v, strict ? 'args,command,env,operation,preparation_id,require_idle,server_name' : 'args,command,env,operation,preparation_id,server_name')
+    if (strict && v.require_idle !== true) return invalid()
     if (!uuid(v.preparation_id) || typeof v.server_name !== 'string' || !v.server_name.length || v.server_name.length > 128
       || v.server_name.trim() !== v.server_name || /[\u0000-\u001f\u007f]/u.test(v.server_name)
       || !text(v.command) || !v.command || !Array.isArray(v.args) || v.args.length > 255 || !v.args.every(text)

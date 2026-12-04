@@ -174,6 +174,7 @@ export class ExecutionAgentMcpBroker {
     try {
       await this.registry.reconcile(key, owner);current();workAllowed()
       if (row.abort.signal.aborted) return unavailable('NOT_READY')
+      if (request.require_idle && [...this.rows].some(other => other !== row && other.key === key)) return unavailable('OUTCOME_UNKNOWN')
       row.handle = this.registry.register(owner, key, {
         revokeInput: () => this.revoke(row),
         assertCurrent: async () => { row.workAllowed();if (!row.channel) return unavailable();await row.channel.assertCurrent();row.workAllowed() },

@@ -36,7 +36,7 @@ export class ManagedMcpOnDemand {
   private lastUpdatedAt = new Date().toISOString()
 
   constructor(readonly name: string, readonly tools: readonly McpToolSchema[],
-    private readonly open: (signal: AbortSignal, toolsChanged: () => void) => Promise<ManagedMcpConnection>) {}
+    private readonly open: (signal: AbortSignal, toolsChanged: () => void, requireIdle?: true) => Promise<ManagedMcpConnection>) {}
 
   get transport(): ManagedMcpTransport | undefined { return this.connection?.transport }
   get client(): Client | undefined { return this.connection?.client }
@@ -56,14 +56,18 @@ export class ManagedMcpOnDemand {
     }
   }
 
-  async use<T>(signal: AbortSignal, invoke: (connection: ManagedMcpConnection) => Promise<T>): Promise<T> {
+  use<T>(signal: AbortSignal, invoke: (connection: ManagedMcpConnection) => Promise<T>): Promise<T> {
+    return this.useConnection(signal, invoke)
+  }
+
+  private async useConnection<T>(signal: AbortSignal, invoke: (connection: ManagedMcpConnection) => Promise<T>, requireIdle?: true): Promise<T> {
     if (signal.aborted) throw cancelled()
     if (this.retired || this.restarting) throw new ManagedMcpCallError('not_ready')
     if (this.uses >= maximumUsers) throw new ManagedMcpCallError('capacity_wait')
     this.uses++
     clearTimeout(this.idle)
     try {
-      const connection = await waitForConnection(this.ensureOpen(), signal)
+      const connection = await waitForConnection(this.ensureOpen(requireIdle), signal)
       if (signal.aborted) throw cancelled()
       if (this.retired || this.restarting || this.connection !== connection || !this.catalogueValid) {
         throw new ManagedMcpCallError('catalog_changed')
@@ -81,13 +85,17 @@ export class ManagedMcpOnDemand {
   async restart(signal: AbortSignal): Promise<void> {
     if (this.retired || this.restarting || signal.aborted) throw new ManagedMcpCallError('not_ready')
     this.restarting = true
+    let requireIdle: true | undefined
     try {
       await this.stopCurrent()
       this.setError(undefined)
+    } catch (error) {
+      if (!(error instanceof ManagedMcpCallError) || error.code !== 'cleanup_unknown') throw error
+      requireIdle = true
     } finally {
       this.restarting = false
     }
-    await this.use(signal, async () => {})
+    await this.useConnection(signal, async () => {}, requireIdle)
   }
 
   close(): Promise<void> {
@@ -95,29 +103,29 @@ export class ManagedMcpOnDemand {
     return this.stopCurrent()
   }
 
-  private async ensureOpen(): Promise<ManagedMcpConnection> {
+  private async ensureOpen(requireIdle?: true): Promise<ManagedMcpConnection> {
     if (this.stopping) await this.stopping
     if (this.retired || this.restarting) throw new ManagedMcpCallError('not_ready')
-    if (!this.catalogueValid || this.lastError?.code === 'cleanup_unknown') throw this.lastError
+    if (!this.catalogueValid || (!requireIdle && this.lastError?.code === 'cleanup_unknown')) throw this.lastError
     if (this.connection) return this.connection
     if (this.opening?.abort.signal.aborted) throw new ManagedMcpCallError('capacity_wait')
     if (this.opening) return this.opening.promise
     const abort = new AbortController()
-    const promise = this.prepare(abort.signal).finally(() => {
+    const promise = this.prepare(abort.signal, requireIdle).finally(() => {
       if (this.opening?.promise === promise) this.opening = undefined
     })
     this.opening = { abort, promise }
     return promise
   }
 
-  private async prepare(signal: AbortSignal): Promise<ManagedMcpConnection> {
+  private async prepare(signal: AbortSignal, requireIdle?: true): Promise<ManagedMcpConnection> {
     let changed = false
     let pending: ManagedMcpConnection | undefined
     try {
       pending = await this.open(signal, () => {
         changed = true
         if (pending && this.connection === pending) this.setError(new ManagedMcpCallError('catalog_changed'))
-      })
+      }, requireIdle)
       if (signal.aborted || this.retired) throw cancelled()
       if (changed || pending.client.transport !== pending.transport) throw new ManagedMcpCallError('catalog_changed')
       const connection = pending
@@ -132,7 +140,7 @@ export class ManagedMcpOnDemand {
     } catch (error) {
       const failure = error instanceof ManagedMcpCallError ? error : new ManagedMcpCallError('not_ready')
       if (pending) await this.stopConnection(pending)
-      if (failure.code !== 'cancelled') this.setError(failure)
+      if (!requireIdle && failure.code !== 'cancelled') this.setError(failure)
       throw failure
     }
   }
