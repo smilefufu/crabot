@@ -1,11 +1,14 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import type { WorkerProcessIdentity } from 'crabot-shared'
 import type { ExecutionDomainEvidence, ExecutionDomainRecord } from './execution-domain-types.js'
 import type { ExecutionBackendRoleLimit, OpenSandboxExecutionPlan } from './execution-opensandbox-types.js'
 import { ExecutionOpenSandboxClient } from './execution-opensandbox-client.js'
 import { LINUX_EXECUTION_APPARMOR, verifyLinuxExecutionSecurity } from './execution-linux-security.js'
+
+const { fixedExecutionImageAssets } = require('../../scripts/lib/execution-images.mjs')
 
 interface LinuxPeerInspector {
   inspectPeer(fd:number):WorkerProcessIdentity|null
@@ -22,6 +25,7 @@ interface ContainerFacts {
   running:boolean
   role:'work'|'auxiliary'
   network:string
+  egressConfigured:boolean
 }
 type Json=Record<string,any>
 const object=(value:unknown):Json=>{
@@ -88,11 +92,35 @@ function initialEvidence(record:ExecutionDomainRecord):ExecutionDomainEvidence {
     ownership_verified:false,isolation_verified:false,resource_limits_verified:false,resources_reclaimed:false,resource_floor:null}
 }
 
+function matchesEgressEnvironment(env:unknown, sandboxId:string, requestJson:string):boolean {
+  if (!Array.isArray(env) || env.length > 128) return false
+  const settings = new Map<string,string>()
+  for (const item of env) {
+    if (typeof item !== 'string' || Buffer.byteLength(item) > 49152) return false
+    if (!item.startsWith('OPENSANDBOX_EGRESS_')) continue
+    const delimiter = item.indexOf('=')
+    const key = item.slice('OPENSANDBOX_EGRESS_'.length, delimiter)
+    if (delimiter < 0 || settings.has(key)) return false
+    settings.set(key, item.slice(delimiter + 1))
+  }
+  if ([...settings.keys()].sort().join(',') !== 'MODE,RULES,SANDBOX_ID,TOKEN'
+    || settings.get('MODE') !== 'dns+nft' || settings.get('SANDBOX_ID') !== sandboxId || !settings.get('TOKEN')) return false
+  try {
+    const planned = object(JSON.parse(requestJson)).networkPolicy
+    return planned?.defaultAction === 'deny' && Array.isArray(planned.egress)
+      && isDeepStrictEqual(JSON.parse(settings.get('RULES')!), planned)
+  } catch { return false }
+}
+
 /** Actual Docker + /proc + cgroup observations. Labels select objects; they do not grant ownership. */
 export class LinuxExecutionObserver {
+  private readonly egressImage: string
+
   constructor(private readonly platform:ExecutionOpenSandboxClient,private readonly native:LinuxPeerInspector,
     private readonly mounts:(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan,role:'work'|'auxiliary')=>ReadonlyArray<LinuxExecutionMount>,
-    private readonly storage:(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan)=>void) {}
+    private readonly storage:(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan)=>void, arch:'arm64'|'amd64') {
+    this.egressImage = fixedExecutionImageAssets(arch).egress.id
+  }
 
   async inspect(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan,inventory:ReadonlyArray<unknown>):Promise<ExecutionDomainEvidence> {
     const result=initialEvidence(record)
@@ -108,6 +136,7 @@ export class LinuxExecutionObserver {
       const work=facts.find(value=>value.role==='work'),aux=facts.find(value=>value.role==='auxiliary')
       if(facts.length!==2||!work?.running||!aux?.running||workEmpty||auxEmpty
         ||work.network!=='container:'+aux.id||aux.network!=='bridge')throw new Error('domain is not fully running')
+      if (!aux.egressConfigured) throw new Error('Original egress configuration is unverified')
       if(fs.readlinkSync('/proc/'+work.pid+'/ns/net')!==fs.readlinkSync('/proc/'+aux.pid+'/ns/net'))throw new Error('network domain mismatch')
       limits(domain.cgroup_path,domain);limits(plan.roles.work.cgroup_path,plan.roles.work);limits(plan.roles.auxiliary.cgroup_path,plan.roles.auxiliary)
       this.storage(record,plan)
@@ -199,7 +228,9 @@ export class LinuxExecutionObserver {
       this.process(state.Pid,group,role==='work'?plan.workload_uid:0,role==='work'?plan.workload_gid:undefined)
       limits(group,limit)
     }else if(state.Pid!==0)throw new Error('exited engine still has a process')
-    return {id,pid:state.Pid,running:state.Running,role,network:host.NetworkMode}
+    const egressConfigured = role === 'auxiliary' && actual.Image === this.egressImage
+      && matchesEgressEnvironment(config.Env, record.sandbox_id, plan.request_json)
+    return {id,pid:state.Pid,running:state.Running,role,network:host.NetworkMode,egressConfigured}
   }
 
   private process(pid:number,group:string,uid:number,gid?:number):void {

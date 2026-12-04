@@ -16,12 +16,14 @@ function fixture(arch: 'arm64' | 'x64' = 'arm64') {
   vi.spyOn(process,'platform','get').mockReturnValue('linux');vi.spyOn(process,'getuid').mockReturnValue(0)
   vi.spyOn(process,'arch','get').mockReturnValue(arch)
   const workProfile=arch==='x64'?'seccomp-work-amd64.json':'seccomp-work-arm64.json'
+  const egressImage = require('../../scripts/lib/execution-images.mjs').fixedExecutionImageAssets(arch === 'x64' ? 'amd64' : 'arm64').egress.id
+  const networkPolicy = { defaultAction: 'deny', egress: [] }
   const record:ExecutionDomainRecord={domain_id:'70000000-0000-4000-8000-000000000001',owner:{instance_id:'a',runtime_id:'one'},execution_id:'work',commitment_id:'commit',sandbox_id:'80000000-0000-4000-8000-000000000001',state:'preparing',stop_requested:false}
   const domainUnit='crabot-a-'+record.domain_id.replace(/-/g,'')+'.slice'
   const domainPath='/crabot.slice/crabot-a.slice/'+domainUnit
   const role=(name:string)=>({parent:domainUnit.slice(0,-6)+'-'+name+'.slice',cgroup_path:domainPath+'/'+domainUnit.slice(0,-6)+'-'+name+'.slice',memory_bytes:1048576,nano_cpus:250000000,pids:32})
   const plan:OpenSandboxExecutionPlan={version:1,domain_id:record.domain_id,owner:record.owner,execution_id:record.execution_id,commitment_id:record.commitment_id,
-    workload_uid:62001,workload_gid:62001,request_json:JSON.stringify({image:{uri:'sha256:'+'c'.repeat(64)},resourceLimits:{disk:'1048576'}}),roles:{work:role('work'),auxiliary:role('auxiliary')}}
+    workload_uid:62001,workload_gid:62001,request_json:JSON.stringify({image:{uri:'sha256:'+'c'.repeat(64)},resourceLimits:{disk:'1048576'},networkPolicy}),roles:{work:role('work'),auxiliary:role('auxiliary')}}
   const files=new Map<string,string>(securityFiles),descriptors=new Map<number,{data:Buffer;offset:number}>();let next=10
   const directories=new Set([domainPath,...Object.values(plan.roles).map(role=>role.cgroup_path)])
   vi.spyOn(fs,'lstatSync').mockImplementation(file=>{
@@ -52,7 +54,9 @@ function fixture(arch: 'arm64' | 'x64' = 'arm64') {
     const uid=index?0:62001
     files.set('/proc/'+pid+'/status','Uid:\t'+[uid,uid,uid,uid].join('\t')+'\nGid:\t'+[uid,uid,uid,uid].join('\t')+'\nNoNewPrivs:\t1\nSeccomp:\t2\nCapEff:\t'+(index?'00001000':'00000000'))
     files.set('/proc/'+pid+'/attr/current','crabot-sandbox-v1 (enforce)')
-    return {Id:id,AppArmorProfile:'crabot-sandbox-v1',Image:'sha256:'+'c'.repeat(64),Config:{User:index?'': '62001:62001',Labels:{...labels,[index?'opensandbox.io/egress-sidecar-for':'opensandbox.io/id']:record.sandbox_id}},
+    return {Id:id,AppArmorProfile:'crabot-sandbox-v1',Image:index?egressImage:'sha256:'+'c'.repeat(64),Config:{User:index?'': '62001:62001',
+        Env:index?['OPENSANDBOX_EGRESS_MODE=dns+nft','OPENSANDBOX_EGRESS_RULES='+JSON.stringify(networkPolicy),
+          'OPENSANDBOX_EGRESS_SANDBOX_ID='+record.sandbox_id,'OPENSANDBOX_EGRESS_TOKEN=fixture']:[],Labels:{...labels,[index?'opensandbox.io/egress-sidecar-for':'opensandbox.io/id']:record.sandbox_id}},
       State:{Running:true,Pid:pid,Restarting:false,Paused:false},Mounts:index?[]:[{Source:'/bounded/a/work',Destination:'/workspace',RW:true,Type:'bind'}],
       HostConfig:{CgroupParent:limit.parent,Memory:limit.memory_bytes,MemorySwap:limit.memory_bytes,NanoCpus:limit.nano_cpus,PidsLimit:limit.pids,Privileged:false,PidMode:'',IpcMode:'private',AutoRemove:false,
         RestartPolicy:{Name:'no'},SecurityOpt:['no-new-privileges=true','apparmor=crabot-sandbox-v1',
@@ -62,7 +66,7 @@ function fixture(arch: 'arm64' | 'x64' = 'arm64') {
   const identity=(pid:number)=>({pid,parent:1,owner:pid===456?'0':'62001',started:'boot:'+pid,executable:'/fixed/runtime'})
   const native={inspectPeer:vi.fn(()=>identity(123)),inspectProcess:vi.fn((pid:number)=>identity(pid))}
   const platform={container:vi.fn(async(id:string)=>containers.find(item=>item.Id===id)??null)},storage=vi.fn()
-  const observer=new LinuxExecutionObserver(platform as unknown as ExecutionOpenSandboxClient,native,(_record,_plan,role)=>role==='work'?mounts:[],storage)
+  const observer=new LinuxExecutionObserver(platform as unknown as ExecutionOpenSandboxClient,native,(_record,_plan,role)=>role==='work'?mounts:[],storage,arch==='x64'?'amd64':'arm64')
   const inspect=()=>observer.inspect(record,plan,containers.map(item=>({Id:item.Id})))
   return {record,plan,containers,files,native,platform,storage,observer,inspect,domainPath,directories}
 }
@@ -77,6 +81,24 @@ describe('Linux native domain observations',()=>{
     f.containers[0].HostConfig.SecurityOpt[2]='seccomp='+securityFiles.get(path.join(securityDirectory,'seccomp-work-arm64.json'))
     expect(await f.inspect()).toMatchObject({state:'unknown',isolation_verified:false})
   })
+
+  it.each(['image', 'mode', 'rule', 'wrong-sandbox', 'duplicate', 'unexpected', 'missing'])(
+    'rejects running protection with an egress %s mismatch and keeps exact object verification',
+    async change => {
+      const f = fixture(), aux = f.containers[1]
+      switch (change) {
+        case 'image': aux.Image = 'sha256:' + 'd'.repeat(64); break
+        case 'mode': aux.Config.Env[0] = 'OPENSANDBOX_EGRESS_MODE=dns'; break
+        case 'rule': aux.Config.Env[1] = 'OPENSANDBOX_EGRESS_RULES={"defaultAction":"allow","egress":[]}'; break
+        case 'wrong-sandbox': aux.Config.Env[2] = 'OPENSANDBOX_EGRESS_SANDBOX_ID=outside'; break
+        case 'duplicate': aux.Config.Env.push('OPENSANDBOX_EGRESS_MODE=dns+nft'); break
+        case 'unexpected': aux.Config.Env.push('OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT=true'); break
+        case 'missing': aux.Config.Env.pop(); break
+      }
+      expect(await f.inspect()).toMatchObject({ state: 'unknown', isolation_verified: false })
+      await expect(f.observer.verifySandboxObjects(f.record, f.plan, f.containers.map(item => ({ Id: item.Id })))).resolves.toBeUndefined()
+    },
+  )
 
   it('checks never-dispatched preparation with a preserved empty domain and not-yet-created roles',()=>{
     const f=fixture();f.record.sandbox_id=null

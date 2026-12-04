@@ -137,7 +137,7 @@ export class LinuxExecutionResources implements OpenSandboxResources {
     if(!slots||!supervisor)throw new ExecutionControlError('NOT_READY')
     if(!/^sha256:[a-f0-9]{64}$/.test(installation.image)||!['arm64','amd64'].includes(installation.arch))throw new Error('Unqualified fixed workload image')
     if(Buffer.byteLength(path.join(installation.runtime_directory,'0'.repeat(36),'io/channel/control.sock'))>107)throw new Error('Execution socket directory exceeds Linux address limit')
-    this.observer=new LinuxExecutionObserver(platform,native,(record,plan,role)=>this.mounts(record,plan,role),(record,plan)=>this.verifyStorage(record,plan))
+    this.observer=new LinuxExecutionObserver(platform,native,(record,plan,role)=>this.mounts(record,plan,role),(record,plan)=>this.verifyStorage(record,plan),installation.arch)
   }
 
   async prepare(context:ExecutionControlContext,request:ExecutionControlCreateRequest):Promise<PreparedOpenSandboxResources> {

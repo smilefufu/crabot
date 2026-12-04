@@ -179,6 +179,7 @@
 - P79 在 ARM64 实际验证两份原终端的就绪读回、中文多行、Tab/Escape 类控制键边界、独立提交和原进程回收。两份官方原生程序在固定 Debian、断网和限额内通过版本探针，Codex 0.146.0 的 npm 校验通过，Claude Code 2.1.227 的 npm 二进制与发行签名摘要一致。Shared 5 项、Agent 44 项定向回归及类型检查通过。此轮覆盖材料和终端，正式 Worker 任务和会话尚在接线。
 - [外部 Worker 发行材料](crabot-docs/superpowers/specs/2026-12-04-work-image-worker-executors-design.md)可按需封入 Work。流式核对两架构的真实 Codex npm 归档、全部文件布局、SHA512 和 ELF，Claude 使用已验签清单中的固定 SHA256。Core 只读取同一镜像的保护清单，缺材料时在申请工作位前拒绝。Work 构建 7 项、发行清单及安装 33 项、Core 43 项定向回归和类型检查通过。正式 Worker 入口及 Provider、授权和会话仍需验收。
 - 受管外部 Worker 的启动环境已固定在原私有目录。Core 按执行器接收已解析 Provider 的最小变量，拒绝宿主路径和其它凭据。Agent 以类型化句柄分别读取盘面、粘贴、提交和停止，回执丢失保留未知并收口原终端。Core 63 项、Agent 24 项含本机原生粘贴探针，三模块类型检查通过。真实适配器、连接和会话仍需接通及验收。
+- P82 ARM64 实测当前构建器核对真实 Codex 和 Claude Code 发行材料，共 7 项域内文件。两个断网、有限额的原生单元各自读到正确版本，私有环境和事件夹具只在原目录可见，VM 正常关闭。Root 新增[原 sidecar 出网启动配置核验](crabot-docs/superpowers/specs/2026-12-04-managed-egress-startup-observation-design.md)，配置不符拒绝运行准入并保留精确停止。Core 155 项定向回归及类型检查通过，正式包出口验收待做。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）
 
