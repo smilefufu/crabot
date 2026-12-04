@@ -181,6 +181,7 @@
 - 受管外部 Worker 的启动环境已固定在原私有目录。Core 按执行器接收已解析 Provider 的最小变量，拒绝宿主路径和其它凭据。Agent 以类型化句柄分别读取盘面、粘贴、提交和停止，回执丢失保留未知并收口原终端。Core 63 项、Agent 24 项含本机原生粘贴探针，三模块类型检查通过。真实适配器、连接和会话仍需接通及验收。
 - P82 ARM64 实测当前构建器核对真实 Codex 和 Claude Code 发行材料，共 7 项域内文件。两个断网、有限额的原生单元各自读到正确版本，私有环境和事件夹具只在原目录可见，VM 正常关闭。Root 新增[原 sidecar 出网启动配置核验](crabot-docs/superpowers/specs/2026-12-04-managed-egress-startup-observation-design.md)，配置不符拒绝运行准入并保留精确停止。Core 155 项定向回归及类型检查通过，正式包出口验收待做。
 - [外部 Worker Provider 出口](crabot-docs/superpowers/specs/2026-12-04-managed-worker-provider-egress-design.md)沿原保护计划加入已授权的公共 HTTPS 主机。Root 仅使用可核准的 IPv4 和 TCP 443，原地址映射固定为 Work 私有只读文件。ARM64 Docker 29.10.0 实测读取、只读拒绝、共享本人网络和两组资源回收，并只读核对环回和外部网关的内核路由形状。173 项 Core、16 项 Agent、收尾 33 项定向回归及类型检查通过。正式 Worker 任务、真实 Provider 和最终封签复验待做。
+- Codex 的受管权限观察与回合通知已随 Work 镜像封存，沿 Codex 自带的受管 hook 规则装配。两架构镜像组装共 7 项回归通过。ARM64 限额断网单元用正式 Codex 0.146.0 发现两个受管 hook，个人和项目 hook 未获准，自带策略不可改写。真实 CLI 向同一私有网络中的合成 Responses API 完成一轮，并由原生 Stop hook 写出原目录事件。正式 Root→Core→Agent→Codex 的业务链和外部 Provider 继续验收。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）
 

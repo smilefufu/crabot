@@ -1,0 +1,17 @@
+allow_managed_hooks_only = true
+check_for_update_on_startup = false
+
+[features]
+hooks = true
+
+[[hooks.PermissionRequest]]
+[[hooks.PermissionRequest.hooks]]
+type = "command"
+command = "/opt/crabot-runtime/worker-executors/bin/crabot-codex-event permission_request"
+timeout = 10
+
+[[hooks.Stop]]
+[[hooks.Stop.hooks]]
+type = "command"
+command = "/opt/crabot-runtime/worker-executors/bin/crabot-codex-event stop"
+timeout = 10

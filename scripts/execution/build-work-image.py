@@ -248,6 +248,9 @@ def stage_worker_executors(staging, architecture, codex_package, claude_executab
         if seen != mode_by_name.keys() or total != pin['unpacked_bytes']:
             raise ValueError('incomplete fixed Codex package')
         package.unlink()
+        source_dir = Path(__file__).parent
+        files['etc/codex/requirements.toml'] = {'file': source_dir / 'work-codex-requirements.toml', 'mode': 0o444}
+        files[WORKER_EXECUTORS_PREFIX + '/bin/crabot-codex-event'] = {'file': source_dir / 'work-codex-event.sh', 'mode': 0o555}
         executors.append('codex')
     return files, executors
 

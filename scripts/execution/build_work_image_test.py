@@ -77,8 +77,9 @@ def worker_inputs(root, architecture, *, wrong_machine=False):
 
 class WorkImageTests(unittest.TestCase):
     def make_input(self, root, core_arch, image_arch):
+        for name in ('build-work-image.py', 'work-codex-requirements.toml', 'work-codex-event.sh'):
+            (root / name).write_bytes(Path(__file__).with_name(name).read_bytes())
         builder = root / 'build-work-image.py'
-        builder.write_bytes(Path(__file__).with_name(builder.name).read_bytes())
         core = root / 'core'
         core.mkdir()
         binary = core / 'python'
@@ -172,6 +173,7 @@ class WorkImageTests(unittest.TestCase):
                         self.assertEqual(layer.extractfile('usr/share/X11/xkb/rules/evdev').read(), b'fixed layout')
                         self.assertEqual(layer.extractfile('usr/share/doc/display/copyright').read(), b'display license')
                         self.assertNotIn('usr/bin/unrelated-helper', layer.getnames())
+                        self.assertNotIn('etc/codex/requirements.toml', layer.getnames())
                         rfb = 'opt/crabot-runtime/tigervnc/'
                         self.assertEqual(layer.getmember(rfb + 'bin/X0tigervnc').mode, 0o755)
                         self.assertEqual(layer.getmember(rfb + 'bin/tigervncpasswd').mode, 0o755)
@@ -261,6 +263,13 @@ class WorkImageTests(unittest.TestCase):
                         for name in executables:
                             self.assertEqual(layer.getmember(prefix + name).mode, 0o755)
                         self.assertEqual(layer.getmember(prefix + 'codex-package.json').mode, 0o644)
+                        for installed, source, mode in (
+                            ('etc/codex/requirements.toml', 'work-codex-requirements.toml', 0o444),
+                            (prefix + 'bin/crabot-codex-event', 'work-codex-event.sh', 0o555),
+                        ):
+                            entry = layer.getmember(installed)
+                            self.assertEqual((entry.uid, entry.gid, entry.mode), (0, 0, mode))
+                            self.assertEqual(layer.extractfile(entry).read(), (root / source).read_bytes())
                         self.assertEqual(prefix + 'bin/claude' in layer.getnames(), arch == 'arm64')
                         self.assertNotIn(prefix + 'package.json', layer.getnames())
 
