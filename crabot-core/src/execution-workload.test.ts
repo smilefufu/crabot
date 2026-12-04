@@ -202,7 +202,8 @@ function run(value: ExecutionWorkloadRequest | Buffer, tail = Buffer.alloc(0), k
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ['-e', bootstrap], {
       cwd: path.resolve(__dirname, '..'),
-      env: { ...process.env, CRABOT_BRIDGE_TOKEN: 'fake-bridge-secret', CRABOT_EXECD_TOKEN: 'fake-execd-secret', NODE_OPTIONS: '' },
+      env: { ...process.env, CRABOT_BRIDGE_TOKEN: 'fake-bridge-secret', CRABOT_EXECD_TOKEN: 'fake-execd-secret', NODE_OPTIONS: '',
+        NODE_PATH: path.resolve(__dirname, '../node_modules') },
       stdio: ['pipe', 'pipe', 'pipe'],
     })
     let stdout = '', stderr = ''

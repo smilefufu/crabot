@@ -1,9 +1,2 @@
-/** Canonical fields: protocol-execution-control §6.1; transported only inside an owned work domain. */
-export type ExecutionWorkloadRequest = {
-  argv: string[]
-  cwd: string
-  env: Record<string, string>
-} & (
-  | { version: 1 }
-  | { version: 2; stdin_bytes: number }
-)
+/** Canonical fields live in Shared and are also used by the domain terminal payload. */
+export type { ExecutionWorkloadRequest } from 'crabot-shared/dist/execution-workload.js'

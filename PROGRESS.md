@@ -172,6 +172,7 @@
 - P74 ARM64 正式包通过 15 步初始化、双实例批量启动、真实有头 Scrapling 与后台持久投递。通过正式 Admin WebSocket 完成本人 RFB 认证、读取像素和操作鼠标，另一实例及票据重放被拒，B 的真实 Git 进程在原工作组继续并返回提交结果。四个 renderer 的内层 seccomp 和独立命名空间仍有效。停止桌面后原域、原承诺及租约已结算，A 可继续真实 Git。一次批量停止归零，原测试 VM 安装已恢复并正常关机。后续验证实际浏览器页面、Linux x64、外部 CLI 和 user mode。
 - macOS ARM64 26.4.1 调用了实际 LocalAuthentication。无交互请求与已失效请求均未通过，本人确认和绑定本次关闭操作仍待验收。
 - 外部 CLI 的 [tmux 离线材料](crabot-docs/superpowers/specs/2026-12-04-work-image-tmux-material-design.md)已接入两架构构建器。P75 验证固定 execd 的实际 PTY、UTF-8 粘贴、单独提交键、缩放和退出；P76 用 ARM64 实际镜像层验证固定 tmux、私有依赖、本人 socket 与真实终端输入。停止后两原进程退出、测试组清空，原 socket 文件在核验后清理。Work 构建 5 项与发行安装 54 项回归通过。外部 Worker 正式接线和 AMD64 原生资格继续推进。
+- [工作域内终端](crabot-docs/superpowers/specs/2026-12-04-managed-worker-terminal-carrier-design.md)使用固定 tmux 和有界终端帧。ARM64 P77 两个 UID 并行观察真实盘面、光标、中文多行和分开的提交、中断键。直接启动保留实际 CLI 的 pane 身份，两个原终端退出并清空受限测试组。目录越界、序号错误和首帧超时均通过。Shared 2 项、Core 97 项、tmux 40 项定向回归通过。正式外部 Worker 的任务准入、整域回收及其他平台待验收。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）
 

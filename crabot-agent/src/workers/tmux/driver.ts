@@ -35,14 +35,13 @@ function normalizedPaneTerm(value: string | undefined): string {
   return term && term.toLowerCase() !== 'dumb' ? term : 'xterm-256color'
 }
 
-export interface TmuxSessionSpec {
+export type TmuxSessionSpec = {
   name: string // 约定 crabot-w-<worker_id>-<seq>
   cwd: string
-  command: string // 在 pane 内执行的命令行
   env?: Record<string, string>
   /** Durable lifecycle log for the control monitor; raw pane output is never persisted here. */
   control_log_path?: string
-}
+} & ({ command: string; argv?: never } | { argv: readonly string[]; command?: never })
 
 export interface PaneSnapshot {
   text: string
@@ -73,10 +72,16 @@ export type TmuxSession = TmuxControlEndpoint & {
 export class TmuxDriver {
   private readonly tmuxBin: string
   private readonly commandTimeoutMs: number
+  private readonly privateScope?: { socketPath: string; libraryPath: string }
 
-  constructor(opts?: { tmuxBin?: string; commandTimeoutMs?: number }) {
+  constructor(opts?: {
+    tmuxBin?: string
+    commandTimeoutMs?: number
+    privateScope?: { socketPath: string; libraryPath: string }
+  }) {
     this.tmuxBin = opts?.tmuxBin ?? 'tmux'
     this.commandTimeoutMs = opts?.commandTimeoutMs ?? DEFAULT_TMUX_COMMAND_TIMEOUT_MS
+    this.privateScope = opts?.privateScope
     if (!Number.isFinite(this.commandTimeoutMs) || this.commandTimeoutMs <= 0) {
       throw new Error('TmuxDriver commandTimeoutMs must be a positive finite number')
     }
@@ -85,11 +90,7 @@ export class TmuxDriver {
   async available(): Promise<boolean> {
     try {
       assertHostExecutionAllowed()
-      await execFileAsync(this.tmuxBin, ['-V'], {
-        env: buildChildEnv(),
-        timeout: this.commandTimeoutMs,
-        killSignal: 'SIGKILL',
-      })
+      await this.run(['-V'])
       return true
     } catch {
       return false
@@ -110,6 +111,11 @@ export class TmuxDriver {
       ...buildScrubbedChildEnv(),
       ...Object.fromEntries(envEntries),
     }
+    if (this.privateScope) {
+      delete merged.TMUX
+      delete merged.TMUX_PANE
+      delete merged.LD_LIBRARY_PATH
+    }
     // `env -i` drops tmux's own pane TERM. A detached Module Manager commonly
     // has TERM=dumb, which makes Codex stop for an interactive confirmation.
     merged.TERM = normalizedPaneTerm(merged.TERM ?? process.env.TERM)
@@ -120,18 +126,23 @@ export class TmuxDriver {
     // wrapper 文件里（0600），连 env 进程 argv 的瞬时窗口都没有（R12）；③ pane 自删除
     //（newSession 返回即删会赶在 exec 之前——竞态实证）。
     const lines = Object.entries(merged).map(([key, value]) => `export ${key}=${shQuote(value)}`)
+    const paneCommand = spec.argv ? spec.argv.map(shQuote).join(' ') : spec.command
     await fs.writeFile(
       wrapperPath,
       `#!/bin/sh
 rm -f -- "$0"
 rmdir -- "$(dirname "$0")" 2>/dev/null
 ${lines.join('\n')}
-exec ${spec.command}
+exec ${paneCommand}
 `,
       // 内层 exec：pane 的最终进程是真实命令本身（pane_current_command/liveness 依赖）
       { mode: 0o600 },
     )
-    const command = `env -i sh ${shQuote(wrapperPath)}`
+    // Multiple argv entries make scoped tmux start env directly. The script
+    // then execs the CLI in the original pane PID without a shell parent.
+    const command = this.privateScope
+      ? ['/usr/bin/env', '-i', '/bin/sh', wrapperPath]
+      : [`env -i sh ${shQuote(wrapperPath)}`]
 
     const envArgs: string[] = ['-e', `${CORE_AGENT_RUNTIME_BEARER_ENV}=`]
     const pipeCmd = controlMonitorPipeCommand(controlEndpoint, spec.control_log_path)
@@ -143,10 +154,11 @@ exec ${spec.command}
         '-d',
         '-s',
         spec.name,
+        ...(this.privateScope ? ['-x', '80', '-y', '24'] : []),
         '-c',
         spec.cwd,
         ...envArgs,
-        command,
+        ...command,
         ';',
         'pipe-pane',
         '-o',
@@ -334,17 +346,28 @@ exec ${spec.command}
   }
 
   private run(args: string[], cLocale = false): Promise<{ stdout: string; stderr: string }> {
-    return execFileAsync(this.tmuxBin, args, {
-      env: cLocale ? { ...buildChildEnv(), LC_ALL: 'C', LANG: 'C' } : buildChildEnv(),
+    const env = this.clientEnv()
+    return execFileAsync(this.tmuxBin, this.clientArgs(args), {
+      env: cLocale ? { ...env, LC_ALL: 'C', LANG: 'C' } : env,
       timeout: this.commandTimeoutMs,
       killSignal: 'SIGKILL',
     })
   }
 
+  private clientArgs(args: string[]): string[] {
+    return this.privateScope ? ['-f', '/dev/null', '-S', this.privateScope.socketPath, ...args] : args
+  }
+
+  private clientEnv(): Record<string, string> {
+    return this.privateScope
+      ? buildChildEnv({ LD_LIBRARY_PATH: this.privateScope.libraryPath, TMUX: undefined, TMUX_PANE: undefined })
+      : buildChildEnv()
+  }
+
   /** `tmux load-buffer -b <name> -` 从 stdin 灌入内容,不把文本经过 shell 参数或临时文件。 */
   private loadBufferFromStdin(bufferName: string, content: string): Promise<void> {
     return new Promise((resolve, reject) => {
-      const child = spawn(this.tmuxBin, ['load-buffer', '-b', bufferName, '-'], { env: buildChildEnv() })
+      const child = spawn(this.tmuxBin, this.clientArgs(['load-buffer', '-b', bufferName, '-']), { env: this.clientEnv() })
       let stderr = ''
       let settled = false
       let timer: ReturnType<typeof setTimeout>
@@ -364,6 +387,7 @@ exec ${spec.command}
         stderr += chunk.toString('utf-8')
       })
       child.on('error', (error) => finish(error))
+      child.stdin.on('error', (error) => finish(error))
       child.on('close', (code) => {
         if (code === 0) finish()
         else finish(new Error(`tmux load-buffer exited with code ${code}: ${stderr}`))
