@@ -14,6 +14,7 @@ interface Check { scope: LinuxExecutionObjectScope; reserve: number }
 const environment={PATH:'/usr/bin:/bin',LANG:'C',SYSTEMD_COLORS:'0',SYSTEMD_PAGER:'cat'}
 const properties=['Id','LoadState','Transient','FragmentPath','ControlGroup','InvocationID','Job']
 const helperReclaimBytes=Buffer.from('262144')
+const helperReclaimPasses=2
 const helperReclaimIntervalMs=1000
 const helperReclaimPollMs=100
 const invalid=():never=>{throw new ExecutionControlError('NOT_READY')}
@@ -115,14 +116,13 @@ export class LinuxExecutionObjectCapacity {
     const p=this.profile(),check={scope:p.helpers,reserve:0}
     const group='/sys/fs/cgroup'+p.helpers.cgroup_path
     const sample=()=>{this.assertOwner();return this.kernel(check)}
-    const hasRoom=({visible,dying}:ReturnType<typeof sample>)=>visible+dying+p.max_helpers+1<=p.helpers.max_descendants
+    const hasRoom=({visible,dying}:ReturnType<typeof sample>,launches=1)=>visible+dying+p.max_helpers+launches<=p.helpers.max_descendants
     const canReclaim=({visible,dying}:ReturnType<typeof sample>)=>visible===0&&dying>0
       &&fields(read(group+'/cgroup.events',128),' ').get('populated')==='0'
     const before=sample()
     if(hasRoom(before)||!canReclaim(before))return false
     this.nextHelperCacheReclaimAt=now+helperReclaimIntervalMs
-    const recovery=(async()=>{
-      await this.observe([check])
+    const reclaim=async()=>{
       let handle
       try { handle=await fs.promises.open(group+'/memory.reclaim',fs.constants.O_WRONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK) }
       catch { return false }
@@ -130,8 +130,9 @@ export class LinuxExecutionObjectCapacity {
         const file=await handle.stat()
         if(!file.isFile()||file.uid!==0||file.mode&0o022)return false
         const current=sample()
-        if(hasRoom(current))return true
+        if(hasRoom(current,p.max_helpers))return true
         if(!canReclaim(current))return false
+        this.nextHelperCacheReclaimAt=performance.now()+helperReclaimIntervalMs
         try {
           const {bytesWritten}=await handle.write(helperReclaimBytes)
           if(bytesWritten!==helperReclaimBytes.length)return false
@@ -139,16 +140,27 @@ export class LinuxExecutionObjectCapacity {
           if((error as NodeJS.ErrnoException).code!=='EAGAIN')return false
         }
       } finally { await handle.close() }
-      const until=performance.now()+helperReclaimIntervalMs
-      for(;;) {
-        if(hasRoom(sample())) {
-          try{console.info('[crabot-execution] 空闲辅助进程组的对象容量已恢复。')}catch{ /* Diagnostics cannot change admission. */ }
-          return true
+      return true
+    }
+    const recovery=(async()=>{
+      for(let pass=0;pass<helperReclaimPasses;pass++) {
+        await this.observe([check])
+        const current=sample()
+        if(hasRoom(current,p.max_helpers))return true
+        if(!canReclaim(current)||!await reclaim())return false
+        const until=performance.now()+helperReclaimIntervalMs
+        while(performance.now()<until) {
+          if(hasRoom(sample(),p.max_helpers))return true
+          await new Promise<void>(resolve=>setTimeout(resolve,helperReclaimPollMs))
         }
-        if(performance.now()>=until)return false
-        await new Promise<void>(resolve=>setTimeout(resolve,helperReclaimPollMs))
       }
-    })().finally(()=>{this.helperCacheRecovery=undefined})
+      return hasRoom(sample())
+    })().then(restored=>{
+      if(restored) {
+        try{console.info('[crabot-execution] 空闲辅助进程组的对象容量已恢复。')}catch{ /* Diagnostics cannot change admission. */ }
+      }
+      return restored
+    }).finally(()=>{this.helperCacheRecovery=undefined})
     this.helperCacheRecovery=recovery
     return recovery
   }

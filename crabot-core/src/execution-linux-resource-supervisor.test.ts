@@ -253,6 +253,35 @@ describe('SQLite supervisor record routing with OS/backend doubles', () => {
     expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(1)
   })
 
+  it.each([true, false])('keeps the original helper pending when its InvocationID is absent and its start is queued (%s)', async queued => {
+    const f = fixture(), sql = sqliteFixtureStore(), supervisor = f.open(sql.store)
+    let captured = false
+    const execute = vi.mocked(execFile).getMockImplementation() as unknown as (
+      file: string, args: string[], options: unknown, callback: (error: Error | null, stdout: string, stderr: string) => void,
+    ) => void
+    vi.mocked(execFile).mockImplementation(((file: string, args: string[], options: unknown, callback: Parameters<typeof execute>[3]) => {
+      const unit = args.at(-1)!, original = f.unitFacts.get(unit)
+      if (captured || file !== '/usr/bin/systemctl' || args[0] !== 'show' || !unit.endsWith('.service') || !original) {
+        return execute(file, args, options, callback)
+      }
+      captured = true
+      f.unitFacts.set(unit, { ...original, InvocationID: '', ...(queued ? { Job: '21076', ActiveState: 'inactive',
+        SubState: 'dead', ExecMainCode: '0', ExecMainPID: '0' } : {}) })
+      try { execute(file, args, options, callback) }
+      finally { f.unitFacts.set(unit, original) }
+    }) as typeof execFile)
+    const operation = supervisor.run(f.record, 'activate')
+    if (queued) {
+      await expect(operation).resolves.toMatchObject({ state: 'active' })
+      expect(sql.phases).toEqual(['prepared', 'dispatching', 'confirmed', 'retired'])
+    } else {
+      await expect(operation).rejects.toThrow('OUTCOME_UNKNOWN')
+      expect(sql.phases).toEqual(['prepared', 'dispatching'])
+    }
+    expect(captured).toBe(true)
+    expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(1)
+  })
+
   it('does not launch after the SQLite dispatching write fails', async () => {
     const f = fixture(), sql = sqliteFixtureStore();sql.fail('dispatching')
     await expect(f.open(sql.store).run(f.record, 'activate')).rejects.toThrow('SERVICE_UNAVAILABLE')
@@ -461,8 +490,13 @@ describe('durable bounded native resource supervisor', () => {
     expect(f.commands.filter(call=>call.file==='/usr/bin/systemd-run')).toHaveLength(1)
   })
 
-  it.each([false, true])('waits for an already dispatched helper before retiring a prepared work reclaim, original changed %s', async changed => {
-    const f = fixture('reclaim'), control = f.control()
+  it.each([
+    { kind: 'reclaim', changed: false, recoverFirst: false },
+    { kind: 'reclaim', changed: true, recoverFirst: false },
+    { kind: 'activate', changed: false, recoverFirst: false },
+    { kind: 'activate', changed: false, recoverFirst: true },
+  ] as const)('waits for an original helper before prepared $kind (changed $changed, after recovery $recoverFirst)', async ({ kind, changed, recoverFirst }) => {
+    const f = fixture(kind), control = f.control()
     f.policy.max_in_flight = 2
     f.files.set(control.group + '/memory.current', String(control.slot.parent.memory_bytes + 4096))
     let release: (() => void) | undefined
@@ -476,30 +510,38 @@ describe('durable bounded native resource supervisor', () => {
       }
       execute(file, args, options, callback)
     }) as typeof execFile)
+    let originalWork: Promise<void> | undefined
+    const startOriginal = async () => {
+      originalWork = supervisor.prepareControl(control.slot.baseline_id)
+      await vi.waitFor(() => expect(release).toBeTypeOf('function'))
+    }
     const objects = {
-      inventory: vi.fn(), verify: vi.fn(async () => {}), recoverIdleHelperCache: vi.fn(async () => false),
+      inventory: vi.fn(), verify: vi.fn(async () => {}),
+      recoverIdleHelperCache: vi.fn(async () => {
+        await startOriginal()
+        return true
+      }),
       verifyHelperLaunch: vi.fn((pending: readonly string[]) => {
-        if (pending.length) throw new ExecutionControlError('CAPACITY_WAIT')
+        if (pending.length || recoverFirst && !originalWork && !release) throw new ExecutionControlError('CAPACITY_WAIT')
       }),
     }
     const supervisor = f.open(undefined, objects as unknown as LinuxExecutionObjectCapacity)
-    const inFlight = supervisor.prepareControl(control.slot.baseline_id)
-    await vi.waitFor(() => expect(release).toBeTypeOf('function'))
-    const stopping = supervisor.run(f.record, 'reclaim').catch(error => error)
+    if (!recoverFirst) await startOriginal()
+    const prepared = supervisor.run(f.record, kind).catch(error => error)
     try {
-      await vi.waitFor(() => expect(objects.verifyHelperLaunch).toHaveBeenCalledTimes(2))
+      await vi.waitFor(() => expect(objects.verifyHelperLaunch).toHaveBeenCalledTimes(recoverFirst ? 3 : 2))
       expect(f.json(f.dispatchFile).phase).toBe('prepared')
-      expect(objects.recoverIdleHelperCache).not.toHaveBeenCalled()
+      expect(objects.recoverIdleHelperCache).toHaveBeenCalledTimes(recoverFirst ? 1 : 0)
       expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(0)
       if (changed) f.slot.lease!.lease_id = 'c0000000-0000-4000-8000-000000000002'
     } finally {
-      release!()
-      await inFlight
+      release?.()
+      await originalWork
     }
-    const result = await stopping
+    const result = await prepared
     if (changed) expect(result).toHaveProperty('code', 'OUTCOME_UNKNOWN')
     else {
-      expect(result).toMatchObject({ state: 'sealed' })
+      expect(result).toMatchObject({ state: kind === 'reclaim' ? 'sealed' : 'active' })
       expect(f.json(f.dispatchFile).phase).toBe('retired')
     }
     expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(changed ? 1 : 2)

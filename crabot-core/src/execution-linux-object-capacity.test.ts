@@ -5,7 +5,7 @@ import { LinuxExecutionObjectCapacity } from './execution-linux-object-capacity.
 import type { LinuxExecutionObjectCapacityProfile } from './execution-linux-object-types.js'
 
 vi.mock('node:child_process',()=>({execFile:vi.fn(),execFileSync:vi.fn()}))
-afterEach(()=>{vi.restoreAllMocks()})
+afterEach(()=>{vi.useRealTimers();vi.restoreAllMocks()})
 function fixture() {
   vi.spyOn(process,'platform','get').mockReturnValue('linux');vi.spyOn(process,'getuid').mockReturnValue(0)
   const state='/var/lib/crabot-object-fixture',boot='b0000000-0000-4000-8000-000000000001'
@@ -153,6 +153,35 @@ describe('bounded Linux object capacity',()=>{
     f.stats(role,1,5)
     await expect(f.capacity.recoverIdleHelperCache([])).resolves.toBe(false)
     expect(open).not.toHaveBeenCalled()
+  })
+  it.each([true, false])('performs at most two spaced cache writes when the first leaves insufficient room, recovered %s', async recovered => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'performance'] })
+    const f = fixture(), role = f.profile.helpers
+    const group = '/sys/fs/cgroup' + role.cgroup_path
+    role.max_descendants = 4
+    f.save()
+    f.files.set(group + '/cgroup.max.descendants', '4')
+    f.files.set(group + '/cgroup.events', 'populated 0\nfrozen 0')
+    f.stats(role, 0, 2)
+    const writeTimes: number[] = []
+    const write = vi.fn(async (bytes: Buffer) => {
+      expect(bytes).toEqual(Buffer.from('262144'))
+      writeTimes.push(performance.now())
+      if (recovered) f.stats(role, 0, writeTimes.length === 1 ? 1 : 0)
+      throw Object.assign(new Error('partial reclaim'), { code: 'EAGAIN' })
+    })
+    const handle = { write, close: vi.fn(async () => {}), stat: vi.fn(async () => ({ isFile: () => true, uid: 0, mode: 0o100200 })) }
+    const open = vi.spyOn(fs.promises, 'open').mockResolvedValue(handle as unknown as Awaited<ReturnType<typeof fs.promises.open>>)
+    const recovery = f.capacity.recoverIdleHelperCache([])
+    await vi.runAllTimersAsync()
+    await expect(recovery).resolves.toBe(recovered)
+    expect(open).toHaveBeenCalledTimes(2)
+    expect(handle.close).toHaveBeenCalledTimes(2)
+    expect(writeTimes[1] - writeTimes[0]).toBeGreaterThanOrEqual(1000)
+    if (recovered) {
+      vi.spyOn(fs, 'existsSync').mockReturnValue(false)
+      expect(() => f.capacity.verifyHelperLaunch(['crabot-resource-' + 'c'.repeat(32) + '.service'])).not.toThrow()
+    } else expect(() => f.capacity.verifyHelperLaunch([])).toThrow('CAPACITY_WAIT')
   })
   it('closes the cache file without writing if the file is not root protected',async()=>{
     const f=fixture(),role=f.profile.helpers

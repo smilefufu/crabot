@@ -475,7 +475,7 @@ export class LinuxExecutionResourceSupervisor {
             break
           } catch (error) {
             if (!(error instanceof ExecutionControlError) || error.code !== 'CAPACITY_WAIT') throw error
-            if (request.kind === 'reclaim' && active.length && !waited && !recovered) {
+            if (active.length && !waited) {
               waited = true
               if (!await this.waitForHelperRetirement(active)) throw error
             } else {
@@ -561,11 +561,12 @@ export class LinuxExecutionResourceSupervisor {
 
   private finished(facts: Map<string, string>, request: HelperRequest): boolean {
     this.transient(facts, request.helper.unit)
-    if (!/^[a-f0-9]{32}$/.test(facts.get('InvocationID') ?? '') || facts.get('Type') !== 'oneshot' || facts.get('RemainAfterExit') !== 'yes'
+    if (facts.get('Type') !== 'oneshot' || facts.get('RemainAfterExit') !== 'yes'
       || facts.get('Restart') !== 'no' || facts.get('MemoryMax') !== String(request.helper.memory_bytes)
       || facts.get('MemorySwapMax') !== '0' || facts.get('TasksMax') !== String(request.helper.pids)) return unknown()
     if (facts.get('Job') !== '' || !['exited', 'failed'].includes(facts.get('SubState') ?? '')) return false
-    if (!['1', '2', '3'].includes(facts.get('ExecMainCode') ?? '') || !/^[1-9][0-9]*$/.test(facts.get('ExecMainPID') ?? '')
+    if (!/^[a-f0-9]{32}$/.test(facts.get('InvocationID') ?? '') || !['1', '2', '3'].includes(facts.get('ExecMainCode') ?? '')
+      || !/^[1-9][0-9]*$/.test(facts.get('ExecMainPID') ?? '')
       || Number(facts.get('ExecMainPID')) < 2 || !/^[0-9]+$/.test(facts.get('ExecMainStatus') ?? '')
       || Number(facts.get('ExecMainStatus')) > 255 || !serviceResults.includes(facts.get('Result') ?? '')) return unknown()
     const own = '/sys/fs/cgroup' + request.helper.cgroup_path
