@@ -254,7 +254,7 @@ exec ${paneCommand}
   }
 
   async sendKeys(name: string, keys: string[]): Promise<void> {
-    await this.run(['send-keys', '-t', name, ...keys])
+    await this.run(['send-keys', '-t', name, ...(this.privateScope ? ['--'] : []), ...keys])
   }
 
   async isAlive(name: string): Promise<boolean> {

@@ -132,6 +132,11 @@ async function run(input: Readable, output: Writable): Promise<number> {
         }
         const carrier = await originalCarrier(terminal)
         const alive = carrier !== null && !carrier.dead
+        if (request.operation === 'readiness') {
+          const readiness = alive ? await terminal.driver.getPasteReadiness(terminal.session) : { state: 'unknown' as const }
+          await send({ id, ok: true, result: { readiness } })
+          continue
+        }
         if (request.operation === 'read') {
           const capture = alive ? await terminal.driver.capturePane(name) : undefined
           const viewport = { text: capture?.text ?? '', styled_text: capture?.styled_text ?? '',
@@ -147,6 +152,7 @@ async function run(input: Readable, output: Writable): Promise<number> {
           continue
         }
         if (request.operation === 'paste') await terminal.driver.pasteText(name, request.text)
+        else if (request.operation === 'keys') await terminal.driver.sendKeys(name, request.keys)
         else await terminal.driver.sendKeys(name, [request.operation === 'enter' ? 'Enter' : 'C-c'])
         await send({ id, ok: true, result: { accepted: true } })
       } catch (failure) {

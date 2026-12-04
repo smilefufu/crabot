@@ -9,8 +9,8 @@ import {
 import { parseExecutionWorkloadRequest } from './execution-workload.js'
 
 export type AgentWorkerTerminalCommand =
-  | { operation: 'read' | 'enter' | 'interrupt' }
-  | Extract<ExecutionTerminalOperation, { operation: 'paste' }>
+  | { operation: 'read' | 'readiness' | 'enter' | 'interrupt' }
+  | Extract<ExecutionTerminalOperation, { operation: 'paste' | 'keys' }>
 
 export type AgentWorkerTerminalRequest =
   | { operation: 'open'; incarnation_id: string; executor: 'codex' | 'claude-code'; task_workspace: ExecutionTaskWorkspaceBinding;
@@ -63,11 +63,14 @@ export function parseAgentWorkerTerminalRequest(value: unknown): AgentWorkerTerm
     const validated = parseExecutionTerminalRequest(Buffer.from(JSON.stringify({ id: 1, ...command })))
     switch (validated.operation) {
       case 'read':
+      case 'readiness':
       case 'enter':
       case 'interrupt':
         return { operation: 'command', terminal_id, command: { operation: validated.operation } }
       case 'paste':
         return { operation: 'command', terminal_id, command: { operation: 'paste', text: validated.text } }
+      case 'keys':
+        return { operation: 'command', terminal_id, command: { operation: 'keys', keys: validated.keys } }
       default: return invalid()
     }
   } catch { return invalid() }

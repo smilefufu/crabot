@@ -163,6 +163,21 @@ describe.skipIf(process.platform === 'win32' || !hasTmuxBinary())('TmuxDriver', 
     await expect(new TmuxDriver({ tmuxBin: 'definitely-not-a-real-tmux-binary' }).available()).resolves.toBe(false)
   })
 
+  it('passes a literal dash to a scoped terminal as one key', async () => {
+    const privateDriver = new TmuxDriver({ privateScope: { socketPath: path.join(tempDir, 'scoped.sock'), libraryPath: '' } })
+    const program = "process.stdin.setRawMode(true);process.stdout.write('ready\\r\\n');" +
+      "process.stdin.on('data',bytes=>process.stdout.write('key:'+bytes.toString('hex')+'\\r\\n'));process.stdin.resume()"
+    const endpoint = await privateDriver.newSession({ name: sessionName, cwd: tempDir, argv: [process.execPath, '-e', program] })
+    try {
+      await waitFor(async () => (await privateDriver.capturePane(sessionName)).text.includes('ready'))
+      await privateDriver.sendKeys(sessionName, ['-'])
+      await waitFor(async () => /^key:2d$/m.test((await privateDriver.capturePane(sessionName)).text))
+    } finally {
+      await privateDriver.killSession(sessionName)
+      await removeTmuxControlEndpoint(endpoint)
+    }
+  })
+
   it('实时画面由 capture-pane 读取，且不含 ANSI 转义序列', async () => {
     await driver.newSession({
       name: sessionName,

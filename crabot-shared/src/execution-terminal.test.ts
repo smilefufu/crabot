@@ -63,3 +63,18 @@ test('private worker runtime accepts only a bounded directory identity', () => {
     { device: '2', inode: '1', owner: 0 }, { device: '2', inode: '1', path: '/home/other' },
   ]) assert.equal(isExecutionWorkerRuntimeBinding(value), false)
 })
+
+test('terminal controls preserve the existing key grammar and original paste readiness', () => {
+  const request = { id: 4, operation: 'keys', keys: ['Tab', 'Escape', '1', 'Enter', 'C-c'] }
+  const bytes = (value: unknown) => Buffer.from(JSON.stringify(value))
+  assert.deepEqual(parseExecutionTerminalRequest(bytes(request)), request)
+  for (const keys of [[], Array(17).fill('Tab'), ['open a file'], ['-t'], ['\x1b'], ['F25']]) {
+    assert.throws(() => parseExecutionTerminalRequest(bytes({ ...request, keys })), /INVALID_REQUEST/)
+  }
+  const readiness = { id: 5, operation: 'readiness' as const }
+  const reply = { id: 5, ok: true, result: { readiness: { state: 'ready', observed_at: '2026-12-04T01:20:00.000Z' } } }
+  assert.deepEqual(parseExecutionTerminalResponse(bytes(reply), readiness), reply)
+  assert.throws(() => parseExecutionTerminalResponse(bytes({ ...reply, result: { readiness: {
+    state: 'ready', observed_at: 'some timestamp',
+  } } }), readiness), /INVALID_REQUEST/)
+})

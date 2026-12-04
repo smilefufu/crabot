@@ -1,11 +1,13 @@
 import type { Readable } from 'node:stream'
 import { TextDecoder } from 'node:util'
 import { EXECUTION_WORKLOAD_MAX_BODY_BYTES, parseExecutionWorkloadRequest, type ExecutionWorkloadRequest } from './execution-workload.js'
+import { isTerminalControlKey } from './terminal-control-key.js'
 
 export type ExecutionTerminalOperation =
   | { operation: 'start'; workload: Extract<ExecutionWorkloadRequest, { version: 1 }> }
-  | { operation: 'read' | 'enter' | 'interrupt' | 'stop' }
+  | { operation: 'read' | 'readiness' | 'enter' | 'interrupt' | 'stop' }
   | { operation: 'paste'; text: string }
+  | { operation: 'keys'; keys: string[] }
 
 export type ExecutionTerminalRequest = { id: number } & ExecutionTerminalOperation
 
@@ -21,9 +23,14 @@ export interface ExecutionTerminalViewport {
   alive: boolean
 }
 
+export interface ExecutionTerminalReadiness {
+  state: 'ready' | 'not_ready' | 'unknown'
+  observed_at?: string
+}
+
 export type ExecutionTerminalResponse = { id: number } & (
   | { ok: true; result: { started: true } | { viewport: ExecutionTerminalViewport }
-      | { accepted: true } | { retired: true } }
+      | { readiness: ExecutionTerminalReadiness } | { accepted: true } | { retired: true } }
   | { ok: false; error: 'INVALID_REQUEST' | 'NOT_READY' | 'OUTCOME_UNKNOWN' }
 )
 
@@ -58,7 +65,14 @@ export function parseExecutionTerminalRequest(bytes: Buffer): ExecutionTerminalR
           || Buffer.from(text).toString('utf8') !== text) throw invalid()
         return { id, operation: 'paste', text }
       }
+      case 'keys': {
+        const values = input.keys
+        if (keys !== 'id,keys,operation' || !Array.isArray(values) || values.length < 1 || values.length > 16
+          || !values.every(isTerminalControlKey)) throw invalid()
+        return { id, operation: 'keys', keys: [...values] }
+      }
       case 'read':
+      case 'readiness':
       case 'enter':
       case 'interrupt':
       case 'stop':
@@ -87,6 +101,15 @@ export function parseExecutionTerminalResponse(bytes: Buffer, request: Execution
         || !isCoordinate(cursor.x) || !isCoordinate(cursor.y)) throw invalid()
       return { id: request.id, ok: true, result: { viewport: { text, styled_text, cursor: { x: cursor.x, y: cursor.y }, alive } } }
     }
+    if (request.operation === 'readiness') {
+      if (!fields(result, 'readiness')) throw invalid()
+      const value = result.readiness
+      if (!fields(value, 'state') && !fields(value, 'observed_at,state')) throw invalid()
+      const { state, observed_at } = value
+      if ((state !== 'ready' && state !== 'not_ready' && state !== 'unknown')
+        || ('observed_at' in value && (typeof observed_at !== 'string' || !isObservedTime(observed_at)))) throw invalid()
+      return { id: request.id, ok: true, result: { readiness: { state, ...(typeof observed_at === 'string' ? { observed_at } : {}) } } }
+    }
     const field = request.operation === 'start' ? 'started' : request.operation === 'stop' ? 'retired' : 'accepted'
     if (!fields(result, field) || result[field] !== true) throw invalid()
     if (field === 'started') return { id: request.id, ok: true, result: { started: true } }
@@ -106,6 +129,11 @@ function fields(value: unknown, expected: string): value is Record<string, unkno
 
 function isCoordinate(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+function isObservedTime(value: string): boolean {
+  const time = Date.parse(value)
+  return Number.isFinite(time) && new Date(time).toISOString() === value
 }
 
 export function encodeExecutionTerminalFrame(value: ExecutionTerminalRequest | ExecutionTerminalResponse): Buffer {
