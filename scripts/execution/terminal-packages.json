@@ -1,0 +1,49 @@
+{
+  "in_release_sha256": "bfacad4ca61899ce20d4a0d439f29339f66541561b67506364efb88e27dee870",
+  "index_sha256": {
+    "amd64": "be3d7d96a040eda0505c1808cccc67f183bbc05dff0842c50f88e6c396557412",
+    "arm64": "5b9a010e6730e4019e90fcb81c92ad59f061955890d691b7d111637d3f8d3dab"
+  },
+  "packages": {
+    "arm64": {
+      "libevent-core-2.1-7t64": {
+        "version": "2.1.13-stable-1~deb13u1",
+        "source": "pool/main/libe/libevent/libevent-core-2.1-7t64_2.1.13-stable-1~deb13u1_arm64.deb",
+        "bytes": 126560,
+        "sha256": "6e278da8ab4c1b4e15689483a0727f76146d7b9d9b11df4cd53f90034a649517"
+      },
+      "libjemalloc2": {
+        "version": "5.3.0-3",
+        "source": "pool/main/j/jemalloc/libjemalloc2_5.3.0-3_arm64.deb",
+        "bytes": 216460,
+        "sha256": "437c48a6d591579bc812fc583ff0f28ac34a7d5c36b7d4e9f4f8809650430f3e"
+      },
+      "tmux": {
+        "version": "3.5a-3",
+        "source": "pool/main/t/tmux/tmux_3.5a-3_arm64.deb",
+        "bytes": 454600,
+        "sha256": "835d23b320f5d0457f7a695d90d1c5cca5c2b4a6481fa28b06ad14b18dcabff2"
+      }
+    },
+    "amd64": {
+      "libevent-core-2.1-7t64": {
+        "version": "2.1.13-stable-1~deb13u1",
+        "source": "pool/main/libe/libevent/libevent-core-2.1-7t64_2.1.13-stable-1~deb13u1_amd64.deb",
+        "bytes": 132868,
+        "sha256": "faa7d20cc8fa05ac3b0497065fa60bc920eacd3711ff039649d43a7aa34421ce"
+      },
+      "libjemalloc2": {
+        "version": "5.3.0-3",
+        "source": "pool/main/j/jemalloc/libjemalloc2_5.3.0-3_amd64.deb",
+        "bytes": 274324,
+        "sha256": "e7d64919e620e8ea46960104efe1e9c977d751e5b610a5d89b0b51aeae9530d7"
+      },
+      "tmux": {
+        "version": "3.5a-3",
+        "source": "pool/main/t/tmux/tmux_3.5a-3_amd64.deb",
+        "bytes": 490296,
+        "sha256": "e6b6aa51780044e2c4a0e618c33f832b70ec80caa30303e6c254a0c851b5af78"
+      }
+    }
+  }
+}

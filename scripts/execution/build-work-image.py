@@ -13,10 +13,11 @@ import tarfile
 
 PREFIX = 'opt/crabot-runtime'
 LINUX_ARCHES = {'aarch64': ('arm64', 'arm64'), 'x86_64': ('x64', 'amd64')}
-DISPLAY_ARCHES = {'arm64': ('aarch64-linux-gnu', 183), 'amd64': ('x86_64-linux-gnu', 62)}
+DEBIAN_ARCHES = {'arm64': ('aarch64-linux-gnu', 183), 'amd64': ('x86_64-linux-gnu', 62)}
 X11_PROGRAMS = ('usr/bin/Xvfb', 'usr/bin/xkbcomp')
 TIGERVNC_PROGRAMS = ('usr/bin/X0tigervnc', 'usr/bin/tigervncpasswd')
 TIGERVNC_PREFIX = PREFIX + '/tigervnc'
+TMUX_PREFIX = PREFIX + '/tmux'
 
 
 def checksum(file):
@@ -55,9 +56,22 @@ def add_runtime_launcher(tar, alias, target):
     add(tar, alias, data=f'#!/bin/sh\nexec {command} "$@"\n'.encode(), mode=0o755)
 
 
+def open_debian_package(directory, record, package, purpose):
+    archive = directory / PurePosixPath(record['source']).name
+    with archive.open('rb') as src:
+        data = src.read(record['bytes'] + 1)
+    if len(data) != record['bytes'] or hashlib.sha256(data).hexdigest() != record['sha256']:
+        raise ValueError(f'fixed {purpose} package checksum failed: {package}')
+    # This is a host tool, even when the builder runs under bundled Python.
+    unpacked = subprocess.run(['/usr/bin/dpkg-deb', '--fsys-tarfile', '-'], input=data,
+                              capture_output=True, timeout=30, check=True,
+                              env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}).stdout
+    return tarfile.open(fileobj=io.BytesIO(unpacked), mode='r:')
+
+
 def display_files(directory, architecture):
     packages = json.loads(Path(__file__).with_name('display-packages.json').read_bytes())['packages'][architecture]
-    triplet, machine = DISPLAY_ARCHES[architecture]
+    triplet, machine = DEBIAN_ARCHES[architecture]
     entries = {}
     total = 0
     for package, record in sorted(packages.items()):
@@ -66,17 +80,8 @@ def display_files(directory, architecture):
             raise ValueError(f'invalid display package component: {package}')
         tigervnc = component == 'tigervnc'
         programs = TIGERVNC_PROGRAMS if tigervnc else X11_PROGRAMS
-        archive = directory / PurePosixPath(record['source']).name
-        with archive.open('rb') as src:
-            data = src.read(record['bytes'] + 1)
-        if len(data) != record['bytes'] or hashlib.sha256(data).hexdigest() != record['sha256']:
-            raise ValueError(f'fixed display package checksum failed: {package}')
-        # Use the host package tool with host libraries, including from the bundled Python launcher.
-        unpacked = subprocess.run(['/usr/bin/dpkg-deb', '--fsys-tarfile', '-'], input=data,
-                                  capture_output=True, timeout=30, check=True,
-                                  env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}).stdout
         notice = 'usr/share/doc/' + package + '/copyright'
-        with tarfile.open(fileobj=io.BytesIO(unpacked), mode='r:') as deb:
+        with open_debian_package(directory, record, package, 'display') as deb:
             for member in deb:
                 name = member.name.removeprefix('./')
                 path = PurePosixPath(name)
@@ -117,7 +122,56 @@ def display_files(directory, architecture):
     return entries
 
 
-def build(core, base_archive, output, display_packages):
+def terminal_files(directory, architecture):
+    packages = json.loads(Path(__file__).with_name('terminal-packages.json').read_bytes())['packages'][architecture]
+    triplet, machine = DEBIAN_ARCHES[architecture]
+    lib = f'usr/lib/{triplet}/'
+    event = 'libevent_core-2.1.so.7.0.2'
+    event_alias = 'libevent_core-2.1.so.7'
+    jemalloc = 'libjemalloc.so.2'
+    assets = {
+        'tmux': {'usr/bin/tmux': ('bin/tmux', 0o755)},
+        'libevent-core-2.1-7t64': {lib + event: ('lib/' + event, 0o644),
+                                lib + event_alias: ('lib/' + event_alias, 0o777)},
+        'libjemalloc2': {lib + jemalloc: ('lib/' + jemalloc, 0o644)},
+    }
+    if packages.keys() != assets.keys():
+        raise ValueError('missing fixed terminal packages')
+    entries = {}
+    total = 0
+    for package, paths in assets.items():
+        notice = f'usr/share/doc/{package}/copyright'
+        expected = {name: (TMUX_PREFIX + '/' + target, mode) for name, (target, mode) in paths.items()}
+        expected[notice] = (notice, 0o644)
+        pending = set(expected)
+        with open_debian_package(directory, packages[package], package, 'terminal') as deb:
+            for member in deb:
+                name = member.name.removeprefix('./')
+                if name not in expected:
+                    continue
+                target, mode = expected[name]
+                if name not in pending or member.mode != mode:
+                    raise ValueError(f'invalid terminal material: {name}')
+                pending.remove(name)
+                if name == lib + event_alias and member.issym() and member.linkname == event:
+                    entries[target] = {'link': event, 'mode': mode}
+                elif name != lib + event_alias and member.isfile():
+                    total += member.size
+                    if total > 8 * 1024**2:
+                        raise ValueError('fixed terminal material exceeds its build limit')
+                    value = deb.extractfile(member).read()
+                    if name != notice and (len(value) < 20 or not value.startswith(b'\x7fELF\x02\x01')
+                                           or int.from_bytes(value[18:20], 'little') != machine):
+                        raise ValueError(f'invalid native terminal material: {name}')
+                    entries[target] = {'data': value, 'mode': mode}
+                else:
+                    raise ValueError(f'invalid terminal material: {name}')
+        if pending:
+            raise ValueError(f'missing terminal material: {package}')
+    return entries
+
+
+def build(core, base_archive, output, display_packages, terminal_packages=None):
     host = os.uname()
     if host.sysname != 'Linux' or host.machine not in LINUX_ARCHES:
         raise ValueError('work image requires a native supported Linux architecture')
@@ -145,12 +199,17 @@ def build(core, base_archive, output, display_packages):
                 raise ValueError('Core link changed or escaped during image preparation')
         else:
             raise ValueError('unsupported Core entry')
-    display = display_files(display_packages, image_arch)
+    native_payload = display_files(display_packages, image_arch)
+    if terminal_packages is not None:
+        terminal = terminal_files(terminal_packages, image_arch)
+        if native_payload.keys() & terminal.keys():
+            raise ValueError('native image material path conflict')
+        native_payload.update(terminal)
     layer = output.with_suffix('.layer.tar')
     with layer.open('xb') as stream, tarfile.open(fileobj=stream, mode='w', format=tarfile.PAX_FORMAT) as tar:
         directories = {'opt', PREFIX, PREFIX + '/bin', 'usr', 'usr/bin'}
         payload_paths = [PREFIX + '/' + name for name in files]
-        payload_paths.extend(display)
+        payload_paths.extend(native_payload)
         for name in payload_paths:
             directory = PurePosixPath(name).parent
             while str(directory) != '.':
@@ -160,7 +219,7 @@ def build(core, base_archive, output, display_packages):
             add(tar, directory, directory=True, mode=0o755)
         for name, value in sorted(files.items()):
             add(tar, PREFIX + '/' + name, **({'file': core / name, 'mode': value['mode']} if value['type'] == 'file' else {'link': value['target']}))
-        for name, entry in sorted(display.items()):
+        for name, entry in sorted(native_payload.items()):
             add(tar, name, **entry)
         for name, target in runtime['executables'].items():
             safe_name(target)
@@ -228,8 +287,10 @@ if __name__ == '__main__':
     parser.add_argument('--core', type=Path, required=True)
     parser.add_argument('--base', type=Path, required=True)
     parser.add_argument('--display-packages', type=Path, required=True)
+    parser.add_argument('--terminal-packages', type=Path)
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
     result = build(args.core.resolve(strict=True), args.base.resolve(strict=True), args.out.absolute(),
-                   args.display_packages.resolve(strict=True))
+                   args.display_packages.resolve(strict=True),
+                   args.terminal_packages.resolve(strict=True) if args.terminal_packages is not None else None)
     print(json.dumps(result, separators=(',', ':')))
