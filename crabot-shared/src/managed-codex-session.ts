@@ -54,3 +54,57 @@ export function parseManagedCodexRequest(bytes: Buffer): ManagedCodexRequest {
   } catch { throw invalid() }
   throw invalid()
 }
+
+export function parseManagedCodexResponse(bytes: Buffer, request: ManagedCodexRequest): ManagedCodexResponse {
+  const invalid = () => new Error('INVALID_REQUEST')
+  try {
+    const frame = decodeExecutionFrameBody(bytes)
+    if (exactFields(frame, 'error,id,ok') && frame.id === request.id && frame.ok === false
+      && (frame.error === 'INVALID_REQUEST' || frame.error === 'NOT_READY' || frame.error === 'OUTCOME_UNKNOWN')) {
+      return { id: request.id, ok: false, error: frame.error }
+    }
+    if (!exactFields(frame, 'id,ok,result') || frame.id !== request.id || frame.ok !== true) throw invalid()
+    const value = frame.result
+    switch (request.operation) {
+      case 'open':
+        if (exactFields(value, 'thread_id') && isManagedCodexId(value.thread_id)) {
+          return { id: request.id, ok: true, result: { thread_id: value.thread_id } }
+        }
+        break
+      case 'submit':
+        if (exactFields(value, 'turn_id') && isManagedCodexId(value.turn_id)) {
+          return { id: request.id, ok: true, result: { turn_id: value.turn_id } }
+        }
+        break
+      case 'observe':
+        if (exactFields(value, 'observation') && isManagedCodexObservation(value.observation)) {
+          return { id: request.id, ok: true, result: { observation: value.observation } }
+        }
+        break
+      case 'retire':
+        if (exactFields(value, 'retired') && value.retired === true) return { id: request.id, ok: true, result: { retired: true } }
+        break
+      case 'answer':
+      case 'interrupt':
+        if (exactFields(value, 'accepted') && value.accepted === true) return { id: request.id, ok: true, result: { accepted: true } }
+        break
+    }
+  } catch { throw invalid() }
+  throw invalid()
+}
+
+function exactFields(value: unknown, fields: string): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).sort().join(',') === fields
+}
+
+function isManagedCodexObservation(value: unknown): value is ManagedCodexObservation {
+  if (!exactFields(value, 'approval,output,turn') || typeof value.output !== 'string' || Buffer.byteLength(value.output) > 4000
+    || Buffer.from(value.output).toString('utf8') !== value.output) return false
+  const { approval, turn } = value
+  if (turn !== null && (!exactFields(turn, 'id,status') || !isManagedCodexId(turn.id)
+    || typeof turn.status !== 'string' || !['running', 'completed', 'failed', 'interrupted'].includes(turn.status))) return false
+  return approval === null || (turn !== null && turn.status === 'running'
+    && exactFields(approval, 'command,id') && isManagedCodexId(approval.id)
+    && typeof approval.command === 'string' && approval.command.length > 0 && Buffer.byteLength(approval.command) <= 2000
+    && !/[\u0000-\u001f\u007f]/u.test(approval.command) && Buffer.from(approval.command).toString('utf8') === approval.command)
+}

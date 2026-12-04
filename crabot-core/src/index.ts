@@ -232,6 +232,7 @@ export interface ModuleManagerOptions {
   agentBuiltinShellBroker?: import('./execution-agent-builtin-shell-broker.js').ExecutionAgentBuiltinShellBroker
   agentBuiltinFileBroker?: import('./execution-agent-builtin-file-broker.js').ExecutionAgentBuiltinFileBroker
   agentWorkerTerminalBroker?: import('./execution-agent-worker-terminal-broker.js').ExecutionAgentWorkerTerminalBroker
+  agentManagedCodexBroker?: import('./execution-agent-managed-codex-broker.js').ExecutionAgentManagedCodexBroker
 }
 
 // Internal maintenance observations; not an RPC payload or a global exit receipt.
@@ -481,6 +482,7 @@ export class ModuleManager {
   private readonly agentBuiltinShellBroker?: import('./execution-agent-builtin-shell-broker.js').ExecutionAgentBuiltinShellBroker
   private readonly agentBuiltinFileBroker?: import('./execution-agent-builtin-file-broker.js').ExecutionAgentBuiltinFileBroker
   private readonly agentWorkerTerminalBroker?: import('./execution-agent-worker-terminal-broker.js').ExecutionAgentWorkerTerminalBroker
+  private readonly agentManagedCodexBroker?: import('./execution-agent-managed-codex-broker.js').ExecutionAgentManagedCodexBroker
 
   constructor(
     config: Partial<ModuleManagerConfig> = {},
@@ -499,6 +501,7 @@ export class ModuleManager {
     this.agentBuiltinShellBroker = options.agentBuiltinShellBroker
     this.agentBuiltinFileBroker = options.agentBuiltinFileBroker
     this.agentWorkerTerminalBroker = options.agentWorkerTerminalBroker
+    this.agentManagedCodexBroker = options.agentManagedCodexBroker
     if (this.config.hotplug_allowed_types.includes('agent')) {
       throw new Error('Invalid Module Manager config: hotplug_allowed_types must not contain reserved type "agent"')
     }
@@ -550,6 +553,7 @@ export class ModuleManager {
     this.registerMethod('agent_builtin_shell', this.handleAgentBuiltinShell.bind(this))
     this.registerMethod('agent_builtin_file', this.handleAgentBuiltinFile.bind(this))
     this.registerMethod('agent_worker_terminal', this.handleAgentWorkerTerminal.bind(this))
+    this.registerMethod('agent_managed_codex_session', this.handleAgentManagedCodexSession.bind(this))
     this.registerMethod('verify_voice_runtime', this.handleVerifyVoiceRuntime.bind(this))
     this.registerMethod('register_voice_runtime', this.handleRegisterVoiceRuntime.bind(this))
     this.registerMethod('complete_core_agent_cutover', this.handleCompleteCoreAgentCutover.bind(this))
@@ -702,7 +706,7 @@ export class ModuleManager {
       return handler(call.params, { authorizationBearer: call.metadata?.authorizationBearer,
         ...(runtimeChild && (call.method === 'agent_mcp' || call.method === 'agent_schedule_script' || call.method === 'agent_builtin_shell'
           || call.method === 'agent_builtin_file' || call.method === 'agent_worker_terminal' || call.method === 'get_execution_protection_status'
-          || call.method === 'managed_desktop') ? { runtimeChild } : {}),
+          || call.method === 'agent_managed_codex_session' || call.method === 'managed_desktop') ? { runtimeChild } : {}),
       })
     }
     const runtime = Array.from(this.modules.values()).find(module => module.port === call.target)
@@ -803,7 +807,7 @@ export class ModuleManager {
       )),
     )
     await Promise.all([this.agentMcpDomains?.drain(), this.agentScheduleBroker?.drain(), this.agentBuiltinShellBroker?.drain(),
-      this.agentBuiltinFileBroker?.drain(), this.agentWorkerTerminalBroker?.drain()])
+      this.agentBuiltinFileBroker?.drain(), this.agentWorkerTerminalBroker?.drain(), this.agentManagedCodexBroker?.drain()])
 
     await this.localControl?.close()
     this.localControl = undefined
@@ -1017,6 +1021,13 @@ export class ModuleManager {
     const { state, current, workAllowed } = this.agentExecutionCaller(context)
     const broker = this.agentWorkerTerminalBroker
     if (!broker) throw new RuntimeRpcError('NOT_READY', '工作域终端未就绪。')
+    return broker.call(state, params, current, workAllowed)
+  }
+
+  private async handleAgentManagedCodexSession(params: unknown, context?: RpcHandlerContext): Promise<import('crabot-shared/dist/agent-managed-codex-session.js').AgentManagedCodexSessionResult> {
+    const { state, current, workAllowed } = this.agentExecutionCaller(context)
+    const broker = this.agentManagedCodexBroker
+    if (!broker) throw new RuntimeRpcError('NOT_READY', '受管 Codex 暂未就绪。')
     return broker.call(state, params, current, workAllowed)
   }
 
@@ -5351,7 +5362,7 @@ export class ModuleManager {
     }
     this.childStates.set(proc, childState)
     if ((this.agentMcpBroker && (moduleId === 'crabot-agent' || moduleId === 'admin-web'))
-      || (this.agentWorkerTerminalBroker && moduleId === 'crabot-agent')) {
+      || ((this.agentWorkerTerminalBroker || this.agentManagedCodexBroker) && moduleId === 'crabot-agent')) {
       try {
         const identity = require('../../scripts/lib/process-identity.cjs').inspectProcess(proc.pid)
         if (identity?.parent === process.pid) childState.mcpIdentity = Object.freeze({ ...identity })
@@ -5693,6 +5704,7 @@ export class ModuleManager {
       this.agentBuiltinShellBroker?.revokeOwner(state)
       this.agentBuiltinFileBroker?.revokeOwner(state)
       this.agentWorkerTerminalBroker?.revokeOwner(state)
+      this.agentManagedCodexBroker?.revokeOwner(state)
     }
     const cutover = this.cutoverBearers.get(state.moduleId)
     if (cutover && cutover.child === state.child) cutover.revoked = true

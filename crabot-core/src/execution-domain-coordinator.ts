@@ -5,6 +5,7 @@ import type { ExecutionResourceCommitment, ExecutionResourceVector } from './exe
 import type { ExecutionResourceLedger } from './execution-resource-ledger.js'
 import type { ExecutionDomainRegistry } from './execution-domain-registry.js'
 import { ExecutionResourceAdmission } from './execution-resource-admission.js'
+import { managedCodexWorkerPrefix } from 'crabot-shared/dist/agent-managed-codex-session.js'
 import { ExecutionControlError } from './execution-control-protocol.js'
 
 /** Private factory plan, built from verified root policy. Never supplied by the IPC caller. */
@@ -24,6 +25,7 @@ export interface ExecutionDomainBackend {
 }
 interface Creation {
   instance_id: string
+  codex_worker?: string
   abort: AbortController
   record?: ExecutionDomainRecord
   dispatched: boolean
@@ -68,8 +70,19 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
     if(this.creating.has(identity)||await this.findExecution(context,request.execution_id))throw new ExecutionControlError('OUTCOME_UNKNOWN')
     // Recheck after the Promise turn: another connection may have claimed this execution.
     if(this.creating.has(identity))throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    const instance = context.owner.instance_id
+    const worker = request.profile_id === 'worker-codex-v1' ? request.task_workspace?.worker_id : undefined
+    if (request.profile_id === 'worker-codex-v1' && !worker) throw new ExecutionControlError('INVALID_REQUEST')
+    if (worker) {
+      const prefix = managedCodexWorkerPrefix(worker)
+      if ([...this.creating.values()].some(entry => entry.instance_id === instance && entry.codex_worker === worker)
+        || this.domains.snapshot().domains.some(record => record.owner.instance_id === instance
+          && record.execution_id.startsWith(prefix) && record.state !== 'stopped')
+        || this.ledger.snapshot().commitments.some(record => record.owner.instance_id === instance
+          && record.execution_id.startsWith(prefix))) throw new ExecutionControlError('CAPACITY_WAIT')
+    }
     let finish!:()=>void
-    const creation:Creation={instance_id:context.owner.instance_id,abort:new AbortController(),dispatched:false,settled:new Promise(resolve=>{finish=resolve}),finish:()=>finish()}
+    const creation:Creation={instance_id:instance,codex_worker:worker,abort:new AbortController(),dispatched:false,settled:new Promise(resolve=>{finish=resolve}),finish:()=>finish()}
     this.creating.set(identity,creation)
     let commitment:ExecutionResourceCommitment|undefined,registerAttempted=false,plan:PreparedExecutionDomain|undefined
     try {

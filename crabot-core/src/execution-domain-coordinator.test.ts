@@ -33,6 +33,43 @@ function fixture() {
 }
 
 describe.skipIf(process.platform==='win32')('durable real-backend dispatch ordering',()=>{
+  it('keeps one original Codex domain per Worker across parallel preparation and Core replacement', async () => {
+    const f = fixture()
+    const worker = 'w-22222222-2222-4222-8222-222222222222'
+    const request = { ...f.request, profile_id: 'worker-codex-v1',
+      task_workspace: { layout: 'default_task' as const, worker_id: worker, device: '4', inode: '12' } }
+    const id = (incarnation: string) => 'worker-codex-' + worker + '-' + incarnation
+    const first = { ...request, execution_id: id('00000000-0000-4000-8000-000000000001') }
+    const next = { ...request, execution_id: id('00000000-0000-4000-8000-000000000002') }
+    let claimed!: (domainId: string) => void
+    vi.mocked(f.backend.prepare).mockImplementation(async () => ({ resources: { memory_bytes: 200, pids: 1 },
+      releasePreparation: f.releasePreparation,
+      create: async (record, _remember, begin) => {
+        begin()
+        if (record.execution_id === first.execution_id && record.owner.instance_id === 'a') {
+          return new Promise(resolve => { claimed = resolve })
+        }
+        return 'sandbox-' + record.domain_id
+      },
+    }))
+    const pending = f.coordinator.create(f.context, first)
+    await vi.waitFor(() => expect(claimed).toBeTypeOf('function'))
+    await expect(f.coordinator.create(f.context, next)).rejects.toHaveProperty('code', 'CAPACITY_WAIT')
+    const brother = await f.coordinator.create({ ...f.context, owner: { instance_id: 'b', runtime_id: 'one' } }, first)
+    claimed('original-codex')
+    const original = await pending
+
+    const recovered = new DurableExecutionDomainRegistry(f.directory, f.ledger, 32768)
+    const controller = new ExecutionDomainCoordinator(f.ledger, recovered, f.admission, f.backend, f.policy, 5000)
+    const replacement = { ...f.context, owner: { instance_id: 'a', runtime_id: 'replacement' } }
+    await expect(controller.create(replacement, next)).rejects.toHaveProperty('code', 'CAPACITY_WAIT')
+    expect(f.ledger.used()).toEqual({ memory_bytes: 400, pids: 2 })
+    await controller.stop(replacement, original)
+    expect((await controller.create(replacement, next)).state).toBe('ready')
+    expect(recovered.snapshot().domains.find(item => item.domain_id === brother.domain_id)?.owner.instance_id).toBe('b')
+    expect(f.ledger.used()).toEqual({ memory_bytes: 400, pids: 2 })
+  })
+
   it('closes new admission before handing already owned work to the shutdown drain',async()=>{
     const f=fixture()
     const active=await f.coordinator.create(f.context,f.request)

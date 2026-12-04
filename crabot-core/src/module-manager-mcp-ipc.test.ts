@@ -11,6 +11,8 @@ it.each([
     params: { operation: 'cancel', preparation_id: 'a0000000-0000-4000-8000-000000000001' }, result: { cancelled: true } },
   { method: 'agent_worker_terminal', brokerOption: 'agentWorkerTerminalBroker',
     params: { operation: 'close', terminal_id: 'a0000000-0000-4000-8000-000000000001' }, result: { stopped: true } },
+  { method: 'agent_managed_codex_session', brokerOption: 'agentManagedCodexBroker',
+    params: { operation: 'close', session_id: 'a0000000-0000-4000-8000-000000000001' }, result: { stopped: true } },
 ])('binds $method to the original native Agent child and rejects old authorization after stop', async exchange => {
   const data = await fs.mkdtemp(path.join(os.tmpdir(), 'crabot-real-mcp-ipc-'))
   const childEntry = path.join(data, 'fixture.mjs'), receipt = path.join(data, 'receipt.json')

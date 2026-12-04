@@ -13,7 +13,7 @@ import type { OpenSandboxResources, PreparedOpenSandboxResources } from './execu
 import { ExecutionOpenSandboxClient } from './execution-opensandbox-client.js'
 import { isManagedProviderAddress, managedProviderHosts, MAX_MANAGED_PROVIDER_ADDRESSES, type LinuxExecutionProviderResolver } from './execution-linux-provider-egress.js'
 import { LinuxExecutionObserver, linuxExecutionDomainLimit, type LinuxExecutionMount } from './execution-linux-observer.js'
-import { controlUuid, ExecutionControlError, profileUsesTaskWorkspace } from './execution-control-protocol.js'
+import { controlUuid, ExecutionControlError, profileUsesPrivateWorkerRuntime, profileUsesTaskWorkspace } from './execution-control-protocol.js'
 import { LinuxExecutionSlots } from './execution-linux-slots.js'
 import { LinuxExecutionResourceSupervisor } from './execution-linux-resource-supervisor.js'
 import type { LinuxExecutionControlBudget } from './execution-managed-core-types.js'
@@ -155,12 +155,14 @@ export class LinuxExecutionResources implements OpenSandboxResources {
       || binding && (!isExecutionTaskWorkspaceBinding(binding) || request.workspace_id !== 'default' || !account.taskWorkspacesRoot)) {
       throw new ExecutionControlError('UNAUTHORIZED')
     }
-    if ((request.profile_id === 'worker-terminal-v1') !== (runtimeBinding !== undefined)
+    const privateWorker = profileUsesPrivateWorkerRuntime(request.profile_id)
+    if (privateWorker !== (runtimeBinding !== undefined)
       || runtimeBinding && (!binding || !isExecutionWorkerRuntimeBinding(runtimeBinding) || !account.workerRuntimeRoot)) {
       throw new ExecutionControlError('UNAUTHORIZED')
     }
     const providerHostname = request.provider_hostname
-    if (providerHostname !== undefined && (request.profile_id !== 'worker-terminal-v1' || !isManagedProviderHostname(providerHostname))) {
+    if (request.profile_id === 'worker-codex-v1' && providerHostname === undefined
+      || providerHostname !== undefined && (!privateWorker || !isManagedProviderHostname(providerHostname))) {
       throw new ExecutionControlError('UNAUTHORIZED')
     }
     const task = binding && { ...binding }

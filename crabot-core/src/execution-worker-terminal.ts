@@ -3,7 +3,6 @@ import {
   encodeExecutionTerminalFrame,
   parseExecutionTerminalRequest,
   parseExecutionTerminalResponse,
-  readExecutionTerminalFrames,
   type ExecutionTerminalOperation,
   type ExecutionTerminalRequest,
   type ExecutionTerminalResponse,
@@ -12,27 +11,24 @@ import {
 import type { connectExecutionControl } from './execution-control-client.js'
 import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
 import { ExecutionDomainChannel } from './execution-domain-channel.js'
+import { ExecutionDomainFrameExchange } from './execution-domain-frame-exchange.js'
 import type { ExecutionResourceOwner } from './execution-resource-types.js'
 
 type Client = Awaited<ReturnType<typeof connectExecutionControl>>
 type Start = Extract<ExecutionTerminalOperation, { operation: 'start' }>
 type Domain = Pick<ExecutionDomainChannel, 'stdin' | 'stdout' | 'stderr' | 'setOutputReadEnabled' | 'close'>
-const commandWaitMs = 20_000
 const unknown = () => new ExecutionControlError('OUTCOME_UNKNOWN')
 
 /** Consumes replies from one admitted terminal. Only the original domain proves final cleanup. */
 export class ExecutionWorkerTerminal {
-  private readonly frames: AsyncGenerator<Buffer>
+  private readonly frames: ExecutionDomainFrameExchange
   private state: 'starting' | 'running' | 'closing' = 'starting'
   private inFlight = false
   private sequence = 0
   private closing?: Promise<void>
 
   constructor(private readonly domain: Domain, private readonly verify: () => void) {
-    this.frames = readExecutionTerminalFrames(domain.stdout)
-    domain.setOutputReadEnabled(false)
-    // The guest's fixed error marker is not a terminal result or a durable log.
-    domain.stderr.resume()
+    this.frames = new ExecutionDomainFrameExchange(domain)
   }
 
   async request(operation: ExecutionTerminalOperation): Promise<ExecutionTerminalResponse> {
@@ -51,7 +47,7 @@ export class ExecutionWorkerTerminal {
       this.verify()
       this.sequence = request.id
       submitted = true
-      const response = await this.exchange(frame, request)
+      const response = parseExecutionTerminalResponse(await this.frames.exchange(frame), request)
       if (this.closing) throw unknown()
       this.verify()
       if (!response.ok) {
@@ -74,23 +70,6 @@ export class ExecutionWorkerTerminal {
     this.state = 'closing'
     this.closing ??= this.domain.close()
     return this.closing
-  }
-
-  private async exchange(frame: Buffer, request: ExecutionTerminalRequest): Promise<ExecutionTerminalResponse> {
-    let timer: NodeJS.Timeout | undefined
-    this.domain.setOutputReadEnabled(true)
-    try {
-      const reply = this.frames.next()
-      const write = new Promise<void>((resolve, reject) =>
-        this.domain.stdin.write(frame, error => error ? reject(error) : resolve()))
-      const deadline = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(unknown()), commandWaitMs) })
-      const [output] = await Promise.race([Promise.all([reply, write]), deadline])
-      if (output.done) throw unknown()
-      return parseExecutionTerminalResponse(output.value, request)
-    } finally {
-      clearTimeout(timer)
-      this.domain.setOutputReadEnabled(false)
-    }
   }
 }
 

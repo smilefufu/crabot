@@ -1,5 +1,7 @@
 import { isExecutionTaskWorkspaceBinding } from 'crabot-shared'
 import { isManagedProviderHostname } from 'crabot-shared/dist/agent-worker-terminal.js'
+import { MANAGED_CODEX_EXECUTION_PREFIX, managedCodexWorkerPrefix } from 'crabot-shared/dist/agent-managed-codex-session.js'
+import { isManagedCodexId } from 'crabot-shared/dist/managed-codex-session.js'
 import { isExecutionWorkerRuntimeBinding } from 'crabot-shared/dist/execution-terminal.js'
 import type { ExecutionControlCreateRequest, ExecutionControlErrorCode, ExecutionControlRequest, ExecutionControlOutput } from './execution-control-types.js'
 
@@ -16,25 +18,34 @@ const invalid = (): never => { throw new ExecutionControlError('INVALID_REQUEST'
 
 type DomainCreation = Omit<ExecutionControlCreateRequest, 'version' | 'id' | 'generation' | 'method'>
 
+export const profileUsesPrivateWorkerRuntime = (profile: unknown): boolean =>
+  profile === 'worker-terminal-v1' || profile === 'worker-codex-v1'
+
 export const profileUsesTaskWorkspace = (profile: unknown): boolean =>
-  profile === 'builtin-shell-v1' || profile === 'builtin-file-v1' || profile === 'worker-terminal-v1'
+  profile === 'builtin-shell-v1' || profile === 'builtin-file-v1' || profileUsesPrivateWorkerRuntime(profile)
 
 export function parseExecutionDomainCreation(value: unknown): DomainCreation {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return invalid()
   const request = value as Record<string, unknown>
   const task = profileUsesTaskWorkspace(request.profile_id)
-  const terminal = request.profile_id === 'worker-terminal-v1'
+  const worker = profileUsesPrivateWorkerRuntime(request.profile_id)
   const withProvider = Object.prototype.hasOwnProperty.call(request, 'provider_hostname')
-  if (withProvider && (!terminal || !isManagedProviderHostname(request.provider_hostname))) return invalid()
+  const codex = request.profile_id === 'worker-codex-v1'
+  if (withProvider && (!worker || !isManagedProviderHostname(request.provider_hostname)) || codex && !withProvider) return invalid()
   const expected = ['execution_id', 'profile_id']
   if (withProvider) expected.push('provider_hostname')
   if (task) expected.push('task_workspace')
-  if (terminal) expected.push('worker_runtime')
+  if (worker) expected.push('worker_runtime')
   expected.push('workspace_id')
   if (Object.keys(request).sort().join(',') !== expected.join(',') || !controlId(request.execution_id) || !controlId(request.profile_id)
     || (request.workspace_id !== 'default' && !controlUuid(request.workspace_id))) return invalid()
   if (task && (request.workspace_id !== 'default' || !isExecutionTaskWorkspaceBinding(request.task_workspace))) return invalid()
-  if (terminal && !isExecutionWorkerRuntimeBinding(request.worker_runtime)) return invalid()
+  if (worker && !isExecutionWorkerRuntimeBinding(request.worker_runtime)) return invalid()
+  if (codex) {
+    if (!isExecutionTaskWorkspaceBinding(request.task_workspace) || !isManagedCodexId(request.task_workspace.worker_id.slice(2))) return invalid()
+    const prefix = managedCodexWorkerPrefix(request.task_workspace.worker_id)
+    if (!request.execution_id.startsWith(prefix) || !isManagedCodexId(request.execution_id.slice(prefix.length))) return invalid()
+  } else if (request.execution_id.startsWith(MANAGED_CODEX_EXECUTION_PREFIX)) return invalid()
   return request as unknown as DomainCreation
 }
 

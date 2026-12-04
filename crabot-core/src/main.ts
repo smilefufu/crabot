@@ -16,6 +16,7 @@ import { ExecutionAgentScheduleBroker } from './execution-agent-schedule-broker.
 import { ExecutionAgentBuiltinShellBroker } from './execution-agent-builtin-shell-broker.js'
 import { ExecutionAgentBuiltinFileBroker } from './execution-agent-builtin-file-broker.js'
 import { ExecutionAgentWorkerTerminalBroker } from './execution-agent-worker-terminal-broker.js'
+import { ExecutionAgentManagedCodexBroker } from './execution-agent-managed-codex-broker.js'
 import { beginAgentMcpDomain } from './execution-agent-mcp-factory.js'
 import { connectExecutionControl } from './execution-control-client.js'
 import { parseLinuxExecutionInstalledProfile } from './execution-installed-profile.js'
@@ -174,9 +175,14 @@ async function main(): Promise<void> {
   const agentScheduleBroker = managedSystem ? new ExecutionAgentScheduleBroker(connectAgentDomain, managedSystem.owner) : undefined
   const agentBuiltinShellBroker = managedSystem ? new ExecutionAgentBuiltinShellBroker(connectAgentDomain, managedSystem.owner) : undefined
   const agentBuiltinFileBroker = managedSystem ? new ExecutionAgentBuiltinFileBroker(connectAgentDomain, managedSystem.owner) : undefined
-  const agentWorkerTerminalBroker = managedSystem && installedExecutionProfile
-    ? new ExecutionAgentWorkerTerminalBroker(connectAgentDomain, managedSystem.owner,
-      await require('../../scripts/lib/execution-images.mjs').readInstalledWorkerExecutors(CRABOT_ROOT, installedExecutionProfile))
+  const workerExecutors = managedSystem && installedExecutionProfile
+    ? await require('../../scripts/lib/execution-images.mjs').readInstalledWorkerExecutors(CRABOT_ROOT, installedExecutionProfile) as readonly ('codex' | 'claude-code')[]
+    : []
+  const agentWorkerTerminalBroker = managedSystem
+    ? new ExecutionAgentWorkerTerminalBroker(connectAgentDomain, managedSystem.owner, workerExecutors)
+    : undefined
+  const agentManagedCodexBroker = managedSystem
+    ? new ExecutionAgentManagedCodexBroker(connectAgentDomain, managedSystem.owner, workerExecutors.includes('codex'))
     : undefined
   const manager = new ModuleManager({
     port: PORT,
@@ -199,6 +205,7 @@ async function main(): Promise<void> {
     agentBuiltinShellBroker,
     agentBuiltinFileBroker,
     agentWorkerTerminalBroker,
+    agentManagedCodexBroker,
     assertExecutionReady: managedSystem ? () => require('../../scripts/lib/system-execution-control.mjs')
       .assertManagedSystemExecutionReady(CRABOT_ROOT, managedSystem) : userSandbox?.assertReady,
     observeExecutionProtection: managedSystem ? () => require('../../scripts/lib/system-execution-control.mjs')
