@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto'
 import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentMcpRequest } from 'crabot-shared'
-import { beginAgentMcpDomain } from './execution-agent-mcp-factory.js'
+import { beginAgentMcpDomain, managedDesktopControlPollMs } from './execution-agent-mcp-factory.js'
 import { ExecutionDomainChannel } from './execution-domain-channel.js'
 
 const temporary: string[] = []
@@ -52,6 +52,7 @@ describe('standard Scrapling domain cache adaptation', () => {
     const original = structuredClone(f.request)
     await f.start()
     const launch = f.open.mock.calls[0][3]
+    expect(f.open.mock.calls[0][4].pollMs).toBe(100)
     expect(launch.env.CRABOT_SCRAPLING_DATA_DIR).toBe('/workspace/.crabot-mcp')
     expect(launch.env).toEqual({ ...original.env, CRABOT_SCRAPLING_DATA_DIR: '/workspace/.crabot-mcp', CRABOT_SCRAPLING_SYSTEM: '1' })
     expect(launch.argv.slice(1, 3)).toEqual(['-I', '-B'])
@@ -120,6 +121,7 @@ describe('authorized standard Scrapling desktop preparation', () => {
       PLAYWRIGHT_BROWSERS_PATH: '/opt/crabot-runtime/.scrapling-runtime-fixture/browsers',
       PYTHONNOUSERSITE: '1', PYTHONDONTWRITEBYTECODE: '1',
     })
+    expect(f.open.mock.calls[0][4].pollMs).toBe(managedDesktopControlPollMs)
     expect(f.grant.publish).not.toHaveBeenCalled()
     f.raw.stdout.write(Buffer.from([5, 0, 0, 0, 0]))
     const channel = await preparation.channel

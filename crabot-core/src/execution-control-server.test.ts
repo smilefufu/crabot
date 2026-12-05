@@ -7,6 +7,7 @@ import { ExecutionControlServer, type ExecutionControlLimits } from './execution
 import { ExecutionControlWire } from './execution-control-wire.js'
 import { ExecutionControlError } from './execution-control-protocol.js'
 import { ExecutionDomainChannel } from './execution-domain-channel.js'
+import { managedDesktopControlPollMs } from './execution-agent-mcp-factory.js'
 import type { connectExecutionControl } from './execution-control-client.js'
 
 class TestSocket extends EventEmitter {
@@ -155,14 +156,15 @@ describe('execution control sessions',()=>{
     expect(socket.replies()[1].error.code).toBe('CAPACITY_WAIT');expect(f.operations.status).toHaveBeenCalledTimes(1)
   })
 
-  it('fits the layered MCP handshake and request in the existing Root rate budget',async()=>{
+  it.each(['MCP handshake','desktop viewer'])('fits a normal %s in the existing Root rate budget',async workload=>{
+    const desktop=workload==='desktop viewer'
     vi.useFakeTimers({toFake:['setTimeout','clearTimeout','setInterval','clearInterval','Date','performance']})
     const f=fixture({inFlightPerUid:4,inFlightPerConnection:3}),socket=f.socket(),readiness=f.socket()
     vi.mocked(f.operations.status).mockResolvedValue({state:'ready',reason_codes:[]})
     const output=Buffer.from('sandbox reply\n')
     vi.mocked(f.operations.read).mockImplementation(async(_context,_record,offset)=>{
-      if(offset===0 && vi.mocked(f.operations.write).mock.calls.length>1) {
-        return {chunks:[{stream:'stdout',offset,data_base64:output.toString('base64')}],next_offset:output.length,eof:false,exit_code:null}
+      if(desktop || offset===0 && vi.mocked(f.operations.write).mock.calls.length>1) {
+        return {chunks:[{stream:'stdout',offset,data_base64:output.toString('base64')}],next_offset:offset+output.length,eof:false,exit_code:null}
       }
       return {chunks:[],next_offset:offset,eof:false,exit_code:null}
     })
@@ -181,20 +183,24 @@ describe('execution control sessions',()=>{
         return reply.result
       },
     }
-    const methods=['initialize','notifications/initialized','tools/list','tools/call']
+    const methods=desktop
+      ? ['view_open',...Array<string>(8).fill('view_input'),'view_close']
+      : ['initialize','notifications/initialized','tools/list','tools/call']
     const received:Buffer[]=[]
     const exchange=async()=>{
       await client.call({method:'get_status'})
       const channel=await ExecutionDomainChannel.open(client,f.owner,{execution_id:'work',profile_id:'mcp',workspace_id:'default'},
         {version:1,argv:['node','mcp.js'],cwd:'/workspace',env:{}},
-        {inputBytes:65536,outputBytes:65536,pollMs:100,openMs:45000,closeMs:45000,checks:8})
+        {inputBytes:65536,outputBytes:65536,pollMs:desktop?managedDesktopControlPollMs:100,openMs:45000,closeMs:45000,checks:8})
       try {
         await channel.assertCurrent() // Core publishes the prepared channel.
         await channel.assertCurrent() // Agent claims it.
         channel.stdout.on('data',bytes=>received.push(bytes));channel.stderr.resume()
         for(const method of methods) {
-          await channel.assertCurrent() // SDK transport before a send.
-          await channel.assertCurrent() // Core broker before accepting input.
+          if(!desktop) {
+            await channel.assertCurrent() // SDK transport before a send.
+            await channel.assertCurrent() // Core broker before accepting input.
+          }
           const bytes=Buffer.from(JSON.stringify({jsonrpc:'2.0',method})+'\n')
           await new Promise<void>((resolve,reject)=>channel.stdin.write(bytes,error=>error?reject(error):resolve()))
           await new Promise(resolve=>setTimeout(resolve,100))
@@ -204,11 +210,16 @@ describe('execution control sessions',()=>{
     const outcome=exchange().catch((error:unknown)=>error)
     try { await vi.advanceTimersByTimeAsync(10000) }
     finally { clearInterval(readinessTimer) }
-    expect(socket.replies().filter(reply=>!reply.ok)).toEqual([])
     expect(readiness.replies().filter(reply=>!reply.ok)).toEqual([])
+    expect(socket.replies().filter(reply=>!reply.ok)).toEqual([])
     expect(await outcome).toBeUndefined()
     expect(vi.mocked(f.operations.write).mock.calls.slice(1).map(([, ,bytes])=>JSON.parse(bytes.toString()).method)).toEqual(methods)
-    expect(Buffer.concat(received)).toEqual(output)
+    if(desktop) {
+      expect(received.length).toBeGreaterThan(1)
+      expect(received.every(chunk=>chunk.equals(output))).toBe(true)
+    } else {
+      expect(Buffer.concat(received)).toEqual(output)
+    }
     expect(f.operations.stop).toHaveBeenCalledTimes(1)
   })
 })

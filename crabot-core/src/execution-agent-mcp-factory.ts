@@ -11,6 +11,8 @@ import { controlUuid, ExecutionControlError } from './execution-control-protocol
 type Client = Awaited<ReturnType<typeof connectExecutionControl>>
 type Open = Extract<AgentMcpRequest, { operation: 'open' }>
 const desktopArgument = '--crabot-desktop-stdio-v1'
+// Viewer frames and input proofs share the UID's Root request budget with task readiness.
+export const managedDesktopControlPollMs = 200
 const forbiddenDesktop = () => new RuntimeRpcError('FORBIDDEN', 'Managed desktop requires the fixed service and its current Admin authorization')
 
 export interface ManagedScraplingDesktopPreparation {
@@ -79,7 +81,7 @@ export function beginAgentMcpDomain(root: string, connect: () => Promise<Client>
       }
       const original = await ExecutionDomainChannel.open(client, owner, { execution_id, profile_id: 'mcp-stdio-v1', workspace_id: 'default' },
         { version: 1, argv, cwd: '/workspace', env },
-        { inputBytes: 65536, outputBytes: 65536, checks: 8, pollMs: 100, openMs: 45000, closeMs: 45000 }, signal,
+        { inputBytes: 65536, outputBytes: 65536, checks: 8, pollMs: desktop ? managedDesktopControlPollMs : 100, openMs: 45000, closeMs: 45000 }, signal,
         original => { channel = original })
       if (!desktop) return original
       const channelWithDesktop = new ExecutionManagedDesktopChannel(original)
