@@ -11746,7 +11746,9 @@ export class AdminModule extends ModuleBase {
           const cap = caps.find((c) => c.mode === mode)
           if (!status?.installed || !cap) {
             sendJson(res, 400, {
-              error: `${transition.impl} has no translator for ${mode}`,
+              error: cap
+                ? `${transition.impl} 执行器尚未就绪。请查看执行器状态。若已启用沙盒，请在「全局设置」的「执行保护」中查看诊断，并请管理员核对当前 Crabot 版本是否支持此执行器。处理后重试。`
+                : `${transition.impl} has no translator for ${mode}`,
               code: 'ADMIN_WORKER_CONNECTION_UNSUPPORTED',
             })
             return
