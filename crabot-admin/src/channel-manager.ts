@@ -10,10 +10,13 @@ import path from 'path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import yaml from 'js-yaml'
+import semver from 'semver'
 import { generateTimestamp, RpcError, RpcCallError, type RpcClient, validateInstanceId, voiceSetupStatus, type VoiceSetupMetadata } from 'crabot-shared'
 import type {
   ChannelImplementation,
   ChannelPluginCatalogEntry,
+  ChannelPluginUpdateCheckItem,
+  ChannelPluginUpgradeResult,
   ChannelInstance,
   ChannelConfig,
   CreateChannelInstanceParams,
@@ -23,9 +26,28 @@ import type {
   ListChannelInstancesParams,
   ChannelOnboardingMethod,
 } from './types.js'
-import { ChannelPackageStore } from './channel-package.js'
-import { CHANNEL_CATALOG } from './channel-catalog.js'
+import { ChannelPackageStore, type FetchMetadataOptions, type InstallOptions } from './channel-package.js'
+import { CHANNEL_CATALOG, type ChannelCatalogItem } from './channel-catalog.js'
 import type { OnConflict } from './backup/import/import-types.js'
+
+const DEFAULT_POLL_INTERVAL_MS = 200
+const DEFAULT_START_TIMEOUT_MS = 45_000
+const DEFAULT_STOP_TIMEOUT_MS = 15_000
+
+export interface ChannelManagerOptions {
+  registry?: string
+  fetch?: typeof globalThis.fetch
+  execute?: InstallOptions['execute']
+  metadataTimeoutMs?: number
+  pollIntervalMs?: number
+  startTimeoutMs?: number
+  stopTimeoutMs?: number
+}
+
+interface MmModuleRuntimeSummary {
+  module_id: string
+  status: string
+}
 
 // ============================================================================
 // ChannelManager
@@ -38,6 +60,8 @@ export class ChannelManager {
   private instanceWrites: Promise<unknown> = Promise.resolve()
   private slackConfigUpdates: Promise<unknown> = Promise.resolve()
   private wechatConfigUpdates: Promise<unknown> = Promise.resolve()
+  private readonly activePluginOps = new Set<string>()
+  private readonly pendingInstalls = new Map<string, Promise<ChannelImplementation>>()
 
   private readonly dataDir: string
   private readonly implementationsFilePath: string
@@ -45,14 +69,16 @@ export class ChannelManager {
   private readonly configsDir: string
   private readonly rpcClient: RpcClient
   private readonly packageStore: ChannelPackageStore
+  private readonly options: ChannelManagerOptions
 
-  constructor(dataDir: string, rpcClient: RpcClient) {
+  constructor(dataDir: string, rpcClient: RpcClient, options: ChannelManagerOptions = {}) {
     this.dataDir = dataDir
     this.packageStore = new ChannelPackageStore(path.join(dataDir, 'channel-packages'))
     this.implementationsFilePath = path.join(dataDir, 'channel-implementations.json')
     this.instancesFilePath = path.join(dataDir, 'channel-instances.json')
     this.configsDir = path.join(dataDir, 'channel-configs')
     this.rpcClient = rpcClient
+    this.options = options
   }
 
   async initialize(): Promise<void> {
@@ -63,26 +89,236 @@ export class ChannelManager {
 
   getStartupError(id: string): string | undefined { return this.startupErrors.get(id) }
 
-  private definition(id: string) {
-    const item = CHANNEL_CATALOG.find(item => item.implementation_id === id)
+  private catalogItem(id: string): ChannelCatalogItem {
+    const item = CHANNEL_CATALOG.find(entry => entry.implementation_id === id)
     if (!item) throw new RpcError('NOT_FOUND', `Unknown Channel: ${id}`)
-    return { name: item.package_name, version: item.version }
+    return item
+  }
+
+  private metadataOptions(): FetchMetadataOptions {
+    return {
+      ...(this.options.registry ? { registry: this.options.registry } : {}),
+      ...(this.options.fetch ? { fetch: this.options.fetch } : {}),
+      ...(this.options.metadataTimeoutMs !== undefined ? { timeoutMs: this.options.metadataTimeoutMs } : {}),
+    }
+  }
+
+  private installOptions(): InstallOptions {
+    return {
+      ...(this.options.registry ? { registry: this.options.registry } : {}),
+      ...(this.options.execute ? { execute: this.options.execute } : {}),
+    }
+  }
+
+  private assertNoPluginOpConflict(id: string): void {
+    if (this.activePluginOps.has(id) || this.pendingInstalls.has(id)) {
+      throw new RpcError('CHANNEL_UPGRADE_CONFLICT', '该插件正在执行安装、升级或回滚操作，请稍后再试')
+    }
+  }
+
+  private readImplementationFromPackage(item: ChannelCatalogItem, version: string, directory: string): ChannelImplementation {
+    const metadata = yaml.load(fsSync.readFileSync(path.join(directory, 'crabot-module.yaml'), 'utf8')) as Record<string, unknown>
+    const previous = this.implementations.get(item.implementation_id)
+    const installedAt = fsSync.statSync(path.join(directory, '../../installation.json')).mtime.toISOString()
+    return {
+      id: item.implementation_id,
+      name: item.name,
+      platform: item.platform,
+      type: 'installed',
+      installed_path: directory,
+      version,
+      config_schema: metadata.config_schema as ChannelImplementation['config_schema'],
+      onboarding_methods: metadata.onboarding_methods as ChannelOnboardingMethod[] | undefined,
+      created_at: previous?.created_at ?? installedAt,
+      updated_at: installedAt,
+    }
   }
 
   async listPlugins(): Promise<{ items: ChannelPluginCatalogEntry[] }> {
-    return { items: CHANNEL_CATALOG.map(item => ({ ...item,
-      installed: !!this.packageStore.installedSync(this.definition(item.implementation_id)) })) }
+    return {
+      items: CHANNEL_CATALOG.map(item => {
+        const active = this.packageStore.resolveActiveSync(item)
+        return {
+          implementation_id: item.implementation_id,
+          name: item.name,
+          platform: item.platform,
+          package_name: item.package_name,
+          version: active?.version ?? item.baseline_version,
+          installed: Boolean(active),
+          baseline_version: item.baseline_version,
+          rollback_available: active?.rollback_available ?? false,
+          ...(active ? {
+            installed_version: active.version,
+            ...(active.previous_version ? { previous_version: active.previous_version } : {}),
+          } : {}),
+        }
+      }),
+    }
   }
 
   async installPlugin(id: string): Promise<ChannelImplementation> {
-    await this.packageStore.ensure(this.definition(id))
-    const implementation = this.getImplementation(id)
-    if (!implementation) throw new RpcError('CHANNEL_INSTALL_FAILED', '插件安装不完整，请重试')
-    return implementation
+    const item = this.catalogItem(id)
+    if (this.activePluginOps.has(id)) {
+      throw new RpcError('CHANNEL_UPGRADE_CONFLICT', '该插件正在执行升级或回滚操作，请稍后再试')
+    }
+    const existing = this.getImplementation(id)
+    if (existing) return existing
+    const pending = this.pendingInstalls.get(id)
+    if (pending) return pending
+
+    const installation = (async () => {
+      try {
+        const version = await this.packageStore.fetchLatestCompatibleVersion(item, this.metadataOptions())
+        if (!version) {
+          throw new RpcError('CHANNEL_INSTALL_FAILED', '未找到兼容当前主程序的插件版本，请检查国内 npm 源或升级主程序')
+        }
+        await this.packageStore.ensure({ name: item.package_name, version }, this.installOptions())
+        await this.packageStore.writeActiveVersion(item.package_name, version)
+        const implementation = this.getImplementation(id)
+        if (!implementation) throw new RpcError('CHANNEL_INSTALL_FAILED', '插件安装不完整，请重试')
+        return implementation
+      } catch (error) {
+        if (error instanceof RpcError) throw error
+        throw new RpcError('CHANNEL_INSTALL_FAILED', '插件安装失败，请检查国内 npm 源及网络后重试；缓存和原有版本已保留。')
+      }
+    })()
+
+    this.pendingInstalls.set(id, installation)
+    try { return await installation }
+    finally { this.pendingInstalls.delete(id) }
+  }
+
+  /** 显式向国内 npm 源检查单个或全部官方插件的兼容新版本。 */
+  async checkPluginUpdates(implementationId?: string): Promise<{ items: ChannelPluginUpdateCheckItem[] }> {
+    const targets = implementationId !== undefined ? [this.catalogItem(implementationId)] : [...CHANNEL_CATALOG]
+    const items = await Promise.all(targets.map(async (item): Promise<ChannelPluginUpdateCheckItem> => {
+      const installed_version = this.packageStore.resolveActiveSync(item)?.version
+      try {
+        const latest = await this.packageStore.fetchLatestCompatibleVersion(item, this.metadataOptions())
+        if (!latest) {
+          return {
+            implementation_id: item.implementation_id,
+            package_name: item.package_name,
+            ...(installed_version ? { installed_version } : {}),
+            update_available: false,
+            error: '未找到兼容当前主程序的稳定版本',
+          }
+        }
+        return {
+          implementation_id: item.implementation_id,
+          package_name: item.package_name,
+          ...(installed_version ? { installed_version } : {}),
+          latest_compatible_version: latest,
+          update_available: Boolean(installed_version && semver.gt(latest, installed_version)),
+        }
+      } catch {
+        return {
+          implementation_id: item.implementation_id,
+          package_name: item.package_name,
+          ...(installed_version ? { installed_version } : {}),
+          update_available: false,
+          error: '检查更新失败，请检查国内 npm 源及网络后重试',
+        }
+      }
+    }))
+    return { items }
+  }
+
+  /** 升级已安装的官方插件至同兼容线最高稳定版；运行中实例重启失败时自动回滚至上一版本。 */
+  async upgradePlugin(
+    id: string,
+    hooks?: { onReload?: (implementation: ChannelImplementation) => Promise<void> },
+  ): Promise<ChannelPluginUpgradeResult> {
+    const item = this.catalogItem(id)
+    this.assertNoPluginOpConflict(id)
+    this.activePluginOps.add(id)
+    try {
+      const current = this.getImplementation(id)
+      const activeBefore = this.packageStore.resolveActiveSync(item)
+      if (!current || !activeBefore) throw new RpcError('CHANNEL_NOT_INSTALLED', '请先在模块页安装此 Channel 插件')
+
+      let latest: string | undefined
+      try {
+        latest = await this.packageStore.fetchLatestCompatibleVersion(item, this.metadataOptions())
+      } catch {
+        throw new RpcError('CHANNEL_UPGRADE_FAILED', '检查更新失败，请检查国内 npm 源及网络后重试；原有版本已保留。')
+      }
+      if (!latest || !semver.gt(latest, current.version)) {
+        return { implementation: current, previous_version: current.version, restarted_instances: [] }
+      }
+
+      try {
+        await this.packageStore.ensure({ name: item.package_name, version: latest }, this.installOptions())
+      } catch {
+        throw new RpcError('CHANNEL_UPGRADE_FAILED', '新版插件下载或核验失败，现有运行实例未受影响。')
+      }
+
+      await this.packageStore.writeActiveVersion(item.package_name, latest, current.version)
+      const nextImpl = this.getImplementation(id)
+      if (!nextImpl) {
+        await this.packageStore.writeActiveVersion(item.package_name, current.version, activeBefore.previous_version)
+        throw new RpcError('CHANNEL_UPGRADE_FAILED', '新版插件核验失败，已保留原版本。')
+      }
+      try {
+        await hooks?.onReload?.(nextImpl)
+      } catch {
+        await this.packageStore.writeActiveVersion(item.package_name, current.version, activeBefore.previous_version)
+        await hooks?.onReload?.(current).catch(() => {})
+        throw new RpcError('CHANNEL_UPGRADE_FAILED', '插件授权入口重载失败，已保留原版本。')
+      }
+
+      const restarted_instances = await this.applyImplementationToInstances(item, nextImpl, {
+        rollbackImpl: current,
+        rollbackPreviousVersion: activeBefore.previous_version,
+        onReload: hooks?.onReload,
+      })
+      await this.packageStore.cleanupOldVersions(item.package_name, [latest, current.version])
+      return { implementation: nextImpl, previous_version: current.version, restarted_instances }
+    } finally {
+      this.activePluginOps.delete(id)
+    }
+  }
+
+  /** 将已安装的官方插件人工回滚到上一已保留的兼容版本。 */
+  async rollbackPlugin(
+    id: string,
+    hooks?: { onReload?: (implementation: ChannelImplementation) => Promise<void> },
+  ): Promise<ChannelPluginUpgradeResult> {
+    const item = this.catalogItem(id)
+    this.assertNoPluginOpConflict(id)
+    this.activePluginOps.add(id)
+    try {
+      const current = this.getImplementation(id)
+      const active = this.packageStore.resolveActiveSync(item)
+      if (!current || !active || !active.rollback_available || !active.previous_version) {
+        throw new RpcError('CHANNEL_ROLLBACK_UNAVAILABLE', '当前没有可用的上一版本可回滚')
+      }
+      const previousVersion = active.previous_version
+      const previousDirectory = this.packageStore.installedSync({ name: item.package_name, version: previousVersion })
+      if (!previousDirectory) {
+        throw new RpcError('CHANNEL_ROLLBACK_UNAVAILABLE', '上一版本目录缺失或未通过完整性校验，无法回滚')
+      }
+      const previousImpl = this.readImplementationFromPackage(item, previousVersion, previousDirectory)
+      await this.packageStore.writeActiveVersion(item.package_name, previousVersion, current.version)
+      try {
+        await hooks?.onReload?.(previousImpl)
+      } catch {
+        await this.packageStore.writeActiveVersion(item.package_name, current.version, previousVersion)
+        await hooks?.onReload?.(current).catch(() => {})
+        throw new RpcError('CHANNEL_UPGRADE_FAILED', '回滚版本授权入口重载失败，已维持当前版本。')
+      }
+
+      const restarted_instances = await this.applyImplementationToInstances(item, previousImpl, {
+        onReload: hooks?.onReload,
+      })
+      return { implementation: previousImpl, previous_version: current.version, restarted_instances }
+    } finally {
+      this.activePluginOps.delete(id)
+    }
   }
 
   requireInstalled(id: string): ChannelImplementation {
-    this.definition(id)
+    this.catalogItem(id)
     const implementation = this.getImplementation(id)
     if (!implementation) throw new RpcError('CHANNEL_NOT_INSTALLED', '请先在模块页安装此 Channel 插件')
     return implementation
@@ -128,17 +364,11 @@ export class ChannelManager {
   }
 
   getImplementation(id: string): ChannelImplementation | undefined {
-    const item = CHANNEL_CATALOG.find(item => item.implementation_id === id)
+    const item = CHANNEL_CATALOG.find(entry => entry.implementation_id === id)
     if (!item) return undefined
-    const directory = this.packageStore.installedSync(this.definition(id))
-    if (!directory) return undefined
-    const metadata = yaml.load(fsSync.readFileSync(path.join(directory, 'crabot-module.yaml'), 'utf8')) as Record<string, unknown>
-    const previous = this.implementations.get(id)
-    const installedAt = fsSync.statSync(path.join(directory, '../../installation.json')).mtime.toISOString()
-    return { id, name: item.name, platform: item.platform, type: 'installed', installed_path: directory,
-      version: item.version, config_schema: metadata.config_schema as ChannelImplementation['config_schema'],
-      onboarding_methods: metadata.onboarding_methods as ChannelOnboardingMethod[] | undefined,
-      created_at: previous?.created_at ?? installedAt, updated_at: installedAt }
+    const active = this.packageStore.resolveActiveSync(item)
+    if (!active) return undefined
+    return this.readImplementationFromPackage(item, active.version, active.directory)
   }
 
   async addImplementation(impl: ChannelImplementation): Promise<void> {
@@ -274,27 +504,185 @@ export class ChannelManager {
     }
   }
 
+  private async buildModuleDefinitionUpdates(impl: ChannelImplementation, instance: ChannelInstance) {
+    const resolvedModulePath = impl.installed_path!
+    const env = await this.buildModuleEnv(instance)
+    const entry = `node "${path.resolve(__dirname, '../../crabot-core/dist/channel-host.js')}"`
+    env.CRABOT_CHANNEL_PLUGIN_PATH = path.join(resolvedModulePath, 'dist/main.js')
+    return {
+      entry,
+      cwd: resolvedModulePath,
+      env,
+      auto_start: instance.auto_start,
+      start_priority: instance.start_priority,
+    }
+  }
+
   /**
    * 注册已安装实现的模块到 Module Manager
    */
   private async registerBuiltinModule(impl: ChannelImplementation, instance: ChannelInstance): Promise<void> {
-    const resolvedModulePath = this.requireInstalled(impl.id).installed_path!
-    const env = await this.buildModuleEnv(instance)
-    const entry = `node "${path.resolve(__dirname, '../../crabot-core/dist/channel-host.js')}"`
-    env.CRABOT_CHANNEL_PLUGIN_PATH = path.join(resolvedModulePath, 'dist/main.js')
+    const installed = this.requireInstalled(impl.id)
+    const updates = await this.buildModuleDefinitionUpdates(installed, instance)
 
     await this.rpcClient.registerModuleDefinition(
       {
         module_id: instance.id,
         module_type: 'channel',
-        entry,
-        cwd: resolvedModulePath,
-        env,
-        auto_start: instance.auto_start,
-        start_priority: instance.start_priority,
+        ...updates,
       },
       'admin'
     )
+  }
+
+  private async queryChannelModuleStatuses(): Promise<Map<string, MmModuleRuntimeSummary>> {
+    if (typeof (this.rpcClient as Partial<RpcClient>).callModuleManager !== 'function') return new Map()
+    const result = await this.rpcClient.callModuleManager<{ module_type: string }, { modules: MmModuleRuntimeSummary[] }>(
+      'list_modules',
+      { module_type: 'channel' },
+      'admin',
+    )
+    return new Map((result.modules ?? []).map(mod => [mod.module_id, mod]))
+  }
+
+  private async stopModuleQuietly(moduleId: string): Promise<void> {
+    try {
+      await this.rpcClient.stopModule(moduleId, 'admin')
+    } catch (error) {
+      if (error instanceof RpcCallError && (error.code === 'NOT_FOUND' || /NOT_RUNNING|ALREADY_STOPPED/.test(error.message))) return
+      if (error instanceof Error && /NOT_RUNNING|ALREADY_STOPPED/.test(error.message)) return
+      throw error
+    }
+  }
+
+  private async waitForModuleStopped(moduleId: string): Promise<void> {
+    const pollMs = this.options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS
+    const deadline = Date.now() + (this.options.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS)
+    for (;;) {
+      const current = (await this.queryChannelModuleStatuses()).get(moduleId)
+      if (!current || (current.status !== 'running' && current.status !== 'starting' && current.status !== 'stopping')) return
+      if (Date.now() >= deadline) throw new Error(`Module ${moduleId} stop timed out`)
+      await new Promise(resolve => setTimeout(resolve, pollMs))
+    }
+  }
+
+  private async waitForModuleRunning(moduleId: string): Promise<void> {
+    const pollMs = this.options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS
+    const deadline = Date.now() + (this.options.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS)
+    let sawStarting = false
+    for (;;) {
+      const current = (await this.queryChannelModuleStatuses()).get(moduleId)
+      if (current?.status === 'running') return
+      if (current?.status === 'starting') sawStarting = true
+      else if (current?.status === 'error' || (sawStarting && (!current || current.status === 'stopped'))) {
+        throw new Error(`Module ${moduleId} failed to reach running state (${current?.status ?? 'missing'})`)
+      }
+      if (Date.now() >= deadline) {
+        await this.stopModuleQuietly(moduleId).catch(() => {})
+        throw new Error(`Module ${moduleId} start timed out`)
+      }
+      await new Promise(resolve => setTimeout(resolve, pollMs))
+    }
+  }
+
+  private async updateInstanceModuleDefinition(impl: ChannelImplementation, instance: ChannelInstance): Promise<void> {
+    if (typeof (this.rpcClient as Partial<RpcClient>).updateModuleDefinition !== 'function') return
+    const updates = await this.buildModuleDefinitionUpdates(impl, instance)
+    try {
+      await this.rpcClient.updateModuleDefinition(instance.id, updates, 'admin')
+    } catch (error) {
+      if (error instanceof RpcCallError && error.code === 'NOT_FOUND') return
+      throw error
+    }
+  }
+
+  private async applyImplementationToInstances(
+    item: ChannelCatalogItem,
+    targetImpl: ChannelImplementation,
+    options: {
+      rollbackImpl?: ChannelImplementation
+      rollbackPreviousVersion?: string
+      onReload?: (implementation: ChannelImplementation) => Promise<void>
+    } = {},
+  ): Promise<string[]> {
+    const platformInstances = [...this.instances.values()]
+      .filter(instance => instance.implementation_id === targetImpl.id)
+      .sort((a, b) => a.start_priority - b.start_priority)
+    if (platformInstances.length === 0) return []
+
+    let statuses = new Map<string, MmModuleRuntimeSummary>()
+    const updatedStopped: ChannelInstance[] = []
+    const restarted: string[] = []
+    const touchedRunning: ChannelInstance[] = []
+    try {
+      statuses = await this.queryChannelModuleStatuses()
+      const runningInstances = platformInstances.filter(inst => {
+        const status = statuses.get(inst.id)?.status
+        return status === 'running' || status === 'starting'
+      })
+      const stoppedInstances = platformInstances.filter(inst => !runningInstances.includes(inst))
+
+      for (const instance of stoppedInstances) {
+        if (statuses.has(instance.id) || instance.module_registered) {
+          updatedStopped.push(instance)
+          await this.updateInstanceModuleDefinition(targetImpl, instance)
+        }
+      }
+
+      for (const instance of runningInstances) {
+        touchedRunning.push(instance)
+        await this.stopModuleQuietly(instance.id)
+        await this.waitForModuleStopped(instance.id)
+        await this.updateInstanceModuleDefinition(targetImpl, instance)
+        await this.rpcClient.startModule(instance.id, 'admin')
+        await this.waitForModuleRunning(instance.id)
+        this.startupErrors.delete(instance.id)
+        restarted.push(instance.id)
+      }
+      return restarted
+    } catch {
+      if (!options.rollbackImpl) {
+        for (const instance of touchedRunning) {
+          if (!restarted.includes(instance.id)) {
+            this.startupErrors.set(instance.id, '插件版本切换后重启失败，请检查模块日志后重试启动；账号配置已保留。')
+          }
+        }
+        throw new RpcError('CHANNEL_UPGRADE_FAILED', '插件回滚后部分运行实例重启失败，请检查模块日志后手动重试启动；账号配置已保留。')
+      }
+
+      const rollbackImpl = options.rollbackImpl
+      for (const instance of touchedRunning) {
+        await this.stopModuleQuietly(instance.id).catch(() => {})
+        await this.waitForModuleStopped(instance.id).catch(() => {})
+      }
+
+      await this.packageStore.writeActiveVersion(item.package_name, rollbackImpl.version, options.rollbackPreviousVersion)
+      await options.onReload?.(rollbackImpl).catch(err => {
+        console.warn(`[ChannelManager] Failed to reload onboarding during rollback for ${item.implementation_id}:`, err)
+      })
+
+      for (const instance of updatedStopped) {
+        await this.updateInstanceModuleDefinition(rollbackImpl, instance).catch(() => {})
+      }
+
+      const rollbackFailures: string[] = []
+      for (const instance of touchedRunning) {
+        try {
+          await this.updateInstanceModuleDefinition(rollbackImpl, instance)
+          await this.rpcClient.startModule(instance.id, 'admin')
+          await this.waitForModuleRunning(instance.id)
+          this.startupErrors.delete(instance.id)
+        } catch {
+          rollbackFailures.push(instance.id)
+          this.startupErrors.set(instance.id, '插件升级失败且回滚重启未就绪，请检查模块日志后手动重试启动；账号配置已保留。')
+        }
+      }
+
+      if (rollbackFailures.length > 0) {
+        throw new RpcError('CHANNEL_UPGRADE_ROLLED_BACK', '新版本插件启动失败，已切回上一版本，但部分实例自动重启未就绪，请检查运行状态。')
+      }
+      throw new RpcError('CHANNEL_UPGRADE_ROLLED_BACK', '新版本插件启动失败，已自动回滚至上一版本并恢复原运行中实例。')
+    }
   }
 
   /**

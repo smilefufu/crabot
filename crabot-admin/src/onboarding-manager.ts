@@ -61,6 +61,21 @@ export class OnboardingManager {
     }
   }
 
+  /** 卸载指定实现的旧 handler 并从新激活目录重新加载。 */
+  async reloadImplementation(impl: ChannelImplementation): Promise<void> {
+    const staleEntries: Array<[string, CachedOnboarder]> = []
+    for (const [key, cached] of this.onboarders.entries()) {
+      if (cached.implementation_id === impl.id) staleEntries.push([key, cached])
+    }
+    for (const [key, cached] of staleEntries) {
+      this.onboarders.delete(key)
+      try { cached.onboarder.stopGc?.() } catch { /* ignore */ }
+      try { await cached.onboarder.dispose?.() }
+      catch (err) { console.warn(`[OnboardingManager] dispose ${key} failed during reload:`, err) }
+    }
+    this.loadFromImplementations([impl])
+  }
+
   async shutdown(): Promise<void> {
     for (const cached of this.onboarders.values()) {
       try {
