@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, copyFileSync, chmodSync, symlinkSync, readlinkSync, existsSync, realpathSync, constants } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, copyFileSync, chmodSync, symlinkSync, readlinkSync, existsSync, realpathSync, statSync, constants } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -266,6 +266,14 @@ test('bundled CLI PATH setup uses its own Node and preserves login preferences w
   }
 })
 
+test('bundled PATH creates private command directories with an inherited 0002 umask', unix, t => {
+  const f = bundledPathFixture(t)
+  const result = bash('umask 0002; BUNDLED_CORE_DIR="$TEST_CORE"; configure_path; test "$(umask)" = 0002', f.env)
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  for (const dir of ['.local', '.local/bin']) assert.equal(statSync(join(f.home, dir)).mode & 0o777, 0o700)
+  assert.equal(readlinkSync(join(f.home, '.local/bin/crabot')), join(f.installed, 'bin/crabot'))
+})
+
 test('bundled PATH setup preserves a broken custom link and rejects a shared writable command directory', unix, t => {
   for (const mode of ['broken-link', 'shared-directory']) {
     const f = bundledPathFixture(t), prefix = join(f.home, '.local/bin'), entry = join(prefix, 'crabot')
@@ -275,7 +283,10 @@ test('bundled PATH setup preserves a broken custom link and rejects a shared wri
     const result = bash('BUNDLED_CORE_DIR="$TEST_CORE"; configure_path', f.env)
     assert.notEqual(result.status, 0)
     if (mode === 'broken-link') assert.equal(readlinkSync(entry), '/missing-custom-command')
-    else assert.equal(existsSync(entry), false)
+    else {
+      assert.equal(existsSync(entry), false)
+      assert.equal(statSync(prefix).mode & 0o777, 0o777)
+    }
     assert.equal(existsSync(join(f.home, '.bashrc')), false)
   }
 })

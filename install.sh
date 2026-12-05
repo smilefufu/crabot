@@ -351,13 +351,16 @@ configure_path() {
     return
   fi
   local bin_dir="$HOME/.local/bin" shell_rc
-  mkdir -p "$bin_dir"
   if [ -n "$BUNDLED_CORE_DIR" ]; then
     "$BUNDLED_CORE_DIR/.product-runtime/node/bin/node" --input-type=module - "$bin_dir" <<'JS'
 import fs from 'node:fs'
-const stat = fs.lstatSync(process.argv[2])
+const directory = process.argv[2]
+fs.mkdirSync(directory, { recursive: true, mode: 0o700 })
+const stat = fs.lstatSync(directory)
 if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid() || (stat.mode & 0o022)) throw new Error('User command directory is not exclusively writable by this account; existing entries were preserved')
 JS
+  else
+    mkdir -p "$bin_dir"
   fi
   if { [ -e "$bin_dir/crabot" ] || [ -L "$bin_dir/crabot" ]; } && { [ ! -L "$bin_dir/crabot" ] || [ "$(readlink "$bin_dir/crabot")" != "$crabot_path" ]; }; then
     if [ -n "$BUNDLED_CORE_DIR" ]; then error "Preserving conflicting command: $bin_dir/crabot; installed command: $crabot_path"; return 1; fi
