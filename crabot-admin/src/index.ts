@@ -1732,6 +1732,15 @@ export class AdminModule extends ModuleBase {
     let onboardingHuman: string | undefined
 
     if (!this.cutoverActivated && (pathname === '/api/chat/messages' || pathname === '/api/chat/tasks' || pathname.startsWith('/api/chat/messages/') || pathname.startsWith('/api/chat/tasks/'))) {
+      const authorization = req.headers.authorization
+      if (this.managementOnly && req.method === 'POST' && pathname === '/api/chat/messages'
+        && authorization?.startsWith('Bearer ') && await this.verifyHumanToken(authorization.slice(7)).catch(() => null)) {
+        const status = await this.readExecutionProtectionStatus()
+        if (status?.deployment_mode === 'user' && status.state === 'not_ready' && status.user_sandbox.running_policy === 'enabled') {
+          sendJson(res, 503, { code: EXECUTION_PROTECTION_UNAVAILABLE, error: EXECUTION_PROTECTION_RETRY_MESSAGE })
+          return
+        }
+      }
       sendJson(res, 503, { error: 'Core Agent cutover is incomplete' })
       return
     }
@@ -3350,14 +3359,19 @@ export class AdminModule extends ModuleBase {
       sendJson(res, 400, { code: 'INVALID_PARAMS', message: '执行保护状态读取无需查询参数。' })
       return
     }
+    const status = await this.readExecutionProtectionStatus()
+    if (status) {
+      sendJson(res, 200, status)
+      return
+    }
+    sendJson(res, 503, { code: 'SERVICE_UNAVAILABLE', message: '当前执行保护状态暂无法核验。' })
+  }
+
+  private async readExecutionProtectionStatus() {
     try {
       const status = await this.rpcClient.callModuleManagerSensitive('get_execution_protection_status', {}, this.config.moduleId, { timeoutMs: 4000 })
-      if (isExecutionProtectionStatus(status)) {
-        sendJson(res, 200, status)
-        return
-      }
-    } catch { /* A failed observation exposes only the fixed response. */ }
-    sendJson(res, 503, { code: 'SERVICE_UNAVAILABLE', message: '当前执行保护状态暂无法核验。' })
+      return isExecutionProtectionStatus(status) ? status : undefined
+    } catch { return undefined }
   }
 
   private async handleUserSandboxSettingHttp(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {

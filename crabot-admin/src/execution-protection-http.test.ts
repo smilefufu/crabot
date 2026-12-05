@@ -4,7 +4,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import type { ExecutionProtectionStatus } from 'crabot-shared'
+import { EXECUTION_PROTECTION_RETRY_MESSAGE, EXECUTION_PROTECTION_UNAVAILABLE, type ExecutionProtectionStatus } from 'crabot-shared'
 import { newCredentialsFromPassword, writeCredentials } from './credentials.js'
 import type { DesktopClaims } from './desktop-session.js'
 import { UserSandboxSettingController } from './user-sandbox-setting.js'
@@ -15,6 +15,11 @@ const route = '/api/execution-protection/status'
 const status: ExecutionProtectionStatus = {
   deployment_mode: 'system', state: 'not_ready', reason_codes: ['BACKEND_UNAVAILABLE'],
   core_version: '1.0.0', observed_at: '2026-12-03T03:00:00.000Z',
+}
+const unpreparedUser: ExecutionProtectionStatus = {
+  ...status, deployment_mode: 'user', reason_codes: ['PROFILE_UNQUALIFIED'],
+  user_sandbox: { platform: 'linux', desired_policy: 'enabled', running_policy: 'enabled', settings_revision: 0,
+    owner_verification: 'unavailable' },
 }
 let root: string, server: http.Server, endpoint: string
 let app: { handleWebRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void>; userSandboxSettings?: UserSandboxSettingController }
@@ -58,6 +63,45 @@ afterEach(async () => {
   server?.closeAllConnections()
   if (server?.listening) await new Promise<void>(resolve => server.close(() => resolve()))
   if (root) await fs.rm(root, { recursive: true, force: true })
+})
+
+it('explains a confirmed user sandbox failure when the management-only chat gate is closed', async () => {
+  Object.assign(app, { managementOnly: true, cutoverActivated: false })
+  call.mockResolvedValue(unpreparedUser)
+  const target = endpoint.replace(route, '/api/chat/messages')
+  const response = await fetch(target, { method: 'POST', headers: authorization('admin'), body: 'unread draft' })
+  expect(response.status).toBe(503)
+  await expect(response.json()).resolves.toEqual({
+    code: EXECUTION_PROTECTION_UNAVAILABLE, error: EXECUTION_PROTECTION_RETRY_MESSAGE,
+  })
+  expect(call).toHaveBeenCalledOnce()
+  expect(call).toHaveBeenCalledWith('get_execution_protection_status', {}, 'admin-web', { timeoutMs: 4000 })
+  expect(callAgent).not.toHaveBeenCalled()
+})
+
+it('keeps the closed cutover reply for unauthenticated requests and other causes', async () => {
+  Object.assign(app, { managementOnly: true, cutoverActivated: false })
+  const target = endpoint.replace(route, '/api/chat/messages')
+  call.mockResolvedValue(unpreparedUser)
+  for (const headers of [{}, authorization('internal'), authorization('agent-cli')]) {
+    const response = await fetch(target, { method: 'POST', headers })
+    expect(response.status).toBe(503)
+    await expect(response.json()).resolves.toEqual({ error: 'Core Agent cutover is incomplete' })
+  }
+  expect(call).not.toHaveBeenCalled()
+  for (const observation of [status, null, { ...unpreparedUser, state: 'unknown' }]) {
+    call.mockResolvedValue(observation)
+    const response = await fetch(target, { method: 'POST', headers: authorization('admin') })
+    expect(response.status).toBe(503)
+    await expect(response.json()).resolves.toEqual({ error: 'Core Agent cutover is incomplete' })
+  }
+  expect(call).toHaveBeenCalledTimes(3)
+  Object.assign(app, { verifyHumanToken: vi.fn().mockRejectedValue(new Error('private authentication failure')) })
+  const unavailable = await fetch(target, { method: 'POST', headers: authorization('admin') })
+  expect(unavailable.status).toBe(503)
+  await expect(unavailable.json()).resolves.toEqual({ error: 'Core Agent cutover is incomplete' })
+  expect(call).toHaveBeenCalledTimes(3)
+  expect(callAgent).not.toHaveBeenCalled()
 })
 
 it('uses a same-origin human request and a qualified user setting authority for a new preference', async () => {
