@@ -4,7 +4,7 @@ import { promises as fs, readFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { parseExecutionImages, readInstalledWorkerExecutors } from '../execution-images.mjs'
-import { executionInstallDiagnostic, executionInstallRetry } from '../execution-install-diagnostics.mjs'
+import { executionBootDiagnostic, executionInstallDiagnostic, executionInstallRetry } from '../execution-install-diagnostics.mjs'
 
 // Shape and refusal fixtures only, never deployment capacity qualification.
 const profile = { arch: 'arm64', image: 'sha256:' + '1'.repeat(64) }
@@ -89,6 +89,16 @@ test('image import failures direct administrators to the dedicated engine journa
   assert.match(text, /journalctl -u crabot-execution-engine\.service -n 80 --no-pager/)
   assert.match(text, /原派发结果未知/)
   assert.doesNotMatch(text, /private child output/)
+})
+test('uplink verification failures point to the uplink service during install and boot', () => {
+  const error = { install_step: 'uplink', install_reason: 'service_unverified' }
+  for (const diagnose of [executionInstallDiagnostic, executionBootDiagnostic]) {
+    const text = diagnose(error)
+    assert.match(text, /阶段=uplink/)
+    assert.match(text, /固定服务尚未通过核验/)
+    assert.match(text, /crabot-execution-uplink\.service/)
+    assert.doesNotMatch(text, /认证可信控制入口|核对实际发布情况和控制服务日志/)
+  }
 })
 test('retry uses the fixed selected Core entry and safely quotes spaces and shell characters', () => {
   assert.equal(executionInstallRetry("/opt/Crabot user's $()`/releases/" + 'a'.repeat(64)),

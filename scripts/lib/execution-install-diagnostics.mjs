@@ -22,7 +22,6 @@ const serverManagementRepair = '检查 crabot-execution-server.service 是否持
 const controlPublicationRepair = '在等待期限内未能认证可信控制入口。请先核对实际发布情况和控制服务日志，再继续原操作。'
 const reasons = {
   server_management_unavailable: serverManagementRepair,
-  service_unverified: controlPublicationRepair,
   host_mount_namespace_unverified: '初始化器不在可核验的宿主挂载 namespace。请在服务器普通宿主管理员终端/脚本执行原安装命令，不在隔离挂载环境重试。',
   host_namespace_unverified: '原 host-netns/host-netns.json 无法核验。请检查 root 私有只读引用及当前 boot/Core/profile 绑定；保留原记录，不自动补建。',
   host_reserve_insufficient: '宿主剩余容量不满足本发行的资源预留。请管理员选择匹配容量的完整发行或释放其它占用后重试。',
@@ -36,6 +35,12 @@ const reasons = {
   fixed_images_unavailable: '当前发行的 .execution-images 固定镜像材料缺失或不可读。请用匹配完整安装包修复，不在运行时拉取其它镜像。',
   fixed_profile_invalid: '当前 execution-profile.json 的格式或预算覆盖不合要求，请使用匹配的完整发行修复。',
 }
+function repairReason(repairsByCode, stage, reason) {
+  if (reason === 'service_unverified') {
+    return stage === 'control_start' ? controlPublicationRepair : '此阶段的固定服务尚未通过核验。'
+  }
+  return Object.hasOwn(repairsByCode, reason) ? repairsByCode[reason] : ''
+}
 export function executionInstallRetry(root) {
   if (typeof root !== 'string' || !root.startsWith('/') || /[\0\r\n]/.test(root)) return '重新运行原 system 安装/配置入口'
   return "sudo '" + (root + '/bin/crabot').replaceAll("'", "'\\''") + "' _execution-install"
@@ -47,7 +52,7 @@ export function executionInstallDiagnostic(error, root) {
   if (unavailable && error?.path === root + '/execution-profile.json') material = 'fixed_profile_unavailable'
   else if (unavailable && [root + '/.execution-images', root + '/.execution-images/manifest.json'].includes(error?.path)) material = 'fixed_images_unavailable'
   else if (error?.code === 'CRABOT_EXECUTION_PROFILE_UNVERIFIED') material = 'fixed_profile_invalid'
-  const reason = reasons[material] ?? (Object.hasOwn(reasons, error?.install_reason) ? reasons[error.install_reason] : '')
+  const reason = repairReason(reasons, stage, material ?? error?.install_reason)
   const unknown = error?.code === 'CRABOT_EXECUTION_INSTALL_UNKNOWN'
   const unit = { anchor: 'network', engine: 'engine', images: 'engine', uplink: 'uplink', server: 'server' }[stage]
   const service = unit ? 'crabot-execution-' + unit + '.service' : 'crabot-execution.service'
@@ -66,7 +71,6 @@ const bootRepairs = {
 }
 const bootReasons = {
   server_management_unavailable: serverManagementRepair,
-  service_unverified: controlPublicationRepair,
   boot_persistent_state_unverified: '持久材料与原准备记录不一致，请核对原文件和对应摘要。',
   boot_engine_storage_unverified: '原专用引擎存储身份无法确认，请核对已安装数据目录的实际挂载、归属和权限。',
   boot_backend_unverified: '专用引擎的遗留容器或镜像没有通过核验。',
@@ -79,7 +83,7 @@ export function executionBootDiagnostic(error) {
   const recognized = Object.hasOwn(bootRepairs, candidate) || ['platform_parent', 'infrastructure_parent', 'helpers_parent', 'object_capacity',
     'security_policy', 'anchor', 'engine', 'uplink', 'server', 'control_start'].includes(candidate)
   const stage = recognized ? candidate : 'boot_preflight'
-  const reason = Object.hasOwn(bootReasons, error?.install_reason) ? bootReasons[error.install_reason] : ''
+  const reason = repairReason(bootReasons, stage, error?.install_reason)
   const repair = error?.code === 'CRABOT_EXECUTION_INSTALLATION_UNVERIFIED'
     ? '当前选中的 system 发行未通过完整性或归属核验。请核对启用版本及随包镜像，使用匹配的完整安装包恢复发行材料。'
     : reason + (bootRepairs[stage] ?? repairs[stage])
