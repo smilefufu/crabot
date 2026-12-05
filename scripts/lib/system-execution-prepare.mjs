@@ -88,6 +88,27 @@ export function executionHostCpuCount(list) {
   return count
 }
 
+export async function waitForExecutionServiceVerification(readFacts, assertOriginal, deadline, {
+  now = Date.now, wait = ms => new Promise(resolve => setTimeout(resolve, ms)),
+} = {}) {
+  for (;;) {
+    assertOriginal()
+    if (now() >= deadline) fail('service_unverified')
+    let facts
+    try {
+      facts = await readFacts()
+    } catch {
+      const remaining = deadline - now()
+      if (remaining <= 0) fail('service_unverified')
+      await wait(Math.min(100, remaining))
+      continue
+    }
+    assertOriginal()
+    if (now() > deadline) fail('service_unverified')
+    return facts
+  }
+}
+
 /** Successful systemd activation may precede publication of the authenticated Root socket. */
 export async function waitForExecutionControlPublication(open, assertCurrent, {
   now = () => performance.now(), wait = ms => new Promise(resolve => setTimeout(resolve, ms)),
@@ -255,7 +276,7 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances) 
     }
     return fingerprint(ids)
   }
-  const services = new Map(), authorities = new Map()
+  const authorities = new Map()
   let serverDeadline
   const serviceFacts = async kind => {
     const name = executionUnitNames[kind], f = await show(name)
@@ -369,17 +390,15 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances) 
       if (!original) fail()
       const deadline = Date.now() + 90000
       if (step === 'server') serverDeadline = deadline
-      while (true) {
+      const facts = await waitForExecutionServiceVerification(async () => {
+        const observed = await serviceFacts(step)
+        if (step === 'engine') await verifyEngine()
+        return observed
+      }, () => {
         const current = native.inspectProcess(original.pid)
         if (!current || current.started !== original.started || current.parent !== original.parent) fail()
-        try {
-          const originalFacts = await serviceFacts(step)
-          if (step === 'engine') await verifyEngine()
-          services.set(step, originalFacts);break
-        }
-        catch { if (Date.now() >= deadline) fail('service_unverified');await new Promise(resolve => setTimeout(resolve, 100)) }
-      }
-      return structuredClone(services.get(step))
+      }, deadline)
+      return structuredClone(facts)
     }
     return observe(step)
   }

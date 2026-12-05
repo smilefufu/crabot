@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { executionHostCpuCount, parseExecutionInstallUnitFacts, waitForExecutionControlPublication } from '../system-execution-prepare.mjs'
+import { executionHostCpuCount, parseExecutionInstallUnitFacts, waitForExecutionControlPublication,
+  waitForExecutionServiceVerification } from '../system-execution-prepare.mjs'
 import { executionInstallDiagnostic } from '../execution-install-diagnostics.mjs'
 
 test('counts the real host CPU set rather than the boot helper quota', () => {
@@ -41,6 +42,38 @@ for (const [label, output] of [
   ['reload needed', slice.replace('NeedDaemonReload=no', 'NeedDaemonReload=yes')],
 ]) test('refuses slice with ' + label, () => {
   assert.throws(() => parseExecutionInstallUnitFacts('crabot-execution.slice', output))
+})
+
+test('rejects a fixed service verification that arrives after the deadline', async () => {
+  let now = 89_999
+  await assert.rejects(waitForExecutionServiceVerification(async () => {
+    now = 90_001
+    return { pid: 1234, started: '29' }
+  }, () => {}, 90_000, { now: () => now }),
+  { code: 'CRABOT_EXECUTION_INSTALL_UNVERIFIED', install_reason: 'service_unverified' })
+})
+
+test('retries fixed service verification within the original window and rechecks its process', async () => {
+  let now = 0, attempts = 0, identityChecks = 0
+  const verified = { pid: 1234, started: '29' }
+  const facts = await waitForExecutionServiceVerification(async () => {
+    if (++attempts === 1) throw new Error('service not ready')
+    return verified
+  }, () => { identityChecks++ }, 90_000, { now: () => now, wait: async delay => { now += delay } })
+  assert.equal(attempts, 2)
+  assert.equal(identityChecks, 3)
+  assert.equal(facts, verified)
+})
+
+test('discards a fixed service verification when its original process changes during the read', async () => {
+  let current = true
+  const stale = new Error('original process changed')
+  await assert.rejects(waitForExecutionServiceVerification(async () => {
+    current = false
+    return { pid: 1234, started: '29' }
+  }, () => {
+    if (!current) throw stale
+  }, 90_000, { now: () => 0 }), error => error === stale)
 })
 
 test('waits for an authenticated control socket after systemd has started the service', async () => {
