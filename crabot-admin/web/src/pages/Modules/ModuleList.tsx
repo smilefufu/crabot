@@ -10,7 +10,7 @@ import { Loading } from '../../components/Common/Loading'
 import { ExperimentalChannels } from '../Channels/ExperimentalChannels'
 import { isExperimentalChannel } from '../Channels/channel-presentation'
 import '../Channels/collaboration.css'
-import type { ChannelImplementation, ChannelPluginCatalogEntry } from '../../types'
+import type { ChannelImplementation, ChannelPluginCatalogEntry, ChannelPluginUpdateCheckItem } from '../../types'
 
 interface RunningModule {
   module_id: string
@@ -158,8 +158,13 @@ export const ModuleList: React.FC = () => {
   const [error, setError] = useState('')
   const [filter, setFilter] = useState<ModuleFilter>('all')
   const [plugins, setPlugins] = useState<ChannelPluginCatalogEntry[]>([])
-  const [installing, setInstalling] = useState<Set<string>>(new Set())
+  const [operatingPlugins, setOperatingPlugins] = useState<Record<string, 'install' | 'upgrade' | 'rollback'>>({})
   const [installErrors, setInstallErrors] = useState<Record<string, string>>({})
+  const [pluginNotices, setPluginNotices] = useState<Record<string, string>>({})
+  const [checkingUpdates, setCheckingUpdates] = useState(false)
+  const [updateCheckSummary, setUpdateCheckSummary] = useState('')
+  const [updateCheckError, setUpdateCheckError] = useState('')
+  const [updateChecks, setUpdateChecks] = useState<Record<string, ChannelPluginUpdateCheckItem>>({})
 
   // 运行中模块状态
   const [runningModules, setRunningModules] = useState<RunningModule[]>([])
@@ -234,18 +239,80 @@ export const ModuleList: React.FC = () => {
     }
   }
 
-  const installPlugin = async (id: string) => {
-    setInstalling(previous => new Set(previous).add(id))
-    setInstallErrors(previous => ({ ...previous, [id]: '' }))
+  const handleCheckUpdates = async () => {
+    setCheckingUpdates(true)
+    setUpdateCheckError('')
+    setUpdateCheckSummary('')
     try {
-      await channelService.installPlugin(id)
-      await loadAllModules()
+      const response = await channelService.checkPluginUpdates()
+      const nextChecks: Record<string, ChannelPluginUpdateCheckItem> = {}
+      const nextErrors: Record<string, string> = {}
+      let upgradableCount = 0
+      let failedCount = 0
+      for (const item of response.items) {
+        nextChecks[item.implementation_id] = item
+        if (item.update_available) upgradableCount += 1
+        if (item.error) failedCount += 1
+        nextErrors[item.implementation_id] = item.error ?? ''
+      }
+      setUpdateChecks(nextChecks)
+      setInstallErrors(previous => ({ ...previous, ...nextErrors }))
+      if (upgradableCount > 0) setUpdateCheckSummary(`发现 ${upgradableCount} 个插件可升级`)
+      else if (failedCount > 0) setUpdateCheckSummary('部分插件检查更新失败，请查看对应卡片提示')
+      else setUpdateCheckSummary('已安装插件均为最新兼容版本')
     } catch (error) {
-      setInstallErrors(previous => ({ ...previous, [id]: error instanceof Error ? error.message : '安装失败，请重试' }))
+      setUpdateCheckError(error instanceof Error ? error.message : '检查更新失败，请重试')
     } finally {
-      setInstalling(previous => { const next = new Set(previous); next.delete(id); return next })
+      setCheckingUpdates(false)
     }
   }
+
+  const runPluginMutation = async <T,>(
+    id: string,
+    action: 'install' | 'upgrade' | 'rollback',
+    operation: () => Promise<T>,
+    fallbackError: string,
+    options: { refreshRunning?: boolean; formatNotice?: (result: T) => string } = {},
+  ) => {
+    setOperatingPlugins(previous => ({ ...previous, [id]: action }))
+    setInstallErrors(previous => ({ ...previous, [id]: '' }))
+    setPluginNotices(previous => ({ ...previous, [id]: '' }))
+    try {
+      const result = await operation()
+      if (action !== 'install') {
+        setUpdateChecks(previous => { const next = { ...previous }; delete next[id]; return next })
+        const notice = options.formatNotice?.(result)
+        if (notice) setPluginNotices(previous => ({ ...previous, [id]: notice }))
+      }
+      await Promise.all([loadAllModules(), ...(options.refreshRunning ? [loadRunningModules()] : [])])
+    } catch (error) {
+      setInstallErrors(previous => ({ ...previous, [id]: error instanceof Error ? error.message : fallbackError }))
+      if (options.refreshRunning) {
+        await Promise.allSettled([loadAllModules(), loadRunningModules()])
+      }
+    } finally {
+      setOperatingPlugins(previous => { const next = { ...previous }; delete next[id]; return next })
+    }
+  }
+
+  const installPlugin = (id: string) =>
+    runPluginMutation(id, 'install', () => channelService.installPlugin(id), '安装失败，请重试')
+
+  const upgradePlugin = (id: string) =>
+    runPluginMutation(id, 'upgrade', () => channelService.upgradePlugin(id), '升级失败，请重试', {
+      refreshRunning: true,
+      formatNotice: result => result.restarted_instances.length > 0
+        ? `已升级至 v${result.implementation.version}，已重启实例：${result.restarted_instances.join('、')}`
+        : `已升级至 v${result.implementation.version}`,
+    })
+
+  const rollbackPlugin = (id: string) =>
+    runPluginMutation(id, 'rollback', () => channelService.rollbackPlugin(id), '回滚失败，请重试', {
+      refreshRunning: true,
+      formatNotice: result => result.restarted_instances.length > 0
+        ? `已回滚至 v${result.implementation.version}，已重启实例：${result.restarted_instances.join('、')}`
+        : `已回滚至 v${result.implementation.version}`,
+    })
 
   const filteredModules = filter === 'all'
     ? modules
@@ -254,18 +321,43 @@ export const ModuleList: React.FC = () => {
   const countByType = (type: ModuleType) =>
     modules.filter((m) => m.module_type === type).length
 
-  const renderPlugin = (plugin: ChannelPluginCatalogEntry) => <Card key={plugin.implementation_id}>
-    <div className="collaboration-plugin-heading">
-      <div><strong>{plugin.name}</strong><span style={{ marginLeft: '0.75rem', color: 'var(--text-secondary)' }}>v{plugin.version}</span></div>
-      <div className="collaboration-plugin-actions">
-        <Button variant="secondary" disabled={plugin.installed || installing.has(plugin.implementation_id)} onClick={() => installPlugin(plugin.implementation_id)}>
-          {plugin.installed ? '已安装' : installing.has(plugin.implementation_id) ? '安装中…' : '安装插件'}
-        </Button>
-        {plugin.installed && <Button aria-label={`添加${plugin.name}协作入口`} onClick={() => navigate(`/channels/new?implementation_id=${encodeURIComponent(plugin.implementation_id)}`)}>添加协作入口</Button>}
+  const renderPlugin = (plugin: ChannelPluginCatalogEntry) => {
+    const activeOp = operatingPlugins[plugin.implementation_id]
+    const busy = Boolean(activeOp)
+    const updateItem = updateChecks[plugin.implementation_id]
+    const hasUpdate = Boolean(plugin.installed && updateItem?.update_available && updateItem.latest_compatible_version)
+    return <Card key={plugin.implementation_id}>
+      <div className="collaboration-plugin-heading">
+        <div>
+          <strong>{plugin.name}</strong>
+          <span style={{ marginLeft: '0.75rem', color: 'var(--text-secondary)' }}>v{plugin.version}</span>
+          {hasUpdate && (
+            <span style={{ marginLeft: '0.5rem', color: 'var(--color-primary, #2563eb)', fontSize: '0.875rem', fontWeight: 500 }}>
+              可升级至 v{updateItem!.latest_compatible_version}
+            </span>
+          )}
+        </div>
+        <div className="collaboration-plugin-actions">
+          <Button variant="secondary" disabled={plugin.installed || busy} onClick={() => installPlugin(plugin.implementation_id)}>
+            {plugin.installed ? '已安装' : activeOp === 'install' ? '安装中…' : '安装插件'}
+          </Button>
+          {hasUpdate && (
+            <Button disabled={busy} onClick={() => upgradePlugin(plugin.implementation_id)}>
+              {activeOp === 'upgrade' ? '升级中…' : `升级到 v${updateItem!.latest_compatible_version}`}
+            </Button>
+          )}
+          {plugin.installed && plugin.rollback_available && plugin.previous_version && (
+            <Button variant="secondary" disabled={busy} onClick={() => rollbackPlugin(plugin.implementation_id)}>
+              {activeOp === 'rollback' ? '回滚中…' : `回滚到 v${plugin.previous_version}`}
+            </Button>
+          )}
+          {plugin.installed && <Button aria-label={`添加${plugin.name}协作入口`} disabled={busy} onClick={() => navigate(`/channels/new?implementation_id=${encodeURIComponent(plugin.implementation_id)}`)}>添加协作入口</Button>}
+        </div>
       </div>
-    </div>
-    {installErrors[plugin.implementation_id] && <p role="alert" className="error-message">{installErrors[plugin.implementation_id]}</p>}
-  </Card>
+      {pluginNotices[plugin.implementation_id] && <p style={{ marginTop: '0.5rem', fontSize: '0.875rem', color: 'var(--color-success, #16a34a)' }}>{pluginNotices[plugin.implementation_id]}</p>}
+      {installErrors[plugin.implementation_id] && <p role="alert" className="error-message">{installErrors[plugin.implementation_id]}</p>}
+    </Card>
+  }
 
   if (loading) return <MainLayout><Loading /></MainLayout>
 
@@ -357,8 +449,15 @@ export const ModuleList: React.FC = () => {
       )}
 
       <section aria-label="可安装的协作插件" style={{ marginBottom: '2rem' }}>
-        <h2 style={{ fontSize: '1.25rem', fontWeight: 600, marginBottom: '0.75rem' }}>可安装的协作插件</h2>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '1rem', marginBottom: '0.75rem' }}>
+          <h2 style={{ fontSize: '1.25rem', fontWeight: 600 }}>可安装的协作插件</h2>
+          <Button variant="secondary" disabled={checkingUpdates} onClick={handleCheckUpdates}>
+            {checkingUpdates ? '检查更新中…' : '检查更新'}
+          </Button>
+        </div>
         <p className="collaboration-muted" style={{ marginBottom: '1rem' }}>安装插件后添加协作入口，完成账号设置。在熟悉的平台上与 CRABOT 协作。</p>
+        {updateCheckSummary && <p style={{ marginBottom: '0.75rem', fontSize: '0.875rem', color: 'var(--text-secondary)' }}>{updateCheckSummary}</p>}
+        {updateCheckError && <p role="alert" className="error-message" style={{ marginBottom: '0.75rem' }}>{updateCheckError}</p>}
         <div style={{ display: 'grid', gap: '0.75rem' }}>{plugins.filter(plugin => !isExperimentalChannel(plugin.implementation_id)).map(renderPlugin)}</div>
         <ExperimentalChannels count={plugins.filter(plugin => isExperimentalChannel(plugin.implementation_id)).length}>
           <div style={{ display: 'grid', gap: '0.75rem' }}>{plugins.filter(plugin => isExperimentalChannel(plugin.implementation_id)).map(renderPlugin)}</div>

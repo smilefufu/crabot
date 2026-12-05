@@ -300,6 +300,25 @@ export interface ChannelPluginCatalogEntry {
   package_name: string
   version: string
   installed: boolean
+  baseline_version?: string
+  installed_version?: string
+  previous_version?: string
+  rollback_available?: boolean
+}
+
+export interface ChannelPluginUpdateCheckItem {
+  implementation_id: string
+  package_name: string
+  installed_version?: string
+  latest_compatible_version?: string
+  update_available: boolean
+  error?: string
+}
+
+export interface ChannelPluginUpgradeResult {
+  implementation: ChannelImplementation
+  previous_version: string
+  restarted_instances: string[]
 }
 
 export interface ChannelImplementation {

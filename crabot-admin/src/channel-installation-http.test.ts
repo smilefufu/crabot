@@ -67,4 +67,74 @@ describe('real Channel installation HTTP boundary', () => {
     expect(app.onboardingManager.get('channel-feishu', 'device_code_oauth')).toBeDefined()
     install.mockRestore()
   })
+
+  it('enforces human-admin auth and exact HTTP status codes for check-updates, upgrade, rollback, and install conflicts', async () => {
+    const check = vi.spyOn(manager, 'checkPluginUpdates')
+    const upgrade = vi.spyOn(manager, 'upgradePlugin')
+    const rollback = vi.spyOn(manager, 'rollbackPlugin')
+
+    for (const ep of ['/api/channel-plugins/check-updates', '/api/channel-plugins/channel-feishu/upgrade', '/api/channel-plugins/channel-feishu/rollback']) {
+      expect((await request(ep, 'POST', '', {})).status).toBe(401)
+      expect((await request(ep, 'POST', 'internal', {})).status).toBe(403)
+      expect((await request(ep, 'POST', 'agent-cli', {})).status).toBe(403)
+    }
+    expect(check).not.toHaveBeenCalled()
+    expect(upgrade).not.toHaveBeenCalled()
+    expect(rollback).not.toHaveBeenCalled()
+
+    // Invalid / unknown check-updates vs success
+    expect(await request('/api/channel-plugins/check-updates', 'POST', 'admin', { implementation_id: '  ' })).toMatchObject({
+      status: 400,
+      body: { code: 'INVALID_PARAMS' },
+    })
+    check.mockResolvedValueOnce({ items: [{ implementation_id: 'channel-feishu', package_name: 'crabot-channel-feishu', installed_version: '0.1.1', latest_compatible_version: '0.1.4', update_available: true }] })
+    expect(await request('/api/channel-plugins/check-updates', 'POST', 'admin')).toMatchObject({
+      status: 200,
+      body: { items: [expect.objectContaining({ update_available: true, latest_compatible_version: '0.1.4' })] },
+    })
+    check.mockRestore()
+
+    // Unknown channel 404
+    expect(await request('/api/channel-plugins/check-updates', 'POST', 'admin', { implementation_id: 'channel-unknown' })).toMatchObject({ status: 404, body: { code: 'NOT_FOUND' } })
+    expect(await request('/api/channel-plugins/channel-unknown/upgrade', 'POST', 'admin', {})).toMatchObject({ status: 404, body: { code: 'NOT_FOUND' } })
+    expect(await request('/api/channel-plugins/channel-unknown/rollback', 'POST', 'admin', {})).toMatchObject({ status: 404, body: { code: 'NOT_FOUND' } })
+
+    // Upgrade 409/503/200 & sanitization of non-RpcError
+    const { RpcError } = await import('crabot-shared')
+    upgrade.mockRejectedValueOnce(new RpcError('CHANNEL_NOT_INSTALLED', 'not installed'))
+    expect(await request('/api/channel-plugins/channel-slack/upgrade', 'POST', 'admin', {})).toMatchObject({ status: 409, body: { code: 'CHANNEL_NOT_INSTALLED' } })
+    upgrade.mockRejectedValueOnce(new RpcError('CHANNEL_UPGRADE_CONFLICT', 'busy'))
+    expect(await request('/api/channel-plugins/channel-feishu/upgrade', 'POST', 'admin', {})).toMatchObject({ status: 409, body: { code: 'CHANNEL_UPGRADE_CONFLICT' } })
+    upgrade.mockRejectedValueOnce(new RpcError('CHANNEL_UPGRADE_ROLLED_BACK', 'rolled back cleanly'))
+    expect(await request('/api/channel-plugins/channel-feishu/upgrade', 'POST', 'admin', {})).toMatchObject({ status: 503, body: { code: 'CHANNEL_UPGRADE_ROLLED_BACK', error: 'rolled back cleanly' } })
+    upgrade.mockRejectedValueOnce(new Error('raw-secret-path /tmp/secret'))
+    const rawErr = await request('/api/channel-plugins/channel-feishu/upgrade', 'POST', 'admin', {})
+    expect(rawErr.status).toBe(503)
+    expect(rawErr.body.code).toBe('CHANNEL_UPGRADE_FAILED')
+    expect(rawErr.body.error).not.toContain('raw-secret-path')
+    const upgradedImpl = { ...manager.requireInstalled('channel-feishu'), version: '0.1.4' }
+    upgrade.mockResolvedValueOnce({ implementation: upgradedImpl, previous_version: '0.1.1', restarted_instances: ['fs-1'] })
+    expect(await request('/api/channel-plugins/channel-feishu/upgrade', 'POST', 'admin', {})).toMatchObject({
+      status: 200,
+      body: { previous_version: '0.1.1', restarted_instances: ['fs-1'], implementation: { version: '0.1.4' } },
+    })
+    upgrade.mockRestore()
+
+    // Rollback 409/503/200
+    rollback.mockRejectedValueOnce(new RpcError('CHANNEL_ROLLBACK_UNAVAILABLE', 'none'))
+    expect(await request('/api/channel-plugins/channel-feishu/rollback', 'POST', 'admin', {})).toMatchObject({ status: 409, body: { code: 'CHANNEL_ROLLBACK_UNAVAILABLE' } })
+    rollback.mockRejectedValueOnce(new RpcError('CHANNEL_UPGRADE_FAILED', 'restart failed'))
+    expect(await request('/api/channel-plugins/channel-feishu/rollback', 'POST', 'admin', {})).toMatchObject({ status: 503, body: { code: 'CHANNEL_UPGRADE_FAILED' } })
+    rollback.mockResolvedValueOnce({ implementation: manager.requireInstalled('channel-feishu'), previous_version: '0.1.4', restarted_instances: ['fs-1'] })
+    expect(await request('/api/channel-plugins/channel-feishu/rollback', 'POST', 'admin', {})).toMatchObject({
+      status: 200,
+      body: { previous_version: '0.1.4', restarted_instances: ['fs-1'] },
+    })
+    rollback.mockRestore()
+
+    // Install concurrent conflict 409
+    const install = vi.spyOn(manager, 'installPlugin').mockRejectedValueOnce(new RpcError('CHANNEL_UPGRADE_CONFLICT', 'busy'))
+    expect(await request('/api/channel-plugins/channel-feishu/install', 'POST', 'admin', {})).toMatchObject({ status: 409, body: { code: 'CHANNEL_UPGRADE_CONFLICT' } })
+    install.mockRestore()
+  })
 })

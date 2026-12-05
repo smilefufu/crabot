@@ -90,4 +90,107 @@ describe('ModuleList (P6-D)', () => {
     expect(channelService.createInstance).not.toHaveBeenCalled()
   })
 
+  it('打开模块页不自动检查更新；显式检查更新与升级完成后刷新状态', async () => {
+    let version = '0.1.1'
+    let rollbackAvailable = false
+    let previousVersion: string | undefined
+    vi.mocked(channelService.listPlugins).mockImplementation(async () => ({
+      items: [{
+        implementation_id: 'channel-feishu',
+        name: '飞书',
+        platform: 'feishu',
+        package_name: 'crabot-channel-feishu',
+        version,
+        installed: true,
+        installed_version: version,
+        rollback_available: rollbackAvailable,
+        ...(previousVersion ? { previous_version: previousVersion } : {}),
+      }],
+    }))
+    vi.mocked(channelService.checkPluginUpdates).mockResolvedValue({
+      items: [{
+        implementation_id: 'channel-feishu',
+        package_name: 'crabot-channel-feishu',
+        installed_version: '0.1.1',
+        latest_compatible_version: '0.1.4',
+        update_available: true,
+      }],
+    })
+    vi.mocked(channelService.upgradePlugin).mockImplementation(async () => {
+      version = '0.1.4'
+      rollbackAvailable = true
+      previousVersion = '0.1.1'
+      return {
+        implementation: { id: 'channel-feishu', name: '飞书', platform: 'feishu', version: '0.1.4', type: 'installed' } as any,
+        previous_version: '0.1.1',
+        restarted_instances: ['feishu-main'],
+      }
+    })
+
+    render(<MemoryRouter><ModuleList /></MemoryRouter>)
+    const region = await screen.findByRole('region', { name: '可安装的协作插件' })
+    expect(channelService.checkPluginUpdates).not.toHaveBeenCalled()
+
+    fireEvent.click(within(region).getByRole('button', { name: '检查更新' }))
+    await within(region).findByText('可升级至 v0.1.4')
+    expect(within(region).getByText('发现 1 个插件可升级')).toBeInTheDocument()
+
+    fireEvent.click(within(region).getByRole('button', { name: '升级到 v0.1.4' }))
+    await within(region).findByText('v0.1.4')
+    expect(within(region).queryByText('可升级至 v0.1.4')).toBeNull()
+    expect(within(region).getByText(/已升级至 v0\.1\.4.*feishu-main/)).toBeInTheDocument()
+    expect(within(region).getByRole('button', { name: '回滚到 v0.1.1' })).toBeInTheDocument()
+  })
+
+  it('升级失败自动回滚后展示错误提示，并支持人工点击回滚到上一版本', async () => {
+    let version = '0.1.4'
+    let rollbackAvailable = true
+    let previousVersion: string | undefined = '0.1.1'
+    vi.mocked(channelService.listPlugins).mockImplementation(async () => ({
+      items: [{
+        implementation_id: 'channel-feishu',
+        name: '飞书',
+        platform: 'feishu',
+        package_name: 'crabot-channel-feishu',
+        version,
+        installed: true,
+        installed_version: version,
+        rollback_available: rollbackAvailable,
+        ...(previousVersion ? { previous_version: previousVersion } : {}),
+      }],
+    }))
+    vi.mocked(channelService.checkPluginUpdates).mockResolvedValue({
+      items: [{
+        implementation_id: 'channel-feishu',
+        package_name: 'crabot-channel-feishu',
+        installed_version: '0.1.4',
+        latest_compatible_version: '0.1.5',
+        update_available: true,
+      }],
+    })
+    vi.mocked(channelService.upgradePlugin).mockRejectedValueOnce(new Error('新版本插件启动失败，已自动回滚至上一版本'))
+    vi.mocked(channelService.rollbackPlugin).mockImplementation(async () => {
+      version = '0.1.1'
+      rollbackAvailable = true
+      previousVersion = '0.1.4'
+      return {
+        implementation: { id: 'channel-feishu', name: '飞书', platform: 'feishu', version: '0.1.1', type: 'installed' } as any,
+        previous_version: '0.1.4',
+        restarted_instances: [],
+      }
+    })
+
+    render(<MemoryRouter><ModuleList /></MemoryRouter>)
+    const region = await screen.findByRole('region', { name: '可安装的协作插件' })
+
+    fireEvent.click(within(region).getByRole('button', { name: '检查更新' }))
+    fireEvent.click(await within(region).findByRole('button', { name: '升级到 v0.1.5' }))
+    expect(await within(region).findByRole('alert')).toHaveTextContent('已自动回滚至上一版本')
+
+    fireEvent.click(within(region).getByRole('button', { name: '回滚到 v0.1.1' }))
+    await within(region).findByText('v0.1.1')
+    expect(channelService.rollbackPlugin).toHaveBeenCalledWith('channel-feishu')
+    expect(within(region).getByText('已回滚至 v0.1.1')).toBeInTheDocument()
+  })
+
 })
