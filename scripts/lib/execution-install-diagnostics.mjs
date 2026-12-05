@@ -49,7 +49,7 @@ export function executionInstallDiagnostic(error, root) {
   else if (error?.code === 'CRABOT_EXECUTION_PROFILE_UNVERIFIED') material = 'fixed_profile_invalid'
   const reason = reasons[material] ?? (Object.hasOwn(reasons, error?.install_reason) ? reasons[error.install_reason] : '')
   const unknown = error?.code === 'CRABOT_EXECUTION_INSTALL_UNKNOWN'
-  const unit = { anchor: 'network', engine: 'engine', uplink: 'uplink', server: 'server' }[stage]
+  const unit = { anchor: 'network', engine: 'engine', images: 'engine', uplink: 'uplink', server: 'server' }[stage]
   const service = unit ? 'crabot-execution-' + unit + '.service' : 'crabot-execution.service'
   return '[crabot-execution] 首次准备失败，阶段=' + stage + '；必要保护未放行，原材料已保留。'
     + reason + repairs[stage] + (unknown ? '原派发结果未知，重试不会重复创建；须由管理员核查原效果。' : '')

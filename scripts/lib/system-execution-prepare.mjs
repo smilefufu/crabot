@@ -241,7 +241,8 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances) 
     const s = fs.statSync(directory, { bigint: true })
     return { data_dev: s.dev.toString(), data_inode: s.ino.toString(), data_mode: Number(s.mode & 0o7777n) }
   }
-  const docker = args => run(path.join(root, '.execution-runtime/bin/docker'), ['--host=unix:///run/crabot-execution-engine/engine.sock', ...args], 90000)
+  const docker = (args, timeout = 90000) => run(path.join(root, '.execution-runtime/bin/docker'),
+    ['--host=unix:///run/crabot-execution-engine/engine.sock', ...args], timeout)
   const verifyEngine = async () => {
     if (await docker(['info', '--format', '{{.CgroupVersion}} {{.CgroupDriver}} {{.DockerRootDir}}']) !== '2 systemd ' + state + '/engine-data') fail('service_unverified')
   }
@@ -356,8 +357,13 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances) 
       fs.writeFileSync('/sys/fs/cgroup' + role(kind).cgroup_path + '/cgroup.max.descendants', String(counts[kind]))
     } else if (step === 'object_capacity') create(state + '/object-capacity.json', await objectCapacity())
     else if (step === 'security_policy') await run('/usr/sbin/apparmor_parser', ['-r', path.join(root, '.execution-runtime/server/opensandbox_server/services/docker/security/apparmor.profile')])
-    else if (step === 'images') for (const kind of Object.keys(imageSet.images)) await docker(['load', '--input', path.join(imagesPath, kind + '.tar')])
-    else {
+    else if (step === 'images') {
+      for (const kind of Object.keys(imageSet.images)) {
+        // The full Work archive takes longer to import under the fixed engine CPU budget.
+        const timeout = kind === 'work' ? 300000 : 90000
+        await docker(['load', '--input', path.join(imagesPath, kind + '.tar')], timeout)
+      }
+    } else {
       await run('/usr/bin/systemctl', ['start', executionUnitNames[step]])
       const started = await show(executionUnitNames[step]), original = native.inspectProcess(Number(started.MainPID))
       if (!original) fail()

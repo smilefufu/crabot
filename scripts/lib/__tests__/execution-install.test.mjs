@@ -81,6 +81,15 @@ test('repair diagnostics select the fixed service and explicit Root retry withou
   assert.match(text, /宿主剩余容量/);assert.match(text, /sudo '\/opt\/crabot\/releases\/a+\/bin\/crabot' _execution-install/)
   assert.doesNotMatch(text, /secret-from-child|api-key/)
 })
+test('image import failures direct administrators to the dedicated engine journal', () => {
+  const text = executionInstallDiagnostic({
+    install_step: 'images', code: 'CRABOT_EXECUTION_INSTALL_UNKNOWN', stderr: 'private child output',
+  })
+  assert.match(text, /阶段=images/)
+  assert.match(text, /journalctl -u crabot-execution-engine\.service -n 80 --no-pager/)
+  assert.match(text, /原派发结果未知/)
+  assert.doesNotMatch(text, /private child output/)
+})
 test('retry uses the fixed selected Core entry and safely quotes spaces and shell characters', () => {
   assert.equal(executionInstallRetry("/opt/Crabot user's $()`/releases/" + 'a'.repeat(64)),
     "sudo '/opt/Crabot user'\\''s $()`/releases/" + 'a'.repeat(64) + "/bin/crabot' _execution-install")
