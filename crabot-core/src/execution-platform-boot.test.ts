@@ -11,15 +11,16 @@ const nextBoot = (generation: number) => ({ ...firstBinding, boot_id: '20000000-
 const directories: string[] = []
 afterEach(() => { for (const dir of directories.splice(0)) fs.rmSync(dir, { recursive: true, force: true }) })
 
-function fixture() {
+function fixture(phase: 'preparing' | 'prepared' = 'prepared') {
   const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'execution-boot-'))
   directories.push(dir)
   const installPath = path.join(dir, 'install.json'), bootPath = path.join(dir, 'boot.json')
   const assertOwner = vi.fn()
   const install = () => new ExecutionPlatformInstallJournal(installPath, assertOwner)
   const boot = () => new ExecutionPlatformBootJournal(bootPath, assertOwner)
-  install().write({ version: 1, operation_id: '30000000-0000-4000-8000-000000000000', phase: 'prepared', binding: firstBinding,
-    steps: executionInstallSteps.map(step => ({ step, status: 'completed', facts: { inode: 1 } })) })
+  const completed = executionInstallSteps.map(step => ({ step, status: 'completed' as const, facts: { inode: 1 } }))
+  install().write({ version: 1, operation_id: '30000000-0000-4000-8000-000000000000', phase, binding: firstBinding,
+    steps: phase === 'prepared' ? completed : [...completed.slice(0, -2), { step: 'uplink', status: 'dispatching' }] })
   const effects = new Map<string, number>()
   const key = (step: ExecutionBootStep, context: ExecutionBootContext) => context.operation_id + ':' + step
   const driver = {
@@ -114,6 +115,19 @@ describe.skipIf(process.platform === 'win32')('cross-boot recovery receipt', () 
     expect(f.driver.preflight).not.toHaveBeenCalled()
     expect(f.driver.dispatch).not.toHaveBeenCalled()
     expect(fs.existsSync(f.bootPath)).toBe(false)
+  })
+
+  it('identifies an incomplete first install at boot without adopting or rewriting it', async () => {
+    const f = fixture('preparing')
+    const original = fs.readFileSync(f.installPath)
+    await expect(f.run(1)).rejects.toMatchObject({
+      code: 'CRABOT_EXECUTION_BOOT_UNVERIFIED',
+      install_reason: 'first_install_incomplete',
+    })
+    expect(f.driver.preflight).not.toHaveBeenCalled()
+    expect(f.driver.dispatch).not.toHaveBeenCalled()
+    expect(fs.existsSync(f.bootPath)).toBe(false)
+    expect(fs.readFileSync(f.installPath)).toEqual(original)
   })
 
   it('does not publish a completed recovery after an early effect changes', async () => {

@@ -117,6 +117,18 @@ test('missing fixed assets name the exact repair category without echoing unrela
   const text = executionInstallDiagnostic({ code: 'ENOENT', path: '/home/private/secret-body', message: 'private-business' }, root)
   assert.doesNotMatch(text, /secret-body|private-business/)
 })
+test('directs the administrator to the incomplete first-install receipt after reboot', () => {
+  const boot = executionBootDiagnostic({ install_reason: 'first_install_incomplete', message: 'private body' })
+  assert.match(boot, /首次准备记录尚未完成/)
+  assert.match(boot, /execution-install\.json/)
+  assert.match(boot, /最后派发的步骤/)
+  assert.match(boot, /journalctl -u crabot-execution-boot\.service/)
+  const retry = executionInstallDiagnostic({ install_reason: 'incomplete_install_from_another_boot', message: 'private body' })
+  assert.match(retry, /来自此前开机/)
+  assert.match(retry, /最后派发的步骤/)
+  assert.doesNotMatch(boot + retry, /private body/)
+})
+
 test('host preparation and namespace failures provide closed administrator repair instructions', () => {
   const context = executionInstallDiagnostic({ install_reason: 'host_mount_namespace_unverified', message: 'private body' })
   assert.match(context, /普通宿主.*终端\/脚本/)

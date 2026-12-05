@@ -107,7 +107,10 @@ export class ExecutionPlatformBootJournal {
 function firstInstall(journal: ExecutionPlatformInstallJournal, target: ExecutionInstallBinding): ExecutionPlatformInstallRecord {
   assertExecutionInstallBinding(target)
   const first = journal.read()
-  if (!first || first.phase !== 'prepared' || !sameRelease(first.binding, target)) return invalid()
+  if (!first || !sameRelease(first.binding, target)) return invalid()
+  if (first.phase !== 'prepared') throw Object.assign(new Error('首次准备记录尚未完成。'), {
+    code: 'CRABOT_EXECUTION_BOOT_UNVERIFIED', install_reason: 'first_install_incomplete',
+  })
   return first
 }
 function checkOrigin(record: BootRecord, first: ExecutionPlatformInstallRecord): void {

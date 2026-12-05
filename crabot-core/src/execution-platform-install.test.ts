@@ -72,6 +72,20 @@ describe.skipIf(!process.getuid)('finite platform first-install records', () => 
     expect(f.effects).toEqual([...executionInstallSteps])
     expect(f.driver.verify.mock.calls[0]).toEqual(['state', { sha256: 'c'.repeat(64), inode: 123 }])
   })
+  it('identifies a first-install retry from another boot without redispatching a step', async () => {
+    const f = fixture()
+    f.driver.apply.mockRejectedValueOnce(new Error('result lost'))
+    await expect(prepareExecutionPlatform(f.journal(), f.driver, f.assertOwner)).rejects.toThrow('result lost')
+    const original = fs.readFileSync(f.file)
+    f.driver.preflight.mockResolvedValue({ ...binding, boot_id: '620793df-b400-4797-a920-c65f49d9545e' })
+    f.driver.apply.mockClear()
+    await expect(prepareExecutionPlatform(f.journal(), f.driver, f.assertOwner)).rejects.toMatchObject({
+      code: 'CRABOT_EXECUTION_INSTALL_UNVERIFIED',
+      install_reason: 'incomplete_install_from_another_boot',
+    })
+    expect(f.driver.apply).not.toHaveBeenCalled()
+    expect(fs.readFileSync(f.file)).toEqual(original)
+  })
   it('changed original effects stop continuation without replay or a prepared claim', async () => {
     const f = fixture(), j = f.journal(), write = j.write.bind(j)
     vi.spyOn(j, 'write').mockImplementation(v => { if (v.steps.length === 2) throw new Error('interrupted');write(v) })

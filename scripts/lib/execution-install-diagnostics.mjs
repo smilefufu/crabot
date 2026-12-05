@@ -26,6 +26,7 @@ const reasons = {
   host_namespace_unverified: '原 host-netns/host-netns.json 无法核验。请检查 root 私有只读引用及当前 boot/Core/profile 绑定；保留原记录，不自动补建。',
   host_reserve_insufficient: '宿主剩余容量不满足本发行的资源预留。请管理员选择匹配容量的完整发行或释放其它占用后重试。',
   maintenance_unverified: '已有实例的原维护/退出证明不完整。请先收口原升级或兼容转换操作。',
+  incomplete_install_from_another_boot: '未完成的首次准备记录来自此前开机。请保留原收据，核对最后派发的步骤及其服务日志。',
   original_state_without_install_record: '已有执行状态却缺少原准备记录。请恢复匹配的原记录，不能按新机重建。',
   platform_unit_conflict: '发现同名平台单元或 drop-in 冲突。请核实原设施来源，不覆盖或接管。',
   platform_runtime_conflict: '发现原运行材料或 cgroup。请核实原生产者已退出及原准备记录。',
@@ -71,6 +72,7 @@ const bootRepairs = {
 }
 const bootReasons = {
   server_management_unavailable: serverManagementRepair,
+  first_install_incomplete: '首次准备记录尚未完成。请核对 /var/lib/crabot-execution-install.json 中最后派发的步骤及其服务日志。',
   boot_persistent_state_unverified: '持久材料与原准备记录不一致，请核对原文件和对应摘要。',
   boot_engine_storage_unverified: '原专用引擎存储身份无法确认，请核对已安装数据目录的实际挂载、归属和权限。',
   boot_backend_unverified: '专用引擎的遗留容器或镜像没有通过核验。',

@@ -76,7 +76,15 @@ interface Driver {
 export async function prepareExecutionPlatform(journal: ExecutionPlatformInstallJournal, driver: Driver, assertOwner: () => void) {
   assertOwner();const expected = structuredClone(await driver.preflight());assertOwner();binding(expected)
   let record = journal.read()
-  if (record && !isDeepStrictEqual(record.binding, expected)) invalid()
+  if (record && !isDeepStrictEqual(record.binding, expected)) {
+    if (record.phase === 'preparing' && record.binding.core_id === expected.core_id
+      && record.binding.profile_sha256 === expected.profile_sha256) {
+      throw Object.assign(new Error('未完成的首次准备记录属于此前开机。'), {
+        code: 'CRABOT_EXECUTION_INSTALL_UNVERIFIED', install_reason: 'incomplete_install_from_another_boot',
+      })
+    }
+    invalid()
+  }
   if (!record) {
     await driver.assertFresh();assertOwner()
     record = { version: 1, operation_id: randomUUID(), binding: { ...expected }, phase: 'preparing', steps: [] }
