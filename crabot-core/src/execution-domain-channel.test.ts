@@ -436,6 +436,43 @@ describe('Core owned-domain byte channel', () => {
     expect(count(f, 'stop_domain')).toBe(1)
   })
 
+  it('paces nonempty output reads and preserves their cursor across a consumer pause', async () => {
+    fakeClock()
+    const pollMs = 100
+    const f = fixture()
+    const channel = await f.open({ ...limits, pollMs })
+    const original = f.call.getMockImplementation()!
+    const reads: number[] = []
+    f.call.mockImplementation(async request => {
+      if (request.method !== 'read_output') return original(request)
+      const offset = request.offset
+      reads.push(offset)
+      return {
+        chunks: [{ offset, stream: 'stdout', data_base64: Buffer.from(String(offset)).toString('base64') }],
+        next_offset: offset + 1, eof: offset === 2, exit_code: offset === 2 ? 0 : null,
+      }
+    })
+    const received: string[] = []
+    channel.stdout.on('data', (bytes: Buffer) => received.push(bytes.toString()))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(reads).toEqual([0])
+
+    channel.setOutputReadEnabled(false)
+    await vi.advanceTimersByTimeAsync(pollMs - 1)
+    channel.setOutputReadEnabled(true)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(reads).toEqual([0])
+
+    await vi.advanceTimersByTimeAsync(1)
+    expect(reads).toEqual([0, 1])
+    await vi.advanceTimersByTimeAsync(pollMs)
+    expect(reads).toEqual([0, 1, 2])
+    expect(received).toEqual(['0', '1', '2'])
+    expect(channel.exitCode).toBe(0)
+    await channel.close()
+    expect(count(f, 'stop_domain')).toBe(1)
+  })
+
   it('keeps output in byte mode rather than counting decoded characters as bytes', async () => {
     const f = fixture(), channel = await f.open()
     expect(() => channel.stdout.setEncoding('utf8')).toThrow('INVALID_REQUEST')

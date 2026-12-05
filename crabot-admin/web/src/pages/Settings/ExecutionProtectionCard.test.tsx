@@ -35,6 +35,7 @@ it('shows the verified repair order when the shared backend was replaced', async
   expect(screen.getByText('请系统管理员检查共享沙盒服务。使用同一服务的实例可能受影响。')).toBeVisible()
   fireEvent.click(screen.getByText('诊断详情'))
   expect(screen.getByText(/确认在途工作已收口，再重启 crabot-execution\.service/)).toBeVisible()
+  expect(screen.getByText(/基础执行保护已就绪，再到该实例的「模块」页重启状态为 stopped 的 crabot-agent 或 memory-default/)).toBeVisible()
   expect(screen.getByRole('button', { name: '重新核验' })).toBeVisible()
 })
 

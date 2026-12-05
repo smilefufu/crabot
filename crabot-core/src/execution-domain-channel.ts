@@ -33,6 +33,7 @@ export class ExecutionDomainChannel {
   private scheduled = false
   private outputTimer?: NodeJS.Timeout
   private outputPollMs: number
+  private nextOutputReadAt = 0
   private outputReadEnabled = true
   private waitingForReadCapacity = false
   private ended = false
@@ -244,6 +245,12 @@ export class ExecutionDomainChannel {
       while (this.outputReadEnabled && this.phase === 'open' && !this.ended) {
         const maximum = Math.min(32768, this.limits.outputBytes - this.stdout.readableLength - this.stderr.readableLength)
         if (maximum <= 0) return
+        const startedAt = performance.now()
+        const delay = Math.ceil(this.nextOutputReadAt - startedAt)
+        if (delay > 0) {
+          this.deferOutput(delay)
+          return
+        }
         let result: ExecutionControlResult
         try {
           result = await this.call({ method: 'read_output', domain_id: this.domain!.domain_id, offset: this.offset, max_bytes: maximum })
@@ -258,6 +265,8 @@ export class ExecutionDomainChannel {
         if (this.phase !== 'open') return
         this.waitingForReadCapacity = false
         const output = validateExecutionOutput(result, this.offset, maximum)
+        // A backlog still shares Root's request budget with fresh proofs and stop.
+        if (output.chunks.length) this.nextOutputReadAt = startedAt + this.limits.pollMs
         this.offset = output.next_offset
         if (output.exit_code !== null) {
           if (this.observedExit !== null && this.observedExit !== output.exit_code) throw new ExecutionControlError('OUTCOME_UNKNOWN')
