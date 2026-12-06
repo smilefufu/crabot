@@ -2490,6 +2490,7 @@ export class ManagerLoop {
             batches: applied.result.batchesApplied,
             folded: applied.result.consumedMessages,
             keep: applied.result.state.history.length,
+            ...(applied.result.prunedToolResults ? { pruned_tool_results: applied.result.prunedToolResults } : {}),
           },
         })
       }

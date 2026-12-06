@@ -52,6 +52,105 @@ import type { LegacyContinuationAuth } from '../../workers/harness/legacy-contin
 import { QueryEstablishmentError } from '../../workers/errors.js'
 import type { ManagerWorkboard } from '../workboard-store.js'
 import { workerViewKinds } from '../worker-candidates.js'
+import { byteLength } from '../../engine/byte-cap.js'
+
+const WORKER_ACTIVITY_MAX_BYTES = 32 * 1024
+const ACTIVITY_TEXT_TRUNCATED_SUFFIX = '…[truncated]'
+const ACTIVITY_DETAIL_TRUNCATED = {
+  _truncated: true,
+  reason: 'activity exceeds 32KB output budget; use get_worker_turn for full paginated output',
+}
+
+function boundJsonString(value: string, maxSerializedBytes: number, suffix: string): string {
+  if (byteLength(JSON.stringify(value)) <= maxSerializedBytes) return value
+  if (byteLength(JSON.stringify(suffix)) > maxSerializedBytes) return ''
+  let low = 0
+  let high = value.length
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2)
+    const candidate = `${value.slice(0, mid)}${suffix}`
+    if (byteLength(JSON.stringify(candidate)) <= maxSerializedBytes) low = mid
+    else high = mid - 1
+  }
+  if (low > 0) {
+    const prev = value.charCodeAt(low - 1)
+    if (prev >= 0xd800 && prev <= 0xdbff) low--
+  }
+  return `${value.slice(0, low)}${suffix}`
+}
+
+/**
+ * 第 1 层入口限流：将 `get_worker_activity` 单次返回限制在 maxBytes（默认 32 KB）内，
+ * 超限时保留 `runtime`、`next_cursor` 与最新若干条活动，避免大回包直接灌爆上下文或撞
+ * 100KB 编排层截断而丢失游标。
+ */
+export function boundWorkerActivityPayload<
+  T extends { readonly activities: ReadonlyArray<WorkerActivity>; readonly next_cursor?: string },
+>(
+  payload: T,
+  maxBytes = WORKER_ACTIVITY_MAX_BYTES,
+): T & { readonly truncated?: true; readonly omitted_earlier_count?: number } {
+  if (byteLength(JSON.stringify(payload)) <= maxBytes || payload.activities.length === 0) {
+    return payload
+  }
+
+  let low = 1
+  let high = payload.activities.length - 1
+  let bestPayload: (T & { readonly truncated: true; readonly omitted_earlier_count: number }) | undefined
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2)
+    const candidate = {
+      ...payload,
+      activities: payload.activities.slice(mid),
+      truncated: true as const,
+      omitted_earlier_count: mid,
+    }
+    if (byteLength(JSON.stringify(candidate)) <= maxBytes) {
+      bestPayload = candidate
+      high = mid - 1
+    } else {
+      low = mid + 1
+    }
+  }
+  if (bestPayload) return bestPayload
+
+  const omittedCount = payload.activities.length - 1
+  const last = payload.activities[omittedCount]
+  const buildSingle = (entry: WorkerActivity) => ({
+    ...payload,
+    activities: [entry],
+    truncated: true as const,
+    omitted_earlier_count: omittedCount,
+  })
+  const detailStripped: WorkerActivity = 'detail' in last && last.detail !== undefined
+    ? { ...last, detail: ACTIVITY_DETAIL_TRUNCATED }
+    : last
+  const detailStrippedPayload = buildSingle(detailStripped)
+  if (byteLength(JSON.stringify(detailStrippedPayload)) <= maxBytes) {
+    return detailStrippedPayload
+  }
+
+  const hasText = detailStripped.text !== undefined
+  const emptyEntry: WorkerActivity = {
+    ...detailStripped,
+    summary: '',
+    ...(hasText ? { text: '' } : {}),
+  }
+  const basePayload = buildSingle(emptyEntry)
+  const baseBytes = byteLength(JSON.stringify(basePayload))
+  if (baseBytes >= maxBytes) return basePayload
+
+  const available = maxBytes - baseBytes
+  const summaryBudget = hasText ? Math.floor(available / 2) : available
+  const summary = boundJsonString(detailStripped.summary, summaryBudget + 2, ACTIVITY_TEXT_TRUNCATED_SUFFIX)
+  const afterSummaryEntry: WorkerActivity = { ...emptyEntry, summary }
+  if (!hasText) return buildSingle(afterSummaryEntry)
+
+  const afterSummaryBytes = byteLength(JSON.stringify(buildSingle(afterSummaryEntry)))
+  const remaining = Math.max(0, maxBytes - afterSummaryBytes)
+  const text = boundJsonString(detailStripped.text!, remaining + 2, ACTIVITY_TEXT_TRUNCATED_SUFFIX)
+  return buildSingle({ ...afterSummaryEntry, text })
+}
 
 export interface WorkerToolsContext {
   /** Current manager session: worker owner and list_workers scope. */
@@ -585,7 +684,7 @@ export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
           ...(after !== undefined ? { after } : {}),
           view: view ?? 'assistant',
         })
-        return ok({ worker_id, view: view ?? 'assistant', ...result })
+        return ok(boundWorkerActivityPayload({ worker_id, view: view ?? 'assistant', ...result }))
       } catch (error) {
         return mapError(`get_worker_activity(${worker_id})`, error)
       }

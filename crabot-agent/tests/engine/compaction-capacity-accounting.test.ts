@@ -92,12 +92,12 @@ describe('compaction capacity accounting', () => {
   it.each([
     { kind: 'manager', groups: 10, chars: 80_000 },
     { kind: 'builtin', groups: 3, chars: 266_667 },
-  ])('fits oversized recent tool groups using observed usage in $kind', async ({ kind, groups, chars }) => {
+  ])('fits oversized recent prose groups using observed usage in $kind', async ({ kind, groups, chars }) => {
     const estimator = new ContextManager({ maxContextTokens: 400_000 })
     const originalInput = createUserMessage('Preserve the original task and its delivery target.')
     const history = [originalInput, ...Array.from({ length: groups }, (_, index) => [
-      createAssistantMessage([{ type: 'tool_use', id: `old-${index}`, name: 'Read', input: {} }], 'tool_use'),
-      createToolResultMessage(`old-${index}`, 'x'.repeat(chars), false),
+      createAssistantMessage([{ type: 'tool_use', id: `old-${index}`, name: 'Read', input: { note: 'x'.repeat(chars) } }], 'tool_use'),
+      createToolResultMessage(`old-${index}`, 'ok', false),
     ]).flat()]
     const read = vi.fn(async () => ({ output: 'x'.repeat(chars), isError: false }))
     const readTool = defineTool({ name: 'Read', description: 'Read', inputSchema: {}, isReadOnly: true, call: read })
@@ -152,6 +152,81 @@ describe('compaction capacity accounting', () => {
     expect(onCompactionEnd).toHaveBeenCalledTimes(1)
     expect(read).toHaveBeenCalledTimes(1)
     expect(result.finalMessages).toContainEqual(originalInput)
+    for (const message of result.finalMessages) {
+      if (!('toolResults' in message)) continue
+      for (const tool of message.toolResults) {
+        expect(result.finalMessages.some(candidate => candidate.role === 'assistant'
+          && candidate.content.some(block => block.type === 'tool_use' && block.id === tool.tool_use_id))).toBe(true)
+      }
+    }
+  })
+
+  it.each([
+    { kind: 'manager', groups: 10, chars: 80_000 },
+    { kind: 'builtin', groups: 3, chars: 266_667 },
+  ])('prunes oversized stale tool_results without LLM summary using observed usage in $kind', async ({ kind, groups, chars }) => {
+    const estimator = new ContextManager({ maxContextTokens: 400_000 })
+    const originalInput = createUserMessage('Preserve the original task and its delivery target.')
+    const history = [originalInput, ...Array.from({ length: groups }, (_, index) => [
+      createAssistantMessage([{ type: 'tool_use', id: `old-${index}`, name: 'Read', input: {} }], 'tool_use'),
+      createToolResultMessage(`old-${index}`, `HEAD_${index}_` + 'x'.repeat(chars) + `_TAIL_${index}`, false),
+    ]).flat()]
+    const read = vi.fn(async () => ({ output: 'x'.repeat(chars), isError: false }))
+    const readTool = defineTool({ name: 'Read', description: 'Read', inputSchema: {}, isReadOnly: true, call: read })
+    const promptTokens = (params: LLMStreamParams) => Math.ceil(1.7 * (
+      estimator.estimateStaticPromptTokens(params.systemPrompt, params.tools)
+      + estimator.estimateTotalTokens(params.messages)
+    ))
+    const requests: number[] = []
+    let summaries = 0
+    const adapter: LLMAdapter = {
+      updateConfig() {},
+      async *stream(params) {
+        yield { type: 'message_start', messageId: 'response' }
+        if (params.tools.length === 0) {
+          summaries++
+          yield { type: 'text_delta', text: 'Should be skipped by Layer 2 prune.' }
+          yield { type: 'message_end', stopReason: 'end_turn' }
+          return
+        }
+        const tokens = promptTokens(params)
+        requests.push(tokens)
+        if (requests.length === 1) {
+          yield { type: 'text_delta', text: 'Analysis '.repeat(100) }
+          yield { type: 'tool_use_start', id: 'new-read', name: 'Read' }
+          yield { type: 'tool_use_delta', id: 'new-read', inputJson: '{}' }
+          yield { type: 'tool_use_end', id: 'new-read' }
+          yield { type: 'message_end', stopReason: 'tool_use', usage: {
+            inputTokens: 1000, cacheReadTokens: tokens - 2000, cacheCreationTokens: 1000, outputTokens: 10,
+          } }
+        } else {
+          yield { type: 'text_delta', text: 'done' }
+          yield { type: 'message_end', stopReason: 'end_turn', usage: { inputTokens: tokens, outputTokens: 10 } }
+        }
+      },
+    }
+    const onCompactionEnd = vi.fn()
+    const options: EngineOptions = {
+      systemPrompt: 'Complete the task.', tools: [readTool], model: 'fixture',
+      contextWindowTokens: 400_000, maxTurns: 2, onCompactionEnd,
+      ...(kind === 'manager' ? { prepareCompaction: (messages, fixedTokens) => ({
+        state: { protectedHead: [], protectedTail: [], history: messages },
+        profile: createManagerCompactionProfile({ mainRequestFixedTokens: fixedTokens,
+          protectedMessageIds: new Set([originalInput.id]) }),
+      }) } : {}),
+    }
+    const result = await runEngine({ prompt: '', initialMessages: history, adapter, options })
+    expect(result.outcome).toBe('completed')
+    expect(requests).toHaveLength(2)
+    expect(requests[0]).toBeGreaterThan(320_000)
+    expect(requests[1]).toBeLessThanOrEqual(320_000)
+    expect(summaries).toBe(0)
+    expect(onCompactionEnd).toHaveBeenCalledTimes(1)
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(result.finalMessages).toContainEqual(originalInput)
+    expect(JSON.stringify(result.finalMessages)).toContain('HEAD_0_')
+    expect(JSON.stringify(result.finalMessages)).toContain('_TAIL_0')
+    expect(JSON.stringify(result.finalMessages)).toContain('旧工具输出已按容量清理')
     for (const message of result.finalMessages) {
       if (!('toolResults' in message)) continue
       for (const tool of message.toolResults) {
