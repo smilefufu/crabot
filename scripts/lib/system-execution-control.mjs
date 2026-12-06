@@ -21,7 +21,7 @@ const same = (a, b) => b && ['pid','parent','owner','started','executable'].ever
 const connect = options => connectExecutionStartup(directory, native.inspectPeerCredentials, { ...limits, ...options })
 const repairMessages = {
   CAPACITY_WAIT: '本次可承诺额度不足。请管理员检查本人实例与平台的已承诺额度、未收口工作及预算；等待资源释放或完成预算核验后，再重试原管理命令。此错误不证明旧工作已停止，也不授权关闭保护。',
-  NOT_READY: '本实例必要保护尚未就绪，具体失败项尚未确定。请管理员先查看原实例状态与执行保护诊断，按实际失败项核对身份、挂载和资源限额；修复并重新核验后再重试原管理命令，不重放业务。',
+  NOT_READY: '本实例必要保护尚未就绪，具体失败项尚未确定。请管理员先执行 sudo crabot system status 查看原实例状态与执行保护诊断，按实际失败项核对身份、挂载和资源限额；修复并重新核验后再重试原管理命令，不重放业务。',
   INVALID_REQUEST: '控制请求被拒绝。请管理员核对当前所选发行与控制服务的版本，使用匹配发行修复组件并保留原配置、记录与成果；修复后重试原管理命令，重新核验通过才可继续。',
   SERVICE_UNAVAILABLE: '未取得执行保护控制服务的可信回执，原因尚未确定，连接失败不证明工作已停止。请管理员先只读检查：\n  systemctl status crabot-execution.service --no-pager\n  journalctl -u crabot-execution.service -n 80 --no-pager\n按实际失败项修复，先确认影响范围；原管理命令重新核验成功才可继续，不自动重放业务。',
 }

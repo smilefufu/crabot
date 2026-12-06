@@ -24,7 +24,8 @@ const repairs: Record<ExecutionControlReasonCode, { title: string; summary: stri
   BACKEND_UNAVAILABLE: {
     title: '专用沙盒服务暂不可用',
     summary: '请系统管理员检查共享沙盒服务。使用同一服务的实例可能受影响。',
-    action: '检查 crabot-execution-server.service、crabot-execution-engine.service 和 crabot-execution-uplink.service。若更换后端进程后仍未就绪，请先通过维护流程停止受影响的实例，确认在途工作已收口，再重启 crabot-execution.service。启动实例后重新核验。'
+    action: '请管理员运行 sudo crabot system status，并检查 crabot-execution-server.service、crabot-execution-engine.service 和 crabot-execution-uplink.service。若更换后端进程后仍未就绪，先按维护流程确认受影响的 Core 均已停止，再重启 crabot-execution.service。'
+      + '如果还有旧沙盒待核对，请保留原账本和额度。控制服务恢复后，仅对仍提示旧沙盒未收口的实例再次执行 crabot stop。确认旧工作域与额度已收口后，只恢复原来运行的实例并重新核验。'
       + '如果 crabot system status 仍显示该实例未就绪，请先确认基础执行保护已就绪，再到该实例的「模块」页重启状态为 stopped 的 crabot-agent 或 memory-default，完成后重新查看 crabot system status。',
   },
   PROFILE_UNQUALIFIED: {

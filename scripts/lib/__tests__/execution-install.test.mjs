@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { parseExecutionImages, readInstalledWorkerExecutors } from '../execution-images.mjs'
 import { executionBootDiagnostic, executionInstallDiagnostic, executionInstallRetry } from '../execution-install-diagnostics.mjs'
+import * as bootSystemd from '../execution-systemd-boot.mjs'
 
 // Shape and refusal fixtures only, never deployment capacity qualification.
 const profile = { arch: 'arm64', image: 'sha256:' + '1'.repeat(64) }
@@ -135,4 +136,40 @@ test('host preparation and namespace failures provide closed administrator repai
   const reference = executionInstallDiagnostic({ install_step: 'configuration', install_reason: 'host_namespace_unverified' })
   assert.match(reference, /host-netns\/host-netns.json/);assert.match(reference, /boot\/Core\/profile/)
   assert.doesNotMatch(context + reference, /private body/)
+})
+
+const observedSharedUnits = (bootActive, bootSub, serverActive) => async ([unit]) => {
+  if (unit === 'crabot-execution-boot.service') return `ActiveState=${bootActive}\nSubState=${bootSub}`
+  assert.equal(unit, 'crabot-execution-server.service')
+  return serverActive
+}
+test('shared server failure after completed boot gives the real runtime repair and verifies before resuming', async () => {
+  const message = await bootSystemd.sharedExecutionFailureDiagnostic(observedSharedUnits('active', 'exited', 'failed'))
+  assert.match(message, /使用该服务的实例/)
+  assert.match(message, /journalctl -u crabot-execution-server\.service -n 80 --no-pager/)
+  assert.match(message, /sudo systemctl start crabot-execution-server\.service/)
+  const steps = [
+    'sudo -H -u 用户名 crabot stop',
+    '确认受影响的 Core 都已停止',
+    'sudo systemctl restart crabot-execution.service',
+    '仅对这些实例再次执行 sudo -H -u 用户名 crabot stop',
+    '确认原工作域和额度已收口',
+    'sudo -H -u 用户名 crabot start -d',
+  ].map(step => message.indexOf(step))
+  assert.ok(steps.every((position, index) => position >= 0 && (index === 0 || position > steps[index - 1])))
+  assert.match(message, /本人旧沙盒工作尚未收口.*保留原账本和额度/)
+  assert.match(message, /原来运行的实例.*重新核验/)
+  assert.doesNotMatch(message, /sudo systemctl start crabot-execution-boot\.service|system start --all/)
+})
+test('only a failed boot recovery emits the boot helper retry', async () => {
+  const failedBoot = await bootSystemd.sharedExecutionFailureDiagnostic(observedSharedUnits('failed', 'failed', 'failed'))
+  assert.match(failedBoot, /journalctl -u crabot-execution-boot\.service/)
+  assert.match(failedBoot, /sudo systemctl start crabot-execution-boot\.service/)
+  assert.doesNotMatch(failedBoot, /sudo systemctl restart crabot-execution\.service/)
+  const unresolved = await bootSystemd.sharedExecutionFailureDiagnostic(observedSharedUnits('activating', 'start', 'failed'))
+  assert.match(unresolved, /核对开机恢复阶段/)
+  assert.doesNotMatch(unresolved, /sudo systemctl start|sudo systemctl restart/)
+  const unavailable = await bootSystemd.sharedExecutionFailureDiagnostic(observedSharedUnits('', '', 'failed'))
+  assert.equal(unavailable, unresolved)
+  assert.equal(await bootSystemd.sharedExecutionFailureDiagnostic(observedSharedUnits('active', 'exited', 'active')), null)
 })

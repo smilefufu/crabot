@@ -215,6 +215,7 @@ for (const [code, message] of [
       assert.match(error.message, /核验|检查/)
       assert.doesNotMatch(error.message, /private-backend|sudo chmod|chmod -R|systemctl restart/)
       if (code === 'CAPACITY_WAIT') assert.doesNotMatch(error.message, /服务尚未就绪|服务损坏/)
+      if (code === 'NOT_READY') assert.match(error.message, /sudo crabot system status/)
       if (code === 'SERVICE_UNAVAILABLE') {
         assert.match(error.message, /systemctl status crabot-execution\.service --no-pager/)
         assert.match(error.message, /journalctl -u crabot-execution\.service -n 80 --no-pager/)
