@@ -16,6 +16,7 @@ export interface DeadShellInfo {
   readonly spawned_by_task_id: string
   readonly owner_friend_id?: string
   readonly worker_id?: string
+  readonly terminated_reason?: string
 }
 
 const DEFAULT_INTERVAL_MS = 300_000
@@ -24,7 +25,7 @@ export class ShellLivenessSweep {
   private timer: ReturnType<typeof setInterval> | null = null
 
   constructor(
-    private readonly registry: Pick<BgEntityRegistry, 'list' | 'reapShellIfDead'>,
+    private readonly registry: Pick<BgEntityRegistry, 'list' | 'reapShellIfDead' | 'get'>,
     private readonly onDeadShell: (info: DeadShellInfo) => void,
     private readonly intervalMs: number = DEFAULT_INTERVAL_MS,
   ) {}
@@ -58,6 +59,8 @@ export class ShellLivenessSweep {
       try {
         const reaped = await this.registry.reapShellIfDead(rec)
         if (!reaped) continue
+        const latest = await this.registry.get(rec.entity_id).catch(() => null)
+        const terminatedReason = latest?.type === 'shell' ? latest.terminated_reason : rec.terminated_reason
         try {
           this.onDeadShell({
             entity_id: rec.entity_id,
@@ -67,6 +70,7 @@ export class ShellLivenessSweep {
             spawned_by_task_id: rec.spawned_by_task_id,
             ...(rec.owner.friend_id ? { owner_friend_id: rec.owner.friend_id } : {}),
             ...(rec.owner.worker_id ? { worker_id: rec.owner.worker_id } : {}),
+            ...(terminatedReason ? { terminated_reason: terminatedReason } : {}),
           })
         } catch (error) {
           console.error(`[ShellLivenessSweep] dead shell notification failed for ${rec.entity_id}:`, error)

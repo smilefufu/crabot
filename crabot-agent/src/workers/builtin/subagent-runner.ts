@@ -14,7 +14,7 @@ import { resolveImageFromPaths } from '../../agent/media-resolver.js'
 import { thinkingParam } from '../../engine/llm-adapter-types.js'
 import { spawnPersistentAgent } from '../../engine/bg-entities/bg-agent.js'
 import type { BgEntityRegistry } from '../../engine/bg-entities/registry.js'
-import type { BgAgentRegistryRecord } from '../../engine/bg-entities/types.js'
+import type { BgAgentRegistryRecord, BgShellRegistryRecord } from '../../engine/bg-entities/types.js'
 import { createLspDiagnosticsHook } from '../../hooks/defaults.js'
 import type { TraceStore } from '../../core/trace-store.js'
 import type { ResolvedPermissions, SkillConfig, SubAgentConfig } from '../../types.js'
@@ -75,6 +75,8 @@ export class BuiltinSubagentRunner {
   private readonly abortControllers = new Map<string, AbortController>()
   private readonly executions = new Map<string, { session: ChildExecutionSession; callerInstanceId?: string }>()
   private shellExitNotifier?: (entityId: string) => Promise<void>
+  private shellPromotedWatcher?: (record: BgShellRegistryRecord, workerGoal?: string) => void
+  private shellKilledWatcher?: (entityId: string) => void
   private registry?: BgEntityRegistry
   private readonly redactText: (text: string) => string
 
@@ -91,6 +93,14 @@ export class BuiltinSubagentRunner {
   }
 
   setShellExitNotifier(notify: (entityId: string) => Promise<void>): void { this.shellExitNotifier = notify }
+
+  setShellPromotedWatcher(watch: (record: BgShellRegistryRecord, workerGoal?: string) => void): void {
+    this.shellPromotedWatcher = watch
+  }
+
+  setShellKilledWatcher(unwatch: (entityId: string) => void): void {
+    this.shellKilledWatcher = unwatch
+  }
 
   setRegistry(registry: BgEntityRegistry): void {
     this.registry = registry
@@ -162,10 +172,13 @@ export class BuiltinSubagentRunner {
         const owner = { friend_id: `__system_${worker.worker_id}`, worker_id: worker.worker_id,
           ...(worker.incarnation_id ? { incarnation_id: worker.incarnation_id } : {}), subagent_id: entityId }
         const deps = { registry, cursorMap: new Map<string, number>(), taskId: entityId,
-          ownerWorkerId: worker.worker_id, ownerIncarnationId: worker.incarnation_id, ownerSubagentId: entityId, redactText: this.redactText }
+          ownerWorkerId: worker.worker_id, ownerIncarnationId: worker.incarnation_id, ownerSubagentId: entityId, redactText: this.redactText,
+          onShellKilled: (killedId: string) => this.shellKilledWatcher?.(killedId) }
         const rebound = [
           createBashTool(execution.getCwd, undefined, { registry, owner, taskId: worker.worker_id,
+            onShellPromoted: record => this.shellPromotedWatcher?.(record, input.task),
             onShellExit: info => {
+              this.shellKilledWatcher?.(info.entity_id)
               session.notifyShell()
               void this.shellExitNotifier?.(info.entity_id).catch(error => console.error('[builtin-child] shell notification pending:', error))
             } }),

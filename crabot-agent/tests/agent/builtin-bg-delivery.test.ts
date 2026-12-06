@@ -371,4 +371,32 @@ describe('builtin background shell exit routing', () => {
     })
     expect(complete).toHaveBeenCalledOnce()
   })
+
+  it('renderShellExitNotification includes terminated_reason from info or persisted shell record', async () => {
+    const handler = makeHandler()
+    handler.readShellLogTail = vi.fn().mockResolvedValue('tail-line')
+    handler.bgRegistry.get.mockResolvedValue({
+      entity_id: 'bg-gov-2',
+      type: 'shell',
+      status: 'killed',
+      terminated_reason: '3 分钟旁路判定终止：无界扫描',
+    })
+
+    const fromInfo = await AgentHandler.prototype.renderShellExitNotification.call(handler, {
+      entity_id: 'bg-gov-1',
+      command: 'find . -name "*.log"',
+      status: 'killed',
+      exit_code: -1,
+      terminated_reason: '达到 30 分钟硬墙钟生存上限',
+    })
+    expect(fromInfo).toContain('终止原因: 达到 30 分钟硬墙钟生存上限')
+
+    const fromRecord = await AgentHandler.prototype.renderShellExitNotification.call(handler, {
+      entity_id: 'bg-gov-2',
+      command: 'grep -rn foo .',
+      status: 'killed',
+      exit_code: -1,
+    })
+    expect(fromRecord).toContain('终止原因: 3 分钟旁路判定终止：无界扫描')
+  })
 })
