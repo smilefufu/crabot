@@ -1,5 +1,14 @@
 # Crabot 项目进度
 
+### 分层上下文压缩优化与入口限流（2026-12-06，PR #280，已合并，未部署）
+
+- 对应真实生产长任务压缩膨胀与 72KB 大工具回包问题（merge `c99b5b43`，spec `2026-12-06-layered-context-compaction-design.md`，protocol v3 §4.2 / §4.3）：
+  1. **第 1 层入口限流（`worker-tools.ts`）**：`boundWorkerActivityPayload` 将 Manager `get_worker_activity` 返回序列化 JSON 限制在 32 KB，超限时保留 `runtime`、`next_cursor` 与最新活动（标 `truncated` / `omitted_earlier_count`），单条超大时降级剥离 `detail` 并按 UTF-8 / UTF-16 代理对安全裁剪；Admin `get_worker_trace` 不受影响。
+  2. **第 2 层零 LLM Prune 与短路（`context-manager.ts` / `loop.ts`）**：`fit_hard_cap` 边界先对保护窗口 `min(30K, 15% 窗口)` 之外 `>2000` 字已消化旧 `tool_result` 留 ~800 字头尾片段（严守 `assistant`/思考签名/`tool_use.input`/受保护输入与未消化结果不变）；降至 `<= 85% hardCap`（`force` 且本机低估时另要求降幅 `>=30%`）即原子提交短路跳过 LLM 摘要；回落第 3 层若首批即失败恢复原始未清理状态，`context_assembly` span 记录 `pruned_tool_results`。
+  3. **第 3 层序列化保底与滚动收敛（`context-manager.ts`）**：Manager `tool_result` 限 4000 字头尾保留（`tool_use.input` 仍全文保留），builtin 改 2000 字头尾保留；`DEFAULT_COMPACT_SYSTEM_PROMPT` 增约 2000~4000 字软预算与退场规则，且 `previousSummary > 6000` 字时追加显式瘦身指令；继续不传硬 `maxTokens` 与 `thinking`。
+- 验证：`crabot-shared` 与 `crabot-agent`（`tsc --noEmit` + `tsc`）构建通过；6 个核心套件 272/272 通过（含 `context-manager.test.ts` 55/55、`loop.test.ts` 165/165），`worker-tools.test.ts` 中 `get_worker_activity` 新旧用例通过（仅 line 277 文案断言属 `origin/main` 既有差异）；使用 `192.168.28.250` 配置的 `token.vongcloud.com` `deepseek-flash` 完成合成样本 A/B 重放（4 轮 21.9K 胖摘要滚动输入 token `-79%`、输出 token `-37%`、耗时 `-40%`、摘要由 `21906 → 3534` 字收敛、下游 6 题 QA `6/6`；C1 大 `tool_result` 场景 0 LLM 调用短路替代原 39.7s / 455K inTok 调用）。
+- Review：PR #280 获 `@claude` 无阻塞 Approve 并自动 squash 合并，3 条非阻塞建议中 #1（`before<=hardCap && force` 的 `0.7` 保守短路条件）与 #2 后续建议已补入 spec。
+
 ### v2026.12.4.1 / 0.9.0-rc.1 最终预览版（2026-12-04，已公开发包）
 
 - [发布页](https://github.com/smilefufu/crabot/releases/tag/v2026.12.4.1)（标题：`Crabot v2026.12.4.1 · 最终预览版 (0.9.0-rc.1)`，`Latest`），源码固定 `c6e04de8543032e5e0d84355fee6ea481887b762`。定位为接入完整沙盒隔离前的公开最终预览版，已收录 `6c4a21d6..c6e04de8` 全部改动（含 `#277` 自省与 MCP/Skill 自管理 Phase 1、`#278` GUI 启动关键路径 Tier 1 优化、`a686f094` 托管 IPC 句柄释放、`c6e04de8` compaction 重试阶段配置热更及此前已合并的 `#263`–`#276`）。
