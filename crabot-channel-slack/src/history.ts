@@ -1,6 +1,6 @@
 import { RpcError } from 'crabot-shared'
 import { messageFeatures, messageText } from './event-mapper.js'
-import { platformError } from './slack-client.js'
+import { extractNetworkErrorCode, platformError } from './slack-client.js'
 import { paginate } from './store.js'
 import type { HistoryMessage, PaginationParams, SlackApi, SlackHistoryMessage } from './types.js'
 
@@ -29,6 +29,8 @@ export function normalizeHistoryTimeRange(range?: HistoryTimeRange) {
   if (from !== undefined && to !== undefined && from >= to) throw new RpcError('INVALID_ARGUMENT', '历史时间必须满足 start < end')
   return { start: range.start ?? range.after, end: range.end ?? range.before }
 }
+
+const SAFE_NETWORK_ERROR_CHAIN_RE = /^(?:[A-Z][A-Z0-9_]+|slack_[a-z_]+)(?:>(?:[A-Z][A-Z0-9_]+|slack_[a-z_]+)){0,9}$/
 
 function unavailable(reason: string): never { throw new RpcError('CHANNEL_HISTORY_UNAVAILABLE', `Slack 历史查询不可用：${reason}`) }
 function timestamp(ts: string): bigint {
@@ -75,13 +77,18 @@ export async function queryChannelHistory(api: SlackApi, conversationId: string,
       if (error instanceof RpcError) {
         let hint = '请根据错误稍后重试或检查渠道配置'
         if (error.code === 'PERMISSION_DENIED') hint = '检查 history scope 并重新授权，确认 Bot 已加入频道'
-        if (error.code === 'RATE_LIMITED') {
+        else if (error.code === 'UNAUTHORIZED') hint = 'Slack 凭据失效，请在 Admin 更新并重启模块'
+        else if (error.code === 'NOT_FOUND') hint = '目标频道不存在或 Bot 无权访问'
+        else if (error.code === 'RATE_LIMITED') {
           const seconds = Number(error.details?.retry_after)
           hint = Number.isFinite(seconds) && seconds > 0 ? `平台限流，请在 ${seconds} 秒后重试` : '平台限流，请稍后重试'
+        } else if (typeof error.details?.network_error === 'string' && SAFE_NETWORK_ERROR_CHAIN_RE.test(error.details.network_error)) {
+          hint = `网络或代理请求失败（${error.details.network_error}），请稍后重试或检查网络代理`
         }
         throw new RpcError(error.code, `Slack 历史查询失败：${hint}`, error.details)
       }
-      unavailable('平台请求失败，请稍后重试')
+      const networkCode = extractNetworkErrorCode(error)
+      unavailable(networkCode ? `平台网络请求失败（${networkCode}），请稍后重试或检查网络代理` : '平台请求失败，请稍后重试')
     }
     if (result.is_limited) unavailable('平台历史受限，不能确认所需范围')
     if (!Array.isArray(result.messages)) unavailable('平台未返回消息列表')
