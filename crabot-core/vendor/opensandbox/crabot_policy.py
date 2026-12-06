@@ -12,6 +12,7 @@ import re
 import stat
 import subprocess
 import threading
+import time
 
 _current = threading.local()
 _UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
@@ -71,12 +72,85 @@ def _verify_security(attrs, role, pid):
     # Canonical JSON also distinguishes booleans from numeric syscall arguments.
     if len(seccomp) != 1 or json.dumps(json.loads(seccomp[0]), sort_keys=True) != json.dumps(expected, sort_keys=True):
         raise RuntimeError("workload seccomp differs from fixed role")
-    if pid and (attrs.get("AppArmorProfile") != APPARMOR_PROFILE or Path(f"/proc/{pid}/attr/current").read_text().strip() != APPARMOR_PROFILE + " (enforce)"):
+    if pid and attrs.get("AppArmorProfile") != APPARMOR_PROFILE:
         raise RuntimeError("workload AppArmor is not enforced")
     if not pid and attrs.get("AppArmorProfile") != APPARMOR_PROFILE and not (
         attrs.get("AppArmorProfile") == "" and (attrs.get("State") or {}).get("Status") == "created"
     ):
         raise RuntimeError("created workload AppArmor differs")
+
+
+def _process_group(process):
+    paths = [line[3:] for line in (process / "cgroup").read_text().splitlines() if line.startswith("0::")]
+    if len(paths) != 1:
+        raise RuntimeError("backend process cgroup is not verified")
+    return paths[0]
+
+
+def _process_start_ticks(process):
+    fields = (process / "stat").read_text().rpartition(") ")[2].split()
+    if (len(fields) <= 19 or fields[0] in ("Z", "X", "x")
+            or not re.fullmatch(r"[1-9][0-9]{0,19}", fields[19])):
+        raise RuntimeError("backend process identity is not verified")
+    return fields[19]
+
+
+def _verify_running_apparmor(container, process, parent, just_started):
+    enforced = APPARMOR_PROFILE + " (enforce)"
+    label_file = process / "attr/current"
+    original_start = _process_start_ticks(process) if just_started else None
+    label = label_file.read_text().strip()
+    if label == enforced:
+        return
+    if not just_started or label != "unconfined":
+        raise RuntimeError("workload AppArmor is not enforced")
+
+    # The bundled runc acknowledges start before execve applies the profile.
+    deadline = time.monotonic_ns() + 200_000_000
+    original = container.attrs
+    container_id = original.get("Id")
+    state = original.get("State") or {}
+    pid = state.get("Pid")
+    if (not isinstance(container_id, str) or not re.fullmatch(r"[a-f0-9]{64}", container_id)
+            or container_id != container.id or state.get("Running") is not True
+            or any(state.get(key) for key in ("Paused", "Restarting", "Dead"))):
+        raise RuntimeError("backend startup container identity is not verified")
+    group = parent.rstrip("/") + "/docker-" + container_id + ".scope"
+
+    def assert_original_process():
+        if _process_group(process) != group or _process_start_ticks(process) != original_start:
+            raise RuntimeError("backend process changed during AppArmor verification")
+
+    def remaining_ns():
+        remaining = deadline - time.monotonic_ns()
+        if remaining <= 0:
+            raise RuntimeError("workload AppArmor is not enforced")
+        return remaining
+
+    assert_original_process()
+    while label == "unconfined":
+        time.sleep(min(10_000_000, remaining_ns()) / 1_000_000_000)
+        remaining_ns()
+        assert_original_process()
+        label = label_file.read_text().strip()
+
+    if label != enforced:
+        raise RuntimeError("workload AppArmor is not enforced")
+    # Use the installed Docker client's inspect route with a per-request
+    # deadline. Changing its shared default would affect sibling creations.
+    api = container.client.api
+    response = api._get(api._url("/containers/{0}/json", container_id), timeout=remaining_ns() / 1_000_000_000)
+    current = api._result(response, True)
+    state = current.get("State") or {}
+    if (container.id != container_id or state.get("Pid") != pid or state.get("Running") is not True
+            or any(state.get(key) for key in ("Paused", "Restarting", "Dead"))
+            or any(current.get(key) != original.get(key) for key in ("Id", "HostConfig", "Config", "AppArmorProfile"))):
+        raise RuntimeError("backend container changed during AppArmor verification")
+    assert_original_process()
+    if label_file.read_text().strip() != enforced:
+        raise RuntimeError("workload AppArmor is not enforced")
+    assert_original_process()
+    remaining_ns()
 
 
 def _private_json(path, maximum=65536):
@@ -497,18 +571,20 @@ def verify(container, role, running=False, *, retained=False):
     if log_config.get("Type") != "local" or log_config.get("Config") != {"max-size": "1m", "max-file": "2"}:
         raise RuntimeError("backend log limit inspection mismatch")
     pid = state.get("Pid", 0)
+    if type(pid) is not int or pid < 0:
+        raise RuntimeError("backend container PID is not verified")
     _verify_security(container.attrs, role, pid)
     if running and not pid:
         raise RuntimeError("backend container exited before verification")
     if pid:
+        process = Path(f"/proc/{pid}")
+        if not _process_group(process).startswith(value["cgroup_path"].rstrip("/") + "/"):
+            raise RuntimeError("backend process escaped its protected resource parent")
+        _verify_running_apparmor(container, process, value["cgroup_path"], running)
         if role == "work":
-            status = dict(line.split(":", 1) for line in Path(f"/proc/{pid}/status").read_text().splitlines() if ":" in line)
+            status = dict(line.split(":", 1) for line in (process / "status").read_text().splitlines() if ":" in line)
             if any(int(item) != data["workload_uid"] for item in status.get("Uid", "").split()) or len(status.get("Uid", "").split()) != 4:
                 raise RuntimeError("backend workload UID changed")
-        entries = Path(f"/proc/{pid}/cgroup").read_text().splitlines()
-        paths = [line[3:] for line in entries if line.startswith("0::")]
-        if len(paths) != 1 or not paths[0].startswith(value["cgroup_path"].rstrip("/") + "/"):
-            raise RuntimeError("backend process escaped its protected resource parent")
 
 
 def _retained_boot_ids():

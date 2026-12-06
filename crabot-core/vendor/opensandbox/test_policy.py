@@ -296,6 +296,121 @@ class PolicyTests(unittest.TestCase):
         with patch.object(Path, "read_text", autospec=True, side_effect=read):
             with self.assertRaisesRegex(RuntimeError, "escaped"): policy.verify(container, "work", running=True)
 
+    def started_container(self, role_name):
+        container = self.container("a", DOMAINS[0])
+        limits = self.platform["infrastructure"] if role_name == "infrastructure" else role("a")
+        container.attrs.update(Id=container.id, AppArmorProfile=policy.APPARMOR_PROFILE,
+                               State={"Pid": 123, "Status": "running", "Running": True})
+        container.attrs["HostConfig"]["CgroupParent"] = limits["parent"]
+        container.attrs["HostConfig"]["SecurityOpt"][2] = "seccomp=" + json.dumps(policy._security_policy(role_name))
+        container.reload = Mock()
+        api = Mock()
+        api._url.return_value = "fixture-engine-inspect"
+        api._result.return_value = copy.deepcopy(container.attrs)
+        container.client = types.SimpleNamespace(api=api)
+        return container, limits["cgroup_path"] + "/docker-" + container.id + ".scope"
+
+    def kernel_readback(self, group, *, enforcement_ms=20, change=None):
+        elapsed = 0
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += round(seconds * 1_000_000_000)
+
+        clock = types.SimpleNamespace(monotonic_ns=lambda: elapsed, sleep=Mock(side_effect=advance))
+
+        def read(file):
+            self.assertIn(file.name, ("stat", "cgroup", "current", "status"))
+            if file.name == "stat":
+                start = "22" if change == "birth" and elapsed else "21"
+                return "123 (runc (init)) " + " ".join(["S", *["0"] * 18, start])
+            if file.name == "cgroup":
+                return "0::" + (group + "-other" if change == "group" and elapsed else group) + "\n"
+            if file.name == "status":
+                return "Uid:\t62001\t62001\t62001\t62001\n"
+            if change == "read" and elapsed:
+                raise PermissionError("fixture cannot read the label")
+            if change == "complain":
+                return policy.APPARMOR_PROFILE + " (complain)"
+            if enforcement_ms is not None and elapsed >= enforcement_ms * 1_000_000:
+                return policy.APPARMOR_PROFILE + " (enforce)"
+            return "unconfined\n"
+
+        return clock, read
+
+    def test_just_started_roles_wait_for_same_process_to_enter_enforce_before_returning(self):
+        for role_name in ("work", "auxiliary", "infrastructure"):
+            with self.subTest(role=role_name):
+                container, group = self.started_container(role_name)
+                clock, read = self.kernel_readback(group)
+                with patch.object(policy, "time", clock, create=True), patch.object(Path, "read_text", autospec=True, side_effect=read):
+                    policy.verify(container, role_name, running=True)
+                self.assertEqual(clock.monotonic_ns(), 20_000_000)
+                self.assertEqual(clock.sleep.call_count, 2)
+                container.reload.assert_called_once()
+                api = container.client.api
+                api._url.assert_called_once_with("/containers/{0}/json", container.id)
+                api._get.assert_called_once_with("fixture-engine-inspect", timeout=.18)
+
+    def test_already_enforced_is_immediate_and_restore_cannot_wait(self):
+        container, group = self.started_container("work")
+        clock, read = self.kernel_readback(group, enforcement_ms=0)
+        with patch.object(policy, "time", clock, create=True), patch.object(Path, "read_text", autospec=True, side_effect=read):
+            policy.verify(container, "work", running=True)
+        clock.sleep.assert_not_called()
+        container.reload.assert_called_once()
+        container.client.api._get.assert_not_called()
+
+        clock, read = self.kernel_readback(group)
+        with patch.object(policy, "time", clock, create=True), patch.object(Path, "read_text", autospec=True, side_effect=read):
+            with self.assertRaisesRegex(RuntimeError, "AppArmor"):
+                policy.verify(container, "work")
+        clock.sleep.assert_not_called()
+
+    def test_unconfined_has_a_hard_deadline_and_cannot_be_accepted_at_expiry(self):
+        for transition in (None, 200):
+            with self.subTest(transition=transition):
+                container, group = self.started_container("work")
+                clock, read = self.kernel_readback(group, enforcement_ms=transition)
+                with patch.object(policy, "time", clock, create=True), patch.object(Path, "read_text", autospec=True, side_effect=read):
+                    with self.assertRaisesRegex(RuntimeError, "AppArmor"):
+                        policy.verify(container, "work", running=True)
+                self.assertEqual(clock.monotonic_ns(), 200_000_000)
+                self.assertEqual(clock.sleep.call_count, 20)
+                container.reload.assert_called_once()
+                container.client.api._get.assert_not_called()
+
+    def test_bootstrap_readback_rejects_identity_changes_and_untrusted_labels(self):
+        for case in ("birth", "group", "read", "complain", "engine_profile", "other_leaf", "returned_id", "returned_pid",
+                     "returned_options", "late_engine"):
+            with self.subTest(case=case):
+                container, group = self.started_container("work")
+                if case == "engine_profile":
+                    container.attrs["AppArmorProfile"] = "docker-default"
+                if case == "other_leaf":
+                    group += "-other"
+                api = container.client.api
+                readback = api._result.return_value
+                if case == "returned_id":
+                    readback["Id"] = "b" * 64
+                if case == "returned_pid":
+                    readback["State"]["Pid"] += 1
+                if case == "returned_options":
+                    readback["HostConfig"]["SecurityOpt"] = []
+                clock, read = self.kernel_readback(group, change=case)
+                if case == "late_engine":
+                    api._get.side_effect = lambda *_a, **_kw: clock.sleep(.18)
+                with patch.object(policy, "time", clock, create=True), patch.object(Path, "read_text", autospec=True, side_effect=read):
+                    with self.assertRaises((OSError, RuntimeError)):
+                        policy.verify(container, "work", running=True)
+                if case in ("complain", "engine_profile", "other_leaf"):
+                    clock.sleep.assert_not_called()
+                elif case == "late_engine":
+                    self.assertEqual(clock.monotonic_ns(), 200_000_000)
+                else:
+                    self.assertGreater(clock.monotonic_ns(), 0)
+                    self.assertLess(clock.monotonic_ns(), 200_000_000)
+
 
 class SecurityAssetTests(unittest.TestCase):
     def test_fixed_assets_preserve_every_base_rule_and_only_append_the_documented_six(self):
