@@ -1269,4 +1269,228 @@ describe('ContextManager.compactIncrementally', () => {
     expect(calls.length).toBeGreaterThan(0)
     expect(calls.length).toBeLessThanOrEqual(4)
   })
+
+  it('prunes old digested tool_results cleanly without calling LLM and preserves recent/reasoning/inputs', async () => {
+    const cm = new ContextManager({ maxContextTokens: 40_000 }) // protectWindow = min(30k, 6k) = 6k tokens
+    const oldAssistant = createAssistantMessage([
+      { type: 'raw_reasoning', data: { reasoning_content: 'keep my reasoning' } },
+      { type: 'tool_use', id: 'tu-old', name: 'get_worker_activity', input: { note: 'INPUT_KEEP_' + 'i'.repeat(5000) } },
+    ], 'tool_use')
+    const oldResult = createToolResultMessage(
+      'tu-old',
+      'OLD_HEAD_MARKER_' + 'a'.repeat(120_000) + '_OLD_TAIL_MARKER',
+      true,
+    )
+    const midAssistant = createAssistantMessage([
+      { type: 'tool_use', id: 'tu-recent', name: 'Read', input: {} },
+    ], 'tool_use')
+    const recentDigested = createToolResultMessage(
+      'tu-recent',
+      'RECENT_KEEP_' + 'b'.repeat(24_000),
+      false,
+    )
+    const trailingAssistant = createAssistantMessage([{ type: 'text', text: 'digested' }], 'tool_use')
+    const unprocessedResult = createToolResultMessage(
+      'tu-unprocessed',
+      'UNPROCESSED_KEEP_' + 'c'.repeat(20_000),
+      false,
+    )
+    const state: CompactionState = {
+      protectedHead: [],
+      history: [oldAssistant, oldResult, midAssistant, recentDigested, trailingAssistant, unprocessedResult],
+      protectedTail: [],
+    }
+    const batches: CompactionState[] = []
+    const { adapter, calls } = scriptedAdapter(() => {
+      throw new Error('must not call LLM when Layer 2 prune short-circuits')
+    })
+
+    const result = await cm.compactIncrementally({
+      state,
+      profile: createManagerCompactionProfile({
+        mainRequestFixedTokens: 100,
+        onBatchApplied: (batch) => { batches.push(batch.state) },
+      }),
+      target: { kind: 'fit_hard_cap', hardCapTokens: 32_000 },
+      adapter,
+      model: 'test-model',
+    })
+
+    expect(result.failedReason).toBeUndefined()
+    expect(calls).toHaveLength(0)
+    expect(result.batchesApplied).toBe(1)
+    expect(result.consumedMessages).toBe(0)
+    expect(result.prunedToolResults).toBe(1)
+    expect(batches).toHaveLength(1)
+
+    const prunedResultMsg = result.state.history[1]
+    expect('toolResults' in prunedResultMsg).toBe(true)
+    if ('toolResults' in prunedResultMsg) {
+      expect(prunedResultMsg.toolResults[0].tool_use_id).toBe('tu-old')
+      expect(prunedResultMsg.toolResults[0].is_error).toBe(true)
+      expect(prunedResultMsg.toolResults[0].content).toContain('OLD_HEAD_MARKER_')
+      expect(prunedResultMsg.toolResults[0].content).toContain('_OLD_TAIL_MARKER')
+      expect(prunedResultMsg.toolResults[0].content).toContain('原长')
+      expect(prunedResultMsg.toolResults[0].content.length).toBeLessThan(2000)
+    }
+    // Untouched: old assistant + raw_reasoning + tool_use.input, recent digested, unprocessed trailing result
+    expect(result.state.history[0]).toEqual(oldAssistant)
+    expect(result.state.history[3]).toEqual(recentDigested)
+    expect(result.state.history[5]).toEqual(unprocessedResult)
+
+    // Idempotent if invoked again when already pruned and under hardCap
+    const second = await cm.compactIncrementally({
+      state: result.state,
+      profile: createManagerCompactionProfile({ mainRequestFixedTokens: 100 }),
+      target: { kind: 'fit_hard_cap', hardCapTokens: 32_000 },
+      adapter,
+      model: 'test-model',
+    })
+    expect(second.batchesApplied).toBe(0)
+    expect(second.state).toEqual(result.state)
+  })
+
+  it('restores original unpruned state when Layer 2 falls through to Layer 3 and LLM fails on batch 1', async () => {
+    const cm = new ContextManager({ maxContextTokens: 40_000 })
+    const oldAssistant = createAssistantMessage([
+      { type: 'tool_use', id: 'tu-old', name: 'Read', input: {} },
+    ], 'tool_use')
+    const oldResult = createToolResultMessage('tu-old', 'OLD_' + 'a'.repeat(50_000), false)
+    // Heavy prose after oldResult ensures afterPrune > 0.85 * hardCap (falls through to Layer 3)
+    const heavyProse = createUserMessage('Heavy discussion '.repeat(9000))
+    const midAssistant = createAssistantMessage([
+      { type: 'tool_use', id: 'tu-mid', name: 'Read', input: {} },
+    ], 'tool_use')
+    const midResult = createToolResultMessage('tu-mid', 'MID_' + 'b'.repeat(8000), false)
+    const endAssistant = createAssistantMessage([{ type: 'text', text: 'noted' }], 'end_turn')
+    const state: CompactionState = {
+      protectedHead: [],
+      history: [oldAssistant, oldResult, heavyProse, midAssistant, midResult, endAssistant],
+      protectedTail: [],
+    }
+    const { adapter, calls } = scriptedAdapter(() => new Error('provider 429'))
+
+    const result = await cm.compactIncrementally({
+      state,
+      profile: createManagerCompactionProfile({ preferredKeepRecent: 1, summarySystemPrompt: 'summarize' }),
+      target: { kind: 'fit_hard_cap', hardCapTokens: 32_000 },
+      adapter,
+      model: 'test-model',
+    })
+
+    expect(calls.length).toBeGreaterThan(0)
+    expect(result.batchesApplied).toBe(0)
+    expect(result.failedReason).toContain('provider 429')
+    // Must restore original unpruned state on batch-1 failure
+    expect(result.state).toEqual(state)
+    expect(result.messages).toHaveLength(6)
+  })
+
+  it('bounds Manager tool_result to 4000 chars head+tail while keeping tool_use.input and bloated-summary slimming directive', async () => {
+    const cm = new ContextManager({ maxContextTokens: 200_000 })
+    const fullInput = { worker_id: 'w-1', text: 'INPUT_START_' + 'u'.repeat(5000) + '_INPUT_END' }
+    const largeOutput = 'RES_HEAD_' + 'r'.repeat(12_000) + '_RES_EXIT_CODE=0_TAIL'
+    const bloatedPrev = 'PREV_SUMMARY_'.repeat(600) // > 6000 chars
+    const history: EngineMessage[] = [
+      createAssistantMessage([{ type: 'tool_use', id: 'tu-1', name: 'send_to_worker', input: fullInput }], 'tool_use'),
+      createToolResultMessage('tu-1', largeOutput, false),
+      createUserMessage('recent'),
+    ]
+    const { adapter, calls } = scriptedAdapter(() => ({ text: 'concise updated summary' }))
+
+    const result = await cm.compactIncrementally({
+      state: { protectedHead: [], previousSummary: bloatedPrev, history, protectedTail: [] },
+      profile: createManagerCompactionProfile({ preferredKeepRecent: 1 }),
+      target: { kind: 'preserve_recent' },
+      adapter,
+      model: 'test-model',
+    })
+
+    expect(result.failedReason).toBeUndefined()
+    expect(calls).toHaveLength(1)
+    const prompt = promptText(calls[0])
+    // tool_use.input stays 100% verbatim
+    expect(prompt).toContain(JSON.stringify(fullInput))
+    // Manager tool_result is bounded head+tail with 4000 cap, keeping tail evidence
+    expect(prompt).toContain('RES_HEAD_')
+    expect(prompt).toContain('_RES_EXIT_CODE=0_TAIL')
+    expect(prompt).toContain('工具输出已截断（省略中段）')
+    expect(prompt).not.toContain('r'.repeat(5000))
+    // Bloated previousSummary (>6000 chars) appends slimming directive
+    expect(prompt).toContain('主动瘦身收敛至约 2000~4000 字')
+  })
+
+  it('bounds builtin tool_result with head+tail preserving trailing error marker', async () => {
+    const cm = new ContextManager({ maxContextTokens: 100_000 })
+    const output = 'STDOUT_HEAD_' + 'o'.repeat(10_000) + '_STDERR_EXIT_1_TAIL'
+    const state: CompactionState = {
+      protectedHead: [createUserMessage('task')],
+      previousSummary: 'short prev summary',
+      history: [
+        createAssistantMessage([{ type: 'tool_use', id: 'tu-b', name: 'Bash', input: { command: 'test' } }], 'tool_use'),
+        createToolResultMessage('tu-b', output, true),
+        createUserMessage('keep'),
+      ],
+      protectedTail: [],
+    }
+    const { adapter, calls } = scriptedAdapter(() => ({ text: 'concise summary' }))
+
+    const result = await cm.compactIncrementally({
+      state,
+      profile: createBuiltinCompactionProfile({ preferredKeepRecent: 1 }),
+      target: { kind: 'preserve_recent' },
+      adapter,
+      model: 'test-model',
+    })
+
+    expect(result.failedReason).toBeUndefined()
+    const prompt = promptText(calls[0])
+    expect(prompt).toContain('STDOUT_HEAD_')
+    expect(prompt).toContain('_STDERR_EXIT_1_TAIL')
+    expect(prompt).toContain('工具输出已截断（省略中段）')
+    expect(prompt).not.toContain('o'.repeat(3000))
+    expect(prompt).not.toContain('主动瘦身收敛')
+  })
+
+  it('commits pruned state without lossy recoverCapacity when prune reaches (0.85 * hardCap, 1.0 * hardCap] and no safe LLM batch exists', async () => {
+    // hardCap = 32_000, shortCircuitCap = 27_200, protectWindow = 6_000.
+    const cm = new ContextManager({ maxContextTokens: 40_000 })
+    const oldAssistant = createAssistantMessage([{ type: 'tool_use', id: 'tu-old', name: 'Read', input: {} }], 'tool_use')
+    const protectedNote = createUserMessage('KEEP_INTACT_' + 'p'.repeat(92_000))
+    const oldResult = createToolResultMessage('tu-old', 'OLD_HEAD_' + 'x'.repeat(24_000) + '_OLD_TAIL', false)
+    const midAssistant = createAssistantMessage([{ type: 'tool_use', id: 'tu-mid', name: 'Read', input: {} }], 'tool_use')
+    const protectedMid = createUserMessage('mid-input')
+    const midResult = createToolResultMessage('tu-mid', 'r'.repeat(24_000), false)
+    const endAssistant = createAssistantMessage([{ type: 'text', text: 'noted' }], 'end_turn')
+    const state: CompactionState = {
+      protectedHead: [],
+      history: [oldAssistant, protectedNote, oldResult, midAssistant, protectedMid, midResult, endAssistant],
+      protectedTail: [],
+    }
+    const batches: CompactionState[] = []
+    const { adapter, calls } = scriptedAdapter(() => ({ text: 'unused' }))
+
+    const result = await cm.compactIncrementally({
+      state,
+      profile: createManagerCompactionProfile({
+        preferredKeepRecent: 1,
+        protectedMessageIds: new Set([protectedNote.id, protectedMid.id, endAssistant.id]),
+        onBatchApplied: (batch) => { batches.push(batch.state) },
+      }),
+      target: { kind: 'fit_hard_cap', hardCapTokens: 32_000 },
+      adapter,
+      model: 'test-model',
+    })
+
+    expect(calls).toHaveLength(0)
+    expect(result.failedReason).toBeUndefined()
+    expect(result.batchesApplied).toBe(1)
+    expect(result.consumedMessages).toBe(0)
+    expect(result.prunedToolResults).toBe(1)
+    expect(batches).toHaveLength(1)
+    expect(JSON.stringify(result.messages)).toContain('KEEP_INTACT_' + 'p'.repeat(92_000))
+    expect(JSON.stringify(result.messages)).not.toContain('内容已省略')
+    expect(cm.estimateCompactionStateTokens(result.state, createManagerCompactionProfile())).toBeGreaterThan(27_200)
+    expect(cm.estimateCompactionStateTokens(result.state, createManagerCompactionProfile())).toBeLessThanOrEqual(32_000)
+  })
 })
