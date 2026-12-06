@@ -2526,9 +2526,73 @@ export class AdminModule extends ModuleBase {
           this.onboardingManager.loadFromImplementations([implementation])
           sendJson(res, 200, { implementation })
         } catch (error) {
-          const unknown = (error as { code?: string }).code === 'NOT_FOUND'
-          sendJson(res, unknown ? 404 : 503, { code: unknown ? 'NOT_FOUND' : 'CHANNEL_INSTALL_FAILED',
-            error: unknown ? '未知 Channel 插件' : '插件安装失败，请检查国内 npm 源及网络后重试；缓存和原有版本已保留。' })
+          const code = (error as { code?: string }).code
+          if (code === 'NOT_FOUND') sendJson(res, 404, { code: 'NOT_FOUND', error: '未知 Channel 插件' })
+          else if (code === 'CHANNEL_UPGRADE_CONFLICT') {
+            sendJson(res, 409, { code, error: error instanceof Error ? error.message : '该插件正在执行升级或回滚操作，请稍后再试' })
+          } else {
+            sendJson(res, 503, { code: 'CHANNEL_INSTALL_FAILED', error: '插件安装失败，请检查国内 npm 源及网络后重试；缓存和原有版本已保留。' })
+          }
+        }
+        return
+      }
+      if (pathname === '/api/channel-plugins/check-updates' && req.method === 'POST') {
+        if (!onboardingHuman) { sendJson(res, 403, { error: 'Human Admin credential required' }); return }
+        const body = await this.readJsonBody<{ implementation_id?: unknown }>(req).catch(() => ({} as { implementation_id?: unknown }))
+        const implementationId = body && typeof body === 'object' && !Array.isArray(body) ? body.implementation_id : undefined
+        if (implementationId !== undefined && (typeof implementationId !== 'string' || !implementationId.trim())) {
+          sendJson(res, 400, { code: 'INVALID_PARAMS', error: 'implementation_id 无效' })
+          return
+        }
+        try {
+          sendJson(res, 200, await this.channelManager.checkPluginUpdates(implementationId as string | undefined))
+        } catch (error) {
+          const code = error instanceof RpcError ? error.code : undefined
+          sendJson(res, code === 'NOT_FOUND' ? 404 : 500, {
+            code: code === 'NOT_FOUND' ? 'NOT_FOUND' : 'INTERNAL_ERROR',
+            error: code === 'NOT_FOUND' ? '未知 Channel 插件' : '检查插件更新失败，请稍后重试。',
+          })
+        }
+        return
+      }
+      const sendChannelPluginMutationError = (error: unknown, fallbackError: string) => {
+        if (error instanceof RpcError) {
+          if (error.code === 'NOT_FOUND') {
+            sendJson(res, 404, { code: 'NOT_FOUND', error: '未知 Channel 插件' })
+            return
+          }
+          if (error.code === 'CHANNEL_NOT_INSTALLED' || error.code === 'CHANNEL_UPGRADE_CONFLICT' || error.code === 'CHANNEL_ROLLBACK_UNAVAILABLE') {
+            sendJson(res, 409, { code: error.code, error: error.message })
+            return
+          }
+          if (error.code === 'CHANNEL_UPGRADE_ROLLED_BACK' || error.code === 'CHANNEL_UPGRADE_FAILED') {
+            sendJson(res, 503, { code: error.code, error: error.message })
+            return
+          }
+        }
+        sendJson(res, 503, { code: 'CHANNEL_UPGRADE_FAILED', error: fallbackError })
+      }
+      if (/^\/api\/channel-plugins\/[^/]+\/upgrade$/.test(pathname) && req.method === 'POST') {
+        if (!onboardingHuman) { sendJson(res, 403, { error: 'Human Admin credential required' }); return }
+        try {
+          const result = await this.channelManager.upgradePlugin(decodePathSegment(pathname, 3), {
+            onReload: impl => this.onboardingManager.reloadImplementation(impl),
+          })
+          sendJson(res, 200, result)
+        } catch (error) {
+          sendChannelPluginMutationError(error, '插件升级失败，原有版本已保留，请检查日志后重试。')
+        }
+        return
+      }
+      if (/^\/api\/channel-plugins\/[^/]+\/rollback$/.test(pathname) && req.method === 'POST') {
+        if (!onboardingHuman) { sendJson(res, 403, { error: 'Human Admin credential required' }); return }
+        try {
+          const result = await this.channelManager.rollbackPlugin(decodePathSegment(pathname, 3), {
+            onReload: impl => this.onboardingManager.reloadImplementation(impl),
+          })
+          sendJson(res, 200, result)
+        } catch (error) {
+          sendChannelPluginMutationError(error, '插件回滚失败，请检查日志后重试。')
         }
         return
       }

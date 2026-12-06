@@ -49,13 +49,33 @@ interface BgShellBase extends BgEntityBase {
   stop_requested_at?: string
   readonly command: string
   readonly log_file: string
+  /** 后台治理解除/终止原因（3 分钟旁路判定或 30 分钟硬 TTL），写入日志与退出通知。 */
+  terminated_reason?: string
+  /** 3 分钟旁路判定已完成时间戳，防重启认领重复评估。 */
+  governance_judged_at?: string
   /** Worker-owned shell exit delivery receipt; absent on legacy/friend-owned records. */
   exit_notification?: BgExitNotificationState
 }
 
 export type BgShellRegistryRecord = BgShellBase & (
-  | { readonly pid: number; readonly pgid: number; readonly process_started_at: string; readonly managed_domain?: never; managed_cleanup_unknown?: never }
-  | { readonly managed_domain: AgentBuiltinShellDomain; managed_cleanup_unknown?: true; readonly pid?: never; readonly pgid?: never; readonly process_started_at?: never }
+  | {
+    readonly pid: number
+    readonly pgid: number
+    readonly process_started_at: string
+    readonly msys_pgid?: number
+    readonly msys_root_winpid?: number
+    readonly managed_domain?: never
+    managed_cleanup_unknown?: never
+  }
+  | {
+    readonly managed_domain: AgentBuiltinShellDomain
+    managed_cleanup_unknown?: true
+    readonly pid?: never
+    readonly pgid?: never
+    readonly process_started_at?: never
+    readonly msys_pgid?: never
+    readonly msys_root_winpid?: never
+  }
 )
 
 export interface BgAgentRegistryRecord extends BgEntityBase {

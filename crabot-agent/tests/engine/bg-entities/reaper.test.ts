@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import { ReadoptReaper, type ReadoptedExitInfo } from '../../../src/engine/bg-entities/reaper'
 import type { BgEntityRegistry } from '../../../src/engine/bg-entities/registry'
 import type { BgShellRegistryRecord } from '../../../src/engine/bg-entities/types'
@@ -27,11 +27,11 @@ function makeShellRecord(overrides: Partial<BgShellRegistryRecord> = {}): BgShel
   }
 }
 
-/** 构造一个只实现 reapShellIfDead 的 stub registry。 */
 function stubRegistry(
   reap: (rec: BgShellRegistryRecord) => Promise<{ status: 'completed' | 'failed'; exit_code: number } | null>,
-): BgEntityRegistry {
-  return { reapShellIfDead: reap } as unknown as BgEntityRegistry
+  get: Pick<BgEntityRegistry, 'get'>['get'] = async () => makeShellRecord(),
+): Pick<BgEntityRegistry, 'reapShellIfDead' | 'get'> {
+  return { reapShellIfDead: reap, get }
 }
 
 describe('ReadoptReaper', () => {
@@ -109,5 +109,29 @@ describe('ReadoptReaper', () => {
     expect(calls).toHaveLength(1)
     expect(calls[0].status).toBe('failed')
     reaper.stop()
+  })
+
+  it('保存状态暂时不可读时保留监视，收到真实退出后通知治理原因', async () => {
+    const record = makeShellRecord()
+    let settled = false
+    const reap = vi.fn(async () => settled ? { status: 'killed' as const, exit_code: -1 } : null)
+    const read = vi.fn(async () => {
+      if (!settled) throw new Error('temporary registry read failure')
+      return { ...record, status: 'killed' as const, terminated_reason: 'TTL 已到期' }
+    })
+    const onExit = vi.fn()
+    const reaper = new ReadoptReaper({ reapShellIfDead: reap, get: read }, onExit, 20)
+    try {
+      reaper.watch([record])
+      await vi.waitFor(() => expect(read).toHaveBeenCalled())
+      expect(reaper.size()).toBe(1)
+      expect(onExit).not.toHaveBeenCalled()
+      settled = true
+      await vi.waitFor(() => expect(onExit).toHaveBeenCalledOnce())
+      expect(onExit).toHaveBeenCalledWith(expect.objectContaining({ status: 'killed', terminated_reason: 'TTL 已到期' }))
+      expect(reaper.size()).toBe(0)
+    } finally {
+      reaper.stop()
+    }
   })
 })

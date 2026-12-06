@@ -2,21 +2,29 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
-import { ChannelPackageStore, CHANNEL_NPM_REGISTRY } from './channel-package.js'
+import { CHANNEL_CATALOG } from './channel-catalog.js'
+import { ChannelPackageStore, CHANNEL_NPM_REGISTRY, selectLatestCompatibleVersion } from './channel-package.js'
 const definition = { name: 'crabot-channel-feishu', version: '0.1.0' }
+const feishuCatalog = CHANNEL_CATALOG.find(item => item.implementation_id === 'channel-feishu')!
 const directories: string[] = []
-afterEach(async () => { vi.unstubAllEnvs(); for (const directory of directories.splice(0)) await fs.rm(directory, { recursive: true, force: true }) })
+afterEach(async () => { vi.restoreAllMocks(); vi.unstubAllEnvs(); for (const directory of directories.splice(0)) await fs.rm(directory, { recursive: true, force: true }) })
 async function fixture() {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'channel-package-'))
   directories.push(directory)
   return { directory, store: new ChannelPackageStore(directory) }
 }
-async function writePackage(stage: string) {
-  const module = path.join(stage, 'node_modules', definition.name)
-  await fs.mkdir(path.join(module, 'dist'), { recursive: true })
-  await fs.writeFile(path.join(module, 'package.json'), JSON.stringify({ ...definition, main: 'dist/main.js' }))
-  await fs.writeFile(path.join(module, 'dist/main.js'), 'exports.apply=()=>{};exports.createConfig=()=>({})')
-  await fs.writeFile(path.join(module, 'crabot-module.yaml'), 'module_id: channel-feishu')
+async function writePackage(stage: string, pkg = definition, crabotMeta?: Record<string, unknown>) {
+  const mod = path.join(stage, 'node_modules', pkg.name)
+  await fs.mkdir(path.join(mod, 'dist'), { recursive: true })
+  await fs.writeFile(path.join(mod, 'package.json'), JSON.stringify({ ...pkg, main: 'dist/main.js', ...(crabotMeta ? { crabot: crabotMeta } : {}) }))
+  await fs.writeFile(path.join(mod, 'dist/main.js'), 'exports.apply=()=>{};exports.createConfig=()=>({})')
+  await fs.writeFile(path.join(mod, 'crabot-module.yaml'), 'module_id: channel-feishu')
+}
+async function writeInstalledVersion(store: ChannelPackageStore, version: string, crabotMeta?: Record<string, unknown>) {
+  const pkgDir = store.packagePath({ name: 'crabot-channel-feishu', version })
+  const versionRoot = path.dirname(path.dirname(pkgDir))
+  await writePackage(versionRoot, { name: 'crabot-channel-feishu', version }, crabotMeta)
+  await fs.writeFile(path.join(versionRoot, 'installation.json'), JSON.stringify({ name: 'crabot-channel-feishu', version }))
 }
 
 describe('instance-owned npm Channel packages', () => {
@@ -75,5 +83,112 @@ describe('instance-owned npm Channel packages', () => {
     })
     await expect(store.ensure(definition, { execute: execute as any })).rejects.toThrow('安装失败')
     expect(await store.installed(definition)).toBeUndefined()
+  })
+})
+
+describe('Channel package update selection, active pointer, and cleanup', () => {
+  it('selects highest compatible non-prerelease non-deprecated SemVer with matching host_api', () => {
+    const versions = {
+      '0.1.0': { version: '0.1.0' },
+      '0.1.1': { version: '0.1.1' },
+      '0.1.2': { version: '0.1.2', crabot: { host_api: 1 } },
+      '0.1.10': { version: '0.1.10' },
+      '0.1.11': { version: '0.1.11', deprecated: 'broken' },
+      '0.1.12': { version: '0.1.12', crabot: { host_api: 2 } },
+      '0.1.13': { version: '0.1.13', crabot: { host_api: '1' } },
+      '0.1.99-rc.1': { version: '0.1.99-rc.1', crabot: { host_api: 1 } },
+      '0.2.0': { version: '0.2.0', crabot: { host_api: 1 } },
+      '1.0.0': { version: '1.0.0', crabot: { host_api: 1 } },
+    }
+    expect(selectLatestCompatibleVersion(versions, feishuCatalog)).toBe('0.1.10')
+  })
+
+  it('rejects untrusted redirect origins and invalid HTTP payloads in fetchLatestCompatibleVersion', async () => {
+    const { store } = await fixture()
+    const valid = await store.fetchLatestCompatibleVersion(feishuCatalog, {
+      fetch: vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        url: 'https://cdn.npmmirror.com/crabot-channel-feishu',
+        json: async () => ({ versions: { '0.1.1': {}, '0.1.3': { crabot: { host_api: 1 } } } }),
+      })) as any,
+    })
+    expect(valid).toBe('0.1.3')
+
+    await expect(store.fetchLatestCompatibleVersion(feishuCatalog, {
+      fetch: vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        url: 'https://registry.npmjs.org/crabot-channel-feishu',
+        json: async () => ({ versions: { '0.1.3': {} } }),
+      })) as any,
+    })).rejects.toThrow('escaped its registry')
+
+    await expect(store.fetchLatestCompatibleVersion(feishuCatalog, {
+      fetch: vi.fn(async () => ({ ok: false, status: 502, url: `${CHANNEL_NPM_REGISTRY}/crabot-channel-feishu` })) as any,
+    })).rejects.toThrow('Metadata HTTP 502')
+
+    await expect(store.fetchLatestCompatibleVersion(feishuCatalog, {
+      fetch: vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        url: `${CHANNEL_NPM_REGISTRY}/crabot-channel-feishu`,
+        json: async () => ({ bad: true }),
+      })) as any,
+    })).rejects.toThrow('Invalid Channel package metadata')
+  })
+
+  it('resolves active versions offline, preserves higher compatible versions, and validates rollback targets', async () => {
+    const { directory, store } = await fixture()
+
+    await writeInstalledVersion(store, '0.1.1')
+    await writeInstalledVersion(store, '0.1.4')
+    // Without active-versions.json, offline scan picks highest local compatible version
+    expect(store.resolveActiveSync(feishuCatalog)).toMatchObject({
+      version: '0.1.4',
+      rollback_available: false,
+    })
+
+    // Higher compatible version stays active even if baseline bumps to 0.1.3
+    await store.writeActiveVersion('crabot-channel-feishu', '0.1.4', '0.1.1')
+    expect(store.resolveActiveSync({
+      ...feishuCatalog,
+      baseline_version: '0.1.3',
+      compatible_range: '>=0.1.3 <0.2.0',
+    })).toMatchObject({ version: '0.1.4', rollback_available: false })
+
+    // Previous version 0.1.1 IS valid under 0.1.1 catalog
+    expect(store.resolveActiveSync(feishuCatalog)).toMatchObject({
+      version: '0.1.4',
+      previous_version: '0.1.1',
+      rollback_available: true,
+    })
+
+    // Out-of-range active version is ignored and falls back to compatible version or undefined
+    await store.writeActiveVersion('crabot-channel-feishu', '0.2.0', '0.1.4')
+    expect(store.resolveActiveSync(feishuCatalog)?.version).toBe('0.1.4')
+    await fs.rm(path.join(directory, 'crabot-channel-feishu', '0.1.1'), { recursive: true, force: true })
+    await fs.rm(path.join(directory, 'crabot-channel-feishu', '0.1.4'), { recursive: true, force: true })
+    expect(store.resolveActiveSync(feishuCatalog)).toBeUndefined()
+  })
+
+  it('rejects host_api: 2 in installedSync and cleans up older versions while surviving EPERM on Windows locks', async () => {
+    const { directory, store } = await fixture()
+    const v1 = path.dirname(path.dirname(store.packagePath({ name: 'crabot-channel-feishu', version: '0.1.1' })))
+    const v2 = path.dirname(path.dirname(store.packagePath({ name: 'crabot-channel-feishu', version: '0.1.2' })))
+    const v3 = path.dirname(path.dirname(store.packagePath({ name: 'crabot-channel-feishu', version: '0.1.3' })))
+    for (const d of [v1, v2, v3]) await fs.mkdir(d, { recursive: true })
+    await writeInstalledVersion(store, '0.1.4', { host_api: 2 })
+    expect(store.installedSync({ name: 'crabot-channel-feishu', version: '0.1.4' })).toBeUndefined()
+
+    await store.cleanupOldVersions('crabot-channel-feishu', ['0.1.3', '0.1.2'])
+    const remaining = (await fs.readdir(path.join(directory, 'crabot-channel-feishu'))).sort()
+    expect(remaining).toEqual(['0.1.2', '0.1.3'])
+
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const rmSpy = vi.spyOn(fs, 'rm').mockRejectedValueOnce(Object.assign(new Error('EPERM locked'), { code: 'EPERM' }))
+    await expect(store.cleanupOldVersions('crabot-channel-feishu', ['0.1.3'])).resolves.toBeUndefined()
+    expect(warn).toHaveBeenCalled()
+    rmSpy.mockRestore()
   })
 })

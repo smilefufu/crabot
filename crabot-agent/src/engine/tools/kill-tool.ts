@@ -33,6 +33,7 @@ async function killShell(
 
   if (record.managed_domain !== undefined) {
     const stopped = await deps.registry.stopManagedShell(record)
+    if (stopped) deps.onShellKilled?.(entityId)
     return stopped
       ? { output: `已核实原受管 Bash 工作域停止（${entityId}）`, isError: false }
       : { output: '原受管 Bash 工作域尚未确认停止，请在管理后台检查执行保护状态。', isError: true }
@@ -48,7 +49,8 @@ async function killShell(
     await deps.registry.update(entityId, { status: 'killed', exit_code: resource_result.exit_code, ended_at: new Date().toISOString(), resource_result })
     return { output: `Resource group stopped and verified empty: ${entityId}`, isError: false }
   }
-  killShellTree(record.pgid)
+  killShellTree(record)
+  deps.onShellKilled?.(entityId)
 
   await deps.registry.update(entityId, {
     status: 'killed',

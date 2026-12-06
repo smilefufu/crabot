@@ -15,6 +15,7 @@ export interface BgToolDeps {
   readonly ownerIncarnationId?: string
   readonly ownerSubagentId?: string
   readonly redactText?: (text: string) => string
+  readonly onShellKilled?: (entityId: string) => void
   readonly stopWorkerAgent?: (entityId: string) => Promise<{ output: string; isError: boolean }>
   readonly agentAbortControllers?: Map<string, AbortController>
 }

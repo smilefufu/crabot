@@ -23,6 +23,7 @@ import {
   stdoutFifoForLog,
   stderrFifoForLog,
 } from './bg-shell'
+import { msysPgidFileForLog } from './msys-process-tree.js'
 import {
   BG_ENTITY_GC_AFTER_DAYS,
   type BgAgentRegistryRecord,
@@ -137,7 +138,7 @@ export class BgEntityRegistry {
     }
   }
 
-  async stopManagedShell(record: BgShellRegistryRecord): Promise<boolean> {
+  async stopManagedShell(record: BgShellRegistryRecord, reason?: string): Promise<boolean> {
     const original = record.managed_domain
     if (!isAgentBuiltinShellDomain(original)) return false
     const current = await this.get(record.entity_id)
@@ -145,7 +146,10 @@ export class BgEntityRegistry {
       || current.managed_domain.domain_id !== original.domain_id
       || current.managed_domain.execution_id !== original.execution_id) return false
     if (current.status !== 'running') return current.managed_cleanup_unknown !== true
-    const marked = await this.update(current.entity_id, { stop_requested_at: new Date().toISOString() })
+    const marked = await this.update(current.entity_id, {
+      stop_requested_at: current.stop_requested_at ?? new Date().toISOString(),
+      ...(reason && !current.stop_requested_at ? { terminated_reason: reason } : {}),
+    })
     if (marked?.type !== 'shell' || marked.status !== 'running') return marked?.type === 'shell' && marked.managed_cleanup_unknown !== true
     const live = this.managedShells.get(current.entity_id)
     if (!live) return (await this.reapShellIfDead(marked)) !== null
@@ -174,8 +178,25 @@ export class BgEntityRegistry {
   }
 
   private shellFingerprint(record: BgShellRegistryRecord): string {
-    const { status, exit_code, ended_at, last_activity_at, exit_notification, resource_result, stop_requested_at, managed_cleanup_unknown, ...stable } = record
+    const {
+      status,
+      exit_code,
+      ended_at,
+      last_activity_at,
+      exit_notification,
+      resource_result,
+      stop_requested_at,
+      managed_cleanup_unknown,
+      terminated_reason,
+      governance_judged_at,
+      ...stable
+    } = record
     return sha256CanonicalJson(stable)
+  }
+
+  hasLiveShellBinding(entityId: string): boolean {
+    const binding = this.shellProcesses.get(entityId)
+    return this.managedShells.has(entityId) || Boolean(binding && !binding.exited)
   }
 
   /** Observed snapshots only; module exit and the whole closing window remain separate. */
@@ -245,6 +266,73 @@ export class BgEntityRegistry {
     })
   }
 
+  async registerShellIfBelowLimit(
+    record: BgShellRegistryRecord,
+    ownerMatches: (existing: BgShellRegistryRecord) => boolean,
+    maxActive: number,
+  ): Promise<{ registered: boolean; activeShells: BgShellRegistryRecord[] }> {
+    return this.mutex.run(async () => {
+      const file = await this.readFileUnlocked()
+      if (record.managed_domain !== undefined && file.entities[record.entity_id] !== undefined) {
+        throw new Error('Managed Bash identity already exists')
+      }
+      const activeShells = Object.values(file.entities).filter(
+        (candidate): candidate is BgShellRegistryRecord =>
+          candidate.type === 'shell' && candidate.status === 'running' && ownerMatches(candidate),
+      )
+      if (activeShells.length >= maxActive) {
+        return { registered: false, activeShells: structuredClone(activeShells) }
+      }
+      const cloned = structuredClone(record)
+      await this.writeAtomic({
+        entities: {
+          ...file.entities,
+          [record.entity_id]: cloned,
+        },
+      })
+      return {
+        registered: true,
+        activeShells: structuredClone([...activeShells, cloned]),
+      }
+    })
+  }
+
+  async markRunningShellKilled(
+    entityId: string,
+    patch: {
+      readonly exit_code: number
+      readonly ended_at: string
+      readonly terminated_reason: string
+      readonly resource_result?: BgShellRegistryRecord['resource_result']
+    },
+  ): Promise<BgShellRegistryRecord | null> {
+    return this.mutex.run(async () => {
+      const file = await this.readFileUnlocked()
+      const existing = file.entities[entityId]
+      if (!existing || existing.type !== 'shell' || existing.status !== 'running' || existing.managed_domain !== undefined) {
+        return null
+      }
+      const next: BgShellRegistryRecord = {
+        ...existing,
+        status: 'killed',
+        exit_code: patch.exit_code,
+        ended_at: patch.ended_at,
+        terminated_reason: patch.terminated_reason,
+        ...(patch.resource_result ? { resource_result: patch.resource_result } : {}),
+        ...(existing.owner.worker_id && existing.exit_notification === undefined
+          ? { exit_notification: { status: 'pending', updated_at: patch.ended_at, attempts: 0 } }
+          : {}),
+      }
+      await this.writeAtomic({
+        entities: {
+          ...file.entities,
+          [entityId]: next,
+        },
+      })
+      return structuredClone(next)
+    })
+  }
+
   async update(entity_id: string, patch: Partial<BgEntityRecord>): Promise<BgEntityRecord | null> {
     return this.mutex.run(async () => {
       const file = await this.readFileUnlocked()
@@ -292,6 +380,10 @@ export class BgEntityRegistry {
           [entity_id]: next,
         },
       })
+      if (existing.status === 'running' && next.type === 'shell' && next.managed_domain !== undefined
+        && next.status === 'killed' && next.terminated_reason) {
+        await fs.appendFile(next.log_file, '\n[crabot-governance] ' + next.terminated_reason + '\n', 'utf8').catch(() => undefined)
+      }
       return structuredClone(next)
     })
   }
@@ -578,6 +670,7 @@ export class BgEntityRegistry {
         stderrFileForLog(logFile),
         stdoutFifoForLog(logFile),
         stderrFifoForLog(logFile),
+        msysPgidFileForLog(logFile),
       ].map((f) =>
         fs.unlink(f).catch(() => {
           /* 文件不存在 / 已删 — 忽略 */

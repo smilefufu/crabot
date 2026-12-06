@@ -120,6 +120,29 @@ describe('runRipgrep', () => {
     expect(r.timedOut).toBe(true)
     expect(r.truncated).toBe(true)
   })
+
+  it('onStdoutChunk 返回 true 时立即早停且不标为 truncated/timedOut', async () => {
+    mkdirSync(join(tmp, 'src'), { recursive: true })
+    for (let i = 0; i < 40; i++) {
+      writeFileSync(join(tmp, 'src', `f${i}.txt`), 'MATCH_ME\n'.repeat(20))
+    }
+    let chunks = 0
+    const r = await runRipgrep(
+      ['--no-ignore', '--hidden', '-e', 'MATCH_ME', tmp],
+      {
+        collectStdout: false,
+        onStdoutChunk: () => {
+          chunks += 1
+          return true
+        },
+      },
+    )
+    expect(chunks).toBeGreaterThanOrEqual(1)
+    expect(r.stoppedEarly).toBe(true)
+    expect(r.truncated).toBe(false)
+    expect(r.timedOut).toBe(false)
+    expect(r.stdout).toBe('')
+  })
 })
 
 describe('getProtectedExcludeGlobs', () => {

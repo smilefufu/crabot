@@ -63,6 +63,7 @@ export interface IncrementalCompactionResult {
   readonly messages: ReadonlyArray<EngineMessage>
   readonly batchesApplied: number
   readonly consumedMessages: number
+  readonly prunedToolResults?: number
   readonly failedReason?: string
   readonly aborted?: boolean
   readonly cause?: unknown
@@ -137,22 +138,49 @@ const MESSAGE_OVERHEAD_TOKENS = 4
 const IMAGE_TOKENS = 1000
 
 /**
- * 摘要输入里单条 tool_result 的字符上限。
- * 依据：pi 的 `TOOL_RESULT_MAX_CHARS = 2000`（coding-agent/src/core/compaction/utils.ts:89）。
- * 摘要要的是"这条命令跑成/跑挂了、关键结论是什么"，不是逐字节日志；
- * 2000 字符（≈500 token）足够覆盖一条命令的头尾结论，又不会让单条 Bash 输出吃掉整个预算。
+ * 第 3 层摘要序列化里单条 tool_result 的字符上限：
+ * - builtin：2000 字符（头尾保留）
+ * - manager：4000 字符（头尾保留；tool_use.input 始终全文保留）
  */
 const SUMMARY_TOOL_RESULT_MAX_CHARS = 2000
+const MANAGER_SUMMARY_TOOL_RESULT_MAX_CHARS = 4000
+
+const PRUNE_PROTECT_MAX_TOKENS = 30_000
+const PRUNE_PROTECT_WINDOW_RATIO = 0.15
+const PRUNE_TOOL_RESULT_MIN_CHARS = 2000
+const PRUNE_TOOL_RESULT_PREVIEW_CHARS = 800
+const PRUNE_SHORT_CIRCUIT_RATIO = 0.85
+const PRUNE_FORCE_MIN_REDUCTION_RATIO = 0.7
+const PRUNE_MARKER_PREFIX = '[旧工具输出已按容量清理（'
+const SUMMARY_TOOL_RESULT_OMISSION_PREFIX = '[工具输出已截断（省略中段），'
+const BLOATED_PREVIOUS_SUMMARY_CHARS = 6000
 
 const SUMMARY_INPUT_BUDGET_RATIO = 0.8
 const OMISSION_MARKER = '[内容已省略：上下文容量裁剪，不能视为完整证据]'
 
-function boundText(text: string, maxChars: number): string {
+function boundTextWithMarker(text: string, maxChars: number, marker: string): string {
   if (text.length <= maxChars) return text
-  const available = Math.max(0, maxChars - OMISSION_MARKER.length - 2)
+  const available = Math.max(0, maxChars - marker.length - 2)
   const head = Math.ceil(available / 2)
   const tail = available - head
-  return `${text.slice(0, head)}\n${OMISSION_MARKER}\n${tail > 0 ? text.slice(-tail) : ''}`
+  return `${text.slice(0, head)}\n${marker}\n${tail > 0 ? text.slice(-tail) : ''}`
+}
+
+function boundText(text: string, maxChars: number): string {
+  return boundTextWithMarker(text, maxChars, OMISSION_MARKER)
+}
+
+function boundSummaryToolResult(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text
+  const marker = `${SUMMARY_TOOL_RESULT_OMISSION_PREFIX}原长 ${text.length} 字符]`
+  return boundTextWithMarker(text, maxChars, marker)
+}
+
+function pruneToolResultContent(text: string): string {
+  const marker = `${PRUNE_MARKER_PREFIX}原长 ${text.length} 字符）；保留头尾片段，如需完整内容请重新查询]`
+  const head = Math.ceil(PRUNE_TOOL_RESULT_PREVIEW_CHARS / 2)
+  const tail = PRUNE_TOOL_RESULT_PREVIEW_CHARS - head
+  return `${text.slice(0, head)}\n${marker}\n${tail > 0 ? text.slice(-tail) : ''}`
 }
 
 /** findSafeSplitIndex 的哨兵：整段没有任何合法切点（recent 段必然以孤儿 tool_result 打头）。 */
@@ -165,9 +193,9 @@ function isInlineSummary(message: EngineMessage): message is EngineAssistantMess
   return message.role === 'assistant' && message.id.startsWith(INLINE_SUMMARY_ID_PREFIX)
 }
 
-const DEFAULT_COMPACT_SYSTEM_PROMPT = `你正在为一个长任务压缩上下文。你的目标不是复述聊天记录，而是保留后续继续执行任务所必需的、当前有效的上下文状态。
+const DEFAULT_COMPACT_SYSTEM_PROMPT = `你正在为一个长任务压缩上下文。你的目标不是复述聊天记录，而是保留后续继续执行任务所必需的、当前有效的高密度工作状态，而不是历史档案馆。
 
-请输出结构化摘要，只输出摘要本身，不要写开场白或解释。摘要必须区分“当前仍有效的信息”和“已经被用户纠正、作废、替换的信息”。
+请输出结构化摘要，只输出摘要本身，不要写开场白或解释。摘要必须严格区分“当前仍有效的信息”和“已经被用户纠正、作废、替换的信息”。建议将总篇幅收敛在约 2000~4000 字。
 
 请按以下结构输出；如果某一节没有内容，可以省略该节：
 
@@ -179,7 +207,7 @@ const DEFAULT_COMPACT_SYSTEM_PROMPT = `你正在为一个长任务压缩上下�
 - 如果对话中出现了系统 goal 的创建、更新或完成结果，只能按原文事实记录其状态；不要自行推断、改写或替代系统 goal。
 
 当前方案:
-- 当前采用的方案、实现方向、分析路径或执行顺序。
+- 当前采用的方案、实现方向、分析路径或执行顺序；已彻底完结的早期阶段合并为一两句背景结论。
 - 已被用户批准的设计、计划或取舍。
 - 如果当前方案仍只是建议或待确认，必须明确标注“待确认”。
 
@@ -191,23 +219,21 @@ const DEFAULT_COMPACT_SYSTEM_PROMPT = `你正在为一个长任务压缩上下�
 约束:
 - 必须遵守的硬性要求、禁止事项、兼容性要求、风格要求、预算/时间限制、安全/隐私限制。
 - 对后续回复方式有影响的要求，例如必须先给证据、降低断言强度、不要展示某类内容。
-- 只记录对后续行为有实际影响的约束。
+- 只记录对后续行为仍有实际影响的约束；过时细节只留结论。
 - 保留约束的来源和适用范围，区分用户要求、项目有效规则、实际工具限制，以及执行者的建议或假设。临时方法和未验证判断不能成为硬约束；摘要不提升原始来源的权威，后续用户纠偏也不撤销真实系统或工具限制。
 
 定义与术语:
-- 本任务中特定名称、指标、文件、组件、策略、选项、编号或标签的含义。
-- 容易混淆的概念之间的区别。
-- 不要把普通名词解释写成术语，除非它在本任务中有特殊含义。
+- 仅记录本任务中特定、易混淆且当前后续仍需用到的名称、指标、文件、组件、策略、编号或标签含义。
+- 已退场或不再使用的旧概念清单不要继续占据篇幅。
 
 产物与证据:
-- 重要文件、命令、测试结果、实验结果、数据输出、链接、决策依据或已验证事实。
-- 必须包含足够细节，避免后续误引用、重复验证或把失败结果当成功结果。
-- 工具调用只保留对后续有影响的结果，不要记录无关细节。
+- 关键文件、命令、测试/验证结果、数据结论或决策依据；同主题只保留最新权威结果。
+- 任务板、项目文档或代码仓库已有持久正文时，只记索引路径/ID 与关键结论，不要抄录大段原文或工具 JSON。
+- 工具调用只保留会改变后续判断的关键结果（含失败结果，避免重跑或误判成功），省略无关过程流水。
 
 已作废或被替换的信息:
-- 之前出现过但现在不能再作为当前事实使用的结论、指标、方案、假设、产物或数据。
-- 必须明确标注“已作废/被替换/禁止继续使用”的原因或替代说法。
-- 不要省略“已经作废但后续容易误用”的信息。
+- 保留“仍可能被后续误用”的已作废/被替换结论、指标、方案或假设，并写明原因或替代方案。
+- 已被后续实现完全覆盖且不太可能再被误用的陈旧废止细节可以合并简化或退场，不无限累积。
 
 未解决问题与风险:
 - 仍未确认的问题、已知风险、阻塞点、不确定性或需要继续验证的地方。
@@ -215,17 +241,15 @@ const DEFAULT_COMPACT_SYSTEM_PROMPT = `你正在为一个长任务压缩上下�
 - 如果摘要内容与系统中已有的结构化状态（例如 goal、todo、权限、任务来源）可能冲突，摘要只能记录对话事实，不得声称覆盖这些结构化状态；冲突或不确定时，写入本节。
 
 下一步:
-- 后续应该立即执行的具体步骤。
-- 如果任务正在进行中，写清楚从哪里继续、先检查什么、不要重复做什么。
-- 不要把已经完成、取消或被用户否定的事项写成下一步。
+- 仅保留当前仍待执行的下一步、从哪里继续以及当下必要的防重提醒。
+- 已经完成、取消或被用户否定的事项与已完结的旧提醒全部移出，不要堆砌历史“不要重复”清单。
 
 压缩规则:
-- 优先保留用户纠偏、用户决定、硬约束、作废信息、验证证据和下一步。
+- 优先保留当前目标、用户纠偏、用户决定、硬约束及来源、仍易误用的作废信息、关键验证证据和当前下一步。
+- 主动控制篇幅（软目标约 2000~4000 字）：合并已完结里程碑、删除跨节重复表述、将持久状态收窄为索引，但绝不能为了缩短而丢失会改变后续决策的信息。
 - 不要按时间线流水账复述对话。
 - 不要把旧结论和新纠偏混在一起；冲突时，以用户最后明确纠正或确认的内容为准。
-- 不要省略“已经作废但后续容易误用”的信息。
-- 不要编造原对话中没有的信息；不确定就写成未解决问题或风险。
-- 保持简洁，但不能为了简洁丢掉会改变后续行为的信息。`
+- 不要编造原对话中没有的信息；不确定就写成未解决问题或风险。`
 
 export const BUILTIN_SUMMARY_MESSAGE_PREFIX = '[Earlier conversation summary]\n'
 export const MANAGER_SUMMARY_MESSAGE_PREFIX =
@@ -268,12 +292,6 @@ export function createManagerCompactionProfile(
     ...(options.immutableMessageIds ? { immutableMessageIds: options.immutableMessageIds } : {}),
     ...(options.onBatchApplied ? { onBatchApplied: options.onBatchApplied } : {}),
   }
-}
-
-/** 超长文本按字符上限截断并标注原长度（摘要输入用）。 */
-function truncate(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text
-  return `${text.slice(0, maxChars)}…[已截断，原长 ${text.length} 字符]`
 }
 
 function isAbortError(error: unknown): boolean {
@@ -498,10 +516,193 @@ export class ContextManager {
       ...(onConfigChanged ? { onConfigChanged } : {}),
       ...(args.onRetry ? { onRetry: args.onRetry } : {}),
     })
-    const result = await this.compactBatches({ ...args, runtime, retryParams })
-    if (args.target.kind !== 'fit_hard_cap' || !result.failedReason || result.aborted || result.cause) return result
-    if (this.assertExecutionProtectionReady) await assertExecutionProtection(this.assertExecutionProtectionReady)
-    return this.recoverCapacity({ ...args, runtime, retryParams }, result)
+    if (args.signal?.aborted) {
+      return {
+        state: args.state,
+        messages: this.materializeCompactionState(args.state, args.profile),
+        batchesApplied: 0,
+        consumedMessages: 0,
+        aborted: true,
+        cause: new DOMException('Aborted', 'AbortError'),
+      }
+    }
+    let workingState = args.state
+    let effectiveTarget = args.target
+    let prunedCount = 0
+    let afterPruneTokens = 0
+    if (args.target.kind === 'fit_hard_cap') {
+      const beforeTokens = this.estimateCompactionStateTokens(args.state, args.profile)
+      if (beforeTokens > args.target.hardCapTokens || args.target.force === true) {
+        const pruned = this.pruneOldToolResults(args.state, args.profile)
+        const candidateTokens = pruned.prunedCount > 0
+          ? this.estimateCompactionStateTokens(pruned.state, args.profile)
+          : beforeTokens
+        if (pruned.prunedCount > 0 && candidateTokens < beforeTokens) {
+          const shortCircuitCap = Math.floor(args.target.hardCapTokens * PRUNE_SHORT_CIRCUIT_RATIO)
+          const canShortCircuit = candidateTokens <= shortCircuitCap && (
+            beforeTokens > args.target.hardCapTokens
+            || candidateTokens <= Math.floor(beforeTokens * PRUNE_FORCE_MIN_REDUCTION_RATIO)
+          )
+          if (canShortCircuit) {
+            return this.commitPrunedState({
+              originalState: args.state,
+              prunedState: pruned.state,
+              profile: args.profile,
+              prunedCount: pruned.prunedCount,
+              signal: args.signal,
+            })
+          }
+          workingState = pruned.state
+          prunedCount = pruned.prunedCount
+          afterPruneTokens = candidateTokens
+          if (beforeTokens > args.target.hardCapTokens && candidateTokens <= args.target.hardCapTokens) {
+            effectiveTarget = { ...args.target, force: true }
+          }
+        }
+      }
+    }
+    let result = await this.compactBatches({
+      ...args,
+      state: workingState,
+      target: effectiveTarget,
+      runtime,
+      retryParams,
+    })
+    if (
+      prunedCount > 0
+      && result.batchesApplied === 0
+      && !result.aborted
+      && !result.cause
+      && args.target.kind === 'fit_hard_cap'
+      && !args.target.force
+      && afterPruneTokens <= args.target.hardCapTokens
+    ) {
+      return this.commitPrunedState({
+        originalState: args.state,
+        prunedState: workingState,
+        profile: args.profile,
+        prunedCount,
+        signal: args.signal,
+      })
+    }
+    if (effectiveTarget.kind === 'fit_hard_cap' && result.failedReason && !result.aborted && !result.cause) {
+      if (this.assertExecutionProtectionReady) await assertExecutionProtection(this.assertExecutionProtectionReady)
+      result = await this.recoverCapacity({
+        ...args,
+        state: workingState,
+        target: args.target,
+        runtime,
+        retryParams,
+      }, result)
+    }
+    if (prunedCount > 0) {
+      if (result.batchesApplied === 0) {
+        return {
+          ...result,
+          state: args.state,
+          messages: this.materializeCompactionState(args.state, args.profile),
+        }
+      }
+      return { ...result, prunedToolResults: prunedCount }
+    }
+    return result
+  }
+
+  private pruneOldToolResults(
+    state: CompactionState,
+    profile: CompactionProfile,
+  ): { readonly state: CompactionState; readonly prunedCount: number } {
+    const protectTokens = Math.min(
+      PRUNE_PROTECT_MAX_TOKENS,
+      Math.floor(this.maxContextTokens * PRUNE_PROTECT_WINDOW_RATIO),
+    )
+    let seenAssistantAfter = state.protectedTail.some((msg) => msg.role === 'assistant')
+    let protectedToolTokens = 0
+    let prunedCount = 0
+    const nextHistory = [...state.history]
+
+    for (let i = nextHistory.length - 1; i >= 0; i--) {
+      const msg = nextHistory[i]
+      if (msg.role === 'assistant') {
+        seenAssistantAfter = true
+        continue
+      }
+      if (!('toolResults' in msg)) continue
+      if (!seenAssistantAfter || profile.protectedMessageIds?.has(msg.id)) continue
+
+      let changed = false
+      const updatedResults = [...msg.toolResults]
+      for (let j = updatedResults.length - 1; j >= 0; j--) {
+        const result = updatedResults[j]
+        if (protectedToolTokens < protectTokens) {
+          protectedToolTokens += Math.ceil(result.content.length / CHARS_PER_TOKEN)
+          continue
+        }
+        if (
+          result.content.length > PRUNE_TOOL_RESULT_MIN_CHARS
+          && !result.content.includes(PRUNE_MARKER_PREFIX)
+        ) {
+          updatedResults[j] = { ...result, content: pruneToolResultContent(result.content) }
+          changed = true
+          prunedCount++
+        }
+      }
+      if (changed) {
+        nextHistory[i] = { ...msg, toolResults: updatedResults }
+      }
+    }
+
+    if (prunedCount === 0) return { state, prunedCount: 0 }
+    return {
+      state: { ...state, history: nextHistory },
+      prunedCount,
+    }
+  }
+
+  private async commitPrunedState(args: {
+    readonly originalState: CompactionState
+    readonly prunedState: CompactionState
+    readonly profile: CompactionProfile
+    readonly prunedCount: number
+    readonly signal?: AbortSignal
+  }): Promise<IncrementalCompactionResult> {
+    const nextMessages = this.materializeCompactionState(args.prunedState, args.profile)
+    try {
+      await args.profile.onBatchApplied?.({
+        state: args.prunedState,
+        messages: nextMessages,
+        batchNumber: 1,
+        consumedMessages: 0,
+        totalConsumedMessages: 0,
+      })
+    } catch (error) {
+      const originalMessages = this.materializeCompactionState(args.originalState, args.profile)
+      if (args.signal?.aborted || isAbortError(error)) {
+        return {
+          state: args.originalState,
+          messages: originalMessages,
+          batchesApplied: 0,
+          consumedMessages: 0,
+          aborted: true,
+          cause: error,
+        }
+      }
+      return {
+        state: args.originalState,
+        messages: originalMessages,
+        batchesApplied: 0,
+        consumedMessages: 0,
+        failedReason: `压缩批次应用失败: ${String(error)}`,
+        cause: error,
+      }
+    }
+    return {
+      state: args.prunedState,
+      messages: nextMessages,
+      batchesApplied: 1,
+      consumedMessages: 0,
+      prunedToolResults: args.prunedCount,
+    }
   }
 
   private async compactBatches(args: {
@@ -1028,10 +1229,14 @@ export class ContextManager {
     messages: ReadonlyArray<EngineMessage>,
     profile: CompactionProfile,
   ): string {
+    const slimmingNote = previousSummary !== undefined && previousSummary.length > BLOATED_PREVIOUS_SUMMARY_CHARS
+      ? `注意：上方此前摘要已达 ${previousSummary.length} 字（明显臃肿）。请借本次更新主动瘦身收敛至约 2000~4000 字高密度状态：合并或退场已彻底完结的早期阶段详情、去除跨节重复条目、将任务板/文档中已有持久内容改写为简短引用；同时完整保留当前目标、最新用户纠偏、有效约束及来源、仍易误用的作废项、关键验证证据与当前下一步。`
+      : undefined
     if (profile.kind === 'manager') {
       const parts: string[] = []
       if (previousSummary !== undefined) parts.push(`此前摘要:\n${previousSummary}`)
       parts.push(`待折叠的新增对话:\n${messages.map((message) => this.renderManagerMessage(message)).join('\n\n')}`)
+      if (slimmingNote) parts.push(slimmingNote)
       parts.push('请把以上内容(含此前摘要,若有)合并为一段更新后的摘要,只输出摘要正文本身,不要加任何前后缀说明、时间戳或计数。')
       return parts.join('\n\n')
     }
@@ -1055,6 +1260,7 @@ export class ContextManager {
     }
     lines.push('', ...parts)
     if (toolNames.size > 0) lines.push('', `使用过的工具: ${[...toolNames].join(', ')}`)
+    if (slimmingNote) lines.push('', slimmingNote)
     return lines.join('\n')
   }
 
@@ -1070,7 +1276,7 @@ export class ContextManager {
     }
     if ('toolResults' in message) {
       return message.toolResults
-        .map((result) => `tool_result(${result.tool_use_id}, is_error=${result.is_error}): ${result.content}`)
+        .map((result) => `tool_result(${result.tool_use_id}, is_error=${result.is_error}): ${boundSummaryToolResult(result.content, MANAGER_SUMMARY_TOOL_RESULT_MAX_CHARS)}`)
         .join('\n')
     }
     return `user: ${this.extractText(message)}`
@@ -1092,7 +1298,7 @@ export class ContextManager {
     if ('toolResults' in msg) {
       const toolMsg = msg as EngineToolResultMessage
       return toolMsg.toolResults
-        .map((r) => (maxToolResultChars === undefined ? r.content : truncate(r.content, maxToolResultChars)))
+        .map((r) => (maxToolResultChars === undefined ? r.content : boundSummaryToolResult(r.content, maxToolResultChars)))
         .join(' ')
     }
 

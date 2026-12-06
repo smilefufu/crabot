@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { AgentBuiltinShellRequest, AgentBuiltinShellResult } from 'crabot-shared'
+import { BgShellWatchdog } from '../../../src/engine/bg-entities/bg-shell-governance.js'
 import { BgEntityRegistry } from '../../../src/engine/bg-entities/registry.js'
 import { createBashTool } from '../../../src/engine/tools/bash-tool.js'
 import { createKillTool } from '../../../src/engine/tools/kill-tool.js'
@@ -87,6 +88,88 @@ it('preserves unknown state and resolves only the original managed domain after 
   expect(repair.deadShells[0]).toMatchObject({ status: 'failed', exit_notification: { status: 'pending' } })
   expect(confirm).toHaveBeenCalledOnce()
   expect(confirm).toHaveBeenCalledWith({ operation: 'reconcile', domain: expect.objectContaining({ domain_id }) })
+})
+
+it.each([true, false])('stops the managed domain at the background limit, with confirmed cleanup %s', async (confirmed) => {
+  let finished = false
+  const f = await fixture(() => ({ output: {
+    outcome: finished ? 'aborted' : 'running', cleanup: finished ? 'complete' : 'pending',
+    exit_code: null, chunks: [], next_offset: 0,
+  } }), () => confirmed)
+  const now = new Date().toISOString()
+  const earlier = 'shell_44a503f8-3689-4f8d-b397-1ee6fe72d8cb'
+  await f.registry.register({
+    entity_id: earlier, type: 'shell', status: 'running', owner: f.options.owner,
+    command: 'earlier task', log_file: path.join(f.cwd, 'earlier.log'), spawned_at: now,
+    spawned_by_task_id: worker_id, last_activity_at: now, exit_code: null, ended_at: null,
+    managed_domain: { domain_id, execution_id: 'builtin-shell-' + earlier.slice('shell_'.length) },
+  })
+  const onShellPromoted = vi.fn()
+  try {
+    const tool = createBashTool(() => f.cwd, undefined, { ...f.options, maxActivePerOwner: 1, onShellPromoted }, 20)
+    const response = await tool.call({ command }, {} as never)
+    const preparation = f.rpc.mock.calls[0][0]
+    const attempt = 'attempt_id' in preparation ? preparation.attempt_id : ''
+    expect(response.isError).toBe(true)
+    expect(f.rpc.mock.calls.filter(([request]) => request.operation === 'cancel'))
+      .toEqual([[{ operation: 'cancel', attempt_id: attempt }]])
+    expect(onShellPromoted).not.toHaveBeenCalled()
+    expect((await f.registry.get(earlier))?.status).toBe('running')
+    const rejected = await f.registry.get('shell_' + attempt)
+    if (confirmed) {
+      expect(rejected).toBeNull()
+      expect(response.output).toContain(earlier)
+    } else {
+      expect(rejected).toMatchObject({ status: 'running', managed_cleanup_unknown: true })
+      expect(response.output).toContain('尚未确认')
+    }
+  } finally {
+    finished = true
+  }
+})
+
+it.each([true, false])('governs the same managed domain, with confirmed cleanup %s', async (confirmed) => {
+  let stopRequested = false
+  const f = await fixture(() => ({ output: {
+    outcome: !stopRequested ? 'running' : confirmed ? 'aborted' : 'outcome_unknown',
+    cleanup: !stopRequested ? 'pending' : confirmed ? 'complete' : 'unknown',
+    exit_code: null, chunks: [], next_offset: 0,
+  } }), () => { stopRequested = true; return confirmed })
+  const killShell = vi.fn()
+  const onGovernanceTerminated = vi.fn()
+  const watchdog = new BgShellWatchdog({ registry: f.registry, killShell, onGovernanceTerminated,
+    judgeDelayMs: 1000, maxTtlMs: 120 })
+  try {
+    const tool = createBashTool(() => f.cwd, undefined, {
+      ...f.options, onShellPromoted: record => watchdog.watch(record),
+    }, 20)
+    const response = await tool.call({ command }, {} as never)
+    const entityId = /shell_[a-f0-9-]+/.exec(response.output)?.[0] ?? ''
+    const reason = expect.stringContaining('硬墙钟生存上限')
+    await vi.waitFor(async () => {
+      expect(await f.registry.get(entityId)).toMatchObject(confirmed
+        ? { status: 'killed', terminated_reason: reason, exit_notification: { status: 'pending' } }
+        : { status: 'running', managed_cleanup_unknown: true })
+    })
+    expect(f.rpc.mock.calls.filter(([request]) => request.operation === 'cancel'))
+      .toEqual([[{ operation: 'cancel', attempt_id: entityId.slice('shell_'.length) }]])
+    expect(killShell).not.toHaveBeenCalled()
+    expect(onGovernanceTerminated).not.toHaveBeenCalled()
+    if (confirmed) {
+      await vi.waitFor(() => expect(f.onShellExit).toHaveBeenCalledOnce())
+      expect(f.onShellExit).toHaveBeenCalledWith(expect.objectContaining({ entity_id: entityId,
+        status: 'killed', terminated_reason: reason }))
+      const record = await f.registry.get(entityId)
+      if (record?.type !== 'shell') throw new Error('Missing managed shell')
+      expect((await fs.readFile(record.log_file, 'utf8')).match(/\[crabot-governance\]/g)).toHaveLength(1)
+    } else {
+      expect(f.onShellExit).not.toHaveBeenCalled()
+      expect((await f.registry.get(entityId))?.exit_notification).toBeUndefined()
+    }
+  } finally {
+    stopRequested = true
+    watchdog.stop()
+  }
 })
 
 it('rejects a sibling or unqualified directory before any domain request', async () => {

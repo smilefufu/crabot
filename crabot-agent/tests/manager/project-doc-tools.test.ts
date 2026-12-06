@@ -621,4 +621,199 @@ describe('project document tools', () => {
       expect(summarize).toHaveBeenCalledTimes(3)
     })
   })
+
+  describe('有界扫描、.gitignore 与取消保护', () => {
+    const granted = () => permissions({ storage: { workspace_path: root, access: 'readwrite' } })
+
+    function inspectWith(extra: { scanTimeoutMs?: number; maxListCandidates?: number } = {}) {
+      return buildProjectDocTools({
+        ledger,
+        readWorkerContext: async (workerId) => contexts.get(workerId),
+        managerKey: KEY,
+        managerPrincipalPermissions: granted(),
+        ...extra,
+      })[0]
+    }
+
+    it('默认遵循项目内 .gitignore 并隔离父目录 .gitignore，显式 path 指向被忽略目录时允许进入', async () => {
+      // 外部父目录（project 之上）放一个全量忽略 *.md 的 .gitignore，不得污染 project 内扫描
+      await fs.writeFile(join(root, '.gitignore'), '*.md\n*.txt\n')
+      await fs.writeFile(join(project, '.gitignore'), 'build_tmp/\nbuild_tmp_glob/*\nbuild_tmp_deep/**\ndocs/ignored.md\n*.secret.md\n')
+      await fs.writeFile(join(project, 'docs', 'ignored.md'), 'IGNORED_DOC_TOKEN\n')
+      await fs.writeFile(join(project, 'docs', 'a.secret.md'), 'SECRET_DOC_TOKEN\n')
+
+      await fs.mkdir(join(project, 'build_tmp', 'lv_arch_flow'), { recursive: true })
+      await fs.mkdir(join(project, 'build_tmp', '.venv'), { recursive: true })
+      await fs.writeFile(join(project, 'build_tmp', 'lv_arch_flow', 'ARCH_FLOW.md'), 'ARCH_FLOW_TOKEN\n')
+      await fs.writeFile(join(project, 'build_tmp', '.venv', 'hidden.md'), 'VENV_SHOULD_SKIP\n')
+      await fs.writeFile(join(project, 'build_tmp', '.gitignore'), 'local_ignored.md\n')
+      await fs.writeFile(join(project, 'build_tmp', 'local_ignored.md'), 'LOCAL_IGNORED_TOKEN\n')
+
+      await fs.mkdir(join(project, 'build_tmp_glob'), { recursive: true })
+      await fs.writeFile(join(project, 'build_tmp_glob', 'report.md'), 'GLOB_REPORT_TOKEN\n')
+      await fs.mkdir(join(project, 'build_tmp_deep', 'sub'), { recursive: true })
+      await fs.writeFile(join(project, 'build_tmp_deep', 'sub', 'report.md'), 'DEEP_REPORT_TOKEN\n')
+
+      const inspect = inspectWith()
+
+      // 根目录 list/search：保留正常文档，跳过 .gitignore 目标，不受 root/.gitignore 污染
+      const rootList = JSON.parse((await inspect.call({ project_root: project, operation: 'list' }, {} as never)).output)
+      const rootPaths = rootList.items.map((item: { path: string }) => item.path)
+      expect(rootPaths).toEqual(['README.md', 'docs/ARCHITECTURE.md', 'notes.txt'])
+      expect(rootList.truncated).toBe(false)
+
+      const rootSearchIgnored = JSON.parse((await inspect.call({ project_root: project, operation: 'search', query: 'ARCH_FLOW_TOKEN' }, {} as never)).output)
+      expect(rootSearchIgnored.matches).toEqual([])
+      const rootSearchValid = JSON.parse((await inspect.call({ project_root: project, operation: 'search', query: '关键数据流' }, {} as never)).output)
+      expect(rootSearchValid.matches).toHaveLength(1)
+
+      // 显式指定被 ignore 的目录：允许进入，但仍遵守子目录 .gitignore 与硬排除表
+      const btList = JSON.parse((await inspect.call({ project_root: project, operation: 'list', path: 'build_tmp' }, {} as never)).output)
+      expect(btList.items.map((item: { path: string }) => item.path)).toEqual(['build_tmp/lv_arch_flow/ARCH_FLOW.md'])
+
+      const btSearch = JSON.parse((await inspect.call({ project_root: project, operation: 'search', path: 'build_tmp', query: 'ARCH_FLOW_TOKEN' }, {} as never)).output)
+      expect(btSearch.matches).toEqual([{ path: 'build_tmp/lv_arch_flow/ARCH_FLOW.md', line: 1, text: 'ARCH_FLOW_TOKEN' }])
+
+      const btSkippedVenv = JSON.parse((await inspect.call({ project_root: project, operation: 'search', path: 'build_tmp', query: 'VENV_SHOULD_SKIP' }, {} as never)).output)
+      expect(btSkippedVenv.matches).toEqual([])
+      const btSkippedLocal = JSON.parse((await inspect.call({ project_root: project, operation: 'search', path: 'build_tmp', query: 'LOCAL_IGNORED_TOKEN' }, {} as never)).output)
+      expect(btSkippedLocal.matches).toEqual([])
+
+      // dir/* 与 dir/** 风格的 ignore 同样支持显式 path 进入
+      const globSearch = JSON.parse((await inspect.call({ project_root: project, operation: 'search', path: 'build_tmp_glob', query: 'GLOB_REPORT_TOKEN' }, {} as never)).output)
+      expect(globSearch.matches).toHaveLength(1)
+      const deepSearch = JSON.parse((await inspect.call({ project_root: project, operation: 'search', path: 'build_tmp_deep/sub', query: 'DEEP_REPORT_TOKEN' }, {} as never)).output)
+      expect(deepSearch.matches).toHaveLength(1)
+    })
+
+    it('跳过新增硬排除目录，允许将其子 worktree 本身作为 project_root，且不因越界/悬空软链中断扫描', async () => {
+      for (const dir of ['.worktree/wt1', '.worktrees/wt2', '.venv', 'venv', '__pycache__', '.pytest_cache', '.ruff_cache', '.mypy_cache', '.cache', 'target']) {
+        await fs.mkdir(join(project, dir), { recursive: true })
+        await fs.writeFile(join(project, dir, 'excluded.md'), 'EXCLUDED_MARKER\n')
+      }
+      // 合法项目内文件软链 + 越界软链 + 悬空软链 + 目录软链
+      await fs.symlink('README.md', join(project, 'AGENTS.md'))
+      await fs.writeFile(join(sibling, 'secret.md'), 'OUTSIDE_SECRET\n')
+      await fs.symlink(join(sibling, 'secret.md'), join(project, 'escape.md'))
+      await fs.symlink(join(project, 'missing.md'), join(project, 'dangling.md'))
+      await fs.mkdir(join(project, 'real-docs'))
+      await fs.writeFile(join(project, 'real-docs', 'ok.md'), 'REAL_DOC_OK\n')
+      await fs.symlink('real-docs', join(project, 'linked-docs'), 'dir')
+
+      const inspect = inspectWith()
+      const listed = JSON.parse((await inspect.call({ project_root: project, operation: 'list' }, {} as never)).output)
+      const paths = listed.items.map((item: { path: string }) => item.path)
+      expect(paths).toContain('AGENTS.md')
+      expect(paths).toContain('real-docs/ok.md')
+      expect(paths).not.toContain('escape.md')
+      expect(paths).not.toContain('dangling.md')
+      expect(paths.some((p: string) => p.includes('excluded.md') || p.startsWith('linked-docs/'))).toBe(false)
+
+      const excludedSearch = JSON.parse((await inspect.call({ project_root: project, operation: 'search', query: 'EXCLUDED_MARKER' }, {} as never)).output)
+      expect(excludedSearch.matches).toEqual([])
+      const symlinkSearch = JSON.parse((await inspect.call({ project_root: project, operation: 'search', query: '入口说明' }, {} as never)).output)
+      expect(symlinkSearch.matches.map((m: { path: string }) => m.path)).toEqual(expect.arrayContaining(['README.md', 'AGENTS.md']))
+
+      // 显式指向硬排除目录拒绝，但把 worktree 自身作为 project_root 仍允许
+      expect((await inspect.call({ project_root: project, operation: 'list', path: '.worktree' }, {} as never)).isError).toBe(true)
+      expect((await inspect.call({ project_root: project, operation: 'search', path: '.venv', query: 'x' }, {} as never)).isError).toBe(true)
+      const wtRootList = JSON.parse((await inspect.call({ project_root: join(project, '.worktree', 'wt1'), operation: 'list' }, {} as never)).output)
+      expect(wtRootList.items.map((i: { path: string }) => i.path)).toEqual(['excluded.md'])
+    })
+
+    it('search 跳过超过 1 MiB 文件并拒绝显式超大文件，支持以 - 开头的字面查询', async () => {
+      await fs.writeFile(join(project, 'huge.log'), `${'a'.repeat(1024 * 1024 - 4)}\nFLAG_HIT -flag-literal\n`)
+      await fs.writeFile(join(project, 'small.log'), 'line one FLAG_HIT -flag-literal\n')
+
+      const inspect = inspectWith()
+      const dirSearch = JSON.parse((await inspect.call({ project_root: project, operation: 'search', query: '-flag-literal' }, {} as never)).output)
+      expect(dirSearch).toEqual({
+        operation: 'search',
+        matches: [{ path: 'small.log', line: 1, text: 'line one FLAG_HIT -flag-literal' }],
+        truncated: false,
+      })
+
+      const explicitHuge = await inspect.call({ project_root: project, operation: 'search', path: 'huge.log', query: 'FLAG_HIT' }, {} as never)
+      expect(explicitHuge.isError).toBe(true)
+      expect(explicitHuge.output).toContain('1 MiB')
+    })
+
+    it('list 达到候选上限返回 scan_limit 与 hint，超时返回 timeout，abortSignal 取消返回失败', async () => {
+      for (let i = 1; i <= 5; i += 1) {
+        await fs.writeFile(join(project, `doc-${i}.md`), `content ${i}\n`)
+      }
+
+      const capped = inspectWith({ maxListCandidates: 3 })
+      const cappedRes = JSON.parse((await capped.call({ project_root: project, operation: 'list', page: 1, page_size: 2 }, {} as never)).output)
+      expect(cappedRes.truncated).toBe(true)
+      expect(cappedRes.truncated_reason).toBe('scan_limit')
+      expect(cappedRes.hint).toBeTruthy()
+      expect(cappedRes.pagination).toEqual({ page: 1, page_size: 2, total_items: 3, total_pages: 2 })
+      expect(cappedRes.items).toHaveLength(2)
+
+      // 超时边界：写较多文件配合 1ms scanTimeoutMs 稳定命中 timeout 分支
+      await fs.mkdir(join(project, 'many'), { recursive: true })
+      for (let i = 0; i < 150; i += 1) {
+        await fs.writeFile(join(project, 'many', `f${i}.md`), 'TIMEOUT_PROBE\n'.repeat(40))
+      }
+      const timed = inspectWith({ scanTimeoutMs: 1 })
+      const timedSearch = JSON.parse((await timed.call({ project_root: project, operation: 'search', path: 'many', query: 'TIMEOUT_PROBE' }, {} as never)).output)
+      expect(timedSearch.truncated).toBe(true)
+      expect(timedSearch.truncated_reason).toBe('timeout')
+      expect(timedSearch.hint).toBeTruthy()
+      expect(Array.isArray(timedSearch.matches)).toBe(true)
+
+      const timedList = JSON.parse((await timed.call({ project_root: project, operation: 'list', path: 'many' }, {} as never)).output)
+      expect(timedList.truncated).toBe(true)
+      expect(timedList.truncated_reason).toBe('timeout')
+      expect(timedList.hint).toBeTruthy()
+
+      // abortSignal 取消返回工具错误，不伪报 timeout
+      const ac = new AbortController()
+      ac.abort()
+      const inspect = inspectWith()
+      const abortedList = await inspect.call({ project_root: project, operation: 'list' }, { abortSignal: ac.signal } as never)
+      expect(abortedList.isError).toBe(true)
+      expect(abortedList.output).toContain('取消')
+      const abortedSearch = await inspect.call({ project_root: project, operation: 'search', query: '入口' }, { abortSignal: ac.signal } as never)
+      expect(abortedSearch.isError).toBe(true)
+      expect(abortedSearch.output).toContain('取消')
+    })
+
+    it('list 仅对当前分页切片做 stat，且 list/search 容忍并发 ENOENT 不崩溃', async () => {
+      for (let i = 1; i <= 6; i += 1) {
+        await fs.writeFile(join(project, `extra-${i}.md`), `CONCURRENT_MARKER_${i}\n`)
+      }
+      const inspect = inspectWith()
+      const statSpy = vi.spyOn(fs, 'stat')
+      try {
+        const pageRes = JSON.parse((await inspect.call({ project_root: project, operation: 'list', page: 1, page_size: 2 }, {} as never)).output)
+        expect(pageRes.items).toHaveLength(2)
+        expect(pageRes.pagination.total_items).toBe(9)
+        const docStatCalls = statSpy.mock.calls.filter(([target]) => /\.(md|txt|png|jpg|jpeg|webp)$/i.test(String(target)))
+        expect(docStatCalls).toHaveLength(2)
+      } finally {
+        statSpy.mockRestore()
+      }
+
+      // 模拟 rg 扫完后、二次核验/stat 前文件被并发删除（ENOENT）：不崩溃且保留其它有效结果
+      const originalLstat = fs.lstat.bind(fs)
+      const vanishEnoent = () => Object.assign(new Error('ENOENT: no such file or directory'), { code: 'ENOENT' })
+      const lstatSpy = vi.spyOn(fs, 'lstat').mockImplementation(async (target, ...rest) => {
+        if (String(target).endsWith('extra-1.md')) throw vanishEnoent()
+        return originalLstat(target, ...rest as [])
+      })
+      try {
+        const listAfterDelete = JSON.parse((await inspect.call({ project_root: project, operation: 'list', page: 1, page_size: 20 }, {} as never)).output)
+        expect(listAfterDelete.items.some((item: { path: string }) => item.path === 'extra-2.md')).toBe(true)
+        expect(listAfterDelete.items.some((item: { path: string }) => item.path === 'extra-1.md')).toBe(false)
+
+        const searchAfterDelete = JSON.parse((await inspect.call({ project_root: project, operation: 'search', query: 'CONCURRENT_MARKER_' }, {} as never)).output)
+        expect(searchAfterDelete.matches.some((m: { path: string }) => m.path === 'extra-2.md')).toBe(true)
+        expect(searchAfterDelete.matches.some((m: { path: string }) => m.path === 'extra-1.md')).toBe(false)
+      } finally {
+        lstatSpy.mockRestore()
+      }
+    })
+  })
 })

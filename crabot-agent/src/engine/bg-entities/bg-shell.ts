@@ -21,6 +21,17 @@ import type { BgEntityRegistry } from './registry.js'
 import { emitInstantSpan, type BgEntityTraceContext } from './trace.js'
 import { launchHostProcess, terminateHostProcessTree } from '../host-process.js'
 import { sleep } from '../retry-utils.js'
+import {
+  buildWindowsMsysMetadataSnippet,
+  msysPgidFileForLog,
+  readMsysPgidFileQuiet,
+  terminateWindowsMsysShellTree,
+  type BgShellKillTarget,
+} from './msys-process-tree.js'
+import {
+  BG_SHELL_MAX_ACTIVE_PER_OWNER,
+  matchesBgShellOwnerScope,
+} from './bg-shell-governance.js'
 
 const execFileAsync = promisify(execFile)
 const INLINE_TEE_DRAIN_TIMEOUT_SECONDS = 0.5
@@ -83,8 +94,17 @@ function shSingleQuote(s: string): string {
  * 把码落盘后，任何进程（含重启后的新 agent）都能读 sentinel 得到真实成败，而非只能判活/死。
  * sentinel 不存在 = 进程还在跑或被强杀（未走到写盘那步）。
  */
-export function wrapCommandWithExitSentinel(command: string, exitcodeFile: string): string {
+export function wrapCommandWithExitSentinel(
+  command: string,
+  exitcodeFile: string,
+  msysPgidFile?: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const msysPrefix = platform === 'win32' && msysPgidFile
+    ? buildWindowsMsysMetadataSnippet(msysPgidFile, shSingleQuote)
+    : ''
   return (
+    msysPrefix +
     `(\n${command}\n)\n` +
     `__crabot_ec=$?\n` +
     `printf '%s' "$__crabot_ec" > ${shSingleQuote(exitcodeFile)} 2>/dev/null\n` +
@@ -121,9 +141,14 @@ export function wrapCommandWithInlineStreamCapture(
   stdoutFifo: string,
   stderrFifo: string,
   platform: NodeJS.Platform = process.platform,
+  msysPgidFile?: string,
 ): string {
   const tailPidFlag = platform === 'win32' ? '--pid=$$ ' : ''
+  const msysPrefix = platform === 'win32' && msysPgidFile
+    ? buildWindowsMsysMetadataSnippet(msysPgidFile, shSingleQuote)
+    : ''
   return (
+    msysPrefix +
     `rm -f ${shSingleQuote(stdoutFifo)} ${shSingleQuote(stderrFifo)}\n` +
     `: > ${shSingleQuote(stdoutFile)}\n` +
     `: > ${shSingleQuote(stderrFile)}\n` +
@@ -183,6 +208,7 @@ export interface SpawnPersistentShellOpts {
     exit_code: number
     runtime_ms: number
     spawned_at: string
+    terminated_reason?: string
   }) => void
 }
 
@@ -205,6 +231,7 @@ async function startPersistentShell(opts: SpawnPersistentShellOpts): Promise<str
 
   const logFile = path.join(logsDir, `${entity_id}.log`)
   const exitcodeFile = exitcodeFileForLog(logFile)
+  const msysPgidFile = msysPgidFileForLog(logFile)
   // Git Bash cannot write an inherited append-only Windows handle. The random
   // per-shell log is new; exclusive creation also preserves any existing file.
   const logFd = await fs.promises.open(logFile, process.platform === 'win32' ? 'wx' : 'a')
@@ -220,12 +247,13 @@ async function startPersistentShell(opts: SpawnPersistentShellOpts): Promise<str
 
   let child: ChildProcess
   try {
-    child = spawnBash(wrapCommandWithExitSentinel(opts.command, exitcodeFile), {
+    child = spawnBash(wrapCommandWithExitSentinel(opts.command, exitcodeFile, msysPgidFile), {
       stdio: ['ignore', logFd.fd, logFd.fd],
       cwd: opts.cwd,
     })
   } catch (error) {
     await logFd.close()
+    await unlinkQuiet(msysPgidFile)
     throw error
   }
 
@@ -276,6 +304,7 @@ async function startPersistentShell(opts: SpawnPersistentShellOpts): Promise<str
         const finalStatus: 'completed' | 'failed' | 'killed' =
           updated?.type === 'shell' && updated.status === 'killed' ? 'killed' : observedStatus
         const finalExitCode = updated?.type === 'shell' ? updated.exit_code ?? exitCode : exitCode
+        const terminatedReason = updated?.type === 'shell' ? updated.terminated_reason : undefined
         if (opts.traceContext) {
           emitInstantSpan(opts.traceContext, 'bg_entity_exit', {
             entity_id,
@@ -295,11 +324,13 @@ async function startPersistentShell(opts: SpawnPersistentShellOpts): Promise<str
               exit_code: finalExitCode,
               runtime_ms: runtimeMs,
               spawned_at: now,
+              ...(terminatedReason ? { terminated_reason: terminatedReason } : {}),
             })
           } catch (err) {
             console.error(`[bg-shell] onExit callback failed for ${entity_id}:`, err)
           }
         }
+        await unlinkQuiet(msysPgidFile)
       })
       .catch((err: unknown) => {
         console.error(`[bg-shell] exit registry update failed for ${entity_id}:`, err)
@@ -311,6 +342,7 @@ async function startPersistentShell(opts: SpawnPersistentShellOpts): Promise<str
 
   await logFd.close()
   const processStartedAt = await readProcStartTime(child.pid)
+  const msysMeta = process.platform === 'win32' ? await readMsysPgidFileQuiet(msysPgidFile) : null
   const now = new Date(spawnedAtMs).toISOString()
 
   const record: BgShellRegistryRecord = {
@@ -324,6 +356,7 @@ async function startPersistentShell(opts: SpawnPersistentShellOpts): Promise<str
     // Linux/macOS: detached=true → pgid === pid. Windows: no process groups,
     // pgid is the pid itself (taskkill /T uses the pid as the tree root).
     pgid: child.pid,
+    ...(msysMeta ? { msys_pgid: msysMeta.msysPgid, msys_root_winpid: msysMeta.msysRootWinpid } : {}),
     process_started_at: processStartedAt,
     owner: opts.owner,
     spawned_by_task_id: opts.spawned_by_task_id,
@@ -359,6 +392,10 @@ export interface RunShellWithGraceOpts {
   /** 前台宽限期（ms）。期内退出 → inline 返回；超期仍在跑 → 转后台（注册 bgRegistry）。 */
   readonly gracePeriodMs: number
   readonly abortSignal?: AbortSignal
+  /** 同 owner 活跃后台 shell 熔断上限（默认 10）；10s 内短命令不受阻，第 11 个超宽限期拟转后台时强杀。 */
+  readonly maxActivePerOwner?: number
+  /** 成功转后台并入账后触发（供注册 3m/30m governance watchdog）。 */
+  readonly onShellPromoted?: (record: BgShellRegistryRecord) => void
   /**
    * 转后台后子进程退出时回调（worker 接它做唤醒 + 通知）。
    * 仅 promotion 路径触发；宽限期内退出走 inline 返回、不触发。
@@ -370,12 +407,14 @@ export interface RunShellWithGraceOpts {
     exit_code: number
     runtime_ms: number
     spawned_at: string
+    terminated_reason?: string
   }) => void
 }
 
 export type RunShellWithGraceResult =
   | { kind: 'inline'; exitCode: number; status: 'completed' | 'failed'; stdout: string; stderr: string; resources?: ToolResourceResult }
-  | { kind: 'background'; entity_id: string }
+  | { kind: 'background'; entity_id: string; activeShells: BgShellRegistryRecord[]; limit: number }
+  | { kind: 'limit_exceeded'; limit: number; activeShells: BgShellRegistryRecord[] }
   | { kind: 'aborted'; resources?: ToolResourceResult }
   | { kind: 'spawn_error'; message: string }
   | { kind: 'execution_unknown'; message: string; stdout: string; stderr: string }
@@ -440,11 +479,13 @@ async function startShellWithGrace(opts: RunShellWithGraceOpts): Promise<RunShel
   const stderrFile = stderrFileForLog(logFile)
   const stdoutFifo = stdoutFifoForLog(logFile)
   const stderrFifo = stderrFifoForLog(logFile)
+  const msysPgidFile = msysPgidFileForLog(logFile)
 
   const spawnedAtMs = Date.now()
   const now = new Date(spawnedAtMs).toISOString()
 
   let backgrounded = false
+  let rejectedAtGrace = false
   let resolveRegistered!: () => void
   const registeredPromise = new Promise<void>((resolve) => {
     resolveRegistered = resolve
@@ -494,6 +535,8 @@ async function startShellWithGrace(opts: RunShellWithGraceOpts): Promise<RunShel
         stderrFile,
         stdoutFifo,
         stderrFifo,
+        process.platform,
+        msysPgidFile,
       ),
       {
         stdio: ['ignore', logFd.fd, logFd.fd],
@@ -513,6 +556,7 @@ async function startShellWithGrace(opts: RunShellWithGraceOpts): Promise<RunShel
     await unlinkQuiet(stderrFile)
     await unlinkQuiet(stdoutFifo)
     await unlinkQuiet(stderrFifo)
+    await unlinkQuiet(msysPgidFile)
     return { kind: 'spawn_error', message: err instanceof Error ? err.message : String(err) }
   }
 
@@ -523,6 +567,7 @@ async function startShellWithGrace(opts: RunShellWithGraceOpts): Promise<RunShel
     const exitedAt = Date.now()
     const runtimeMs = exitedAt - spawnedAtMs
     await registeredPromise
+    if (rejectedAtGrace) return
     let outputRetained = false
     try {
       const resources = await finishToolResources(child)
@@ -540,6 +585,7 @@ async function startShellWithGrace(opts: RunShellWithGraceOpts): Promise<RunShel
       const finalStatus: 'completed' | 'failed' | 'killed' =
         updated?.type === 'shell' && updated.status === 'killed' ? 'killed' : observedStatus
       const finalExitCode = updated?.type === 'shell' ? updated.exit_code ?? exitCode : exitCode
+      const terminatedReason = updated?.type === 'shell' ? updated.terminated_reason : undefined
       if (opts.traceContext) {
         emitInstantSpan(opts.traceContext, 'bg_entity_exit', {
           entity_id,
@@ -558,6 +604,7 @@ async function startShellWithGrace(opts: RunShellWithGraceOpts): Promise<RunShel
             exit_code: finalExitCode,
             runtime_ms: runtimeMs,
             spawned_at: now,
+            ...(terminatedReason ? { terminated_reason: terminatedReason } : {}),
           })
         } catch (err) {
           console.error(`[bg-shell] onShellExit callback failed for ${entity_id}:`, err)
@@ -570,6 +617,7 @@ async function startShellWithGrace(opts: RunShellWithGraceOpts): Promise<RunShel
         await unlinkQuiet(stdoutFifo)
         await unlinkQuiet(stderrFifo)
       }
+      await unlinkQuiet(msysPgidFile)
     }
   }
 
@@ -606,7 +654,9 @@ async function startShellWithGrace(opts: RunShellWithGraceOpts): Promise<RunShel
   if (outcome.kind === 'abort') {
     const scope = toolScopeForChild(child)
     const resources = scope ? await stopResourceScope(scope) : undefined
-    if (!scope && child.pid) killShellTree(child.pid)
+    if (!scope && child.pid) {
+      killShellTree({ pid: child.pid, pgid: child.pid, log_file: logFile })
+    }
     if (resources?.cleanup === 'unknown') return { kind: 'aborted', resources } // Retain logs for the unconfirmed execution.
     await unlinkQuiet(logFile)
     await unlinkQuiet(exitcodeFile)
@@ -614,6 +664,7 @@ async function startShellWithGrace(opts: RunShellWithGraceOpts): Promise<RunShel
     await unlinkQuiet(stderrFile)
     await unlinkQuiet(stdoutFifo)
     await unlinkQuiet(stderrFifo)
+    await unlinkQuiet(msysPgidFile)
     return { kind: 'aborted', ...(resources ? { resources } : {}) }
   }
 
@@ -624,6 +675,7 @@ async function startShellWithGrace(opts: RunShellWithGraceOpts): Promise<RunShel
     await unlinkQuiet(stderrFile)
     await unlinkQuiet(stdoutFifo)
     await unlinkQuiet(stderrFifo)
+    await unlinkQuiet(msysPgidFile)
     return { kind: 'spawn_error', message: outcome.message }
   }
 
@@ -637,11 +689,12 @@ async function startShellWithGrace(opts: RunShellWithGraceOpts): Promise<RunShel
     await unlinkQuiet(stderrFile)
     await unlinkQuiet(stdoutFifo)
     await unlinkQuiet(stderrFifo)
+    await unlinkQuiet(msysPgidFile)
     const status: 'completed' | 'failed' = outcome.exitCode === 0 && !resourceFailure(outcome.resources) ? 'completed' : 'failed'
     return { kind: 'inline', exitCode: outcome.exitCode, status, stdout, stderr, ...(outcome.resources ? { resources: outcome.resources } : {}) }
   }
 
-  // outcome.kind === 'grace'：转后台 → 注册 bgRegistry（命令不中断）。
+  // outcome.kind === 'grace'：转后台 → 检查活跃熔断上限后注册 bgRegistry（命令不中断）。
   if (!child.pid) {
     await unlinkQuiet(logFile)
     await unlinkQuiet(exitcodeFile)
@@ -649,9 +702,12 @@ async function startShellWithGrace(opts: RunShellWithGraceOpts): Promise<RunShel
     await unlinkQuiet(stderrFile)
     await unlinkQuiet(stdoutFifo)
     await unlinkQuiet(stderrFifo)
+    await unlinkQuiet(msysPgidFile)
     return { kind: 'spawn_error', message: 'no pid after grace' }
   }
   const processStartedAt = await readProcStartTime(child.pid)
+  const msysMeta = process.platform === 'win32' ? await readMsysPgidFileQuiet(msysPgidFile) : null
+  const limit = opts.maxActivePerOwner ?? BG_SHELL_MAX_ACTIVE_PER_OWNER
   const record: BgShellRegistryRecord = {
     entity_id,
     type: 'shell',
@@ -661,6 +717,7 @@ async function startShellWithGrace(opts: RunShellWithGraceOpts): Promise<RunShel
     log_file: logFile,
     pid: child.pid,
     pgid: child.pid,
+    ...(msysMeta ? { msys_pgid: msysMeta.msysPgid, msys_root_winpid: msysMeta.msysRootWinpid } : {}),
     process_started_at: processStartedAt,
     owner: opts.owner,
     spawned_by_task_id: opts.spawned_by_task_id,
@@ -669,10 +726,42 @@ async function startShellWithGrace(opts: RunShellWithGraceOpts): Promise<RunShel
     ended_at: null,
     last_activity_at: now,
   }
-  await opts.registry.register(record)
+  const reg = await opts.registry.registerShellIfBelowLimit(
+    record,
+    (existing) => matchesBgShellOwnerScope(existing, opts.owner, opts.spawned_by_task_id),
+    limit,
+  )
+  if (!reg.registered) {
+    rejectedAtGrace = true
+    resolveRegistered()
+    const scope = toolScopeForChild(child)
+    if (scope) {
+      await stopResourceScope(scope).catch(() => undefined)
+    } else {
+      killShellTree({
+        pid: child.pid,
+        pgid: child.pid,
+        log_file: logFile,
+        ...(msysMeta ? { msys_pgid: msysMeta.msysPgid, msys_root_winpid: msysMeta.msysRootWinpid } : {}),
+      })
+    }
+    await unlinkQuiet(logFile)
+    await unlinkQuiet(exitcodeFile)
+    await unlinkQuiet(stdoutFile)
+    await unlinkQuiet(stderrFile)
+    await unlinkQuiet(stdoutFifo)
+    await unlinkQuiet(stderrFifo)
+    await unlinkQuiet(msysPgidFile)
+    return { kind: 'limit_exceeded', limit, activeShells: reg.activeShells }
+  }
   opts.registry.trackShellProcess(record, child)
   resolveRegistered()
-  return { kind: 'background', entity_id }
+  try {
+    opts.onShellPromoted?.(record)
+  } catch (err) {
+    console.error(`[bg-shell] onShellPromoted callback failed for ${entity_id}:`, err)
+  }
+  return { kind: 'background', entity_id, activeShells: reg.activeShells, limit }
 }
 
 // ---------------------------------------------------------------------------
@@ -724,6 +813,16 @@ export async function readProcStartTimeStrict(pid: number): Promise<string | nul
  *
  * Both forms swallow "already dead" errors silently.
  */
-export function killShellTree(pid: number): void {
-  terminateHostProcessTree(pid, 3000)
+export function killShellTree(target: number | BgShellKillTarget): void {
+  if (typeof target === 'number') {
+    terminateHostProcessTree(target, 3000)
+    return
+  }
+  if (process.platform === 'win32') {
+    void terminateWindowsMsysShellTree(target).catch(() => {
+      terminateHostProcessTree(target.pid, 3000)
+    })
+    return
+  }
+  terminateHostProcessTree(target.pgid, 3000)
 }

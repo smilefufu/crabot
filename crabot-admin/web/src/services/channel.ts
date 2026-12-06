@@ -5,6 +5,8 @@ import { adminUrl, desktopConnection, isDesktop } from './desktop-host'
 import type {
   ChannelImplementation,
   ChannelPluginCatalogEntry,
+  ChannelPluginUpdateCheckItem,
+  ChannelPluginUpgradeResult,
   ChannelInstance,
   ChannelConfig,
   CreateChannelInstanceParams,
@@ -22,6 +24,22 @@ export const channelService = {
     return getWebClient().request(`/channel-plugins/${encodeURIComponent(id)}/install`, z.unknown(), {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', timeoutMs: 650_000,
     }) as Promise<{ implementation: ChannelImplementation }>
+  },
+  checkPluginUpdates(implementationId?: string) {
+    return api.post<{ items: ChannelPluginUpdateCheckItem[] }>(
+      '/channel-plugins/check-updates',
+      implementationId ? { implementation_id: implementationId } : {},
+    )
+  },
+  upgradePlugin(id: string) {
+    return getWebClient().request(`/channel-plugins/${encodeURIComponent(id)}/upgrade`, z.unknown(), {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', timeoutMs: 650_000,
+    }) as Promise<ChannelPluginUpgradeResult>
+  },
+  rollbackPlugin(id: string) {
+    return getWebClient().request(`/channel-plugins/${encodeURIComponent(id)}/rollback`, z.unknown(), {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', timeoutMs: 180_000,
+    }) as Promise<ChannelPluginUpgradeResult>
   },
   async listImplementations() {
     return api.get<{ items: ChannelImplementation[]; pagination: any }>('/channel-implementations')

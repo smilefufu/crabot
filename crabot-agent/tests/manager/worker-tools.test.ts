@@ -274,7 +274,7 @@ describe('worker observation and turn closure', () => {
     }))
     const tools = buildWorkerTools({ harness, context: () => CTX, readWorkerActivity })
     const getWorkerActivity = tools.find((tool) => tool.name === 'get_worker_activity')!
-    expect(getWorkerActivity.description).toContain('脱敏 error evidence')
+    expect(getWorkerActivity.description).toContain('脱敏错误')
     expect(getWorkerActivity.inputSchema.properties?.view.description).toContain('错误证据')
 
     const assistant = await getWorkerActivity.call({ worker_id: worker.worker_id }, {})
@@ -285,6 +285,101 @@ describe('worker observation and turn closure', () => {
     const all = await getWorkerActivity.call({ worker_id: worker.worker_id, incarnation_id: incarnationId, after: 'opaque-cursor', view: 'all' }, {})
     expect(all.isError).toBe(false)
     expect(readWorkerActivity).toHaveBeenLastCalledWith({ worker_id: worker.worker_id, incarnation_id: incarnationId, after: 'opaque-cursor', view: 'all' })
+    expect(parseOutput(all.output).truncated).toBeUndefined()
+    expect(parseOutput(all.output).omitted_earlier_count).toBeUndefined()
+  })
+
+  it('get_worker_activity 超出 32KB 时保留 runtime、next_cursor 与最新活动并标注省略条数', async () => {
+    const { harness } = await makeHarness()
+    const worker = await harness.spawnWorker(directSpawnParams())
+    const incarnationId = worker.incarnations[0].incarnation_id
+    const activities = Array.from({ length: 20 }, (_, index) => ({
+      activity_id: `activity-${index}`,
+      worker_id: worker.worker_id,
+      incarnation_id: incarnationId,
+      kind: 'tool_result' as const,
+      occurred_at: `2026-01-01T00:00:${String(index).padStart(2, '0')}.000Z`,
+      summary: `step-${index}`,
+      detail: { payload: `ITEM_${index}_` + 'x'.repeat(3800) },
+    }))
+    const readWorkerActivity = vi.fn(async () => ({
+      incarnation_id: incarnationId,
+      runtime: { incarnation_id: incarnationId, as_of: '2026-01-01T00:01:00.000Z', phase: 'running' },
+      activities,
+      next_cursor: 'cursor-after-batch',
+    }))
+    const tools = buildWorkerTools({ harness, context: () => CTX, readWorkerActivity })
+    const getWorkerActivity = tools.find((tool) => tool.name === 'get_worker_activity')!
+
+    const res = await getWorkerActivity.call({ worker_id: worker.worker_id, view: 'all' }, {})
+    expect(res.isError).toBe(false)
+    expect(Buffer.byteLength(res.output, 'utf8')).toBeLessThanOrEqual(32 * 1024)
+    const parsed = parseOutput(res.output) as {
+      runtime: { phase: string }
+      next_cursor: string
+      truncated: boolean
+      omitted_earlier_count: number
+      activities: Array<{ activity_id: string }>
+    }
+    expect(parsed.truncated).toBe(true)
+    expect(parsed.omitted_earlier_count).toBeGreaterThan(0)
+    expect(parsed.omitted_earlier_count + parsed.activities.length).toBe(activities.length)
+    expect(parsed.next_cursor).toBe('cursor-after-batch')
+    expect(parsed.runtime).toMatchObject({ phase: 'running' })
+    expect(parsed.activities.at(-1)?.activity_id).toBe('activity-19')
+  })
+
+  it('get_worker_activity 单条超大活动也能优雅裁剪至 32KB 且保留 next_cursor', async () => {
+    const { harness } = await makeHarness()
+    const worker = await harness.spawnWorker(directSpawnParams())
+    const incarnationId = worker.incarnations[0].incarnation_id
+    const readWorkerActivity = vi.fn(async () => ({
+      incarnation_id: incarnationId,
+      activities: [
+        {
+          activity_id: 'older-0',
+          worker_id: worker.worker_id,
+          incarnation_id: incarnationId,
+          kind: 'assistant_text' as const,
+          occurred_at: '2026-01-01T00:00:00.000Z',
+          summary: 'older',
+          text: 'older',
+        },
+        {
+          activity_id: 'giant-1',
+          worker_id: worker.worker_id,
+          incarnation_id: incarnationId,
+          kind: 'assistant_text' as const,
+          occurred_at: '2026-01-01T00:00:01.000Z',
+          summary: '最新结论开头' + '😀'.repeat(10_000) + '中段细节"\n'.repeat(10_000),
+          text: '最新正文开头' + '😀'.repeat(10_000) + '中文正文"\n'.repeat(10_000),
+          detail: { raw: 'z'.repeat(50_000) },
+        },
+      ],
+      next_cursor: 'cursor-giant',
+    }))
+    const tools = buildWorkerTools({ harness, context: () => CTX, readWorkerActivity })
+    const getWorkerActivity = tools.find((tool) => tool.name === 'get_worker_activity')!
+
+    const res = await getWorkerActivity.call({ worker_id: worker.worker_id, view: 'all' }, {})
+    expect(res.isError).toBe(false)
+    expect(Buffer.byteLength(res.output, 'utf8')).toBeLessThanOrEqual(32 * 1024)
+    const parsed = parseOutput(res.output) as {
+      next_cursor: string
+      truncated: boolean
+      omitted_earlier_count: number
+      activities: Array<{ activity_id: string; summary: string; text?: string; detail?: { _truncated?: boolean } }>
+    }
+    expect(parsed.truncated).toBe(true)
+    expect(parsed.omitted_earlier_count).toBe(1)
+    expect(parsed.next_cursor).toBe('cursor-giant')
+    expect(parsed.activities).toHaveLength(1)
+    expect(parsed.activities[0].activity_id).toBe('giant-1')
+    expect(parsed.activities[0].summary).toContain('最新结论开头')
+    expect(parsed.activities[0].text).toContain('最新正文开头')
+    expect(parsed.activities[0].summary).toBe(parsed.activities[0].summary.toWellFormed())
+    expect(parsed.activities[0].text).toBe(parsed.activities[0].text?.toWellFormed())
+    expect(parsed.activities[0].detail?._truncated).toBe(true)
   })
 
   it('get_worker_state 严格投影协议定义的主线、最新活动和回合字段', async () => {

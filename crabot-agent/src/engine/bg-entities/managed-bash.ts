@@ -6,6 +6,7 @@ import { getBgEntitiesLogsDir } from '../../core/data-paths.js'
 import { bindExecutionTaskWorkspace } from '../execution-task-workspace.js'
 import { sleep } from '../retry-utils.js'
 import type { RunShellWithGraceOpts, RunShellWithGraceResult } from './bg-shell.js'
+import { BG_SHELL_MAX_ACTIVE_PER_OWNER, matchesBgShellOwnerScope } from './bg-shell-governance.js'
 import type { ManagedBuiltinShellRpc } from './registry.js'
 import type { BgShellRegistryRecord } from './types.js'
 
@@ -17,12 +18,19 @@ const capacityMessage = '当前执行额度不足，请等待原工作结束后�
 type Output = { stdout: Buffer[]; stderr: Buffer[] }
 type Conclusion = { output: AgentBuiltinShellOutput; inline: Output }
 
-async function collectOutput(rpc: ManagedBuiltinShellRpc, attempt_id: string, file: Awaited<ReturnType<typeof fs.open>>, retainInline: () => boolean): Promise<Conclusion> {
+async function collectOutput(
+  rpc: ManagedBuiltinShellRpc,
+  attempt_id: string,
+  file: Awaited<ReturnType<typeof fs.open>>,
+  retainInline: () => boolean,
+  signal: AbortSignal,
+): Promise<Conclusion | undefined> {
   let offset = 0
   const counts = { stdout: 0, stderr: 0 }
   const inline: Output = { stdout: [], stderr: [] }
-  for (;;) {
+  while (!signal.aborted) {
     const response = await rpc({ operation: 'read', attempt_id, offset })
+    if (signal.aborted) return undefined
     if (!response || !('output' in response)) throw new Error(unknownMessage)
     const output = response.output
     if (!output || !Array.isArray(output.chunks) || output.chunks.length > 2
@@ -44,7 +52,7 @@ async function collectOutput(rpc: ManagedBuiltinShellRpc, attempt_id: string, fi
     offset += received
     if (output.next_offset !== offset) throw new Error(unknownMessage)
     if (output.outcome !== 'running' && output.cleanup !== 'pending') return { output, inline }
-    if (!received) await sleep(250)
+    if (!received) await sleep(250, signal)
   }
 }
 
@@ -98,6 +106,7 @@ export async function runManagedShellWithGrace(opts: RunShellWithGraceOpts, rpc:
   }
 
   let collecting: Promise<Conclusion | undefined> | undefined
+  const outputReader = new AbortController()
   try {
     if (opts.abortSignal?.aborted) return { kind: 'aborted' }
     const preparing = rpc({ operation: 'prepare', attempt_id, task_workspace: binding,
@@ -118,13 +127,31 @@ export async function runManagedShellWithGrace(opts: RunShellWithGraceOpts, rpc:
     dispatchEntered = true
     const accepted = await rpc({ operation: 'start', attempt_id, source: opts.command })
     if (!accepted || !('started' in accepted) || accepted.started !== true) throw new Error(unknownMessage)
-    collecting = collectOutput(rpc, attempt_id, log, () => !detached).catch(async () => { await stop(); return undefined })
-    const limit = new Promise<null>(resolve => { grace = setTimeout(() => resolve(null), opts.gracePeriodMs);grace.unref?.() })
-    const complete = await Promise.race([collecting, limit])
+    collecting = collectOutput(rpc, attempt_id, log, () => !detached, outputReader.signal).catch(async () => {
+      if (!outputReader.signal.aborted) await stop()
+      return undefined
+    })
+    const graceExpired = new Promise<null>(resolve => { grace = setTimeout(() => resolve(null), opts.gracePeriodMs);grace.unref?.() })
+    const complete = await Promise.race([collecting, graceExpired])
     if (complete === null && !opts.abortSignal?.aborted) {
-      await opts.registry.register(record)
+      const limit = opts.maxActivePerOwner ?? BG_SHELL_MAX_ACTIVE_PER_OWNER
+      const admission = await opts.registry.registerShellIfBelowLimit(record,
+        existing => matchesBgShellOwnerScope(existing, opts.owner, opts.spawned_by_task_id), limit)
+      if (!admission.registered) {
+        outputReader.abort()
+        const stopped = await stop()
+        await collecting
+        if (stopped) return { kind: 'limit_exceeded', limit, activeShells: admission.activeShells }
+        await retainUnknown()
+        return { kind: 'execution_unknown', message: unknownMessage + ' 原后台实体为 ' + entity_id + '。', stdout: '', stderr: '' }
+      }
       registered = true
       detached = true
+      try {
+        opts.onShellPromoted?.(record)
+      } catch (error) {
+        console.error('[managed-bash] shell promotion callback failed:', error)
+      }
       void collecting.then(async conclusion => {
         if (!await cleanupConfirmed(conclusion)) {
           await opts.registry.update(entity_id, { managed_cleanup_unknown: true })
@@ -135,10 +162,11 @@ export async function runManagedShellWithGrace(opts: RunShellWithGraceOpts, rpc:
           ended_at: new Date().toISOString(), managed_cleanup_unknown: undefined })
         if (ended?.type === 'shell' && ended.status !== 'running' && ended.status !== 'stalled') {
           opts.onShellExit?.({ entity_id, command: opts.command, status: ended.status, exit_code: ended.exit_code ?? -1,
-            runtime_ms: Date.now() - requestedAt, spawned_at: ended.spawned_at })
+            runtime_ms: Date.now() - requestedAt, spawned_at: ended.spawned_at,
+            ...(ended.terminated_reason ? { terminated_reason: ended.terminated_reason } : {}) })
         }
       }).finally(dispose).catch(() => {})
-      return { kind: 'background', entity_id }
+      return { kind: 'background', entity_id, limit, activeShells: admission.activeShells }
     }
     const settled = complete ?? await collecting
     if (settled?.output.outcome === 'exited' && settled.output.cleanup === 'complete' && settled.output.exit_code !== null) {
@@ -150,6 +178,7 @@ export async function runManagedShellWithGrace(opts: RunShellWithGraceOpts, rpc:
     return { kind: 'execution_unknown', message: registered ? detail + ' 原后台实体为 ' + entity_id + '。' : detail,
       ...(settled ? resultText(settled) : { stdout: '', stderr: '' }) }
   } catch (error) {
+    outputReader.abort()
     if (record && !await stop() && !registered) await retainUnknown().catch(() => {})
     if (collecting) await collecting
     const code = (error as { code?: string } | null)?.code

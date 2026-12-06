@@ -1,5 +1,14 @@
 # Crabot 项目进度
 
+### 分层上下文压缩优化与入口限流（2026-12-06，PR #280，已合并，未部署）
+
+- 对应真实生产长任务压缩膨胀与 72KB 大工具回包问题（merge `c99b5b43`，spec `2026-12-06-layered-context-compaction-design.md`，protocol v3 §4.2 / §4.3）：
+  1. **第 1 层入口限流（`worker-tools.ts`）**：`boundWorkerActivityPayload` 将 Manager `get_worker_activity` 返回序列化 JSON 限制在 32 KB，超限时保留 `runtime`、`next_cursor` 与最新活动（标 `truncated` / `omitted_earlier_count`），单条超大时降级剥离 `detail` 并按 UTF-8 / UTF-16 代理对安全裁剪；Admin `get_worker_trace` 不受影响。
+  2. **第 2 层零 LLM Prune 与短路（`context-manager.ts` / `loop.ts`）**：`fit_hard_cap` 边界先对保护窗口 `min(30K, 15% 窗口)` 之外 `>2000` 字已消化旧 `tool_result` 留 ~800 字头尾片段（严守 `assistant`/思考签名/`tool_use.input`/受保护输入与未消化结果不变）；降至 `<= 85% hardCap`（`force` 且本机低估时另要求降幅 `>=30%`）即原子提交短路跳过 LLM 摘要；回落第 3 层若首批即失败恢复原始未清理状态，`context_assembly` span 记录 `pruned_tool_results`。
+  3. **第 3 层序列化保底与滚动收敛（`context-manager.ts`）**：Manager `tool_result` 限 4000 字头尾保留（`tool_use.input` 仍全文保留），builtin 改 2000 字头尾保留；`DEFAULT_COMPACT_SYSTEM_PROMPT` 增约 2000~4000 字软预算与退场规则，且 `previousSummary > 6000` 字时追加显式瘦身指令；继续不传硬 `maxTokens` 与 `thinking`。
+- 验证：`crabot-shared` 与 `crabot-agent`（`tsc --noEmit` + `tsc`）构建通过；6 个核心套件 272/272 通过（含 `context-manager.test.ts` 55/55、`loop.test.ts` 165/165），`worker-tools.test.ts` 中 `get_worker_activity` 新旧用例通过（仅 line 277 文案断言属 `origin/main` 既有差异）；使用 `192.168.28.250` 配置的 `token.vongcloud.com` `deepseek-flash` 完成合成样本 A/B 重放（4 轮 21.9K 胖摘要滚动输入 token `-79%`、输出 token `-37%`、耗时 `-40%`、摘要由 `21906 → 3534` 字收敛、下游 6 题 QA `6/6`；C1 大 `tool_result` 场景 0 LLM 调用短路替代原 39.7s / 455K inTok 调用）。
+- Review：PR #280 获 `@claude` 无阻塞 Approve 并自动 squash 合并，3 条非阻塞建议中 #1（`before<=hardCap && force` 的 `0.7` 保守短路条件）与 #2 后续建议已补入 spec。
+
 ### v2026.12.4.1 / 0.9.0-rc.1 最终预览版（2026-12-04，已公开发包）
 
 - [发布页](https://github.com/smilefufu/crabot/releases/tag/v2026.12.4.1)（标题：`Crabot v2026.12.4.1 · 最终预览版 (0.9.0-rc.1)`，`Latest`），源码固定 `c6e04de8543032e5e0d84355fee6ea481887b762`。定位为接入完整沙盒隔离前的公开最终预览版，已收录 `6c4a21d6..c6e04de8` 全部改动（含 `#277` 自省与 MCP/Skill 自管理 Phase 1、`#278` GUI 启动关键路径 Tier 1 优化、`a686f094` 托管 IPC 句柄释放、`c6e04de8` compaction 重试阶段配置热更及此前已合并的 `#263`–`#276`）。
@@ -264,13 +273,14 @@
 - macOS ARM64 用无网卡、无共享目录的 P104 私有客体通过真实文件协作验收。人类在宿主保存两版，受限 Worker 在同一工作域完成 Write、Read、Edit、Glob、Grep，实际读取首版宿主编辑。结果经 Virtio Socket 写回为本人可读的独立文件，核对原件仍保留第二版。另一实例真实 Git 正常交付。检测到原文件域归还承诺与租约、批量停止后账本归零、客体正常关机，原 P104 验收盘保持不变。本轮使用测试交接程序，正式 macOS user mode 的 Core 接入、宿主预算与本人关停确认继续验收。
 - [macOS user mode 接入设计](crabot-docs/superpowers/specs/2026-12-06-macos-user-sandbox-integration-design.md)已形成待确认稿，涵盖签名宿主运行器、现有工作域、文件交付、本机预算与本人确认。本机 macOS ARM64 用匹配的 Node 22.22.3 通过 CLI 状态回读 2 项测试，含实际 Unix socket 原代校验与退出后的拒绝。
 - Windows ARM64 已封存 Node/MXC 原生进程树和 Job 限额验收介质，覆盖普通子进程、独立会话、外部读写、成员核对、取消和三类资源上限。C# 5 按 .NET Framework 4.8 交叉编译、宿主合成判定及 ISO 文件和 ARM64 PE 复核通过。Windows 实际载荷、限额效果和 GUI 仍待验收。
-- 指定 UTM 测试机目前仍在运行。已核实持有原 EFI 文件的 QEMU 进程与注册 VM 一致，实际运行的 UTM 界面与另一份显示停止状态的副本属于不同进程。已找回实际控制台并确认 P02 Node/MXC 介质，原磁盘快照可见。控制台显示黑屏，发送按键、Guest Agent 查询和正常关机请求均未建立来宾连接。恢复控制台后再继续原生验收。
+- 指定 UTM 测试机的旧控制通道报 `The port is not opened`。原进程退出后由 UTM 冷启动同一离线测试机，原盘快照保留，实际持有原盘的新 QEMU 进程已只读打开 P02 Node/MXC 介质。本轮仍未观察到 Windows 登录画面，Guest Agent 查询不可用。进入普通交互会话后继续运行原生 Node 进程树和 Job 限额探针。
 - P106 三实例通过正式入口开通并批量启动，5 GiB、1,024 PIDs 总池在三份基础预算外可容纳一个 Git 工作域。A 占用工作位时 B 实测返回 `MCP_CAPACITY_WAIT`，A 原 Git 保持。A 交付并归还后，成功轮 B、C 依次冷建，均执行真实 Git、取得持久投递并归还额度，三 Core 保持原代。各轮批量停止后工作域、承诺、租约与容器归零，VM 正常关机，原盘保留。Core 183 项定向回归通过，含 200 模拟实例的有限池测试，正式注册表最多 99 项。磁盘配额仍暂缓。
 - P106 多次冷建返回 `DOCKER::SANDBOX_START_FAILED`。原 PID 的实测表明，Docker 已回报 B 的容器运行且 profile 符合计划，同一控制组里的进程仍在 runc 初始化，内核标签为 `unconfined`。固定后端早于 exec 核验标签，随后撤销容器。B 没有执行 Git，新 C 工作域未派发。Root 只在原停止和回收完成后归还额度，最终承诺、租约和容器为零，VM 正常关机，原盘保留。[启动后核验修复方案](crabot-docs/superpowers/specs/2026-12-06-opensandbox-apparmor-startup-readback-design.md)已确认，由 P107 实施和验收。
 - P106 验证了冷建失败后的定向回收。C 回滚后原 1.375 GiB 和 224 PIDs 的承诺、租约仍保留，B 收到 `MCP_CAPACITY_WAIT`。只对 C 使用正式 `crabot stop`，约 2.4 秒内核实原域退出和工作位限额恢复，A、B 的 Core 和 Agent 保持原运行代。B 随后取得新承诺和租约并创建新工作容器，再次触发 AppArmor 校验竞态，本次 Git 未执行。B 同轮较早的正常任务已真实 Git 投递。最终批量停止后工作域、承诺、租约和容器归零，VM 正常关机，原盘保留。宿主 Node 22.22.3 上单实例控制、Root 请求与批量作业的 45 项源码测试通过。
 - ARM64 P107（源码 `4e8bba5c`，封签 `90b177f9`）在固定 OpenSandbox 启动路径最多复核 200 毫秒。同一原进程的身份、控制组和内核 AppArmor 强制标签核验通过后才报告就绪，超时走原回滚。P106 旧策略可复现三种角色的竞态误拒，P107 策略与冻结上游补丁共 38 项通过。首轮安装中断后保留试验盘，在原 VM 同配置的干净盘完成 15 步正式安装和两次 13 步开机恢复。
 - P107 两实例并跑时，实际 Work 容器在 1.5 核上限触发 12 次 CPU 节流，在 1.25 GiB、零 swap 下触发 1 次 cgroup OOM kill，在 192 个进程和线程上限下拒绝新建进程。B 的真实 Git 同时取得持久投递。A、B 的 Core 和 Agent 保持原进程，工作域退出后归还额度。
 - P107 三实例共享 5 GiB、1,024 PIDs 的池。A 持有唯一可用工作额度时，B 收到 `MCP_CAPACITY_WAIT`，A 原 Git 正常交付。Root 核实回收后，B、C 接续冷建、真实 Git 持久投递并归还额度，两次冷建均在后端返回 HTTP 202 前读到实际 `enforce`。批量停止后三实例 idle，工作域、承诺、租约与工作容器归零。整体验收继续覆盖其它平台和部署方式，尚未提产品 PR。
+- 合并主线 `8f0d08be` 时，复验先发现受管 Bash 在转后台时缺少活跃列表。补齐既有后台数量上限、活跃列表与超时治理，确认停止前保留原受管工作域和清理状态，核实后沿既有退出通知交付原因。Windows 原生进程组沿主线的 MSYS2 回收，分层上下文压缩保留恢复前的执行保护核验。Agent 420 项、Core 34 项、Shared RPC 16 项和 Agent 类型检查通过。合并后的正式包待复验。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）
 

@@ -386,3 +386,27 @@ test('runtime identity probe fails closed when MM identity is missing', async ()
     else process.env.CRABOT_MODULE_RUNTIME_ID = previousRuntimeId
   }
 })
+
+test('RpcClient.updateModuleDefinition forwards module_id, updates and source to module manager', async () => {
+  const client = new RpcClient()
+  const calls: Array<{ port: number; method: string; params: unknown; source: string }> = []
+  client.call = (async (port: number, method: string, params: unknown, source: string) => {
+    calls.push({ port, method, params, source })
+    return { module_definition: { module_id: 'slack-on-win', module_type: 'channel', ...(params as { updates: Record<string, unknown> }).updates } }
+  }) as typeof client.call
+
+  const result = await client.updateModuleDefinition(
+    'slack-on-win',
+    { cwd: '/tmp/slack-0.1.4', env: { CRABOT_CHANNEL_PLUGIN_PATH: '/tmp/slack-0.1.4/dist/main.js' } },
+    'admin'
+  )
+
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].method, 'update_module_definition')
+  assert.equal(calls[0].source, 'admin')
+  assert.deepEqual(calls[0].params, {
+    module_id: 'slack-on-win',
+    updates: { cwd: '/tmp/slack-0.1.4', env: { CRABOT_CHANNEL_PLUGIN_PATH: '/tmp/slack-0.1.4/dist/main.js' } },
+  })
+  assert.equal(result.module_definition.cwd, '/tmp/slack-0.1.4')
+})

@@ -516,6 +516,22 @@ export class RpcClient {
       source
     )
   }
+
+  /**
+   * 更新模块定义（模块必须处于停止状态）
+   */
+  async updateModuleDefinition(
+    moduleId: string,
+    updates: Partial<Omit<ModuleDefinition, 'module_id' | 'module_type'>>,
+    source: ModuleId
+  ): Promise<{ module_definition: ModuleDefinition }> {
+    return this.call(
+      this.moduleManagerPort,
+      'update_module_definition',
+      { module_id: moduleId, updates },
+      source
+    )
+  }
 }
 
 interface ModuleDefinition {

@@ -19,6 +19,7 @@ export async function pack(platform, destination) {
     const sharedSource = path.join(repo, 'crabot-shared')
     const shared = JSON.parse(await fs.readFile(path.join(sharedSource, 'package.json'), 'utf8'))
     manifest.dependencies = { ...shared.dependencies, ...manifest.dependencies, 'crabot-shared': shared.version }
+    manifest.crabot = { ...(manifest.crabot && typeof manifest.crabot === 'object' ? manifest.crabot : {}), host_api: 1 }
     delete manifest.pnpm
     if (platform === 'slack') {
       const sdkSource = await fs.realpath(path.join(source, 'node_modules/@slack/socket-mode'))
@@ -40,7 +41,11 @@ export async function pack(platform, destination) {
     await fs.writeFile(path.join(sharedTarget, 'package.json'), JSON.stringify(shared, null, 2))
     await fs.cp(path.join(sharedSource, 'dist'), path.join(sharedTarget, 'dist'), { recursive: true })
     let npm
-    for (const candidate of [path.join(path.dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js'), path.resolve(path.dirname(process.execPath), '../lib/node_modules/npm/bin/npm-cli.js')]) {
+    for (const candidate of [
+      path.join(path.dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js'),
+      path.resolve(path.dirname(process.execPath), '../lib/node_modules/npm/bin/npm-cli.js'),
+      path.resolve(path.dirname(process.execPath), '../libexec/lib/node_modules/npm/bin/npm-cli.js'),
+    ]) {
       try { await fs.access(candidate); npm = candidate; break } catch {}
     }
     if (!npm) throw new Error('Current Node runtime is missing npm')
