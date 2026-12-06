@@ -1,5 +1,25 @@
 # Crabot 项目进度
 
+### Builtin Worker `Bash` 后台卫生治理与 Windows MSYS2 精确回收（2026-12-06，PR #282，已合并，未部署）
+
+- 对应 `192.168.28.250` 实测残留上百个 `bash.exe`/`tail.exe`/`grep.exe`/`find.exe` 与全盘扫描问题（merge `8f0d08be`，spec `2026-12-06-builtin-bash-bg-governance-design.md`，protocol v3.23.13 §7.2，与 Execution Safety / Sandbox 职责正交）：
+  1. **B1 保留 10s 自动转后台**：保留 `FOREGROUND_GRACE_PERIOD_MS = 10_000` 语义；
+  2. **B2 后台卫生控制**：`BgShellWatchdog` 强制 30m 硬墙钟 TTL；转后台返回附带活跃列表；拦截同 owner 重复 `sleep` 轮询；10 个活跃后台 shell 宽松熔断（10s 内短命令不受阻，试图转第 11 个时强杀并返回活跃列表）；
+  3. **B3 整盘扫描硬拦截**：`Bash` 入口硬拦截整盘/根目录/家目录级无界 `find` / 递归 `grep`（放行管道 `grep` 与窄子目录），增补 `BUILTIN_WORKER_TOOL_HYGIENE` 与工作区扫描转后台点名提示 `Kill` + `Grep`/`Glob`；
+  4. **B3.5/B4 旁路判定**：跑满 3m 触发一次 `cost_effective` 判定（15s 超时、不可信数据分隔；故障/超时按扫描类 `fail-closed` 终止、普通命令 `fail-open` 延至 30m TTL），终止写入 `.log` 与 `terminated_reason` 退出通知；
+  5. **B5 Windows MSYS2 进程树回收**：记录 MSYS2 `PGID`/`WINPID`，`killShellTree` 经 `/usr/bin/ps -a` 核对 root `WINPID` 后执行 `kill -9` + `taskkill /F /T` 清理 `fork+exec` 脱链孙进程（无元数据或核验失败安全退回 root `taskkill /F /T`）。
+- 验证：`crabot-agent` `tsc --noEmit` 0 errors；12 套件 177/177 通过（含 `bg-shell-governance` 38/38、`msys-process-tree` 6/6、`bash-tool` 22/22、`bg-shell` 30/30、`bg-tools` 22/22、`builtin-bg-delivery` 15/15、`workspace-relocation-process-rpc` 22/22），`role-prompts` builtin 4/4 通过，`workspace-background-processes` 非 spy 14/14 通过；Windows 实机端到端 `Kill` 待部署验收。
+- Review：PR #282 获 `@claude` Approve 并自动 squash 合并，3 条非阻塞项（`resource_scope` 竞态漏写原因、根 bash 先退出时孤儿孙进程安全降级待实测、`Kill` `resource_scope` 未调用 `onShellKilled`）留 follow-up。
+
+### `inspect_project_docs` 有界扫描与 `.gitignore` 策略（2026-12-06，PR #281，已合并，未部署）
+
+- 对应 `192.168.28.250` 主控线程调用 `inspect_project_docs(search, path="build_tmp")` 遍历大量产物阻塞 33.4 分钟事故（merge `2337ee17`，spec `2026-12-06-inspect-project-docs-bounded-scan-design.md`，protocol v3.23.13 §4.3）：
+  1. 扩充 `EXCLUDED_DIRECTORIES`（`.worktree`/`.worktrees`/`.venv`/`venv`/`__pycache__`/`.pytest_cache`/`.ruff_cache`/`.mypy_cache`/`.cache`/`target`），隔离项目根以上 `.gitignore`（`--no-ignore-parent --no-ignore-global`），允许显式 `path` 穿透被 ignore 的目录；
+  2. `search` 改受控 `rg`（`--type-add`/`--type`、`1 MiB` 单文件上限、早停 `stoppedEarly`、`resolveExisting` 复核）；`list` 仅对分页切片做 `stat`；
+  3. 增加 15s 硬超时、5,000 `list` 候选上限、`abortSignal` 传播与 `truncated_reason`/`hint`。
+- 验证：`crabot-agent` `tsc --noEmit` 0 errors；`ripgrep-helper`（15/15）、`project-doc-tools`（33/33）等共 8 个相关测试文件 240/240 通过。
+- Review：PR #281 获 `@claude` Approve 并自动 squash 合并，4 条非阻塞理论风险（中间层带 `/` ignore 规则基准偏差、5k 上限多线程顺序、复核剔除后偶发漏标 `truncated`、含换行 query 行为）留 follow-up。
+
 ### 分层上下文压缩优化与入口限流（2026-12-06，PR #280，已合并，未部署）
 
 - 对应真实生产长任务压缩膨胀与 72KB 大工具回包问题（merge `c99b5b43`，spec `2026-12-06-layered-context-compaction-design.md`，protocol v3 §4.2 / §4.3）：
