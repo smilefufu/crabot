@@ -367,6 +367,29 @@ class PolicyTests(unittest.TestCase):
                 policy.verify(container, "work")
         clock.sleep.assert_not_called()
 
+    def test_immediate_enforce_still_requires_the_original_container_process(self):
+        for change in ("other_scope", "process_replaced"):
+            with self.subTest(change=change):
+                container, group = self.started_container("work")
+                if change == "other_scope":
+                    group += "-other"
+                clock, read = self.kernel_readback(group, enforcement_ms=0)
+                label_read = False
+
+                def during_label_readback(file):
+                    nonlocal label_read
+                    if file.name == "current":
+                        label_read = True
+                    value = read(file)
+                    if file.name == "stat" and label_read and change == "process_replaced":
+                        return value.removesuffix("21") + "22"
+                    return value
+
+                with patch.object(policy, "time", clock), patch.object(Path, "read_text", autospec=True, side_effect=during_label_readback):
+                    with self.assertRaisesRegex(RuntimeError, "process changed"):
+                        policy.verify(container, "work", running=True)
+                clock.sleep.assert_not_called()
+
     def test_unconfined_has_a_hard_deadline_and_cannot_be_accepted_at_expiry(self):
         for transition in (None, 200):
             with self.subTest(transition=transition):

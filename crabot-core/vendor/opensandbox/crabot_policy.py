@@ -98,15 +98,11 @@ def _process_start_ticks(process):
 def _verify_running_apparmor(container, process, parent, just_started):
     enforced = APPARMOR_PROFILE + " (enforce)"
     label_file = process / "attr/current"
-    original_start = _process_start_ticks(process) if just_started else None
-    label = label_file.read_text().strip()
-    if label == enforced:
+    if not just_started:
+        if label_file.read_text().strip() != enforced:
+            raise RuntimeError("workload AppArmor is not enforced")
         return
-    if not just_started or label != "unconfined":
-        raise RuntimeError("workload AppArmor is not enforced")
 
-    # The bundled runc acknowledges start before execve applies the profile.
-    deadline = time.monotonic_ns() + 200_000_000
     original = container.attrs
     container_id = original.get("Id")
     state = original.get("State") or {}
@@ -116,10 +112,21 @@ def _verify_running_apparmor(container, process, parent, just_started):
             or any(state.get(key) for key in ("Paused", "Restarting", "Dead"))):
         raise RuntimeError("backend startup container identity is not verified")
     group = parent.rstrip("/") + "/docker-" + container_id + ".scope"
+    original_start = _process_start_ticks(process)
 
     def assert_original_process():
         if _process_group(process) != group or _process_start_ticks(process) != original_start:
             raise RuntimeError("backend process changed during AppArmor verification")
+
+    label = label_file.read_text().strip()
+    if label == enforced:
+        assert_original_process()
+        return
+    if label != "unconfined":
+        raise RuntimeError("workload AppArmor is not enforced")
+
+    # The bundled runc acknowledges start before execve applies the profile.
+    deadline = time.monotonic_ns() + 200_000_000
 
     def remaining_ns():
         remaining = deadline - time.monotonic_ns()
