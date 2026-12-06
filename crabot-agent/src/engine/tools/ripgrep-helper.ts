@@ -19,10 +19,12 @@ export interface RipgrepResult {
   stdout: string
   /** rg 进程的 stderr 全文。 */
   stderr: string
-  /** 是否因 maxBytes 提前 kill。 */
+  /** 是否因 maxBytes、超时或外部中止提前 kill（不包含 onStdoutChunk 主动早停）。 */
   truncated: boolean
   /** 是否因墙钟超时被 kill（区别于 maxBytes 截断，调用方据此提示"缩小范围"）。 */
   timedOut: boolean
+  /** 是否因 onStdoutChunk 返回 true 提前中止。 */
+  stoppedEarly?: boolean
   /** 进程退出码。rg 约定：0=找到匹配，1=没匹配，2=错误，128+=信号。 */
   exitCode: number
 }
@@ -90,29 +92,52 @@ export function runRipgrep(
     signal?: AbortSignal
     /** A helper-owned rg must stay in the helper group so outer termination reaps both. */
     detached?: boolean
+    /** 是否保留 stdout 前缀到 result.stdout（默认 true；流式消费场景传 false 避免重复缓冲）。 */
+    collectStdout?: boolean
+    /** 收到 stdout 数据块时回调；返回 true 表示调用方已收齐结果，立即中止 rg。 */
+    onStdoutChunk?: (chunk: Buffer) => boolean | void
   } = {},
 ): Promise<RipgrepResult> {
   const maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const collectStdout = opts.collectStdout !== false
   const stdoutPrefix = createStdoutPrefixCollector(maxBytes)
+  const stopController = opts.onStdoutChunk ? new AbortController() : undefined
+  const effectiveSignal = stopController
+    ? (opts.signal ? AbortSignal.any([opts.signal, stopController.signal]) : stopController.signal)
+    : opts.signal
+  let stoppedEarly = false
 
   return runHostProcess({
     argv: [rgPath, ...FORCED_LIMITS, ...args],
     ...(opts.cwd ? { cwd: opts.cwd } : {}),
-    ...(opts.signal ? { abortSignal: opts.signal } : {}),
+    ...(effectiveSignal ? { abortSignal: effectiveSignal } : {}),
     ...(opts.detached === false ? { detached: false } : {}),
     captureStdout: false,
-    onStdoutChunk: (chunk) => stdoutPrefix.push(chunk),
+    onStdoutChunk: (chunk) => {
+      if (collectStdout) stdoutPrefix.push(chunk)
+      if (!opts.onStdoutChunk || stoppedEarly) return
+      if (opts.onStdoutChunk(chunk) === true) {
+        stoppedEarly = true
+        stopController?.abort()
+      }
+    },
     limits: { timeoutMs, stdoutBytes: maxBytes, stderrBytes: 64 * 1024 },
   }).then((outcome) => {
     if (outcome.kind === 'resource_limit') throw new Error(outcome.message ?? 'Tool resource result is unknown')
     if (outcome.kind === 'spawn_error') throw new Error(`ripgrep spawn failed: ${outcome.message ?? 'unknown error'}`)
     const signalCode = outcome.signal ? 128 + (signalNumber(outcome.signal) ?? 0) : 0
+    const callerAborted = Boolean(opts.signal?.aborted)
+    const timedOut = outcome.kind === 'timed_out' && !stoppedEarly
+    const truncated = outcome.kind === 'output_limit'
+      || timedOut
+      || (outcome.kind === 'aborted' && (callerAborted || !stoppedEarly))
     return {
       stdout: stdoutPrefix.finish(),
       stderr: outcome.stderr,
-      truncated: outcome.kind === 'output_limit' || outcome.kind === 'aborted' || outcome.kind === 'timed_out',
-      timedOut: outcome.kind === 'timed_out',
+      truncated,
+      timedOut,
+      ...(stoppedEarly ? { stoppedEarly: true } : {}),
       exitCode: outcome.exitCode ?? (outcome.kind === 'aborted' ? 130 : signalCode),
     }
   })

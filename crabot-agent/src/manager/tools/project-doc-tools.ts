@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto'
-import { createReadStream, promises as fs } from 'node:fs'
+import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import { createInterface } from 'node:readline'
+import { StringDecoder } from 'node:string_decoder'
 
 import { checkFileAccess, denied, type ManagedWorkspaceScope } from '../../permissions/tool-authorization.js'
 import { defineTool } from '../../engine/index.js'
+import { runRipgrep } from '../../engine/tools/ripgrep-helper.js'
 import type { ToolCallResult, ToolDefinition } from '../../engine/index.js'
 import { compressImage, verifyImageDecodable } from '../../engine/image-utils.js'
 import { inferMediaType, MAX_IMAGE_SIZE } from '../../agent/media-resolver.js'
@@ -21,17 +22,25 @@ const DEFAULT_LIST_PAGE_SIZE = 50
 const MAX_SEARCH_MATCHES = 50
 const DEFAULT_SEARCH_MATCHES = 20
 const MAX_READ_FILE_BYTES = 1024 * 1024
+const SCAN_TIMEOUT_MS = 15_000
+const MAX_LIST_CANDIDATES = 5_000
+const MAX_SEARCH_STDOUT_BYTES = 64 * 1024 * 1024
 const SUMMARY_RAW_BELOW_CHARS = 4000
 const SUMMARY_MAX_CHARS = 2000
 const SUMMARY_MAX_LINES = 80
 const SUMMARY_MAX_QUOTES = 8
 const SUMMARY_CACHE_CAPACITY = 32
 const SUMMARY_TIMEOUT_MS = 60_000
+const LIST_TRUNCATED_HINT = '目录范围较大导致列举结果已截断，请通过更具体的 path 子目录缩小范围后重试。'
+const SEARCH_TIMEOUT_HINT = '搜索超时，仅返回已收集的部分结果，请通过更具体的 path 子目录缩小范围后重试。'
 const EXCLUDED_DIRECTORIES = new Set([
   '.git', 'node_modules', '.pnpm-store', 'dist', 'build', 'coverage', '.next',
+  '.worktree', '.worktrees', '.venv', 'venv', '__pycache__', '.pytest_cache',
+  '.ruff_cache', '.mypy_cache', '.cache', 'target',
 ])
 /** read/search 支持的文本文件白名单（Markdown 之外）。 */
 const TEXT_EXTENSIONS = new Set(['.txt', '.json', '.yaml', '.yml', '.toml', '.log', '.csv'])
+const TEXT_READABLE_EXTENSIONS = new Set(['.md', ...TEXT_EXTENSIONS])
 /** read_image 支持的图片格式（与 inferMediaType 对齐）。 */
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp'])
 const LISTED_EXTENSIONS = new Set(['.md', ...TEXT_EXTENSIONS, ...IMAGE_EXTENSIONS])
@@ -60,6 +69,10 @@ export interface ProjectDocToolDeps {
   readonly supportsVision?: () => boolean | undefined
   /** cost_effective 项目文档摘要器；缺省时 summarize 返回原文并说明原因。 */
   readonly summarizer?: ProjectDocSummarizer
+  /** 内部/测试注入：覆盖 list/search 扫描超时（默认 15s）。 */
+  readonly scanTimeoutMs?: number
+  /** 内部/测试注入：覆盖 list 候选上限（默认 5000）。 */
+  readonly maxListCandidates?: number
 }
 
 interface ListedFile {
@@ -319,34 +332,335 @@ async function listedFile(root: string, relativePath: string): Promise<ListedFil
   }
 }
 
-async function listReadableFiles(root: string, scope: string): Promise<ListedFile[]> {
+function assertNotAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw new Error('操作已取消')
+}
+
+function createLineDecoder(onLine: (line: string) => boolean | void): {
+  push: (chunk: Buffer) => boolean
+  flush: () => void
+} {
+  const decoder = new StringDecoder('utf8')
+  let remainder = ''
+  let stopped = false
+
+  const emitLine = (raw: string): boolean => {
+    const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw
+    if (line === '') return false
+    if (onLine(line) === true) {
+      stopped = true
+      return true
+    }
+    return false
+  }
+
+  return {
+    push(chunk: Buffer): boolean {
+      if (stopped) return true
+      const text = remainder + decoder.write(chunk)
+      let start = 0
+      for (;;) {
+        const nl = text.indexOf('\n', start)
+        if (nl < 0) break
+        const segment = text.slice(start, nl)
+        start = nl + 1
+        if (emitLine(segment)) {
+          remainder = ''
+          return true
+        }
+      }
+      remainder = text.slice(start)
+      return false
+    },
+    flush(): void {
+      if (stopped) return
+      const tail = remainder + decoder.end()
+      remainder = ''
+      if (tail !== '') emitLine(tail)
+    },
+  }
+}
+
+function normalizeRgRelativePath(raw: string): string | null {
+  let normalized = raw.replace(/\\/g, '/')
+  while (normalized.startsWith('./')) normalized = normalized.slice(2)
+  if (normalized.endsWith('/')) normalized = normalized.slice(0, -1)
+  if (!normalized || normalized.includes('\0') || path.posix.isAbsolute(normalized) || path.win32.isAbsolute(normalized)) {
+    return null
+  }
+  const segments = normalized.split('/')
+  if (segments.some((segment) => segment === '' || segment === '.' || segment === '..' || EXCLUDED_DIRECTORIES.has(segment))) {
+    return null
+  }
+  return normalized
+}
+
+function gitignoreLineToRule(rawLine: string): { negated: boolean; dirOnly: boolean; anchored: boolean; regex: RegExp } | null {
+  const trimmed = rawLine.replace(/\r$/, '')
+  if (!trimmed || trimmed.startsWith('#')) return null
+  let pattern = trimmed
+  const negated = pattern.startsWith('!')
+  if (negated) pattern = pattern.slice(1)
+  if (pattern.startsWith('\\#') || pattern.startsWith('\\!')) pattern = pattern.slice(1)
+  if (!pattern) return null
+  const dirOnly = pattern.endsWith('/')
+  if (dirOnly) pattern = pattern.slice(0, -1)
+  if (!pattern) return null
+  const anchored = pattern.startsWith('/')
+  if (anchored) pattern = pattern.slice(1)
+  const hasSlash = pattern.includes('/')
+  let regexBody = ''
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i]
+    if (ch === '*') {
+      if (pattern[i + 1] === '*') {
+        if (pattern[i + 2] === '/') {
+          regexBody += '(?:.*/)?'
+          i += 2
+        } else {
+          regexBody += '.*'
+          i += 1
+        }
+      } else {
+        regexBody += '[^/]*'
+      }
+    } else if (ch === '?') {
+      regexBody += '[^/]'
+    } else {
+      regexBody += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    }
+  }
+  const full = anchored || hasSlash
+    ? `^${regexBody}(?:/.*)?$`
+    : `(?:^|/)${regexBody}(?:/.*)?$`
+  return { negated, dirOnly, anchored, regex: new RegExp(full) }
+}
+
+/**
+ * 判断祖先目录的 .gitignore 是否直接忽略了显式传入的 scope 目录本身（含 dir/、dir/*、dir/**）。
+ * 用途：调用方显式指定 path="build_tmp/xxx" 时允许穿透进入，而不被祖先规则整目录屏蔽。
+ */
+function isScopeIgnoredByGitignore(content: string, scopeParts: ReadonlyArray<string>): boolean {
+  const rules = content.split('\n').map(gitignoreLineToRule).filter((rule): rule is NonNullable<typeof rule> => rule !== null)
+  if (rules.length === 0 || scopeParts.length === 0) return false
+  for (let depth = 1; depth <= scopeParts.length; depth += 1) {
+    const dirRel = scopeParts.slice(0, depth).join('/')
+    const childProbe = `${dirRel}/__crabot_probe__`
+    let dirIgnored = false
+    let childIgnored = false
+    for (const rule of rules) {
+      if (rule.regex.test(dirRel)) dirIgnored = !rule.negated
+      if (!rule.dirOnly && rule.regex.test(childProbe)) childIgnored = !rule.negated
+    }
+    if (dirIgnored || childIgnored) return true
+  }
+  return false
+}
+
+/** 仅收集 root 到 scope 上级之间的普通 .gitignore 文件，彻底隔离项目根之上的父目录规则。 */
+async function collectAncestorGitignoreFiles(root: string, scope: string): Promise<string[]> {
+  const scopeParts = scope === '' ? [] : scope.split(path.sep)
+  const files: string[] = []
+  let current = root
+  // depth 遍历到 scope 的父目录（scope === '' 时不需额外传，rg 自行读 root/.gitignore）
+  for (let i = 0; i < scopeParts.length; i += 1) {
+    const candidate = path.join(current, '.gitignore')
+    try {
+      const stat = await fs.lstat(candidate)
+      if (!stat.isSymbolicLink() && stat.isFile()) {
+        const content = await fs.readFile(candidate, 'utf-8')
+        const remainingParts = scopeParts.slice(i)
+        if (!isScopeIgnoredByGitignore(content, remainingParts)) {
+          files.push(candidate)
+        }
+      }
+    } catch {
+      // 缺失或不可读 .gitignore 静默跳过
+    }
+    current = path.join(current, scopeParts[i])
+  }
+  return files
+}
+
+function caseInsensitiveExtensionTypeSpec(extensions: ReadonlySet<string>): string {
+  const parts = Array.from(extensions).map((ext) => {
+    const bare = ext.startsWith('.') ? ext.slice(1) : ext
+    return Array.from(bare)
+      .map((ch) => (/[a-z]/i.test(ch) ? `[${ch.toLowerCase()}${ch.toUpperCase()}]` : ch))
+      .join('')
+  })
+  return `crabot:*.{${parts.join(',')}}`
+}
+
+function buildRgScanArgs(
+  ignoreFiles: ReadonlyArray<string>,
+  extensions: ReadonlySet<string>,
+  extraArgs: ReadonlyArray<string>,
+): string[] {
+  const args = [
+    '--no-config',
+    '--hidden',
+    '--no-require-git',
+    '--no-ignore-parent',
+    '--no-ignore-global',
+  ]
+  for (const ignoreFile of ignoreFiles) args.push('--ignore-file', ignoreFile)
+  args.push(...extraArgs)
+  // 使用 --type-add/--type 过滤扩展名而非 --iglob，避免正向 --iglob 覆盖 .gitignore 文件排除规则。
+  args.push('--type-add', caseInsensitiveExtensionTypeSpec(extensions), '--type', 'crabot')
+  for (const excluded of EXCLUDED_DIRECTORIES) {
+    args.push('--glob', `!${excluded}`, '--glob', `!${excluded}/**`)
+  }
+  return args
+}
+
+function isIgnorableRgStderr(stderr: string): boolean {
+  const lines = stderr.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+  if (lines.length === 0) return true
+  return lines.every((line) => /(?:os error [23]\b|no such file or directory|cannot find the (?:file|path))/i.test(line))
+}
+
+function isEnoentError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code
+  if (code === 'ENOENT' || code === 'ENOTDIR') return true
+  const msg = error instanceof Error ? error.message : String(error)
+  return msg.includes('ENOENT') || msg.includes('不存在或不可读')
+}
+
+/** 仅检查 scope 当前层的合法项目内文件软链（例如 AGENTS.md -> CLAUDE.md），不跟随目录软链。 */
+async function collectDirectScopeSymlinks(
+  root: string,
+  scope: string,
+  extensions: ReadonlySet<string>,
+): Promise<ListedFile[]> {
+  const scopeDir = scope === '' ? root : path.join(root, scope)
+  let entries: Array<import('node:fs').Dirent>
+  try {
+    entries = await fs.readdir(scopeDir, { withFileTypes: true })
+  } catch (error) {
+    if (isEnoentError(error)) return []
+    throw error
+  }
+  const found: ListedFile[] = []
+  for (const entry of entries) {
+    if (!entry.isSymbolicLink() || EXCLUDED_DIRECTORIES.has(entry.name)) continue
+    if (!extensions.has(fileExtension(entry.name))) continue
+    const rel = scope === '' ? entry.name : path.join(scope, entry.name)
+    try {
+      const resolved = await resolveExisting(root, rel)
+      if (!resolved.stat.isFile()) continue
+      found.push({
+        path: protocolPath(rel),
+        realPath: resolved.realPath,
+        kind: resolved.kind,
+        size: resolved.stat.size,
+      })
+    } catch {
+      // 悬空、越界或指向目录的软链接在遍历中忽略，防止污染或中断合法扫描
+    }
+  }
+  return found
+}
+
+async function listReadableFilesBounded(
+  root: string,
+  scope: string,
+  page: number,
+  pageSize: number,
+  callerSignal: AbortSignal | undefined,
+  scanTimeoutMs: number,
+  maxCandidates: number,
+) {
+  assertNotAborted(callerSignal)
   if (scope !== '') {
     const resolved = await resolveExisting(root, scope)
-    if (resolved.stat.isFile()) return [await listedFile(root, scope)]
+    if (resolved.stat.isFile()) {
+      const item = await listedFile(root, scope)
+      const offset = (page - 1) * pageSize
+      return {
+        operation: 'list' as const,
+        items: offset === 0 ? [{ path: item.path, kind: item.kind, size: item.size }] : [],
+        pagination: { page, page_size: pageSize, total_items: 1, total_pages: 1 },
+        truncated: false,
+      }
+    }
     if (!resolved.stat.isDirectory()) throw new Error('path 目标既不是可读文件也不是目录')
     if (resolved.kind === 'symlink') throw new Error('list/search 范围不能是目录软链接')
   }
 
-  const found: ListedFile[] = []
-  const walk = async (relativeDirectory: string): Promise<void> => {
-    const absoluteDirectory = path.join(root, relativeDirectory)
-    const entries = await fs.readdir(absoluteDirectory, { withFileTypes: true })
-    for (const entry of entries) {
-      if (EXCLUDED_DIRECTORIES.has(entry.name)) continue
-      const relative = relativeDirectory === '' ? entry.name : path.join(relativeDirectory, entry.name)
-      if (entry.isDirectory()) {
-        await walk(relative)
-      } else if (entry.isFile() && LISTED_EXTENSIONS.has(fileExtension(entry.name))) {
-        const stat = await fs.stat(path.join(root, relative))
-        found.push({ path: protocolPath(relative), realPath: path.join(root, relative), kind: 'file', size: stat.size })
-      } else if (entry.isSymbolicLink() && LISTED_EXTENSIONS.has(fileExtension(entry.name))) {
-        found.push(await listedFile(root, relative))
+  const ignoreFiles = await collectAncestorGitignoreFiles(root, scope)
+  const target = scope === '' ? '.' : protocolPath(scope)
+  const args = buildRgScanArgs(ignoreFiles, LISTED_EXTENSIONS, ['--files'])
+  args.push('--', target)
+
+  const candidates = new Set<string>()
+  let hitScanLimit = false
+  const decoder = createLineDecoder((line) => {
+    const rel = normalizeRgRelativePath(line)
+    if (!rel || !LISTED_EXTENSIONS.has(fileExtension(rel))) return
+    candidates.add(rel)
+    if (candidates.size > maxCandidates) {
+      hitScanLimit = true
+      return true
+    }
+  })
+
+  const result = await runRipgrep(args, {
+    cwd: root,
+    timeoutMs: scanTimeoutMs,
+    signal: callerSignal,
+    detached: false,
+    collectStdout: false,
+    onStdoutChunk: (chunk) => decoder.push(chunk),
+  })
+  decoder.flush()
+  assertNotAborted(callerSignal)
+
+  if (!hitScanLimit && candidates.size <= maxCandidates) {
+    for (const symlink of await collectDirectScopeSymlinks(root, scope, LISTED_EXTENSIONS)) {
+      candidates.add(symlink.path)
+      if (candidates.size > maxCandidates) {
+        hitScanLimit = true
+        break
       }
     }
   }
 
-  await walk(scope)
-  return found.sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : 0)
+  if (result.exitCode === 2 && candidates.size === 0 && !result.timedOut && !hitScanLimit && !isIgnorableRgStderr(result.stderr)) {
+    throw new Error(result.stderr.trim() || '目录列举失败')
+  }
+
+  const timedOut = result.timedOut && !hitScanLimit
+  const truncated = hitScanLimit || timedOut || (result.truncated && !hitScanLimit)
+  const truncatedReason = hitScanLimit ? 'scan_limit' as const : timedOut ? 'timeout' as const : truncated ? 'scan_limit' as const : undefined
+
+  const sorted = Array.from(candidates)
+    .slice(0, maxCandidates)
+    .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
+  const offset = (page - 1) * pageSize
+  const pageSlice = sorted.slice(offset, offset + pageSize)
+  const items: Array<{ path: string; kind: 'file' | 'symlink'; size: number }> = []
+  for (const rel of pageSlice) {
+    try {
+      const file = await listedFile(root, rel.split('/').join(path.sep))
+      items.push({ path: file.path, kind: file.kind, size: file.size })
+    } catch {
+      // 并发删除或中途变为不合法软链接的文件跳过，不炸整次 list
+    }
+  }
+
+  return {
+    operation: 'list' as const,
+    items,
+    pagination: {
+      page,
+      page_size: pageSize,
+      total_items: sorted.length,
+      total_pages: Math.ceil(sorted.length / pageSize),
+    },
+    truncated,
+    ...(truncatedReason ? { truncated_reason: truncatedReason, hint: LIST_TRUNCATED_HINT } : {}),
+  }
 }
 
 function textLines(text: string): string[] {
@@ -397,33 +711,162 @@ async function readProjectImage(root: string, relativePath: string): Promise<{
   }
 }
 
-async function searchTextFiles(root: string, scope: string, query: string, limit: number) {
-  const files = (await listReadableFiles(root, scope)).filter((file) => {
-    const ext = fileExtension(file.path)
-    return ext === '.md' || TEXT_EXTENSIONS.has(ext)
-  })
-  const matches: Array<{ path: string; line: number; text: string }> = []
-  const needle = query.toLowerCase()
-  let truncated = false
+function decodeRgTextField(field: { text?: string; bytes?: string } | undefined): string {
+  if (!field) return ''
+  if (typeof field.text === 'string') return field.text
+  if (typeof field.bytes === 'string') return Buffer.from(field.bytes, 'base64').toString('utf8')
+  return ''
+}
 
-  outer: for (const file of files) {
-    const reader = createInterface({ input: createReadStream(file.realPath, { encoding: 'utf-8' }), crlfDelay: Infinity })
-    let line = 0
-    try {
-      for await (const text of reader) {
-        line += 1
-        if (!text.toLowerCase().includes(needle)) continue
-        if (matches.length === limit) {
-          truncated = true
-          break outer
-        }
-        matches.push({ path: file.path, line, text: Array.from(text).slice(0, 500).join('') })
+function searchLinesInBody(
+  filePath: string,
+  body: string,
+  needle: string,
+  limit: number,
+  out: Array<{ path: string; line: number; text: string }>,
+): boolean {
+  const lines = textLines(body)
+  for (let i = 0; i < lines.length; i += 1) {
+    const text = lines[i]
+    if (!text.toLowerCase().includes(needle)) continue
+    if (out.length >= limit) return true
+    out.push({ path: filePath, line: i + 1, text: Array.from(text).slice(0, 500).join('') })
+  }
+  return false
+}
+
+async function searchTextFiles(
+  root: string,
+  scope: string,
+  query: string,
+  limit: number,
+  callerSignal: AbortSignal | undefined,
+  scanTimeoutMs: number,
+) {
+  assertNotAborted(callerSignal)
+  if (scope !== '') {
+    const resolved = await resolveExisting(root, scope)
+    if (resolved.stat.isFile()) {
+      assertReadableTextPath(scope)
+      if (resolved.stat.size > MAX_READ_FILE_BYTES) throw new Error('文件超过 1 MiB，拒绝搜索')
+      const body = await fs.readFile(resolved.realPath, 'utf-8')
+      const matches: Array<{ path: string; line: number; text: string }> = []
+      const truncated = searchLinesInBody(protocolPath(scope), body, query.toLowerCase(), limit, matches)
+      return { operation: 'search' as const, matches, truncated }
+    }
+    if (!resolved.stat.isDirectory()) throw new Error('path 目标既不是可读文件也不是目录')
+    if (resolved.kind === 'symlink') throw new Error('list/search 范围不能是目录软链接')
+  }
+
+  const ignoreFiles = await collectAncestorGitignoreFiles(root, scope)
+  const target = scope === '' ? '.' : protocolPath(scope)
+  const args = buildRgScanArgs(ignoreFiles, TEXT_READABLE_EXTENSIONS, [
+    '--fixed-strings',
+    '--ignore-case',
+    '--max-filesize',
+    String(MAX_READ_FILE_BYTES),
+    '--threads',
+    '1',
+    '--json',
+  ])
+  args.push('-e', query, '--', target)
+
+  const rawMatches: Array<{ path: string; line: number; text: string }> = []
+  const collectCap = limit + 8
+  let hitMatchLimit = false
+  const decoder = createLineDecoder((line) => {
+    let parsed: {
+      type?: string
+      data?: {
+        path?: { text?: string; bytes?: string }
+        line_number?: number
+        lines?: { text?: string; bytes?: string }
       }
-    } finally {
-      reader.close()
+    }
+    try {
+      parsed = JSON.parse(line)
+    } catch {
+      return
+    }
+    if (parsed.type !== 'match' || !parsed.data) return
+    const rel = normalizeRgRelativePath(decodeRgTextField(parsed.data.path))
+    if (!rel) return
+    const ext = fileExtension(rel)
+    if (!TEXT_READABLE_EXTENSIONS.has(ext)) return
+    const lineNum = parsed.data.line_number
+    if (typeof lineNum !== 'number' || !Number.isInteger(lineNum) || lineNum < 1) return
+    const rawLine = decodeRgTextField(parsed.data.lines).replace(/\r?\n$/, '')
+    rawMatches.push({
+      path: rel,
+      line: lineNum,
+      text: Array.from(rawLine).slice(0, 500).join(''),
+    })
+    if (rawMatches.length >= collectCap) {
+      hitMatchLimit = true
+      return true
+    }
+  })
+
+  const result = await runRipgrep(args, {
+    cwd: root,
+    maxBytes: MAX_SEARCH_STDOUT_BYTES,
+    timeoutMs: scanTimeoutMs,
+    signal: callerSignal,
+    detached: false,
+    collectStdout: false,
+    onStdoutChunk: (chunk) => decoder.push(chunk),
+  })
+  decoder.flush()
+  assertNotAborted(callerSignal)
+
+  if (result.exitCode === 2 && rawMatches.length === 0 && !result.timedOut && !hitMatchLimit && !isIgnorableRgStderr(result.stderr)) {
+    throw new Error(result.stderr.trim() || '文档搜索失败')
+  }
+
+  const verifiedCache = new Map<string, boolean>()
+  const verified: Array<{ path: string; line: number; text: string }> = []
+  for (const match of rawMatches) {
+    let allowed = verifiedCache.get(match.path)
+    if (allowed === undefined) {
+      try {
+        const resolved = await resolveExisting(root, match.path.split('/').join(path.sep))
+        allowed = resolved.stat.isFile()
+      } catch {
+        allowed = false
+      }
+      verifiedCache.set(match.path, allowed)
+    }
+    if (!allowed) continue
+    verified.push(match)
+    if (verified.length > limit) break
+  }
+
+  if (verified.length <= limit && !result.timedOut && !hitMatchLimit) {
+    const symlinks = await collectDirectScopeSymlinks(root, scope, TEXT_READABLE_EXTENSIONS)
+    const needle = query.toLowerCase()
+    for (const symlink of symlinks) {
+      if (symlink.size > MAX_READ_FILE_BYTES) continue
+      if (verifiedCache.has(symlink.path)) continue
+      try {
+        const body = await fs.readFile(symlink.realPath, 'utf-8')
+        if (searchLinesInBody(symlink.path, body, needle, limit + 1, verified)) break
+      } catch {
+        // 并发消失时跳过
+      }
+      if (verified.length > limit) break
     }
   }
-  return { operation: 'search' as const, matches, truncated }
+
+  const reachedLimit = verified.length > limit
+  const matches = verified.slice(0, limit)
+  const timedOut = result.timedOut && !reachedLimit
+  const truncated = reachedLimit || timedOut || (result.truncated && !hitMatchLimit)
+  return {
+    operation: 'search' as const,
+    matches,
+    truncated,
+    ...(timedOut ? { truncated_reason: 'timeout' as const, hint: SEARCH_TIMEOUT_HINT } : {}),
+  }
 }
 
 const summaryCache = new Map<string, ProjectDocSummary>()
@@ -548,11 +991,13 @@ async function summarizeTextFile(
 export function buildProjectDocTools(deps: ProjectDocToolDeps): ToolDefinition[] {
   // 与入站图注入同口径：仅显式 true 视为具备视觉能力（undefined/false 都不暴露 read_image）。
   const visionAvailable = deps.supportsVision?.() === true
+  const scanTimeoutMs = deps.scanTimeoutMs ?? SCAN_TIMEOUT_MS
+  const maxListCandidates = deps.maxListCandidates ?? MAX_LIST_CANDIDATES
   const inspect = defineTool({
     name: 'inspect_project_docs',
     description: visionAvailable
-      ? '在本处理回合有权访问的项目根内，按需列举、分段读取或字面搜索文档（Markdown 与白名单文本），长文档可先 summarize 得到带原文行号的结构化摘要；也可读取产物图片（read_image，返回图像供视觉分析）。摘要只作导航，不可逆动作前仍应回读原文。'
-      : '在本处理回合有权访问的项目根内，按需列举、分段读取或字面搜索文档（Markdown 与白名单文本），长文档可先 summarize 得到带原文行号的结构化摘要。摘要只作导航，不可逆动作前仍应回读原文。',
+      ? '在本处理回合有权访问的项目根内，按需列举、分段读取或字面搜索文档（Markdown 与白名单文本），长文档可先 summarize 得到带原文行号的结构化摘要；也可读取产物图片（read_image，返回图像供视觉分析）。list/search 默认遵循项目内 .gitignore（显式指定 path 可进入被忽略子目录）、跳过 >1 MiB 文本并受 15s 超时与扫描上限保护。摘要只作导航，不可逆动作前仍应回读原文。'
+      : '在本处理回合有权访问的项目根内，按需列举、分段读取或字面搜索文档（Markdown 与白名单文本），长文档可先 summarize 得到带原文行号的结构化摘要。list/search 默认遵循项目内 .gitignore（显式指定 path 可进入被忽略子目录）、跳过 >1 MiB 文本并受 15s 超时与扫描上限保护。摘要只作导航，不可逆动作前仍应回读原文。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -610,18 +1055,7 @@ export function buildProjectDocTools(deps: ProjectDocToolDeps): ToolDefinition[]
           const scope = input.path === undefined ? '' : normalizeRelativePath(input.path, 'path', true)
           const page = boundedInteger(input.page, 1, Number.MAX_SAFE_INTEGER, 'page')
           const pageSize = boundedInteger(input.page_size, DEFAULT_LIST_PAGE_SIZE, MAX_LIST_PAGE_SIZE, 'page_size')
-          const files = await listReadableFiles(root, scope)
-          const offset = (page - 1) * pageSize
-          return ok({
-            operation: 'list',
-            items: files.slice(offset, offset + pageSize).map(({ path: filePath, kind, size }) => ({ path: filePath, kind, size })),
-            pagination: {
-              page,
-              page_size: pageSize,
-              total_items: files.length,
-              total_pages: Math.ceil(files.length / pageSize),
-            },
-          })
+          return ok(await listReadableFilesBounded(root, scope, page, pageSize, context?.abortSignal, scanTimeoutMs, maxListCandidates))
         }
         if (input.operation === 'read') {
           if (!hasOnlyKeys(input, ['project_root', 'operation', 'path', 'start_line', 'max_lines'])) throw new Error('read 包含无关参数')
@@ -635,7 +1069,7 @@ export function buildProjectDocTools(deps: ProjectDocToolDeps): ToolDefinition[]
           const scope = input.path === undefined ? '' : normalizeRelativePath(input.path, 'path', true)
           if (typeof input.query !== 'string' || input.query.trim() === '') throw new Error('search.query 必须是非空字符串')
           const limit = boundedInteger(input.limit, DEFAULT_SEARCH_MATCHES, MAX_SEARCH_MATCHES, 'limit')
-          return ok(await searchTextFiles(root, scope, input.query, limit))
+          return ok(await searchTextFiles(root, scope, input.query, limit, context?.abortSignal, scanTimeoutMs))
         }
         throw new Error('operation 必须是 list、read、search、summarize' + (visionAvailable ? ' 或 read_image' : ''))
       } catch (error) {
