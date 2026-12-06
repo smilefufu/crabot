@@ -29,8 +29,12 @@ export const BUILTIN_WORKER_DELEGATION_CONSTRAINT = `涉及「修改 / 重构 / 
 例外（可不委派）：单行且明显的 fix；仅改配置或文档；用户明确说不走 plan 直接改。
 code_writer 以 \`STATUS: DONE / DONE_WITH_CONCERNS / BLOCKED\` 收尾。收到 BLOCKED 时按 BLOCKER_TYPE 处置：MISSING_CONTEXT / PLAN_ERROR → 修订计划后重派；TASK_TOO_LARGE → 让 code_planner 拆得更细再重派；ENV_ERROR → 先修环境再重派；同一问题重试超过 2 次仍 BLOCKED → 如实报告未解决的分歧并等待人类决定，不擅自改变目标。`
 
+export const BUILTIN_WORKER_TOOL_HYGIENE =
+  '搜索文件与检索代码内容优先使用内置 Glob / Grep 工具，不要在 Bash 中对整盘、根目录或家目录执行无界 find / grep -r。' +
+  '命令转入后台后若不再需要，及时使用 Kill 终止；等待后台命令结束时用 Output 读取或直接结束本轮，不要重复启动相同 sleep 轮询。'
+
 export function assembleBuiltinWorkerPrompt(options: BuiltinWorkerPromptOptions): string {
-  const parts = [BUILTIN_WORKER_PROMPT, BUILTIN_WORKER_DELEGATION_CONSTRAINT, WORKER_WORKFLOW_GUIDANCE, `默认工作目录：${options.workspaceRoot}`, guidanceCatalog('worker', { computerUse: options.computerUse })]
+  const parts = [BUILTIN_WORKER_PROMPT, BUILTIN_WORKER_DELEGATION_CONSTRAINT, BUILTIN_WORKER_TOOL_HYGIENE, WORKER_WORKFLOW_GUIDANCE, `默认工作目录：${options.workspaceRoot}`, guidanceCatalog('worker', { computerUse: options.computerUse })]
   if (!options.imageAvailable) {
     parts.push('## 生图能力\n\n当前未配置生图模型；确实需要时说明能力缺口，不自行修改 Crabot 管理配置。')
   }

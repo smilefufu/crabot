@@ -85,6 +85,7 @@ import { importV2LegacyTasks } from './workers/legacy-importer.js'
 import { assembleBuiltinWorkerPrompt } from './prompts/builtin-worker.js'
 import { createLSPManager, type LSPManager } from './lsp/lsp-manager.js'
 import type { BgEntityRecord, BgEntityStatus, BgEntityType } from './engine/bg-entities/types.js'
+import { createCostEffectiveBgShellJudge } from './engine/bg-entities/bg-shell-governance.js'
 import { redactSecrets } from './engine/redact-secrets.js'
 import { buildManagerStack, reconcileManagerStack, type ManagerStack } from './manager/bootstrap.js'
 import { ActivationRegistry } from './workers/activation-registry.js'
@@ -1627,6 +1628,7 @@ export class UnifiedAgent extends ModuleBase {
       status: 'completed' | 'failed' | 'killed'
       exit_code: number
       runtime_ms?: number
+      terminated_reason?: string
     },
     onSettled: (settlement: { status: 'delivered' } | { status: 'dead_letter'; reason: string }) => Promise<void>,
   ): Promise<void> {
@@ -1739,7 +1741,7 @@ export class UnifiedAgent extends ModuleBase {
     if (!handler) {
       throw new Error('[builtin-worker] AgentHandler is required to provide persistent background shell support')
     }
-    const bgOptions = handler.createBuiltinBgToolOptions(ctx.worker_id, ctx.incarnation_id)
+    const bgOptions = handler.createBuiltinBgToolOptions(ctx.worker_id, ctx.incarnation_id, ctx.goal)
     if (bgOptions) {
       bgOptions.bgToolDeps = {
         ...bgOptions.bgToolDeps,
@@ -1986,6 +1988,26 @@ export class UnifiedAgent extends ModuleBase {
   }
 
   private attachBuiltinShellExitDispatcher(handler: AgentHandler): void {
+    handler.setBgShellJudge(createCostEffectiveBgShellJudge(() => {
+      const connection = this.agentConfig?.model_config?.cost_effective
+      if (!connection?.apikey || !connection.model_id) return undefined
+      return {
+        adapter: adapterFromSdkEnv(this.buildSdkEnv(connection)),
+        model: connection.model_id,
+      }
+    }))
+    handler.setWorkerGoalResolver(async (workerId) => {
+      const matched = (await this.managerStack?.harness.listAllWorkers())?.find(
+        (entry) => entry.worker.worker_id === workerId,
+      )?.worker
+      return matched?.task.goal ?? matched?.task.title
+    })
+    this.builtinSubagentRunner.setShellPromotedWatcher((record, workerGoal) =>
+      handler.watchBgShell(record, workerGoal),
+    )
+    this.builtinSubagentRunner.setShellKilledWatcher((entityId) =>
+      handler.unwatchBgShell(entityId),
+    )
     this.builtinSubagentRunner.setShellExitNotifier(entityId => handler.routeBuiltinShellExit(entityId))
     handler.setBuiltinChildExitDispatcher((workerId, entityId, onSettled) =>
       this.deliverBuiltinEntityExit(workerId, `bg-agent:${entityId}`,

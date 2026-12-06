@@ -41,7 +41,8 @@ async function killShell(
     await deps.registry.update(entityId, { status: 'killed', exit_code: resource_result.exit_code, ended_at: new Date().toISOString(), resource_result })
     return { output: `Resource group stopped and verified empty: ${entityId}`, isError: false }
   }
-  killShellTree(record.pgid)
+  killShellTree(record)
+  deps.onShellKilled?.(entityId)
 
   await deps.registry.update(entityId, {
     status: 'killed',

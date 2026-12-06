@@ -29,7 +29,8 @@ export class ChildShellSession {
     const inputs: string[] = []
     for (const shell of await this.shells()) {
       if (shell.exit_notification?.status !== 'pending' || this.consumed.has(shell.entity_id)) continue
-      const text = `<bg-notification>\n${shell.entity_id} status=${shell.status}, exit_code=${shell.exit_code}; use Output to read output.\n</bg-notification>`
+      const reasonLine = shell.terminated_reason ? `\nterminated_reason=${shell.terminated_reason}` : ''
+      const text = `<bg-notification>\n${shell.entity_id} status=${shell.status}, exit_code=${shell.exit_code}; use Output to read output.${reasonLine}\n</bg-notification>`
       this.offered.set(text, shell.entity_id)
       inputs.push(text)
     }
@@ -75,7 +76,7 @@ export class ChildShellSession {
 
   async close(): Promise<void> {
     for (const shell of await this.shells()) {
-      if (shell.status === 'running') killShellTree(shell.pgid)
+      if (shell.status === 'running') killShellTree(shell)
       if (shell.exit_notification?.status === 'pending') {
         await this.registry.settleExitNotification(shell.entity_id,
           this.consumed.has(shell.entity_id) ? 'delivered' : 'dead_letter',

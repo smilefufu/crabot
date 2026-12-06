@@ -5,9 +5,19 @@ import * as path from 'path'
 import { defineTool } from '../tool-framework'
 import type { ToolDefinition, ToolCallContext, ToolCallResult } from '../types'
 import type { BgEntityRegistry } from '../bg-entities/registry.js'
-import type { BgEntityOwner } from '../bg-entities/types.js'
+import type { BgEntityOwner, BgShellRegistryRecord } from '../bg-entities/types.js'
 import type { BgEntityTraceContext } from '../bg-entities/trace.js'
 import { runShellWithGrace } from '../bg-entities/bg-shell.js'
+import {
+  detectUnboundedDiskScan,
+  findDuplicateSleepShell,
+  formatActiveBgShellsSummary,
+  formatCircuitBreakerMessage,
+  formatDuplicateSleepBlockedMessage,
+  isScanLikeCommand,
+  matchesBgShellOwnerScope,
+  normalizeSleepPollingSignature,
+} from '../bg-entities/bg-shell-governance.js'
 import { resolveBashPath, BASH_NOT_FOUND_MESSAGE } from '../../utils/resolve-bash-path.js'
 import { getAgentDataDir } from '../../core/data-paths.js'
 import { byteLength, truncateUtf8Tail } from '../byte-cap.js'
@@ -34,6 +44,8 @@ export interface BashBgContext {
   readonly owner: BgEntityOwner
   readonly taskId: string
   readonly traceContext?: BgEntityTraceContext
+  readonly maxActivePerOwner?: number
+  readonly onShellPromoted?: (record: BgShellRegistryRecord) => void
   /** Push notification sink — bg shell（转后台后）退出时调，由 worker 唤醒挂起的 loop + 排队通知。 */
   readonly onShellExit?: (info: {
     entity_id: string
@@ -42,6 +54,7 @@ export interface BashBgContext {
     exit_code: number
     runtime_ms: number
     spawned_at: string
+    terminated_reason?: string
   }) => void
 }
 
@@ -213,6 +226,8 @@ async function runForegroundWithGrace(
     spawned_by_task_id: bgCtx.taskId,
     registry: bgCtx.registry,
     gracePeriodMs,
+    ...(bgCtx.maxActivePerOwner !== undefined ? { maxActivePerOwner: bgCtx.maxActivePerOwner } : {}),
+    ...(bgCtx.onShellPromoted ? { onShellPromoted: bgCtx.onShellPromoted } : {}),
     ...(bgCtx.traceContext ? { traceContext: bgCtx.traceContext } : {}),
     ...(signal ? { abortSignal: signal } : {}),
     ...(bgCtx.onShellExit ? { onShellExit: bgCtx.onShellExit } : {}),
@@ -223,11 +238,18 @@ async function runForegroundWithGrace(
       return { output: resourceFailure(result.resources) ?? 'Command execution result is unknown: command aborted', isError: true }
     case 'spawn_error':
       return { output: result.message, isError: true }
-    case 'background': {
-      // 行为指导（去干别的 / end_turn 等唤醒 / blocking Output）在工具描述与 worker
-      // system prompt 里已有静态版本，这里只回事件本身 + entity_id，不重复引导。
+    case 'limit_exceeded':
       return {
-        output: `命令已转后台（entity_id: ${result.entity_id}）`,
+        output: formatCircuitBreakerMessage(result.limit, result.activeShells),
+        isError: true,
+      }
+    case 'background': {
+      const summary = formatActiveBgShellsSummary(result.activeShells, result.limit)
+      const scanHint = isScanLikeCommand(command)
+        ? `\n提示：检测到扫描类命令转入后台，建议先用 Kill("${result.entity_id}") 终止，改用内置 Grep / Glob 工具（自动跳过无关目录且有界超时）。`
+        : ''
+      return {
+        output: `命令已转后台（entity_id: ${result.entity_id}）\n${summary}${scanHint}`,
         isError: false,
       }
     }
@@ -260,8 +282,8 @@ export function createBashTool(
     name: 'Bash',
     category: 'shell',
     description:
-      '执行 Bash 命令并返回输出。' +
-      `运行超过 ${Math.round(FOREGROUND_GRACE_PERIOD_MS / 1000)}s 时，视为本次运行需要较长时间才能完成，则自动转到后台异步运行并返回 entity_id，可通过 Output 进行阻塞式读取。`,
+      '执行 Bash 命令并返回输出。搜索文件或检索代码内容请优先使用内置 Glob / Grep 工具，禁止对整盘、根目录或家目录执行无界 find / grep -r。' +
+      `运行超过 ${Math.round(FOREGROUND_GRACE_PERIOD_MS / 1000)}s 时自动转后台并返回 entity_id（单条硬上限 30 分钟；3 分钟触发一次旁路判定），可通过 Output 读取，不再需要的请及时用 Kill 终止，勿重复启动相同 sleep 轮询。`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -282,6 +304,31 @@ export function createBashTool(
         return {
           output: '命令引用了渠道憑證路徑（channel-configs/），禁止直接訪問。要讀取飛書文檔請使用 read_feishu_document 工具。',
           isError: true,
+        }
+      }
+
+      // 确定性硬拦截：禁止整盘 / 文件系统根 / 家目录级无界 find / grep -r 扫描
+      const unboundedScan = detectUnboundedDiskScan(command)
+      if (unboundedScan.blocked) {
+        return {
+          output: unboundedScan.message,
+          isError: true,
+        }
+      }
+
+      // 拦截同 owner 明显重复的 sleep 轮询（提示改用 Output 或结束本轮等待通知）
+      if (bgCtx && normalizeSleepPollingSignature(command) !== null) {
+        const runningAll = await bgCtx.registry.list({ type: 'shell', status: ['running'] })
+        const ownedRunning = runningAll.filter(
+          (record): record is BgShellRegistryRecord =>
+            record.type === 'shell' && matchesBgShellOwnerScope(record, bgCtx.owner, bgCtx.taskId),
+        )
+        const duplicate = findDuplicateSleepShell(command, ownedRunning)
+        if (duplicate) {
+          return {
+            output: formatDuplicateSleepBlockedMessage(duplicate),
+            isError: true,
+          }
         }
       }
 

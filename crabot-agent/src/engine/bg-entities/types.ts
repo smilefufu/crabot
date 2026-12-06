@@ -52,6 +52,13 @@ export interface BgShellRegistryRecord extends BgEntityBase {
   readonly pgid: number
   /** 进程实际启动时间（防 PID reuse） */
   readonly process_started_at: string
+  /** Windows MSYS2 Git Bash 进程组与根 WINPID，用于精准回收 fork+exec 脱链孙进程。 */
+  readonly msys_pgid?: number
+  readonly msys_root_winpid?: number
+  /** 后台治理解除/终止原因（3 分钟旁路判定或 30 分钟硬 TTL），写入日志与退出通知。 */
+  terminated_reason?: string
+  /** 3 分钟旁路判定已完成时间戳，防重启认领重复评估。 */
+  governance_judged_at?: string
   /** Worker-owned shell exit delivery receipt; absent on legacy/friend-owned records. */
   exit_notification?: BgExitNotificationState
 }

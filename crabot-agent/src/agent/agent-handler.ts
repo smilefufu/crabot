@@ -6,6 +6,7 @@
 import { createAdapter } from '../engine/index.js'
 import { BgEntityRegistry } from '../engine/bg-entities/registry.js'
 import { killShellTree } from '../engine/bg-entities/bg-shell.js'
+import { BgShellWatchdog, type BgShellLlmJudge } from '../engine/bg-entities/bg-shell-governance.js'
 import { ReadoptReaper } from '../engine/bg-entities/reaper.js'
 import { ShellLivenessSweep } from '../engine/bg-entities/liveness-sweep.js'
 import type { BgEntityOwner, BgEntityRecord, BgEntityStatus, BgEntityType, BgShellRegistryRecord } from '../engine/bg-entities/types.js'
@@ -281,6 +282,7 @@ interface ShellExitInfo {
   readonly owner_friend_id?: string
   readonly worker_id?: string
   readonly runtime_ms?: number
+  readonly terminated_reason?: string
 }
 
 type ShellExitSettlement =
@@ -308,6 +310,7 @@ export class AgentHandler {
   private skills: ReadonlyArray<SkillConfig>
   /** Worker-singleton bg entity registry (persistent, disk-backed) */
   private readonly bgRegistry: BgEntityRegistry
+  private readonly bgShellWatchdog: BgShellWatchdog
   /** 监视跨重启认领回来、仍存活的 shell；退出时通知（唤醒 resumed worker + 持久通知）。 */
   private readonly readoptReaper: ReadoptReaper
   private readonly shellLivenessSweep: ShellLivenessSweep
@@ -361,6 +364,13 @@ export class AgentHandler {
     options?: AgentHandlerOptions,
   ) {
     this.bgRegistry = options?.bgRegistry ?? new BgEntityRegistry()
+    this.bgShellWatchdog = new BgShellWatchdog({
+      registry: this.bgRegistry,
+      killShell: (record) => killShellTree(record),
+      onGovernanceTerminated: (info) => {
+        void this.routeShellExit(info).catch((error) => console.error('[AgentHandler] governance shell notification failed:', error))
+      },
+    })
     this.readoptReaper = new ReadoptReaper(
       this.bgRegistry,
       (info) => { void this.routeShellExit(info).catch((error) => console.error('[AgentHandler] readopt shell notification failed:', error)) },
@@ -391,6 +401,7 @@ export class AgentHandler {
             spawned_by_task_id: rec.spawned_by_task_id,
             ...(rec.owner.friend_id ? { owner_friend_id: rec.owner.friend_id } : {}),
             ...(rec.owner.worker_id ? { worker_id: rec.owner.worker_id } : {}),
+            ...(rec.terminated_reason ? { terminated_reason: rec.terminated_reason } : {}),
           }).catch((error) => console.error('[AgentHandler] recovered shell notification failed:', error))
         }
         const aliveShells = alive.filter(
@@ -398,7 +409,11 @@ export class AgentHandler {
         )
         // 分支在重启后按原 query receipt 失败收口，不能重新接管其后台任务继续执行。
         for (const shell of aliveShells) {
-          if (shell.owner.incarnation_id) killShellTree(shell.pgid)
+          if (shell.owner.incarnation_id) {
+            killShellTree(shell)
+          } else {
+            this.bgShellWatchdog.watch(shell)
+          }
         }
         this.readoptReaper.watch(aliveShells)
       })
@@ -433,6 +448,7 @@ export class AgentHandler {
       clearInterval(this.gcIntervalHandle)
       this.gcIntervalHandle = undefined
     }
+    this.bgShellWatchdog.stop()
     this.readoptReaper.stop()
     this.shellLivenessSweep.stop()
     this.workerEntityExitQueues.clear()
@@ -540,7 +556,8 @@ export class AgentHandler {
     await this.routeShellExit({ entity_id: entityId, command: record.command,
       status: record.status === 'completed' ? 'completed' : record.status === 'killed' ? 'killed' : 'failed',
       exit_code: record.exit_code ?? -1, spawned_by_task_id: record.spawned_by_task_id,
-      owner_friend_id: record.owner.friend_id, worker_id: record.owner.worker_id })
+      owner_friend_id: record.owner.friend_id, worker_id: record.owner.worker_id,
+      ...(record.terminated_reason ? { terminated_reason: record.terminated_reason } : {}) })
   }
 
   private async routeShellExit(info: ShellExitInfo): Promise<void> {
@@ -677,9 +694,26 @@ export class AgentHandler {
     return this.bgRegistry
   }
 
-  createBuiltinBgToolOptions(workerId: string, incarnationId?: string): { bgEntityCtx: BashBgContext; bgToolDeps: BgToolDeps } {
+  setBgShellJudge(judge?: BgShellLlmJudge): void {
+    this.bgShellWatchdog.setJudge(judge)
+  }
+
+  setWorkerGoalResolver(resolver?: (workerId: string) => Promise<string | undefined> | string | undefined): void {
+    this.bgShellWatchdog.setWorkerGoalResolver(resolver)
+  }
+
+  watchBgShell(record: BgShellRegistryRecord, workerGoal?: string): void {
+    this.bgShellWatchdog.watch(record, workerGoal ? { workerGoal } : undefined)
+  }
+
+  unwatchBgShell(entityId: string): void {
+    this.bgShellWatchdog.unwatch(entityId)
+  }
+
+  createBuiltinBgToolOptions(workerId: string, incarnationId?: string, workerGoal?: string): { bgEntityCtx: BashBgContext; bgToolDeps: BgToolDeps } {
     const owner: BgEntityOwner = { friend_id: `__system_${workerId}`, worker_id: workerId, ...(incarnationId ? { incarnation_id: incarnationId } : {}) }
     const onShellExit: BashBgContext['onShellExit'] = (info) => {
+      this.bgShellWatchdog.unwatch(info.entity_id)
       void this.routeShellExit({
         ...info,
         spawned_by_task_id: workerId,
@@ -690,7 +724,13 @@ export class AgentHandler {
       })
     }
     return {
-      bgEntityCtx: { registry: this.bgRegistry, owner, taskId: workerId, onShellExit },
+      bgEntityCtx: {
+        registry: this.bgRegistry,
+        owner,
+        taskId: workerId,
+        onShellPromoted: (record) => this.bgShellWatchdog.watch(record, workerGoal ? { workerGoal } : undefined),
+        onShellExit,
+      },
       bgToolDeps: {
         registry: this.bgRegistry,
         cursorMap: this.bgCursorMap,
@@ -698,6 +738,7 @@ export class AgentHandler {
         ownerFriendId: owner.friend_id,
         ownerWorkerId: workerId,
         ownerIncarnationId: incarnationId,
+        onShellKilled: (entityId) => this.bgShellWatchdog.unwatch(entityId),
         agentAbortControllers: this.agentAbortControllers,
       },
     }
@@ -728,7 +769,8 @@ export class AgentHandler {
     for (const entity of await this.bgRegistry.list({ type: 'shell', status: ['running'] })) {
       if (entity.type === 'shell' && entity.owner.worker_id === workerId && entity.owner.incarnation_id === incarnationId) {
         // 发停止信号；真实 exit/reaper 更新状态，不能把请求停止当作已经退出。
-        killShellTree(entity.pgid)
+        this.bgShellWatchdog.unwatch(entity.entity_id)
+        killShellTree(entity)
       }
     }
   }
@@ -753,15 +795,24 @@ export class AgentHandler {
     status: 'completed' | 'failed' | 'killed'
     exit_code: number
     runtime_ms?: number
+    terminated_reason?: string
   }): Promise<string> {
     const command = `${info.command.slice(0, 200)}${info.command.length > 200 ? '...' : ''}`
     const runtimeStr = info.runtime_ms !== undefined ? `, 运行 ${formatRuntimeMs(info.runtime_ms)}` : ''
+    let terminatedReason = info.terminated_reason
+    if (!terminatedReason) {
+      const rec = await this.bgRegistry.get(info.entity_id).catch(() => null)
+      if (rec?.type === 'shell' && rec.terminated_reason) {
+        terminatedReason = rec.terminated_reason
+      }
+    }
+    const reasonLine = terminatedReason ? `\n终止原因: ${terminatedReason}` : ''
     const tail = await this.readShellLogTail(info.entity_id)
     const tailBlock = tail
       ? `\n--- 输出尾部 ---\n${tail}\n--- 更多用 Output("${info.entity_id}") ---`
       : `\n用 Output("${info.entity_id}") 读取完整输出。`
     return `Background shell ${info.entity_id} 已退出 (status=${info.status}, exit_code=${info.exit_code}${runtimeStr})。\n` +
-      `命令: ${command}${tailBlock}`
+      `命令: ${command}${reasonLine}${tailBlock}`
   }
 
   /**
@@ -780,16 +831,9 @@ export class AgentHandler {
     spawned_by_task_id: string
     owner_friend_id?: string
     runtime_ms?: number
+    terminated_reason?: string
   }): Promise<void> {
-    const command = `${info.command.slice(0, 200)}${info.command.length > 200 ? '...' : ''}`
-    const runtimeStr = info.runtime_ms !== undefined ? `, 运行 ${formatRuntimeMs(info.runtime_ms)}` : ''
-    const tail = await this.readShellLogTail(info.entity_id)
-    const tailBlock = tail
-      ? `\n--- 输出尾部 ---\n${tail}\n--- 更多用 Output("${info.entity_id}") ---`
-      : `\n用 Output("${info.entity_id}") 读取完整输出。`
-    const message =
-      `Background shell ${info.entity_id} 已退出 (status=${info.status}, exit_code=${info.exit_code}${runtimeStr})。\n` +
-      `命令: ${command}${tailBlock}`
+    const message = await this.renderShellExitNotification(info)
     // 唤醒快照：只进本 task 的 humanQueue（friend 通知跨 task 场景下该清单无意义）。
     // spec: 2026-07-16-wait-signal-targets-goal-lifecycle-design §6
     const stillRunning = await this.buildStillRunningLine(info.spawned_by_task_id, info.entity_id)
@@ -1311,7 +1355,8 @@ export class AgentHandler {
       if (!rec) return { ok: false, message: 'Entity not found' }
       if (rec.status !== 'running') return { ok: false, message: `Already ${rec.status}` }
       if (rec.type !== 'shell') return { ok: false, message: 'Mismatched type' }
-      killShellTree(rec.pgid)
+      this.bgShellWatchdog.unwatch(entity_id)
+      killShellTree(rec)
       await this.bgRegistry.update(entity_id, {
         status: 'killed',
         ended_at: new Date().toISOString(),

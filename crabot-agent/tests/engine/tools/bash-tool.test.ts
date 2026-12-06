@@ -1,11 +1,14 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import {
   createBashTool,
   MAX_FOREGROUND_TIMEOUT_MS,
   FOREGROUND_GRACE_PERIOD_MS,
 } from '../../../src/engine/tools/bash-tool'
+import { BG_SHELL_MAX_ACTIVE_PER_OWNER } from '../../../src/engine/bg-entities/bg-shell-governance'
+import { killShellTree } from '../../../src/engine/bg-entities/bg-shell'
 import { BgEntityRegistry } from '../../../src/engine/bg-entities/registry'
 import type { BashBgContext } from '../../../src/engine/tools/bash-tool'
+import type { BgShellRegistryRecord } from '../../../src/engine/bg-entities/types'
 import * as os from 'os'
 import * as fs from 'fs'
 import * as path from 'path'
@@ -246,7 +249,7 @@ describe('createBashTool with bgCtx', () => {
     expect(result.output).toContain('stderr:\nbad')
   })
 
-  it('grace 慢路径：转后台只返回极简事件 + entity_id，引导留在静态提示层', async () => {
+  it('grace 慢路径：转后台返回 entity_id 与当前活跃后台列表，不包含禁止的重试引导语', async () => {
     const pushed: ExitInfo[] = []
     // 注入 50ms 短 grace，命令 sleep 0.4s 必然超期
     const tool = createBashTool(() => cwd, undefined, makeBgCtx('task-grace-slow', (info) => pushed.push(info)), 50)
@@ -256,7 +259,9 @@ describe('createBashTool with bgCtx', () => {
       {} as ToolCallContext,
     )
     expect(result.isError).toBe(false)
-    expect(result.output).toMatch(/^命令已转后台（entity_id: shell_[0-9a-f]+）$/)
+    expect(result.output).toMatch(/^命令已转后台（entity_id: shell_[0-9a-f]+）/)
+    expect(result.output).toContain(`当前活跃后台 shell（1/${BG_SHELL_MAX_ACTIVE_PER_OWNER}）`)
+    expect(result.output).toContain('Kill')
     expect(result.output).not.toContain('自然结束当前回合')
     expect(result.output).not.toContain('block=true')
     expect(result.output).not.toContain('exit_code:')
@@ -278,6 +283,91 @@ describe('createBashTool with bgCtx', () => {
     const rec2 = await registry.get(shellId)
     expect(rec2?.status).toBe('completed')
     expect(rec2?.exit_code).toBe(0)
+  })
+
+  it('硬拦截整盘/根目录/家目录 find 与 grep -r，但放行管道 grep 与窄子目录', async () => {
+    const tool = createBashTool(() => cwd, undefined, makeBgCtx('task-scan-guard'), 50)
+
+    const blockedFind = await tool.call({ command: 'find / -name "*.py"' }, {} as ToolCallContext)
+    expect(blockedFind.isError).toBe(true)
+    expect(blockedFind.output).toContain('Glob')
+
+    const blockedGrep = await tool.call({ command: 'grep -rl "secret" /d/' }, {} as ToolCallContext)
+    expect(blockedGrep.isError).toBe(true)
+    expect(blockedGrep.output).toContain('Grep')
+
+    const allowedPipe = await tool.call({ command: 'echo "passed" | grep -E "passed"' }, {} as ToolCallContext)
+    expect(allowedPipe.isError).toBe(false)
+    expect(allowedPipe.output).toContain('passed')
+  })
+
+  it('拦截同 owner 重复 sleep 轮询；原命令结束后可重新运行', async () => {
+    const ctx = makeBgCtx('task-dup-sleep')
+    const fastGraceTool = createBashTool(() => cwd, undefined, ctx, 50)
+    const first = await fastGraceTool.call({ command: 'sleep 0.4 && echo tick' }, {} as ToolCallContext)
+    expect(first.isError).toBe(false)
+    const shellId = first.output.match(/shell_[0-9a-f]+/)![0]
+
+    const dup = await fastGraceTool.call({ command: 'sleep 300 && echo tick' }, {} as ToolCallContext)
+    expect(dup.isError).toBe(true)
+    expect(dup.output).toContain(shellId)
+    expect(dup.output).toContain('Output')
+
+    await vi.waitFor(async () => {
+      const current = await registry.get(shellId)
+      expect(current?.status).toBe('completed')
+    }, { timeout: 4_000 })
+
+    const normalGraceTool = createBashTool(() => cwd, undefined, ctx, 2_000)
+    const afterDone = await normalGraceTool.call({ command: 'sleep 0.01 && echo tick' }, {} as ToolCallContext)
+    expect(afterDone.isError).toBe(false)
+    expect(afterDone.output).toContain('tick')
+  })
+
+  it('活跃后台 shell 达到上限时，短命令仍内联执行，超过宽限期拟转第 N+1 个时熔断终止并返回活跃列表', async () => {
+    expect(BG_SHELL_MAX_ACTIVE_PER_OWNER).toBe(10)
+    const ctx: BashBgContext = { ...makeBgCtx('task-limit'), maxActivePerOwner: 2 }
+    const fastTool = createBashTool(() => cwd, undefined, ctx, 60)
+    const inlineTool = createBashTool(() => cwd, undefined, ctx, 2_000)
+
+    try {
+      const bg1 = await fastTool.call({ command: 'sleep 5 && echo one' }, {} as ToolCallContext)
+      const bg2 = await fastTool.call({ command: 'sleep 5 && echo two' }, {} as ToolCallContext)
+      expect(bg1.isError).toBe(false)
+      expect(bg2.isError).toBe(false)
+
+      // 满额时短命令仍能正常内联执行
+      const shortRes = await inlineTool.call({ command: 'echo fast-still-works' }, {} as ToolCallContext)
+      expect(shortRes.isError).toBe(false)
+      expect(shortRes.output).toContain('fast-still-works')
+
+      // 超过 60ms 宽限期试图转第 3 个后台 → 熔断
+      const overLimit = await fastTool.call({ command: 'sleep 5 && echo three' }, {} as ToolCallContext)
+      expect(overLimit.isError).toBe(true)
+      expect(overLimit.output).toContain('熔断上限（2/2）')
+      const id1 = bg1.output.match(/shell_[0-9a-f]+/)![0]
+      const id2 = bg2.output.match(/shell_[0-9a-f]+/)![0]
+      expect(overLimit.output).toContain(id1)
+      expect(overLimit.output).toContain(id2)
+
+      const running = (await registry.list({ type: 'shell', status: ['running'] })) as BgShellRegistryRecord[]
+      expect(running.map((r) => r.entity_id).sort()).toEqual([id1, id2].sort())
+    } finally {
+      const running = (await registry.list({ type: 'shell', status: ['running'] })) as BgShellRegistryRecord[]
+      for (const r of running) killShellTree(r)
+    }
+  })
+
+  it('工作区内扫描类命令转后台时点名提示 Kill 并改用 Grep / Glob', async () => {
+    const tool = createBashTool(() => cwd, undefined, makeBgCtx('task-ws-scan-hint'), 40)
+    // 让 find 执行超过 40ms 宽限期触发转后台提示
+    const res = await tool.call({ command: 'sleep 0.25 && find . -maxdepth 1 -name "never_match_xyz"' }, {} as ToolCallContext)
+    expect(res.isError).toBe(false)
+    expect(res.output).toContain('命令已转后台')
+    expect(res.output).toContain('Grep / Glob')
+    const id = res.output.match(/shell_[0-9a-f]+/)![0]
+    expect(res.output).toContain(`Kill("${id}")`)
+    await settle(600)
   })
 
   it('无 bgCtx（legacy/sub-agent）：退回旧同步前台执行', async () => {
