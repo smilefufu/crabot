@@ -678,4 +678,78 @@ describe('ModelProviderManager', () => {
       expect('context_window' in bare).toBe(false)
     })
   })
+
+  describe('wowpy preset vendor', () => {
+    it('applies 500K default context and case-insensitive vision hints while respecting explicit values and non-LLM isolation', async () => {
+      const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({
+        data: [
+          { id: 'deepseek-flash' },
+          { id: 'GPT-4o-mini' },
+          { id: 'claude-sonnet-4-6', context_window: 200000 },
+          { id: 'deepseek-text', capabilities: { vision: false } },
+          { id: 'custom-text-model' },
+          { id: 'gpt-image-1' },
+        ],
+      })))
+
+      const { provider, models } = await manager.importFromVendor({
+        vendor_id: 'wowpy',
+        api_key: 'fixture-key',
+      })
+
+      expect(fetchMock).toHaveBeenCalledWith(
+        'https://token.wowpy.cn/v1/models',
+        expect.objectContaining({
+          method: 'GET',
+          headers: { Authorization: 'Bearer fixture-key' },
+        }),
+      )
+
+      const byId = new Map(models.map(m => [m.model_id, m]))
+      expect(byId.get('deepseek-flash')).toMatchObject({ type: 'llm', supports_vision: true, context_window: 500_000 })
+      expect(byId.get('GPT-4o-mini')).toMatchObject({ type: 'llm', supports_vision: true, context_window: 500_000 })
+      expect(byId.get('claude-sonnet-4-6')).toMatchObject({ type: 'llm', supports_vision: true, context_window: 200_000 })
+      expect(byId.get('deepseek-text')).toMatchObject({ type: 'llm', supports_vision: false, context_window: 500_000 })
+      expect(byId.get('custom-text-model')).toMatchObject({ type: 'llm', context_window: 500_000 })
+      expect('supports_vision' in byId.get('custom-text-model')!).toBe(false)
+      expect(byId.get('gpt-image-1')).toMatchObject({ type: 'image', supports_vision: false })
+      expect('context_window' in byId.get('gpt-image-1')!).toBe(false)
+
+      expect(await manager.buildConnectionInfo(provider.id, 'deepseek-flash')).toMatchObject({
+        endpoint: 'https://token.wowpy.cn/v1',
+        format: 'openai',
+        supports_vision: true,
+        context_window: 500_000,
+      })
+    })
+
+    it('preserves user-modified vision and context settings across refreshModels', async () => {
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+        new Response(JSON.stringify({ data: [{ id: 'deepseek-flash' }] }))
+      )
+
+      const { provider } = await manager.importFromVendor({
+        vendor_id: 'wowpy',
+        api_key: 'fixture-key',
+      })
+      await manager.updateProvider(provider.id, {
+        models: [{ model_id: 'deepseek-flash', display_name: 'deepseek-flash', type: 'llm', supports_vision: false, context_window: 128_000 }],
+      })
+
+      const refreshed = await manager.refreshModels(provider.id)
+      expect(refreshed.models[0]).toMatchObject({
+        model_id: 'deepseek-flash',
+        supports_vision: false,
+        context_window: 128_000,
+      })
+    })
+
+    it('rejects HTTP 401 without falling back on importFromVendor', async () => {
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('Unauthorized', { status: 401 }))
+      await expect(manager.importFromVendor({
+        vendor_id: 'wowpy',
+        api_key: 'fixture-bad-key',
+      })).rejects.toThrow('供应商凭据无效或没有访问权限')
+    })
+  })
 })

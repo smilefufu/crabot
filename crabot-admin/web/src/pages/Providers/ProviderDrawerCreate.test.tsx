@@ -9,6 +9,7 @@ const vendors = [
   { id: 'openai', name: 'OpenAI', endpoint: 'https://api.openai.com/v1' },
   { id: 'dashscope', name: '阿里云百炼', endpoint: 'https://dashscope.aliyuncs.com' },
   { id: 'dashscope-coding', name: '百炼 Coding Plan', endpoint: 'https://coding.example' },
+  { id: 'wowpy', name: '小栖科技', endpoint: 'https://token.wowpy.cn/v1', api_key_help_url: 'https://token.wowpy.cn/' },
   { id: 'ollama', name: 'Ollama', endpoint: 'http://localhost:11434/v1' },
 ]
 beforeEach(() => { vi.clearAllMocks(); mocks.list.mockResolvedValue({ items: vendors }); mocks.importVendor.mockResolvedValue({ provider: { id: 'created' } }) })
@@ -39,4 +40,14 @@ it('connects a local Ollama service without requiring a real credential', async 
   fireEvent.click(screen.getByRole('button', { name: '导入' }))
   await waitFor(() => expect(created).toHaveBeenCalledWith('created'))
   expect(mocks.importVendor).toHaveBeenCalledWith('ollama', 'ollama', undefined)
+})
+
+it('renders wowpy png logo and api key help link', async () => {
+  render(<ProviderDrawerCreate onCreated={vi.fn()} onCancel={vi.fn()} />)
+  const logo = await screen.findByAltText('小栖科技 Logo')
+  expect(logo).toHaveAttribute('src', '/assets/vendors/wowpy.png')
+  fireEvent.click(logo.closest('button')!)
+  const helpLink = screen.getByRole('link', { name: 'https://token.wowpy.cn/' })
+  expect(helpLink).toHaveAttribute('href', 'https://token.wowpy.cn/')
+  expect(screen.getByLabelText('API Key')).toBeInTheDocument()
 })

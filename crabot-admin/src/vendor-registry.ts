@@ -85,6 +85,9 @@ export function validatePresetVendor(raw: unknown): PresetVendor | null {
     const prefixes = v.vision_id_prefixes.filter((p): p is string => typeof p === 'string')
     if (prefixes.length > 0) vendor.vision_id_prefixes = prefixes
   }
+  if (typeof v.default_context_window === 'number' && Number.isInteger(v.default_context_window) && v.default_context_window > 0) {
+    vendor.default_context_window = v.default_context_window
+  }
   if (Array.isArray(v.default_models)) {
     const models = v.default_models
       .map(validateModelInfo)
