@@ -2,15 +2,25 @@
 
 // Crabot Check — 检查各模块运行状态
 
+import { homedir } from 'node:os'
+import { resolve } from 'node:path'
 import { probeMmModules, probeHealthStatus } from './lib/mm-probe.mjs'
 import { resolveCliDataDir } from './lib/instance.mjs'
 import { hasRuntimeControl } from './lib/runtime-control.cjs'
+import { inspectInstance } from './lib/instance-runtime.mjs'
 
+const dataDir = resolveCliDataDir({ homeDir: resolve(homedir(), '.crabot') })
 const OFFSET = parseInt(process.env.CRABOT_PORT_OFFSET || '0', 10)
-
-const dataDir = resolveCliDataDir()
 const privateControl = hasRuntimeControl(dataDir)
-const mmPort = 19000 + OFFSET
+let mmPort = 19000 + OFFSET
+let webPort = 3000 + OFFSET
+try {
+  const instance = inspectInstance(dataDir)
+  if (instance.state === 'running' && instance.record?.mm) {
+    mmPort = instance.record.mm_port
+    if (Number.isInteger(instance.record.web_port)) webPort = instance.record.web_port
+  }
+} catch { /* fallback to default offset port when runtime metadata is unavailable */ }
 const modules = await probeMmModules(mmPort, undefined, { dataDir })
 const adminPort = modules?.find((m) => m.module_id === 'admin-web')?.port
 const rpcOptions = {
@@ -22,7 +32,7 @@ const rpcOptions = {
 const services = [
   { name: 'Module Manager', port: mmPort, options: rpcOptions },
   { name: 'Admin (RPC)',    port: adminPort, options: rpcOptions },
-  { name: 'Admin (Web)',    port: 3000 + OFFSET },
+  { name: 'Admin (Web)',    port: webPort },
 ]
 
 const green = (s) => `\x1b[32m${s}\x1b[0m`

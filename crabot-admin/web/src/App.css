@@ -2374,6 +2374,37 @@ input[type="radio"]:disabled {
   gap: 0.25rem;
 }
 
+.change-pwd-browser-url {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  margin-bottom: 0.75rem;
+  padding: 0.625rem 0.75rem;
+  background: var(--bg-secondary, rgba(127, 127, 127, 0.08));
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.change-pwd-browser-url__label {
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+}
+
+.change-pwd-browser-url__row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.change-pwd-browser-url__code {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.85rem;
+}
+
 .change-pwd-error {
   background: var(--error-glow);
   border: 1px solid var(--error);

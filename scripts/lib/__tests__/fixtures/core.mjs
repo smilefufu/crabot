@@ -25,6 +25,7 @@ createServer((request, response) => {
     if (request.method === 'GET' && request.url === '/health') {
       response.writeHead(404).end('Web UI not found')
     } else if (request.method === 'GET' && request.url === '/api/auth/me') {
+      if (process.env.TEST_DISABLE_AUTH_ME === '1') { response.writeHead(503).end('{}'); return }
       response.writeHead(401, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: 'Unauthorized' }))
     } else if (request.url === '/shutdown') {
       const input = JSON.parse(body)
@@ -33,7 +34,7 @@ createServer((request, response) => {
       if (valid) stop()
     } else if (request.url === '/list_modules') {
       if (process.env.TEST_MODULES_UNAVAILABLE && existsSync(process.env.TEST_MODULES_UNAVAILABLE)) { response.writeHead(503).end('{}'); return }
-      response.end(JSON.stringify({ success: true, data: { modules: [{ module_id: 'admin-web', status: 'running', port: 23456 }] } }))
+      response.end(JSON.stringify({ success: true, data: { modules: [{ module_id: 'admin-web', status: process.env.TEST_ADMIN_STATUS || 'running', port: 23456 }] } }))
     } else response.end(JSON.stringify({ success: true, data: { status: process.env.TEST_HEALTH_STATUS || 'healthy' } }))
   })
 }).listen(Number(process.env.TEST_PORT), '127.0.0.1', () => { if (!process.env.TEST_RUNTIME_CONTROL) writeFileSync(process.env.TEST_READY, 'ready') })
@@ -46,7 +47,7 @@ if (process.env.TEST_RUNTIME_CONTROL) {
     if (call.method === 'health') return { status: process.env.TEST_HEALTH_STATUS || 'healthy' }
     if (call.method === 'list_modules') {
       if (process.env.TEST_MODULES_UNAVAILABLE && existsSync(process.env.TEST_MODULES_UNAVAILABLE)) throw new Error('Unavailable')
-      return { modules: [{ module_id: 'admin-web', status: 'running', port: 23456 }] }
+      return { modules: [{ module_id: 'admin-web', status: process.env.TEST_ADMIN_STATUS || 'running', port: 23456 }] }
     }
     if (call.method === 'shutdown' && call.params.expected_generation === process.env.CRABOT_INSTANCE_GENERATION) { stop(); return {} }
     throw new Error('Unknown fixture call')

@@ -6,9 +6,9 @@ import { createInstanceRuntime, readOwnStartingRuntime, recordMmProcess, clearIn
 import { createSupervisorShutdownController } from './supervisor-shutdown.mjs'
 
 // A controller owns one concrete MM child. CLI/GUI adapters decide presentation and when to launch.
-export async function runManagedCore({ root, dataDir, mmPort, env, stdio, cleanup, log = () => {}, adoptGeneration }) {
+export async function runManagedCore({ root, dataDir, mmPort, webPort, env, stdio, cleanup, log = () => {}, adoptGeneration }) {
   root = realpathSync(root); dataDir = realpathSync(dataDir)
-  const record = adoptGeneration === undefined ? createInstanceRuntime({ root, dataDir, mmPort })
+  const record = adoptGeneration === undefined ? createInstanceRuntime({ root, dataDir, mmPort, webPort })
     : readOwnStartingRuntime({ root, dataDir, mmPort, generation: adoptGeneration })
   const childEnv = { ...env, DATA_DIR: dataDir, CRABOT_INSTANCE_GENERATION: record.generation }
   delete childEnv.CRABOT_CLI_LOCK_HELD
