@@ -12,7 +12,6 @@ import { resolve, dirname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
-import net from 'node:net'
 import { probeMmHealthy } from './lib/mm-probe.mjs'
 import { checkSingleInstance } from './lib/pid.mjs'
 import { prepareCoreEnvironment, applyStartupMigrations } from './lib/core-preparation.mjs'
@@ -30,6 +29,7 @@ import cliLocation from './lib/cli-location.cjs'
 import { prepareSystemStartupData } from './lib/system-startup-data.mjs'
 import { assertVersionMaintenanceAllowsStart } from './lib/version-maintenance.mjs'
 import { describeInstalledUserSandbox } from './lib/user-sandbox-readback.mjs'
+import { resolveWebPort, isLoopbackListenHost } from './lib/web-port.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const ROOT = resolve(__dirname, '..')
@@ -145,20 +145,30 @@ if (!single.ok) {
 }
 
 const MM_PORT = 19000 + OFFSET
-const WEB_PORT = Number(process.env.CRABOT_ADMIN_WEB_PORT || 3000 + OFFSET)
-
-// 端口预检（避免拿到 EADDRINUSE 才报错）
-async function probePort(port) {
-  return await new Promise((res) => {
-    const srv = net.createServer()
-    srv.once('error', () => res(false))
-    srv.once('listening', () => srv.close(() => res(true)))
-    srv.listen(port, '127.0.0.1')
+const listenHost = process.env.CRABOT_ADMIN_WEB_HOST || '127.0.0.1'
+const allowWebPortFallback = Boolean(prepared.managed) && OFFSET === 0 && !isDevelopmentTree(ROOT) && cliLocation.locateCliInstallation(ROOT)?.scope !== 'system' && isLoopbackListenHost(listenHost)
+let resolvedWeb
+try {
+  resolvedWeb = await resolveWebPort({
+    host: listenHost,
+    explicitPort: process.env.CRABOT_ADMIN_WEB_PORT,
+    defaultPort: 3000 + OFFSET,
+    allowFallback: allowWebPortFallback,
   })
-}
-if (!await probePort(WEB_PORT)) {
-  console.error(`[crabot] port ${WEB_PORT} already in use. Check 'lsof -i :${WEB_PORT}'.`)
+} catch (error) {
+  if (error?.code === 'CRABOT_PORT_BUSY' && error.reason === 'EACCES') {
+    console.error(`[crabot] port ${error.port} permission denied (EACCES; may be reserved by Windows Hyper-V/WSL/Docker excluded port ranges).`)
+  } else if (error?.code === 'CRABOT_PORT_BUSY') {
+    console.error(`[crabot] port ${error.port} already in use. Check 'lsof -i :${error.port}'.`)
+  } else {
+    console.error(`[crabot] ${error?.message ?? error}`)
+  }
   process.exit(1)
+}
+const WEB_PORT = resolvedWeb.port
+process.env.CRABOT_ADMIN_WEB_PORT = String(WEB_PORT)
+if (resolvedWeb.fallback) {
+  console.log(`[crabot] port ${resolvedWeb.skippedDefault.port} unavailable (${resolvedWeb.skippedDefault.code}); using loopback port ${WEB_PORT}.`)
 }
 
 const orphanRecovery = await runCorePreflight({ root: ROOT, dataDir: DATA_DIR, node: process.execPath,
@@ -186,7 +196,7 @@ try {
 catch (error) { console.error(`[crabot] ${error.message}`); process.exit(1) }
 
 if (!DAEMON_MODE) {
-  const { mm, record } = await runManagedCore({ root: ROOT, dataDir: DATA_DIR, mmPort: MM_PORT,
+  const { mm, record } = await runManagedCore({ root: ROOT, dataDir: DATA_DIR, mmPort: MM_PORT, webPort: WEB_PORT,
     env: process.env, stdio: ['inherit', 'inherit', 'inherit'],
     cleanup: code => process.exit(code), log: message => process.stdout.write(message) })
   // Startup owns the operation lock until the actual child opens ingress or finishes.

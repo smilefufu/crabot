@@ -1467,9 +1467,17 @@ export class AdminModule extends ModuleBase {
         },
       })
       await this.desktopSessions.start()
-    } catch {
+    } catch (error) {
       await this.desktopSessions?.close().catch(() => {})
-      console.warn('[DesktopAuth] DESKTOP_UNAVAILABLE; browser and management services remain available')
+      const err = error as { code?: unknown; name?: unknown; message?: unknown }
+      const detail = typeof err?.code === 'string' && /^[A-Z0-9_]{1,64}$/.test(err.code)
+        ? err.code
+        : typeof err?.message === 'string' && /^DESKTOP_[A-Z_]{1,64}$/.test(err.message)
+          ? err.message
+          : typeof err?.name === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(err.name)
+            ? err.name
+            : 'UNKNOWN'
+      console.warn(`[DesktopAuth] DESKTOP_UNAVAILABLE (${detail}); browser and management services remain available`)
     }
 
     console.log(`[Admin] Web server started on port ${this.adminConfig.web_port}`)

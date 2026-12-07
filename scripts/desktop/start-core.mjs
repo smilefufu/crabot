@@ -1,6 +1,5 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { createServer } from 'node:net'
 import { acquireStartupLock, releaseCliLock, cliLockToken } from '../lib/cli-lock.mjs'
 import { inspectInstance } from '../lib/instance-runtime.mjs'
 import { prepareCoreEnvironment, applyStartupMigrations } from '../lib/core-preparation.mjs'
@@ -9,6 +8,7 @@ import management from '../lib/desktop-management.cjs'
 import { detectMode } from '../lib/mode.mjs'
 import { assertVersionMaintenanceAllowsStart } from '../lib/version-maintenance.mjs'
 import { runCorePreflight } from '../lib/core-preflight.mjs'
+import { resolveWebPort, isLoopbackListenHost } from '../lib/web-port.mjs'
 
 // Desktop presentation adapter. Shared preparation/migration/controller layers have
 // no TTY, password, task source, session, delivery or recovery-task semantics.
@@ -26,17 +26,21 @@ export async function startDesktopCore({ root, dataDir, source = process.env, on
     if (current.state !== 'stopped') throw Object.assign(new Error('请先核对已有实例。'), { code: 'CRABOT_DESKTOP_TAKEOVER_REQUIRED' })
     management.initializeDesktopManagement(dataDir)
     stage('prepare_environment')
-    const { env, runtime } = prepareCoreEnvironment({ root, dataDir, source: { ...source, CRABOT_PRODUCT_REQUIRED: '1', CRABOT_ORPHAN_RECOVERY_INTERACTIVE: '0' } })
+    const { env, runtime, managed } = prepareCoreEnvironment({ root, dataDir, source: { ...source, CRABOT_PRODUCT_REQUIRED: '1', CRABOT_ORPHAN_RECOVERY_INTERACTIVE: '0' } })
     if (!runtime) throw new Error('内置运行环境缺失，请修复安装。')
-    const mmPort = 19000, webPort = 3000
+    const mmPort = 19000
     env.CRABOT_TMP_PAGE_PORT = '19099'
     const entry = join(root, 'crabot-core/dist/orphan-recovery-preflight.js')
     if (!existsSync(entry) || !existsSync(join(root, 'crabot-core/dist/main.js'))) throw new Error('核心文件缺失，请修复安装。')
-    await new Promise((resolve, reject) => {
-      const probe = createServer()
-      probe.once('error', () => reject(Object.assign(new Error('Crabot 本机端口已被占用，请查看诊断。'), { code: 'CRABOT_PORT_BUSY', port: mmPort })))
-      probe.listen(mmPort, '127.0.0.1', () => probe.close(resolve))
+    const listenHost = env.CRABOT_ADMIN_WEB_HOST || '127.0.0.1'
+    const resolvedWeb = await resolveWebPort({
+      host: listenHost,
+      explicitPort: env.CRABOT_ADMIN_WEB_PORT,
+      defaultPort: 3000,
+      allowFallback: Boolean(managed) && isLoopbackListenHost(listenHost),
     })
+    const webPort = resolvedWeb.port
+    env.CRABOT_ADMIN_WEB_PORT = String(webPort)
     stage('orphan_preflight')
     const preflight = await runCorePreflight({ root, dataDir, node: runtime.executables.node, env, timeoutMs: 120_000 })
     if (preflight.exitCode !== 0) throw Object.assign(new Error('启动前的孤儿进程检查未通过，原数据已保留。'), { code: 'CRABOT_PREFLIGHT_FAILED' })

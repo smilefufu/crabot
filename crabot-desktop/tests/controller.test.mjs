@@ -543,3 +543,26 @@ for (const scenario of ['retained-module', 'other-root']) test('explicit GUI sto
   assert.equal(stopped, scenario === 'other-root' ? 0 : 1)
   assert.equal(released, 1)
 })
+
+test('port EACCES, invalid port, and startup failure report clear diagnostics', async t => {
+  const controller = new DesktopController({ coreRoot: '/unused', dataRoot: '/unused', appVersion: 'fixture', platform: process.platform })
+  t.after(() => controller.close())
+
+  controller.startCore = async () => { throw Object.assign(new Error('raw error'), { code: 'CRABOT_PORT_BUSY', port: 3000, reason: 'EACCES' }) }
+  let state = await controller.start()
+  assert.equal(state.phase, 'error')
+  assert.equal(state.code, 'CRABOT_PORT_BUSY')
+  assert.match(state.message, /3000.*(?:Hyper-V|系统保留)/)
+
+  controller.startCore = async () => { throw Object.assign(new Error('raw error'), { code: 'CRABOT_PORT_INVALID' }) }
+  state = await controller.start()
+  assert.equal(state.phase, 'error')
+  assert.equal(state.code, 'CRABOT_PORT_INVALID')
+  assert.match(state.message, /CRABOT_ADMIN_WEB_PORT/)
+
+  controller.startCore = async () => { throw Object.assign(new Error('raw error'), { code: 'CRABOT_START_FAILED' }) }
+  state = await controller.start()
+  assert.equal(state.phase, 'error')
+  assert.equal(state.code, 'CRABOT_START_FAILED')
+  assert.match(state.message, /admin-web\.log/)
+})
