@@ -128,7 +128,13 @@ describe.skipIf(process.platform === 'win32')('cross-boot recovery receipt', () 
     await expect(f.run(1)).rejects.toThrow('unknown')
     const original = fs.readFileSync(f.bootPath)
     await expect(f.run(1)).rejects.toMatchObject({ code: 'CRABOT_EXECUTION_BOOT_UNKNOWN', boot_step: 'runtime_directories' })
-    await expect(f.run(2)).rejects.toThrow('无法核验')
+    await expect(f.run(2)).rejects.toMatchObject({
+      code: 'CRABOT_EXECUTION_BOOT_UNVERIFIED',
+      install_reason: 'incomplete_recovery_from_another_boot',
+      prior_boot_step: 'runtime_directories',
+      prior_boot_step_status: 'dispatching',
+    })
+    expect(f.driver.preflight).toHaveBeenCalledTimes(2)
     expect(f.driver.dispatch).toHaveBeenCalledTimes(1)
     expect(fs.readFileSync(f.bootPath)).toEqual(original)
   })

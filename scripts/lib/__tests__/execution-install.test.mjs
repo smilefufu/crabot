@@ -130,6 +130,25 @@ test('directs the administrator to the incomplete first-install receipt after re
   assert.doesNotMatch(boot + retry, /private body/)
 })
 
+test('identifies the pending step from an interrupted earlier boot and keeps the diagnosis bounded', () => {
+  const error = { install_reason: 'incomplete_recovery_from_another_boot',
+    prior_boot_step: 'server', prior_boot_step_status: 'dispatching', message: 'private child output' }
+  const diagnostic = executionBootDiagnostic(error)
+  assert.match(diagnostic, /阶段=boot_preflight/)
+  assert.match(diagnostic, /上一次开机的共享恢复尚未完成/)
+  assert.match(diagnostic, /server 已派发，结果待核验/)
+  assert.match(diagnostic, /boot-recovery\.json/)
+  assert.match(diagnostic, /journalctl -u crabot-execution-server\.service -n 80 --no-pager/)
+  assert.match(diagnostic, /重复启动恢复服务会继续拒绝业务/)
+  assert.doesNotMatch(diagnostic, /private child output/)
+
+  const malformed = executionBootDiagnostic({
+    ...error, prior_boot_step: 'caller; command', prior_boot_step_status: 'caller status',
+  })
+  assert.match(malformed, /上一次开机的共享恢复尚未完成/)
+  assert.doesNotMatch(malformed, /caller|private child output/)
+})
+
 test('host preparation and namespace failures provide closed administrator repair instructions', () => {
   const context = executionInstallDiagnostic({ install_reason: 'host_mount_namespace_unverified', message: 'private body' })
   assert.match(context, /普通宿主.*终端\/脚本/)

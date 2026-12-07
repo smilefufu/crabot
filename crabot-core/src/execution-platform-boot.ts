@@ -151,7 +151,15 @@ export async function prepareExecutionBoot(install: InstallReader, recovery: Exe
   const original = recovery.readForGeneration(first, sourceBootSha256)
   if (original) checkOrigin(original, first)
   if (original?.previous?.binding.boot_id === target.boot_id) return invalid()
-  if (original && original.current.binding.boot_id !== target.boot_id && original.current.phase !== 'prepared') return invalid()
+  if (original && original.current.binding.boot_id !== target.boot_id && original.current.phase !== 'prepared') {
+    const last = original.current.steps.at(-1)
+    throw Object.assign(new Error('上一次开机恢复尚未核验为已完成，保留原记录。'), {
+      code: 'CRABOT_EXECUTION_BOOT_UNVERIFIED',
+      install_reason: 'incomplete_recovery_from_another_boot',
+      prior_boot_step: last?.step,
+      prior_boot_step_status: last?.status,
+    })
+  }
   const resuming = original?.current.binding.boot_id === target.boot_id
   const record: BootRecord = resuming ? original! : {
     version: 1, initial_install_sha256: executionInstallDigest(first), previous: original?.current ?? null,

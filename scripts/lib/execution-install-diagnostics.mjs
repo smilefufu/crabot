@@ -20,6 +20,7 @@ const repairs = {
 }
 const serverManagementRepair = '检查 crabot-execution-server.service 是否持续运行、私有管理网络和固定鉴权接口是否真实应答。'
 const controlPublicationRepair = '在等待期限内未能认证可信控制入口。请先核对实际发布情况和控制服务日志，再继续原操作。'
+const serviceByStep = { anchor: 'network', engine: 'engine', images: 'engine', backend_images: 'engine', uplink: 'uplink', server: 'server' }
 const reasons = {
   server_management_unavailable: serverManagementRepair,
   host_mount_namespace_unverified: '初始化器不在可核验的宿主挂载 namespace。请在服务器普通宿主管理员终端/脚本执行原安装命令，不在隔离挂载环境重试。',
@@ -56,7 +57,7 @@ export function executionInstallDiagnostic(error, root, { conversionId, conversi
   else if (error?.code === 'CRABOT_EXECUTION_PROFILE_UNVERIFIED') material = 'fixed_profile_invalid'
   const reason = repairReason(reasons, stage, material ?? error?.install_reason)
   const unknown = error?.code === 'CRABOT_EXECUTION_INSTALL_UNKNOWN'
-  const unit = { anchor: 'network', engine: 'engine', images: 'engine', uplink: 'uplink', server: 'server' }[stage]
+  const unit = serviceByStep[stage]
   const service = unit ? 'crabot-execution-' + unit + '.service' : 'crabot-execution.service'
   const retry = conversionPreflight ? '重新执行原 system 安装命令'
     : typeof conversionId === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(conversionId)
@@ -84,11 +85,24 @@ const bootReasons = {
   host_reserve_insufficient: '宿主容量不足以同时提供原限额和系统预留，请检查本机实际资源。 ',
   maintenance_unverified: '原管理员作业仍有未闭合状态，请先查看 crabot system status。',
 }
+const bootDiagnosticSteps = new Set([...Object.keys(bootRepairs), 'platform_parent', 'infrastructure_parent',
+  'helpers_parent', 'object_capacity', 'security_policy', 'anchor', 'engine', 'uplink', 'server', 'control_start'])
+
 export function executionBootDiagnostic(error) {
+  if (error?.install_reason === 'incomplete_recovery_from_another_boot') {
+    const step = error.prior_boot_step
+    const knownStep = bootDiagnosticSteps.has(step) && step !== 'boot_preflight' && step !== 'control_start'
+    const status = error.prior_boot_step_status
+    const progress = status === 'dispatching' ? '已派发，结果待核验' : status === 'completed' ? '已核验' : ''
+    const lastStep = knownStep && progress ? '最后记录步骤 ' + step + ' ' + progress + '。' : ''
+    const unit = (knownStep && serviceByStep[step]) || 'boot'
+    return '[crabot-execution-boot] 恢复失败，阶段=boot_preflight。上一次开机的共享恢复尚未完成。' + lastStep
+      + '请保留原账本及 /var/lib/crabot-execution/boot-recovery.json，核对 current 记录对应的开机。'
+      + '只读排查：journalctl -u crabot-execution-' + unit + '.service -n 80 --no-pager。'
+      + '这份恢复记录尚未完成时，重复启动恢复服务会继续拒绝业务。'
+  }
   const candidate = error?.boot_step ?? error?.install_step
-  const recognized = Object.hasOwn(bootRepairs, candidate) || ['platform_parent', 'infrastructure_parent', 'helpers_parent', 'object_capacity',
-    'security_policy', 'anchor', 'engine', 'uplink', 'server', 'control_start'].includes(candidate)
-  const stage = recognized ? candidate : 'boot_preflight'
+  const stage = bootDiagnosticSteps.has(candidate) ? candidate : 'boot_preflight'
   const reason = repairReason(bootReasons, stage, error?.install_reason)
   const repair = error?.code === 'CRABOT_EXECUTION_INSTALLATION_UNVERIFIED'
     ? '当前选中的 system 发行未通过完整性或归属核验。请核对启用版本及随包镜像，使用匹配的完整安装包恢复发行材料。'
