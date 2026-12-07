@@ -75,6 +75,8 @@ test('account-only and instance-control descriptors cannot authorize each other'
     try { return reader(fd, process.getuid()) } finally { fs.closeSync(fd) }
   }
   assert.equal(parse(accountPermit, readLegacySystemAccountPermit).account.uid, entry.uid)
+  const previewPermit = { ...accountPermit, release: { ...release, version: 'v2026.12.4.1' } }
+  assert.deepEqual(parse(previewPermit, readLegacySystemAccountPermit), previewPermit)
   const oldPermit = { schema_version: 1, id, action: 'inspect', entry }
   assert.equal(parse(oldPermit, readSystemUserPermit).entry.uid, entry.uid)
   assert.throws(() => parse(accountPermit, readSystemUserPermit))
