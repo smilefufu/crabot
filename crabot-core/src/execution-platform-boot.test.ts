@@ -169,6 +169,15 @@ describe.skipIf(process.platform === 'win32')('cross-boot recovery receipt', () 
       code: 'CRABOT_EXECUTION_BOOT_UNVERIFIED',
       install_reason: 'first_install_incomplete',
     })
+    const target = nextBoot(1)
+    const upgrade = new ExecutionPlatformUpgradeJournal(path.join(path.dirname(f.installPath), 'upgrade.json'), f.assertOwner)
+    const effective = activeExecutionPlatformInstall(f.install(), upgrade, target)
+    await expect(prepareExecutionBoot(effective, f.boot(), target, f.driver, f.assertOwner)).rejects.toMatchObject({
+      code: 'CRABOT_EXECUTION_PLATFORM_UPGRADE_UNVERIFIED',
+      install_reason: 'first_install_incomplete',
+      prior_boot_step: 'uplink',
+      prior_boot_step_status: 'dispatching',
+    })
     expect(f.driver.preflight).not.toHaveBeenCalled()
     expect(f.driver.dispatch).not.toHaveBeenCalled()
     expect(fs.existsSync(f.bootPath)).toBe(false)

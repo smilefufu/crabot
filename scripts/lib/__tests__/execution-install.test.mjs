@@ -130,6 +130,27 @@ test('directs the administrator to the incomplete first-install receipt after re
   assert.doesNotMatch(boot + retry, /private body/)
 })
 
+test('points at the original pending install service and reports why immediate retry stays blocked', () => {
+  const unfinished = { prior_boot_step: 'server', prior_boot_step_status: 'dispatching', message: 'private body' }
+  const boot = executionBootDiagnostic({ ...unfinished, install_reason: 'first_install_incomplete' })
+  const retry = executionInstallDiagnostic({ ...unfinished, install_reason: 'incomplete_install_from_another_boot' },
+    '/opt/crabot/releases/' + 'a'.repeat(64))
+  for (const text of [boot, retry]) {
+    assert.match(text, /server 已派发，结果待核验/)
+    assert.match(text, /journalctl -u crabot-execution-server\.service/)
+    assert.match(text, /再次运行会继续拒绝/)
+    assert.doesNotMatch(text, /sudo systemctl start|_execution-install|private body/)
+  }
+  const malformed = executionBootDiagnostic({ ...unfinished, install_reason: 'first_install_incomplete',
+    prior_boot_step: 'caller; command' })
+  assert.match(malformed, /journalctl -u crabot-execution-boot\.service/)
+  assert.doesNotMatch(malformed, /caller|private body/)
+  const conversionId = '10000000-0000-4000-8000-000000000000'
+  const conversion = executionInstallDiagnostic({ ...unfinished, install_reason: 'incomplete_install_from_another_boot' },
+    undefined, { conversionId })
+  assert.ok(conversion.includes('sudo crabot system recover ' + conversionId + ' --continue'))
+})
+
 test('identifies the pending step from an interrupted earlier boot and keeps the diagnosis bounded', () => {
   const error = { install_reason: 'incomplete_recovery_from_another_boot',
     prior_boot_step: 'server', prior_boot_step_status: 'dispatching', message: 'private child output' }

@@ -44,12 +44,26 @@ function repairReason(repairsByCode, stage, reason) {
   }
   return Object.hasOwn(repairsByCode, reason) ? repairsByCode[reason] : ''
 }
+function incompleteFirstInstallRepair(error) {
+  const step = error.prior_boot_step, status = error.prior_boot_step_status
+  const known = typeof step === 'string' && Object.hasOwn(repairs, step) && step !== 'preflight' && step !== 'control_start'
+  const progress = status === 'dispatching' ? '已派发，结果待核验' : status === 'completed' ? '已核验' : ''
+  const lastStep = known && progress ? '最后派发的步骤 ' + step + ' ' + progress + '。' : '请核对原收据中最后派发的步骤。'
+  const unit = (known && progress && serviceByStep[step]) || 'boot'
+  return '请保留原账本及 /var/lib/crabot-execution-install.json。' + lastStep
+    + '只读排查：journalctl -u crabot-execution-' + unit + '.service -n 80 --no-pager。'
+    + '原首次准备尚待核验时，再次运行会继续拒绝，业务保持停止。'
+}
 export function executionInstallRetry(root) {
   if (typeof root !== 'string' || !root.startsWith('/') || /[\0\r\n]/.test(root)) return '重新运行原 system 安装/配置入口'
   return "sudo '" + (root + '/bin/crabot').replaceAll("'", "'\\''") + "' _execution-install"
 }
 export function executionInstallDiagnostic(error, root, { conversionId, conversionPreflight = false } = {}) {
   const stage = Object.hasOwn(repairs, error?.install_step) ? error.install_step : 'preflight'
+  if (!conversionPreflight && conversionId === undefined && error?.install_reason === 'incomplete_install_from_another_boot') {
+    return '[crabot-execution] 首次准备失败，阶段=' + stage + '。未完成的首次准备记录来自此前开机。'
+      + incompleteFirstInstallRepair(error)
+  }
   const unavailable = ['ENOENT', 'EACCES', 'ENOTDIR'].includes(error?.code)
   let material
   if (unavailable && error?.path === root + '/execution-profile.json') material = 'fixed_profile_unavailable'
@@ -77,7 +91,6 @@ const bootRepairs = {
 }
 const bootReasons = {
   server_management_unavailable: serverManagementRepair,
-  first_install_incomplete: '首次准备记录尚未完成。请核对 /var/lib/crabot-execution-install.json 中最后派发的步骤及其服务日志。',
   boot_persistent_state_unverified: '持久材料与原准备记录不一致，请核对原文件和对应摘要。',
   boot_engine_storage_unverified: '原专用引擎存储身份无法确认，请核对已安装数据目录的实际挂载、归属和权限。',
   boot_backend_unverified: '专用引擎的遗留容器或镜像没有通过核验。',
@@ -89,6 +102,10 @@ const bootDiagnosticSteps = new Set([...Object.keys(bootRepairs), 'platform_pare
   'helpers_parent', 'object_capacity', 'security_policy', 'anchor', 'engine', 'uplink', 'server', 'control_start'])
 
 export function executionBootDiagnostic(error) {
+  if (error?.install_reason === 'first_install_incomplete') {
+    return '[crabot-execution-boot] 恢复失败，阶段=boot_preflight。首次准备记录尚未完成。'
+      + incompleteFirstInstallRepair(error)
+  }
   if (error?.install_reason === 'incomplete_recovery_from_another_boot') {
     const step = error.prior_boot_step
     const knownStep = bootDiagnosticSteps.has(step) && step !== 'boot_preflight' && step !== 'control_start'

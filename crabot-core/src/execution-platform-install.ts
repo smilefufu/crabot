@@ -80,8 +80,10 @@ export async function prepareExecutionPlatform(journal: ExecutionPlatformInstall
   if (record && !isDeepStrictEqual(record.binding, expected)) {
     if (record.phase === 'preparing' && record.binding.core_id === expected.core_id
       && record.binding.profile_sha256 === expected.profile_sha256) {
+      const last = record.steps.at(-1)
       throw Object.assign(new Error('未完成的首次准备记录属于此前开机。'), {
         code: 'CRABOT_EXECUTION_INSTALL_UNVERIFIED', install_reason: 'incomplete_install_from_another_boot',
+        prior_boot_step: last?.step, prior_boot_step_status: last?.status,
       })
     }
     invalid()

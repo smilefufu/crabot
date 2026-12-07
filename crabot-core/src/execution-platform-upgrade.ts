@@ -88,6 +88,14 @@ export function activeExecutionPlatformInstall(first: InstallReader, upgrade: Ex
   return {
     read(): ExecutionPlatformInstallRecord {
       const initial = first.read()
+      if (initial?.phase === 'preparing' && initial.binding.core_id === binding.core_id
+        && initial.binding.profile_sha256 === binding.profile_sha256) {
+        const last = initial.steps.at(-1)
+        throw Object.assign(new Error('首次准备记录尚未完成。'), {
+          code: 'CRABOT_EXECUTION_PLATFORM_UPGRADE_UNVERIFIED', install_reason: 'first_install_incomplete',
+          prior_boot_step: last?.step, prior_boot_step_status: last?.status,
+        })
+      }
       if (!initial || initial.phase !== 'prepared') return invalid()
       const handoff = upgrade.read()
       if (handoff && handoff.initial_install_sha256 !== executionInstallDigest(initial)) return invalid()

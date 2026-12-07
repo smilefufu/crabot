@@ -82,6 +82,8 @@ describe.skipIf(!process.getuid)('finite platform first-install records', () => 
     await expect(prepareExecutionPlatform(f.journal(), f.driver, f.assertOwner)).rejects.toMatchObject({
       code: 'CRABOT_EXECUTION_INSTALL_UNVERIFIED',
       install_reason: 'incomplete_install_from_another_boot',
+      prior_boot_step: 'state',
+      prior_boot_step_status: 'dispatching',
     })
     expect(f.driver.apply).not.toHaveBeenCalled()
     expect(fs.readFileSync(f.file)).toEqual(original)
