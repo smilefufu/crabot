@@ -1,5 +1,28 @@
 # Crabot 项目进度
 
+### v2026.12.7.1 / 0.9.0-rc.2 桌面预览版（2026-12-07，Windows + macOS 已公开发包与 CDN 同步）
+
+- [发布页](https://github.com/smilefufu/crabot/releases/tag/v2026.12.7.1)（标题：`Crabot v2026.12.7.1 (Desktop 0.9.0-rc.2)`，`make_latest: false`；`Latest` 仍保持为 [v2026.12.4.1](https://github.com/smilefufu/crabot/releases/tag/v2026.12.4.1) 供 Linux/CLI 入口），源码固定 `542ff3a51cb4800cebfa5271ebb342f8f4a91470`，收录 PR #283（`wowpy`）与 PR #284（桌面端端口回退与启动诊断）。
+- 附件共 7 个（3 平台桌面安装包 + 3 份 `.sha256` 校验文件 + [0.9.0-rc.2-verification.json](https://github.com/smilefufu/crabot/releases/download/v2026.12.7.1/0.9.0-rc.2-verification.json)）：
+  - `mac-arm`（`Crabot-0.9.0-rc.2-mac-arm64-candidate.dmg`，`528875250` B，sha256 `42241f0761cbd6af5b72b595f90039666946903cab1fefa65ec33ab553b17d00`）→ 原生 CI [47820439702](https://github.com/smilefufu/crabot/actions/runs/47820439702) 通过；
+  - `mac-intel`（`Crabot-0.9.0-rc.2-mac-x64-candidate.dmg`，`555184627` B，sha256 `a7cf30e8e34f72c97a6937317f4e4e51910be194d6afc242dac82bcaa7d540cf`）→ 原生 CI [47820450128](https://github.com/smilefufu/crabot/actions/runs/47820450128) 通过；
+  - `win`（`Crabot-0.9.0-rc.2-win-x64-offline-candidate.exe`，`553196723` B，sha256 `69bf80a4445b72179700bc16448cc43388b73a03489a2defcefb31611e611b7b`）→ 原生 CI [47820461954](https://github.com/smilefufu/crabot/actions/runs/47820461954)（含实机 EXE 安装验证）通过；
+  - 归档校验 run [47826572169](https://github.com/smilefufu/crabot/actions/runs/47826572169) 通过；tag 发布触发的冗余 `release.yml`（[47827436409](https://github.com/smilefufu/crabot/actions/runs/47827436409)）已即时取消，发布编排保留在 `origin/release/verify-v2026.12.7.1`。
+- 国内镜像与官网下载页同步完成：3 个安装包均已上传 `cdn.wowpy.cn` 并通过回源流式全量 SHA-256 校验；`https://crab.vongcloud.com/download-assets/releases.json`（release `20261207-0.9.0-rc.2`）原子切流上线，首页、下载页及全部 6 条 GitHub / CDN 链接均实测 HTTP 200 且 `Content-Length` 一致。仍为未签名预览版（`release_signed: false`）。
+
+### 桌面端受管回环 Web 端口回退、启动失败收口与访问地址展示（2026-12-07，PR #284，已合并并随 v2026.12.7.1 发布）
+
+- 对应 Windows 11 `0.9.0-rc.1` 首次启动时 `admin-web` 监听 `127.0.0.1:3000` 遇到 `listen EACCES` 退出、MM 滞留后台并导致 GUI 陷入 `DESKTOP_UNAVAILABLE` 循环的问题（merge `542ff3a5`，spec `2026-12-07-desktop-web-port-fallback-design.md`，`protocol-desktop.md` v1.14.2 §3.1 / §3.3）：
+  1. 新增 `scripts/lib/web-port.mjs`，仅当 `desktop-managed.json` 存在、回环地址、未显式指定 `CRABOT_ADMIN_WEB_PORT`、`OFFSET === 0`、非 `dev` 且非 `system` 时按 `3000 → 18300..18309 → 0` 自动避让，并移除 `start-core.mjs` 过时的 `19000` TCP 探测，纳入 `verify-release-payload.mjs` 校验清单；
+  2. 运行期 `instance-runtime.json` 新增可选 `web_port`（不写回配置），供 `status.mjs` / `check.mjs` 展示与探活当前端口（对齐运行期 `mm_port` 并修复 `check.mjs` 无 `CRABOT_PORT_OFFSET` 时缺 `{ homeDir }` 异常）；
+  3. `launchBackgroundCore` 在 `admin-web` 进入终态 `error` / `schema_mismatch` 时快速失败并经同代际校验调用 `stopInstance` 精确收口，`DesktopController` 区分 `CRABOT_PORT_BUSY`（含 `EACCES` 提示）、`CRABOT_PORT_INVALID` 与 `CRABOT_START_FAILED`；
+  4. `crabot-admin` 与 `desktop-session-client.mjs` 对 `DESKTOP_UNAVAILABLE` 记录脱敏错误码；`ChangePasswordDialog.tsx` 在桌面就绪态展示当前 `admin_url` 及复制/打开按钮。
+- 验证：Node 定向 54 通过 / 1 Windows 跳过，`crabot-admin`、`crabot-admin/web`（3/3 + build）及 `crabot-desktop`（57/57 + build）通过；PR #284 获 `@claude` Approve（含 `REACHEDRUNNING` 瞬间崩溃遇 MM 退避窗口与 TOCTOU 两条非阻塞理论项记 follow-up）；完整的「桌面端默认关闭 WebUI 与设置页显式开关」留待独立 follow-up spec。
+
+### 小栖科技（`wowpy`）预设供应商与默认上下文支持（2026-12-07，PR #283，已合并并随 v2026.12.7.1 发布）
+
+- 新增内置 `wowpy`（小栖科技）预设供应商（merge `5f4c32c7`，spec `2026-12-07-wowpy-preset-vendor-design.md`）：OpenAI 格式、`https://token.wowpy.cn/v1`、`/models` 自动拉取、`500K` 默认上下文回退（允许被 API / 目录 / 用户配置覆盖）、DeepSeek 及主流多模态模型 vision 提示、与 128×128 品牌 Logo；不设 `default_models`，无效 key 明确报错。
+
 ### Builtin Worker `Bash` 后台卫生治理与 Windows MSYS2 精确回收（2026-12-06，PR #282，已合并，未部署）
 
 - 对应 `192.168.28.250` 实测残留上百个 `bash.exe`/`tail.exe`/`grep.exe`/`find.exe` 与全盘扫描问题（merge `8f0d08be`，spec `2026-12-06-builtin-bash-bg-governance-design.md`，protocol v3.23.13 §7.2，与 Execution Safety / Sandbox 职责正交）：
