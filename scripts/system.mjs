@@ -69,6 +69,10 @@ try {
     }
     if (maintenance) {
       const job = store.read(store.file(maintenance.id), true)
+      if (job?.plan?.execution_handoff && job.progress?.error) {
+        console.log(job.progress.error.message)
+        process.exitCode = 1
+      }
       for (const row of job?.progress?.results ?? []) console.log(row.user + '\t' + row.state + (row.message || row.error?.message ? '：' + (row.message ?? row.error.message) : ''))
       if (maintenance.unsettled.length) console.log('结果未知用户UID：' + maintenance.unsettled.join(', ') + '；保留维护保护，未自动重试。')
     }

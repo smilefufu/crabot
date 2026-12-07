@@ -9,6 +9,7 @@ import { prepareDownloadedCliPayload } from './cli-release-preparation.mjs'
 import { verifyCoreRelease } from './core-release.mjs'
 import { planSystemUpgrade } from './system-upgrade.mjs'
 import { submitSystemOperation } from './system-job-client.mjs'
+import { previewSystemExecutionUpgrade } from './system-execution-upgrade.mjs'
 
 export async function runSystemUpgradeCli({ root, yes, logger }) {
   const registry = new SystemRegistry(); registry.authority()
@@ -31,7 +32,8 @@ export async function runSystemUpgradeCli({ root, yes, logger }) {
     if (preview?.preflighted !== true) throw systemError('本人范围预检没有返回成功结果，未进入维护。')
     instances.push({ entry, observation: await runSystemUser(entry, { root, action: 'inspect' }) })
   }
-  const plan = planSystemUpgrade({ installRoot: source.root, source: deployment.source, target: deployment.target, instances })
+  const executionHandoff = await previewSystemExecutionUpgrade(deployment)
+  const plan = planSystemUpgrade({ installRoot: source.root, source: deployment.source, target: deployment.target, instances, executionHandoff })
   logger.info('共享升级 ' + current.version + ' → ' + prepared.version + '；' + instances.length + '个用户，仅备份实际迁移的配置/数据库，恢复材料保存在各自数据目录内。')
   for (const item of instances) logger.info(item.entry.user + '\t' + item.observation.state + '\t' + (item.observation.state === 'running' ? '短暂停机后恢复' : '保持停止'))
   if (!yes) {

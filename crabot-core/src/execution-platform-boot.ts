@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { assertExecutionInstallBinding, assertExecutionInstallFacts, type ExecutionInstallBinding, type ExecutionInstallFacts,
   type ExecutionPlatformInstallJournal, type ExecutionPlatformInstallRecord } from './execution-platform-install.js'
 import { ExecutionPlatformRecordFile } from './execution-platform-record-file.js'
+import { executionInstallDigest } from './execution-platform-upgrade.js'
 
 export const executionBootRecoveryFile = '/var/lib/crabot-execution/boot-recovery.json'
 export const executionBootSteps = ['runtime_directories', 'host_network', 'platform_parent', 'infrastructure_parent', 'helpers_parent',
@@ -37,7 +38,7 @@ interface BootDriver {
   observe(step: ExecutionBootStep, context: ExecutionBootContext, original?: ExecutionInstallFacts): Promise<ExecutionInstallFacts | null>
 }
 
-const digest = (value: ExecutionPlatformInstallRecord) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+type InstallReader = Pick<ExecutionPlatformInstallJournal, 'read'>
 const uuid = (value: unknown): boolean => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value)
 const invalid = (): never => {
   throw Object.assign(new Error('整机恢复记录或原设施无法核验，保留原记录。'), { code: 'CRABOT_EXECUTION_BOOT_UNVERIFIED' })
@@ -81,9 +82,16 @@ export class ExecutionPlatformBootJournal {
     this.storage = new ExecutionPlatformRecordFile(file, 262144, assertOwner, decode, invalid)
   }
   read(): BootRecord | null { return this.storage.read() }
-  write(record: BootRecord): void {
+  readForGeneration(first: ExecutionPlatformInstallRecord, sourceBootSha256?: string | null): BootRecord | null {
+    const record = this.read()
+    if (record?.current.phase === 'prepared' && record.initial_install_sha256 !== executionInstallDigest(first)
+      && sourceBootSha256 === bootDigest(record)) return null
+    return record
+  }
+  write(record: BootRecord, sourceBootSha256?: string | null): void {
     this.storage.write(record, (previous, next) => {
-      if (!previous) {
+      if (!previous || previous.current.phase === 'prepared' && previous.initial_install_sha256 !== next.initial_install_sha256
+        && sourceBootSha256 === bootDigest(previous)) {
         if (next.previous !== null || next.current.phase !== 'recovering' || next.current.steps.length !== 0) invalid()
         return
       }
@@ -104,7 +112,11 @@ export class ExecutionPlatformBootJournal {
   }
 }
 
-function firstInstall(journal: ExecutionPlatformInstallJournal, target: ExecutionInstallBinding): ExecutionPlatformInstallRecord {
+export function bootDigest(record: BootRecord): string {
+  return createHash('sha256').update(JSON.stringify(record)).digest('hex')
+}
+
+function firstInstall(journal: InstallReader, target: ExecutionInstallBinding): ExecutionPlatformInstallRecord {
   assertExecutionInstallBinding(target)
   const first = journal.read()
   if (!first || !sameRelease(first.binding, target)) return invalid()
@@ -114,11 +126,11 @@ function firstInstall(journal: ExecutionPlatformInstallJournal, target: Executio
   return first
 }
 function checkOrigin(record: BootRecord, first: ExecutionPlatformInstallRecord): void {
-  if (!sameRelease(record.current.binding, first.binding) || record.initial_install_sha256 !== digest(first)
+  if (!sameRelease(record.current.binding, first.binding) || record.initial_install_sha256 !== executionInstallDigest(first)
     || !record.previous && record.current.source_boot_id !== first.binding.boot_id) invalid()
 }
 
-export function assertExecutionBootPrepared(install: ExecutionPlatformInstallJournal, recovery: ExecutionPlatformBootJournal,
+export function assertExecutionBootPrepared(install: InstallReader, recovery: ExecutionPlatformBootJournal,
   target: ExecutionInstallBinding): ExecutionBootContext | null {
   const first = firstInstall(install, target)
   if (first.binding.boot_id === target.boot_id) return null
@@ -130,19 +142,19 @@ export function assertExecutionBootPrepared(install: ExecutionPlatformInstallJou
 }
 
 /** Runs only while holding the same native platform lock as first install and Root. */
-export async function prepareExecutionBoot(install: ExecutionPlatformInstallJournal, recovery: ExecutionPlatformBootJournal,
-  target: ExecutionInstallBinding, driver: BootDriver, assertOwner: () => void): Promise<void> {
+export async function prepareExecutionBoot(install: InstallReader, recovery: ExecutionPlatformBootJournal,
+  target: ExecutionInstallBinding, driver: BootDriver, assertOwner: () => void, sourceBootSha256?: string | null): Promise<void> {
   assertOwner()
   target = structuredClone(target)
   const first = firstInstall(install, target)
   if (first.binding.boot_id === target.boot_id) return
-  const original = recovery.read()
+  const original = recovery.readForGeneration(first, sourceBootSha256)
   if (original) checkOrigin(original, first)
   if (original?.previous?.binding.boot_id === target.boot_id) return invalid()
   if (original && original.current.binding.boot_id !== target.boot_id && original.current.phase !== 'prepared') return invalid()
   const resuming = original?.current.binding.boot_id === target.boot_id
   const record: BootRecord = resuming ? original! : {
-    version: 1, initial_install_sha256: digest(first), previous: original?.current ?? null,
+    version: 1, initial_install_sha256: executionInstallDigest(first), previous: original?.current ?? null,
     current: { operation_id: randomUUID(), binding: target, source_boot_id: original?.current.binding.boot_id ?? first.binding.boot_id,
       phase: 'recovering', steps: [] },
   }
@@ -150,11 +162,11 @@ export async function prepareExecutionBoot(install: ExecutionPlatformInstallJour
   const context = () => ({ operation_id: current.operation_id, binding: { ...current.binding }, source_boot_id: current.source_boot_id })
   const verifyOwner = () => {
     assertOwner()
-    if (digest(firstInstall(install, target)) !== record.initial_install_sha256) invalid()
+    if (executionInstallDigest(firstInstall(install, target)) !== record.initial_install_sha256) invalid()
     recovery.read()
   }
   await driver.preflight(context());verifyOwner()
-  if (!resuming) recovery.write(record)
+  if (!resuming) recovery.write(record, sourceBootSha256)
   for (const [index, step] of executionBootSteps.entries()) {
     let originalStep = current.steps[index]
     if (!originalStep) {

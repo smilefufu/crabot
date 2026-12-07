@@ -15,6 +15,7 @@ import { currentExecutionImageArch, parseExecutionImages } from './execution-ima
 import { assertExecutionHostMountNamespace, parseExecutionHostNamespace, readExecutionHostNamespace } from './execution-host-namespace.mjs'
 import { proveBootInventory } from './execution-boot-backend.mjs'
 import { activeExecutionBootInvocation, executionManagerState } from './execution-systemd-boot.mjs'
+import { coordinatorUnit } from './system-coordinator.mjs'
 
 const state = '/var/lib/crabot-execution', base = '/crabot.slice/crabot-execution.slice'
 const bootInventoryFile = '/run/crabot-execution-domains/boot-inventory.json', bootInventoryMaximum = 1048576
@@ -133,6 +134,29 @@ export async function waitForExecutionControlPublication(open, assertCurrent, {
   }
 }
 
+export function assertExecutionHostReserve(profile, reserve) {
+  const memory = fs.existsSync('/sys/fs/cgroup/memory.max') ? read('/sys/fs/cgroup/memory.max', 64, false).toString().trim() : 'max'
+  const effectiveMemory = memory === 'max' ? os.totalmem() : Math.min(os.totalmem(), Number(memory))
+  // The boot helper itself has a CPU quota. Host reserve is measured at the platform root, not in that helper.
+  const cpuSet = '/sys/fs/cgroup/cpuset.cpus.effective'
+  let effectiveCpu = executionHostCpuCount(read(fs.existsSync(cpuSet) ? cpuSet : '/sys/devices/system/cpu/online', 32768, false).toString()) * 1000000000
+  if (fs.existsSync('/sys/fs/cgroup/cpu.max')) {
+    const values = read('/sys/fs/cgroup/cpu.max', 128, false).toString().trim().split(' ')
+    if (values[0] !== 'max') {
+      if (values.length !== 2 || !values.every(v => /^[1-9][0-9]*$/.test(v))) fail('host_reserve_unverified')
+      effectiveCpu = Math.min(effectiveCpu, Math.floor(Number(values[0]) / Number(values[1]) * 1000000000))
+    }
+  }
+  let effectivePids = Math.min(Number(read('/proc/sys/kernel/pid_max', 64, false).toString().trim()), Number(read('/proc/sys/kernel/threads-max', 64, false).toString().trim()))
+  if (fs.existsSync('/sys/fs/cgroup/pids.max')) {
+    const value = read('/sys/fs/cgroup/pids.max', 64, false).toString().trim()
+    if (value !== 'max') effectivePids = Math.min(effectivePids, Number(value))
+  }
+  if (!Number.isSafeInteger(effectiveMemory) || !Number.isSafeInteger(effectiveCpu) || !Number.isSafeInteger(effectivePids)
+    || profile.platform.memory_bytes + reserve.memory_bytes > effectiveMemory
+    || profile.platform.nano_cpus + reserve.nano_cpus > effectiveCpu || profile.platform.pids + reserve.pids > effectivePids) fail('host_reserve_insufficient')
+}
+
 function stat(file) {
   const s = fs.statSync(file, { bigint: true })
   return { dev: s.dev.toString(), inode: s.ino.toString() }
@@ -148,7 +172,13 @@ export async function recoverInstalledExecutionPlatform(root, installed, recover
   return prepareFixedExecutionPlatform(root, installed, recoverInstances)
 }
 
-async function prepareFixedExecutionPlatform(root, installed, recoverInstances) {
+export async function handoffInstalledExecutionPlatform(upgrade) {
+  upgrade.assertJob()
+  const installed = await verifySystemExecutionInstallation(upgrade.target.root)
+  return prepareFixedExecutionPlatform(upgrade.target.root, installed, undefined, upgrade)
+}
+
+async function prepareFixedExecutionPlatform(root, installed, recoverInstances, upgrade) {
   if (process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0) fail()
   assertExecutionHostMountNamespace()
   const [{ default: native }, { acquireExecutionPlatformOwner }, { ExecutionPlatformInstallJournal, executionInstallFile, prepareExecutionPlatform },
@@ -168,9 +198,10 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances) 
   const python = fs.realpathSync(path.join(runtime.pythonHome, 'bin/python3.12'))
   const units = renderLinuxExecutionUnits(root, profile, python), registry = new SystemRegistry()
   const binding = { core_id: installed.core_id, profile_sha256: digest(profileBytes), boot_id: read('/proc/sys/kernel/random/boot_id', 64, false).toString().trim() }
-  let owner, stage = 'preflight'
+  let owner, bootCoordinator, stage = 'preflight'
   const assert = () => {
     owner?.assertOwner()
+    if (bootCoordinator && !isDeepStrictEqual(bootCoordinator, native.inspectProcess(bootCoordinator.pid))) fail('maintenance_unverified')
     assertExecutionHostMountNamespace()
     if (location.assertSelectedCli(root)?.id !== binding.core_id || !read(path.join(root, 'execution-profile.json'), 32768, false).equals(profileBytes)
       || !read(path.join(imagesPath, 'manifest.json'), 8192, false).equals(imageBytes)
@@ -226,17 +257,26 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances) 
     for (const kind of Object.keys(names)) value[kind] = { ...role(kind), identity: await parentFacts(kind), max_descendants: counts[kind] }
     return value
   }
-  const replace = (file, data, original, maximum) => {
+  const replace = (file, data, original, maximum, mode = 0o600) => {
     assert()
-    if (!read(file, maximum).equals(original)) fail('boot_persistent_state_unverified')
+    if (!read(file, maximum, mode === 0o600).equals(original)) fail('boot_persistent_state_unverified')
     const temporary = file + '.boot-tmp'
-    create(temporary, data)
+    create(temporary, data, mode)
     assert()
-    if (!read(file, maximum).equals(original)) fail('boot_persistent_state_unverified')
+    if (!read(file, maximum, mode === 0o600).equals(original)) fail('boot_persistent_state_unverified')
     fs.renameSync(temporary, file)
     const parent = fs.openSync(path.dirname(file), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW)
     try { fs.fsyncSync(parent) } finally { fs.closeSync(parent) }
   }
+  const daemonConfig = releaseRoot => ({ hosts: ['unix:///run/crabot-execution-engine/engine.sock'], 'data-root': state + '/engine-data',
+    'exec-root': '/run/crabot-execution-engine/exec', pidfile: '/run/crabot-execution-engine/engine.pid', 'storage-driver': 'overlay2',
+    'exec-opts': ['native.cgroupdriver=systemd'], 'cgroup-parent': names.infrastructure, 'userland-proxy-path': path.join(releaseRoot, '.execution-runtime/bin/docker-proxy'),
+    features: { 'containerd-snapshotter': false }, 'log-driver': 'local', 'log-opts': { 'max-size': '10m', 'max-file': '3' } })
+  const serverConfig = (images, key) => '[server]\nhost="127.0.0.1"\nport=18011\napi_key=' + JSON.stringify(key)
+    + '\n[runtime]\ntype="docker"\nexecd_image=' + JSON.stringify(images.images.execd.id)
+    + '\n[docker]\nnetwork_mode="bridge"\npublish_host="127.0.0.1"\nno_new_privileges=true\npids_limit=128\n[storage]\nallowed_host_paths='
+    + JSON.stringify(['/run/crabot-execution-workspaces', '/run/crabot-execution-domains']) + '\n[store]\ntype="sqlite"\npath='
+    + JSON.stringify(state + '/opensandbox.sqlite') + '\n[log]\nlevel="WARNING"\n[egress]\nimage=' + JSON.stringify(images.images.egress.id) + '\nmode="dns+nft"\n'
   const bindHostNetwork = async originalMetadata => {
     const namespace = fs.openSync('/proc/1/ns/net', fs.constants.O_RDONLY)
     try {
@@ -356,17 +396,10 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances) 
       for (const name of ['plans', 'provision-results', 'engine-data', 'uplink-etc', 'uplink-run']) directory(state + '/' + name, name === 'uplink-etc' ? 0o755 : name === 'uplink-run' ? 0o555 : 0o700)
       for (const [target, mode] of runtimeDirectories) directory(target, mode)
       const key = JSON.parse(read(state + '/platform-key.json', 1024).toString()).api_key
-      create(state + '/daemon.json', { hosts: ['unix:///run/crabot-execution-engine/engine.sock'], 'data-root': state + '/engine-data',
-        'exec-root': '/run/crabot-execution-engine/exec', pidfile: '/run/crabot-execution-engine/engine.pid', 'storage-driver': 'overlay2',
-        'exec-opts': ['native.cgroupdriver=systemd'], 'cgroup-parent': names.infrastructure, 'userland-proxy-path': path.join(root, '.execution-runtime/bin/docker-proxy'),
-        features: { 'containerd-snapshotter': false }, 'log-driver': 'local', 'log-opts': { 'max-size': '10m', 'max-file': '3' } })
+      create(state + '/daemon.json', daemonConfig(root))
       create(state + '/platform.json', { version: 1, docker_host: 'unix:///run/crabot-execution-engine/engine.sock', plans_directory: state + '/plans',
         object_capacity_file: state + '/object-capacity.json', infrastructure: { ...role('infrastructure'), ...profile.sandbox_infrastructure } })
-      create(state + '/server.toml', '[server]\nhost="127.0.0.1"\nport=18011\napi_key=' + JSON.stringify(key)
-        + '\n[runtime]\ntype="docker"\nexecd_image=' + JSON.stringify(imageSet.images.execd.id)
-        + '\n[docker]\nnetwork_mode="bridge"\npublish_host="127.0.0.1"\nno_new_privileges=true\npids_limit=128\n[storage]\nallowed_host_paths='
-        + JSON.stringify(['/run/crabot-execution-workspaces', '/run/crabot-execution-domains']) + '\n[store]\ntype="sqlite"\npath=' + JSON.stringify(state + '/opensandbox.sqlite')
-        + '\n[log]\nlevel="WARNING"\n[egress]\nimage=' + JSON.stringify(imageSet.images.egress.id) + '\nmode="dns+nft"\n')
+      create(state + '/server.toml', serverConfig(imageSet, key))
       create(state + '/uplink-etc/resolv.conf', 'nameserver 10.0.2.3\n', 0o444)
       await bindHostNetwork()
     } else if (step === 'units') {
@@ -407,34 +440,14 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances) 
     if ((await verifySystemExecutionInstallation(root)).core_id !== installed.core_id || profile.arch !== currentExecutionImageArch()) fail()
     if (!fs.existsSync('/run/systemd/system') || fs.statfsSync('/sys/fs/cgroup', { bigint: true }).type !== 0x63677270n) fail('systemd_cgroup_unavailable')
     registry.authority();const entries = registry.read()
-    if (!recoverInstances && entries.length) {
+    if (!recoverInstances && !upgrade && entries.length) {
       for (const entry of entries) registry.verifyAccount(entry)
       const store = new SystemOperationStore(registry), m = store.maintenance(), job = m && store.read(store.file(m.id), true)
       if (!job || !['upgrade', 'conversion'].includes(job.plan.kind) || job.boot_id !== binding.boot_id
         || job.plan.target.id !== installed.core_id || job.progress?.results.length !== entries.length
         || job.progress.results.some(row => row.stopped !== true || row.state === 'unknown')) fail('maintenance_unverified')
     }
-    const reserve = imageSet.host_reserve
-    const memory = fs.existsSync('/sys/fs/cgroup/memory.max') ? read('/sys/fs/cgroup/memory.max', 64, false).toString().trim() : 'max'
-    const effectiveMemory = memory === 'max' ? os.totalmem() : Math.min(os.totalmem(), Number(memory))
-    // The boot helper itself has a CPU quota. Host reserve is measured at the platform root, not in that helper.
-    const cpuSet = '/sys/fs/cgroup/cpuset.cpus.effective'
-    let effectiveCpu = executionHostCpuCount(read(fs.existsSync(cpuSet) ? cpuSet : '/sys/devices/system/cpu/online', 32768, false).toString()) * 1000000000
-    if (fs.existsSync('/sys/fs/cgroup/cpu.max')) {
-      const values = read('/sys/fs/cgroup/cpu.max', 128, false).toString().trim().split(' ')
-      if (values[0] !== 'max') {
-        if (values.length !== 2 || !values.every(v => /^[1-9][0-9]*$/.test(v))) fail('host_reserve_unverified')
-        effectiveCpu = Math.min(effectiveCpu, Math.floor(Number(values[0]) / Number(values[1]) * 1000000000))
-      }
-    }
-    let effectivePids = Math.min(Number(read('/proc/sys/kernel/pid_max', 64, false).toString().trim()), Number(read('/proc/sys/kernel/threads-max', 64, false).toString().trim()))
-    if (fs.existsSync('/sys/fs/cgroup/pids.max')) {
-      const value = read('/sys/fs/cgroup/pids.max', 64, false).toString().trim()
-      if (value !== 'max') effectivePids = Math.min(effectivePids, Number(value))
-    }
-    if (!Number.isSafeInteger(effectiveMemory) || !Number.isSafeInteger(effectiveCpu) || !Number.isSafeInteger(effectivePids)
-      || profile.platform.memory_bytes + reserve.memory_bytes > effectiveMemory
-      || profile.platform.nano_cpus + reserve.nano_cpus > effectiveCpu || profile.platform.pids + reserve.pids > effectivePids) fail('host_reserve_insufficient')
+    assertExecutionHostReserve(profile, imageSet.host_reserve)
     for (const file of ['/usr/bin/systemctl', '/usr/bin/busctl', '/usr/bin/sleep', '/usr/bin/getent', '/usr/bin/mount', '/usr/sbin/useradd', '/usr/sbin/apparmor_parser']) protectedPath(file, false)
     // iproute2 may install the fixed system command as a root-owned symlink.
     protectedPath(fs.realpathSync('/usr/sbin/ip'), false)
@@ -446,10 +459,14 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances) 
     }
     assert();return binding
   }
-  const restoreBoot = async install => {
+  const restoreBoot = async first => {
     const { ExecutionPlatformBootJournal, executionBootRecoveryFile, prepareExecutionBoot } = await import('../../crabot-core/dist/execution-platform-boot.js')
+    const { activeExecutionPlatformInstall, ExecutionPlatformUpgradeJournal, executionPlatformUpgradeFile } = await import('../../crabot-core/dist/execution-platform-upgrade.js')
     const recovery = new ExecutionPlatformBootJournal(executionBootRecoveryFile, assert)
-    const initial = install.read(), progress = recovery.read()
+    const upgrade = new ExecutionPlatformUpgradeJournal(executionPlatformUpgradeFile, assert)
+    const install = activeExecutionPlatformInstall(first, upgrade, binding), initial = install.read()
+    const sourceBootSha256 = upgrade.read()?.source_boot_sha256
+    const progress = recovery.readForGeneration(initial, sourceBootSha256)
     const current = progress?.current.binding.boot_id === binding.boot_id ? progress.current : null
     const predecessor = current ? progress.previous : progress?.current
     const step = (record, name) => record?.steps.find(item => item.step === name)
@@ -460,8 +477,15 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances) 
     const blockedAccounts = () => {
       const operations = new SystemOperationStore(registry), maintenance = operations.maintenance()
       if (!maintenance || maintenance.phase === 'completed' && maintenance.unsettled.length === 0) return []
-      if (!['start', 'stop', 'restart'].includes(maintenance.operation)) fail('maintenance_unverified')
       const job = operations.read(operations.file(maintenance.id), true)
+      if (maintenance.operation === 'upgrade') {
+        if (!bootCoordinator || job?.plan?.kind !== 'upgrade' || job.plan.id !== upgrade.read()?.target.operation_id
+          || job.plan.target.id !== binding.core_id || job.progress?.stage !== 'platform_target_boot_recovery'
+          || job.boot_id !== binding.boot_id || maintenance.boot_id !== binding.boot_id || maintenance.phase !== 'running'
+          || !maintenance.recovery_id || job.recovery?.id !== maintenance.recovery_id) fail('maintenance_unverified')
+        return []
+      }
+      if (!['start', 'stop', 'restart'].includes(maintenance.operation)) fail('maintenance_unverified')
       const targets = Array.isArray(job?.plan?.items) && job.plan.items.map(item => item.entry?.uid)
       if (job?.plan?.id !== maintenance.id || job?.plan?.action !== maintenance.operation || !Array.isArray(targets) || targets.length > controls
         || !targets.every(uid => Number.isSafeInteger(uid) && uid > 0) || !isDeepStrictEqual(targets, maintenance.targets)) fail('maintenance_unverified')
@@ -469,6 +493,15 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances) 
     }
     const bootPreflight = async context => {
       stage = 'boot_preflight';assert()
+      const operations = new SystemOperationStore(registry), maintenance = operations.maintenance()
+      if (maintenance?.operation === 'upgrade' && maintenance.phase === 'running' && maintenance.stage === 'platform_target_boot_recovery') {
+        const job = operations.read(operations.file(maintenance.id), true)
+        if (!job || job.boot_id !== binding.boot_id || job.recovery?.id !== maintenance.recovery_id || !maintenance.recovery_id) fail('maintenance_unverified')
+        const pid = Number(await run('/usr/bin/systemctl', ['show', coordinatorUnit(job), '--property=MainPID', '--value']))
+        bootCoordinator = Number.isSafeInteger(pid) && pid > 1 ? native.inspectProcess(pid) : null
+        if (bootCoordinator?.owner !== '0') fail('maintenance_unverified')
+        blockedAccounts()
+      }
       for (const name of ['state', 'account', 'credentials', 'units']) {
         if (!isDeepStrictEqual(await observe(name), initialFacts(name))) fail('boot_persistent_state_unverified')
       }
@@ -584,8 +617,8 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances) 
         // Shared effects need the original dispatch receipt. The instance verifier owns its own persisted proof.
         return original === undefined && name !== 'instances' && name !== 'backend_images' ? null : bootFacts(name, context)
       },
-    }, assert)
-    if (!current && initial.binding.boot_id !== binding.boot_id && await executionManagerState() === 'starting') {
+    }, assert, sourceBootSha256)
+    if (!bootCoordinator && !current && initial.binding.boot_id !== binding.boot_id && await executionManagerState() === 'starting') {
       const bootUnit = await activeExecutionBootInvocation()
       assert()
       if (bootUnit?.pid === process.pid) {
@@ -594,11 +627,138 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances) 
       }
     }
   }
+  const prepareUpgrade = async first => {
+    const { plan, source, target, assertJob, confirmSourceStopped } = upgrade
+    assertJob();await confirmSourceStopped();assert()
+    if (target.digest !== binding.profile_sha256 || plan.target.id !== binding.core_id) fail('maintenance_unverified')
+    const [{ ExecutionPlatformUpgradeJournal, executionPlatformUpgradeFile, prepareExecutionUpgrade, readExecutionUpgradeLedger,
+      rebindExecutionUpgradeLedger }, { ExecutionPlatformBootJournal, executionBootRecoveryFile, assertExecutionBootPrepared, bootDigest },
+      { installedExecutionProvisioning }] = await Promise.all([
+      import('../../crabot-core/dist/execution-platform-upgrade.js'), import('../../crabot-core/dist/execution-platform-boot.js'),
+      import('../../crabot-core/dist/execution-installed-provisioning.js'),
+    ])
+    const owned = () => { assert();assertJob() }
+    const journal = new ExecutionPlatformUpgradeJournal(executionPlatformUpgradeFile, owned)
+    const boot = new ExecutionPlatformBootJournal(executionBootRecoveryFile, owned)
+    const previous = journal.read(), bootRecord = boot.read(), initial = first.read()
+    const continuing = previous?.target.operation_id === plan.id
+    const original = continuing ? previous.source : previous?.target ?? initial
+    const sourceBinding = { boot_id: binding.boot_id, core_id: plan.source.id, profile_sha256: source.digest }
+    if (original?.binding.core_id !== sourceBinding.core_id || original.binding.profile_sha256 !== sourceBinding.profile_sha256
+      || continuing && previous.target.binding.boot_id !== binding.boot_id) fail('maintenance_unverified')
+    for (const name of ['state', 'account', 'credentials']) {
+      if (!isDeepStrictEqual(await observe(name), original.steps.find(row => row.step === name)?.facts)) fail('boot_persistent_state_unverified')
+    }
+    if (!continuing) {
+      assertExecutionBootPrepared({ read: () => original }, boot, sourceBinding)
+      journal.begin(initial, original, binding, plan.id, bootRecord ? bootDigest(bootRecord) : null)
+    }
+    const instanceProof = async (store, material) => {
+      owned()
+      if (!read('/sys/fs/cgroup' + role('helpers').cgroup_path + '/cgroup.events', 1024, false)
+        .toString().split('\n').includes('populated 0')) fail('maintenance_unverified')
+      const observed = readExecutionUpgradeLedger(store, registry.read(), material.profile, binding.boot_id)
+      const verifier = installedExecutionProvisioning(material.profile, objects(), registry, owned)
+      for (const { plan: account, provision, control, work_slots } of observed) {
+        if (!account.account.enabled) continue
+        const expected = { control, work_slots }
+        const actual = await verifier.observe(account, provision, owned)
+        if (!actual || !isDeepStrictEqual(actual.control, expected.control)
+          || actual.work_slots.some(slot => !expected.work_slots.some(value => isDeepStrictEqual(slot, value)))
+          || actual.work_slots.length !== expected.work_slots.length) fail('maintenance_unverified')
+        for (const slot of [control, ...work_slots]) if (!read('/sys/fs/cgroup' + slot.parent.cgroup_path + '/cgroup.events', 1024, false)
+          .toString().split('\n').includes('populated 0')) fail('maintenance_unverified')
+      }
+      owned()
+      return observed
+    }
+    const credentials = JSON.parse(read(state + '/platform-key.json', 1024).toString())
+    if (credentials.version !== 1 || !/^[a-f0-9]{64}$/.test(credentials.api_key)) fail()
+    const currentConfig = { 'daemon.json': JSON.stringify(daemonConfig(root)) + '\n',
+      'server.toml': serverConfig(imageSet, credentials.api_key) }
+    const oldConfig = { 'daemon.json': JSON.stringify(daemonConfig(source.root)) + '\n',
+      'server.toml': serverConfig(source.images, credentials.api_key) }
+    const oldUnits = Object.fromEntries(Object.entries(source.units).map(([kind, text]) => [executionUnitNames[kind], text]))
+    oldUnits[executionBootUnitName] = source.boot
+    const oldInventory = bootRecord?.current.steps.find(row => row.step === 'backend_images')?.facts?.inventory_record_sha256
+    const changeConfig = async () => {
+      readExecutionHostNamespace(sourceBinding)
+      for (const [name, content] of Object.entries(oldConfig)) {
+        if (read(state + '/' + name, 32768).toString() !== content) fail('boot_persistent_state_unverified')
+      }
+      for (const [name, content] of Object.entries(oldUnits)) {
+        if (read('/etc/systemd/system/' + name, 32768, false).toString() !== content) fail('platform_unit_conflict')
+      }
+      if (await docker(['ps', '--all', '--no-trunc', '--format', '{{.ID}}'])) fail('boot_backend_unverified')
+      for (const kind of ['server', 'uplink', 'engine']) {
+        const name = executionUnitNames[kind], before = await show(name)
+        if (read('/etc/systemd/system/' + name, 32768, false).toString() !== oldUnits[name]
+          || !before.ControlGroup || !/^[1-9][0-9]*$/.test(before.MainPID)) fail('service_unverified')
+        const originalPeer = native.inspectProcess(Number(before.MainPID))
+        if (!originalPeer) fail('service_unverified')
+        await run('/usr/bin/systemctl', ['stop', name], 95000)
+        const after = await show(name), events = '/sys/fs/cgroup' + before.ControlGroup + '/cgroup.events'
+        if (after.MainPID !== '0' || isDeepStrictEqual(originalPeer, native.inspectProcess(originalPeer.pid))
+          || !absent(events) && !read(events, 1024, false).toString().split('\n').includes('populated 0')) fail('service_unverified')
+      }
+      if (!absent(bootInventoryFile)) {
+        if (digest(read(bootInventoryFile, bootInventoryMaximum)) !== oldInventory) fail('boot_backend_unverified')
+        owned();fs.unlinkSync(bootInventoryFile)
+      }
+      const metadata = state + '/host-netns.json', originalMetadata = read(metadata, 1024)
+      const network = readExecutionHostNamespace(sourceBinding)
+      replace(metadata, { ...network, ...binding }, originalMetadata, 1024)
+      for (const [name, content] of Object.entries(currentConfig)) {
+        if (content !== oldConfig[name]) replace(state + '/' + name, content, Buffer.from(oldConfig[name]), 32768)
+      }
+    }
+    const engineBefore = original.steps.find(row => row.step === 'engine')?.facts
+    const checkUpgradeStep = async step => {
+      stage = step;owned()
+      if (step === 'state') {
+        const store = new ExecutionPlatformState(state, profile.state_limits, owned, true)
+        try { await instanceProof(store, target) } finally { store.close() }
+      } else if (step === 'configuration') {
+        for (const [name, content] of Object.entries(currentConfig)) {
+          if (read(state + '/' + name, 32768).toString() !== content) fail('boot_persistent_state_unverified')
+        }
+      } else if (step === 'engine') {
+        const current = engineStorage()
+        if (!engineBefore || Object.keys(current).some(key => current[key] !== engineBefore[key])) fail('boot_engine_storage_unverified')
+      }
+      return observe(step)
+    }
+    await prepareExecutionUpgrade(journal, plan.id, binding, {
+      apply: async step => {
+        stage = step;owned()
+        if (step === 'state') {
+          const store = new ExecutionPlatformState(state, source.profile.state_limits, owned)
+          try { rebindExecutionUpgradeLedger(store, await instanceProof(store, source), profile) } finally { store.close() }
+        } else if (step === 'configuration') {
+          await changeConfig()
+        } else if (step === 'units') {
+          for (const [name, content] of Object.entries(oldUnits)) {
+            const file = '/etc/systemd/system/' + name
+            if (read(file, 32768, false).toString() !== content) fail('platform_unit_conflict')
+            if (definitions[name] !== content) replace(file, definitions[name], Buffer.from(content), 32768, 0o644)
+          }
+          await run('/usr/bin/systemctl', ['daemon-reload'])
+        } else if (['security_policy', 'engine', 'images', 'uplink', 'server'].includes(step)) {
+          await apply(step)
+        }
+      },
+      observe: checkUpgradeStep,
+    }, owned)
+  }
   try {
     await preflight()
     directory('/run/crabot-execution-control', 0o755)
     owner = acquireExecutionPlatformOwner(native)
     const journal = new ExecutionPlatformInstallJournal(executionInstallFile, assert)
+    if (upgrade) {
+      await prepareUpgrade(journal)
+      return
+    }
     const result = recoverInstances ? await restoreBoot(journal) : await prepareExecutionPlatform(journal, { preflight, assertFresh: async () => {
       if (!absent(state)) fail('original_state_without_install_record')
       for (const name of Object.keys(definitions)) if (!absent('/etc/systemd/system/' + name)

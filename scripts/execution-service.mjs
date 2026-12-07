@@ -19,11 +19,13 @@ try {
   const python = fs.realpathSync(path.join(runtime.pythonHome, 'bin/python3.12'))
   stage = 'load_fixed_components'
   const [{ default: native }, { SystemRegistry, resolveLinuxAccount }, { assertExecutionStartupAvailable },
-    { listenExecutionServices }, { createInstalledLinuxExecutionServices }, { ExecutionPlatformInstallJournal, executionInstallFile, assertExecutionPlatformPrepared },
+    { listenExecutionServices }, { createInstalledLinuxExecutionServices }, { ExecutionPlatformInstallJournal, executionInstallFile },
+    { activeExecutionPlatformInstall, ExecutionPlatformUpgradeJournal, executionPlatformUpgradeFile },
     { ExecutionPlatformBootJournal, executionBootRecoveryFile, assertExecutionBootPrepared }] = await Promise.all([
     import('./lib/process-identity.cjs'), import('./lib/system-registry.mjs'), import('./lib/system-execution-control.mjs'),
     import('../crabot-core/dist/execution-service-listener.js'), import('../crabot-core/dist/execution-installed-runtime.js'),
     import('../crabot-core/dist/execution-platform-install.js'),
+    import('../crabot-core/dist/execution-platform-upgrade.js'),
     import('../crabot-core/dist/execution-platform-boot.js'),
   ])
   const registry = new SystemRegistry(), uplink = resolveLinuxAccount('crabot-execution-uplink')
@@ -31,18 +33,20 @@ try {
   stage = 'recover_original_platform'
   const service = await listenExecutionServices(native, (generation, assertOwner) => {
     stage = 'verify_first_install'
-    const install = new ExecutionPlatformInstallJournal(executionInstallFile, assertOwner)
+    const first = new ExecutionPlatformInstallJournal(executionInstallFile, assertOwner)
+    const handoff = new ExecutionPlatformUpgradeJournal(executionPlatformUpgradeFile, assertOwner)
     const binding = {
       core_id: installed.core_id, profile_sha256: createHash('sha256').update(fs.readFileSync(path.join(root, 'execution-profile.json'))).digest('hex'),
       boot_id: fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(),
     }
+    if (handoff.read()) stage = 'verify_platform_handoff'
+    const install = activeExecutionPlatformInstall(first, handoff, binding)
     const original = install.read()
     let boot
-    if (original?.phase === 'prepared' && original.binding.core_id === binding.core_id
-      && original.binding.profile_sha256 === binding.profile_sha256 && original.binding.boot_id !== binding.boot_id) {
+    if (original.binding.boot_id !== binding.boot_id) {
       stage = 'verify_boot_recovery'
       boot = assertExecutionBootPrepared(install, new ExecutionPlatformBootJournal(executionBootRecoveryFile, assertOwner), binding)
-    } else assertExecutionPlatformPrepared(install, binding)
+    }
     stage = 'recover_original_platform'
     return createInstalledLinuxExecutionServices({ root, core_id: installed.core_id,
       programs: installed.programs, python, native, registry, uplink, boot,
@@ -83,6 +87,7 @@ try {
 } catch (error) {
   const repairs = {
     verify_first_install: '检查原 /var/lib/crabot-execution-install.json 是否 prepared 且匹配本 boot/Core/profile；准备不完整时由管理员执行：' + executionInstallRetry(root) + '；不补造 ready。',
+    verify_platform_handoff: '通过 sudo crabot system status 核对原升级作业的保护交接阶段，再用 sudo crabot system recover <作业 ID> 核验原效果。',
     verify_boot_recovery: '检查 crabot-execution-boot.service 及本次开机的恢复记录。修复可确认的前提后通过固定 boot unit 复验，保留原设施和账本。',
     verify_platform: '检查 Linux real/effective root 与固定受管入口。',
     verify_capacity_profile: '检查当前完整发行的 execution-profile.json、架构及预算覆盖，使用匹配完整安装包修复。',

@@ -2,9 +2,10 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { assertExecutionBootPrepared, ExecutionPlatformBootJournal, executionBootSteps, prepareExecutionBoot,
+import { assertExecutionBootPrepared, bootDigest, ExecutionPlatformBootJournal, executionBootSteps, prepareExecutionBoot,
   type ExecutionBootContext, type ExecutionBootStep } from './execution-platform-boot.js'
-import { ExecutionPlatformInstallJournal, executionInstallSteps, type ExecutionInstallFacts } from './execution-platform-install.js'
+import { ExecutionPlatformInstallJournal, executionInstallSteps, type ExecutionInstallFacts, type ExecutionInstallStep } from './execution-platform-install.js'
+import { activeExecutionPlatformInstall, ExecutionPlatformUpgradeJournal, prepareExecutionUpgrade } from './execution-platform-upgrade.js'
 
 const firstBinding = { boot_id: '10000000-0000-4000-8000-000000000000', core_id: 'a'.repeat(64), profile_sha256: 'b'.repeat(64) }
 const nextBoot = (generation: number) => ({ ...firstBinding, boot_id: '20000000-0000-4000-8000-' + String(generation).padStart(12, '0') })
@@ -41,6 +42,44 @@ function fixture(phase: 'preparing' | 'prepared' = 'prepared') {
 }
 
 describe.skipIf(process.platform === 'win32')('cross-boot recovery receipt', () => {
+  it('only rolls forward to the completed upgrade generation and binds its exact predecessor boot record', async () => {
+    const f = fixture(), first = f.install().read()!
+    const installBytes = fs.readFileSync(f.installPath)
+    await f.run(1)
+    const sourceBoot = bootDigest(f.boot().read()!)
+    const target = { ...nextBoot(1), core_id: 'c'.repeat(64), profile_sha256: 'd'.repeat(64) }
+    const operation = '40000000-0000-4000-8000-000000000000'
+    const upgrade = new ExecutionPlatformUpgradeJournal(path.join(path.dirname(f.installPath), 'upgrade.json'), f.assertOwner)
+    upgrade.begin(first, first, target, operation, sourceBoot)
+    const effective = activeExecutionPlatformInstall(f.install(), upgrade, target)
+    expect(() => effective.read()).toThrow('无法核验')
+    const effects = new Set<ExecutionInstallStep>()
+    const driver = {
+      apply: vi.fn(async (step: ExecutionInstallStep) => {
+        expect(upgrade.read()?.target.steps.at(-1)).toEqual({ step, status: 'dispatching' })
+        expect(effects.has(step)).toBe(false)
+        effects.add(step)
+        if (step === 'images') throw new Error('original reply lost')
+      }),
+      observe: async (step: ExecutionInstallStep) => {
+        expect(effects.has(step)).toBe(true)
+        return { inode: executionInstallSteps.indexOf(step) + 1 }
+      },
+    }
+    await expect(prepareExecutionUpgrade(upgrade, operation, target, driver, f.assertOwner)).rejects.toThrow('reply lost')
+    expect(() => effective.read()).toThrow('无法核验')
+    await prepareExecutionUpgrade(upgrade, operation, target, driver, f.assertOwner)
+    expect(driver.apply.mock.calls.map(([step]) => step)).toEqual(executionInstallSteps)
+    expect(activeExecutionPlatformInstall(f.install(), upgrade, target).read().phase).toBe('prepared')
+    expect(() => activeExecutionPlatformInstall(f.install(), upgrade, firstBinding).read()).toThrow('无法核验')
+    expect(fs.readFileSync(f.installPath)).toEqual(installBytes)
+    const targetBoot = { ...target, boot_id: nextBoot(2).boot_id }
+    await expect(prepareExecutionBoot(effective, f.boot(), targetBoot, f.driver, f.assertOwner, '0'.repeat(64))).rejects.toThrow('无法核验')
+    await prepareExecutionBoot(effective, f.boot(), targetBoot, f.driver, f.assertOwner, sourceBoot)
+    expect(f.boot().read()!.current.source_boot_id).toBe(target.boot_id)
+    expect(() => assertExecutionBootPrepared(effective, f.boot(), targetBoot)).not.toThrow()
+  })
+
   it('uses the original same-boot preparation and requires new proof for another boot', async () => {
     const f = fixture()
     expect(() => assertExecutionBootPrepared(f.install(), f.boot(), firstBinding)).not.toThrow()

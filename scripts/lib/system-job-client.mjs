@@ -9,6 +9,10 @@ const options = { env: { PATH: '/usr/sbin:/usr/bin:/sbin:/bin', LANG: 'C.UTF-8' 
 export function systemOperationStage(stage) {
   const labels = { batch_dispatched: '按原计划处理实例', stopping: '核对停止集合', stop_dispatched: '停止实例', snapshot_dispatched: '备份配置和数据库',
     snapshot_ready: '备份已验证', selection_dispatched: '切换共享核心', target_selected: '共享核心已切换',
+    platform_preflight: '核对源和目标执行保护', platform_source_stop_dispatched: '核实源保护平台退出', platform_source_stopped: '源保护平台已退出',
+    platform_target_prepare_dispatched: '准备并验证目标执行保护', platform_target_prepared: '目标设施已准备',
+    platform_target_start_dispatched: '启动目标执行控制服务', platform_target_ready: '目标执行保护已核验',
+    platform_target_boot_recovery: '核验目标平台的本次开机恢复',
     migration_dispatched: '迁移本人数据', migration_completed: '本人数据迁移完成', target_start_dispatched: '恢复原运行实例',
     source_preparation_cancel_dispatched: '撤销未改数据的准备', source_start_dispatched: '恢复原版本实例', selection_unsettled: '共享切换结果待核对' }
   return labels[stage] ?? '核验实例状态'
@@ -29,6 +33,8 @@ export async function submitSystemOperation(plan, { root, store, recoveryId, log
     if (progress?.current_uid && stage !== lastStage) {
       const user = (plan.instances ?? plan.items).find(item => item.entry.uid === progress.current_uid)?.entry.user
       log('正在处理 ' + user + '：' + systemOperationStage(progress.stage))
+    } else if (progress?.platform_handoff && progress.stage?.startsWith('platform_') && stage !== lastStage) {
+      log(systemOperationStage(progress.stage))
     }
     lastStage = stage
     for (const row of progress?.results ?? []) {

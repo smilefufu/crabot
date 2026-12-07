@@ -49,6 +49,7 @@ function decode(v: ExecutionPlatformInstallRecord): ExecutionPlatformInstallReco
   if (v.phase === 'prepared' && (v.steps.length !== executionInstallSteps.length || v.steps.some(row => row.status !== 'completed'))) invalid()
   return structuredClone(v)
 }
+export { decode as parseExecutionPlatformInstallRecord }
 /** The file argument is for filesystem tests. Production supplies only executionInstallFile. */
 export class ExecutionPlatformInstallJournal {
   private readonly storage: ExecutionPlatformRecordFile<ExecutionPlatformInstallRecord>
