@@ -188,4 +188,39 @@ describe('Slack remote channel history', () => {
     await expect(s.rpc({})).rejects.toMatchObject({ code: 'CHANNEL_HISTORY_UNAVAILABLE' })
     await expect(s.rpc({ session_id: 'missing' })).rejects.toMatchObject({ code: 'NOT_FOUND' })
   })
+  it('surfaces sanitized network_error details for SERVICE_UNAVAILABLE and ignores malformed details', async () => {
+    const s = setup()
+    s.api.call.mockRejectedValueOnce(new RpcError('SERVICE_UNAVAILABLE', 'SECRET_TOKEN', { network_error: 'slack_webapi_request_error>ECONNRESET' }))
+    let caught: any
+    try { await s.rpc({}) } catch (err) { caught = err }
+    expect(caught).toMatchObject({
+      code: 'SERVICE_UNAVAILABLE',
+      details: { network_error: 'slack_webapi_request_error>ECONNRESET' },
+    })
+    expect(caught.message).toContain('网络或代理请求失败（slack_webapi_request_error>ECONNRESET）')
+    expect(caught.message).not.toContain('SECRET_TOKEN')
+
+    s.api.call.mockRejectedValueOnce(new RpcError('SERVICE_UNAVAILABLE', 'SECRET_TOKEN', { network_error: 'xoxb-secret https://evil.invalid' }))
+    let unsafe: any
+    try { await s.rpc({}) } catch (err) { unsafe = err }
+    expect(unsafe).toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
+    expect(unsafe.message).toBe('Slack 历史查询失败：请根据错误稍后重试或检查渠道配置')
+    expect(unsafe.message).not.toMatch(/xoxb-secret|evil\.invalid|SECRET_TOKEN/)
+  })
+  it('extracts structured error codes from raw non-RpcError network failures without leaking raw messages', async () => {
+    const s = setup()
+    s.api.call.mockRejectedValueOnce(Object.assign(new Error('connect failed xoxb-secret'), { code: 'ETIMEDOUT' }))
+    let timedOut: any
+    try { await s.rpc({}) } catch (err) { timedOut = err }
+    expect(timedOut).toMatchObject({ code: 'CHANNEL_HISTORY_UNAVAILABLE' })
+    expect(timedOut.message).toContain('平台网络请求失败（ETIMEDOUT）')
+    expect(timedOut.message).not.toContain('xoxb-secret')
+
+    s.api.call.mockRejectedValueOnce(new DOMException('timeout xoxb-secret', 'TimeoutError'))
+    let domTimeout: any
+    try { await s.rpc({}) } catch (err) { domTimeout = err }
+    expect(domTimeout).toMatchObject({ code: 'CHANNEL_HISTORY_UNAVAILABLE' })
+    expect(domTimeout.message).toContain('平台网络请求失败（TIMEOUT）')
+    expect(domTimeout.message).not.toContain('xoxb-secret')
+  })
 })

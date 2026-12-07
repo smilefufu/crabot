@@ -79,14 +79,36 @@ function createSocketLogger() {
   }
 }
 
-function logConnectionError(error: unknown) {
+const SAFE_ERROR_CODE_RE = /^(?:[A-Z][A-Z0-9_]+|slack_[a-z_]+)$/
+const READ_ONLY_API_METHODS = new Set([
+  'auth.test', 'bots.info', 'conversations.history', 'conversations.info',
+  'conversations.list', 'conversations.members', 'files.info', 'users.info', 'users.list',
+])
+
+export function extractNetworkErrorCode(error: unknown): string | undefined {
   const codes: string[] = []
-  let cause = error as { code?: unknown; original?: unknown; cause?: unknown } | undefined
-  for (let depth = 0; cause && depth < 5; depth++) {
-    if (typeof cause.code === 'string' && /^(?:[A-Z][A-Z0-9_]+|slack_[a-z_]+)$/.test(cause.code)) codes.push(cause.code)
-    cause = (cause.original ?? cause.cause) as typeof cause
+  const seen = new Set<unknown>()
+  let cause = error as { code?: unknown; name?: unknown; statusCode?: unknown; original?: unknown; cause?: unknown; errors?: unknown } | undefined
+  for (let depth = 0; cause && typeof cause === 'object' && depth < 5 && !seen.has(cause); depth++) {
+    seen.add(cause)
+    if (typeof cause.code === 'string' && SAFE_ERROR_CODE_RE.test(cause.code) && cause.code !== 'slack_webapi_platform_error') {
+      if (!codes.includes(cause.code)) codes.push(cause.code)
+    } else if (cause.name === 'TimeoutError') {
+      if (!codes.includes('TIMEOUT')) codes.push('TIMEOUT')
+    } else if (cause.name === 'AbortError') {
+      if (!codes.includes('ABORTED')) codes.push('ABORTED')
+    }
+    if (typeof cause.statusCode === 'number' && Number.isInteger(cause.statusCode) && cause.statusCode >= 100 && cause.statusCode <= 599) {
+      const httpCode = `HTTP_${cause.statusCode}`
+      if (!codes.includes(httpCode)) codes.push(httpCode)
+    }
+    cause = (cause.original ?? cause.cause ?? (Array.isArray(cause.errors) ? cause.errors[0] : undefined)) as typeof cause
   }
-  console.error(`[Slack] Socket connection failed: code=${codes.join('>') || 'unknown'}, proxy=${effectiveProxy()}`)
+  return codes.length ? codes.join('>') : undefined
+}
+
+function logConnectionError(error: unknown) {
+  console.error(`[Slack] Socket connection failed: code=${extractNetworkErrorCode(error) || 'unknown'}, proxy=${effectiveProxy()}`)
 }
 
 export function platformError(error: unknown, fallback = 'CHANNEL_SEND_FAILED'): RpcError {
@@ -96,8 +118,9 @@ export function platformError(error: unknown, fallback = 'CHANNEL_SEND_FAILED'):
   if (reason === 'missing_scope' || reason === 'no_permission' || reason === 'not_allowed_token_type' || reason === 'restricted_action' || reason === 'not_in_channel' || reason === 'access_denied' || reason === 'ekm_access_denied') return new RpcError('PERMISSION_DENIED', 'Slack 应用没有执行此操作的权限', { ...(e.data?.needed ? { missing_scope: e.data.needed } : {}) })
   if (reason === 'user_not_found' || reason === 'channel_not_found' || reason === 'file_not_found' || reason === 'file_deleted') return new RpcError('NOT_FOUND', 'Slack 用户、会话或文件不可见/不存在')
   if (e?.code === 'slack_webapi_rate_limited_error' || reason === 'ratelimited') return new RpcError('RATE_LIMITED', 'Slack 限流，请稍后重试', { retry_after: e.retryAfter })
+  const networkError = !reason ? extractNetworkErrorCode(error) : undefined
   // Unknown write outcomes must not expose network strings that upstream retries automatically.
-  return new RpcError(fallback, 'Slack 操作失败；发送结果可能未知，请核查后再重试')
+  return new RpcError(fallback, 'Slack 操作失败；发送结果可能未知，请核查后再重试', networkError ? { network_error: networkError } : undefined)
 }
 
 interface InternalSocketHandle {
@@ -323,8 +346,15 @@ export class SlackClient implements SlackApi {
       if (method === 'users.info') fallback = 'CHANNEL_PLATFORM_USER_QUERY_UNAVAILABLE'
       if (method === 'conversations.open') fallback = 'CHANNEL_PRIVATE_SESSION_UNAVAILABLE'
       const mapped = platformError(error, fallback)
+      const networkError = typeof mapped.details?.network_error === 'string' ? mapped.details.network_error : undefined
+      if (!reason && mapped.code === fallback) {
+        console.error(`[Slack] API request failed: method=${method}, code=${networkError || 'unknown'}, proxy=${effectiveProxy()}`)
+      }
       if (method === 'reactions.add' && reason === 'missing_scope') throw new RpcError(mapped.code, 'Slack reaction 权限不足；请在原 App OAuth & Permissions 补 reactions:write，Reinstall to Workspace 后按需在 Admin 更新 Bot Token 并重启；无需重建渠道', mapped.details)
       if (method.startsWith('files.') && mapped.code === 'PERMISSION_DENIED') throw new RpcError(mapped.code, 'Slack 媒体权限不足；请在原 App OAuth & Permissions 补 files:read/files:write，Reinstall to Workspace 后在 Admin 更新 Bot Token 并重启；无需重建渠道', mapped.details)
+      if (READ_ONLY_API_METHODS.has(method) && mapped.code === fallback && networkError) {
+        throw new RpcError(mapped.code, `Slack 网络或代理请求失败（${networkError}），请稍后重试或检查网络代理`, mapped.details)
+      }
       throw mapped
     }
   }

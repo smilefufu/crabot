@@ -11,7 +11,7 @@ vi.mock('@slack/socket-mode', () => ({ SocketModeClient: class {
   disconnect = state.stop
 } }))
 import { proxyManager } from 'crabot-shared'
-import { SlackClient, platformError } from '../src/slack-client.js'
+import { SlackClient, extractNetworkErrorCode, platformError } from '../src/slack-client.js'
 beforeEach(() => { state.handlers.clear(); vi.clearAllMocks() })
 describe('Slack official SDK boundary',()=>{
   it('routes socket connections through the currently configured shared dispatcher rather than an SDK direct Agent', () => {
@@ -178,5 +178,85 @@ describe('Slack reaction API results', () => {
     const client = new SlackClient('xoxb-secret', 'xapp-secret')
     state.call.mockRejectedValueOnce({ data: { error: 'missing_scope', needed: 'reactions:write' } })
     await expect(client.call('reactions.add')).rejects.toMatchObject({ code: 'PERMISSION_DENIED', details: { missing_scope: 'reactions:write' }, message: expect.stringMatching(/reactions:write.*Reinstall to Workspace/) })
+  })
+})
+
+describe('Slack sanitized network error diagnostics', () => {
+  it('extracts structured network error codes safely without reading error messages', () => {
+    const nested = {
+      code: 'slack_webapi_request_error',
+      message: 'xoxb-secret https://secret.invalid',
+      original: new TypeError('fetch failed', { cause: Object.assign(new Error('reset xoxb-secret'), { code: 'ECONNRESET' }) }),
+    }
+    expect(extractNetworkErrorCode(nested)).toBe('slack_webapi_request_error>ECONNRESET')
+
+    const timeout = {
+      code: 'slack_webapi_request_error',
+      original: new DOMException('The operation was aborted due to timeout', 'TimeoutError'),
+    }
+    expect(extractNetworkErrorCode(timeout)).toBe('slack_webapi_request_error>TIMEOUT')
+
+    const httpErr = { code: 'slack_webapi_http_error', statusCode: 502, message: 'bad gateway https://secret' }
+    expect(extractNetworkErrorCode(httpErr)).toBe('slack_webapi_http_error>HTTP_502')
+
+    const agg = new AggregateError([Object.assign(new Error('refused'), { code: 'ECONNREFUSED' })], 'all failed')
+    expect(extractNetworkErrorCode(agg)).toBe('ECONNREFUSED')
+
+    expect(extractNetworkErrorCode({ code: 'slack_webapi_platform_error', data: { error: 'invalid_auth' } })).toBeUndefined()
+    expect(extractNetworkErrorCode(new Error('ECONNRESET xoxb-secret'))).toBeUndefined()
+
+    const circular: { code?: string; cause?: unknown } = { code: 'ETIMEDOUT' }
+    circular.cause = circular
+    expect(extractNetworkErrorCode(circular)).toBe('ETIMEDOUT')
+  })
+
+  it.each([
+    ['conversations.history', { code: 'slack_webapi_request_error', message: 'xoxb-secret', original: { cause: { code: 'ECONNRESET' } } }, 'slack_webapi_request_error>ECONNRESET'],
+    ['conversations.list', { code: 'slack_webapi_request_error', original: new DOMException('timed out', 'TimeoutError') }, 'slack_webapi_request_error>TIMEOUT'],
+    ['users.list', { code: 'slack_webapi_http_error', statusCode: 502 }, 'slack_webapi_http_error>HTTP_502'],
+  ])('surfaces sanitized network code in read-only %s calls and logs origin-only proxy', async (method, rawErr, expectedCode) => {
+    const client = new SlackClient('xoxb-secret', 'xapp-secret')
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const proxy = vi.spyOn(proxyManager, 'getProxyUrl').mockReturnValue('http://user:password@127.0.0.1:7890/private?token=xoxb-secret')
+    try {
+      state.call.mockRejectedValueOnce(rawErr)
+      let caught: any
+      try { await client.call(method) } catch (err) { caught = err }
+      expect(caught).toMatchObject({ code: 'SERVICE_UNAVAILABLE', details: { network_error: expectedCode } })
+      expect(caught.message).toContain(expectedCode)
+      expect(caught.message).not.toMatch(/xoxb-secret|password|127\.0\.0\.1/)
+      expect(errSpy).toHaveBeenCalledWith(`[Slack] API request failed: method=${method}, code=${expectedCode}, proxy=http://127.0.0.1:7890`)
+    } finally { errSpy.mockRestore(); proxy.mockRestore() }
+  })
+
+  it.each(['chat.postMessage', 'reactions.add', 'files.completeUploadExternal'])('keeps write method %s safe from retryable network strings in message while logging and attaching details', async method => {
+    const client = new SlackClient('xoxb-secret', 'xapp-secret')
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const proxy = vi.spyOn(proxyManager, 'getProxyUrl').mockReturnValue('http://127.0.0.1:7890')
+    try {
+      const rawErr = { code: 'slack_webapi_request_error', message: 'xoxb-secret', original: { cause: { code: 'ECONNRESET' } } }
+      state.call.mockRejectedValueOnce(rawErr)
+      let caught: any
+      try { await client.call(method) } catch (err) { caught = err }
+      const expectedRpcCode = method === 'files.completeUploadExternal' ? 'SERVICE_UNAVAILABLE' : 'CHANNEL_SEND_FAILED'
+      expect(caught).toMatchObject({ code: expectedRpcCode, details: { network_error: 'slack_webapi_request_error>ECONNRESET' } })
+      expect(caught.message).not.toMatch(/ECONNRESET|ETIMEDOUT|ECONNREFUSED|socket hang up|xoxb-secret/)
+      expect(errSpy).toHaveBeenCalledWith(`[Slack] API request failed: method=${method}, code=slack_webapi_request_error>ECONNRESET, proxy=http://127.0.0.1:7890`)
+    } finally { errSpy.mockRestore(); proxy.mockRestore() }
+  })
+
+  it('does not log API network failures or attach network_error for Slack business errors', async () => {
+    const client = new SlackClient('xoxb-secret', 'xapp-secret')
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      state.call
+        .mockRejectedValueOnce({ data: { error: 'missing_scope', needed: 'channels:history' } })
+        .mockRejectedValueOnce({ code: 'slack_webapi_rate_limited_error', retryAfter: 5 })
+        .mockRejectedValueOnce({ data: { error: 'already_reacted' } })
+      await expect(client.call('conversations.history')).rejects.toMatchObject({ code: 'PERMISSION_DENIED', details: { missing_scope: 'channels:history' } })
+      await expect(client.call('conversations.history')).rejects.toMatchObject({ code: 'RATE_LIMITED', details: { retry_after: 5 } })
+      await expect(client.call('reactions.add')).resolves.toEqual({ ok: true })
+      expect(errSpy).not.toHaveBeenCalled()
+    } finally { errSpy.mockRestore() }
   })
 })
