@@ -7,6 +7,7 @@ import type { LinuxExecutionInstancePlan } from './execution-linux-instance-prov
 import type { LinuxExecutionAccount } from './execution-linux-resources.js'
 import type { ExecutionBackendRoleLimit } from './execution-opensandbox-types.js'
 import type { ExecutionPlatformState } from './execution-platform-state.js'
+import { hasExecutionInstanceProvisionShape } from './execution-platform-state-types.js'
 import { copyExecutionControlSlot } from './execution-control-reclaim.js'
 import { ExecutionControlError } from './execution-control-protocol.js'
 
@@ -72,7 +73,8 @@ export function recoverInstalledExecutionCatalog(store: ExecutionPlatformState, 
       || plan.baselines.some(b => !baselines.some(original => isDeepStrictEqual(original, b)))) continue
     const original = store.read('provision', plan.instance_id)
     const a = account, binding = hash(JSON.stringify({ uid: a.uid, gid: a.gid, user: a.user, home: a.home, data_dir: a.data_dir, port_offset: a.port_offset }))
-    if (!original || original.phase !== 'prepared' || original.uid !== account.uid || original.profile_sha256 !== plan.profile_sha256
+    if (!original || !hasExecutionInstanceProvisionShape(original) || original.phase !== 'prepared'
+      || original.uid !== account.uid || original.profile_sha256 !== plan.profile_sha256
       || original.binding_sha256 !== binding) continue
     const slots = work_slots.filter(s => s.instance_id === row.instance_id)
     if (slots.length !== parents.slots.length || slots.some(slot => !plan.baselines.some(b => b.baseline_id === slot.baseline_id

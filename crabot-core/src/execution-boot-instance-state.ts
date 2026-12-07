@@ -9,6 +9,7 @@ import type { LinuxExecutionInstalledProfile } from './execution-installed-profi
 import type { LinuxExecutionControlReclaimRecord, LinuxExecutionControlSlot } from './execution-control-reclaim-types.js'
 import type { LinuxExecutionResourceOperationRecord, LinuxExecutionResourceSlot } from './execution-opensandbox-types.js'
 import type { ExecutionPlatformState, ExecutionPlatformStateChange } from './execution-platform-state.js'
+import { hasExecutionInstanceProvisionShape } from './execution-platform-state-types.js'
 
 type BootDispatchChange = Extract<ExecutionPlatformStateChange, { kind: 'control_dispatch' | 'work_dispatch' }>
 type InstanceState = Pick<ExecutionPlatformState, 'read' | 'list' | 'assertAvailable'>
@@ -40,7 +41,7 @@ export function readExecutionBootInstance(store: InstanceState, plan: LinuxExecu
   store.assertAvailable()
   if (!plan.account.enabled || !controlUuid(sourceBoot)) return notReady()
   const id = plan.instance_id, provision = store.read('provision', id)
-  if (!provision || Object.keys(provision).sort().join(',') !== 'binding_sha256,instance_id,operation_id,phase,profile_sha256,uid,version'
+  if (!provision || !hasExecutionInstanceProvisionShape(provision)
     || provision.version !== 1 || provision.phase !== 'prepared' || provision.uid !== plan.account.uid
     || provision.instance_id !== id || !controlUuid(provision.operation_id)
     || provision.binding_sha256 !== executionInstanceBinding(plan) || provision.profile_sha256 !== plan.profile_sha256

@@ -116,7 +116,7 @@ export function readExecutionUpgradeLedger(store: ExecutionPlatformState, accoun
   return result
 }
 
-/** Commits only the profile reference of proven prepared slots. Owner, baseline and lifecycle evidence stay intact. */
+/** Rebinds prepared slots to the target profile while preserving the initial provision receipt reference. */
 export function rebindExecutionUpgradeLedger(store: ExecutionPlatformState, original: ReturnType<typeof readExecutionUpgradeLedger>,
   target: LinuxExecutionInstalledProfile): void {
   const changes: ExecutionPlatformStateChange[] = []
@@ -124,7 +124,8 @@ export function rebindExecutionUpgradeLedger(store: ExecutionPlatformState, orig
     const next = installedExecutionInstancePlan(plan.account, target)
     if (!isDeepStrictEqual(next, { ...plan, profile_sha256: next.profile_sha256, wait_ms: next.wait_ms })) return invalid()
     if (next.profile_sha256 !== provision.profile_sha256) changes.push({ kind: 'provision', key: plan.instance_id,
-      before: provision, after: { ...provision, profile_sha256: next.profile_sha256 } })
+      before: provision, after: { ...provision, profile_sha256: next.profile_sha256,
+        prepared_profile_sha256: provision.prepared_profile_sha256 ?? provision.profile_sha256 } })
   }
   if (changes.length) store.commit(changes)
 }

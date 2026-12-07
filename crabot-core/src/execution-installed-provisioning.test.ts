@@ -139,6 +139,22 @@ it.each(['enroll', 'boot'] as const)('preloads the fixed slice configuration bef
   expect(f.calls).toEqual(f.roles.map(role => role.parent))
 })
 
+it('reads the original provision receipt after upgrade and rejects a mismatched original profile', async () => {
+  const f = fixedParents()
+  const prepared = await f.provider.prepare(f.plan, f.original, () => {})
+  vi.spyOn(process, 'getuid').mockReturnValue(0)
+  const [directory, name, receipt] = f.receipt.mock.calls[0]
+  const file = path.join(directory, name), bytes = JSON.stringify(receipt)
+  f.files.set(file, bytes)
+  expect(f.provider.boot.source(f.plan, f.original)).toEqual(prepared)
+  const target = { ...f.original, phase: 'prepared' as const, profile_sha256: 'a'.repeat(64),
+    prepared_profile_sha256: f.original.profile_sha256 }
+  expect(f.provider.boot.source(f.plan, target)).toEqual(prepared)
+  expect(() => f.provider.boot.source(f.plan, { ...target, prepared_profile_sha256: 'b'.repeat(64) }))
+    .toThrow(ExecutionControlError)
+  expect(f.files.get(file)).toBe(bytes)
+})
+
 it.each(['Before', 'Conflicts', 'DefaultDependencies', 'DropInPaths', 'contents', 'missing', 'alias', 'link', 'Job'] as const)(
   'does not recover original fixed parents with unverified %s', async fault => {
     const f = fixedParents()

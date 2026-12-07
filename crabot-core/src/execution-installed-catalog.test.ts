@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { ExecutionPlatformState, type ExecutionPlatformStateChange } from './execution-platform-state.js'
 import { installedExecutionInstanceParents, installedExecutionInstancePlan, recoverInstalledExecutionCatalog } from './execution-installed-catalog.js'
 import { executionBootInstanceReplacement, readExecutionBootInstance } from './execution-boot-instance-state.js'
+import { readExecutionUpgradeLedger, rebindExecutionUpgradeLedger } from './execution-platform-upgrade.js'
 import type { LinuxExecutionInstalledProfile } from './execution-installed-profile.js'
 
 const directories: string[] = []
@@ -106,6 +107,28 @@ function appendIdleCore(rows: ExecutionPlatformStateChange[]): void {
 
 describe('boot replacement of a proved idle instance', () => {
   const boot = '33333333-3333-4333-8333-333333333333'
+
+  it('keeps the initial provision receipt binding across successive work image upgrades', () => {
+    const f = fixture(appendIdleCore)
+    f.store.close()
+    const store = new ExecutionPlatformState(f.state, f.limits, () => {})
+    try {
+      const read = (profile: LinuxExecutionInstalledProfile) => readExecutionUpgradeLedger(store, [f.account], profile, f.identity.boot_id)
+      const [original] = read(f.profile)
+      let source = f.profile
+      for (const image of ['sha256:' + 'a'.repeat(64), 'sha256:' + 'b'.repeat(64)]) {
+        const target = { ...source, image }
+        rebindExecutionUpgradeLedger(store, read(source), target)
+        const [{ plan, provision, ...effects }] = read(target)
+        const { plan: _plan, provision: _provision, ...originalEffects } = original
+        expect(provision).toEqual({ ...original.provision, profile_sha256: plan.profile_sha256,
+          prepared_profile_sha256: original.provision.profile_sha256 })
+        expect(effects).toEqual(originalEffects)
+        expect(recoverInstalledExecutionCatalog(store, [f.account], target, f.identity.boot_id).controls).toHaveLength(1)
+        source = target
+      }
+    } finally { store.close() }
+  })
 
   it('updates just the original slot records and retires the recorded source helper in the same transaction', () => {
     const f = fixture(rows => {

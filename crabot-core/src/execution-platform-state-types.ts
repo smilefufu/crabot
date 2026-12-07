@@ -26,8 +26,18 @@ export interface ExecutionInstanceProvision {
   instance_id: string
   binding_sha256: string
   profile_sha256: string
+  prepared_profile_sha256?: string
   phase: 'reserved' | 'preparing' | 'prepared' | 'unknown'
 }
+
+export function hasExecutionInstanceProvisionShape(provision: ExecutionInstanceProvision): boolean {
+  const fields = Object.keys(provision).sort().join(',')
+  if (fields === 'binding_sha256,instance_id,operation_id,phase,profile_sha256,uid,version') return true
+  return fields === 'binding_sha256,instance_id,operation_id,phase,prepared_profile_sha256,profile_sha256,uid,version'
+    && provision.phase === 'prepared' && typeof provision.prepared_profile_sha256 === 'string'
+    && /^[a-f0-9]{64}$/.test(provision.prepared_profile_sha256)
+}
+
 export interface ExecutionPlatformRecordMap {
   instance: ExecutionPlatformInstance
   baseline: ExecutionResourceBaseline

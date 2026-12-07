@@ -5,7 +5,7 @@ import type { LinuxExecutionManagedCoreLauncher } from './execution-managed-core
 import type { LinuxExecutionControlSlot } from './execution-control-reclaim-types.js'
 import type { LinuxExecutionResourceSlot } from './execution-opensandbox-types.js'
 import type { ExecutionResourceBaseline, ExecutionResourceVector } from './execution-resource-types.js'
-import type { ExecutionInstanceProvision } from './execution-platform-state-types.js'
+import { hasExecutionInstanceProvisionShape, type ExecutionInstanceProvision } from './execution-platform-state-types.js'
 import type { ExecutionInstancePrepared } from './execution-startup-types.js'
 import type { ExecutionPlatformState } from './execution-platform-state.js'
 import type { SqliteExecutionResourceLedger } from './sqlite-execution-resource-ledger.js'
@@ -151,7 +151,7 @@ export class LinuxExecutionInstanceProvisioner {
   }
 
   private original(plan: LinuxExecutionInstancePlan, value: ExecutionInstanceProvision): void {
-    if (Object.keys(value).sort().join(',') !== 'binding_sha256,instance_id,operation_id,phase,profile_sha256,uid,version'
+    if (!hasExecutionInstanceProvisionShape(value)
       || value.version !== 1 || !controlUuid(value.operation_id) || value.uid !== plan.account.uid || value.instance_id !== plan.instance_id
       || value.binding_sha256 !== executionInstanceBinding(plan) || value.profile_sha256 !== plan.profile_sha256
       || !['reserved', 'preparing', 'prepared', 'unknown'].includes(value.phase)

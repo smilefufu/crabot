@@ -223,9 +223,10 @@ export function installedExecutionProvisioning(profile: LinuxExecutionInstalledP
     const file = 'u' + plan.account.uid + '.json'
     if (absent(path.join(receiptDirectory, file))) return null
     const receipt = new PrivateExecutionJournal<Receipt>(receiptDirectory, file, receiptMaximum).initial
+    const preparedProfile = original.prepared_profile_sha256 ?? original.profile_sha256
     if (!receipt || Object.keys(receipt).sort().join(',') !== 'binding_sha256,operation_id,prepared,profile_sha256,version'
       || receipt.version !== 1 || receipt.operation_id !== original.operation_id || receipt.binding_sha256 !== original.binding_sha256
-      || receipt.profile_sha256 !== original.profile_sha256) return unknown()
+      || receipt.profile_sha256 !== preparedProfile) return unknown()
     return receipt.prepared
   }
   const checkBootIdle = (plan: LinuxExecutionInstancePlan, current: () => void) => {
