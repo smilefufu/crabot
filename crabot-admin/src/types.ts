@@ -1343,6 +1343,11 @@ export interface PresetVendor {
    * 必然支持视觉的场景，避免用户进 detail 抽屉手动开 VLM。
    */
   vision_id_prefixes?: string[]
+  /**
+   * 模型列表接口与官方精确目录均未提供 context_window 时的默认上下文窗口（token 数）。
+   * 仅作用于 type === 'llm' 的模型；接口显式返回值及用户手动保存的设置优先。
+   */
+  default_context_window?: number
   /** 标记为推荐厂商，前端会在下拉里排到最前、加视觉强调 */
   recommended?: boolean
 }

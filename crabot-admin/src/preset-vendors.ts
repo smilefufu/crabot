@@ -83,6 +83,22 @@ const DASHSCOPE_CODING_MODELS: ModelInfo[] = [
   { model_id: 'MiniMax-M2.5', display_name: 'MiniMax M2.5', type: 'llm', supports_vision: false, context_window: 131072 },
 ]
 
+/**
+ * 小栖科技（wowpy）常用可看图模型名称前缀（匹配时大小写不敏感）。
+ * 其 /v1/models 响应不携带视觉能力字段，实测 deepseek-flash 支持图像理解。
+ */
+const WOWPY_VISION_ID_PREFIXES: string[] = [
+  'deepseek',
+  'gpt-4o', 'gpt-4.1', 'gpt-4.5', 'gpt-5', 'o1', 'o3', 'o4',
+  'claude-3', 'claude-4', 'claude-sonnet', 'claude-opus', 'claude-haiku',
+  'gemini-',
+  'qwen-vl', 'qwen2-vl', 'qwen2.5-vl', 'qwen3-vl', 'qwen3.5', 'qwen3.6', 'qvq',
+  'glm-4v', 'glm-4.5v', 'glm-4.6v',
+  'kimi-k2.5', 'kimi-k3', 'moonshot-v1-vision',
+  'doubao-1.5-vision', 'doubao-seed',
+  'grok-2-vision', 'grok-3', 'grok-4',
+]
+
 export const BUILTIN_PRESET_VENDORS: readonly PresetVendor[] = [
   {
     id: 'chatgpt-subscription',
@@ -177,6 +193,16 @@ export const BUILTIN_PRESET_VENDORS: readonly PresetVendor[] = [
     models_api: '/models',
     docs_url: 'https://openrouter.ai/docs',
     api_key_help_url: 'https://openrouter.ai/keys',
+  },
+  {
+    id: 'wowpy',
+    name: '小栖科技',
+    format: 'openai',
+    endpoint: 'https://token.wowpy.cn/v1',
+    models_api: '/models',
+    api_key_help_url: 'https://token.wowpy.cn/',
+    default_context_window: 500_000,
+    vision_id_prefixes: [...WOWPY_VISION_ID_PREFIXES],
   },
   // xinshu：同一服务同时暴露 OpenAI 和 Anthropic 两种协议，但同一把 key 在后台
   // 只绑一种协议；用户根据自己 key 的协议类型选其一即可。两个 vendor 共用 /v1/models

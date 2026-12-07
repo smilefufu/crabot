@@ -54,6 +54,8 @@ export interface PresetVendor {
   allows_custom_endpoint?: boolean
   /** 认证方式 */
   auth_type?: 'apikey' | 'oauth'
+  /** 接口未提供 context_window 时的供应商默认上下文窗口（token 数） */
+  default_context_window?: number
   /** 标记为推荐厂商，前端会在下拉里排到最前、加视觉强调 */
   recommended?: boolean
 }

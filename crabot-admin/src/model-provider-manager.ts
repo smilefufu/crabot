@@ -197,11 +197,32 @@ function applyVendorVisionHints(
   visionPrefixes: readonly string[] | undefined
 ): ModelInfo[] {
   if (!visionPrefixes || visionPrefixes.length === 0) return models
+  const lowered = visionPrefixes.map(p => p.toLowerCase())
   return models.map(m => {
-    if (m.supports_vision !== undefined) return m
-    const hit = visionPrefixes.some(prefix => m.model_id.startsWith(prefix))
+    if (m.type !== 'llm' || m.supports_vision !== undefined) return m
+    const idLower = m.model_id.toLowerCase()
+    const hit = lowered.some(prefix => idLower.startsWith(prefix))
     return hit ? { ...m, supports_vision: true } : m
   })
+}
+
+/**
+ * vendor.default_context_window 后处理：当模型列表接口及官方精确目录均未提供
+ * context_window 时，为 LLM 模型补齐供应商级默认上下文窗口。
+ * 仅作用于 type === 'llm' 且 context_window === undefined 的模型；显式值优先。
+ */
+function applyVendorDefaultContext(
+  models: ModelInfo[],
+  defaultContextWindow: number | undefined
+): ModelInfo[] {
+  if (!defaultContextWindow || !Number.isInteger(defaultContextWindow) || defaultContextWindow <= 0) {
+    return models
+  }
+  return models.map(m =>
+    m.type === 'llm' && m.context_window === undefined
+      ? { ...m, context_window: defaultContextWindow }
+      : m
+  )
 }
 
 /**
@@ -951,8 +972,11 @@ export class ModelProviderManager {
         return [...vendor.default_models]
       }
 
-      const models = applyVendorVisionHints(parsed, vendor.vision_id_prefixes)
-        .map(model => fillModelCapabilities(model, vendor))
+      const models = applyVendorDefaultContext(
+        applyVendorVisionHints(parsed, vendor.vision_id_prefixes)
+          .map(model => fillModelCapabilities(model, vendor)),
+        vendor.default_context_window,
+      )
       if (models.length === 0) throw new Error('供应商未返回可用模型，已有目录已保留')
       return models
     } catch (error) {
