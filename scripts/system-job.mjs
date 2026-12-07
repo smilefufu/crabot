@@ -10,7 +10,10 @@ try {
   const store = new SystemOperationStore(registry), [id, recoveryId, ...extra] = process.argv.slice(2)
   if (extra.length) throw new Error('Unexpected coordinator arguments')
   const record = store.read(store.file(id), true), plan = record?.plan
-  const upgrade = plan?.kind === 'upgrade' ? await systemUpgradeOperations(plan, { root, registry, recovering: Boolean(recoveryId) }) : undefined
+  const upgrade = plan?.kind === 'upgrade'
+    ? (recoveryId ? await systemUpgradeOperations(plan, { root, registry, recovering: true })
+      : current => systemUpgradeOperations(current, { root, registry }))
+    : undefined
   const conversion = plan?.kind === 'conversion' && !recoveryId ? await systemConversionOperations(plan, { root, registry }) : undefined
   const conversionRecovery = plan?.kind === 'conversion' && recoveryId
     ? await systemConversionRecoveryOperations(plan, { root, registry, prior: record.recovery?.base_progress }) : undefined

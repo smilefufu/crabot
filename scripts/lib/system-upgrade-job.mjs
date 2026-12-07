@@ -38,11 +38,12 @@ export async function systemUpgradeOperations(plan, { root, registry, recovering
       if (proof?.verified !== true || proof.service_started !== false) throw systemError('切换前范围恢复材料无法核验。')
     }
   }
-  const handoff = plan.execution_handoff && await systemExecutionUpgradeOperations(plan, {
+  const handoff = (!recovering || plan.execution_handoff) && await systemExecutionUpgradeOperations(plan, {
     registry, checkSnapshots, prepareTarget: handoffInstalledExecutionPlatform,
   })
   return {
     handoff,
+    executionHandoff: handoff?.executionHandoff,
     observe: entry => invoke(entry, 'inspect'),
     stop: (entry, previous) => invoke(entry, 'stop', { previous }),
     snapshot: async entry => { const receipt = await invoke(entry, 'snapshot'); snapshots.set(entry.uid, receipt); return receipt },

@@ -110,8 +110,26 @@ export class SystemOperationStore {
         if (this.registry.read().length) throw systemError('受管注册表已变化，未开始旧部署转换。', 'CRABOT_SYSTEM_INSTANCE_CHANGED')
         for (const item of record.plan.instances) this.registry.verifyAccount(item.entry)
       } else if (record.plan.kind !== undefined && !isUpgrade) throw systemError('共享操作种类不兼容。')
-      record.phase = 'running'
       record.boot_id = readSystemBootId()
+      if (isUpgrade && typeof upgrade === 'function') {
+        try {
+          upgrade = await upgrade(record.plan)
+          if (!upgrade?.executionHandoff || record.plan.execution_handoff
+            && JSON.stringify(record.plan.execution_handoff) !== JSON.stringify(upgrade.executionHandoff)) {
+            throw systemError('目标协调器未核实本次保护交接的发行绑定。', 'CRABOT_SYSTEM_UPGRADE_NOT_READY')
+          }
+          const bound = { ...record.plan, execution_handoff: structuredClone(upgrade.executionHandoff) }
+          validateSystemDeployment(bound)
+          record.plan = bound
+        } catch (error) {
+          const result = { schema_version: 1, id, kind: 'upgrade', phase: 'completed', stage: 'platform_preflight', exit_code: 1,
+            results: record.plan.instances.map(({ entry }) => ({ uid: entry.uid, user: entry.user, state: 'pending' })),
+            error: { code: error.code ?? 'CRABOT_SYSTEM_UPGRADE_NOT_READY', message: error.message } }
+          this.persistProgress(record, result)
+          return result
+        }
+      }
+      record.phase = 'running'
       this.write(this.file(id), record, 0o600)
       const execute = isConversion ? executeSystemConversion : isUpgrade ? executeSystemUpgrade : executeSystemBatch
       const result = await execute(record.plan, { ...(isConversion ? conversion : isUpgrade ? upgrade : { apply, progress }),

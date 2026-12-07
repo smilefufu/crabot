@@ -161,8 +161,9 @@ const producerMatch = (a, b) => a?.boot_id === b?.boot_id && a?.invocation_id ==
 
 export async function systemExecutionUpgradeOperations(plan, { registry, checkSnapshots, prepareTarget }) {
   const { source, target } = await loadSystemExecutionUpgradeMaterials(plan)
-  if (plan.execution_handoff.source_profile_sha256 !== source.digest
-    || plan.execution_handoff.target_profile_sha256 !== target.digest) unverified()
+  const executionHandoff = { source_profile_sha256: source.digest, target_profile_sha256: target.digest }
+  if (plan.execution_handoff && !isDeepStrictEqual(plan.execution_handoff, executionHandoff)) unverified()
+  plan = { ...plan, execution_handoff: executionHandoff }
   const store = new SystemOperationStore(registry)
   const assertJob = () => {
     assertExecutionHostMountNamespace()
@@ -206,6 +207,7 @@ export async function systemExecutionUpgradeOperations(plan, { registry, checkSn
       && record.target.binding.boot_id !== readSystemBootId()
   }
   return {
+    executionHandoff,
     checkSource,
     checkSnapshots: async rows => {
       await checkSnapshots(rows)

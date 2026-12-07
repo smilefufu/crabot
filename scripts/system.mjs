@@ -69,7 +69,7 @@ try {
     }
     if (maintenance) {
       const job = store.read(store.file(maintenance.id), true)
-      if (job?.plan?.execution_handoff && job.progress?.error) {
+      if ((job?.plan?.execution_handoff || job?.progress?.stage === 'platform_preflight') && job.progress?.error) {
         console.log(job.progress.error.message)
         process.exitCode = 1
       }

@@ -103,6 +103,37 @@ test('private completion without the public fence update cannot be reported as s
   assert.throws(() => store.assertIdle(), { code: 'CRABOT_SYSTEM_BUSY' })
 })
 
+test('an older source plan gains its target-verified protection binding before any user or service action', options, async t => {
+  const { store, registry } = await fixture(t)
+  const executionHandoff = { source_profile_sha256: 'c'.repeat(64), target_profile_sha256: 'd'.repeat(64) }
+  const source = { id: 'a'.repeat(64), version: '1.2.3' }, target = { id: 'b'.repeat(64), version: '1.2.4' }
+  const plan = planSystemUpgrade({ installRoot: '/opt/crabot', source, target,
+    instances: registry.read().map(entry => ({ entry, observation: { state: 'stopped' } })) })
+  await store.prepare(plan)
+  let selected = source.id
+  const calls = []
+  const result = await store.run(plan.id, { upgrade: original => {
+    assert.equal(original.execution_handoff, undefined)
+    assert.equal(store.maintenance().phase, 'prepared')
+    return {
+      executionHandoff,
+      handoff: {
+        checkSource: () => assert.deepEqual(store.read(store.file(plan.id), true).plan.execution_handoff, executionHandoff),
+        checkSnapshots: async () => ({}), stopSource: async () => calls.push('source-exit'), confirmSourceStopped: async () => {},
+        prepareTarget: async () => calls.push('prepare-target'), startTargetControl: async () => {}, confirmTarget: async () => {},
+      },
+      snapshot: async () => ({ system_operation_id: plan.id }),
+      selected: async () => selected,
+      select: async () => { selected = target.id },
+      migrate: async () => calls.push('migrate'),
+      observe: async () => ({ state: 'stopped' }),
+    }
+  } })
+  assert.deepEqual(calls, ['source-exit', 'prepare-target', 'migrate', 'migrate'])
+  assert.equal(result.exit_code, 0)
+  assert.equal(result.platform_handoff, 'platform_target_ready')
+})
+
 test('recovery cannot take over a still-active coordinator or its descendants', options, async t => {
   const { store, plan } = await fixture(t); await store.prepare(plan)
   await assert.rejects(store.prepareRecovery(plan.id, 'cancel', { checkCoordinator: () => { throw new Error('migration child is still alive') } }), /child is still alive/)
