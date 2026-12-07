@@ -20,15 +20,28 @@ describe('validatePresetVendor', () => {
       id: 'x', name: 'X', format: 'anthropic', endpoint: 'https://x',
       models_api: '/models', recommended: true, auth_type: 'apikey',
       vision_id_prefixes: ['claude-'],
+      default_context_window: 500000,
       default_models: [{ model_id: 'm', display_name: 'M', type: 'llm', supports_vision: true, max_tokens: 8192, description: 'desc', tags: ['a', 'b'] }],
     })
     expect(out).not.toBeNull()
     expect(out!.id).toBe('x')
     expect(out!.auth_type).toBe('apikey')
+    expect(out!.default_context_window).toBe(500000)
     expect(out!.default_models).toHaveLength(1)
     expect(out!.default_models![0].max_tokens).toBe(8192)
     expect(out!.default_models![0].description).toBe('desc')
     expect(out!.default_models![0].tags).toEqual(['a', 'b'])
+  })
+
+  it('忽略非正整数或非数字 default_context_window（不导致整条失效）', () => {
+    for (const bad of [0, -1, 12.5, '500000', null, Number.NaN]) {
+      const out = validatePresetVendor({
+        id: 'x', name: 'X', format: 'openai', endpoint: 'https://x',
+        default_context_window: bad,
+      })
+      expect(out).not.toBeNull()
+      expect(out!.default_context_window).toBeUndefined()
+    }
   })
 
   it('缺 id / 缺 endpoint / 非法 format → null', () => {
@@ -193,11 +206,23 @@ describe('initVendorRegistry + getPresetVendors + findPresetVendor', () => {
     })
   })
 
-  it('空目录 → 回退纯内置（含 openai）', async () => {
+  it('空目录 → 回退纯内置（含 openai 与 wowpy）', async () => {
     await withTmpDir(async (dir) => {
       const { initVendorRegistry, findPresetVendor } = await import('./vendor-registry.js')
       await initVendorRegistry(dir)
       expect(findPresetVendor('openai')).toBeDefined()
+      const wowpy = findPresetVendor('wowpy')
+      expect(wowpy).toMatchObject({
+        id: 'wowpy',
+        name: '小栖科技',
+        format: 'openai',
+        endpoint: 'https://token.wowpy.cn/v1',
+        models_api: '/models',
+        api_key_help_url: 'https://token.wowpy.cn/',
+        default_context_window: 500_000,
+      })
+      expect(wowpy?.vision_id_prefixes).toContain('deepseek')
+      expect(wowpy?.recommended).toBeUndefined()
     })
   })
 })
