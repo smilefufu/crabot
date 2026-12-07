@@ -5,7 +5,7 @@ import { useToast } from '../contexts/ToastContext'
 import { Button } from './Common/Button'
 import { Input } from './Common/Input'
 import { Modal } from './Common/Modal'
-import { desktopBridge, isDesktop } from '../services/desktop-host'
+import { desktopBridge, isDesktop, useDesktopState } from '../services/desktop-host'
 
 interface Props {
   onClose: () => void
@@ -14,6 +14,8 @@ interface Props {
 export const ChangePasswordDialog: React.FC<Props> = ({ onClose }) => {
   const { logout } = useAuth()
   const toast = useToast()
+  const desktopState = useDesktopState()
+  const browserUrl = isDesktop && desktopState?.phase === 'ready' ? desktopState.admin_url : null
   const [oldPwd, setOldPwd] = useState('')
   const [newPwd, setNewPwd] = useState('')
   const [confirmPwd, setConfirmPwd] = useState('')
@@ -67,6 +69,41 @@ export const ChangePasswordDialog: React.FC<Props> = ({ onClose }) => {
       hideCloseButton={loading}
     >
       <form onSubmit={handleSubmit} className="change-pwd-form">
+        {browserUrl && (
+          <div className="change-pwd-browser-url">
+            <span className="change-pwd-browser-url__label">本机浏览器访问地址</span>
+            <div className="change-pwd-browser-url__row">
+              <code className="change-pwd-browser-url__code">{browserUrl}</code>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={() => {
+                  if (!navigator.clipboard?.writeText) {
+                    toast.info?.('请手动复制地址')
+                    return
+                  }
+                  void navigator.clipboard.writeText(browserUrl).then(
+                    () => toast.success('已复制访问地址'),
+                    () => toast.info?.('请手动复制地址'),
+                  )
+                }}
+              >
+                复制
+              </Button>
+              {desktopBridge && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => { void desktopBridge?.openExternal(browserUrl)?.catch(() => {}) }}
+                >
+                  打开
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
         {configured && <Input
           type="password"
           label="旧密码"

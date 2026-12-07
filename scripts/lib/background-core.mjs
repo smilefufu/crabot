@@ -5,7 +5,8 @@ import { join, resolve } from 'node:path'
 import product from './product-runtime.cjs'
 import { isDevelopmentTree } from './development-environment.mjs'
 import { createInstanceRuntime, inspectInstance, identity } from './instance-runtime.mjs'
-import { probeHealthStatus } from './mm-probe.mjs'
+import { probeHealthStatus, probeMmModules } from './mm-probe.mjs'
+import { stopInstance } from './instance-controller.mjs'
 import { cliLockToken, hasInheritedCliLock } from './cli-lock.mjs'
 
 // Caller owns the lifecycle lock and has completed initialization/migrations.
@@ -38,7 +39,7 @@ export async function launchBackgroundCore({ root, dataDir, env, mmPort, webPort
       await once(child, 'spawn')
     } finally { closeSync(fd) }
     controller = identity.inspectProcess(child.pid)
-    record = createInstanceRuntime({ root, dataDir, controllerPid: child.pid, mmPort })
+    record = createInstanceRuntime({ root, dataDir, controllerPid: child.pid, mmPort, webPort })
     const [ready] = await listening
     if (ready?.type !== 'crabot-supervisor-awaiting' || Object.keys(ready).length !== 1) throw new Error('Supervisor startup channel is not ready')
     const accepted = once(child, 'message', { signal: AbortSignal.timeout(10_000) })
@@ -47,6 +48,7 @@ export async function launchBackgroundCore({ root, dataDir, env, mmPort, webPort
     })])
     if (frame?.type !== 'crabot-supervisor-claimed' || frame.generation !== record.generation || Object.keys(frame).length !== 2) throw new Error('Supervisor did not claim its registered generation')
   } finally { if (child?.connected) child.disconnect(); child?.unref() }
+  const probeHost = env?.CRABOT_ADMIN_WEB_HOST === '::1' ? '[::1]' : env?.CRABOT_ADMIN_WEB_HOST === 'localhost' ? 'localhost' : '127.0.0.1'
   log('Starting in background; waiting for MM and Admin (up to 30s)...')
   const deadline = Date.now() + 30_000
   while (Date.now() < deadline) {
@@ -58,9 +60,17 @@ export async function launchBackgroundCore({ root, dataDir, env, mmPort, webPort
       try {
         // This existing unauthenticated API response proves the management Web
         // handler is ready, even before Vite/static UI or a model is configured.
-        const response = await fetch(`http://127.0.0.1:${webPort}/api/auth/me`, { signal: AbortSignal.timeout(1500) })
+        const response = await fetch(`http://${probeHost}:${webPort}/api/auth/me`, { signal: AbortSignal.timeout(1500) })
         if (response.status === 401 && (await response.json()).error === 'Unauthorized') return { record: state.record, ready: true }
       } catch { /* health is a separate observation, never process-ownership proof */ }
+      const modules = await probeMmModules(mmPort, undefined, { dataDir })
+      const admin = modules?.find(m => (m.module_id ?? m.id) === 'admin-web')
+      if (admin && (admin.status === 'error' || admin.status === 'schema_mismatch')) {
+        if (inspectInstance(dataDir).record?.generation === record.generation) {
+          await stopInstance(dataDir, { log }).catch(error => log(`[controller] cleanup after admin failure failed: ${error?.message ?? error}\n`))
+        }
+        throw Object.assign(new Error(`Admin module failed to start (status=${admin.status}); diagnostics: ${join(logs, 'admin-web.log')}`), { code: 'CRABOT_START_FAILED' })
+      }
     }
     await new Promise(resolve => setTimeout(resolve, 250))
   }

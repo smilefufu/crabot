@@ -72,6 +72,12 @@ export async function openDesktopSession(dataRoot) {
     return Object.freeze(session)
   } catch (error) {
     if (/^DESKTOP_[A-Z_]+$/.test(error?.code)) throw error
+    const reason = typeof error?.code === 'string' && /^[A-Z0-9_]{1,64}$/.test(error.code)
+      ? error.code
+      : typeof error?.name === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(error.name)
+        ? error.name
+        : 'UNKNOWN'
+    console.warn(`[DesktopSession] openDesktopSession unavailable (${expired ? 'TIMEOUT' : reason})`)
     fail(expired ? 'DESKTOP_CHALLENGE_EXPIRED' : 'DESKTOP_UNAVAILABLE')
   } finally { clearTimeout(timer); frames?.close(); socket?.destroy() }
 }

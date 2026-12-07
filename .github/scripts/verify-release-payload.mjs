@@ -77,6 +77,7 @@ const required = [
   'scripts/lib/scrapling-prepare.mjs',
   'scrapling-runtime.json',
   'scripts/lib/registry.mjs',
+  'scripts/lib/web-port.mjs',
   'crabot-agent/crabot-module.yaml',
   'crabot-memory/schema_version',
   'crabot-memory/uv.lock',

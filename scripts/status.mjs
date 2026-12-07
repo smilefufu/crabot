@@ -52,6 +52,7 @@ try {
     const latest = inspectInstance(DATA_DIR)
     if (latest.state === 'running' && latest.record.generation === instance.record.generation) {
       running = true; modules = snapshot
+      if (Number.isInteger(latest.record.web_port)) ENDPOINTS.admin_ui.url = `http://localhost:${latest.record.web_port}`
     }
   }
 } catch (error) { console.error(`[crabot] Cannot verify instance identity: ${error.message}`) }

@@ -91,7 +91,7 @@ export async function startDevelopment(root, { foreground = false, lockHeld = fa
     }
     const { runManagedCore } = await import('./managed-core.mjs')
     const { probeMmHealthy } = await import('./mm-probe.mjs')
-    const result = await runManagedCore({ root, dataDir: env.DATA_DIR, mmPort: developmentPorts.mm, env: prepared.env,
+    const result = await runManagedCore({ root, dataDir: env.DATA_DIR, mmPort: developmentPorts.mm, webPort: developmentPorts.web, env: prepared.env,
       stdio: ['inherit', 'inherit', 'inherit'], cleanup, log })
     const deadline = Date.now() + 30_000
     while (result.mm.exitCode === null && result.mm.signalCode === null && Date.now() < deadline) {

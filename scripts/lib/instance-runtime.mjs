@@ -32,7 +32,7 @@ function save(dataDir, record) {
   } finally { try { unlinkSync(pending) } catch {} }
 }
 
-export function createInstanceRuntime({ dataDir, root, controllerPid = process.pid, generation = randomUUID(), mmPort }) {
+export function createInstanceRuntime({ dataDir, root, controllerPid = process.pid, generation = randomUUID(), mmPort, webPort }) {
   mkdirSync(dataDir, { recursive: true })
   dataDir = realpathSync(dataDir)
   const controller = identity.inspectProcess(controllerPid)
@@ -44,7 +44,9 @@ export function createInstanceRuntime({ dataDir, root, controllerPid = process.p
     schema_version: 2,
     instance_id: createHash('sha256').update(controller.owner + '\0' + dataDir).digest('hex'),
     generation, data_dir: dataDir, install_root: realpathSync(root),
-    controller, mm: null, mm_port: mmPort, control_transport: 'pipe',
+    controller, mm: null, mm_port: mmPort,
+    ...(Number.isInteger(webPort) && webPort >= 1 && webPort <= 65535 ? { web_port: webPort } : {}),
+    control_transport: 'pipe',
   }
   save(dataDir, record)
   writePid(dataDir, controller.pid)

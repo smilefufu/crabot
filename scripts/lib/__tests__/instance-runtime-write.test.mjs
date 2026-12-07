@@ -119,6 +119,25 @@ test('cleanup still reports other runtime record removal errors and retains the 
   assert.deepEqual(fs.readFileSync(f.file), f.before)
 })
 
+test('optional web_port is stored and validated strictly without breaking legacy runtime records', async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), 'crabot-runtime-webport-')))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const record = createInstanceRuntime({ root, dataDir: root, mmPort: 19000, webPort: 18300 })
+  assert.equal(record.web_port, 18300)
+  assert.deepEqual(readInstanceRuntime(root), record)
+
+  const file = join(root, 'instance-runtime.json')
+  for (const invalid of [0, -1, 65536, 3000.5, '3000', null]) {
+    fs.writeFileSync(file, JSON.stringify({ ...record, web_port: invalid }))
+    assert.throws(() => readInstanceRuntime(root), { code: 'CRABOT_INSTANCE_UNVERIFIED' })
+  }
+
+  const withoutWebPort = { ...record }
+  delete withoutWebPort.web_port
+  fs.writeFileSync(file, JSON.stringify(withoutWebPort))
+  assert.deepEqual(readInstanceRuntime(root), withoutWebPort)
+})
+
 
 test('concurrent cleanup may remove mm.pid after its presence check without preventing runtime cleanup', async t => {
   const f = await fixture(t), read = fs.readFileSync, pidFile = join(f.root, 'mm.pid')
