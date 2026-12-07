@@ -144,6 +144,57 @@ test('protected upgrade verifies source exit and target protection before migrat
   assert.equal(result.results[1].state, 'kept_stopped')
 })
 
+for (const selectorChanged of [false, true]) {
+  test('protected recovery checks the actual selector after an interrupted switch (' + (selectorChanged ? 'target selected' : 'source retained') + ')', async () => {
+    const f = protectedUpgrade()
+    const select = f.operations.select
+    f.operations.select = async (...args) => {
+      assert.equal(f.records.at(-1).stage, 'selection_dispatched')
+      if (selectorChanged) await select(...args)
+      throw new Error('coordinator interrupted at the selector write')
+    }
+    const prior = await executeSystemUpgrade(f.plan, f.operations)
+    assert.equal(prior.phase, 'interrupted')
+    assert.equal(prior.platform_handoff, 'selection_dispatched')
+    assert.equal(await f.operations.selected(), selectorChanged ? target.id : source.id)
+    assert.ok(prior.results.every(row => !row.migration_dispatched))
+
+    f.operations.select = async (...args) => {
+      assert.equal(f.records.at(-1).stage, 'selection_dispatched')
+      await select(...args)
+    }
+    f.calls.length = 0
+    const recovered = await executeSystemRecovery(f.plan, prior, { mode: 'continue', operations: f.operations })
+    assert.equal(recovered.phase, 'completed')
+    assert.equal(recovered.exit_code, 0)
+    assert.equal(await f.operations.selected(), target.id)
+    assert.deepEqual(recovered.results.map(row => row.state), ['healthy', 'kept_stopped', 'healthy'])
+    assert.deepEqual(f.calls.slice(0, selectorChanged ? 3 : 5), [
+      ...(selectorChanged ? [] : ['platform-source-stopped', 'select-target']),
+      'platform-target-prepare', 'platform-target-start', 'platform-target-ready',
+    ])
+    assert.ok(!f.calls.some(call => call.startsWith('snapshot-') || call === 'platform-source-stop'))
+  })
+}
+
+test('protected selection remains fenced when the source exit cannot be revalidated', async () => {
+  const f = protectedUpgrade()
+  const select = f.operations.select
+  f.operations.select = async () => { throw new Error('selector write never reached the filesystem') }
+  const prior = await executeSystemUpgrade(f.plan, f.operations)
+  f.calls.length = 0
+  f.operations.select = select
+  f.operations.handoff.confirmSourceStopped = async () => {
+    f.calls.push('verify-source-exit')
+    throw new Error('source control exit unconfirmed')
+  }
+  const recovered = await executeSystemRecovery(f.plan, prior, { mode: 'continue', operations: f.operations })
+  assert.equal(recovered.phase, 'interrupted')
+  assert.equal(recovered.allow_start, undefined)
+  assert.equal(await f.operations.selected(), source.id)
+  assert.deepEqual(f.calls, ['verify-source-exit'])
+})
+
 test('explicit recovery after a reboot can verify prepared target facilities without repeating preparation or starting the old generation', async () => {
   const f = protectedUpgrade()
   f.operations.handoff.startTargetControl = async () => { throw new Error('reboot during activation') }

@@ -43,7 +43,7 @@ export function hasSystemUpgradeSnapshots(plan, results) {
     results.some(row => row.uid === entry.uid && row.stopped === true && row.snapshot?.system_operation_id === plan.id))
 }
 
-/** Advance the shared platform before UID migration. A repeated coordinator only observes entered effects. */
+/** Advance the shared platform before UID migration. Reconcile recorded effects before further dispatch. */
 export async function advanceSystemUpgradePlatform(plan, result, operations, stage) {
   validateSystemUpgradeHandoff(plan.execution_handoff)
   const { handoff } = operations
@@ -59,14 +59,18 @@ export async function advanceSystemUpgradePlatform(plan, result, operations, sta
     await enter('platform_source_stop_dispatched')
     await handoff.stopSource(result.platform_source)
   }
-  if (result.platform_handoff === 'platform_source_stop_dispatched' || result.platform_handoff === 'platform_source_stopped') {
-    if (await operations.selected() !== plan.source.id) throw handoffUnknown()
+  let selected = await operations.selected()
+  // Once the old coordinator is gone, the source selector proves the atomic switch did not publish.
+  const selectionNotPublished = result.platform_handoff === 'selection_dispatched' && selected === plan.source.id
+  if (result.platform_handoff === 'platform_source_stop_dispatched' || result.platform_handoff === 'platform_source_stopped' || selectionNotPublished) {
+    if (selected !== plan.source.id) throw handoffUnknown()
     await handoff.confirmSourceStopped(result.platform_source)
-    if (result.platform_handoff !== 'platform_source_stopped') await enter('platform_source_stopped')
+    if (result.platform_handoff === 'platform_source_stop_dispatched') await enter('platform_source_stopped')
     await enter('selection_dispatched')
     await operations.select(plan.source.id, plan.target.id)
+    selected = await operations.selected()
   }
-  if (await operations.selected() !== plan.target.id) throw handoffUnknown()
+  if (selected !== plan.target.id) throw handoffUnknown()
   if (handoff.needsTargetBoot && await handoff.needsTargetBoot()) {
     await stage('platform_target_boot_recovery')
     await handoff.recoverTargetBoot()
