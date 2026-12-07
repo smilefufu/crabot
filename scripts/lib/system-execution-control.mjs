@@ -9,7 +9,8 @@ import cliLocation from './cli-location.cjs'
 import hostExecution from './system-host-execution.cjs'
 import { connectExecutionControl } from '../../crabot-core/dist/execution-control-client.js'
 import { readSystemUserPermit, verifyRootDirectory } from './system-user.mjs'
-import { coordinatorIsRunning } from './system-coordinator.mjs'
+import { coordinatorIsRunning, coordinatorOwnsPid } from './system-coordinator.mjs'
+import { readSystemConversionStage } from './system-conversion-platform.mjs'
 import { connectExecutionStartup } from '../../crabot-core/dist/execution-startup-client.js'
 import { isExecutionProtectionStatus } from '../../crabot-shared/dist/execution-protection-status.js'
 import { readInstalledCoreRelease } from './core-release.mjs'
@@ -236,7 +237,23 @@ export async function assertExecutionStartupAvailable(peer, uid, method, { regis
   if (!entry) throw unavailable()
   registry.verifyAccount(entry)
   try { assertSystemControlAvailable(entry);return } catch (error) { if (error.code !== 'CRABOT_SYSTEM_BUSY') throw error }
-  if (method === 'prepare_instance') throw unavailable()
+  if (method === 'prepare_instance') {
+    const check = () => {
+      const { current, plan, progress } = readSystemConversionStage(registry, root, 'target_provision_dispatched', uid)
+      const row = progress.results.find(value => value.uid === uid)
+      const planned = plan.instances.find(item => item.entry.uid === uid)?.entry
+      if (!entry.enabled || !planned || Object.keys(planned).some(key => planned[key] !== entry[key])
+        || progress.target_platform !== 'ready' || row?.migrated !== true || row.registered !== true || row.configured !== true
+        || row.provision_dispatched !== true || row.provisioned === true) throw unavailable()
+      return current
+    }
+    const original = check()
+    if (peer.executable !== path.join(root, '.product-runtime/node/bin/node') || !await coordinatorOwnsPid(original, peer.pid)
+      || !same(peer, inspect(peer.pid))) throw unavailable()
+    const current = check()
+    if (current.id !== original.id || current.recovery_id !== original.recovery_id) throw unavailable()
+    return
+  }
   const parent = '/etc/crabot/system/permits', source = '/proc/' + peer.pid + '/fd/3'
   verifyRootDirectory(parent)
   if ((fs.lstatSync(parent).mode & 0o777) !== 0o700) throw unavailable()

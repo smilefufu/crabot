@@ -25,6 +25,10 @@ async function fixture(t) {
   const plan = planSystemConversion({ installRoot: '/opt/crabot-managed', source, target: { id: 'b'.repeat(64), version: '1.2.4' }, instances: [{ entry, observation }] })
   const store = new SystemOperationStore(registry), calls = []
   const conversion = {
+    checkTargetPlatform: async () => {},
+    prepareTargetPlatform: async () => {},
+    verifyTargetPlatform: async () => {},
+    provisionTarget: async () => {},
     fence: async () => { calls.push('fence'); return { id: randomUUID(), operation_id: plan.id, phase: 'fenced', installation: source } },
     stop: () => assert.fail('originally stopped'), snapshot: async () => { calls.push('snapshot'); return { id: randomUUID(), system_operation_id: plan.id,
       target_id: plan.target.id, backup: { id: randomUUID(), sha256: 'd'.repeat(64) } } },
@@ -55,6 +59,66 @@ test('conversion stage receipts reach protected registration under the same coor
   assert.deepEqual(registry.read(), [entry]); assert.equal(store.completion(plan.id).results[0].state, 'kept_stopped')
   assert.equal(store.maintenance().operation, 'conversion'); store.assertIdle()
   await assert.rejects(store.run(plan.id, { conversion }), { code: 'CRABOT_SYSTEM_OPERATION_INTERRUPTED' })
+})
+
+for (const bootNeeded of [false, true]) {
+  test('the same conversion continues before any account registration ' + (bootNeeded ? 'across a boot' : 'on the same boot'), options, async t => {
+    const { store, registry, plan, entry, conversion, calls } = await fixture(t)
+    conversion.prepareTargetPlatform = async () => { throw new Error('original platform setup interrupted') }
+    await store.prepare(plan)
+    const before = await store.run(plan.id, { conversion })
+    assert.equal(before.phase, 'interrupted')
+    assert.equal(before.target_platform, 'prepare_dispatched')
+    assert.deepEqual(registry.read(), [])
+    assert.throws(() => store.assertIdle(), { code: 'CRABOT_SYSTEM_BUSY' })
+    await assert.rejects(store.prepareRecovery(plan.id, 'cancel', { checkCoordinator: async () => {} }), { code: 'CRABOT_SYSTEM_CONVERSION_RECOVERY_REQUIRED' })
+
+    const recovery = await store.prepareRecovery(plan.id, 'continue', { checkCoordinator: async () => {} })
+    let ready = false
+    const recovered = await store.runRecovery(plan.id, recovery.recovery.id, {
+      ...conversion,
+      verify: async () => {},
+      verifyTargetData: () => assert.fail('a new migration is not mistaken for existing data'),
+      needsTargetBoot: async () => bootNeeded,
+      verifyTargetPlatform: async () => { if (!ready) throw new Error('no current Root receipt') },
+      prepareTargetPlatform: async () => { assert.equal(bootNeeded, false); ready = true },
+      recoverTargetBoot: async () => { assert.equal(bootNeeded, true); ready = true },
+      provisionTarget: async () => { assert.equal(ready, true); calls.push('provision') },
+      observeTarget: async () => ({ state: 'stopped', generation: null }),
+    })
+    assert.equal(recovered.exit_code, 0)
+    assert.equal(recovered.target_platform, 'ready')
+    assert.equal(recovered.results[0].provisioned, true)
+    assert.equal(recovered.results[0].state, 'observed_stopped')
+    assert.deepEqual(calls, ['fence', 'snapshot', 'select', 'seal', 'migrate', 'register', 'configure', 'provision'])
+    assert.deepEqual(registry.read(), [entry])
+    store.assertIdle()
+  })
+}
+
+test('recovery publishes the switch only after observing the original protected target still unselected', options, async t => {
+  const { store, registry, plan, conversion, calls } = await fixture(t)
+  await store.prepare(plan)
+  const original = await store.run(plan.id, { conversion: {
+    ...conversion,
+    selectTarget: async () => { throw new Error('selector dispatch was interrupted') },
+    selected: async () => { throw new Error('selector observation was interrupted') },
+  } })
+  assert.equal(original.phase, 'interrupted')
+  assert.equal(original.stage, 'command_switch_dispatched')
+  assert.equal(original.target_platform, 'pending')
+  assert.deepEqual(registry.read(), [])
+  const attempt = await store.prepareRecovery(plan.id, 'continue', { checkCoordinator: async () => {} })
+  const recovered = await store.runRecovery(plan.id, attempt.recovery.id, {
+    ...conversion,
+    verify: async () => {},
+    verifyTargetData: () => assert.fail('new migration is not existing data'),
+    selected: async () => 'legacy',
+    observeTarget: async () => ({ state: 'stopped', generation: null }),
+  })
+  assert.equal(recovered.exit_code, 0)
+  assert.deepEqual(calls, ['fence', 'snapshot', 'select', 'seal', 'migrate', 'register', 'configure'])
+  store.assertIdle()
 })
 
 for (const scenario of ['existing-managed', 'changed-account', 'extra-business-field', 'bad-schema', 'bad-id', 'unknown-kind']) {

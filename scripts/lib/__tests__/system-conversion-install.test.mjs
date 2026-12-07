@@ -17,6 +17,8 @@ import { materializeLegacyRelease } from './fixtures/legacy-release.mjs'
 import { writeCoreRelease, verifyCoreRelease } from '../core-release.mjs'
 import { installSystemCore } from '../system-conversion-install.mjs'
 const options = { skip: process.platform === 'win32' }
+const targetPlatform = { checkTargetPlatform: async () => {}, prepareTargetPlatform: async () => {},
+  verifyTargetPlatform: async () => {}, provisionTarget: async () => {} }
 async function fixture(t, { running = false } = {}) {
   const parent = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), 'crabot-conversion-install-')))
   t.after(() => fs.rm(parent, { recursive: true, force: true }))
@@ -45,6 +47,7 @@ async function fixture(t, { running = false } = {}) {
       await fs.writeFile(path.join(installRoot, 'bin/crabot'), launcher, { mode: 0o755 })
       return { installRoot, coreRoot, id: release.inventory_sha256, version: release.version, command: path.join(installRoot, 'bin/crabot') }
     },
+    checkTargetPlatform: async () => {},
     preflight: async value => {
       calls.push('preflight')
       return preflightLegacySystemConversion({ ...value, discoverRelease, readHints, checkRoot: () => {},
@@ -119,10 +122,19 @@ test('a noninteractive conversion cannot silently accept maintenance', options, 
   await assert.rejects(f.invoke({ confirm: undefined }), /交互终端/)
   await assert.rejects(fs.lstat(f.registry.directory), { code: 'ENOENT' })
 })
+test('unqualified execution protection prevents legacy conversion before asking to stop the instance', options, async t => {
+  const f = await fixture(t, { running: true })
+  await assert.rejects(f.invoke({ checkTargetPlatform: async () => { throw new Error('target architecture is unqualified') } }), /unqualified/)
+  assert.deepEqual(f.calls, ['install'])
+  assert.equal(await fs.readlink(f.global), path.join(f.old, 'cli.mjs'))
+  await assert.rejects(fs.lstat(f.registry.directory), { code: 'ENOENT' })
+})
+
 for (const incomplete of [false, true, 'migration', 'unsettled']) test('rerunning the original installer uses only an independently completed conversion: ' + incomplete, options, async t => {
   const f = await fixture(t); await f.invoke()
   const plan = f.submitted(), fence = f.args.fence
   const result = await f.store.run(plan.id, { conversion: {
+    ...targetPlatform,
     fence: () => fence.fence(plan.source, plan.id),
     snapshot: async () => ({ id: randomUUID(), system_operation_id: plan.id, target_id: plan.target.id, backup: { id: randomUUID(), sha256: 'c'.repeat(64) } }),
     selectTarget: () => f.command.select(plan),
@@ -152,6 +164,7 @@ test('a restored pre-data failure can be previewed and confirmed again without d
   const f = await fixture(t); await f.invoke()
   const plan = f.submitted(), fence = f.args.fence
   const result = await f.store.run(plan.id, { conversion: {
+    ...targetPlatform,
     fence: () => fence.fence(plan.source, plan.id), snapshot: async () => { throw Error('controlled backup failure') },
     selected: () => f.command.selected(plan), cancelSnapshot: async () => {},
     restoreSource: (id, operation) => fence.restore(f.old, id, operation),
@@ -199,6 +212,7 @@ test('a safely observed conversion recovery permits repeating the original insta
   const f = await fixture(t, { running: true }); await f.invoke()
   const plan = f.submitted(), fence = f.args.fence
   const original = await f.store.run(plan.id, { conversion: {
+    ...targetPlatform,
     fence: () => fence.fence(plan.source, plan.id), stop: async () => ({ state: 'stopped', request_acknowledged: true }),
     snapshot: async () => ({ id: randomUUID(), system_operation_id: plan.id, target_id: plan.target.id, backup: { id: randomUUID(), sha256: 'c'.repeat(64) } }),
     selectTarget: () => f.command.select(plan), sealSource: (id, operation) => fence.seal(f.old, id, operation),
@@ -208,6 +222,7 @@ test('a safely observed conversion recovery permits repeating the original insta
   assert.equal(original.exit_code, 1); assert.equal(original.results[0].state, 'unknown')
   const prepared = await f.store.prepareRecovery(plan.id, 'continue', { checkCoordinator: async () => {} })
   const restored = await f.store.runRecovery(plan.id, prepared.recovery.id, {
+    verifyTargetPlatform: targetPlatform.verifyTargetPlatform,
     verify: async () => assert.equal(await f.command.selected(plan), 'target'),
     verifyTargetData: async () => ({ verified: true, service_started: false }),
     observeTarget: async entry => entry.uid === plan.instances[0].entry.uid

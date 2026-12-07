@@ -28,6 +28,10 @@ function fixture({ fail, selectedAfterFailure, saveFailure, initiallyStopped = t
   }
   const operations = {
     save: async value => { journals.push(structuredClone(value)); if (saveFailure === value.stage) throw new Error('controlled journal failure') },
+    checkTargetPlatform: async () => {},
+    prepareTargetPlatform: async () => {},
+    verifyTargetPlatform: async () => {},
+    provisionTarget: async () => {},
     fence: action('fence', () => ({ id: fenceId, operation_id: plan.id, phase: 'fenced', installation: source })),
     stop: action('stop', entry => { states.set(entry.uid, 'stopped'); return { state: 'stopped', request_acknowledged: stoppedBeforeRequest ? null : true } }),
     snapshot: action('snapshot', () => ({ id: randomUUID(), system_operation_id: plan.id, backup: { id: randomUUID(), sha256: 'd'.repeat(64) }, target_id: target.id })),
@@ -49,6 +53,58 @@ test('conversion keeps a real legacy source distinct, snapshots all UIDs before 
     'migrate:1001', 'register:1001', 'configure:1001', 'startTarget:1001', 'migrate:1002', 'register:1002', 'configure:1002', 'observeTarget:1002'])
   assert.equal(f.states.get(1002), 'stopped')
   assert.equal(f.journals.some(value => value.stage === 'migration_dispatched' && value.current_uid === 1001 && !value.results[0].migrated), true)
+})
+
+test('conversion leaves the old runtime in place when target protection fails preflight', async () => {
+  const f = fixture()
+  f.operations.checkTargetPlatform = async () => { throw new Error('host lacks the fixed execution facilities') }
+  const result = await f.run()
+  assert.equal(result.stage, 'target_platform_preflight')
+  assert.equal(result.exit_code, 1)
+  assert.deepEqual(f.calls, [])
+  assert.equal(await f.operations.selected(), 'legacy')
+  assert.equal(f.states.get(1001), 'running')
+})
+
+test('conversion holds the selected target in maintenance when the Root control entry is unavailable', async () => {
+  const f = fixture()
+  f.operations.checkTargetPlatform = async () => {}
+  f.operations.prepareTargetPlatform = async () => {
+    assert.equal(f.journals.at(-1).stage, 'target_platform_prepare_dispatched')
+    assert.equal(await f.operations.selected(), 'target')
+    assert.equal(f.states.get(1001), 'stopped')
+    assert.ok(f.journals.at(-1).results.every(row => row.stopped && row.snapshot))
+  }
+  f.operations.verifyTargetPlatform = async () => { throw new Error('the target Root control entry was not authenticated') }
+  const result = await f.run()
+  assert.equal(await f.operations.selected(), 'target')
+  assert.equal(result.phase, 'interrupted')
+  assert.equal(result.stage, 'target_platform_prepare_dispatched')
+  assert.match(result.error.message, /was not authenticated/)
+  assert.ok(!f.calls.some(call => /^(migrate|register|configure|startTarget):/.test(call)))
+})
+
+test('conversion opens each registered UID before observing it or authorizing its Core', async () => {
+  const f = fixture()
+  const opened = []
+  f.operations.provisionTarget = async entry => {
+    const progress = f.journals.at(-1), row = progress.results.find(value => value.uid === entry.uid)
+    assert.equal(progress.target_platform, 'ready')
+    assert.equal(progress.stage, 'target_provision_dispatched')
+    assert.equal(progress.current_uid, entry.uid)
+    assert.equal(progress.allow_start, undefined)
+    assert.equal(row.registered && row.configured && row.provision_dispatched, true)
+    opened.push(entry.uid)
+  }
+  const start = f.operations.startTarget
+  f.operations.startTarget = async entry => {
+    assert.deepEqual(opened, [1001])
+    assert.equal(f.journals.at(-1).results[0].provisioned, true)
+    return start(entry)
+  }
+  const result = await f.run()
+  assert.deepEqual(opened, [1001, 1002])
+  assert.deepEqual(result.results.map(row => row.state), ['healthy', 'kept_stopped'])
 })
 
 test('unverified stopped hints and conflicting identity/data bindings do not become a conversion plan', () => {

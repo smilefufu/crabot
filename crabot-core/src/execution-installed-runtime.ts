@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import type { WorkerProcessIdentity } from 'crabot-shared'
 import type { LinuxExecutionObjectCapacityProfile } from './execution-linux-object-types.js'
 import type { ExecutionBackendRoleLimit } from './execution-opensandbox-types.js'
-import { parseLinuxExecutionInstalledProfile, type LinuxExecutionPlatformServiceRole } from './execution-installed-profile.js'
+import { isQualifiedLinuxExecutionArchitecture, parseLinuxExecutionInstalledProfile, type LinuxExecutionPlatformServiceRole } from './execution-installed-profile.js'
 import { executionUnitNames, renderLinuxExecutionUnits } from './execution-installed-units.js'
 import { recoverInstalledExecutionCatalog } from './execution-installed-catalog.js'
 import { LinuxExecutionServiceAuthority } from './execution-linux-service-authority.js'
@@ -150,7 +150,7 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
         },
         checkPolicy: async () => {
           assertOwner()
-          if (process.arch !== 'arm64') return { state: 'not_ready', reason_codes: ['PROFILE_UNQUALIFIED'] }
+          if (!isQualifiedLinuxExecutionArchitecture(process.arch)) return { state: 'not_ready', reason_codes: ['PROFILE_UNQUALIFIED'] }
           await Promise.all(['engine', 'server', 'uplink'].map(name => authorities.get(name as LinuxExecutionPlatformServiceRole)!.claim()));assertOwner()
           if (!peer('engine') || !peer('server') || !peer('uplink')) return { state: 'not_ready', reason_codes: ['BACKEND_UNAVAILABLE'] }
           try {

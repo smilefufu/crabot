@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { parseLinuxExecutionInstalledProfile, type LinuxExecutionInstalledProfile } from './execution-installed-profile.js'
+import { isQualifiedLinuxExecutionArchitecture, parseLinuxExecutionInstalledProfile, type LinuxExecutionInstalledProfile } from './execution-installed-profile.js'
 import { renderLinuxExecutionUnits } from './execution-installed-units.js'
 
 // Parser fixture only. These numbers are not a qualified deployment profile.
@@ -20,6 +20,11 @@ function profile(): LinuxExecutionInstalledProfile {
 }
 
 describe('sealed execution profile and fixed units', () => {
+  it('qualifies only the currently verified system-mode architecture', () => {
+    expect(isQualifiedLinuxExecutionArchitecture('arm64')).toBe(true)
+    expect(isQualifiedLinuxExecutionArchitecture('x64')).toBe(false)
+  })
+
   it('copies a closed, finite profile without creating host configuration', () => {
     const input = profile(), parsed = parseLinuxExecutionInstalledProfile(input)
     input.services.control.memory_bytes++

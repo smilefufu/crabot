@@ -53,6 +53,8 @@ async function fixture(t, { failure, nested = false } = {}) {
   let running = true
   const dependencies = { root: core, registry, fence, command,
     prepare: async () => { calls.push('prepare-services') },
+    platform: { checkTargetPlatform: async () => {}, prepareTargetPlatform: async () => {},
+      verifyTargetPlatform: async () => {}, provisionTarget: async () => {} },
     processes: (directory, options) => { assert.equal(directory, source); assert.deepEqual(options, { trustedTargetRoot: install }); return running ? [instances[0].observation.controller, instances[0].observation.mm].map(process => ({ process, uses_source: true })) : [] },
     legacy: async (entry, request) => {
       const action = request.action, phase = (await fence.inspect(source)).phase

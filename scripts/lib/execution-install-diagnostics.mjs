@@ -35,6 +35,7 @@ const reasons = {
   fixed_profile_unavailable: '当前完整发行缺少或无法读取 execution-profile.json。请使用附带匹配执行容量 profile 的完整 system 发行修复。',
   fixed_images_unavailable: '当前发行的 .execution-images 固定镜像材料缺失或不可读。请用匹配完整安装包修复，不在运行时拉取其它镜像。',
   fixed_profile_invalid: '当前 execution-profile.json 的格式或预算覆盖不合要求，请使用匹配的完整发行修复。',
+  profile_unqualified: '当前架构的 system mode 执行保护尚未通过验收。原发行与实例保持运行，待该架构通过验收后再转换。',
 }
 function repairReason(repairsByCode, stage, reason) {
   if (reason === 'service_unverified') {
@@ -46,7 +47,7 @@ export function executionInstallRetry(root) {
   if (typeof root !== 'string' || !root.startsWith('/') || /[\0\r\n]/.test(root)) return '重新运行原 system 安装/配置入口'
   return "sudo '" + (root + '/bin/crabot').replaceAll("'", "'\\''") + "' _execution-install"
 }
-export function executionInstallDiagnostic(error, root) {
+export function executionInstallDiagnostic(error, root, { conversionId, conversionPreflight = false } = {}) {
   const stage = Object.hasOwn(repairs, error?.install_step) ? error.install_step : 'preflight'
   const unavailable = ['ENOENT', 'EACCES', 'ENOTDIR'].includes(error?.code)
   let material
@@ -57,10 +58,13 @@ export function executionInstallDiagnostic(error, root) {
   const unknown = error?.code === 'CRABOT_EXECUTION_INSTALL_UNKNOWN'
   const unit = { anchor: 'network', engine: 'engine', images: 'engine', uplink: 'uplink', server: 'server' }[stage]
   const service = unit ? 'crabot-execution-' + unit + '.service' : 'crabot-execution.service'
+  const retry = conversionPreflight ? '重新执行原 system 安装命令'
+    : typeof conversionId === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(conversionId)
+      ? 'sudo crabot system recover ' + conversionId + ' --continue' : executionInstallRetry(root)
   return '[crabot-execution] 首次准备失败，阶段=' + stage + '；必要保护未放行，原材料已保留。'
     + reason + repairs[stage] + (unknown ? '原派发结果未知，重试不会重复创建；须由管理员核查原效果。' : '')
     + '只读排查：journalctl -u ' + service + ' -n 80 --no-pager；查看 root 私有 /var/lib/crabot-execution-install.json 的固定阶段。'
-    + '修复后由管理员执行：' + executionInstallRetry(root) + '；这是显式重试，成功应显示准备完成，且正式控制服务核验通过。不要删记录、建立空库或自动重做业务。'
+    + '修复后由管理员执行：' + retry + '；这是显式重试，成功应显示准备完成，且正式控制服务核验通过。不要删记录、建立空库或自动重做业务。'
 }
 
 const bootRepairs = {

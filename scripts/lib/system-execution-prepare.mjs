@@ -16,6 +16,8 @@ import { assertExecutionHostMountNamespace, parseExecutionHostNamespace, readExe
 import { proveBootInventory } from './execution-boot-backend.mjs'
 import { activeExecutionBootInvocation, executionManagerState } from './execution-systemd-boot.mjs'
 import { coordinatorUnit } from './system-coordinator.mjs'
+import { readSystemConversionStage } from './system-conversion-platform.mjs'
+import { verifySystemConversionRegistry } from './system-conversion.mjs'
 
 const state = '/var/lib/crabot-execution', base = '/crabot.slice/crabot-execution.slice'
 const bootInventoryFile = '/run/crabot-execution-domains/boot-inventory.json', bootInventoryMaximum = 1048576
@@ -157,6 +159,22 @@ export function assertExecutionHostReserve(profile, reserve) {
     || profile.platform.nano_cpus + reserve.nano_cpus > effectiveCpu || profile.platform.pids + reserve.pids > effectivePids) fail('host_reserve_insufficient')
 }
 
+export function assertInitialExecutionHost(root, profile, images) {
+  assertExecutionHostMountNamespace()
+  if (!fs.existsSync('/run/systemd/system') || fs.statfsSync('/sys/fs/cgroup', { bigint: true }).type !== 0x63677270n) fail('systemd_cgroup_unavailable')
+  assertExecutionHostReserve(profile, images.host_reserve)
+  for (const file of ['/usr/bin/systemctl', '/usr/bin/busctl', '/usr/bin/sleep', '/usr/bin/getent', '/usr/bin/mount', '/usr/sbin/useradd', '/usr/sbin/apparmor_parser']) protectedPath(file, false)
+  // iproute2 may install the fixed system command as a root-owned symlink.
+  protectedPath(fs.realpathSync('/usr/sbin/ip'), false)
+  protectedPath(path.join(root, '.execution-runtime/server/opensandbox_server/services/docker/security/apparmor.profile'), false)
+  read('/sys/kernel/security/apparmor/profiles', 1048576, false)
+  for (const [kind, material] of Object.entries(images.images)) {
+    const file = path.join(root, '.execution-images', kind + '.tar')
+    protectedPath(file, false)
+    if (fs.statSync(file).size !== material.bytes) fail()
+  }
+}
+
 function stat(file) {
   const s = fs.statSync(file, { bigint: true })
   return { dev: s.dev.toString(), inode: s.ino.toString() }
@@ -178,7 +196,14 @@ export async function handoffInstalledExecutionPlatform(upgrade) {
   return prepareFixedExecutionPlatform(upgrade.target.root, installed, undefined, upgrade)
 }
 
-async function prepareFixedExecutionPlatform(root, installed, recoverInstances, upgrade) {
+export async function prepareConvertedExecutionPlatform(root, assertConversion) {
+  assertConversion()
+  const installed = await verifySystemExecutionInstallation(root)
+  if (process.execPath !== installed.programs.node) fail('maintenance_unverified')
+  return prepareFixedExecutionPlatform(root, installed, undefined, undefined, assertConversion)
+}
+
+async function prepareFixedExecutionPlatform(root, installed, recoverInstances, upgrade, assertConversion) {
   if (process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0) fail()
   assertExecutionHostMountNamespace()
   const [{ default: native }, { acquireExecutionPlatformOwner }, { ExecutionPlatformInstallJournal, executionInstallFile, prepareExecutionPlatform },
@@ -201,6 +226,7 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
   let owner, bootCoordinator, stage = 'preflight'
   const assert = () => {
     owner?.assertOwner()
+    assertConversion?.()
     if (bootCoordinator && !isDeepStrictEqual(bootCoordinator, native.inspectProcess(bootCoordinator.pid))) fail('maintenance_unverified')
     assertExecutionHostMountNamespace()
     if (location.assertSelectedCli(root)?.id !== binding.core_id || !read(path.join(root, 'execution-profile.json'), 32768, false).equals(profileBytes)
@@ -438,25 +464,21 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
   const preflight = async () => {
     assert()
     if ((await verifySystemExecutionInstallation(root)).core_id !== installed.core_id || profile.arch !== currentExecutionImageArch()) fail()
-    if (!fs.existsSync('/run/systemd/system') || fs.statfsSync('/sys/fs/cgroup', { bigint: true }).type !== 0x63677270n) fail('systemd_cgroup_unavailable')
     registry.authority();const entries = registry.read()
-    if (!recoverInstances && !upgrade && entries.length) {
-      for (const entry of entries) registry.verifyAccount(entry)
-      const store = new SystemOperationStore(registry), m = store.maintenance(), job = m && store.read(store.file(m.id), true)
-      if (!job || !['upgrade', 'conversion'].includes(job.plan.kind) || job.boot_id !== binding.boot_id
-        || job.plan.target.id !== installed.core_id || job.progress?.results.length !== entries.length
-        || job.progress.results.some(row => row.stopped !== true || row.state === 'unknown')) fail('maintenance_unverified')
+    if (!recoverInstances && !upgrade) {
+      const store = new SystemOperationStore(registry), m = store.maintenance()
+      if (m?.operation === 'conversion') {
+        if (!assertConversion) fail('maintenance_unverified')
+        assertConversion()
+      } else if (entries.length) {
+        for (const entry of entries) registry.verifyAccount(entry)
+        const job = m && store.read(store.file(m.id), true)
+        if (!job || job.plan.kind !== 'upgrade' || job.boot_id !== binding.boot_id
+          || job.plan.target.id !== installed.core_id || job.progress?.results.length !== entries.length
+          || job.progress.results.some(row => row.stopped !== true || row.state === 'unknown')) fail('maintenance_unverified')
+      }
     }
-    assertExecutionHostReserve(profile, imageSet.host_reserve)
-    for (const file of ['/usr/bin/systemctl', '/usr/bin/busctl', '/usr/bin/sleep', '/usr/bin/getent', '/usr/bin/mount', '/usr/sbin/useradd', '/usr/sbin/apparmor_parser']) protectedPath(file, false)
-    // iproute2 may install the fixed system command as a root-owned symlink.
-    protectedPath(fs.realpathSync('/usr/sbin/ip'), false)
-    protectedPath(path.join(root, '.execution-runtime/server/opensandbox_server/services/docker/security/apparmor.profile'), false)
-    read('/sys/kernel/security/apparmor/profiles', 1048576, false)
-    for (const [kind, material] of Object.entries(imageSet.images)) {
-      const file = path.join(imagesPath, kind + '.tar');protectedPath(file, false)
-      if (fs.statSync(file).size !== material.bytes) fail()
-    }
+    assertInitialExecutionHost(root, profile, imageSet)
     assert();return binding
   }
   const restoreBoot = async first => {
@@ -485,6 +507,12 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
           || !maintenance.recovery_id || job.recovery?.id !== maintenance.recovery_id) fail('maintenance_unverified')
         return []
       }
+      if (maintenance.operation === 'conversion') {
+        if (!bootCoordinator) fail('maintenance_unverified')
+        const conversion = readSystemConversionStage(registry, root, 'target_platform_boot_recovery')
+        if (!conversion.record.recovery || !['prepare_dispatched', 'ready'].includes(conversion.progress.target_platform)) fail('maintenance_unverified')
+        return verifySystemConversionRegistry(registry, conversion.plan, conversion.progress).map(entry => entry.uid)
+      }
       if (!['start', 'stop', 'restart'].includes(maintenance.operation)) fail('maintenance_unverified')
       const targets = Array.isArray(job?.plan?.items) && job.plan.items.map(item => item.entry?.uid)
       if (job?.plan?.id !== maintenance.id || job?.plan?.action !== maintenance.operation || !Array.isArray(targets) || targets.length > controls
@@ -494,7 +522,8 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
     const bootPreflight = async context => {
       stage = 'boot_preflight';assert()
       const operations = new SystemOperationStore(registry), maintenance = operations.maintenance()
-      if (maintenance?.operation === 'upgrade' && maintenance.phase === 'running' && maintenance.stage === 'platform_target_boot_recovery') {
+      if (maintenance?.phase === 'running' && (maintenance.operation === 'upgrade' && maintenance.stage === 'platform_target_boot_recovery'
+        || maintenance.operation === 'conversion' && maintenance.stage === 'target_platform_boot_recovery')) {
         const job = operations.read(operations.file(maintenance.id), true)
         if (!job || job.boot_id !== binding.boot_id || job.recovery?.id !== maintenance.recovery_id || !maintenance.recovery_id) fail('maintenance_unverified')
         const pid = Number(await run('/usr/bin/systemctl', ['show', coordinatorUnit(job), '--property=MainPID', '--value']))

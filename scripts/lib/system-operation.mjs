@@ -10,7 +10,7 @@ import { readSystemBootId } from './system-context.mjs'
 import { executeSystemRecovery, systemRecoveryOptions } from './system-recovery.mjs'
 import { assertCoordinatorStopped } from './system-coordinator.mjs'
 import { executeSystemBatch } from './system-batch.mjs'
-import { executeSystemConversion, validateSystemConversionPlan } from './system-conversion.mjs'
+import { executeSystemConversion, validateSystemConversionPlan, verifySystemConversionRegistry } from './system-conversion.mjs'
 
 const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(value)
 export class SystemOperationStore {
@@ -155,10 +155,17 @@ export class SystemOperationStore {
     try {
       const record = this.read(this.file(id), true), maintenance = this.maintenance()
       if (!record || maintenance?.id !== id) throw systemError('此作业不再持有当前维护保护，未修改其他作业。')
-      if (record.plan.kind === 'conversion') systemRecoveryOptions(record.plan, record.progress)
+      if (record.plan.kind === 'conversion' && !systemRecoveryOptions(record.plan, record.progress)[mode]) {
+        throw systemError('原转换尚在准备保护或开通，当前仅可继续核对。', 'CRABOT_SYSTEM_CONVERSION_RECOVERY_REQUIRED')
+      }
       await checkCoordinator(record)
-      const items = record.plan.instances ?? record.plan.items, entries = this.registry.read()
-      for (const item of items) if (!entries.some(entry => entry.enabled && JSON.stringify(entry) === JSON.stringify(item.entry))) throw systemError('恢复期间用户绑定变化，未执行。', 'CRABOT_SYSTEM_INSTANCE_CHANGED')
+      const items = record.plan.instances ?? record.plan.items
+      if (record.plan.kind === 'conversion' && record.progress?.target_platform !== undefined) {
+        verifySystemConversionRegistry(this.registry, record.plan, record.progress)
+      } else {
+        const entries = this.registry.read()
+        for (const item of items) if (!entries.some(entry => entry.enabled && JSON.stringify(entry) === JSON.stringify(item.entry))) throw systemError('恢复期间用户绑定变化，未执行。', 'CRABOT_SYSTEM_INSTANCE_CHANGED')
+      }
       if (record.phase === 'completed' && maintenance.phase === 'completed' && !maintenance.unsettled.length) return null
       const attempt = randomUUID(), checkpoint = path.join(this.directory, 'jobs', attempt + '.checkpoint.json')
       this.write(checkpoint, { schema_version: 1, operation_id: id, attempt_id: attempt, previous: record }, 0o600)

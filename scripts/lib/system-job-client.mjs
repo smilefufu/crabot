@@ -13,6 +13,8 @@ export function systemOperationStage(stage) {
     platform_target_prepare_dispatched: '准备并验证目标执行保护', platform_target_prepared: '目标设施已准备',
     platform_target_start_dispatched: '启动目标执行控制服务', platform_target_ready: '目标执行保护已核验',
     platform_target_boot_recovery: '核验目标平台的本次开机恢复',
+    target_platform_preflight: '核对首次保护准备条件', target_platform_prepare_dispatched: '准备并核验首次执行保护',
+    target_platform_ready: '首次执行保护已核验', target_provision_dispatched: '核验本人开通设施', target_provision_ready: '本人开通已核验',
     migration_dispatched: '迁移本人数据', migration_completed: '本人数据迁移完成', target_start_dispatched: '恢复原运行实例',
     source_preparation_cancel_dispatched: '撤销未改数据的准备', source_start_dispatched: '恢复原版本实例', selection_unsettled: '共享切换结果待核对' }
   return labels[stage] ?? '核验实例状态'
@@ -30,10 +32,12 @@ export async function submitSystemOperation(plan, { root, store, recoveryId, log
   for (;;) {
     const current = store.read(store.file(plan.id), true), progress = current.progress
     const stage = progress && String(progress.current_uid ?? '') + ':' + String(progress.stage ?? '')
+    const platformStage = progress?.stage?.startsWith('target_platform_')
+      || progress?.platform_handoff && progress.stage?.startsWith('platform_')
     if (progress?.current_uid && stage !== lastStage) {
       const user = (plan.instances ?? plan.items).find(item => item.entry.uid === progress.current_uid)?.entry.user
       log('正在处理 ' + user + '：' + systemOperationStage(progress.stage))
-    } else if (progress?.platform_handoff && progress.stage?.startsWith('platform_') && stage !== lastStage) {
+    } else if (platformStage && stage !== lastStage) {
       log(systemOperationStage(progress.stage))
     }
     lastStage = stage

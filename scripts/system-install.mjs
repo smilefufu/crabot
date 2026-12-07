@@ -7,6 +7,8 @@ import { installSystemUserService, systemdAvailable } from './lib/system-service
 import cliLocation from './lib/cli-location.cjs'
 import { verifySystemExecutionInstallation } from './lib/system-execution-installation.mjs'
 import { runBounded } from './lib/run-bounded.mjs'
+import { SystemOperationStore } from './lib/system-operation.mjs'
+import { verifySelectedExecutionGeneration } from './lib/system-execution-upgrade.mjs'
 try {
   const root = path.resolve(fileURLToPath(new URL('../', import.meta.url))), registry = new SystemRegistry()
   registry.authority()
@@ -26,6 +28,16 @@ try {
     await registry.update(() => [], { create: true })
   } else registry.read()
   installSystemUserService(installation.root)
-  await runBounded(path.join(root, 'bin/crabot'), ['_execution-install'], { cwd: '/', timeout: 600000,
-    env: { PATH: '/usr/sbin:/usr/bin:/sbin:/bin', LANG: 'C.UTF-8' } })
+  const store = new SystemOperationStore(registry), maintenance = store.maintenance()
+  const conversion = maintenance?.operation === 'conversion' ? store.read(store.file(maintenance.id), true) : null
+  if (conversion?.plan.target.id === installation.id) {
+    if (conversion.phase !== 'completed' || conversion.progress?.target_platform !== 'ready'
+      || maintenance.phase !== 'completed' || maintenance.unsettled.length) {
+      throw systemError('旧发行转换尚未完成。请用 sudo crabot system status 核对并继续原转换作业。')
+    }
+    await verifySelectedExecutionGeneration(root, installation.id)
+  } else {
+    await runBounded(path.join(root, 'bin/crabot'), ['_execution-install'], { cwd: '/', timeout: 600000,
+      env: { PATH: '/usr/sbin:/usr/bin:/sbin:/bin', LANG: 'C.UTF-8' } })
+  }
 } catch (error) { console.error('[crabot] ' + error.message); process.exitCode = 1 }

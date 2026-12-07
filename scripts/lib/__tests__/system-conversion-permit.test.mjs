@@ -107,6 +107,7 @@ function dataFixture(action) {
   const stage = { snapshot: 'snapshot_dispatched', migrate: 'migration_dispatched', 'cancel-preparation': 'source_preparation_cancel_dispatched' }[action]
   f.record.progress.stage = stage; f.maintenance.stage = stage
   if (action === 'migrate') {
+    f.record.progress.target_platform = 'ready'
     f.sourceFence.phase = 'data_changing'; row.migration_dispatched = true
     row.snapshot = { id: randomUUID(), system_operation_id: f.record.plan.id, target_id: f.record.plan.target.id,
       backup: { id: randomUUID(), sha256: 'd'.repeat(64) } }
@@ -217,6 +218,7 @@ for (const changed of ['originally-stopped', 'not-resuming', 'not-dispatched', '
 
 function recoveryFixture() {
   const f = dataFixture('migrate'), row = f.record.progress.results[0]
+  delete f.record.progress.target_platform
   Object.assign(row, { migrated: true, registration_dispatched: true, registered: true, configured: true, resume_required: true })
   const base = structuredClone(f.record.progress), id = randomUUID()
   f.record.recovery = { id, mode: 'continue', base_progress: base }
@@ -233,6 +235,24 @@ test('post-data recovery only mints a read-only check with the original backup r
   for (const action of ['snapshot', 'migrate', 'stop-legacy', 'start-legacy', 'cancel-preparation']) {
     assert.throws(() => createLegacySystemConversionPermit({ ...f, action }))
   }
+})
+
+test('protected conversion recovery binds a never-dispatched migration to its exact recovery attempt', () => {
+  const f = dataFixture('migrate'), row = f.record.progress.results[0], id = randomUUID()
+  row.resume_required = true
+  const base = structuredClone(f.record.progress)
+  base.target_platform = 'prepare_dispatched'
+  base.results[0].migration_dispatched = false
+  f.record.recovery = { id, mode: 'continue', base_progress: base }
+  f.record.progress.recovery_mode = 'continue'
+  f.maintenance.recovery_id = id
+  const permit = createLegacySystemConversionPermit(f)
+  assert.equal(permit.recovery_id, id)
+  assert.equal(conversionMaintenanceMatches(permit, f.maintenance, f.bootId), true)
+  assert.equal(conversionMaintenanceMatches(permit, { ...f.maintenance, recovery_id: randomUUID() }, f.bootId), false)
+  base.target_platform = 'ready'
+  base.results[0].migration_dispatched = true
+  assert.throws(() => createLegacySystemConversionPermit(f), { code: 'CRABOT_SYSTEM_CONVERSION_PERMIT' })
 })
 for (const changed of ['no-recovery', 'other-recovery', 'mode', 'migration', 'registration', 'configuration', 'receipt', 'public-stage', 'allow-start']) {
   test('read-only recovery refuses incomplete root authority: ' + changed, () => {

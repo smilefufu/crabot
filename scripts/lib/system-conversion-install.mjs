@@ -43,7 +43,9 @@ export async function confirmSystemConversion() {
 export async function installSystemCore({ sourceRoot, installRoot, version, registry = new SystemRegistry(),
   store = new SystemOperationStore(registry), command = new LegacySystemCommandLink(), install = installStandaloneCli,
   fence = new LegacySystemEntryFence(), checkRoot = verifyRootDirectory, available = systemdAvailable, discoverRelease = discoverLegacySystemRelease, readHints = readLegacySystemHints,
-  preflight = preflightLegacySystemConversion, confirm = confirmSystemConversion, submit = submitSystemOperation, log = console.log }) {
+  preflight = preflightLegacySystemConversion,
+  checkTargetPlatform = async root => (await import('./system-conversion-job.mjs')).preflightSystemConversionTarget(root),
+  confirm = confirmSystemConversion, submit = submitSystemOperation, log = console.log }) {
   registry.authority(); installRoot = path.resolve(installRoot)
   let legacyRoot
   if (await present(path.join(installRoot, 'cli.mjs'))) legacyRoot = installRoot
@@ -94,6 +96,7 @@ export async function installSystemCore({ sourceRoot, installRoot, version, regi
   if (await command.selected(preview) !== 'legacy') throw systemError('共享命令并非原部署入口，未开始转换。')
   log('发现旧system部署 ' + source.version + '，正在准备完整新版；现有实例继续运行。')
   const prepared = await install({ sourceRoot, installRoot: targetRoot, scope: 'system', version })
+  await checkTargetPlatform(prepared.coreRoot)
   const result = await preflight({ root: prepared.coreRoot, sourceRoot: source.installRoot, registry })
   const plan = result.plan
   if (plan.install_root !== prepared.installRoot || plan.target.id !== prepared.id || plan.target.version !== prepared.version

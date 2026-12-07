@@ -139,6 +139,10 @@ async function readGeneration(material, coreId) {
   return original
 }
 
+export async function verifySelectedExecutionGeneration(root, coreId) {
+  return readGeneration(await readSystemExecutionUpgradeMaterial(root), coreId)
+}
+
 export async function previewSystemExecutionUpgrade(deployment) {
   assertExecutionHostMountNamespace()
   const material = await loadSystemExecutionUpgradeMaterials(deployment)

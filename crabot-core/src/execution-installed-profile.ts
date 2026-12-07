@@ -5,6 +5,10 @@ import type { ExecutionPlatformStoreLimits } from './execution-platform-state-ty
 import type { ExecutionControlLimits } from './execution-control-server.js'
 import type { LinuxExecutionProfile } from './execution-linux-resources.js'
 
+export function isQualifiedLinuxExecutionArchitecture(arch: NodeJS.Architecture): boolean {
+  return arch === 'arm64'
+}
+
 /** Canonical fields: protocol-execution-control §1.6. Sealed data only; no host paths or programs. */
 export type LinuxExecutionPlatformServiceRole = 'control' | 'anchor' | 'engine' | 'server' | 'uplink'
 export interface ExecutionAdmissionProfile { total: number; per_instance: number; wait_ms: number }

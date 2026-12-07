@@ -3,6 +3,7 @@
 import path from 'node:path'
 import { readFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { validLegacySystemDirectoryIdentity } from './legacy-system-directory.mjs'
 import { validateSystemEntries, systemError } from './system-registry.mjs'
 const versions = JSON.parse(readFileSync(new URL('../desktop/legacy-releases.json', import.meta.url), 'utf8')).versions
@@ -53,6 +54,98 @@ export function validateSystemConversionInstance(item, source) {
   return item
 }
 
+export function isSystemConversionSnapshot(snapshot, plan) {
+  return Boolean(snapshot && Object.keys(snapshot).length === 4 && uuid(snapshot.id) && snapshot.system_operation_id === plan.id
+    && snapshot.target_id === plan.target.id && uuid(snapshot.backup?.id) && hash(snapshot.backup.sha256)
+    && Object.keys(snapshot.backup).length === 2)
+}
+
+export function hasStoppedSystemConversionSources(plan, progress) {
+  return uuid(progress?.source_fence_id) && Array.isArray(progress.results) && progress.results.length === plan.instances.length
+    && plan.instances.every(({ entry }, index) => {
+      const row = progress.results[index]
+      return row?.uid === entry.uid && row.user === entry.user && row.stopped === true && row.snapshot_dispatched === true
+        && isSystemConversionSnapshot(row.snapshot, plan)
+    })
+}
+
+export function verifySystemConversionRegistry(registry, plan, progress) {
+  const entries = registry.read()
+  for (const { entry } of plan.instances) registry.verifyAccount(entry)
+  for (const entry of entries) {
+    const item = plan.instances.find(item => item.entry.uid === entry.uid)
+    const row = progress.results.find(row => row.uid === entry.uid)
+    if (!isDeepStrictEqual(entry, item?.entry) || row?.registration_dispatched !== true) fail('原转换目标的注册身份已改变，保留维护保护。')
+  }
+  if (progress.results.some(row => row.registered === true && !entries.some(entry => entry.uid === row.uid))) {
+    fail('原转换已确认的注册绑定缺失，保留维护保护。')
+  }
+  return entries
+}
+
+export async function advanceSystemConversionProtection(result, operations, stage, { recovering = false } = {}) {
+  const ready = async () => {
+    result.target_platform = 'ready'
+    await stage('target_platform_ready')
+  }
+  const prepare = async () => {
+    result.target_platform = 'prepare_dispatched'
+    await stage('target_platform_prepare_dispatched')
+    await operations.prepareTargetPlatform()
+  }
+  if (result.target_platform === 'pending') {
+    if (recovering && await operations.selected() === 'legacy') {
+      await stage('command_switch_dispatched')
+      await operations.selectTarget()
+      await stage('target_command_selected')
+    }
+    await stage('source_seal_dispatched')
+    await operations.sealSource(result.source_fence_id, result.id)
+    await stage('source_sealed')
+    await prepare()
+  } else {
+    try {
+      await operations.verifyTargetPlatform()
+      return await ready()
+    } catch (error) {
+      if (error.code === 'CRABOT_SYSTEM_JOURNAL_FAILED') throw error
+      if (await operations.needsTargetBoot()) {
+        await stage('target_platform_boot_recovery')
+        await operations.recoverTargetBoot()
+      } else if (result.target_platform === 'prepare_dispatched') await prepare()
+      else throw error
+    }
+  }
+  await operations.verifyTargetPlatform()
+  await ready()
+}
+
+export async function completeSystemConversionAccount(row, entry, operations, stage, save) {
+  if (!row.migrated) {
+    if (row.migration_dispatched) fail('原数据迁移已经派发，结果尚未确认；保留维护保护。')
+    row.migration_dispatched = true; await stage('migration_dispatched', row.uid)
+    const migrated = await operations.migrate(entry, row.snapshot)
+    if (migrated?.migrated !== true || migrated.service_started !== false) fail('本人迁移完成结果尚未确认。')
+    row.migrated = true; await stage('migration_completed', row.uid)
+  }
+  if (!row.registered) {
+    row.registration_dispatched = true; await stage('registration_dispatched', row.uid)
+    await operations.register(entry)
+    row.registered = true; await save()
+  }
+  if (!row.configured) {
+    if (row.configure_dispatched) fail('原本人服务配置已经派发，结果尚未确认；保留维护保护。')
+    row.configure_dispatched = true; await stage('service_configure_dispatched', row.uid)
+    await operations.configure(entry)
+    row.configured = true; await save()
+  }
+  if (!row.provisioned) {
+    row.provision_dispatched = true; await stage('target_provision_dispatched', row.uid)
+    await operations.provisionTarget(entry)
+    row.provisioned = true; await stage('target_provision_ready', row.uid)
+  }
+}
+
 export async function executeSystemConversion(plan, operations) {
   validateSystemConversionPlan(plan)
   const result = { schema_version: 1, kind: 'conversion', id: plan.id, phase: 'running', stage: 'preparing',
@@ -78,6 +171,14 @@ export async function executeSystemConversion(plan, operations) {
   }
   await save()
   try {
+    await stage('target_platform_preflight')
+    await operations.checkTargetPlatform()
+  } catch (error) {
+    if (error.code === 'CRABOT_SYSTEM_JOURNAL_FAILED') throw error
+    result.error = errorOf(error)
+    return finish()
+  }
+  try {
     await stage('source_fence_dispatched')
     const fenced = await operations.fence(plan.source, plan.id)
     if (!uuid(fenced?.id) || fenced.operation_id !== plan.id || fenced.phase !== 'fenced'
@@ -102,11 +203,10 @@ export async function executeSystemConversion(plan, operations) {
     for (const row of result.results) {
       row.snapshot_dispatched = true; await stage('snapshot_dispatched', row.uid)
       const snapshot = await operations.snapshot(items.get(row.uid).entry, plan.id)
-      if (!snapshot || Object.keys(snapshot).length !== 4 || !uuid(snapshot.id) || snapshot.system_operation_id !== plan.id
-        || snapshot.target_id !== plan.target.id || !uuid(snapshot.backup?.id) || !hash(snapshot.backup.sha256)
-        || Object.keys(snapshot.backup).length !== 2) fail('旧实例备份回执不属于本次转换。')
+      if (!isSystemConversionSnapshot(snapshot, plan)) fail('旧实例备份回执不属于本次转换。')
       row.snapshot = snapshot; await stage('snapshot_ready', row.uid)
     }
+    result.target_platform = 'pending'
     await stage('command_switch_dispatched')
     await operations.selectTarget()
     await stage('target_command_selected')
@@ -151,9 +251,7 @@ export async function executeSystemConversion(plan, operations) {
     return finish()
   }
   try {
-    await stage('source_seal_dispatched')
-    await operations.sealSource(result.source_fence_id, plan.id)
-    await stage('source_sealed')
+    await advanceSystemConversionProtection(result, operations, stage)
   } catch (error) {
     if (error.code === 'CRABOT_SYSTEM_JOURNAL_FAILED') throw error
     return interrupted(error)
@@ -161,14 +259,7 @@ export async function executeSystemConversion(plan, operations) {
   for (const row of result.results) {
     const item = items.get(row.uid)
     try {
-      row.migration_dispatched = true; await stage('migration_dispatched', row.uid)
-      const migrated = await operations.migrate(item.entry, row.snapshot)
-      if (migrated?.migrated !== true || migrated.service_started !== false) fail('本人迁移完成结果尚未确认。')
-      row.migrated = true; await stage('migration_completed', row.uid)
-      row.registration_dispatched = true; await stage('registration_dispatched', row.uid)
-      await operations.register(item.entry); row.registered = true; await save()
-      await stage('service_configure_dispatched', row.uid)
-      await operations.configure(item.entry); row.configured = true; await save()
+      await completeSystemConversionAccount(row, item.entry, operations, stage, save)
       if (row.resume_required) {
         row.start_dispatched = true; await stage('target_start_dispatched', row.uid)
         result.allow_start = { uid: row.uid, core_id: plan.target.id }; await save()
