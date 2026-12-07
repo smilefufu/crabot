@@ -39,6 +39,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
       onClose={loading ? () => {} : onCancel}
       title={title}
       description={message}
+      contentClassName={warning ? 'modal-content--warning' : undefined}
       hideCloseButton
       dismissOnBackdrop={!loading}
       dismissOnEscape={!loading}

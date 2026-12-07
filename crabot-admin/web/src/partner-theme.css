@@ -24,6 +24,13 @@
   --border-highlight: var(--border);
   --sidebar-width: 230px;
 }
+.modal-content--warning {
+  --warning-text: light-dark(#805300, #e8b44a);
+  --warning-text-dim: light-dark(#805300, #d7b46f);
+  --warning-text-muted: light-dark(#805300, #c1a978);
+  --error: light-dark(#b52c35, #f18e94);
+}
+.modal-content--warning .modal-actions { flex-wrap: wrap; }
 .sidebar { background: var(--bg-secondary); }
 .partner-identity { display: flex; align-items: center; gap: 10px; text-decoration: none; color: var(--text-primary); }
 .partner-identity strong { font-size: 17px; font-weight: 600; }
