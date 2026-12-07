@@ -45,13 +45,13 @@ export function reconcileSystemService(current, service, controller, uid) {
 
 // Operational readiness for browser configuration/diagnostics. Always observe
 // current health: a newly registered module need not wait for MM's periodic cache.
-export async function probeSystemReadiness(port, dataDir) {
-  const unavailable = { ready: false, health: 'unhealthy' }
-  const modules = await probeMmModules(port, undefined, { dataDir })
+export async function probeSystemReadiness(port, dataDir, { expectedServer } = {}) {
+  const unavailable = { ready: false, health: 'unhealthy' }, options = { dataDir, expectedServer }
+  const modules = await probeMmModules(port, undefined, options)
   const required = ['admin-web', 'crabot-agent', 'memory-default'].map(id => modules?.find(module => module.module_id === id))
   if (required.some(module => module?.status !== 'running' || !Number.isInteger(module.port))) return unavailable
   const statuses = []
-  for (const target of [port, ...required.map(module => module.port)]) statuses.push(await probeHealthStatus(target, undefined, { dataDir }))
+  for (const target of [port, ...required.map(module => module.port)]) statuses.push(await probeHealthStatus(target, undefined, options))
   if (statuses.some(status => !['healthy', 'degraded'].includes(status))) return unavailable
   return { ready: true, health: statuses.includes('degraded') ? 'degraded' : 'healthy' }
 }

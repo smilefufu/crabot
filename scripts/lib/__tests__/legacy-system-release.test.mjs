@@ -3,8 +3,11 @@ import assert from 'node:assert/strict'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { tmpdir } from 'node:os'
-import { materializeLegacyRelease } from './fixtures/legacy-release.mjs'
+import { materializeLegacyRelease, materializeLegacySystemPreview } from './fixtures/legacy-release.mjs'
 import { discoverLegacySystemRelease, discoverFencedLegacySystemRelease } from '../legacy-system-release.mjs'
+import { LegacySystemEntryFence } from '../legacy-system-fence.mjs'
+import { verifyLegacyReleaseEntries } from '../legacy-release-identity.mjs'
+import { randomUUID } from 'node:crypto'
 import { legacyEntryFiles, entryFenceBytes } from '../legacy-entry-files.mjs'
 const options = { skip: process.platform === 'win32' }
 async function fixture(t, version = 'v2026.10.15.1') {
@@ -86,4 +89,27 @@ for (const changed of ['partial', 'user-fence', 'modified-code', 'source-marker'
   if (changed === 'source-marker') await fs.mkdir(path.join(f.root, '.git'))
   if (changed === 'writable-file') await fs.chmod(path.join(f.root, 'scripts/start.mjs'), 0o666)
   await assert.rejects(discoverFencedLegacySystemRelease(args), { code: 'CRABOT_LEGACY_UNSUPPORTED' })
+})
+
+
+test('the pinned preview is a Linux x64 system source and retains its identity through fencing and restoration', options, async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), 'crabot-legacy-system-preview-')))
+  t.after(() => fs.rm(directory, { recursive: true, force: true }))
+  const version = await materializeLegacySystemPreview(directory)
+  const args = { root: directory, platform: 'linux', arch: 'x64', ownerUid: process.getuid(), checkRoot: async () => {} }
+  const installation = await discoverLegacySystemRelease(args)
+  assert.equal(installation.version, version)
+  assert.deepEqual(Object.keys(installation), ['version', 'installRoot', 'code_fingerprint'])
+  await assert.rejects(verifyLegacyReleaseEntries(directory, { platform: 'linux', arch: 'x64' }), { code: 'CRABOT_LEGACY_UNSUPPORTED' })
+  await assert.rejects(discoverLegacySystemRelease({ ...args, arch: 'arm64' }), { code: 'CRABOT_LEGACY_UNSUPPORTED' })
+  const fence = new LegacySystemEntryFence(args), operation = randomUUID()
+  const fenced = await fence.fence(installation, operation)
+  assert.deepEqual(await discoverFencedLegacySystemRelease(args), installation)
+  const member = path.join(directory, 'scripts/lib/managed-core.mjs'), original = await fs.readFile(member)
+  await fs.appendFile(member, '\n// fixture changed\n')
+  await assert.rejects(discoverFencedLegacySystemRelease(args), { code: 'CRABOT_LEGACY_UNSUPPORTED' })
+  await assert.rejects(fence.restore(directory, fenced.id, operation))
+  await fs.writeFile(member, original)
+  await fence.restore(directory, fenced.id, operation)
+  assert.deepEqual(await discoverLegacySystemRelease(args), installation)
 })

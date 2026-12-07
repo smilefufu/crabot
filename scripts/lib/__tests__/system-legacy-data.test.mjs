@@ -50,7 +50,7 @@ async function fixture(t, { fails = false } = {}) {
   const runtimeOptions = { observeAccount: async () => observed(), observeProcesses: async (_, use) => use({ state: 'stopped' }, null) }
   const operationId = randomUUID(), sourceFenceId = randomUUID(), params = { source, observation, sourceFenceId, operationId, targetRoot, manifestFile,
     env: {}, runtimeOptions, inspectEnvironment: async () => ({ status: 'absent' }), prepareEnvironment: () => assert.fail('absent legacy environment must not execute Python'),
-    processes: async (root, use) => { assert.equal(root, sourceRoot); return use({ state: 'stopped' }) } }
+    processes: async root => { assert.equal(root, sourceRoot); return { state: 'stopped' } } }
   const invoke = (action, extra) => maintainLegacySystemUser(entry, { ...params, action, ...extra })
   return { entry, dataDir, sourceRoot, targetRoot, operationId, sourceFenceId, params, original, manifestFile, choose, invoke }
 }
@@ -211,7 +211,7 @@ for (const changed of ['schema', 'backup', 'manifest', 'source-active', 'data-re
     if (changed === 'schema') await fsp.writeFile(path.join(f.dataDir, 'fixture/SCHEMA_VERSION'), 'v1')
     if (changed === 'backup') await fsp.writeFile(path.join(f.dataDir + '.desktop-backups', snapshot.backup.id, 'data/system-conversion', f.operationId, 'legacy-instance.json'), 'changed backup')
     if (changed === 'manifest') await fsp.writeFile(f.manifestFile, JSON.stringify({ ...JSON.parse(f.original), crabot_home: f.targetRoot, data_dir: f.dataDir, port_offset: 200 }))
-    if (changed === 'source-active') extra.processes = async (_, use) => use({ state: 'running' })
+    if (changed === 'source-active') extra.processes = async () => ({ state: 'running' })
     if (changed === 'data-replaced') { await fsp.rename(f.dataDir, f.dataDir + '-original'); await fsp.mkdir(f.dataDir, { mode: 0o700 }) }
     if (changed === 'other-running-target') extra.inspectCurrent = () => ({ state: 'running', record: { install_root: f.sourceRoot } })
     if (changed === 'unknown-runtime') extra.inspectCurrent = () => ({ state: 'starting' })

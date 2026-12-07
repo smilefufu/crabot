@@ -3,7 +3,7 @@ import transport from './pinned-process-rpc.cjs'
 const unavailable = () => Object.assign(new Error('旧实例连接或进程归属无法继续核验；未重试停机，保留原安装。'), { code: 'CRABOT_LEGACY_RUNTIME_UNVERIFIED' })
 
 export async function openLegacyMmRpc(expected, port, options = {}) {
-  let rpc, read = false
+  let rpc, read = false, submitted = false
   try { rpc = await transport.openPinnedProcessRpc(expected, port, options) }
   catch { throw unavailable() }
   return {
@@ -18,8 +18,10 @@ export async function openLegacyMmRpc(expected, port, options = {}) {
     },
     async shutdown() {
       try {
-        if (!read) throw unavailable()
-        await rpc.call('shutdown', {}, { verifyAfter: false })
+        if (!read || submitted) throw unavailable()
+        submitted = true
+        const params = options.expectedGeneration === undefined ? {} : { expected_generation: options.expectedGeneration }
+        await rpc.call('shutdown', params, { verifyAfter: false })
       } catch { rpc.close(); throw unavailable() }
     },
     close: rpc.close,

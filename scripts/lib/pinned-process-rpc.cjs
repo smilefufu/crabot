@@ -1,4 +1,4 @@
-// One verified local process, one established TCP connection, no reconnect or retry.
+// One verified local process and one connection. No reconnect or retry.
 const { Agent, request } = require('node:http')
 const { connect } = require('node:net')
 const { once } = require('node:events')
@@ -10,10 +10,16 @@ const remoteCodes = new Set(['INVALID_REQUEST', 'PERMISSION_DENIED', 'METHOD_NOT
 const diagnose = (error, stage) => error?.code === 'CRABOT_PROCESS_RPC' && typeof error.stage === 'string' ? error
   : unavailable(stage, typeof error?.code === 'string' && error.code.length <= 128 && /^(?:ERR_[A-Z_]+|E[A-Z]+|ABORT_ERR)$/.test(error.code) ? { transport_code: error.code } : {})
 
-async function openPinnedProcessRpc(expected, port, { signal, timeoutMs = 5000, source = 'module-manager', maxResponseBytes = 256 * 1024, transport, dataDir, moduleRuntime } = {}) {
-  if (transport || dataDir && require('./runtime-control.cjs').hasRuntimeControl(dataDir)) {
+async function openPinnedProcessRpc(expected, port, { signal, timeoutMs = 5000, source = 'module-manager', maxResponseBytes = 256 * 1024, transport, dataDir, moduleRuntime, expectedGeneration } = {}) {
+  const requireLocal = expectedGeneration !== undefined
+  if (requireLocal && (!dataDir || transport || moduleRuntime || typeof expectedGeneration !== 'string' || !expectedGeneration)) {
+    throw unavailable('binding-before-connect')
+  }
+  if (transport || requireLocal || dataDir && require('./runtime-control.cjs').hasRuntimeControl(dataDir)) {
     if (!transport) {
-      const control = await require('./runtime-control.cjs').openRuntimeControl(dataDir, { expectedServer: moduleRuntime ? undefined : expected })
+      const control = await require('./runtime-control.cjs').openRuntimeControl(dataDir, {
+        expectedServer: moduleRuntime ? undefined : expected, expectedGeneration,
+      })
       transport = {
         verify() {
           control.verify()

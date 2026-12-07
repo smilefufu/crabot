@@ -4,7 +4,7 @@ import { promises as fs, realpathSync } from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { discoverLegacySystemRelease, verifyLegacySystemCodePaths } from './legacy-system-release.mjs'
-import { legacyReleaseFiles } from './legacy-release-files.mjs'
+import { legacyLinuxSystemRelease } from './legacy-release-files.mjs'
 import { verifyRootDirectory } from './system-user.mjs'
 import { systemError } from './system-registry.mjs'
 import management from './desktop-management.cjs'
@@ -17,9 +17,11 @@ const fence = file => entryFenceBytes(file, 'system')
 const sameRelease = (a, b) => a && b && Object.keys(a).length === 3 && Object.keys(b).length === 3
   && ['version', 'installRoot', 'code_fingerprint'].every(key => a[key] === b[key])
 
-// ownerUid/checkRoot are owned temporary-tree fixtures, never CLI/env options.
+// ownerUid/checkRoot/arch are owned temporary-tree fixtures, never CLI/env options.
 export class LegacySystemEntryFence {
-  constructor({ ownerUid = 0, checkRoot = verifyRootDirectory } = {}) { this.ownerUid = ownerUid; this.checkRoot = checkRoot }
+  constructor({ arch = process.arch, ownerUid = 0, checkRoot = verifyRootDirectory } = {}) {
+    this.arch = arch; this.ownerUid = ownerUid; this.checkRoot = checkRoot
+  }
   authority() {
     if (process.platform === 'win32' || process.getuid?.() !== this.ownerUid || this.ownerUid === 0 && process.platform !== 'linux') {
       throw systemError('旧共享入口仅Linux管理员可隔离或恢复。', 'CRABOT_SYSTEM_ADMIN_REQUIRED')
@@ -44,6 +46,11 @@ export class LegacySystemEntryFence {
     return directory
   }
   attributes(root, files) { return verifyLegacySystemCodePaths(root, ['VERSION', ...Object.keys(files)], this.ownerUid) }
+  files(version) {
+    const release = legacyLinuxSystemRelease(catalog, version)
+    if (!release || release.arch && release.arch !== this.arch) fail()
+    return release.files
+  }
   async read(root, directory) {
     const file = path.join(directory, 'transaction.json'), stat = await fs.lstat(file)
     if (stat.uid !== this.ownerUid || (stat.mode & 0o777) !== 0o600 || stat.nlink !== 1) fail()
@@ -52,10 +59,10 @@ export class LegacySystemEntryFence {
     try { record = JSON.parse(bytes) } catch { fail() }
     const installation = record?.installation
     if (record?.schema_version !== 1 || !uuid(record.id) || !uuid(record.operation_id)
-      || !installation || Object.keys(installation).length !== 3 || installation.installRoot !== root || !catalog.versions.includes(installation.version)
+      || !installation || Object.keys(installation).length !== 3 || installation.installRoot !== root
       || !['fencing', 'fenced', 'restoring', 'restored', 'data_changing'].includes(record.phase)
       || !record.originals || JSON.stringify(Object.keys(record.originals)) !== JSON.stringify(entries)) fail()
-    const files = legacyReleaseFiles(catalog, installation.version, 'linux')
+    const files = this.files(installation.version)
     if (installation.code_fingerprint !== hash(JSON.stringify({ version: installation.version, root, files }))) fail()
     for (const name of entries) {
       const saved = record.originals[name]
@@ -66,7 +73,7 @@ export class LegacySystemEntryFence {
     return record
   }
   async states(root, record) {
-    const files = legacyReleaseFiles(catalog, record.installation.version, 'linux')
+    const files = this.files(record.installation.version)
     await this.attributes(root, files)
     if ((await regular(path.join(root, 'VERSION'))).bytes.toString('utf8').trim() !== record.installation.version) fail()
     for (const [name, expected] of Object.entries(files)) if (!entries.includes(name) && hash((await regular(path.join(root, name))).bytes) !== expected) fail()
@@ -91,10 +98,10 @@ export class LegacySystemEntryFence {
       if (record && record.phase !== 'restored') {
         if (record.operation_id !== operationId || !sameRelease(record.installation, installation) || !['fencing', 'fenced'].includes(record.phase)) fail()
       } else {
-        const recognized = await discoverLegacySystemRelease({ root, platform: 'linux', ownerUid: this.ownerUid, checkRoot: this.checkRoot })
+        const recognized = await discoverLegacySystemRelease({ root, platform: 'linux', arch: this.arch, ownerUid: this.ownerUid, checkRoot: this.checkRoot })
         if (!sameRelease(recognized, installation)) fail()
         const originals = Object.create(null)
-        const files = legacyReleaseFiles(catalog, recognized.version, 'linux')
+        const files = this.files(recognized.version)
         for (const name of entries) {
           const { bytes, mode } = await regular(path.join(root, name))
           if (hash(bytes) !== files[name] || mode & 0o022) fail()
@@ -103,9 +110,9 @@ export class LegacySystemEntryFence {
         record = { schema_version: 1, id: randomUUID(), operation_id: operationId, installation: recognized, phase: 'fencing', originals }
         await this.write(directory, record)
       }
-      const states = await this.states(root, record)
+      const states = await this.states(root, record), files = this.files(record.installation.version)
       for (const name of entries) if (states.get(name) === 'original') {
-        if (hash((await regular(path.join(root, name))).bytes) !== legacyReleaseFiles(catalog, record.installation.version, 'linux')[name]) fail()
+        if (hash((await regular(path.join(root, name))).bytes) !== files[name]) fail()
         await replace(path.join(root, name), fence(name), record.originals[name].mode)
       }
       record.phase = 'fenced'; await this.write(directory, record)

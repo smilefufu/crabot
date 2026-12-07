@@ -21,5 +21,35 @@
       "scripts/start.mjs": "d9cad4b8ffb2916ed16eeb9728d219b4579171a799efd8693cd4ada394e4f367",
       "scripts/supervisor.mjs": "c266a8beadc8faff36bf33494a478a2af33e27e27cda0af5d2d3fb71a036a29d"
     }
+  },
+  "linux_system_versions": {
+    "v2026.12.4.1": {
+      "arch": "x64",
+      "transport": "ipc",
+      "archive_sha256": "83ab7af5d1fc3a69d1d015c4503b53df988fbb03086d4b64aad4454c1882bfe9",
+      "files": {
+        "cli.mjs": "5f52740d46b974ed3f32129e307d5762cd8d642dacb4e368b7a938cab61ebb19",
+        "crabot.cmd": "eecdb03ae8979d47c6e7094bea23d2ccc4064a38c4a2cad06d8b132b457dcb38",
+        "scripts/start.mjs": "cf86a5d95377f66f28dfca291b71bcfd52bd5d40080f9750ebaa70077528e897",
+        "scripts/supervisor.mjs": "b894331d5121b5b38e761bff5ccf92deca418cf4076e7aba8dc8c2e3c2dada87",
+        "crabot-core/dist/main.js": "0a94f60923405d6311e08e2124f9b66ea0e4ccb5bf8fcabadbad950b41610d46",
+        "crabot-core/dist/index.js": "5681d9b958632c20a26cabd9bbdaa3baf897d80a1935aaa0014c3e3262bcaa1a",
+        "crabot-core/dist/module-runtime-registry.js": "6ddae5d1c7b233b51088b083fc189f92f2c4f2e5e4bddb6e9122e0e46628ab53",
+        "crabot-core/dist/core-modules.js": "79f5950b260cc33ade2b2e756665528bf91a664ec32089eb0eacde2ccc9c825d",
+        "scripts/lib/background-core.mjs": "fda9ffda5c1724d339513051ce8566b3fe879d282aa33e939eaf8492573c7525",
+        "scripts/lib/managed-core.mjs": "0f6e17701bc93ef844d5c6a7342d77c435693c801c6177fb0a24f707d9b97590",
+        "scripts/lib/supervisor-bootstrap.mjs": "e0db3262add41a2825ef59a6689c59e6df6e6804a0e7416be992d52c3cdb7cca",
+        "scripts/lib/supervisor-shutdown.mjs": "b0af9f2660dd67810e665ba47caa1a143bd8ab9ccd2c29e733940d9be663c38b",
+        "scripts/lib/instance-runtime.mjs": "7543d1f613f2a656e86eccfef73591f7dc985d649a5ef5ef563b4b90d9332183",
+        "scripts/lib/instance-runtime-record.cjs": "d05047acac4bea141b7632e43d375d518a30928ab18cda635cffc6f0726eded2",
+        "scripts/lib/runtime-control.cjs": "1561bba6b42440d8d1c469f143973b8e824462c69597d74749b33b3941e3bd6e",
+        "scripts/lib/local-auth-transport.cjs": "b6f0f5c173660671188946df3a53716238fefc3d1c45a843ad7cb7f607fe71cf",
+        "scripts/lib/process-identity.cjs": "6a7b84497d8ed35bd3215661557e206f64f4d2cf183c33ddddd589590a782b50",
+        "scripts/lib/native-build.cjs": "d0e1a8026ac7bb42f129a87133fbea62814ddbd5a4f19472b2f68940af76a7af",
+        "scripts/lib/pid.mjs": "8749e4cd986ff064899ea0c2a7e2a945f251ab2b45297b4e771818388f7ecf8e",
+        "crabot-core/dist/runtime-stream.js": "a516a786c9cb03515511234ab551ee60df1960e2e3695f5f4032602775d588e4",
+        "crabot-shared/dist/runtime-rpc.js": "2b1d26d085f123f257b4ba83362d0a8d064a900bfccfd5154894e72950f1245e"
+      }
+    }
   }
 }

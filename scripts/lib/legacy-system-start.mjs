@@ -12,6 +12,7 @@ import { discoverLegacySystemAccount } from './legacy-system-account.mjs'
 import { discoverLegacySystemDeployment, withObservedLegacySystemBinding } from './legacy-system-runtime.mjs'
 import { assertLegacySystemDataLayout, inspectLegacySystemDataDirectory } from './legacy-system-directory.mjs'
 import { readVersionMaintenance } from './version-maintenance.mjs'
+import { legacySystemReleaseTransport } from './legacy-system-release.mjs'
 import { probeSystemReadiness } from './system-control.mjs'
 import identity from './process-identity.cjs'
 const execute = promisify(execFile)
@@ -49,7 +50,10 @@ export async function startRestoredLegacySystemInstance(entry, context, { expect
       if (current.data_dir !== entry.data_dir || current.controller.executable !== node || current.mm.executable !== node
         || identity.sameProcess(expected.controller, current.controller) || identity.sameProcess(expected.mm, current.mm)
         || readVersionMaintenance(entry.data_dir)) fail()
-      const health = await readiness(19000 + entry.port_offset)
+      const port = 19000 + entry.port_offset
+      const health = legacySystemReleaseTransport(context.release.version) === 'ipc'
+        ? await readiness(port, entry.data_dir, { expectedServer: current.mm })
+        : await readiness(port)
       const checked = await discoverLegacySystemDeployment(context, options)
       if (!identity.sameProcess(current.controller, checked.controller) || !identity.sameProcess(current.mm, checked.mm)) fail()
       inspectLegacySystemDataDirectory(entry.data_dir, expected.data_directory)

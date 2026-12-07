@@ -10,7 +10,7 @@ const { RuntimeStreamChannel } = require('../../crabot-core/dist/runtime-stream.
 const filename = 'runtime-control.json'
 const failure = () => new RuntimeRpcError('SERVICE_UNAVAILABLE', 'Verified local runtime control is unavailable')
 
-function readDescription(dataDir) {
+function readDescription(dataDir, expectedGeneration) {
   const file = path.join(dataDir, filename), stat = fs.lstatSync(file)
   const self = identity.inspectProcess(process.pid)
   if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 65536
@@ -24,6 +24,8 @@ function readDescription(dataDir) {
     || !identity.sameProcess(value.server, identity.inspectProcess(value.server.pid))
     || value.socket_address !== transport.authAddress(dataDir, value.server, 'runtime')) throw failure()
   const record = readInstanceRuntime(dataDir)
+  if (expectedGeneration !== undefined && (record?.control_transport !== 'pipe' || record.generation !== expectedGeneration
+    || value.generation !== expectedGeneration)) throw failure()
   if (record && (!record.mm || !identity.sameProcess(record.mm, value.server)
     || record.generation !== value.generation || record.install_root !== value.root || record.mm_port !== value.target)) throw failure()
   return { value, bytes }
@@ -37,8 +39,7 @@ function hasRuntimeControl(dataDir) {
 async function openRuntimeControl(dataDir, { expectedServer, expectedGeneration } = {}) {
   let socket, peer
   try {
-    const description = readDescription(dataDir)
-    if (expectedGeneration !== undefined && description.value.generation !== expectedGeneration) throw failure()
+    const description = readDescription(dataDir, expectedGeneration)
     if (expectedServer && !identity.sameProcess(expectedServer, description.value.server)) throw failure()
     const connection = await transport.connectLocalAuth(description.value.socket_address, { stream: true })
     socket = connection.socket
@@ -48,7 +49,7 @@ async function openRuntimeControl(dataDir, { expectedServer, expectedGeneration 
     let closed = false
     const verify = () => {
       if (closed || socket.destroyed) throw failure()
-      const current = readDescription(dataDir)
+      const current = readDescription(dataDir, expectedGeneration)
       if (!current.bytes.equals(description.bytes)) throw new RuntimeRpcError('STALE_INSTANCE', 'Runtime changed during the call')
     }
     const close = () => { closed = true; peer.close(); socket.destroy() }
@@ -67,8 +68,8 @@ async function openRuntimeControl(dataDir, { expectedServer, expectedGeneration 
   }
 }
 
-async function callRuntimeControl(dataDir, call, { timeoutMs, expectedGeneration } = {}) {
-  const connection = await openRuntimeControl(dataDir, { expectedGeneration })
+async function callRuntimeControl(dataDir, call, { timeoutMs, expectedGeneration, expectedServer } = {}) {
+  const connection = await openRuntimeControl(dataDir, { expectedGeneration, expectedServer })
   try { return await connection.call(call, { timeoutMs }) }
   finally { connection.close() }
 }

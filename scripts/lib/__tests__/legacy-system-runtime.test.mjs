@@ -189,3 +189,14 @@ test('a stopped binding stays stopped under fencing and a newly started instance
   await assert.rejects(withFencedLegacySystemRuntime(f.context, expected, () => { called = true }, f.options), { code: 'CRABOT_LEGACY_SYSTEM_RUNTIME' })
   assert.equal(called, false)
 })
+
+
+test('a preview definition must agree with the directory observed at the original launch', options, async t => {
+  const f = fixture(t)
+  f.context.release.version = 'v2026.12.4.1'
+  f.snapshot.data_dir = f.other
+  await assert.rejects(f.discover(), { code: 'CRABOT_LEGACY_SYSTEM_RUNTIME' })
+  assert.equal(f.calls(), 1)
+  f.snapshot.data_dir = f.data
+  assert.equal((await f.discover()).data_dir, f.data)
+})

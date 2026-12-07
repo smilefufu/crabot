@@ -6,7 +6,8 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { validLegacySystemDirectoryIdentity } from './legacy-system-directory.mjs'
 import { validateSystemEntries, systemError } from './system-registry.mjs'
-const versions = JSON.parse(readFileSync(new URL('../desktop/legacy-releases.json', import.meta.url), 'utf8')).versions
+import { legacyLinuxSystemRelease } from './legacy-release-files.mjs'
+const catalog = JSON.parse(readFileSync(new URL('../desktop/legacy-releases.json', import.meta.url), 'utf8'))
 const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(value)
 const hash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
 const absolute = value => typeof value === 'string' && path.posix.isAbsolute(value) && path.posix.normalize(value) === value && value !== '/' && !/[\0\r\n]/.test(value)
@@ -29,7 +30,7 @@ export function validateSystemConversionPlan(plan) {
   if (!plan || plan.schema_version !== 1 || plan.kind !== 'conversion' || !uuid(plan.id)
     || Object.keys(plan).length !== fields.length || fields.some(key => !Object.hasOwn(plan, key))) fail('旧共享转换计划格式不兼容。')
   const { install_root: installRoot, source, target, instances } = plan
-  if (!absolute(installRoot) || !source || Object.keys(source).length !== 3 || !versions.includes(source.version)
+  if (!absolute(installRoot) || !source || Object.keys(source).length !== 3 || !legacyLinuxSystemRelease(catalog, source.version)
     || !absolute(source.installRoot) || source.installRoot === installRoot || !hash(source.code_fingerprint)
     || !target || Object.keys(target).length !== 2 || !hash(target.id)
     || !/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(target.version ?? '') || !Array.isArray(instances)) fail('旧共享来源、目标或转换集合无法核验。')
@@ -39,7 +40,7 @@ export function validateSystemConversionPlan(plan) {
 }
 export function validateSystemConversionInstance(item, source) {
   validateSystemEntries([item?.entry])
-  if (!source || Object.keys(source).length !== 3 || !versions.includes(source.version)
+  if (!source || Object.keys(source).length !== 3 || !legacyLinuxSystemRelease(catalog, source.version)
     || !absolute(source.installRoot) || !hash(source.code_fingerprint)) fail('旧共享来源无法核验。')
   if (!item || Object.keys(item).length !== 2 || !Object.hasOwn(item, 'entry') || !Object.hasOwn(item, 'observation')) fail('转换计划只能包含运维绑定和观察。')
   const { entry, observation: value } = item

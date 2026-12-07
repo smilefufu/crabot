@@ -3,6 +3,14 @@ export function legacyReleaseFiles(catalog, version, platform = process.platform
   return { ...catalog.files, ...catalog.version_files[version], ...catalog.platform_files?.[platform] }
 }
 
+// Preview entries here apply only to shared Linux conversion. Desktop keeps
+// its separate catalog, even when a preview has the same launcher layout.
+export function legacyLinuxSystemRelease(catalog, version) {
+  if (Object.hasOwn(catalog.linux_system_versions, version)) return catalog.linux_system_versions[version]
+  if (catalog.versions.includes(version)) return { transport: 'tcp', files: legacyReleaseFiles(catalog, version, 'linux') }
+  return null
+}
+
 // These exact launchers are emitted by the published install.ps1 in both
 // supported releases (system Node or private Node; downloaded LF/Git CRLF).
 // They are installed bytes, not permission to normalize arbitrary old code.
