@@ -292,10 +292,16 @@ describe('builtin worker 生产装配（PR F 第 2 步）', () => {
     const { internals } = boot()
     const runtime = internals.buildBuiltinWorkerRuntime({ worker_id: 'original', workspace: { root: tmpRoot }, principal_permissions: testPrincipal() })!
     await runtime.assertExecutionProtectionReady!()
-    vi.mocked(internals.rpcClient.callModuleManagerSensitive).mockRejectedValueOnce(new Error('Core protection lost'))
-    await expect(runtime.assertExecutionProtectionReady!()).rejects.toThrow('执行保护尚未通过核验')
-    expect(internals.rpcClient.callModuleManagerSensitive).toHaveBeenCalledWith('verify_execution_ready', {}, 'p7f-runtime-agent',
-      { authorizationBearer: 'fixture-runtime-bearer', timeoutMs: 2000 })
+    const lostProof = new Error('Core protection lost')
+    vi.mocked(internals.rpcClient.callModuleManagerSensitive).mockRejectedValueOnce(lostProof)
+    await expect(runtime.assertExecutionProtectionReady!()).rejects.toMatchObject({
+      name: 'ExecutionProtectionError', code: 'SERVICE_UNAVAILABLE', cause: lostProof,
+    })
+    expect(internals.rpcClient.callModuleManagerSensitive).toHaveBeenCalledTimes(2)
+    for (const call of [1, 2]) {
+      expect(internals.rpcClient.callModuleManagerSensitive).toHaveBeenNthCalledWith(call,
+        'verify_execution_ready', {}, 'p7f-runtime-agent', { authorizationBearer: 'fixture-runtime-bearer', timeoutMs: 2000 })
+    }
   })
 
   it('runs a real production Write through Harness and builtin Engine with current Core proof', async () => {
@@ -1413,7 +1419,7 @@ describe('builtin worker 生产装配（PR F 第 2 步）', () => {
   // --- 缺配置时 fail-loud ---
 
   it('model_config 缺 cost_effective slot → 工厂抛错，spawn 如实落成一次失败尝试（不静默降级）', async () => {
-    const { internals } = boot(makeConfig({ modelConfig: { fast: connInfo('model-A') } }))
+    const { internals } = boot(makeConfig({ modelConfig: { powerful: connInfo('model-A') } }))
     const managerKey = (`test::${'friend-noconf'}` as ManagerKey)
 
     // Keep this test on the intended factory failure seam instead of the earlier runtime
