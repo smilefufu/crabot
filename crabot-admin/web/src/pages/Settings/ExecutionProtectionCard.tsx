@@ -186,6 +186,9 @@ export function ExecutionProtectionCard() {
       {user?.desired_policy === 'enabled' && user.owner_verification === 'unavailable' &&
         <p className="settings-card__hint">此安装的本人验证暂不可用，关闭设置保持锁定。</p>}
       {status?.deployment_mode === 'system' && <p className="settings-card__hint">此安装要求使用沙盒。管理后台已连接。</p>}
+      {status?.deployment_mode === 'system' && !checking && state === 'ready' && <p className="settings-card__hint">
+        如果任务仍不能运行，请到「模块」页检查 crabot-agent 和 memory-default。只重启状态为 stopped 的模块，再请管理员运行 crabot system status 确认实例恢复。
+      </p>}
       {status?.deployment_mode === 'system' && <>
         <Button variant="secondary" aria-expanded={desktopOpen} onClick={() => setDesktopOpen(open => !open)}>专属桌面</Button>
         {desktopOpen && <ManagedDesktopPanel executionReady={state === 'ready' && !checking} />}

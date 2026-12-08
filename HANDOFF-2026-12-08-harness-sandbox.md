@@ -68,6 +68,8 @@ P119 关键证据还包括 `linux-arm64-p119-paired-early-start-diagnostics-2026
 
 在途响应专项的五份副本均已正常停止并保留原盘。首轮 `input/p119-arm64-late-tool.xnwchege` 误用 Manager trace 格式；关机盘只读按原指令及三个调用 ID 核实明确未执行。第二轮 `faor39ra` 因 A 恢复未健康失败；第三轮 `rsimw1wh` 保存了当前保护和模块时间线，重现同一失败。第四轮 `u6dzgyl0` 在模块修复前因夹具未刷新 B 的登录收到 401，已修正。第五轮 `fvlg4vd7` 在 `/private/tmp/cq-p119-late-tool.z4vtxodd/lima` 完整通过，批量恢复作业 `859bdd6a-4cf5-47c4-9bd9-81bb7e9ae33b` 两实例已启动，随后两份实际 Git 有持久投递，旧 Worker 模型请求保持一次、原 Bash 无副作用、在线及最终工作资源归零。BOOT/engine/uplink 原代保持，Root/server 是显式修复的新代；模型响应为合成 loopback，产品门禁、Worker 和 Git 为实际运行。宿主最低 47.54 GiB、内存压力正常、无新增 swap，donor 不变。证据 `linux-arm64-p119-inflight-tool-refusal-and-repair-20261209.json` 保留全部失败并核对 60 份文件摘要。会话 `75406`、`47411`、`33975`、`48566` 均以 1 完成；`68161` 以 0 完成；均不能继续轮询。
 
+随后仅修正已确认修复指引的可见性：system mode 的新鲜 `ready` 观察也显示检查两个模块、只重启 stopped 项和管理员核验的步骤。原后端原因消失时，原诊断内的指引也会消失。前端先红后绿、13 项回归、类型检查及 Vite 构建通过，没有自动启停或新增请求。源入口与构建包摘要保存在 `admin-ready-module-repair-guidance-20261209.json`；不是新正式发行包或 GUI 实机验收。MM 与 Admin 源码仍与 P119 封包完全相同：cutover 消费一次凭据后发起自动启动；保护拒绝后，Admin 的切换重试只对账原标记并等待 Agent，不再创建模块。不能把重放已撤销的 cutover 凭据当修法，自动补启动涉及生命周期语义，需按已列规则确认。
+
 本轮还只读核对了 Engine hooks 的实际装配：Builtin Worker 只注册固定内部 handler，子 Agent 追加固定内部 handler；普通命令 hook 的宿主 spawn 前有 system 拒绝门禁，尚无受管执行资格。不通过给测试额外注册任意命令来声称正式入口已支持，也不把它与外部 Codex/Claude 原生 hooks 混为一项。证据为 `linux-arm64-p119-hook-registration-readonly-review-20261209.json`。
 
 ## Linux x64 原生资格进度

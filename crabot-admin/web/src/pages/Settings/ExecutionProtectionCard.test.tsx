@@ -40,6 +40,18 @@ it('shows the verified repair order when the shared backend was replaced', async
   expect(screen.getByRole('button', { name: '重新核验' })).toBeVisible()
 })
 
+it('keeps the stopped-module repair visible after protection becomes ready without restarting anything', async () => {
+  request.mockResolvedValueOnce({ ...status, reason_codes: ['BACKEND_UNAVAILABLE'] })
+    .mockResolvedValueOnce({ ...status, state: 'ready', reason_codes: [] })
+  render(<ExecutionProtectionCard />)
+  expect(await screen.findByText('专用沙盒服务暂不可用')).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: '重新核验' }))
+  expect(await screen.findByText('基础执行保护已就绪')).toBeVisible()
+  expect(screen.getByText(/到「模块」页检查 crabot-agent 和 memory-default/)).toBeVisible()
+  expect(screen.getByText(/只重启状态为 stopped 的模块.*crabot system status/)).toBeVisible()
+  expect(request.mock.calls.map(args => args[0])).toEqual(['/execution-protection/status', '/execution-protection/status'])
+})
+
 it('reports an unknown observation after a failed check and hides the system card for unverified modes', async () => {
   request.mockRejectedValueOnce(new Error('/private/raw-socket'))
     .mockResolvedValueOnce({ ...status, deployment_mode: 'unverified', state: 'unknown', reason_codes: [], core_version: null })
@@ -81,6 +93,7 @@ it('shows the saved user mode choice alongside the sandbox policy that is actual
   expect(screen.getByRole('alert')).toHaveTextContent('可以访问该账号可用的文件和凭据')
   expect(screen.getByText('已保存开启沙盒，重启 Crabot 后生效。')).toBeVisible()
   expect(screen.queryByText('当前无法启动需要沙盒的新任务。')).toBeNull()
+  expect(screen.queryByText(/到「模块」页检查 crabot-agent 和 memory-default/)).toBeNull()
 })
 
 it('gives the installation owner a platform-specific repair while the default protection is unavailable', async () => {
