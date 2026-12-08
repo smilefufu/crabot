@@ -59,6 +59,8 @@ P119 的大部分 Linux ARM64 验收已通过，包括正式初始化、整机�
 
 P119 关键证据还包括 `linux-arm64-p119-paired-early-start-diagnostics-20261208.json`、`linux-arm64-p119-structured-controller-exit-20261208.json`、`linux-arm64-p119-real-work-hard-limit-20261208.json`、`linux-arm64-p119-three-instance-elastic-pool-20261208.json` 和 `linux-arm64-p119-scoped-workspace-recovery-20261208.json`。
 
+同封签 P119 已补齐计划脚本五种结果的正式 API 实机复验，包括成功、仅 stderr、非零退出、超时和输出超限。真实 Bash 的 AppArmor、1.5 核／1.25 GiB／零 swap／192 PIDs、原工作区、原来源/trigger/摘要和投递目标均通过。六次真实 Git 持久交付，在线归还及后续复用通过，Root/Core/Agent 原代保持，最终工作资源归零并正常关机。证据为 `linux-arm64-p119-real-scheduled-script-20261208.json`。成功副本为 `/private/tmp/cq-p119-schedules.tbcu_5s3/lima`，已停止；夹具为 evidence 同级 `input/p119-arm64-schedules.3pybwm_3`。第一轮夹具未观察到 Bash 即结束，未记录完整进程时序；后续实测活动标记早于 Bash 启动，改为有界等待实际进程后通过。第二轮把普通聊天账本用于 `system-tasks`，已由只读停机盘证实消息落盘，业务未重放。两轮均已保存原盘和记录。
+
 ## Linux x64 原生资格进度
 
 - 当前有 P09 Linux x64 发行包和仿真客机组装证明，但那不是原生 AMD64 实机验收。
@@ -76,11 +78,15 @@ P119 关键证据还包括 `linux-arm64-p119-paired-early-start-diagnostics-2026
 - Linux user mode：已完成真实 cgroup v2 / systemd 用户管理器限额前置验证，以及 Polkit 原生本人认证挑战验证；正式 Crabot 本机设置服务、管理后台关闭入口和完整 Core→Agent→MCP 仍未接通。设计稿待确认：`2026-12-06-linux-user-sandbox-integration-design.md`。
 - macOS user mode：已完成 Virtualization.framework 私有 Linux 客体、文件协作和资源采样原型；不是正式产品集成。设计稿待确认：`2026-12-06-macos-user-sandbox-integration-design.md`。
 - Windows：现有 UTM 测试 VM 是 ARM64 Windows 11，用于 MXC/Job 的原生 API 和 GUI 验收；不等于 x64。P117 只读介质与验收材料已备好，Guest Agent 不可用，必要时通过 UTM GUI 登录。尚未完成正式包端到端验收。
+- Windows 最近复查仍在密码登录页。`utmctl exec ... --cmd cmd.exe /c ver` 外层返回 0，但正文明确报告 Guest Agent 未运行或未安装，不能记为命令执行成功。新记录为 `windows-utm/35-login-and-guest-agent-recheck-20261208.json`，原登录交接仍待完成。
+- 外部 Worker 仍未取得完整准入。固定执行器和受管 Codex 会话的分项通过，不等于正式 Worker 可用。`2026-12-05-managed-codex-human-approval-design.md` 仍为待确认，不能从 Manager 的 `respond_to_worker_ui` 推定人类授权，也不能据材料齐备开放当前 `EXECUTION_POLICY_UNSUPPORTED` 门禁。
 - 开源 OpenSandbox 仍是已选底座；Crabot 自有受限 Root 控制服务负责 system mode 身份、资源总账和准入。保持此前确认的本地管理边界，不把本轮扩大到无关管理网络或存储迁移。
 
 ## 文档仓与规格状态
 
 `crabot-docs` 是独立 Git 仓。此次任务使用的隔离副本为 `/private/tmp/crabot-harness-safety-docs-20261203`；其 `protocol-system.md` 与 `protocol-execution-control.md` 已与当时 `origin/main` 对齐。真实嵌套文档仓 `/Users/fufu/codes/playground/crabot/crabot-docs` 有其它本地工作，未经核对不得 reset、rebase 或清理。
+
+已只更新真实文档仓的远端引用至当前 `8ce2d45`，本地分支和 WIP 未改。隔离副本补回该提交的原实施计划和 `protocol-execution-safety.md`，不得再用旧的 `93e5e95` 缓存计划安排剩余验收。
 
 已获确认并实施/验收的系统转换设计包括：升级保护平台交接、旧 system 安装首次保护转换、Linux x64 公开预览版的本人 UID IPC 绑定。需要接手时先按当前文档状态确认，不要仅凭旧对话推定新增设计点已获批准。
 

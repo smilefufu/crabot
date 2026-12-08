@@ -385,6 +385,7 @@
 - 从 P09 随包配置核对启动最低有效资源为 4 vCPU、10 GiB 内存及 2,048 PIDs。阿里云 `ecs.g8i.xlarge` 和 AWS `m7i.xlarge` 的规格均为 x64、4 vCPU、16 GiB。仓库自托管 runner 为 0，云规格核对记录为 `linux-x64-p09-native-host-preflight-targets-20261208.json`。
 - 原生 x64 测试载体已实测可用。独立临时分支在 GitHub Ubuntu 24.04 runner 中实际创建 KVM 客体，固定 4 核、12 GiB、32 GiB 磁盘，无网卡和共享目录，不允许 TCG 回退。[CI 48074949093](https://github.com/smilefufu/crabot/actions/runs/48074949093) 在同一持久盘完成两轮启动和正常关机，boot ID 不同、持久标记一致，实际 cgroup 限额及回收均通过。内核启用 AppArmor，尚未安装 Crabot，不能计入 x64 业务验收。证据为 `linux-x64-native-kvm-guest-reboot-20261208.json`。P09 整包草稿附件上传被网络代理中断，分块外传被自动审批拒绝，已申请具体文件授权，尚未继续上传或公开发布。
 - 原生 x64 的系统前提另通过 [CI 48083529168](https://github.com/smilefufu/crabot/actions/runs/48083529168)。同一固定 Canonical 镜像的新 KVM 客体核对 9 项 root 所有的系统工具，在真实 AppArmor 强制策略下分别允许和拒绝读取，移除临时策略后正常关机。客体启动、官方 apt 准备与关机合计 21.625 秒；外层 runner 工具准备另计。此前两轮暴露并修复了验收夹具的留证遗漏和 `tunables/global` 缺失，产品策略未改。P09 安装验收脚本仅通过语法检查，尚未执行。证据为 `linux-x64-native-install-prerequisites-20261208.json`。远端 main 复查仍为 `89f86a83`。
+- P119 同封签补齐受管计划脚本实机复验。正式 Admin 触发的成功、仅 stderr、非零退出、超时和输出超限五种结果通过，来源、trigger、摘要和投递目标保持。真实 Bash 在 AppArmor 强制模式及 1.5 核、1.25 GiB、零 swap、192 PIDs 下运行，本人原工作区成果可读，系统任务消息在 API 与落盘文件匹配。六次真实 Git 有持久投递，兄弟实例工作位保持，脚本额度归还后本人 Git 复用原池。Root/Core/Agent 运行代保持，在线额度及最终工作计数归零，副本正常关机、源盘保持，宿主最低 46.68 GiB、无新增 swap。第一轮夹具未观察到 Bash 即结束；后续实测活动标记早于 Bash 启动。第二轮误用普通聊天账本，其成果另经只读停机盘核实，两轮均留证。产品代码未改，证据为 `linux-arm64-p119-real-scheduled-script-20261208.json`。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）
 
