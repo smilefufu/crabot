@@ -1,14 +1,14 @@
-name: Temporary native x64 KVM installation prerequisites
+name: Temporary native x64 KVM P09 installation baseline
 on:
   push:
     branches:
       - test/sandbox-x64-kvm-preflight-20261208
 permissions:
-  contents: read
+  contents: write
 jobs:
   native-host-preflight:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 35
     steps:
       - name: Read host capacity and open an empty KVM guest
         shell: bash
@@ -83,21 +83,16 @@ jobs:
         run: |
           sudo -n apt-get update -qq
           sudo -n apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils ovmf
-      - name: Inspect draft input visibility with the default read token
+      - name: Verify approved draft input on the host
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          python3 - <<'PY'
-          import json
-          import subprocess
-          result = subprocess.run(["gh", "api", "repos/smilefufu/crabot/releases/473825419"],
-                                  capture_output=True, text=True, timeout=30)
-          metadata = json.loads(result.stdout) if result.returncode == 0 else {}
-          print("CRABOT_NATIVE_DRAFT_VISIBILITY " + json.dumps({"default_contents_read_token": True,
-              "visible": metadata.get("id") == 473825419, "draft": metadata.get("draft"),
-              "asset_count": len(metadata.get("assets", [])), "returncode": result.returncode}))
-          PY
+          python3 -I -B .github/scripts/test_sandbox_p09_download.py
+          python3 -I -B .github/scripts/sandbox-p09-download.py
       - name: Verify native installation tools and actual AppArmor enforcement
         shell: bash
         run: sudo -n --preserve-env=RUNNER_TEMP python3 .github/scripts/sandbox-x64-kvm-prerequisites.py
+      - name: Install sealed P09 in an isolated native guest
+        shell: bash
+        run: sudo -n --preserve-env=RUNNER_TEMP python3 -I -B .github/scripts/linux-x64-p09-native-install-host-20261208.py "$RUNNER_TEMP/crabot-p09-input/crabot-p09.tar.gz"
