@@ -490,7 +490,11 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
     const sourceBootSha256 = upgrade.read()?.source_boot_sha256
     const progress = recovery.readForGeneration(initial, sourceBootSha256)
     const current = progress?.current.binding.boot_id === binding.boot_id ? progress.current : null
-    const predecessor = current ? progress.previous : progress?.current
+    let interrupted = null
+    if (current && progress?.version === 2) interrupted = progress.interrupted
+    else if (!current && progress?.version === 1 && progress.current.phase === 'recovering') interrupted = progress.current
+    const predecessor = current || interrupted ? progress?.previous : progress?.current
+    const persistentPredecessor = interrupted ?? predecessor
     const step = (record, name) => record?.steps.find(item => item.step === name)
     const initialFacts = name => step(initial, name)?.facts
     const protectedConfig = () => diskFacts(persistentConfig).sha256
@@ -538,22 +542,22 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
       if (engine.data_dev !== originalEngine?.data_dev || engine.data_inode !== originalEngine?.data_inode
         || engine.data_mode !== originalEngine?.data_mode) fail('boot_engine_storage_unverified')
       const originalConfig = step(current, 'runtime_directories')?.facts?.persistent_config_sha256
-        ?? step(predecessor, 'runtime_directories')?.facts?.persistent_config_sha256
-      if ((predecessor || step(current, 'host_network')) && originalConfig === undefined
+        ?? step(persistentPredecessor, 'runtime_directories')?.facts?.persistent_config_sha256
+      if ((persistentPredecessor || step(current, 'host_network')) && originalConfig === undefined
         || originalConfig !== undefined && protectedConfig() !== originalConfig) fail('boot_persistent_state_unverified')
       if (!step(current, 'host_network')) {
         priorNetwork = read(hostFile, 1024)
-        const source = { ...binding, boot_id: context.source_boot_id }
+        const source = { ...binding, boot_id: persistentPredecessor?.binding.boot_id ?? context.source_boot_id }
         const original = parseExecutionHostNamespace(JSON.parse(priorNetwork.toString()), source)
-        const recorded = predecessor ? step(predecessor, 'host_network')?.facts
+        const recorded = persistentPredecessor ? step(persistentPredecessor, 'host_network')?.facts
           : initialFacts('configuration')
-        const actual = predecessor ? diskFacts(['host-netns.json']) : fingerprint({ files: diskFacts(files), host_namespace: original })
+        const actual = persistentPredecessor ? diskFacts(['host-netns.json']) : fingerprint({ files: diskFacts(files), host_namespace: original })
         if (!isDeepStrictEqual(actual, recorded)) fail('boot_persistent_state_unverified')
         verifyUnboundHostNetwork()
       }
       if (!step(current, 'object_capacity')) {
         priorCapacity = read(objectFile, 8192)
-        const recorded = predecessor ? step(predecessor, 'object_capacity')?.facts : initialFacts('object_capacity')
+        const recorded = persistentPredecessor ? step(persistentPredecessor, 'object_capacity')?.facts : initialFacts('object_capacity')
         if (!isDeepStrictEqual(recorded, diskFacts(['object-capacity.json']))) fail('boot_persistent_state_unverified')
       }
       if (!current?.steps.length) {
@@ -590,7 +594,7 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
           verifiedPlans.set(id, plan)
           return plan
         }
-        const { retained_object_ids, ...proof } = proveBootInventory(observed, originals, planFor, imageSet.images.egress.id)
+        const { retained_object_ids, ...proof } = proveBootInventory(observed, originals, planFor, imageSet.images.egress.id, !!interrupted)
         const inventory = JSON.stringify({ version: 1, binding: context.binding, operation_id: context.operation_id,
           object_ids: retained_object_ids }) + '\n'
         if (Buffer.byteLength(inventory) > bootInventoryMaximum) fail('boot_backend_unverified')
@@ -624,6 +628,20 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
     }
     await prepareExecutionBoot(install, recovery, binding, {
       preflight: bootPreflight,
+      preflightInterrupted: async (context, source) => {
+        assert()
+        const operations = new SystemOperationStore(registry), maintenance = operations.maintenance()
+        operations.assertIdle()
+        if (maintenance) {
+          const completed = operations.completion(maintenance.id)
+          if (completed?.phase !== 'completed' || !Array.isArray(completed.results)
+            || completed.results.some(row => row.state === 'unknown' || row.code === 'CRABOT_SYSTEM_USER_UNKNOWN')) fail('maintenance_unverified')
+        }
+        if (!isDeepStrictEqual(source.previous, predecessor) || !isDeepStrictEqual(source.interrupted, interrupted)) fail('boot_persistent_state_unverified')
+        try { recoverInstances.verifyInterruptedSource(instanceContext(context), source.previous) }
+        catch { assert();fail('boot_source_unverified') }
+        assert()
+      },
       dispatch: async (name, context) => {
         stage = name;assert()
         if (name === 'runtime_directories') {

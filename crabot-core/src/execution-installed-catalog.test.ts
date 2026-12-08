@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto'
 import { afterEach, describe, expect, it } from 'vitest'
 import { ExecutionPlatformState, type ExecutionPlatformStateChange } from './execution-platform-state.js'
 import { installedExecutionInstanceParents, installedExecutionInstancePlan, recoverInstalledExecutionCatalog } from './execution-installed-catalog.js'
-import { executionBootInstanceReplacement, readExecutionBootInstance } from './execution-boot-instance-state.js'
+import { assertExecutionBootLedgerSettled, executionBootInstanceReplacement, readExecutionBootInstance } from './execution-boot-instance-state.js'
 import { readExecutionUpgradeLedger, rebindExecutionUpgradeLedger } from './execution-platform-upgrade.js'
 import type { LinuxExecutionInstalledProfile } from './execution-installed-profile.js'
 
@@ -108,6 +108,33 @@ function appendIdleCore(rows: ExecutionPlatformStateChange[]): void {
 describe('boot replacement of a proved idle instance', () => {
   const boot = '33333333-3333-4333-8333-333333333333'
 
+  it('checks the whole idle source ledger without changing database bytes', () => {
+    const f = fixture(appendIdleCore), before = digest(f.file)
+    try { expect(() => assertExecutionBootLedgerSettled(f.store)).not.toThrow();expect(digest(f.file)).toBe(before) }
+    finally { f.store.close() }
+  })
+
+  it.each(['core', 'lease', 'dispatch'] as const)('keeps an unresolved %s while refusing shared interrupted-boot eligibility', kind => {
+    const f = fixture(rows => {
+      appendIdleCore(rows)
+      if (kind === 'core') {
+        const row = rows.find(value => value.kind === 'core')!
+        ;(row.after as any).phase = 'starting'
+      } else if (kind === 'lease') {
+        const row = rows.find(value => value.kind === 'work_slot')!
+        ;(row.after as any).lease = { lease_id: '44444444-4444-4444-8444-444444444444' }
+      } else {
+        const control = rows.find(value => value.kind === 'control_slot')!
+        rows.push({ kind: 'control_dispatch', key: control.key, before: null, after: {
+          version: 1, phase: 'pending', request: { version: 1, kind: 'reclaim_control', slot: control.after!,
+            operation_id: '44444444-4444-4444-8444-444444444444' }, helper_invocation_id: null, helper_exit: null, observed_result: null,
+        } as any })
+      }
+    }), before = digest(f.file)
+    try { expect(() => assertExecutionBootLedgerSettled(f.store)).toThrow();expect(digest(f.file)).toBe(before) }
+    finally { f.store.close() }
+  })
+
   it('keeps the initial provision receipt binding across successive work image upgrades', () => {
     const f = fixture(appendIdleCore)
     f.store.close()
@@ -146,6 +173,7 @@ describe('boot replacement of a proved idle instance', () => {
     const store = new ExecutionPlatformState(f.state, f.limits, () => {})
     try {
       const original = readExecutionBootInstance(store, f.plan, f.profile, f.identity.boot_id)
+      expect(() => assertExecutionBootLedgerSettled(store)).not.toThrow()
       const baselines = store.list('baseline')
       const next = (identity: typeof f.identity, inode: string) => ({ ...identity, boot_id: boot, cgroup_inode: inode })
       const replacement = executionBootInstanceReplacement(original, {
@@ -179,6 +207,7 @@ describe('boot replacement of a proved idle instance', () => {
     }), before = digest(f.file)
     try {
       expect(() => readExecutionBootInstance(f.store, f.plan, f.profile, f.identity.boot_id)).toThrow('OUTCOME_UNKNOWN')
+      expect(() => assertExecutionBootLedgerSettled(f.store)).toThrow('OUTCOME_UNKNOWN')
       expect(f.store.list('commitment')).toHaveLength(1);expect(digest(f.file)).toBe(before)
     } finally { f.store.close() }
   })

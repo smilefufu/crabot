@@ -18,12 +18,12 @@ interface BootAttempt {
   phase: 'recovering' | 'prepared'
   steps: BootStepRecord[]
 }
-interface BootRecord {
-  version: 1
+interface BootRecordFields {
   initial_install_sha256: string
   previous: BootAttempt | null
   current: BootAttempt
 }
+type BootRecord = BootRecordFields & ({ version: 1 } | { version: 2; interrupted: BootAttempt })
 export interface ExecutionBootContext {
   operation_id: string
   binding: ExecutionInstallBinding
@@ -31,6 +31,7 @@ export interface ExecutionBootContext {
 }
 interface BootDriver {
   preflight(context: ExecutionBootContext): Promise<void>
+  preflightInterrupted?(context: ExecutionBootContext, source: { previous: BootAttempt; interrupted: BootAttempt }): Promise<void>
   dispatch(step: ExecutionBootStep, context: ExecutionBootContext): Promise<ExecutionInstallFacts | void>
   /** Only for a nested operation that owns and rechecks its own prior dispatch records. */
   resume?(step: ExecutionBootStep, context: ExecutionBootContext): Promise<void>
@@ -64,14 +65,27 @@ function decodeAttempt(attempt: BootAttempt): void {
 function sameRelease(a: ExecutionInstallBinding, b: ExecutionInstallBinding): boolean {
   return a.core_id === b.core_id && a.profile_sha256 === b.profile_sha256
 }
+function sharedInterruption(attempt: BootAttempt): boolean {
+  const last = attempt.steps.at(-1)
+  return attempt.phase === 'recovering' && (last?.step === 'uplink' || last?.step === 'server')
+    && last.status === 'dispatching' && last.facts === undefined
+    && attempt.steps.find(row => row.step === 'backend_images')?.facts?.stopped_objects === 0
+}
 function decode(record: BootRecord): BootRecord {
-  keys(record, 'current,initial_install_sha256,previous,version')
-  if (record.version !== 1 || typeof record.initial_install_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(record.initial_install_sha256)) invalid()
+  keys(record, record?.version === 2 ? 'current,initial_install_sha256,interrupted,previous,version' : 'current,initial_install_sha256,previous,version')
+  if (![1, 2].includes(record.version) || typeof record.initial_install_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(record.initial_install_sha256)) invalid()
   decodeAttempt(record.current)
   if (record.previous !== null) {
     decodeAttempt(record.previous)
     if (record.previous.phase !== 'prepared' || record.current.source_boot_id !== record.previous.binding.boot_id
       || !sameRelease(record.previous.binding, record.current.binding) || record.previous.operation_id === record.current.operation_id) invalid()
+  }
+  if (record.version === 2) {
+    decodeAttempt(record.interrupted)
+    const previous = record.previous, interrupted = record.interrupted
+    if (!previous || !sharedInterruption(interrupted) || !sameRelease(interrupted.binding, record.current.binding)
+      || interrupted.source_boot_id !== previous.binding.boot_id || interrupted.binding.boot_id === record.current.binding.boot_id
+      || new Set([previous.operation_id, interrupted.operation_id, record.current.operation_id]).size !== 3) invalid()
   }
   return structuredClone(record)
 }
@@ -92,16 +106,21 @@ export class ExecutionPlatformBootJournal {
     this.storage.write(record, (previous, next) => {
       if (!previous || previous.current.phase === 'prepared' && previous.initial_install_sha256 !== next.initial_install_sha256
         && sourceBootSha256 === bootDigest(previous)) {
-        if (next.previous !== null || next.current.phase !== 'recovering' || next.current.steps.length !== 0) invalid()
+        if (next.version !== 1 || next.previous !== null || next.current.phase !== 'recovering' || next.current.steps.length !== 0) invalid()
         return
       }
       if (previous.initial_install_sha256 !== next.initial_install_sha256) invalid()
       const old = previous.current, now = next.current
       if (old.binding.boot_id !== now.binding.boot_id) {
-        if (old.phase !== 'prepared' || !isDeepStrictEqual(next.previous, old) || now.steps.length !== 0 || now.phase !== 'recovering') invalid()
+        if (now.steps.length !== 0 || now.phase !== 'recovering') invalid()
+        if (old.phase === 'prepared') {
+          if (next.version !== 1 || !isDeepStrictEqual(next.previous, old)) invalid()
+        } else if (previous.version !== 1 || next.version !== 2 || !sharedInterruption(old)
+          || !isDeepStrictEqual(next.previous, previous.previous) || !isDeepStrictEqual(next.interrupted, old)) invalid()
         return
       }
-      if (!isDeepStrictEqual(previous.previous, next.previous) || !isDeepStrictEqual(old.binding, now.binding)
+      if (previous.version !== next.version || previous.version === 2 && (next.version !== 2 || !isDeepStrictEqual(previous.interrupted, next.interrupted))
+        || !isDeepStrictEqual(previous.previous, next.previous) || !isDeepStrictEqual(old.binding, now.binding)
         || old.operation_id !== now.operation_id || old.source_boot_id !== now.source_boot_id
         || old.phase === 'prepared' && !isDeepStrictEqual(old, now)
         || now.steps.length < old.steps.length || now.steps.length > old.steps.length + 1
@@ -151,7 +170,9 @@ export async function prepareExecutionBoot(install: InstallReader, recovery: Exe
   const original = recovery.readForGeneration(first, sourceBootSha256)
   if (original) checkOrigin(original, first)
   if (original?.previous?.binding.boot_id === target.boot_id) return invalid()
-  if (original && original.current.binding.boot_id !== target.boot_id && original.current.phase !== 'prepared') {
+  const interrupted = original?.version === 1 && original.previous && original.current.binding.boot_id !== target.boot_id
+    && sharedInterruption(original.current) && driver.preflightInterrupted ? original : null
+  if (original && original.current.binding.boot_id !== target.boot_id && original.current.phase !== 'prepared' && !interrupted) {
     const last = original.current.steps.at(-1)
     throw Object.assign(new Error('上一次开机恢复尚未核验为已完成，保留原记录。'), {
       code: 'CRABOT_EXECUTION_BOOT_UNVERIFIED',
@@ -161,11 +182,21 @@ export async function prepareExecutionBoot(install: InstallReader, recovery: Exe
     })
   }
   const resuming = original?.current.binding.boot_id === target.boot_id
-  const record: BootRecord = resuming ? original! : {
-    version: 1, initial_install_sha256: executionInstallDigest(first), previous: original?.current ?? null,
-    current: { operation_id: randomUUID(), binding: target, source_boot_id: original?.current.binding.boot_id ?? first.binding.boot_id,
-      phase: 'recovering', steps: [] },
+  let record: BootRecord
+  if (resuming) record = original!
+  else if (interrupted) {
+    record = {
+      version: 2, initial_install_sha256: executionInstallDigest(first), previous: interrupted.previous!, interrupted: interrupted.current,
+      current: { operation_id: randomUUID(), binding: target, source_boot_id: interrupted.previous!.binding.boot_id, phase: 'recovering', steps: [] },
+    }
+  } else {
+    record = {
+      version: 1, initial_install_sha256: executionInstallDigest(first), previous: original?.current ?? null,
+      current: { operation_id: randomUUID(), binding: target, source_boot_id: original?.current.binding.boot_id ?? first.binding.boot_id,
+        phase: 'recovering', steps: [] },
+    }
   }
+  if (record.version === 2 && !driver.preflightInterrupted) return invalid()
   const { current } = record
   const context = () => ({ operation_id: current.operation_id, binding: { ...current.binding }, source_boot_id: current.source_boot_id })
   const verifyOwner = () => {
@@ -174,6 +205,9 @@ export async function prepareExecutionBoot(install: InstallReader, recovery: Exe
     recovery.read()
   }
   await driver.preflight(context());verifyOwner()
+  if (interrupted) {
+    await driver.preflightInterrupted!(context(), { previous: interrupted.previous!, interrupted: interrupted.current });verifyOwner()
+  }
   if (!resuming) recovery.write(record, sourceBootSha256)
   for (const [index, step] of executionBootSteps.entries()) {
     let originalStep = current.steps[index]

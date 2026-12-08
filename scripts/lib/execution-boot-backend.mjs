@@ -7,7 +7,8 @@ const unverified = () => {
 }
 
 /** Read-only proof for old inert objects. Their original work accounting belongs to the ledger. */
-export function proveBootInventory(objects, domains, planFor, egressImage) {
+export function proveBootInventory(objects, domains, planFor, egressImage, requireEmpty = false) {
+  if (requireEmpty && objects.length !== 0) return unverified()
   const current = new Map(domains.map(row => [row.domain_id, row]))
   const seen = new Set(), roles = new Set(), facts = []
   for (const object of objects) {

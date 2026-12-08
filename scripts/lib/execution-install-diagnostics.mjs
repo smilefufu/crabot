@@ -91,6 +91,7 @@ const bootRepairs = {
 }
 const bootReasons = {
   server_management_unavailable: serverManagementRepair,
+  boot_source_unverified: '有限共享恢复的原实例来源尚未通过核验。请检查 root 私有 boot-instances.json 与上次完整开机的操作 ID，以及 execution-state.sqlite 内原 Core 已空闲、原工作域已停止、承诺和租约已清零、旧辅助派发已退休；保留原账，不手动删除记录。',
   boot_persistent_state_unverified: '持久材料与原准备记录不一致，请核对原文件和对应摘要。',
   boot_engine_storage_unverified: '原专用引擎存储身份无法确认，请核对已安装数据目录的实际挂载、归属和权限。',
   boot_backend_unverified: '专用引擎的遗留容器或镜像没有通过核验。',

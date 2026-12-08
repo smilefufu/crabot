@@ -36,6 +36,30 @@ function verifyRetired(row: Dispatch, original: LinuxExecutionControlSlot | Linu
   } else if (!['ready', 'reclaiming'].includes(result.state)) return unsettled()
 }
 
+/** Limited shared-boot continuation must have no outstanding work anywhere, including disabled accounts. */
+export function assertExecutionBootLedgerSettled(store: InstanceState): void {
+  store.assertAvailable()
+  const controls = store.list('control_slot'), cores = store.list('core'), slots = store.list('work_slot')
+  if (cores.length !== controls.length || store.list('commitment').length !== 0
+    || store.list('domain').some(domain => domain.state !== 'stopped') || slots.some(slot => slot.lease !== null)) return unsettled()
+  for (const control of controls) {
+    const core = cores.find(row => row.baseline_id === control.baseline_id)
+    if (!core) return unsettled()
+    assertIdleExecutionControlRecord(core, copyExecutionControlSlot(control))
+  }
+  for (const row of store.list('control_dispatch')) {
+    const control = controls.find(slot => slot.baseline_id === row.request.slot.baseline_id)
+    if (!control) return unsettled()
+    verifyRetired(row, control)
+  }
+  for (const row of store.list('work_dispatch')) {
+    const slot = slots.find(value => value.baseline_id === row.request.slot.baseline_id)
+    if (!slot) return unsettled()
+    verifyRetired(row, slot)
+  }
+  store.assertAvailable()
+}
+
 /** Read the immutable registered baseline and prove there is no outstanding work to move. */
 export function readExecutionBootInstance(store: InstanceState, plan: LinuxExecutionInstancePlan, profile: LinuxExecutionInstalledProfile, sourceBoot: string) {
   store.assertAvailable()

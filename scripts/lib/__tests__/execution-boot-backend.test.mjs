@@ -36,6 +36,13 @@ test('recognizes original inert objects without touching the unknown domain or i
   assert.deepEqual(f.domain, before)
 })
 
+test('the limited interrupted branch admits only an actual empty object inventory', () => {
+  const f = original()
+  assert.throws(() => proveBootInventory([f.work], [f.domain], () => f.plan, 'sha256:' + '2'.repeat(64), true),
+    { code: 'CRABOT_EXECUTION_BOOT_UNVERIFIED', boot_step: 'backend_images' })
+  assert.equal(proveBootInventory([], [f.domain], () => assert.fail('no object requires a plan'), '', true).stopped_objects, 0)
+})
+
 for (const [name, update] of [
   ['running process', object => { object.state.Running = true;object.state.Pid = 20 }],
   ['nonzero retained PID', object => { object.state.Pid = 20 }],

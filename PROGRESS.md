@@ -396,6 +396,8 @@
 
 - 已按确认方案接入早期启动诊断：只有获 Root 证明后的首次目录检查使用 90/91，后续迁移等仍为 64，Launcher 的 0/1/42 保持。管理员状态按同 UID、原 starting/startup_id 与同 boot、单元及运行代的 PID 1 唯一启动/退出事件补充原因；单次 2 秒、256 KiB，只读取元数据。原状态行、退出码、私有持久格式和额度证明不变。实际入口隔离依赖、证据负例、旧日志和用户服务共 61 项通过，两个原 64 错报已先红后绿。正式包 VM 的目录缺失/权限修复和兄弟 Git 验收待完成。见 `linux-system-controller-early-diagnostic-source-20261209.json`。
 
+- 有限共享开机续作已接入：只对上一份完整恢复存在且 `uplink/server` 无收据中断、实例未派发、旧原账已收口和库存为空的情况生成 v2，保留完整前代及中断记录。网络/容量按中断代核验，实例按完整前代核验；未完成 v2 再跨 boot 继续拒绝，完成后按正常 v1/升级来源处理。Node 22 执行保护联合 1,281 项通过，最终来源及记录定向 43 项、CLI 137 项通过，类型检查和构建通过。原 6 秒空闲测试的两次并发边界失败保留，单独修测试时钟后联合通过，生产时限未改。新正式包实机验收仍待完成，旧实例额度显式结算另案继续。见 `linux-system-interrupted-shared-boot-source-20261209.json`。
+
 ### 源码升级原生依赖修复（2026-11-22，未部署）
 
 - 按已确认 [spec](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-22-source-upgrade-native-bootstrap-design.md) 修复缺 addon 时升级入口无法加载、目标准备未编译 native、切换清单遗漏三处缺口；升级 helper 隔离构建，普通运行命令只消费已验证产物。

@@ -41,7 +41,114 @@ function fixture(phase: 'preparing' | 'prepared' = 'prepared') {
   return { install, boot, installPath, bootPath, driver, run, effects, assertOwner }
 }
 
+async function interruptedFixture(interruptedStep: ExecutionBootStep = 'server') {
+  const f = fixture(), observe = f.driver.observe.getMockImplementation()!, dispatch = f.driver.dispatch.getMockImplementation()!
+  f.driver.observe.mockImplementation(async (step, context, original) => {
+    const result = await observe(step, context, original)
+    return step === 'backend_images' && result ? { ...result, stopped_objects: 0 } : result
+  })
+  await f.run(1)
+  const complete = f.boot().read()!.current
+  f.driver.dispatch.mockImplementation(async (step, context) => {
+    await dispatch(step, context)
+    if (step === interruptedStep && context.binding.boot_id === nextBoot(2).boot_id) throw new Error('power interrupted')
+  })
+  await expect(f.run(2)).rejects.toThrow('power interrupted')
+  return { f, complete, interrupted: f.boot().read()!.current, originalBytes: fs.readFileSync(f.bootPath) }
+}
+
 describe.skipIf(process.platform === 'win32')('cross-boot recovery receipt', () => {
+  it.each(['uplink', 'server'] as const)('retains the interrupted %s generation while recovering from the last complete boot', async interruptedStep => {
+    const { f, complete, interrupted, originalBytes } = await interruptedFixture(interruptedStep)
+    const verifySource = vi.fn(async (context: ExecutionBootContext, source: any) => {
+      expect(context.source_boot_id).toBe(complete.binding.boot_id)
+      expect(source).toEqual({ previous: complete, interrupted })
+      expect(fs.readFileSync(f.bootPath)).toEqual(originalBytes)
+    })
+    Object.assign(f.driver, { preflightInterrupted: verifySource })
+    await f.run(3)
+    const recovered = f.boot().read()! as any
+    expect(recovered.version).toBe(2)
+    expect(recovered.previous).toEqual(complete)
+    expect(recovered.interrupted).toEqual(interrupted)
+    expect(recovered.current.source_boot_id).toBe(complete.binding.boot_id)
+    expect(recovered.current.phase).toBe('prepared')
+    expect(verifySource).toHaveBeenCalledOnce()
+    expect(() => assertExecutionBootPrepared(f.install(), f.boot(), nextBoot(3))).not.toThrow()
+    await f.run(3)
+    expect(verifySource).toHaveBeenCalledOnce()
+    await f.run(4)
+    expect(f.boot().read()!.version).toBe(1)
+    expect(f.boot().read()!.previous).toEqual(recovered.current)
+    expect((f.boot().read()! as any).interrupted).toBeUndefined()
+  })
+
+  it('preserves both old receipts when source verification fails before the new intent', async () => {
+    const { f, originalBytes } = await interruptedFixture(), count = f.driver.dispatch.mock.calls.length
+    Object.assign(f.driver, { preflightInterrupted: vi.fn(async () => { throw new Error('source SQL unsettled') }) })
+    await expect(f.run(3)).rejects.toThrow('source SQL unsettled')
+    expect(fs.readFileSync(f.bootPath)).toEqual(originalBytes)
+    expect(f.driver.dispatch).toHaveBeenCalledTimes(count)
+  })
+
+  it('refuses another cross-boot exception until the original v2 completes, then resumes only its first effect', async () => {
+    const { f, complete, interrupted } = await interruptedFixture(), dispatch = f.driver.dispatch.getMockImplementation()!
+    Object.assign(f.driver, { preflightInterrupted: vi.fn(async () => {}) })
+    let lost = true
+    f.driver.dispatch.mockImplementation(async (step, context) => {
+      await dispatch(step, context)
+      if (context.binding.boot_id === nextBoot(3).boot_id && lost) { lost = false;throw new Error('new acknowledgement lost') }
+    })
+    await expect(f.run(3)).rejects.toThrow('new acknowledgement lost')
+    const saved = fs.readFileSync(f.bootPath), pending = f.boot().read()! as any
+    expect(pending.version).toBe(2);expect(pending.previous).toEqual(complete);expect(pending.interrupted).toEqual(interrupted)
+    await expect(f.run(4)).rejects.toMatchObject({ install_reason: 'incomplete_recovery_from_another_boot' })
+    expect(fs.readFileSync(f.bootPath)).toEqual(saved)
+    const changed = structuredClone(pending)
+    changed.interrupted.steps[0].facts.inode = 99
+    expect(() => f.boot().write(changed)).toThrow('无法核验')
+    expect(fs.readFileSync(f.bootPath)).toEqual(saved)
+    await f.run(3)
+    expect(f.driver.dispatch.mock.calls.filter(([step, context]) => step === 'runtime_directories' && context.binding.boot_id === nextBoot(3).boot_id)).toHaveLength(1)
+    expect(f.boot().read()!.current.phase).toBe('prepared')
+  })
+
+  it.each(['nonempty_inventory', 'instances_dispatched', 'without_verifier', 'without_complete_predecessor'] as const)('does not grant the limited exception for %s', async changed => {
+    const { f } = await interruptedFixture(changed === 'instances_dispatched' ? 'instances' : 'server')
+    const verify = vi.fn(async () => {})
+    if (changed !== 'without_verifier') Object.assign(f.driver, { preflightInterrupted: verify })
+    if (changed === 'nonempty_inventory') {
+      const record = f.boot().read()!
+      record.current.steps.find(row => row.step === 'backend_images')!.facts!.stopped_objects = 1
+      fs.writeFileSync(f.bootPath, JSON.stringify(record) + '\n')
+    }
+    if (changed === 'without_complete_predecessor') {
+      const record = f.boot().read()!
+      record.previous = null;record.current.source_boot_id = firstBinding.boot_id
+      fs.writeFileSync(f.bootPath, JSON.stringify(record) + '\n')
+    }
+    const original = fs.readFileSync(f.bootPath), count = f.driver.dispatch.mock.calls.length
+    await expect(f.run(3)).rejects.toMatchObject({ install_reason: 'incomplete_recovery_from_another_boot' })
+    expect(verify).not.toHaveBeenCalled();expect(f.driver.dispatch).toHaveBeenCalledTimes(count)
+    expect(fs.readFileSync(f.bootPath)).toEqual(original)
+  })
+
+  it('a completed v2 can serve as the exact source of an approved upgrade', async () => {
+    const { f } = await interruptedFixture()
+    Object.assign(f.driver, { preflightInterrupted: vi.fn(async () => {}) })
+    await f.run(3)
+    const sourceBoot = bootDigest(f.boot().read()!), first = f.install().read()!
+    const target = { ...nextBoot(3), core_id: 'c'.repeat(64), profile_sha256: 'd'.repeat(64) }, operation = '40000000-0000-4000-8000-000000000000'
+    const upgrade = new ExecutionPlatformUpgradeJournal(path.join(path.dirname(f.bootPath), 'upgrade.json'), f.assertOwner)
+    upgrade.begin(first, first, target, operation, sourceBoot)
+    await prepareExecutionUpgrade(upgrade, operation, target, { apply: async () => {}, observe: async () => ({ inode: 1 }) }, f.assertOwner)
+    const effective = activeExecutionPlatformInstall(f.install(), upgrade, target), next = { ...target, boot_id: nextBoot(4).boot_id }
+    await expect(prepareExecutionBoot(effective, f.boot(), next, f.driver, f.assertOwner, '0'.repeat(64))).rejects.toThrow('无法核验')
+    await prepareExecutionBoot(effective, f.boot(), next, f.driver, f.assertOwner, sourceBoot)
+    expect(f.boot().read()!.version).toBe(1);expect(f.boot().read()!.previous).toBeNull()
+    expect(() => assertExecutionBootPrepared(effective, f.boot(), next)).not.toThrow()
+  })
+
   it('only rolls forward to the completed upgrade generation and binds its exact predecessor boot record', async () => {
     const f = fixture(), first = f.install().read()!
     const installBytes = fs.readFileSync(f.installPath)

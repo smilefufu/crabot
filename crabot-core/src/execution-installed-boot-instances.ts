@@ -4,7 +4,7 @@ import { installedExecutionProvisioning } from './execution-installed-provisioni
 import { installedExecutionInstancePlan } from './execution-installed-catalog.js'
 import { ExecutionPlatformRecordFile } from './execution-platform-record-file.js'
 import { ExecutionPlatformState } from './execution-platform-state.js'
-import { executionBootInstanceDigest, executionBootInstanceReplacement, readExecutionBootInstance } from './execution-boot-instance-state.js'
+import { assertExecutionBootLedgerSettled, executionBootInstanceDigest, executionBootInstanceReplacement, readExecutionBootInstance } from './execution-boot-instance-state.js'
 import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
 import type { ExecutionBootContext } from './execution-platform-boot.js'
 import type { LinuxExecutionInstancePlan, LinuxExecutionPreparedInstance } from './execution-linux-instance-provisioner.js'
@@ -102,13 +102,13 @@ function originalAttempt(input: Input, journal: ReturnType<typeof open>): Record
 }
 
 /** Source eligibility belongs to the original registration and SQLite ledger. */
-function source(plan: LinuxExecutionInstancePlan, store: ExecutionPlatformState, input: Input, record: RecordFile,
+function source(plan: LinuxExecutionInstancePlan, store: ExecutionPlatformState, input: Input, sourceBootId: string, previousEntries: readonly Entry[],
   facilities: ReturnType<typeof installedExecutionProvisioning>) {
-  const original = readExecutionBootInstance(store, plan, input.profile, record.current.source_boot_id)
+  const original = readExecutionBootInstance(store, plan, input.profile, sourceBootId)
   const provisioned = facilities.boot.source(plan, original.provision)
-  const previous = record.previous?.entries.find(row => row.instance_id === plan.instance_id && row.phase === 'applied')
+  const previous = previousEntries.find(row => row.instance_id === plan.instance_id && row.phase === 'applied')
   if (!provisioned || !isDeepStrictEqual(stable(provisioned), stable(original))
-    || provisioned.control.identity.boot_id !== record.current.source_boot_id && !previous) return invalid()
+    || provisioned.control.identity.boot_id !== sourceBootId && !previous) return invalid()
   return original
 }
 
@@ -141,7 +141,7 @@ async function recoverEntry(input: Input, store: ExecutionPlatformState, journal
       current();entry.phase = 'applied';entry.reason = null;save();publish()
       return true
     }
-    const original = source(plan, store, input, record, facilities), before = executionBootInstanceDigest(original)
+    const original = source(plan, store, input, record.current.source_boot_id, record.previous?.entries ?? [], facilities), before = executionBootInstanceDigest(original)
     let prepared
     if (entry.phase === 'pending' || entry.phase === 'blocked') {
       reason = 'WORKSPACE_UNVERIFIED'
@@ -155,7 +155,7 @@ async function recoverEntry(input: Input, store: ExecutionPlatformState, journal
       prepared = await facilities.boot.observe(plan, entry.operation_id, current)
     }
     current()
-    if (executionBootInstanceDigest(source(plan, store, input, record, facilities)) !== before) invalid()
+    if (executionBootInstanceDigest(source(plan, store, input, record.current.source_boot_id, record.previous?.entries ?? [], facilities)) !== before) invalid()
     const changed = executionBootInstanceReplacement(original, prepared, record.current.boot_id)
     if (entry.phase === 'observed' && (entry.after_sha256 !== changed.after_sha256
       || !isDeepStrictEqual(entry.retirement_proofs, changed.retirement_proofs))) invalid()
@@ -188,6 +188,31 @@ async function restore(input: Input): Promise<void> {
       }
       await recoverEntry(input, store, journal, record, entry, () => {}, () => () => {})
     }
+  } finally { store.close() }
+}
+
+/** Read the full predecessor's receipt and original SQL only; no intent or replacement is published. */
+function verifyInterruptedSource(input: Input, previous: ExecutionBootContext): void {
+  input.assertOwner()
+  const journal = open(input.assertOwner), record = journal.read()
+  if (!record || input.context.source_boot_id !== previous.binding.boot_id
+    || record.current.boot_id !== previous.binding.boot_id || record.current.source_boot_id !== previous.source_boot_id
+    || record.current.operation_id !== previous.operation_id) return invalid()
+  const store = new ExecutionPlatformState(state, input.profile.state_limits, input.assertOwner, true)
+  try {
+    const facilities = installedExecutionProvisioning(input.profile, input.objects, input.registry, input.assertOwner)
+    assertExecutionBootLedgerSettled(store)
+    const accounts = input.registry.read().filter(account => account.enabled)
+    if (accounts.length !== record.current.entries.length) return invalid()
+    for (const account of accounts) {
+      const plan = facilities.resolve(account.uid), entry = record.current.entries.find(row => row.uid === account.uid)
+      if (!entry || entry.phase !== 'applied' || entry.instance_id !== plan.instance_id) return invalid()
+      const original = source(plan, store, input, input.context.source_boot_id, record.current.entries, facilities)
+      if (executionBootInstanceDigest({ ...original, retired: [] }) !== entry.after_sha256) return invalid()
+      input.assertOwner();journal.read()
+    }
+    assertExecutionBootLedgerSettled(store)
+    input.assertOwner();journal.read()
   } finally { store.close() }
 }
 
@@ -279,4 +304,4 @@ export function readExecutionBootInstanceIssues(bootId: string) {
   }))
 }
 
-export const installedBootInstances = { restore, verify, openRepair, armAutostart }
+export const installedBootInstances = { restore, verify, openRepair, armAutostart, verifyInterruptedSource }

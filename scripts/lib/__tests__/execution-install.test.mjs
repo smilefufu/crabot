@@ -5,6 +5,13 @@ import os from 'node:os'
 import path from 'node:path'
 import { parseExecutionImages, readInstalledWorkerExecutors } from '../execution-images.mjs'
 import { executionBootDiagnostic, executionInstallDiagnostic, executionInstallRetry } from '../execution-install-diagnostics.mjs'
+
+test('interrupted shared source failures identify the original receipts and ledger without exposing an error body', () => {
+  const message = executionBootDiagnostic({ install_step: 'boot_preflight', install_reason: 'boot_source_unverified', message: 'private-key-and-argv' })
+  assert.match(message, /boot-instances\.json/);assert.match(message, /execution-state\.sqlite/)
+  assert.match(message, /原 Core 已空闲/);assert.match(message, /保留原账/)
+  assert.doesNotMatch(message, /private-key-and-argv/)
+})
 import * as bootSystemd from '../execution-systemd-boot.mjs'
 
 // Shape and refusal fixtures only, never deployment capacity qualification.
