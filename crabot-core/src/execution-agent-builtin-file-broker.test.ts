@@ -159,6 +159,7 @@ it.each(['workspace', 'incarnation', 'agent'] as const)('never borrows an idle f
 
 it('closes the idle domain at the time bound and keeps unexpected replies from being reused', async () => {
   vi.useFakeTimers()
+  const clock = vi.spyOn(performance, 'now').mockImplementation(() => Date.now())
   try {
     const f = fixture()
     const one = streamCall(attempt_id)
@@ -179,7 +180,7 @@ it('closes the idle domain at the time bound and keeps unexpected replies from b
     })
     await broken.broker.drain()
     expect(broken.channel.close).toHaveBeenCalledOnce()
-  } finally { vi.useRealTimers() }
+  } finally { clock.mockRestore();vi.useRealTimers() }
 })
 
 it('retires the domain after the last allowed operation and reports its actual cleanup', async () => {
