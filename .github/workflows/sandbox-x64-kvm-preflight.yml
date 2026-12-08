@@ -3,11 +3,12 @@ on:
   push:
     branches:
       - test/sandbox-x64-kvm-preflight-20261208
-permissions: {}
+permissions:
+  contents: read
 jobs:
   native-host-preflight:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - name: Read host capacity and open an empty KVM guest
         shell: bash
@@ -73,3 +74,15 @@ jobs:
           raise SystemExit(0 if result["kernel_api_preflight_passed"] else 1)
 
           PY
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Prepare native KVM guest tools
+        shell: bash
+        run: |
+          sudo -n apt-get update -qq
+          sudo -n apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils ovmf
+      - name: Boot and cleanly stop the same isolated guest twice
+        shell: bash
+        run: sudo -n --preserve-env=RUNNER_TEMP python3 .github/scripts/sandbox-x64-kvm-guest.py
