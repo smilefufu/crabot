@@ -1,12 +1,12 @@
 # Crabot 沙盒安全改造交接
 
-日期：2026-12-08（Asia/Shanghai）
+日期：2026-12-08；更新：2026-12-09（Asia/Shanghai）
 
 ## 当前工作树
 
 - 工作树：`/private/tmp/crabot-harness-sandbox-admin-20261208`
 - 分支：`feat/harness-sandbox-admin-20261203`
-- 交接前 HEAD：`29c5614b`（P119 持锁与双实例 Git 验证记录）
+- 本轮开始前 HEAD：`2f9724ea`（P119 在途指令拒绝与不完整恢复记录）
 - 交接前工作区干净。
 - 最近核对的 `origin/main`：`89f86a8385882f6b773f3852c0d04bddeca2c4b5`，当时 HEAD 基于该提交；继续前重新核对远端。
 
@@ -56,7 +56,7 @@ P119 的大部分 Linux ARM64 验收已通过，包括正式初始化、整机�
    - `/private/tmp/crabot-harness-safety-docs-20261203/superpowers/specs/2026-12-08-linux-system-controller-early-diagnostic-design.md`
 4. P119 有头浏览器曾在 `starting` / `SOURCE_UNSETTLED` 恢复路径遇到阻断；后续 P119 独立副本已完成真实 Chrome 桌面和点击验收，但原故障盘现场仍须保留，不能把独立副本结果等同于原盘已恢复。
 5. 旧开机实例结算方案仍待确认：`/private/tmp/crabot-harness-safety-docs-20261203/superpowers/specs/2026-12-07-linux-system-prior-boot-instance-settlement-design.md`。当前实现保留原运行代及尚未结算的额度，不得通过删除记录或重建账本解锁。以上三份 system mode 设计的具体确认问题已发送，尚未收到答复。
-6. 在途模型响应故障专项的第二轮恢复仍失败：server 和 Root 已按既有流程恢复，两个旧 Core 已核实停止；后续批量启动中 B 完整健康，A 仅 Core/Admin 运行，Agent、Memory 未启动。A 的 MM 自动启动检查返回 `CRABOT_EXECUTION_UNAVAILABLE / SERVICE_UNAVAILABLE`，Admin 随后等待 Agent 超时，90 秒健康期限未改。该次检查对应的 Root 状态和原因尚未保存，不能把通用错误推断为连接断开、缓存问题或某个启动竞态。新 Git 未执行，完整恢复未通过；下一轮先保留 A 的未健康现场，通过当前已认证 Admin 读执行保护与模块状态，再选择修复。
+6. 在途模型响应专项第五轮取得一次完整通过，但间歇启动失败未修复。第三轮已认证 Admin 时间线在自动启动 Agent、Memory 失败时观察到 A 为 `not_ready / BACKEND_UNAVAILABLE`，约两秒后变为 `ready`，两个模块仍停止；B 完整健康，原批量作业失败。后端具体子检查未确定，不从通用 `SERVICE_UNAVAILABLE` 推断连接失败。第五轮沿原管理员 CLI 修复后，两实例批量恢复直接成功，完成新双实例真实 Git、持久投递和额度归还；预备的 Admin 模块重启分支未执行，不声称该分支在本场景通过。90 秒健康期限及安全门禁未改，原失败仍是失败。
 
 P119 关键证据还包括 `linux-arm64-p119-paired-early-start-diagnostics-20261208.json`、`linux-arm64-p119-structured-controller-exit-20261208.json`、`linux-arm64-p119-real-work-hard-limit-20261208.json`、`linux-arm64-p119-three-instance-elastic-pool-20261208.json` 和 `linux-arm64-p119-scoped-workspace-recovery-20261208.json`。
 
@@ -66,7 +66,7 @@ P119 关键证据还包括 `linux-arm64-p119-paired-early-start-diagnostics-2026
 
 后台 Bash 副本为 `/private/tmp/cq-p119-bg-shell.ft_dvaem/lima`，夹具为 `input/p119-arm64-bg-shell.48u6ztgh`，证据为 `linux-arm64-p119-real-bg-shell-and-detached-tree-20261209.json`。自然退出副本为 `/private/tmp/cq-p119-natural-shell.n34p9lnj/lima`，夹具为 `input/p119-arm64-natural-shell.kdfznpkj`，证据为 `linux-arm64-p119-real-natural-shell-exit-and-detached-tree-20261209.json`。原报告直接和递归枚举同一 cgroup 的重复 PID 保持，证据各列 6 个去重 PID。自然退出该轮子进程将标准流转到 `/dev/null`，未覆盖后代故意保持输出管道打开；外部 CLI Worker 和其它 P5 分支仍未完成。远端 main 再查仍为 `89f86a83`，封包源码和当前分支均已包含，记录在自然退出夹具的 `main-readback.json`。
 
-在途响应专项原盘分别是 `/private/tmp/cq-p119-late-tool.l0lh0nqc/lima` 和 `/private/tmp/cq-p119-late-tool.d4lnk5i6/lima`，两者均已正常停止。首轮夹具 `input/p119-arm64-late-tool.xnwchege` 把 Worker 的分离调用／结果误当 Manager 的合并结果；两份只读检查已按原指令及 `response_id/call_id/tool_use_id` 核实明确未执行，未重放业务。第二轮 `input/p119-arm64-late-tool.faor39ra` 在线通过拒绝，后在双实例恢复中因 A 未健康退出。原作业 `76f3ae14-b27f-49d7-adc0-aea8eb292ee4` 保留 A 失败、B 已启动，最终停止作业成功，工作计数归零。精确作业、模块日志和 Meta 已由无网、只读块设备检查器取回，源盘身份不变；证据为 `linux-arm64-p119-inflight-tool-refusal-and-repair-20261209.json`。最后一次只读检查会话 `48003` 已完成；正式验收会话 `75406` 与 `47411` 均以 1 完成，不能继续轮询或记成成功。
+在途响应专项的五份副本均已正常停止并保留原盘。首轮 `input/p119-arm64-late-tool.xnwchege` 误用 Manager trace 格式；关机盘只读按原指令及三个调用 ID 核实明确未执行。第二轮 `faor39ra` 因 A 恢复未健康失败；第三轮 `rsimw1wh` 保存了当前保护和模块时间线，重现同一失败。第四轮 `u6dzgyl0` 在模块修复前因夹具未刷新 B 的登录收到 401，已修正。第五轮 `fvlg4vd7` 在 `/private/tmp/cq-p119-late-tool.z4vtxodd/lima` 完整通过，批量恢复作业 `859bdd6a-4cf5-47c4-9bd9-81bb7e9ae33b` 两实例已启动，随后两份实际 Git 有持久投递，旧 Worker 模型请求保持一次、原 Bash 无副作用、在线及最终工作资源归零。BOOT/engine/uplink 原代保持，Root/server 是显式修复的新代；模型响应为合成 loopback，产品门禁、Worker 和 Git 为实际运行。宿主最低 47.54 GiB、内存压力正常、无新增 swap，donor 不变。证据 `linux-arm64-p119-inflight-tool-refusal-and-repair-20261209.json` 保留全部失败并核对 60 份文件摘要。会话 `75406`、`47411`、`33975`、`48566` 均以 1 完成；`68161` 以 0 完成；均不能继续轮询。
 
 本轮还只读核对了 Engine hooks 的实际装配：Builtin Worker 只注册固定内部 handler，子 Agent 追加固定内部 handler；普通命令 hook 的宿主 spawn 前有 system 拒绝门禁，尚无受管执行资格。不通过给测试额外注册任意命令来声称正式入口已支持，也不把它与外部 Codex/Claude 原生 hooks 混为一项。证据为 `linux-arm64-p119-hook-registration-readonly-review-20261209.json`。
 
@@ -106,5 +106,5 @@ P119 关键证据还包括 `linux-arm64-p119-paired-early-start-diagnostics-2026
 3. 开 VM 前重新采样宿主磁盘和内存压力，确认留有足够余量；只在用户已批准的隔离 VM 或合格的原生 x64 环境测试。优先使用原盘的独立副本，保留 donor 和故障现场。
 4. 对 P119 的启动协调、早期诊断和旧开机结算三份待确认设计先逐项取得用户确认；获批后再更新独立 `crabot-docs` 仓中的对应协议和设计记录，按协议实现、定向回归、正式包验收。
 5. 使用已实测的原生 x64 KVM 载体验收正式包。先核实包外传授权和实际可用的鉴权读取方式，不将载体测试冒充产品验收。
-6. 先定位在途响应专项中 A 恢复后业务模块未启动的当次保护事实；仅在新副本复现，保留未健康现场再读取，不重开已关机的故障原盘。随后补齐 P119 产品级启动并发/早期诊断、原故障恢复、x64 正式链路，再完成 Linux/macOS/Windows user mode 及资源/管理后台跨平台验收。每项保留包摘要、平台和架构、结果投递证据、退出与资源账本证据。
+6. 在途响应专项已有一次同封签完整通过和间歇失败的当次保护事实，保留成功与失败的区别，不反复跑健康片段代替待决实现。继续闭合间歇模块启动失败、P119 产品级启动并发/早期诊断、原未结算域恢复及 x64 正式链路，再完成 Linux/macOS/Windows user mode 及资源/管理后台跨平台验收。影响生命周期/恢复语义的修复仍先经过已列出的书面确认门禁。每项保留包摘要、平台和架构、投递及资源账本证据，不重开故障原盘重放业务。
 7. **全部正式链路通过之前不要提 PR。** 不要为了“推进”把未确认设计或待验收平台包装成已完成。
