@@ -61,6 +61,8 @@ P119 关键证据还包括 `linux-arm64-p119-paired-early-start-diagnostics-2026
 
 同封签 P119 已补齐计划脚本五种结果的正式 API 实机复验，包括成功、仅 stderr、非零退出、超时和输出超限。真实 Bash 的 AppArmor、1.5 核／1.25 GiB／零 swap／192 PIDs、原工作区、原来源/trigger/摘要和投递目标均通过。六次真实 Git 持久交付，在线归还及后续复用通过，Root/Core/Agent 原代保持，最终工作资源归零并正常关机。证据为 `linux-arm64-p119-real-scheduled-script-20261208.json`。成功副本为 `/private/tmp/cq-p119-schedules.tbcu_5s3/lima`，已停止；夹具为 evidence 同级 `input/p119-arm64-schedules.3pybwm_3`。第一轮夹具未观察到 Bash 即结束，未记录完整进程时序；后续实测活动标记早于 Bash 启动，改为有界等待实际进程后通过。第二轮把普通聊天账本用于 `system-tasks`，已由只读停机盘证实消息落盘，业务未重放。两轮均已保存原盘和记录。
 
+12 月 9 日同封签 P119 在另一独立副本通过后台 Bash 的 `setsid`／双重派生和普通 Kill 验收。6 个实际存活进程的归属、任务目录和强制 AppArmor 已核对，原工作域清空并归还额度，另一实例保持同一 Git 进程后取得持久交付，本人新 Git 复用原工作位。原 Root/Core/Agent 运行代保持，在线及最终工作计数归零，宿主最低 48.42 GiB、无新增 swap。副本 `/private/tmp/cq-p119-bg-shell.ft_dvaem/lima` 已正常关机，原盘保持。夹具为 `input/p119-arm64-bg-shell.48u6ztgh`，证据为 `linux-arm64-p119-real-bg-shell-and-detached-tree-20261209.json`。原报告因直接和递归枚举同一 cgroup 而保留重复 PID，证据另列 6 个去重 PID，不改原回执。不把此轮计作自然退出遗留后代、外部 CLI Worker 或全部 P5 分支通过。
+
 ## Linux x64 原生资格进度
 
 - 当前有 P09 Linux x64 发行包和仿真客机组装证明，但那不是原生 AMD64 实机验收。
@@ -93,7 +95,7 @@ P119 关键证据还包括 `linux-arm64-p119-paired-early-start-diagnostics-2026
 ## 接手步骤
 
 1. 从 `/private/tmp/crabot-harness-sandbox-admin-20261208` 继续，先运行 `git status --short --branch`，确认分支和工作区；检查 `origin/main` 是否已前进。不要切换到默认语音工作树。
-2. 先读 `PROGRESS.md` 第 352–382 行、P117/P119 证据 JSON，以及上面列出的两份待确认设计。P117 已通过；不要重复消耗 VM 资源。
+2. 先读 `PROGRESS.md` 第 352 行起的 P117/P119 及最新验证记录、对应证据 JSON，以及上面列出的待确认设计。P117 已通过；不要重复消耗 VM 资源。
 3. 开 VM 前重新采样宿主磁盘和内存压力，确认留有足够余量；只在用户已批准的隔离 VM 或合格的原生 x64 环境测试。优先使用原盘的独立副本，保留 donor 和故障现场。
 4. 对 P119 的启动协调、早期诊断和旧开机结算三份待确认设计先逐项取得用户确认；获批后再更新独立 `crabot-docs` 仓中的对应协议和设计记录，按协议实现、定向回归、正式包验收。
 5. 使用已实测的原生 x64 KVM 载体验收正式包。先核实包外传授权和实际可用的鉴权读取方式，不将载体测试冒充产品验收。
