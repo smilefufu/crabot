@@ -36,6 +36,28 @@ def redirect(location):
 
 
 class TransferTests(unittest.TestCase):
+    def test_connection_failure_can_retry_without_forwarding_credentials(self):
+        opener = Opener(download.http.client.RemoteDisconnected(),
+                        redirect("https://objects.githubusercontent.com/file"),
+                        download.http.client.RemoteDisconnected(), Response())
+        with patch.object(download.time, "sleep"), download.open_asset(opener, "test-secret", 12):
+            pass
+        self.assertEqual(len(opener.requests), 4)
+        self.assertTrue(all(row.get_header("Authorization") is None for row in opener.requests[2:]))
+
+    def test_connection_retries_are_bounded(self):
+        opener = Opener(*[download.http.client.RemoteDisconnected("private details") for _ in range(3)])
+        with patch.object(download.time, "sleep"), self.assertRaises(RuntimeError) as caught:
+            download.open_asset(opener, "test-secret", 12)
+        self.assertEqual(str(caught.exception), "Read-only asset connection failed after three attempts")
+        self.assertEqual(len(opener.requests), 3)
+
+    def test_http_errors_are_not_retried(self):
+        opener = Opener(urllib.error.HTTPError("https://api.github.com/asset", 403, "Forbidden", {}, io.BytesIO()))
+        with self.assertRaisesRegex(RuntimeError, "Asset API HTTP 403"):
+            download.open_asset(opener, "test-secret", 12)
+        self.assertEqual(len(opener.requests), 1)
+
     def test_authenticated_direct_response(self):
         response = Response(b"approved")
         opener = Opener(response)

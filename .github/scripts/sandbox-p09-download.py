@@ -1,5 +1,6 @@
 """Download only the approved P09 input; credentials stay on the CI host."""
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -24,12 +25,24 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def open_request(opener, request):
+    for attempt in range(3):
+        try:
+            return opener.open(request, timeout=60)
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, OSError, http.client.HTTPException):
+            if attempt == 2:
+                raise RuntimeError("Read-only asset connection failed after three attempts") from None
+            time.sleep(attempt + 1)
+
+
 def open_asset(opener, token, asset_id):
     request = urllib.request.Request(
         f"https://api.github.com/repos/{REPOSITORY}/releases/assets/{asset_id}",
         headers={"Authorization": "Bearer " + token, "Accept": "application/octet-stream"})
     try:
-        response = opener.open(request, timeout=60)
+        response = open_request(opener, request)
         if response.status != 200:
             response.close()
             raise RuntimeError("Unexpected authenticated asset status")
@@ -54,7 +67,7 @@ def open_asset(opener, token, asset_id):
     # Build a new unauthenticated request; never forward the GitHub token to the CDN.
     request = urllib.request.Request(location, headers={"Accept": "application/octet-stream"})
     try:
-        response = opener.open(request, timeout=60)
+        response = open_request(opener, request)
         if response.status != 200:
             response.close()
             raise RuntimeError("Unexpected asset content status")
@@ -101,7 +114,7 @@ def main():
     request = urllib.request.Request(f"https://api.github.com/repos/{REPOSITORY}/releases/{RELEASE_ID}",
         headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"})
     try:
-        with opener.open(request, timeout=60) as response:
+        with open_request(opener, request) as response:
             metadata = response.read(1024**2 + 1)
     except urllib.error.HTTPError as error:
         code = error.code
