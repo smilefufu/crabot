@@ -63,7 +63,8 @@ try:
     allowed.write_text("native-app-armor-allowed\n")
     denied.write_text("native-app-armor-denied\n")
     profile = directory / "probe.apparmor"
-    profile.write_text("profile cq-native-x64-preflight flags=(attach_disconnected,mediate_deleted) {\n"
+    profile.write_text("#include <tunables/global>\n"
+                       "profile cq-native-x64-preflight flags=(attach_disconnected,mediate_deleted) {\n"
                        "  #include <abstractions/base>\n"
                        "  /usr/bin/cat rix,\n"
                        "  " + str(allowed) + " r,\n"
