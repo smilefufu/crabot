@@ -55,15 +55,19 @@ P119 的大部分 Linux ARM64 验收已通过，包括正式初始化、整机�
    - `/private/tmp/crabot-harness-safety-docs-20261203/superpowers/specs/2026-12-08-linux-system-boot-autostart-maintenance-coordination-design.md`
    - `/private/tmp/crabot-harness-safety-docs-20261203/superpowers/specs/2026-12-08-linux-system-controller-early-diagnostic-design.md`
 4. P119 有头浏览器曾在 `starting` / `SOURCE_UNSETTLED` 恢复路径遇到阻断；后续 P119 独立副本已完成真实 Chrome 桌面和点击验收，但原故障盘现场仍须保留，不能把独立副本结果等同于原盘已恢复。
+5. 旧开机实例结算方案仍待确认：`/private/tmp/crabot-harness-safety-docs-20261203/superpowers/specs/2026-12-07-linux-system-prior-boot-instance-settlement-design.md`。当前实现保留原运行代及尚未结算的额度，不得通过删除记录或重建账本解锁。以上三份 system mode 设计的具体确认问题已发送，尚未收到答复。
 
 P119 关键证据还包括 `linux-arm64-p119-paired-early-start-diagnostics-20261208.json`、`linux-arm64-p119-structured-controller-exit-20261208.json`、`linux-arm64-p119-real-work-hard-limit-20261208.json`、`linux-arm64-p119-three-instance-elastic-pool-20261208.json` 和 `linux-arm64-p119-scoped-workspace-recovery-20261208.json`。
 
-## Linux x64 原生资格阻塞
+## Linux x64 原生资格进度
 
 - 当前有 P09 Linux x64 发行包和仿真客机组装证明，但那不是原生 AMD64 实机验收。
 - P09 的运行资格函数只认可 ARM64；x64 在保护启动准入和公开预览转换预检均被正确拒绝。因此不能用 P09 宣称 Linux x64 正式链路通过。
-- 当前 host 是 ARM64 Mac；本地自托管 runner 数量为 0。已评估可用 4 vCPU、16 GiB x64 云实例候选，但尚无已接入、可独立重启的原生 Linux x64 测试机。
-- 下一个跨越 x64 门禁的要求：取得原生 x64 环境后，按正式时限运行 Linux system 安装、整机恢复、管理员批量启动、真实双实例 Git、管理后台故障恢复、退出回收及额度复用。不能用 QEMU/仿真结果代替。
+- 原生测试载体已取得。临时分支 `test/sandbox-x64-kvm-preflight-20261208` 的 [CI 48074949093](https://github.com/smilefufu/crabot/actions/runs/48074949093) 在 GitHub Ubuntu 24.04 runner 内用 `-accel kvm -cpu host` 启动 4 核、12 GiB 客体，不允许 TCG 回退。固定 Canonical 镜像 SHA-256 为 `d80fe50055e780901549d0dfab203551d79e31cb0fa9ac2b4d45efa1e8a51052`。同一持久盘完成两次不同 boot ID 的启动和正常关机，持久标记保持，cgroup 实际限额与回收通过，AppArmor 内核已启用。该轮未安装 Crabot。
+- 载体证明为 `linux-x64-native-kvm-guest-reboot-20261208.json`。临时测试工作树为 `/private/tmp/crabot-x64-kvm-preflight-20261208`，远端测试分支 HEAD 为 `5838cc76`。[CI 48083529168](https://github.com/smilefufu/crabot/actions/runs/48083529168) 已另行核实 9 项系统工具和实际 AppArmor 允许/拒绝，临时策略已移除、客体正常关机。客体启动、官方 apt 准备和关机合计 21.625 秒，外层 runner 准备另计。两轮夹具失败与修复均留在 `linux-x64-native-install-prerequisites-20261208.json`。
+- 正式安装客体脚本为 evidence 同级 `input/linux-x64-p09-native-install-guest-20261208.py`。仅做过语法检查，未执行。它要求原生可丢弃客体和第三块只读块设备中的已授权 P09；宿主还需实现分块下载、整包摘要核对及只读载体，不能把脚本存在记成正式安装已通过。CI 默认只读凭据首轮未取到草稿元数据，但未留存具体 HTTP 分类，下载鉴权仍需单独核实。安装包外传授权仍待答复。
+- 已创建草稿 Release `473825419`，标签 `sandbox-qualification-p09-20261208`，未发布。约 1.8 GB 的 P09 整包上传被本机代理中断。分块方案尚未执行，自动审批要求用户明确授权该文件外传，具体授权问题已经提交。不要把继续验收的泛化许可当作这次审批的答复，也不要绕过拒绝。上传脚本为 `/private/tmp/crabot-upload-p09-parts-20261208.py`。
+- 原生业务仍须按正式时限运行 Linux system 安装、整机恢复、管理员批量启动、真实双实例 Git、管理后台故障恢复、退出回收及额度复用。不得用 ARM 主机上的 x64 CPU 仿真代替。
 
 相关记录：`PROGRESS.md` 第 382 行起；证据 `linux-x64-p09-p119-package-proof-20261208.json`、`linux-x64-p09-native-host-preflight-targets-20261208.json`。当前宿主最近实测 `/System/Volumes/Data` 可用约 49 GiB，但这是本交接时刻的读数；执行前重新测量。历史试验最低保护线为 40 GiB，并同时检查内存压力。
 
@@ -85,7 +89,7 @@ P119 关键证据还包括 `linux-arm64-p119-paired-early-start-diagnostics-2026
 1. 从 `/private/tmp/crabot-harness-sandbox-admin-20261208` 继续，先运行 `git status --short --branch`，确认分支和工作区；检查 `origin/main` 是否已前进。不要切换到默认语音工作树。
 2. 先读 `PROGRESS.md` 第 352–382 行、P117/P119 证据 JSON，以及上面列出的两份待确认设计。P117 已通过；不要重复消耗 VM 资源。
 3. 开 VM 前重新采样宿主磁盘和内存压力，确认留有足够余量；只在用户已批准的隔离 VM 或合格的原生 x64 环境测试。优先使用原盘的独立副本，保留 donor 和故障现场。
-4. 对 P119 两个待确认设计先逐项取得用户确认；获批后再更新独立 `crabot-docs` 仓中的对应协议和设计记录，按协议实现、定向回归、正式包验收。
-5. 同步继续寻找/接入原生 Linux x64 环境，不能将 ARM VM 仿真、容器或云规格页面冒充实机验收。
+4. 对 P119 的启动协调、早期诊断和旧开机结算三份待确认设计先逐项取得用户确认；获批后再更新独立 `crabot-docs` 仓中的对应协议和设计记录，按协议实现、定向回归、正式包验收。
+5. 使用已实测的原生 x64 KVM 载体验收正式包。先核实包外传授权和实际可用的鉴权读取方式，不将载体测试冒充产品验收。
 6. 依次补齐 P119 产品级启动并发/早期诊断、原故障恢复、x64 正式链路，再完成 Linux/macOS/Windows user mode 及资源/管理后台跨平台验收。每项保留包摘要、平台和架构、结果投递证据、退出与资源账本证据。
 7. **全部正式链路通过之前不要提 PR。** 不要为了“推进”把未确认设计或待验收平台包装成已完成。
