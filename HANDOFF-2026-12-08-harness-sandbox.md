@@ -90,7 +90,7 @@ P119 关键证据还包括 `linux-arm64-p119-paired-early-start-diagnostics-2026
 - Linux user mode：已完成真实 cgroup v2 / systemd 用户管理器限额前置验证，以及 Polkit 原生本人认证挑战验证；正式 Crabot 本机设置服务、管理后台关闭入口和完整 Core→Agent→MCP 仍未接通。设计稿待确认：`2026-12-06-linux-user-sandbox-integration-design.md`。
 - macOS user mode：已完成 Virtualization.framework 私有 Linux 客体、文件协作和资源采样原型；不是正式产品集成。设计稿待确认：`2026-12-06-macos-user-sandbox-integration-design.md`。
 - Windows：现有 UTM 测试 VM 是 ARM64 Windows 11，用于 MXC/Job 的原生 API 和 GUI 验收；不等于 x64。P117 只读介质与验收材料已备好，Guest Agent 不可用，必要时通过 UTM GUI 登录。尚未完成正式包端到端验收。
-- Windows 最近复查仍在密码登录页。`utmctl exec ... --cmd cmd.exe /c ver` 外层返回 0，但正文明确报告 Guest Agent 未运行或未安装，不能记为命令执行成功。新记录为 `windows-utm/35-login-and-guest-agent-recheck-20261208.json`，原登录交接仍待完成。
+- Windows 12 月 9 日复查仍在密码登录页。`utmctl status` 实际为 started；`exec ... --cmd cmd.exe /c ver` 外层返回 0，正文仍报告 OSStatus -2700、Guest Agent 未运行或未安装，不能记为 Windows 命令成功。原生 UTM 截图在唤醒显示后证实密码页，未输入凭据或重启 VM。新记录为 `windows-utm/36-login-and-guest-agent-recheck-20261209.json`，前次 `35` 记录保持，原登录交接仍待完成；未重复发送登录问题。
 - 外部 Worker 仍未取得完整准入。固定执行器和受管 Codex 会话的分项通过，不等于正式 Worker 可用。`2026-12-05-managed-codex-human-approval-design.md` 仍为待确认，不能从 Manager 的 `respond_to_worker_ui` 推定人类授权，也不能据材料齐备开放当前 `EXECUTION_POLICY_UNSUPPORTED` 门禁。
 - 开源 OpenSandbox 仍是已选底座；Crabot 自有受限 Root 控制服务负责 system mode 身份、资源总账和准入。保持此前确认的本地管理边界，不把本轮扩大到无关管理网络或存储迁移。
 
