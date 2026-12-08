@@ -40,7 +40,9 @@ async function acquire(dataDir, command, waitMs, recoveryId, workspaceAdmission 
         if (!preparationBusy) { handles.set(path, { handle, token }); return path }
       }
     }
-    if (Date.now() >= deadline) throw preparationBusy ?? new Error('another crabot CLI operation is in progress — wait for it to finish, then retry')
+    if (Date.now() >= deadline) throw preparationBusy ?? new Error(command.startsWith('system-')
+      ? '当前另一个 Crabot 系统操作尚未结束。请先用 sudo crabot system status 查看，待操作结束后用原命令重试。'
+      : 'another crabot CLI operation is in progress — wait for it to finish, then retry')
     await sleep(Math.min(100, Math.max(1, deadline - Date.now())))
   }
 }

@@ -391,6 +391,8 @@
 - 修正上述失败场景的管理后台提示：system mode 保护恢复 `ready` 后，仍可直接看见检查 crabot-agent、memory-default 并只重启 stopped 模块的既有步骤。原提示仅随后端故障原因出现在诊断里，恢复后会消失。回归先红后绿，前端 13 项、类型检查、构建通过，构建入口已含文案；不新增自动启停、请求或接口，user mode 不受影响。尚未制作含本次文案的新正式包，不计为间歇启动问题已修复或新增 GUI 实机验收。源码核对确认 Admin cutover 重试只对账已完成标记并等 Agent，不能补启动被 MM 拒绝的模块。证据为 `admin-ready-module-repair-guidance-20261209.json`。
 - 用户 2026-12-09 已确认首次模块 15 秒方案及此前八份待确认推荐方案。文档仓 main `f1456e4` 先更新 Module Manager 0.2.12，并记录实施顺序。固定 Agent、Memory 的首次派发前有界等待已接入，超时、迟到回执、人类已接纳/被拒启停、维护围栏及关停等新增 21 项通过；相邻六组回归共 93 项通过、1 项平台跳过，Core 类型检查和构建通过。后续启动流程仍只尝试一次，原 CLI 90 秒期限不变。当前为源码验收，尚待含修复的新正式包复验。证据为 `linux-system-initial-module-protection-wait-source-20261209.json`。
 - 用户已明确允许 P09 原包外传。27 个分块和固定清单已上传草稿 Release `473825419`，远端逐项字节数及 SHA-256 均核对一致，保持草稿未发布。临时原生 x64 分支 `fd25954d` 已触发 KVM 原生安装基线，下载凭据只留宿主，未放宽产品 x64 资格门禁。上传证据为 `linux-x64-p09-authorized-draft-upload-20261209.json`。Windows 已由用户完成登录并由 CUA 看到桌面，Guest Agent 仍不可用；后续通过原可丢弃 VM 验证。
+- 原生 x64 P09 的正式安装基线通过 [CI 48177274573](https://github.com/smilefufu/crabot/actions/runs/48177274573)。原包下载及重组摘要匹配，KVM 固定客体完成 15 步安装（227.822 秒），实际读回五项固定服务的 CPU、内存、零 swap 和进程限额并正常关机。P09 资格函数仍为 x64=false，未派发业务，不计双实例 MCP 或恢复验收。首次下载断连失败保持，13 项传输检查通过。见 `linux-x64-p09-native-formal-install-20261209.json`。
+- 开机自启已接入与管理员作业相同的原生维护锁，取锁后复核原 boot/维护记录，尊重本次开机的管理员启停。单项认领失败时先等其它已派发启动收口，再释放锁；超时提供 system status 和原命令重试提示。Node 22 下 Core 九组共 122 项通过、1 项平台跳过，真实跨进程锁及管理员回归 29 项通过，类型检查和构建通过。此为源码和临时注册目录验收，新正式包 VM 验收待完成。见 `linux-system-boot-maintenance-coordination-source-20261209.json`。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）
 

@@ -101,6 +101,76 @@ function fixture() {
 }
 
 describe.skipIf(process.platform === 'win32')('SQLite product graph storage ownership; OS and backend mocked', () => {
+  it('does not claim any boot intent before shared maintenance coordination admits it', async () => {
+    const f = fixture(), claim = vi.fn(() => true)
+    f.configuration.helper.max_in_flight = 2
+    f.dependencies.bootRepair = { blocked: () => new Set(), autostartTargets: () => [62001, 62002], claimAutostart: claim } as any
+    let release!: () => void
+    const pending = new Promise<void>(resolve => { release = resolve })
+    const coordinate = vi.fn(async (_targets, current, run) => { await pending;current();await run([62002]) })
+    ;(f.dependencies as any).coordinateBootAutostart = coordinate
+    const graph = await f.open(), call = vi.spyOn(captured.startup!, 'call').mockResolvedValue(undefined as any)
+    const started = graph.startBootInstances('a'.repeat(32))
+    try {
+      await Promise.resolve()
+      expect(coordinate).toHaveBeenCalledOnce()
+      expect(claim).not.toHaveBeenCalled()
+      release();await started
+      expect(claim.mock.calls).toEqual([['a'.repeat(32), 62002]])
+      expect(call).toHaveBeenCalledOnce()
+    } finally { release();await started.catch(() => {});await graph.close() }
+  })
+
+  it('cancels a boot sequence waiting for maintenance when shutdown suspends admission', async () => {
+    const f = fixture(), claim = vi.fn(() => true)
+    f.configuration.helper.max_in_flight = 2
+    f.dependencies.bootRepair = { blocked: () => new Set(), autostartTargets: () => [62001], claimAutostart: claim } as any
+    let release!: () => void
+    const pending = new Promise<void>(resolve => { release = resolve })
+    f.dependencies.coordinateBootAutostart = async (_targets, current, run) => { await pending;current();await run([62001]) }
+    const graph = await f.open(), call = vi.spyOn(captured.startup!, 'call').mockResolvedValue(undefined as any)
+    const started = graph.startBootInstances('a'.repeat(32)), refused = expect(started).rejects.toMatchObject({ code: 'NOT_READY' })
+    graph.suspendAdmission();release()
+    await refused
+    expect(claim).not.toHaveBeenCalled();expect(call).not.toHaveBeenCalled()
+    await graph.close()
+  })
+
+  it('refuses boot claims without the trusted maintenance coordinator and never retries the same window', async () => {
+    const f = fixture(), claim = vi.fn(() => true)
+    f.configuration.helper.max_in_flight = 2
+    f.dependencies.bootRepair = { blocked: () => new Set(), autostartTargets: () => [62001], claimAutostart: claim } as any
+    const graph = await f.open(), call = vi.spyOn(captured.startup!, 'call').mockResolvedValue(undefined as any)
+    await expect(graph.startBootInstances('a'.repeat(32))).rejects.toMatchObject({ code: 'NOT_READY' })
+    f.dependencies.coordinateBootAutostart = async (_targets, _current, run) => { await run([62001]) }
+    await expect(graph.startBootInstances('a'.repeat(32))).rejects.toMatchObject({ code: 'NOT_READY' })
+    expect(claim).not.toHaveBeenCalled();expect(call).not.toHaveBeenCalled()
+    await graph.close()
+  })
+
+  it('keeps coordination until an in-flight start settles when another claim fails', async () => {
+    const f = fixture(), claim = vi.fn((_invocation, uid) => { if (uid === 62002) throw new Error('claim write failed');return true })
+    f.configuration.helper.max_in_flight = 2
+    f.dependencies.bootRepair = { blocked: () => new Set(), autostartTargets: () => [62001, 62002], claimAutostart: claim } as any
+    let held = false, release!: () => void
+    f.dependencies.coordinateBootAutostart = async (_targets, _current, run) => {
+      held = true
+      try { await run([62001, 62002]) } finally { held = false }
+    }
+    const graph = await f.open()
+    vi.spyOn(captured.startup!, 'call').mockImplementation(() => new Promise(resolve => { release = () => resolve(undefined as any) }))
+    const started = graph.startBootInstances('a'.repeat(32))
+    const settled = started.catch(() => {})
+    try {
+      await new Promise(resolve => setImmediate(resolve))
+      expect(claim).toHaveBeenCalledTimes(2)
+      expect(held).toBe(true)
+      release()
+      await expect(started).rejects.toThrow('claim write failed')
+      expect(held).toBe(false)
+    } finally { release();await settled;await graph.close() }
+  })
+
   it('binds the canonical boot ID to the verified server whose native identity retains the kernel newline', async () => {
     const f = fixture(), roles = f.dependencies.network.backend()!
     let started = f.configuration.boot_id + '\n:40120'

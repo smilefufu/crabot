@@ -72,6 +72,8 @@ interface Dependencies {
   diagnose?(value: LinuxExecutionManagedCoreDiagnostic): void
   provisioning?: Pick<ConstructorParameters<typeof LinuxExecutionInstanceProvisioner>[2], 'resolve' | 'prepare' | 'observe'>
   bootRepair?: ReturnType<typeof installedBootInstances.openRepair>
+  coordinateBootAutostart?(targets: () => readonly number[], assertCurrent: () => void,
+    run: (targets: readonly number[]) => Promise<void>): Promise<void>
 }
 type InstalledDependencies = Dependencies & { installedCoreId: string }
 
@@ -295,23 +297,34 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
     const runBootStarts = async (invocationId: string) => {
       const repair = d.bootRepair
       if (!repair) return
-      const targets = repair.autostartTargets(invocationId)
-      if (!targets.length) return
-      const own = d.native.inspectProcess(process.pid)
-      if (!own || own.owner !== '0') throw new ExecutionControlError('NOT_READY')
-      const context = { ...startup.authorize(own), isCurrent: () => { assertOwner();return true } }
-      let next = 0
-      const start = async () => {
-        while (!admissionSuspended && next < targets.length) {
-          const uid = targets[next++]
-          if (!repair.claimAutostart(invocationId, uid)) continue
-          try {
-            await startup.call(context, { version: 1, generation, id: next, method: 'start_core', uid })
-            console.log('[crabot-execution] 开机自启已通过受管 Core 身份核验，uid=' + uid)
-          } catch { console.error('[crabot-execution] 开机自启尚未确认，uid=' + uid + '。请通过 sudo crabot system status 查看本人诊断。') }
-        }
+      const current = () => {
+        assertOwner()
+        if (admissionSuspended) throw new ExecutionControlError('NOT_READY')
       }
-      await Promise.all(Array.from({ length: Math.min(targets.length, c.helper.max_in_flight) }, start))
+      const pending = () => { current();return repair.autostartTargets(invocationId) }
+      if (!pending().length) return
+      if (!d.coordinateBootAutostart) throw new ExecutionControlError('NOT_READY')
+      await d.coordinateBootAutostart(pending, current, async targets => {
+        current()
+        const own = d.native.inspectProcess(process.pid)
+        if (!own || own.owner !== '0') throw new ExecutionControlError('NOT_READY')
+        const context = { ...startup.authorize(own), isCurrent: () => { current();return true } }
+        let next = 0
+        const start = async () => {
+          while (!admissionSuspended && next < targets.length) {
+            current()
+            const uid = targets[next++]
+            if (!repair.claimAutostart(invocationId, uid)) continue
+            try {
+              await startup.call(context, { version: 1, generation, id: next, method: 'start_core', uid })
+              console.log('[crabot-execution] 开机自启已通过受管 Core 身份核验，uid=' + uid)
+            } catch { console.error('[crabot-execution] 开机自启尚未确认，uid=' + uid + '。请通过 sudo crabot system status 查看本人诊断。') }
+          }
+        }
+        const results = await Promise.allSettled(Array.from({ length: Math.min(targets.length, c.helper.max_in_flight) }, start))
+        const failed = results.find(result => result.status === 'rejected')
+        if (failed?.status === 'rejected') throw failed.reason
+      })
     }
     const suspendAdmission = () => {
       assertOwner();admissionSuspended = true;coordinator.suspendAdmission();startup.suspendStarts()

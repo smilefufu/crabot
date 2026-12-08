@@ -51,7 +51,7 @@ P119 的大部分 Linux ARM64 验收已通过，包括正式初始化、整机�
 
 1. 用户 2026-12-09 已确认首次模块 15 秒方案及其它待确认推荐项；八份方案的确认记录和 Module Manager 0.2.12 已由独立文档工作树发布，docs main `f1456e4`。不再重复索取这些确认。
 2. 首次派发前等待已实现，只覆盖固定 Agent、Memory。新增 21 项通过，相邻六组共 93 项通过、1 项平台跳过，Core 类型检查和构建通过；尚未做含修复的新正式包 VM 验收。见 `linux-system-initial-module-protection-wait-source-20261209.json`。
-3. 已确认的开机自启/管理员互斥、早期退出诊断、共享开机中断续作和旧开机实例结算继续实施。先更新相应正式协议，再补回归和代码；原故障证据与账本保持，不通过删除记录解锁。
+3. 已确认的开机自启/管理员互斥已完成源码接入，真实跨进程锁与临时管理员作业验证通过，Core 122 项及 CLI 29 项通过。正式包待复验；早期退出诊断、共享开机中断续作和旧开机实例结算继续实施。先更新相应正式协议，再补回归和代码；原故障证据与账本保持，不通过删除记录解锁。
 4. 原在途响应专项第五轮完整通过，前四轮失败仍保留。第三轮的短暂 BACKEND_UNAVAILABLE 后模块停止是本次等待修复的来源；具体后端子检查仍未知。原 CLI 90 秒健康期限及资源保护不变。
 5. P119 独立副本已通过真实有头 Chrome、桌面点击、文件交接及真实资源硬限额；不等于原 SOURCE_UNSETTLED 故障现场已恢复。先合并当前已确认修复，再用新正式 ARM64 包重现原故障与恢复。完整链路前不提产品 PR。
 
@@ -76,7 +76,7 @@ P119 关键证据还包括 `linux-arm64-p119-paired-early-start-diagnostics-2026
 - 原生测试载体已取得。临时分支 `test/sandbox-x64-kvm-preflight-20261208` 的 [CI 48074949093](https://github.com/smilefufu/crabot/actions/runs/48074949093) 在 GitHub Ubuntu 24.04 runner 内用 `-accel kvm -cpu host` 启动 4 核、12 GiB 客体，不允许 TCG 回退。固定 Canonical 镜像 SHA-256 为 `d80fe50055e780901549d0dfab203551d79e31cb0fa9ac2b4d45efa1e8a51052`。同一持久盘完成两次不同 boot ID 的启动和正常关机，持久标记保持，cgroup 实际限额与回收通过，AppArmor 内核已启用。该轮未安装 Crabot。
 - 载体证明为 `linux-x64-native-kvm-guest-reboot-20261208.json`。临时测试工作树为 `/private/tmp/crabot-x64-kvm-preflight-20261208`，远端测试分支 HEAD 为 `5838cc76`。[CI 48083529168](https://github.com/smilefufu/crabot/actions/runs/48083529168) 已另行核实 9 项系统工具和实际 AppArmor 允许/拒绝，临时策略已移除、客体正常关机。客体启动、官方 apt 准备和关机合计 21.625 秒，外层 runner 准备另计。两轮夹具失败与修复均留在 `linux-x64-native-install-prerequisites-20261208.json`。
 - 正式安装原稿 `input/linux-x64-p09-native-install-guest-20261208.py` 与原 SHA 保持。新版 `input/linux-x64-p09-native-install-guest-aligned-20261208.py` 和 `input/linux-x64-p09-native-install-host-20261208.py` 已补齐只读载体准备，精确验证原包后加 477 个零字节对齐扇区，客体核验容量、只读属性、原包摘要和填充。8 项本地合成输入检查通过，坏摘要、大小不符和软链接拒绝，已有文件保持。证据为 `linux-x64-p09-prepared-install-carrier-20261208.json`。仅准备夹具，未复制原包、再上传或启动原生安装；仍需完成已授权输入的下载重组及实际鉴权，不能把脚本存在记成正式安装通过。CI 默认只读凭据首轮未取到草稿元数据，但未留存具体 HTTP 分类。用户已于 2026-12-09 明确批准精确 P09 安装包外传，现已完成。
-- 草稿 Release `473825419` 保持未发布；27 个分块和清单已实际上传，远端大小及 SHA-256 全部匹配。凭据仅用于宿主下载步骤，10 项传输/组装检查通过。临时分支最新 `fd25954d` 已触发隔离 KVM 原生安装基线；产品 x64 资格门禁仍关闭。证据 `linux-x64-p09-authorized-draft-upload-20261209.json`，不能把上传或 CI 触发当业务验收。
+- 草稿 Release `473825419` 保持未发布；27 个分块和清单已实际上传，远端大小及 SHA-256 全部匹配。凭据仅用于宿主下载步骤，10 项传输/组装检查通过。临时分支 `936bef8e` 的 CI `48177274573` 已完成原生 KVM 正式安装基线：15 步、227.822 秒、五项固定服务实际硬限额、正常关机；产品 x64 资格门禁仍关闭，双实例 MCP/重启/额度验收继续。首轮 `48176365867` 在下载连接断开，未安装；有限 GET 重试修复后 13 项传输检查通过。新证据 `linux-x64-p09-native-formal-install-20261209.json`。证据 `linux-x64-p09-authorized-draft-upload-20261209.json`，不能把上传或 CI 触发当业务验收。
 - 原生业务仍须按正式时限运行 Linux system 安装、整机恢复、管理员批量启动、真实双实例 Git、管理后台故障恢复、退出回收及额度复用。不得用 ARM 主机上的 x64 CPU 仿真代替。
 
 相关记录：`PROGRESS.md` 第 382 行起；证据 `linux-x64-p09-p119-package-proof-20261208.json`、`linux-x64-p09-native-host-preflight-targets-20261208.json`。当前宿主最近实测 `/System/Volumes/Data` 可用约 49 GiB，但这是本交接时刻的读数；执行前重新测量。历史试验最低保护线为 40 GiB，并同时检查内存压力。

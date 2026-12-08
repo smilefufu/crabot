@@ -160,6 +160,10 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
           return { state: 'ready', reason_codes: [] }
         },
         assertAvailable: input.assertAvailable,
+        coordinateBootAutostart: (targets, current, run) => {
+          const { coordinateSystemBootAutostart } = require('../../scripts/lib/system-boot-autostart.mjs')
+          return coordinateSystemBootAutostart(objects.platform.identity.boot_id, targets, current, run)
+        },
         provisioning: installedExecutionProvisioning(profile, objects, registry, assertOwner),
         bootRepair, installedCoreId: input.core_id,
       }, generation, assertOwner)
