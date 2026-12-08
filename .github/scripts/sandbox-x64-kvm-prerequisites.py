@@ -15,6 +15,7 @@ from pathlib import Path
 import stat
 import subprocess
 import time
+import traceback
 
 def emit(label, value):
     with open("/dev/ttyS0", "w") as output:
@@ -24,6 +25,7 @@ def emit(label, value):
 def run(*arguments, timeout=15, check=True, env=None):
     return subprocess.run(arguments, capture_output=True, text=True, check=check, timeout=timeout, env=env)
 
+step = "native_kernel"
 try:
     assert os.geteuid() == 0 and os.uname().machine == "x86_64"
     assert Path("/proc/1/comm").read_text().strip() == "systemd"
@@ -37,7 +39,9 @@ try:
     assert not any(p.exists() for p in (Path("/opt/crabot"), Path("/etc/crabot"), Path("/var/lib/crabot-execution")))
     environment = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "DEBIAN_FRONTEND": "noninteractive"}
     started = time.monotonic()
+    step = "apt_update"
     run("/usr/bin/apt-get", "update", "-qq", timeout=180, env=environment)
+    step = "apt_install"
     run("/usr/bin/apt-get", "install", "-y", "--no-install-recommends", "apparmor", "iproute2", "iptables",
         "logrotate", "ca-certificates", timeout=180, env=environment)
     package_seconds = round(time.monotonic() - started, 3)
@@ -45,6 +49,7 @@ try:
              "/usr/sbin/useradd", "/usr/sbin/apparmor_parser", "/usr/sbin/ip", "/usr/bin/aa-exec"]
     tools = []
     for name in paths:
+        step = "fixed_tool:" + name
         target = Path(name).resolve(strict=True)
         info = target.stat()
         assert stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022
@@ -65,16 +70,20 @@ try:
                        "  deny " + str(denied) + " r,\n}\n")
     loaded = False
     try:
+        step = "apparmor_load"
         run("/usr/sbin/apparmor_parser", "-r", str(profile))
         loaded = True
         assert "cq-native-x64-preflight (enforce)" in Path("/sys/kernel/security/apparmor/profiles").read_text().splitlines()
+        step = "apparmor_allowed_read"
         positive = run("/usr/bin/aa-exec", "-p", "cq-native-x64-preflight", "--", "/usr/bin/cat", str(allowed))
         assert positive.stdout == allowed.read_text()
+        step = "apparmor_denied_read"
         negative = run("/usr/bin/aa-exec", "-p", "cq-native-x64-preflight", "--", "/usr/bin/cat", str(denied), check=False)
         assert negative.returncode != 0 and not negative.stdout and "Permission denied" in negative.stderr
     finally:
         if loaded:
             run("/usr/sbin/apparmor_parser", "-R", str(profile))
+    step = "cleanup"
     assert "cq-native-x64-preflight (enforce)" not in Path("/sys/kernel/security/apparmor/profiles").read_text().splitlines()
     for entry in directory.iterdir():
         entry.unlink()
@@ -87,7 +96,12 @@ try:
          "official_apt_prepare_seconds": package_seconds, "package_versions": package_versions, "fixed_tools": tools,
          "guest_github_credentials": False, "product_installed": False})
 except BaseException as error:
-    emit("CRABOT_NATIVE_PREREQUISITES_FAILED", {"type": type(error).__name__, "message": str(error)[:240]})
+    detail = getattr(error, "stderr", None) or ""
+    if isinstance(detail, bytes):
+        detail = detail.decode(errors="replace")
+    emit("CRABOT_NATIVE_PREREQUISITES_FAILED", {"step": step, "type": type(error).__name__,
+         "message": str(error)[:240], "stderr": detail[-1600:],
+         "frames": [{"function": frame.name, "line": frame.lineno} for frame in traceback.extract_tb(error.__traceback__)]})
     raise
 finally:
     subprocess.run(["/usr/bin/systemctl", "--no-block", "poweroff"], check=False, timeout=10)
@@ -161,5 +175,7 @@ except BaseException as error:
     if detail:
         print(detail.decode(errors="replace")[-2000:], flush=True)
     if serial.exists():
-        print("\n".join(serial.read_text(errors="replace").splitlines()[-64:]), flush=True)
+        lines = serial.read_text(errors="replace").splitlines()
+        print("\n".join(line for line in lines if "CRABOT_NATIVE_PREREQUISITES" in line), flush=True)
+        print("\n".join(lines[-64:]), flush=True)
     raise
