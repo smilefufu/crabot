@@ -319,7 +319,7 @@
 - macOS 26.4.1 ARM64 用原生 Virtualization.framework 运行 P109 停机盘的独立副本。2 vCPU、8 GiB 在开机约 38.5 秒被固定平台容量预留门禁拒绝，两 Core 保持 idle，未生成新恢复收据。4 vCPU、12 GiB 完成 13 步正式恢复，唯一活动实例在有头 Chromium 实际读取本地测试页。浏览器限制为 1.5 核、1.25 GiB 和 192 PIDs，内核记录两次 CPU 节流。停止桌面后原浏览器树与额度均回收，同一实例继续完成真实 Git 持久投递。VMM 进程的 `phys_footprint` 和 RSS 采样峰值分别为 3.55 GiB、5.78 GiB。客体关机后 VMM 退出，账本归零，原盘身份保留。该轮覆盖正式客体负载，macOS 宿主 Core 接入及最终发行档位待验收。
 - [macOS user mode 接入设计](crabot-docs/superpowers/specs/2026-12-06-macos-user-sandbox-integration-design.md)已形成待确认稿，涵盖签名宿主运行器、现有工作域、文件交付、本机预算与本人确认。本机 macOS ARM64 用匹配的 Node 22.22.3 通过 CLI 状态回读 2 项测试，含实际 Unix socket 原代校验与退出后的拒绝。
 - Windows ARM64 已封存 Node/MXC 原生进程树和 Job 限额验收介质，覆盖普通子进程、独立会话、外部读写、成员核对、取消和三类资源上限。C# 5 按 .NET Framework 4.8 交叉编译、宿主合成判定及 ISO 文件和 ARM64 PE 复核通过。Windows 实际载荷、限额效果和 GUI 仍待验收。
-- 指定 UTM 测试机已冷启动，现有快照可用，窗口停在 Windows 密码界面。UTM Guest Agent 报 `OSStatus -2700`，只读版本命令未进入客机。两套原 ISO 摘要复核通过，已制作一张备用只读光盘，逐份复核其中 10 个文件与原盘一致。等待本人登录后在同一会话验收原生 Node 进程树和 Job 限额。交接记录为 `33-windows-arm64-media-and-handoff-20261208.json`。
+- 指定 Windows ARM64 UTM 验收机保留原快照，已挂载合并后的只读 Node/MXC 与 Job 验收介质，10 项文件摘要复核一致。宿主内存警告期间正常关闭客机。早先 Guest Agent 报 `OSStatus -2700`，本人登录后才能继续实测。记录为 `34-combined-readonly-media-mounted-20261208.json`。
 - P106 三实例通过正式入口开通并批量启动，5 GiB、1,024 PIDs 总池在三份基础预算外可容纳一个 Git 工作域。A 占用工作位时 B 实测返回 `MCP_CAPACITY_WAIT`，A 原 Git 保持。A 交付并归还后，成功轮 B、C 依次冷建，均执行真实 Git、取得持久投递并归还额度，三 Core 保持原代。各轮批量停止后工作域、承诺、租约与容器归零，VM 正常关机，原盘保留。Core 183 项定向回归通过，含 200 模拟实例的有限池测试，正式注册表最多 99 项。磁盘配额仍暂缓。
 - P106 多次冷建返回 `DOCKER::SANDBOX_START_FAILED`。原 PID 的实测表明，Docker 已回报 B 的容器运行且 profile 符合计划，同一控制组里的进程仍在 runc 初始化，内核标签为 `unconfined`。固定后端早于 exec 核验标签，随后撤销容器。B 没有执行 Git，新 C 工作域未派发。Root 只在原停止和回收完成后归还额度，最终承诺、租约和容器为零，VM 正常关机，原盘保留。[启动后核验修复方案](crabot-docs/superpowers/specs/2026-12-06-opensandbox-apparmor-startup-readback-design.md)已确认，由 P107 实施和验收。
 - P106 验证了冷建失败后的定向回收。C 回滚后原 1.375 GiB 和 224 PIDs 的承诺、租约仍保留，B 收到 `MCP_CAPACITY_WAIT`。只对 C 使用正式 `crabot stop`，约 2.4 秒内核实原域退出和工作位限额恢复，A、B 的 Core 和 Agent 保持原运行代。B 随后取得新承诺和租约并创建新工作容器，再次触发 AppArmor 校验竞态，本次 Git 未执行。B 同轮较早的正常任务已真实 Git 投递。最终批量停止后工作域、承诺、租约和容器归零，VM 正常关机，原盘保留。宿主 Node 22.22.3 上单实例控制、Root 请求与批量作业的 45 项源码测试通过。
@@ -378,6 +378,7 @@
 - 公开预览版已用官方包验证本人 IPC 和停机。复核 P08 封包确认当前发行在转换预检及工作准入都拒绝未验收的 x64，Core 与 CLI 的 125 项定向回归通过。本机为 ARM64，仓库自托管 runner 为 0，本机 Docker 只登记了本地套接字。已核对 Intel x64 云实例候选 `ecs.g7.xlarge`，4 vCPU、16 GiB，支持持久盘和独立重启。完整转换待接入原生 Linux x64 测试环境和对应封签候选包，产品 PR 仍待整体验收。
 - Linux x64 P09 与已验收的 ARM64 P119 使用同一源码 `5e5188bf`。复用已核验的 x64 原生材料与 46 个可移植文件，实际构建前摘要匹配 `9107c812`。隔离的 x64 仿真客机完成固定 Work 重建、封签 `35817881` 和随包 CLI 版本检查。宿主逐项核对 33,100 个清单条目、三份架构敏感二进制和 Work 内 46 个更新文件。归档 1,789,732,387 字节，SHA-256 `2241466572cf`。客机正常关机，原盘保留，未新增 swap。
 - P09 成品保存在验收内存盘。另以 P08 为基础保留约 15 MB 的增量，并验证可逐字节还原。包内四个 x64 运行准入相关文件与 P08 一致，原生 x64 整机验证仍待独立可重启机器。记录为 `linux-x64-p09-p119-package-proof-20261208.json`，产品 PR 仍待整体验收。
+- 从 P09 随包配置核对启动最低有效资源为 4 vCPU、10 GiB 内存及 2,048 PIDs。阿里云 `ecs.g8i.xlarge` 和 AWS `m7i.xlarge` 的规格均为 x64、4 vCPU、16 GiB。仓库自托管 runner 仍为 0，尚待接入可独立重启的测试机。记录为 `linux-x64-p09-native-host-preflight-targets-20261208.json`。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）
 
