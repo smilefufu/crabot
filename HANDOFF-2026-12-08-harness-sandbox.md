@@ -6,8 +6,8 @@
 
 - 工作树：`/private/tmp/crabot-harness-sandbox-admin-20261208`
 - 分支：`feat/harness-sandbox-admin-20261203`
-- 本轮开始前 HEAD：`2f9724ea`（P119 在途指令拒绝与不完整恢复记录）
-- 交接前工作区干净。
+- 本轮 15 秒修复前 HEAD：`bcd9bf63`；后续以实际 git 日志核对。
+- 当前包含已确认首次保护等待的源码修复；继续前读取实际 git 状态。
 - 最近核对的 `origin/main`：`89f86a8385882f6b773f3852c0d04bddeca2c4b5`，当时 HEAD 基于该提交；继续前重新核对远端。
 
 桌面默认工作目录 `/Users/fufu/codes/playground/crabot` 当前在无关的 `deploy/voice-channel-v2-20261011` 分支，并带有未提交语音改动。不要在该目录切分支、清理或改写这些文件；继续使用上面的沙盒工作树。
@@ -49,15 +49,11 @@ P119 的大部分 Linux ARM64 验收已通过，包括正式初始化、整机�
 
 尚未完成或不可宣称通过：
 
-1. 同次开机自启与管理员批量作业的产品级协调尚未实现。现有锁的夹具验证已通过，但 Root 尚未接入共享互斥权。
-2. Root 观察到本人控制器早期退出时只记录 `DEADLINE_EXCEEDED`，没有当次失败项。合成目录权限拒绝已复现，systemd 原生日志可定位退出，但管理员诊断尚未接线。
-3. 以上两项属于设计语义变更，文档仓的两份方案目前状态均为“待确认”。在用户确认前不得实现：
-   - `/private/tmp/crabot-harness-safety-docs-20261203/superpowers/specs/2026-12-08-linux-system-boot-autostart-maintenance-coordination-design.md`
-   - `/private/tmp/crabot-harness-safety-docs-20261203/superpowers/specs/2026-12-08-linux-system-controller-early-diagnostic-design.md`
-4. P119 有头浏览器曾在 `starting` / `SOURCE_UNSETTLED` 恢复路径遇到阻断；后续 P119 独立副本已完成真实 Chrome 桌面和点击验收，但原故障盘现场仍须保留，不能把独立副本结果等同于原盘已恢复。
-5. 旧开机实例结算方案仍待确认：`/private/tmp/crabot-harness-safety-docs-20261203/superpowers/specs/2026-12-07-linux-system-prior-boot-instance-settlement-design.md`。当前实现保留原运行代及尚未结算的额度，不得通过删除记录或重建账本解锁。以上三份 system mode 设计的具体确认问题已发送，尚未收到答复。
-6. 在途模型响应专项第五轮取得一次完整通过，但间歇启动失败未修复。第三轮已认证 Admin 时间线在自动启动 Agent、Memory 失败时观察到 A 为 `not_ready / BACKEND_UNAVAILABLE`，约两秒后变为 `ready`，两个模块仍停止；B 完整健康，原批量作业失败。后端具体子检查未确定，不从通用 `SERVICE_UNAVAILABLE` 推断连接失败。第五轮沿原管理员 CLI 修复后，两实例批量恢复直接成功，完成新双实例真实 Git、持久投递和额度归还；预备的 Admin 模块重启分支未执行，不声称该分支在本场景通过。90 秒健康期限及安全门禁未改，原失败仍是失败。
-7. 间歇模块启动的最小修复已写为 `2026-12-09-linux-system-initial-module-protection-wait-design.md`，状态待确认、未实施；单独的确认问题已发出。建议仅在固定 Agent、Memory 的本次首次进程派发前，各允许一次 15 秒只读等待，尊重人类启停和原运行代，超时不自动复活。不能用这项确认替代前三项 system mode 设计，也不能重试整个启动流程或重放已撤销的 cutover 凭据。原 CLI 90 秒期限、必要保护和限额不变。
+1. 用户 2026-12-09 已确认首次模块 15 秒方案及其它待确认推荐项；八份方案的确认记录和 Module Manager 0.2.12 已由独立文档工作树发布，docs main `f1456e4`。不再重复索取这些确认。
+2. 首次派发前等待已实现，只覆盖固定 Agent、Memory。新增 21 项通过，相邻六组共 93 项通过、1 项平台跳过，Core 类型检查和构建通过；尚未做含修复的新正式包 VM 验收。见 `linux-system-initial-module-protection-wait-source-20261209.json`。
+3. 已确认的开机自启/管理员互斥、早期退出诊断、共享开机中断续作和旧开机实例结算继续实施。先更新相应正式协议，再补回归和代码；原故障证据与账本保持，不通过删除记录解锁。
+4. 原在途响应专项第五轮完整通过，前四轮失败仍保留。第三轮的短暂 BACKEND_UNAVAILABLE 后模块停止是本次等待修复的来源；具体后端子检查仍未知。原 CLI 90 秒健康期限及资源保护不变。
+5. P119 独立副本已通过真实有头 Chrome、桌面点击、文件交接及真实资源硬限额；不等于原 SOURCE_UNSETTLED 故障现场已恢复。先合并当前已确认修复，再用新正式 ARM64 包重现原故障与恢复。完整链路前不提产品 PR。
 
 P119 关键证据还包括 `linux-arm64-p119-paired-early-start-diagnostics-20261208.json`、`linux-arm64-p119-structured-controller-exit-20261208.json`、`linux-arm64-p119-real-work-hard-limit-20261208.json`、`linux-arm64-p119-three-instance-elastic-pool-20261208.json` 和 `linux-arm64-p119-scoped-workspace-recovery-20261208.json`。
 
@@ -79,19 +75,19 @@ P119 关键证据还包括 `linux-arm64-p119-paired-early-start-diagnostics-2026
 - P09 的运行资格函数只认可 ARM64；x64 在保护启动准入和公开预览转换预检均被正确拒绝。因此不能用 P09 宣称 Linux x64 正式链路通过。
 - 原生测试载体已取得。临时分支 `test/sandbox-x64-kvm-preflight-20261208` 的 [CI 48074949093](https://github.com/smilefufu/crabot/actions/runs/48074949093) 在 GitHub Ubuntu 24.04 runner 内用 `-accel kvm -cpu host` 启动 4 核、12 GiB 客体，不允许 TCG 回退。固定 Canonical 镜像 SHA-256 为 `d80fe50055e780901549d0dfab203551d79e31cb0fa9ac2b4d45efa1e8a51052`。同一持久盘完成两次不同 boot ID 的启动和正常关机，持久标记保持，cgroup 实际限额与回收通过，AppArmor 内核已启用。该轮未安装 Crabot。
 - 载体证明为 `linux-x64-native-kvm-guest-reboot-20261208.json`。临时测试工作树为 `/private/tmp/crabot-x64-kvm-preflight-20261208`，远端测试分支 HEAD 为 `5838cc76`。[CI 48083529168](https://github.com/smilefufu/crabot/actions/runs/48083529168) 已另行核实 9 项系统工具和实际 AppArmor 允许/拒绝，临时策略已移除、客体正常关机。客体启动、官方 apt 准备和关机合计 21.625 秒，外层 runner 准备另计。两轮夹具失败与修复均留在 `linux-x64-native-install-prerequisites-20261208.json`。
-- 正式安装原稿 `input/linux-x64-p09-native-install-guest-20261208.py` 与原 SHA 保持。新版 `input/linux-x64-p09-native-install-guest-aligned-20261208.py` 和 `input/linux-x64-p09-native-install-host-20261208.py` 已补齐只读载体准备，精确验证原包后加 477 个零字节对齐扇区，客体核验容量、只读属性、原包摘要和填充。8 项本地合成输入检查通过，坏摘要、大小不符和软链接拒绝，已有文件保持。证据为 `linux-x64-p09-prepared-install-carrier-20261208.json`。仅准备夹具，未复制原包、再上传或启动原生安装；仍需完成已授权输入的下载重组及实际鉴权，不能把脚本存在记成正式安装通过。CI 默认只读凭据首轮未取到草稿元数据，但未留存具体 HTTP 分类。安装包外传授权仍待答复。
-- 已创建草稿 Release `473825419`，标签 `sandbox-qualification-p09-20261208`，未发布。约 1.8 GB 的 P09 整包上传被本机代理中断。分块方案尚未执行，自动审批要求用户明确授权该文件外传，具体授权问题已经提交。不要把继续验收的泛化许可当作这次审批的答复，也不要绕过拒绝。上传脚本为 `/private/tmp/crabot-upload-p09-parts-20261208.py`。
+- 正式安装原稿 `input/linux-x64-p09-native-install-guest-20261208.py` 与原 SHA 保持。新版 `input/linux-x64-p09-native-install-guest-aligned-20261208.py` 和 `input/linux-x64-p09-native-install-host-20261208.py` 已补齐只读载体准备，精确验证原包后加 477 个零字节对齐扇区，客体核验容量、只读属性、原包摘要和填充。8 项本地合成输入检查通过，坏摘要、大小不符和软链接拒绝，已有文件保持。证据为 `linux-x64-p09-prepared-install-carrier-20261208.json`。仅准备夹具，未复制原包、再上传或启动原生安装；仍需完成已授权输入的下载重组及实际鉴权，不能把脚本存在记成正式安装通过。CI 默认只读凭据首轮未取到草稿元数据，但未留存具体 HTTP 分类。用户已于 2026-12-09 明确批准精确 P09 安装包外传，现已完成。
+- 草稿 Release `473825419` 保持未发布；27 个分块和清单已实际上传，远端大小及 SHA-256 全部匹配。凭据仅用于宿主下载步骤，10 项传输/组装检查通过。临时分支最新 `fd25954d` 已触发隔离 KVM 原生安装基线；产品 x64 资格门禁仍关闭。证据 `linux-x64-p09-authorized-draft-upload-20261209.json`，不能把上传或 CI 触发当业务验收。
 - 原生业务仍须按正式时限运行 Linux system 安装、整机恢复、管理员批量启动、真实双实例 Git、管理后台故障恢复、退出回收及额度复用。不得用 ARM 主机上的 x64 CPU 仿真代替。
 
 相关记录：`PROGRESS.md` 第 382 行起；证据 `linux-x64-p09-p119-package-proof-20261208.json`、`linux-x64-p09-native-host-preflight-targets-20261208.json`。当前宿主最近实测 `/System/Volumes/Data` 可用约 49 GiB，但这是本交接时刻的读数；执行前重新测量。历史试验最低保护线为 40 GiB，并同时检查内存压力。
 
 ## 跨平台和 user mode 后续
 
-- Linux user mode：已完成真实 cgroup v2 / systemd 用户管理器限额前置验证，以及 Polkit 原生本人认证挑战验证；正式 Crabot 本机设置服务、管理后台关闭入口和完整 Core→Agent→MCP 仍未接通。设计稿待确认：`2026-12-06-linux-user-sandbox-integration-design.md`。
-- macOS user mode：已完成 Virtualization.framework 私有 Linux 客体、文件协作和资源采样原型；不是正式产品集成。设计稿待确认：`2026-12-06-macos-user-sandbox-integration-design.md`。
+- Linux user mode：已完成真实 cgroup v2 / systemd 用户管理器限额前置验证，以及 Polkit 原生本人认证挑战验证；正式 Crabot 本机设置服务、管理后台关闭入口和完整 Core→Agent→MCP 仍未接通。方案已于 2026-12-09 确认：`2026-12-06-linux-user-sandbox-integration-design.md`。
+- macOS user mode：已完成 Virtualization.framework 私有 Linux 客体、文件协作和资源采样原型；不是正式产品集成。方案已于 2026-12-09 确认：`2026-12-06-macos-user-sandbox-integration-design.md`。
 - Windows：现有 UTM 测试 VM 是 ARM64 Windows 11，用于 MXC/Job 的原生 API 和 GUI 验收；不等于 x64。P117 只读介质与验收材料已备好，Guest Agent 不可用，必要时通过 UTM GUI 登录。尚未完成正式包端到端验收。
-- Windows 12 月 9 日复查仍在密码登录页。`utmctl status` 实际为 started；`exec ... --cmd cmd.exe /c ver` 外层返回 0，正文仍报告 OSStatus -2700、Guest Agent 未运行或未安装，不能记为 Windows 命令成功。原生 UTM 截图在唤醒显示后证实密码页，未输入凭据或重启 VM。新记录为 `windows-utm/36-login-and-guest-agent-recheck-20261209.json`，前次 `35` 记录保持，原登录交接仍待完成；未重复发送登录问题。
-- 外部 Worker 仍未取得完整准入。固定执行器和受管 Codex 会话的分项通过，不等于正式 Worker 可用。`2026-12-05-managed-codex-human-approval-design.md` 仍为待确认，不能从 Manager 的 `respond_to_worker_ui` 推定人类授权，也不能据材料齐备开放当前 `EXECUTION_POLICY_UNSUPPORTED` 门禁。
+- Windows 用户已完成 UTM 登录，CUA 实际确认进入桌面。`utmctl exec` 正文仍为 OSStatus -2700、Guest Agent 未运行或未安装，外层 0 不能记作命令成功。无需再次要求登录，继续通过 GUI 与原 P117 只读介质完成本机原生测试；原 `36` 登录前记录保留。
+- 外部 Worker 仍未取得完整准入。固定执行器和受管 Codex 会话的分项通过，不等于正式 Worker 可用。`2026-12-05-managed-codex-human-approval-design.md` 已于 2026-12-09 确认，正式接入和验收待完成，不能从 Manager 的 `respond_to_worker_ui` 推定人类授权，也不能据材料齐备开放当前 `EXECUTION_POLICY_UNSUPPORTED` 门禁。
 - 开源 OpenSandbox 仍是已选底座；Crabot 自有受限 Root 控制服务负责 system mode 身份、资源总账和准入。保持此前确认的本地管理边界，不把本轮扩大到无关管理网络或存储迁移。
 
 ## 文档仓与规格状态
@@ -100,16 +96,16 @@ P119 关键证据还包括 `linux-arm64-p119-paired-early-start-diagnostics-2026
 
 此前已只更新真实文档仓的远端引用至 `8ce2d45`，本地分支和 WIP 未改。隔离副本补回该提交的原实施计划和 `protocol-execution-safety.md`，不得再用旧的 `93e5e95` 缓存计划安排剩余验收。
 
-12 月 9 日用独立文档工作树 `/private/tmp/crabot-docs-initial-module-wait-jj3m6ycq/checkout` 从 `8ce2d45` 仅发布上述首次模块等待草案到文档仓 main：`9cc729f32f51a97def938ced9abf8bc31a77b421`。实际 push 已完成，正式协议未改。原文档仓本地 HEAD、状态及 182 份未提交/未跟踪文件摘要前后相同；原快照为同级 `original-wip.json`。隔离普通文档副本中也保留同 SHA 草案，并补回 `8ce2d45` 的完整 `protocol-module-manager.md` 以便核对相邻启动契约。仍须等该书面方案的明确回复后才编码。
+12 月 9 日用独立文档工作树 `/private/tmp/crabot-docs-initial-module-wait-jj3m6ycq/checkout` 从 `8ce2d45` 仅发布上述首次模块等待草案到文档仓 main：`9cc729f32f51a97def938ced9abf8bc31a77b421`。实际 push 已完成，正式协议未改。原文档仓本地 HEAD、状态及 182 份未提交/未跟踪文件摘要前后相同；原快照为同级 `original-wip.json`。隔离普通文档副本中也保留同 SHA 草案，并补回 `8ce2d45` 的完整 `protocol-module-manager.md` 以便核对相邻启动契约。用户 2026-12-09 已明确回复同意，随后以 `f1456e4` 发布八份确认记录、Module Manager 0.2.12 和实施计划；此处原待确认状态已解除。
 
 已获确认并实施/验收的系统转换设计包括：升级保护平台交接、旧 system 安装首次保护转换、Linux x64 公开预览版的本人 UID IPC 绑定。需要接手时先按当前文档状态确认，不要仅凭旧对话推定新增设计点已获批准。
 
 ## 接手步骤
 
 1. 从 `/private/tmp/crabot-harness-sandbox-admin-20261208` 继续，先运行 `git status --short --branch`，确认分支和工作区；检查 `origin/main` 是否已前进。不要切换到默认语音工作树。
-2. 先读 `PROGRESS.md` 第 352 行起的 P117/P119 及最新验证记录、对应证据 JSON，以及上面列出的待确认设计。P117 已通过；不要重复消耗 VM 资源。
+2. 先读 `PROGRESS.md` 第 352 行起的 P117/P119 及最新验证记录、对应证据 JSON，以及上面列出的已确认实施计划。P117 已通过；不要重复消耗 VM 资源。
 3. 开 VM 前重新采样宿主磁盘和内存压力，确认留有足够余量；只在用户已批准的隔离 VM 或合格的原生 x64 环境测试。优先使用原盘的独立副本，保留 donor 和故障现场。
-4. 对 P119 的启动协调、早期诊断和旧开机结算三份待确认设计先逐项取得用户确认；获批后再更新独立 `crabot-docs` 仓中的对应协议和设计记录，按协议实现、定向回归、正式包验收。
-5. 使用已实测的原生 x64 KVM 载体验收正式包。先核实包外传授权和实际可用的鉴权读取方式，不将载体测试冒充产品验收。
-6. 在途响应专项已有一次同封签完整通过和间歇失败的当次保护事实，保留成功与失败的区别，不反复跑健康片段代替待决实现。继续闭合间歇模块启动失败、P119 产品级启动并发/早期诊断、原未结算域恢复及 x64 正式链路，再完成 Linux/macOS/Windows user mode 及资源/管理后台跨平台验收。影响生命周期/恢复语义的修复仍先经过已列出的书面确认门禁。每项保留包摘要、平台和架构、投递及资源账本证据，不重开故障原盘重放业务。
+4. 按已确认方案继续启动协调、早期诊断、共享开机续作和旧开机结算；先更新对应正式协议，按协议实现、定向回归、正式包验收。
+5. 使用已实测的原生 x64 KVM 载体验收正式包。P09 外传已获明确许可且上传完成，继续验证实际鉴权下载和安装，不将载体测试冒充产品验收。
+6. 在途响应专项已有一次同封签完整通过和间歇失败的当次保护事实，保留成功与失败的区别，不反复跑健康片段代替待决实现。继续闭合间歇模块启动失败、P119 产品级启动并发/早期诊断、原未结算域恢复及 x64 正式链路，再完成 Linux/macOS/Windows user mode 及资源/管理后台跨平台验收。以上已有书面方案均已获准，不重复询问；新的独立设计才另行按规则处理。每项保留包摘要、平台和架构、投递及资源账本证据，不重开故障原盘重放业务。
 7. **全部正式链路通过之前不要提 PR。** 不要为了“推进”把未确认设计或待验收平台包装成已完成。

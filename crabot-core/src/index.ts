@@ -12,6 +12,7 @@ import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { Socket } from 'node:net'
+import { waitForInitialModuleProtection } from './initial-module-protection-wait.js'
 import {
   type Request,
   type Response,
@@ -220,6 +221,11 @@ interface MethodHandler<P = unknown, R = unknown> {
 interface EventSubscription {
   subscriber: ModuleId
   eventTypes: string[]
+}
+
+interface InitialModuleStart {
+  runtime: ModuleRuntime
+  controller: AbortController
 }
 
 export interface ModuleManagerOptions {
@@ -478,6 +484,8 @@ export class ModuleManager {
   private readonly logsDir: string
   private readonly dataDir: string
   private readonly assertExecutionReady?: () => Promise<void>
+  private readonly initialModuleStarts = new Map<ModuleId, InitialModuleStart>()
+  private readonly initialModuleStartsUsed = new Set<ModuleId>()
   private readonly allowDevelopmentAdminChat: boolean
   private readonly observeExecutionProtection?: () => Promise<ExecutionProtectionStatus>
   private readonly observeUserSandboxProtection?: () => Promise<NonNullable<GetLocalUserSandboxStatusResult>>
@@ -763,6 +771,7 @@ export class ModuleManager {
   stop(): Promise<void> {
     if (this.stopPromise) return this.stopPromise
     this.isShuttingDown = true
+    for (const initial of this.initialModuleStarts.values()) initial.controller.abort()
     this.stopPromise = this.performStop().catch((error) => {
       this.isShuttingDown = false
       this.stopPromise = null
@@ -1477,6 +1486,10 @@ export class ModuleManager {
     if (bearer) bearer.revoked = true
   }
 
+  private cancelInitialModuleStart(moduleId: ModuleId): void {
+    this.initialModuleStarts.get(moduleId)?.controller.abort()
+  }
+
   private async handleStartModule(params: {
     module_id: ModuleId
     entry_override?: string
@@ -1492,6 +1505,7 @@ export class ModuleManager {
     this.assertManagementOnlyAllowed(params.module_id)
     this.assertWorkspaceStartAllowed(params.module_id)
     const trackingId = generateId()
+    this.cancelInitialModuleStart(params.module_id)
     this.cancelAutoRestart(params.module_id)
 
     this.enqueueLifecycle(params.module_id, async () => {
@@ -1513,6 +1527,7 @@ export class ModuleManager {
   }): Promise<{ status: 'accepted'; tracking_id: string }> {
     this.assertLifecycleRequestsAllowed()
     const trackingId = generateId()
+    this.cancelInitialModuleStart(params.module_id)
     this.revokeRuntimeBearer(params.module_id)
     this.cancelAutoRestart(params.module_id)
 
@@ -1542,6 +1557,7 @@ export class ModuleManager {
     this.assertManagementOnlyAllowed(params.module_id)
     this.assertWorkspaceStartAllowed(params.module_id)
     const trackingId = generateId()
+    this.cancelInitialModuleStart(params.module_id)
     this.revokeRuntimeBearer(params.module_id)
     this.cancelAutoRestart(params.module_id)
 
@@ -5080,12 +5096,30 @@ export class ModuleManager {
     entryOverride?: string,
     envOverride?: Record<string, string>,
     validationPermit?: object,
-    restorationGuard?: WorkspaceModuleRestorationGuard
+    restorationGuard?: WorkspaceModuleRestorationGuard,
+    initial?: InitialModuleStart
   ): Promise<void> {
     this.assertManagementOnlyAllowed(moduleId)
     this.assertAgentLifecycleAllowed(moduleId)
     this.assertCoreLifecycleInput(moduleId, entryOverride, envOverride)
-    if (this.assertExecutionReady) await this.assertModuleExecutionReady(moduleId)
+    if (initial) {
+      try {
+        await waitForInitialModuleProtection({
+          signal: initial.controller.signal,
+          verify: () => {
+            this.assertLifecycleRequestsAllowed()
+            this.assertManagementOnlyAllowed(moduleId)
+            this.assertWorkspaceStartAllowed(moduleId)
+            if (this.initialModuleStarts.get(moduleId) !== initial || this.modules.get(moduleId) !== initial.runtime
+              || !initial.runtime.auto_start) throw new RuntimeRpcError('SERVICE_UNAVAILABLE', 'Initial module start is no longer current')
+          },
+          assertReady: () => this.assertModuleExecutionReady(moduleId),
+          observe: () => this.observeExecutionProtection!(),
+        })
+      } finally {
+        if (this.initialModuleStarts.get(moduleId) === initial) this.initialModuleStarts.delete(moduleId)
+      }
+    } else if (this.assertExecutionReady) await this.assertModuleExecutionReady(moduleId)
     await this.assertWorkspaceProcessStartAllowed(moduleId, validationPermit, restorationGuard)
     const runtime = this.modules.get(moduleId)
     if (!runtime) {
@@ -6081,19 +6115,43 @@ export class ModuleManager {
         && (!this.managementOnly || m.module_id === 'admin-web'))
       .sort((a, b) => (a.module_id === 'crabot-agent' ? -1 : b.module_id === 'crabot-agent' ? 1 : a.start_priority - b.start_priority))
 
-    for (const module of autoStartModules) {
-      try {
-        const env: Record<string, string> = {}
-        if (module.module_id === 'crabot-agent') this.envOverrides.delete(module.module_id)
-        else this.envOverrides.set(module.module_id, env)
-        await this.enqueueLifecycle(
-          module.module_id,
-          () => this.startModuleProcess(module.module_id, undefined, env),
-        )
-        // 等待模块启动完成
-        await new Promise((resolve) => setTimeout(resolve, 1000))
-      } catch (error) {
-        console.error(`[ModuleManager] Failed to auto-start module ${module.module_id}:`, error)
+    // Register both fixed intents before waiting so a stop can cancel a later module too.
+    const starts = autoStartModules.map(module => {
+      const eligible = this.assertExecutionReady && this.observeExecutionProtection && !module.is_installed
+        && (module.module_id === 'crabot-agent' && module.module_type === 'agent'
+          || module.module_id === 'memory-default' && module.module_type === 'memory')
+        && this.config.modules.some(definition => definition.module_id === module.module_id && definition.module_type === module.module_type)
+      if (!eligible) return { module }
+      if (this.initialModuleStartsUsed.has(module.module_id)) return { module, skip: true }
+      this.initialModuleStartsUsed.add(module.module_id)
+      const initial = { runtime: module, controller: new AbortController() }
+      this.initialModuleStarts.set(module.module_id, initial)
+      return { module, initial }
+    })
+    try {
+      for (const { module, initial, skip } of starts) {
+        if (this.isShuttingDown) break
+        if (skip || initial?.controller.signal.aborted) continue
+        try {
+          const env: Record<string, string> = {}
+          if (module.module_id === 'crabot-agent') this.envOverrides.delete(module.module_id)
+          else this.envOverrides.set(module.module_id, env)
+          await this.enqueueLifecycle(
+            module.module_id,
+            () => this.startModuleProcess(module.module_id, undefined, env, undefined, undefined, initial),
+          )
+          // 等待模块启动完成
+          await new Promise((resolve) => setTimeout(resolve, 1000))
+        } catch (error) {
+          console.error(`[ModuleManager] Failed to auto-start module ${module.module_id}:`, error)
+        }
+      }
+    } finally {
+      for (const { module, initial } of starts) {
+        if (initial && this.initialModuleStarts.get(module.module_id) === initial) {
+          initial.controller.abort()
+          this.initialModuleStarts.delete(module.module_id)
+        }
       }
     }
 
