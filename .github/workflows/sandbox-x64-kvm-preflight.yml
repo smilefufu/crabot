@@ -1,4 +1,4 @@
-name: Temporary native x64 KVM qualification preflight
+name: Temporary native x64 KVM installation prerequisites
 on:
   push:
     branches:
@@ -83,6 +83,21 @@ jobs:
         run: |
           sudo -n apt-get update -qq
           sudo -n apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils ovmf
-      - name: Boot and cleanly stop the same isolated guest twice
+      - name: Inspect draft input visibility with the default read token
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
-        run: sudo -n --preserve-env=RUNNER_TEMP python3 .github/scripts/sandbox-x64-kvm-guest.py
+        run: |
+          python3 - <<'PY'
+          import json
+          import subprocess
+          result = subprocess.run(["gh", "api", "repos/smilefufu/crabot/releases/473825419"],
+                                  capture_output=True, text=True, timeout=30)
+          metadata = json.loads(result.stdout) if result.returncode == 0 else {}
+          print("CRABOT_NATIVE_DRAFT_VISIBILITY " + json.dumps({"default_contents_read_token": True,
+              "visible": metadata.get("id") == 473825419, "draft": metadata.get("draft"),
+              "asset_count": len(metadata.get("assets", [])), "returncode": result.returncode}))
+          PY
+      - name: Verify native installation tools and actual AppArmor enforcement
+        shell: bash
+        run: sudo -n --preserve-env=RUNNER_TEMP python3 .github/scripts/sandbox-x64-kvm-prerequisites.py
