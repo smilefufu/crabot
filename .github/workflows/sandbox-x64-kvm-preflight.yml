@@ -1,0 +1,75 @@
+name: Temporary native x64 KVM qualification preflight
+on:
+  push:
+    branches:
+      - test/sandbox-x64-kvm-preflight-20261208
+permissions: {}
+jobs:
+  native-host-preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Read host capacity and open an empty KVM guest
+        shell: bash
+        run: |
+          sudo -n python3 - <<'PY'
+          import errno
+          import fcntl
+          import json
+          import os
+          from pathlib import Path
+          import platform
+          import shutil
+
+          memory = {}
+          for line in Path("/proc/meminfo").read_text().splitlines():
+              key, value = line.split(":", 1)
+              memory[key] = int(value.split()[0]) * 1024
+
+          def cgroup_value(name):
+              path = Path("/sys/fs/cgroup", name)
+              return path.read_text().strip() if path.is_file() else None
+
+          kvm = {"device_present": Path("/dev/kvm").exists(), "vm_created": False, "vcpu_created": False}
+          handles = []
+          if kvm["device_present"]:
+              try:
+                  handle = os.open("/dev/kvm", os.O_RDWR | os.O_CLOEXEC)
+                  handles.append(handle)
+                  kvm["api_version"] = fcntl.ioctl(handle, 0xAE00, 0)
+                  if kvm["api_version"] == 12:
+                      vm = fcntl.ioctl(handle, 0xAE01, 0)
+                      handles.append(vm)
+                      kvm["vm_created"] = True
+                      vcpu = fcntl.ioctl(vm, 0xAE41, 0)
+                      handles.append(vcpu)
+                      kvm["vcpu_created"] = True
+              except OSError as error:
+                  kvm["error"] = errno.errorcode.get(error.errno, str(error.errno))
+              finally:
+                  for handle in reversed(handles):
+                      os.close(handle)
+
+          result = {
+              "architecture": platform.machine(),
+              "logical_cpus_available": len(os.sched_getaffinity(0)),
+              "memory_total_bytes": memory["MemTotal"],
+              "memory_available_bytes": memory["MemAvailable"],
+              "disk_available_bytes": shutil.disk_usage("/").free,
+              "cgroup_v2": Path("/sys/fs/cgroup/cgroup.controllers").exists(),
+              "outer_limits": {name: cgroup_value(name) for name in ("cpu.max", "memory.max", "pids.max")},
+              "kvm": kvm,
+              "product_installed": False,
+              "guest_reboot_verified": False,
+          }
+          result["kernel_api_preflight_passed"] = (
+              result["architecture"] == "x86_64"
+              and result["logical_cpus_available"] >= 4
+              and result["memory_total_bytes"] >= 10 * 1024**3
+              and result["cgroup_v2"]
+              and kvm["vcpu_created"]
+          )
+          print("CRABOT_NATIVE_X64_PREFLIGHT " + json.dumps(result, sort_keys=True))
+          raise SystemExit(0 if result["kernel_api_preflight_passed"] else 1)
+
+          PY
