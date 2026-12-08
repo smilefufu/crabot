@@ -57,6 +57,7 @@ P119 的大部分 Linux ARM64 验收已通过，包括正式初始化、整机�
 4. P119 有头浏览器曾在 `starting` / `SOURCE_UNSETTLED` 恢复路径遇到阻断；后续 P119 独立副本已完成真实 Chrome 桌面和点击验收，但原故障盘现场仍须保留，不能把独立副本结果等同于原盘已恢复。
 5. 旧开机实例结算方案仍待确认：`/private/tmp/crabot-harness-safety-docs-20261203/superpowers/specs/2026-12-07-linux-system-prior-boot-instance-settlement-design.md`。当前实现保留原运行代及尚未结算的额度，不得通过删除记录或重建账本解锁。以上三份 system mode 设计的具体确认问题已发送，尚未收到答复。
 6. 在途模型响应专项第五轮取得一次完整通过，但间歇启动失败未修复。第三轮已认证 Admin 时间线在自动启动 Agent、Memory 失败时观察到 A 为 `not_ready / BACKEND_UNAVAILABLE`，约两秒后变为 `ready`，两个模块仍停止；B 完整健康，原批量作业失败。后端具体子检查未确定，不从通用 `SERVICE_UNAVAILABLE` 推断连接失败。第五轮沿原管理员 CLI 修复后，两实例批量恢复直接成功，完成新双实例真实 Git、持久投递和额度归还；预备的 Admin 模块重启分支未执行，不声称该分支在本场景通过。90 秒健康期限及安全门禁未改，原失败仍是失败。
+7. 间歇模块启动的最小修复已写为 `2026-12-09-linux-system-initial-module-protection-wait-design.md`，状态待确认、未实施；单独的确认问题已发出。建议仅在固定 Agent、Memory 的本次首次进程派发前，各允许一次 15 秒只读等待，尊重人类启停和原运行代，超时不自动复活。不能用这项确认替代前三项 system mode 设计，也不能重试整个启动流程或重放已撤销的 cutover 凭据。原 CLI 90 秒期限、必要保护和限额不变。
 
 P119 关键证据还包括 `linux-arm64-p119-paired-early-start-diagnostics-20261208.json`、`linux-arm64-p119-structured-controller-exit-20261208.json`、`linux-arm64-p119-real-work-hard-limit-20261208.json`、`linux-arm64-p119-three-instance-elastic-pool-20261208.json` 和 `linux-arm64-p119-scoped-workspace-recovery-20261208.json`。
 
@@ -97,7 +98,9 @@ P119 关键证据还包括 `linux-arm64-p119-paired-early-start-diagnostics-2026
 
 `crabot-docs` 是独立 Git 仓。此次任务使用的隔离副本为 `/private/tmp/crabot-harness-safety-docs-20261203`；其 `protocol-system.md` 与 `protocol-execution-control.md` 已与当时 `origin/main` 对齐。真实嵌套文档仓 `/Users/fufu/codes/playground/crabot/crabot-docs` 有其它本地工作，未经核对不得 reset、rebase 或清理。
 
-已只更新真实文档仓的远端引用至当前 `8ce2d45`，本地分支和 WIP 未改。隔离副本补回该提交的原实施计划和 `protocol-execution-safety.md`，不得再用旧的 `93e5e95` 缓存计划安排剩余验收。
+此前已只更新真实文档仓的远端引用至 `8ce2d45`，本地分支和 WIP 未改。隔离副本补回该提交的原实施计划和 `protocol-execution-safety.md`，不得再用旧的 `93e5e95` 缓存计划安排剩余验收。
+
+12 月 9 日用独立文档工作树 `/private/tmp/crabot-docs-initial-module-wait-jj3m6ycq/checkout` 从 `8ce2d45` 仅发布上述首次模块等待草案到文档仓 main：`9cc729f32f51a97def938ced9abf8bc31a77b421`。实际 push 已完成，正式协议未改。原文档仓本地 HEAD、状态及 182 份未提交/未跟踪文件摘要前后相同；原快照为同级 `original-wip.json`。隔离普通文档副本中也保留同 SHA 草案，并补回 `8ce2d45` 的完整 `protocol-module-manager.md` 以便核对相邻启动契约。仍须等该书面方案的明确回复后才编码。
 
 已获确认并实施/验收的系统转换设计包括：升级保护平台交接、旧 system 安装首次保护转换、Linux x64 公开预览版的本人 UID IPC 绑定。需要接手时先按当前文档状态确认，不要仅凭旧对话推定新增设计点已获批准。
 
