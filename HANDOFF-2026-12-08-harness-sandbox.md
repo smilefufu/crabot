@@ -61,7 +61,9 @@ P119 关键证据还包括 `linux-arm64-p119-paired-early-start-diagnostics-2026
 
 同封签 P119 已补齐计划脚本五种结果的正式 API 实机复验，包括成功、仅 stderr、非零退出、超时和输出超限。真实 Bash 的 AppArmor、1.5 核／1.25 GiB／零 swap／192 PIDs、原工作区、原来源/trigger/摘要和投递目标均通过。六次真实 Git 持久交付，在线归还及后续复用通过，Root/Core/Agent 原代保持，最终工作资源归零并正常关机。证据为 `linux-arm64-p119-real-scheduled-script-20261208.json`。成功副本为 `/private/tmp/cq-p119-schedules.tbcu_5s3/lima`，已停止；夹具为 evidence 同级 `input/p119-arm64-schedules.3pybwm_3`。第一轮夹具未观察到 Bash 即结束，未记录完整进程时序；后续实测活动标记早于 Bash 启动，改为有界等待实际进程后通过。第二轮把普通聊天账本用于 `system-tasks`，已由只读停机盘证实消息落盘，业务未重放。两轮均已保存原盘和记录。
 
-12 月 9 日同封签 P119 在另一独立副本通过后台 Bash 的 `setsid`／双重派生和普通 Kill 验收。6 个实际存活进程的归属、任务目录和强制 AppArmor 已核对，原工作域清空并归还额度，另一实例保持同一 Git 进程后取得持久交付，本人新 Git 复用原工作位。原 Root/Core/Agent 运行代保持，在线及最终工作计数归零，宿主最低 48.42 GiB、无新增 swap。副本 `/private/tmp/cq-p119-bg-shell.ft_dvaem/lima` 已正常关机，原盘保持。夹具为 `input/p119-arm64-bg-shell.48u6ztgh`，证据为 `linux-arm64-p119-real-bg-shell-and-detached-tree-20261209.json`。原报告因直接和递归枚举同一 cgroup 而保留重复 PID，证据另列 6 个去重 PID，不改原回执。不把此轮计作自然退出遗留后代、外部 CLI Worker 或全部 P5 分支通过。
+12 月 9 日同封签 P119 在独立副本通过后台 Bash 的 `setsid`／双重派生和普通 Kill 验收。另一个副本通过父命令自然退出：不用 Kill，实际子进程和原工作域在 Worker 提交完成前已清空。每轮 6 个实际存活进程的归属、任务目录和强制 AppArmor 已核对，另一实例保持同一 Git 进程后取得持久交付，本人新 Git 复用原工作位和相同额度，成果保持。Root/Core/Agent 原代保持，在线及最终工作计数归零，宿主最低分别 48.42／48.27 GiB、无新增 swap。两副本均正常关机，原盘保持。
+
+后台 Bash 副本为 `/private/tmp/cq-p119-bg-shell.ft_dvaem/lima`，夹具为 `input/p119-arm64-bg-shell.48u6ztgh`，证据为 `linux-arm64-p119-real-bg-shell-and-detached-tree-20261209.json`。自然退出副本为 `/private/tmp/cq-p119-natural-shell.n34p9lnj/lima`，夹具为 `input/p119-arm64-natural-shell.kdfznpkj`，证据为 `linux-arm64-p119-real-natural-shell-exit-and-detached-tree-20261209.json`。原报告直接和递归枚举同一 cgroup 的重复 PID 保持，证据各列 6 个去重 PID。自然退出该轮子进程将标准流转到 `/dev/null`，未覆盖后代故意保持输出管道打开；外部 CLI Worker 和其它 P5 分支仍未完成。远端 main 再查仍为 `89f86a83`，封包源码和当前分支均已包含，记录在自然退出夹具的 `main-readback.json`。
 
 ## Linux x64 原生资格进度
 
