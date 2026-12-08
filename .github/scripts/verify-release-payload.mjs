@@ -79,6 +79,7 @@ const required = [
   'scripts/lib/registry.mjs',
   'scripts/lib/web-port.mjs',
   'scripts/lib/system-boot-autostart.mjs',
+  'scripts/lib/system-controller-diagnostics.mjs',
   'crabot-agent/crabot-module.yaml',
   'crabot-memory/schema_version',
   'crabot-memory/uv.lock',

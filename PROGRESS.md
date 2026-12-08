@@ -394,6 +394,8 @@
 - 原生 x64 P09 的正式安装基线通过 [CI 48177274573](https://github.com/smilefufu/crabot/actions/runs/48177274573)。原包下载及重组摘要匹配，KVM 固定客体完成 15 步安装（227.822 秒），实际读回五项固定服务的 CPU、内存、零 swap 和进程限额并正常关机。P09 资格函数仍为 x64=false，未派发业务，不计双实例 MCP 或恢复验收。首次下载断连失败保持，13 项传输检查通过。见 `linux-x64-p09-native-formal-install-20261209.json`。
 - 开机自启已接入与管理员作业相同的原生维护锁，取锁后复核原 boot/维护记录，尊重本次开机的管理员启停。单项认领失败时先等其它已派发启动收口，再释放锁；超时提供 system status 和原命令重试提示。Node 22 下 Core 九组共 122 项通过、1 项平台跳过，真实跨进程锁及管理员回归 29 项通过，类型检查和构建通过。此为源码和临时注册目录验收，新正式包 VM 验收待完成。见 `linux-system-boot-maintenance-coordination-source-20261209.json`。
 
+- 已按确认方案接入早期启动诊断：只有获 Root 证明后的首次目录检查使用 90/91，后续迁移等仍为 64，Launcher 的 0/1/42 保持。管理员状态按同 UID、原 starting/startup_id 与同 boot、单元及运行代的 PID 1 唯一启动/退出事件补充原因；单次 2 秒、256 KiB，只读取元数据。原状态行、退出码、私有持久格式和额度证明不变。实际入口隔离依赖、证据负例、旧日志和用户服务共 61 项通过，两个原 64 错报已先红后绿。正式包 VM 的目录缺失/权限修复和兄弟 Git 验收待完成。见 `linux-system-controller-early-diagnostic-source-20261209.json`。
+
 ### 源码升级原生依赖修复（2026-11-22，未部署）
 
 - 按已确认 [spec](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-22-source-upgrade-native-bootstrap-design.md) 修复缺 addon 时升级入口无法加载、目标准备未编译 native、切换清单遗漏三处缺口；升级 helper 隔离构建，普通运行命令只消费已验证产物。

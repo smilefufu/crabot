@@ -1,5 +1,5 @@
-// systemd runs this as the employee UID. Startup failures use exit 64 so a
-// failed/unknown migration is not replayed by the service restart policy.
+// systemd runs this as the employee UID. Preparation/migration failures keep 64;
+// only proved early data checks use 90/91. Unknown migration is never replayed.
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -16,12 +16,20 @@ import { assertManagedSystemController, createManagedSystemStartupReleaseCheck }
 import { openSystemUserStartupLog } from './lib/system-user-diagnostics.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
-let lock, startupLog
+let lock, startupLog, failureExit = 64
 try {
   const entry = applySystemUserBinding(ownSystemEntry())
   const managedController = await assertManagedSystemController(entry)
   await assertSystemServiceStartAllowed(entry, { root, managedController })
-  const dataDir = management.requirePrivateDataRoot(entry.data_dir)
+  let dataDir
+  try { dataDir = management.requirePrivateDataRoot(entry.data_dir) }
+  catch (error) {
+    if (managedController?.verified === true) {
+      if (error.code === 'CRABOT_DATA_MISSING') failureExit = 90
+      if (error.code === 'CRABOT_DATA_NOT_PRIVATE') failureExit = 91
+    }
+    throw error
+  }
   startupLog = openSystemUserStartupLog(entry)
   const assertDiagnostic = () => {
     if (!startupLog.available) throw Object.assign(new Error('本人启动诊断无法写入；请检查 system-control/system-startup.log 的权限和可用空间。'), { code: 'CRABOT_SYSTEM_DIAGNOSTIC_UNAVAILABLE' })
@@ -56,6 +64,6 @@ try {
   for (let failure = error, depth = 0; failure && depth < 3; failure = failure.cause, depth++) {
     startupLog?.write('[failure] ' + String(failure.stack ?? failure.message ?? failure) + '\n')
   }
-  console.error('[crabot] ' + error.message);process.exitCode = 64
+  console.error('[crabot] ' + error.message);process.exitCode = failureExit
 }
 finally { startupLog?.close();releaseCliLock(lock) }

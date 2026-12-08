@@ -15,6 +15,7 @@ import { submitSystemOperation, systemOperationStage } from './lib/system-job-cl
 import { prepareSystemExecutionInstance } from './lib/system-execution-control.mjs'
 import { readSystemBootId } from './lib/system-context.mjs'
 import { sharedExecutionFailureDiagnostic } from './lib/execution-systemd-boot.mjs'
+import { readSystemControllerExitDiagnostics } from './lib/system-controller-diagnostics.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 
@@ -49,6 +50,7 @@ try {
       if (maintenance.stage) console.log('当前阶段：' + systemOperationStage(maintenance.stage))
       if (maintenance.phase !== 'completed' || maintenance.unsettled.length) console.log('恢复核对：sudo crabot system recover ' + maintenance.id)
     }
+    const observations = []
     for (const entry of registry.read()) {
       if (!entry.enabled) { console.log(entry.user + '\t已停用（数据保留）'); continue }
       const instanceId = createHash('sha256').update(entry.uid + '\0' + entry.data_dir).digest('hex')
@@ -61,11 +63,16 @@ try {
       try {
         registry.verifyAccount(entry)
         const status = await runSystemUser(entry, { root, action: 'inspect' })
+        observations.push({ entry, status })
         let health = ''
         if (status.state === 'running') health = status.ready ? ' / ' + status.health : ' / 未就绪'
         console.log(entry.user + '\t' + status.state + health
           + '\t安装版本 ' + cliLocation.readCoreVersion(root) + ' / 运行版本 ' + (status.core_version ?? '未运行') + '\thttp://localhost:' + (3000 + entry.port_offset))
       } catch (error) { console.log(entry.user + '\t失败：' + error.message); process.exitCode = 1 }
+    }
+    for (const diagnostic of await readSystemControllerExitDiagnostics(observations)) {
+      const entry = observations.find(item => item.entry.uid === diagnostic.uid).entry
+      console.log(entry.user + '\t启动诊断：' + diagnostic.message)
     }
     if (maintenance) {
       const job = store.read(store.file(maintenance.id), true)
