@@ -68,7 +68,7 @@ interface Dependencies {
   qualifyControl(): Promise<boolean>
   qualifyInstallation(): Promise<boolean>
   checkPolicy(context: ExecutionControlContext): Promise<Omit<ExecutionControlStatus, 'owner'>>
-  assertAvailable(peer: WorkerProcessIdentity, uid: number, method: 'start_core' | 'stop_core' | 'prepare_instance'): void | Promise<void>
+  assertAvailable(peer: WorkerProcessIdentity, uid: number, method: 'start_core' | 'stop_core' | 'prepare_instance' | 'recover_instance'): void | Promise<void>
   diagnose?(value: LinuxExecutionManagedCoreDiagnostic): void
   provisioning?: Pick<ConstructorParameters<typeof LinuxExecutionInstanceProvisioner>[2], 'resolve' | 'prepare' | 'observe'>
   bootRepair?: ReturnType<typeof installedBootInstances.openRepair>

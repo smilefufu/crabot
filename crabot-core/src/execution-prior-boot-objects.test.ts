@@ -100,13 +100,15 @@ describe('prior-boot original container ownership reader', () => {
     }
   })
 
-  it.each(['hash', 'boot', 'operation', 'profile', 'duplicate', 'short_id', 'extra_key', 'missing_target', 'oversized'] as const)(
+  it.each(['hash', 'boot', 'operation', 'profile', 'duplicate', 'unsorted', 'capacity', 'short_id', 'extra_key', 'missing_target', 'oversized'] as const)(
     'rejects untrusted boot inventory: %s before engine queries', async issue => {
       const f = fixture()
       if (issue === 'boot') f.inventory.binding.boot_id = oldBoot
       if (issue === 'operation') f.inventory.operation_id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
       if (issue === 'profile') f.inventory.binding.profile_sha256 = '0'.repeat(64)
       if (issue === 'duplicate') f.inventory.object_ids.push(workId)
+      if (issue === 'unsorted') f.inventory.object_ids.reverse()
+      if (issue === 'capacity') f.inventory.object_ids = Array.from({ length: 12673 }, (_value, index) => index.toString(16).padStart(64, '0'))
       if (issue === 'short_id') f.inventory.object_ids[0] = workId.slice(0, 12)
       if (issue === 'extra_key') Object.assign(f.inventory, { prepared: true })
       if (issue === 'missing_target') f.inventory.object_ids.shift()

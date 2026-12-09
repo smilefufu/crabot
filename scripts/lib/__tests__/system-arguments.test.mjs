@@ -11,6 +11,13 @@ test('administrator user commands do not accept UID/path/shell substitutions', (
   for (const args of [['user', 'remove', 'alice', '--autostart'], ['user', 'add', 'alice', '--autostart', '--no-autostart'], ['user', 'add', '--uid=0'], ['user', 'add', 'alice', '--home=/root'], ['user', 'add', 'alice', 'bob']]) assert.throws(() => parseSystemArguments(args))
 })
 
+test('explicit old-instance recovery accepts one registered user name and no mutation overrides', () => {
+  assert.deepEqual(parseSystemArguments(['user', 'recover', 'alice']), { action: 'user', operation: 'recover', user: 'alice', autostart: undefined })
+  for (const extra of ['--yes', '--autostart', '--no-autostart', '--force', '--pid=1', '--container=id', 'bob']) {
+    assert.throws(() => parseSystemArguments(['user', 'recover', 'alice', extra]))
+  }
+})
+
 
 test('omitted autostart preserves an existing selection; only explicit flags change it', () => {
   assert.equal(parseSystemArguments(['user', 'add', 'alice']).autostart, undefined)

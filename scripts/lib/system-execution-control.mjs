@@ -128,6 +128,7 @@ export async function requestSystemExecution(entry, request, { open = connect } 
   } catch (error) {
     if (typeof error?.code === 'string' && error.code.startsWith('CRABOT_')) throw error
     if (error?.code === 'OUTCOME_UNKNOWN') {
+      if (request.method === 'recover_instance') throw systemError('原实例退出或结算结果尚未确认，原账与退出材料保留；额度是否已归还须沿同一原证明核验，未重放业务。请管理员运行 sudo crabot system status，核对 /var/lib/crabot-execution/prior-boot-instances/u' + entry.uid + '.json 中的原意图与退出材料，并查看 journalctl -u crabot-execution.service -n 80 --no-pager；修复实际原因后重试同一 sudo crabot system user recover <user>。没有对应材料时保持未知，不重建空账本。', 'CRABOT_SYSTEM_SERVICE_UNSETTLED')
       if (request.method === 'prepare_instance') throw systemError('本实例执行设施准备结果尚未确认，注册、数据和已记账额度保留，未自动重发准备或启动业务。请管理员先运行 sudo crabot system status，并查看 journalctl -u crabot-execution.service -n 80 --no-pager 核对原开通阶段；修复后重试原 user add 命令只核验原意图，未知副作用未收口时不能另起一份准备。', 'CRABOT_SYSTEM_SERVICE_UNSETTLED')
       const log = JSON.stringify(path.join(entry.data_dir, 'system-control/system-startup.log')).replace(/[\u007f-\u009f]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'))
       const diagnostic = request.method === 'start_core' ? '若已进入实例启动准备，本人诊断文件为 ' + log + '。' : ''
@@ -145,6 +146,20 @@ export async function prepareSystemExecutionInstance(entry, options) {
   const result = await requestSystemExecution(entry, { method: 'prepare_instance' }, options)
   if (!result || Object.keys(result).sort().join(',') !== 'instance_id,prepared,uid'
     || result.uid !== entry.uid || result.prepared !== true) throw systemError('未取得本实例执行设施准备完成的可信回执；注册和数据保留，请管理员核验原开通状态后再重试，未启动业务。', 'CRABOT_SYSTEM_SERVICE_UNSETTLED')
+  return result
+}
+
+/** Explicit administrator settlement; preparation alone never receives old-object cleanup authority. */
+export async function recoverSystemExecutionInstance(entry, options) {
+  const result = await requestSystemExecution(entry, { method: 'recover_instance' }, options)
+  if (!result || Object.keys(result).sort().join(',') !== 'instance_id,prepared,settled,uid'
+    || result.uid !== entry.uid || result.settled !== true || typeof result.prepared !== 'boolean') {
+    throw systemError('未取得原实例结算的可信完成证明；请管理员检查原账和退出材料后重试同一 user recover，未自动重发或启动业务。', 'CRABOT_SYSTEM_SERVICE_UNSETTLED')
+  }
+  if (!result.prepared) {
+    const user = typeof entry.user === 'string' ? "'" + entry.user.replaceAll("'", "'\\''") + "'" : '<user>'
+    throw systemError('旧额度已归还，执行设施待复验；结算证明及本人数据保留，未启动业务。请运行 sudo crabot system status 并查看执行控制服务日志，按本人失败原因修复后执行 sudo crabot system user add ' + user + '。', 'CRABOT_SYSTEM_FACILITIES_PENDING')
+  }
   return result
 }
 
@@ -231,12 +246,13 @@ export function createManagedSystemStartupReleaseCheck(root, entry, original) {
 /** Root checks only the actual inherited private FD3, not a client-provided permit path/body. */
 export async function assertExecutionStartupAvailable(peer, uid, method, { registry = new SystemRegistry(), inspect = native.inspectProcess,
   root = fileURLToPath(new URL('../../', import.meta.url)) } = {}) {
-  if (process.platform !== 'linux' || process.getuid?.() !== 0 || !['start_core','stop_core','prepare_instance'].includes(method)
-    || method === 'prepare_instance' && peer?.owner !== '0' || !same(peer, inspect(peer.pid))) throw unavailable()
+  if (process.platform !== 'linux' || process.getuid?.() !== 0 || !['start_core','stop_core','prepare_instance','recover_instance'].includes(method)
+    || ['prepare_instance','recover_instance'].includes(method) && peer?.owner !== '0' || !same(peer, inspect(peer.pid))) throw unavailable()
   const entry = registry.read().find(a => a.uid === uid)
   if (!entry) throw unavailable()
   registry.verifyAccount(entry)
   try { assertSystemControlAvailable(entry);return } catch (error) { if (error.code !== 'CRABOT_SYSTEM_BUSY') throw error }
+  if (method === 'recover_instance') throw unavailable()
   if (method === 'prepare_instance') {
     const check = () => {
       const { current, plan, progress } = readSystemConversionStage(registry, root, 'target_provision_dispatched', uid)

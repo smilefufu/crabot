@@ -33,7 +33,7 @@ it('does not accept business methods, unknown fields or repeated request ids',as
   const f=fixture(),c=f.channel();c.request(frame);await settle();c.request(frame);await settle()
   expect(f.control.call).toHaveBeenCalledOnce();expect(c.destroyed).toBe(true)
 })
-it.each(['start_core','prepare_instance'])('keeps real %s work charged after timeout and drains before releasing the service',async method=>{
+it.each(['start_core','prepare_instance','recover_instance'])('keeps real %s work charged after timeout and drains before releasing the service',async method=>{
   vi.useFakeTimers();const f=fixture(),c=f.channel();let finish!:(value:{value:string})=>void
   f.control.call.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
   c.request({...frame,method});await settle()
@@ -56,13 +56,13 @@ it('rejects incomplete capacity profiles rather than disabling a limit',()=>{
   expect(()=>new ExecutionStartupServer(generation,f.control as unknown as ExecutionStartupControl,()=>peer,{} as ExecutionControlLimits)).toThrow('Finite startup limits')
   expect(()=>new ExecutionStartupServer(generation,f.control as unknown as ExecutionStartupControl,()=>peer,{...limits,inFlightPerUid:1})).toThrow('Startup observation capacity')
 })
-it('reserves a bounded controller observation slot while a start is waiting for that controller',async()=>{
+it.each(['start_core','recover_instance'])('reserves bounded observation while %s holds the mutation slot',async method=>{
   const f=fixture(),start=f.channel(),controller=f.channel();let finish!:(value:{value:string})=>void
   f.control.call.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
-  start.request({...frame,method:'start_core'});await settle()
-  controller.request({...frame,method:'start_core'});await settle()
+  start.request({...frame,method});await settle()
+  controller.request({...frame,method});await settle()
   expect(controller.packets).toContainEqual({version:1,id:1,ok:false,error:{code:'CAPACITY_WAIT'}})
-  controller.request({...frame,id:2,method:'check_controller'});await settle()
+  controller.request({...frame,id:2,method:method==='start_core'?'check_controller':'get_core'});await settle()
   expect(f.control.call).toHaveBeenCalledTimes(2)
   finish({value:'started'});await settle()
 })

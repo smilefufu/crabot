@@ -71,8 +71,9 @@ export async function readExecutionPriorBootObjects(input: Input) {
     }
     if (!keys(inventory, 'binding,object_ids,operation_id,version') || inventory.version !== 1
       || !isDeepStrictEqual(inventory.binding, context.binding) || inventory.operation_id !== context.operation_id
-      || !Array.isArray(inventory.object_ids) || inventory.object_ids.length > 16384 || !inventory.object_ids.every(id)
-      || new Set(inventory.object_ids).size !== inventory.object_ids.length) return unknown()
+      || !Array.isArray(inventory.object_ids) || inventory.object_ids.length > 12672 || !inventory.object_ids.every(id)
+      || new Set(inventory.object_ids).size !== inventory.object_ids.length
+      || !isDeepStrictEqual([...inventory.object_ids].sort(), inventory.object_ids)) return unknown()
     const inventoryIds = new Set(inventory.object_ids)
     const originals: { confirmDurable(): void }[] = []
     const proof: { domain_id: string; plan_sha256: string; objects_sha256: string;

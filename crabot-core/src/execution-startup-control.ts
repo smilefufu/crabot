@@ -7,7 +7,7 @@ import type { ExecutionDomainCoordinator } from './execution-domain-coordinator.
 import type { LinuxExecutionManagedCoreLauncher } from './execution-managed-core-launcher.js'
 import type { LinuxExecutionSlots } from './execution-linux-slots.js'
 import { ExecutionControlError } from './execution-control-protocol.js'
-import type { ExecutionInstancePrepared, ExecutionStartupRequest, ExecutionStartupResult, ExecutionStartupState } from './execution-startup-types.js'
+import type { ExecutionInstancePrepared, ExecutionInstanceRecovered, ExecutionStartupRequest, ExecutionStartupResult, ExecutionStartupState } from './execution-startup-types.js'
 
 interface Account { uid: number; data_dir: string; enabled: boolean }
 export interface ExecutionStartupActor { uid: number; instance_id: string | null; peer: WorkerProcessIdentity }
@@ -22,8 +22,9 @@ interface Dependencies {
   coordinator: Pick<ExecutionDomainCoordinator, 'stopInstance' | 'hasWork'>
   assertOwner(): void
   assertControlProtection(): void
-  assertAvailable(peer: WorkerProcessIdentity, uid: number, method: 'start_core' | 'stop_core' | 'prepare_instance'): void | Promise<void>
+  assertAvailable(peer: WorkerProcessIdentity, uid: number, method: 'start_core' | 'stop_core' | 'prepare_instance' | 'recover_instance'): void | Promise<void>
   prepareInstance?(uid: number, assertCurrent: () => void): Promise<ExecutionInstancePrepared>
+  recoverInstance?(uid: number, assertCurrent: () => void): Promise<ExecutionInstanceRecovered>
 }
 const same = (a: WorkerProcessIdentity, b: WorkerProcessIdentity | null) => !!b && a.pid === b.pid && a.parent === b.parent
   && a.owner === b.owner && a.executable === b.executable && a.started === b.started
@@ -97,7 +98,7 @@ export class ExecutionStartupControl {
 
   async call(context: ExecutionStartupContext, request: ExecutionStartupRequest): Promise<ExecutionStartupResult> {
     this.current(context)
-    if (context.uid !== 0 && (context.uid !== request.uid || request.method === 'prepare_instance')) return fail('UNAUTHORIZED')
+    if (context.uid !== 0 && (context.uid !== request.uid || request.method === 'prepare_instance' || request.method === 'recover_instance')) return fail('UNAUTHORIZED')
     const account = this.account(request.uid), id = instance(account)
     const current = () => {
       this.current(context)
@@ -105,9 +106,11 @@ export class ExecutionStartupControl {
       if (instance(actual) !== id || actual.enabled !== account.enabled) fail('STALE_INSTANCE')
     }
     const acceptStart = () => { if (this.startsSuspended) fail('NOT_READY') }
-    if (request.method === 'prepare_instance') {
+    if (request.method === 'prepare_instance' || request.method === 'recover_instance') {
       acceptStart()
-      if (!this.dependencies.prepareInstance) return fail('NOT_READY')
+      const recover = request.method === 'recover_instance'
+      const handler = recover ? this.dependencies.recoverInstance?.bind(this.dependencies) : this.dependencies.prepareInstance?.bind(this.dependencies)
+      if (!handler) return fail('NOT_READY')
       if (this.busy.has(account.uid)) return fail('OUTCOME_UNKNOWN')
       this.busy.add(account.uid)
       let dispatched = false
@@ -115,7 +118,12 @@ export class ExecutionStartupControl {
       try {
         await this.dependencies.assertAvailable(context.peer, account.uid, request.method);protectedCurrent()
         dispatched = true
-        const result = await this.dependencies.prepareInstance(account.uid, protectedCurrent);protectedCurrent()
+        const result = await handler(account.uid, protectedCurrent);protectedCurrent()
+        if (recover) {
+          if (!result || Object.keys(result).sort().join(',') !== 'instance_id,prepared,settled,uid' || !('settled' in result)
+            || result.uid !== account.uid || result.instance_id !== id || result.settled !== true || typeof result.prepared !== 'boolean') return fail('OUTCOME_UNKNOWN')
+          return { ...result }
+        }
         if (!result || Object.keys(result).sort().join(',') !== 'instance_id,prepared,uid'
           || result.uid !== account.uid || result.instance_id !== id || result.prepared !== true) return fail('OUTCOME_UNKNOWN')
         return { ...result }

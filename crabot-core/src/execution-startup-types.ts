@@ -20,7 +20,11 @@ export interface ExecutionStartupPrepareRequest extends ExecutionControlRequestB
   method: 'prepare_instance'
   uid: number
 }
-export type ExecutionStartupRequest = ExecutionStartupReadRequest | ExecutionStartupStartRequest | ExecutionStartupStopRequest | ExecutionStartupPrepareRequest
+export interface ExecutionStartupRecoverRequest extends ExecutionControlRequestBase {
+  method: 'recover_instance'
+  uid: number
+}
+export type ExecutionStartupRequest = ExecutionStartupReadRequest | ExecutionStartupStartRequest | ExecutionStartupStopRequest | ExecutionStartupPrepareRequest | ExecutionStartupRecoverRequest
 export interface ExecutionStartupState {
   uid: number
   instance_id: string
@@ -39,4 +43,10 @@ export interface ExecutionInstancePrepared {
   instance_id: string
   prepared: true
 }
-export type ExecutionStartupResult = ExecutionStartupState | ExecutionControllerProof | ExecutionInstancePrepared
+export interface ExecutionInstanceRecovered {
+  uid: number
+  instance_id: string
+  settled: true
+  prepared: boolean
+}
+export type ExecutionStartupResult = ExecutionStartupState | ExecutionControllerProof | ExecutionInstancePrepared | ExecutionInstanceRecovered

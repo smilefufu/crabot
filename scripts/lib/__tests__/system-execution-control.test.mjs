@@ -1,12 +1,54 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { requestSystemExecution, assertManagedSystemController, reconcileManagedCoreState, invokeManagedCore, verifyManagedSystemCoreStartup, assertManagedSystemExecutionReady, observeManagedSystemExecutionProtection, prepareSystemExecutionInstance } from '../system-execution-control.mjs'
+import { requestSystemExecution, assertManagedSystemController, reconcileManagedCoreState, invokeManagedCore, verifyManagedSystemCoreStartup, assertManagedSystemExecutionReady, observeManagedSystemExecutionProtection, prepareSystemExecutionInstance, recoverSystemExecutionInstance } from '../system-execution-control.mjs'
 import { systemMaintenanceAllowsServiceStart } from '../system-context.mjs'
 
 const entry = { uid: 62001, data_dir: '/srv/employee-a' }
 const instance_id = createHash('sha256').update(entry.uid + '\0' + entry.data_dir).digest('hex')
 const startup_id = 'a0000000-0000-4000-8000-000000000001'
+
+test('explicit instance recovery sends only its bound UID and accepts a complete prepared receipt', async () => {
+  const calls = [];let closed = 0
+  const result = { uid: entry.uid, instance_id, settled: true, prepared: true }
+  assert.deepEqual(await recoverSystemExecutionInstance(entry, { open: async () => ({ call: async frame => { calls.push(frame);return result }, close: () => closed++ }) }), result)
+  assert.deepEqual(calls, [{ method: 'recover_instance', uid: entry.uid }]);assert.equal(closed, 1)
+})
+
+test('confirmed quota return with pending facilities gives user add and does not repeat recovery', async () => {
+  let calls = 0, closed = 0
+  await assert.rejects(recoverSystemExecutionInstance({ ...entry, user: 'employee' }, { open: async () => ({ call: async () => {
+    calls++;return { uid: entry.uid, instance_id, settled: true, prepared: false }
+  }, close: () => closed++ }) }), error => {
+    assert.equal(error.code, 'CRABOT_SYSTEM_FACILITIES_PENDING')
+    assert.match(error.message, /旧额度已归还.*执行设施待复验/)
+    assert.match(error.message, /sudo crabot system user add 'employee'/)
+    assert.doesNotMatch(error.message, /chmod|systemctl restart/)
+    return true
+  })
+  assert.equal(calls, 1);assert.equal(closed, 1)
+})
+
+test('unknown recovery keeps original accounting and points to exact private evidence without replay', async () => {
+  let calls = 0
+  await assert.rejects(recoverSystemExecutionInstance(entry, { open: async () => ({ call: async () => {
+    calls++;throw Object.assign(new Error('private-original-error'), { code: 'OUTCOME_UNKNOWN' })
+  }, close: () => {} }) }), error => {
+    assert.equal(error.code, 'CRABOT_SYSTEM_SERVICE_UNSETTLED')
+    assert.match(error.message, /原账.*保留/);assert.match(error.message, /prior-boot-instances\/u62001\.json/)
+    assert.match(error.message, /user recover/);assert.doesNotMatch(error.message, /private-original-error|chmod|systemctl restart/)
+    return true
+  })
+  assert.equal(calls, 1)
+})
+
+test('an incomplete or foreign recovery receipt never claims settlement', async () => {
+  for (const change of [{ uid: 62002 }, { settled: false }, { prepared: 'true' }, { raw_secret: 'private' }]) {
+    await assert.rejects(recoverSystemExecutionInstance(entry, { open: async () => ({
+      call: async () => ({ uid: entry.uid, instance_id, settled: true, prepared: true, ...change }), close: () => {},
+    }) }), { code: 'CRABOT_SYSTEM_SERVICE_UNSETTLED' })
+  }
+})
 
 test('administrator provisioning accepts only its exact completed receipt and never sends a startup or payload', async () => {
   const calls = [];let closed = 0

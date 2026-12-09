@@ -28,7 +28,8 @@ function fixture() {
     domains:{persistenceBlocked:false,snapshot:()=>({version:1 as const,domains:[]})},
     slots:{persistenceBlocked:false,snapshot:()=>({version:1 as const,slots:leased?[{instance_id:instance(62001),lease:{}} as never]:[]})},
     coordinator,assertOwner:vi.fn(()=>{}),assertAvailable:vi.fn(()=>{}),assertControlProtection:vi.fn(()=>{}),
-    prepareInstance:vi.fn(async(uid:number,current:()=>void)=>{current();return {uid,instance_id:instance(uid),prepared:true as const}})}
+    prepareInstance:vi.fn(async(uid:number,current:()=>void)=>{current();return {uid,instance_id:instance(uid),prepared:true as const}}),
+    recoverInstance:vi.fn(async(uid:number,current:()=>void)=>{current();return {uid,instance_id:instance(uid),settled:true as const,prepared:true}})}
   const control=new ExecutionStartupControl(dependencies)
   const context=()=>({...control.authorize(peer),isCurrent:()=>open})
   const call=(value:object)=>control.call(context(),parseExecutionStartupRequest({...base,...value}))
@@ -37,6 +38,65 @@ function fixture() {
 }
 
 describe('restricted root-owned startup surface',()=>{
+  it('permits only real root recovery of a registered instance before its launcher is published',async()=>{
+    const f=fixture();f.launchers.delete(62001)
+    await expect(f.call({method:'recover_instance'})).rejects.toThrow('UNAUTHORIZED')
+    expect(f.dependencies.recoverInstance).not.toHaveBeenCalled()
+    f.peer.owner='0'
+    await expect(f.call({method:'recover_instance'})).resolves.toEqual({uid:62001,instance_id:f.instance(62001),settled:true,prepared:true})
+    expect(f.dependencies.assertAvailable).toHaveBeenCalledWith(expect.objectContaining({owner:'0'}),62001,'recover_instance')
+    expect(f.dependencies.prepareInstance).not.toHaveBeenCalled();expect(f.calls).toEqual([])
+  })
+  it('reports confirmed settlement with pending facilities without starting or stopping a Core',async()=>{
+    const f=fixture();f.peer.owner='0'
+    f.dependencies.recoverInstance.mockResolvedValueOnce({uid:62001,instance_id:f.instance(62001),settled:true,prepared:false})
+    await expect(f.call({method:'recover_instance'})).resolves.toMatchObject({settled:true,prepared:false})
+    expect(f.calls).toEqual([]);expect(f.dependencies.prepareInstance).not.toHaveBeenCalled()
+  })
+  it.each(['maintenance','shutdown','connection','account','network'] as const)('retains the original authority at recovery boundary: %s',async fault=>{
+    const f=fixture();f.peer.owner='0'
+    if(fault==='maintenance')f.dependencies.assertAvailable.mockImplementation(()=>{throw new Error('maintenance busy')})
+    else f.dependencies.recoverInstance.mockImplementationOnce(async(uid,current)=>{
+      if(fault==='shutdown')f.control.suspendStarts()
+      if(fault==='connection')f.expire()
+      if(fault==='account')f.accounts[0].data_dir='/replacement'
+      if(fault==='network')f.dependencies.assertControlProtection.mockImplementation(()=>{throw new Error('network lost')})
+      current();f.calls.push('recovery-effect');return {uid,instance_id:f.instance(uid),settled:true,prepared:true}
+    })
+    await expect(f.call({method:'recover_instance'})).rejects.toThrow()
+    expect(f.calls).toEqual([])
+    if(fault==='maintenance')expect(f.dependencies.recoverInstance).not.toHaveBeenCalled()
+    else expect(f.dependencies.recoverInstance).toHaveBeenCalledOnce()
+  })
+  it('shares the UID mutation lock with recovery while another instance can start',async()=>{
+    const f=fixture();f.peer.owner='0';let finish!:()=>void
+    f.dependencies.recoverInstance.mockImplementationOnce(async(uid,current)=>{
+      await new Promise<void>(resolve=>{finish=resolve});current();return {uid,instance_id:f.instance(uid),settled:true,prepared:true}
+    })
+    const recovery=f.call({method:'recover_instance'});await Promise.resolve()
+    for(const request of [{method:'recover_instance'},{method:'prepare_instance'},{method:'start_core'},{method:'stop_core',startup_id:startup}]){
+      await expect(f.call(request)).rejects.toThrow('OUTCOME_UNKNOWN')
+    }
+    await expect(f.call({method:'start_core',uid:62002})).resolves.toMatchObject({uid:62002,phase:'running'})
+    finish();await recovery
+    expect(f.dependencies.recoverInstance).toHaveBeenCalledOnce();expect(f.calls).toEqual(['start62002'])
+  })
+  it.each([{uid:62002},{settled:false},{prepared:'true'},{extra:'private'}])('rejects an invalid recovery result %j without redoing it',async change=>{
+    const f=fixture();f.peer.owner='0'
+    f.dependencies.recoverInstance.mockResolvedValueOnce({uid:62001,instance_id:f.instance(62001),settled:true,prepared:true,...change} as never)
+    await expect(f.call({method:'recover_instance'})).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.dependencies.recoverInstance).toHaveBeenCalledOnce();expect(f.calls).toEqual([])
+    await expect(f.call({method:'prepare_instance'})).resolves.toMatchObject({prepared:true})
+  })
+  it('refuses recovery without its fixed Root handler and rejects client-selected cleanup inputs',async()=>{
+    const f=fixture();f.peer.owner='0'
+    const control=new ExecutionStartupControl({...f.dependencies,recoverInstance:undefined})
+    await expect(control.call({...control.authorize(f.peer),isCurrent:()=>true},parseExecutionStartupRequest({...base,method:'recover_instance'}))).rejects.toThrow('NOT_READY')
+    for(const change of [{path:'/root'},{pid:1},{container_id:'a'.repeat(64)},{operation_id:generation},{permit:'maintenance'}]){
+      expect(()=>parseExecutionStartupRequest({...base,method:'recover_instance',...change})).toThrow('INVALID_REQUEST')
+    }
+    expect(f.dependencies.recoverInstance).not.toHaveBeenCalled();expect(f.calls).toEqual([])
+  })
   it('suspends new starts and drains the exact managed birth before work reclamation',async()=>{
     const f=fixture();f.held();f.leased()
     f.records[0].phase='running';f.records[0].launch={startup_id:startup} as never

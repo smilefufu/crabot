@@ -12,7 +12,8 @@ import { installSystemUserService, ensureSystemUserManager, systemdAvailable } f
 import cliLocation from './lib/cli-location.cjs'
 import { recoverSystemOperation } from './lib/system-recovery-cli.mjs'
 import { submitSystemOperation, systemOperationStage } from './lib/system-job-client.mjs'
-import { prepareSystemExecutionInstance } from './lib/system-execution-control.mjs'
+import { prepareSystemExecutionInstance, recoverSystemExecutionInstance } from './lib/system-execution-control.mjs'
+import { acquireExistingCliLock, releaseCliLock } from './lib/cli-lock.mjs'
 import { readSystemBootId } from './lib/system-context.mjs'
 import { sharedExecutionFailureDiagnostic } from './lib/execution-systemd-boot.mjs'
 import { readSystemControllerExitDiagnostics } from './lib/system-controller-diagnostics.mjs'
@@ -57,8 +58,9 @@ try {
       const boot = bootIssues.find(issue => issue.uid === entry.uid && issue.instance_id === instanceId)
       if (boot) {
         const user = "'" + entry.user.replaceAll("'", "'\\''") + "'"
+        const command = boot.reason === 'SOURCE_UNSETTLED' ? 'recover' : 'add'
         console.log(entry.user + '\t执行设施待恢复（' + boot.reason + '）。' + recoveryRepairs[boot.reason]
-          + '确认原状态后可执行 sudo crabot system user add ' + user + ' 复验。成功时会报告执行设施已准备。')
+          + '确认原状态后可执行 sudo crabot system user ' + command + ' ' + user + ' 复验。成功时会报告执行设施已准备。')
       }
       try {
         registry.verifyAccount(entry)
@@ -87,8 +89,10 @@ try {
     process.exitCode = await recoverSystemOperation({ root, registry, store, args })
   } else if (args.action === 'user') {
     store.assertIdle()
-    if (systemdAvailable()) installSystemUserService(installation.root)
-    else if (args.autostart !== undefined) throw systemError('当前环境没有systemd，不能配置开机自启动；可省略自启动选项开通CLI实例。', 'CRABOT_SYSTEMD_UNAVAILABLE')
+    if (args.operation !== 'recover') {
+      if (systemdAvailable()) installSystemUserService(installation.root)
+      else if (args.autostart !== undefined) throw systemError('当前环境没有systemd，不能配置开机自启动；可省略自启动选项开通CLI实例。', 'CRABOT_SYSTEMD_UNAVAILABLE')
+    }
     if (args.operation === 'add') {
       registry.accountLookup(args.user)
       const existing = registry.read().find(entry => entry.user === args.user)
@@ -108,6 +112,16 @@ try {
       console.log('启动：sudo -H -u ' + "'" + entry.user.replaceAll("'", "'\\''") + "'" + ' crabot start -d')
       console.log('服务器本机地址：http://localhost:' + (3000 + entry.port_offset) + '；对外地址请沿已有反向代理配置。')
       console.log('如无对外入口：ssh -L ' + (3000 + entry.port_offset) + ':127.0.0.1:' + (3000 + entry.port_offset) + ' <服务器SSH地址>')
+    } else if (args.operation === 'recover') {
+      const lock = await acquireExistingCliLock(registry.directory, 'system-user-recover')
+      try {
+        cliLocation.assertSelectedCli(root);store.assertIdle()
+        const entry = registry.read().find(value => value.user === args.user)
+        if (!entry?.enabled) throw systemError('仅可恢复原登记且未停用的实例；未修改账号、数据或注册。')
+        registry.verifyAccount(entry)
+        await recoverSystemExecutionInstance(entry)
+        console.log('已结算 ' + entry.user + ' 的原实例，执行设施已准备；本次恢复未派发业务，后续可按正常入口启动。')
+      } finally { releaseCliLock(lock) }
     } else {
       await registry.update(async entries => {
         store.assertIdle()

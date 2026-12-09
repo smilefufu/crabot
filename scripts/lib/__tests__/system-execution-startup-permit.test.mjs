@@ -36,7 +36,7 @@ function fixture(t, changedInode) {
     assert.equal(file, '/proc/sys/kernel/random/boot_id');return 'current-boot\n'
   })
   t.mock.method(fs, 'closeSync', fd => { assert.equal(opened.delete(fd), true) })
-  return { peer, entry, opened, reads, options: { registry: { read: () => [entry], verifyAccount: () => entry }, inspect: () => peer } }
+  return { peer, entry, maintenance, opened, reads, options: { registry: { read: () => [entry], verifyAccount: () => entry }, inspect: () => peer } }
 }
 
 test('a replaced permit is rejected and both inherited/original descriptors close', async t => {
@@ -52,4 +52,18 @@ test('an intact inherited permit reaches the original boot fence and closes both
   assert.ok(f.reads.includes(70))
   assert.ok(f.reads.includes('/proc/sys/kernel/random/boot_id'))
   assert.equal(f.opened.size, 0)
+})
+
+test('root-only instance recovery cannot consume an otherwise matching maintenance permit', async t => {
+  const f = fixture(t, false);f.peer.owner = '0'
+  await assert.rejects(assertExecutionStartupAvailable(f.peer, f.entry.uid, 'recover_instance', f.options), { code: 'CRABOT_EXECUTION_UNAVAILABLE' })
+  assert.equal(f.opened.size, 0);assert.ok(!f.reads.includes(70))
+})
+
+test('root-only instance recovery uses the ordinary idle maintenance check without opening a permit', async t => {
+  const f = fixture(t, false);f.peer.owner = '0';f.maintenance.phase = 'completed';f.maintenance.unsettled = []
+  await assertExecutionStartupAvailable(f.peer, f.entry.uid, 'recover_instance', f.options)
+  assert.ok(f.reads.includes('/etc/crabot/system/maintenance.json'));assert.equal(f.opened.size, 0)
+  f.peer.owner = '62001'
+  await assert.rejects(assertExecutionStartupAvailable(f.peer, f.entry.uid, 'recover_instance', f.options), { code: 'CRABOT_EXECUTION_UNAVAILABLE' })
 })

@@ -1,8 +1,8 @@
 import { controlInteger, controlUuid, ExecutionControlError } from './execution-control-protocol.js'
 import type { ExecutionStartupRequest } from './execution-startup-types.js'
 
-export const executionStartupMethod = (method: unknown): boolean => ['get_core', 'check_controller', 'start_core', 'stop_core', 'prepare_instance'].includes(method as string)
-export const executionStartupMutation = (method: unknown): boolean => ['start_core', 'stop_core', 'prepare_instance'].includes(method as string)
+export const executionStartupMethod = (method: unknown): boolean => ['get_core', 'check_controller', 'start_core', 'stop_core', 'prepare_instance', 'recover_instance'].includes(method as string)
+export const executionStartupMutation = (method: unknown): boolean => ['start_core', 'stop_core', 'prepare_instance', 'recover_instance'].includes(method as string)
 
 export function parseExecutionStartupRequest(value: unknown): ExecutionStartupRequest {
   const r = value as ExecutionStartupRequest

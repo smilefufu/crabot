@@ -50,3 +50,13 @@ it.each([{uid:62002},{prepared:false},{raw_secret:'private'}])('keeps malformed 
   channel.reply({uid:62001,instance_id:state.instance_id,prepared:true,...change})
   await expect(request).rejects.toThrow('OUTCOME_UNKNOWN');expect(channel.packets).toHaveLength(1);expect(channel.destroyed).toBe(true)
 })
+it.each([true,false])('accepts a closed recovery receipt with prepared=%s independently from a live Core',async prepared=>{
+  const client=await connectExecutionStartup('/run/startup',()=>server,limits),request=client.call({method:'recover_instance',uid:62001})
+  const result={uid:62001,instance_id:state.instance_id,settled:true,prepared};channel.reply(result)
+  expect(await request).toEqual(result);expect(channel.packets).toHaveLength(1);client.close()
+})
+it.each([{uid:62002},{settled:false},{prepared:'false'},{raw_secret:'private'}])('keeps malformed recovery receipt unknown and never replays %j',async change=>{
+  const client=await connectExecutionStartup('/run/startup',()=>server,limits),request=client.call({method:'recover_instance',uid:62001})
+  channel.reply({uid:62001,instance_id:state.instance_id,settled:true,prepared:true,...change})
+  await expect(request).rejects.toThrow('OUTCOME_UNKNOWN');expect(channel.packets).toHaveLength(1);expect(channel.destroyed).toBe(true)
+})

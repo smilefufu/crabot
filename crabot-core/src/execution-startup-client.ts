@@ -19,6 +19,9 @@ export async function connectExecutionStartup(directory: string,
       } else if (command.method === 'prepare_instance') {
         if (Object.keys(result).sort().join(',') !== 'instance_id,prepared,uid' || !('prepared' in result)
           || result.prepared !== true || result.uid !== command.uid) throw new Error('prepared')
+      } else if (command.method === 'recover_instance') {
+        if (Object.keys(result).sort().join(',') !== 'instance_id,prepared,settled,uid' || !('settled' in result)
+          || result.settled !== true || typeof result.prepared !== 'boolean' || result.uid !== command.uid) throw new Error('recovered')
       } else {
         if (Object.keys(result).sort().join(',') !== 'controller,instance_id,phase,startup_id,uid,work_settled' || !('phase' in result) || result.uid !== command.uid
           || !['idle','starting','running','stopping'].includes(result.phase) || typeof result.work_settled !== 'boolean'
