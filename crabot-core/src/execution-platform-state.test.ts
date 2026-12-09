@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -26,8 +26,114 @@ function create(p = profile, rows: ExecutionPlatformStateChange[] = [add('b')]) 
   return { state, db }
 }
 afterEach(() => {
+  vi.restoreAllMocks()
   for (const db of opened.splice(0)) db.close()
   for (const value of temporary.splice(0)) fs.rmSync(value, { recursive: true, force: true })
+})
+
+describe('exact bounded transaction confirmation for recovery', () => {
+  it('preflights original rows and byte limits without changing SQL or freezing healthy admission', () => {
+    const { state, db } = create(), before = fs.readFileSync(file(state))
+    db.validateChanges([add('a')])
+    expect(() => db.validateChanges([{ kind: 'instance', key: 'b', before: instance('wrong'), after: null }])).toThrow()
+    expect(() => db.validateChanges([add('x'.repeat(5000))])).toThrow()
+    expect(fs.readFileSync(file(state))).toEqual(before);expect(db.persistenceBlocked).toBe(false)
+    expect(db.read('instance', 'b')).toEqual(instance('b'))
+  })
+
+  it('confirms actual durable rows after one lost commit acknowledgment without retrying the write', () => {
+    const { state, db } = create(), native = (db as any).db as Database.Database
+    const transaction = native.transaction.bind(native)
+    const writes = vi.spyOn(native, 'transaction').mockImplementation(((callback: () => void) => {
+      const original = transaction(callback)
+      return { immediate: () => { original.immediate();throw new Error('controlled native commit acknowledgment loss') } }
+    }) as any)
+    db.commitAndConfirm([add('a'), add('c')])
+    expect(writes).toHaveBeenCalledOnce();expect(db.persistenceBlocked).toBe(false)
+    expect(readExecutionPlatformRecord(state, profile, 'instance', 'a')).toEqual(instance('a'))
+    expect(db.read('instance', 'c')).toEqual(instance('c'));expect(db.read('instance', 'b')).toEqual(instance('b'))
+    expect(fs.readdirSync(state)).toEqual(['execution-state.sqlite'])
+  })
+
+  it('also reads back a successful ordinary transaction before reporting confirmation', () => {
+    const { db } = create()
+    db.commitAndConfirm([add('a')])
+    expect(db.read('instance', 'a')).toEqual(instance('a'));expect(db.persistenceBlocked).toBe(false)
+  })
+
+  it('rejects record capacity before dispatch without freezing healthy existing records', () => {
+    const { state, db } = create({ ...profile, records: 1, transaction_records: 1 }), before = fs.readFileSync(file(state))
+    expect(() => db.validateChanges([add('a')])).toThrow('Execution state unavailable')
+    db.validateChanges([{ kind: 'instance', key: 'b', before: instance('b'), after: null }])
+    expect(db.persistenceBlocked).toBe(false);expect(fs.readFileSync(file(state))).toEqual(before)
+  })
+
+  it('retains the full original transaction when SQLite actually exhausts its bounded pages', () => {
+    const p = { ...profile, database_bytes: 16384, records: 200, transaction_records: 100 }
+    const { state, db } = create(p)
+    expect(() => db.commitAndConfirm(Array.from({ length: 70 }, (_value, index) => add(String(index).padEnd(220, 'x'))))).toThrow('Execution state unavailable')
+    expect(db.persistenceBlocked).toBe(true);expect(fs.statSync(file(state)).size).toBeLessThanOrEqual(p.database_bytes)
+    const recovered = new ExecutionPlatformState(state, p, owner);opened.push(recovered)
+    expect(recovered.list('instance')).toEqual([instance('b')])
+  })
+
+  it('retains a rolled-back original and blocks after a failed actual compare-and-swap', () => {
+    const { state, db } = create()
+    expect(() => db.commitAndConfirm([add('a'), { kind: 'instance', key: 'b', before: { ...instance('b'), limit: { memory_bytes: 1, pids: 1 } }, after: null }])).toThrow('Execution state unavailable')
+    expect(db.persistenceBlocked).toBe(true)
+    expect(readExecutionPlatformRecord(state, profile, 'instance', 'a')).toBeNull()
+    expect(readExecutionPlatformRecord(state, profile, 'instance', 'b')).toEqual(instance('b'))
+  })
+
+  it.each(['partial', 'external_writer', 'replacement', 'owner', 'sync', 'journal'] as const)(
+    'never confirms an uncertain %s outcome or unblocks other storage failures', fault => {
+      let owned = true
+      const state = directory();ExecutionPlatformState.initialize(state, profile, [add('b')], owner)
+      const db = new ExecutionPlatformState(state, profile, () => { if (!owned) throw new Error('owner lost') });opened.push(db)
+      const native = (db as any).db as Database.Database, transaction = native.transaction.bind(native)
+      vi.spyOn(native, 'transaction').mockImplementation(((callback: () => void) => {
+        const original = transaction(callback)
+        return { immediate: () => {
+          if (fault === 'partial') native.prepare('INSERT INTO execution_records VALUES (?, ?, ?)').run('instance', 'a', JSON.stringify(instance('a')))
+          else original.immediate()
+          if (fault === 'external_writer') {
+            const external = new Database(file(state))
+            try { external.prepare('INSERT INTO execution_records VALUES (?, ?, ?)').run('instance', 'external', JSON.stringify(instance('external'))) }
+            finally { external.close() }
+          }
+          if (fault === 'replacement') { fs.renameSync(file(state), file(state) + '.old');fs.copyFileSync(file(state) + '.old', file(state));fs.chmodSync(file(state), 0o600) }
+          if (fault === 'owner') owned = false
+          if (fault === 'sync') vi.spyOn(fs, 'fsyncSync').mockImplementation(() => { throw new Error('controlled fsync uncertainty') })
+          if (fault === 'journal') fs.writeFileSync(file(state) + '-journal', '', { mode: 0o600 })
+          throw new Error('controlled acknowledgment loss')
+        } }
+      }) as any)
+      expect(() => db.commitAndConfirm([add('a'), add('c')])).toThrow('Execution state unavailable')
+      expect(db.persistenceBlocked).toBe(true)
+      expect(() => db.commitAndConfirm([add('later')])).toThrow('Execution state unavailable')
+    })
+
+  it('does not use confirmation to clear an earlier independent storage block', () => {
+    const { db } = create()
+    expect(() => db.commit([{ kind: 'instance', key: 'b', before: instance('wrong'), after: null }])).toThrow()
+    expect(() => db.commitAndConfirm([add('a')])).toThrow('Execution state unavailable')
+    expect(db.persistenceBlocked).toBe(true)
+  })
+
+  it.each(['empty', 'unchanged', 'reordered', 'readonly'] as const)('refuses a %s pseudo-confirmation', mode => {
+    const f = create()
+    const db = mode === 'readonly' ? new ExecutionPlatformState(f.state, profile, owner, true) : f.db
+    if (db !== f.db) opened.push(db)
+    const same = instance('b')
+    let changes: ExecutionPlatformStateChange[] = [add('a')]
+    if (mode === 'empty') changes = []
+    else if (mode === 'unchanged' || mode === 'reordered') {
+      const before = mode === 'reordered' ? { limit: same.limit, instance_id: same.instance_id } : same
+      changes = [{ kind: 'instance', key: 'b', before, after: same }]
+    }
+    expect(() => db.commitAndConfirm(changes)).toThrow('Execution state unavailable')
+    expect(readExecutionPlatformRecord(f.state, profile, 'instance', 'a')).toBeNull()
+  })
 })
 
 describe.skipIf(process.platform === 'win32')('Root-private execution SQLite records', () => {

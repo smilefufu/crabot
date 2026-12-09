@@ -137,6 +137,16 @@ function apply(db: Database.Database, changes: EncodedChange[], profile: Executi
   if ((db.prepare('SELECT count(*) AS total FROM execution_records').get() as { total: number }).total > profile.records) return unavailable()
 }
 
+function matchesRows(db: Database.Database, changes: EncodedChange[], side: 'before' | 'after', profile: ExecutionPlatformStoreLimits): boolean {
+  const read = db.prepare('SELECT content FROM execution_records WHERE kind = ? AND id = ?')
+  return changes.every(change => {
+    const row = read.get(change.kind, change.key) as { content: string } | undefined, expected = change[side]
+    if (expected === null) return row === undefined
+    const maximum = change.kind === 'core' ? Math.min(16384, profile.record_bytes) : profile.record_bytes
+    return !!row && Buffer.byteLength(row.content) <= maximum && isDeepStrictEqual(JSON.parse(row.content), JSON.parse(expected))
+  })
+}
+
 function verifySchema(db: Database.Database): void {
   const actual = db.prepare("SELECT name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name").all()
   const expected = [{ name: 'execution_records', sql: schema[1] }, { name: 'platform_metadata', sql: schema[0] }]
@@ -224,8 +234,60 @@ export class ExecutionPlatformState {
     } catch { this.blocked = true;return unavailable() }
   }
 
+  /** Bounded original-row preflight only. It neither reserves the transaction nor proves OS exit. */
+  validateChanges(changes: ReadonlyArray<ExecutionPlatformStateChange>): void {
+    try {
+      this.verify()
+      const prepared = encode(changes, this.profile)
+      const total = (this.db.prepare('SELECT count(*) AS total FROM execution_records').get() as { total: number }).total
+        + prepared.filter(row => row.before === null).length - prepared.filter(row => row.after === null).length
+      if (this.readOnly || total > this.profile.records || !matchesRows(this.db, prepared, 'before', this.profile)) return unavailable()
+    } catch { return unavailable() }
+  }
+
+  /** One write attempt, followed by independent durable readback; never clears an earlier block or retries SQL. */
+  commitAndConfirm(changes: ReadonlyArray<ExecutionPlatformStateChange>): void {
+    try {
+      this.verify()
+      if (this.readOnly) return unavailable()
+      const prepared = encode(changes, this.profile)
+      if (!prepared.some(row => row.before === null || row.after === null || !isDeepStrictEqual(JSON.parse(row.before), JSON.parse(row.after)))) return unavailable()
+      try { this.db.transaction(() => apply(this.db, prepared, this.profile)).immediate() }
+      catch { if (this.db.inTransaction) return unavailable() }
+      this.verify(true)
+      this.confirmCommitted(prepared)
+      this.verify()
+    } catch { this.blocked = true;return unavailable() }
+  }
+
   close(): void {
     if (!this.closed) { this.closed = true;this.db.close() }
+  }
+
+  private confirmCommitted(changes: EncodedChange[]): void {
+    // A leftover journal cannot be converted into a durable completed receipt.
+    try { fs.lstatSync(path.join(this.state, file + '-journal'));return unavailable() }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+    const check = new Database(path.join(this.state, file), { fileMustExist: true, readonly: true, timeout: this.profile.busy_ms })
+    try {
+      configure(check, this.profile, true);verifySchema(check)
+      const metadata = check.prepare('SELECT profile FROM platform_metadata WHERE singleton = 1').get() as { profile: string } | undefined
+      if (!metadata || !isDeepStrictEqual(JSON.parse(metadata.profile), this.profile) || check.pragma('quick_check', { simple: true }) !== 'ok'
+        || (check.prepare('SELECT count(*) AS total FROM execution_records').get() as { total: number }).total > this.profile.records
+        || !matchesRows(check, changes, 'after', this.profile) || !matchesRows(this.db, changes, 'after', this.profile)) return unavailable()
+    } finally { check.close() }
+    const name = path.join(this.state, file)
+    files(this.state, this.profile, this.identity)
+    const fd = fs.openSync(name, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+    try {
+      const actual = fs.fstatSync(fd, { bigint: true })
+      if (actual.dev !== this.identity.dev || actual.ino !== this.identity.ino || !actual.isFile()
+        || actual.uid !== BigInt(process.getuid!()) || actual.nlink !== 1n || (actual.mode & 0o777n) !== 0o600n
+        || actual.size > BigInt(this.profile.database_bytes)) return unavailable()
+      fs.fsyncSync(fd)
+    } finally { fs.closeSync(fd) }
+    const parent = fs.openSync(this.state, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW)
+    try { fs.fsyncSync(parent) } finally { fs.closeSync(parent) }
   }
 
   private decode<K extends Kind>(kind: K, id: string, content: string): ExecutionPlatformRecordMap[K] {
