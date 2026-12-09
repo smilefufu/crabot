@@ -1,15 +1,38 @@
 import { ExecutionDomainRegistry } from './execution-domain-registry.js'
+import { isDeepStrictEqual } from 'node:util'
+import { SqliteExecutionResourceLedger } from './sqlite-execution-resource-ledger.js'
+import { executionPriorBootSettlementChanges } from './execution-prior-boot-settlement-state.js'
 import type { ExecutionResourceLedger } from './execution-resource-ledger.js'
 import type { ExecutionPlatformState } from './execution-platform-state.js'
+import type { ExecutionDomainRecord } from './execution-domain-types.js'
+import type { ExecutionInstancePriorBootSettlement } from './execution-platform-state-types.js'
+import type { readExecutionPriorBootSource } from './execution-prior-boot-source.js'
 
 /** Each original domain is a separate row; restored unknown projections never overwrite siblings. */
 export class SqliteExecutionDomainRegistry extends ExecutionDomainRegistry {
-  constructor(store: ExecutionPlatformState, ledger: ExecutionResourceLedger) {
+  private readonly persisted: Map<string, ExecutionDomainRecord>
+  constructor(private readonly store: ExecutionPlatformState, private readonly rootLedger: ExecutionResourceLedger) {
     const domains = store.list('domain'), persisted = new Map(domains.map(record => [record.domain_id, record]))
-    super(ledger, (_snapshot, changed) => {
+    super(rootLedger, (_snapshot, changed) => {
       store.commit([{ kind: 'domain', key: changed.domain_id, before: persisted.get(changed.domain_id) ?? null, after: changed }])
       persisted.set(changed.domain_id, structuredClone(changed))
       return true
     }, { version: 1, domains })
+    this.persisted = persisted
+  }
+
+  stagePriorBootSettlement(source: ReturnType<typeof readExecutionPriorBootSource>, proof: ExecutionInstancePriorBootSettlement): () => void {
+    const original = structuredClone(source), changes = executionPriorBootSettlementChanges(original, proof)
+    if (!(this.rootLedger instanceof SqliteExecutionResourceLedger)) throw new Error('Settlement requires the original SQLite ledger')
+    const sameOriginal = () => original.domains.every(row => isDeepStrictEqual(this.persisted.get(row.domain_id), row))
+    this.store.validateChanges(changes)
+    if (!sameOriginal()) throw new Error('Original settlement domains changed')
+    const publish = this.stageDomainSettlement(original.domains, this.rootLedger.stagePriorBootSettlement(original.commitments))
+    return () => {
+      this.store.assertAvailable()
+      if (!sameOriginal() || changes.some(row => !isDeepStrictEqual(this.store.read(row.kind, row.key), row.after))) throw new Error('Settlement transaction is not durably confirmed')
+      publish()
+      for (const row of original.domains) this.persisted.set(row.domain_id, { ...row, state: 'stopped', stop_requested: true })
+    }
   }
 }

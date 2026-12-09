@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import type {
   ExecutionResourceCommitment,
   ExecutionResourceBaseline,
@@ -150,6 +151,24 @@ export class ExecutionResourceLedger {
     this.persistChange(item, null)
     this.commitments.delete(item.commitment_id)
     return true
+  }
+
+  /** The SQLite owner stages the exact restored projection, then publishes after its one confirmed transaction. */
+  protected stageCommitmentSettlement(originals: readonly ExecutionResourceCommitment[]): () => void {
+    this.assertMutable()
+    const values = originals.map(copyCommitment)
+    if (new Set(values.map(row => row.commitment_id)).size !== values.length) throw new Error('Duplicate settlement commitment')
+    const captured = values.map(row => {
+      const actual = copyCommitment(this.requireCommitment(row))
+      if (actual.state !== row.state && actual.state !== 'unknown'
+        || !isDeepStrictEqual({ ...actual, state: row.state }, row)) throw new Error('Settlement commitment differs from original')
+      return actual
+    })
+    return () => {
+      this.assertMutable()
+      if (captured.some(row => !isDeepStrictEqual(this.commitments.get(row.commitment_id), row))) throw new Error('Settlement commitment projection changed')
+      for (const row of captured) this.commitments.delete(row.commitment_id)
+    }
   }
 
   setCapacity(capacity: ExecutionResourceVector): void {

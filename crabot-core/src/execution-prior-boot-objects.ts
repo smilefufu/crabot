@@ -31,19 +31,21 @@ const keys = (value: unknown, expected: string) => !!value && typeof value === '
 const labelNames = ['crabot.domain_id', 'crabot.plan_sha256', 'crabot.instance_id', 'crabot.runtime_id', 'crabot.commitment_id',
   'opensandbox.io/id', 'opensandbox.io/egress-sidecar-for'] as const
 const stateNames = ['Running', 'Pid', 'Paused', 'Restarting', 'Dead', 'Status'] as const
-const hostNames = ['Privileged', 'CgroupParent', 'Memory', 'MemorySwap', 'NanoCpus', 'PidsLimit'] as const
 
-function objectFacts(value: unknown, expectedId: string) {
-  const object = value as { Id?: unknown; Config?: { Labels?: Record<string, unknown> }; State?: Record<string, unknown>;
+export function readExecutionPriorBootObjectFacts(value: unknown, expectedId: string) {
+  const object = value as { Id?: unknown; Config?: { Labels?: Record<string, unknown>; User?: unknown }; State?: Record<string, unknown>;
     HostConfig?: Record<string, unknown> & { RestartPolicy?: { Name?: unknown; MaximumRetryCount?: unknown } }; Image?: unknown } | null
   const labels = object?.Config?.Labels, state = object?.State, host = object?.HostConfig
-  if (!object || object.Id !== expectedId || !labels || !state || !host?.RestartPolicy) return unknown()
+  const user = object?.Config?.User
+  if (!id(expectedId) || !object || object.Id !== expectedId || !labels || !state || !host?.RestartPolicy || typeof user !== 'string') return unknown()
   if (['Running', 'Paused', 'Restarting', 'Dead'].some(key => state[key] !== false)) return unknown()
   return {
     id: expectedId,
-    labels: Object.fromEntries(labelNames.map(key => [key, labels[key]])),
+    user,
+    labels: Object.fromEntries(labelNames.filter(key => labels[key] !== undefined).map(key => [key, labels[key]])),
     state: Object.fromEntries(stateNames.map(key => [key, state[key]])),
-    host: { ...Object.fromEntries(hostNames.map(key => [key, host[key]])),
+    host: { Privileged: host.Privileged, CgroupParent: host.CgroupParent, Memory: host.Memory,
+      MemorySwap: host.MemorySwap, NanoCpus: host.NanoCpus, PidsLimit: host.PidsLimit,
       RestartPolicy: { Name: host.RestartPolicy.Name, MaximumRetryCount: host.RestartPolicy.MaximumRetryCount } },
     image: object.Image,
   }
@@ -80,7 +82,7 @@ export async function readExecutionPriorBootObjects(input: Input) {
       creation: Extract<OpenSandboxCreationRecord, { version: 2 }>;
       receipt: Extract<OpenSandboxCreateReceipt, { state: 'created' }>;
       limits: { domain: ExecutionBackendRoleLimit; work: ExecutionBackendRoleLimit; auxiliary: ExecutionBackendRoleLimit };
-      objects: ReturnType<typeof objectFacts>[] }[] = []
+      objects: ReturnType<typeof readExecutionPriorBootObjectFacts>[] }[] = []
     const { proveBootInventory } = require('../../scripts/lib/execution-boot-backend.mjs') as {
       proveBootInventory(objects: unknown[], domains: Source['domains'], planFor: (id: string) => OpenSandboxExecutionPlan,
         egressImage: string): { stopped_objects: number; inventory_sha256: string; retained_object_ids: string[] }
@@ -120,8 +122,9 @@ export async function readExecutionPriorBootObjects(input: Input) {
       if (!isDeepStrictEqual(labelled, sandbox) || labelled.some(value => !inventoryIds.has(value))) return unknown()
       const objects = []
       for (const target of labelled) {
-        objects.push(objectFacts(await input.platform.container(target), target));input.assertCurrent()
+        objects.push(readExecutionPriorBootObjectFacts(await input.platform.container(target), target));input.assertCurrent()
       }
+      if (objects.some(object => !object.labels['opensandbox.io/egress-sidecar-for'] && object.user !== input.account.uid + ':' + input.account.gid)) return unknown()
       const checked = proveBootInventory(objects, [domain], () => plan, egressImage)
       if (checked.stopped_objects !== 2 || !isDeepStrictEqual(checked.retained_object_ids, labelled)) return unknown()
       originals.push(planJournal, creationJournal, receiptJournal)

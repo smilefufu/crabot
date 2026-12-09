@@ -48,7 +48,7 @@ function fixture() {
   const object = (id: string, auxiliary: boolean) => {
     const limit = plan.roles[auxiliary ? 'auxiliary' : 'work']
     return { Id: id, Image: auxiliary ? egressImage : 'sha256:' + '1'.repeat(64),
-      Config: { Env: ['SENSITIVE_ENV=private-engine-env'], Labels: { 'crabot.domain_id': domainId, 'crabot.instance_id': instanceId,
+      Config: { User: auxiliary ? '' : '62179:62179', Env: ['SENSITIVE_ENV=private-engine-env'], Labels: { 'crabot.domain_id': domainId, 'crabot.instance_id': instanceId,
         'crabot.runtime_id': owner.runtime_id, 'crabot.commitment_id': commitment, 'crabot.plan_sha256': identity.plan_sha256,
         [auxiliary ? 'opensandbox.io/egress-sidecar-for' : 'opensandbox.io/id']: sandboxId, arbitrary: 'private-label' } },
       State: { Status: 'exited', Running: false, Pid: 0, Restarting: false, Paused: false, Dead: false, Error: 'private-engine-error' },
@@ -91,6 +91,7 @@ describe('prior-boot original container ownership reader', () => {
     expect(proof.domains[0].objects.map(row => row.id)).toEqual([workId, auxiliaryId])
     expect(f.files()).toEqual(files);expect(f.source).toEqual(source);expect(f.objects).toEqual(objects)
     expect(proof).not.toHaveProperty('settled');expect(proof).not.toHaveProperty('exit_verified')
+    expect(JSON.parse(JSON.stringify(proof))).toEqual(proof)
   })
 
   it('omits engine environments, arbitrary labels, errors and the original plan request from proof', async () => {
@@ -178,7 +179,7 @@ describe('prior-boot original container ownership reader', () => {
     })
 
   it.each(['running', 'pid', 'paused', 'restarting', 'dead', 'status', 'missing_flag', 'restart_policy', 'restart_count',
-    'privileged', 'cgroup', 'memory', 'swap', 'cpu', 'pids', 'image', 'plan', 'runtime', 'inspect_id'] as const)(
+    'privileged', 'cgroup', 'memory', 'swap', 'cpu', 'pids', 'image', 'plan', 'runtime', 'inspect_id', 'user', 'missing_user'] as const)(
     'rejects unsafe or foreign inspect fact: %s and preserves the original input', async issue => {
       const f = fixture(), object = f.objects[0]
       if (issue === 'running') object.State.Running = true
@@ -200,6 +201,8 @@ describe('prior-boot original container ownership reader', () => {
       if (issue === 'plan') object.Config.Labels['crabot.plan_sha256'] = '0'.repeat(64)
       if (issue === 'runtime') object.Config.Labels['crabot.runtime_id'] = 'replacement-runtime'
       if (issue === 'inspect_id') object.Id = 'e'.repeat(64)
+      if (issue === 'user') object.Config.User = '0:0'
+      if (issue === 'missing_user') delete (object.Config as Partial<typeof object.Config>).User
       const before = structuredClone(f.source)
       await expect(readExecutionPriorBootObjects(f.input)).rejects.toThrow('OUTCOME_UNKNOWN')
       expect(f.source).toEqual(before)

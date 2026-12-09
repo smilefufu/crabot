@@ -75,6 +75,12 @@ export class ExecutionOpenSandboxClient {
     this.success(response.status,false);return response.value
   }
 
+  async removeStoppedContainer(id:string):Promise<void> {
+    if(!/^[a-f0-9]{64}$/.test(id))throw new ExecutionControlError('INVALID_REQUEST')
+    const response=await this.exchange(true,'/containers/'+id+'?force=false&v=false&link=false','DELETE')
+    if(response.status!==204)throw new ExecutionControlError('OUTCOME_UNKNOWN')
+  }
+
   async engineInfo():Promise<unknown> {
     const response=await this.exchange(true,'/info','GET')
     this.success(response.status,false);return response.value

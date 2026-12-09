@@ -26,6 +26,31 @@ afterEach(()=>{for(const client of clients)client.close();vi.useRealTimers();vi.
 function client(overrides={}) {const result=new ExecutionOpenSandboxClient({...config,...overrides});clients.push(result);return result}
 
 describe('private fixed OpenSandbox routes',()=>{
+  it('removes only a full original stopped-container ID on the dedicated engine with fixed nonforce flags',async()=>{
+    const connection=client(),removed=connection.removeStoppedContainer('a'.repeat(64))
+    expect(requests[0].options).toMatchObject({socketPath:config.engineSocket,method:'DELETE',
+      path:'/containers/'+'a'.repeat(64)+'?force=false&v=false&link=false'})
+    expect(requests[0].options.headers['OPEN-SANDBOX-API-KEY']).toBeUndefined()
+    expect(requests[0].body).toBeUndefined()
+    requests[0].reply(204,undefined);await expect(removed).resolves.toBeUndefined()
+  })
+  it('keeps a nonforce engine conflict unknown without a retry or raw error',async()=>{
+    const removed=client().removeStoppedContainer('a'.repeat(64))
+    requests[0].reply(409,{message:'private runtime still active'})
+    await expect(removed).rejects.toThrow('OUTCOME_UNKNOWN');expect(requests).toHaveLength(1)
+  })
+  it('does not treat a remove 404 as success before original intent verification',async()=>{
+    const removed=client().removeStoppedContainer('a'.repeat(64))
+    requests[0].reply(404,{message:'private missing object'})
+    await expect(removed).rejects.toThrow('OUTCOME_UNKNOWN');expect(requests).toHaveLength(1)
+  })
+  it('rejects container names, short IDs and query/flag injection before any engine mutation',async()=>{
+    const connection=client()
+    for(const value of ['name','a'.repeat(12),'A'.repeat(64),'../root','a'.repeat(64)+'?force=true']){
+      await expect(connection.removeStoppedContainer(value)).rejects.toThrow('INVALID_REQUEST')
+    }
+    expect(requests).toHaveLength(0)
+  })
   it('checks the fixed authenticated management route and requires an actual list response',async()=>{
     const connection=client(),ready=connection.verifyManagement()
     expect(requests[0].options).toMatchObject({hostname:'127.0.0.1',port:17680,path:'/sandboxes?page=1&pageSize=1',

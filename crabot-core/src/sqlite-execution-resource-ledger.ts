@@ -1,12 +1,13 @@
 import { isDeepStrictEqual } from 'node:util'
 import { ExecutionResourceLedger } from './execution-resource-ledger.js'
 import { ExecutionPlatformState } from './execution-platform-state.js'
-import type { ExecutionResourceBaseline, ExecutionResourceVector } from './execution-resource-types.js'
+import type { ExecutionResourceBaseline, ExecutionResourceCommitment, ExecutionResourceVector } from './execution-resource-types.js'
 import type { ExecutionInstanceProvision, ExecutionPlatformInstance } from './execution-platform-state-types.js'
 import { controlUuid } from './execution-control-protocol.js'
 
 /** The Root owner supplies an already opened, never implicitly initialized, SQLite store. */
 export class SqliteExecutionResourceLedger extends ExecutionResourceLedger {
+  private readonly persisted: Map<string, ExecutionResourceCommitment>
   constructor(private readonly store: ExecutionPlatformState, capacity: ExecutionResourceVector,
     instanceLimits: ReadonlyMap<string, ExecutionResourceVector>, baselines: ReadonlyArray<ExecutionResourceBaseline>) {
     const instances = store.list('instance')
@@ -24,9 +25,23 @@ export class SqliteExecutionResourceLedger extends ExecutionResourceLedger {
       else persisted.delete(id)
       return true
     })
+    this.persisted = persisted
   }
 
   get persistenceBlocked(): boolean { return this.store.persistenceBlocked }
+
+  stagePriorBootSettlement(originals: readonly ExecutionResourceCommitment[]): () => void {
+    const values = structuredClone([...originals]), sameOriginal = () => values.every(row => isDeepStrictEqual(this.persisted.get(row.commitment_id), row))
+    this.store.assertAvailable()
+    if (!sameOriginal()) throw new Error('Original settlement commitments changed')
+    const publish = this.stageCommitmentSettlement(values)
+    return () => {
+      this.store.assertAvailable()
+      if (!sameOriginal() || values.some(row => this.store.read('commitment', row.commitment_id) !== null)) throw new Error('Settlement commitments are not durably confirmed')
+      publish()
+      for (const row of values) this.persisted.delete(row.commitment_id)
+    }
+  }
 
   registerProvision(instance: ExecutionPlatformInstance, baselines: ReadonlyArray<ExecutionResourceBaseline>, provision: ExecutionInstanceProvision) {
     if (!instance || !provision || Object.keys(instance).sort().join(',') !== 'instance_id,limit'

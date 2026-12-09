@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { ExecutionResourceLedger } from './execution-resource-ledger.js'
 import type { ExecutionResourceCommitment, ExecutionResourceOwner } from './execution-resource-types.js'
 import type { ExecutionDomainEvidence, ExecutionDomainRecord, ExecutionDomainSnapshot } from './execution-domain-types.js'
@@ -124,6 +125,26 @@ export class ExecutionDomainRegistry {
   }
 
   get persistenceBlocked(): boolean { return this.blocked }
+
+  /** Coupled publication after the Root store confirms both original domains and their exact commitments. */
+  protected stageDomainSettlement(originals: readonly ExecutionDomainRecord[], publishCommitments: () => void): () => void {
+    this.assertWritable()
+    const values = originals.map(copy)
+    if (new Set(values.map(row => row.domain_id)).size !== values.length) throw new Error('Duplicate settlement domain')
+    const captured = values.map(row => {
+      const actual = this.requireRecord(row)
+      if (actual.state !== row.state && actual.state !== 'unknown'
+        || !isDeepStrictEqual({ ...actual, state: row.state }, row)) throw new Error('Settlement domain differs from original')
+      return actual
+    })
+    const completed = values.map(row => ({ ...row, state: 'stopped' as const, stop_requested: true }))
+    return () => {
+      this.assertWritable()
+      if (captured.some(row => !isDeepStrictEqual(this.records.get(row.domain_id), row))) throw new Error('Settlement domain projection changed')
+      publishCommitments()
+      for (const row of completed) this.records.set(row.domain_id, row)
+    }
+  }
 
   private requireCommitment(record: ExecutionDomainRecord): ExecutionResourceCommitment {
     const actual = this.ledger.snapshot().commitments.find(item => item.commitment_id === record.commitment_id)
