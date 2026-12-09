@@ -1,4 +1,4 @@
-name: Release 0.9.0-rc.2 native installers
+name: Release 0.9.0-rc.3 native installers
 on:
   workflow_dispatch:
     inputs:
@@ -98,7 +98,7 @@ jobs:
           node scripts/prepare-product-runtime.mjs
       - name: Build the full new DEB from this exact commit
         run: |
-          node scripts/desktop/stage-core.mjs --out=.desktop-build/deb/core --version=0.9.0-rc.2
+          node scripts/desktop/stage-core.mjs --out=.desktop-build/deb/core --version=0.9.0-rc.3
           node scripts/desktop/package-application.mjs --candidate=true --core=.desktop-build/deb/core --out=.desktop-build/deb/gui
           node scripts/desktop/package-installers.mjs --candidate=true --project=.desktop-build/deb/gui --out=.desktop-build/deb/distribution
       - name: Load IPC-aware acceptance harness only after final DEB creation
@@ -112,7 +112,7 @@ jobs:
           node .github/scripts/verify-installer-candidates.mjs .desktop-build/deb/distribution
           dbus-run-session -- xvfb-run -a node .github/scripts/verify-ubuntu-deb.mjs .desktop-build/deb/distribution
       - name: Record exact packaged source
-        run: node --input-type=module -e 'import{writeFileSync}from"node:fs";import{execFileSync}from"node:child_process";writeFileSync(".desktop-build/deb/source.json",JSON.stringify({commit:execFileSync("git",["rev-parse","HEAD"],{encoding:"utf8"}).trim(),version:"0.9.0-rc.2"})+"\n")'
+        run: node --input-type=module -e 'import{writeFileSync}from"node:fs";import{execFileSync}from"node:child_process";writeFileSync(".desktop-build/deb/source.json",JSON.stringify({commit:execFileSync("git",["rev-parse","HEAD"],{encoding:"utf8"}).trim(),version:"0.9.0-rc.3"})+"\n")'
       - name: Retain candidate and actual evidence; never publish a release
         if: always()
         uses: actions/upload-artifact@v4
@@ -194,7 +194,7 @@ jobs:
           pnpm --dir crabot-admin/web run build
       - name: Build same-source offline GUI and Core installer
         run: |
-          node scripts/desktop/stage-core.mjs --out=.desktop-build/manual/core --version=0.9.0-rc.2
+          node scripts/desktop/stage-core.mjs --out=.desktop-build/manual/core --version=0.9.0-rc.3
           node .github/scripts/verify-release-payload.mjs "$GITHUB_WORKSPACE/.desktop-build/manual/core"
           if [ "${{ runner.os }}" = "macOS" ]; then
             node scripts/desktop/package-application.mjs --candidate=true --core=.desktop-build/manual/core --out=.desktop-build/manual/gui
