@@ -9,7 +9,7 @@ import type { LinuxExecutionManagedCoreBirth, LinuxExecutionManagedCoreDiagnosti
 import type { ExecutionControllerProof } from './execution-startup-types.js'
 import { LinuxExecutionManagedCoreAuthority } from './execution-managed-core-authority.js'
 import type { PrivateExecutionJournal } from './private-execution-journal.js'
-import { copyLinuxResourceIdentity } from './execution-resource-floor.js'
+import { assertExecutionManagedCoreLaunch, copyExecutionManagedCoreRecord } from './execution-managed-core-record.js'
 import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
 import type { LinuxExecutionObjectCapacity } from './execution-linux-object-capacity.js'
 
@@ -106,30 +106,11 @@ export class LinuxExecutionManagedCoreLauncher {
       || typeof a.enabled !== 'boolean' || typeof a.autostart !== 'boolean'
       || c.instance_id !== createHash('sha256').update(String(a.uid) + '\0' + a.data_dir).digest('hex')
       || ![c.node, c.controller_entry, c.core_entry].every(canonical) || !positive(c.wait_ms) || c.wait_ms > 90000) unavailable()
-    this.validateLaunch({ ...c.launch, startup_id: randomUUID(), unit: 'unused.service' }, false)
-    this.record = structuredClone(journal.initial)
-    const r = this.record
-    if (!r || Object.keys(r).sort().join(',') !== 'baseline_id,birth,instance_id,launch,phase,uid,version' || r.version !== 1
-      || r.baseline_id !== c.baseline_id || r.instance_id !== c.instance_id || r.uid !== a.uid
-      || !['idle', 'starting', 'running', 'stopping'].includes(r.phase)
-      || (r.phase === 'idle' ? r.launch !== null || r.birth !== null : r.launch === null)
-      || ['running', 'stopping'].includes(r.phase) && !r.birth) unavailable()
-    if (r.launch) {
-      this.validateLaunch(r.launch)
-      if (!isDeepStrictEqual({ parent: r.launch.parent, parent_identity: r.launch.parent_identity, limits: r.launch.limits }, c.launch)) unavailable()
-    }
-    if (r.birth) {
-      const b = r.birth, process = b.controller
-      if (Object.keys(b).sort().join(',') !== 'cgroup_path,controller,identity,instance_id,limits,startup_id,uid,unit'
-        || b.instance_id !== c.instance_id || b.uid !== a.uid || b.unit !== r.launch!.unit
-        || b.startup_id !== r.launch!.startup_id || b.cgroup_path !== r.launch!.parent.cgroup_path + '/' + r.launch!.unit
-        || !b.limits || Object.keys(b.limits).sort().join(',') !== 'memory_bytes,nano_cpus,pids'
-        || (['memory_bytes', 'pids', 'nano_cpus'] as const).some(key => b.limits[key] !== r.launch!.limits[key])
-        || copyLinuxResourceIdentity(b.identity).boot_id !== r.launch!.parent_identity.boot_id
-        || !process || Object.keys(process).sort().join(',') !== 'executable,owner,parent,pid,started' || !positive(process.pid)
-        || process.parent !== 1 || process.owner !== String(a.uid) || process.executable !== c.node
-        || typeof process.started !== 'string' || !process.started || process.started.length > 4096) unavailable()
-    }
+    assertExecutionManagedCoreLaunch({ ...c.launch, startup_id: randomUUID(), unit: 'unused.service' }, false)
+    this.record = copyExecutionManagedCoreRecord(journal.initial, {
+      baseline_id: c.baseline_id, instance_id: c.instance_id, uid: a.uid,
+      parent: c.launch.parent, identity: c.launch.parent_identity,
+    }, c.node)
     dependencies.assertOwner()
   }
 
@@ -264,17 +245,6 @@ export class LinuxExecutionManagedCoreLauncher {
     } finally { this.busy = false }
   }
 
-  private validateLaunch(value: LinuxExecutionManagedCoreLaunch, named = true): void {
-    const p = value?.parent, l = value?.limits
-    if (!value || Object.keys(value).sort().join(',') !== 'limits,parent,parent_identity,startup_id,unit' || !controlUuid(value.startup_id)
-      || named && value.unit !== 'crabot-core-' + value.startup_id.replace(/-/g, '') + '.service'
-      || !p || Object.keys(p).sort().join(',') !== 'cgroup_path,memory_bytes,nano_cpus,parent,pids'
-      || !canonical(p.cgroup_path) || !/^[A-Za-z0-9_-]{1,220}\.slice$/.test(p.parent) || path.basename(p.cgroup_path) !== p.parent
-      || !l || Object.keys(l).sort().join(',') !== 'memory_bytes,nano_cpus,pids' || !Object.values(l).every(positive)
-      || ![p.memory_bytes, p.nano_cpus, p.pids].every(positive) || l.nano_cpus < 10000000 || l.nano_cpus % 10000 !== 0
-      || l.memory_bytes !== p.memory_bytes || l.pids !== p.pids || l.nano_cpus !== p.nano_cpus) return unavailable()
-    copyLinuxResourceIdentity(value.parent_identity)
-  }
   private collected(birth: LinuxExecutionManagedCoreBirth, actual: Map<string, string>): boolean {
     return actual.get('Job') === '' && actual.get('LoadState') === 'not-found' && actual.get('MainPID') === '0' && actual.get('ControlGroup') === ''
       && read('/proc/sys/kernel/random/boot_id', 64) === birth.identity.boot_id

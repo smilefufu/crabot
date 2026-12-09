@@ -69,6 +69,15 @@ P119 关键证据还包括 `linux-arm64-p119-paired-early-start-diagnostics-2026
 
 本轮还只读核对了 Engine hooks 的实际装配：Builtin Worker 只注册固定内部 handler，子 Agent 追加固定内部 handler；普通命令 hook 的宿主 spawn 前有 system 拒绝门禁，尚无受管执行资格。不通过给测试额外注册任意命令来声称正式入口已支持，也不把它与外部 Codex/Claude 原生 hooks 混为一项。证据为 `linux-arm64-p119-hook-registration-readonly-review-20261209.json`。
 
+## 12 月 9 日 P120 和旧账来源进展
+
+- P120 的干净输入为 `a3d1b42716c4a4bcfa2acaec92b8a08214e45d55`，包位于 `/Volumes/CrabotP118Fresh/crabot-p120-p66pp73g/`；seal `95b3d762fa3ff2be01630ae76e5cc56c23f13f8a30221b525f256ec657f5c83c`，包 SHA-256 `c0ab6099bd07053c7e5d37201f89cc4472b5ee25a83252a463817f2b663bbe61`，1,737,693,494 字节。32,972 项清单和三个 ARM64 入口已独立核验，不能因包生成而报告实机链路通过。
+- 构建客体日志有输出校验、退出 0 和 kernel power down；宿主 launcher 未确认预期关机回调，按失败保存，未篡改原日志。独立验证见 `linux-arm64-p120-source-package-proof-20261209.json`。构建脚本目录 `/private/tmp/crabot-p120-arm64.gm31tk79`，原 VM 系统盘一直只读。
+- 两轮正式 VM 输入在 evidence 同级 `input/p120-arm64-formal.m3aek6wy` 和 `input/p120-arm64-formal.qitvt8t3`。首轮夹具早读 status 退出，未升级；第二轮标准暂存触发宿主 pressure=2 后由原保护停止，无新增 swap、正常关机。两份 qcow 写层先按完整原字节重建校验，再释放 RAM 副本；配方和 literals.gz 位于各自 `stopped-cow-recovery/`。basis 是上面的精确 P120 包，已有 evidence 目录同名物理磁盘副本并复核摘要。用 `input/restore-p120-trial-cow-20261209.py <恢复目录> --basis <物理包路径>` 已再次核验两份完整重建；默认只核验，输出须显式指定新物理磁盘文件且保留 40 GiB。原 RAM 包仍保留，新增的 `/Volumes/CrabotP120QA`（16 GiB）已安全卸载；原 P119 donor 不变。
+- 当前实机不足以继续标准完整暂存；计入本轮包和恢复材料后物理可用约 42 GiB，建议可用达到约 55 GiB（再腾约 14 GiB），且需先复查 pressure=1、无新增 swap。不要再次用大量 RAM 写层绕过宿主余量，也不要提高原健康期限或撤销保护。
+- 资源恢复前继续已获批准的旧实例显式结算。第一步 `execution-prior-boot-source.ts` 只读取原 SQL 并核对原身份、资源集合及域/承诺/租约对应；不证明退出、不清理或发布。`execution-managed-core-record.ts` 抽出原启动器的纯校验，避免另造启动器所有者；当前仍未接任何 recover RPC 或 CLI。新增 21 项、6 组 122 项和 65 组 1,303 项通过，Node 22 类型检查与构建通过。尚需固定 Root peer 权限及同实例互斥、原创建收据/boot 库存与实际退出、非强制精确移除、SQL 原子结算和内存同步、原设施复验及正式包验收。
+- docs `6236318` 已直接推 main，先记录已批准的显式结算边界及调整后的实现顺序，普通参考副本已同步。System 0.1.17 / Control 0.1.76。内部结算证明的确切存储字段与 wire 类型尚未引入；实现时要先在对应正式契约定义，不要擅自给普通 add/stop 赋予旧域清理权，也不要增加新 SQL kind 而忽略现有 schema 2 的 CHECK 约束。
+
 ## Linux x64 原生资格进度
 
 - 当前有 P09 Linux x64 发行包和仿真客机组装证明，但那不是原生 AMD64 实机验收。
