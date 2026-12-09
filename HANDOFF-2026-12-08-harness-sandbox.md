@@ -6,7 +6,7 @@
 
 - 工作树：`/private/tmp/crabot-harness-sandbox-admin-20261208`
 - 分支：`feat/harness-sandbox-admin-20261203`
-- 本轮 15 秒修复前 HEAD：`bcd9bf63`；后续以实际 git 日志核对。
+- 执行保护源码检查点：`c6552547`；后续以实际 git 日志核对，文档更新不等于新正式包验收。
 - 当前包含已确认首次保护等待、共享恢复及显式旧实例结算源码；新正式包验收仍待完成，继续前读取实际 git 状态。
 - 最近已合入 `origin/main`：`5ccf9fb6a9b6c0f898492a7e7e3aff399b81b902`，合入点 `93650e56` 无冲突；继续前重新核对远端。
 
@@ -51,7 +51,7 @@ P119 的大部分 Linux ARM64 验收已通过，包括正式初始化、整机�
 
 1. 用户 2026-12-09 已确认首次模块 15 秒方案及其它待确认推荐项；八份方案的确认记录和 Module Manager 0.2.12 已由独立文档工作树发布，docs main `f1456e4`。不再重复索取这些确认。
 2. 首次派发前等待已实现，只覆盖固定 Agent、Memory。新增 21 项通过，相邻六组共 93 项通过、1 项平台跳过，Core 类型检查和构建通过；尚未做含修复的新正式包 VM 验收。见 `linux-system-initial-module-protection-wait-source-20261209.json`。
-3. 已确认的开机自启/管理员互斥已完成源码接入，真实跨进程锁与临时管理员作业验证通过，Core 122 项及 CLI 29 项通过。正式包待复验；早期退出诊断也已完成源码和 61 项定向验证，正式协议为 System 0.1.15 / Control 0.1.74，旧数据格式不变；新包实机待验。共享开机中断续作也已完成源码，见 `linux-system-interrupted-shared-boot-source-20261209.json`；Core 联合 1,281 项、最终定向 43 项及 CLI 137 项通过。先合包本次四项已完成修复取得真实 VM 反馈，旧开机实例显式结算仍待实施。先更新相应正式协议，再补回归和代码；原故障证据与账本保持，不通过删除记录解锁。
+3. 已确认的开机自启/管理员互斥、早期退出诊断、共享开机中断续作和旧实例显式结算均已接入源码；当前正式协议为 System 0.1.18 / Control 0.1.77。原故障证据与账本保持，不通过删除记录解锁。源码联调及新包前置条件见下方「12 月 9 日 P120 和旧账来源进展」，实机验收仍待新正式包。
 4. 原在途响应专项第五轮完整通过，前四轮失败仍保留。第三轮的短暂 BACKEND_UNAVAILABLE 后模块停止是本次等待修复的来源；具体后端子检查仍未知。原 CLI 90 秒健康期限及资源保护不变。
 5. P119 独立副本已通过真实有头 Chrome、桌面点击、文件交接及真实资源硬限额；不等于原 SOURCE_UNSETTLED 故障现场已恢复。先合并当前已确认修复，再用新正式 ARM64 包重现原故障与恢复。完整链路前不提产品 PR。
 
@@ -77,9 +77,10 @@ P119 关键证据还包括 `linux-arm64-p119-paired-early-start-diagnostics-2026
 - 当前实机不足以继续标准完整暂存；计入本轮包和恢复材料后物理可用约 42 GiB，建议可用达到约 55 GiB（再腾约 14 GiB），且需先复查 pressure=1、无新增 swap。不要再次用大量 RAM 写层绕过宿主余量，也不要提高原健康期限或撤销保护。
 - 旧实例显式恢复已完整接入源码工厂：`ExecutionPriorBootInstanceRecovery` 与原 Startup Root-only、同 UID busy 和维护检查组合；所有旧对象只按原完整 ID、非强制精确移除。固定 `/var/lib/crabot-execution/prior-boot-instances/u<uid>.json` 上限 1 MiB，current/previous 有界，保存原完整 SQL/对象/native 来源；对象逐一派发/消失，SQL committing 后只核原提交。清理跨 boot 时保留原目标与进度、重新核同一发行/profile/原账/原私有计划与当前库存，当前 native 退出重验，最终完成证明绑定实际提交 boot。原 SQL 及内存账本/域耦合发布后才唤醒容量；同一完成证明桥接旧来源进入原设施复验，普通 add/stop 不增权，修复不启动 Core/旧业务。重复请求保持后来的 Core 与新 C。71 组 1,548 项、CLI 50 项、Node 22 构建及编译后加载通过；原 Core 空闲/保留出生、部分删除/丢响应、连续两次 boot 续作、已派发 SQL 未证不得重写、完成后的下一次正常恢复等均为源码联调。真实 SQLite/文件，受控引擎/native，模拟 boot；正式 VM/真实 Git/硬限额仍待新包验收。见 `linux-system-prior-boot-installed-root-recovery-source-20261209.json`。上一个本地组件检查点 `f59e9754`。
 - 继续复查发现 P120 的 Python `_retained_boot_ids` 仍硬拒绝 v2。已在实际策略代码先复现，再只兼容已批准的 v2 当前库存投影；完整来源和中断资格由原 Node boot journal 验证，本消费者仍核实际 peer、当前 binding/操作/库存摘要/数量和 server 阶段。29 项策略及固定原始上游的 12 项补丁回归通过；新包必须重新从原始上游生成 Server 补丁及其摘要标记，不能复用旧 `.execution-runtime/server` 的标记。真实 VM 两种中断及后续普通开机仍待新包验证。见 `linux-system-boot-v2-python-inventory-source-20261209.json`。固定原始上游可用 `/input/p109-arm64-desktop.HjHfDEVs/upstream-pinned-for-regressions/OpenSandbox-release-1.2.1`（相对于验收根目录），其 11 项补丁输入已 check；官方原归档仍在 `downloads/opensandbox-release-1.2.1-official-20261129.tar.gz`。
+- 已从官方原归档（SHA `8fa82c0b…ead2`）独立提取 155 份、1,521,593 字节 Server 源码，原始检查后应用当前补丁，再核完整 11 项标记和原源码未变。新输入在 `/private/tmp/crabot-p121-backend-input-ja2pccx6`，`opensandbox-fresh-patched-server.tar.gz` 为 339,038 字节，SHA `de70aee710fde30db6746738489e3d38c857375baa7b4599f37782e51620dae3`，全部归档成员已读回。adapter SHA `c137931cd6ad489e3755f3f35de8b4592d191344de92baf8771a1fb087b3f653`、policy SHA `49cd74de02095d9ed1a61c86c9593b7faa690f144c99a4f93a020a57d4d55f15`，来源为干净执行源码检查点 `c6552547`。该包仅是下一 ARM64 发行的 Server 源输入；原生 `.execution-runtime` 重建、完整封包和 VM 仍未验收，不手填旧 runtime 的 ready 指纹。证据 `linux-arm64-p121-fresh-backend-source-input-20261209.json`。
 
 
-- 最新宿主只读采样：43,298,920 KiB（约 41.3 GiB）可用，pressure=2、swapouts=7813738；距约 55 GiB 目标约差 14 GiB。未启新 Linux VM；Windows UTM 的 QEMULauncher PID 89275 仍在运行（只读进程名/RSS，未读参数）。继续正式组装前复查正常压力与余量，不能用 RAM 大写层绕过保护。
+- Windows 原生实测后已请求正常关机，CUA 启动按钮和 CLI `stopped` 均确认停止，原 QEMULauncher 已退出。宿主采样 43,078,932 KiB（约 41.1 GiB）可用，pressure=2、swapouts=7813738；距约 55 GiB 目标约差 14 GiB。未启新 Linux VM。继续正式组装前复查正常压力与余量，不能用 RAM 大写层绕过保护。见 `windows-utm/36-native-qualification-handoff-20261209.json`。
 
 ## Linux x64 原生资格进度
 
@@ -91,14 +92,15 @@ P119 关键证据还包括 `linux-arm64-p119-paired-early-start-diagnostics-2026
 - 草稿 Release `473825419` 保持未发布；27 个分块和清单已实际上传，远端大小及 SHA-256 全部匹配。凭据仅用于宿主下载步骤，10 项传输/组装检查通过。临时分支 `936bef8e` 的 CI `48177274573` 已完成原生 KVM 正式安装基线：15 步、227.822 秒、五项固定服务实际硬限额、正常关机；产品 x64 资格门禁仍关闭，双实例 MCP/重启/额度验收继续。首轮 `48176365867` 在下载连接断开，未安装；有限 GET 重试修复后 13 项传输检查通过。新证据 `linux-x64-p09-native-formal-install-20261209.json`。证据 `linux-x64-p09-authorized-draft-upload-20261209.json`，不能把上传或 CI 触发当业务验收。
 - 原生业务仍须按正式时限运行 Linux system 安装、整机恢复、管理员批量启动、真实双实例 Git、管理后台故障恢复、退出回收及额度复用。不得用 ARM 主机上的 x64 CPU 仿真代替。
 
-相关记录：`PROGRESS.md` 第 382 行起；证据 `linux-x64-p09-p119-package-proof-20261208.json`、`linux-x64-p09-native-host-preflight-targets-20261208.json`。当前宿主最近实测 `/System/Volumes/Data` 可用约 49 GiB，但这是本交接时刻的读数；执行前重新测量。历史试验最低保护线为 40 GiB，并同时检查内存压力。
+相关记录：`PROGRESS.md`；证据 `linux-x64-p09-p119-package-proof-20261208.json`、`linux-x64-p09-native-host-preflight-targets-20261208.json`。最新宿主资源见上方，执行前重新测量。历史试验最低保护线为 40 GiB，并同时检查内存压力。
 
 ## 跨平台和 user mode 后续
 
 - Linux user mode：已完成真实 cgroup v2 / systemd 用户管理器限额前置验证，以及 Polkit 原生本人认证挑战验证；正式 Crabot 本机设置服务、管理后台关闭入口和完整 Core→Agent→MCP 仍未接通。方案已于 2026-12-09 确认：`2026-12-06-linux-user-sandbox-integration-design.md`。
 - macOS user mode：已完成 Virtualization.framework 私有 Linux 客体、文件协作和资源采样原型；不是正式产品集成。方案已于 2026-12-09 确认：`2026-12-06-macos-user-sandbox-integration-design.md`。
-- Windows：现有 UTM 测试 VM 是 ARM64 Windows 11，用于 MXC/Job 的原生 API 和 GUI 验收；不等于 x64。P117 只读介质与验收材料已备好，Guest Agent 不可用，必要时通过 UTM GUI 登录。尚未完成正式包端到端验收。
-- Windows 用户已完成 UTM 登录，CUA 实际确认进入桌面。`utmctl exec` 正文仍为 OSStatus -2700、Guest Agent 未运行或未安装，外层 0 不能记作命令成功。无需再次要求登录，继续通过 GUI 与原 P117 只读介质完成本机原生测试；原 `36` 登录前记录保留。
+- Windows：指定 ARM64 Windows 11 Home 26H2 / 26300.9974 的原生 Job 首轮实测通过。原桌面 UAC=0，管理员令牌被测试拒绝；通过系统自带 Basic User 子进程运行原夹具，管理员成员和 SYSTEM 均 false。限制组 512 MiB 拒绝额外 512 MiB 提交、2 进程拒绝第三进程，CPU 1250 在 4 vCPU 下约 0.46 个核；768 MiB/3 进程/CPU 10000 对照约 0.99 核且两正例通过。两组限额读回一致、Job 活动进程 0、原进程退出。报告原件在 `C:\CrabotQualification\job-limits-arm64-20261206\job-limits-result.json`，SHA `5f79fb2b0302a189856abcb2567842476286662a0213918281e22fa78fe544c1`。证据 `windows-utm/34-job-effective-limits-native-20261209.json`，不等于 MXC 或产品 user mode 通过。
+- MXC 实际 Node 进程树失败：probe 为 base-container，真实 Node 弹出 `0xc0000142`，未达到 ready/取消，原清理报告 rootProcessExited=false 保持，不能拿 Job active=0 抵消。后续 `Get-Process -Id 3512`、Node 和 MXC CLI 查询均不存在；同一基本用户令牌直接运行光盘固定 Node 返回 v22.22.3。SessionId=1，上游 #1465 的非交互同码报告不构成同因证明。原 UI、网络、文件、DACL 策略不变，未重跑或放宽。原件在 `C:\CrabotQualification\g3-node-tree-arm64-20261206-p02\Control`：g3-result SHA `b98d4a88fc12c391f9ce5c2411ef368d3bef75b15286c218c18357f080f4dd38`，workload-process SHA `cad3fa45609d030d3c3d3a61b1b1fd98e72f5d54c36854f9fa32b81f0724950f`。证据 `windows-utm/35-mxc-node-tree-native-failure-20261209.json`；正式业务/GUI/x64 继续未资格。
+- Windows 测试机已正常关机并实读 `stopped`；原磁盘、快照、介质和失败原件保留，Guest Agent 仍不可用。下次需要开机时由测试安排决定，不能把此前登录状态或本次关机前数据写成当前仍在登录/等待登录。证据 `windows-utm/36-native-qualification-handoff-20261209.json`。
 - 外部 Worker 仍未取得完整准入。固定执行器和受管 Codex 会话的分项通过，不等于正式 Worker 可用。`2026-12-05-managed-codex-human-approval-design.md` 已于 2026-12-09 确认，正式接入和验收待完成，不能从 Manager 的 `respond_to_worker_ui` 推定人类授权，也不能据材料齐备开放当前 `EXECUTION_POLICY_UNSUPPORTED` 门禁。
 - 开源 OpenSandbox 仍是已选底座；Crabot 自有受限 Root 控制服务负责 system mode 身份、资源总账和准入。保持此前确认的本地管理边界，不把本轮扩大到无关管理网络或存储迁移。
 
