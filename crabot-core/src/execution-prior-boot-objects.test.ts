@@ -1,0 +1,225 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { createHash } from 'node:crypto'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { PrivateExecutionJournal } from './private-execution-journal.js'
+import { readExecutionPriorBootObjects } from './execution-prior-boot-objects.js'
+import type { OpenSandboxExecutionPlan } from './execution-opensandbox-types.js'
+
+type Input = Parameters<typeof readExecutionPriorBootObjects>[0]
+const oldBoot = '11111111-1111-4111-8111-111111111111'
+const previousBoot = '22222222-2222-4222-8222-222222222222'
+const boot = '33333333-3333-4333-8333-333333333333'
+const operation = '44444444-4444-4444-8444-444444444444'
+const domainId = '55555555-5555-4555-8555-555555555555'
+const sandboxId = '66666666-6666-4666-8666-666666666666'
+const baselineId = '77777777-7777-4777-8777-777777777777'
+const instanceId = 'a'.repeat(64), coreId = 'b'.repeat(64)
+const workId = 'c'.repeat(64), auxiliaryId = 'd'.repeat(64)
+const hash = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex')
+const roots: string[] = []
+afterEach(() => { for (const directory of roots.splice(0)) fs.rmSync(directory, { recursive: true, force: true }) })
+
+function fixture() {
+  const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'crabot-prior-boot-objects-')))
+  fs.chmodSync(directory, 0o700);roots.push(directory)
+  const owner = { instance_id: instanceId, runtime_id: 'original-runtime' }, commitment = 'original-commitment'
+  const parent = { parent: 'original-slot.slice', cgroup_path: '/crabot.slice/original-slot.slice',
+    memory_bytes: 2097152, pids: 48, nano_cpus: 500000000 }
+  const unit = 'original-slot-' + domainId.replace(/-/g, '')
+  const role = (name: string) => ({ parent: unit + '-' + name + '.slice',
+    cgroup_path: parent.cgroup_path + '/' + unit + '.slice/' + unit + '-' + name + '.slice',
+    memory_bytes: 1048576, pids: 24, nano_cpus: 250000000 })
+  const plan: OpenSandboxExecutionPlan = { version: 1, domain_id: domainId, owner, execution_id: 'git', commitment_id: commitment,
+    workload_uid: 62179, workload_gid: 62179, roles: { work: role('work'), auxiliary: role('auxiliary') },
+    request_json: JSON.stringify({ image: { uri: 'sha256:' + '1'.repeat(64) }, env: { CRABOT_BRIDGE_TOKEN: 'private-plan-token' } }) }
+  const domain: Input['source']['domains'][number] = { domain_id: domainId, owner, execution_id: 'git', commitment_id: commitment,
+    sandbox_id: sandboxId, state: 'ready', stop_requested: false }
+  const backend = { boot_id: oldBoot, core_id: coreId, server_pid: 1701, server_start_ticks: '1729' }
+  const identity = { domain_id: domainId, owner, execution_id: 'git', commitment_id: commitment, plan_sha256: hash(JSON.stringify(plan) + '\n') }
+  const creation = { version: 2, ...identity, phase: 'dispatching', backend }
+  const receipt = { version: 1, ...identity, backend, state: 'created', sandbox_id: sandboxId, reason_code: null }
+  const planFile = 'domain-' + domainId + '.json', creationFile = 'creation-' + domainId + '.json', receiptFile = 'create-receipt-' + domainId + '.json'
+  for (const [file, value] of [[planFile, plan], [creationFile, creation], [receiptFile, receipt]] as const) {
+    PrivateExecutionJournal.initialize(directory, file, value)
+  }
+  const egressImage = 'sha256:' + '2'.repeat(64)
+  const object = (id: string, auxiliary: boolean) => {
+    const limit = plan.roles[auxiliary ? 'auxiliary' : 'work']
+    return { Id: id, Image: auxiliary ? egressImage : 'sha256:' + '1'.repeat(64),
+      Config: { Env: ['SENSITIVE_ENV=private-engine-env'], Labels: { 'crabot.domain_id': domainId, 'crabot.instance_id': instanceId,
+        'crabot.runtime_id': owner.runtime_id, 'crabot.commitment_id': commitment, 'crabot.plan_sha256': identity.plan_sha256,
+        [auxiliary ? 'opensandbox.io/egress-sidecar-for' : 'opensandbox.io/id']: sandboxId, arbitrary: 'private-label' } },
+      State: { Status: 'exited', Running: false, Pid: 0, Restarting: false, Paused: false, Dead: false, Error: 'private-engine-error' },
+      HostConfig: { Privileged: false, CgroupParent: limit.parent, Memory: limit.memory_bytes, MemorySwap: limit.memory_bytes,
+        NanoCpus: limit.nano_cpus, PidsLimit: limit.pids, RestartPolicy: { Name: 'no', MaximumRetryCount: 0 } } }
+  }
+  const objects = [object(workId, false), object(auxiliaryId, true)]
+  const identityNative = { boot_id: oldBoot, cgroup_inode: '500', invocation_id: 'e'.repeat(32) }
+  const source: Input['source'] = { source_boot_id: oldBoot,
+    control: { baseline_id: '88888888-8888-4888-8888-888888888888', instance_id: instanceId, uid: 62179, parent, identity: identityNative },
+    domains: [domain], commitments: [{ commitment_id: commitment, owner, execution_id: 'git', state: 'committed', resources: { memory_bytes: 2097152, pids: 48 } }],
+    work_slots: [{ baseline_id: baselineId, instance_id: instanceId, parent, identity: identityNative, lease: {
+      lease_id: '99999999-9999-4999-8999-999999999999', domain_id: domainId, owner, execution_id: 'git', commitment_id: commitment,
+      resources: { memory_bytes: 2097152, pids: 48 }, state: 'assigned', resource_floor: null } }] }
+  const context = { operation_id: operation, binding: { boot_id: boot, core_id: coreId, profile_sha256: 'f'.repeat(64) }, source_boot_id: previousBoot }
+  const inventory = { version: 1, binding: structuredClone(context.binding), operation_id: operation, object_ids: [workId, auxiliaryId, 'e'.repeat(64)] }
+  const platform = { containers: vi.fn(async () => [{ Id: workId }, { Id: auxiliaryId }]),
+    sandboxContainers: vi.fn(async () => [{ Id: auxiliaryId }, { Id: workId }]),
+    container: vi.fn(async (id: string) => objects.find(row => row.Id === id) ?? null) }
+  const bytes = Buffer.from(JSON.stringify(inventory) + '\n')
+  const input: Input = { source, context, plans: directory, egressImage, account: { uid: 62179, gid: 62179 },
+    inventory: bytes, inventory_sha256: hash(bytes), platform, assertCurrent: vi.fn() }
+  const changeFile = (file: string, update: (value: any) => void) => {
+    const value = JSON.parse(fs.readFileSync(path.join(directory, file), 'utf8'));update(value)
+    fs.writeFileSync(path.join(directory, file), JSON.stringify(value) + '\n')
+  }
+  const files = () => fs.readdirSync(directory).sort().map(file => [file, hash(fs.readFileSync(path.join(directory, file)))])
+  const replaceInventory = () => { input.inventory = Buffer.from(JSON.stringify(inventory) + '\n');input.inventory_sha256 = hash(input.inventory) }
+  return { input, source, platform, objects, inventory, changeFile, files, replaceInventory, planFile, creationFile, receiptFile }
+}
+
+describe('prior-boot original container ownership reader', () => {
+  it('proves both original stopped roles even when their boot predates the previous shared boot', async () => {
+    const f = fixture(), files = f.files(), source = structuredClone(f.source), objects = structuredClone(f.objects)
+    const proof = await readExecutionPriorBootObjects(f.input)
+    expect(proof.boot_inventory_sha256).toBe(f.input.inventory_sha256)
+    expect(proof.domains).toHaveLength(1)
+    expect(proof.domains[0].creation).toMatchObject({ phase: 'dispatching', backend: { boot_id: oldBoot } })
+    expect(proof.domains[0].receipt).toMatchObject({ state: 'created', sandbox_id: sandboxId })
+    expect(proof.domains[0].objects.map(row => row.id)).toEqual([workId, auxiliaryId])
+    expect(f.files()).toEqual(files);expect(f.source).toEqual(source);expect(f.objects).toEqual(objects)
+    expect(proof).not.toHaveProperty('settled');expect(proof).not.toHaveProperty('exit_verified')
+  })
+
+  it('omits engine environments, arbitrary labels, errors and the original plan request from proof', async () => {
+    const proof = JSON.stringify(await readExecutionPriorBootObjects(fixture().input))
+    for (const secret of ['private-plan-token', 'private-engine-env', 'private-label', 'private-engine-error', 'request_json', 'Config']) {
+      expect(proof).not.toContain(secret)
+    }
+  })
+
+  it.each(['hash', 'boot', 'operation', 'profile', 'duplicate', 'short_id', 'extra_key', 'missing_target', 'oversized'] as const)(
+    'rejects untrusted boot inventory: %s before engine queries', async issue => {
+      const f = fixture()
+      if (issue === 'boot') f.inventory.binding.boot_id = oldBoot
+      if (issue === 'operation') f.inventory.operation_id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+      if (issue === 'profile') f.inventory.binding.profile_sha256 = '0'.repeat(64)
+      if (issue === 'duplicate') f.inventory.object_ids.push(workId)
+      if (issue === 'short_id') f.inventory.object_ids[0] = workId.slice(0, 12)
+      if (issue === 'extra_key') Object.assign(f.inventory, { prepared: true })
+      if (issue === 'missing_target') f.inventory.object_ids.shift()
+      f.replaceInventory()
+      if (issue === 'hash') f.input.inventory_sha256 = '0'.repeat(64)
+      if (issue === 'oversized') { f.input.inventory = Buffer.alloc(1048577);f.input.inventory_sha256 = hash(f.input.inventory) }
+      await expect(readExecutionPriorBootObjects(f.input)).rejects.toThrow('OUTCOME_UNKNOWN')
+      expect(f.platform.container).not.toHaveBeenCalled()
+      if (issue !== 'missing_target') expect(f.platform.containers).not.toHaveBeenCalled()
+    })
+
+  it.each(['uid', 'gid', 'source_boot', 'creation_core', 'creation_phase', 'receipt_boot', 'receipt_state', 'receipt_sandbox', 'plan'] as const)(
+    'refuses mismatched original %s without changing files or querying the engine', async issue => {
+      const f = fixture()
+      if (issue === 'uid') f.input.account.uid++
+      if (issue === 'gid') f.input.account.gid++
+      if (issue === 'source_boot') f.changeFile(f.creationFile, value => { value.backend.boot_id = previousBoot })
+      if (issue === 'creation_core') f.changeFile(f.creationFile, value => { value.backend.core_id = '0'.repeat(64) })
+      if (issue === 'creation_phase') f.changeFile(f.creationFile, value => { value.phase = 'prepared' })
+      if (issue === 'receipt_boot') f.changeFile(f.receiptFile, value => { value.backend.boot_id = previousBoot })
+      if (issue === 'receipt_state') f.changeFile(f.receiptFile, value => { value.state = 'accepted' })
+      if (issue === 'receipt_sandbox') f.changeFile(f.receiptFile, value => { value.sandbox_id = operation })
+      if (issue === 'plan') f.changeFile(f.planFile, value => { value.roles.work.memory_bytes++ })
+      const before = f.files()
+      await expect(readExecutionPriorBootObjects(f.input)).rejects.toThrow('OUTCOME_UNKNOWN')
+      expect(f.files()).toEqual(before);expect(f.platform.containers).not.toHaveBeenCalled()
+    })
+
+  it('does not accept missing creation receipt or inspect 404 as an exit proof', async () => {
+    const missingReceipt = fixture()
+    fs.unlinkSync(path.join(missingReceipt.input.plans, missingReceipt.receiptFile))
+    await expect(readExecutionPriorBootObjects(missingReceipt.input)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(missingReceipt.platform.container).not.toHaveBeenCalled()
+    const missingObject = fixture();missingObject.platform.container.mockResolvedValueOnce(null)
+    await expect(readExecutionPriorBootObjects(missingObject.input)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(missingObject.platform.container).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['version', 'extra_key', 'unlimited_work', 'excess_cpu'] as const)(
+    'requires supported bounded plan semantics even when original receipt hashes match: %s', async issue => {
+      const f = fixture()
+      f.changeFile(f.planFile, value => {
+        if (issue === 'version') value.version = 2
+        if (issue === 'extra_key') value.unknown = true
+        if (issue === 'unlimited_work') { value.roles.work.memory_bytes = 0;value.roles.auxiliary.memory_bytes = 2097152 }
+        if (issue === 'excess_cpu') value.roles.work.nano_cpus = 1000000000
+      })
+      const sha = hash(fs.readFileSync(path.join(f.input.plans, f.planFile)))
+      for (const file of [f.creationFile, f.receiptFile]) f.changeFile(file, value => { value.plan_sha256 = sha })
+      for (const object of f.objects) object.Config.Labels['crabot.plan_sha256'] = sha
+      await expect(readExecutionPriorBootObjects(f.input)).rejects.toThrow('OUTCOME_UNKNOWN')
+      expect(f.platform.containers).not.toHaveBeenCalled()
+    })
+
+  it.each(['missing_role', 'duplicate_id', 'short_id', 'different_lists', 'duplicate_role'] as const)(
+    'rejects incomplete or conflicting original engine listings: %s', async issue => {
+      const f = fixture()
+      if (issue === 'missing_role') f.platform.containers.mockResolvedValueOnce([{ Id: workId }])
+      if (issue === 'duplicate_id') f.platform.containers.mockResolvedValueOnce([{ Id: workId }, { Id: workId }])
+      if (issue === 'short_id') f.platform.containers.mockResolvedValueOnce([{ Id: workId.slice(0, 12) }, { Id: auxiliaryId }])
+      if (issue === 'different_lists') f.platform.sandboxContainers.mockResolvedValueOnce([{ Id: workId }, { Id: 'e'.repeat(64) }])
+      if (issue === 'duplicate_role') {
+        Object.assign(f.objects[1].Config.Labels, f.objects[0].Config.Labels)
+        delete f.objects[1].Config.Labels['opensandbox.io/egress-sidecar-for']
+      }
+      await expect(readExecutionPriorBootObjects(f.input)).rejects.toThrow('OUTCOME_UNKNOWN')
+    })
+
+  it.each(['running', 'pid', 'paused', 'restarting', 'dead', 'status', 'missing_flag', 'restart_policy', 'restart_count',
+    'privileged', 'cgroup', 'memory', 'swap', 'cpu', 'pids', 'image', 'plan', 'runtime', 'inspect_id'] as const)(
+    'rejects unsafe or foreign inspect fact: %s and preserves the original input', async issue => {
+      const f = fixture(), object = f.objects[0]
+      if (issue === 'running') object.State.Running = true
+      if (issue === 'pid') object.State.Pid = 17
+      if (issue === 'paused') object.State.Paused = true
+      if (issue === 'restarting') object.State.Restarting = true
+      if (issue === 'dead') object.State.Dead = true
+      if (issue === 'status') object.State.Status = 'removing'
+      if (issue === 'missing_flag') delete (object.State as Partial<typeof object.State>).Paused
+      if (issue === 'restart_policy') object.HostConfig.RestartPolicy.Name = 'always'
+      if (issue === 'restart_count') object.HostConfig.RestartPolicy.MaximumRetryCount = 1
+      if (issue === 'privileged') object.HostConfig.Privileged = true
+      if (issue === 'cgroup') object.HostConfig.CgroupParent = 'unrelated.slice'
+      if (issue === 'memory') object.HostConfig.Memory++
+      if (issue === 'swap') object.HostConfig.MemorySwap++
+      if (issue === 'cpu') object.HostConfig.NanoCpus++
+      if (issue === 'pids') object.HostConfig.PidsLimit++
+      if (issue === 'image') object.Image = 'sha256:' + '0'.repeat(64)
+      if (issue === 'plan') object.Config.Labels['crabot.plan_sha256'] = '0'.repeat(64)
+      if (issue === 'runtime') object.Config.Labels['crabot.runtime_id'] = 'replacement-runtime'
+      if (issue === 'inspect_id') object.Id = 'e'.repeat(64)
+      const before = structuredClone(f.source)
+      await expect(readExecutionPriorBootObjects(f.input)).rejects.toThrow('OUTCOME_UNKNOWN')
+      expect(f.source).toEqual(before)
+    })
+
+  it.each(['domain', 'sandbox', 'inspect'] as const)('stops further queries when the original authority expires after %s', async stage => {
+    const f = fixture();let current = true
+    f.input.assertCurrent = () => { if (!current) throw new Error('original-authority-expired') }
+    const expire = async () => { current = false;return [{ Id: workId }, { Id: auxiliaryId }] }
+    if (stage === 'domain') f.platform.containers.mockImplementationOnce(expire)
+    if (stage === 'sandbox') f.platform.sandboxContainers.mockImplementationOnce(expire)
+    if (stage === 'inspect') f.platform.container.mockImplementationOnce(async () => { current = false;return f.objects[0] })
+    await expect(readExecutionPriorBootObjects(f.input)).rejects.toThrow('original-authority-expired')
+    if (stage === 'domain') expect(f.platform.sandboxContainers).not.toHaveBeenCalled()
+    expect(f.platform.container).toHaveBeenCalledTimes(stage === 'inspect' ? 1 : 0)
+  })
+
+  it.each(['planFile', 'creationFile', 'receiptFile'] as const)('refuses a changed original %s during engine inspection', async file => {
+    const f = fixture()
+    f.platform.container.mockImplementationOnce(async () => {
+      f.changeFile(f[file], value => { value.external_change = true });return f.objects[0]
+    })
+    await expect(readExecutionPriorBootObjects(f.input)).rejects.toThrow('OUTCOME_UNKNOWN')
+  })
+})
