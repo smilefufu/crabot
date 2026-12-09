@@ -608,7 +608,7 @@ def _retained_boot_ids():
     inventory = steps.get("backend_images") or {}
     ids = record.get("object_ids")
     if (set(record) != {"version", "binding", "operation_id", "object_ids"} or record["version"] != 1
-            or journal.get("version") != 1 or binding != current.get("binding")
+            or type(journal.get("version")) is not int or journal["version"] not in (1, 2) or binding != current.get("binding")
             or binding.get("boot_id") != peer["boot_id"] or binding.get("core_id") != peer["core_id"]
             or not _UUID.fullmatch(record.get("operation_id", "")) or record["operation_id"] != current.get("operation_id")
             or inventory.get("status") != "completed" or inventory.get("facts", {}).get("inventory_record_sha256") != digest

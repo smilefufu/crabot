@@ -283,6 +283,62 @@ class PolicyTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 policy._retained_boot_ids()
 
+    def interrupted_inventory(self, interrupted_step="uplink", server_phase="dispatching"):
+        steps = ["runtime_directories", "host_network", "platform_parent", "infrastructure_parent", "helpers_parent",
+                 "object_capacity", "security_policy", "anchor", "engine", "backend_images", "uplink", "server", "instances"]
+        identity = {"boot_id": DOMAINS[0], "core_id": "a" * 64, "profile_sha256": "b" * 64}
+        binding = lambda number: {**identity, "boot_id": f"80000000-0000-4000-8000-{number:012d}"}
+        previous = {"operation_id": "90000000-0000-4000-8000-000000000001", "binding": binding(1),
+                    "source_boot_id": binding(0)["boot_id"], "phase": "prepared",
+                    "steps": [{"step": step, "status": "completed", "facts": {"observed": True}} for step in steps]}
+        interrupted = {"operation_id": "90000000-0000-4000-8000-000000000002", "binding": binding(2),
+                       "source_boot_id": binding(1)["boot_id"], "phase": "recovering",
+                       "steps": [{"step": step, "status": "completed", "facts": {"observed": True}}
+                                 for step in steps[:steps.index(interrupted_step)]] + [{"step": interrupted_step, "status": "dispatching"}]}
+        interrupted["steps"][9]["facts"]["stopped_objects"] = 0
+        digest = "c" * 64
+        current = {"operation_id": DOMAINS[1], "binding": identity, "source_boot_id": binding(1)["boot_id"], "phase": "recovering",
+                   "steps": [{"step": step, "status": "completed", "facts": {"observed": True}} for step in steps[:11]]
+                            + [{"step": "server", "status": server_phase}]}
+        current["steps"][9]["facts"].update(stopped_objects=0, inventory_record_sha256=digest)
+        if server_phase == "completed": current["steps"][-1]["facts"] = {"observed": True}
+        journal = {"version": 2, "initial_install_sha256": "d" * 64, "previous": previous, "interrupted": interrupted, "current": current}
+        inventory = {"version": 1, "binding": identity, "operation_id": DOMAINS[1], "object_ids": []}
+        def read(file, maximum):
+            return (copy.deepcopy(inventory), digest) if str(file).endswith("/boot-inventory.json") else (copy.deepcopy(journal), "f" * 64)
+        return identity, journal, inventory, read
+
+    def test_v2_interrupted_recovery_reads_current_verified_inventory_without_restoring_old_work(self):
+        for interrupted in ("uplink", "server"):
+            for server_phase in ("dispatching", "completed"):
+                with self.subTest(interrupted=interrupted, server_phase=server_phase):
+                    identity, _, _, read = self.interrupted_inventory(interrupted, server_phase)
+                    containers = types.SimpleNamespace(list=Mock(return_value=[]))
+                    service = types.SimpleNamespace(docker_client=types.SimpleNamespace(containers=containers))
+                    with patch.object(policy, "_private_json", side_effect=read), patch.object(policy, "_creation_peer", return_value=identity):
+                        self.assertEqual(policy.verify_restore(service), [])
+                    containers.list.assert_called_once_with(all=True, ignore_removed=True)
+
+    def test_v2_current_inventory_still_rejects_changed_binding_receipt_and_unsupported_versions(self):
+        for issue in ("hash", "boot", "core", "operation", "count", "server", "unknown_version", "text_version", "boolean_version"):
+            with self.subTest(issue=issue):
+                identity, journal, inventory, read = self.interrupted_inventory()
+                current = journal["current"]
+                if issue == "hash": current["steps"][9]["facts"]["inventory_record_sha256"] = "e" * 64
+                if issue == "boot": current["binding"]["boot_id"] = "80000000-0000-4000-8000-000000000003"
+                if issue == "core": current["binding"]["core_id"] = "0" * 64
+                if issue == "operation": inventory["operation_id"] = DOMAINS[0]
+                if issue == "count": current["steps"][9]["facts"]["stopped_objects"] = 1
+                if issue == "server": current["steps"][-1]["status"] = "pending"
+                if issue == "unknown_version": journal["version"] = 3
+                if issue == "text_version": journal["version"] = "2"
+                if issue == "boolean_version": journal["version"] = True
+                peer = {**identity}
+                if issue == "boot": peer["boot_id"] = DOMAINS[0]
+                if issue == "core": peer["core_id"] = "a" * 64
+                with patch.object(policy, "_private_json", side_effect=read), patch.object(policy, "_creation_peer", return_value=peer):
+                    with self.assertRaises(RuntimeError): policy._retained_boot_ids()
+
     def test_security_log_and_actual_cgroup_readback_are_required(self):
         for change in [{"SecurityOpt": []}, {"CapAdd": ["SYS_ADMIN"]}, {"CapDrop": []}, {"LogConfig": {"Type": "json-file"}}]:
             container = self.container("a", DOMAINS[0]); container.attrs["HostConfig"].update(change)
