@@ -53,3 +53,12 @@ test('Windows install section replaces only fixed programs and launches GUI afte
   assert.match(source, /Function OpenCrabot[\s\S]*Exec '/)
   assert.doesNotMatch(source, /Nsis7z::Extract|APP_64_UNPACKED_SIZE\} \* 1024/)
 })
+
+test('Windows installer gates on Windows 10 2004 (Build 19041) and newer', async () => {
+  const source = await fs.readFile(new URL('../../scripts/desktop/windows-offline-installer.nsi', import.meta.url), 'utf8')
+  const init = source.slice(source.indexOf('Function .onInit'), source.indexOf('FunctionEnd'))
+  assert.match(init, /ReadRegStr \$0 HKLM "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion" "CurrentBuildNumber"/)
+  assert.match(init, /IntCmp \$0 19041 Supported Unsupported Supported/)
+  assert.ok(init.includes('Crabot 需要 Windows 10 (2004 / Build 19041) 或更新版本。'))
+  assert.doesNotMatch(init, /IntCmp \$0 22000/)
+})
