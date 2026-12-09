@@ -1,5 +1,18 @@
 # Crabot 项目进度
 
+### v2026.12.9.1 / 0.9.0-rc.3 桌面预览版（2026-12-09，Windows 10 2004+ 增量发包与官网同步）
+
+- [发布页](https://github.com/smilefufu/crabot/releases/tag/v2026.12.9.1)（标题：`Crabot v2026.12.9.1 (Desktop 0.9.0-rc.3 · Windows)`，`make_latest: false`；`Latest` 仍保持为 [v2026.12.4.1](https://github.com/smilefufu/crabot/releases/tag/v2026.12.4.1)），源码固定 `5ccf9fb6a9b6c0f898492a7e7e3aff399b81b902`（PR #285 放宽 Windows 安装器系统版本门禁至 Win10 2004 / Build 19041+；macOS/Linux 继续沿用 `v2026.12.7.1` / `v2026.12.4.1`）。
+- 附件共 3 个（Windows x64 安装包 + `.sha256` + [0.9.0-rc.3-verification.json](https://github.com/smilefufu/crabot/releases/download/v2026.12.9.1/0.9.0-rc.3-verification.json)）：
+  - `win`（`Crabot-0.9.0-rc.3-win-x64-offline-candidate.exe`，`553196732` B，sha256 `5f9d08215fa7d71f693fd3e15661a05701551d8ccd5ddddf102a4b296e81be52`）→ 原生 CI [48203417240](https://github.com/smilefufu/crabot/actions/runs/48203417240)（含实机 EXE 安装验证）通过；
+  - 归档校验 run [48206641806](https://github.com/smilefufu/crabot/actions/runs/48206641806) 通过；tag 触发的冗余 `release.yml`（[48206816124](https://github.com/smilefufu/crabot/actions/runs/48206816124)）已即时取消，发布编排保留在 `origin/release/verify-v2026.12.9.1`。
+- 国内镜像与官网下载页同步完成：安装包已上传 `cdn.wowpy.cn`（`https://cdn.wowpy.cn/teachFile/agents/tools/vong/20261209/3091990513ef4a4d.exe`）并完成全量 `553196732` B SHA-256 校验；`crab.vongcloud.com`（release `20261209-0.9.0-rc.3`）原子切流上线，更新 `index.html` / `install.html` 文案与 `site.js` 首页按平台选最新包（Win→`0.9.0-rc.3`、Mac→`0.9.0-rc.2`、Linux→`0.9.0-rc.1`）及 UA-CH `platformVersion >= 10` 自动识别；首页、下载页及全部 8 条 GitHub/CDN 链接均实测 HTTP 200 且 `Content-Length` 一致。仍为未签名预览版（`release_signed: false`），Windows 10 真机业务验收单列；未来 MXC 原生沙盒仍需 Win11 24H2+，Win10 不启用该原生沙盒且不影响主程序运行。
+
+### Windows 10 (2004 / Build 19041+) 桌面版支持（2026-12-09，PR #285，已合并并随 v2026.12.9.1 发布）
+
+- Spec：`crabot-docs/superpowers/specs/2026-12-09-windows-10-support-design.md`，协议 `protocol-desktop.md` v1.14.3 §1（`crabot-docs` `5a1de73`）。
+- 审计确认全仓仅 `scripts/desktop/windows-offline-installer.nsi` `.onInit` 硬编码 `CurrentBuildNumber >= 22000` 门禁，代码实际最高系统依赖为 `robocopy /SJ`（Win10 2004 / Build 19041）。将该门禁放宽至 `19041` 并更新提示文案，同时在 `crabot-desktop/tests/windows-installer-layout.test.mjs` 补充双向断言（3/3 通过）。PR #285 获 `@claude` Approve（run [48203100992](https://github.com/smilefufu/crabot/actions/runs/48203100992)）并自动 squash 合并。
+
 ### v2026.12.7.1 / 0.9.0-rc.2 桌面预览版（2026-12-07，Windows + macOS 已公开发包与 CDN 同步）
 
 - [发布页](https://github.com/smilefufu/crabot/releases/tag/v2026.12.7.1)（标题：`Crabot v2026.12.7.1 (Desktop 0.9.0-rc.2)`，`make_latest: false`；`Latest` 仍保持为 [v2026.12.4.1](https://github.com/smilefufu/crabot/releases/tag/v2026.12.4.1) 供 Linux/CLI 入口），源码固定 `542ff3a51cb4800cebfa5271ebb342f8f4a91470`，收录 PR #283（`wowpy`）与 PR #284（桌面端端口回退与启动诊断）。
