@@ -66,7 +66,9 @@ function mountProof(roots: string[]): string {
     if (split.length !== 2 || left.length < 6 || !right || right.length !== 3 || !/^[1-9][0-9]*$/.test(left[0])
       || !/^[0-9]+$/.test(left[1]) || !/^[0-9]+:[0-9]+$/.test(left[2])) return unknown()
     const root = decode(left[3]), point = decode(left[4]), source = decode(right[1])
-    if (!root.startsWith('/') || !point.startsWith('/') || retained(root) || retained(point) || retained(source)) return unknown()
+    // A pinned network namespace has an nsfs root such as net:[4026531840].
+    const namespace = right[0] === 'nsfs' && /^net:\[[1-9][0-9]*\]$/.test(root)
+    if ((!root.startsWith('/') && !namespace) || !point.startsWith('/') || retained(root) || retained(point) || retained(source)) return unknown()
   }
   return createHash('sha256').update(text).digest('hex')
 }
@@ -89,8 +91,10 @@ async function unitProof(names: string[]): Promise<Record<typeof properties[numb
       if (at < 1 || !properties.includes(key as typeof properties[number]) || Object.prototype.hasOwnProperty.call(value, key)) return unknown()
       value[key] = line.slice(at + 1)
     }
+    // Looking up a slice may synthesize its inactive definition without creating a cgroup.
+    const validLoadState = value.LoadState === 'not-found' || value.LoadState === 'loaded' && value.Id?.endsWith('.slice')
     if (Object.keys(value).length !== properties.length || !names.includes(value.Id) || seen.has(value.Id)
-      || value.LoadState !== 'not-found' || value.ActiveState !== 'inactive'
+      || !validLoadState || value.ActiveState !== 'inactive'
       || ['FragmentPath', 'ControlGroup', 'InvocationID', 'Job'].some(key => value[key] !== '')) return unknown()
     seen.add(value.Id)
     return value as Record<typeof properties[number], string>

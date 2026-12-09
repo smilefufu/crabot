@@ -63,7 +63,7 @@ function nativeExit(value: NativeExit, origin: ExecutionPriorBootSettlementAttem
   for (const row of value.units) {
     keys(row, 'ActiveState,ControlGroup,FragmentPath,Id,InvocationID,Job,LoadState')
     if (typeof row.Id !== 'string' || !/^[A-Za-z0-9_-]{1,220}\.(slice|service)$/.test(row.Id)
-      || row.LoadState !== 'not-found' || row.ActiveState !== 'inactive'
+      || (row.LoadState !== 'not-found' && (row.LoadState !== 'loaded' || !row.Id.endsWith('.slice'))) || row.ActiveState !== 'inactive'
       || [row.ControlGroup, row.FragmentPath, row.InvocationID, row.Job].some(value => value !== '')) unknown()
   }
   if (!isDeepStrictEqual(value.units.map(row => row.Id).sort(), value.absent_cgroups.map(group => path.posix.basename(group)).sort())) unknown()

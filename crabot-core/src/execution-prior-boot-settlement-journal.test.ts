@@ -109,6 +109,31 @@ describe('fixed bounded single-instance prior-boot settlement intent', () => {
     expect(executionPriorBootSettlementProof(reloaded.current)).toEqual(proof)
   })
 
+  it('reopens the original observed loaded and inactive slice facts without rewriting them as not-found', () => {
+    const f = fixture()
+    f.record.current.origin.native_exit.units[0].LoadState = 'loaded'
+    f.journal.write(f.record);complete(f)
+    const reloaded = new ExecutionPriorBootSettlementJournal(f.directory, uid, () => {}).read()!
+    expect(reloaded.current.origin.native_exit.units[0].LoadState).toBe('loaded')
+    expect(reloaded.current.final_native_exit!.units[0].LoadState).toBe('loaded')
+    expect(executionPriorBootSettlementProof(reloaded.current)).toEqual(executionPriorBootSettlementProof(f.record.current))
+  })
+
+  it.each(['service', 'active', 'fragment', 'group', 'invocation', 'job', 'missing_field'] as const)(
+    'rejects incomplete or live loaded unit evidence before persisting: %s', issue => {
+      const f = fixture(), fact = f.record.current.origin.native_exit.units[0]
+      fact.LoadState = 'loaded'
+      if (issue === 'service') { fact.Id = 'original-control.service';f.record.current.origin.native_exit.absent_cgroups = ['/sys/fs/cgroup/' + fact.Id] }
+      if (issue === 'active') fact.ActiveState = 'active'
+      if (issue === 'fragment') fact.FragmentPath = '/etc/systemd/system/' + fact.Id
+      if (issue === 'group') fact.ControlGroup = '/crabot.slice/' + fact.Id
+      if (issue === 'invocation') fact.InvocationID = 'a'.repeat(32)
+      if (issue === 'job') fact.Job = '1'
+      if (issue === 'missing_field') delete (fact as Partial<typeof fact>).Job
+      expect(() => f.journal.write(f.record)).toThrow('OUTCOME_UNKNOWN')
+      expect(fs.existsSync(f.file)).toBe(false)
+    })
+
   it.each(['pending_absent', 'backward', 'changed_source', 'changed_original', 'wrong_uid', 'wrong_boot', 'extra_target', 'changed_id', 'changed_native'] as const)(
     'preserves the durable original on invalid progression: %s', fault => {
       const f = fixture();f.journal.write(f.record);const before = fs.readFileSync(f.file)

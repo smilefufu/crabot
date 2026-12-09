@@ -6,7 +6,7 @@
 
 - 工作树：`/private/tmp/crabot-harness-sandbox-admin-20261208`
 - 分支：`feat/harness-sandbox-admin-20261203`
-- 当前正式包源码：`6a627bf7`；执行保护主体检查点 `c6552547`，后续含本地冷加载修复。文档提交不等于产品代码变化或正式包验收。
+- 当前正式包源码：`841f49a9`；执行保护主体检查点 `c6552547`，后续含本地冷加载修复。文档提交不等于产品代码变化或正式包验收。
 - 当前包含已确认首次保护等待、共享恢复及显式旧实例结算源码；新正式包验收仍待完成，继续前读取实际 git 状态。
 - 最近已合入 `origin/main`：`4ca6c11155e8459b6c45a1248bf848df645c6ac3`，合入点 `ac213026` 无冲突；相对于 `c6552547` 仅进度和交接文档变化，继续前重新核对远端。
 
@@ -73,7 +73,13 @@ P119 关键证据还包括 `linux-arm64-p119-paired-early-start-diagnostics-2026
 
 **资源阻塞已自行解除；P122 升级、冷启动与双 Git 复用通过，新发现的恢复接线缺陷已完成源码修复。** 用户已明确要求自行清理本任务生成的垃圾后继续，不再要求用户腾空间。前几轮实际采样分别保留，不把 RAM 或 APFS 共享块估算当物理回收总量。最新 31 层旧 x64 仿真构建/预览数据完整无损归档并逐字节读回，展开层回收约 7.287 GiB；重复只读探针介质又回收约 71 MiB。续跑前可用约 58.7 GiB，55 GiB 启动线、40 GiB 运行线和内存余量门禁未放宽。业务 Docker、无关工作树、原盘、Windows VM/ISO 未动。见 `owned-x64-emulation-chain-archival-result-20261209.json` 与 `owned-p122-readonly-media-retirement-20261209.json`。
 
-**当前没有运行中的 VM 或未完成 exec。** `p122-arm64-settlement-recheck.edh0ty8w` / `69756` 已退出 1 并正常关机。更早 `.n0y2y2vq` / `56444`、`.6o5bjzcc` / `98129`、`.g6_4g42b` / `24233` 均已结束，不要再轮询。源代码修复和定向测试已完成，下一步组装 P123，所有原故障盘与日志保持。
+**P123 正式链路和两轮只读诊断均已停止，无完整 VM 在运行。** 原会话 `52767` 退出 1，不能再轮询。`input/p123-arm64-formal.35b9u8i1` 的 15 步升级、13 步冷恢复、批量双实例、两轮真实 Git 持久交付和同额度/工作位复用通过；在本版真实 Git 中断后，显式恢复 A 到达 `verify_native_exit` 并返回 `OUTCOME_UNKNOWN`。恢复阶段正常关机，原测试断电仍只有 `arm-crash` 一次。六节点只读诊断 `readonly-recover-refusal.mq9n_l06/readback.json` 确认没有结算意图文件，B 全部原记录、承诺、租约保留，两 Core 仍是原 boot 的出生记录。共享保护和认证 Root 已就绪，此次拒绝是后续 native 退出检查，不是先前缓存认领或运输未发布问题。
+
+两轮独立诊断已结束，下一步是 P124 原生组包与正式复验。诊断使用 P119 → P122 `.g6_4g42b` → P123 故障盘只读基底和唯一新观察写层，未派发恢复或业务，安装代码未改。原因、源码回归与待回收的第二轮小写层见文末。当前正式包仍是 `841f49a9fc51dd4abb46e8f75cd3006bed590211`；本地已有局部修复，尚非正式包实机通过。完整链路未通过，不提产品 PR。
+
+P123 原生组包 `input/p123-arm64-native.ktndksh_` / `63112` 已以 0 完成并正常关机。先实际确认原 A 健康、正式停双 Core/C归零及固定平台，再在 1 核/3 GiB 单元重建 Work；三项对应编译产物完整覆盖，原后端及缓存、公共声明和 Web 逐字节保持。33,007 项库存、三份 ARM64 ELF、实际冷加载（含修复后的 Recovery 模块）、版本入口和宿主独立逐项导出核验通过。包位于 `input/p123-native-archives/p123-ktndksh_/crabot-0.0.0-sandbox-arm64-20261209p123-system-linux-arm64.tar.gz`，1,737,817,512 字节，SHA `a7121a651a511938ce6ecaac0371ed0ef015e5c10fbaa55f9a6d1ce9c1e0b2c9`，seal `172e55675ee73eb9f613af0e2c2fde8bd8cbf63b7749d7313e57c1a93c242707`。Work `sha256:5251cc3896c6c25ebcd1395fc32e0e827a6cc2656a5c3da11039439d8a24b12d`，2,218,014,720 字节，SHA `660782708e8599b0e245c2ff7d41998655bc36d521ba512ef16fdaa79935c863`。该成功 builder.qcow2 在重核成品、无句柄/进程/后继及原盘不变后已回收，实测释放 8,526,589,952 字节（约 7.94 GiB），可用约 56.38 GiB；成品/输入/日志保留。`66314` 清理会话也已完成 0。证据 `linux-arm64-p123-native-package-20261209.json` 和 `owned-p123-successful-builder-retirement-20261209.json`；没有对业务链预先写通过。
+
+`p122-arm64-settlement-recheck.edh0ty8w` / `69756` 已退出 1 并正常关机。更早 `.n0y2y2vq` / `56444`、`.6o5bjzcc` / `98129`、`.g6_4g42b` / `24233` 均已结束，不再轮询；原故障盘与日志保持。
 
 P122 的已通过证据：15 步正式升级、原登记保持及目标冷启动；第一次续跑 `.6o5bjzcc` 的两轮双实例真实 Git 持久投递、父组 B+C/角色内核限额、原工作位与额度回收再复用通过。随后只有一次实际测试断电，A/B 当时都是运行 Core，因此新 boot 两者正确 SOURCE_UNSETTLED，B 原承诺/租约保持。夹具的 B+C 比较、整体 CLI exit 1 误抹掉其它实例状态、A 自动健康的错误前提都已修正并保留失败。`.n0y2y2vq` 过早在 Root 发布前请求，读取日志与 SQLite 证明没有结算意图或改账。所有只读诊断均无网络、不回放 ext4、不启动产品服务；重复启动介质读取后自动回收。
 
@@ -149,3 +155,9 @@ P122 用例仅修正一处验收准备顺序：在进入 90 秒 held-work 单元
 5. 使用已实测的原生 x64 KVM 载体验收正式包。P09 外传已获明确许可且上传完成，继续验证实际鉴权下载和安装，不将载体测试冒充产品验收。
 6. 在途响应专项已有一次同封签完整通过和间歇失败的当次保护事实，保留成功与失败的区别，不反复跑健康片段代替待决实现。继续闭合间歇模块启动失败、P119 产品级启动并发/早期诊断、原未结算域恢复及 x64 正式链路，再完成 Linux/macOS/Windows user mode 及资源/管理后台跨平台验收。以上已有书面方案均已获准，不重复询问；新的独立设计才另行按规则处理。每项保留包摘要、平台和架构、投递及资源账本证据，不重开故障原盘重放业务。
 7. **全部正式链路通过之前不要提 PR。** 不要为了“推进”把未确认设计或待验收平台包装成已完成。
+
+第二轮自行清理收据：`evidence/owned-artifact-cleanup-second-pass-and-resume-20261209.json`。原 VM 基底、P123 故障盘和日志保留。P104/P105 归档新依赖 `input/p106-arm64-worker-diagnostics-ykQa1BKI/pre-p106-p105-disk.apfs-clone`，三份 P119 归档依赖原 P119 raw；保留不变。不得将并发执行的多份回收收据增量相加。
+
+最新 native 原因和源码：`input/p123-native-exit-diagnostic.nvx087u1` / 原会话 `4810` 与 `input/p123-native-exit-diagnostic.r_xeomul` / 原会话 `63879` 均正常完成并关机。前者失败行精确为 mountProof 的非路径根；后者保留实际挂载行 `net:[4026531840] /var/lib/crabot-execution/host-netns ... - nsfs nsfs rw`，三个原 slice 是 `loaded/inactive` 且所有资源字段为空，原 Core service 为 `not-found/inactive`。只修 nsfs 格式的内存候选进一步到达 unitProof 后被拒；其输出不算产品验收。两轮 state records 与安装 reader 均原样，Root、观察者、PID1 同一挂载 namespace。第一轮小诊断写层已回收，第二轮 `diagnostic.qcow2`（约 20 MB）待及时回收。
+
+现有本地修复是 native reader 正确接受已观测的 nsfs 网络 namespace 根；只有无任何资源、作业、invocation、fragment 的 inactive slice 可保留真实 `loaded` 元数据，service 仍须 not-found。本人意图的 decoder 同步同一条件，原记录/字段/摘要真实保留，不能伪造 not-found。三项复现先失败；目标 81 与相关 15 文件 422 通过，类型检查/构建通过，五份对应编译文件变化，公共声明不变。源码和报告在 `input/p123-native-exit-source-20261209`；首次广泛 Vitest native GC 崩溃未产测试结果，已保留 `.ips` 并以单 fork worker 完整重跑通过。最终源 diff 已通读，生产仅局部条件，无需额外简化。下一 P124 可沿 P123 组包 recipe 复用 P122 基底，带入先前 Recovery 三份和本次五份产物，共 8 项；不要把源通过称为正式恢复通过。不要热改故障盘或提前提 PR。

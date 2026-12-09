@@ -98,6 +98,31 @@ describe('prior-boot native exit observation', () => {
     expect(f.calls[0].options.env).not.toHaveProperty('HOME');expect(f.fds.size).toBe(0)
   })
 
+  it('accepts the installed read-only host network namespace reference', async () => {
+    const f = fixture()
+    f.files.set('/proc/1/mountinfo', f.files.get('/proc/1/mountinfo')
+      + '351 32 0:4 net:[4026531840] /var/lib/crabot-execution/host-netns ro,nosuid,nodev,noexec shared:312 - nsfs nsfs rw\n')
+    await expect(readExecutionPriorBootNativeExit(f.input)).resolves.toBeDefined()
+  })
+
+  it('preserves actual loaded metadata for inactive synthesized slices with no remaining resources', async () => {
+    const f = fixture(true)
+    for (const name of f.unitNames.filter(name => name.endsWith('.slice'))) f.facts.get(name)!.LoadState = 'loaded'
+    const proof = await readExecutionPriorBootNativeExit(f.input)
+    expect(proof.units.filter(row => row.Id.endsWith('.slice')).every(row => row.LoadState === 'loaded')).toBe(true)
+    expect(proof.units.find(row => row.Id === coreUnit)?.LoadState).toBe('not-found')
+  })
+
+  it.each(['wrong_filesystem', 'malformed_namespace', 'zero_inode', 'runtime_mount', 'runtime_source'] as const)(
+    'keeps namespace mount evidence closed: %s', async issue => {
+      const f = fixture(), runtime = '/run/crabot-execution-domains/' + domain
+      const root = issue === 'malformed_namespace' ? 'net:[4026531840]extra' : issue === 'zero_inode' ? 'net:[0]' : 'net:[4026531840]'
+      const point = issue === 'runtime_mount' ? runtime + '/netns' : '/var/lib/crabot-execution/host-netns'
+      const filesystem = issue === 'wrong_filesystem' ? 'tmpfs' : 'nsfs', source = issue === 'runtime_source' ? runtime + '/netns' : 'nsfs'
+      f.files.set('/proc/1/mountinfo', f.files.get('/proc/1/mountinfo') + `351 32 0:4 ${root} ${point} ro - ${filesystem} ${source} rw\n`)
+      await expect(readExecutionPriorBootNativeExit(f.input)).rejects.toThrow('OUTCOME_UNKNOWN')
+    })
+
   it.each(['same_boot', 'changed_boot', 'namespace', 'not_root', 'missing_domain', 'foreign_role', 'foreign_helper'] as const)(
     'refuses untrusted observation inputs: %s', async issue => {
       const f = fixture()
