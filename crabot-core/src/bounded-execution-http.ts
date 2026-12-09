@@ -23,10 +23,14 @@ export class BoundedExecutionHttp {
     if(!path.startsWith('/')||/[\0\r\n]/.test(path))return Promise.reject(new ExecutionControlError('INVALID_REQUEST'))
     return new Promise((resolve,reject)=>{
       let settled=false
-      const finish=(failed:boolean,result?:{status:number;value:unknown})=>{
+      const finish=(failed:boolean,result?:{status:number;value:unknown},cause?:'ECONNREFUSED')=>{
         if(settled)return
         settled=true;clearTimeout(deadline);this.pending.delete(request)
-        if(failed)reject(new ExecutionControlError(method==='GET'?'SERVICE_UNAVAILABLE':'OUTCOME_UNKNOWN'));else resolve(result!)
+        if(failed) {
+          const error=new ExecutionControlError(method==='GET'?'SERVICE_UNAVAILABLE':'OUTCOME_UNKNOWN')
+          if(cause)Object.defineProperty(error,'cause',{value:cause})
+          reject(error)
+        } else resolve(result!)
       }
       const headers:Record<string,string>={Accept:'application/json',...target.headers}
       if(bytes){headers['Content-Type']='application/json';headers['Content-Length']=String(bytes.length)}
@@ -47,7 +51,8 @@ export class BoundedExecutionHttp {
       })
       const deadline=setTimeout(()=>request.destroy(),this.limits.timeoutMs)
       this.pending.add(request)
-      request.once('error',()=>finish(true));request.once('close',()=>{if(!settled)finish(true)})
+      request.once('error',(error:NodeJS.ErrnoException)=>finish(true,undefined,error.code==='ECONNREFUSED'?'ECONNREFUSED':undefined))
+      request.once('close',()=>{if(!settled)finish(true)})
       request.end(bytes)
     })
   }

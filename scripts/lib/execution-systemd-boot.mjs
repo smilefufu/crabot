@@ -38,6 +38,8 @@ export async function sharedExecutionFailureDiagnostic(read = show) {
   }
 
   return diagnosis + '开机恢复已完成。修复故障后执行 sudo systemctl start ' + serverUnit + '。'
+    + '启动命令返回不代表管理接口已就绪；服务可能仍在校验安装文件或启动。'
+    + '若提示连接被拒绝或结果未知，请先执行 systemctl status ' + serverUnit + ' --no-pager 并查看上述日志，确认准备完成后再显式重试原实例的停止命令；保留原账本和额度，不重放业务。'
     + '若管理后台的执行保护仍未就绪，请记下受影响且原来运行的实例。'
     + '按原维护流程，对这些实例逐个执行 sudo -H -u 用户名 crabot stop，其中用户名为实例对应的 Linux 账号。'
     + '用 sudo crabot system status 核对受影响实例的 Core 均已停止。若此时还提示「本人旧沙盒工作尚未收口」，保留原账本和额度。'

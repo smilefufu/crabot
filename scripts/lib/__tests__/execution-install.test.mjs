@@ -212,6 +212,8 @@ test('shared server failure after completed boot gives the real runtime repair a
   assert.match(message, /使用该服务的实例/)
   assert.match(message, /journalctl -u crabot-execution-server\.service -n 80 --no-pager/)
   assert.match(message, /sudo systemctl start crabot-execution-server\.service/)
+  assert.match(message, /启动命令返回不代表管理接口已就绪/)
+  assert.match(message, /校验安装文件.*准备完成.*原实例的停止命令/)
   const steps = [
     'sudo -H -u 用户名 crabot stop',
     '确认受影响的 Core 都已停止',

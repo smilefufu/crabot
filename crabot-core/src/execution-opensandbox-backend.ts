@@ -41,7 +41,10 @@ function reportDomainDiagnostic(record:ExecutionDomainRecord,stage:StopStage|'pr
   const code=error instanceof ExecutionControlError&&controlErrorCode(error.code)?error.code:'OUTCOME_UNKNOWN'
   const domain=controlUuid(record.domain_id)?record.domain_id:'unknown'
   const capacityHint='请检查原工作位和辅助进程组的对象容量。'
-  const hint=stage==='observe_creation'?'请管理员检查专用 OpenSandbox 和原创建回执，待原结果可核验后重试停止。'
+  const connectionRefused=stage==='delete_sandbox'&&error instanceof ExecutionControlError
+    &&Object.getOwnPropertyDescriptor(error,'cause')?.value==='ECONNREFUSED'
+  const hint=connectionRefused?'管理连接被拒绝（ECONNREFUSED）。服务可能仍在准备；请核对专用 OpenSandbox 原服务的状态、日志和实际管理接口，确认就绪后显式重试原实例的停止。保留原账本和额度，不重放业务。'
+    :stage==='observe_creation'?'请管理员检查专用 OpenSandbox 和原创建回执，待原结果可核验后重试停止。'
     :stage==='prepare_resources'?capacityHint+'容量恢复后，核对原域和额度状态。'
     :stage==='retire_slot'||(stage==='reclaim_slot'&&code==='CAPACITY_WAIT')?capacityHint+'容量恢复后，重试原实例的停止。'
     :'请核对原停止记录和实际资源状态。'
