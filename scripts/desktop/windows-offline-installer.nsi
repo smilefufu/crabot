@@ -34,9 +34,9 @@ Var OverlayMode
 Function .onInit
   !insertmacro check64BitAndSetRegView
   ReadRegStr $0 HKLM "SOFTWARE\Microsoft\Windows NT\CurrentVersion" "CurrentBuildNumber"
-  IntCmp $0 22000 Supported Unsupported Supported
+  IntCmp $0 19041 Supported Unsupported Supported
   Unsupported:
-    MessageBox MB_OK|MB_ICONSTOP "Crabot 需要 Windows 11 或更新版本。"
+    MessageBox MB_OK|MB_ICONSTOP "Crabot 需要 Windows 10 (2004 / Build 19041) 或更新版本。"
     SetErrorLevel 1
     Quit
   Supported:
