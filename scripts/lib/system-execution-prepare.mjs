@@ -552,13 +552,14 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
         const recorded = persistentPredecessor ? step(persistentPredecessor, 'host_network')?.facts
           : initialFacts('configuration')
         const actual = persistentPredecessor ? diskFacts(['host-netns.json']) : fingerprint({ files: diskFacts(files), host_namespace: original })
-        if (!isDeepStrictEqual(actual, recorded)) fail('boot_persistent_state_unverified')
+        if (!isDeepStrictEqual(actual, recorded)) fail(persistentPredecessor
+          ? 'boot_host_network_record_unverified' : 'boot_persistent_state_unverified')
         verifyUnboundHostNetwork()
       }
       if (!step(current, 'object_capacity')) {
         priorCapacity = read(objectFile, 8192)
         const recorded = persistentPredecessor ? step(persistentPredecessor, 'object_capacity')?.facts : initialFacts('object_capacity')
-        if (!isDeepStrictEqual(recorded, diskFacts(['object-capacity.json']))) fail('boot_persistent_state_unverified')
+        if (!isDeepStrictEqual(recorded, diskFacts(['object-capacity.json']))) fail('boot_object_capacity_record_unverified')
       }
       if (!current?.steps.length) {
         const runtime = ['/sys/fs/cgroup' + base, ...runtimeDirectories.map(([target]) => target)]

@@ -12,6 +12,23 @@ test('interrupted shared source failures identify the original receipts and ledg
   assert.match(message, /原 Core 已空闲/);assert.match(message, /保留原账/)
   assert.doesNotMatch(message, /private-key-and-argv/)
 })
+for (const [reason, file] of [
+  ['boot_host_network_record_unverified', 'host-netns.json'],
+  ['boot_object_capacity_record_unverified', 'object-capacity.json'],
+]) test('boot mismatch names the fixed original material: ' + file, () => {
+  const message = executionBootDiagnostic({ install_step: 'boot_preflight', install_reason: reason,
+    message: 'private-key-and-argv', path: '/home/private/secret.json' })
+  assert.ok(message.includes('/var/lib/crabot-execution/' + file))
+  assert.match(message, /boot-recovery\.json/);assert.match(message, /原收据/)
+  assert.match(message, /保留原文件/);assert.match(message, /sudo systemctl start crabot-execution-boot\.service/)
+  assert.doesNotMatch(message, /private-key-and-argv|secret\.json/)
+})
+test('an unknown material reason cannot become a path or a repair command', () => {
+  const message = executionBootDiagnostic({ install_reason: 'boot_host_network_record_unverified;/home/private/secret',
+    path: '/home/private/secret.json', message: 'private-key-and-argv' })
+  assert.doesNotMatch(message, /\/home\/private|private-key-and-argv|host-netns\.json/)
+  assert.match(message, /阶段=boot_preflight/)
+})
 import * as bootSystemd from '../execution-systemd-boot.mjs'
 
 // Shape and refusal fixtures only, never deployment capacity qualification.

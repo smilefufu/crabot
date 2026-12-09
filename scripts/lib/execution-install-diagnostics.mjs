@@ -93,6 +93,8 @@ const bootReasons = {
   server_management_unavailable: serverManagementRepair,
   boot_source_unverified: '有限共享恢复的原实例来源尚未通过核验。请检查 root 私有 boot-instances.json 与上次完整开机的操作 ID，以及 execution-state.sqlite 内原 Core 已空闲、原工作域已停止、承诺和租约已清零、旧辅助派发已退休；保留原账，不手动删除记录。',
   boot_persistent_state_unverified: '持久材料与原准备记录不一致，请核对原文件和对应摘要。',
+  boot_host_network_record_unverified: '原 /var/lib/crabot-execution/host-netns.json 与来源开机的原收据不一致。请管理员核对其摘要、boot/Core/profile 绑定及 boot-recovery.json 中对应的 host_network 收据；保留原文件，不按当前开机重建或删除记录。',
+  boot_object_capacity_record_unverified: '原 /var/lib/crabot-execution/object-capacity.json 与来源开机的原收据不一致。请管理员核对其摘要及 boot-recovery.json 中对应的 object_capacity 收据；保留原文件，不补造当前容量或删除记录。',
   boot_engine_storage_unverified: '原专用引擎存储身份无法确认，请核对已安装数据目录的实际挂载、归属和权限。',
   boot_backend_unverified: '专用引擎的遗留容器或镜像没有通过核验。',
   host_reserve_unverified: '宿主 CPU 容量无法核验，请检查 cgroup v2 顶层 CPU 限额和可用 CPU。 ',
