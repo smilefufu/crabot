@@ -9,9 +9,9 @@ try {
   if (process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0 || process.argv.length !== 2) throw new Error('unverified invocation')
   const installed = await verifySystemExecutionInstallation(root)
   if (process.execPath !== installed.programs.node) throw new Error('unverified interpreter')
-  const [{ recoverInstalledExecutionPlatform }, { installedBootInstances }] = await Promise.all([
-    import('./lib/system-execution-prepare.mjs'), import('../crabot-core/dist/execution-installed-boot-instances.js'),
-  ])
+  // The compiled Core requires ESM dependencies loaded by preparation; finish that graph first.
+  const { recoverInstalledExecutionPlatform } = await import('./lib/system-execution-prepare.mjs')
+  const { installedBootInstances } = await import('../crabot-core/dist/execution-installed-boot-instances.js')
   await recoverInstalledExecutionPlatform(root, installed, installedBootInstances)
 } catch (error) {
   console.error(executionBootDiagnostic(error))

@@ -34,6 +34,7 @@ jobs:
           node --test --test-concurrency=1
           scripts/lib/__tests__/cli-lock-native.test.mjs
           scripts/lib/__tests__/core-preflight.test.mjs
+          scripts/lib/__tests__/execution-boot-entry.test.mjs
       - name: Preserve existing upgrade locking and prepared switch behavior
         working-directory: scripts/upgrade-lib
         run: >-
