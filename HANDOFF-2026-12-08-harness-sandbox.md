@@ -71,6 +71,14 @@ P119 关键证据还包括 `linux-arm64-p119-paired-early-start-diagnostics-2026
 
 ## 12 月 9 日 P120 和旧账来源进展
 
+**当前资源阻塞已自行解除，正式 VM 验收在途。** 用户已明确要求清理本任务生成的垃圾并继续，不再要求用户腾空间。清理汇总 `owned-artifact-cleanup-and-resumed-qualification-20261209.json`：宿主可用观测约 56.7 GiB，比首批清理前增加约 15.8 GiB，另正常释放 26 GiB 旧 RAM 设备；原 55 GiB、正常内存压力和四分之一余量门禁均保持并实际通过。业务 Docker、无关工作树、当前 P115/P119 原盘均未动。
+
+当前包为 P121 第二轮：`/Volumes/CrabotP118Fresh/crabot-p121-9cgsvmeh/crabot-0.0.0-sandbox-arm64-20261209p121-system-linux-arm64.tar.gz`，1,737,760,960 字节，SHA `7fa619e873084905841add040112660654c9fab8d35fe19370fd623a99772be2`，seal `50347c254b80ad66b2bb13a149542168b029b8a4f830546e1a056f33b75780c3`，源码 `ac213026`。原生构建目录 `/private/tmp/crabot-p121-arm64-input-r2-ny_dci7k`，完整核验及正常关机通过，33,007 项清单；不是业务链路通过。正式 case `input/p121-arm64-formal.axkc3y5x` 已从真实 proof 生成并启动，exec 会话 `45603`，原 P119 donor 只读、4 核/12 GiB、物理 COW、受限网络，无新 RAM 设备。先查该会话、`result.json` 和各 phase 日志，不能另起一轮重放。
+
+第一原生候选的启动/正常关机通过，完整性门禁正确拒绝 Python 缓存漂移。证据 `linux-arm64-p121-first-native-bytecode-rejection-20261209.json`：全是 `.pyc`，新增 1,438、改写 189、无缺项；CPython 3.12 新目录最小复现通过，Apple 系统 Python 默认禁写的首次探针不匹配保持。第二轮只修改私有构建脚本的导入 `-B`、现场标志断言和导入后原读取器复核，产品代码和所有校验门禁保持。第一轮完整被拒包在 `/Volumes/CrabotP118Fresh/crabot-p121-xdp70_j1/` 的 `.partial`，重复 4 GiB 传输盘已按「完整候选前缀+全零尾部」逐字节核验回收，全部日志保留。
+
+清理后的历史存档：P117 的原只读整卷暂存文件由 `input/p117-ssd-rehome-20261208/CrabotP117Fresh2.img.gz` 完整保留，原 `/Volumes/CrabotP117Fresh2` 已正常卸载，原字节 SHA 不变；故障 part-02 仍在该整卷里。旧 P112 RAM 客体的所有 40 GiB 字节可从 `input/retired-p112-ram-build-20261209/disk-archive.json` 恢复，**基础是当前保护中的 `/private/tmp/cq-p115-accept-ft2kbtke/lima/qualification/disk`，须保持其原 SHA 和身份**，差异只 26,384,532 字节。P112 原包保存在 `/Volumes/CrabotP108Build/retained-p112-20261209/`；fault part-01 等 18 份材料的逐文件新位置见 `owned-p112-ram-volume-retirement-verified-20261209.json`。不要按已卸载的旧路径认定材料丢失。恢复工具 `input/restore-owned-qualification-image-20261209.py <manifest>` 默认只完整核验；`--output` 只创建新文件，保护已有文件和 40 GiB 余量，不自动挂载/启动。Gzip/差异恢复、已有文件保持、基础变化拒绝的微型检查通过；实际大镜像已由归档作业全部重建核 SHA。
+
 - P120 的干净输入为 `a3d1b42716c4a4bcfa2acaec92b8a08214e45d55`，包位于 `/Volumes/CrabotP118Fresh/crabot-p120-p66pp73g/`；seal `95b3d762fa3ff2be01630ae76e5cc56c23f13f8a30221b525f256ec657f5c83c`，包 SHA-256 `c0ab6099bd07053c7e5d37201f89cc4472b5ee25a83252a463817f2b663bbe61`，1,737,693,494 字节。32,972 项清单和三个 ARM64 入口已独立核验，不能因包生成而报告实机链路通过。
 - 构建客体日志有输出校验、退出 0 和 kernel power down；宿主 launcher 未确认预期关机回调，按失败保存，未篡改原日志。独立验证见 `linux-arm64-p120-source-package-proof-20261209.json`。构建脚本目录 `/private/tmp/crabot-p120-arm64.gm31tk79`，原 VM 系统盘一直只读。
 - 两轮正式 VM 输入在 evidence 同级 `input/p120-arm64-formal.m3aek6wy` 和 `input/p120-arm64-formal.qitvt8t3`。首轮夹具早读 status 退出，未升级；第二轮标准暂存触发宿主 pressure=2 后由原保护停止，无新增 swap、正常关机。两份 qcow 写层先按完整原字节重建校验，再释放 RAM 副本；配方和 literals.gz 位于各自 `stopped-cow-recovery/`。basis 是上面的精确 P120 包，已有 evidence 目录同名物理磁盘副本并复核摘要。用 `input/restore-p120-trial-cow-20261209.py <恢复目录> --basis <物理包路径>` 已再次核验两份完整重建；默认只核验，输出须显式指定新物理磁盘文件且保留 40 GiB。原 RAM 包仍保留，新增的 `/Volumes/CrabotP120QA`（16 GiB）已安全卸载；原 P119 donor 不变。
