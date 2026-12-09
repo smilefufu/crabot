@@ -424,6 +424,16 @@
 
 - P123 恢复拒绝已通过两个独立只读子层定位：实际 host-netns 的 `nsfs / net:[inode]` 不是路径根；systemd 查询原 slice 返回 `loaded / inactive`，没有 cgroup、作业、invocation 或 fragment，而原 Core service 为 `not-found`。两轮同 PID1/Root 挂载视图、账本原样、安装文件原样且正常关机。局部修复只读解析与本人意图的同值复核，不改权限、退出/结算条件、协议字段或限额。3 项复现先失败；修复后 81 项及 15 组 422 项通过，Core 类型检查/构建通过，公共 `.d.ts` 不变，五份对应编译文件变化。首次广泛运行在测试启动阶段遭 V8 native GC 段错误（无结果），保留原报告；隔离 fork 单 worker 完整重跑 422 项成功。下一 P124 基于已验证 P122 底包叠加既有 Recovery 三份和本次五份编译文件，原生重建 Work/库存/封签后再跑正式链路；源码通过不等于实机通过，不提产品 PR。
 
+
+- 源码修复已冻结为 `47ae55b2`，8 项增量相对 P122 底包逐项核对，证据 `linux-system-prior-boot-native-evidence-compatibility-source-20261209.json`。两轮只读诊断小写层均已回收；P123 故障写层完整归档读回（约 10.46→5.04 GiB），基底及故障日志保持，归档后可用约 61.44 GiB。P124 首次组包 `srf9wm2b` 因宿主新增 244 页换出被原保护中止，正常关机、原盘保持，未取得成品；旧 A 实际健康后已按正常入口停双 Core、C/租约/容器为零，固定平台已停。宿主随后 12 次采样换出计数稳定、内存 51%，保持相同门禁重试 `p124-arm64-native.1fw57rq6`（会话 `8531`）。当前唯一运行为这一原生组包，尚非正式恢复通过；首个小构建写层须在本轮后无损归档回收，不得遗留。
+
+
+- P124 第二次原生组包已通过并正常关机：源码 `47ae55b2`、seal `e307b76b…1b3a`、SHA `63eda14c…4c9b`，33,007 项完整库存、三份 ARM64 ELF、冷加载三模块及 CLI、匹配 Work 和独立导出核验通过；新换出为零。成功构建层立即回收约 7.43 GiB，首个中止层无损归档校验后回收约 2.56 GiB，日志和基底保持，清理后可用约 58.03 GiB。正式 case `p124-arm64-formal.8juvut_y`（会话 `37731`）已按原门禁启动，15 项坏 native 记录均被准备器拒绝；全链结果尚待取得。证据 `linux-arm64-p124-native-package-20261209.json`；不提产品 PR。
+
+
+- P124 ARM64 本轮正式主链完整通过（源码 `47ae55b2`、seal `e307b76b…1b3a`）：15 步正式升级、13 步冷恢复、管理员批量双实例、真实并发 Git 与持久投递、实际 Core/父组/Work/Aux 限额和 AppArmor enforce、多轮工作额度回收及原位复用均通过。一次真实 Git 在途测试断电后，先保留 A/B 原账及 B 旧承诺，再显式结算 A；A 的真实 Git 运行时结算 B，旧额度只归还一次且复用。恢复不启动业务或改变旧 trace，重复请求保持新 Core/工作；再一次普通重启及双 Git 复用通过。最终测试机正常关机，六节点全只读/无日志回放确认两 Core idle、所有域 stopped、工作承诺/租约为零，两份实际 loaded slice 证明已 committed 保留；观察介质立即回收。宿主全程内存最低 50%、压力 1、无新增换出，物理最低约 44.97 GiB。模型为本地测试夹具，Root/Core/Agent/MCP/Git、内核及 Admin 投递真实。证据 `linux-arm64-p124-full-chain-and-prior-boot-recovery-20261209.json`。当前无运行 VM，保留最新合格验收盘，宿主约 47.68 GiB；不重复这条已过链路。
+- 后续继续 Linux 共享开机 v2 的 uplink/server 中断、早期 90/91 诊断及首次模块 15 秒实机分支，再做同源码 x64、管理后台与 user mode/跨平台适配。两实例通过不代表已满足 200 实例规模：当前 99 绑定上限及固定 Core 基线预留须在需求覆盖审查中单列。外部 Worker 的真实人类批准仍未接线。磁盘限额/迁移继续暂缓；其它平台和全部需求尚未完成，不提产品 PR。
+
 ### 源码升级原生依赖修复（2026-11-22，未部署）
 
 - 按已确认 [spec](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-22-source-upgrade-native-bootstrap-design.md) 修复缺 addon 时升级入口无法加载、目标准备未编译 native、切换清单遗漏三处缺口；升级 helper 隔离构建，普通运行命令只消费已验证产物。

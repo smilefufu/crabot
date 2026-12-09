@@ -6,8 +6,8 @@
 
 - 工作树：`/private/tmp/crabot-harness-sandbox-admin-20261208`
 - 分支：`feat/harness-sandbox-admin-20261203`
-- 当前正式包源码：`841f49a9`；执行保护主体检查点 `c6552547`，后续含本地冷加载修复。文档提交不等于产品代码变化或正式包验收。
-- 当前包含已确认首次保护等待、共享恢复及显式旧实例结算源码；新正式包验收仍待完成，继续前读取实际 git 状态。
+- 当前正式包源码：`47ae55b2`；执行保护主体检查点 `c6552547`，后续含本地冷加载修复。文档提交不等于产品代码变化或正式包验收。
+- 当前 P124 Linux ARM64 正式主链已通过；Linux 独立专项和其它平台仍待验证。下面保留历史依据，以文末最新 P124 结论和待办为准。
 - 最近已合入 `origin/main`：`4ca6c11155e8459b6c45a1248bf848df645c6ac3`，合入点 `ac213026` 无冲突；相对于 `c6552547` 仅进度和交接文档变化，继续前重新核对远端。
 
 桌面默认工作目录 `/Users/fufu/codes/playground/crabot` 当前在无关的 `deploy/voice-channel-v2-20261011` 分支，并带有未提交语音改动。不要在该目录切分支、清理或改写这些文件；继续使用上面的沙盒工作树。
@@ -36,7 +36,7 @@
 记录：`PROGRESS.md` 第 352–358 行；核心证据：
 `/Users/fufu/.codex/visualizations/2026/11/20/01a1f977-2cc7-7322-84ce-033a75b60061/sandbox-qualification-20261122/evidence/linux-arm64-p117-full-chain-20261208.json`
 
-## 最新 Linux system mode 状态：P119
+## Linux system mode 历史基线：P119
 
 P119 的大部分 Linux ARM64 验收已通过，包括正式初始化、整机恢复、双实例真实 Git、共享资源池回收复用、实际 CPU/内存/PID 限额、本人文件交接、工作区故障恢复和真实桌面。相关结果均记在 `PROGRESS.md` 第 362–380 行及同一 evidence 目录。
 
@@ -73,9 +73,9 @@ P119 关键证据还包括 `linux-arm64-p119-paired-early-start-diagnostics-2026
 
 **资源阻塞已自行解除；P122 升级、冷启动与双 Git 复用通过，新发现的恢复接线缺陷已完成源码修复。** 用户已明确要求自行清理本任务生成的垃圾后继续，不再要求用户腾空间。前几轮实际采样分别保留，不把 RAM 或 APFS 共享块估算当物理回收总量。最新 31 层旧 x64 仿真构建/预览数据完整无损归档并逐字节读回，展开层回收约 7.287 GiB；重复只读探针介质又回收约 71 MiB。续跑前可用约 58.7 GiB，55 GiB 启动线、40 GiB 运行线和内存余量门禁未放宽。业务 Docker、无关工作树、原盘、Windows VM/ISO 未动。见 `owned-x64-emulation-chain-archival-result-20261209.json` 与 `owned-p122-readonly-media-retirement-20261209.json`。
 
-**P123 正式链路和两轮只读诊断均已停止，无完整 VM 在运行。** 原会话 `52767` 退出 1，不能再轮询。`input/p123-arm64-formal.35b9u8i1` 的 15 步升级、13 步冷恢复、批量双实例、两轮真实 Git 持久交付和同额度/工作位复用通过；在本版真实 Git 中断后，显式恢复 A 到达 `verify_native_exit` 并返回 `OUTCOME_UNKNOWN`。恢复阶段正常关机，原测试断电仍只有 `arm-crash` 一次。六节点只读诊断 `readonly-recover-refusal.mq9n_l06/readback.json` 确认没有结算意图文件，B 全部原记录、承诺、租约保留，两 Core 仍是原 boot 的出生记录。共享保护和认证 Root 已就绪，此次拒绝是后续 native 退出检查，不是先前缓存认领或运输未发布问题。
+**当前没有运行中的 VM 或 exec。P124 正式主链 `input/p124-arm64-formal.8juvut_y` / `37731` 已以 0 完成，最终只读检查 `69976` 也完成并回收重复介质；不要再轮询这些旧会话。原生组包和所有清理均已结束。** 原会话 `52767` 退出 1，不能再轮询。`input/p123-arm64-formal.35b9u8i1` 的 15 步升级、13 步冷恢复、批量双实例、两轮真实 Git 持久交付和同额度/工作位复用通过；在本版真实 Git 中断后，显式恢复 A 到达 `verify_native_exit` 并返回 `OUTCOME_UNKNOWN`。恢复阶段正常关机，原测试断电仍只有 `arm-crash` 一次。六节点只读诊断 `readonly-recover-refusal.mq9n_l06/readback.json` 确认没有结算意图文件，B 全部原记录、承诺、租约保留，两 Core 仍是原 boot 的出生记录。共享保护和认证 Root 已就绪，此次拒绝是后续 native 退出检查，不是先前缓存认领或运输未发布问题。
 
-两轮独立诊断已结束，下一步是 P124 原生组包与正式复验。诊断使用 P119 → P122 `.g6_4g42b` → P123 故障盘只读基底和唯一新观察写层，未派发恢复或业务，安装代码未改。原因、源码回归与待回收的第二轮小写层见文末。当前正式包仍是 `841f49a9fc51dd4abb46e8f75cd3006bed590211`；本地已有局部修复，尚非正式包实机通过。完整链路未通过，不提产品 PR。
+两轮独立诊断后，P124 已完成原生组包与正式复验；最终通过记录见文末。诊断使用 P119 → P122 `.g6_4g42b` → P123 故障盘只读基底和唯一新观察写层，未派发恢复或业务，安装代码未改。原因、源码回归与待回收的第二轮小写层见文末。该段历史包为 `841f49a9fc51dd4abb46e8f75cd3006bed590211`；当前 P124 为 47ae55b2，ARM64 主链已通过，其余验收仍未完成，不提产品 PR。
 
 P123 原生组包 `input/p123-arm64-native.ktndksh_` / `63112` 已以 0 完成并正常关机。先实际确认原 A 健康、正式停双 Core/C归零及固定平台，再在 1 核/3 GiB 单元重建 Work；三项对应编译产物完整覆盖，原后端及缓存、公共声明和 Web 逐字节保持。33,007 项库存、三份 ARM64 ELF、实际冷加载（含修复后的 Recovery 模块）、版本入口和宿主独立逐项导出核验通过。包位于 `input/p123-native-archives/p123-ktndksh_/crabot-0.0.0-sandbox-arm64-20261209p123-system-linux-arm64.tar.gz`，1,737,817,512 字节，SHA `a7121a651a511938ce6ecaac0371ed0ef015e5c10fbaa55f9a6d1ce9c1e0b2c9`，seal `172e55675ee73eb9f613af0e2c2fde8bd8cbf63b7749d7313e57c1a93c242707`。Work `sha256:5251cc3896c6c25ebcd1395fc32e0e827a6cc2656a5c3da11039439d8a24b12d`，2,218,014,720 字节，SHA `660782708e8599b0e245c2ff7d41998655bc36d521ba512ef16fdaa79935c863`。该成功 builder.qcow2 在重核成品、无句柄/进程/后继及原盘不变后已回收，实测释放 8,526,589,952 字节（约 7.94 GiB），可用约 56.38 GiB；成品/输入/日志保留。`66314` 清理会话也已完成 0。证据 `linux-arm64-p123-native-package-20261209.json` 和 `owned-p123-successful-builder-retirement-20261209.json`；没有对业务链预先写通过。
 
@@ -87,15 +87,15 @@ P122 的已通过证据：15 步正式升级、原登记保持及目标冷启动
 
 本次仅修上述已确认恢复契约内的顺序：先核所有者、请求和原目标，再执行原固定后端只读核验，随后所有原网络、维护、原退出和改账前检查保持。源码 `execution-prior-boot-recovery.ts` 和两项回归已改，21 项先红后绿、15 组共 407 项及 Core 类型/构建通过。公共 `.d.ts` 未变。源码证明 `linux-system-prior-boot-fresh-backend-qualification-order-source-20261209.json`；`input/p122-priorboot-qualification-order-20261209` 保留 red/green 与完整相关回归日志。Core 重编译还刷新两份无关模块的四个 sourcemap，新包不带入；只覆盖 recovery.js、recovery.js.map、recovery.d.ts.map 三项，保留其它原字节。
 
-下一步 P123 用 P122 `.g6_4g42b` 已核实正常关闭、Core idle、C/租约归零的位置作为只读基底。组包时先等待共享服务完整结束、按原管理入口停两个实例，再停该丢弃客机的固定平台服务，避免与组包竞争；正式构建器重建匹配 Work，完整库存/后端缓存/原生入口/正常关机及独立核验必须通过。随后从干净同源位置走正式升级，在 P123 自己的真实 Git 中形成中断并验证 A 的显式结算、A 健康时 B 结算、额度复用及普通下一次开机。P122 的旧未知工作不跨发行升级。现有 P122 故障不热写代码。后续共享 uplink/server 中断、早期 90/91、首次模块 15 秒及其它平台仍按原验收项推进；完整链路通过前不提产品 PR。
+此前 P123 使用 P122 `.g6_4g42b` 已核实正常关闭、Core idle、C/租约归零的位置作为只读基底。组包时先等待共享服务完整结束、按原管理入口停两个实例，再停该丢弃客机的固定平台服务，避免与组包竞争；正式构建器重建匹配 Work，完整库存/后端缓存/原生入口/正常关机及独立核验必须通过。随后从干净同源位置走正式升级，在 P123 自己的真实 Git 中形成中断并验证 A 的显式结算、A 健康时 B 结算、额度复用及普通下一次开机。P122 的旧未知工作不跨发行升级。现有 P122 故障不热写代码。后续共享 uplink/server 中断、早期 90/91、首次模块 15 秒及其它平台仍按原验收项推进；完整链路通过前不提产品 PR。
 
-当前正式包 `/Volumes/CrabotP118Fresh/p122-nwmbagza/crabot-0.0.0-sandbox-arm64-20261209p122-system-linux-arm64.tar.gz`，1,737,819,911 字节，SHA `bd691b4386a255cf68268c7289032d1c85f96728d6ecb4e588fde5efffe7165a`，seal `c9119f6720cbcb8e463bb253ee48b422292208626a964b48685b24c3ec2f845b`，源码 `6a627bf78b6ba6798efd2ad6dd0a338f3c968b3e`。构建 `input/p122-arm64-native.nwmbagza` 已正常关机，正式构建器重建 Work，原生冷加载先红后绿，原后端及缓存逐字节保持；33,007 项库存、三份 ARM64 程序及版本入口通过。成功 builder.qcow2 已回收，输入、日志和成品保留。原生证据与正式业务证据区分，不提产品 PR。
+历史基底包 `/Volumes/CrabotP118Fresh/p122-nwmbagza/crabot-0.0.0-sandbox-arm64-20261209p122-system-linux-arm64.tar.gz`，1,737,819,911 字节，SHA `bd691b4386a255cf68268c7289032d1c85f96728d6ecb4e588fde5efffe7165a`，seal `c9119f6720cbcb8e463bb253ee48b422292208626a964b48685b24c3ec2f845b`，源码 `6a627bf78b6ba6798efd2ad6dd0a338f3c968b3e`。构建 `input/p122-arm64-native.nwmbagza` 已正常关机，正式构建器重建 Work，原生冷加载先红后绿，原后端及缓存逐字节保持；33,007 项库存、三份 ARM64 程序及版本入口通过。成功 builder.qcow2 已回收，输入、日志和成品保留。原生证据与正式业务证据区分，不提产品 PR。
 
-P122 用例仅修正一处验收准备顺序：在进入 90 秒 held-work 单元和 45 秒真实 Git 持有观察前，先按原 240 秒共享恢复及 95 秒 A 健康窗口等待；生产超时与 held-Git 窗口不变。实际 native proof 通过，15 组坏记录被拒绝；见 `linux-arm64-p122-formal-case-prepared-20261209.json`。P121 原故障盘及三个只读原底上的诊断写层已用 gzip 完整保留，分别附有 `.archive.json` 恢复清单，原展开 qcow 已回收。原 `vm-state/trial.qcow2` 不存在不等于故障数据丢失；先看 `owned-p121-failed-disk-archival-result-20261209.json`，恢复必须保留原 P119 基础盘。当前 P122 case 独立使用 P119 原盘，不依赖这些已归档写层。
+P122 用例仅修正一处验收准备顺序：在进入 90 秒 held-work 单元和 45 秒真实 Git 持有观察前，先按原 240 秒共享恢复及 95 秒 A 健康窗口等待；生产超时与 held-Git 窗口不变。实际 native proof 通过，15 组坏记录被拒绝；见 `linux-arm64-p122-formal-case-prepared-20261209.json`。P121 原故障盘及三个只读原底上的诊断写层已用 gzip 完整保留，分别附有 `.archive.json` 恢复清单，原展开 qcow 已回收。原 `vm-state/trial.qcow2` 不存在不等于故障数据丢失；先看 `owned-p121-failed-disk-archival-result-20261209.json`，恢复必须保留原 P119 基础盘。历史 P122 case 独立使用 P119 原盘，不依赖这些已归档写层。
 
 历史 P121 第二轮：`/Volumes/CrabotP118Fresh/crabot-p121-9cgsvmeh/crabot-0.0.0-sandbox-arm64-20261209p121-system-linux-arm64.tar.gz`，1,737,760,960 字节，SHA `7fa619e873084905841add040112660654c9fab8d35fe19370fd623a99772be2`，seal `50347c254b80ad66b2bb13a149542168b029b8a4f830546e1a056f33b75780c3`，源码 `ac213026`。原生构建目录 `/private/tmp/crabot-p121-arm64-input-r2-ny_dci7k`，完整核验及正常关机通过，33,007 项清单。正式 case `input/p121-arm64-formal.axkc3y5x` 的会话 `45603` 已退出 1 并正常关机：15 步升级通过，原登记保持、A 恢复、B 停止；随后新开机恢复未就绪，真实双 Git 等阶段尚未运行。原 P119 donor 只读，故障 COW 完整保留。证据 `linux-arm64-p121-formal-upgrade-and-baseline-rejection-20261209.json`，不能重放已通过的升级冒充进展。
 
-冷启动已找到具体加载错误。四轮无网络只读探针确认原 SQLite、升级代及来源摘要、固定配置和单元一致。独立小增量层里的正式开机仍退出；前置检查的热读探针通过。保持原 512 MiB/1 核/64 进程、原干净环境和原模块加载顺序的冷读探针捕获 `ERR_INTERNAL_ASSERTION`：编译后 Core 正在 `require(execution-images.mjs)`，同时准备脚本还在并行加载该 ESM。独立 Node 22.22.3 子进程执行实际 boot 入口的加载语句同样复现。源码只将两组依赖顺序加载；回归先红后绿，安装/诊断相关共 53 项通过，原 Root 冷依赖加载通过。四平台既有 startup-control CI 已加该回归。`input/p121-boot-import-fix-20261209/{red,green}.tap` 保留；首个热读探针自身 `randomUUID` 引用错误也原样保留，不算产品错误。下一正式包需要包含这一修复并重跑实机链路，P121 不算完整通过。
+冷启动已找到具体加载错误。四轮无网络只读探针确认原 SQLite、升级代及来源摘要、固定配置和单元一致。独立小增量层里的正式开机仍退出；前置检查的热读探针通过。保持原 512 MiB/1 核/64 进程、原干净环境和原模块加载顺序的冷读探针捕获 `ERR_INTERNAL_ASSERTION`：编译后 Core 正在 `require(execution-images.mjs)`，同时准备脚本还在并行加载该 ESM。独立 Node 22.22.3 子进程执行实际 boot 入口的加载语句同样复现。源码只将两组依赖顺序加载；回归先红后绿，安装/诊断相关共 53 项通过，原 Root 冷依赖加载通过。四平台既有 startup-control CI 已加该回归。`input/p121-boot-import-fix-20261209/{red,green}.tap` 保留；首个热读探针自身 `randomUUID` 引用错误也原样保留，不算产品错误。该修复已由 P122 及后续包带入并实机核验，P121 自身不算完整通过。
 
 第一原生候选的启动/正常关机通过，完整性门禁正确拒绝 Python 缓存漂移。证据 `linux-arm64-p121-first-native-bytecode-rejection-20261209.json`：全是 `.pyc`，新增 1,438、改写 189、无缺项；CPython 3.12 新目录最小复现通过，Apple 系统 Python 默认禁写的首次探针不匹配保持。第二轮只修改私有构建脚本的导入 `-B`、现场标志断言和导入后原读取器复核，产品代码和所有校验门禁保持。第一轮完整被拒包在 `/Volumes/CrabotP118Fresh/crabot-p121-xdp70_j1/` 的 `.partial`，重复 4 GiB 传输盘已按「完整候选前缀+全零尾部」逐字节核验回收，全部日志保留。
 
@@ -104,7 +104,7 @@ P122 用例仅修正一处验收准备顺序：在进入 90 秒 held-work 单元
 - P120 的干净输入为 `a3d1b42716c4a4bcfa2acaec92b8a08214e45d55`，包位于 `/Volumes/CrabotP118Fresh/crabot-p120-p66pp73g/`；seal `95b3d762fa3ff2be01630ae76e5cc56c23f13f8a30221b525f256ec657f5c83c`，包 SHA-256 `c0ab6099bd07053c7e5d37201f89cc4472b5ee25a83252a463817f2b663bbe61`，1,737,693,494 字节。32,972 项清单和三个 ARM64 入口已独立核验，不能因包生成而报告实机链路通过。
 - 构建客体日志有输出校验、退出 0 和 kernel power down；宿主 launcher 未确认预期关机回调，按失败保存，未篡改原日志。独立验证见 `linux-arm64-p120-source-package-proof-20261209.json`。构建脚本目录 `/private/tmp/crabot-p120-arm64.gm31tk79`，原 VM 系统盘一直只读。
 - 两轮正式 VM 输入在 evidence 同级 `input/p120-arm64-formal.m3aek6wy` 和 `input/p120-arm64-formal.qitvt8t3`。首轮夹具早读 status 退出，未升级；第二轮标准暂存触发宿主 pressure=2 后由原保护停止，无新增 swap、正常关机。两份 qcow 写层先按完整原字节重建校验，再释放 RAM 副本；配方和 literals.gz 位于各自 `stopped-cow-recovery/`。basis 是上面的精确 P120 包，已有 evidence 目录同名物理磁盘副本并复核摘要。用 `input/restore-p120-trial-cow-20261209.py <恢复目录> --basis <物理包路径>` 已再次核验两份完整重建；默认只核验，输出须显式指定新物理磁盘文件且保留 40 GiB。原 RAM 包仍保留，新增的 `/Volumes/CrabotP120QA`（16 GiB）已安全卸载；原 P119 donor 不变。
-- 当前实机不足以继续标准完整暂存；计入本轮包和恢复材料后物理可用约 42 GiB，建议可用达到约 55 GiB（再腾约 14 GiB），且需先复查 pressure=1、无新增 swap。不要再次用大量 RAM 写层绕过宿主余量，也不要提高原健康期限或撤销保护。
+- 历史空间阻塞已由本任务自行清理解除；此处 42 GiB 旧采样不再是当前阻塞。当前空间以文末实测及继续前复查为准，不让用户清本任务垃圾，不用大量 RAM 写层绕过保护，不提高健康期限。
 - 旧实例显式恢复已完整接入源码工厂：`ExecutionPriorBootInstanceRecovery` 与原 Startup Root-only、同 UID busy 和维护检查组合；所有旧对象只按原完整 ID、非强制精确移除。固定 `/var/lib/crabot-execution/prior-boot-instances/u<uid>.json` 上限 1 MiB，current/previous 有界，保存原完整 SQL/对象/native 来源；对象逐一派发/消失，SQL committing 后只核原提交。清理跨 boot 时保留原目标与进度、重新核同一发行/profile/原账/原私有计划与当前库存，当前 native 退出重验，最终完成证明绑定实际提交 boot。原 SQL 及内存账本/域耦合发布后才唤醒容量；同一完成证明桥接旧来源进入原设施复验，普通 add/stop 不增权，修复不启动 Core/旧业务。重复请求保持后来的 Core 与新 C。71 组 1,548 项、CLI 50 项、Node 22 构建及编译后加载通过；原 Core 空闲/保留出生、部分删除/丢响应、连续两次 boot 续作、已派发 SQL 未证不得重写、完成后的下一次正常恢复等均为源码联调。真实 SQLite/文件，受控引擎/native，模拟 boot；正式 VM/真实 Git/硬限额仍待新包验收。见 `linux-system-prior-boot-installed-root-recovery-source-20261209.json`。上一个本地组件检查点 `f59e9754`。
 - 继续复查发现 P120 的 Python `_retained_boot_ids` 仍硬拒绝 v2。已在实际策略代码先复现，再只兼容已批准的 v2 当前库存投影；完整来源和中断资格由原 Node boot journal 验证，本消费者仍核实际 peer、当前 binding/操作/库存摘要/数量和 server 阶段。29 项策略及固定原始上游的 12 项补丁回归通过；新包必须重新从原始上游生成 Server 补丁及其摘要标记，不能复用旧 `.execution-runtime/server` 的标记。真实 VM 两种中断及后续普通开机仍待新包验证。见 `linux-system-boot-v2-python-inventory-source-20261209.json`。固定原始上游可用 `/input/p109-arm64-desktop.HjHfDEVs/upstream-pinned-for-regressions/OpenSandbox-release-1.2.1`（相对于验收根目录），其 11 项补丁输入已 check；官方原归档仍在 `downloads/opensandbox-release-1.2.1-official-20261129.tar.gz`。
 - 已从官方原归档（SHA `8fa82c0b…ead2`）独立提取 155 份、1,521,593 字节 Server 源码，原始检查后应用当前补丁，再核完整 11 项标记和原源码未变。新输入在 `/private/tmp/crabot-p121-backend-input-ja2pccx6`，`opensandbox-fresh-patched-server.tar.gz` 为 339,038 字节，SHA `de70aee710fde30db6746738489e3d38c857375baa7b4599f37782e51620dae3`，全部归档成员已读回。adapter SHA `c137931cd6ad489e3755f3f35de8b4592d191344de92baf8771a1fb087b3f653`、policy SHA `49cd74de02095d9ed1a61c86c9593b7faa690f144c99a4f93a020a57d4d55f15`，来源为干净执行源码检查点 `c6552547`。该包仅是下一 ARM64 发行的 Server 源输入；原生 `.execution-runtime` 重建、完整封包和 VM 仍未验收，不手填旧 runtime 的 ready 指纹。证据 `linux-arm64-p121-fresh-backend-source-input-20261209.json`。
@@ -151,13 +151,35 @@ P122 用例仅修正一处验收准备顺序：在进入 90 秒 held-work 单元
 1. 从 `/private/tmp/crabot-harness-sandbox-admin-20261208` 继续，先运行 `git status --short --branch`，确认分支和工作区；检查 `origin/main` 是否已前进。不要切换到默认语音工作树。
 2. 先读 `PROGRESS.md` 第 352 行起的 P117/P119 及最新验证记录、对应证据 JSON，以及上面列出的已确认实施计划。P117 已通过；不要重复消耗 VM 资源。
 3. 开 VM 前重新采样宿主磁盘和内存压力，确认留有足够余量；只在用户已批准的隔离 VM 或合格的原生 x64 环境测试。优先使用原盘的独立副本，保留 donor 和故障现场。
-4. 按已确认方案继续启动协调、早期诊断、共享开机续作和旧开机结算；先更新对应正式协议，按协议实现、定向回归、正式包验收。
+4. P124 的旧开机结算和再次开机已通过，不重跑。继续已确认的 shared boot v2 uplink/server 中断、early 90/91 和首次模块 15 秒实机专项；正式协议保持对应已发布版本，只有新增契约才走新的设计流程。
 5. 使用已实测的原生 x64 KVM 载体验收正式包。P09 外传已获明确许可且上传完成，继续验证实际鉴权下载和安装，不将载体测试冒充产品验收。
 6. 在途响应专项已有一次同封签完整通过和间歇失败的当次保护事实，保留成功与失败的区别，不反复跑健康片段代替待决实现。继续闭合间歇模块启动失败、P119 产品级启动并发/早期诊断、原未结算域恢复及 x64 正式链路，再完成 Linux/macOS/Windows user mode 及资源/管理后台跨平台验收。以上已有书面方案均已获准，不重复询问；新的独立设计才另行按规则处理。每项保留包摘要、平台和架构、投递及资源账本证据，不重开故障原盘重放业务。
 7. **全部正式链路通过之前不要提 PR。** 不要为了“推进”把未确认设计或待验收平台包装成已完成。
 
 第二轮自行清理收据：`evidence/owned-artifact-cleanup-second-pass-and-resume-20261209.json`。原 VM 基底、P123 故障盘和日志保留。P104/P105 归档新依赖 `input/p106-arm64-worker-diagnostics-ykQa1BKI/pre-p106-p105-disk.apfs-clone`，三份 P119 归档依赖原 P119 raw；保留不变。不得将并发执行的多份回收收据增量相加。
 
-最新 native 原因和源码：`input/p123-native-exit-diagnostic.nvx087u1` / 原会话 `4810` 与 `input/p123-native-exit-diagnostic.r_xeomul` / 原会话 `63879` 均正常完成并关机。前者失败行精确为 mountProof 的非路径根；后者保留实际挂载行 `net:[4026531840] /var/lib/crabot-execution/host-netns ... - nsfs nsfs rw`，三个原 slice 是 `loaded/inactive` 且所有资源字段为空，原 Core service 为 `not-found/inactive`。只修 nsfs 格式的内存候选进一步到达 unitProof 后被拒；其输出不算产品验收。两轮 state records 与安装 reader 均原样，Root、观察者、PID1 同一挂载 namespace。第一轮小诊断写层已回收，第二轮 `diagnostic.qcow2`（约 20 MB）待及时回收。
+最新 native 原因和源码：`input/p123-native-exit-diagnostic.nvx087u1` / 原会话 `4810` 与 `input/p123-native-exit-diagnostic.r_xeomul` / 原会话 `63879` 均正常完成并关机。前者失败行精确为 mountProof 的非路径根；后者保留实际挂载行 `net:[4026531840] /var/lib/crabot-execution/host-netns ... - nsfs nsfs rw`，三个原 slice 是 `loaded/inactive` 且所有资源字段为空，原 Core service 为 `not-found/inactive`。只修 nsfs 格式的内存候选进一步到达 unitProof 后被拒；其输出不算产品验收。两轮 state records 与安装 reader 均原样，Root、观察者、PID1 同一挂载 namespace。两轮小诊断写层均已回收，原脚本、日志、观察结果和恢复指引保持。
 
 现有本地修复是 native reader 正确接受已观测的 nsfs 网络 namespace 根；只有无任何资源、作业、invocation、fragment 的 inactive slice 可保留真实 `loaded` 元数据，service 仍须 not-found。本人意图的 decoder 同步同一条件，原记录/字段/摘要真实保留，不能伪造 not-found。三项复现先失败；目标 81 与相关 15 文件 422 通过，类型检查/构建通过，五份对应编译文件变化，公共声明不变。源码和报告在 `input/p123-native-exit-source-20261209`；首次广泛 Vitest native GC 崩溃未产测试结果，已保留 `.ips` 并以单 fork worker 完整重跑通过。最终源 diff 已通读，生产仅局部条件，无需额外简化。下一 P124 可沿 P123 组包 recipe 复用 P122 基底，带入先前 Recovery 三份和本次五份产物，共 8 项；不要把源通过称为正式恢复通过。不要热改故障盘或提前提 PR。
+
+当前源冻结为 `47ae55b2a6ac9a923c9778b041b7f6abba5776bc` / tree `fda2a813a5d4ed8950c8e113e7e22f71b15c4d53`；其后仅进度/交接文档变化。原生 recipe `input/p124-repack-20261209` 从 P122 干净基底复用原材料，精确带入旧 Recovery 3 项及本次 5 项产物，额外逐一冷加载 native reader 和 settlement journal。SOURCE 仍固定 47ae55b2，不因文档变化重打源码。
+
+P123 故障层已按原字节无损归档并完整解码核验：`input/p123-arm64-formal.35b9u8i1/vm-state/trial.qcow2.gz` 5,410,247,472 字节，原展开 11,235,885,056 字节；原路径旁 `.archive.json` 提供完整 SHA 和恢复方法。原 P122 `.g6_4g42b` 与原 P119 backing 均保持，不可清理。归档收据 `owned-p123-failed-disk-archival-result-20261209.json`；可用约 61.44 GiB 后启动新组包。
+
+首次 P124 原生组包 `input/p124-arm64-native.srf9wm2b` / `23771` 已退出 1、正常关机，源码不是失败原因：原宿主保护捕获新增 244 页换出，内存 51%、压力 1、物理余量仍约 57.5 GiB。没有合格包。此试验真实完成旧 A 健康确认、正常停止双 Core 与 C/租约/容器归零及固定平台停机；构建刚开始即中止。保留 `native-run.json`、原日志和约 4.31 GiB 小写层，待当前运行结束后无损归档回收，勿永久积累。`host-quiescence.json` 记录后续 12 次采样换出值恒定 7813986，未启动 VM、未放宽门禁；据此同源码重新开一份独立组包 `1fw57rq6` / `8531`，当前正在准备。
+
+当前候选若通过，用 `/private/tmp/prepare-p124-formal-20261209.py` 生成正式用例；该准备器已静态编译但尚未运行，固定消费 `1fw57rq6` 的实际合格成品，增加 native 冷加载标志的负面门禁。先独立导出核验、正常关机和成功 builder 回收，再在 P122 干净基底正式升级到 P124，完成同版真实 Git、全实例受阻后的 A/B 显式恢复、精确额度复用和下一次开机。若当前候选失败，不能把未合格 Native 记录交给正式准备器。完整链路通过前不提产品 PR。
+
+P124 原生组包第二次已以 0 完成（`8531` 已关闭）。33,007 项完整库存、三个 ARM64 ELF、原后端/cache/Web、公有声明、8 项精确增量、实际冷加载三模块及最终 CLI 版本、Work 重建、宿主独立读回通过，正常关机。源码 47ae55b2，seal `e307b76bbd24145b9e29741807a30254f80e976a76b42943e53c3a0d68941b3a`，包 `input/p124-native-archives/p124-1fw57rq6/crabot-0.0.0-sandbox-arm64-20261209p124-system-linux-arm64.tar.gz`，1,737,791,553 字节，SHA `63eda14ce1ac77f305c7cafed146814c5930bedb12c278894725f94b454a4c9b`。Work `sha256:3d4b05047c20f73c968df0c306cbcc2bd669c47daf41996b08cf40e4d166cf12`，2,218,014,720 字节，SHA `499145b44f18e2bc495d9d17c267bbe69fe7995def96a24ba316e447c1c687ba`。host min 51,596,771,328 B、memory 51%、pressure 1、new swapouts 0。证据 `linux-arm64-p124-native-package-20261209.json`，仍不算业务通过。
+
+两份新构建写层均及时处理：成功层核验后回收 7,976,505,344 B；首个保护中止层 4,623,958,016 B 完整归档为 1,875,107,950 B，独立回读后回收，收据 `owned-p124-first-builder-refusal-archival-result-20261209.json`，原路径旁 `.archive.json` 可恢复。原 P119、P122 基底及所有日志保持。清理后约 58.03 GiB，再按原 55/40 GiB 和内存门禁启动正式链路。
+
+当前正式 case `input/p124-arm64-formal.8juvut_y` / `37731` 已启动，预备器对 15 项坏 native 记录拒绝。先查当前会话及实际阶段日志，不重放在途升级。固定 P122 干净基底→P124 正式升级、同版双 Git/回收复用、一次真实 Git 在途测试断电、旧 A 显式结算后 A 健康时结算旧 B、精确额度复用、重复请求及下一次普通开机。源码与限额不再变，恢复的外层观察仍 127 秒覆盖原 120 秒运输。首次 Native 保护退出不算成品，第二次通过也不替代当前正式链路。完整链路通过前不提 PR。
+
+本轮 P124 Linux ARM64 正式主链已全部通过，详见 `evidence/linux-arm64-p124-full-chain-and-prior-boot-recovery-20261209.json`。五个不同 boot、同 Source47/e307：升级 `4565a827-9569-4c13-80f8-3e7872f7ad9e`，baseline `6dd5f563-d75f-4890-968f-a7058abe14c1`，真实 Git 测试断电 `7da71d41-8b4b-4ad1-80e2-f9193922976c`，旧实例结算 `1ae1e2c3-ad21-475b-924c-212975eb0a67`，再次普通开机 `83d4b6b0-ff0d-4607-9a21-4ee9ed87b3fb`。只有 arm-crash 是明确测试断电，其余阶段和最终 probe 均正常关机。15 步正式升级、管理员批量、两轮双 Git、资源限额/AppArmor、额度回收复用通过；A 原 Core 显式结算后 B 原账原额度不动，A 真实 Git 运行时 B 结算、旧 C/租约只归还一次，新 B 复用同槽同预算。恢复动作未启动 Core 或改旧 trace，重复恢复保持新 Core 和新工作。再次普通启动成功消费持久证明并继续双 Git/额度复用。
+
+最终六节点只读记录 `input/p124-arm64-formal.8juvut_y/readonly-final-state.t4qh0f0_/readback.json`：两 Core idle、工作承诺和租约 0、所有域 stopped；两份 prior-boot settlement committed，保留真实 loaded/inactive slice 值，原三层盘身份不变、不回放日志、不起产品服务，正常退出。重复 kernel/initrd 自动回收，仅唯一附加内容和精确重建说明保留。最新合格可复用盘 `input/p124-arm64-formal.8juvut_y/vm-state/trial.qcow2` 应保留；其 backing 仍是原 P122 `.g6_4g42b` → 原 P119 raw。source 47ae55b2；后续文档更新不属于包代码。不要为后续独立专项重放这条已验收链。
+
+本轮宿主 min physical 48,290,594,816 B（约 44.97 GiB）、memory 50%、pressure 1、new swapouts 0；目前可用约 47.68 GiB。上一次清理的 61.44 GiB 是打包/新验收盘形成前的值，不当作当前空间。成功与中止构建层均已按上文即时回收/无损归档，新保留占用是当前正式包、最新可复用验收盘和必要日志证据。后续环境预算不足时自行处理本任务旧产物，不能再让用户清垃圾；不得误清原 P100/P101/P115/P119、Windows/ISO、当前验收 backing 或业务 Docker。不要把重叠的空间收据增量求和。
+
+当前目标仍 active，整个 Crabot 沙盒任务未完、没有 PR。下一顺序：先 Linux shared boot v2 的 uplink/server 两类中断，以及 early 90/91 与模块 15 秒真实分支；随后当前源码原生 x64 产品业务链、管理后台故障 UX 和 Linux/macOS/Windows user mode。保留真实性边界：本轮模型是本地夹具，实际 harness/MCP/Git/内核/Admin 投递；不等于真实模型、x64、外部 Worker 或全部平台验收。Windows MXC 真 Node 仍失败，user mode 默认/长期关闭警告及修复重试等仍须产品接线。另做 200 实例/大规模弹性覆盖审查：当前 99 绑定、固定 1 GiB Core 基线不得暗称支持 200。磁盘限额和迁移仍不做。已有书面批准继续执行，不重复征求；完整要求通过前不提产品 PR。
