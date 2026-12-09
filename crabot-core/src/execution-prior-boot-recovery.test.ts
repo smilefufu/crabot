@@ -174,6 +174,31 @@ async function nextBoot(f: ReturnType<typeof fixture>, bootId: string, operation
 }
 
 describe('Root explicit original-instance recovery integration', () => {
+  it('qualifies a freshly published backend before requiring its claimed native peers', async () => {
+    const f = fixture(true), sibling = f.store.read('commitment', 'sibling-C')
+    let peersClaimed = false
+    f.dependencies.assertAvailable.mockImplementation(() => {
+      if (!peersClaimed) throw new ExecutionControlError('NOT_READY')
+    })
+    f.dependencies.qualify.mockImplementation(async () => { peersClaimed = true;return true })
+    await expect(f.recovery().recover(f.plan.account.uid, () => {})).resolves.toEqual({
+      uid: f.plan.account.uid, instance_id: f.plan.instance_id, settled: true, prepared: true,
+    })
+    expect(f.dependencies.assertAvailable).toHaveBeenCalled()
+    expect(f.store.read('commitment', 'old-C')).toBeNull()
+    expect(f.store.read('commitment', 'sibling-C')).toEqual(sibling)
+    expect(f.journal().read()?.current.phase).toBe('committed')
+  })
+
+  it('does not qualify the backend or mutate old work for an already expired request', async () => {
+    const f = fixture(true)
+    await expect(f.recovery().recover(f.plan.account.uid, () => { throw new ExecutionControlError('STALE_INSTANCE') })).rejects.toThrow('STALE_INSTANCE')
+    expect(f.dependencies.qualify).not.toHaveBeenCalled()
+    expect(f.removed).toEqual([])
+    expect(f.store.read('commitment', 'old-C')).not.toBeNull()
+    expect(fs.existsSync(path.join(f.config.directory, 'u' + f.plan.account.uid + '.json'))).toBe(false)
+  })
+
   it.each([false, true])('settles old work and repairs facilities across the older source boot, original Core running=%s', async running => {
     const f = fixture(running), sibling = f.store.read('commitment', 'sibling-C')
     await expect(f.repair.repair(f.store, f.plan, () => {}, f.stage)).rejects.toThrow('OUTCOME_UNKNOWN')

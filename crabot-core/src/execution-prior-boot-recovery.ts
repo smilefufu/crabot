@@ -62,12 +62,14 @@ export class ExecutionPriorBootInstanceRecovery {
     let stage = 'verify_target'
     try {
       const plan = structuredClone(d.resolve(uid))
-      const current = () => {
-        d.assertOwner();d.store.assertAvailable();assertRequest();d.assertAvailable(plan)
+      const assertTarget = () => {
+        d.assertOwner();d.store.assertAvailable();assertRequest()
         if (plan.account.uid !== uid || !isDeepStrictEqual(d.resolve(uid), plan)) throw new ExecutionControlError('STALE_INSTANCE')
         d.target(plan)
       }
-      current()
+      const current = () => { assertTarget();d.assertAvailable(plan) }
+      // Qualification claims the shared backend peers before the availability gate uses them.
+      assertTarget()
       if (await d.qualify() !== true) return notReady()
       current()
       const target = d.target(plan)
