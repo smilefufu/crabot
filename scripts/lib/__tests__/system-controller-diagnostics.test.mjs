@@ -118,11 +118,29 @@ test('the actual reader selects only metadata and a fixed short-lived system jou
     assert.equal(options.maxBuffer, 262144);assert.equal(options.killSignal, 'SIGKILL');assert.equal(options.cwd, '/')
     assert.deepEqual(Object.keys(options.env).sort(), ['LANG', 'PATH', 'SYSTEMD_COLORS', 'SYSTEMD_PAGER'])
     assert.ok(argv.includes('_PID=1') && argv.includes('_UID=0') && argv.includes('_TRANSPORT=journal'))
-    assert.ok(argv.includes('UNIT=' + unit) && argv.includes('--boot=' + boot))
+    assert.ok(argv.includes('UNIT=' + unit) && argv.includes('--boot=' + boot.replaceAll('-', '')))
     const fields = argv.find(value => value.startsWith('--output-fields=')).split('=')[1].split(',')
     for (const forbidden of ['MESSAGE', 'COMMAND', '_CMDLINE', '_EXE']) assert.ok(!fields.includes(forbidden))
     return { stdout: '', stderr: '' }
   })
   assert.equal(count, 1)
   await assert.rejects(querySystemControllerJournal(boot, ['--file=/employee/private'], () => assert.fail('must not run')))
+})
+
+for (const status of [90, 91]) test('the real query adapter preserves the original exit through native boot parsing: ' + status, async () => {
+  const f = fixture(status), before = structuredClone(f.saved)
+  let count = 0
+  const results = await readSystemControllerExitDiagnostics([f.observation], { ...f.options,
+    readJournal: (id, units) => querySystemControllerJournal(id, units, async (program, argv) => {
+      count++;assert.equal(program, '/usr/bin/journalctl')
+      // systemd 255 rejects a dashed UUID before reading any event, as verified in the ARM64 guest.
+      if (!argv.includes('--boot=' + boot.replaceAll('-', ''))) throw new Error('Failed to parse boot descriptor')
+      assert.ok(argv.includes('UNIT=' + unit))
+      return { stdout: f.rows.map(row => JSON.stringify(row)).join('\n'), stderr: '' }
+    }),
+  })
+  assert.equal(count, 1);assert.equal(results.length, 1)
+  assert.match(results[0].message, new RegExp('退出状态 ' + status))
+  assert.match(results[0].message, status === 90 ? /数据目录不存在/ : /未通过本人私有目录核验/)
+  assert.deepEqual(f.saved, before)
 })

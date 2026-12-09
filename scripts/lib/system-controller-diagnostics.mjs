@@ -16,7 +16,7 @@ const fields = ['_PID', '_UID', '_TRANSPORT', '_BOOT_ID', 'MESSAGE_ID', 'UNIT', 
 export async function querySystemControllerJournal(bootId, units, run = execute) {
   if (!uuid(bootId) || !Array.isArray(units) || !units.length || units.length > candidatesLimit
     || !units.every(unit => /^crabot-core-[a-f0-9]{32}\.service$/.test(unit))) throw new Error('Controller journal scope unavailable')
-  const result = await run('/usr/bin/journalctl', ['--system', '--boot=' + bootId, '--quiet', '--no-pager', '--output=json',
+  const result = await run('/usr/bin/journalctl', ['--system', '--boot=' + bootId.replaceAll('-', ''), '--quiet', '--no-pager', '--output=json',
     '--output-fields=' + fields.join(','), '--lines=201', '_PID=1', '_UID=0', '_TRANSPORT=journal',
     'MESSAGE_ID=' + startedId, 'MESSAGE_ID=' + exitedId, ...units.map(unit => 'UNIT=' + unit)],
   { env: { PATH: '/usr/bin:/bin', LANG: 'C', SYSTEMD_PAGER: 'cat', SYSTEMD_COLORS: '0' }, cwd: '/',
