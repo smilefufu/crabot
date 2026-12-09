@@ -134,6 +134,7 @@ interface InternalSocketHandle {
 export class SlackClient implements SlackApi {
   connected = false
   private readonly web: WebClient
+  private readonly historyWeb: WebClient
   private readonly socket: SocketModeClient
   private readonly connectTimeoutMs: number
   private readonly reconnectTimeoutMs: number
@@ -148,6 +149,8 @@ export class SlackClient implements SlackApi {
     this.connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS
     this.reconnectTimeoutMs = options.reconnectTimeoutMs ?? DEFAULT_RECONNECT_TIMEOUT_MS
     this.web = new WebClient(botToken, { logger: silentLogger, timeout: 15000, maxRequestConcurrency: 1, retryConfig: { retries: 0 }, rejectRateLimitedCalls: true, allowAbsoluteUrls: false })
+    // Isolate read-only conversations.history from write queue (maxRequestConcurrency: 1) and fail faster per page.
+    this.historyWeb = new WebClient(botToken, { logger: silentLogger, timeout: 8000, maxRequestConcurrency: 2, retryConfig: { retries: 0 }, rejectRateLimitedCalls: true, allowAbsoluteUrls: false })
     const socketLogger = createSocketLogger()
     this.socket = new SocketModeClient({
       appToken,
@@ -336,7 +339,8 @@ export class SlackClient implements SlackApi {
   }
 
   async call(method: string, args: Record<string, unknown> = {}): Promise<SlackResult> {
-    try { return await this.web.apiCall(method, args) as SlackResult }
+    const client = method === 'conversations.history' ? this.historyWeb : this.web
+    try { return await client.apiCall(method, args) as SlackResult }
     catch (error) {
       let fallback = 'SERVICE_UNAVAILABLE'
       if (method === 'chat.postMessage' || method === 'reactions.add') fallback = 'CHANNEL_SEND_FAILED'

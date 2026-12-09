@@ -7,7 +7,7 @@
  * @see crabot-docs/protocols/protocol-agent-v3.md §4
  */
 
-import type { EngineMessage } from '../engine/index.js'
+import type { EngineMessage, KeyDirectiveExcerpt } from '../engine/index.js'
 import type { ManagerImageRef } from './image-vision'
 import type { ManagerKey } from '../workers/harness/ledger-types'
 
@@ -22,6 +22,10 @@ export interface ManagerSessionState {
   readonly rollingSummary?: string
   /** 最近 K 条原始消息(正序) */
   readonly recent: ReadonlyArray<EngineMessage>
+  /** Deterministic FIFO recent human directive excerpts folded into rollingSummary (not re-summarized by LLM). */
+  readonly recentHumanExcerpts?: ReadonlyArray<KeyDirectiveExcerpt>
+  /** Max timestamp (Unix ms) among messages folded into rollingSummary. */
+  readonly foldedThroughTimestamp?: number
   /** 已原子写入会话的人类来源消息 ID（历史 state 缺失时按空集处理）。 */
   readonly committedHumanMessageIds?: ReadonlyArray<string>
   /** 上次活动时间(ISO) */

@@ -23,7 +23,7 @@ describe('shared continuity rules', () => {
     const manager = createManagerCompactionProfile({ onBatchApplied })
     expect(manager.summarySystemPrompt).toBe(builtin.summarySystemPrompt)
     expect(manager.summarySystemPrompt).toContain('来源和适用范围')
-    expect(manager.preferredKeepRecent).toBe(20)
+    expect(manager.preferredKeepRecent).toBe(6)
     expect(builtin.preferredKeepRecent).toBe(6)
     expect(manager.summaryMessagePrefix).not.toBe(builtin.summaryMessagePrefix)
     expect(manager.onBatchApplied).toBe(onBatchApplied)
@@ -737,9 +737,9 @@ describe('ContextManager', () => {
       const messages: EngineMessage[] = [
         taskMessage,
         createAssistantMessage([{ type: 'text', text: 'OK 开始干' }], 'end_turn'),
-        createUserMessage('shell 输出 1'),
+        createUserMessage('shell 输出 1: ' + 'log '.repeat(25)),
         createAssistantMessage([{ type: 'text', text: '继续' }], 'end_turn'),
-        createUserMessage('shell 输出 2'),
+        createUserMessage('shell 输出 2: ' + 'log '.repeat(25)),
         createAssistantMessage([{ type: 'text', text: '快好了' }], 'end_turn'),
       ]
 
@@ -1411,11 +1411,11 @@ describe('ContextManager.compactIncrementally', () => {
     const prompt = promptText(calls[0])
     // tool_use.input stays 100% verbatim
     expect(prompt).toContain(JSON.stringify(fullInput))
-    // Manager tool_result is bounded head+tail with 4000 cap, keeping tail evidence
+    // Manager tool_result is bounded head+tail with 1500 cap, keeping tail evidence
     expect(prompt).toContain('RES_HEAD_')
     expect(prompt).toContain('_RES_EXIT_CODE=0_TAIL')
     expect(prompt).toContain('工具输出已截断（省略中段）')
-    expect(prompt).not.toContain('r'.repeat(5000))
+    expect(prompt).not.toContain('r'.repeat(1600))
     // Bloated previousSummary (>6000 chars) appends slimming directive
     expect(prompt).toContain('主动瘦身收敛至约 2000~4000 字')
   })
@@ -1492,5 +1492,199 @@ describe('ContextManager.compactIncrementally', () => {
     expect(JSON.stringify(result.messages)).not.toContain('内容已省略')
     expect(cm.estimateCompactionStateTokens(result.state, createManagerCompactionProfile())).toBeGreaterThan(27_200)
     expect(cm.estimateCompactionStateTokens(result.state, createManagerCompactionProfile())).toBeLessThanOrEqual(32_000)
+  })
+})
+
+describe('layered compaction v2 extensions', () => {
+  it('estimates single-key raw_reasoning by text length while preserving JSON estimation for structured blocks', () => {
+    const cm = new ContextManager({ maxContextTokens: 100_000 })
+    const plain = createAssistantMessage([
+      { type: 'raw_reasoning', data: { reasoning_content: 'Line1\nLine2\n' + 'x'.repeat(390) } },
+    ], 'end_turn')
+    const structured = createAssistantMessage([
+      { type: 'raw_reasoning', data: { type: 'thinking', thinking: 'abc', signature: 'sig-123' } },
+    ], 'end_turn')
+    // 402 chars / 4 + 4 overhead = 105 tokens (much smaller than JSON wrapper + escaped quotes)
+    expect(cm.estimateMessageTokens(plain)).toBe(Math.ceil(402 / 4) + 4)
+    expect(cm.estimateMessageTokens(structured)).toBe(
+      Math.ceil(JSON.stringify({ type: 'thinking', thinking: 'abc', signature: 'sig-123' }).length / 4) + 4,
+    )
+  })
+
+  it('D2a: slims digested non-directive system events on both Manager and Builtin while keeping directives intact', async () => {
+    const cm = new ContextManager({ maxContextTokens: 40_000 }) // protectWindow = 6k tokens
+    const managerHuman = createUserMessage('<message ts="10:00" from="alice">IMPORTANT_DECISION_KEEP</message>')
+    const oldActivity = createUserMessage(
+      `<crabot-event class="content" kind="activity_available" worker_id="w-1" seq="3">\nworker 最后说:\n${'verbose '.repeat(7500)}\n</crabot-event>`,
+    )
+    const oldReview = createUserMessage(
+      `[后台派工复核结果]\n${JSON.stringify({ review_id: 'rev-1', outcome: 'allowed', review_status: 'settled', padding: 'p'.repeat(60_000) })}\n完成通知`,
+    )
+    const recentPadding = createAssistantMessage([{ type: 'tool_use', id: 'pad-m', name: 'get_worker_state', input: { worker_id: 'w-2' } }], 'tool_use')
+    const recentPadRes = createToolResultMessage('pad-m', 'P'.repeat(24_000), false)
+    const afterPad = createAssistantMessage([{ type: 'text', text: 'ok' }], 'end_turn')
+
+    const { adapter, calls } = scriptedAdapter(() => ({ text: 'unused' }))
+    const mRes = await cm.compactIncrementally({
+      state: {
+        protectedHead: [],
+        history: [managerHuman, oldActivity, oldReview, recentPadding, recentPadRes, afterPad],
+        protectedTail: [],
+      },
+      profile: createManagerCompactionProfile(),
+      target: { kind: 'fit_hard_cap', hardCapTokens: 32_000 },
+      adapter,
+      model: 'test',
+    })
+    expect(calls).toHaveLength(0)
+    expect(mRes.batchesApplied).toBe(1)
+    expect(mRes.consumedMessages).toBe(0)
+    expect(mRes.prunedToolResults).toBe(2)
+    expect(mRes.state.history[0]).toEqual(managerHuman)
+    expect((mRes.state.history[1] as { content: string }).content).toContain('[旧执行器事件已瘦身（kind=activity_available, worker_id=w-1, seq=3')
+    expect((mRes.state.history[2] as { content: string }).content).toContain('[旧派工复核事件已瘦身（后台派工复核结果')
+    // Must not re-prune once slimmed
+    expect((await cm.compactIncrementally({
+      state: mRes.state,
+      profile: createManagerCompactionProfile(),
+      target: { kind: 'fit_hard_cap', hardCapTokens: 32_000 },
+      adapter,
+      model: 'test',
+    })).batchesApplied).toBe(0)
+
+    const builtinInput = createUserMessage('[manager input]\nKEEP_DIRECTIVE_' + 'd'.repeat(200))
+    const bgNote = createUserMessage(`<bg-notification>\nshell_1 completed ${'log '.repeat(15_000)}\n</bg-notification>`)
+    const subNote = createUserMessage(`<sub_agent_notification>\nagent_2 finished: ${'detail '.repeat(10_000)}\n</sub_agent_notification>`)
+    const bPad = createAssistantMessage([{ type: 'tool_use', id: 'pad-b', name: 'Read', input: { file_path: '/a.ts' } }], 'tool_use')
+    const bPadRes = createToolResultMessage('pad-b', 'B'.repeat(24_000), false)
+    const bAfter = createAssistantMessage([{ type: 'text', text: 'done' }], 'end_turn')
+    const bRes = await cm.compactIncrementally({
+      state: {
+        protectedHead: [createUserMessage('task')],
+        history: [builtinInput, bgNote, subNote, bPad, bPadRes, bAfter],
+        protectedTail: [],
+      },
+      profile: createBuiltinCompactionProfile(),
+      target: { kind: 'fit_hard_cap', hardCapTokens: 32_000 },
+      adapter,
+      model: 'test',
+    })
+    expect(calls).toHaveLength(0)
+    expect(bRes.batchesApplied).toBe(1)
+    expect(bRes.prunedToolResults).toBe(2)
+    expect(bRes.state.history[0]).toEqual(builtinInput)
+    expect((bRes.state.history[1] as { content: string }).content).toContain('[旧系统事件已瘦身（bg-notification')
+    expect((bRes.state.history[2] as { content: string }).content).toContain('[旧系统事件已瘦身（sub_agent_notification')
+  })
+
+  it('D2b: supersedes stale snapshot calls while preserving distinct cursors, file slices, and errored retries', async () => {
+    const cm = new ContextManager({ maxContextTokens: 40_000 }) // protectWindow = 6k tokens
+    const history: EngineMessage[] = [
+      // Superseded: get_worker_state(w-1)
+      createAssistantMessage([{ type: 'tool_use', id: 's1', name: 'get_worker_state', input: { worker_id: 'w-1' } }], 'tool_use'),
+      createToolResultMessage('s1', 'OLD_STATE_' + 'x'.repeat(110_000), false),
+      // Preserved: get_worker_activity page 1 (after=0) vs page 2 (after=10)
+      createAssistantMessage([{ type: 'tool_use', id: 'a1', name: 'get_worker_activity', input: { worker_id: 'w-1', after: 0 } }], 'tool_use'),
+      createToolResultMessage('a1', 'ACT_PAGE1_' + 'y'.repeat(1800), false),
+      createAssistantMessage([{ type: 'tool_use', id: 'a2', name: 'get_worker_activity', input: { worker_id: 'w-1', after: 10 } }], 'tool_use'),
+      createToolResultMessage('a2', 'ACT_PAGE2_' + 'z'.repeat(1800), false),
+      // Not superseded because newer call is_error=true: get_worker_state(w-err)
+      createAssistantMessage([{ type: 'tool_use', id: 'e1', name: 'get_worker_state', input: { worker_id: 'w-err' } }], 'tool_use'),
+      createToolResultMessage('e1', 'GOOD_OLD_STATE_KEEP_' + 'k'.repeat(1200), false),
+      createAssistantMessage([{ type: 'tool_use', id: 'e2', name: 'get_worker_state', input: { worker_id: 'w-err' } }], 'tool_use'),
+      createToolResultMessage('e2', 'transient rpc timeout', true),
+      // Recent window padding (> 6k tokens) + newest get_worker_state(w-1)
+      createAssistantMessage([{ type: 'tool_use', id: 's2', name: 'get_worker_state', input: { worker_id: 'w-1' } }], 'tool_use'),
+      createToolResultMessage('s2', 'NEW_STATE_' + 'n'.repeat(24_000), false),
+      createAssistantMessage([{ type: 'text', text: 'ack' }], 'end_turn'),
+    ]
+    const { adapter } = scriptedAdapter(() => ({ text: 'unused' }))
+    const mRes = await cm.compactIncrementally({
+      state: { protectedHead: [], history, protectedTail: [] },
+      profile: createManagerCompactionProfile(),
+      target: { kind: 'fit_hard_cap', hardCapTokens: 32_000 },
+      adapter,
+      model: 'test',
+    })
+    expect(mRes.batchesApplied).toBe(1)
+    expect((mRes.state.history[1] as any).toolResults[0].content).toContain('[旧 get_worker_state 快照已被更新调用覆盖')
+    expect((mRes.state.history[3] as any).toolResults[0].content).toContain('ACT_PAGE1_')
+    expect((mRes.state.history[7] as any).toolResults[0].content).toContain('GOOD_OLD_STATE_KEEP_')
+
+    // Builtin: Read(same slice) superseded, Read(different offset) preserved
+    const bHistory: EngineMessage[] = [
+      createAssistantMessage([{ type: 'tool_use', id: 'r1', name: 'Read', input: { file_path: '/f.ts', offset: 1, limit: 50 } }], 'tool_use'),
+      createToolResultMessage('r1', 'SLICE_1_OLD_' + 'x'.repeat(110_000), false),
+      createAssistantMessage([{ type: 'tool_use', id: 'r2', name: 'Read', input: { file_path: '/f.ts', offset: 51, limit: 50 } }], 'tool_use'),
+      createToolResultMessage('r2', 'SLICE_2_DIFF_' + 'd'.repeat(1200), false),
+      createAssistantMessage([{ type: 'tool_use', id: 'r3', name: 'Read', input: { file_path: '/f.ts', offset: 1, limit: 50 } }], 'tool_use'),
+      createToolResultMessage('r3', 'SLICE_1_NEW_' + 'n'.repeat(24_000), false),
+      createAssistantMessage([{ type: 'text', text: 'read done' }], 'end_turn'),
+    ]
+    const bRes = await cm.compactIncrementally({
+      state: { protectedHead: [createUserMessage('task')], history: bHistory, protectedTail: [] },
+      profile: createBuiltinCompactionProfile(),
+      target: { kind: 'fit_hard_cap', hardCapTokens: 32_000 },
+      adapter,
+      model: 'test',
+    })
+    expect(bRes.batchesApplied).toBe(1)
+    expect((bRes.state.history[1] as any).toolResults[0].content).toContain('[旧 Read 快照已被更新调用覆盖')
+    expect((bRes.state.history[3] as any).toolResults[0].content).toContain('SLICE_2_DIFF_')
+  })
+
+  it('D3: preserves FIFO keyDirectiveExcerpts across Builtin folds without re-feeding them to LLM', async () => {
+    const cm = new ContextManager({ maxContextTokens: 200_000, keepRecentMessages: 1 })
+    const ts1 = Date.UTC(2026, 11, 9, 2, 0, 0)
+    const ts2 = Date.UTC(2026, 11, 9, 3, 15, 0)
+    const d1 = { ...createUserMessage('[manager input]\nOLD_RULE: 必须保留审计日志'), timestamp: ts1 }
+    const d2 = { ...createUserMessage('[manager input]\nMID_RULE: 先跑单测再改代码 ' + 'a'.repeat(3500)), timestamp: ts2 }
+    const d3 = { ...createUserMessage('[manager input]\nNEW_RULE: 端口固定 29001 ' + 'b'.repeat(3500)), timestamp: ts2 + 60_000 }
+    const padA = { ...createAssistantMessage([{ type: 'tool_use', id: 'tu-d', name: 'Read', input: {} }], 'tool_use'), timestamp: ts1 + 1000 }
+    const padR = { ...createToolResultMessage('tu-d', 'TOOL_OUT_'.repeat(300), false), timestamp: ts1 + 2000 }
+    const { adapter, calls } = scriptedAdapter((_p, idx) => ({ text: `summary-${idx}` }))
+
+    const first = await cm.compactBuiltinMessages({
+      messages: [
+        createUserMessage('origin task'),
+        d1,
+        padA,
+        padR,
+        d2,
+        createUserMessage('keep'),
+      ],
+      adapter,
+      model: 'test',
+      target: { kind: 'preserve_recent' },
+    })
+    expect(first.failedReason).toBeUndefined()
+    expect(first.state.keyDirectiveExcerpts?.map(e => e.text)).toEqual([d1.content, d2.content])
+    expect(first.state.foldedThroughTimestamp).toBe(ts2)
+    const headerMsg = (first.messages[1] as { content: string }).content
+    expect(headerMsg).toContain('已折叠至 ')
+    expect(headerMsg).not.toContain('get_history')
+    expect(headerMsg).toContain('OLD_RULE')
+    expect(headerMsg).toContain('MID_RULE')
+
+    const padA2 = { ...createAssistantMessage([{ type: 'tool_use', id: 'tu-d2', name: 'Read', input: {} }], 'tool_use'), timestamp: ts2 + 10_000 }
+    const padR2 = { ...createToolResultMessage('tu-d2', 'TOOL_OUT_2_'.repeat(300), false), timestamp: ts2 + 20_000 }
+    const second = await cm.compactBuiltinMessages({
+      messages: [
+        ...first.messages.slice(0, -1),
+        padA2,
+        padR2,
+        d3,
+        createUserMessage('latest'),
+      ],
+      adapter,
+      model: 'test',
+      target: { kind: 'preserve_recent' },
+    })
+    expect(second.failedReason).toBeUndefined()
+    const secondPrompt = promptText(calls[1])
+    expect(secondPrompt).toContain('此前摘要:\nsummary-0')
+    expect(secondPrompt).not.toContain('OLD_RULE')
+    expect(secondPrompt).not.toContain('MID_RULE')
+    expect(second.state.keyDirectiveExcerpts?.map(e => e.text)).toEqual([d3.content])
   })
 })

@@ -72,7 +72,9 @@ import {
   CompactionFailedError,
   ContextManager,
   MANAGER_SUMMARY_MESSAGE_PREFIX as SUMMARY_MESSAGE_PREFIX,
+  MANAGER_SUMMARY_RECALL_HINT,
   createManagerCompactionProfile,
+  formatCompactionSummaryMessage,
   type CompactionProfile,
   type CompactionRetryOptions,
   type CompactionState,
@@ -2554,12 +2556,7 @@ export class ManagerLoop {
         ...args.profile,
         protectedMessageIds: new Set(args.protectedTail.filter(isInputMessage).map((message) => message.id)),
         onBatchApplied: async (batch) => {
-          const nextState: ManagerSessionState = {
-            ...latestState,
-            rollingSummary: batch.state.previousSummary,
-            recent: [...batch.state.history, ...batch.state.protectedTail],
-            foldedCount: latestState.foldedCount + batch.consumedMessages,
-          }
+          const nextState = mergeCompactionMetadata(latestState, batch.state, latestState.foldedCount + batch.consumedMessages)
           await this.deps.store.save(nextState)
           latestState = nextState
           this.flushCheckpoint(nextState, this.resumeCheckpoint?.hasEngineMessages ?? false)
@@ -2689,7 +2686,13 @@ export class ManagerLoop {
     const initialMessages: EngineMessage[] = overrides?.initialMessages
       ? [...overrides.initialMessages]
       : hasSummaryMarker
-        ? [createUserMessage(SUMMARY_MESSAGE_PREFIX + state.rollingSummary), ...tailMessages]
+        ? [createUserMessage(formatCompactionSummaryMessage({
+            prefix: SUMMARY_MESSAGE_PREFIX,
+            summary: state.rollingSummary!,
+            foldedThroughTimestamp: state.foldedThroughTimestamp,
+            keyDirectiveExcerpts: state.recentHumanExcerpts,
+            summaryRecallHint: MANAGER_SUMMARY_RECALL_HINT,
+          })), ...tailMessages]
         : [...tailMessages]
     let initialContextEnvelopes = [...(overrides?.contextEnvelopes ?? [])]
     const admittedContextEnvelopes: TimedWakeEnvelope[] = []
@@ -2838,8 +2841,14 @@ export class ManagerLoop {
           && ((protectedStart >= 0 && index >= protectedStart) || !originalDurableIds.has(message.id)))
           .map((message) => message.id))
         return {
-          state: { protectedHead: [], previousSummary: state.rollingSummary,
-            history: raw, protectedTail: [] },
+          state: {
+            protectedHead: [],
+            previousSummary: state.rollingSummary,
+            ...(state.recentHumanExcerpts ? { keyDirectiveExcerpts: state.recentHumanExcerpts } : {}),
+            ...(state.foldedThroughTimestamp !== undefined ? { foldedThroughTimestamp: state.foldedThroughTimestamp } : {}),
+            history: raw,
+            protectedTail: [],
+          },
           adapter: this.observeAdapter(episodeId, currentAdapter, 'compaction'),
           wrapAdapter: (nextAdapter) => this.observeAdapter(episodeId, nextAdapter, 'compaction'),
           profile: createManagerCompactionProfile({
@@ -2849,11 +2858,11 @@ export class ManagerLoop {
             immutableMessageIds,
             onBatchApplied: async (batch) => {
               const recent = attachManagerHumanSources([...batch.state.history, ...batch.state.protectedTail], humanSources()).map(durableMessage)
-              const next = { ...state,
+              const next = mergeCompactionMetadata({
+                ...state,
                 committedHumanMessageIds: this.resumeCheckpoint?.state.committedHumanMessageIds ?? state.committedHumanMessageIds,
                 imageRefs: this.resumeCheckpoint?.state.imageRefs ?? state.imageRefs,
-                rollingSummary: batch.state.previousSummary, recent,
-                foldedCount: state.foldedCount + batch.consumedMessages }
+              }, { ...batch.state, history: recent, protectedTail: [] }, state.foldedCount + batch.consumedMessages)
               // 压缩落盘（state.json）同样剥离工具结果图像（PR #259 review 真实风险修复）。
               await this.deps.store.save({ ...next, recent: stripToolResultImages(recent).filter((message) =>
                 !this.resumeCheckpoint?.transientMessageIds.includes(message.id)) })
@@ -3524,6 +3533,26 @@ function withoutProtectedTail(state: ManagerSessionState, protectedTailLength: n
   return { ...state, recent: state.recent.slice(0, -protectedTailLength) }
 }
 
+function mergeCompactionMetadata(
+  baseState: ManagerSessionState,
+  batchState: CompactionState,
+  foldedCount: number,
+): ManagerSessionState {
+  const {
+    recentHumanExcerpts: _prevExcerpts,
+    foldedThroughTimestamp: _prevTs,
+    ...rest
+  } = baseState
+  return {
+    ...rest,
+    rollingSummary: batchState.previousSummary,
+    recent: [...batchState.history, ...batchState.protectedTail],
+    foldedCount,
+    ...(batchState.keyDirectiveExcerpts ? { recentHumanExcerpts: batchState.keyDirectiveExcerpts } : {}),
+    ...(batchState.foldedThroughTimestamp !== undefined ? { foldedThroughTimestamp: batchState.foldedThroughTimestamp } : {}),
+  }
+}
+
 function toManagerCompactionState(
   state: ManagerSessionState,
   protectedTail: ReadonlyArray<EngineMessage>,
@@ -3531,6 +3560,8 @@ function toManagerCompactionState(
   return {
     protectedHead: [],
     ...(state.rollingSummary !== undefined ? { previousSummary: state.rollingSummary } : {}),
+    ...(state.recentHumanExcerpts ? { keyDirectiveExcerpts: state.recentHumanExcerpts } : {}),
+    ...(state.foldedThroughTimestamp !== undefined ? { foldedThroughTimestamp: state.foldedThroughTimestamp } : {}),
     history: [...state.recent, ...protectedTail],
     protectedTail: [],
   }

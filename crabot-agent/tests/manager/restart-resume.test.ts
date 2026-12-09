@@ -725,7 +725,7 @@ describe('Manager restart continuation', () => {
         inputs.push({ ...params, messages: [...params.messages] })
         yield* chunksFromContent([], 'end_turn')
       }
-    }, updateConfig() {} }, { contextWindowTokens: () => 10000, toolFace: () => [page] })
+    }, updateConfig() {} }, { contextWindowTokens: () => 3000, toolFace: () => [page] })
     restored.registerResumeCheckpoints([checkpoint])
     trace.reconcileInterruptedManagerEpisodes(new Set([checkpoint.episodeId]))
     await restored.resumeInterruptedEpisodes()

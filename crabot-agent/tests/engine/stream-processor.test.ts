@@ -185,5 +185,45 @@ describe('StreamProcessor', () => {
 
       expect(result.text).toBe('Second')
     })
+
+    it('should reset pending plain-text reasoning chunks', () => {
+      processor.process({ type: 'raw_reasoning', data: { reasoning_content: 'half' } })
+      processor.reset()
+      processor.process({ type: 'raw_reasoning', data: { reasoning_content: 'fresh' } })
+
+      const result = processor.finalize()
+      expect(result.reasoningBlocks).toEqual([
+        { type: 'raw_reasoning', data: { reasoning_content: 'fresh' } },
+      ])
+    })
+  })
+
+  describe('raw_reasoning merging', () => {
+    it('merges consecutive single-key reasoning_content chunks into one block', () => {
+      processor.process({ type: 'raw_reasoning', data: { reasoning_content: 'Let me ' } })
+      processor.process({ type: 'raw_reasoning', data: { reasoning_content: 'think ' } })
+      processor.process({ type: 'raw_reasoning', data: { reasoning_content: 'step by step.' } })
+
+      const result = processor.finalize()
+      expect(result.reasoningBlocks).toEqual([
+        { type: 'raw_reasoning', data: { reasoning_content: 'Let me think step by step.' } },
+      ])
+    })
+
+    it('keeps non-plain structured reasoning blocks separate without merging across them', () => {
+      processor.process({ type: 'raw_reasoning', data: { reasoning_content: 'part1' } })
+      processor.process({ type: 'raw_reasoning', data: { type: 'thinking', thinking: 'anthropic', signature: 'sig-1' } })
+      processor.process({ type: 'raw_reasoning', data: { type: 'reasoning', id: 'rs_1', summary: [] } })
+      processor.process({ type: 'raw_reasoning', data: { reasoning_content: 'part2' } })
+      processor.process({ type: 'raw_reasoning', data: { reasoning_content: 'part3' } })
+
+      const result = processor.finalize()
+      expect(result.reasoningBlocks).toEqual([
+        { type: 'raw_reasoning', data: { reasoning_content: 'part1' } },
+        { type: 'raw_reasoning', data: { type: 'thinking', thinking: 'anthropic', signature: 'sig-1' } },
+        { type: 'raw_reasoning', data: { type: 'reasoning', id: 'rs_1', summary: [] } },
+        { type: 'raw_reasoning', data: { reasoning_content: 'part2part3' } },
+      ])
+    })
   })
 })

@@ -1,5 +1,7 @@
 import { isContextWindowError } from './retry-utils.js'
+import { isPlainTextReasoningData } from './stream-processor.js'
 import { hasDanglingToolUse } from './tool-message-integrity.js'
+import { resolveTimezone } from '../utils/time.js'
 import {
   type EngineMessage,
   type EngineUserMessage,
@@ -21,11 +23,18 @@ export interface ContextManagerOptions {
   readonly compactSystemPrompt?: string
 }
 
+export interface KeyDirectiveExcerpt {
+  readonly timestamp?: number
+  readonly text: string
+}
+
 export interface CompactionState {
   readonly protectedHead: ReadonlyArray<EngineMessage>
   readonly previousSummary?: string
   readonly history: ReadonlyArray<EngineMessage>
   readonly protectedTail: ReadonlyArray<EngineMessage>
+  readonly keyDirectiveExcerpts?: ReadonlyArray<KeyDirectiveExcerpt>
+  readonly foldedThroughTimestamp?: number
 }
 
 export interface CompactionBatchApplication {
@@ -42,6 +51,18 @@ export interface CompactionProfile {
   readonly mainRequestFixedTokens: number
   readonly summarySystemPrompt: string
   readonly summaryMessagePrefix: string
+  /** Layer-3 single tool_result serialization char limit (default 1500). */
+  readonly summaryToolResultMaxChars?: number
+  /** Deterministic FIFO char budget for preserved key directive excerpts (default 6000; 0 disables). */
+  readonly keyDirectiveBudgetChars?: number
+  /** Optional recall hint appended to the summary header (e.g. Manager get_history guidance). */
+  readonly summaryRecallHint?: string
+  /** Optional Layer-2 shrinker for digested non-directive system events. */
+  readonly pruneSystemEventMessage?: (message: EngineMessage) => string | undefined
+  /** Optional Layer-2 key extractor for read-only snapshot tools whose older calls can be superseded. */
+  readonly supersededToolKey?: (toolName: string, input: Record<string, unknown>) => string | undefined
+  /** Optional extractor returning verbatim directive text to preserve FIFO when folded into summary. */
+  readonly extractKeyDirective?: (message: EngineMessage) => string | undefined
   /** 优先原位保留这些输入；容量兜底可裁剪正文。仅用于本次调用，不持久化。 */
   readonly protectedMessageIds?: ReadonlySet<string>
   /** Host control instructions carried as messages must never be summarized or cropped. */
@@ -138,12 +159,11 @@ const MESSAGE_OVERHEAD_TOKENS = 4
 const IMAGE_TOKENS = 1000
 
 /**
- * 第 3 层摘要序列化里单条 tool_result 的字符上限：
- * - builtin：2000 字符（头尾保留）
- * - manager：4000 字符（头尾保留；tool_use.input 始终全文保留）
+ * 第 3 层摘要序列化里单条 tool_result 的字符上限（统一收紧为 1500 字符头尾预览；
+ * tool_use.input 与人类关键指令全文保留，不截断）。
  */
-const SUMMARY_TOOL_RESULT_MAX_CHARS = 2000
-const MANAGER_SUMMARY_TOOL_RESULT_MAX_CHARS = 4000
+const DEFAULT_SUMMARY_TOOL_RESULT_MAX_CHARS = 1500
+const DEFAULT_KEY_DIRECTIVE_BUDGET_CHARS = 6000
 
 const PRUNE_PROTECT_MAX_TOKENS = 30_000
 const PRUNE_PROTECT_WINDOW_RATIO = 0.15
@@ -152,11 +172,366 @@ const PRUNE_TOOL_RESULT_PREVIEW_CHARS = 800
 const PRUNE_SHORT_CIRCUIT_RATIO = 0.85
 const PRUNE_FORCE_MIN_REDUCTION_RATIO = 0.7
 const PRUNE_MARKER_PREFIX = '[旧工具输出已按容量清理（'
+const SYSTEM_EVENT_PRUNE_PREFIX = '[旧系统事件已瘦身'
+const WORKER_EVENT_PRUNE_PREFIX = '[旧执行器事件已瘦身'
+const DELEGATION_EVENT_PRUNE_PREFIX = '[旧派工复核事件已瘦身'
+const SUPERSEDED_MARKER_PREFIX = '[旧 '
+const SUPERSEDED_MARKER_SUFFIX = ' 快照已被更新调用覆盖（原长 '
 const SUMMARY_TOOL_RESULT_OMISSION_PREFIX = '[工具输出已截断（省略中段），'
 const BLOATED_PREVIOUS_SUMMARY_CHARS = 6000
+const SUMMARY_EXCERPTS_HEADER =
+  '\n\n[以下为已折叠历史中的近期高价值原话摘录（按时间正序，原样保留，未经摘要改写）]\n'
+
+export const MANAGER_SUMMARY_RECALL_HINT =
+  '如需核实早于此时间的原始口径、约定或细节，请调用 get_history(keyword=..., before=...) 回查聊天记录'
 
 const SUMMARY_INPUT_BUDGET_RATIO = 0.8
 const OMISSION_MARKER = '[内容已省略：上下文容量裁剪，不能视为完整证据]'
+
+function isPrunedSystemEventContent(text: string): boolean {
+  return text.startsWith(SYSTEM_EVENT_PRUNE_PREFIX)
+    || text.startsWith(WORKER_EVENT_PRUNE_PREFIX)
+    || text.startsWith(DELEGATION_EVENT_PRUNE_PREFIX)
+}
+
+function isSupersededToolContent(text: string): boolean {
+  return text.startsWith(SUPERSEDED_MARKER_PREFIX) && text.includes(SUPERSEDED_MARKER_SUFFIX)
+}
+
+function formatSupersededToolResult(toolName: string, originalLength: number): string {
+  return `${SUPERSEDED_MARKER_PREFIX}${toolName}${SUPERSEDED_MARKER_SUFFIX}${originalLength} 字符）]`
+}
+
+function escapeDirectiveBody(text: string): string {
+  return text.replace(/<\/?directive/gi, (tag) => tag.replace('<', '&lt;'))
+}
+
+function unescapeDirectiveBody(text: string): string {
+  return text.replace(/&lt;(\/?directive)/gi, '<$1')
+}
+
+const foldedFormatterCache = new Map<string, Intl.DateTimeFormat>()
+
+function formatFoldedTimestamp(timestampMs: number, timezone?: string): string {
+  const tz = resolveTimezone(timezone)
+  let fmt = foldedFormatterCache.get(tz)
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz,
+      hourCycle: 'h23',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    })
+    foldedFormatterCache.set(tz, fmt)
+  }
+  const parts: Record<string, string> = {}
+  for (const part of fmt.formatToParts(new Date(timestampMs))) {
+    if (part.type !== 'literal') parts[part.type] = part.value
+  }
+  return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`
+}
+
+function parseFoldedTimestampLocal(formatted: string): number | undefined {
+  const match = formatted.match(/^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})$/)
+  if (!match) return undefined
+  const [, y, m, d, hh, mm] = match
+  const tz = resolveTimezone()
+  // Guess UTC timestamp first, then adjust once by timezone offset at that instant.
+  const naiveUtc = Date.UTC(Number(y), Number(m) - 1, Number(d), Number(hh), Number(mm), 0, 0)
+  const rendered = formatFoldedTimestamp(naiveUtc, tz)
+  const rMatch = rendered.match(/^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})$/)
+  if (!rMatch) return undefined
+  const renderedUtc = Date.UTC(
+    Number(rMatch[1]), Number(rMatch[2]) - 1, Number(rMatch[3]), Number(rMatch[4]), Number(rMatch[5]),
+  )
+  return naiveUtc - (renderedUtc - naiveUtc)
+}
+
+/** 构造统一格式的折叠摘要消息（前缀 + 截止时间/回查提示 + 摘要正文 + 确定性 FIFO 原话摘录）。 */
+export function formatCompactionSummaryMessage(args: {
+  readonly prefix: string
+  readonly summary: string
+  readonly foldedThroughTimestamp?: number
+  readonly keyDirectiveExcerpts?: ReadonlyArray<KeyDirectiveExcerpt>
+  readonly summaryRecallHint?: string
+  readonly timezone?: string
+}): string {
+  const headerParts: string[] = []
+  if (args.foldedThroughTimestamp !== undefined && Number.isFinite(args.foldedThroughTimestamp)) {
+    headerParts.push(`已折叠至 ${formatFoldedTimestamp(args.foldedThroughTimestamp, args.timezone)}`)
+  }
+  if (args.summaryRecallHint) {
+    headerParts.push(args.summaryRecallHint)
+  }
+  const header = headerParts.length > 0 ? `[${headerParts.join('；')}]\n\n` : ''
+  let excerptsSection = ''
+  if (args.keyDirectiveExcerpts && args.keyDirectiveExcerpts.length > 0) {
+    const rendered = args.keyDirectiveExcerpts.map((item) => {
+      const tsAttr = item.timestamp !== undefined && Number.isFinite(item.timestamp)
+        ? ` ts="${new Date(item.timestamp).toISOString()}"`
+        : ''
+      return `<directive${tsAttr}>\n${escapeDirectiveBody(item.text)}\n</directive>`
+    }).join('\n')
+    excerptsSection = `${SUMMARY_EXCERPTS_HEADER}${rendered}`
+  }
+  return `${args.prefix}${header}${args.summary}${excerptsSection}`
+}
+
+/** 从完整摘要消息中逆解析出纯净 LLM 摘要、截止时间戳与 FIFO 关键原话摘录（兼容旧纯文本摘要）。 */
+export function parseCompactionSummaryMessage(
+  content: string,
+  prefix: string,
+): {
+  readonly previousSummary: string
+  readonly foldedThroughTimestamp?: number
+  readonly keyDirectiveExcerpts?: ReadonlyArray<KeyDirectiveExcerpt>
+} {
+  let body = content.startsWith(prefix) ? content.slice(prefix.length) : content
+  let foldedThroughTimestamp: number | undefined
+  const headerMatch = body.match(
+    /^\[(已折叠至 (\d{4}-\d{2}-\d{2} \d{2}:\d{2})(?:；[^\]]*)?|如需核实早于此时间的[^\]]*)\]\n\n/,
+  )
+  if (headerMatch) {
+    if (headerMatch[2]) {
+      foldedThroughTimestamp = parseFoldedTimestampLocal(headerMatch[2])
+    }
+    body = body.slice(headerMatch[0].length)
+  }
+
+  let keyDirectiveExcerpts: KeyDirectiveExcerpt[] | undefined
+  const excerptIdx = body.lastIndexOf(SUMMARY_EXCERPTS_HEADER)
+  if (excerptIdx >= 0) {
+    const rawExcerpts = body.slice(excerptIdx + SUMMARY_EXCERPTS_HEADER.length)
+    body = body.slice(0, excerptIdx)
+    const parsed: KeyDirectiveExcerpt[] = []
+    const tagRe = /<directive(?: ts="([^"]*)")?>\n([\s\S]*?)\n<\/directive>/g
+    for (let m = tagRe.exec(rawExcerpts); m !== null; m = tagRe.exec(rawExcerpts)) {
+      const ts = m[1] ? Date.parse(m[1]) : undefined
+      parsed.push({
+        ...(ts !== undefined && Number.isFinite(ts) ? { timestamp: ts } : {}),
+        text: unescapeDirectiveBody(m[2]),
+      })
+    }
+    if (parsed.length > 0) keyDirectiveExcerpts = parsed
+  }
+
+  return {
+    previousSummary: body,
+    ...(foldedThroughTimestamp !== undefined ? { foldedThroughTimestamp } : {}),
+    ...(keyDirectiveExcerpts ? { keyDirectiveExcerpts } : {}),
+  }
+}
+
+function fitKeyDirectiveExcerpts(
+  excerpts: ReadonlyArray<KeyDirectiveExcerpt>,
+  budgetChars: number,
+): ReadonlyArray<KeyDirectiveExcerpt> | undefined {
+  if (budgetChars <= 0 || excerpts.length === 0) return undefined
+  const kept: KeyDirectiveExcerpt[] = []
+  let totalChars = 0
+  for (let i = excerpts.length - 1; i >= 0; i--) {
+    const item = excerpts[i]
+    let text = item.text
+    if (text.length > budgetChars) {
+      if (kept.length > 0) continue
+      text = boundText(text, budgetChars)
+    }
+    if (totalChars + text.length > budgetChars) break
+    kept.push({
+      ...(item.timestamp !== undefined ? { timestamp: item.timestamp } : {}),
+      text,
+    })
+    totalChars += text.length
+  }
+  if (kept.length === 0) return undefined
+  kept.reverse()
+  return kept
+}
+
+function extractConsumedDirectiveMetadata(
+  consumedMessages: ReadonlyArray<EngineMessage>,
+  existingExcerpts: ReadonlyArray<KeyDirectiveExcerpt> | undefined,
+  existingFoldedTs: number | undefined,
+  profile: CompactionProfile,
+): {
+  readonly keyDirectiveExcerpts?: ReadonlyArray<KeyDirectiveExcerpt>
+  readonly foldedThroughTimestamp?: number
+} {
+  const budget = profile.keyDirectiveBudgetChars ?? DEFAULT_KEY_DIRECTIVE_BUDGET_CHARS
+  let foldedThroughTimestamp = existingFoldedTs
+  const appended: KeyDirectiveExcerpt[] = []
+  for (const message of consumedMessages) {
+    if (isInlineSummary(message)) continue
+    if (typeof message.timestamp === 'number' && Number.isFinite(message.timestamp)) {
+      foldedThroughTimestamp = foldedThroughTimestamp === undefined
+        ? message.timestamp
+        : Math.max(foldedThroughTimestamp, message.timestamp)
+    }
+    if (budget <= 0 || !profile.extractKeyDirective) continue
+    const extracted = profile.extractKeyDirective(message)?.trim()
+    if (!extracted) continue
+    appended.push({
+      ...(typeof message.timestamp === 'number' && Number.isFinite(message.timestamp)
+        ? { timestamp: message.timestamp }
+        : {}),
+      text: extracted.length > budget ? boundText(extracted, budget) : extracted,
+    })
+  }
+  const combined = appended.length > 0
+    ? [...(existingExcerpts ?? []), ...appended]
+    : [...(existingExcerpts ?? [])]
+  const fitted = fitKeyDirectiveExcerpts(combined, budget)
+  return {
+    ...(fitted ? { keyDirectiveExcerpts: fitted } : {}),
+    ...(foldedThroughTimestamp !== undefined ? { foldedThroughTimestamp } : {}),
+  }
+}
+
+function buildFoldedCompactionState(args: {
+  readonly state: CompactionState
+  readonly profile: CompactionProfile
+  readonly regionStart: number
+  readonly summary: string
+  readonly consumedMessages: ReadonlyArray<EngineMessage>
+  readonly nextHistory: ReadonlyArray<EngineMessage>
+}): CompactionState {
+  const { state, profile, regionStart, summary, consumedMessages, nextHistory } = args
+  const meta = extractConsumedDirectiveMetadata(
+    consumedMessages,
+    state.keyDirectiveExcerpts,
+    state.foldedThroughTimestamp,
+    profile,
+  )
+  const metaFields: Pick<CompactionState, 'keyDirectiveExcerpts' | 'foldedThroughTimestamp'> = {
+    ...(meta.keyDirectiveExcerpts ? { keyDirectiveExcerpts: meta.keyDirectiveExcerpts } : {}),
+    ...(meta.foldedThroughTimestamp !== undefined ? { foldedThroughTimestamp: meta.foldedThroughTimestamp } : {}),
+  }
+  const baseState: CompactionState = {
+    protectedHead: state.protectedHead,
+    ...(state.previousSummary !== undefined ? { previousSummary: state.previousSummary } : {}),
+    history: nextHistory,
+    protectedTail: state.protectedTail,
+  }
+  if (regionStart === 0) {
+    return { ...baseState, ...metaFields, previousSummary: summary }
+  }
+  const summaryMessage = createAssistantMessage(
+    [{ type: 'text', text: profile.summaryMessagePrefix + summary }],
+    'end_turn',
+  )
+  return {
+    ...baseState,
+    ...metaFields,
+    history: [
+      ...state.history.slice(0, regionStart),
+      { ...summaryMessage, id: INLINE_SUMMARY_ID_PREFIX + summaryMessage.id },
+      ...nextHistory,
+    ],
+  }
+}
+
+function defaultBuiltinExtractKeyDirective(message: EngineMessage): string | undefined {
+  if (message.role !== 'user' || 'toolResults' in message || typeof message.content !== 'string') return undefined
+  if (!message.content.startsWith('[manager input]')) return undefined
+  const trimmed = message.content.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+function defaultBuiltinPruneSystemEvent(message: EngineMessage): string | undefined {
+  if (message.role !== 'user' || 'toolResults' in message || typeof message.content !== 'string') return undefined
+  const text = message.content
+  if (isPrunedSystemEventContent(text)) return undefined
+  const match = text.match(/^<(bg-notification|sub_agent_notification)>/)
+  if (!match) return undefined
+  const tag = match[1]
+  const innerLine = text
+    .split('\n')
+    .map((line) => line.trim())
+    .find((line) => line.length > 0 && line !== `<${tag}>` && line !== `</${tag}>`)
+    ?.replace(new RegExp(`</?${tag}>`, 'g'), '')
+    .trim() ?? ''
+  const preview = innerLine.length > 120 ? innerLine.slice(0, 120) + '...' : innerLine
+  const replacement = `${SYSTEM_EVENT_PRUNE_PREFIX}（${tag}, 原长 ${text.length} 字符）]${preview ? ` ${preview}` : ''}`
+  return replacement.length < text.length ? replacement : undefined
+}
+
+function defaultBuiltinSupersededToolKey(toolName: string, input: Record<string, unknown>): string | undefined {
+  if (toolName === 'Read' && typeof input.file_path === 'string' && input.file_path.length > 0) {
+    return `Read:${input.file_path}:${input.offset ?? ''}:${input.limit ?? ''}`
+  }
+  if (toolName === 'ListEntities') {
+    return `ListEntities:${typeof input.filter === 'string' ? input.filter : ''}`
+  }
+  return undefined
+}
+
+const MANAGER_HUMAN_PREFIX_RE =
+  /^(?:\[人类消息\]|\[收到人类消息\]|\[human occurred_at=|\[补齐:群聊注意力放行期间累积的人类消息\]|\[历史中已收到的人类指令\])/
+const MANAGER_INTERNAL_LOCATOR_RE = /^\[系统核验的原始输入定位；[^\]]*\]\n[^\n]+\n?/gm
+
+function defaultManagerExtractKeyDirective(message: EngineMessage): string | undefined {
+  if (message.role !== 'user' || 'toolResults' in message || typeof message.content !== 'string') return undefined
+  const text = message.content
+  if (isPrunedSystemEventContent(text)) return undefined
+  if (!text.includes('<message ') && !MANAGER_HUMAN_PREFIX_RE.test(text)) return undefined
+  const cleaned = text.replace(MANAGER_INTERNAL_LOCATOR_RE, '').trim()
+  return cleaned.length > 0 ? cleaned : undefined
+}
+
+function defaultManagerPruneSystemEvent(message: EngineMessage): string | undefined {
+  if (message.role !== 'user' || 'toolResults' in message || typeof message.content !== 'string') return undefined
+  const text = message.content
+  if (isPrunedSystemEventContent(text) || text.includes('<message ')) return undefined
+  if (text.startsWith('<crabot-event ')) {
+    const kind = text.match(/\bkind="([^"]+)"/)?.[1]
+    if (kind !== 'activity_available' && kind !== 'turn_completed') return undefined
+    const workerId = text.match(/\bworker_id="([^"]+)"/)?.[1] ?? 'unknown'
+    const seq = text.match(/\bseq="([^"]+)"/)?.[1] ?? '?'
+    const replacement = `${WORKER_EVENT_PRUNE_PREFIX}（kind=${kind}, worker_id=${workerId}, seq=${seq}, 原长 ${text.length} 字符）]`
+    return replacement.length < text.length ? replacement : undefined
+  }
+  const tagMatch = text.match(/^\[(后台派工复核结果|在途后台派工复核|后台派工已静默送达回执)\]/)
+  if (!tagMatch) return undefined
+  const tag = tagMatch[1]
+  const restLines = text.split('\n').slice(1).map((line) => line.trim()).filter(Boolean)
+  let detail = ''
+  for (const line of restLines) {
+    if (line.startsWith('{')) {
+      try {
+        const obj = JSON.parse(line) as Record<string, unknown>
+        const fields = ['review_id', 'outcome', 'review_status']
+          .filter((k) => typeof obj[k] === 'string')
+          .map((k) => `${k}=${obj[k]}`)
+        if (fields.length > 0) {
+          detail = fields.join(', ')
+          break
+        }
+      } catch {
+        // Fallback to raw line snippet below.
+      }
+    }
+    detail = line.length > 100 ? line.slice(0, 100) + '...' : line
+    break
+  }
+  const replacement = `${DELEGATION_EVENT_PRUNE_PREFIX}（${tag}, 原长 ${text.length} 字符）]${detail ? ` ${detail}` : ''}`
+  return replacement.length < text.length ? replacement : undefined
+}
+
+function defaultManagerSupersededToolKey(toolName: string, input: Record<string, unknown>): string | undefined {
+  if (toolName === 'get_worker_state' && typeof input.worker_id === 'string' && input.worker_id) {
+    return `get_worker_state:${input.worker_id}`
+  }
+  if (toolName === 'get_worker_activity' && typeof input.worker_id === 'string' && input.worker_id) {
+    const inc = typeof input.incarnation_id === 'string' ? input.incarnation_id : ''
+    const view = typeof input.view === 'string' ? input.view : ''
+    const after = input.after !== undefined ? String(input.after) : ''
+    return `get_worker_activity:${input.worker_id}:${inc}:${view}:${after}`
+  }
+  return undefined
+}
 
 function boundTextWithMarker(text: string, maxChars: number, marker: string): string {
   if (text.length <= maxChars) return text
@@ -259,6 +634,12 @@ interface CompactionProfileOptions {
   readonly preferredKeepRecent?: number
   readonly mainRequestFixedTokens?: number
   readonly summarySystemPrompt?: string
+  readonly summaryToolResultMaxChars?: number
+  readonly keyDirectiveBudgetChars?: number
+  readonly summaryRecallHint?: string
+  readonly pruneSystemEventMessage?: CompactionProfile['pruneSystemEventMessage']
+  readonly supersededToolKey?: CompactionProfile['supersededToolKey']
+  readonly extractKeyDirective?: CompactionProfile['extractKeyDirective']
   readonly protectedMessageIds?: ReadonlySet<string>
   readonly immutableMessageIds?: ReadonlySet<string>
   readonly onBatchApplied?: CompactionProfile['onBatchApplied']
@@ -273,6 +654,12 @@ export function createBuiltinCompactionProfile(
     mainRequestFixedTokens: options.mainRequestFixedTokens ?? 0,
     summarySystemPrompt: options.summarySystemPrompt ?? DEFAULT_COMPACT_SYSTEM_PROMPT,
     summaryMessagePrefix: BUILTIN_SUMMARY_MESSAGE_PREFIX,
+    summaryToolResultMaxChars: options.summaryToolResultMaxChars ?? DEFAULT_SUMMARY_TOOL_RESULT_MAX_CHARS,
+    keyDirectiveBudgetChars: options.keyDirectiveBudgetChars ?? DEFAULT_KEY_DIRECTIVE_BUDGET_CHARS,
+    pruneSystemEventMessage: options.pruneSystemEventMessage ?? defaultBuiltinPruneSystemEvent,
+    supersededToolKey: options.supersededToolKey ?? defaultBuiltinSupersededToolKey,
+    extractKeyDirective: options.extractKeyDirective ?? defaultBuiltinExtractKeyDirective,
+    ...(options.summaryRecallHint !== undefined ? { summaryRecallHint: options.summaryRecallHint } : {}),
     ...(options.protectedMessageIds ? { protectedMessageIds: options.protectedMessageIds } : {}),
     ...(options.immutableMessageIds ? { immutableMessageIds: options.immutableMessageIds } : {}),
     ...(options.onBatchApplied ? { onBatchApplied: options.onBatchApplied } : {}),
@@ -284,10 +671,16 @@ export function createManagerCompactionProfile(
 ): CompactionProfile {
   return {
     kind: 'manager',
-    preferredKeepRecent: options.preferredKeepRecent ?? 20,
+    preferredKeepRecent: options.preferredKeepRecent ?? DEFAULT_KEEP_RECENT,
     mainRequestFixedTokens: options.mainRequestFixedTokens ?? 0,
     summarySystemPrompt: options.summarySystemPrompt ?? DEFAULT_COMPACT_SYSTEM_PROMPT,
     summaryMessagePrefix: MANAGER_SUMMARY_MESSAGE_PREFIX,
+    summaryToolResultMaxChars: options.summaryToolResultMaxChars ?? DEFAULT_SUMMARY_TOOL_RESULT_MAX_CHARS,
+    keyDirectiveBudgetChars: options.keyDirectiveBudgetChars ?? DEFAULT_KEY_DIRECTIVE_BUDGET_CHARS,
+    summaryRecallHint: options.summaryRecallHint ?? MANAGER_SUMMARY_RECALL_HINT,
+    pruneSystemEventMessage: options.pruneSystemEventMessage ?? defaultManagerPruneSystemEvent,
+    supersededToolKey: options.supersededToolKey ?? defaultManagerSupersededToolKey,
+    extractKeyDirective: options.extractKeyDirective ?? defaultManagerExtractKeyDirective,
     ...(options.protectedMessageIds ? { protectedMessageIds: options.protectedMessageIds } : {}),
     ...(options.immutableMessageIds ? { immutableMessageIds: options.immutableMessageIds } : {}),
     ...(options.onBatchApplied ? { onBatchApplied: options.onBatchApplied } : {}),
@@ -616,6 +1009,28 @@ export class ContextManager {
       PRUNE_PROTECT_MAX_TOKENS,
       Math.floor(this.maxContextTokens * PRUNE_PROTECT_WINDOW_RATIO),
     )
+    const toolUseById = new Map<string, { readonly name: string; readonly input: Record<string, unknown> }>()
+    for (const message of [...state.history, ...state.protectedTail]) {
+      if (message.role !== 'assistant') continue
+      for (const block of message.content) {
+        if (block.type === 'tool_use') {
+          toolUseById.set(block.id, { name: block.name, input: block.input })
+        }
+      }
+    }
+    const seenSupersededKeys = new Set<string>()
+    if (profile.supersededToolKey) {
+      for (const message of state.protectedTail) {
+        if (!('toolResults' in message)) continue
+        for (const result of message.toolResults) {
+          if (result.is_error) continue
+          const tu = toolUseById.get(result.tool_use_id)
+          const key = tu ? profile.supersededToolKey(tu.name, tu.input) : undefined
+          if (key) seenSupersededKeys.add(key)
+        }
+      }
+    }
+
     let seenAssistantAfter = state.protectedTail.some((msg) => msg.role === 'assistant')
     let protectedToolTokens = 0
     let prunedCount = 0
@@ -627,28 +1042,71 @@ export class ContextManager {
         seenAssistantAfter = true
         continue
       }
-      if (!('toolResults' in msg)) continue
-      if (!seenAssistantAfter || profile.protectedMessageIds?.has(msg.id)) continue
-
-      let changed = false
-      const updatedResults = [...msg.toolResults]
-      for (let j = updatedResults.length - 1; j >= 0; j--) {
-        const result = updatedResults[j]
-        if (protectedToolTokens < protectTokens) {
-          protectedToolTokens += Math.ceil(result.content.length / CHARS_PER_TOKEN)
+      const isProtectedId = Boolean(profile.protectedMessageIds?.has(msg.id))
+      if ('toolResults' in msg) {
+        if (!seenAssistantAfter || isProtectedId) {
+          if (profile.supersededToolKey) {
+            for (const result of msg.toolResults) {
+              if (result.is_error) continue
+              const tu = toolUseById.get(result.tool_use_id)
+              const key = tu ? profile.supersededToolKey(tu.name, tu.input) : undefined
+              if (key) seenSupersededKeys.add(key)
+            }
+          }
           continue
         }
-        if (
-          result.content.length > PRUNE_TOOL_RESULT_MIN_CHARS
-          && !result.content.includes(PRUNE_MARKER_PREFIX)
-        ) {
-          updatedResults[j] = { ...result, content: pruneToolResultContent(result.content) }
-          changed = true
+
+        let changed = false
+        const updatedResults = [...msg.toolResults]
+        for (let j = updatedResults.length - 1; j >= 0; j--) {
+          const result = updatedResults[j]
+          const tu = toolUseById.get(result.tool_use_id)
+          const sKey = tu && profile.supersededToolKey ? profile.supersededToolKey(tu.name, tu.input) : undefined
+          const superseded = sKey !== undefined && seenSupersededKeys.has(sKey)
+          if (sKey && !result.is_error) seenSupersededKeys.add(sKey)
+
+          if (protectedToolTokens < protectTokens) {
+            protectedToolTokens += Math.ceil(result.content.length / CHARS_PER_TOKEN)
+            continue
+          }
+          if (superseded && !isSupersededToolContent(result.content)) {
+            const replacement = formatSupersededToolResult(tu!.name, result.content.length)
+            if (replacement.length < result.content.length) {
+              updatedResults[j] = { ...result, content: replacement }
+              changed = true
+              prunedCount++
+              continue
+            }
+          }
+          if (
+            result.content.length > PRUNE_TOOL_RESULT_MIN_CHARS
+            && !result.content.includes(PRUNE_MARKER_PREFIX)
+            && !isSupersededToolContent(result.content)
+          ) {
+            updatedResults[j] = { ...result, content: pruneToolResultContent(result.content) }
+            changed = true
+            prunedCount++
+          }
+        }
+        if (changed) {
+          nextHistory[i] = { ...msg, toolResults: updatedResults }
+        }
+        continue
+      }
+
+      // Layer-2a: shrink digested non-directive system events outside the protection window.
+      if (!seenAssistantAfter || isProtectedId) continue
+      if (profile.extractKeyDirective?.(msg) !== undefined) continue
+      const slimmed = profile.pruneSystemEventMessage?.(msg)
+      if (slimmed !== undefined && typeof msg.content === 'string') {
+        if (protectedToolTokens < protectTokens) {
+          protectedToolTokens += Math.ceil(msg.content.length / CHARS_PER_TOKEN)
+          continue
+        }
+        if (slimmed.length < msg.content.length) {
+          nextHistory[i] = { ...msg, content: slimmed }
           prunedCount++
         }
-      }
-      if (changed) {
-        nextHistory[i] = { ...msg, toolResults: updatedResults }
       }
     }
 
@@ -847,17 +1305,16 @@ export class ContextManager {
           return finish({ failedReason: '摘要 LLM 返回空摘要' })
         }
 
-        let nextState: CompactionState
-        if (region.start === 0) {
-          nextState = { ...state, previousSummary: summary, history: state.history.slice(candidate.messageCount) }
-        } else {
-          const summaryMessage = createAssistantMessage([{ type: 'text', text: profile.summaryMessagePrefix + summary }], 'end_turn')
-          nextState = { ...state, history: [
-              ...state.history.slice(0, region.start),
-              { ...summaryMessage, id: INLINE_SUMMARY_ID_PREFIX + summaryMessage.id },
-              ...state.history.slice(region.start + offset + candidate.messageCount),
-            ] }
-        }
+        const nextState = buildFoldedCompactionState({
+          state,
+          profile,
+          regionStart: region.start,
+          summary,
+          consumedMessages: batchState.history.slice(0, candidate.messageCount),
+          nextHistory: region.start === 0
+            ? state.history.slice(candidate.messageCount)
+            : state.history.slice(region.start + offset + candidate.messageCount),
+        })
         const beforeTokens = this.estimateCompactionStateTokens(state, profile)
         const afterTokens = this.estimateCompactionStateTokens(nextState, profile)
         if (afterTokens >= beforeTokens) {
@@ -926,11 +1383,14 @@ export class ContextManager {
         const history = state.history.slice(region.start, region.end)
         const source = this.buildSummaryPrompt(region.start === 0 ? state.previousSummary : undefined, history, profile)
         const summary = await this.reduceOversizedText(source, profile, runtime, retryParams, signal, args.onRequestLifecycle)
-        const summaryMessage = createAssistantMessage([{ type: 'text', text: profile.summaryMessagePrefix + summary }], 'end_turn')
-        const next: CompactionState = region.start === 0
-          ? { ...state, previousSummary: summary, history: state.history.slice(region.end) }
-          : { ...state, history: [...state.history.slice(0, region.start),
-              { ...summaryMessage, id: INLINE_SUMMARY_ID_PREFIX + summaryMessage.id }, ...state.history.slice(region.end)] }
+        const next = buildFoldedCompactionState({
+          state,
+          profile,
+          regionStart: region.start,
+          summary,
+          consumedMessages: history,
+          nextHistory: state.history.slice(region.end),
+        })
         await apply(next, history.filter(message => !isInlineSummary(message)).length)
       }
       if (result.state.previousSummary
@@ -982,11 +1442,20 @@ export class ContextManager {
         ? message.content : this.extractText(message) + '\n' + OMISSION_MARKER
       return { ...message, content: boundText(text, maxChars) }
     }
+    const excerptBudget = Math.min(
+      profile.keyDirectiveBudgetChars ?? DEFAULT_KEY_DIRECTIVE_BUDGET_CHARS,
+      Math.max(0, maxChars - OMISSION_MARKER.length - 40),
+    )
+    const croppedExcerpts = state.keyDirectiveExcerpts
+      ? fitKeyDirectiveExcerpts(state.keyDirectiveExcerpts, excerptBudget)
+      : undefined
     return {
       protectedHead: state.protectedHead.map(project),
       protectedTail: state.protectedTail.map(project),
       history: state.history.map(project),
       ...(state.previousSummary === undefined ? {} : { previousSummary: boundText(state.previousSummary, maxChars) }),
+      ...(croppedExcerpts ? { keyDirectiveExcerpts: croppedExcerpts } : {}),
+      ...(state.foldedThroughTimestamp !== undefined ? { foldedThroughTimestamp: state.foldedThroughTimestamp } : {}),
     }
   }
 
@@ -1045,6 +1514,8 @@ export class ContextManager {
     return {
       protectedHead: [...state.protectedHead],
       ...(state.previousSummary !== undefined ? { previousSummary: state.previousSummary } : {}),
+      ...(state.keyDirectiveExcerpts ? { keyDirectiveExcerpts: [...state.keyDirectiveExcerpts] } : {}),
+      ...(state.foldedThroughTimestamp !== undefined ? { foldedThroughTimestamp: state.foldedThroughTimestamp } : {}),
       history: [...state.history],
       protectedTail: [...state.protectedTail],
     }
@@ -1059,9 +1530,12 @@ export class ContextManager {
       && typeof possibleSummary.content === 'string'
       && possibleSummary.content.startsWith(BUILTIN_SUMMARY_MESSAGE_PREFIX)
     ) {
+      const parsed = parseCompactionSummaryMessage(possibleSummary.content, BUILTIN_SUMMARY_MESSAGE_PREFIX)
       return {
         protectedHead,
-        previousSummary: possibleSummary.content.slice(BUILTIN_SUMMARY_MESSAGE_PREFIX.length),
+        previousSummary: parsed.previousSummary,
+        ...(parsed.foldedThroughTimestamp !== undefined ? { foldedThroughTimestamp: parsed.foldedThroughTimestamp } : {}),
+        ...(parsed.keyDirectiveExcerpts ? { keyDirectiveExcerpts: parsed.keyDirectiveExcerpts } : {}),
         history: messages.slice(2),
         protectedTail: [],
       }
@@ -1077,7 +1551,13 @@ export class ContextManager {
       ...state.protectedHead,
       ...(state.previousSummary === undefined
         ? []
-        : [createUserMessage(profile.summaryMessagePrefix + state.previousSummary)]),
+        : [createUserMessage(formatCompactionSummaryMessage({
+            prefix: profile.summaryMessagePrefix,
+            summary: state.previousSummary,
+            foldedThroughTimestamp: state.foldedThroughTimestamp,
+            keyDirectiveExcerpts: state.keyDirectiveExcerpts,
+            summaryRecallHint: profile.summaryRecallHint,
+          }))]),
       ...state.history,
       ...state.protectedTail,
     ]
@@ -1217,7 +1697,9 @@ export class ContextManager {
           chars += block.content.length
           break
         case 'raw_reasoning':
-          chars += JSON.stringify(block.data).length
+          chars += isPlainTextReasoningData(block.data)
+            ? block.data.reasoning_content.length
+            : JSON.stringify(block.data).length
           break
       }
     }
@@ -1229,13 +1711,14 @@ export class ContextManager {
     messages: ReadonlyArray<EngineMessage>,
     profile: CompactionProfile,
   ): string {
+    const toolResultLimit = profile.summaryToolResultMaxChars ?? DEFAULT_SUMMARY_TOOL_RESULT_MAX_CHARS
     const slimmingNote = previousSummary !== undefined && previousSummary.length > BLOATED_PREVIOUS_SUMMARY_CHARS
       ? `注意：上方此前摘要已达 ${previousSummary.length} 字（明显臃肿）。请借本次更新主动瘦身收敛至约 2000~4000 字高密度状态：合并或退场已彻底完结的早期阶段详情、去除跨节重复条目、将任务板/文档中已有持久内容改写为简短引用；同时完整保留当前目标、最新用户纠偏、有效约束及来源、仍易误用的作废项、关键验证证据与当前下一步。`
       : undefined
     if (profile.kind === 'manager') {
       const parts: string[] = []
       if (previousSummary !== undefined) parts.push(`此前摘要:\n${previousSummary}`)
-      parts.push(`待折叠的新增对话:\n${messages.map((message) => this.renderManagerMessage(message)).join('\n\n')}`)
+      parts.push(`待折叠的新增对话:\n${messages.map((message) => this.renderManagerMessage(message, profile, toolResultLimit)).join('\n\n')}`)
       if (slimmingNote) parts.push(slimmingNote)
       parts.push('请把以上内容(含此前摘要,若有)合并为一段更新后的摘要,只输出摘要正文本身,不要加任何前后缀说明、时间戳或计数。')
       return parts.join('\n\n')
@@ -1250,7 +1733,12 @@ export class ContextManager {
         }
       }
       const role = message.role === 'assistant' ? 'Assistant' : 'User'
-      const text = this.extractText(message, SUMMARY_TOOL_RESULT_MAX_CHARS)
+      const directive = profile.extractKeyDirective?.(message)
+      if (directive !== undefined) {
+        parts.push(`User: [高优先级指令] ${directive}`)
+        continue
+      }
+      const text = this.extractText(message, toolResultLimit)
       if (text) parts.push(`${role}: ${text}`)
     }
 
@@ -1264,7 +1752,11 @@ export class ContextManager {
     return lines.join('\n')
   }
 
-  private renderManagerMessage(message: EngineMessage): string {
+  private renderManagerMessage(
+    message: EngineMessage,
+    profile: CompactionProfile,
+    toolResultLimit: number,
+  ): string {
     if (message.role === 'assistant') {
       return `assistant: ${message.content.flatMap((block) => {
         if (block.type === 'text') return [block.text]
@@ -1276,8 +1768,12 @@ export class ContextManager {
     }
     if ('toolResults' in message) {
       return message.toolResults
-        .map((result) => `tool_result(${result.tool_use_id}, is_error=${result.is_error}): ${boundSummaryToolResult(result.content, MANAGER_SUMMARY_TOOL_RESULT_MAX_CHARS)}`)
+        .map((result) => `tool_result(${result.tool_use_id}, is_error=${result.is_error}): ${boundSummaryToolResult(result.content, toolResultLimit)}`)
         .join('\n')
+    }
+    const directive = profile.extractKeyDirective?.(message)
+    if (directive !== undefined) {
+      return `user: [高优先级人类指令]\n${directive}`
     }
     return `user: ${this.extractText(message)}`
   }
