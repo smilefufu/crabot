@@ -8,7 +8,7 @@
 - 分支：`feat/harness-sandbox-admin-20261203`
 - 执行保护源码检查点：`c6552547`；后续以实际 git 日志核对，文档更新不等于新正式包验收。
 - 当前包含已确认首次保护等待、共享恢复及显式旧实例结算源码；新正式包验收仍待完成，继续前读取实际 git 状态。
-- 最近已合入 `origin/main`：`5ccf9fb6a9b6c0f898492a7e7e3aff399b81b902`，合入点 `93650e56` 无冲突；继续前重新核对远端。
+- 最近已合入 `origin/main`：`4ca6c11155e8459b6c45a1248bf848df645c6ac3`，合入点 `ac213026` 无冲突；相对于 `c6552547` 仅进度和交接文档变化，继续前重新核对远端。
 
 桌面默认工作目录 `/Users/fufu/codes/playground/crabot` 当前在无关的 `deploy/voice-channel-v2-20261011` 分支，并带有未提交语音改动。不要在该目录切分支、清理或改写这些文件；继续使用上面的沙盒工作树。
 
@@ -78,8 +78,8 @@ P119 关键证据还包括 `linux-arm64-p119-paired-early-start-diagnostics-2026
 - 旧实例显式恢复已完整接入源码工厂：`ExecutionPriorBootInstanceRecovery` 与原 Startup Root-only、同 UID busy 和维护检查组合；所有旧对象只按原完整 ID、非强制精确移除。固定 `/var/lib/crabot-execution/prior-boot-instances/u<uid>.json` 上限 1 MiB，current/previous 有界，保存原完整 SQL/对象/native 来源；对象逐一派发/消失，SQL committing 后只核原提交。清理跨 boot 时保留原目标与进度、重新核同一发行/profile/原账/原私有计划与当前库存，当前 native 退出重验，最终完成证明绑定实际提交 boot。原 SQL 及内存账本/域耦合发布后才唤醒容量；同一完成证明桥接旧来源进入原设施复验，普通 add/stop 不增权，修复不启动 Core/旧业务。重复请求保持后来的 Core 与新 C。71 组 1,548 项、CLI 50 项、Node 22 构建及编译后加载通过；原 Core 空闲/保留出生、部分删除/丢响应、连续两次 boot 续作、已派发 SQL 未证不得重写、完成后的下一次正常恢复等均为源码联调。真实 SQLite/文件，受控引擎/native，模拟 boot；正式 VM/真实 Git/硬限额仍待新包验收。见 `linux-system-prior-boot-installed-root-recovery-source-20261209.json`。上一个本地组件检查点 `f59e9754`。
 - 继续复查发现 P120 的 Python `_retained_boot_ids` 仍硬拒绝 v2。已在实际策略代码先复现，再只兼容已批准的 v2 当前库存投影；完整来源和中断资格由原 Node boot journal 验证，本消费者仍核实际 peer、当前 binding/操作/库存摘要/数量和 server 阶段。29 项策略及固定原始上游的 12 项补丁回归通过；新包必须重新从原始上游生成 Server 补丁及其摘要标记，不能复用旧 `.execution-runtime/server` 的标记。真实 VM 两种中断及后续普通开机仍待新包验证。见 `linux-system-boot-v2-python-inventory-source-20261209.json`。固定原始上游可用 `/input/p109-arm64-desktop.HjHfDEVs/upstream-pinned-for-regressions/OpenSandbox-release-1.2.1`（相对于验收根目录），其 11 项补丁输入已 check；官方原归档仍在 `downloads/opensandbox-release-1.2.1-official-20261129.tar.gz`。
 - 已从官方原归档（SHA `8fa82c0b…ead2`）独立提取 155 份、1,521,593 字节 Server 源码，原始检查后应用当前补丁，再核完整 11 项标记和原源码未变。新输入在 `/private/tmp/crabot-p121-backend-input-ja2pccx6`，`opensandbox-fresh-patched-server.tar.gz` 为 339,038 字节，SHA `de70aee710fde30db6746738489e3d38c857375baa7b4599f37782e51620dae3`，全部归档成员已读回。adapter SHA `c137931cd6ad489e3755f3f35de8b4592d191344de92baf8771a1fb087b3f653`、policy SHA `49cd74de02095d9ed1a61c86c9593b7faa690f144c99a4f93a020a57d4d55f15`，来源为干净执行源码检查点 `c6552547`。该包仅是下一 ARM64 发行的 Server 源输入；原生 `.execution-runtime` 重建、完整封包和 VM 仍未验收，不手填旧 runtime 的 ready 指纹。证据 `linux-arm64-p121-fresh-backend-source-input-20261209.json`。
-
-
+- P121 完整构建输入位于 `/private/tmp/crabot-p121-arm64-input-t8gwuwhc`，源码 `ac21302683ce344416ae432a7772eda6e256e717`，版本 `0.0.0-sandbox-arm64-20261209p121`。10 份输入共 2,398,821,176 字节全部重核，实际 `p121-delta-r2.tar` 的 98 份文件逐项核对（SHA `9830e74ffb12e442396f83e27e1ef7cf24be3e46834ea05a9f32f9263780843c`）。50 份源码覆盖、Node 22 Core 构建及 JS/Python 语法通过，实际执行生成配方的覆盖阶段，18 份原前端文件和旧元数据保持。第一份漏掉 vendor 测试的 delta 和首次元数据路径错误已保留，仅 r2 是当前输入。新配方在客体重取 155 份原始 Server、执行真实策略/补丁回归，再生成 161 份 Server 运行清单；缓存只复用已完整核验的固定二进制、Python、许可证与 requirements，不复用旧 Server。独立验收器会核对新 runtime 完整清单、指纹、缓存和原前端。
+- 构建载体保持原盘只读、1 核/16 GiB、无网络/共享。launcher 改为同时等待 stopped 和正常回调，Swift 类型检查通过；原 P120 回调未确认记录被当前正常验收器实际拒绝，未写候选包。只读 `run-ram.py --check-host` 已实测退出 75，未创建介质或 VM；正式调用仍需传已核验 assets 和 limactl，不能用宿主原生保护拒绝或语法检查替代新 ARM64 运行时/完整包/正常关机验收。原输出最大 1,871,864,807 字节，输入+输出+256 MiB 启动余量低于 5,418,540,007 字节介质预算。证据 `linux-arm64-p121-native-build-inputs-20261209.json` 封存当前脚本和清单摘要；原生执行全部仍为 false。
 - Windows 原生实测后已请求正常关机，CUA 启动按钮和 CLI `stopped` 均确认停止，原 QEMULauncher 已退出。宿主采样 43,078,932 KiB（约 41.1 GiB）可用，pressure=2、swapouts=7813738；距约 55 GiB 目标约差 14 GiB。未启新 Linux VM。继续正式组装前复查正常压力与余量，不能用 RAM 大写层绕过保护。见 `windows-utm/36-native-qualification-handoff-20261209.json`。
 
 ## Linux x64 原生资格进度
