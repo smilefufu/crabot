@@ -99,13 +99,14 @@ function makeDeps(overrides: Partial<ToolFaceDeps> = {}): ToolFaceDeps {
 }
 
 describe('Guard 1: 双 Agent 工具面简装防退化守卫', () => {
-  it('锁定 NORMAL_MANAGER_CORE_NAMES 严格为 16 项且顺序不变（零核心膨胀）', () => {
+  it('锁定 NORMAL_MANAGER_CORE_NAMES 严格为 17 项且顺序不变（零核心膨胀）', () => {
     expect(NORMAL_MANAGER_CORE_NAMES).toEqual([
       'search_tools',
       'load_tool_family',
       'load_guidance',
       'get_execution_capabilities',
       'send_message',
+      'get_history',
       'get_worker_state',
       'get_worker_activity',
       'send_to_worker',
@@ -118,10 +119,10 @@ describe('Guard 1: 双 Agent 工具面简装防退化守卫', () => {
       'change_workboard',
       'inspect_project_docs',
     ])
-    expect(NORMAL_MANAGER_CORE_NAMES).toHaveLength(16)
+    expect(NORMAL_MANAGER_CORE_NAMES).toHaveLength(17)
   })
 
-  it('全权限 Master 场景首轮工具仅含 16 核心，self-management 工具绝不预装且 schema 预算受控', () => {
+  it('全权限 Master 场景首轮工具仅含 17 核心，self-management 工具绝不预装且 schema 预算受控', () => {
     const faceState = createManagerToolFaceState()
     const externalMcp = [
       defineTool({
@@ -141,6 +142,30 @@ describe('Guard 1: 双 Agent 工具面简装防退化守卫', () => {
     // 首轮 schema 总字节保持精简，不因自管理扩展退化膨胀（<= 28 KiB）
     const bytes = serializedToolSetBytes(initial)
     expect(bytes).toBeLessThanOrEqual(28 * 1024)
+  })
+
+  it('tool_access.messaging=false 时即使 get_history 在核心工具面仍受运行时权限拦截', async () => {
+    const faceState = createManagerToolFaceState()
+    const basePerms = fullWritePermissions()
+    const deniedPerms: ResolvedPermissions = {
+      ...basePerms,
+      tool_access: { ...basePerms.tool_access, messaging: false },
+    }
+    const tools = buildManagerToolFace(makeDeps({
+      faceState,
+      candidatePermissions: deniedPerms,
+      workerContext: () => ({
+        managerKey: MANAGER_KEY,
+        reportTo: { channel_id: 'slack', session_id: 'sess-guard' },
+        principalPermissions: deniedPerms,
+      }),
+      selfManagement: { resolvePermissions: async () => deniedPerms, actorLabel: 'friend:guest' },
+    }))
+    const getHistory = tools.find((t) => t.name === 'get_history')!
+    expect(getHistory).toBeDefined()
+    const res = await getHistory.call({ channel_id: 'ch-1', session_id: 's-1' }, {})
+    expect(res.isError).toBe(true)
+    expect(res.output).toContain('PERMISSION_DENIED')
   })
 
   it('专用 profile 与 Worker 角色严禁暴露 crabot / crabot_manage 控制面', () => {

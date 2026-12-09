@@ -845,7 +845,11 @@ export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
           throw new Error('suppressed 必须提供非空 reason')
         }
         const { completion_result: _internal, ...turn } = await harness.resolveWorkerTurn(worker_id, turn_id, resolution, reason?.trim())
-        return ok({ worker_id, turn })
+        return ok({
+          worker_id,
+          turn_id: turn.turn_id,
+          disposition: turn.disposition,
+        })
       } catch (error) {
         return mapError(`resolve_worker_turn(${worker_id})`, error)
       }

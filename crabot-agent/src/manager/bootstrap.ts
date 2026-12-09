@@ -124,13 +124,13 @@ const DEFAULT_WORKER_IMPL: WorkerImplId = 'builtin'
 
 /**
  * manager 会话压缩参数(§4.2"参数经 extra 配置"——尚无配置入口,这里给一份可用缺省)。
- * - `keepRecent`:唤醒边界之外保留的原始消息条数,取 20(manager 的一轮 episode 常有
- *   数条工具调用往返,留太少会把同一件事的上下文折断);
- * - `hardCapTokens`:完整请求容量上限,直接复用 engine 自己的比例常量
- *   `DEFAULT_COMPACT_THRESHOLD` × 默认上下文窗口,不另定一个数。
+ * - `keepRecent`: 唤醒边界之外保留的近期原始消息条数，取 6（对齐 Builtin，保持高压缩率；
+ *   近期人类关键指令由 CompactionState.keyDirectiveExcerpts FIFO 确定性原样保底）；
+ * - `hardCapTokens`: 完整请求容量上限，直接复用 engine 自己的比例常量
+ *   `DEFAULT_COMPACT_THRESHOLD` × 默认上下文窗口，不另定一个数。
  */
 export const DEFAULT_MANAGER_COMPACTION_POLICY: CompactionPolicy = {
-  keepRecent: 20,
+  keepRecent: 6,
   hardCapTokens: Math.floor(DEFAULT_MAX_CONTEXT_TOKENS * DEFAULT_COMPACT_THRESHOLD),
 }
 

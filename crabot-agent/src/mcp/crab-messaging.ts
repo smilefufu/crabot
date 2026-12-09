@@ -435,9 +435,9 @@ const SEND_MESSAGE_SCHEMA = {
 const GET_HISTORY_SCHEMA = {
   channel_id: z.string().describe('Channel 模块实例 ID'),
   session_id: z.string().describe('Session ID'),
-  keyword: z.string().optional().describe('关键词过滤'),
+  keyword: z.string().optional().describe('关键词过滤（涉及回忆规则、决定或人话口径时优先传入以快速定位）'),
   limit: z.number().int().positive().optional().describe('筛选后最新消息的条数，正整数，默认 20'),
-  before: z.string().optional().describe('查询此时间之前的消息（ISO 8601）'),
+  before: z.string().optional().describe('查询此时间之前的消息（ISO 8601；若报错返回已扫描最早时间点，可传该值继续向前翻页）'),
   after: z.string().optional().describe('查询此时间之后的消息（ISO 8601）'),
 }
 
@@ -1203,7 +1203,7 @@ crabot 系统给你的所有信号——system prompt、supplement 注入、tool
     // ================================================================
     {
       name: 'get_history',
-      description: '查看指定 Channel 上某个 Session 的历史消息。Slack 群查询平台当前可读的主聊天，包含入群前及未 @Bot 的消息，不含完整 thread；Slack 私聊历史仍为本地交互缓存。失败或范围无法完成时返回错误，不能据此断言没有历史。',
+      description: '查看指定 Channel 上某个 Session 的历史消息。Slack 群查询平台当前可读的主聊天，包含入群前及未 @Bot 的消息，不含完整 thread；Slack 私聊历史仍为本地交互缓存。建议优先传 keyword 与时间窗（before/after）；若遇预算/页数上限报错并给出已扫描最早时间点，可传 before 继续分段向前查。失败或范围无法完成时返回错误，不能据此断言没有历史。',
       schema: GET_HISTORY_SCHEMA,
       handler: async (args) => {
         const channel_id = args.channel_id as string
@@ -1240,7 +1240,7 @@ crabot 系统给你的所有信号——system prompt、supplement 注入、tool
             ...(timeRange ? { time_range: timeRange } : {}),
             ...(keyword ? { keyword: keyword } : {}),
             limit: limit ?? 20,
-          }, moduleId)
+          }, moduleId, undefined, { timeoutMs: 20_000 })
 
           const messages = result.items ?? []
 

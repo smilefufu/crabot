@@ -625,7 +625,10 @@ describe('worker observation and turn closure', () => {
 
     const read = await getWorkerTurn.call({ worker_id: worker.worker_id, turn_id: turn!.turn_id }, {})
     expect(read.isError).toBe(false)
-    expect(parseOutput(read.output)).toMatchObject({ worker_id: worker.worker_id, turn: { turn_id: turn!.turn_id } })
+    expect(parseOutput(read.output)).toMatchObject({
+      worker_id: worker.worker_id,
+      turn: { turn_id: turn!.turn_id, disposition: { status: 'pending' } },
+    })
 
     const blocked = await resolveWorkerTurn.call({ worker_id: worker.worker_id, turn_id: turn!.turn_id, resolution: 'reported' }, {})
     expect(blocked.isError).toBe(true)
@@ -634,10 +637,14 @@ describe('worker observation and turn closure', () => {
     sent = true
     const resolved = await resolveWorkerTurn.call({ worker_id: worker.worker_id, turn_id: turn!.turn_id, resolution: 'reported' }, {})
     expect(resolved.isError).toBe(false)
-    expect(parseOutput(resolved.output)).toMatchObject({
+    const resolvedPayload = parseOutput(resolved.output) as Record<string, unknown>
+    expect(resolvedPayload).toEqual({
       worker_id: worker.worker_id,
-      turn: { disposition: { resolution: 'reported', resolved_at: expect.any(String) } },
+      turn_id: turn!.turn_id,
+      disposition: { status: 'resolved', resolution: 'reported', resolved_at: expect.any(String) },
     })
+    expect(resolvedPayload.turn).toBeUndefined()
+    expect(resolvedPayload.workspace_git).toBeUndefined()
   })
 })
 

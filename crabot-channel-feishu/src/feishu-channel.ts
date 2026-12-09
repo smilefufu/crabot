@@ -1057,8 +1057,21 @@ export class FeishuChannel {
     const items: HistoryMessage[] = []
     const seenIds = new Set<string>()
     const seenTokens = new Set<string>()
+    const maxWallClockMs = 15_000
+    const maxPages = 20
     let pageToken: string | undefined
-    for (let fetchedPages = 0; fetchedPages < 20; fetchedPages++) {
+    let earliestScannedMs: number | undefined
+    const budgetError = (prefix: string) => {
+      if (earliestScannedMs !== undefined) {
+        const earliestIso = new Date(earliestScannedMs).toISOString()
+        return new RpcError('CHANNEL_HISTORY_UNAVAILABLE', `${prefix}; scanned through ${earliestIso}, pass before=${earliestIso} to continue`)
+      }
+      return new RpcError('CHANNEL_HISTORY_UNAVAILABLE', `${prefix}; narrow time_range and retry`)
+    }
+    for (let fetchedPages = 0; fetchedPages < maxPages; fetchedPages++) {
+      if (fetchedPages > 0 && Date.now() - queryStartedAt >= maxWallClockMs) {
+        throw budgetError('Feishu history query exceeded 15s budget')
+      }
       let remote: Awaited<ReturnType<FeishuClient['listMessages']>>
       try {
         remote = await this.client.listMessages({
@@ -1080,6 +1093,9 @@ export class FeishuChannel {
         if (seenIds.has(message.platform_message_id)) continue
         seenIds.add(message.platform_message_id)
         const timestamp = Date.parse(message.platform_timestamp)
+        if (Number.isFinite(timestamp)) {
+          earliestScannedMs = earliestScannedMs === undefined ? timestamp : Math.min(earliestScannedMs, timestamp)
+        }
         if (timestamp > before || (after !== undefined && timestamp < after)) continue
         if (keyword && !`${message.content.text ?? ''} ${message.content.filename ?? ''}`.toLowerCase().includes(keyword)) continue
         items.push(message)
@@ -1096,7 +1112,7 @@ export class FeishuChannel {
       pageToken = remote.page_token
       seenTokens.add(pageToken)
     }
-    throw new RpcError('CHANNEL_HISTORY_UNAVAILABLE', 'Feishu history query exceeded 20 pages; narrow time_range and retry')
+    throw budgetError('Feishu history query exceeded 20 pages')
   }
 
   private async resolvePrivateHistoryChatId(sessionId: string): Promise<string> {

@@ -1,7 +1,6 @@
 /** Non-core retained tools, including conditional messaging and Master tools. */
 export const TOOL_SEARCH_QUERIES: ReadonlyArray<readonly [string, string, string]> = [
   ['send_private_message', '给联系人发送私聊消息', 'send a private message to a contact'],
-  ['get_history', '读取聊天历史记录', 'read chat history'],
   ['get_message', '获取一条消息详情', 'get a message by its id'],
   ['lookup_friend', '查找联系人的身份', 'find contact identity'],
   ['list_sessions', '查看会话列表', 'list conversations'],

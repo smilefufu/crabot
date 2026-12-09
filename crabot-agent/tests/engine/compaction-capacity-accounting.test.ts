@@ -90,7 +90,7 @@ describe('compaction capacity accounting', () => {
   })
 
   it.each([
-    { kind: 'manager', groups: 10, chars: 80_000 },
+    { kind: 'manager', groups: 3, chars: 266_667 },
     { kind: 'builtin', groups: 3, chars: 266_667 },
   ])('fits oversized recent prose groups using observed usage in $kind', async ({ kind, groups, chars }) => {
     const estimator = new ContextManager({ maxContextTokens: 400_000 })

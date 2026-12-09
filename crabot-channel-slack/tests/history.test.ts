@@ -60,7 +60,7 @@ describe('Slack remote channel history', () => {
     s.api.call.mockResolvedValue({ ok: true, messages: [raw('100.002000'), raw('100.001999'), raw('100.001001'), raw('100.001000'), raw('100.000999')], has_more: false })
     const result = await s.rpc({ time_range: { after: start, before: end } })
     expect(result.items.map((m: any) => m.platform_message_id)).toEqual(['100.001000', '100.001001', '100.001999'])
-    expect(s.api.call).toHaveBeenCalledWith('conversations.history', { channel: 'C1', inclusive: true, limit: 50, oldest: '100.001000', latest: '100.002000' })
+    expect(s.api.call).toHaveBeenCalledWith('conversations.history', { channel: 'C1', inclusive: true, limit: 200, oldest: '100.001000', latest: '100.002000' })
     expect((await s.rpc({ time_range: { start, end, after: '1970-01-01T01:01:40.001+01:00', before: end } })).items).toEqual(result.items)
   })
   it.each([
@@ -145,17 +145,64 @@ describe('Slack remote channel history', () => {
     await expect(s.rpc({})).rejects.toMatchObject({ code: 'CHANNEL_HISTORY_UNAVAILABLE' })
     expect(s.api.call.mock.calls.length).toBeLessThanOrEqual(3)
   })
-  it('bounds scanning at 20 pages and still succeeds when the last permitted page determines the result', async () => {
+  it('bounds scanning at 10 pages with earliest ISO anchor and still succeeds when the last permitted page determines the result', async () => {
     const s = setup()
     s.api.call.mockImplementation(async (_method, args) => {
       const page = Number(args?.cursor || 0) + 1
-      return { ok: true, messages: [raw(`${100 - page}.1`, page === 20 ? 'target' : 'other')], has_more: true, response_metadata: { next_cursor: String(page) } }
+      return { ok: true, messages: [raw(`${100 - page}.1`, page === 10 ? 'target' : 'other')], has_more: true, response_metadata: { next_cursor: String(page) } }
     })
-    await expect(s.rpc({ keyword: 'missing', limit: 1 })).rejects.toMatchObject({ code: 'CHANNEL_HISTORY_UNAVAILABLE' })
-    expect(s.api.call).toHaveBeenCalledTimes(20)
+    let caught: any
+    try { await s.rpc({ keyword: 'missing', limit: 1 }) } catch (err) { caught = err }
+    expect(caught).toMatchObject({ code: 'CHANNEL_HISTORY_UNAVAILABLE' })
+    expect(caught.message).toContain(new Date(90_100).toISOString())
+    expect(caught.message).toContain('before=')
+    expect(s.api.call).toHaveBeenCalledTimes(10)
     s.api.call.mockClear()
     expect((await s.rpc({ keyword: 'target', limit: 1 })).items).toHaveLength(1)
-    expect(s.api.call).toHaveBeenCalledTimes(20)
+    expect(s.api.call).toHaveBeenCalledTimes(10)
+  })
+
+  it('uses adaptive page limits up to 200 and stops at 15s wall-clock budget with earliest scanned ISO timestamp', async () => {
+    const s = setup(), now = 1_700_000_000_000
+    s.api.call.mockResolvedValueOnce({ ok: true, messages: [raw('1700000000.1', 'target')], has_more: false })
+    await s.rpc({ keyword: 'target', limit: 10 })
+    expect(s.api.call).toHaveBeenCalledWith('conversations.history', expect.objectContaining({ limit: 200 }))
+
+    s.api.call.mockClear()
+    s.api.call.mockResolvedValueOnce({ ok: true, messages: [raw('1700000000.1', 'a')], has_more: false })
+    await s.rpc({ limit: 120 })
+    expect(s.api.call).toHaveBeenCalledWith('conversations.history', expect.objectContaining({ limit: 120 }))
+
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+    try {
+      s.api.call.mockReset()
+      s.api.call.mockImplementationOnce(async () => {
+        clock.mockReturnValue(now + 15_100)
+        return { ok: true, messages: [raw('1699999000.000000', 'page1')], has_more: true, response_metadata: { next_cursor: 'p2' } }
+      })
+      let wallErr: any
+      try { await s.rpc({ keyword: 'missing', limit: 1 }) } catch (err) { wallErr = err }
+      expect(wallErr).toMatchObject({ code: 'CHANNEL_HISTORY_UNAVAILABLE' })
+      expect(wallErr.message).toContain('15 秒')
+      expect(wallErr.message).toContain(new Date(1_699_999_000_000).toISOString())
+      expect(s.api.call).toHaveBeenCalledTimes(1)
+    } finally { clock.mockRestore() }
+  })
+
+  it('retries transient network errors up to 2 times with short backoff and never retries rate limits or ok=false', async () => {
+    const s = setup()
+    s.api.call
+      .mockRejectedValueOnce(new RpcError('SERVICE_UNAVAILABLE', 'SECRET', { network_error: 'slack_webapi_request_error>ECONNRESET' }))
+      .mockRejectedValueOnce(Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' }))
+      .mockResolvedValueOnce({ ok: true, messages: [raw('100.1', 'recovered')], has_more: false })
+    const res = await s.rpc({ limit: 5 })
+    expect(res.items.map((m: any) => m.content.text)).toEqual(['recovered'])
+    expect(s.api.call).toHaveBeenCalledTimes(3)
+
+    s.api.call.mockReset()
+    s.api.call.mockResolvedValueOnce({ ok: false, error: 'ratelimited', retry_after: 10 })
+    await expect(s.rpc({ limit: 5 })).rejects.toMatchObject({ code: 'RATE_LIMITED' })
+    expect(s.api.call).toHaveBeenCalledTimes(1)
   })
   it.each(['PERMISSION_DENIED', 'UNAUTHORIZED', 'RATE_LIMITED', 'NOT_FOUND', 'SERVICE_UNAVAILABLE'])('preserves %s without fallback, retries or token leakage', async code => {
     const s = setup()
@@ -190,7 +237,7 @@ describe('Slack remote channel history', () => {
   })
   it('surfaces sanitized network_error details for SERVICE_UNAVAILABLE and ignores malformed details', async () => {
     const s = setup()
-    s.api.call.mockRejectedValueOnce(new RpcError('SERVICE_UNAVAILABLE', 'SECRET_TOKEN', { network_error: 'slack_webapi_request_error>ECONNRESET' }))
+    s.api.call.mockRejectedValue(new RpcError('SERVICE_UNAVAILABLE', 'SECRET_TOKEN', { network_error: 'slack_webapi_request_error>ECONNRESET' }))
     let caught: any
     try { await s.rpc({}) } catch (err) { caught = err }
     expect(caught).toMatchObject({
@@ -200,6 +247,7 @@ describe('Slack remote channel history', () => {
     expect(caught.message).toContain('网络或代理请求失败（slack_webapi_request_error>ECONNRESET）')
     expect(caught.message).not.toContain('SECRET_TOKEN')
 
+    s.api.call.mockReset()
     s.api.call.mockRejectedValueOnce(new RpcError('SERVICE_UNAVAILABLE', 'SECRET_TOKEN', { network_error: 'xoxb-secret https://evil.invalid' }))
     let unsafe: any
     try { await s.rpc({}) } catch (err) { unsafe = err }
@@ -209,14 +257,15 @@ describe('Slack remote channel history', () => {
   })
   it('extracts structured error codes from raw non-RpcError network failures without leaking raw messages', async () => {
     const s = setup()
-    s.api.call.mockRejectedValueOnce(Object.assign(new Error('connect failed xoxb-secret'), { code: 'ETIMEDOUT' }))
+    s.api.call.mockRejectedValue(Object.assign(new Error('connect failed xoxb-secret'), { code: 'ETIMEDOUT' }))
     let timedOut: any
     try { await s.rpc({}) } catch (err) { timedOut = err }
     expect(timedOut).toMatchObject({ code: 'CHANNEL_HISTORY_UNAVAILABLE' })
     expect(timedOut.message).toContain('平台网络请求失败（ETIMEDOUT）')
     expect(timedOut.message).not.toContain('xoxb-secret')
 
-    s.api.call.mockRejectedValueOnce(new DOMException('timeout xoxb-secret', 'TimeoutError'))
+    s.api.call.mockReset()
+    s.api.call.mockRejectedValue(new DOMException('timeout xoxb-secret', 'TimeoutError'))
     let domTimeout: any
     try { await s.rpc({}) } catch (err) { domTimeout = err }
     expect(domTimeout).toMatchObject({ code: 'CHANNEL_HISTORY_UNAVAILABLE' })
