@@ -444,7 +444,7 @@ describe('buildManagerToolFace', () => {
     expect(core.map((tool) => tool.name)).toEqual([...NORMAL_MANAGER_CORE_NAMES])
     const wire = (tools: ToolDefinition[]) => JSON.stringify(tools.map((tool) => ({ name: tool.name, description: tool.description, input_schema: tool.inputSchema })))
     expect(wire(loaded.slice(0, NORMAL_MANAGER_CORE_NAMES.length))).toBe(wire(core))
-    expect(Buffer.byteLength(wire(core))).toBeLessThanOrEqual(24 * 1024)
+    expect(Buffer.byteLength(wire(core))).toBeLessThanOrEqual(26 * 1024)
     const restricted = buildManagerToolFace({ ...deps, candidatePermissions: undefined, faceState: createManagerToolFaceState() })
     expect(wire(restricted)).toBe(wire(core))
   })
@@ -545,7 +545,7 @@ describe('buildManagerToolFace', () => {
       for (const tools of [loaded, core, expanded]) {
         await callNonStreaming(adapter, { model: 'fixture', systemPrompt: 'Stable Manager instructions', messages: [createUserMessage('fixture')], tools, maxTokens: 64 })
       }
-      expect(bodies.map(body => body.tools.length)).toEqual([63, 16, 22])
+      expect(bodies.map(body => body.tools.length)).toEqual([63, 17, 23])
       expect(JSON.stringify(bodies[0].tools.slice(0, NORMAL_MANAGER_CORE_NAMES.length))).toBe(JSON.stringify(bodies[1].tools))
       expect(JSON.stringify(bodies[2].tools.slice(0, NORMAL_MANAGER_CORE_NAMES.length))).toBe(JSON.stringify(bodies[1].tools))
       if (format === 'anthropic') {

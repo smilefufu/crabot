@@ -1,8 +1,16 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-const state = vi.hoisted(() => ({ handlers: new Map<string, Function>(), call: vi.fn(), start: vi.fn(), stop: vi.fn(), webOptions: {} as any, socketOptions: {} as any }))
+const state = vi.hoisted(() => ({ handlers: new Map<string, Function>(), call: vi.fn(), lastClientOptions: undefined as any, start: vi.fn(), stop: vi.fn(), webOptions: {} as any, historyWebOptions: {} as any, socketOptions: {} as any }))
 vi.mock('@slack/web-api', () => ({ LogLevel: { ERROR: 'error', WARN: 'warn' }, WebClient: class {
-  constructor(_token: string, options: unknown) { state.webOptions = options }
-  apiCall = state.call
+  private readonly opts: { timeout?: number }
+  constructor(_token: string, options: unknown) {
+    this.opts = (options ?? {}) as { timeout?: number }
+    if (this.opts.timeout === 8000) state.historyWebOptions = options
+    else state.webOptions = options
+  }
+  apiCall = (...args: unknown[]) => {
+    state.lastClientOptions = this.opts
+    return state.call(...args)
+  }
 } }))
 vi.mock('@slack/socket-mode', () => ({ SocketModeClient: class {
   constructor(options: unknown) { state.socketOptions = options }
@@ -12,7 +20,7 @@ vi.mock('@slack/socket-mode', () => ({ SocketModeClient: class {
 } }))
 import { proxyManager } from 'crabot-shared'
 import { SlackClient, extractNetworkErrorCode, platformError } from '../src/slack-client.js'
-beforeEach(() => { state.handlers.clear(); vi.clearAllMocks() })
+beforeEach(() => { state.handlers.clear(); state.lastClientOptions = undefined; vi.clearAllMocks() })
 describe('Slack official SDK boundary',()=>{
   it('routes socket connections through the currently configured shared dispatcher rather than an SDK direct Agent', () => {
     new SlackClient('xoxb-fixture', 'xapp-fixture')
@@ -38,6 +46,12 @@ describe('Slack official SDK boundary',()=>{
     expect(deliver).toHaveBeenCalledTimes(2)
     expect(ack.mock.invocationCallOrder[0]).toBeLessThan(deliver.mock.invocationCallOrder[0])
     expect(state.webOptions.retryConfig.retries).toBe(0)
+    expect(state.webOptions.timeout).toBe(15000)
+    expect(state.webOptions.maxRequestConcurrency).toBe(1)
+    expect(state.historyWebOptions.retryConfig.retries).toBe(0)
+    expect(state.historyWebOptions.timeout).toBe(8000)
+    expect(state.historyWebOptions.maxRequestConcurrency).toBe(2)
+    expect(state.historyWebOptions.rejectRateLimitedCalls).toBe(true)
     expect(state.webOptions.rejectRateLimitedCalls).toBe(true)
     state.handlers.get('connected')!()
     expect(client.connected).toBe(true)
@@ -69,6 +83,11 @@ describe('Slack official SDK boundary',()=>{
     state.call.mockRejectedValueOnce(new Error('ECONNRESET token=xoxb-secret'))
     await expect(client.call('chat.postMessage',{channel:'C1',text:'x'})).rejects.toMatchObject({code:'CHANNEL_SEND_FAILED',message:expect.not.stringMatching(/ECONNRESET|secret/)})
     expect(state.call).toHaveBeenCalledOnce()
+    expect(state.lastClientOptions).toBe(state.webOptions)
+    state.call.mockResolvedValueOnce({ ok: true, messages: [] })
+    await expect(client.call('conversations.history', { channel: 'C1', limit: 200 })).resolves.toEqual({ ok: true, messages: [] })
+    expect(state.call).toHaveBeenCalledTimes(2)
+    expect(state.lastClientOptions).toBe(state.historyWebOptions)
   })
   it('logs sanitized socket lifecycle transitions and resets connected on close', () => {
     const client = new SlackClient('xoxb-secret', 'xapp-secret')

@@ -4790,6 +4790,61 @@ describe('ManagerLoop 入站图片视觉注入', () => {
       expect(msg3).toContain('w-async-1')
       loop.dispose()
     })
+
+    it('折叠后持久化 recentHumanExcerpts 与 foldedThroughTimestamp，后续回合原样展示且不回喂摘要 LLM', async () => {
+      const { adapter, queue, foldCalls, calls } = makeAdapter()
+      queue.push(
+        { stopReason: 'end_turn' },
+        { stopReason: 'end_turn' },
+      )
+      const t1 = Date.UTC(2026, 11, 9, 1, 0, 0)
+      const paddingInput = { worker_id: 'w-1', text: 'p'.repeat(12_000) }
+      await store.save({
+        key: KEY,
+        foldedCount: 0,
+        recent: [
+          { ...createUserMessage('<message ts="09:00" from="alice">VERBATIM_HUMAN_RULE_777: 严禁自动合并 PR</message>'), timestamp: t1 },
+          { ...createAssistantMessage([{ type: 'tool_use', id: 'tu-big', name: 'send_to_worker', input: paddingInput }], 'tool_use'), timestamp: t1 + 1000 },
+          { ...createToolResultMessage('tu-big', '{"delivered":true}', false), timestamp: t1 + 2000 },
+          createUserMessage('recent-tail-1'),
+        ],
+      })
+      const loop = new ManagerLoop(baseDeps({
+        store,
+        adapter,
+        policy: { keepRecent: 1, hardCapTokens: 2000 },
+      }))
+
+      // First wake triggers fold: persists recentHumanExcerpts & foldedThroughTimestamp
+      await loop.wakeUp(timed({ kind: 'human_messages', messages: [makeChannelMessage('第二条消息')] }))
+      const afterFirst = await store.load(KEY)
+      expect(afterFirst.foldedThroughTimestamp).toBe(t1 + 2000)
+      expect(afterFirst.recentHumanExcerpts).toHaveLength(1)
+      expect(afterFirst.recentHumanExcerpts![0].text).toContain('VERBATIM_HUMAN_RULE_777')
+
+      // Check initial summary message injected into main LLM includes header, recall hint, and verbatim excerpt
+      const mainCallsAfterFirst = calls.filter(c => !c.systemPrompt.includes(FOLD_SYSTEM_PROMPT_MARKER))
+      const firstSummaryText = String((mainCallsAfterFirst.at(-1)!.messages[0] as { content: string }).content)
+      expect(firstSummaryText).toContain('已折叠至 ')
+      expect(firstSummaryText).toContain('get_history(keyword=..., before=...)')
+      expect(firstSummaryText).toContain('VERBATIM_HUMAN_RULE_777: 严禁自动合并 PR')
+
+      // Seed additional bulky tool turn so Wake 2 cleanly exceeds hardCapTokens (2000) and folds again
+      await store.save({
+        ...afterFirst,
+        recent: [
+          ...afterFirst.recent,
+          { ...createAssistantMessage([{ type: 'tool_use', id: 'tu-big-2', name: 'send_to_worker', input: { worker_id: 'w-1', text: 'q'.repeat(12_000) } }], 'tool_use'), timestamp: t1 + 5000 },
+          { ...createToolResultMessage('tu-big-2', '{"delivered":true}', false), timestamp: t1 + 6000 },
+        ],
+      })
+      // Second wake triggers another fold; second fold prompt uses raw rollingSummary only (no duplicate excerpt feedback)
+      await loop.wakeUp(timed({ kind: 'human_messages', messages: [makeChannelMessage('第三条确认')] }))
+      expect(foldCalls.length).toBeGreaterThanOrEqual(2)
+      const secondFoldPrompt = String((foldCalls.at(-1)!.messages[0] as { content: string }).content)
+      expect(secondFoldPrompt).not.toContain('以下为已折叠历史中的近期高价值原话摘录')
+      expect(secondFoldPrompt).not.toContain('VERBATIM_HUMAN_RULE_777')
+    })
   })
 
 })

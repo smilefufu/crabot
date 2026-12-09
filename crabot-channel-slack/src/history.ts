@@ -31,8 +31,75 @@ export function normalizeHistoryTimeRange(range?: HistoryTimeRange) {
 }
 
 const SAFE_NETWORK_ERROR_CHAIN_RE = /^(?:[A-Z][A-Z0-9_]+|slack_[a-z_]+)(?:>(?:[A-Z][A-Z0-9_]+|slack_[a-z_]+)){0,9}$/
+const HISTORY_MAX_PAGES = 10
+const HISTORY_MAX_PAGE_LIMIT = 200
+const HISTORY_MIN_ADAPTIVE_PAGE_LIMIT = 50
+const HISTORY_MAX_WALL_CLOCK_MS = 15_000
+const HISTORY_RETRY_DELAYS_MS: readonly number[] = [300, 800]
+const HISTORY_MIN_RETRY_REMAINING_MS = 2_000
 
 function unavailable(reason: string): never { throw new RpcError('CHANNEL_HISTORY_UNAVAILABLE', `Slack 历史查询不可用：${reason}`) }
+
+function isTransientHistoryNetworkError(error: unknown): boolean {
+  if (error instanceof RpcError) {
+    return error.code === 'SERVICE_UNAVAILABLE'
+      && typeof error.details?.network_error === 'string'
+      && SAFE_NETWORK_ERROR_CHAIN_RE.test(error.details.network_error)
+  }
+  return extractNetworkErrorCode(error) !== undefined
+}
+
+function formatHistoryCallError(error: unknown): never {
+  if (error instanceof RpcError) {
+    let hint = '请根据错误稍后重试或检查渠道配置'
+    if (error.code === 'PERMISSION_DENIED') hint = '检查 history scope 并重新授权，确认 Bot 已加入频道'
+    else if (error.code === 'UNAUTHORIZED') hint = 'Slack 凭据失效，请在 Admin 更新并重启模块'
+    else if (error.code === 'NOT_FOUND') hint = '目标频道不存在或 Bot 无权访问'
+    else if (error.code === 'RATE_LIMITED') {
+      const seconds = Number(error.details?.retry_after)
+      hint = Number.isFinite(seconds) && seconds > 0 ? `平台限流，请在 ${seconds} 秒后重试` : '平台限流，请稍后重试'
+    } else if (typeof error.details?.network_error === 'string' && SAFE_NETWORK_ERROR_CHAIN_RE.test(error.details.network_error)) {
+      hint = `网络或代理请求失败（${error.details.network_error}），请稍后重试或检查网络代理`
+    }
+    throw new RpcError(error.code, `Slack 历史查询失败：${hint}`, error.details)
+  }
+  const networkCode = extractNetworkErrorCode(error)
+  unavailable(networkCode ? `平台网络请求失败（${networkCode}），请稍后重试或检查网络代理` : '平台请求失败，请稍后重试')
+}
+
+async function fetchHistoryPageWithRetry(
+  api: SlackApi,
+  args: Record<string, unknown>,
+  startedAt: number,
+) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const result = await api.call('conversations.history', args)
+      if (result.ok !== true) throw platformError({ data: result }, 'CHANNEL_HISTORY_UNAVAILABLE')
+      return result
+    } catch (error) {
+      const delayMs = HISTORY_RETRY_DELAYS_MS[attempt]
+      if (
+        delayMs !== undefined
+        && isTransientHistoryNetworkError(error)
+        && (HISTORY_MAX_WALL_CLOCK_MS - (Date.now() - startedAt) - delayMs) > HISTORY_MIN_RETRY_REMAINING_MS
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs))
+        continue
+      }
+      formatHistoryCallError(error)
+    }
+  }
+}
+
+function throwBudgetUnavailable(prefix: string, earliestScannedMs: number | undefined): never {
+  if (earliestScannedMs !== undefined) {
+    const earliestIso = new Date(earliestScannedMs).toISOString()
+    unavailable(`${prefix}；已扫描至 ${earliestIso}，可传 before="${earliestIso}" 继续向前查询`)
+  }
+  unavailable(`${prefix}，请缩小时间范围或传 keyword 精确查找`)
+}
+
 function timestamp(ts: string): bigint {
   if (typeof ts !== 'string' || !/^\d+\.\d{1,6}$/.test(ts)) unavailable('消息时间无效')
   const [seconds, fraction] = ts.split('.')
@@ -66,30 +133,23 @@ export async function queryChannelHistory(api: SlackApi, conversationId: string,
   const finish = () => paginate(items.sort((a, b) => a.time < b.time ? -1 : a.time > b.time ? 1 : 0).map(i => i.message), params.pagination, params.limit)
   if (lower >= upper) return finish()
   const keyword = params.keyword?.toLowerCase(), ids = new Set<string>(), cursors = new Set<string>()
+  const pageLimit = !keyword && params.limit !== undefined
+    ? Math.min(HISTORY_MAX_PAGE_LIMIT, Math.max(HISTORY_MIN_ADAPTIVE_PAGE_LIMIT, params.limit))
+    : HISTORY_MAX_PAGE_LIMIT
   let cursor = ''
-  for (let page = 0; page < 20; page++) {
-    let result
-    try {
-      result = await api.call('conversations.history', { channel: conversationId, limit: 50, inclusive: true,
-        latest: slackTime(end), ...(start === undefined ? {} : { oldest: slackTime(Math.max(0, start)) }), ...(cursor ? { cursor } : {}) })
-      if (result.ok !== true) throw platformError({ data: result }, 'CHANNEL_HISTORY_UNAVAILABLE')
-    } catch (error) {
-      if (error instanceof RpcError) {
-        let hint = '请根据错误稍后重试或检查渠道配置'
-        if (error.code === 'PERMISSION_DENIED') hint = '检查 history scope 并重新授权，确认 Bot 已加入频道'
-        else if (error.code === 'UNAUTHORIZED') hint = 'Slack 凭据失效，请在 Admin 更新并重启模块'
-        else if (error.code === 'NOT_FOUND') hint = '目标频道不存在或 Bot 无权访问'
-        else if (error.code === 'RATE_LIMITED') {
-          const seconds = Number(error.details?.retry_after)
-          hint = Number.isFinite(seconds) && seconds > 0 ? `平台限流，请在 ${seconds} 秒后重试` : '平台限流，请稍后重试'
-        } else if (typeof error.details?.network_error === 'string' && SAFE_NETWORK_ERROR_CHAIN_RE.test(error.details.network_error)) {
-          hint = `网络或代理请求失败（${error.details.network_error}），请稍后重试或检查网络代理`
-        }
-        throw new RpcError(error.code, `Slack 历史查询失败：${hint}`, error.details)
-      }
-      const networkCode = extractNetworkErrorCode(error)
-      unavailable(networkCode ? `平台网络请求失败（${networkCode}），请稍后重试或检查网络代理` : '平台请求失败，请稍后重试')
+  let earliestScannedMs: number | undefined
+  for (let page = 0; page < HISTORY_MAX_PAGES; page++) {
+    if (page > 0 && Date.now() - started >= HISTORY_MAX_WALL_CLOCK_MS) {
+      throwBudgetUnavailable(`超过 ${Math.floor(HISTORY_MAX_WALL_CLOCK_MS / 1000)} 秒查询时间预算`, earliestScannedMs)
     }
+    const result = await fetchHistoryPageWithRetry(api, {
+      channel: conversationId,
+      limit: pageLimit,
+      inclusive: true,
+      latest: slackTime(end),
+      ...(start === undefined ? {} : { oldest: slackTime(Math.max(0, start)) }),
+      ...(cursor ? { cursor } : {}),
+    }, started)
     if (result.is_limited) unavailable('平台历史受限，不能确认所需范围')
     if (!Array.isArray(result.messages)) unavailable('平台未返回消息列表')
     let added = 0
@@ -98,6 +158,10 @@ export async function queryChannelHistory(api: SlackApi, conversationId: string,
       return { raw, time: timestamp(raw.ts!) }
     }).sort((a, b) => a.time > b.time ? -1 : a.time < b.time ? 1 : 0)
     for (const { raw, time } of messages) {
+      const msgMs = Number(time / 1000n)
+      if (Number.isFinite(new Date(msgMs).getTime())) {
+        earliestScannedMs = earliestScannedMs === undefined ? msgMs : Math.min(earliestScannedMs, msgMs)
+      }
       if (ids.has(raw.ts!)) continue
       ids.add(raw.ts!); added++
       if (time < lower || time >= upper) continue
@@ -112,5 +176,5 @@ export async function queryChannelHistory(api: SlackApi, conversationId: string,
     if (!next || cursors.has(next) || (result.messages.length > 0 && added === 0)) unavailable('分页无进展，请缩小时间范围')
     cursors.add(next); cursor = next
   }
-  unavailable('超过 20 页查询预算，请缩小时间范围')
+  throwBudgetUnavailable(`超过 ${HISTORY_MAX_PAGES} 页查询预算`, earliestScannedMs)
 }

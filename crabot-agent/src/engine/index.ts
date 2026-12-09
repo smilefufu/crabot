@@ -46,10 +46,16 @@ export { executeToolBatches } from './tool-orchestration'
 export { checkToolPermission, filterToolsByPermission } from './permission-checker'
 
 // --- Stream Processor ---
-export { StreamProcessor } from './stream-processor'
+export { StreamProcessor, isPlainTextReasoningData } from './stream-processor'
 
 // --- Context Manager ---
-export { ContextManager } from './context-manager'
+export {
+  ContextManager,
+  MANAGER_SUMMARY_RECALL_HINT,
+  formatCompactionSummaryMessage,
+  parseCompactionSummaryMessage,
+} from './context-manager'
+export type { KeyDirectiveExcerpt } from './context-manager'
 
 // --- Sub-Agent ---
 export { forkEngine } from './sub-agent'

@@ -294,11 +294,37 @@ describe('history completeness and pagination', () => {
     expect(internals.client.listMessages).toHaveBeenCalledTimes(token ? 2 : 1)
   })
 
-  it.each([undefined, 1])('fails at the page budget when the requested result is still incomplete (limit %s)', async (limit) => {
-    const listMessages = vi.fn().mockImplementation(async () => ({ items: [], has_more: true, page_token: String(listMessages.mock.calls.length) }))
+  it.each([undefined, 1])('fails at the page budget with earliest scanned ISO anchor when incomplete (limit %s)', async (limit) => {
+    const listMessages = vi.fn().mockImplementation(async () => {
+      const idx = listMessages.mock.calls.length
+      return { items: [makeFeishuMsg(`p-${idx}`, 'other', base - idx * 1000)], has_more: true, page_token: String(idx) }
+    })
     internals.client = { listMessages }
-    await expect(internals.handleGetHistory({ session_id: sessionId, limit })).rejects.toMatchObject({ code: 'CHANNEL_HISTORY_UNAVAILABLE' })
+    let caught: any
+    try { await internals.handleGetHistory({ session_id: sessionId, limit, keyword: limit ? 'missing' : undefined }) } catch (err) { caught = err }
+    expect(caught).toMatchObject({ code: 'CHANNEL_HISTORY_UNAVAILABLE' })
+    expect(caught.message).toContain(new Date(base - 20 * 1000).toISOString())
+    expect(caught.message).toContain('before=')
     expect(listMessages).toHaveBeenCalledTimes(20)
+  })
+
+  it('stops at 15s wall-clock budget and reports earliest scanned ISO timestamp', async () => {
+    const now = Date.now()
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+    try {
+      const listMessages = vi.fn().mockImplementationOnce(async () => {
+        clock.mockReturnValue(now + 15_200)
+        return { items: [makeFeishuMsg('p-1', 'other', base - 5000)], has_more: true, page_token: 'p2' }
+      })
+      internals.client = { listMessages }
+      let caught: any
+      try { await internals.handleGetHistory({ session_id: sessionId, keyword: 'missing', limit: 1 }) } catch (err) { caught = err }
+      expect(caught).toMatchObject({ code: 'CHANNEL_HISTORY_UNAVAILABLE' })
+      expect(caught.message).toContain('15s budget')
+      expect(caught.message).toContain(new Date(base - 5000).toISOString())
+      expect(caught.message).toContain('before=')
+      expect(listMessages).toHaveBeenCalledTimes(1)
+    } finally { clock.mockRestore() }
   })
 
   it.each([false, true])('allows completion at the page budget (limit reached: %s)', async (limitReached) => {

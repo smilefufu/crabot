@@ -19,6 +19,11 @@ export interface ProcessedResponse {
   readonly usage?: LLMTokenUsage
 }
 
+export function isPlainTextReasoningData(data: Record<string, unknown>): data is { readonly reasoning_content: string } {
+  const keys = Object.keys(data)
+  return keys.length === 1 && keys[0] === 'reasoning_content' && typeof data.reasoning_content === 'string'
+}
+
 interface ToolUseBuffer {
   readonly id: string
   readonly name: string
@@ -30,6 +35,7 @@ export class StreamProcessor {
   private textParts: string[] = []
   private toolUseBlocks: ToolUseBlock[] = []
   private reasoningBlocks: RawReasoningBlock[] = []
+  private pendingReasoningParts: string[] = []
   private activeToolBuffers: Map<string, ToolUseBuffer> = new Map()
   private stopReason: string | null = null
   private usage: LLMTokenUsage | undefined = undefined
@@ -72,7 +78,12 @@ export class StreamProcessor {
       }
 
       case 'raw_reasoning':
-        this.reasoningBlocks.push({ type: 'raw_reasoning', data: chunk.data })
+        if (isPlainTextReasoningData(chunk.data)) {
+          this.pendingReasoningParts.push(chunk.data.reasoning_content)
+        } else {
+          this.flushPendingReasoning()
+          this.reasoningBlocks.push({ type: 'raw_reasoning', data: chunk.data })
+        }
         break
 
       case 'message_end':
@@ -95,6 +106,7 @@ export class StreamProcessor {
   }
 
   finalize(): ProcessedResponse {
+    this.flushPendingReasoning()
     return {
       ...(this.providerState ? { providerState: this.providerState } : {}),
       text: this.textParts.join(''),
@@ -110,9 +122,19 @@ export class StreamProcessor {
     this.textParts = []
     this.toolUseBlocks = []
     this.reasoningBlocks = []
+    this.pendingReasoningParts = []
     this.activeToolBuffers = new Map()
     this.stopReason = null
     this.usage = undefined
+  }
+
+  private flushPendingReasoning(): void {
+    if (this.pendingReasoningParts.length === 0) return
+    this.reasoningBlocks.push({
+      type: 'raw_reasoning',
+      data: { reasoning_content: this.pendingReasoningParts.join('') },
+    })
+    this.pendingReasoningParts = []
   }
 }
 

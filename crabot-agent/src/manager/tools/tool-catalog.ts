@@ -12,6 +12,7 @@ export const NORMAL_MANAGER_CORE_NAMES = [
   'load_guidance',
   'get_execution_capabilities',
   'send_message',
+  'get_history',
   'get_worker_state',
   'get_worker_activity',
   'send_to_worker',
