@@ -7,8 +7,8 @@
 - 工作树：`/private/tmp/crabot-harness-sandbox-admin-20261208`
 - 分支：`feat/harness-sandbox-admin-20261203`
 - 本轮 15 秒修复前 HEAD：`bcd9bf63`；后续以实际 git 日志核对。
-- 当前包含已确认首次保护等待的源码修复；继续前读取实际 git 状态。
-- 最近核对的 `origin/main`：`89f86a8385882f6b773f3852c0d04bddeca2c4b5`，当时 HEAD 基于该提交；继续前重新核对远端。
+- 当前包含已确认首次保护等待、共享恢复及显式旧实例结算源码；新正式包验收仍待完成，继续前读取实际 git 状态。
+- 最近已合入 `origin/main`：`5ccf9fb6a9b6c0f898492a7e7e3aff399b81b902`，合入点 `93650e56` 无冲突；继续前重新核对远端。
 
 桌面默认工作目录 `/Users/fufu/codes/playground/crabot` 当前在无关的 `deploy/voice-channel-v2-20261011` 分支，并带有未提交语音改动。不要在该目录切分支、清理或改写这些文件；继续使用上面的沙盒工作树。
 
@@ -75,12 +75,11 @@ P119 关键证据还包括 `linux-arm64-p119-paired-early-start-diagnostics-2026
 - 构建客体日志有输出校验、退出 0 和 kernel power down；宿主 launcher 未确认预期关机回调，按失败保存，未篡改原日志。独立验证见 `linux-arm64-p120-source-package-proof-20261209.json`。构建脚本目录 `/private/tmp/crabot-p120-arm64.gm31tk79`，原 VM 系统盘一直只读。
 - 两轮正式 VM 输入在 evidence 同级 `input/p120-arm64-formal.m3aek6wy` 和 `input/p120-arm64-formal.qitvt8t3`。首轮夹具早读 status 退出，未升级；第二轮标准暂存触发宿主 pressure=2 后由原保护停止，无新增 swap、正常关机。两份 qcow 写层先按完整原字节重建校验，再释放 RAM 副本；配方和 literals.gz 位于各自 `stopped-cow-recovery/`。basis 是上面的精确 P120 包，已有 evidence 目录同名物理磁盘副本并复核摘要。用 `input/restore-p120-trial-cow-20261209.py <恢复目录> --basis <物理包路径>` 已再次核验两份完整重建；默认只核验，输出须显式指定新物理磁盘文件且保留 40 GiB。原 RAM 包仍保留，新增的 `/Volumes/CrabotP120QA`（16 GiB）已安全卸载；原 P119 donor 不变。
 - 当前实机不足以继续标准完整暂存；计入本轮包和恢复材料后物理可用约 42 GiB，建议可用达到约 55 GiB（再腾约 14 GiB），且需先复查 pressure=1、无新增 swap。不要再次用大量 RAM 写层绕过宿主余量，也不要提高原健康期限或撤销保护。
-- 资源恢复前继续已获批准的旧实例显式结算。`execution-prior-boot-source.ts` 只核对原 SQL 的身份、资源集合及域/承诺/租约；`execution-managed-core-record.ts` 沿原启动器做纯检查。新增 `execution-prior-boot-objects.ts` 只核原计划/创建收据、当前 boot 库存及两个完整容器 ID 的原归属和停止事实，缺字段或 404 继续拒绝；所有材料在查询后重核。新增 `execution-prior-boot-native-exit.ts` 实际观察原进程、所有 cgroup、临时单元、域挂载及通道，查询前后复核 host boot/namespace 和原路径，健康兄弟的其它挂载可继续变化。源码通过 55 项对象用例、38 项 native 适配器用例和原来源 21 项，执行保护联合 67 组 1,396 项通过，Node 22 类型检查及构建通过。只读适配器的 native 用例使用受控 OS 模拟，不是 Linux 真机退出证明；Root/CLI 尚未接入。仍需 peer 权限和同实例互斥、固定有界删除意图、非强制精确移除、SQLite 原子结算/未知提交读回/内存同步、原设施复验及正式包验收。见 `linux-system-prior-boot-observations-source-20261209.json`。
-- docs `81f44e4` 已直接推 main，并同步普通参考副本，定义新 `recover_instance`、`ExecutionInstanceRecovered` 和 `provision.prior_boot_settlement` 的确切字段（System 0.1.18 / Control 0.1.77）。源码帧、Root-only gate、同 UID busy、超时计费、客户端严格回执和 CLI 目标/管理员锁已接；默认正式工厂没有 recover handler，仍返回 NOT_READY，不具备真实结算。`prepared:false` 只在可信已结算回执后给原 user add；unknown 明确原材料保留、额度结果仍需核验，不谎称 SQL 必定回滚。原库存再对齐固定排序和 Server 的 12,672 ID 上限。四项协议类型逐字对齐，Core 68 组 1,441 项、CLI 86 项通过，Node 22 构建通过。见 `linux-system-prior-boot-recovery-interface-source-20261209.json`。下一步实现固定有界意图、精确非强制删除、SQLite 未知提交读回与原子内存同步，再连原设施复验；不新增 SQL kind 或变更 schema 2，不给普通 add/stop 增权。
+- 旧实例显式恢复已完整接入源码工厂：`ExecutionPriorBootInstanceRecovery` 与原 Startup Root-only、同 UID busy 和维护检查组合；所有旧对象只按原完整 ID、非强制精确移除。固定 `/var/lib/crabot-execution/prior-boot-instances/u<uid>.json` 上限 1 MiB，current/previous 有界，保存原完整 SQL/对象/native 来源；对象逐一派发/消失，SQL committing 后只核原提交。清理跨 boot 时保留原目标与进度、重新核同一发行/profile/原账/原私有计划与当前库存，当前 native 退出重验，最终完成证明绑定实际提交 boot。原 SQL 及内存账本/域耦合发布后才唤醒容量；同一完成证明桥接旧来源进入原设施复验，普通 add/stop 不增权，修复不启动 Core/旧业务。重复请求保持后来的 Core 与新 C。71 组 1,548 项、CLI 50 项、Node 22 构建及编译后加载通过；原 Core 空闲/保留出生、部分删除/丢响应、连续两次 boot 续作、已派发 SQL 未证不得重写、完成后的下一次正常恢复等均为源码联调。真实 SQLite/文件，受控引擎/native，模拟 boot；正式 VM/真实 Git/硬限额仍待新包验收。见 `linux-system-prior-boot-installed-root-recovery-source-20261209.json`。上一个本地组件检查点 `f59e9754`。
 - 继续复查发现 P120 的 Python `_retained_boot_ids` 仍硬拒绝 v2。已在实际策略代码先复现，再只兼容已批准的 v2 当前库存投影；完整来源和中断资格由原 Node boot journal 验证，本消费者仍核实际 peer、当前 binding/操作/库存摘要/数量和 server 阶段。29 项策略及固定原始上游的 12 项补丁回归通过；新包必须重新从原始上游生成 Server 补丁及其摘要标记，不能复用旧 `.execution-runtime/server` 的标记。真实 VM 两种中断及后续普通开机仍待新包验证。见 `linux-system-boot-v2-python-inventory-source-20261209.json`。固定原始上游可用 `/input/p109-arm64-desktop.HjHfDEVs/upstream-pinned-for-regressions/OpenSandbox-release-1.2.1`（相对于验收根目录），其 11 项补丁输入已 check；官方原归档仍在 `downloads/opensandbox-release-1.2.1-official-20261129.tar.gz`。
-- SQLite 结算基础已补 `ExecutionPlatformState.validateChanges`（原行/字节/行数的只读预检）和 `commitAndConfirm`（单次原 CAS 事务，再经独立只读连接、完整目标行、原 DB 身份/profile/data_version、无遗留 journal、文件及父目录同步确认）。普通 `commit` 保持；新方法拒绝只读、空/语义未改及此前已阻断状态，不重试 SQL。真实 SQLite 提交后由受控适配器丢失回执的用例通过；FULL、回滚、部分合成效果、外部写入/替换、所有者和 fsync/journal 负例保持阻断。17 项新增、SQLite 46 项、相邻 79 项、执行保护 68 组 1,458 项及构建通过。没有 Root 结算调用或内存发布接入。见 `linux-system-sql-commit-confirmation-source-20261209.json`。下一步仍是固定本人意图/非强制完整 ID 删除、原 SQL proof 变更集及发布对应内存，再连原设施复验。宿主最新仍约 41.5 GiB、pressure=2、swapouts=7813738；main `5ccf9fb6` 已由 `93650e56` 无冲突合入，Windows 安装门禁 3 项通过。
 
-- 精确删除/原 SQL 变更集/内存发布组件已通过源码回归。`execution-prior-boot-removal.ts` 只移除原两种完整容器 ID，派发前同步保存阶段，只有实际读回消失才记录 absent，丢响应或保存失败可沿原派发续核；`executionPriorBootSettlementChanges` 保留原出生证明并形成一笔 SQL。SQLite registry/ledger 只在完整 after 行和原投影仍吻合后耦合同步内存，没有第二次 SQL；金额只归还本人原 C，兄弟不改。69 组 1,486 项及构建通过，详见 `linux-system-prior-boot-removal-and-settlement-memory-source-20261209.json`；引擎为受控适配器、SQLite 为真实临时库，不是 VM 归还证明。正式 Root 仍未接 handler；继续固定本人意图、完成证明与设施来源桥接，再做正式包。宿主最新可用 43,441,756 KiB，pressure=2，swapouts=7813738。
+
+- 最新宿主只读采样：43,298,920 KiB（约 41.3 GiB）可用，pressure=2、swapouts=7813738；距约 55 GiB 目标约差 14 GiB。未启新 Linux VM；Windows UTM 的 QEMULauncher PID 89275 仍在运行（只读进程名/RSS，未读参数）。继续正式组装前复查正常压力与余量，不能用 RAM 大写层绕过保护。
 
 ## Linux x64 原生资格进度
 
@@ -105,7 +104,7 @@ P119 关键证据还包括 `linux-arm64-p119-paired-early-start-diagnostics-2026
 
 ## 文档仓与规格状态
 
-`crabot-docs` 是独立 Git 仓。此次任务使用的隔离副本为 `/private/tmp/crabot-harness-safety-docs-20261203`；其 `protocol-system.md` 与 `protocol-execution-control.md` 已与当时 `origin/main` 对齐。真实嵌套文档仓 `/Users/fufu/codes/playground/crabot/crabot-docs` 有其它本地工作，未经核对不得 reset、rebase 或清理。
+`crabot-docs` 是独立 Git 仓。普通参考副本为 `/private/tmp/crabot-harness-safety-docs-20261203`；实际提交使用 `/private/tmp/crabot-docs-initial-module-wait-jj3m6ycq/checkout`，最新 docs main `fa40ea3` 已推送并同步本次 spec。其前代 `5a1de73` 仅新增 Windows 10 支持说明，Control 0.1.77 / System 0.1.18 未变。真实嵌套文档仓 `/Users/fufu/codes/playground/crabot/crabot-docs` 有其它本地工作，未经核对不得 reset、rebase 或清理。
 
 此前已只更新真实文档仓的远端引用至 `8ce2d45`，本地分支和 WIP 未改。隔离副本补回该提交的原实施计划和 `protocol-execution-safety.md`，不得再用旧的 `93e5e95` 缓存计划安排剩余验收。
 

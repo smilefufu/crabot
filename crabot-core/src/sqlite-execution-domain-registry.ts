@@ -25,7 +25,8 @@ export class SqliteExecutionDomainRegistry extends ExecutionDomainRegistry {
     const original = structuredClone(source), changes = executionPriorBootSettlementChanges(original, proof)
     if (!(this.rootLedger instanceof SqliteExecutionResourceLedger)) throw new Error('Settlement requires the original SQLite ledger')
     const sameOriginal = () => original.domains.every(row => isDeepStrictEqual(this.persisted.get(row.domain_id), row))
-    this.store.validateChanges(changes)
+    this.store.assertAvailable()
+    if (changes.some(row => !isDeepStrictEqual(this.store.read(row.kind, row.key), row.after))) this.store.validateChanges(changes)
     if (!sameOriginal()) throw new Error('Original settlement domains changed')
     const publish = this.stageDomainSettlement(original.domains, this.rootLedger.stagePriorBootSettlement(original.commitments))
     return () => {

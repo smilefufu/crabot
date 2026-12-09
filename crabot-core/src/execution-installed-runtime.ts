@@ -18,6 +18,9 @@ import { createLinuxExecutionProviderResolver } from './execution-linux-provider
 import { installedExecutionProvisioning } from './execution-installed-provisioning.js'
 import { installedBootInstances } from './execution-installed-boot-instances.js'
 import type { ExecutionBootContext } from './execution-platform-boot.js'
+import { ExecutionPlatformBootJournal, executionBootRecoveryFile } from './execution-platform-boot.js'
+import type { ExecutionControlStatus } from './execution-control-types.js'
+import { isDeepStrictEqual } from 'node:util'
 
 type Dependencies = Parameters<typeof createLinuxExecutionServices>[1]
 interface InstalledRuntime {
@@ -127,8 +130,51 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
       assertOwner()
       readExecutionHostNamespace(providerNetworkBinding)
     })
+    const checkBackendProtection = async (): Promise<Omit<ExecutionControlStatus, 'owner'>> => {
+      assertOwner()
+      if (!isQualifiedLinuxExecutionArchitecture(process.arch)) return { state: 'not_ready', reason_codes: ['PROFILE_UNQUALIFIED'] }
+      await Promise.all(['engine', 'server', 'uplink'].map(name => authorities.get(name as LinuxExecutionPlatformServiceRole)!.claim()));assertOwner()
+      if (!peer('engine') || !peer('server') || !peer('uplink')) return { state: 'not_ready', reason_codes: ['BACKEND_UNAVAILABLE'] }
+      try {
+        const info = await inspection.engineInfo() as { CgroupVersion?: unknown; CgroupDriver?: unknown };assertOwner()
+        if (info?.CgroupVersion !== '2' || info.CgroupDriver !== 'systemd') return { state: 'not_ready', reason_codes: ['BACKEND_UNAVAILABLE'] }
+      } catch { assertOwner();return { state: 'not_ready', reason_codes: ['BACKEND_UNAVAILABLE'] } }
+      return { state: 'ready', reason_codes: [] }
+    }
     stage = 'assemble_control_graph'
     try {
+      const provisioning = installedExecutionProvisioning(profile, objects, registry, assertOwner)
+      const bootJournal = input.boot ? new ExecutionPlatformBootJournal(executionBootRecoveryFile, assertOwner) : null
+      const { parseExecutionImages } = require('../../scripts/lib/execution-images.mjs')
+      const images = input.boot ? parseExecutionImages(JSON.parse(read(path.join(root, '.execution-images/manifest.json'), 8192, false).toString('utf8')), profile) : null
+      const priorBootRecovery: Dependencies['priorBootRecovery'] = input.boot ? {
+        context: input.boot, profile, egressImage: images.images.egress.id,
+        inventory: () => {
+          assertOwner()
+          const current = bootJournal!.read()?.current
+          if (!current || current.phase !== 'prepared' || current.operation_id !== input.boot!.operation_id
+            || current.source_boot_id !== input.boot!.source_boot_id || !isDeepStrictEqual(current.binding, input.boot!.binding)) return invalid()
+          const step = current.steps.find(row => row.step === 'backend_images')
+          const inventory = read('/run/crabot-execution-domains/boot-inventory.json', 1048576, true)
+          const inventory_sha256 = createHash('sha256').update(inventory).digest('hex')
+          if (step?.status !== 'completed' || step.facts?.inventory_record_sha256 !== inventory_sha256) return invalid()
+          return { inventory, inventory_sha256 }
+        },
+        qualify: async () => {
+          if (await input.qualifyInstallation() !== true) return false
+          assertOwner()
+          if (!read(path.join(root, 'execution-profile.json'), 32768, false).equals(profileBytes)
+            || (await checkBackendProtection()).state !== 'ready') return false
+          await inspection.verifyManagement();assertOwner()
+          return read(path.join(root, 'execution-profile.json'), 32768, false).equals(profileBytes)
+        },
+        assertAvailable: plan => {
+          assertOwner()
+          const { assertSystemControlAvailable } = require('../../scripts/lib/system-context.mjs')
+          assertSystemControlAvailable(plan.account)
+        },
+        sourceReceipt: (plan, original) => provisioning.boot.source(plan, original),
+      } : undefined
       const services = await createLinuxExecutionServices({ state, plans: state + '/plans', boot_id: objects.platform.identity.boot_id,
         programs, capacity: profile.capacity, instance_limits: catalog.instance_limits, baselines: catalog.baselines,
         work_slots: catalog.work_slots, controls: catalog.controls,
@@ -148,24 +194,13 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
           const result = await input.qualifyInstallation();assertOwner()
           return result === true && read(path.join(root, 'execution-profile.json'), 32768, false).equals(profileBytes)
         },
-        checkPolicy: async () => {
-          assertOwner()
-          if (!isQualifiedLinuxExecutionArchitecture(process.arch)) return { state: 'not_ready', reason_codes: ['PROFILE_UNQUALIFIED'] }
-          await Promise.all(['engine', 'server', 'uplink'].map(name => authorities.get(name as LinuxExecutionPlatformServiceRole)!.claim()));assertOwner()
-          if (!peer('engine') || !peer('server') || !peer('uplink')) return { state: 'not_ready', reason_codes: ['BACKEND_UNAVAILABLE'] }
-          try {
-            const info = await inspection.engineInfo() as { CgroupVersion?: unknown; CgroupDriver?: unknown };assertOwner()
-            if (info?.CgroupVersion !== '2' || info.CgroupDriver !== 'systemd') return { state: 'not_ready', reason_codes: ['BACKEND_UNAVAILABLE'] }
-          } catch { assertOwner();return { state: 'not_ready', reason_codes: ['BACKEND_UNAVAILABLE'] } }
-          return { state: 'ready', reason_codes: [] }
-        },
+        checkPolicy: checkBackendProtection,
         assertAvailable: input.assertAvailable,
         coordinateBootAutostart: (targets, current, run) => {
           const { coordinateSystemBootAutostart } = require('../../scripts/lib/system-boot-autostart.mjs')
           return coordinateSystemBootAutostart(objects.platform.identity.boot_id, targets, current, run)
         },
-        provisioning: installedExecutionProvisioning(profile, objects, registry, assertOwner),
-        bootRepair, installedCoreId: input.core_id,
+        provisioning, priorBootRecovery, bootRepair, installedCoreId: input.core_id,
       }, generation, assertOwner)
       return { ...services, close: async () => { try { await services.close() } finally { inspection.close() } } }
     } catch (error) { inspection.close();throw error }

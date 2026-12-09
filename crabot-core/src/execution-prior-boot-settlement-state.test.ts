@@ -176,4 +176,18 @@ describe('exact prior-boot settlement SQL change plan', () => {
       expect(ledger.snapshot()).toEqual(beforeLedger);expect(domains.snapshot()).toEqual(beforeDomains)
     } finally { f.store.close() }
   })
+
+  it('can finish the same still-charged memory publication after the exact original SQL was already confirmed', () => {
+    const f = fixture()
+    try {
+      const { ledger, domains } = memory(f)
+      f.store.commitAndConfirm(executionPriorBootSettlementChanges(f.source, f.proof))
+      expect(ledger.snapshot().commitments.some(row => row.commitment_id === 'old-C')).toBe(true)
+      const commit = vi.spyOn(f.store, 'commit'), confirm = vi.spyOn(f.store, 'commitAndConfirm')
+      domains.stagePriorBootSettlement(f.source, f.proof)()
+      expect(ledger.snapshot().commitments.some(row => row.commitment_id === 'old-C')).toBe(false)
+      expect(domains.snapshot().domains[0].state).toBe('stopped')
+      expect(commit).not.toHaveBeenCalled();expect(confirm).not.toHaveBeenCalled()
+    } finally { f.store.close() }
+  })
 })

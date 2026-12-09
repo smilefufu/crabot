@@ -6,6 +6,8 @@ import { ExecutionPlatformRecordFile } from './execution-platform-record-file.js
 import { ExecutionPlatformState } from './execution-platform-state.js'
 import { assertExecutionBootLedgerSettled, executionBootInstanceDigest, executionBootInstanceReplacement, readExecutionBootInstance } from './execution-boot-instance-state.js'
 import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
+import { readExecutionPriorBootCompletionSource } from './execution-prior-boot-completion.js'
+import { ExecutionPriorBootSettlementJournal, executionPriorBootSettlementsDirectory } from './execution-prior-boot-settlement-journal.js'
 import type { ExecutionBootContext } from './execution-platform-boot.js'
 import type { LinuxExecutionInstancePlan, LinuxExecutionPreparedInstance } from './execution-linux-instance-provisioner.js'
 
@@ -104,11 +106,23 @@ function originalAttempt(input: Input, journal: ReturnType<typeof open>): Record
 /** Source eligibility belongs to the original registration and SQLite ledger. */
 function source(plan: LinuxExecutionInstancePlan, store: ExecutionPlatformState, input: Input, sourceBootId: string, previousEntries: readonly Entry[],
   facilities: ReturnType<typeof installedExecutionProvisioning>) {
-  const original = readExecutionBootInstance(store, plan, input.profile, sourceBootId)
+  const completedSource = () => {
+    if (!store.read('provision', plan.instance_id)?.prior_boot_settlement) return null
+    return readExecutionPriorBootCompletionSource(store, plan.account.uid, plan.instance_id,
+      new ExecutionPriorBootSettlementJournal(executionPriorBootSettlementsDirectory, plan.account.uid, input.assertOwner))
+  }
+  let originalBoot = sourceBootId, settled = false
+  const control = store.read('control_slot', plan.control_baseline_id)
+  if (control?.identity.boot_id !== originalBoot) {
+    const proved = completedSource()
+    if (!proved || control?.identity.boot_id !== proved) return invalid()
+    originalBoot = proved;settled = true
+  }
+  const original = readExecutionBootInstance(store, plan, input.profile, originalBoot)
   const provisioned = facilities.boot.source(plan, original.provision)
   const previous = previousEntries.find(row => row.instance_id === plan.instance_id && row.phase === 'applied')
-  if (!provisioned || !isDeepStrictEqual(stable(provisioned), stable(original))
-    || provisioned.control.identity.boot_id !== sourceBootId && !previous) return invalid()
+  if (!provisioned || !isDeepStrictEqual(stable(provisioned), stable(original))) return invalid()
+  if (provisioned.control.identity.boot_id !== originalBoot && !previous && !settled && completedSource() !== originalBoot) return invalid()
   return original
 }
 
@@ -244,6 +258,12 @@ function openRepair(input: Input) {
   }
   return {
     blocked,
+    settlementTarget: (plan: LinuxExecutionInstancePlan) => {
+      journal.read()
+      const entry = record.current.entries.find(row => row.uid === plan.account.uid && row.instance_id === plan.instance_id)
+      if (!entry) return invalid()
+      return { operation_id: entry.operation_id, phase: entry.phase, reason: entry.reason }
+    },
     autostartTargets: (invocationId: string) => {
       journal.read()
       if (record.current.autostart_invocation_id !== invocationId) return []

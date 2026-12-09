@@ -14,7 +14,11 @@ import type { LinuxExecutionPreparedInstance, LinuxExecutionInstancePlan } from 
 
 const captured = vi.hoisted(() => ({ startup: null as ExecutionStartupControl | null, dispatch: null as ExecutionControlDispatch | null,
   store: null as ExecutionPlatformState | null, inventory: null as ConstructorParameters<typeof LinuxExecutionResources>[1] | null,
-  prepare: vi.fn(), stageControl: vi.fn(() => () => {}), clientClose: vi.fn(), constructBackend: vi.fn() }))
+  prepare: vi.fn(), stageControl: vi.fn(() => () => {}), clientClose: vi.fn(), constructBackend: vi.fn(), recovery: vi.fn(), recover: vi.fn() }))
+vi.mock('./execution-prior-boot-recovery.js', () => ({ ExecutionPriorBootInstanceRecovery: class {
+  constructor(...args: unknown[]) { captured.recovery(...args) }
+  recover = captured.recover
+} }))
 vi.mock('./execution-linux-network.js', () => ({ LinuxExecutionManagementNetwork: class {
   verifyControl = () => true;verifyBackend = () => true;verifyUplink = () => true
 } }))
@@ -101,6 +105,26 @@ function fixture() {
 }
 
 describe.skipIf(process.platform === 'win32')('SQLite product graph storage ownership; OS and backend mocked', () => {
+  it('binds explicit recovery to the original Root store and authenticated UID gate, independently of ordinary prepare', async () => {
+    const f = fixture(), control = f.controls[1]
+    f.dependencies.bootRepair = { blocked: () => new Set(), settlementTarget: vi.fn() } as any
+    f.dependencies.provisioning = { resolve: vi.fn(), prepare: vi.fn(), observe: vi.fn() }
+    ;(f.dependencies as any).priorBootRecovery = { context: {}, profile: {}, egressImage: 'sha256:' + 'a'.repeat(64),
+      inventory: vi.fn(), qualify: vi.fn(), sourceReceipt: vi.fn(), assertAvailable: vi.fn() }
+    captured.recover.mockResolvedValue({ uid: control.account.uid, instance_id: control.instance_id, settled: true, prepared: false })
+    const graph = await f.open()
+    try {
+      expect(captured.recovery).toHaveBeenCalledOnce()
+      expect(captured.recovery.mock.calls[0][1].store).toBe(captured.store)
+      const request = { version: 1 as const, generation: 'c0000000-0000-4000-8000-000000000001', id: 1, method: 'recover_instance' as const, uid: control.account.uid }
+      const peer = f.dependencies.native.inspectProcess(900)!
+      await expect(captured.startup!.call({ uid: 0, instance_id: null, peer, isCurrent: () => true }, request)).resolves.toEqual({
+        uid: control.account.uid, instance_id: control.instance_id, settled: true, prepared: false })
+      await expect(captured.startup!.call({ uid: control.account.uid, instance_id: control.instance_id, peer: { ...peer, owner: String(control.account.uid) }, isCurrent: () => true }, request)).rejects.toThrow('UNAUTHORIZED')
+      expect(captured.recover).toHaveBeenCalledOnce()
+    } finally { await graph.close() }
+  })
+
   it('does not claim any boot intent before shared maintenance coordination admits it', async () => {
     const f = fixture(), claim = vi.fn(() => true)
     f.configuration.helper.max_in_flight = 2

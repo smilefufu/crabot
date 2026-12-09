@@ -4,7 +4,7 @@ import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { PrivateExecutionJournal } from './private-execution-journal.js'
-import { readExecutionPriorBootObjects } from './execution-prior-boot-objects.js'
+import { readExecutionPriorBootObjects, verifyExecutionPriorBootSavedObjects } from './execution-prior-boot-objects.js'
 import type { OpenSandboxExecutionPlan } from './execution-opensandbox-types.js'
 
 type Input = Parameters<typeof readExecutionPriorBootObjects>[0]
@@ -227,4 +227,34 @@ describe('prior-boot original container ownership reader', () => {
     })
     await expect(readExecutionPriorBootObjects(f.input)).rejects.toThrow('OUTCOME_UNKNOWN')
   })
+
+  it('revalidates the saved original proof against private plans without pretending to make a current engine observation', async () => {
+    const f = fixture(), proof = await readExecutionPriorBootObjects(f.input), files = f.files()
+    for (const call of Object.values(f.platform)) call.mockClear()
+    f.platform.container.mockResolvedValue(null)
+    expect(verifyExecutionPriorBootSavedObjects(f.input, proof)).toBeUndefined()
+    for (const call of Object.values(f.platform)) expect(call).not.toHaveBeenCalled()
+    expect(f.files()).toEqual(files)
+  })
+
+  it.each(['planFile', 'creationFile', 'receiptFile'] as const)('refuses a changed original %s when resuming a saved proof', async file => {
+    const f = fixture(), proof = await readExecutionPriorBootObjects(f.input)
+    f.changeFile(f[file], value => { value.external_change = true })
+    expect(() => verifyExecutionPriorBootSavedObjects(f.input, proof)).toThrow('OUTCOME_UNKNOWN')
+  })
+
+  it.each(['inventory', 'domain', 'receipt', 'limits', 'object_hash', 'user', 'image', 'missing_role', 'creation'] as const)(
+    'refuses a conflicting saved original proof: %s', async issue => {
+      const f = fixture(), proof = await readExecutionPriorBootObjects(f.input), domain = proof.domains[0]
+      if (issue === 'inventory') proof.boot_inventory_sha256 = 'e'.repeat(64)
+      if (issue === 'domain') domain.domain_id = sandboxId
+      if (issue === 'receipt') domain.receipt.sandbox_id = domainId
+      if (issue === 'limits') domain.limits.work.memory_bytes++
+      if (issue === 'object_hash') domain.objects_sha256 = 'e'.repeat(64)
+      if (issue === 'user') domain.objects[0].user = '0:0'
+      if (issue === 'image') domain.objects[0].image = 'sha256:' + 'e'.repeat(64)
+      if (issue === 'missing_role') domain.objects.pop()
+      if (issue === 'creation') domain.creation.backend.boot_id = previousBoot
+      expect(() => verifyExecutionPriorBootSavedObjects(f.input, proof)).toThrow('OUTCOME_UNKNOWN')
+    })
 })

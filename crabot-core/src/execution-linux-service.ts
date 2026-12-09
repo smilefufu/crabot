@@ -35,6 +35,8 @@ import { LinuxExecutionObjectCapacity } from './execution-linux-object-capacity.
 import type { LinuxExecutionManagedCoreDiagnostic } from './execution-managed-core-types.js'
 import { ExecutionManagedCoreDiagnostics } from './execution-managed-core-diagnostics.js'
 import type { installedBootInstances } from './execution-installed-boot-instances.js'
+import { ExecutionPriorBootInstanceRecovery } from './execution-prior-boot-recovery.js'
+import { executionPriorBootSettlementsDirectory } from './execution-prior-boot-settlement-journal.js'
 
 type CoreConfiguration = ConstructorParameters<typeof LinuxExecutionManagedCoreLauncher>[0]
 type Account = CoreConfiguration['account']
@@ -72,6 +74,8 @@ interface Dependencies {
   diagnose?(value: LinuxExecutionManagedCoreDiagnostic): void
   provisioning?: Pick<ConstructorParameters<typeof LinuxExecutionInstanceProvisioner>[2], 'resolve' | 'prepare' | 'observe'>
   bootRepair?: ReturnType<typeof installedBootInstances.openRepair>
+  priorBootRecovery?: Pick<ConstructorParameters<typeof ExecutionPriorBootInstanceRecovery>[0], 'context' | 'profile' | 'egressImage'>
+    & Pick<ConstructorParameters<typeof ExecutionPriorBootInstanceRecovery>[1], 'inventory' | 'qualify' | 'sourceReceipt' | 'assertAvailable'>
   coordinateBootAutostart?(targets: () => readonly number[], assertCurrent: () => void,
     run: (targets: readonly number[]) => Promise<void>): Promise<void>
 }
@@ -285,8 +289,37 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
           }
         },
       }) : undefined
+    const recovery = store && provisioner && d.bootRepair && d.priorBootRecovery
+      && ledger instanceof SqliteExecutionResourceLedger && domains instanceof SqliteExecutionDomainRegistry
+      ? new ExecutionPriorBootInstanceRecovery({ directory: executionPriorBootSettlementsDirectory, plans: c.plans, node: c.programs.node,
+        helpers_parent: c.helper.parent.cgroup_path, context: d.priorBootRecovery.context, profile: d.priorBootRecovery.profile,
+        egressImage: d.priorBootRecovery.egressImage }, {
+        store, ledger, domains, platform, native: d.native, assertOwner,
+        resolve: uid => {
+          const plan = d.provisioning!.resolve(uid)
+          if (!verifyAccount(plan.account)) throw new ExecutionControlError('NOT_READY')
+          return plan
+        },
+        assertAvailable: plan => {
+          assertControlProtection()
+          const roles = d.network.backend()
+          if (!roles || !network.verifyBackend(roles.engine, roles.server, c.platform.port)
+            || !network.verifyUplink(roles.uplink, roles.uid, roles.gid)) throw new ExecutionControlError('NOT_READY')
+          d.priorBootRecovery!.assertAvailable(plan)
+        },
+        target: plan => d.bootRepair!.settlementTarget(plan),
+        qualify: async () => {
+          assertControlProtection();const ready = await d.priorBootRecovery!.qualify();assertControlProtection()
+          if (ready === true) await objects!.verify('provision')
+          assertControlProtection();return ready
+        },
+        inventory: () => d.priorBootRecovery!.inventory(),
+        sourceReceipt: (plan, original) => d.priorBootRecovery!.sourceReceipt(plan, original),
+        prepare: (uid, current) => provisioner.prepare(uid, current), notifyCapacityChanged: () => admission!.notifyCapacityChanged(),
+      }) : undefined
     const startup = new ExecutionStartupControl({ native: d.native, accounts, launchers: { get size() { return bindings.size }, get: resolveLauncher }, domains, ledger, slots, coordinator, assertOwner, assertControlProtection,
       prepareInstance: provisioner ? (uid, current) => provisioner.prepare(uid, current) : undefined,
+      recoverInstance: recovery ? (uid, current) => recovery.recover(uid, current) : undefined,
       assertAvailable: (peer, uid, method) => {
         if (method !== 'stop_core' && diagnostics && !diagnostics.available) throw new ExecutionControlError('NOT_READY')
         return d.assertAvailable(peer, uid, method)
