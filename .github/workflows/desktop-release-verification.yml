@@ -1,4 +1,4 @@
-name: Stage validated 0.9.0-rc.2 release assets
+name: Stage validated 0.9.0-rc.3 release assets
 on:
   workflow_dispatch:
 permissions:
@@ -13,31 +13,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 542ff3a51cb4800cebfa5271ebb342f8f4a91470
+          ref: 5ccf9fb6a9b6c0f898492a7e7e3aff399b81b902
       - name: Require the fixed tag and successful native acceptance runs
         shell: bash
         run: |
-          test "$(git rev-parse HEAD)" = 542ff3a51cb4800cebfa5271ebb342f8f4a91470
-          for run in 47820439702 47820450128 47820461954; do
+          test "$(git rev-parse HEAD)" = 5ccf9fb6a9b6c0f898492a7e7e3aff399b81b902
+          for run in 48203417240; do
             test "$(gh run view "$run" --repo smilefufu/crabot --json conclusion --jq .conclusion)" = success
           done
-          test "$(gh release view v2026.12.7.1 --repo smilefufu/crabot --json isDraft --jq .isDraft)" = true
+          test "$(gh release view v2026.12.9.1 --repo smilefufu/crabot --json isDraft --jq .isDraft)" = true
       - uses: actions/download-artifact@v4
         with:
-          name: crabot-darwin-arm64-offline-test-542ff3a51cb4800cebfa5271ebb342f8f4a91470
-          run-id: 47820439702
-          github-token: ${{ github.token }}
-          path: release-input/darwin-arm64
-      - uses: actions/download-artifact@v4
-        with:
-          name: crabot-darwin-x64-offline-test-542ff3a51cb4800cebfa5271ebb342f8f4a91470
-          run-id: 47820450128
-          github-token: ${{ github.token }}
-          path: release-input/darwin-x64
-      - uses: actions/download-artifact@v4
-        with:
-          name: crabot-win32-x64-offline-test-542ff3a51cb4800cebfa5271ebb342f8f4a91470
-          run-id: 47820461954
+          name: crabot-win32-x64-offline-test-5ccf9fb6a9b6c0f898492a7e7e3aff399b81b902
+          run-id: 48203417240
           github-token: ${{ github.token }}
           path: release-input/win32-x64
       - name: Verify exact source, version, manifests and final bytes before draft upload
@@ -46,10 +34,10 @@ jobs:
           python3 - <<'PY'
           import json, hashlib, shutil
           from pathlib import Path
-          source='542ff3a51cb4800cebfa5271ebb342f8f4a91470'; version='0.9.0-rc.2'
+          source='5ccf9fb6a9b6c0f898492a7e7e3aff399b81b902'; version='0.9.0-rc.3'
           out=Path('release-out'); out.mkdir()
           rows=[]
-          targets=[('darwin-arm64','darwin','arm64','*.dmg',47820439702),('darwin-x64','darwin','x64','*.dmg',47820450128),('win32-x64','win32','x64','*.exe',47820461954)]
+          targets=[('win32-x64','win32','x64','*.exe',48203417240)]
           def only(root,pattern):
             values=list(root.rglob(pattern)); assert len(values)==1,(root,pattern,values); return values[0]
           def digest(file):
@@ -79,17 +67,17 @@ jobs:
             (out/(package.name+'.sha256')).write_text(sha+'  '+package.name+'\n')
             footprint={'program_regular_file_bytes':provenance['program_regular_file_bytes']}
             rows.append({'footprint':footprint,'target':target,'file':package.name,'bytes':size,'sha256':sha,'source_commit':source,'native_acceptance_run':run})
-          receipt={'tag':'v2026.12.7.1','desktop_version':version,'source_commit':source,'candidate_only':True,'release_signed':False,'environment':'Native GitHub CI. Real-user OS trust prompts and real model business use are not represented.','files':rows}
-          (out/'0.9.0-rc.2-verification.json').write_text(json.dumps(receipt,ensure_ascii=False,indent=2)+'\n')
+          receipt={'tag':'v2026.12.9.1','desktop_version':version,'source_commit':source,'candidate_only':True,'release_signed':False,'environment':'Native GitHub CI. Real-user OS trust prompts and real model business use are not represented.','files':rows}
+          (out/'0.9.0-rc.3-verification.json').write_text(json.dumps(receipt,ensure_ascii=False,indent=2)+'\n')
           print(json.dumps(receipt,ensure_ascii=False,indent=2))
           PY
       - name: Add exact validated desktop packages to the existing draft
         shell: bash
         run: |
-          test "$(gh release view v2026.12.7.1 --repo smilefufu/crabot --json isDraft --jq .isDraft)" = true
-          gh release upload v2026.12.7.1 release-out/* --repo smilefufu/crabot
+          test "$(gh release view v2026.12.9.1 --repo smilefufu/crabot --json isDraft --jq .isDraft)" = true
+          gh release upload v2026.12.9.1 release-out/* --repo smilefufu/crabot
       - uses: actions/upload-artifact@v4
         with:
-          name: 0.9.0-rc.2-release-verification
-          path: release-out/0.9.0-rc.2-verification.json
+          name: 0.9.0-rc.3-release-verification
+          path: release-out/0.9.0-rc.3-verification.json
           if-no-files-found: error
