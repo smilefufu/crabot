@@ -179,6 +179,7 @@ jobs:
             & .github/scripts/smoke-windows-wrapper-capacity.ps1 -Installer $old[0].FullName -UpgradeInstaller $files[0].FullName -ExpectedVersion $version -UpgradeLaunch $env:CRABOT_UPGRADE_LAUNCH -Expected complete | Tee-Object .desktop-build/exact-exe-ui.log
           } else {
             & .github/scripts/smoke-windows-wrapper-capacity.ps1 -Installer $files[0].FullName -Expected complete | Tee-Object .desktop-build/exact-exe-ui.log
+            & .github/scripts/verify-windows-install-dir-ui.ps1 -Installer $files[0].FullName | Tee-Object .desktop-build/windows-install-dir-ui.log
           }
       - name: Retain exact package recheck evidence
         if: always()
