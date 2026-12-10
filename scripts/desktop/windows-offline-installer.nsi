@@ -27,6 +27,7 @@ Var OverlayMode
 !define MUI_FINISHPAGE_RUN_TEXT "打开 Crabot"
 !insertmacro MUI_PAGE_WELCOME
 !define MUI_PAGE_CUSTOMFUNCTION_PRE DirectoryPage
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE DirectoryLeave
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
@@ -90,11 +91,42 @@ Function DirectoryPage
   Abort
   Done:
 FunctionEnd
+Function FormatDirectoryError
+  ${If} $0 == 10
+    StrCpy $2 "不能直接安装到磁盘根目录（如 D:\）。请指定一个子文件夹（例如 D:\Crabot）。"
+  ${ElseIf} $0 == 11
+    StrCpy $2 "所选磁盘分区不支持 Windows 目录权限保护（需要本地固定 NTFS/ReFS 分区，不能使用 FAT32/exFAT、只读卷或移动磁盘）。请改选 NTFS 分区上的目录。$\r$\n详情：$1"
+  ${ElseIf} $0 == 12
+    StrCpy $2 "所选路径已存在同名文件或符号链接/联接点，无法作为安装目录。请选择其它普通文件夹。"
+  ${ElseIf} $0 == 13
+    StrCpy $2 "所选目录 $INSTDIR 非空且不是已有的 Crabot 安装目录（未修改任何文件）。$\r$\n请勿把安装包或个人文件直接放在安装目录内；请选择一个新的空目录（如 D:\Crabot），或先移出目录内文件后重试。"
+  ${ElseIf} $0 == 14
+    StrCpy $2 "所选目录 $INSTDIR 已存在，但其访问权限不符合安全要求（未修改已有权限或数据）：允许其他用户/组写入或目录所有者不是当前账号。$\r$\n建议更换为一个新的空目录安装；若需沿用此目录，请先移除其他用户/组（如 Authenticated Users / Users / Everyone）的写入权限后重试。$\r$\n详情：$1"
+  ${ElseIf} $0 == 15
+    StrCpy $2 "空目录 $INSTDIR 正被资源管理器或终端占用，无法初始化目录权限。请关闭打开该文件夹的窗口后重试，或更换目录名。"
+  ${Else}
+    StrCpy $2 "无法准备程序目录 $INSTDIR。尚未解包程序；原数据未改动。错误：$0 $1"
+  ${EndIf}
+FunctionEnd
+Function DirectoryLeave
+  InitPluginsDir
+  IfFileExists "$PLUGINSDIR\directory.exe" +2
+  File /oname=$PLUGINSDIR\directory.exe "${CRABOT_DIRECTORY_HELPER}"
+  nsExec::ExecToStack '"$PLUGINSDIR\directory.exe" "$INSTDIR" --check-target'
+  Pop $0
+  Pop $1
+  ${If} $0 != 0
+    Call FormatDirectoryError
+    MessageBox MB_OK|MB_ICONEXCLAMATION "$2"
+    Abort
+  ${EndIf}
+FunctionEnd
 Section "安装 Crabot"
   IfFileExists "$INSTDIR\program\desktop-payload.json" +2
   AddSize ${APP_64_UNPACKED_SIZE}
   InitPluginsDir
   File /oname=$PLUGINSDIR\7za.exe "${CRABOT_DECODER}"
+  IfFileExists "$PLUGINSDIR\directory.exe" +2
   File /oname=$PLUGINSDIR\directory.exe "${CRABOT_DIRECTORY_HELPER}"
   File /oname=$PLUGINSDIR\program-files.tsv "${CRABOT_FILE_TABLE}"
   nsExec::ExecToStack '"$PLUGINSDIR\directory.exe" "$INSTDIR"'
@@ -103,7 +135,8 @@ Section "安装 Crabot"
   ${If} $0 != 0
     SetErrorLevel 1
     DetailPrint "$1"
-    Abort "无法创建程序目录 $INSTDIR。尚未解包程序；原数据未改动。错误：$0 $1"
+    Call FormatDirectoryError
+    Abort "$2"
   ${EndIf}
   CheckRunning:
   nsExec::ExecToStack '"$PLUGINSDIR\directory.exe" "$INSTDIR" --check-programs'
@@ -147,7 +180,6 @@ Section "安装 Crabot"
   SetErrorLevel 1
   Abort "已取消安装，尚未替换程序，原数据保留。"
   OverlayReady:
-  WriteRegStr HKCU "Software\Crabot\Desktop" "InstallLocation" "$INSTDIR"
   SetOutPath "$INSTDIR"
   !insertmacro extractEmbeddedAppPackage
   IfFileExists "\\?\$INSTDIR\${CRABOT_GUI}" Ready
@@ -162,6 +194,7 @@ Section "安装 Crabot"
   SetErrorLevel 1
   Abort "程序安装尚未完成。用户数据未改动，请重新运行安装包。错误：$1"
   EntriesReady:
+  WriteRegStr HKCU "Software\Crabot\Desktop" "InstallLocation" "$INSTDIR"
   ClearErrors
   CreateShortcut "$SMPROGRAMS\Crabot.lnk" "$INSTDIR\${CRABOT_GUI}"
   IfErrors 0 ShortcutReady

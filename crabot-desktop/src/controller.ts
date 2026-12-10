@@ -36,7 +36,7 @@ export class DesktopController {
   private report(error: unknown) {
     const value = error as { code?: string; port?: number; reason?: string; message?: string }
     const code = typeof value?.code === 'string' && /^[A-Z0-9_]{1,128}$/.test(value.code) ? value.code : 'DESKTOP_UNAVAILABLE'
-    const migration = ['CRABOT_DESKTOP_TAKEOVER_REQUIRED', 'CRABOT_DATA_NOT_PRIVATE', 'CRABOT_LEGACY_INSTANCE'].includes(code)
+    const migration = ['CRABOT_DESKTOP_TAKEOVER_REQUIRED', 'CRABOT_LEGACY_INSTANCE'].includes(code)
     let message = '本机服务尚未就绪。可重新检查连接或查看基础诊断，按提示恢复。'
     if (code === 'CRABOT_PORT_BUSY') {
       const port = Number.isInteger(value.port) && value.port! > 0 && value.port! <= 65535 ? ` ${value.port}` : ''
@@ -45,6 +45,7 @@ export class DesktopController {
         : `Crabot需要的本机端口${port}已被占用，服务尚未启动。请核对已有Crabot或其它占用程序后重试；现有程序和数据保留。`
     } else if (code === 'CRABOT_PORT_INVALID') message = 'CRABOT_ADMIN_WEB_PORT 端口配置无效（需为 1–65535 的整数），服务尚未启动。请修正配置后重试；现有程序和数据保留。'
     else if (code === 'CRABOT_START_FAILED') message = '本机管理服务未能完成启动。请打开数据与日志目录查看 admin-web.log / mm.stderr.log 或查看本地诊断。'
+    else if (code === 'CRABOT_DATA_NOT_PRIVATE') message = '安装目录或数据目录的访问权限不符合安全要求（可能存在其他用户写权限、所有者不匹配或磁盘不支持权限保护），服务尚未启动，未修改已有权限或数据。请检查目录权限或查看 bootstrap.log 后重试。'
     else if (migration) message = '发现已有部署或数据，需要先检查并确认接管。'
     else if (['CRABOT_CORE_INTEGRITY', 'CRABOT_RUNTIME_INVALID'].includes(code)) message = '内置运行文件未通过校验。请保留数据目录，并使用同版或更高版的桌面安装包修复；修复前先确认共享服务已停止。工作依赖不会因此被清空。'
     else if (['CRABOT_PYTHON_ENV_INVALID', 'CRABOT_PYTHON_ENV_MIGRATION_REQUIRED', 'CRABOT_PYTHON_ENV_SELECTION_INVALID'].includes(code)) message = '工作用Python环境需要单独核验，现有依赖已保留。请打开基础诊断并导出报告；重新安装应用不会自动清空或重建该环境。'

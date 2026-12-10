@@ -131,3 +131,21 @@ test('initial truncation does not require truncating an append-only Windows hand
   again(event('failed'))
   assert.equal(JSON.parse(fs.readFileSync(f.file, 'utf8')).phase, 'failed')
 })
+
+test('bootstrap logging handles non-canonical Windows profile casing while POSIX still rejects ancestor aliases', async t => {
+  const f = await fixture(t)
+  if (process.platform === 'win32') {
+    const parsed = path.parse(f.profile)
+    const flipped = parsed.root.toLowerCase() + f.profile.slice(parsed.root.length)
+    const write = openBootstrapLog(flipped, native)
+    assert.equal(typeof write, 'function')
+    write(event('data-preparation-failed'))
+    assert.equal(JSON.parse(fs.readFileSync(f.file, 'utf8')).phase, 'data-preparation-failed')
+  } else {
+    const alias = path.join(f.root, 'profile-alias')
+    fs.symlinkSync(f.profile, alias, 'dir')
+    assert.equal(openBootstrapLog(alias, native), undefined)
+    assert.equal(openBootstrapLog(path.join(alias, '.'), native), undefined)
+    assert.equal(fs.existsSync(path.join(f.profile, 'bootstrap.log')), false)
+  }
+})
