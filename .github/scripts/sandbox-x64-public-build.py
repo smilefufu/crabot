@@ -106,6 +106,7 @@ def main():
         if module in ('crabot-client', 'crabot-shared'):
             execute('pnpm', 'run', 'build', cwd=source / module, log=scratch / ('build-' + module + '.log'))
     core = source / '.desktop-build/x64-current-core'
+    execute(node, 'scripts/build-native.mjs', cwd=source, timeout=120, log=scratch / 'build-native.log')
     execute(node, 'scripts/desktop/stage-core.mjs', '--out=' + str(core), '--version=' + VERSION,
             cwd=source, timeout=1500, log=scratch / 'stage-core.log')
     verify = "import{pathToFileURL}from'node:url';const r=process.argv[1];const m=await import(pathToFileURL(r+'/scripts/lib/core-release.mjs'));console.log(JSON.stringify(await m.verifyCoreRelease(r)));"
