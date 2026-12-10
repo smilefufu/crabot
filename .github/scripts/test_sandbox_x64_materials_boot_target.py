@@ -27,6 +27,8 @@ def observe(kind):
              + 'RuntimeMaxSec=35\nMemoryMax=32M\nMemorySwapMax=0\nTasksMax=2\nCPUQuota=5%\n',
              directory / target: '[Unit]\nDescription=Disposable Crabot QA target\nWants=' + service + '\n'}
     created = []
+    expected = Path('/usr/bin/sleep').stat()
+    seen = set()
     try:
         for path, value in files.items():
             with path.open('x') as output:
@@ -38,15 +40,24 @@ def observe(kind):
         while time.monotonic() < end:
             process, group = show(service), show(target)
             if int(process['MainPID']) > 1 and process['ActiveState'] == ('activating' if kind == 'oneshot' else 'active'):
-                if kind == 'oneshot' or group['ActiveState'] == 'active':
-                    break
+                try:
+                    executable = Path('/proc', process['MainPID'], 'exe')
+                    seen.add(executable.resolve(strict=True).name)
+                    actual = executable.stat()
+                    same_program = (actual.st_dev, actual.st_ino) == (expected.st_dev, expected.st_ino)
+                    if same_program and (kind == 'oneshot' or group['ActiveState'] == 'active'):
+                        break
+                except FileNotFoundError:
+                    pass
             time.sleep(.05)
         else:
             raise TimeoutError('Original fixed probe did not enter its expected native state')
-        assert Path('/proc', process['MainPID'], 'exe').resolve(strict=True) == Path('/usr/bin/sleep').resolve(strict=True)
+        actual = Path('/proc', process['MainPID'], 'exe').stat()
+        assert (actual.st_dev, actual.st_ino) == (expected.st_dev, expected.st_ino)
         assert service in group['After'].split()
         facts = {'fixture_type': kind, 'fixture_process_still_live': True,
                  'service_state': process['ActiveState'], 'target_state': group['ActiveState'],
+                 'native_executable_identity_verified': True, 'observed_executable_names': sorted(seen),
                  'automatic_target_after_dependency': True}
         print('CRABOT_QA_NATIVE_TARGET ' + json.dumps(facts), flush=True)
         return facts
