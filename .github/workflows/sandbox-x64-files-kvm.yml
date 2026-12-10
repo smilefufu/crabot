@@ -1,0 +1,52 @@
+name: Temporary sealed x64 original workspace collaboration
+on:
+  push:
+    branches:
+      - test/sandbox-x64-files-20261210
+permissions:
+  contents: read
+  actions: read
+jobs:
+  native-files:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '48532437798'
+          name: x64-current-formal-package
+          path: ${{ runner.temp }}/crabot-x64-current-build
+      - name: Verify exact qualified bytes before preparing KVM
+        shell: bash
+        run: |
+          python3 -I -B .github/scripts/sandbox-x64-files-package-preflight.py
+          sudo -n apt-get update -qq
+          sudo -n apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils ovmf
+          sudo -n --preserve-env=RUNNER_TEMP python3 -I -B .github/scripts/test_sandbox_x64_artifact_handoff.py
+      - name: Verify real Worker tools, owner editing and sibling denial
+        shell: bash
+        run: sudo -n --preserve-env=RUNNER_TEMP python3 -I -B .github/scripts/sandbox-x64-files-host.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: x64-files-qualification-evidence
+          retention-days: 14
+          compression-level: 0
+          path: |
+            ${{ runner.temp }}/crabot-x64-current-kvm/*.log
+            ${{ runner.temp }}/crabot-x64-current-kvm/result.json
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: x64-files-failed-guest
+          retention-days: 7
+          if-no-files-found: ignore
+          compression-level: 1
+          path: |
+            ${{ runner.temp }}/crabot-x64-current-kvm/guest.qcow2
+            ${{ runner.temp }}/crabot-x64-current-kvm/OVMF_VARS_4M.fd
+            ${{ runner.temp }}/crabot-x64-current-kvm/meta-data

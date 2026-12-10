@@ -1,0 +1,13 @@
+{
+  "prior_qualification": "linux-arm64-p125-original-workspace-collaboration-20261210.json",
+  "original_full_script_sha256": "e31cc02112fe555c38b0786ac61d9e890fbf19c02a73da89b840237f4d2e9d07",
+  "function_name": "qualify_worker_files",
+  "original_function_sha256": "2de322087e8d7d433d21e5e8547b099ab3ea73bf5f3dc4de3aa6046623a245c2",
+  "function_copied_byte_identically": true,
+  "qualified_base_host_source": "262da5c0446def97cbc1da24e842f71b34d9f858",
+  "base_host_sha256": "6c6f810174ff82ef1d12a090bd835691bcd18442c0d232111c91a0acd29842e3",
+  "scope": "Normal authenticated Admin chat, builtin Worker file tools, original owner UID read/write, sibling denial, fixed Root closure. No recovery/scheduled runner or product code change.",
+  "package_source_run": 48532437798,
+  "package_source": "3244d0a1ad8cabc6aa9e5e52c1d8fe418d06f8b2",
+  "package_sha256": "66b725250cf522dbe74bd856acef3ce3fa3a6f316d5822da5484e87875c983b6"
+}
