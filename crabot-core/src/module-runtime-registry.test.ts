@@ -19,10 +19,13 @@ function makeRegistry(
   liveTrees: Set<number> = new Set(),
   options: {
     platform?: NodeJS.Platform
+    ownerPid?: number
     inspectWindowsPortOwners?: (port: number) => Promise<WindowsPortOwner[]>
     probeWindowsBootTime?: () => Promise<string>
     probeRuntimeIdentity?: (port: number) => Promise<RuntimeIdentity | null>
     confirmOrphanTermination?: (candidate: OrphanTerminationCandidate) => Promise<boolean>
+    confirmStaleManagedRecord?: (candidate: { record: unknown; record_path: string }) => Promise<boolean>
+    probeErrorPids?: Set<number>
   } = {},
 ) {
   nextId += 1
@@ -30,14 +33,19 @@ function makeRegistry(
   cleanupDirs.push(dataDir)
   const terminateTree = vi.fn(async () => undefined)
   const registry = new ModuleRuntimeRegistry(dataDir, {
-    probeProcessStartIdentity: async pid => identities.get(pid) ?? null,
+    probeProcessStartIdentity: async (pid) => {
+      if (options.probeErrorPids?.has(pid)) throw new Error(`Process identity probe failed for PID ${pid}`)
+      return identities.get(pid) ?? null
+    },
     isProcessTreeAlive: pid => liveTrees.has(pid),
     terminateProcessTree: terminateTree,
     platform: options.platform,
+    ownerPid: options.ownerPid,
     inspectWindowsPortOwners: options.inspectWindowsPortOwners,
     probeWindowsBootTime: options.probeWindowsBootTime,
     probeRuntimeIdentity: options.probeRuntimeIdentity,
     confirmOrphanTermination: options.confirmOrphanTermination,
+    confirmStaleManagedRecord: options.confirmStaleManagedRecord,
     createId: vi.fn()
       .mockReturnValueOnce(`instance-${nextId}`)
       .mockReturnValueOnce(`temp-${nextId}-1`)
@@ -613,5 +621,233 @@ describe('ModuleRuntimeRegistry', () => {
     await registry.removeRuntime('runtime-old')
 
     expect((await registry.listRecords()).map(item => item.runtime_id)).toEqual(['runtime-replacement'])
+  })
+
+  it.each(['ipc', 'pipe'] as const)('records Windows Job owner proof and auto-recovers same-boot %s crash once owning MM exited', async transport => {
+    const identities = new Map<number, string | null>([
+      [60001, 'win32:2026-12-10T03:37:00.0000000Z'],
+      [71000, 'win32:2026-12-10T03:37:33.4562290Z'],
+    ])
+    const confirmStaleManagedRecord = vi.fn(async () => true)
+    const probeWindowsBootTime = vi.fn(async () => '2026-12-07T02:25:42.5000000Z')
+    const { registry, terminateTree } = makeRegistry(identities, new Set(), {
+      platform: 'win32',
+      ownerPid: 60001,
+      probeWindowsBootTime,
+      confirmStaleManagedRecord,
+    })
+
+    const record = await registry.recordSpawn({
+      runtimeId: 'job-proven',
+      moduleId: 'crabot-agent',
+      rootPid: 71000,
+      modulePort: 19003,
+      rpcTransport: transport,
+      windowsJobBound: true,
+    })
+    expect(record.schema_version).toBe(2)
+    expect(record.owner_pid).toBe(60001)
+    expect(record.owner_process_start_identity).toBe('win32:2026-12-10T03:37:00.0000000Z')
+    expect(record.windows_job_bound).toBe(true)
+
+    // Same boot, root exited AND owning MM exited (or PID reused by another process).
+    identities.set(71000, null)
+    identities.set(60001, 'win32:2026-12-10T05:00:00.0000000Z')
+
+    await registry.recoverOrphans({ currentRuntimeIds: new Set(), gracefulTimeoutMs: 30_000 })
+
+    expect(await registry.listRecords()).toEqual([])
+    expect(confirmStaleManagedRecord).not.toHaveBeenCalled()
+    expect(terminateTree).not.toHaveBeenCalled()
+  })
+
+  it('retains a Job-proven record and refuses confirmation when the owning MM PID is still alive', async () => {
+    const identities = new Map<number, string | null>([
+      [60001, 'win32:2026-12-10T03:37:00.0000000Z'],
+      [71000, 'win32:2026-12-10T03:37:33.4562290Z'],
+    ])
+    const confirmStaleManagedRecord = vi.fn(async () => true)
+    const { registry, terminateTree } = makeRegistry(identities, new Set(), {
+      platform: 'win32',
+      ownerPid: 60001,
+      probeWindowsBootTime: async () => '2026-12-07T02:25:42.5000000Z',
+      confirmStaleManagedRecord,
+    })
+
+    await registry.recordSpawn({
+      runtimeId: 'owner-alive',
+      moduleId: 'crabot-agent',
+      rootPid: 71000,
+      modulePort: 19003,
+      rpcTransport: 'ipc',
+      windowsJobBound: true,
+    })
+    identities.set(71000, null)
+
+    await expect(registry.recoverOrphans({ currentRuntimeIds: new Set(), gracefulTimeoutMs: 30_000 }))
+      .rejects.toThrow('owning Module Manager PID 60001 is still running')
+    expect(confirmStaleManagedRecord).not.toHaveBeenCalled()
+    expect(terminateTree).not.toHaveBeenCalled()
+    expect(await registry.listRecords()).toHaveLength(1)
+  })
+
+  it('fails closed when probing owning MM fails during same-boot Job recovery', async () => {
+    const identities = new Map<number, string | null>([
+      [60001, 'win32:2026-12-10T03:37:00.0000000Z'],
+      [71000, 'win32:2026-12-10T03:37:33.4562290Z'],
+    ])
+    const probeErrorPids = new Set<number>()
+    const confirmStaleManagedRecord = vi.fn(async () => true)
+    const { registry } = makeRegistry(identities, new Set(), {
+      platform: 'win32',
+      ownerPid: 60001,
+      probeWindowsBootTime: async () => '2026-12-07T02:25:42.5000000Z',
+      confirmStaleManagedRecord,
+      probeErrorPids,
+    })
+
+    await registry.recordSpawn({
+      runtimeId: 'owner-probe-fail',
+      moduleId: 'crabot-agent',
+      rootPid: 71000,
+      modulePort: 19003,
+      rpcTransport: 'pipe',
+      windowsJobBound: true,
+    })
+    identities.set(71000, null)
+    probeErrorPids.add(60001)
+
+    await expect(registry.recoverOrphans({ currentRuntimeIds: new Set(), gracefulTimeoutMs: 30_000 }))
+      .rejects.toThrow('Process identity probe failed for PID 60001')
+    expect(confirmStaleManagedRecord).not.toHaveBeenCalled()
+    expect(await registry.listRecords()).toHaveLength(1)
+  })
+
+  it('omits Windows Job proof when windowsJobBound is false or owner identity probe returns null', async () => {
+    const identities = new Map<number, string | null>([
+      [71000, 'win32:2026-12-10T03:37:33.4562290Z'],
+    ])
+    const { registry } = makeRegistry(identities, new Set(), {
+      platform: 'win32',
+      ownerPid: 60001,
+      probeWindowsBootTime: async () => '2026-12-07T02:25:42.5000000Z',
+    })
+
+    const noJob = await registry.recordSpawn({
+      runtimeId: 'no-job',
+      moduleId: 'crabot-agent',
+      rootPid: 71000,
+      modulePort: 19003,
+      rpcTransport: 'ipc',
+      windowsJobBound: false,
+    })
+    expect(noJob.windows_job_bound).toBeUndefined()
+    expect(noJob.owner_pid).toBeUndefined()
+
+    const noOwner = await registry.recordSpawn({
+      runtimeId: 'no-owner-id',
+      moduleId: 'memory-default',
+      rootPid: 71000,
+      modulePort: 19004,
+      rpcTransport: 'pipe',
+      windowsJobBound: true,
+    })
+    expect(noOwner.windows_job_bound).toBeUndefined()
+    expect(noOwner.owner_pid).toBeUndefined()
+
+    identities.set(71000, null)
+    await expect(registry.recoverOrphans({ currentRuntimeIds: new Set(), gracefulTimeoutMs: 30_000 }))
+      .rejects.toThrow('Cannot prove detached managed runtime exit')
+    expect(await registry.listRecords()).toHaveLength(2)
+  })
+
+  it('rejects partial, malformed, unknown, or v1 records carrying Windows Job proof keys', async () => {
+    const identities = new Map<number, string | null>([
+      [60001, 'win32:2026-12-10T03:37:00.0000000Z'],
+      [71000, 'win32:2026-12-10T03:37:33.4562290Z'],
+    ])
+    const { dataDir, registry } = makeRegistry(identities, new Set(), {
+      platform: 'win32',
+      ownerPid: 60001,
+    })
+    const valid = await registry.recordSpawn({
+      runtimeId: 'strict-proof',
+      moduleId: 'crabot-agent',
+      rootPid: 71000,
+      modulePort: 19003,
+      rpcTransport: 'ipc',
+      windowsJobBound: true,
+    })
+    const recordPath = path.join(dataDir, 'module-runtime-registry/records/strict-proof.json')
+    const malformedCases: Array<Record<string, unknown>> = [
+      { ...valid, owner_pid: undefined },
+      { ...valid, owner_process_start_identity: undefined },
+      { ...valid, windows_job_bound: undefined },
+      { ...valid, windows_job_bound: false },
+      { ...valid, owner_pid: 0 },
+      { ...valid, owner_process_start_identity: '' },
+      { ...valid, extra_unknown: 123 },
+      { ...valid, schema_version: 1, rpc_transport: undefined },
+    ]
+    for (const candidate of malformedCases) {
+      const json = JSON.stringify(candidate)
+      await fs.writeFile(recordPath, json)
+      await expect(registry.recoverOrphans({ currentRuntimeIds: new Set(), gracefulTimeoutMs: 30_000 }))
+        .rejects.toThrow('Invalid module runtime record')
+      expect(await fs.readFile(recordPath, 'utf8')).toBe(json)
+    }
+  })
+
+  it('handles interactive stale record confirmation and re-checks root PID before deletion', async () => {
+    const baseMap = (): Map<number, string | null> => new Map([[71000, 'win32:2026-12-10T03:37:33.4562290Z']])
+
+    // 1. Denied by human -> retains record
+    {
+      const ids = baseMap()
+      const { registry } = makeRegistry(ids, new Set(), {
+        platform: 'win32',
+        probeWindowsBootTime: async () => '2026-12-07T02:25:42.5000000Z',
+        confirmStaleManagedRecord: async () => false,
+      })
+      await registry.recordSpawn({ runtimeId: 'deny-stale', moduleId: 'crabot-agent', rootPid: 71000, modulePort: 19003, rpcTransport: 'ipc' })
+      ids.set(71000, null)
+      await expect(registry.recoverOrphans({ currentRuntimeIds: new Set(), gracefulTimeoutMs: 30_000 }))
+        .rejects.toThrow('not approved')
+      expect(await registry.listRecords()).toHaveLength(1)
+    }
+
+    // 2. Approved by human, but root PID still active at re-check -> retains record
+    {
+      const ids = baseMap()
+      const { registry } = makeRegistry(ids, new Set(), {
+        platform: 'win32',
+        probeWindowsBootTime: async () => '2026-12-07T02:25:42.5000000Z',
+        confirmStaleManagedRecord: async () => {
+          ids.set(71000, 'win32:2026-12-10T03:37:33.4562290Z')
+          return true
+        },
+      })
+      await registry.recordSpawn({ runtimeId: 'alive-on-recheck', moduleId: 'crabot-agent', rootPid: 71000, modulePort: 19003, rpcTransport: 'ipc' })
+      ids.set(71000, null)
+      await expect(registry.recoverOrphans({ currentRuntimeIds: new Set(), gracefulTimeoutMs: 30_000 }))
+        .rejects.toThrow('is still running')
+      expect(await registry.listRecords()).toHaveLength(1)
+    }
+
+    // 3. Approved by human and re-check confirms root is still gone -> removes record
+    {
+      const ids = baseMap()
+      const confirm = vi.fn(async () => true)
+      const { registry } = makeRegistry(ids, new Set(), {
+        platform: 'win32',
+        probeWindowsBootTime: async () => '2026-12-07T02:25:42.5000000Z',
+        confirmStaleManagedRecord: confirm,
+      })
+      await registry.recordSpawn({ runtimeId: 'approve-stale', moduleId: 'crabot-agent', rootPid: 71000, modulePort: 19003, rpcTransport: 'pipe' })
+      ids.set(71000, null)
+      await registry.recoverOrphans({ currentRuntimeIds: new Set(), gracefulTimeoutMs: 30_000 })
+      expect(confirm).toHaveBeenCalledOnce()
+      expect(await registry.listRecords()).toEqual([])
+    }
   })
 })

@@ -9,7 +9,7 @@ import fs from 'node:fs'
 import { homedir } from 'node:os'
 import { buildCoreModules } from './core-modules.js'
 import { ensureAgentVenv } from './agent-venv.js'
-import { createOrphanTerminationConfirmer } from './orphan-recovery-prompt.js'
+import { createOrphanTerminationConfirmer, createStaleManagedRecordConfirmer } from './orphan-recovery-prompt.js'
 
 async function main(): Promise<void> {
   // 获取模块路径
@@ -119,6 +119,7 @@ async function main(): Promise<void> {
 
   const isDev = process.env.CRABOT_DEV === 'true'
   const confirmOrphanTermination = createOrphanTerminationConfirmer()
+  const confirmStaleManagedRecord = createStaleManagedRecordConfirmer()
   delete process.env.CRABOT_ORPHAN_RECOVERY_INTERACTIVE
 
   if (PORT_OFFSET !== 0) {
@@ -163,6 +164,7 @@ async function main(): Promise<void> {
     modules: CORE_MODULES,
   }, DATA_DIR, {
     confirmOrphanTermination,
+    confirmStaleManagedRecord,
     transport: 'ipc',
   })
 

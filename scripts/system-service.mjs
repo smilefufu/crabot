@@ -13,6 +13,7 @@ import { runManagedCore } from './lib/managed-core.mjs'
 import { verifyCoreRelease } from './lib/core-release.mjs'
 import management from './lib/desktop-management.cjs'
 import { prepareSystemStartupData } from './lib/system-startup-data.mjs'
+import resilientLog from './lib/resilient-log-stream.cjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 let lock
@@ -32,11 +33,17 @@ try {
   if (preflight.exitCode !== 0) throw new Error('启动前恢复检查未完成，保留现场。')
   await prepareSystemStartupData({ root, dataDir, env })
   const logs = path.join(dataDir, 'logs'); fs.mkdirSync(logs, { recursive: true })
-  const stdout = createStream('mm.stdout.log', { path: logs, size: '10M', maxFiles: 5 })
-  const stderr = createStream('mm.stderr.log', { path: logs, size: '10M', maxFiles: 5 })
+  const onDegrade = name => err => {
+    try { process.stderr.write(`[system-service] ${name} log degraded (${err?.code || 'ERR'}): ${err?.message || err}\n`) } catch {}
+  }
+  const stdout = resilientLog.createResilientLogWriter(() => createStream('mm.stdout.log', { path: logs, size: '10M', maxFiles: 5 }), { onDegrade: onDegrade('mm.stdout.log') })
+  const stderr = resilientLog.createResilientLogWriter(() => createStream('mm.stderr.log', { path: logs, size: '10M', maxFiles: 5 }), { onDegrade: onDegrade('mm.stderr.log') })
   const { mm } = await runManagedCore({ root, dataDir, mmPort: 19000 + entry.port_offset, env,
     stdio: ['ignore', 'pipe', 'pipe'], log: message => stdout.write(message),
     cleanup: code => { stdout.end(); stderr.end(); process.exit(code) } })
-  mm.stdout.pipe(stdout); mm.stderr.pipe(stderr)
+  mm.stdout?.on('data', chunk => stdout.write(chunk))
+  mm.stderr?.on('data', chunk => stderr.write(chunk))
+  mm.stdout?.on('error', () => {})
+  mm.stderr?.on('error', () => {})
 } catch (error) { console.error('[crabot] ' + error.message); process.exitCode = 64 }
 finally { releaseCliLock(lock) }

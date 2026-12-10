@@ -572,4 +572,17 @@ test('port EACCES, invalid port, and startup failure report clear diagnostics', 
   assert.equal(state.code, 'CRABOT_DATA_NOT_PRIVATE')
   assert.match(state.message, /访问权限/)
   assert.doesNotMatch(state.message, /接管|D:\\Crabot/)
+
+  controller.startCore = async () => {
+    throw Object.assign(new Error('启动前的孤儿进程检查未通过，原数据已保留。'), {
+      code: 'CRABOT_PREFLIGHT_FAILED',
+      detail: 'Cannot prove detached managed runtime exit for crabot-agent/runtime-1',
+    })
+  }
+  state = await controller.start()
+  assert.equal(state.phase, 'error')
+  assert.equal(state.code, 'CRABOT_PREFLIGHT_FAILED')
+  assert.match(state.message, /preflight-last-error\.log/)
+  assert.match(state.message, /crabot start/)
+  assert.doesNotMatch(state.message, /runtime-1|D:\\Crabot/)
 })
