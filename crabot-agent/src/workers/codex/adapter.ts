@@ -536,6 +536,7 @@ async function findRolloutFileBySessionId(
   sessionsDir: string,
   sessionId: string,
   throwOnAccessError: boolean = false,
+  scope?: ManagedNativeScope,
 ): Promise<string | undefined> {
   const candidates: string[] = []
 
@@ -543,7 +544,9 @@ async function findRolloutFileBySessionId(
     if (depth > 4) return undefined
     let entries: Dirent[]
     try {
-      entries = await fs.readdir(dir, { withFileTypes: true })
+      entries = scope
+        ? await withManagedNativeDirectory(scope.root, scope.binding, dir, directory => fs.readdir(directory, { withFileTypes: true }))
+        : await fs.readdir(dir, { withFileTypes: true })
     } catch (err) {
       if (throwOnAccessError && (err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
       return undefined
@@ -557,7 +560,11 @@ async function findRolloutFileBySessionId(
       }
       const match = ROLLOUT_FILENAME_RE.exec(entry.name)
       if (!match) continue
-      if (match[1] === sessionId) return full
+      if (scope && !entry.isFile()) continue
+      if (match[1] === sessionId) {
+        if (!scope || await readSessionIdFromRolloutContent(full, throwOnAccessError, scope) === sessionId) return full
+        continue
+      }
       candidates.push(full)
     }
     return undefined
@@ -567,7 +574,7 @@ async function findRolloutFileBySessionId(
   if (exact) return exact
 
   for (const candidate of candidates) {
-    const contentSessionId = await readSessionIdFromRolloutContent(candidate, throwOnAccessError)
+    const contentSessionId = await readSessionIdFromRolloutContent(candidate, throwOnAccessError, scope)
     if (contentSessionId === sessionId) {
       console.warn(`[codex-adapter] rollout file located via content session_id fallback (filename uuid did not match): ${candidate}`)
       return candidate
@@ -2300,13 +2307,16 @@ export class CodexWorkerAdapter implements WorkerAdapter {
         throw new Error(`CodexWorkerAdapter.readTrace: no such incarnation ${h.worker_id}#${h.seq} resident in this process`)
       }
 
+      scope = managedNativeScope(runtime)
+      if (runtime.managedSession && scope && !runtime.rolloutPath) {
+        runtime.rolloutPath = await findRolloutFileBySessionId(join(runtime.codexHome, 'sessions'), h.session_ref, true, scope)
+      }
       if (!runtime.rolloutPath) {
         // spawn 时没能发现 rollout 文件(占位 session_id,已知限制)——没有路径可读,退化为空
         // 数组,cursor 原样透传。
         return { sourceAvailable: false, events: [], nextCursor: cursor ?? { offset: 0 } }
       }
       filePath = runtime.rolloutPath
-      scope = managedNativeScope(runtime)
     }
 
     let raw: string
@@ -2316,6 +2326,16 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { sourceAvailable: false, events: [], nextCursor: cursor ?? { offset: 0 } }
       throw err
+    }
+
+    if (scope) {
+      let first: { type?: unknown; payload?: { id?: unknown; session_id?: unknown } } | undefined
+      try { first = JSON.parse(raw.split('\n', 1)[0]) } catch { /* An incomplete or replaced source is not native evidence. */ }
+      if (first?.type !== 'session_meta' || (first.payload?.session_id ?? first.payload?.id) !== h.session_ref) {
+        throw new Error('无法核对原受管 Codex 的会话记录。')
+      }
+      const runtime = this.runtimes.get(instanceKey(h))
+      if (runtime?.managedSession && !this.closing && runtime.controlState.kind !== 'exited') this.startNativeTraceWatch(runtime, h)
     }
 
     // 半行纪律(对齐 cli-events.ts watch()):trace(rollout)文件由 codex 持续追加、这里懒

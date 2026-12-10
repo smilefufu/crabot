@@ -7,25 +7,34 @@ import { RuntimeRpcError } from 'crabot-shared'
 import type { ManagedCodexObservation } from 'crabot-shared/dist/managed-codex-session.js'
 import type { IncarnationHandle, SpawnSpec } from '../../src/workers/types.js'
 
-const { open, host, terminal } = vi.hoisted(() => ({ open: vi.fn(), host: vi.fn(), terminal: vi.fn() }))
+const { open, host, terminal, nativeFile, nativeDirectory } = vi.hoisted(() => ({
+  open: vi.fn(), host: vi.fn(), terminal: vi.fn(), nativeFile: vi.fn(), nativeDirectory: vi.fn(),
+}))
 vi.mock('../../src/workers/codex/managed-worker-session.js', () => ({ openManagedCodexWorkerSession: open }))
 vi.mock('../../src/engine/execution-protection.js', () => ({ assertHostExecutionAllowed: host }))
 vi.mock('../../src/workers/tmux/driver.js', () => ({ TmuxDriver: class { newSession = terminal; isAlive = terminal } }))
+// These tests use real temporary records; Linux's descriptor walk has independent native qualification.
+vi.mock('../../src/workers/provision/managed-native-files.js', () => ({
+  openManagedNativeFile: nativeFile, withManagedNativeDirectory: nativeDirectory,
+}))
 
 import { CodexWorkerAdapter } from '../../src/workers/codex/adapter.js'
 import * as metaStore from '../../src/workers/meta-store.js'
+import * as nativeWatch from '../../src/workers/native-session-watch.js'
 
 describe('Codex adapter original managed App Server session', () => {
   let root: string, adapter: CodexWorkerAdapter, spec: SpawnSpec
   let observation: ManagedCodexObservation
   let session: { thread_id: string; worker_runtime: { device: string; inode: string }; submit: ReturnType<typeof vi.fn>;
     observe: ReturnType<typeof vi.fn>; close: ReturnType<typeof vi.fn>; interrupt: ReturnType<typeof vi.fn>; decline: ReturnType<typeof vi.fn> }
-  let verify: ReturnType<typeof vi.fn>, changed: ReturnType<typeof vi.fn>, accepted: ReturnType<typeof vi.fn>
+  let verify: ReturnType<typeof vi.fn>, changed: ReturnType<typeof vi.fn>, accepted: ReturnType<typeof vi.fn>, activity: ReturnType<typeof vi.fn>
   const instances: CodexWorkerAdapter[] = []
   const turn = randomUUID()
 
   beforeEach(async () => {
     vi.clearAllMocks()
+    nativeFile.mockImplementation((_root, _binding, file) => fs.open(file, 'r'))
+    nativeDirectory.mockImplementation((_root, _binding, directory, visit) => visit(directory))
     root = await fs.mkdtemp(join(tmpdir(), 'crabot-managed-codex-adapter-'))
     const runtime = join(root, 'runtime'), workspace = join(root, 'workspace')
     await fs.mkdir(runtime, { mode: 0o700 }); await fs.mkdir(workspace, { mode: 0o700 })
@@ -36,11 +45,11 @@ describe('Codex adapter original managed App Server session', () => {
     session = { thread_id: randomUUID(), worker_runtime: { device: String(info.dev), inode: String(info.ino) },
       submit: vi.fn(async () => turn), observe: vi.fn(async () => structuredClone(observation)),
       close: vi.fn(async () => {}), interrupt: vi.fn(async () => {}), decline: vi.fn(async () => {}) }
-    verify = vi.fn(async () => {}); changed = vi.fn(); accepted = vi.fn(async () => {})
+    verify = vi.fn(async () => {}); changed = vi.fn(); accepted = vi.fn(async () => {}); activity = vi.fn()
     open.mockImplementation(async (_rpc, _spec, check) => { await check(); return session })
     host.mockImplementation(() => { throw new Error('host execution must not be used') })
     terminal.mockImplementation(() => { throw new Error('TUI must not be used') })
-    adapter = new CodexWorkerAdapter({ dataDir: join(root, 'adapter'), onStateChange: changed,
+    adapter = new CodexWorkerAdapter({ dataDir: join(root, 'adapter'), onStateChange: changed, onNativeActivity: activity,
       managedSession: () => ({ rpc: vi.fn(), verify }) })
     instances.push(adapter)
   })
@@ -52,6 +61,97 @@ describe('Codex adapter original managed App Server session', () => {
   })
 
   const meta = async (root: string, handle: IncarnationHandle) => JSON.parse(await fs.readFile(join(root, 'adapter', handle.worker_id, `meta-${handle.seq}.json`), 'utf8'))
+
+  const record = (id: string) => JSON.stringify({ timestamp: '2026-12-11T00:00:00.000Z', type: 'session_meta', payload: { id } }) + '\n'
+  const message = (text: string) => JSON.stringify({ timestamp: '2026-12-11T00:00:00.000Z', type: 'response_item',
+    payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] } }) + '\n'
+  const rollout = async (id: string, contents: string) => {
+    const directory = join(spec.workspace.runtime_root!, '.codex', 'sessions', '2026', '12', '11')
+    await fs.mkdir(directory, { recursive: true, mode: 0o700 })
+    const file = join(directory, `rollout-2026-12-11T00-00-00-${id}.jsonl`)
+    await fs.writeFile(file, contents, { mode: 0o600 })
+    return file
+  }
+
+  it('reads only the original native thread through the original private scope', async () => {
+    const h = await adapter.spawn(spec), other = randomUUID()
+    await rollout(other, record(other) + message('other thread'))
+    await rollout(session.thread_id, record(session.thread_id) + message('original native text'))
+    const trace = await adapter.readTrace(h)
+    expect(trace.unavailableReason).toBeUndefined()
+    expect(trace.events).toEqual([expect.objectContaining({ kind: 'lifecycle', source_offset: 0 }),
+      expect.objectContaining({ kind: 'message', role: 'assistant', summary: 'original native text', source_offset: 1 })])
+    expect(trace.nextCursor).toEqual({ offset: 2 })
+    expect(nativeDirectory).toHaveBeenCalledWith(spec.workspace.runtime_root, session.worker_runtime, expect.any(String), expect.any(Function))
+    expect(nativeFile).toHaveBeenCalledWith(spec.workspace.runtime_root, session.worker_runtime, expect.stringContaining(session.thread_id))
+    expect(session.observe).not.toHaveBeenCalled(); expect(session.submit).toHaveBeenCalledTimes(1)
+    expect(host).not.toHaveBeenCalled(); expect(terminal).not.toHaveBeenCalled()
+  })
+
+  it('retries a late record without changing the original thread or consuming an incomplete line', async () => {
+    const h = await adapter.spawn(spec)
+    expect(await adapter.readTrace(h, { offset: 0 })).toMatchObject({ events: [], nextCursor: { offset: 0 }, unavailableReason: expect.any(String) })
+    const line = message('completed original line'), file = await rollout(session.thread_id, record(session.thread_id) + line.slice(0, -2))
+    const partial = await adapter.readTrace(h)
+    expect(partial.events).toEqual([expect.objectContaining({ kind: 'lifecycle', source_offset: 0 })])
+    expect(partial.nextCursor).toEqual({ offset: 1 })
+    await fs.appendFile(file, line.slice(-2))
+    const complete = await adapter.readTrace(h, partial.nextCursor)
+    expect(complete.events).toHaveLength(1); expect(complete.events[0].summary).toBe('completed original line')
+    expect(complete.nextCursor).toEqual({ offset: 2 })
+    expect((await adapter.readTrace(h, complete.nextCursor)).events).toEqual([])
+    expect(h.session_ref).toBe(session.thread_id); expect(session.close).not.toHaveBeenCalled()
+  })
+
+  it('does not trust a matching filename whose native first line belongs to another thread', async () => {
+    const h = await adapter.spawn(spec), other = randomUUID()
+    await rollout(session.thread_id, record(other) + message('wrong native text'))
+    expect(await adapter.readTrace(h)).toMatchObject({ events: [], unavailableReason: expect.any(String) })
+    expect(session.close).not.toHaveBeenCalled(); expect(changed).not.toHaveBeenCalled()
+  })
+
+  it('rechecks a discovered record before returning activity after replacement', async () => {
+    const h = await adapter.spawn(spec), other = randomUUID()
+    const file = await rollout(session.thread_id, record(session.thread_id) + message('original'))
+    await adapter.readTrace(h)
+    await fs.writeFile(file, record(other) + message('replaced'))
+    await expect(adapter.readTrace(h)).rejects.toThrow('会话记录')
+    expect(session.close).not.toHaveBeenCalled(); expect(changed).not.toHaveBeenCalled()
+  })
+
+  it('does not turn an unverifiable original directory into empty successful activity', async () => {
+    const h = await adapter.spawn(spec)
+    nativeDirectory.mockRejectedValue(new Error('original runtime cannot be verified'))
+    await expect(adapter.readTrace(h)).rejects.toThrow('original runtime cannot be verified')
+    expect(nativeFile).not.toHaveBeenCalled(); expect(host).not.toHaveBeenCalled()
+    expect(session.close).not.toHaveBeenCalled(); expect(changed).not.toHaveBeenCalled()
+  })
+
+  it('does not follow a matching rollout symlink outside the original private directory', async () => {
+    const h = await adapter.spawn(spec)
+    const file = await rollout(session.thread_id, ''), outside = join(root, 'outside.jsonl')
+    await fs.writeFile(outside, record(session.thread_id) + message('outside'))
+    await fs.unlink(file); await fs.symlink(outside, file)
+    expect(await adapter.readTrace(h)).toMatchObject({ events: [], unavailableReason: expect.any(String) })
+    expect(nativeFile).not.toHaveBeenCalled()
+  })
+
+  it('signals original append opportunities and closes the watcher without restarting it after stop', async () => {
+    const closeWatch = vi.fn(), watch = vi.spyOn(nativeWatch, 'watchNativeSessionFile').mockReturnValue(closeWatch)
+    const h = await adapter.spawn(spec), file = await rollout(session.thread_id, record(session.thread_id))
+    await adapter.readTrace(h)
+    expect(watch).toHaveBeenCalledTimes(1); expect(watch.mock.calls[0][0]()).toBe(file)
+    const signal = watch.mock.calls[0][1]
+    signal()
+    expect(activity).toHaveBeenCalledWith(expect.objectContaining({ worker_id: h.worker_id, incarnation_id: h.incarnation_id, session_ref: session.thread_id }))
+    expect(session.observe).not.toHaveBeenCalled(); expect(changed).not.toHaveBeenCalled()
+    await adapter.stop(h)
+    expect(closeWatch).toHaveBeenCalledTimes(1)
+    activity.mockClear(); signal()
+    expect(activity).not.toHaveBeenCalled()
+    expect((await adapter.readTrace(h)).unavailableReason).toBeUndefined()
+    expect(watch).toHaveBeenCalledTimes(1); expect(session.close).toHaveBeenCalledTimes(1)
+  })
 
   it('returns the real original thread and first accepted input without an early state callback', async () => {
     const h = await adapter.spawn(spec)
