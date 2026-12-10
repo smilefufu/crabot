@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { tmpdir } from 'node:os'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { packageWindowsInstaller } from '../../scripts/desktop/package-windows-installer.mjs'
@@ -28,7 +28,16 @@ try {
   await fs.copyFile(process.execPath, path.join(coreRoot, '.product-runtime/node/node.exe'))
   await fs.mkdir(path.join(coreRoot, 'scripts/desktop'), { recursive: true })
   await fs.writeFile(path.join(coreRoot, 'scripts/desktop/finish-fixed-install.mjs'), "console.log('inert decoder fixture: no verification or business startup')")
-  const record = { schema_version: 1, platform: 'win32', arch: 'x64', selection, gui: {} }
+  const sha256 = async file => createHash('sha256').update(await fs.readFile(file)).digest('hex')
+  const coreFiles = {}
+  for (const file of ['bin/crabot.exe', relative, '.product-runtime/node/node.exe', 'scripts/desktop/finish-fixed-install.mjs']) {
+    coreFiles[file] = { type: 'file', sha256: await sha256(path.join(coreRoot, file)) }
+  }
+  await fs.writeFile(path.join(coreRoot, 'core-files.json'), JSON.stringify({ schema_version: 1, files: coreFiles }) + '\n')
+  for (const name of ['core-release.json', 'desktop-host.json']) await fs.writeFile(path.join(coreRoot, name), '{}\n')
+  const record = { schema_version: 1, platform: 'win32', arch: 'x64', selection, gui: {
+    'Crabot.exe': { type: 'file', sha256: await sha256(path.join(guiRoot, 'Crabot.exe')) },
+  } }
   await packageWindowsInstaller({ root: process.cwd(), source, output, payload: { directory, coreRoot, guiRoot, record }, distribute: true })
   const installers = (await fs.readdir(path.join(output, 'distribution'))).filter(file => file.endsWith('offline-candidate.exe'))
   assert.equal(installers.length, 1)

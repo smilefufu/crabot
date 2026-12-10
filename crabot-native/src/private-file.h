@@ -162,14 +162,16 @@ static napi_value InspectDirectoryAccess(napi_env env, napi_callback_info info) 
       CloseHandle(file); file = INVALID_HANDLE_VALUE;
       return InspectDirectoryAccessResult(env, false, "not_directory", "");
     }
-    const auto volume = InspectWindowsVolumeSupport(path);
-    if (!volume.supported) {
-      CloseHandle(file); file = INVALID_HANDLE_VALUE;
-      return InspectDirectoryAccessResult(env, false, volume.reason, volume.detail);
-    }
     PSID owner = nullptr, group = nullptr; PACL acl = nullptr;
     if (GetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-      &owner, &group, &acl, nullptr, &descriptor) != ERROR_SUCCESS) throw std::runtime_error("Cannot inspect directory ACL");
+      &owner, &group, &acl, nullptr, &descriptor) != ERROR_SUCCESS) {
+      const auto volume = InspectWindowsVolumeSupport(path);
+      if (!volume.supported && volume.reason != "volume_error") {
+        CloseHandle(file); file = INVALID_HANDLE_VALUE;
+        return InspectDirectoryAccessResult(env, false, volume.reason, volume.detail);
+      }
+      throw std::runtime_error("Cannot inspect directory ACL");
+    }
     auto sid = PrivateFileCurrentOwner();
     if (!ConvertStringSidToSidA(sid.c_str(), &current)) throw std::runtime_error("Cannot inspect current user SID");
     bool allowed = false; std::string reason = "ok", detail;
@@ -203,6 +205,13 @@ static napi_value InspectDirectoryAccess(napi_env env, napi_callback_info info) 
       } else {
         auto diag = DiagnoseExistingDataAccess(descriptor, acl, current, false);
         allowed = diag.allowed; reason = diag.reason; detail = diag.detail;
+      }
+    }
+    if (!allowed) {
+      const auto volume = InspectWindowsVolumeSupport(path);
+      if (!volume.supported && volume.reason != "volume_error") {
+        reason = volume.reason;
+        detail = volume.detail;
       }
     }
     LocalFree(current); LocalFree(descriptor); CloseHandle(file);

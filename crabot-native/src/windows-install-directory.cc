@@ -106,6 +106,10 @@ int wmain(int argc, wchar_t** argv) {
     const bool overlay = argc >= 5 && argc <= 7 && std::wstring(argv[2]) == L"--prepare-overlay";
     if (argc != 2 && !checkTarget && !checkPrograms && !overlay) throw 1;
     stage = "resolve-path";
+    const std::wstring rawArg(argv[1]);
+    if (rawArg.size() == 2 && rawArg[1] == L':') {
+      return ReportDiagnostic(kExitInvalidPath, "drive-root", "drive_root");
+    }
     std::vector<wchar_t> full(32768);
     DWORD length = GetFullPathNameW(argv[1], static_cast<DWORD>(full.size()), full.data(), nullptr);
     if (!length || length >= full.size()) throw 1;

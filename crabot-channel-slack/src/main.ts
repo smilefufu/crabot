@@ -11,6 +11,6 @@ export function createConfig(env: NodeJS.ProcessEnv = process.env) {
   const id = env.CRABOT_MODULE_ID ?? env.Crabot_MODULE_ID
   const port = Number(env.CRABOT_PORT ?? env.Crabot_PORT)
   if (!id || !Number.isInteger(port) || port < 1) throw new Error('Managed channel identity is required')
-  return { module_id: id, module_type: 'channel' as const, version: '0.1.3', protocol_version: '0.2.0',
+  return { module_id: id, module_type: 'channel' as const, version: '0.1.4', protocol_version: '0.2.0',
     port, data_dir: env.DATA_DIR ?? path.join(process.cwd(), 'data'), env: { ...env } }
 }

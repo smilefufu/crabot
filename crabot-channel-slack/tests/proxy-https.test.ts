@@ -39,7 +39,7 @@ it.each(['custom', 'system', 'none'] as const)('uses real HTTPS control requests
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
     const hello = Buffer.from(JSON.stringify({ type: 'hello', num_connections: 1 }))
     socket.write(Buffer.concat([Buffer.from([0x81, hello.length]), hello]))
-    socket.on('data', bytes => { if ((bytes[0] & 15) === 8) socket.end(Buffer.from([0x88, 0])) })
+    socket.on('data', bytes => { if ((bytes[0] & 15) === 8 && !socket.writableEnded && !socket.destroyed) socket.end(Buffer.from([0x88, 0])) })
   })
   for (const server of [backend, proxy]) server.on('connection', socket => {
     sockets.add(socket); socket.on('close', () => sockets.delete(socket)); socket.on('error', () => {})

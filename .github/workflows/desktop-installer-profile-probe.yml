@@ -111,6 +111,19 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22.22.3'
+      - name: Protect the Windows test checkout before source builds
+        shell: powershell
+        run: |
+          $acl = New-Object System.Security.AccessControl.DirectorySecurity
+          $owner = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+          $acl.SetOwner($owner)
+          $acl.SetAccessRuleProtection($true, $false)
+          foreach ($sid in @($owner.Value, 'S-1-5-18', 'S-1-5-32-544')) {
+            $identity = New-Object System.Security.Principal.SecurityIdentifier($sid)
+            $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($identity, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+            $acl.AddAccessRule($rule)
+          }
+          Set-Acl -LiteralPath $env:GITHUB_WORKSPACE -AclObject $acl
       - name: Native installation directory regression
         if: inputs.directory_only == true
         run: |
@@ -122,7 +135,7 @@ jobs:
           pnpm --dir crabot-desktop install --frozen-lockfile
           node .github/scripts/probe-windows-single-layer-installer.mjs 2>&1 | tee .desktop-build/directory-extraction-regression.log
           pnpm --dir crabot-desktop run build
-          node --test --test-concurrency=1 crabot-desktop/tests/windows-removal-entry.test.mjs crabot-desktop/tests/startup-page.test.mjs crabot-desktop/tests/startup-page-real.test.mjs crabot-desktop/tests/paired-binding.test.mjs
+          node --test --test-concurrency=1 crabot-desktop/tests/windows-removal-entry.test.mjs crabot-desktop/tests/startup-page.test.mjs crabot-desktop/tests/startup-page-real.test.mjs crabot-desktop/tests/paired-binding.test.mjs crabot-desktop/tests/bootstrap-log.test.mjs crabot-desktop/tests/bootstrap-failure.test.mjs crabot-desktop/tests/controller.test.mjs crabot-desktop/tests/windows-installer-layout.test.mjs crabot-desktop/tests/windows-first-launch.test.mjs
           pnpm install --frozen-lockfile
           pnpm --dir scripts/lib install --frozen-lockfile
           node --test --test-name-pattern='publish-source-remove-public' crabot-desktop/tests/removal-frame.test.mjs
