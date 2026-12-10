@@ -52,6 +52,7 @@ jobs:
         run: >-
           node --test
           scripts/lib/__tests__/process-identity.test.mjs
+          scripts/lib/__tests__/linux-owner-subject-native.test.mjs
           scripts/lib/__tests__/known-process-exit.test.mjs
           scripts/lib/__tests__/known-process-termination.test.mjs
           scripts/lib/__tests__/product-runtime.test.mjs

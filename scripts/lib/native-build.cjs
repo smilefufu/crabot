@@ -9,6 +9,7 @@ const sha = bytes => createHash('sha256').update(bytes).digest('hex')
 const standardDirectory = root => path.join(root, 'crabot-native/build/Release')
 const nativeFiles = () => ['crabot-native.node', process.platform === 'win32' ? 'crabot.exe' : 'crabot',
   'crabot-copy-cleanup' + (process.platform === 'win32' ? '.exe' : ''),
+  ...(process.platform === 'linux' ? ['crabot-owner-subject.node'] : []),
   ...(process.platform === 'win32' ? ['crabot-install-directory.exe', 'crabot-hidden-console.exe'] : [])]
 const isSourceTree = root => fs.existsSync(path.join(root, '.git'))
   && !['core-release.json', 'core-files.json', 'product-runtime.json', '.product-runtime', 'desktop-host.json'].some(name => fs.existsSync(path.join(root, name)))
