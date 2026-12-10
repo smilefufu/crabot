@@ -3,6 +3,8 @@ import { readRemovalHostRequest } from './removal-request.js'
 import { startDesktopRemovalHost } from './removal-host.js'
 import { revealWorkspaceFolder, selectWorkspaceDirectory } from './workspace-folder.js'
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, protocol, session, shell, Tray } from 'electron'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import path from 'node:path'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
@@ -53,18 +55,62 @@ let preparingData = false
 let startupPage: Awaited<ReturnType<typeof showStartupPage>> | undefined
 let mainSession: Electron.Session | undefined
 
-function uninstallInstallation(installRoot: string): Promise<void> {
+// OS entries the removal handoff needs from the running GUI.
+type RemovalEntries = { unregisterLoginItem: () => Promise<unknown>; programsMenu: string; desktop: string }
+const loadBootstrap = (name: string) => import(new URL('./bootstrap/scripts/lib/' + name, import.meta.url).href)
+const startMenuShortcut = () => path.join(process.env.APPDATA || path.join(homedir(), 'AppData/Roaming'), 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Crabot.lnk')
+
+// Everything that must happen while this GUI still runs. The standard removal
+// program deletes the programs afterwards; until then any failure leaves the
+// installation usable.
+function uninstallInstallation(installRoot: string, entries: RemovalEntries): Promise<void> {
   return pendingUninstall ||= (async () => {
+    let code = 1
     try {
-      const { startGuiRemovalFromSource } = await import('./removal-source.js')
-      await startGuiRemovalFromSource({ installRoot, operationId: randomUUID(), beginExit: () => {
-        quitting = true; return () => { quitting = false }
-      } })
+      if (!app.isPackaged) throw Object.assign(new Error('只有已安装的应用可以卸载。'), { code: 'CRABOT_DESKTOP_INSTALLATION' })
+      const { runRemovalFromGui } = await import('./removal-handoff.js')
+      const gui = path.join(installRoot, 'program', 'gui', 'Crabot.exe')
+      const result = await runRemovalFromGui({ installRoot, home: homedir(), env: process.env, guiPid: process.pid,
+        programsMenu: entries.programsMenu, desktop: entries.desktop, load: loadBootstrap,
+        identity: createRequire(import.meta.url)('./bootstrap/scripts/lib/process-identity.cjs'),
+        shortcutOwned: file => { try { const link = shell.readShortcutLink(file); return !link.args && path.resolve(link.target).toLowerCase() === path.resolve(gui).toLowerCase() } catch { return false } },
+        unregisterLoginItem: entries.unregisterLoginItem,
+        notifyPathChange: async core => (await loadBootstrap('cli-path-notification.mjs')).notifyCliPathChange(core, process.env),
+        uninstallerExists: existsSync,
+        confirm: async facts => {
+          const answer = await dialog.showMessageBox({ type: 'question', title: facts.continuing ? '继续卸载' : '卸载 CRABOT',
+            message: facts.continuing ? '上次卸载尚未完成，现在继续？' : '卸载 CRABOT，并保留数据？',
+            detail: `程序位置：${facts.root}\n数据位置：${facts.dataDir}\n共享服务及正在进行的任务将按正常退出停止。\n勾选下方的删除后，聊天记录、配置、记忆和已安装的任务依赖将一并删除；数据目录中的工作成果保留。`,
+            buttons: ['取消', facts.continuing ? '继续卸载' : '卸载'], defaultId: 0, cancelId: 0,
+            checkboxLabel: '同时删除应用数据（不可恢复）', checkboxChecked: false })
+          return { confirmed: answer.response === 1, deleteData: answer.checkboxChecked }
+        },
+        startUninstaller: async uninstaller => {
+          const child = spawn(uninstaller, ['--prepared'], { detached: true, stdio: 'ignore' })
+          await once(child, 'spawn'); child.unref()
+        } })
+      if (result.outcome === 'cancelled') code = 2
+      else if (result.outcome === 'handed-off') { bootstrapStage('uninstall-handed-off', { detail: `retained=${result.retained.length}` }); code = 0 }
+      else {
+        const value = result.error as { code?: unknown; message?: string }
+        bootstrapStage('uninstall-not-started', { code: typeof value.code === 'string' && /^[A-Z0-9_]{1,128}$/.test(value.code) ? value.code : 'CRABOT_DESKTOP_INSTALLATION',
+          detail: `[${result.stage}] ${(value.message ?? '').slice(0, 480)}` })
+        await dialog.showMessageBox({ type: 'error', title: '尚未卸载',
+          message: result.stage === 'prepared' ? '卸载程序未能启动。请重新打开 CRABOT 选择继续卸载，或运行安装目录下的 uninstall.exe。'
+            : result.stage === 'stopped' ? '未开始删除程序。服务已停止，可从菜单重新启动；CRABOT 仍可正常使用。'
+            : '未做任何更改，CRABOT 仍可正常使用。',
+          detail: `${(value.message ?? '请核对当前状态后重试。').slice(0, 512)}\n用户数据已保留。`, buttons: ['知道了'] })
+      }
     } catch (error) {
-      const code = (error as { code?: unknown })?.code
-      bootstrapStage('uninstall-unconfirmed', { code: typeof code === 'string' && /^[A-Z0-9_]{1,128}$/.test(code) ? code : 'CRABOT_DESKTOP_REMOVAL' })
-      await dialog.showMessageBox({ type: 'error', title: '卸载尚未完成', message: 'CRABOT 尚未卸载完成，用户数据已保留。',
-        detail: '请核对当前维护进度后重试；如果原程序已不完整，请用同版或更高版离线安装器继续。', buttons: ['知道了'] })
+      const value = error as { code?: unknown; message?: string }
+      bootstrapStage('uninstall-not-started', { code: typeof value.code === 'string' && /^[A-Z0-9_]{1,128}$/.test(value.code) ? value.code : 'CRABOT_DESKTOP_INSTALLATION',
+        detail: (value.message ?? '').slice(0, 512) })
+      await dialog.showMessageBox({ type: 'error', title: '尚未卸载', message: '未做任何更改，CRABOT 仍可正常使用。',
+        detail: `${(value.message ?? '请核对当前状态后重试。').slice(0, 512)}\n用户数据已保留。`, buttons: ['知道了'] })
+    } finally {
+      if (uninstallRequested) { quitting = true; app.exit(code) }
+      else if (code === 0) { quitting = true; app.quit() }
+      else void controller?.watch()
     }
   })().finally(() => { pendingUninstall = undefined })
 }
@@ -74,12 +120,20 @@ async function bootUninstall() {
   const verifier = createRequire(import.meta.url)('./bootstrap/scripts/lib/desktop-installation.cjs')
   const pin = readFileSync(path.join(directory, 'desktop-release.json'), 'utf8')
   const own = verifier.locateDesktopRemovalGui(process.resourcesPath, pin)
-  // Reject a corrupt fence before even creating the source GUI's UI profile.
+  // An unreadable state is still a state: nothing starts until it is resolved.
   createRequire(import.meta.url)('./bootstrap/scripts/lib/desktop-removal-record.cjs').readDesktopRemoval(own.root)
   dataRoot = own.dataDir; configureProfile(dataRoot)
   if (!claimInstance()) return
   await app.whenReady()
-  requestUninstall = () => uninstallInstallation(own.root)
+  const { resolveWindowsDesktopDir } = await import('./installation-entries.js')
+  const startup = new LoginStartup({ platform: process.platform, packaged: app.isPackaged, executable: process.execPath,
+    configHome: path.resolve(process.env.XDG_CONFIG_HOME || path.join(homedir(), '.config')), app })
+  requestUninstall = () => uninstallInstallation(own.root, { programsMenu: startMenuShortcut(),
+    desktop: path.join(resolveWindowsDesktopDir(homedir(), process.env, app), 'Crabot.lnk'),
+    unregisterLoginItem: async () => {
+      const state = await startup.get()
+      if (state.enabled || state.approvalRequired) await startup.set(false)
+    } })
   await requestUninstall()
   quitting = true; app.quit()
 }
@@ -216,9 +270,8 @@ async function boot() {
   const guiRoot = path.resolve(process.resourcesPath, '..')
   const windowsRoot = verifier?.guiInstallationRoot(guiRoot)
   const fixedWindows = app.isPackaged && process.platform === 'win32' && pin !== undefined && guiRoot === path.join(windowsRoot, 'program/gui')
-  const windowsRemoval = app.isPackaged && process.platform === 'win32' && pin !== undefined && existsSync(path.join(windowsRoot, '.desktop-removal.json'))
-    ? createRequire(import.meta.url)('./bootstrap/scripts/lib/desktop-removal-record.cjs').readDesktopRemoval(windowsRoot) : null
-  if (windowsRemoval && ['preparing', 'stopping'].includes(windowsRemoval.phase) && JSON.stringify(windowsRemoval.source_selection) + '\n' === pin) {
+  // Any unfinished removal, in either format, resumes here instead of starting.
+  if (app.isPackaged && process.platform === 'win32' && pin !== undefined && existsSync(path.join(windowsRoot, '.desktop-removal.json'))) {
     await bootUninstall(); return
   }
   const windowsFirstUse = fixedWindows || app.isPackaged && process.platform === 'win32' && pin !== undefined
@@ -591,7 +644,15 @@ async function boot() {
   bootstrapStage('loading-local-interface')
   await window.loadURL('app://crabot/')
   bootstrapStage('local-interface-loaded')
-  if (installation) { requestUninstall = () => uninstallInstallation(installation.root); updateMenus() }
+  if (installation) {
+    requestUninstall = () => uninstallInstallation(installation.root, { programsMenu: startMenuShortcut(),
+      desktop: process.platform === 'win32' ? path.join(resolveWindowsDesktopDir(homedir(), process.env, app), 'Crabot.lnk') : '',
+      unregisterLoginItem: async () => {
+        const state = await startup.get()
+        if (state.enabled || state.approvalRequired) await startup.set(false)
+      } })
+    updateMenus()
+  }
   if (uninstallRequested && requestUninstall) { await requestUninstall(); controller.watch(); return }
   // Program verification belongs to installation; the visible UI now starts/reconnects the service.
   if (initialError) controller.fail(initialError)
