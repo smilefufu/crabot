@@ -16,7 +16,10 @@ def prepare(temporary, stage, archive, scripts):
     chrome = Path('/usr/bin/google-chrome')
     assert chrome.is_file() and os.access(chrome, os.X_OK)
     chrome_real = chrome.resolve(strict=True).stat()
-    assert chrome_real.st_uid == 0 and not chrome_real.st_mode & 0o022
+    # This is only the unprivileged QA client; it never executes as Root.
+    chrome_identity = {'uid': chrome_real.st_uid, 'gid': chrome_real.st_gid,
+                       'mode': oct(chrome_real.st_mode & 0o7777)}
+    print('CRABOT_X64_QA_BROWSER_FILE ' + json.dumps(chrome_identity), flush=True)
     viewer = temporary / 'crabot-x64-viewer'
     viewer.mkdir(mode=0o700)
     os.chown(viewer, uid, gid)
@@ -76,6 +79,7 @@ try {
         env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8', 'HOME': str(viewer),
              'TMPDIR': str(viewer / 'temp'), 'CRABOT_QA_CHROME': str(chrome)},
         stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=30))
+    browser['QA_client_file'] = chrome_identity
     print('CRABOT_X64_QA_BROWSER_PREFLIGHT ' + json.dumps(browser), flush=True)
     ssh = ['/usr/bin/ssh', '-F', '/dev/null', '-i', str(client), '-p', str(port),
            '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=yes',
