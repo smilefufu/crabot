@@ -1,4 +1,4 @@
-import { isContextWindowError } from './retry-utils.js'
+import { canProbeShrinkOnCompactionError, isContextWindowError } from './retry-utils.js'
 import { isPlainTextReasoningData } from './stream-processor.js'
 import { hasDanglingToolUse } from './tool-message-integrity.js'
 import { resolveTimezone } from '../utils/time.js'
@@ -186,6 +186,11 @@ export const MANAGER_SUMMARY_RECALL_HINT =
 
 const SUMMARY_INPUT_BUDGET_RATIO = 0.8
 const OMISSION_MARKER = '[内容已省略：上下文容量裁剪，不能视为完整证据]'
+const MAX_UNKNOWN_ERROR_SHRINK_PROBES = 2
+const COMPACTION_PROBE_RETRY_POLICY = {
+  maxRetries: 0,
+  disableConnectionRecovery: true,
+} as const
 
 function isPrunedSystemEventContent(text: string): boolean {
   return text.startsWith(SYSTEM_EVENT_PRUNE_PREFIX)
@@ -1187,6 +1192,7 @@ export class ContextManager {
     let forcedBatchPending = target.kind === 'fit_hard_cap' && target.force === true
     const exhaustedRegions = new Set<string>()
     let exhaustedReason: string | undefined
+    let effectiveSummaryInputLimit = Math.floor(this.maxContextTokens * SUMMARY_INPUT_BUDGET_RATIO)
 
     const finish = (
       extra: Pick<IncrementalCompactionResult, 'failedReason' | 'aborted' | 'cause'> = {},
@@ -1247,9 +1253,12 @@ export class ContextManager {
         continue
       }
 
-      let candidateLimit = Math.floor(this.maxContextTokens * SUMMARY_INPUT_BUDGET_RATIO)
+      let candidateLimit = effectiveSummaryInputLimit
       let candidateMaxMessages = maxBatchMessages
       let retryReason: string | undefined
+      let unknownProbeAttempts = 0
+      let firstUnknownProbeError: unknown
+      let pendingShrinkInputLimit: number | undefined
 
       while (true) {
         const candidate = this.selectLargestBatch(
@@ -1267,6 +1276,8 @@ export class ContextManager {
           break
         }
 
+        const adapterBefore = runtime.adapter
+        const modelBefore = runtime.model
         let response
         try {
           response = await callNonStreaming(runtime.adapter, {
@@ -1276,21 +1287,54 @@ export class ContextManager {
             model: runtime.model,
             onRequestLifecycle: args.onRequestLifecycle,
             ...retryParams(),
+            ...(unknownProbeAttempts > 0 ? { retryPolicy: COMPACTION_PROBE_RETRY_POLICY } : {}),
             ...(signal ? { signal } : {}),
           })
         } catch (error) {
           if (signal?.aborted || isAbortError(error)) {
             return finish({ aborted: true, cause: error })
           }
-          if (!isContextWindowError(error, true)) {
-            return finish({ failedReason: `摘要 LLM 调用失败: ${String(error)}`, cause: error })
+          if (runtime.adapter !== adapterBefore || runtime.model !== modelBefore) {
+            effectiveSummaryInputLimit = Math.floor(this.maxContextTokens * SUMMARY_INPUT_BUDGET_RATIO)
           }
-          retryReason = `摘要请求超过 Provider 上下文窗口: ${String(error)}`
-          const shrunk = this.shrinkCandidate(batchState, profile, candidate)
+          if (isContextWindowError(error, true)) {
+            unknownProbeAttempts = 0
+            firstUnknownProbeError = undefined
+            pendingShrinkInputLimit = undefined
+            retryReason = `摘要请求超过 Provider 上下文窗口: ${String(error)}`
+            const shrunk = this.shrinkCandidate(batchState, profile, candidate)
+            effectiveSummaryInputLimit = Math.min(effectiveSummaryInputLimit, shrunk.inputLimit)
+            candidateLimit = shrunk.inputLimit
+            candidateMaxMessages = shrunk.maxMessages
+            continue
+          }
+          const shrunk = canProbeShrinkOnCompactionError(error) && unknownProbeAttempts < MAX_UNKNOWN_ERROR_SHRINK_PROBES
+            ? this.shrinkCandidate(batchState, profile, candidate)
+            : undefined
+          const probeCandidate = shrunk && shrunk.maxMessages > 0
+            ? this.selectLargestBatch(batchState, profile, shrunk.maxMessages, shrunk.inputLimit, allowConsumeAll)
+            : undefined
+          if (!shrunk || !probeCandidate) {
+            const reportedError = firstUnknownProbeError ?? error
+            return finish({ failedReason: `摘要 LLM 调用失败: ${String(reportedError)}`, cause: reportedError })
+          }
+          if (firstUnknownProbeError === undefined) firstUnknownProbeError = error
+          unknownProbeAttempts++
+          pendingShrinkInputLimit = shrunk.inputLimit
+          retryReason = `摘要请求返回未分类错误，试探缩批(${unknownProbeAttempts}/${MAX_UNKNOWN_ERROR_SHRINK_PROBES}): ${String(error)}`
           candidateLimit = shrunk.inputLimit
           candidateMaxMessages = shrunk.maxMessages
           continue
         }
+
+        if (runtime.adapter !== adapterBefore || runtime.model !== modelBefore) {
+          effectiveSummaryInputLimit = Math.floor(this.maxContextTokens * SUMMARY_INPUT_BUDGET_RATIO)
+        } else if (unknownProbeAttempts > 0 && pendingShrinkInputLimit !== undefined) {
+          effectiveSummaryInputLimit = Math.min(effectiveSummaryInputLimit, pendingShrinkInputLimit)
+        }
+        unknownProbeAttempts = 0
+        firstUnknownProbeError = undefined
+        pendingShrinkInputLimit = undefined
 
         if (response.stopReason === 'max_tokens') {
           retryReason = '摘要 LLM 输出因 max_tokens 截断'
@@ -1468,29 +1512,64 @@ export class ContextManager {
     onRequestLifecycle?: import('./llm-adapter-types.js').LLMStreamParams['onRequestLifecycle'],
   ): Promise<string> {
     const ceiling = Math.floor(this.maxContextTokens * SUMMARY_INPUT_BUDGET_RATIO / this.tokenEstimateRatio)
+    let maxFragmentChars = Number.POSITIVE_INFINITY
     let summary = ''
     for (let position = 0; position < source.length;) {
       const render = (fragment: string) => this.buildSummaryPrompt(summary || undefined, [createUserMessage(fragment)], profile)
-      let length = Math.min(source.length - position,
-        Math.floor((ceiling - this.estimateSummaryRequestTokens(render(''), profile) - 16) * CHARS_PER_TOKEN))
+      let length = Math.min(
+        source.length - position,
+        maxFragmentChars,
+        Math.floor((ceiling - this.estimateSummaryRequestTokens(render(''), profile) - 16) * CHARS_PER_TOKEN),
+      )
       let accepted = false
+      let unknownProbeAttempts = 0
+      let firstUnknownProbeError: unknown
       for (let attempt = 0; attempt < 3 && length > 0; attempt++, length = Math.floor(length / 2)) {
         if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
         const fragment = source.slice(position, position + length)
         try {
-          const response = await callNonStreaming(runtime.adapter, { messages: [createUserMessage(render(fragment))],
-            systemPrompt: profile.summarySystemPrompt, tools: [], model: runtime.model, onRequestLifecycle,
-            ...retryParams(), ...(signal ? { signal } : {}) })
+          const response = await callNonStreaming(runtime.adapter, {
+            messages: [createUserMessage(render(fragment))],
+            systemPrompt: profile.summarySystemPrompt,
+            tools: [],
+            model: runtime.model,
+            onRequestLifecycle,
+            ...retryParams(),
+            ...(unknownProbeAttempts > 0 ? { retryPolicy: COMPACTION_PROBE_RETRY_POLICY } : {}),
+            ...(signal ? { signal } : {}),
+          })
+          unknownProbeAttempts = 0
+          firstUnknownProbeError = undefined
           const text = response.content.filter((b): b is { type: 'text'; text: string } => b.type === 'text').map(b => b.text).join('')
           if (response.stopReason !== 'max_tokens' && text.trim().length > 0
             && text.length < summary.length + fragment.length) {
+            if (attempt > 0) {
+              maxFragmentChars = Math.min(maxFragmentChars, length)
+            }
             summary = text
             position += length
             accepted = true
             break
           }
         } catch (error) {
-          if (signal?.aborted || isAbortError(error) || !isContextWindowError(error, true)) throw error
+          if (signal?.aborted || isAbortError(error)) throw error
+          if (isContextWindowError(error, true)) {
+            unknownProbeAttempts = 0
+            firstUnknownProbeError = undefined
+            continue
+          }
+          const nextLength = Math.floor(length / 2)
+          if (
+            canProbeShrinkOnCompactionError(error)
+            && unknownProbeAttempts < MAX_UNKNOWN_ERROR_SHRINK_PROBES
+            && attempt + 1 < 3
+            && nextLength > 0
+          ) {
+            if (firstUnknownProbeError === undefined) firstUnknownProbeError = error
+            unknownProbeAttempts++
+            continue
+          }
+          throw firstUnknownProbeError ?? error
         }
       }
       if (!accepted) return boundText(source, Math.floor(source.length / 2))
