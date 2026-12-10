@@ -1,0 +1,16 @@
+{
+  "prior_qualification": "linux-arm64-p125-managed-headed-browser-and-Git-20261210.json",
+  "original_sources": {
+    "desktop-guest.py": "4205fc74d924c6267c3d632c4099b9f0c4ab96ee6b68b4f9c894479900ad91c4",
+    "browser.mjs": "3ce601707255e17b519c74f15633c284525215032e4850153aa562cfd098ec40",
+    "qualification-library.py": "8211d71b42dabc0d6db1f7e018eb07f9becee1f09e7a33aa25ddba75efef1c3d"
+  },
+  "native_observer_changes": [
+    "Use actual chrome-linux64 launcher path",
+    "Require actual ELF machine 62"
+  ],
+  "task_semantics": "Original normal authenticated Admin chat and actual Scrapling/Git tool calls; no recovery/scheduled task source.",
+  "ui_semantics": "Original actual management prepare/view/pointer/stop flow and native X11/page-click proof; automation is not a real human approval test.",
+  "package_source_run": 48532437798,
+  "package_sha256": "66b725250cf522dbe74bd856acef3ce3fa3a6f316d5822da5484e87875c983b6"
+}
