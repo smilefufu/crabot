@@ -1,0 +1,8 @@
+{
+  "scope": "Reuse exact Admin chat and durable Git receipt fixture functions, not product lifecycle runners; only original machine guard is rebound to this new isolated guest case",
+  "sources": {
+    "qualification-library.py": "8211d71b42dabc0d6db1f7e018eb07f9becee1f09e7a33aa25ddba75efef1c3d",
+    "receipt-helpers.py": "b86446a25c7533e090dfcc23b63c45e128627848801619080cdc469ca859a67b",
+    "guest.py": "b32ee9640ffd2a9b884b811b795eb685d04be249b698a1f55ed1cf3329e5e8e9"
+  }
+}

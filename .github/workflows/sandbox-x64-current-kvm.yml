@@ -1,0 +1,76 @@
+name: Temporary current-source x64 KVM full chain
+on:
+  push:
+    branches:
+      - test/sandbox-x64-current-20261210
+permissions:
+  contents: read
+jobs:
+  native-current-chain:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: qualifier
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: d1ea125784fd82245c891d701e77ea5c8e29a0fd
+          path: product-source
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.3'
+      - name: Prepare isolated KVM tools and original source comparison
+        shell: bash
+        run: |
+          sudo -n apt-get update -qq
+          sudo -n apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils ovmf build-essential
+          git -C product-source fetch --no-tags --depth=1 origin 5e5188bfc610e9a4520a968f0f53aaa4c841cca0
+          python3 -I -B qualifier/.github/scripts/test_sandbox_p09_download.py
+          python3 -I -B qualifier/.github/scripts/test_sandbox_x64_current_build.py
+          python3 -I -B -m py_compile qualifier/.github/scripts/sandbox-x64-current-{build,host,guest}.py qualifier/.github/scripts/sandbox-x64-business-library.py
+      - name: Read only the already approved draft package on the host
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: python3 -I -B qualifier/.github/scripts/sandbox-p09-download.py
+      - name: Build the exact current production source with standard stager
+        shell: bash
+        run: |
+          python3 -I -B qualifier/.github/scripts/sandbox-x64-current-build.py \
+            --source="$GITHUB_WORKSPACE/product-source" \
+            --archive="$RUNNER_TEMP/crabot-p09-input/crabot-p09.tar.gz"
+      - name: Verify real dual-instance work, return, reuse and whole-machine recovery
+        shell: bash
+        run: sudo -n --preserve-env=RUNNER_TEMP python3 -I -B qualifier/.github/scripts/sandbox-x64-current-host.py
+      - name: Retain qualification logs and immutable package proof
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: x64-current-qualification-evidence
+          retention-days: 14
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/crabot-x64-current-build/*.log
+            ${{ runner.temp }}/crabot-x64-current-build/package-proof.json
+            ${{ runner.temp }}/crabot-x64-current-build/current-system-linux-x64.tar.gz
+            ${{ runner.temp }}/crabot-x64-current-kvm/*.log
+            ${{ runner.temp }}/crabot-x64-current-kvm/result.json
+      - name: Retain failed native guest backing
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: x64-current-failed-guest
+          retention-days: 7
+          if-no-files-found: ignore
+          compression-level: 1
+          path: |
+            ${{ runner.temp }}/crabot-x64-current-kvm/guest.qcow2
+            ${{ runner.temp }}/crabot-x64-current-kvm/OVMF_VARS_4M.fd
+            ${{ runner.temp }}/crabot-x64-current-kvm/meta-data
