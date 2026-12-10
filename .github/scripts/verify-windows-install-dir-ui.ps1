@@ -47,11 +47,11 @@ function Invoke-DiskPart([string[]]$Commands) {
 }
 
 function Get-OwnerSid([string]$Path) {
- return [IO.Directory]::GetAccessControl($Path).GetOwner([Security.Principal.SecurityIdentifier]).Value
+ return (Get-Acl -LiteralPath $Path).GetOwner([Security.Principal.SecurityIdentifier]).Value
 }
 
 function Test-RuleSidPresent([string]$Path, [string]$Sid) {
- $acl = [IO.Directory]::GetAccessControl($Path)
+ $acl = Get-Acl -LiteralPath $Path
  foreach ($r in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
   if ($r.IdentityReference.Value -eq $Sid) { return $true }
  }
@@ -257,6 +257,7 @@ try {
     $btn = [InstallDirUI]::GetDlgItem($w, 1)
     if ($btn -ne [IntPtr]::Zero -and [InstallDirUI]::IsWindowEnabled($btn) -and ([InstallDirUI]::Text($btn) -match '下一步|Next')) {
      $wizard = $w
+     [void][InstallDirUI]::SetForegroundWindow($w)
      [InstallDirUI]::ClickAsync($btn)
      break
     }
@@ -344,7 +345,7 @@ try {
  # Verify private ACL and deferred InstallLocation right before clicking Finish
  $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
  if ((Get-OwnerSid $emptyTarget) -ne $currentSid) { throw "Unexpected owner on installed $emptyTarget" }
- $emptyAcl = [IO.Directory]::GetAccessControl($emptyTarget)
+ $emptyAcl = Get-Acl -LiteralPath $emptyTarget
  if (!$emptyAcl.AreAccessRulesProtected) { throw "Installed $emptyTarget DACL is not protected" }
  $rules = @($emptyAcl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
  if ($rules.Count -ne 1 -or $rules[0].IdentityReference.Value -ne $currentSid -or $rules[0].AccessControlType -ne 'Allow') {
@@ -368,14 +369,14 @@ try {
  $readyLimit = (Get-Date).AddMinutes(4)
  while ((Get-Date) -lt $readyLimit) {
   if ((Test-Path -LiteralPath (Join-Path $emptyTarget 'desktop-installation.json')) -and (Test-Path -LiteralPath $command) -and (Test-Path -LiteralPath $bootLog)) {
-   $bootLines = @(Get-Content -LiteralPath $bootLog -ErrorAction SilentlyContinue | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json })
-   if (@($bootLines | Where-Object { $_.phase -eq 'app-ready' }).Count -gt 0) {
+   $bootLines = @(Get-Content -LiteralPath $bootLog -ErrorAction SilentlyContinue | Where-Object { $_.Trim() } | ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } })
+   if (@($bootLines | Where-Object { $_ -and $_.phase -eq 'app-ready' }).Count -gt 0) {
     $raw = & $command status --json 2>&1
     if ($LASTEXITCODE -eq 0) {
-     $status = ($raw -join "`n") | ConvertFrom-Json
-     $mods = @($status.modules | Where-Object { $_.module_id -in @('admin-web','crabot-agent','memory-default') -and $_.status -eq 'running' })
-     if ($status.running -eq $true -and $status.data_dir -eq (Join-Path $emptyTarget 'data') -and $mods.Count -eq 3) {
-      $readyOk = $true; break
+     $status = try { ($raw -join "`n") | ConvertFrom-Json } catch { $null }
+     if ($status -and $status.running -eq $true -and $status.data_dir -eq (Join-Path $emptyTarget 'data')) {
+      $mods = @($status.modules | Where-Object { $_.module_id -in @('admin-web','crabot-agent','memory-default') -and $_.status -eq 'running' })
+      if ($mods.Count -eq 3) { $readyOk = $true; break }
      }
     }
    }
