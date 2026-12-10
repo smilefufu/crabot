@@ -521,7 +521,11 @@ export async function* streamWithRetry<T>(
 
 /** 仅识别有明确容量含义的错误；百炼范围错误还需调用方证明请求非空。 */
 export function isContextWindowError(error: unknown, nonEmptyInput = false): boolean {
-  const message = error instanceof Error ? error.message : String(error)
-  return /(?:maximum\s+)?context.{0,24}(?:length|window|limit|too\s+(?:long|large)|exceed)|prompt.{0,24}too\s+(?:long|large)|too\s+many\s+tokens|token\s+limit.{0,16}(?:exceed|reach)/i.test(message)
+  const message = error instanceof HttpResponseError
+    ? `${error.message}\n${error.body.slice(0, 2000)}`
+    : error instanceof Error
+      ? error.message
+      : String(error)
+  return /(?:maximum\s+)?context.{0,24}(?:length|window|limit|too\s+(?:long|large)|exceed)|prompt.{0,24}too\s+(?:long|large)|too\s+many\s+tokens|token\s+limit.{0,16}(?:exceed|reach)|(?:input|prompt|request|messages?).{0,32}(?:exceed|over|above).{0,32}(?:\d[\d,]*[- ]?)?tokens?\s*(?:budget|limit|window|capacity)/i.test(message)
     || (nonEmptyInput && /Range of input length should be \[1,\s*\d+\]/i.test(message))
 }

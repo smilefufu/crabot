@@ -157,10 +157,11 @@ const MESSAGE_OVERHEAD_TOKENS = 4
 const IMAGE_TOKENS = 1000
 
 /**
- * 第 3 层摘要序列化里单条 tool_result 的字符上限（统一收紧为 1500 字符头尾预览；
- * tool_use.input 与人类关键指令全文保留，不截断）。
+ * 第 3 层摘要序列化里单条 tool_result 的字符上限（普通工具收紧为 1500 字符头尾预览；
+ * `get_worker_turn` 回包放宽至 3000 字符；tool_use.input 与人类关键指令全文保留，不截断）。
  */
 const DEFAULT_SUMMARY_TOOL_RESULT_MAX_CHARS = 1500
+const DEFAULT_SUMMARY_WORKER_TURN_MAX_CHARS = 3000
 const DEFAULT_KEY_DIRECTIVE_BUDGET_CHARS = 6000
 
 const PRUNE_PROTECT_MAX_TOKENS = 30_000
@@ -181,7 +182,7 @@ const SUMMARY_EXCERPTS_HEADER =
   '\n\n[以下为已折叠历史中的近期高价值原话摘录（按时间正序，原样保留，未经摘要改写）]\n'
 
 export const MANAGER_SUMMARY_RECALL_HINT =
-  '如需核实早于此时间的原始口径、约定或细节，请调用 get_history(keyword=..., before=...) 回查聊天记录'
+  '如需核实早于此时间的原始口径、约定或细节，请调用 get_history(keyword=..., before=...) 回查聊天记录；如需核实执行器运行状态或各轮历史汇报原文，请用 list_workers / get_worker_state / get_worker_turn 查询'
 
 const SUMMARY_INPUT_BUDGET_RATIO = 0.8
 const OMISSION_MARKER = '[内容已省略：上下文容量裁剪，不能视为完整证据]'
@@ -470,31 +471,40 @@ const MANAGER_HUMAN_PREFIX_RE =
   /^(?:\[人类消息\]|\[收到人类消息\]|\[human occurred_at=|\[补齐:群聊注意力放行期间累积的人类消息\]|\[历史中已收到的人类指令\])/
 const MANAGER_INTERNAL_LOCATOR_RE = /^\[系统核验的原始输入定位；[^\]]*\]\n[^\n]+\n?/gm
 
+const TIMED_EVENT_ENVELOPE_RE = /^(?:\[event (?:received_at|occurred_at)=[^\n]*\]\n)+/
+
+function stripTimedEventEnvelopeHeader(text: string): string {
+  return text.replace(TIMED_EVENT_ENVELOPE_RE, '')
+}
+
 function defaultManagerExtractKeyDirective(message: EngineMessage): string | undefined {
   if (message.role !== 'user' || 'toolResults' in message || typeof message.content !== 'string') return undefined
-  const text = message.content
-  if (isPrunedSystemEventContent(text)) return undefined
-  if (!text.includes('<message ') && !MANAGER_HUMAN_PREFIX_RE.test(text)) return undefined
-  const cleaned = text.replace(MANAGER_INTERNAL_LOCATOR_RE, '').trim()
+  const body = stripTimedEventEnvelopeHeader(message.content)
+  if (isPrunedSystemEventContent(body) || isPrunedSystemEventContent(message.content)) return undefined
+  if (!body.includes('<message ') && !MANAGER_HUMAN_PREFIX_RE.test(body)) return undefined
+  const cleaned = body.replace(MANAGER_INTERNAL_LOCATOR_RE, '').trim()
   return cleaned.length > 0 ? cleaned : undefined
 }
 
 function defaultManagerPruneSystemEvent(message: EngineMessage): string | undefined {
   if (message.role !== 'user' || 'toolResults' in message || typeof message.content !== 'string') return undefined
   const text = message.content
-  if (isPrunedSystemEventContent(text) || text.includes('<message ')) return undefined
-  if (text.startsWith('<crabot-event ')) {
-    const kind = text.match(/\bkind="([^"]+)"/)?.[1]
+  const body = stripTimedEventEnvelopeHeader(text)
+  if (isPrunedSystemEventContent(text) || isPrunedSystemEventContent(body) || body.includes('<message ')) return undefined
+  if (body.startsWith('<crabot-event ')) {
+    const kind = body.match(/\bkind="([^"]+)"/)?.[1]
     if (kind !== 'activity_available' && kind !== 'turn_completed') return undefined
-    const workerId = text.match(/\bworker_id="([^"]+)"/)?.[1] ?? 'unknown'
-    const seq = text.match(/\bseq="([^"]+)"/)?.[1] ?? '?'
-    const replacement = `${WORKER_EVENT_PRUNE_PREFIX}（kind=${kind}, worker_id=${workerId}, seq=${seq}, 原长 ${text.length} 字符）]`
+    const workerId = body.match(/\bworker_id="([^"]+)"/)?.[1] ?? 'unknown'
+    const turnId = kind === 'turn_completed' ? body.match(/"turn_id"\s*:\s*"([^"]+)"/)?.[1] : undefined
+    const seq = body.match(/\bseq="([^"]+)"/)?.[1] ?? '?'
+    const turnPart = turnId ? `, turn_id=${turnId}` : ''
+    const replacement = `${WORKER_EVENT_PRUNE_PREFIX}（kind=${kind}, worker_id=${workerId}${turnPart}, seq=${seq}, 原长 ${text.length} 字符）]`
     return replacement.length < text.length ? replacement : undefined
   }
-  const tagMatch = text.match(/^\[(后台派工复核结果|在途后台派工复核|后台派工已静默送达回执)\]/)
+  const tagMatch = body.match(/^\[(后台派工复核结果|在途后台派工复核|后台派工已静默送达回执)\]/)
   if (!tagMatch) return undefined
   const tag = tagMatch[1]
-  const restLines = text.split('\n').slice(1).map((line) => line.trim()).filter(Boolean)
+  const restLines = body.split('\n').slice(1).map((line) => line.trim()).filter(Boolean)
   let detail = ''
   for (const line of restLines) {
     if (line.startsWith('{')) {
@@ -602,6 +612,7 @@ const DEFAULT_COMPACT_SYSTEM_PROMPT = `你正在为一个长任务压缩上下�
 产物与证据:
 - 关键文件、命令、测试/验证结果、数据结论或决策依据；同主题只保留最新权威结果。
 - 任务板、项目文档或代码仓库已有持久正文时，只记索引路径/ID 与关键结论，不要抄录大段原文或工具 JSON。
+- 涉及执行器运行状态或历史汇报时，保留执行器 worker_id、关键回合 turn_id、当前状态与核心结论（只留指针与结论，不抄大段原文）。
 - 工具调用只保留会改变后续判断的关键结果（含失败结果，避免重跑或误判成功），省略无关过程流水。
 
 已作废或被替换的信息:
@@ -618,7 +629,7 @@ const DEFAULT_COMPACT_SYSTEM_PROMPT = `你正在为一个长任务压缩上下�
 - 已经完成、取消或被用户否定的事项与已完结的旧提醒全部移出，不要堆砌历史“不要重复”清单。
 
 压缩规则:
-- 优先保留当前目标、用户纠偏、用户决定、硬约束及来源、仍易误用的作废信息、关键验证证据和当前下一步。
+- 优先保留当前目标、用户纠偏、用户决定、硬约束及来源、仍易误用的作废信息、关键验证证据（含关键 worker_id / turn_id 指针）和当前下一步。
 - 主动控制篇幅（软目标约 2000~4000 字）：合并已完结里程碑、删除跨节重复表述、将持久状态收窄为索引，但绝不能为了缩短而丢失会改变后续决策的信息。
 - 不要按时间线流水账复述对话。
 - 不要把旧结论和新纠偏混在一起；冲突时，以用户最后明确纠正或确认的内容为准。
@@ -1704,9 +1715,16 @@ export class ContextManager {
       ? `注意：上方此前摘要已达 ${previousSummary.length} 字（明显臃肿）。请借本次更新主动瘦身收敛至约 2000~4000 字高密度状态：合并或退场已彻底完结的早期阶段详情、去除跨节重复条目、将任务板/文档中已有持久内容改写为简短引用；同时完整保留当前目标、最新用户纠偏、有效约束及来源、仍易误用的作废项、关键验证证据与当前下一步。`
       : undefined
     if (profile.kind === 'manager') {
+      const toolNameByUseId = new Map<string, string>()
+      for (const message of messages) {
+        if (message.role !== 'assistant') continue
+        for (const block of message.content) {
+          if (block.type === 'tool_use') toolNameByUseId.set(block.id, block.name)
+        }
+      }
       const parts: string[] = []
       if (previousSummary !== undefined) parts.push(`此前摘要:\n${previousSummary}`)
-      parts.push(`待折叠的新增对话:\n${messages.map((message) => this.renderManagerMessage(message, profile, toolResultLimit)).join('\n\n')}`)
+      parts.push(`待折叠的新增对话:\n${messages.map((message) => this.renderManagerMessage(message, profile, toolResultLimit, toolNameByUseId)).join('\n\n')}`)
       if (slimmingNote) parts.push(slimmingNote)
       parts.push('请把以上内容(含此前摘要,若有)合并为一段更新后的摘要,只输出摘要正文本身,不要加任何前后缀说明、时间戳或计数。')
       return parts.join('\n\n')
@@ -1744,6 +1762,7 @@ export class ContextManager {
     message: EngineMessage,
     profile: CompactionProfile,
     toolResultLimit: number,
+    toolNameByUseId: ReadonlyMap<string, string> = new Map(),
   ): string {
     if (message.role === 'assistant') {
       return `assistant: ${message.content.flatMap((block) => {
@@ -1756,7 +1775,12 @@ export class ContextManager {
     }
     if ('toolResults' in message) {
       return message.toolResults
-        .map((result) => `tool_result(${result.tool_use_id}, is_error=${result.is_error}): ${boundSummaryToolResult(result.content, toolResultLimit)}`)
+        .map((result) => {
+          const limit = toolNameByUseId.get(result.tool_use_id) === 'get_worker_turn'
+            ? Math.max(toolResultLimit, DEFAULT_SUMMARY_WORKER_TURN_MAX_CHARS)
+            : toolResultLimit
+          return `tool_result(${result.tool_use_id}, is_error=${result.is_error}): ${boundSummaryToolResult(result.content, limit)}`
+        })
         .join('\n')
     }
     const directive = profile.extractKeyDirective?.(message)

@@ -394,3 +394,35 @@ it('does not classify empty input range errors as context overflow', () => {
   expect(isContextWindowError(error)).toBe(false)
   expect(isContextWindowError(error, true)).toBe(true)
 })
+
+describe('isContextWindowError token-budget overflow detection', () => {
+  it.each([
+    new Error('Rendered input exceeds the validated 507904-token budget'),
+    new HttpResponseError(400, JSON.stringify({
+      error: { message: 'Rendered input exceeds the validated 507904-token budget', type: 'invalid_request_error' },
+    }), 'openai-adapter'),
+    new HttpResponseError(400, JSON.stringify({
+      error: {
+        metadata: { trace: 'x'.repeat(350) },
+        message: 'Rendered input exceeds the validated 507904-token budget',
+        type: 'invalid_request_error',
+      },
+    }), 'openai-adapter'),
+    new Error('Input exceeds 128,000 token limit'),
+    new Error('Prompt exceeds maximum token budget'),
+  ])('detects token-budget overflow: %o', (error) => {
+    expect(isContextWindowError(error)).toBe(true)
+  })
+
+  it.each([
+    new Error('insufficient_quota'),
+    new Error('Your monthly account balance exhausted'),
+    new Error('Rate limit exceeded: tokens per minute'),
+    new Error('Invalid parameter: max_tokens must be <= 8192'),
+    new HttpResponseError(400, JSON.stringify({
+      error: { code: 'insufficient_quota', message: 'You exceeded your current quota' },
+    }), 'openai-adapter'),
+  ])('does not misclassify quota/rate/parameter errors: %o', (error) => {
+    expect(isContextWindowError(error)).toBe(false)
+  })
+})
