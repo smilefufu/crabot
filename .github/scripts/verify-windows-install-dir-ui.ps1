@@ -60,8 +60,14 @@ function Test-RuleSidPresent([string]$Path, [string]$Sid) {
 
 function Stop-OwnedCrabot([string]$Root) {
  $cmd = Join-Path $Root 'bin\crabot.exe'
- if (Test-Path -LiteralPath $cmd) {
-  & $cmd stop 2>&1 | Write-Output
+ if ((Test-Path -LiteralPath $cmd) -and (Test-Path -LiteralPath (Join-Path $Root 'data'))) {
+  $prev = $ErrorActionPreference
+  try {
+   $ErrorActionPreference = 'Continue'
+   & $cmd stop 2>&1 | Out-String | Write-Output
+  } catch {} finally {
+   $ErrorActionPreference = $prev
+  }
  }
  foreach ($row in @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($Root + '\', [StringComparison]::OrdinalIgnoreCase) })) {
   $p = Get-Process -Id $row.ProcessId -ErrorAction SilentlyContinue
@@ -86,6 +92,7 @@ public class InstallDirUI {
  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
  [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr hwnd);
+ [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
  [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr hwnd, int id);
  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hwnd, StringBuilder text, int length);
  [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageTimeoutW")]
@@ -156,11 +163,32 @@ try {
  if ($fatVol.FileSystem -ne 'FAT32') { throw "Expected FAT32 volume, got $($fatVol.FileSystem)" }
  Write-Output "CRABOT_FAT32_READY letter=$fatLetter free=$($fatVol.SizeRemaining)"
 
- # Scenario A: silent drive root /S /D=D:\ must fail non-zero and write nothing to D:\
- $silentRoot = Start-Process $Installer -ArgumentList "/S /D=$drive" -Wait -PassThru
- if ($silentRoot.ExitCode -eq 0) { throw "Silent install to drive root $drive unexpectedly succeeded" }
- if (Test-Path -LiteralPath (Join-Path $drive 'program\desktop-payload.json')) { throw "Drive root install left payload behind" }
- Write-Output "CRABOT_UI_SILENT_DRIVE_ROOT exit=$($silentRoot.ExitCode) ok=true"
+ $defaultProfileCrabot = Join-Path $env:USERPROFILE 'Crabot'
+ if (Test-Path -LiteralPath $defaultProfileCrabot) { throw "Unexpected pre-existing default profile directory: $defaultProfileCrabot" }
+
+ # Scenario A: silent /S /D=... rejections against non-root invalid targets
+ $silentDirty = Start-Process $Installer -ArgumentList "/S /D=$dirtyTarget" -Wait -PassThru
+ if ($silentDirty.ExitCode -eq 0) { throw "Silent install to dirty target $dirtyTarget unexpectedly succeeded" }
+ if ([IO.File]::ReadAllText((Join-Path $dirtyTarget 'my-file.txt')) -ne 'do-not-delete') { throw 'Silent dirty rejection modified my-file.txt' }
+ if (Test-Path -LiteralPath (Join-Path $dirtyTarget 'program')) { throw 'Silent dirty rejection created program directory' }
+ if (Test-Path 'HKCU:\Software\Crabot\Desktop') { throw 'Silent dirty rejection wrote InstallLocation registry' }
+ if (Test-Path -LiteralPath $defaultProfileCrabot) { throw "Silent dirty rejection unexpectedly fell back to $defaultProfileCrabot" }
+
+ $silentBroad = Start-Process $Installer -ArgumentList "/S /D=$broadTarget" -Wait -PassThru
+ if ($silentBroad.ExitCode -eq 0) { throw "Silent install to broad target $broadTarget unexpectedly succeeded" }
+ if ([IO.File]::ReadAllText((Join-Path $broadTarget 'data\keep.txt')) -ne 'preserve-broad-data') { throw 'Silent broad rejection modified data\keep.txt' }
+ if (!(Test-RuleSidPresent $broadTarget 'S-1-5-11')) { throw 'Silent broad rejection mutated ACL' }
+ if (Test-Path -LiteralPath (Join-Path $broadTarget 'program')) { throw 'Silent broad rejection created program directory' }
+ if (Test-Path 'HKCU:\Software\Crabot\Desktop') { throw 'Silent broad rejection wrote InstallLocation registry' }
+ if (Test-Path -LiteralPath $defaultProfileCrabot) { throw "Silent broad rejection unexpectedly fell back to $defaultProfileCrabot" }
+
+ $silentFat = Start-Process $Installer -ArgumentList "/S /D=$fatTarget" -Wait -PassThru
+ if ($silentFat.ExitCode -eq 0) { throw "Silent install to FAT32 target $fatTarget unexpectedly succeeded" }
+ if (Test-Path -LiteralPath $fatTarget) { throw "Silent FAT32 rejection created $fatTarget" }
+ if (Test-Path 'HKCU:\Software\Crabot\Desktop') { throw 'Silent FAT32 rejection wrote InstallLocation registry' }
+ if (Test-Path -LiteralPath $defaultProfileCrabot) { throw "Silent FAT32 rejection unexpectedly fell back to $defaultProfileCrabot" }
+
+ Write-Output "CRABOT_UI_SILENT_REJECTIONS dirty_exit=$($silentDirty.ExitCode) broad_exit=$($silentBroad.ExitCode) fat32_exit=$($silentFat.ExitCode) ok=true"
 
  # Scenario B: interactive GUI walkthrough
  $process = Start-Process $Installer -PassThru
@@ -178,6 +206,7 @@ try {
   Start-Sleep -Milliseconds 300
   if ([InstallDirUI]::Text($Edit) -ne $TargetPath) { throw "Failed to populate edit control for $CaseName" }
   if (![InstallDirUI]::IsWindowEnabled($NextBtn)) { throw "Next/Install button disabled unexpectedly for $CaseName ($TargetPath)" }
+  [void][InstallDirUI]::SetForegroundWindow($Wizard)
   [InstallDirUI]::ClickAsync($NextBtn)
 
   $popup = [IntPtr]::Zero
@@ -206,6 +235,7 @@ try {
    if ([InstallDirUI]::IsWindowVisible($c) -and [InstallDirUI]::ClassName($c) -eq 'Button') { $okBtn = $c; break }
   }
   if ($okBtn -eq [IntPtr]::Zero) { throw "No OK button found in popup for $CaseName" }
+  [void][InstallDirUI]::SetForegroundWindow($popup)
   [InstallDirUI]::ClickAsync($okBtn)
 
   $closeLimit = (Get-Date).AddSeconds(10)
@@ -280,6 +310,7 @@ try {
  Start-Sleep -Milliseconds 300
  if ([InstallDirUI]::Text($edit) -ne $emptyTarget) { throw 'Failed to set emptyTarget path' }
  if (![InstallDirUI]::IsWindowEnabled($nextBtn)) { throw 'Install button disabled for emptyTarget' }
+ [void][InstallDirUI]::SetForegroundWindow($wizard)
  [InstallDirUI]::ClickAsync($nextBtn)
 
  $finished = $false
@@ -325,6 +356,7 @@ try {
 
  # Click Finish -> launches Crabot.exe and exits 0
  $finishBtn = [InstallDirUI]::GetDlgItem($wizard, 1)
+ [void][InstallDirUI]::SetForegroundWindow($wizard)
  [InstallDirUI]::ClickAsync($finishBtn)
  if (!$process.WaitForExit(60000) -or $process.ExitCode -ne 0) {
   throw "Installer failed to exit 0 after Finish ($($process.HasExited) / $($process.ExitCode))"
@@ -373,28 +405,31 @@ try {
  $guiExe = Join-Path $emptyTarget 'program\gui\Crabot.exe'
  $guiProc = Start-Process $guiExe -PassThru
  [void]$owned.Add([uint32]$guiProc.Id)
- $loggedFailure = $false
+ $matchedFailure = $null
  $case3Limit = (Get-Date).AddSeconds(60)
  while ((Get-Date) -lt $case3Limit) {
   if (Test-Path -LiteralPath $fallbackLog) {
    $records = @(Get-Content -LiteralPath $fallbackLog -ErrorAction SilentlyContinue | Where-Object { $_.Trim() } | ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } })
-   if (@($records | Where-Object { $_ -and $_.phase -eq 'data-preparation-failed' -and $_.code -eq 'CRABOT_DATA_NOT_PRIVATE' }).Count -gt 0) {
-    $loggedFailure = $true; break
-   }
+   $matchedFailure = @($records | Where-Object { $_ -and $_.phase -eq 'data-preparation-failed' -and $_.code -eq 'CRABOT_DATA_NOT_PRIVATE' }) | Select-Object -First 1
+   if ($matchedFailure) { break }
   }
   $guiProc.Refresh()
   if ($guiProc.HasExited) { break }
   Start-Sleep -Milliseconds 250
  }
- if (!$loggedFailure) {
+ if (!$matchedFailure) {
   if (Test-Path -LiteralPath $fallbackLog) { Get-Content -LiteralPath $fallbackLog | Write-Output }
   throw "Case 3b packaged Crabot.exe did not record CRABOT_DATA_NOT_PRIVATE to $fallbackLog (exited=$($guiProc.HasExited))"
+ }
+ if ($matchedFailure.detail -notlike "*$emptyTarget*" -or $matchedFailure.detail -notmatch 'Authenticated Users|S-1-5-11') {
+  throw "Case 3b bootstrap.log detail did not identify unexpected broad ACL on $emptyTarget`: $($matchedFailure.detail)"
  }
  Start-Sleep -Seconds 1
  if (Test-Path -LiteralPath (Join-Path $emptyTarget 'data')) { throw 'Case 3b created data directory even though windowsRoot failed ACL check' }
  if (!(Test-RuleSidPresent $emptyTarget 'S-1-5-11')) { throw 'Case 3b mutated original directory permissions' }
- Write-Output "CRABOT_UI_CASE3B_BOOTSTRAP_LOG ok=true data_created=false"
+ Write-Output ("CRABOT_UI_CASE3B_BOOTSTRAP_LOG ok=true data_created=false detail=" + ($matchedFailure.detail -replace '\r?\n', ' '))
  Stop-OwnedCrabot $emptyTarget
+ Start-Sleep -Seconds 1
 
  # Case 6: remediate broad ACL, write data/sentinel.txt, silent overwrite install preserves sentinel
  & $icacls $emptyTarget /remove:g '*S-1-5-11' | Write-Output
@@ -411,7 +446,7 @@ try {
 
  $summary = @{
   windows_ui_install_dir_acceptance = $true
-  silent_drive_root_rejected = $true
+  silent_invalid_targets_rejected = $true
   ui_drive_root_blocked = $true
   ui_fat32_rejected = $true
   ui_unknown_nonempty_rejected = $true
