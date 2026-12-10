@@ -349,6 +349,26 @@ describe('Root explicit original-instance recovery integration', () => {
     expect(next.ledger.snapshot().commitments.map(row => row.commitment_id)).toEqual(['sibling-C'])
   })
 
+  it('preserves completed history through a compatible profile upgrade and the next boot', async () => {
+    const f = fixture();await f.recovery().recover(f.plan.account.uid, () => {})
+    const before = f.store.read('provision', f.plan.instance_id)!, proof = before.prior_boot_settlement
+    const file = path.join(f.config.directory, 'u' + f.plan.account.uid + '.json'), journalBytes = fs.readFileSync(file)
+    f.config.profile.core_wait_ms++
+    Object.assign(f.plan, installedExecutionInstancePlan(f.plan.account, f.config.profile))
+    f.store.commit([{ kind: 'provision', key: f.plan.instance_id, before, after: { ...before, profile_sha256: f.plan.profile_sha256 } }])
+    const calls = hooks.nativeExit.mock.calls.length
+    await expect(f.recovery().recover(f.plan.account.uid, () => {})).resolves.toEqual({ uid: f.plan.account.uid,
+      instance_id: f.plan.instance_id, settled: true, prepared: true })
+    const next = await nextBoot(f, 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', 'dddddddd-dddd-4ddd-8ddd-dddddddddddd')
+    await expect(next.recovery().recover(next.plan.account.uid, () => {})).resolves.toEqual({ uid: next.plan.account.uid,
+      instance_id: next.plan.instance_id, settled: true, prepared: true })
+    expect(next.store.read('provision', next.plan.instance_id)?.prior_boot_settlement).toEqual(proof)
+    expect(fs.readFileSync(file)).toEqual(journalBytes)
+    expect(hooks.nativeExit).toHaveBeenCalledTimes(calls)
+    expect(next.removed).toEqual([workId, auxiliaryId])
+    expect(next.ledger.snapshot().commitments.map(row => row.commitment_id)).toEqual(['sibling-C'])
+  })
+
   it.each(['object_user', 'native_exit', 'maintenance', 'expired'] as const)('preserves charged work and performs no removal for unverified %s', async fault => {
     const f = fixture();let current = true
     if (fault === 'object_user') f.actual.get(workId)!.Config.User = '0:0'

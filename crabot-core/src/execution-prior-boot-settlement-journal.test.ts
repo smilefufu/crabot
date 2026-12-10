@@ -222,20 +222,59 @@ describe('fixed bounded single-instance prior-boot settlement intent', () => {
   it('requires the exact completed SQL proof and captured result, including after a lost committed-file checkpoint', () => {
     const f = fixture();f.journal.write(f.record);const store = database(f)
     try {
-      expect(readExecutionPriorBootCompletion(store, uid, instanceId, f.journal)).toBeNull()
+      expect(readExecutionPriorBootCompletion(store, uid, instanceId, f.journal, f.record.current.origin.source.provision.profile_sha256)).toBeNull()
       complete(f, false)
-      expect(readExecutionPriorBootCompletion(store, uid, instanceId, f.journal)).toBeNull()
+      expect(readExecutionPriorBootCompletion(store, uid, instanceId, f.journal, f.record.current.origin.source.provision.profile_sha256)).toBeNull()
       const proof = executionPriorBootSettlementProof(f.record.current)
       store.commitAndConfirm(executionPriorBootSettlementChanges(f.record.current.origin.source, proof))
-      expect(readExecutionPriorBootCompletion(store, uid, instanceId, f.journal)?.proof).toEqual(proof)
-      expect(readExecutionPriorBootCompletionSource(store, uid, instanceId, f.journal)).toBe(oldBoot)
+      expect(readExecutionPriorBootCompletion(store, uid, instanceId, f.journal, f.record.current.origin.source.provision.profile_sha256)?.proof).toEqual(proof)
+      expect(readExecutionPriorBootCompletionSource(store, uid, instanceId, f.journal, f.record.current.origin.source.provision.profile_sha256)).toBe(oldBoot)
       const bytes = fs.readFileSync(path.join(f.sql, 'execution-state.sqlite'))
-      expect(readExecutionPriorBootCompletion(store, uid, instanceId, f.journal)?.attempt.origin.source.core).toEqual(f.record.current.origin.source.core)
+      expect(readExecutionPriorBootCompletion(store, uid, instanceId, f.journal, f.record.current.origin.source.provision.profile_sha256)?.attempt.origin.source.core).toEqual(f.record.current.origin.source.core)
       expect(fs.readFileSync(path.join(f.sql, 'execution-state.sqlite'))).toEqual(bytes)
     } finally { store.close() }
   })
 
-  it.each(['proof_hash', 'old_commitment', 'old_domain', 'old_lease'] as const)('retains unknown for inconsistent completed SQL: %s', fault => {
+  it('verifies original completion against the current trusted profile after an upgrade without rewriting history', () => {
+    const f = fixture();f.journal.write(f.record);const store = database(f)
+    try {
+      complete(f);const proof = executionPriorBootSettlementProof(f.record.current)
+      store.commitAndConfirm(executionPriorBootSettlementChanges(f.record.current.origin.source, proof))
+      const before = store.read('provision', instanceId)!, profile = '9'.repeat(64)
+      expect(before.profile_sha256).not.toBe(profile)
+      store.commit([{ kind: 'provision', key: instanceId, before, after: { ...before, profile_sha256: profile } }])
+      const bytes = fs.readFileSync(path.join(f.sql, 'execution-state.sqlite')), original = fs.readFileSync(f.file)
+      expect(readExecutionPriorBootCompletion(store, uid, instanceId, f.journal, profile)?.proof).toEqual(proof)
+      expect(readExecutionPriorBootCompletionSource(store, uid, instanceId, f.journal, profile)).toBe(oldBoot)
+      expect(fs.readFileSync(path.join(f.sql, 'execution-state.sqlite'))).toEqual(bytes)
+      expect(fs.readFileSync(f.file)).toEqual(original)
+    } finally { store.close() }
+  })
+
+  it.each(['7'.repeat(64), 'invalid', ''] as const)('rejects an unverified current profile for completed history: %s', profile => {
+    const f = fixture();f.journal.write(f.record);const store = database(f)
+    try {
+      complete(f);store.commitAndConfirm(executionPriorBootSettlementChanges(f.record.current.origin.source, executionPriorBootSettlementProof(f.record.current)))
+      const bytes = fs.readFileSync(path.join(f.sql, 'execution-state.sqlite'))
+      expect(() => readExecutionPriorBootCompletion(store, uid, instanceId, f.journal, profile)).toThrow('OUTCOME_UNKNOWN')
+      expect(fs.readFileSync(path.join(f.sql, 'execution-state.sqlite'))).toEqual(bytes)
+    } finally { store.close() }
+  })
+
+  it('still rejects changed original proof after the current profile has been verified', () => {
+    const f = fixture();f.journal.write(f.record);const store = database(f)
+    try {
+      complete(f);store.commitAndConfirm(executionPriorBootSettlementChanges(f.record.current.origin.source, executionPriorBootSettlementProof(f.record.current)))
+      const before = store.read('provision', instanceId)!, profile = '9'.repeat(64)
+      store.commit([{ kind: 'provision', key: instanceId, before, after: { ...before, profile_sha256: profile,
+        prior_boot_settlement: { ...before.prior_boot_settlement!, intent_sha256: '4'.repeat(64) } } }])
+      const bytes = fs.readFileSync(path.join(f.sql, 'execution-state.sqlite'))
+      expect(() => readExecutionPriorBootCompletion(store, uid, instanceId, f.journal, profile)).toThrow('OUTCOME_UNKNOWN')
+      expect(fs.readFileSync(path.join(f.sql, 'execution-state.sqlite'))).toEqual(bytes)
+    } finally { store.close() }
+  })
+
+  it.each(['proof_hash', 'old_commitment', 'old_domain', 'old_lease', 'binding', 'operation', 'profile'] as const)('retains unknown for inconsistent completed SQL: %s', fault => {
     const f = fixture();f.journal.write(f.record);const store = database(f)
     try {
       complete(f);store.commitAndConfirm(executionPriorBootSettlementChanges(f.record.current.origin.source, executionPriorBootSettlementProof(f.record.current)))
@@ -253,7 +292,13 @@ describe('fixed bounded single-instance prior-boot settlement intent', () => {
         const original = f.record.current.origin.source.work_slots[0], before = store.read('work_slot', original.baseline_id)!
         store.commit([{ kind: 'work_slot', key: before.baseline_id, before, after: { ...before, lease: original.lease } }])
       }
-      expect(() => readExecutionPriorBootCompletion(store, uid, instanceId, f.journal)).toThrow('OUTCOME_UNKNOWN')
+      if (fault === 'binding' || fault === 'operation' || fault === 'profile') {
+        const before = store.read('provision', instanceId)!
+        const changed = fault === 'binding' ? { binding_sha256: '4'.repeat(64) }
+          : fault === 'operation' ? { operation_id: '44444444-4444-4444-8444-444444444444' } : { profile_sha256: '4'.repeat(64) }
+        store.commit([{ kind: 'provision', key: instanceId, before, after: { ...before, ...changed } }])
+      }
+      expect(() => readExecutionPriorBootCompletion(store, uid, instanceId, f.journal, f.record.current.origin.source.provision.profile_sha256)).toThrow('OUTCOME_UNKNOWN')
     } finally { store.close() }
   })
 
@@ -266,7 +311,10 @@ describe('fixed bounded single-instance prior-boot settlement intent', () => {
       const startup = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', unit = 'crabot-core-' + startup.replace(/-/g, '') + '.service'
       const beforeCore = store.read('core', control.baseline_id)!, newLease = { ...f.record.current.origin.source.work_slots[0].lease!,
         lease_id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', domain_id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', commitment_id: 'new-C', execution_id: 'new-git' }
+      const beforeProvision = store.read('provision', instanceId)!, profile = '9'.repeat(64)
+      expect(beforeProvision.profile_sha256).not.toBe(profile)
       store.commit([
+        { kind: 'provision', key: instanceId, before: beforeProvision, after: { ...beforeProvision, profile_sha256: profile } },
         { kind: 'control_slot', key: control.baseline_id, before: control, after: { ...control, identity: nextIdentity } },
         { kind: 'work_slot', key: slot.baseline_id, before: slot, after: { ...slot, identity: nextIdentity, lease: newLease } },
         { kind: 'core', key: beforeCore.baseline_id, before: beforeCore, after: { ...beforeCore, phase: 'starting', launch: {
@@ -275,8 +323,8 @@ describe('fixed bounded single-instance prior-boot settlement intent', () => {
         { kind: 'commitment', key: 'new-C', before: null, after: { ...f.record.current.origin.source.commitments[0], commitment_id: 'new-C', execution_id: 'new-git' } },
       ])
       const bytes = fs.readFileSync(path.join(f.sql, 'execution-state.sqlite'))
-      expect(readExecutionPriorBootCompletion(store, uid, instanceId, f.journal)?.proof.operation_id).toBe(f.record.current.origin.operation_id)
-      expect(() => readExecutionPriorBootCompletionSource(store, uid, instanceId, f.journal)).toThrow('OUTCOME_UNKNOWN')
+      expect(readExecutionPriorBootCompletion(store, uid, instanceId, f.journal, profile)?.proof.operation_id).toBe(f.record.current.origin.operation_id)
+      expect(() => readExecutionPriorBootCompletionSource(store, uid, instanceId, f.journal, profile)).toThrow('OUTCOME_UNKNOWN')
       expect(fs.readFileSync(path.join(f.sql, 'execution-state.sqlite'))).toEqual(bytes)
     } finally { store.close() }
   })

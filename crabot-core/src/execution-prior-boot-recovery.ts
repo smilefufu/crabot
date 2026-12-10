@@ -77,10 +77,11 @@ export class ExecutionPriorBootInstanceRecovery {
       if (d.store.read('provision', plan.instance_id)?.prior_boot_settlement && !record) return unknown()
       if (record && ['committing', 'committed'].includes(record.current.phase)) {
         stage = 'verify_sql_outcome'
-        const completed = readExecutionPriorBootCompletion(d.store, uid, plan.instance_id, journal!)
+        const completed = readExecutionPriorBootCompletion(d.store, uid, plan.instance_id, journal!, plan.profile_sha256)
         if (!completed || completed.proof.operation_id !== record.current.origin.operation_id) return unknown()
         const changes = executionPriorBootSettlementChanges(completed.attempt.origin.source, completed.proof)
-        const exact = changes.every(row => isDeepStrictEqual(d.store.read(row.kind, row.key), row.after))
+        const exact = changes.every(row => isDeepStrictEqual(d.store.read(row.kind, row.key),
+          row.kind === 'provision' ? { ...row.after, profile_sha256: plan.profile_sha256 } : row.after))
         if (target.phase === 'applied' || exact || d.store.read('control_slot', plan.control_baseline_id)?.identity.boot_id === c.context.binding.boot_id) {
           stage = 'publish_memory';this.publishCompleted(completed)
           if (record.current.phase === 'committing') {

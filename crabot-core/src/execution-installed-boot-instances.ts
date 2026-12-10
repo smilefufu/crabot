@@ -109,7 +109,7 @@ function source(plan: LinuxExecutionInstancePlan, store: ExecutionPlatformState,
   const completedSource = () => {
     if (!store.read('provision', plan.instance_id)?.prior_boot_settlement) return null
     return readExecutionPriorBootCompletionSource(store, plan.account.uid, plan.instance_id,
-      new ExecutionPriorBootSettlementJournal(executionPriorBootSettlementsDirectory, plan.account.uid, input.assertOwner))
+      new ExecutionPriorBootSettlementJournal(executionPriorBootSettlementsDirectory, plan.account.uid, input.assertOwner), plan.profile_sha256)
   }
   let originalBoot = sourceBootId, settled = false
   const control = store.read('control_slot', plan.control_baseline_id)

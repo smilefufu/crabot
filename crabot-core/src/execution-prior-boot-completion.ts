@@ -8,10 +8,11 @@ import type { ExecutionPlatformState } from './execution-platform-state.js'
 type Store = Pick<ExecutionPlatformState, 'read' | 'list' | 'assertAvailable'>
 const unknown = (): never => { throw new ExecutionControlError('OUTCOME_UNKNOWN') }
 
-/** Verify the same completed history; later Core and work generations may exist and are never modified here. */
+/** Verify unchanged completed history against the Root-resolved profile; later Core and work generations are never modified here. */
 export function readExecutionPriorBootCompletion(store: Store, uid: number, instanceId: string,
-  journal: Pick<ExecutionPriorBootSettlementJournal, 'read'>) {
+  journal: Pick<ExecutionPriorBootSettlementJournal, 'read'>, profileSha256: string) {
   try {
+    if (typeof profileSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(profileSha256)) return unknown()
     store.assertAvailable()
     const provision = store.read('provision', instanceId)
     if (!provision?.prior_boot_settlement) return null
@@ -23,7 +24,7 @@ export function readExecutionPriorBootCompletion(store: Store, uid: number, inst
     if (candidates.length !== 1) return unknown()
     const attempt = candidates[0], source = attempt.origin.source, proof = executionPriorBootSettlementProof(attempt)
     if (attempt.origin.uid !== uid || source.control.instance_id !== instanceId || !isDeepStrictEqual(proof, provision.prior_boot_settlement)) return unknown()
-    const expected = { ...source.provision, prior_boot_settlement: proof }
+    const expected = { ...source.provision, profile_sha256: profileSha256, prior_boot_settlement: proof }
     if (Object.prototype.hasOwnProperty.call(provision, 'prepared_profile_sha256')) expected.prepared_profile_sha256 = provision.prepared_profile_sha256
     if (!isDeepStrictEqual(expected, provision)
       || source.commitments.some(row => store.read('commitment', row.commitment_id) !== null)
@@ -45,10 +46,11 @@ export function readExecutionPriorBootCompletion(store: Store, uid: number, inst
 
 /** Only the exact settled before-facility result can bridge an older original boot into ordinary facility verification. */
 export function readExecutionPriorBootCompletionSource(store: Store, uid: number, instanceId: string,
-  journal: Pick<ExecutionPriorBootSettlementJournal, 'read'>): string | null {
-  const completed = readExecutionPriorBootCompletion(store, uid, instanceId, journal)
+  journal: Pick<ExecutionPriorBootSettlementJournal, 'read'>, profileSha256: string): string | null {
+  const completed = readExecutionPriorBootCompletion(store, uid, instanceId, journal, profileSha256)
   if (!completed) return null
   const changes = executionPriorBootSettlementChanges(completed.attempt.origin.source, completed.proof)
-  if (changes.some(row => !isDeepStrictEqual(store.read(row.kind, row.key), row.after))) return unknown()
+  if (changes.some(row => !isDeepStrictEqual(store.read(row.kind, row.key),
+    row.kind === 'provision' ? { ...row.after, profile_sha256: profileSha256 } : row.after))) return unknown()
   return completed.attempt.origin.source.source_boot_id
 }
