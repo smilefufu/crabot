@@ -353,16 +353,28 @@ async function awaitWithinSendToWorkerDeadline<T>(
   }
 }
 
+const WORKER_STATE_RECENT_TURNS_LIMIT = 20
+
 async function workerState(harness: WorkerHarness, worker: LedgerWorker) {
   const mainline = worker.incarnations.filter((inc) => inc.forked_from === undefined).at(-1)
-  const [latestTurn, latestActivity, activeOperations, execution] = await Promise.all([
+  const listTurns = (harness as { listWorkerTurns?: (workerId: string) => Promise<Awaited<ReturnType<WorkerHarness['getWorkerTurn']>>[]> }).listWorkerTurns
+  const [latestTurn, allTurns, latestActivity, activeOperations, execution] = await Promise.all([
     harness.getWorkerTurn(worker.worker_id),
+    typeof listTurns === 'function' ? listTurns.call(harness, worker.worker_id) : undefined,
     mainline?.incarnation_id
       ? harness.getLatestWorkerActivity(worker.worker_id, mainline.incarnation_id)
       : undefined,
     harness.getWorkerControlOperations(worker.worker_id),
     harness.getWorkerExecutionObservation(worker.worker_id),
   ])
+  const recentTurns = allTurns
+    ? allTurns.slice(-WORKER_STATE_RECENT_TURNS_LIMIT).flatMap((turn) => (turn ? [{
+        turn_id: turn.turn_id,
+        incarnation_id: turn.incarnation_id,
+        completed_at: turn.completed_at,
+        disposition: turn.disposition,
+      }] : []))
+    : undefined
   return {
     worker_id: worker.worker_id,
     task: { status: worker.task.status },
@@ -393,6 +405,12 @@ async function workerState(harness: WorkerHarness, worker: LedgerWorker) {
         }
       : {}),
     ...(latestTurn ? { latest_turn: { turn_id: latestTurn.turn_id, disposition: latestTurn.disposition } } : {}),
+    ...(recentTurns
+      ? {
+          recent_turns: recentTurns,
+          ...(allTurns && allTurns.length > WORKER_STATE_RECENT_TURNS_LIMIT ? { total_turns: allTurns.length } : {}),
+        }
+      : {}),
     active_operations: activeOperations,
   }
 }
@@ -630,7 +648,7 @@ export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
 
   const getWorkerState = defineTool({
     name: 'get_worker_state',
-    description: '读取整体任务状态、父执行器状态、活动子任务与待交付通知。父级 idle 不代表整体停止；来源不可用时明确 unknown，不读取终端。',
+    description: '读取整体任务状态、父执行器状态、活动子任务、待交付通知与最近回合索引（recent_turns，可凭 turn_id 调 get_worker_turn 回查历史回合完整汇报）。父级 idle 不代表整体停止；来源不可用时明确 unknown，不读取终端。',
     inputSchema: {
       type: 'object',
       properties: { worker_id: { type: 'string', description: '目标执行器 id' } },

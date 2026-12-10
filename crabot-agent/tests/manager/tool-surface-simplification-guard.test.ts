@@ -99,7 +99,7 @@ function makeDeps(overrides: Partial<ToolFaceDeps> = {}): ToolFaceDeps {
 }
 
 describe('Guard 1: 双 Agent 工具面简装防退化守卫', () => {
-  it('锁定 NORMAL_MANAGER_CORE_NAMES 严格为 17 项且顺序不变（零核心膨胀）', () => {
+  it('锁定 NORMAL_MANAGER_CORE_NAMES 严格为 18 项且顺序不变（零核心膨胀）', () => {
     expect(NORMAL_MANAGER_CORE_NAMES).toEqual([
       'search_tools',
       'load_tool_family',
@@ -107,6 +107,7 @@ describe('Guard 1: 双 Agent 工具面简装防退化守卫', () => {
       'get_execution_capabilities',
       'send_message',
       'get_history',
+      'list_workers',
       'get_worker_state',
       'get_worker_activity',
       'send_to_worker',
@@ -119,10 +120,10 @@ describe('Guard 1: 双 Agent 工具面简装防退化守卫', () => {
       'change_workboard',
       'inspect_project_docs',
     ])
-    expect(NORMAL_MANAGER_CORE_NAMES).toHaveLength(17)
+    expect(NORMAL_MANAGER_CORE_NAMES).toHaveLength(18)
   })
 
-  it('全权限 Master 场景首轮工具仅含 17 核心，self-management 工具绝不预装且 schema 预算受控', () => {
+  it('全权限 Master 场景首轮工具仅含 18 核心，self-management 工具绝不预装且 schema 预算受控', () => {
     const faceState = createManagerToolFaceState()
     const externalMcp = [
       defineTool({

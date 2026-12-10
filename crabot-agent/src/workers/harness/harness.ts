@@ -4284,6 +4284,10 @@ export class WorkerHarness {
     return this.turnStore.get(workerId, turnId)
   }
 
+  async listWorkerTurns(workerId: string): Promise<StoredWorkerTurn[]> {
+    return this.turnStore.list(workerId)
+  }
+
   async getLatestWorkerActivity(workerId: string, incarnationId: IncarnationId): Promise<WorkerActivity | undefined> {
     const latest = (await this.nativeActivityStore.activities(workerId, incarnationId)).at(-1)
     return latest && projectWorkerActivity([latest], 'all', { worker_id: workerId, incarnation_id: incarnationId })[0]

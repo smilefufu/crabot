@@ -10,10 +10,15 @@ import {
 import {
   ContextManager,
   CompactionFailedError,
+  MANAGER_SUMMARY_MESSAGE_PREFIX,
+  MANAGER_SUMMARY_RECALL_HINT,
   createBuiltinCompactionProfile,
   createManagerCompactionProfile,
+  formatCompactionSummaryMessage,
+  parseCompactionSummaryMessage,
   type CompactionState,
 } from '../../src/engine/context-manager'
+import { HttpResponseError } from '../../src/engine/retry-utils'
 import type { LLMAdapter, LLMStreamParams } from '../../src/engine/llm-adapter'
 
 describe('shared continuity rules', () => {
@@ -1686,5 +1691,159 @@ describe('layered compaction v2 extensions', () => {
     expect(secondPrompt).not.toContain('OLD_RULE')
     expect(secondPrompt).not.toContain('MID_RULE')
     expect(second.state.keyDirectiveExcerpts?.map(e => e.text)).toEqual([d3.content])
+  })
+
+  it('D7a: strips timed event envelope headers in Manager D2a slimming and human directive extraction, retaining turn_id', async () => {
+    const cm = new ContextManager({ maxContextTokens: 40_000 })
+    const envelope = (body: string, ts = '2026-12-10T00:00:00+08:00') =>
+      `[event received_at="${ts}" timezone="Asia/Shanghai"]\n[event occurred_at="2026-12-09T16:00:00.000Z"]\n${body}`
+    const wrappedHumanFlush = createUserMessage(
+      envelope('[补齐:群聊注意力放行期间累积的人类消息]\n请保持端口 29001 并先跑测试', '2026-12-10T00:01:00+08:00'),
+    )
+    const wrappedTurnCompleted = createUserMessage(
+      envelope(`<crabot-event class="content" kind="turn_completed" worker_id="w-env-1" seq="4" detail=${JSON.stringify({ turn_id: 'turn-xyz-99', incarnation_id: 'inc-1' })}>\nworker 最后说:\n${'report '.repeat(9000)}\n</crabot-event>`),
+    )
+    const wrappedActivity = createUserMessage(
+      envelope(`<crabot-event class="content" kind="activity_available" worker_id="w-env-1" seq="3">\nworker 最后说:\n${'progress '.repeat(9000)}\n</crabot-event>`),
+    )
+    const wrappedReview = createUserMessage(
+      envelope(`[后台派工复核结果]\n${JSON.stringify({ review_id: 'rev-env-1', outcome: 'allowed', review_status: 'settled', pad: 'p'.repeat(40_000) })}`),
+    )
+    const padA = createAssistantMessage([{ type: 'tool_use', id: 'pad-env', name: 'get_worker_state', input: { worker_id: 'w-2' } }], 'tool_use')
+    const padR = createToolResultMessage('pad-env', 'P'.repeat(24_000), false)
+    const endA = createAssistantMessage([{ type: 'text', text: 'ack' }], 'end_turn')
+
+    const { adapter } = scriptedAdapter(() => ({ text: 'unused' }))
+    const res = await cm.compactIncrementally({
+      state: {
+        protectedHead: [],
+        history: [wrappedHumanFlush, wrappedTurnCompleted, wrappedActivity, wrappedReview, padA, padR, endA],
+        protectedTail: [],
+      },
+      profile: createManagerCompactionProfile(),
+      target: { kind: 'fit_hard_cap', hardCapTokens: 32_000 },
+      adapter,
+      model: 'test',
+    })
+
+    expect(res.batchesApplied).toBe(1)
+    expect(res.consumedMessages).toBe(0)
+    expect(res.prunedToolResults).toBe(3)
+    expect(res.state.history[0]).toEqual(wrappedHumanFlush)
+    expect((res.state.history[1] as { content: string }).content).toContain('[旧执行器事件已瘦身（kind=turn_completed, worker_id=w-env-1, turn_id=turn-xyz-99, seq=4')
+    expect((res.state.history[2] as { content: string }).content).toContain('[旧执行器事件已瘦身（kind=activity_available, worker_id=w-env-1, seq=3')
+    expect((res.state.history[3] as { content: string }).content).toContain('[旧派工复核事件已瘦身（后台派工复核结果')
+
+    // Folding wrappedHumanFlush extracts clean directive without duplicated [event ...] header lines
+    const { adapter: foldAdapter } = scriptedAdapter(() => ({ text: 'summary' }))
+    const folded = await cm.compactIncrementally({
+      state: {
+        protectedHead: [],
+        history: [
+          wrappedHumanFlush,
+          createAssistantMessage([{ type: 'text', text: '过程日志 '.repeat(400) }], 'end_turn'),
+          createUserMessage('最新指令'),
+        ],
+        protectedTail: [],
+      },
+      profile: createManagerCompactionProfile({ preferredKeepRecent: 1 }),
+      target: { kind: 'preserve_recent' },
+      adapter: foldAdapter,
+      model: 'test',
+    })
+    expect(folded.failedReason).toBeUndefined()
+    expect(folded.state.keyDirectiveExcerpts?.[0].text).toBe(
+      '[补齐:群聊注意力放行期间累积的人类消息]\n请保持端口 29001 并先跑测试',
+    )
+  })
+
+  it('D7d: gives get_worker_turn 3000-char summary input budget while other tools stay 1500, and round-trips dual recall hint', async () => {
+    const cm = new ContextManager({ maxContextTokens: 200_000 })
+    const turnBody = 'TURN_HEAD_' + 'a'.repeat(1100) + '_TURN_UNIQUE_MID_' + 'm'.repeat(2500) + '_TURN_TAIL_' + 'z'.repeat(1100)
+    const actBody = 'ACT_HEAD_' + 'b'.repeat(900) + '_ACT_OMIT_' + 'n'.repeat(2500) + '_ACT_TAIL_' + 'w'.repeat(900)
+    const messages: EngineMessage[] = [
+      createAssistantMessage([
+        { type: 'tool_use', id: 'tu-turn', name: 'get_worker_turn', input: { worker_id: 'w-1', turn_id: 'turn-1' } },
+        { type: 'tool_use', id: 'tu-act', name: 'get_worker_activity', input: { worker_id: 'w-1' } },
+      ], 'tool_use'),
+      {
+        id: 'tr-1',
+        role: 'user',
+        timestamp: Date.now(),
+        toolResults: [
+          { tool_use_id: 'tu-turn', content: turnBody, is_error: false },
+          { tool_use_id: 'tu-act', content: actBody, is_error: false },
+        ],
+      },
+      createAssistantMessage([{ type: 'text', text: 'recorded' }], 'end_turn'),
+    ]
+    const { adapter, calls } = scriptedAdapter(() => ({ text: '产物与证据:\n- w-1 / turn-1: P99=412ms' }))
+    const profile = createManagerCompactionProfile({ preferredKeepRecent: 1 })
+    expect(profile.summarySystemPrompt).toContain('worker_id')
+    expect(profile.summarySystemPrompt).toContain('turn_id')
+    expect(MANAGER_SUMMARY_RECALL_HINT).toContain('get_history')
+    expect(MANAGER_SUMMARY_RECALL_HINT).toContain('list_workers')
+    expect(MANAGER_SUMMARY_RECALL_HINT).toContain('get_worker_state')
+    expect(MANAGER_SUMMARY_RECALL_HINT).toContain('get_worker_turn')
+
+    const res = await cm.compactIncrementally({
+      state: { protectedHead: [], history: messages, protectedTail: [] },
+      profile,
+      target: { kind: 'preserve_recent' },
+      adapter,
+      model: 'test',
+    })
+    expect(res.failedReason).toBeUndefined()
+    const summaryPrompt = promptText(calls[0])
+    expect(summaryPrompt).toContain('_TURN_UNIQUE_MID_') // present within 3000-char head (around idx 1110..1127)
+    expect(summaryPrompt).not.toContain('_ACT_OMIT_') // cut out by 1500-char limit (idx ~910 > 750 head)
+
+    const formatted = formatCompactionSummaryMessage({
+      prefix: MANAGER_SUMMARY_MESSAGE_PREFIX,
+      summary: 'summary body',
+      foldedThroughTimestamp: Date.UTC(2026, 11, 10, 0, 0, 0),
+      summaryRecallHint: MANAGER_SUMMARY_RECALL_HINT,
+      keyDirectiveExcerpts: [{ timestamp: Date.UTC(2026, 11, 9, 23, 0, 0), text: '规则A' }],
+    })
+    const parsed = parseCompactionSummaryMessage(formatted, MANAGER_SUMMARY_MESSAGE_PREFIX)
+    expect(parsed.previousSummary).toBe('summary body')
+    expect(parsed.foldedThroughTimestamp).toBeDefined()
+    expect(parsed.keyDirectiveExcerpts?.map(e => e.text)).toEqual(['规则A'])
+  })
+
+  it('D7e: shrinks summary batch via shrinkCandidate on token-budget 400 HttpResponseError and succeeds across smaller batches', async () => {
+    const cm = new ContextManager({ maxContextTokens: 200_000 })
+    const messages: EngineMessage[] = []
+    for (let i = 0; i < 16; i++) {
+      messages.push(createUserMessage(`U${i}: ` + 'u'.repeat(3000)))
+      messages.push(createAssistantMessage([{ type: 'text', text: `A${i}: ` + 'a'.repeat(3000) }], 'end_turn'))
+    }
+    const maxPromptCharsForMockUpstream = 28_000
+    let simulatedBudgetFailures = 0
+    const { adapter, calls } = scriptedAdapter((params, idx) => {
+      const prompt = promptText(params)
+      if (prompt.length > maxPromptCharsForMockUpstream) {
+        simulatedBudgetFailures++
+        throw new HttpResponseError(
+          400,
+          JSON.stringify({ error: { message: 'Rendered input exceeds the validated 507904-token budget', type: 'invalid_request_error' } }),
+          'openai-adapter',
+        )
+      }
+      return { text: `rolled-summary-${idx}` }
+    })
+
+    const res = await cm.compactIncrementally({
+      state: { protectedHead: [], history: messages, protectedTail: [] },
+      profile: createManagerCompactionProfile({ preferredKeepRecent: 4 }),
+      target: { kind: 'fit_hard_cap', hardCapTokens: 10_000 },
+      adapter,
+      model: 'test',
+    })
+
+    expect(res.failedReason).toBeUndefined()
+    expect(simulatedBudgetFailures).toBeGreaterThanOrEqual(1)
+    expect(res.batchesApplied).toBeGreaterThanOrEqual(2)
+    expect(calls.length).toBeGreaterThanOrEqual(res.batchesApplied + 1)
   })
 })

@@ -14,7 +14,6 @@ export const TOOL_SEARCH_QUERIES: ReadonlyArray<readonly [string, string, string
   ['request_worker_interrupt', '中断执行器当前回合', 'interrupt worker current turn'],
   ['request_worker_stop', '停止执行器任务', 'stop worker task'],
   ['respond_to_worker_ui', '回应执行器界面确认', 'respond to worker dialog'],
-  ['list_workers', '列出当前会话执行器', 'list workers in this session'],
   ['list_worker_subagents', '直接子任务列表', 'list worker subagents'],
   ['get_worker_subagent_detail', '子任务详情', 'subagent detail'],
   ['get_worker_subagent_trace', '子任务记录', 'subagent trace'],
