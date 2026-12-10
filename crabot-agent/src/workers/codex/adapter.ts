@@ -9,6 +9,7 @@ import { prepareManagedCodexConfiguration } from './managed-configuration.js'
 import { openManagedCodexWorkerSession, type ManagedCodexWorkerSession } from './managed-worker-session.js'
 import type { AgentManagedCodexRpc } from './managed-session-client.js'
 import { openManagedNativeFile, withManagedNativeDirectory } from '../provision/managed-native-files.js'
+import { ManagedRolloutReadUnavailable, readManagedRolloutTrace } from './managed-rollout-reader.js'
 import type { ExecutionWorkerRuntimeBinding } from 'crabot-shared/dist/execution-terminal.js'
 import { isStandardComputerUse } from '../../agent/computer-use-owner.js'
 /**
@@ -354,15 +355,13 @@ function managedNativeScope(runtime: Runtime): ManagedNativeScope | undefined {
   }
 }
 
-async function readManagedRollout(scope: ManagedNativeScope, file: string, firstLine = false): Promise<string> {
+async function readManagedRolloutHeader(scope: ManagedNativeScope, file: string): Promise<string> {
   const handle = await openManagedNativeFile(scope.root, scope.binding, file)
   try {
     const size = (await handle.stat()).size
-    const maximum = firstLine ? 256 * 1024 : 16 * 1024 * 1024
-    if (!firstLine && size > maximum) throw new Error('受管 Codex 会话记录超出读取上限。')
-    const bytes = Buffer.alloc(Math.min(size, maximum))
+    const bytes = Buffer.alloc(Math.min(size, 256 * 1024))
     const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0)
-    const end = firstLine ? bytes.subarray(0, bytesRead).indexOf(0x0a) : bytesRead
+    const end = bytes.subarray(0, bytesRead).indexOf(0x0a)
     return end < 0 ? '' : bytes.subarray(0, end).toString('utf8')
   } finally {
     await handle.close()
@@ -492,7 +491,7 @@ async function readSessionIdFromRolloutContent(
 ): Promise<string | undefined> {
   let raw: string
   try {
-    raw = scope ? await readManagedRollout(scope, path, true) : await fs.readFile(path, 'utf-8')
+    raw = scope ? await readManagedRolloutHeader(scope, path) : await fs.readFile(path, 'utf-8')
   } catch (err) {
     if (throwOnAccessError && (err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
     return undefined
@@ -2235,11 +2234,11 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     nextCursor: TraceCursor
     unavailableReason?: string
   }> {
-    const { sourceAvailable, events, nextCursor } = await this.readTraceWindow(h, cursor)
+    const { sourceAvailable, events, nextCursor, unavailableReason } = await this.readTraceWindow(h, cursor)
     return {
       events,
       nextCursor,
-      ...(sourceAvailable ? {} : { unavailableReason: 'Codex native rollout is unavailable' }),
+      ...(sourceAvailable ? {} : { unavailableReason: unavailableReason ?? 'Codex native rollout is unavailable' }),
     }
   }
 
@@ -2278,7 +2277,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
   private async readTraceWindow(
     h: IncarnationHandle,
     cursor?: TraceCursor,
-  ): Promise<{ sourceAvailable: boolean; events: NormalizedTraceEvent[]; nextCursor: TraceCursor }> {
+  ): Promise<{ sourceAvailable: boolean; events: NormalizedTraceEvent[]; nextCursor: TraceCursor; unavailableReason?: string }> {
     // 四轮 review 修复:以前只能对本进程内常驻的化身调用(rolloutPath 只存在于内存
     // runtime)。ensureRuntime 现在从 meta 的 session_discovery + workspace_root(本轮新增
     // 持久化)重新推导出 rolloutPath(见 findRolloutFileBySessionId),readTrace 因此也能在
@@ -2321,21 +2320,23 @@ export class CodexWorkerAdapter implements WorkerAdapter {
 
     let raw: string
     try {
+      if (scope) {
+        const result = await readManagedRolloutTrace(
+          () => openManagedNativeFile(scope.root, scope.binding, filePath), h.session_ref, cursor,
+          normalizeRolloutLine, () => !this.closing,
+        )
+        const runtime = this.runtimes.get(instanceKey(h))
+        if (runtime?.managedSession && !this.closing && runtime.controlState.kind !== 'exited') this.startNativeTraceWatch(runtime, h)
+        return { sourceAvailable: true, ...result }
+      }
       raw = historical ? await readNativeHistoryText(historical, filePath)
-        : scope ? await readManagedRollout(scope, filePath) : await fs.readFile(filePath, 'utf-8')
+        : await fs.readFile(filePath, 'utf-8')
     } catch (err) {
+      if (err instanceof ManagedRolloutReadUnavailable) {
+        return { sourceAvailable: false, events: [], nextCursor: cursor ?? { offset: 0 }, unavailableReason: err.message }
+      }
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { sourceAvailable: false, events: [], nextCursor: cursor ?? { offset: 0 } }
       throw err
-    }
-
-    if (scope) {
-      let first: { type?: unknown; payload?: { id?: unknown; session_id?: unknown } } | undefined
-      try { first = JSON.parse(raw.split('\n', 1)[0]) } catch { /* An incomplete or replaced source is not native evidence. */ }
-      if (first?.type !== 'session_meta' || (first.payload?.session_id ?? first.payload?.id) !== h.session_ref) {
-        throw new Error('无法核对原受管 Codex 的会话记录。')
-      }
-      const runtime = this.runtimes.get(instanceKey(h))
-      if (runtime?.managedSession && !this.closing && runtime.controlState.kind !== 'exited') this.startNativeTraceWatch(runtime, h)
     }
 
     // 半行纪律(对齐 cli-events.ts watch()):trace(rollout)文件由 codex 持续追加、这里懒

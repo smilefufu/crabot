@@ -103,6 +103,47 @@ describe('Codex adapter original managed App Server session', () => {
     expect(h.session_ref).toBe(session.thread_id); expect(session.close).not.toHaveBeenCalled()
   })
 
+  it('reads text after a legitimate large image tool result without transporting the image detail', async () => {
+    const h = await adapter.spawn(spec), before = await meta(root, h)
+    const image = { type: 'input_image', image_url: 'data:image/png;base64,' + 'A'.repeat(11_177_036) }
+    const tool = JSON.stringify({ timestamp: '2026-12-11T00:00:00.000Z', type: 'response_item',
+      payload: { type: 'function_call_output', call_id: 'original-mcp-call', output: [image, image] } }) + '\n'
+    const text = '图片后的完整答复 🐈'.repeat(400)
+    const file = await rollout(session.thread_id, record(session.thread_id) + tool + message(text))
+    expect((await fs.stat(file)).size).toBeGreaterThan(16 * 1024 * 1024)
+    const trace = await adapter.readTrace(h)
+    expect(trace.unavailableReason).toBeUndefined()
+    expect(trace.nextCursor).toEqual({ offset: 3 })
+    expect(trace.events[1]).toMatchObject({ kind: 'tool_result', source_offset: 1, summary: expect.stringContaining('原生记录保留') })
+    expect(trace.events[1].detail).toBeUndefined()
+    expect(trace.events[2]).toMatchObject({ kind: 'message', role: 'assistant', source_offset: 2,
+      detail: { content: [{ type: 'output_text', text }] } })
+    expect(Buffer.byteLength(JSON.stringify(trace))).toBeLessThan(128 * 1024)
+    expect(await meta(root, h)).toEqual(before)
+    expect(session.submit).toHaveBeenCalledTimes(1); expect(session.close).not.toHaveBeenCalled()
+    expect(changed).not.toHaveBeenCalled(); expect(host).not.toHaveBeenCalled()
+  })
+
+  it('keeps the caller cursor and business state when complete assistant text exceeds observation capacity', async () => {
+    const h = await adapter.spawn(spec), before = await meta(root, h)
+    await rollout(session.thread_id, record(session.thread_id) + message('A'.repeat(16 * 1024 * 1024)))
+    expect(await adapter.readTrace(h, { offset: 1 })).toMatchObject({
+      events: [], nextCursor: { offset: 1 }, unavailableReason: expect.stringContaining('返回预算'),
+    })
+    expect(await meta(root, h)).toEqual(before)
+    expect(session.submit).toHaveBeenCalledTimes(1); expect(session.close).not.toHaveBeenCalled()
+    expect(changed).not.toHaveBeenCalled()
+  })
+
+  it('does not reset a consumed cursor when the original record has become shorter', async () => {
+    const h = await adapter.spawn(spec)
+    await rollout(session.thread_id, record(session.thread_id) + message('remaining text'))
+    expect(await adapter.readTrace(h, { offset: 4 })).toMatchObject({
+      events: [], nextCursor: { offset: 4 }, unavailableReason: expect.stringContaining('短于'),
+    })
+    expect(session.close).not.toHaveBeenCalled(); expect(changed).not.toHaveBeenCalled()
+  })
+
   it('does not trust a matching filename whose native first line belongs to another thread', async () => {
     const h = await adapter.spawn(spec), other = randomUUID()
     await rollout(session.thread_id, record(other) + message('wrong native text'))
