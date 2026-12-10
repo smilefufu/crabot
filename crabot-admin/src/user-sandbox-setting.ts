@@ -2,44 +2,11 @@ import { randomUUID } from 'node:crypto'
 import { RuntimeRpcError } from 'crabot-shared'
 import {
   isSetUserSandboxPreferenceRequest,
-  type SetUserSandboxPreferenceRequest,
   type SetUserSandboxPreferenceResult,
 } from 'crabot-shared/dist/execution-protection-status.js'
-
-type Policy = SetUserSandboxPreferenceRequest['desired_policy']
-
-interface VerifiedUserSandboxSetting {
-  installation_id: string
-  owner: string
-  desired_policy: Policy
-  running_policy: Policy
-  settings_revision: number
-}
-
-interface UserSandboxChange {
-  challenge_id: string
-  expires_at: number
-  installation_id: string
-  owner: string
-  admin_runtime_id: string
-  human_session: string
-  desired_policy: Policy
-  expected_revision: number
-}
-
-interface UserSandboxOwnerConfirmation {
-  challenge_id: string
-  receipt: string
-}
-
-/** Only a qualified local platform service can supply this authority. */
-export interface UserSandboxSettingAuthority {
-  read(): Promise<VerifiedUserSandboxSetting>
-  confirmDisable(change: Readonly<UserSandboxChange>, signal: AbortSignal): Promise<UserSandboxOwnerConfirmation>
-  /** The native store checks the original scope and revision and consumes an off receipt with the write. */
-  save(change: Readonly<UserSandboxChange>, confirmation: UserSandboxOwnerConfirmation | undefined,
-    signal: AbortSignal): Promise<VerifiedUserSandboxSetting>
-}
+import type { UserSandboxChange, UserSandboxOwnerConfirmation, UserSandboxSettingAuthority,
+  VerifiedUserSandboxSetting } from 'crabot-shared/dist/user-sandbox-setting.js'
+export type { UserSandboxSettingAuthority } from 'crabot-shared/dist/user-sandbox-setting.js'
 
 interface HumanSandboxSettingContext {
   admin_runtime_id: string

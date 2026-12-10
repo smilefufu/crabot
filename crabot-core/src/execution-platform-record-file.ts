@@ -24,6 +24,16 @@ export class ExecutionPlatformRecordFile<T> {
     return actual.record
   }
 
+  /** A new sole writer must confirm a published record before accepting an earlier unknown write. */
+  confirmDurable(): T | null {
+    if (this.read() === null) return null
+    const actual = this.load(true)
+    if (actual.identity !== this.current!.identity || actual.sha256 !== this.current!.sha256) this.invalid()
+    const parent = fs.openSync(path.dirname(this.file), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW)
+    try { fs.fsyncSync(parent) } finally { fs.closeSync(parent) }
+    return this.read()
+  }
+
   write(value: T, validate?: (previous: T | null, next: T) => void): void {
     this.assertOwner()
     const previous = this.read(), next = this.decode(value)
@@ -59,7 +69,7 @@ export class ExecutionPlatformRecordFile<T> {
     }
   }
 
-  private load() {
+  private load(sync = false) {
     this.verifyParent()
     const fd = fs.openSync(this.file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
     try {
@@ -70,7 +80,9 @@ export class ExecutionPlatformRecordFile<T> {
       while (size < bytes.length && (n = fs.readSync(fd, bytes, size, bytes.length - size, null)) > 0) size += n
       if (size > this.maximum) this.invalid()
       const content = bytes.subarray(0, size)
-      return { record: this.decode(JSON.parse(content.toString('utf8'))), identity: [info.dev, info.ino].join(':'),
+      const record = this.decode(JSON.parse(content.toString('utf8')))
+      if (sync) fs.fsyncSync(fd)
+      return { record, identity: [info.dev, info.ino].join(':'),
         sha256: createHash('sha256').update(content).digest('hex') }
     } finally { fs.closeSync(fd) }
   }
