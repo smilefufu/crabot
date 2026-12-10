@@ -1,0 +1,16 @@
+.managed-codex-approval { margin: 20px 0; }
+.managed-codex-approval p { margin: 0 0 12px; line-height: 1.6; }
+.managed-codex-approval pre {
+  padding: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 240px;
+  overflow: auto;
+  font: 13px/1.6 var(--font-mono);
+}
+.managed-codex-approval__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.managed-codex-approval__hint { color: var(--text-primary); font-size: 12px; }
+.managed-codex-approval__actions a { color: var(--primary-light); }
+.managed-codex-approval__outcome { margin-bottom: 16px; }
