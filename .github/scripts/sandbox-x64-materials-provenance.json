@@ -1,0 +1,13 @@
+{
+  "original_qualification": "linux-arm64-p127-persistent-material-diagnostics-and-repair-20261210.json",
+  "original_sources": {
+    "material-guest.py": "e6da30ca9684c97f9e930e33e1e23ed9ad4b4ebe2f96270f1ce06f0ec7a0e881",
+    "mutator.py": "9251cdb72d44a5aa12f780ba570c823c94745fa7fb6e0ec1d6d30283a63099c7"
+  },
+  "adaptation": "Fresh native x64 same exact qualified archive. Two original exact-byte material mismatches and documented explicit facility repair, sequential across four actual boots. Preserve original hash/inode/UID/mode and all other material/database bytes, exact diagnostics and no automatic instance start; after each explicit repair run two real dual-Git/reuse/durable-delivery rounds, then normal stop.",
+  "package_source_run": 48532437798,
+  "package_sha256": "66b725250cf522dbe74bd856acef3ce3fa3a6f316d5822da5484e87875c983b6",
+  "product_changes": false,
+  "old_business_replay": false,
+  "disk_quota_or_storage_migration": false
+}
