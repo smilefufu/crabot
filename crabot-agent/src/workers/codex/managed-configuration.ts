@@ -3,7 +3,7 @@ import path from 'node:path'
 import { parse, stringify } from 'smol-toml'
 import { RuntimeRpcError } from 'crabot-shared'
 import { CODEX_ADMIN_PROVIDER_KEY_ENV, managedProviderHostname } from 'crabot-shared/dist/agent-worker-terminal.js'
-import { isExecutionWorkerRuntimeBinding } from 'crabot-shared/dist/execution-terminal.js'
+import { isExecutionWorkerRuntimeBinding, type ExecutionWorkerRuntimeBinding } from 'crabot-shared/dist/execution-terminal.js'
 import { getAgentDataDir } from '../../core/data-paths.js'
 import { bindExecutionTaskWorkspace } from '../../engine/execution-task-workspace.js'
 import { verifyPrivateNativeRuntime } from '../provision/native-runtime.js'
@@ -18,7 +18,8 @@ const isMissing = (error: unknown) => (error as NodeJS.ErrnoException).code === 
 const table = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value)
   ? value as Record<string, unknown> : {}
 
-export async function prepareManagedCodexConfiguration(spec: Pick<SpawnSpec, 'worker_id' | 'incarnation_id' | 'workspace' | 'connection_env'>) {
+export async function prepareManagedCodexConfiguration(spec: Pick<SpawnSpec, 'worker_id' | 'incarnation_id' | 'workspace' | 'connection_env'>,
+  expected?: Readonly<ExecutionWorkerRuntimeBinding>) {
   const { worker_id, incarnation_id, workspace, connection_env } = spec
   const agentData = getAgentDataDir()
   const root = workspace.runtime_root
@@ -62,6 +63,7 @@ export async function prepareManagedCodexConfiguration(spec: Pick<SpawnSpec, 'wo
     const original = await fs.lstat(root, { bigint: true })
     binding = Object.freeze({ device: String(original.dev), inode: String(original.ino) })
     if (!isExecutionWorkerRuntimeBinding(binding)) throw runtimeUnavailable()
+    if (expected && (expected.device !== binding.device || expected.inode !== binding.inode)) throw runtimeUnavailable()
     await withManagedNativeDirectory(root, binding, root, async directory => {
       try { await fs.mkdir(path.join(directory, '.codex'), { mode: 0o700 }) }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }

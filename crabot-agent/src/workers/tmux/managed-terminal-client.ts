@@ -1,13 +1,9 @@
-import * as fs from 'node:fs/promises'
-import path from 'node:path'
 import { RuntimeRpcError } from 'crabot-shared'
 import type { AgentWorkerTerminalCommand, AgentWorkerTerminalRequest, AgentWorkerTerminalResult } from 'crabot-shared/dist/agent-worker-terminal.js'
-import { isExecutionWorkerRuntimeBinding, parseExecutionTerminalResponse, type ExecutionTerminalResponse, type ExecutionWorkerRuntimeBinding } from 'crabot-shared/dist/execution-terminal.js'
+import { parseExecutionTerminalResponse, type ExecutionTerminalResponse, type ExecutionWorkerRuntimeBinding } from 'crabot-shared/dist/execution-terminal.js'
 import type { PasteReadiness } from './control-monitor.js'
 import type { PaneSnapshot } from './driver.js'
-import { getDataRootDir } from '../../core/data-paths.js'
-import { bindExecutionTaskWorkspace } from '../../engine/execution-task-workspace.js'
-import { verifyPrivateNativeRuntime } from '../provision/native-runtime.js'
+import { bindManagedWorkerDirectories } from '../provision/managed-worker-directories.js'
 import type { Workspace } from '../types.js'
 
 export type AgentWorkerTerminalRpc = (request: AgentWorkerTerminalRequest) => Promise<AgentWorkerTerminalResult>
@@ -29,7 +25,6 @@ export interface ManagedWorkerTerminal {
   close(): Promise<void>
 }
 
-const unverified = () => new RuntimeRpcError('FORBIDDEN', '无法核对原 Worker 的工作区及私有运行目录。')
 const unknown = () => new RuntimeRpcError('OUTCOME_UNKNOWN', '工作域终端的结果无法核验。')
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
 
@@ -37,17 +32,7 @@ export async function openManagedWorkerTerminal(rpc: AgentWorkerTerminalRpc, lau
   verify: () => Promise<void>): Promise<ManagedWorkerTerminal> {
   await verify()
   const { worker_id, workspace, incarnation_id, executor, args, env, provider_hostname } = launch
-  const uid = process.getuid?.()
-  if (process.platform !== 'linux' || !uid || workspace.workspace_id !== 'default' || !workspace.runtime_root
-    || workspace.runtime_root !== path.join(getDataRootDir(), 'agent', 'worker-runtime', worker_id)) throw unverified()
-  const task_workspace = await bindExecutionTaskWorkspace(workspace.root, worker_id)
-  await verifyPrivateNativeRuntime(workspace)
-  const runtime = await fs.lstat(workspace.runtime_root, { bigint: true })
-  if (!runtime.isDirectory() || (runtime.mode & 0o7777n) !== 0o700n || runtime.uid !== BigInt(uid)) throw unverified()
-  const worker_runtime = Object.freeze({ device: String(runtime.dev), inode: String(runtime.ino) })
-  if (!isExecutionWorkerRuntimeBinding(worker_runtime)) throw unverified()
-  const expected = launch.expected_worker_runtime
-  if (expected && (expected.device !== worker_runtime.device || expected.inode !== worker_runtime.inode)) throw unverified()
+  const { task_workspace, worker_runtime } = await bindManagedWorkerDirectories(worker_id, workspace, launch.expected_worker_runtime)
   await verify()
   const opened = await rpc({ operation: 'open', incarnation_id, executor, args, env, task_workspace, worker_runtime,
     ...(provider_hostname === undefined ? {} : { provider_hostname }) })
