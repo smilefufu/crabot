@@ -119,9 +119,11 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=oneshot
+Type=exec
 ExecStart=/usr/bin/python3 -I -B /var/lib/crabot-x64-qualification/guest.py
-TimeoutStartSec=1800
+TimeoutStartSec=30
+RuntimeMaxSec=1800
+TimeoutStopSec=15
 
 [Install]
 WantedBy=multi-user.target

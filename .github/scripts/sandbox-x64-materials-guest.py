@@ -101,8 +101,11 @@ def repair(proof):
     save('material-refusal-' + material, {'material': material, 'boot_unit': boot, 'fixed_services': services,
         'other_original_bytes_preserved': True, 'Core_idle_and_work_zero': True, 'journal': journal,
         'administrator_status_exit': diagnostic.returncode, 'exact_log_and_explicit_retry_hint': True})
-    wait_for(lambda: subprocess.check_output(['/usr/bin/systemctl', 'show', '--property=SystemState', '--value'],
-        text=True, timeout=8).strip() in ('running', 'degraded'), 'OS boot finished before explicit repair', 60, .5)
+    def manager_ready():
+        current = subprocess.check_output(['/usr/bin/systemctl', 'show', '--property=SystemState', '--value'],
+                                          text=True, timeout=8).strip()
+        return current if current in ('running', 'degraded') else None
+    manager_state = wait_for(manager_ready, 'OS boot finished before explicit repair', 60, .5)
     original = (HERE / (material + '.original')).read_bytes()
     assert len(original) == proof['original_bytes'] and hashlib.sha256(original).hexdigest() == proof['original_sha256'][material]
     identity = lambda st: [st.st_dev, st.st_ino, st.st_uid, st.st_gid, st.st_mode]
@@ -125,6 +128,7 @@ def repair(proof):
     assert not inventory()
     save('material-repaired-' + material, {'material': material, 'original_inode_and_bytes_restored': True,
         'documented_explicit_facility_retry_exit': 0, 'manual_facility_retry_did_not_start_instances': True,
+        'actual_OS_manager_state_before_explicit_retry': manager_state,
         'no_ledger_or_receipt_deleted_or_regenerated_by_QA': True})
 
 
