@@ -40,7 +40,9 @@ function guiInstallationRoot(guiRoot) {
   return path.basename(guiRoot) === 'gui' && path.basename(path.dirname(guiRoot)) === 'program'
     ? path.resolve(guiRoot, '../..') : path.resolve(guiRoot, '../../..')
 }
-function readDesktopInstallation(root) {
+// `located` also requires the program directories and the data directory to be
+// present. A binding alone is what a removal leaves next to the kept data.
+function readDesktopInstallation(root, located = true) {
   try {
     root = path.resolve(root)
     directory(root, true)
@@ -52,20 +54,23 @@ function readDesktopInstallation(root) {
       || record.install_root !== canonical || !keys(record.root_identity, ['dev', 'ino'])
       || record.root_identity.dev !== String(stat.dev) || record.root_identity.ino !== String(stat.ino)
       || !keys(record.paths, external ? ['app', 'core', 'bin'] : ['app', 'core', 'data', 'bin']) || !isFixedDesktopInstallation(record) && (record.paths.app !== 'app/releases' || record.paths.core !== 'releases')
-      || !external && record.paths.data !== 'data' || record.paths.bin !== 'bin'
-      || present(path.join(root, 'current-core')) || present(path.join(root, 'cli-installation.json'))) fail()
-    for (const name of isFixedDesktopInstallation(record) ? ['program', 'program/gui', 'program/core', 'bin'] : ['app', 'app/releases', 'releases', 'bin']) directory(path.join(root, name))
+      || !external && record.paths.data !== 'data' || record.paths.bin !== 'bin') fail()
     const dataDir = external ? record.data_dir : path.join(canonical, 'data')
     if (typeof dataDir !== 'string' || !path.isAbsolute(dataDir)) fail()
-    directory(dataDir, true)
-    if (external) {
-      const dataStat = fs.lstatSync(dataDir, { bigint: true })
-      if (fs.realpathSync.native(dataDir) !== dataDir || !keys(record.data_identity, ['dev', 'ino'])
-        || record.data_identity.dev !== String(dataStat.dev) || record.data_identity.ino !== String(dataStat.ino)) fail()
+    if (located) {
+      if (present(path.join(root, 'current-core')) || present(path.join(root, 'cli-installation.json'))) fail()
+      for (const name of isFixedDesktopInstallation(record) ? ['program', 'program/gui', 'program/core', 'bin'] : ['app', 'app/releases', 'releases', 'bin']) directory(path.join(root, name))
+      directory(dataDir, true)
+      if (external) {
+        const dataStat = fs.lstatSync(dataDir, { bigint: true })
+        if (fs.realpathSync.native(dataDir) !== dataDir || !keys(record.data_identity, ['dev', 'ino'])
+          || record.data_identity.dev !== String(dataStat.dev) || record.data_identity.ino !== String(dataStat.ino)) fail()
+      }
     }
     return { root: canonical, record, dataDir, command: path.join(canonical, 'bin', process.platform === 'win32' ? 'crabot.exe' : 'crabot') }
   } catch { fail() }
 }
+function readDesktopInstallationBinding(root) { return readDesktopInstallation(root, false) }
 function readPairSelection(installation) {
   const fixed = isFixedDesktopInstallation(installation.record)
   if (fixed && present(path.join(installation.root, '.desktop-removal.json'))) {
@@ -183,4 +188,4 @@ function applyDesktopEnvironment(installation, env = process.env) {
   env.CRABOT_DEV = 'false'
   env.CRABOT_PRODUCT_REQUIRED = '1'
 }
-module.exports = { isFixedDesktopInstallation, desktopProgramPaths, guiInstallationRoot, assertDesktopRemovalAllowsStart, readDesktopInstallation, readDesktopPairReference, readDesktopSelection, locateDesktopCore, locateDesktopGui, locateDesktopRemovalGui, locatePinnedDesktopGui, applyDesktopEnvironment }
+module.exports = { isFixedDesktopInstallation, desktopProgramPaths, guiInstallationRoot, assertDesktopRemovalAllowsStart, readDesktopInstallation, readDesktopInstallationBinding, readDesktopPairReference, readDesktopSelection, locateDesktopCore, locateDesktopGui, locateDesktopRemovalGui, locatePinnedDesktopGui, applyDesktopEnvironment }

@@ -550,3 +550,86 @@ for (const external of [false, true]) test('installer finishes fixed programs be
   const first = await readFirstLaunchPrograms({ resources, pinText: JSON.stringify(next) + '\n' })
   assert.equal(first.initialized, true); assert.equal(first.dataDir, data)
 })
+
+test('installation binding stays readable after the programs and the data directory are gone', async t => {
+  const f = await fixture(t, true)
+  const binding = desktop.readDesktopInstallationBinding(f.root)
+  assert.equal(binding.dataDir, path.join(f.root, 'data')); assert.equal(binding.record.installation_id, f.record.installation_id)
+  for (const directory of [f.coreRoot, path.dirname(f.guiRoot), binding.dataDir, path.join(f.root, 'bin')]) await fs.rm(directory, { recursive: true })
+  assert.deepEqual(desktop.readDesktopInstallationBinding(f.root), binding)
+  assert.throws(() => desktop.readDesktopInstallation(f.root), { code: 'CRABOT_DESKTOP_INSTALLATION' })
+  const metadata = path.join(f.root, 'desktop-installation.json')
+  await fs.rm(metadata)
+  await privateJson(metadata, { ...f.record, install_root: path.join(f.parent, 'another-location') })
+  assert.throws(() => desktop.readDesktopInstallationBinding(f.root), { code: 'CRABOT_DESKTOP_INSTALLATION' }, 'the record must still name the directory it lies in')
+  await fs.rm(metadata)
+  await fs.writeFile(metadata, JSON.stringify(f.record))
+  assert.throws(() => desktop.readDesktopInstallationBinding(f.root), { code: 'CRABOT_DESKTOP_INSTALLATION' }, 'a public record is never a binding')
+  await fs.rm(metadata)
+  await privateJson(metadata, f.record)
+  assert.deepEqual(desktop.readDesktopInstallationBinding(f.root), binding, 'the restored record reads again')
+})
+
+// Programs as the installer leaves them right before its finishing step.
+async function reinstalledPrograms(t, external = false) {
+  const f = await fixture(t), data = external ? management.ensurePrivateDataRoot(path.join(f.parent, 'external-data')) : path.join(f.root, 'data')
+  if (external) {
+    const stat = await fs.lstat(data, { bigint: true })
+    await fs.rm(path.join(f.root, 'desktop-installation.json'))
+    await privateJson(path.join(f.root, 'desktop-installation.json'), { ...f.record, schema_version: 2, paths: { app: 'app/releases', core: 'releases', bin: 'bin' },
+      data_dir: data, data_identity: { dev: String(stat.dev), ino: String(stat.ino) } })
+  }
+  await fs.writeFile(path.join(data, 'user-sentinel'), 'kept data')
+  const gui = path.join(f.root, 'program/gui'), core = path.join(f.root, 'program/core')
+  await fs.mkdir(path.dirname(gui), { recursive: true })
+  await fs.cp(f.guiRoot, gui, { recursive: true, mode: constants.COPYFILE_FICLONE })
+  await fs.cp(f.coreRoot, core, { recursive: true, mode: constants.COPYFILE_FICLONE })
+  const next = { ...f.selection, gui_id: randomUUID() }
+  const resources = path.join(gui, process.platform === 'darwin' ? 'Crabot.app/Contents/Resources' : 'resources')
+  await fs.writeFile(path.join(resources, 'desktop-release.json'), JSON.stringify(next))
+  await fs.writeFile(path.join(f.root, 'program/desktop-payload.json'), JSON.stringify({ selection: next }))
+  return { ...f, data, gui, core, next, resources }
+}
+const oldProof = async (f, label) => {
+  const directory = management.ensurePrivateDataRoot(path.join(f.root, 'app/removals', randomUUID()), { label })
+  await fs.writeFile(path.join(directory, 'proof.json'), '{}')
+  return directory
+}
+for (const state of ['simplified', 'legacy-removing', 'legacy-completed']) test('reinstall over an unfinished removal completes the programs, clears the state and keeps data: ' + state, async t => {
+  const f = await reinstalledPrograms(t), file = path.join(f.root, '.desktop-removal.json')
+  const record = state === 'simplified' ? pendingRecord(f) : { ...removalRecord(f), phase: state === 'legacy-removing' ? 'removing' : 'completed' }
+  await oldProof(f, '旧卸载证明')
+  await privateJson(file, record)
+  assert.throws(() => desktop.readDesktopSelection(f.root), { code: 'CRABOT_DESKTOP_REMOVAL_PENDING' })
+  const { finishFixedDesktopInstall } = await import('../../desktop/finish-fixed-install.mjs')
+  await finishFixedDesktopInstall(f.root, { verify: async () => {} })
+  await assert.rejects(fs.lstat(file), { code: 'ENOENT' })
+  await assert.rejects(fs.lstat(path.join(f.root, 'app/removals')), { code: 'ENOENT' }, 'proof material of the old flow goes with the state')
+  const installed = desktop.readDesktopSelection(f.root)
+  assert.deepEqual(installed.selection, f.next); assert.equal(installed.dataDir, f.data)
+  assert.equal(await fs.readFile(path.join(f.data, 'user-sentinel'), 'utf8'), 'kept data')
+  assert.deepEqual((await fs.readdir(f.data)).sort(), ['user-sentinel'])
+  const { readFirstLaunchPrograms } = await import('../desktop-first-launch.mjs')
+  await privateJson(path.join(f.data, 'desktop-managed.json'), { schema_version: 1, install_kind: 'desktop', admin_listen_host: '127.0.0.1' })
+  assert.equal((await readFirstLaunchPrograms({ resources: f.resources, pinText: JSON.stringify(f.next) + '\n' })).initialized, true, 'first use continues on the kept data')
+})
+for (const external of [false, true]) test('reinstall after the data was removed with the uninstall starts over without the old binding; external=' + external, async t => {
+  const f = await reinstalledPrograms(t, external)
+  await fs.rm(f.data, { recursive: true })
+  const { finishFixedDesktopInstall } = await import('../../desktop/finish-fixed-install.mjs')
+  let scans = 0
+  await finishFixedDesktopInstall(f.root, { verify: async () => { scans++ } })
+  assert.equal(scans, 1)
+  await assert.rejects(fs.lstat(path.join(f.root, 'desktop-installation.json')), { code: 'ENOENT' }, 'a binding without its data describes nothing')
+  await assert.rejects(fs.lstat(f.data), { code: 'ENOENT' }, 'first use, not the installer, creates data')
+})
+for (const state of ['simplified', 'legacy-removing']) test('reinstall that fails program verification keeps the removal state and the old proof: ' + state, async t => {
+  const f = await reinstalledPrograms(t), file = path.join(f.root, '.desktop-removal.json')
+  const record = state === 'simplified' ? pendingRecord(f) : { ...removalRecord(f), phase: 'removing' }, directory = await oldProof(f, '旧卸载证明')
+  await privateJson(file, record)
+  const { finishFixedDesktopInstall } = await import('../../desktop/finish-fixed-install.mjs')
+  await assert.rejects(finishFixedDesktopInstall(f.root, { verify: async () => { throw new Error('damaged program') } }), /damaged program/)
+  assert.equal(await fs.readFile(file, 'utf8'), JSON.stringify(record) + '\n')
+  assert.equal(await fs.readFile(path.join(directory, 'proof.json'), 'utf8'), '{}')
+  assert.throws(() => desktop.readDesktopSelection(f.root), { code: 'CRABOT_DESKTOP_REMOVAL_PENDING' })
+})
