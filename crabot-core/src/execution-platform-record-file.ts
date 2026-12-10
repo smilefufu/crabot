@@ -7,8 +7,9 @@ export class ExecutionPlatformRecordFile<T> {
   private current?: { record: T; identity: string; sha256: string }
 
   constructor(private readonly file: string, private readonly maximum: number, private readonly assertOwner: () => void,
-    private readonly decode: (value: T) => T, private readonly invalid: () => never) {
+    private readonly decode: (value: T) => T, private readonly invalid: () => never, recoverTemporary = false) {
     assertOwner()
+    if (recoverTemporary) this.recoverTemporary()
     try { this.current = this.load() } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
   }
 
@@ -69,13 +70,51 @@ export class ExecutionPlatformRecordFile<T> {
     }
   }
 
-  private load(sync = false) {
+  /** Opt-in scratch recovery under the original native write lease; canonical policy is never reconstructed. */
+  private recoverTemporary(): void {
+    this.verifyParent()
+    const directory = path.dirname(this.file), parent = fs.lstatSync(directory)
+    if (parent.uid !== process.getuid!() || parent.mode & 0o022) this.invalid()
+    const temporary = this.file + '.tmp'
+    let fd: number
+    try { fd = fs.openSync(temporary, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK) }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;throw error }
+    try {
+      const original = fs.fstatSync(fd, { bigint: true }), identity = [original.dev, original.ino].join(':')
+      if (!original.isFile() || original.uid !== BigInt(process.getuid!()) || (original.mode & 0o7777n) !== 0o600n
+        || original.size > BigInt(this.maximum) || ![1n, 2n].includes(original.nlink)) this.invalid()
+      let canonical: ReturnType<ExecutionPlatformRecordFile<T>['load']> | undefined
+      try { canonical = this.load(original.nlink === 2n, original.nlink) }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+        if (original.nlink !== 1n) this.invalid()
+      }
+      if (original.nlink === 2n && canonical?.identity !== identity) this.invalid()
+      this.assertOwner();this.verifyParent()
+      const current = fs.lstatSync(temporary, { bigint: true })
+      if (['dev', 'ino', 'uid', 'mode', 'nlink', 'size', 'mtimeNs', 'ctimeNs'].some(
+        key => current[key as keyof typeof current] !== original[key as keyof typeof original])) this.invalid()
+      if (canonical) {
+        const checked = this.load(false, original.nlink)
+        if (checked.identity !== canonical.identity || checked.sha256 !== canonical.sha256) this.invalid()
+      } else {
+        try { fs.lstatSync(this.file);this.invalid() }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+      }
+      this.assertOwner()
+      fs.unlinkSync(temporary)
+      const parentFd = fs.openSync(directory, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW)
+      try { fs.fsyncSync(parentFd);this.assertOwner() } finally { fs.closeSync(parentFd) }
+    } finally { fs.closeSync(fd) }
+  }
+
+  private load(sync = false, links = 1n) {
     this.verifyParent()
     const fd = fs.openSync(this.file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
     try {
       const info = fs.fstatSync(fd, { bigint: true })
       if (!info.isFile() || info.uid !== BigInt(process.getuid!()) || (info.mode & 0o7777n) !== 0o600n
-        || info.nlink !== 1n || info.size > BigInt(this.maximum)) this.invalid()
+        || info.nlink !== links || info.size > BigInt(this.maximum)) this.invalid()
       const bytes = Buffer.alloc(this.maximum + 1);let size = 0, n = 0
       while (size < bytes.length && (n = fs.readSync(fd, bytes, size, bytes.length - size, null)) > 0) size += n
       if (size > this.maximum) this.invalid()

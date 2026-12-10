@@ -57,7 +57,7 @@ export class LinuxUserSandboxSettingAuthority implements UserSandboxSettingAutho
       || !['enabled', 'disabled'].includes(runningPolicy)) throw unavailable()
     this.binding = Object.freeze({ ...binding })
     this.file = new ExecutionPlatformRecordFile(path.join(directory, 'user-sandbox-setting.json'), 8192,
-      () => this.assertOwner(), value => this.decode(value), () => { throw unavailable() })
+      () => this.assertOwner(), value => this.decode(value), () => { throw unavailable() }, true)
     const current = this.file.confirmDurable()
     if (runningPolicy === 'disabled' && !(current?.settings_revision)) throw unavailable()
   }
