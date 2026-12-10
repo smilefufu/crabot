@@ -1,0 +1,456 @@
+﻿param(
+ [Parameter(Mandatory=$true)][string]$Installer
+)
+$ErrorActionPreference = 'Stop'
+$Installer = (Resolve-Path $Installer).Path
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted runner required' }
+
+$icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
+$diskpartExe = Join-Path $env:SystemRoot 'System32\diskpart.exe'
+$osStartMenu = Join-Path ([Environment]::GetFolderPath('Programs')) 'Crabot.lnk'
+$menuBefore = if (Test-Path -LiteralPath $osStartMenu) { [IO.File]::ReadAllBytes($osStartMenu) } else { $null }
+if (Test-Path -LiteralPath $osStartMenu) { Remove-Item -LiteralPath $osStartMenu -Force }
+
+# Clear leftover test registry state from earlier steps in this CI job so DirectoryPage opens cleanly.
+if (Test-Path 'HKCU:\Software\Crabot\Desktop') {
+ Remove-Item 'HKCU:\Software\Crabot\Desktop' -Recurse -Force
+}
+$uninstallRoot = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
+if (Test-Path $uninstallRoot) {
+ foreach ($key in @(Get-ChildItem $uninstallRoot -ErrorAction SilentlyContinue)) {
+  if ($key.PSChildName -like 'Crabot-*') {
+   $loc = (Get-ItemProperty $key.PSPath -Name 'InstallLocation' -ErrorAction SilentlyContinue).InstallLocation
+   if ($loc -like '*Crabot wrapper UI*' -or $loc -like '*Crabot-ui-*') {
+    Remove-Item $key.PSPath -Recurse -Force
+   }
+  }
+ }
+}
+
+$drive = if (Test-Path 'D:\') { 'D:\' } else { [IO.Path]::GetPathRoot($env:RUNNER_TEMP) }
+$uid = [guid]::NewGuid().ToString('N').Substring(0, 12)
+$emptyTarget = Join-Path $drive ("Crabot-ui-empty-" + $uid)
+$dirtyTarget = Join-Path $drive ("Crabot-ui-dirty-" + $uid)
+$broadTarget = Join-Path $drive ("Crabot-ui-broad-" + $uid)
+$fatRoot = Join-Path $env:RUNNER_TEMP ("crabot-fat32-" + $uid)
+New-Item $fatRoot -ItemType Directory | Out-Null
+$fatDisk = Join-Path $fatRoot 'fat32.vhd'
+$fatLetter = @('R','S','T','U','V','W','X','Y','Z') | Where-Object { !(Test-Path ($_ + ':\')) } | Select-Object -Last 1
+if (!$fatLetter) { throw 'No free drive letter for FAT32 test VHD' }
+$fatTarget = "${fatLetter}:\Crabot-fat32"
+
+function Invoke-DiskPart([string[]]$Commands) {
+ $script = Join-Path $fatRoot 'diskpart.txt'
+ $Commands | Set-Content $script -Encoding ascii
+ & $diskpartExe /s $script | Write-Output
+ if ($LASTEXITCODE -ne 0) { throw "diskpart failed ($LASTEXITCODE)" }
+}
+
+function Get-OwnerSid([string]$Path) {
+ return [IO.Directory]::GetAccessControl($Path).GetOwner([Security.Principal.SecurityIdentifier]).Value
+}
+
+function Test-RuleSidPresent([string]$Path, [string]$Sid) {
+ $acl = [IO.Directory]::GetAccessControl($Path)
+ foreach ($r in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+  if ($r.IdentityReference.Value -eq $Sid) { return $true }
+ }
+ return $false
+}
+
+function Stop-OwnedCrabot([string]$Root) {
+ $cmd = Join-Path $Root 'bin\crabot.exe'
+ if (Test-Path -LiteralPath $cmd) {
+  & $cmd stop 2>&1 | Write-Output
+ }
+ foreach ($row in @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($Root + '\', [StringComparison]::OrdinalIgnoreCase) })) {
+  $p = Get-Process -Id $row.ProcessId -ErrorAction SilentlyContinue
+  if ($p) {
+   $p.Kill()
+   [void]$p.WaitForExit(5000)
+   $p.Dispose()
+  }
+ }
+}
+
+Add-Type @'
+using System;
+using System.Text;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+public class InstallDirUI {
+ public delegate bool Visitor(IntPtr hwnd, IntPtr unused);
+ [DllImport("user32.dll")] public static extern bool EnumWindows(Visitor callback, IntPtr unused);
+ [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr hwnd, Visitor callback, IntPtr unused);
+ [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+ [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+ [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr hwnd);
+ [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr hwnd, int id);
+ [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hwnd, StringBuilder text, int length);
+ [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageTimeoutW")]
+ public static extern IntPtr ReadText(IntPtr hwnd, uint message, IntPtr length, StringBuilder text, uint flags, uint timeout, out IntPtr result);
+ [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+ public static extern IntPtr SendMessageW(IntPtr hwnd, uint message, IntPtr wparam, [MarshalAs(UnmanagedType.LPWStr)] string lparam);
+ [DllImport("user32.dll")]
+ public static extern bool PostMessageW(IntPtr hwnd, uint message, IntPtr wparam, IntPtr lparam);
+
+ public static IntPtr[] Windows() {
+  var list = new List<IntPtr>();
+  EnumWindows((h, u) => { list.Add(h); return true; }, IntPtr.Zero);
+  return list.ToArray();
+ }
+ public static IntPtr[] Children(IntPtr hwnd) {
+  var list = new List<IntPtr>();
+  EnumChildWindows(hwnd, (h, u) => { list.Add(h); return true; }, IntPtr.Zero);
+  return list.ToArray();
+ }
+ public static uint Pid(IntPtr hwnd) { uint p; GetWindowThreadProcessId(hwnd, out p); return p; }
+ public static string ClassName(IntPtr hwnd) {
+  var sb = new StringBuilder(256);
+  GetClassName(hwnd, sb, sb.Capacity);
+  return sb.ToString();
+ }
+ public static string Text(IntPtr hwnd) {
+  var sb = new StringBuilder(4096);
+  IntPtr res;
+  ReadText(hwnd, 0x000D, (IntPtr)sb.Capacity, sb, 2, 500, out res);
+  return sb.ToString();
+ }
+ public static void SetText(IntPtr hwnd, string value) {
+  SendMessageW(hwnd, 0x000C, IntPtr.Zero, value);
+ }
+ public static void ClickAsync(IntPtr hwnd) {
+  PostMessageW(hwnd, 0x00F5, IntPtr.Zero, IntPtr.Zero);
+ }
+ public static IntPtr FindEdit(IntPtr wizard) {
+  foreach (var c in Children(wizard)) {
+   if (IsWindowVisible(c) && ClassName(c) == "Edit") { return c; }
+  }
+  return IntPtr.Zero;
+ }
+}
+'@
+
+$process = $null
+$owned = [Collections.Generic.HashSet[uint32]]::new()
+try {
+ # Prepare synthetic fixtures on fixed NTFS/ReFS drive and FAT32 VHD.
+ New-Item -ItemType Directory -Path $emptyTarget | Out-Null
+ & $icacls $emptyTarget /grant '*S-1-5-11:(OI)(CI)(M)' | Write-Output
+ if ($LASTEXITCODE -ne 0) { throw "icacls failed for emptyTarget" }
+
+ New-Item -ItemType Directory -Path $dirtyTarget | Out-Null
+ [IO.File]::WriteAllText((Join-Path $dirtyTarget 'my-file.txt'), 'do-not-delete')
+
+ New-Item -ItemType Directory -Path (Join-Path $broadTarget 'bin') | Out-Null
+ New-Item -ItemType Directory -Path (Join-Path $broadTarget 'data') | Out-Null
+ [IO.File]::WriteAllText((Join-Path $broadTarget 'bin\crabot.exe'), 'marker')
+ [IO.File]::WriteAllText((Join-Path $broadTarget 'data\keep.txt'), 'preserve-broad-data')
+ & $icacls $broadTarget /grant '*S-1-5-11:(OI)(CI)(M)' | Write-Output
+ if ($LASTEXITCODE -ne 0) { throw "icacls failed for broadTarget" }
+
+ # 12288 MB expandable VHD exposes ~12 GiB FAT32 free space so NSIS Next/Install remains enabled into DirectoryLeave.
+ Invoke-DiskPart @("create vdisk file=`"$fatDisk`" maximum=12288 type=expandable", "select vdisk file=`"$fatDisk`"", 'attach vdisk', 'create partition primary', 'format fs=fat32 quick label=CrabotFat32', "assign letter=$fatLetter")
+ $fatVol = Get-Volume -DriveLetter $fatLetter
+ if ($fatVol.FileSystem -ne 'FAT32') { throw "Expected FAT32 volume, got $($fatVol.FileSystem)" }
+ Write-Output "CRABOT_FAT32_READY letter=$fatLetter free=$($fatVol.SizeRemaining)"
+
+ # Scenario A: silent drive root /S /D=D:\ must fail non-zero and write nothing to D:\
+ $silentRoot = Start-Process $Installer -ArgumentList "/S /D=$drive" -Wait -PassThru
+ if ($silentRoot.ExitCode -eq 0) { throw "Silent install to drive root $drive unexpectedly succeeded" }
+ if (Test-Path -LiteralPath (Join-Path $drive 'program\desktop-payload.json')) { throw "Drive root install left payload behind" }
+ Write-Output "CRABOT_UI_SILENT_DRIVE_ROOT exit=$($silentRoot.ExitCode) ok=true"
+
+ # Scenario B: interactive GUI walkthrough
+ $process = Start-Process $Installer -PassThru
+ $null = $process.Handle
+ [void]$owned.Add([uint32]$process.Id)
+
+ function Refresh-Owned {
+  foreach ($row in @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId)) {
+   if ($owned.Contains([uint32]$row.ParentProcessId)) { [void]$owned.Add([uint32]$row.ProcessId) }
+  }
+ }
+
+ function Expect-Rejection([IntPtr]$Wizard, [IntPtr]$Edit, [IntPtr]$NextBtn, [string]$TargetPath, [string]$Pattern, [string]$CaseName) {
+  [InstallDirUI]::SetText($Edit, $TargetPath)
+  Start-Sleep -Milliseconds 300
+  if ([InstallDirUI]::Text($Edit) -ne $TargetPath) { throw "Failed to populate edit control for $CaseName" }
+  if (![InstallDirUI]::IsWindowEnabled($NextBtn)) { throw "Next/Install button disabled unexpectedly for $CaseName ($TargetPath)" }
+  [InstallDirUI]::ClickAsync($NextBtn)
+
+  $popup = [IntPtr]::Zero
+  $popLimit = (Get-Date).AddSeconds(30)
+  while ((Get-Date) -lt $popLimit) {
+   Refresh-Owned
+   $process.Refresh()
+   if ($process.HasExited) { throw "Installer exited unexpectedly during $CaseName rejection (code $($process.ExitCode))" }
+   foreach ($w in [InstallDirUI]::Windows()) {
+    if ($w -ne $Wizard -and [InstallDirUI]::IsWindowVisible($w) -and $owned.Contains([InstallDirUI]::Pid($w)) -and [InstallDirUI]::ClassName($w) -eq '#32770') {
+     $popup = $w; break
+    }
+   }
+   if ($popup -ne [IntPtr]::Zero) { break }
+   Start-Sleep -Milliseconds 150
+  }
+  if ($popup -eq [IntPtr]::Zero) { throw "Expected MessageBox popup for $CaseName ($TargetPath)" }
+
+  $texts = @([InstallDirUI]::Text($popup)) + @([InstallDirUI]::Children($popup) | ForEach-Object { [InstallDirUI]::Text($_) })
+  $joined = ($texts | Where-Object { $_ }) -join "`n"
+  Write-Output ("CRABOT_UI_DIR_POPUP case=$CaseName text=" + ($joined -replace '\r?\n', ' | '))
+  if ($joined -notmatch $Pattern) { throw "Unexpected popup text for $CaseName`: $joined" }
+
+  $okBtn = [IntPtr]::Zero
+  foreach ($c in [InstallDirUI]::Children($popup)) {
+   if ([InstallDirUI]::IsWindowVisible($c) -and [InstallDirUI]::ClassName($c) -eq 'Button') { $okBtn = $c; break }
+  }
+  if ($okBtn -eq [IntPtr]::Zero) { throw "No OK button found in popup for $CaseName" }
+  [InstallDirUI]::ClickAsync($okBtn)
+
+  $closeLimit = (Get-Date).AddSeconds(10)
+  while ((Get-Date) -lt $closeLimit -and [InstallDirUI]::IsWindowVisible($popup)) { Start-Sleep -Milliseconds 100 }
+  Start-Sleep -Milliseconds 250
+  $process.Refresh()
+  if ($process.HasExited) { throw "Installer exited after closing popup for $CaseName" }
+  if ([InstallDirUI]::FindEdit($Wizard) -eq [IntPtr]::Zero) { throw "Wizard left Directory page after rejection for $CaseName" }
+  Write-Output "CRABOT_UI_DIR_REJECT case=$CaseName ok=true"
+ }
+
+ # 1) Wait for Welcome page and click Next
+ $wizard = [IntPtr]::Zero
+ $welcomeLimit = (Get-Date).AddMinutes(2)
+ while ((Get-Date) -lt $welcomeLimit) {
+  Refresh-Owned
+  foreach ($w in [InstallDirUI]::Windows()) {
+   if ([InstallDirUI]::IsWindowVisible($w) -and $owned.Contains([InstallDirUI]::Pid($w)) -and [InstallDirUI]::ClassName($w) -eq '#32770') {
+    $btn = [InstallDirUI]::GetDlgItem($w, 1)
+    if ($btn -ne [IntPtr]::Zero -and [InstallDirUI]::IsWindowEnabled($btn) -and ([InstallDirUI]::Text($btn) -match '下一步|Next')) {
+     $wizard = $w
+     [InstallDirUI]::ClickAsync($btn)
+     break
+    }
+   }
+  }
+  if ($wizard -ne [IntPtr]::Zero) { break }
+  $process.Refresh()
+  if ($process.HasExited) { throw "Installer exited before Welcome page ($($process.ExitCode))" }
+  Start-Sleep -Milliseconds 200
+ }
+ if ($wizard -eq [IntPtr]::Zero) { throw 'Timed out waiting for Welcome page' }
+
+ # 2) Wait for Directory page Edit box
+ $edit = [IntPtr]::Zero
+ $nextBtn = [IntPtr]::Zero
+ $dirLimit = (Get-Date).AddSeconds(30)
+ while ((Get-Date) -lt $dirLimit) {
+  $edit = [InstallDirUI]::FindEdit($wizard)
+  $nextBtn = [InstallDirUI]::GetDlgItem($wizard, 1)
+  if ($edit -ne [IntPtr]::Zero -and $nextBtn -ne [IntPtr]::Zero) { break }
+  Start-Sleep -Milliseconds 150
+ }
+ if ($edit -eq [IntPtr]::Zero) { throw 'Timed out waiting for Directory page Edit control' }
+ Write-Output ("CRABOT_UI_DIR_PAGE_READY next=" + [InstallDirUI]::Text($nextBtn))
+
+ # Case 4: Drive root D:\ in UI
+ [InstallDirUI]::SetText($edit, $drive)
+ Start-Sleep -Milliseconds 300
+ if (![InstallDirUI]::IsWindowEnabled($nextBtn)) {
+  Write-Output 'CRABOT_UI_DIR_REJECT case=drive_root method=button_disabled ok=true'
+ } else {
+  Expect-Rejection $wizard $edit $nextBtn $drive '不能直接安装到磁盘根目录' 'drive_root'
+ }
+
+ # Case 5: FAT32 partition
+ Expect-Rejection $wizard $edit $nextBtn $fatTarget '(?s)不支持 Windows 目录权限保护.*FAT32' 'fat32'
+ if (Test-Path -LiteralPath $fatTarget) { throw "FAT32 rejection created $fatTarget" }
+
+ # Case 2: Unknown non-empty directory
+ Expect-Rejection $wizard $edit $nextBtn $dirtyTarget '非空且不是已有的 Crabot 安装目录' 'unknown_nonempty'
+ if ([IO.File]::ReadAllText((Join-Path $dirtyTarget 'my-file.txt')) -ne 'do-not-delete') { throw 'Dirty directory file was modified' }
+ if (Test-Path 'HKCU:\Software\Crabot\Desktop') { throw 'InstallLocation registry was written after rejected directory' }
+
+ # Case 3a: Existing broad-ACL Crabot directory
+ Expect-Rejection $wizard $edit $nextBtn $broadTarget '(?s)访问权限不符合安全要求.*Authenticated Users' 'broad_existing'
+ if ([IO.File]::ReadAllText((Join-Path $broadTarget 'data\keep.txt')) -ne 'preserve-broad-data') { throw 'Broad directory data was modified' }
+ if (!(Test-RuleSidPresent $broadTarget 'S-1-5-11')) { throw 'Broad directory ACL was modified unexpectedly' }
+
+ # Case 1: Empty inherited broad-ACL directory (exact D:\Crabot reproduction) -> installs cleanly and locks ACL
+ [InstallDirUI]::SetText($edit, $emptyTarget)
+ Start-Sleep -Milliseconds 300
+ if ([InstallDirUI]::Text($edit) -ne $emptyTarget) { throw 'Failed to set emptyTarget path' }
+ if (![InstallDirUI]::IsWindowEnabled($nextBtn)) { throw 'Install button disabled for emptyTarget' }
+ [InstallDirUI]::ClickAsync($nextBtn)
+
+ $finished = $false
+ $finishLimit = (Get-Date).AddMinutes(10)
+ while ((Get-Date) -lt $finishLimit) {
+  Refresh-Owned
+  foreach ($w in [InstallDirUI]::Windows()) {
+   if (!$owned.Contains([InstallDirUI]::Pid($w)) -or ![InstallDirUI]::IsWindowVisible($w)) { continue }
+   $texts = @([InstallDirUI]::Text($w)) + @([InstallDirUI]::Children($w) | ForEach-Object { [InstallDirUI]::Text($_) })
+   $all = ($texts | Where-Object { $_ }) -join "`n"
+   if ($w -ne $wizard -and [InstallDirUI]::ClassName($w) -eq '#32770') {
+    throw "Unexpected popup during Case 1 install: $all"
+   }
+   if ($all -match '安装已中止|安装程序并未成功|无法创建程序目录|无法准备程序目录|Installation Aborted') {
+    throw "Case 1 installer visibly aborted: $all"
+   }
+   if ($w -eq $wizard) {
+    $b = [InstallDirUI]::GetDlgItem($w, 1)
+    if ($b -ne [IntPtr]::Zero -and [InstallDirUI]::IsWindowEnabled($b) -and ([InstallDirUI]::Text($b) -match '完成|Finish')) {
+     $finished = $true; break
+    }
+   }
+  }
+  if ($finished) { break }
+  $process.Refresh()
+  if ($process.HasExited) { throw "Installer exited before Finish in Case 1 ($($process.ExitCode))" }
+  Start-Sleep -Milliseconds 300
+ }
+ if (!$finished) { throw 'Timed out waiting for Finish page in Case 1' }
+
+ # Verify private ACL and deferred InstallLocation right before clicking Finish
+ $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+ if ((Get-OwnerSid $emptyTarget) -ne $currentSid) { throw "Unexpected owner on installed $emptyTarget" }
+ $emptyAcl = [IO.Directory]::GetAccessControl($emptyTarget)
+ if (!$emptyAcl.AreAccessRulesProtected) { throw "Installed $emptyTarget DACL is not protected" }
+ $rules = @($emptyAcl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+ if ($rules.Count -ne 1 -or $rules[0].IdentityReference.Value -ne $currentSid -or $rules[0].AccessControlType -ne 'Allow') {
+  throw "Installed $emptyTarget did not lock down to current user only"
+ }
+ $regLoc = (Get-ItemProperty 'HKCU:\Software\Crabot\Desktop' -Name 'InstallLocation').InstallLocation
+ if ($regLoc -ne $emptyTarget) { throw "Expected InstallLocation=$emptyTarget, got $regLoc" }
+ Write-Output "CRABOT_UI_CASE1_PREFINISH path=$emptyTarget acl_private=true registry_ok=true"
+
+ # Click Finish -> launches Crabot.exe and exits 0
+ $finishBtn = [InstallDirUI]::GetDlgItem($wizard, 1)
+ [InstallDirUI]::ClickAsync($finishBtn)
+ if (!$process.WaitForExit(60000) -or $process.ExitCode -ne 0) {
+  throw "Installer failed to exit 0 after Finish ($($process.HasExited) / $($process.ExitCode))"
+ }
+
+ $readyOk = $false
+ $command = Join-Path $emptyTarget 'bin\crabot.exe'
+ $bootLog = Join-Path $emptyTarget 'data\desktop-profile\bootstrap.log'
+ $readyLimit = (Get-Date).AddMinutes(4)
+ while ((Get-Date) -lt $readyLimit) {
+  if ((Test-Path -LiteralPath (Join-Path $emptyTarget 'desktop-installation.json')) -and (Test-Path -LiteralPath $command) -and (Test-Path -LiteralPath $bootLog)) {
+   $bootLines = @(Get-Content -LiteralPath $bootLog -ErrorAction SilentlyContinue | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json })
+   if (@($bootLines | Where-Object { $_.phase -eq 'app-ready' }).Count -gt 0) {
+    $raw = & $command status --json 2>&1
+    if ($LASTEXITCODE -eq 0) {
+     $status = ($raw -join "`n") | ConvertFrom-Json
+     $mods = @($status.modules | Where-Object { $_.module_id -in @('admin-web','crabot-agent','memory-default') -and $_.status -eq 'running' })
+     if ($status.running -eq $true -and $status.data_dir -eq (Join-Path $emptyTarget 'data') -and $mods.Count -eq 3) {
+      $readyOk = $true; break
+     }
+    }
+   }
+  }
+  Start-Sleep -Milliseconds 500
+ }
+ if (!$readyOk) {
+  if (Test-Path -LiteralPath $bootLog) { Get-Content -LiteralPath $bootLog | Write-Output }
+  throw 'Case 1 first launch from Finish did not reach ready status'
+ }
+ $installedRecord = Get-Content (Join-Path $emptyTarget 'desktop-installation.json') -Raw | ConvertFrom-Json
+ if ($installedRecord.install_root -ne $emptyTarget) { throw "Unexpected install_root $($installedRecord.install_root)" }
+ Write-Output "CRABOT_UI_CASE1_LAUNCHED root=$emptyTarget ready=true"
+
+ # Case 3b: real packaged Crabot.exe checks windowsRoot BEFORE creating data/desktop-profile and logs failure to AppData bootstrap.log
+ Stop-OwnedCrabot $emptyTarget
+ Start-Sleep -Milliseconds 500
+ Remove-Item -LiteralPath (Join-Path $emptyTarget 'data') -Recurse -Force
+ Remove-Item -LiteralPath (Join-Path $emptyTarget 'desktop-installation.json') -Force
+ & $icacls $emptyTarget /grant '*S-1-5-11:(OI)(CI)(M)' | Write-Output
+ if ($LASTEXITCODE -ne 0) { throw 'icacls grant failed for Case 3b' }
+
+ $fallbackDir = Join-Path $env:APPDATA 'Crabot\bootstrap\desktop-profile'
+ if (Test-Path -LiteralPath $fallbackDir) { Remove-Item -LiteralPath $fallbackDir -Recurse -Force }
+ $fallbackLog = Join-Path $fallbackDir 'bootstrap.log'
+
+ $guiExe = Join-Path $emptyTarget 'program\gui\Crabot.exe'
+ $guiProc = Start-Process $guiExe -PassThru
+ [void]$owned.Add([uint32]$guiProc.Id)
+ $loggedFailure = $false
+ $case3Limit = (Get-Date).AddSeconds(60)
+ while ((Get-Date) -lt $case3Limit) {
+  if (Test-Path -LiteralPath $fallbackLog) {
+   $records = @(Get-Content -LiteralPath $fallbackLog -ErrorAction SilentlyContinue | Where-Object { $_.Trim() } | ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } })
+   if (@($records | Where-Object { $_ -and $_.phase -eq 'data-preparation-failed' -and $_.code -eq 'CRABOT_DATA_NOT_PRIVATE' }).Count -gt 0) {
+    $loggedFailure = $true; break
+   }
+  }
+  $guiProc.Refresh()
+  if ($guiProc.HasExited) { break }
+  Start-Sleep -Milliseconds 250
+ }
+ if (!$loggedFailure) {
+  if (Test-Path -LiteralPath $fallbackLog) { Get-Content -LiteralPath $fallbackLog | Write-Output }
+  throw "Case 3b packaged Crabot.exe did not record CRABOT_DATA_NOT_PRIVATE to $fallbackLog (exited=$($guiProc.HasExited))"
+ }
+ Start-Sleep -Seconds 1
+ if (Test-Path -LiteralPath (Join-Path $emptyTarget 'data')) { throw 'Case 3b created data directory even though windowsRoot failed ACL check' }
+ if (!(Test-RuleSidPresent $emptyTarget 'S-1-5-11')) { throw 'Case 3b mutated original directory permissions' }
+ Write-Output "CRABOT_UI_CASE3B_BOOTSTRAP_LOG ok=true data_created=false"
+ Stop-OwnedCrabot $emptyTarget
+
+ # Case 6: remediate broad ACL, write data/sentinel.txt, silent overwrite install preserves sentinel
+ & $icacls $emptyTarget /remove:g '*S-1-5-11' | Write-Output
+ if ($LASTEXITCODE -ne 0) { throw 'icacls remove failed for Case 6' }
+ $dataDir = Join-Path $emptyTarget 'data'
+ New-Item -ItemType Directory -Path $dataDir | Out-Null
+ $sentinel = Join-Path $dataDir 'sentinel.txt'
+ [IO.File]::WriteAllText($sentinel, 'keep-on-reinstall')
+ $silentUpgrade = Start-Process $Installer -ArgumentList "/S /D=$emptyTarget" -Wait -PassThru
+ if ($silentUpgrade.ExitCode -ne 0) { throw "Case 6 silent reinstall failed ($($silentUpgrade.ExitCode))" }
+ if ([IO.File]::ReadAllText($sentinel) -ne 'keep-on-reinstall') { throw 'Case 6 did not preserve data/sentinel.txt' }
+ if (!(Test-Path -LiteralPath (Join-Path $emptyTarget 'program\desktop-payload.json'))) { throw 'Case 6 missing desktop-payload.json' }
+ Write-Output 'CRABOT_UI_CASE6_REINSTALL preserved_data=true exit=0'
+
+ $summary = @{
+  windows_ui_install_dir_acceptance = $true
+  silent_drive_root_rejected = $true
+  ui_drive_root_blocked = $true
+  ui_fat32_rejected = $true
+  ui_unknown_nonempty_rejected = $true
+  ui_broad_existing_rejected = $true
+  empty_broad_dir_recreated_private_and_booted = $true
+  broad_install_root_gui_logged_fallback_without_data_profile = $true
+  reinstall_preserved_user_data = $true
+ } | ConvertTo-Json -Compress
+ Write-Output ("CRABOT_WINDOWS_INSTALL_DIR_UI_ACCEPTANCE " + $summary)
+} finally {
+ foreach ($r in @($emptyTarget)) { Stop-OwnedCrabot $r }
+ if ($process) {
+  $process.Refresh()
+  if (!$process.HasExited) { $process.Kill(); [void]$process.WaitForExit(5000) }
+ }
+ foreach ($id in $owned) {
+  try {
+   $p = [Diagnostics.Process]::GetProcessById($id)
+   $img = $p.MainModule.FileName
+   if ($img -and $img.StartsWith($emptyTarget + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    $p.Kill(); [void]$p.WaitForExit(5000)
+   }
+  } catch {}
+ }
+ if (Test-Path -LiteralPath $fatDisk) {
+  try { Invoke-DiskPart @("select vdisk file=`"$fatDisk`"", 'detach vdisk') } catch {}
+ }
+ foreach ($p in @($fatRoot, $emptyTarget, $dirtyTarget, $broadTarget)) {
+  if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue }
+ }
+ if (Test-Path 'HKCU:\Software\Crabot\Desktop') { Remove-Item 'HKCU:\Software\Crabot\Desktop' -Recurse -Force -ErrorAction SilentlyContinue }
+ if (Test-Path $uninstallRoot) {
+  foreach ($key in @(Get-ChildItem $uninstallRoot -ErrorAction SilentlyContinue)) {
+   if ($key.PSChildName -like 'Crabot-*') {
+    $loc = (Get-ItemProperty $key.PSPath -Name 'InstallLocation' -ErrorAction SilentlyContinue).InstallLocation
+    if ($loc -like '*Crabot-ui-*') { Remove-Item $key.PSPath -Recurse -Force -ErrorAction SilentlyContinue }
+   }
+  }
+ }
+ if ($menuBefore) { [IO.File]::WriteAllBytes($osStartMenu, $menuBefore) }
+ elseif (Test-Path -LiteralPath $osStartMenu) { Remove-Item -LiteralPath $osStartMenu -Force -ErrorAction SilentlyContinue }
+}
