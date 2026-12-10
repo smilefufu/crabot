@@ -722,7 +722,7 @@ export class ModuleManager {
   }
 
   private async dispatchRuntimeCall(call: RuntimeRpcCall, bindings?: Map<number, { child: ChildProcess; peer: RuntimeRpcPeer }>, runtimeChild?: ChildProcess): Promise<unknown> {
-    if (call.method === 'verify_managed_codex_human' || call.method === 'verify_managed_codex_worker') {
+    if (call.method === 'verify_managed_codex_human' || call.method === 'verify_managed_codex_worker' || call.method === 'verify_user_sandbox_human') {
       throw new RuntimeRpcError('FORBIDDEN', '固定 Core 连接的核验入口不可由模块转发。')
     }
     if (call.method === 'get_local_user_sandbox_status') {

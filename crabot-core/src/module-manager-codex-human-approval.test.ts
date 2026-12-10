@@ -93,3 +93,15 @@ it('does not forward private Core verification probes even when a module claims 
   expect(f.peer.call).not.toHaveBeenCalled()
   expect(f.humanCall).not.toHaveBeenCalled()
 })
+
+it('cannot obtain the personal setting login proof through any module forwarding target or claimed source', async () => {
+  const f = fixture()
+  f.manager.modules.get('admin-web').port = 19997
+  f.manager.runtimePeers.set(f.child, { call: f.humanCall })
+  for (const target of [19999, 19997]) for (const source of ['admin-web', 'crabot-agent', 'module-manager']) {
+    await expect(f.manager.dispatchRuntimeCall({ target, source, method: 'verify_user_sandbox_human', params: {},
+      metadata: { authorizationBearer: bearer } }, undefined, f.child)).rejects.toHaveProperty('code', 'FORBIDDEN')
+  }
+  expect(f.humanCall).not.toHaveBeenCalled()
+  expect(f.broker.callHuman).not.toHaveBeenCalled()
+})

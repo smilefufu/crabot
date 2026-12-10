@@ -14,6 +14,7 @@ import {
 import { MEMORY_DATA_RPC_METHODS } from './memory-access.js'
 
 const SENSITIVE_METHODS: SensitiveRpcMethod[] = [
+  'verify_user_sandbox_human',
   'agent_builtin_shell',
   'agent_mcp',
   'get_mcp_call_admission_status',
@@ -141,6 +142,13 @@ test('ordinary call rejects a sensitive method before network I/O or trace creat
   )
 })
 
+test('personal setting login verification rejects ordinary transport before tracing or network I/O', async () => {
+  const trace = { startSpan: () => { throw new Error('trace must not start') }, endSpan: () => {} }
+  await assert.rejects(new RpcClient().call(1, 'verify_user_sandbox_human', {}, 'module-manager', {
+    traceStore: trace, traceId: 'fixture',
+  }), (error: unknown) => (error as { code?: string }).code === 'SENSITIVE_RPC_REQUIRES_NO_TRACE_TRANSPORT')
+})
+
 test('workspace relocation RPCs cannot use ordinary traced transport', async () => {
   const client = new RpcClient(), trace = { startSpan: () => { throw new Error('trace must not start') }, endSpan: () => {} }
   for (const method of ['resume_workspace_relocation_recovery_web', 'verify_workspace_relocation_recovery_release', 'verify_workspace_relocation_recovery_finalization', 'prepare_workspace_relocation_recovery_completion', 'verify_workspace_relocation_recovery_runtime', 'verify_workspace_relocation_recovery_root', 'verify_workspace_relocation_recovery_request', 'verify_workspace_relocation_recovery_admission', 'verify_workspace_relocation_finalization', 'prepare_workspace_relocation_completion', 'resume_workspace_relocation_web', 'verify_workspace_relocation_request', 'quiesce_workspace_relocation_web', 'verify_workspace_relocation_coordinator', 'capture_workspace_relocation_processes', 'capture_workspace_relocation_workers', 'stop_workspace_relocation_workers', 'prepare_workspace_relocation_worker_stops', 'complete_workspace_relocation_worker_stops']) await assert.rejects(client.call(1, method, { intent_id: 'fixed' }, 'forged-source', {
@@ -160,7 +168,7 @@ test('callSensitive rejects methods outside the sensitive closure before network
   )
 })
 
-test('callSensitive puts bearer only in Authorization and never creates a trace span', async () => {
+for (const method of ['get_agent_config', 'verify_user_sandbox_human'] as const) test(method + ' puts bearer only in Authorization on sensitive transport', async () => {
   const bearer = 'wire-bearer-marker-7f3bc89a'
   const responseSecret = 'response-secret-marker-b96fd470'
   let capturedBody = ''
@@ -180,8 +188,8 @@ test('callSensitive puts bearer only in Authorization and never creates a trace 
     assert.ok(address && typeof address === 'object')
     const result = await new RpcClient().callSensitive(
       address.port,
-      'get_agent_config',
-      { instance_id: 'crabot-agent' },
+      method,
+      method === 'get_agent_config' ? { instance_id: 'crabot-agent' } : {},
       'forged-audit-source',
       { authorizationBearer: bearer },
     )

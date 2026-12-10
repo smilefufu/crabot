@@ -18,6 +18,7 @@ import { verifiedBrowserOrigin } from './private-http-origin.js'
 import { EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE, isExecutionProtectionUnavailable,
   type VerifyAdminChatExecutionReadyParams, type VerifyAdminChatExecutionReadyResult } from 'crabot-shared'
 import type { UserSandboxSettingController } from './user-sandbox-setting.js'
+import type { VerifyUserSandboxHumanParams, VerifyUserSandboxHumanResult } from 'crabot-shared/dist/user-sandbox-setting.js'
 import { parseAdminManagedCodexApprovalRequest, parseAdminManagedCodexApprovalResult,
   type VerifyManagedCodexHumanParams, type VerifyManagedCodexHumanResult } from 'crabot-shared/dist/admin-managed-codex-approval.js'
 import { parseChatMultipartMetadata } from 'crabot-client'
@@ -1111,6 +1112,7 @@ export class AdminModule extends ModuleBase {
     this.registerMethod('verify_workspace_relocation_start', this.handleVerifyWorkspaceRelocationStart.bind(this))
     this.registerMethod('verify_workspace_relocation_job_query', this.handleVerifyWorkspaceRelocationJobQuery.bind(this))
     this.registerMethod('verify_managed_codex_human', this.handleVerifyManagedCodexHuman.bind(this))
+    this.registerMethod('verify_user_sandbox_human', this.handleVerifyUserSandboxHuman.bind(this))
     this.registerMethod('verify_workspace_relocation_request', this.handleVerifyWorkspaceRelocationRequest.bind(this))
     this.registerMethod('quiesce_workspace_relocation_web', this.handleQuiesceWorkspaceRelocationWeb.bind(this))
     this.registerMethod('prepare_workspace_relocation_completion', (params, context) => this.workspaceFinalizationAccess().prepare(params, context?.authorizationBearer))
@@ -3798,6 +3800,15 @@ export class AdminModule extends ModuleBase {
   }
 
   private async handleVerifyManagedCodexHuman(params: VerifyManagedCodexHumanParams, context?: RpcHandlerContext): Promise<VerifyManagedCodexHumanResult> {
+    return this.verifyCurrentHumanLogin(params, context)
+  }
+
+  private async handleVerifyUserSandboxHuman(params: VerifyUserSandboxHumanParams, context?: RpcHandlerContext): Promise<VerifyUserSandboxHumanResult> {
+    return this.verifyCurrentHumanLogin(params, context)
+  }
+
+  /** Read-only login identity; each caller retains its own task or setting authority. */
+  private async verifyCurrentHumanLogin(params: Record<string, never>, context?: RpcHandlerContext): Promise<{ verified: true; human_session: string }> {
     if (!params || typeof params !== 'object' || Array.isArray(params) || Object.keys(params).length !== 0) {
       throw new RpcError('INVALID_PARAMS', '人类会话核验不接受业务参数。')
     }

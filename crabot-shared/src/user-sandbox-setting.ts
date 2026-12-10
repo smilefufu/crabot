@@ -1,4 +1,10 @@
-/** Admin protocol §3.10.4. Supplied only by the qualified local settings service. */
+/** Admin protocol §3.10.4. Human login checks and qualified local settings contracts. */
+export type VerifyUserSandboxHumanParams = Record<string, never>
+export interface VerifyUserSandboxHumanResult {
+  verified: true
+  human_session: string
+}
+
 export interface VerifiedUserSandboxSetting {
   installation_id: string
   owner: string
