@@ -519,13 +519,211 @@ export async function* streamWithRetry<T>(
   }
 }
 
+const CONTEXT_WINDOW_BODY_CODES = new Set([
+  'context_length_exceeded',
+  'context_window_exceeded',
+  'string_above_max_length',
+  'prompt_too_long',
+  'input_too_long',
+  'request_too_large',
+  'payload_too_large',
+])
+
+const NON_CAPACITY_BODY_CODES = new Set([
+  'content_filter',
+  'data_inspection_failed',
+  'datainspectionfailed',
+  'invalid_api_key',
+  'invalid_authentication',
+  'authentication_error',
+  'permission_error',
+  'insufficient_quota',
+  'quota_exceeded',
+  'balance_exhausted',
+  'credit_exhausted',
+  'billing_not_active',
+  'rate_limit_exceeded',
+  'model_not_found',
+  'server_is_overloaded',
+])
+
+const NON_PROBE_HTTP_STATUS = new Set([401, 403, 404, 405, 429])
+
+const UNREACHABLE_NETWORK_CODES = new Set([
+  'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH',
+])
+
+const NON_CAPACITY_MESSAGE_RE = new RegExp([
+  String.raw`rate[ _-]?limit`,
+  String.raw`tokens?\s+per\s+minute`,
+  String.raw`requests?\s+per\s+minute`,
+  String.raw`\btpm\b`,
+  String.raw`\brpm\b`,
+  String.raw`too\s+many\s+requests`,
+  String.raw`(?:http|status|provider|error)\s*[:=]?\s*(?:401|403|404|405|429)\b`,
+  String.raw`insufficient[ _-]?quota`,
+  String.raw`quota[ _-]?exceeded`,
+  String.raw`balance[ _-]?exhausted`,
+  String.raw`credit[ _-]?exhausted`,
+  String.raw`billing[ _-]?not[ _-]?active`,
+  String.raw`account\s+balance`,
+  String.raw`invalid[ _-]?api[ _-]?key`,
+  String.raw`api[ _-]?key.{0,16}invalid`,
+  String.raw`authentication\s+failed`,
+  String.raw`\bunauthorized\b`,
+  String.raw`\bforbidden\b`,
+  String.raw`content[ _-]?filter`,
+  String.raw`data[ _-]?inspection[ _-]?failed`,
+  String.raw`model.{0,24}not\s+found`,
+  String.raw`(?:unknown|invalid)\s+model`,
+  String.raw`(?:access|refresh|auth|oauth|bearer|csrf|session)[ _-]?token`,
+  String.raw`余额不足`,
+  String.raw`额度不足`,
+  String.raw`配额超限`,
+  String.raw`限流`,
+  String.raw`内容安全`,
+  String.raw`敏感内容`,
+].join('|'), 'i')
+
+const PURE_OUTPUT_TOKEN_PARAM_RE = /\b(?:max_tokens|max_output_tokens|max_completion_tokens)\b/i
+const INPUT_OR_CONTEXT_HINT_RE = /\b(?:context|input|prompt|messages)\b|输入|上下文/i
+
+const ENGLISH_CAPACITY_SUBJECT_RE =
+  /\b(?:context|tokens?|prompt|input|payload|max_model_len|sequence\s+length|content\s+length|messages\s+length|total\s+length)\b/i
+const ENGLISH_CAPACITY_OVERFLOW_RE =
+  /\b(?:exceed(?:s|ed|ing)?|too\s+(?:long|large|big|many)|over\s+(?:the\s+)?(?:max|limit|budget)|above\s+(?:the\s+)?(?:max|limit|budget)|overflow(?:ed|s)?|token\s+budget|length\s+limit|maximum\s+(?:allowed|length|tokens?|context|window|size))\b/i
+const CHINESE_CAPACITY_SUBJECT_RE = /(?:上下文|输入|提示词?|长度|字数|字符数?|令牌|token|窗口|预算)/i
+const CHINESE_CAPACITY_OVERFLOW_RE = /(?:超过|超出|过长|过大|太多|上限|限制|溢出|超限|太大|最大(?:长度|限制|上限|窗口|允许))/i
+
+function isAbortErrorObject(error: unknown): boolean {
+  return (error instanceof Error || (typeof error === 'object' && error !== null))
+    && (error as { name?: unknown }).name === 'AbortError'
+}
+
+function extractErrorStatus(error: unknown): number | undefined {
+  if (error instanceof HttpResponseError) return error.status
+  if (error && typeof error === 'object') {
+    const status = (error as { status?: unknown }).status
+    if (typeof status === 'number') return status
+  }
+  return undefined
+}
+
+function collectCodesFromObject(obj: unknown, out: string[]): void {
+  if (!obj || typeof obj !== 'object') return
+  const rec = obj as { code?: unknown; type?: unknown; error?: unknown }
+  if (typeof rec.code === 'string') out.push(rec.code)
+  if (typeof rec.type === 'string') out.push(rec.type)
+  if (rec.error && typeof rec.error === 'object') {
+    collectCodesFromObject(rec.error, out)
+  } else if (typeof rec.error === 'string' && rec.error.trim().startsWith('{')) {
+    try {
+      collectCodesFromObject(JSON.parse(rec.error), out)
+    } catch { /* ignore non-JSON nested error string */ }
+  }
+}
+
+function extractErrorBodyCodes(error: unknown): string[] {
+  const codes: string[] = []
+  if (error instanceof HttpResponseError) {
+    if (error.bodyCode) codes.push(error.bodyCode)
+    try {
+      const payload = error.body.trim().startsWith('data:')
+        ? error.body.split(/\r?\n/).filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trim()).find((line) => line.startsWith('{')) ?? error.body
+        : error.body
+      collectCodesFromObject(JSON.parse(payload), codes)
+    } catch { /* not JSON */ }
+    return codes
+  }
+  if (error && typeof error === 'object') {
+    collectCodesFromObject(error, codes)
+  }
+  return codes
+}
+
+function extractErrorText(error: unknown): string {
+  if (error instanceof HttpResponseError) {
+    return `${error.message}\n${error.body.slice(0, 2000)}`
+  }
+  if (error instanceof Error) {
+    const inner = (error as Error & { error?: unknown }).error
+    if (inner === undefined) return error.message
+    try {
+      const serialized = typeof inner === 'string' ? inner : JSON.stringify(inner)
+      return serialized ? `${error.message}\n${serialized.slice(0, 2000)}` : error.message
+    } catch {
+      return error.message
+    }
+  }
+  return String(error)
+}
+
+function hasUnreachableNetworkCode(error: unknown): boolean {
+  const seen = new Set<unknown>()
+  let cur: unknown = error
+  while (cur instanceof Error && !seen.has(cur)) {
+    seen.add(cur)
+    const code = (cur as Error & { code?: unknown }).code
+    if (typeof code === 'string' && UNREACHABLE_NETWORK_CODES.has(code)) return true
+    cur = (cur as Error & { cause?: unknown }).cause
+  }
+  return false
+}
+
+function isHardExcludedFromCapacityOrProbe(
+  error: unknown,
+  status: number | undefined,
+  bodyCodes: ReadonlyArray<string>,
+  text: string,
+): boolean {
+  if (isAbortErrorObject(error)) return true
+  if (hasUnreachableNetworkCode(error)) return true
+  if (isOverloadedError(error)) return true
+  if (status !== undefined && NON_PROBE_HTTP_STATUS.has(status)) return true
+  if (bodyCodes.some((code) => NON_CAPACITY_BODY_CODES.has(code.toLowerCase()))) return true
+  if (NON_CAPACITY_MESSAGE_RE.test(text)) return true
+  return false
+}
+
+/**
+ * 压缩摘要/超大片段归约阶段的未分类错误试探守卫（纯黑名单）：
+ * 排除中止、网络不可达、过载/429、401/403/404/405 及明确鉴权/配额/内容审查/模型不存在等非容量错误后，
+ * 允许对其余未知错误（含未知 400/422/5xx 及无状态码流错）执行有限次单枪折半试探。
+ */
+export function canProbeShrinkOnCompactionError(error: unknown): boolean {
+  const status = extractErrorStatus(error)
+  const bodyCodes = extractErrorBodyCodes(error)
+  const text = extractErrorText(error)
+  return !isHardExcludedFromCapacityOrProbe(error, status, bodyCodes, text)
+}
+
 /** 仅识别有明确容量含义的错误；百炼范围错误还需调用方证明请求非空。 */
 export function isContextWindowError(error: unknown, nonEmptyInput = false): boolean {
-  const message = error instanceof HttpResponseError
-    ? `${error.message}\n${error.body.slice(0, 2000)}`
-    : error instanceof Error
-      ? error.message
-      : String(error)
-  return /(?:maximum\s+)?context.{0,24}(?:length|window|limit|too\s+(?:long|large)|exceed)|prompt.{0,24}too\s+(?:long|large)|too\s+many\s+tokens|token\s+limit.{0,16}(?:exceed|reach)|(?:input|prompt|request|messages?).{0,32}(?:exceed|over|above).{0,32}(?:\d[\d,]*[- ]?)?tokens?\s*(?:budget|limit|window|capacity)/i.test(message)
-    || (nonEmptyInput && /Range of input length should be \[1,\s*\d+\]/i.test(message))
+  const status = extractErrorStatus(error)
+  const bodyCodes = extractErrorBodyCodes(error)
+  const text = extractErrorText(error)
+
+  // 第一层：硬排除（非超窗错误、5xx 走常规重试而非直接判定超窗、纯输出参数错误）
+  if (isHardExcludedFromCapacityOrProbe(error, status, bodyCodes, text)) return false
+  if (status !== undefined && status >= 500) return false
+  if (PURE_OUTPUT_TOKEN_PARAM_RE.test(text) && !INPUT_OR_CONTEXT_HINT_RE.test(text)) return false
+
+  // 第二层：协议硬信号
+  if (status === 413) return true
+  if (bodyCodes.some((code) => CONTEXT_WINDOW_BODY_CODES.has(code.toLowerCase()))) return true
+
+  // 第三层：已有模式 + 中英文跨语言容量超限语义双特征
+  if (/(?:maximum\s+)?context.{0,24}(?:length|window|limit|too\s+(?:long|large)|exceed)|prompt.{0,24}too\s+(?:long|large)|too\s+many\s+tokens|token\s+limit.{0,16}(?:exceed|reach)|(?:input|prompt|request|messages?).{0,32}(?:exceed|over|above).{0,32}(?:\d[\d,]*[- ]?)?tokens?\s*(?:budget|limit|window|capacity)/i.test(text)) {
+    return true
+  }
+  if (nonEmptyInput && /Range of input length should be \[1,\s*\d+\]/i.test(text)) {
+    return true
+  }
+  if (ENGLISH_CAPACITY_SUBJECT_RE.test(text) && ENGLISH_CAPACITY_OVERFLOW_RE.test(text)) {
+    return true
+  }
+  if (CHINESE_CAPACITY_SUBJECT_RE.test(text) && CHINESE_CAPACITY_OVERFLOW_RE.test(text)) {
+    return true
+  }
+  return false
 }

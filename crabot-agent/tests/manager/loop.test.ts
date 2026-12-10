@@ -1068,7 +1068,7 @@ describe('ManagerLoop', () => {
       async *stream(params) {
         if (params.systemPrompt.includes(FOLD_SYSTEM_PROMPT_MARKER)) {
           foldAttempts.push({ ...params, messages: [...params.messages] })
-          if (foldAttempts.length === 2) throw new Error('second compaction batch failed')
+          if (foldAttempts.length >= 2) throw new Error('second compaction batch failed')
         }
         yield* base.adapter.stream(params)
       },
@@ -1100,7 +1100,7 @@ describe('ManagerLoop', () => {
     }))).resolves.toMatchObject({ outcome: 'failed', contextRecoveryRequired: true,
       error: expect.stringContaining('second compaction batch failed') })
 
-    expect(foldAttempts).toHaveLength(2)
+    expect(foldAttempts).toHaveLength(4)
     for (const call of foldAttempts) {
       expect(JSON.stringify(call.messages)).not.toContain('PARTIAL_CURRENT_HUMAN')
     }
