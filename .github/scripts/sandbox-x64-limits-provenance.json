@@ -1,0 +1,25 @@
+{
+  "original_qualification": "linux-arm64-p119-real-work-hard-limit-20261208.json",
+  "original_sources": {
+    "guest-body.py": "ea76f58db46a82c243d1921fea1616f806f9956910919ce39f0de33f9084bd0a",
+    "qualification-library.py": "dc2fc77bf6bff1c77ad5ba9dff46f9b4445f7d7cc8d69aad17d0d85ef305ff4a"
+  },
+  "original_qualified_functions_copied_unchanged": [
+    "core_snapshot",
+    "parent_limits",
+    "work_snapshot",
+    "return_check",
+    "agent_birth",
+    "NODE_SAMPLE",
+    "start_limit_shell",
+    "shell_proof",
+    "counters",
+    "permit_sample",
+    "qualify"
+  ],
+  "original_ShellFixture_copied_unchanged": true,
+  "adaptation": "Fresh native x64 using exact qualified package, original official enrollment/authenticated Admin chat and builtin Bash. Original finite sample and strict Work thresholds unchanged; require actual throttling/EAGAIN/one memory child SIGKILL, sibling live Git/durable delivery, same Core and Agent and precise resource return. No host stress or system configuration changes.",
+  "package_source_run": 48532437798,
+  "package_sha256": "66b725250cf522dbe74bd856acef3ce3fa3a6f316d5822da5484e87875c983b6",
+  "product_code_changes": false
+}
