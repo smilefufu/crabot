@@ -1,4 +1,10 @@
 {
+  "linux-x64": {
+    "version": "3.12.12",
+    "name": "cpython-3.12.12+20260211-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
+    "key": "cpython-3.12.12-linux-x86_64-gnu",
+    "sha256": "1dbaa624a09e15afe7efbdac08d42993135a68db8d34f986ef6977a6d77bdc3c"
+  },
   "linux-arm64": {
     "version": "3.12.12",
     "name": "cpython-3.12.12+20260211-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz",
