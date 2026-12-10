@@ -64,8 +64,8 @@ export async function prepareWindowsFirstLaunch(options: {
       buttons: ['接入已有数据', '取消'], defaultId: 0, cancelId: 1 })
     if (answer.response !== 0) return null
   }
-  const dataDir = legacy ? management.ensurePrivateDataRoot(path.join(programs.installRoot, 'data'))
-    : bound?.dataDir ?? management.ensurePrivateDataRoot(path.join(programs.installRoot, 'data'))
+  const dataDir = legacy ? management.ensurePrivateDataRoot(path.join(programs.installRoot, 'data'), { label: '数据目录' })
+    : bound?.dataDir ?? management.ensurePrivateDataRoot(path.join(programs.installRoot, 'data'), { label: '数据目录' })
   let restartCopy = false
   if (legacy && bound?.dataDir === dataDir && (await fs.readdir(dataDir)).some(name => !['cli.lock', 'desktop-profile'].includes(name))) {
     const retry = await dialog.showMessageBox({ type: 'warning', title: '重新导入数据', message: '上次导入尚未完成，重新复制原数据？',

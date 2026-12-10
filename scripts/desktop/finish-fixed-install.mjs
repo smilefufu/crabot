@@ -30,7 +30,7 @@ export async function finishFixedDesktopInstall(root, { verify = verifyDesktopPr
       { installRoot: root, executable: oldExecutable, version: reference.selection.version },
       { installRoot: root, executable, version: record.selection.version })
   }
-  const proofs = management.ensurePrivateDataRoot(path.join(root, 'app/payloads'))
+  const proofs = management.ensurePrivateDataRoot(path.join(root, 'app/payloads'), { label: '程序校验目录' })
   const proof = path.join(proofs, record.selection.gui_id + '.json')
   try {
     if (await fs.readFile(proof, 'utf8') !== JSON.stringify(record) + '\n') throw new Error('Installed payload record changed')

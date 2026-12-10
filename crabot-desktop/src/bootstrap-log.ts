@@ -13,12 +13,15 @@ type Event = { phase: string; at: string; code?: string; app_version?: string; d
 export function openBootstrapLog(profile: string, files: Files): ((event: Event) => void) | undefined {
   let fd: number | undefined
   try {
-    const directory = fs.lstatSync(profile), file = path.join(profile, 'bootstrap.log')
+    const directory = fs.lstatSync(profile)
+    if (!directory.isDirectory() || directory.isSymbolicLink()) return
+    const canonical = fs.realpathSync(profile)
+    if (process.platform !== 'win32' && canonical !== profile) return
+    const file = path.join(canonical, 'bootstrap.log')
     const profileCurrent = () => {
       const current = fs.lstatSync(profile)
       return current.isDirectory() && !current.isSymbolicLink() && current.dev === directory.dev && current.ino === directory.ino
-        && fs.realpathSync(profile) === profile && files.isOwnedDirectory(profile)
-
+        && fs.realpathSync(profile) === canonical && files.isOwnedDirectory(canonical)
     }
     if (!profileCurrent()) return
     const open = (append = true) => {

@@ -127,9 +127,13 @@ async function quit(): Promise<boolean> {
   return pendingQuit
 }
 function show() { window?.show(); window?.focus() }
-const bootstrapHistory: { phase: string; at: string; code?: string; app_version?: string }[] = []
+const bootstrapHistory: { phase: string; at: string; code?: string; app_version?: string; detail?: string }[] = []
 let bootstrapLog: ReturnType<typeof openBootstrapLog>
 process.on('uncaughtExceptionMonitor', error => logBootstrapException(event => bootstrapLog?.(event), error))
+function bootstrapErrorCode(error: unknown): string | undefined {
+  const code = (error as { code?: unknown })?.code
+  return typeof code === 'string' && /^[A-Z0-9_]{1,128}$/.test(code) ? code : undefined
+}
 function bootstrapStage(phase: string, fields: { code?: string; app_version?: string; detail?: string } = {}) {
   const event = { phase, at: new Date().toISOString(), ...fields }
   const line = JSON.stringify({ component: 'desktop-bootstrap', ...event })
@@ -222,9 +226,12 @@ async function boot() {
   if (windowsFirstUse) {
     if (fixedWindows) {
       try {
-        const own = existsSync(path.join(windowsRoot, 'desktop-installation.json')) ? verifier.readDesktopInstallation(windowsRoot) : null
         const management = createRequire(import.meta.url)('./bootstrap/scripts/lib/desktop-management.cjs')
-        const profileData = own && management.readDesktopManagement(own.dataDir) ? own.dataDir : management.ensurePrivateDataRoot(path.join(windowsRoot, 'data'))
+        management.requireExistingDataRoot(windowsRoot, { label: '安装目录' })
+        const own = existsSync(path.join(windowsRoot, 'desktop-installation.json')) ? verifier.readDesktopInstallation(windowsRoot) : null
+        const profileData = own && management.readDesktopManagement(own.dataDir)
+          ? management.requireExistingDataRoot(own.dataDir, { label: '数据目录' })
+          : management.ensurePrivateDataRoot(path.join(windowsRoot, 'data'), { label: '数据目录' })
         configureProfile(profileData)
       } catch (error) {
         dataLocationError = error
@@ -241,6 +248,10 @@ async function boot() {
       if (!process.argv.includes('--background')) show()
     }
     if (dataLocationError) {
+      bootstrapStage('data-preparation-failed', {
+        code: bootstrapErrorCode(dataLocationError),
+        detail: dataLocationError instanceof Error ? dataLocationError.message : String(dataLocationError),
+      })
       show()
       if (await startupPage!.retry(dataLocationError, path.join(app.getPath('userData'), 'bootstrap.log'))) app.relaunch()
       quitting = true; app.quit(); return
@@ -268,7 +279,10 @@ async function boot() {
       } catch (error) {
         if (!startupPage) throw error
         preparingData = false
-        bootstrapStage('data-preparation-failed', { detail: error instanceof Error ? error.message : String(error) })
+        bootstrapStage('data-preparation-failed', {
+          code: bootstrapErrorCode(error),
+          detail: error instanceof Error ? error.message : String(error),
+        })
         show()
         if (!await startupPage.retry(error, path.join(app.getPath('userData'), 'bootstrap.log'))) { quitting = true; app.quit(); return }
       } finally { preparingData = false; preparationAbort = undefined }
@@ -286,7 +300,7 @@ async function boot() {
     verifier.applyDesktopEnvironment(installation)
     bootstrapStage('environment-bound')
     const management = createRequire(import.meta.url)('./bootstrap/scripts/lib/desktop-management.cjs')
-    dataRoot = management.requireExistingDataRoot(installation.dataDir)
+    dataRoot = management.requireExistingDataRoot(installation.dataDir, { label: '数据目录' })
     configureProfile(dataRoot)
     bootstrapStage('profile-configured')
     if (!claimInstance()) return
@@ -331,6 +345,10 @@ async function boot() {
         break
       } catch (error) {
         preparingData = false
+        bootstrapStage('data-preparation-failed', {
+          code: bootstrapErrorCode(error),
+          detail: error instanceof Error ? error.message : String(error),
+        })
         const relaunch = !startupPage
         if (!startupPage) {
           mainSession = session.fromPartition('persist:crabot-desktop')
@@ -393,7 +411,10 @@ async function boot() {
         break
       } catch (error) {
         preparingData = false
-        bootstrapStage('data-preparation-failed', { detail: error instanceof Error ? error.message : String(error) })
+        bootstrapStage('data-preparation-failed', {
+          code: bootstrapErrorCode(error),
+          detail: error instanceof Error ? error.message : String(error),
+        })
         show()
         const retry = startupPage ? await startupPage.retry(error, path.join(app.getPath('userData'), 'bootstrap.log'))
           : (await dialog.showMessageBox({ type: 'error', title: '选择数据位置', message: error instanceof Error ? error.message : String(error), buttons: ['重试', '退出 Crabot'], cancelId: 1 })).response === 0
@@ -407,7 +428,7 @@ async function boot() {
     if (installation && resolved !== dataRoot) throw Object.assign(new Error('Installed data binding changed'), { code: 'CRABOT_DESKTOP_INSTALLATION' })
     dataRoot = resolved
     const management = (await loadCore('scripts/lib/desktop-management.cjs')).default
-    dataRoot = installation || existsSync(dataRoot) ? management.requireExistingDataRoot(dataRoot) : management.ensurePrivateDataRoot(dataRoot)
+    dataRoot = installation || existsSync(dataRoot) ? management.requireExistingDataRoot(dataRoot, { label: '数据目录' }) : management.ensurePrivateDataRoot(dataRoot, { label: '数据目录' })
     if (!installation) configureProfile(dataRoot)
   } catch (error) { initialError = error }
   bootstrapStage('data-location-checked')
@@ -599,7 +620,7 @@ void boot().catch(async error => {
   await app.whenReady()
   let message = 'CRABOT 启动失败。'
   console.error(error)
-  if (['CRABOT_MAC_APP_BINDING', 'CRABOT_MAC_ADMISSION', 'CRABOT_DATA_MISSING', 'CRABOT_DESKTOP_TAKEOVER_REQUIRED'].includes(error?.code)) message = error.message
+  if (['CRABOT_MAC_APP_BINDING', 'CRABOT_MAC_ADMISSION', 'CRABOT_DATA_MISSING', 'CRABOT_DATA_NOT_PRIVATE', 'CRABOT_DESKTOP_TAKEOVER_REQUIRED'].includes(error?.code)) message = error.message
   if (['CRABOT_DESKTOP_REMOVAL', 'CRABOT_DESKTOP_REMOVAL_PENDING'].includes(error?.code)) message = 'CRABOT 卸载尚未完成。请继续卸载，或使用同版/更高版离线安装器修复。用户数据已保留。'
   else if (['CRABOT_DESKTOP_INSTALLATION', 'CRABOT_CORE_INTEGRITY'].includes(error?.code)) message = 'CRABOT 安装位置、内置文件或版本对未通过校验，请使用同版或更高版安装包修复。已有数据保留。'
   if (error instanceof Error && message !== error.message) message += `\n${error.message}`

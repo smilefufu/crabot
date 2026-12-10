@@ -17,7 +17,7 @@ async function present(file) { try { return await fs.lstat(file) } catch (error)
 export async function readFirstLaunchPrograms({ resources, pinText }) {
   resources = await fs.realpath(resources)
   const guiRoot = path.resolve(resources, process.platform === 'darwin' ? '../../..' : '..')
-  const installRoot = management.requireExistingDataRoot(installation.guiInstallationRoot(guiRoot))
+  const installRoot = management.requireExistingDataRoot(installation.guiInstallationRoot(guiRoot), { label: '安装目录' })
   const fixed = guiRoot === path.join(installRoot, 'program/gui')
   let selection
   try { selection = JSON.parse(pinText) } catch { fail() }
@@ -62,12 +62,12 @@ export async function readFirstLaunchPrograms({ resources, pinText }) {
 }
 export async function bindFirstLaunchData(programs, dataDir) {
   const root = programs.installRoot
-  dataDir = management.requireExistingDataRoot(dataDir)
+  dataDir = management.requireExistingDataRoot(dataDir, { label: '数据目录' })
   const lock = await acquireExistingCliLock(root, 'desktop-first-launch-binding')
   try {
     const bin = path.join(root, 'bin')
-    if (!await present(bin)) management.ensurePrivateDataRoot(bin)
-    else management.requireExistingDataRoot(bin)
+    if (!await present(bin)) management.ensurePrivateDataRoot(bin, { label: '命令目录' })
+    else management.requireExistingDataRoot(bin, { label: '命令目录' })
     const name = process.platform === 'win32' ? 'crabot.exe' : 'crabot', command = path.join(bin, name)
     const expected = path.join(programs.source?.coreRoot ?? programs.coreRoot, 'bin', name)
     if (await present(command)) {
@@ -110,7 +110,7 @@ export async function bindFirstLaunchData(programs, dataDir) {
         ...(external ? { data_dir: dataDir, data_identity: { dev: String(data.dev), ino: String(data.ino) } } : {}) })
     }
     const own = installation.readDesktopInstallation(root)
-    const directory = management.ensurePrivateDataRoot(path.join(root, 'app/payloads'))
+    const directory = management.ensurePrivateDataRoot(path.join(root, 'app/payloads'), { label: '程序校验目录' })
     const file = path.join(directory, programs.selection.gui_id + '.json'), text = JSON.stringify(programs.payload) + '\n'
     if (await present(file)) { if (await fs.readFile(file, 'utf8') !== text) fail() }
     else await privateJson(file, programs.payload)

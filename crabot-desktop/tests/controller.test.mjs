@@ -565,4 +565,11 @@ test('port EACCES, invalid port, and startup failure report clear diagnostics', 
   assert.equal(state.phase, 'error')
   assert.equal(state.code, 'CRABOT_START_FAILED')
   assert.match(state.message, /admin-web\.log/)
+
+  controller.startCore = async () => { throw Object.assign(new Error('安装目录（D:\\Crabot）访问权限未通过检查'), { code: 'CRABOT_DATA_NOT_PRIVATE' }) }
+  state = await controller.start()
+  assert.equal(state.phase, 'error')
+  assert.equal(state.code, 'CRABOT_DATA_NOT_PRIVATE')
+  assert.match(state.message, /访问权限/)
+  assert.doesNotMatch(state.message, /接管|D:\\Crabot/)
 })

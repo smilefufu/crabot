@@ -42,10 +42,24 @@ test('existing data requires explicit takeover; source CLI environment retains i
   assert.equal(readFileSync(join(data, 'admin', 'credentials.json'), 'utf8'), 'preserve-old')
 })
 
-test('unknown broad data permissions are not silently changed', { skip: process.platform === 'win32' }, t => {
+test('unknown broad data permissions are not silently changed and report concrete path and cause', { skip: process.platform === 'win32' }, t => {
   const { data } = fixture(t)
   chmodSync(data, 0o755)
-  assert.throws(() => management.ensurePrivateDataRoot(data), { code: 'CRABOT_DATA_NOT_PRIVATE' })
+  assert.throws(() => management.ensurePrivateDataRoot(data), error =>
+    error.code === 'CRABOT_DATA_NOT_PRIVATE'
+    && error.directory === data
+    && error.reason === 'not_private_mode'
+    && error.message.includes('数据目录')
+    && error.message.includes(data)
+    && error.message.includes('0755'))
+  chmodSync(data, 0o777)
+  assert.throws(() => management.requireExistingDataRoot(data, { label: '安装目录' }), error =>
+    error.code === 'CRABOT_DATA_NOT_PRIVATE'
+    && error.directory === data
+    && error.reason === 'other_writer'
+    && error.message.includes('安装目录')
+    && error.message.includes(data)
+    && error.message.includes('0777'))
 })
 
 test('common start migrations preserve success/failure schema settlement without starting a service', async t => {
