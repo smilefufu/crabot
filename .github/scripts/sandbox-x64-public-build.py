@@ -64,7 +64,7 @@ def main():
     frozen = json.loads((scratch / 'downloads/fixed-images/provenance-amd64.json').read_bytes())
     materials = scratch / 'materials'
     materials.mkdir()
-    for name in ['display', 'terminal', 'python', 'uv']:
+    for name in ['display', 'terminal', 'python']:
         (materials / name).mkdir()
     jobs = []
     for kind in ['display', 'terminal']:
@@ -75,24 +75,26 @@ def main():
     pins = json.loads((source / 'scripts/execution/worker-executors.json').read_bytes())
     codex, claude = pins['architectures']['amd64']['codex'], pins['architectures']['amd64']['claude']
     python = json.loads((source / 'scripts/scrapling/python-archives.json').read_bytes())['linux-x64']
-    runtime = json.loads((source / 'scripts/desktop/runtime.json').read_bytes())
-    uv = runtime['uv']['linux-x64']
     jobs += [('https://registry.npmjs.org/@openai/codex/-/codex-' + pins['codex_version'] + '-linux-x64.tgz',
               materials / 'codex.tgz', codex['bytes'], base64.b64decode(codex['sha512_sri'][7:]), 'sha512'),
              ('https://downloads.claude.ai/claude-code-releases/' + pins['claude_version'] + '/linux-x64/claude',
               materials / 'claude', claude['bytes'], bytes.fromhex(claude['sha256']), 'sha256'),
              ('https://github.com/astral-sh/python-build-standalone/releases/download/20260211/' + urllib.parse.quote(python['name']),
               materials / 'python' / python['name'], 33887801, bytes.fromhex(python['sha256']), 'sha256'),
-             ('https://github.com/astral-sh/uv/releases/download/' + runtime['versions']['uv'] + '/' + uv['name'],
-              materials / uv['name'], None, bytes.fromhex(uv['sha256']), 'sha256')]
+             ('https://github.com/smilefufu/crabot/releases/download/v2026.12.4.1/crabot-v2026.12.4.1-linux-x64.tar.gz',
+              materials / 'public-preview.tar.gz', 394850412,
+              bytes.fromhex('83ab7af5d1fc3a69d1d015c4503b53df988fbb03086d4b64aad4454c1882bfe9'), 'sha256')]
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         for future in [pool.submit(download, *job) for job in jobs]:
             future.result()
-    execute('tar', '-xf', materials / uv['name'], '-C', materials / 'uv', '--strip-components=1', cwd=source)
-    environment = {**os.environ, 'PATH': str(materials / 'uv') + os.pathsep + os.environ['PATH'],
-                   'CRABOT_PYTHON_ASSET_DIR': str(materials / 'python'), 'PYTHONNOUSERSITE': '1', 'PYTHONDONTWRITEBYTECODE': '1'}
+    environment = {**os.environ, 'PYTHONNOUSERSITE': '1', 'PYTHONDONTWRITEBYTECODE': '1'}
     assert execute('node', '--version', cwd=source) == 'v22.22.3'
-    for script in ['prepare-scrapling.mjs', 'prepare-product-runtime.mjs', 'prepare-computer-use.mjs', 'prepare-execution-runtime.mjs']:
+    execute('python3', Path(__file__).with_name('sandbox-x64-reuse-public-scrapling.py'), source,
+            materials / 'public-preview.tar.gz', materials / 'python' / python['name'], scratch,
+            cwd=source, env=environment, timeout=240, log=scratch / 'reuse-public-dependencies.log')
+    execute('node', source / 'scripts/prepare-scrapling.mjs', '--check', cwd=source, env=environment,
+            timeout=90, log=scratch / 'verify-scrapling.log')
+    for script in ['prepare-product-runtime.mjs', 'prepare-computer-use.mjs', 'prepare-execution-runtime.mjs']:
         args = ['--version=' + VERSION] if script == 'prepare-product-runtime.mjs' else []
         execute('node', source / 'scripts' / script, *args, cwd=source, env=environment,
                 timeout=1500, log=scratch / (script + '.log'))

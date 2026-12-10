@@ -32,7 +32,8 @@ jobs:
           sudo -n apt-get update -qq
           sudo -n apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils ovmf build-essential libcurl4-openssl-dev libexpat1-dev zlib1g-dev
           python3 -I -B qualifier/.github/scripts/test_sandbox_x64_current_build.py
-          python3 -I -B -m py_compile qualifier/.github/scripts/sandbox-x64-public-build.py qualifier/.github/scripts/sandbox-x64-current-{host,guest}.py qualifier/.github/scripts/sandbox-x64-business-library.py
+          python3 -I -B qualifier/.github/scripts/test_sandbox_x64_public_reuse.py
+          python3 -I -B -m py_compile qualifier/.github/scripts/sandbox-x64-public-build.py qualifier/.github/scripts/sandbox-x64-reuse-public-scrapling.py qualifier/.github/scripts/sandbox-x64-current-{host,guest}.py qualifier/.github/scripts/sandbox-x64-business-library.py
       - name: Build exact source from public fixed inputs with standard stager
         shell: bash
         run: |
@@ -52,6 +53,7 @@ jobs:
           path: |
             ${{ runner.temp }}/crabot-x64-current-build/*.log
             ${{ runner.temp }}/crabot-x64-current-build/package-proof.json
+            ${{ runner.temp }}/crabot-x64-current-build/public-dependency-reuse.json
             ${{ runner.temp }}/crabot-x64-current-build/current-system-linux-x64.tar.gz
             ${{ runner.temp }}/crabot-x64-current-kvm/*.log
             ${{ runner.temp }}/crabot-x64-current-kvm/result.json
