@@ -26,7 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 42aab38e55865706f100c65aba0094ac046ab368
+          ref: caceb5e4bbf2951a6c42f945a440a412053784a3
 
       - uses: pnpm/action-setup@v4
         # 不传 version，从根 package.json 的 packageManager 字段读取
@@ -417,7 +417,7 @@ jobs:
         with:
           draft: true
           tag_name: v2026.12.10.1
-          target_commitish: 42aab38e55865706f100c65aba0094ac046ab368
+          target_commitish: caceb5e4bbf2951a6c42f945a440a412053784a3
           files: |
             crabot-*.tar.gz
             crabot-*.tar.gz.sha256
