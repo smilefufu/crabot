@@ -16,6 +16,9 @@ if ([IO.Path]::GetFullPath($env:USERPROFILE) -ne $homeRoot -or (Test-Path -Liter
 $osStartMenu = Join-Path ([Environment]::GetFolderPath('Programs')) 'Crabot.lnk'
 $menuBefore = if(Test-Path -LiteralPath $osStartMenu){[IO.File]::ReadAllBytes($osStartMenu)}else{$null}
 if(Test-Path -LiteralPath $osStartMenu){Remove-Item -LiteralPath $osStartMenu}
+$osDesktopShortcut = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Crabot.lnk'
+$desktopBefore = if(Test-Path -LiteralPath $osDesktopShortcut){[IO.File]::ReadAllBytes($osDesktopShortcut)}else{$null}
+if(Test-Path -LiteralPath $osDesktopShortcut){Remove-Item -LiteralPath $osDesktopShortcut}
 $target = Join-Path ([IO.Path]::GetPathRoot($env:RUNNER_TEMP)) ('Crabot wrapper UI ' + [guid]::NewGuid().ToString('N'))
 if (Test-Path -LiteralPath $target) { throw 'Expected an absent new folder directly under the selected drive' }
 Add-Type @'
@@ -133,6 +136,15 @@ try {
  if ($Expected -eq 'space') { return }
  $installed=Get-Content (Join-Path $target 'desktop-installation.json') -Raw | ConvertFrom-Json
  if ($installed.install_root -ne $target) { throw 'GUI bound another installation root' }
+ if (!$UpgradeInstaller) {
+  $expectedGui = [IO.Path]::GetFullPath((Join-Path $target 'program/gui/Crabot.exe'))
+  foreach ($kind in @('Programs', 'Desktop')) {
+   $shortcutPath = Join-Path ([Environment]::GetFolderPath($kind)) 'Crabot.lnk'
+   if (!(Test-Path -LiteralPath $shortcutPath)) { throw "Missing $kind shortcut after install: $shortcutPath" }
+   $shortcutObj = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcutPath)
+   if ($shortcutObj.TargetPath -ne $expectedGui) { throw "Unexpected $kind shortcut target: $($shortcutObj.TargetPath)" }
+  }
+ }
  if ($UpgradeInstaller) {
   if (!$ExpectedVersion) { throw 'Expected candidate version required for upgrade acceptance' }
   $beforeSelection = Get-Content (Join-Path $target 'current-release.json') -Raw | ConvertFrom-Json
@@ -262,6 +274,9 @@ try {
   $shortcut = $osStartMenu
   $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
   if ($link.TargetPath -ne $newGui) { throw 'Start menu still opens the previous GUI' }
+  if (!(Test-Path -LiteralPath $osDesktopShortcut)) { throw 'Missing Desktop shortcut after upgrade install' }
+  $desktopLink = (New-Object -ComObject WScript.Shell).CreateShortcut($osDesktopShortcut)
+  if ($desktopLink.TargetPath -ne $newGui) { throw "Desktop shortcut targets $($desktopLink.TargetPath) instead of $newGui" }
   if ($UpgradeLaunch -ne 'direct') {
    $osMenu = (New-Object -ComObject WScript.Shell).CreateShortcut($osStartMenu)
    if ($osMenu.TargetPath -ne $newGui) { throw 'Actual OS Start menu still targets original GUI after upgrade' }
@@ -321,10 +336,10 @@ try {
    }
    if ([IO.File]::ReadAllText($sentinel) -ne 'preserve existing desktop data' -or ($credentialHash -and (Get-FileHash $credential).Hash -ne $credentialHash)) { throw 'Start menu reopen changed original data or credentials' }
   }
-  @{actual_exe_upgrade=$true; start_menu_reopened_after_finish=$menuReopened; repeated_stop_start_cycles=2; force_killed_original=($UpgradeLaunch -eq 'direct'); candidate_launch=$UpgradeLaunch; actual_os_start_menu=($UpgradeLaunch -ne 'direct'); from=$beforeSelection.version; to=$ExpectedVersion; actual_gui_version=$true; actual_new_core=$true; native_cli_same_data=$true; same_installation=$true; original_data_preserved=$true; start_menu_targets_new_gui=$true; no_new_visible_console=$true} | ConvertTo-Json -Compress | Write-Output
+  @{actual_exe_upgrade=$true; start_menu_reopened_after_finish=$menuReopened; repeated_stop_start_cycles=2; force_killed_original=($UpgradeLaunch -eq 'direct'); candidate_launch=$UpgradeLaunch; actual_os_start_menu=($UpgradeLaunch -ne 'direct'); from=$beforeSelection.version; to=$ExpectedVersion; actual_gui_version=$true; actual_new_core=$true; native_cli_same_data=$true; same_installation=$true; original_data_preserved=$true; start_menu_targets_new_gui=$true; desktop_shortcut_targets_new_gui=$true; no_new_visible_console=$true} | ConvertTo-Json -Compress | Write-Output
   return
  }
- @{actual_exe_ui=$true; next_pages=$clicked; retry_dialog=$false; second_installer=$false; selected_path_with_spaces=$true; installer_exit_zero=$true; finish_launched_gui=$true; gui_started_actual_core=$true; native_cli_same_data=$true; no_new_visible_console=$true} | ConvertTo-Json -Compress | Write-Output
+ @{actual_exe_ui=$true; next_pages=$clicked; retry_dialog=$false; second_installer=$false; selected_path_with_spaces=$true; installer_exit_zero=$true; finish_launched_gui=$true; gui_started_actual_core=$true; native_cli_same_data=$true; desktop_shortcut_targets_gui=$true; no_new_visible_console=$true} | ConvertTo-Json -Compress | Write-Output
 } finally {
  $command = Join-Path $target 'bin/crabot.exe'
  if (Test-Path -LiteralPath $command) { & $command stop 2>&1 | Write-Output }
@@ -343,5 +358,6 @@ try {
   } finally { if ($fixtureProcess) { $fixtureProcess.Dispose() } }
  }
  if($menuBefore){[IO.File]::WriteAllBytes($osStartMenu,$menuBefore)}elseif(Test-Path -LiteralPath $osStartMenu){Remove-Item -LiteralPath $osStartMenu}
+ if($desktopBefore){[IO.File]::WriteAllBytes($osDesktopShortcut,$desktopBefore)}elseif(Test-Path -LiteralPath $osDesktopShortcut){Remove-Item -LiteralPath $osDesktopShortcut}
 
 }

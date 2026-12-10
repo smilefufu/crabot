@@ -9,7 +9,7 @@ import fs from 'node:fs'
 import { homedir } from 'node:os'
 import { buildCoreModules } from './core-modules.js'
 import { ensureAgentVenv } from './agent-venv.js'
-import { createOrphanTerminationConfirmer } from './orphan-recovery-prompt.js'
+import { createOrphanTerminationConfirmer, createStaleManagedRecordConfirmer } from './orphan-recovery-prompt.js'
 import { ExecutionAgentMcpRegistry } from './execution-agent-mcp-registry.js'
 import { ExecutionAgentMcpBroker } from './execution-agent-mcp-broker.js'
 import { ExecutionAgentScheduleBroker } from './execution-agent-schedule-broker.js'
@@ -132,6 +132,7 @@ async function main(): Promise<void> {
 
   const isDev = process.env.CRABOT_DEV === 'true'
   const confirmOrphanTermination = createOrphanTerminationConfirmer()
+  const confirmStaleManagedRecord = createStaleManagedRecordConfirmer()
   delete process.env.CRABOT_ORPHAN_RECOVERY_INTERACTIVE
 
   if (PORT_OFFSET !== 0) {
@@ -198,6 +199,7 @@ async function main(): Promise<void> {
     modules: CORE_MODULES,
   }, DATA_DIR, {
     confirmOrphanTermination,
+    confirmStaleManagedRecord,
     transport: 'ipc',
     agentMcpDomains,
     agentMcpBroker,

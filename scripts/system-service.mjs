@@ -14,6 +14,7 @@ import management from './lib/desktop-management.cjs'
 import { prepareSystemStartupData } from './lib/system-startup-data.mjs'
 import { assertManagedSystemController, createManagedSystemStartupReleaseCheck } from './lib/system-execution-control.mjs'
 import { openSystemUserStartupLog } from './lib/system-user-diagnostics.mjs'
+import resilientLog from './lib/resilient-log-stream.cjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 let lock, startupLog, failureExit = 64
@@ -53,13 +54,19 @@ try {
   assertDiagnostic()
   await verifyRelease(root)
   const logs = path.join(dataDir, 'logs'); fs.mkdirSync(logs, { recursive: true })
-  const stdout = createStream('mm.stdout.log', { path: logs, size: '10M', maxFiles: 5 })
-  const stderr = createStream('mm.stderr.log', { path: logs, size: '10M', maxFiles: 5 })
+  const onDegrade = name => err => {
+    try { process.stderr.write(`[system-service] ${name} log degraded (${err?.code || 'ERR'}): ${err?.message || err}\n`) } catch {}
+  }
+  const stdout = resilientLog.createResilientLogWriter(() => createStream('mm.stdout.log', { path: logs, size: '10M', maxFiles: 5 }), { onDegrade: onDegrade('mm.stdout.log') })
+  const stderr = resilientLog.createResilientLogWriter(() => createStream('mm.stderr.log', { path: logs, size: '10M', maxFiles: 5 }), { onDegrade: onDegrade('mm.stderr.log') })
   startupLog.write('[Core launch]\n');assertDiagnostic()
   const { mm } = await runManagedCore({ root, dataDir, mmPort: 19000 + entry.port_offset, env,
     stdio: ['ignore', 'pipe', 'pipe'], log: message => stdout.write(message),
     cleanup: code => { stdout.end(); stderr.end(); process.exit(code) } })
-  mm.stdout.pipe(stdout); mm.stderr.pipe(stderr)
+  mm.stdout?.on('data', chunk => stdout.write(chunk))
+  mm.stderr?.on('data', chunk => stderr.write(chunk))
+  mm.stdout?.on('error', () => {})
+  mm.stderr?.on('error', () => {})
 } catch (error) {
   for (let failure = error, depth = 0; failure && depth < 3; failure = failure.cause, depth++) {
     startupLog?.write('[failure] ' + String(failure.stack ?? failure.message ?? failure) + '\n')

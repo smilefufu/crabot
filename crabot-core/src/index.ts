@@ -125,7 +125,11 @@ import { checkDiskLow } from './disk-watcher.js'
 import { resolveExecutable } from './executable-resolver.js'
 import { terminateProcessTree, waitForProcessTreeExit } from './process-tree.js'
 import { ModuleRuntimeRegistry, probeProcessStartIdentity, inspectWindowsPortOwners } from './module-runtime-registry.js'
-import type { ModuleRuntimeRecord, OrphanTerminationCandidate } from './module-runtime-registry.js'
+import type {
+  ModuleRuntimeRecord,
+  OrphanTerminationCandidate,
+  StaleManagedRecordCandidate,
+} from './module-runtime-registry.js'
 
 // ============================================================================
 // 类型定义
@@ -246,6 +250,7 @@ export interface ModuleManagerOptions {
   agentBuiltinFileBroker?: import('./execution-agent-builtin-file-broker.js').ExecutionAgentBuiltinFileBroker
   agentWorkerTerminalBroker?: import('./execution-agent-worker-terminal-broker.js').ExecutionAgentWorkerTerminalBroker
   agentManagedCodexBroker?: import('./execution-agent-managed-codex-broker.js').ExecutionAgentManagedCodexBroker
+  confirmStaleManagedRecord?: (candidate: StaleManagedRecordCandidate) => Promise<boolean>
 }
 
 // Internal maintenance observations; not an RPC payload or a global exit receipt.
@@ -297,7 +302,7 @@ interface ManagedChildState {
   termination?: Promise<void>
   forceTermination?: Promise<void>
   observedProcesses?: ReadonlyArray<WorkerProcessIdentity>
-  logStream: ReturnType<typeof fs.createWriteStream>
+  logStream: { write(chunk: string | Buffer): boolean; end(finalChunk?: string | Buffer): void }
   logEnded: boolean
 }
 
@@ -525,6 +530,7 @@ export class ModuleManager {
     this.portAllocator = new PortAllocator(this.config.port_range, dataDir)
     this.runtimeRegistry = new ModuleRuntimeRegistry(dataDir, {
       confirmOrphanTermination: options.confirmOrphanTermination,
+      confirmStaleManagedRecord: options.confirmStaleManagedRecord,
     })
     this.logsDir = path.join(dataDir, 'logs')
     fs.mkdirSync(this.logsDir, { recursive: true })
@@ -5270,7 +5276,17 @@ export class ModuleManager {
     // 避免子进程崩溃时 console pipe 里的栈被丢失看不到。
     // 'a' 模式 append；轮转交给用户/外部工具
     const logFile = path.join(this.logsDir, `${moduleId}.log`)
-    const logStream = fs.createWriteStream(logFile, { flags: 'a' })
+    const { createResilientLogWriter } = require('../../scripts/lib/resilient-log-stream.cjs') as {
+      createResilientLogWriter: (
+        createStreamFn: () => ReturnType<typeof fs.createWriteStream>,
+        options?: { onDegrade?: (error: unknown) => void },
+      ) => { write(chunk: string | Buffer): boolean; end(finalChunk?: string | Buffer): void }
+    }
+    const logStream = createResilientLogWriter(() => fs.createWriteStream(logFile, { flags: 'a' }), {
+      onDegrade: (err) => {
+        console.error(`[ModuleManager] Log stream degraded for ${moduleId}: ${err instanceof Error ? err.message : String(err)}`)
+      },
+    })
     logStream.write(`\n[${generateTimestamp()}] === spawn ${moduleId} ===\n`)
 
     // CRABOT_ADMIN_ENDPOINT 的权威来源是 MM 的端口分配，不是 main.ts 里 `19001+OFFSET`
@@ -5346,6 +5362,7 @@ export class ModuleManager {
     // Windows Job Object membership is the authoritative tree scope; ownership by
     // PID tree stays as the fallback when assignment is unavailable.
     let processJob: object | undefined
+    let windowsJobBound = false
     if (process.platform === 'win32' && proc.pid) {
       const native = require('../../scripts/lib/process-identity.cjs')
       try {
@@ -5355,6 +5372,14 @@ export class ModuleManager {
         if (processJob) native.closeProcessJob(processJob)
         processJob = undefined
         console.warn(`[ModuleManager] Process job unavailable for ${moduleId}:`, error)
+      }
+      if (processJob && this.useIpc) {
+        try {
+          const children = native.listChildProcessIds(proc.pid)
+          windowsJobBound = Array.isArray(children) && children.length === 0
+        } catch {
+          windowsJobBound = false
+        }
       }
     }
     let admitRuntime!: () => void
@@ -5406,6 +5431,7 @@ export class ModuleManager {
         rootPid: proc.pid,
         modulePort: runtime.port,
         ...(this.useIpc ? { rpcTransport: pipe ? 'pipe' as const : 'ipc' as const } : {}),
+        ...(windowsJobBound ? { windowsJobBound: true } : {}),
       })
     } catch (error) {
       runtimePeer?.close()

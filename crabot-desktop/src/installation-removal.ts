@@ -6,7 +6,7 @@ import { createRequire } from 'node:module'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import type { App, Shell } from 'electron'
-import { desktopApplicationEntry, integrationRoot, readInstallationLocator, type PreparedInstallation } from './installation-entries.js'
+import { desktopApplicationEntry, integrationRoot, readInstallationLocator, resolveWindowsDesktopDir, sameWindowsPath, type PreparedInstallation } from './installation-entries.js'
 import { ubuntuLoginStartupEntry } from './login-startup.js'
 const require = createRequire(import.meta.url)
 const identity = require('./bootstrap/scripts/lib/process-identity.cjs')
@@ -62,7 +62,18 @@ async function unchanged(expected: Snapshot) {
 
 type EntryRemovalOptions = {
   home: string; platform: string; env: NodeJS.ProcessEnv; shell: Pick<Shell, 'readShortcutLink'>
-  verifyStopped: () => Promise<void>; unregisterMac?: (application: string) => Promise<unknown>
+  desktopDir?: string; verifyStopped: () => Promise<void>; unregisterMac?: (application: string) => Promise<unknown>
+}
+async function captureOwnedWindowsDesktopShortcut(desktopDir: string, executable: string, shell: Pick<Shell, 'readShortcutLink'>): Promise<Snapshot | null> {
+  const desktopEntry = path.join(desktopDir, 'Crabot.lnk')
+  try {
+    const file = await snapshot(desktopEntry, 'file')
+    if (!file) return null
+    const value = shell.readShortcutLink(desktopEntry)
+    return sameWindowsPath(value.target, executable) && !value.args ? file : null
+  } catch {
+    return null
+  }
 }
 
 export async function removeInstallationEntries(prepared: PreparedInstallation, options: EntryRemovalOptions): Promise<void> {
@@ -100,15 +111,19 @@ async function removeEntries(prepared: PreparedInstallation, options: EntryRemov
         path.join(prepared.guiRoot, 'resources/crabot.png'), prepared.installation_id)) fail()
     } else {
       const value = shell.readShortcutLink(entry), executable = path.join(prepared.guiRoot, 'Crabot.exe')
-      if (value.target !== executable || value.args || value.cwd !== prepared.guiRoot || value.icon !== executable
-        || value.iconIndex !== 0 || value.description !== 'Crabot' || value.appUserModelId !== 'com.crabot.desktop') fail()
+      if (!sameWindowsPath(value.target, executable) || value.args || !sameWindowsPath(value.cwd, prepared.guiRoot)
+        || !sameWindowsPath(value.icon, executable) || value.iconIndex !== 0
+        || value.description !== 'Crabot' || value.appUserModelId !== 'com.crabot.desktop') fail()
     }
   }
-  // All entries must pass before changing any of them. Keep the locator last so
+  const desktopShortcut = platform === 'win32'
+    ? await captureOwnedWindowsDesktopShortcut(options.desktopDir ?? path.join(home, 'Desktop'), path.join(prepared.guiRoot, 'Crabot.exe'), shell)
+    : null
+  // All strict entries must pass before changing any of them. Keep the locator last so
   // a partial operation remains discoverable for repair and a verified retry.
-  const entries = [menu, ...(scope === 'menu-and-locator' ? [locatorFile] : [])].filter((value): value is Snapshot => value !== null)
+  const strictEntries = [menu, ...(scope === 'menu-and-locator' ? [locatorFile] : [])].filter((value): value is Snapshot => value !== null)
   await stopped()
-  for (const item of entries) await unchanged(item)
+  for (const item of strictEntries) await unchanged(item)
   if (platform === 'darwin') {
     const unregister = options.unregisterMac || (async (application: string) => promisify(execFile)(
       '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister',
@@ -116,12 +131,25 @@ async function removeEntries(prepared: PreparedInstallation, options: EntryRemov
     current()
     await unregister(path.join(prepared.guiRoot, 'Crabot.app'))
   }
-  for (const item of entries) {
+  const removeStrictEntry = async (item: Snapshot) => {
     await stopped(); await unchanged(item)
     current()
     await fs.unlink(item.file)
     await syncDirectory(path.dirname(item.file))
   }
+  if (menu) await removeStrictEntry(menu)
+  if (desktopShortcut) {
+    await stopped()
+    let desktopReady = false
+    try { await unchanged(desktopShortcut); desktopReady = true }
+    catch (error) { if ((error as { code?: unknown })?.code !== 'CRABOT_INSTALL_REGISTRATION') throw error }
+    if (desktopReady) {
+      current()
+      await fs.unlink(desktopShortcut.file)
+      await syncDirectory(path.dirname(desktopShortcut.file))
+    }
+  }
+  if (scope === 'menu-and-locator' && locatorFile) await removeStrictEntry(locatorFile)
 }
 
 
@@ -133,17 +161,17 @@ async function captureRemovalJob(options: RemovalJobOptions) {
 
 // Removal-job entry cleanup keeps its own admission even after Core is gone.
 // The full host orders locator removal after its other cleanup responsibilities.
-async function removeJobEntries(options: RemovalJobOptions & Pick<EntryRemovalOptions, 'home' | 'env' | 'shell' | 'unregisterMac'>,
+async function removeJobEntries(options: RemovalJobOptions & Pick<EntryRemovalOptions, 'home' | 'env' | 'shell' | 'desktopDir' | 'unregisterMac'>,
   scope: 'menu-only' | 'menu-and-locator'): Promise<void> {
   const { own, record, assertJob, proofCurrent } = await captureRemovalJob(options)
   const prepared = { installRoot: own.root, installation_id: own.record.installation_id, selection: record.source_selection,
     coreRoot: installation.desktopProgramPaths(own.root, record.source_selection, own.record).coreRoot, guiRoot: installation.desktopProgramPaths(own.root, record.source_selection, own.record).guiRoot }
   await removeEntries(prepared, { ...options, platform: process.platform, verifyStopped: async () => { await proofCurrent(); assertJob() } }, assertJob, scope)
 }
-export function removeDesktopMenuEntry(options: RemovalJobOptions & Pick<EntryRemovalOptions, 'home' | 'env' | 'shell' | 'unregisterMac'>): Promise<void> {
+export function removeDesktopMenuEntry(options: RemovalJobOptions & Pick<EntryRemovalOptions, 'home' | 'env' | 'shell' | 'desktopDir' | 'unregisterMac'>): Promise<void> {
   return removeJobEntries(options, 'menu-only')
 }
-export function removeDesktopInstallationEntries(options: RemovalJobOptions & Pick<EntryRemovalOptions, 'home' | 'env' | 'shell' | 'unregisterMac'>): Promise<void> {
+export function removeDesktopInstallationEntries(options: RemovalJobOptions & Pick<EntryRemovalOptions, 'home' | 'env' | 'shell' | 'desktopDir' | 'unregisterMac'>): Promise<void> {
   return removeJobEntries(options, 'menu-and-locator')
 }
 
@@ -302,8 +330,8 @@ export async function removeWindowsUninstallEntry(options: RemovalJobOptions): P
 // Fixed host cleanup order: login/standard uninstall entry, owned CLI, then
 // menu and discovery last. The host settles the removal job only on success.
 export async function removeDesktopUserEntries(options: RemovalJobOptions & {
-  home: string; env: NodeJS.ProcessEnv; shell?: Pick<Shell, 'readShortcutLink'>
-  app?: Pick<App, 'getLoginItemSettings' | 'setLoginItemSettings'>
+  home: string; env: NodeJS.ProcessEnv; desktopDir?: string; shell?: Pick<Shell, 'readShortcutLink'>
+  app?: Pick<App, 'getLoginItemSettings' | 'setLoginItemSettings'> & Partial<Pick<App, 'getPath'>>
   maintenancePayload?: { selection: { version: string } }
   unregisterMac?: (application: string) => Promise<unknown>
 }): Promise<void> {
@@ -317,5 +345,8 @@ export async function removeDesktopUserEntries(options: RemovalJobOptions & {
   } else if (process.platform === 'linux') await removeUbuntuAutostartEntry(options)
   else fail()
   if ((await removeDesktopCliEntries(options)).retained) fail()
-  await removeDesktopInstallationEntries({ ...options, shell: options.shell ?? { readShortcutLink: () => fail() } })
+  const desktopDir = options.desktopDir ?? (process.platform === 'win32'
+    ? resolveWindowsDesktopDir(options.home, options.env, options.app?.getPath ? options.app as Pick<App, 'getPath'> : undefined)
+    : undefined)
+  await removeDesktopInstallationEntries({ ...options, desktopDir, shell: options.shell ?? { readShortcutLink: () => fail() } })
 }

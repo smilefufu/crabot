@@ -4,6 +4,7 @@ import { dirname, resolve } from 'node:path'
 import { createStream } from 'rotating-file-stream'
 import { runManagedCore } from './lib/managed-core.mjs'
 import { claimSupervisorStart } from './lib/supervisor-bootstrap.mjs'
+import resilientLog from './lib/resilient-log-stream.cjs'
 
 const dataDir = process.env.CRABOT_SUPERVISOR_DATA_DIR
 const entry = process.env.CRABOT_SUPERVISOR_MM_ENTRY
@@ -14,13 +15,18 @@ const claimed = await claimSupervisorStart({ root, dataDir, mmPort })
 const logs = resolve(dataDir, 'logs')
 mkdirSync(logs, { recursive: true })
 const options = { path: logs, size: '10M', maxFiles: 5 }
-const stdout = createStream('mm.stdout.log', options)
-const stderr = createStream('mm.stderr.log', options)
+const onDegrade = name => err => {
+  try { process.stderr.write(`[supervisor] ${name} log degraded (${err?.code || 'ERR'}): ${err?.message || err}\n`) } catch {}
+}
+const stdout = resilientLog.createResilientLogWriter(() => createStream('mm.stdout.log', options), { onDegrade: onDegrade('mm.stdout.log') })
+const stderr = resilientLog.createResilientLogWriter(() => createStream('mm.stderr.log', options), { onDegrade: onDegrade('mm.stderr.log') })
 const { mm } = await runManagedCore({
   root, dataDir, mmPort, adoptGeneration: claimed.generation,
   env: process.env, stdio: ['ignore', 'pipe', 'pipe'],
   log: message => stdout.write(message),
   cleanup: code => { stdout.end(); stderr.end(); process.exit(code) },
 })
-mm.stdout.pipe(stdout)
-mm.stderr.pipe(stderr)
+mm.stdout?.on('data', chunk => stdout.write(chunk))
+mm.stderr?.on('data', chunk => stderr.write(chunk))
+mm.stdout?.on('error', () => {})
+mm.stderr?.on('error', () => {})

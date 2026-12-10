@@ -5,7 +5,7 @@ import type { App, Shell, dialog as ElectronDialog } from 'electron'
 import { DesktopController, type PreparedDesktopPair } from './controller.js'
 import { LoginStartup } from './login-startup.js'
 import { createOperationProgressWindow } from './operation-progress-window.js'
-import { replaceInstallationEntries, registerRetainedInstallationEntries } from './installation-entries.js'
+import { replaceInstallationEntries, registerRetainedInstallationEntries, resolveWindowsDesktopDir } from './installation-entries.js'
 
 // Offline source-to-target update of one existing desktop installation. Reuses
 // the original stopped-pair coordinator, never authenticates the new GUI to the
@@ -46,7 +46,8 @@ export async function applyWindowsOfflineUpdate(options: {
   try {
     await progress.ready; progress.update('正在更新需要转换的数据，原数据保留在原位置…', false)
     controller.host.status('stopped', '旧版已退出，正在更新需要转换的数据。')
-    await controller.applyPreparedPair(prepared, (from, to) => replaceInstallationEntries(from, to, { home, platform: 'win32', env: process.env, shell }))
+    await controller.applyPreparedPair(prepared, (from, to) => replaceInstallationEntries(from, to, { home, platform: 'win32', env: process.env, shell,
+      desktopDir: resolveWindowsDesktopDir(home, process.env, app) }))
     return true
   } finally { progress.close(); controller.close() }
 }
@@ -94,7 +95,8 @@ export async function repairWindowsRetainedData(options: {
       coreRoot: programs.coreRoot, guiRoot: programs.guiRoot, proof: bound.proof }
     const { runPreparedDesktopReinstallHandoff } = await import(pathToFileURL(path.join(programs.coreRoot, 'scripts/lib/desktop-reinstall-data.mjs')).href)
     await runPreparedDesktopReinstallHandoff({ installRoot: own.root, prepared, operationId: programs.removal.operation_id,
-      registerEntries: (value: PreparedDesktopPair) => registerRetainedInstallationEntries(value, { home, platform: 'win32', env: process.env, shell, operationId: programs.removal.operation_id }) })
+      registerEntries: (value: PreparedDesktopPair) => registerRetainedInstallationEntries(value, { home, platform: 'win32', env: process.env, shell,
+        desktopDir: resolveWindowsDesktopDir(home, process.env, options.app), operationId: programs.removal.operation_id }) })
     return true
   } finally { progress.close() }
 }

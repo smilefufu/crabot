@@ -22,11 +22,14 @@ try {
   const record = JSON.parse(await fs.readFile(path.join(target, 'program/desktop-payload.json'), 'utf8'))
   await verifyDesktopPrograms(path.join(target, 'program/core'), gui, record)
   for (const absent of ['data', 'desktop-installation.json', 'current-release.json', 'CrabotInstaller.exe', 'resources/offline']) await assert.rejects(fs.lstat(path.join(target, absent)), { code: 'ENOENT' })
-  console.log('CRABOT_WINDOWS_SINGLE_LAYER ' + JSON.stringify({ exact_exe: true, full_gui_and_core_inventory: true, elapsed_ms: Date.now() - started, data_initialized: false, second_installer: false, gui_or_core_started: false }))
+  const verifyShortcut = path.join(root, 'verify-shortcuts.ps1')
+  await fs.writeFile(verifyShortcut, `$s=New-Object -ComObject WScript.Shell; foreach($k in @('Programs','Desktop')){$p=Join-Path ([Environment]::GetFolderPath($k)) 'Crabot.lnk'; if(!(Test-Path -LiteralPath $p)){throw "Missing $k shortcut: $p"}; if($s.CreateShortcut($p).TargetPath -ne $env:CRABOT_EXPECTED_GUI){throw "Unexpected $k shortcut target"}}`)
+  await execute(path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'), ['-NoProfile', '-NonInteractive', '-File', verifyShortcut], { env: { ...process.env, CRABOT_EXPECTED_GUI: path.join(gui, 'Crabot.exe') }, timeout: 30000 })
+  console.log('CRABOT_WINDOWS_SINGLE_LAYER ' + JSON.stringify({ exact_exe: true, full_gui_and_core_inventory: true, desktop_and_start_menu_shortcuts: true, elapsed_ms: Date.now() - started, data_initialized: false, second_installer: false, gui_or_core_started: false }))
 } catch (error) { failure = error; throw error } finally {
   try {
     const cleanup = path.join(root, 'shortcut.ps1')
-    await fs.writeFile(cleanup, `$p=Join-Path ([Environment]::GetFolderPath('Programs')) 'Crabot.lnk';if(Test-Path -LiteralPath $p){$s=New-Object -ComObject WScript.Shell;$t=$s.CreateShortcut($p).TargetPath;if($t.StartsWith($env:CRABOT_PROBE_ROOT+'\\',[StringComparison]::OrdinalIgnoreCase)){Remove-Item -LiteralPath $p;}}`)
+    await fs.writeFile(cleanup, `$s=New-Object -ComObject WScript.Shell; foreach($k in @('Programs','Desktop')){$p=Join-Path ([Environment]::GetFolderPath($k)) 'Crabot.lnk'; if(Test-Path -LiteralPath $p){$t=$s.CreateShortcut($p).TargetPath; if($t.StartsWith($env:CRABOT_PROBE_ROOT+'\\',[StringComparison]::OrdinalIgnoreCase)){Remove-Item -LiteralPath $p;}}}`)
     await execute(path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'), ['-NoProfile', '-NonInteractive', '-File', cleanup], { env: { ...process.env, CRABOT_PROBE_ROOT: root }, timeout: 30000 })
     await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   } catch (error) { if (!failure) throw error; console.error('CRABOT_FIXTURE_CLEANUP_FAILED', error.message) }
