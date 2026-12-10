@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import {
   createUserMessage,
   createAssistantMessage,
@@ -10,10 +10,15 @@ import {
 import {
   ContextManager,
   CompactionFailedError,
+  MANAGER_SUMMARY_MESSAGE_PREFIX,
+  MANAGER_SUMMARY_RECALL_HINT,
   createBuiltinCompactionProfile,
   createManagerCompactionProfile,
+  formatCompactionSummaryMessage,
+  parseCompactionSummaryMessage,
   type CompactionState,
 } from '../../src/engine/context-manager'
+import { HttpResponseError } from '../../src/engine/retry-utils'
 import type { LLMAdapter, LLMStreamParams } from '../../src/engine/llm-adapter'
 
 describe('shared continuity rules', () => {
@@ -1686,5 +1691,407 @@ describe('layered compaction v2 extensions', () => {
     expect(secondPrompt).not.toContain('OLD_RULE')
     expect(secondPrompt).not.toContain('MID_RULE')
     expect(second.state.keyDirectiveExcerpts?.map(e => e.text)).toEqual([d3.content])
+  })
+
+  it('D7a: strips timed event envelope headers in Manager D2a slimming and human directive extraction, retaining turn_id', async () => {
+    const cm = new ContextManager({ maxContextTokens: 40_000 })
+    const envelope = (body: string, ts = '2026-12-10T00:00:00+08:00') =>
+      `[event received_at="${ts}" timezone="Asia/Shanghai"]\n[event occurred_at="2026-12-09T16:00:00.000Z"]\n${body}`
+    const wrappedHumanFlush = createUserMessage(
+      envelope('[补齐:群聊注意力放行期间累积的人类消息]\n请保持端口 29001 并先跑测试', '2026-12-10T00:01:00+08:00'),
+    )
+    const wrappedTurnCompleted = createUserMessage(
+      envelope(`<crabot-event class="content" kind="turn_completed" worker_id="w-env-1" seq="4" detail=${JSON.stringify({ turn_id: 'turn-xyz-99', incarnation_id: 'inc-1' })}>\nworker 最后说:\n${'report '.repeat(9000)}\n</crabot-event>`),
+    )
+    const wrappedActivity = createUserMessage(
+      envelope(`<crabot-event class="content" kind="activity_available" worker_id="w-env-1" seq="3">\nworker 最后说:\n${'progress '.repeat(9000)}\n</crabot-event>`),
+    )
+    const wrappedReview = createUserMessage(
+      envelope(`[后台派工复核结果]\n${JSON.stringify({ review_id: 'rev-env-1', outcome: 'allowed', review_status: 'settled', pad: 'p'.repeat(40_000) })}`),
+    )
+    const padA = createAssistantMessage([{ type: 'tool_use', id: 'pad-env', name: 'get_worker_state', input: { worker_id: 'w-2' } }], 'tool_use')
+    const padR = createToolResultMessage('pad-env', 'P'.repeat(24_000), false)
+    const endA = createAssistantMessage([{ type: 'text', text: 'ack' }], 'end_turn')
+
+    const { adapter } = scriptedAdapter(() => ({ text: 'unused' }))
+    const res = await cm.compactIncrementally({
+      state: {
+        protectedHead: [],
+        history: [wrappedHumanFlush, wrappedTurnCompleted, wrappedActivity, wrappedReview, padA, padR, endA],
+        protectedTail: [],
+      },
+      profile: createManagerCompactionProfile(),
+      target: { kind: 'fit_hard_cap', hardCapTokens: 32_000 },
+      adapter,
+      model: 'test',
+    })
+
+    expect(res.batchesApplied).toBe(1)
+    expect(res.consumedMessages).toBe(0)
+    expect(res.prunedToolResults).toBe(3)
+    expect(res.state.history[0]).toEqual(wrappedHumanFlush)
+    expect((res.state.history[1] as { content: string }).content).toContain('[旧执行器事件已瘦身（kind=turn_completed, worker_id=w-env-1, turn_id=turn-xyz-99, seq=4')
+    expect((res.state.history[2] as { content: string }).content).toContain('[旧执行器事件已瘦身（kind=activity_available, worker_id=w-env-1, seq=3')
+    expect((res.state.history[3] as { content: string }).content).toContain('[旧派工复核事件已瘦身（后台派工复核结果')
+
+    // Folding wrappedHumanFlush extracts clean directive without duplicated [event ...] header lines
+    const { adapter: foldAdapter } = scriptedAdapter(() => ({ text: 'summary' }))
+    const folded = await cm.compactIncrementally({
+      state: {
+        protectedHead: [],
+        history: [
+          wrappedHumanFlush,
+          createAssistantMessage([{ type: 'text', text: '过程日志 '.repeat(400) }], 'end_turn'),
+          createUserMessage('最新指令'),
+        ],
+        protectedTail: [],
+      },
+      profile: createManagerCompactionProfile({ preferredKeepRecent: 1 }),
+      target: { kind: 'preserve_recent' },
+      adapter: foldAdapter,
+      model: 'test',
+    })
+    expect(folded.failedReason).toBeUndefined()
+    expect(folded.state.keyDirectiveExcerpts?.[0].text).toBe(
+      '[补齐:群聊注意力放行期间累积的人类消息]\n请保持端口 29001 并先跑测试',
+    )
+  })
+
+  it('D7d: gives get_worker_turn 3000-char summary input budget while other tools stay 1500, and round-trips dual recall hint', async () => {
+    const cm = new ContextManager({ maxContextTokens: 200_000 })
+    const turnBody = 'TURN_HEAD_' + 'a'.repeat(1100) + '_TURN_UNIQUE_MID_' + 'm'.repeat(2500) + '_TURN_TAIL_' + 'z'.repeat(1100)
+    const actBody = 'ACT_HEAD_' + 'b'.repeat(900) + '_ACT_OMIT_' + 'n'.repeat(2500) + '_ACT_TAIL_' + 'w'.repeat(900)
+    const messages: EngineMessage[] = [
+      createAssistantMessage([
+        { type: 'tool_use', id: 'tu-turn', name: 'get_worker_turn', input: { worker_id: 'w-1', turn_id: 'turn-1' } },
+        { type: 'tool_use', id: 'tu-act', name: 'get_worker_activity', input: { worker_id: 'w-1' } },
+      ], 'tool_use'),
+      {
+        id: 'tr-1',
+        role: 'user',
+        timestamp: Date.now(),
+        toolResults: [
+          { tool_use_id: 'tu-turn', content: turnBody, is_error: false },
+          { tool_use_id: 'tu-act', content: actBody, is_error: false },
+        ],
+      },
+      createAssistantMessage([{ type: 'text', text: 'recorded' }], 'end_turn'),
+    ]
+    const { adapter, calls } = scriptedAdapter(() => ({ text: '产物与证据:\n- w-1 / turn-1: P99=412ms' }))
+    const profile = createManagerCompactionProfile({ preferredKeepRecent: 1 })
+    expect(profile.summarySystemPrompt).toContain('worker_id')
+    expect(profile.summarySystemPrompt).toContain('turn_id')
+    expect(MANAGER_SUMMARY_RECALL_HINT).toContain('get_history')
+    expect(MANAGER_SUMMARY_RECALL_HINT).toContain('list_workers')
+    expect(MANAGER_SUMMARY_RECALL_HINT).toContain('get_worker_state')
+    expect(MANAGER_SUMMARY_RECALL_HINT).toContain('get_worker_turn')
+
+    const res = await cm.compactIncrementally({
+      state: { protectedHead: [], history: messages, protectedTail: [] },
+      profile,
+      target: { kind: 'preserve_recent' },
+      adapter,
+      model: 'test',
+    })
+    expect(res.failedReason).toBeUndefined()
+    const summaryPrompt = promptText(calls[0])
+    expect(summaryPrompt).toContain('_TURN_UNIQUE_MID_') // present within 3000-char head (around idx 1110..1127)
+    expect(summaryPrompt).not.toContain('_ACT_OMIT_') // cut out by 1500-char limit (idx ~910 > 750 head)
+
+    const formatted = formatCompactionSummaryMessage({
+      prefix: MANAGER_SUMMARY_MESSAGE_PREFIX,
+      summary: 'summary body',
+      foldedThroughTimestamp: Date.UTC(2026, 11, 10, 0, 0, 0),
+      summaryRecallHint: MANAGER_SUMMARY_RECALL_HINT,
+      keyDirectiveExcerpts: [{ timestamp: Date.UTC(2026, 11, 9, 23, 0, 0), text: '规则A' }],
+    })
+    const parsed = parseCompactionSummaryMessage(formatted, MANAGER_SUMMARY_MESSAGE_PREFIX)
+    expect(parsed.previousSummary).toBe('summary body')
+    expect(parsed.foldedThroughTimestamp).toBeDefined()
+    expect(parsed.keyDirectiveExcerpts?.map(e => e.text)).toEqual(['规则A'])
+  })
+
+  it('D7e: shrinks summary batch via shrinkCandidate on token-budget 400 HttpResponseError and succeeds across smaller batches', async () => {
+    const cm = new ContextManager({ maxContextTokens: 200_000 })
+    const messages: EngineMessage[] = []
+    for (let i = 0; i < 16; i++) {
+      messages.push(createUserMessage(`U${i}: ` + 'u'.repeat(3000)))
+      messages.push(createAssistantMessage([{ type: 'text', text: `A${i}: ` + 'a'.repeat(3000) }], 'end_turn'))
+    }
+    const maxPromptCharsForMockUpstream = 28_000
+    let simulatedBudgetFailures = 0
+    const { adapter, calls } = scriptedAdapter((params, idx) => {
+      const prompt = promptText(params)
+      if (prompt.length > maxPromptCharsForMockUpstream) {
+        simulatedBudgetFailures++
+        throw new HttpResponseError(
+          400,
+          JSON.stringify({ error: { message: 'Rendered input exceeds the validated 507904-token budget', type: 'invalid_request_error' } }),
+          'openai-adapter',
+        )
+      }
+      return { text: `rolled-summary-${idx}` }
+    })
+
+    const res = await cm.compactIncrementally({
+      state: { protectedHead: [], history: messages, protectedTail: [] },
+      profile: createManagerCompactionProfile({ preferredKeepRecent: 4 }),
+      target: { kind: 'fit_hard_cap', hardCapTokens: 10_000 },
+      adapter,
+      model: 'test',
+    })
+
+    expect(res.failedReason).toBeUndefined()
+    expect(simulatedBudgetFailures).toBeGreaterThanOrEqual(1)
+    expect(res.batchesApplied).toBeGreaterThanOrEqual(2)
+    expect(calls.length).toBeGreaterThanOrEqual(res.batchesApplied + 1)
+  })
+
+  it('D2/D3: probes with single-shot retryPolicy on unknown 500/400/SSE errors, succeeds when halved, and lowers effective ceiling for later batches', async () => {
+    const makeLongHistory = () => {
+      const messages: EngineMessage[] = []
+      for (let i = 0; i < 16; i++) {
+        messages.push(createUserMessage(`U${i}: ` + 'u'.repeat(3000)))
+        messages.push(createAssistantMessage([{ type: 'text', text: `A${i}: ` + 'a'.repeat(3000) }], 'end_turn'))
+      }
+      return messages
+    }
+
+    // Case 1: unknown HTTP 500 on oversized batch -> normal retries exhaust, then single-shot probe halves & succeeds, batch 2 respects lowered ceiling
+    vi.useFakeTimers()
+    try {
+      const cm = new ContextManager({ maxContextTokens: 200_000 })
+      const seenPolicies: Array<{ promptLen: number; retryPolicy: LLMStreamParams['retryPolicy'] }> = []
+      let summaryCount = 0
+      const { adapter } = scriptedAdapter((params) => {
+        const prompt = promptText(params)
+        seenPolicies.push({ promptLen: prompt.length, retryPolicy: params.retryPolicy })
+        if (prompt.length > 35_000) {
+          throw new HttpResponseError(500, 'internal upstream error', 'openai-adapter')
+        }
+        summaryCount++
+        return { text: `summary-${summaryCount}` }
+      })
+
+      const promise = cm.compactIncrementally({
+        state: { protectedHead: [], history: makeLongHistory(), protectedTail: [] },
+        profile: createManagerCompactionProfile({ preferredKeepRecent: 4 }),
+        target: { kind: 'fit_hard_cap', hardCapTokens: 10_000 },
+        adapter,
+        model: 'test',
+      })
+      await vi.runAllTimersAsync()
+      const res = await promise
+
+      expect(res.failedReason).toBeUndefined()
+      expect(res.batchesApplied).toBeGreaterThanOrEqual(2)
+      const firstSuccessIdx = seenPolicies.findIndex((p) => p.promptLen <= 35_000)
+      expect(firstSuccessIdx).toBeGreaterThan(0)
+      expect(seenPolicies[firstSuccessIdx].retryPolicy).toEqual({
+        maxRetries: 0,
+        disableConnectionRecovery: true,
+      })
+      const postFirstBatchCalls = seenPolicies.slice(firstSuccessIdx + 1)
+      expect(postFirstBatchCalls.length).toBeGreaterThanOrEqual(1)
+      expect(postFirstBatchCalls.every((p) => p.promptLen <= 35_000)).toBe(true)
+      expect(postFirstBatchCalls[0].retryPolicy).toBeUndefined()
+    } finally {
+      vi.useRealTimers()
+    }
+
+    // Case 2: cryptic 400 "bad request" (transport invalid_request_error) and status-less SSE error also probe & succeed without phrase allowlist
+    for (const makeErr of [
+      () => new HttpResponseError(400, JSON.stringify({ error: { type: 'invalid_request_error', message: 'bad request' } }), 'openai-adapter'),
+      () => new Error('upstream SSE frame aborted unexpectedly'),
+    ]) {
+      const cm = new ContextManager({ maxContextTokens: 200_000 })
+      const policies: Array<LLMStreamParams['retryPolicy']> = []
+      const { adapter } = scriptedAdapter((params, idx) => {
+        policies.push(params.retryPolicy)
+        if (promptText(params).length > 35_000) throw makeErr()
+        return { text: `ok-${idx}` }
+      })
+      const res = await cm.compactIncrementally({
+        state: { protectedHead: [], history: makeLongHistory(), protectedTail: [] },
+        profile: createManagerCompactionProfile({ preferredKeepRecent: 4 }),
+        target: { kind: 'fit_hard_cap', hardCapTokens: 10_000 },
+        adapter,
+        model: 'test',
+      })
+      expect(res.failedReason).toBeUndefined()
+      expect(res.batchesApplied).toBeGreaterThanOrEqual(2)
+      expect(policies[0]).toBeUndefined()
+      expect(policies[1]).toEqual({ maxRetries: 0, disableConnectionRecovery: true })
+    }
+  })
+
+  it('D2: stops after 2 probes with first original error and cause on persistent unknown error without triggering recoverCapacity', async () => {
+    const messages: EngineMessage[] = []
+    for (let i = 0; i < 12; i++) {
+      messages.push(createUserMessage(`U${i}: ` + 'u'.repeat(3000)))
+      messages.push(createAssistantMessage([{ type: 'text', text: `A${i}: ` + 'a'.repeat(3000) }], 'end_turn'))
+    }
+    const { adapter, calls } = scriptedAdapter((_params, idx) =>
+      new HttpResponseError(
+        400,
+        JSON.stringify({ error: { type: 'invalid_request_error', message: `cryptic bad request #${idx}` } }),
+        'openai-adapter',
+      ),
+    )
+    const state: CompactionState = { protectedHead: [], history: messages, protectedTail: [] }
+    const cm = new ContextManager({ maxContextTokens: 200_000 })
+
+    const res = await cm.compactIncrementally({
+      state,
+      profile: createManagerCompactionProfile({ preferredKeepRecent: 4 }),
+      target: { kind: 'fit_hard_cap', hardCapTokens: 5_000, force: true },
+      adapter,
+      model: 'test',
+    })
+
+    // 1 initial call + 2 probes = 3 calls
+    expect(calls).toHaveLength(3)
+    expect(calls[0].retryPolicy).toBeUndefined()
+    expect(calls[1].retryPolicy).toEqual({ maxRetries: 0, disableConnectionRecovery: true })
+    expect(calls[2].retryPolicy).toEqual({ maxRetries: 0, disableConnectionRecovery: true })
+    expect(res.batchesApplied).toBe(0)
+    expect(res.failedReason).toContain('cryptic bad request #0')
+    expect(res.cause).toBeInstanceOf(HttpResponseError)
+    expect((res.cause as HttpResponseError).body).toContain('cryptic bad request #0')
+    // Must not fall through to lossy recoverCapacity cropping
+    expect(res.state).toEqual(state)
+    expect(JSON.stringify(res.messages)).not.toContain('内容已省略')
+  })
+
+  it('D2: performs 0 probes on blacklisted errors (401/403/404/429/content_filter/quota) or non-shrinkable minimal batch', async () => {
+    const messages: EngineMessage[] = []
+    for (let i = 0; i < 10; i++) {
+      messages.push(createUserMessage(`U${i}: ` + 'u'.repeat(3000)))
+      messages.push(createAssistantMessage([{ type: 'text', text: `A${i}: ` + 'a'.repeat(3000) }], 'end_turn'))
+    }
+
+    const excludedErrors = [
+      new HttpResponseError(401, 'unauthorized', 'openai-adapter'),
+      new HttpResponseError(403, 'forbidden', 'openai-adapter'),
+      new HttpResponseError(404, 'model not found', 'openai-adapter'),
+      new HttpResponseError(429, 'too many requests', 'openai-adapter', 120_000),
+      new HttpResponseError(400, JSON.stringify({ error: { code: 'content_filter', message: 'blocked' } }), 'openai-adapter'),
+      new HttpResponseError(400, JSON.stringify({ error: { code: 'insufficient_quota', message: 'out of quota' } }), 'openai-adapter'),
+      new Error('invalid api key'),
+      new Error('provider 429'),
+    ]
+
+    for (const err of excludedErrors) {
+      const cm = new ContextManager({ maxContextTokens: 200_000 })
+      const { adapter, calls } = scriptedAdapter(() => err)
+      const res = await cm.compactIncrementally({
+        state: { protectedHead: [], history: messages, protectedTail: [] },
+        profile: createManagerCompactionProfile({ preferredKeepRecent: 4 }),
+        target: { kind: 'fit_hard_cap', hardCapTokens: 5_000, force: true },
+        adapter,
+        model: 'test',
+      })
+      expect(calls).toHaveLength(1)
+      expect(res.batchesApplied).toBe(0)
+      if ((err as HttpResponseError).status === 429) {
+        expect((res.cause as Error).cause).toBe(err)
+      } else {
+        expect(res.cause).toBe(err)
+      }
+      expect(JSON.stringify(res.messages)).not.toContain('内容已省略')
+    }
+
+    // Minimal 1-message batch that cannot shrink further -> 0 probes even on unknown cryptic error
+    const cmMin = new ContextManager({ maxContextTokens: 200_000 })
+    const minimalErr = new HttpResponseError(
+      400,
+      JSON.stringify({ error: { type: 'invalid_request_error', message: 'unshrinkable bad request' } }),
+      'openai-adapter',
+    )
+    const { adapter: minAdapter, calls: minCalls } = scriptedAdapter(() => minimalErr)
+    const minState: CompactionState = {
+      protectedHead: [],
+      history: [createUserMessage('single ' + 's'.repeat(4000))],
+      protectedTail: [],
+    }
+    const minRes = await cmMin.compactIncrementally({
+      state: minState,
+      profile: createManagerCompactionProfile({ preferredKeepRecent: 0 }),
+      target: { kind: 'fit_hard_cap', hardCapTokens: 500, force: true },
+      adapter: minAdapter,
+      model: 'test',
+    })
+    expect(minCalls).toHaveLength(1)
+    expect(minRes.batchesApplied).toBe(0)
+    expect(minRes.cause).toBe(minimalErr)
+    expect(JSON.stringify(minRes.messages)).not.toContain('内容已省略')
+  })
+
+  it('D2: reduceOversizedText probes on unknown 500 to succeed when halved, and surfaces original error without boundText on persistent failure', async () => {
+    const largeSingle = [createUserMessage('begin:' + 'huge payload '.repeat(12_000) + ':end')]
+
+    // Case 1: unconsumable-as-whole single batch -> enters recoverCapacity -> reduceOversizedText hits unknown 500 on full chunk, succeeds when halved via single-shot probe
+    vi.useFakeTimers()
+    try {
+      const cm = new ContextManager({ maxContextTokens: 20_000 })
+      const seenAfterInitialFailure: Array<{ promptLen: number; retryPolicy: LLMStreamParams['retryPolicy'] }> = []
+      const { adapter } = scriptedAdapter((params, idx) => {
+        const prompt = promptText(params)
+        seenAfterInitialFailure.push({ promptLen: prompt.length, retryPolicy: params.retryPolicy })
+        if (prompt.length > 45_000) {
+          throw new HttpResponseError(500, 'upstream timeout on giant fragment', 'openai-adapter')
+        }
+        return { text: `chunk-${idx}` }
+      })
+      const promise = cm.compactIncrementally({
+        state: { protectedHead: [], history: largeSingle, protectedTail: [] },
+        profile: createManagerCompactionProfile({ preferredKeepRecent: 0, mainRequestFixedTokens: 100 }),
+        target: { kind: 'fit_hard_cap', hardCapTokens: 9_000 },
+        adapter,
+        model: 'test',
+      })
+      await vi.runAllTimersAsync()
+      const res = await promise
+      expect(res.failedReason).toBeUndefined()
+      const firstProbeSuccessIdx = seenAfterInitialFailure.findIndex((p) => p.promptLen <= 45_000)
+      expect(firstProbeSuccessIdx).toBeGreaterThan(0)
+      expect(seenAfterInitialFailure[firstProbeSuccessIdx].retryPolicy).toEqual({
+        maxRetries: 0,
+        disableConnectionRecovery: true,
+      })
+      // Subsequent chunks remember converged fragment ceiling and do not re-hit >45k error
+      const laterChunks = seenAfterInitialFailure.slice(firstProbeSuccessIdx + 1)
+      expect(laterChunks.every((c) => c.promptLen <= 45_000)).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+
+    // Case 2: unconsumable single message enters reduceOversizedText directly; persistent cryptic 400 stops after 2 probes with first original error and does NOT fall through to boundText
+    {
+      const cm = new ContextManager({ maxContextTokens: 20_000 })
+      const callsInRecover: LLMStreamParams[] = []
+      const { adapter } = scriptedAdapter((params, idx) => {
+        callsInRecover.push(params)
+        throw new HttpResponseError(
+          400,
+          JSON.stringify({ error: { type: 'invalid_request_error', message: `persistent reduce 400 #${idx}` } }),
+          'openai-adapter',
+        )
+      })
+      const res = await cm.compactIncrementally({
+        state: { protectedHead: [], history: largeSingle, protectedTail: [] },
+        profile: createManagerCompactionProfile({ preferredKeepRecent: 0, mainRequestFixedTokens: 100 }),
+        target: { kind: 'fit_hard_cap', hardCapTokens: 9_000 },
+        adapter,
+        model: 'test',
+      })
+      expect(callsInRecover).toHaveLength(3)
+      expect(callsInRecover[0].retryPolicy).toBeUndefined()
+      expect(callsInRecover[1].retryPolicy).toEqual({ maxRetries: 0, disableConnectionRecovery: true })
+      expect(callsInRecover[2].retryPolicy).toEqual({ maxRetries: 0, disableConnectionRecovery: true })
+      expect(res.failedReason).toContain('persistent reduce 400 #0')
+      expect(res.cause).toBeInstanceOf(HttpResponseError)
+      expect(JSON.stringify(res.messages)).not.toContain('内容已省略')
+    }
   })
 })

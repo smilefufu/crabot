@@ -34,7 +34,8 @@ import type {
   RuntimeSceneProfile,
   ToolAccessConfig,
 } from '../../src/types.js'
-import type { Event } from 'crabot-shared'
+import type { Event, RpcClient } from 'crabot-shared'
+import { ConfigLoader } from '../../src/core/config-loader.js'
 import { authorizedEvent, makeAgentConfig, makeFriend, makeMessage, useTmpDataDir, type DataDirGuard } from './harness.js'
 import {
   makeManagerScript,
@@ -139,6 +140,7 @@ interface Internals {
     getBufferSize(sessionId: string): number
   }
   rpcClient: {
+    callModuleManagerSensitive: RpcClient['callModuleManagerSensitive']
     call: (port: number, method: string, params: unknown, from?: string) => Promise<unknown>
     resolve: (filter: unknown, from?: string) => Promise<unknown[]>
   }
@@ -162,6 +164,7 @@ describe('processGroupLaneBatch —— 群聊 lane handler（cutover 后下游�
     opts: {
       attentionMinMs?: number
       attentionMaxMs?: number
+      executionReady?: boolean
       turns?: ReadonlyArray<ReadonlyArray<Record<string, unknown>>>
     } = {},
   ): void {
@@ -184,6 +187,11 @@ describe('processGroupLaneBatch —— 群聊 lane handler（cutover 后下游�
       }),
     )
     internals = agent as unknown as Internals
+    vi.spyOn(ConfigLoader, 'getRuntimeBearer').mockReturnValue('fixture-runtime-bearer')
+    vi.spyOn(internals.rpcClient, 'callModuleManagerSensitive').mockImplementation(async method => {
+      if (method !== 'verify_execution_ready') throw new Error(`Unexpected Module Manager RPC: ${method}`)
+      return { ready: opts.executionReady !== false }
+    })
 
     internals.channelPorts.set('wechat', WECHAT_PORT)
     internals.crabDisplayNames.set('wechat', '小蟹')
@@ -335,6 +343,18 @@ describe('processGroupLaneBatch —— 群聊 lane handler（cutover 后下游�
   // ==========================================================================
   // 批合并与 attention_flush 语义（变异靶 M2）
   // ==========================================================================
+
+  it('本人 Core 的保护未就绪时不运行群聊模型或投递，原批次内容保持', async () => {
+    boot({ executionReady: false })
+    const message = gmsg({ id: 'g-unready', text: '保留本人群消息' }), original = JSON.stringify(message)
+    await runGroup([message])
+    expect(internals.rpcClient.callModuleManagerSensitive).toHaveBeenCalledWith('verify_execution_ready', {},
+      'group-batch-agent', { authorizationBearer: 'fixture-runtime-bearer', timeoutMs: 2000 })
+    expect(script.streams).toHaveLength(0)
+    expect(calls).not.toContain('send_message')
+    expect(calls).not.toContain('add_reaction')
+    expect(JSON.stringify(message)).toBe(original)
+  })
 
   describe('批合并与唤醒语义（变异靶 M2）', () => {
     it('lane 攒下的多个 attention 批次合并成一轮 episode，不丢任何一批', async () => {

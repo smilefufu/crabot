@@ -1,4 +1,8 @@
-import { isContextWindowError } from '../../src/engine/retry-utils.js'
+import {
+  isContextWindowError,
+  canProbeShrinkOnCompactionError,
+  StreamProtocolError,
+} from '../../src/engine/retry-utils.js'
 import { describe, it, expect, vi } from 'vitest'
 import {
   BACKOFF_MAX_DELAY_MS,
@@ -393,4 +397,169 @@ it('does not classify empty input range errors as context overflow', () => {
   const error = new Error('Range of input length should be [1, 983616]')
   expect(isContextWindowError(error)).toBe(false)
   expect(isContextWindowError(error, true)).toBe(true)
+})
+
+describe('isContextWindowError token-budget overflow detection', () => {
+  it.each([
+    new Error('Rendered input exceeds the validated 507904-token budget'),
+    new HttpResponseError(400, JSON.stringify({
+      error: { message: 'Rendered input exceeds the validated 507904-token budget', type: 'invalid_request_error' },
+    }), 'openai-adapter'),
+    new HttpResponseError(400, JSON.stringify({
+      error: {
+        metadata: { trace: 'x'.repeat(350) },
+        message: 'Rendered input exceeds the validated 507904-token budget',
+        type: 'invalid_request_error',
+      },
+    }), 'openai-adapter'),
+    new Error('Input exceeds 128,000 token limit'),
+    new Error('Prompt exceeds maximum token budget'),
+  ])('detects token-budget overflow: %o', (error) => {
+    expect(isContextWindowError(error)).toBe(true)
+  })
+
+  it.each([
+    new Error('insufficient_quota'),
+    new Error('Your monthly account balance exhausted'),
+    new Error('Rate limit exceeded: tokens per minute'),
+    new Error('Invalid parameter: max_tokens must be <= 8192'),
+    new HttpResponseError(400, JSON.stringify({
+      error: { code: 'insufficient_quota', message: 'You exceeded your current quota' },
+    }), 'openai-adapter'),
+  ])('does not misclassify quota/rate/parameter errors: %o', (error) => {
+    expect(isContextWindowError(error)).toBe(false)
+  })
+})
+
+describe('isContextWindowError layered detection (D1)', () => {
+  it.each([
+    new HttpResponseError(413, 'Request Entity Too Large', 'openai-adapter'),
+    new HttpResponseError(400, JSON.stringify({
+      error: { type: 'invalid_request_error', code: 'context_length_exceeded', message: 'Model capacity problem' },
+    }), 'openai-adapter'),
+    new HttpResponseError(400, JSON.stringify({
+      error: { type: 'invalid_request_error', code: 'string_above_max_length', message: 'string rejected' },
+    }), 'openai-adapter'),
+    new HttpResponseError(400, JSON.stringify({
+      error: { type: 'prompt_too_long', message: 'rejected by gateway' },
+    }), 'openai-adapter'),
+    new HttpResponseError(400, JSON.stringify({
+      error: { code: 'payload_too_large', message: 'body rejected' },
+    }), 'openai-adapter'),
+    Object.assign(new Error('400 Bad Request'), {
+      status: 400,
+      error: {
+        type: 'error',
+        error: { type: 'invalid_request_error', message: 'prompt is too long: 210000 tokens > 200000 maximum' },
+      },
+    }),
+    new HttpResponseError(400, JSON.stringify({
+      error: { message: '输入长度超出模型最大限制' },
+    }), 'openai-adapter'),
+    new HttpResponseError(400, JSON.stringify({
+      error: { message: '请求上下文过长，请精简对话后重试' },
+    }), 'openai-adapter'),
+    new Error('令牌预算超出上限'),
+    new Error('input exceeds max_model_len (131072)'),
+    new Error('payload size exceeds limit'),
+    new HttpResponseError(400, JSON.stringify({
+      error: {
+        type: 'invalid_request_error',
+        message: "This model's maximum context length is 128000 tokens. However, your messages resulted in 130000 tokens (125000 in the messages, 5000 in max_tokens).",
+      },
+    }), 'openai-adapter'),
+  ])('detects cross-provider capacity overflow: %o', (error) => {
+    expect(isContextWindowError(error)).toBe(true)
+  })
+
+  it.each([
+    new HttpResponseError(429, JSON.stringify({
+      error: { message: 'request exceeded your tokens limit per minute', type: 'rate_limit_error' },
+    }), 'openai-adapter'),
+    new HttpResponseError(401, JSON.stringify({ error: { message: 'invalid api key token budget' } }), 'openai-adapter'),
+    new HttpResponseError(403, 'forbidden: input limit access denied', 'openai-adapter'),
+    new HttpResponseError(404, 'model not found for prompt length', 'openai-adapter'),
+    new HttpResponseError(405, 'method not allowed', 'openai-adapter'),
+    new HttpResponseError(500, 'input length exceeds internal buffer', 'openai-adapter'),
+    new HttpResponseError(400, JSON.stringify({
+      error: { code: 'server_is_overloaded', message: 'input backlog limit exceeded' },
+    }), 'openai-adapter'),
+    new HttpResponseError(400, JSON.stringify({
+      error: { code: 'content_filter', message: 'prompt blocked by safety filter' },
+    }), 'openai-adapter'),
+    new HttpResponseError(400, JSON.stringify({
+      error: { code: 'data_inspection_failed', message: 'Input data may contain inappropriate content' },
+    }), 'openai-adapter'),
+    new HttpResponseError(400, JSON.stringify({
+      error: { message: 'Tool call limit exceeded', type: 'invalid_request_error' },
+    }), 'openai-adapter'),
+    new Error('access token limit exceeded'),
+    new Error('Invalid parameter: max_output_tokens exceeds limit 8192'),
+    new Error('max_completion_tokens exceeded'),
+    new HttpResponseError(400, JSON.stringify({
+      type: 'error',
+      error: {
+        type: 'invalid_request_error',
+        message: 'max_tokens: 64000 > 32000, which is the maximum allowed number of output tokens for claude-sonnet',
+      },
+    }), 'anthropic-adapter'),
+    Object.assign(new Error('400 Bad Request'), {
+      status: 400,
+      error: {
+        type: 'error',
+        error: {
+          type: 'invalid_request_error',
+          message: 'max_tokens: 64000 > 32000, which is the maximum allowed number of output tokens',
+        },
+      },
+    }),
+    new HttpResponseError(400, JSON.stringify({
+      error: {
+        type: 'invalid_request_error',
+        message: 'max_tokens is too large: 20000. This model supports at most 16384 completion tokens, whereas you provided 20000.',
+      },
+    }), 'openai-adapter'),
+    new HttpResponseError(400, JSON.stringify({
+      error: { message: '请求参数 max_tokens 超过最大限制 8192' },
+    }), 'openai-adapter'),
+    new Error('Range of input length should be [1, 983616]'),
+  ])('excludes non-capacity errors even when deceptive keywords appear: %o', (error) => {
+    expect(isContextWindowError(error, false)).toBe(false)
+  })
+})
+
+describe('canProbeShrinkOnCompactionError (revised D2)', () => {
+  it.each([
+    new HttpResponseError(400, 'bad request', 'openai-adapter'),
+    new HttpResponseError(422, 'unprocessable entity', 'openai-adapter'),
+    new HttpResponseError(414, 'URI too long', 'openai-adapter'),
+    new HttpResponseError(500, 'internal upstream error', 'openai-adapter'),
+    new HttpResponseError(502, 'bad gateway', 'openai-adapter'),
+    new HttpResponseError(504, 'gateway timeout', 'openai-adapter'),
+    new Error('SSE upstream internal failure'),
+    new StreamTimeoutError('idle', 30_000),
+    new StreamProtocolError('missing terminal event'),
+  ])('allows compaction shrink probe on unexcluded unknown error: %o', (error) => {
+    expect(canProbeShrinkOnCompactionError(error)).toBe(true)
+  })
+
+  it.each([
+    new DOMException('Aborted', 'AbortError'),
+    new HttpResponseError(401, 'unauthorized', 'openai-adapter'),
+    new HttpResponseError(403, 'forbidden', 'openai-adapter'),
+    new HttpResponseError(404, 'model not found', 'openai-adapter'),
+    new HttpResponseError(405, 'method not allowed', 'openai-adapter'),
+    new HttpResponseError(429, 'rate limit reached', 'openai-adapter'),
+    new HttpResponseError(400, JSON.stringify({ error: { code: 'server_is_overloaded' } }), 'openai-adapter'),
+    new HttpResponseError(400, JSON.stringify({ error: { code: 'content_filter' } }), 'openai-adapter'),
+    new HttpResponseError(400, JSON.stringify({ error: { code: 'data_inspection_failed' } }), 'openai-adapter'),
+    new HttpResponseError(400, JSON.stringify({ error: { code: 'insufficient_quota' } }), 'openai-adapter'),
+    new HttpResponseError(400, JSON.stringify({ error: { code: 'model_not_found' } }), 'openai-adapter'),
+    new Error('invalid api key'),
+    new Error('provider 429'),
+    Object.assign(new Error('connect failed'), { code: 'ECONNREFUSED' }),
+    Object.assign(new Error('dns failed'), { cause: Object.assign(new Error('lookup failed'), { code: 'ENOTFOUND' }) }),
+  ])('blocks compaction shrink probe on blacklisted non-capacity error: %o', (error) => {
+    expect(canProbeShrinkOnCompactionError(error)).toBe(false)
+  })
 })

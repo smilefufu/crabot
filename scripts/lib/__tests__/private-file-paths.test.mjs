@@ -9,7 +9,7 @@ import identity from '../process-identity.cjs'
 
 test('Windows private file adapter preserves payload and converts actual filesystem paths only', () => {
   const calls = [], method = name => (...args) => { calls.push([name, ...args]); return true }
-  const native = Object.fromEntries(['writePrivateFile', 'isPrivateFile', 'isOwnedFile', 'createPrivateDirectory', 'isPrivateDirectory', 'isOwnedDirectory', 'isOwnerOnlyFile', 'isOwnerOnlyDirectory', 'isExistingDataDirectory'].map(name => [name, method(name)]))
+  const native = Object.fromEntries(['writePrivateFile', 'isPrivateFile', 'isOwnedFile', 'createPrivateDirectory', 'isPrivateDirectory', 'isOwnedDirectory', 'isOwnerOnlyFile', 'isOwnerOnlyDirectory', 'isExistingDataDirectory', 'inspectDirectoryAccess'].map(name => [name, method(name)]))
   const module = { exports: {} }
   vm.runInNewContext(fs.readFileSync(new URL('../process-identity.cjs', import.meta.url), 'utf8'), {
     module, __dirname: 'fixture-library', process: { platform: 'win32' },
@@ -18,7 +18,7 @@ test('Windows private file adapter preserves payload and converts actual filesys
   for (const file of ['C:/deep/中文/file.json', '\\\\server\\share\\中文\\file.json', 'C:\\deep\\' + 'long-name/'.repeat(30) + 'file.json']) {
     const expected = path.win32.toNamespacedPath(file)
     for (const name of Object.keys(native)) {
-      const args = name === 'writePrivateFile' ? [file, 'original body\n'] : [file]
+      const args = name === 'writePrivateFile' ? [file, 'original body\n'] : name === 'inspectDirectoryAccess' ? [file, false] : [file]
       assert.equal(module.exports[name](...args), true)
       assert.deepEqual(calls.pop(), [name, expected, ...args.slice(1)])
     }
@@ -155,4 +155,41 @@ test('Windows ordinary existing paths remain manageable without changing their s
   execFileSync(icacls, [root, '/grant', '*S-1-1-0:(W)'], { stdio: 'pipe' })
   assert.equal(identity.isExistingDataDirectory(root), false)
   if (administratorsOwned) assert.equal(identity.isOwnedDirectory(root), false)
+})
+
+test('Windows directory diagnosis reports concrete causes and allows inherit-only CREATOR OWNER entries', { skip: process.platform !== 'win32' }, t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'crabot-dir-diag-')))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const priv = path.join(root, 'private'); identity.createPrivateDirectory(priv)
+  assert.deepEqual(identity.inspectDirectoryAccess(priv, true), { allowed: true, reason: 'ok', detail: '' })
+  assert.deepEqual(identity.inspectDirectoryAccess(priv, false), { allowed: true, reason: 'ok', detail: '' })
+
+  const icacls = path.join(process.env.SystemRoot, 'System32/icacls.exe')
+  const inherited = path.join(priv, 'inherited'); fs.mkdirSync(inherited)
+  const privCheck = identity.inspectDirectoryAccess(inherited, true)
+  assert.equal(privCheck.allowed, false)
+  assert.equal(privCheck.reason, 'not_protected_acl')
+  assert.equal(identity.inspectDirectoryAccess(inherited, false).allowed, true)
+
+  execFileSync(icacls, [inherited, '/grant', '*S-1-3-0:(OI)(CI)(IO)(F)'], { stdio: 'pipe' })
+  assert.equal(identity.isExistingDataDirectory(inherited), true)
+  assert.equal(identity.inspectDirectoryAccess(inherited, false).allowed, true)
+
+  execFileSync(icacls, [inherited, '/grant', '*S-1-5-11:(OI)(CI)(M)'], { stdio: 'pipe' })
+  assert.equal(identity.isExistingDataDirectory(inherited), false)
+  const authDiag = identity.inspectDirectoryAccess(inherited, false)
+  assert.equal(authDiag.allowed, false)
+  assert.equal(authDiag.reason, 'other_writer')
+  assert.match(authDiag.detail, /S-1-5-11/)
+
+  execFileSync(icacls, [inherited, '/remove:g', '*S-1-5-11'], { stdio: 'pipe' })
+  execFileSync(icacls, [inherited, '/grant', '*S-1-1-0:(W)'], { stdio: 'pipe' })
+  assert.equal(identity.isExistingDataDirectory(inherited), false)
+  const worldDiag = identity.inspectDirectoryAccess(inherited, false)
+  assert.equal(worldDiag.allowed, false)
+  assert.equal(worldDiag.reason, 'other_writer')
+  assert.match(worldDiag.detail, /S-1-1-0/)
+
+  execFileSync(icacls, [inherited, '/remove:g', '*S-1-1-0'], { stdio: 'pipe' })
+  assert.equal(identity.inspectDirectoryAccess(inherited, false).allowed, true)
 })

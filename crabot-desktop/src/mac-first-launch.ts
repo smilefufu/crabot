@@ -43,7 +43,7 @@ export async function prepareMacAppData(options: {
     }
   }
   if (previous) {
-    selected = management.requireExistingDataRoot(previous.data_dir)
+    selected = management.requireExistingDataRoot(previous.data_dir, { label: '数据目录' })
     if (previous.app_path === realpathSync(appPath) && !legacy) { await options.onDataSelected?.(selected); return selected }
     if (previous.app_path !== realpathSync(appPath) && existsSync(previous.app_path)) {
       const answer = await dialog.showMessageBox({ type: 'question', title: '使用已有数据', message: '用当前 Crabot 打开已有数据？',
@@ -59,7 +59,7 @@ export async function prepareMacAppData(options: {
       if (answer.response === 1) legacy = null
     }
     const defaultData = path.join(home, 'Library/Application Support/Crabot/data')
-    if (legacy) selected = management.requireExistingDataRoot(legacy.installation.dataRoot)
+    if (legacy) selected = management.requireExistingDataRoot(legacy.installation.dataRoot, { label: '数据目录' })
     else {
       const answer = await dialog.showMessageBox({ type: 'info', title: '开始使用 Crabot', message: '选择数据存储位置',
         detail: `默认位置：${defaultData}\n运行环境已包含在App中。聊天、工作依赖和缓存保存在数据目录；项目workspace可在使用后调整。已有源码部署会保留。`,
@@ -74,7 +74,7 @@ export async function prepareMacAppData(options: {
       }
       const relative = path.relative(realpathSync(appPath), path.resolve(selected))
       if (!relative || relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)) throw new Error('请选择App外的数据目录。')
-      selected = existsSync(selected) ? management.requireExistingDataRoot(selected) : management.ensurePrivateDataRoot(selected)
+      selected = existsSync(selected) ? management.requireExistingDataRoot(selected, { label: '数据目录' }) : management.ensurePrivateDataRoot(selected, { label: '数据目录' })
     }
   }
   if (legacy) {

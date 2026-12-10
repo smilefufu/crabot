@@ -111,6 +111,28 @@ describe('execution-time protection', () => {
     expect(messages[0].content).toBe('original '.repeat(1500))
   })
 
+  it('rechecks protection before an unknown-error shrink probe inside oversized-text compaction', async () => {
+    const policy = protection(); let calls = 0
+    const original = createUserMessage('begin:' + 'huge payload '.repeat(12_000) + ':end')
+    const content = original.content, apply = vi.fn()
+    const adapter: LLMAdapter = { updateConfig() {}, async *stream() {
+      if (++calls === 1) {
+        policy.fail()
+        throw new HttpResponseError(400, JSON.stringify({ error: { type: 'invalid_request_error', message: 'opaque upstream failure' } }), 'fixture')
+      }
+      yield* chunksFromContent([{ type: 'text', text: 'unguarded probe' }], 'end_turn')
+    } }
+    const manager = new ContextManager({ maxContextTokens: 20_000, assertExecutionProtectionReady: policy.verify })
+    await expect(manager.compactIncrementally({
+      state: { protectedHead: [], history: [original], protectedTail: [] },
+      profile: createBuiltinCompactionProfile({ preferredKeepRecent: 0, mainRequestFixedTokens: 100, onBatchApplied: apply }),
+      target: { kind: 'fit_hard_cap', hardCapTokens: 9000 }, adapter, model: 'fixture',
+    }).then(() => 'resolved')).rejects.toBeInstanceOf(ExecutionProtectionError)
+    expect(calls).toBe(1)
+    expect(apply).not.toHaveBeenCalled()
+    expect(original.content).toEqual(content)
+  })
+
   it('retains already applied compaction batches when the next request is refused', async () => {
     const policy = protection(); let calls = 0
     const adapter: LLMAdapter = { updateConfig() {}, async *stream() {

@@ -38,7 +38,7 @@ export async function prepareUbuntuAppData(options: {
     }
     const program = binding.ubuntuAppForCore(coreRoot), relative = path.relative(program, path.resolve(dataDir))
     if (!relative || relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)) throw new Error('请选择系统程序目录之外的数据位置。')
-    dataDir = existsSync(dataDir) ? management.requireExistingDataRoot(dataDir) : management.ensurePrivateDataRoot(dataDir)
+    dataDir = existsSync(dataDir) ? management.requireExistingDataRoot(dataDir, { label: '数据目录' }) : management.ensurePrivateDataRoot(dataDir, { label: '数据目录' })
   }
   await options.onDataSelected(dataDir)
   if (previous && management.readDesktopManagement(dataDir)) {

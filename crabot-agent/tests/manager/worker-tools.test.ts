@@ -434,6 +434,74 @@ describe('worker observation and turn closure', () => {
     })
   })
 
+  it('get_worker_state 返回最近多轮 recent_turns 轻索引并支持通过 get_worker_turn 读回早期回合正文（上限 20 条）', async () => {
+    const { harness } = await makeHarness()
+    const worker = await harness.spawnWorker(directSpawnParams())
+    const incarnation = worker.incarnations[0]
+    const turnStore = (harness as unknown as {
+      turnStore: {
+        create: (params: Record<string, unknown>) => Promise<{ turn_id: string }>
+        resolve: (workerId: string, turnId: string, resolution: 'continued' | 'reported', resolvedAt: string) => Promise<void>
+      }
+    }).turnStore
+
+    const createdIds: string[] = []
+    for (let i = 1; i <= 25; i++) {
+      const turn = await turnStore.create({
+        worker_id: worker.worker_id,
+        manager_key: CTX.managerKey,
+        incarnation_id: incarnation.incarnation_id,
+        impl: 'builtin',
+        seq: incarnation.seq,
+        activity_from: String(i - 1),
+        activity_through: String(i),
+        completed_at: `2026-01-01T00:${String(i).padStart(2, '0')}:00.000Z`,
+        completion_source: 'builtin_end_turn',
+        completion_result: {
+          source: 'completion_summary',
+          content: `TURN_${i}_REPORT: P99=${400 + i}ms; detailed artifact turn-${i}`,
+        },
+      })
+      createdIds.push(turn.turn_id)
+      if (i < 25) {
+        await turnStore.resolve(worker.worker_id, turn.turn_id, 'continued', `2026-01-01T00:${String(i).padStart(2, '0')}:30.000Z`)
+      }
+    }
+
+    const tools = buildWorkerTools({ harness, context: () => CTX })
+    const getWorkerState = tools.find((tool) => tool.name === 'get_worker_state')!
+    const getWorkerTurn = tools.find((tool) => tool.name === 'get_worker_turn')!
+
+    const stateRes = await getWorkerState.call({ worker_id: worker.worker_id }, {})
+    expect(stateRes.isError).toBe(false)
+    const state = parseOutput(stateRes.output)
+    expect(state.latest_turn).toEqual({
+      turn_id: createdIds[24],
+      disposition: { status: 'pending' },
+    })
+    expect(state.total_turns).toBe(25)
+    expect(state.recent_turns).toHaveLength(20)
+    expect(state.recent_turns[0]).toEqual({
+      turn_id: createdIds[5],
+      incarnation_id: incarnation.incarnation_id,
+      completed_at: '2026-01-01T00:06:00.000Z',
+      disposition: {
+        status: 'resolved',
+        resolution: 'continued',
+        resolved_at: '2026-01-01T00:06:30.000Z',
+      },
+    })
+    expect(state.recent_turns[0]).not.toHaveProperty('completion_result')
+    expect(state.recent_turns.at(-1).turn_id).toBe(createdIds[24])
+
+    // Read historical turn #6 (createdIds[5]) via turn_id surfaced in recent_turns
+    const turn6Res = await getWorkerTurn.call({ worker_id: worker.worker_id, turn_id: state.recent_turns[0].turn_id }, {})
+    expect(turn6Res.isError).toBe(false)
+    const turn6 = parseOutput(turn6Res.output)
+    expect(turn6.turn.turn_id).toBe(createdIds[5])
+    expect(turn6.content).toBe('TURN_6_REPORT: P99=406ms; detailed artifact turn-6')
+  })
+
   it('get_worker_state 的 fork 只暴露协议定义的字段', async () => {
     const { harness } = await makeHarness({ caps: { fork: true } })
     const worker = await harness.spawnWorker(directSpawnParams())

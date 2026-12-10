@@ -104,6 +104,114 @@ static napi_value IsOwnerOnlyDirectory(napi_env env, napi_callback_info info) { 
 static napi_value IsOwnedDirectory(napi_env env, napi_callback_info info) { return IsPrivatePath(env, info, true, false); }
 static napi_value IsOwnedFile(napi_env env, napi_callback_info info) { return IsPrivatePath(env, info, false, false); }
 static napi_value IsExistingDataDirectory(napi_env env, napi_callback_info info) { return IsPrivatePath(env, info, true, false, false, true); }
+static std::string CollectOtherAclPrincipals(PACL acl, PSID current) {
+  if (!acl || !IsValidAcl(acl)) return "";
+  std::vector<std::string> principals;
+  for (DWORD index = 0; index < acl->AceCount; index++) {
+    void* raw = nullptr;
+    if (!GetAce(acl, index, &raw)) break;
+    const auto header = static_cast<ACE_HEADER*>(raw);
+    PSID sid = nullptr;
+    if (header->AceType == ACCESS_ALLOWED_ACE_TYPE) sid = reinterpret_cast<PSID>(&static_cast<ACCESS_ALLOWED_ACE*>(raw)->SidStart);
+    else if (header->AceType == ACCESS_DENIED_ACE_TYPE) sid = reinterpret_cast<PSID>(&static_cast<ACCESS_DENIED_ACE*>(raw)->SidStart);
+    if (!sid || !IsValidSid(sid) || EqualSid(sid, current)) continue;
+    const std::string label = PrincipalLabel(sid, false);
+    if (std::find(principals.begin(), principals.end(), label) == principals.end() && principals.size() < 4) {
+      principals.push_back(label);
+    }
+  }
+  std::string out;
+  for (size_t i = 0; i < principals.size(); i++) {
+    if (i > 0) out += ", ";
+    out += principals[i];
+  }
+  return out;
+}
+static napi_value InspectDirectoryAccessResult(napi_env env, bool allowed, const std::string& reason, const std::string& detail) {
+  napi_value result, allowedValue, reasonValue, detailValue;
+  napi_create_object(env, &result);
+  napi_get_boolean(env, allowed, &allowedValue);
+  napi_create_string_utf8(env, reason.c_str(), reason.size(), &reasonValue);
+  napi_create_string_utf8(env, detail.c_str(), detail.size(), &detailValue);
+  napi_set_named_property(env, result, "allowed", allowedValue);
+  napi_set_named_property(env, result, "reason", reasonValue);
+  napi_set_named_property(env, result, "detail", detailValue);
+  return result;
+}
+static napi_value InspectDirectoryAccess(napi_env env, napi_callback_info info) {
+  HANDLE file = INVALID_HANDLE_VALUE; PSECURITY_DESCRIPTOR descriptor = nullptr; PSID current = nullptr;
+  try {
+    size_t argc = 2; napi_value args[2]; napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc != 2) throw std::runtime_error("Expected directory path and privateOnly boolean");
+    auto path = PrivateFilePath(Text(env, args[0]));
+    bool privateOnly = false;
+    if (napi_get_value_bool(env, args[1], &privateOnly) != napi_ok) throw std::runtime_error("Expected privateOnly boolean");
+    file = CreateFileW(path.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+      if (GetLastError() == ERROR_ACCESS_DENIED) return InspectDirectoryAccessResult(env, false, "access_denied", "");
+      throw std::runtime_error("Cannot inspect directory");
+    }
+    BY_HANDLE_FILE_INFORMATION fileInfo{};
+    if (!GetFileInformationByHandle(file, &fileInfo)) throw std::runtime_error("Cannot inspect directory attributes");
+    if (fileInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+      CloseHandle(file); file = INVALID_HANDLE_VALUE;
+      return InspectDirectoryAccessResult(env, false, "symlink", "");
+    }
+    if (!(fileInfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+      CloseHandle(file); file = INVALID_HANDLE_VALUE;
+      return InspectDirectoryAccessResult(env, false, "not_directory", "");
+    }
+    const auto volume = InspectWindowsVolumeSupport(path);
+    if (!volume.supported) {
+      CloseHandle(file); file = INVALID_HANDLE_VALUE;
+      return InspectDirectoryAccessResult(env, false, volume.reason, volume.detail);
+    }
+    PSID owner = nullptr, group = nullptr; PACL acl = nullptr;
+    if (GetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+      &owner, &group, &acl, nullptr, &descriptor) != ERROR_SUCCESS) throw std::runtime_error("Cannot inspect directory ACL");
+    auto sid = PrivateFileCurrentOwner();
+    if (!ConvertStringSidToSidA(sid.c_str(), &current)) throw std::runtime_error("Cannot inspect current user SID");
+    bool allowed = false; std::string reason = "ok", detail;
+    if (privateOnly) {
+      SECURITY_DESCRIPTOR_CONTROL control = 0; DWORD revision = 0; void* raw = nullptr;
+      if (!owner || !EqualSid(owner, current)) {
+        reason = "owner_mismatch"; detail = owner ? PrincipalLabel(owner, false) : "";
+      } else if (!acl || !IsValidAcl(acl) || !GetSecurityDescriptorControl(descriptor, &control, &revision)) {
+        reason = "invalid_acl";
+      } else if (!(control & SE_DACL_PROTECTED)) {
+        reason = "not_protected_acl"; detail = CollectOtherAclPrincipals(acl, current);
+      } else if (acl->AceCount != 1) {
+        reason = "extra_acl_entries"; detail = CollectOtherAclPrincipals(acl, current);
+      } else if (!GetAce(acl, 0, &raw)) {
+        reason = "invalid_acl";
+      } else {
+        auto ace = static_cast<ACCESS_ALLOWED_ACE*>(raw);
+        if (ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE && EqualSid(&ace->SidStart, current)
+          && ((ace->Mask & FILE_ALL_ACCESS) == FILE_ALL_ACCESS || (ace->Mask & GENERIC_ALL))
+          && (ace->Header.AceFlags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)) == (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)) {
+          allowed = true;
+        } else {
+          reason = "invalid_private_ace";
+          detail = CollectOtherAclPrincipals(acl, current);
+        }
+      }
+    } else {
+      const bool ownerOk = owner && (EqualSid(owner, current) || IsWellKnownSid(owner, WinBuiltinAdministratorsSid));
+      if (!ownerOk) {
+        reason = "owner_mismatch"; detail = owner ? PrincipalLabel(owner, false) : "";
+      } else {
+        auto diag = DiagnoseExistingDataAccess(descriptor, acl, current, false);
+        allowed = diag.allowed; reason = diag.reason; detail = diag.detail;
+      }
+    }
+    LocalFree(current); LocalFree(descriptor); CloseHandle(file);
+    return InspectDirectoryAccessResult(env, allowed, reason, detail);
+  } catch (const std::exception& error) {
+    if (current) LocalFree(current); if (descriptor) LocalFree(descriptor); if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    napi_throw_error(env, "CRABOT_PRIVATE_FILE", error.what()); return nullptr;
+  }
+}
 static napi_value CreatePrivateDirectory(napi_env env, napi_callback_info info) {
   PSECURITY_DESCRIPTOR descriptor = nullptr;
   try {
@@ -133,6 +241,7 @@ static void RegisterPrivateFile(napi_env env, napi_value exports) {
     {"isOwnerOnlyDirectory", nullptr, IsOwnerOnlyDirectory, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"isOwnedDirectory", nullptr, IsOwnedDirectory, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"isExistingDataDirectory", nullptr, IsExistingDataDirectory, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"inspectDirectoryAccess", nullptr, InspectDirectoryAccess, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"isOwnedFile", nullptr, IsOwnedFile, nullptr, nullptr, nullptr, napi_default, nullptr},
   };
   napi_define_properties(env, exports, sizeof(methods) / sizeof(methods[0]), methods);

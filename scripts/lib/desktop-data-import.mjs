@@ -24,7 +24,7 @@ export async function discoverDesktopDataSource({ root }) {
   if (!await present(root) || await present(path.join(root, '.git'))) return null
   const data = path.join(root, 'data')
   if (!await present(data)) return null
-  management.requireExistingDataRoot(data)
+  management.requireExistingDataRoot(data, { label: '原数据目录' })
   const versionFile = path.join(root, 'VERSION')
   const version = await present(versionFile) ? (await fs.readFile(versionFile, 'utf8')).trim() : '由数据格式判断'
   return { installRoot: await fs.realpath(root), dataRoot: await fs.realpath(data), version }
@@ -55,7 +55,7 @@ export async function stopDesktopDataSource(source, { signal } = {}) {
 }
 
 export async function copyDesktopData(source, target, { signal, progress = () => {} } = {}) {
-  source = management.requireExistingDataRoot(source)
+  source = management.requireExistingDataRoot(source, { label: '原数据目录' })
   target = path.resolve(target)
   const parent = await fs.realpath(path.dirname(target))
   target = path.join(parent, path.basename(target))
@@ -64,7 +64,7 @@ export async function copyDesktopData(source, target, { signal, progress = () =>
   if (existing && (!(await fs.stat(target)).isDirectory() || (await fs.readdir(target)).some(name => !['cli.lock', 'desktop-profile'].includes(name)))) {
     throw new Error('目标数据目录非空，未覆盖已有数据。')
   }
-  management.ensurePrivateDataRoot(target)
+  management.ensurePrivateDataRoot(target, { label: '目标数据目录' })
   let files = 0, bytes = 0, failure, lastProgress = -Infinity, reportedFiles = 0
   const pending = new Set(), directories = []
   const check = () => { if (failure) throw failure; signal?.throwIfAborted() }
@@ -160,7 +160,7 @@ export async function importDesktopData({ source, root, target, signal, progress
     verifyDataCompatibility(root, source.dataRoot)
     sourceLock = await acquireExistingCliLock(source.dataRoot, 'desktop-data-import')
     report('停止旧服务'); await stop(source, { signal })
-    management.ensurePrivateDataRoot(target)
+    management.ensurePrivateDataRoot(target, { label: '目标数据目录' })
     targetLock = await acquireExistingCliLock(target, 'desktop-data-import')
     if (restartCopy) {
       if (management.readDesktopManagement(target)) throw new Error('数据已初始化，请继续启动，不要重新导入。')
