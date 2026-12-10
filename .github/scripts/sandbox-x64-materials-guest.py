@@ -190,8 +190,14 @@ try:
         if proof.get('first_cold_boot'):
             step = 'cold_recovery_before_injection'
             def ready():
-                record = json.loads((STATE / 'boot-recovery.json').read_bytes())['current']
-                return record['phase'] == 'prepared' and len(record['steps']) == 13 and record['binding']['boot_id'] == Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+                file = STATE / 'boot-recovery.json'
+                if not file.exists():
+                    return False
+                record = json.loads(file.read_bytes())['current']
+                return (record['phase'] == 'prepared' and len(record['steps']) == 13
+                        and all(row['status'] == 'completed' for row in record['steps'])
+                        and record['binding']['core_id'] == SEAL
+                        and record['binding']['boot_id'] == Path('/proc/sys/kernel/random/boot_id').read_text().strip())
             wait_for(ready, 'original 13-step cold recovery', 240, 1)
             wait_for(lambda: operational_instances(status(), {A}), 'original autostart selection', 120, 1)
             stopped = batch('stop', 'stop-before-host-netns-injection')
