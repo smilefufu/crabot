@@ -1,0 +1,143 @@
+{
+  "profile": {
+    "version": 1,
+    "arch": "amd64",
+    "image": "sha256:4b2712557e31ba8ccdaa46d672c8b02eab58b8c21f65089178fb781d4ce7e99d",
+    "capacity": {
+      "memory_bytes": 5368709120,
+      "pids": 1024
+    },
+    "platform": {
+      "memory_bytes": 8589934592,
+      "pids": 1536,
+      "nano_cpus": 3000000000
+    },
+    "infrastructure": {
+      "memory_bytes": 2147483648,
+      "pids": 384,
+      "nano_cpus": 1500000000
+    },
+    "helpers": {
+      "memory_bytes": 268435456,
+      "pids": 32,
+      "nano_cpus": 500000000
+    },
+    "work_parent": {
+      "memory_bytes": 4294967296,
+      "pids": 768,
+      "nano_cpus": 2000000000
+    },
+    "core_budget": {
+      "memory_bytes": 1073741824,
+      "pids": 256,
+      "nano_cpus": 3000000000
+    },
+    "work_baseline": {
+      "memory_bytes": 33554432,
+      "pids": 2
+    },
+    "work_slots_per_instance": 2,
+    "sandbox_infrastructure": {
+      "memory_bytes": 134217728,
+      "pids": 32,
+      "nano_cpus": 250000000
+    },
+    "services": {
+      "control": {
+        "memory_bytes": 536870912,
+        "pids": 64,
+        "nano_cpus": 1000000000
+      },
+      "anchor": {
+        "memory_bytes": 16777216,
+        "pids": 4,
+        "nano_cpus": 100000000
+      },
+      "engine": {
+        "memory_bytes": 1073741824,
+        "pids": 192,
+        "nano_cpus": 750000000
+      },
+      "server": {
+        "memory_bytes": 536870912,
+        "pids": 96,
+        "nano_cpus": 500000000
+      },
+      "uplink": {
+        "memory_bytes": 268435456,
+        "pids": 16,
+        "nano_cpus": 1000000000
+      }
+    },
+    "helper_budget": {
+      "memory_bytes": 134217728,
+      "pids": 16,
+      "nano_cpus": 250000000,
+      "timeout_ms": 30000
+    },
+    "helper_concurrency": 2,
+    "slots_max_bytes": 1048576,
+    "core_wait_ms": 90000,
+    "state_limits": {
+      "database_bytes": 16777216,
+      "journal_bytes": 33554432,
+      "record_bytes": 32768,
+      "records": 4096,
+      "transaction_bytes": 1048576,
+      "transaction_records": 64,
+      "cache_bytes": 1048576,
+      "busy_ms": 100
+    },
+    "admission": {
+      "total": 8,
+      "per_instance": 4,
+      "wait_ms": 30000
+    },
+    "wire": {
+      "control": {
+        "connections": 32,
+        "connectionsPerUid": 8,
+        "inFlight": 16,
+        "inFlightPerUid": 4,
+        "inFlightPerConnection": 3,
+        "frameBytes": 65536,
+        "pendingBytes": 131072,
+        "requestMs": 90000,
+        "idleMs": 120000,
+        "requestsPerSecond": 100,
+        "requestsPerUidSecond": 20
+      },
+      "startup": {
+        "connections": 32,
+        "connectionsPerUid": 8,
+        "inFlight": 16,
+        "inFlightPerUid": 4,
+        "inFlightPerConnection": 2,
+        "frameBytes": 65536,
+        "pendingBytes": 131072,
+        "requestMs": 90000,
+        "idleMs": 120000,
+        "requestsPerSecond": 100,
+        "requestsPerUidSecond": 20
+      }
+    },
+    "workload": {
+      "work": {
+        "memory_bytes": 1342177280,
+        "pids": 192,
+        "nano_cpus": 1500000000
+      },
+      "auxiliary": {
+        "memory_bytes": 134217728,
+        "pids": 32,
+        "nano_cpus": 250000000
+      },
+      "runtime_bytes": 67108864
+    }
+  },
+  "host_reserve": {
+    "memory_bytes": 2147483648,
+    "nano_cpus": 1000000000,
+    "pids": 512
+  }
+}

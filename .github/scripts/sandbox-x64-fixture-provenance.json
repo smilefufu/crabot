@@ -4,5 +4,11 @@
     "qualification-library.py": "8211d71b42dabc0d6db1f7e018eb07f9becee1f09e7a33aa25ddba75efef1c3d",
     "receipt-helpers.py": "b86446a25c7533e090dfcc23b63c45e128627848801619080cdc469ca859a67b",
     "guest.py": "b32ee9640ffd2a9b884b811b795eb685d04be249b698a1f55ed1cf3329e5e8e9"
-  }
+  },
+  "capacity_profile": {
+    "source": "Previously verified exact P09 package, rehashed locally before extracting only this bounded profile and host reserve",
+    "archive_sha256": "2241466572cfcb545a7a699b8e6d072c8726fbcbeb824fece907cdc5d1748c59",
+    "sha256": "aaec976e585099aaa36660cddcc794a306ce1b624bd89d354e3d614f9b440b06"
+  },
+  "input_access": "Read-only CI, fixed public dependency downloads; no draft access, repository write token or persistent credential"
 }

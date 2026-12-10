@@ -8,7 +8,7 @@ permissions:
 jobs:
   native-current-chain:
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
@@ -16,7 +16,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: d1ea125784fd82245c891d701e77ea5c8e29a0fd
+          ref: 4b8507237cc6c4031869d244f35b8480389dcc95
           path: product-source
           persist-credentials: false
       - uses: pnpm/action-setup@v4
@@ -30,22 +30,14 @@ jobs:
         shell: bash
         run: |
           sudo -n apt-get update -qq
-          sudo -n apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils ovmf build-essential
-          git -C product-source fetch --no-tags --depth=1 origin 5e5188bfc610e9a4520a968f0f53aaa4c841cca0
-          python3 -I -B qualifier/.github/scripts/test_sandbox_p09_download.py
+          sudo -n apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils ovmf build-essential libcurl4-openssl-dev libexpat1-dev zlib1g-dev
           python3 -I -B qualifier/.github/scripts/test_sandbox_x64_current_build.py
-          python3 -I -B -m py_compile qualifier/.github/scripts/sandbox-x64-current-{build,host,guest}.py qualifier/.github/scripts/sandbox-x64-business-library.py
-      - name: Read only the already approved draft package on the host
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: python3 -I -B qualifier/.github/scripts/sandbox-p09-download.py
-      - name: Build the exact current production source with standard stager
+          python3 -I -B -m py_compile qualifier/.github/scripts/sandbox-x64-public-build.py qualifier/.github/scripts/sandbox-x64-current-{host,guest}.py qualifier/.github/scripts/sandbox-x64-business-library.py
+      - name: Build exact source from public fixed inputs with standard stager
         shell: bash
         run: |
-          python3 -I -B qualifier/.github/scripts/sandbox-x64-current-build.py \
-            --source="$GITHUB_WORKSPACE/product-source" \
-            --archive="$RUNNER_TEMP/crabot-p09-input/crabot-p09.tar.gz"
+          python3 -I -B qualifier/.github/scripts/sandbox-x64-public-build.py \
+            --source="$GITHUB_WORKSPACE/product-source"
       - name: Verify real dual-instance work, return, reuse and whole-machine recovery
         shell: bash
         run: sudo -n --preserve-env=RUNNER_TEMP python3 -I -B qualifier/.github/scripts/sandbox-x64-current-host.py
@@ -55,6 +47,7 @@ jobs:
         with:
           name: x64-current-qualification-evidence
           retention-days: 14
+          compression-level: 0
           if-no-files-found: warn
           path: |
             ${{ runner.temp }}/crabot-x64-current-build/*.log

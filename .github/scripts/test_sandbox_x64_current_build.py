@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-spec = importlib.util.spec_from_file_location('builder', Path(__file__).with_name('sandbox-x64-current-build.py'))
+spec = importlib.util.spec_from_file_location('builder', Path(__file__).with_name('sandbox-x64-public-build.py'))
 builder = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(builder)
 
@@ -19,11 +19,12 @@ class Response(io.BytesIO):
 
 class DownloadPreflight(unittest.TestCase):
     def test_exact_pinned_bytes_are_required(self):
-        with tempfile.TemporaryDirectory() as root:
-            file = Path(root) / 'fixed'
-            with patch.object(builder.urllib.request, 'urlopen', return_value=Response(b'asset')):
-                builder.download('https://example.invalid/fixed', file, 5, hashlib.sha256(b'asset').digest())
-            self.assertEqual(file.read_bytes(), b'asset')
+        for size in [5, None]:
+            with self.subTest(size=size), tempfile.TemporaryDirectory() as root:
+                file = Path(root) / 'fixed'
+                with patch.object(builder.urllib.request, 'urlopen', return_value=Response(b'asset')):
+                    builder.download('https://example.invalid/fixed', file, size, hashlib.sha256(b'asset').digest())
+                self.assertEqual(file.read_bytes(), b'asset')
 
     def test_changed_short_or_oversize_asset_rejects(self):
         for data in [b'bad!!', b'shor', b'oversize']:
