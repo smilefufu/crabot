@@ -4205,9 +4205,15 @@ export class WorkerHarness {
   /** Read-only task authorization; the Core still owns the human decision and actual Work session. */
   async verifyManagedCodexWorker(input: VerifyManagedCodexWorkerParams): Promise<VerifyManagedCodexWorkerResult> {
     const request = parseVerifyManagedCodexWorkerParams(input)
+    return this.withLock(request.worker_id, () => this.verifyManagedCodexTask(request))
+  }
+
+  /** Internal read-only check, also used by operations already holding this Worker's lock. */
+  async verifyManagedCodexTask(input: VerifyManagedCodexWorkerParams): Promise<VerifyManagedCodexWorkerResult> {
+    const request = parseVerifyManagedCodexWorkerParams(input)
     const forbidden = () => new RuntimeRpcError('FORBIDDEN', '原 Codex 任务或当前授权已失效。')
     const unavailable = () => new RuntimeRpcError('CAPABILITY_UNKNOWN', '无法核验原任务当前授权。')
-    return this.withLock<VerifyManagedCodexWorkerResult>(request.worker_id, async () => {
+    try {
       const target = async () => {
         this.deps.assertExecutionAdmission?.()
         this.deps.assertMaintenanceAdmission?.()
@@ -4242,11 +4248,11 @@ export class WorkerHarness {
       await this.assertExecutionProtectionReady()
       await verifyTarget()
       return { verified: true }
-    }).catch(error => {
+    } catch (error) {
       if (error instanceof Error && error.message.startsWith('PERMISSION_DENIED:')) throw forbidden()
       if (error instanceof Error && error.message.startsWith('CAPABILITY_UNKNOWN:')) throw unavailable()
       throw error
-    })
+    }
   }
 
   async findWorker(workerId: string): Promise<{ managerKey: ManagerKey; worker: LedgerWorker } | undefined> {

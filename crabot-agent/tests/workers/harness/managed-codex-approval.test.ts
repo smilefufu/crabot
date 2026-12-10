@@ -51,6 +51,52 @@ it('uses current original permissions and the real task workspace without dispat
   expect(await fs.readdir(f.workspace.root)).toEqual([])
 })
 
+it('allows a current task check inside an owned Worker lock while the human RPC still waits for that lock', async () => {
+  const f = await fixture(), before = await f.ledger.findWorker(worker)
+  const locked = f.harness as unknown as { withLock<T>(id: string, fn: () => Promise<T>): Promise<T> }
+  const locks = vi.spyOn(locked, 'withLock')
+  let entered!: () => void, release!: () => void
+  const reading = new Promise<void>(resolve => { entered = resolve })
+  const held = new Promise<void>(resolve => { release = resolve })
+  const owner = locked.withLock(worker, async () => {
+    const result = await f.harness.verifyManagedCodexTask({ worker_id: worker, incarnation_id: incarnation })
+    entered(); await held; return result
+  })
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([reading, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Task check tried to reacquire its owned lock')), 1000) })])
+    let answered = false
+    const human = f.verify().then(result => { answered = true; return result })
+    expect(locks).toHaveBeenNthCalledWith(2, worker, expect.any(Function))
+    await Promise.resolve()
+    expect(answered).toBe(false)
+    expect(f.resolve).toHaveBeenCalledTimes(1)
+    release()
+    await expect(owner).resolves.toEqual({ verified: true })
+    await expect(human).resolves.toEqual({ verified: true })
+    expect(await f.ledger.findWorker(worker)).toEqual(before)
+  } finally { clearTimeout(timer); release() }
+})
+
+it.each(['shell', 'file_io', 'missing_live', 'old_incarnation', 'closed', 'bad_context', 'protection'] as const)(
+  'keeps the internal current-task check closed for %s', async reason => {
+    const f = await fixture()
+    let harness = f.harness, target = incarnation
+    if (reason === 'shell' || reason === 'file_io') f.permissions.tool_access[reason] = false
+    if (reason === 'missing_live') {
+      const { resolvePermissions: _, ...deps } = f.deps
+      harness = new WorkerHarness(deps)
+    }
+    if (reason === 'old_incarnation') target = '33333333-3333-4333-8333-333333333333'
+    if (reason === 'closed') await f.ledger.upsertWorker(key, worker, current => ({ ...current!, task: { ...current!.task, status: 'closed' } }))
+    if (reason === 'bad_context') await fs.writeFile(path.join(root, 'workers', worker, 'context.json'), '{corrupt')
+    if (reason === 'protection') f.ready.mockRejectedValueOnce(new Error('original protection unavailable'))
+    const check = harness.verifyManagedCodexTask({ worker_id: worker, incarnation_id: target })
+    if (reason === 'protection') await expect(check).rejects.toThrow('执行保护不可用')
+    else await expect(check).rejects.toHaveProperty('code', ['missing_live', 'bad_context'].includes(reason) ? 'CAPABILITY_UNKNOWN' : 'FORBIDDEN')
+  },
+)
+
 it.each(['shell', 'file_io'] as const)('rejects current %s revocation despite the saved creation permissions', async capability => {
   const f = await fixture(); f.permissions.tool_access[capability] = false
   await expect(f.verify()).rejects.toHaveProperty('code', 'FORBIDDEN')
