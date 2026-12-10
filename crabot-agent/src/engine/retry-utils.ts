@@ -586,7 +586,7 @@ const NON_CAPACITY_MESSAGE_RE = new RegExp([
 ].join('|'), 'i')
 
 const PURE_OUTPUT_TOKEN_PARAM_RE = /\b(?:max_tokens|max_output_tokens|max_completion_tokens)\b/i
-const INPUT_OR_CONTEXT_HINT_RE = /\b(?:context|input|prompt|messages?)\b|输入|上下文|请求/i
+const INPUT_OR_CONTEXT_HINT_RE = /\b(?:context|input|prompt|messages)\b|输入|上下文/i
 
 const ENGLISH_CAPACITY_SUBJECT_RE =
   /\b(?:context|tokens?|prompt|input|payload|max_model_len|sequence\s+length|content\s+length|messages\s+length|total\s+length)\b/i

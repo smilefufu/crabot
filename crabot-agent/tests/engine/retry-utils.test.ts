@@ -462,6 +462,12 @@ describe('isContextWindowError layered detection (D1)', () => {
     new Error('令牌预算超出上限'),
     new Error('input exceeds max_model_len (131072)'),
     new Error('payload size exceeds limit'),
+    new HttpResponseError(400, JSON.stringify({
+      error: {
+        type: 'invalid_request_error',
+        message: "This model's maximum context length is 128000 tokens. However, your messages resulted in 130000 tokens (125000 in the messages, 5000 in max_tokens).",
+      },
+    }), 'openai-adapter'),
   ])('detects cross-provider capacity overflow: %o', (error) => {
     expect(isContextWindowError(error)).toBe(true)
   })
@@ -490,6 +496,32 @@ describe('isContextWindowError layered detection (D1)', () => {
     new Error('access token limit exceeded'),
     new Error('Invalid parameter: max_output_tokens exceeds limit 8192'),
     new Error('max_completion_tokens exceeded'),
+    new HttpResponseError(400, JSON.stringify({
+      type: 'error',
+      error: {
+        type: 'invalid_request_error',
+        message: 'max_tokens: 64000 > 32000, which is the maximum allowed number of output tokens for claude-sonnet',
+      },
+    }), 'anthropic-adapter'),
+    Object.assign(new Error('400 Bad Request'), {
+      status: 400,
+      error: {
+        type: 'error',
+        error: {
+          type: 'invalid_request_error',
+          message: 'max_tokens: 64000 > 32000, which is the maximum allowed number of output tokens',
+        },
+      },
+    }),
+    new HttpResponseError(400, JSON.stringify({
+      error: {
+        type: 'invalid_request_error',
+        message: 'max_tokens is too large: 20000. This model supports at most 16384 completion tokens, whereas you provided 20000.',
+      },
+    }), 'openai-adapter'),
+    new HttpResponseError(400, JSON.stringify({
+      error: { message: '请求参数 max_tokens 超过最大限制 8192' },
+    }), 'openai-adapter'),
     new Error('Range of input length should be [1, 983616]'),
   ])('excludes non-capacity errors even when deceptive keywords appear: %o', (error) => {
     expect(isContextWindowError(error, false)).toBe(false)
