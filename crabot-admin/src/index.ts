@@ -18,6 +18,8 @@ import { verifiedBrowserOrigin } from './private-http-origin.js'
 import { EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE, isExecutionProtectionUnavailable,
   type VerifyAdminChatExecutionReadyParams, type VerifyAdminChatExecutionReadyResult } from 'crabot-shared'
 import type { UserSandboxSettingController } from './user-sandbox-setting.js'
+import { parseAdminManagedCodexApprovalRequest, parseAdminManagedCodexApprovalResult,
+  type VerifyManagedCodexHumanParams, type VerifyManagedCodexHumanResult } from 'crabot-shared/dist/admin-managed-codex-approval.js'
 import { parseChatMultipartMetadata } from 'crabot-client'
 import { correlateHttpRequest } from './http-diagnostics.js'
 import { DesktopSessions, type DesktopClaims } from './desktop-session.js'
@@ -1108,6 +1110,7 @@ export class AdminModule extends ModuleBase {
     this.registerMethod('verify_workspace_relocation_recovery_request', this.handleVerifyWorkspaceRelocationRecoveryRequest.bind(this))
     this.registerMethod('verify_workspace_relocation_start', this.handleVerifyWorkspaceRelocationStart.bind(this))
     this.registerMethod('verify_workspace_relocation_job_query', this.handleVerifyWorkspaceRelocationJobQuery.bind(this))
+    this.registerMethod('verify_managed_codex_human', this.handleVerifyManagedCodexHuman.bind(this))
     this.registerMethod('verify_workspace_relocation_request', this.handleVerifyWorkspaceRelocationRequest.bind(this))
     this.registerMethod('quiesce_workspace_relocation_web', this.handleQuiesceWorkspaceRelocationWeb.bind(this))
     this.registerMethod('prepare_workspace_relocation_completion', (params, context) => this.workspaceFinalizationAccess().prepare(params, context?.authorizationBearer))
@@ -1732,7 +1735,8 @@ export class AdminModule extends ModuleBase {
     const executionProtectionRequest = pathname === '/api/execution-protection/status'
     const userSandboxSettingRequest = pathname === '/api/execution-protection/user/setting'
     const mcpCallStatusRequest = pathname === '/api/mcp-servers/runtime/call-status'
-    const humanExecutionRequest = executionProtectionRequest || userSandboxSettingRequest || mcpCallStatusRequest
+    const managedCodexApprovalRequest = pathname === '/api/agent/managed-codex-approval'
+    const humanExecutionRequest = executionProtectionRequest || userSandboxSettingRequest || mcpCallStatusRequest || managedCodexApprovalRequest
     if (humanExecutionRequest) res.setHeader('Cache-Control', 'no-store')
     if (pathname.startsWith('/api/')) correlateHttpRequest(req, res)
     if (pathname === '/api/workspaces/relocation/recover' || /^\/api\/workspaces\/relocation\/jobs\/[^/]+\/recovery$/.test(pathname)) res.setHeader('Cache-Control', 'no-store')
@@ -1812,6 +1816,7 @@ export class AdminModule extends ModuleBase {
     if (executionProtectionRequest) return this.handleExecutionProtectionStatusHttp(req, res, url)
     if (userSandboxSettingRequest) return this.handleUserSandboxSettingHttp(req, res, url)
     if (mcpCallStatusRequest) return this.handleMcpCallStatusHttp(req, res, url)
+    if (managedCodexApprovalRequest) return this.handleManagedCodexApprovalHttp(req, res, url)
     const route = () => this.routeWebRequest(req, res, url, agentCliAuth, onboardingHuman)
     if (requiresWorkspaceWebAdmission(req.method, pathname)) return this.withWorkspaceWebAccess(res, route)
     return route()
@@ -3514,6 +3519,38 @@ export class AdminModule extends ModuleBase {
     }
   }
 
+  private async handleManagedCodexApprovalHttp(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+    if (req.method !== 'POST') {
+      res.setHeader('Allow', 'POST')
+      sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', message: '请从原任务提交本次决定。' })
+      return
+    }
+    if (url.search) { sendJson(res, 400, { code: 'INVALID_PARAMS', message: '本次确认不接受查询参数。' }); return }
+    if (!verifiedBrowserOrigin(req)) { sendJson(res, 403, { code: 'FORBIDDEN', message: '请在当前管理后台处理原任务。' }); return }
+    const bearer = req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7) : ''
+    let dispatchedAnswer = false
+    try {
+      const input = await this.readJsonBody<unknown>(req, 1024).catch(() => { throw new RpcError('INVALID_PARAMS', '无法识别本次决定。') })
+      const request = parseAdminManagedCodexApprovalRequest(input)
+      if (!bearer || !await this.verifyHumanToken(bearer)) throw new RpcError('FORBIDDEN', '当前人类管理会话已失效。')
+      dispatchedAnswer = request.operation === 'answer'
+      const result = await this.rpcClient.callModuleManagerSensitive('admin_managed_codex_approval', request, this.config.moduleId,
+        { authorizationBearer: bearer, timeoutMs: 85_000 })
+      if (!await this.verifyHumanToken(bearer)) throw new RpcError(dispatchedAnswer ? 'OUTCOME_UNKNOWN' : 'FORBIDDEN', '当前管理会话已失效。')
+      sendJson(res, 200, parseAdminManagedCodexApprovalResult(result, request))
+    } catch (error) {
+      if (res.destroyed) return
+      const code = (error as { code?: string }).code
+      if (code === 'INVALID_PARAMS') sendJson(res, 400, { code, message: '无法识别本次决定，请重新核对当前任务。' })
+      else if (code === 'FORBIDDEN') sendJson(res, 403, { code, message: '原确认已失效，请重新核对当前任务。' })
+      else if (code === 'CAPACITY_WAIT') sendJson(res, 409, { code, message: '原会话正在处理操作，请稍后查看。' })
+      else if (code === 'NOT_READY') sendJson(res, 409, { code, message: '原受管 Codex 会话暂不可用，请查看任务及执行保护状态。' })
+      else if (code === 'OUTCOME_UNKNOWN' || dispatchedAnswer) {
+        sendJson(res, 409, { code: 'OUTCOME_UNKNOWN', message: '结果待核实，请查看原任务；不要重复提交该决定。' })
+      } else sendJson(res, 503, { code: 'SERVICE_UNAVAILABLE', message: '原任务或管理会话暂无法核验，请查看执行保护状态。' })
+    }
+  }
+
   private async handleMcpCallStatusHttp(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     if (req.method !== 'GET') {
       res.setHeader('Allow', 'GET')
@@ -3758,6 +3795,15 @@ export class AdminModule extends ModuleBase {
   private async verifyHumanToken(token: string): Promise<JwtPayload | null> {
     const payload = await this.verifyAuthenticatedToken(token)
     return payload?.sub === 'admin' && !payload.agent_cli ? payload : null
+  }
+
+  private async handleVerifyManagedCodexHuman(params: VerifyManagedCodexHumanParams, context?: RpcHandlerContext): Promise<VerifyManagedCodexHumanResult> {
+    if (!params || typeof params !== 'object' || Array.isArray(params) || Object.keys(params).length !== 0) {
+      throw new RpcError('INVALID_PARAMS', '人类会话核验不接受业务参数。')
+    }
+    const bearer = context?.authorizationBearer
+    if (!bearer || !await this.verifyHumanToken(bearer)) throw new RpcError('FORBIDDEN', '当前人类管理会话已失效。')
+    return { verified: true, human_session: crypto.createHash('sha256').update(bearer).digest('hex') }
   }
 
   private async handleVerifyWorkspaceRelocationJobQuery(

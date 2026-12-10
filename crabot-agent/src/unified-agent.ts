@@ -7,6 +7,7 @@ import { createWorkspaceRelocationRootVerifier, createWorkspaceRecoveryRootVerif
 import { verifyWorkspaceRelocationAuthority } from './core/workspace-relocation-authority.js'
 import type { VerifyWorkspaceRelocationRecoveryRootParams, VerifyWorkspaceRelocationRecoveryRootResult, VerifyWorkspaceRelocationRootParams, VerifyWorkspaceRelocationRootResult, CaptureWorkspaceRelocationProcessesParams, CaptureWorkspaceRelocationProcessesResult, CaptureWorkspaceRelocationWorkersParams, CaptureWorkspaceRelocationWorkersResult, StopWorkspaceRelocationWorkersParams, StopWorkspaceRelocationWorkersResult, RpcHandlerContext } from 'crabot-shared'
 import { ExecutionAdmissions } from './core/execution-admissions.js'
+import type { VerifyManagedCodexWorkerParams, VerifyManagedCodexWorkerResult } from 'crabot-shared/dist/admin-managed-codex-approval.js'
 import { WorkerRequestToolScope } from './workers/harness/request-tools.js'
 import { selectSubAgentSkills } from './agent/subagent-tool-filter.js'
 import { getInternalHandler } from './hooks/internal-handlers.js'
@@ -2149,6 +2150,7 @@ export class UnifiedAgent extends ModuleBase {
     this.registerMethod('list_manager_episodes_admin', this.handleListManagerEpisodesAdmin.bind(this))
     this.registerMethod('get_manager_inbound_status_admin', this.handleGetManagerInboundStatusAdmin.bind(this))
     this.registerMethod('get_worker_detail', this.handleGetWorkerDetail.bind(this))
+    this.registerMethod('verify_managed_codex_worker', this.handleVerifyManagedCodexWorker.bind(this))
     this.registerMethod('get_worker_terminal', this.handleGetWorkerTerminal.bind(this))
     this.registerMethod('get_worker_trace', this.handleGetWorkerTrace.bind(this))
     this.registerMethod('list_worker_subagents', this.handleListWorkerSubagents.bind(this))
@@ -5101,6 +5103,14 @@ export class UnifiedAgent extends ModuleBase {
         (text) => redactSecrets(text, [...this.knownSecrets]),
       ),
     }
+  }
+
+  /** §8.2.2 checks current original task authority without deciding or dispatching. */
+  private async handleVerifyManagedCodexWorker(params: VerifyManagedCodexWorkerParams): Promise<VerifyManagedCodexWorkerResult> {
+    this.assertRuntimeExecutionAdmission()
+    const result = await this.requireManagerStack().harness.verifyManagedCodexWorker(params)
+    this.assertRuntimeExecutionAdmission()
+    return result
   }
 
   /** §8.3 get_worker_detail：单 worker 全量（台账条目 + 化身链）；不存在抛错，不返回空对象。 */
