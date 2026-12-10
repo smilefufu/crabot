@@ -4,7 +4,7 @@ import { RuntimeRpcError } from 'crabot-shared'
 import type { WorkerProcessIdentity } from 'crabot-shared'
 import type { UserSandboxChange } from 'crabot-shared/dist/user-sandbox-setting.js'
 
-interface OwnerSubject { bus_name: string; peer: WorkerProcessIdentity }
+interface OwnerSubject { bus_name: string; bus_id: string; peer: WorkerProcessIdentity }
 interface OwnerHost {
   assertOwner(): void
   /** Root's original registered helper, human login and Admin generation; never request-supplied native identity. */
@@ -38,6 +38,7 @@ export class LinuxUserOwnerAuthentication {
       if (change.desired_policy !== 'disabled' || !uuid(change.challenge_id) || !uuid(change.installation_id)) throw denied()
       const subject = structuredClone(await this.host.currentSubject(change, signal))
       if (typeof subject.bus_name !== 'string' || subject.bus_name.length > 255 || !/^:[0-9]+\.[0-9]+$/.test(subject.bus_name)
+        || typeof subject.bus_id !== 'string' || !/^[0-9a-f]{32}$/.test(subject.bus_id)
         || !subject.peer || !Number.isSafeInteger(subject.peer.pid) || subject.peer.pid <= 1
         || !/^[1-9][0-9]*$/.test(change.owner) || Number(change.owner) > 0xfffffffe || subject.peer.owner !== change.owner) throw denied()
       const before = await this.inspect(subject, change, signal)
@@ -96,7 +97,8 @@ export class LinuxUserOwnerAuthentication {
 
   private async inspect(subject: OwnerSubject, change: Readonly<UserSandboxChange>, signal: AbortSignal) {
     const name = subject.bus_name, peer = subject.peer
-    if (await this.call(bus, 'GetNameOwner', 's', [name], 's', change, signal) !== name
+    if (await this.command(['call', ...bus, 'GetId'], 's', change, signal) !== subject.bus_id
+      || await this.call(bus, 'GetNameOwner', 's', [name], 's', change, signal) !== name
       || await this.call(bus, 'GetConnectionUnixUser', 's', [name], 'u', change, signal) !== Number(change.owner)
       || await this.call(bus, 'GetConnectionUnixProcessID', 's', [name], 'u', change, signal) !== peer.pid
       || !isDeepStrictEqual(peer, this.host.inspectProcess(peer.pid))) throw denied()
@@ -119,7 +121,8 @@ export class LinuxUserOwnerAuthentication {
       || active !== true || remote !== false || !tuple(seat, 2) || typeof seat[0] !== 'string'
       || !/^[a-zA-Z0-9_-]{1,64}$/.test(seat[0]) || seat[1] !== '/org/freedesktop/login1/seat/' + seat[0]
       || !['tty', 'x11', 'wayland'].includes(type as string) || typeof born !== 'number' || !Number.isSafeInteger(born) || born <= 0
-      || await this.call(bus, 'GetNameOwner', 's', [login[0]], 's', change, signal) !== service) throw denied()
+      || await this.call(bus, 'GetNameOwner', 's', [login[0]], 's', change, signal) !== service
+      || await this.command(['call', ...bus, 'GetId'], 's', change, signal) !== subject.bus_id) throw denied()
     this.current(change, signal)
     if (!isDeepStrictEqual(peer, this.host.inspectProcess(peer.pid))) throw denied()
     return { service, user, display, owner, id, seat, type, born }

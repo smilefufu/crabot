@@ -75,6 +75,10 @@ if (process.platform === 'win32') {
   await runBounded(process.env.CXX || 'c++', ['-std=c++17', '-O2', '-fPIC',
     ...(process.platform === 'darwin' ? ['-bundle', '-undefined', 'dynamic_lookup', '-mmacosx-version-min=14.0'] : ['-shared']),
     '-I' + include, source, '-o', binary])
+  if (process.platform === 'linux') {
+    await runBounded(process.env.CXX || 'c++', ['-x', 'c', '-std=c11', '-O2', '-fPIC', '-shared', '-I' + include,
+      join(root, 'crabot-native/src/linux-owner-subject.c'), '-ldl', '-o', join(output, 'crabot-owner-subject.node')])
+  }
   await runBounded(process.env.CXX || 'c++', ['-std=c++17', '-O2',
     ...(process.platform === 'darwin' ? ['-mmacosx-version-min=14.0'] : []), cliSource, '-o', cliBinary])
   await runBounded(process.env.CXX || 'c++', ['-std=c++17', '-O2',

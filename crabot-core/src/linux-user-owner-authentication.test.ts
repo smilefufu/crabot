@@ -9,7 +9,7 @@ afterEach(() => { vi.restoreAllMocks();vi.unstubAllGlobals() })
 function fixture() {
   vi.stubGlobal('process', { ...process, platform: 'linux', getuid: () => 0 })
   const peer = { pid: 230, parent: 1, owner: '1000', started: 'original-birth', executable: '/opt/crabot/node' }
-  const subject = { bus_name: ':1.230', peer }, signal = new AbortController()
+  const subject = { bus_name: ':1.230', bus_id: 'a'.repeat(32), peer }, signal = new AbortController()
   const host = { assertOwner: vi.fn(), currentSubject: vi.fn(async () => structuredClone(subject)),
     inspectProcess: vi.fn(() => structuredClone(peer)) }
   const change = { challenge_id: '11111111-1111-4111-8111-111111111111', expires_at: Date.now() + 60_000,
@@ -31,6 +31,8 @@ function fixture() {
         Active: ['b', true], Remote: ['b', false], Seat: ['(so)', ['seat0', '/org/freedesktop/login1/seat/seat0']], Type: ['s', 'tty'], TimestampMonotonic: ['t', 123000],
       }
       ;[type, value] = properties[args.at(-1)!]!
+    } else if (args.includes('GetId')) {
+      type = 's';value = 'a'.repeat(32)
     } else {
       ;[type, value] = { GetNameOwner: ['s', ':1.230'], GetConnectionUnixUser: ['u', 1000],
         GetConnectionUnixProcessID: ['u', 230], GetUserByPID: ['o', '/org/freedesktop/login1/user/_1000'] }[args.at(-3)!]! as [string, any]
@@ -84,13 +86,14 @@ describe('fixed native Linux owner authentication', () => {
     })
     await expect(f.auth.authenticate(f.change, f.signal.signal)).rejects.toHaveProperty('code', 'FORBIDDEN')
   })
-  it.each(['uid', 'pid', 'birth', 'connection', 'session', 'session-birth', 'login-service', 'trusted-context'])('rejects changed native %s after the prompt', async kind => {
+  it.each(['uid', 'pid', 'birth', 'connection', 'bus-restart', 'session', 'session-birth', 'login-service', 'trusted-context'])('rejects changed native %s after the prompt', async kind => {
     const f = fixture()
     f.mutate((response, args) => {
       if (f.checks.length < 2) return response
       if (kind === 'uid' && args.includes('GetConnectionUnixUser')) response.data = [1001]
       if (kind === 'pid' && args.includes('GetConnectionUnixProcessID')) response.data = [231]
       if (kind === 'connection' && args.includes('GetNameOwner')) response.data = [':1.231']
+      if (kind === 'bus-restart' && args.includes('GetId')) response.data = ['b'.repeat(32)]
       if (kind === 'session' && args.includes('get-property') && args.at(-1) === 'Id') response.data = '5'
       if (kind === 'session-birth' && args.includes('get-property') && args.at(-1) === 'TimestampMonotonic') response.data = 456000
       if (kind === 'login-service' && args.includes('GetNameOwner') && args.at(-1) === 'org.freedesktop.login1') response.data = [':1.3']
