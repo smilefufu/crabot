@@ -1,0 +1,15 @@
+{
+  "original_qualification": "linux-arm64-p127-connection-refusal-and-explicit-warm-repair-20261210.json",
+  "original_sources": {
+    "connection-guest.py": "3b2cdafec235335e49d5d2a709e93862e60bf5302fec1369e77ff3ccf47ef23b",
+    "warm-helpers.py": "54e52163688fdb30e529006b3c4640d21de4d2af206ad90d7d25751ef10f84cf"
+  },
+  "case_body_unchanged_after_original_install_initialization": true,
+  "native_test_body_sha256": "823a7dd6ca68eeb9893e4139a151be79550e9e8bcbcbc69ccf56714af40c1b84",
+  "adaptation": "Fresh native x64 original package and ordinary original autostart boot. Reuse actual native fixed server stop/pause/resume, authenticated installed management probe, original unknown quota and lease retention, exact Root replacement, explicit original stop and subsequent dual real Git/reuse/durable delivery. Helpers keep their separate original globals. No backend observer or transport mock.",
+  "package_source_run": 48532437798,
+  "package_sha256": "66b725250cf522dbe74bd856acef3ce3fa3a6f316d5822da5484e87875c983b6",
+  "product_code_changed": false,
+  "native_helper_code_unchanged": true,
+  "helper_trailing_blank_line_removed_for_diff_check": true
+}
