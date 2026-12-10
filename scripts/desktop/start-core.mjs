@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { acquireStartupLock, releaseCliLock, cliLockToken } from '../lib/cli-lock.mjs'
 import { inspectInstance } from '../lib/instance-runtime.mjs'
@@ -9,6 +9,30 @@ import { detectMode } from '../lib/mode.mjs'
 import { assertVersionMaintenanceAllowsStart } from '../lib/version-maintenance.mjs'
 import { runCorePreflight } from '../lib/core-preflight.mjs'
 import { resolveWebPort, isLoopbackListenHost } from '../lib/web-port.mjs'
+
+function sanitizePreflightText(text) {
+  if (typeof text !== 'string' || !text) return ''
+  return text
+    .replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
+    .trim()
+}
+
+function recordPreflightFailure(dataDir, preflight) {
+  const raw = sanitizePreflightText(preflight.stderr) || sanitizePreflightText(preflight.stdout)
+  const bounded = raw.length > 4096 ? raw.slice(-4096) : raw
+  try {
+    const logsDir = join(dataDir, 'logs')
+    mkdirSync(logsDir, { recursive: true })
+    writeFileSync(
+      join(logsDir, 'preflight-last-error.log'),
+      `[${new Date().toISOString()}]\n${bounded || '(no stderr output)'}\n`,
+      { encoding: 'utf8', mode: 0o600 },
+    )
+  } catch { /* Best-effort diagnostics cannot mask CRABOT_PREFLIGHT_FAILED. */ }
+  const singleLine = bounded.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim()
+  return singleLine.length > 512 ? singleLine.slice(-512) : singleLine
+}
 
 // Desktop presentation adapter. Shared preparation/migration/controller layers have
 // no TTY, password, task source, session, delivery or recovery-task semantics.
@@ -43,7 +67,13 @@ export async function startDesktopCore({ root, dataDir, source = process.env, on
     env.CRABOT_ADMIN_WEB_PORT = String(webPort)
     stage('orphan_preflight')
     const preflight = await runCorePreflight({ root, dataDir, node: runtime.executables.node, env, timeoutMs: 120_000 })
-    if (preflight.exitCode !== 0) throw Object.assign(new Error('启动前的孤儿进程检查未通过，原数据已保留。'), { code: 'CRABOT_PREFLIGHT_FAILED' })
+    if (preflight.exitCode !== 0) {
+      const detail = recordPreflightFailure(dataDir, preflight)
+      throw Object.assign(new Error('启动前的孤儿进程检查未通过，原数据已保留。'), {
+        code: 'CRABOT_PREFLIGHT_FAILED',
+        ...(detail ? { detail } : {}),
+      })
+    }
     stage('migrations')
     await applyStartupMigrations(root, dataDir, env)
     stage('launch_controller')

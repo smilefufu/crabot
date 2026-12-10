@@ -2,7 +2,9 @@ import { createInterface } from 'node:readline/promises'
 import { stdin, stdout } from 'node:process'
 import {
   formatOrphanTerminationCandidate,
+  formatStaleManagedRecordCandidate,
   type OrphanTerminationCandidate,
+  type StaleManagedRecordCandidate,
 } from './module-runtime-registry.js'
 
 interface PromptOptions {
@@ -11,9 +13,11 @@ interface PromptOptions {
   write?: (message: string) => void
 }
 
-export function createOrphanTerminationConfirmer(
+function createInteractiveConfirmer<T>(
+  formatCandidate: (candidate: T) => string,
+  question: string,
   options: PromptOptions = {},
-): ((candidate: OrphanTerminationCandidate) => Promise<boolean>) | undefined {
+): ((candidate: T) => Promise<boolean>) | undefined {
   const interactive = options.interactive
     ?? (process.env.CRABOT_ORPHAN_RECOVERY_INTERACTIVE !== '0'
       && stdin.isTTY === true
@@ -31,8 +35,28 @@ export function createOrphanTerminationConfirmer(
   })
 
   return async (candidate) => {
-    write(`${formatOrphanTerminationCandidate(candidate)}\n`)
-    const answer = (await ask('Terminate this orphan process tree and continue startup? [y/N] ')).trim()
+    write(`${formatCandidate(candidate)}\n`)
+    const answer = (await ask(question)).trim()
     return /^(?:y|yes)$/i.test(answer)
   }
+}
+
+export function createOrphanTerminationConfirmer(
+  options: PromptOptions = {},
+): ((candidate: OrphanTerminationCandidate) => Promise<boolean>) | undefined {
+  return createInteractiveConfirmer(
+    formatOrphanTerminationCandidate,
+    'Terminate this orphan process tree and continue startup? [y/N] ',
+    options,
+  )
+}
+
+export function createStaleManagedRecordConfirmer(
+  options: PromptOptions = {},
+): ((candidate: StaleManagedRecordCandidate) => Promise<boolean>) | undefined {
+  return createInteractiveConfirmer(
+    formatStaleManagedRecordCandidate,
+    'Remove this unverified runtime record and continue startup? [y/N] ',
+    options,
+  )
 }

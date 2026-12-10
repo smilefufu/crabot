@@ -22,6 +22,9 @@ export interface ModuleRuntimeRecord {
   process_start_identity: string
   module_port: number
   rpc_transport?: 'ipc' | 'pipe'
+  owner_pid?: number
+  owner_process_start_identity?: string
+  windows_job_bound?: true
   created_at: string
 }
 
@@ -44,12 +47,18 @@ export interface OrphanTerminationCandidate {
   listener: WindowsPortOwner
 }
 
+export interface StaleManagedRecordCandidate {
+  record: ModuleRuntimeRecord
+  record_path: string
+}
+
 interface RecordSpawnInput {
   runtimeId: string
   moduleId: string
   rootPid: number
   modulePort: number
   rpcTransport?: 'ipc' | 'pipe'
+  windowsJobBound?: boolean
 }
 
 interface RecoverOrphansInput {
@@ -77,6 +86,8 @@ export interface ModuleRuntimeRegistryOptions {
   probeWindowsBootTime?: () => Promise<string>
   probeRuntimeIdentity?: (port: number) => Promise<RuntimeIdentity | null>
   confirmOrphanTermination?: (candidate: OrphanTerminationCandidate) => Promise<boolean>
+  confirmStaleManagedRecord?: (candidate: StaleManagedRecordCandidate) => Promise<boolean>
+  ownerPid?: number
   platform?: NodeJS.Platform
   createId?: () => string
   now?: () => string
@@ -195,10 +206,41 @@ export function formatOrphanTerminationCandidate(candidate: OrphanTerminationCan
   ].join('\n')
 }
 
+export function formatStaleManagedRecordCandidate(candidate: StaleManagedRecordCandidate): string {
+  const { record } = candidate
+  return [
+    'An unverified Crabot managed module record remains on disk:',
+    `  module_id: ${record.module_id}`,
+    `  runtime_id: ${record.runtime_id}`,
+    `  rpc_transport: ${record.rpc_transport ?? 'unknown'}`,
+    `  root_pid: ${record.root_pid}`,
+    `  created_at: ${record.created_at}`,
+    `  runtime_record: ${candidate.record_path}`,
+  ].join('\n')
+}
+
+const ALLOWED_RECORD_KEYS = new Set([
+  'schema_version',
+  'instance_id',
+  'runtime_id',
+  'module_id',
+  'root_pid',
+  'process_start_identity',
+  'module_port',
+  'rpc_transport',
+  'owner_pid',
+  'owner_process_start_identity',
+  'windows_job_bound',
+  'created_at',
+])
+
+const WINDOWS_JOB_PROOF_KEYS = ['owner_pid', 'owner_process_start_identity', 'windows_job_bound'] as const
+
 function isRuntimeRecord(value: unknown): value is ModuleRuntimeRecord {
-  if (!value || typeof value !== 'object') return false
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  if (Object.keys(value).some(key => !ALLOWED_RECORD_KEYS.has(key))) return false
   const record = value as Partial<ModuleRuntimeRecord>
-  return (record.schema_version === 1 && record.rpc_transport === undefined
+  const baseValid = (record.schema_version === 1 && record.rpc_transport === undefined
     || record.schema_version === 2 && ['ipc', 'pipe'].includes(record.rpc_transport ?? ''))
     && typeof record.instance_id === 'string'
     && typeof record.runtime_id === 'string'
@@ -207,6 +249,14 @@ function isRuntimeRecord(value: unknown): value is ModuleRuntimeRecord {
     && typeof record.process_start_identity === 'string'
     && Number.isInteger(record.module_port) && (record.module_port ?? 0) > 0
     && typeof record.created_at === 'string'
+  if (!baseValid) return false
+
+  const hasAnyProofKey = WINDOWS_JOB_PROOF_KEYS.some(key => Object.prototype.hasOwnProperty.call(record, key))
+  if (!hasAnyProofKey) return true
+  if (record.schema_version !== 2) return false
+  return Number.isInteger(record.owner_pid) && (record.owner_pid ?? 0) > 0
+    && typeof record.owner_process_start_identity === 'string' && record.owner_process_start_identity.length > 0
+    && record.windows_job_bound === true
 }
 
 export class ModuleRuntimeRegistry {
@@ -220,6 +270,8 @@ export class ModuleRuntimeRegistry {
   private readonly probeBootTime: () => Promise<string>
   private readonly probeModuleIdentity: (port: number) => Promise<RuntimeIdentity | null>
   private readonly confirmTermination?: (candidate: OrphanTerminationCandidate) => Promise<boolean>
+  private readonly confirmStaleRecord?: (candidate: StaleManagedRecordCandidate) => Promise<boolean>
+  private readonly ownerPid: number
   private readonly platform: NodeJS.Platform
   private readonly createId: () => string
   private readonly now: () => string
@@ -241,6 +293,8 @@ export class ModuleRuntimeRegistry {
     this.probeBootTime = options.probeWindowsBootTime ?? probeWindowsBootTime
     this.probeModuleIdentity = options.probeRuntimeIdentity ?? probeRuntimeIdentity
     this.confirmTermination = options.confirmOrphanTermination
+    this.confirmStaleRecord = options.confirmStaleManagedRecord
+    this.ownerPid = options.ownerPid ?? process.pid
     this.createId = options.createId ?? (() => crypto.randomUUID())
     this.now = options.now ?? (() => new Date().toISOString())
   }
@@ -265,6 +319,21 @@ export class ModuleRuntimeRegistry {
     if (!processStartIdentity) {
       throw new Error(`Cannot capture process start identity for module ${input.moduleId} PID ${input.rootPid}`)
     }
+    let ownerProof: { owner_pid: number; owner_process_start_identity: string; windows_job_bound: true } | undefined
+    if (this.platform === 'win32' && input.rpcTransport && input.windowsJobBound === true) {
+      try {
+        const ownerIdentity = await this.probeStartIdentity(this.ownerPid)
+        if (typeof ownerIdentity === 'string' && ownerIdentity.length > 0) {
+          ownerProof = {
+            owner_pid: this.ownerPid,
+            owner_process_start_identity: ownerIdentity,
+            windows_job_bound: true,
+          }
+        }
+      } catch {
+        ownerProof = undefined
+      }
+    }
     const record: ModuleRuntimeRecord = {
       schema_version: input.rpcTransport ? 2 : 1,
       instance_id: this.getInstanceId(),
@@ -274,6 +343,7 @@ export class ModuleRuntimeRegistry {
       process_start_identity: processStartIdentity,
       module_port: input.modulePort,
       ...(input.rpcTransport ? { rpc_transport: input.rpcTransport } : {}),
+      ...(ownerProof ?? {}),
       created_at: this.now(),
     }
     await this.writeAtomic(this.recordPath(record.runtime_id), `${JSON.stringify(record, null, 2)}\n`)
@@ -337,6 +407,37 @@ export class ModuleRuntimeRegistry {
               await guardedOrphanStep(verify, () => this.removeRuntime(record.runtime_id))
               continue
             }
+          }
+          if (record.windows_job_bound === true
+            && record.owner_pid !== undefined
+            && record.owner_process_start_identity !== undefined) {
+            const ownerIdentity = await guardedOrphanStep(verify, () => this.probeStartIdentity(record.owner_pid!))
+            if (ownerIdentity !== record.owner_process_start_identity) {
+              // KILL_ON_JOB_CLOSE on the non-inheritable Job handle guarantees the entire
+              // managed module tree exited once its owning MM process exited.
+              await guardedOrphanStep(verify, () => this.removeRuntime(record.runtime_id))
+              continue
+            }
+            throw new Error(
+              `Cannot recover detached managed runtime ${record.module_id}/${record.runtime_id}: owning Module Manager PID ${record.owner_pid} is still running; retained runtime record: ${this.recordPath(record.runtime_id)}`,
+            )
+          }
+          if (this.confirmStaleRecord) {
+            const candidate: StaleManagedRecordCandidate = {
+              record,
+              record_path: this.recordPath(record.runtime_id),
+            }
+            if (!await guardedOrphanStep(verify, () => this.confirmStaleRecord!(candidate))) {
+              throw new Error(`${formatStaleManagedRecordCandidate(candidate)}\nStartup stopped because stale runtime record removal was not approved.`)
+            }
+            const recheckedIdentity = await guardedOrphanStep(verify, () => this.probeStartIdentity(record.root_pid))
+            if (recheckedIdentity === record.process_start_identity) {
+              throw new Error(
+                `Cannot remove stale runtime record ${record.module_id}/${record.runtime_id}: recorded root PID ${record.root_pid} is still running; retained runtime record: ${candidate.record_path}`,
+              )
+            }
+            await guardedOrphanStep(verify, () => this.removeRuntime(record.runtime_id))
+            continue
           }
           throw new Error(`Cannot prove detached managed runtime exit for ${record.module_id}/${record.runtime_id}; retained runtime record: ${this.recordPath(record.runtime_id)}`)
         }
