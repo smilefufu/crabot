@@ -25,6 +25,7 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 
 import { UnifiedAgent } from '../../src/unified-agent.js'
+import { ConfigLoader } from '../../src/core/config-loader.js'
 import { SYSTEM_TASKS_MANAGER_KEY } from '../../src/manager/registry.js'
 import type { ManagerKey, LedgerWorker } from '../../src/workers/harness/ledger-types.js'
 import type { ManagerKey } from '../../src/manager/types.js'
@@ -37,7 +38,7 @@ import type {
   ModuleId,
 } from '../../src/types.js'
 import type { IncarnationHandle, StateChangeReport, WorkerAdapter, WorkerContractState } from '../../src/workers/types.js'
-import type { Event } from 'crabot-shared'
+import type { Event, RpcClient } from 'crabot-shared'
 import { chunksFromContent } from '../engine/helpers/mock-stream.js'
 
 // ============================================================================
@@ -180,7 +181,7 @@ async function waitUntil(cond: () => boolean | Promise<boolean>, timeoutMs = 150
 interface AgentInternals {
   methodHandlers: Map<string, (params: unknown) => unknown>
   managerStack?: ManagerStack
-  rpcClient: { publishEvent: (e: Event, source: ModuleId) => Promise<number> }
+  rpcClient: { publishEvent: (e: Event, source: ModuleId) => Promise<number>; callModuleManagerSensitive: RpcClient['callModuleManagerSensitive'] }
   adminPort?: number
   feishuChannelAvailable: boolean
   onStart(): Promise<void>
@@ -342,6 +343,11 @@ describe('P5 集成：manager 栈启动接线（Task 6）', () => {
 
   it('trigger_schedule 经真实分发表 → 唤醒系统线程 manager，派出的 worker 记在 admin-web::system-tasks 名下', async () => {
     boot()
+    vi.spyOn(ConfigLoader, 'getRuntimeBearer').mockReturnValue('fixture-runtime-bearer')
+    vi.spyOn(internals.rpcClient, 'callModuleManagerSensitive').mockImplementation(async method => {
+      if (method !== 'verify_execution_ready') throw new Error(`Unexpected Module Manager RPC: ${method}`)
+      return { ready: true }
+    })
     const stack = internals.managerStack!
     overrideManagerLLM(
       stack,

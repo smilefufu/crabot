@@ -131,7 +131,7 @@ interface Internals {
   crabSelfHandles: Map<string, string>
   managerStack: {
     principals: { get(key: string): ResolvedPrincipalView | undefined }
-    registry: { routeAttentionFlush: (...args: unknown[]) => Promise<unknown> }
+    registry: { routeAttentionFlush: (...args: unknown[]) => Promise<unknown>; dispose(): void }
     harness: { spawnWorker: (p: Record<string, unknown>) => Promise<unknown> }
   }
   attentionScheduler: {
@@ -336,6 +336,7 @@ describe('processGroupLaneBatch —— 群聊 lane handler（cutover 后下游�
 
   afterEach(async () => {
     internals?.attentionScheduler.stopAll()
+    internals?.managerStack.registry.dispose()
     vi.restoreAllMocks()
     await dataDir.restore()
   })

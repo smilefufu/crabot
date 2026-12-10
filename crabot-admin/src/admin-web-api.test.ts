@@ -12,6 +12,7 @@ import os from 'node:os'
 import path from 'node:path'
 import AdminModule from './index.js'
 import { UnifiedAgent } from '../../crabot-agent/src/unified-agent.js'
+import { ConfigLoader } from '../../crabot-agent/src/core/config-loader.js'
 import type { ChannelMessageRef, DialogObjectApplication, Friend, FriendPermissionConfig, ListConversationUnitsResult, LoginResponse, Task } from './types.js'
 import { AdminErrorCode, createCliAccessConfig } from './types.js'
 import { newCredentialsFromPassword, writeCredentials } from './credentials.js'
@@ -205,6 +206,10 @@ describe('Admin Web API', () => {
 
     function captureProcessMessage() {
       ;(admin as unknown as { agentPort: number }).agentPort = 19999
+      vi.spyOn(admin['rpcClient'], 'callModuleManagerSensitive').mockImplementation(async method => {
+        if (method !== 'verify_admin_chat_execution_ready') throw new Error(`Unexpected Module Manager RPC: ${method}`)
+        return { ready: true }
+      })
       return vi.spyOn(
         (admin as unknown as { rpcClient: { callSensitive: (...args: unknown[]) => Promise<unknown> } }).rpcClient,
         'callSensitive',
@@ -221,6 +226,7 @@ describe('Admin Web API', () => {
         rpcClient: {
           resolve(filter: unknown): Promise<Array<{ module_id: string; port: number }>>
           callSensitive(port: number, method: string, params: unknown): Promise<unknown>
+          callModuleManagerSensitive(method: string, params: unknown, from: string, options: unknown): Promise<unknown>
         }
         processAdminChatMessage: typeof processAdminChatMessage
         managerStack: { principals: { activateAdminChat(key: string, input: unknown): Promise<void> } }
@@ -233,7 +239,15 @@ describe('Admin Web API', () => {
       const { AdminChatCorrelationStore } = await import('../../crabot-agent/src/manager/chat-correlation-store.js')
       const correlationDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-correlation-'))
       ;(agent as unknown as Record<string, unknown>).adminChatCorrelationStoreInstance = new AdminChatCorrelationStore(correlationDir)
+      vi.spyOn(ConfigLoader, 'getRuntimeBearer').mockReturnValue('fixture-runtime-bearer')
       agent.rpcClient = {
+        callModuleManagerSensitive: async (method, params, from, options) => {
+          expect(method).toBe('verify_execution_ready')
+          expect(params).toEqual({})
+          expect(from).toBe('crabot-agent')
+          expect(options).toEqual({ authorizationBearer: 'fixture-runtime-bearer', timeoutMs: 2000 })
+          return { ready: true }
+        },
         resolve: async (filter) => {
           expect(filter).toEqual({ module_id: 'admin-web' })
           return [{ module_id: 'admin-web', port: TEST_PROTOCOL_PORT }]
@@ -247,10 +261,14 @@ describe('Admin Web API', () => {
         },
       }
 
-      await expect(agent.handleProcessMessage(payload)).resolves.toEqual({ decision_types: [] })
-      expect(processAdminChatMessage).toHaveBeenCalledTimes(1)
-      await expect(agent.handleProcessMessage(payload)).rejects.toThrow(/consumed/)
-      expect(processAdminChatMessage).toHaveBeenCalledTimes(1)
+      try {
+        await expect(agent.handleProcessMessage(payload)).resolves.toEqual({ decision_types: [] })
+        expect(processAdminChatMessage).toHaveBeenCalledTimes(1)
+        await expect(agent.handleProcessMessage(payload)).rejects.toThrow(/consumed/)
+        expect(processAdminChatMessage).toHaveBeenCalledTimes(1)
+      } finally {
+        await fs.rm(correlationDir, { recursive: true, force: true })
+      }
     }
 
     function assertCommonAdminChatPayload(payload: Record<string, any>, requestId: string, text: string): void {

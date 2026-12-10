@@ -28,7 +28,8 @@
  * - 零 fake timer。
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import type { Event } from 'crabot-shared'
+import type { Event, RpcClient } from 'crabot-shared'
+import { ConfigLoader } from '../../src/core/config-loader.js'
 import type { LLMStreamParams } from '../../src/engine/index.js'
 import type { ManagerRegistry } from '../../src/manager/registry.js'
 import type { EpisodeResult } from '../../src/manager/loop.js'
@@ -121,6 +122,7 @@ interface Internals {
       routeHumanMessages: (...args: unknown[]) => Promise<unknown>
       routeAttentionFlush: (...args: unknown[]) => Promise<unknown>
       snapshotHumanInbound: ManagerRegistry['snapshotHumanInbound']
+      dispose: ManagerRegistry['dispose']
     }
     harness: { spawnWorker: (p: Record<string, unknown>) => Promise<unknown> }
   }
@@ -129,6 +131,7 @@ interface Internals {
   knownSecrets: Set<string>
   sendManagerLlmRetry(key: string, event: Extract<import('../../src/engine/types.js').LiveProgressEvent, { type: 'llm_retry' }>): Promise<void>
   rpcClient: {
+    callModuleManagerSensitive: RpcClient['callModuleManagerSensitive']
     call: (port: number, method: string, params: unknown, from?: string) => Promise<unknown>
     resolve: (filter: unknown, from?: string) => Promise<unknown[]>
   }
@@ -149,6 +152,7 @@ describe('processDirectBatch —— 私聊 lane handler（cutover 后下游是 m
   let permsResponse: ResolvedPermissions | null | 'throw'
   let sessionScopes: string[]
   let reactionFails: boolean
+  let executionReady: boolean
 
   function boot(turns: ReadonlyArray<ReadonlyArray<Record<string, unknown>>> = []): void {
     script = makeManagerScript(turns.map((t) => t))
@@ -162,6 +166,11 @@ describe('processDirectBatch —— 私聊 lane handler（cutover 后下游是 m
 
     agent = new UnifiedAgent(makeAgentConfig({ configured: true, moduleId: 'direct-batch-agent', port: 19997 }))
     internals = agent as unknown as Internals
+    vi.spyOn(ConfigLoader, 'getRuntimeBearer').mockReturnValue('fixture-runtime-bearer')
+    vi.spyOn(internals.rpcClient, 'callModuleManagerSensitive').mockImplementation(async method => {
+      if (method !== 'verify_execution_ready') throw new Error(`Unexpected Module Manager RPC: ${method}`)
+      return { ready: executionReady }
+    })
     internals.agentHandler = { createBuiltinBgToolOptions: () => undefined }
 
     internals.channelPorts.set('wechat', WECHAT_PORT)
@@ -259,13 +268,27 @@ describe('processDirectBatch —— 私聊 lane handler（cutover 后下游是 m
     permsResponse = FRIEND_PERMS
     sessionScopes = ['session-scope-1']
     reactionFails = false
+    executionReady = true
     dataDir = await useTmpDataDir('inbound-pdb-')
   })
 
   afterEach(async () => {
     internals?.attentionScheduler.stopAll()
+    internals?.managerStack.registry.dispose()
     vi.restoreAllMocks()
     await dataDir.restore()
+  })
+
+  it('本人 Core 拒绝保护核验时不运行私聊模型或发送已读回应，原消息保持', async () => {
+    boot()
+    executionReady = false
+    const message = makeMessage({ id: 'direct-unready', text: '保留本人私聊消息' }), original = JSON.stringify(message)
+    await internals.processDirectBatch([{ message, friend: makeFriend('f-1') }])
+    expect(internals.rpcClient.callModuleManagerSensitive).toHaveBeenCalledWith('verify_execution_ready', {},
+      'direct-batch-agent', { authorizationBearer: 'fixture-runtime-bearer', timeoutMs: 2000 })
+    expect(script.streams).toHaveLength(0)
+    expect(calls).not.toContain('add_reaction')
+    expect(JSON.stringify(message)).toBe(original)
   })
 
   describe.each(['private', 'group'] as const)('渠道入站 %s → 下一次 LLM 请求', (type) => {

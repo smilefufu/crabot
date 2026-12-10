@@ -1,10 +1,10 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { EventEmitter } from 'node:events'
 const calls = vi.hoisted(() => ({ spawn: vi.fn(), execFile: vi.fn((_file, _args, _options, callback) => callback(null, '', '')) }))
-vi.mock('node:child_process', () => calls)
+vi.mock('node:child_process', async importOriginal => ({ ...await importOriginal<typeof import('node:child_process')>(), ...calls }))
 vi.mock('../../src/core/runtime-env', () => ({ buildChildEnv: () => ({ TASK_ENV: 'preserved' }) }))
 vi.mock('../../src/core/data-paths', () => ({ getDataRootDir: () => '/fixture/data' }))
-vi.mock('crabot-shared', () => ({ assertWorkspaceExecutionAllowed: () => {} }))
+vi.mock('crabot-shared', async importOriginal => ({ ...await importOriginal<typeof import('crabot-shared')>(), assertWorkspaceExecutionAllowed: () => {} }))
 import { launchHostProcess, terminateHostProcessTree, terminateHostProcessTreeAndWait } from '../../src/engine/host-process'
 const original = Object.getOwnPropertyDescriptor(process, 'platform')!
 afterEach(() => { Object.defineProperty(process, 'platform', original); vi.clearAllMocks() })
