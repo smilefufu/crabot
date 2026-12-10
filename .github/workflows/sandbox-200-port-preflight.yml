@@ -1,0 +1,23 @@
+name: Temporary 200-instance candidate default port preflight
+on:
+  push:
+    branches:
+      - test/sandbox-200-port-preflight-20261210
+permissions:
+  contents: read
+jobs:
+  candidate-default-ports:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Observe finite candidate ports as the ordinary runner
+        run: python3 -I -B .github/scripts/sandbox-200-port-preflight.py '${{ runner.temp }}/crabot-200-default-ports.json'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: candidate-200-default-port-preflight
+          retention-days: 14
+          path: ${{ runner.temp }}/crabot-200-default-ports.json

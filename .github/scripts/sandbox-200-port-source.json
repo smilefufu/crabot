@@ -1,0 +1,11 @@
+{
+  "source": "3244d0a1ad8cabc6aa9e5e52c1d8fe418d06f8b2",
+  "files": {
+    "crabot-core/src/main.ts": "024f7f11029316b3c5ead29e030fd313e5ecdb4f6f80e933f45fe109b3e802bd",
+    "scripts/start.mjs": "35691c5565bf46155d15f425dbf843aaf5f21147408ff11748b53310de619549",
+    "scripts/lib/system-registry.mjs": "6e677fbc5a55a763624b2a46877ef21140cb94d6233c351628e20e08edcdd6d7",
+    "crabot-admin/src/browser-manager.ts": "41d342db37b0b1ec59ad5a4b2f992564884d3d827490fc52f03df3f4dcb68d9c",
+    "crabot-core/src/execution-installed-catalog.ts": "1c10c4fa5328422c54f75377db946ade7dd5f7ac13923eb8d06801093ef13dce"
+  },
+  "scope": "Candidate default Admin HTTP and temporary-page TCP ranges only; production registration/provisioning remains capped at 99. Not 200 actual Core, online budget, custom port, CPU elasticity, memory or MCP admission acceptance."
+}
