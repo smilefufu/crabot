@@ -16,6 +16,8 @@ jobs:
           persist-credentials: false
       - name: Check original cold recovery receipt preconditions
         run: python3 -I -B .github/scripts/test_sandbox_x64_materials_readiness.py
+      - name: Check native fixture target ordering before expensive preparation
+        run: sudo -n python3 -I -B .github/scripts/test_sandbox_x64_materials_boot_target.py
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
