@@ -234,11 +234,11 @@
 | Linux ARM64 system mode | P127 正式包的 Root→Core→Agent→真实 Git MCP；管理员双实例冷建、实际硬限额、额度回收复用、在途断电后独立结算、再次整机重启；最终双 Core idle、工作资源归零 | 最新源码最后合包；历史记录有界回收、200 实例弹性及外部 Worker 审批未完成 |
 | 隔离、文件和桌面 | P125 原位 Write/Read/Edit/Glob/Grep、人类读写读回、兄弟 UID 实际拒绝；有头 Scrapling 页面、本人认证 RFB 查看／键鼠、Chromium 内层保护、兄弟 Git 与持久投递 | 这些是 ARM64 原生结果；不能替代其它架构、OS 或原生应用例外的独立资格 |
 | 后端与故障恢复 | P127 两类持久材料损坏／显式修复；原 Root 生产者暂停后的连接拒绝、旧额度保留、原域退出核实后显式暖恢复及新 Git | 继续核最终发行的受影响失败分支；不得清未知账、自动重做旧业务或放宽健康期限 |
-| 同源码 Linux x64 | [run 48532437798](https://github.com/smilefufu/crabot/actions/runs/48532437798) 已通过 15 步正式安装、管理员双实例、三轮 6 次真实 Git／持久投递、内核限额、归还复用及整机重启；最终双 Core idle／工作资源零 | 原包文件协作 [48541503851](https://github.com/smilefufu/crabot/actions/runs/48541503851)、有头桌面／实际后台键鼠 [48548113634](https://github.com/smilefufu/crabot/actions/runs/48548113634) 已验；实际硬阈值也已验，具体故障矩阵待验，不能替代 user mode 或真人审批 |
+| 同源码 Linux x64 | [run 48532437798](https://github.com/smilefufu/crabot/actions/runs/48532437798) 已通过 15 步正式安装、管理员双实例、三轮 6 次真实 Git／持久投递、内核限额、归还复用及整机重启；最终双 Core idle／工作资源零 | 原包文件协作 [48541503851](https://github.com/smilefufu/crabot/actions/runs/48541503851)、有头桌面／实际后台键鼠 [48548113634](https://github.com/smilefufu/crabot/actions/runs/48548113634) 已验；实际硬阈值、连接拒绝暖恢复 [48552839964](https://github.com/smilefufu/crabot/actions/runs/48552839964)、两类材料显式修复 [48556445872](https://github.com/smilefufu/crabot/actions/runs/48556445872) 已验；新资源池等改动后仍须最终合包回归，不代表 user mode／200 实例／真人审批完成 |
 | Linux user mode | 有界设置事务、中断恢复及原生非保留 Polkit 认证／系统总线连接组件通过；关闭不能由浏览器自报验证结果 | 可信个人登记／准备／启动、Root 设置服务与人类后台接线、正式包实际任务和本人关闭／重新开启未完成 |
 | macOS user mode | Apple Silicon VM／文件／浏览器原型；现有客体 4 vCPU／10.5 GiB 配置实测主链；Intel CI 只读探针已核 Virtualization.framework 支持（4 CPU／14 GiB） | 宿主 Core 到客体产品链、本机资源档位及本人认证未完成；Intel 实际客体和真人认证待验，不能用只读能力冒充运行通过 |
 | Windows user mode | 原生 Job 组件基本工作、资源覆盖已验 | MXC G3 内 Node 仍报 0xc0000142；现有 ARM64 VM 停在本人登录，真实负载／回收／恢复及 x64 分别待验，不放宽原安全策略 |
-| 200 实例与动态弹性 | 共享资源账本和有限工作位准入、双实例真实借用／归还已有 | 现有注册／catalog／对象数仍为 99，OFFSET≤9900；固定基础预算按已开通实例保留。200 登记、实际端口、在线基础预算及混合负载须收口，不能仅改常量冒称验收 |
+| 200 实例与动态弹性 | 共享资源账本和有限工作位准入、双实例真实借用／归还已有 | 现有注册／catalog／对象数仍为 99。候选 200 OFFSET 的 400 个默认 TCP 端口已实绑收尾；每人永久 B 仍使 200 份承诺达 212.5 GiB／52,000 PIDs。[有限位池草案](crabot-docs/superpowers/specs/2026-12-10-linux-system-elastic-slot-pools-design.md)待确认，不改生产上限、不冒称 200 在线或弹性通过 |
 | 长期记录与额度稳健 | 原 4096 条生产 profile 的真实组件复现：4091 条 stopped 行可阻断兄弟新域，零未结 C 仍可达；正向小规模对照通过 | [有界记录回收方案](crabot-docs/superpowers/specs/2026-12-10-linux-system-retired-domain-reclamation-design.md)待确认、未编码；未知工作继续保留，不能手工删库清账 |
 | 外部 Worker 与共用后台 | 固定 Codex／Claude 受管载体、状态／警告及部分修复界面已实现 | 真实单次人类批准、冒充／重放拒绝、退出回收；各平台后台实际设置／修复／重试、最终 diff review 与发行矩阵未闭合 |
 
@@ -250,7 +250,8 @@
 - x64 原包文件专项通过：五个文件工具同域、本人在原路径读写并由 Worker 读回、兄弟 UID 实际拒绝、兄弟 Git／持久投递、原进程树和额度归还及停止后本人仍可读。guest 562.111 秒，CI 约 12 分 17 秒，未重建产品。原位文件为自动化普通 UID 动作，不冒充真人审批。有头桌面专项继续复用相同 seal／包摘要，先核普通用户测试浏览器与留证前提。
 - x64 原包桌面专项通过：真实 Scrapling open/fetch、后台认证准备／RFB 像素／X11 按下松开移动／原页面 HTTP 点击，4 个 renderer 内层保护、兄弟 Git 与持久投递、正常停止原浏览器树后同位新 Git，最终双 Core idle／工作零。guest 583.829 秒；UI 是自动化操作，不是真人审批。故障专项已修复“冷启动收据暂缺即报错”的 QA 时序问题，3 项回归先红后绿，仍须实测；原正式包及产品门禁未改。
 - x64 原包硬阈值 [48549511991](https://github.com/smilefufu/crabot/actions/runs/48549511991) 已独立复核：CPU 实际节流 24 次、PIDs 一次 EAGAIN、内存达到 1.25 GiB 后一个测试子进程 SIGKILL；原 Core／Agent 同代、兄弟真实 Git 与持久投递正常，工作额度归还，最终 idle／工作零。guest 542.252 秒；是固定有界样例，不代表 200 实例或长期压力通过。
-- 持续清理本任务可重建的重复产物；原 P119／P122／P125 基底、必要失败材料、Windows VM／ISO 和业务 Docker 保留。本轮清理停机测试副本／介质约 322 MiB、Zig 展开目录约 414 MiB，实测宿主约 47 GiB 可用。P126／P127 已退休原层和包均有逐字节重建核验的持久恢复材料，详见历史；RAM 回收不计为 SSD 释放。
+- x64 两类材料修复回执已复核：四次开机，两次精确拒绝／原字节与 inode 恢复／文档显式重试；每次修复后两轮双 Git，共 8 份持久投递、实际角色／父组限额与新租约同位复用。连接拒绝暖恢复亦通过，旧 C／租约保留至原退出核实，Root 换代后仍拒绝提前新启动，显式原停止后新任务成功。QA 的冷收据与开机 oneshot 互等问题均保留失败和最小原生红绿证据；产品门禁未变。
+- 持续清理本任务可重建的重复产物；原 P119／P122／P125 基底、必要失败材料、Windows VM／ISO 和业务 Docker 保留。本轮清理停机测试副本／介质约 322 MiB、Zig 展开目录约 414 MiB，另清理 4 个已完成且无引用的 QA 工作树净增约 153 MiB，当前宿主约 45 GiB 可用。P126／P127 已退休原层和包均有逐字节重建核验的持久恢复材料，详见历史；RAM 回收不计为 SSD 释放。
 
 ### 源码升级原生依赖修复（2026-11-22，未部署）
 
