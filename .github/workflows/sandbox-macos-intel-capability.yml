@@ -1,0 +1,34 @@
+name: Temporary Intel macOS virtualization capability
+on:
+  push:
+    branches:
+      - test/sandbox-macos-intel-capability-20261210
+permissions:
+  contents: read
+jobs:
+  host-capability:
+    runs-on: macos-15-intel
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read signed native capability without creating a VM
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcrun swiftc -framework Virtualization .github/scripts/sandbox-macos-vz-capability.swift -o "$RUNNER_TEMP/vz-capability"
+          cat > "$RUNNER_TEMP/vz-capability.entitlements" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict><key>com.apple.security.virtualization</key><true/></dict></plist>
+          PLIST
+          codesign --force --sign - --entitlements "$RUNNER_TEMP/vz-capability.entitlements" "$RUNNER_TEMP/vz-capability"
+          "$RUNNER_TEMP/vz-capability" > "$RUNNER_TEMP/vz-capability.json"
+          cat "$RUNNER_TEMP/vz-capability.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-intel-vz-capability
+          retention-days: 7
+          path: ${{ runner.temp }}/vz-capability.json
