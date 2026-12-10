@@ -41,20 +41,32 @@ void app.whenReady().then(async () => {
   const { removeInstallationEntries, removeDesktopMenuEntry, removeDesktopInstallationEntries } = await import(pathToFileURL(path.resolve(__dirname, '../dist/installation-removal.js')).href)
   const sentinel = path.join(root, 'data', 'preserved.txt'); await fs.writeFile(sentinel, 'business dependencies and workspace stay')
   let stops = 0, unregisters = 0
-  const options = { home, platform: process.platform, env, shell, registerMac: async () => {},
+  const options = { home, platform: process.platform, env, shell, createDesktopShortcut: true, registerMac: async () => {},
     verifyStopped: async () => { stops++ }, unregisterMac: async application => { assert.equal(application, path.join(guiRoot, 'Crabot.app')); unregisters++ } }
   await registerInstallationEntries(prepared, options)
   const locator = path.join(integrationRoot(home, process.platform, env), 'installation.json')
   const entry = windows ? path.join(env.APPDATA, 'Microsoft/Windows/Start Menu/Programs/Crabot.lnk') : process.platform === 'darwin'
     ? path.join(home, 'Applications/Crabot.app') : path.join(env.XDG_DATA_HOME, 'applications/crabot.desktop')
+  const desktopShortcut = windows ? path.join(home, 'Desktop/Crabot.lnk') : null
   if (windows) {
+    assert.equal(shell.readShortcutLink(desktopShortcut).target, executable)
     assert.equal(shell.writeShortcutLink(entry, 'update', { args: '--custom' }), true)
     await assert.rejects(removeInstallationEntries(prepared, options), { code: 'CRABOT_INSTALL_REGISTRATION' })
-    assert.equal(shell.readShortcutLink(entry).args, '--custom'); assert.ok(await fs.stat(locator))
+    assert.equal(shell.readShortcutLink(entry).args, '--custom'); assert.ok(await fs.stat(locator)); assert.ok(await fs.stat(desktopShortcut))
     assert.equal(shell.writeShortcutLink(entry, 'update', { args: '' }), true)
   }
   await removeInstallationEntries(prepared, options); await removeInstallationEntries(prepared, options)
   await assert.rejects(fs.lstat(entry), { code: 'ENOENT' }); await assert.rejects(fs.lstat(locator), { code: 'ENOENT' })
+  if (desktopShortcut) await assert.rejects(fs.lstat(desktopShortcut), { code: 'ENOENT' })
+  if (windows) {
+    // Re-register with a customized desktop shortcut and confirm it stays untouched while Start Menu & locator are removed.
+    await registerInstallationEntries(prepared, options)
+    assert.equal(shell.writeShortcutLink(desktopShortcut, 'update', { args: '--user-custom' }), true)
+    await removeInstallationEntries(prepared, options)
+    await assert.rejects(fs.lstat(entry), { code: 'ENOENT' }); await assert.rejects(fs.lstat(locator), { code: 'ENOENT' })
+    assert.equal(shell.readShortcutLink(desktopShortcut).args, '--user-custom')
+    await fs.unlink(desktopShortcut)
+  }
   assert.equal(await fs.readFile(sentinel, 'utf8'), 'business dependencies and workspace stay')
   assert.ok(await fs.stat(executable)); assert.ok(await fs.stat(path.join(root, 'current-release.json')))
   assert.ok(stops >= 4); assert.equal(unregisters, process.platform === 'darwin' ? 2 : 0)

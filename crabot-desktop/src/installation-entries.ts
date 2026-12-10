@@ -6,7 +6,7 @@ import { createRequire } from 'node:module'
 import { randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import type { Shell } from 'electron'
+import type { App, Shell } from 'electron'
 const identity = createRequire(import.meta.url)('./bootstrap/scripts/lib/process-identity.cjs')
 const installation = createRequire(import.meta.url)('./bootstrap/scripts/lib/desktop-installation.cjs')
 const removal = createRequire(import.meta.url)('./bootstrap/scripts/lib/desktop-removal-record.cjs')
@@ -74,9 +74,56 @@ function registerWindowsUninstallEntry(source: PreparedInstallation, target: Pre
     || identity.replaceDesktopUninstallEntry(target.installation_id, entry(source), entry(target)) !== true) fail()
 }
 
+export function sameWindowsPath(actual: string | undefined, expected: string): boolean {
+  return typeof actual === 'string' && path.win32.isAbsolute(actual) && path.win32.isAbsolute(expected)
+    && path.win32.resolve(actual).toLowerCase() === path.win32.resolve(expected).toLowerCase()
+}
+/** Resolves the real user Desktop folder (including OneDrive redirection) unless tests override APPDATA. */
+export function resolveWindowsDesktopDir(home: string, env: NodeJS.ProcessEnv, app?: Pick<App, 'getPath'>): string {
+  if (app && typeof app.getPath === 'function') {
+    try {
+      const actualAppData = path.win32.resolve(app.getPath('appData')).toLowerCase()
+      const configuredAppData = path.win32.resolve(env.APPDATA || path.win32.join(home, 'AppData', 'Roaming')).toLowerCase()
+      if (actualAppData === configuredAppData) return app.getPath('desktop')
+    } catch {}
+  }
+  return path.join(home, 'Desktop')
+}
+function windowsShortcutDetails(prepared: PreparedInstallation) {
+  const executable = path.join(prepared.guiRoot, 'Crabot.exe')
+  return { target: executable, cwd: prepared.guiRoot, description: 'Crabot', icon: executable, iconIndex: 0, appUserModelId: 'com.crabot.desktop' } as const
+}
+function windowsShortcutComplete(shortcut: ReturnType<Shell['readShortcutLink']>, prepared: PreparedInstallation): boolean {
+  const details = windowsShortcutDetails(prepared)
+  return sameWindowsPath(shortcut.target, details.target) && !shortcut.args && sameWindowsPath(shortcut.cwd, details.cwd)
+    && sameWindowsPath(shortcut.icon, details.icon) && shortcut.iconIndex === details.iconIndex
+    && shortcut.description === details.description && shortcut.appUserModelId === details.appUserModelId
+}
+async function syncWindowsDesktopShortcut(prepared: PreparedInstallation, options: {
+  desktopDir: string; shell: Pick<Shell, 'writeShortcutLink' | 'readShortcutLink'>
+  acceptableTargets?: readonly string[]; createIfMissing?: boolean
+}) {
+  try {
+    const details = windowsShortcutDetails(prepared), targets = options.acceptableTargets ?? [details.target]
+    const entry = path.join(options.desktopDir, 'Crabot.lnk'), stat = await present(entry)
+    if (stat) {
+      const parent = path.dirname(entry), canonical = await fs.realpath(parent)
+      if (!sameWindowsPath(canonical, path.resolve(parent)) || !identity.isOwnedDirectory(parent)
+        || !stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || !identity.isOwnedFile(entry)) return
+      const shortcut = options.shell.readShortcutLink(entry)
+      if (shortcut.args || !targets.some(target => sameWindowsPath(shortcut.target, target))) return
+      if (!windowsShortcutComplete(shortcut, prepared)) options.shell.writeShortcutLink(entry, 'update', details)
+    } else if (options.createIfMissing) {
+      await ownedDirectory(options.desktopDir)
+      options.shell.writeShortcutLink(entry, 'create', details)
+    }
+  } catch {
+    // Desktop shortcut is best-effort and never blocks install/upgrade or overwrites unrelated files.
+  }
+}
 export async function registerInstallationEntries(prepared: PreparedInstallation, options: {
   home: string; platform: string; env: NodeJS.ProcessEnv; shell: Pick<Shell, 'writeShortcutLink' | 'readShortcutLink'>;
-  registerMac?: (application: string) => Promise<unknown>
+  desktopDir?: string; createDesktopShortcut?: boolean; registerMac?: (application: string) => Promise<unknown>
 }) {
   const { home, platform, env, shell } = options, root = installation.readDesktopInstallation(prepared.installRoot)
   if (root.record.installation_id !== prepared.installation_id || prepared.guiRoot !== installation.desktopProgramPaths(root.root, prepared.selection, root.record).guiRoot) fail()
@@ -103,12 +150,15 @@ export async function registerInstallationEntries(prepared: PreparedInstallation
     registerWindowsUninstallEntry(prepared, prepared)
     const directory = path.join(env.APPDATA || path.join(home, 'AppData/Roaming'), 'Microsoft/Windows/Start Menu/Programs')
     await ownedDirectory(directory)
-    const entry = path.join(directory, 'Crabot.lnk'), executable = path.join(prepared.guiRoot, 'Crabot.exe'), stat = await present(entry)
+    const entry = path.join(directory, 'Crabot.lnk'), details = windowsShortcutDetails(prepared), stat = await present(entry)
     if (stat) {
-      if (!stat.isFile() || stat.isSymbolicLink() || !identity.isOwnedFile(entry)) fail()
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || !identity.isOwnedFile(entry)) fail()
       const shortcut = shell.readShortcutLink(entry)
-      if (shortcut.target !== executable || shortcut.args) fail()
-    } else if (!shell.writeShortcutLink(entry, 'create', { target: executable, cwd: prepared.guiRoot, description: 'Crabot', icon: executable, iconIndex: 0, appUserModelId: 'com.crabot.desktop' })) fail()
+      if (!sameWindowsPath(shortcut.target, details.target) || shortcut.args) fail()
+      if (!windowsShortcutComplete(shortcut, prepared) && !shell.writeShortcutLink(entry, 'update', details)) fail()
+    } else if (!shell.writeShortcutLink(entry, 'create', details)) fail()
+    await syncWindowsDesktopShortcut(prepared, { desktopDir: options.desktopDir ?? path.join(home, 'Desktop'), shell,
+      createIfMissing: options.createDesktopShortcut === true })
     return
   }
   if (platform !== 'linux') fail()
@@ -173,7 +223,7 @@ export async function replaceInstallationEntries(source: PreparedInstallation, p
     install_root: root.root, installation_id: prepared.installation_id }) + '\n')
   await replaceKnownDesktopMenu(source, prepared, options)
   if (options.platform === 'win32') registerWindowsUninstallEntry(source, prepared)
-  await registerInstallationEntries(prepared, options)
+  await registerInstallationEntries(prepared, { ...options, createDesktopShortcut: false })
   const current = installation.readDesktopSelection(prepared.installRoot)
   if (current.record.installation_id !== root.record.installation_id
     || !samePair(current.selection, source.selection) && !samePair(current.selection, prepared.selection)) fail()
@@ -203,13 +253,15 @@ async function replaceKnownDesktopMenu(source: PreparedInstallation, prepared: P
     }
   } else if (platform === 'win32') {
     const entry = path.join(env.APPDATA || path.join(home, 'AppData/Roaming'), 'Microsoft/Windows/Start Menu/Programs/Crabot.lnk')
-    const stat = await present(entry), executable = path.join(prepared.guiRoot, 'Crabot.exe')
+    const stat = await present(entry), details = windowsShortcutDetails(prepared), sourceExecutable = path.join(source.guiRoot, 'Crabot.exe')
     if (stat) {
       if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || !identity.isOwnedFile(entry)) fail()
       const shortcut = shell.readShortcutLink(entry)
-      if (![path.join(source.guiRoot, 'Crabot.exe'), executable].includes(shortcut.target) || shortcut.args) fail()
-      if (!shell.writeShortcutLink(entry, 'update', { target: executable, cwd: prepared.guiRoot, icon: executable, iconIndex: 0, appUserModelId: 'com.crabot.desktop' })) fail()
+      if (![sourceExecutable, details.target].some(target => sameWindowsPath(shortcut.target, target)) || shortcut.args) fail()
+      if (!shell.writeShortcutLink(entry, 'update', details)) fail()
     }
+    await syncWindowsDesktopShortcut(prepared, { desktopDir: options.desktopDir ?? path.join(home, 'Desktop'), shell,
+      acceptableTargets: [sourceExecutable, details.target], createIfMissing: false })
   } else if (platform === 'linux') {
     const entry = path.join(env.XDG_DATA_HOME || path.join(home, '.local/share'), 'applications/crabot.desktop')
     const text = (member: PreparedInstallation) => desktopApplicationEntry(path.join(member.guiRoot, 'crabot-desktop'),
@@ -246,6 +298,6 @@ export async function registerRetainedInstallationEntries(prepared: PreparedInst
   assertCurrent()
   await replaceKnownDesktopMenu(source, prepared, options)
   if (options.platform === 'win32') registerWindowsUninstallEntry(source, prepared)
-  await registerInstallationEntries(prepared, options)
+  await registerInstallationEntries(prepared, { ...options, createDesktopShortcut: false })
   assertCurrent()
 }

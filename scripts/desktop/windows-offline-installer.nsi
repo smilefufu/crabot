@@ -2,6 +2,7 @@
 ; owns existing-data admission; no second installer or business process waits here.
 !include "common.nsh"
 !include "MUI2.nsh"
+!include "nsDialogs.nsh"
 !include "extractAppPackage.nsh"
 !define CRABOT_GUI "$%CRABOT_WINDOWS_GUI%"
 !define CRABOT_DECODER "$%CRABOT_WINDOWS_DECODER%"
@@ -22,6 +23,8 @@ InstallDir "$PROFILE\Crabot"
 InstallDirRegKey HKCU "Software\Crabot\Desktop" "InstallLocation"
 Var ExistingDesktopRoot
 Var OverlayMode
+Var CreateDesktopShortcut
+Var DesktopShortcutCheckbox
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_FUNCTION OpenCrabot
 !define MUI_FINISHPAGE_RUN_TEXT "打开 Crabot"
@@ -29,11 +32,13 @@ Var OverlayMode
 !define MUI_PAGE_CUSTOMFUNCTION_PRE DirectoryPage
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE DirectoryLeave
 !insertmacro MUI_PAGE_DIRECTORY
+Page custom ShortcutOptionsPage ShortcutOptionsLeave
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
 !insertmacro addLangs
 Function .onInit
   !insertmacro check64BitAndSetRegView
+  StrCpy $CreateDesktopShortcut ${BST_CHECKED}
   ReadRegStr $0 HKLM "SOFTWARE\Microsoft\Windows NT\CurrentVersion" "CurrentBuildNumber"
   IntCmp $0 19041 Supported Unsupported Supported
   Unsupported:
@@ -90,6 +95,21 @@ Function DirectoryPage
   StrCmp $ExistingDesktopRoot "" Done
   Abort
   Done:
+FunctionEnd
+Function ShortcutOptionsPage
+  !insertmacro MUI_HEADER_TEXT "选择附加任务" "选择安装 Crabot 时要执行的附加任务。"
+  nsDialogs::Create 1018
+  Pop $0
+  ${If} $0 == error
+    Abort
+  ${EndIf}
+  ${NSD_CreateCheckbox} 0 12u 100% 12u "创建桌面快捷方式"
+  Pop $DesktopShortcutCheckbox
+  ${NSD_SetState} $DesktopShortcutCheckbox $CreateDesktopShortcut
+  nsDialogs::Show
+FunctionEnd
+Function ShortcutOptionsLeave
+  ${NSD_GetState} $DesktopShortcutCheckbox $CreateDesktopShortcut
 FunctionEnd
 Function FormatDirectoryError
   ${If} $0 == 10
@@ -195,12 +215,22 @@ Section "安装 Crabot"
   Abort "程序安装尚未完成。用户数据未改动，请重新运行安装包。错误：$1"
   EntriesReady:
   WriteRegStr HKCU "Software\Crabot\Desktop" "InstallLocation" "$INSTDIR"
+  SetOutPath "$INSTDIR\program\gui"
   ClearErrors
-  CreateShortcut "$SMPROGRAMS\Crabot.lnk" "$INSTDIR\${CRABOT_GUI}"
-  IfErrors 0 ShortcutReady
+  CreateShortcut "$SMPROGRAMS\Crabot.lnk" "$INSTDIR\${CRABOT_GUI}" "" "$INSTDIR\${CRABOT_GUI}" 0 SW_SHOWNORMAL "" "Crabot"
+  IfErrors 0 StartMenuReady
   SetErrorLevel 1
   Abort "无法更新开始菜单入口，请重新运行安装包。用户数据未改动。"
+  StartMenuReady:
+  ${If} $CreateDesktopShortcut == ${BST_CHECKED}
+    ClearErrors
+    CreateShortcut "$DESKTOP\Crabot.lnk" "$INSTDIR\${CRABOT_GUI}" "" "$INSTDIR\${CRABOT_GUI}" 0 SW_SHOWNORMAL "" "Crabot"
+    IfErrors 0 ShortcutReady
+    DetailPrint "未能创建桌面快捷方式（可能受桌面权限或目录保护限制），开始菜单入口已就绪。"
+    ClearErrors
+  ${EndIf}
   ShortcutReady:
+  SetOutPath "$INSTDIR"
 SectionEnd
 Function OpenCrabot
   ; Finish exits this installer instead of waiting for first-use dialogs.
