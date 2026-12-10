@@ -8,6 +8,7 @@ import { verifyWorkspaceRelocationAuthority } from './core/workspace-relocation-
 import type { VerifyWorkspaceRelocationRecoveryRootParams, VerifyWorkspaceRelocationRecoveryRootResult, VerifyWorkspaceRelocationRootParams, VerifyWorkspaceRelocationRootResult, CaptureWorkspaceRelocationProcessesParams, CaptureWorkspaceRelocationProcessesResult, CaptureWorkspaceRelocationWorkersParams, CaptureWorkspaceRelocationWorkersResult, StopWorkspaceRelocationWorkersParams, StopWorkspaceRelocationWorkersResult, RpcHandlerContext } from 'crabot-shared'
 import { ExecutionAdmissions } from './core/execution-admissions.js'
 import type { VerifyManagedCodexWorkerParams, VerifyManagedCodexWorkerResult } from 'crabot-shared/dist/admin-managed-codex-approval.js'
+import type { AgentManagedCodexRpc } from './workers/codex/managed-session-client.js'
 import { WorkerRequestToolScope } from './workers/harness/request-tools.js'
 import { selectSubAgentSkills } from './agent/subagent-tool-filter.js'
 import { getInternalHandler } from './hooks/internal-handlers.js'
@@ -1276,8 +1277,15 @@ export class UnifiedAgent extends ModuleBase {
     this.userLevelInstaller = new UserLevelInstaller({ dataRoot: getDataRootDir() })
     this.grandfatherBootstrapStore = new GrandfatherBootstrapStore(getAgentDataDir())
 
+    const managedCodexRpc: AgentManagedCodexRpc = request =>
+      this.rpcClient.callModuleManagerSensitive('agent_managed_codex_session', request, this.config.moduleId, {
+        authorizationBearer: ConfigLoader.getRuntimeBearer(),
+        // Root connect/open, one frame, and original cleanup all fit within the caller's deadline.
+        timeoutMs: { open: 160000, call: 70000, close: 70000 }[request.operation],
+      })
     this.managerStack = buildManagerStack({
       coreRuntimeBearer: () => ConfigLoader.getRuntimeBearer(),
+      get managedCodexRpc() { return requiresManagedSystemExecution() ? managedCodexRpc : undefined },
       dataRoot: getDataRootDir(),
       reflectionEvidence: {
         traces: this.traceStore,

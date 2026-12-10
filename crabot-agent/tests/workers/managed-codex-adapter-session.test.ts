@@ -41,7 +41,7 @@ describe('Codex adapter original managed App Server session', () => {
     host.mockImplementation(() => { throw new Error('host execution must not be used') })
     terminal.mockImplementation(() => { throw new Error('TUI must not be used') })
     adapter = new CodexWorkerAdapter({ dataDir: join(root, 'adapter'), onStateChange: changed,
-      managedSession: { rpc: vi.fn(), verify } })
+      managedSession: () => ({ rpc: vi.fn(), verify }) })
     instances.push(adapter)
   })
 
@@ -264,5 +264,30 @@ describe('Codex adapter original managed App Server session', () => {
     await expect(adapter.stop(h)).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' })
     expect(session.close).toHaveBeenCalledTimes(1)
     expect((await meta(root, h)).state).toBe('running'); expect(changed).not.toHaveBeenCalled()
+  })
+
+  it('keeps the selected managed route for this Agent run without re-reading deployment mode', async () => {
+    const managed = { rpc: vi.fn(), verify }
+    let selection: typeof managed | undefined = managed
+    const select = vi.fn(() => selection)
+    const current = new CodexWorkerAdapter({ dataDir: join(root, 'selected'), managedSession: select })
+    instances.push(current)
+    expect(current.capabilities()).toMatchObject({ revive: false, structuredTrace: false })
+    expect(select).not.toHaveBeenCalled()
+    await current.detect()
+    selection = undefined
+    await current.detect()
+    expect(select).toHaveBeenCalledTimes(1); expect(host).not.toHaveBeenCalled()
+  })
+
+  it('restores ordinary CLI capabilities after selection confirms no managed route', async () => {
+    const select = vi.fn(() => undefined)
+    const current = new CodexWorkerAdapter({ dataDir: join(root, 'ordinary'), managedSession: select })
+    instances.push(current)
+    expect(current.capabilities()).toMatchObject({ revive: false, structuredTrace: false })
+    expect(select).not.toHaveBeenCalled()
+    await current.detect(); await current.detect()
+    expect(current.capabilities()).toMatchObject({ revive: true, structuredTrace: true })
+    expect(select).toHaveBeenCalledTimes(1); expect(open).not.toHaveBeenCalled()
   })
 })

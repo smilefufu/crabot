@@ -100,6 +100,10 @@ import type {
 } from '../types.js'
 
 const execFileAsync = promisify(execFile)
+interface ManagedCodexDependencies {
+  readonly rpc: AgentManagedCodexRpc
+  readonly verify: (original: Pick<SpawnSpec, 'worker_id' | 'incarnation_id'>) => Promise<void>
+}
 const INTERACTION_PROBE_DELAYS_MS = [100, 200, 400, 800, 1600] as const
 // Escape must be separated by a visible TUI update; rapid repeats can open
 // Codex history/revert UI instead of interrupting the active turn.
@@ -582,6 +586,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
   private readonly pasteReadyTimeoutMs: number
   private readonly runtimes = new Map<string, Runtime>()
   private readonly managedSpawns = new Set<Promise<IncarnationHandle>>()
+  private managedSessionSelection: ManagedCodexDependencies | (() => ManagedCodexDependencies | undefined) | undefined
   private closing = false
   private disposePromise?: Promise<void>
   private get resolveUserLevelBinary(): (() => Promise<{ binary?: string; global_detected: boolean }>) | undefined {
@@ -635,8 +640,8 @@ export class CodexWorkerAdapter implements WorkerAdapter {
       readonly pasteReadyTimeoutMs?: number
       /** Trusted system assembly supplies the current Agent-to-Core terminal connection. */
       readonly managedTerminal?: { rpc: AgentWorkerTerminalRpc; verify: () => Promise<void> }
-      readonly managedSession?: { rpc: AgentManagedCodexRpc;
-        verify: (original: Pick<SpawnSpec, 'worker_id' | 'incarnation_id'>) => Promise<void> }
+      /** Resolve deployment only at first use; capability seeding must remain free of I/O. */
+      readonly managedSession?: () => ManagedCodexDependencies | undefined
       /** `report.lastText` 本 adapter 刻意不报(理由同 cc),只报 `report.endReason`:
        * `transitionExited` 拿到的那个**必填**的 `ended_reason`。可信度与 cc 完全同构
        * (协议 §6.3):退出判定只认 `tmux.isAlive`,非 kill 一律记 `completed`,是**推断**
@@ -646,11 +651,21 @@ export class CodexWorkerAdapter implements WorkerAdapter {
       readonly onNativeActivity?: (h: IncarnationHandle) => void
     },
   ) {
+    this.managedSessionSelection = deps.managedSession
     this.tmux = deps.tmux ?? new TmuxDriver()
     this.codexBin = deps.codexBin ?? 'codex'
     this.codexHomeSource = deps.codexHomeSource ?? join(homedir(), '.codex')
     this.sessionDiscoveryTimeoutMs = deps.sessionDiscoveryTimeoutMs ?? 3000
     this.pasteReadyTimeoutMs = deps.pasteReadyTimeoutMs ?? DEFAULT_PASTE_READY_TIMEOUT_MS
+  }
+
+  private get managedSession(): ManagedCodexDependencies | undefined {
+    let selected = this.managedSessionSelection
+    if (typeof selected === 'function') {
+      selected = selected()
+      this.managedSessionSelection = selected
+    }
+    return selected
   }
 
   /** codexBin 所在真实目录(nvm 部署陷阱修复,见 resolveBinDir 注释),懒解析并缓存——但只
@@ -680,7 +695,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
   }
 
   async detect(): Promise<DetectResult> {
-    if (this.deps.managedTerminal || this.deps.managedSession) return { installed: false, activated: false, detail: '受管 Codex 正在验证正式接入。' }
+    if (this.deps.managedTerminal || this.managedSession) return { installed: false, activated: false, detail: '受管 Codex 正在验证正式接入。' }
     try { assertHostExecutionAllowed() } catch {
       return { installed: false, activated: false, detail: '该外部执行器的宿主运行条件未通过保护检查' }
     }
@@ -871,7 +886,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
 
   async preflightProvision(ws: Workspace, caps: CapabilityBundle, connectionEnv?: Record<string, string>): Promise<void> {
     this.assertActive()
-    if (this.deps.managedTerminal || this.deps.managedSession) {
+    if (this.deps.managedTerminal || this.managedSession) {
       await this.deps.managedTerminal?.verify()
       await verifyPrivateNativeRuntime(ws)
       if (ws.workspace_id !== 'default' || !ws.runtime_root || caps.skills.length > 0 || caps.mcp_servers.length > 0) {
@@ -897,7 +912,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
 
   async provision(ws: Workspace, caps: CapabilityBundle): Promise<void> {
     this.assertActive()
-    if (this.deps.managedTerminal || this.deps.managedSession) {
+    if (this.deps.managedTerminal || this.managedSession) {
       await this.preflightProvision(ws, caps)
       return
     }
@@ -1329,7 +1344,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
   }
 
   async spawn(spec: SpawnSpec): Promise<IncarnationHandle> {
-    if (this.deps.managedSession) {
+    if (this.managedSession) {
       this.assertActive()
       const launch = { ...spec, workspace: { ...spec.workspace }, connection_env: spec.connection_env && { ...spec.connection_env } }
       const pending = this.getMutex(launch.worker_id).run(() => this.spawnManagedSession(launch))
@@ -1507,7 +1522,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
 
   private async spawnManagedSession(spec: SpawnSpec): Promise<IncarnationHandle> {
     this.assertActive()
-    const carrier = this.deps.managedSession!
+    const carrier = this.managedSession!
     const original = { worker_id: spec.worker_id, incarnation_id: spec.incarnation_id }
     if ([...this.runtimes.values()].some(runtime => runtime.worker_id === spec.worker_id && runtime.incarnation_id === spec.incarnation_id)) {
       throw new RuntimeRpcError('FORBIDDEN', '原 Codex 化身已建立，不重复发送首投。')
@@ -1617,7 +1632,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
 
   async resume(prev: IncarnationRef, wakeInput: string, opts?: ResumeOptions): Promise<IncarnationHandle> {
     this.assertActive()
-    if (this.deps.managedTerminal || this.deps.managedSession) throw new CapabilityNotSupportedError('codex', 'revive')
+    if (this.deps.managedTerminal || this.managedSession) throw new CapabilityNotSupportedError('codex', 'revive')
     assertHostExecutionAllowed()
     validateSessionRef(prev.session_ref)
 
@@ -1771,7 +1786,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
 
   async fork(prev: IncarnationRef, forkInput: string, opts: ForkOptions): Promise<IncarnationHandle> {
     this.assertActive()
-    if (this.deps.managedTerminal || this.deps.managedSession) throw new CapabilityNotSupportedError('codex', 'fork')
+    if (this.deps.managedTerminal || this.managedSession) throw new CapabilityNotSupportedError('codex', 'fork')
     assertHostExecutionAllowed()
     validateSessionRef(prev.session_ref)
     if (!this.appServerForkSupported) {
@@ -2032,7 +2047,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
   }
 
   async respondToUi(h: IncarnationHandle, response: WorkerUiResponse): Promise<void> {
-    if (this.deps.managedSession) throw new CapabilityNotSupportedError('codex', 'manager_approval')
+    if (this.managedSession) throw new CapabilityNotSupportedError('codex', 'manager_approval')
     await this.assertTerminalAdmission()
     const runtime = await this.ensureRuntime(h)
     if (!runtime) throw new WorkerExitedError(h.worker_id, h.seq)
@@ -2154,7 +2169,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
    * 不存在则返回 exited"的兜底语义一致,直接判 exited。
    */
   async state(h: IncarnationHandle): Promise<WorkerContractState> {
-    if (this.deps.managedSession) {
+    if (this.managedSession) {
       const runtime = await this.ensureRuntime(h)
       if (!runtime) throw new RuntimeRpcError('NOT_READY', '原受管 Codex 会话无法核验。')
       return this.getMutex(h.worker_id).run(() => this.observeManagedSession(runtime, h))
@@ -2332,7 +2347,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     const runtime = this.runtimes.get(instanceKey(h))
     const invalid = () => Object.assign(new Error('执行器化身与运行载体无法核验。'), { code: 'WORKER_CARRIER_UNVERIFIED' })
     if (legacyEnded !== undefined && (legacyEnded !== true || !fixed) || h.impl !== this.implId || !h.incarnation_id || fixed && (fixed.incarnation_id !== h.incarnation_id || fixed.impl !== h.impl || fixed.seq !== h.seq)) throw invalid()
-    if (runtime?.managedTerminal || this.deps.managedTerminal || this.deps.managedSession) throw invalid()
+    if (runtime?.managedTerminal || this.deps.managedTerminal || this.managedSession) throw invalid()
     if (!runtime) {
       if (!fixed) throw invalid()
       return captureMetadataNativeProcesses(this.deps.dataDir, h, fixed,
@@ -2426,14 +2441,15 @@ export class CodexWorkerAdapter implements WorkerAdapter {
   }
 
   capabilities(): AdapterCapabilities {
-    if (this.deps.managedTerminal || this.deps.managedSession) return { fork: false, revive: false, goalMode: false, subagent: false, structuredTrace: false }
+    // Pending selection stays conservative until detect() resolves the route.
+    if (this.deps.managedTerminal || this.managedSessionSelection) return { fork: false, revive: false, goalMode: false, subagent: false, structuredTrace: false }
     return { fork: this.appServerForkSupported, revive: true, goalMode: false, subagent: this.appServerSubagentSupported, structuredTrace: true }
   }
 
   private async childReadContext(h: IncarnationHandle): Promise<{
     sessionId: string; workspaceRoot: string; codexHome: string; verify?: () => Promise<void>
   } | undefined> {
-    if (this.deps.managedSession) throw new CapabilityNotSupportedError('codex', 'subagent')
+    if (this.managedSession) throw new CapabilityNotSupportedError('codex', 'subagent')
     const historical = await nativeHistorySource(h, this.deps.readWorkspaceHistory,
       () => this.readMetaFile(join(this.deps.dataDir, h.worker_id), h.seq))
     if (historical) {
@@ -2583,7 +2599,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
   /** Rebuild a CLI runtime from meta plus the deterministic tmux name and rollout metadata. The
    * per-worker lock and lock-local map recheck prevent duplicate runtimes/watchers. */
   private async ensureRuntime(ref: { worker_id: string; incarnation_id?: string; seq: number; session_ref?: string; impl?: string; query_id?: string }): Promise<Runtime | undefined> {
-    if (this.deps.managedSession) this.assertActive()
+    if (this.managedSession) this.assertActive()
     const key = instanceKey(ref)
     const existing = this.runtimes.get(key)
     if (existing) {
@@ -2591,7 +2607,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
         || existing.sessionId !== ref.session_ref || ref.impl !== this.implId || ref.query_id !== undefined)) throw new RuntimeRpcError('FORBIDDEN', '原 Codex 化身或会话不匹配。')
       return existing
     }
-    if (this.deps.managedSession) throw new RuntimeRpcError('NOT_READY', '原受管 Codex 会话无法核验，请查看回收状态。')
+    if (this.managedSession) throw new RuntimeRpcError('NOT_READY', '原受管 Codex 会话无法核验，请查看回收状态。')
 
     return this.getMutex(ref.worker_id).run(async () => {
       // 锁内重查:排在前面的另一次 ensureRuntime 可能已经重建好了(见方法注释)。
@@ -2970,7 +2986,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
 
   private async assertTerminalAdmission(): Promise<void> {
     this.assertActive()
-    if (this.deps.managedSession) return
+    if (this.managedSession) return
     if (this.deps.managedTerminal) await this.deps.managedTerminal.verify()
     else assertHostExecutionAllowed()
   }

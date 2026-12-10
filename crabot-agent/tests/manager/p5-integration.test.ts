@@ -26,6 +26,9 @@ import { join } from 'path'
 
 import { UnifiedAgent } from '../../src/unified-agent.js'
 import { ConfigLoader } from '../../src/core/config-loader.js'
+import * as executionProtection from '../../src/engine/execution-protection.js'
+import type { CodexWorkerAdapter } from '../../src/workers/codex/adapter.js'
+import type { AgentManagedCodexSessionRequest } from 'crabot-shared/dist/agent-managed-codex-session.js'
 import { SYSTEM_TASKS_MANAGER_KEY } from '../../src/manager/registry.js'
 import type { ManagerKey, LedgerWorker } from '../../src/workers/harness/ledger-types.js'
 import type { ManagerKey } from '../../src/manager/types.js'
@@ -38,8 +41,10 @@ import type {
   ModuleId,
 } from '../../src/types.js'
 import type { IncarnationHandle, StateChangeReport, WorkerAdapter, WorkerContractState } from '../../src/workers/types.js'
-import type { Event, RpcClient } from 'crabot-shared'
+import { RpcClient, type Event } from 'crabot-shared'
 import { chunksFromContent } from '../engine/helpers/mock-stream.js'
+
+type ManagedCodexAccess = ReturnType<NonNullable<ConstructorParameters<typeof CodexWorkerAdapter>[0]['managedSession']>>
 
 // ============================================================================
 // helpers
@@ -243,6 +248,63 @@ describe('P5 集成：manager 栈启动接线（Task 6）', () => {
   })
 
   // --- ① 接线自证 ---
+
+  it('wires managed Codex through the current Agent sensitive transport without probing at construction', async () => {
+    const mode = vi.spyOn(executionProtection, 'requiresManagedSystemExecution').mockReturnValue(true)
+    const transport = vi.spyOn(RpcClient.prototype, 'callModuleManagerSensitive').mockResolvedValue({ stopped: true })
+    let bearer = 'original-runtime-fixture'
+    vi.spyOn(ConfigLoader, 'getRuntimeBearer').mockImplementation(() => bearer)
+    boot()
+    const stack = internals.managerStack!
+    try {
+      expect(mode).not.toHaveBeenCalled(); expect(transport).not.toHaveBeenCalled()
+      const codex = stack.adapters.get('codex') as CodexWorkerAdapter
+      const carrier = (codex as unknown as { managedSession: ManagedCodexAccess }).managedSession
+      expect(carrier).toBeDefined()
+      const id = '11111111-1111-4111-8111-111111111111'
+      const requests: AgentManagedCodexSessionRequest[] = [
+        { operation: 'open', incarnation_id: id, task_workspace: { layout: 'default_task',
+          worker_id: 'w-22222222-2222-4222-8222-222222222222', device: '1', inode: '2' },
+          worker_runtime: { device: '1', inode: '3' }, provider_hostname: 'api.example.com', provider_key: 'fixture-key' },
+        { operation: 'call', session_id: id, command: { operation: 'observe' } },
+        { operation: 'close', session_id: id },
+      ]
+      for (let i = 0; i < requests.length; i++) {
+        bearer = `original-runtime-fixture-${i}`
+        await carrier!.rpc(requests[i])
+        expect(transport).toHaveBeenNthCalledWith(i + 1, 'agent_managed_codex_session', requests[i], 'p5-integration-agent',
+          { authorizationBearer: bearer, timeoutMs: i === 0 ? 160000 : 70000 })
+      }
+      expect(transport.mock.calls.every(([method]) => method === 'agent_managed_codex_session')).toBe(true)
+      expect(await codex.detect()).toMatchObject({ installed: false, activated: false })
+      expect(transport).toHaveBeenCalledTimes(3)
+    } finally { await stack.dispose() }
+  })
+
+  it('keeps ordinary Codex separate when managed system execution is not selected', async () => {
+    vi.spyOn(executionProtection, 'requiresManagedSystemExecution').mockReturnValue(false)
+    const transport = vi.spyOn(RpcClient.prototype, 'callModuleManagerSensitive').mockResolvedValue({ stopped: true })
+    boot()
+    const stack = internals.managerStack!
+    try {
+      const codex = stack.adapters.get('codex') as CodexWorkerAdapter
+      expect((codex as unknown as { managedSession: ManagedCodexAccess }).managedSession).toBeUndefined()
+      expect(transport).not.toHaveBeenCalled()
+    } finally { await stack.dispose() }
+  })
+
+  it('refuses unknown managed deployment selection before considering a host Codex fallback', async () => {
+    const mode = vi.spyOn(executionProtection, 'requiresManagedSystemExecution').mockImplementation(() => { throw new Error('unverified deployment') })
+    const host = vi.spyOn(executionProtection, 'assertHostExecutionAllowed')
+    boot()
+    const stack = internals.managerStack!
+    try {
+      expect(mode).not.toHaveBeenCalled()
+      const codex = stack.adapters.get('codex') as CodexWorkerAdapter
+      await expect(codex.detect()).rejects.toThrow('unverified deployment')
+      expect(host).not.toHaveBeenCalled()
+    } finally { await stack.dispose() }
+  })
 
   it('构造函数装配 manager 栈：五个 v3 RPC 经真实分发表调用不再抛 "Manager stack not initialized"', async () => {
     boot()

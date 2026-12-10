@@ -36,6 +36,8 @@ import { CLI_DOMAINS } from '../../src/types.js'
 import { createCrabMemoryServer } from '../../src/mcp/crab-memory.js'
 import { chunksFromContent } from '../engine/helpers/mock-stream.js'
 
+type ManagedCodexAccess = ReturnType<NonNullable<ConstructorParameters<typeof CodexWorkerAdapter>[0]['managedSession']>>
+
 // ============================================================================
 // helpers
 // ============================================================================
@@ -349,6 +351,67 @@ describe('manager bootstrap（P5 Task 1）', () => {
     // 装配结果本身仍然是完整的
     expect(stack.adapters.size).toBe(3)
     expect([...stack.adapters.keys()].sort()).toEqual(['builtin', 'claude-code', 'codex'])
+  })
+
+  it('keeps managed Codex selection lazy and unavailable until product qualification', async () => {
+    const deps = makeDeps(), rpc = vi.fn(), select = vi.fn(() => rpc)
+    Object.defineProperty(deps, 'managedCodexRpc', { get: select })
+    const stack = buildManagerStack(deps)
+    try {
+      expect(select).not.toHaveBeenCalled()
+      expect(rpc).not.toHaveBeenCalled()
+      await expect(fs.access(dataRoot)).rejects.toMatchObject({ code: 'ENOENT' })
+      const codex = stack.adapters.get('codex') as CodexWorkerAdapter
+      const carrier = (codex as unknown as { managedSession: ManagedCodexAccess }).managedSession
+      expect(carrier?.rpc).toBe(rpc)
+      expect(await codex.detect()).toMatchObject({ installed: false, activated: false })
+      expect(rpc).not.toHaveBeenCalled()
+    } finally { await stack.dispose() }
+  })
+
+  it('binds managed Codex to original current task authority under the owned Worker lock', async () => {
+    const permissions = (await makePrincipalResolver().resolvePermissions({ channelId: 'wechat', sessionId: 'sess-boot', sessionType: 'private' }))!
+    const rpc = vi.fn(), ready = vi.fn(async () => {})
+    const resolvePermissions = vi.fn(async () => structuredClone(permissions))
+    const stack = buildManagerStack(makeDeps({ managedCodexRpc: rpc, assertExecutionProtectionReady: ready,
+      principalResolver: { ...makePrincipalResolver(), resolvePermissions } }))
+    try {
+      const worker = 'w-22222222-2222-4222-8222-222222222222', incarnation = '11111111-1111-4111-8111-111111111111'
+      await fs.mkdir(dataRoot, { mode: 0o700 })
+      const key = 'wechat::sess-boot' as ManagerKey, workspace = await stack.workspaces.resolve(worker)
+      await stack.ledger.upsertWorker(key, worker, () => ({ worker_id: worker, manager_key: key, workspace_id: 'default',
+        task: { id: worker, title: 'original task', status: 'running', created_at: '2026-12-11T00:00:00.000Z' },
+        origin: { trigger_type: 'message', creator_friend_id: FRIEND_A.id }, report_to: { channel_id: 'wechat', session_id: 'sess-boot' },
+        incarnations: [{ incarnation_id: incarnation, seq: 1, impl: 'codex', state: 'idle', session_ref: 'original-session',
+          workspace: workspace.root, started_at: '2026-12-11T00:00:00.000Z' }], updated_at: '2026-12-11T00:00:00.000Z' }))
+      const contexts = new WorkerContextStore(join(dataRoot, 'agent', 'workers'))
+      await contexts.write(worker, { manager_key: key, creator_friend_id: FRIEND_A.id,
+        target_session: { channel_id: 'wechat', session_id: 'sess-boot', type: 'private' }, principal_permissions: structuredClone(permissions) })
+      const original = await stack.ledger.findWorker(worker)
+      const codex = stack.adapters.get('codex') as CodexWorkerAdapter
+      const carrier = (codex as unknown as { managedSession: ManagedCodexAccess }).managedSession
+      expect(carrier).toBeDefined()
+      const locked = stack.harness as unknown as { withLock<T>(id: string, action: () => Promise<T>): Promise<T> }
+      const locks = vi.spyOn(locked, 'withLock')
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([locked.withLock(worker, () => carrier!.verify({ worker_id: worker, incarnation_id: incarnation })),
+          new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('managed task verification reacquired its owned lock')), 1000) })])
+      } finally { clearTimeout(timer) }
+      expect(locks).toHaveBeenCalledTimes(1); expect(ready).toHaveBeenCalled()
+      for (const permission of ['shell', 'file_io'] as const) {
+        permissions.tool_access[permission] = false
+        await expect(carrier!.verify({ worker_id: worker, incarnation_id: incarnation })).rejects.toHaveProperty('code', 'FORBIDDEN')
+        permissions.tool_access[permission] = true
+      }
+      await expect(carrier!.verify({ worker_id: worker, incarnation_id: '33333333-3333-4333-8333-333333333333' }))
+        .rejects.toHaveProperty('code', 'FORBIDDEN')
+      await expect(carrier!.verify({ worker_id: worker })).rejects.toHaveProperty('code', 'INVALID_PARAMS')
+      expect((await contexts.read(worker))?.principal_permissions?.tool_access.shell).toBe(true)
+      expect(await stack.ledger.findWorker(worker)).toEqual(original)
+      expect(resolvePermissions.mock.calls.length).toBeGreaterThanOrEqual(2)
+      expect(rpc).not.toHaveBeenCalled()
+    } finally { await stack.dispose() }
   })
 
   it('capabilityBundle 只在 harness 生命周期中调用，buildManagerStack 保持零 I/O 装配并透传工厂', async () => {
