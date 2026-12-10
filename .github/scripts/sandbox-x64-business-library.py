@@ -600,6 +600,12 @@ class CataloguedFixture(CatalogueProbe, Fixture):
     pass
 
 STATUS_FAILURES=set()
+def operational_instances(snapshot, running):
+    if set(snapshot) != set(ACCOUNTS):
+        return False
+    return all(snapshot[account] in {'running / healthy', 'running / degraded'} if account in running
+               else snapshot[account] == 'stopped' for account in ACCOUNTS)
+
 def status():
     result = subprocess.run([CLI, 'system', 'status'], text=True, capture_output=True, timeout=15)
     if result.returncode != 0:

@@ -33,12 +33,26 @@ jobs:
           sudo -n apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils ovmf build-essential libcurl4-openssl-dev libexpat1-dev zlib1g-dev
           python3 -I -B qualifier/.github/scripts/test_sandbox_x64_current_build.py
           python3 -I -B qualifier/.github/scripts/test_sandbox_x64_public_reuse.py
+          python3 -I -B qualifier/.github/scripts/test_sandbox_x64_management_status.py
+          sudo -n --preserve-env=RUNNER_TEMP python3 -I -B qualifier/.github/scripts/test_sandbox_x64_artifact_handoff.py
           python3 -I -B -m py_compile qualifier/.github/scripts/sandbox-x64-public-build.py qualifier/.github/scripts/sandbox-x64-reuse-public-scrapling.py qualifier/.github/scripts/sandbox-x64-current-{host,guest}.py qualifier/.github/scripts/sandbox-x64-business-library.py
       - name: Build exact source from public fixed inputs with standard stager
         shell: bash
         run: |
           python3 -I -B qualifier/.github/scripts/sandbox-x64-public-build.py \
             --source="$GITHUB_WORKSPACE/product-source"
+      - name: Retain sealed package before starting any guest
+        uses: actions/upload-artifact@v4
+        with:
+          name: x64-current-formal-package
+          retention-days: 14
+          compression-level: 0
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/crabot-x64-current-build/*.log
+            ${{ runner.temp }}/crabot-x64-current-build/package-proof.json
+            ${{ runner.temp }}/crabot-x64-current-build/public-dependency-reuse.json
+            ${{ runner.temp }}/crabot-x64-current-build/current-system-linux-x64.tar.gz
       - name: Verify real dual-instance work, return, reuse and whole-machine recovery
         shell: bash
         run: sudo -n --preserve-env=RUNNER_TEMP python3 -I -B qualifier/.github/scripts/sandbox-x64-current-host.py
@@ -54,7 +68,6 @@ jobs:
             ${{ runner.temp }}/crabot-x64-current-build/*.log
             ${{ runner.temp }}/crabot-x64-current-build/package-proof.json
             ${{ runner.temp }}/crabot-x64-current-build/public-dependency-reuse.json
-            ${{ runner.temp }}/crabot-x64-current-build/current-system-linux-x64.tar.gz
             ${{ runner.temp }}/crabot-x64-current-kvm/*.log
             ${{ runner.temp }}/crabot-x64-current-kvm/result.json
       - name: Retain failed native guest backing

@@ -23,6 +23,33 @@ def run(*args, timeout=60):
     return subprocess.check_output(list(map(str, args)), env=ENV, cwd='/', timeout=timeout, text=True).strip()
 
 
+def handoff_evidence(temporary):
+    """After the bounded QEMU process exits, give only fixed evidence to the uploader."""
+    assert os.getuid() == os.geteuid() == 0 and temporary.resolve(strict=True) == temporary
+    uploader = temporary.stat()
+    assert uploader.st_uid > 0
+    stage = temporary / 'crabot-x64-current-kvm'
+    if not stage.exists():
+        return
+    assert stage.resolve(strict=True) == stage and stat.S_ISDIR(stage.lstat().st_mode) and stage.stat().st_uid == 0
+    names = ['boot-1.log', 'boot-2.log', 'qemu-1.log', 'qemu-2.log', 'result.json',
+             'guest.qcow2', 'OVMF_VARS_4M.fd', 'meta-data']
+    selected = []
+    for name in names:
+        file = stage / name
+        if not file.exists() and not file.is_symlink():
+            continue
+        info = file.lstat()
+        assert stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1 and info.st_size <= 49 * 1024**3
+        selected.append(file)
+    for file in selected:
+        file.chmod(0o600)
+        os.chown(file, uploader.st_uid, uploader.st_gid, follow_symlinks=False)
+    stage.chmod(0o700)
+    os.chown(stage, uploader.st_uid, uploader.st_gid, follow_symlinks=False)
+    print('CRABOT_X64_EVIDENCE_HANDOFF ' + json.dumps([file.name for file in selected]), flush=True)
+
+
 def main():
     assert os.getuid() == os.geteuid() == 0 and os.uname().machine == 'x86_64'
     assert stat.S_ISCHR(Path('/dev/kvm').stat().st_mode) and len(os.sched_getaffinity(0)) >= 4
@@ -148,4 +175,7 @@ WantedBy=multi-user.target
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    finally:
+        handoff_evidence(Path(os.environ['RUNNER_TEMP']).resolve(strict=True))

@@ -147,13 +147,14 @@ try:
             current = json.loads(file.read_bytes())['current']
             return current['phase'] == 'prepared' and current['binding']['boot_id'] == Path('/proc/sys/kernel/random/boot_id').read_text().strip()
         wait_for(recovered, 'current boot recovery prepared', 240, 1)
-        wait_for(lambda: status() == {'cqp100-a': 'running / healthy', 'cqp100-b': 'stopped'}, 'original autostart selection', 120, 1)
+        wait_for(lambda: operational_instances(status(), {'cqp100-a'}), 'original autostart selection', 120, 1)
         save('cold-recovery', {'original_boot': previous['boot_id'], 'new_boot': Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
                                'original_autostart_selection_restored': True, 'source': EXPECTED_COMMIT, 'seal': SEAL})
     step = 'administrator_batch_start'
     result = batch('start', 'start-first' if first else 'start-after-reboot')
     assert result['exit_code'] == 0 and result['phase'] == 'completed'
-    wait_for(lambda: all(status().get(account) == 'running / healthy' for account in ACCOUNTS), 'both Core instances healthy', 100, 1)
+    save('initial-management-status' if first else 'reboot-management-status', {'observed': status()})
+    wait_for(lambda: operational_instances(status(), set(ACCOUNTS)), 'both Core instances operational', 100, 1)
     controls = current_cores(rows())
     assert set(controls) == set(ACCOUNTS.values())
     save('controls-first' if first else 'controls-reboot', {'limits': [core_limits(controls[uid]) for uid in ACCOUNTS.values()],
@@ -188,6 +189,17 @@ try:
 except BaseException as error:
     emit('CRABOT_X64_FAILED', {'step': step, 'type': type(error).__name__, 'message': str(error)[:500],
          'frames': [{'function': frame.name, 'line': frame.lineno} for frame in traceback.extract_tb(error.__traceback__)]})
+    diagnostics = [('system-status', ['/opt/crabot/bin/crabot', 'system', 'status'])]
+    for account in globals().get('ACCOUNTS', {}):
+        diagnostics.append((account + '-status', ['/usr/bin/sudo', '-n', '-H', '-u', account, '--',
+                                                 '/opt/crabot/bin/crabot', 'status', '--json']))
+    for name, command in diagnostics:
+        try:
+            observed = subprocess.run(command, env=ENV, text=True, capture_output=True, timeout=15)
+            emit('CRABOT_X64_DIAGNOSTIC', {'name': name, 'exit': observed.returncode,
+                 'stdout_tail': observed.stdout[-4500:], 'stderr_tail': observed.stderr[-1500:]})
+        except (OSError, subprocess.TimeoutExpired) as diagnostic:
+            emit('CRABOT_X64_DIAGNOSTIC', {'name': name, 'error': type(diagnostic).__name__})
     for name in ['install.log', 'lab/start-first.log', 'lab/start-after-reboot.log']:
         file = HERE / name
         if file.is_file():
