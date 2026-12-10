@@ -26,6 +26,13 @@ if (Test-Path $uninstallRoot) {
   }
  }
 }
+$locatorFile = Join-Path $env:LOCALAPPDATA 'Crabot\desktop-integration\installation.json'
+if (Test-Path -LiteralPath $locatorFile) {
+ $locRec = try { Get-Content -LiteralPath $locatorFile -Raw | ConvertFrom-Json } catch { $null }
+ if ($locRec -and ($locRec.install_root -like '*Crabot wrapper UI*' -or $locRec.install_root -like '*Crabot-ui-*')) {
+  Remove-Item -LiteralPath $locatorFile -Force
+ }
+}
 
 $drive = if (Test-Path 'D:\') { 'D:\' } else { [IO.Path]::GetPathRoot($env:RUNNER_TEMP) }
 $uid = [guid]::NewGuid().ToString('N').Substring(0, 12)
@@ -485,6 +492,12 @@ try {
     $loc = (Get-ItemProperty $key.PSPath -Name 'InstallLocation' -ErrorAction SilentlyContinue).InstallLocation
     if ($loc -like '*Crabot-ui-*') { Remove-Item $key.PSPath -Recurse -Force -ErrorAction SilentlyContinue }
    }
+  }
+ }
+ if (Test-Path -LiteralPath $locatorFile) {
+  $locRec = try { Get-Content -LiteralPath $locatorFile -Raw | ConvertFrom-Json } catch { $null }
+  if ($locRec -and ($locRec.install_root -like '*Crabot-ui-*')) {
+   Remove-Item -LiteralPath $locatorFile -Force -ErrorAction SilentlyContinue
   }
  }
  if ($menuBefore) { [IO.File]::WriteAllBytes($osStartMenu, $menuBefore) }
