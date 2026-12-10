@@ -69,7 +69,9 @@ function readDesktopInstallation(root) {
 function readPairSelection(installation) {
   const fixed = isFixedDesktopInstallation(installation.record)
   if (fixed && present(path.join(installation.root, '.desktop-removal.json'))) {
-    return require('./desktop-removal-record.cjs').readDesktopRemoval(installation.root).source_selection
+    const removal = require('./desktop-removal-record.cjs').readDesktopRemoval(installation.root)
+    // The simplified state records no pair; only a legacy job pins its historical selection.
+    if (removal.schema_version === 1) return removal.source_selection
   }
   const file = fixed ? path.join(installation.root, 'program/gui', process.platform === 'darwin' ? 'Crabot.app/Contents/Resources' : 'resources', 'desktop-release.json') : path.join(installation.root, 'current-release.json')
   const selection = json(file, !fixed)
