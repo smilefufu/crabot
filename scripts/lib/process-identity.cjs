@@ -86,5 +86,5 @@ module.exports = { ...native, sameProcess, terminateKnownProcess,
   ...(native.retargetDesktopLoginStartup ? { retargetDesktopLoginStartup: native.retargetDesktopLoginStartup } : {}),
   ...(native.removeDesktopLoginStartup ? { removeDesktopLoginStartup: native.removeDesktopLoginStartup } : {}),
   ...(native.readUserPath ? { readUserPath: native.readUserPath, appendUserPathDirectory: native.appendUserPathDirectory,
-    notifyUserPathChanged: native.notifyUserPathChanged } : {}),
+    removeUserPathDirectory: native.removeUserPathDirectory, notifyUserPathChanged: native.notifyUserPathChanged } : {}),
 }

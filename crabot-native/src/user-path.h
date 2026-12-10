@@ -78,6 +78,47 @@ static napi_value AppendUserPathCall(napi_env env, napi_callback_info info) {
     return result;
   } catch (const std::exception& error) { napi_throw_error(env, "CRABOT_CLI_PATH", error.what()); return nullptr; }
 }
+// Only entries naming exactly this directory leave the current user PATH. Every
+// other entry keeps its text and order, and the value type is never changed. The
+// directory itself may already be gone: removal follows an uninstall.
+static napi_value RemoveUserPathCall(napi_env env, napi_callback_info info) {
+  try {
+    size_t argc = 2; napi_value args[2]; napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc != 2) throw std::runtime_error("Expected CLI directory and prior user PATH");
+    auto directory = CliWideArgument(env, args[0]);
+    if (directory.empty() || directory.find_first_of(L";\r\n\"") != std::wstring::npos
+      || !((directory.size() >= 3 && directory[1] == L':' && directory[2] == L'\\') || directory.rfind(L"\\\\", 0) == 0)) throw std::runtime_error("Unsupported CLI directory");
+    napi_value nullValue; napi_get_null(env, &nullValue); bool missing = false;
+    napi_strict_equals(env, args[1], nullValue, &missing);
+    auto expected = missing ? std::wstring() : CliWideArgument(env, args[1]);
+    CliEnvironmentKey key;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Environment", 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key.value) != ERROR_SUCCESS) throw std::runtime_error("Cannot update current user environment");
+    auto current = ReadCliUserPath(key.value);
+    if (!current.present || current.value != expected) throw std::runtime_error("Current user PATH changed; retry removal");
+    bool removed = false, first = true; std::wstring updated;
+    std::wistringstream parts(current.value); std::wstring part;
+    while (std::getline(parts, part, L';')) {
+      auto entry = part;
+      if (entry.size() >= 2 && entry.front() == L'"' && entry.back() == L'"') entry = entry.substr(1, entry.size() - 2);
+      DWORD needed = ExpandEnvironmentStringsW(entry.c_str(), nullptr, 0);
+      if (needed && needed <= 32768) {
+        std::vector<wchar_t> expanded(needed);
+        if (ExpandEnvironmentStringsW(entry.c_str(), expanded.data(), needed) == needed && _wcsicmp(expanded.data(), directory.c_str()) == 0) { removed = true; continue; }
+      }
+      if (!first) updated += L';';
+      updated += part; first = false;
+    }
+    if (removed) {
+      // getline yields no empty entry for a trailing separator; keep it as written.
+      if (!updated.empty() && current.value.back() == L';') updated += L';';
+      if (RegSetValueExW(key.value, L"Path", 0, current.type,
+        reinterpret_cast<const BYTE*>(updated.c_str()), static_cast<DWORD>((updated.size() + 1) * sizeof(wchar_t))) != ERROR_SUCCESS) throw std::runtime_error("Cannot remove CLI from current user PATH");
+      if (RegFlushKey(key.value) != ERROR_SUCCESS) throw std::runtime_error("Current user PATH could not be persisted");
+    }
+    napi_value result; napi_get_boolean(env, removed, &result);
+    return result;
+  } catch (const std::exception& error) { napi_throw_error(env, "CRABOT_CLI_PATH", error.what()); return nullptr; }
+}
 // Called in a bounded standalone helper, never on Electron's UI thread: a hung
 // third-party window can delay the OS broadcast even after registry success.
 static napi_value NotifyUserPathCall(napi_env env, napi_callback_info info) {
@@ -90,6 +131,7 @@ static void RegisterUserPath(napi_env env, napi_value exports) {
   napi_property_descriptor methods[] = {
     {"readUserPath", nullptr, ReadUserPathCall, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"appendUserPathDirectory", nullptr, AppendUserPathCall, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"removeUserPathDirectory", nullptr, RemoveUserPathCall, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"notifyUserPathChanged", nullptr, NotifyUserPathCall, nullptr, nullptr, nullptr, napi_default, nullptr},
   };
   napi_define_properties(env, exports, sizeof(methods) / sizeof(methods[0]), methods);
