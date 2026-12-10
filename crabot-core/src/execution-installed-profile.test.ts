@@ -20,9 +20,12 @@ function profile(): LinuxExecutionInstalledProfile {
 }
 
 describe('sealed execution profile and fixed units', () => {
-  it('qualifies only the currently verified system-mode architecture', () => {
+  it('accepts the two supported Linux build architectures and rejects other architectures', () => {
     expect(isQualifiedLinuxExecutionArchitecture('arm64')).toBe(true)
-    expect(isQualifiedLinuxExecutionArchitecture('x64')).toBe(false)
+    expect(isQualifiedLinuxExecutionArchitecture('x64')).toBe(true)
+    for (const arch of ['arm', 'ia32', 'mips', 'ppc64', 's390x'] as const) {
+      expect(isQualifiedLinuxExecutionArchitecture(arch)).toBe(false)
+    }
   })
 
   it('copies a closed, finite profile without creating host configuration', () => {

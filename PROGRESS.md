@@ -226,6 +226,8 @@
 
 ### Harness 安全执行与资源治理（2026-12-10，Linux ARM64 system mode 正式主链已复验）
 
+- 最新 main `15bc64e7` 已无冲突合入；原生持有器标准 CI [48507106527](https://github.com/smilefufu/crabot/actions/runs/48507106527) 在 Linux x64、macOS ARM/Intel、Windows 四平台全过。合并后重建原生收据，个人设置 90 项、源码准备 7 项通过，Mac 上 3 项 Linux 专用跳过；CLI 误选运行器的失败另留 QA 日志。x64 候选补上既定架构入口及其它架构拒绝回归，配置／恢复／目录 42 项与 Core 构建通过，正式包业务仍待实际 KVM 全链。本轮只清理新建、已停机的测试盘和重复启动介质等 14 个载荷，日志／源码／原基底保持，实测回收 322 MiB，宿主约 46.3 GiB 可用；不据组件通过宣称整项完成。
+
 - Linux system mode 已接入受限 Root 控制服务、固定 Core、Agent 和 OpenSandbox。P127 ARM64 正式包已复验升级、冷恢复、管理员双实例真实 Git、实际限额、额度回收复用、在途断电后的独立结算和再次正常重启；只读终态确认两 Core idle、工作资源归零。原位文件协作、有头浏览器与部分后台故障专项已在 P125 通过。其余故障分支、200 实例弹性、同源码 x64、user mode／跨平台及外部 Worker 的真实人类批准仍未全部完成，完整所需链路通过前不提产品 PR。
 - 候选 `0.0.0-sandbox-arm64-20261203p40` 通过[热更新](crabot-docs/superpowers/specs/2026-12-03-sandbox-mcp-config-reload-design.md)和[创建失败回滚](crabot-docs/superpowers/specs/2026-12-03-opensandbox-failed-create-rollback-design.md)实测。两个 Git 域保留原进程和额度，未资格 HTTP MCP 发出零请求。已核实回滚的原域归还 1476395008 字节和 224 PIDs，新工作域实际复用，另一实例保持可用。
 - 合并最新 main 后，ARM64 候选 P46/P47 实测双实例 Git、单服务重连、计划脚本文件交接和投递。P46 实测真实 Agent 意外退出后清除原域、租约和标记，能够执行新任务，兄弟实例继续原工作。P47 的一个超时域已终止并归还任务额度，后续 helper 确定未派发时原租约无法清除。正式停止确认本人 Core 已退出，B 原域和真实 Git 保持可用。源码增加原封存证明和实际基础限额的复验，200 项回归通过，正式包待复验。
