@@ -14,7 +14,8 @@ type Observation = ManagedCodexObservation
 type Result = Extract<ManagedCodexResponse, { ok: true }>['result']
 const workspace = '/workspace'
 const home = '/run/crabot-worker'
-const maxNativeLine = 256 * 1024
+// Includes a bounded 24 MiB MCP message and its native notification envelope inside this Work.
+const maxNativeLine = 32 * 1024 * 1024
 const replyMs = 8_000
 const invalid = () => new Error('INVALID_REQUEST')
 const notReady = () => new Error('NOT_READY')

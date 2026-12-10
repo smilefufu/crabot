@@ -26,7 +26,8 @@ const fixture = `
     const reply = result => emit({ id: call.id, result })
     switch (call.method) {
       case 'initialize':
-        if (mode === 'oversize') { process.stdout.write('x'.repeat(256 * 1024 + 1) + '\\n'); return }
+        if (mode === 'oversize') return reply({ userAgent: 'fixed fixture', codexHome: '/run/crabot-worker/.codex',
+          extra: 'x'.repeat(32 * 1024 * 1024) })
         return reply({ userAgent: 'fixed fixture', codexHome: '/run/crabot-worker/.codex' })
       case 'initialized':
         return
@@ -36,6 +37,16 @@ const fixture = `
       case 'turn/start': {
         assert.deepEqual(call.params, { threadId: thread, sandboxPolicy: { type: 'externalSandbox', networkAccess: 'restricted' },
           approvalPolicy: 'untrusted', approvalsReviewer: 'user', input: [{ type: 'text', text: '核对文件' }] })
+        if (mode === 'mcp-preview' || mode === 'mcp-request') {
+          event('item/completed', { threadId: thread, turnId: turn, item: { type: 'mcpToolCall', id: 'original-mcp',
+            server: 'payload', tool: 'emit_payload', status: 'completed',
+            arguments: mode === 'mcp-request' ? { payload: 'x'.repeat(24 * 1024 * 1024 - 1024) } : {},
+            result: { content: [{ type: 'text', text: mode === 'mcp-preview' ? '结果'.repeat(175000) : 'done' }], structuredContent: null, _meta: null },
+          } })
+          reply({ turn: { id: turn } })
+          finish('completed')
+          return
+        }
         const early = Buffer.from(JSON.stringify({ method: 'item/agentMessage/delta', params: { threadId: thread, turnId: turn, delta: '开始' } }) + '\\n')
         const index = early.indexOf(Buffer.from('开'))
         process.stdout.write(early.subarray(0, index + 1))
@@ -88,6 +99,18 @@ function connect(mode: string) {
 }
 
 describe('bounded managed Codex App Server', () => {
+  it.each(['mcp-preview', 'mcp-request'])('accepts a legal large %s notification without forwarding its payload or changing turn ownership', async mode => {
+    const session = connect(mode)
+    try {
+      await expect(session.request({ operation: 'open' })).resolves.toMatchObject({ ok: true, result: { thread_id: thread } })
+      await expect(session.request({ operation: 'submit', text: '核对文件' })).resolves.toMatchObject({ ok: true, result: { turn_id: turn } })
+      await vi.waitFor(async () => expect(await session.request({ operation: 'observe' })).toEqual({ id: expect.any(Number), ok: true,
+        result: { observation: { turn: { id: turn, status: 'completed' }, approval: null, output: '' } } }))
+      await expect(session.request({ operation: 'retire' })).resolves.toMatchObject({ ok: true, result: { retired: true } })
+      await expect(session.finished).resolves.toBe(0)
+    } finally { await session.close() }
+  })
+
   it.each(['accept', 'decline'] as const)('binds early Unicode, output and a single %s to the original turn', async decision => {
     const session = connect(decision)
     try {
