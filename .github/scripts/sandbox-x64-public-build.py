@@ -12,7 +12,7 @@ import time
 import urllib.parse
 import urllib.request
 
-SOURCE = '4b8507237cc6c4031869d244f35b8480389dcc95'
+SOURCE = '3244d0a1ad8cabc6aa9e5e52c1d8fe418d06f8b2'
 VERSION = '0.0.0-sandbox-x64-20261210p10'
 
 
@@ -23,9 +23,11 @@ def digest(file):
 
 def execute(*args, cwd, timeout=240, log=None, env=None):
     if log:
+        print('CRABOT_X64_BUILD_PHASE ' + log.name + ' started', flush=True)
         with log.open('xb') as output:
             subprocess.run(list(map(str, args)), cwd=cwd, env=env, check=True, timeout=timeout,
                            stdout=output, stderr=subprocess.STDOUT)
+        print('CRABOT_X64_BUILD_PHASE ' + log.name + ' completed', flush=True)
         return ''
     return subprocess.check_output(list(map(str, args)), cwd=cwd, env=env, text=True, timeout=timeout).strip()
 
