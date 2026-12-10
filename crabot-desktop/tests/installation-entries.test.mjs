@@ -5,7 +5,7 @@ import path from 'node:path'
 import { tmpdir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
-import { desktopApplicationEntry, integrationRoot, readInstallationLocator, registerInstallationEntries } from '../dist/installation-entries.js'
+import { desktopApplicationEntry, integrationRoot, readInstallationLocator, registerInstallationEntries, resolveWindowsDesktopDir } from '../dist/installation-entries.js'
 import identity from '../../scripts/lib/process-identity.cjs'
 import management from '../../scripts/lib/desktop-management.cjs'
 const windows = process.platform === 'win32'
@@ -40,9 +40,19 @@ async function fixture(t) {
   const prepared = { installRoot: root, installation_id: id, guiRoot, coreRoot: path.join(root, 'releases', coreId),
     selection: { schema_version: 1, version: '1.2.3', gui_id: guiId, core_id: coreId } }
   const env = { LOCALAPPDATA: path.join(home, 'AppData/Local'), APPDATA: path.join(home, 'AppData/Roaming'), XDG_CONFIG_HOME: path.join(home, '.config'), XDG_DATA_HOME: path.join(home, '.local/share') }
+  const desktopDir = path.join(home, 'Desktop')
+  await fs.mkdir(desktopDir, { recursive: true })
   const shell = { writeShortcutLink(file, operation, value) { assert.ok(['create', 'update'].includes(operation)); writeFileSync(file, JSON.stringify({ ...(operation === 'update' ? JSON.parse(readFileSync(file, 'utf8')) : {}), ...value })); return true }, readShortcutLink(file) { return JSON.parse(readFileSync(file, 'utf8')) } }
-  return { root, home, prepared, env, shell }
+  return { root, home, desktopDir, prepared, env, shell }
 }
+test('resolveWindowsDesktopDir honors known-folder OneDrive redirection unless APPDATA is isolated', () => {
+  const realAppData = 'C:\\Users\\alice\\AppData\\Roaming'
+  const oneDriveDesktop = 'C:\\Users\\alice\\OneDrive\\Desktop'
+  const app = { getPath(name) { return name === 'desktop' ? oneDriveDesktop : realAppData } }
+  assert.equal(resolveWindowsDesktopDir('C:\\Users\\alice', { APPDATA: realAppData }, app), oneDriveDesktop)
+  assert.equal(resolveWindowsDesktopDir('C:\\isolated\\home', { APPDATA: 'C:\\isolated\\home\\Roaming' }, app), path.join('C:\\isolated\\home', 'Desktop'))
+  assert.equal(resolveWindowsDesktopDir('C:\\Users\\alice', { APPDATA: realAppData }), path.join('C:\\Users\\alice', 'Desktop'))
+})
 test('user OS locator and macOS application alias are idempotent without changing business files', { skip: windows }, async t => {
   const f = await fixture(t), registered = []
   const options = { ...f, platform: 'darwin', registerMac: async target => { registered.push(target) } }
@@ -79,14 +89,32 @@ test('a locator for another installation or malformed locator cannot claim a new
 })
 
 
-test('Windows menu registration uses the actual selected executable and preserves a conflicting shortcut', { skip: !windows }, async t => {
-  const f = await fixture(t), options = { ...f, platform: 'win32' }
-  await registerInstallationEntries(f.prepared, options); await registerInstallationEntries(f.prepared, options)
-  assert.deepEqual(uninstallEntries.get(f.prepared.installation_id), { installRoot: f.root,
-    executable: path.join(f.prepared.guiRoot, 'Crabot.exe'), version: f.prepared.selection.version })
+test('Windows menu registration normalizes owned NSIS shortcuts, creates desktop entry only when asked, and preserves conflicting desktop files', { skip: !windows }, async t => {
+  const f = await fixture(t), customDesktop = path.join(f.home, 'OneDrive/Desktop')
+  await fs.mkdir(customDesktop, { recursive: true })
+  const options = { ...f, platform: 'win32', desktopDir: customDesktop }
   const entry = path.join(f.env.APPDATA, 'Microsoft/Windows/Start Menu/Programs/Crabot.lnk')
-  const shortcut = JSON.parse(await fs.readFile(entry, 'utf8'))
-  assert.equal(shortcut.target, path.join(f.prepared.guiRoot, 'Crabot.exe')); assert.equal(shortcut.appUserModelId, 'com.crabot.desktop')
+  const desktopEntry = path.join(customDesktop, 'Crabot.lnk'), executable = path.join(f.prepared.guiRoot, 'Crabot.exe')
+  // Simulate NSIS creating both Start Menu and Desktop shortcuts without AppUserModelId.
+  await fs.mkdir(path.dirname(entry), { recursive: true })
+  await fs.writeFile(entry, JSON.stringify({ target: executable, cwd: f.prepared.guiRoot, description: 'Crabot', icon: executable, iconIndex: 0 }))
+  await fs.writeFile(desktopEntry, JSON.stringify({ target: executable, cwd: f.prepared.guiRoot, description: 'Crabot', icon: executable, iconIndex: 0 }))
+  await registerInstallationEntries(f.prepared, options); await registerInstallationEntries(f.prepared, options)
+  assert.deepEqual(uninstallEntries.get(f.prepared.installation_id), { installRoot: f.root, executable, version: f.prepared.selection.version })
+  const shortcut = JSON.parse(await fs.readFile(entry, 'utf8')), desktop = JSON.parse(await fs.readFile(desktopEntry, 'utf8'))
+  assert.equal(shortcut.target, executable); assert.equal(shortcut.appUserModelId, 'com.crabot.desktop')
+  assert.equal(desktop.appUserModelId, 'com.crabot.desktop')
+  // Absent desktop shortcut is not force-created unless createDesktopShortcut is true.
+  await fs.unlink(desktopEntry)
+  await registerInstallationEntries(f.prepared, options)
+  await assert.rejects(fs.lstat(desktopEntry), { code: 'ENOENT' })
+  await registerInstallationEntries(f.prepared, { ...options, createDesktopShortcut: true })
+  assert.equal(JSON.parse(await fs.readFile(desktopEntry, 'utf8')).target, executable)
+  // Unrelated desktop shortcut never blocks registration and is preserved intact.
+  await fs.writeFile(desktopEntry, JSON.stringify({ target: 'D:\\Other\\tool.exe', args: '--keep' }))
+  await registerInstallationEntries(f.prepared, options)
+  assert.deepEqual(JSON.parse(await fs.readFile(desktopEntry, 'utf8')), { target: 'D:\\Other\\tool.exe', args: '--keep' })
+  // Conflicting Start Menu shortcut remains strictly rejected.
   await fs.writeFile(entry, JSON.stringify({ ...shortcut, target: 'unrelated executable' }))
   await assert.rejects(registerInstallationEntries(f.prepared, options), { code: 'CRABOT_INSTALL_REGISTRATION' })
   assert.equal(JSON.parse(await fs.readFile(entry, 'utf8')).target, 'unrelated executable')
@@ -112,7 +140,7 @@ async function updateFixture(t, platform) {
   const target = { installRoot: f.root, installation_id: f.prepared.installation_id, selection,
     guiRoot: path.join(f.root, 'app/releases', selection.gui_id), coreRoot: path.join(f.root, 'releases', selection.core_id) }
   await pairedPrograms(f, target)
-  const options = { ...f, platform, registerMac: async () => {} }
+  const options = { ...f, platform, createDesktopShortcut: true, registerMac: async () => {} }
   await registerInstallationEntries(f.prepared, options)
   return { ...f, target, selector, options }
 }
@@ -127,7 +155,9 @@ for (const platform of ['darwin', 'win32', 'linux']) {
     if (platform === 'darwin') assert.equal(await fs.realpath(path.join(f.home, 'Applications/Crabot.app')), path.join(f.target.guiRoot, 'Crabot.app'))
     else if (platform === 'win32') {
       const shortcut = f.shell.readShortcutLink(path.join(f.env.APPDATA, 'Microsoft/Windows/Start Menu/Programs/Crabot.lnk'))
-      assert.equal(shortcut.target, path.join(f.target.guiRoot, 'Crabot.exe')); assert.equal(shortcut.cwd, f.target.guiRoot)
+      assert.equal(shortcut.target, path.join(f.target.guiRoot, 'Crabot.exe')); assert.equal(shortcut.cwd, f.target.guiRoot); assert.equal(shortcut.description, 'Crabot')
+      const desktop = f.shell.readShortcutLink(path.join(f.desktopDir, 'Crabot.lnk'))
+      assert.equal(desktop.target, path.join(f.target.guiRoot, 'Crabot.exe')); assert.equal(desktop.cwd, f.target.guiRoot); assert.equal(desktop.appUserModelId, 'com.crabot.desktop')
     } else assert.equal(await fs.readFile(path.join(f.env.XDG_DATA_HOME, 'applications/crabot.desktop'), 'utf8'),
       desktopApplicationEntry(path.join(f.target.guiRoot, 'crabot-desktop'), path.join(f.target.guiRoot, 'resources/crabot.png'), f.target.installation_id))
     assert.deepEqual(await fs.readdir(path.join(f.root, 'data')), [])
@@ -197,6 +227,17 @@ test('Windows retry recognizes the target after a lost native update reply and r
   await assert.rejects(replaceInstallationEntries(f.prepared, f.target, f.options), { code: 'CRABOT_INSTALL_REGISTRATION' })
   assert.equal(f.shell.readShortcutLink(file).args, '--unknown')
 })
+test('Windows replacement preserves an unrelated desktop shortcut without failing upgrade and leaves absent desktop shortcut uncreated', { skip: !windows }, async t => {
+  const f = await updateFixture(t, 'win32'), { replaceInstallationEntries } = await import('../dist/installation-entries.js')
+  const desktop = path.join(f.desktopDir, 'Crabot.lnk')
+  await fs.writeFile(desktop, JSON.stringify({ target: 'D:\\ThirdParty\\App.exe', args: '--user' }))
+  await replaceInstallationEntries(f.prepared, f.target, f.options)
+  assert.equal(f.shell.readShortcutLink(path.join(f.env.APPDATA, 'Microsoft/Windows/Start Menu/Programs/Crabot.lnk')).target, path.join(f.target.guiRoot, 'Crabot.exe'))
+  assert.deepEqual(f.shell.readShortcutLink(desktop), { target: 'D:\\ThirdParty\\App.exe', args: '--user' })
+  await fs.unlink(desktop)
+  await replaceInstallationEntries(f.prepared, f.target, f.options)
+  await assert.rejects(fs.lstat(desktop), { code: 'ENOENT' })
+})
 
 
 for (const platform of ['darwin', 'linux', 'win32']) {
@@ -257,12 +298,26 @@ for (const platform of ['linux', 'darwin', 'win32']) {
       const f = await removableFixture(t, platform), remove = await removal()
       await remove(f.prepared, f.options); await remove(f.prepared, f.options)
       await assert.rejects(fs.lstat(f.entry), { code: 'ENOENT' }); await assert.rejects(fs.lstat(f.locator), { code: 'ENOENT' })
+      if (platform === 'win32') await assert.rejects(fs.lstat(path.join(f.desktopDir, 'Crabot.lnk')), { code: 'ENOENT' })
       assert.ok(f.stops() >= 4)
       assert.equal(await fs.readFile(path.join(f.root, 'data', 'retained-business'), 'utf8'), 'data and dependencies stay')
       assert.equal((await fs.stat(f.prepared.coreRoot)).isDirectory(), true)
       assert.equal(JSON.parse(await fs.readFile(f.selector, 'utf8')).gui_id, f.prepared.selection.gui_id)
     })
 }
+test('Windows removal deletes an owned NSIS desktop shortcut in redirected desktopDir while preserving custom desktop files', { skip: !windows }, async t => {
+  const f = await removableFixture(t, 'win32'), remove = await removal(), redirect = path.join(f.home, 'OneDrive/Desktop')
+  await fs.mkdir(redirect, { recursive: true })
+  const desktop = path.join(redirect, 'Crabot.lnk'), executable = path.join(f.prepared.guiRoot, 'Crabot.exe')
+  await fs.writeFile(desktop, JSON.stringify({ target: executable }))
+  await remove(f.prepared, { ...f.options, desktopDir: redirect })
+  await assert.rejects(fs.lstat(desktop), { code: 'ENOENT' })
+  await registerInstallationEntries(f.prepared, f.options)
+  await fs.writeFile(desktop, JSON.stringify({ target: executable, args: '--custom' }))
+  await remove(f.prepared, { ...f.options, desktopDir: redirect })
+  assert.deepEqual(f.shell.readShortcutLink(desktop), { target: executable, args: '--custom' })
+  await assert.rejects(fs.lstat(f.entry), { code: 'ENOENT' }); await assert.rejects(fs.lstat(f.locator), { code: 'ENOENT' })
+})
 for (const changed of ['menu', 'locator', 'shortcut']) {
   test('uninstall preflight preserves every entry when one has an unknown owner or custom content: ' + changed,
     { skip: changed === 'shortcut' && !windows }, async t => {

@@ -257,7 +257,7 @@ async function boot() {
       quitting = true; app.quit(); return
     }
     const { prepareWindowsFirstLaunch } = await import('./windows-first-launch.js')
-    const { registerInstallationEntries } = await import('./installation-entries.js')
+    const { registerInstallationEntries, resolveWindowsDesktopDir } = await import('./installation-entries.js')
     while (true) {
       preparingData = true
       preparationAbort = new AbortController()
@@ -266,7 +266,8 @@ async function boot() {
           resources: process.resourcesPath, pinText: pin!, home: homedir(), dialog, signal: preparationAbort.signal,
           progress: (message, cancellable) => { void startupPage?.update(message, '', false, cancellable).catch(() => {}) },
           load: (name, verifiedCore) => import(verifiedCore ? pathToFileURL(path.join(verifiedCore, 'scripts/lib', name)).href : new URL('./bootstrap/scripts/lib/' + name, import.meta.url).href),
-          registerEntries: prepared => registerInstallationEntries(prepared, { home: homedir(), platform: process.platform, env: process.env, shell }),
+          registerEntries: prepared => registerInstallationEntries(prepared, { home: homedir(), platform: process.platform, env: process.env, shell,
+            desktopDir: resolveWindowsDesktopDir(homedir(), process.env, app) }),
           repairExisting: async programs => {
             const { repairWindowsRetainedData } = await import('./windows-offline-update.js')
             return repairWindowsRetainedData({ programs, app, dialog, shell, home: homedir(), progress: message => { void startupPage?.update(message).catch(() => {}) } })
@@ -451,10 +452,12 @@ async function boot() {
     } })
   let driver = null, configurationError = false
   const beginUpdateExit = () => { quitting = true; return () => { quitting = false } }
+  const { resolveWindowsDesktopDir } = await import('./installation-entries.js')
   try { driver = await createUpdateDriver({ resources: process.resourcesPath, cacheRoot: path.join(dataRoot, 'runtime-cache'), packaged: app.isPackaged,
     beginExit: beginUpdateExit, paired: () => createPairedUpdateHost({ coreRoot, dataRoot, appVersion: app.getVersion(), verifyBinding,
       pinnedPublicKeys: desktopReleasePublicKeys, controller: controller!, transport: createDesktopReleaseTransport, app, beginExit: beginUpdateExit,
-      entries: { home: homedir(), platform: process.platform, env: process.env, shell } }) }) }
+      entries: { home: homedir(), platform: process.platform, env: process.env, shell,
+        desktopDir: process.platform === 'win32' ? resolveWindowsDesktopDir(homedir(), process.env, app) : undefined } }) }) }
   catch { configurationError = true }
   updates = new UpdateDialog({ version: app.getVersion(), driver, configurationError, show: options => dialog.showMessageBox(options),
     activity: () => controller!.updateActivity(), prepareInstall: async (update, install) => {

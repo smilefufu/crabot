@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { z } from 'crabot-client'
-import { registerInstallationEntries, registerRetainedInstallationEntries, readInstallationLocator, type PreparedInstallation } from './installation-entries.js'
+import { registerInstallationEntries, registerRetainedInstallationEntries, readInstallationLocator, resolveWindowsDesktopDir, type PreparedInstallation } from './installation-entries.js'
 import { createInstallationProgressWindow } from './installation-progress-window.js'
 import { prepareRetainedDesktopReinstall, inspectRetainedDesktopRemoval } from './retained-reinstall.js'
 import { discoverLegacyTakeover, installLegacyTakeover, type LegacyTakeoverSource } from './legacy-takeover.js'
@@ -123,14 +123,15 @@ async function boot() {
     let installed: { executable: string; dataDir: string } | undefined, verificationPending = false
     try {
       await progress.ready
-      const registerEntries = (prepared: PreparedInstallation) => registerInstallationEntries(prepared, { home: homedir(), platform: process.platform, env: process.env, shell })
+      const desktopDir = process.platform === 'win32' ? resolveWindowsDesktopDir(homedir(), process.env, app) : undefined
+      const registerEntries = (prepared: PreparedInstallation) => registerInstallationEntries(prepared, { home: homedir(), platform: process.platform, env: process.env, shell, desktopDir })
       if (legacy) {
         installed = await installLegacyTakeover({ payload, source: legacy, signal: abort.signal, registerEntries,
           progress: phase => progress.update(labels[phase] || '正在核验接管结果…', !['switching', 'converting', 'handing-off'].includes(phase)) })
         verificationPending = true
       } else {
         const retained = await prepareRetainedDesktopReinstall({ payload, installRoot: selected, signal: abort.signal,
-          registerEntries: (prepared, operationId) => registerRetainedInstallationEntries(prepared, { home: homedir(), platform: process.platform, env: process.env, shell, operationId }),
+          registerEntries: (prepared, operationId) => registerRetainedInstallationEntries(prepared, { home: homedir(), platform: process.platform, env: process.env, shell, desktopDir, operationId }),
           progress: phase => progress.update(labels[phase] || '正在核验安装结果…', phase !== 'handing-off') })
         if (retained) { installed = retained; verificationPending = true }
         else {

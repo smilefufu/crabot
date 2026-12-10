@@ -10,6 +10,9 @@ $diskpartExe = Join-Path $env:SystemRoot 'System32\diskpart.exe'
 $osStartMenu = Join-Path ([Environment]::GetFolderPath('Programs')) 'Crabot.lnk'
 $menuBefore = if (Test-Path -LiteralPath $osStartMenu) { [IO.File]::ReadAllBytes($osStartMenu) } else { $null }
 if (Test-Path -LiteralPath $osStartMenu) { Remove-Item -LiteralPath $osStartMenu -Force }
+$osDesktopShortcut = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Crabot.lnk'
+$desktopBefore = if (Test-Path -LiteralPath $osDesktopShortcut) { [IO.File]::ReadAllBytes($osDesktopShortcut) } else { $null }
+if (Test-Path -LiteralPath $osDesktopShortcut) { Remove-Item -LiteralPath $osDesktopShortcut -Force }
 
 # Clear leftover test registry state from earlier steps in this CI job so DirectoryPage opens cleanly.
 if (Test-Path 'HKCU:\Software\Crabot\Desktop') {
@@ -136,6 +139,20 @@ public class InstallDirUI {
  }
  public static void ClickAsync(IntPtr hwnd) {
   PostMessageW(hwnd, 0x00F5, IntPtr.Zero, IntPtr.Zero);
+ }
+ [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+ public static extern IntPtr SendMessagePtr(IntPtr hwnd, uint message, IntPtr wparam, IntPtr lparam);
+ public static int GetCheck(IntPtr hwnd) {
+  return (int)SendMessagePtr(hwnd, 0x00F0, IntPtr.Zero, IntPtr.Zero);
+ }
+ public static void ClickSync(IntPtr hwnd) {
+  SendMessagePtr(hwnd, 0x00F5, IntPtr.Zero, IntPtr.Zero);
+ }
+ public static IntPtr FindVisibleControlByText(IntPtr root, string className, string needle) {
+  foreach (var c in Children(root)) {
+   if (IsWindowVisible(c) && ClassName(c) == className && Text(c).Contains(needle)) { return c; }
+  }
+  return IntPtr.Zero;
  }
  public static IntPtr FindEdit(IntPtr wizard) {
   foreach (var c in Children(wizard)) {
@@ -321,6 +338,33 @@ try {
  [void][InstallDirUI]::SetForegroundWindow($wizard)
  [InstallDirUI]::ClickAsync($nextBtn)
 
+ # Wait for ShortcutOptionsPage ("选择附加任务") and verify desktop shortcut checkbox defaults to checked
+ $shortcutCb = [IntPtr]::Zero
+ $taskPageOk = $false
+ $optLimit = (Get-Date).AddSeconds(30)
+ while ((Get-Date) -lt $optLimit) {
+  Refresh-Owned
+  foreach ($w in [InstallDirUI]::Windows()) {
+   if ($w -ne $wizard -and [InstallDirUI]::IsWindowVisible($w) -and $owned.Contains([InstallDirUI]::Pid($w)) -and [InstallDirUI]::ClassName($w) -eq '#32770') {
+    $popTexts = @([InstallDirUI]::Text($w)) + @([InstallDirUI]::Children($w) | ForEach-Object { [InstallDirUI]::Text($_) })
+    throw ('Unexpected popup before ShortcutOptionsPage: ' + (($popTexts | Where-Object { $_ }) -join ' | '))
+   }
+  }
+  $shortcutCb = [InstallDirUI]::FindVisibleControlByText($wizard, 'Button', '创建桌面快捷方式')
+  $wizardTexts = @([InstallDirUI]::Text($wizard)) + @([InstallDirUI]::Children($wizard) | ForEach-Object { [InstallDirUI]::Text($_) })
+  $taskPageOk = (($wizardTexts -join "`n") -match '选择附加任务')
+  $installBtn = [InstallDirUI]::GetDlgItem($wizard, 1)
+  if ($shortcutCb -ne [IntPtr]::Zero -and $taskPageOk -and $installBtn -ne [IntPtr]::Zero -and [InstallDirUI]::IsWindowEnabled($installBtn) -and ([InstallDirUI]::Text($installBtn) -match '安装|Install')) { break }
+  $process.Refresh()
+  if ($process.HasExited) { throw "Installer exited before ShortcutOptionsPage in Case 1 ($($process.ExitCode))" }
+  Start-Sleep -Milliseconds 150
+ }
+ if ($shortcutCb -eq [IntPtr]::Zero -or !$taskPageOk) { throw 'Timed out waiting for ShortcutOptionsPage in Case 1' }
+ if ([InstallDirUI]::GetCheck($shortcutCb) -ne 1) { throw "Desktop shortcut checkbox was not checked by default (state=$([InstallDirUI]::GetCheck($shortcutCb)))" }
+ Write-Output 'CRABOT_UI_CASE1_TASK_OPTIONS desktop_shortcut_default_checked=true'
+ [void][InstallDirUI]::SetForegroundWindow($wizard)
+ [InstallDirUI]::ClickAsync([InstallDirUI]::GetDlgItem($wizard, 1))
+
  $finished = $false
  $finishLimit = (Get-Date).AddMinutes(10)
  while ((Get-Date) -lt $finishLimit) {
@@ -360,7 +404,17 @@ try {
  }
  $regLoc = (Get-ItemProperty 'HKCU:\Software\Crabot\Desktop' -Name 'InstallLocation').InstallLocation
  if ($regLoc -ne $emptyTarget) { throw "Expected InstallLocation=$emptyTarget, got $regLoc" }
- Write-Output "CRABOT_UI_CASE1_PREFINISH path=$emptyTarget acl_private=true registry_ok=true"
+ $expectedGuiExe = [IO.Path]::GetFullPath((Join-Path $emptyTarget 'program\gui\Crabot.exe'))
+ $expectedGuiDir = [IO.Path]::GetFullPath((Join-Path $emptyTarget 'program\gui'))
+ $wshell = New-Object -ComObject WScript.Shell
+ foreach ($entryItem in @(@{ name = 'start_menu'; path = $osStartMenu }, @{ name = 'desktop'; path = $osDesktopShortcut })) {
+  if (!(Test-Path -LiteralPath $entryItem.path)) { throw "Case 1 missing $($entryItem.name) shortcut at $($entryItem.path)" }
+  $lnk = $wshell.CreateShortcut($entryItem.path)
+  if ($lnk.TargetPath -ne $expectedGuiExe) { throw "Case 1 $($entryItem.name) TargetPath mismatch: $($lnk.TargetPath) != $expectedGuiExe" }
+  if ($lnk.WorkingDirectory -ne $expectedGuiDir) { throw "Case 1 $($entryItem.name) WorkingDirectory mismatch: $($lnk.WorkingDirectory) != $expectedGuiDir" }
+  if ($lnk.Description -ne 'Crabot') { throw "Case 1 $($entryItem.name) Description mismatch: $($lnk.Description)" }
+ }
+ Write-Output "CRABOT_UI_CASE1_PREFINISH path=$emptyTarget acl_private=true registry_ok=true start_menu_ok=true desktop_shortcut_ok=true"
 
  # Click Finish -> launches Crabot.exe and exits 0
  $finishBtn = [InstallDirUI]::GetDlgItem($wizard, 1)
@@ -446,11 +500,95 @@ try {
  New-Item -ItemType Directory -Path $dataDir | Out-Null
  $sentinel = Join-Path $dataDir 'sentinel.txt'
  [IO.File]::WriteAllText($sentinel, 'keep-on-reinstall')
+ if (Test-Path -LiteralPath $osDesktopShortcut) { Remove-Item -LiteralPath $osDesktopShortcut -Force }
  $silentUpgrade = Start-Process $Installer -ArgumentList "/S /D=$emptyTarget" -Wait -PassThru
  if ($silentUpgrade.ExitCode -ne 0) { throw "Case 6 silent reinstall failed ($($silentUpgrade.ExitCode))" }
  if ([IO.File]::ReadAllText($sentinel) -ne 'keep-on-reinstall') { throw 'Case 6 did not preserve data/sentinel.txt' }
  if (!(Test-Path -LiteralPath (Join-Path $emptyTarget 'program\desktop-payload.json'))) { throw 'Case 6 missing desktop-payload.json' }
- Write-Output 'CRABOT_UI_CASE6_REINSTALL preserved_data=true exit=0'
+ if (!(Test-Path -LiteralPath $osDesktopShortcut)) { throw 'Case 6 silent reinstall did not create Desktop Crabot.lnk' }
+ if ($wshell.CreateShortcut($osDesktopShortcut).TargetPath -ne $expectedGuiExe) { throw 'Case 6 Desktop shortcut target mismatch' }
+ Write-Output 'CRABOT_UI_CASE6_REINSTALL preserved_data=true desktop_shortcut_silent=true exit=0'
+
+ # Case 7: Interactive reinstall with "创建桌面快捷方式" unchecked leaves Desktop\Crabot.lnk absent while updating Start Menu
+ Remove-Item -LiteralPath $osDesktopShortcut -Force
+ $p7 = Start-Process $Installer -PassThru
+ $null = $p7.Handle
+ [void]$owned.Add([uint32]$p7.Id)
+ try {
+  $w7 = [IntPtr]::Zero
+  $w7Limit = (Get-Date).AddMinutes(2)
+  while ((Get-Date) -lt $w7Limit) {
+   Refresh-Owned
+   foreach ($w in [InstallDirUI]::Windows()) {
+    if ([InstallDirUI]::IsWindowVisible($w) -and $owned.Contains([InstallDirUI]::Pid($w)) -and [InstallDirUI]::ClassName($w) -eq '#32770') {
+     $btn = [InstallDirUI]::GetDlgItem($w, 1)
+     if ($btn -ne [IntPtr]::Zero -and [InstallDirUI]::IsWindowEnabled($btn) -and ([InstallDirUI]::Text($btn) -match '下一步|Next')) {
+      $w7 = $w
+      [void][InstallDirUI]::SetForegroundWindow($w)
+      [InstallDirUI]::ClickAsync($btn)
+      break
+     }
+    }
+   }
+   if ($w7 -ne [IntPtr]::Zero) { break }
+   $p7.Refresh(); if ($p7.HasExited) { throw "Case 7 exited before Welcome ($($p7.ExitCode))" }
+   Start-Sleep -Milliseconds 150
+  }
+  if ($w7 -eq [IntPtr]::Zero) { throw 'Case 7 timed out waiting for Welcome' }
+
+  $cb7 = [IntPtr]::Zero
+  $clickedDirNext = $false
+  $c7Limit = (Get-Date).AddSeconds(45)
+  while ((Get-Date) -lt $c7Limit) {
+   Refresh-Owned
+   $cb7 = [InstallDirUI]::FindVisibleControlByText($w7, 'Button', '创建桌面快捷方式')
+   $btn7 = [InstallDirUI]::GetDlgItem($w7, 1)
+   if ($cb7 -ne [IntPtr]::Zero -and $btn7 -ne [IntPtr]::Zero -and [InstallDirUI]::IsWindowEnabled($btn7) -and ([InstallDirUI]::Text($btn7) -match '安装|Install')) { break }
+   if (!$clickedDirNext) {
+    $edit7 = [InstallDirUI]::FindEdit($w7)
+    if ($edit7 -ne [IntPtr]::Zero -and $btn7 -ne [IntPtr]::Zero -and [InstallDirUI]::IsWindowEnabled($btn7) -and ([InstallDirUI]::Text($btn7) -match '下一步|Next')) {
+     $clickedDirNext = $true
+     [void][InstallDirUI]::SetForegroundWindow($w7)
+     [InstallDirUI]::ClickAsync($btn7)
+    }
+   }
+   $p7.Refresh(); if ($p7.HasExited) { throw "Case 7 exited before ShortcutOptionsPage ($($p7.ExitCode))" }
+   Start-Sleep -Milliseconds 150
+  }
+  if ($cb7 -eq [IntPtr]::Zero) { throw 'Case 7 timed out waiting for ShortcutOptionsPage' }
+  if ([InstallDirUI]::GetCheck($cb7) -ne 1) { throw 'Case 7 checkbox was not checked by default' }
+  [void][InstallDirUI]::SetForegroundWindow($w7)
+  [InstallDirUI]::ClickSync($cb7)
+  $uncheckLimit = (Get-Date).AddSeconds(5)
+  while ((Get-Date) -lt $uncheckLimit -and [InstallDirUI]::GetCheck($cb7) -ne 0) { Start-Sleep -Milliseconds 50 }
+  if ([InstallDirUI]::GetCheck($cb7) -ne 0) { throw 'Case 7 failed to uncheck desktop shortcut option' }
+  [InstallDirUI]::ClickAsync([InstallDirUI]::GetDlgItem($w7, 1))
+
+  $done7 = $false
+  $f7Limit = (Get-Date).AddMinutes(10)
+  while ((Get-Date) -lt $f7Limit) {
+   Refresh-Owned
+   $btn7 = [InstallDirUI]::GetDlgItem($w7, 1)
+   if ($btn7 -ne [IntPtr]::Zero -and [InstallDirUI]::IsWindowEnabled($btn7) -and ([InstallDirUI]::Text($btn7) -match '完成|Finish')) { $done7 = $true; break }
+   $p7.Refresh(); if ($p7.HasExited) { throw "Case 7 exited before Finish ($($p7.ExitCode))" }
+   Start-Sleep -Milliseconds 250
+  }
+  if (!$done7) { throw 'Case 7 timed out waiting for Finish' }
+  $runCb = [InstallDirUI]::FindVisibleControlByText($w7, 'Button', '打开 Crabot')
+  if ($runCb -ne [IntPtr]::Zero -and [InstallDirUI]::GetCheck($runCb) -eq 1) {
+   [InstallDirUI]::ClickSync($runCb)
+   $rLimit = (Get-Date).AddSeconds(5)
+   while ((Get-Date) -lt $rLimit -and [InstallDirUI]::GetCheck($runCb) -ne 0) { Start-Sleep -Milliseconds 50 }
+  }
+  [InstallDirUI]::ClickAsync([InstallDirUI]::GetDlgItem($w7, 1))
+  if (!$p7.WaitForExit(60000) -or $p7.ExitCode -ne 0) { throw "Case 7 failed to exit 0 ($($p7.HasExited) / $($p7.ExitCode))" }
+  if (Test-Path -LiteralPath $osDesktopShortcut) { throw 'Case 7 created Desktop Crabot.lnk despite unchecked option' }
+  if (!(Test-Path -LiteralPath $osStartMenu) -or $wshell.CreateShortcut($osStartMenu).TargetPath -ne $expectedGuiExe) { throw 'Case 7 Start Menu shortcut missing or wrong target' }
+  Write-Output 'CRABOT_UI_CASE7_UNCHECKED_DESKTOP desktop_shortcut_created=false start_menu_ok=true exit=0'
+ } finally {
+  $p7.Refresh()
+  if (!$p7.HasExited) { $p7.Kill(); [void]$p7.WaitForExit(5000) }
+ }
 
  $summary = @{
   windows_ui_install_dir_acceptance = $true
@@ -462,6 +600,9 @@ try {
   empty_broad_dir_recreated_private_and_booted = $true
   broad_install_root_gui_logged_fallback_without_data_profile = $true
   reinstall_preserved_user_data = $true
+  desktop_shortcut_default_checked_and_created = $true
+  desktop_shortcut_silent_created = $true
+  desktop_shortcut_unchecked_skipped = $true
  } | ConvertTo-Json -Compress
  Write-Output ("CRABOT_WINDOWS_INSTALL_DIR_UI_ACCEPTANCE " + $summary)
 } finally {
@@ -502,4 +643,6 @@ try {
  }
  if ($menuBefore) { [IO.File]::WriteAllBytes($osStartMenu, $menuBefore) }
  elseif (Test-Path -LiteralPath $osStartMenu) { Remove-Item -LiteralPath $osStartMenu -Force -ErrorAction SilentlyContinue }
+ if ($desktopBefore) { [IO.File]::WriteAllBytes($osDesktopShortcut, $desktopBefore) }
+ elseif (Test-Path -LiteralPath $osDesktopShortcut) { Remove-Item -LiteralPath $osDesktopShortcut -Force -ErrorAction SilentlyContinue }
 }
