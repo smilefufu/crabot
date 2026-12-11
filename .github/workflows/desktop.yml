@@ -35,7 +35,7 @@ jobs:
   runtime:
     name: ${{ matrix.suite == 'regression' && 'Desktop foundation' || matrix.suite == 'gui' && 'Desktop GUI regression' || 'Desktop product' }} ${{ matrix.target }}
     needs: ubuntu-bootstrap
-    timeout-minutes: ${{ matrix.suite == 'product' && (matrix.target == 'darwin-x64' || matrix.target == 'win32-x64') && 240 || (matrix.target == 'darwin-x64' || matrix.target == 'win32-x64') && 180 || 150 }}
+    timeout-minutes: ${{ matrix.suite == 'product' && matrix.target == 'win32-x64' && 330 || matrix.suite == 'product' && (matrix.target == 'darwin-x64' || matrix.target == 'win32-x64') && 240 || (matrix.target == 'darwin-x64' || matrix.target == 'win32-x64') && 180 || 150 }}
     strategy:
       fail-fast: false
       # The same-source suites are independent: do not consume the product
@@ -388,6 +388,12 @@ jobs:
         if: runner.os != 'Linux' && steps.scope.outputs.full_runtime == 'true'
         timeout-minutes: ${{ matrix.target == 'darwin-x64' && 40 || runner.os == 'Windows' && 30 || 20 }}
         run: node .github/scripts/verify-uninstall-reinstall.mjs ".desktop-build/安装 候选/paired" 2>&1 | tee .desktop-build/uninstall-reinstall-stage.log
+      # One real installation per scenario: application menu, the removal program
+      # itself, deleted data, an interrupted removal and an occupied program file.
+      - name: Standard Windows removal program acceptance
+        if: runner.os == 'Windows' && steps.scope.outputs.full_runtime == 'true'
+        timeout-minutes: 150
+        run: node .github/scripts/verify-standard-uninstall.mjs ".desktop-build/安装 候选/installer" 2>&1 | tee .desktop-build/standard-uninstall.log
       - name: Ordinary CLI archive and actual upgrade command
         if: steps.scope.outputs.full_runtime == 'true'
         run: |
@@ -434,6 +440,7 @@ jobs:
             .desktop-build/*.png
             .desktop-build/paired-update-host.json
             .desktop-build/uninstall-reinstall*.json
+            .desktop-build/standard-uninstall*.json
             .desktop-build/dmg-failure.json
             .desktop-build/fixture-diagnostics/paired-update-source.log
             .desktop-build/complete-paired-release.json

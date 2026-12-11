@@ -36,3 +36,7 @@ jobs:
       - name: Private user entries and retained-data removal with actual Windows shortcut APIs
         working-directory: crabot-desktop
         run: node --test --test-concurrency=1 tests/installation-entries.test.mjs tests/installation-removal.test.mjs tests/cli-removal.test.mjs tests/maintenance-bootstrap.test.mjs
+      - name: Installed Apps entry and current-user PATH removal with the real registry
+        run: |
+          node .github/scripts/probe-windows-uninstall-entry.mjs
+          node .github/scripts/probe-windows-user-path.mjs

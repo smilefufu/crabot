@@ -34,15 +34,23 @@ function trustedPaths(root, files) {
     // Worker process.env keys are case-sensitive, unlike the main Windows thread.
     const systemRoot = process.env[Object.keys(process.env).find(key => key.toUpperCase() === 'SYSTEMROOT')]
     if (!systemRoot) throw failure('无法定位 Windows 系统权限检查工具')
+    // Rights that change what is already there. The two lowest bits rewrite the
+    // content of a file, but only add an entry to a directory: every input and
+    // output is checked on its own and built from a fixed list, so an entry
+    // added beside them changes nothing that is compiled or loaded.
+    const writable = 0xD0150, rights = directory => String(directory ? writable : writable | 0x6)
     const script = '$ErrorActionPreference="Stop";$allowed=@([Security.Principal.WindowsIdentity]::GetCurrent().User.Value,"S-1-5-18","S-1-5-32-544");'
       + 'foreach($p in (ConvertFrom-Json $env:CRABOT_NATIVE_CHECK_PATHS)){'
-      + '$a=if([IO.Directory]::Exists($p)){[IO.Directory]::GetAccessControl($p)}else{[IO.File]::GetAccessControl($p)};'
-      + 'if($a.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $allowed){throw "Foreign native owner"};'
+      + '$d=[IO.Directory]::Exists($p);$a=if($d){[IO.Directory]::GetAccessControl($p)}else{[IO.File]::GetAccessControl($p)};'
+      + 'if($a.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $allowed){throw ("Foreign native owner: "+$p)};'
+      + '$w=if($d){$env:CRABOT_NATIVE_DIRECTORY_RIGHTS}else{$env:CRABOT_NATIVE_FILE_RIGHTS};'
       + 'foreach($r in $a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){'
-      + 'if($r.AccessControlType -eq "Allow" -and ($r.FileSystemRights.value__ -band 0xD0156) -and $r.IdentityReference.Value -notin $allowed){throw "Writable native path"}}}'
+      + 'if($r.AccessControlType -eq "Allow" -and ($r.FileSystemRights.value__ -band [int]$w) -and $r.IdentityReference.Value -notin $allowed){'
+      + 'throw ("Writable native path: "+$p+" "+$r.IdentityReference.Value+" "+$r.FileSystemRights)}}}'
     execFileSync(path.join(systemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
       ['-NoProfile', '-NonInteractive', '-Command', script], { timeout: 30000, stdio: 'pipe', windowsHide: true,
-        env: { ...process.env, CRABOT_NATIVE_CHECK_PATHS: JSON.stringify([...checked]) } })
+        env: { ...process.env, CRABOT_NATIVE_CHECK_PATHS: JSON.stringify([...checked]),
+          CRABOT_NATIVE_DIRECTORY_RIGHTS: rights(true), CRABOT_NATIVE_FILE_RIGHTS: rights(false) } })
   }
 }
 

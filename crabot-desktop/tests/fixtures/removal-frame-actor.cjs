@@ -24,10 +24,6 @@ if (['publish-source-remove-main', 'publish-source-remove-source', 'resume-sourc
   electron.app.setLoginItemSettings = options => { loginWrites++; assert.deepEqual(options, { openAtLogin: false }) }
   electron.app.getLoginItemSettings = () => ({ status: 'not-registered', openAtLogin: false })
   electron.dialog.showMessageBox = async options => {
-    if (cfg.cleanupUnknown && options.title === 'Crabot 已卸载') {
-      const gui = process.platform === 'darwin' ? path.resolve(process.resourcesPath, '../../..') : path.dirname(process.resourcesPath)
-      fs.writeFileSync(path.join(gui, 'not-owned-by-job.txt'), 'preserve added diagnostic', { flag: 'wx' })
-    }
     lastMessage = options.message; const code = /诊断代码：([A-Z0-9_]+)/.exec(options.detail || '')?.[1]; if (code) dialogCodes.push(code); return { response: /尚未卸载完成|删除已经开始/.test(options.message) ? 2 : 0 } }
   const childProcess = require('node:child_process'), execFile = childProcess.execFile
   childProcess.execFile = (file, args, options, callback) => {
@@ -58,39 +54,45 @@ if (['publish-source-remove-main', 'publish-source-remove-source', 'resume-sourc
   return
 }
 
-if (cfg.publicEntry) {
-  const electron = require('electron'), cp = require('node:child_process'), native = require('./bootstrap/scripts/lib/process-identity.cjs')
+// Simplified removal handoff from the public entry: the packaged GUI only writes
+// the handoff and starts the removal program stand-in; it deletes nothing. Every
+// dialog, started process and window goes to a log at once, because `app.exit`
+// emits no quit event.
+if (cfg.handoff) {
+  const electron = require('electron'), cp = require('node:child_process')
+  const event = value => fs.appendFileSync(cfg.eventsFile, JSON.stringify(value) + '\n')
+  electron.app.setLoginItemSettings = options => { event({ kind: 'login-item', options }) }
+  // The OS login item is environment here, not the logic under test.
+  electron.app.getLoginItemSettings = () => ({ status: 'not-registered', openAtLogin: false, launchItems: [] })
+  // A window of this GUI is fully loaded before anything is asked or written.
+  if (cfg.openWindow) {
+    const profile = path.join(cfg.dataDir, 'desktop-profile'), temporary = path.join(profile, 'tmp')
+    fs.mkdirSync(temporary, { recursive: true, mode: 0o700 }); app.setPath('userData', profile); app.setPath('sessionData', profile); app.setPath('temp', temporary)
+  }
+  const opened = cfg.openWindow ? app.whenReady().then(async () => {
+    const window = new electron.BrowserWindow({ show: false, webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false } })
+    window.on('closed', () => event({ kind: 'window-closed' }))
+    await window.loadURL('data:text/html,<title>Finite ordinary window</title>')
+    event({ kind: 'window-open' })
+  }).catch(error => { event({ kind: 'window-failed', message: String(error.message).slice(0, 256) }) }) : undefined
+  electron.dialog.showMessageBox = async options => {
+    await opened
+    event({ kind: 'dialog', type: options.type, title: options.title, message: options.message, detail: options.detail, buttons: options.buttons, checkboxLabel: options.checkboxLabel, checkboxChecked: options.checkboxChecked })
+    return { response: options.type === 'error' || cfg.answer === 'cancel' ? 0 : 1, checkboxChecked: false }
+  }
   const originalSpawn = cp.spawn
-  let sourceWindows = 0; app.on('browser-window-created', () => { sourceWindows++ })
-  electron.dialog.showMessageBox = async options => ({ response: options.title === '卸载 Crabot' ? 1 : 0 })
   cp.spawn = (executable, args, options) => {
     const child = originalSpawn(executable, args, options)
-    if (args.some(value => value.startsWith('--crabot-removal-host='))) {
-      if (cfg.dropHostReady) {
-        const emit = child.emit
-        child.emit = function (event, ...values) {
-          if (event === 'message' && values[0]?.kind === 'desktop_removal_host_ready') return false
-          return emit.call(this, event, ...values)
-        }
-      }
-      child.once('spawn', () => {
-        const gui = process.platform === 'darwin' ? path.resolve(path.dirname(executable), '../../..') : path.dirname(executable)
-        void send({ handoff: true, host: native.inspectProcess(child.pid), directory: path.dirname(gui), source_progress_windows: sourceWindows })
-      })
-    }
+    event({ kind: 'spawn', executable, args, detached: options?.detached, stdio: options?.stdio })
+    child.once('spawn', () => event({ kind: 'spawned', pid: child.pid }))
+    child.once('error', error => event({ kind: 'spawn-error', executable, code: error.code, message: String(error.message).slice(0, 256) }))
     return child
   }
   require('node:module').syncBuiltinESMExports()
-  if (cfg.openSourceWindow) {
-    const profile = path.join(cfg.root, 'data/desktop-profile'), temporary = path.join(profile, 'tmp')
-    fs.mkdirSync(temporary, { recursive: true, mode: 0o700 }); app.setPath('userData', profile); app.setPath('sessionData', profile); app.setPath('temp', temporary)
-    void app.whenReady().then(() => {
-      const window = new electron.BrowserWindow({ show: false, webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false } })
-      return window.loadURL('data:text/html,<title>Finite ordinary source window</title>')
-    })
-    app.on('quit', () => console.error('FINITE_SOURCE_QUIT_RESOURCES ' + JSON.stringify(process.getActiveResourcesInfo())))
-  }
-  void import(pathToFileURL(path.join(__dirname, 'full-main.js')).href).catch(() => app.exit(1))
+  // Bounds this finite actor only; no product deadline is changed.
+  const deadline = setTimeout(() => { event({ kind: 'fixture-timeout' }); app.exit(3) }, 60000)
+  app.on('will-quit', () => clearTimeout(deadline))
+  void import(pathToFileURL(path.join(__dirname, 'full-main.js')).href).catch(error => { event({ kind: 'fixture-failed', message: String(error.message).slice(0, 256) }); app.exit(1) })
   return
 }
 
