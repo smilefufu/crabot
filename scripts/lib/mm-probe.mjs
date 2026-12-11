@@ -50,6 +50,31 @@ export async function probeMmHealthy(mmPort, fetchImpl = fetch, options = {}) {
   return await probeHealthStatus(mmPort, fetchImpl, options) === 'healthy'
 }
 
+/**
+ * 探模块的完整 health：返回 { status, details } 或 null。
+ * 与 probeHealthStatus 不同，这个函数返回 details，供调用方检查具体字段（如 web_server_running）。
+ */
+export async function probeHealthDetails(port, fetchImpl = fetch, { dataDir } = {}) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null
+  try {
+    if (dataDir) {
+      const control = (await import('./runtime-control.cjs')).default
+      if (control.hasRuntimeControl(dataDir)) {
+        const body = await control.callRuntimeControl(dataDir, { target: port, source: 'cli-probe', method: 'health', params: {} }, { timeoutMs: 5000 })
+        return ['healthy', 'degraded', 'unhealthy'].includes(body?.status) ? body : null
+      }
+      if (!existsSync(join(dataDir, 'mm.pid'))) return null
+    }
+    const r = await fetchImpl(`http://127.0.0.1:${port}/health`, {
+      ...POST_OPTS,
+      signal: AbortSignal.timeout(5000),
+    })
+    if (!r.ok) return null
+    const body = await r.json()
+    return body?.success === true && ['healthy', 'degraded', 'unhealthy'].includes(body.data?.status) ? body.data : null
+  } catch { return null }
+}
+
 // Common bounded health RPC only. Callers separately decide whether a degraded
 // management process is operational; this grants no model/business admission.
 export async function probeHealthStatus(port, fetchImpl = fetch, { dataDir } = {}) {

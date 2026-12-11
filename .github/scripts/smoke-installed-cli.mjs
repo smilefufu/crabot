@@ -7,7 +7,7 @@ import path from 'node:path'
 import { tmpdir } from 'node:os'
 import { execFile } from 'node:child_process'
 import { createConnection } from 'node:net'
-import { probeMmModules } from '../../scripts/lib/mm-probe.mjs'
+import { probeMmModules, probeHealthDetails } from '../../scripts/lib/mm-probe.mjs'
 import { promisify } from 'node:util'
 import { pathToFileURL } from 'node:url'
 if (process.platform === 'win32' && process.env.GITHUB_ACTIONS !== 'true') throw new Error('Windows PATH installation smoke requires an isolated CI user')
@@ -56,10 +56,9 @@ async function checkInstalledServices() {
       for (const id of ['admin-web', 'crabot-agent', 'memory-default']) {
         const module = modules?.find(item => item.module_id === id)
         assert.equal(module?.status, 'running', id + ' has not registered')
-        const response = await fetch(`http://127.0.0.1:${module.port}/health`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(5000) })
-        const health = await response.json()
-        assert.ok(response.ok && health.success === true && ['healthy', 'degraded'].includes(health.data.status), id + ' is not ready')
-        if (id === 'admin-web') assert.equal(health.data.details?.web_server_running, true)
+        const health = await probeHealthDetails(module.port, fetch, { dataDir: data })
+        assert.ok(health && ['healthy', 'degraded'].includes(health.status), id + ' is not ready')
+        if (id === 'admin-web') assert.equal(health.details?.web_server_running, true)
       }
       const page = await fetch('http://127.0.0.1:3000/', { signal: AbortSignal.timeout(5000) })
       assert.ok(page.ok && (await page.text()).includes('<html'))
