@@ -141,7 +141,11 @@ const uninstallEntry = id => registry(uninstallRoot + '\\Crabot-' + id)
 const samePath = (a, b) => typeof a === 'string' && path.win32.isAbsolute(a) && path.win32.isAbsolute(b)
   && path.win32.resolve(a).toLowerCase() === path.win32.resolve(b).toLowerCase()
 async function install(root) {
-  await execute(installer, ['/S', '/D=' + root], { env: productEnv, windowsVerbatimArguments: true, timeout: 900000, maxBuffer: 16 * 1024 * 1024 })
+  await execute(installer, ['/S', '/D=' + root], { env: productEnv, windowsVerbatimArguments: true, timeout: 900000, maxBuffer: 16 * 1024 * 1024 }).catch(async error => {
+    const detail = [error.code !== undefined ? 'exit=' + error.code : '', String(error.stdout ?? ''), String(error.stderr ?? '')].filter(Boolean).join('\n').slice(-4000)
+    const found = (await listFiles(root).catch(() => [])).slice(0, 20).join('\n')
+    throw new Error('The installer did not finish\n' + detail + '\n' + found)
+  })
   for (const file of ['program/desktop-payload.json', 'program/gui/Crabot.exe', 'bin/crabot.exe', 'uninstall.exe']) assert.ok(await present(path.join(root, file)), 'Installer did not provide ' + file)
   return canonical(root)
 }
@@ -188,6 +192,15 @@ async function firstUse(root, { background = true, ready = false } = {}) {
     return gui.ready()
   }, 900000)
   return { gui, own, dataDir: own.dataDir, id: own.record.installation_id }
+}
+// An application that stays after the handoff holds the whole scenario: say so,
+// with what it printed and what is still on screen, instead of waiting forever.
+async function applicationExit(gui) {
+  await waitUntil('application exit', () => gui.child.exitCode !== null, 180000).catch(async () => {
+    const shown = await ps('Windows', { OwnedPids: String(gui.child.pid) }, 60000).catch(() => '')
+    throw new Error('The application did not leave after the removal was handed over\n' + gui.output.slice(-6000) + '\n' + shown)
+  })
+  await gui.exited
 }
 async function settle(root, dataDir, gui) {
   if (gui && gui.child.exitCode === null) { gui.child.kill('SIGKILL'); await gui.exited }
@@ -265,14 +278,10 @@ async function assertRemovalComplete(root, own, { programs, dataDir, before, sen
   assert.equal(await uninstallEntry(own.record.installation_id), null, 'The system uninstall entry must be gone')
   for (const file of Object.values(shortcuts)) assert.ok(await absent(file), 'OS entry left behind: ' + file)
   assert.ok(await absent(path.join(root, 'bin/crabot.exe')), 'The registered command must be removed')
-  assert.deepEqual((await listFiles(path.join(root, 'program'))).filter(relative => !runtimeLeftover(relative)), leftover, 'Unexpected program files left behind')
+  assert.deepEqual(await listFiles(path.join(root, 'program')), leftover, 'Unexpected program files left behind')
   assert.ok(programs.length > 100, 'The program inventory was not captured')
   if (before) await assertDataRetained(dataDir, before, sentinels)
 }
-// The browser/package runtime is excluded from the sealed core and prepared next
-// to it on first use, so it is never on the installer list; it stays and is
-// reported as a leftover like any other file the list does not name.
-const runtimeLeftover = relative => /^core\/\.scrapling-runtime-/.test(relative)
 const programInventory = root => listFiles(path.join(root, 'program'))
 async function missingPrograms(root, programs) {
   const left = new Set(await programInventory(root))
@@ -309,7 +318,7 @@ async function menuKeepDataAndReinstall() {
       assert.equal(Number(fact(handoff.ini, 'file_count')) + Number(fact(handoff.ini, 'dir_count')), handoff.files.length)
       await ui.waitFor('finish-clicked', 1500000)
       await waitUntil('removal state cleared', () => absent(path.join(root, removal.marker)), 900000)
-      await gui.exited
+      await applicationExit(gui)
       await assertRemovalComplete(root, first.own, { programs, dataDir, before, sentinels })
       stage('menu-removal-verified')
       // Retained-data reinstall: the same package over the same root.
@@ -406,7 +415,7 @@ async function interruptedResume() {
         return count > 0 ? count : false
       }, 180000)
       const before = await dataInventory(dataDir)
-      await gui.exited
+      await applicationExit(gui)
       const removed = await missingPrograms(root, programs)
       assert.ok(removed < programs.length, 'The removal completed before it could be interrupted')
       assert.ok(await present(path.join(root, removal.marker)), 'The unfinished state must stay')
@@ -426,7 +435,7 @@ async function interruptedResume() {
         assert.equal(Boolean(again.find('delete-data-checked')), false)
         await again.waitFor('finish-clicked', 1500000)
         await waitUntil('removal state cleared', () => absent(path.join(root, removal.marker)), 900000)
-        await resumed.exited
+        await applicationExit(resumed)
         await assertRemovalComplete(root, first.own, { programs, dataDir, before, sentinels })
         stage('resume-verified')
         return { application_menu_entry: true, removal_program_interrupted: true, partial_program_deletion: listed.length,
@@ -482,15 +491,18 @@ async function unconfirmedStopThenOccupiedFile() {
     assert.ok(resource, 'No removable program file to hold')
     const occupied = path.join(root, 'program/gui', resource)
     held = await holdFile(occupied)
+    stage('occupied-file-held')
     const occupiedUi = attendant({ OwnedPids: String(gui.child.pid), ImageLike: '*~nsu*', Root: root, MenuPid: gui.child.pid })
     try {
       const menu = await occupiedUi.waitFor(['menu-clicked', 'menu-keys-sent', 'menu-failed'], 240000)
       if (!['menu-clicked', 'menu-keys-sent'].includes(menu.event)) throw new Skipped('应用菜单项无法通过 UI 自动化触发（' + menu.reason + '）')
       const confirmed = await occupiedUi.waitFor('confirm-clicked', 300000)
       assert.equal(confirmed.title, '卸载 CRABOT', 'The second removal must be a fresh one')
+      stage('occupied-file-confirmed')
       await occupiedUi.waitFor('finish-clicked', 1500000)
       await waitUntil('removal state cleared', () => absent(path.join(root, removal.marker)), 900000)
-      await gui.exited
+      stage('occupied-file-finished')
+      await applicationExit(gui)
       const finish = occupiedUi.find('finish-clicked')
       await assertRemovalComplete(root, first.own, { programs, dataDir, before, sentinels, leftover: ['gui/' + resource] })
       stage('occupied-file-verified')

@@ -32,6 +32,7 @@ Var UninstallSummary
 Var UninstallId
 Var UninstallFileCount
 Var UninstallDirCount
+Var UninstallTreeCount
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_FUNCTION OpenCrabot
 !define MUI_FINISHPAGE_RUN_TEXT "打开 Crabot"
@@ -361,7 +362,14 @@ Function un.onInit
  RemovalCounts:
   ReadINIStr $UninstallFileCount "$INSTDIR\.desktop-removal-handoff.ini" "removal" "file_count"
   ReadINIStr $UninstallDirCount "$INSTDIR\.desktop-removal-handoff.ini" "removal" "dir_count"
+  ; A handoff written before folders were taken whole has no such line.
+  StrCpy $UninstallTreeCount 0
+  ReadINIStr $0 "$INSTDIR\.desktop-removal-handoff.ini" "removal" "tree_count"
+  ${If} $0 != ""
+    StrCpy $UninstallTreeCount $0
+  ${EndIf}
   IntOp $0 $UninstallFileCount + $UninstallDirCount
+  IntOp $0 $0 + $UninstallTreeCount
   StrCmp $0 "0" RemovalGuiWait
   IfFileExists "$INSTDIR\.desktop-removal-files.txt" RemovalGuiWait
   DetailPrint "未找到卸载清单，未做更改。"
@@ -415,8 +423,11 @@ Section "un.卸载 Crabot"
   ; The list is plain ASCII without BOM: FileRead turns bytes into characters
   ; through the system codepage, so ASCII is the only encoding every locale
   ; reads back identically, and one sequential pass replaces tens of thousands
-  ; of INI lookups. The first file_count lines are files, the rest directories.
-  IntOp $0 $UninstallFileCount + $UninstallDirCount
+  ; of INI lookups. The first file_count lines are files, the next tree_count
+  ; lines are folders taken whole, the rest directories; a folder is gone before
+  ; the directory that holds it is tried.
+  IntOp $6 $UninstallFileCount + $UninstallTreeCount
+  IntOp $0 $6 + $UninstallDirCount
   StrCpy $1 0
  RemovalLine:
   IntCmp $1 $0 RemovalListDone
@@ -433,9 +444,23 @@ Section "un.卸载 Crabot"
     ${EndIf}
   ${EndIf}
   StrCmp $2 "" RemovalLineNext
-  IntCmp $1 $UninstallFileCount RemovalLineDir RemovalLineFile RemovalLineDir
+  IntCmp $1 $UninstallFileCount RemovalLineAfterFiles RemovalLineFile RemovalLineAfterFiles
  RemovalLineFile:
   !insertmacro RemoveFile "$INSTDIR\$2"
+  Goto RemovalLineNext
+ RemovalLineAfterFiles:
+  IntCmp $1 $6 RemovalLineDir RemovalLineTree RemovalLineDir
+ RemovalLineTree:
+  ; Taken whole only where the list always writes it: a folder the product
+  ; prepared inside the core programs. Any other line is only emptied if empty.
+  StrCpy $5 $2 32
+  StrCmp $5 "program\core\.scrapling-runtime-" 0 RemovalLineDir
+  ClearErrors
+  RMDir /r "$INSTDIR\$2"
+  ${If} ${Errors}
+    IntOp $UninstallLeftovers $UninstallLeftovers + 1
+    DetailPrint "未能删除：$INSTDIR\$2"
+  ${EndIf}
   Goto RemovalLineNext
  RemovalLineDir:
   RMDir "$INSTDIR\$2"
