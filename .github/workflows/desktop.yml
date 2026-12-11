@@ -48,6 +48,24 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
+      - name: Make disposable Windows source inputs private
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable hosted runner only' }
+          $root = Get-Item -LiteralPath $env:GITHUB_WORKSPACE
+          if ($root.FullName -ne (Get-Location).Path -or ($root.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Expected the checkout directory' }
+          $acl = New-Object Security.AccessControl.DirectorySecurity
+          $acl.SetAccessRuleProtection($true, $false)
+          $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User
+          $acl.SetOwner($owner)
+          foreach ($sid in @($owner.Value, 'S-1-5-18', 'S-1-5-32-544')) {
+            $principal = New-Object Security.Principal.SecurityIdentifier($sid)
+            $rule = New-Object Security.AccessControl.FileSystemAccessRule($principal, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+            $acl.AddAccessRule($rule)
+          }
+          Set-Acl -LiteralPath $root.FullName -AclObject $acl
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
