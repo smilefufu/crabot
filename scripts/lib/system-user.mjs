@@ -3,6 +3,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
+import { verifyRootOwnedPath } from './root-protected-path.mjs'
 import { randomUUID } from 'node:crypto'
 import { systemError, validateSystemEntries, validateSystemAccount } from './system-registry.mjs'
 import { createLegacySystemConversionPermit, validateLegacySystemConversionPermit } from './system-conversion-permit.mjs'
@@ -34,16 +35,12 @@ export function systemUserCommand(entry, { node, helper, action }) {
 }
 
 function verifyRootPath(file, directory) {
-  file = path.resolve(file)
-  for (let current = file;; current = path.dirname(current)) {
-    const stat = fs.lstatSync(current)
-    if (stat.isSymbolicLink() || stat.uid !== 0 || stat.mode & 0o022 || current === file && !(directory ? stat.isDirectory() : stat.isFile())
-      || current !== file && !stat.isDirectory()) throw systemError('共享安装路径并非管理员只读：' + current + '（uid=' + stat.uid + '，mode=' + (stat.mode & 0o7777).toString(8) + '）；未执行。')
-    if (current === '/') break
+  try { return verifyRootOwnedPath(file, directory) }
+  catch (error) {
+    if (error.code === 'CRABOT_ROOT_PATH_UNVERIFIED') throw systemError(error.message)
+    throw error
   }
-  return file
 }
-
 export function verifyRootExecutable(file) { return verifyRootPath(file, false) }
 export function verifyRootDirectory(file) { return verifyRootPath(file, true) }
 

@@ -20,6 +20,15 @@ import { installStandaloneCli } from '../standalone-cli-install.mjs'
 
 const bundledNodeHash = createHash('sha256').update(readFileSync(process.execPath)).digest('hex')
 const windows = process.platform === 'win32', name = windows ? 'crabot.exe' : 'crabot'
+test('the system CLI adapter preserves its original unsafe-Root-path error after filesystem extraction', { skip: windows }, async t => {
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')
+  Object.defineProperty(process, 'platform', { value: 'linux' });t.after(() => Object.defineProperty(process, 'platform', platform))
+  t.mock.method(process, 'getuid', () => 0)
+  // Metadata-only Linux selection; the copied platform binary is never executed.
+  const f = await fixture(t), sourceRoot = await f.source('1.2.3')
+  await assert.rejects(prepareCliPayload({ sourceRoot, installRoot: f.installRoot, scope: 'system' }), { code: 'CRABOT_SYSTEM_UNVERIFIED' })
+  assert.equal(await fs.readFile(path.join(sourceRoot, 'cli.mjs'), 'utf8'), 'console.log("1.2.3")')
+})
 async function fixture(t) {
   const parent = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), 'Crabot CLI 版本 ')))
   t.after(() => fs.rm(parent, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }))
