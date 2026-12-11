@@ -236,7 +236,7 @@
 - 补上既有设计漏接线：worker task 进入 `closed` 时调用 `removeTerminalShellsByTask`，清该 task 名下终态 shell；7d GC 仍作兜底。
 - 定向验证：`workerBecameClosed` + `cleanupTerminalBackgroundForTask` 相关测试通过。未部署到本机 release 实例（实例此前已手工压库恢复）。
 
-### Harness 安全执行与资源治理（2026-12-10，开发／逐平台验收中，未提产品 PR）
+### Harness 安全执行与资源治理（2026-12-12，开发／逐平台验收中，未提产品 PR）
 
 - 目标保持：system mode 强制隔离和实际 CPU／内存／进程限额，跨用户访问为红线；user mode 默认开启，允许本人严重警告和独立认证后长期关闭、正常重启生效并持续提示。人类成果保留在本人原授权工作区。磁盘限额及存储迁移暂缓。
 - [已确认的实施计划及剩余工作量](crabot-docs/superpowers/plans/2026-12-09-harness-sandbox-approved-followups-implementation.md)记录验收条件、阻断、有效工时及外部等待。此前 254 行历史已[逐字归档](crabot-docs/research/2026-12-10-harness-sandbox-qualification-progress-history.md)，原失败、包／源码摘要、修复来源及边界保留。新独立优化记 follow-up；**完整所需链路通过前不提产品 PR**。
@@ -247,7 +247,7 @@
 | 隔离、文件和桌面 | P125 原位 Write/Read/Edit/Glob/Grep、人类读写读回、兄弟 UID 实际拒绝；有头 Scrapling 页面、本人认证 RFB 查看／键鼠、Chromium 内层保护、兄弟 Git 与持久投递 | 这些是 ARM64 原生结果；不能替代其它架构、OS 或原生应用例外的独立资格 |
 | 后端与故障恢复 | P127 两类持久材料损坏／显式修复；原 Root 生产者暂停后的连接拒绝、旧额度保留、原域退出核实后显式暖恢复及新 Git | 继续核最终发行的受影响失败分支；不得清未知账、自动重做旧业务或放宽健康期限 |
 | 同源码 Linux x64 | [run 48532437798](https://github.com/smilefufu/crabot/actions/runs/48532437798) 已通过 15 步正式安装、管理员双实例、三轮 6 次真实 Git／持久投递、内核限额、归还复用及整机重启；最终双 Core idle／工作资源零 | 原包文件协作 [48541503851](https://github.com/smilefufu/crabot/actions/runs/48541503851)、有头桌面／实际后台键鼠 [48548113634](https://github.com/smilefufu/crabot/actions/runs/48548113634) 已验；实际硬阈值、连接拒绝暖恢复 [48552839964](https://github.com/smilefufu/crabot/actions/runs/48552839964)、两类材料显式修复 [48556445872](https://github.com/smilefufu/crabot/actions/runs/48556445872) 已验；新资源池等改动后仍须最终合包回归，不代表 user mode／200 实例／真人审批完成 |
-| Linux user mode | 原设置／认证组件；普通 UID 的实际原版 OpenSandbox API、本人文件、删除及资源候选通过，无常驻 Crabot Root | 保护档位、资源控制权及产品所有权未定；个人分层稿待确认，正式默认保护／关闭恢复整链未闭合 |
+| Linux user mode | 原设置／认证组件；普通 UID 的原版 OpenSandbox API、文件及资源候选通过；新增离线受控工作的私有只读 cgroup、已查宿主控制入口不可见及额度不变实测，无常驻 Crabot Root | 保护档位、宿主／原生外部资源控制权和产品所有权未定；不外推关闭沙盒或联网，原个人分层稿未批准，正式整链未闭合 |
 | macOS user mode | VM／文件／浏览器原型及本人确认组件；原生载体真实启动、材料拒绝已验；Core 调用器新增 84 项回归及实际正常／断管退出、2 MiB 双向通过 | 正式启动所有者、客体身份／保护服务及实际业务未接；资源档位、本人实际确认、Intel 和原生外部整树限额仍待验，不以载体替代整链 |
 | Windows user mode | 原生 Job 组件基本工作、资源覆盖已验 | MXC G3 内 Node 仍报 0xc0000142；现有 ARM64 VM 停在本人登录，真实负载／回收／恢复及 x64 分别待验，不放宽原安全策略 |
 | 200 实例与动态弹性 | 共享资源账本和有限工作位准入、双实例真实借用／归还已有 | 现有注册／catalog／对象数仍为 99。候选 200 OFFSET 的 400 个默认 TCP 端口已实绑收尾；每人永久 B 仍使 200 份承诺达 212.5 GiB／52,000 PIDs。[有限位池草案](crabot-docs/superpowers/specs/2026-12-10-linux-system-elastic-slot-pools-design.md)待确认，不改生产上限、不冒称 200 在线或弹性通过 |
@@ -278,6 +278,7 @@
 - macOS 已确认方案的本人认证组件完成：原生／构建收据 16 项、Core 调用及原设置事务 80 项、编译／类型通过；实际编译 Core 两次启动固定 helper 后、送入认证之前撤权均拒绝，核实原出生退出后可复用，已取消请求不派发。只做无交互组件，未签发设置回执、未写设置；真实人类接受／取消与可信产品接线仍待验。普通进程资源实测说明 AS 是虚拟量、NPROC 按 UID、CPU 是累计时间，不能认领外部 Worker 整树硬限额。开发签名、原失败、逐项摘要与边界见[本轮记录](crabot-docs/research/2026-12-11-macos-user-native-components.md)；不激活关闭、不提产品 PR。
 - macOS [原生载体](crabot-docs/research/2026-12-11-macos-user-vm-carrier.md)及 [Core 调用器](crabot-docs/research/2026-12-11-macos-user-vm-core-carrier.md)已实现：原生四故障／七材料反例、Core 相邻 84 项通过；整理后实际 Core factory 的 1CPU／1GiB guest 再验正常 2 MiB 双向和断管退出，均核 stopped＋原程序 close＋OS 原代退出。旧 stop 不清新代、原生 failed 后不写已结束输入两项先红后绿；未知不准另开、不归还总账。两轮可重建材料已清、原盘／归档保留；未接正式启动所有者、客体认证及 Agent/MCP 业务或正式包，不提 PR。
 - main 4cbff92c 已合并（2867e1e5，无文本冲突）。861ae7dd 的 Authenticated Users 全组信任已恢复为当前 SID／SYSTEM／Administrators；规则回归先红后绿，源码准备 8 项、原生相关 17 项通过／2 项 Windows 条件跳过。CI 改为只收紧一次性 hosted checkout，实际 Windows ACL 正反例新增 Users 与 AU 两组，等待 VM 本人登录和 Windows CI 验证；不把本机规则断言算 Windows 实测。[独立核对及证据](crabot-docs/research/2026-12-11-windows-native-input-acl-main-review.md)。不部署、不提 PR；macOS 程序未改，硬件结果仍按原摘要复用。
+- Linux 个人无 Root 续验：离线工作内的自身 cgroup 写回相同值被只读拒绝，已查用户总线／systemd 私有 socket／父组路径不可见；共同池 384 MiB／96 PIDs 与实际工作 64 MiB／16 PIDs 前后保持，成果本人读回。只证明这些受控入口，不外推原生外部 CLI、关闭沙盒、联网或数据端认证；约 296 MB 自建 staging 及临时 RootlessKit 已清，VM 独立核对 Stopped。[实际边界](crabot-docs/research/2026-12-11-linux-user-root-necessity.md#第五轮受控工作能否接触宿主资源控制入口)。system 三项新生命周期设计已集中请求书面确认，未提前编码。
 - user 三外部实体组件：24 项、合组 88 项和六个实际写者崩溃窗口通过；Linux 当前编译 Core＋真实 2 Codex／1 Claude 空闲进程补验三项存在准入、第四项启动前拒绝、活着及重开记录不归还、原进程和组退出后复用、旧 ID 拒绝，最终占位零。实际共同／单实体硬上限已读回；原收尾夹具错误和全部失败保留。未接五个 Harness 创建点，Claude 实际自身沙盒／各平台资源压力／正式恢复未验，不认领产品完成。[组件与候选记录](crabot-docs/research/2026-12-11-user-external-worker-presence-component.md)，不提 PR。
 - x64 两类材料修复回执已复核：四次开机，两次精确拒绝／原字节与 inode 恢复／文档显式重试；每次修复后两轮双 Git，共 8 份持久投递、实际角色／父组限额与新租约同位复用。连接拒绝暖恢复亦通过，旧 C／租约保留至原退出核实，Root 换代后仍拒绝提前新启动，显式原停止后新任务成功。QA 的冷收据与开机 oneshot 互等问题均保留失败和最小原生红绿证据；产品门禁未变。
 - 持续清理本任务可重建的重复产物；原 P119／P122／P125 基底、必要失败材料、Windows VM／ISO 和业务 Docker 保留。本轮清理停机测试副本／介质约 322 MiB、Zig 展开目录约 414 MiB，另清理 4 个已完成且无引用的 QA 工作树净增约 153 MiB；接线对照再回收 51.16 MiB 临时工作树和 15 份已核摘要的重复日志，依赖目标与唯一证据保留，本轮宿主复查约 67 GiB 可用（72.33 GB），新阶段未造大包。P126／P127 已退休原层和包均有逐字节重建核验的持久恢复材料，详见历史；RAM 回收不计为 SSD 释放。
