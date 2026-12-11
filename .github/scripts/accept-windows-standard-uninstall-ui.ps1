@@ -2,6 +2,7 @@
  [Parameter(Mandatory=$true)][ValidateSet('Attend','Find','Folders','Hold','Registry','Windows')][string]$Mode,
  [string]$OwnedPids = '',
  [string]$ImageLike = '',
+ [string]$Root = '',
  [switch]$CheckDeleteData,
  [uint32]$MenuPid = 0,
  [string]$RegKey = '',
@@ -34,10 +35,8 @@ function Emit([string]$Name,[hashtable]$Fields) {
  foreach ($key in $Fields.Keys) { $record[$key] = $Fields[$key] }
  Write-Json $record
 }
-function Get-ProcessPath([uint32]$ProcessId) {
- $row = Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction SilentlyContinue
- if ($row) { return $row.ExecutablePath }
- return $null
+function Get-ProcessRow([uint32]$ProcessId) {
+ return Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction SilentlyContinue
 }
 if ($Mode -eq 'Folders') {
  Write-Json @{ desktop = [Environment]::GetFolderPath('Desktop'); programs = [Environment]::GetFolderPath('Programs') }
@@ -130,8 +129,12 @@ function Test-Owned([uint32]$ProcessId) {
  if ($owned.Contains($ProcessId)) { return $true }
  $key = [string]$ProcessId
  if (!$imageCache.ContainsKey($key)) {
-  $image = Get-ProcessPath $ProcessId
-  $imageCache[$key] = [bool]($image -and (Test-ImagePath $image))
+  $row = Get-ProcessRow $ProcessId
+  $ok = [bool]($row -and $row.ExecutablePath -and (Test-ImagePath $row.ExecutablePath))
+  # The removal program copies itself to TEMP with the installation root as
+  # "_?=": with a root given, only this scenario's copy counts.
+  if ($ok -and $Root -and $row.ExecutablePath -like '*~nsu*') { $ok = [bool]($row.CommandLine -and $row.CommandLine.Contains($Root)) }
+  $imageCache[$key] = $ok
  }
  return $imageCache[$key]
 }
