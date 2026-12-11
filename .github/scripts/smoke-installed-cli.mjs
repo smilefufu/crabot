@@ -52,7 +52,7 @@ async function checkInstalledServices() {
   let failure
   while (Date.now() < deadline) {
     try {
-      const modules = await probeMmModules(19000)
+      const modules = await probeMmModules(19000, fetch, { dataDir: data })
       for (const id of ['admin-web', 'crabot-agent', 'memory-default']) {
         const module = modules?.find(item => item.module_id === id)
         assert.equal(module?.status, 'running', id + ' has not registered')
