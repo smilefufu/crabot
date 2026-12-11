@@ -179,3 +179,40 @@ test('Windows source ACL lookup handles case-sensitive worker environment snapsh
   module.exports.trustedPaths(product.replace(/[\\/]$/, ''), [])
   assert.deepEqual(calls, [path.join('fixed-system-root', 'System32/WindowsPowerShell/v1.0/powershell.exe')])
 })
+
+test('a principal that may only add entries beside the native inputs is trusted; one that may change them is not', () => {
+  const module = { exports: {} }, require = createRequire(import.meta.url)
+  let script = '', environment = {}
+  vm.runInNewContext(require('node:fs').readFileSync(path.join(product, 'scripts/lib/native-build.cjs'), 'utf8'), {
+    module, process: { platform: 'win32', env: { SYSTEMROOT: 'fixed-system-root' } },
+    require: name => name === 'node:child_process' ? { execFileSync: (_command, arguments_, options) => { script = arguments_.at(-1); environment = options.env } } : require(name),
+  })
+  module.exports.trustedPaths(product.replace(/[\\/]$/, ''), [])
+  const directory = Number(environment.CRABOT_NATIVE_DIRECTORY_RIGHTS), file = Number(environment.CRABOT_NATIVE_FILE_RIGHTS)
+  // CreateFiles and CreateDirectories: on a directory they add entries only.
+  const create = 0x2 | 0x4
+  assert.equal(directory & create, 0, 'adding an entry beside the inputs does not change them')
+  assert.equal(file & create, create, 'the same bits on a file rewrite its content')
+  // Everything that can change or remove what is already there stays refused.
+  for (const right of [0x10, 0x40, 0x100, 0x10000, 0x40000, 0x80000]) assert.equal(directory & right, right, String(right))
+  assert.equal(file & 0x40, 0x40)
+  // Directories and files are each judged with their own mask, and a refusal names the rule.
+  assert.match(script, /\[IO\.Directory\]::Exists\(\$p\)/)
+  assert.match(script, /CRABOT_NATIVE_DIRECTORY_RIGHTS/)
+  assert.match(script, /CRABOT_NATIVE_FILE_RIGHTS/)
+  assert.match(script, /-band \[int\]\$w/)
+  assert.ok(script.includes('throw ("Writable native path: "+$p+" "+$r.IdentityReference.Value+" "+$r.FileSystemRights)'), 'a refusal names the path, the principal and the rights')
+})
+if (process.platform === 'win32') test('a real directory grants may only add entries; changing existing native inputs is refused', async t => {
+  const run = promisify(execFile), parent = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), 'Crabot 原生目录权限 ')))
+  t.after(() => fs.rm(parent, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }))
+  const root = path.join(parent, 'source'), inputs = path.join(root, 'crabot-native', 'src')
+  await fs.mkdir(inputs, { recursive: true }); await fs.writeFile(path.join(inputs, 'identity.cc'), 'inert')
+  const users = '*S-1-5-32-545', icacls = path.join(process.env.SystemRoot, 'System32', 'icacls.exe')
+  // Every user may add files and subfolders here, as a workspace on a data volume inherits.
+  await run(icacls, [root, '/grant', `${users}:(OI)(CI)(RX)`, `${users}:(CI)(AD)`, `${users}:(CI)(WD)`])
+  assert.doesNotThrow(() => nativeBuild.trustedPaths(root, [path.join(inputs, 'identity.cc')]))
+  // Letting the same group rewrite existing files is a real change to the inputs.
+  await run(icacls, [root, '/grant', `${users}:(OI)(CI)(W)`])
+  assert.throws(() => nativeBuild.trustedPaths(root, [path.join(inputs, 'identity.cc')]), /Writable native path: .+S-1-5-32-545/)
+})

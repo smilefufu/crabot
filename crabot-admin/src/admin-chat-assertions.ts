@@ -5,9 +5,11 @@ import { generateId } from 'crabot-shared'
 
 const AUDIENCE = 'crabot-agent'
 const PURPOSE = 'admin_chat'
+const REACTIVATION_PURPOSE = 'admin_chat_reactivation'
 const ISSUER = 'admin-web'
 const TTL_SECONDS = 60
 const CLAIM_KEYS = ['assertion_id', 'issuer_module_id', 'audience', 'purpose', 'manager_key', 'request_id', 'payload_sha256', 'issued_at', 'expires_at'] as const
+const REACTIVATION_CLAIM_KEYS = ['assertion_id', 'issuer_module_id', 'audience', 'purpose', 'manager_key', 'issued_at', 'expires_at'] as const
 
 type AssertionClaims = {
   assertion_id: string
@@ -17,6 +19,15 @@ type AssertionClaims = {
   manager_key: 'admin-web::admin-chat'
   request_id: string
   payload_sha256: string
+  issued_at: string
+  expires_at: string
+}
+type ReactivationClaims = {
+  assertion_id: string
+  issuer_module_id: typeof ISSUER
+  audience: typeof AUDIENCE
+  purpose: typeof REACTIVATION_PURPOSE
+  manager_key: 'admin-web::admin-chat'
   issued_at: string
   expires_at: string
 }
@@ -45,12 +56,22 @@ function validClaims(value: unknown): value is AssertionClaims {
     && typeof claims.expires_at === 'string' && Number.isFinite(Date.parse(claims.expires_at))
     && Date.parse(claims.issued_at) <= Date.parse(claims.expires_at)
 }
-function sign(payload: AssertionClaims, secret: string): string {
+function validReactivationClaims(value: unknown): value is ReactivationClaims {
+  if (!exactKeys(value, REACTIVATION_CLAIM_KEYS)) return false
+  const claims = value as Record<string, unknown>
+  return typeof claims.assertion_id === 'string' && claims.assertion_id.length > 0
+    && claims.issuer_module_id === ISSUER && claims.audience === AUDIENCE && claims.purpose === REACTIVATION_PURPOSE
+    && claims.manager_key === 'admin-web::admin-chat'
+    && typeof claims.issued_at === 'string' && Number.isFinite(Date.parse(claims.issued_at))
+    && typeof claims.expires_at === 'string' && Number.isFinite(Date.parse(claims.expires_at))
+    && Date.parse(claims.issued_at) <= Date.parse(claims.expires_at)
+}
+function sign(payload: AssertionClaims | ReactivationClaims, secret: string): string {
   const header = base64Url(JSON.stringify({ alg: 'HS256', typ: 'JWT' }))
   const body = base64Url(JSON.stringify(payload))
   return `${header}.${body}.${base64Url(crypto.createHmac('sha256', secret).update(`${header}.${body}`).digest())}`
 }
-function verify(token: string, secret: string): AssertionClaims | undefined {
+function verifySignature(token: string, secret: string): unknown | undefined {
   const [header, body, signature, extra] = token.split('.')
   if (!header || !body || !signature || extra) return undefined
   const parsedHeader = decodeJson(header)
@@ -59,7 +80,10 @@ function verify(token: string, secret: string): AssertionClaims | undefined {
   let actual: Buffer
   try { actual = Buffer.from(signature, 'base64url') } catch { return undefined }
   if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) return undefined
-  const claims = decodeJson(body)
+  return decodeJson(body)
+}
+function verify(token: string, secret: string): AssertionClaims | undefined {
+  const claims = verifySignature(token, secret)
   return validClaims(claims) ? claims : undefined
 }
 
@@ -88,8 +112,7 @@ export class AdminChatAssertions {
       }
       this.consumed = loaded
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
-      throw error
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
     }
   }
 
@@ -108,17 +131,48 @@ export class AdminChatAssertions {
       if (!claims || claims.manager_key !== expected.manager_key || claims.request_id !== expected.request_id || claims.payload_sha256 !== expected.payload_sha256) {
         throw new Error('invalid admin chat assertion')
       }
-      const current = this.now().getTime()
-      if (Date.parse(claims.expires_at) <= current) throw new Error('expired admin chat assertion')
-      if (this.consumed[claims.assertion_id]) throw new Error('consumed admin chat assertion')
-      this.consumed[claims.assertion_id] = claims.expires_at
-      for (const [id, expiry] of Object.entries(this.consumed)) if (Date.parse(expiry) <= current) delete this.consumed[id]
-      await fs.mkdir(this.dataDir, { recursive: true })
-      const temporary = `${this.filePath}.tmp-${generateId()}`
-      await fs.writeFile(temporary, JSON.stringify(this.consumed), { mode: 0o600 })
-      await fs.rename(temporary, this.filePath)
-      return { consumed: true, expires_at: claims.expires_at }
+      return this.markConsumed(claims.assertion_id, claims.expires_at)
     })
+  }
+
+  /** Issue and immediately consume a session reactivation assertion (no message binding). */
+  async issueAndConsumeReactivation(): Promise<{ assertion_id: string; expires_at: string }> {
+    return this.serialize(async () => {
+      const issued = this.now()
+      const expiresAt = new Date(issued.getTime() + TTL_SECONDS * 1000).toISOString()
+      const assertionId = generateId()
+      const token = sign({
+        assertion_id: assertionId,
+        issuer_module_id: ISSUER,
+        audience: AUDIENCE,
+        purpose: REACTIVATION_PURPOSE,
+        manager_key: 'admin-web::admin-chat',
+        issued_at: issued.toISOString(),
+        expires_at: expiresAt,
+      }, this.secret)
+      const claims = verifySignature(token, this.secret)
+      if (!validReactivationClaims(claims)) throw new Error('invalid admin chat reactivation assertion')
+      await this.persistConsumed(claims.assertion_id, claims.expires_at)
+      return { assertion_id: claims.assertion_id, expires_at: claims.expires_at }
+    })
+  }
+
+  private async markConsumed(assertionId: string, expiresAt: string): Promise<{ consumed: true; expires_at: string }> {
+    const current = this.now().getTime()
+    if (Date.parse(expiresAt) <= current) throw new Error('expired admin chat assertion')
+    if (this.consumed[assertionId]) throw new Error('consumed admin chat assertion')
+    await this.persistConsumed(assertionId, expiresAt)
+    return { consumed: true, expires_at: expiresAt }
+  }
+
+  private async persistConsumed(assertionId: string, expiresAt: string): Promise<void> {
+    const current = this.now().getTime()
+    this.consumed[assertionId] = expiresAt
+    for (const [id, expiry] of Object.entries(this.consumed)) if (Date.parse(expiry) <= current) delete this.consumed[id]
+    await fs.mkdir(this.dataDir, { recursive: true })
+    const temporary = `${this.filePath}.tmp-${generateId()}`
+    await fs.writeFile(temporary, JSON.stringify(this.consumed), { mode: 0o600 })
+    await fs.rename(temporary, this.filePath)
   }
 
   private async serialize<T>(action: () => Promise<T>): Promise<T> {

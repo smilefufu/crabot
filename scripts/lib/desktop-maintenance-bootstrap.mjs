@@ -2,6 +2,7 @@
 // by these maintenance entries must load without the selected Core package.
 export const desktopMaintenanceBootstrap = Object.freeze([
   'scripts/lib/cli-lock.mjs',
+  'scripts/lib/cli-path-notification.mjs',
   'scripts/lib/core-release.mjs',
   'scripts/lib/desktop-asar.mjs',
   'scripts/lib/desktop-entry.cjs',
@@ -33,6 +34,7 @@ export const desktopMaintenanceBootstrap = Object.freeze([
   'scripts/lib/desktop-removal-host.mjs',
   'scripts/lib/desktop-removal-host-cleanup.mjs',
   'scripts/lib/desktop-removal-copy-cleanup.mjs',
+  'scripts/lib/desktop-removal-pending.mjs',
   'scripts/lib/desktop-removal-proof.mjs',
   'scripts/lib/desktop-removal-programs.mjs',
   'scripts/lib/desktop-removal-record.cjs',

@@ -1,5 +1,7 @@
 // Private uninstall facts only. Neither this reader nor its digest grants
 // program execution, deletion, version selection or data-recovery authority.
+// Schema 1 is a job left by a released version; schema 2 is the simplified
+// flow, which records the installation identity alone.
 const fs = require('node:fs')
 const path = require('node:path')
 const installation = require('./desktop-installation.cjs')
@@ -21,16 +23,20 @@ function readDesktopRemoval(root) {
     fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0))
     if (version(fs.fstatSync(fd, { bigint: true })) !== version(before)) fail()
     const text = fs.readFileSync(fd, 'utf8'), record = JSON.parse(text), selected = record?.source_selection
-    if (!fields(record, ['schema_version', 'installation_id', 'operation_id', 'source_selection', 'phase', 'proof_sha256'])
-      || record.schema_version !== 1 || record.installation_id !== own.record.installation_id || !uuid(record.operation_id)
-      || !fields(selected, ['schema_version', 'version', 'gui_id', 'core_id']) || selected.schema_version !== 1
-      || typeof selected.version !== 'string' || !/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(selected.version)
-      || !uuid(selected.gui_id) || typeof selected.core_id !== 'string' || !/^[a-f0-9]{64}$/.test(selected.core_id)
-      || !['preparing', 'stopping', 'removing', 'completed'].includes(record.phase)
-      || typeof record.proof_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(record.proof_sha256)) fail()
-    const canonical = { schema_version: 1, installation_id: record.installation_id, operation_id: record.operation_id,
-      source_selection: { schema_version: 1, version: selected.version, gui_id: selected.gui_id, core_id: selected.core_id },
-      phase: record.phase, proof_sha256: record.proof_sha256 }
+    // Schema 2 is the simplified flow: the installation identity alone, with no job, pair or proof.
+    const pending = fields(record, ['schema_version', 'installation_id']) && record.schema_version === 2
+    const recognized = pending || (fields(record, ['schema_version', 'installation_id', 'operation_id', 'source_selection', 'phase', 'proof_sha256'])
+      && record.schema_version === 1 && uuid(record.operation_id)
+      && fields(selected, ['schema_version', 'version', 'gui_id', 'core_id']) && selected.schema_version === 1
+      && typeof selected.version === 'string' && /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(selected.version)
+      && uuid(selected.gui_id) && typeof selected.core_id === 'string' && /^[a-f0-9]{64}$/.test(selected.core_id)
+      && ['preparing', 'stopping', 'removing', 'completed'].includes(record.phase)
+      && typeof record.proof_sha256 === 'string' && /^[a-f0-9]{64}$/.test(record.proof_sha256))
+    if (!recognized || record.installation_id !== own.record.installation_id) fail()
+    const canonical = pending ? { schema_version: 2, installation_id: record.installation_id }
+      : { schema_version: 1, installation_id: record.installation_id, operation_id: record.operation_id,
+        source_selection: { schema_version: 1, version: selected.version, gui_id: selected.gui_id, core_id: selected.core_id },
+        phase: record.phase, proof_sha256: record.proof_sha256 }
     if (text !== JSON.stringify(canonical) + '\n' || version(fs.fstatSync(fd, { bigint: true })) !== version(before)
       || version(fs.lstatSync(file, { bigint: true })) !== version(before)
       || JSON.stringify(installation.readDesktopInstallation(own.root).record) !== JSON.stringify(own.record)) fail()

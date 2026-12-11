@@ -29,9 +29,9 @@ try {
   const probe = 'const {createRequire}=require("node:module");const path=require("node:path");const root=process.argv[1];const load=createRequire(path.join(root,"crabot-admin/package.json"));const Database=load("better-sqlite3");const db=new Database(":memory:");if(db.prepare("select 71 as answer").get().answer!==71)throw Error("native SQLite failed");db.close();const native=require(path.join(root,"scripts/lib/process-identity.cjs"));if(!native.inspectProcess(process.pid))throw Error("native identity failed");console.log(JSON.stringify({node:process.versions.node,sqlite:true,identity:true}))'
   const native = JSON.parse((await execute(node, ['-e', probe, root], { env, cwd: temporary, timeout: 30_000 })).stdout)
   assert.equal(native.node, '22.22.3'); assert.equal(native.sqlite, true); assert.equal(native.identity, true)
-  const channelProbe = `const { pathToFileURL } = await import('node:url'); const { join } = await import('node:path'); const { SlackChannel } = await import(pathToFileURL(join(process.argv[1], 'crabot-channel-slack/dist/slack-channel.js')).href); if (typeof SlackChannel !== 'function') throw new Error('packaged Slack unavailable'); console.log('packaged-slack-ready')`
-  assert.equal((await execute(node, ['--input-type=module', '-e', channelProbe, root], { env, cwd: temporary, timeout: 30000 })).stdout.trim(), 'packaged-slack-ready')
-  for (const forbidden of ['.env', '.git', 'data', 'crabot-desktop', 'crabot-admin/web/src', 'crabot-admin/test-data', 'crabot-core/src']) {
+  // Channels are installed on demand as npm plugins; none of them ships with the Core.
+  for (const forbidden of ['.env', '.git', 'data', 'crabot-desktop', 'crabot-admin/web/src', 'crabot-admin/test-data', 'crabot-core/src',
+    'crabot-channel-slack', 'crabot-channel-feishu', 'crabot-channel-telegram', 'crabot-channel-wechat', 'crabot-channel-dingtalk', 'crabot-channel-voice']) {
     await assert.rejects(fs.lstat(path.join(root, forbidden)), { code: 'ENOENT' }, forbidden)
   }
   console.log('CRABOT_STAGED_CORE ' + JSON.stringify({ platform: process.platform, arch: process.arch, version, host_node_unused: true, native_dependencies: native }))

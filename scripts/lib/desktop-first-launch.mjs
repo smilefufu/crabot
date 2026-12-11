@@ -75,10 +75,10 @@ export async function bindFirstLaunchData(programs, dataDir) {
       if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) fail()
       const bytes = await fs.readFile(command)
       if (!bytes.equals(await fs.readFile(expected))) {
-        if (programs.removal) {
+        if (programs.removal?.schema_version === 1) {
           const { proof } = await readDesktopRemovalProof(root), original = JSON.parse(proof.core.inventory).files['bin/' + name]
           if (original?.type !== 'file' || original.size !== bytes.length || original.sha256 !== hash(bytes)) fail()
-        } else if (programs.source || await present(path.join(root, 'current-release.json'))) fail()
+        } else if (programs.removal || programs.source || await present(path.join(root, 'current-release.json'))) fail()
         const temporary = command + '.tmp-' + randomUUID()
         try {
           await fs.copyFile(expected, temporary, constants.COPYFILE_EXCL)
