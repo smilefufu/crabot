@@ -31,7 +31,8 @@ code_writer 以 \`STATUS: DONE / DONE_WITH_CONCERNS / BLOCKED\` 收尾。收到 
 
 export const BUILTIN_WORKER_TOOL_HYGIENE =
   '搜索文件与检索代码内容优先使用内置 Glob / Grep 工具，不要在 Bash 中对整盘、根目录或家目录执行无界 find / grep -r。' +
-  '命令转入后台后若不再需要，及时使用 Kill 终止；等待后台命令结束时用 Output 读取或直接结束本轮，不要重复启动相同 sleep 轮询。'
+  '命令转入后台后若不再需要，及时使用 Kill 终止；等待后台命令结束时用 Output 读取或直接结束本轮，不要重复启动相同 sleep 轮询。' +
+  '启动命令前先判断是否需要人类交互：不需要交互的长任务（测试、构建、轮询）放后台并隐藏窗口——优先 run_in_background，或在 Bash 里用 `nohup <命令> >日志 2>&1 &`；不要在 Python 里用 `subprocess.Popen(..., DETACHED_PROCESS)` 起 venv 的 sys.executable（Windows 会弹出空控制台窗口）。需要人类交互/确认的命令保留前台等待。'
 
 export function assembleBuiltinWorkerPrompt(options: BuiltinWorkerPromptOptions): string {
   const parts = [BUILTIN_WORKER_PROMPT, BUILTIN_WORKER_DELEGATION_CONSTRAINT, BUILTIN_WORKER_TOOL_HYGIENE, WORKER_WORKFLOW_GUIDANCE, `默认工作目录：${options.workspaceRoot}`, guidanceCatalog('worker', { computerUse: options.computerUse })]

@@ -1,6 +1,7 @@
 // Build host only. Produces the same sealed standalone core for GUI and CLI.
 import { promises as fs, constants } from 'node:fs'
 import path from 'node:path'
+import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { execFileSync } from 'node:child_process'
 import { runBounded } from '../lib/run-bounded.mjs'
@@ -91,6 +92,22 @@ try {
         const real = path.relative(root, await fs.realpath(item)).split(path.sep).join('/')
         return resourceDirectories.has(real)
       } })
+  }
+  // Git for Windows defaults to a credential-helper selector GUI that blocks
+  // non-interactive agent git on first credential use. Pin the secure manager;
+  // only the bundled Git is affected, never the user's own Git configuration.
+  const gitConfigRelative = '.product-runtime/git/etc/gitconfig'
+  if (runtime.manifest.files[gitConfigRelative]) {
+    const gitConfigPath = path.join(output, gitConfigRelative)
+    const original = await fs.readFile(gitConfigPath, 'utf8')
+    const patched = original.replace('helper = helper-selector', 'helper = manager')
+    if (patched === original) throw new Error('Bundled git credential helper was not pinned')
+    await fs.writeFile(gitConfigPath, patched)
+    runtime.manifest.files[gitConfigRelative] = {
+      ...runtime.manifest.files[gitConfigRelative],
+      size: Buffer.byteLength(patched),
+      sha256: createHash('sha256').update(patched).digest('hex'),
+    }
   }
   await fs.copyFile(path.join(root, 'scrapling-runtime.json'), path.join(output, 'scrapling-runtime.json'))
   await fs.writeFile(path.join(output, 'product-runtime.json'), JSON.stringify({ ...runtime.manifest, version }))
