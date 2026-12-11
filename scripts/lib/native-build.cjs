@@ -6,6 +6,7 @@ const { execFileSync } = require('node:child_process')
 
 const failure = message => Object.assign(new Error(`原生组件：${message}；请先运行 crabot upgrade 完成准备。`), { code: 'CRABOT_NATIVE_PREPARATION' })
 const sha = bytes => createHash('sha256').update(bytes).digest('hex')
+const macVmSources = ['macos-user-sandbox-vm.m', 'macos-user-sandbox-vm.entitlements.plist']
 const standardDirectory = root => path.join(root, 'crabot-native/build/Release')
 const nativeFiles = () => ['crabot-native.node', process.platform === 'win32' ? 'crabot.exe' : 'crabot',
   'crabot-copy-cleanup' + (process.platform === 'win32' ? '.exe' : ''),
@@ -60,6 +61,8 @@ function nativeSignature(root, nodeVersion = process.version) {
   const files = ['scripts/build-native.mjs', 'scripts/lib/native-build.cjs', 'scripts/lib/native-probe.cjs']
   function visit(directory) {
     for (const entry of fs.readdirSync(path.join(root, directory), { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      // Optional VM inputs have their own source receipt; they cannot revoke the management base.
+      if (directory === 'crabot-native/src' && macVmSources.includes(entry.name)) continue
       const name = path.join(directory, entry.name)
       if (entry.isDirectory()) visit(name)
       else if (entry.isFile()) files.push(name)
@@ -114,5 +117,54 @@ function resolveMacUserSandboxOwner(root) {
   return program
 }
 
+function readMacVmBuildFile(file, maximum) {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+  try {
+    const stat = fs.fstatSync(fd)
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > maximum) throw Error('unqualified')
+    const bytes = Buffer.alloc(maximum + 1)
+    let length = 0, count
+    while (length < bytes.length && (count = fs.readSync(fd, bytes, length, bytes.length - length, null)) > 0) length += count
+    if (length > maximum) throw Error('unqualified')
+    return bytes.subarray(0, length)
+  } finally { fs.closeSync(fd) }
+}
+
+function resolveMacUserSandboxVm(root) {
+  if (process.platform !== 'darwin') throw failure('当前平台不支持 macOS 私有虚拟机')
+  const directory = path.dirname(resolveNative(root)), program = path.join(directory, 'crabot-user-sandbox-vm')
+  try {
+    const receipt = path.join(directory, 'macos-user-vm-build.json')
+    trustedPaths(root, [program, receipt])
+    const base = JSON.parse(readMacVmBuildFile(path.join(directory, 'native-build.json'), 8192))
+    const record = JSON.parse(readMacVmBuildFile(receipt, 1024))
+    if (!record || Object.keys(record).sort().join(',') !== 'base_signature,sha256,signature,version' || record.version !== 1
+      || !/^[0-9a-f]{64}$/.test(record.signature) || record.base_signature !== base.signature
+      || isSourceTree(root) && record.signature !== macUserSandboxVmSignature(root, base.signature)
+      || record.sha256 !== sha(readMacVmBuildFile(program, 8 * 1024 * 1024)) || !(fs.statSync(program).mode & 0o111)) throw Error('unqualified')
+    return program
+  } catch {
+    throw Object.assign(new Error('私有虚拟机运行程序来源无法核验；请重新准备所选发行的沙盒组件。'), { code: 'CRABOT_NATIVE_PREPARATION' })
+  }
+}
+
+function macUserSandboxVmSignature(root, signature) {
+  const files = macVmSources.map(name => path.join(root, 'crabot-native/src', name))
+  trustedPaths(root, files)
+  const hash = createHash('sha256').update(signature)
+  files.forEach((file, i) => hash.update(macVmSources[i]).update(readMacVmBuildFile(file, 1024 * 1024)))
+  return hash.digest('hex')
+}
+
+function writeMacUserSandboxVmReceipt(root, directory, signature, vmSignature = macUserSandboxVmSignature(root, signature)) {
+  if (process.platform !== 'darwin' || nativeSignature(root) !== signature || !nativeReady(root, directory, signature)) throw failure('虚拟机来源或基础原生构建发生变化')
+  if (macUserSandboxVmSignature(root, signature) !== vmSignature) throw failure('虚拟机构建期间输入发生变化')
+  const program = path.join(directory, 'crabot-user-sandbox-vm')
+  trustedPaths(root, [program])
+  fs.writeFileSync(path.join(directory, 'macos-user-vm-build.json'), JSON.stringify({ version: 1, base_signature: signature, signature: vmSignature,
+    sha256: sha(readMacVmBuildFile(program, 8 * 1024 * 1024)) }) + '\n', { flag: 'wx', mode: process.getuid?.() === 0 ? 0o644 : 0o600 })
+}
+
 module.exports = { failure, isSourceTree, nativeFiles, trustedPaths, nativeSignature, nativeReady,
-  standardDirectory, bootstrapDirectory, writeNativeReceipt, resolveNative, resolveMacUserSandboxOwner }
+  standardDirectory, bootstrapDirectory, writeNativeReceipt, resolveNative, resolveMacUserSandboxOwner,
+  macUserSandboxVmSignature, writeMacUserSandboxVmReceipt, resolveMacUserSandboxVm }

@@ -141,12 +141,46 @@ test('standard native receipts bind every runtime output and source/Node/compile
   nativeBuild.writeNativeReceipt(root, directory, signature)
   await verifySourceNative(root)
   if (process.platform === 'darwin') {
-    const owner = nativeBuild.resolveMacUserSandboxOwner(root), held = owner + '.unselected'
-    await fs.rename(owner, held)
-    assert.equal(nativeBuild.nativeReady(root, directory), false)
-    assert.throws(() => nativeBuild.resolveMacUserSandboxOwner(root), /crabot upgrade/)
-    await fs.rename(held, owner)
-    await verifySourceNative(root)
+    await fs.copyFile(path.join(nativeBuild.standardDirectory(product), 'crabot-user-sandbox-vm'), path.join(directory, 'crabot-user-sandbox-vm'))
+    nativeBuild.writeMacUserSandboxVmReceipt(root, directory, signature)
+    for (const resolve of [nativeBuild.resolveMacUserSandboxOwner, nativeBuild.resolveMacUserSandboxVm]) {
+      const program = resolve(root), held = program + '.unselected'
+      await fs.rename(program, held)
+      const vm = resolve === nativeBuild.resolveMacUserSandboxVm
+      assert.equal(nativeBuild.nativeReady(root, directory), vm)
+      if (vm) assert.equal(nativeBuild.resolveMacUserSandboxOwner(root), path.join(directory, 'crabot-user-sandbox-owner'))
+      assert.throws(() => resolve(root), /crabot upgrade|重新准备/)
+      await fs.rename(held, program)
+      await verifySourceNative(root)
+    }
+    const receipt = path.join(directory, 'macos-user-vm-build.json'), saved = await fs.readFile(receipt)
+    await fs.writeFile(receipt, ' '.repeat(1025) + saved)
+    assert.throws(() => nativeBuild.resolveMacUserSandboxVm(root), /重新准备/)
+    assert.equal(nativeBuild.nativeReady(root, directory), true)
+    await fs.writeFile(receipt, saved)
+    for (const value of [null, { version: 1, signature: '0'.repeat(64), sha256: '0'.repeat(64) },
+      { ...JSON.parse(saved), extra: true }]) {
+      if (value === null) await fs.rm(receipt)
+      else await fs.writeFile(receipt, JSON.stringify(value))
+      assert.equal(nativeBuild.nativeReady(root, directory), true)
+      assert.equal(nativeBuild.resolveMacUserSandboxOwner(root), path.join(directory, 'crabot-user-sandbox-owner'))
+      assert.throws(() => nativeBuild.resolveMacUserSandboxVm(root), /重新准备/)
+      await fs.writeFile(receipt, saved)
+    }
+    const program = nativeBuild.resolveMacUserSandboxVm(root), binary = await fs.readFile(program)
+    await fs.appendFile(program, '\ncorrupt')
+    assert.equal(nativeBuild.nativeReady(root, directory), true)
+    assert.throws(() => nativeBuild.resolveMacUserSandboxVm(root), /重新准备/)
+    assert.equal(nativeBuild.resolveMacUserSandboxOwner(root), path.join(directory, 'crabot-user-sandbox-owner'))
+    await fs.writeFile(program, binary)
+    assert.equal(nativeBuild.resolveMacUserSandboxVm(root), program)
+    const source = path.join(root, 'crabot-native/src/macos-user-sandbox-vm.m'), originalSource = await fs.readFile(source)
+    await fs.appendFile(source, '\n// changed VM only')
+    assert.equal(nativeBuild.nativeReady(root, directory), true)
+    assert.equal(nativeBuild.resolveMacUserSandboxOwner(root), path.join(directory, 'crabot-user-sandbox-owner'))
+    assert.throws(() => nativeBuild.resolveMacUserSandboxVm(root), /重新准备/)
+    await fs.writeFile(source, originalSource)
+    assert.equal(nativeBuild.resolveMacUserSandboxVm(root), program)
   }
   for (const electron of [true, false]) {
     const module = { exports: {} }
