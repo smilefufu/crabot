@@ -48,8 +48,8 @@ let cleaningLegacyPrograms = false
 let verifyBinding: (() => void) | undefined
 let cancelRemovalHost: (() => void) | undefined
 let uninstallRequested = process.platform === 'win32' && process.argv.includes('--uninstall')
-// A removal request raised while this instance was already open. The removal
-// program waits for the handoff; one that arrives before the entry is ready is kept.
+// A removal request raised while this instance was already open and before the
+// entry was ready: it is kept until the entry exists.
 let uninstallForwarded = false
 let requestUninstall: (() => Promise<void>) | undefined
 let pendingUninstall: Promise<void> | undefined
@@ -91,13 +91,11 @@ function uninstallInstallation(installRoot: string, entries: RemovalEntries): Pr
             ...(facts.resuming ? {} : { checkboxLabel: '同时删除应用数据（不可恢复）', checkboxChecked: false }) })
           return { confirmed: answer.response === 1, deleteData: answer.checkboxChecked }
         },
-        // Two removal programs must never delete the same list: the one that
-        // raised `--uninstall`, and the one still waiting after its request was
-        // forwarded here, each continue by themselves. Only an entry that
-        // nobody is waiting for starts a removal program here. Arguments do not
-        // reach the copy NSIS runs from TEMP, so the handoff file is the signal.
+        // The application is the one that starts the removal program, from every
+        // entry: whatever raised the request only hands it over and leaves, so
+        // exactly one program ever deletes, however long the user takes to
+        // confirm or whether an earlier request was cancelled.
         startUninstaller: async uninstaller => {
-          if (uninstallRequested || uninstallForwarded) return
           const child = spawn(uninstaller, [], { detached: true, stdio: 'ignore' })
           await once(child, 'spawn'); child.unref()
         } })
@@ -223,8 +221,8 @@ function configureProfile(root: string) {
 function claimInstance() {
   if (!app.requestSingleInstanceLock()) {
     // A removal request raised while the application is open reaches the running
-    // instance, which answers in its own time: 3 tells the removal program to
-    // wait for the handoff instead of reading this exit as a cancellation.
+    // instance, which answers in its own time and starts the removal program:
+    // 3 tells the program that raised the request that it can leave.
     bootstrapStage('instance-lock-denied'); quitting = true
     if (uninstallRequested) app.exit(3); else app.quit()
     return false
@@ -234,10 +232,11 @@ function claimInstance() {
   instanceHandlerRegistered = true
   app.on('second-instance', (_event, args) => {
     if (process.platform === 'win32' && args.includes('--uninstall')) {
-      // Raised by a removal program while this instance is open. That one
-      // waits for the handoff, so nothing is started here; a request that
-      // arrives before the entry is ready is kept until the entry exists.
-      uninstallForwarded = true; if (requestUninstall) void requestUninstall(); return
+      // Raised while this instance is open: the program that raised it leaves
+      // the removal to this instance. A request that arrives before the entry
+      // is ready is kept until the entry exists.
+      if (requestUninstall) void requestUninstall(); else uninstallForwarded = true
+      return
     }
     if (backgroundStop) {
       void dialog.showMessageBox({ type: 'info', title: 'CRABOT', message: '有实例正在退出，请稍后再启动。', buttons: ['知道了'] })
@@ -676,7 +675,7 @@ async function boot() {
       } })
     updateMenus()
   }
-  if ((uninstallRequested || uninstallForwarded) && requestUninstall) { await requestUninstall(); controller.watch(); return }
+  if ((uninstallRequested || uninstallForwarded) && requestUninstall) { uninstallForwarded = false; await requestUninstall(); controller.watch(); return }
   // Program verification belongs to installation; the visible UI now starts/reconnects the service.
   if (initialError) controller.fail(initialError)
   else {

@@ -324,21 +324,24 @@ Function un.onInit
   IfFileExists "$INSTDIR\program\gui\Crabot.exe" 0 RemovalMissing
   StrCpy $0 1
   ExecWait '"$INSTDIR\program\gui\Crabot.exe" --uninstall' $0
-  ; 3: the application was already open. The running instance asks the user in
-  ; its own time and starts a removal program itself, so this one only waits.
-  StrCmp $0 "3" RemovalForwarded
-  StrCmp $0 "0" 0 RemovalMissing
-  IfFileExists "$INSTDIR\.desktop-removal-handoff.ini" RemovalReady
-  Goto RemovalMissing
- RemovalForwarded:
-  DetailPrint "正在等待应用确认卸载…"
-  StrCpy $1 600
- RemovalForwardedWait:
-  IfFileExists "$INSTDIR\.desktop-removal-handoff.ini" RemovalReady
-  IntOp $1 $1 - 1
-  StrCmp $1 "0" RemovalMissing
-  Sleep 1000
-  Goto RemovalForwardedWait
+  ; 3: the application was already open. It asks the user in its own time and
+  ; starts the removal program itself, so the program that raised the request
+  ; only says so and leaves: one program deletes, however long the user takes.
+  StrCmp $0 "3" 0 RemovalRaised
+  DetailPrint "卸载请求已交给正在运行的 CRABOT，请在应用窗口中确认。"
+  IfSilent RemovalHandedOver
+  MessageBox MB_OK|MB_ICONINFORMATION "卸载请求已交给正在运行的 CRABOT，请在应用窗口中确认。"
+ RemovalHandedOver:
+  SetErrorLevel 0
+  Quit
+ RemovalRaised:
+  ; The application starts the removal program that deletes and exits with 0
+  ; once it has. Without a handoff the user cancelled or the stop was refused;
+  ; with a handoff and a non-zero exit it could not start that program, so the
+  ; handoff it wrote is carried out here.
+  IfFileExists "$INSTDIR\.desktop-removal-handoff.ini" 0 RemovalMissing
+  StrCmp $0 "0" 0 RemovalReady
+  Quit
  RemovalMissing:
   DetailPrint "卸载未获应用确认，或未能确认服务已停止，未做更改。"
   IfSilent RemovalCancelled
@@ -378,6 +381,18 @@ Function un.onInit
  RemovalGuiGone:
 FunctionEnd
 Section "un.卸载 Crabot"
+  ; One removal program at a time: a second one, raised while another was
+  ; already under way, would delete the same list.
+  System::Call 'kernel32::CreateMutexW(i 0, i 0, w "Local\\CrabotUninstall") p.r1 ?e'
+  Pop $0
+  ${If} $0 == 183
+    DetailPrint "另一个卸载程序已在运行，本次未做更改。"
+    IfSilent removalAlreadyRunning
+    MessageBox MB_OK|MB_ICONINFORMATION "另一个卸载程序已在运行，本次未做更改。"
+    removalAlreadyRunning:
+    SetErrorLevel 0
+    Quit
+  ${EndIf}
   StrCpy $UninstallLeftovers 0
   StrCpy $R9 "$INSTDIR\.desktop-removal-handoff.ini"
   ; The list is opened before anything is removed: a list that cannot be read
