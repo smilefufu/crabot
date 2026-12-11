@@ -113,11 +113,9 @@ before(async () => {
   await sealDesktopPayload(payload)
 }, 120000)
 after(async () => { if (root) await fs.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }) })
-for (const scenario of ['publish-source-remove-public-open-window', 'publish-source-remove-public-entry', 'publish-source-remove-public-ready-lost', 'publish-source-remove-public-unknown-copy', 'publish-source-remove-public-core-missing', 'publish-source-remove-windows-entry', 'valid', 'node-parent', 'unexpected-source-args', 'changed-copy', 'other-installation', 'publish-close', 'publish-cancel', 'publish-module', 'publish-damaged', 'publish-lost-reply', 'publish-replaced-record', 'publish-live', 'publish-cancel-lost', 'publish-stop', 'publish-stop-wrong-root', 'publish-stop-lost', 'publish-stop-retry', 'publish-stop-lost-retry', 'publish-inherited-cwd', 'publish-source-verifier', 'publish-source-exit', 'publish-source-retry', 'publish-source-late-exit', 'publish-source-ignore', 'publish-source-disconnect', 'resume-valid', 'resume-core-missing', 'resume-wrong-operation', 'resume-changed-copy', 'resume-source-changed', 'resume-lease-cancel', 'resume-lease-stopping', 'resume-lease-removing', 'resume-lease-completed', 'resume-lease-core-missing', 'resume-lease-wrong-operation', 'resume-lease-busy', 'resume-lease-source-exit', 'publish-source-remove', 'publish-source-remove-main', 'publish-source-remove-source', 'resume-source-remove-main', 'publish-source-remove-operation', 'publish-source-remove-cancel-retry', 'publish-source-remove-mac-login', 'publish-source-remove-complete', 'publish-source-remove-windows-uninstall', 'publish-source-remove-retry', 'resume-lease-source-remove', 'publish-source-remove-retry-delayed']) test('actual protected initial removal frame: ' + scenario, { skip: !supported || process.platform === 'linux' && scenario !== 'publish-source-remove-source' || ['publish-source-remove-mac-login', 'publish-source-remove-operation', 'publish-source-remove-main'].includes(scenario) && process.platform !== 'darwin' || ['publish-source-remove-windows-uninstall', 'publish-source-remove-windows-entry'].includes(scenario) && process.platform !== 'win32', timeout: scenario.includes('source-remove') ? 180000 : 60000 }, async t => {
-  const publicEntry = ['publish-source-remove-public-open-window', 'publish-source-remove-public-entry', 'publish-source-remove-public-ready-lost', 'publish-source-remove-public-unknown-copy', 'publish-source-remove-public-core-missing', 'publish-source-remove-windows-entry'].includes(scenario)
+for (const scenario of ['valid', 'node-parent', 'unexpected-source-args', 'changed-copy', 'other-installation', 'publish-close', 'publish-cancel', 'publish-module', 'publish-damaged', 'publish-lost-reply', 'publish-replaced-record', 'publish-live', 'publish-cancel-lost', 'publish-stop', 'publish-stop-wrong-root', 'publish-stop-lost', 'publish-stop-retry', 'publish-stop-lost-retry', 'publish-inherited-cwd', 'publish-source-verifier', 'publish-source-exit', 'publish-source-retry', 'publish-source-late-exit', 'publish-source-ignore', 'publish-source-disconnect', 'resume-valid', 'resume-core-missing', 'resume-wrong-operation', 'resume-changed-copy', 'resume-source-changed', 'resume-lease-cancel', 'resume-lease-stopping', 'resume-lease-removing', 'resume-lease-completed', 'resume-lease-core-missing', 'resume-lease-wrong-operation', 'resume-lease-busy', 'resume-lease-source-exit', 'publish-source-remove', 'publish-source-remove-main', 'publish-source-remove-source', 'resume-source-remove-main', 'publish-source-remove-operation', 'publish-source-remove-cancel-retry', 'publish-source-remove-mac-login', 'publish-source-remove-complete', 'publish-source-remove-windows-uninstall', 'publish-source-remove-retry', 'resume-lease-source-remove', 'publish-source-remove-retry-delayed']) test('actual protected initial removal frame: ' + scenario, { skip: !supported || process.platform === 'linux' && scenario !== 'publish-source-remove-source' || ['publish-source-remove-mac-login', 'publish-source-remove-operation', 'publish-source-remove-main'].includes(scenario) && process.platform !== 'darwin' || scenario === 'publish-source-remove-windows-uninstall' && process.platform !== 'win32', timeout: scenario.includes('source-remove') ? 180000 : 60000 }, async t => {
   let mode = scenario
-  if (publicEntry) mode = 'publish-source-remove-source'
-  else if (scenario.endsWith('-delayed')) mode = scenario.slice(0, -8)
+  if (scenario.endsWith('-delayed')) mode = scenario.slice(0, -8)
   const area = await fs.mkdtemp(path.join(root, 'case-'))
   const cancelled = ['publish-cancel', 'publish-cancel-lost', 'publish-stop', 'publish-stop-retry', 'publish-stop-lost-retry', 'publish-source-exit', 'publish-source-retry', 'publish-source-late-exit', 'publish-source-verifier', 'resume-lease-cancel'].includes(mode)
   if (mode === 'publish-source-remove-complete') {
@@ -160,21 +158,9 @@ for (const scenario of ['publish-source-remove-public-open-window', 'publish-sou
     const record = readInstanceRuntime(own.dataDir)
     await fs.writeFile(path.join(own.dataDir, 'instance-runtime.json'), JSON.stringify({ ...record, install_root: area }) + '\n')
   }
-  const operationId = randomUUID(), cfg = { root: own.root, operationId, mode, publicEntry, openSourceWindow: scenario === 'publish-source-remove-public-open-window', dropHostReady: scenario === 'publish-source-remove-public-ready-lost', cleanupUnknown: scenario === 'publish-source-remove-public-unknown-copy', resultFile: path.join(area, 'host-result.json'), stageFile: path.join(area, 'host-stage.json'), removalPinDelayMs: scenario.endsWith('-delayed') ? 3000 : 0 }
+  const operationId = randomUUID(), cfg = { root: own.root, operationId, mode, resultFile: path.join(area, 'host-result.json'), stageFile: path.join(area, 'host-stage.json'), removalPinDelayMs: scenario.endsWith('-delayed') ? 3000 : 0 }
   if (mode === 'other-installation') cfg.inspectRoot = (await commitDesktopInstallation(await prepareDesktopInstallation({ payload, installRoot: path.join(area, 'other') }))).root
   await fs.writeFile(path.join(own.dataDir, 'preserved-user-file'), 'user bytes')
-  if (publicEntry && scenario !== 'publish-source-remove-windows-entry') {
-    const { captureDesktopRemovalProof } = await import('../../scripts/lib/desktop-removal-proof.mjs')
-    const { privateJson } = await import('../../scripts/lib/desktop-preparation-files.mjs')
-    const proof = await captureDesktopRemovalProof(own.root, operationId), job = path.join(own.root, 'app/removals', operationId)
-    management.ensurePrivateDataRoot(path.dirname(job)); management.ensurePrivateDataRoot(job)
-    if (process.platform === 'win32') assert.equal(identity.isPrivateDirectory(job), true)
-    await privateJson(path.join(job, 'proof.json'), proof)
-    await privateJson(path.join(own.root, '.desktop-removal.json'), { schema_version: 1, installation_id: own.record.installation_id,
-      operation_id: operationId, source_selection: own.selection, phase: 'preparing',
-      proof_sha256: (await import('node:crypto')).createHash('sha256').update(JSON.stringify(proof) + '\n').digest('hex') })
-  }
-  if (scenario === 'publish-source-remove-public-core-missing') await fs.rm(own.coreRoot, { recursive: true })
   const config = path.join(area, 'control.json'); await fs.writeFile(config, JSON.stringify(cfg))
   const env = { ...process.env, CRABOT_REMOVAL_FRAME_CONFIG: config }
   if (['publish-source-remove-main', 'publish-source-remove-source', 'resume-source-remove-main'].includes(mode)) {
@@ -185,7 +171,7 @@ for (const scenario of ['publish-source-remove-public-open-window', 'publish-sou
     if (process.platform === 'win32') for (const directory of [env.APPDATA, env.LOCALAPPDATA]) await fs.mkdir(directory, { recursive: true, mode: 0o700 })
   }
   for (const key of ['ELECTRON_RUN_AS_NODE', 'NODE_OPTIONS', 'NODE_PATH', 'DATA_DIR', 'CRABOT_HOME', 'CRABOT_DEV', 'CRABOT_PORT_OFFSET']) delete env[key]
-  const args = mode === 'publish-source-remove-windows-uninstall' || scenario === 'publish-source-remove-windows-entry' ? ['--uninstall'] : ['--background', ...(mode === 'unexpected-source-args' ? ['--unexpected-maintenance-source'] : [])]
+  const args = mode === 'publish-source-remove-windows-uninstall' ? ['--uninstall'] : ['--background', ...(mode === 'unexpected-source-args' ? ['--unexpected-maintenance-source'] : [])]
   const direct = mode === 'node-parent' ? await prepareDesktopRemovalGui({ installRoot: own.root, operationId }) : undefined
   t.after(async () => { if (direct) await fs.rm(direct.directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }) })
   const child = spawn(direct?.executable || own.executable, direct ? ['--fixture-removal-host'] : args, { env, cwd: direct?.directory ?? (sourceExitMode ? own.guiRoot : undefined), stdio: ['ignore', 'pipe', 'pipe', 'ipc'] }), exited = once(child, 'exit')
@@ -215,7 +201,7 @@ for (const scenario of ['publish-source-remove-public-open-window', 'publish-sou
       }))
       await new Promise(resolve => setTimeout(resolve, 100))
     }
-    if (scenario === 'publish-source-remove-public-entry' || linuxSource) {
+    if (linuxSource) {
       const cleanupDeadline = Date.now() + 10000
       while (await fs.lstat(directory).catch(error => { if (error.code === 'ENOENT') return null; throw error })) {
         if (process.platform === 'win32' && Date.now() >= cleanupDeadline) {
@@ -231,10 +217,6 @@ for (const scenario of ['publish-source-remove-public-open-window', 'publish-sou
         if (Date.now() >= cleanupDeadline) assert.fail('The exited source left its completed private maintenance copy behind')
         await new Promise(resolve => setTimeout(resolve, 100))
       }
-    }
-    if (scenario === 'publish-source-remove-public-unknown-copy') {
-      assert.equal(await fs.readFile(path.join(directory, 'gui/not-owned-by-job.txt'), 'utf8'), 'preserve added diagnostic')
-      await assert.rejects(fs.lstat(path.join(directory, 'cleanup' + (process.platform === 'win32' ? '.exe' : ''))), { code: 'ENOENT' })
     }
     result = JSON.parse(await fs.readFile(cfg.resultFile, 'utf8'))
     if (linuxSource) result.diagnostic = { failure: await fs.readFile(cfg.stageFile, 'utf8').catch(() => null), references: await fs.readFile(cfg.stageFile + '.references', 'utf8').catch(() => null) }
@@ -282,7 +264,6 @@ for (const scenario of ['publish-source-remove-public-open-window', 'publish-sou
   if (['publish-source-remove-complete', 'publish-source-remove-operation', 'publish-source-remove-main', 'publish-source-remove-source', 'resume-source-remove-main'].includes(mode)) assert.equal(result.completionVerified, true)
   if (!linuxSource && ['publish-source-remove-main', 'publish-source-remove-source', 'resume-source-remove-main'].includes(mode)) { assert.equal(result.actual_main, true); assert.equal(result.actual_progress_windows, 1); assert.equal(result.os_api_mocked, true); assert.equal(result.login_writes, process.platform === 'darwin' ? 1 : 0); assert.equal(result.registration_calls, process.platform === 'darwin' ? 1 : 0); assert.equal(result.message, '应用已卸载，数据已保留。') }
   if (mode === 'publish-cancel') assert.equal(result.private_copy_removed, true)
-  if (scenario === 'publish-source-remove-public-core-missing') assert.equal(result.core_initially_missing, true)
   if (mode === 'publish-source-remove-source') { assert.equal(result.actual_source, true); if (!linuxSource) assert.deepEqual(result.dialog_codes, [], JSON.stringify(result)); else { assert.equal(result.actual_node_entry, true); assert.equal(result.polkit_transport_fixture, true) } }
   if (mode === 'publish-source-remove-windows-uninstall') assert.equal(result.windowsUninstallEntryRemoved, true)
   if (mode === 'publish-source-remove-mac-login') { assert.equal(result.macLoginCleaned, true); assert.equal(result.macLoginApiMocked, true) }
@@ -299,6 +280,191 @@ for (const scenario of ['publish-source-remove-public-open-window', 'publish-sou
     assert.equal(finiteOutput.split('FIXTURE_SHUTDOWN ').length - 1, 1); assert.equal(readInstanceRuntime(own.dataDir), null)
     assert.equal(inspectInstance(own.dataDir).state, 'stopped'); assert.equal(result.stopApplied, true)
   }
+  await fs.rm(area, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
+})
+
+// The simplified removal from the public entry of a really packaged GUI: the GUI
+// stops the service, releases its OS entries, writes the handoff and starts the
+// standard removal program. It deletes no program file itself. These start
+// entries exit after reporting; the in-app menu entry, which keeps a running GUI,
+// needs the ordinary main window and is left to the real Windows acceptance
+// (verify-standard-uninstall.mjs).
+// `publish-source-remove-public-` remains the prefix desktop-installer-profile-probe.yml selects.
+const guiResources = process.platform === 'darwin' ? 'Crabot.app/Contents/Resources' : 'resources'
+// Path, size and modification time of every file below a directory, in a stable order.
+const filesBelow = async (directory, prefix = '', skip = () => false) => (await Promise.all((await fs.readdir(directory)).sort().filter(name => !skip(prefix + name)).map(async name => {
+  const file = path.join(directory, name), stat = await fs.lstat(file)
+  return stat.isDirectory() ? filesBelow(file, prefix + name + '/', skip) : [[prefix + name, stat.size, String(stat.mtimeNs)]]
+}))).flat()
+const snapshot = async (directory, skip) => (await filesBelow(directory, '', skip)).map(([name, size, time]) => `${name}:${size}:${time}`)
+const optional = file => fs.readFile(file).catch(error => { if (error.code === 'ENOENT') return null; throw error })
+const readLog = async file => String(await optional(file) ?? '').split('\n').filter(Boolean).map(line => JSON.parse(line))
+const samePath = (a, b) => process.platform === 'win32' ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b)
+const keyValue = text => Object.fromEntries(String(text).trim().split(/\r?\n/).filter(line => line.includes('=')).map(line => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]))
+// What the handoff itself writes, what the stand-in records; the GUI's own profile and the lifecycle lock its normal stop takes.
+const handoffWrites = name => ['.desktop-removal.json', '.desktop-removal-files.txt', '.desktop-removal-handoff.ini', 'uninstall.exe.part', 'uninstall.exe.started', 'data/desktop-profile', 'data/cli.lock'].includes(name)
+const guiOwn = name => ['desktop-profile', 'cli.lock'].includes(name)
+
+// A fixed-layout installation as the installer and first use leave it, built
+// from the sealed payload, together with the state the scenario starts from.
+async function handoffInstallation(area, option) {
+  const { privateJson } = await import('../../scripts/lib/desktop-preparation-files.mjs')
+  const installRoot = management.ensurePrivateDataRoot(path.join(area, 'installation')), dataDir = management.ensurePrivateDataRoot(path.join(installRoot, 'data'))
+  const launcher = process.platform === 'win32' ? 'crabot.exe' : 'crabot', program = path.join(installRoot, 'program'), bin = path.join(installRoot, 'bin')
+  for (const directory of [program, bin]) await fs.mkdir(directory, { mode: 0o700 })
+  for (const name of ['gui', 'core']) await fs.cp(path.join(payload, name), path.join(program, name), { recursive: true, verbatimSymlinks: true, mode: constants.COPYFILE_FICLONE })
+  await fs.copyFile(path.join(payload, 'desktop-payload.json'), path.join(program, 'desktop-payload.json'))
+  await fs.copyFile(path.join(program, 'core/bin', launcher), path.join(bin, launcher))
+  const stat = await fs.lstat(installRoot, { bigint: true }), installationId = randomUUID()
+  await privateJson(path.join(installRoot, 'desktop-installation.json'), { schema_version: 1, installation_id: installationId, owner: identity.inspectProcess(process.pid).owner,
+    install_root: installRoot, root_identity: { dev: String(stat.dev), ino: String(stat.ino) }, paths: { app: 'program/gui', core: 'program/core', data: 'data', bin: 'bin' } })
+  await fs.writeFile(path.join(dataDir, 'preserved-user-file'), 'user bytes')
+  const fence = path.join(installRoot, '.desktop-removal.json'), handoff = path.join(installRoot, '.desktop-removal-handoff.ini'), list = path.join(installRoot, '.desktop-removal-files.txt'), uninstaller = path.join(installRoot, 'uninstall.exe')
+  if (option.recorded) await privateJson(fence, { schema_version: 1, installation_id: installationId, operation_id: randomUUID(),
+    source_selection: JSON.parse(await fs.readFile(path.join(program, 'gui', guiResources, 'desktop-release.json'), 'utf8')), phase: 'stopping', proof_sha256: 'f'.repeat(64) })
+  if (option.interrupted) {
+    // What the earlier attempt wrote down; this GUI could not make it up again.
+    await fs.writeFile(handoff, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(['[removal]', `installation_id=${installationId}`, 'gui_pid=1', 'delete_data=1', `data_dir=${dataDir}`,
+      'start_menu_link=0', 'desktop_link=0', 'file_count=1', 'dir_count=1'].join('\r\n') + '\r\n', 'utf16le')]), { mode: 0o600 })
+    await fs.writeFile(list, 'program\\core\\program.mjs\r\nprogram\\core\r\n', { mode: 0o600 })
+    await privateJson(fence, { schema_version: 2, installation_id: installationId })
+    for (const name of ['core-files.json', 'core-release.json', 'desktop-host.json']) await fs.rm(path.join(program, 'core', name))
+    await fs.rm(path.join(program, 'desktop-payload.json'))
+  }
+  // The removal program stand-in. Windows starts a real image only, so the native
+  // launcher copy stands in and exits at once; macOS runs a script that records
+  // how it was started, published in one piece.
+  if (!option.missing) {
+    if (process.platform === 'win32') await fs.copyFile(path.join(bin, launcher), uninstaller)
+    else await fs.writeFile(uninstaller, '#!/bin/sh\n{ echo "pid=$$"; echo "cwd=$(pwd)"; echo "argc=$#"; for argument in "$@"; do echo "arg=$argument"; done; } > "$0.part"\nmv -f "$0.part" "$0.started"\nexit 0\n', { mode: 0o755 })
+  }
+  // Everything the installer wrote, by path relative to the installation root as the list names it: the program tree, plus the command entry as the Windows installer names it.
+  const files = [...(await filesBelow(program)).map(([name]) => 'program\\' + name.split('/').join('\\')), 'bin\\crabot.exe'].sort()
+  const directories = [...new Set(files.flatMap(file => { const parts = file.split('\\'); return parts.slice(1).map((_part, depth) => parts.slice(0, depth + 1).join('\\')) }))]
+  directories.sort((a, b) => b.split('\\').length - a.split('\\').length || (a < b ? -1 : 1))
+  return { installRoot, dataDir, fence, handoff, list, uninstaller, installationId, files, directories,
+    installation: await snapshot(installRoot, handoffWrites), data: await snapshot(dataDir, guiOwn),
+    fenceBefore: await optional(fence), handoffBefore: await optional(handoff), listBefore: await optional(list) }
+}
+
+// The packaged GUI, started the way this scenario enters the removal, and what it left behind.
+async function runHandoffGui(t, own, option) {
+  const area = path.dirname(own.installRoot), events = path.join(area, 'events.jsonl'), config = path.join(area, 'control.json')
+  await fs.writeFile(config, JSON.stringify({ handoff: true, root: own.installRoot, eventsFile: events, dataDir: own.dataDir, openWindow: !!option.openWindow, answer: option.cancel ? 'cancel' : 'confirm' }))
+  const home = path.join(area, 'private-home'); await fs.mkdir(home, { mode: 0o700 })
+  const env = { ...process.env, CRABOT_REMOVAL_FRAME_CONFIG: config, HOME: home, USERPROFILE: home,
+    APPDATA: path.join(home, 'Roaming'), LOCALAPPDATA: path.join(home, 'Local'), XDG_CONFIG_HOME: path.join(home, '.config') }
+  if (process.platform === 'win32') for (const directory of [env.APPDATA, env.LOCALAPPDATA]) await fs.mkdir(directory, { recursive: true, mode: 0o700 })
+  for (const key of ['ELECTRON_RUN_AS_NODE', 'NODE_OPTIONS', 'NODE_PATH', 'DATA_DIR', 'CRABOT_HOME', 'CRABOT_DEV', 'CRABOT_PORT_OFFSET']) delete env[key]
+  const child = spawn(path.join(own.installRoot, 'program/gui', process.platform === 'darwin' ? 'Crabot.app/Contents/MacOS/Crabot' : 'Crabot.exe'), option.start ? ['--uninstall'] : ['--background'],
+    { env, cwd: area, stdio: ['ignore', 'pipe', 'pipe'] }), exited = once(child, 'exit')
+  let output = ''; for (const stream of [child.stdout, child.stderr]) stream.on('data', bytes => { output = (output + bytes.toString()).slice(-8000) })
+  const peer = identity.inspectProcess(child.pid)
+  t.after(() => { if (child.exitCode === null && child.signalCode === null && identity.sameProcess(peer, identity.inspectProcess(child.pid))) child.kill('SIGKILL') })
+  const [code, signal] = await exited
+  const log = await readLog(events), bootstrap = await readLog(path.join(own.dataDir, 'desktop-profile/bootstrap.log'))
+  return { pid: child.pid, code, signal, log, bootstrap, dialogs: log.filter(item => item.kind === 'dialog'), spawns: log.filter(item => item.kind === 'spawn'),
+    report: (extra = {}) => JSON.stringify({ code, signal, log, bootstrap, output, ...extra }) }
+}
+
+// Nothing is handed over: no file is written, nothing is started, the service stop never runs.
+async function assertNotHandedOver(own, gui, option) {
+  const { dialogs: [answer], spawns, bootstrap, report } = gui
+  for (const file of [own.handoff, own.list]) await assert.rejects(fs.lstat(file), { code: 'ENOENT' }, report())
+  assert.deepEqual(await optional(own.fence), own.fenceBefore, report())
+  assert.deepEqual(spawns, [], report())
+  await assert.rejects(fs.lstat(path.join(own.dataDir, 'cli.lock')), { code: 'ENOENT' }, 'the stop never ran')
+  assert.equal(bootstrap.some(item => ['uninstall-handed-off', 'uninstall-not-started'].includes(item.phase)), !!option.missing, report())
+  if (!option.missing) {
+    assert.deepEqual([answer.type, answer.title, answer.buttons, answer.checkboxLabel, answer.checkboxChecked], ['question', '继续卸载', ['取消', '继续卸载'], '同时删除应用数据（不可恢复）', false], report())
+    return
+  }
+  await assert.rejects(fs.lstat(own.uninstaller), { code: 'ENOENT' }, 'the removal program is missing')
+  assert.deepEqual([answer.type, answer.title, answer.message], ['error', '尚未卸载', '未做任何更改，CRABOT 仍可正常使用。'], report())
+  assert.equal(answer.detail, '缺少卸载程序。请重新运行安装包修复后再卸载。\n用户数据已保留。', report())
+  assert.deepEqual(bootstrap.filter(item => item.phase === 'uninstall-not-started').map(item => [item.code, item.detail]),
+    [['CRABOT_DESKTOP_INSTALLATION', '[checked] 缺少卸载程序。请重新运行安装包修复后再卸载。']], report())
+}
+
+// Started detached and without any argument. The macOS stand-in records its own
+// start; the Windows launcher copy cannot, so the started process is the evidence.
+async function assertRemovalProgramStarted(own, gui, area) {
+  const { spawns, log, report } = gui
+  assert.equal(spawns.length, 1, report()); assert.ok(samePath(spawns[0].executable, own.uninstaller), report())
+  assert.deepEqual([spawns[0].args, spawns[0].detached, spawns[0].stdio], [[], true, 'ignore'])
+  const started = log.filter(item => item.kind === 'spawned'); assert.equal(started.length, 1, report())
+  if (process.platform === 'win32') return
+  const deadline = Date.now() + 10000; let text
+  while (!(text = await optional(own.uninstaller + '.started')) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50))
+  const record = keyValue(text ?? ''); assert.equal(record.pid, String(started[0].pid), report({ record }))
+  assert.deepEqual([record.argc, record.cwd, Object.keys(record).filter(key => key === 'arg')], ['0', area, []], report({ record }))
+}
+
+// The facts and the list, exactly as the standard removal program reads them back.
+async function assertHandoffFiles(own, gui) {
+  const { pid, report } = gui
+  // Printable ASCII, every line ending with CRLF: the installer's own program paths, files then deepest directory first.
+  assert.equal(await fs.readFile(own.list, 'ascii'), [...own.files, ...own.directories].map(line => line + '\r\n').join(''), report())
+  const bytes = await fs.readFile(own.handoff); assert.deepEqual([...bytes.subarray(0, 2)], [0xff, 0xfe], 'UTF-16LE with a byte order mark')
+  const text = bytes.subarray(2).toString('utf16le'), facts = keyValue(text)
+  assert.ok(text.startsWith('[removal]\r\n') && text.endsWith('\r\n'), 'the facts section alone, every line ending with CRLF')
+  assert.deepEqual(Object.keys(facts), ['installation_id', 'gui_pid', 'delete_data', 'data_dir', 'start_menu_link', 'desktop_link', 'file_count', 'dir_count'], report({ facts }))
+  assert.deepEqual([facts.installation_id, facts.gui_pid, facts.delete_data, facts.start_menu_link, facts.desktop_link, facts.file_count, facts.dir_count],
+    [own.installationId, String(pid), '0', '0', '0', String(own.files.length), String(own.directories.length)], report({ facts }))
+  assert.ok(samePath(facts.data_dir, own.dataDir), report({ facts }))
+}
+
+// Confirmed: the question that was asked, the state that was written and the removal program that was started.
+async function assertHandedOver(own, gui, option, area) {
+  const { dialogs: [answer], spawns, bootstrap, report } = gui
+  assert.deepEqual([answer.type, answer.buttons], ['question', ['取消', option.start ? '卸载' : '继续卸载']], report())
+  assert.equal(answer.title, option.start ? '卸载 CRABOT' : '继续卸载', report())
+  assert.equal(answer.message, option.start ? '卸载 CRABOT，并保留数据？' : '上次卸载尚未完成，现在继续？', report())
+  // The data box is offered, unchecked, unless an earlier handoff already fixed the scope.
+  assert.equal(answer.checkboxLabel, option.interrupted ? undefined : '同时删除应用数据（不可恢复）', report())
+  assert.equal(answer.checkboxChecked, option.interrupted ? undefined : false, report())
+  const located = /程序位置：(.*)\n数据位置：(.*)\n/.exec(answer.detail)
+  assert.ok(located && samePath(located[1], own.installRoot) && samePath(located[2], own.dataDir), report())
+  // An unfinished state is written once, as the installation identity alone; an earlier one is kept as it is.
+  assert.equal(await fs.readFile(own.fence, 'utf8'), option.start ? JSON.stringify({ schema_version: 2, installation_id: own.installationId }) + '\n' : own.fenceBefore.toString('utf8'), report())
+  // The removal program that raised `--uninstall` waits for this GUI and continues by itself; every other entry starts one.
+  if (option.start) assert.deepEqual(spawns, [], report())
+  else await assertRemovalProgramStarted(own, gui, area)
+  assert.deepEqual(bootstrap.filter(item => item.phase === 'uninstall-handed-off').map(item => item.detail), ['retained=0'], report())
+  if (option.interrupted) {
+    // Used again as it is, although nothing it was made from can still be read.
+    assert.deepEqual(await fs.readFile(own.handoff), own.handoffBefore, report()); assert.deepEqual(await fs.readFile(own.list), own.listBefore, report())
+  } else await assertHandoffFiles(own, gui)
+  // The same normal stop as `crabot stop` ran under the lifecycle lock.
+  assert.equal((await fs.lstat(path.join(own.dataDir, 'cli.lock'))).isFile(), true, report())
+}
+for (const [scenario, option] of Object.entries({
+  // Windows alone has the start entry the removal program raises; nothing is unfinished yet.
+  'publish-source-remove-public-handoff-entry': { start: true },
+  // An unfinished removal left by a released version recorded no handoff yet.
+  'publish-source-remove-public-handoff-unfinished': { recorded: true },
+  'publish-source-remove-public-handoff-unfinished-window': { recorded: true, openWindow: true },
+  // Interrupted after its handoff: the lists that handoff was made from are gone.
+  'publish-source-remove-public-handoff-resume': { interrupted: true },
+  'publish-source-remove-public-handoff-missing-uninstaller': { recorded: true, missing: true },
+  'publish-source-remove-public-handoff-cancel': { recorded: true, cancel: true },
+})) test('actual protected removal handoff: ' + scenario, { skip: !supported || process.platform === 'linux' || !!option.start && process.platform !== 'win32', timeout: 120000 }, async t => {
+  const area = await fs.mkdtemp(path.join(root, 'handoff-')), own = await handoffInstallation(area, option), gui = await runHandoffGui(t, own, option)
+  const { code, signal, dialogs, log, bootstrap, report } = gui
+  assert.equal(signal, null, report()); assert.equal(code, 0, report())
+  assert.deepEqual(log.filter(item => ['spawn-error', 'fixture-timeout', 'fixture-failed', 'window-failed', 'login-item'].includes(item.kind)), [], report())
+  assert.ok(bootstrap.some(item => item.phase === 'instance-lock-acquired'), report())
+  assert.equal(dialogs.length, 1, report())
+  if (option.missing || option.cancel) await assertNotHandedOver(own, gui, option)
+  else await assertHandedOver(own, gui, option, area)
+  if (option.openWindow) {
+    // The window was open before anything was asked, and is gone with the GUI.
+    assert.ok(log.findIndex(item => item.kind === 'window-open') < log.findIndex(item => item.kind === 'dialog'), report())
+    assert.equal(log.filter(item => item.kind === 'window-closed').length, 1, report())
+  }
+  // The GUI deleted or changed no program file, and touched no user data.
+  assert.deepEqual(await snapshot(own.installRoot, handoffWrites), own.installation, report())
+  assert.deepEqual(await snapshot(own.dataDir, guiOwn), own.data, report())
   await fs.rm(area, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
 })
 
