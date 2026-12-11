@@ -3,7 +3,7 @@
 // does that after this GUI exits, from the handoff written here.
 import { existsSync, promises as fs } from 'node:fs'
 import path from 'node:path'
-import { assertRemovalDataTarget, removalHandoffName, removalHandoffText, removalProgramFiles } from './removal-plan.js'
+import { assertRemovalDataTarget, removalFileListText, removalHandoffName, removalHandoffText, removalListName, removalProgramFiles } from './removal-plan.js'
 
 type Load = (name: string) => Promise<any>
 // How far a removal got before it failed: nothing changed, only the service
@@ -98,20 +98,31 @@ export async function prepareRemovalHandoff(options: RemovalHandoffOptions): Pro
     }
   } catch (error) { retained.push('入口定位已保留，未能移除：' + reason(error)) }
 
-  const payload = JSON.parse(await fs.readFile(path.join(root, 'program', 'desktop-payload.json'), 'utf8'))
-  const core = JSON.parse(await fs.readFile(path.join(root, 'program', 'core', 'core-files.json'), 'utf8'))
-  if (options.deleteData) assertRemovalDataTarget(own.dataDir, root, options.home)
-  const programs = removalProgramFiles(payload, core, options.deleteData ? ['desktop-installation.json'] : [])
-  const text = removalHandoffText({ installationId, guiPid: options.guiPid, deleteData: options.deleteData, dataDir: own.dataDir,
-    startMenuLink: options.shortcutOwned(options.programsMenu), desktopLink: options.shortcutOwned(options.desktop) }, programs)
-  const file = path.join(root, removalHandoffName), temporary = file + '.tmp-' + process.pid
-  try {
-    if (typeof options.identity.writePrivateFile === 'function') {
-      options.identity.writePrivateFile(temporary, '')
-      await fs.writeFile(temporary, text, { flag: 'r+', flush: true })
-    } else await fs.writeFile(temporary, text, { flag: 'wx', mode: 0o600, flush: true })
-    await fs.rename(temporary, file)
-  } finally { await fs.rm(temporary, { force: true }) }
+  // An interrupted removal already wrote what to delete, and by now the programs
+  // may be half gone, the lists they are made from included: that handoff is
+  // used again as it is, and the scope chosen then is kept.
+  if (!existsSync(path.join(root, removalHandoffName)) || !existsSync(path.join(root, removalListName))) {
+    const payload = JSON.parse(await fs.readFile(path.join(root, 'program', 'desktop-payload.json'), 'utf8'))
+    const core = JSON.parse(await fs.readFile(path.join(root, 'program', 'core', 'core-files.json'), 'utf8'))
+    if (options.deleteData) assertRemovalDataTarget(own.dataDir, root, options.home)
+    const programs = removalProgramFiles(payload, core, options.deleteData ? ['desktop-installation.json'] : [])
+    for (const name of programs.unlisted) retained.push('名称含非英文字符，未列入卸载清单：' + name)
+    // Written privately and atomically, the list first: the facts file is what
+    // tells the removal program that a handoff is ready.
+    const writeHandoff = async (name: string, bytes: Buffer) => {
+      const file = path.join(root, name), temporary = file + '.tmp-' + process.pid
+      try {
+        if (typeof options.identity.writePrivateFile === 'function') {
+          options.identity.writePrivateFile(temporary, '')
+          await fs.writeFile(temporary, bytes, { flag: 'r+', flush: true })
+        } else await fs.writeFile(temporary, bytes, { flag: 'wx', mode: 0o600, flush: true })
+        await fs.rename(temporary, file)
+      } finally { await fs.rm(temporary, { force: true }) }
+    }
+    await writeHandoff(removalListName, removalFileListText(programs))
+    await writeHandoff(removalHandoffName, removalHandoffText({ installationId, guiPid: options.guiPid, deleteData: options.deleteData, dataDir: own.dataDir,
+      startMenuLink: options.shortcutOwned(options.programsMenu), desktopLink: options.shortcutOwned(options.desktop) }, programs))
+  }
   // Written last: from here on nothing of this installation starts until the
   // removal program has finished and removes the state itself.
   const pending = await options.load('desktop-removal-pending.mjs')
@@ -122,7 +133,7 @@ export async function prepareRemovalHandoff(options: RemovalHandoffOptions): Pro
 // Confirm, stop, hand over, start the removal program. A failure is reported
 // together with how far it got; nothing is deleted by this process.
 export async function runRemovalFromGui(options: Omit<RemovalHandoffOptions, 'deleteData'> & {
-  confirm: (facts: { root: string; dataDir: string; continuing: boolean }) => Promise<{ confirmed: boolean; deleteData: boolean }>
+  confirm: (facts: { root: string; dataDir: string; continuing: boolean; resuming: boolean }) => Promise<{ confirmed: boolean; deleteData: boolean }>
   uninstallerExists: (uninstaller: string) => boolean
   startUninstaller: (uninstaller: string) => Promise<void>
 }): Promise<RemovalResult> {
@@ -132,12 +143,15 @@ export async function runRemovalFromGui(options: Omit<RemovalHandoffOptions, 'de
     const bound = installation.readDesktopInstallationBinding(options.installRoot), root: string = bound.root
     const uninstaller = path.join(root, 'uninstall.exe')
     if (!options.uninstallerExists(uninstaller)) fail('缺少卸载程序。请重新运行安装包修复后再卸载。')
-    const answer = await options.confirm({ root, dataDir: bound.dataDir, continuing: existsSync(path.join(root, '.desktop-removal.json')) })
+    // With both handoff files present the removal is resumed from them, so the
+    // scope chosen earlier cannot be changed here.
+    const resuming = existsSync(path.join(root, removalHandoffName)) && existsSync(path.join(root, removalListName))
+    const answer = await options.confirm({ root, dataDir: bound.dataDir, continuing: existsSync(path.join(root, '.desktop-removal.json')), resuming })
     if (!answer.confirmed) return { outcome: 'cancelled' }
     try {
       await stopForRemoval({ dataDir: bound.dataDir, load: options.load })
       stage = 'stopped'
-      const handoff = await prepareRemovalHandoff({ ...options, installRoot: root, deleteData: answer.deleteData })
+      const handoff = await prepareRemovalHandoff({ ...options, installRoot: root, deleteData: resuming ? false : answer.deleteData })
       stage = 'prepared'
       await options.startUninstaller(handoff.uninstaller)
       return { outcome: 'handed-off', retained: handoff.retained }

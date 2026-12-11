@@ -80,13 +80,21 @@ function uninstallInstallation(installRoot: string, entries: RemovalEntries): Pr
         confirm: async facts => {
           const answer = await dialog.showMessageBox({ type: 'question', title: facts.continuing ? '继续卸载' : '卸载 CRABOT',
             message: facts.continuing ? '上次卸载尚未完成，现在继续？' : '卸载 CRABOT，并保留数据？',
-            detail: `程序位置：${facts.root}\n数据位置：${facts.dataDir}\n共享服务及正在进行的任务将按正常退出停止。\n勾选下方的删除后，聊天记录、配置、记忆和已安装的任务依赖将一并删除；数据目录中的工作成果保留。`,
+            detail: facts.resuming
+              ? `程序位置：${facts.root}\n数据位置：${facts.dataDir}\n将按上次确定的范围继续移除；共享服务及正在进行的任务将按正常退出停止。`
+              : `程序位置：${facts.root}\n数据位置：${facts.dataDir}\n共享服务及正在进行的任务将按正常退出停止。\n勾选下方的删除后，聊天记录、配置、记忆和已安装的任务依赖将一并删除；数据目录中的工作成果保留。`,
             buttons: ['取消', facts.continuing ? '继续卸载' : '卸载'], defaultId: 0, cancelId: 0,
-            checkboxLabel: '同时删除应用数据（不可恢复）', checkboxChecked: false })
+            // A resumed removal keeps the scope chosen before; the box is not offered again.
+            ...(facts.resuming ? {} : { checkboxLabel: '同时删除应用数据（不可恢复）', checkboxChecked: false }) })
           return { confirmed: answer.response === 1, deleteData: answer.checkboxChecked }
         },
+        // The removal program that raised `--uninstall` is waiting for this
+        // process and continues by itself; every other entry starts one here.
+        // Arguments do not reach the copy NSIS runs from TEMP, so the handoff
+        // file is the only signal either way.
         startUninstaller: async uninstaller => {
-          const child = spawn(uninstaller, ['--prepared'], { detached: true, stdio: 'ignore' })
+          if (uninstallRequested) return
+          const child = spawn(uninstaller, [], { detached: true, stdio: 'ignore' })
           await once(child, 'spawn'); child.unref()
         } })
       if (result.outcome === 'cancelled') code = 2
@@ -215,7 +223,9 @@ function claimInstance() {
   instanceHandlerRegistered = true
   app.on('second-instance', (_event, args) => {
     if (process.platform === 'win32' && args.includes('--uninstall')) {
-      uninstallRequested = true; if (requestUninstall) void requestUninstall(); return
+      // Forwarded by a removal program that could not wait for this instance:
+      // that one has already returned, so the handoff starts a new one here.
+      if (requestUninstall) void requestUninstall(); return
     }
     if (backgroundStop) {
       void dialog.showMessageBox({ type: 'info', title: 'CRABOT', message: '有实例正在退出，请稍后再启动。', buttons: ['知道了'] })
@@ -622,7 +632,8 @@ async function boot() {
       enabled: !cleaningLegacyPrograms && !pendingUninstall && !quitting, click: () => { void cleanupLegacyPrograms() } }] : []
     const cliItems = () => ubuntuDeb ? [] : [{ label: installingCli ? '正在安装 crabot 命令…' : '安装 crabot 命令…',
       enabled: app.isPackaged && !installingCli && controller?.host.snapshot().phase !== 'migration_required', click: () => { void installCli() } }]
-    const uninstallItems = () => ubuntuDeb || process.platform === 'darwin' && !installation ? [] : [{ label: pendingUninstall ? '正在卸载 CRABOT…' : '卸载 CRABOT…',
+    // macOS has no removal at all: the user drops the App from Applications.
+    const uninstallItems = () => ubuntuDeb || process.platform === 'darwin' ? [] : [{ label: pendingUninstall ? '正在卸载 CRABOT…' : '卸载 CRABOT…',
       enabled: !!requestUninstall && !pendingUninstall && !cleaningLegacyPrograms && !quitting, click: () => { void requestUninstall?.() } }]
     const startupItem = () => ({ label: '登录后在后台启动' + (startupState.approvalRequired ? '（待系统允许）' : ''), type: 'checkbox' as const,
       checked: startupState.enabled || startupState.approvalRequired, enabled: startupState.supported && controller?.host.snapshot().phase !== 'migration_required',

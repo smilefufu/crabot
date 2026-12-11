@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto'
 import identity from '../../scripts/lib/process-identity.cjs'
 import management from '../../scripts/lib/desktop-management.cjs'
 import installation from '../../scripts/lib/desktop-installation.cjs'
-import { removalProgramFiles, removalHandoffText, assertRemovalDataTarget, removalHandoffName } from '../dist/removal-plan.js'
+import { removalProgramFiles, removalFileListText, removalHandoffText, assertRemovalDataTarget, removalHandoffName, removalListName } from '../dist/removal-plan.js'
 import { runRemovalFromGui, stopForRemoval } from '../dist/removal-handoff.js'
 
 const load = name => import(new URL('../../scripts/lib/' + name, import.meta.url).href)
@@ -85,10 +85,10 @@ async function installed(t) {
     unregisterLoginItem: async () => { events.push('login-item') }, notifyPathChange: async () => { events.push('path-notified') },
     uninstallerExists: existsSync, shortcutOwned: file => file === desktop, startUninstaller: async uninstaller => { events.push(['start', uninstaller]) } }
   const run = async (confirmed = true, deleteData = false) => {
-    options.confirm = async facts => { events.push(['confirm', facts.continuing]); return { confirmed, deleteData } }
+    options.confirm = async facts => { events.push(['confirm', facts.continuing, facts.resuming]); return { confirmed, deleteData } }
     return runRemovalFromGui(options)
   }
-  return { parent, root, data, record, prefix, command, pointer, metadata, locator, handoff, fence, pathState, events, options, run }
+  return { parent, root, data, record, prefix, command, pointer, metadata, locator, handoff, list: path.join(root, removalListName), fence, pathState, events, options, run }
 }
 
 test('the removal list is exactly what the installer wrote, deepest directory first', () => {
@@ -110,7 +110,20 @@ test('the handoff is UTF-16LE with a byte order mark and carries every fact the 
     { files: ['bin\\crabot.exe', 'program\\gui\\Crabot.exe'], directories: ['program\\gui', 'bin'] })
   assert.deepEqual([...bytes.subarray(0, 2)], [0xff, 0xfe])
   assert.equal(bytes.subarray(2).toString('utf16le'), '[removal]\r\ninstallation_id=' + id + '\r\ngui_pid=7\r\ndelete_data=1\r\ndata_dir=D:\\数据 目录\r\nstart_menu_link=1\r\ndesktop_link=0\r\n'
-    + 'file_count=2\r\ndir_count=2\r\n[files]\r\n0=bin\\crabot.exe\r\n1=program\\gui\\Crabot.exe\r\n[dirs]\r\n0=program\\gui\r\n1=bin\r\n')
+    + 'file_count=2\r\ndir_count=2\r\n')
+})
+test('the removal list is printable ASCII text, files then directories, every line ending with CRLF', () => {
+  const bytes = removalFileListText({ files: ['bin\\crabot.exe', 'program\\gui\\Crabot.exe'], directories: ['program\\gui', 'bin'] })
+  assert.equal(bytes.toString('ascii'), 'bin\\crabot.exe\r\nprogram\\gui\\Crabot.exe\r\nprogram\\gui\r\nbin\r\n')
+  assert.deepEqual([...bytes.subarray(0, 3)], [0x62, 0x69, 0x6e], 'no byte order mark')
+  for (const files of [['说明.exe'], [''], ['tab' + String.fromCharCode(9) + 'name']])
+    assert.throws(() => removalFileListText({ files, directories: [] }), { code: 'CRABOT_DESKTOP_INSTALLATION' }, files.join())
+  assert.equal(removalFileListText({ files: [], directories: [] }).length, 0)
+})
+test('a name outside printable ASCII is kept and reported instead of being listed', () => {
+  const plan = removalProgramFiles({ gui: { '说明.txt': {} } }, { files: {} })
+  assert.deepEqual(plan.unlisted, ['program\\gui\\说明.txt'], 'the reported name is relative to the installation root')
+  assert.equal(plan.files.includes('说明.txt'), false); assert.equal(plan.directories.includes('program\\gui'), false)
 })
 for (const [changed, facts] of [
   ['id', { installationId: '../another' }], ['pid', { guiPid: -1 }], ['newline', { dataDir: 'D:\\data\r\n[files]\r\n0=..\\x' }],
@@ -145,7 +158,7 @@ test('a missing removal program fails before anything is confirmed, stopped or w
 test('cancelling at the confirmation changes nothing', async t => {
   const f = await installed(t)
   assert.deepEqual(await f.run(false), { outcome: 'cancelled' })
-  assert.deepEqual(f.events, [['confirm', false]])
+  assert.deepEqual(f.events, [['confirm', false, false]])
   assert.equal(existsSync(f.fence), false); assert.equal(existsSync(f.handoff), false)
   assert.equal(existsSync(f.command), true); assert.deepEqual(f.pathState.state.calls, [])
 })
@@ -162,7 +175,7 @@ for (const deleteData of [false, true]) test('a confirmed removal stops, release
   const f = await installed(t)
   const result = await f.run(true, deleteData)
   assert.equal(result.outcome, 'handed-off'); assert.deepEqual(result.retained, [])
-  assert.deepEqual(f.events.filter(event => !['login-item', 'path-notified'].includes(event)), [['confirm', false], ['start', path.join(f.root, 'uninstall.exe')]])
+  assert.deepEqual(f.events.filter(event => !['login-item', 'path-notified'].includes(event)), [['confirm', false, false], ['start', path.join(f.root, 'uninstall.exe')]])
   assert.equal(f.events.filter(event => event === 'login-item').length, 1)
   assert.equal(f.events.filter(event => event === 'path-notified').length, 1)
   // The unfinished state carries only the installation identity.
@@ -170,8 +183,8 @@ for (const deleteData of [false, true]) test('a confirmed removal stops, release
   const handoff = await parseHandoff(f.handoff)
   assert.deepEqual(handoff.removal, { installation_id: f.record.installation_id, gui_pid: '4242', delete_data: deleteData ? '1' : '0', data_dir: f.data,
     start_menu_link: '0', desktop_link: '1', file_count: String(installedFiles(deleteData).length), dir_count: String(installedDirectories.length) })
-  assert.deepEqual(Object.values(handoff.files), installedFiles(deleteData))
-  assert.deepEqual(Object.values(handoff.dirs), installedDirectories)
+  assert.deepEqual(Object.keys(handoff), ['removal'], 'only the facts live in the profile file')
+  assert.equal(await fs.readFile(f.list, 'ascii'), [...installedFiles(deleteData), ...installedDirectories].map(line => line + '\r\n').join(''))
   // OS entries of this installation are gone; the data is not touched by the GUI.
   for (const file of [f.command, f.pointer, f.metadata, f.locator]) assert.equal(existsSync(file), false, file)
   assert.deepEqual(f.pathState.state.calls, [[f.prefix, 'C:\\Windows;' + f.prefix]])
@@ -236,9 +249,26 @@ test('an unfinished removal left by a released version is continued without rewr
   await privateJson(f.fence, legacy)
   const result = await f.run()
   assert.equal(result.outcome, 'handed-off')
-  assert.deepEqual(f.events[0], ['confirm', true], 'the user is told that this continues an earlier removal')
+  assert.deepEqual(f.events[0], ['confirm', true, false], 'the user is told that this continues an earlier removal')
   assert.equal(await fs.readFile(f.fence, 'utf8'), JSON.stringify(legacy) + '\n')
   assert.equal(existsSync(f.handoff), true)
+})
+test('an interrupted removal is continued from the handoff it already wrote, even with the programs half gone', async t => {
+  const f = await installed(t)
+  assert.equal((await f.run()).outcome, 'handed-off')
+  const handoff = await fs.readFile(f.handoff), list = await fs.readFile(f.list)
+  // What the removal program may leave behind when it is stopped halfway: part
+  // of the programs is gone, the lists are made from included.
+  for (const name of ['core-files.json', 'core-release.json', 'node.exe']) await fs.rm(path.join(f.root, 'program/core', name))
+  await fs.rm(path.join(f.root, 'program/desktop-payload.json'))
+  f.events.length = 0
+  // The box is not offered again, and a request to delete data changes nothing now.
+  const result = await f.run(true, true)
+  assert.equal(result.outcome, 'handed-off')
+  assert.deepEqual(f.events.filter(event => Array.isArray(event)), [['confirm', true, true], ['start', path.join(f.root, 'uninstall.exe')]])
+  assert.deepEqual(await fs.readFile(f.handoff), handoff, 'the earlier handoff is used as it is')
+  assert.deepEqual(await fs.readFile(f.list), list, 'the earlier list is used as it is')
+  assert.equal(await fs.readFile(path.join(f.data, 'user-sentinel'), 'utf8'), 'kept data')
 })
 test('deleting the data is refused when its location cannot be verified, before any handoff is written', async t => {
   const f = await installed(t)
