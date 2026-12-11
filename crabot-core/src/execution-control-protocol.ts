@@ -3,12 +3,10 @@ import { isManagedProviderHostname } from 'crabot-shared/dist/agent-worker-termi
 import { MANAGED_CODEX_EXECUTION_PREFIX, managedCodexWorkerPrefix } from 'crabot-shared/dist/agent-managed-codex-session.js'
 import { isManagedCodexId } from 'crabot-shared/dist/managed-codex-session.js'
 import { isExecutionWorkerRuntimeBinding } from 'crabot-shared/dist/execution-terminal.js'
-import type { ExecutionControlCreateRequest, ExecutionControlErrorCode, ExecutionControlRequest, ExecutionControlOutput } from './execution-control-types.js'
+import type { ExecutionControlCreateRequest, ExecutionControlRequest, ExecutionControlOutput } from './execution-control-types.js'
 
 import { ExecutionControlError } from './execution-control-error.js'
-export { ExecutionControlError } from './execution-control-error.js'
-export const controlErrorCode = (value: unknown): value is ExecutionControlErrorCode => typeof value === 'string'
-  && ['INVALID_REQUEST','UNAUTHORIZED','STALE_INSTANCE','NOT_READY','CAPACITY_WAIT','OUTCOME_UNKNOWN','SERVICE_UNAVAILABLE'].includes(value)
+export { ExecutionControlError, controlErrorCode } from './execution-control-error.js'
 
 export const controlUuid = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(value)
 export const controlId = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(value)
