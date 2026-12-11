@@ -30,8 +30,11 @@ export async function finishFixedDesktopInstall(root, { verify = verifyDesktopPr
   catch (error) { if (error.code !== 'ENOENT') throw error }
   if (!before) return // First use alone chooses/initializes data and claims the installation UUID.
   if (!await present(before.dataDir)) {
-    // The data went with the uninstall: the old binding describes nothing and
-    // first use starts over. Nothing is created here.
+    // Only a removal that was asked to delete the data and stopped before it
+    // could take the binding leaves this combination: the binding describes
+    // nothing and first use starts over. Without that marker the directory is
+    // one that cannot be reached right now, and its binding has to survive.
+    if (!await present(removalState)) { installation.readDesktopInstallation(root); return }
     await fs.rm(metadata, { force: true })
     await closeRemoval()
     return

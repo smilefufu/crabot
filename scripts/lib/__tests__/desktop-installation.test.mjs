@@ -619,15 +619,26 @@ for (const state of ['simplified', 'legacy-removing', 'legacy-completed']) test(
   await privateJson(path.join(f.data, 'desktop-managed.json'), { schema_version: 1, install_kind: 'desktop', admin_listen_host: '127.0.0.1' })
   assert.equal((await readFirstLaunchPrograms({ resources: f.resources, pinText: JSON.stringify(f.next) + '\n' })).initialized, true, 'first use continues on the kept data')
 })
-for (const external of [false, true]) test('reinstall after the data was removed with the uninstall starts over without the old binding; external=' + external, async t => {
+for (const external of [false, true]) test('reinstall after a removal that deleted the data and stopped before the binding starts over; external=' + external, async t => {
   const f = await reinstalledPrograms(t, external)
   await fs.rm(f.data, { recursive: true })
+  // The removal program takes the data first and the binding last: it stopped in between.
+  await privateJson(path.join(f.root, '.desktop-removal.json'), pendingRecord(f))
   const { finishFixedDesktopInstall } = await import('../../desktop/finish-fixed-install.mjs')
   let scans = 0
   await finishFixedDesktopInstall(f.root, { verify: async () => { scans++ } })
   assert.equal(scans, 1)
   await assert.rejects(fs.lstat(path.join(f.root, 'desktop-installation.json')), { code: 'ENOENT' }, 'a binding without its data describes nothing')
   await assert.rejects(fs.lstat(f.data), { code: 'ENOENT' }, 'first use, not the installer, creates data')
+})
+for (const external of [false, true]) test('a data directory that cannot be reached keeps its binding and stops the reinstall; external=' + external, async t => {
+  const f = await reinstalledPrograms(t, external), metadata = path.join(f.root, 'desktop-installation.json')
+  const binding = await fs.readFile(metadata)
+  await fs.rm(f.data, { recursive: true })
+  const { finishFixedDesktopInstall } = await import('../../desktop/finish-fixed-install.mjs')
+  await assert.rejects(finishFixedDesktopInstall(f.root, { verify: async () => {} }), { code: 'CRABOT_DESKTOP_INSTALLATION' })
+  assert.deepEqual(await fs.readFile(metadata), binding, 'a volume that is not available right now must not cost the binding')
+  await assert.rejects(fs.lstat(f.data), { code: 'ENOENT' })
 })
 for (const state of ['simplified', 'legacy-removing']) test('reinstall that fails program verification keeps the removal state and the old proof: ' + state, async t => {
   const f = await reinstalledPrograms(t), file = path.join(f.root, '.desktop-removal.json')

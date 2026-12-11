@@ -91,12 +91,13 @@ function uninstallInstallation(installRoot: string, entries: RemovalEntries): Pr
             ...(facts.resuming ? {} : { checkboxLabel: '同时删除应用数据（不可恢复）', checkboxChecked: false }) })
           return { confirmed: answer.response === 1, deleteData: answer.checkboxChecked }
         },
-        // The removal program that raised `--uninstall` is waiting for this
-        // process and continues by itself; every other entry starts one here.
-        // Arguments do not reach the copy NSIS runs from TEMP, so the handoff
-        // file is the only signal either way.
+        // Two removal programs must never delete the same list: the one that
+        // raised `--uninstall`, and the one still waiting after its request was
+        // forwarded here, each continue by themselves. Only an entry that
+        // nobody is waiting for starts a removal program here. Arguments do not
+        // reach the copy NSIS runs from TEMP, so the handoff file is the signal.
         startUninstaller: async uninstaller => {
-          if (uninstallRequested) return
+          if (uninstallRequested || uninstallForwarded) return
           const child = spawn(uninstaller, [], { detached: true, stdio: 'ignore' })
           await once(child, 'spawn'); child.unref()
         } })
