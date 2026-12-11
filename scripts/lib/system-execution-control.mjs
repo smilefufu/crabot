@@ -13,7 +13,7 @@ import { coordinatorIsRunning, coordinatorOwnsPid } from './system-coordinator.m
 import { readSystemConversionStage } from './system-conversion-platform.mjs'
 import { connectExecutionStartup } from '../../crabot-core/dist/execution-startup-client.js'
 import { isExecutionProtectionStatus } from '../../crabot-shared/dist/execution-protection-status.js'
-import { readInstalledCoreRelease } from './core-release.mjs'
+import { assertManagedController, createManagedStartupReleaseCheck } from './managed-execution-startup.mjs'
 
 const directory = '/run/crabot-execution-startup'
 const limits = { inFlight: 1, frameBytes: 8192, pendingBytes: 16392, requestMs: 120_000 }
@@ -196,51 +196,17 @@ export async function invokeManagedCore(entry, args, previous, { request = reque
   return request(entry, { method: 'stop_core', startup_id: current.startup_id })
 }
 
-/** Read-only polling closes only the expected controller publication race. Never replays start or business. */
+/** Controller readback only; system registration and maintenance checks stay in this adapter. */
 export async function assertManagedSystemController(entry, { open = connect, waitMs = 15000 } = {}) {
-  if (process.platform !== 'linux' || !Number.isSafeInteger(waitMs) || waitMs < 1 || waitMs > 15000) throw unavailable()
-  const deadline = Date.now() + waitMs
-  for (;;) {
-    let client
-    try {
-      client = await open({ requestMs: Math.min(1000, Math.max(1, deadline - Date.now())) })
-      const proof = await client.call({ method: 'check_controller', uid: entry.uid })
-      if (proof.verified !== true || proof.instance_id !== instance(entry)) throw unavailable()
-      return Object.freeze({ ...proof })
-    } catch (error) {
-      if (error.code !== 'NOT_READY' || Date.now() >= deadline) throw unavailable()
-    } finally { client?.close() }
-    await new Promise(resolve => setTimeout(resolve, 50))
-  }
+  try { return await assertManagedController(entry, { open, waitMs }) }
+  catch { throw unavailable() }
 }
 
-// Root hashes the entire protected release before dispatching this controller.
-// Bind that fact to the original startup and recheck selection at each use.
 export function createManagedSystemStartupReleaseCheck(root, entry, original) {
-  root = path.resolve(root)
-  const fail = () => { throw systemError('本次启动所选的受保护 Core 已变化，请管理员检查当前完整安装。', 'CRABOT_CORE_INTEGRITY') }
-  const identity = () => {
-    const stat = fs.lstatSync(root, { bigint: true })
-    if (!stat.isDirectory() || stat.uid !== 0n || stat.mode & 0o7022n || fs.realpathSync(root) !== root) fail()
-    return stat.dev + ':' + stat.ino
-  }
-  const directory = identity(), selection = cliLocation.assertSelectedCli(root)
-  if (selection?.scope !== 'system' || selection.coreRoot !== root) fail()
-  const assertSelection = () => {
-    const current = cliLocation.assertSelectedCli(root)
-    if (identity() !== directory || current?.scope !== 'system' || current.coreRoot !== root || current.id !== selection.id) fail()
-  }
-  return async (candidate, { version } = {}) => {
-    if (path.resolve(candidate) !== root) fail()
-    const controller = await assertManagedSystemController(entry)
-    if (controller.startup_id !== original.startup_id) throw unavailable()
-    await assertSystemServiceStartAllowed(entry, { root, managedController: controller })
-    assertSelection()
-    const release = await readInstalledCoreRelease(root, { version })
-    assertSelection()
-    if (release.inventory_sha256 !== selection.id) fail()
-    return release
-  }
+  return createManagedStartupReleaseCheck(root, { scope: 'system', original,
+    checkController: () => assertManagedSystemController(entry),
+    assertAllowed: controller => assertSystemServiceStartAllowed(entry, { root, managedController: controller }),
+  })
 }
 
 /** Root checks only the actual inherited private FD3, not a client-provided permit path/body. */

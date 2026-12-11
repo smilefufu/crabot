@@ -19,6 +19,7 @@ interface Native {
   inspectProcessArguments(pid: number): string[]
 }
 interface Configuration {
+  deployment_mode?: 'system' | 'user'
   baseline_id: string
   instance_id: string
   account: Account
@@ -100,9 +101,11 @@ export class LinuxExecutionManagedCoreLauncher {
       || typeof dependencies.prepareParent !== 'function') unavailable()
     this.configuration = structuredClone(configuration)
     const c = this.configuration, a = c.account
+    const mode = c.deployment_mode === undefined ? 'system' : c.deployment_mode
     if (!controlUuid(c.baseline_id) || !/^[a-f0-9]{64}$/.test(c.instance_id) || !a || !positive(a.uid) || a.uid > 0xfffffffe
       || !Number.isSafeInteger(a.gid) || a.gid < 0 || a.gid > 0xfffffffe || typeof a.user !== 'string' || !/^[^\s\x00-\x1f\x7f/:.-][^\s\x00-\x1f\x7f/:]{0,255}$/.test(a.user)
-      || !canonical(a.home) || !canonical(a.data_dir) || !Number.isSafeInteger(a.port_offset) || a.port_offset < 100 || a.port_offset > 9900 || a.port_offset % 100 !== 0
+      || !['system', 'user'].includes(mode) || !canonical(a.home) || !canonical(a.data_dir) || !Number.isSafeInteger(a.port_offset)
+      || (mode === 'user' ? a.port_offset !== 0 : a.port_offset < 100 || a.port_offset > 9900 || a.port_offset % 100 !== 0)
       || typeof a.enabled !== 'boolean' || typeof a.autostart !== 'boolean'
       || c.instance_id !== createHash('sha256').update(String(a.uid) + '\0' + a.data_dir).digest('hex')
       || ![c.node, c.controller_entry, c.core_entry].every(canonical) || !positive(c.wait_ms) || c.wait_ms > 90000) unavailable()

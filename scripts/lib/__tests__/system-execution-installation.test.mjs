@@ -9,15 +9,19 @@ import { writeCoreRelease } from '../core-release.mjs'
 import location from '../cli-location.cjs'
 import { executionBootDiagnostic } from '../execution-install-diagnostics.mjs'
 import { verifySystemExecutionInstallation } from '../system-execution-installation.mjs'
+import { verifyLinuxUserExecutionInstallation } from '../linux-user-execution-installation.mjs'
+import { createLinuxUserManagedCoreLauncher } from '../linux-user-managed-core.mjs'
+import { bindLinuxUserController } from '../linux-user-controller.mjs'
 
 const digest = bytes => createHash('sha256').update(bytes).digest('hex')
 const options = { skip: process.platform === 'win32' }
-async function fixture(t) {
+async function fixture(t, scope = 'system') {
   const parent = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'crabot-root-installation-')))
   t.after(() => fs.rmSync(parent, { recursive: true, force: true }))
   const install = path.join(parent, '安装'), core = path.join(install, 'releases/staging')
   fs.mkdirSync(core, { recursive: true })
   const files = { 'cli.mjs': '// CLI fixture', 'scripts/system-service.mjs': '// controller fixture', 'scripts/system-user-helper.mjs': '// UID helper fixture',
+    'scripts/linux-user-service.mjs': '// personal controller fixture',
     'crabot-core/dist/main.js': '// Core fixture', 'crabot-core/dist/execution-linux-resource-helper-main.js': '// helper fixture',
     'node_modules/nested/code.js': '// indirect imported code', '.product-runtime/node/bin/node': 'unit-fixture-not-a-real-runtime',
     'package.json': JSON.stringify({ version: '1.2.3' }) }
@@ -35,19 +39,20 @@ async function fixture(t) {
   const id = JSON.parse(fs.readFileSync(path.join(core, 'core-release.json'), 'utf8')).inventory_sha256
   const root = path.join(install, 'releases', id);fs.renameSync(core, root)
   fs.mkdirSync(path.join(install, 'bin'));fs.writeFileSync(path.join(install, 'bin/crabot'), 'unit-launcher', { mode: 0o755 })
-  fs.writeFileSync(path.join(install, 'cli-installation.json'), JSON.stringify({ schema_version: 1, scope: 'system', launcher_sha256: digest('unit-launcher') }))
+  fs.writeFileSync(path.join(install, 'cli-installation.json'), JSON.stringify({ schema_version: 1, scope, launcher_sha256: digest('unit-launcher') }))
   fs.writeFileSync(path.join(install, 'current-core'), id + '\n')
   // Simulate root ownership for metadata tests; filesystem integrity checks use real fixture bytes.
   const lstat = fs.lstatSync, patch = new Map()
   t.mock.method(fs, 'lstatSync', (file, ...args) => {
     const info = lstat(file, ...args), p = String(file)
     const ancestor = p === parent || parent.startsWith(p.endsWith(path.sep) ? p : p + path.sep)
-    return Object.assign(Object.create(Object.getPrototypeOf(info)), info, { uid: 0,
+    return Object.assign(Object.create(Object.getPrototypeOf(info)), info, { uid: args[0]?.bigint ? 0n : 0,
       ...(ancestor ? { mode: info.mode & ~0o7022 | 0o005 } : {}), ...patch.get(p) })
   })
   const platform = Object.getOwnPropertyDescriptor(process, 'platform')
   Object.defineProperty(process, 'platform', { value: 'linux' });t.after(() => Object.defineProperty(process, 'platform', platform))
   t.mock.method(process, 'getuid', () => 0)
+  t.mock.method(process, 'geteuid', () => 0)
   const result = { install, root, id, patch }
   result.reseal = async () => {
     for (const name of ['core-release.json', 'core-files.json']) fs.unlinkSync(path.join(result.root, name))
@@ -158,3 +163,160 @@ test('a non-root caller is refused without inspecting any selected installation'
   await assert.rejects(verifySystemExecutionInstallation('/opt/crabot/releases/' + 'a'.repeat(64)))
   assert.equal(read.mock.callCount(), 0)
 })
+
+test('a Root-published personal payload returns only its fixed controller without creating employee registration', options, async t => {
+  const f = await fixture(t, 'user')
+  fs.unlinkSync(path.join(f.root, 'scripts/system-user-helper.mjs')); await f.reseal()
+  const value = await verifyLinuxUserExecutionInstallation(f.root)
+  assert.equal(value.core_id, f.id)
+  assert.equal(value.programs.controller, path.join(f.root, 'scripts/linux-user-service.mjs'))
+  assert.equal(value.programs.node, path.join(f.root, '.product-runtime/node/bin/node'))
+  assert.equal(fs.existsSync(path.join(f.install, 'state')), false)
+  await assert.rejects(verifySystemExecutionInstallation(f.root), { code: 'CRABOT_EXECUTION_INSTALLATION_UNVERIFIED' })
+})
+
+for (const kind of ['scope', 'owner', 'bytes', 'controller', 'selection', 'effective-uid']) {
+  test('personal payload verification refuses ' + kind + ' changes before granting fixed program references', options, async t => {
+    const f = await fixture(t, kind === 'scope' ? 'system' : 'user')
+    if (kind === 'owner') f.patch.set(f.root, { uid: 62001 })
+    if (kind === 'bytes') fs.appendFileSync(path.join(f.root, 'node_modules/nested/code.js'), ' changed')
+    if (kind === 'controller') { fs.unlinkSync(path.join(f.root, 'scripts/linux-user-service.mjs')); await f.reseal() }
+    if (kind === 'selection') fs.writeFileSync(path.join(f.install, 'current-core'), 'd'.repeat(64) + '\n')
+    if (kind === 'effective-uid') t.mock.method(process, 'geteuid', () => 62001)
+    await assert.rejects(verifyLinuxUserExecutionInstallation(f.root), { code: 'CRABOT_EXECUTION_INSTALLATION_UNVERIFIED' })
+  })
+}
+
+async function personalLauncher(t) {
+  const f = await fixture(t, 'user'), uid = 62001, data_dir = '/srv/person data'
+  const instance_id = digest(uid + '\0' + data_dir), baseline_id = 'a0000000-0000-4000-8000-000000000001'
+  const record = { version: 1, installation_id: 'b0000000-0000-4000-8000-000000000001', machine_id: 'c'.repeat(32),
+    account: { uid, gid: uid, user: 'person', home: '/home/person' }, data_dir, core_id: f.id, source_scope: 'user' }
+  const installation = { read: () => structuredClone(record) }
+  const configuration = { baseline_id, wait_ms: 1000, launch: {
+    parent: { parent: 'crabot-person.slice', cgroup_path: '/crabot.slice/crabot-person.slice', memory_bytes: 134217728, pids: 32, nano_cpus: 500000000 },
+    parent_identity: { boot_id: 'c0000000-0000-4000-8000-000000000001', invocation_id: 'd'.repeat(32), cgroup_inode: '101' },
+    limits: { memory_bytes: 134217728, pids: 32, nano_cpus: 500000000 },
+  } }
+  const writes = [], journal = { initial: { version: 1, baseline_id, instance_id, uid, phase: 'idle', launch: null, birth: null }, write: record => writes.push(record) }
+  let owned = true
+  const dependencies = { native: { inspectProcess() {}, inspectProcessArguments() {} },
+    ledger: { getBaseline() { throw new Error('capacity must not be inspected after a lost original binding') } },
+    assertOwner: () => { if (!owned) throw new Error('original platform owner revoked') }, prepareParent: async () => true }
+  return { ...f, record, writes, revoke: () => { owned = false },
+    make: () => createLinuxUserManagedCoreLauncher({ root: f.root, installation, configuration, journal }, dependencies) }
+}
+
+test('personal Root composition binds the original registration without duplicate inventory hashing or employee provisioning', options, async t => {
+  const f = await personalLauncher(t)
+  t.mock.method(fs, 'createReadStream', () => assert.fail('construction cannot rehash an already Root-published payload'))
+  const launcher = await f.make()
+  assert.deepEqual(launcher.snapshot(), { version: 1, baseline_id: 'a0000000-0000-4000-8000-000000000001',
+    instance_id: digest(f.record.account.uid + '\0' + f.record.data_dir), uid: f.record.account.uid, phase: 'idle', launch: null, birth: null })
+  assert.deepEqual(f.writes, [])
+  assert.equal(fs.existsSync(path.join(f.install, 'state')), false)
+})
+
+for (const kind of ['core', 'data', 'machine', 'installation', 'uid', 'gid', 'user', 'home', 'scope', 'owner']) {
+  test('personal launcher refuses a changed original ' + kind + ' before capacity, intent or process creation', options, async t => {
+    const f = await personalLauncher(t), launcher = await f.make()
+    if (kind === 'core') f.record.core_id = 'e'.repeat(64)
+    if (kind === 'data') f.record.data_dir += '-replacement'
+    if (kind === 'machine') f.record.machine_id = 'e'.repeat(32)
+    if (kind === 'installation') f.record.installation_id = 'e0000000-0000-4000-8000-000000000001'
+    if (kind === 'uid') f.record.account.uid++
+    if (kind === 'gid') f.record.account.gid++
+    if (kind === 'user') f.record.account.user += '-replacement'
+    if (kind === 'home') f.record.account.home += '-replacement'
+    if (kind === 'scope') f.record.source_scope = 'desktop'
+    if (kind === 'owner') f.revoke()
+    await assert.rejects(launcher.start(), kind === 'owner' ? /original platform owner revoked/ : { code: 'NOT_READY' })
+    assert.deepEqual(f.writes, []); assert.equal(launcher.snapshot().phase, 'idle')
+  })
+}
+
+test('personal Root composition refuses a registration for another sealed release', options, async t => {
+  const f = await personalLauncher(t); f.record.core_id = 'e'.repeat(64)
+  const launcher = await f.make()
+  await assert.rejects(launcher.start(), { code: 'NOT_READY' }); assert.deepEqual(f.writes, [])
+})
+
+for (const kind of ['payload', 'selection', 'binding-during-hash', 'owner-during-hash']) {
+  test('personal launch refuses ' + kind + ' before Core intent or process creation', options, async t => {
+    const f = await personalLauncher(t), launcher = await f.make()
+    if (kind === 'payload') fs.appendFileSync(path.join(f.root, 'node_modules/nested/code.js'), 'changed after construction')
+    if (kind === 'selection') fs.writeFileSync(path.join(f.install, 'current-core'), 'e'.repeat(64) + '\n')
+    if (kind.endsWith('during-hash')) {
+      const stream = fs.createReadStream; let changed = false
+      t.mock.method(fs, 'createReadStream', (...args) => {
+        if (!changed) {
+          changed = true
+          if (kind === 'binding-during-hash') f.record.machine_id = 'e'.repeat(32)
+          else f.revoke()
+        }
+        return stream(...args)
+      })
+    }
+    await assert.rejects(launcher.start(), error => {
+      assert.doesNotMatch(error.message, /capacity must not be inspected/)
+      return kind === 'owner-during-hash' ? /original platform owner revoked/.test(error.message)
+        : kind === 'binding-during-hash' ? error.code === 'NOT_READY' : error.code === 'CRABOT_EXECUTION_INSTALLATION_UNVERIFIED'
+    })
+    assert.deepEqual(f.writes, []); assert.equal(launcher.snapshot().phase, 'idle')
+  })
+}
+
+async function personalController(t, open) {
+  const f = await fixture(t, 'user'), before = process.env
+  process.env = { ...before, DATA_DIR: '/srv/person data', CRABOT_PORT_OFFSET: '0' }
+  t.after(() => { process.env = before })
+  t.mock.method(process, 'getuid', () => 62001); t.mock.method(process, 'geteuid', () => 62001)
+  const proof = { verified: true, instance_id: digest('62001\0/srv/person data'), startup_id: 'a0000000-0000-4000-8000-000000000001' }
+  const calls = [], transport = async () => ({ call: async frame => { calls.push(frame); return structuredClone(proof) }, close() {} })
+  return { ...f, proof, calls, bind: () => bindLinuxUserController(f.root, { open: open ?? transport, waitMs: 1 }) }
+}
+
+test('personal controller proves its original Root startup before constructing release checks, without preparing data', options, async t => {
+  const f = await personalController(t), result = await f.bind()
+  assert.deepEqual(result.entry, { uid: 62001, data_dir: '/srv/person data' })
+  assert.equal(result.original.startup_id, f.proof.startup_id)
+  assert.equal((await result.verifyRelease(f.root)).inventory_sha256, f.id)
+  assert.deepEqual(f.calls, [{ method: 'check_controller', uid: 62001 }, { method: 'check_controller', uid: 62001 }])
+  assert.equal(fs.existsSync(path.join(f.install, 'data')), false)
+})
+
+for (const kind of ['scope', 'offset', 'root', 'marker', 'native-rejection', 'binding', 'unknown-outcome', 'forged-proof']) {
+  test('personal controller refuses ' + kind + ' without preparing or adopting another instance', options, async t => {
+    let calls = 0, closed = 0
+    const f = await personalController(t, async () => ({ call: async () => {
+      calls++
+      if (kind === 'native-rejection' || kind === 'unknown-outcome') throw Object.assign(new Error('private transport detail'), { code: kind === 'native-rejection' ? 'UNAUTHORIZED' : 'OUTCOME_UNKNOWN' })
+      return { verified: true, instance_id: kind === 'binding' ? 'f'.repeat(64) : digest('62001\0/srv/person data'),
+        startup_id: kind === 'forged-proof' ? 'caller-string' : 'a0000000-0000-4000-8000-000000000001' }
+    }, close: () => closed++ }))
+    if (kind === 'scope') {
+      const p = path.join(f.install, 'cli-installation.json'), record = JSON.parse(fs.readFileSync(p, 'utf8'))
+      record.scope = 'system'; fs.writeFileSync(p, JSON.stringify(record))
+    }
+    if (kind === 'offset') process.env.CRABOT_PORT_OFFSET = '100'
+    if (kind === 'root') { t.mock.method(process, 'getuid', () => 0); t.mock.method(process, 'geteuid', () => 0) }
+    if (kind === 'marker') {
+      const exists = fs.existsSync
+      t.mock.method(fs, 'existsSync', file => file === '/etc/crabot/cluster.version' || exists(file))
+    }
+    await assert.rejects(f.bind(), error => error.code === 'CRABOT_EXECUTION_UNAVAILABLE' && !error.message.includes('private transport detail'))
+    assert.equal(calls, ['scope', 'offset', 'root', 'marker'].includes(kind) ? 0 : 1)
+    assert.equal(closed, calls)
+    assert.equal(fs.existsSync(path.join(f.install, 'data')), false)
+  })
+}
+
+for (const kind of ['startup', 'selection', 'data']) {
+  test('personal release checks refuse a changed ' + kind + ' on the same controller', options, async t => {
+    const f = await personalController(t), original = await f.bind()
+    if (kind === 'startup') f.proof.startup_id = 'b0000000-0000-4000-8000-000000000001'
+    if (kind === 'selection') fs.writeFileSync(path.join(f.install, 'current-core'), 'e'.repeat(64) + '\n')
+    if (kind === 'data') process.env.DATA_DIR += '-replacement'
+    await assert.rejects(original.verifyRelease(f.root))
+  })
+}

@@ -19,6 +19,8 @@ async function controller(t, scenario) {
   fs.mkdirSync(path.join(root, 'scripts'), { recursive: true })
   // Run the unmodified actual controller entry; dependencies model the early-stage boundaries.
   fs.copyFileSync(new URL('../../system-service.mjs', import.meta.url), path.join(root, 'scripts/system-service.mjs'))
+  fs.mkdirSync(path.join(root, 'scripts/lib'), { recursive: true })
+  fs.copyFileSync(new URL('../resilient-log-stream.cjs', import.meta.url), path.join(root, 'scripts/lib/resilient-log-stream.cjs'))
   write('node_modules/rotating-file-stream/package.json', '{"type":"module","main":"index.js"}')
   write('node_modules/rotating-file-stream/index.js', 'export const createStream=()=>({write(){},end(){}})')
   write('scripts/lib/system-context.mjs', `
@@ -50,19 +52,19 @@ async function controller(t, scenario) {
     fs.writeFileSync(process.env.FIXTURE_ROOT+'/startup-opened','opened');return {available:true,write(){},close(){}};
   }`)
   write('crabot-admin/dist/credentials.js', 'export const readCredentials=async()=>({configured:true})')
-  let code = 0
+  let code = 0, stderr = ''
   try {
     await execute(process.execPath, [path.join(root, 'scripts/system-service.mjs')], {
       env: { PATH: process.env.PATH, FIXTURE_ROOT: root, SCENARIO: scenario }, timeout: 5000, maxBuffer: 16384,
     })
-  } catch (error) { code = error.code }
-  return { code, logOpened: fs.existsSync(path.join(root, 'startup-opened')) }
+  } catch (error) { code = error.code; stderr = error.stderr ?? '' }
+  return { code, stderr, logOpened: fs.existsSync(path.join(root, 'startup-opened')) }
 }
 
 for (const [scenario, code] of [['missing', 90], ['private', 91], ['unverified', 64], ['proof', 64],
   ['maintenance', 64], ['other', 64]]) test('controller maps only its proved early data check: ' + scenario, async t => {
   const result = await controller(t, scenario)
-  assert.equal(result.code, code)
+  assert.equal(result.code, code, result.stderr)
   assert.equal(result.logOpened, false)
 })
 

@@ -89,6 +89,35 @@ function fixture() {
 }
 
 describe('fixed root managed Core launch slot', () => {
+  it('launches a registered personal binding at offset zero with the same pre-exec limits and birth proof', async () => {
+    const f = fixture()
+    Object.assign(f.configuration, { deployment_mode: 'user' })
+    f.configuration.account.port_offset = 0
+    const launcher = f.make(), birth = await launcher.start()
+    const args = f.calls.find(call => call.args.includes('StartTransientUnit'))!.args
+    expect(args).toContain('CRABOT_PORT_OFFSET=0')
+    expect(args.join('|')).toContain('MemorySwapMax|t|0')
+    expect(args.join('|')).toContain('NoNewPrivileges|b|true')
+    expect(launcher.lookup(birth.instance_id)).toEqual(birth)
+    await launcher.stop(birth.startup_id)
+    expect(launcher.snapshot().phase).toBe('idle')
+  })
+  it.each([undefined, 'system'])('keeps offset zero invalid for the %s employee launcher', mode => {
+    const f = fixture(); Object.assign(f.configuration, { deployment_mode: mode })
+    f.configuration.account.port_offset = 0
+    expect(() => f.make()).toThrow('NOT_READY')
+    expect(f.calls).toHaveLength(0); expect(f.writes).toHaveLength(0)
+  })
+  it.each([100, -100, 1, 9900, NaN])('refuses personal offset %s without creating a startup intent', offset => {
+    const f = fixture(); Object.assign(f.configuration, { deployment_mode: 'user' })
+    f.configuration.account.port_offset = offset
+    expect(() => f.make()).toThrow('NOT_READY')
+    expect(f.calls).toHaveLength(0); expect(f.writes).toHaveLength(0)
+  })
+  it.each(['desktop', null, true, {}, ''])('does not infer a deployment mode from an unknown value %j', mode => {
+    const f = fixture(); Object.assign(f.configuration, { deployment_mode: mode })
+    expect(() => f.make()).toThrow('NOT_READY')
+  })
   it('diagnoses dispatch uncertainty without exposing raw errors or replaying start', async () => {
     const f = fixture();f.failCommand('StartTransientUnit')
     await expect(f.make().start()).rejects.toThrow('OUTCOME_UNKNOWN')
