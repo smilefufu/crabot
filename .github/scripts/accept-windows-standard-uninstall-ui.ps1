@@ -131,12 +131,19 @@ function Test-Owned([uint32]$ProcessId) {
  if (!$imageCache.ContainsKey($key)) {
   $row = Get-ProcessRow $ProcessId
   $ok = [bool]($row -and $row.ExecutablePath -and (Test-ImagePath $row.ExecutablePath))
-  # The removal program copies itself to TEMP with the installation root as
-  # "_?=": with a root given, only this scenario's copy counts.
-  if ($ok -and $Root -and $row.ExecutablePath -like '*~nsu*') { $ok = [bool]($row.CommandLine -and $row.CommandLine.Contains($Root)) }
+  if ($ok -and $Root) { $ok = Test-ScenarioProcess $row }
   $imageCache[$key] = $ok
  }
  return $imageCache[$key]
+}
+# Whatever was not named directly belongs to this scenario only when its image
+# or command line names the scenario's installation root: a removal program copy
+# in TEMP carries it as "_?=", and the application lives under it. A process of
+# an earlier scenario, whose parent id the system may have handed to this one,
+# names another root and stays out.
+function Test-ScenarioProcess($Row) {
+ $text = [string]$Row.ExecutablePath + ' ' + [string]$Row.CommandLine
+ return $text.Contains($Root)
 }
 function Add-Descendants {
  $rows = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Select-Object ProcessId,ParentProcessId)
@@ -145,6 +152,10 @@ function Add-Descendants {
   $added = $false
   foreach ($row in $rows) {
    if ($owned.Contains([uint32]$row.ParentProcessId) -and !$owned.Contains([uint32]$row.ProcessId)) {
+    if ($Root) {
+     $child = Get-ProcessRow ([uint32]$row.ProcessId)
+     if (!$child -or !(Test-ScenarioProcess $child)) { continue }
+    }
     [void]$owned.Add([uint32]$row.ProcessId); $added = $true
    }
   }
