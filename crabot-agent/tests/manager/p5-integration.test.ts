@@ -27,7 +27,7 @@ import { join } from 'path'
 import { UnifiedAgent } from '../../src/unified-agent.js'
 import { ConfigLoader } from '../../src/core/config-loader.js'
 import * as executionProtection from '../../src/engine/execution-protection.js'
-import type { CodexWorkerAdapter } from '../../src/workers/codex/adapter.js'
+import { CodexWorkerAdapter } from '../../src/workers/codex/adapter.js'
 import type { AgentManagedCodexSessionRequest } from 'crabot-shared/dist/agent-managed-codex-session.js'
 import { SYSTEM_TASKS_MANAGER_KEY } from '../../src/manager/registry.js'
 import type { ManagerKey, LedgerWorker } from '../../src/workers/harness/ledger-types.js'
@@ -250,14 +250,15 @@ describe('P5 集成：manager 栈启动接线（Task 6）', () => {
   // --- ① 接线自证 ---
 
   it('wires managed Codex through the current Agent sensitive transport without probing at construction', async () => {
-    const mode = vi.spyOn(executionProtection, 'requiresManagedSystemExecution').mockReturnValue(true)
+    vi.spyOn(executionProtection, 'requiresManagedSystemExecution').mockReturnValue(true)
+    const detect = vi.spyOn(CodexWorkerAdapter.prototype, 'detect')
     const transport = vi.spyOn(RpcClient.prototype, 'callModuleManagerSensitive').mockResolvedValue({ stopped: true })
     let bearer = 'original-runtime-fixture'
     vi.spyOn(ConfigLoader, 'getRuntimeBearer').mockImplementation(() => bearer)
     boot()
     const stack = internals.managerStack!
     try {
-      expect(mode).not.toHaveBeenCalled(); expect(transport).not.toHaveBeenCalled()
+      expect(detect).not.toHaveBeenCalled(); expect(transport).not.toHaveBeenCalled()
       const codex = stack.adapters.get('codex') as CodexWorkerAdapter
       const carrier = (codex as unknown as { managedSession: ManagedCodexAccess }).managedSession
       expect(carrier).toBeDefined()
@@ -294,12 +295,13 @@ describe('P5 集成：manager 栈启动接线（Task 6）', () => {
   })
 
   it('refuses unknown managed deployment selection before considering a host Codex fallback', async () => {
-    const mode = vi.spyOn(executionProtection, 'requiresManagedSystemExecution').mockImplementation(() => { throw new Error('unverified deployment') })
+    vi.spyOn(executionProtection, 'requiresManagedSystemExecution').mockImplementation(() => { throw new Error('unverified deployment') })
+    const detect = vi.spyOn(CodexWorkerAdapter.prototype, 'detect')
     const host = vi.spyOn(executionProtection, 'assertHostExecutionAllowed')
     boot()
     const stack = internals.managerStack!
     try {
-      expect(mode).not.toHaveBeenCalled()
+      expect(detect).not.toHaveBeenCalled()
       const codex = stack.adapters.get('codex') as CodexWorkerAdapter
       await expect(codex.detect()).rejects.toThrow('unverified deployment')
       expect(host).not.toHaveBeenCalled()
