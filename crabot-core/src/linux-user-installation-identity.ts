@@ -53,9 +53,22 @@ function account(uid: number): LinuxUserInstallationAccount {
 }
 
 /** Root's actual fixed system identity sources only; no environment-selected files or caller username. */
+function assertRoot(): void {
+  if (process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0) throw unavailable()
+}
+
+export function readLinuxUserMachineId(): string {
+  assertRoot()
+  try { return machineId() } catch { throw unavailable() }
+}
+
+export function readLinuxUserAccount(uid: number): LinuxUserInstallationAccount {
+  assertRoot()
+  if (!Number.isSafeInteger(uid) || uid <= 0 || uid > 0xfffffffe) throw unavailable()
+  try { return account(uid) } catch { throw unavailable() }
+}
+
 export function readLinuxUserInstallationIdentity(uid: number): Pick<LinuxUserInstallationRecord, 'machine_id' | 'account'> {
-  if (process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0
-    || !Number.isSafeInteger(uid) || uid <= 0 || uid > 0xfffffffe) throw unavailable()
-  try { return { account: account(uid), machine_id: machineId() } }
+  try { return { account: readLinuxUserAccount(uid), machine_id: readLinuxUserMachineId() } }
   catch { throw unavailable() }
 }

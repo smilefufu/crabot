@@ -97,6 +97,19 @@ function fixture() {
 }
 
 describe.skipIf(process.platform === 'win32')('per-instance Core recovery isolation', () => {
+  it('uses personal offset-zero launchers and withdraws only a replaced registration while retaining its original commitments', async () => {
+    const f = fixture(); f.configuration.deployment_mode = 'user'
+    for (const [i, a] of f.accounts.entries()) Object.assign(a, { port_offset: 0, registration_binding: String(i + 1).repeat(64) })
+    const service = await f.open()
+    try {
+      await expect(f.call(62001)).resolves.toMatchObject({ uid: 62001, phase: 'idle', work_settled: false })
+      await expect(f.call(62002)).resolves.toMatchObject({ uid: 62002, phase: 'idle', work_settled: true })
+      f.registry.read.mockReturnValue([{ ...f.accounts[0], ...{ registration_binding: 'e'.repeat(64) } }, f.accounts[1]])
+      await expect(f.call(62001)).rejects.toMatchObject({ code: 'NOT_READY' })
+      await expect(f.call(62002)).resolves.toMatchObject({ uid: 62002, phase: 'idle', work_settled: true })
+      f.unchanged(); expect(captured.prepare).not.toHaveBeenCalled()
+    } finally { await service.close() }
+  })
   it.each(['backend', 'uplink'] as const)('does not let a policy ready result bypass the actual %s network qualification', async role => {
     const f = fixture();vi.mocked(f.dependencies.checkPolicy).mockResolvedValue({ state: 'ready', reason_codes: [] })
     const service = await f.open();network[role].mockReturnValue(false)

@@ -12,6 +12,7 @@ import { verifySystemExecutionInstallation } from '../system-execution-installat
 import { verifyLinuxUserExecutionInstallation } from '../linux-user-execution-installation.mjs'
 import { createLinuxUserManagedCoreLauncher } from '../linux-user-managed-core.mjs'
 import { bindLinuxUserController } from '../linux-user-controller.mjs'
+import { verifyExecutionInstallation } from '../root-execution-installation.mjs'
 
 const digest = bytes => createHash('sha256').update(bytes).digest('hex')
 const options = { skip: process.platform === 'win32' }
@@ -186,6 +187,19 @@ for (const kind of ['scope', 'owner', 'bytes', 'controller', 'selection', 'effec
     await assert.rejects(verifyLinuxUserExecutionInstallation(f.root), { code: 'CRABOT_EXECUTION_INSTALLATION_UNVERIFIED' })
   })
 }
+
+for (const scope of ['system', 'user']) test('the fixed Root entry selects only protected metadata mode: ' + scope, options, async t => {
+  const f = await fixture(t, scope)
+  const result = await verifyExecutionInstallation(f.root)
+  assert.equal(result.deployment_mode, scope); assert.equal(result.core_id, f.id)
+  assert.equal(result.programs.controller, path.join(f.root, scope === 'system' ? 'scripts/system-service.mjs' : 'scripts/linux-user-service.mjs'))
+})
+
+test('personal Root selection cannot bypass existing forced system mode', options, async t => {
+  const f = await fixture(t, 'user'), exists = fs.existsSync
+  t.mock.method(fs, 'existsSync', p => p === '/etc/crabot/cluster.version' || exists(p))
+  await assert.rejects(verifyExecutionInstallation(f.root), { code: 'CRABOT_EXECUTION_INSTALLATION_UNVERIFIED' })
+})
 
 async function personalLauncher(t) {
   const f = await fixture(t, 'user'), uid = 62001, data_dir = '/srv/person data'

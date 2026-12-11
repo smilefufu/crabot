@@ -93,6 +93,7 @@ describe('fixed root managed Core launch slot', () => {
     const f = fixture()
     Object.assign(f.configuration, { deployment_mode: 'user' })
     f.configuration.account.port_offset = 0
+    Object.assign(f.configuration.account, { registration_binding: 'a'.repeat(64) })
     const launcher = f.make(), birth = await launcher.start()
     const args = f.calls.find(call => call.args.includes('StartTransientUnit'))!.args
     expect(args).toContain('CRABOT_PORT_OFFSET=0')
@@ -110,12 +111,30 @@ describe('fixed root managed Core launch slot', () => {
   })
   it.each([100, -100, 1, 9900, NaN])('refuses personal offset %s without creating a startup intent', offset => {
     const f = fixture(); Object.assign(f.configuration, { deployment_mode: 'user' })
+    Object.assign(f.configuration.account, { registration_binding: 'a'.repeat(64) })
     f.configuration.account.port_offset = offset
     expect(() => f.make()).toThrow('NOT_READY')
     expect(f.calls).toHaveLength(0); expect(f.writes).toHaveLength(0)
   })
   it.each(['desktop', null, true, {}, ''])('does not infer a deployment mode from an unknown value %j', mode => {
     const f = fixture(); Object.assign(f.configuration, { deployment_mode: mode })
+    expect(() => f.make()).toThrow('NOT_READY')
+  })
+  it('withdraws cached birth when the original account or registration is no longer current', async () => {
+    const f = fixture(), launcher = f.make(), birth = await launcher.start()
+    expect(launcher.lookup(birth.instance_id)).toEqual(birth)
+    f.deps.verifyAccount.mockReturnValue(false)
+    expect(launcher.lookup(birth.instance_id)).toBeUndefined()
+    expect(launcher.snapshot().phase).toBe('running')
+    expect(f.calls.filter(call => call.args[0] === 'stop')).toHaveLength(0)
+  })
+  it.each([undefined, '', 'a'.repeat(63), 'A'.repeat(64), null])('requires the personal original registration binding %j', binding => {
+    const f = fixture(); Object.assign(f.configuration, { deployment_mode: 'user' })
+    Object.assign(f.configuration.account, { port_offset: 0, registration_binding: binding })
+    expect(() => f.make()).toThrow('NOT_READY'); expect(f.writes).toHaveLength(0); expect(f.calls).toHaveLength(0)
+  })
+  it('does not allow a personal registration marker to change an employee launch binding', () => {
+    const f = fixture(); Object.assign(f.configuration.account, { registration_binding: 'a'.repeat(64) })
     expect(() => f.make()).toThrow('NOT_READY')
   })
   it('diagnoses dispatch uncertainty without exposing raw errors or replaying start', async () => {

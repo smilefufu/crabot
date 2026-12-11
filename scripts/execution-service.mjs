@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url'
 import fs from 'node:fs'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
-import { verifySystemExecutionInstallation } from './lib/system-execution-installation.mjs'
+import { verifyExecutionInstallation } from './lib/root-execution-installation.mjs'
 import product from './lib/product-runtime.cjs'
 import { executionInstallRetry } from './lib/execution-install-diagnostics.mjs'
 import { activeExecutionBootInvocation, executionManagerState } from './lib/execution-systemd-boot.mjs'
@@ -13,7 +13,7 @@ const root = path.resolve(fileURLToPath(new URL('../', import.meta.url)))
 let stage = 'verify_installation'
 try {
   if (process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0 || process.argv.length !== 2) throw new Error('unverified invocation')
-  const installed = await verifySystemExecutionInstallation(root)
+  const installed = await verifyExecutionInstallation(root)
   const runtime = product.loadProductRuntime(root, { required: true })
   if (process.execPath !== installed.programs.node || !runtime.executables.python) throw new Error('unverified runtime')
   const python = fs.realpathSync(path.join(runtime.pythonHome, 'bin/python3.12'))
@@ -28,7 +28,23 @@ try {
     import('../crabot-core/dist/execution-platform-upgrade.js'),
     import('../crabot-core/dist/execution-platform-boot.js'),
   ])
-  const registry = new SystemRegistry(), uplink = resolveLinuxAccount('crabot-execution-uplink')
+  let registry, assertAvailable
+  if (installed.deployment_mode === 'user') {
+    stage = 'verify_user_registration'
+    const { LinuxUserInstallationRegistry } = await import('../crabot-core/dist/linux-user-installation-registry.js')
+    registry = new LinuxUserInstallationRegistry(installed.core_id, (uid, reason) => {
+      console.error('[crabot-execution] personal_registration uid=' + uid + ' reason=' + reason + '；请检查原 Root 个人登记、本机账号及所选完整发行，保留原数据和账本。')
+    })
+    assertAvailable = (_peer, uid) => {
+      const account = registry.read().find(a => a.uid === uid)
+      if (!account) throw new Error('personal registration unavailable')
+      registry.verifyAccount(account)
+    }
+  } else {
+    registry = new SystemRegistry()
+    assertAvailable = (peer, uid, method) => assertExecutionStartupAvailable(peer, uid, method, { registry, inspect: native.inspectProcess, root })
+  }
+  const uplink = resolveLinuxAccount('crabot-execution-uplink')
   const bootActivation = await activeExecutionBootInvocation()
   stage = 'recover_original_platform'
   const service = await listenExecutionServices(native, (generation, assertOwner) => {
@@ -48,10 +64,13 @@ try {
       boot = assertExecutionBootPrepared(install, new ExecutionPlatformBootJournal(executionBootRecoveryFile, assertOwner), binding)
     }
     stage = 'recover_original_platform'
-    return createInstalledLinuxExecutionServices({ root, core_id: installed.core_id,
+    return createInstalledLinuxExecutionServices({ root, core_id: installed.core_id, deployment_mode: installed.deployment_mode,
       programs: installed.programs, python, native, registry, uplink, boot,
-      qualifyInstallation: async () => (await verifySystemExecutionInstallation(root)).core_id === installed.core_id,
-      assertAvailable: (peer, uid, method) => assertExecutionStartupAvailable(peer, uid, method, { registry, inspect: native.inspectProcess, root }),
+      qualifyInstallation: async () => {
+        const current = await verifyExecutionInstallation(root)
+        return current.core_id === installed.core_id && current.deployment_mode === installed.deployment_mode
+      },
+      assertAvailable,
     }, generation, assertOwner)
   })
   const keepAlive = setInterval(() => {}, 1000)
@@ -90,6 +109,7 @@ try {
     verify_platform_handoff: '通过 sudo crabot system status 核对原升级作业的保护交接阶段，再用 sudo crabot system recover <作业 ID> 核验原效果。',
     verify_boot_recovery: '检查 crabot-execution-boot.service 及本次开机的恢复记录。修复可确认的前提后通过固定 boot unit 复验，保留原设施和账本。',
     verify_platform: '检查 Linux real/effective root 与固定受管入口。',
+    verify_user_registration: '检查 /var/lib/crabot-user-sandbox 的原 Root 目录、本机机器标识与本人 installation.json，保留原登记、账本和成果；不要另建空记录代替损坏登记。',
     verify_capacity_profile: '检查当前完整发行的 execution-profile.json、架构及预算覆盖，使用匹配完整安装包修复。',
     read_original_platform_identity: '检查 /var/lib/crabot-execution 内原 object-capacity.json、platform-key.json 和 uplink-account.json 的身份与私有权限；不重建原凭据。',
     verify_fixed_services: '检查固定 control/network/engine/server/uplink 服务定义、原 MainPID/InvocationID 和实际限额；不借接替换进程。',

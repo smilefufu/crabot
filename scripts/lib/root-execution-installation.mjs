@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto'
 import location from './cli-location.cjs'
 import product from './product-runtime.cjs'
 import { verifyCoreRelease } from './core-release.mjs'
+import hostExecution from './system-host-execution.cjs'
 
 const fail = (detail = '') => { throw Object.assign(new Error('执行保护安装无法核验。' + detail + '请管理员检查当前选中的完整受管发行及其只读权限，使用完整匹配安装包修复。'),
   { code: 'CRABOT_EXECUTION_INSTALLATION_UNVERIFIED' }) }
@@ -75,4 +76,20 @@ export async function verifyRootExecutionInstallation(root, scope) {
     const code = /^[A-Z0-9_]{1,64}$/.test(error.code ?? '') ? '（' + error.code + '）' : ''
     fail('检查环节：' + stage + code + '。')
   }
+}
+
+/** Fixed Root entry selects its own protected deployment mode; no frame or environment can choose it. */
+export async function verifyExecutionInstallation(root) {
+  if (process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0 || typeof root !== 'string'
+    || root !== path.resolve(root) || fs.realpathSync(root) !== root) fail('固定 Root 入口或路径无法核验。')
+  for (let parent = root;; parent = path.dirname(parent)) {
+    protectedEntry(parent, true, false)
+    if (parent === path.dirname(parent)) break
+  }
+  const install = path.dirname(path.dirname(root))
+  protectedEntry(path.join(install, 'cli-installation.json'), false)
+  const scope = location.readCliMetadata(install).scope
+  if (scope === 'user' && hostExecution.requiresManagedSystemExecution({ scope })) fail('宿主已有 system mode 登记，不能选择个人保护入口。')
+  const installed = await verifyRootExecutionInstallation(root, scope)
+  return Object.freeze({ ...installed, deployment_mode: scope })
 }

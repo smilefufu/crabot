@@ -24,6 +24,7 @@ import { isDeepStrictEqual } from 'node:util'
 
 type Dependencies = Parameters<typeof createLinuxExecutionServices>[1]
 interface InstalledRuntime {
+  deployment_mode?: 'system' | 'user'
   root: string
   core_id: string
   python: string
@@ -170,12 +171,16 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
         },
         assertAvailable: plan => {
           assertOwner()
-          const { assertSystemControlAvailable } = require('../../scripts/lib/system-context.mjs')
-          assertSystemControlAvailable(plan.account)
+          if (input.deployment_mode === 'user') registry.verifyAccount(plan.account)
+          else {
+            const { assertSystemControlAvailable } = require('../../scripts/lib/system-context.mjs')
+            assertSystemControlAvailable(plan.account)
+          }
         },
         sourceReceipt: (plan, original) => provisioning.boot.source(plan, original),
       } : undefined
       const services = await createLinuxExecutionServices({ state, plans: state + '/plans', boot_id: objects.platform.identity.boot_id,
+        deployment_mode: input.deployment_mode,
         programs, capacity: profile.capacity, instance_limits: catalog.instance_limits, baselines: catalog.baselines,
         work_slots: catalog.work_slots, controls: catalog.controls,
         helper: { parent: role('helpers'), budget: profile.helper_budget, max_in_flight: profile.helper_concurrency,
@@ -196,7 +201,7 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
         },
         checkPolicy: checkBackendProtection,
         assertAvailable: input.assertAvailable,
-        coordinateBootAutostart: (targets, current, run) => {
+        coordinateBootAutostart: input.deployment_mode === 'user' ? undefined : (targets, current, run) => {
           const { coordinateSystemBootAutostart } = require('../../scripts/lib/system-boot-autostart.mjs')
           return coordinateSystemBootAutostart(objects.platform.identity.boot_id, targets, current, run)
         },

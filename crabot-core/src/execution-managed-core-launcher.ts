@@ -13,7 +13,7 @@ import { assertExecutionManagedCoreLaunch, copyExecutionManagedCoreRecord } from
 import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
 import type { LinuxExecutionObjectCapacity } from './execution-linux-object-capacity.js'
 
-interface Account { uid: number; gid: number; user: string; home: string; data_dir: string; port_offset: number; enabled: boolean; autostart: boolean }
+interface Account { uid: number; gid: number; user: string; home: string; data_dir: string; port_offset: number; enabled: boolean; autostart: boolean; registration_binding?: string }
 interface Native {
   inspectProcess(pid: number): WorkerProcessIdentity | null
   inspectProcessArguments(pid: number): string[]
@@ -106,6 +106,7 @@ export class LinuxExecutionManagedCoreLauncher {
       || !Number.isSafeInteger(a.gid) || a.gid < 0 || a.gid > 0xfffffffe || typeof a.user !== 'string' || !/^[^\s\x00-\x1f\x7f/:.-][^\s\x00-\x1f\x7f/:]{0,255}$/.test(a.user)
       || !['system', 'user'].includes(mode) || !canonical(a.home) || !canonical(a.data_dir) || !Number.isSafeInteger(a.port_offset)
       || (mode === 'user' ? a.port_offset !== 0 : a.port_offset < 100 || a.port_offset > 9900 || a.port_offset % 100 !== 0)
+      || (mode === 'user' ? typeof a.registration_binding !== 'string' || !/^[a-f0-9]{64}$/.test(a.registration_binding) : a.registration_binding !== undefined)
       || typeof a.enabled !== 'boolean' || typeof a.autostart !== 'boolean'
       || c.instance_id !== createHash('sha256').update(String(a.uid) + '\0' + a.data_dir).digest('hex')
       || ![c.node, c.controller_entry, c.core_entry].every(canonical) || !positive(c.wait_ms) || c.wait_ms > 90000) unavailable()
@@ -140,6 +141,7 @@ export class LinuxExecutionManagedCoreLauncher {
     if (this.blocked || this.record.phase !== 'running' || instance_id !== this.configuration.instance_id) return undefined
     try {
       this.dependencies.assertOwner()
+      if (this.dependencies.verifyAccount(structuredClone(this.configuration.account)) !== true) return undefined
       const baseline = this.dependencies.ledger.getBaseline(this.record.baseline_id), limits = this.record.launch!.limits
       if (!baseline || baseline.instance_id !== instance_id || baseline.resources.memory_bytes !== limits.memory_bytes || baseline.resources.pids !== limits.pids) return undefined
       this.parentLimits(this.record.launch!, false)

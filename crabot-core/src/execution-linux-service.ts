@@ -42,6 +42,7 @@ type CoreConfiguration = ConstructorParameters<typeof LinuxExecutionManagedCoreL
 type Account = CoreConfiguration['account']
 type Native = ConstructorParameters<typeof LinuxExecutionManagedCoreAuthority>[0] & { inspectPeer(fd: number): WorkerProcessIdentity | null }
 interface SharedConfiguration {
+  deployment_mode?: 'system' | 'user'
   state: string
   plans: string
   boot_id: string
@@ -116,7 +117,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
     try {
       assertOwner()
       const current = accounts().find(a => a.uid === expected.uid)
-      if (!current?.enabled || !['uid','gid','user','home','data_dir','port_offset'].every(key => current[key as keyof Account] === expected[key as keyof Account])) return false
+      if (!current?.enabled || !['uid','gid','user','home','data_dir','port_offset','registration_binding'].every(key => current[key as keyof Account] === expected[key as keyof Account])) return false
       const actual = d.registry.verifyAccount(current)
       return ['uid','gid','user','home'].every(key => actual[key as keyof typeof actual] === expected[key as keyof Account])
     } catch { return false }
@@ -148,7 +149,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       if (!item) return undefined
       // A shared registry read/owner failure must propagate, not become a slot failure.
       const entries = accounts().filter(a => a.uid === uid), current = entries[0]
-      if (entries.length !== 1 || !['uid','gid','user','home','data_dir','port_offset'].every(key => current[key as keyof Account] === item.account[key as keyof Account])) {
+      if (entries.length !== 1 || !['uid','gid','user','home','data_dir','port_offset','registration_binding'].every(key => current[key as keyof Account] === item.account[key as keyof Account])) {
         unavailable.set(uid, 'OWNER_UNVERIFIED');return undefined
       }
       try {
@@ -161,7 +162,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
         const journal = storage.kind === 'sqlite' ? new SqliteExecutionRecordJournal(store!, 'core', item.baseline_id)
           : new PrivateExecutionJournal<ReturnType<LinuxExecutionManagedCoreLauncher['snapshot']>>(c.state, 'core-' + item.baseline_id + '.json', 16384)
         // Retry only excluded original records; never replace an active in-memory owner.
-        const launcher = new LinuxExecutionManagedCoreLauncher({ ...item, account: { ...item.account, enabled: true }, node: c.programs.node,
+        const launcher = new LinuxExecutionManagedCoreLauncher({ ...item, deployment_mode: c.deployment_mode, account: { ...item.account, enabled: true }, node: c.programs.node,
           controller_entry: c.programs.controller, core_entry: c.programs.core }, journal, {
           native: d.native, ledger, assertOwner, qualifyInstallation: async () => {
             assertControlProtection();store?.assertAvailable();const qualified = await d.qualifyInstallation()

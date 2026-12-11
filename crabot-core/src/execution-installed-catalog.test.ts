@@ -11,11 +11,12 @@ import type { LinuxExecutionInstalledProfile } from './execution-installed-profi
 
 const directories: string[] = []
 afterEach(() => { for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true }) })
-function fixture(change?: (rows: ExecutionPlatformStateChange[]) => void) {
+function fixture(change?: (rows: ExecutionPlatformStateChange[]) => void, personal = false) {
   const state = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'crabot-installed-catalog-')));directories.push(state);fs.chmodSync(state, 0o700)
   const profile = { work_parent: { memory_bytes: 800, pids: 128, nano_cpus: 1000000000 }, core_budget: { memory_bytes: 200, pids: 32, nano_cpus: 500000000 },
     work_baseline: { memory_bytes: 16, pids: 1 }, work_slots_per_instance: 2, core_wait_ms: 1000 } as LinuxExecutionInstalledProfile
-  const account = { uid: 62001, gid: 62001, user: 'first', home: '/home/first', data_dir: '/home/first/.crabot/data-100', port_offset: 100, enabled: true, autostart: false }
+  const account = { uid: 62001, gid: 62001, user: 'first', home: '/home/first', data_dir: personal ? '/home/first/.crabot/data' : '/home/first/.crabot/data-100',
+    port_offset: personal ? 0 : 100, enabled: true, autostart: false, ...(personal ? { registration_binding: 'a'.repeat(64) } : {}) }
   const plan = installedExecutionInstancePlan(account, profile), parents = installedExecutionInstanceParents(plan, profile)
   const identity = { boot_id: '11111111-1111-4111-8111-111111111111', cgroup_inode: '123', invocation_id: 'a'.repeat(32) }
   const control = { baseline_id: plan.control_baseline_id, instance_id: plan.instance_id, uid: account.uid, parent: parents.control, identity }
@@ -27,7 +28,8 @@ function fixture(change?: (rows: ExecutionPlatformStateChange[]) => void) {
       after: { baseline_id: b.baseline_id, instance_id: plan.instance_id, parent: parents.slots[i], identity: { ...identity, cgroup_inode: String(124 + i) }, lease: null } })),
     { kind: 'provision', key: plan.instance_id, before: null, after: { version: 1, operation_id: '22222222-2222-4222-8222-222222222222', uid: account.uid,
       instance_id: plan.instance_id, binding_sha256: createHash('sha256').update(JSON.stringify({ uid: account.uid, gid: account.gid, user: account.user,
-        home: account.home, data_dir: account.data_dir, port_offset: account.port_offset })).digest('hex'), profile_sha256: plan.profile_sha256, phase: 'prepared' } },
+        home: account.home, data_dir: account.data_dir, port_offset: account.port_offset,
+        ...(account.registration_binding ? { registration_binding: account.registration_binding } : {}) })).digest('hex'), profile_sha256: plan.profile_sha256, phase: 'prepared' } },
   ]
   change?.(rows)
   const limits = { database_bytes: 1048576, journal_bytes: 2097152, record_bytes: 32768, records: 256, transaction_bytes: 131072, transaction_records: 32, cache_bytes: 65536, busy_ms: 100 }
@@ -38,6 +40,21 @@ function fixture(change?: (rows: ExecutionPlatformStateChange[]) => void) {
 const digest = (file: string) => createHash('sha256').update(fs.readFileSync(file)).digest('hex')
 
 describe('installed catalog recovery from original SQL facts', () => {
+  it('cold-recovers only the original personal installation and preserves the ledger after same-UID replacement', () => {
+    const f = fixture(appendIdleCore, true), before = digest(f.file)
+    try {
+      const original = recoverInstalledExecutionCatalog(f.store, [f.account], f.profile, f.identity.boot_id)
+      expect(original.controls).toHaveLength(1); expect(original.controls[0].account.port_offset).toBe(0)
+      const replacement = { ...f.account, registration_binding: 'b'.repeat(64) }
+      const denied = recoverInstalledExecutionCatalog(f.store, [replacement], f.profile, f.identity.boot_id)
+      expect(denied.controls).toEqual([]); expect(denied.resources.size).toBe(0)
+      expect(denied.baselines).toEqual(original.baselines); expect(denied.instance_limits).toEqual(original.instance_limits)
+      expect(denied.work_slots).toEqual(original.work_slots); expect(digest(f.file)).toBe(before)
+      expect(() => readExecutionBootInstance(f.store, installedExecutionInstancePlan(replacement, f.profile), f.profile, f.identity.boot_id)).toThrow()
+      expect(recoverInstalledExecutionCatalog(f.store, [f.account], f.profile, f.identity.boot_id).controls).toHaveLength(1)
+      expect(digest(f.file)).toBe(before)
+    } finally { f.store.close() }
+  })
   it('preserves original kernel identities and database bytes without adopting current objects', () => {
     const f = fixture(), before = digest(f.file)
     try {

@@ -10,6 +10,7 @@ import type { ExecutionPlatformState } from './execution-platform-state.js'
 import { hasExecutionInstanceProvisionShape } from './execution-platform-state-types.js'
 import { copyExecutionControlSlot } from './execution-control-reclaim.js'
 import { ExecutionControlError } from './execution-control-protocol.js'
+import { executionAccountBinding } from './execution-account-binding.js'
 
 type Account = LinuxExecutionServiceConfiguration['controls'][number]['account']
 const hash = (s: string) => createHash('sha256').update(s).digest('hex')
@@ -72,7 +73,7 @@ export function recoverInstalledExecutionCatalog(store: ExecutionPlatformState, 
       || !isDeepStrictEqual(instance_limits.get(row.instance_id), plan.limit)
       || plan.baselines.some(b => !baselines.some(original => isDeepStrictEqual(original, b)))) continue
     const original = store.read('provision', plan.instance_id)
-    const a = account, binding = hash(JSON.stringify({ uid: a.uid, gid: a.gid, user: a.user, home: a.home, data_dir: a.data_dir, port_offset: a.port_offset }))
+    const binding = executionAccountBinding(account)
     if (!original || !hasExecutionInstanceProvisionShape(original) || original.phase !== 'prepared'
       || original.uid !== account.uid || original.profile_sha256 !== plan.profile_sha256
       || original.binding_sha256 !== binding) continue

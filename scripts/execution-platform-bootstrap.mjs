@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { verifySystemExecutionInstallation } from './lib/system-execution-installation.mjs'
+import { verifyExecutionInstallation } from './lib/root-execution-installation.mjs'
 import product from './lib/product-runtime.cjs'
 import { assertExecutionHostNetwork } from './lib/execution-host-namespace.mjs'
 
@@ -14,7 +14,7 @@ try {
   const role = process.argv[2]
   if (process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0 || process.argv.length !== 3
     || !['server', 'uplink'].includes(role) || typeof process.execve !== 'function') throw new Error('unverified role')
-  const installed = await verifySystemExecutionInstallation(root), runtime = product.loadProductRuntime(root, { required: true })
+  const installed = await verifyExecutionInstallation(root), runtime = product.loadProductRuntime(root, { required: true })
   if (process.execPath !== installed.programs.node) throw new Error('unverified runtime')
   const python = fs.realpathSync(path.join(runtime.pythonHome, 'bin/python3.12'))
   stage = 'verify_original_anchor'

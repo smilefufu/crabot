@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { LinuxExecutionManagedCoreLauncher } from '../../crabot-core/dist/execution-managed-core-launcher.js'
 import { verifyLinuxUserExecutionInstallation } from './linux-user-execution-installation.mjs'
+import { linuxUserRegistrationBinding } from '../../crabot-core/dist/linux-user-installation-record.js'
 
 const unavailable = () => Object.assign(new Error('本机个人安装或其原受管启动绑定无法核验。'), { code: 'NOT_READY' })
 
@@ -24,7 +25,8 @@ export function createLinuxUserManagedCoreLauncher({ root, installation, configu
   }
   const programs = { node: path.join(root, '.product-runtime/node/bin/node'), controller: path.join(root, 'scripts/linux-user-service.mjs'),
     core: path.join(root, 'crabot-core/dist/main.js'), helper: path.join(root, 'crabot-core/dist/execution-linux-resource-helper-main.js') }
-  const account = { ...original.account, data_dir: original.data_dir, port_offset: 0, enabled: true, autostart: false }
+  const account = { ...original.account, data_dir: original.data_dir, port_offset: 0, enabled: true, autostart: false,
+    registration_binding: linuxUserRegistrationBinding(original) }
   const instance_id = createHash('sha256').update(account.uid + '\0' + account.data_dir).digest('hex')
   return new LinuxExecutionManagedCoreLauncher({ deployment_mode: 'user',
     baseline_id: configuration.baseline_id, instance_id, account,

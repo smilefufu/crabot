@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { executionAccountBinding } from './execution-account-binding.js'
 import { isDeepStrictEqual } from 'node:util'
 import path from 'node:path'
 import type { LinuxExecutionManagedCoreLauncher } from './execution-managed-core-launcher.js'
@@ -44,7 +45,7 @@ const failure = (code: 'NOT_READY' | 'OUTCOME_UNKNOWN' | 'CAPACITY_WAIT' | 'STAL
 const immutable = (slot: LinuxExecutionResourceSlot) => ({ ...slot, lease: null })
 export function executionInstanceBinding(plan: LinuxExecutionInstancePlan): string {
   const a = plan.account
-  return hash(JSON.stringify({ uid: a.uid, gid: a.gid, user: a.user, home: a.home, data_dir: a.data_dir, port_offset: a.port_offset }))
+  return executionAccountBinding(a)
 }
 
 /** Root-only state machine. SQL transactions never include OS preparation or live catalog callbacks. */
