@@ -1,0 +1,149 @@
+import { EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
+import { describe, expect, it, vi } from 'vitest'
+import type { WorkerProcessIdentity } from 'crabot-shared'
+import { MacUserSandboxVmCarrier } from './macos-user-vm-carrier.js'
+
+const mocks = vi.hoisted(() => ({ spawn: vi.fn() }))
+vi.mock('node:child_process', () => ({ spawn: mocks.spawn }))
+const tick = () => new Promise<void>(resolve => setImmediate(resolve))
+const id = '11111111-1111-4111-8111-111111111111'
+
+function fixture(options: { holdClose?: boolean; omitStopped?: boolean; alter?: (event: any) => void } = {}) {
+  const parent: WorkerProcessIdentity = { pid: process.pid, parent: 1, owner: String(process.getuid!()), started: '100:2', executable: '/fixed/node' }
+  const peer: WorkerProcessIdentity = { pid: 12345, parent: process.pid, owner: parent.owner, started: '200:3', executable: '/fixed/crabot-user-sandbox-vm' }
+  const child = Object.assign(new EventEmitter(), { pid: peer.pid, stdin: new PassThrough(), stdout: new PassThrough(),
+    stderr: new PassThrough(), stdio: [null, null, null, null, null, null, new PassThrough()] })
+  const commands: any[] = []
+  let exited = false, input = '', spawned = false
+  const close = () => { exited = true; child.emit('close', 0, null) }
+  const event = (frame: any) => { options.alter?.(frame); child.stdout.write(JSON.stringify(frame) + '\n') }
+  child.stdin.on('data', bytes => {
+    input += bytes
+    for (;;) {
+      const end = input.indexOf('\n'); if (end < 0) return
+      const request = JSON.parse(input.slice(0, end)); input = input.slice(end + 1); commands.push(request)
+      if (request.command === 'configure') event({ version: 1, event: 'running', vm_id: id, cpu_count: 1, memory_bytes: 1024 ** 3 })
+      if (request.command === 'connect') event({ version: 1, event: 'connected', vm_id: id })
+      if (request.command === 'stop') {
+        if (!options.omitStopped) event({ version: 1, event: 'stopped', vm_id: id })
+        if (!options.holdClose) close()
+      }
+    }
+  })
+  child.stdin.on('finish', () => { if (!options.holdClose && !exited) close() })
+  mocks.spawn.mockReset().mockImplementation(() => {
+    spawned = true
+    setImmediate(() => {
+      child.emit('spawn')
+      event({ version: 1, event: 'ready', available: true, subject: {
+        pid: peer.pid, parent_pid: parent.pid, parent_started: parent.started, owner_uid: Number(parent.owner),
+      } })
+    })
+    return child
+  })
+  const host = { assertOwner: vi.fn(), requireCurrent: vi.fn(async () => {}), program: vi.fn(() => peer.executable),
+    inspectProcess: vi.fn((pid: number) => pid === parent.pid ? parent : pid === peer.pid && !exited ? peer : null),
+    originalExited: vi.fn(() => exited), terminate: vi.fn(() => { close() }) }
+  const carrier = new MacUserSandboxVmCarrier(host)
+  const profile = { vm_id: id, cpu_count: 1, memory_bytes: 1024 ** 3, kernel_sha256: 'a'.repeat(64), initrd_sha256: 'b'.repeat(64),
+    disk: { device: '1', inode: '2', bytes: 1024 ** 2 } }
+  return { carrier, host, parent, peer, child, commands, profile, event, close, get spawned() { return spawned } }
+}
+
+describe.skipIf(process.platform !== 'darwin')('Core fixed macOS VM carrier', () => {
+  it('binds the real process subject and fixed inherited descriptors; transport is not execution readiness', async () => {
+    const f = fixture(), session = await f.carrier.launch(f.profile, [31, 32, 33])
+    expect(mocks.spawn).toHaveBeenCalledWith('/fixed/crabot-user-sandbox-vm', [], expect.objectContaining({
+      cwd: '/', env: { PATH: '/usr/bin:/bin', LANG: 'C' }, stdio: ['pipe', 'pipe', 'pipe', 31, 32, 33, 'pipe'],
+    }))
+    expect(f.commands.map(x => x.command)).toEqual(['configure', 'connect'])
+    expect(f.commands[0]).toMatchObject({ version: 1, parent_started: f.parent.started, vm_id: id })
+    expect(session.transport).toBe(f.child.stdio[6])
+    expect(session).not.toHaveProperty('execution_ready')
+    expect(await session.stop()).toBe('stopped')
+  })
+  it('does not dispatch before the original owner and installation are current', async () => {
+    const f = fixture(); f.host.requireCurrent.mockRejectedValue(new Error('revoked'))
+    await expect(f.carrier.launch(f.profile, [31, 32, 33])).rejects.toMatchObject({ code: 'NOT_READY' })
+    expect(f.spawned).toBe(false)
+  })
+  it.each(['pid', 'parent_pid', 'parent_started', 'owner_uid', 'extra'])('rejects a false ready subject %s before configure', async key => {
+    const f = fixture({ alter: frame => { if (frame.event === 'ready') frame.subject[key] = key === 'parent_started' ? 'wrong' : 0 } })
+    await expect(f.carrier.launch(f.profile, [31, 32, 33])).rejects.toMatchObject({ code: 'NOT_READY' })
+    expect(f.commands).toEqual([])
+    await expect(f.carrier.launch(f.profile, [31, 32, 33])).rejects.toMatchObject({ code: 'NOT_READY' })
+    expect(mocks.spawn).toHaveBeenCalledTimes(1)
+  })
+  it.each(['vm_id', 'memory_bytes', 'cpu_count', 'extra'])('rejects mismatched running %s before connect', async key => {
+    const f = fixture({ alter: frame => { if (frame.event === 'running') frame[key] = key === 'vm_id' ? '22222222-2222-4222-8222-222222222222' : 2 } })
+    await expect(f.carrier.launch(f.profile, [31, 32, 33])).rejects.toMatchObject({ code: 'NOT_READY' })
+    expect(f.commands.some(x => x.command === 'connect')).toBe(false)
+  })
+  it('requires actual close as well as stopped and retains the unique attempt meanwhile', async () => {
+    const f = fixture({ holdClose: true }), session = await f.carrier.launch(f.profile, [31, 32, 33])
+    let finished = false
+    const result = session.stop().then(value => { finished = true; return value })
+    await tick(); expect(finished).toBe(false)
+    await expect(f.carrier.launch(f.profile, [31, 32, 33])).rejects.toMatchObject({ code: 'NOT_READY' })
+    f.close(); expect(await result).toBe('stopped')
+  })
+  it('keeps a closed process without stopped unknown; closing a transport never returns resources', async () => {
+    const f = fixture({ omitStopped: true }), session = await f.carrier.launch(f.profile, [31, 32, 33])
+    expect(await session.stop()).toBe('unknown')
+    await expect(f.carrier.launch(f.profile, [31, 32, 33])).rejects.toMatchObject({ code: 'NOT_READY' })
+    expect(mocks.spawn).toHaveBeenCalledTimes(1)
+  })
+  it('cannot certify exit from a close callback when the original OS generation remains unknown', async () => {
+    const f = fixture(), session = await f.carrier.launch(f.profile, [31, 32, 33])
+    f.host.originalExited.mockReturnValue(false)
+    expect(await session.stop()).toBe('unknown')
+  })
+  it('can observe an original stopped VM after a native failure without writing to its ended control input', async () => {
+    const f = fixture({ holdClose: true }), session = await f.carrier.launch(f.profile, [31, 32, 33])
+    f.event({ version: 1, event: 'failed', vm_id: id, code: 'CONTROL_LOST' })
+    const stopping = session.stop(); await tick()
+    f.event({ version: 1, event: 'stopped', vm_id: id }); f.close()
+    expect(await stopping).toBe('stopped')
+    expect(f.commands.map(x => x.command)).toEqual(['configure', 'connect'])
+  })
+  it('stops the original carrier after ownership is revoked without launching a replacement', async () => {
+    const f = fixture(), session = await f.carrier.launch(f.profile, [31, 32, 33])
+    f.host.requireCurrent.mockRejectedValue(new Error('revoked'))
+    expect(await session.stop()).toBe('stopped')
+    expect(mocks.spawn).toHaveBeenCalledTimes(1)
+  })
+  it('cannot release a newer live attempt by stopping the already-stopped old session again', async () => {
+    const f = fixture(), old = await f.carrier.launch(f.profile, [31, 32, 33])
+    expect(await old.stop()).toBe('stopped')
+    const next = fixture(); next.peer.started = '300:4'
+    f.host.inspectProcess.mockImplementation(next.host.inspectProcess)
+    f.host.originalExited.mockImplementation(next.host.originalExited)
+    const current = await f.carrier.launch(next.profile, [31, 32, 33])
+    expect(await old.stop()).toBe('stopped')
+    await expect(f.carrier.launch(next.profile, [31, 32, 33])).rejects.toMatchObject({ code: 'NOT_READY' })
+    expect(mocks.spawn).toHaveBeenCalledTimes(1)
+    expect(await current.stop()).toBe('stopped')
+  })
+  it('rechecks original authority before connect and still closes that original VM', async () => {
+    const f = fixture()
+    f.host.requireCurrent.mockResolvedValueOnce().mockResolvedValueOnce().mockRejectedValue(new Error('revoked'))
+    await expect(f.carrier.launch(f.profile, [31, 32, 33])).rejects.toMatchObject({ code: 'NOT_READY' })
+    expect(f.commands.map(x => x.command)).toEqual(['configure', 'stop'])
+  })
+  it('rejects invalid material and profile input without creating a child', async () => {
+    const f = fixture()
+    await expect(f.carrier.launch(f.profile, [31, 31, 33])).rejects.toMatchObject({ code: 'NOT_READY' })
+    await expect(f.carrier.launch({ ...f.profile, disk: { ...f.profile.disk, inode: '1'.repeat(8193) } }, [31, 32, 33]))
+      .rejects.toMatchObject({ code: 'NOT_READY' })
+    expect(f.spawned).toBe(false)
+  })
+  it('bounds stdout and refuses unsolicited duplicate facts', async () => {
+    for (const bytes of [Buffer.alloc(8193, 0x61), Buffer.from(JSON.stringify({ version: 1, event: 'connected', vm_id: id }) + '\n')]) {
+      const f = fixture(), session = await f.carrier.launch(f.profile, [31, 32, 33])
+      f.child.stdout.write(bytes)
+      expect(await session.stop()).toBe('unknown')
+      expect(f.commands.filter(x => x.command === 'connect')).toHaveLength(1)
+    }
+  })
+})

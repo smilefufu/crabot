@@ -1,0 +1,240 @@
+import { spawn, type ChildProcess } from 'node:child_process'
+import type { Duplex } from 'node:stream'
+import path from 'node:path'
+import { TextDecoder, isDeepStrictEqual } from 'node:util'
+import { RuntimeRpcError, type WorkerProcessIdentity } from 'crabot-shared'
+import type { MacUserSandboxVmConfiguration } from './macos-user-vm-types.js'
+
+interface CarrierHost {
+  /** Original exclusive VM record, installation and resource reservation. No Actor-supplied proof. */
+  assertOwner(): void
+  requireCurrent(): Promise<void>
+  program(): string
+  inspectProcess(pid: number): WorkerProcessIdentity | null
+  originalExited(original: WorkerProcessIdentity): boolean
+  terminate(original: WorkerProcessIdentity): void
+}
+type Profile = Omit<MacUserSandboxVmConfiguration, 'version' | 'command' | 'parent_started'>
+type Materials = readonly [number, number, number]
+const unavailable = () => new RuntimeRpcError('NOT_READY', '本机私有 VM 载体无法核验；请查看执行保护诊断后重试。')
+const closed = (v: unknown, fields: string): v is Record<string, unknown> => !!v && typeof v === 'object'
+  && !Array.isArray(v) && Object.keys(v).sort().join(',') === fields
+const integer = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v > 0
+const uuid = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(v)
+const failures = ['INVALID_CONFIGURATION', 'VIRTUALIZATION_UNAVAILABLE', 'VM_START_FAILED', 'VM_STOP_UNKNOWN', 'VSOCK_UNAVAILABLE', 'CONTROL_LOST']
+
+/** Fixed carrier transport only. It neither verifies guest execution protection nor releases a resource ledger. */
+export class MacUserSandboxVmCarrier {
+  private attempt?: object
+  constructor(private readonly host: CarrierHost) {
+    if (process.platform !== 'darwin') throw unavailable()
+    host.assertOwner()
+  }
+
+  async launch(input: Profile, materials: Materials): Promise<{ transport: Duplex; stop(): Promise<'stopped' | 'unknown'> }> {
+    if (this.attempt) throw unavailable()
+    const attempt = this.attempt = {}
+    let session: CarrierSession | undefined
+    try {
+      if (!closed(input, 'cpu_count,disk,initrd_sha256,kernel_sha256,memory_bytes,vm_id') || !uuid(input.vm_id)
+        || !integer(input.cpu_count) || !integer(input.memory_bytes) || input.memory_bytes % 1048576 !== 0
+        || typeof input.kernel_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(input.kernel_sha256)
+        || typeof input.initrd_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(input.initrd_sha256)
+        || !closed(input.disk, 'bytes,device,inode') || !integer(input.disk.bytes)
+        || typeof input.disk.device !== 'string' || !/^[1-9][0-9]{0,19}$/.test(input.disk.device)
+        || typeof input.disk.inode !== 'string' || !/^[1-9][0-9]{0,19}$/.test(input.disk.inode)
+        || !Array.isArray(materials) || materials.length !== 3 || new Set(materials).size !== 3
+        || !materials.every(fd => integer(fd) && fd > 2)) throw unavailable()
+      const profile = Object.freeze({ ...input, disk: Object.freeze({ ...input.disk }) }), fds = [...materials] as [number, number, number]
+      this.host.assertOwner(); await this.host.requireCurrent(); this.host.assertOwner()
+      const observed = this.host.inspectProcess(process.pid), program = this.host.program()
+      if (!observed || observed.pid !== process.pid || observed.owner !== String(process.getuid!()) || observed.owner === '0'
+        || !/^[0-9]+:[0-9]+$/.test(observed.started) || !path.isAbsolute(program)
+        || path.basename(program) !== 'crabot-user-sandbox-vm') throw unavailable()
+      const parent = { ...observed }, config: MacUserSandboxVmConfiguration = { ...profile, version: 1, command: 'configure', parent_started: parent.started }
+      session = new CarrierSession(program, config, fds, parent, this.host)
+      await session.open()
+      return { transport: session.transport, stop: async () => {
+        const result = await session!.stop()
+        if (result === 'stopped' && this.attempt === attempt) this.attempt = undefined
+        return result
+      } }
+    } catch {
+      if ((!session || await session.stop() === 'stopped') && this.attempt === attempt) this.attempt = undefined
+      throw unavailable()
+    }
+  }
+}
+
+class CarrierSession {
+  private readonly child: ChildProcess
+  readonly transport: Duplex
+  private original?: WorkerProcessIdentity
+  private readonly seen = new Set<string>()
+  private readonly changes = new Set<() => void>()
+  private buffer = Buffer.alloc(0)
+  private stdoutBytes = 0
+  private stderrBytes = 0
+  private inputBytes = 0
+  private configured = false
+  private connectSent = false
+  private stopSent = false
+  private invalid = false
+  private failed = false
+  private ended = false
+  private readonly exited: Promise<void>
+  private stopping?: Promise<'stopped' | 'unknown'>
+
+  constructor(private readonly program: string, private readonly config: MacUserSandboxVmConfiguration, materials: [number, number, number],
+    private readonly parent: WorkerProcessIdentity, private readonly host: CarrierHost) {
+    this.child = spawn(program, [], { cwd: '/', env: { PATH: '/usr/bin:/bin', LANG: 'C' },
+      stdio: ['pipe', 'pipe', 'pipe', ...materials, 'pipe'] })
+    const channels: readonly (NodeJS.ReadableStream | NodeJS.WritableStream | null | undefined)[] = this.child.stdio
+    this.transport = channels[6] as Duplex
+    this.exited = new Promise(resolve => this.child.once('close', () => { this.ended = true; this.changed(); resolve() }))
+    this.child.once('spawn', () => {
+      try {
+        const peer = this.child.pid ? host.inspectProcess(this.child.pid) : null
+        if (!peer || peer.pid !== this.child.pid || peer.parent !== parent.pid || peer.owner !== parent.owner
+          || !/^[0-9]+:[0-9]+$/.test(peer.started) || path.normalize(peer.executable) !== path.normalize(program)) throw unavailable()
+        this.original = { ...peer }
+      } catch { this.fail() }
+    })
+    this.child.once('error', () => this.fail())
+    this.child.stdin!.on('error', () => this.fail())
+    this.child.stdout!.on('data', (bytes: Buffer) => this.receive(bytes))
+    this.child.stdout!.on('error', () => this.fail())
+    this.child.stdout!.on('end', () => { if (this.buffer.length || !this.seen.has('stopped')) this.fail() })
+    this.child.stderr!.on('data', (bytes: Buffer) => { this.stderrBytes += bytes.length; if (this.stderrBytes > 8192) this.fail() })
+    this.child.stderr!.on('error', () => this.fail())
+    this.transport.on('error', () => { if (!this.stopSent) this.fail() })
+  }
+
+  async open(): Promise<void> {
+    await this.wait('ready', 5000); await this.current()
+    this.configured = true; await this.send(this.config)
+    await this.wait('running', 65000); await this.current()
+    this.connectSent = true; await this.send({ version: 1, command: 'connect', vm_id: this.config.vm_id })
+    await this.wait('connected', 65000); await this.current()
+  }
+
+  stop(): Promise<'stopped' | 'unknown'> {
+    return this.stopping ??= this.stopOriginal()
+  }
+
+  private async stopOriginal(): Promise<'stopped' | 'unknown'> {
+    if (!this.ended && !this.invalid && !this.failed && this.configured && !this.stopSent) {
+      this.stopSent = true
+      try { await this.send({ version: 1, command: 'stop', vm_id: this.config.vm_id }) } catch { this.fail() }
+    } else if (!this.ended) this.child.stdin!.end()
+    if (!await this.waitClose(30000)) {
+      if (this.original) try { this.host.terminate(this.original) } catch { /* Retain the original attempt as unknown. */ }
+      await this.waitClose(5000)
+    }
+    try {
+      return !this.invalid && this.seen.has('stopped') && this.ended && this.original && this.host.originalExited(this.original)
+        ? 'stopped' : 'unknown'
+    } catch { return 'unknown' }
+  }
+
+  private async current(): Promise<void> {
+    this.host.assertOwner(); await this.host.requireCurrent(); this.host.assertOwner()
+    if (this.invalid || this.failed || this.ended || this.seen.has('stopped') || !this.original || this.host.program() !== this.program
+      || !isDeepStrictEqual(this.parent, this.host.inspectProcess(this.parent.pid))
+      || !isDeepStrictEqual(this.original, this.host.inspectProcess(this.original.pid))) throw unavailable()
+  }
+
+  private send(frame: object): Promise<void> {
+    const bytes = Buffer.from(JSON.stringify(frame) + '\n')
+    this.inputBytes += bytes.length
+    if (bytes.length > 8192 || this.inputBytes > 16384 || this.ended) return Promise.reject(unavailable())
+    return new Promise((resolve, reject) => this.child.stdin!.write(bytes, error => error ? reject(unavailable()) : resolve()))
+  }
+
+  private receive(bytes: Buffer): void {
+    if (this.invalid) return
+    this.stdoutBytes += bytes.length
+    if (this.stdoutBytes > 32768) { this.fail(); return }
+    let offset = 0
+    try {
+      while (offset < bytes.length && !this.invalid) {
+        const newline = bytes.indexOf(10, offset), end = newline < 0 ? bytes.length : newline
+        if (this.buffer.length + end - offset > 8192) throw unavailable()
+        this.buffer = Buffer.concat([this.buffer, bytes.subarray(offset, end)])
+        offset = end + 1
+        if (newline < 0) break
+        const frame: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(this.buffer))
+        this.buffer = Buffer.alloc(0)
+        this.event(frame)
+      }
+    } catch { this.fail() }
+  }
+
+  private event(value: unknown): void {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw unavailable()
+    const frame = value as Record<string, unknown>, kind = frame.event
+    if (frame.version !== 1 || typeof kind !== 'string' || this.seen.has(kind)) throw unavailable()
+    if (kind !== 'ready' && !this.seen.has('ready')) throw unavailable()
+    switch (kind) {
+      case 'ready':
+        if (!closed(frame, 'available,event,subject,version') || frame.available !== true || !this.original
+          || !closed(frame.subject, 'owner_uid,parent_pid,parent_started,pid')
+          || frame.subject.pid !== this.original.pid || frame.subject.parent_pid !== this.parent.pid
+          || frame.subject.parent_started !== this.parent.started || frame.subject.owner_uid !== Number(this.parent.owner)) throw unavailable()
+        break
+      case 'failed':
+        if (!closed(frame, 'code,event,version,vm_id') || frame.vm_id !== null && frame.vm_id !== this.config.vm_id
+          || typeof frame.code !== 'string' || !failures.includes(frame.code)) throw unavailable()
+        this.failed = true; this.child.stdin!.end()
+        break
+      case 'running':
+        if (!closed(frame, 'cpu_count,event,memory_bytes,version,vm_id') || !this.configured || this.stopSent
+          || frame.vm_id !== this.config.vm_id || frame.cpu_count !== this.config.cpu_count
+          || frame.memory_bytes !== this.config.memory_bytes) throw unavailable()
+        break
+      case 'connected':
+        if (!closed(frame, 'event,version,vm_id') || !this.configured || !this.connectSent || this.stopSent
+          || frame.vm_id !== this.config.vm_id) throw unavailable()
+        break
+      case 'stopped':
+        if (!closed(frame, 'event,version,vm_id') || !this.configured || frame.vm_id !== this.config.vm_id) throw unavailable()
+        break
+      default: throw unavailable()
+    }
+    this.seen.add(kind); this.changed()
+  }
+
+  private wait(kind: string, milliseconds: number): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { cleanup(); this.fail(); reject(unavailable()) }, milliseconds)
+      const cleanup = () => { clearTimeout(timer); this.changes.delete(check) }
+      const check = () => {
+        if (this.invalid || this.failed || this.ended) { cleanup(); reject(unavailable()) }
+        else if (this.seen.has(kind)) { cleanup(); resolve() }
+      }
+      this.changes.add(check); check()
+    })
+  }
+  private async waitClose(milliseconds: number): Promise<boolean> {
+    if (this.ended) return true
+    let timer: NodeJS.Timeout | undefined
+    try { return await Promise.race([this.exited.then(() => true), new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), milliseconds) })]) }
+    finally { clearTimeout(timer) }
+  }
+  private changed(): void { for (const callback of this.changes) callback() }
+  private fail(): void {
+    if (this.invalid) return
+    this.invalid = true; this.buffer = Buffer.alloc(0)
+    this.child.stdin!.end(); this.transport.destroy(); this.changed()
+  }
+}
+
+export function createMacUserSandboxVmCarrier(coreRoot: string, owner: Pick<CarrierHost, 'assertOwner' | 'requireCurrent'>): MacUserSandboxVmCarrier {
+  if (process.platform !== 'darwin') throw unavailable()
+  const native = require('../../scripts/lib/process-identity.cjs'), build = require('../../scripts/lib/native-build.cjs')
+  const { probeKnownProcessExit } = require('../../scripts/lib/known-process-exit.cjs')
+  return new MacUserSandboxVmCarrier({ assertOwner: () => owner.assertOwner(), requireCurrent: () => owner.requireCurrent(),
+    program: () => build.resolveMacUserSandboxVm(coreRoot), inspectProcess: (pid: number) => native.inspectProcess(pid),
+    originalExited: original => probeKnownProcessExit([original]).state === 'stopped',
+    terminate: original => native.terminateKnownProcess(original) })
+}
