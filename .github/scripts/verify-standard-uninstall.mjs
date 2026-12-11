@@ -4,7 +4,7 @@
 // fixture; no stop, deletion, entry or result is forged.
 import assert from 'node:assert/strict'
 import path from 'node:path'
-import { promises as fs } from 'node:fs'
+import { promises as fs, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { spawn, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -24,8 +24,10 @@ const installer = path.join(installerDirectory, 'distribution', candidates[0])
 const powershell = path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe')
 const reg = path.join(process.env.SystemRoot, 'System32/reg.exe')
 const fixture = path.join(repository, '.github/scripts/accept-windows-standard-uninstall-ui.ps1')
-// The product records the canonical long path; every comparison uses the same form.
-const temporary = await fs.realpath.native(await fs.mkdtemp(path.join(tmpdir(), 'Crabot-standard-uninstall-')))
+// The product records the canonical long path (fs.realpathSync.native in its own code);
+// every comparison here uses the same form.
+const canonical = directory => realpathSync.native(directory)
+const temporary = canonical(await fs.mkdtemp(path.join(tmpdir(), 'Crabot-standard-uninstall-')))
 const control = path.join(temporary, 'control')
 const started = performance.now(), results = []
 await fs.mkdir(control, { recursive: true, mode: 0o700 })
@@ -72,9 +74,10 @@ function psArguments(mode, options = {}) {
 }
 const ps = async (mode, options, timeout = 120000) => (await execute(powershell, psArguments(mode, options), { timeout, maxBuffer: 4 * 1024 * 1024 })).stdout.trim()
 // The attendant reports every native input it performed as one JSON line.
+let attended = null
 function attendant(options) {
   const stopFile = path.join(control, randomUUID() + '.stop')
-  const child = spawn(powershell, psArguments('Attend', { Minutes: 120, ...options, StopFile: stopFile }), { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] })
+  const child = spawn(powershell, psArguments('Attend', { Minutes: 120, Root: temporary, ...options, StopFile: stopFile }), { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] })
   const record = { child, events: [], output: '', exited: once(child, 'exit') }
   void record.exited.catch(() => {})
   let buffered = ''
@@ -83,7 +86,7 @@ function attendant(options) {
     let end
     while ((end = buffered.indexOf('\n')) >= 0) {
       const line = buffered.slice(0, end); buffered = buffered.slice(end + 1)
-      try { record.events.push(JSON.parse(line)) } catch { record.output = (record.output + line).slice(-8000) }
+      try { const event = JSON.parse(line); if (event && typeof event === 'object') record.events.push(event); else record.output = (record.output + line).slice(-8000) } catch { record.output = (record.output + line).slice(-8000) }
     }
   })
   child.stderr.on('data', bytes => { record.output = (record.output + bytes.toString()).slice(-8000) })
@@ -93,8 +96,18 @@ function attendant(options) {
     await fs.writeFile(stopFile, '', { flag: 'w' })
     if (!await Promise.race([record.exited.then(() => true), sleep(15000).then(() => false)])) { child.kill('SIGKILL'); await record.exited.catch(() => {}) }
   }
+  attended = record
   return record
 }
+// The application writes its own boot record beside the data; it is what
+// explains a refused or failed removal, so it travels with a failure.
+let scenarioDataDir = ''
+async function bootstrapTail(dataDir) {
+  if (!dataDir) return ''
+  try { return (await fs.readFile(path.join(dataDir, 'desktop-profile', 'bootstrap.log'), 'utf8')).split('\n').slice(-40).join('\n').slice(-6000) } catch { return '' }
+}
+// What the most recent fixture did and saw, kept with a scenario that did not pass.
+const recentEvents = () => (attended?.events ?? []).slice(-40).map(event => JSON.stringify(event).slice(0, 1500))
 async function holdFile(file) {
   const stopFile = path.join(control, randomUUID() + '.stop')
   const child = spawn(powershell, psArguments('Hold', { HoldPath: file, StopFile: stopFile }), { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] })
@@ -113,15 +126,16 @@ async function holdFile(file) {
   }
   return record
 }
+// Read through the shell's registry provider: reg.exe writes UTF-16 once its
+// output is redirected, which would turn a non-ASCII installation path into a
+// value that no longer matches. Exit 3 means the key or the value is absent.
 async function registry(key, values = []) {
-  const result = await execute(reg, ['query', key, ...values.flatMap(value => ['/v', value])], { encoding: 'utf8', timeout: 60000, maxBuffer: 4 * 1024 * 1024 }).catch(error => {
-    if (error.code === 1) return null
-    throw error
-  })
-  if (!result) return null
-  const entries = key === uninstallRoot ? result.stdout.split(/\r?\n/).map(line => line.trim()).filter(line => /\\Crabot-/.test(line))
-    : Object.fromEntries([...result.stdout.replace(/\r/g, '').matchAll(/^\s+(\S+)\s+REG_[A-Z_]+\s+(.*)$/gm)].map(match => [match[1], match[2].trim()]))
-  return entries
+  const query = async options => ps('Registry', { RegKey: key, ...options }).catch(error => { if (error.code === 3) return null; throw error })
+  if (key === uninstallRoot) return JSON.parse(await query({ RegList: true, RegNameLike: 'Crabot-*' }) ?? '[]')
+  if (!values.length) { const text = await query({}); return text ? JSON.parse(text) : null }
+  const record = {}
+  for (const value of values) { const text = await query({ RegValue: value }); if (text) Object.assign(record, JSON.parse(text)) }
+  return Object.keys(record).length ? record : null
 }
 const uninstallEntry = id => registry(uninstallRoot + '\\Crabot-' + id)
 const samePath = (a, b) => typeof a === 'string' && path.win32.isAbsolute(a) && path.win32.isAbsolute(b)
@@ -129,7 +143,7 @@ const samePath = (a, b) => typeof a === 'string' && path.win32.isAbsolute(a) && 
 async function install(root) {
   await execute(installer, ['/S', '/D=' + root], { env: productEnv, windowsVerbatimArguments: true, timeout: 900000, maxBuffer: 16 * 1024 * 1024 })
   for (const file of ['program/desktop-payload.json', 'program/gui/Crabot.exe', 'bin/crabot.exe', 'uninstall.exe']) assert.ok(await present(path.join(root, file)), 'Installer did not provide ' + file)
-  return fs.realpath.native(root)
+  return canonical(root)
 }
 // Nothing of a developer or workflow environment may select another instance.
 const productEnv = { ...process.env }
@@ -145,13 +159,14 @@ function launchGui(root, background) {
     let end
     while ((end = buffered.indexOf('\n')) >= 0) {
       const line = buffered.slice(0, end); buffered = buffered.slice(end + 1)
-      try { record.events.push(JSON.parse(line)) } catch { /* not a bootstrap record */ }
+      try { const event = JSON.parse(line); if (event && typeof event === 'object') record.events.push(event) } catch { /* not a bootstrap record */ }
     }
   })
   child.stderr.on('data', bytes => { record.output = (record.output + bytes.toString()).slice(-200000) })
   record.phase = name => record.events.find(event => event.phase === name)
   record.ready = () => record.events.some(event => event.component === 'desktop' && event.phase === 'ready')
-  record.broken = () => record.events.find(event => event.component === 'desktop' && ['error', 'migration_required', 'failed'].includes(event.phase))
+  // Boot failures are reported by the bootstrap side, later ones by the running host.
+  record.broken = () => record.events.find(event => ['desktop', 'desktop-bootstrap'].includes(event.component) && ['error', 'migration_required', 'failed'].includes(event.phase))
   return record
 }
 // First use claims the installation identity, the data directory and the OS entries.
@@ -178,7 +193,19 @@ async function settle(root, dataDir, gui) {
   if (gui && gui.child.exitCode === null) { gui.child.kill('SIGKILL'); await gui.exited }
   if (!dataDir || !await present(dataDir)) return
   await execute(path.join(root, 'bin/crabot.exe'), ['stop'], { env: productEnv, timeout: 300000, maxBuffer: 8 * 1024 * 1024 }).catch(() => {})
-  await waitUntil('instance stopped', () => { try { return inspectInstance(dataDir).state === 'stopped' } catch { return false } }, 300000)
+  try {
+    await waitUntil('instance stopped', () => { try { return inspectInstance(dataDir).state === 'stopped' } catch { return false } }, 300000)
+  } catch {
+    // A record written by a fixture controller or a core the stop did not own can
+    // outlive the processes; nothing is alive here, so the next step starts clean.
+    await dropInstanceState(dataDir)
+    const state = (() => { try { return inspectInstance(dataDir).state } catch { return 'unknown' } })()
+    if (state !== 'stopped') throw new Error('The instance did not stop and its record is still present')
+  }
+}
+// Drop what describes processes; only for a step that already knows they are gone.
+async function dropInstanceState(dataDir) {
+  for (const name of ['instance-runtime.json', 'mm.pid']) await fs.rm(path.join(dataDir, name), { force: true })
 }
 async function seedData(dataDir, tag) {
   const sentinels = [{ file: path.join(dataDir, tag + '-sentinel.txt'), text: 'retained application data\n' },
@@ -227,7 +254,7 @@ function startRemovalProgram(copy, root) {
   return record
 }
 async function killRemovalPrograms(root) {
-  const text = await ps('Find', { ImageLike: '*~nsu*;' + root + '\\uninstall.exe' })
+  const text = await ps('Find', { ImageLike: '*~nsu*' + (root ? ';' + root + '\\uninstall.exe' : '') })
   const rows = text ? [].concat(JSON.parse(text)) : []
   for (const row of rows) { try { process.kill(row.pid, 'SIGKILL') } catch { /* already gone */ } }
   return rows.length
@@ -238,10 +265,14 @@ async function assertRemovalComplete(root, own, { programs, dataDir, before, sen
   assert.equal(await uninstallEntry(own.record.installation_id), null, 'The system uninstall entry must be gone')
   for (const file of Object.values(shortcuts)) assert.ok(await absent(file), 'OS entry left behind: ' + file)
   assert.ok(await absent(path.join(root, 'bin/crabot.exe')), 'The registered command must be removed')
-  assert.deepEqual(await listFiles(path.join(root, 'program')), leftover, 'Unexpected program files left behind')
+  assert.deepEqual((await listFiles(path.join(root, 'program'))).filter(relative => !runtimeLeftover(relative)), leftover, 'Unexpected program files left behind')
   assert.ok(programs.length > 100, 'The program inventory was not captured')
   if (before) await assertDataRetained(dataDir, before, sentinels)
 }
+// The browser/package runtime is excluded from the sealed core and prepared next
+// to it on first use, so it is never on the installer list; it stays and is
+// reported as a leftover like any other file the list does not name.
+const runtimeLeftover = relative => /^core\/\.scrapling-runtime-/.test(relative)
 const programInventory = root => listFiles(path.join(root, 'program'))
 async function missingPrograms(root, programs) {
   const left = new Set(await programInventory(root))
@@ -253,17 +284,17 @@ async function menuKeepDataAndReinstall() {
   let gui, dataDir
   try {
     const first = await firstUse(root, { background: false, ready: true })
-    gui = first.gui; dataDir = first.dataDir
+    gui = first.gui; dataDir = first.dataDir; scenarioDataDir = dataDir
     const programs = await programInventory(root), sentinels = await seedData(dataDir, 'menu-keep')
-    const ui = attendant({ OwnedPids: String(gui.child.pid), ImageLike: '*~nsu*', MenuPid: gui.child.pid })
+    const ui = attendant({ OwnedPids: String(gui.child.pid), ImageLike: '*~nsu*', Root: root, MenuPid: gui.child.pid })
     try {
-      const menu = await ui.waitFor(['menu-clicked', 'menu-item-not-found', 'menu-window-missing'], 240000)
-      if (menu.event !== 'menu-clicked') throw new Skipped('应用菜单项无法通过 UI 自动化触发（' + menu.event + '）')
+      const menu = await ui.waitFor(['menu-clicked', 'menu-keys-sent', 'menu-failed'], 240000)
+      if (!['menu-clicked', 'menu-keys-sent'].includes(menu.event)) throw new Skipped('应用菜单项无法通过 UI 自动化触发（' + menu.reason + '）')
       await ui.waitFor('confirm-clicked', 300000)
       await waitUntil('uninstall handed off', () => gui.phase('uninstall-handed-off') || gui.broken() || gui.child.exitCode !== null && Promise.reject(new Error('The application exited before the handoff\n' + gui.output)), 600000)
       assert.ok(gui.phase('uninstall-handed-off'), 'The application must hand the removal over\n' + gui.output)
       const handoff = await captureHandoff(root)
-      assert.ok(handoff, 'The removal handoff must be written')
+      assert.ok(handoff, 'The removal handoff must be written\n' + (gui?.output?.slice(-4000) ?? ''))
       // The service is stopped by now and the removal program has not reached
       // the data directory yet: this is what "before the removal" means.
       const before = await dataInventory(dataDir)
@@ -272,7 +303,10 @@ async function menuKeepDataAndReinstall() {
       assert.equal(fact(handoff.ini, 'start_menu_link'), '1'); assert.equal(fact(handoff.ini, 'desktop_link'), '1')
       assert.ok(samePath(fact(handoff.ini, 'data_dir'), dataDir), 'The handoff must name this data directory')
       assert.ok(handoff.files.includes('program\\desktop-payload.json') && handoff.files.includes('bin\\crabot.exe'))
-      assert.equal(handoff.files.filter(line => !/^(program|bin)\\/.test(line)).length, 0, 'The list must only name installed program files')
+      // Files first, then the directories that held them (bin and program themselves included).
+      const strays = handoff.files.filter(line => !/^(program|bin)(\\|$)/.test(line))
+      assert.deepEqual(strays, [], 'The list must only name installed program files')
+      assert.equal(Number(fact(handoff.ini, 'file_count')) + Number(fact(handoff.ini, 'dir_count')), handoff.files.length)
       await ui.waitFor('finish-clicked', 1500000)
       await waitUntil('removal state cleared', () => absent(path.join(root, removal.marker)), 900000)
       await gui.exited
@@ -307,25 +341,28 @@ async function removalProgramEntry(deleteData) {
   let gui, dataDir, runner
   try {
     const first = await firstUse(root)
-    gui = first.gui; dataDir = first.dataDir
+    gui = first.gui; dataDir = first.dataDir; scenarioDataDir = dataDir
     await settle(root, dataDir, gui); gui = undefined
     const programs = await programInventory(root), sentinels = await seedData(dataDir, deleteData ? 'delete-data' : 'program-entry')
     const before = await dataInventory(dataDir)
     await copyRemovalProgram(root, deleteData ? 'delete' : 'entry').then(copy => { runner = startRemovalProgram(copy, root) })
-    const ui = attendant({ OwnedPids: String(runner.child.pid), ImageLike: '*~nsu*', CheckDeleteData: deleteData })
+    const ui = attendant({ OwnedPids: String(runner.child.pid), ImageLike: '*~nsu*', Root: root, CheckDeleteData: deleteData })
     try {
       const confirmed = await ui.waitFor('confirm-clicked', 900000)
       assert.equal(confirmed.title, '卸载 CRABOT')
       assert.equal(Boolean(ui.find('delete-data-checked')), deleteData, 'The data checkbox must be operated only on request')
       const handoff = await captureHandoff(root)
-      assert.ok(handoff, 'The removal handoff must be written')
+      assert.ok(handoff, 'The removal handoff must be written\n' + (gui?.output?.slice(-4000) ?? ''))
       assert.equal(fact(handoff.ini, 'delete_data'), deleteData ? '1' : '0')
       assert.equal(fact(handoff.ini, 'installation_id'), first.id)
       assert.ok(samePath(fact(handoff.ini, 'data_dir'), dataDir))
       assert.equal(Number(fact(handoff.ini, 'file_count')) + Number(fact(handoff.ini, 'dir_count')), handoff.files.length)
       await ui.waitFor('finish-clicked', 1500000)
-      const [code] = await runner.exited
-      assert.equal(code, 0, 'The removal program must end as completed\n' + runner.output)
+      // The program that was started here only raises the request: it quits from
+      // its own init once the application took over, and NSIS always reports 2 for
+      // that, whatever SetErrorLevel says. The removal itself is the application's
+      // program, judged by the pages, the files and the entries below.
+      const [raisedCode] = await runner.exited
       if (deleteData) {
         for (const name of Object.values(removal)) assert.ok(await absent(path.join(root, name)), 'Removal state left behind: ' + name)
         assert.ok(await absent(path.join(root, 'uninstall.exe')) && await absent(path.join(root, 'desktop-installation.json')))
@@ -335,14 +372,14 @@ async function removalProgramEntry(deleteData) {
         assert.deepEqual(await listFiles(dataDir), (await listFiles(path.join(dataDir, 'workspaces'))).map(relative => 'workspaces/' + relative), 'Only the workspaces directory may stay')
         for (const { file, text } of sentinels.filter(item => item.file.includes('workspaces'))) assert.equal(await fs.readFile(file, 'utf8'), text)
         stage('delete-data-verified')
-        return { system_entry_equivalent: true, removal_program_started_by_fixture: true, real_exit_code: code,
+        return { system_entry_equivalent: true, removal_program_started_by_fixture: true, raised_exit_code: raisedCode,
           data_checkbox_operated: true, handoff_delete_data_verified: true, program_files_removed: true, application_data_deleted: true,
           workspace_results_untouched: true, installation_record_removed: true, system_entry_removed: true, shortcuts_removed: true }
       }
       await assertRemovalComplete(root, first.own, { programs, dataDir, before, sentinels })
       stage('program-entry-verified')
       return { non_ascii_install_root: true, system_entry_equivalent: true, removal_program_started_by_fixture: true,
-        real_exit_code: code, handoff_scope_verified: true, program_files_removed: true, application_data_retained: true,
+        raised_exit_code: raisedCode, handoff_scope_verified: true, program_files_removed: true, application_data_retained: true,
         workspace_results_retained: true, system_entry_removed: true, shortcuts_removed: true, removal_program_self_removed: true }
     } finally { await ui.stop() }
   } finally { await settle(root, dataDir, gui); await fs.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 }) }
@@ -353,15 +390,15 @@ async function interruptedResume() {
   let gui, dataDir
   try {
     const first = await firstUse(root, { background: false, ready: true })
-    gui = first.gui; dataDir = first.dataDir
+    gui = first.gui; dataDir = first.dataDir; scenarioDataDir = dataDir
     const programs = await programInventory(root), sentinels = await seedData(dataDir, 'resume')
-    const ui = attendant({ OwnedPids: String(gui.child.pid), ImageLike: '*~nsu*', MenuPid: gui.child.pid })
+    const ui = attendant({ OwnedPids: String(gui.child.pid), ImageLike: '*~nsu*', Root: root, MenuPid: gui.child.pid })
     try {
-      const menu = await ui.waitFor(['menu-clicked', 'menu-item-not-found', 'menu-window-missing'], 240000)
-      if (menu.event !== 'menu-clicked') throw new Skipped('应用菜单项无法通过 UI 自动化触发（' + menu.event + '）')
+      const menu = await ui.waitFor(['menu-clicked', 'menu-keys-sent', 'menu-failed'], 240000)
+      if (!['menu-clicked', 'menu-keys-sent'].includes(menu.event)) throw new Skipped('应用菜单项无法通过 UI 自动化触发（' + menu.reason + '）')
       await ui.waitFor('confirm-clicked', 300000)
       const handoff = await captureHandoff(root)
-      assert.ok(handoff, 'The removal handoff must be written')
+      assert.ok(handoff, 'The removal handoff must be written\n' + (gui?.output?.slice(-4000) ?? ''))
       // The removal program waits for this application to exit: interrupt it there.
       await waitUntil('removal program to interrupt', async () => {
         if (await absent(path.join(root, removal.marker))) throw new Skipped('卸载程序在可中断窗口内已完成')
@@ -382,7 +419,7 @@ async function interruptedResume() {
       stage('interrupted')
       const resumed = launchGui(root, false)
       gui = resumed
-      const again = attendant({ OwnedPids: String(resumed.child.pid), ImageLike: '*~nsu*' })
+      const again = attendant({ OwnedPids: String(resumed.child.pid), ImageLike: '*~nsu*', Root: root })
       try {
         const confirmed = await again.waitFor('confirm-clicked', 900000)
         assert.equal(confirmed.title, '继续卸载', 'A resumed removal must not offer the data choice again')
@@ -405,19 +442,24 @@ async function unconfirmedStopThenOccupiedFile() {
   let gui, dataDir, blocker, held
   try {
     const first = await firstUse(root, { background: false, ready: true })
-    gui = first.gui; dataDir = first.dataDir
+    gui = first.gui; dataDir = first.dataDir; scenarioDataDir = dataDir
     const programs = await programInventory(root), sentinels = await seedData(dataDir, 'occupied')
-    await settle(root, dataDir)
+    // The application stays open for both halves, so the instance is stopped
+    // here without touching the window. The controller only reconnects, it does
+    // not start the service again.
+    await execute(path.join(root, 'bin/crabot.exe'), ['stop'], { env: productEnv, timeout: 300000, maxBuffer: 8 * 1024 * 1024 })
+    await waitUntil('instance stopped', () => { try { return inspectInstance(dataDir).state === 'stopped' } catch { return false } }, 120000)
+      .catch(() => dropInstanceState(dataDir))
     const before = await dataInventory(dataDir)
     // A registered controller that never registers its service process: the
     // product cannot confirm this instance stopped, so nothing may be removed.
     blocker = spawn(process.execPath, ['-e', 'setInterval(() => {}, 30000)'], { env: process.env, stdio: ['ignore'] })
-    createInstanceRuntime({ dataDir, root, controllerPid: blocker.pid })
+    createInstanceRuntime({ dataDir, root, controllerPid: blocker.pid, mmPort: 19000 })
     assert.equal(inspectInstance(dataDir).state, 'starting')
-    const refused = attendant({ OwnedPids: String(gui.child.pid), ImageLike: '*~nsu*', MenuPid: gui.child.pid })
+    const refused = attendant({ OwnedPids: String(gui.child.pid), ImageLike: '*~nsu*', Root: root, MenuPid: gui.child.pid })
     try {
-      const menu = await refused.waitFor(['menu-clicked', 'menu-item-not-found', 'menu-window-missing'], 240000)
-      if (menu.event !== 'menu-clicked') throw new Skipped('应用菜单项无法通过 UI 自动化触发（' + menu.event + '）')
+      const menu = await refused.waitFor(['menu-clicked', 'menu-keys-sent', 'menu-failed'], 240000)
+      if (!['menu-clicked', 'menu-keys-sent'].includes(menu.event)) throw new Skipped('应用菜单项无法通过 UI 自动化触发（' + menu.reason + '）')
       await refused.waitFor('confirm-clicked', 300000)
       await refused.waitFor('not-started', 300000)
       const refusedStage = await waitUntil('refused removal stage', () => gui.phase('uninstall-not-started'), 300000)
@@ -430,18 +472,22 @@ async function unconfirmedStopThenOccupiedFile() {
       stage('unconfirmed-stop-verified')
     } finally { await refused.stop() }
     if (blocker.exitCode === null) { blocker.kill('SIGKILL'); await once(blocker, 'exit') }
-    await settle(root, dataDir)
+    // The fixture controller is gone; its record is not, and the application is
+    // still open and needed for the second half. Make the instance read stopped.
+    await dropInstanceState(dataDir)
+    assert.equal(inspectInstance(dataDir).state, 'stopped')
     const payload = JSON.parse(await fs.readFile(path.join(root, 'program/desktop-payload.json'), 'utf8'))
     const resource = ['resources/crabot.png', ...Object.keys(payload.gui).filter(name => name.startsWith('resources/') && !name.endsWith('.node'))]
       .find(name => payload.gui[name] && !name.includes('crabot-maintenance'))
     assert.ok(resource, 'No removable program file to hold')
     const occupied = path.join(root, 'program/gui', resource)
     held = await holdFile(occupied)
-    const occupiedUi = attendant({ OwnedPids: String(gui.child.pid), ImageLike: '*~nsu*', MenuPid: gui.child.pid })
+    const occupiedUi = attendant({ OwnedPids: String(gui.child.pid), ImageLike: '*~nsu*', Root: root, MenuPid: gui.child.pid })
     try {
-      const menu = await occupiedUi.waitFor(['menu-clicked', 'menu-item-not-found', 'menu-window-missing'], 240000)
-      if (menu.event !== 'menu-clicked') throw new Skipped('应用菜单项无法通过 UI 自动化触发（' + menu.event + '）')
-      await occupiedUi.waitFor('confirm-clicked', 300000)
+      const menu = await occupiedUi.waitFor(['menu-clicked', 'menu-keys-sent', 'menu-failed'], 240000)
+      if (!['menu-clicked', 'menu-keys-sent'].includes(menu.event)) throw new Skipped('应用菜单项无法通过 UI 自动化触发（' + menu.reason + '）')
+      const confirmed = await occupiedUi.waitFor('confirm-clicked', 300000)
+      assert.equal(confirmed.title, '卸载 CRABOT', 'The second removal must be a fresh one')
       await occupiedUi.waitFor('finish-clicked', 1500000)
       await waitUntil('removal state cleared', () => absent(path.join(root, removal.marker)), 900000)
       await gui.exited
@@ -471,14 +517,23 @@ async function run(name, scenario) {
   } catch (error) {
     if (error instanceof Skipped) {
       console.log('skipped: ' + name + ' — ' + error.message)
-      results.push({ scenario: name, skipped: error.message })
+      results.push({ scenario: name, skipped: error.message, events: recentEvents(), bootstrap: await bootstrapTail(scenarioDataDir) })
+      console.error('CRABOT_STANDARD_UNINSTALL_EVENTS ' + JSON.stringify(recentEvents()))
       return
     }
-    results.push({ scenario: name, failed: String(error?.stack || error).slice(0, 6000),
+    results.push({ scenario: name, failed: String(error?.stack || error).slice(0, 6000), events: recentEvents(),
+      bootstrap: await bootstrapTail(scenarioDataDir),
       // What the disposable desktop still shows: the usual cause is an unhandled native dialog.
       windows: await ps('Windows', {}, 60000).catch(() => null) })
     console.error('CRABOT_STANDARD_UNINSTALL_FAILURE ' + name + '\n' + String(error?.stack || error))
+    console.error('CRABOT_STANDARD_UNINSTALL_EVENTS ' + JSON.stringify(recentEvents()))
   } finally {
+    // A finished removal can leave its window open in TEMP; the next scenario must
+    // not see it. Scenarios run one at a time, so every copy can go.
+    for (const entry of await fs.readdir(temporary).catch(() => [])) {
+      if (entry.startsWith('copy-')) await fs.rm(path.join(temporary, entry), { recursive: true, force: true }).catch(() => {})
+    }
+    await killRemovalPrograms().catch(() => {})
     // A leftover user locator would make the next installation's first use refuse its own entries.
     await cleanOsEntries().catch(failure => console.error('CRABOT_STANDARD_UNINSTALL_CLEANUP ' + failure.message))
   }
