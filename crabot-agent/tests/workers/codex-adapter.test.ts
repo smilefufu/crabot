@@ -882,20 +882,21 @@ describe.skipIf(!tmuxAvailable)('CodexWorkerAdapter (tmux + mock CLI)', () => {
       const uuidFromFilename = randomUUID()
       const uuidFromContent = randomUUID()
 
-      const spawnPromise = adapter.spawn(makeSpec(workerId, '你好'))
-
       const now = new Date()
       const pad = (n: number) => String(n).padStart(2, '0')
       const datePath = path.join(String(now.getFullYear()), pad(now.getMonth() + 1), pad(now.getDate()))
       const sessionsDir = path.join(workspaceRoot, '.codex', 'sessions', datePath)
-      await fs.mkdir(sessionsDir, { recursive: true })
-      await fs.writeFile(
-        path.join(sessionsDir, rolloutFileNameFor(uuidFromFilename)),
-        JSON.stringify({ type: 'session_meta', payload: { session_id: uuidFromContent, timestamp: new Date().toISOString(), cwd: workspaceRoot } }) + '\n',
-        'utf-8',
-      )
+      // CLI 的本次产物在实际创建会话后出现，不能在异步准入之前提前写入。
+      const start = tmux.newSession.bind(tmux)
+      vi.spyOn(tmux, 'newSession').mockImplementation(async spec => {
+        const endpoint = await start(spec)
+        await fs.mkdir(sessionsDir, { recursive: true })
+        await fs.writeFile(path.join(sessionsDir, rolloutFileNameFor(uuidFromFilename)),
+          JSON.stringify({ type: 'session_meta', payload: { session_id: uuidFromContent, timestamp: new Date().toISOString(), cwd: workspaceRoot } }) + '\n')
+        return endpoint
+      })
 
-      const h = await spawnPromise
+      const h = await adapter.spawn(makeSpec(workerId, '你好'))
       await waitForState(adapter, h, 'idle')
 
       const meta = JSON.parse(await fs.readFile(path.join(dataDir, workerId, 'meta-1.json'), 'utf-8')) as { session_id: string; session_discovery?: string }
@@ -916,20 +917,20 @@ describe.skipIf(!tmuxAvailable)('CodexWorkerAdapter (tmux + mock CLI)', () => {
       const uuidFromFilename = randomUUID()
       const malformedContentId = 'not-a-valid-uuid; rm -rf /'
 
-      const spawnPromise = adapter.spawn(makeSpec(workerId, '你好'))
-
       const now = new Date()
       const pad = (n: number) => String(n).padStart(2, '0')
       const datePath = path.join(String(now.getFullYear()), pad(now.getMonth() + 1), pad(now.getDate()))
       const sessionsDir = path.join(workspaceRoot, '.codex', 'sessions', datePath)
-      await fs.mkdir(sessionsDir, { recursive: true })
-      await fs.writeFile(
-        path.join(sessionsDir, rolloutFileNameFor(uuidFromFilename)),
-        JSON.stringify({ type: 'session_meta', payload: { session_id: malformedContentId, timestamp: new Date().toISOString(), cwd: workspaceRoot } }) + '\n',
-        'utf-8',
-      )
+      const start = tmux.newSession.bind(tmux)
+      vi.spyOn(tmux, 'newSession').mockImplementation(async spec => {
+        const endpoint = await start(spec)
+        await fs.mkdir(sessionsDir, { recursive: true })
+        await fs.writeFile(path.join(sessionsDir, rolloutFileNameFor(uuidFromFilename)),
+          JSON.stringify({ type: 'session_meta', payload: { session_id: malformedContentId, timestamp: new Date().toISOString(), cwd: workspaceRoot } }) + '\n')
+        return endpoint
+      })
 
-      const h = await spawnPromise
+      const h = await adapter.spawn(makeSpec(workerId, '你好'))
       await waitForState(adapter, h, 'idle')
 
       const meta = JSON.parse(await fs.readFile(path.join(dataDir, workerId, 'meta-1.json'), 'utf-8')) as { session_id: string; session_discovery?: string }
@@ -1208,6 +1209,9 @@ describe.skipIf(!tmuxAvailable)('CodexWorkerAdapter — 四轮 review PoC 回归
       expect(h2.seq).toBe(2)
       await waitForState(adapterA, h2, 'exited')
       const meta2Before = await fs.readFile(path.join(dataDir, workerId, 'meta-2.json'), 'utf-8')
+      // 控制通道可不落原始日志；显式保留一份旧版本日志，验证冷重连不会覆盖它。
+      await fs.writeFile(path.join(dataDir, workerId, 'output-2.log'), 'retained historical output\n', { flag: 'wx', mode: 0o600 })
+        .catch(error => { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error })
       const output2Before = await fs.readFile(path.join(dataDir, workerId, 'output-2.log'), 'utf-8')
 
       // "重启":全新 adapter 实例,同一 dataDir,内存 runtimes 为空——只有磁盘还记得 #1、#2
