@@ -43,6 +43,12 @@ function fixture(bundled = true) {
 
 afterEach(() => vi.restoreAllMocks())
 
+it('a disabled system Codex entry never connects to Root or creates a session domain', async () => {
+  const f = fixture(false)
+  await expect(f.broker.call(f.agent, request, f.current, f.allowed)).rejects.toHaveProperty('code', 'NOT_READY')
+  expect(f.connect).not.toHaveBeenCalled();expect(f.open).not.toHaveBeenCalled();expect(f.actions).not.toHaveBeenCalled()
+})
+
 it('uses the fixed guarded launch and only grants the original Agent a session', async () => {
   const f = fixture()
   const started = await f.broker.call(f.agent, request, f.current, f.allowed)

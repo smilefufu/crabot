@@ -176,9 +176,8 @@ async function main(): Promise<void> {
   const agentScheduleBroker = managedSystem ? new ExecutionAgentScheduleBroker(connectAgentDomain, managedSystem.owner) : undefined
   const agentBuiltinShellBroker = managedSystem ? new ExecutionAgentBuiltinShellBroker(connectAgentDomain, managedSystem.owner) : undefined
   const agentBuiltinFileBroker = managedSystem ? new ExecutionAgentBuiltinFileBroker(connectAgentDomain, managedSystem.owner) : undefined
-  const workerExecutors = managedSystem && installedExecutionProfile
-    ? await require('../../scripts/lib/execution-images.mjs').readInstalledWorkerExecutors(CRABOT_ROOT, installedExecutionProfile) as readonly ('codex' | 'claude-code')[]
-    : []
+  // system mode only admits builtin; retained external domains still use their original cleanup paths.
+  const workerExecutors: readonly ('codex' | 'claude-code')[] = []
   const agentWorkerTerminalBroker = managedSystem
     ? new ExecutionAgentWorkerTerminalBroker(connectAgentDomain, managedSystem.owner, workerExecutors)
     : undefined

@@ -3,9 +3,14 @@ import path from 'node:path'
 import { realpathSync } from 'node:fs'
 import type { ResolvedPermissions } from '../types.js'
 import type { WorkerImplId } from './types.js'
-import { assertHostExecutionAllowed } from '../engine/execution-protection.js'
+import { assertHostExecutionAllowed, requiresManagedSystemExecution } from '../engine/execution-protection.js'
 
 export function executionAdmission(impl: WorkerImplId, principal?: ResolvedPermissions | null, platform = process.platform): { status: 'allowed' | 'blocked' | 'unknown'; reasons: string[] } {
+  if (impl !== 'builtin') {
+    try {
+      if (requiresManagedSystemExecution()) return { status: 'blocked', reasons: ['本版本 system mode 只支持内置 Worker，不提供外部执行器。'] }
+    } catch { return { status: 'blocked', reasons: ['部署模式无法核验，外部 Worker 暂不可用。'] } }
+  }
   if (!principal) return { status: 'unknown', reasons: ['缺少可信主体授权'] }
   if (impl === 'builtin') return { status: 'allowed', reasons: [] }
   try { assertHostExecutionAllowed() } catch {

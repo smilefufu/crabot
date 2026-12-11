@@ -25,6 +25,12 @@ function fixture(executors: Array<'codex' | 'claude-code'> = ['codex']) {
 
 afterEach(() => vi.restoreAllMocks())
 
+for (const executor of ['codex', 'claude-code'] as const) it('an empty system executor set refuses ' + executor + ' before opening any domain', async () => {
+  const f = fixture([])
+  await expect(f.broker.call(f.agent, { ...request, executor }, f.current, f.allowed)).rejects.toHaveProperty('code', 'NOT_READY')
+  expect(f.opened).not.toHaveBeenCalled();expect(f.channel.request).not.toHaveBeenCalled()
+})
+
 describe('an original Agent child and its worker terminal', () => {
   it('uses fixed CLI material and original directory bindings, and rejects anyone else holding the ID', async () => {
     const f = fixture()
