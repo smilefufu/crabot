@@ -36,6 +36,8 @@ const SENSITIVE_METHODS: SensitiveRpcMethod[] = [
   'trigger_schedule',
   'register_core_agent',
   'consume_admin_chat_assertion',
+  'request_admin_chat_reactivation',
+  'reactivate_admin_chat',
   'consume_workboard_admin_assertion',
   'consume_worker_operation_assertion',
   'process_message',

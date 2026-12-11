@@ -2033,6 +2033,7 @@ export class UnifiedAgent extends ModuleBase {
   private registerMethods(): void {
     // 编排接口
     this.registerMethod('process_message', this.handleProcessMessage.bind(this))
+    this.registerMethod('reactivate_admin_chat', this.handleReactivateAdminChat.bind(this))
 
     // Agent 接口
     this.registerMethod('get_role', this.handleGetRole.bind(this))
@@ -3374,6 +3375,49 @@ export class UnifiedAgent extends ModuleBase {
    * channel 侧 platform message 可回应——「已接收」标记改走 admin `chat_acknowledge`，
    * 见 routeHumanMessages 的 LLM 响应回调）。
    */
+  /**
+   * Admin Chat 无消息再激活（protocol-admin §3.20.0a / protocol-agent-v3 §8.1）。
+   * 有活跃 Chat WS 时 Admin 返回 assertion_id+expires_at；Agent 只恢复授权，不造 wake。
+   */
+  private async handleReactivateAdminChat(): Promise<{ reactivated: boolean; reason?: string }> {
+    return this.reactivateAdminChat()
+  }
+
+  private async reactivateAdminChat(): Promise<{ reactivated: boolean; reason?: string }> {
+    const key = 'admin-web::admin-chat' as ManagerKey
+    const stack = this.managerStack
+    if (!stack) return { reactivated: false, reason: 'manager_stack_unavailable' }
+    const existing = stack.principals.currentMasterAuthorization(key)
+    if (existing?.kind === 'admin_chat_jwt' && stack.principals.get(key)?.permissions) {
+      return { reactivated: true }
+    }
+    const modules = await this.rpcClient.resolve({ module_id: 'admin-web' }, this.config.moduleId)
+    const adminPort = modules[0]?.port
+    if (!adminPort) return { reactivated: false, reason: 'admin_unavailable' }
+    const result = await this.rpcClient.callSensitive<
+      { manager_key: 'admin-web::admin-chat' },
+      | { reactivated: true; assertion_id: string; expires_at: string }
+      | { reactivated: false; reason: string }
+    >(adminPort, 'request_admin_chat_reactivation', { manager_key: 'admin-web::admin-chat' }, this.config.moduleId)
+    if (!result || result.reactivated !== true) {
+      return { reactivated: false, reason: result && 'reason' in result ? result.reason : 'no_active_chat_session' }
+    }
+    if (typeof result.assertion_id !== 'string' || !result.assertion_id
+      || typeof result.expires_at !== 'string' || !Number.isFinite(Date.parse(result.expires_at))
+      || Date.parse(result.expires_at) <= Date.now()) {
+      return { reactivated: false, reason: 'invalid_reactivation_result' }
+    }
+    await stack.principals.activateAdminChat(key, {
+      assertionId: result.assertion_id,
+      expiresAt: result.expires_at,
+    })
+    await stack.principals.resolve(key, { friend: MASTER_FRIEND, sessionType: 'private' })
+    if (!stack.principals.currentMasterAuthorization(key) || !stack.principals.get(key)?.permissions) {
+      return { reactivated: false, reason: 'activation_incomplete' }
+    }
+    return { reactivated: true }
+  }
+
   private async processAdminChatMessage(
     message: ChannelMessage,
     callbackInfo: { source_module_id: string; request_id: string }
@@ -6134,6 +6178,10 @@ export class UnifiedAgent extends ModuleBase {
     // 所有执行入口由 admission fail closed；挂退避 pull 重试自愈。management-only 阶段
     // invalidation 事件尚未开放，不能只依赖事件，必须靠自己的轮询等到 Admin 可解析配置。
     if (!this.configAuthenticated) this.scheduleRuntimeConfigPullRetry()
+    // protocol-agent-v3 §8.1：Manager 栈就绪后 pull Admin Chat 再激活（无活跃 WS 则 no-op）。
+    void this.reactivateAdminChat().catch((error) => {
+      console.warn(`[${this.config.moduleId}] admin chat reactivation on start failed:`, error instanceof Error ? error.message : error)
+    })
   }
 
   /**

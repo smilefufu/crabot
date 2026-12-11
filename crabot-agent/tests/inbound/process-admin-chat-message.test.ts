@@ -124,6 +124,7 @@ interface Internals {
     callback_info?: { source_module_id: string; request_id: string }
     admin_chat_assertion?: string
   }): Promise<{ decision_types: string[]; task_ids?: string[] }>
+  handleReactivateAdminChat(): Promise<{ reactivated: boolean; reason?: string }>
   processDirectBatch(batch: unknown): Promise<void>
   processGroupLaneBatch(batch: unknown): Promise<void>
   buildBuiltinWorkerRuntime(ctx: unknown): { tools: () => ReadonlyArray<{ name: string }> }
@@ -133,7 +134,7 @@ interface Internals {
   managerStack: {
     principals: {
       get(key: string): ResolvedPrincipalView | undefined
-      currentMasterAuthorization(key: string): { assertion_id?: string } | undefined
+      currentMasterAuthorization(key: string): { assertion_id?: string; kind?: string } | undefined
     }
     registry: { routeHumanMessages: (...args: unknown[]) => Promise<unknown> }
   }
@@ -147,6 +148,7 @@ interface Internals {
   }
   rpcClient: {
     call: (port: number, method: string, params: unknown, from?: string) => Promise<unknown>
+    callSensitive: (port: number, method: string, params: unknown, from?: string) => Promise<unknown>
     resolve: (filter: unknown, from?: string) => Promise<unknown[]>
   }
 }
@@ -172,6 +174,7 @@ describe('processAdminChatMessage —— admin chat 入站（cutover 后下游�
       turns?: ReadonlyArray<ReadonlyArray<Record<string, unknown>>>
       consumeResult?: unknown
       consumeError?: Error
+      reactivationResult?: unknown
     } = {},
   ): void {
     script = makeManagerScript(opts.turns ?? [])
@@ -206,6 +209,9 @@ describe('processAdminChatMessage —— admin chat 入站（cutover 后下游�
         case 'consume_admin_chat_assertion':
           if (opts.consumeError) throw opts.consumeError
           return opts.consumeResult ?? { consumed: true, expires_at: '2099-01-01T00:00:00.000Z' }
+        case 'request_admin_chat_reactivation':
+          return (opts as { reactivationResult?: unknown }).reactivationResult
+            ?? { reactivated: false, reason: 'no_active_chat_session' }
         case 'resolve_principal_permissions':
           calls.push('resolve_permissions')
           if (permsResponse === 'throw') throw new Error('admin unreachable')
@@ -462,6 +468,37 @@ describe('processAdminChatMessage —— admin chat 入站（cutover 后下游�
   })
 
   // ==========================================================================
+
+  describe('Admin Chat 无消息再激活', () => {
+    it('无活跃 Chat 会话时保持 CAPABILITY_UNKNOWN 语义（不恢复 Master）', async () => {
+      boot({ reactivationResult: { reactivated: false, reason: 'no_active_chat_session' } })
+      const result = await internals.handleReactivateAdminChat()
+      expect(result).toEqual({ reactivated: false, reason: 'no_active_chat_session' })
+      expect(internals.managerStack.principals.currentMasterAuthorization(MANAGER_KEY)).toBeUndefined()
+      expect(principal()?.permissions).toBeFalsy()
+      expect(script.streams).toHaveLength(0)
+    })
+
+    it('有再激活结果时恢复活动授权与权限缓存，且不走人类 wake', async () => {
+      boot({
+        reactivationResult: {
+          reactivated: true,
+          assertion_id: 'reactivation-1',
+          expires_at: '2099-01-01T00:00:00.000Z',
+        },
+      })
+      const result = await internals.handleReactivateAdminChat()
+      expect(result).toEqual({ reactivated: true })
+      expect(internals.managerStack.principals.currentMasterAuthorization(MANAGER_KEY)).toMatchObject({
+        kind: 'admin_chat_jwt',
+        assertion_id: 'reactivation-1',
+      })
+      expect(principal()?.permissions).toMatchObject({ tool_access: MASTER_TOOL_ACCESS })
+      expect(script.streams).toHaveLength(0)
+      expect(rpcCalls.some((c) => c.method === 'request_admin_chat_reactivation')).toBe(true)
+    })
+
+  })
 
   describe('admin chat 的"三不"语义（变异靶 M12）', () => {
     it('不进 lane：一轮 master 对话全程不碰任何会话 lane（admin REST 天然单线）', async () => {
