@@ -23,13 +23,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22.22.3'
-      - name: Show the directory permissions the native preflight inspects
-        run: |
-          export MSYS_NO_PATHCONV=1
-          /c/Windows/System32/whoami.exe /user || true
-          for directory in "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/scripts" "$GITHUB_WORKSPACE/scripts/lib" "$GITHUB_WORKSPACE/crabot-native" "$GITHUB_WORKSPACE/crabot-native/src"; do
-            /c/Windows/System32/icacls.exe "$directory" || true
-          done
       - run: node scripts/build-native.mjs
       - run: pnpm --dir crabot-client install --frozen-lockfile
       - run: node crabot-client/node_modules/typescript/bin/tsc -p crabot-client/tsconfig.json
