@@ -34,6 +34,28 @@ function departed(t) {
   t.mock.method(process, 'kill', () => { throw Object.assign(new Error('departed group'), { code: 'ESRCH' }) })
 }
 
+test('captures the original CLI or desktop source only inside the owner lock', async t => {
+  const f = fixture(t)
+  assert.equal(await f.prepare(async (_guard, scope) => scope), 'user')
+  fs.writeFileSync(path.join(f.data, 'desktop-managed.json'), JSON.stringify({ schema_version: 1, install_kind: 'desktop', admin_listen_host: '127.0.0.1' }))
+  assert.equal(await f.prepare(async (_guard, scope) => scope), 'desktop')
+})
+
+test('does not reinterpret broken desktop source material as a CLI installation', async t => {
+  const f = fixture(t), file = path.join(f.data, 'desktop-managed.json')
+  for (const text of ['{broken', JSON.stringify({ schema_version: 2 }), 'x'.repeat(4097)]) {
+    fs.writeFileSync(file, text)
+    await assert.rejects(f.prepare(async () => assert.fail('must not enter')), { code: 'NOT_READY' })
+    assert.equal(fs.readFileSync(file, 'utf8'), text)
+  }
+})
+
+test('replaced source material cannot change the installation during preparation', async t => {
+  const f = fixture(t), file = path.join(f.data, 'desktop-managed.json')
+  await assert.rejects(f.prepare(async () => fs.writeFileSync(file,
+    JSON.stringify({ schema_version: 1, install_kind: 'desktop', admin_listen_host: '127.0.0.1' }))), { code: 'NOT_READY' })
+})
+
 test('holds the actual existing mutex and preserves data permissions, revoking escaped observations', async t => {
   const f = fixture(t); let escaped
   fs.writeFileSync(path.join(f.data, 'human.txt'), 'keep')

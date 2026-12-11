@@ -4,6 +4,7 @@ import path from 'node:path'
 import { acquireExistingCliLock, releaseCliLock } from './cli-lock.mjs'
 import { inspectInstance } from './instance-runtime.mjs'
 import start from './module-process-start.cjs'
+import management from './desktop-management.cjs'
 import { isModuleRuntimeRecord } from '../../crabot-core/dist/module-runtime-registry.js'
 
 const unavailable = () => Object.assign(new Error('本人原实例或模块退出尚未核实。请保留原运行记录，在原安装完成停止／诊断后重试准备。'), { code: 'NOT_READY' })
@@ -94,7 +95,7 @@ export async function withLinuxUserStoppedData(input, use) {
   if (original.dev.toString() !== input.directory.device || original.ino.toString() !== input.directory.inode
     || fs.realpathSync(data) !== data) throw unavailable()
   const fd = fs.openSync(data, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW)
-  let active = true, lock
+  let active = true, lock, sourceScope, sourceVersion
   const assertDirectory = () => {
     if (!active || process.getuid?.() !== uid || process.geteuid?.() !== uid || fs.realpathSync(data) !== data
       || !sameDirectory(original, ordinaryDirectory(data, uid)) || !sameDirectory(original, fs.fstatSync(fd, { bigint: true }))) throw unavailable()
@@ -106,13 +107,21 @@ export async function withLinuxUserStoppedData(input, use) {
     if (inspectInstance(data).state !== 'stopped') throw unavailable()
     if (readBounded(path.join(data, 'instance-runtime.json'), 32768, uid, true)?.version !== runtime?.version) throw unavailable()
     await assertStoppedModules(data, uid, assertDirectory)
+    const marker = readBounded(path.join(data, 'desktop-managed.json'), 4096, uid, true)
+    let scope = 'user'
+    if (marker) {
+      try { management.decodeDesktopManagement(JSON.parse(marker.bytes.toString('utf8'))); scope = 'desktop' }
+      catch { throw unavailable() }
+    }
+    if (sourceScope !== undefined && (sourceScope !== scope || marker?.version !== sourceVersion)) throw unavailable()
+    sourceScope = scope; sourceVersion = marker?.version
     assertDirectory()
   }
   try {
     assertDirectory()
     lock = await acquireExistingCliLock(data, 'prepare-user-sandbox')
     await assertCurrent()
-    const result = await use(assertCurrent)
+    const result = await use(assertCurrent, sourceScope)
     await assertCurrent()
     return result
   } finally {

@@ -61,6 +61,19 @@ export class LinuxUserInstallationRegistry {
     return result
   }
 
+  /** Exact retry observes the original registration without competing with the independent settings writer. */
+  readInstallation(uid: number): LinuxUserInstallationRecord {
+    this.assertCurrent()
+    if (!validUid(uid)) return fail()
+    try {
+      const record = this.record(uid), actual = readLinuxUserAccount(uid)
+      if (!isDeepStrictEqual(record.account, actual) || !isDeepStrictEqual(this.record(uid), record)) return fail()
+      this.assertCurrent()
+      this.problems.delete(uid)
+      return structuredClone(record)
+    } catch { this.problem(uid, 'ACCOUNT_UNVERIFIED'); return fail() }
+  }
+
   verifyAccount(expected: Account) {
     this.assertCurrent()
     if (!expected || !validUid(expected.uid)) return fail()

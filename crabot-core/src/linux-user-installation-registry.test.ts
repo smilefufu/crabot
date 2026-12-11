@@ -55,6 +55,24 @@ it('reads bounded private registrations without NSS scans, writes, recovery or a
   expect(account.mock.calls.map(args => args[0])).toEqual([1001])
 })
 
+it('reads one original installation without acquiring or changing the independent settings writer', () => {
+  const f = fixture(), source = f.make(), write = vi.spyOn(fs, 'writeFileSync'), sync = vi.spyOn(fs, 'fsyncSync')
+  const result = source.readInstallation(1001)
+  expect(result).toEqual(f.records[1]); result.account.user = 'caller change'
+  expect(source.readInstallation(1001)).toEqual(f.records[1])
+  expect(account.mock.calls.map(args => args[0])).toEqual([1001, 1001])
+  expect(write).not.toHaveBeenCalled(); expect(sync).not.toHaveBeenCalled()
+})
+
+it('single-installation observation rejects account replacement and isolates an invalid sibling', () => {
+  const f = fixture(), source = f.make()
+  f.write(f.records[0], '{broken')
+  expect(source.readInstallation(1001)).toEqual(f.records[1])
+  account.mockImplementation(uid => ({ ...f.records.find(r => r.account.uid === uid)!.account, home: '/different' }))
+  expect(() => source.readInstallation(1001)).toThrow('NOT_READY')
+  expect(JSON.parse(fs.readFileSync(f.path(1001), 'utf8'))).toEqual(f.records[1])
+})
+
 it.each(['darwin', 'uid', 'euid'])('refuses non-Root or wrong platform before private filesystem reads: %s', kind => {
   const f = fixture()
   vi.stubGlobal('process', { ...process, platform: kind === 'darwin' ? 'darwin' : 'linux', getuid: () => kind === 'uid' ? 1000 : 0, geteuid: () => kind === 'euid' ? 1000 : 0 })

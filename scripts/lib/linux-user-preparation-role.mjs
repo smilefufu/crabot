@@ -24,7 +24,7 @@ export async function withLinuxUserPreparationRole({ root, account, directory },
     env: { PATH: '/usr/sbin:/usr/bin:/sbin:/bin', HOME: account.home, LANG: 'C.UTF-8' },
     stdio: ['ignore', 'ignore', 'pipe', 'ipc', 'pipe'],
   })
-  let identity, pending, failure, exited, usable = true, closing = false, stderrBytes = 0, checks = 0
+  let identity, sourceScope, pending, failure, exited, usable = true, closing = false, stderrBytes = 0, checks = 0
   const fail = error => { failure ??= error; if (pending) { const original = pending; pending = null; clearTimeout(original.timer); original.reject(failure) } }
   const ended = new Promise(resolve => {
     const observed = (code, signal) => { exited ??= { code, signal }; fail(unavailable()); resolve(exited) }
@@ -41,11 +41,13 @@ export async function withLinuxUserPreparationRole({ root, account, directory },
   role.on('message', message => {
     const original = pending
     if (!original || !message || typeof message !== 'object' || !bounded(message) || message.kind !== original.kind
-      || !keys(message, message.kind === 'ready' ? 'identity,kind' : 'kind')) { fail(unavailable()); return }
+      || !keys(message, message.kind === 'ready' ? 'identity,kind,source_scope' : 'kind')) { fail(unavailable()); return }
     try {
       assertCurrent(message.kind !== 'closed')
       if (message.kind === 'ready' && (!keys(message.identity, 'executable,owner,parent,pid,started')
-        || !native.sameProcess(identity, message.identity) || message.identity.parent !== parent.pid)) throw unavailable()
+        || !native.sameProcess(identity, message.identity) || message.identity.parent !== parent.pid
+        || !['user', 'desktop'].includes(message.source_scope))) throw unavailable()
+      if (message.kind === 'ready') sourceScope = message.source_scope
       clearTimeout(original.timer); pending = null; original.resolve()
     } catch (error) { fail(error) }
   })
@@ -73,7 +75,7 @@ export async function withLinuxUserPreparationRole({ root, account, directory },
     if (!identity || identity.parent !== parent.pid || identity.owner !== String(account.uid) || identity.executable !== process.execPath) throw unavailable()
     await request(open, 'ready')
     await verify()
-    const result = await use(verify)
+    const result = await use(verify, sourceScope)
     await verify(); completed = true
     return result
   } finally {

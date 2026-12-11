@@ -22,13 +22,15 @@ function fixture(t, scenario = '') {
     sent.push(frame); done?.(null)
     queueMicrotask(() => {
       if (frame.kind === 'open') {
-        let response = { kind: 'ready', identity }
+        let response = { kind: 'ready', identity, source_scope: scenario === 'desktop' ? 'desktop' : 'user' }
         switch (scenario) {
           case 'null-ready': response = null; break
           case 'string-ready': response = 'ready'; break
           case 'oversized-ready': response = { ...response, extra: 'x'.repeat(8192) }; break
-          case 'bad-ready': response = { kind: 'ready', identity: { ...identity, owner: '0' } }; break
-          case 'extra-identity': response = { kind: 'ready', identity: { ...identity, extra: true } }; break
+          case 'bad-ready': response = { kind: 'ready', identity: { ...identity, owner: '0' }, source_scope: 'user' }; break
+          case 'extra-identity': response = { kind: 'ready', identity: { ...identity, extra: true }, source_scope: 'user' }; break
+          case 'bad-scope': response.source_scope = 'system'; break
+          case 'missing-scope': delete response.source_scope; break
         }
         role.emit('message', response)
       } else if (frame.kind === 'check') {
@@ -58,7 +60,7 @@ function fixture(t, scenario = '') {
 
 test('the fixed owner role holds observations for the whole callback and is closed before returning', async t => {
   const f = fixture(t); let escaped
-  assert.equal(await withLinuxUserPreparationRole(f.input, async guard => { escaped = guard; await guard(); return 'done' }), 'done')
+  assert.equal(await withLinuxUserPreparationRole(f.input, async (guard, scope) => { assert.equal(scope, 'user'); escaped = guard; await guard(); return 'done' }), 'done')
   assert.deepEqual(f.sent.map(frame => frame.kind), ['open', 'check', 'check', 'check', 'close'])
   assert.deepEqual(f.sent[0].input, { uid: 1001, data_dir: '/home/original/data', directory: { device: '1', inode: '2' } })
   assert.equal(f.role.connected, false)
@@ -72,7 +74,7 @@ test('callback failure preserves its error after the original role actually exit
   assert.equal(f.sent.at(-1).kind, 'close'); assert.equal(f.role.connected, false)
 })
 
-for (const scenario of ['bad-ready', 'null-ready', 'string-ready', 'oversized-ready', 'extra-identity', 'spawn-error', 'bad-check', 'exit-check', 'exit-without-close']) test(scenario + ' refuses before entering Root preparation', async t => {
+for (const scenario of ['bad-ready', 'null-ready', 'string-ready', 'oversized-ready', 'extra-identity', 'bad-scope', 'missing-scope', 'spawn-error', 'bad-check', 'exit-check', 'exit-without-close']) test(scenario + ' refuses before entering Root preparation', async t => {
   const f = fixture(t, scenario), use = t.mock.fn()
   await assert.rejects(withLinuxUserPreparationRole(f.input, use), { code: 'NOT_READY' })
   assert.equal(use.mock.callCount(), 0); assert.equal(f.role.connected, false)

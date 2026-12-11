@@ -78,7 +78,7 @@ test('desktop native command reads the GUI/Core pair with no second selector or 
   await assert.rejects(promisify(execFile)(command, []), { code: 127 })
 })
 
-for (const role of ['service', 'server', 'uplink', 'install']) {
+for (const role of ['service', 'server', 'uplink', 'install', 'boot', 'user-prepare']) {
 test('the private execution ' + role + ' entry rejects caller-supplied arguments before payload code', async t => {
   const f = await fixture(t)
   await assert.rejects(promisify(execFile)(f.executable, ['_execution-' + role, '--entry=caller.mjs']), { code: 127 })

@@ -44,8 +44,8 @@ try {
   if (!/^[1-9][0-9]* [1-9][0-9]*$/.test(fs.readFileSync(group + '/cpu.max', 'utf8').trim())) throw unavailable()
   const identity = native.inspectProcess(process.pid)
   if (!identity || identity.parent !== parent.pid || identity.owner !== String(process.getuid()) || identity.executable !== process.execPath) throw unavailable()
-  await withLinuxUserStoppedData(opening.input, async verify => {
-    const first = next(); await send({ kind: 'ready', identity }); let message = await first
+  await withLinuxUserStoppedData(opening.input, async (verify, source_scope) => {
+    const first = next(); await send({ kind: 'ready', identity, source_scope }); let message = await first
     for (;;) {
       if (Object.keys(message).join(',') !== 'kind' || !['check', 'close'].includes(message.kind)) throw unavailable()
       assertParent(); await verify(); assertParent()

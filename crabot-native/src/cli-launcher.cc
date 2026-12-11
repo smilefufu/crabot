@@ -100,6 +100,22 @@ static std::string ExecutionSelection(const fs::path& install) {
   return text.substr(0, 64);
 }
 
+static void VerifyExecutionTree(const fs::path& root) {
+  ExecutionPath(root, true);
+  for (const auto& entry : fs::recursive_directory_iterator(root)) {
+    const auto file = entry.path();
+    if (entry.is_symlink()) {
+      struct stat info{};
+      auto relative = fs::canonical(file).lexically_relative(root);
+      if (lstat(file.c_str(), &info) || info.st_uid != 0 || relative.empty() || *relative.begin() == "..") {
+        throw std::runtime_error("Execution payload link is untrusted or escapes the fixed Core");
+      }
+    } else ExecutionPath(file, entry.is_directory());
+  }
+  for (const auto& name : {"core-release.json", "core-files.json", ".product-runtime/node/bin/node", "scripts/execution-service.mjs"}) ExecutionPath(root / name, false);
+  if (!(ExecutionPath(root / ".product-runtime/node/bin/node", false).st_mode & S_IXOTH)) throw std::runtime_error("Fixed execution service Node is not executable");
+}
+
 static fs::path ExecutionPayload() {
   if (getuid() != 0 || geteuid() != 0) throw std::runtime_error("Execution service requires Linux root");
   const auto executable = Executable(), root = executable.parent_path().parent_path();
@@ -116,27 +132,29 @@ static fs::path ExecutionPayload() {
   ExecutionPath(install / "cli-installation.json", false);
   const auto id = ExecutionSelection(install);
   if (id != root.filename().string()) throw std::runtime_error("Execution bootstrap is no longer selected");
-  ExecutionPath(root, true);
-  for (const auto& entry : fs::recursive_directory_iterator(root)) {
-    const auto file = entry.path();
-    if (entry.is_symlink()) {
-      struct stat info{};
-      auto relative = fs::canonical(file).lexically_relative(root);
-      if (lstat(file.c_str(), &info) || info.st_uid != 0 || relative.empty() || *relative.begin() == "..") {
-        throw std::runtime_error("Execution payload link is untrusted or escapes the fixed Core");
-      }
-    } else ExecutionPath(file, entry.is_directory());
-  }
-  for (const auto& name : {"core-release.json", "core-files.json", ".product-runtime/node/bin/node", "scripts/execution-service.mjs"}) ExecutionPath(root / name, false);
-  if (!(ExecutionPath(root / ".product-runtime/node/bin/node", false).st_mode & S_IXOTH)) throw std::runtime_error("Fixed execution service Node is not executable");
+  VerifyExecutionTree(root);
   if (ExecutionSelection(install) != id) throw std::runtime_error("Execution bootstrap selection changed during verification");
   return root;
 }
 
+static fs::path UserPreparationPayload() {
+  if (getuid() != 0 || geteuid() != 0) throw std::runtime_error("Execution preparation requires Linux root");
+  const auto executable = Executable(), root = executable.parent_path().parent_path();
+  if (executable.filename() != "crabot" || executable.parent_path().filename() != "bin")
+    throw std::runtime_error("Execution preparation requires its fixed Core bootstrap");
+  for (auto parent = root;; parent = parent.parent_path()) {
+    ExecutionPath(parent, true, false);
+    if (parent == parent.parent_path()) break;
+  }
+  VerifyExecutionTree(root);
+  return root;
+}
+
 [[noreturn]] static void RunExecutionService(const std::string& role) {
-  const auto root = ExecutionPayload();
+  const auto root = role == "user-prepare" ? UserPreparationPayload() : ExecutionPayload();
   std::string node = root / ".product-runtime/node/bin/node", entry = root / (role == "control" ? "scripts/execution-service.mjs"
-    : role == "install" ? "scripts/execution-install.mjs" : role == "boot" ? "scripts/execution-boot.mjs" : "scripts/execution-platform-bootstrap.mjs");
+    : role == "install" ? "scripts/execution-install.mjs" : role == "boot" ? "scripts/execution-boot.mjs"
+      : role == "user-prepare" ? "scripts/execution-user-prepare.mjs" : "scripts/execution-platform-bootstrap.mjs");
   ExecutionPath(entry, false);
   if (chdir("/")) throw std::runtime_error("Cannot enter execution service working directory");
   umask(0077);
@@ -170,7 +188,7 @@ int wmain(int argc, wchar_t** argv) {
   try {
     if (argc > 1 && (std::wstring(argv[1]) == L"_execution-service" || std::wstring(argv[1]) == L"_execution-server"
       || std::wstring(argv[1]) == L"_execution-uplink" || std::wstring(argv[1]) == L"_execution-install"
-      || std::wstring(argv[1]) == L"_execution-boot")) throw std::runtime_error("Execution service requires Linux root");
+      || std::wstring(argv[1]) == L"_execution-boot" || std::wstring(argv[1]) == L"_execution-user-prepare")) throw std::runtime_error("Execution service requires Linux root");
     auto root = Payload(), node = root / L".product-runtime/node/node.exe";
     if (!SetEnvironmentVariableW(L"CRABOT_PRODUCT_REQUIRED", L"1")) throw std::runtime_error("Cannot select bundled runtime");
     if (!fs::is_regular_file(node)) throw std::runtime_error("Bundled Node is missing");
@@ -196,11 +214,13 @@ int wmain(int argc, wchar_t** argv) {
 int main(int argc, char** argv) {
   try {
     if (argc > 1 && (std::string(argv[1]) == "_execution-service" || std::string(argv[1]) == "_execution-server"
-      || std::string(argv[1]) == "_execution-uplink" || std::string(argv[1]) == "_execution-install" || std::string(argv[1]) == "_execution-boot")) {
+      || std::string(argv[1]) == "_execution-uplink" || std::string(argv[1]) == "_execution-install" || std::string(argv[1]) == "_execution-boot"
+      || std::string(argv[1]) == "_execution-user-prepare")) {
       if (argc != 2) throw std::runtime_error("Execution service does not accept caller arguments");
 #ifdef __linux__
       RunExecutionService(std::string(argv[1]) == "_execution-service" ? "control" : std::string(argv[1]) == "_execution-server" ? "server"
-        : std::string(argv[1]) == "_execution-uplink" ? "uplink" : std::string(argv[1]) == "_execution-boot" ? "boot" : "install");
+        : std::string(argv[1]) == "_execution-uplink" ? "uplink" : std::string(argv[1]) == "_execution-boot" ? "boot"
+          : std::string(argv[1]) == "_execution-user-prepare" ? "user-prepare" : "install");
 #else
       throw std::runtime_error("Execution service requires Linux root");
 #endif
