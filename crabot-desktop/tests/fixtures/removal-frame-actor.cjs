@@ -61,9 +61,18 @@ if (['publish-source-remove-main', 'publish-source-remove-source', 'resume-sourc
 if (cfg.handoff) {
   const electron = require('electron'), cp = require('node:child_process')
   const event = value => fs.appendFileSync(cfg.eventsFile, JSON.stringify(value) + '\n')
+  // Waits until the fixture lets this GUI continue; the actor deadline below still bounds it.
+  const waitFor = async file => { const deadline = Date.now() + 55000; while (!fs.existsSync(file) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20)) }
   electron.app.setLoginItemSettings = options => { event({ kind: 'login-item', options }) }
   // The OS login item is environment here, not the logic under test.
   electron.app.getLoginItemSettings = () => ({ status: 'not-registered', openAtLogin: false, launchItems: [] })
+  // What a second instance asked of this one, as the product is told.
+  app.on('second-instance', (_event, args) => event({ kind: 'second-instance', args }))
+  // The instance lock is taken; the removal entry does not exist yet.
+  if (cfg.holdReady) {
+    const whenReady = app.whenReady.bind(app)
+    app.whenReady = async () => { await whenReady(); await waitFor(cfg.gate + '.ready') }
+  }
   // A window of this GUI is fully loaded before anything is asked or written.
   if (cfg.openWindow) {
     const profile = path.join(cfg.dataDir, 'desktop-profile'), temporary = path.join(profile, 'tmp')
@@ -78,6 +87,8 @@ if (cfg.handoff) {
   electron.dialog.showMessageBox = async options => {
     await opened
     event({ kind: 'dialog', type: options.type, title: options.title, message: options.message, detail: options.detail, buttons: options.buttons, checkboxLabel: options.checkboxLabel, checkboxChecked: options.checkboxChecked })
+    // The question stays open until the fixture has done what it wants meanwhile.
+    if (cfg.holdDialog && options.type !== 'error') await waitFor(cfg.gate + '.answer')
     return { response: options.type === 'error' || cfg.answer === 'cancel' ? 0 : 1, checkboxChecked: false }
   }
   const originalSpawn = cp.spawn
@@ -89,8 +100,9 @@ if (cfg.handoff) {
     return child
   }
   require('node:module').syncBuiltinESMExports()
-  // Bounds this finite actor only; no product deadline is changed.
-  const deadline = setTimeout(() => { event({ kind: 'fixture-timeout' }); app.exit(3) }, 60000)
+  // Bounds this finite actor only; no product deadline is changed. 3 is what the
+  // product uses for a forwarded removal request, so the actor leaves with 4.
+  const deadline = setTimeout(() => { event({ kind: 'fixture-timeout' }); app.exit(4) }, 60000)
   app.on('will-quit', () => clearTimeout(deadline))
   void import(pathToFileURL(path.join(__dirname, 'full-main.js')).href).catch(error => { event({ kind: 'fixture-failed', message: String(error.message).slice(0, 256) }); app.exit(1) })
   return

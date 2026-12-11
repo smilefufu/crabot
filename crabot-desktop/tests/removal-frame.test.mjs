@@ -347,11 +347,13 @@ async function handoffInstallation(area, option) {
     fenceBefore: await optional(fence), handoffBefore: await optional(handoff), listBefore: await optional(list) }
 }
 
-// The packaged GUI, started the way this scenario enters the removal, and what it left behind.
-async function runHandoffGui(t, own, option) {
-  const area = path.dirname(own.installRoot), events = path.join(area, 'events.jsonl'), config = path.join(area, 'control.json')
-  await fs.writeFile(config, JSON.stringify({ handoff: true, root: own.installRoot, eventsFile: events, dataDir: own.dataDir, openWindow: !!option.openWindow, answer: option.cancel ? 'cancel' : 'confirm' }))
-  const home = path.join(area, 'private-home'); await fs.mkdir(home, { mode: 0o700 })
+// The packaged GUI of that installation, started the way this scenario enters the
+// removal. It keeps running until it exits by itself or the fixture releases it.
+async function startHandoffGui(t, own, option, name) {
+  const area = path.dirname(own.installRoot), events = path.join(area, name + '-events.jsonl'), config = path.join(area, name + '-control.json'), gate = path.join(area, name + '-gate')
+  await fs.writeFile(config, JSON.stringify({ handoff: true, root: own.installRoot, eventsFile: events, dataDir: own.dataDir, gate,
+    openWindow: !!option.openWindow, holdDialog: !!option.holdDialog, holdReady: !!option.holdReady, answer: option.cancel ? 'cancel' : 'confirm' }))
+  const home = path.join(area, 'private-home'); await fs.mkdir(home, { recursive: true, mode: 0o700 })
   const env = { ...process.env, CRABOT_REMOVAL_FRAME_CONFIG: config, HOME: home, USERPROFILE: home,
     APPDATA: path.join(home, 'Roaming'), LOCALAPPDATA: path.join(home, 'Local'), XDG_CONFIG_HOME: path.join(home, '.config') }
   if (process.platform === 'win32') for (const directory of [env.APPDATA, env.LOCALAPPDATA]) await fs.mkdir(directory, { recursive: true, mode: 0o700 })
@@ -361,11 +363,26 @@ async function runHandoffGui(t, own, option) {
   let output = ''; for (const stream of [child.stdout, child.stderr]) stream.on('data', bytes => { output = (output + bytes.toString()).slice(-8000) })
   const peer = identity.inspectProcess(child.pid)
   t.after(() => { if (child.exitCode === null && child.signalCode === null && identity.sameProcess(peer, identity.inspectProcess(child.pid))) child.kill('SIGKILL') })
-  const [code, signal] = await exited
-  const log = await readLog(events), bootstrap = await readLog(path.join(own.dataDir, 'desktop-profile/bootstrap.log'))
-  return { pid: child.pid, code, signal, log, bootstrap, dialogs: log.filter(item => item.kind === 'dialog'), spawns: log.filter(item => item.kind === 'spawn'),
-    report: (extra = {}) => JSON.stringify({ code, signal, log, bootstrap, output, ...extra }) }
+  return { pid: child.pid, dataDir: own.dataDir, events, gate, exited, output: () => output }
 }
+
+// What a started GUI asked, started and left behind, once it has exited.
+async function collectHandoffGui(started) {
+  const [code, signal] = await started.exited
+  const log = await readLog(started.events), bootstrap = await readLog(path.join(started.dataDir, 'desktop-profile/bootstrap.log'))
+  return { pid: started.pid, code, signal, log, bootstrap, dialogs: log.filter(item => item.kind === 'dialog'), spawns: log.filter(item => item.kind === 'spawn'),
+    report: (extra = {}) => JSON.stringify({ code, signal, log, bootstrap, output: started.output(), ...extra }) }
+}
+
+// A running GUI's log, once it shows what the scenario waits for.
+async function waitForLog(started, file, accept) {
+  const deadline = Date.now() + 30000; let log = []
+  while (!(log = await readLog(file)).some(accept) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25))
+  assert.ok(log.some(accept), 'the GUI did not reach the expected state: ' + JSON.stringify({ log, output: started.output() }))
+  return log
+}
+// Started and collected in one step: the entry that runs alone.
+const runHandoffGui = async (t, own, option) => collectHandoffGui(await startHandoffGui(t, own, option, 'gui'))
 
 // Nothing is handed over: no file is written, nothing is started, the service stop never runs.
 async function assertNotHandedOver(own, gui, option) {
@@ -416,7 +433,7 @@ async function assertHandoffFiles(own, gui) {
 
 // Confirmed: the question that was asked, the state that was written and the removal program that was started.
 async function assertHandedOver(own, gui, option, area) {
-  const { dialogs: [answer], spawns, bootstrap, report } = gui
+  const { dialogs: [answer], bootstrap, report } = gui
   assert.deepEqual([answer.type, answer.buttons], ['question', ['取消', option.start ? '卸载' : '继续卸载']], report())
   assert.equal(answer.title, option.start ? '卸载 CRABOT' : '继续卸载', report())
   assert.equal(answer.message, option.start ? '卸载 CRABOT，并保留数据？' : '上次卸载尚未完成，现在继续？', report())
@@ -427,9 +444,9 @@ async function assertHandedOver(own, gui, option, area) {
   assert.ok(located && samePath(located[1], own.installRoot) && samePath(located[2], own.dataDir), report())
   // An unfinished state is written once, as the installation identity alone; an earlier one is kept as it is.
   assert.equal(await fs.readFile(own.fence, 'utf8'), option.start ? JSON.stringify({ schema_version: 2, installation_id: own.installationId }) + '\n' : own.fenceBefore.toString('utf8'), report())
-  // The removal program that raised `--uninstall` waits for this GUI and continues by itself; every other entry starts one.
-  if (option.start) assert.deepEqual(spawns, [], report())
-  else await assertRemovalProgramStarted(own, gui, area)
+  // The application starts the removal program from every entry: whatever raised
+  // the request only handed it over and left, so one program ever deletes.
+  await assertRemovalProgramStarted(own, gui, area)
   assert.deepEqual(bootstrap.filter(item => item.phase === 'uninstall-handed-off').map(item => item.detail), ['retained=0'], report())
   if (option.interrupted) {
     // Used again as it is, although nothing it was made from can still be read.
@@ -462,6 +479,48 @@ for (const [scenario, option] of Object.entries({
     assert.ok(log.findIndex(item => item.kind === 'window-open') < log.findIndex(item => item.kind === 'dialog'), report())
     assert.equal(log.filter(item => item.kind === 'window-closed').length, 1, report())
   }
+  // The GUI deleted or changed no program file, and touched no user data.
+  assert.deepEqual(await snapshot(own.installRoot, handoffWrites), own.installation, report())
+  assert.deepEqual(await snapshot(own.dataDir, guiOwn), own.data, report())
+  await fs.rm(area, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
+})
+
+// The removal program raised while an instance of the application is already open:
+// its `--uninstall` instance only hands the request over and leaves with 3; the open
+// instance confirms, hands over, starts the removal program itself and exits. The
+// application is the one that starts it from every entry, so exactly one program
+// ever deletes. The open instance here is the one that continues a recorded removal;
+// an ordinary boot with main window, tray and service needs the real Core and is
+// left to the real Windows acceptance. Windows alone knows `--uninstall`: on macOS
+// the second instance simply finds the lock taken and leaves with 0.
+for (const early of [false, true]) test('actual protected removal handoff: publish-source-remove-public-handoff-forwarded' + (early ? '-early' : ''),
+  { skip: !supported || process.platform === 'linux', timeout: 120000 }, async t => {
+  const forwarded = process.platform === 'win32'
+  const area = await fs.mkdtemp(path.join(root, 'handoff-')), own = await handoffInstallation(area, { recorded: true })
+  // `-early`: the request arrives once the instance lock is taken, before the removal entry exists.
+  const open = await startHandoffGui(t, own, { holdDialog: !early, holdReady: early }, 'open')
+  if (early) await waitForLog(open, path.join(own.dataDir, 'desktop-profile/bootstrap.log'), item => item.phase === 'instance-lock-acquired')
+  else await waitForLog(open, open.events, item => item.kind === 'dialog')
+  const raised = await collectHandoffGui(await startHandoffGui(t, own, { start: true }, 'raised'))
+  // The raising instance asks nothing and leaves at once: 3 tells its removal program that the running application took the request.
+  assert.equal(raised.signal, null, raised.report()); assert.equal(raised.code, forwarded ? 3 : 0, raised.report())
+  assert.deepEqual(raised.dialogs, [], raised.report()); assert.deepEqual(raised.spawns, [], raised.report())
+  assert.deepEqual(raised.log.filter(item => ['spawn-error', 'fixture-timeout', 'fixture-failed', 'login-item'].includes(item.kind)), [], raised.report())
+  // The open instance has taken note of the request before anything continues.
+  await waitForLog(open, open.events, item => item.kind === 'second-instance' && item.args.includes('--uninstall'))
+  await fs.writeFile(open.gate + (early ? '.ready' : '.answer'), '')
+  const gui = await collectHandoffGui(open), { code, signal, dialogs, log, bootstrap, report } = gui
+  assert.equal(signal, null, report()); assert.equal(code, 0, report())
+  assert.deepEqual(log.filter(item => ['spawn-error', 'fixture-timeout', 'fixture-failed', 'window-failed', 'login-item'].includes(item.kind)), [], report())
+  assert.equal(dialogs.length, 1, report())
+  // The request reached the open instance while its question was open, or with `-early` before that.
+  const order = log.map(item => item.kind)
+  assert.ok(order.indexOf(early ? 'second-instance' : 'dialog') < order.indexOf(early ? 'dialog' : 'second-instance'), report())
+  // The second instance found the lock taken, before the open instance handed over.
+  const phases = bootstrap.map(item => item.phase)
+  assert.equal(phases.filter(phase => phase === 'instance-lock-denied').length, 1, report())
+  assert.ok(phases.indexOf('instance-lock-denied') < phases.indexOf('uninstall-handed-off'), report())
+  await assertHandedOver(own, gui, {}, area)
   // The GUI deleted or changed no program file, and touched no user data.
   assert.deepEqual(await snapshot(own.installRoot, handoffWrites), own.installation, report())
   assert.deepEqual(await snapshot(own.dataDir, guiOwn), own.data, report())
