@@ -17,8 +17,12 @@ export async function finishFixedDesktopInstall(root, { verify = verifyDesktopPr
   await verify(coreRoot, guiRoot, record)
   const metadata = path.join(root, 'desktop-installation.json'), removalState = path.join(root, '.desktop-removal.json')
   // A reinstall closes an unfinished removal once its programs are complete again.
+  // The handoff goes with it: kept, it would later let the removal program
+  // delete, data included, from an earlier confirmation without asking again.
   const closeRemoval = async () => {
     await fs.rm(removalState, { force: true })
+    await fs.rm(path.join(root, '.desktop-removal-handoff.ini'), { force: true })
+    await fs.rm(path.join(root, '.desktop-removal-files.txt'), { force: true })
     await fs.rm(path.join(root, 'app/removals'), { recursive: true, force: true })
   }
   let before

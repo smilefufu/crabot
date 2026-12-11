@@ -101,7 +101,8 @@ export async function prepareRemovalHandoff(options: RemovalHandoffOptions): Pro
   // An interrupted removal already wrote what to delete, and by now the programs
   // may be half gone, the lists they are made from included: that handoff is
   // used again as it is, and the scope chosen then is kept.
-  if (!existsSync(path.join(root, removalHandoffName)) || !existsSync(path.join(root, removalListName))) {
+  const resumed = existsSync(path.join(root, removalHandoffName)) && existsSync(path.join(root, removalListName))
+  if (!resumed) {
     const payload = JSON.parse(await fs.readFile(path.join(root, 'program', 'desktop-payload.json'), 'utf8'))
     const core = JSON.parse(await fs.readFile(path.join(root, 'program', 'core', 'core-files.json'), 'utf8'))
     if (options.deleteData) assertRemovalDataTarget(own.dataDir, root, options.home)
@@ -124,9 +125,15 @@ export async function prepareRemovalHandoff(options: RemovalHandoffOptions): Pro
       startMenuLink: options.shortcutOwned(options.programsMenu), desktopLink: options.shortcutOwned(options.desktop) }, programs))
   }
   // Written last: from here on nothing of this installation starts until the
-  // removal program has finished and removes the state itself.
+  // removal program has finished and removes the state itself. Without it the
+  // handoff alone would later let the removal program delete unasked, so a
+  // handoff whose state could not be written is taken back.
   const pending = await options.load('desktop-removal-pending.mjs')
-  await pending.writeDesktopRemovalPending(root)
+  try { await pending.writeDesktopRemovalPending(root) }
+  catch (error) {
+    if (!resumed) for (const stale of [removalHandoffName, removalListName]) await fs.rm(path.join(root, stale), { force: true }).catch(() => {})
+    throw error
+  }
   return { uninstaller: path.join(root, 'uninstall.exe'), retained }
 }
 

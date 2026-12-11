@@ -48,6 +48,9 @@ let cleaningLegacyPrograms = false
 let verifyBinding: (() => void) | undefined
 let cancelRemovalHost: (() => void) | undefined
 let uninstallRequested = process.platform === 'win32' && process.argv.includes('--uninstall')
+// A removal request raised while this instance was already open. The removal
+// program waits for the handoff; one that arrives before the entry is ready is kept.
+let uninstallForwarded = false
 let requestUninstall: (() => Promise<void>) | undefined
 let pendingUninstall: Promise<void> | undefined
 let instanceHandlerRegistered = false
@@ -105,7 +108,7 @@ function uninstallInstallation(installRoot: string, entries: RemovalEntries): Pr
           detail: `[${result.stage}] ${(value.message ?? '').slice(0, 480)}` })
         await dialog.showMessageBox({ type: 'error', title: '尚未卸载',
           message: result.stage === 'prepared' ? '卸载程序未能启动。请重新打开 CRABOT 选择继续卸载，或运行安装目录下的 uninstall.exe。'
-            : result.stage === 'stopped' ? '未开始删除程序。服务已停止，可从菜单重新启动；CRABOT 仍可正常使用。'
+            : result.stage === 'stopped' ? '未开始删除程序。服务已停止，可从菜单重新启动；登录启动项和 crabot 命令入口如已被移除，可在菜单中重新设置。'
             : '未做任何更改，CRABOT 仍可正常使用。',
           detail: `${(value.message ?? '请核对当前状态后重试。').slice(0, 512)}\n用户数据已保留。`, buttons: ['知道了'] })
       }
@@ -217,15 +220,23 @@ function configureProfile(root: string) {
   app.setPath('temp', temporary)
 }
 function claimInstance() {
-  if (!app.requestSingleInstanceLock()) { bootstrapStage('instance-lock-denied'); quitting = true; app.quit(); return false }
+  if (!app.requestSingleInstanceLock()) {
+    // A removal request raised while the application is open reaches the running
+    // instance, which answers in its own time: 3 tells the removal program to
+    // wait for the handoff instead of reading this exit as a cancellation.
+    bootstrapStage('instance-lock-denied'); quitting = true
+    if (uninstallRequested) app.exit(3); else app.quit()
+    return false
+  }
   bootstrapStage('instance-lock-acquired')
   if (instanceHandlerRegistered) return true
   instanceHandlerRegistered = true
   app.on('second-instance', (_event, args) => {
     if (process.platform === 'win32' && args.includes('--uninstall')) {
-      // Forwarded by a removal program that could not wait for this instance:
-      // that one has already returned, so the handoff starts a new one here.
-      if (requestUninstall) void requestUninstall(); return
+      // Raised by a removal program while this instance is open. That one
+      // waits for the handoff, so nothing is started here; a request that
+      // arrives before the entry is ready is kept until the entry exists.
+      uninstallForwarded = true; if (requestUninstall) void requestUninstall(); return
     }
     if (backgroundStop) {
       void dialog.showMessageBox({ type: 'info', title: 'CRABOT', message: '有实例正在退出，请稍后再启动。', buttons: ['知道了'] })
@@ -664,7 +675,7 @@ async function boot() {
       } })
     updateMenus()
   }
-  if (uninstallRequested && requestUninstall) { await requestUninstall(); controller.watch(); return }
+  if ((uninstallRequested || uninstallForwarded) && requestUninstall) { await requestUninstall(); controller.watch(); return }
   // Program verification belongs to installation; the visible UI now starts/reconnects the service.
   if (initialError) controller.fail(initialError)
   else {

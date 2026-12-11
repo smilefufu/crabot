@@ -599,12 +599,18 @@ for (const state of ['simplified', 'legacy-removing', 'legacy-completed']) test(
   const f = await reinstalledPrograms(t), file = path.join(f.root, '.desktop-removal.json')
   const record = state === 'simplified' ? pendingRecord(f) : { ...removalRecord(f), phase: state === 'legacy-removing' ? 'removing' : 'completed' }
   await oldProof(f, '旧卸载证明')
+  // What an interrupted removal wrote down, asking for the data to go with it.
+  const handoff = ['.desktop-removal-handoff.ini', '.desktop-removal-files.txt']
+  await fs.writeFile(path.join(f.root, handoff[0]), 'delete_data=1')
+  await fs.writeFile(path.join(f.root, handoff[1]), 'program\\core\\node.exe\r\n')
   await privateJson(file, record)
   assert.throws(() => desktop.readDesktopSelection(f.root), { code: 'CRABOT_DESKTOP_REMOVAL_PENDING' })
   const { finishFixedDesktopInstall } = await import('../../desktop/finish-fixed-install.mjs')
   await finishFixedDesktopInstall(f.root, { verify: async () => {} })
   await assert.rejects(fs.lstat(file), { code: 'ENOENT' })
   await assert.rejects(fs.lstat(path.join(f.root, 'app/removals')), { code: 'ENOENT' }, 'proof material of the old flow goes with the state')
+  // Kept, the earlier handoff would let the removal program delete later from an old confirmation.
+  for (const stale of handoff) await assert.rejects(fs.lstat(path.join(f.root, stale)), { code: 'ENOENT' }, 'the earlier handoff goes with the state: ' + stale)
   const installed = desktop.readDesktopSelection(f.root)
   assert.deepEqual(installed.selection, f.next); assert.equal(installed.dataDir, f.data)
   assert.equal(await fs.readFile(path.join(f.data, 'user-sentinel'), 'utf8'), 'kept data')

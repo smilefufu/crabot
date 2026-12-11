@@ -194,6 +194,16 @@ for (const deleteData of [false, true]) test('a confirmed removal stops, release
   // Nothing of this installation starts from now on.
   assert.throws(() => installation.readDesktopSelection(f.root), { code: 'CRABOT_DESKTOP_REMOVAL_PENDING' })
 })
+test('when the unfinished state cannot be written, the handoff is taken back', async t => {
+  const f = await installed(t)
+  const refusal = Object.assign(new Error('private state unavailable'), { code: 'EACCES' })
+  const options = { ...f.options, load: name => name === 'desktop-removal-pending.mjs'
+    ? Promise.resolve({ writeDesktopRemovalPending: async () => { throw refusal } }) : load(name) }
+  options.confirm = async () => ({ confirmed: true, deleteData: false })
+  assert.deepEqual(await runRemovalFromGui(options), { outcome: 'failed', stage: 'stopped', error: refusal })
+  // Left alone, the handoff would let the removal program delete later without anyone confirming.
+  assert.equal(existsSync(f.handoff), false); assert.equal(existsSync(f.list), false); assert.equal(existsSync(f.fence), false)
+})
 test('a removal program that cannot be started leaves a resumable state and reports how far it got', async t => {
   const f = await installed(t)
   const failure = new Error('spawn EACCES')

@@ -324,12 +324,25 @@ Function un.onInit
   IfFileExists "$INSTDIR\program\gui\Crabot.exe" 0 RemovalMissing
   StrCpy $0 1
   ExecWait '"$INSTDIR\program\gui\Crabot.exe" --uninstall' $0
+  ; 3: the application was already open. The running instance asks the user in
+  ; its own time and starts a removal program itself, so this one only waits.
+  StrCmp $0 "3" RemovalForwarded
   StrCmp $0 "0" 0 RemovalMissing
   IfFileExists "$INSTDIR\.desktop-removal-handoff.ini" RemovalReady
+  Goto RemovalMissing
+ RemovalForwarded:
+  DetailPrint "正在等待应用确认卸载…"
+  StrCpy $1 600
+ RemovalForwardedWait:
+  IfFileExists "$INSTDIR\.desktop-removal-handoff.ini" RemovalReady
+  IntOp $1 $1 - 1
+  StrCmp $1 "0" RemovalMissing
+  Sleep 1000
+  Goto RemovalForwardedWait
  RemovalMissing:
-  DetailPrint "卸载已取消或未能确认服务已停止，未做更改。"
+  DetailPrint "卸载未获应用确认，或未能确认服务已停止，未做更改。"
   IfSilent RemovalCancelled
-  MessageBox MB_OK|MB_ICONINFORMATION "卸载已取消或未能确认服务已停止，未做更改。"
+  MessageBox MB_OK|MB_ICONINFORMATION "卸载未获应用确认，或未能确认服务已停止，未做更改。"
  RemovalCancelled:
   SetErrorLevel 2
   Quit
