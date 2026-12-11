@@ -83,6 +83,15 @@ if (process.platform === 'win32') {
     ...(process.platform === 'darwin' ? ['-mmacosx-version-min=14.0'] : []), cliSource, '-o', cliBinary])
   await runBounded(process.env.CXX || 'c++', ['-std=c++17', '-O2',
     ...(process.platform === 'darwin' ? ['-mmacosx-version-min=14.0'] : []), cleanupSource, '-o', cleanupBinary])
+  if (process.platform === 'darwin') {
+    const owner = join(output, 'crabot-user-sandbox-owner')
+    await runBounded('xcrun', ['clang', '-fobjc-arc', '-fblocks', '-O2', '-mmacosx-version-min=14.0',
+      join(root, 'crabot-native/src/macos-user-sandbox-owner.m'), '-o', owner,
+      '-Wl,-sectcreate,__TEXT,__info_plist,' + join(root, 'crabot-native/src/macos-user-sandbox-owner.plist'),
+      '-framework', 'Foundation', '-framework', 'LocalAuthentication', '-framework', 'Security',
+      '-framework', 'SystemConfiguration', '-lbsm'])
+    await runBounded('codesign', ['--force', '--sign', '-', '--options', 'runtime', '--identifier', 'org.crabot.user-sandbox-owner', owner])
+  }
 }
 await fs.rm(headerDirectory, { recursive: true })
 await runBounded(process.execPath, [join(root, 'scripts/lib/native-probe.cjs'), output], { timeout: 30000 })

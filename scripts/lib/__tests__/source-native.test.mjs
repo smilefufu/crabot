@@ -140,6 +140,14 @@ test('standard native receipts bind every runtime output and source/Node/compile
   const signature = nativeBuild.nativeSignature(root)
   nativeBuild.writeNativeReceipt(root, directory, signature)
   await verifySourceNative(root)
+  if (process.platform === 'darwin') {
+    const owner = nativeBuild.resolveMacUserSandboxOwner(root), held = owner + '.unselected'
+    await fs.rename(owner, held)
+    assert.equal(nativeBuild.nativeReady(root, directory), false)
+    assert.throws(() => nativeBuild.resolveMacUserSandboxOwner(root), /crabot upgrade/)
+    await fs.rename(held, owner)
+    await verifySourceNative(root)
+  }
   for (const electron of [true, false]) {
     const module = { exports: {} }
     vm.runInNewContext(await fs.readFile(path.join(product, 'scripts/lib/native-build.cjs'), 'utf8'), {

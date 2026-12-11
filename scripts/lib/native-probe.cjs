@@ -15,3 +15,16 @@ if (process.platform === 'linux') {
   assert.throws(() => subject.describe({}), { code: 'CRABOT_OWNER_SUBJECT' })
   assert.throws(() => subject.close({}), { code: 'CRABOT_OWNER_SUBJECT' })
 }
+if (process.platform === 'darwin') {
+  const { spawnSync } = require('node:child_process')
+  const result = spawnSync(path.join(process.argv[2], 'crabot-user-sandbox-owner'), ['--probe'], {
+    env: { PATH: '/usr/bin:/bin' }, encoding: 'utf8', timeout: 10000, killSignal: 'SIGKILL', maxBuffer: 8192,
+  })
+  assert.equal(result.status, 0, 'Owner authentication helper probe failed')
+  const ready = JSON.parse(result.stdout)
+  assert.equal(ready.stage, 'ready')
+  assert.equal(ready.version, 1)
+  assert.equal(ready.subject.parent_pid, process.pid)
+  assert.equal(ready.subject.parent_started, self.started)
+  assert.equal(ready.subject.owner_uid, Number(self.owner))
+}

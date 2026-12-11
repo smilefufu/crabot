@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>org.crabot.user-sandbox-owner</string>
+  <key>CFBundleName</key><string>Crabot</string>
+  <key>CFBundleDisplayName</key><string>Crabot</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSUIElement</key><true/>
+  <key>NSFaceIDUsageDescription</key><string>确认本人主动发起的 Crabot 沙盒保护关闭。</string>
+</dict></plist>

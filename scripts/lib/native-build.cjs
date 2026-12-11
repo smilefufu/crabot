@@ -9,6 +9,7 @@ const sha = bytes => createHash('sha256').update(bytes).digest('hex')
 const standardDirectory = root => path.join(root, 'crabot-native/build/Release')
 const nativeFiles = () => ['crabot-native.node', process.platform === 'win32' ? 'crabot.exe' : 'crabot',
   'crabot-copy-cleanup' + (process.platform === 'win32' ? '.exe' : ''),
+  ...(process.platform === 'darwin' ? ['crabot-user-sandbox-owner'] : []),
   ...(process.platform === 'linux' ? ['crabot-owner-subject.node'] : []),
   ...(process.platform === 'win32' ? ['crabot-install-directory.exe', 'crabot-hidden-console.exe'] : [])]
 const isSourceTree = root => fs.existsSync(path.join(root, '.git'))
@@ -105,5 +106,13 @@ function resolveNative(root) {
   throw failure('缺少与当前源码匹配的原生组件')
 }
 
+function resolveMacUserSandboxOwner(root) {
+  if (process.platform !== 'darwin') throw failure('当前平台不支持 macOS 本人确认')
+  const program = path.join(path.dirname(resolveNative(root)), 'crabot-user-sandbox-owner')
+  trustedPaths(root, [program])
+  if (!fs.statSync(program).isFile() || !(fs.statSync(program).mode & 0o111)) throw failure('本人确认程序不可用')
+  return program
+}
+
 module.exports = { failure, isSourceTree, nativeFiles, trustedPaths, nativeSignature, nativeReady,
-  standardDirectory, bootstrapDirectory, writeNativeReceipt, resolveNative }
+  standardDirectory, bootstrapDirectory, writeNativeReceipt, resolveNative, resolveMacUserSandboxOwner }
