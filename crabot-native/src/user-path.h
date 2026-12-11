@@ -94,7 +94,10 @@ static napi_value RemoveUserPathCall(napi_env env, napi_callback_info info) {
     CliEnvironmentKey key;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Environment", 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key.value) != ERROR_SUCCESS) throw std::runtime_error("Cannot update current user environment");
     auto current = ReadCliUserPath(key.value);
-    if (!current.present || current.value != expected) throw std::runtime_error("Current user PATH changed; retry removal");
+    // The caller passes what it read before: a value that appeared, went away or
+    // changed since then is refused. Nothing to remove from an absent value.
+    if (current.present == missing || current.value != expected) throw std::runtime_error("Current user PATH changed; retry removal");
+    if (!current.present) { napi_value result; napi_get_boolean(env, false, &result); return result; }
     bool removed = false, first = true; std::wstring updated;
     std::wistringstream parts(current.value); std::wstring part;
     while (std::getline(parts, part, L';')) {
