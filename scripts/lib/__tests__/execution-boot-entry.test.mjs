@@ -12,13 +12,13 @@ test('the fixed boot entry cold-loads its real compiled dependencies before call
   const interpreterCheck = "  if (process.execPath !== installed.programs.node) throw new Error('unverified interpreter')"
   const check = entry.indexOf(interpreterCheck)
   const start = entry.indexOf('\n', check) + 1
-  const end = entry.indexOf('\n  await recoverInstalledExecutionPlatform(')
+  const end = entry.indexOf('\n  await recoverExecutionPlatformForInstallation(')
   assert.ok(check >= 0 && start > check && end > start, 'the fixed boot dependency boundary must be explicit')
 
   // Use the actual entry's loading statements and a fresh Node module cache. The
   // compiled Core requires an ESM dependency also imported by the preparation script.
   const program = entry.slice(start, end) + `
-    if (typeof recoverInstalledExecutionPlatform !== 'function'
+    if (typeof recoverExecutionPlatformForInstallation !== 'function'
       || !['restore', 'verify', 'armAutostart'].every(name => typeof installedBootInstances[name] === 'function')) {
       throw new Error('The fixed boot dependencies were not ready')
     }
