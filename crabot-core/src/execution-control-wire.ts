@@ -1,6 +1,6 @@
 import type { Duplex } from 'node:stream'
 import { TextDecoder } from 'node:util'
-import { ExecutionControlError } from './execution-control-protocol.js'
+import { ExecutionControlError } from './execution-control-error.js'
 
 /** One bounded JSON channel. No frame body or parser exception is logged. */
 export class ExecutionControlWire {

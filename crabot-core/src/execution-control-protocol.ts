@@ -5,9 +5,8 @@ import { isManagedCodexId } from 'crabot-shared/dist/managed-codex-session.js'
 import { isExecutionWorkerRuntimeBinding } from 'crabot-shared/dist/execution-terminal.js'
 import type { ExecutionControlCreateRequest, ExecutionControlErrorCode, ExecutionControlRequest, ExecutionControlOutput } from './execution-control-types.js'
 
-export class ExecutionControlError extends Error {
-  constructor(readonly code: ExecutionControlErrorCode) { super(code) }
-}
+import { ExecutionControlError } from './execution-control-error.js'
+export { ExecutionControlError } from './execution-control-error.js'
 export const controlErrorCode = (value: unknown): value is ExecutionControlErrorCode => typeof value === 'string'
   && ['INVALID_REQUEST','UNAUTHORIZED','STALE_INSTANCE','NOT_READY','CAPACITY_WAIT','OUTCOME_UNKNOWN','SERVICE_UNAVAILABLE'].includes(value)
 
