@@ -247,18 +247,28 @@ test('a principal that may only add entries beside the native inputs is trusted;
   assert.equal(script.includes('"S-1-5-11"'), false, 'Authenticated Users must not be a trusted writer or owner')
   assert.ok(script.includes('throw ("Writable native path: "+$p+" "+$r.IdentityReference.Value+" "+$r.FileSystemRights)'), 'a refusal names the path, the principal and the rights')
 })
-if (process.platform === 'win32') test('a real directory grants may only add entries; changing existing native inputs is refused', async t => {
+test('a real directory grants may only add entries; changing existing native inputs is refused', { skip: process.platform !== 'win32' }, async t => {
   const run = promisify(execFile), parent = path.join(await fs.realpath(tmpdir()), 'Crabot 原生目录权限 ' + randomUUID())
   identity.createPrivateDirectory(parent)
   t.after(() => fs.rm(parent, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }))
   const icacls = path.join(process.env.SystemRoot, 'System32', 'icacls.exe')
   for (const sid of ['S-1-5-32-545', 'S-1-5-11']) await t.test(sid, async () => {
     const root = path.join(parent, sid), inputs = path.join(root, 'crabot-native', 'src')
-    await fs.mkdir(inputs, { recursive: true }); await fs.writeFile(path.join(inputs, 'identity.cc'), 'inert')
+    const input = path.join(inputs, 'identity.cc')
+    await fs.mkdir(inputs, { recursive: true }); await fs.writeFile(input, 'inert')
     // These rights add entries beside existing inputs without changing them.
     await run(icacls, [root, '/grant', `*${sid}:(OI)(CI)(RX)`, `*${sid}:(CI)(AD)`, `*${sid}:(CI)(WD)`])
-    assert.doesNotThrow(() => nativeBuild.trustedPaths(root, [path.join(inputs, 'identity.cc')]))
+    assert.doesNotThrow(() => nativeBuild.trustedPaths(root, [input]))
+    // On a file the same two bits modify its bytes, even when every ancestor is safe.
+    for (const right of ['WD', 'AD']) {
+      await run(icacls, [input, '/grant', `*${sid}:(${right})`])
+      assert.doesNotThrow(() => nativeBuild.trustedPaths(root, []))
+      assert.throws(() => nativeBuild.trustedPaths(root, [input]), new RegExp('Writable native path: .+' + sid))
+      await run(icacls, [input, '/remove:g', '*' + sid])
+      assert.doesNotThrow(() => nativeBuild.trustedPaths(root, [input]))
+    }
     await run(icacls, [root, '/grant', `*${sid}:(OI)(CI)(W)`])
-    assert.throws(() => nativeBuild.trustedPaths(root, [path.join(inputs, 'identity.cc')]), new RegExp('Writable native path: .+' + sid))
+    assert.throws(() => nativeBuild.trustedPaths(root, [input]), new RegExp('Writable native path: .+' + sid))
+    assert.equal(await fs.readFile(input, 'utf8'), 'inert')
   })
 })
