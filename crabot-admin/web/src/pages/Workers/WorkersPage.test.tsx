@@ -49,6 +49,26 @@ const readyStatus = {
 describe('WorkersPage（P6-B §13）', () => {
   beforeEach(() => { vi.clearAllMocks() })
 
+  it.each([true, false])('prioritizes the deployment restriction and offers no executor setup workaround, enabled=%s', async enabled => {
+    const reason = '本版本 system mode 只支持内置 Worker，不提供外部执行器。'
+    svc.getAll.mockResolvedValue(mergedResult({
+      ...baseConfig,
+      implementations: { ...baseConfig.implementations, codex: { enabled }, 'claude-code': { enabled } },
+    }, ['codex', 'claude-code'].map(impl => ({ ...readyStatus, impl, installed: false, ready: false, execution_restriction: reason }))))
+    render(<WorkersPage />)
+    await waitFor(() => screen.getByText('Codex'))
+    expect(screen.getAllByText('当前不可用')).toHaveLength(2)
+    expect(screen.getAllByText(reason)).toHaveLength(2)
+    expect(screen.queryByText('未安装')).toBeNull()
+    expect(screen.queryByRole('button', { name: '安装最新版本' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '验证' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '配置连接' })).toBeNull()
+    expect(screen.queryByRole('checkbox', { name: '启用' })).toBeNull()
+    expect(screen.getAllByRole('radio', { name: '默认派用' })).toHaveLength(1)
+    expect(svc.startInstall).not.toHaveBeenCalled()
+    expect(svc.startVerify).not.toHaveBeenCalled()
+  })
+
   it('以状态表展示固定实现和 activation registry 状态', async () => {
     svc.getAll.mockResolvedValue(mergedResult(baseConfig, [readyStatus]))
     render(<WorkersPage />)

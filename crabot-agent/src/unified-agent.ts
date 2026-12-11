@@ -17,7 +17,7 @@ import { getProcessRpcPeer, type AgentBuiltinFileResult, type AgentMcpCallStatus
 import { retireLegacyWorkerComputerUse } from './agent/computer-use-legacy.js'
 import { ComputerUseOwner, isStandardComputerUse } from './agent/computer-use-owner.js'
 import { executionObservation, requestObservation, persistObservation, observationFile, readObservation } from './permissions/execution-observation.js'
-import { assertExecutionPolicy, executionAdmission } from './workers/execution-policy.js'
+import { assertExecutionPolicy, executionAdmission, externalExecutionRestriction } from './workers/execution-policy.js'
 import { assertHostExecutionAllowed, ExecutionProtectionError, requiresManagedSystemExecution } from './engine/execution-protection.js'
 import { EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE } from 'crabot-shared'
 import { authorizeTool, roleAuthorization, entryAuthorization, fileAuthorization, assertAuthorizedTools } from './permissions/tool-authorization.js'
@@ -4755,6 +4755,8 @@ export class UnifiedAgent extends ModuleBase {
     ) {
       throw new Error('assertion binding mismatch with requested operation')
     }
+    const restriction = externalExecutionRestriction(impl)
+    if (restriction) throw new Error(restriction)
     assertHostExecutionAllowed()
     this.reserveWorkerOperation(impl)
     const operationId = params.operation_id
@@ -4824,6 +4826,8 @@ export class UnifiedAgent extends ModuleBase {
     if (params.expected.action !== 'verify' || params.expected.impl !== impl || params.expected.operation_id !== params.operation_id) {
       throw new Error('assertion binding mismatch with requested operation')
     }
+    const restriction = externalExecutionRestriction(impl)
+    if (restriction) throw new Error(restriction)
     assertHostExecutionAllowed()
     this.reserveWorkerOperation(impl)
     try {
@@ -4875,6 +4879,8 @@ export class UnifiedAgent extends ModuleBase {
   /** §12 grandfather inspect：只读 detect 两 CLI 并持久 observation（同 transaction 幂等重放）。 */
   private async handleInspectWorkerBootstrap(params: { transaction_id?: unknown }): Promise<{ observation: Record<string, unknown> }> {
     if (typeof params.transaction_id !== 'string' || !params.transaction_id) throw new Error('transaction_id is required')
+    // A historical committed observation cannot qualify an executor in a restricted deployment.
+    if (externalExecutionRestriction('codex')) return { observation: {} }
     const observation: Record<string, { installed: boolean; activated: boolean; version?: string }> = {}
     for (const impl of ['claude-code', 'codex'] as const) {
       const adapter = this.managerStack?.adapters.get(impl)
@@ -4917,6 +4923,8 @@ export class UnifiedAgent extends ModuleBase {
     for (const rawImpl of params.grandfather_impls) {
       if (rawImpl !== 'claude-code' && rawImpl !== 'codex') throw new Error(`invalid grandfather impl: ${String(rawImpl)}`)
       const impl = rawImpl as import('./workers/types.js').CLIWorkerImplId
+      const restriction = externalExecutionRestriction(impl)
+      if (restriction) throw new Error(restriction)
       const observed = tx.observation[impl]
       if (!observed?.installed || !observed.activated || !observed.version) {
         throw new Error(`grandfather impl ${impl} did not qualify at inspection`)

@@ -5,12 +5,16 @@ import type { ResolvedPermissions } from '../types.js'
 import type { WorkerImplId } from './types.js'
 import { assertHostExecutionAllowed, requiresManagedSystemExecution } from '../engine/execution-protection.js'
 
+export function externalExecutionRestriction(impl: WorkerImplId): string | undefined {
+  if (impl === 'builtin') return
+  try {
+    if (requiresManagedSystemExecution()) return '本版本 system mode 只支持内置 Worker，不提供外部执行器。'
+  } catch { return '部署模式无法核验，外部 Worker 暂不可用。' }
+}
+
 export function executionAdmission(impl: WorkerImplId, principal?: ResolvedPermissions | null, platform = process.platform): { status: 'allowed' | 'blocked' | 'unknown'; reasons: string[] } {
-  if (impl !== 'builtin') {
-    try {
-      if (requiresManagedSystemExecution()) return { status: 'blocked', reasons: ['本版本 system mode 只支持内置 Worker，不提供外部执行器。'] }
-    } catch { return { status: 'blocked', reasons: ['部署模式无法核验，外部 Worker 暂不可用。'] } }
-  }
+  const restriction = externalExecutionRestriction(impl)
+  if (restriction) return { status: 'blocked', reasons: [restriction] }
   if (!principal) return { status: 'unknown', reasons: ['缺少可信主体授权'] }
   if (impl === 'builtin') return { status: 'allowed', reasons: [] }
   try { assertHostExecutionAllowed() } catch {

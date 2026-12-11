@@ -3,7 +3,7 @@ import { captureWorkspaceRelocationWorkers, assertWorkspaceRelocationWorkersCurr
 import { ExecutionAdmissions } from '../../core/execution-admissions.js'
 import { assertExecutionProtection, assertHostExecutionAllowed, ExecutionProtectionError } from '../../engine/execution-protection.js'
 import { projectWorkspaceExecution } from './workspace-execution.js'
-import { executionAdmission } from '../execution-policy.js'
+import { executionAdmission, externalExecutionRestriction } from '../execution-policy.js'
 import { sha256CanonicalJson, RuntimeRpcError } from 'crabot-shared'
 import { parseVerifyManagedCodexWorkerParams, type VerifyManagedCodexWorkerParams,
   type VerifyManagedCodexWorkerResult } from 'crabot-shared/dist/admin-managed-codex-approval.js'
@@ -251,6 +251,8 @@ class WorkerProtectionRefusal extends ExecutionProtectionError {
 
 function assertWorkerCarrierProtection(impl: WorkerImplId): void {
   if (impl === 'builtin') return
+  const restriction = externalExecutionRestriction(impl)
+  if (restriction) throw new WorkerProtectionRefusal(new Error('EXECUTION_POLICY_UNSUPPORTED'), restriction)
   try { assertHostExecutionAllowed() } catch (error) {
     throw new WorkerProtectionRefusal(error, '该外部执行器当前没有可用的受保护运行环境。')
   }
@@ -878,8 +880,8 @@ export interface HarnessSendToWorkerOptions {
  *   P4 接管后续监护;
  * - failed:本轮判死(adapter 报 exited、adapter 未注册、或 adapter.state() 抛错三种
  *   "无法证明还活着"的情形之一),台账已落 failed(ended_reason='crashed');
- * - unchanged:进入本轮巡检前就已是终态(含上一轮已经判死/前一次调用已经处理过的),
- *   本轮不做任何动作。
+ * - unchanged:无需恢复的记录或当前模式禁止恢复的外部化身;本轮不做任何动作,
+ *   不代表该执行已退出或可以归还资源。
  */
 export interface ReconcileReport {
   readonly revived: string[]
@@ -4880,7 +4882,7 @@ export class WorkerHarness {
     managerKey: ManagerKey,
     baselineUnobserved = false,
   ): Promise<void> {
-    if (!h.incarnation_id) return
+    if (!h.incarnation_id || externalExecutionRestriction(h.impl)) return
     const adapter = this.deps.adapters.get(h.impl)
     if (!adapter?.readTrace) return
     const observed = !baselineUnobserved || await this.nativeActivityStore.hasCursor(h.worker_id, h.incarnation_id)
@@ -5234,6 +5236,8 @@ export class WorkerHarness {
 
   /** Native reads can rebuild CLI runtimes; probe only while holding this Worker's lock. */
   private async nativeContinuationFact(worker: LedgerWorker, probe: boolean): Promise<WorkerExecutionFact> {
+    if (worker.incarnations.some(incarnation => isExecutableIncarnation(incarnation)
+      && incarnation.state !== 'exited' && externalExecutionRestriction(incarnation.impl))) return 'unknown'
     const key = this.continuationObservationKey(worker)
     if (!probe) {
       const observation = this.continuationObservations.get(worker.worker_id)
@@ -6235,6 +6239,7 @@ export class WorkerHarness {
         // 会被 listAllWorkers 枚举到。没有化身就没有可探的活性,直接跳过。
         if (!mainline || !isExecutableIncarnation(mainline) || mainline.state !== 'running') continue
         const impl = mainline.impl
+        if (externalExecutionRestriction(impl)) continue
         const adapter = this.deps.adapters.get(impl)
         // 不实现 `lastActivityAt` 的实现不参与活性巡检(协议 §6.1),这里是它的**唯一**落点。
         if (!adapter?.lastActivityAt) continue
@@ -6371,10 +6376,13 @@ export class WorkerHarness {
       // harness 动作收尾)——不重复判定。
       if (isTerminalStatus(worker.task.status)) return 'unchanged'
 
+      const mainline = mainlineIncarnation(worker)
+      // Probing can rebuild a native session. Keep legacy facts for precise stop, not revival.
+      if (mainline && isExecutableIncarnation(mainline) && externalExecutionRestriction(mainline.impl)) return 'unchanged'
+
       if (this.deps.requestGuard) await this.deps.requestGuard().load(workerId)
       else if (worker.origin.request || (await this.contextStore.read(workerId))?.request) throw new Error('CAPABILITY_UNKNOWN: Worker request guard unavailable')
 
-      const mainline = mainlineIncarnation(worker)
       if (!mainline) {
         await this.markAgentNativeSystemTaskLost(managerKey, worker)
         return 'failed'

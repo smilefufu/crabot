@@ -145,6 +145,8 @@ export interface WorkerImplementationStatus {
   verification_stale?: boolean
   /** 运行时真实失败置位（脱敏原因）；存在时阻断派活，成功执行自动清除。 */
   degraded?: string
+  /** 可信部署模式的执行限制；存在时 ready=false，不是安装／连接故障。 */
+  execution_restriction?: string
   ready: boolean
   capabilities: AdapterCapabilities
   connection_capabilities: WorkerConnectionCapability[]

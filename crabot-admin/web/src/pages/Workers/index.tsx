@@ -56,6 +56,7 @@ function readinessView(
   agentStatus: 'available' | 'unavailable',
 ): ReadinessView {
   if (agentStatus === 'unavailable') return { label: '状态未知', tone: 'unknown' }
+  if (status?.execution_restriction) return { label: '当前不可用', tone: 'blocked', detail: status.execution_restriction }
   if (!policy?.enabled) return { label: '已停用', tone: 'inactive' }
   if (!status) return { label: '待检测', tone: 'unknown' }
   if (status.degraded) return { label: '已阻断', tone: 'blocked', detail: status.degraded }
@@ -69,6 +70,7 @@ function readinessView(
 function installationLabel(impl: ImplId, status: WorkerImplementationStatus | undefined): string {
   if (impl === 'builtin') return '内置'
   if (!status) return '待检测'
+  if (status.execution_restriction) return '未检测（当前模式不可用）'
   if (status.installed) return status.version ? `用户级 · ${status.version}` : '用户级安装'
   if (status.global_install_detected) return '仅检测到全局安装'
   return '未检测到用户级安装'
@@ -306,7 +308,7 @@ export const WorkersPage: React.FC = () => {
             <dd title={verification.title}>{verification.label}</dd>
           </div>
         </dl>
-        {config && policy && (
+        {config && policy && !status?.execution_restriction && (
           <div className="worker-implementation__actions">
             <label className="worker-choice">
               <input
@@ -363,7 +365,7 @@ export const WorkersPage: React.FC = () => {
             {readiness.detail ?? status?.detail}
           </p>
         )}
-        {!isBuiltin && config && policy && (
+        {!isBuiltin && config && policy && !status?.execution_restriction && (
           <div className="worker-implementation__preference">
             <div className="worker-implementation__preference-field">
               <Input
@@ -393,7 +395,7 @@ export const WorkersPage: React.FC = () => {
           {config && (
             <dl className="worker-config__summary" aria-label="Worker 配置概览">
               <div><dt>可派用</dt><dd>{IMPLEMENTATIONS.filter((impl) => readinessView(config.implementations[impl], statusOf(impl), agentStatus).tone === 'ready').length}</dd></div>
-              <div><dt>默认派用</dt><dd>{IMPL_LABEL[config.default_impl]}</dd></div>
+              <div><dt>默认派用</dt><dd>{IMPL_LABEL[config.default_impl]}{statusOf(config.default_impl)?.execution_restriction ? '（已保存，当前不可用）' : ''}</dd></div>
             </dl>
           )}
         </header>

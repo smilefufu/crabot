@@ -210,6 +210,17 @@ afterEach(async () => {
 // ---- 工具面形状 ----
 
 describe('buildWorkerTools — 工具面形状', () => {
+  it('reports the registry execution restriction to the Manager without suggesting installation', async () => {
+    const { harness } = await makeHarness()
+    const restriction = '本版本 system mode 只支持内置 Worker，不提供外部执行器。'
+    const tool = buildWorkerTools({ harness, context: () => CTX, workerImplSnapshot: () => ({
+      revision: 1, default_impl: 'codex', preference: {}, observed_at: now(),
+      statuses: [{ impl: 'codex', enabled: true, installed: false, ready: false, verification: 'never', execution_restriction: restriction, detail: restriction }],
+    }) }).find(item => item.name === 'list_worker_implementations')!
+    const result = await tool.call({}, {})
+    expect(parseOutput(result.output)).toMatchObject({ implementations: [{ impl: 'codex', ready: false, execution_restriction: restriction }] })
+  })
+
   it('普通 Manager 有十八项 worker 工具；状态、活动、Git 与回合查询均为只读', async () => {
     const { harness } = await makeHarness()
     const tools = buildWorkerTools({ harness, context: () => CTX })

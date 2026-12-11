@@ -233,6 +233,7 @@ export interface WorkerToolsDeps {
       verification: string
       verification_stale?: boolean
       degraded?: string
+      execution_restriction?: string
       ready: boolean
       detail?: string
     }>
@@ -999,6 +1000,7 @@ export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
             verification: st.verification,
             ...(st.verification_stale ? { verification_stale: true } : {}),
             ...(st.degraded ? { degraded: st.degraded } : {}),
+            ...(st.execution_restriction ? { execution_restriction: st.execution_restriction } : {}),
             ...(st.detail ? { detail: st.detail } : {}),
           })),
         })

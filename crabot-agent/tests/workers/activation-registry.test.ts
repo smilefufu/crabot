@@ -1,9 +1,10 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { ActivationRegistry } from '../../src/workers/activation-registry.js'
 import type { WorkerAdapter, DetectResult, WorkerImplementationRuntimeConfig } from '../../src/workers/types.js'
+import * as protection from '../../src/engine/execution-protection.js'
 
 let dir: string
 
@@ -11,6 +12,7 @@ beforeEach(async () => {
   dir = await fs.mkdtemp(path.join(os.tmpdir(), 'crabot-activation-registry-'))
 })
 afterEach(async () => {
+  vi.restoreAllMocks()
   await fs.rm(dir, { recursive: true, force: true })
 })
 
@@ -62,6 +64,41 @@ const ADMIN_PROVIDER_TRANSLATOR: import('../../src/workers/types.js').WorkerConn
 }
 
 describe('ActivationRegistry（P6-B §6）', () => {
+  it.each(['system', 'unverifiable'] as const)('shows the deployment restriction without running CLI detect: %s', async mode => {
+    vi.spyOn(protection, 'requiresManagedSystemExecution').mockImplementation(() => {
+      if (mode === 'unverifiable') throw Error('private invalid installation')
+      return true
+    })
+    const registry = new ActivationRegistry(dir)
+    const codex = fakeAdapter('codex', { installed: true, activated: true })
+    const claude = fakeAdapter('claude-code', { installed: true, activated: true })
+    const detectCodex = vi.spyOn(codex, 'detect'), detectClaude = vi.spyOn(claude, 'detect')
+    registry.setAdapters(new Map([
+      ['builtin', fakeAdapter('builtin', { installed: true, activated: true })], ['codex', codex], ['claude-code', claude],
+    ]))
+    registry.setModelSlotResolvable(() => true)
+    const config = runtimeConfig({
+      codex: { enabled: true, connection: { mode: 'existing_host' } },
+      'claude-code': { enabled: true, connection: { mode: 'existing_host' } },
+    })
+    config.config.default_impl = 'codex'
+    registry.seedDesired(config)
+    expect(registry.getStatus('codex')).toMatchObject({ ready: false, execution_restriction: expect.any(String) })
+    await registry.applyRuntimeConfig(config)
+    for (const impl of ['codex', 'claude-code'] as const) {
+      const status = registry.getStatus(impl)
+      expect(status).toMatchObject({ enabled: true, ready: false, execution_restriction: expect.any(String) })
+      expect(status.detail).toBe(status.execution_restriction)
+      expect(status.degraded).toBeUndefined()
+      expect(status.detail).not.toContain('private')
+      await expect(registry.assertReady(impl)).rejects.toMatchObject({ code: 'WORKER_IMPLEMENTATION_NOT_READY' })
+    }
+    expect(registry.getSnapshot().config).toEqual(config.config)
+    expect(registry.getStatus('builtin').ready).toBe(true)
+    expect(detectCodex).not.toHaveBeenCalled()
+    expect(detectClaude).not.toHaveBeenCalled()
+  })
+
   it('未 initialized（无 desired config）时 status 明确 unavailable，不假装 ready', async () => {
     const registry = new ActivationRegistry(dir)
     await registry.load()

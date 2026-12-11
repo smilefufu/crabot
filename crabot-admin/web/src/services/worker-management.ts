@@ -52,6 +52,7 @@ export interface WorkerImplementationStatus {
   verification: 'never' | 'running' | 'passed' | 'failed' | 'grandfathered'
   verification_stale?: boolean
   degraded?: string
+  execution_restriction?: string
   ready: boolean
   capabilities: { fork: boolean; revive: boolean; goalMode: boolean; subagent: boolean; structuredTrace: boolean }
   connection_capabilities: WorkerConnectionCapability[]
