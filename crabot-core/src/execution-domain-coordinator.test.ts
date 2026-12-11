@@ -33,6 +33,33 @@ function fixture() {
 }
 
 describe.skipIf(process.platform==='win32')('durable real-backend dispatch ordering',()=>{
+  it('keeps old external-domain cleanup available after new external admission is refused', async () => {
+    const f = fixture()
+    const original = await f.coordinator.create(f.context, { ...f.request, profile_id: 'worker-terminal-v1' })
+    f.expire()
+    const restricted: ExecutionDomainBackend = { ...f.backend, prepare: async (context, request) => {
+      if (request.profile_id === 'worker-terminal-v1') throw new Error('external preparation disabled')
+      return f.backend.prepare(context, request)
+    } }
+    const controller = new ExecutionDomainCoordinator(f.ledger, f.domains, f.admission, restricted, f.policy, 5000)
+    const current = { ...f.context, owner: { instance_id: 'a', runtime_id: 'replacement' }, isCurrent: () => true }
+    vi.mocked(f.backend.prepare).mockImplementation(async () => ({ resources: { memory_bytes: 200, pids: 1 },
+      releasePreparation: f.releasePreparation, create: async (record, _remember, begin) => { begin(); return 'sandbox-' + record.domain_id } }))
+    const brother = await controller.create({ ...current, owner: { instance_id: 'b', runtime_id: 'brother' } },
+      { ...f.request, execution_id: 'brother', profile_id: 'builtin' })
+    await expect(controller.create(current, { ...f.request, execution_id: 'new-external', profile_id: 'worker-terminal-v1' })).rejects.toThrow()
+    expect(f.backend.prepare).toHaveBeenCalledTimes(2)
+    vi.mocked(f.backend.stop).mockRejectedValueOnce(new Error('original exit unknown'))
+    await expect(controller.stop(current, original)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.ledger.used()).toEqual({ memory_bytes: 800, pids: 2 })
+    expect((await controller.findDomain(original.domain_id))?.state).toBe('unknown')
+    expect((await controller.stop(current, original)).state).toBe('stopped')
+    expect(f.ledger.used()).toEqual({ memory_bytes: 200, pids: 1 })
+    expect((await controller.findDomain(brother.domain_id))?.state).toBe('ready')
+    expect((await controller.create(current, { ...f.request, execution_id: 'reused', profile_id: 'builtin' })).state).toBe('ready')
+    expect(f.ledger.used()).toEqual({ memory_bytes: 400, pids: 2 })
+  })
+
   it('keeps one original Codex domain per Worker across parallel preparation and Core replacement', async () => {
     const f = fixture()
     const worker = 'w-22222222-2222-4222-8222-222222222222'
