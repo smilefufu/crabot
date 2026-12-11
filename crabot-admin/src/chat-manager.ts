@@ -105,6 +105,7 @@ export class ChatManager {
   private readonly deliveryJournal: ChatDeliveryJournalStore
   private readonly inboundDispatches = new Set<string>()
   private readonly inboundAbort = new AbortController()
+  private onChatSessionReady: (() => void) | null = null
 
   constructor(
     private readonly dataDir: string,
@@ -205,7 +206,34 @@ export class ChatManager {
 
       this.activeClient = ws
       this.setupWebSocket(ws, token!)
+      // protocol-admin §3.20.0a：WS 就绪后 best-effort 通知 Agent 再激活 Admin Chat 授权。
+      try { this.onChatSessionReady?.() } catch (error) {
+        console.warn('[ChatManager] admin chat session ready hook failed:', error instanceof Error ? error.message : error)
+      }
     })
+  }
+
+  /** 供 Admin 接线：活跃 Chat WS 建立后触发 Agent `reactivate_admin_chat`。 */
+  setOnChatSessionReady(handler: (() => void) | null): void {
+    this.onChatSessionReady = handler
+  }
+
+  hasActiveChatSession(): boolean {
+    return !!this.activeClient && this.activeClient.readyState === WebSocket.OPEN
+  }
+
+  async requestAdminChatReactivation(params: {
+    manager_key: 'admin-web::admin-chat'
+  }): Promise<
+    | { reactivated: true; assertion_id: string; expires_at: string }
+    | { reactivated: false; reason: 'no_active_chat_session' }
+  > {
+    if (params.manager_key !== 'admin-web::admin-chat') throw new Error('invalid admin chat reactivation manager_key')
+    if (!this.hasActiveChatSession()) return { reactivated: false, reason: 'no_active_chat_session' }
+    const granted = await this.assertions.issueAndConsumeReactivation()
+    // 签发后再次确认会话仍在，避免 WS 在临界区关闭后仍授 Master。
+    if (!this.hasActiveChatSession()) return { reactivated: false, reason: 'no_active_chat_session' }
+    return { reactivated: true, assertion_id: granted.assertion_id, expires_at: granted.expires_at }
   }
 
   private setupWebSocket(ws: WebSocket, token: string): void {
@@ -587,6 +615,7 @@ export class ChatManager {
   }): Promise<{ consumed: true; expires_at: string }> {
     return this.assertions.consume(params.assertion, params.expected)
   }
+
 
   /**
    * chat_acknowledge（protocol-admin §3.20.2）：为入站 request IDs 打「已接收」标记。

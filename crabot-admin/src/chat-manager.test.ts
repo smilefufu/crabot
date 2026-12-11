@@ -647,3 +647,29 @@ describe('ChatManager.chat_acknowledge（protocol-admin §3.20.2）', () => {
     expect(await mgr.acknowledgeRequests(['nope'])).toBe(0)
   })
 })
+
+describe('ChatManager Admin Chat reactivation', () => {
+  beforeEach(async () => {
+    await fs.rm(TEST_DATA_DIR, { recursive: true, force: true }).catch(() => {})
+    await fs.mkdir(TEST_DATA_DIR, { recursive: true })
+  })
+
+  afterEach(async () => {
+    await fs.rm(TEST_DATA_DIR, { recursive: true, force: true }).catch(() => {})
+  })
+
+  it('无活跃 Chat WS 时 fail-closed', async () => {
+    const mgr = await makeManager()
+    await mgr.loadData()
+    await expect(mgr.requestAdminChatReactivation({ manager_key: 'admin-web::admin-chat' }))
+      .resolves.toEqual({ reactivated: false, reason: 'no_active_chat_session' })
+  })
+
+  it('有活跃 Chat WS 时签发并返回 assertion_id', async () => {
+    const mgr = await makeManager()
+    await mgr.loadData()
+    attachAuthenticatedClient(mgr, vi.fn())
+    const result = await mgr.requestAdminChatReactivation({ manager_key: 'admin-web::admin-chat' })
+    expect(result).toMatchObject({ reactivated: true, assertion_id: expect.any(String), expires_at: expect.any(String) })
+  })
+})

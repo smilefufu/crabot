@@ -1204,6 +1204,7 @@ export class AdminModule extends ModuleBase {
 
     // Chat 管理
     this.registerMethod('consume_admin_chat_assertion', this.handleConsumeAdminChatAssertion.bind(this))
+    this.registerMethod('request_admin_chat_reactivation', this.handleRequestAdminChatReactivation.bind(this))
     this.registerMethod('chat_callback', this.handleChatCallback.bind(this))
     this.registerMethod('get_chat_history', this.handleGetChatHistory.bind(this))
     // admin-web 伪 channel：worker send_message 出站收口（spec 2026-06-10-master-chat-redesign §4）
@@ -1408,6 +1409,15 @@ export class AdminModule extends ModuleBase {
       token => this.verifyHumanToken(token),
       this.mediaStore!,
     )
+    this.chatManager.setOnChatSessionReady(() => {
+      void (async () => {
+        const port = await this.ensureAgentPort()
+        if (!port) throw new Error('Agent not available')
+        await this.rpcClient.callSensitive(port, 'reactivate_admin_chat', {}, this.config.moduleId)
+      })().catch((error) => {
+        console.warn('[Admin] reactivate_admin_chat push failed:', error instanceof Error ? error.message : error)
+      })
+    })
     await this.chatManager.loadData()
     // P6-A §11.12：开放 chat ingress（接受新 inbound/outbound delivery）前先 reconcile
     // 两类 journal——pending_dispatch 的入站 outbox 重放、prepared/committing 的 delivery
@@ -11017,6 +11027,16 @@ export class AdminModule extends ModuleBase {
   }): Promise<{ consumed: true; expires_at: string }> {
     if (!this.chatManager) throw new Error('chat not ready')
     return this.chatManager.consumeAdminChatAssertion(params)
+  }
+
+  private async handleRequestAdminChatReactivation(params: {
+    manager_key: 'admin-web::admin-chat'
+  }): Promise<
+    | { reactivated: true; assertion_id: string; expires_at: string }
+    | { reactivated: false; reason: 'no_active_chat_session' }
+  > {
+    if (!this.chatManager) throw new Error('chat not ready')
+    return this.chatManager.requestAdminChatReactivation(params)
   }
 
   private async handleChatCallback(params: ChatCallbackParams): Promise<ChatCallbackResult> {

@@ -58,4 +58,13 @@ describe('AdminChatAssertions', () => {
     now = new Date(now.getTime() + 61_000)
     await expect(assertions.consume(assertion, { manager_key: 'admin-web::admin-chat', request_id: 'request-1', payload_sha256: 'a'.repeat(64) })).rejects.toThrow(/expired/)
   })
+
+  it('issues and consumes reactivation assertions without message binding', async () => {
+    const assertions = new AdminChatAssertions(dir, 'secret', () => now)
+    await assertions.load()
+    const first = await assertions.issueAndConsumeReactivation()
+    expect(first).toMatchObject({ assertion_id: expect.any(String), expires_at: expect.any(String) })
+    const second = await assertions.issueAndConsumeReactivation()
+    expect(second.assertion_id).not.toBe(first.assertion_id)
+  })
 })
