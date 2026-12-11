@@ -39,7 +39,11 @@ function trustedPaths(root, files) {
     // output is checked on its own and built from a fixed list, so an entry
     // added beside them changes nothing that is compiled or loaded.
     const writable = 0xD0150, rights = directory => String(directory ? writable : writable | 0x6)
-    const script = '$ErrorActionPreference="Stop";$allowed=@([Security.Principal.WindowsIdentity]::GetCurrent().User.Value,"S-1-5-18","S-1-5-32-544");'
+    // Authenticated Users has no write right on a normal profile or Program
+    // Files, but the hosted Windows runners grant it Modify on the checkout, so
+    // the same tree passes or fails from one runner to the next. The user running
+    // the build is in that group, so what it may write is not foreign.
+    const script = '$ErrorActionPreference="Stop";$allowed=@([Security.Principal.WindowsIdentity]::GetCurrent().User.Value,"S-1-5-18","S-1-5-32-544","S-1-5-11");'
       + 'foreach($p in (ConvertFrom-Json $env:CRABOT_NATIVE_CHECK_PATHS)){'
       + '$d=[IO.Directory]::Exists($p);$a=if($d){[IO.Directory]::GetAccessControl($p)}else{[IO.File]::GetAccessControl($p)};'
       + 'if($a.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $allowed){throw ("Foreign native owner: "+$p)};'

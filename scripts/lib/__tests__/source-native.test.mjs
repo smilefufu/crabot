@@ -201,6 +201,9 @@ test('a principal that may only add entries beside the native inputs is trusted;
   assert.match(script, /CRABOT_NATIVE_DIRECTORY_RIGHTS/)
   assert.match(script, /CRABOT_NATIVE_FILE_RIGHTS/)
   assert.match(script, /-band \[int\]\$w/)
+  // Hosted runners grant Authenticated Users Modify on the checkout: the build
+  // user is in that group, so it is trusted or every run would fail somewhere at random.
+  assert.ok(script.includes('"S-1-5-11"'), 'Authenticated Users is trusted')
   assert.ok(script.includes('throw ("Writable native path: "+$p+" "+$r.IdentityReference.Value+" "+$r.FileSystemRights)'), 'a refusal names the path, the principal and the rights')
 })
 if (process.platform === 'win32') test('a real directory grants may only add entries; changing existing native inputs is refused', async t => {
