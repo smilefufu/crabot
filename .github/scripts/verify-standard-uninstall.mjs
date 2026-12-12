@@ -34,6 +34,8 @@ const temporary = canonical(await fs.mkdtemp(path.join(tmpdir(), 'csu-')))
 const control = path.join(temporary, 'control')
 const started = performance.now(), results = []
 await fs.mkdir(control, { recursive: true, mode: 0o700 })
+// What a scenario's cleanup is doing and how long it takes, readable on its own.
+const trace = step => console.log('CRABOT_STANDARD_UNINSTALL_STEP ' + JSON.stringify({ step, elapsed_ms: Math.round(performance.now() - started) }))
 let currentStage = 'start'
 const stage = name => { currentStage = name; console.log('CRABOT_STANDARD_UNINSTALL_STAGE ' + JSON.stringify({ stage: name, elapsed_ms: Math.round(performance.now() - started) })) }
 const folders = JSON.parse((await execute(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-File', fixture, '-Mode', 'Folders'],
@@ -216,9 +218,11 @@ async function firstUse(root, { background = true, ready = false } = {}) {
   }, 900000)
   return { gui, own, dataDir: own.dataDir, id: own.record.installation_id }
 }
-// Removing a scenario's installation is cleanup, not evidence: it is bounded, and
-// what cannot go in time is left to the runner, which is thrown away anyway.
-// The last run before this spent 97 minutes retrying an installation tree.
+// Removing what the scenarios installed is cleanup, not evidence: it is bounded,
+// done once at the end, and what cannot go in time is left to the runner, which
+// is thrown away anyway. Done per scenario, it once retried a tree for 97
+// minutes, and once used up a scenario's whole time limit after that scenario
+// had already passed.
 const discard = directory => hard(fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }), 300000)
 // An application that stays after the handoff holds the whole scenario: say so,
 // with what it printed and what is still on screen, instead of waiting forever.
@@ -231,13 +235,15 @@ async function applicationExit(gui) {
 }
 async function settle(root, dataDir, gui) {
   const end = async () => { if (gui && gui.child.exitCode === null) { gui.child.kill('SIGKILL'); await gui.exited } }
-  if (!dataDir || !await present(dataDir)) { await end(); return }
+  trace('settle-begin')
+  if (!dataDir || !await present(dataDir)) { await end(); trace('settle-done'); return }
   // The service is stopped while the application is still open, which is how
   // `crabot stop` is meant to be used. Ending the application first can cut its
   // startup check short and leave a receipt that refuses every later operation.
-  await execute(path.join(root, 'bin/crabot.exe'), ['stop'], { env: productEnv, timeout: 300000, maxBuffer: 8 * 1024 * 1024 }).catch(() => {})
+  await execute(path.join(root, 'bin/crabot.exe'), ['stop'], { env: productEnv, timeout: 120000, maxBuffer: 8 * 1024 * 1024 }).catch(() => {})
+  trace('settle-stop-returned')
   try {
-    await waitUntil('instance stopped', () => { try { return inspectInstance(dataDir).state === 'stopped' } catch { return false } }, 300000)
+    await waitUntil('instance stopped', () => { try { return inspectInstance(dataDir).state === 'stopped' } catch { return false } }, 120000)
   } catch {
     // A record written by a fixture controller or a core the stop did not own can
     // outlive the processes; nothing is alive here, so the next step starts clean.
@@ -247,6 +253,7 @@ async function settle(root, dataDir, gui) {
   } finally { await end() }
   // Left behind only when the application was ended during its startup check.
   assert.equal(await present(path.join(dataDir, 'startup-preflight.json')), false, 'A startup check receipt was left behind')
+  trace('settle-done')
 }
 // Drop what describes processes; only for a step that already knows they are gone.
 async function dropInstanceState(dataDir) {
@@ -374,7 +381,7 @@ async function menuKeepDataAndReinstall() {
         system_entry_removed: true, shortcuts_removed: true, removal_program_self_removed: true, retained_reinstall_same_installation: true,
         retained_data_readable_after_reinstall: true, reinstalled_command_healthy: true }
     } finally { await ui.stop() }
-  } finally { await settle(root, dataDir, gui); await discard(root) }
+  } finally { await settle(root, dataDir, gui) }
 }
 
 async function removalProgramEntry(deleteData) {
@@ -423,7 +430,7 @@ async function removalProgramEntry(deleteData) {
         raised_exit_code: raisedCode, handoff_scope_verified: true, program_files_removed: true, application_data_retained: true,
         workspace_results_retained: true, system_entry_removed: true, shortcuts_removed: true, removal_program_self_removed: true }
     } finally { await ui.stop() }
-  } finally { await settle(root, dataDir, gui); await discard(root) }
+  } finally { await settle(root, dataDir, gui) }
 }
 
 async function interruptedResume() {
@@ -475,7 +482,7 @@ async function interruptedResume() {
           workspace_results_retained: true, system_entry_removed: true, shortcuts_removed: true, removal_program_self_removed: true }
       } finally { await again.stop() }
     } finally { await ui.stop() }
-  } finally { await settle(root, dataDir, gui); await discard(root) }
+  } finally { await settle(root, dataDir, gui) }
 }
 
 async function unconfirmedStopThenOccupiedFile() {
@@ -547,7 +554,6 @@ async function unconfirmedStopThenOccupiedFile() {
     if (blocker && blocker.exitCode === null) { blocker.kill('SIGKILL'); await once(blocker, 'exit').catch(() => {}) }
     if (held) await held.stop()
     await settle(root, dataDir, gui)
-    await discard(root)
   }
 }
 
