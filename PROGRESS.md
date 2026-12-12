@@ -251,7 +251,7 @@
 
 | 交付范围 | 当前已验证 | 剩余验收／阻断 |
 | --- | --- | --- |
-| Linux ARM64 system mode | 新池 P128r3 正式初始化／双冷建、两轮四次真实 Git／独立投递、跨 UID 工作位复用；全部 C／租约归零、空闲重复 stop 和控制位再次复用通过，helper dying 零。P128r2 的正常重启及双 Core 在跑时断电、旧 C 保留／逐 UID 结算与后续 Git 分开留证 | 当前池的 MCP 在途断电、实际三阈值、历史回收、200 实例弹性及旧 Worker 退出仍待验；最终发行须核受影响故障分支，P127 永久布局与本轮包证据不混算 |
+| Linux ARM64 system mode | P128r3 正式初始化／双冷建、三轮六次真实 Git 与独立 committed 投递、跨 UID 原位复用、C／租约全归零与重复 stop；真实双 Git 在途断电后四租约／C 原样保留、本人启动拒绝、逐 UID 结算且兄弟不变、本人／管理员重启及新 Git 通过。helper dying 零；旧 P127／P128r2 分开留证 | 实际三阈值、历史回收、200 实例弹性及旧 Worker 退出待验；最终发行须核受影响故障分支。实测拒绝文案已补修复入口，64 项回归通过，待下一正式包；其它平台／模式仍未完成 |
 | 隔离、文件和桌面 | P125 原位 Write/Read/Edit/Glob/Grep、人类读写读回、兄弟 UID 实际拒绝；有头 Scrapling 页面、本人认证 RFB 查看／键鼠、Chromium 内层保护、兄弟 Git 与持久投递 | 这些是 ARM64 原生结果；不能替代其它架构、OS 或原生应用例外的独立资格 |
 | 后端与故障恢复 | P127 两类持久材料损坏／显式修复；原 Root 生产者暂停后的连接拒绝、旧额度保留、原域退出核实后显式暖恢复及新 Git | 继续核最终发行的受影响失败分支；不得清未知账、自动重做旧业务或放宽健康期限 |
 | 同源码 Linux x64 | [run 48532437798](https://github.com/smilefufu/crabot/actions/runs/48532437798) 已通过 15 步正式安装、管理员双实例、三轮 6 次真实 Git／持久投递、内核限额、归还复用及整机重启；最终双 Core idle／工作资源零 | 原包文件协作 [48541503851](https://github.com/smilefufu/crabot/actions/runs/48541503851)、有头桌面／实际后台键鼠 [48548113634](https://github.com/smilefufu/crabot/actions/runs/48548113634) 已验；实际硬阈值、连接拒绝暖恢复 [48552839964](https://github.com/smilefufu/crabot/actions/runs/48552839964)、两类材料显式修复 [48556445872](https://github.com/smilefufu/crabot/actions/runs/48556445872) 已验；新资源池等改动后仍须最终合包回归，不代表 user mode／200 实例／真人审批完成 |
