@@ -91,6 +91,16 @@ if (cfg.handoff) {
     if (cfg.holdDialog && options.type !== 'error') await waitFor(cfg.gate + '.answer')
     return { response: options.type === 'error' || cfg.answer === 'cancel' ? 0 : 1, checkboxChecked: false }
   }
+  // What the menus offer, each time they are rebuilt. A removal the application
+  // refuses must leave them usable once that request has ended.
+  const menu = electron.Menu, setMenu = menu.setApplicationMenu.bind(menu)
+  menu.setApplicationMenu = built => {
+    try {
+      event({ kind: 'menu', removal: (built?.items ?? []).flatMap(item => item.submenu?.items ?? [])
+        .filter(item => /卸载 CRABOT/.test(item.label ?? '')).map(item => ({ label: item.label, enabled: item.enabled })) })
+    } catch { /* a menu the fixture cannot read is no evidence either way */ }
+    return setMenu(built)
+  }
   const originalSpawn = cp.spawn
   cp.spawn = (executable, args, options) => {
     const child = originalSpawn(executable, args, options)
