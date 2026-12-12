@@ -1,4 +1,4 @@
-import { ExecutionDomainRegistry } from './execution-domain-registry.js'
+import { ExecutionDomainRegistry, referencesDomainWork } from './execution-domain-registry.js'
 import { isDeepStrictEqual } from 'node:util'
 import { SqliteExecutionResourceLedger } from './sqlite-execution-resource-ledger.js'
 import { executionPriorBootSettlementChanges } from './execution-prior-boot-settlement-state.js'
@@ -29,6 +29,37 @@ export class SqliteExecutionDomainRegistry extends ExecutionDomainRegistry {
       return true
     }, { version: 1, domains })
     this.persisted = persisted
+  }
+
+  /** Called only by the qualified GC intent owner after its unique files are settled; never an exit proof or IPC handler. */
+  consumeStoppedDomain(original: ExecutionDomainRecord): void {
+    this.store.assertAvailable()
+    if (!original || original.state !== 'stopped' || this.persistenceBlocked || this.rootLedger.persistenceBlocked) {
+      throw new Error('Original stopped domain is not consumable')
+    }
+    const actual = this.store.read('domain', original.domain_id), remembered = this.persisted.get(original.domain_id), memory = this.rootLedger.snapshot()
+    if (memory.commitments.some(row => referencesDomainWork(original, row))
+      || memory.leases.some(row => row.kind === 'work' && referencesDomainWork(original, row))
+      || this.store.list('commitment').some(row => referencesDomainWork(original, row))
+      || this.store.list('pool_lease').some(row => row.kind === 'work' && referencesDomainWork(original, row))
+      || this.store.list('work_slot').some(row => row.lease !== null && referencesDomainWork(original, row.lease))) {
+      throw new Error('Original stopped domain still holds work metadata')
+    }
+    if (actual === null) {
+      if (remembered || this.snapshot().domains.some(row => row.domain_id === original.domain_id)) {
+        throw new Error('Original stopped domain deletion is not confirmed in this projection')
+      }
+      // The durable GC intent, checked by the caller, is still required to interpret this absence.
+      return
+    }
+    if (!isDeepStrictEqual(actual, original) || !isDeepStrictEqual(remembered, original)) {
+      throw new Error('Original stopped domain row changed')
+    }
+    this.consumeStoppedRecord(original, () => {
+      this.store.commit([{ kind: 'domain', key: original.domain_id, before: original, after: null }])
+      this.persisted.delete(original.domain_id)
+      return true
+    })
   }
 
   stagePriorBootSettlement(source: ReturnType<typeof readExecutionPriorBootSource>, proof: ExecutionInstancePriorBootSettlement): () => void {

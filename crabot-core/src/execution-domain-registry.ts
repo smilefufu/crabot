@@ -17,6 +17,12 @@ function sameOwner(left: ExecutionResourceOwner, right: ExecutionResourceOwner):
   return !!left && !!right && left.instance_id === right.instance_id && left.runtime_id === right.runtime_id
 }
 
+export function referencesDomainWork(reference: DomainRef,
+  value: Pick<ExecutionResourceCommitment,'commitment_id'|'owner'|'execution_id'> & { domain_id?: string }): boolean {
+  return value.domain_id === reference.domain_id || value.commitment_id === reference.commitment_id
+    || sameOwner(value.owner, reference.owner) && value.execution_id === reference.execution_id
+}
+
 function copy(record: ExecutionDomainRecord): ExecutionDomainRecord {
   if (!record || !record.owner) throw new Error('Missing execution domain identity')
   for (const value of [record.domain_id, record.owner.instance_id, record.owner.runtime_id, record.execution_id, record.commitment_id]) identity(value)
@@ -153,6 +159,29 @@ export class ExecutionDomainRegistry {
       publishCommitments()
       for (const row of completed) this.records.set(row.domain_id, row)
     }
+  }
+
+  /** Metadata owner only: its independent backend/file retirement proof precedes this synchronous publication. */
+  protected consumeStoppedRecord(original: ExecutionDomainRecord, persistDeletion: () => true): void {
+    this.assertWritable()
+    const record = this.requireRecord(original), snapshot = this.ledger.snapshot()
+    if (record.state !== 'stopped' || !isDeepStrictEqual(record, original) || this.ledger.persistenceBlocked
+      || snapshot.commitments.some(value => referencesDomainWork(record, value))
+      || snapshot.leases.some(value => value.kind === 'work' && referencesDomainWork(record, value))) {
+      throw new Error('Original stopped domain still holds work or differs from its qualified row')
+    }
+    this.changing = true
+    try {
+      const receipt: unknown = persistDeletion()
+      if (receipt !== true) {
+        if (receipt && typeof (receipt as PromiseLike<unknown>).then === 'function') void Promise.resolve(receipt).catch(() => {})
+        throw new Error('Domain consumption requires a synchronous durable receipt')
+      }
+      this.records.delete(record.domain_id)
+    } catch {
+      this.blocked = true
+      throw new Error('Execution domain consumption is unconfirmed; new execution admission is blocked')
+    } finally { this.changing = false }
   }
 
   private requireCommitment(record: ExecutionDomainRecord): ExecutionResourceCommitment {
