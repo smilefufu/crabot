@@ -3099,8 +3099,16 @@ export function managerTriggerFromWake(envelope: TimedWakeEnvelope | undefined, 
       return { type: 'system', summary: `管理员更新任务板${mergedNote}` }
     case 'workboard_idle_review':
       return { type: 'system', summary: `任务板空闲自省${mergedNote}` }
-    case 'worker_event':
-      return { type: 'worker_event', summary: `worker 事件:${wake.event.kind} (${wake.event.worker_id})${mergedNote}`, source: `worker:${wake.event.worker_id}` }
+    case 'worker_event': {
+      const quiet = wake.event.kind === 'activity_available' && wake.event.detail?.quiet_supervision === true
+        ? '·冷场监督'
+        : ''
+      return {
+        type: 'worker_event',
+        summary: `worker 事件:${wake.event.kind}${quiet} (${wake.event.worker_id})${mergedNote}`,
+        source: `worker:${wake.event.worker_id}`,
+      }
+    }
     case 'voice_delivery':
       return { type: 'system', summary: `语音结果投递${mergedNote}` }
     case 'voice_management':

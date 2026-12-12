@@ -4607,6 +4607,13 @@ export class WorkerHarness {
     })
     try {
       await this.persistTurnNotification(turn, wake)
+      // turn_completed 已立刻唤醒并覆盖同化身进度；结算未投递的无错误 activity，
+      // 否则 15 分钟冷场监督会对同一物理事实再开一次 episode。
+      await this.nativeActivityStore.consumeQuietPendingForIncarnation(
+        turn.worker_id,
+        turn.incarnation_id,
+        this.deps.now(),
+      )
       void this.deliverNativeActivityNotifications(turn.worker_id).catch((error) => {
         console.error(`[WorkerHarness] native activity notification delivery failed for ${turn.worker_id}:`, error)
       })
@@ -4829,7 +4836,7 @@ export class WorkerHarness {
       worker_id: h.worker_id,
       cursor: { incarnation_id: h.incarnation_id, impl: h.impl, seq: h.seq, offset: trace.nextCursor.offset },
       activity: persistedEvents,
-      ...(notification ? { notification } : {}),
+      ...(notification ? { notification, now: this.deps.now() } : {}),
     })
   }
 
@@ -4863,12 +4870,37 @@ export class WorkerHarness {
     })
   }
 
+  private async isUnsupervisedQuietActivity(
+    workerId: string,
+    notification: PendingActivityNotification,
+  ): Promise<boolean> {
+    if (notification.event.kind !== 'activity_available' || notification.has_error === true) return false
+    const found = await this.deps.ledger.findWorker(workerId)
+    const incarnation = found?.worker.incarnations.find(
+      (item) => item.incarnation_id === notification.incarnation_id,
+    )
+    return !found
+      || isTerminalStatus(found.worker.task.status)
+      || !incarnation
+      || incarnation.state === 'exited'
+  }
+
   private async deliverNativeActivityNotifications(workerId: string): Promise<void> {
     const notify = this.deps.onOperationNotification
     if (!notify) return
     const mutex = this.nativeActivityNotificationMutexes.get(workerId) ?? new AsyncMutex()
     this.nativeActivityNotificationMutexes.set(workerId, mutex)
     await mutex.run(async () => {
+      // 终态后立刻清除未到期的无错误冷场计时，不补发监督。
+      for (const pending of await this.nativeActivityStore.pending(workerId)) {
+        if (!await this.isUnsupervisedQuietActivity(workerId, pending)) continue
+        await this.nativeActivityStore.markConsumedIfUnchanged(
+          workerId,
+          pending.notification_id,
+          pending.activity_through,
+          this.deps.now(),
+        )
+      }
       for (const dueNotification of await this.nativeActivityStore.due(workerId, this.deps.now())) {
         let notification = dueNotification
         let activityReceiptRegistered = false
@@ -4877,9 +4909,31 @@ export class WorkerHarness {
         }
         try {
           if (notification.event.kind === 'activity_available') {
+            if (await this.isUnsupervisedQuietActivity(workerId, notification)) {
+              await this.nativeActivityStore.markConsumedIfUnchanged(
+                workerId,
+                notification.notification_id,
+                notification.activity_through,
+                this.deps.now(),
+              )
+              continue
+            }
             const upgraded = await this.ensureOpaqueActivityNotificationCursors(notification)
             if (!upgraded) continue
             notification = upgraded
+            // 无错误到期投递 = 冷场监督唤醒，须在 trace/事件 detail 可区分。
+            if (notification.has_error !== true) {
+              notification = {
+                ...notification,
+                event: {
+                  ...notification.event,
+                  detail: {
+                    ...(notification.event.detail ?? {}),
+                    quiet_supervision: true,
+                  },
+                },
+              }
+            }
           }
           if (!notification.event_written) {
             await this.getEventLog(workerId).append(notification.event)
@@ -5456,6 +5510,11 @@ export class WorkerHarness {
         } catch (error) {
           console.error(`[WorkerHarness] native activity reconciliation failed for ${worker.worker_id}#${incarnation.seq}:`, error)
         }
+      }
+      try {
+        await this.nativeActivityStore.armQuietSupervision(worker.worker_id, this.deps.now())
+      } catch (error) {
+        console.error(`[WorkerHarness] quiet supervision arming failed for ${worker.worker_id}:`, error)
       }
       // Delivery may await this Manager's resume gate; it must not hold that gate closed.
       void this.deliverNativeActivityNotifications(worker.worker_id).catch((error) => {
