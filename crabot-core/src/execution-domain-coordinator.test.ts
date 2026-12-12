@@ -33,6 +33,36 @@ function fixture() {
 }
 
 describe.skipIf(process.platform==='win32')('durable real-backend dispatch ordering',()=>{
+  it('rechecks waiting work after separately confirmed Root capacity return without polling or changing its owner', async () => {
+    const f = fixture(), held = f.ledger.reserve({ instance_id: 'b', runtime_id: 'other-root-owner' }, 'held', { memory_bytes: 600, pids: 1 })
+    if (held.status !== 'reserved') throw new Error('Expected other Root reservation')
+    const reserve = vi.spyOn(f.ledger, 'reserve'), pending = f.coordinator.create(f.context, f.request)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(reserve.mock.results.some(result => result.type === 'return' && result.value.status === 'capacity_wait')).toBe(true)
+    f.ledger.release(held.commitment, 'not_dispatched')
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(f.create).not.toHaveBeenCalled()
+    f.coordinator.notifyCapacityChanged()
+    const domain = await pending
+    expect(domain.state).toBe('ready');expect(domain.owner).toEqual(f.context.owner)
+    expect(domain.execution_id).toBe(f.request.execution_id);expect(f.create).toHaveBeenCalledOnce()
+    expect(f.ledger.used()).toEqual({ memory_bytes: 600, pids: 1 })
+  })
+
+  it('does not use an external capacity notification to admit waiting work after shutdown suspension', async () => {
+    const f = fixture(), held = f.ledger.reserve({ instance_id: 'b', runtime_id: 'other-root-owner' }, 'held', { memory_bytes: 600, pids: 1 })
+    if (held.status !== 'reserved') throw new Error('Expected other Root reservation')
+    const pending = f.coordinator.create(f.context, f.request)
+    const rejected = expect(pending).rejects.toThrow('CAPACITY_WAIT')
+    await new Promise<void>(resolve => setImmediate(resolve))
+    f.coordinator.suspendAdmission();f.ledger.release(held.commitment, 'not_dispatched')
+    f.coordinator.notifyCapacityChanged()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(f.domains.snapshot().domains).toEqual([])
+    f.admission.close();await rejected
+    expect(f.create).not.toHaveBeenCalled();expect(f.ledger.used()).toEqual({ memory_bytes: 0, pids: 0 })
+  })
+
   it('keeps old external-domain cleanup available after new external admission is refused', async () => {
     const f = fixture()
     const original = await f.coordinator.create(f.context, { ...f.request, profile_id: 'worker-terminal-v1' })

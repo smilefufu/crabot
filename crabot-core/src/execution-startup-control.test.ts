@@ -22,7 +22,7 @@ function fixture() {
   } as unknown as LinuxExecutionManagedCoreLauncher]))
   let open=true,held=false,leased=false,pending=false
   const native={inspectProcess:vi.fn(()=>({...peer}))}
-  const coordinator={hasWork:()=>pending,stopInstance:vi.fn(async(id:string)=>{calls.push('work'+id);held=false;leased=false})}
+  const coordinator={hasWork:()=>pending,stopInstance:vi.fn(async(id:string)=>{calls.push('work'+id);held=false;leased=false}),notifyCapacityChanged:vi.fn(()=>{calls.push('capacity')})}
   const dependencies={native,accounts:()=>accounts,launchers,
     ledger:{persistenceBlocked:false,snapshot:()=>({version:3 as const,baselines:[],pool_baselines:[],leases:[],commitments:held?[{owner:{instance_id:instance(62001)}} as never]:[]})},
     domains:{persistenceBlocked:false,snapshot:()=>({version:1 as const,domains:[]})},
@@ -34,8 +34,101 @@ function fixture() {
   const context=()=>({...control.authorize(peer),isCurrent:()=>open})
   const call=(value:object)=>control.call(context(),parseExecutionStartupRequest({...base,...value}))
   return {control,dependencies,peer,records,accounts,launchers,coordinator,calls,instance,call,
-    expire:()=>{open=false},held:()=>{held=true},leased:()=>{leased=true},pending:()=>{pending=true}}
+    isCurrent:()=>open,expire:()=>{open=false},held:()=>{held=true},leased:()=>{leased=true},pending:()=>{pending=true}}
 }
+
+function pooledStartup() {
+  const f = fixture(), originals = new Map(f.launchers), held = new Map<number, object>()
+  f.launchers.clear()
+  const snapshot = f.dependencies.ledger.snapshot
+  f.dependencies.ledger.snapshot = () => ({ ...snapshot(), leases: [...held.values()] as never[] })
+  const pool = {
+    acquire: vi.fn((uid: number, current: () => void) => {
+      current();f.calls.push('acquire' + uid)
+      const core = originals.get(uid)!
+      held.set(uid, { kind: 'control', instance_id: f.instance(uid), uid, state: 'committed' })
+      f.launchers.set(uid, core);return core
+    }),
+    settleStopped: vi.fn(async (uid: number, current: () => void) => {
+      current();expect(originals.get(uid)!.snapshot().phase).toBe('idle')
+      expect(f.coordinator.stopInstance).toHaveBeenCalledWith(f.instance(uid), expect.any(Function))
+      f.calls.push('park' + uid);held.delete(uid);f.launchers.delete(uid)
+    }),
+  }
+  const control = new ExecutionStartupControl({ ...f.dependencies, controlPool: pool })
+  const call = (value: object) => control.call({ ...control.authorize(f.peer), isCurrent: f.isCurrent }, parseExecutionStartupRequest({ ...base, ...value }))
+  return { ...f, control, call, pool, reservations: held, originals }
+}
+
+describe('Root startup composition with on-demand control ownership (pool/native seams)', () => {
+  it('reports unallocated registration without reserve and cannot prove a controller without a launcher', async () => {
+    const f = pooledStartup()
+    await expect(f.call({ method: 'get_core' })).resolves.toMatchObject({ uid: 62001, phase: 'idle', startup_id: null, controller: null, work_settled: true })
+    await expect(f.call({ method: 'check_controller' })).rejects.toThrow('UNAUTHORIZED')
+    expect(f.pool.acquire).not.toHaveBeenCalled();expect(f.reservations.size).toBe(0)
+  })
+
+  it('acquires after the normal gate and preserves real root batch startup of independent accounts', async () => {
+    const f = pooledStartup();f.peer.owner = '0'
+    f.dependencies.assertAvailable.mockImplementation(() => { f.calls.push('available') })
+    await expect(f.call({ method: 'start_core' })).resolves.toMatchObject({ uid: 62001, phase: 'running' })
+    await expect(f.call({ method: 'start_core', uid: 62002 })).resolves.toMatchObject({ uid: 62002, phase: 'running' })
+    expect(f.calls).toEqual(['available', 'acquire62001', 'start62001', 'available', 'acquire62002', 'start62002'])
+    expect(f.reservations.size).toBe(2)
+  })
+
+  it.each(['maintenance', 'network', 'account', 'context', 'work'])('does not reserve through a failed %s gate', async fault => {
+    const f = pooledStartup()
+    if (fault === 'maintenance') f.dependencies.assertAvailable.mockImplementation(() => { throw new Error('maintenance') })
+    if (fault === 'network') f.dependencies.assertControlProtection.mockImplementation(() => { throw new Error('original network lost') })
+    if (fault === 'account') f.dependencies.assertAvailable.mockImplementation(() => { f.accounts[0].data_dir = '/replacement' })
+    if (fault === 'context') f.dependencies.assertAvailable.mockImplementation(() => { f.expire() })
+    if (fault === 'work') f.held()
+    await expect(f.call({ method: 'start_core' })).rejects.toThrow()
+    expect(f.pool.acquire).not.toHaveBeenCalled();expect(f.reservations.size).toBe(0)
+  })
+
+  it('does not synthesize an idle Core when its original pool lease is held but its owner is unavailable', async () => {
+    const f = pooledStartup();f.reservations.set(62001, { kind: 'control', instance_id: f.instance(62001), uid: 62001, state: 'unknown' })
+    await expect(f.call({ method: 'get_core' })).rejects.toThrow('NOT_READY')
+    await expect(f.call({ method: 'start_core' })).rejects.toThrow('NOT_READY')
+    expect(f.pool.acquire).not.toHaveBeenCalled()
+  })
+
+  it('stops Core, settles its work, then parks and releases before returning an unallocated idle state', async () => {
+    const f = pooledStartup();await f.call({ method: 'start_core' });f.calls.length = 0
+    await expect(f.call({ method: 'stop_core', startup_id: startup })).resolves.toMatchObject({ phase: 'idle', startup_id: null, work_settled: true })
+    expect(f.calls).toEqual(['stop62001', 'work' + f.instance(62001), 'park62001', 'capacity'])
+    expect(f.reservations.size).toBe(0);expect(f.launchers.has(62001)).toBe(false)
+  })
+
+  it('does not claim settlement after failed park and still permits an independent sibling to start', async () => {
+    const f = pooledStartup();await f.call({ method: 'start_core' })
+    f.pool.settleStopped.mockRejectedValueOnce(new Error('original park unknown'))
+    await expect(f.call({ method: 'stop_core', startup_id: startup })).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.coordinator.notifyCapacityChanged).not.toHaveBeenCalled()
+    expect(f.reservations.has(62001)).toBe(true);f.peer.owner = '0'
+    await expect(f.call({ method: 'start_core', uid: 62002 })).resolves.toMatchObject({ uid: 62002, phase: 'running' })
+    expect(f.reservations.size).toBe(2)
+  })
+
+  it('notifies confirmed capacity return even when the original client disappears before receiving the result', async () => {
+    const f = pooledStartup();await f.call({ method: 'start_core' })
+    const settle = f.pool.settleStopped.getMockImplementation()!
+    f.pool.settleStopped.mockImplementationOnce(async (...args) => { await settle(...args);f.expire() })
+    await expect(f.call({ method: 'stop_core', startup_id: startup })).rejects.toThrow()
+    expect(f.reservations.size).toBe(0)
+    expect(f.coordinator.notifyCapacityChanged).toHaveBeenCalledOnce()
+  })
+
+  it('drains a still-held idle control during shutdown, without assigning any never-started account', async () => {
+    const f = pooledStartup();f.pool.acquire(62001, () => {});f.calls.length = 0
+    f.control.suspendStarts()
+    await expect(f.control.drainForShutdown(performance.now() + 1000, 2)).resolves.toEqual({ stopped: 1, unsettled: 0 })
+    expect(f.calls).toEqual(['work' + f.instance(62001), 'park62001', 'capacity'])
+    expect(f.pool.acquire).toHaveBeenCalledOnce();expect(f.reservations.size).toBe(0)
+  })
+})
 
 describe('restricted root-owned startup surface',()=>{
   it('permits only real root recovery of a registered instance before its launcher is published',async()=>{

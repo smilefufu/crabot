@@ -327,6 +327,31 @@ describe('pool control through the original shared helper supervisor (OS/SQL sea
     await expect(supervisor.runControlPool(f.lease, 'activate_control')).rejects.toThrow('NOT_READY')
   })
 
+  it('provides a fresh post-retirement parked proof without launching a helper or returning C', async () => {
+    const f = poolFixture(), supervisor = f.open()
+    await supervisor.runControlPool(f.lease, 'activate_control')
+    f.ledger.markControlSlotUnknown(f.lease)
+    await supervisor.runControlPool(f.lease, 'park_control')
+    const used = f.ledger.used(), commands = f.commands.filter(c => c.file === '/usr/bin/systemd-run').length
+    await expect(supervisor.verifyControlPoolParked(f.lease)).resolves.toBeUndefined()
+    expect(f.ledger.used()).toEqual(used)
+    expect(f.commands.filter(c => c.file === '/usr/bin/systemd-run')).toHaveLength(commands)
+    f.files.set(f.group + '/cgroup.events', 'populated 1\nfrozen 0')
+    await expect(supervisor.verifyControlPoolParked(f.lease)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.ledger.used()).toEqual(used)
+  })
+
+  it('does not treat an active result or an uncollected retired helper as a parked proof', async () => {
+    const f = poolFixture(), supervisor = f.open()
+    await supervisor.runControlPool(f.lease, 'activate_control')
+    f.ledger.markControlSlotUnknown(f.lease)
+    await expect(supervisor.verifyControlPoolParked(f.lease)).rejects.toThrow('OUTCOME_UNKNOWN')
+    await supervisor.runControlPool(f.lease, 'park_control')
+    f.files.set('/run/systemd/transient/' + f.dispatch().request.helper.unit, '[Service]')
+    await expect(supervisor.verifyControlPoolParked(f.lease)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.ledger.snapshot().leases).toHaveLength(1)
+  })
+
   it('keeps an unobserved dispatched attempt in the same helper count and does not retry it on recovery', async () => {
     const f = poolFixture(), supervisor = f.open(); f.mode('lost-start')
     await expect(supervisor.runControlPool(f.lease, 'activate_control')).rejects.toThrow('OUTCOME_UNKNOWN')

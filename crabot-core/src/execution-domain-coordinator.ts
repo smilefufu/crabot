@@ -59,6 +59,9 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
 
   suspendAdmission():void {this.admissionSuspended=true}
 
+  /** Root invokes this only after independently confirmed capacity return outside a work-domain stop. */
+  notifyCapacityChanged():void {if(!this.admissionSuspended)this.admission.notifyCapacityChanged()}
+
   async assertWorkAllowed(context:ExecutionControlContext):Promise<void> {
     if((await this.status(context)).state!=='ready')throw new ExecutionControlError('NOT_READY')
   }

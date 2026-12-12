@@ -517,6 +517,22 @@ export class LinuxExecutionResourceSupervisor {
     } finally { this.busy.delete(baseline_id) }
   }
 
+  /** Fresh post-retirement proof only. No helper dispatch or accounting mutation. */
+  async verifyControlPoolParked(reference: ExecutionControlPoolLease): Promise<void> {
+    this.writable()
+    const lease = copyControlPoolLease(reference), slot = this.poolControls.get(lease.baseline_id)
+    if (!slot || this.busy.has(lease.baseline_id)) return unknown()
+    this.busy.add(lease.baseline_id)
+    try {
+      if (this.poolCurrent(slot, lease).state !== 'unknown') return unknown()
+      const dispatch = this.poolDispatch(lease.baseline_id), r = dispatch?.value
+      if (!r || r.phase !== 'retired' || r.request.kind !== 'park_control' || r.request.lease.lease_id !== lease.lease_id
+        || r.observed_result?.state !== 'parked' || !r.helper_invocation_id || !this.collected(r.request)) return unknown()
+      await this.poolTarget(r.request, 'parked')
+      if (this.poolCurrent(slot, lease).state !== 'unknown') return unknown()
+    } finally { this.busy.delete(lease.baseline_id) }
+  }
+
   private poolCurrent(slot: LinuxExecutionControlPoolSlot, lease: ExecutionControlPoolLease): ExecutionControlPoolLease {
     this.writable()
     const id = slot.baseline.baseline_id, current = this.pool?.ledger.snapshot().leases.find(row => row.lease_id === lease.lease_id)
