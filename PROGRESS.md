@@ -244,14 +244,14 @@
 
 ### Harness 安全执行与资源治理（2026-12-13，开发／逐平台验收中，未提产品 PR）
 
-- helper 收据缓存原字节重存方案已于 12 月 13 日明确获准并实现：原完整退出、最新请求／原生父组／原租约核验后，Root 在 retired 前重存同一有限私有结果；重开 Root 可补作，换租户／旧 boot／pending／活进程不重写。IO 未确认保留 confirmed 与 C、阻断依赖写者；仍核实际对象容量，不放宽限额。六文件 237 项（含三类收据、异步新操作占位、原字节及刷盘失败）与 Core 构建通过；这是组件结果，待新 ARM64 正式包复验。
+- helper 原字节重存方案已获准并实现，六文件 237 项和 Core 构建通过。新正式包 `815ab82a`／封签 `922683da…93177` 在同一 VM 真实重启后完成 199 秒正式初始化、双冷建、两轮四次真实 Git 与 committed 投递独立核验；两 UID 交叉复用原工作位。6.238 秒停止后全部控制／工作 C 与租约零、B 保持；2.190 秒空闲重复 stop 成功，49.239 秒控制位再启复用。只读观察捕获 14 次原操作同字节／不同 inode，最终 helper 活跃／dying 均零，无试验回收辅助。原未知仍留 C、不放宽硬限额。[源码／包／实测与边界](crabot-docs/research/2026-12-13-linux-helper-receipt-cache-qualification.md)；当前池在途断电、三阈值和其余约定范围继续验收，未提产品 PR。
 
 - 目标保持：system mode 强制隔离和实际 CPU／内存／进程限额，跨用户访问为红线；user mode 默认开启，允许本人严重警告和独立认证后长期关闭、正常重启生效并持续提示。人类成果保留在本人原授权工作区。磁盘限额及存储迁移暂缓。
 - [已确认的实施计划及剩余工作量](crabot-docs/superpowers/plans/2026-12-09-harness-sandbox-approved-followups-implementation.md)记录验收条件、阻断、有效工时及外部等待。此前 254 行历史已[逐字归档](crabot-docs/research/2026-12-10-harness-sandbox-qualification-progress-history.md)，原失败、包／源码摘要、修复来源及边界保留。新独立优化记 follow-up；**完整所需链路通过前不提产品 PR**。
 
 | 交付范围 | 当前已验证 | 剩余验收／阻断 |
 | --- | --- | --- |
-| Linux ARM64 system mode | 新池 P128r2 正式初始化、管理员双冷建、4 轮 8 次真实 Git／独立 trace 与 committed 投递、原工作位复用；正常重启及双 Core 运行中断电、旧 C 保留／逐 UID 显式结算后重新启动与 Git 均已验。Core 实际限额读回保持 | stop 重试 6ea319ed 的 63 项回归通过、待新正式包；helper 残留造成的容量阻断待收口。当前池的 MCP 在途断电、实际三阈值、历史回收、200 实例弹性及旧 Worker 退出仍待验；旧永久布局 P127 证据分开保留 |
+| Linux ARM64 system mode | 新池 P128r3 正式初始化／双冷建、两轮四次真实 Git／独立投递、跨 UID 工作位复用；全部 C／租约归零、空闲重复 stop 和控制位再次复用通过，helper dying 零。P128r2 的正常重启及双 Core 在跑时断电、旧 C 保留／逐 UID 结算与后续 Git 分开留证 | 当前池的 MCP 在途断电、实际三阈值、历史回收、200 实例弹性及旧 Worker 退出仍待验；最终发行须核受影响故障分支，P127 永久布局与本轮包证据不混算 |
 | 隔离、文件和桌面 | P125 原位 Write/Read/Edit/Glob/Grep、人类读写读回、兄弟 UID 实际拒绝；有头 Scrapling 页面、本人认证 RFB 查看／键鼠、Chromium 内层保护、兄弟 Git 与持久投递 | 这些是 ARM64 原生结果；不能替代其它架构、OS 或原生应用例外的独立资格 |
 | 后端与故障恢复 | P127 两类持久材料损坏／显式修复；原 Root 生产者暂停后的连接拒绝、旧额度保留、原域退出核实后显式暖恢复及新 Git | 继续核最终发行的受影响失败分支；不得清未知账、自动重做旧业务或放宽健康期限 |
 | 同源码 Linux x64 | [run 48532437798](https://github.com/smilefufu/crabot/actions/runs/48532437798) 已通过 15 步正式安装、管理员双实例、三轮 6 次真实 Git／持久投递、内核限额、归还复用及整机重启；最终双 Core idle／工作资源零 | 原包文件协作 [48541503851](https://github.com/smilefufu/crabot/actions/runs/48541503851)、有头桌面／实际后台键鼠 [48548113634](https://github.com/smilefufu/crabot/actions/runs/48548113634) 已验；实际硬阈值、连接拒绝暖恢复 [48552839964](https://github.com/smilefufu/crabot/actions/runs/48552839964)、两类材料显式修复 [48556445872](https://github.com/smilefufu/crabot/actions/runs/48556445872) 已验；新资源池等改动后仍须最终合包回归，不代表 user mode／200 实例／真人审批完成 |
