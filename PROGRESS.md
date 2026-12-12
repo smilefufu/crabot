@@ -1,5 +1,14 @@
 # Crabot 项目进度
 
+### 桌面卸载简化与 Windows 实装实卸验收（2026-12-11 至 12-13，PR #292/#293/#297/#298，已合并）
+
+- 卸载简化 PR 1 [#292](https://github.com/smilefufu/crabot/pull/292) + [#293](https://github.com/smilefufu/crabot/pull/293)：Windows 用随包生成的标准卸载程序（`uninstall.exe`），应用停止服务后写下待删清单，再由卸载程序删除；删不掉的列为残留逐项报告，唯一不开始删除的情形是服务未能确认停止；新增“同时删除应用数据”（默认不勾，工作成果保留）。协议 `protocol-desktop` §7.3 v1.16.1（删除范围与 v1.15.0 相同），spec `2026-10-24-desktop-retained-data-uninstall-design.md`。
+- 实装实卸验收（`desktop.yml` 的 “Standard Windows removal program acceptance”）此前从未运行到；逐轮修正验收脚本与主干既有问题后，[run 49015104013](https://github.com/smilefufu/crabot/actions/runs/49015104013) 首次整轮通过（失败 0、跳过 0）：应用菜单卸载→保留数据原地重装、系统入口卸载（含中文路径）、删除应用数据、中断后续办、服务未确认停止与文件被占用、深安装路径，六个场景全部通过。
+- [#295](https://github.com/smilefufu/crabot/pull/295)（卸载时整目录删除运行时文件夹）依据的根因说明未经验证且是错的，已由 [#297](https://github.com/smilefufu/crabot/pull/297) 撤销。真因是那些文件的完整路径超过 Windows 的 260 字符上限，卸载程序够不着。
+- [#298](https://github.com/smilefufu/crabot/pull/298) 修复验收暴露的两个产品问题：①路径超过 260 字符的文件既不删也不报告——存在性检查与删除加 `\\?\` 前缀（`ManifestLongPathAware` 声明因构建所用 NSIS 3.0.4 没有该指令而未加；数据目录自身超长时子文件夹的递归删除未覆盖）；②卸载被拒后菜单项变灰点不了——请求结束后重建菜单。
+- 期间直推 main 的主干既有修复：原生目录权限预检误判、以及它拒绝托管 runner 工作目录（`861ae7dd`）；CLI 冒烟与模块健康检查改走进程间通道（`7da24736`、`2da44b27`）；移除已被取代的旧卸载验收步骤（`ba429493`）。
+- **未做**：用户本人在普通账号 Windows 10/11 上的一次人工验收；PR 2（只删除旧方案代码与测试，不改行为）。已知边界：应用若在启动检查的一两秒内被强行结束会留下检查记录，之后停机与卸载被拒，再正常启动一次即恢复。详见 [crabot-docs 实施计划](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/plans/2026-12-11-desktop-uninstall-simplification-implementation.md)。
+
 ### Manager 无错误 activity 冷场监督（2026-12-12，PR #296，已合并）
 
 - 协议 `protocol-agent-v3` **3.23.20** + spec `2026-12-12-manager-activity-wake-policy-design.md`（`crabot-docs` `f94a268`）：无错误 `activity_available` 不实时伴读；per-worker 连续 15 分钟无新进度且仍有未读时至多一次冷场监督；`has_error=true` 与 `turn_completed` 等立刻唤醒不变。
