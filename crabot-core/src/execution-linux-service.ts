@@ -54,7 +54,10 @@ interface SharedConfiguration {
   controls: ReadonlyArray<Omit<CoreConfiguration, 'node' | 'controller_entry' | 'core_entry'>>
   helper: LinuxExecutionResourceHelperPolicy
   platform: ConstructorParameters<typeof ExecutionOpenSandboxClient>[0]
-  resources: { installation: ConstructorParameters<typeof LinuxExecutionResources>[0]; inventory: ConstructorParameters<typeof LinuxExecutionResources>[1] }
+  resources: { installation: ConstructorParameters<typeof LinuxExecutionResources>[0]; inventory: {
+    account(instance_id: string): LinuxExecutionAccount | undefined
+    profile: ConstructorParameters<typeof LinuxExecutionResources>[1]['profile']
+  } }
   admission: { total: number; per_instance: number; wait_ms: number }
   wire: { control: ExecutionControlLimits; startup: ExecutionControlLimits }
 }

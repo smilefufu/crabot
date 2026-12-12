@@ -19,7 +19,7 @@ import * as workspaceAnchors from './execution-linux-workspace-anchor.js'
 vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
 afterEach(() => { vi.restoreAllMocks() })
 
-function fixture(resolveProvider?: LinuxExecutionProviderResolver) {
+function fixture(resolveProvider?: LinuxExecutionProviderResolver, pooled = false) {
   vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');vi.spyOn(process, 'getuid').mockReturnValue(0)
   const memory = 1048576, group = '/crabot.slice/crabot-a.slice', files = new Map<string, string>([
     ['/proc/self/mountinfo', '26 21 7:1 / /volume rw,nodev,nosuid - ext4 /dev/loop1 rw,nodev,nosuid'],
@@ -66,19 +66,31 @@ function fixture(resolveProvider?: LinuxExecutionProviderResolver) {
   const slot:LinuxExecutionResourceSlot={baseline_id:'a0000000-0000-4000-8000-000000000001',instance_id:'a',
     parent:{parent:'crabot-a-slot.slice',cgroup_path:group+'/crabot-a-slot.slice',memory_bytes:memory,pids:1,nano_cpus:500000000},
     identity:{boot_id:'a0000000-0000-4000-8000-000000000002',cgroup_inode:'101',invocation_id:'a'.repeat(32)},lease:null}
+  directories.add('/sys/fs/cgroup'+slot.parent.cgroup_path)
+  for(const [name,value] of Object.entries({'memory.max':memory,'memory.swap.max':0,'pids.max':1,'cpu.max':'50000 100000'}))
+    files.set('/sys/fs/cgroup'+slot.parent.cgroup_path+'/'+name,String(value))
+  const physical={baseline:{baseline_id:slot.baseline_id,pool_id:'e0000000-0000-4000-8000-000000000001',slot_id:1,kind:'work' as const,
+    resources:{memory_bytes:memory,pids:1},commitment_resources:{memory_bytes:2*memory,pids:32}},parent:slot.parent,identity:slot.identity}
+  let admitted=false
+  const poolAllocation=vi.fn((value:ExecutionDomainRecord)=>{
+    if(!admitted||value.domain_id!==record.domain_id||value.commitment_id!==record.commitment_id
+      ||value.execution_id!==record.execution_id||JSON.stringify(value.owner)!==JSON.stringify(record.owner))throw new ExecutionControlError('NOT_READY')
+    return structuredClone(slot)
+  })
   const claim=vi.fn((record:ExecutionDomainRecord,baseline:string)=>{
     expect(baseline).toBe(slot.baseline_id);expect(slot.lease).toBeNull()
     slot.lease={lease_id:'c0000000-0000-4000-8000-000000000001',domain_id:record.domain_id,owner:{...record.owner},execution_id:record.execution_id,
       commitment_id:record.commitment_id,resources:{memory_bytes:2*memory,pids:32},state:'assigned',resource_floor:null}
     return structuredClone(slot)
   })
-  const slots={snapshot:()=>({version:1,slots:[structuredClone(slot)]}),claim,persistenceBlocked:false} as unknown as LinuxExecutionSlots
+  const slots={snapshot:()=>({version:1,slots:[structuredClone(slot)]}),claim,poolAllocation,poolSlots:()=>pooled?[structuredClone(physical)]:[],persistenceBlocked:false} as unknown as LinuxExecutionSlots
   const activate=vi.fn(async()=>({state:'active'}))
   const supervisor={run:activate,persistenceBlocked:false} as unknown as LinuxExecutionResourceSupervisor
-  const resources = new LinuxExecutionResources({ runtime_directory: '/run/cqresources', image: 'sha256:' + '1'.repeat(64), arch: 'arm64', resolveProvider }, {
-    account: () => ({ uid: 62001, gid: 62001, parent: { parent: 'crabot-a.slice', cgroup_path: group, memory_bytes: 16 * memory, pids: 64, nano_cpus: 1000000000 },
+  const account={ uid: 62001, gid: 62001,
       taskWorkspacesRoot: '/owner/workspaces', workerRuntimeRoot: '/owner/agent/worker-runtime',
-      workspaces: new Map([['default', { path: '/volume/work', volume: '/volume', max_bytes: 16 * memory, max_inodes: 128 }]]) }),
+      workspaces: new Map([['default', { path: '/volume/work', volume: '/volume', max_bytes: 16 * memory, max_inodes: 128 }]]) }
+  const resources = new LinuxExecutionResources({ runtime_directory: '/run/cqresources', image: 'sha256:' + '1'.repeat(64), arch: 'arm64', resolveProvider }, {
+    account: () => pooled?account:{...account,parent:{parent:'crabot-a.slice',cgroup_path:group,memory_bytes:16*memory,pids:64,nano_cpus:1000000000}},
     profile: () => ({ work: { memory_bytes: memory, pids: 16, nano_cpus: 250000000 }, auxiliary: { memory_bytes: memory, pids: 16, nano_cpus: 250000000 },
       disk_bytes: memory, runtime_bytes: memory }),
   }, {} as ExecutionOpenSandboxClient, { inspectPeer: () => null, inspectProcess: () => null },slots,supervisor)
@@ -88,7 +100,8 @@ function fixture(resolveProvider?: LinuxExecutionProviderResolver) {
     method: 'create_domain', execution_id: 'work', profile_id: 'fixture', workspace_id: 'default' }
   const record: ExecutionDomainRecord = { domain_id: 'b0000000-0000-4000-8000-000000000001', owner: context.owner,
     execution_id: 'work', commitment_id: 'held', sandbox_id: null, state: 'preparing', stop_requested: false }
-  return { resources, context, request, record, slot, claim, activate, commandStarted, finish: (error: Error) => finish(error) }
+  return { resources, context, request, record, slot, claim, activate, poolAllocation, physical, account, files, slots,
+    admit:(value=true)=>{admitted=value},commandStarted,finish:(error:Error)=>finish(error) }
 }
 
 const providerDomain = (request: ExecutionControlCreateRequest): ExecutionControlCreateRequest => ({
@@ -98,6 +111,54 @@ const providerDomain = (request: ExecutionControlCreateRequest): ExecutionContro
 })
 
 describe('Linux preparation producer settlement', () => {
+  it('does not occupy a shared pool position during prepare, and plans only the original committed allocation', async () => {
+    const f=fixture(undefined,true),first=await f.resources.prepare(f.context,f.request)
+    const second=await f.resources.prepare(f.context,{...f.request,execution_id:'second'})
+    expect(f.poolAllocation).not.toHaveBeenCalled();expect(f.claim).not.toHaveBeenCalled();expect(execFile).not.toHaveBeenCalled()
+    expect(()=>first.plan(f.record)).toThrow('NOT_READY')
+    f.admit();const plan=first.plan(f.record)
+    expect(plan.roles.work.cgroup_path.startsWith(f.slot.parent.cgroup_path+'/')).toBe(true)
+    first.releasePreparation();first.releasePreparation()
+    expect(()=>first.plan(f.record)).toThrow('NOT_READY')
+    expect(f.slot.lease).toBeNull();second.releasePreparation()
+  })
+
+  it('does not resolve a different owner, execution or domain after pool admission', async () => {
+    const f=fixture(undefined,true),prepared=await f.resources.prepare(f.context,f.request);f.admit()
+    for(const record of [{...f.record,owner:{...f.record.owner,runtime_id:'other'}},{...f.record,execution_id:'other'},
+      {...f.record,domain_id:'b0000000-0000-4000-8000-000000000002'}])expect(()=>prepared.plan(record)).toThrow()
+    expect(f.claim).not.toHaveBeenCalled();expect(execFile).not.toHaveBeenCalled();prepared.releasePreparation()
+  })
+
+  it('captures the original execution instead of accepting a caller mutation while waiting', async () => {
+    const f=fixture(undefined,true),prepared=await f.resources.prepare(f.context,f.request);f.admit();f.request.execution_id='changed'
+    expect(prepared.plan(f.record).execution_id).toBe('work')
+    expect(()=>prepared.plan({...f.record,execution_id:'changed'})).toThrow('STALE_INSTANCE');prepared.releasePreparation()
+  })
+
+  it('keeps the claimed position when its base cap fails preflight, without starting a helper or domain', async () => {
+    const f=fixture(undefined,true),prepared=await f.resources.prepare(f.context,f.request);f.admit()
+    const plan=prepared.plan(f.record)
+    f.files.set('/sys/fs/cgroup'+f.slot.parent.cgroup_path+'/pids.max','999')
+    await expect(prepared.materialize(f.record,plan)).rejects.toThrow('NOT_READY');expect(f.claim).toHaveBeenCalledOnce()
+    expect(f.slot.lease).not.toBeNull();expect(prepared.preparationSettled()).toBe(true);expect(execFile).not.toHaveBeenCalled()
+    expect(f.activate).not.toHaveBeenCalled();prepared.releasePreparation()
+  })
+
+  it('rechecks the original committed allocation after helper completion before creating any domain', async () => {
+    const f=fixture(undefined,true),prepared=await f.resources.prepare(f.context,f.request);f.admit()
+    const plan=prepared.plan(f.record)
+    f.activate.mockImplementation(async()=>{f.admit(false);return {state:'active'}})
+    await expect(prepared.materialize(f.record,plan)).rejects.toThrow('NOT_READY')
+    expect(f.claim).toHaveBeenCalledOnce();expect(execFile).not.toHaveBeenCalled();expect(f.slot.lease).not.toBeNull()
+    prepared.releasePreparation()
+  })
+
+  it('never treats a synthetic instance permanent parent as the shared pool account boundary', async () => {
+    const f=fixture(undefined,true)
+    Object.assign(f.account,{parent:{parent:'crabot-a.slice',cgroup_path:'/crabot.slice/crabot-a.slice',memory_bytes:16777216,pids:64,nano_cpus:1000000000}})
+    await expect(f.resources.prepare(f.context,f.request)).rejects.toThrow('NOT_READY');expect(f.poolAllocation).not.toHaveBeenCalled()
+  })
   it('prepares exactly the current Provider address and binds its derived hosts file before native dispatch', async () => {
     const resolver = vi.fn(async () => ['1.1.1.1'])
     const f = fixture(resolver)

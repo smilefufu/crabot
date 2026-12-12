@@ -32,16 +32,18 @@ export interface LinuxExecutionWorkspace {
   path:string
   volume:string
 }
-export interface LinuxExecutionAccount {
+export interface LinuxExecutionWorkspaceAccount {
   uid:number
   gid:number
-  parent:ExecutionBackendRoleLimit
   workspaces:ReadonlyMap<string,LinuxExecutionWorkspace>
   taskWorkspacesRoot?:string
   workerRuntimeRoot?:string
 }
+export interface LinuxExecutionAccount extends LinuxExecutionWorkspaceAccount {
+  parent:ExecutionBackendRoleLimit
+}
 interface LinuxExecutionInventory {
-  account(instance_id:string):LinuxExecutionAccount|undefined
+  account(instance_id:string):LinuxExecutionAccount|LinuxExecutionWorkspaceAccount|undefined
   profile(profile_id:string):LinuxExecutionProfile|undefined
 }
 interface NativeInspector {
@@ -172,17 +174,21 @@ export class LinuxExecutionResources implements OpenSandboxResources {
       workerRuntime: workerRuntime && this.workerRuntimeMount(account, domain, workerRuntime.workerId, workerRuntime.binding),
     })
     this.workspace(account,workspace)
-    this.role(account.parent)
+    const pool=this.slots.poolSlots?.()??[],parent='parent' in account?account.parent:undefined
+    if(pool.length?parent!==undefined:!parent)throw new ExecutionControlError('NOT_READY')
+    if(parent)this.role(parent)
     for(const role of [profile.work,profile.auxiliary]) {
-      if(![role.memory_bytes,role.nano_cpus,role.pids].every(integer)||role.memory_bytes>account.parent.memory_bytes||role.pids>account.parent.pids
+      if(![role.memory_bytes,role.nano_cpus,role.pids].every(integer)||parent&&(role.memory_bytes>parent.memory_bytes||role.pids>parent.pids)
         ||role.nano_cpus%10000000!==0)throw new ExecutionControlError('NOT_READY')
     }
     const aggregate={memory_bytes:profile.work.memory_bytes+profile.auxiliary.memory_bytes,nano_cpus:profile.work.nano_cpus+profile.auxiliary.nano_cpus,pids:profile.work.pids+profile.auxiliary.pids}
-    if(!Object.values(aggregate).every(integer)||aggregate.memory_bytes>account.parent.memory_bytes||aggregate.pids>account.parent.pids)throw new ExecutionControlError('NOT_READY')
+    if(!Object.values(aggregate).every(integer)||parent&&(aggregate.memory_bytes>parent.memory_bytes||aggregate.pids>parent.pids)
+      ||pool.length&&!pool.some(slot=>aggregate.memory_bytes<=slot.baseline.commitment_resources.memory_bytes
+        &&aggregate.pids<=slot.baseline.commitment_resources.pids&&aggregate.nano_cpus<=slot.parent.nano_cpus))throw new ExecutionControlError('NOT_READY')
     if(!integer(profile.runtime_bytes)||profile.runtime_bytes>profile.auxiliary.memory_bytes)throw new ExecutionControlError('NOT_READY')
     // Capture trusted values before waiting for admission, rather than consulting a mutable caller later.
-    const work={...profile.work},auxiliary={...profile.auxiliary},owner={...context.owner},uid=account.uid,gid=account.gid
-    const captured={...profile,work,auxiliary},selected={...workspace},parent={...account.parent}
+    const work={...profile.work},auxiliary={...profile.auxiliary},owner={...context.owner},execution=request.execution_id,uid=account.uid,gid=account.gid
+    const captured={...profile,work,auxiliary},selected={...workspace},permanent=parent&&{...parent}
     let provider: { addresses: readonly string[]; hosts: string; filename: string } | undefined
     if (providerHostname !== undefined) {
       if (!this.installation.resolveProvider) throw new ExecutionControlError('NOT_READY')
@@ -199,24 +205,36 @@ export class LinuxExecutionResources implements OpenSandboxResources {
       provider = { addresses, hosts, filename: 'provider-hosts.' + createHash('sha256').update(hosts).digest('hex') }
     }
     if(this.slots.persistenceBlocked||this.supervisor.persistenceBlocked)throw new ExecutionControlError('SERVICE_UNAVAILABLE')
-    const slot=this.slots.snapshot().slots.find(value=>value.instance_id===owner.instance_id&&value.lease===null&&!this.reservations.has(value.baseline_id))
-    if(!slot)throw new ExecutionControlError('CAPACITY_WAIT')
-    if(path.dirname(slot.parent.cgroup_path)!==parent.cgroup_path||slot.parent.memory_bytes+aggregate.memory_bytes>parent.memory_bytes
-      ||slot.parent.pids+aggregate.pids>parent.pids||aggregate.nano_cpus>slot.parent.nano_cpus)throw new ExecutionControlError('NOT_READY')
-    this.reservations.add(slot.baseline_id)
+    const slot=permanent&&this.slots.snapshot().slots.find(value=>value.instance_id===owner.instance_id&&value.lease===null&&!this.reservations.has(value.baseline_id))
+    if(permanent) {
+      if(!slot)throw new ExecutionControlError('CAPACITY_WAIT')
+      if(path.dirname(slot.parent.cgroup_path)!==permanent.cgroup_path||slot.parent.memory_bytes+aggregate.memory_bytes>permanent.memory_bytes
+        ||slot.parent.pids+aggregate.pids>permanent.pids||aggregate.nano_cpus>slot.parent.nano_cpus)throw new ExecutionControlError('NOT_READY')
+      this.reservations.add(slot.baseline_id)
+    }
     let released=false
     const anchorTargets = new Set<string>()
     const current=(record:ExecutionDomainRecord)=>{
       this.root()
-      if(released||!this.reservations.has(slot.baseline_id))throw new ExecutionControlError('NOT_READY')
-      if(record.owner.instance_id!==owner.instance_id||record.owner.runtime_id!==owner.runtime_id||!controlUuid(record.domain_id)||!context.isCurrent())throw new ExecutionControlError('STALE_INSTANCE')
+      if(released||slot&&!this.reservations.has(slot.baseline_id))throw new ExecutionControlError('NOT_READY')
+      if(record.owner.instance_id!==owner.instance_id||record.owner.runtime_id!==owner.runtime_id||record.execution_id!==execution
+        ||!controlUuid(record.domain_id)||!context.isCurrent())throw new ExecutionControlError('STALE_INSTANCE')
+      return slot??this.slots.poolAllocation(record)
+    }
+    const originalSlot=(record:ExecutionDomainRecord)=>{
+      const assigned=current(record)
+      if(slot)return assigned
+      const fixed=pool.find(value=>value.baseline.baseline_id===assigned.baseline_id)
+      if(!fixed||aggregate.memory_bytes>fixed.baseline.commitment_resources.memory_bytes||aggregate.pids>fixed.baseline.commitment_resources.pids
+        ||aggregate.nano_cpus>fixed.parent.nano_cpus)throw new ExecutionControlError('NOT_READY')
+      return assigned
     }
     const scope:PreparationScope={pending:0,uncertain:false}
     return {resources:{memory_bytes:work.memory_bytes+auxiliary.memory_bytes,pids:work.pids+auxiliary.pids},
       preparationSettled:()=>scope.pending===0&&!scope.uncertain&&[...anchorTargets].every(linuxExecutionWorkspaceAnchorSettled),
-      releasePreparation:()=>{if(!released){released=true;this.reservations.delete(slot.baseline_id)}},plan:record=>{
-      current(record)
-      this.workspace(account,selected);this.role(parent)
+      releasePreparation:()=>{if(!released){released=true;if(slot)this.reservations.delete(slot.baseline_id)}},plan:record=>{
+      const slot=originalSlot(record)
+      this.workspace(account,selected);if(permanent)this.role(permanent)
       const domain=this.directory(record)
       const { task: taskMount, workerRuntime: runtimeMount } = anchors(domain)
       for (const anchor of [taskMount, runtimeMount]) {
@@ -244,20 +262,22 @@ export class LinuxExecutionResources implements OpenSandboxResources {
       return {version:1,domain_id:record.domain_id,owner,execution_id:record.execution_id,commitment_id:record.commitment_id,request_json:JSON.stringify(body),
         workload_uid:uid,workload_gid:gid,roles:{work:role('work',work),auxiliary:role('auxiliary',auxiliary)}}
     },materialize:async(record,plan)=>{
-      current(record)
-      this.workspace(account,selected);this.role(parent)
+      const slot=originalSlot(record)
+      this.workspace(account,selected);if(permanent)this.role(permanent)
       if(path.dirname(linuxExecutionDomainLimit(plan).cgroup_path)!==slot.parent.cgroup_path)throw new ExecutionControlError('UNAUTHORIZED')
       const claimed=this.slots.claim(record,slot.baseline_id)
       if(!claimed)throw new ExecutionControlError('CAPACITY_WAIT')
       this.preparationScopes.set(record.domain_id,scope)
       scope.pending++
+      scope.unstarted=true
       try {
+        if(pool.length)this.role(claimed.parent)
         scope.unstarted=false
         const result=await this.supervisor.run(record,'activate')
         if(result.state!=='active')throw new ExecutionControlError('OUTCOME_UNKNOWN')
       }catch(error){
         if(error instanceof ExecutionControlError&&error.code==='CAPACITY_WAIT')scope.unstarted=true
-        else scope.uncertain=true
+        else if(!scope.unstarted)scope.uncertain=true
         throw error
       }
       finally{scope.pending--}
@@ -589,7 +609,7 @@ export class LinuxExecutionResources implements OpenSandboxResources {
     await preparationCommand(scope,'/usr/bin/mount',['-t','tmpfs','-o','size='+bytes+',nr_inodes='+inodes+',mode=0700,nodev,nosuid'+(noexec?',noexec':''),'tmpfs',directory])
     protectedDirectory(directory);boundedVolume(directory,bytes,inodes)
   }
-  private workspace(account:LinuxExecutionAccount,workspace:LinuxExecutionWorkspace):void {
+  private workspace(account:LinuxExecutionWorkspaceAccount,workspace:LinuxExecutionWorkspace):void {
     protectedDirectory(workspace.volume)
     if(!workspace.path.startsWith(workspace.volume+'/')||fs.realpathSync(workspace.path)!==workspace.path)throw new ExecutionControlError('NOT_READY')
     protectedDirectory(path.dirname(workspace.path))
@@ -620,7 +640,7 @@ export class LinuxExecutionResources implements OpenSandboxResources {
   private taskWorkspaceTarget(domain: string, binding: ExecutionTaskWorkspaceBinding): string {
     return path.join(domain, ['task-workspace', binding.layout, binding.worker_id, binding.device, binding.inode].join('.'))
   }
-  private taskWorkspaceMount(account: LinuxExecutionAccount, binding: ExecutionTaskWorkspaceBinding, target: string) {
+  private taskWorkspaceMount(account: LinuxExecutionWorkspaceAccount, binding: ExecutionTaskWorkspaceBinding, target: string) {
     const root = account.taskWorkspacesRoot
     if (!root) throw new ExecutionControlError('UNAUTHORIZED')
     const source = binding.layout === 'default_task'
@@ -630,7 +650,7 @@ export class LinuxExecutionResources implements OpenSandboxResources {
   private workerRuntimeTarget(domain: string, workerId: string, binding: ExecutionWorkerRuntimeBinding): string {
     return path.join(domain, ['worker-runtime', workerId, binding.device, binding.inode].join('.'))
   }
-  private workerRuntimeMount(account: LinuxExecutionAccount, domain: string, workerId: string, binding: ExecutionWorkerRuntimeBinding) {
+  private workerRuntimeMount(account: LinuxExecutionWorkspaceAccount, domain: string, workerId: string, binding: ExecutionWorkerRuntimeBinding) {
     if (!account.workerRuntimeRoot) throw new ExecutionControlError('UNAUTHORIZED')
     return { source: path.join(account.workerRuntimeRoot, workerId), target: this.workerRuntimeTarget(domain, workerId, binding),
       uid: account.uid, gid: account.gid, identity: binding, requirePrivateMode: true as const }
