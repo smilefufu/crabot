@@ -557,6 +557,40 @@ async function unconfirmedStopThenOccupiedFile() {
   }
 }
 
+async function deepInstallationPath() {
+  // Deep enough that files of the bundled browser runtime exceed the Windows
+  // limit of 260 characters, which is where the removal program used to leave
+  // them behind without a word.
+  const deep = path.join(temporary, '7 深', 'd'.repeat(60))
+  const root = await install(deep, { long: true })
+  let gui, dataDir
+  try {
+    const first = await firstUse(root, { background: false, ready: true })
+    gui = first.gui; dataDir = first.dataDir; scenarioDataDir = dataDir
+    const programs = await programInventory(root)
+    const over = programs.filter(relative => path.join(root, 'program', relative).length >= 260).length
+    assert.ok(over > 0, 'No program file exceeds the Windows limit of 260 characters, so this scenario proves nothing')
+    const ui = attendant({ OwnedPids: String(gui.child.pid), ImageLike: '*~nsu*', Root: root, MenuPid: gui.child.pid })
+    try {
+      const menu = await ui.waitFor(['menu-clicked', 'menu-keys-sent', 'menu-failed'], 240000)
+      if (!['menu-clicked', 'menu-keys-sent'].includes(menu.event)) throw new Skipped('应用菜单项无法通过 UI 自动化触发（' + menu.reason + '）')
+      await ui.waitFor('confirm-clicked', 300000)
+      const finish = await ui.waitFor('finish-clicked', 1500000)
+      await waitUntil('removal state cleared', () => absent(path.join(root, removal.marker)), 900000)
+      await applicationExit(gui)
+      // Nothing is let through: every file, the ones over the limit included.
+      assert.deepEqual(await listFiles(path.join(root, 'program')), [], 'Program files were left behind')
+      for (const name of Object.values(removal)) assert.ok(await absent(path.join(root, name)), 'Removal state left behind: ' + name)
+      assert.ok(await absent(path.join(root, 'uninstall.exe')), 'The removal program must remove itself')
+      assert.equal(await uninstallEntry(first.id), null, 'The system uninstall entry must be gone')
+      assert.equal(/未能删除/.test((finish.texts ?? []).join(' ')), false, 'The removal reported leftovers')
+      stage('deep-path-verified')
+      return { installation_deeper_than_the_windows_limit: true, files_over_the_limit: over,
+        application_started_from_there: true, removal_completed: true, nothing_left_behind: true, no_leftover_reported: true }
+    } finally { await ui.stop() }
+  } finally { await settle(root, dataDir, gui); await fs.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 }) }
+}
+
 // Every scenario installs for real and cleans up after itself; a failure never
 // prevents the remaining scenarios from reporting, and none may hold the step:
 // the last one before this hung without a word until the step timed out.
@@ -630,6 +664,7 @@ try {
   await run('delete application data', () => removalProgramEntry(true))
   await run('interrupted resume', interruptedResume)
   await run('unconfirmed stop and occupied file', unconfirmedStopThenOccupiedFile)
+  await run('deep installation path', deepInstallationPath)
 } finally {
   // The result is written and said before anything is cleaned up: cleaning is
   // bounded too, and it must not be able to hold back the result. The run

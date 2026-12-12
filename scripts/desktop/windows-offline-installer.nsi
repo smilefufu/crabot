@@ -286,9 +286,19 @@ FunctionEnd
 ; already gone is not a leftover: a resumed removal meets its own earlier work
 ; and the data record can be both listed and removed at the end.
 !macro RemoveFile PATH
-  ${If} ${FileExists} "${PATH}"
+  ; A path over 260 characters is reached only with the "\\?\" prefix, and the
+  ; existence check needs it as much as the deletion: without it the file reads
+  ; as absent, so it is neither deleted nor reported. The prefix is written for
+  ; a drive path, which every path here is; the removal program runs after the
+  ; application, so the registers it borrows are free.
+  StrCpy $R8 "${PATH}"
+  StrCpy $R7 $R8 1 1
+  ${If} $R7 == ":"
+    StrCpy $R8 "\\?\$R8"
+  ${EndIf}
+  ${If} ${FileExists} "$R8"
     ClearErrors
-    Delete "${PATH}"
+    Delete "$R8"
     ${If} ${Errors}
       IntOp $UninstallLeftovers $UninstallLeftovers + 1
       DetailPrint "未能删除：${PATH}"
@@ -438,7 +448,8 @@ Section "un.卸载 Crabot"
   !insertmacro RemoveFile "$INSTDIR\$2"
   Goto RemovalLineNext
  RemovalLineDir:
-  RMDir "$INSTDIR\$2"
+  ; The same prefix: a directory 260 characters deep cannot be removed without it.
+  RMDir "\\?\$INSTDIR\$2"
  RemovalLineNext:
   IntOp $1 $1 + 1
   Goto RemovalLine
