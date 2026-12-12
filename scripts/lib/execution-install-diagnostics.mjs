@@ -9,6 +9,7 @@ const repairs = {
   infrastructure_parent: '检查 crabot-execution-infrastructure.slice 的原身份及实际硬限制。',
   helpers_parent: '检查 crabot-execution-helpers.slice 的原身份及实际硬限制。',
   object_capacity: '检查原 object-capacity.json 是否仍对应当前 boot、父组 inode 和 InvocationID。',
+  pool_preparation: '检查 root 私有 pool-preparation.json、原 SQL 库存及固定控制／工作位；沿同一准备操作核实原效果，保留未知记录，不删库或重复创建。',
   security_policy: '检查 AppArmor 是否启用，匹配发行的 crabot-sandbox-v1 策略是否处于 enforce。',
   anchor: '检查 crabot-execution-network.service 的原进程、网络命名空间和实际限额。',
   engine: '检查 crabot-execution-engine.service 的原进程、私有 socket、overlay2 和原数据目录。',

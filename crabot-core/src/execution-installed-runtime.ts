@@ -16,6 +16,9 @@ import { ExecutionOpenSandboxClient } from './execution-opensandbox-client.js'
 import { ExecutionControlError } from './execution-control-protocol.js'
 import { createLinuxExecutionProviderResolver } from './execution-linux-provider-egress.js'
 import { installedExecutionProvisioning } from './execution-installed-provisioning.js'
+import { recoverInstalledExecutionPoolCatalog } from './execution-installed-pool-catalog.js'
+import { installedExecutionPoolAccountWorkspace } from './execution-installed-pool-account-workspace.js'
+import { ExecutionSlotPoolPreparationJournal } from './execution-slot-pool-preparation.js'
 import { installedBootInstances } from './execution-installed-boot-instances.js'
 import type { ExecutionBootContext } from './execution-platform-boot.js'
 import { ExecutionPlatformBootJournal, executionBootRecoveryFile } from './execution-platform-boot.js'
@@ -113,12 +116,18 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
     const members = read('/sys/fs/cgroup' + group + '/cgroup.procs', 32768, false).toString('utf8').trim()
     if (members !== String(process.pid) || !read('/sys/fs/cgroup' + group + '/cgroup.stat', 8192, false).toString('utf8').split('\n').includes('nr_descendants 0')) return invalid()
     stage = 'recover_original_sql'
-    const bootRepair = input.boot && installedBootInstances.openRepair({
+    const pooled = input.deployment_mode === 'system'
+    const bootRepair = !pooled && input.boot ? installedBootInstances.openRepair({
       context: input.boot, profile, objects, registry, assertOwner, blockedUids: [],
-    })
+    }) : undefined
     const store = new ExecutionPlatformState(state, profile.state_limits, assertOwner, true)
     let catalog
-    try { catalog = recoverInstalledExecutionCatalog(store, registry.read(), profile, objects.platform.identity.boot_id, bootRepair?.blocked()) }
+    try {
+      catalog = pooled ? recoverInstalledExecutionPoolCatalog(new ExecutionSlotPoolPreparationJournal(state + '/pool-preparation.json', profile,
+        { core_id: input.core_id, profile_sha256: createHash('sha256').update(profileBytes).digest('hex'), boot_id: objects.platform.identity.boot_id }, assertOwner),
+        store, registry.read(), profile, objects, objects.platform.identity.boot_id)
+        : { ...recoverInstalledExecutionCatalog(store, registry.read(), profile, objects.platform.identity.boot_id, bootRepair?.blocked()), slot_pool: undefined }
+    }
     finally { store.close() }
     const platform = { port: 18011, apiKey: key.api_key, engineSocket: '/run/crabot-execution-engine/engine.sock',
       timeoutMs: 5000, maxResponseBytes: 1048576, maxRequests: profile.admission.total }
@@ -144,11 +153,11 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
     }
     stage = 'assemble_control_graph'
     try {
-      const provisioning = installedExecutionProvisioning(profile, objects, registry, assertOwner)
+      const provisioning = pooled ? undefined : installedExecutionProvisioning(profile, objects, registry, assertOwner)
       const bootJournal = input.boot ? new ExecutionPlatformBootJournal(executionBootRecoveryFile, assertOwner) : null
       const { parseExecutionImages } = require('../../scripts/lib/execution-images.mjs')
       const images = input.boot ? parseExecutionImages(JSON.parse(read(path.join(root, '.execution-images/manifest.json'), 8192, false).toString('utf8')), profile) : null
-      const priorBootRecovery: Dependencies['priorBootRecovery'] = input.boot ? {
+      const priorBootRecovery: Dependencies['priorBootRecovery'] = !pooled && input.boot ? {
         context: input.boot, profile, egressImage: images.images.egress.id,
         inventory: () => {
           assertOwner()
@@ -177,12 +186,12 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
             assertSystemControlAvailable(plan.account)
           }
         },
-        sourceReceipt: (plan, original) => provisioning.boot.source(plan, original),
+        sourceReceipt: (plan, original) => provisioning!.boot.source(plan, original),
       } : undefined
       const services = await createLinuxExecutionServices({ state, plans: state + '/plans', boot_id: objects.platform.identity.boot_id,
         deployment_mode: input.deployment_mode,
         programs, capacity: profile.capacity, instance_limits: catalog.instance_limits, baselines: catalog.baselines,
-        work_slots: catalog.work_slots, controls: catalog.controls,
+        work_slots: catalog.work_slots, controls: catalog.controls, slot_pool: catalog.slot_pool,
         helper: { parent: role('helpers'), budget: profile.helper_budget, max_in_flight: profile.helper_concurrency,
           slots_max_bytes: profile.slots_max_bytes, node_path: programs.node, node_sha256: await digest(programs.node),
           program_path: programs.helper, program_sha256: await digest(programs.helper) },
@@ -205,7 +214,8 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
           const { coordinateSystemBootAutostart } = require('../../scripts/lib/system-boot-autostart.mjs')
           return coordinateSystemBootAutostart(objects.platform.identity.boot_id, targets, current, run)
         },
-        provisioning, priorBootRecovery, bootRepair, installedCoreId: input.core_id,
+        provisioning, priorBootRecovery, bootRepair,
+        poolAccounts: pooled ? installedExecutionPoolAccountWorkspace(profile, registry, assertOwner) : undefined, installedCoreId: input.core_id,
       }, generation, assertOwner)
       return { ...services, close: async () => { try { await services.close() } finally { inspection.close() } } }
     } catch (error) { inspection.close();throw error }

@@ -38,7 +38,9 @@ function run(t, mode, scenario = 'initial', entry = 'prepare') {
     fs.readFileSync=(file,...args)=>original.readFileSync(real(file),...args);
     fs.mkdirSync=()=>{throw Error('unexpected mkdir')};
     cp.execFile=(...args)=>args.at(-1)(Object.assign(new Error('fixture command boundary'),{code:'FIXTURE_STOP'}));syncBuiltinESMExports();`)
-  write('execution-profile.json', JSON.stringify({ arch: 'arm64', platform: { memory_bytes: 1, nano_cpus: 1, pids: 1 }, infrastructure: {}, helpers: {}, work_slots_per_instance: 1, helper_concurrency: 1 }))
+  write('execution-profile.json', JSON.stringify({ arch: 'arm64', platform: { memory_bytes: 1, nano_cpus: 1, pids: 1 }, infrastructure: {}, helpers: {}, work_slots_per_instance: 1, helper_concurrency: 1,
+    capacity:{memory_bytes:3,pids:3},core_budget:{memory_bytes:1,pids:1},work_baseline:{memory_bytes:1,pids:1},
+    workload:{work:{memory_bytes:1,pids:1},auxiliary:{memory_bytes:1,pids:1}} }))
   write('.execution-images/manifest.json', JSON.stringify({ arch: 'arm64', images: { work: { bytes: 1 } }, host_reserve: { memory_bytes: 1, nano_cpus: 1, pids: 1 } }))
   write('.execution-images/work.tar', 'x'); write('.execution-runtime/server/opensandbox_server/services/docker/security/apparmor.profile', 'fixture')
   write('python/bin/python3.12', 'fixture-not-executed')
@@ -67,8 +69,13 @@ function run(t, mode, scenario = 'initial', entry = 'prepare') {
   write('crabot-core/dist/execution-platform-owner.js', prefix + `export const acquireExecutionPlatformOwner=()=>{mark('owner');if(scenario==='initial'||scenario.includes('registered'))stop();return {assertOwner(){},release(){mark('released')}}}`)
   write('crabot-core/dist/execution-platform-install.js', prefix + `export const executionInstallFile='fixed';export class ExecutionPlatformInstallJournal{
     read(){return {binding:{boot_id:'b0000000-0000-4000-8000-000000000002'},steps:[]}}
-  };export const prepareExecutionPlatform=()=>stop()`)
+  };export const prepareExecutionPlatform=()=>{if(scenario.startsWith('pool-'))return {};stop()}`)
   write('crabot-core/dist/execution-installed-profile.js', 'export const parseLinuxExecutionInstalledProfile=x=>x')
+  write('crabot-core/dist/execution-slot-pool-plan.js', 'export const sizeLinuxExecutionSlotPools=()=>({control_slots:3,work_slots:4})')
+  write('crabot-core/dist/execution-slot-pool-preparation.js', prefix + `export class ExecutionSlotPoolPreparationJournal{
+    constructor(file,profile,binding,owner){owner();if(file!=='/var/lib/crabot-execution/pool-preparation.json')throw Error('wrong pool record');mark('pool-journal')}
+  };export const prepareInstalledExecutionSlotPools=async(j,p,b,store,driver,owner)=>{owner();mark('pool-barrier');if(scenario==='pool-failed')throw Object.assign(Error('unknown pool'),{code:'OUTCOME_UNKNOWN'})}`)
+  write('crabot-core/dist/execution-installed-slot-pool-native.js', prefix + 'export const installedExecutionSlotPoolNative=()=>{mark("pool-native");return {}}')
   write('crabot-core/dist/execution-installed-units.js', 'export const renderLinuxExecutionUnits=()=>({});export const executionUnitNames={};export const renderLinuxExecutionBootUnit=()=>"fixed";export const executionBootUnitName="fixed.service"')
   write('crabot-core/dist/execution-platform-state.js', prefix + 'export class ExecutionPlatformState{assertAvailable(){mark("persistent-state-proof");stop()}close(){}}')
   write('crabot-core/dist/execution-linux-service-authority.js', 'export class LinuxExecutionServiceAuthority{}')
@@ -135,4 +142,19 @@ test('system interrupted recovery still requires idle maintenance before checkin
 })
 test('personal boot completion does not arm employee autostart or inspect its manager state', t => {
   const r = run(t, 'user', 'autostart', 'recover'); assert.equal(r.code, 'FIXTURE_STOP'); assert.ok(r.events.includes('released')); assert.ok(!r.events.includes('employee-autostart')); assert.ok(!r.events.includes('armed'))
+})
+test('system initial pool barrier runs under the original writer before control start', t => {
+  const r = run(t, 'system', 'pool-ready')
+  assert.equal(r.code, 'FIXTURE_STOP', JSON.stringify(r));assert.equal(r.stage, 'control_start')
+  assert.deepEqual(r.events.slice(-5), ['owner', 'pool-journal', 'pool-native', 'pool-barrier', 'released'])
+})
+test('unknown initial pool preparation retains its stage and releases the writer without starting control', t => {
+  const r = run(t, 'system', 'pool-failed')
+  assert.equal(r.code, 'OUTCOME_UNKNOWN', JSON.stringify(r));assert.equal(r.stage, 'pool_preparation')
+  assert.deepEqual(r.events.slice(-5), ['owner', 'pool-journal', 'pool-native', 'pool-barrier', 'released'])
+})
+test('personal preparation never switches to the system resource-pool initializer', t => {
+  const r = run(t, 'user', 'pool-ready')
+  assert.equal(r.code, 'FIXTURE_STOP', JSON.stringify(r));assert.equal(r.stage, 'control_start')
+  assert.ok(!r.events.some(value => value.startsWith('pool-')))
 })

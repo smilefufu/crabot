@@ -211,11 +211,12 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
   assertExecutionHostMountNamespace()
   const [{ default: native }, { acquireExecutionPlatformOwner }, { ExecutionPlatformInstallJournal, executionInstallFile, prepareExecutionPlatform },
     { parseLinuxExecutionInstalledProfile }, { renderLinuxExecutionUnits, executionUnitNames, renderLinuxExecutionBootUnit, executionBootUnitName },
-    { ExecutionPlatformState }, { LinuxExecutionServiceAuthority }] = await Promise.all([
+    { ExecutionPlatformState }, { LinuxExecutionServiceAuthority }, { sizeLinuxExecutionSlotPools }] = await Promise.all([
     import('./process-identity.cjs'), import('../../crabot-core/dist/execution-platform-owner.js'),
     import('../../crabot-core/dist/execution-platform-install.js'), import('../../crabot-core/dist/execution-installed-profile.js'),
     import('../../crabot-core/dist/execution-installed-units.js'), import('../../crabot-core/dist/execution-platform-state.js'),
     import('../../crabot-core/dist/execution-linux-service-authority.js'),
+    import('../../crabot-core/dist/execution-slot-pool-plan.js'),
   ])
   const profileBytes = read(path.join(root, 'execution-profile.json'), 32768, false)
   const profile = parseLinuxExecutionInstalledProfile(JSON.parse(profileBytes.toString('utf8')))
@@ -264,7 +265,11 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
   const files = [...persistentConfig, 'host-netns.json']
   const diskFacts = list => fingerprint(list.map(name => ({ name, ...stat(state + '/' + name), sha256: digest(read(state + '/' + name, 32768, name !== 'uplink-etc/resolv.conf')) })))
   const budgets = { platform: profile.platform, infrastructure: profile.infrastructure, helpers: profile.helpers }
-  const controls = 99, slots = controls * profile.work_slots_per_instance
+  const sizing = deployment_mode === 'system' ? sizeLinuxExecutionSlotPools({ capacity: profile.capacity,
+    core_peak: { memory_bytes: profile.core_budget.memory_bytes, pids: profile.core_budget.pids }, work_baseline: profile.work_baseline,
+    work_commitment: { memory_bytes: profile.workload.work.memory_bytes + profile.workload.auxiliary.memory_bytes,
+      pids: profile.workload.work.pids + profile.workload.auxiliary.pids } }) : null
+  const controls = sizing?.control_slots ?? 99, slots = sizing?.work_slots ?? controls * profile.work_slots_per_instance
   const counts = executionInstallObjectCounts(slots, controls, profile.helper_concurrency)
   const sliceText = budget => '# Managed by Crabot: fixed execution capacity.\n[Unit]\nDescription=Crabot execution capacity\nDefaultDependencies=no\n\n[Slice]\nMemoryAccounting=yes\nCPUAccounting=yes\nTasksAccounting=yes\nMemoryMax=' + budget.memory_bytes
     + '\nMemorySwapMax=0\nTasksMax=' + budget.pids + '\nCPUQuota=' + budget.nano_cpus / 10000000 + '%\nCPUQuotaPeriodSec=100ms\n';
@@ -427,6 +432,7 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
     else if (step === 'credentials') { create(state + '/platform-key.json', { version: 1, api_key: randomBytes(32).toString('hex') });create(state + '/uplink-account.json', { version: 1, ...account() }) }
     else if (step === 'configuration') {
       for (const name of ['plans', 'provision-results', 'engine-data', 'uplink-etc', 'uplink-run']) directory(state + '/' + name, name === 'uplink-etc' ? 0o755 : name === 'uplink-run' ? 0o555 : 0o700)
+      if (deployment_mode === 'system') directory(state + '/pool-account-results', 0o700)
       for (const [target, mode] of runtimeDirectories) directory(target, mode)
       const key = JSON.parse(read(state + '/platform-key.json', 1024).toString()).api_key
       create(state + '/daemon.json', daemonConfig(root))
@@ -530,7 +536,7 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
       }
       if (!['start', 'stop', 'restart'].includes(maintenance.operation)) fail('maintenance_unverified')
       const targets = Array.isArray(job?.plan?.items) && job.plan.items.map(item => item.entry?.uid)
-      if (job?.plan?.id !== maintenance.id || job?.plan?.action !== maintenance.operation || !Array.isArray(targets) || targets.length > controls
+      if (job?.plan?.id !== maintenance.id || job?.plan?.action !== maintenance.operation || !Array.isArray(targets) || targets.length > 200
         || !targets.every(uid => Number.isSafeInteger(uid) && uid > 0) || !isDeepStrictEqual(targets, maintenance.targets)) fail('maintenance_unverified')
       return targets
     }
@@ -835,6 +841,18 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
       const groups = await run('/usr/bin/getent', ['group'])
       if (groups.split('\n').some(row => row.startsWith(accountName + ':'))) fail('account_conflict')
     }, apply, verify: async (step, original) => { stage = step;assert();if (!isDeepStrictEqual(await observe(step), original)) fail();assert() } }, assert)
+    if (deployment_mode === 'system' && !recoverInstances) {
+      stage = 'pool_preparation';assert()
+      const [{ ExecutionSlotPoolPreparationJournal, prepareInstalledExecutionSlotPools }, { installedExecutionSlotPoolNative }] = await Promise.all([
+        import('../../crabot-core/dist/execution-slot-pool-preparation.js'), import('../../crabot-core/dist/execution-installed-slot-pool-native.js'),
+      ])
+      const poolJournal = new ExecutionSlotPoolPreparationJournal(state + '/pool-preparation.json', profile, binding, assert)
+      const store = new ExecutionPlatformState(state, profile.state_limits, assert)
+      try { await prepareInstalledExecutionSlotPools(poolJournal, profile, binding, store,
+        installedExecutionSlotPoolNative(profile, objects(), poolJournal, assert), assert) }
+      finally { store.close() }
+      assert()
+    }
     owner.release();owner = undefined
     // One explicit infrastructure start, never a business replay or an automatic retry loop.
     stage = 'control_start'

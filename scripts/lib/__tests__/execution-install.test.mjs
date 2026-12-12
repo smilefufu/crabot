@@ -115,6 +115,11 @@ test('image import failures direct administrators to the dedicated engine journa
   assert.match(text, /原派发结果未知/)
   assert.doesNotMatch(text, /private child output/)
 })
+test('pool preparation failures name the original pool records and explicit administrator retry', () => {
+  const text = executionInstallDiagnostic({ install_step: 'pool_preparation', code: 'OUTCOME_UNKNOWN', message: 'private child data' })
+  assert.match(text, /阶段=pool_preparation/);assert.match(text, /pool-preparation\.json/)
+  assert.match(text, /原 SQL/);assert.match(text, /显式重试/);assert.doesNotMatch(text, /private child data/)
+})
 test('uplink verification failures point to the uplink service during install and boot', () => {
   const error = { install_step: 'uplink', install_reason: 'service_unverified' }
   for (const diagnose of [executionInstallDiagnostic, executionBootDiagnostic]) {
