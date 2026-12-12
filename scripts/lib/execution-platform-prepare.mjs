@@ -464,8 +464,8 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
       const deadline = Date.now() + 90000
       if (step === 'server') serverDeadline = deadline
       const facts = await waitForExecutionServiceVerification(async () => {
-        const observed = await serviceFacts(step)
         if (step === 'engine') await verifyEngine()
+        const observed = await serviceFacts(step)
         return observed
       }, () => {
         const current = native.inspectProcess(original.pid)

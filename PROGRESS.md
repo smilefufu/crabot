@@ -243,7 +243,7 @@
 
 | 交付范围 | 当前已验证 | 剩余验收／阻断 |
 | --- | --- | --- |
-| Linux ARM64 system mode | P127 正式包的 Root→Core→Agent→真实 Git MCP；管理员双实例冷建、实际硬限额、额度回收复用、在途断电后独立结算、再次整机重启；最终双 Core idle、工作资源归零 | 最新源码最后合包；历史记录有界回收、200 实例弹性及 system 外部 Worker 禁用／兼容退出未完成 |
+| Linux ARM64 system mode | P127 正式包的 Root→Core→Agent→真实 Git MCP；管理员双实例冷建、实际硬限额、额度回收复用、在途断电后独立结算、再次整机重启；最终双 Core idle、工作资源归零 | 新池 P128 已封包并独立核完全部成员，首次安装 engine 未核完成、业务未启；冷就绪前采样竞态已局部修复，待新包复验。历史回收、200 实例弹性及旧 Worker 退出仍未完成 |
 | 隔离、文件和桌面 | P125 原位 Write/Read/Edit/Glob/Grep、人类读写读回、兄弟 UID 实际拒绝；有头 Scrapling 页面、本人认证 RFB 查看／键鼠、Chromium 内层保护、兄弟 Git 与持久投递 | 这些是 ARM64 原生结果；不能替代其它架构、OS 或原生应用例外的独立资格 |
 | 后端与故障恢复 | P127 两类持久材料损坏／显式修复；原 Root 生产者暂停后的连接拒绝、旧额度保留、原域退出核实后显式暖恢复及新 Git | 继续核最终发行的受影响失败分支；不得清未知账、自动重做旧业务或放宽健康期限 |
 | 同源码 Linux x64 | [run 48532437798](https://github.com/smilefufu/crabot/actions/runs/48532437798) 已通过 15 步正式安装、管理员双实例、三轮 6 次真实 Git／持久投递、内核限额、归还复用及整机重启；最终双 Core idle／工作资源零 | 原包文件协作 [48541503851](https://github.com/smilefufu/crabot/actions/runs/48541503851)、有头桌面／实际后台键鼠 [48548113634](https://github.com/smilefufu/crabot/actions/runs/48548113634) 已验；实际硬阈值、连接拒绝暖恢复 [48552839964](https://github.com/smilefufu/crabot/actions/runs/48552839964)、两类材料显式修复 [48556445872](https://github.com/smilefufu/crabot/actions/runs/48556445872) 已验；新资源池等改动后仍须最终合包回归，不代表 user mode／200 实例／真人审批完成 |
@@ -266,6 +266,7 @@
 - 开发目录恢复（12 月 13 日）：临时 worktree 定位及 2955 个已提交文件缺失，原因未定；`72b8fbe6` 和索引完整，只按原 blob 补齐缺失字节。代码／文档已移到资格材料目录下 `worktrees/crabot-harness-sandbox`／`worktrees/crabot-docs`，旧路径仅保留兼容别名；编译／关键 23 项复过、原源码摘要匹配。未改应用数据或用户其它 WIP，不新增功能验收；后续从持久目录继续。
 - 前代池来源／同事务额度结算、原生命周期／精确对象收尾及旧 Native／当前 B 组合组件均已实现；固定 B 不释放，原 C 未核退出不归还，无永久几何或 SQL 替身。正式文件 raw 与 parsed 摘要误比已先红后绿，旧空元数据及停用账号旧来源已修正，业务门禁不变。历史实测与失败见[记账](crabot-docs/research/2026-12-13-system-pool-prior-boot-accounting.md)和[原生组合](crabot-docs/research/2026-12-13-system-pool-native-current-stock.md)。
 - 本人有限恢复意图与 Root recover_instance 已接源码：原生命周期／当前库存、Native／B、精确停止对象、同事务 CAS 与域／额度／工作缓存串接，实际 stock 换代不改旧来源。SQL 已确认而发布中断只核原结果，同／新 Root 可收尾；未确认不重发事务。原控制启动器只按确切对象退休，不清新 UID／同 UID 的新租约或工作缓存，停用只清旧占用。新增 26 项，Core 17 文件 564 项、CLI 30 项及编译通过；CLI 补齐池恢复材料路径。真实 SQL／私有记录与组件已验，Native／Engine／部分安装工厂为替身，正式包全链仍待验，不提 PR。[Root 装配及失败边界](crabot-docs/research/2026-12-13-system-pool-root-recovery-integration.md)；此前[有限意图](crabot-docs/research/2026-12-13-system-pool-persistent-settlement.md)。
+- P128 当前 ARM64 原生／后端／Web 与 Work 已实际重建；正式归档 1,738,736,895 B、seal `8f4f6326…bc516`，宿主独立逐成员 33,322 项及 6 ELF 架构通过。现有 VM 首次安装在 engine 派发后未核完成，尚无新池员工业务；原未知保留，显式重试不重发。独立 Dockerd 冷启动元数据变化与实际 callback 先红后绿，已将 engine 就绪检查移至事实采样前，4 文件 121 项通过；原首次完整异常栈不可得，仍须新正式包复验，不将竞态视为已证唯一根因。[材料、失败与边界](crabot-docs/research/2026-12-13-p128-formal-package-and-cold-install.md)。
 
 - Windows 实机前提已解除：CUA 实际观察本人桌面及 cmd 输出 10.0.26300.9974，输入捕获最后核为 0。UTM 官方 exec 当前报 Guest Agent 未运行／未安装，返回码虽为 0 但没有执行成功，不将其计作版本或业务证据。未安装软件、未改安全策略、未重启 VM；本轮未复验 MXC／Node 或真实 Job 工作。记录 `system-slot-pool-registration-20261212/windows-preflight.json`，后续沿原策略修复测试通道，不再要求重复登录。
 
