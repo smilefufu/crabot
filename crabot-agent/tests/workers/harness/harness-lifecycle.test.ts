@@ -1808,15 +1808,60 @@ describe('WorkerHarness.handleStateChange', () => {
     harness.handleStateChange(handle, 'idle', { completionSource: 'builtin_end_turn' })
     await waitUntil(async () => (await harness.getWorkerTurn(worker.worker_id)) !== undefined)
     await waitUntil(() => route.mock.calls.some(([, event]) => event.kind === 'turn_completed'))
+    // 完成回合会结算同化身未投递的无错误 activity，不再另走冷场监督。
+    await waitUntil(async () => {
+      const state = JSON.parse(await fs.readFile(join(workersDir, worker.worker_id, 'native-activity.json'), 'utf8'))
+      return state.notifications
+        .filter((item: { event?: { kind?: string }; consumed_at?: string; has_error?: boolean }) =>
+          item.event?.kind === 'activity_available' && item.has_error !== true)
+        .every((item: { consumed_at?: string }) => typeof item.consumed_at === 'string')
+    })
     consume = true
     nowValue += QUIET_SUPERVISION_MS
     await harness.reconcileNativeActivityOnStartup()
     const activityStore = (harness as unknown as { nativeActivityStore: NativeActivityStore }).nativeActivityStore
     await waitUntil(async () => (await activityStore.pending(worker.worker_id)).length === 0)
 
-    expect(route.mock.calls.map((call) => call[1].kind)).toContain('activity_available')
+    expect(route.mock.calls.map((call) => call[1].kind)).not.toContain('activity_available')
     expect(route.mock.calls.map((call) => call[1].kind)).toContain('turn_completed')
     expect((await harness.getWorkerTurn(worker.worker_id))?.disposition).toEqual({ status: 'pending' })
+  })
+
+  it('turn_completed 后不再对同一段无错误 activity 发冷场监督', async () => {
+    const route = vi.fn(async () => ({ consumed: true }))
+    const { harness, workersDir } = await makeHarness({
+      nativeTrace: [{ ts: '2026-08-20T00:00:00.000Z', kind: 'message', role: 'assistant', summary: '回合内进展' }],
+    }, { onOperationNotification: route })
+    const worker = await harness.spawnWorker(spawnParams())
+    const incarnation = worker.incarnations[0]
+    const handle = {
+      worker_id: worker.worker_id,
+      incarnation_id: incarnation.incarnation_id,
+      seq: incarnation.seq,
+      impl: 'builtin' as const,
+      session_ref: incarnation.session_ref,
+    }
+
+    harness.handleNativeActivity(handle)
+    await waitUntil(async () => {
+      try {
+        return JSON.parse(await fs.readFile(join(workersDir, worker.worker_id, 'native-activity.json'), 'utf8')).notifications[0]?.retry_after_at !== undefined
+      } catch { return false }
+    })
+    expect(route).not.toHaveBeenCalled()
+
+    harness.handleStateChange(handle, 'idle', { completionSource: 'builtin_end_turn' })
+    await waitUntil(() => route.mock.calls.some(([, event]) => event.kind === 'turn_completed'))
+    await waitUntil(async () => {
+      const state = JSON.parse(await fs.readFile(join(workersDir, worker.worker_id, 'native-activity.json'), 'utf8'))
+      return typeof state.notifications.find((item: { event?: { kind?: string } }) => item.event?.kind === 'activity_available')?.consumed_at === 'string'
+    })
+
+    await deliverAfterQuietSupervision(harness, worker.worker_id)
+    await new Promise((resolve) => setTimeout(resolve, 30))
+
+    expect(route.mock.calls.filter(([, event]) => event.kind === 'activity_available')).toEqual([])
+    expect(route.mock.calls.some(([, event]) => event.detail?.quiet_supervision === true)).toBe(false)
   })
 
   it('启动重放旧版数字 offset activity 前原子升级为 durable opaque cursor', async () => {

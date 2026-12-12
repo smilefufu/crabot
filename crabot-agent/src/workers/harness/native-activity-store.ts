@@ -221,6 +221,36 @@ export class NativeActivityStore {
   }
 
   /**
+   * 完成回合已立刻唤醒 Manager 并覆盖同化身进度时，结算尚未投递的无错误
+   * `activity_available`，避免 15 分钟后再发一次冷场监督（spec 验收 #8）。
+   */
+  async consumeQuietPendingForIncarnation(
+    workerId: string,
+    incarnationId: IncarnationId,
+    consumedAt: string,
+  ): Promise<number> {
+    return this.mutex(workerId).run(async () => {
+      const state = await this.read(workerId)
+      let consumed = 0
+      const notifications = state.notifications.map((item) => {
+        if (
+          item.consumed_at !== undefined ||
+          item.incarnation_id !== incarnationId ||
+          item.event.kind !== 'activity_available' ||
+          item.has_error === true
+        ) {
+          return item
+        }
+        consumed += 1
+        return { ...item, consumed_at: consumedAt }
+      })
+      if (consumed === 0) return 0
+      await this.write(workerId, { ...state, notifications })
+      return consumed
+    })
+  }
+
+  /**
    * 启动对账：为尚无 `retry_after_at` 的无错误 pending activity 武装冷场计时，
    * 避免升级后把历史未读立刻当成可投递。
    */

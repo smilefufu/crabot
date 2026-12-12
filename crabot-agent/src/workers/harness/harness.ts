@@ -4607,6 +4607,13 @@ export class WorkerHarness {
     })
     try {
       await this.persistTurnNotification(turn, wake)
+      // turn_completed 已立刻唤醒并覆盖同化身进度；结算未投递的无错误 activity，
+      // 否则 15 分钟冷场监督会对同一物理事实再开一次 episode。
+      await this.nativeActivityStore.consumeQuietPendingForIncarnation(
+        turn.worker_id,
+        turn.incarnation_id,
+        this.deps.now(),
+      )
       void this.deliverNativeActivityNotifications(turn.worker_id).catch((error) => {
         console.error(`[WorkerHarness] native activity notification delivery failed for ${turn.worker_id}:`, error)
       })
