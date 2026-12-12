@@ -27,6 +27,7 @@ function copy(record: ExecutionDomainRecord): ExecutionDomainRecord {
   return { domain_id: record.domain_id, owner: { instance_id: record.owner.instance_id, runtime_id: record.owner.runtime_id }, execution_id: record.execution_id,
     commitment_id: record.commitment_id, sandbox_id: record.sandbox_id, state: record.state, stop_requested: record.stop_requested }
 }
+export { copy as copyExecutionDomainRecord }
 
 /** Ownership metadata only. Evidence must come from the trusted real backend, never an Agent request. */
 export class ExecutionDomainRegistry {
@@ -50,7 +51,9 @@ export class ExecutionDomainRegistry {
 
   register(commitment: ExecutionResourceCommitment): ExecutionDomainRecord {
     this.assertWritable()
-    const record: ExecutionDomainRecord = { domain_id: randomUUID(), owner: { ...commitment.owner },
+    const snapshot = this.ledger.snapshot(), lease = snapshot.leases.find(value => value.kind === 'work' && value.commitment_id === commitment.commitment_id)
+    if (snapshot.pool_baselines.length && (!lease || lease.kind !== 'work')) throw new Error('Original work pool lease is required')
+    const record: ExecutionDomainRecord = { domain_id: lease?.kind === 'work' ? lease.domain_id : randomUUID(), owner: { ...commitment.owner },
       execution_id: commitment.execution_id, commitment_id: commitment.commitment_id,
       sandbox_id: null, state: 'preparing', stop_requested: false }
     const actual = this.requireCommitment(record)
@@ -115,7 +118,13 @@ export class ExecutionDomainRegistry {
     this.assertWritable()
     const record = this.requireRecord(reference)
     if (record.state !== 'stopped') throw new Error('Execution domain exit is not confirmed')
-    try { this.ledger.release(record, 'stopped') }
+    try {
+      const lease = this.ledger.snapshot().leases.find(value => value.kind === 'work' && value.commitment_id === record.commitment_id)
+      if (lease?.kind === 'work') {
+        if (lease.domain_id !== record.domain_id || !sameOwner(lease.owner, record.owner) || lease.execution_id !== record.execution_id) throw new Error('Original work pool domain differs')
+        this.ledger.releaseWorkSlot(lease, 'stopped')
+      } else this.ledger.release(record, 'stopped')
+    }
     catch { this.blocked = true; throw new Error('Execution domain resource return failed; new execution admission is blocked') }
     return copy(record)
   }

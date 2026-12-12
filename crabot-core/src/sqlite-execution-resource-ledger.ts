@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
-import { ExecutionResourceLedger } from './execution-resource-ledger.js'
+import { ExecutionResourceLedger, type ExecutionResourcePoolChange } from './execution-resource-ledger.js'
 import { ExecutionPlatformState, type ExecutionPlatformStateChange } from './execution-platform-state.js'
-import type { ExecutionResourceBaseline, ExecutionResourceCommitment, ExecutionResourceVector, ExecutionResourcePoolBaseline, ExecutionControlPoolLease } from './execution-resource-types.js'
+import type { ExecutionResourceBaseline, ExecutionResourceCommitment, ExecutionResourceVector, ExecutionResourcePoolBaseline, ExecutionControlPoolLease, ExecutionWorkPoolLease } from './execution-resource-types.js'
 import type { ExecutionInstanceProvision, ExecutionPlatformInstance } from './execution-platform-state-types.js'
 import { controlUuid } from './execution-control-protocol.js'
 
@@ -10,7 +10,9 @@ export class SqliteExecutionResourceLedger extends ExecutionResourceLedger {
   private readonly persisted: Map<string, ExecutionResourceCommitment>
   constructor(private readonly store: ExecutionPlatformState, capacity: ExecutionResourceVector,
     instanceLimits: ReadonlyMap<string, ExecutionResourceVector>, baselines: ReadonlyArray<ExecutionResourceBaseline>, poolBaselines: ReadonlyArray<ExecutionResourcePoolBaseline> = [],
-    stageControlCore?: (before: ExecutionControlPoolLease | null, after: ExecutionControlPoolLease | null) => Extract<ExecutionPlatformStateChange, { kind: 'core' }>) {
+    stageControlCore?: (before: ExecutionControlPoolLease | null, after: ExecutionControlPoolLease | null) => Extract<ExecutionPlatformStateChange, { kind: 'core' }>,
+    stageWorkDomain?: (before: ExecutionWorkPoolLease | null, after: ExecutionWorkPoolLease | null,
+      commitment: NonNullable<ExecutionResourcePoolChange['commitment']>) => Extract<ExecutionPlatformStateChange, { kind: 'domain' }>) {
     const instances = store.list('instance')
     if (instances.length !== instanceLimits.size || instances.some(item => !isDeepStrictEqual(item.limit, instanceLimits.get(item.instance_id)))) {
       throw new Error('Execution state instance inventory differs from trusted configuration')
@@ -48,6 +50,15 @@ export class SqliteExecutionResourceLedger extends ExecutionResourceLedger {
         const prior = persisted.get(commitmentId) ?? null
         if (row.before ? !prior : prior !== null) throw new Error('Original pool commitment changed')
         changes.push({ kind: 'commitment', key: commitmentId, before: prior, after: row.after })
+      }
+      if (stageWorkDomain && lease.kind === 'work') {
+        if (!row) throw new Error('Original work pool commitment transaction is missing')
+        const domain = stageWorkDomain(structuredClone(change.before) as ExecutionWorkPoolLease | null,
+          structuredClone(change.after) as ExecutionWorkPoolLease | null, structuredClone(row))
+        if (!domain || domain.kind !== 'domain' || domain.key !== lease.domain_id || !domain.after
+          || domain.after.domain_id !== lease.domain_id || domain.after.commitment_id !== lease.commitment_id
+          || domain.after.execution_id !== lease.execution_id || !isDeepStrictEqual(domain.after.owner, lease.owner)) throw new Error('Original work domain transaction is not verified')
+        changes.push(domain)
       }
       store.commit(changes)
       if (row && commitmentId) {

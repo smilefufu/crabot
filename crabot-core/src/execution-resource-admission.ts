@@ -20,7 +20,7 @@ export class ExecutionResourceAdmission {
   private scheduled = false
   private closed = false
 
-  constructor(private readonly ledger: ExecutionResourceLedger, private readonly maxPending: number, private readonly maxPendingPerInstance: number) {
+  constructor(private readonly allocator: Pick<ExecutionResourceLedger, 'reserve'>, private readonly maxPending: number, private readonly maxPendingPerInstance: number) {
     if (![maxPending, maxPendingPerInstance].every(value => Number.isSafeInteger(value) && value > 0)) {
       throw new Error('Resource admission requires finite queue limits')
     }
@@ -82,7 +82,7 @@ export class ExecutionResourceAdmission {
         const request = this.queues.get(instance)?.[0]
         if (!request) continue
         try {
-          const result = this.ledger.reserve(request.owner, request.execution_id, request.resources)
+          const result = this.allocator.reserve(request.owner, request.execution_id, request.resources)
           if (result.status === 'capacity_wait') continue
           this.finish(request, undefined, result.commitment)
           // Persist the next turn even when only one grant fits this round.

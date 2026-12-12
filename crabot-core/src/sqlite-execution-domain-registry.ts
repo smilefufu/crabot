@@ -14,7 +14,14 @@ export class SqliteExecutionDomainRegistry extends ExecutionDomainRegistry {
   constructor(private readonly store: ExecutionPlatformState, private readonly rootLedger: ExecutionResourceLedger) {
     const domains = store.list('domain'), persisted = new Map(domains.map(record => [record.domain_id, record]))
     super(rootLedger, (_snapshot, changed) => {
-      store.commit([{ kind: 'domain', key: changed.domain_id, before: persisted.get(changed.domain_id) ?? null, after: changed }])
+      const original = persisted.get(changed.domain_id) ?? null
+      const lease = rootLedger.snapshot().leases.find(value => value.kind === 'work' && value.commitment_id === changed.commitment_id)
+      if (!original && lease?.kind === 'work') {
+        store.assertAvailable()
+        if (lease.domain_id !== changed.domain_id || changed.state !== 'preparing' || changed.sandbox_id !== null || changed.stop_requested
+          || !isDeepStrictEqual(lease.owner, changed.owner) || lease.execution_id !== changed.execution_id
+          || !isDeepStrictEqual(store.read('domain', changed.domain_id), changed)) throw new Error('Original atomic work domain is not confirmed')
+      } else store.commit([{ kind: 'domain', key: changed.domain_id, before: original, after: changed }])
       persisted.set(changed.domain_id, structuredClone(changed))
       return true
     }, { version: 1, domains })

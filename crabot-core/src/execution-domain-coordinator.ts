@@ -98,10 +98,12 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
         if(this.ledger.persistenceBlocked||this.domains.persistenceBlocked)throw new ExecutionControlError('SERVICE_UNAVAILABLE')
         throw new ExecutionControlError('CAPACITY_WAIT')
       }
-      this.current(context)
+      const pooled = this.ledger.snapshot().leases.some(lease => lease.kind === 'work' && lease.commitment_id === commitment!.commitment_id)
+      if (!pooled) this.current(context)
       registerAttempted=true
       creation.record=this.domains.register(commitment)
       this.createdRequests.set(request,creation.record)
+      this.current(context)
       this.ledger.commit(commitment)
       await this.assertWorkAllowed(context);this.current(context)
       const sandbox=await plan.create(creation.record,id=>{
