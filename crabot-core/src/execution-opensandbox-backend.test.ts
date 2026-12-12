@@ -4,6 +4,7 @@ import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ExecutionOpenSandboxBackend, type OpenSandboxResources } from './execution-opensandbox-backend.js'
+import type { ExecutionResourceAllocator } from './execution-resource-admission.js'
 import { ExecutionBridgeClient } from './execution-bridge-client.js'
 import { PrivateExecutionJournal } from './private-execution-journal.js'
 import { OpenSandboxCreationJournal } from './execution-opensandbox-creation.js'
@@ -59,6 +60,17 @@ function fixture(receiptBound=false) {
 }
 
 describe.skipIf(process.platform==='win32')('trusted OpenSandbox lifecycle assembly',()=>{
+  it('keeps the Root allocation capability in memory and out of persisted plans and workload requests',async()=>{
+    const f=fixture(),allocator:ExecutionResourceAllocator={reserve:vi.fn(()=>({status:'capacity_wait',scope:'platform'}))}
+    Object.assign(f.prepared,{allocator})
+    const prepared=await f.backend.prepare(f.context,f.request)
+    expect(prepared.allocator).toBe(allocator)
+    await f.create()
+    const saved=JSON.parse(fs.readFileSync(path.join(f.directory,'domain-'+f.record.domain_id+'.json'),'utf8'))
+    expect(saved).not.toHaveProperty('allocator');expect(f.platform.createSandbox.mock.calls[0][0]).not.toHaveProperty('allocator')
+    expect(allocator.reserve).not.toHaveBeenCalled()
+  })
+
   it('certifies a boot-retained object only from the original completed creation',()=>{
     const f=fixture(true),boot='b0000000-0000-4000-8000-000000000002'
     f.persist()

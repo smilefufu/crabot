@@ -1,0 +1,187 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { createHash } from 'node:crypto'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createLinuxExecutionServices } from './execution-linux-service.js'
+import { ExecutionPlatformState } from './execution-platform-state.js'
+import type { LinuxExecutionResourcePoolSlot } from './execution-control-pool-types.js'
+import type { ExecutionStartupControl } from './execution-startup-control.js'
+import type { ExecutionControlDispatch } from './execution-control-dispatch.js'
+
+// Real SQL, both pool owners, launcher record validation and startup/coordinator.
+// Root/file ownership, NSS, network, Native park and unused backend/sockets are seams.
+const captured=vi.hoisted(()=>({startup:null as ExecutionStartupControl|null,dispatch:null as ExecutionControlDispatch|null,
+  supervisor:vi.fn(),resources:vi.fn(),park:vi.fn(),fresh:vi.fn(),close:vi.fn()}))
+vi.mock('./execution-linux-network.js',()=>({LinuxExecutionManagementNetwork:class{
+  verifyControl(){return true} verifyBackend(){return true} verifyUplink(){return true}
+}}))
+vi.mock('./execution-linux-resource-supervisor.js',()=>({LinuxExecutionResourceSupervisor:class{
+  constructor(...args:unknown[]){captured.supervisor(...args)}
+  runControlPool=captured.park
+  verifyControlPoolParked=captured.fresh
+}}))
+vi.mock('./execution-linux-object-capacity.js',()=>({LinuxExecutionObjectCapacity:class{async verifyProtection(){}}}))
+vi.mock('./execution-opensandbox-client.js',()=>({ExecutionOpenSandboxClient:class{close=captured.close}}))
+vi.mock('./execution-linux-resources.js',()=>({LinuxExecutionResources:class{constructor(...args:unknown[]){captured.resources(...args)}}}))
+vi.mock('./execution-opensandbox-backend.js',()=>({ExecutionOpenSandboxBackend:class{close=captured.close}}))
+vi.mock('./execution-control-server.js',()=>({ExecutionControlServer:class{
+  constructor(_generation:unknown,_authority:unknown,_native:unknown,dispatch:ExecutionControlDispatch){captured.dispatch=dispatch}
+}}))
+vi.mock('./execution-startup-server.js',()=>({ExecutionStartupServer:class{
+  constructor(_generation:unknown,startup:ExecutionStartupControl){captured.startup=startup}
+}}))
+const directories:string[]=[],mib=1048576,uuid=(n:number)=>'40000000-0000-4000-8000-'+String(n).padStart(12,'0')
+afterEach(()=>{
+  vi.restoreAllMocks();vi.clearAllMocks();captured.startup=null;captured.dispatch=null
+  for(const dir of directories.splice(0))fs.rmSync(dir,{recursive:true,force:true})
+})
+function fixture(controlCount=1){
+  const state=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'crabot-root-pool-')));directories.push(state);fs.chmodSync(state,0o700)
+  const lstat=fs.lstatSync,fstat=fs.fstatSync
+  vi.spyOn(process,'platform','get').mockReturnValue('linux');vi.spyOn(process,'getuid').mockReturnValue(0)
+  vi.spyOn(fs,'lstatSync').mockImplementation(((...args:Parameters<typeof fs.lstatSync>)=>Object.assign(lstat(...args)!,{uid:0})) as typeof fs.lstatSync)
+  vi.spyOn(fs,'fstatSync').mockImplementation(((...args:Parameters<typeof fs.fstatSync>)=>Object.assign(fstat(...args),{uid:0})) as typeof fs.fstatSync)
+  const accounts=[1,2,3].map(n=>({uid:62000+n,gid:62000+n,user:'qa'+n,home:'/home/qa'+n,data_dir:'/home/qa'+n+'/.crabot/data-'+n*100,
+    port_offset:n*100,enabled:true,autostart:false}))
+  const instance=(n:number)=>createHash('sha256').update(String(accounts[n-1].uid)+'\0'+accounts[n-1].data_dir).digest('hex')
+  const roles=[...Array.from({length:controlCount},()=> 'control'),...Array.from({length:controlCount+1},()=> 'work')]
+  const positions:LinuxExecutionResourcePoolSlot[]=roles.map((kind,i)=>({
+    baseline:{baseline_id:uuid(10+i),pool_id:uuid(kind==='control'?1:5),slot_id:kind==='control'?i+1:i-controlCount+1,kind:kind as 'control'|'work',
+      resources:{memory_bytes:(kind==='control'?128:32)*mib,pids:kind==='control'?4:2},commitment_resources:{memory_bytes:(kind==='control'?896:64)*mib,pids:kind==='control'?252:16}},
+    parent:{parent:'crabot-slot'+i+'.slice',cgroup_path:'/crabot.slice/crabot-slot'+i+'.slice',memory_bytes:(kind==='control'?128:32)*mib,pids:kind==='control'?4:2,nano_cpus:1000000000},
+    identity:{boot_id:uuid(2),cgroup_inode:String(100+i),invocation_id:'a'.repeat(32)}}))
+  const limits=new Map(accounts.map((_,i)=>[instance(i+1),{memory_bytes:2048*mib,pids:512}]))
+  const profile={database_bytes:1048576,journal_bytes:2097152,record_bytes:16384,records:200,transaction_bytes:262144,transaction_records:20,cache_bytes:65536,busy_ms:20}
+  ExecutionPlatformState.initialize(state,profile,[
+    ...[...limits].map(([instance_id,limit])=>({kind:'instance' as const,key:instance_id,before:null,after:{instance_id,limit}})),
+    ...positions.flatMap(slot=>[{kind:'pool_baseline' as const,key:slot.baseline.baseline_id,before:null,after:slot.baseline},
+      {kind:'pool_slot' as const,key:slot.baseline.baseline_id,before:null,after:slot}]),
+  ],()=>{})
+  const configuration={state,plans:state,boot_id:uuid(2),deployment_mode:'system' as const,programs:{node:'/opt/crabot/node',controller:'/opt/crabot/controller.js',core:'/opt/crabot/core.js'},
+    capacity:{memory_bytes:3072*mib,pids:1024},instance_limits:limits,baselines:[],controls:[],work_slots:[],slot_pool:{slots:positions,core_wait_ms:10},
+    state_limits:profile,helper:{},platform:{port:18011},resources:{installation:{},inventory:{account:()=>undefined,profile:()=>undefined}},
+    admission:{total:8,per_instance:2,wait_ms:100},wire:{control:{},startup:{}}} as unknown as Parameters<typeof createLinuxExecutionServices>[0]
+  const peer={pid:900,parent:1,owner:'0',started:'root-cli',executable:'/usr/bin/cli'},root={...peer,pid:process.pid,started:'root-service'}
+  const registry={read:vi.fn(()=>accounts),verifyAccount:vi.fn(account=>account)},assertOwner=vi.fn()
+  const dependencies={installedCoreId:'f'.repeat(64),native:{inspectProcess:(pid:number)=>pid===process.pid?root:peer,inspectProcessArguments:()=>[],inspectPeer:()=>peer},
+    registry,qualifyControl:async()=>true,qualifyInstallation:async()=>false,assertAvailable:vi.fn(),
+    checkPolicy:async()=>({state:'not_ready',reason_codes:['BACKEND_UNAVAILABLE']}),
+    network:{anchor:{...root,pid:1400},backend:()=>null}} as unknown as Parameters<typeof createLinuxExecutionServices>[1]
+  captured.park.mockImplementation(async lease=>({state:'parked',lease_id:lease.lease_id}));captured.fresh.mockResolvedValue(undefined)
+  const rows=(kind:Parameters<ExecutionPlatformState['list']>[0])=>{
+    const store=new ExecutionPlatformState(state,profile,assertOwner,true)
+    try{return store.list(kind)}finally{store.close()}
+  }
+  const update=(mutate:(store:ExecutionPlatformState)=>void)=>{const store=new ExecutionPlatformState(state,profile,assertOwner);try{mutate(store)}finally{store.close()}}
+  return {state,accounts,instance,positions,configuration,dependencies,registry,rows,update,
+    open:()=>createLinuxExecutionServices(configuration,dependencies,uuid(3),assertOwner),
+    call:(uid:number,method:'get_core'|'start_core'|'stop_core'='get_core')=>captured.startup!.call({uid:0,instance_id:null,peer,isCurrent:()=>true},
+      {version:1,id:1,generation:uuid(3),method,uid})}
+}
+
+describe.skipIf(process.platform==='win32')('actual Root pool composition with explicit OS/backend seams',()=>{
+  it('queries registered accounts without allocating a control slot, Core or work domain',async()=>{
+    const f=fixture(),service=await f.open()
+    try{
+      for(const a of f.accounts)await expect(f.call(a.uid)).resolves.toMatchObject({phase:'idle',startup_id:null,work_settled:true})
+      expect(f.rows('core')).toEqual([]);expect(f.rows('pool_lease')).toEqual([]);expect(f.rows('domain')).toEqual([])
+      expect(captured.supervisor.mock.calls[0][6].slots).toEqual([f.positions[0]])
+      expect(captured.resources.mock.calls[0][6]).toBeDefined();expect(captured.park).not.toHaveBeenCalled()
+    }finally{await service.close()}
+  })
+
+  it('retains original control C after a failed qualified start and only returns it after park plus fresh proof',async()=>{
+    const f=fixture(),service=await f.open()
+    try{
+      await expect(f.call(62001,'start_core')).rejects.toThrow('NOT_READY')
+      const first=f.rows('pool_lease')[0]
+      expect(first).toMatchObject({kind:'control',uid:62001,instance_id:f.instance(1),state:'unknown'})
+      expect(f.rows('core')[0]).toMatchObject({phase:'idle',uid:62001})
+      await expect(f.call(62002,'start_core')).rejects.toThrow('CAPACITY_WAIT')
+      await expect(f.call(62001,'stop_core')).resolves.toMatchObject({phase:'idle',work_settled:true})
+      expect(captured.park).toHaveBeenCalledWith(expect.objectContaining({lease_id:'lease_id' in first?first.lease_id:''}),'park_control')
+      expect(captured.fresh).toHaveBeenCalledOnce();expect(f.rows('pool_lease')).toEqual([])
+      await expect(f.call(62002,'start_core')).rejects.toThrow('NOT_READY')
+      expect(f.rows('pool_lease')[0]).toMatchObject({kind:'control',uid:62002,baseline_id:f.positions[0].baseline.baseline_id})
+    }finally{await service.close()}
+  })
+
+  it('allows Root to settle the original stopped Core of a disabled account',async()=>{
+    const f=fixture(),service=await f.open()
+    try{
+      await expect(f.call(62001,'start_core')).rejects.toThrow('NOT_READY');f.accounts[0].enabled=false
+      await expect(f.call(62001,'stop_core')).resolves.toMatchObject({phase:'idle',work_settled:true})
+      expect(f.rows('pool_lease')).toEqual([])
+      await expect(f.call(62001,'start_core')).rejects.toThrow('NOT_READY')
+    }finally{await service.close()}
+  })
+
+  it('refuses control C return on missing fresh park proof and preserves all original SQL rows',async()=>{
+    const f=fixture(),service=await f.open()
+    try{
+      await expect(f.call(62001,'start_core')).rejects.toThrow('NOT_READY');const before=f.rows('pool_lease')
+      captured.fresh.mockRejectedValueOnce(new Error('Original Native floor is unknown'))
+      await expect(f.call(62001,'stop_core')).rejects.toThrow()
+      expect(f.rows('pool_lease')).toEqual(before);expect(f.rows('core')[0]).toMatchObject({phase:'idle',uid:62001})
+    }finally{await service.close()}
+  })
+
+  it('does not reserve business work from a supplied owner without an original running Core',async()=>{
+    const f=fixture(),service=await f.open()
+    try{
+      const allocator=captured.resources.mock.calls[0][6]
+      expect(()=>allocator.reserve({instance_id:f.instance(1),runtime_id:'invented'},'work',{memory_bytes:mib,pids:1})).toThrow('STALE_INSTANCE')
+      expect(f.rows('pool_lease')).toEqual([]);expect(f.rows('domain')).toEqual([])
+    }finally{await service.close()}
+  })
+
+  it('preserves an invalid held Core on reload while another fixed position can serve its own account',async()=>{
+    const f=fixture(2),first=await f.open()
+    await expect(f.call(62001,'start_core')).rejects.toThrow('NOT_READY');await first.close()
+    const held=f.rows('pool_lease')[0]
+    f.update(store=>{
+      const before=store.read('core',f.positions[0].baseline.baseline_id)!
+      store.commit([{kind:'core',key:before.baseline_id,before,after:{...before,uid:62003}}])
+    })
+    const service=await f.open()
+    try{
+      await expect(f.call(62001)).rejects.toThrow('NOT_READY')
+      expect(service.unavailable_instances).toContainEqual({uid:62001,reason_code:'CONTROL_UNVERIFIED'})
+      await expect(f.call(62002)).resolves.toMatchObject({phase:'idle',work_settled:true})
+      await expect(f.call(62002,'start_core')).rejects.toThrow('NOT_READY')
+      expect(f.rows('pool_lease')).toHaveLength(2);expect(f.rows('pool_lease')).toContainEqual(held)
+      expect(f.rows('pool_lease').some(row=>'uid' in row&&row.uid===62002)).toBe(true)
+    }finally{await service.close()}
+  })
+
+  it('reports an original account binding mismatch without clearing its charged position',async()=>{
+    const f=fixture(),service=await f.open()
+    try{
+      await expect(f.call(62001,'start_core')).rejects.toThrow('NOT_READY');const before=f.rows('pool_lease')
+      f.accounts[0].gid++
+      await expect(f.call(62001)).rejects.toThrow('NOT_READY')
+      expect(service.unavailable_instances).toContainEqual({uid:62001,reason_code:'OWNER_UNVERIFIED'})
+      expect(f.rows('pool_lease')).toEqual(before)
+    }finally{await service.close()}
+  })
+
+  it('propagates shared registry failure without converting it into a per-position diagnostic',async()=>{
+    const f=fixture(),service=await f.open()
+    try{
+      f.registry.read.mockImplementation(()=>{throw new Error('shared registry unavailable')})
+      await expect(f.call(62001)).rejects.toThrow('shared registry unavailable')
+      expect(service.unavailable_instances).toEqual([]);expect(f.rows('pool_lease')).toEqual([])
+    }finally{await service.close()}
+  })
+
+  it.each(['legacy_budget','wrong_boot','work_count','user','legacy_lifecycle'] as const)('rejects mixed or unqualified %s composition before a new pool owner',async issue=>{
+    const f=fixture()
+    if(issue==='legacy_budget')f.configuration.baselines=[{baseline_id:uuid(99),instance_id:f.instance(1),resources:{memory_bytes:mib,pids:1}}]
+    if(issue==='wrong_boot')f.configuration.slot_pool!.slots[0].identity.boot_id=uuid(4)
+    if(issue==='work_count')f.configuration.slot_pool!.slots=f.positions.slice(0,2)
+    if(issue==='user')f.configuration.deployment_mode='user'
+    if(issue==='legacy_lifecycle')f.dependencies.provisioning={} as NonNullable<typeof f.dependencies.provisioning>
+    await expect(f.open()).rejects.toThrow('NOT_READY');expect(f.rows('pool_lease')).toEqual([])
+  })
+})

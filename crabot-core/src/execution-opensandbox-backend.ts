@@ -2,6 +2,7 @@ import path from 'node:path'
 import type { ExecutionControlContext } from './execution-control-dispatch.js'
 import type { ExecutionControlCreateRequest, ExecutionControlOutput } from './execution-control-types.js'
 import type { ExecutionDomainBackend, PreparedExecutionDomain } from './execution-domain-coordinator.js'
+import type { ExecutionResourceAllocator } from './execution-resource-admission.js'
 import type { ExecutionDomainEvidence, ExecutionDomainRecord } from './execution-domain-types.js'
 import type { ExecutionResourceVector } from './execution-resource-types.js'
 import type { OpenSandboxCreationBinding, OpenSandboxCreationRecord, OpenSandboxExecutionPlan } from './execution-opensandbox-types.js'
@@ -13,6 +14,7 @@ import { controlErrorCode, controlUuid, ExecutionControlError } from './executio
 
 export interface PreparedOpenSandboxResources {
   resources:ExecutionResourceVector
+  allocator?:ExecutionResourceAllocator
   plan(record:ExecutionDomainRecord):OpenSandboxExecutionPlan
   materialize(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<void>
   preparationSettled():boolean
@@ -70,7 +72,7 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
     this.assertOpen()
     const prepared=await this.resources.prepare(context,request)
     const expected={...prepared.resources}
-    return {resources:expected,releasePreparation:()=>prepared.releasePreparation(),create:async(record,remember,begin)=>{
+    return {resources:expected,...(prepared.allocator?{allocator:prepared.allocator}:{}),releasePreparation:()=>prepared.releasePreparation(),create:async(record,remember,begin)=>{
       this.assertOpen()
       if(!context.isCurrent())throw new ExecutionControlError('STALE_INSTANCE')
       if(this.creations.has(record.domain_id))throw new ExecutionControlError('OUTCOME_UNKNOWN')

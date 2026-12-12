@@ -5,12 +5,14 @@ import type { ExecutionResourceCommitment, ExecutionResourceVector } from './exe
 import type { ExecutionResourceLedger } from './execution-resource-ledger.js'
 import type { ExecutionDomainRegistry } from './execution-domain-registry.js'
 import { ExecutionResourceAdmission } from './execution-resource-admission.js'
+import type { ExecutionResourceAllocator } from './execution-resource-admission.js'
 import { managedCodexWorkerPrefix } from 'crabot-shared/dist/agent-managed-codex-session.js'
 import { ExecutionControlError } from './execution-control-protocol.js'
 
 /** Private factory plan, built from verified root policy. Never supplied by the IPC caller. */
 export interface PreparedExecutionDomain {
   resources: ExecutionResourceVector
+  allocator?: ExecutionResourceAllocator
   create(record: ExecutionDomainRecord, remember: (sandbox_id:string)=>ExecutionDomainRecord, begin:()=>void): Promise<string>
   releasePreparation(): void
 }
@@ -92,7 +94,7 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
       await this.assertWorkAllowed(context)
       plan=await this.backend.prepare(context,request);this.current(context)
       if(![plan.resources.memory_bytes,plan.resources.pids].every(value=>Number.isSafeInteger(value)&&value>0))throw new ExecutionControlError('NOT_READY')
-      try {commitment=await this.admission.acquire(context.owner,request.execution_id,plan.resources,this.waitMs,creation.abort.signal)}
+      try {commitment=await this.admission.acquire(context.owner,request.execution_id,plan.resources,this.waitMs,creation.abort.signal,plan.allocator)}
       catch {
         this.current(context)
         if(this.ledger.persistenceBlocked||this.domains.persistenceBlocked)throw new ExecutionControlError('SERVICE_UNAVAILABLE')

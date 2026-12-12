@@ -86,6 +86,7 @@ function fixture(resolveProvider?: LinuxExecutionProviderResolver, pooled = fals
   const slots={snapshot:()=>({version:1,slots:[structuredClone(slot)]}),claim,poolAllocation,poolSlots:()=>pooled?[structuredClone(physical)]:[],persistenceBlocked:false} as unknown as LinuxExecutionSlots
   const activate=vi.fn(async()=>({state:'active'}))
   const supervisor={run:activate,persistenceBlocked:false} as unknown as LinuxExecutionResourceSupervisor
+  const allocator={reserve:vi.fn(()=>({status:'capacity_wait' as const,scope:'platform' as const}))}
   const account={ uid: 62001, gid: 62001,
       taskWorkspacesRoot: '/owner/workspaces', workerRuntimeRoot: '/owner/agent/worker-runtime',
       workspaces: new Map([['default', { path: '/volume/work', volume: '/volume', max_bytes: 16 * memory, max_inodes: 128 }]]) }
@@ -93,14 +94,14 @@ function fixture(resolveProvider?: LinuxExecutionProviderResolver, pooled = fals
     account: () => pooled?account:{...account,parent:{parent:'crabot-a.slice',cgroup_path:group,memory_bytes:16*memory,pids:64,nano_cpus:1000000000}},
     profile: () => ({ work: { memory_bytes: memory, pids: 16, nano_cpus: 250000000 }, auxiliary: { memory_bytes: memory, pids: 16, nano_cpus: 250000000 },
       disk_bytes: memory, runtime_bytes: memory }),
-  }, {} as ExecutionOpenSandboxClient, { inspectPeer: () => null, inspectProcess: () => null },slots,supervisor)
+  }, {} as ExecutionOpenSandboxClient, { inspectPeer: () => null, inspectProcess: () => null },slots,supervisor,pooled?allocator:undefined)
   const context: ExecutionControlContext = { uid: 62001, peer: { pid: 10, parent: 1, owner: '62001', started: 'boot:start', executable: '/opt/node' },
     owner: { instance_id: 'a', runtime_id: 'one' }, connection_id: 'one', isCurrent: () => true }
   const request: ExecutionControlCreateRequest = { version: 1, id: 1, generation: 'a0000000-0000-4000-8000-000000000001',
     method: 'create_domain', execution_id: 'work', profile_id: 'fixture', workspace_id: 'default' }
   const record: ExecutionDomainRecord = { domain_id: 'b0000000-0000-4000-8000-000000000001', owner: context.owner,
     execution_id: 'work', commitment_id: 'held', sandbox_id: null, state: 'preparing', stop_requested: false }
-  return { resources, context, request, record, slot, claim, activate, poolAllocation, physical, account, files, slots,
+  return { resources, context, request, record, slot, claim, activate, poolAllocation, physical, account, files, slots,allocator,
     admit:(value=true)=>{admitted=value},commandStarted,finish:(error:Error)=>finish(error) }
 }
 
@@ -111,6 +112,20 @@ const providerDomain = (request: ExecutionControlCreateRequest): ExecutionContro
 })
 
 describe('Linux preparation producer settlement', () => {
+  it('binds a pool allocator to the original request and refuses a disconnected, changed or released preparation before Root reserve', async()=>{
+    const f=fixture(undefined,true),prepared=await f.resources.prepare(f.context,f.request),resources={memory_bytes:2097152,pids:32}
+    expect(prepared.allocator!.reserve(f.record.owner,'work',resources).status).toBe('capacity_wait')
+    expect(f.allocator.reserve).toHaveBeenCalledOnce()
+    expect(()=>prepared.allocator!.reserve({...f.record.owner,runtime_id:'new'},'work',resources)).toThrow('UNAUTHORIZED')
+    expect(()=>prepared.allocator!.reserve(f.record.owner,'different',resources)).toThrow('UNAUTHORIZED')
+    expect(()=>prepared.allocator!.reserve(f.record.owner,'work',{...resources,pids:1})).toThrow('UNAUTHORIZED')
+    f.context.isCurrent=()=>false
+    expect(()=>prepared.allocator!.reserve(f.record.owner,'work',resources)).toThrow('STALE_INSTANCE')
+    f.context.isCurrent=()=>true;prepared.releasePreparation()
+    expect(()=>prepared.allocator!.reserve(f.record.owner,'work',resources)).toThrow('STALE_INSTANCE')
+    expect(f.allocator.reserve).toHaveBeenCalledOnce()
+  })
+
   it('does not occupy a shared pool position during prepare, and plans only the original committed allocation', async () => {
     const f=fixture(undefined,true),first=await f.resources.prepare(f.context,f.request)
     const second=await f.resources.prepare(f.context,{...f.request,execution_id:'second'})

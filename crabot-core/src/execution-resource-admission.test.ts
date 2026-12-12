@@ -14,6 +14,22 @@ function setup(capacity = 100, queueLimit = 1000, perInstance = 1000, instances 
 afterEach(() => vi.useRealTimers())
 
 describe('resource-based parallel admission', () => {
+  it('revalidates the original per-request allocator only when its fair turn arrives, without borrowing the default authority',async()=>{
+    const {ledger,queue,get}=setup(),blocker=await get('a','blocker')
+    let current=true
+    const reserve=vi.fn((owner,execution,amount)=>{
+      if(!current)throw new Error('Original Core disconnected')
+      return ledger.reserve(owner,execution,amount)
+    })
+    const waiting=queue.acquire(owner('a'),'old',resources(),10000,undefined,{reserve})
+    const refused=expect(waiting).rejects.toThrow('Original Core disconnected')
+    const sibling=get('b','sibling')
+    await Promise.resolve();expect(ledger.snapshot().commitments).toHaveLength(1)
+    current=false;ledger.release(blocker,'not_dispatched');queue.notifyCapacityChanged()
+    await refused;expect((await sibling).execution_id).toBe('sibling')
+    expect(ledger.snapshot().commitments.map(c=>c.execution_id)).toEqual(['sibling']);queue.close()
+  })
+
   it('allows parallel work with resources and retains a finite wait when exhausted', async () => {
     const { ledger, queue, get } = setup(300)
     const [one, two, three] = await Promise.all([get('a','one'),get('a','two'),get('b','three')])

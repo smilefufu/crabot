@@ -8,6 +8,11 @@ export interface LinuxExecutionResourcePoolSlot {
   parent: ExecutionBackendRoleLimit
   identity: LinuxExecutionResourceIdentity
 }
+/** Canonical fields: protocol-execution-control §1.7. Root-only service composition. */
+export interface LinuxExecutionSlotPoolConfiguration {
+  slots: ReadonlyArray<LinuxExecutionResourcePoolSlot>
+  core_wait_ms: number
+}
 export interface LinuxExecutionControlPoolSlot extends LinuxExecutionResourcePoolSlot {}
 export interface LinuxExecutionControlPoolRequest {
   version: 1

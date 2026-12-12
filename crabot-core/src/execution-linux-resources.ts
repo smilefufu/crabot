@@ -16,6 +16,7 @@ import { LinuxExecutionObserver, linuxExecutionDomainLimit, type LinuxExecutionM
 import { controlUuid, ExecutionControlError, profileUsesPrivateWorkerRuntime, profileUsesTaskWorkspace } from './execution-control-protocol.js'
 import { LinuxExecutionSlots } from './execution-linux-slots.js'
 import { LinuxExecutionResourceSupervisor } from './execution-linux-resource-supervisor.js'
+import type { ExecutionResourceAllocator } from './execution-resource-admission.js'
 import type { LinuxExecutionControlBudget } from './execution-managed-core-types.js'
 import { executionSystemdDirectory, executionShutdownConfig, executionShutdownDropIn,
   hasExecutionShutdownOrdering } from './execution-systemd-shutdown.js'
@@ -137,9 +138,10 @@ export class LinuxExecutionResources implements OpenSandboxResources {
   private readonly preparationScopes=new Map<string,PreparationScope>()
   constructor(private readonly installation:FixedLinuxInstallation,private readonly inventory:LinuxExecutionInventory,
     private readonly platform:ExecutionOpenSandboxClient,native:NativeInspector,private readonly slots:LinuxExecutionSlots,
-    private readonly supervisor:LinuxExecutionResourceSupervisor) {
+    private readonly supervisor:LinuxExecutionResourceSupervisor,private readonly poolAllocator?:ExecutionResourceAllocator) {
     this.root();protectedDirectory(installation.runtime_directory)
     if(!slots||!supervisor)throw new ExecutionControlError('NOT_READY')
+    if((slots.poolSlots?.().length??0)>0&&!poolAllocator)throw new ExecutionControlError('NOT_READY')
     if(!/^sha256:[a-f0-9]{64}$/.test(installation.image)||!['arm64','amd64'].includes(installation.arch))throw new Error('Unqualified fixed workload image')
     if(Buffer.byteLength(path.join(installation.runtime_directory,'0'.repeat(36),'io/channel/control.sock'))>107)throw new Error('Execution socket directory exceeds Linux address limit')
     this.observer=new LinuxExecutionObserver(platform,native,(record,plan,role)=>this.mounts(record,plan,role),(record,plan)=>this.verifyStorage(record,plan),installation.arch)
@@ -230,7 +232,14 @@ export class LinuxExecutionResources implements OpenSandboxResources {
       return assigned
     }
     const scope:PreparationScope={pending:0,uncertain:false}
-    return {resources:{memory_bytes:work.memory_bytes+auxiliary.memory_bytes,pids:work.pids+auxiliary.pids},
+    const allocator:ExecutionResourceAllocator|undefined=pool.length?{reserve:(requestedOwner,requestedExecution,resources)=>{
+        this.root()
+        if(released||!context.isCurrent())throw new ExecutionControlError('STALE_INSTANCE')
+        if(requestedOwner.instance_id!==owner.instance_id||requestedOwner.runtime_id!==owner.runtime_id||requestedExecution!==execution
+          ||resources.memory_bytes!==aggregate.memory_bytes||resources.pids!==aggregate.pids)throw new ExecutionControlError('UNAUTHORIZED')
+        return this.poolAllocator!.reserve({...owner},execution,{...resources})
+      }}:undefined
+    return {resources:{memory_bytes:work.memory_bytes+auxiliary.memory_bytes,pids:work.pids+auxiliary.pids},...(allocator?{allocator}:{}),
       preparationSettled:()=>scope.pending===0&&!scope.uncertain&&[...anchorTargets].every(linuxExecutionWorkspaceAnchorSettled),
       releasePreparation:()=>{if(!released){released=true;if(slot)this.reservations.delete(slot.baseline_id)}},plan:record=>{
       const slot=originalSlot(record)

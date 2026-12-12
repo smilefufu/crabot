@@ -1,10 +1,14 @@
 import { ExecutionResourceLedger } from './execution-resource-ledger.js'
 import type { ExecutionResourceCommitment, ExecutionResourceOwner, ExecutionResourceVector } from './execution-resource-types.js'
 
+/** Root-private in-memory capability. Never a client-supplied function or serialized plan field. */
+export type ExecutionResourceAllocator = Pick<ExecutionResourceLedger, 'reserve'>
+
 interface WaitingRequest {
   owner: ExecutionResourceOwner
   execution_id: string
   resources: ExecutionResourceVector
+  allocator?: ExecutionResourceAllocator
   resolve: (value: ExecutionResourceCommitment) => void
   reject: (error: Error) => void
   timer?: ReturnType<typeof setTimeout>
@@ -20,13 +24,14 @@ export class ExecutionResourceAdmission {
   private scheduled = false
   private closed = false
 
-  constructor(private readonly allocator: Pick<ExecutionResourceLedger, 'reserve'>, private readonly maxPending: number, private readonly maxPendingPerInstance: number) {
+  constructor(private readonly allocator: ExecutionResourceAllocator, private readonly maxPending: number, private readonly maxPendingPerInstance: number) {
     if (![maxPending, maxPendingPerInstance].every(value => Number.isSafeInteger(value) && value > 0)) {
       throw new Error('Resource admission requires finite queue limits')
     }
   }
 
-  async acquire(owner: ExecutionResourceOwner, execution_id: string, resources: ExecutionResourceVector, timeout_ms: number, signal?: AbortSignal): Promise<ExecutionResourceCommitment> {
+  async acquire(owner: ExecutionResourceOwner, execution_id: string, resources: ExecutionResourceVector, timeout_ms: number, signal?: AbortSignal,
+    allocator?: ExecutionResourceAllocator): Promise<ExecutionResourceCommitment> {
     if (this.closed) throw new Error('Resource admission is closed')
     if (!Number.isSafeInteger(timeout_ms) || timeout_ms <= 0 || timeout_ms > 2147483647) throw new Error('Resource wait requires a finite deadline')
     if (signal?.aborted) throw new Error('Resource wait cancelled')
@@ -39,7 +44,7 @@ export class ExecutionResourceAdmission {
       }
     }
     return new Promise((resolve, reject) => {
-      const request: WaitingRequest = { owner: { ...owner }, execution_id, resources: { ...resources }, resolve, reject, signal }
+      const request: WaitingRequest = { owner: { ...owner }, execution_id, resources: { ...resources }, allocator, resolve, reject, signal }
       const queue = this.queues.get(owner.instance_id)
       if (queue) queue.push(request)
       else { this.queues.set(owner.instance_id, [request]); this.turns.push(owner.instance_id) }
@@ -82,7 +87,7 @@ export class ExecutionResourceAdmission {
         const request = this.queues.get(instance)?.[0]
         if (!request) continue
         try {
-          const result = this.allocator.reserve(request.owner, request.execution_id, request.resources)
+          const result = (request.allocator ?? this.allocator).reserve(request.owner, request.execution_id, request.resources)
           if (result.status === 'capacity_wait') continue
           this.finish(request, undefined, result.commitment)
           // Persist the next turn even when only one grant fits this round.

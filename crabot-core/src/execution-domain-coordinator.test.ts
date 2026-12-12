@@ -33,6 +33,33 @@ function fixture() {
 }
 
 describe.skipIf(process.platform==='win32')('durable real-backend dispatch ordering',()=>{
+  it('reserves through the original prepared Root capability while preserving domain owner and dispatch order',async()=>{
+    const f=fixture(),reserve=f.ledger.reserve.bind(f.ledger),prepare=vi.mocked(f.backend.prepare).getMockImplementation()!
+    const original=vi.fn(reserve)
+    vi.mocked(f.backend.prepare).mockImplementation(async(context,request)=>({...await prepare(context,request),allocator:{reserve:original}}))
+    vi.spyOn(f.ledger,'reserve').mockImplementation(()=>{throw new Error('Default allocator must not replace the original actor gate')})
+    const domain=await f.coordinator.create(f.context,f.request)
+    expect(domain.state).toBe('ready');expect(domain.owner).toEqual(f.context.owner);expect(domain.execution_id).toBe('work')
+    expect(original).toHaveBeenCalledWith(f.context.owner,'work',{memory_bytes:600,pids:1})
+    expect(f.ledger.snapshot().commitments[0]).toMatchObject({owner:f.context.owner,state:'committed'})
+    expect(f.create).toHaveBeenCalledOnce()
+  })
+
+  it('does not create a lease or domain for a disconnected queued actor when capacity later returns',async()=>{
+    const f=fixture(),reserve=f.ledger.reserve.bind(f.ledger),prepare=vi.mocked(f.backend.prepare).getMockImplementation()!
+    const blocker=reserve({instance_id:'b',runtime_id:'other'},'blocker',{memory_bytes:600,pids:1})
+    if(blocker.status!=='reserved')throw new Error('Expected original blocker')
+    vi.mocked(f.backend.prepare).mockImplementation(async(context,request)=>({...await prepare(context,request),allocator:{reserve:(owner,execution,resources)=>{
+      if(!context.isCurrent())throw new Error('Original actor disconnected')
+      return reserve(owner,execution,resources)
+    }}}))
+    const pending=f.coordinator.create(f.context,f.request),rejected=expect(pending).rejects.toThrow('STALE_INSTANCE')
+    await new Promise<void>(resolve=>setImmediate(resolve));f.expire()
+    f.ledger.release(blocker.commitment,'not_dispatched');f.coordinator.notifyCapacityChanged();await rejected
+    expect(f.domains.snapshot().domains).toEqual([]);expect(f.ledger.snapshot().commitments).toEqual([])
+    expect(f.create).not.toHaveBeenCalled();expect(f.releasePreparation).toHaveBeenCalledOnce()
+  })
+
   it('rechecks waiting work after separately confirmed Root capacity return without polling or changing its owner', async () => {
     const f = fixture(), held = f.ledger.reserve({ instance_id: 'b', runtime_id: 'other-root-owner' }, 'held', { memory_bytes: 600, pids: 1 })
     if (held.status !== 'reserved') throw new Error('Expected other Root reservation')
