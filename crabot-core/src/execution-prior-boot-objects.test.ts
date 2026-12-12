@@ -10,6 +10,7 @@ import type { OpenSandboxExecutionPlan } from './execution-opensandbox-types.js'
 import { readExecutionPoolPriorBootObjects, verifyExecutionPoolPriorBootSavedPlans } from './execution-pool-prior-boot-objects.js'
 import { copyExecutionPoolBootSource } from './execution-pool-boot-source.js'
 import type { ExecutionPoolInstancePriorBootSource } from './execution-pool-prior-boot-types.js'
+import { executionPoolPriorBootRemovalTargets, removeExecutionPoolPriorBootObjects } from './execution-pool-prior-boot-removal.js'
 
 type Input = Parameters<typeof readExecutionPriorBootObjects>[0]
 const oldBoot = '11111111-1111-4111-8111-111111111111'
@@ -161,9 +162,164 @@ describe('prior-boot original container ownership reader', () => {
     PrivateExecutionJournal.initialize(input.plans,f.creationFile,{phase:'dispatching'})
     expect(()=>verifyExecutionPoolPriorBootSavedPlans(input,proof)).toThrow('OUTCOME_UNKNOWN')
   })
+  type Lifecycle = 'preparing'|'prepared'|'closed_before_acceptance'|'rejected_before_effect'|'rolled_back'|'retired'
+  function lifecycle(kind:Lifecycle) {
+    const f=fixture(true),input=pool(f),s=input.source.slots[0].source
+    s.domain={...s.domain!,state:'preparing',sandbox_id:null,stop_requested:false}
+    if(kind==='closed_before_acceptance')s.domain={...s.domain,state:'stopping',stop_requested:true}
+    f.platform.containers.mockResolvedValue([]);f.platform.sandboxContainers.mockResolvedValue([])
+    if(kind==='preparing'||kind==='prepared'){
+      s.work_slot=null
+      f.changeFile(f.creationFile,value=>{value.phase=kind});fs.unlinkSync(path.join(input.plans,f.receiptFile))
+    }else if(kind==='retired'){
+      s.lease=null;s.commitment=null;s.domain={...s.domain,sandbox_id:sandboxId,state:'stopped',stop_requested:true}
+      s.work_slot={...s.work_slot!,lease:{...s.work_slot!.lease!,state:'sealed',resource_floor:{baseline_id:baselineId,
+        lease_id:s.work_slot!.lease!.lease_id,identity:s.slot.identity,limit:s.slot.baseline.resources,memory_current_bytes:0}}}
+      f.changeFile(f.creationFile,value=>{value.phase='retired'});fs.unlinkSync(path.join(input.plans,f.receiptFile))
+    }else f.changeFile(f.receiptFile,value=>{
+      value.state=kind;value.sandbox_id=kind==='rolled_back'?sandboxId:null
+      value.reason_code=kind==='rolled_back'?'backend_create_rolled_back':kind==='rejected_before_effect'?'preflight_failed':null
+    })
+    return {f,input,s}
+  }
+  it.each(['preparing','prepared','closed_before_acceptance','rejected_before_effect','rolled_back','retired'] as const)(
+    'rechecks the original positive %s lifecycle without dispatch, fake work metadata or another resource return',async kind=>{
+      const {f,input,s}=lifecycle(kind),source=structuredClone(input.source),files=f.files()
+      const proof=await readExecutionPoolPriorBootObjects(input)
+      expect(proof.domains).toEqual([]);expect(proof.not_dispatched).toEqual([])
+      expect(proof.settled).toHaveLength(1);expect(proof.settled[0]).toMatchObject({baseline_id:baselineId,source_boot_id:oldBoot,disposition:kind})
+      expect(input.source).toEqual(source);expect(f.files()).toEqual(files);expect(f.platform.container).not.toHaveBeenCalled()
+      expect(f.platform.sandboxContainers).toHaveBeenCalledTimes(kind==='rolled_back'||kind==='retired'?1:0)
+      if(kind==='preparing'||kind==='prepared')expect(s.work_slot).toBeNull()
+      for(const call of Object.values(f.platform))call.mockClear()
+      verifyExecutionPoolPriorBootSavedPlans(input,proof)
+      for(const call of Object.values(f.platform))expect(call).not.toHaveBeenCalled()
+    })
+  it('uses only the exact persisted created ID when the original SQL attachment reply was lost',async()=>{
+    const f=fixture(true),input=pool(f);input.source.slots[0].source.domain!.sandbox_id=null
+    const source=structuredClone(input.source),proof=await readExecutionPoolPriorBootObjects(input)
+    expect(proof.domains[0].objects.domains[0].receipt.sandbox_id).toBe(sandboxId)
+    expect(f.platform.sandboxContainers).toHaveBeenCalledWith(sandboxId);expect(input.source).toEqual(source)
+    verifyExecutionPoolPriorBootSavedPlans(input,proof)
+  })
+  it('requires the original stop intent for a Root closed-before-acceptance receipt',async()=>{
+    const {f,input,s}=lifecycle('closed_before_acceptance');s.domain!.stop_requested=false
+    await expect(readExecutionPoolPriorBootObjects(input)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.platform.containers).not.toHaveBeenCalled()
+  })
+  it.each(['complete','missing_receipt','wrong_floor','live_object'] as const)(
+    'checks the original return before retirement window without treating missing C as exit: %s',async fault=>{
+      const {f,input,s}=lifecycle('retired')
+      f.changeFile(f.creationFile,value=>{value.phase='dispatching'})
+      if(fault!=='missing_receipt'){
+        const {version:_version,phase:_phase,...identity}=JSON.parse(fs.readFileSync(path.join(input.plans,f.creationFile),'utf8'))
+        PrivateExecutionJournal.initialize(input.plans,f.receiptFile,{version:1,...identity,state:'created',sandbox_id:sandboxId,reason_code:null})
+      }
+      if(fault==='wrong_floor')s.work_slot!.lease!.resource_floor!.lease_id=operation
+      if(fault==='live_object'){
+        f.objects[0].State.Running=true
+        f.platform.containers.mockResolvedValue([{Id:workId},{Id:auxiliaryId}])
+        f.platform.sandboxContainers.mockResolvedValue([{Id:workId},{Id:auxiliaryId}])
+      }
+      if(fault==='complete'){
+        const source=structuredClone(input.source),proof=await readExecutionPoolPriorBootObjects(input)
+        expect(proof.domains).toEqual([]);expect(proof.settled[0].disposition).toBe('resources_returned')
+        verifyExecutionPoolPriorBootSavedPlans(input,proof);expect(input.source).toEqual(source)
+      }else await expect(readExecutionPoolPriorBootObjects(input)).rejects.toThrow('OUTCOME_UNKNOWN')
+    })
+  it.each(['domain_objects','sandbox_objects','held_C','missing_floor','missing_stage','accepted_receipt','new_plan'] as const)(
+    'retains unknown for inconsistent already-retired metadata: %s',async fault=>{
+      const {f,input,s}=lifecycle('retired')
+      if(fault==='domain_objects')f.platform.containers.mockResolvedValue([{Id:workId}])
+      if(fault==='sandbox_objects')f.platform.sandboxContainers.mockResolvedValue([{Id:auxiliaryId}])
+      if(fault==='held_C')s.commitment={...f.source.commitments[0]}
+      if(fault==='missing_floor')s.work_slot!.lease!.resource_floor=null
+      if(fault==='missing_stage')fs.unlinkSync(path.join(input.plans,f.creationFile))
+      if(fault==='accepted_receipt'){
+        const value=JSON.parse(fs.readFileSync(path.join(input.plans,f.planFile),'utf8'))
+        const receipt={version:1,domain_id:domainId,owner:value.owner,execution_id:value.execution_id,commitment_id:value.commitment_id,
+          plan_sha256:hash(JSON.stringify(value)+'\n'),backend:{boot_id:oldBoot,core_id:coreId,server_pid:1701,server_start_ticks:'1729'},
+          state:'accepted',sandbox_id:null,reason_code:null}
+        PrivateExecutionJournal.initialize(input.plans,f.receiptFile,receipt)
+      }
+      if(fault==='new_plan')f.changeFile(f.planFile,value=>{value.workload_uid++})
+      await expect(readExecutionPoolPriorBootObjects(input)).rejects.toThrow('OUTCOME_UNKNOWN')
+      expect(f.platform.container).not.toHaveBeenCalled()
+    })
+  it.each(['accepted','missing_stage','wrong_id','leftover','changed_receipt'] as const)(
+    'does not infer a completed rollback or close from %s',async fault=>{
+      const {f,input,s}=lifecycle('rolled_back')
+      if(fault==='accepted')f.changeFile(f.receiptFile,value=>{value.state='accepted';value.reason_code='backend_outcome_unknown'})
+      if(fault==='missing_stage')fs.unlinkSync(path.join(input.plans,f.creationFile))
+      if(fault==='wrong_id')s.domain!.sandbox_id=operation
+      if(fault==='leftover')f.platform.sandboxContainers.mockResolvedValue([{Id:workId}])
+      if(fault==='changed_receipt'){
+        const proof=await readExecutionPoolPriorBootObjects(input)
+        f.changeFile(f.receiptFile,value=>{value.backend.server_start_ticks='1800'})
+        expect(()=>verifyExecutionPoolPriorBootSavedPlans(input,proof)).toThrow('OUTCOME_UNKNOWN');return
+      }
+      await expect(readExecutionPoolPriorBootObjects(input)).rejects.toThrow('OUTCOME_UNKNOWN')
+    })
+  async function removal() {
+    const f=fixture(true),input=pool(f),original=await readExecutionPoolPriorBootObjects(input)
+    const targets=executionPoolPriorBootRemovalTargets({...input,original}),remaining=new Map(f.objects.map(o=>[o.Id,o]))
+    f.platform.containers.mockImplementation(async()=>[...remaining.keys()].map(Id=>({Id})))
+    f.platform.sandboxContainers.mockImplementation(async()=>[...remaining.keys()].map(Id=>({Id})))
+    f.platform.container.mockImplementation(async id=>remaining.get(id)??null)
+    const removeStoppedContainer=vi.fn(async(id:string)=>{remaining.delete(id)})
+    const file='pool-delete-intent.json',record={version:1,source:input.source,original,targets}
+    PrivateExecutionJournal.initialize(input.plans,file,record)
+    let journal=new PrivateExecutionJournal<typeof record>(input.plans,file,1048576)
+    const active={value:true},request={...input,original,targets,platform:{...f.platform,removeStoppedContainer},
+      assertCurrent:()=>{if(!active.value)throw new Error('original pool request expired')},
+      persist:(next:readonly typeof targets[number][])=>{journal.write({...record,targets:structuredClone([...next])});return true as const}}
+    return {f,input,original,targets,remaining,request,removeStoppedContainer,active,
+      reopen:()=>{journal=new PrivateExecutionJournal(input.plans,file,1048576);return journal.initial}}
+  }
+  it.each(['normal','lost_delete_ack'] as const)('removes only the two original full IDs with actual durable intent checkpoints: %s',async mode=>{
+    const f=await removal(),source=structuredClone(f.input.source)
+    if(mode==='lost_delete_ack')f.removeStoppedContainer.mockImplementation(async id=>{f.remaining.delete(id);throw new Error('lost original delete reply')})
+    const result=await removeExecutionPoolPriorBootObjects(f.request)
+    expect(result.every(t=>t.state==='absent')).toBe(true);expect(f.reopen().targets).toEqual(result)
+    expect(f.removeStoppedContainer.mock.calls.map(c=>c[0])).toEqual([workId,auxiliaryId]);expect(f.input.source).toEqual(source)
+  })
+  it('resumes a persisted dispatch after deletion but before absence acknowledgment, without deleting the gone ID again',async()=>{
+    const f=await removal(),persist=f.request.persist
+    let fail=true
+    f.request.persist=next=>{if(fail&&next.some(t=>t.state==='absent')){fail=false;throw new Error('writer exited before absence persistence')};return persist(next)}
+    await expect(removeExecutionPoolPriorBootObjects(f.request)).rejects.toThrow('OUTCOME_UNKNOWN')
+    const saved=f.reopen();expect(saved.targets[0].state).toBe('dispatching');expect(f.remaining.has(workId)).toBe(false)
+    f.request.persist=persist
+    const result=await removeExecutionPoolPriorBootObjects({...f.request,source:saved.source,original:saved.original,targets:saved.targets})
+    expect(result.every(t=>t.state==='absent')).toBe(true)
+    expect(f.removeStoppedContainer.mock.calls.map(c=>c[0])).toEqual([workId,auxiliaryId])
+  })
+  it.each(['running','new_object','expired','changed_plan','missing_before_dispatch','async_persist'] as const)(
+    'keeps original targets and performs no deletion for %s',async fault=>{
+      const f=await removal(),persist=f.request.persist
+      if(fault==='running')f.f.objects[0].State.Running=true
+      if(fault==='new_object')f.remaining.set('e'.repeat(64),{...f.f.objects[0],Id:'e'.repeat(64)})
+      if(fault==='missing_before_dispatch')f.remaining.delete(workId)
+      if(fault==='expired'||fault==='changed_plan')f.request.persist=next=>{
+        const result=persist(next)
+        if(fault==='expired')f.active.value=false
+        else f.f.changeFile(f.f.planFile,value=>{value.workload_gid++})
+        return result
+      }
+      if(fault==='async_persist')f.request.persist=(()=>Promise.reject(new Error('asynchronous persistence is forbidden'))) as any
+      await expect(removeExecutionPoolPriorBootObjects(f.request)).rejects.toThrow(fault==='expired'?'original pool request expired':'OUTCOME_UNKNOWN')
+      expect(f.removeStoppedContainer).not.toHaveBeenCalled()
+    })
+  it('rechecks a positive retired outcome before any final completion instead of accepting a late object',async()=>{
+    const {f,input}=lifecycle('retired'),original=await readExecutionPoolPriorBootObjects(input)
+    f.platform.containers.mockResolvedValue([{Id:workId}])
+    const removeStoppedContainer=vi.fn(async()=>{})
+    await expect(removeExecutionPoolPriorBootObjects({...input,original,targets:[],platform:{...f.platform,removeStoppedContainer},persist:()=>true})).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(removeStoppedContainer).not.toHaveBeenCalled()
+  })
   function neutral(f: ReturnType<typeof fixture>): Parameters<typeof readExecutionOriginalBackendObjects>[0] {
     return {...f.input,source:{source_boot_id:f.source.source_boot_id,instance_id:f.source.control.instance_id,uid:f.source.control.uid,
-      subjects:f.source.domains.map(domain=>({domain,slot:f.source.work_slots.find(s=>s.lease?.domain_id===domain.domain_id)!,
+      subjects:f.source.domains.map(domain=>({domain,parent:f.source.work_slots.find(s=>s.lease?.domain_id===domain.domain_id)!.parent,
         resources:f.source.commitments.find(c=>c.commitment_id===domain.commitment_id)!.resources}))}}
   }
   it('observes identical original objects with no Core, control parent, commitment record or SQL geometry in the input',async()=>{
@@ -178,7 +334,7 @@ describe('prior-boot original container ownership reader', () => {
   it.each(['domain','slot','resources','uid','boot'] as const)('refuses an inconsistent neutral %s before engine inspection',fault=>{
     const f=fixture(),input=neutral(f)
     if(fault==='domain')input.source.subjects[0].domain.owner.instance_id='0'.repeat(64)
-    if(fault==='slot')input.source.subjects[0].slot.lease!.domain_id=sandboxId
+    if(fault==='slot')input.source.subjects[0].parent.cgroup_path='/crabot.slice/different-parent.slice'
     if(fault==='resources')input.source.subjects[0].resources.memory_bytes++
     if(fault==='uid')input.source.uid++
     if(fault==='boot')input.source.source_boot_id=boot

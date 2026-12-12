@@ -12,12 +12,11 @@ import type { ExecutionOpenSandboxClient } from './execution-opensandbox-client.
 import type { readExecutionPriorBootSource } from './execution-prior-boot-source.js'
 import type { ExecutionDomainRecord } from './execution-domain-types.js'
 import type { ExecutionResourceVector } from './execution-resource-types.js'
-import type { LinuxExecutionResourceSlot } from './execution-opensandbox-types.js'
 
 type PriorSource = Pick<ReturnType<typeof readExecutionPriorBootSource>, 'source_boot_id' | 'control' | 'domains' | 'commitments' | 'work_slots'>
 interface Subject {
   domain: ExecutionDomainRecord
-  slot: Pick<LinuxExecutionResourceSlot, 'instance_id' | 'parent' | 'lease'>
+  parent: ExecutionBackendRoleLimit
   resources: ExecutionResourceVector
 }
 interface Source {
@@ -25,6 +24,13 @@ interface Source {
   instance_id: string
   uid: number
   subjects: Subject[]
+}
+export interface ExecutionOriginalBackendCreationMaterial {
+  domain_id: string
+  plan_sha256: string
+  creation: Extract<OpenSandboxCreationRecord, { version: 2 }>
+  receipt: OpenSandboxCreateReceipt | null
+  limits: { domain: ExecutionBackendRoleLimit; work: ExecutionBackendRoleLimit; auxiliary: ExecutionBackendRoleLimit }
 }
 interface Input {
   source: Source
@@ -100,37 +106,54 @@ function readOriginalScope(input: OriginalInput) {
   return { ...identity, inventorySha256, inventoryIds }
 }
 
-function readOriginalPlan(input: PlanInput, scope: ReturnType<typeof readOriginalIdentity>, subject: Subject) {
+function readOriginalMaterial(input: PlanInput, scope: ReturnType<typeof readOriginalIdentity>, subject: Subject) {
   const { source, context } = scope
   input.assertCurrent()
-  const { domain, slot, resources } = subject
-  if (!controlUuid(domain.domain_id) || !domain.sandbox_id || !slot || !resources || slot.lease?.domain_id !== domain.domain_id
-    || domain.owner.instance_id !== source.instance_id || slot.instance_id !== source.instance_id) return unknown()
+  const { domain, parent, resources } = subject
+  if (!controlUuid(domain.domain_id) || domain.sandbox_id !== null && !controlUuid(domain.sandbox_id) || !parent || !resources
+    || domain.owner.instance_id !== source.instance_id) return unknown()
   const planJournal = new PrivateExecutionJournal<OpenSandboxExecutionPlan>(input.plans, 'domain-' + domain.domain_id + '.json', 65536)
   const plan = planJournal.initial
   if (!keys(plan, 'commitment_id,domain_id,execution_id,owner,request_json,roles,version,workload_gid,workload_uid')
     || plan.version !== 1 || plan.domain_id !== domain.domain_id || typeof plan.request_json !== 'string'
     || !keys(plan.roles, 'auxiliary,work')) return unknown()
   const creator = new OpenSandboxCreationJournal(input.plans, plan)
-  creator.verifyOriginalForBoot(domain, context.binding.boot_id, context.binding.core_id)
   const creationJournal = creator.load(domain), creation = creationJournal.initial
-  if (creation.version !== 2 || creation.backend.boot_id !== source.source_boot_id
+  if (creation.version !== 2 || creation.backend.boot_id !== source.source_boot_id || creation.backend.core_id !== context.binding.core_id
     || plan.workload_uid !== input.account.uid || plan.workload_gid !== input.account.gid
     || !isDeepStrictEqual(plan.owner, domain.owner) || plan.execution_id !== domain.execution_id
     || plan.commitment_id !== domain.commitment_id) return unknown()
   const receiptJournal = creator.receipt(creation), receipt = receiptJournal?.initial
-  if (!receiptJournal || receipt?.state !== 'created' || receipt.sandbox_id !== domain.sandbox_id) return unknown()
   const work = plan.roles?.work, auxiliary = plan.roles?.auxiliary
   const aggregate = linuxExecutionDomainLimit(plan)
   const inside = (group: string) => typeof group === 'string' && path.posix.normalize(group) === group
-    && group.startsWith(slot.parent.cgroup_path + '/')
+    && group.startsWith(parent.cgroup_path + '/')
   if (!work || !auxiliary || !inside(work.cgroup_path) || !inside(auxiliary.cgroup_path)
     || [work, auxiliary].some(role => !keys(role, 'cgroup_path,memory_bytes,nano_cpus,parent,pids')
       || ![role.memory_bytes, role.nano_cpus, role.pids].every(value => Number.isSafeInteger(value) && value > 0))
-    || aggregate.nano_cpus > slot.parent.nano_cpus
-    || path.posix.dirname(aggregate.cgroup_path) !== slot.parent.cgroup_path
+    || aggregate.nano_cpus > parent.nano_cpus
+    || path.posix.dirname(aggregate.cgroup_path) !== parent.cgroup_path
     || !isDeepStrictEqual(resources, { memory_bytes: aggregate.memory_bytes, pids: aggregate.pids })) return unknown()
-  return { plan, creation, receipt, limits: { domain: aggregate, work, auxiliary }, journals: [planJournal, creationJournal, receiptJournal] }
+  return { plan, creation, receipt: receipt ?? null, limits: { domain: aggregate, work, auxiliary },
+    journals: [planJournal, creationJournal, ...(receiptJournal ? [receiptJournal] : [])] }
+}
+function readOriginalPlan(input: PlanInput, scope: ReturnType<typeof readOriginalIdentity>, subject: Subject) {
+  const material = readOriginalMaterial(input, scope, subject), receipt = material.receipt
+  if (material.creation.phase !== 'dispatching' || receipt?.state !== 'created' || receipt.sandbox_id !== subject.domain.sandbox_id) return unknown()
+  return { ...material, receipt }
+}
+
+/** Original positive creation stage/receipt only. No engine observation, effect replay, exit assertion or resource return. */
+export function readExecutionOriginalBackendCreation(input: PlanInput): ExecutionOriginalBackendCreationMaterial[] {
+  try {
+    const scope = readOriginalIdentity(input), materials = scope.source.subjects.map(subject => ({
+      domain_id: subject.domain.domain_id, material: readOriginalMaterial(input, scope, subject),
+    }))
+    input.assertCurrent()
+    for (const { material } of materials) for (const journal of material.journals) journal.confirmDurable()
+    return materials.map(({ domain_id, material }) => ({ domain_id, plan_sha256: material.creation.plan_sha256,
+      creation: material.creation, receipt: material.receipt, limits: material.limits }))
+  } catch { input.assertCurrent();return unknown() }
 }
 
 function verifyOriginalFacts(input: PlanInput, scope: ReturnType<typeof readOriginalIdentity>, domain: ExecutionDomainRecord,
@@ -232,8 +255,8 @@ function priorInput<T extends { source: PriorSource; assertCurrent(): void }>(in
     const subjects = prior.domains.map(domain => {
       const commitment = prior.commitments.find(row => row.commitment_id === domain.commitment_id)
       const slot = prior.work_slots.find(row => row.lease?.domain_id === domain.domain_id)
-      if (!commitment || !slot) return unknown()
-      return { domain, slot, resources: commitment.resources }
+      if (!commitment || !slot || slot.instance_id !== prior.control.instance_id) return unknown()
+      return { domain, parent: slot.parent, resources: commitment.resources }
     })
     const source: Source = { source_boot_id: prior.source_boot_id, instance_id: prior.control.instance_id, uid: prior.control.uid, subjects }
     return { ...input, source }
