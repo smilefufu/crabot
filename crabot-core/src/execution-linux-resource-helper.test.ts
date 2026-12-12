@@ -298,6 +298,27 @@ describe('control-only parent reclamation', () => {
 })
 
 describe('bounded root resource helper kernel operations', () => {
+  it.each(['memory', 'pids', 'base'] as const)('keeps returned pooled cache reclaim strictly at B: %s', mode => {
+    const f = fixture(), work = f.request.slot.lease!
+    work.commitment_id = 'd0000000-0000-4000-8000-000000000002'
+    work.resource_floor = { baseline_id: f.request.slot.baseline_id, lease_id: work.lease_id, identity: f.request.slot.identity,
+      limit: { memory_bytes: f.request.slot.parent.memory_bytes, pids: f.request.slot.parent.pids }, memory_current_bytes: 0 }
+    f.request.pool_lease = { kind: 'work', lease_id: work.lease_id, baseline_id: f.request.slot.baseline_id,
+      pool_id: 'd0000000-0000-4000-8000-000000000003', slot_id: 1, boot_id: f.request.slot.identity.boot_id,
+      binding_sha256: 'a'.repeat(64), uid: 62001, gid: 62001, owner: work.owner, domain_id: work.domain_id,
+      execution_id: work.execution_id, commitment_id: work.commitment_id }
+    f.files.set(f.target + '/memory.max', mode === 'memory' ? '104857600' : '4194304')
+    f.files.set(f.target + '/pids.max', mode === 'pids' ? '17' : '1')
+    f.parentFacts.MemoryMax = f.files.get(f.target + '/memory.max')!;f.parentFacts.TasksMax = f.files.get(f.target + '/pids.max')!
+    f.files.set(f.target + '/memory.current', '32768')
+    if (mode === 'base') {
+      expect(executeLinuxResourceOperation(f.request, f.current).state).toBe('sealed')
+      expect(f.writes.filter(row => row.file.endsWith('/memory.max')).map(row => row.value)).toEqual(['4194304'])
+    } else {
+      expect(() => executeLinuxResourceOperation(f.request, f.current)).toThrow()
+      expect(f.writes).toEqual([]);expect(f.commands.some(call => call.args.includes('SetProperties'))).toBe(false)
+    }
+  })
   it('can activate a new original lease with dying objects only after object checks before writes',()=>{
     const f=fixture('activate');f.files.set(f.target+'/cgroup.stat','nr_descendants 0\nnr_dying_descendants 5')
     const guard=vi.fn(()=>{}),result=executeLinuxResourceOperation(f.request,f.current,guard)

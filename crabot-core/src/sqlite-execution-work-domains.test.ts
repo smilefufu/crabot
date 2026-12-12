@@ -68,6 +68,31 @@ const stopped = (record: ExecutionDomainRecord) => ({ ...record, state: 'stopped
   ownership_verified: true, isolation_verified: false, resource_limits_verified: false, resources_reclaimed: true, resource_floor: null })
 
 describe.skipIf(process.platform === 'win32')('original work lease/C/domain transaction', () => {
+  it('accepts a complete pool floor only through the original held work lease, without an instance B', () => {
+    const f = fixture(), r = f.take(f), record = f.domains.register(r.commitment);f.ledger.commit(r.commitment)
+    const resource_floor = { baseline_id: r.lease.baseline_id, lease_id: r.lease.lease_id, identity: physical(1).identity,
+      limit: physical(1).baseline.resources, memory_current_bytes: 0 }
+    expect(f.ledger.getBaseline(resource_floor.baseline_id)).toBeNull()
+    expect(f.domains.confirmStopped({ ...stopped(record), resource_floor }).state).toBe('stopped')
+    expect(f.ledger.snapshot().leases).toEqual([]);expect(f.ledger.snapshot().commitments).toEqual([])
+    expect(() => f.domains.confirmStopped({ ...stopped(record), resource_floor })).toThrow('Invalid resource floor owner')
+    expect(f.domains.confirmStopped(stopped(record)).state).toBe('stopped')
+  })
+
+  it.each(['lease', 'baseline', 'boot', 'limit', 'other_owner'] as const)('rejects pool floor from %s without returning any C', issue => {
+    const f = fixture(), r = f.take(f), record = f.domains.register(r.commitment);f.ledger.commit(r.commitment)
+    const resource_floor = { baseline_id: r.lease.baseline_id, lease_id: r.lease.lease_id, identity: physical(1).identity,
+      limit: physical(1).baseline.resources, memory_current_bytes: 0 }
+    if (issue === 'lease') resource_floor.lease_id = randomUUID()
+    if (issue === 'baseline') resource_floor.baseline_id = physical(2).baseline.baseline_id
+    if (issue === 'boot') resource_floor.identity = { ...resource_floor.identity, boot_id: uuid(3) }
+    if (issue === 'limit') resource_floor.limit = { ...resource_floor.limit, pids: 3 }
+    const target = issue === 'other_owner' ? f.domains.register(f.take(f, 2).commitment) : record
+    expect(() => f.domains.confirmStopped({ ...stopped(target), resource_floor })).toThrow()
+    expect(f.ledger.snapshot().leases).toHaveLength(issue === 'other_owner' ? 2 : 1)
+    expect(f.store.read('domain', target.domain_id)?.state).toBe('preparing')
+  })
+
   it('publishes exactly three SQL rows before queue/domain memory and preserves the lease domain number', () => {
     const f = fixture(), commit = f.store.commit.bind(f.store)
     vi.spyOn(f.store, 'commit').mockImplementation(changes => {

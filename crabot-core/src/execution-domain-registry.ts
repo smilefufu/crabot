@@ -179,9 +179,18 @@ export class ExecutionDomainRegistry {
     }
     if (evidence.resource_floor !== null) {
       if (evidence.state !== 'stopped' || evidence.resources_reclaimed !== true) throw new Error('Invalid resource floor state')
-      const base = this.ledger.getBaseline(evidence.resource_floor?.baseline_id)
-      if (base?.instance_id !== record.owner.instance_id) throw new Error('Invalid resource floor owner')
-      copyResourceFloor(evidence.resource_floor, base)
+      const id = evidence.resource_floor?.baseline_id, pooled = this.ledger.getPoolBaseline(id)
+      if (pooled) {
+        const lease = this.ledger.snapshot().leases.find(row => row.lease_id === evidence.resource_floor!.lease_id)
+        if (pooled.kind !== 'work' || lease?.kind !== 'work' || lease.baseline_id !== id || lease.domain_id !== record.domain_id
+          || lease.commitment_id !== record.commitment_id || lease.execution_id !== record.execution_id || !sameOwner(lease.owner, record.owner)
+          || evidence.resource_floor.identity?.boot_id !== lease.boot_id) throw new Error('Invalid resource floor owner')
+        copyResourceFloor(evidence.resource_floor, pooled)
+      } else {
+        const base = this.ledger.getBaseline(id)
+        if (base?.instance_id !== record.owner.instance_id) throw new Error('Invalid resource floor owner')
+        copyResourceFloor(evidence.resource_floor, base)
+      }
     }
     return record
   }

@@ -320,6 +320,16 @@ export function readExecutionPlatformRecord<K extends Kind>(state: string, profi
 
 /** Helpers derive bounds from original protected metadata, never from an employee frame. */
 export function readExecutionPlatformCurrentRecord<K extends Kind>(state: string, kind: K, id: string): ExecutionPlatformRecordMap[K] | null {
+  return readExecutionPlatformRecord(state, currentProfile(state), kind, id)
+}
+
+/** Bounded original inventory, e.g. to exclude a replacement lease on the same physical slot. */
+export function readExecutionPlatformCurrentRecords<K extends Kind>(state: string, kind: K): ExecutionPlatformRecordMap[K][] {
+  const store = new ExecutionPlatformState(state, currentProfile(state), () => {}, true)
+  try { return store.list(kind) } finally { store.close() }
+}
+
+function currentProfile(state: string): ExecutionPlatformStoreLimits {
   let db: Database.Database | undefined, profile: ExecutionPlatformStoreLimits
   try {
     const original = files(state, { database_bytes: 64 * 1024 * 1024, journal_bytes: 128 * 1024 * 1024 })
@@ -330,5 +340,5 @@ export function readExecutionPlatformCurrentRecord<K extends Kind>(state: string
     if (!row || Buffer.byteLength(row.profile) > 1024) return unavailable()
     profile = limits(JSON.parse(row.profile));files(state, profile, original)
   } catch { return unavailable() } finally { db?.close() }
-  return readExecutionPlatformRecord(state, profile, kind, id)
+  return profile
 }

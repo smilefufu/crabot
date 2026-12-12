@@ -7,10 +7,11 @@ import type { LinuxExecutionManagedCoreRecord } from './execution-managed-core-t
 import { assertIdleExecutionControlRecord, copyExecutionControlSlot } from './execution-control-reclaim.js'
 import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
 import { isDeepStrictEqual } from 'node:util'
-import { readExecutionPlatformCurrentRecord } from './execution-platform-state.js'
+import { readExecutionPlatformCurrentRecord, readExecutionPlatformCurrentRecords } from './execution-platform-state.js'
 import { LinuxExecutionObjectCapacity } from './execution-linux-object-capacity.js'
 import type { LinuxExecutionControlPoolRequest, LinuxExecutionControlPoolResult } from './execution-control-pool-types.js'
 import { copyLinuxExecutionControlPoolSlot, copyControlPoolLease, assertCurrentControlPoolLease } from './execution-resource-pool-slot.js'
+import { assertExecutionWorkPoolOperation } from './execution-work-pool-operation.js'
 
 /** Private fixed-file transport only; no arbitrary command, stdin program or employee API. */
 export function runLinuxResourceHelper(file: string): void {
@@ -34,7 +35,7 @@ function runResourceHelper(file: string, sqlite: boolean): void {
   if (/^core-operation-/.test(name)) { runLinuxControlReclaimHelper(directory, name, sqlite);return }
   if (!/^slot-operation-[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.json$/.test(name)) throw new Error('Invalid resource operation file')
   const request = new PrivateExecutionJournal<LinuxExecutionResourceOperationRequest>(directory, name, 8192).initial
-  if (!request || Object.keys(request).sort().join(',') !== 'helper,kind,operation_id,slot,slots_max_bytes,version'
+  if (!request || Object.keys(request).sort().join(',') !== (request.pool_lease ? 'helper,kind,operation_id,pool_lease,slot,slots_max_bytes,version' : 'helper,kind,operation_id,slot,slots_max_bytes,version')
     || request.version !== 1 || !controlUuid(request.operation_id) || !controlUuid(request.slot?.baseline_id)
     || !controlUuid(request.slot.lease?.lease_id) || name !== 'slot-operation-' + request.slot.baseline_id + '.json'
     || !Number.isSafeInteger(request.slots_max_bytes) || request.slots_max_bytes < 1 || request.slots_max_bytes > 64 * 1024 * 1024) {
@@ -47,8 +48,11 @@ function runResourceHelper(file: string, sqlite: boolean): void {
     || pending.lease_id !== request.slot.lease!.lease_id || pending.state !== 'pending' || pending.helper_invocation_id !== null
     || pending.memory_current_bytes !== null || pending.resource_floor !== null) throw new Error('Invalid pending resource operation')
   const expected = JSON.stringify(request)
+  const transportCurrent = () => {
+    if (JSON.stringify(new PrivateExecutionJournal(directory, name, 8192).initial) !== expected) throw new Error('Original resource request changed')
+  }
   const assertCurrent = (): void => {
-    const current = new PrivateExecutionJournal<LinuxExecutionResourceOperationRequest>(directory, name, 8192).initial
+    transportCurrent()
     let slot = sqlite ? readExecutionPlatformCurrentRecord(directory, 'work_slot', request.slot.baseline_id) : null
     if (!sqlite) {
       const snapshot = new PrivateExecutionJournal<LinuxExecutionResourceSlotSnapshot>(directory, 'resource-slots.json', request.slots_max_bytes).initial
@@ -56,8 +60,19 @@ function runResourceHelper(file: string, sqlite: boolean): void {
         || snapshot.slots.filter(value => value.baseline_id === request.slot.baseline_id).length !== 1) throw new Error('Invalid original resource slots')
       slot = snapshot.slots.find(value => value.baseline_id === request.slot.baseline_id)!
     }
-    if (JSON.stringify(current) !== expected || JSON.stringify(slot) !== JSON.stringify(request.slot)) {
+    if (JSON.stringify(slot) !== JSON.stringify(request.slot)) {
       throw new Error('Resource operation no longer owns the original slot')
+    }
+    const configured = sqlite ? readExecutionPlatformCurrentRecord(directory, 'pool_slot', request.slot.baseline_id) : null
+    if (configured || request.pool_lease) {
+      if (!sqlite || !configured || !request.pool_lease
+        || !isDeepStrictEqual(readExecutionPlatformCurrentRecord(directory, 'pool_baseline', request.slot.baseline_id), configured.baseline)) throw new Error('Original work pool configuration missing')
+      const dispatch = readExecutionPlatformCurrentRecord(directory, 'work_dispatch', request.slot.baseline_id)
+      if (!dispatch || dispatch.version !== 1 || dispatch.phase !== 'dispatching' || !isDeepStrictEqual(dispatch.request, request)
+        || dispatch.helper_invocation_id !== null || dispatch.helper_exit !== null || dispatch.observed_result !== null) throw new Error('Original work dispatch changed')
+      assertExecutionWorkPoolOperation(request, configured, readExecutionPlatformCurrentRecords(directory, 'pool_lease'),
+        readExecutionPlatformCurrentRecord(directory, 'commitment', request.slot.lease!.commitment_id),
+        readExecutionPlatformCurrentRecord(directory, 'domain', request.slot.lease!.domain_id))
     }
   }
   try {
@@ -70,8 +85,13 @@ function runResourceHelper(file: string, sqlite: boolean): void {
     assertCurrent()
     journal.write(result)
   } catch {
-    const value = process.env.INVOCATION_ID
-    journal.write({ ...pending, state: 'unknown', helper_invocation_id: value && /^[a-f0-9]{32}$/.test(value) ? value : null })
+    try {
+      transportCurrent()
+      if (isDeepStrictEqual(new PrivateExecutionJournal(directory, 'slot-result-' + request.slot.baseline_id + '.json', 8192).initial, pending)) {
+        const value = process.env.INVOCATION_ID
+        journal.write({ ...pending, state: 'unknown', helper_invocation_id: value && /^[a-f0-9]{32}$/.test(value) ? value : null })
+      }
+    } catch { /* Never overwrite a replacement operation's result. */ }
     throw new Error('Resource operation outcome is unknown')
   }
 }

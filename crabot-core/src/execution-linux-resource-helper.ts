@@ -8,6 +8,9 @@ import type { LinuxExecutionControlPoolRequest, LinuxExecutionControlPoolResult 
 import { copyExecutionControlSlot } from './execution-control-reclaim.js'
 import { copyLinuxResourceIdentity } from './execution-resource-floor.js'
 import { controlUuid } from './execution-control-protocol.js'
+import { copyWorkPoolOperationLease } from './execution-work-pool-operation.js'
+import { copyResourceFloor } from './execution-resource-floor.js'
+import { isDeepStrictEqual } from 'node:util'
 
 const environment = { PATH: '/usr/bin:/bin', LANG: 'C', SYSTEMD_COLORS: '0', SYSTEMD_PAGER: 'cat' }
 const fail = (): never => { throw new Error('Linux resource operation is not verified') }
@@ -107,6 +110,13 @@ export function executeLinuxResourceOperation(request: LinuxExecutionResourceOpe
   const memory = slot.parent.memory_bytes + lease.resources.memory_bytes, pids = slot.parent.pids + lease.resources.pids
   if (![memory, pids].every(positive) || path.basename(slot.parent.cgroup_path) !== slot.parent.parent
     || !/^[A-Za-z0-9_-]{1,220}\.slice$/.test(slot.parent.parent)) return fail()
+  if (request.pool_lease) copyWorkPoolOperationLease(request)
+  const sealedCache = request.pool_lease && request.kind === 'reclaim' && lease.resource_floor !== null
+  if (sealedCache) {
+    const floor = copyResourceFloor(lease.resource_floor!, { baseline_id: slot.baseline_id, resources: { memory_bytes: slot.parent.memory_bytes, pids: slot.parent.pids } })
+    if (floor.lease_id !== lease.lease_id || !isDeepStrictEqual(floor.identity, slot.identity)) return fail()
+  }
+  const maximumMemory = sealedCache ? slot.parent.memory_bytes : memory, maximumPids = sealedCache ? slot.parent.pids : pids
   const identity = copyLinuxResourceIdentity(slot.identity), { timeout, invocation } = helperIdentity(helper, request.operation_id)
   if (helper.cgroup_path === slot.parent.cgroup_path || helper.cgroup_path.startsWith(slot.parent.cgroup_path + '/')) return fail()
 
@@ -121,10 +131,10 @@ export function executeLinuxResourceOperation(request: LinuxExecutionResourceOpe
     if (facts.get('Job') !== '' || facts.get('ControlGroup') !== slot.parent.cgroup_path || facts.get('InvocationID') !== identity.invocation_id
       || events.get('populated') !== '0' || stats.get('nr_descendants') !== '0' || dying === undefined || !/^(0|[1-9][0-9]*)$/.test(dying)
       || !Number.isSafeInteger(Number(dying)) || request.kind === 'activate' && dying !== '0' && !assertObjects
-      || ![String(slot.parent.memory_bytes), String(memory)].includes(facts.get('MemoryMax') ?? '')
-      || ![String(slot.parent.pids), String(pids)].includes(facts.get('TasksMax') ?? '')
-      || ![slot.parent.memory_bytes, memory].includes(number(target + '/memory.max'))
-      || ![slot.parent.pids, pids].includes(number(target + '/pids.max')) || read(target + '/memory.swap.max', 128) !== '0') return fail()
+      || ![String(slot.parent.memory_bytes), String(maximumMemory)].includes(facts.get('MemoryMax') ?? '')
+      || ![String(slot.parent.pids), String(maximumPids)].includes(facts.get('TasksMax') ?? '')
+      || ![slot.parent.memory_bytes, maximumMemory].includes(number(target + '/memory.max'))
+      || ![slot.parent.pids, maximumPids].includes(number(target + '/pids.max')) || read(target + '/memory.swap.max', 128) !== '0') return fail()
     cpu(target, slot.parent.nano_cpus)
     if(assertObjects&&assertObjects()!==undefined)return fail()
     assertCurrent()

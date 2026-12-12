@@ -1,4 +1,4 @@
-import type { ExecutionResourceOwner, ExecutionResourceVector } from './execution-resource-types.js'
+import type { ExecutionResourceOwner, ExecutionResourceVector, ExecutionWorkPoolLease } from './execution-resource-types.js'
 import type { ExecutionResourceFloorEvidence, LinuxExecutionResourceIdentity } from './execution-domain-types.js'
 
 export interface ExecutionBackendRoleLimit {
@@ -92,6 +92,7 @@ export interface LinuxExecutionResourceOperationRequest {
   slot: LinuxExecutionResourceSlot
   helper: LinuxExecutionResourceHelper
   slots_max_bytes: number
+  pool_lease?: ExecutionWorkPoolLease
 }
 export interface LinuxExecutionResourceOperationResult {
   version: 1

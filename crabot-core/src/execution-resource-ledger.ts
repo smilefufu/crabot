@@ -61,7 +61,8 @@ function copyPoolBaseline(value: ExecutionResourcePoolBaseline): ExecutionResour
   return { ...value, resources: copyResources(value.resources, true), commitment_resources: copyResources(value.commitment_resources, true) }
 }
 
-function copyPoolLease(value: ExecutionResourcePoolLease): ExecutionResourcePoolLease {
+/** Closed shape only; this function grants no lease, budget or execution authority. */
+export function copyPoolLease(value: ExecutionResourcePoolLease): ExecutionResourcePoolLease {
   const fields = 'baseline_id,binding_sha256,boot_id,gid,kind,lease_id,pool_id,slot_id,uid'
   if (!value || !uuid(value.lease_id) || !uuid(value.baseline_id) || !uuid(value.pool_id) || !uuid(value.boot_id)
     || typeof value.binding_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(value.binding_sha256)

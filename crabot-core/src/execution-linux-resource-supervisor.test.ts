@@ -11,7 +11,7 @@ import { ExecutionControlError } from './execution-control-protocol.js'
 import { LinuxExecutionSlots } from './execution-linux-slots.js'
 import { LinuxExecutionResourceSupervisor } from './execution-linux-resource-supervisor.js'
 import type { ExecutionPlatformState, ExecutionPlatformStateChange } from './execution-platform-state.js'
-import type { LinuxExecutionControlPoolRequest, LinuxExecutionControlPoolSlot } from './execution-control-pool-types.js'
+import type { LinuxExecutionResourcePoolSlot, LinuxExecutionControlPoolRequest, LinuxExecutionControlPoolSlot } from './execution-control-pool-types.js'
 import { ExecutionResourceLedger } from './execution-resource-ledger.js'
 
 vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
@@ -217,6 +217,7 @@ function sqliteFixtureStore() {
   const store = {
     get persistenceBlocked() { return blocked },
     read: vi.fn((kind: string, key: string) => structuredClone(rows.get(kind + ':' + key) ?? null)),
+    list: vi.fn((kind: string) => [...rows].filter(([key, value]) => key.startsWith(kind + ':') && value !== null).map(([, value]) => structuredClone(value))),
     commit: vi.fn((changes: ExecutionPlatformStateChange[]) => {
       for (const change of changes) {
         if (failure === (change.after as { phase?: string })?.phase) { blocked = true;throw new Error('injected SQL commit failure') }
@@ -266,6 +267,115 @@ function poolFixture() {
   return { ...f, sql, poolSlot: slot, lease, ledger, open, replace, group: control.group,
     dispatch: () => sql.rows.get('pool_control_dispatch:' + slot.baseline.baseline_id) }
 }
+
+function workPoolFixture() {
+  const f = fixture(), sql = sqliteFixtureStore(), mib = 1048576
+  const configured: LinuxExecutionResourcePoolSlot = { baseline: { baseline_id: f.slot.baseline_id,
+    pool_id: 'e0000000-0000-4000-8000-000000000001', slot_id: 1, kind: 'work',
+    resources: { memory_bytes: f.slot.parent.memory_bytes, pids: f.slot.parent.pids }, commitment_resources: f.slot.lease!.resources },
+    parent: f.slot.parent, identity: f.slot.identity }
+  const ledger = new ExecutionResourceLedger({ memory_bytes: 512 * mib, pids: 128 },
+    new Map([['a', { memory_bytes: 256 * mib, pids: 64 }], ['b', { memory_bytes: 256 * mib, pids: 64 }]]), undefined, [], undefined,
+    [configured.baseline], change => {
+      if (change.after) sql.rows.set('pool_lease:' + change.after.lease_id, structuredClone(change.after))
+      else sql.rows.delete('pool_lease:' + change.before!.lease_id)
+      if (change.commitment?.after) sql.rows.set('commitment:' + change.commitment.after.commitment_id, structuredClone(change.commitment.after))
+      else if (change.commitment?.before) sql.rows.delete('commitment:' + change.commitment.before.commitment_id)
+      return true
+    })
+  const take = (instance_id = 'a', uid = 62001) => {
+    const held = ledger.reserveWorkSlot(configured.baseline.baseline_id, { owner: { instance_id, runtime_id: 'one' }, uid, gid: uid,
+      boot_id: configured.identity.boot_id, binding_sha256: instance_id.repeat(64), domain_id: 'd0000000-0000-4000-8000-' + (instance_id === 'a' ? '000000000001' : '000000000002'), execution_id: 'work' })
+    if (held.status !== 'reserved') throw new Error('Expected original work pool lease')
+    ledger.commit(held.commitment)
+    f.slot.instance_id = instance_id
+    f.slot.lease = { lease_id: held.lease.lease_id, domain_id: held.lease.domain_id, owner: held.lease.owner,
+      execution_id: held.lease.execution_id, commitment_id: held.lease.commitment_id, resources: held.commitment.resources, state: 'assigned', resource_floor: null }
+    const record: ExecutionDomainRecord = { domain_id: held.lease.domain_id, owner: held.lease.owner, execution_id: held.lease.execution_id,
+      commitment_id: held.lease.commitment_id, sandbox_id: null, state: 'preparing', stop_requested: false }
+    sql.rows.set('work_slot:' + configured.baseline.baseline_id, structuredClone(f.slot))
+    sql.rows.set('domain:' + record.domain_id, structuredClone(record))
+    return { ...held, record }
+  }
+  const first = take()
+  sql.rows.set('pool_slot:' + configured.baseline.baseline_id, structuredClone(configured))
+  sql.rows.set('pool_baseline:' + configured.baseline.baseline_id, structuredClone(configured.baseline))
+  f.slots.poolSlots = () => [structuredClone(configured)]
+  const open = (objects?: LinuxExecutionObjectCapacity) => f.open(sql.store, objects, { slots: [], ledger })
+  const returnC = (floor: NonNullable<LinuxExecutionResourceOperationRecord['observed_result']>['resource_floor']) => {
+    f.slot.lease!.state = 'sealed';f.slot.lease!.resource_floor = floor
+    first.record.state = 'stopped';first.record.stop_requested = true
+    sql.rows.set('domain:' + first.record.domain_id, structuredClone(first.record))
+    sql.rows.set('work_slot:' + configured.baseline.baseline_id, structuredClone(f.slot))
+    ledger.releaseWorkSlot(first.lease, 'stopped')
+  }
+  return { ...f, sql, ledger, configured, first, take, returnC, open,
+    dispatch: () => sql.rows.get('work_dispatch:' + configured.baseline.baseline_id) as LinuxExecutionResourceOperationRecord }
+}
+
+describe('pooled work through the original shared supervisor; OS/SQL persistence seams', () => {
+  it('refuses an orphan helper dispatch whose original work metadata cannot be identified', async () => {
+    const f = workPoolFixture();await f.open().run(f.first.record, 'activate')
+    f.sql.rows.delete('work_slot:' + f.configured.baseline.baseline_id)
+    expect(() => f.open()).toThrow('NOT_READY')
+  })
+
+  it('captures the full original pool lease and fixed slot, using the same finite helper journal', async () => {
+    const f = workPoolFixture(), result = await f.open().run(f.first.record, 'activate')
+    expect(result.state).toBe('active');expect(f.dispatch().request.pool_lease).toEqual(f.first.lease)
+    expect(f.sql.phases).toEqual(['prepared', 'dispatching', 'confirmed', 'retired'])
+    expect(f.ledger.snapshot().commitments).toHaveLength(1)
+  })
+
+  it('does not dispatch a new activation with unknown C', async () => {
+    const f = workPoolFixture();f.ledger.markUnknown(f.first.commitment)
+    await expect(f.open().run(f.first.record, 'activate')).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.commands.some(call => call.file === '/usr/bin/systemd-run')).toBe(false)
+  })
+
+  it('recovers an unknown original attempt without replaying helper or releasing C', async () => {
+    const f = workPoolFixture(), supervisor = f.open();f.mode('lost-start')
+    await expect(supervisor.run(f.first.record, 'activate')).rejects.toThrow('OUTCOME_UNKNOWN')
+    f.ledger.markUnknown(f.first.commitment)
+    await expect(f.open().reconcile(f.first.record)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(1)
+    expect(f.ledger.snapshot().leases).toHaveLength(1)
+  })
+
+  it('uses the prior original captured lease only for B-cache reclaim after actual C return', async () => {
+    const f = workPoolFixture(), supervisor = f.open()
+    await supervisor.run(f.first.record, 'activate');f.slot.lease!.state = 'reclaiming'
+    const sealed = await supervisor.run(f.first.record, 'reclaim');f.returnC(sealed.resource_floor)
+    const used = f.ledger.used(), reopened = f.open()
+    f.slot.lease!.state = 'reclaiming'
+    expect((await reopened.run(f.first.record, 'reclaim')).state).toBe('sealed')
+    expect(f.dispatch().request.pool_lease).toEqual(f.first.lease);expect(f.ledger.used()).toEqual(used)
+    expect(f.ledger.snapshot().leases).toEqual([])
+  })
+
+  it('never captures a missing historical lease or another UID replacement for stale cache work', async () => {
+    const f = workPoolFixture(), supervisor = f.open()
+    await supervisor.run(f.first.record, 'activate');f.slot.lease!.state = 'reclaiming'
+    const sealed = await supervisor.run(f.first.record, 'reclaim');f.returnC(sealed.resource_floor)
+    // Fault seam: book replacement before old work metadata retirement. No valid allocator may do this.
+    const old = structuredClone(f.slot), next = f.take('b', 62002)
+    Object.assign(f.slot, old);f.slot.lease!.state = 'reclaiming'
+    await expect(supervisor.run(f.first.record, 'reclaim')).rejects.toThrow()
+    expect(f.ledger.snapshot().leases[0].lease_id).toBe(next.lease.lease_id)
+    expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(2)
+  })
+
+  it('loads a retired old-renter dispatch for the same fixed Native slot without granting it replacement authority', async () => {
+    const f = workPoolFixture(), supervisor = f.open()
+    await supervisor.run(f.first.record, 'activate');f.slot.lease!.state = 'reclaiming'
+    const sealed = await supervisor.run(f.first.record, 'reclaim');f.returnC(sealed.resource_floor)
+    const next = f.take('b', 62002), reopened = f.open()
+    expect(await reopened.reconcile(next.record)).toBeNull()
+    await expect(reopened.verifyActive(f.first.record)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect((await reopened.run(next.record, 'activate')).state).toBe('active')
+    expect(f.dispatch().request.pool_lease?.uid).toBe(62002)
+  })
+})
 
 describe('pool control through the original shared helper supervisor (OS/SQL seams)', () => {
   it('counts a physical pool work position once when its current work record is also present', async () => {
