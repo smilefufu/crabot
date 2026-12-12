@@ -89,9 +89,7 @@ export async function controlSystemUser(entry, action, previous, { permit, obser
   const lock = await acquireCliLock(directory, 'system-' + action)
   try {
     available(entry, { permit })
-    let current
-    try { current = await observe(entry) } catch (error) {
-      if (action !== 'stop' || error.code !== 'CRABOT_SYSTEM_WORK_UNSETTLED') throw error
+    const settleStopped = async () => {
       const lifecycle = await acquireCliLock(dataDir, 'system-stop-owned-work')
       try {
         available(entry, { permit })
@@ -101,7 +99,13 @@ export async function controlSystemUser(entry, action, previous, { permit, obser
         return { state: 'stopped' }
       } finally { releaseCliLock(lifecycle) }
     }
+    let current
+    try { current = await observe(entry) } catch (error) {
+      if (action !== 'stop' || error.code !== 'CRABOT_SYSTEM_WORK_UNSETTLED') throw error
+      return await settleStopped()
+    }
     const selected = selectSystemUserAction(action, previous ?? current, current)
+    if (selected === 'skip' && action === 'stop' && current.state === 'stopped') return await settleStopped()
     if (selected === 'skip') return { state: 'skipped', observed_state: current.state }
     if (selected === 'stop' || selected === 'restart') {
       const lifecycle = await acquireCliLock(dataDir, 'system-stop-owned-instance')

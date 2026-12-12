@@ -63,6 +63,33 @@ test('explicitly stopped and already-running users are preserved; global busy di
   await assert.rejects(controlSystemUser(entry, 'start', stopped, { available: () => { throw new Error('maintenance busy') }, invoke: () => assert.fail() }), /maintenance busy/)
 })
 
+test('explicit stop settles the Root-owned resources even after the Core is already stopped', async t => {
+  const entry = fixture(t), requests = []
+  const result = await controlSystemUser(entry, 'stop', stopped, { available: () => {}, observe: () => stopped,
+    invoke: () => assert.fail('an idle Core must not be started or signalled'), executionRequest: async (target, request) => {
+      assert.equal(target, entry); requests.push(request)
+      const lock = identity.tryFileLock(path.join(entry.data_dir, 'cli.lock'), '{}')
+      try { assert.equal(lock, null, 'resource settlement must hold the original lifecycle lock') }
+      finally { if (lock) identity.releaseFileLock(lock) }
+    } })
+  assert.equal(requests.length, 1); assert.equal(requests[0].method, 'stop_core')
+  assert.match(requests[0].startup_id, /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/)
+  assert.deepEqual(result, { state: 'stopped' })
+})
+
+test('an idle Core with unconfirmed Root resource settlement is not reported as skipped', async t => {
+  const entry = fixture(t), pending = new Error('original control credit is still held')
+  await assert.rejects(controlSystemUser(entry, 'stop', stopped, { available: () => {}, observe: () => stopped,
+    invoke: () => assert.fail(), executionRequest: async () => { throw pending } }), error => error === pending)
+})
+
+test('a replacement after idle resource settlement is refused without stopping or starting it', async t => {
+  const entry = fixture(t); let checks = 0
+  await assert.rejects(controlSystemUser(entry, 'stop', stopped, { available: () => {},
+    observe: () => ++checks === 1 ? stopped : running('replacement'), invoke: () => assert.fail(), executionRequest: async () => {} }),
+  { code: 'CRABOT_SYSTEM_STOP_UNKNOWN' })
+})
+
 test('startup is not successful until module health is verified', async t => {
   const entry = fixture(t); let calls = 0
   await assert.rejects(controlSystemUser(entry, 'start', stopped, { available: () => {}, waitMs: 0,
