@@ -7,6 +7,13 @@ import type { ManagerKey } from './ledger-types.js'
 import { WorkerFileCache } from './receipt-store-io.js'
 import type { HarnessEvent } from './worker-events.js'
 
+/** protocol-agent-v3 §4.1：无错误 activity 冷场监督间隔（非固定心跳）。 */
+export const QUIET_SUPERVISION_MS = 15 * 60 * 1000
+
+function quietRetryAfterAt(nowIso: string): string {
+  return new Date(Date.parse(nowIso) + QUIET_SUPERVISION_MS).toISOString()
+}
+
 export interface NativeActivityCursor {
   readonly incarnation_id: IncarnationId
   readonly impl: WorkerImplId
@@ -146,6 +153,8 @@ export class NativeActivityStore {
     readonly cursor: NativeActivityCursor
     readonly activity?: ReadonlyArray<NormalizedTraceEvent>
     readonly notification?: Omit<PendingActivityNotification, 'notification_id' | 'event_written' | 'attempts' | 'retry_after_at' | 'consumed_at'>
+    /** 冷场监督计时锚点；有 activity_available 通知时必填。 */
+    readonly now?: string
   }): Promise<PendingActivityNotification | undefined> {
     return this.mutex(params.worker_id).run(async () => {
       const state = await this.read(params.worker_id)
@@ -157,6 +166,10 @@ export class NativeActivityStore {
         await this.write(params.worker_id, { ...state, cursors, activities })
         return undefined
       }
+      const nowIso = params.now
+      if (!nowIso || !Number.isFinite(Date.parse(nowIso))) {
+        throw new Error('NativeActivityStore.commitObservation requires a valid now for activity notifications')
+      }
       const existingIndex = state.notifications.findIndex((item) =>
         item.consumed_at === undefined &&
         item.incarnation_id === incoming.incarnation_id &&
@@ -164,11 +177,15 @@ export class NativeActivityStore {
       )
       if (existingIndex >= 0) {
         const existing = state.notifications[existingIndex]
+        const hasError = existing.has_error === true || incoming.has_error === true
+        const { retry_after_at: _priorRetry, ...existingRest } = existing
         const notification: PendingActivityNotification = {
-          ...existing,
+          ...existingRest,
           activity_through: incoming.activity_through,
           preview: incoming.preview,
-          has_error: existing.has_error === true || incoming.has_error === true,
+          has_error: hasError,
+          // 无错误：每次新进度刷新冷场时钟；有错误：立刻到期（清掉 defer / 失败退避）。
+          ...(hasError ? {} : { retry_after_at: quietRetryAfterAt(nowIso), attempts: 0 }),
           event: {
             ...existing.event,
             detail: {
@@ -176,7 +193,7 @@ export class NativeActivityStore {
               from_cursor: existing.activity_from,
               through_cursor: incoming.activity_through,
               preview: incoming.preview,
-              has_error: existing.has_error === true || incoming.has_error === true,
+              has_error: hasError,
             },
           },
         }
@@ -185,11 +202,13 @@ export class NativeActivityStore {
         await this.write(params.worker_id, { ...state, cursors, activities, notifications })
         return notification
       }
+      const hasError = incoming.has_error === true
       const notification: PendingActivityNotification = {
         ...incoming,
         notification_id: randomUUID(),
         event_written: false,
         attempts: 0,
+        ...(hasError ? {} : { retry_after_at: quietRetryAfterAt(nowIso) }),
       }
       await this.write(params.worker_id, {
         ...state,
@@ -198,6 +217,34 @@ export class NativeActivityStore {
         notifications: [...state.notifications, notification],
       })
       return notification
+    })
+  }
+
+  /**
+   * 启动对账：为尚无 `retry_after_at` 的无错误 pending activity 武装冷场计时，
+   * 避免升级后把历史未读立刻当成可投递。
+   */
+  async armQuietSupervision(workerId: string, nowIso: string): Promise<void> {
+    if (!Number.isFinite(Date.parse(nowIso))) {
+      throw new Error('NativeActivityStore.armQuietSupervision requires a valid now')
+    }
+    await this.mutex(workerId).run(async () => {
+      const state = await this.read(workerId)
+      let changed = false
+      const notifications = state.notifications.map((item) => {
+        if (
+          item.consumed_at !== undefined ||
+          item.event.kind !== 'activity_available' ||
+          item.has_error === true ||
+          item.retry_after_at !== undefined
+        ) {
+          return item
+        }
+        changed = true
+        return { ...item, retry_after_at: quietRetryAfterAt(nowIso), attempts: 0 }
+      })
+      if (!changed) return
+      await this.write(workerId, { ...state, notifications })
     })
   }
 

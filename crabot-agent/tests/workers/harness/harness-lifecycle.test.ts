@@ -9,7 +9,7 @@ import { join } from 'path'
 import { INPUT_DELIVERY_TIMEOUT_MS, WorkerHarness, WorkerNotFoundError, TaskCancelledError, type HarnessDeps, type SpawnWorkerParams } from '../../../src/workers/harness/harness'
 import { LedgerStore } from '../../../src/workers/harness/ledger-store'
 import { WorkspaceManager } from '../../../src/workers/harness/workspace-manager'
-import { NativeActivityStore } from '../../../src/workers/harness/native-activity-store'
+import { NativeActivityStore, QUIET_SUPERVISION_MS } from '../../../src/workers/harness/native-activity-store'
 import { WorkerTurnStore } from '../../../src/workers/harness/worker-turn-store'
 import { WorkspaceGitInspector } from '../../../src/workers/harness/workspace-git-inspector'
 import { captureLegacyWorkspaceExecutions } from '../../../src/workers/harness/workspace-legacy-executions'
@@ -276,6 +276,19 @@ function deferred(): { readonly promise: Promise<void>; readonly resolve: () => 
   let resolve!: () => void
   const promise = new Promise<void>((done) => { resolve = done })
   return { promise, resolve }
+}
+
+/** 推进冷场监督时钟并触发 due 投递（无错误 activity 默认不立刻唤醒）。 */
+async function deliverAfterQuietSupervision(
+  harness: WorkerHarness,
+  workerId: string,
+  extraMs = 0,
+): Promise<void> {
+  nowValue += QUIET_SUPERVISION_MS + extraMs
+  const internals = harness as unknown as {
+    deliverNativeActivityNotifications(workerId: string): Promise<void>
+  }
+  await internals.deliverNativeActivityNotifications(workerId)
 }
 
 async function makeHarness(
@@ -1144,14 +1157,31 @@ describe('WorkerHarness.handleStateChange', () => {
     }
 
     harness.handleNativeActivity(handle)
-    await waitUntil(async () => route.mock.calls.length === 1)
+    await waitUntil(async () => {
+      try {
+        const state = JSON.parse(await fs.readFile(join(workersDir, worker.worker_id, 'native-activity.json'), 'utf8'))
+        return state.notifications[0]?.retry_after_at !== undefined
+      } catch {
+        return false
+      }
+    })
+    expect(route).not.toHaveBeenCalled()
     harness.handleNativeActivity(handle)
     await new Promise((resolve) => setTimeout(resolve, 25))
+    expect(route).not.toHaveBeenCalled()
+
+    await deliverAfterQuietSupervision(harness, worker.worker_id)
+    await waitUntil(async () => route.mock.calls.length === 1)
 
     expect(route).toHaveBeenCalledTimes(1)
     expect(route.mock.calls[0][1]).toMatchObject({
       kind: 'activity_available',
-      detail: { from_cursor: 'opaque-activity-start', through_cursor: 'opaque-activity-two', has_error: false },
+      detail: {
+        from_cursor: 'opaque-activity-start',
+        through_cursor: 'opaque-activity-two',
+        has_error: false,
+        quiet_supervision: true,
+      },
     })
     expect(route.mock.calls[0][1].detail?.from_cursor).not.toBe('0')
     expect(route.mock.calls[0][1].detail?.through_cursor).not.toBe('2')
@@ -1244,6 +1274,7 @@ describe('WorkerHarness.handleStateChange', () => {
     await internals.collectNativeActivity(handle)
     const notification = (await internals.nativeActivityStore.pending(worker.worker_id))[0]
     if (!notification) throw new Error('expected pending native activity notification')
+    nowValue += QUIET_SUPERVISION_MS
 
     let releaseFirstAppend!: () => void
     const firstAppend = new Promise<void>((resolve) => { releaseFirstAppend = resolve })
@@ -1296,7 +1327,19 @@ describe('WorkerHarness.handleStateChange', () => {
     }
 
     harness.handleNativeActivity(handle)
-    await waitUntil(async () => route.mock.calls.length === 1)
+    await waitUntil(async () => {
+      try {
+        const state = JSON.parse(await fs.readFile(join(workersDir, worker.worker_id, 'native-activity.json'), 'utf8'))
+        return state.notifications[0]?.retry_after_at !== undefined
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+        throw error
+      }
+    })
+    const firstQuietAt = JSON.parse(await fs.readFile(join(workersDir, worker.worker_id, 'native-activity.json'), 'utf8'))
+      .notifications[0].retry_after_at as string
+    expect(route).not.toHaveBeenCalled()
+
     nativeTrace.push({ ts: '2026-08-20T00:00:01.000Z', kind: 'message', role: 'assistant', summary: '再完成第二步' })
     harness.handleNativeActivity(handle)
     await waitUntil(async () => {
@@ -1305,11 +1348,12 @@ describe('WorkerHarness.handleStateChange', () => {
     })
 
     const state = JSON.parse(await fs.readFile(join(workersDir, worker.worker_id, 'native-activity.json'), 'utf8'))
+    expect(route).not.toHaveBeenCalled()
     expect(state.notifications).toHaveLength(1)
     expect(state.notifications[0]).toMatchObject({
       activity_from: 'opaque-activity-start',
       activity_through: 'opaque-activity-two',
-      attempts: 1,
+      attempts: 0,
       event: {
         kind: 'activity_available',
         detail: {
@@ -1320,6 +1364,7 @@ describe('WorkerHarness.handleStateChange', () => {
         },
       },
     })
+    expect(Date.parse(state.notifications[0].retry_after_at)).toBeGreaterThan(Date.parse(firstQuietAt))
   })
 
   it('assistant/error 无论到达顺序如何，合并通知都保留 error 标记和最早起点', async () => {
@@ -1349,13 +1394,29 @@ describe('WorkerHarness.handleStateChange', () => {
       }
 
       harness.handleNativeActivity(handle)
-      await waitUntil(() => route.mock.calls.length === 1)
+      if (order[0].kind === 'error') {
+        await waitUntil(() => route.mock.calls.length === 1)
+      } else {
+        await waitUntil(async () => {
+          try {
+            const state = JSON.parse(await fs.readFile(join(workersDir, worker.worker_id, 'native-activity.json'), 'utf8'))
+            return state.notifications[0]?.retry_after_at !== undefined
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+            throw error
+          }
+        })
+        expect(route).not.toHaveBeenCalled()
+      }
       nativeTrace.push(order[1])
       harness.handleNativeActivity(handle)
       await waitUntil(async () => {
         const state = JSON.parse(await fs.readFile(join(workersDir, worker.worker_id, 'native-activity.json'), 'utf8'))
-        return state.cursors[0]?.offset === 2
+        return state.cursors[0]?.offset === 2 && state.notifications[0]?.has_error === true
       })
+      if (order[0].kind !== 'error') {
+        await waitUntil(() => route.mock.calls.length === 1)
+      }
 
       const state = JSON.parse(await fs.readFile(join(workersDir, worker.worker_id, 'native-activity.json'), 'utf8'))
       expect(state.notifications).toHaveLength(1)
@@ -1365,6 +1426,8 @@ describe('WorkerHarness.handleStateChange', () => {
         has_error: true,
         event: { kind: 'activity_available', detail: { has_error: true } },
       })
+      // has_error 合并后必须立刻投递；route 已在上方 waitUntil 验证。
+      expect(route.mock.calls.length).toBeGreaterThanOrEqual(1)
     }
   })
 
@@ -1436,6 +1499,12 @@ describe('WorkerHarness.handleStateChange', () => {
     const incarnation = worker.incarnations[0]
     const handle = { ...incarnation, impl: 'builtin' as const, worker_id: worker.worker_id, session_ref: incarnation.session_ref }
     harness.handleNativeActivity(handle)
+    await waitUntil(async () => {
+      try {
+        return JSON.parse(await fs.readFile(join(workersDir, worker.worker_id, 'native-activity.json'), 'utf8')).notifications[0]?.retry_after_at !== undefined
+      } catch { return false }
+    })
+    await deliverAfterQuietSupervision(harness, worker.worker_id)
     await waitUntil(() => route.mock.calls.length === 1)
     nativeTrace.push({ ts: '2026-09-21T00:00:01Z', kind: phase === 'idle' ? 'lifecycle' : 'error', summary: phase,
       detail: { kind: 'worker_runtime', version: 1, event: phase, runtime: {
@@ -1452,7 +1521,7 @@ describe('WorkerHarness.handleStateChange', () => {
     expect(route).toHaveBeenCalledTimes(1)
   })
 
-  it('投递旧 activity 时出现新片段，会继续投递新的 high-water 而不错误消费', async () => {
+  it('投递旧 activity 时出现新片段，会继续投递新的 high-water 而不错误消费', { timeout: 15_000 }, async () => {
     const nativeTrace: NormalizedTraceEvent[] = [
       { ts: '2026-08-20T00:00:00.000Z', kind: 'message', role: 'assistant', summary: 'first activity' },
     ]
@@ -1474,11 +1543,31 @@ describe('WorkerHarness.handleStateChange', () => {
     }
 
     harness.handleNativeActivity(handle)
+    await waitUntil(async () => {
+      try {
+        return JSON.parse(await fs.readFile(join(workersDir, worker.worker_id, 'native-activity.json'), 'utf8')).notifications[0]?.retry_after_at !== undefined
+      } catch { return false }
+    })
+    const internals = harness as unknown as {
+      deliverNativeActivityNotifications(workerId: string): Promise<void>
+    }
+    // 不能 await 投递：route 会卡住等 releaseFirst（与原测试同构）。
+    nowValue += QUIET_SUPERVISION_MS
+    void internals.deliverNativeActivityNotifications(worker.worker_id)
     await waitUntil(() => route.mock.calls.length === 1)
     nativeTrace.push({ ts: '2026-08-20T00:00:01.000Z', kind: 'message', role: 'assistant', summary: 'second activity' })
     harness.handleNativeActivity(handle)
     await waitUntil(async () => JSON.parse(await fs.readFile(join(workersDir, worker.worker_id, 'native-activity.json'), 'utf8')).cursors[0]?.offset === 2)
     releaseFirst()
+    // 首轮 admit 因 high-water 已合并而 stale（不记 attempts，只触发再投递）；
+    // 合并已刷新冷场时钟，等窗口到期后再投一次合并后的 high-water。
+    await waitUntil(async () => {
+      const state = JSON.parse(await fs.readFile(join(workersDir, worker.worker_id, 'native-activity.json'), 'utf8'))
+      return state.notifications[0]?.activity_through === 'opaque-activity-two'
+        && state.notifications[0]?.retry_after_at !== undefined
+        && state.notifications[0]?.consumed_at === undefined
+    })
+    await deliverAfterQuietSupervision(harness, worker.worker_id)
     await waitUntil(() => route.mock.calls.length === 2)
     await waitUntil(async () => {
       const state = JSON.parse(await fs.readFile(join(workersDir, worker.worker_id, 'native-activity.json'), 'utf8'))
@@ -1486,13 +1575,13 @@ describe('WorkerHarness.handleStateChange', () => {
     })
 
     expect(route.mock.calls[1][1]).toMatchObject({
-      detail: { from_cursor: 'opaque-activity-start', through_cursor: 'opaque-activity-two' },
+      detail: { from_cursor: 'opaque-activity-start', through_cursor: 'opaque-activity-two', quiet_supervision: true },
     })
     const state = JSON.parse(await fs.readFile(join(workersDir, worker.worker_id, 'native-activity.json'), 'utf8'))
     expect(state.notifications[0]).toMatchObject({ activity_through: 'opaque-activity-two', consumed_at: expect.any(String) })
   })
 
-  it('未消费通知按持久指数退避重投，合并 activity 不重置其节奏', async () => {
+  it('无错误 activity 投递失败后按退避重投；新进度会刷新冷场时钟', async () => {
     const nativeTrace: NormalizedTraceEvent[] = [
       { ts: '2026-08-20T00:00:00.000Z', kind: 'message', role: 'assistant', summary: 'first activity' },
     ]
@@ -1512,6 +1601,12 @@ describe('WorkerHarness.handleStateChange', () => {
     }
 
     harness.handleNativeActivity(handle)
+    await waitUntil(async () => {
+      try {
+        return JSON.parse(await fs.readFile(join(workersDir, worker.worker_id, 'native-activity.json'), 'utf8')).notifications[0]?.retry_after_at !== undefined
+      } catch { return false }
+    })
+    await deliverAfterQuietSupervision(harness, worker.worker_id)
     await waitUntil(() => route.mock.calls.length === 1)
     await waitUntil(async () => {
       const state = JSON.parse(await fs.readFile(join(workersDir, worker.worker_id, 'native-activity.json'), 'utf8'))
@@ -1528,10 +1623,19 @@ describe('WorkerHarness.handleStateChange', () => {
     state = JSON.parse(await fs.readFile(join(workersDir, worker.worker_id, 'native-activity.json'), 'utf8'))
     expect(route).toHaveBeenCalledTimes(1)
     expect(state.notifications[0]).toMatchObject({
-      attempts: 1,
-      retry_after_at: firstRetryAt,
+      attempts: 0,
       activity_through: 'opaque-activity-two',
     })
+    expect(Date.parse(state.notifications[0].retry_after_at) - nowValue).toBeGreaterThanOrEqual(QUIET_SUPERVISION_MS - 5_000)
+    expect(Date.parse(state.notifications[0].retry_after_at) - nowValue).toBeLessThanOrEqual(QUIET_SUPERVISION_MS + 5_000)
+
+    await deliverAfterQuietSupervision(harness, worker.worker_id)
+    await waitUntil(() => route.mock.calls.length === 2)
+    await waitUntil(async () => {
+      const next = JSON.parse(await fs.readFile(join(workersDir, worker.worker_id, 'native-activity.json'), 'utf8'))
+      return next.notifications[0]?.attempts === 1
+    })
+    state = JSON.parse(await fs.readFile(join(workersDir, worker.worker_id, 'native-activity.json'), 'utf8'))
 
     const delays = [60_000, 120_000, 300_000, 300_000]
     for (let attempt = 2; attempt <= 5; attempt++) {
@@ -1542,7 +1646,7 @@ describe('WorkerHarness.handleStateChange', () => {
       expect(state.notifications[0].attempts).toBe(attempt)
       expect(Date.parse(state.notifications[0].retry_after_at) - previousRetryAt).toBe(delays[attempt - 2] + 1_000)
     }
-    expect(route).toHaveBeenCalledTimes(5)
+    expect(route).toHaveBeenCalledTimes(6)
   })
 
   it('tool-only 原生 trace 只推进 high-water，不唤醒 Manager', async () => {
@@ -1573,19 +1677,106 @@ describe('WorkerHarness.handleStateChange', () => {
     expect(route).not.toHaveBeenCalled()
   })
 
+  it('无错误 activity 冷场不足 15 分钟不唤醒；满 15 分钟恰好一次监督唤醒', async () => {
+    const nativeTrace: NormalizedTraceEvent[] = [
+      { ts: '2026-08-20T00:00:00.000Z', kind: 'message', role: 'assistant', summary: '进展 A' },
+    ]
+    const route = vi.fn(async () => ({ consumed: true }))
+    const { harness, workersDir } = await makeHarness({ nativeTrace }, { onOperationNotification: route })
+    const worker = await harness.spawnWorker(spawnParams())
+    const incarnation = worker.incarnations[0]
+    const handle = {
+      worker_id: worker.worker_id,
+      incarnation_id: incarnation.incarnation_id,
+      seq: incarnation.seq,
+      impl: 'builtin' as const,
+      session_ref: incarnation.session_ref,
+    }
+    const internals = harness as unknown as {
+      deliverNativeActivityNotifications(workerId: string): Promise<void>
+    }
+
+    harness.handleNativeActivity(handle)
+    await waitUntil(async () => {
+      try {
+        return JSON.parse(await fs.readFile(join(workersDir, worker.worker_id, 'native-activity.json'), 'utf8')).notifications[0]?.retry_after_at !== undefined
+      } catch { return false }
+    })
+    let quietAt = Date.parse(JSON.parse(await fs.readFile(join(workersDir, worker.worker_id, 'native-activity.json'), 'utf8')).notifications[0].retry_after_at)
+    nowValue = quietAt - 2_000
+    await internals.deliverNativeActivityNotifications(worker.worker_id)
+    expect(route).not.toHaveBeenCalled()
+
+    nativeTrace.push({ ts: '2026-08-20T00:00:01.000Z', kind: 'message', role: 'assistant', summary: '进展 B' })
+    harness.handleNativeActivity(handle)
+    await waitUntil(async () => JSON.parse(await fs.readFile(join(workersDir, worker.worker_id, 'native-activity.json'), 'utf8')).cursors[0]?.offset === 2)
+    quietAt = Date.parse(JSON.parse(await fs.readFile(join(workersDir, worker.worker_id, 'native-activity.json'), 'utf8')).notifications[0].retry_after_at)
+    nowValue = quietAt - 2_000
+    await internals.deliverNativeActivityNotifications(worker.worker_id)
+    expect(route).not.toHaveBeenCalled()
+
+    nowValue = quietAt
+    await internals.deliverNativeActivityNotifications(worker.worker_id)
+    await waitUntil(() => route.mock.calls.length === 1)
+    expect(route.mock.calls[0][1]).toMatchObject({
+      kind: 'activity_available',
+      detail: {
+        quiet_supervision: true,
+        has_error: false,
+        through_cursor: 'opaque-activity-two',
+        preview: '进展 B',
+      },
+    })
+  })
+
+  it('has_error=true 仍立刻唤醒且不打冷场标记', async () => {
+    const route = vi.fn(async () => ({ consumed: true }))
+    const { harness } = await makeHarness({
+      nativeTrace: [{ ts: '2026-08-20T00:00:00.000Z', kind: 'error', summary: 'boom' }],
+    }, { onOperationNotification: route })
+    const worker = await harness.spawnWorker(spawnParams())
+    const incarnation = worker.incarnations[0]
+    harness.handleNativeActivity({
+      worker_id: worker.worker_id,
+      incarnation_id: incarnation.incarnation_id,
+      seq: incarnation.seq,
+      impl: 'builtin',
+      session_ref: incarnation.session_ref,
+    })
+    await waitUntil(() => route.mock.calls.length === 1)
+    expect(route.mock.calls[0][1]).toMatchObject({
+      kind: 'activity_available',
+      detail: { has_error: true },
+    })
+    expect(route.mock.calls[0][1].detail?.quiet_supervision).toBeUndefined()
+  })
+
   it('五分钟活性巡检会无 TUI 对账 CLI 原生 session，作为文件监听的漏事件兜底', async () => {
     const route = vi.fn(async () => ({ consumed: true }))
-    const { harness, fake } = await makeHarness({
+    const { harness, fake, workersDir } = await makeHarness({
       implId: 'claude-code',
       nativeTrace: [{ ts: '2026-08-20T00:00:00.000Z', kind: 'message', role: 'assistant', summary: 'missed file watch activity' }],
     }, { onOperationNotification: route })
     const worker = await harness.spawnWorker({ ...spawnParams(), impl: 'claude-code' })
 
     await harness.sweepLiveness()
+    await waitUntil(async () => {
+      try {
+        return JSON.parse(await fs.readFile(join(workersDir, worker.worker_id, 'native-activity.json'), 'utf8')).notifications[0]?.retry_after_at !== undefined
+      } catch { return false }
+    })
+    expect(route).not.toHaveBeenCalled()
+
+    nowValue += QUIET_SUPERVISION_MS
+    await harness.sweepLiveness()
 
     expect(route).toHaveBeenCalledWith(
       `test::friend-1`,
-      expect.objectContaining({ worker_id: worker.worker_id, kind: 'activity_available' }),
+      expect.objectContaining({
+        worker_id: worker.worker_id,
+        kind: 'activity_available',
+        detail: expect.objectContaining({ quiet_supervision: true }),
+      }),
       expect.objectContaining({ notification_id: expect.any(String), activity_through: 'opaque-activity-one' }),
     )
     expect(fake.readTerminalCalls).toEqual([])
@@ -1594,7 +1785,7 @@ describe('WorkerHarness.handleStateChange', () => {
   it('未消费的 activity 和 completed turn 通知会从持久记录重放', async () => {
     let consume = false
     const route = vi.fn(async () => ({ consumed: consume }))
-    const { harness } = await makeHarness({
+    const { harness, workersDir } = await makeHarness({
       nativeTrace: [{ ts: '2026-08-20T00:00:00.000Z', kind: 'message', role: 'assistant', summary: '待交付' }],
     }, { onOperationNotification: route })
     const worker = await harness.spawnWorker(spawnParams())
@@ -1608,11 +1799,17 @@ describe('WorkerHarness.handleStateChange', () => {
     }
 
     harness.handleNativeActivity(handle)
-    await waitUntil(async () => route.mock.calls.length === 1)
+    await waitUntil(async () => {
+      try {
+        return JSON.parse(await fs.readFile(join(workersDir, worker.worker_id, 'native-activity.json'), 'utf8')).notifications[0]?.retry_after_at !== undefined
+      } catch { return false }
+    })
+    expect(route).not.toHaveBeenCalled()
     harness.handleStateChange(handle, 'idle', { completionSource: 'builtin_end_turn' })
     await waitUntil(async () => (await harness.getWorkerTurn(worker.worker_id)) !== undefined)
+    await waitUntil(() => route.mock.calls.some(([, event]) => event.kind === 'turn_completed'))
     consume = true
-    nowValue += 5 * 60_000
+    nowValue += QUIET_SUPERVISION_MS
     await harness.reconcileNativeActivityOnStartup()
     const activityStore = (harness as unknown as { nativeActivityStore: NativeActivityStore }).nativeActivityStore
     await waitUntil(async () => (await activityStore.pending(worker.worker_id)).length === 0)
@@ -1706,12 +1903,13 @@ describe('WorkerHarness.handleStateChange', () => {
       activity_from: '0',
       activity_through: '1',
       preview: 'legacy pending activity',
+      has_error: true,
       event: {
         ts: '2026-08-20T00:00:00.000Z',
         kind: 'activity_available',
         worker_id: worker.worker_id,
         seq: incarnation.seq,
-        detail: { from_cursor: '0', through_cursor: '1', preview: 'legacy pending activity' },
+        detail: { from_cursor: '0', through_cursor: '1', preview: 'legacy pending activity', has_error: true },
       },
     })
     const logError = vi.spyOn(console, 'error').mockImplementation(() => undefined)
@@ -1758,12 +1956,23 @@ describe('WorkerHarness.handleStateChange', () => {
 
     nativeTrace.push({ ts: '2026-08-20T00:00:01.000Z', kind: 'message', role: 'assistant', summary: '重启后的新文本' })
     harness.handleNativeActivity(handle)
+    await waitUntil(async () => {
+      try {
+        return JSON.parse(await fs.readFile(join(workersDir, worker.worker_id, 'native-activity.json'), 'utf8')).notifications[0]?.retry_after_at !== undefined
+      } catch { return false }
+    })
+    expect(route).not.toHaveBeenCalled()
+    await deliverAfterQuietSupervision(harness, worker.worker_id)
     await waitUntil(() => route.mock.calls.length === 1)
     expect(route).toHaveBeenCalledWith(
       `test::friend-1`,
       expect.objectContaining({
         kind: 'activity_available',
-        detail: expect.objectContaining({ from_cursor: 'opaque-activity-one', through_cursor: 'opaque-activity-two' }),
+        detail: expect.objectContaining({
+          from_cursor: 'opaque-activity-one',
+          through_cursor: 'opaque-activity-two',
+          quiet_supervision: true,
+        }),
       }),
       expect.objectContaining({ notification_id: expect.any(String), activity_through: 'opaque-activity-two' }),
     )
@@ -1779,7 +1988,13 @@ describe('WorkerHarness.handleStateChange', () => {
     fake.emitStateChange(handle, 'exited', undefined, 'completed')
     await waitUntil(async () => (await harness.listWorkers(`test::friend-1` as ManagerKey))[0]?.task.status === 'halted')
     await waitUntil(async () => JSON.parse(await fs.readFile(join(workersDir, worker.worker_id, 'native-activity.json'), 'utf8')).cursors[0]?.offset === 1)
-    await waitUntil(() => route.mock.calls.some(([, event]) => event.kind === 'activity_available'))
+    // 终态后无错误 activity 不唤醒；未读冷场责任在投递时直接结算。
+    await waitUntil(async () => {
+      const state = JSON.parse(await fs.readFile(join(workersDir, worker.worker_id, 'native-activity.json'), 'utf8'))
+      const pending = state.notifications.filter((item: { consumed_at?: string }) => item.consumed_at === undefined)
+      return pending.length === 0
+    })
+    expect(route.mock.calls.filter(([, event]) => event.kind === 'activity_available')).toEqual([])
     route.mockClear()
     const readTrace = vi.spyOn(fake, 'readTrace')
     const internals = harness as unknown as { collectNativeActivity(handle: typeof handle): Promise<void> }
