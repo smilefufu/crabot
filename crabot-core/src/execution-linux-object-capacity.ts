@@ -59,7 +59,7 @@ function parse(value:LinuxExecutionObjectCapacityProfile):LinuxExecutionObjectCa
   keys(value,'control_max_descendants,helpers,infrastructure,max_control_slots,max_helpers,max_work_slots,platform,producer,version,work_max_descendants')
   if(value.version!==1||value.producer!=='opensandbox-1.2.1-crabot-v1'
     ||![value.max_work_slots,value.max_control_slots,value.max_helpers,value.work_max_descendants,value.control_max_descendants].every(positive)
-    ||value.max_work_slots>65536||value.max_control_slots>99||value.max_helpers>256
+    ||value.max_work_slots>65536||value.max_control_slots>200||value.max_helpers>256
     ||value.work_max_descendants<6||value.work_max_descendants>1048576||value.control_max_descendants>1048576)invalid()
   const p={...value,platform:scope(value.platform),infrastructure:scope(value.infrastructure),helpers:scope(value.helpers)}
   if(!within(p.infrastructure.cgroup_path,p.platform.cgroup_path)||!within(p.helpers.cgroup_path,p.platform.cgroup_path)

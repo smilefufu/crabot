@@ -136,7 +136,7 @@ export class LinuxExecutionResourceSupervisor {
         this.dispatches.set(slot.baseline_id, { journal, value: journal.initial })
       }
     }
-    if (!Array.isArray(controls) || controls.length > 99) throw new ExecutionControlError('NOT_READY')
+    if (!Array.isArray(controls) || controls.length > 200) throw new ExecutionControlError('NOT_READY')
     const work = slots.snapshot().slots, ids = new Set(work.map(slot => slot.baseline_id)), uids = new Set<number>(), instances = new Set<string>()
     const roots = [this.policy.parent.cgroup_path, ...work.map(slot => slot.parent.cgroup_path)]
     for (const value of controls) {
@@ -170,7 +170,7 @@ export class LinuxExecutionResourceSupervisor {
     const root = slot.parent.cgroup_path
     const controlRoots = [this.policy.parent.cgroup_path, root, ...[...this.controls.values()].map(item => item.parent.cgroup_path)]
     const overlaps = (left: string, right: string) => left === right || left.startsWith(right + '/') || right.startsWith(left + '/')
-    if (!existing && this.controls.size >= 99 || work.some(item => item.baseline_id === slot.baseline_id)
+    if (!existing && this.controls.size >= 200 || work.some(item => item.baseline_id === slot.baseline_id)
       || this.slots.snapshot().slots.some(item => item.baseline_id === slot.baseline_id)
       || work.some(item => controlRoots.some(other => overlaps(item.parent.cgroup_path, other)))
       || roots.some(other => overlaps(root, other))) throw new ExecutionControlError('NOT_READY')

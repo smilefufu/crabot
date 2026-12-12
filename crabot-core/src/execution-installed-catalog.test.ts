@@ -40,6 +40,28 @@ function fixture(change?: (rows: ExecutionPlatformStateChange[]) => void, person
 const digest = (file: string) => createHash('sha256').update(fs.readFileSync(file)).digest('hex')
 
 describe('installed catalog recovery from original SQL facts', () => {
+  it('reads 200 registered instances without inventing execution facilities and refuses a 201st', () => {
+    const f = fixture()
+    f.store.close(); f.store = new ExecutionPlatformState(f.state, f.limits, () => {})
+    try {
+      const changes: ExecutionPlatformStateChange[] = Array.from({ length: 199 }, (_, index) => {
+        const instance_id = createHash('sha256').update('registered-instance-' + index).digest('hex')
+        return { kind: 'instance', key: instance_id, before: null, after: { instance_id, limit: f.plan.limit } }
+      })
+      for (let offset = 0; offset < changes.length; offset += 16) f.store.commit(changes.slice(offset, offset + 16))
+      const before = digest(f.file), catalog = recoverInstalledExecutionCatalog(f.store, [f.account], f.profile)
+      expect(catalog.instance_limits.size).toBe(200)
+      expect(catalog.controls).toHaveLength(1); expect(catalog.baselines).toHaveLength(3)
+      expect(catalog.resources.size).toBe(1); expect(catalog.work_slots).toHaveLength(2)
+      expect(digest(f.file)).toBe(before)
+      const instance_id = createHash('sha256').update('overflow-instance').digest('hex')
+      f.store.commit([{ kind: 'instance', key: instance_id, before: null, after: { instance_id, limit: f.plan.limit } }])
+      const full = digest(f.file)
+      expect(() => recoverInstalledExecutionCatalog(f.store, [f.account], f.profile)).toThrow('NOT_READY')
+      expect(digest(f.file)).toBe(full)
+    } finally { f.store.close() }
+  })
+
   it('cold-recovers only the original personal installation and preserves the ledger after same-UID replacement', () => {
     const f = fixture(appendIdleCore, true), before = digest(f.file)
     try {

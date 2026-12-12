@@ -22,11 +22,11 @@ export function readLegacySystemHints({ file = '/etc/crabot/registry/ports.json'
     }
     if (size > limit) fail()
     const bytes = buffer.subarray(0, size), rows = JSON.parse(bytes.toString('utf8'))
-    if (!Array.isArray(rows) || rows.length > 99) fail()
+    if (!Array.isArray(rows) || rows.length > 200) fail()
     const users = new Set(), offsets = new Set(), hints = []
     for (const row of rows) {
       if (!row || typeof row.user !== 'string' || row.user.length > 256 || !/^[^\s\x00-\x1f\x7f/:.-][^\s\x00-\x1f\x7f/:]*$/.test(row.user)
-        || !Number.isInteger(row.offset) || row.offset < 100 || row.offset > 9900 || row.offset % 100 !== 0
+        || !Number.isInteger(row.offset) || row.offset < 100 || row.offset > 20000 || row.offset % 100 !== 0
         || users.has(row.user) || offsets.has(row.offset)) fail()
       users.add(row.user); offsets.add(row.offset); hints.push({ user: row.user, port_offset: row.offset })
     }

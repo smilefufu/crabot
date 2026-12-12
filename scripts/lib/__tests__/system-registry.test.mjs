@@ -15,6 +15,26 @@ function fixture(t) {
 }
 const options = { skip: process.platform === 'win32' }
 
+test('system registration accepts 200 bindings, preserves old offsets and refuses a 201st before preparation', options, async t => {
+  const { registry, accounts } = fixture(t)
+  const entries = Array.from({ length: 199 }, (_, i) => ({ ...entry(2000 + i), user: 'employee' + i,
+    home: '/home/employee' + i, data_dir: '/home/employee' + i + '/.crabot/data-' + (i + 1) * 100,
+    port_offset: (i + 1) * 100 }))
+  await registry.update(() => entries, { create: true })
+  const last = await registry.register('alice')
+  assert.equal(last.port_offset, 20000)
+  assert.deepEqual(registry.read().slice(0, 199), entries)
+  assert.deepEqual(await registry.register('alice'), last)
+  let prepared = false
+  await assert.rejects(registry.register('bob', { prepare: () => { prepared = true } }), /没有可用端口/)
+  assert.equal(prepared, false)
+  assert.equal(registry.read().length, 200)
+  assert.equal(accounts.size, 2, 'fixture does not create Linux users')
+  assert.throws(() => validateSystemEntries([...registry.read(), { ...entry(5000), user: 'extra',
+    home: '/home/extra', data_dir: '/home/extra/.crabot/data-20100', port_offset: 20100 }]))
+  for (const port_offset of [0, 101, 20100, 20001]) assert.throws(() => validateSystemEntries([{ ...last, port_offset }]))
+})
+
 test('system registration refuses conflicting UID, path, offset, root and injected fields', () => {
   assert.deepEqual(validateSystemEntries([entry()]), [entry()])
   for (const patch of [{ uid: 0 }, { port_offset: 1 }, { data_dir: '/' }, { data_dir: '/home/alice/../bob' },

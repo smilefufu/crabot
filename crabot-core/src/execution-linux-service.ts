@@ -279,7 +279,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
             const original = { ...existing, account: { ...existing.account, enabled: plan.account.enabled, autostart: plan.account.autostart } }
             if (!isDeepStrictEqual(original, candidate) || !isDeepStrictEqual(provisionedAccounts.get(plan.instance_id)
               ?? c.resources.inventory.account(plan.instance_id), plan.resources)) throw new ExecutionControlError('NOT_READY')
-          } else if (bindings.size >= 99) throw new ExecutionControlError('NOT_READY')
+          } else if (bindings.size >= 200) throw new ExecutionControlError('NOT_READY')
           const publishSlots = slots.stageProvision(prepared.work_slots), publishControl = supervisor.stageControl(control, prepared.work_slots)
           return () => {
             assertOwner();store.assertAvailable()

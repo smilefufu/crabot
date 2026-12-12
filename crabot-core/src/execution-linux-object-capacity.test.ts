@@ -63,6 +63,16 @@ function fixture() {
 }
 
 describe('bounded Linux object capacity',()=>{
+  it.each([200,201])('keeps the fixed control object ceiling at 200 for profile %s',count=>{
+    const f=fixture();f.profile.max_control_slots=count
+    f.profile.platform.max_descendants=8*f.profile.max_work_slots+4*count+f.profile.max_helpers+5;f.save()
+    if(count===200){
+      expect(()=>f.capacity.inventory(2,200,2)).not.toThrow()
+      expect(()=>f.capacity.inventory(2,201,2)).toThrow('CAPACITY_WAIT')
+    }else expect(()=>f.capacity.inventory(2,count,2)).toThrow('NOT_READY')
+    expect(f.descriptors.size).toBe(0)
+  })
+
   it('accepts five dying objects while reserving every possible new work object',async()=>{
     const f=fixture();f.stats(f.target.parent,0,5)
     await f.capacity.verify('work',f.target)

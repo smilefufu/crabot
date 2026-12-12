@@ -50,7 +50,7 @@ function decodeAttempt(attempt: Attempt): void {
   keys(attempt, 'autostart_invocation_id,boot_id,entries,operation_id,source_boot_id')
   if (!controlUuid(attempt.boot_id) || !controlUuid(attempt.source_boot_id) || attempt.boot_id === attempt.source_boot_id
     || !controlUuid(attempt.operation_id) || attempt.autostart_invocation_id !== null && !/^[a-f0-9]{32}$/.test(attempt.autostart_invocation_id)
-    || !Array.isArray(attempt.entries) || attempt.entries.length > 99) invalid()
+    || !Array.isArray(attempt.entries) || attempt.entries.length > 200) invalid()
   const ids = new Set<string>()
   for (const [index, entry] of attempt.entries.entries()) {
     keys(entry, 'after_sha256,autostart,before_sha256,instance_id,operation_id,phase,reason,retirement_proofs,uid')

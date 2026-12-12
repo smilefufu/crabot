@@ -145,7 +145,7 @@ async function command(target: string, args: string[], source?: number): Promise
 export async function prepareLinuxExecutionWorkspaceAnchor(value: WorkspaceAnchor, assertCurrent: () => void): Promise<void> {
   root(value);assertCurrent();protectedParent(value.target)
   if (preparing.has(value.target) || producers.has(value.target)) throw new ExecutionControlError('OUTCOME_UNKNOWN')
-  if (new Set([...preparing, ...producers.keys()]).size >= 99) throw new ExecutionControlError('CAPACITY_WAIT')
+  if (new Set([...preparing, ...producers.keys()]).size >= 200) throw new ExecutionControlError('CAPACITY_WAIT')
   preparing.add(value.target)
   let fd: number | undefined
   try {

@@ -58,7 +58,7 @@ export function recoverInstalledExecutionCatalog(store: ExecutionPlatformState, 
 } {
   store.assertAvailable()
   const instances = store.list('instance'), baselines = store.list('baseline'), work_slots = store.list('work_slot')
-  if (instances.length > 99 || new Set(accounts.map(a => a.uid)).size !== accounts.length
+  if (instances.length > 200 || new Set(accounts.map(a => a.uid)).size !== accounts.length
     || new Set(accounts.map(instance)).size !== accounts.length) return invalid()
   const instance_limits = new Map(instances.map(row => [row.instance_id, row.limit]))
   const resources = new Map<string, LinuxExecutionAccount>(), controls: LinuxExecutionServiceConfiguration['controls'][number][] = []

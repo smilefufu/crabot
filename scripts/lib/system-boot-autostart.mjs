@@ -15,7 +15,7 @@ function excludedTargets(store, bootId) {
   const items = plan?.instances ?? plan?.items
   if (!record || record.schema_version !== 1 || record.phase !== maintenance.phase || plan.id !== maintenance.id
     || !['start', 'stop', 'restart', 'upgrade', 'conversion'].includes(maintenance.operation)
-    || maintenance.operation !== (plan.kind ?? plan.action) || !Array.isArray(items) || items.length > 99
+    || maintenance.operation !== (plan.kind ?? plan.action) || !Array.isArray(items) || items.length > 200
     || !maintenance.targets.every(uid) || new Set(maintenance.targets).size !== maintenance.targets.length
     || JSON.stringify(items.map(item => item.entry?.uid)) !== JSON.stringify(maintenance.targets)
     || !maintenance.unsettled.every(value => uid(value) && maintenance.targets.includes(value))
@@ -45,7 +45,7 @@ export async function coordinateSystemBootAutostart(bootId, targets, assertCurre
     current()
     const excluded = excludedTargets(new SystemOperationStore(registry), bootId)
     const accounts = registry.read(), selected = targets()
-    if (!Array.isArray(selected) || selected.length > 99 || !selected.every(uid)
+    if (!Array.isArray(selected) || selected.length > 200 || !selected.every(uid)
       || new Set(selected).size !== selected.length) invalid()
     const eligible = selected.filter(value => !excluded.has(value)
       && accounts.some(entry => entry.uid === value && entry.enabled && entry.autostart))

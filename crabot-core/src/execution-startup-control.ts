@@ -36,7 +36,7 @@ export class ExecutionStartupControl {
   private readonly busy = new Set<number>()
   private startsSuspended = false
   constructor(private readonly dependencies: Dependencies) {
-    if (process.platform !== 'linux' || process.getuid?.() !== 0 || dependencies.launchers.size > 99
+    if (process.platform !== 'linux' || process.getuid?.() !== 0 || dependencies.launchers.size > 200
       || typeof dependencies.assertOwner !== 'function' || typeof dependencies.assertAvailable !== 'function'
       || typeof dependencies.assertControlProtection !== 'function') fail('NOT_READY')
     dependencies.assertOwner()
