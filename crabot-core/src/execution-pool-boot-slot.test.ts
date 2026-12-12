@@ -8,6 +8,7 @@ import { stageExecutionControlPoolCore } from './execution-control-pool-core-sta
 import { stageExecutionWorkPoolDomain } from './execution-work-pool-domain-state.js'
 import { readExecutionPoolBootSource } from './execution-pool-boot-source.js'
 import { ExecutionPoolBootSlotJournal, recoverExecutionPoolBootSlot } from './execution-pool-boot-slot.js'
+import { readExecutionPoolBootInventory } from './execution-pool-boot-inventory.js'
 import { executionPoolBootExitScope } from './execution-pool-boot-native-exit.js'
 import { createHash } from 'node:crypto'
 import { vi } from 'vitest'
@@ -66,7 +67,9 @@ function bootFixture(index=0){
   const state=directories.at(-1)!,file=path.join(state,'slot-'+predecessor.baseline.baseline_id+'.json')
   const context={operation_id:uuid(80),binding:{core_id:'c'.repeat(64),profile_sha256:'d'.repeat(64),boot_id:uuid(2)},source_boot_id:uuid(1)}
   const planned={baseline:predecessor.baseline,parent:predecessor.parent},owner=vi.fn()
-  const initial='e'.repeat(64),node='/opt/crabot/node'
+  const first={version:1 as const,operation_id:uuid(90),binding:{...context.binding,boot_id:uuid(1)},phase:'prepared' as const,
+    slots:f.slots.map(slot=>({slot:{baseline:slot.baseline,parent:slot.parent},phase:'observed' as const,identity:slot.identity}))}
+  const preparation={read:vi.fn(()=>structuredClone(first))},initial=createHash('sha256').update(JSON.stringify(first)).digest('hex'),node='/opt/crabot/node'
   const journal=()=>new ExecutionPoolBootSlotJournal(file,planned,context,initial,node,f.helper,owner)
   const effects=new Map<string,any>(),identity={boot_id:uuid(2),cgroup_inode:'900',invocation_id:'b'.repeat(32)}
   const driver={exit:vi.fn(async(source:any)=>{
@@ -79,7 +82,7 @@ function bootFixture(index=0){
     expect(journal().read()?.current.phase).toBe('dispatching');effects.set(operation,identity);return identity
   }),observe:vi.fn(async(operation:string)=>effects.get(operation)??null)}
   const run=(source=f.read(index),j=journal())=>recoverExecutionPoolBootSlot(j,f.store,source,predecessor,driver,owner)
-  return {...f,file,context,planned,initial,node,owner,journal,driver,effects,identity,run}
+  return {...f,file,context,planned,initial,node,owner,journal,driver,effects,identity,run,first,preparation}
 }
 
 describe.skipIf(!process.getuid)('durable per-position pool boot operations with real SQL and Native seams',()=>{
@@ -210,5 +213,73 @@ describe.skipIf(!process.getuid)('durable per-position pool boot operations with
     f.store.commit([{kind:'pool_control_dispatch',key:lease.baseline_id,before:null,after:helper}])
     await expect(f.run(f.journal().read()!.current.source)).rejects.toThrow('OUTCOME_UNKNOWN')
     expect(f.store.read('pool_control_dispatch',lease.baseline_id)).toEqual(helper);expect(f.ledger.snapshot()).toEqual(before);expect(f.driver.create).not.toHaveBeenCalled()
+  })
+})
+
+describe.skipIf(!process.getuid)('current physical pool stock and separately retained old SQL source',()=>{
+  const inventory=(f:ReturnType<typeof bootFixture>)=>readExecutionPoolBootInventory(f.preparation,f.store,f.context,f.journal(),f.node,f.helper,f.owner)
+
+  it.each([0,1])('loads new stock while retaining exact old control/work source and C index=%s',async index=>{
+    const f=bootFixture(index)
+    if(index===0)f.control();else{const reserved=f.work();f.claim(reserved.lease);f.ledger.commit(reserved.commitment)}
+    const source=f.read(index),before=f.ledger.snapshot(),oldCore=source.core,oldWork=source.work_slot
+    await f.run(source);const current=inventory(f)
+    expect(current.slot.identity).toEqual(f.identity);expect(current.source()).toEqual({...source,control_dispatch:null,work_dispatch:null})
+    expect(current.source().slot.identity.boot_id).toBe(uuid(1));expect(f.ledger.snapshot()).toEqual(before)
+    expect(f.store.read('core',source.slot.baseline.baseline_id)).toEqual(oldCore);expect(f.store.read('work_slot',source.slot.baseline.baseline_id)).toEqual(oldWork)
+  })
+
+  it('reads the actual current-boot logical graph after an unoccupied position is normally acquired',async()=>{
+    const f=bootFixture();await f.run();const stock=inventory(f),slot=stock.slot
+    const book=new SqliteExecutionResourceLedger(f.store,{memory_bytes:8192*mib,pids:2048},new Map(['a','b'].map(id=>[id.repeat(64),{memory_bytes:4096*mib,pids:1024}])),[],
+      f.slots.map(s=>s.baseline),(before,after)=>stageExecutionControlPoolCore(f.store,slot,f.node,before,after))
+    const reserved=book.reserveControlSlot(slot.baseline.baseline_id,{instance_id:'b'.repeat(64),uid:62002,gid:62001,boot_id:uuid(2),binding_sha256:'b'.repeat(64),startup_id:uuid(98)})
+    if(reserved.status!=='reserved')throw new Error('new current-boot reservation')
+    const lease=book.commitControlSlot(reserved.lease)
+    expect(stock.source().lease).toEqual(lease);expect(stock.source().slot).toEqual(slot)
+  })
+
+  it.each(['original','context','stock','baseline','owner','phase'] as const)('rejects changed %s without modifying original C or metadata',async fault=>{
+    const f=bootFixture();f.control();const source=f.read(),before=f.ledger.snapshot();await f.run(source)
+    if(fault==='original')f.first.operation_id=uuid(99)
+    if(fault==='context')f.context.operation_id=uuid(99)
+    if(fault==='owner')f.owner.mockImplementation(()=>{throw new Error('original owner lost')})
+    if(fault==='phase'){
+      const record=f.journal().read()!;record.current.phase='observed';fs.writeFileSync(f.file,JSON.stringify(record)+'\n')
+    }
+    if(fault==='stock'){
+      const row=f.store.read('pool_slot',source.slot.baseline.baseline_id)!
+      f.store.commit([{kind:'pool_slot',key:row.baseline.baseline_id,before:row,after:{...row,identity:{...row.identity,invocation_id:'c'.repeat(32)}}}])
+    }
+    if(fault==='baseline'){
+      const row=f.store.read('pool_baseline',source.slot.baseline.baseline_id)!
+      f.store.commit([{kind:'pool_baseline',key:row.baseline_id,before:row,after:{...row,commitment_resources:{...row.commitment_resources,pids:223}}}])
+    }
+    expect(()=>inventory(f)).toThrow();expect(f.ledger.snapshot()).toEqual(before);expect(f.store.read('core',source.slot.baseline.baseline_id)).toEqual(source.core)
+  })
+
+  it.each(['replacement','missing','late_change'] as const)('cannot use archived Native identity to accept a %s old lease',async fault=>{
+    const f=bootFixture(),lease=f.control(),source=f.read();await f.run(source);const current=inventory(f)
+    const actual=f.store.read('pool_lease',lease.lease_id)!
+    f.store.commit([{kind:'pool_lease',key:lease.lease_id,before:actual,after:fault==='missing'?null:{...actual,startup_id:uuid(99)}}])
+    expect(()=>fault==='late_change'?current.source():inventory(f).source()).toThrow('OUTCOME_UNKNOWN')
+    expect(f.store.read('core',lease.baseline_id)).toEqual(source.core);expect(f.driver.create).toHaveBeenCalledOnce()
+  })
+
+  it('requires the trusted settlement digest for a stored C0 old cache completion',async()=>{
+    const f=bootFixture(1),reserved=f.work(),work=f.claim(reserved.lease);f.ledger.commit(reserved.commitment)
+    await f.run();const domain=f.store.read('domain',reserved.lease.domain_id)!
+    const sealed={...work,lease:{...work.lease!,state:'sealed' as const,resource_floor:{baseline_id:work.baseline_id,lease_id:work.lease!.lease_id,
+      identity:work.identity,limit:f.slots[1].baseline.resources,memory_current_bytes:0}}}
+    // Explicit completed-SQL and receipt-qualifier seams; ordinary live release cannot settle an old boot.
+    const lease=f.store.read('pool_lease',reserved.lease.lease_id)!,commitment=f.store.read('commitment',reserved.commitment.commitment_id)!
+    f.store.commit([{kind:'domain',key:domain.domain_id,before:domain,after:{...domain,state:'stopped',stop_requested:true}},
+      {kind:'work_slot',key:work.baseline_id,before:work,after:sealed},
+      {kind:'pool_lease',key:lease.lease_id,before:lease,after:null},{kind:'commitment',key:commitment.commitment_id,before:commitment,after:null}])
+    expect(()=>inventory(f).source()).toThrow('OUTCOME_UNKNOWN')
+    const record=f.journal().read()!,qualify=vi.fn(()=>true),journal=new ExecutionPoolBootSlotJournal(f.file,f.planned,f.context,f.initial,f.node,f.helper,f.owner,qualify)
+    record.retained!.settlement_sha256='1'.repeat(64);journal.write(record)
+    const source=inventory(f).source();expect(source.lease).toBeNull();expect(source.commitment).toBeNull()
+    expect(source.work_slot).toEqual(sealed);expect(source.slot.identity.boot_id).toBe(uuid(1));expect(qualify).toHaveBeenCalledOnce()
   })
 })

@@ -260,6 +260,8 @@
 - 双控制位 helper 竞争先红后绿：派发前有界等待原共用名额，原请求资格贯穿异步准备；原 helper 退休才腾名额，过期／撤销／换租约与未知继续拒绝。新增 7 项、六文件 321 项及构建通过。首次安装和正式 Root 工厂源码已接池：原锁内完整库存 prepared 后启 Root，核原记录／SQL／当前 boot；批量目标仍为 200。最新 Core 五文件 63 项、脚本五文件 118 项与构建通过，OS／原生准备／发布有明确接缝。新池正式包业务、跨 boot／升级、CPU 公平及真实 200 UID 轮换仍未验；旧代结算尚未实现，当前跨代保守拒绝，不报告完整安装／恢复，不提 PR。
 - 开机恢复增量：原 SQL 来源／Host 退出及逐位持久作业、原 Native 驱动已实现；固定 current／previous 和未结最早来源，证明持久后才退休原 helper，新库存不归还旧 C。最终 7 文件 150 项及 Core 构建通过。现有 VM 真实首次创建 3 控制／4 工作位、预业务控制／工作 C 各一笔，重启 kernel 后 7 次 create／1 次 observe 完成 Native／SQL 回执丢失续办，原图及计费不变（平台 2,952,790,016B／496 PIDs）。不是运行中 Core／后端删除或 C 结算，不作为正式整机恢复。共享开机入口／库存资格／工作区换代与逐实例结算仍待接；[证据、两处夹具返工及边界](crabot-docs/research/2026-12-12-system-pool-durable-boot-slots.md)。10 QA 单元退休、零引用后清理 8,639,417 客体文件字节，原日志／SQL 已归档，VM 已关；不提 PR。
 
+- Root 当前库存与前代图装载已接正式源码：原 prepared／本次 applied／共享 context 与实际 SQL 分开核源，旧 Native 不改写。普通 start／stop 在工作协调器及 helper 前拒前代；单位置 unknown 保留 SQL／C与元数据占位，兄弟可准入，共享错误仍传播。去重 14 文件 366 项分组、脚本 22 项及 Core 构建通过；shutdown 同样前置旧代门禁，旧代 unsettled／兄弟退出归还与原账读回保持；线程退出 139 和 V8 weak-callback stack 留证，fork 回归正常，确切原因未确认。原 VM 七位留存数据只读复核，二笔旧预留与计费保持、SQL 字节不变；不是新现场 Native 或整链。共享开机 instances、工作区换代、真正后端／C与内存同步结算、升级和整包仍待接；[证据与边界](crabot-docs/research/2026-12-12-system-pool-current-stock-loading.md)。VM 保持关闭，不提 PR。
+
 - Windows 实机前提已解除：CUA 实际观察本人桌面及 cmd 输出 10.0.26300.9974，输入捕获最后核为 0。UTM 官方 exec 当前报 Guest Agent 未运行／未安装，返回码虽为 0 但没有执行成功，不将其计作版本或业务证据。未安装软件、未改安全策略、未重启 VM；本轮未复验 MXC／Node 或真实 Job 工作。记录 `system-slot-pool-registration-20261212/windows-preflight.json`，后续沿原策略修复测试通道，不再要求重复登录。
 
 - P127 取证源码 `f4ee3d39`、封签 `924373e5…e23b`；模型为本地确定性夹具，实际 Root／Core／Agent／Git／内核和持久投递真实。首轮设置误判、QA 端口／输入错误和失败时序均留在历史及证据中，不据单轮成功掩盖未通过范围。

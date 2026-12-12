@@ -394,6 +394,13 @@ describe('pooled work through the original shared supervisor; OS/SQL persistence
 })
 
 describe('pool control through the original shared helper supervisor (OS/SQL seams)', () => {
+  it('rejects a different actual kernel before preparing or issuing any pool helper',async()=>{
+    const f=poolFixture(),used=f.ledger.used()
+    f.files.set('/proc/sys/kernel/random/boot_id','f0000000-0000-4000-8000-000000000099')
+    await expect(f.open().runControlPool(f.lease,'activate_control')).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.dispatch()).toBeUndefined();expect(f.ledger.used()).toEqual(used)
+  })
+
   it.each(['within_deadline', 'after_deadline'] as const)('waits before preparing the second control helper until the first original helper is retired: %s', async timing => {
     const f = poolFixture(2)
     const clock = vi.spyOn(performance, 'now').mockReturnValue(0)

@@ -565,6 +565,7 @@ export class LinuxExecutionResourceSupervisor {
 
   private poolCurrent(slot: LinuxExecutionControlPoolSlot, lease: ExecutionControlPoolLease): ExecutionControlPoolLease {
     this.writable()
+    if (read('/proc/sys/kernel/random/boot_id',64) !== slot.identity.boot_id) return unknown()
     const id = slot.baseline.baseline_id, current = this.pool?.ledger.snapshot().leases.find(row => row.lease_id === lease.lease_id)
     if (!this.store || !current || current.kind !== 'control' || !isDeepStrictEqual(this.poolControls.get(id), slot)
       || !isDeepStrictEqual(this.store.read('pool_slot', id), slot) || !isDeepStrictEqual(this.store.read('pool_baseline', id), slot.baseline)

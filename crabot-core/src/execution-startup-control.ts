@@ -65,7 +65,7 @@ export class ExecutionStartupControl {
   suspendStarts(): void { this.startsSuspended = true }
 
   /** Only the local service lifecycle calls this with the OS shutdown gate closed. */
-  async drainForShutdown(deadline: number, parallel: number): Promise<{ stopped: number; unsettled: number }> {
+  async drainForShutdown(deadline: number, parallel: number, assertInstanceCurrent?: (uid: number)=>void): Promise<{ stopped: number; unsettled: number }> {
     if (!Number.isFinite(deadline) || !Number.isSafeInteger(parallel) || parallel < 1 || parallel > 256) return fail('NOT_READY')
     const d = this.dependencies
     const current = () => {
@@ -87,6 +87,7 @@ export class ExecutionStartupControl {
           const before = this.state(account, launcher)
           const occupied = d.controlPool && d.ledger.snapshot().leases.some(row => row.kind === 'control' && row.instance_id === before.instance_id)
           if (before.phase === 'idle' && before.work_settled && !occupied && !this.busy.has(uid)) continue
+          assertInstanceCurrent?.(uid)
           if (this.busy.has(uid)) fail('OUTCOME_UNKNOWN')
           this.busy.add(uid);held = true
           await this.stopOwned(account, launcher, before, before.startup_id, current, current, true)

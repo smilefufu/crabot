@@ -24,6 +24,18 @@ const sameWork = (a: NonNullable<ExecutionPoolBootSlotSource['work_slot']>['leas
   && a.execution_id === b.execution_id && isDeepStrictEqual(a.owner, b.owner)
 const exitResults = ['success','resources','protocol','timeout','exit-code','signal','core-dump','watchdog','start-limit-hit','oom-kill']
 
+/** Immutable held subject only; shape comparison grants no source, SQL or settlement authority. */
+export function executionPoolBootHeldIdentity(source: ExecutionPoolBootSlotSource) {
+  if (source.lease) {
+    const lease = source.lease.kind === 'control' ? {...source.lease,state:'unknown'} : source.lease
+    return {slot:source.slot,lease}
+  }
+  const work = source.work_slot?.lease
+  if (!work) return null
+  const lease = Object.fromEntries(Object.entries(work).filter(([key])=>key!=='state'&&key!=='resource_floor'))
+  return {slot:source.slot,work:{instance_id:source.work_slot!.instance_id,...lease}}
+}
+
 function workMetadata(value: NonNullable<ExecutionPoolBootSlotSource['work_slot']>, slot: LinuxExecutionResourcePoolSlot): void {
   const b = slot.baseline
   if (!closed(value,'baseline_id,identity,instance_id,lease,parent') || value.baseline_id !== b.baseline_id || !identifier(value.instance_id)
@@ -154,10 +166,18 @@ export function copyExecutionPoolBootSource(source: ExecutionPoolBootSlotSource,
 /** Exact original SQL graph only. No OS observation, state transition, effect replay or resource return. */
 export function readExecutionPoolBootSource(store: Store, configured: LinuxExecutionResourcePoolSlot, node: string,
   helper: HelperPolicy): ExecutionPoolBootSlotSource {
+  return readExecutionPoolBootStockSource(store,configured,configured,node,helper)
+}
+
+/** Real SQL with separately qualified original Native identity. This grants no provenance or exit authority. */
+export function readExecutionPoolBootStockSource(store: Store, stock: LinuxExecutionResourcePoolSlot, original: LinuxExecutionResourcePoolSlot,
+  node: string, helper: HelperPolicy): ExecutionPoolBootSlotSource {
   store.assertAvailable()
   try {
-    const slot = copyLinuxExecutionPoolSlot(configured), b = slot.baseline, id = b.baseline_id
-    if (!isDeepStrictEqual(store.read('pool_slot',id),slot) || !isDeepStrictEqual(store.read('pool_baseline',id),b)
+    const slot = copyLinuxExecutionPoolSlot(original), current = copyLinuxExecutionPoolSlot(stock), b = slot.baseline, id = b.baseline_id
+    if (!isDeepStrictEqual({...slot,identity:current.identity},current)
+      || slot.identity.boot_id === current.identity.boot_id && !isDeepStrictEqual(slot.identity,current.identity)
+      || !isDeepStrictEqual(store.read('pool_slot',id),current) || !isDeepStrictEqual(store.read('pool_baseline',id),b)
       || ['baseline','control_slot','control_dispatch'].some(kind => store.read(kind as 'baseline'|'control_slot'|'control_dispatch',id) !== null)) return unknown()
     const occupants = store.list('pool_lease').filter(row => row.baseline_id === id)
     if (occupants.length > 1) return unknown()

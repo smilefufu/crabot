@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { ExecutionPlatformRecordFile } from './execution-platform-record-file.js'
 import { assertExecutionInstallBinding } from './execution-platform-install.js'
-import { copyExecutionPoolBootSource } from './execution-pool-boot-source.js'
+import { copyExecutionPoolBootSource, executionPoolBootHeldIdentity as held } from './execution-pool-boot-source.js'
 import { executionPoolBootExitScope } from './execution-pool-boot-native-exit.js'
 import { copyLinuxExecutionPlannedPoolSlot, copyLinuxExecutionPoolSlot } from './execution-resource-pool-slot.js'
 import { copyLinuxResourceIdentity } from './execution-resource-floor.js'
@@ -22,10 +22,6 @@ const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(valu
 const sha = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
 const phases = ['captured','proven','dispatching','observed','applied'] as const
 const material = (slot: LinuxExecutionResourcePoolSlot) => ({baseline:slot.baseline,parent:slot.parent})
-const held = (source: ExecutionPoolBootSlotSource) => source.lease
-  ? {slot:source.slot,lease:source.lease.kind === 'control' ? {...source.lease,state:'unknown'} : source.lease}
-  : source.work_slot?.lease ? {slot:source.slot,work:{instance_id:source.work_slot.instance_id,
-    ...Object.fromEntries(Object.entries(source.work_slot.lease).filter(([key])=>key!=='state'&&key!=='resource_floor'))}} : null
 
 function context(value: ExecutionBootContext): void {
   if (!closed(value,'binding,operation_id,source_boot_id') || !controlUuid(value.operation_id) || !controlUuid(value.source_boot_id)) return unknown()

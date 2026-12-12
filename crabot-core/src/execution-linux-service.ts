@@ -46,6 +46,7 @@ import { ExecutionManagedCoreDiagnostics } from './execution-managed-core-diagno
 import type { installedBootInstances } from './execution-installed-boot-instances.js'
 import { ExecutionPriorBootInstanceRecovery } from './execution-prior-boot-recovery.js'
 import { executionPriorBootSettlementsDirectory } from './execution-prior-boot-settlement-journal.js'
+import type { ExecutionPoolBootSlotSource } from './execution-pool-boot-types.js'
 
 type CoreConfiguration = ConstructorParameters<typeof LinuxExecutionManagedCoreLauncher>[0]
 type Account = CoreConfiguration['account']
@@ -88,6 +89,7 @@ interface Dependencies {
   diagnose?(value: LinuxExecutionManagedCoreDiagnostic): void
   provisioning?: Pick<ConstructorParameters<typeof LinuxExecutionInstanceProvisioner>[2], 'resolve' | 'prepare' | 'observe'>
   poolAccounts?: Pick<ConstructorParameters<typeof ExecutionPoolAccountProvisioner>[2], 'resolve' | 'prepare' | 'observe'>
+  poolBootSource?(store: ExecutionPlatformState, baseline_id: string): ExecutionPoolBootSlotSource
   bootRepair?: ReturnType<typeof installedBootInstances.openRepair>
   priorBootRecovery?: Pick<ConstructorParameters<typeof ExecutionPriorBootInstanceRecovery>[0], 'context' | 'profile' | 'egressImage'>
     & Pick<ConstructorParameters<typeof ExecutionPriorBootInstanceRecovery>[1], 'inventory' | 'qualify' | 'sourceReceipt' | 'assertAvailable'>
@@ -122,7 +124,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
     || !d.poolAccounts || d.provisioning || d.bootRepair || d.priorBootRecovery || !controlSlots?.length || controlSlots.length > 200
     || workSlots?.length !== controlSlots.length + 1 || poolSlots!.some(slot => slot.identity.boot_id !== c.boot_id)
     || !Number.isSafeInteger(c.slot_pool.core_wait_ms) || c.slot_pool.core_wait_ms < 1 || c.slot_pool.core_wait_ms > 90000)) throw new ExecutionControlError('NOT_READY')
-  if (d.poolAccounts && !c.slot_pool) throw new ExecutionControlError('NOT_READY')
+  if ((d.poolAccounts || d.poolBootSource) && !c.slot_pool) throw new ExecutionControlError('NOT_READY')
   if (c.slot_pool && (typeof d.poolAccounts!.resolve !== 'function' || typeof d.poolAccounts!.prepare !== 'function'
     || typeof d.poolAccounts!.observe !== 'function')) throw new ExecutionControlError('NOT_READY')
   if (!d.network || typeof d.network.backend !== 'function') throw new ExecutionControlError('NOT_READY')
@@ -158,8 +160,9 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       : new DurableExecutionResourceLedger(c.state, c.capacity, c.instance_limits, storage.records.ledger_bytes, c.baselines)
     const domains = storage.kind === 'sqlite' ? new SqliteExecutionDomainRegistry(store!, ledger)
       : new DurableExecutionDomainRegistry(c.state, ledger, storage.records.domain_bytes)
+    const poolSource = d.poolBootSource ? (id: string)=>d.poolBootSource!(store!,id) : undefined
     const slots = new LinuxExecutionSlots(c.state, ledger, c.work_slots, storage.kind === 'sqlite' ? c.helper.slots_max_bytes : storage.records.slot_bytes,
-      store, store ? c.boot_id : undefined, d.bootRepair?.blocked(), workSlots)
+      store, store ? c.boot_id : undefined, d.bootRepair?.blocked(), workSlots, poolSource)
     const controls = c.controls.map(item => ({ baseline_id: item.baseline_id, instance_id: item.instance_id, uid: item.account.uid,
       parent: item.launch.parent, identity: item.launch.parent_identity }))
     const objects=store?new LinuxExecutionObjectCapacity(c.state,assertOwner):undefined
@@ -201,7 +204,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
         if (domains.snapshot().domains.some(row => row.owner.instance_id === id && row.state !== 'stopped')
           || ledger.snapshot().commitments.some(row => row.owner.instance_id === id)
           || slots.snapshot().slots.some(row => row.lease?.owner.instance_id === id)) throw new ExecutionControlError('OUTCOME_UNKNOWN')
-      }, supervisor,
+      }, supervisor, source: poolSource,
     }) : undefined
     for (const item of c.controls) {
       if (bindings.has(item.account.uid)) throw new ExecutionControlError('NOT_READY')
@@ -451,6 +454,13 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
         sourceReceipt: (plan, original) => d.priorBootRecovery!.sourceReceipt(plan, original),
         prepare: (uid, current) => provisioner.prepare(uid, current), notifyCapacityChanged: () => admission!.notifyCapacityChanged(),
       }) : undefined
+    const assertCurrentPoolBoot = (uid: number) => {
+      if (!pool) return
+      assertOwner();store!.assertAvailable()
+      const account = accounts().find(account=>account.uid === uid), id = account && instanceId(account)
+      if (ledger.snapshot().leases.some(lease=>lease.boot_id !== c.boot_id
+        && (lease.kind === 'control' ? lease.uid === uid : lease.owner.instance_id === id))) throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    }
     const startup = new ExecutionStartupControl({ native: d.native, accounts, launchers: { get size() { return pool ? accounts().length : bindings.size }, get: resolveLauncher }, controlPool: pool,
       domains, ledger, slots, coordinator, assertOwner, assertControlProtection,
       prepareInstance: poolAccountProvisioner ? (uid, current) => poolAccountProvisioner.prepare(uid, current)
@@ -459,6 +469,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       assertAvailable: async (peer, uid, method) => {
         if (method !== 'stop_core' && diagnostics && !diagnostics.available) throw new ExecutionControlError('NOT_READY')
         await d.assertAvailable(peer, uid, method)
+        if (method === 'start_core' || method === 'stop_core') assertCurrentPoolBoot(uid)
         if (method === 'start_core' && pool) await verifyPreparedPoolAccount(uid)
       } })
     const controlServer = new ExecutionControlServer(generation, authority, fd => d.native.inspectPeer(fd), new ExecutionControlDispatch(coordinator), c.wire.control)
@@ -502,7 +513,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
     return { control: controlServer, startup: startupServer,
       startBootInstances: (invocationId: string) => bootStarts ??= runBootStarts(invocationId),
       suspendAdmission,
-      drainForShutdown: (deadline: number) => startup.drainForShutdown(deadline, c.helper.max_in_flight),
+      drainForShutdown: (deadline: number) => startup.drainForShutdown(deadline, c.helper.max_in_flight, assertCurrentPoolBoot),
       get diagnostics_available() { assertOwner();return diagnostics?.available ?? true },
       get management_network_failure(): LinuxExecutionManagementNetwork['lastFailure'] { return network.lastFailure },
       get unavailable_instances() { assertOwner();return [...unavailable].map(([uid, reason_code]) => ({ uid, reason_code })) }, close: async () => {

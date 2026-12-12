@@ -13,6 +13,9 @@ import { executionAccountBinding } from './execution-account-binding.js'
 import type { LinuxExecutionInstalledProfile } from './execution-installed-profile.js'
 import { LinuxExecutionManagedCoreLauncher } from './execution-managed-core-launcher.js'
 import type { LinuxExecutionWorkPool } from './execution-linux-work-pool.js'
+import type { LinuxExecutionSlots } from './execution-linux-slots.js'
+import { ExecutionControlError } from './execution-control-protocol.js'
+import type { ExecutionPoolBootSlotSource } from './execution-pool-boot-types.js'
 
 // Real SQL, both pool owners, launcher record validation and startup/coordinator.
 // Root/file ownership, NSS, network, Native park and unused backend/sockets are seams.
@@ -69,7 +72,7 @@ function fixture(controlCount=1){
   ],()=>{})
   const configuration={state,plans:state,boot_id:uuid(2),deployment_mode:'system' as const,programs:{node:'/opt/crabot/node',controller:'/opt/crabot/controller.js',core:'/opt/crabot/core.js'},
     capacity:{memory_bytes:3072*mib,pids:1024},instance_limits:limits,baselines:[],controls:[],work_slots:[],slot_pool:{slots:positions,core_wait_ms:10},
-    state_limits:profile,helper:{},platform:{port:18011},resources:{installation:{},inventory:{account:(id:string)=>{
+    state_limits:profile,helper:{max_in_flight:1},platform:{port:18011},resources:{installation:{},inventory:{account:(id:string)=>{
       const a=accounts.find(a=>accountPlan(a.uid).instance_id===id);return a?accountPlan(a.uid).resources:undefined
     },profile:()=>undefined}},
     admission:{total:8,per_instance:2,wait_ms:100},wire:{control:{},startup:{}}} as unknown as Parameters<typeof createLinuxExecutionServices>[0]
@@ -94,6 +97,65 @@ function fixture(controlCount=1){
 }
 
 describe.skipIf(process.platform==='win32')('actual Root pool composition with explicit OS/backend seams',()=>{
+  it.each(['qualified','withheld','global_failure','global_not_ready'] as const)('loads new stock and old metadata through an explicit source qualifier: %s',async qualification=>{
+    const f=fixture(2),first=await f.open(),workPool=captured.resources.mock.calls.at(-1)![6] as LinuxExecutionWorkPool
+    const ledger=(workPool as any).ledger as import('./sqlite-execution-resource-ledger.js').SqliteExecutionResourceLedger
+    const slots=captured.resources.mock.calls.at(-1)![4] as LinuxExecutionSlots,control=f.positions[0],work=f.positions[2]
+    const reserve=ledger.reserveControlSlot(control.baseline.baseline_id,{instance_id:f.instance(1),uid:62001,gid:62001,boot_id:uuid(2),
+      binding_sha256:executionAccountBinding(f.accounts[0]),startup_id:uuid(88)})
+    if(reserve.status!=='reserved')throw new Error('old control reserve')
+    const coreLease=ledger.commitControlSlot(reserve.lease),oldWork=ledger.reserveWorkSlot(work.baseline.baseline_id,{owner:{instance_id:f.instance(1),runtime_id:'old-core'},
+      execution_id:'old-work',domain_id:uuid(89),uid:62001,gid:62001,boot_id:uuid(2),binding_sha256:executionAccountBinding(f.accounts[0])})
+    if(oldWork.status!=='reserved')throw new Error('old work reserve')
+    ledger.commit(oldWork.commitment)
+    f.mutateCurrent(store=>{slots.claim(store.read('domain',oldWork.lease.domain_id)!)})
+    const before={core:f.rows('core'),work:f.rows('work_slot'),leases:f.rows('pool_lease'),commitments:f.rows('commitment')},used=ledger.used()
+    await first.close()
+    const sources=new Map<string,ExecutionPoolBootSlotSource>()
+    f.update(store=>{
+      for(const slot of [control,work]){
+        const lease=store.list('pool_lease').find(l=>l.baseline_id===slot.baseline.baseline_id)!
+        sources.set(slot.baseline.baseline_id,{version:1,slot:structuredClone(slot),lease,core:slot.baseline.kind==='control'?store.read('core',slot.baseline.baseline_id):null,
+          work_slot:slot.baseline.kind==='work'?store.read('work_slot',slot.baseline.baseline_id):null,
+          domain:lease.kind==='work'?store.read('domain',lease.domain_id):null,commitment:lease.kind==='work'?store.read('commitment',lease.commitment_id):null,
+          control_dispatch:null,work_dispatch:null})
+      }
+      for(const slot of f.positions){const next={...slot,identity:{...slot.identity,boot_id:uuid(90),invocation_id:'c'.repeat(32)}}
+        store.commit([{kind:'pool_slot',key:slot.baseline.baseline_id,before:slot,after:next}]);Object.assign(slot,next)}
+    })
+    f.configuration.boot_id=uuid(90)
+    const source=vi.fn((_store:ExecutionPlatformState,id:string)=>{
+      if(qualification==='global_failure')throw new Error('shared boot owner unavailable')
+      if(qualification==='global_not_ready')throw new ExecutionControlError('NOT_READY')
+      if(qualification==='withheld')throw new ExecutionControlError('OUTCOME_UNKNOWN')
+      return structuredClone(sources.get(id)!)
+    })
+    f.dependencies.poolBootSource=source
+    if(qualification==='global_failure'){await expect(f.open()).rejects.toThrow('shared boot owner unavailable');return}
+    if(qualification==='global_not_ready'){await expect(f.open()).rejects.toThrow('NOT_READY');return}
+    const service=await f.open()
+    try{
+      const loaded=captured.resources.mock.calls.at(-1)![4] as LinuxExecutionSlots,newPool=captured.resources.mock.calls.at(-1)![6] as LinuxExecutionWorkPool
+      expect(loaded.snapshot().slots).toEqual([]);expect(loaded.availablePoolSlots()).toHaveLength(2)
+      expect((newPool as any).ledger.used()).toEqual(used)
+      if(qualification==='qualified'){
+        await expect(f.call(62001)).resolves.toMatchObject({phase:'idle',work_settled:false});expect(source).toHaveBeenCalled()
+      }else await expect(f.call(62001)).rejects.toThrow('NOT_READY')
+      const created=captured.park.mock.calls.length
+      await expect(f.call(62001,'start_core')).rejects.toThrow();await expect(f.call(62001,'stop_core')).rejects.toThrow()
+      expect(captured.park.mock.calls.length).toBe(created)
+      // A sibling can reserve a current position; installation remains a deliberate not-ready OS seam.
+      await expect(f.call(62002,'start_core')).rejects.toThrow('NOT_READY')
+      expect(f.rows('pool_lease').filter(l=>l.kind==='control')).toHaveLength(2)
+      expect(f.rows('pool_lease').find(l=>l.lease_id===coreLease.lease_id)).toEqual(before.leases.find(l=>l.lease_id===coreLease.lease_id))
+      expect(f.rows('work_slot')).toEqual(before.work);expect(f.rows('commitment')).toEqual(before.commitments)
+      service.suspendAdmission();await expect(service.drainForShutdown(performance.now()+1000)).resolves.toEqual({stopped:1,unsettled:1})
+      expect(captured.park.mock.calls.every(([lease])=>lease.lease_id!==coreLease.lease_id)).toBe(true)
+      expect(f.rows('pool_lease')).toEqual(before.leases);expect((newPool as any).ledger.used()).toEqual(used)
+      expect(f.rows('work_slot')).toEqual(before.work);expect(f.rows('commitment')).toEqual(before.commitments)
+    }finally{await service.close()}
+  })
+
   it.each(['committed','unknown','unverified_core','changed_tuple','old_work'] as const)('after Root reopens, admits new work only with original committed SQL and a current Core: %s',async scenario=>{
     const f=fixture(),first=await f.open(),initial=captured.resources.mock.calls.at(-1)![6] as LinuxExecutionWorkPool
     const ledger=(initial as any).ledger as import('./sqlite-execution-resource-ledger.js').SqliteExecutionResourceLedger

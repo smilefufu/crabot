@@ -10,6 +10,7 @@ import type { SqliteExecutionResourceLedger } from './sqlite-execution-resource-
 import type { ExecutionPlatformState } from './execution-platform-state.js'
 import type { LinuxExecutionManagedCoreLauncher } from './execution-managed-core-launcher.js'
 import type { LinuxExecutionResourceSupervisor } from './execution-linux-resource-supervisor.js'
+import type { ExecutionPoolBootSlotSource } from './execution-pool-boot-types.js'
 
 type Account = ConstructorParameters<typeof LinuxExecutionManagedCoreLauncher>[0]['account']
 interface Owner { lease: ExecutionControlPoolLease; core: LinuxExecutionManagedCoreLauncher }
@@ -21,6 +22,7 @@ interface Dependencies {
   create(account: Account, slot: LinuxExecutionControlPoolSlot, lease: ExecutionControlPoolLease): LinuxExecutionManagedCoreLauncher
   assertWorkSettled(instance_id: string): void
   supervisor: Pick<LinuxExecutionResourceSupervisor, 'runControlPool' | 'verifyControlPoolParked'>
+  source?(baseline_id: string): ExecutionPoolBootSlotSource
 }
 const fail = (code: 'NOT_READY' | 'CAPACITY_WAIT' | 'OUTCOME_UNKNOWN' | 'STALE_INSTANCE'): never => { throw new ExecutionControlError(code) }
 const instance = (a: Account) => createHash('sha256').update(String(a.uid) + '\0' + a.data_dir).digest('hex')
@@ -49,9 +51,17 @@ export class LinuxExecutionControlPool {
 
   get(uid: number): LinuxExecutionManagedCoreLauncher | undefined {
     const account = this.account(uid), lease = this.lease(account)
-    if (!lease) return undefined
+    if (!lease) { this.owners.delete(uid);return undefined }
     if (lease.state === 'reserved') return fail('NOT_READY')
-    const slot = this.slot(lease.baseline_id), cached = this.owners.get(uid)
+    const stock = this.slot(lease.baseline_id), cached = this.owners.get(uid)
+    let slot = stock
+    if (lease.boot_id !== stock.identity.boot_id) {
+      const source = this.dependencies.source?.(lease.baseline_id)
+      if (!source || source.lease?.kind !== 'control' || !isDeepStrictEqual({...source.lease,state:lease.state},lease)
+        || !isDeepStrictEqual({...source.slot,identity:stock.identity},stock) || source.slot.identity.boot_id !== lease.boot_id
+        || !isDeepStrictEqual(source.core,this.store.read('core',lease.baseline_id))) return fail('OUTCOME_UNKNOWN')
+      slot = copyLinuxExecutionControlPoolSlot(source.slot)
+    }
     if (cached) {
       if (!isDeepStrictEqual({ ...lease, state: cached.lease.state }, cached.lease)) fail('STALE_INSTANCE')
       return cached.core
@@ -66,6 +76,8 @@ export class LinuxExecutionControlPool {
     assertCurrent()
     const account = this.account(uid)
     if (!account.enabled) return fail('NOT_READY')
+    const held = this.lease(account)
+    if (held && held.boot_id !== this.slot(held.baseline_id).identity.boot_id) return fail('OUTCOME_UNKNOWN')
     const original = this.get(uid)
     if (original) return original
     const occupied = new Set(this.ledger.snapshot().leases.map(row => row.baseline_id))
@@ -98,6 +110,7 @@ export class LinuxExecutionControlPool {
     try {
       const account = this.account(uid), lease = this.lease(account)
       if (!lease) return
+      if (lease.boot_id !== this.slot(lease.baseline_id).identity.boot_id) return fail('OUTCOME_UNKNOWN')
       const core = this.get(uid)
       if (!core) return fail('NOT_READY')
       const current = () => {

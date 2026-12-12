@@ -7,6 +7,10 @@ import { ExecutionSlotPoolPreparationJournal, prepareInstalledExecutionSlotPools
 import { recoverInstalledExecutionPoolCatalog } from './execution-installed-pool-catalog.js'
 import { installedExecutionPoolAccountPlan } from './execution-installed-pool-accounts.js'
 import { executionAccountBinding } from './execution-account-binding.js'
+import { ExecutionPoolBootSlotJournal, recoverExecutionPoolBootSlot } from './execution-pool-boot-slot.js'
+import { readExecutionPoolBootSource } from './execution-pool-boot-source.js'
+import { executionPoolBootExitScope } from './execution-pool-boot-native-exit.js'
+import { createHash } from 'node:crypto'
 import type { LinuxExecutionInstalledProfile } from './execution-installed-profile.js'
 import type { LinuxExecutionObjectCapacityProfile } from './execution-linux-object-types.js'
 
@@ -46,10 +50,54 @@ async function fixture(){
   }
   const objects={max_control_slots:3,max_work_slots:4} as LinuxExecutionObjectCapacityProfile
   const read=()=>recoverInstalledExecutionPoolCatalog(journal,db,accounts,p,objects,binding.boot_id)
-  return {db,journal,file,p,slots,accounts,objects,read}
+  return {db,journal,file,p,slots,accounts,objects,read,owner}
+}
+
+async function bootFixture(){
+  const f=await fixture(),context={operation_id:uuid(90),binding:{...binding,boot_id:uuid(2)},source_boot_id:binding.boot_id}
+  const directory=path.join(path.dirname(f.file),'pool-boot-slots');fs.mkdirSync(directory,{mode:0o700})
+  const initial=createHash('sha256').update(JSON.stringify(f.journal.read())).digest('hex'),node='/opt/crabot/node'
+  const helper={parent:{parent:'crabot-execution-helpers.slice',cgroup_path:'/crabot.slice/crabot-execution.slice/crabot-execution-helpers.slice',...f.p.helpers},
+    budget:f.p.helper_budget,slots_max_bytes:f.p.slots_max_bytes}
+  const open=(slot:{baseline:typeof f.slots[number]['baseline'];parent:typeof f.slots[number]['parent']})=>new ExecutionPoolBootSlotJournal(
+    path.join(directory,'slot-'+slot.baseline.baseline_id+'.json'),slot,context,initial,node,helper,f.owner)
+  for(const [index,slot] of f.slots.entries()){
+    const source=readExecutionPoolBootSource(f.db,slot,node,helper),journal=open({baseline:slot.baseline,parent:slot.parent})
+    await recoverExecutionPoolBootSlot(journal,f.db,source,slot,{exit:async source=>{
+      const scope=executionPoolBootExitScope(source)
+      return {source_sha256:createHash('sha256').update(JSON.stringify(source)).digest('hex'),source_boot_id:binding.boot_id,boot_id:context.binding.boot_id,
+        absent_cgroups:scope.groups.map(row=>'/sys/fs/cgroup'+row.cgroup_path).sort(),absent_runtime:scope.runtime,mountinfo_sha256:'f'.repeat(64),
+        units:scope.groups.map(row=>({Id:row.unit,LoadState:'not-found',ActiveState:'inactive',FragmentPath:'',ControlGroup:'',InvocationID:'',Job:''})).sort((a,b)=>a.Id.localeCompare(b.Id))}
+    },assertFresh:async()=>{},create:async()=>({boot_id:uuid(2),cgroup_inode:String(900+index),invocation_id:'c'.repeat(32)}),observe:async()=>null},f.owner)
+  }
+  const boot={context,journal:open,node,helper,assertPrepared:vi.fn(()=>{})}
+  const read=()=>recoverInstalledExecutionPoolCatalog(f.journal,f.db,f.accounts,f.p,f.objects,context.binding.boot_id,boot)
+  return {...f,boot,readBoot:read,directory}
 }
 
 describe.skipIf(!process.getuid)('installed pool catalog from actual original preparation and SQLite',()=>{
+  it('loads applied boot stock and uses the service own open SQL for subsequent source reads',async()=>{
+    const f=await bootFixture(),catalog=f.readBoot();expect(catalog.slot_pool.slots).toHaveLength(7)
+    expect(catalog.slot_pool.slots.every(s=>s.identity.boot_id===uuid(2))).toBe(true);expect(f.boot.assertPrepared).toHaveBeenCalled()
+    expect(()=>f.read()).toThrow()
+    f.db.close();const serviceStore=new ExecutionPlatformState(path.dirname(f.file),f.p.state_limits,f.owner);stores.push(serviceStore)
+    const source=catalog.poolBootSource!(serviceStore,f.slots[0].baseline.baseline_id)
+    expect(source.slot.identity.boot_id).toBe(uuid(2));expect(source.lease).toBeNull();expect(serviceStore.list('core')).toEqual([])
+    f.boot.assertPrepared.mockImplementation(()=>{throw new Error('shared boot qualification lost')})
+    expect(()=>catalog.poolBootSource!(serviceStore,f.slots[0].baseline.baseline_id)).toThrow('shared boot qualification lost')
+  })
+
+  it.each(['shared_boot','position','target'] as const)('refuses unqualified %s without falling back to initial or permanent inventory',async fault=>{
+    const f=await bootFixture(),before=f.db.list('pool_slot')
+    if(fault==='shared_boot')f.boot.assertPrepared.mockImplementation(()=>{throw new Error('shared boot not prepared')})
+    if(fault==='target')f.boot.context.operation_id=uuid(99)
+    if(fault==='position'){
+      const slot=f.slots[0],file=path.join(f.directory,'slot-'+slot.baseline.baseline_id+'.json'),record=JSON.parse(fs.readFileSync(file,'utf8'))
+      record.current.phase='observed';fs.writeFileSync(file,JSON.stringify(record)+'\n')
+    }
+    expect(()=>f.readBoot()).toThrow();expect(f.db.list('pool_slot')).toEqual(before);expect(f.db.list('pool_lease')).toEqual([])
+  })
+
   it('selects shared physical inventory and account-only resources without creating per-account parents or execution',async()=>{
     const f=await fixture(),before=f.db.list('pool_baseline'),catalog=f.read()
     expect(catalog.baselines).toEqual([]);expect(catalog.controls).toEqual([]);expect(catalog.work_slots).toEqual([])

@@ -11,6 +11,7 @@ import { controlUuid, ExecutionControlError } from './execution-control-protocol
 import type { LinuxExecutionResourcePoolSlot } from './execution-control-pool-types.js'
 import type { ExecutionWorkPoolLease } from './execution-resource-types.js'
 import { copyLinuxExecutionPoolSlot } from './execution-resource-pool-slot.js'
+import type { ExecutionPoolBootSlotSource } from './execution-pool-boot-types.js'
 
 type Configuration = Omit<LinuxExecutionResourceSlot, 'lease'>
 const FILE = 'resource-slots.json'
@@ -36,7 +37,8 @@ export class LinuxExecutionSlots {
   constructor(directory: string, private readonly ledger: Pick<ExecutionResourceLedger, 'getBaseline' | 'snapshot'>
     & Partial<Pick<ExecutionResourceLedger, 'getPoolBaseline'>> & { persistenceBlocked: boolean },
     configuration: ReadonlyArray<Configuration>, maxBytes: number, private readonly store?: ExecutionPlatformState, private readonly bootId?: string,
-    withheld?: ReadonlySet<string>, poolConfiguration?: ReadonlyArray<LinuxExecutionResourcePoolSlot>) {
+    withheld?: ReadonlySet<string>, poolConfiguration?: ReadonlyArray<LinuxExecutionResourcePoolSlot>,
+    private readonly poolSource?: (baseline_id: string)=>ExecutionPoolBootSlotSource) {
     if (bootId !== undefined && !controlUuid(bootId)) throw new Error('Invalid execution resource slot boot')
     if (poolConfiguration !== undefined) {
       if (!store || configuration.length || !Array.isArray(poolConfiguration) || !poolConfiguration.length || poolConfiguration.length > 201
@@ -74,7 +76,16 @@ export class LinuxExecutionSlots {
     }
     const domains = new Set<string>(), commitments = new Set<string>(), leases = new Set<string>(), groups = new Set<string>(), ids = new Set<string>()
     for (const value of snapshot.slots) {
-      const slot = this.copy(value), configured = expected.get(slot.baseline_id)
+      let slot: LinuxExecutionResourceSlot
+      try { slot = this.copy(value) }
+      catch (error) {
+        // An unqualified old position stays in SQL and the ledger; it is never a free current position.
+        if (!(error instanceof ExecutionControlError) || error.code !== 'OUTCOME_UNKNOWN'
+          || !this.poolSource || !this.pool?.has(value.baseline_id) || !controlUuid(value.identity?.boot_id)
+          || value.identity.boot_id === bootId) throw error
+        store!.assertAvailable();this.writable();continue
+      }
+      const configured = expected.get(slot.baseline_id)
       if (ids.has(slot.baseline_id) || groups.has(slot.parent.cgroup_path)
         || !this.pool && (!configured || JSON.stringify({ ...slot, lease: null }) !== JSON.stringify(configured))) throw new Error('Execution resource slot configuration changed')
       groups.add(slot.parent.cgroup_path);ids.add(slot.baseline_id)
@@ -231,7 +242,13 @@ export class LinuxExecutionSlots {
   private copy(value: LinuxExecutionResourceSlot): LinuxExecutionResourceSlot {
     keys(value, 'baseline_id,identity,instance_id,lease,parent')
     identifier(value.baseline_id);identifier(value.instance_id)
-    const configured = this.pool?.get(value.baseline_id)
+    let configured = this.pool?.get(value.baseline_id)
+    if (configured && value.identity?.boot_id !== configured.identity.boot_id) {
+      const original = this.poolSource?.(value.baseline_id)
+      if (!original || !isDeepStrictEqual(original.work_slot,value) || !isDeepStrictEqual({...original.slot,identity:configured.identity},configured)
+        || !isDeepStrictEqual(this.store!.read('work_slot',value.baseline_id),value)) throw new ExecutionControlError('OUTCOME_UNKNOWN')
+      configured = copyLinuxExecutionPoolSlot(original.slot)
+    }
     const baseline = this.pool ? configured?.baseline : this.ledger.getBaseline(value.baseline_id), role = value.parent
     keys(role, 'cgroup_path,memory_bytes,nano_cpus,parent,pids')
     if (!baseline || (!this.pool && this.ledger.getBaseline(value.baseline_id)!.instance_id !== value.instance_id)
