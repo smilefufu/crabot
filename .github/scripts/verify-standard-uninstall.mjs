@@ -10,6 +10,7 @@ import { spawn, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { once } from 'node:events'
 import { randomUUID } from 'node:crypto'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { inspectInstance, createInstanceRuntime } from '../../scripts/lib/instance-runtime.mjs'
 import installation from '../../scripts/lib/desktop-installation.cjs'
 
@@ -34,6 +35,14 @@ const temporary = canonical(await fs.mkdtemp(path.join(tmpdir(), 'csu-')))
 const control = path.join(temporary, 'control')
 const started = performance.now(), results = []
 await fs.mkdir(control, { recursive: true, mode: 0o700 })
+// Every fixture process is one-off. It is told to leave, then ended, and the wait
+// for either is bounded: a hold process that ignored its stop file once held a
+// scenario for twelve minutes after that scenario had already passed.
+async function endFixture(record) {
+  if (record.child.exitCode !== null || record.child.signalCode !== null) return
+  record.child.kill('SIGKILL')
+  await hard(record.exited, 15000)
+}
 // What a scenario's cleanup is doing and how long it takes, readable on its own.
 const trace = step => console.log('CRABOT_STANDARD_UNINSTALL_STEP ' + JSON.stringify({ step, elapsed_ms: Math.round(performance.now() - started) }))
 let currentStage = 'start'
@@ -47,14 +56,16 @@ const uninstallRoot = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Unins
 async function absent(file) { try { await fs.lstat(file); return false } catch (error) { if (error.code === 'ENOENT') return true; throw error } }
 const present = file => absent(file).then(value => !value)
 // A scenario given up on stops at its next poll instead of waking up later
-// beside the next one.
-let abandoned = false
+// beside the next one. The mark belongs to that scenario alone, so one that
+// wakes up late after the next has begun still sees its own and stops.
+const scenarioScope = new AsyncLocalStorage()
+const abandonedIn = () => scenarioScope.getStore()?.abandoned === true
 // A wait that always ends, so that reporting cannot be held up by what it waits for.
 const hard = (promise, timeout) => Promise.race([Promise.resolve(promise).catch(() => null), sleep(timeout).then(() => null)])
 async function waitUntil(name, check, timeout = 300000) {
   const deadline = Date.now() + timeout
   while (Date.now() < deadline) {
-    if (abandoned) throw new Error('Scenario abandoned while waiting for ' + name)
+    if (abandonedIn()) throw new Error('Scenario abandoned while waiting for ' + name)
     const value = await check()
     if (value) return value
     await sleep(150)
@@ -110,8 +121,9 @@ function attendant(options) {
   fixtures.add(record)
   record.stop = async () => {
     fixtures.delete(record)
-    await fs.writeFile(stopFile, '', { flag: 'w' })
-    if (!await Promise.race([record.exited.then(() => true), sleep(15000).then(() => false)])) { child.kill('SIGKILL'); await record.exited.catch(() => {}) }
+    await hard(fs.writeFile(stopFile, '', { flag: 'w' }), 30000)
+    // Told to leave first: its last line says that it did.
+    if (!await Promise.race([record.exited.then(() => true), sleep(15000).then(() => false)])) await endFixture(record)
   }
   attended = record
   return record
@@ -139,8 +151,8 @@ async function holdFile(file) {
   }, 60000)
   record.stop = async () => {
     fixtures.delete(record)
-    await fs.writeFile(stopFile, '', { flag: 'w' })
-    if (!await Promise.race([record.exited.then(() => true), sleep(10000).then(() => false)])) { child.kill('SIGKILL'); await record.exited.catch(() => {}) }
+    await hard(fs.writeFile(stopFile, '', { flag: 'w' }), 30000)
+    if (!await Promise.race([record.exited.then(() => true), sleep(10000).then(() => false)])) await endFixture(record)
   }
   fixtures.add(record)
   return record
@@ -519,7 +531,7 @@ async function unconfirmedStopThenOccupiedFile() {
       await assertDataRetained(dataDir, before, sentinels)
       stage('unconfirmed-stop-verified')
     } finally { await refused.stop() }
-    if (blocker.exitCode === null) { blocker.kill('SIGKILL'); await once(blocker, 'exit') }
+    if (blocker.exitCode === null) { blocker.kill('SIGKILL'); await hard(once(blocker, 'exit'), 15000) }
     // The fixture controller is gone; its record is not, and the application is
     // still open and needed for the second half. Make the instance read stopped.
     await dropInstanceState(dataDir)
@@ -551,8 +563,9 @@ async function unconfirmedStopThenOccupiedFile() {
         every_other_program_file_removed: true, application_data_retained: true, system_entry_removed: true, shortcuts_removed: true }
     } finally { await occupiedUi.stop() }
   } finally {
-    if (blocker && blocker.exitCode === null) { blocker.kill('SIGKILL'); await once(blocker, 'exit').catch(() => {}) }
-    if (held) await held.stop()
+    trace('occupied-cleanup-begin')
+    if (blocker && blocker.exitCode === null) { blocker.kill('SIGKILL'); await hard(once(blocker, 'exit'), 15000) }
+    if (held) { await held.stop(); trace('occupied-cleanup-held') }
     await settle(root, dataDir, gui)
   }
 }
@@ -596,11 +609,12 @@ async function deepInstallationPath() {
 // the last one before this hung without a word until the step timed out.
 const scenarioLimit = 20 * 60_000
 async function run(name, scenario) {
-  stage(name); abandoned = false
+  stage(name)
+  const own = { abandoned: false }
   let timer
   try {
-    const report = await Promise.race([scenario(), new Promise((_, reject) => {
-      timer = setTimeout(() => { abandoned = true; reject(new Error('The scenario exceeded 20 minutes; it stopped after: ' + currentStage)) }, scenarioLimit)
+    const report = await Promise.race([scenarioScope.run(own, scenario), new Promise((_, reject) => {
+      timer = setTimeout(() => { own.abandoned = true; reject(new Error('The scenario exceeded 20 minutes; it stopped after: ' + currentStage)) }, scenarioLimit)
     })])
     results.push({ scenario: name, ok: true, ...report })
     stage(name + '-verified')
