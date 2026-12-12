@@ -10,8 +10,22 @@ import type { ExecutionBootContext } from './execution-platform-boot.js'
 import type { ExecutionBackendRoleLimit, OpenSandboxCreateReceipt, OpenSandboxCreationRecord, OpenSandboxExecutionPlan } from './execution-opensandbox-types.js'
 import type { ExecutionOpenSandboxClient } from './execution-opensandbox-client.js'
 import type { readExecutionPriorBootSource } from './execution-prior-boot-source.js'
+import type { ExecutionDomainRecord } from './execution-domain-types.js'
+import type { ExecutionResourceVector } from './execution-resource-types.js'
+import type { LinuxExecutionResourceSlot } from './execution-opensandbox-types.js'
 
-type Source = Pick<ReturnType<typeof readExecutionPriorBootSource>, 'source_boot_id' | 'control' | 'domains' | 'commitments' | 'work_slots'>
+type PriorSource = Pick<ReturnType<typeof readExecutionPriorBootSource>, 'source_boot_id' | 'control' | 'domains' | 'commitments' | 'work_slots'>
+interface Subject {
+  domain: ExecutionDomainRecord
+  slot: Pick<LinuxExecutionResourceSlot, 'instance_id' | 'parent' | 'lease'>
+  resources: ExecutionResourceVector
+}
+interface Source {
+  source_boot_id: string
+  instance_id: string
+  uid: number
+  subjects: Subject[]
+}
 interface Input {
   source: Source
   context: ExecutionBootContext
@@ -64,8 +78,10 @@ function readOriginalIdentity(input: PlanInput) {
   const source = structuredClone(input.source), context = structuredClone(input.context), egressImage = input.egressImage
   assertExecutionInstallBinding(context.binding)
   if (!controlUuid(context.operation_id) || !controlUuid(source.source_boot_id) || source.source_boot_id === context.binding.boot_id
-    || source.control.uid !== input.account.uid || !Number.isSafeInteger(input.account.gid) || input.account.gid < 0 || input.account.gid > 0xfffffffe
-    || source.domains.length > source.work_slots.length || !/^sha256:[a-f0-9]{64}$/.test(egressImage)) return unknown()
+    || source.uid !== input.account.uid || !Number.isSafeInteger(source.uid) || source.uid < 1 || source.uid > 0xfffffffe || !id(source.instance_id)
+    || !Number.isSafeInteger(input.account.gid) || input.account.gid < 0 || input.account.gid > 0xfffffffe
+    || !Array.isArray(source.subjects) || source.subjects.length > 201 || !/^sha256:[a-f0-9]{64}$/.test(egressImage)) return unknown()
+  if (new Set(source.subjects.map(row => row.domain.domain_id)).size !== source.subjects.length) return unknown()
   return { source, context, egressImage }
 }
 function readOriginalScope(input: OriginalInput) {
@@ -84,13 +100,12 @@ function readOriginalScope(input: OriginalInput) {
   return { ...identity, inventorySha256, inventoryIds }
 }
 
-function readOriginalPlan(input: PlanInput, scope: ReturnType<typeof readOriginalIdentity>, domain: Source['domains'][number]) {
+function readOriginalPlan(input: PlanInput, scope: ReturnType<typeof readOriginalIdentity>, subject: Subject) {
   const { source, context } = scope
   input.assertCurrent()
-  const commitment = source.commitments.find(row => row.commitment_id === domain.commitment_id)
-  const slot = source.work_slots.find(row => row.lease?.domain_id === domain.domain_id)
-  if (!controlUuid(domain.domain_id) || !domain.sandbox_id || !slot || !commitment
-    || domain.owner.instance_id !== source.control.instance_id || slot.instance_id !== source.control.instance_id) return unknown()
+  const { domain, slot, resources } = subject
+  if (!controlUuid(domain.domain_id) || !domain.sandbox_id || !slot || !resources || slot.lease?.domain_id !== domain.domain_id
+    || domain.owner.instance_id !== source.instance_id || slot.instance_id !== source.instance_id) return unknown()
   const planJournal = new PrivateExecutionJournal<OpenSandboxExecutionPlan>(input.plans, 'domain-' + domain.domain_id + '.json', 65536)
   const plan = planJournal.initial
   if (!keys(plan, 'commitment_id,domain_id,execution_id,owner,request_json,roles,version,workload_gid,workload_uid')
@@ -114,18 +129,18 @@ function readOriginalPlan(input: PlanInput, scope: ReturnType<typeof readOrigina
       || ![role.memory_bytes, role.nano_cpus, role.pids].every(value => Number.isSafeInteger(value) && value > 0))
     || aggregate.nano_cpus > slot.parent.nano_cpus
     || path.posix.dirname(aggregate.cgroup_path) !== slot.parent.cgroup_path
-    || !isDeepStrictEqual(commitment.resources, { memory_bytes: aggregate.memory_bytes, pids: aggregate.pids })) return unknown()
+    || !isDeepStrictEqual(resources, { memory_bytes: aggregate.memory_bytes, pids: aggregate.pids })) return unknown()
   return { plan, creation, receipt, limits: { domain: aggregate, work, auxiliary }, journals: [planJournal, creationJournal, receiptJournal] }
 }
 
-function verifyOriginalFacts(input: PlanInput, scope: ReturnType<typeof readOriginalIdentity>, domain: Source['domains'][number],
+function verifyOriginalFacts(input: PlanInput, scope: ReturnType<typeof readOriginalIdentity>, domain: ExecutionDomainRecord,
   plan: OpenSandboxExecutionPlan, objects: ReturnType<typeof readExecutionPriorBootObjectFacts>[]) {
   const listed = listing(objects.map(object => ({ Id: object.id })))
   if (objects.some(object => typeof object.user !== 'string'
     || !object.labels['opensandbox.io/egress-sidecar-for'] && object.user !== input.account.uid + ':' + input.account.gid
     || ['Running', 'Paused', 'Restarting', 'Dead'].some(key => object.state[key] !== false))) return unknown()
   const { proveBootInventory } = require('../../scripts/lib/execution-boot-backend.mjs') as {
-    proveBootInventory(objects: unknown[], domains: Source['domains'], planFor: (id: string) => OpenSandboxExecutionPlan,
+    proveBootInventory(objects: unknown[], domains: ExecutionDomainRecord[], planFor: (id: string) => OpenSandboxExecutionPlan,
       egressImage: string): { stopped_objects: number; inventory_sha256: string; retained_object_ids: string[] }
   }
   const checked = proveBootInventory(objects, [domain], () => plan, scope.egressImage)
@@ -134,7 +149,7 @@ function verifyOriginalFacts(input: PlanInput, scope: ReturnType<typeof readOrig
 }
 
 /** Original identity proof only. No delete route, effect intent, exit assertion or resource release. */
-export async function readExecutionPriorBootObjects(input: Input) {
+export async function readExecutionOriginalBackendObjects(input: Input) {
   try {
     input.assertCurrent()
     const scope = readOriginalScope(input), { source, inventorySha256, inventoryIds } = scope
@@ -144,9 +159,10 @@ export async function readExecutionPriorBootObjects(input: Input) {
       receipt: Extract<OpenSandboxCreateReceipt, { state: 'created' }>;
       limits: { domain: ExecutionBackendRoleLimit; work: ExecutionBackendRoleLimit; auxiliary: ExecutionBackendRoleLimit };
       objects: ReturnType<typeof readExecutionPriorBootObjectFacts>[] }[] = []
-    for (const domain of source.domains) {
+    for (const subject of source.subjects) {
+      const { domain } = subject
       input.assertCurrent()
-      const { plan, creation, receipt, limits, journals } = readOriginalPlan(input, scope, domain)
+      const { plan, creation, receipt, limits, journals } = readOriginalPlan(input, scope, subject)
       const labelled = listing(await input.platform.containers(domain.domain_id));input.assertCurrent()
       const sandbox = listing(await input.platform.sandboxContainers(receipt.sandbox_id));input.assertCurrent()
       if (!isDeepStrictEqual(labelled, sandbox) || labelled.some(value => !inventoryIds.has(value))) return unknown()
@@ -169,16 +185,17 @@ export async function readExecutionPriorBootObjects(input: Input) {
 }
 
 /** Original private-plan proof only; deliberately makes no current inventory, engine or absence claim. */
-export function verifyExecutionPriorBootSavedPlans(input: PlanInput, saved: Awaited<ReturnType<typeof readExecutionPriorBootObjects>>): void {
+export function verifyExecutionOriginalBackendSavedPlans(input: PlanInput, saved: Awaited<ReturnType<typeof readExecutionOriginalBackendObjects>>): void {
   try {
     const scope = readOriginalIdentity(input), original = structuredClone(saved)
-    if (!id(original.boot_inventory_sha256) || original.domains.length !== scope.source.domains.length
+    if (!id(original.boot_inventory_sha256) || original.domains.length !== scope.source.subjects.length
       || new Set(original.domains.map(row => row.domain_id)).size !== original.domains.length) return unknown()
     const originals: { confirmDurable(): void }[] = []
-    for (const domain of scope.source.domains) {
+    for (const subject of scope.source.subjects) {
+      const { domain } = subject
       const savedDomain = original.domains.find(row => row.domain_id === domain.domain_id)
       if (!savedDomain) return unknown()
-      const actual = readOriginalPlan(input, scope, domain)
+      const actual = readOriginalPlan(input, scope, subject)
       if (savedDomain.plan_sha256 !== actual.creation.plan_sha256 || !isDeepStrictEqual(savedDomain.creation, actual.creation)
         || !isDeepStrictEqual(savedDomain.receipt, actual.receipt) || !isDeepStrictEqual(savedDomain.limits, actual.limits)) return unknown()
       if (verifyOriginalFacts(input, scope, domain, actual.plan, savedDomain.objects).inventory_sha256 !== savedDomain.objects_sha256) return unknown()
@@ -190,19 +207,51 @@ export function verifyExecutionPriorBootSavedPlans(input: PlanInput, saved: Awai
 }
 
 /** Recheck saved observations within their original boot inventory, without querying the engine. */
-export function verifyExecutionPriorBootSavedObjects(input: OriginalInput, saved: Awaited<ReturnType<typeof readExecutionPriorBootObjects>>): void {
+export function verifyExecutionOriginalBackendSavedObjects(input: OriginalInput, saved: Awaited<ReturnType<typeof readExecutionOriginalBackendObjects>>): void {
   try {
     const scope = readOriginalScope(input)
     if (saved.boot_inventory_sha256 !== scope.inventorySha256
       || saved.domains.some(row => row.objects.some(object => !scope.inventoryIds.has(object.id)))) return unknown()
-    verifyExecutionPriorBootSavedPlans(input, saved)
+    verifyExecutionOriginalBackendSavedPlans(input, saved)
   } catch { input.assertCurrent();return unknown() }
 }
 
 /** Read only the current trusted boot inventory; callers must separately observe the exact retained objects. */
-export function readExecutionPriorBootInventory(input: OriginalInput): { inventory_sha256: string; object_ids: ReadonlySet<string> } {
+export function readExecutionOriginalBackendInventory(input: OriginalInput): { inventory_sha256: string; object_ids: ReadonlySet<string> } {
   try {
     const scope = readOriginalScope(input);input.assertCurrent()
     return { inventory_sha256: scope.inventorySha256, object_ids: scope.inventoryIds }
   } catch { input.assertCurrent();return unknown() }
+}
+type PriorInput = Omit<Input, 'source'> & { source: PriorSource }
+function priorInput<T extends { source: PriorSource; assertCurrent(): void }>(input: T) {
+  try {
+    input.assertCurrent()
+    const prior = input.source
+    if (prior.domains.length > prior.work_slots.length) return unknown()
+    const subjects = prior.domains.map(domain => {
+      const commitment = prior.commitments.find(row => row.commitment_id === domain.commitment_id)
+      const slot = prior.work_slots.find(row => row.lease?.domain_id === domain.domain_id)
+      if (!commitment || !slot) return unknown()
+      return { domain, slot, resources: commitment.resources }
+    })
+    const source: Source = { source_boot_id: prior.source_boot_id, instance_id: prior.control.instance_id, uid: prior.control.uid, subjects }
+    return { ...input, source }
+  } catch { input.assertCurrent();return unknown() }
+}
+
+/** Permanent-instance source adapter only; observation below does not own its lifecycle or accounting. */
+export async function readExecutionPriorBootObjects(input: PriorInput) {
+  return readExecutionOriginalBackendObjects(priorInput(input))
+}
+export function verifyExecutionPriorBootSavedPlans(input: Omit<PriorInput, 'platform' | 'inventory' | 'inventory_sha256'>,
+  saved: Awaited<ReturnType<typeof readExecutionPriorBootObjects>>): void {
+  verifyExecutionOriginalBackendSavedPlans(priorInput(input), saved)
+}
+export function verifyExecutionPriorBootSavedObjects(input: Omit<PriorInput, 'platform'>,
+  saved: Awaited<ReturnType<typeof readExecutionPriorBootObjects>>): void {
+  verifyExecutionOriginalBackendSavedObjects(priorInput(input), saved)
+}
+export function readExecutionPriorBootInventory(input: Omit<PriorInput, 'platform'>): { inventory_sha256: string; object_ids: ReadonlySet<string> } {
+  return readExecutionOriginalBackendInventory(priorInput(input))
 }

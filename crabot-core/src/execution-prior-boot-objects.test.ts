@@ -5,7 +5,11 @@ import { createHash } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { PrivateExecutionJournal } from './private-execution-journal.js'
 import { readExecutionPriorBootObjects, verifyExecutionPriorBootSavedObjects } from './execution-prior-boot-objects.js'
+import { readExecutionOriginalBackendObjects, verifyExecutionOriginalBackendSavedObjects } from './execution-prior-boot-objects.js'
 import type { OpenSandboxExecutionPlan } from './execution-opensandbox-types.js'
+import { readExecutionPoolPriorBootObjects, verifyExecutionPoolPriorBootSavedPlans } from './execution-pool-prior-boot-objects.js'
+import { copyExecutionPoolBootSource } from './execution-pool-boot-source.js'
+import type { ExecutionPoolInstancePriorBootSource } from './execution-pool-prior-boot-types.js'
 
 type Input = Parameters<typeof readExecutionPriorBootObjects>[0]
 const oldBoot = '11111111-1111-4111-8111-111111111111'
@@ -21,11 +25,12 @@ const hash = (bytes: string | Buffer) => createHash('sha256').update(bytes).dige
 const roots: string[] = []
 afterEach(() => { for (const directory of roots.splice(0)) fs.rmSync(directory, { recursive: true, force: true }) })
 
-function fixture() {
+function fixture(pooled = false) {
   const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'crabot-prior-boot-objects-')))
   fs.chmodSync(directory, 0o700);roots.push(directory)
-  const owner = { instance_id: instanceId, runtime_id: 'original-runtime' }, commitment = 'original-commitment'
-  const parent = { parent: 'original-slot.slice', cgroup_path: '/crabot.slice/original-slot.slice',
+  const owner = { instance_id: instanceId, runtime_id: 'original-runtime' }, commitment = pooled ? 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' : 'original-commitment'
+  const parent = { parent: pooled ? 'crabot-execution-wslot1.slice' : 'original-slot.slice',
+    cgroup_path: pooled ? '/crabot.slice/crabot-execution.slice/crabot-execution-wslot1.slice' : '/crabot.slice/original-slot.slice',
     memory_bytes: 2097152, pids: 48, nano_cpus: 500000000 }
   const unit = 'original-slot-' + domainId.replace(/-/g, '')
   const role = (name: string) => ({ parent: unit + '-' + name + '.slice',
@@ -81,6 +86,113 @@ function fixture() {
 }
 
 describe('prior-boot original container ownership reader', () => {
+  function pool(f:ReturnType<typeof fixture>) {
+    const work=f.source.work_slots[0],c=f.source.commitments[0],pool_id='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+    const slot={baseline:{baseline_id:work.baseline_id,pool_id,slot_id:1,kind:'work' as const,resources:{memory_bytes:work.parent.memory_bytes,pids:work.parent.pids},
+      commitment_resources:c.resources},parent:work.parent,identity:work.identity}
+    const original={version:1 as const,slot,lease:{lease_id:work.lease!.lease_id,baseline_id:work.baseline_id,pool_id,slot_id:1,kind:'work' as const,
+      boot_id:oldBoot,binding_sha256:'e'.repeat(64),uid:62179,gid:62179,owner:work.lease!.owner,domain_id:work.lease!.domain_id,
+      execution_id:work.lease!.execution_id,commitment_id:work.lease!.commitment_id},core:null,work_slot:work,
+      domain:f.source.domains[0],commitment:c,control_dispatch:null,work_dispatch:null}
+    const helper={parent:{parent:'crabot-execution-helpers.slice',cgroup_path:'/crabot.slice/crabot-execution.slice/crabot-execution-helpers.slice'},
+      budget:{memory_bytes:1048576,pids:8,nano_cpus:500000000,timeout_ms:5000},slots_max_bytes:32768}
+    // Private provenance and actual SQL are supplied by the qualified reader upstream; object observation has no store or writer.
+    copyExecutionPoolBootSource(original,'/opt/crabot/node',helper)
+    const source:ExecutionPoolInstancePriorBootSource={version:1,uid:62179,gid:62179,instance:{instance_id:instanceId,limit:{memory_bytes:8388608,pids:256}},
+      provision:{version:1,operation_id:'cccccccc-cccc-4ccc-8ccc-cccccccccccc',uid:62179,instance_id:instanceId,binding_sha256:'e'.repeat(64),
+        profile_sha256:f.input.context.binding.profile_sha256,phase:'prepared'},
+      slots:[{stock:{...slot,identity:{boot_id:boot,cgroup_inode:'600',invocation_id:'f'.repeat(32)}},source:original}]}
+    return {...f.input,source}
+  }
+  it('reads actual private creation files and both stopped roles from a real-shaped pool subject without permanent control geometry',async()=>{
+    const f=fixture(true),input=pool(f),files=f.files(),source=structuredClone(input.source)
+    const proof=await readExecutionPoolPriorBootObjects(input)
+    expect(proof.domains).toHaveLength(1);expect(proof.not_dispatched).toEqual([])
+    expect(proof.domains[0]).toMatchObject({baseline_id:baselineId,source_boot_id:oldBoot,objects:{domains:[{domain_id:domainId}]}})
+    expect(input.source).toEqual(source);expect(f.files()).toEqual(files)
+    for(const call of Object.values(f.platform))call.mockClear()
+    verifyExecutionPoolPriorBootSavedPlans(input,proof)
+    for(const call of Object.values(f.platform))expect(call).not.toHaveBeenCalled()
+  })
+  it('rechecks original created objects for sealed metadata whose C was already returned without inventing a commitment',async()=>{
+    const f=fixture(true),input=pool(f),s=input.source.slots[0].source
+    s.lease=null;s.commitment=null;s.domain={...s.domain!,state:'stopped',stop_requested:true}
+    s.work_slot={...s.work_slot!,lease:{...s.work_slot!.lease!,state:'sealed',resource_floor:{baseline_id:baselineId,lease_id:s.work_slot!.lease!.lease_id,
+      identity:s.slot.identity,limit:s.slot.baseline.resources,memory_current_bytes:0}}}
+    const proof=await readExecutionPoolPriorBootObjects(input)
+    expect(proof.domains).toHaveLength(1);expect(s.commitment).toBeNull();expect(s.lease).toBeNull()
+    verifyExecutionPoolPriorBootSavedPlans(input,proof)
+  })
+  it.each(['empty','leftover','committed','expired','contradictory_record'] as const)('requires an original reserved never-dispatched C plus current empty listing: %s',async mode=>{
+    const f=fixture(true),input=pool(f),s=input.source.slots[0].source
+    s.work_slot=null;s.commitment={...s.commitment!,state:mode==='committed'?'committed':'reserved'}
+    s.domain={...s.domain!,state:'preparing',sandbox_id:null,stop_requested:false};f.platform.containers.mockResolvedValue([])
+    if(mode!=='contradictory_record')for(const file of [f.planFile,f.creationFile,f.receiptFile])fs.unlinkSync(path.join(input.plans,file))
+    if(mode==='leftover')f.platform.containers.mockResolvedValue([{Id:workId}])
+    if(mode==='expired'){
+      let active=true;input.assertCurrent=()=>{if(!active)throw new Error('expired pool target')}
+      f.platform.containers.mockImplementation(async()=>{active=false;return []})
+    }
+    if(mode==='empty'){
+      const proof=await readExecutionPoolPriorBootObjects(input)
+      expect(proof.domains).toEqual([]);expect(proof.not_dispatched).toEqual([{baseline_id:baselineId,source_boot_id:oldBoot,domain_id:domainId}])
+      verifyExecutionPoolPriorBootSavedPlans(input,proof)
+    }else await expect(readExecutionPoolPriorBootObjects(input)).rejects.toThrow(mode==='expired'?'expired pool target':'OUTCOME_UNKNOWN')
+    expect(f.platform.container).not.toHaveBeenCalled();expect(f.platform.sandboxContainers).not.toHaveBeenCalled()
+    if(mode==='committed'||mode==='contradictory_record')expect(f.platform.containers).not.toHaveBeenCalled()
+  })
+  it.each(['source_boot','limits','saved_list','creation_file','missing_object'] as const)('retains unknown for a mismatched original pool %s',async fault=>{
+    const f=fixture(true),input=pool(f)
+    if(fault==='source_boot')input.source.slots[0].source.slot.identity.boot_id=previousBoot
+    if(fault==='limits')input.source.slots[0].source.commitment!.resources.memory_bytes++
+    if(fault==='missing_object')f.platform.container.mockResolvedValue(null)
+    if(['source_boot','limits','missing_object'].includes(fault))return expect(readExecutionPoolPriorBootObjects(input)).rejects.toThrow('OUTCOME_UNKNOWN')
+    const proof=await readExecutionPoolPriorBootObjects(input)
+    if(fault==='saved_list')proof.domains.push(structuredClone(proof.domains[0]))
+    if(fault==='creation_file')f.changeFile(f.creationFile,value=>{value.backend.boot_id=previousBoot})
+    expect(()=>verifyExecutionPoolPriorBootSavedPlans(input,proof)).toThrow('OUTCOME_UNKNOWN')
+  })
+  it('refuses a saved unstarted observation if creation material appears before settlement',async()=>{
+    const f=fixture(true),input=pool(f),s=input.source.slots[0].source
+    s.work_slot=null;s.commitment={...s.commitment!,state:'reserved'};s.domain={...s.domain!,state:'preparing',sandbox_id:null,stop_requested:false}
+    for(const file of [f.planFile,f.creationFile,f.receiptFile])fs.unlinkSync(path.join(input.plans,file))
+    f.platform.containers.mockResolvedValue([])
+    const proof=await readExecutionPoolPriorBootObjects(input)
+    PrivateExecutionJournal.initialize(input.plans,f.creationFile,{phase:'dispatching'})
+    expect(()=>verifyExecutionPoolPriorBootSavedPlans(input,proof)).toThrow('OUTCOME_UNKNOWN')
+  })
+  function neutral(f: ReturnType<typeof fixture>): Parameters<typeof readExecutionOriginalBackendObjects>[0] {
+    return {...f.input,source:{source_boot_id:f.source.source_boot_id,instance_id:f.source.control.instance_id,uid:f.source.control.uid,
+      subjects:f.source.domains.map(domain=>({domain,slot:f.source.work_slots.find(s=>s.lease?.domain_id===domain.domain_id)!,
+        resources:f.source.commitments.find(c=>c.commitment_id===domain.commitment_id)!.resources}))}}
+  }
+  it('observes identical original objects with no Core, control parent, commitment record or SQL geometry in the input',async()=>{
+    const f=fixture(),input=neutral(f),files=f.files(),source=structuredClone(input.source)
+    expect(input.source).not.toHaveProperty('control');expect(input.source).not.toHaveProperty('commitments')
+    const actual=await readExecutionOriginalBackendObjects(input),legacy=await readExecutionPriorBootObjects(f.input)
+    expect(actual).toEqual(legacy);expect(f.files()).toEqual(files);expect(input.source).toEqual(source)
+    for(const call of Object.values(f.platform))call.mockClear()
+    expect(verifyExecutionOriginalBackendSavedObjects(input,actual)).toBeUndefined()
+    for(const call of Object.values(f.platform))expect(call).not.toHaveBeenCalled()
+  })
+  it.each(['domain','slot','resources','uid','boot'] as const)('refuses an inconsistent neutral %s before engine inspection',fault=>{
+    const f=fixture(),input=neutral(f)
+    if(fault==='domain')input.source.subjects[0].domain.owner.instance_id='0'.repeat(64)
+    if(fault==='slot')input.source.subjects[0].slot.lease!.domain_id=sandboxId
+    if(fault==='resources')input.source.subjects[0].resources.memory_bytes++
+    if(fault==='uid')input.source.uid++
+    if(fault==='boot')input.source.source_boot_id=boot
+    return expect(readExecutionOriginalBackendObjects(input)).rejects.toThrow('OUTCOME_UNKNOWN').then(()=>{
+      for(const call of Object.values(f.platform))expect(call).not.toHaveBeenCalled()
+    })
+  })
+  it.each(['duplicate','capacity'] as const)('refuses %s original subjects before querying the engine',fault=>{
+    const f=fixture(),input=neutral(f),subject=input.source.subjects[0]
+    input.source.subjects=Array.from({length:fault==='duplicate'?2:202},()=>structuredClone(subject))
+    return expect(readExecutionOriginalBackendObjects(input)).rejects.toThrow('OUTCOME_UNKNOWN').then(()=>{
+      for(const call of Object.values(f.platform))expect(call).not.toHaveBeenCalled()
+    })
+  })
   it('proves both original stopped roles even when their boot predates the previous shared boot', async () => {
     const f = fixture(), files = f.files(), source = structuredClone(f.source), objects = structuredClone(f.objects)
     const proof = await readExecutionPriorBootObjects(f.input)
