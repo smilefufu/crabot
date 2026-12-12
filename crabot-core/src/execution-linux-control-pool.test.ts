@@ -74,6 +74,29 @@ function fixture() {
 }
 
 describe('Root-owned finite control pool with actual SQL', () => {
+  it('retires only the original cached owner after SQL and ledger have confirmed its return',()=>{
+    const f=fixture(),core=f.pool.acquire(62001,()=>{}),lease=f.lease()
+    if(lease.kind!=='control')throw new Error('fixture role')
+    expect(()=>f.pool.retireSettledOwner(lease)).toThrow('OUTCOME_UNKNOWN')
+    f.ledger.releaseControlSlot(lease,'stopped')
+    expect(f.pool.retireSettledOwner(lease)).toBe(core);expect(f.pool.retireSettledOwner(lease)).toBeUndefined()
+    expect(f.dependencies.supervisor.runControlPool).not.toHaveBeenCalled()
+  })
+  it.each([62001,62002])('does not drop the replacement owner for UID %s on a late original completion',uid=>{
+    const f=fixture();f.pool.acquire(62001,()=>{});const original=f.lease()
+    if(original.kind!=='control')throw new Error('fixture role')
+    f.ledger.releaseControlSlot(original,'stopped');f.pool.retireSettledOwner(original)
+    const current=f.pool.acquire(uid,()=>{}),lease=f.lease(uid),used=f.ledger.used()
+    expect(f.pool.retireSettledOwner(original)).toBeUndefined();expect(f.pool.get(uid)).toBe(current)
+    expect(f.lease(uid)).toEqual(lease);expect(f.ledger.used()).toEqual(used)
+  })
+  it('refuses a changed original binding without discarding the actual cached owner',()=>{
+    const f=fixture(),core=f.pool.acquire(62001,()=>{}),original=f.lease()
+    if(original.kind!=='control')throw new Error('fixture role')
+    f.ledger.releaseControlSlot(original,'stopped')
+    expect(()=>f.pool.retireSettledOwner({...original,binding_sha256:'f'.repeat(64)})).toThrow('OUTCOME_UNKNOWN')
+    expect(f.pool.retireSettledOwner(original)).toBe(core)
+  })
   it('queries registered accounts without creating leases, Core rows or extra baseline charges', () => {
     const f = fixture()
     for (const a of f.accounts) expect(f.pool.get(a.uid)).toBeUndefined()

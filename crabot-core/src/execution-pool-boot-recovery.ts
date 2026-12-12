@@ -15,7 +15,8 @@ import { installedExecutionPoolSlice } from './execution-installed-pool-slice.js
 import { installedExecutionPoolAccountPlan, isOriginalExecutionPoolAccount } from './execution-installed-pool-accounts.js'
 import { installedExecutionPoolAccountWorkspace } from './execution-installed-pool-account-workspace.js'
 import { ExecutionPoolPriorBootSettlementJournal } from './execution-pool-prior-boot-settlement-journal.js'
-import { readExecutionPoolPriorBootRetainedSettlement } from './execution-pool-prior-boot-completion.js'
+import { readExecutionPoolPriorBootCompletion, readExecutionPoolPriorBootRetainedSettlement } from './execution-pool-prior-boot-completion.js'
+import { executionPoolBootHeldIdentity } from './execution-pool-boot-source.js'
 import type { ExecutionBootContext } from './execution-platform-boot.js'
 import type { LinuxExecutionInstalledProfile } from './execution-installed-profile.js'
 import type { LinuxExecutionObjectCapacityProfile } from './execution-linux-object-types.js'
@@ -24,6 +25,8 @@ import type { ExecutionPoolBootPlatformRecord, ExecutionPoolBootPlatformAttempt,
 import type { LinuxExecutionPoolAccountPlan } from './execution-pool-account-types.js'
 import type { ExecutionInstanceProvision } from './execution-platform-state-types.js'
 import type { LinuxExecutionResourcePoolSlot } from './execution-control-pool-types.js'
+import type { ExecutionPoolInstancePriorBootSource } from './execution-pool-prior-boot-types.js'
+import type { ExecutionPoolInstancePriorBootSettlement } from './execution-platform-state-types.js'
 
 interface Input {
   context: ExecutionBootContext
@@ -280,6 +283,34 @@ export class ExecutionPoolBootRecovery {
       return {value,journal,row,current}
     }
     return {
+      settlementTarget:(store:ExecutionPlatformState,plan:LinuxExecutionPoolAccountPlan)=>{
+        this.available(store);const record=read(),entry=record.current.accounts.find(e=>e.uid===plan.account.uid&&e.instance_id===plan.instance_id)
+        const account=this.input.registry.read().find(a=>a.uid===plan.account.uid)
+        if(!entry||record.current.accounts.some(e=>e.phase==='pending')||!account
+          ||!isDeepStrictEqual(installedExecutionPoolAccountPlan(account,this.input.profile),plan))return unknown()
+        return structuredClone(entry)
+      },
+      completeSettlement:(store:ExecutionPlatformState,source:ExecutionPoolInstancePriorBootSource,proof:ExecutionPoolInstancePriorBootSettlement)=>{
+        this.available(store);read()
+        const journal=new ExecutionPoolPriorBootSettlementJournal(path.join(this.directory,'pool-prior-boot-instances'),source.uid,
+          this.input.node,this.helper,this.input.assertOwner)
+        const completed=readExecutionPoolPriorBootCompletion(store,source.uid,source.instance.instance_id,journal,digest(this.input.profile))
+        if(!completed||!isDeepStrictEqual(completed.source,source)||!isDeepStrictEqual(completed.proof,proof)
+          ||proof.binding.core_id!==this.input.context.binding.core_id||proof.binding.profile_sha256!==this.input.context.binding.profile_sha256)return unknown()
+        for(const original of source.slots){
+          const row=this.first.slots.find(r=>r.slot.baseline.baseline_id===original.stock.baseline.baseline_id)
+          if(!row||!isDeepStrictEqual(row.slot,{baseline:original.stock.baseline,parent:original.stock.parent}))return unknown()
+          const slot=this.slotJournal(row,store),record=slot.confirmDurable()
+          if(!record)return unknown()
+          const retained=record.retained
+          // A later held subject must retain its own debt and marker. This completion only concerns the original one.
+          if(!retained||!isDeepStrictEqual(executionPoolBootHeldIdentity(retained.source),executionPoolBootHeldIdentity(original.source)))continue
+          const expected=digest(proof)
+          if(retained.settlement_sha256!==null&&retained.settlement_sha256!==expected)return unknown()
+          if(retained.settlement_sha256===null){retained.settlement_sha256=expected;slot.write(record)}
+        }
+        this.available(store);read()
+      },
       source:(store:ExecutionPlatformState,id:string)=>inventory(store,id).value.source(),
       observeStock:async(store:ExecutionPlatformState,stock:LinuxExecutionResourcePoolSlot,current:()=>void)=>{
         current();const original=inventory(store,stock.baseline.baseline_id),record=original.journal.confirmDurable()

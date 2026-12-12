@@ -128,7 +128,7 @@ export async function requestSystemExecution(entry, request, { open = connect } 
   } catch (error) {
     if (typeof error?.code === 'string' && error.code.startsWith('CRABOT_')) throw error
     if (error?.code === 'OUTCOME_UNKNOWN') {
-      if (request.method === 'recover_instance') throw systemError('原实例退出或结算结果尚未确认，原账与退出材料保留；额度是否已归还须沿同一原证明核验，未重放业务。请管理员运行 sudo crabot system status，核对 /var/lib/crabot-execution/prior-boot-instances/u' + entry.uid + '.json 中的原意图与退出材料，并查看 journalctl -u crabot-execution.service -n 80 --no-pager；修复实际原因后重试同一 sudo crabot system user recover <user>。没有对应材料时保持未知，不重建空账本。', 'CRABOT_SYSTEM_SERVICE_UNSETTLED')
+      if (request.method === 'recover_instance') throw systemError('原实例退出或结算结果尚未确认，原账与退出材料保留；额度是否已归还须沿同一原证明核验，未重放业务。请管理员运行 sudo crabot system status，核对 /var/lib/crabot-execution/pool-prior-boot-instances/u' + entry.uid + '.json（资源位池）或 /var/lib/crabot-execution/prior-boot-instances/u' + entry.uid + '.json（旧永久布局）中的原意图与退出材料，并查看 journalctl -u crabot-execution.service -n 80 --no-pager；修复实际原因后重试同一 sudo crabot system user recover <user>。没有对应材料时保持未知，不重建空账本。', 'CRABOT_SYSTEM_SERVICE_UNSETTLED')
       if (request.method === 'prepare_instance') throw systemError('本实例执行设施准备结果尚未确认，注册、数据和已记账额度保留，未自动重发准备或启动业务。请管理员先运行 sudo crabot system status，并查看 journalctl -u crabot-execution.service -n 80 --no-pager 核对原开通阶段；修复后重试原 user add 命令只核验原意图，未知副作用未收口时不能另起一份准备。', 'CRABOT_SYSTEM_SERVICE_UNSETTLED')
       const log = JSON.stringify(path.join(entry.data_dir, 'system-control/system-startup.log')).replace(/[\u007f-\u009f]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'))
       const diagnostic = request.method === 'start_core' ? '若已进入实例启动准备，本人诊断文件为 ' + log + '。' : ''

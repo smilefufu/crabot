@@ -20,7 +20,11 @@ import type { ExecutionPoolBootSlotSource } from './execution-pool-boot-types.js
 // Real SQL, both pool owners, launcher record validation and startup/coordinator.
 // Root/file ownership, NSS, network, Native park and unused backend/sockets are seams.
 const captured=vi.hoisted(()=>({startup:null as ExecutionStartupControl|null,dispatch:null as ExecutionControlDispatch|null,
-  supervisor:vi.fn(),resources:vi.fn(),park:vi.fn(),fresh:vi.fn(),close:vi.fn()}))
+  supervisor:vi.fn(),resources:vi.fn(),park:vi.fn(),fresh:vi.fn(),close:vi.fn(),poolRecovery:vi.fn(),poolRecover:vi.fn()}))
+vi.mock('./execution-pool-prior-boot-recovery.js',()=>({ExecutionPoolPriorBootInstanceRecovery:class{
+  constructor(...args:unknown[]){captured.poolRecovery(...args)}
+  recover=captured.poolRecover
+}}))
 vi.mock('./execution-linux-network.js',()=>({LinuxExecutionManagementNetwork:class{
   verifyControl(){return true} verifyBackend(){return true} verifyUplink(){return true}
 }}))
@@ -92,11 +96,46 @@ function fixture(controlCount=1){
   return {state,accounts,instance,positions,configuration,dependencies,registry,rows,update,accountPlan,
     mutateCurrent:(mutate:(store:ExecutionPlatformState)=>void)=>mutate(captured.supervisor.mock.calls.at(-1)![4]),
     open:()=>createLinuxExecutionServices(configuration,dependencies,uuid(3),assertOwner),
-    call:(uid:number,method:'get_core'|'start_core'|'stop_core'|'prepare_instance'='get_core')=>captured.startup!.call({uid:0,instance_id:null,peer,isCurrent:()=>true},
+    call:(uid:number,method:'get_core'|'start_core'|'stop_core'|'prepare_instance'|'recover_instance'='get_core')=>captured.startup!.call({uid:0,instance_id:null,peer,isCurrent:()=>true},
       {version:1,id:1,generation:uuid(3),method,uid})}
 }
 
 describe.skipIf(process.platform==='win32')('actual Root pool composition with explicit OS/backend seams',()=>{
+  function recovery(f:ReturnType<typeof fixture>){
+    f.configuration.helper={...f.configuration.helper,parent:{parent:'crabot-execution-helpers.slice',cgroup_path:'/crabot.slice/crabot-execution.slice/crabot-execution-helpers.slice',
+      memory_bytes:128*mib,pids:32,nano_cpus:1000000000},budget:{memory_bytes:64*mib,pids:8,nano_cpus:500000000,timeout_ms:5000},slots_max_bytes:32768}
+    f.dependencies.poolBoot={repairWorkspace:vi.fn(),source:vi.fn(),observeStock:vi.fn(),settlementTarget:vi.fn(),completeSettlement:vi.fn()} as any
+    f.dependencies.poolPriorBootRecovery={context:{binding:{core_id:'f'.repeat(64),profile_sha256:'a'.repeat(64),boot_id:uuid(2)},operation_id:uuid(70),source_boot_id:uuid(1)},
+      profile_bytes:Buffer.from('{}\n'),egressImage:'sha256:'+'e'.repeat(64),qualify:vi.fn(async()=>true),inventory:vi.fn(),assertAvailable:vi.fn()}
+  }
+  it('binds pool recovery to the sole Root store and denies the same request from an employee',async()=>{
+    const f=fixture();recovery(f)
+    captured.poolRecover.mockResolvedValue({uid:62001,instance_id:f.instance(1),settled:true,prepared:false})
+    const service=await f.open()
+    try{
+      expect(captured.poolRecovery).toHaveBeenCalledOnce()
+      const [config,deps]=captured.poolRecovery.mock.calls[0]
+      expect(deps.store).toBe(captured.supervisor.mock.calls[0][4]);expect(config.profile_bytes).toEqual(Buffer.from('{}\n'))
+      await expect(f.call(62001,'recover_instance')).resolves.toEqual({uid:62001,instance_id:f.instance(1),settled:true,prepared:false})
+      const peer=f.dependencies.native.inspectProcess(900)!
+      await expect(captured.startup!.call({uid:62001,instance_id:f.instance(1),peer:{...peer,owner:'62001'},isCurrent:()=>true},
+        {version:1,id:2,generation:uuid(3),method:'recover_instance',uid:62001})).rejects.toThrow('UNAUTHORIZED')
+      expect(captured.poolRecover).toHaveBeenCalledTimes(1);expect(f.rows('pool_lease')).toEqual([])
+      f.accounts[0].enabled=false
+      expect(deps.resolve(62001).account.enabled).toBe(false)
+      expect(()=>deps.assertAvailable(f.accountPlan(62001))).toThrow('NOT_READY')
+      expect(f.dependencies.poolPriorBootRecovery!.assertAvailable).not.toHaveBeenCalled()
+    }finally{await service.close()}
+  })
+  it.each(['poolBoot','context_boot','profile_bytes','observe','complete'] as const)('refuses incomplete pool recovery %s before any resource acquisition',fault=>{
+    const f=fixture();recovery(f)
+    if(fault==='poolBoot')delete f.dependencies.poolBoot
+    if(fault==='context_boot')f.dependencies.poolPriorBootRecovery!.context.binding.boot_id=uuid(80)
+    if(fault==='profile_bytes')f.dependencies.poolPriorBootRecovery!.profile_bytes=new Uint8Array() as never
+    if(fault==='observe')f.dependencies.poolBoot!.observeStock=undefined!
+    if(fault==='complete')f.dependencies.poolBoot!.completeSettlement=undefined!
+    return expect(f.open()).rejects.toThrow('NOT_READY').then(()=>{expect(f.rows('pool_lease')).toEqual([])})
+  })
   it.each([false,true])('uses the pool boot claim through ordinary managed startup, respecting suspended admission=%s',async suspended=>{
     const f=fixture(),invocation='e'.repeat(32),pending=new Set([62001])
     f.accounts[0].autostart=true

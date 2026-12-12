@@ -20,6 +20,8 @@ import { ExecutionPoolPriorBootSettlementJournal, executionPoolPriorBootSettleme
 import { readExecutionPoolPriorBootCompletion, readExecutionPoolPriorBootRetainedSettlement } from './execution-pool-prior-boot-completion.js'
 import { executionPoolPriorBootRemovalTargets } from './execution-pool-prior-boot-removal.js'
 import { readExecutionPriorBootObjectFacts } from './execution-prior-boot-objects.js'
+import { ExecutionPoolPriorBootInstanceRecovery } from './execution-pool-prior-boot-recovery.js'
+import * as nativeExitModule from './execution-pool-prior-boot-native-exit.js'
 import type { LinuxExecutionInstalledProfile } from './execution-installed-profile.js'
 import type { LinuxExecutionResourcePoolSlot } from './execution-control-pool-types.js'
 import type { ExecutionPoolInstancePriorBootSettlement } from './execution-platform-state-types.js'
@@ -139,6 +141,117 @@ function journalFixture(created=false){
   const record={version:1 as const,current:attempt,previous:null}
   return {...f,attempt,record,open,native}
 }
+
+function recoveryFixture(){
+  const f=fixture(false,true),context={binding:f.proof.binding,operation_id:uuid(71),source_boot_id:oldBoot}
+  let memory=f.memory(),target={operation_id:uuid(72),phase:'blocked' as const},valid=true
+  const config={directory:path.join(f.directory,'pool-recovery'),plans:f.directory,node,helper:f.helper,profile_bytes:f.profileBytes,context,egressImage:'sha256:'+'e'.repeat(64)}
+  const native=vi.spyOn(nativeExitModule,'readExecutionPoolPriorBootNativeExit').mockImplementation(async input=>{
+    input.assertCurrent()
+    const proof={source_sha256:hash(input.source),binding:input.binding,slots:input.source.slots.map(row=>{
+      const scope=executionPoolPriorBootExitScope(row)
+      return {baseline_id:row.stock.baseline.baseline_id,identity:row.stock.identity,host:{source_boot_id:row.source.slot.identity.boot_id,
+        boot_id:input.binding.boot_id,absent_cgroups:scope.groups.map(g=>'/sys/fs/cgroup'+g.cgroup_path).sort(),absent_runtime:scope.runtime,
+        units:scope.groups.map(g=>({Id:g.unit,LoadState:'not-found',ActiveState:'inactive',FragmentPath:'',ControlGroup:'',InvocationID:'',Job:''})).sort((a,b)=>a.Id.localeCompare(b.Id)),
+        mountinfo_sha256:'f'.repeat(64)}}
+    })};input.assertCurrent();return structuredClone(proof)
+  })
+  const stage=(source:Parameters<typeof executionPoolPriorBootSettlementChanges>[0],proof:ExecutionPoolInstancePriorBootSettlement)=>
+    memory.slots.stagePoolPriorBootSettlement(source,memory.domains.stagePoolPriorBootSettlement(source,proof))
+  const dependencies:ConstructorParameters<typeof ExecutionPoolPriorBootInstanceRecovery>[1]={store:f.store,native:{inspectProcess:()=>null} as never,
+    platform:{containers:vi.fn(async()=>[]),sandboxContainers:vi.fn(async()=>[]),container:vi.fn(async()=>null),removeStoppedContainer:vi.fn(async()=>{})},
+    assertOwner:()=>{},resolve:()=>f.plans[0],assertAvailable:()=>{},target:()=>target,
+    source:id=>f.inputs.find(r=>r.stock.baseline.baseline_id===id)!.source,observeStock:async s=>s.identity,qualify:vi.fn(async()=>true),
+    inventory:()=>{const inventory=Buffer.from(JSON.stringify({version:1,binding:config.context.binding,operation_id:config.context.operation_id,object_ids:[]}))
+      return {inventory,inventory_sha256:createHash('sha256').update(inventory).digest('hex')}},
+    stage, publishCompleted:(source,proof)=>{
+      const ids=new Set(source.slots.flatMap(row=>row.source.lease?[row.source.lease.lease_id]:[]))
+      if(memory.ledger.snapshot().leases.some(row=>ids.has(row.lease_id)))stage(source,proof)()
+    },complete:vi.fn((source,proof)=>{
+      expect(f.store.read('provision',source.instance.instance_id)?.pool_prior_boot_settlement).toEqual(proof)
+      expect(memory.ledger.snapshot().leases.some(row=>source.slots.some(s=>s.source.lease?.lease_id===row.lease_id))).toBe(false)
+    }),prepare:vi.fn(async uid=>({uid,instance_id:f.plans[0].instance_id,prepared:true})),notifyCapacityChanged:vi.fn()}
+  const current=()=>{if(!valid)throw new Error('request expired')},open=()=>new ExecutionPoolPriorBootInstanceRecovery(config,dependencies)
+  const saved=()=>new ExecutionPoolPriorBootSettlementJournal(config.directory,f.source.uid,node,f.helper,()=>{}).confirmDurable()!
+  return {...f,config,dependencies,native,current,open,saved,stage,get memory(){return memory},
+    expire:()=>{valid=false},reload:()=>{memory=f.memory()},nextBoot:()=>{
+      config.context={...config.context,binding:{...config.context.binding,boot_id:uuid(80)},operation_id:uuid(81),source_boot_id:boot}
+      target={operation_id:uuid(82),phase:'blocked'}
+      f.stock.forEach((s,i)=>{const before=structuredClone(s);s.identity={boot_id:uuid(80),cgroup_inode:String(800+i),invocation_id:String(80+i).padStart(32,'0')}
+        f.store.commit([{kind:'pool_slot',key:s.baseline.baseline_id,before,after:s}])})
+      memory=f.memory()
+    }}
+}
+
+describe.skipIf(!process.getuid)('pool recovery owner with real SQL, journal, backend lifecycle and memory publication; Native/provenance explicitly injected',()=>{
+  it('settles the complete original graph once, preserving sibling rows, fixed B and new physical stock',async()=>{
+    const f=recoveryFixture(),sibling=f.store.list('pool_lease').filter(row=>row.uid!==f.source.uid),stock=f.store.list('pool_slot'),before=f.memory.ledger.used()
+    const result=await f.open().recover(f.source.uid,f.current)
+    expect(result).toEqual({uid:f.source.uid,instance_id:f.source.instance.instance_id,settled:true,prepared:true})
+    expect(f.saved().current.phase).toBe('committed');expect(f.store.list('pool_lease')).toEqual(sibling);expect(f.store.list('pool_slot')).toEqual(stock)
+    expect(f.memory.ledger.used().memory_bytes).toBe(before.memory_bytes-896*mib-2*1408*mib)
+    const used=f.memory.ledger.used(),commit=vi.spyOn(f.store,'commitAndConfirm')
+    await expect(f.open().recover(f.source.uid,f.current)).resolves.toEqual(result)
+    expect(f.memory.ledger.used()).toEqual(used);expect(commit).not.toHaveBeenCalled();expect(f.dependencies.platform.removeStoppedContainer).not.toHaveBeenCalled()
+  })
+  it.each(['native','source','request','material','after_native_material','qualification'] as const)('retains the original graph on %s failure before dispatch',async fault=>{
+    const f=recoveryFixture(),leases=f.store.list('pool_lease'),C=f.store.list('commitment'),used=f.memory.ledger.used()
+    if(fault==='native')f.native.mockRejectedValueOnce(new Error('native unknown'))
+    if(fault==='source')f.native.mockImplementationOnce(async()=>{const row=f.store.read('core',f.source.slots[0].stock.baseline.baseline_id)!
+      f.store.commit([{kind:'core',key:row.baseline_id,before:row,after:{...row,phase:'starting'}}]);throw new Error('changed source')})
+    if(fault==='request')f.native.mockImplementationOnce(async()=>{f.expire();throw new Error('expired')})
+    if(fault==='material')fs.writeFileSync(path.join(f.directory,'creation-'+f.source.slots[1].source.domain!.domain_id+'.json'),'unexpected',{mode:0o600})
+    if(fault==='after_native_material'){
+      const observe=f.native.getMockImplementation()!
+      f.native.mockImplementationOnce(async input=>{const result=await observe(input)
+        fs.writeFileSync(path.join(f.directory,'creation-'+f.source.slots[1].source.domain!.domain_id+'.json'),'unexpected',{mode:0o600});return result})
+    }
+    if(fault==='qualification')vi.mocked(f.dependencies.qualify).mockResolvedValueOnce(false)
+    await expect(f.open().recover(f.source.uid,f.current)).rejects.toThrow()
+    expect(f.store.list('pool_lease')).toEqual(leases);expect(f.store.list('commitment')).toEqual(C);expect(f.memory.ledger.used()).toEqual(used)
+    expect(f.dependencies.platform.removeStoppedContainer).not.toHaveBeenCalled();expect(fs.existsSync(f.config.directory)).toBe(false)
+  })
+  it('reopens the original removing intent without replacing its operation or repeating business',async()=>{
+    const f=recoveryFixture(),observe=f.native.getMockImplementation()!;let calls=0
+    f.native.mockImplementation(async input=>{if(++calls===2)throw new Error('Root interrupted after intent');return observe(input)})
+    await expect(f.open().recover(f.source.uid,f.current)).rejects.toThrow('OUTCOME_UNKNOWN')
+    const original=f.saved().current.origin;expect(f.saved().current.phase).toBe('removing')
+    f.native.mockImplementation(observe)
+    await expect(f.open().recover(f.source.uid,f.current)).resolves.toMatchObject({settled:true})
+    expect(f.saved().current.origin).toEqual(original)
+  })
+  it('continues that original intent after a second actual stock generation, preserving original ownership',async()=>{
+    const f=recoveryFixture(),observe=f.native.getMockImplementation()!;let calls=0
+    f.native.mockImplementation(async input=>{if(++calls===2)throw new Error('Root interrupted');return observe(input)})
+    await expect(f.open().recover(f.source.uid,f.current)).rejects.toThrow('OUTCOME_UNKNOWN')
+    const original=f.saved().current.origin;f.nextBoot();f.native.mockImplementation(observe)
+    await expect(f.open().recover(f.source.uid,f.current)).resolves.toMatchObject({settled:true})
+    expect(f.saved().current.origin).toEqual(original);expect(f.saved().current.continuation?.stocks.every(s=>s.identity.boot_id===uuid(80))).toBe(true)
+    expect(f.store.read('provision',f.source.instance.instance_id)?.pool_prior_boot_settlement?.binding.boot_id).toBe(uuid(80))
+  })
+  it('does not replay a committing operation whose SQL result is absent',async()=>{
+    const f=recoveryFixture(),commit=vi.spyOn(f.store,'commitAndConfirm').mockImplementation(()=>{throw new Error('commit outcome unknown')})
+    await expect(f.open().recover(f.source.uid,f.current)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.saved().current.phase).toBe('committing');const leases=f.store.list('pool_lease'),used=f.memory.ledger.used()
+    await expect(f.open().recover(f.source.uid,f.current)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(commit).toHaveBeenCalledTimes(1);expect(f.store.list('pool_lease')).toEqual(leases);expect(f.memory.ledger.used()).toEqual(used)
+  })
+  it.each(['same_Root','new_Root'] as const)('confirms SQL then finishes only old publication under %s without another transaction',async which=>{
+    const f=recoveryFixture(),commit=vi.spyOn(f.store,'commitAndConfirm'),original=f.dependencies.stage
+    f.dependencies.stage=(source,proof)=>{original(source,proof);return()=>{throw new Error('Root interrupted before publication')}}
+    await expect(f.open().recover(f.source.uid,f.current)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.saved().current.phase).toBe('committing');expect(f.store.list('pool_lease').some(r=>r.uid===f.source.uid)).toBe(false)
+    if(which==='new_Root')f.reload();f.dependencies.stage=original
+    await expect(f.open().recover(f.source.uid,f.current)).resolves.toMatchObject({settled:true})
+    expect(commit).toHaveBeenCalledTimes(1);expect(f.saved().current.phase).toBe('committed')
+  })
+  it('settles a disabled account but does not turn a failed preparation into new business permission',async()=>{
+    const f=recoveryFixture();f.plans[0].account.enabled=false
+    vi.mocked(f.dependencies.prepare).mockRejectedValueOnce(new Error('account disabled'))
+    await expect(f.open().recover(f.source.uid,f.current)).resolves.toMatchObject({settled:true,prepared:false})
+    expect(f.store.list('pool_lease').some(row=>row.uid===f.source.uid)).toBe(false);expect(f.plans[0].account.enabled).toBe(false)
+  })
+})
 
 describe.skipIf(!process.getuid)('bounded real private pool recovery journal; source and Native evidence explicitly injected',()=>{
   it('persists each exact stopped-object dispatch and absence, never skipping or reversing a delete',()=>{
@@ -297,6 +410,31 @@ describe.skipIf(!process.getuid)('original pool settlement completion after exac
 })
 
 describe.skipIf(!process.getuid)('exact prior-boot pool accounting, actual SQLite, exit evidence explicitly injected',()=>{
+  it('retires old cache after a confirmed transaction and publication, including a fresh Root with no old cache',()=>{
+    const f=fixture(),m=f.memory(),id=f.source.slots.find(r=>r.source.work_slot)!.stock.baseline.baseline_id
+    expect(()=>m.slots.retireCompletedPoolSettlement(f.source,f.proof)).toThrow('OUTCOME_UNKNOWN')
+    const publish=m.domains.stagePoolPriorBootSettlement(f.source,f.proof)
+    f.store.commitAndConfirm(executionPoolPriorBootSettlementChanges(f.source,f.proof))
+    expect(()=>m.slots.retireCompletedPoolSettlement(f.source,f.proof)).toThrow('OUTCOME_UNKNOWN')
+    publish();expect(m.slots.availablePoolSlots().some(s=>s.baseline.baseline_id===id)).toBe(false)
+    const before=m.ledger.used(),commit=vi.spyOn(f.store,'commit')
+    m.slots.retireCompletedPoolSettlement(f.source,f.proof);m.slots.retireCompletedPoolSettlement(f.source,f.proof)
+    expect(m.slots.availablePoolSlots().some(s=>s.baseline.baseline_id===id)).toBe(true)
+    f.memory().slots.retireCompletedPoolSettlement(f.source,f.proof)
+    expect(m.ledger.used()).toEqual(before);expect(commit).not.toHaveBeenCalled()
+  })
+  it('keeps a newly claimed current-boot work cache when the original completion arrives late',()=>{
+    const f=fixture(),m=f.memory(),id=f.source.slots.find(r=>r.source.work_slot)!.stock.baseline.baseline_id
+    const publish=m.slots.stagePoolPriorBootSettlement(f.source,m.domains.stagePoolPriorBootSettlement(f.source,f.proof))
+    f.store.commitAndConfirm(executionPoolPriorBootSettlementChanges(f.source,f.proof));publish()
+    const plan=f.plans[2],reserved=m.ledger.reserveWorkSlot(id,{uid:plan.account.uid,gid:plan.account.gid,boot_id:boot,binding_sha256:executionAccountBinding(plan.account),
+      owner:{instance_id:plan.instance_id,runtime_id:'new-tenant'},execution_id:'new-git',domain_id:uuid(98)})
+    if(reserved.status!=='reserved')throw new Error('fixture capacity')
+    m.ledger.commit(reserved.commitment);const domain=f.store.read('domain',reserved.lease.domain_id)!,claim=m.slots.claim(domain,id)
+    const used=m.ledger.used();m.slots.retireCompletedPoolSettlement(f.source,f.proof)
+    expect(m.slots.lookup(domain)).toEqual(claim);expect(m.ledger.used()).toEqual(used)
+    expect(f.store.read('pool_lease',reserved.lease.lease_id)).toEqual(reserved.lease)
+  })
   it('reads only the target original graph without fabricating permanent geometry or changing SQL',()=>{
     const f=fixture(),bytes=fs.readFileSync(path.join(f.directory,'execution-state.sqlite'))
     expect(f.capture()).toEqual(f.source);expect(f.source.slots).toHaveLength(3)

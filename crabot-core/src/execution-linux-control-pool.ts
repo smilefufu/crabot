@@ -130,6 +130,20 @@ export class LinuxExecutionControlPool {
     } finally { this.settling.delete(uid) }
   }
 
+  /** Cache retirement only, after the qualified owner has confirmed SQL and accounting. Never releases C or stops a process. */
+  retireSettledOwner(original: ExecutionControlPoolLease): LinuxExecutionManagedCoreLauncher | undefined {
+    this.available()
+    if (original.kind !== 'control' || this.settling.has(original.uid) || !this.slots.has(original.baseline_id)
+      || this.store.read('pool_lease', original.lease_id) !== null
+      || this.ledger.snapshot().leases.some(row => row.lease_id === original.lease_id)) return fail('OUTCOME_UNKNOWN')
+    const owner = this.owners.get(original.uid)
+    if (!owner || owner.lease.lease_id !== original.lease_id) return undefined
+    if (!isDeepStrictEqual({ ...owner.lease, state: original.state }, original)
+      || this.store.read('core', original.baseline_id)?.launch?.startup_id === original.startup_id) return fail('OUTCOME_UNKNOWN')
+    this.owners.delete(original.uid)
+    return owner.core
+  }
+
   private available(): void {
     this.dependencies.assertOwner();this.store.assertAvailable()
     if (this.ledger.persistenceBlocked) fail('NOT_READY')

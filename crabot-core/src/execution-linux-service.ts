@@ -48,6 +48,10 @@ import type { installedBootPools } from './execution-installed-boot-pools.js'
 import { ExecutionPriorBootInstanceRecovery } from './execution-prior-boot-recovery.js'
 import { executionPriorBootSettlementsDirectory } from './execution-prior-boot-settlement-journal.js'
 import type { ExecutionPoolBootSlotSource } from './execution-pool-boot-types.js'
+import { ExecutionPoolPriorBootInstanceRecovery } from './execution-pool-prior-boot-recovery.js'
+import { executionPoolPriorBootSettlementsDirectory } from './execution-pool-prior-boot-settlement-journal.js'
+import type { ExecutionPoolInstancePriorBootSource } from './execution-pool-prior-boot-types.js'
+import type { ExecutionPoolInstancePriorBootSettlement } from './execution-platform-state-types.js'
 
 type CoreConfiguration = ConstructorParameters<typeof LinuxExecutionManagedCoreLauncher>[0]
 type Account = CoreConfiguration['account']
@@ -95,6 +99,8 @@ interface Dependencies {
   bootRepair?: ReturnType<typeof installedBootInstances.openRepair>
   priorBootRecovery?: Pick<ConstructorParameters<typeof ExecutionPriorBootInstanceRecovery>[0], 'context' | 'profile' | 'egressImage'>
     & Pick<ConstructorParameters<typeof ExecutionPriorBootInstanceRecovery>[1], 'inventory' | 'qualify' | 'sourceReceipt' | 'assertAvailable'>
+  poolPriorBootRecovery?: Pick<ConstructorParameters<typeof ExecutionPoolPriorBootInstanceRecovery>[0], 'context' | 'profile_bytes' | 'egressImage'>
+    & Pick<ConstructorParameters<typeof ExecutionPoolPriorBootInstanceRecovery>[1], 'inventory' | 'qualify' | 'assertAvailable'>
   coordinateBootAutostart?(targets: () => readonly number[], assertCurrent: () => void,
     run: (targets: readonly number[]) => Promise<void>): Promise<void>
 }
@@ -126,8 +132,11 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
     || !d.poolAccounts || d.provisioning || d.bootRepair || d.priorBootRecovery || !controlSlots?.length || controlSlots.length > 200
     || workSlots?.length !== controlSlots.length + 1 || poolSlots!.some(slot => slot.identity.boot_id !== c.boot_id)
     || !Number.isSafeInteger(c.slot_pool.core_wait_ms) || c.slot_pool.core_wait_ms < 1 || c.slot_pool.core_wait_ms > 90000)) throw new ExecutionControlError('NOT_READY')
-  if ((d.poolAccounts || d.poolBootSource || d.poolBoot) && !c.slot_pool) throw new ExecutionControlError('NOT_READY')
+  if ((d.poolAccounts || d.poolBootSource || d.poolBoot || d.poolPriorBootRecovery) && !c.slot_pool) throw new ExecutionControlError('NOT_READY')
   if (d.poolBoot && typeof d.poolBoot.repairWorkspace !== 'function') throw new ExecutionControlError('NOT_READY')
+  if (d.poolPriorBootRecovery && (!d.poolBoot || !Buffer.isBuffer(d.poolPriorBootRecovery.profile_bytes)
+    || d.poolPriorBootRecovery.context.binding.boot_id !== c.boot_id
+    || ['source','observeStock','settlementTarget','completeSettlement'].some(key=>typeof d.poolBoot![key as keyof typeof d.poolBoot] !== 'function'))) throw new ExecutionControlError('NOT_READY')
   if (c.slot_pool && (typeof d.poolAccounts!.resolve !== 'function' || typeof d.poolAccounts!.prepare !== 'function'
     || typeof d.poolAccounts!.observe !== 'function')) throw new ExecutionControlError('NOT_READY')
   if (!d.network || typeof d.network.backend !== 'function') throw new ExecutionControlError('NOT_READY')
@@ -458,6 +467,51 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
         sourceReceipt: (plan, original) => d.priorBootRecovery!.sourceReceipt(plan, original),
         prepare: (uid, current) => provisioner.prepare(uid, current), notifyCapacityChanged: () => admission!.notifyCapacityChanged(),
       }) : undefined
+    const retirePoolControl = (source: ExecutionPoolInstancePriorBootSource) => {
+      for (const row of source.slots) if (row.source.lease?.kind === 'control') {
+        const retired = pool!.retireSettledOwner(row.source.lease)
+        if (retired && launchers.get(source.uid) === retired) launchers.delete(source.uid)
+      }
+    }
+    const stagePoolSettlement = (source: ExecutionPoolInstancePriorBootSource, proof: ExecutionPoolInstancePriorBootSettlement) => {
+      if (!(domains instanceof SqliteExecutionDomainRegistry)) throw new ExecutionControlError('NOT_READY')
+      const publish = slots.stagePoolPriorBootSettlement(source, domains.stagePoolPriorBootSettlement(source, proof))
+      return () => { publish();retirePoolControl(source) }
+    }
+    const poolRecovery = pool && store && poolAccountProvisioner && d.poolBoot && d.poolPriorBootRecovery
+      && ledger instanceof SqliteExecutionResourceLedger && domains instanceof SqliteExecutionDomainRegistry
+      ? new ExecutionPoolPriorBootInstanceRecovery({ directory: executionPoolPriorBootSettlementsDirectory, plans: c.plans,
+        node: c.programs.node, helper: c.helper, context: d.poolPriorBootRecovery.context,
+        profile_bytes: d.poolPriorBootRecovery.profile_bytes, egressImage: d.poolPriorBootRecovery.egressImage }, {
+        store, platform, native: d.native, assertOwner, resolve: uid => {
+          const plan = d.poolAccounts!.resolve(uid)
+          if (!verifyIdentity(plan.account)) throw new ExecutionControlError('NOT_READY')
+          return plan
+        }, assertAvailable: plan => {
+          assertControlProtection()
+          const roles = d.network.backend()
+          if (!roles || !network.verifyBackend(roles.engine, roles.server, c.platform.port)
+            || !network.verifyUplink(roles.uplink, roles.uid, roles.gid)) throw new ExecutionControlError('NOT_READY')
+          d.poolPriorBootRecovery!.assertAvailable(plan)
+        }, target: plan => d.poolBoot!.settlementTarget(store, plan), source: id => d.poolBoot!.source(store, id),
+        observeStock: (stock, current) => d.poolBoot!.observeStock(store, stock, current), qualify: async () => {
+          assertControlProtection();const ready = await d.poolPriorBootRecovery!.qualify();assertControlProtection()
+          if (ready === true) await objects!.verifyProtection()
+          assertControlProtection();return ready
+        }, inventory: () => d.poolPriorBootRecovery!.inventory(), stage: stagePoolSettlement,
+        publishCompleted: (source, proof) => {
+          const snapshot = ledger.snapshot(), leases = new Set(source.slots.flatMap(row=>row.source.lease ? [row.source.lease.lease_id] : []))
+          const commitments = new Set(source.slots.flatMap(row=>row.source.commitment ? [row.source.commitment.commitment_id] : []))
+          if (snapshot.leases.some(row=>leases.has(row.lease_id)) || snapshot.commitments.some(row=>commitments.has(row.commitment_id))) {
+            stagePoolSettlement(source, proof)();return
+          }
+          const currentDomains = domains.snapshot().domains
+          if (source.slots.some(row=>row.source.domain && !isDeepStrictEqual(currentDomains.find(d=>d.domain_id===row.source.domain!.domain_id),
+            { ...row.source.domain, state: 'stopped', stop_requested: true }))) throw new ExecutionControlError('OUTCOME_UNKNOWN')
+          slots.retireCompletedPoolSettlement(source, proof);retirePoolControl(source)
+        }, complete: (source, proof) => d.poolBoot!.completeSettlement(store, source, proof),
+        prepare: (uid, current) => poolAccountProvisioner.prepare(uid, current), notifyCapacityChanged: () => admission!.notifyCapacityChanged(),
+      }) : undefined
     const assertCurrentPoolBoot = (uid: number) => {
       if (!pool) return
       assertOwner();store!.assertAvailable()
@@ -469,7 +523,8 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       domains, ledger, slots, coordinator, assertOwner, assertControlProtection,
       prepareInstance: poolAccountProvisioner ? (uid, current) => poolAccountProvisioner.prepare(uid, current)
         : provisioner ? (uid, current) => provisioner.prepare(uid, current) : undefined,
-      recoverInstance: recovery ? (uid, current) => recovery.recover(uid, current) : undefined,
+      recoverInstance: poolRecovery ? (uid, current) => poolRecovery.recover(uid, current)
+        : recovery ? (uid, current) => recovery.recover(uid, current) : undefined,
       assertAvailable: async (peer, uid, method) => {
         if (method !== 'stop_core' && diagnostics && !diagnostics.available) throw new ExecutionControlError('NOT_READY')
         await d.assertAvailable(peer, uid, method)

@@ -109,7 +109,7 @@ async function fixture(){
 }
 
 describe.skipIf(!process.getuid)('pool-only shared boot producer with actual SQL and explicit Native/workspace seams',()=>{
-  it.each(['exact','changed_receipt'] as const)('confirms the SQL-committed/Root-exited window only from the %s original outcome',async outcome=>{
+  it.each(['exact','explicit','changed_receipt'] as const)('confirms the SQL-committed/Root-exited window only from the %s original outcome',async outcome=>{
     const f=await fixture();f.hold(true);const recovery=f.open();await recovery.restore()
     const repair=recovery.openRepair(),store=new ExecutionPlatformState(f.directory,f.p.state_limits,f.owner);stores.push(store)
     const plan=installedExecutionPoolAccountPlan(f.accounts[0],f.p),helper={parent:{parent:'crabot-execution-helpers.slice',
@@ -134,7 +134,17 @@ describe.skipIf(!process.getuid)('pool-only shared boot producer with actual SQL
     const journal=new ExecutionPoolPriorBootSettlementJournal(directory,plan.account.uid,f.input.node,helper,f.owner),record={version:1 as const,current:attempt,previous:null}
     journal.write(record);attempt.phase='ready';attempt.final_native_exit=native_exit;journal.write(record)
     const proof=executionPoolPriorBootSettlementProof(attempt);attempt.phase='committing';journal.write(record)
-    store.commitAndConfirm(executionPoolPriorBootSettlementChanges(source,proof));store.close()
+    expect(repair.settlementTarget(store,plan)).toMatchObject({uid:plan.account.uid,instance_id:plan.instance_id,phase:'blocked',operation_id})
+    store.commitAndConfirm(executionPoolPriorBootSettlementChanges(source,proof))
+    if(outcome==='explicit'){
+      const commit=vi.spyOn(store,'commit')
+      expect(()=>repair.completeSettlement(store,source,{...proof,intent_sha256:'e'.repeat(64)})).toThrow('OUTCOME_UNKNOWN')
+      repair.completeSettlement(store,source,proof);repair.completeSettlement(store,source,proof)
+      expect(commit).not.toHaveBeenCalled()
+      for(const row of source.slots){const saved=JSON.parse(fs.readFileSync(path.join(f.directory,'pool-boot-slots','slot-'+row.stock.baseline.baseline_id+'.json'),'utf8'))
+        expect(saved.retained.settlement_sha256).toBe(digest(proof))}
+    }
+    store.close()
     // No journal-confirmed or retained-marker write: this is the real SQL-committed/Root-exited window.
     if(outcome==='changed_receipt'){
       f.update(writer=>{const before=writer.read('provision',plan.instance_id)!;writer.commit([{kind:'provision',key:plan.instance_id,before,

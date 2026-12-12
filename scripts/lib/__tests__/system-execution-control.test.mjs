@@ -35,7 +35,8 @@ test('unknown recovery keeps original accounting and points to exact private evi
     calls++;throw Object.assign(new Error('private-original-error'), { code: 'OUTCOME_UNKNOWN' })
   }, close: () => {} }) }), error => {
     assert.equal(error.code, 'CRABOT_SYSTEM_SERVICE_UNSETTLED')
-    assert.match(error.message, /原账.*保留/);assert.match(error.message, /prior-boot-instances\/u62001\.json/)
+    assert.match(error.message, /原账.*保留/);assert.match(error.message, /\/pool-prior-boot-instances\/u62001\.json/)
+    assert.match(error.message, /\/prior-boot-instances\/u62001\.json/)
     assert.match(error.message, /user recover/);assert.doesNotMatch(error.message, /private-original-error|chmod|systemctl restart/)
     return true
   })

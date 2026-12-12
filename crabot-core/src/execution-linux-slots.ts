@@ -13,6 +13,8 @@ import type { ExecutionWorkPoolLease } from './execution-resource-types.js'
 import { copyLinuxExecutionPoolSlot } from './execution-resource-pool-slot.js'
 import type { ExecutionPoolBootSlotSource } from './execution-pool-boot-types.js'
 import type { ExecutionPoolInstancePriorBootSource } from './execution-pool-prior-boot-types.js'
+import type { ExecutionPoolInstancePriorBootSettlement } from './execution-platform-state-types.js'
+import { executionPoolPriorBootSettlementChanges } from './execution-pool-prior-boot-settlement-state.js'
 
 type Configuration = Omit<LinuxExecutionResourceSlot, 'lease'>
 const FILE = 'resource-slots.json'
@@ -160,6 +162,35 @@ export class LinuxExecutionSlots {
       publishAccounting()
       for (const row of originals) this.persisted.delete(row.baseline_id)
     }
+  }
+
+  /** Only original metadata after a qualified completion; a reopened or replacement cache is left intact. No C is returned here. */
+  retireCompletedPoolSettlement(source: ExecutionPoolInstancePriorBootSource, proof: ExecutionPoolInstancePriorBootSettlement): void {
+    this.writable()
+    if (!this.pool || !this.store || !this.bootId) throw new ExecutionControlError('NOT_READY')
+    executionPoolPriorBootSettlementChanges(source, proof)
+    const snapshot = this.ledger.snapshot(), workIds = new Set(source.slots.flatMap(row => [
+      ...(row.source.lease?.kind === 'work' ? [row.source.lease.lease_id] : []),
+      ...(row.source.work_slot?.instance_id === source.instance.instance_id && row.source.work_slot.lease ? [row.source.work_slot.lease.lease_id] : []),
+    ]))
+    if (!isDeepStrictEqual(this.store.read('provision', source.instance.instance_id)?.pool_prior_boot_settlement, proof)
+      || source.slots.some(({ source: old }) => old.lease && (this.store!.read('pool_lease', old.lease.lease_id) !== null
+        || snapshot.leases.some(row => row.lease_id === old.lease!.lease_id))
+        || old.commitment && (this.store!.read('commitment', old.commitment.commitment_id) !== null
+          || snapshot.commitments.some(row => row.commitment_id === old.commitment!.commitment_id)))
+      || this.store.list('work_slot').some(row => row.lease && workIds.has(row.lease.lease_id))) throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    const remove: string[] = []
+    for (const row of source.slots) {
+      const old = row.source.work_slot
+      if (!old || old.instance_id !== source.instance.instance_id) continue
+      if (old.identity.boot_id === this.bootId || !isDeepStrictEqual(this.pool.get(old.baseline_id)?.baseline, row.stock.baseline)) throw new ExecutionControlError('OUTCOME_UNKNOWN')
+      const cached = this.persisted.get(old.baseline_id)
+      if (isDeepStrictEqual(cached, old)) {
+        if (this.slots.has(old.baseline_id)) throw new ExecutionControlError('OUTCOME_UNKNOWN')
+        remove.push(old.baseline_id)
+      } else if (cached?.lease && workIds.has(cached.lease.lease_id)) throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    }
+    for (const id of remove) this.persisted.delete(id)
   }
 
   lookup(record: ExecutionDomainRecord): LinuxExecutionResourceSlot | null {

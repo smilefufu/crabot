@@ -177,8 +177,8 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
       const bootJournal = input.boot ? new ExecutionPlatformBootJournal(executionBootRecoveryFile, assertOwner) : null
       const { parseExecutionImages } = require('../../scripts/lib/execution-images.mjs')
       const images = input.boot ? parseExecutionImages(JSON.parse(read(path.join(root, '.execution-images/manifest.json'), 8192, false).toString('utf8')), profile) : null
-      const priorBootRecovery: Dependencies['priorBootRecovery'] = !pooled && input.boot ? {
-        context: input.boot, profile, egressImage: images.images.egress.id,
+      const recoveryMaterial = input.boot ? {
+        context: input.boot, profile_bytes: profileBytes, egressImage: images.images.egress.id,
         inventory: () => {
           assertOwner()
           const current = bootJournal!.read()?.current
@@ -198,7 +198,7 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
           await inspection.verifyManagement();assertOwner()
           return read(path.join(root, 'execution-profile.json'), 32768, false).equals(profileBytes)
         },
-        assertAvailable: plan => {
+        assertAvailable: (plan: { account: ReturnType<Dependencies['registry']['read']>[number] }) => {
           assertOwner()
           if (input.deployment_mode === 'user') registry.verifyAccount(plan.account)
           else {
@@ -206,8 +206,11 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
             assertSystemControlAvailable(plan.account)
           }
         },
-        sourceReceipt: (plan, original) => provisioning!.boot.source(plan, original),
       } : undefined
+      const priorBootRecovery: Dependencies['priorBootRecovery'] = !pooled && recoveryMaterial ? {
+        ...recoveryMaterial, profile, sourceReceipt: (plan, original) => provisioning!.boot.source(plan, original),
+      } : undefined
+      const poolPriorBootRecovery: Dependencies['poolPriorBootRecovery'] = pooled ? recoveryMaterial : undefined
       const services = await createLinuxExecutionServices({ state, plans: state + '/plans', boot_id: objects.platform.identity.boot_id,
         deployment_mode: input.deployment_mode,
         programs, capacity: profile.capacity, instance_limits: catalog.instance_limits, baselines: catalog.baselines,
@@ -234,7 +237,7 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
           const { coordinateSystemBootAutostart } = require('../../scripts/lib/system-boot-autostart.mjs')
           return coordinateSystemBootAutostart(objects.platform.identity.boot_id, targets, current, run)
         },
-        provisioning, priorBootRecovery, bootRepair, poolBoot, poolBootSource:catalog.poolBootSource,
+        provisioning, priorBootRecovery, poolPriorBootRecovery, bootRepair, poolBoot, poolBootSource:catalog.poolBootSource,
         poolAccounts: pooled ? installedExecutionPoolAccountWorkspace(profile, registry, assertOwner,input.boot ? {
           context:input.boot,node:programs.node,native,timeout_ms:profile.helper_budget.timeout_ms,
         } : undefined) : undefined, installedCoreId: input.core_id,
