@@ -261,7 +261,7 @@
 - 原生逐位恢复：现有 VM 真实初次 3 控制／4 工作位、预业务控制／工作 C 和 kernel 重启，7 次 create／1 次 observe 验确认丢失续办，原图／计费不变；尚非运行中 Core／后端删除或 C 结算。原材料及两处夹具失败保留，10 QA 单元退休、零引用后清理 8,639,417 客体字节，VM 已关；[原生证据](crabot-docs/research/2026-12-12-system-pool-durable-boot-slots.md)。
 
 - 当前库存／前代图装载及普通启停／shutdown 旧代门禁已接；去重 14 文件 366 项、脚本 22 项／构建通过，原 VM 归档只读核账保持。线程退出异常原日志留证，fork 通过，确因未定；[库存装载证据](crabot-docs/research/2026-12-12-system-pool-current-stock-loading.md)。
-- 共享开机 instances 已接池专用固定驱动与 Root 自启入口；固定账号作业先于 Native，连续两次 instances 中断保留各位原来源、租约／C，未触位可跳过整机代际但不补造出生。替换来源、超过 200、写权丢失、账号变更均拒绝；未知工作或工作区未核实仅阻断本人，未认领自启不派发、已认领不重放。8 Core 文件 163 项、6 脚本文件 79 项及构建通过；真实共享日志＋池恢复器组合中 Native／NSS／工作区仍为明确接缝，本轮未启 VM。工作区跨 boot 挂载／收据、实际后端及 C／内存结算、升级、CPU 公平与最终正式包仍未验；[新接线证据与返工](crabot-docs/research/2026-12-12-system-pool-shared-boot-integration.md)。其它四项继续待实施，不提 PR。
+- 共享开机 instances／Root 自启已接源码 `f8361adf`；连续两次中断、来源替换、201 拒绝、失写权、账号改变及认领不重放等 8 Core 文件 163 项、6 脚本文件 79 项／构建通过。随后现有 ARM64 VM 真实 kernel 重启，共享日志＋池恢复器＋实际 Native 验两类应答丢失，7 次 create／1 次 observe，原图／2 笔租约／计费不变，旧实例 blocked 且无自启；共享基础设施／原开通与 owner 为 QA 接缝。10 QA 单元退休、零引用后归档并清理 4,437,231 客体字节，VM 已关。本人工作区换代、后端／C与内存结算、升级、CPU 公平、最终双架构正式包及其它四项仍待完成；[证据与边界](crabot-docs/research/2026-12-12-system-pool-shared-boot-integration.md)，不提 PR。
 
 - Windows 实机前提已解除：CUA 实际观察本人桌面及 cmd 输出 10.0.26300.9974，输入捕获最后核为 0。UTM 官方 exec 当前报 Guest Agent 未运行／未安装，返回码虽为 0 但没有执行成功，不将其计作版本或业务证据。未安装软件、未改安全策略、未重启 VM；本轮未复验 MXC／Node 或真实 Job 工作。记录 `system-slot-pool-registration-20261212/windows-preflight.json`，后续沿原策略修复测试通道，不再要求重复登录。
 
