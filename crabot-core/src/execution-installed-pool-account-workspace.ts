@@ -5,6 +5,8 @@ import { PrivateExecutionJournal } from './private-execution-journal.js'
 import { installedExecutionPoolAccountPlan, isOriginalExecutionPoolAccount } from './execution-installed-pool-accounts.js'
 import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
 import { observeLinuxExecutionWorkspaceAnchor, prepareLinuxExecutionWorkspaceAnchor, verifyLinuxExecutionWorkspaceSource } from './execution-linux-workspace-anchor.js'
+import { copyExecutionPoolAccountReceipt } from './execution-pool-workspace-boot.js'
+import { installedExecutionPoolWorkspaceBoot, type InstalledExecutionPoolWorkspaceBootContext } from './execution-installed-pool-workspace-boot.js'
 import type { LinuxExecutionPoolAccountPlan, LinuxExecutionPoolAccountReceipt } from './execution-pool-account-types.js'
 import type { ExecutionInstanceProvision } from './execution-platform-state-types.js'
 import type { LinuxExecutionInstalledProfile } from './execution-installed-profile.js'
@@ -36,10 +38,10 @@ function diagnose(uid:number,stage:Stage,error:unknown):void {
     +'；检查原开通作业、pool-account-results/u'+uid+'.json、原本人工作区和实际挂载；保留未知记录，修复后沿原管理员开通作业重试。')}
   catch{/* Diagnostics never replace the original failure. */}
 }
-const decimal=(v:unknown)=>typeof v==='string'&&/^[1-9][0-9]{0,19}$/.test(v)&&BigInt(v)<=18446744073709551615n
 
 /** Original account workspace only; neutral FD mount helpers, no permanent instance/cgroup provisioning. */
-export function installedExecutionPoolAccountWorkspace(profile:LinuxExecutionInstalledProfile,registry:Registry,assertOwner:()=>void){
+export function installedExecutionPoolAccountWorkspace(profile:LinuxExecutionInstalledProfile,registry:Registry,assertOwner:()=>void,
+  recovery?:InstalledExecutionPoolWorkspaceBootContext){
   const resolve=(uid:number):LinuxExecutionPoolAccountPlan=>{
     root();assertOwner()
     const accounts=registry.read().filter(a=>a.uid===uid),a=accounts[0]
@@ -57,22 +59,41 @@ export function installedExecutionPoolAccountWorkspace(profile:LinuxExecutionIns
       if((fs.lstatSync(directory).mode&0o777)!==0o700)unknown()
     }
   }
+  const source=(plan:LinuxExecutionPoolAccountPlan,original:ExecutionInstanceProvision,outer:()=>void)=>{
+    current(plan,original,outer);const name='u'+plan.account.uid+'.json'
+    if(absent(path.join(receiptDirectory,name)))return null
+    const journal=new PrivateExecutionJournal<LinuxExecutionPoolAccountReceipt>(receiptDirectory,name,maximum)
+    const receipt=copyExecutionPoolAccountReceipt(journal.initial)
+    if(receipt.operation_id!==original.operation_id||receipt.binding_sha256!==original.binding_sha256||receipt.profile_sha256!==original.profile_sha256)unknown()
+    journal.confirmDurable();current(plan,original,outer);return {journal,receipt}
+  }
   const observe=async(plan:LinuxExecutionPoolAccountPlan,original:ExecutionInstanceProvision,outer:()=>void):Promise<boolean>=>{
     let stage:Stage='read_original_receipt'
     try{
-      current(plan,original,outer);const name='u'+plan.account.uid+'.json'
-      if(absent(path.join(receiptDirectory,name)))return false
-      const journal=new PrivateExecutionJournal<LinuxExecutionPoolAccountReceipt>(receiptDirectory,name,maximum),receipt=journal.initial
-      if(!receipt||Object.keys(receipt).sort().join(',')!=='binding_sha256,boot_id,operation_id,profile_sha256,version,workspace'
-        ||receipt.version!==1||receipt.operation_id!==original.operation_id||receipt.binding_sha256!==original.binding_sha256
-        ||receipt.profile_sha256!==original.profile_sha256||receipt.boot_id!==boot()||!receipt.workspace
-        ||Object.keys(receipt.workspace).sort().join(',')!=='device,inode'||!decimal(receipt.workspace.device)||!decimal(receipt.workspace.inode))unknown()
-      journal.confirmDurable();current(plan,original,outer);stage='verify_original_workspace'
+      const first=source(plan,original,outer)
+      if(!first)return false
+      const {receipt}=first;stage='verify_original_workspace'
+      if(receipt.boot_id!==boot()){
+        if(!recovery)return unknown()
+        return installedExecutionPoolWorkspaceBoot(plan,receipt,recovery,()=>{current(plan,original,outer);first.journal.confirmDurable()}).observe()
+      }
       const matched=observeLinuxExecutionWorkspaceAnchor({...anchor(plan),identity:receipt.workspace},()=>current(plan,original,outer))
       current(plan,original,outer);return matched
     }catch(error){diagnose(plan.account.uid,stage,error);throw error}
   }
-  return {resolve,observe,prepare:async(plan:LinuxExecutionPoolAccountPlan,original:ExecutionInstanceProvision,outer:()=>void)=>{
+  return {resolve,observe,recover:async(plan:LinuxExecutionPoolAccountPlan,original:ExecutionInstanceProvision,operation:string,outer:()=>void)=>{
+    current(plan,original,outer)
+    if(!recovery||!controlUuid(operation)||original.phase!=='prepared')return unknown()
+    const first=source(plan,original,outer)
+    if(!first)return unknown()
+    if(first.receipt.boot_id===boot()){
+      if(await observe(plan,original,outer)!==true)return unknown()
+      return
+    }
+    await installedExecutionPoolWorkspaceBoot(plan,first.receipt,recovery,()=>{
+      current(plan,original,outer);first.journal.confirmDurable()
+    }).restore(operation)
+  },prepare:async(plan:LinuxExecutionPoolAccountPlan,original:ExecutionInstanceProvision,outer:()=>void)=>{
     let stage:Stage='probe_workspace'
     try{
       current(plan,original,outer)

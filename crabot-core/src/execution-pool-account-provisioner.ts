@@ -16,6 +16,8 @@ interface Dependencies {
   prepare(plan:LinuxExecutionPoolAccountPlan,original:ExecutionInstanceProvision,current:()=>void):Promise<void>
   /** Only original completed OS receipt plus fresh anchor. No absence-based redispatch. */
   observe(plan:LinuxExecutionPoolAccountPlan,original:ExecutionInstanceProvision,current:()=>void):Promise<boolean>
+  /** Explicit administrator preparation only; never from ordinary start/observe or as C settlement. */
+  repairWorkspace?(plan:LinuxExecutionPoolAccountPlan,original:ExecutionInstanceProvision,current:()=>void):Promise<void>
   stage(plan:LinuxExecutionPoolAccountPlan):()=>void
 }
 const fail=(code:'NOT_READY'|'OUTCOME_UNKNOWN'|'STALE_INSTANCE'|'CAPACITY_WAIT'):never=>{throw new ExecutionControlError(code)}
@@ -51,6 +53,9 @@ export class ExecutionPoolAccountProvisioner {
         const next={...original,phase:'preparing' as const}
         this.store.commit([{kind:'provision',key:plan.instance_id,before:original,after:next}]);original=next
         current();await this.dependencies.prepare(structuredClone(plan),structuredClone(original),current);current()
+      }
+      if(original.phase==='prepared'&&this.dependencies.repairWorkspace){
+        await this.dependencies.repairWorkspace(structuredClone(plan),structuredClone(original),current);current()
       }
       if(await this.dependencies.observe(structuredClone(plan),structuredClone(original),current)!==true)return fail('OUTCOME_UNKNOWN')
       current();const publish=this.dependencies.stage(structuredClone(plan));current()

@@ -18,6 +18,8 @@ import type { LinuxExecutionInstalledProfile } from './execution-installed-profi
 import type { LinuxExecutionObjectCapacityProfile } from './execution-linux-object-types.js'
 import type { LinuxExecutionPoolPreparationRecord } from './execution-slot-pool-preparation-types.js'
 import type { ExecutionPoolBootPlatformRecord, ExecutionPoolBootPlatformAttempt, ExecutionPoolBootRegistryEntry } from './execution-pool-boot-types.js'
+import type { LinuxExecutionPoolAccountPlan } from './execution-pool-account-types.js'
+import type { ExecutionInstanceProvision } from './execution-platform-state-types.js'
 
 interface Input {
   context: ExecutionBootContext
@@ -159,7 +161,9 @@ export class ExecutionPoolBootRecovery {
           installedExecutionPoolBootNative(this.preparation,journal,this.input.objects,this.input.node,this.helper,this.input.native,this.input.assertOwner),this.input.assertOwner)
         this.current(record,store)
       }
-      const facilities = installedExecutionPoolAccountWorkspace(this.input.profile,this.input.registry,this.input.assertOwner)
+      const facilities = installedExecutionPoolAccountWorkspace(this.input.profile,this.input.registry,this.input.assertOwner,{
+        context:this.input.context,node:this.input.node,native:this.input.native,timeout_ms:this.input.profile.helper_budget.timeout_ms,
+      })
       for (const entry of record.current.accounts) {
         if (entry.phase !== 'pending') continue
         let reason: ExecutionPoolBootRegistryEntry['reason'] = 'ACCOUNT_UNVERIFIED'
@@ -176,6 +180,7 @@ export class ExecutionPoolBootRecovery {
           if (store.list('pool_lease').some(lease=>lease.kind === 'control' ? lease.uid === entry.uid : lease.owner.instance_id === entry.instance_id)
             || store.list('commitment').some(row=>row.owner.instance_id === entry.instance_id)) return unknown()
           reason = 'WORKSPACE_UNVERIFIED'
+          await facilities.recover(plan,original,entry.operation_id,()=>this.current(record!,store))
           if (await facilities.observe(plan,original,()=>this.current(record!,store)) !== true) return unknown()
           this.current(record,store);entry.phase = 'prepared';entry.reason = null
         } catch {
@@ -198,7 +203,7 @@ export class ExecutionPoolBootRecovery {
         return {baseline_id:row.slot.baseline.baseline_id,identity:inventory.slot.identity}
       })
       this.current(record,store)
-      return {instances:record.current.accounts.length,restored:record.current.accounts.filter(e=>e.phase === 'prepared').length,
+      return {instances:record.current.accounts.length,
         instances_sha256:digest({initial_preparation_sha256:this.initial,context:this.input.context,positions,accounts:record.current.accounts.map(target)})}
     } finally { store.close() }
   }
@@ -244,6 +249,30 @@ export class ExecutionPoolBootRecovery {
     }
     read()
     return {
+      repairWorkspace:async(store:ExecutionPlatformState,plan:LinuxExecutionPoolAccountPlan,original:ExecutionInstanceProvision,current:()=>void)=>{
+        const before=read(),entry=before.current.accounts.find(e=>e.uid===plan.account.uid&&e.instance_id===plan.instance_id)
+        if(!entry)return unknown()
+        if(entry.phase==='prepared')return
+        if(entry.phase!=='blocked')return unknown()
+        const check=()=>{
+          current();this.available(store)
+          const now=read(),own=now.current.accounts.find(e=>e.uid===entry.uid)
+          if(!isDeepStrictEqual(now.previous,before.previous)||!isDeepStrictEqual(now.current.accounts.map(target),before.current.accounts.map(target))
+            ||!isDeepStrictEqual(own,entry)||!isDeepStrictEqual(store.read('provision',plan.instance_id),original)
+            ||original.phase!=='prepared'||!isOriginalExecutionPoolAccount(plan,original)
+            ||store.list('pool_lease').some(l=>l.kind==='control'?l.uid===entry.uid:l.owner.instance_id===entry.instance_id)
+            ||store.list('commitment').some(c=>c.owner.instance_id===entry.instance_id))return unknown()
+        }
+        check()
+        const facilities=installedExecutionPoolAccountWorkspace(this.input.profile,this.input.registry,this.input.assertOwner,{
+          context:this.input.context,node:this.input.node,native:this.input.native,timeout_ms:this.input.profile.helper_budget.timeout_ms,
+        })
+        if(!isDeepStrictEqual(facilities.resolve(entry.uid),plan))return unknown()
+        await facilities.recover(plan,original,entry.operation_id,check);check()
+        if(await facilities.observe(plan,original,check)!==true)return unknown()
+        check();const latest=read(),repaired=latest.current.accounts.find(e=>e.uid===entry.uid)!
+        repaired.phase='prepared';repaired.reason=null;this.save(latest)
+      },
       autostartTargets:(invocation:string)=>{
         const record = read()
         return record.current.autostart_invocation_id === invocation ? record.current.accounts.filter(e=>e.autostart === 'pending').map(e=>e.uid) : []

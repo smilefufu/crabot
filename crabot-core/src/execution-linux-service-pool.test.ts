@@ -101,7 +101,7 @@ describe.skipIf(process.platform==='win32')('actual Root pool composition with e
     const f=fixture(),invocation='e'.repeat(32),pending=new Set([62001])
     f.accounts[0].autostart=true
     const claimAutostart=vi.fn((id:string,uid:number)=>id===invocation&&pending.delete(uid))
-    f.dependencies.poolBoot={autostartTargets:(id:string)=>id===invocation?[...pending]:[],claimAutostart}
+    f.dependencies.poolBoot={autostartTargets:(id:string)=>id===invocation?[...pending]:[],claimAutostart,repairWorkspace:async()=>{}}
     const coordinate=vi.fn(async(targets:()=>number[],current:()=>void,run:(uids:number[])=>Promise<void>)=>{
       current();await run(targets());current()
     })

@@ -90,6 +90,11 @@ export function linuxExecutionWorkspaceAnchorSettled(target: string): boolean {
 
 /** Cleanup checks the sealed mount even when the original task directory has moved. */
 export function observeLinuxExecutionTaskWorkspaceForCleanup(target: string, identity: NonNullable<WorkspaceAnchor['identity']>): boolean {
+  return observeLinuxExecutionWorkspaceAnchorMount(target,identity)
+}
+
+/** Sealed anchor mount only; no task, recovery, ownership transfer or cleanup decision. */
+export function observeLinuxExecutionWorkspaceAnchorMount(target: string, identity: NonNullable<WorkspaceAnchor['identity']>): boolean {
   if (process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0 || !canonical(target)) return failure('workspace_binding')
   protectedParent(target)
   if (!linuxExecutionWorkspaceAnchorSettled(target)) throw new ExecutionControlError('OUTCOME_UNKNOWN')

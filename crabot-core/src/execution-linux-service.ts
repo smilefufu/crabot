@@ -127,6 +127,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
     || workSlots?.length !== controlSlots.length + 1 || poolSlots!.some(slot => slot.identity.boot_id !== c.boot_id)
     || !Number.isSafeInteger(c.slot_pool.core_wait_ms) || c.slot_pool.core_wait_ms < 1 || c.slot_pool.core_wait_ms > 90000)) throw new ExecutionControlError('NOT_READY')
   if ((d.poolAccounts || d.poolBootSource || d.poolBoot) && !c.slot_pool) throw new ExecutionControlError('NOT_READY')
+  if (d.poolBoot && typeof d.poolBoot.repairWorkspace !== 'function') throw new ExecutionControlError('NOT_READY')
   if (c.slot_pool && (typeof d.poolAccounts!.resolve !== 'function' || typeof d.poolAccounts!.prepare !== 'function'
     || typeof d.poolAccounts!.observe !== 'function')) throw new ExecutionControlError('NOT_READY')
   if (!d.network || typeof d.network.backend !== 'function') throw new ExecutionControlError('NOT_READY')
@@ -401,6 +402,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
         },
         prepare: (plan, original, current) => d.poolAccounts!.prepare(plan, original, current),
         observe: (plan, original, current) => d.poolAccounts!.observe(plan, original, current),
+        repairWorkspace: d.poolBoot ? (plan, original, current) => d.poolBoot!.repairWorkspace(store, plan, original, current) : undefined,
         stage: plan => {
           if (!verifyAccount(plan.account)) throw new ExecutionControlError('NOT_READY')
           const previous = provisionedAccounts.get(plan.instance_id) ?? c.resources.inventory.account(plan.instance_id)

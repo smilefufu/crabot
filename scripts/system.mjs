@@ -38,7 +38,7 @@ try {
       DISABLED: '原开机作业中此实例已停用；启用后请重新核对本人资料。',
       ACCOUNT_UNVERIFIED: '请核对本人的 Linux UID、GID、主目录和原登记。',
       SOURCE_UNSETTLED: '请核对原开通收据、Core 退出、工作域和原额度结算记录。',
-      WORKSPACE_UNVERIFIED: '请检查本人原 workspaces/default 是否存在，且归属和私有权限正确。',
+      WORKSPACE_UNVERIFIED: '请检查本人原 workspaces/default、pool-account-results/u<uid>.json 和 pool-workspace-boot/u<uid>.json 及对应 result 的原挂载生产者；活进程或未完成输出不能重挂，保留原记录。',
       OS_EFFECT_UNKNOWN: '请核对同一次恢复的固定资源组及其实际关机依赖、工作区挂载和已记录的派发结果。',
     }
     let bootIssues = []
@@ -60,7 +60,7 @@ try {
       if (boot) {
         const user = "'" + entry.user.replaceAll("'", "'\\''") + "'"
         const command = boot.reason === 'SOURCE_UNSETTLED' ? 'recover' : 'add'
-        console.log(entry.user + '\t执行设施待恢复（' + boot.reason + '）。' + recoveryRepairs[boot.reason]
+        console.log(entry.user + '\t执行设施待恢复（' + boot.reason + '）。' + recoveryRepairs[boot.reason].replaceAll('<uid>',String(entry.uid))
           + '确认原状态后可执行 sudo crabot system user ' + command + ' ' + user + ' 复验。成功时会报告执行设施已准备。')
       }
       try {

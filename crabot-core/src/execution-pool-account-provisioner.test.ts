@@ -31,7 +31,7 @@ function fixture(){
   ]),owner)
   const prepared=new Set<string>(),published=new Map<string,LinuxExecutionPoolAccountPlan>()
   let db:ExecutionPlatformState,ledger:SqliteExecutionResourceLedger,service:ExecutionPoolAccountProvisioner
-  const dependencies={assertOwner:owner,resolve:vi.fn((uid:number)=>installedExecutionPoolAccountPlan(accounts.find(a=>a.uid===uid)!,profile)),qualify:vi.fn(async()=>true),
+  const dependencies={repairWorkspace:undefined as ConstructorParameters<typeof ExecutionPoolAccountProvisioner>[2]['repairWorkspace'],assertOwner:owner,resolve:vi.fn((uid:number)=>installedExecutionPoolAccountPlan(accounts.find(a=>a.uid===uid)!,profile)),qualify:vi.fn(async()=>true),
     prepare:vi.fn(async(_p:LinuxExecutionPoolAccountPlan,row:ExecutionInstanceProvision,_current:()=>void)=>{prepared.add(row.operation_id)}),
     observe:vi.fn(async(_p:LinuxExecutionPoolAccountPlan,row:ExecutionInstanceProvision,_current:()=>void)=>prepared.has(row.operation_id)),
     stage:vi.fn((plan:LinuxExecutionPoolAccountPlan)=>()=>{published.set(plan.instance_id,plan)})}
@@ -68,6 +68,18 @@ describe('pool account preparation with real SQL and explicit OS/registry seams'
     })
     f.dependencies.stage.mockImplementation(plan=>{const publish=stage(plan);return()=>{expect(f.db().read('provision',plan.instance_id)!.phase).toBe('prepared');publish()}})
     await f.run();expect(f.published.get(f.plan().instance_id)).toEqual(f.plan());expect('parent' in f.plan().resources).toBe(false)
+  })
+
+  it('uses explicit administrator preparation for current workspace repair, then verifies the original receipt without new OS preparation or C',async()=>{
+    const f=fixture();await f.run();const row=f.db().read('provision',f.plan().instance_id)!,before=f.ledger().snapshot()
+    f.prepared.delete(row.operation_id)
+    f.dependencies.repairWorkspace=vi.fn(async(plan,original,current)=>{
+      current();expect(original).toEqual(row);expect(plan.instance_id).toBe(row.instance_id);f.prepared.add(original.operation_id)
+    })
+    await expect(f.run()).resolves.toMatchObject({prepared:true});expect(f.dependencies.repairWorkspace).toHaveBeenCalledOnce()
+    expect(f.dependencies.prepare).toHaveBeenCalledOnce();expect(f.db().read('provision',row.instance_id)).toEqual(row);expect(f.ledger().snapshot()).toEqual(before)
+    f.dependencies.qualify.mockResolvedValue(false);await expect(f.run()).rejects.toThrow('NOT_READY')
+    expect(f.dependencies.repairWorkspace).toHaveBeenCalledOnce()
   })
 
   it('observes an original completed OS effect after its result was lost, without another prepare',async()=>{

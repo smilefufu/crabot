@@ -235,7 +235,9 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
           return coordinateSystemBootAutostart(objects.platform.identity.boot_id, targets, current, run)
         },
         provisioning, priorBootRecovery, bootRepair, poolBoot, poolBootSource:catalog.poolBootSource,
-        poolAccounts: pooled ? installedExecutionPoolAccountWorkspace(profile, registry, assertOwner) : undefined, installedCoreId: input.core_id,
+        poolAccounts: pooled ? installedExecutionPoolAccountWorkspace(profile, registry, assertOwner,input.boot ? {
+          context:input.boot,node:programs.node,native,timeout_ms:profile.helper_budget.timeout_ms,
+        } : undefined) : undefined, installedCoreId: input.core_id,
       }, generation, assertOwner)
       return { ...services, close: async () => { try { await services.close() } finally { inspection.close() } } }
     } catch (error) { inspection.close();throw error }

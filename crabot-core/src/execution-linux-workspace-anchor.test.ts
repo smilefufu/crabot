@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import { afterEach, expect, it, vi } from 'vitest'
-import { observeLinuxExecutionTaskWorkspaceForCleanup, observeLinuxExecutionWorkspaceAnchor, prepareLinuxExecutionWorkspaceAnchor,
+import { observeLinuxExecutionTaskWorkspaceForCleanup, observeLinuxExecutionWorkspaceAnchorMount, observeLinuxExecutionWorkspaceAnchor, prepareLinuxExecutionWorkspaceAnchor,
   verifyLinuxExecutionWorkspaceSource } from './execution-linux-workspace-anchor.js'
 
 vi.mock('node:child_process', () => ({ spawn: vi.fn() }))
@@ -124,4 +124,12 @@ it('clears only the sealed task mount when its original source can no longer be 
   expect(() => observeLinuxExecutionWorkspaceAnchor({ ...binding, identity: original }, () => {})).toThrow('source gone')
   expect(observeLinuxExecutionTaskWorkspaceForCleanup(binding.target, original)).toBe(true)
   expect(() => observeLinuxExecutionTaskWorkspaceForCleanup(binding.target, { device: '1', inode: '222' })).toThrow('NOT_READY')
+})
+
+it('neutral mount observation keeps sealed-anchor rules while task cleanup retains its original wrapper',()=>{
+  const f=kernelFixture(),identity={device:'1',inode:'111'}
+  expect(observeLinuxExecutionWorkspaceAnchorMount(binding.target,identity)).toBe(false)
+  f.mounted();expect(observeLinuxExecutionWorkspaceAnchorMount(binding.target,identity)).toBe(true)
+  expect(observeLinuxExecutionTaskWorkspaceForCleanup(binding.target,identity)).toBe(true)
+  expect(()=>observeLinuxExecutionWorkspaceAnchorMount(binding.target,{device:'1',inode:'222'})).toThrow('NOT_READY')
 })

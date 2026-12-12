@@ -23,6 +23,7 @@ vi.mock('./execution-installed-pool-boot-native.js',()=>({installedExecutionPool
 vi.mock('./execution-installed-pool-account-workspace.js',()=>({installedExecutionPoolAccountWorkspace:(profile:any,registry:any,owner:()=>void)=>({
  resolve:(uid:number)=>{owner();const a=registry.read().find((a:any)=>a.uid===uid);registry.verifyAccount(a);return installedExecutionPoolAccountPlan(a,profile)},
  observe:async(plan:any,_original:any,current:()=>void)=>{current();return hooks.workspace(plan.account.uid)},
+ recover:async(_plan:any,_original:any,_operation:string,current:()=>void)=>{current()},
 })}))
 const mib=1048576,uuid=(n:number)=>'60000000-0000-4000-8000-'+String(n).padStart(12,'0')
 const directories:string[]=[],stores:ExecutionPlatformState[]=[]
@@ -97,7 +98,8 @@ async function fixture(){
       uid:a.uid,gid:a.gid,boot_id:uuid(1),binding_sha256:executionAccountBinding(a)})
     if(work.status!=='reserved')throw new Error('work reserve');book.commit(work.commitment);return book
   }
-  return {directory,p,store,slots,input,accounts,registry,owner,open,record,next,hold,created,observed,effects,rows,update,
+  const ready=()=>{open().verify();return record().current.accounts.filter((e:any)=>e.phase==='prepared').length}
+  return {directory,p,store,slots,input,accounts,registry,owner,open,record,next,hold,created,observed,effects,rows,update,ready,
     beforeCreate:(fn:typeof beforeCreate)=>{beforeCreate=fn},afterCreate:(fn:typeof afterCreate)=>{afterCreate=fn}}
 }
 
@@ -105,7 +107,7 @@ describe.skipIf(!process.getuid)('pool-only shared boot producer with actual SQL
   it('captures targets before Native effects, preserves two old charges and leaves only that account source-blocked',async()=>{
     const f=await fixture(),book=f.hold(),before=book.snapshot(),sql=f.rows('pool_lease'),recovery=f.open()
     await recovery.restore();const verified=recovery.verify(),record=f.record()
-    expect(verified.instances).toBe(2);expect(verified.restored).toBe(1);expect(f.created).toHaveLength(7);expect(f.observed).toEqual([])
+    expect(verified.instances).toBe(2);expect(f.ready()).toBe(1);expect(f.created).toHaveLength(7);expect(f.observed).toEqual([])
     expect(record.current.accounts[0]).toMatchObject({phase:'blocked',reason:'SOURCE_UNSETTLED'});expect(record.current.accounts[1]).toMatchObject({phase:'prepared',reason:null})
     expect(hooks.workspace).toHaveBeenCalledOnce();expect(hooks.workspace).toHaveBeenCalledWith(62002)
     expect(book.snapshot()).toEqual(before);expect(f.rows('pool_lease')).toEqual(sql)
@@ -121,7 +123,7 @@ describe.skipIf(!process.getuid)('pool-only shared boot producer with actual SQL
     f.afterCreate(()=>{if(lost){lost=false;throw new Error('Native result lost')}})
     await expect(f.open().restore()).rejects.toThrow('Native result lost');const original=f.record().current.accounts.map((e:any)=>e.operation_id)
     await f.open().restore();expect(f.created).toHaveLength(7);expect(f.observed).toEqual([f.created[0].op])
-    expect(f.record().current.accounts.map((e:any)=>e.operation_id)).toEqual(original);expect(f.open().verify().restored).toBe(2)
+    expect(f.record().current.accounts.map((e:any)=>e.operation_id)).toEqual(original);expect(f.ready()).toBe(2)
   })
 
   it('moves to another boot without replaying an unknown previous creation or inventing births for untouched positions',async()=>{
@@ -131,7 +133,7 @@ describe.skipIf(!process.getuid)('pool-only shared boot producer with actual SQL
     const rows=f.rows('pool_slot');expect(rows.filter(row=>row.identity.boot_id===uuid(2))).toHaveLength(1)
     f.next(3);const recovery=f.open();recovery.verifyInterruptedSource(original.context);await recovery.restore()
     expect(f.record().previous).toEqual(original);expect(f.created).toHaveLength(8);expect(f.observed).toEqual([])
-    expect(f.rows('pool_slot').every(row=>row.identity.boot_id===uuid(3))).toBe(true);expect(recovery.verify().restored).toBe(2)
+    expect(f.rows('pool_slot').every(row=>row.identity.boot_id===uuid(3))).toBe(true);expect(f.ready()).toBe(2)
   })
 
   it('rejects a substituted predecessor during preflight before changing the old platform job or C',async()=>{
@@ -159,7 +161,7 @@ describe.skipIf(!process.getuid)('pool-only shared boot producer with actual SQL
   it('records actual workspace refusal, maintenance and disabled policy without native business or automatic retry',async()=>{
     const f=await fixture();hooks.workspace.mockRejectedValue(new Error('workspace source not verified'))
     await f.open().restore();expect(f.record().current.accounts.every((e:any)=>e.reason==='WORKSPACE_UNVERIFIED')).toBe(true)
-    expect(f.open().verify().restored).toBe(0);const calls=hooks.workspace.mock.calls.length
+    expect(f.ready()).toBe(0);const calls=hooks.workspace.mock.calls.length
     await f.open().restore();expect(hooks.workspace).toHaveBeenCalledTimes(calls)
     f.next(3);f.input.blockedUids=[62001];f.accounts[1].enabled=false
     await f.open().restore();expect(f.record().current.accounts.map((e:any)=>e.reason)).toEqual(['MAINTENANCE','DISABLED'])
@@ -173,7 +175,7 @@ describe.skipIf(!process.getuid)('pool-only shared boot producer with actual SQL
     expect(f.record().current.accounts.every((e:any)=>e.phase==='pending')).toBe(true)
     expect(f.created).toHaveLength(7)
     f.owner.mockReset();expect(()=>f.open().verify()).toThrow('OUTCOME_UNKNOWN')
-    await f.open().restore();expect(f.created).toHaveLength(7);expect(f.open().verify().restored).toBe(2)
+    await f.open().restore();expect(f.created).toHaveLength(7);expect(f.ready()).toBe(2)
   })
 
   it('refuses a registry over 200 targets before recording any job or creating a physical position',async()=>{
@@ -193,7 +195,51 @@ describe.skipIf(!process.getuid)('pool-only shared boot producer with actual SQL
     await f.open().restore()
     expect(f.record().current.accounts.map((e:any)=>({uid:e.uid,instance_id:e.instance_id,operation_id:e.operation_id}))).toEqual(targets)
     expect(f.record().current.accounts[0]).toMatchObject({phase:'blocked',reason:'ACCOUNT_UNVERIFIED'})
-    expect(f.open().verify().restored).toBe(1);expect(f.created).toHaveLength(7)
+    expect(f.ready()).toBe(1);expect(f.created).toHaveLength(7)
+  })
+
+  it('repairs only the original account without changing shared immutable facts or retrying business',async()=>{
+    const f=await fixture();hooks.workspace.mockResolvedValue(false);await f.open().restore()
+    const before=f.open().verify(),targets=f.record().current.accounts.map((e:any)=>e.operation_id)
+    hooks.workspace.mockResolvedValue(true)
+    const writer=new ExecutionPlatformState(f.directory,f.p.state_limits,f.owner)
+    try{
+      const repair=f.open().openRepair(),plan=installedExecutionPoolAccountPlan(f.accounts[0],f.p),original=writer.read('provision',plan.instance_id)!
+      await repair.repairWorkspace(writer,plan,original,()=>{})
+      expect(f.record().current.accounts.map((e:any)=>e.phase)).toEqual(['prepared','blocked'])
+      expect(f.open().verify()).toEqual(before);expect(f.record().current.accounts.map((e:any)=>e.operation_id)).toEqual(targets)
+      const calls=hooks.workspace.mock.calls.length;await repair.repairWorkspace(writer,plan,original,()=>{})
+      expect(hooks.workspace).toHaveBeenCalledTimes(calls);expect(f.created).toHaveLength(7)
+      expect(writer.list('pool_lease')).toEqual([]);expect(writer.list('commitment')).toEqual([])
+    }finally{writer.close()}
+  })
+
+  it('refuses workspace repair while the original account still holds C and leaves its original graph unchanged',async()=>{
+    const f=await fixture(),book=f.hold(),used=book.snapshot();await f.open().restore()
+    const bytes=fs.readFileSync(path.join(f.directory,'pool-boot.json')),leases=f.rows('pool_lease'),calls=hooks.workspace.mock.calls.length
+    const writer=new ExecutionPlatformState(f.directory,f.p.state_limits,f.owner)
+    try{
+      const plan=installedExecutionPoolAccountPlan(f.accounts[0],f.p)
+      await expect(f.open().openRepair().repairWorkspace(writer,plan,writer.read('provision',plan.instance_id)!,()=>{})).rejects.toThrow('OUTCOME_UNKNOWN')
+      expect(fs.readFileSync(path.join(f.directory,'pool-boot.json'))).toEqual(bytes);expect(writer.list('pool_lease')).toEqual(leases)
+      expect(book.snapshot()).toEqual(used);expect(hooks.workspace).toHaveBeenCalledTimes(calls)
+    }finally{writer.close()}
+  })
+
+  it('merges independent per-UID repair results after awaits and retains the fixed target identities',async()=>{
+    const f=await fixture();hooks.workspace.mockResolvedValue(false);await f.open().restore();const before=f.open().verify()
+    let release!:(v:boolean)=>void,started!:()=>void
+    const observing=new Promise<void>(resolve=>{started=resolve})
+    hooks.workspace.mockImplementation((uid:number)=>uid===62001?new Promise<boolean>(resolve=>{release=resolve;started()}):Promise.resolve(true))
+    const writer=new ExecutionPlatformState(f.directory,f.p.state_limits,f.owner)
+    try{
+      const repair=f.open().openRepair(),plans=f.accounts.map(a=>installedExecutionPoolAccountPlan(a,f.p))
+      const first=repair.repairWorkspace(writer,plans[0],writer.read('provision',plans[0].instance_id)!,()=>{})
+      await Promise.race([observing,first.then(()=>{throw new Error('workspace observation not reached')})])
+      await repair.repairWorkspace(writer,plans[1],writer.read('provision',plans[1].instance_id)!,()=>{})
+      release(true);await first
+      expect(f.record().current.accounts.every((e:any)=>e.phase==='prepared')).toBe(true);expect(f.open().verify()).toEqual(before)
+    }finally{writer.close()}
   })
 
   it('runs the actual shared journal and pool producer through two interrupted boots while retaining old leases and C',async()=>{
