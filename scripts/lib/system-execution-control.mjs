@@ -176,7 +176,7 @@ export function reconcileManagedCoreState(current, service, uid, inspect = nativ
   const controller = service.controller
   if (service.phase !== 'running' || !controller || controller.owner !== String(uid) || !same(controller, inspect(controller.pid))
     || current.state !== 'stopped' && !same(controller, current.record.controller)) {
-    throw systemError('原受管controller身份无法核验，未操作替换进程。', 'CRABOT_SYSTEM_INSTANCE_CHANGED')
+    throw systemError('原受管controller身份无法核验，未操作替换进程。请管理员运行 sudo crabot system status 核对原运行代；如为重启前未结算实例，运行 sudo crabot system user recover <user> 后重试。', 'CRABOT_SYSTEM_INSTANCE_CHANGED')
   }
   return { state: current.state === 'stopped' ? 'starting' : current.state, generation }
 }

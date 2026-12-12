@@ -83,6 +83,21 @@ test('status compares the root original controller with actual native identity a
   assert.throws(() => reconcileManagedCoreState({ state: 'stopped' }, { ...service, phase: 'idle', startup_id: null, controller: null, work_settled: false }, entry.uid), { code: 'CRABOT_SYSTEM_WORK_UNSETTLED' })
   assert.throws(() => reconcileManagedCoreState(current, { ...service, phase: 'idle', startup_id: null, controller: null, work_settled: false }, entry.uid), { code: 'CRABOT_SYSTEM_INSTANCE_CHANGED' })
 })
+test('a missing or replaced original controller stays rejected and directs administrators to verify before explicit recovery', () => {
+  const controller = { pid: 123, parent: 1, owner: '62001', started: 'original', executable: '/opt/crabot/node' }
+  const service = { uid: entry.uid, phase: 'running', startup_id, controller, work_settled: false }
+  for (const observed of [null, { ...controller, started: 'replacement' }]) {
+    let inspections = 0
+    assert.throws(() => reconcileManagedCoreState({ state: 'stopped' }, service, entry.uid, () => { inspections++;return observed }), error => {
+      assert.equal(error.code, 'CRABOT_SYSTEM_INSTANCE_CHANGED')
+      assert.match(error.message, /sudo crabot system status/)
+      assert.match(error.message, /如为重启前未结算实例.*sudo crabot system user recover <user>.*重试/)
+      assert.doesNotMatch(error.message, /kill|chmod|systemctl restart/)
+      return true
+    })
+    assert.equal(inspections, 1)
+  }
+})
 test('the CLI adapter stops only its previewed root startup, without systemctl or host commands', async () => {
   const requests = [], request = async (_, frame) => { requests.push(frame);return { uid: entry.uid, phase: 'running', startup_id } }
   await assert.rejects(invokeManagedCore(entry, ['stop', 'crabot.service'], { generation: 'execution:replacement' }, { request }), { code: 'CRABOT_SYSTEM_INSTANCE_CHANGED' })
