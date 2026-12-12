@@ -236,7 +236,7 @@
 - 补上既有设计漏接线：worker task 进入 `closed` 时调用 `removeTerminalShellsByTask`，清该 task 名下终态 shell；7d GC 仍作兜底。
 - 定向验证：`workerBecameClosed` + `cleanupTerminalBackgroundForTask` 相关测试通过。未部署到本机 release 实例（实例此前已手工压库恢复）。
 
-### Harness 安全执行与资源治理（2026-12-12，开发／逐平台验收中，未提产品 PR）
+### Harness 安全执行与资源治理（2026-12-13，开发／逐平台验收中，未提产品 PR）
 
 - 目标保持：system mode 强制隔离和实际 CPU／内存／进程限额，跨用户访问为红线；user mode 默认开启，允许本人严重警告和独立认证后长期关闭、正常重启生效并持续提示。人类成果保留在本人原授权工作区。磁盘限额及存储迁移暂缓。
 - [已确认的实施计划及剩余工作量](crabot-docs/superpowers/plans/2026-12-09-harness-sandbox-approved-followups-implementation.md)记录验收条件、阻断、有效工时及外部等待。此前 254 行历史已[逐字归档](crabot-docs/research/2026-12-10-harness-sandbox-qualification-progress-history.md)，原失败、包／源码摘要、修复来源及边界保留。新独立优化记 follow-up；**完整所需链路通过前不提产品 PR**。
@@ -264,6 +264,7 @@
 - 共享开机 instances／Root 自启已接源码 `f8361adf`；连续两次中断、来源替换、201 拒绝、失写权、账号改变及认领不重放等 8 Core 文件 163 项、6 脚本文件 79 项／构建通过。随后现有 ARM64 VM 真实 kernel 重启，共享日志＋池恢复器＋实际 Native 验两类应答丢失，7 次 create／1 次 observe，原图／2 笔租约／计费不变，旧实例 blocked 且无自启；共享基础设施／原开通与 owner 为 QA 接缝。10 QA 单元退休、零引用后归档并清理 4,437,231 客体字节，VM 已关。后端／C与内存结算、升级、CPU 公平、最终双架构正式包及其它四项仍待完成，工作区增量见下；[证据与边界](crabot-docs/research/2026-12-12-system-pool-shared-boot-integration.md)，不提 PR。
 - 本人工作区跨 boot／显式准备修复已接：有限两代请求、固定 Node 生产者先记 Native 后做 FD 挂载，原进程／命令退出及原目录核实后才完成，首次收据不改；旧租约／C未清拒绝修复，不自动启动业务。Core 去重 10 文件 203 项、脚本 7 文件 140 项及构建通过。现有 VM 实际 kernel、挂载及写者中断续办只启动子进程一次，本人原目录／UID写读、兄弟及替换源拒绝通过；共享资格及只读旧 Native 输入为明确边界，非正式 Root 业务。五 QA 单元和唯一挂载已退出，归档后清理 4336755 客体字节，VM 已关；[失败、清理及证据](crabot-docs/research/2026-12-12-system-pool-workspace-boot-recovery.md)。后端／C与内存结算、完整 Root 预算、并行准备及正式全链继续待验，其它四项未完成，不提 PR。
 - 开发目录恢复（12 月 13 日）：临时 worktree 定位及 2955 个已提交文件缺失，原因未定；`72b8fbe6` 和索引完整，只按原 blob 补齐缺失字节。代码／文档已移到资格材料目录下 `worktrees/crabot-harness-sandbox`／`worktrees/crabot-docs`，旧路径仅保留兼容别名；编译／关键 23 项复过、原源码摘要匹配。未改应用数据或用户其它 WIP，不新增功能验收；后续从持久目录继续。
+- 前代池额度结算组件（12 月 13 日）：本人完整旧租约／C／元数据来源读取、控制与工作同一实际 SQLite 事务、确认后同步原账本／域及旧缓存发布已实现。31 项新增、相关去重 13 文件 284 项及编译通过；覆盖确认丢失仅一次提交、sealed 不二次归还、重复／迟到拒绝、新 UID 再申请、兄弟坏记录隔离。固定 B／当前库存不改，无永久实例几何或 SQL 替身。退出／Native 来源仍为显式测试接缝；后端原对象、持久恢复意图、retained 完成登记及正式 Root recover_instance 接线继续待做，不能据此标正式恢复通过。[证据及下一步](crabot-docs/research/2026-12-13-system-pool-prior-boot-accounting.md)。
 
 - Windows 实机前提已解除：CUA 实际观察本人桌面及 cmd 输出 10.0.26300.9974，输入捕获最后核为 0。UTM 官方 exec 当前报 Guest Agent 未运行／未安装，返回码虽为 0 但没有执行成功，不将其计作版本或业务证据。未安装软件、未改安全策略、未重启 VM；本轮未复验 MXC／Node 或真实 Job 工作。记录 `system-slot-pool-registration-20261212/windows-preflight.json`，后续沿原策略修复测试通道，不再要求重复登录。
 

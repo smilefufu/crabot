@@ -7,6 +7,9 @@ import type { ExecutionPlatformState } from './execution-platform-state.js'
 import type { ExecutionDomainRecord } from './execution-domain-types.js'
 import type { ExecutionInstancePriorBootSettlement } from './execution-platform-state-types.js'
 import type { readExecutionPriorBootSource } from './execution-prior-boot-source.js'
+import { executionPoolPriorBootSettlementChanges } from './execution-pool-prior-boot-settlement-state.js'
+import type { ExecutionPoolInstancePriorBootSource } from './execution-pool-prior-boot-types.js'
+import type { ExecutionPoolInstancePriorBootSettlement } from './execution-platform-state-types.js'
 
 /** Each original domain is a separate row; restored unknown projections never overwrite siblings. */
 export class SqliteExecutionDomainRegistry extends ExecutionDomainRegistry {
@@ -41,6 +44,25 @@ export class SqliteExecutionDomainRegistry extends ExecutionDomainRegistry {
       if (!sameOriginal() || changes.some(row => !isDeepStrictEqual(this.store.read(row.kind, row.key), row.after))) throw new Error('Settlement transaction is not durably confirmed')
       publish()
       for (const row of original.domains) this.persisted.set(row.domain_id, { ...row, state: 'stopped', stop_requested: true })
+    }
+  }
+
+  stagePoolPriorBootSettlement(source: ExecutionPoolInstancePriorBootSource, proof: ExecutionPoolInstancePriorBootSettlement): () => void {
+    const original = structuredClone(source), changes = executionPoolPriorBootSettlementChanges(original, proof)
+    if (!(this.rootLedger instanceof SqliteExecutionResourceLedger)) throw new Error('Pool settlement requires the original SQLite ledger')
+    const domains = original.slots.flatMap(row => row.source.domain ? [row.source.domain] : [])
+    const leases = original.slots.flatMap(row => row.source.lease ? [row.source.lease] : [])
+    const commitments = original.slots.flatMap(row => row.source.commitment ? [row.source.commitment] : [])
+    const sameOriginal = () => domains.every(row => isDeepStrictEqual(this.persisted.get(row.domain_id), row))
+    this.store.assertAvailable()
+    if (changes.some(row => !isDeepStrictEqual(this.store.read(row.kind, row.key), row.after))) this.store.validateChanges(changes)
+    if (!sameOriginal()) throw new Error('Original pool settlement domains changed')
+    const publish = this.stageDomainSettlement(domains, this.rootLedger.stagePoolPriorBootSettlement(leases, commitments))
+    return () => {
+      this.store.assertAvailable()
+      if (!sameOriginal() || changes.some(row => !isDeepStrictEqual(this.store.read(row.kind, row.key), row.after))) throw new Error('Pool settlement transaction is not durably confirmed')
+      publish()
+      for (const row of domains) this.persisted.set(row.domain_id, { ...row, state: 'stopped', stop_requested: true })
     }
   }
 }

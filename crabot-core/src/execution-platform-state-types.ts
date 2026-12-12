@@ -35,6 +35,16 @@ export interface ExecutionInstancePriorBootSettlement {
   objects_exit_sha256: string
   original_core: LinuxExecutionManagedCoreRecord
 }
+export interface ExecutionPoolInstancePriorBootSettlement {
+  version: 1
+  operation_id: string
+  binding: ExecutionInstallBinding
+  boot_operation_id: string
+  source_sha256: string
+  intent_sha256: string
+  native_exit_sha256: string
+  objects_exit_sha256: string
+}
 export interface ExecutionInstanceProvision {
   version: 1
   operation_id: string
@@ -44,15 +54,29 @@ export interface ExecutionInstanceProvision {
   profile_sha256: string
   prepared_profile_sha256?: string
   prior_boot_settlement?: ExecutionInstancePriorBootSettlement
+  pool_prior_boot_settlement?: ExecutionPoolInstancePriorBootSettlement
   phase: 'reserved' | 'preparing' | 'prepared' | 'unknown'
 }
 
 export function hasExecutionInstanceProvisionShape(provision: ExecutionInstanceProvision): boolean {
-  const optional = ['prepared_profile_sha256', 'prior_boot_settlement']
+  const optional = ['prepared_profile_sha256', 'prior_boot_settlement', 'pool_prior_boot_settlement']
   const fields = Object.keys(provision)
   if (fields.filter(key => !optional.includes(key)).sort().join(',') !== 'binding_sha256,instance_id,operation_id,phase,profile_sha256,uid,version') return false
   if (fields.includes('prepared_profile_sha256') && (provision.phase !== 'prepared' || typeof provision.prepared_profile_sha256 !== 'string'
     || !/^[a-f0-9]{64}$/.test(provision.prepared_profile_sha256))) return false
+  if (fields.includes('pool_prior_boot_settlement')) {
+    const proof = provision.pool_prior_boot_settlement
+    try {
+      if (fields.includes('prior_boot_settlement') || provision.phase !== 'prepared' || !proof
+        || Object.keys(proof).sort().join(',') !== 'binding,boot_operation_id,intent_sha256,native_exit_sha256,objects_exit_sha256,operation_id,source_sha256,version'
+        || proof.version !== 1 || !controlUuid(proof.operation_id) || !controlUuid(proof.boot_operation_id)
+        || proof.operation_id === proof.boot_operation_id
+        || ![proof.source_sha256, proof.intent_sha256, proof.native_exit_sha256, proof.objects_exit_sha256]
+          .every(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value))) return false
+      assertExecutionInstallBinding(proof.binding)
+      return true
+    } catch { return false }
+  }
   if (!fields.includes('prior_boot_settlement')) return true
   // Shape only. Actual settlement authority also requires the original private intent and exact SQL outcome.
   const proof = provision.prior_boot_settlement, original = proof?.original_core

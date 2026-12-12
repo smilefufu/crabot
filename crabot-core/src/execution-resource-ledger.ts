@@ -238,6 +238,42 @@ export class ExecutionResourceLedger {
     }
   }
 
+  /** Pool recovery publishes both kinds of original lease and their exact work C after one external confirmed transaction. */
+  protected stagePoolSettlement(originalLeases: readonly ExecutionResourcePoolLease[], originalCommitments: readonly ExecutionResourceCommitment[]): () => void {
+    this.assertMutable()
+    const leases = originalLeases.map(copyPoolLease), commitments = originalCommitments.map(copyCommitment)
+    if (new Set(leases.map(row => row.lease_id)).size !== leases.length || new Set(leases.map(row => row.baseline_id)).size !== leases.length
+      || new Set(commitments.map(row => row.commitment_id)).size !== commitments.length) throw new Error('Duplicate pool settlement identity')
+    const work = leases.filter((row): row is ExecutionWorkPoolLease => row.kind === 'work')
+    if (work.length !== commitments.length || work.some(lease => {
+      const c = commitments.find(row => row.commitment_id === lease.commitment_id)
+      return !c || !isDeepStrictEqual(c.owner, lease.owner) || c.execution_id !== lease.execution_id
+        || !isDeepStrictEqual(c.resources, this.requirePoolBaseline(lease.baseline_id, 'work').commitment_resources)
+    })) throw new Error('Pool settlement commitment differs from original lease')
+    const capturedLeases = leases.map(row => {
+      const actual = this.leases.get(row.lease_id)
+      if (!actual || actual.kind === 'control' && row.kind === 'control' && actual.state !== row.state && actual.state !== 'unknown'
+        || !isDeepStrictEqual(actual.kind === 'control' && row.kind === 'control' ? { ...actual, state: row.state } : actual, row)) {
+        throw new Error('Pool settlement lease projection differs from original')
+      }
+      return copyPoolLease(actual)
+    })
+    const capturedCommitments = commitments.map(row => {
+      const actual = copyCommitment(this.requireCommitment(row))
+      if (actual.state !== row.state && actual.state !== 'unknown' || !isDeepStrictEqual({ ...actual, state: row.state }, row)) {
+        throw new Error('Pool settlement commitment projection differs from original')
+      }
+      return actual
+    })
+    return () => {
+      this.assertMutable()
+      if (capturedLeases.some(row => !isDeepStrictEqual(this.leases.get(row.lease_id), row))
+        || capturedCommitments.some(row => !isDeepStrictEqual(this.commitments.get(row.commitment_id), row))) throw new Error('Pool settlement projection changed')
+      for (const row of capturedCommitments) this.commitments.delete(row.commitment_id)
+      for (const row of capturedLeases) this.leases.delete(row.lease_id)
+    }
+  }
+
   setCapacity(capacity: ExecutionResourceVector): void {
     this.assertMutable()
     const next = copyResources(capacity)

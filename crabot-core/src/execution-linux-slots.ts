@@ -12,6 +12,7 @@ import type { LinuxExecutionResourcePoolSlot } from './execution-control-pool-ty
 import type { ExecutionWorkPoolLease } from './execution-resource-types.js'
 import { copyLinuxExecutionPoolSlot } from './execution-resource-pool-slot.js'
 import type { ExecutionPoolBootSlotSource } from './execution-pool-boot-types.js'
+import type { ExecutionPoolInstancePriorBootSource } from './execution-pool-prior-boot-types.js'
 
 type Configuration = Omit<LinuxExecutionResourceSlot, 'lease'>
 const FILE = 'resource-slots.json'
@@ -142,6 +143,22 @@ export class LinuxExecutionSlots {
       for (const slot of additions) if (!this.slots.has(slot.baseline_id)) {
         this.persisted.set(slot.baseline_id, structuredClone(slot));this.slots.set(slot.baseline_id, this.copy(slot))
       }
+    }
+  }
+
+  /** Old pool metadata was deliberately excluded from active slots; retire its cache only with the exact accounting publication. */
+  stagePoolPriorBootSettlement(source: ExecutionPoolInstancePriorBootSource, publishAccounting: () => void): () => void {
+    this.writable()
+    if (!this.pool || !this.store || !this.bootId) throw new ExecutionControlError('NOT_READY')
+    const originals = structuredClone(source.slots.flatMap(row => row.source.work_slot?.instance_id === source.instance.instance_id ? [row.source.work_slot] : []))
+    const sameOriginal = () => originals.every(row => row.identity.boot_id !== this.bootId && this.pool!.has(row.baseline_id)
+      && !this.slots.has(row.baseline_id) && isDeepStrictEqual(this.persisted.get(row.baseline_id), row))
+    if (!sameOriginal()) throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    return () => {
+      this.writable();this.store!.assertAvailable()
+      if (!sameOriginal() || originals.some(row => this.store!.read('work_slot', row.baseline_id) !== null)) throw new ExecutionControlError('OUTCOME_UNKNOWN')
+      publishAccounting()
+      for (const row of originals) this.persisted.delete(row.baseline_id)
     }
   }
 

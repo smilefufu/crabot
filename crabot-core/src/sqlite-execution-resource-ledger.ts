@@ -1,13 +1,14 @@
 import { isDeepStrictEqual } from 'node:util'
 import { ExecutionResourceLedger, type ExecutionResourcePoolChange } from './execution-resource-ledger.js'
 import { ExecutionPlatformState, type ExecutionPlatformStateChange } from './execution-platform-state.js'
-import type { ExecutionResourceBaseline, ExecutionResourceCommitment, ExecutionResourceVector, ExecutionResourcePoolBaseline, ExecutionControlPoolLease, ExecutionWorkPoolLease } from './execution-resource-types.js'
+import type { ExecutionResourceBaseline, ExecutionResourceCommitment, ExecutionResourceVector, ExecutionResourcePoolBaseline, ExecutionControlPoolLease, ExecutionWorkPoolLease, ExecutionResourcePoolLease } from './execution-resource-types.js'
 import type { ExecutionInstanceProvision, ExecutionPlatformInstance } from './execution-platform-state-types.js'
 import { controlUuid } from './execution-control-protocol.js'
 
 /** The Root owner supplies an already opened, never implicitly initialized, SQLite store. */
 export class SqliteExecutionResourceLedger extends ExecutionResourceLedger {
   private readonly persisted: Map<string, ExecutionResourceCommitment>
+  private readonly persistedLeases: Map<string, ExecutionResourcePoolLease>
   constructor(private readonly store: ExecutionPlatformState, capacity: ExecutionResourceVector,
     instanceLimits: ReadonlyMap<string, ExecutionResourceVector>, baselines: ReadonlyArray<ExecutionResourceBaseline>, poolBaselines: ReadonlyArray<ExecutionResourcePoolBaseline> = [],
     stageControlCore?: (before: ExecutionControlPoolLease | null, after: ExecutionControlPoolLease | null) => Extract<ExecutionPlatformStateChange, { kind: 'core' }>,
@@ -70,6 +71,7 @@ export class SqliteExecutionResourceLedger extends ExecutionResourceLedger {
       return true
     })
     this.persisted = persisted
+    this.persistedLeases = leases
   }
 
   get persistenceBlocked(): boolean { return this.store.persistenceBlocked || super.persistenceBlocked }
@@ -84,6 +86,23 @@ export class SqliteExecutionResourceLedger extends ExecutionResourceLedger {
       if (!sameOriginal() || values.some(row => this.store.read('commitment', row.commitment_id) !== null)) throw new Error('Settlement commitments are not durably confirmed')
       publish()
       for (const row of values) this.persisted.delete(row.commitment_id)
+    }
+  }
+
+  stagePoolPriorBootSettlement(originalLeases: readonly ExecutionResourcePoolLease[], originalCommitments: readonly ExecutionResourceCommitment[]): () => void {
+    const leases = structuredClone([...originalLeases]), commitments = structuredClone([...originalCommitments])
+    const sameOriginal = () => leases.every(row => isDeepStrictEqual(this.persistedLeases.get(row.lease_id), row))
+      && commitments.every(row => isDeepStrictEqual(this.persisted.get(row.commitment_id), row))
+    this.store.assertAvailable()
+    if (!sameOriginal()) throw new Error('Original pool settlement records changed')
+    const publish = this.stagePoolSettlement(leases, commitments)
+    return () => {
+      this.store.assertAvailable()
+      if (!sameOriginal() || leases.some(row => this.store.read('pool_lease', row.lease_id) !== null)
+        || commitments.some(row => this.store.read('commitment', row.commitment_id) !== null)) throw new Error('Pool settlement is not durably confirmed')
+      publish()
+      for (const row of commitments) this.persisted.delete(row.commitment_id)
+      for (const row of leases) this.persistedLeases.delete(row.lease_id)
     }
   }
 

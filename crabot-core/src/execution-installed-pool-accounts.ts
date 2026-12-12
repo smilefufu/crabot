@@ -7,6 +7,7 @@ import type { LinuxExecutionPoolAccountPlan } from './execution-pool-account-typ
 import type { LinuxExecutionInstalledProfile } from './execution-installed-profile.js'
 import type { ExecutionPlatformState } from './execution-platform-state.js'
 import type { ExecutionInstanceProvision } from './execution-platform-state-types.js'
+import { hasExecutionInstanceProvisionShape } from './execution-platform-state-types.js'
 import type { LinuxExecutionWorkspaceAccount } from './execution-linux-resources.js'
 
 type Account=LinuxExecutionPoolAccountPlan['account']
@@ -24,7 +25,7 @@ export function installedExecutionPoolAccountPlan(account:Account,profile:LinuxE
 }
 
 export function isOriginalExecutionPoolAccount(plan:LinuxExecutionPoolAccountPlan,original:ExecutionInstanceProvision|null):original is ExecutionInstanceProvision {
-  return !!original&&Object.keys(original).sort().join(',')==='binding_sha256,instance_id,operation_id,phase,profile_sha256,uid,version'
+  return !!original&&hasExecutionInstanceProvisionShape(original)&&!original.prior_boot_settlement
     &&original.version===1&&controlUuid(original.operation_id)&&original.uid===plan.account.uid&&original.instance_id===plan.instance_id
     &&original.binding_sha256===executionAccountBinding(plan.account)&&original.profile_sha256===plan.profile_sha256
     &&['reserved','preparing','prepared','unknown'].includes(original.phase)
