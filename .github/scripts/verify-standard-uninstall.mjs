@@ -27,11 +27,17 @@ const fixture = path.join(repository, '.github/scripts/accept-windows-standard-u
 // The product records the canonical long path (fs.realpathSync.native in its own code);
 // every comparison here uses the same form.
 const canonical = directory => realpathSync.native(directory)
-const temporary = canonical(await fs.mkdtemp(path.join(tmpdir(), 'Crabot-standard-uninstall-')))
+// Under the account's own profile, the only place the product accepts, with the
+// shortest names it allows. A longer base would measure the Windows limit of 260
+// characters instead of the removal; that limit is a scenario of its own.
+const temporary = canonical(await fs.mkdtemp(path.join(tmpdir(), 'csu-')))
 const control = path.join(temporary, 'control')
 const started = performance.now(), results = []
 await fs.mkdir(control, { recursive: true, mode: 0o700 })
-const stage = name => console.log('CRABOT_STANDARD_UNINSTALL_STAGE ' + JSON.stringify({ stage: name, elapsed_ms: Math.round(performance.now() - started) }))
+// What a scenario's cleanup is doing and how long it takes, readable on its own.
+const trace = step => console.log('CRABOT_STANDARD_UNINSTALL_STEP ' + JSON.stringify({ step, elapsed_ms: Math.round(performance.now() - started) }))
+let currentStage = 'start'
+const stage = name => { currentStage = name; console.log('CRABOT_STANDARD_UNINSTALL_STAGE ' + JSON.stringify({ stage: name, elapsed_ms: Math.round(performance.now() - started) })) }
 const folders = JSON.parse((await execute(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-File', fixture, '-Mode', 'Folders'],
   { timeout: 120000, maxBuffer: 65536 })).stdout.trim())
 const shortcuts = { menu: path.join(folders.programs, 'Crabot.lnk'), uninstall: path.join(folders.programs, '卸载 Crabot.lnk'), desktop: path.join(folders.desktop, 'Crabot.lnk') }
@@ -40,9 +46,15 @@ const uninstallRoot = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Unins
 
 async function absent(file) { try { await fs.lstat(file); return false } catch (error) { if (error.code === 'ENOENT') return true; throw error } }
 const present = file => absent(file).then(value => !value)
+// A scenario given up on stops at its next poll instead of waking up later
+// beside the next one.
+let abandoned = false
+// A wait that always ends, so that reporting cannot be held up by what it waits for.
+const hard = (promise, timeout) => Promise.race([Promise.resolve(promise).catch(() => null), sleep(timeout).then(() => null)])
 async function waitUntil(name, check, timeout = 300000) {
   const deadline = Date.now() + timeout
   while (Date.now() < deadline) {
+    if (abandoned) throw new Error('Scenario abandoned while waiting for ' + name)
     const value = await check()
     if (value) return value
     await sleep(150)
@@ -73,6 +85,9 @@ function psArguments(mode, options = {}) {
   return arguments_
 }
 const ps = async (mode, options, timeout = 120000) => (await execute(powershell, psArguments(mode, options), { timeout, maxBuffer: 4 * 1024 * 1024 })).stdout.trim()
+// Fixture processes of the scenario in progress. A scenario that is given up on
+// must not leave its attendant clicking or its held file held.
+const fixtures = new Set()
 // The attendant reports every native input it performed as one JSON line.
 let attended = null
 function attendant(options) {
@@ -92,7 +107,9 @@ function attendant(options) {
   child.stderr.on('data', bytes => { record.output = (record.output + bytes.toString()).slice(-8000) })
   record.find = name => record.events.find(event => event.event === name)
   record.waitFor = (names, timeout = 300000) => { const wanted = [].concat(names); return waitUntil('fixture ' + wanted.join('|'), () => wanted.map(name => record.find(name)).find(Boolean), timeout) }
+  fixtures.add(record)
   record.stop = async () => {
+    fixtures.delete(record)
     await fs.writeFile(stopFile, '', { flag: 'w' })
     if (!await Promise.race([record.exited.then(() => true), sleep(15000).then(() => false)])) { child.kill('SIGKILL'); await record.exited.catch(() => {}) }
   }
@@ -120,10 +137,12 @@ async function holdFile(file) {
     if (record.failed || child.exitCode !== null) throw new Error('The program file could not be held: ' + file)
     return false
   }, 60000)
-  record.release = async () => {
+  record.stop = async () => {
+    fixtures.delete(record)
     await fs.writeFile(stopFile, '', { flag: 'w' })
     if (!await Promise.race([record.exited.then(() => true), sleep(10000).then(() => false)])) { child.kill('SIGKILL'); await record.exited.catch(() => {}) }
   }
+  fixtures.add(record)
   return record
 }
 // Read through the shell's registry provider: reg.exe writes UTF-16 once its
@@ -140,13 +159,19 @@ async function registry(key, values = []) {
 const uninstallEntry = id => registry(uninstallRoot + '\\Crabot-' + id)
 const samePath = (a, b) => typeof a === 'string' && path.win32.isAbsolute(a) && path.win32.isAbsolute(b)
   && path.win32.resolve(a).toLowerCase() === path.win32.resolve(b).toLowerCase()
-async function install(root) {
+async function install(root, options = {}) {
   await execute(installer, ['/S', '/D=' + root], { env: productEnv, windowsVerbatimArguments: true, timeout: 900000, maxBuffer: 16 * 1024 * 1024 }).catch(async error => {
     const detail = [error.code !== undefined ? 'exit=' + error.code : '', String(error.stdout ?? ''), String(error.stderr ?? '')].filter(Boolean).join('\n').slice(-4000)
     const found = (await listFiles(root).catch(() => [])).slice(0, 20).join('\n')
     throw new Error('The installer did not finish\n' + detail + '\n' + found)
   })
   for (const file of ['program/desktop-payload.json', 'program/gui/Crabot.exe', 'bin/crabot.exe', 'uninstall.exe']) assert.ok(await present(path.join(root, file)), 'Installer did not provide ' + file)
+  // Said for every installation, so that a result can be read against the limit.
+  const longest = Math.max(0, ...(await listFiles(path.join(root, 'program'))).map(relative => path.join(root, 'program', relative).length))
+  console.log('CRABOT_STANDARD_UNINSTALL_PATHS ' + JSON.stringify({ root, longest_program_path: longest }))
+  assert.ok(options.long ? longest >= 260 : longest < 250, options.long
+    ? 'This installation was meant to exceed the Windows limit of 260 characters: ' + longest
+    : 'The installation is too deep to stand for a usual one: ' + longest)
   return canonical(root)
 }
 // Nothing of a developer or workflow environment may select another instance.
@@ -193,6 +218,12 @@ async function firstUse(root, { background = true, ready = false } = {}) {
   }, 900000)
   return { gui, own, dataDir: own.dataDir, id: own.record.installation_id }
 }
+// Removing what the scenarios installed is cleanup, not evidence: it is bounded,
+// done once at the end, and what cannot go in time is left to the runner, which
+// is thrown away anyway. Done per scenario, it once retried a tree for 97
+// minutes, and once used up a scenario's whole time limit after that scenario
+// had already passed.
+const discard = directory => hard(fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }), 300000)
 // An application that stays after the handoff holds the whole scenario: say so,
 // with what it printed and what is still on screen, instead of waiting forever.
 async function applicationExit(gui) {
@@ -203,18 +234,26 @@ async function applicationExit(gui) {
   await gui.exited
 }
 async function settle(root, dataDir, gui) {
-  if (gui && gui.child.exitCode === null) { gui.child.kill('SIGKILL'); await gui.exited }
-  if (!dataDir || !await present(dataDir)) return
-  await execute(path.join(root, 'bin/crabot.exe'), ['stop'], { env: productEnv, timeout: 300000, maxBuffer: 8 * 1024 * 1024 }).catch(() => {})
+  const end = async () => { if (gui && gui.child.exitCode === null) { gui.child.kill('SIGKILL'); await gui.exited } }
+  trace('settle-begin')
+  if (!dataDir || !await present(dataDir)) { await end(); trace('settle-done'); return }
+  // The service is stopped while the application is still open, which is how
+  // `crabot stop` is meant to be used. Ending the application first can cut its
+  // startup check short and leave a receipt that refuses every later operation.
+  await execute(path.join(root, 'bin/crabot.exe'), ['stop'], { env: productEnv, timeout: 120000, maxBuffer: 8 * 1024 * 1024 }).catch(() => {})
+  trace('settle-stop-returned')
   try {
-    await waitUntil('instance stopped', () => { try { return inspectInstance(dataDir).state === 'stopped' } catch { return false } }, 300000)
+    await waitUntil('instance stopped', () => { try { return inspectInstance(dataDir).state === 'stopped' } catch { return false } }, 120000)
   } catch {
     // A record written by a fixture controller or a core the stop did not own can
     // outlive the processes; nothing is alive here, so the next step starts clean.
     await dropInstanceState(dataDir)
     const state = (() => { try { return inspectInstance(dataDir).state } catch { return 'unknown' } })()
     if (state !== 'stopped') throw new Error('The instance did not stop and its record is still present')
-  }
+  } finally { await end() }
+  // Left behind only when the application was ended during its startup check.
+  assert.equal(await present(path.join(dataDir, 'startup-preflight.json')), false, 'A startup check receipt was left behind')
+  trace('settle-done')
 }
 // Drop what describes processes; only for a step that already knows they are gone.
 async function dropInstanceState(dataDir) {
@@ -289,7 +328,7 @@ async function missingPrograms(root, programs) {
 }
 
 async function menuKeepDataAndReinstall() {
-  const root = await install(path.join(temporary, '1 menu keep data'))
+  const root = await install(path.join(temporary, '1 menu'))
   let gui, dataDir
   try {
     const first = await firstUse(root, { background: false, ready: true })
@@ -342,14 +381,14 @@ async function menuKeepDataAndReinstall() {
         system_entry_removed: true, shortcuts_removed: true, removal_program_self_removed: true, retained_reinstall_same_installation: true,
         retained_data_readable_after_reinstall: true, reinstalled_command_healthy: true }
     } finally { await ui.stop() }
-  } finally { await settle(root, dataDir, gui); await fs.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 }) }
+  } finally { await settle(root, dataDir, gui) }
 }
 
 async function removalProgramEntry(deleteData) {
-  const root = await install(path.join(temporary, deleteData ? '3 delete application data' : '2 系统入口 卸载程序'))
+  const root = await install(path.join(temporary, deleteData ? '3 data' : '2 系统'))
   let gui, dataDir, runner
   try {
-    const first = await firstUse(root)
+    const first = await firstUse(root, { ready: true })
     gui = first.gui; dataDir = first.dataDir; scenarioDataDir = dataDir
     await settle(root, dataDir, gui); gui = undefined
     const programs = await programInventory(root), sentinels = await seedData(dataDir, deleteData ? 'delete-data' : 'program-entry')
@@ -391,11 +430,11 @@ async function removalProgramEntry(deleteData) {
         raised_exit_code: raisedCode, handoff_scope_verified: true, program_files_removed: true, application_data_retained: true,
         workspace_results_retained: true, system_entry_removed: true, shortcuts_removed: true, removal_program_self_removed: true }
     } finally { await ui.stop() }
-  } finally { await settle(root, dataDir, gui); await fs.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 }) }
+  } finally { await settle(root, dataDir, gui) }
 }
 
 async function interruptedResume() {
-  const root = await install(path.join(temporary, '5 interrupted resume'))
+  const root = await install(path.join(temporary, '5 resume'))
   let gui, dataDir
   try {
     const first = await firstUse(root, { background: false, ready: true })
@@ -443,11 +482,11 @@ async function interruptedResume() {
           workspace_results_retained: true, system_entry_removed: true, shortcuts_removed: true, removal_program_self_removed: true }
       } finally { await again.stop() }
     } finally { await ui.stop() }
-  } finally { await settle(root, dataDir, gui); await fs.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 }) }
+  } finally { await settle(root, dataDir, gui) }
 }
 
 async function unconfirmedStopThenOccupiedFile() {
-  const root = await install(path.join(temporary, '6 stop unconfirmed 4 occupied file'))
+  const root = await install(path.join(temporary, '6 占用'))
   let gui, dataDir, blocker, held
   try {
     const first = await firstUse(root, { background: false, ready: true })
@@ -496,6 +535,7 @@ async function unconfirmedStopThenOccupiedFile() {
     try {
       const menu = await occupiedUi.waitFor(['menu-clicked', 'menu-keys-sent', 'menu-failed'], 240000)
       if (!['menu-clicked', 'menu-keys-sent'].includes(menu.event)) throw new Skipped('应用菜单项无法通过 UI 自动化触发（' + menu.reason + '）')
+      stage('occupied-file-menu')
       const confirmed = await occupiedUi.waitFor('confirm-clicked', 300000)
       assert.equal(confirmed.title, '卸载 CRABOT', 'The second removal must be a fresh one')
       stage('occupied-file-confirmed')
@@ -512,40 +552,53 @@ async function unconfirmedStopThenOccupiedFile() {
     } finally { await occupiedUi.stop() }
   } finally {
     if (blocker && blocker.exitCode === null) { blocker.kill('SIGKILL'); await once(blocker, 'exit').catch(() => {}) }
-    if (held) await held.release()
+    if (held) await held.stop()
     await settle(root, dataDir, gui)
-    await fs.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 })
   }
 }
 
 // Every scenario installs for real and cleans up after itself; a failure never
-// prevents the remaining scenarios from reporting.
+// prevents the remaining scenarios from reporting, and none may hold the step:
+// the last one before this hung without a word until the step timed out.
+const scenarioLimit = 20 * 60_000
 async function run(name, scenario) {
-  stage(name)
+  stage(name); abandoned = false
+  let timer
   try {
-    const report = await scenario()
+    const report = await Promise.race([scenario(), new Promise((_, reject) => {
+      timer = setTimeout(() => { abandoned = true; reject(new Error('The scenario exceeded 20 minutes; it stopped after: ' + currentStage)) }, scenarioLimit)
+    })])
     results.push({ scenario: name, ok: true, ...report })
     stage(name + '-verified')
   } catch (error) {
-    if (error instanceof Skipped) {
-      console.log('skipped: ' + name + ' — ' + error.message)
-      results.push({ scenario: name, skipped: error.message, events: recentEvents(), bootstrap: await bootstrapTail(scenarioDataDir) })
-      console.error('CRABOT_STANDARD_UNINSTALL_EVENTS ' + JSON.stringify(recentEvents()))
-      return
-    }
-    results.push({ scenario: name, failed: String(error?.stack || error).slice(0, 6000), events: recentEvents(),
-      bootstrap: await bootstrapTail(scenarioDataDir),
-      // What the disposable desktop still shows: the usual cause is an unhandled native dialog.
-      windows: await ps('Windows', {}, 60000).catch(() => null) })
-    console.error('CRABOT_STANDARD_UNINSTALL_FAILURE ' + name + '\n' + String(error?.stack || error))
+    const skipped = error instanceof Skipped
+    // Said at once: a later hang while collecting evidence must not swallow the reason.
+    console.error('CRABOT_STANDARD_UNINSTALL_FAILURE ' + name + ' at ' + currentStage + '\n' + String(error?.stack || error))
     console.error('CRABOT_STANDARD_UNINSTALL_EVENTS ' + JSON.stringify(recentEvents()))
+    const bootstrap = await hard(bootstrapTail(scenarioDataDir), 30000)
+    console.error('CRABOT_STANDARD_UNINSTALL_BOOTSTRAP ' + bootstrap)
+    const record = { scenario: name, stage: currentStage, events: recentEvents(), bootstrap,
+      ...(skipped ? { skipped: error.message } : { failed: String(error?.stack || error).slice(0, 6000) }) }
+    if (!skipped) {
+      // What the disposable desktop still shows: the usual cause is an unhandled native dialog.
+      record.windows = await hard(ps('Windows', {}, 60000), 90000)
+      console.error('CRABOT_STANDARD_UNINSTALL_WINDOWS ' + String(record.windows).slice(0, 12000))
+    }
+    results.push(record)
   } finally {
-    // A finished removal can leave its window open in TEMP; the next scenario must
-    // not see it. Scenarios run one at a time, so every copy can go.
+    clearTimeout(timer)
+    for (const fixture of fixtures) await hard(fixture.stop(), 30000)
+    fixtures.clear()
     for (const entry of await fs.readdir(temporary).catch(() => [])) {
       if (entry.startsWith('copy-')) await fs.rm(path.join(temporary, entry), { recursive: true, force: true }).catch(() => {})
     }
-    await killRemovalPrograms().catch(() => {})
+    // Scenarios run one at a time, so every removal program copy can go, and the
+    // next scenario does not start while one is still deleting.
+    for (let round = 0; round < 4; round++) {
+      const left = await hard(killRemovalPrograms(), 60000)
+      if (!left) break
+      await sleep(3000)
+    }
     // A leftover user locator would make the next installation's first use refuse its own entries.
     await cleanOsEntries().catch(failure => console.error('CRABOT_STANDARD_UNINSTALL_CLEANUP ' + failure.message))
   }
@@ -578,17 +631,22 @@ try {
   await run('interrupted resume', interruptedResume)
   await run('unconfirmed stop and occupied file', unconfirmedStopThenOccupiedFile)
 } finally {
-  stage('cleanup')
-  await cleanOsEntries().catch(error => console.error('CRABOT_STANDARD_UNINSTALL_CLEANUP ' + error.message))
-  await fs.rm(temporary, { recursive: true, force: true, maxRetries: 30, retryDelay: 200 }).catch(error => console.error('CRABOT_STANDARD_UNINSTALL_CLEANUP ' + error.message))
-  await fs.mkdir(path.join(repository, '.desktop-build'), { recursive: true })
+  // The result is written and said before anything is cleaned up: cleaning is
+  // bounded too, and it must not be able to hold back the result. The run
+  // before this lost its summary to a cleanup that never ended.
   const failed = results.filter(result => result.failed), skipped = results.filter(result => result.skipped)
   const report = { platform: process.platform, arch: process.arch, real_offline_installer: true, real_removal_program: true,
     native_input_substituted: true, scenarios: results, failed: failed.length, skipped: skipped.length,
     manual_windows_account_verified: false, graphical_login_session_verified: false }
+  await fs.mkdir(path.join(repository, '.desktop-build'), { recursive: true })
   await fs.writeFile(path.join(repository, '.desktop-build/standard-uninstall.json'), JSON.stringify(report) + '\n')
   console.log('CRABOT_STANDARD_UNINSTALL ' + JSON.stringify(report))
   // A scenario that could not be driven is a scenario that was not verified:
   // the application menu is how users reach removal, so it may not go green.
   if (failed.length || skipped.length) process.exitCode = 1
+  stage('cleanup')
+  await hard(cleanOsEntries(), 600000)
+  await discard(temporary)
+  // Nothing started here may keep the step alive once the result is out.
+  process.exit(process.exitCode ?? 0)
 }

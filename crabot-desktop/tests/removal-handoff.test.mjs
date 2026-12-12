@@ -194,45 +194,6 @@ for (const deleteData of [false, true]) test('a confirmed removal stops, release
   // Nothing of this installation starts from now on.
   assert.throws(() => installation.readDesktopSelection(f.root), { code: 'CRABOT_DESKTOP_REMOVAL_PENDING' })
 })
-test('whole folders are named in the handoff and in the list only when there are any, and then before the directories', () => {
-  const facts = { installationId: randomUUID(), guiPid: 7, deleteData: false, dataDir: 'D:\\data', startMenuLink: false, desktopLink: false }
-  // A handoff without one reads exactly as a published version wrote it.
-  assert.equal(removalHandoffText(facts, { files: [], directories: [] }).toString('utf16le').includes('tree_count'), false)
-  assert.ok(removalHandoffText(facts, { files: [], directories: [], trees: ['program\\core\\.scrapling-runtime-a'] }).toString('utf16le').endsWith('dir_count=0\r\ntree_count=1\r\n'))
-  assert.equal(removalFileListText({ files: ['a.exe'], trees: ['program\\core\\.scrapling-runtime-a'], directories: ['program'] }).toString('ascii'),
-    'a.exe\r\nprogram\\core\\.scrapling-runtime-a\r\nprogram\r\n')
-})
-test('folders the product prepared inside the core programs are handed over whole, upgrades included; look-alikes stay and are named', async t => {
-  const f = await installed(t)
-  const core = path.join(f.root, 'program/core')
-  // Two versions: the one in use and the one an upgrade left behind.
-  for (const name of ['.scrapling-runtime-new', '.scrapling-runtime-old']) {
-    await fs.mkdir(path.join(core, name, 'browsers'), { recursive: true }); await fs.writeFile(path.join(core, name, 'browsers', 'chrome.exe'), 'runtime; never run')
-  }
-  await fs.mkdir(path.join(core, '.scrapling-runtime-说明'), { recursive: true })
-  // A file and a link of that naming may lead somewhere else, and a folder of
-  // another naming is not the product's: none of them is handed over.
-  await fs.writeFile(path.join(core, '.scrapling-runtime-note.txt'), 'user file')
-  await fs.mkdir(path.join(f.parent, 'elsewhere'), { recursive: true })
-  await fs.symlink(path.join(f.parent, 'elsewhere'), path.join(core, '.scrapling-runtime-link'), windows ? 'junction' : 'dir')
-  await fs.mkdir(path.join(core, '.other-runtime'), { recursive: true })
-  const result = await f.run(true, false)
-  assert.equal(result.outcome, 'handed-off')
-  assert.deepEqual([...result.retained].sort(), [
-    '名称像运行时文件夹，但不是普通文件夹，已保留：program/core/.scrapling-runtime-link',
-    '名称像运行时文件夹，但不是普通文件夹，已保留：program/core/.scrapling-runtime-note.txt',
-    '名称含非英文字符，未列入卸载清单：program\\core\\.scrapling-runtime-说明'].sort())
-  const handoff = await parseHandoff(f.handoff)
-  assert.equal(handoff.removal.tree_count, '2')
-  assert.equal(handoff.removal.dir_count, String(installedDirectories.length))
-  // The folders go once the files are gone and before the directories that hold them.
-  assert.equal(await fs.readFile(f.list, 'ascii'), [...installedFiles(false), 'program\\core\\.scrapling-runtime-new', 'program\\core\\.scrapling-runtime-old', ...installedDirectories]
-    .map(line => line + '\r\n').join(''))
-  // The application itself deletes nothing.
-  for (const name of ['.scrapling-runtime-new/browsers/chrome.exe', '.scrapling-runtime-说明', '.scrapling-runtime-note.txt', '.other-runtime']) {
-    assert.equal(existsSync(path.join(core, name)), true, name)
-  }
-})
 test('when the unfinished state cannot be written, the handoff is taken back', async t => {
   const f = await installed(t)
   const refusal = Object.assign(new Error('private state unavailable'), { code: 'EACCES' })

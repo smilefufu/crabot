@@ -185,6 +185,13 @@ if ($Mode -eq 'Windows') {
 # pages, and report every other window it saw. Unknown windows are never clicked.
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
+function Read-AccessibleText([IntPtr]$Window) {
+ try {
+  $root = [Windows.Automation.AutomationElement]::FromHandle($Window)
+  return @($root.FindAll([Windows.Automation.TreeScope]::Subtree, [Windows.Automation.Condition]::TrueCondition) |
+    ForEach-Object { $_.Current.Name } | Where-Object { $_ } | Select-Object -First 60)
+ } catch { return @('unreadable: ' + $_.Exception.Message) }
+}
 $menuItemCondition = New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::MenuItem)
 function Find-MenuElements([IntPtr]$Window) {
  # A menu is a window of its own, so an open one is searched like any other.
@@ -273,8 +280,11 @@ while ((Get-Date) -lt $deadline) {
    continue
   }
   if ($record.title -eq '尚未卸载') {
+   # Read before answering: the reason is the point of this event, and the dialog
+   # leaves when it is answered. Its text has no window of its own, so it is read
+   # through accessibility.
+   Emit 'not-started' @{ texts = $record.texts; detail = @(Read-AccessibleText $window) }
    [void][CrabotRemovalUI]::ClickTaskButton($window, 0)
-   Emit 'not-started' @{ texts = $record.texts }
    Wait-Gone $window
    continue
   }
