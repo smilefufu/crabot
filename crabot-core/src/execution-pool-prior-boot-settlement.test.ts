@@ -80,14 +80,15 @@ function fixture(sealed=false){
   const inputs=[0,2,3].map(i=>({stock:stock[i],source:originals[i]}))
   const capture=()=>readExecutionPoolInstancePriorBootSource(store,plans[0],boot,inputs,node,helper)
   const source=capture()
-  const proof:ExecutionPoolInstancePriorBootSettlement={version:1,operation_id:uuid(60),binding:{core_id:'a'.repeat(64),profile_sha256:plans[0].profile_sha256,boot_id:boot},
+  const profileBytes=Buffer.from(JSON.stringify(profile)+'\n')
+  const proof:ExecutionPoolInstancePriorBootSettlement={version:1,operation_id:uuid(60),binding:{core_id:'a'.repeat(64),profile_sha256:createHash('sha256').update(profileBytes).digest('hex'),boot_id:boot},
     boot_operation_id:uuid(61),source_sha256:hash(source),intent_sha256:'b'.repeat(64),native_exit_sha256:'c'.repeat(64),objects_exit_sha256:'d'.repeat(64)}
   const memory=()=>{
     const ledger=createLedger(stock),domains=new SqliteExecutionDomainRegistry(store,ledger)
     const slots=new LinuxExecutionSlots(directory,ledger,[],32768,store,boot,undefined,stock.filter(s=>s.baseline.kind==='work'),id=>originals.find(s=>s.slot.baseline.baseline_id===id)!)
     return {ledger,domains,slots}
   }
-  return {directory,store,policy,plans,stock,inputs,source,proof,capture,memory,helper}
+  return {directory,store,policy,plans,stock,inputs,source,proof,capture,memory,helper,profileBytes}
 }
 
 describe.skipIf(!process.getuid)('exact prior-boot pool accounting, actual SQLite, exit evidence explicitly injected',()=>{
@@ -98,6 +99,12 @@ describe.skipIf(!process.getuid)('exact prior-boot pool accounting, actual SQLit
     expect(f.source.slots.every(s=>s.stock.identity.boot_id===boot)).toBe(true)
     expect(f.store.list('baseline')).toEqual([]);expect(f.store.list('control_slot')).toEqual([])
     expect(fs.readFileSync(path.join(f.directory,'execution-state.sqlite'))).toEqual(bytes)
+  })
+  it('allows the administrator to read original debt of a disabled account without re-enabling business',()=>{
+    const f=fixture();f.plans[0].account.enabled=false
+    const before=f.store.list('pool_lease')
+    expect(f.capture()).toEqual(f.source)
+    expect(f.store.list('pool_lease')).toEqual(before);expect(f.plans[0].account.enabled).toBe(false)
   })
   it.each(['missing_control','missing_work','duplicate','foreign','same_boot','changed_stock','changed_lease','orphan_C','orphan_domain'] as const)(
     'rejects an incomplete or replaced original graph: %s',fault=>{
@@ -127,6 +134,14 @@ describe.skipIf(!process.getuid)('exact prior-boot pool accounting, actual SQLit
     expect(f.store.read('provision',f.plans[0].instance_id)).toEqual({...f.source.provision,pool_prior_boot_settlement:f.proof})
     expect(isOriginalExecutionPoolAccount(f.plans[0],f.store.read('provision',f.plans[0].instance_id))).toBe(true)
     expect(()=>f.store.validateChanges(changes)).toThrow();expect(f.store.persistenceBlocked).toBe(false)
+  })
+  it('keeps sealed file bytes and parsed account-profile hashes separate, with the formal trailing newline',()=>{
+    const f=fixture()
+    expect(f.profileBytes.at(-1)).toBe(10)
+    expect(f.proof.binding.profile_sha256).toBe(createHash('sha256').update(f.profileBytes).digest('hex'))
+    expect(f.source.provision.profile_sha256).not.toBe(f.proof.binding.profile_sha256)
+    f.store.commitAndConfirm(executionPoolPriorBootSettlementChanges(f.source,f.proof))
+    expect(f.store.read('provision',f.plans[0].instance_id)?.pool_prior_boot_settlement).toEqual(f.proof)
   })
   it.each(['starting','running','stopping'] as const)('retains the original %s Core in the source and idles it in the same transaction',phase=>{
     const f=fixture(),original=f.inputs[0].source,lease=original.lease!
@@ -168,7 +183,7 @@ describe.skipIf(!process.getuid)('exact prior-boot pool accounting, actual SQLit
     const f=fixture(),bytes=fs.readFileSync(path.join(f.directory,'execution-state.sqlite'))
     if(fault==='source')f.proof.source_sha256='0'.repeat(64)
     if(fault==='operation')f.proof.operation_id=f.proof.boot_operation_id
-    if(fault==='binding')f.proof.binding.profile_sha256='0'.repeat(64)
+    if(fault==='binding')f.proof.binding.profile_sha256='invalid'
     if(fault==='native')f.proof.native_exit_sha256=''
     if(fault==='objects')f.proof.objects_exit_sha256=''
     if(fault==='extra')Object.assign(f.proof,{inferred_exit:true})

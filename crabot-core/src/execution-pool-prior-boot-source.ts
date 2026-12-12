@@ -18,7 +18,7 @@ export function readExecutionPoolInstancePriorBootSource(store: Store, plan: Lin
   try {
     const id = plan.instance_id, { uid, gid } = plan.account, provision = store.read('provision', id), instance = store.read('instance', id)
     if (!controlUuid(boot) || !Number.isSafeInteger(uid) || uid < 1 || uid > 0xfffffffe || !Number.isSafeInteger(gid) || gid < 0 || gid > 0xfffffffe
-      || !plan.account.enabled || !isOriginalExecutionPoolAccount(plan, provision) || provision.phase !== 'prepared'
+      || !isOriginalExecutionPoolAccount(plan, provision) || provision.phase !== 'prepared'
       || !isDeepStrictEqual(instance, { instance_id: id, limit: plan.limit }) || store.list('baseline').length || store.list('control_slot').length
       || store.list('provision').some(row => row.uid === uid && row.instance_id !== id)
       || !Array.isArray(originals) || !originals.length || originals.length > 401) return unknown()

@@ -100,14 +100,14 @@ async function unitProof(names: string[]): Promise<Record<typeof properties[numb
 }
 
 /** Neutral, bounded host observations only. Caller determines original ownership and settlement scope. */
-export async function readExecutionBootHostAbsence(input: Input) {
+async function observeHostAbsence(input: Input, minimumGroups: number) {
   try {
     input.assertCurrent()
     const binding = structuredClone(input.binding), source_boot_id = input.source_boot_id,
       groups = structuredClone(input.groups), runtime = [...input.runtime].sort(), controller = structuredClone(input.controller)
     assertExecutionInstallBinding(binding)
     if (process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0
-      || !controlUuid(source_boot_id) || source_boot_id === binding.boot_id || !Array.isArray(groups) || groups.length < 1 || groups.length > 384
+      || !controlUuid(source_boot_id) || source_boot_id === binding.boot_id || !Array.isArray(groups) || groups.length < minimumGroups || groups.length > 384
       || !Array.isArray(input.runtime) || runtime.length > 64 || new Set(runtime).size !== runtime.length
       || runtime.some(value => !value.startsWith('/run/crabot-execution-domains/') || !controlUuid(value.slice('/run/crabot-execution-domains/'.length)))) return unknown()
     const units = new Map<string,string>()
@@ -127,9 +127,19 @@ export async function readExecutionBootHostAbsence(input: Input) {
       return mountProof(runtime)
     }
     observe()
-    const facts = await unitProof(names), mountinfo = observe()
+    const facts = names.length ? await unitProof(names) : [], mountinfo = observe()
     return {source_boot_id,boot_id:binding.boot_id,absent_cgroups:absentCgroups,absent_runtime:runtime,units:facts,mountinfo_sha256:mountinfo}
   } catch {
     input.assertCurrent();return unknown()
   }
+}
+
+/** Complete original Host scope; its original nonempty-group requirement is retained. */
+export function readExecutionBootHostAbsence(input: Input) {
+  return observeHostAbsence(input, 1)
+}
+
+/** Old descendants/runtime only. The caller separately verifies the rebuilt physical base before and after this observation. */
+export function readExecutionBootHostRemainderAbsence(input: Input) {
+  return observeHostAbsence(input, 0)
 }

@@ -15,6 +15,7 @@ import { stageExecutionWorkPoolDomain } from './execution-work-pool-domain-state
 import { ExecutionPlatformBootJournal, prepareExecutionBoot, type ExecutionBootContext } from './execution-platform-boot.js'
 import { ExecutionPlatformInstallJournal, executionInstallSteps } from './execution-platform-install.js'
 import type { LinuxExecutionInstalledProfile } from './execution-installed-profile.js'
+import * as poolSlice from './execution-installed-pool-slice.js'
 
 // Real original preparation, bounded job and per-slot records, SQLite and resource ledger.
 // Native effects and workspace/NSS observation are explicit seams; no business or actual C return.
@@ -104,6 +105,36 @@ async function fixture(){
 }
 
 describe.skipIf(!process.getuid)('pool-only shared boot producer with actual SQL and explicit Native/workspace seams',()=>{
+  it('observes the exact current stock through the fixed native definition without releasing the original graph',async()=>{
+    const f=await fixture(),book=f.hold(),recovery=f.open();await recovery.restore()
+    const repair=recovery.openRepair(),store=new ExecutionPlatformState(f.directory,f.p.state_limits,f.owner);stores.push(store)
+    const slot=store.read('pool_slot',f.slots[0].baseline.baseline_id)!,before=book.snapshot(),source=repair.source(store,slot.baseline.baseline_id)
+    const observe=vi.fn(async()=>structuredClone(slot.identity))
+    const factory=vi.spyOn(poolSlice,'installedExecutionPoolSlice').mockImplementation((_slot,_boot,_max,_description,current)=>{
+      return {observe:async()=>{current();return observe()},assertFresh:async()=>{},create:async()=>slot.identity}
+    })
+    expect(await repair.observeStock(store,slot,()=>{})).toEqual(slot.identity)
+    const saved=JSON.parse(fs.readFileSync(path.join(f.directory,'pool-boot-slots','slot-'+slot.baseline.baseline_id+'.json'),'utf8'))
+    expect(factory).toHaveBeenCalledWith({baseline:slot.baseline,parent:slot.parent},f.input.context.binding.boot_id,f.input.objects.control_max_descendants,
+      'Crabot pool boot '+saved.current.operation_id+' '+slot.baseline.baseline_id,expect.any(Function))
+    expect(source.lease).not.toBeNull();expect(book.snapshot()).toEqual(before);expect(observe).toHaveBeenCalledOnce()
+  })
+  it.each(['identity','stock','writer'] as const)('refuses current-stock qualification when original %s changes across native observation',async fault=>{
+    const f=await fixture();f.hold();const recovery=f.open();await recovery.restore()
+    const repair=recovery.openRepair(),store=new ExecutionPlatformState(f.directory,f.p.state_limits,f.owner);stores.push(store)
+    const slot=store.read('pool_slot',f.slots[0].baseline.baseline_id)!,before=store.list('pool_lease')
+    vi.spyOn(poolSlice,'installedExecutionPoolSlice').mockImplementation((_slot,_boot,_max,_description,current)=>({
+      assertFresh:async()=>{},create:async()=>slot.identity,observe:async()=>{
+        current()
+        if(fault==='writer')f.owner.mockImplementation(()=>{throw new Error('native write owner lost')})
+        if(fault==='stock')store.commit([{kind:'pool_slot',key:slot.baseline.baseline_id,before:slot,after:{...slot,identity:{...slot.identity,cgroup_inode:'999'}}}])
+        return fault==='identity'?{...slot.identity,invocation_id:'f'.repeat(32)}:slot.identity
+      },
+    }))
+    await expect(repair.observeStock(store,slot,()=>{})).rejects.toThrow()
+    if(fault==='writer')f.owner.mockImplementation(()=>{})
+    expect(store.list('pool_lease')).toEqual(before)
+  })
   it('captures targets before Native effects, preserves two old charges and leaves only that account source-blocked',async()=>{
     const f=await fixture(),book=f.hold(),before=book.snapshot(),sql=f.rows('pool_lease'),recovery=f.open()
     await recovery.restore();const verified=recovery.verify(),record=f.record()

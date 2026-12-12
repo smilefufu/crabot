@@ -11,6 +11,7 @@ import { ExecutionSlotPoolPreparationJournal } from './execution-slot-pool-prepa
 import { ExecutionPoolBootSlotJournal, recoverExecutionPoolBootSlot } from './execution-pool-boot-slot.js'
 import { readExecutionPoolBootInventory, readExecutionPoolBootLogicalSource } from './execution-pool-boot-inventory.js'
 import { installedExecutionPoolBootNative } from './execution-installed-pool-boot-native.js'
+import { installedExecutionPoolSlice } from './execution-installed-pool-slice.js'
 import { installedExecutionPoolAccountPlan, isOriginalExecutionPoolAccount } from './execution-installed-pool-accounts.js'
 import { installedExecutionPoolAccountWorkspace } from './execution-installed-pool-account-workspace.js'
 import type { ExecutionBootContext } from './execution-platform-boot.js'
@@ -20,6 +21,7 @@ import type { LinuxExecutionPoolPreparationRecord } from './execution-slot-pool-
 import type { ExecutionPoolBootPlatformRecord, ExecutionPoolBootPlatformAttempt, ExecutionPoolBootRegistryEntry } from './execution-pool-boot-types.js'
 import type { LinuxExecutionPoolAccountPlan } from './execution-pool-account-types.js'
 import type { ExecutionInstanceProvision } from './execution-platform-state-types.js'
+import type { LinuxExecutionResourcePoolSlot } from './execution-control-pool-types.js'
 
 interface Input {
   context: ExecutionBootContext
@@ -248,7 +250,31 @@ export class ExecutionPoolBootRecovery {
       this.current(record);return record
     }
     read()
+    const inventory = (store:ExecutionPlatformState,id:string) => {
+      this.available(store);const record=read(),row=this.first.slots.find(row=>row.slot.baseline.baseline_id===id)
+      if(!row||record.current.accounts.some(e=>e.phase==='pending'))return unknown()
+      const journal=this.slotJournal(row)
+      const current=()=>{this.available(store);read()}
+      const value=readExecutionPoolBootInventory(this.preparation,store,this.input.context,journal,this.input.node,this.helper,current)
+      return {value,journal,row,current}
+    }
     return {
+      source:(store:ExecutionPlatformState,id:string)=>inventory(store,id).value.source(),
+      observeStock:async(store:ExecutionPlatformState,stock:LinuxExecutionResourcePoolSlot,current:()=>void)=>{
+        current();const original=inventory(store,stock.baseline.baseline_id),record=original.journal.confirmDurable()
+        if(!record||!isDeepStrictEqual(original.value.slot,stock))return unknown()
+        const check=()=>{
+          current();original.current()
+          if(!isDeepStrictEqual(original.journal.read(),record)||!isDeepStrictEqual(this.preparation.read(),this.first)
+            ||!isDeepStrictEqual(store.read('pool_slot',stock.baseline.baseline_id),stock))return unknown()
+        }
+        const maximum=stock.baseline.kind==='control'?this.input.objects.control_max_descendants:this.input.objects.work_max_descendants
+        const observer=installedExecutionPoolSlice(original.row.slot,this.input.context.binding.boot_id,maximum,
+          'Crabot pool boot '+record.current.operation_id+' '+stock.baseline.baseline_id,check)
+        check();const identity=await observer.observe();check()
+        if(!isDeepStrictEqual(identity,stock.identity))return unknown()
+        return identity
+      },
       repairWorkspace:async(store:ExecutionPlatformState,plan:LinuxExecutionPoolAccountPlan,original:ExecutionInstanceProvision,current:()=>void)=>{
         const before=read(),entry=before.current.accounts.find(e=>e.uid===plan.account.uid&&e.instance_id===plan.instance_id)
         if(!entry)return unknown()

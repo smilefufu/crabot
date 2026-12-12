@@ -162,6 +162,20 @@ describe('prior-boot original container ownership reader', () => {
     PrivateExecutionJournal.initialize(input.plans,f.creationFile,{phase:'dispatching'})
     expect(()=>verifyExecutionPoolPriorBootSavedPlans(input,proof)).toThrow('OUTCOME_UNKNOWN')
   })
+  it.each([false,true])('distinguishes a prior idle work row from this original reserved lease, has claim=%s',async claimed=>{
+    const f=fixture(true),input=pool(f),s=input.source.slots[0].source,metadata=s.work_slot!
+    s.work_slot={...metadata,instance_id:claimed?metadata.instance_id:'b'.repeat(64),lease:claimed?metadata.lease:null}
+    s.commitment={...s.commitment!,state:'reserved'};s.domain={...s.domain!,state:'preparing',sandbox_id:null,stop_requested:false}
+    for(const file of [f.planFile,f.creationFile,f.receiptFile])fs.unlinkSync(path.join(input.plans,file))
+    f.platform.containers.mockResolvedValue([])
+    const before=structuredClone(input.source)
+    if(claimed)await expect(readExecutionPoolPriorBootObjects(input)).rejects.toThrow('OUTCOME_UNKNOWN')
+    else{
+      const proof=await readExecutionPoolPriorBootObjects(input)
+      expect(proof.not_dispatched).toHaveLength(1);verifyExecutionPoolPriorBootSavedPlans(input,proof)
+    }
+    expect(input.source).toEqual(before)
+  })
   type Lifecycle = 'preparing'|'prepared'|'closed_before_acceptance'|'rejected_before_effect'|'rolled_back'|'retired'
   function lifecycle(kind:Lifecycle) {
     const f=fixture(true),input=pool(f),s=input.source.slots[0].source

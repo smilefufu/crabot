@@ -14,7 +14,6 @@ export function executionPoolPriorBootSettlementChanges(input: ExecutionPoolInst
     const provision = { ...source.provision, pool_prior_boot_settlement: evidence }
     if (!hasExecutionInstanceProvisionShape(provision) || source.version !== 1 || !source.slots.length || source.slots.length > 401
       || source.provision.uid !== source.uid || source.provision.instance_id !== id
-      || evidence.binding.profile_sha256 !== source.provision.profile_sha256
       || evidence.source_sha256 !== createHash('sha256').update(JSON.stringify(source)).digest('hex')
       || source.slots.some(row => row.stock.identity.boot_id !== evidence.binding.boot_id || row.source.slot.identity.boot_id === evidence.binding.boot_id)) return unknown()
     const changes: ExecutionPlatformStateChange[] = [

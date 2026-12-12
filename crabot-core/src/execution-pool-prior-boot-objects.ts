@@ -71,7 +71,7 @@ async function observeSettled(input: Pick<Input, 'platform' | 'assertCurrent'>, 
 }
 function unstarted(row: Slot, input: Pick<Input, 'plans' | 'assertCurrent'>) {
   const s = row.source, lease = s.lease, c = s.commitment, domain = s.domain
-  if (lease?.kind !== 'work' || !c || c.state !== 'reserved' || s.work_slot !== null || !domain
+  if (lease?.kind !== 'work' || !c || c.state !== 'reserved' || s.work_slot?.lease || !domain
     || domain.state !== 'preparing' || domain.sandbox_id !== null || domain.stop_requested || !controlUuid(domain.domain_id)) return unknown()
   // The coordinator commits C before calling backend.create, which creates these files before any materialization.
   // A reserved C with any creation material is contradictory, even if today's engine listing is empty.
