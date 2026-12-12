@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LinuxExecutionManagedCoreLauncher } from './execution-managed-core-launcher.js'
 import type { LinuxExecutionManagedCoreRecord } from './execution-managed-core-types.js'
 import type { LinuxExecutionObjectCapacity } from './execution-linux-object-capacity.js'
+import { ExecutionResourceLedger } from './execution-resource-ledger.js'
+import type { ExecutionControlPoolLease, ExecutionResourcePoolBaseline } from './execution-resource-types.js'
 
 vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
 // Native birth validation has separate physical-filesystem/race tests. Here it
@@ -87,6 +89,195 @@ function fixture() {
     revoke: () => { failOwner = true }, replaceParent: () => { parentInode = 999n }, delegate: () => { delegated = true },
     stuck: () => { stopStuck = true }, ended: () => { stopped = true }, delayedJob: () => { delayedJob = true } }
 }
+
+// Real resource accounting; replaced ownership below is a trusted-observer fault seam, not native exit evidence.
+function poolFixture(commit = true) {
+  const f = fixture(), baseline: ExecutionResourcePoolBaseline = { baseline_id: f.configuration.baseline_id,
+    pool_id: 'd0000000-0000-4000-8000-000000000001', slot_id: 1, kind: 'control', resources: { memory_bytes: 33554432, pids: 4 },
+    commitment_resources: { memory_bytes: 100663296, pids: 28 } }
+  const limits = new Map([[f.configuration.instance_id, { memory_bytes: 536870912, pids: 128 }],
+    ['f'.repeat(64), { memory_bytes: 536870912, pids: 128 }]])
+  const writes: unknown[] = []; let persistenceFailure = false
+  const restore = (snapshot?: ReturnType<ExecutionResourceLedger['snapshot']>) => new ExecutionResourceLedger(
+    { memory_bytes: 536870912, pids: 128 }, limits, snapshot, [], undefined, [baseline], change => {
+      if (persistenceFailure) throw new Error('pool store failed')
+      writes.push(structuredClone(change)); return true
+    })
+  const ledger = restore(), reserved = ledger.reserveControlSlot(baseline.baseline_id, { instance_id: f.configuration.instance_id,
+    startup_id: 'e0000000-0000-4000-8000-000000000001', uid: f.configuration.account.uid, gid: f.configuration.account.gid,
+    boot_id: f.configuration.launch.parent_identity.boot_id, binding_sha256: 'a'.repeat(64) })
+  if (reserved.status !== 'reserved') throw new Error('Expected fixed control budget')
+  const lease = reserved.lease
+  if (commit) ledger.commitControlSlot(lease)
+  Object.assign(f.configuration, { pool_lease: lease }); Object.assign(f.deps, { ledger })
+  const parent = '/sys/fs/cgroup' + f.configuration.launch.parent.cgroup_path
+  f.files.set(parent + '/memory.max', String(baseline.resources.memory_bytes)); f.files.set(parent + '/pids.max', String(baseline.resources.pids))
+  f.deps.prepareParent.mockImplementation(async () => {
+    expect(f.files.get(parent + '/memory.max')).toBe(String(baseline.resources.memory_bytes))
+    expect(f.files.get(parent + '/pids.max')).toBe(String(baseline.resources.pids))
+    f.files.set(parent + '/memory.max', String(f.configuration.launch.limits.memory_bytes)); f.files.set(parent + '/pids.max', String(f.configuration.launch.limits.pids))
+    return true
+  })
+  const replace = () => {
+    ledger.releaseControlSlot(lease, 'stopped')
+    const next = ledger.reserveControlSlot(baseline.baseline_id, { instance_id: 'f'.repeat(64), uid: 62002, gid: 62002,
+      startup_id: 'e0000000-0000-4000-8000-000000000002', boot_id: lease.boot_id, binding_sha256: 'b'.repeat(64) })
+    if (next.status !== 'reserved') throw new Error('Expected replacement budget')
+    ledger.commitControlSlot(next.lease)
+    return next.lease
+  }
+  return { ...f, ledger, lease, baseline, restore, resourceWrites: writes, replace, parent,
+    failResourceWrites: () => { persistenceFailure = true } }
+}
+
+describe('Core owned by an original platform control lease', () => {
+  it('checks B before activation, B+C afterward, and uses the lease startup rather than an independent UUID', async () => {
+    const f = poolFixture(), launcher = f.make(), birth = await launcher.start()
+    expect(f.ledger.getBaseline(f.configuration.baseline_id)).toBeNull()
+    expect(birth.startup_id).toBe(f.lease.startup_id)
+    expect(f.saved().launch!.startup_id).toBe(f.lease.startup_id)
+    expect(f.calls.filter(c => c.args.includes('StartTransientUnit'))).toHaveLength(1)
+    expect(f.calls.find(c => c.args.includes('StartTransientUnit'))!.args).toContain('crabot-core-' + f.lease.startup_id.replace(/-/g, '') + '.service')
+    expect(f.deps.prepareParent).toHaveBeenCalledOnce()
+    expect(f.ledger.used()).toEqual({ memory_bytes: 134217728, pids: 32 })
+    expect(launcher.lookup(birth.instance_id)).toEqual(birth)
+  })
+
+  it('persists unknown control C before stopping, retains the entire charge, and refuses another start on the old lease', async () => {
+    const f = poolFixture(), launcher = f.make(), birth = await launcher.start(), write = f.journal.write.getMockImplementation()!
+    f.journal.write.mockImplementation(value => {
+      if (value.phase === 'stopping' || value.phase === 'idle') expect(f.ledger.snapshot().leases[0]).toMatchObject({ state: 'unknown' })
+      return write(value)
+    })
+    await launcher.stop(birth.startup_id)
+    expect(launcher.snapshot().phase).toBe('idle')
+    expect(f.ledger.snapshot().leases).toEqual([{ ...f.lease, state: 'unknown' }])
+    expect(f.ledger.used()).toEqual({ memory_bytes: 134217728, pids: 32 })
+    await expect(launcher.start()).rejects.toThrow('NOT_READY')
+    expect(f.calls.filter(c => c.args.includes('StartTransientUnit'))).toHaveLength(1)
+    expect(f.calls.filter(c => c.args[0] === 'stop')).toHaveLength(1)
+  })
+
+  it('does not start from a restored unknown idle lease or consume it as a fresh attempt', async () => {
+    const f = poolFixture(), restored = f.restore(f.ledger.snapshot())
+    Object.assign(f.deps, { ledger: restored })
+    const launcher = f.make(), before = restored.snapshot()
+    await expect(launcher.start()).rejects.toThrow('NOT_READY')
+    expect(restored.snapshot()).toEqual(before); expect(f.calls).toEqual([]); expect(f.writes).toEqual([])
+  })
+
+  it('restores only an original native birth under its held unknown peak and can stop it without releasing C', async () => {
+    const f = poolFixture(), first = f.make(), birth = await first.start(), restored = f.restore(f.ledger.snapshot())
+    Object.assign(f.deps, { ledger: restored })
+    const next = f.make()
+    expect(next.lookup(birth.instance_id)).toEqual(birth)
+    await next.stop(birth.startup_id)
+    expect(next.snapshot().phase).toBe('idle')
+    expect(restored.used()).toEqual({ memory_bytes: 134217728, pids: 32 })
+    expect(restored.snapshot().leases[0]).toMatchObject({ state: 'unknown' })
+    await expect(next.start()).rejects.toThrow('NOT_READY')
+  })
+
+  it('leaves a failed pre-dispatch start unknown without any retry or credit return', async () => {
+    const f = poolFixture(), launcher = f.make()
+    f.deps.prepareParent.mockRejectedValueOnce(new Error('original activate outcome unknown'))
+    await expect(launcher.start()).rejects.toThrow('original activate outcome unknown')
+    expect(launcher.snapshot().phase).toBe('idle')
+    expect(f.ledger.snapshot().leases[0]).toMatchObject({ state: 'unknown' })
+    expect(f.ledger.used()).toEqual({ memory_bytes: 134217728, pids: 32 })
+    await expect(launcher.start()).rejects.toThrow('NOT_READY')
+    expect(f.deps.prepareParent).toHaveBeenCalledOnce(); expect(f.calls.some(c => c.args.includes('StartTransientUnit'))).toBe(false)
+  })
+
+  it('does not touch a replacement lease after asynchronous preparation changes the original owner', async () => {
+    const f = poolFixture(), launcher = f.make()
+    let replacement: ExecutionControlPoolLease
+    f.deps.qualifyInstallation.mockImplementationOnce(async () => { await Promise.resolve(); replacement = f.replace(); return true })
+    await expect(launcher.start()).rejects.toThrow('NOT_READY')
+    expect(f.ledger.snapshot().leases).toEqual([{ ...replacement!, state: 'committed' }])
+    expect(f.writes).toEqual([]); expect(f.calls).toEqual([]); expect(f.ledger.persistenceBlocked).toBe(false)
+  })
+
+  it('refuses a late original birth write after dispatch when the trusted fixture replaces the lease', async () => {
+    const f = poolFixture(), launcher = f.make(), dispatch = vi.mocked(execFile).getMockImplementation()!
+    let replacement: ExecutionControlPoolLease
+    vi.mocked(execFile).mockImplementation(((file: string, args: string[], options: any, callback: any) => {
+      if (args.includes('StartTransientUnit')) replacement = f.replace()
+      return dispatch(file, args, options, callback)
+    }) as typeof execFile)
+    await expect(launcher.start()).rejects.toThrow('NOT_READY')
+    expect(f.writes.map(row => row.phase)).toEqual(['starting'])
+    expect(f.ledger.snapshot().leases).toEqual([{ ...replacement!, state: 'committed' }])
+    expect(f.ledger.persistenceBlocked).toBe(false)
+    expect(launcher.lookup(f.configuration.instance_id)).toBeUndefined()
+  })
+
+  it('keeps the original birth and C when the unknown-control write fails before stopping', async () => {
+    const f = poolFixture(), launcher = f.make(), birth = await launcher.start(), before = launcher.snapshot(), writes = f.writes.length
+    f.failResourceWrites()
+    await expect(launcher.stop(birth.startup_id)).rejects.toThrow('pool store failed')
+    expect(launcher.snapshot()).toEqual(before); expect(f.writes).toHaveLength(writes)
+    expect(f.ledger.persistenceBlocked).toBe(true); expect(f.ledger.used()).toEqual({ memory_bytes: 134217728, pids: 32 })
+    expect(f.calls.some(c => c.args[0] === 'stop')).toBe(false)
+    expect(launcher.lookup(birth.instance_id)).toBeUndefined()
+    expect(f.deps.diagnose).toHaveBeenLastCalledWith(expect.objectContaining({ stage: 'persist_stopping', reason: 'PERSISTENCE_FAILED' }))
+  })
+
+  it('does not write idle over another lease after an asynchronous original stop', async () => {
+    const f = poolFixture(), launcher = f.make(), birth = await launcher.start(), dispatch = vi.mocked(execFile).getMockImplementation()!
+    let replacement: ExecutionControlPoolLease
+    vi.mocked(execFile).mockImplementation(((file: string, args: string[], options: any, callback: any) => {
+      if (args[0] === 'stop') replacement = f.replace()
+      return dispatch(file, args, options, callback)
+    }) as typeof execFile)
+    await expect(launcher.stop(birth.startup_id)).rejects.toThrow('NOT_READY')
+    expect(f.writes.at(-1)!.phase).toBe('stopping'); expect(f.writes.some(row => row.phase === 'idle')).toBe(false)
+    expect(f.ledger.snapshot().leases).toEqual([{ ...replacement!, state: 'committed' }])
+    expect(f.ledger.persistenceBlocked).toBe(false)
+  })
+
+  it('cannot adopt an old Core birth using a new lease with the same account and native parent', async () => {
+    const f = poolFixture(), first = f.make(); await first.start()
+    f.ledger.releaseControlSlot(f.lease, 'stopped')
+    const next = f.ledger.reserveControlSlot(f.baseline.baseline_id, { instance_id: f.lease.instance_id, uid: f.lease.uid, gid: f.lease.gid,
+      boot_id: f.lease.boot_id, binding_sha256: f.lease.binding_sha256, startup_id: 'f0000000-0000-4000-8000-000000000003' })
+    if (next.status !== 'reserved') throw new Error('Expected replacement startup')
+    f.ledger.commitControlSlot(next.lease); Object.assign(f.configuration, { pool_lease: next.lease })
+    const calls = f.calls.length, writes = f.writes.length
+    expect(() => f.make()).toThrow('NOT_READY')
+    expect(f.calls).toHaveLength(calls); expect(f.writes).toHaveLength(writes)
+  })
+
+  it.each(['active-before-prepare', 'missing-activation'] as const)('refuses %s before attempting Node and holds the unknown charge', async mode => {
+    const f = poolFixture(), launcher = f.make()
+    if (mode === 'active-before-prepare') {
+      f.files.set(f.parent + '/memory.max', '134217728'); f.files.set(f.parent + '/pids.max', '32')
+    } else f.deps.prepareParent.mockResolvedValueOnce(true)
+    await expect(launcher.start()).rejects.toThrow('NOT_READY')
+    expect(f.calls.some(c => c.args.includes('StartTransientUnit'))).toBe(false)
+    expect(f.writes).toEqual([]); expect(f.ledger.snapshot().leases[0]).toMatchObject({ state: 'unknown' })
+    expect(f.ledger.used()).toEqual({ memory_bytes: 134217728, pids: 32 })
+  })
+
+  it.each(['reserved', 'missing', 'uid', 'gid', 'binding', 'boot', 'startup', 'pool', 'budget', 'blocked', 'missing-api', 'personal'] as const)(
+    'rejects an unqualified %s binding before any startup intent', async problem => {
+      const f = poolFixture(problem !== 'reserved')
+      const ref = (f.configuration as typeof f.configuration & { pool_lease: ExecutionControlPoolLease }).pool_lease
+      if (problem === 'missing') f.ledger.releaseControlSlot(f.lease, 'stopped')
+      if (problem === 'uid') ref.uid++
+      if (problem === 'gid') ref.gid++
+      if (problem === 'binding') ref.binding_sha256 = 'b'.repeat(64)
+      if (problem === 'boot') ref.boot_id = f.lease.startup_id
+      if (problem === 'startup') ref.startup_id = f.lease.lease_id
+      if (problem === 'pool') ref.pool_id = f.lease.lease_id
+      if (problem === 'budget') Object.assign(f.ledger, { getPoolBaseline: () => ({ ...f.baseline, commitment_resources: { ...f.baseline.commitment_resources, pids: 1 } }) })
+      if (problem === 'blocked') Object.defineProperty(f.ledger, 'persistenceBlocked', { get: () => true })
+      if (problem === 'missing-api') Object.assign(f.deps, { ledger: { getBaseline: () => null } })
+      if (problem === 'personal') { Object.assign(f.configuration, { deployment_mode: 'user' }); f.configuration.account.port_offset = 0; Object.assign(f.configuration.account, { registration_binding: 'a'.repeat(64) }) }
+      expect(() => f.make()).toThrow('NOT_READY')
+      expect(f.calls).toEqual([]); expect(f.writes).toEqual([])
+    })
+})
 
 describe('fixed root managed Core launch slot', () => {
   it('launches a registered personal binding at offset zero with the same pre-exec limits and birth proof', async () => {

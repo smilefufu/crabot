@@ -5,6 +5,7 @@ import { execFile } from 'node:child_process'
 import { isDeepStrictEqual } from 'node:util'
 import type { WorkerProcessIdentity } from 'crabot-shared'
 import type { ExecutionResourceLedger } from './execution-resource-ledger.js'
+import type { ExecutionControlPoolLease } from './execution-resource-types.js'
 import type { LinuxExecutionManagedCoreBirth, LinuxExecutionManagedCoreDiagnostic, LinuxExecutionManagedCoreLaunch, LinuxExecutionManagedCoreRecord } from './execution-managed-core-types.js'
 import type { ExecutionControllerProof } from './execution-startup-types.js'
 import { LinuxExecutionManagedCoreAuthority } from './execution-managed-core-authority.js'
@@ -20,6 +21,7 @@ interface Native {
 }
 interface Configuration {
   deployment_mode?: 'system' | 'user'
+  pool_lease?: ExecutionControlPoolLease
   baseline_id: string
   instance_id: string
   account: Account
@@ -32,6 +34,7 @@ interface Configuration {
 interface Dependencies {
   native: Native
   ledger: Pick<ExecutionResourceLedger, 'getBaseline'>
+    & Partial<Pick<ExecutionResourceLedger, 'getPoolBaseline' | 'snapshot' | 'persistenceBlocked' | 'markControlSlotUnknown'>>
   assertOwner(): void
   qualifyInstallation(): Promise<boolean>
   verifyAccount(account: Account): boolean
@@ -86,7 +89,7 @@ async function facts(unit: string, allowJob = false): Promise<Map<string, string
   return result
 }
 
-/** One fixed, already charged Core slot. The root service owns the OS lock and qualification. */
+/** One original, already charged Core slot. The root service owns the OS lock and qualification. */
 export class LinuxExecutionManagedCoreLauncher {
   private readonly configuration: Configuration
   private record: LinuxExecutionManagedCoreRecord
@@ -115,6 +118,7 @@ export class LinuxExecutionManagedCoreLauncher {
       baseline_id: c.baseline_id, instance_id: c.instance_id, uid: a.uid,
       parent: c.launch.parent, identity: c.launch.parent_identity,
     }, c.node)
+    if (c.pool_lease !== undefined && (mode !== 'system' || !this.hasBudget())) unavailable()
     dependencies.assertOwner()
   }
 
@@ -124,9 +128,8 @@ export class LinuxExecutionManagedCoreLauncher {
     let birth: LinuxExecutionManagedCoreBirth | undefined
     if (r.phase === 'running') birth = this.lookup(r.instance_id)
     else if (this.busy && r.phase === 'starting') birth = this.pendingController
-    const baseline = this.dependencies.ledger.getBaseline(r.baseline_id), limits = r.launch?.limits
     if (this.blocked || !birth || birth.startup_id !== r.launch?.startup_id || !same(birth.controller, peer)
-      || !baseline || baseline.instance_id !== r.instance_id || !limits || baseline.resources.memory_bytes !== limits.memory_bytes || baseline.resources.pids !== limits.pids
+      || !this.hasBudget()
       || this.dependencies.verifyAccount(structuredClone(this.configuration.account)) !== true) return unavailable()
     this.dependencies.assertOwner();this.parentLimits(r.launch!, false)
     const verifier = new LinuxExecutionManagedCoreAuthority(this.dependencies.native, () => birth,
@@ -142,8 +145,7 @@ export class LinuxExecutionManagedCoreLauncher {
     try {
       this.dependencies.assertOwner()
       if (this.dependencies.verifyAccount(structuredClone(this.configuration.account)) !== true) return undefined
-      const baseline = this.dependencies.ledger.getBaseline(this.record.baseline_id), limits = this.record.launch!.limits
-      if (!baseline || baseline.instance_id !== instance_id || baseline.resources.memory_bytes !== limits.memory_bytes || baseline.resources.pids !== limits.pids) return undefined
+      if (!this.hasBudget()) return undefined
       this.parentLimits(this.record.launch!, false)
       return this.record.birth ?? undefined
     } catch { return undefined }
@@ -151,6 +153,7 @@ export class LinuxExecutionManagedCoreLauncher {
 
   async start(assertCurrent: () => void = () => {}): Promise<LinuxExecutionManagedCoreBirth> {
     if (this.busy || this.blocked || this.record.phase !== 'idle') return unavailable()
+    if (this.configuration.pool_lease !== undefined && !this.hasBudget(this.record, true)) return unavailable()
     this.busy = true
     let stage: LinuxExecutionManagedCoreDiagnostic['stage'] = 'verify_installation'
     let reason: LinuxExecutionManagedCoreDiagnostic['reason'] | undefined
@@ -159,13 +162,13 @@ export class LinuxExecutionManagedCoreLauncher {
       assertCurrent()
       this.dependencies.assertOwner()
       if (await this.dependencies.qualifyInstallation() !== true) return unavailable()
-      stage = 'verify_capacity';this.dependencies.assertOwner();await this.checkCapacity(false)
+      stage = 'verify_capacity';this.dependencies.assertOwner();await this.checkCapacity(false, c.pool_lease !== undefined)
       stage = 'prepare_parent'
       if (await this.dependencies.prepareParent(this.snapshot(), structuredClone(c.launch)) !== true) return unavailable()
       stage = 'verify_capacity';this.dependencies.assertOwner();await this.checkCapacity()
       stage = 'verify_programs'
       for (const file of [c.node, c.controller_entry, c.core_entry, '/usr/bin/env']) protectedPath(file, false)
-      const startup_id = randomUUID(), launch = { ...structuredClone(c.launch), startup_id, unit: 'crabot-core-' + startup_id.replace(/-/g, '') + '.service' }
+      const startup_id = c.pool_lease?.startup_id ?? randomUUID(), launch = { ...structuredClone(c.launch), startup_id, unit: 'crabot-core-' + startup_id.replace(/-/g, '') + '.service' }
       // Do not inherit the caller or manager's environment into Node. Limits and
       // UID apply to env as well, before it execs the fixed controller.
       const a = c.account, clean = ['HOME=' + a.home, 'USER=' + a.user, 'LOGNAME=' + a.user, 'PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin',
@@ -198,6 +201,7 @@ export class LinuxExecutionManagedCoreLauncher {
       } while (true)
       reason = 'DEADLINE_EXCEEDED';return unknown()
     } catch (error) {
+      try { if (this.currentPoolLease()) this.markPoolUnknown() } catch { reason = 'PERSISTENCE_FAILED' }
       this.diagnose('start_core', stage, error, reason);throw error
     } finally { this.pendingController = undefined;this.busy = false }
   }
@@ -209,6 +213,7 @@ export class LinuxExecutionManagedCoreLauncher {
     let reason: LinuxExecutionManagedCoreDiagnostic['reason'] | undefined
     try {
       const launch = this.record.launch!, birth = this.record.birth
+      stage = 'persist_stopping';this.markPoolUnknown()
       if (this.record.phase === 'starting' || this.record.phase === 'running') {
         // Withdraw authority durably before asking the original unit to stop.
         stage = 'persist_stopping';this.save({ ...this.record, phase: 'stopping' })
@@ -257,18 +262,52 @@ export class LinuxExecutionManagedCoreLauncher {
       && missing('/sys/fs/cgroup' + birth.cgroup_path) && missing('/run/systemd/transient/' + birth.unit)
       && missing('/run/systemd/transient/' + birth.unit + '.d')
   }
-  private async checkCapacity(empty = true): Promise<void> {
-    const c = this.configuration, p = c.launch.parent, identity = c.launch.parent_identity
-    const baseline = this.dependencies.ledger.getBaseline(c.baseline_id)
-    if (this.dependencies.verifyAccount(structuredClone(c.account)) !== true || !c.account.enabled || !baseline || baseline.instance_id !== c.instance_id
-      || baseline.resources.memory_bytes !== c.launch.limits.memory_bytes || baseline.resources.pids !== c.launch.limits.pids) return unavailable()
+  private currentPoolLease(): ExecutionControlPoolLease | null {
+    const ref = this.configuration.pool_lease, ledger = this.dependencies.ledger
+    if (!ref || !['reserved', 'committed', 'unknown'].includes(ref.state) || ledger.persistenceBlocked !== false || typeof ledger.snapshot !== 'function') return null
+    const current = ledger.snapshot().leases.find(row => row.lease_id === ref.lease_id)
+    return current?.kind === 'control' && isDeepStrictEqual({ ...current, state: ref.state }, ref) ? current : null
+  }
+  private hasBudget(record = this.record, starting = false): boolean {
+    const c = this.configuration, ledger = this.dependencies.ledger
+    if (c.pool_lease === undefined) {
+      const baseline = ledger.getBaseline(c.baseline_id)
+      return !!baseline && baseline.instance_id === c.instance_id
+        && baseline.resources.memory_bytes === c.launch.limits.memory_bytes && baseline.resources.pids === c.launch.limits.pids
+    }
+    const lease = this.currentPoolLease()
+    if (!lease || typeof ledger.getPoolBaseline !== 'function' || typeof ledger.markControlSlotUnknown !== 'function') return false
+    const baseline = ledger.getPoolBaseline(c.baseline_id)
+    if (!baseline || baseline.kind !== 'control' || lease.state === 'reserved' || starting && lease.state !== 'committed'
+      || lease.instance_id !== c.instance_id || lease.uid !== c.account.uid || lease.gid !== c.account.gid || lease.boot_id !== c.launch.parent_identity.boot_id
+      || lease.baseline_id !== baseline.baseline_id || lease.pool_id !== baseline.pool_id || lease.slot_id !== baseline.slot_id
+      || record.launch && record.launch.startup_id !== lease.startup_id) return false
+    const memory = baseline.resources.memory_bytes + baseline.commitment_resources.memory_bytes,
+      pids = baseline.resources.pids + baseline.commitment_resources.pids
+    return Number.isSafeInteger(memory) && Number.isSafeInteger(pids) && memory === c.launch.limits.memory_bytes && pids === c.launch.limits.pids
+  }
+  private markPoolUnknown(): void {
+    if (this.configuration.pool_lease === undefined) return
+    const lease = this.currentPoolLease()
+    if (!lease) return unavailable()
+    if (lease.state === 'committed') {
+      if (typeof this.dependencies.ledger.markControlSlotUnknown !== 'function') return unavailable()
+      this.dependencies.ledger.markControlSlotUnknown(lease)
+    }
+  }
+  private async checkCapacity(empty = true, beforeActivation = false): Promise<void> {
+    const c = this.configuration, identity = c.launch.parent_identity
+    if (this.dependencies.verifyAccount(structuredClone(c.account)) !== true || !c.account.enabled || !this.hasBudget(this.record, true)) return unavailable()
+    const baseline = beforeActivation ? this.dependencies.ledger.getPoolBaseline?.(c.baseline_id) : null
+    if (beforeActivation && !baseline) return unavailable()
+    const p = baseline ? { ...c.launch.parent, memory_bytes: baseline.resources.memory_bytes, pids: baseline.resources.pids } : c.launch.parent
     const actual = await facts(p.parent);this.dependencies.assertOwner()
     if (actual.get('LoadState') !== 'loaded' || actual.get('Transient') !== 'yes'
       || actual.get('FragmentPath') !== '/run/systemd/transient/' + p.parent || actual.get('ControlGroup') !== p.cgroup_path
       || actual.get('InvocationID') !== identity.invocation_id) return unavailable()
     if(empty)await this.dependencies.objects?.verify('control',{parent:p,identity})
     this.dependencies.assertOwner()
-    this.parentLimits(c.launch, empty)
+    this.parentLimits({ ...c.launch, parent: p }, empty)
   }
   private parentLimits(launch: Configuration['launch'], empty: boolean): void {
     const p = launch.parent, identity = launch.parent_identity, directory = '/sys/fs/cgroup' + p.cgroup_path
@@ -345,14 +384,16 @@ export class LinuxExecutionManagedCoreLauncher {
     try {
       const code = (error as { code?: unknown } | null)?.code
       const observed = code === 'NOT_READY' || code === 'CAPACITY_WAIT' || code === 'OUTCOME_UNKNOWN' ? code : 'OPERATION_FAILED'
+      const persistenceFailed = this.blocked || this.configuration.pool_lease !== undefined && this.dependencies.ledger.persistenceBlocked === true
       const result: unknown = this.dependencies.diagnose?.({ operation, uid: this.configuration.account.uid,
         startup_id: this.record.launch?.startup_id ?? null, phase: this.record.phase, stage,
-        reason: this.blocked ? 'PERSISTENCE_FAILED' : reason ?? observed })
+        reason: persistenceFailed ? 'PERSISTENCE_FAILED' : reason ?? observed })
       if (result && typeof (result as PromiseLike<unknown>).then === 'function') void Promise.resolve(result).catch(() => {})
     } catch { /* Diagnostic failure must not replace the original protected operation result. */ }
   }
   private save(value: LinuxExecutionManagedCoreRecord): void {
     this.dependencies.assertOwner()
+    if (this.configuration.pool_lease !== undefined && !this.hasBudget(value)) return unavailable()
     try { this.journal.write(value);this.record = value }
     catch { this.blocked = true;return unknown() }
   }
