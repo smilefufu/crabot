@@ -66,7 +66,7 @@ export function parseExecutionControlRequest(value: unknown): ExecutionControlRe
       const { version, id, generation, method, ...creation } = input
       return { version, id, generation, method, ...parseExecutionDomainCreation(creation) }
     }
-    case 'get_domain': case 'stop_domain':
+    case 'get_domain': case 'stop_domain': case 'retire_domain':
       fields = ['domain_id']
       if (!controlId(input.domain_id)) return invalid()
       break

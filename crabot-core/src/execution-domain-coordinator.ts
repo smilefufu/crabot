@@ -25,6 +25,11 @@ export interface ExecutionDomainBackend {
   read(context: ExecutionControlContext, record: ExecutionDomainRecord, offset: number, max_bytes: number): Promise<ExecutionControlOutput>
   retire(record: ExecutionDomainRecord): Promise<void>
 }
+/** Trusted metadata inventory only. Pending entries are original durable GC intents. */
+export interface ExecutionDomainRecordCapacity {
+  per_instance: number
+  pending(instance_id: string): ReadonlyArray<Pick<ExecutionDomainRecord,'domain_id'|'owner'>>
+}
 interface Creation {
   instance_id: string
   codex_worker?: string
@@ -43,11 +48,18 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
   private readonly stopping=new Map<string,Promise<ExecutionDomainRecord>>()
   private readonly instanceStops=new Map<string,Promise<void>>()
   private admissionSuspended=false
+  private readonly recordCapacity?:ExecutionDomainRecordCapacity
 
   constructor(private readonly ledger: ExecutionResourceLedger & { readonly persistenceBlocked: boolean }, private readonly domains: ExecutionDomainRegistry,
     private readonly admission: ExecutionResourceAdmission, private readonly backend: ExecutionDomainBackend,
-    private readonly checkPolicy:(context:ExecutionControlContext)=>Promise<Omit<ExecutionControlStatus,'owner'>>, private readonly waitMs:number) {
+    private readonly checkPolicy:(context:ExecutionControlContext)=>Promise<Omit<ExecutionControlStatus,'owner'>>, private readonly waitMs:number,
+    recordCapacity?:ExecutionDomainRecordCapacity) {
     if(!Number.isSafeInteger(waitMs)||waitMs<1||waitMs>2147483647)throw new Error('Finite domain admission wait required')
+    if(recordCapacity) {
+      const limit=recordCapacity.per_instance
+      if(!Number.isSafeInteger(limit)||limit<2||limit>128||limit%2||typeof recordCapacity.pending!=='function')throw new Error('Finite domain record capacity required')
+      this.recordCapacity={per_instance:limit,pending:instance=>recordCapacity.pending(instance)}
+    }
   }
 
   async status(context:ExecutionControlContext):Promise<Omit<ExecutionControlStatus,'owner'>> {
@@ -72,9 +84,8 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
     this.current(context)
     if(this.instanceStops.has(context.owner.instance_id))throw new ExecutionControlError('NOT_READY')
     const identity=key(context.owner.instance_id,context.owner.runtime_id,request.execution_id)
-    if(this.creating.has(identity)||await this.findExecution(context,request.execution_id))throw new ExecutionControlError('OUTCOME_UNKNOWN')
-    // Recheck after the Promise turn: another connection may have claimed this execution.
-    if(this.creating.has(identity))throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    if(this.creating.has(identity)||this.domains.snapshot().domains.some(record=>record.owner.instance_id===context.owner.instance_id
+      &&record.owner.runtime_id===context.owner.runtime_id&&record.execution_id===request.execution_id))throw new ExecutionControlError('OUTCOME_UNKNOWN')
     const instance = context.owner.instance_id
     const worker = request.profile_id === 'worker-codex-v1' ? request.task_workspace?.worker_id : undefined
     if (request.profile_id === 'worker-codex-v1' && !worker) throw new ExecutionControlError('INVALID_REQUEST')
@@ -86,6 +97,7 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
         || this.ledger.snapshot().commitments.some(record => record.owner.instance_id === instance
           && record.execution_id.startsWith(prefix))) throw new ExecutionControlError('CAPACITY_WAIT')
     }
+    this.assertRecordCapacity(instance)
     let finish!:()=>void
     const creation:Creation={instance_id:instance,codex_worker:worker,abort:new AbortController(),dispatched:false,settled:new Promise(resolve=>{finish=resolve}),finish:()=>finish()}
     this.creating.set(identity,creation)
@@ -258,6 +270,18 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
       await this.backend.retire(released)
       return released
     }catch{throw new ExecutionControlError('OUTCOME_UNKNOWN')}
+  }
+
+  private assertRecordCapacity(instance:string):void {
+    if(!this.recordCapacity)return
+    const ids=new Set(this.domains.snapshot().domains.filter(record=>record.owner.instance_id===instance).map(record=>record.domain_id))
+    for(const record of this.recordCapacity.pending(instance))if(record.owner.instance_id===instance)ids.add(record.domain_id)
+    let anonymous=0
+    for(const creation of this.creating.values())if(creation.instance_id===instance) {
+      if(creation.record)ids.add(creation.record.domain_id)
+      else anonymous++
+    }
+    if(ids.size+anonymous>=this.recordCapacity.per_instance)throw new ExecutionControlError('CAPACITY_WAIT')
   }
 
   private lookup(id:string):ExecutionDomainRecord|null {return this.domains.snapshot().domains.find(record=>record.domain_id===id)??null}

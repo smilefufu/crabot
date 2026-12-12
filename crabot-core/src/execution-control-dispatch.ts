@@ -17,6 +17,7 @@ export interface ExecutionControlOperations {
   findDomain(domain_id: string): Promise<ExecutionDomainRecord | null>
   findExecution(context: ExecutionControlContext, execution_id: string): Promise<ExecutionDomainRecord | null>
   stop(context: ExecutionControlContext, record: ExecutionDomainRecord): Promise<ExecutionDomainRecord>
+  retire?(context: ExecutionControlContext, domain_id: string): Promise<void>
   write(context: ExecutionControlContext, record: ExecutionDomainRecord, data: Buffer): Promise<void>
   read(context: ExecutionControlContext, record: ExecutionDomainRecord, offset: number, max_bytes: number): Promise<ExecutionControlOutput>
   unknown(context: ExecutionControlContext, request: ExecutionControlRequest): void
@@ -51,6 +52,19 @@ export class ExecutionControlDispatch {
       if (this.writers.has(record.domain_id)) throw new ExecutionControlError('OUTCOME_UNKNOWN')
       this.writers.set(record.domain_id,{connection:context.connection_id,sequence:0,busy:false})
       return result
+    }
+    if (request.method === 'retire_domain') {
+      if (!this.operations.retire) throw new ExecutionControlError('NOT_READY')
+      const original = await this.operations.findDomain(request.domain_id)
+      this.current(context)
+      if (original) {
+        if (original.owner?.instance_id !== context.owner.instance_id || original.owner.runtime_id !== context.owner.runtime_id) return unauthorized()
+        if (original.state !== 'stopped') throw new ExecutionControlError('NOT_READY')
+      }
+      // An absent row can only be resumed by the trusted owner of its original durable GC intent.
+      await this.operations.retire(context,request.domain_id)
+      this.current(context)
+      return null
     }
     const record = request.method === 'inspect_execution'
       ? await this.operations.findExecution(context,request.execution_id)

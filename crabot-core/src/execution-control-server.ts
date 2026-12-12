@@ -21,7 +21,7 @@ export interface ExecutionControlLimits {
   requestsPerUidSecond: number
 }
 interface UidUsage { connections: number; active: number; requests: number }
-const mutation = (request: ExecutionControlRequest) => ['create_domain','stop_domain','write_input'].includes(request.method)
+const mutation = (request: ExecutionControlRequest) => ['create_domain','stop_domain','retire_domain','write_input'].includes(request.method)
 const limitKeys:ReadonlyArray<keyof ExecutionControlLimits>=['connections','connectionsPerUid','inFlight','inFlightPerUid','inFlightPerConnection',
   'frameBytes','pendingBytes','requestMs','idleMs','requestsPerSecond','requestsPerUidSecond']
 

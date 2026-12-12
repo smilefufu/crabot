@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
-import { ExecutionDomainCoordinator, type ExecutionDomainBackend } from './execution-domain-coordinator.js'
+import { ExecutionDomainCoordinator, type ExecutionDomainBackend, type ExecutionDomainRecordCapacity } from './execution-domain-coordinator.js'
 import { DurableExecutionResourceLedger } from './durable-execution-resource-ledger.js'
 import { DurableExecutionDomainRegistry } from './durable-execution-domain-registry.js'
 import { ExecutionResourceAdmission } from './execution-resource-admission.js'
@@ -13,7 +13,7 @@ import type { ExecutionDomainEvidence, ExecutionDomainRecord } from './execution
 const roots:string[]=[],admissions:ExecutionResourceAdmission[]=[]
 afterEach(()=>{vi.restoreAllMocks();for(const admission of admissions.splice(0))admission.close();for(const directory of roots.splice(0))fs.rmSync(directory,{recursive:true,force:true})})
 const proof=(record:ExecutionDomainRecord,state:'running'|'stopped'='running'):ExecutionDomainEvidence=>({...record,state,creation_settled:true,ownership_verified:true,isolation_verified:true,resource_limits_verified:true,resources_reclaimed:state==='stopped',resource_floor:null})
-function fixture() {
+function fixture(recordCapacity?:ExecutionDomainRecordCapacity) {
   const directory=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'crabot-domain-coordinator-')));roots.push(directory);fs.chmodSync(directory,0o700)
   DurableExecutionResourceLedger.initialize(directory);DurableExecutionDomainRegistry.initialize(directory)
   const ledger=new DurableExecutionResourceLedger(directory,{memory_bytes:1000,pids:10},new Map([['a',{memory_bytes:1000,pids:10}],['b',{memory_bytes:1000,pids:10}]]),32768)
@@ -28,11 +28,86 @@ function fixture() {
     stop:vi.fn(async record=>proof(record,'stopped')),prepareResourceReturn:vi.fn(async record=>proof(record,'stopped')),
     write:vi.fn(async()=>{}),read:vi.fn(async()=>({chunks:[],next_offset:0,eof:false,exit_code:null})),retire:vi.fn(async()=>{})}
   const policy=vi.fn(async()=>({state:'ready' as const,reason_codes:[]}))
-  const coordinator=new ExecutionDomainCoordinator(ledger,domains,admission,backend,policy,5000)
+  const coordinator=new ExecutionDomainCoordinator(ledger,domains,admission,backend,policy,5000,recordCapacity)
   return {directory,ledger,domains,admission,context,request,backend,policy,coordinator,create,releasePreparation,expire:()=>{current=false}}
 }
 
 describe.skipIf(process.platform==='win32')('durable real-backend dispatch ordering',()=>{
+  it('isolates stopped-record accumulation before resource or backend preparation',async()=>{
+    const f=fixture({per_instance:4,pending:()=>[]})
+    for(let i=0;i<4;i++) {
+      const domain=await f.coordinator.create(f.context,{...f.request,execution_id:'finished-'+i})
+      await f.coordinator.stop(f.context,domain)
+    }
+    expect(f.ledger.snapshot().commitments).toEqual([])
+    await expect(f.coordinator.create(f.context,{...f.request,execution_id:'fifth'})).rejects.toThrow('CAPACITY_WAIT')
+    expect(f.backend.prepare).toHaveBeenCalledTimes(4)
+    const sibling={...f.context,uid:62002,owner:{instance_id:'b',runtime_id:'two'},connection_id:'sibling'}
+    await expect(f.coordinator.create(sibling,{...f.request,execution_id:'sibling-work'})).resolves.toMatchObject({state:'ready',owner:sibling.owner})
+    expect(f.domains.persistenceBlocked).toBe(false);expect(f.ledger.persistenceBlocked).toBe(false)
+  })
+
+  it('reserves anonymous creation records before the first asynchronous turn',async()=>{
+    const f=fixture({per_instance:4,pending:()=>[]})
+    const pending=Array.from({length:4},(_,i)=>f.coordinator.create(f.context,{...f.request,execution_id:'parallel-'+i}))
+    const completed=Promise.allSettled(pending)
+    const denied=expect(f.coordinator.create(f.context,{...f.request,execution_id:'parallel-fifth'})).rejects.toThrow('CAPACITY_WAIT')
+    f.expire();await denied
+    const results=await completed
+    expect(results.every(result=>result.status==='rejected')).toBe(true)
+    expect(f.backend.prepare).not.toHaveBeenCalled();expect(f.ledger.snapshot().commitments).toEqual([])
+  })
+
+  it('counts pending retirement and domain rows once while keeping other instances independent',async()=>{
+    const pending:Array<Pick<ExecutionDomainRecord,'domain_id'|'owner'>>=[]
+    const f=fixture({per_instance:4,pending:()=>pending})
+    for(let i=0;i<3;i++) {
+      const domain=await f.coordinator.create(f.context,{...f.request,execution_id:'old-'+i})
+      await f.coordinator.stop(f.context,domain);pending.splice(0,pending.length,domain)
+    }
+    pending.push({domain_id:'sibling-pending',owner:{instance_id:'b',runtime_id:'two'}})
+    const fourth=await f.coordinator.create(f.context,{...f.request,execution_id:'fourth'});await f.coordinator.stop(f.context,fourth)
+    await expect(f.coordinator.create(f.context,{...f.request,execution_id:'fifth'})).rejects.toThrow('CAPACITY_WAIT')
+    expect(f.backend.prepare).toHaveBeenCalledTimes(4)
+  })
+
+  it('keeps a retirement whose SQL row is gone charged until its unique files and intent are complete',async()=>{
+    const pending=[{domain_id:'pending-original',owner:{instance_id:'a',runtime_id:'one'}}]
+    const f=fixture({per_instance:4,pending:()=>pending})
+    for(let i=0;i<3;i++) {
+      const domain=await f.coordinator.create(f.context,{...f.request,execution_id:'stopped-'+i})
+      await f.coordinator.stop(f.context,domain)
+    }
+    await expect(f.coordinator.create(f.context,f.request)).rejects.toThrow('CAPACITY_WAIT')
+    expect(f.backend.prepare).toHaveBeenCalledTimes(3);expect(f.ledger.snapshot().commitments).toEqual([])
+    pending.pop()
+    await expect(f.coordinator.create(f.context,f.request)).resolves.toMatchObject({state:'ready'})
+  })
+
+  it('returns an undispatched creation reservation after a failed preparation',async()=>{
+    const f=fixture({per_instance:4,pending:()=>[]}),prepare=vi.mocked(f.backend.prepare).getMockImplementation()!
+    vi.mocked(f.backend.prepare).mockRejectedValue(new Error('fixture preparation refused before any effects'))
+    const results=await Promise.allSettled(Array.from({length:4},(_,i)=>f.coordinator.create(f.context,{...f.request,execution_id:'failed-'+i})))
+    expect(results.every(result=>result.status==='rejected')).toBe(true)
+    vi.mocked(f.backend.prepare).mockImplementation(prepare)
+    await expect(f.coordinator.create(f.context,f.request)).resolves.toMatchObject({state:'ready'})
+  })
+
+  it('does not let one instance metadata observation failure block a healthy sibling',async()=>{
+    const pending=vi.fn((instance:string)=>{if(instance==='a')throw new Error('fixture original intent is unreadable');return []})
+    const f=fixture({per_instance:4,pending})
+    await expect(f.coordinator.create(f.context,f.request)).rejects.toThrow('fixture original intent is unreadable')
+    expect(f.backend.prepare).not.toHaveBeenCalled()
+    const sibling={...f.context,uid:62002,owner:{instance_id:'b',runtime_id:'two'},connection_id:'sibling'}
+    await expect(f.coordinator.create(sibling,{...f.request,execution_id:'sibling'})).resolves.toMatchObject({state:'ready',owner:sibling.owner})
+    expect(pending.mock.calls.map(([instance])=>instance)).toEqual(['a','b'])
+    expect(f.domains.persistenceBlocked).toBe(false);expect(f.ledger.persistenceBlocked).toBe(false)
+  })
+
+  it.each([0,1,3,129,NaN])('rejects an invalid trusted record capacity %s',per_instance=>{
+    expect(()=>fixture({per_instance,pending:()=>[]})).toThrow('Finite domain record capacity required')
+  })
+
   it('reserves through the original prepared Root capability while preserving domain owner and dispatch order',async()=>{
     const f=fixture(),reserve=f.ledger.reserve.bind(f.ledger),prepare=vi.mocked(f.backend.prepare).getMockImplementation()!
     const original=vi.fn(reserve)

@@ -123,6 +123,24 @@ describe('execution control sessions',()=>{
     expect(second.replies()[1].result.state).toBe('not_ready')
     expect(f.operations.unknown).toHaveBeenCalledTimes(1)
   })
+  it('charges timed-out metadata confirmation without stopping or replaying business',async()=>{
+    vi.useFakeTimers()
+    const f=fixture({inFlightPerUid:1}),first=f.socket();let finish!:()=>void
+    const retire=vi.fn(()=>new Promise<void>(resolve=>{finish=resolve}))
+    vi.mocked(f.operations.findDomain).mockResolvedValueOnce(null)
+    Object.assign(f.operations,{retire})
+    first.request({...base,method:'retire_domain',domain_id:'domain-a'});await settle()
+    await vi.advanceTimersByTimeAsync(41)
+    expect(first.replies()).toEqual([{version:1,id:1,ok:false,error:{code:'OUTCOME_UNKNOWN'}}])
+    expect(f.operations.unknown).toHaveBeenCalledTimes(1)
+    first.destroy();const second=f.socket();second.request(base);await settle()
+    expect(second.replies()[0].error.code).toBe('CAPACITY_WAIT')
+    finish();await settle()
+    second.request({...base,id:2});await settle()
+    expect(second.replies()[1].result.state).toBe('not_ready')
+    expect(f.operations.create).not.toHaveBeenCalled();expect(f.operations.stop).not.toHaveBeenCalled()
+    expect(retire).toHaveBeenCalledTimes(1)
+  })
   it('does not dispatch after managed birth is revoked during an admission wait',async()=>{
     const f=fixture(),socket=f.socket();let finish!:()=>void
     vi.mocked(f.operations.assertWorkAllowed).mockImplementationOnce(()=>new Promise<void>(resolve=>{finish=resolve}))

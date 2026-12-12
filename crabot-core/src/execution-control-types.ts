@@ -4,7 +4,7 @@ import type { ExecutionWorkerRuntimeBinding } from 'crabot-shared/dist/execution
 import type { ExecutionResourceOwner } from './execution-resource-types.js'
 import type { ExecutionDomainRecord } from './execution-domain-types.js'
 
-export type ExecutionControlMethod = 'get_status' | 'create_domain' | 'get_domain' | 'inspect_execution' | 'stop_domain' | 'write_input' | 'read_output'
+export type ExecutionControlMethod = 'get_status' | 'create_domain' | 'get_domain' | 'inspect_execution' | 'stop_domain' | 'retire_domain' | 'write_input' | 'read_output'
 export type ExecutionControlErrorCode = 'INVALID_REQUEST' | 'UNAUTHORIZED' | 'STALE_INSTANCE' | 'NOT_READY' | 'CAPACITY_WAIT' | 'OUTCOME_UNKNOWN' | 'SERVICE_UNAVAILABLE'
 export type { ExecutionControlReasonCode } from 'crabot-shared'
 export type { ExecutionTaskWorkspaceBinding } from 'crabot-shared'
@@ -30,6 +30,10 @@ export interface ExecutionControlDomainRequest extends ExecutionControlRequestBa
   method: 'get_domain' | 'stop_domain'
   domain_id: string
 }
+export interface ExecutionControlRetireRequest extends ExecutionControlRequestBase {
+  method: 'retire_domain'
+  domain_id: string
+}
 export interface ExecutionControlInspectRequest extends ExecutionControlRequestBase {
   method: 'inspect_execution'
   execution_id: string
@@ -46,7 +50,7 @@ export interface ExecutionControlReadRequest extends ExecutionControlRequestBase
   offset: number
   max_bytes: number
 }
-export type ExecutionControlRequest = ExecutionControlStatusRequest | ExecutionControlCreateRequest | ExecutionControlDomainRequest | ExecutionControlInspectRequest | ExecutionControlWriteRequest | ExecutionControlReadRequest
+export type ExecutionControlRequest = ExecutionControlStatusRequest | ExecutionControlCreateRequest | ExecutionControlDomainRequest | ExecutionControlRetireRequest | ExecutionControlInspectRequest | ExecutionControlWriteRequest | ExecutionControlReadRequest
 
 export interface ExecutionControlStatus {
   owner: ExecutionResourceOwner

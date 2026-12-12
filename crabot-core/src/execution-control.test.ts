@@ -39,7 +39,7 @@ describe('restricted execution protocol',()=>{
   it('accepts only the documented methods and references',()=>{
     for(const input of [
       {method:'get_status'},{method:'create_domain',execution_id:'e',profile_id:'browser',workspace_id:'default'},
-      {method:'get_domain',domain_id:'d'},{method:'stop_domain',domain_id:'d'}, {method:'inspect_execution',execution_id:'e'},
+      {method:'get_domain',domain_id:'d'},{method:'stop_domain',domain_id:'d'},{method:'retire_domain',domain_id:'d'}, {method:'inspect_execution',execution_id:'e'},
       {method:'write_input',domain_id:'d',input_sequence:1,data_base64:'eA=='},{method:'read_output',domain_id:'d',offset:0,max_bytes:32768},
     ])expect(parseExecutionControlRequest({...base,...input})).toEqual({...base,...input})
   })
@@ -51,6 +51,9 @@ describe('restricted execution protocol',()=>{
     {method:'write_input',domain_id:'d',input_sequence:1,data_base64:'eB=='},
     {method:'read_output',domain_id:'d',offset:Number.MAX_SAFE_INTEGER+1,max_bytes:1},
     {method:'read_output',domain_id:'d',offset:0,max_bytes:32769},
+    {method:'retire_domain',domain_id:'d',owner:'62002'},
+    {method:'retire_domain',domain_id:'../other'},
+    {method:'retire_domain',domain_id:'d',stopped:true},
   ])('rejects forged or unbounded fields without echoing data %#',input=>{
     expect(()=>parseExecutionControlRequest({...base,...input})).toThrow('INVALID_REQUEST')
   })
@@ -86,6 +89,66 @@ describe('restricted execution protocol',()=>{
     ]) {
       expect(() => parseExecutionControlRequest({ ...create, task_workspace: { ...original, ...overrides } })).toThrow('INVALID_REQUEST')
     }
+  })
+})
+
+describe('consumed-domain metadata confirmation',()=>{
+  const request = () => parseExecutionControlRequest({...base,method:'retire_domain',domain_id:'domain-a'})
+  const stopped = (f:ReturnType<typeof dispatchFixture>):ExecutionDomainRecord => ({...f.record,state:'stopped',stop_requested:true})
+
+  it('requires the independently qualified retirement implementation',async()=>{
+    const f=dispatchFixture();f.setRecord(stopped(f))
+    await expect(f.dispatch.call(f.context,request())).rejects.toThrow('NOT_READY')
+    expect(f.operations.stop).not.toHaveBeenCalled()
+  })
+  it('consumes only the current stopped domain and returns no business proof',async()=>{
+    const f=dispatchFixture(),retire=vi.fn(async()=>{});f.setRecord(stopped(f))
+    Object.assign(f.operations,{retire})
+    await expect(f.dispatch.call(f.context,request())).resolves.toBeNull()
+    expect(retire).toHaveBeenCalledWith(f.context,'domain-a')
+    expect(f.operations.assertWorkAllowed).not.toHaveBeenCalled()
+    expect(f.operations.stop).not.toHaveBeenCalled()
+  })
+  it.each(['foreign','prior','active'])('rejects %s records before metadata effects',async mode=>{
+    const f=dispatchFixture(),retire=vi.fn(async()=>{}),record=stopped(f)
+    if(mode==='foreign')record.owner={...record.owner,instance_id:'other-instance'}
+    if(mode==='prior')record.owner={...record.owner,runtime_id:'old-runtime'}
+    if(mode==='active')record.state='ready'
+    f.setRecord(record);Object.assign(f.operations,{retire})
+    await expect(f.dispatch.call(f.context,request())).rejects.toThrow(mode==='active'?'NOT_READY':'UNAUTHORIZED')
+    expect(retire).not.toHaveBeenCalled();expect(f.operations.stop).not.toHaveBeenCalled()
+  })
+  it('lets the trusted retirement owner resume an original intent after its SQL row was deleted',async()=>{
+    const f=dispatchFixture(),retire=vi.fn(async()=>{})
+    vi.mocked(f.operations.findDomain).mockResolvedValueOnce(null);Object.assign(f.operations,{retire})
+    await expect(f.dispatch.call(f.context,request())).resolves.toBeNull()
+    expect(retire).toHaveBeenCalledWith(f.context,'domain-a')
+  })
+  it('does not turn an unknown handle into a successful acknowledgement',async()=>{
+    const f=dispatchFixture(),retire=vi.fn(async()=>{throw new ExecutionControlError('UNAUTHORIZED')})
+    vi.mocked(f.operations.findDomain).mockResolvedValueOnce(null);Object.assign(f.operations,{retire})
+    await expect(f.dispatch.call(f.context,request())).rejects.toThrow('UNAUTHORIZED')
+    expect(f.operations.create).not.toHaveBeenCalled();expect(f.operations.stop).not.toHaveBeenCalled()
+  })
+  it('rechecks the original peer after lookup before metadata effects',async()=>{
+    const f=dispatchFixture(),retire=vi.fn(async()=>{})
+    vi.mocked(f.operations.findDomain).mockImplementationOnce(async()=>{f.expire();return stopped(f)})
+    Object.assign(f.operations,{retire})
+    await expect(f.dispatch.call(f.context,request())).rejects.toThrow('STALE_INSTANCE')
+    expect(retire).not.toHaveBeenCalled()
+  })
+  it('preserves a confirmed stop when metadata confirmation fails',async()=>{
+    const f=dispatchFixture(),retire=vi.fn(async()=>{throw new ExecutionControlError('NOT_READY')})
+    f.setRecord(stopped(f));Object.assign(f.operations,{retire})
+    await expect(f.dispatch.call(f.context,request())).rejects.toThrow('NOT_READY')
+    expect(f.operations.stop).not.toHaveBeenCalled()
+    await expect(f.dispatch.call(f.context,{...base,method:'get_domain',domain_id:'domain-a'})).resolves.toMatchObject({state:'stopped'})
+  })
+  it('does not acknowledge metadata completion to an expired original peer',async()=>{
+    const f=dispatchFixture(),retire=vi.fn(async()=>{f.expire()});f.setRecord(stopped(f))
+    Object.assign(f.operations,{retire})
+    await expect(f.dispatch.call(f.context,request())).rejects.toThrow('STALE_INSTANCE')
+    expect(retire).toHaveBeenCalledTimes(1);expect(f.operations.stop).not.toHaveBeenCalled()
   })
 })
 
