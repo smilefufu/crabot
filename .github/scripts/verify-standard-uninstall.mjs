@@ -216,6 +216,10 @@ async function firstUse(root, { background = true, ready = false } = {}) {
   }, 900000)
   return { gui, own, dataDir: own.dataDir, id: own.record.installation_id }
 }
+// Removing a scenario's installation is cleanup, not evidence: it is bounded, and
+// what cannot go in time is left to the runner, which is thrown away anyway.
+// The last run before this spent 97 minutes retrying an installation tree.
+const discard = directory => hard(fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }), 300000)
 // An application that stays after the handoff holds the whole scenario: say so,
 // with what it printed and what is still on screen, instead of waiting forever.
 async function applicationExit(gui) {
@@ -370,7 +374,7 @@ async function menuKeepDataAndReinstall() {
         system_entry_removed: true, shortcuts_removed: true, removal_program_self_removed: true, retained_reinstall_same_installation: true,
         retained_data_readable_after_reinstall: true, reinstalled_command_healthy: true }
     } finally { await ui.stop() }
-  } finally { await settle(root, dataDir, gui); await fs.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 }) }
+  } finally { await settle(root, dataDir, gui); await discard(root) }
 }
 
 async function removalProgramEntry(deleteData) {
@@ -419,7 +423,7 @@ async function removalProgramEntry(deleteData) {
         raised_exit_code: raisedCode, handoff_scope_verified: true, program_files_removed: true, application_data_retained: true,
         workspace_results_retained: true, system_entry_removed: true, shortcuts_removed: true, removal_program_self_removed: true }
     } finally { await ui.stop() }
-  } finally { await settle(root, dataDir, gui); await fs.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 }) }
+  } finally { await settle(root, dataDir, gui); await discard(root) }
 }
 
 async function interruptedResume() {
@@ -471,7 +475,7 @@ async function interruptedResume() {
           workspace_results_retained: true, system_entry_removed: true, shortcuts_removed: true, removal_program_self_removed: true }
       } finally { await again.stop() }
     } finally { await ui.stop() }
-  } finally { await settle(root, dataDir, gui); await fs.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 }) }
+  } finally { await settle(root, dataDir, gui); await discard(root) }
 }
 
 async function unconfirmedStopThenOccupiedFile() {
@@ -543,7 +547,7 @@ async function unconfirmedStopThenOccupiedFile() {
     if (blocker && blocker.exitCode === null) { blocker.kill('SIGKILL'); await once(blocker, 'exit').catch(() => {}) }
     if (held) await held.stop()
     await settle(root, dataDir, gui)
-    await fs.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 })
+    await discard(root)
   }
 }
 
@@ -621,17 +625,22 @@ try {
   await run('interrupted resume', interruptedResume)
   await run('unconfirmed stop and occupied file', unconfirmedStopThenOccupiedFile)
 } finally {
-  stage('cleanup')
-  await cleanOsEntries().catch(error => console.error('CRABOT_STANDARD_UNINSTALL_CLEANUP ' + error.message))
-  await fs.rm(temporary, { recursive: true, force: true, maxRetries: 30, retryDelay: 200 }).catch(error => console.error('CRABOT_STANDARD_UNINSTALL_CLEANUP ' + error.message))
-  await fs.mkdir(path.join(repository, '.desktop-build'), { recursive: true })
+  // The result is written and said before anything is cleaned up: cleaning is
+  // bounded too, and it must not be able to hold back the result. The run
+  // before this lost its summary to a cleanup that never ended.
   const failed = results.filter(result => result.failed), skipped = results.filter(result => result.skipped)
   const report = { platform: process.platform, arch: process.arch, real_offline_installer: true, real_removal_program: true,
     native_input_substituted: true, scenarios: results, failed: failed.length, skipped: skipped.length,
     manual_windows_account_verified: false, graphical_login_session_verified: false }
+  await fs.mkdir(path.join(repository, '.desktop-build'), { recursive: true })
   await fs.writeFile(path.join(repository, '.desktop-build/standard-uninstall.json'), JSON.stringify(report) + '\n')
   console.log('CRABOT_STANDARD_UNINSTALL ' + JSON.stringify(report))
   // A scenario that could not be driven is a scenario that was not verified:
   // the application menu is how users reach removal, so it may not go green.
   if (failed.length || skipped.length) process.exitCode = 1
+  stage('cleanup')
+  await hard(cleanOsEntries(), 600000)
+  await discard(temporary)
+  // Nothing started here may keep the step alive once the result is out.
+  process.exit(process.exitCode ?? 0)
 }
