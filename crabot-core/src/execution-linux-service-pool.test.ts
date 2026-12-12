@@ -11,6 +11,8 @@ import type { ExecutionControlDispatch } from './execution-control-dispatch.js'
 import { installedExecutionPoolAccountPlan } from './execution-installed-pool-accounts.js'
 import { executionAccountBinding } from './execution-account-binding.js'
 import type { LinuxExecutionInstalledProfile } from './execution-installed-profile.js'
+import { LinuxExecutionManagedCoreLauncher } from './execution-managed-core-launcher.js'
+import type { LinuxExecutionWorkPool } from './execution-linux-work-pool.js'
 
 // Real SQL, both pool owners, launcher record validation and startup/coordinator.
 // Root/file ownership, NSS, network, Native park and unused backend/sockets are seams.
@@ -92,6 +94,41 @@ function fixture(controlCount=1){
 }
 
 describe.skipIf(process.platform==='win32')('actual Root pool composition with explicit OS/backend seams',()=>{
+  it.each(['committed','unknown','unverified_core','changed_tuple','old_work'] as const)('after Root reopens, admits new work only with original committed SQL and a current Core: %s',async scenario=>{
+    const f=fixture(),first=await f.open(),initial=captured.resources.mock.calls.at(-1)![6] as LinuxExecutionWorkPool
+    const ledger=(initial as any).ledger as import('./sqlite-execution-resource-ledger.js').SqliteExecutionResourceLedger
+    const reserved=ledger.reserveControlSlot(f.positions[0].baseline.baseline_id,{instance_id:f.instance(1),uid:62001,gid:62001,
+      boot_id:f.positions[0].identity.boot_id,binding_sha256:executionAccountBinding(f.accounts[0]),startup_id:uuid(88)})
+    if(reserved.status!=='reserved')throw new Error('test control reservation failed')
+    const original=ledger.commitControlSlot(reserved.lease)
+    if(scenario==='unknown')ledger.markControlSlotUnknown(original)
+    if(scenario==='old_work'){
+      const work=ledger.reserveWorkSlot(f.positions[1].baseline.baseline_id,{owner:{instance_id:f.instance(1),runtime_id:'original-runtime'},
+        execution_id:'explicit-new-work',domain_id:uuid(89),uid:62001,gid:62001,boot_id:f.positions[1].identity.boot_id,binding_sha256:executionAccountBinding(f.accounts[0])})
+      if(work.status!=='reserved')throw new Error('test original work reservation failed')
+    }
+    await first.close()
+    // Actual SQL reopen/lease restoration; current Core snapshot/Native proof are explicit seams.
+    vi.spyOn(LinuxExecutionManagedCoreLauncher.prototype,'snapshot').mockReturnValue({version:1,baseline_id:original.baseline_id,instance_id:original.instance_id,uid:62001,
+      phase:'running',launch:{startup_id:original.startup_id},birth:null} as ReturnType<LinuxExecutionManagedCoreLauncher['snapshot']>)
+    vi.spyOn(LinuxExecutionManagedCoreLauncher.prototype,'lookup').mockReturnValue(scenario==='unverified_core'?undefined:{} as NonNullable<ReturnType<LinuxExecutionManagedCoreLauncher['lookup']>>)
+    const service=await f.open(),pool=captured.resources.mock.calls.at(-1)![6] as LinuxExecutionWorkPool
+    try{
+      expect((pool as any).ledger.snapshot().leases[0].state).toBe('unknown')
+      if(scenario==='changed_tuple')f.mutateCurrent(store=>{const row=store.read('pool_lease',original.lease_id)!;store.commit([
+        {kind:'pool_lease',key:row.lease_id,before:row,after:{...row,binding_sha256:'c'.repeat(64)}},
+      ])})
+      const reserve=()=>pool.reserve({instance_id:f.instance(1),runtime_id:'original-runtime'},'explicit-new-work',{memory_bytes:mib,pids:1})
+      if(scenario==='committed'){
+        expect(reserve()).toMatchObject({status:'reserved'});expect(f.rows('domain')).toHaveLength(1)
+        expect(f.rows('pool_lease').find(row=>row.kind==='control')).toEqual(original)
+        expect((pool as any).ledger.snapshot().leases.find((row:any)=>row.kind==='control').state).toBe('unknown')
+      }else if(scenario==='old_work'){
+        const before=f.rows('pool_lease');expect(reserve).toThrow();expect(f.rows('domain')).toHaveLength(1);expect(f.rows('pool_lease')).toEqual(before)
+      }else{expect(reserve).toThrow('STALE_INSTANCE');expect(f.rows('domain')).toEqual([]);expect(f.rows('pool_lease')).toHaveLength(1)}
+    }finally{await service.close()}
+  })
+
   it('requires account preparation dependencies and never accepts them in a non-pool assembly',async()=>{
     const f=fixture(),original=f.dependencies.poolAccounts
     delete f.dependencies.poolAccounts

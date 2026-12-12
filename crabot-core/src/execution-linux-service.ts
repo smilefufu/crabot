@@ -265,8 +265,10 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
         assertControlProtection()
         const core = resolveLauncher(account.uid), record = core?.snapshot()
         const held = ledger.snapshot().leases.find(row => row.kind === 'control' && row.instance_id === owner.instance_id)
+        const original = held && store!.read('pool_lease', held.lease_id)
         if (!record || record.phase !== 'running' || record.instance_id !== owner.instance_id || held?.kind !== 'control'
-          || held.state !== 'committed' || record.launch?.startup_id !== held.startup_id || !core!.lookup(owner.instance_id)) throw new ExecutionControlError('STALE_INSTANCE')
+          || original?.kind !== 'control' || original.state !== 'committed' || !isDeepStrictEqual({ ...held, state: 'committed' }, original)
+          || record.launch?.startup_id !== held.startup_id || !core!.lookup(owner.instance_id)) throw new ExecutionControlError('STALE_INSTANCE')
       },
     }) : undefined
     admission = new ExecutionResourceAdmission(pool ? { reserve: () => { throw new ExecutionControlError('NOT_READY') } } : ledger,
