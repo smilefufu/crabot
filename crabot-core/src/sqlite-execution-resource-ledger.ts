@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { ExecutionResourceLedger } from './execution-resource-ledger.js'
 import { ExecutionPlatformState, type ExecutionPlatformStateChange } from './execution-platform-state.js'
-import type { ExecutionResourceBaseline, ExecutionResourceCommitment, ExecutionResourceVector, ExecutionResourcePoolBaseline } from './execution-resource-types.js'
+import type { ExecutionResourceBaseline, ExecutionResourceCommitment, ExecutionResourceVector, ExecutionResourcePoolBaseline, ExecutionControlPoolLease } from './execution-resource-types.js'
 import type { ExecutionInstanceProvision, ExecutionPlatformInstance } from './execution-platform-state-types.js'
 import { controlUuid } from './execution-control-protocol.js'
 
@@ -9,7 +9,8 @@ import { controlUuid } from './execution-control-protocol.js'
 export class SqliteExecutionResourceLedger extends ExecutionResourceLedger {
   private readonly persisted: Map<string, ExecutionResourceCommitment>
   constructor(private readonly store: ExecutionPlatformState, capacity: ExecutionResourceVector,
-    instanceLimits: ReadonlyMap<string, ExecutionResourceVector>, baselines: ReadonlyArray<ExecutionResourceBaseline>, poolBaselines: ReadonlyArray<ExecutionResourcePoolBaseline> = []) {
+    instanceLimits: ReadonlyMap<string, ExecutionResourceVector>, baselines: ReadonlyArray<ExecutionResourceBaseline>, poolBaselines: ReadonlyArray<ExecutionResourcePoolBaseline> = [],
+    stageControlCore?: (before: ExecutionControlPoolLease | null, after: ExecutionControlPoolLease | null) => Extract<ExecutionPlatformStateChange, { kind: 'core' }>) {
     const instances = store.list('instance')
     if (instances.length !== instanceLimits.size || instances.some(item => !isDeepStrictEqual(item.limit, instanceLimits.get(item.instance_id)))) {
       throw new Error('Execution state instance inventory differs from trusted configuration')
@@ -34,6 +35,13 @@ export class SqliteExecutionResourceLedger extends ExecutionResourceLedger {
         if (!isDeepStrictEqual(comparable, change.before)) throw new Error('Original pool lease binding changed')
       }
       const changes: ExecutionPlatformStateChange[] = [{ kind: 'pool_lease', key: id, before: original, after: change.after }]
+      const lease = (change.before || change.after)!
+      if (stageControlCore && lease.kind === 'control') {
+        const core = stageControlCore(structuredClone(change.before) as ExecutionControlPoolLease | null, structuredClone(change.after) as ExecutionControlPoolLease | null)
+        if (!core || core.kind !== 'core' || core.key !== lease.baseline_id || !core.after
+          || core.after.instance_id !== lease.instance_id || core.after.uid !== lease.uid) throw new Error('Original control Core transaction is not verified')
+        changes.push(core)
+      }
       const row = change.commitment
       const commitmentId = row && (row.before || row.after)!.commitment_id
       if (row && commitmentId) {
