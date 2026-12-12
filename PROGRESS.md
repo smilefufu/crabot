@@ -243,14 +243,14 @@
 
 | 交付范围 | 当前已验证 | 剩余验收／阻断 |
 | --- | --- | --- |
-| Linux ARM64 system mode | P127 正式包的 Root→Core→Agent→真实 Git MCP；管理员双实例冷建、实际硬限额、额度回收复用、在途断电后独立结算、再次整机重启；最终双 Core idle、工作资源归零 | 新池 P128 已封包并独立核完全部成员，首次安装 engine 未核完成、业务未启；冷就绪前采样竞态已局部修复，待新包复验。历史回收、200 实例弹性及旧 Worker 退出仍未完成 |
+| Linux ARM64 system mode | 新池 P128r2 正式初始化、管理员双冷建、4 轮 8 次真实 Git／独立 trace 与 committed 投递、原工作位复用；正常重启及双 Core 运行中断电、旧 C 保留／逐 UID 显式结算后重新启动与 Git 均已验。Core 实际限额读回保持 | stop 重试 6ea319ed 的 63 项回归通过、待新正式包；helper 残留造成的容量阻断待收口。当前池的 MCP 在途断电、实际三阈值、历史回收、200 实例弹性及旧 Worker 退出仍待验；旧永久布局 P127 证据分开保留 |
 | 隔离、文件和桌面 | P125 原位 Write/Read/Edit/Glob/Grep、人类读写读回、兄弟 UID 实际拒绝；有头 Scrapling 页面、本人认证 RFB 查看／键鼠、Chromium 内层保护、兄弟 Git 与持久投递 | 这些是 ARM64 原生结果；不能替代其它架构、OS 或原生应用例外的独立资格 |
 | 后端与故障恢复 | P127 两类持久材料损坏／显式修复；原 Root 生产者暂停后的连接拒绝、旧额度保留、原域退出核实后显式暖恢复及新 Git | 继续核最终发行的受影响失败分支；不得清未知账、自动重做旧业务或放宽健康期限 |
 | 同源码 Linux x64 | [run 48532437798](https://github.com/smilefufu/crabot/actions/runs/48532437798) 已通过 15 步正式安装、管理员双实例、三轮 6 次真实 Git／持久投递、内核限额、归还复用及整机重启；最终双 Core idle／工作资源零 | 原包文件协作 [48541503851](https://github.com/smilefufu/crabot/actions/runs/48541503851)、有头桌面／实际后台键鼠 [48548113634](https://github.com/smilefufu/crabot/actions/runs/48548113634) 已验；实际硬阈值、连接拒绝暖恢复 [48552839964](https://github.com/smilefufu/crabot/actions/runs/48552839964)、两类材料显式修复 [48556445872](https://github.com/smilefufu/crabot/actions/runs/48556445872) 已验；新资源池等改动后仍须最终合包回归，不代表 user mode／200 实例／真人审批完成 |
 | Linux user mode | 原设置／认证组件及普通 UID 的 OpenSandbox API、离线候选通过；已核联网 Codex 可认证读用户控制面；OS 系统单元可由 root 持有三限额而以本人 UID 运行 | OS 替代路线的最小资源策略与真实 Codex 尚不兼容，不能据此换方案；现阶段推荐既有受限 Root，个人启动分层已于 12 月 12 日确认，待实现并验正式个人整链 |
 | macOS user mode | VM／文件／浏览器原型及本人确认组件；同源实际 VM 8 MiB、背压／退出已验；中性 RPC 相邻 249 项及实际普通 UID 原生 Unix peer 的 unknown／兄弟独立／断连收尾通过 | 原父退出会丢停止观察，[私有终态记录方案](crabot-docs/superpowers/specs/2026-12-12-macos-vm-terminal-record-design.md)已于 12 月 12 日确认、待实现；正式所有者、客体身份／业务、资源档位、本人实际确认、Intel 和原生外部限额仍待验 |
 | Windows user mode | 原生 Job 组件基本工作、资源覆盖已有；现有 VM 已登录，实际版本 10.0.26300.9974 已只读核实 | Guest Agent 当前未运行／未安装，官方 CLI 明确报错（exit 0 不算执行成功）；原 MXC G3 内 Node 0xc0000142 尚未复验；真实负载／回收／恢复及 x64 仍待验，不放宽安全策略 |
-| 200 实例与动态弹性 | 登记／catalog 200 边界及 B／K 计算；原 SQL 事务、控制位持久 helper 和 Root 所有者／startup 组合已验，实际空树／限额／复用通过 | 首次库存与正式 Root 工厂源码已接，组件通过；新池正式包业务、CPU 公平、旧版转换／升级和开机结算仍待完成，不能报告 200 实例全链通过 |
+| 200 实例与动态弹性 | 登记／catalog 200 边界及 B／K 计算；原 SQL 事务／helper／Root 组合已验；P128r2 实际 3 控制＋4 工作位、双实例 Git／工作归还和双 Core 断电后显式结算已验 | 尚未实际 200 UID 登记／超过 K 轮换、CPU 公平及旧版转换／升级；新池工作在途断电与 helper 残留待收口，不能报告 200 实例全链通过 |
 | 长期记录与额度稳健 | 原 4096 条生产 profile 的真实组件复现：4091 条 stopped 行可阻断兄弟新域，零未结 C 仍可达；正向小规模对照通过 | [有界记录回收方案](crabot-docs/superpowers/specs/2026-12-10-linux-system-retired-domain-reclamation-design.md)已于 12 月 12 日确认、待实现；未知工作继续保留，不能手工删库清账 |
 | 外部 Worker 与共用后台 | 旧固定载体、任务 UI、会话／trace 组件有验证；已按 12 月 11 日确认收缩 | system 只 builtin，仍须验证旧 Worker 精确退出与拒绝恢复／自动派发；user 最多存在 3 个、自带沙盒与整树资源／回收待实现；各平台后台修复／重试和发行矩阵保持 |
 
@@ -267,6 +267,7 @@
 - 前代池来源／同事务额度结算、原生命周期／精确对象收尾及旧 Native／当前 B 组合组件均已实现；固定 B 不释放，原 C 未核退出不归还，无永久几何或 SQL 替身。正式文件 raw 与 parsed 摘要误比已先红后绿，旧空元数据及停用账号旧来源已修正，业务门禁不变。历史实测与失败见[记账](crabot-docs/research/2026-12-13-system-pool-prior-boot-accounting.md)和[原生组合](crabot-docs/research/2026-12-13-system-pool-native-current-stock.md)。
 - 本人有限恢复意图与 Root recover_instance 已接源码：原生命周期／当前库存、Native／B、精确停止对象、同事务 CAS 与域／额度／工作缓存串接，实际 stock 换代不改旧来源。SQL 已确认而发布中断只核原结果，同／新 Root 可收尾；未确认不重发事务。原控制启动器只按确切对象退休，不清新 UID／同 UID 的新租约或工作缓存，停用只清旧占用。新增 26 项，Core 17 文件 564 项、CLI 30 项及编译通过；CLI 补齐池恢复材料路径。真实 SQL／私有记录与组件已验，Native／Engine／部分安装工厂为替身，正式包全链仍待验，不提 PR。[Root 装配及失败边界](crabot-docs/research/2026-12-13-system-pool-root-recovery-integration.md)；此前[有限意图](crabot-docs/research/2026-12-13-system-pool-persistent-settlement.md)。
 - P128 当前 ARM64 原生／后端／Web 与 Work 已实际重建；正式归档 1,738,736,895 B、seal `8f4f6326…bc516`，宿主独立逐成员 33,322 项及 6 ELF 架构通过。现有 VM 首次安装在 engine 派发后未核完成，尚无新池员工业务；原未知保留，显式重试不重发。独立 Dockerd 冷启动元数据变化与实际 callback 先红后绿，已将 engine 就绪检查移至事实采样前，4 文件 121 项通过；原首次完整异常栈不可得，仍须新正式包复验，不将竞态视为已证唯一根因。[材料、失败与边界](crabot-docs/research/2026-12-13-p128-formal-package-and-cold-install.md)。
+- P128r2（c95b424c／seal `63ba3f70…99039`）4 轮 8 次真实 Git 均经正式 TraceLog 独立核 completed 工具结果与 committed 投递，工作 C 自动归零并复用原位。正常关机由原 Root 完成两份 park 后重启；再强制断电两棵活 Core，新 boot 完整保留旧 C 并拒绝新启动，管理员分别约 47 秒结本人、兄弟不变、不自动开业务，之后双冷启动及新 Git 通过。MCP 在途断电夹具因 helper 仍有两个 dying 在预检拒绝，未冒充通过；[收据缓存最小修复](crabot-docs/superpowers/specs/2026-12-13-linux-helper-receipt-cache-design.md)新增写盘边界已单独说明待确认、未实现。stop 重试 6ea319ed 的 3 项红绿／63 项通过待新包。自产 VM 重复材料实际释放约 11.1GiB，原证据保留。[完整事实与边界](crabot-docs/research/2026-12-13-p128-formal-package-and-cold-install.md)。未提 PR。
 
 - Windows 实机前提已解除：CUA 实际观察本人桌面及 cmd 输出 10.0.26300.9974，输入捕获最后核为 0。UTM 官方 exec 当前报 Guest Agent 未运行／未安装，返回码虽为 0 但没有执行成功，不将其计作版本或业务证据。未安装软件、未改安全策略、未重启 VM；本轮未复验 MXC／Node 或真实 Job 工作。记录 `system-slot-pool-registration-20261212/windows-preflight.json`，后续沿原策略修复测试通道，不再要求重复登录。
 
