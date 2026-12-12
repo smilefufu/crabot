@@ -1,5 +1,11 @@
 # Crabot 项目进度
 
+### Manager 无错误 activity 冷场监督（2026-12-12，PR #296，已合并）
+
+- 协议 `protocol-agent-v3` **3.23.20** + spec `2026-12-12-manager-activity-wake-policy-design.md`（`crabot-docs` `f94a268`）：无错误 `activity_available` 不实时伴读；per-worker 连续 15 分钟无新进度且仍有未读时至多一次冷场监督；`has_error=true` 与 `turn_completed` 等立刻唤醒不变。
+- 实现：`NativeActivityStore` 用 `retry_after_at` 武装/刷新冷场；投递打 `quiet_supervision`；终态丢弃未到期 pending；`turn_completed` 后 `consumeQuietPendingForIncarnation` 避免完成回合后再监督同段进度（Claude review 真实风险已修）。
+- 合并：`c81fcea4`（squash #296）；Claude Approve 后自动合并。
+
 ### v2026.12.10.1 / 0.9.0-rc.4 桌面与 CLI 全平台预览版（2026-12-10，已公开发包与官网同步）
 
 - [发布页](https://github.com/smilefufu/crabot/releases/tag/v2026.12.10.1)（标题：`Crabot v2026.12.10.1 (0.9.0-rc.4)`，`Latest`），源码固定 `caceb5e4bbf2951a6c42f945a440a412053784a3`，收录上下文分层压缩 v2 与超窗恢复闭环（PR #286 / #287 / #288）及 Windows 安装目录权限与文件系统加固（PR #289）。

@@ -3,7 +3,7 @@
 // does that after this GUI exits, from the handoff written here.
 import { existsSync, promises as fs } from 'node:fs'
 import path from 'node:path'
-import { assertRemovalDataTarget, removalFileListText, removalHandoffName, removalHandoffText, removalListName, removalProgramFiles, removalRuntimeFolders, runtimeFolderPrefix } from './removal-plan.js'
+import { assertRemovalDataTarget, removalFileListText, removalHandoffName, removalHandoffText, removalListName, removalProgramFiles } from './removal-plan.js'
 
 type Load = (name: string) => Promise<any>
 // How far a removal got before it failed: nothing changed, only the service
@@ -37,19 +37,6 @@ export async function stopForRemoval(options: { dataDir: string; load: Load }): 
   const { stopInstance } = await options.load('instance-controller.mjs')
   const lock = await acquireCliLock(options.dataDir, 'desktop-uninstall')
   try { await stopInstance(options.dataDir) } finally { releaseCliLock(lock) }
-}
-// Only a plain folder of the product's own naming is taken; a link or a file of
-// that name may lead somewhere else and is reported instead.
-async function runtimeFolders(directory: string) {
-  let entries
-  try { entries = await fs.readdir(directory, { withFileTypes: true }) } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { folders: [] as string[], kept: [] as string[] }; throw error }
-  const folders: string[] = [], kept: string[] = []
-  for (const entry of entries) {
-    if (!entry.name.startsWith(runtimeFolderPrefix)) continue
-    if (entry.isDirectory() && !entry.isSymbolicLink()) folders.push(entry.name)
-    else kept.push('program/core/' + entry.name)
-  }
-  return { folders, kept }
 }
 
 export interface RemovalHandoffOptions {
@@ -119,15 +106,8 @@ export async function prepareRemovalHandoff(options: RemovalHandoffOptions): Pro
     const payload = JSON.parse(await fs.readFile(path.join(root, 'program', 'desktop-payload.json'), 'utf8'))
     const core = JSON.parse(await fs.readFile(path.join(root, 'program', 'core', 'core-files.json'), 'utf8'))
     if (options.deleteData) assertRemovalDataTarget(own.dataDir, root, options.home)
-    const listed = removalProgramFiles(payload, core, options.deleteData ? ['desktop-installation.json'] : [])
-    // Folders the product prepared while the programs were in use are taken
-    // whole, old versions left by upgrades included. A look-alike that is not a
-    // plain folder is left alone and named.
-    const runtime = await runtimeFolders(path.join(root, 'program', 'core'))
-    const whole = removalRuntimeFolders(runtime.folders)
-    for (const name of [...listed.unlisted, ...whole.unlisted]) retained.push('名称含非英文字符，未列入卸载清单：' + name)
-    for (const name of runtime.kept) retained.push('名称像运行时文件夹，但不是普通文件夹，已保留：' + name)
-    const programs = { files: listed.files, directories: listed.directories, trees: whole.trees }
+    const programs = removalProgramFiles(payload, core, options.deleteData ? ['desktop-installation.json'] : [])
+    for (const name of programs.unlisted) retained.push('名称含非英文字符，未列入卸载清单：' + name)
     // Written privately and atomically, the list first: the facts file is what
     // tells the removal program that a handoff is ready.
     const writeHandoff = async (name: string, bytes: Buffer) => {
