@@ -53,6 +53,9 @@ let uninstallRequested = process.platform === 'win32' && process.argv.includes('
 let uninstallForwarded = false
 let requestUninstall: (() => Promise<void>) | undefined
 let pendingUninstall: Promise<void> | undefined
+// The menus show whether a removal is under way, so they are rebuilt when one
+// ends; the one rebuilt when its dialog closed still saw it under way.
+let refreshMenus: (() => void) | undefined
 let instanceHandlerRegistered = false
 let preparingData = false
 let startupPage: Awaited<ReturnType<typeof showStartupPage>> | undefined
@@ -122,7 +125,7 @@ function uninstallInstallation(installRoot: string, entries: RemovalEntries): Pr
       else if (code === 0) { quitting = true; app.quit() }
       else void controller?.watch()
     }
-  })().finally(() => { pendingUninstall = undefined })
+  })().finally(() => { pendingUninstall = undefined; if (!quitting) refreshMenus?.() })
 }
 
 async function bootUninstall() {
@@ -661,6 +664,7 @@ async function boot() {
     ]))
   }
   updateMenus()
+  refreshMenus = updateMenus
   window.on('focus', updateMenus)
   tray.on('click', show)
   bootstrapStage('loading-local-interface')

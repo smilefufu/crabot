@@ -527,6 +527,41 @@ for (const early of [false, true]) test('actual protected removal handoff: publi
   await fs.rm(area, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
 })
 
+// A removal the application refuses leaves it usable, as the protocol says it
+// must: once the request has ended, the menu offers the removal again, and asking
+// again is refused again in the same way. The menu is rebuilt when the window
+// regains focus, and the rebuild on closing the refusal still saw the request
+// under way, so the item used to stay disabled until the window was refocused.
+// Windows alone has the entry that asks an instance already open.
+test('actual protected removal handoff: a refused removal leaves the menu usable',
+  { skip: !supported || process.platform !== 'win32', timeout: 120000 }, async t => {
+  const area = await fs.mkdtemp(path.join(root, 'handoff-')), own = await handoffInstallation(area, { recorded: true, missing: true })
+  const open = await startHandoffGui(t, own, {}, 'open')
+  // Later than the moment the open instance accepts removal requests.
+  await waitForLog(open, path.join(own.dataDir, 'desktop-profile/bootstrap.log'), item => item.phase === 'local-interface-loaded')
+  for (const attempt of [1, 2]) {
+    const raised = await collectHandoffGui(await startHandoffGui(t, own, { start: true }, 'raised' + attempt))
+    assert.equal(raised.signal, null, raised.report()); assert.equal(raised.code, 3, raised.report())
+    assert.deepEqual(raised.dialogs, [], raised.report()); assert.deepEqual(raised.spawns, [], raised.report())
+    // The refusal is answered, and the menu that follows it offers the removal again.
+    await waitForLog(open, open.events, item => item.kind === 'dialog' && item.title === '尚未卸载')
+    await waitForLog(open, open.events, item => item.kind === 'menu' && item.removal?.some(entry => entry.enabled))
+  }
+  const log = await readLog(open.events), report = JSON.stringify({ log, output: open.output() })
+  const refusals = log.flatMap((item, index) => item.kind === 'dialog' && item.title === '尚未卸载' ? [index] : [])
+  assert.equal(refusals.length, 2, report)
+  for (const index of refusals) {
+    assert.equal(log[index].message, '未做任何更改，CRABOT 仍可正常使用。', report)
+    const after = log.slice(index + 1).find(item => item.kind === 'menu')
+    assert.deepEqual(after.removal, [{ label: '卸载 CRABOT…', enabled: true }], report)
+  }
+  // Nothing was handed over at any point, and no program file or user data changed.
+  await assert.rejects(fs.lstat(own.handoff), { code: 'ENOENT' }, report)
+  assert.deepEqual(await snapshot(own.installRoot, handoffWrites), own.installation, report)
+  assert.deepEqual(await snapshot(own.dataDir, guiOwn), own.data, report)
+  await fs.rm(area, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
+})
+
 let installerImage
 async function removalInstaller() {
   return installerImage ||= (async () => {
