@@ -27,4 +27,16 @@ describe('neutral fixed native pool slice authority boundaries',()=>{
     await expect(native[action]()).rejects.toThrow('write owner lost')
     expect(owner).toHaveBeenCalledOnce();expect(read).not.toHaveBeenCalled();expect(write).not.toHaveBeenCalled()
   })
+
+  it.each(['assertFresh','create','observe'] as const)('rejects a stale boot before %s touches a resource',async action=>{
+    vi.spyOn(process,'platform','get').mockReturnValue('linux');vi.spyOn(process,'getuid').mockReturnValue(0);vi.spyOn(process,'geteuid').mockReturnValue(0)
+    const open=vi.spyOn(fs,'openSync').mockReturnValue(10),write=vi.spyOn(fs,'mkdirSync'),actual=Buffer.from(id);let offset=0
+    vi.spyOn(fs,'fstatSync').mockReturnValue({uid:0,mode:0o444,isFile:()=>true} as fs.Stats)
+    vi.spyOn(fs,'readSync').mockImplementation(((fd:number,buffer:Buffer,start:number,length:number)=>{
+      const count=Math.min(length,actual.length-offset);actual.copy(buffer,start,offset,offset+count);offset+=count;return count
+    }) as typeof fs.readSync)
+    vi.spyOn(fs,'closeSync').mockImplementation(()=>{})
+    await expect(installedExecutionPoolSlice(plan(),boot,8,'original-operation',()=>{})[action]()).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(open).toHaveBeenCalledOnce();expect(open.mock.calls[0][0]).toBe('/proc/sys/kernel/random/boot_id');expect(write).not.toHaveBeenCalled()
+  })
 })

@@ -48,6 +48,7 @@ export function installedExecutionPoolSlice(input:LinuxExecutionPlannedPoolSlot,
   const current=()=>{
     if(process.platform!=='linux'||process.getuid?.()!==0||process.geteuid?.()!==0)unknown()
     assertCurrent()
+    if(read('/proc/sys/kernel/random/boot_id',64)!==boot_id)unknown()
   }
   const observe=async():Promise<LinuxExecutionResourceIdentity>=>{
     current();const role=slot.parent
