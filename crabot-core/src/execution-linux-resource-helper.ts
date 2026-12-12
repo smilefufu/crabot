@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process'
 import type { LinuxExecutionResourceOperationRequest, LinuxExecutionResourceOperationResult } from './execution-opensandbox-types.js'
 import type { LinuxExecutionResourceHelper } from './execution-opensandbox-types.js'
 import type { LinuxExecutionControlReclaimRequest, LinuxExecutionControlReclaimResult } from './execution-control-reclaim-types.js'
+import type { LinuxExecutionControlPoolRequest, LinuxExecutionControlPoolResult } from './execution-control-pool-types.js'
 import { copyExecutionControlSlot } from './execution-control-reclaim.js'
 import { copyLinuxResourceIdentity } from './execution-resource-floor.js'
 import { controlUuid } from './execution-control-protocol.js'
@@ -222,4 +223,96 @@ export function executeLinuxControlReclaim(request: LinuxExecutionControlReclaim
   assertCurrent()
   return { version: 1, operation_id: request.operation_id, baseline_id: slot.baseline_id, helper_invocation_id: invocation,
     state: after.memory <= slot.parent.memory_bytes && ready ? 'ready' : 'reclaiming', memory_current_bytes: after.memory }
+}
+
+/** Capacity transition only. The Root owner must prove the original Core/definitions stopped and retire this helper before returning C. */
+export function executeLinuxControlPoolTransition(request: LinuxExecutionControlPoolRequest, assertCurrent: () => void,
+  assertObjects: () => void, objectsReady: () => boolean): LinuxExecutionControlPoolResult {
+  const closed = (value: unknown, fields: string) => !!value && typeof value === 'object' && !Array.isArray(value)
+    && Object.keys(value).sort().join(',') === fields
+  if (process.platform !== 'linux' || process.getuid?.() !== 0 || !closed(request, 'helper,kind,lease,operation_id,slot,version')
+    || request.version !== 1 || !controlUuid(request.operation_id) || !['activate_control', 'park_control'].includes(request.kind)
+    || ![assertCurrent, assertObjects, objectsReady].every(value => typeof value === 'function')) return fail()
+  const { slot, lease } = request, b = slot?.baseline, p = slot?.parent
+  if (!closed(slot, 'baseline,identity,parent') || !closed(b, 'baseline_id,commitment_resources,kind,pool_id,resources,slot_id')
+    || b.kind !== 'control' || !controlUuid(b.baseline_id) || !controlUuid(b.pool_id) || !positive(b.slot_id) || b.slot_id > 200
+    || !closed(b.resources, 'memory_bytes,pids') || !closed(b.commitment_resources, 'memory_bytes,pids')
+    || ![b.resources.memory_bytes, b.resources.pids, b.commitment_resources.memory_bytes, b.commitment_resources.pids].every(positive)
+    || !closed(p, 'cgroup_path,memory_bytes,nano_cpus,parent,pids') || p.memory_bytes !== b.resources.memory_bytes || p.pids !== b.resources.pids
+    || !positive(p.nano_cpus) || p.nano_cpus < 10000000 || p.nano_cpus % 10000 !== 0 || !/^[A-Za-z0-9_-]{1,220}\.slice$/.test(p.parent)
+    || typeof p.cgroup_path !== 'string' || path.basename(p.cgroup_path) !== p.parent
+    || !closed(lease, 'baseline_id,binding_sha256,boot_id,gid,instance_id,kind,lease_id,pool_id,slot_id,startup_id,state,uid')
+    || lease.kind !== 'control' || !['committed', 'unknown'].includes(lease.state) || !controlUuid(lease.lease_id) || !controlUuid(lease.startup_id)
+    || !controlUuid(lease.boot_id) || ![lease.binding_sha256, lease.instance_id].every(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value))
+    || !positive(lease.uid) || lease.uid > 0xfffffffe || !Number.isSafeInteger(lease.gid) || lease.gid < 0 || lease.gid > 0xfffffffe
+    || lease.baseline_id !== b.baseline_id || lease.pool_id !== b.pool_id || lease.slot_id !== b.slot_id) return fail()
+  const identity = copyLinuxResourceIdentity(slot.identity), memory = p.memory_bytes + b.commitment_resources.memory_bytes,
+    pids = p.pids + b.commitment_resources.pids
+  if (identity.boot_id !== lease.boot_id || ![memory, pids].every(positive)) return fail()
+  assertCurrent()
+  const { timeout, invocation } = helperIdentity(request.helper, request.operation_id)
+  if (request.helper.cgroup_path === p.cgroup_path || request.helper.cgroup_path.startsWith(p.cgroup_path + '/')) return fail()
+  const target = group(p.cgroup_path)
+  const verify = (): number => {
+    assertCurrent();group(p.cgroup_path)
+    for (let current = target;; current = path.dirname(current)) {
+      const controls = ['cgroup.procs', 'cgroup.threads', 'cgroup.subtree_control']
+      if (current === target) controls.push('memory.max', 'memory.swap.max', 'pids.max', 'cpu.max', 'memory.reclaim')
+      for (const name of controls) {
+        const info = fs.lstatSync(path.join(current, name))
+        if (!info.isFile() || info.uid !== 0 || info.mode & 0o022) return fail()
+      }
+      if (current === '/sys/fs/cgroup') break
+    }
+    const facts = unit(p.parent, timeout), stats = flat(target + '/cgroup.stat'), dying = stats.get('nr_dying_descendants')
+    if (read('/proc/sys/kernel/random/boot_id', 64) !== identity.boot_id || fs.statSync(target, { bigint: true }).ino.toString() !== identity.cgroup_inode
+      || facts.get('InvocationID') !== identity.invocation_id || facts.get('ControlGroup') !== p.cgroup_path || facts.get('Job') !== ''
+      || ![String(p.memory_bytes), String(memory)].includes(facts.get('MemoryMax') ?? '')
+      || ![String(p.pids), String(pids)].includes(facts.get('TasksMax') ?? '')
+      || ![p.memory_bytes, memory].includes(number(target + '/memory.max')) || ![p.pids, pids].includes(number(target + '/pids.max'))
+      || read(target + '/memory.swap.max', 128) !== '0' || flat(target + '/cgroup.events').get('populated') !== '0'
+      || stats.get('nr_descendants') !== '0' || !/^(0|[1-9][0-9]*)$/.test(dying ?? '')) return fail()
+    cpu(target, p.nano_cpus)
+    if (assertObjects() !== undefined) return fail()
+    assertCurrent()
+    if (fs.statSync(target, { bigint: true }).ino.toString() !== identity.cgroup_inode) return fail()
+    return number(target + '/memory.current')
+  }
+  const write = (name: 'memory.reclaim' | 'memory.max' | 'pids.max', value: number) => {
+    const current = verify()
+    if (name === 'memory.max' && value === p.memory_bytes && current > value) return fail()
+    const fd = fs.openSync(target + '/' + name, fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+    try {
+      const info = fs.fstatSync(fd), bytes = Buffer.from(String(value))
+      if (!info.isFile() || info.uid !== 0 || info.mode & 0o022) return fail()
+      try { if (fs.writeSync(fd, bytes) !== bytes.length) return fail() }
+      catch (error) { if (name !== 'memory.reclaim' || (error as NodeJS.ErrnoException).code !== 'EAGAIN') throw error }
+    } finally { fs.closeSync(fd) }
+  }
+  const result: LinuxExecutionControlPoolResult = { version: 1, operation_id: request.operation_id, baseline_id: b.baseline_id,
+    lease_id: lease.lease_id, helper_invocation_id: invocation, state: 'unknown', memory_current_bytes: null }
+  let current = verify()
+  if (request.kind === 'activate_control') {
+    if (current > p.memory_bytes || objectsReady() !== true) return fail()
+  } else {
+    if (current > 0) write('memory.reclaim', current)
+    current = verify()
+    const ready = objectsReady() === true
+    assertCurrent()
+    if (current > p.memory_bytes || !ready) return { ...result, state: 'reclaiming', memory_current_bytes: current }
+  }
+  const active = request.kind === 'activate_control', expectedMemory = active ? memory : p.memory_bytes, expectedPids = active ? pids : p.pids
+  write('pids.max', expectedPids);write('memory.max', expectedMemory)
+  verify()
+  const marker = 'crabot-control-pool-operation-' + request.operation_id
+  command('/usr/bin/busctl', ['--system', 'call', 'org.freedesktop.systemd1', unitPath(p.parent),
+    'org.freedesktop.systemd1.Unit', 'SetProperties', 'ba(sv)', 'true', '3', 'MemoryMax', 't', String(expectedMemory),
+    'TasksMax', 't', String(expectedPids), 'Description', 's', marker], timeout)
+  current = verify()
+  const configured = unit(p.parent, timeout)
+  if (configured.get('Description') !== marker || configured.get('MemoryMax') !== String(expectedMemory) || configured.get('TasksMax') !== String(expectedPids)
+    || number(target + '/memory.max') !== expectedMemory || number(target + '/pids.max') !== expectedPids
+    || !active && current > p.memory_bytes || objectsReady() !== true) return fail()
+  assertCurrent()
+  return { ...result, state: active ? 'active' : 'parked', memory_current_bytes: current }
 }

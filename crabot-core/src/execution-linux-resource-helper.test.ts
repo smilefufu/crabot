@@ -2,10 +2,11 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { executeLinuxResourceOperation, executeLinuxControlReclaim } from './execution-linux-resource-helper.js'
+import { executeLinuxResourceOperation, executeLinuxControlReclaim, executeLinuxControlPoolTransition } from './execution-linux-resource-helper.js'
 import { runLegacyLinuxResourceHelper as runLinuxResourceHelper } from './execution-linux-resource-helper-main.js'
 import type { LinuxExecutionResourceOperationRequest, LinuxExecutionResourceOperationResult } from './execution-opensandbox-types.js'
 import type { LinuxExecutionControlReclaimRequest, LinuxExecutionControlReclaimResult } from './execution-control-reclaim-types.js'
+import type { LinuxExecutionControlPoolRequest } from './execution-control-pool-types.js'
 
 vi.mock('node:child_process', () => ({ execFileSync: vi.fn() }))
 afterEach(() => { vi.restoreAllMocks();vi.unstubAllEnvs() })
@@ -133,6 +134,117 @@ function controlFixture() {
   f.beforeWrite(() => { f.files.set(f.target + '/cgroup.stat', 'nr_descendants 0\nnr_dying_descendants 0') })
   return { ...f, request, file, resultFile, coreFile }
 }
+
+function controlPoolFixture(kind: LinuxExecutionControlPoolRequest['kind'] = 'park_control') {
+  const f = fixture(kind === 'activate_control' ? 'activate' : 'reclaim'), original = f.request.slot
+  for (let current = f.target;; current = path.dirname(current)) {
+    for (const name of ['cgroup.procs', 'cgroup.threads', 'cgroup.subtree_control']) f.files.set(current + '/' + name, '')
+    if (current === '/sys/fs/cgroup') break
+  }
+  const request: LinuxExecutionControlPoolRequest = { version: 1, operation_id: f.request.operation_id, kind,
+    slot: { baseline: { baseline_id: original.baseline_id, pool_id: 'f0000000-0000-4000-8000-000000000001', slot_id: 1, kind: 'control',
+      resources: { memory_bytes: original.parent.memory_bytes, pids: original.parent.pids }, commitment_resources: { ...original.lease!.resources } },
+      parent: { ...original.parent }, identity: { ...original.identity } },
+    lease: { lease_id: original.lease!.lease_id, baseline_id: original.baseline_id, pool_id: 'f0000000-0000-4000-8000-000000000001', slot_id: 1,
+      boot_id: original.identity.boot_id, binding_sha256: 'd'.repeat(64), uid: 62001, gid: 62001, kind: 'control', instance_id: 'a'.repeat(64),
+      startup_id: 'a0000000-0000-4000-8000-000000000002', state: 'committed' }, helper: { ...f.request.helper } }
+  const guard = vi.fn(() => {}), ready = vi.fn(() => true)
+  return { ...f, request, guard, ready, run: () => executeLinuxControlPoolTransition(request, f.current, guard, ready) }
+}
+
+describe('independent control pool activate and park', () => {
+  it('activates the original empty control parent to B+C in both Kernel and manager before reporting active', () => {
+    const f = controlPoolFixture('activate_control'), result = f.run()
+    expect(result).toMatchObject({ state: 'active', lease_id: f.request.lease.lease_id, memory_current_bytes: 32768 })
+    expect(f.files.get(f.target + '/memory.max')).toBe('104857600'); expect(f.files.get(f.target + '/pids.max')).toBe('17')
+    expect(f.parentFacts).toMatchObject({ MemoryMax: '104857600', TasksMax: '17', Description: 'crabot-control-pool-operation-' + f.request.operation_id })
+    expect(f.commands.filter(c => c.args.includes('SetProperties'))).toHaveLength(1)
+    expect(f.writes.map(row => path.basename(row.file))).toEqual(['pids.max', 'memory.max'])
+    expect(f.guard).toHaveBeenCalled(); expect(f.ready).toHaveBeenCalled()
+  })
+
+  it('parks an original stopped parent at B without manufacturing a work domain or returning any resource credit', () => {
+    const f = controlPoolFixture(), result = f.run()
+    expect(result).toEqual({ version: 1, operation_id: f.request.operation_id, baseline_id: f.request.slot.baseline.baseline_id,
+      lease_id: f.request.lease.lease_id, helper_invocation_id: 'b'.repeat(32), state: 'parked', memory_current_bytes: 32768 })
+    expect(f.files.get(f.target + '/memory.max')).toBe('4194304'); expect(f.files.get(f.target + '/pids.max')).toBe('1')
+    expect(f.parentFacts).toMatchObject({ MemoryMax: '4194304', TasksMax: '1' })
+    expect(f.writes.map(row => path.basename(row.file))).toEqual(['memory.reclaim', 'pids.max', 'memory.max'])
+    expect(f.commands.filter(c => c.args.includes('SetProperties'))).toHaveLength(1)
+  })
+
+  it.each(['pinned-memory', 'objects-not-ready'] as const)('retains the full peak when %s prevents parking', reason => {
+    const f = controlPoolFixture()
+    if (reason === 'pinned-memory') f.pinned()
+    else f.ready.mockReturnValue(false)
+    expect(f.run()).toMatchObject({ state: 'reclaiming' })
+    expect(f.writes.map(row => path.basename(row.file))).toEqual(['memory.reclaim'])
+    expect(f.files.get(f.target + '/memory.max')).toBe('104857600'); expect(f.files.get(f.target + '/pids.max')).toBe('17')
+    expect(f.commands.some(c => c.args.includes('SetProperties'))).toBe(false)
+  })
+
+  it('uses the actual memory readback after EAGAIN and refuses activation while object cleanup is incomplete', () => {
+    const f = controlPoolFixture(); f.pinned()
+    f.beforeWrite(file => { if (file.endsWith('/memory.reclaim')) f.files.set(f.target + '/memory.current', '32768') })
+    expect(f.run()).toMatchObject({ state: 'parked' })
+    vi.restoreAllMocks()
+    const next = controlPoolFixture('activate_control'); next.ready.mockReturnValue(false)
+    expect(() => next.run()).toThrow(); expect(next.writes).toEqual([])
+  })
+
+  it.each(['reserved', 'work-role', 'slot', 'pool', 'boot', 'uid-zero', 'binding', 'baseline-role', 'extra-field', 'overflow',
+    'active', 'descendant', 'inode', 'manager', 'pids-limit', 'memory-limit', 'swap', 'cpu', 'helper-budget', 'old-lease', 'queued-job'] as const)(
+    'rejects unsafe %s before changing the original parent', reason => {
+      const f = controlPoolFixture()
+      if (reason === 'reserved') f.request.lease.state = 'reserved'
+      if (reason === 'work-role') (f.request.lease as any).kind = 'work'
+      if (reason === 'slot') f.request.lease.slot_id++
+      if (reason === 'pool') f.request.lease.pool_id = f.request.operation_id
+      if (reason === 'boot') f.files.set('/proc/sys/kernel/random/boot_id', f.request.operation_id)
+      if (reason === 'uid-zero') f.request.lease.uid = 0
+      if (reason === 'binding') f.request.lease.binding_sha256 = 'untrusted'
+      if (reason === 'baseline-role') f.request.slot.baseline.kind = 'work'
+      if (reason === 'extra-field') Object.assign(f.request.lease, { domain_id: f.request.operation_id })
+      if (reason === 'overflow') f.request.slot.baseline.commitment_resources.memory_bytes = Number.MAX_SAFE_INTEGER
+      if (reason === 'active') f.files.set(f.target + '/cgroup.events', 'populated 1\nfrozen 0')
+      if (reason === 'descendant') f.files.set(f.target + '/cgroup.stat', 'nr_descendants 1\nnr_dying_descendants 0')
+      if (reason === 'inode') f.changeInode()
+      if (reason === 'manager') f.parentFacts.InvocationID = 'c'.repeat(32)
+      if (reason === 'pids-limit') f.files.set(f.target + '/pids.max', 'max')
+      if (reason === 'memory-limit') f.files.set(f.target + '/memory.max', 'max')
+      if (reason === 'swap') f.files.set(f.target + '/memory.swap.max', 'max')
+      if (reason === 'cpu') f.files.set(f.target + '/cpu.max', 'max 100000')
+      if (reason === 'helper-budget') f.files.set(f.own + '/memory.max', 'max')
+      if (reason === 'old-lease') f.current.mockImplementation(() => { throw new Error('original lease changed') })
+      if (reason === 'queued-job') f.parentFacts.Job = '2 /org/freedesktop/systemd1/job/2'
+      expect(() => f.run()).toThrow(); expect(f.writes).toEqual([])
+    })
+
+  it('stops after ownership changes during reclaim without shrinking or dispatching a manager mutation', () => {
+    const f = controlPoolFixture()
+    f.beforeWrite(() => { f.current.mockImplementation(() => { throw new Error('old owner lost') }) })
+    expect(() => f.run()).toThrow('old owner lost')
+    expect(f.writes.map(row => path.basename(row.file))).toEqual(['memory.reclaim'])
+    expect(f.files.get(f.target + '/memory.max')).toBe('104857600')
+    expect(f.commands.some(c => c.args.includes('SetProperties'))).toBe(false)
+  })
+
+  it.each(['memory.max', 'memory.swap.max', 'pids.max', 'cpu.max', 'memory.reclaim'])(
+    'refuses an ordinary-user writable %s before any transition', name => {
+      const f = controlPoolFixture(), inspect = vi.mocked(fs.lstatSync).getMockImplementation()!
+      vi.mocked(fs.lstatSync).mockImplementation(((value: fs.PathLike) => {
+        const info = inspect(value)
+        return String(value) === f.target + '/' + name ? { ...info, mode: 0o100666 } : info
+      }) as typeof fs.lstatSync)
+      expect(() => f.run()).toThrow(); expect(f.writes).toEqual([])
+    })
+
+  it.each(['ignore', 'lost'] as const)('does not report parked or retry when the manager reply is %s', failure => {
+    const f = controlPoolFixture(); f.setter(failure)
+    expect(() => f.run()).toThrow()
+    expect(f.commands.filter(c => c.args.includes('SetProperties'))).toHaveLength(1)
+  })
+})
 
 describe('control-only parent reclamation', () => {
   it('reports a bounded dying Core parent ready only from the object capacity proof',()=>{
