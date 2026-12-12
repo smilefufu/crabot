@@ -4,6 +4,7 @@ import type { LinuxExecutionResourceSlot, LinuxExecutionResourceOperationRecord 
 import type { LinuxExecutionManagedCoreRecord } from './execution-managed-core-types.js'
 import type { LinuxExecutionControlReclaimRecord, LinuxExecutionControlSlot } from './execution-control-reclaim-types.js'
 import type { ExecutionInstallBinding } from './execution-platform-install.js'
+import type { LinuxExecutionResourcePoolSlot, LinuxExecutionControlPoolRecord } from './execution-control-pool-types.js'
 import { assertExecutionInstallBinding } from './execution-platform-install.js'
 import { controlUuid } from './execution-control-protocol.js'
 
@@ -77,6 +78,8 @@ export interface ExecutionPlatformRecordMap {
   baseline: ExecutionResourceBaseline
   pool_baseline: ExecutionResourcePoolBaseline
   pool_lease: ExecutionResourcePoolLease
+  pool_slot: LinuxExecutionResourcePoolSlot
+  pool_control_dispatch: LinuxExecutionControlPoolRecord
   commitment: ExecutionResourceCommitment
   domain: ExecutionDomainRecord
   work_slot: LinuxExecutionResourceSlot

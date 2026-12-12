@@ -9,14 +9,16 @@ import type { ExecutionPlatformStoreLimits } from './execution-platform-state-ty
 import type { LinuxExecutionManagedCoreRecord } from './execution-managed-core-types.js'
 import type { LinuxExecutionControlReclaimRequest } from './execution-control-reclaim-types.js'
 import { LinuxExecutionObjectCapacity } from './execution-linux-object-capacity.js'
+import type { LinuxExecutionControlPoolRequest, LinuxExecutionControlPoolRecord } from './execution-control-pool-types.js'
 
 const reclaimer = vi.hoisted(() => vi.fn())
+const poolTransition = vi.hoisted(() => vi.fn())
 // These tests exercise real SQLite and private transport. Native kernel reclamation has its own tests and qualification.
-vi.mock('./execution-linux-resource-helper.js', () => ({ executeLinuxControlReclaim: reclaimer, executeLinuxResourceOperation: vi.fn() }))
+vi.mock('./execution-linux-resource-helper.js', () => ({ executeLinuxControlReclaim: reclaimer, executeLinuxResourceOperation: vi.fn(), executeLinuxControlPoolTransition: poolTransition }))
 const directories: string[] = []
 const profile: ExecutionPlatformStoreLimits = { database_bytes: 65536, journal_bytes: 131072, record_bytes: 16384,
   records: 20, transaction_bytes: 32768, transaction_records: 10, cache_bytes: 8192, busy_ms: 20 }
-afterEach(() => { vi.restoreAllMocks();reclaimer.mockReset();for (const dir of directories.splice(0)) fs.rmSync(dir, { recursive: true, force: true }) })
+afterEach(() => { vi.restoreAllMocks();reclaimer.mockReset();poolTransition.mockReset();for (const dir of directories.splice(0)) fs.rmSync(dir, { recursive: true, force: true }) })
 function fixture() {
   const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'crabot-sqlite-helper-')))
   directories.push(directory);fs.chmodSync(directory, 0o700)
@@ -50,6 +52,39 @@ function fixture() {
     objectChecks,result: () => JSON.parse(fs.readFileSync(path.join(directory, resultName), 'utf8')) }
 }
 
+function poolFixture() {
+  const f = fixture(), original = f.request, baseline_id = original.slot.baseline_id
+  const request: LinuxExecutionControlPoolRequest = { version: 1, operation_id: original.operation_id, kind: 'activate_control',
+    slot: { baseline: { baseline_id, pool_id: 'f0000000-0000-4000-8000-000000000001', slot_id: 1, kind: 'control',
+      resources: { memory_bytes: original.slot.parent.memory_bytes, pids: original.slot.parent.pids }, commitment_resources: { memory_bytes: 33554432, pids: 8 } },
+      parent: original.slot.parent, identity: original.slot.identity },
+    lease: { lease_id: 'e0000000-0000-4000-8000-000000000001', baseline_id, pool_id: 'f0000000-0000-4000-8000-000000000001', slot_id: 1,
+      boot_id: original.slot.identity.boot_id, binding_sha256: 'a'.repeat(64), uid: 62001, gid: 62001,
+      kind: 'control', instance_id: original.slot.instance_id, startup_id: 'e0000000-0000-4000-8000-000000000002', state: 'committed' }, helper: original.helper }
+  const dispatch: LinuxExecutionControlPoolRecord = { version: 1, request, phase: 'dispatching', helper_invocation_id: null, helper_exit: null, observed_result: null }
+  const update = (mutate: (store: ExecutionPlatformState) => void) => {
+    const store = new ExecutionPlatformState(f.directory, profile, () => {})
+    try { mutate(store) } finally { store.close() }
+  }
+  update(store => store.commit([
+    { kind: 'pool_baseline', key: baseline_id, before: null, after: request.slot.baseline },
+    { kind: 'pool_slot', key: baseline_id, before: null, after: request.slot },
+    { kind: 'pool_lease', key: request.lease.lease_id, before: null, after: request.lease },
+    { kind: 'pool_control_dispatch', key: baseline_id, before: null, after: dispatch },
+  ]))
+  const name = 'pool-core-operation-' + baseline_id + '.json', resultName = 'pool-core-result-' + baseline_id + '.json'
+  PrivateExecutionJournal.initialize(f.directory, name, request)
+  const pending = { version: 1, operation_id: request.operation_id, baseline_id, lease_id: request.lease.lease_id,
+    helper_invocation_id: null, state: 'pending', memory_current_bytes: null }
+  PrivateExecutionJournal.initialize(f.directory, resultName, pending)
+  poolTransition.mockImplementation((input, current, objects, ready) => {
+    current();objects();expect(ready()).toBe(true)
+    return { ...pending, helper_invocation_id: 'e'.repeat(32), state: 'active', memory_current_bytes: 0 }
+  })
+  return { ...f, request, dispatch, pending, update, name, resultName, file: path.join(f.directory, name),
+    result: () => JSON.parse(fs.readFileSync(path.join(f.directory, resultName), 'utf8')) }
+}
+
 describe.skipIf(process.platform === 'win32')('fixed product helper SQLite observation', () => {
   it('reads current Core from SQLite even when an old JSON fixture disagrees', () => {
     const f = fixture(), database = path.join(f.directory, 'execution-state.sqlite'), before = fs.readFileSync(database)
@@ -80,5 +115,56 @@ describe.skipIf(process.platform === 'win32')('fixed product helper SQLite obser
     expect(reclaimer).not.toHaveBeenCalled()
     expect(f.result().state).toBe('unknown')
     if (failure === 'missing') expect(fs.existsSync(database)).toBe(false)
+  })
+})
+
+describe.skipIf(process.platform === 'win32')('original pool helper SQL/transport observation; native limits are mocked', () => {
+  it('compares the original dispatch, physical slot, budget, charged lease and Core without writing the database', () => {
+    const f = poolFixture(), database = path.join(f.directory, 'execution-state.sqlite'), before = fs.readFileSync(database)
+    runLinuxResourceHelper(f.file)
+    expect(poolTransition).toHaveBeenCalledOnce()
+    expect(f.objectChecks.mock.calls).toEqual([['helper'], ['control', f.request.slot]])
+    expect(f.result()).toMatchObject({ operation_id: f.request.operation_id, lease_id: f.request.lease.lease_id, state: 'active' })
+    expect(fs.readFileSync(database)).toEqual(before)
+  })
+
+  it.each(['dispatch', 'request', 'slot', 'baseline', 'lease', 'reserved', 'owner', 'core'] as const)(
+    'refuses changed %s before native work and records only the original unknown result', issue => {
+      const f = poolFixture(), id = f.request.lease.baseline_id
+      f.update(store => {
+        if (issue === 'dispatch' || issue === 'request') store.commit([{ kind: 'pool_control_dispatch', key: id, before: f.dispatch,
+          after: issue === 'dispatch' ? { ...f.dispatch, phase: 'prepared' } : { ...f.dispatch, request: { ...f.request, operation_id: 'a0000000-0000-4000-8000-000000000009' } } }])
+        if (issue === 'slot') store.commit([{ kind: 'pool_slot', key: id, before: f.request.slot, after: { ...f.request.slot, identity: { ...f.request.slot.identity, cgroup_inode: '102' } } }])
+        if (issue === 'baseline') store.commit([{ kind: 'pool_baseline', key: id, before: f.request.slot.baseline,
+          after: { ...f.request.slot.baseline, commitment_resources: { ...f.request.slot.baseline.commitment_resources, pids: 9 } } }])
+        if (['lease', 'reserved', 'owner'].includes(issue)) store.commit([{ kind: 'pool_lease', key: f.request.lease.lease_id, before: f.request.lease,
+          after: issue === 'lease' ? null : issue === 'reserved' ? { ...f.request.lease, state: 'reserved' } : { ...f.request.lease, uid: 62002 } }])
+        if (issue === 'core') store.commit([{ kind: 'core', key: id, before: f.core, after: { ...f.core, phase: 'starting' } }])
+      })
+      expect(() => runLinuxResourceHelper(f.file)).toThrow('Pool control operation outcome is unknown')
+      expect(poolTransition).not.toHaveBeenCalled(); expect(f.result().state).toBe('unknown')
+    })
+
+  it('allows an already dispatched original attempt to finish when only its charged state changes to unknown', () => {
+    const f = poolFixture()
+    poolTransition.mockImplementation((input, current) => {
+      current()
+      f.update(store => store.commit([{ kind: 'pool_lease', key: f.request.lease.lease_id, before: f.request.lease, after: { ...f.request.lease, state: 'unknown' } }]))
+      current()
+      return { ...f.pending, helper_invocation_id: 'e'.repeat(32), state: 'active', memory_current_bytes: 0 }
+    })
+    runLinuxResourceHelper(f.file)
+    expect(f.result().state).toBe('active')
+  })
+
+  it('does not overwrite a replacement operation result after original transport ownership changes', () => {
+    const f = poolFixture(), operation_id = 'a0000000-0000-4000-8000-000000000009'
+    poolTransition.mockImplementation((input, current) => {
+      new PrivateExecutionJournal(f.directory, f.name, 8192).write({ ...f.request, operation_id })
+      new PrivateExecutionJournal(f.directory, f.resultName, 8192).write({ ...f.pending, operation_id })
+      current()
+    })
+    expect(() => runLinuxResourceHelper(f.file)).toThrow('Pool control operation outcome is unknown')
+    expect(f.result()).toEqual({ ...f.pending, operation_id })
   })
 })

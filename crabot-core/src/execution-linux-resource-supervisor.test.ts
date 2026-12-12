@@ -11,6 +11,8 @@ import { ExecutionControlError } from './execution-control-protocol.js'
 import { LinuxExecutionSlots } from './execution-linux-slots.js'
 import { LinuxExecutionResourceSupervisor } from './execution-linux-resource-supervisor.js'
 import type { ExecutionPlatformState, ExecutionPlatformStateChange } from './execution-platform-state.js'
+import type { LinuxExecutionControlPoolRequest, LinuxExecutionControlPoolSlot } from './execution-control-pool-types.js'
+import { ExecutionResourceLedger } from './execution-resource-ledger.js'
 
 vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
 afterEach(() => { vi.restoreAllMocks() })
@@ -103,14 +105,34 @@ function fixture(kind: 'activate' | 'reclaim' = 'activate') {
     try {
       if (file === '/usr/bin/systemd-run') {
         const unit = args.find(value => value.startsWith('--unit='))!.slice(7), requestFile = args[args.length - 1]
-        const request = json(requestFile) as LinuxExecutionResourceOperationRequest | LinuxExecutionControlReclaimRequest
-        const attempt = backingStore ? backingStore.read(request.kind === 'reclaim_control' ? 'control_dispatch' : 'work_dispatch', request.slot.baseline_id)
-          : json(state + (request.kind === 'reclaim_control' ? '/core' : '/slot') + '-dispatch-' + request.slot.baseline_id + '.json')
+        const request = json(requestFile) as LinuxExecutionResourceOperationRequest | LinuxExecutionControlReclaimRequest | LinuxExecutionControlPoolRequest
+        const pool = request.kind === 'activate_control' || request.kind === 'park_control'
+        const baseline = 'baseline' in request.slot ? request.slot.baseline.baseline_id : request.slot.baseline_id
+        const attempt = backingStore ? backingStore.read(pool ? 'pool_control_dispatch' : request.kind === 'reclaim_control' ? 'control_dispatch' : 'work_dispatch', baseline)
+          : json(state + (request.kind === 'reclaim_control' ? '/core' : '/slot') + '-dispatch-' + baseline + '.json')
         expect(attempt?.phase).toBe('dispatching')
         if (mode === 'lost-start') return callback(new Error('start outcome unknown'), '', '')
         const own = request.helper, helper: Record<string, string> = { ...baseFacts(unit, own.cgroup_path), ControlGroup: '', Type: 'oneshot', RemainAfterExit: 'yes', Restart: 'no',
           ActiveState: 'active', SubState: 'exited', ExecMainCode: '1', ExecMainStatus: '0', ExecMainPID: '101', Result: 'success',
           MemoryMax: String(own.memory_bytes), MemorySwapMax: '0', TasksMax: String(own.pids) }
+        if (pool) {
+          const r = request as LinuxExecutionControlPoolRequest, b = r.slot.baseline, active = r.kind === 'activate_control' || mode === 'reclaiming'
+          const memory = b.resources.memory_bytes + (active ? b.commitment_resources.memory_bytes : 0), pids = b.resources.pids + (active ? b.commitment_resources.pids : 0)
+          const group = '/sys/fs/cgroup' + r.slot.parent.cgroup_path
+          setLimits(group, memory, pids)
+          const owner = unitFacts.get(r.slot.parent.parent)!
+          owner.MemoryMax = String(memory);owner.TasksMax = String(pids)
+          owner.Description = mode === 'wrong-marker' ? 'old-operation' : 'crabot-control-pool-operation-' + r.operation_id
+          const resultState = mode === 'lost-reply' || mode === 'wrong-marker' ? 'unknown' : mode === 'reclaiming' ? 'reclaiming' : active ? 'active' : 'parked'
+          const current = mode === 'reclaiming' ? b.resources.memory_bytes + 4096 : 0
+          files.set(group + '/memory.current', String(current))
+          if (resultState === 'unknown') { helper.ActiveState = 'failed';helper.SubState = 'failed';helper.ExecMainStatus = '1';helper.Result = 'exit-code' }
+          unitFacts.set(unit, helper);files.set('/run/systemd/transient/' + unit, '[Service]')
+          files.set(state + '/pool-core-result-' + baseline + '.json', JSON.stringify({ version: 1, operation_id: r.operation_id,
+            baseline_id: baseline, lease_id: r.lease.lease_id, helper_invocation_id: invocation, state: resultState, memory_current_bytes: resultState === 'unknown' ? null : current }))
+          if (mode === 'wrong-invocation') helper.InvocationID = 'c'.repeat(32)
+          return callback(null, '', '')
+        }
         if (request.kind === 'reclaim_control') {
           const group = '/sys/fs/cgroup' + request.slot.parent.cgroup_path
           const delayed = mode === 'delayed-control-retirement'
@@ -156,8 +178,8 @@ function fixture(kind: 'activate' | 'reclaim' = 'activate') {
     } catch (error) { return callback(error as Error, '', '') }
   }) as typeof execFile)
   const controls: LinuxExecutionControlSlot[] = []
-  const open = (store?: ExecutionPlatformState,objects?:LinuxExecutionObjectCapacity) => {
-    backingStore = store;return new LinuxExecutionResourceSupervisor(state, slots, policy, controls, store,objects)
+  const open = (store?: ExecutionPlatformState,objects?:LinuxExecutionObjectCapacity,pool?:ConstructorParameters<typeof LinuxExecutionResourceSupervisor>[6]) => {
+    backingStore = store;return new LinuxExecutionResourceSupervisor(state, slots, policy, pool ? [] : controls, store,objects,pool)
   }
   return { state, slot, record, slots, policy, files, unitFacts, commands, phases, dispatchFile, json, open,
     mode: (next: typeof mode) => { mode = next }, failPhase: (next: string | null) => { failedPhase = next },
@@ -208,6 +230,186 @@ function sqliteFixtureStore() {
   } as unknown as ExecutionPlatformState
   return { store, rows, phases, fail: (phase: string) => { failure = phase } }
 }
+
+function poolFixture() {
+  const f = fixture(), sql = sqliteFixtureStore(), control = f.control(), mib = 1048576
+  const slot: LinuxExecutionControlPoolSlot = { baseline: { baseline_id: control.slot.baseline_id,
+    pool_id: 'e0000000-0000-4000-8000-000000000001', slot_id: 1, kind: 'control',
+    resources: { memory_bytes: control.slot.parent.memory_bytes, pids: control.slot.parent.pids }, commitment_resources: { memory_bytes: 64 * mib, pids: 8 } },
+    parent: { ...control.slot.parent }, identity: { ...control.slot.identity } }
+  const ledger = new ExecutionResourceLedger({ memory_bytes: 256 * mib, pids: 128 },
+    new Map([[control.slot.instance_id, { memory_bytes: 128 * mib, pids: 64 }], ['b'.repeat(64), { memory_bytes: 128 * mib, pids: 64 }]]),
+    undefined, [], undefined, [slot.baseline], change => {
+      if (change.after) sql.rows.set('pool_lease:' + change.after.lease_id, structuredClone(change.after))
+      else sql.rows.delete('pool_lease:' + change.before!.lease_id)
+      return true
+    })
+  const original = ledger.reserveControlSlot(slot.baseline.baseline_id, { instance_id: control.slot.instance_id,
+    uid: control.slot.uid, gid: control.slot.uid, boot_id: slot.identity.boot_id, binding_sha256: 'a'.repeat(64),
+    startup_id: 'e0000000-0000-4000-8000-000000000002' })
+  if (original.status !== 'reserved') throw new Error('Expected original pool control')
+  const lease = ledger.commitControlSlot(original.lease)
+  sql.rows.set('pool_slot:' + slot.baseline.baseline_id, structuredClone(slot))
+  sql.rows.set('pool_baseline:' + slot.baseline.baseline_id, structuredClone(slot.baseline))
+  sql.rows.set('core:' + slot.baseline.baseline_id, f.json(control.coreFile))
+  const open = (objects?: LinuxExecutionObjectCapacity, store = sql.store) => f.open(store, objects, { slots: [slot], ledger })
+  const replace = () => {
+    ledger.releaseControlSlot(lease, 'stopped')
+    const next = ledger.reserveControlSlot(slot.baseline.baseline_id, { instance_id: 'b'.repeat(64), uid: 62002, gid: 62002,
+      boot_id: slot.identity.boot_id, binding_sha256: 'b'.repeat(64), startup_id: 'e0000000-0000-4000-8000-000000000003' })
+    if (next.status !== 'reserved') throw new Error('Expected replacement pool control')
+    ledger.commitControlSlot(next.lease)
+    sql.rows.set('core:' + slot.baseline.baseline_id, { version: 1, baseline_id: slot.baseline.baseline_id,
+      instance_id: 'b'.repeat(64), uid: 62002, phase: 'idle', launch: null, birth: null })
+    return next.lease
+  }
+  return { ...f, sql, poolSlot: slot, lease, ledger, open, replace, group: control.group,
+    dispatch: () => sql.rows.get('pool_control_dispatch:' + slot.baseline.baseline_id) }
+}
+
+describe('pool control through the original shared helper supervisor (OS/SQL seams)', () => {
+  it('refuses the legacy permanent-control provisioner after pool configuration is selected', () => {
+    const f = poolFixture(), supervisor = f.open()
+    expect(() => supervisor.stageControl(f.control().slot, [])).toThrow('NOT_READY')
+    expect(f.commands).toEqual([])
+  })
+
+  it('serializes a fresh cached observation with a park of the same original control lease', async () => {
+    const f = poolFixture(), objects = { inventory: vi.fn(), verify: vi.fn(async () => {}), verifyHelperLaunch: vi.fn() }
+    const supervisor = f.open(objects as unknown as LinuxExecutionObjectCapacity)
+    await supervisor.runControlPool(f.lease, 'activate_control')
+    let release!: () => void, entered!: () => void
+    const waiting = new Promise<void>(resolve => { entered = resolve })
+    objects.verify.mockImplementationOnce(async () => { entered(); await new Promise<void>(resolve => { release = resolve }) })
+    const observing = supervisor.runControlPool(f.lease, 'activate_control')
+    await waiting
+    f.ledger.markControlSlotUnknown(f.lease)
+    await expect(supervisor.runControlPool(f.lease, 'park_control')).rejects.toThrow('OUTCOME_UNKNOWN')
+    objects.verify.mockImplementation(async () => {}); release()
+    expect((await observing).state).toBe('active')
+    expect(f.commands.filter(c => c.file === '/usr/bin/systemd-run')).toHaveLength(1)
+    expect(f.ledger.snapshot().leases[0].state).toBe('unknown')
+  })
+
+  it('rechecks the native target after object-capacity observation before reusing a cached result', async () => {
+    const f = poolFixture(), objects = { inventory: vi.fn(), verify: vi.fn(async () => {}), verifyHelperLaunch: vi.fn() }
+    const supervisor = f.open(objects as unknown as LinuxExecutionObjectCapacity)
+    await supervisor.runControlPool(f.lease, 'activate_control')
+    objects.verify.mockImplementation(async () => { f.files.set(f.group + '/cgroup.events', 'populated 1\nfrozen 0') })
+    await expect(supervisor.runControlPool(f.lease, 'activate_control')).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.commands.filter(c => c.file === '/usr/bin/systemd-run')).toHaveLength(1)
+    expect(f.ledger.snapshot().leases).toHaveLength(1)
+  })
+
+  it('publishes prepared/dispatching before the fixed helper and retires it after native target observation', async () => {
+    const f = poolFixture(), supervisor = f.open(), used = f.ledger.used()
+    const result = await supervisor.runControlPool(f.lease, 'activate_control')
+    expect(result.state).toBe('active')
+    expect(f.sql.phases).toEqual(['prepared', 'dispatching', 'confirmed', 'retired'])
+    expect(f.dispatch().request.lease.lease_id).toBe(f.lease.lease_id)
+    expect(f.commands.filter(c => c.file === '/usr/bin/systemd-run')).toHaveLength(1)
+    expect(f.commands.find(c => c.file === '/usr/bin/systemd-run')!.args.at(-1)).toBe(f.state + '/pool-core-operation-' + f.lease.baseline_id + '.json')
+    expect(f.unitFacts.has(f.dispatch().request.helper.unit)).toBe(false)
+    expect(f.ledger.used()).toEqual(used)
+    expect((await supervisor.runControlPool(f.lease, 'activate_control')).state).toBe('active')
+    expect(f.commands.filter(c => c.file === '/usr/bin/systemd-run')).toHaveLength(1)
+  })
+
+  it('requires unknown C to park and retains the charge even after an independently retired parked helper', async () => {
+    const f = poolFixture(), supervisor = f.open()
+    await supervisor.runControlPool(f.lease, 'activate_control')
+    await expect(supervisor.runControlPool(f.lease, 'park_control')).rejects.toThrow('NOT_READY')
+    f.ledger.markControlSlotUnknown(f.lease)
+    const used = f.ledger.used(), result = await supervisor.runControlPool(f.lease, 'park_control')
+    expect(result.state).toBe('parked'); expect(f.dispatch().phase).toBe('retired')
+    expect(f.files.get(f.group + '/memory.max')).toBe(String(f.poolSlot.parent.memory_bytes))
+    expect(f.ledger.used()).toEqual(used); expect(f.ledger.snapshot().leases[0]).toMatchObject({ state: 'unknown' })
+    await expect(supervisor.runControlPool(f.lease, 'activate_control')).rejects.toThrow('NOT_READY')
+  })
+
+  it('keeps an unobserved dispatched attempt in the same helper count and does not retry it on recovery', async () => {
+    const f = poolFixture(), supervisor = f.open(); f.mode('lost-start')
+    await expect(supervisor.runControlPool(f.lease, 'activate_control')).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.dispatch().phase).toBe('dispatching')
+    await expect(supervisor.run(f.record, 'activate')).rejects.toThrow('CAPACITY_WAIT')
+    const next = f.open()
+    await expect(next.reconcileControlPool(f.lease.baseline_id)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.commands.filter(c => c.file === '/usr/bin/systemd-run')).toHaveLength(1)
+  })
+
+  it.each(['confirmed', 'retired'])('recovers a failed %s write by observing the original helper only', async phase => {
+    const f = poolFixture(), supervisor = f.open(), used = f.ledger.used()
+    f.sql.fail(phase)
+    await expect(supervisor.runControlPool(f.lease, 'activate_control')).rejects.toThrow('SERVICE_UNAVAILABLE')
+    expect(supervisor.persistenceBlocked).toBe(true)
+    const recovered = sqliteFixtureStore()
+    for (const [key, value] of f.sql.rows) recovered.rows.set(key, structuredClone(value))
+    const next = f.open(undefined, recovered.store)
+    expect((await next.reconcileControlPool(f.lease.baseline_id))?.state).toBe('active')
+    expect(recovered.rows.get('pool_control_dispatch:' + f.lease.baseline_id).phase).toBe('retired')
+    expect(f.commands.filter(c => c.file === '/usr/bin/systemd-run')).toHaveLength(1)
+    expect(f.ledger.used()).toEqual(used)
+  })
+
+  it.each([['lost-reply', 'active'], ['wrong-invocation', 'unknown']] as const)(
+    'observes %s without replaying activation or returning control credit', async (mode, expected) => {
+      const f = poolFixture(), supervisor = f.open(), used = f.ledger.used(); f.mode(mode)
+      expect((await supervisor.runControlPool(f.lease, 'activate_control')).state).toBe(expected)
+      expect(f.dispatch().phase).toBe('retired'); expect(f.ledger.used()).toEqual(used)
+      expect(f.json(f.state + '/pool-core-result-' + f.lease.baseline_id + '.json').state).toBe(mode === 'lost-reply' ? 'unknown' : 'active')
+      expect(f.commands.filter(c => c.file === '/usr/bin/systemd-run')).toHaveLength(1)
+    })
+
+  it('retires a never-dispatched prepared record without spawning a helper or clearing control C', async () => {
+    const f = poolFixture(), supervisor = f.open()
+    vi.mocked(fs.fsyncSync).mockImplementationOnce(() => { throw new Error('transport sync failed') })
+    await expect(supervisor.runControlPool(f.lease, 'activate_control')).rejects.toThrow('SERVICE_UNAVAILABLE')
+    expect(f.dispatch().phase).toBe('prepared'); expect(f.commands).toEqual([])
+    f.ledger.markControlSlotUnknown(f.lease)
+    const used = f.ledger.used(), next = f.open()
+    expect(await next.reconcileControlPool(f.lease.baseline_id)).toBeNull()
+    expect(f.dispatch().phase).toBe('retired'); expect(f.ledger.used()).toEqual(used); expect(f.commands).toEqual([])
+  })
+
+  it('retires only the verified helper when target outcome stays unknown, so a work helper can still run', async () => {
+    const f = poolFixture(), supervisor = f.open(); f.mode('wrong-marker')
+    expect((await supervisor.runControlPool(f.lease, 'activate_control')).state).toBe('unknown')
+    expect(f.dispatch().phase).toBe('retired')
+    expect(f.ledger.snapshot().leases).toHaveLength(1)
+    f.mode('success')
+    expect((await supervisor.run(f.record, 'activate')).state).toBe('active')
+    expect(f.commands.filter(c => c.file === '/usr/bin/systemd-run')).toHaveLength(2)
+  })
+
+  it('retains a reclaiming control peak and permits only another explicit park after the original helper retires', async () => {
+    const f = poolFixture(), supervisor = f.open()
+    f.ledger.markControlSlotUnknown(f.lease); f.mode('reclaiming')
+    expect((await supervisor.runControlPool(f.lease, 'park_control')).state).toBe('reclaiming')
+    expect(f.dispatch().phase).toBe('retired')
+    expect(f.files.get(f.group + '/memory.max')).toBe(String(80 * 1048576))
+    f.mode('success')
+    expect((await supervisor.runControlPool(f.lease, 'park_control')).state).toBe('parked')
+    expect(f.commands.filter(c => c.file === '/usr/bin/systemd-run')).toHaveLength(2)
+    expect(f.ledger.snapshot().leases).toHaveLength(1)
+  })
+
+  it('refuses stale lease callbacks without overwriting the replacement metadata or blocking its ledger', async () => {
+    const f = poolFixture(), supervisor = f.open(), replacement = f.replace(), before = structuredClone([...f.sql.rows])
+    await expect(supervisor.runControlPool(f.lease, 'park_control')).rejects.toThrow()
+    expect([...f.sql.rows]).toEqual(before); expect(f.ledger.persistenceBlocked).toBe(false)
+    expect(f.ledger.snapshot().leases[0]).toMatchObject({ lease_id: replacement.lease_id, state: 'committed' })
+    expect(f.commands).toEqual([])
+  })
+
+  it('does not dispatch after a native object-capacity await changes the original lease', async () => {
+    const f = poolFixture()
+    const objects = { inventory: vi.fn(), verify: vi.fn(async () => { f.replace() }), verifyHelperLaunch: vi.fn() } as unknown as LinuxExecutionObjectCapacity
+    const supervisor = f.open(objects)
+    await expect(supervisor.runControlPool(f.lease, 'activate_control')).rejects.toThrow()
+    expect(f.commands).toEqual([]); expect(f.dispatch().phase).toBe('prepared')
+    expect(f.ledger.snapshot().leases[0]).toMatchObject({ instance_id: 'b'.repeat(64), state: 'committed' })
+  })
+})
 
 describe('SQLite supervisor record routing with OS/backend doubles', () => {
   it('publishes a newly prepared control only after its exact SQL row exists, without resetting the work slot', async () => {

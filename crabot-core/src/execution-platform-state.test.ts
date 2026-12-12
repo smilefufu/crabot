@@ -145,7 +145,7 @@ describe.skipIf(process.platform === 'win32')('Root-private execution SQLite rec
     const actual = new Database(file(state), { readonly: true })
     try {
       expect(actual.pragma('journal_mode', { simple: true })).toBe('delete')
-      expect(actual.pragma('user_version', { simple: true })).toBe(3)
+      expect(actual.pragma('user_version', { simple: true })).toBe(4)
       expect(actual.prepare('SELECT kind, id FROM execution_records').all()).toEqual([{ kind: 'instance', id: 'b' }])
     } finally { actual.close() }
     expect(fs.readdirSync(state)).toEqual(['execution-state.sqlite'])
@@ -208,7 +208,7 @@ describe.skipIf(process.platform === 'win32')('Root-private execution SQLite rec
     expect(fs.readFileSync(file(corrupt), 'utf8')).toBe('corrupt-private-state')
     const { state, db } = create();db.close()
     expect(() => new ExecutionPlatformState(state, { ...profile, records: 49 }, owner)).toThrow()
-    for (const version of [1, 2]) {
+    for (const version of [1, 2, 3]) {
       const raw = new Database(file(state));raw.pragma('user_version = ' + version);raw.close()
       expect(() => new ExecutionPlatformState(state, profile, owner)).toThrow()
     }

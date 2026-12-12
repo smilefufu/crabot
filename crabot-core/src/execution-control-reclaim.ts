@@ -16,7 +16,7 @@ export function copyExecutionControlSlot(value: LinuxExecutionControlSlot): Linu
 }
 
 /** Does not infer idle from a missing file or an absent process. */
-export function assertIdleExecutionControlRecord(value: LinuxExecutionManagedCoreRecord, slot: LinuxExecutionControlSlot): void {
+export function assertIdleExecutionControlRecord(value: LinuxExecutionManagedCoreRecord, slot: Pick<LinuxExecutionControlSlot, 'baseline_id' | 'instance_id' | 'uid'>): void {
   if (!value || Object.keys(value).sort().join(',') !== 'baseline_id,birth,instance_id,launch,phase,uid,version'
     || value.version !== 1 || value.baseline_id !== slot.baseline_id || value.instance_id !== slot.instance_id || value.uid !== slot.uid
     || value.phase !== 'idle' || value.launch !== null || value.birth !== null) throw new Error('Control slot is not the original idle binding')

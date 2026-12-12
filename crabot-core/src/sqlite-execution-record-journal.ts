@@ -1,7 +1,7 @@
 import type { ExecutionPlatformRecordMap } from './execution-platform-state-types.js'
 import type { ExecutionPlatformState, ExecutionPlatformStateChange } from './execution-platform-state.js'
 
-type Kind = 'core' | 'work_dispatch' | 'control_dispatch'
+type Kind = 'core' | 'work_dispatch' | 'control_dispatch' | 'pool_control_dispatch'
 
 /** Structural journal for fixed Core/helper records; no implicit record creation on recovery. */
 export class SqliteExecutionRecordJournal<K extends Kind> {

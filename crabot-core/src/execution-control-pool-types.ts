@@ -3,11 +3,12 @@ import type { LinuxExecutionResourceIdentity } from './execution-domain-types.js
 import type { ExecutionBackendRoleLimit, LinuxExecutionResourceHelper } from './execution-opensandbox-types.js'
 
 /** Canonical fields: protocol-execution-control §1.12. Root-only pool transitions. */
-export interface LinuxExecutionControlPoolSlot {
+export interface LinuxExecutionResourcePoolSlot {
   baseline: ExecutionResourcePoolBaseline
   parent: ExecutionBackendRoleLimit
   identity: LinuxExecutionResourceIdentity
 }
+export interface LinuxExecutionControlPoolSlot extends LinuxExecutionResourcePoolSlot {}
 export interface LinuxExecutionControlPoolRequest {
   version: 1
   operation_id: string
@@ -24,4 +25,12 @@ export interface LinuxExecutionControlPoolResult {
   helper_invocation_id: string | null
   state: 'pending' | 'active' | 'parked' | 'reclaiming' | 'unknown'
   memory_current_bytes: number | null
+}
+export interface LinuxExecutionControlPoolRecord {
+  version: 1
+  request: LinuxExecutionControlPoolRequest
+  phase: 'prepared' | 'dispatching' | 'confirmed' | 'retired'
+  helper_invocation_id: string | null
+  helper_exit: { code: number; status: number; result: string } | null
+  observed_result: LinuxExecutionControlPoolResult | null
 }

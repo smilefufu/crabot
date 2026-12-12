@@ -17,6 +17,10 @@ import { SqliteExecutionRecordJournal } from './sqlite-execution-record-journal.
 import { copyResourceFloor } from './execution-resource-floor.js'
 import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
 import type { LinuxExecutionObjectCapacity } from './execution-linux-object-capacity.js'
+import type { ExecutionResourceLedger } from './execution-resource-ledger.js'
+import type { ExecutionControlPoolLease } from './execution-resource-types.js'
+import type { LinuxExecutionControlPoolSlot, LinuxExecutionControlPoolRequest, LinuxExecutionControlPoolResult, LinuxExecutionControlPoolRecord } from './execution-control-pool-types.js'
+import { copyLinuxExecutionControlPoolSlot, copyControlPoolLease, assertCurrentControlPoolLease } from './execution-resource-pool-slot.js'
 
 const environment = { PATH: '/usr/bin:/bin', LANG: 'C', SYSTEMD_COLORS: '0', SYSTEMD_PAGER: 'cat' }
 const positive = (value: number) => Number.isSafeInteger(value) && value > 0
@@ -87,8 +91,15 @@ async function command(file: string, args: string[]): Promise<string> {
     (error, stdout) => { if (error) reject(new ExecutionControlError('OUTCOME_UNKNOWN'));else resolve(stdout.trim()) }))
 }
 
-type HelperRequest = LinuxExecutionResourceOperationRequest | LinuxExecutionControlReclaimRequest
-type HelperRecord = LinuxExecutionResourceOperationRecord | LinuxExecutionControlReclaimRecord
+type HelperRequest = LinuxExecutionResourceOperationRequest | LinuxExecutionControlReclaimRequest | LinuxExecutionControlPoolRequest
+type HelperRecord = LinuxExecutionResourceOperationRecord | LinuxExecutionControlReclaimRecord | LinuxExecutionControlPoolRecord
+interface ControlPool {
+  slots: ReadonlyArray<LinuxExecutionControlPoolSlot>
+  ledger: Pick<ExecutionResourceLedger, 'snapshot' | 'getPoolBaseline' | 'persistenceBlocked'>
+}
+const isPoolRequest = (request: HelperRequest): request is LinuxExecutionControlPoolRequest => request.kind === 'activate_control' || request.kind === 'park_control'
+const baselineOf = (request: HelperRequest) => isPoolRequest(request) ? request.slot.baseline.baseline_id : request.slot.baseline_id
+const transportPrefix = (request: HelperRequest) => isPoolRequest(request) ? 'pool-core' : request.kind === 'reclaim_control' ? 'core' : 'slot'
 interface Dispatch<T extends HelperRecord = HelperRecord> {
   journal: Pick<PrivateExecutionJournal<T>, 'write'>
   value: T
@@ -101,12 +112,13 @@ export class LinuxExecutionResourceSupervisor {
   private readonly preparingHelpers = new Set<string>()
   private readonly installed = new Map<string, string>()
   private readonly controls = new Map<string, LinuxExecutionControlSlot>()
+  private readonly poolControls = new Map<string, LinuxExecutionControlPoolSlot>()
   private readonly policy: LinuxExecutionResourceHelperPolicy
   private blocked = false
 
   constructor(private readonly state: string, private readonly slots: LinuxExecutionSlots, policy: LinuxExecutionResourceHelperPolicy,
     controls: ReadonlyArray<LinuxExecutionControlSlot> = [], private readonly store?: ExecutionPlatformState,
-    private readonly objects?: LinuxExecutionObjectCapacity) {
+    private readonly objects?: LinuxExecutionObjectCapacity, private readonly pool?: ControlPool) {
     if (process.platform !== 'linux' || process.getuid?.() !== 0) throw new ExecutionControlError('NOT_READY')
     this.policy = structuredClone(policy)
     directory(state)
@@ -151,14 +163,28 @@ export class LinuxExecutionResourceSupervisor {
         this.validateControlRecord(journal.initial, slot);this.dispatches.set(slot.baseline_id, { journal, value: journal.initial })
       }
     }
+    if (pool) {
+      if (!store || controls.length || !Array.isArray(pool.slots) || pool.slots.length > 200 || pool.ledger.persistenceBlocked !== false) throw new ExecutionControlError('NOT_READY')
+      for (const value of pool.slots) {
+        const slot = copyLinuxExecutionControlPoolSlot(value), id = slot.baseline.baseline_id, root = slot.parent.cgroup_path
+        if (ids.has(id) || roots.some(other => root === other || root.startsWith(other + '/') || other.startsWith(root + '/'))
+          || !isDeepStrictEqual(pool.ledger.getPoolBaseline(id), slot.baseline) || !isDeepStrictEqual(store.read('pool_slot', id), slot)) throw new ExecutionControlError('NOT_READY')
+        ids.add(id);roots.push(root);this.poolControls.set(id, slot)
+        const raw = store.read('pool_control_dispatch', id)
+        if (raw) {
+          this.validatePoolRecord(raw, slot)
+          this.dispatches.set(id, { journal: new SqliteExecutionRecordJournal(store, 'pool_control_dispatch', id), value: raw })
+        }
+      }
+    }
   }
 
-  get persistenceBlocked(): boolean { return this.blocked || this.slots.persistenceBlocked || this.store?.persistenceBlocked === true }
+  get persistenceBlocked(): boolean { return this.blocked || this.slots.persistenceBlocked || this.store?.persistenceBlocked === true || this.pool?.ledger.persistenceBlocked === true }
 
   /** A fixed online provisioner supplies already charged B and commits the original slot before publication. */
   stageControl(value: LinuxExecutionControlSlot, work: ReadonlyArray<LinuxExecutionResourceSlot>): () => void {
     this.writable()
-    if (!this.store) throw new ExecutionControlError('NOT_READY')
+    if (!this.store || this.pool) throw new ExecutionControlError('NOT_READY')
     const slot = copyExecutionControlSlot(value), existing = this.controls.get(slot.baseline_id)
     if (existing && !isDeepStrictEqual(existing, slot)) throw new ExecutionControlError('NOT_READY')
     const roots = [this.policy.parent.cgroup_path, ...this.slots.snapshot().slots.map(item => item.parent.cgroup_path),
@@ -416,6 +442,135 @@ export class LinuxExecutionResourceSupervisor {
     await this.retire(dispatch);return structuredClone(observed)
   }
 
+  /** Same global helper quota as work. Only the original owner can activate or park a pool parent. */
+  async runControlPool(reference: ExecutionControlPoolLease, kind: LinuxExecutionControlPoolRequest['kind']): Promise<LinuxExecutionControlPoolResult> {
+    this.writable()
+    const lease = copyControlPoolLease(reference), slot = this.poolControls.get(lease.baseline_id)
+    if (!slot || !['activate_control', 'park_control'].includes(kind) || this.busy.has(lease.baseline_id)) return unknown()
+    let current = this.poolCurrent(slot, lease)
+    if (kind === 'activate_control' && current.state !== 'committed') throw new ExecutionControlError('NOT_READY')
+    if (kind === 'park_control' && current.state !== 'unknown') throw new ExecutionControlError('NOT_READY')
+    await this.reconcileControlPool(lease.baseline_id)
+    current = this.poolCurrent(slot, lease)
+    if (kind === 'activate_control' && current.state !== 'committed' || kind === 'park_control' && current.state !== 'unknown') throw new ExecutionControlError('NOT_READY')
+    if (this.busy.has(lease.baseline_id)) return unknown()
+    this.busy.add(lease.baseline_id)
+    try {
+      const previous = this.poolDispatch(lease.baseline_id)
+      if (previous && previous.value.phase !== 'retired') return unknown()
+      if (previous?.value.request.lease.lease_id === lease.lease_id && previous.value.request.kind === kind) {
+        const observed = previous.value.observed_result, expected = kind === 'activate_control' ? 'active' : 'parked'
+        if (observed?.state === expected) {
+          const memory = await this.poolTarget(previous.value.request, expected)
+          return { ...structuredClone(observed), memory_current_bytes: memory }
+        }
+        if (kind === 'activate_control' && previous.value.helper_invocation_id !== null) return unknown()
+      }
+      this.installation();this.assertHelperCapacity()
+      this.limits(this.policy.parent.cgroup_path, this.policy.parent.memory_bytes, this.policy.parent.pids, this.policy.parent.nano_cpus)
+      const operation_id = randomUUID(), unit = 'crabot-resource-' + operation_id.replace(/-/g, '') + '.service'
+      const request: LinuxExecutionControlPoolRequest = { version: 1, operation_id, kind, slot: structuredClone(slot), lease: structuredClone(current),
+        helper: { ...this.policy.budget, unit, cgroup_path: this.policy.parent.cgroup_path + '/' + unit } }
+      this.poolCurrent(slot, lease)
+      const initial: LinuxExecutionControlPoolRecord = { version: 1, request, phase: 'prepared',
+        helper_invocation_id: null, helper_exit: null, observed_result: null }
+      const dispatch = this.saveInitial(lease.baseline_id, initial)
+      this.transport('pool-core-operation-' + lease.baseline_id + '.json', request)
+      this.transport('pool-core-result-' + lease.baseline_id + '.json', { version: 1, operation_id, baseline_id: lease.baseline_id,
+        lease_id: lease.lease_id, helper_invocation_id: null, state: 'pending', memory_current_bytes: null })
+      await this.launch(dispatch)
+      const deadline = performance.now() + request.helper.timeout_ms + 7000
+      for (;;) {
+        this.poolCurrent(slot, lease)
+        const facts = await this.unit(unit)
+        if (this.finished(facts, request)) return await this.confirmPoolAndRetire(dispatch, facts)
+        if (performance.now() >= deadline) return unknown()
+        await pause(50)
+      }
+    } finally { this.busy.delete(lease.baseline_id) }
+  }
+
+  /** Recovery observes only the original attempt and does not start a helper or a Core. */
+  async reconcileControlPool(baseline_id: string): Promise<LinuxExecutionControlPoolResult | null> {
+    this.writable()
+    if (!this.poolControls.has(baseline_id) || this.busy.has(baseline_id)) return unknown()
+    const dispatch = this.poolDispatch(baseline_id)
+    if (!dispatch) return null
+    const request = dispatch.value.request
+    if (dispatch.value.phase === 'retired') {
+      if (!this.collected(request)) return unknown()
+      return structuredClone(dispatch.value.observed_result)
+    }
+    this.poolCurrent(request.slot, request.lease)
+    if (dispatch.value.phase === 'prepared') {
+      if (!this.collected(request)) return unknown()
+      this.save(dispatch, { ...dispatch.value, phase: 'retired' });return null
+    }
+    this.busy.add(baseline_id)
+    try {
+      if (dispatch.value.phase === 'confirmed') {
+        await this.retire(dispatch);return structuredClone(dispatch.value.observed_result)
+      }
+      const facts = await this.unit(request.helper.unit)
+      if (!this.finished(facts, request)) return unknown()
+      return await this.confirmPoolAndRetire(dispatch, facts)
+    } finally { this.busy.delete(baseline_id) }
+  }
+
+  private poolCurrent(slot: LinuxExecutionControlPoolSlot, lease: ExecutionControlPoolLease): ExecutionControlPoolLease {
+    this.writable()
+    const id = slot.baseline.baseline_id, current = this.pool?.ledger.snapshot().leases.find(row => row.lease_id === lease.lease_id)
+    if (!this.store || !current || current.kind !== 'control' || !isDeepStrictEqual(this.poolControls.get(id), slot)
+      || !isDeepStrictEqual(this.store.read('pool_slot', id), slot) || !isDeepStrictEqual(this.store.read('pool_baseline', id), slot.baseline)
+      || lease.baseline_id !== id || lease.pool_id !== slot.baseline.pool_id || lease.slot_id !== slot.baseline.slot_id
+      || lease.boot_id !== slot.identity.boot_id) return unknown()
+    assertCurrentControlPoolLease(current, lease)
+    const stored = this.store.read('pool_lease', lease.lease_id), core = this.store.read('core', id)
+    if (!stored || stored.kind !== 'control' || !core) return unknown()
+    assertCurrentControlPoolLease(stored, lease)
+    assertIdleExecutionControlRecord(core, { baseline_id: id, instance_id: lease.instance_id, uid: lease.uid })
+    return current
+  }
+
+  private async poolTarget(request: LinuxExecutionControlPoolRequest, state: 'active' | 'parked'): Promise<number> {
+    const { slot, lease } = request, b = slot.baseline, parked = state === 'parked'
+    this.poolCurrent(slot, lease)
+    const memory = parked ? b.resources.memory_bytes : b.resources.memory_bytes + b.commitment_resources.memory_bytes,
+      pids = parked ? b.resources.pids : b.resources.pids + b.commitment_resources.pids
+    await this.objects?.verify('control', slot)
+    this.poolCurrent(slot, lease)
+    const value = await this.target(request, memory, pids, true, true, 'crabot-control-pool-operation-')
+    if (parked && value > b.resources.memory_bytes) return unknown()
+    this.poolCurrent(slot, lease)
+    return value
+  }
+
+  private async confirmPoolAndRetire(dispatch: Dispatch<LinuxExecutionControlPoolRecord>, facts: Map<string, string>): Promise<LinuxExecutionControlPoolResult> {
+    const request = dispatch.value.request, invocation = facts.get('InvocationID')!
+    this.poolCurrent(request.slot, request.lease)
+    let observed: LinuxExecutionControlPoolResult = { version: 1, operation_id: request.operation_id, baseline_id: request.lease.baseline_id,
+      lease_id: request.lease.lease_id, helper_invocation_id: invocation, state: 'unknown', memory_current_bytes: null }
+    try {
+      const result = new PrivateExecutionJournal<LinuxExecutionControlPoolResult>(this.state, 'pool-core-result-' + request.lease.baseline_id + '.json', 8192).initial
+      this.poolResult(result, request)
+      const success = facts.get('ExecMainCode') === '1' && facts.get('ExecMainStatus') === '0' && facts.get('Result') === 'success'
+      if (result.helper_invocation_id === invocation && result.state !== 'pending' && (success || result.state === 'unknown')) {
+        const expected = request.kind === 'activate_control' ? 'active' : 'parked'
+        if (result.state === expected || result.state === 'unknown') {
+          const memory = await this.poolTarget(request, expected)
+          observed = { ...observed, state: expected, memory_current_bytes: memory }
+        } else if (result.state === 'reclaiming') observed = { ...observed, state: 'reclaiming', memory_current_bytes: result.memory_current_bytes }
+      }
+    } catch {
+      // A failed target/result does not release C. Only the independently verified helper can be retired.
+      this.poolCurrent(request.slot, request.lease)
+    }
+    this.save(dispatch, { ...dispatch.value, phase: 'confirmed', helper_invocation_id: invocation,
+      helper_exit: { code: Number(facts.get('ExecMainCode')), status: Number(facts.get('ExecMainStatus')), result: facts.get('Result')! }, observed_result: observed })
+    await this.retire(dispatch)
+    return structuredClone(observed)
+  }
+
   private controlCurrent(slot: LinuxExecutionControlSlot): void {
     if (!isDeepStrictEqual(this.controls.get(slot.baseline_id), slot)) return unknown()
     if (this.store && !isDeepStrictEqual(this.store.read('control_slot', slot.baseline_id), slot)) return unknown()
@@ -453,16 +608,22 @@ export class LinuxExecutionResourceSupervisor {
 
   private async launch<T extends HelperRecord>(dispatch: Dispatch<T>,record?:ExecutionDomainRecord): Promise<void> {
     const { request } = dispatch.value
-    const { helper, slot } = request
+    const { helper } = request
     const assertPrepared=()=>{
       if(dispatch.value.phase!=='prepared'||!this.collected(request))return unknown()
       if(request.kind==='reclaim_control')this.controlCurrent(request.slot)
+      else if(isPoolRequest(request)) {
+        const lease = this.poolCurrent(request.slot,request.lease)
+        if(request.kind==='activate_control'&&lease.state!=='committed'||request.kind==='park_control'&&lease.state!=='unknown')return unknown()
+      }
       else {if(!record)return unknown();this.current(record,request)}
     }
     assertPrepared()
     const objects=this.objects
     try {
-      objects?.inventory(this.slots.snapshot().slots.length,this.controls.size,this.policy.max_in_flight)
+      const baselines = this.pool?.ledger.snapshot().pool_baselines ?? []
+      objects?.inventory(this.slots.snapshot().slots.length + baselines.filter(row => row.kind === 'work').length,
+        this.controls.size + baselines.filter(row => row.kind === 'control').length, this.policy.max_in_flight)
       await objects?.verify('helper')
       assertPrepared()
       if(objects) {
@@ -499,14 +660,14 @@ export class LinuxExecutionResourceSupervisor {
     // No await between the last census, durable dispatch stage, and the actual launch.
     this.save(dispatch,{...dispatch.value,phase:'dispatching'})
     await command('/usr/bin/systemd-run', ['--quiet', '--no-block', '--unit=' + helper.unit, '--slice=' + this.policy.parent.parent,
-      ...(request.kind === 'reclaim' ? ['--property=DefaultDependencies=no'] : []),
+      ...(request.kind === 'reclaim' || request.kind === 'park_control' ? ['--property=DefaultDependencies=no'] : []),
       '--property=Type=oneshot', '--property=RemainAfterExit=yes', '--property=CollectMode=inactive', '--property=Restart=no',
       '--property=KillMode=control-group', '--property=SendSIGKILL=yes', '--property=NoNewPrivileges=yes', '--property=CapabilityBoundingSet=',
       '--property=TimeoutStartSec=' + helper.timeout_ms + 'ms', '--property=TimeoutStopSec=2s', '--property=MemoryMax=' + helper.memory_bytes,
       '--property=MemorySwapMax=0', '--property=TasksMax=' + helper.pids, '--property=CPUQuota=' + helper.nano_cpus / 10000000 + '%',
       '--property=StandardOutput=null', '--property=StandardError=journal',
       '--property=UnsetEnvironment=NODE_OPTIONS NODE_PATH LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT',
-      '--', this.policy.node_path, this.policy.program_path, path.join(this.state, (request.kind === 'reclaim_control' ? 'core' : 'slot') + '-operation-' + slot.baseline_id + '.json')])
+      '--', this.policy.node_path, this.policy.program_path, path.join(this.state, transportPrefix(request) + '-operation-' + baselineOf(request) + '.json')])
   }
 
   private async waitForHelperRetirement(prior: ReadonlyArray<Dispatch>): Promise<boolean> {
@@ -544,20 +705,23 @@ export class LinuxExecutionResourceSupervisor {
     return structuredClone(observed)
   }
 
-  private async target(request: Pick<LinuxExecutionResourceOperationRequest,'slot'|'operation_id'>, memory: number, pids: number, marker: boolean | 'previous', empty = true): Promise<number> {
+  private async target(request: { slot: Pick<LinuxExecutionResourceSlot, 'parent' | 'identity'>; operation_id: string }, memory: number, pids: number,
+    marker: boolean | 'previous', empty = true, prefix = 'crabot-resource-operation-'): Promise<number> {
     const { slot } = request, group = '/sys/fs/cgroup' + slot.parent.cgroup_path
     this.limits(slot.parent.cgroup_path, memory, pids, slot.parent.nano_cpus)
     if (read('/proc/sys/kernel/random/boot_id', 64) !== slot.identity.boot_id || fs.statSync(group, { bigint: true }).ino.toString() !== slot.identity.cgroup_inode
       || empty && (flat(group + '/cgroup.events').get('populated') !== '0' || flat(group + '/cgroup.stat').get('nr_descendants') !== '0')) return unknown()
     const facts = await this.unit(slot.parent.parent)
     this.transient(facts, slot.parent.parent)
-    const prefix = 'crabot-resource-operation-', description = facts.get('Description') ?? ''
+    const description = facts.get('Description') ?? ''
     if (facts.get('InvocationID') !== slot.identity.invocation_id || facts.get('ControlGroup') !== slot.parent.cgroup_path || facts.get('Job') !== ''
       || facts.get('MemoryMax') !== String(memory) || facts.get('TasksMax') !== String(pids)
       || marker === true && description !== prefix + request.operation_id
       || marker === 'previous' && (!description.startsWith(prefix) || !controlUuid(description.slice(prefix.length))
         || description === prefix + request.operation_id)) return unknown()
-    if (fs.statSync(group, { bigint: true }).ino.toString() !== slot.identity.cgroup_inode) return unknown()
+    this.limits(slot.parent.cgroup_path, memory, pids, slot.parent.nano_cpus)
+    if (read('/proc/sys/kernel/random/boot_id', 64) !== slot.identity.boot_id || fs.statSync(group, { bigint: true }).ino.toString() !== slot.identity.cgroup_inode
+      || empty && (flat(group + '/cgroup.events').get('populated') !== '0' || flat(group + '/cgroup.stat').get('nr_descendants') !== '0')) return unknown()
     return numeric(group + '/memory.current')
   }
 
@@ -691,6 +855,42 @@ export class LinuxExecutionResourceSupervisor {
     if (dispatch && dispatch.value.request.kind !== 'reclaim_control') return unknown()
     return dispatch as Dispatch<LinuxExecutionControlReclaimRecord> | undefined
   }
+  private poolDispatch(baseline: string): Dispatch<LinuxExecutionControlPoolRecord> | undefined {
+    const dispatch = this.dispatches.get(baseline)
+    if (dispatch && !isPoolRequest(dispatch.value.request)) return unknown()
+    return dispatch as Dispatch<LinuxExecutionControlPoolRecord> | undefined
+  }
+  private poolResult(value: LinuxExecutionControlPoolResult, request: LinuxExecutionControlPoolRequest): void {
+    if (!value || Object.keys(value).sort().join(',') !== 'baseline_id,helper_invocation_id,lease_id,memory_current_bytes,operation_id,state,version'
+      || value.version !== 1 || value.operation_id !== request.operation_id || value.baseline_id !== request.lease.baseline_id
+      || value.lease_id !== request.lease.lease_id || !['pending', 'unknown', 'active', 'parked', 'reclaiming'].includes(value.state)
+      || value.helper_invocation_id !== null && !/^[a-f0-9]{32}$/.test(value.helper_invocation_id)) return unknown()
+    if (value.state === 'pending' || value.state === 'unknown') {
+      if (value.memory_current_bytes !== null) return unknown()
+    } else if (!Number.isSafeInteger(value.memory_current_bytes) || value.memory_current_bytes! < 0
+      || value.state === 'active' && request.kind !== 'activate_control'
+      || ['parked', 'reclaiming'].includes(value.state) && request.kind !== 'park_control'
+      || value.state === 'parked' && value.memory_current_bytes! > request.slot.parent.memory_bytes) return unknown()
+  }
+  private validatePoolRecord(value: LinuxExecutionControlPoolRecord, slot: LinuxExecutionControlPoolSlot): void {
+    if (!value || Object.keys(value).sort().join(',') !== 'helper_exit,helper_invocation_id,observed_result,phase,request,version'
+      || value.version !== 1 || !['prepared', 'dispatching', 'confirmed', 'retired'].includes(value.phase)) return unknown()
+    const r = value.request
+    if (!r || Object.keys(r).sort().join(',') !== 'helper,kind,lease,operation_id,slot,version' || r.version !== 1
+      || !controlUuid(r.operation_id) || !isPoolRequest(r) || !isDeepStrictEqual(copyLinuxExecutionControlPoolSlot(r.slot), slot)) return unknown()
+    const lease = copyControlPoolLease(r.lease), b = slot.baseline, unit = 'crabot-resource-' + r.operation_id.replace(/-/g, '') + '.service'
+    if (lease.state === 'reserved' || lease.baseline_id !== b.baseline_id || lease.pool_id !== b.pool_id || lease.slot_id !== b.slot_id
+      || lease.boot_id !== slot.identity.boot_id || !isDeepStrictEqual(r.helper, { ...this.policy.budget, unit, cgroup_path: this.policy.parent.cgroup_path + '/' + unit })) return unknown()
+    const unstarted = value.phase === 'retired' && value.helper_invocation_id === null && value.helper_exit === null && value.observed_result === null
+    if ((value.phase === 'confirmed' || value.phase === 'retired') && !unstarted) {
+      const exit = value.helper_exit
+      if (!/^[a-f0-9]{32}$/.test(value.helper_invocation_id ?? '') || !exit || Object.keys(exit).sort().join(',') !== 'code,result,status'
+        || ![1, 2, 3].includes(exit.code) || !Number.isInteger(exit.status) || exit.status < 0 || exit.status > 255
+        || !serviceResults.includes(exit.result) || !value.observed_result) return unknown()
+      this.poolResult(value.observed_result, r)
+      if (value.observed_result.helper_invocation_id !== value.helper_invocation_id || value.observed_result.state === 'pending') return unknown()
+    } else if (value.helper_invocation_id !== null || value.helper_exit !== null || value.observed_result !== null) return unknown()
+  }
   private validateRecord(value: LinuxExecutionResourceOperationRecord, slot: LinuxExecutionResourceSlot): void {
     if (!value || Object.keys(value).sort().join(',') !== 'helper_exit,helper_invocation_id,observed_result,phase,request,version' || value.version !== 1
       || !['prepared', 'dispatching', 'confirmed', 'retired'].includes(value.phase)) return unknown()
@@ -727,10 +927,11 @@ export class LinuxExecutionResourceSupervisor {
     else {
       try {
         if (this.store) {
-          const kind = value.request.kind === 'reclaim_control' ? 'control_dispatch' : 'work_dispatch'
+          const kind = isPoolRequest(value.request) ? 'pool_control_dispatch' : value.request.kind === 'reclaim_control' ? 'control_dispatch' : 'work_dispatch'
           this.store.commit([{ kind, key: baseline, before: null, after: value } as ExecutionPlatformStateChange])
           dispatch = { journal: new SqliteExecutionRecordJournal(this.store, kind, baseline), value } as Dispatch<T>
         } else {
+          if (isPoolRequest(value.request)) return unknown()
           const file = this.filename(baseline, value.request.kind === 'reclaim_control')
           PrivateExecutionJournal.initialize(this.state, file, value)
           dispatch = { journal: new PrivateExecutionJournal(this.state, file, 32768), value }
@@ -741,11 +942,12 @@ export class LinuxExecutionResourceSupervisor {
     return dispatch!
   }
   private save<T extends HelperRecord>(dispatch: Dispatch<T>, value: T): void {
+    if (isPoolRequest(value.request)) this.poolCurrent(value.request.slot, value.request.lease)
     try { dispatch.journal.write(value);dispatch.value = structuredClone(value) }
     catch { this.blocked = true;throw new ExecutionControlError('SERVICE_UNAVAILABLE') }
   }
   private workDispatch(dispatch: Dispatch | undefined): Dispatch<LinuxExecutionResourceOperationRecord> | undefined {
-    if (dispatch?.value.request.kind === 'reclaim_control') return unknown()
+    if (dispatch && (dispatch.value.request.kind === 'reclaim_control' || isPoolRequest(dispatch.value.request))) return unknown()
     return dispatch as Dispatch<LinuxExecutionResourceOperationRecord> | undefined
   }
   private assertHelperCapacity(): void {

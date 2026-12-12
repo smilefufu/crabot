@@ -1,7 +1,7 @@
 import path from 'node:path'
 import type { LinuxExecutionResourceOperationRequest, LinuxExecutionResourceOperationResult, LinuxExecutionResourceSlotSnapshot } from './execution-opensandbox-types.js'
 import { PrivateExecutionJournal } from './private-execution-journal.js'
-import { executeLinuxResourceOperation, executeLinuxControlReclaim } from './execution-linux-resource-helper.js'
+import { executeLinuxResourceOperation, executeLinuxControlReclaim, executeLinuxControlPoolTransition } from './execution-linux-resource-helper.js'
 import type { LinuxExecutionControlReclaimRequest, LinuxExecutionControlReclaimResult } from './execution-control-reclaim-types.js'
 import type { LinuxExecutionManagedCoreRecord } from './execution-managed-core-types.js'
 import { assertIdleExecutionControlRecord, copyExecutionControlSlot } from './execution-control-reclaim.js'
@@ -9,6 +9,8 @@ import { controlUuid, ExecutionControlError } from './execution-control-protocol
 import { isDeepStrictEqual } from 'node:util'
 import { readExecutionPlatformCurrentRecord } from './execution-platform-state.js'
 import { LinuxExecutionObjectCapacity } from './execution-linux-object-capacity.js'
+import type { LinuxExecutionControlPoolRequest, LinuxExecutionControlPoolResult } from './execution-control-pool-types.js'
+import { copyLinuxExecutionControlPoolSlot, copyControlPoolLease, assertCurrentControlPoolLease } from './execution-resource-pool-slot.js'
 
 /** Private fixed-file transport only; no arbitrary command, stdin program or employee API. */
 export function runLinuxResourceHelper(file: string): void {
@@ -25,6 +27,10 @@ function runResourceHelper(file: string, sqlite: boolean): void {
     throw new Error('Qualified Linux resource helper required')
   }
   const directory = path.dirname(file), name = path.basename(file)
+  if (/^pool-core-operation-/.test(name)) {
+    if (!sqlite) throw new Error('Platform pool operations require the original SQLite store')
+    runLinuxControlPoolHelper(directory, name);return
+  }
   if (/^core-operation-/.test(name)) { runLinuxControlReclaimHelper(directory, name, sqlite);return }
   if (!/^slot-operation-[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.json$/.test(name)) throw new Error('Invalid resource operation file')
   const request = new PrivateExecutionJournal<LinuxExecutionResourceOperationRequest>(directory, name, 8192).initial
@@ -105,6 +111,54 @@ function runLinuxControlReclaimHelper(directory: string, name: string, sqlite: b
     const invocation = process.env.INVOCATION_ID
     journal.write({ ...pending, state: 'unknown', helper_invocation_id: invocation && /^[a-f0-9]{32}$/.test(invocation) ? invocation : null })
     throw new Error('Control operation outcome is unknown')
+  }
+}
+
+function runLinuxControlPoolHelper(directory: string, name: string): void {
+  if (!/^pool-core-operation-[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.json$/.test(name)) throw new Error('Invalid pool control operation file')
+  const request = new PrivateExecutionJournal<LinuxExecutionControlPoolRequest>(directory, name, 8192).initial
+  if (!request || Object.keys(request).sort().join(',') !== 'helper,kind,lease,operation_id,slot,version' || request.version !== 1
+    || !controlUuid(request.operation_id) || !['activate_control', 'park_control'].includes(request.kind)) throw new Error('Invalid pool control request')
+  const slot = copyLinuxExecutionControlPoolSlot(request.slot), lease = copyControlPoolLease(request.lease), id = slot.baseline.baseline_id
+  if (name !== 'pool-core-operation-' + id + '.json' || lease.baseline_id !== id || lease.pool_id !== slot.baseline.pool_id
+    || lease.slot_id !== slot.baseline.slot_id || lease.boot_id !== slot.identity.boot_id || lease.state === 'reserved') throw new Error('Invalid pool control binding')
+  const journal = new PrivateExecutionJournal<LinuxExecutionControlPoolResult>(directory, 'pool-core-result-' + id + '.json', 8192), pending = journal.initial
+  if (!pending || Object.keys(pending).sort().join(',') !== 'baseline_id,helper_invocation_id,lease_id,memory_current_bytes,operation_id,state,version'
+    || pending.version !== 1 || pending.operation_id !== request.operation_id || pending.baseline_id !== id || pending.lease_id !== lease.lease_id
+    || pending.helper_invocation_id !== null || pending.memory_current_bytes !== null || pending.state !== 'pending') throw new Error('Invalid pending pool control result')
+  const transportCurrent = () => {
+    if (!isDeepStrictEqual(new PrivateExecutionJournal(directory, name, 8192).initial, request)) throw new Error('Original pool control request changed')
+  }
+  const assertCurrent = () => {
+    transportCurrent()
+    const dispatch = readExecutionPlatformCurrentRecord(directory, 'pool_control_dispatch', id)
+    if (!dispatch || Object.keys(dispatch).sort().join(',') !== 'helper_exit,helper_invocation_id,observed_result,phase,request,version'
+      || dispatch.version !== 1 || dispatch.phase !== 'dispatching' || !isDeepStrictEqual(dispatch.request, request)
+      || dispatch.helper_invocation_id !== null || dispatch.helper_exit !== null || dispatch.observed_result !== null
+      || !isDeepStrictEqual(readExecutionPlatformCurrentRecord(directory, 'pool_slot', id), slot)
+      || !isDeepStrictEqual(readExecutionPlatformCurrentRecord(directory, 'pool_baseline', id), slot.baseline)) throw new Error('Original pool control dispatch changed')
+    const current = readExecutionPlatformCurrentRecord(directory, 'pool_lease', lease.lease_id), core = readExecutionPlatformCurrentRecord(directory, 'core', id)
+    if (!current || current.kind !== 'control' || !core) throw new Error('Original pool control owner missing')
+    assertCurrentControlPoolLease(current, lease)
+    assertIdleExecutionControlRecord(core, { baseline_id: id, instance_id: lease.instance_id, uid: lease.uid })
+  }
+  try {
+    assertCurrent()
+    const objects = new LinuxExecutionObjectCapacity(directory)
+    const result = executeLinuxControlPoolTransition(request, assertCurrent, () => objects.verifyInHelper('helper'), () => {
+      try { objects.verifyInHelper('control', slot);return true }
+      catch (error) { if (error instanceof ExecutionControlError && error.code === 'CAPACITY_WAIT') return false;throw error }
+    })
+    assertCurrent();journal.write(result)
+  } catch {
+    try {
+      transportCurrent()
+      if (isDeepStrictEqual(new PrivateExecutionJournal(directory, 'pool-core-result-' + id + '.json', 8192).initial, pending)) {
+        const invocation = process.env.INVOCATION_ID
+        journal.write({ ...pending, state: 'unknown', helper_invocation_id: invocation && /^[a-f0-9]{32}$/.test(invocation) ? invocation : null })
+      }
+    } catch { /* Never overwrite a replacement operation's result. */ }
+    throw new Error('Pool control operation outcome is unknown')
   }
 }
 
