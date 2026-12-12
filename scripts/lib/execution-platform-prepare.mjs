@@ -208,6 +208,7 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
   if (process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0) fail()
   const deployment_mode = installed?.deployment_mode
   if (!['system', 'user'].includes(deployment_mode) || deployment_mode === 'user' && (upgrade || assertConversion)) fail()
+  if (recoverInstances && (deployment_mode === 'system' ? recoverInstances.kind !== 'pool' : recoverInstances.kind === 'pool')) fail('boot_driver_unverified')
   assertExecutionHostMountNamespace()
   const [{ default: native }, { acquireExecutionPlatformOwner }, { ExecutionPlatformInstallJournal, executionInstallFile, prepareExecutionPlatform },
     { parseLinuxExecutionInstalledProfile }, { renderLinuxExecutionUnits, executionUnitNames, renderLinuxExecutionBootUnit, executionBootUnitName },
@@ -508,7 +509,8 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
     const current = progress?.current.binding.boot_id === binding.boot_id ? progress.current : null
     let interrupted = null
     if (current && progress?.version === 2) interrupted = progress.interrupted
-    else if (!current && progress?.version === 1 && progress.current.phase === 'recovering') interrupted = progress.current
+    else if (!current && progress?.version === 1 && progress.current.phase === 'recovering'
+      && !(recoverInstances.kind === 'pool' && progress.current.steps.at(-1)?.step === 'instances')) interrupted = progress.current
     const predecessor = current || interrupted ? progress?.previous : progress?.current
     const persistentPredecessor = interrupted ?? predecessor
     const step = (record, name) => record?.steps.find(item => item.step === name)
@@ -626,7 +628,8 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
     }
     const instanceContext = context => {
       if (!isDeepStrictEqual(blockedAccounts(), blockedUids)) fail('maintenance_unverified')
-      return { context, profile, registry, blockedUids: [...blockedUids], objects: objects(), assertOwner: assert }
+      return { context, profile, registry, blockedUids: [...blockedUids], objects: objects(), node:installed.programs.node,native,
+        assertOwner:()=>{assert();if(!isDeepStrictEqual(blockedAccounts(),blockedUids))fail('maintenance_unverified')} }
     }
     const bootFacts = async (name, context) => {
       assert()
@@ -648,6 +651,12 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
     }
     await prepareExecutionBoot(install, recovery, binding, {
       preflight: bootPreflight,
+      ...(recoverInstances.kind === 'pool' ? {preflightPoolInterrupted:async(context,source)=>{
+        assert()
+        if (!isDeepStrictEqual(source,predecessor)) fail('boot_persistent_state_unverified')
+        recoverInstances.verifyInterruptedSource(instanceContext(context),source)
+        assert()
+      }} : {}),
       preflightInterrupted: async (context, source) => {
         assert()
         if (deployment_mode === 'system') {

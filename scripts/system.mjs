@@ -35,6 +35,7 @@ try {
     }
     const recoveryRepairs = {
       MAINTENANCE: '请先核对并完成影响本实例的原管理员作业。',
+      DISABLED: '原开机作业中此实例已停用；启用后请重新核对本人资料。',
       ACCOUNT_UNVERIFIED: '请核对本人的 Linux UID、GID、主目录和原登记。',
       SOURCE_UNSETTLED: '请核对原开通收据、Core 退出、工作域和原额度结算记录。',
       WORKSPACE_UNVERIFIED: '请检查本人原 workspaces/default 是否存在，且归属和私有权限正确。',
@@ -42,8 +43,8 @@ try {
     }
     let bootIssues = []
     try {
-      const { readExecutionBootInstanceIssues } = await import('../crabot-core/dist/execution-installed-boot-instances.js')
-      bootIssues = readExecutionBootInstanceIssues(readSystemBootId())
+      const { readInstalledExecutionPoolBootIssues } = await import('../crabot-core/dist/execution-installed-boot-pools.js')
+      bootIssues = readInstalledExecutionPoolBootIssues(readSystemBootId())
     } catch { console.log('开机恢复记录暂无法核验。请检查 journalctl -u crabot-execution-boot.service -n 80 --no-pager。') }
     const maintenance = store.maintenance()
     if (maintenance) {

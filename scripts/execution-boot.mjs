@@ -12,7 +12,9 @@ try {
   // The compiled Core requires ESM dependencies loaded by preparation; finish that graph first.
   const { recoverExecutionPlatformForInstallation } = await import('./lib/execution-platform-prepare.mjs')
   const { installedBootInstances } = await import('../crabot-core/dist/execution-installed-boot-instances.js')
-  await recoverExecutionPlatformForInstallation(root, installed, installedBootInstances)
+  const { installedBootPools } = await import('../crabot-core/dist/execution-installed-boot-pools.js')
+  const recovery = installed.deployment_mode === 'system' ? installedBootPools : installedBootInstances
+  await recoverExecutionPlatformForInstallation(root, installed, recovery)
 } catch (error) {
   console.error(executionBootDiagnostic(error))
   process.exitCode = 1

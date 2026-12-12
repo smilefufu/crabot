@@ -76,12 +76,10 @@ export class ExecutionPoolBootSlotJournal {
     const value = structuredClone(input);this.attempt(value.current)
     if (value.previous !== null) {
       this.attempt(value.previous)
-      if (value.current.operation_id === value.previous.operation_id || value.current.context.binding.boot_id === value.previous.context.binding.boot_id
-        || value.current.context.source_boot_id !== value.previous.context.binding.boot_id) return unknown()
+      if (value.current.operation_id === value.previous.operation_id || value.current.context.binding.boot_id === value.previous.context.binding.boot_id) return unknown()
       const before = value.previous, next = value.current.predecessor
       if (!isDeepStrictEqual(next,before.predecessor) && (!before.identity || !isDeepStrictEqual(next,{...before.predecessor,identity:before.identity}))) return unknown()
-    } else if (value.current.predecessor.identity.boot_id !== value.current.context.source_boot_id
-      || !isDeepStrictEqual(value.current.source.slot,value.current.predecessor)) return unknown()
+    } else if (!isDeepStrictEqual(value.current.source.slot,value.current.predecessor)) return unknown()
     if (value.retained !== null) {
       const retained = value.retained
       if (!closed(retained,'host_exit,settlement_sha256,source') || retained.settlement_sha256 !== null && !sha(retained.settlement_sha256)) return unknown()

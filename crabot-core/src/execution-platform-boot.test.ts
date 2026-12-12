@@ -58,6 +58,63 @@ async function interruptedFixture(interruptedStep: ExecutionBootStep = 'server')
 }
 
 describe.skipIf(process.platform === 'win32')('cross-boot recovery receipt', () => {
+  it('retains an interrupted first pool instances step and can roll through another verified instances interruption',async()=>{
+    const f=fixture(),dispatch=f.driver.dispatch.getMockImplementation()!,seen:any[]=[]
+    f.driver.dispatch.mockImplementation(async(step,context)=>{
+      await dispatch(step,context)
+      if(step==='instances'&&context.binding.boot_id!==nextBoot(3).boot_id)throw new Error('pool instances interrupted')
+    })
+    Object.assign(f.driver,{preflightPoolInterrupted:vi.fn(async(context:any,source:any)=>{seen.push({context,source})})})
+    await expect(f.run(1)).rejects.toThrow('pool instances interrupted');const first=f.boot().read()!.current
+    await expect(f.run(2)).rejects.toThrow('pool instances interrupted')
+    const second=f.boot().read()!;expect(second.version).toBe(3);expect(second.previous).toEqual(first)
+    expect(second.current.source_boot_id).toBe(first.binding.boot_id)
+    await f.run(3);const final=f.boot().read()!
+    expect(final.version).toBe(3);expect(final.previous).toEqual(second.current);expect(final.current.phase).toBe('prepared')
+    expect(final.current.source_boot_id).toBe(second.current.binding.boot_id);expect(seen).toHaveLength(2)
+    expect(seen[0].source).toEqual(first);expect(seen[1].source).toEqual(second.current)
+    expect(()=>assertExecutionBootPrepared(f.install(),f.boot(),nextBoot(3))).not.toThrow()
+  })
+
+  it('does not publish the next pool intent or dispatch if interrupted pool source qualification fails',async()=>{
+    const f=fixture(),dispatch=f.driver.dispatch.getMockImplementation()!
+    f.driver.dispatch.mockImplementation(async(step,context)=>{await dispatch(step,context);if(step==='instances')throw new Error('pool interrupted')})
+    await expect(f.run(1)).rejects.toThrow('pool interrupted');const original=fs.readFileSync(f.bootPath),count=f.driver.dispatch.mock.calls.length
+    Object.assign(f.driver,{preflightPoolInterrupted:async()=>{throw new Error('pool original source not qualified')}})
+    await expect(f.run(2)).rejects.toThrow('pool original source not qualified');expect(fs.readFileSync(f.bootPath)).toEqual(original)
+    expect(f.driver.dispatch).toHaveBeenCalledTimes(count)
+  })
+
+  it('requires the pool source qualifier for every interrupted instances generation, including the final prepared-write window',async()=>{
+    const f=fixture(),observe=f.driver.observe.getMockImplementation()!
+    let interrupted=true
+    f.driver.observe.mockImplementation(async(step,context,original)=>{
+      if(step==='runtime_directories'&&f.effects.size===executionBootSteps.length&&interrupted)throw new Error('final readback interrupted')
+      return observe(step,context,original)
+    })
+    await expect(f.run(1)).rejects.toThrow('final readback interrupted')
+    expect(f.boot().read()!.current.steps.at(-1)).toMatchObject({step:'instances',status:'completed'})
+    const before=fs.readFileSync(f.bootPath),dispatches=f.driver.dispatch.mock.calls.length
+    await expect(f.run(2)).rejects.toMatchObject({install_reason:'incomplete_recovery_from_another_boot'})
+    expect(fs.readFileSync(f.bootPath)).toEqual(before);expect(f.driver.dispatch).toHaveBeenCalledTimes(dispatches)
+    interrupted=false
+    const qualify=vi.fn(async()=>{})
+    Object.assign(f.driver,{preflightPoolInterrupted:qualify})
+    await f.run(2);expect(qualify).toHaveBeenCalledOnce();expect(f.boot().read()!.version).toBe(3)
+    delete (f.driver as any).preflightPoolInterrupted
+    await expect(f.run(2)).rejects.toThrow('无法核验')
+  })
+
+  it.each(['runtime_directories','backend_images'] as const)('does not extend the pool exception to an interrupted %s effect',async step=>{
+    const f=fixture(),dispatch=f.driver.dispatch.getMockImplementation()!,qualify=vi.fn(async()=>{})
+    Object.assign(f.driver,{preflightPoolInterrupted:qualify})
+    f.driver.dispatch.mockImplementation(async(name,context)=>{await dispatch(name,context);if(name===step)throw new Error('shared interrupted')})
+    await expect(f.run(1)).rejects.toThrow('shared interrupted')
+    const before=fs.readFileSync(f.bootPath),dispatches=f.driver.dispatch.mock.calls.length
+    await expect(f.run(2)).rejects.toMatchObject({install_reason:'incomplete_recovery_from_another_boot',prior_boot_step:step})
+    expect(qualify).not.toHaveBeenCalled();expect(fs.readFileSync(f.bootPath)).toEqual(before);expect(f.driver.dispatch).toHaveBeenCalledTimes(dispatches)
+  })
+
   it.each(['uplink', 'server'] as const)('retains the interrupted %s generation while recovering from the last complete boot', async interruptedStep => {
     const { f, complete, interrupted, originalBytes } = await interruptedFixture(interruptedStep)
     const verifySource = vi.fn(async (context: ExecutionBootContext, source: any) => {

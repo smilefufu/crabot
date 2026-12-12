@@ -92,7 +92,7 @@ function run(t, mode, scenario = 'initial', entry = 'prepare') {
   write('run.mjs', prefix + `import {prepareExecutionPlatformForInstallation,recoverExecutionPlatformForInstallation} from './scripts/lib/execution-platform-prepare.mjs';
     import {prepareInstalledExecutionPlatform} from './scripts/lib/system-execution-prepare.mjs';
     const installed={core_id:'a'.repeat(64),deployment_mode:mode,programs:{}};
-    const instances={restore(){},verify(){},armAutostart(){mark('armed')},verifyInterruptedSource(){mark('original-interrupted-proof')}};
+    const instances={kind:scenario==='wrong-boot-driver'?(mode==='system'?undefined:'pool'):mode==='system'?'pool':undefined,restore(){},verify(){},armAutostart(){mark('armed')},verifyInterruptedSource(){mark('original-interrupted-proof')}};
     try{if(process.env.ENTRY==='system-adapter')await prepareInstalledExecutionPlatform(root,installed);
       else if(process.env.ENTRY==='recover')await recoverExecutionPlatformForInstallation(root,installed,instances);
       else await prepareExecutionPlatformForInstallation(root,installed)}
@@ -130,6 +130,10 @@ for (const mode of ['', 'desktop', 'unknown']) test('the shared driver refuses a
 })
 test('personal boot recovery retains the persistent-state proof without constructing employee maintenance', t => {
   const r = run(t, 'user', 'boot', 'recover'); assert.equal(r.code, 'FIXTURE_STOP'); assert.ok(r.events.includes('persistent-state-proof')); assert.ok(r.events.includes('released')); assert.ok(!r.events.includes('system-maintenance'))
+})
+for(const mode of ['system','user'])test(mode+' refuses a mismatched boot driver before loading private state or taking the writer',t=>{
+  const r=run(t,mode,'wrong-boot-driver','recover')
+  assert.equal(r.reason,'boot_driver_unverified');assert.deepEqual(r.events,[])
 })
 test('system boot recovery still rejects an unverified maintenance coordinator before persistent effects', t => {
   const r = run(t, 'system', 'boot-blocked', 'recover'); assert.equal(r.reason, 'maintenance_unverified'); assert.ok(r.events.includes('system-maintenance')); assert.ok(!r.events.includes('persistent-state-proof'))

@@ -97,6 +97,31 @@ function fixture(controlCount=1){
 }
 
 describe.skipIf(process.platform==='win32')('actual Root pool composition with explicit OS/backend seams',()=>{
+  it.each([false,true])('uses the pool boot claim through ordinary managed startup, respecting suspended admission=%s',async suspended=>{
+    const f=fixture(),invocation='e'.repeat(32),pending=new Set([62001])
+    f.accounts[0].autostart=true
+    const claimAutostart=vi.fn((id:string,uid:number)=>id===invocation&&pending.delete(uid))
+    f.dependencies.poolBoot={autostartTargets:(id:string)=>id===invocation?[...pending]:[],claimAutostart}
+    const coordinate=vi.fn(async(targets:()=>number[],current:()=>void,run:(uids:number[])=>Promise<void>)=>{
+      current();await run(targets());current()
+    })
+    f.dependencies.coordinateBootAutostart=coordinate
+    const service=await f.open()
+    try{
+      if(suspended){
+        service.suspendAdmission();await expect(service.startBootInstances(invocation)).rejects.toThrow('NOT_READY')
+        expect(claimAutostart).not.toHaveBeenCalled();expect(coordinate).not.toHaveBeenCalled();expect(f.rows('pool_lease')).toEqual([])
+      }else{
+        await service.startBootInstances(invocation);await service.startBootInstances(invocation)
+        expect(claimAutostart).toHaveBeenCalledOnce();expect(claimAutostart).toHaveBeenCalledWith(invocation,62001)
+        expect(coordinate).toHaveBeenCalledOnce();expect(pending.size).toBe(0)
+        expect(f.dependencies.assertAvailable).toHaveBeenCalledWith(expect.anything(),62001,'start_core')
+        // Fixed installation is deliberately unqualified: claim is not replayed and no running Core is invented.
+        expect(f.rows('core').some(row=>row.phase==='running')).toBe(false)
+      }
+    }finally{await service.close()}
+  })
+
   it.each(['qualified','withheld','global_failure','global_not_ready'] as const)('loads new stock and old metadata through an explicit source qualifier: %s',async qualification=>{
     const f=fixture(2),first=await f.open(),workPool=captured.resources.mock.calls.at(-1)![6] as LinuxExecutionWorkPool
     const ledger=(workPool as any).ledger as import('./sqlite-execution-resource-ledger.js').SqliteExecutionResourceLedger

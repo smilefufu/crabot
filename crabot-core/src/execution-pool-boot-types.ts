@@ -51,3 +51,23 @@ export interface ExecutionPoolBootSlotRecord {
   previous: ExecutionPoolBootSlotAttempt | null
   retained: ExecutionPoolBootRetainedSource | null
 }
+
+export interface ExecutionPoolBootRegistryEntry {
+  uid: number
+  instance_id: string
+  operation_id: string
+  phase: 'pending' | 'blocked' | 'prepared'
+  reason: 'MAINTENANCE' | 'DISABLED' | 'ACCOUNT_UNVERIFIED' | 'SOURCE_UNSETTLED' | 'WORKSPACE_UNVERIFIED' | null
+  autostart: 'off' | 'pending' | 'attempted'
+}
+export interface ExecutionPoolBootPlatformAttempt {
+  context: ExecutionBootContext
+  autostart_invocation_id: string | null
+  accounts: ExecutionPoolBootRegistryEntry[]
+}
+export interface ExecutionPoolBootPlatformRecord {
+  version: 1
+  initial_preparation_sha256: string
+  current: ExecutionPoolBootPlatformAttempt
+  previous: ExecutionPoolBootPlatformAttempt | null
+}

@@ -44,6 +44,7 @@ import { LinuxExecutionObjectCapacity } from './execution-linux-object-capacity.
 import type { LinuxExecutionManagedCoreDiagnostic } from './execution-managed-core-types.js'
 import { ExecutionManagedCoreDiagnostics } from './execution-managed-core-diagnostics.js'
 import type { installedBootInstances } from './execution-installed-boot-instances.js'
+import type { installedBootPools } from './execution-installed-boot-pools.js'
 import { ExecutionPriorBootInstanceRecovery } from './execution-prior-boot-recovery.js'
 import { executionPriorBootSettlementsDirectory } from './execution-prior-boot-settlement-journal.js'
 import type { ExecutionPoolBootSlotSource } from './execution-pool-boot-types.js'
@@ -90,6 +91,7 @@ interface Dependencies {
   provisioning?: Pick<ConstructorParameters<typeof LinuxExecutionInstanceProvisioner>[2], 'resolve' | 'prepare' | 'observe'>
   poolAccounts?: Pick<ConstructorParameters<typeof ExecutionPoolAccountProvisioner>[2], 'resolve' | 'prepare' | 'observe'>
   poolBootSource?(store: ExecutionPlatformState, baseline_id: string): ExecutionPoolBootSlotSource
+  poolBoot?: ReturnType<typeof installedBootPools.openRepair>
   bootRepair?: ReturnType<typeof installedBootInstances.openRepair>
   priorBootRecovery?: Pick<ConstructorParameters<typeof ExecutionPriorBootInstanceRecovery>[0], 'context' | 'profile' | 'egressImage'>
     & Pick<ConstructorParameters<typeof ExecutionPriorBootInstanceRecovery>[1], 'inventory' | 'qualify' | 'sourceReceipt' | 'assertAvailable'>
@@ -124,7 +126,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
     || !d.poolAccounts || d.provisioning || d.bootRepair || d.priorBootRecovery || !controlSlots?.length || controlSlots.length > 200
     || workSlots?.length !== controlSlots.length + 1 || poolSlots!.some(slot => slot.identity.boot_id !== c.boot_id)
     || !Number.isSafeInteger(c.slot_pool.core_wait_ms) || c.slot_pool.core_wait_ms < 1 || c.slot_pool.core_wait_ms > 90000)) throw new ExecutionControlError('NOT_READY')
-  if ((d.poolAccounts || d.poolBootSource) && !c.slot_pool) throw new ExecutionControlError('NOT_READY')
+  if ((d.poolAccounts || d.poolBootSource || d.poolBoot) && !c.slot_pool) throw new ExecutionControlError('NOT_READY')
   if (c.slot_pool && (typeof d.poolAccounts!.resolve !== 'function' || typeof d.poolAccounts!.prepare !== 'function'
     || typeof d.poolAccounts!.observe !== 'function')) throw new ExecutionControlError('NOT_READY')
   if (!d.network || typeof d.network.backend !== 'function') throw new ExecutionControlError('NOT_READY')
@@ -476,7 +478,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
     const startupServer = new ExecutionStartupServer(generation, startup, fd => d.native.inspectPeer(fd), c.wire.startup)
     let admissionSuspended = false, bootStarts: Promise<void> | undefined
     const runBootStarts = async (invocationId: string) => {
-      const repair = d.bootRepair
+      const repair = d.bootRepair ?? d.poolBoot
       if (!repair) return
       const current = () => {
         assertOwner()

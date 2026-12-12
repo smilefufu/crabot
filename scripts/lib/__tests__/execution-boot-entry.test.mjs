@@ -17,9 +17,9 @@ test('the fixed boot entry cold-loads its real compiled dependencies before call
 
   // Use the actual entry's loading statements and a fresh Node module cache. The
   // compiled Core requires an ESM dependency also imported by the preparation script.
-  const program = entry.slice(start, end) + `
+  const program = "const installed={deployment_mode:'system'};\n" + entry.slice(start, end) + `
     if (typeof recoverExecutionPlatformForInstallation !== 'function'
-      || !['restore', 'verify', 'armAutostart'].every(name => typeof installedBootInstances[name] === 'function')) {
+      || recovery.kind !== 'pool' || !['restore', 'verify', 'armAutostart'].every(name => typeof recovery[name] === 'function')) {
       throw new Error('The fixed boot dependencies were not ready')
     }
     console.log('COLD_BOOT_DEPENDENCIES_READY')

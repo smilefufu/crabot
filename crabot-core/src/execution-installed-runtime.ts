@@ -22,6 +22,7 @@ import { ExecutionSlotPoolPreparationJournal } from './execution-slot-pool-prepa
 import { ExecutionPoolBootSlotJournal } from './execution-pool-boot-slot.js'
 import type { LinuxExecutionPoolPreparationRecord } from './execution-slot-pool-preparation-types.js'
 import { installedBootInstances } from './execution-installed-boot-instances.js'
+import { installedBootPools } from './execution-installed-boot-pools.js'
 import type { ExecutionBootContext } from './execution-platform-boot.js'
 import { ExecutionPlatformBootJournal, executionBootRecoveryFile } from './execution-platform-boot.js'
 import type { ExecutionControlStatus } from './execution-control-types.js'
@@ -122,6 +123,8 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
     const bootRepair = !pooled && input.boot ? installedBootInstances.openRepair({
       context: input.boot, profile, objects, registry, assertOwner, blockedUids: [],
     }) : undefined
+    const poolBoot = pooled && input.boot ? installedBootPools.openRepair({context:input.boot,profile,objects,registry,assertOwner,blockedUids:[],
+      node:programs.node,native}) : undefined
     const store = new ExecutionPlatformState(state, profile.state_limits, assertOwner, true)
     let catalog
     try {
@@ -231,7 +234,7 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
           const { coordinateSystemBootAutostart } = require('../../scripts/lib/system-boot-autostart.mjs')
           return coordinateSystemBootAutostart(objects.platform.identity.boot_id, targets, current, run)
         },
-        provisioning, priorBootRecovery, bootRepair, poolBootSource:catalog.poolBootSource,
+        provisioning, priorBootRecovery, bootRepair, poolBoot, poolBootSource:catalog.poolBootSource,
         poolAccounts: pooled ? installedExecutionPoolAccountWorkspace(profile, registry, assertOwner) : undefined, installedCoreId: input.core_id,
       }, generation, assertOwner)
       return { ...services, close: async () => { try { await services.close() } finally { inspection.close() } } }

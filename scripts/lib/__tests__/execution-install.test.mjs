@@ -6,6 +6,12 @@ import path from 'node:path'
 import { parseExecutionImages, readInstalledWorkerExecutors } from '../execution-images.mjs'
 import { executionBootDiagnostic, executionInstallDiagnostic, executionInstallRetry } from '../execution-install-diagnostics.mjs'
 
+test('boot driver mismatch gives a fixed package repair without exposing the rejected object',()=>{
+  const message=executionBootDiagnostic({install_reason:'boot_driver_unverified',message:'private-driver-and-path'})
+  assert.match(message,/部署模式不匹配/);assert.match(message,/所选完整发行及其封签/);assert.match(message,/不改用旧永久实例入口/)
+  assert.match(message,/sudo systemctl start crabot-execution-boot.service/);assert.doesNotMatch(message,/private-driver-and-path/)
+})
+
 test('interrupted shared source failures identify the original receipts and ledger without exposing an error body', () => {
   const message = executionBootDiagnostic({ install_step: 'boot_preflight', install_reason: 'boot_source_unverified', message: 'private-key-and-argv' })
   assert.match(message, /boot-instances\.json/);assert.match(message, /execution-state\.sqlite/)

@@ -23,7 +23,7 @@ interface BootRecordFields {
   previous: BootAttempt | null
   current: BootAttempt
 }
-type BootRecord = BootRecordFields & ({ version: 1 } | { version: 2; interrupted: BootAttempt })
+type BootRecord = BootRecordFields & ({ version: 1 | 3 } | { version: 2; interrupted: BootAttempt })
 export interface ExecutionBootContext {
   operation_id: string
   binding: ExecutionInstallBinding
@@ -32,6 +32,7 @@ export interface ExecutionBootContext {
 interface BootDriver {
   preflight(context: ExecutionBootContext): Promise<void>
   preflightInterrupted?(context: ExecutionBootContext, source: { previous: BootAttempt; interrupted: BootAttempt }): Promise<void>
+  preflightPoolInterrupted?(context: ExecutionBootContext, source: BootAttempt): Promise<void>
   dispatch(step: ExecutionBootStep, context: ExecutionBootContext): Promise<ExecutionInstallFacts | void>
   /** Only for a nested operation that owns and rechecks its own prior dispatch records. */
   resume?(step: ExecutionBootStep, context: ExecutionBootContext): Promise<void>
@@ -71,15 +72,20 @@ function sharedInterruption(attempt: BootAttempt): boolean {
     && last.status === 'dispatching' && last.facts === undefined
     && attempt.steps.find(row => row.step === 'backend_images')?.facts?.stopped_objects === 0
 }
+function poolInterruption(attempt: BootAttempt): boolean {
+  return attempt.phase === 'recovering' && attempt.steps.length === executionBootSteps.length && attempt.steps.at(-1)?.step === 'instances'
+}
 function decode(record: BootRecord): BootRecord {
   keys(record, record?.version === 2 ? 'current,initial_install_sha256,interrupted,previous,version' : 'current,initial_install_sha256,previous,version')
-  if (![1, 2].includes(record.version) || typeof record.initial_install_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(record.initial_install_sha256)) invalid()
+  if (![1, 2, 3].includes(record.version) || typeof record.initial_install_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(record.initial_install_sha256)) invalid()
   decodeAttempt(record.current)
   if (record.previous !== null) {
     decodeAttempt(record.previous)
-    if (record.previous.phase !== 'prepared' || record.current.source_boot_id !== record.previous.binding.boot_id
+    if ((record.version === 3 ? !poolInterruption(record.previous) : record.previous.phase !== 'prepared')
+      || record.current.source_boot_id !== record.previous.binding.boot_id
       || !sameRelease(record.previous.binding, record.current.binding) || record.previous.operation_id === record.current.operation_id) invalid()
   }
+  if (record.version === 3 && !record.previous) invalid()
   if (record.version === 2) {
     decodeAttempt(record.interrupted)
     const previous = record.previous, interrupted = record.interrupted
@@ -115,6 +121,8 @@ export class ExecutionPlatformBootJournal {
         if (now.steps.length !== 0 || now.phase !== 'recovering') invalid()
         if (old.phase === 'prepared') {
           if (next.version !== 1 || !isDeepStrictEqual(next.previous, old)) invalid()
+        } else if (next.version === 3) {
+          if (!poolInterruption(old) || !isDeepStrictEqual(next.previous,old)) invalid()
         } else if (previous.version !== 1 || next.version !== 2 || !sharedInterruption(old)
           || !isDeepStrictEqual(next.previous, previous.previous) || !isDeepStrictEqual(next.interrupted, old)) invalid()
         return
@@ -172,7 +180,9 @@ export async function prepareExecutionBoot(install: InstallReader, recovery: Exe
   if (original?.previous?.binding.boot_id === target.boot_id) return invalid()
   const interrupted = original?.version === 1 && original.previous && original.current.binding.boot_id !== target.boot_id
     && sharedInterruption(original.current) && driver.preflightInterrupted ? original : null
-  if (original && original.current.binding.boot_id !== target.boot_id && original.current.phase !== 'prepared' && !interrupted) {
+  const poolInterrupted = original && original.current.binding.boot_id !== target.boot_id && poolInterruption(original.current)
+    && driver.preflightPoolInterrupted ? original.current : null
+  if (original && original.current.binding.boot_id !== target.boot_id && original.current.phase !== 'prepared' && !interrupted && !poolInterrupted) {
     const last = original.current.steps.at(-1)
     throw Object.assign(new Error('上一次开机恢复尚未核验为已完成，保留原记录。'), {
       code: 'CRABOT_EXECUTION_BOOT_UNVERIFIED',
@@ -184,7 +194,10 @@ export async function prepareExecutionBoot(install: InstallReader, recovery: Exe
   const resuming = original?.current.binding.boot_id === target.boot_id
   let record: BootRecord
   if (resuming) record = original!
-  else if (interrupted) {
+  else if (poolInterrupted) {
+    record = {version:3,initial_install_sha256:executionInstallDigest(first),previous:poolInterrupted,
+      current:{operation_id:randomUUID(),binding:target,source_boot_id:poolInterrupted.binding.boot_id,phase:'recovering',steps:[]}}
+  } else if (interrupted) {
     record = {
       version: 2, initial_install_sha256: executionInstallDigest(first), previous: interrupted.previous!, interrupted: interrupted.current,
       current: { operation_id: randomUUID(), binding: target, source_boot_id: interrupted.previous!.binding.boot_id, phase: 'recovering', steps: [] },
@@ -197,6 +210,7 @@ export async function prepareExecutionBoot(install: InstallReader, recovery: Exe
     }
   }
   if (record.version === 2 && !driver.preflightInterrupted) return invalid()
+  if (record.version === 3 && !driver.preflightPoolInterrupted) return invalid()
   const { current } = record
   const context = () => ({ operation_id: current.operation_id, binding: { ...current.binding }, source_boot_id: current.source_boot_id })
   const verifyOwner = () => {
@@ -205,6 +219,7 @@ export async function prepareExecutionBoot(install: InstallReader, recovery: Exe
     recovery.read()
   }
   await driver.preflight(context());verifyOwner()
+  if (poolInterrupted) { await driver.preflightPoolInterrupted!(context(),structuredClone(poolInterrupted));verifyOwner() }
   if (interrupted) {
     await driver.preflightInterrupted!(context(), { previous: interrupted.previous!, interrupted: interrupted.current });verifyOwner()
   }

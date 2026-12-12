@@ -6,7 +6,8 @@ import type { ExecutionSlotPoolPreparationJournal } from './execution-slot-pool-
 import type { ExecutionPoolBootSlotJournal } from './execution-pool-boot-slot.js'
 import type { ExecutionPlatformState } from './execution-platform-state.js'
 import type { ExecutionBootContext } from './execution-platform-boot.js'
-import type { ExecutionPoolBootSlotSource } from './execution-pool-boot-types.js'
+import type { ExecutionPoolBootSlotSource, ExecutionPoolBootSlotRecord } from './execution-pool-boot-types.js'
+import type { LinuxExecutionResourcePoolSlot } from './execution-control-pool-types.js'
 
 const unknown = (): never => { throw new ExecutionControlError('OUTCOME_UNKNOWN') }
 type Helper = Parameters<typeof readExecutionPoolBootStockSource>[4]
@@ -23,6 +24,22 @@ function sameOriginal(source: ExecutionPoolBootSlotSource, original: ExecutionPo
     if (source[key] && !isDeepStrictEqual(source[key],original[key])) return false
   }
   return true
+}
+
+/** Caller has qualified current stock and the private operation record; this only reads the real logical SQL graph. */
+export function readExecutionPoolBootLogicalSource(store: ExecutionPlatformState, slot: LinuxExecutionResourcePoolSlot,
+  record: ExecutionPoolBootSlotRecord | null, node: string, helper: Helper, current: ()=>void): ExecutionPoolBootSlotSource {
+  current()
+  const originals = [record?.retained?.source,record?.current.source,record?.previous?.source].filter((value):value is ExecutionPoolBootSlotSource=>!!value)
+  for (const candidate of [slot,...originals.map(source=>source.slot)]) {
+    let source: ExecutionPoolBootSlotSource
+    try { source = readExecutionPoolBootStockSource(store,slot,candidate,node,helper) }
+    catch { current();continue }
+    if (!isDeepStrictEqual(candidate,slot) && !originals.some(original=>isDeepStrictEqual(original.slot,candidate) && sameOriginal(source,original))) continue
+    if (record?.retained?.settlement_sha256 === null && !isDeepStrictEqual(held(source),held(record.retained.source))) return unknown()
+    current();return source
+  }
+  return unknown()
 }
 
 /** Provenance of one physical stock position only; its logical source may still be from an older boot. */
@@ -45,17 +62,5 @@ export function readExecutionPoolBootInventory(preparation: Pick<ExecutionSlotPo
       || !isDeepStrictEqual(store.read('pool_baseline',planned.baseline.baseline_id),planned.baseline)) return unknown()
   }
   current()
-  return {slot:structuredClone(slot),source:():ExecutionPoolBootSlotSource=>{
-    current()
-    const originals = [record.retained?.source,record.current.source,record.previous?.source].filter((value):value is ExecutionPoolBootSlotSource=>!!value)
-    for (const candidate of [slot,...originals.map(source=>source.slot)]) {
-      let source: ExecutionPoolBootSlotSource
-      try { source = readExecutionPoolBootStockSource(store,slot,candidate,node,helper) }
-      catch { current();continue }
-      if (!isDeepStrictEqual(candidate,slot) && !originals.some(original=>isDeepStrictEqual(original.slot,candidate) && sameOriginal(source,original))) continue
-      if (record.retained?.settlement_sha256 === null && !isDeepStrictEqual(held(source),held(record.retained.source))) return unknown()
-      current();return source
-    }
-    return unknown()
-  }}
+  return {slot:structuredClone(slot),source:()=>readExecutionPoolBootLogicalSource(store,slot,record,node,helper,current)}
 }

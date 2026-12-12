@@ -91,6 +91,7 @@ const bootRepairs = {
   instances: '检查原实例登记、工作区、开通收据及未收口工作，保留原额度。',
 }
 const bootReasons = {
+  boot_driver_unverified: '当前发行的开机恢复入口与已核验的部署模式不匹配。请管理员核对所选完整发行及其封签；system 必须使用同包资源池恢复入口，保留原账，不改用旧永久实例入口绕过。',
   server_management_unavailable: serverManagementRepair,
   boot_source_unverified: '有限共享恢复的原实例来源尚未通过核验。请检查 root 私有 boot-instances.json 与上次完整开机的操作 ID，以及 execution-state.sqlite 内原 Core 已空闲、原工作域已停止、承诺和租约已清零、旧辅助派发已退休；保留原账，不手动删除记录。',
   boot_persistent_state_unverified: '持久材料与原准备记录不一致，请核对原文件和对应摘要。',
