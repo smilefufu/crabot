@@ -243,7 +243,7 @@ describe('fixed execution resource baselines', () => {
       expect(ledger.release(task.commitment, 'stopped')).toBe(false)
       expect(ledger.used()).toEqual(resources(150, 3))
     }
-    expect(ledger.snapshot()).toEqual({ version: 2, baselines: baselines(), commitments: [] })
+    expect(ledger.snapshot()).toEqual({ version: 3, baselines: baselines(), pool_baselines: [], leases: [], commitments: [] })
     expect(ledger.release({ commitment_id: 'slot-a', owner: owner(), execution_id: 'slot-a' }, 'stopped')).toBe(false)
     expect(ledger.used('a')).toEqual(resources(100, 2))
   })

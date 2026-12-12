@@ -39,7 +39,7 @@ describe.skipIf(process.platform==='win32')('durable resource commitments', () =
     expect(open().used()).toEqual(amount(200, 3))
     ledger.release(task, 'stopped')
     const disk = JSON.parse(fs.readFileSync(path.join(directory, 'resource-commitments.json'), 'utf8'))
-    expect(disk).toEqual({ version: 2, baselines: base, commitments: [] })
+    expect(disk).toEqual({ version: 3, baselines: base, pool_baselines: [], leases: [], commitments: [] })
     expect(open().used()).toEqual(amount(100, 2))
     expect(() => open([])).toThrow()
     expect(() => open([{ ...base[0], resources: amount(99, 2) }])).toThrow()

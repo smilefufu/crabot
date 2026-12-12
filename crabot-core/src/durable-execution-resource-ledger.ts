@@ -19,11 +19,11 @@ export class DurableExecutionResourceLedger extends ExecutionResourceLedger {
 
   /** Explicit fresh-platform initialization; normal recovery never calls this on ENOENT. */
   static initialize(directory: string, baselines: ReadonlyArray<ExecutionResourceBaseline> = []): void {
-    const snapshot: ExecutionResourceLedgerSnapshot = {version:2,baselines:structuredClone([...baselines]),commitments:[]}
+    const snapshot: ExecutionResourceLedgerSnapshot = {version:3,baselines:structuredClone([...baselines]),pool_baselines:[],leases:[],commitments:[]}
     PrivateExecutionJournal.initialize(directory,FILE,snapshot)
   }
 
-  get persistenceBlocked(): boolean { return this.blocked }
+  get persistenceBlocked(): boolean { return this.blocked || super.persistenceBlocked }
 
   override reserve(owner: ExecutionResourceOwner, execution_id: string, resources: ExecutionResourceVector) {
     this.assertWritable()

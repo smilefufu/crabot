@@ -24,7 +24,7 @@ function fixture() {
   const native={inspectProcess:vi.fn(()=>({...peer}))}
   const coordinator={hasWork:()=>pending,stopInstance:vi.fn(async(id:string)=>{calls.push('work'+id);held=false;leased=false})}
   const dependencies={native,accounts:()=>accounts,launchers,
-    ledger:{persistenceBlocked:false,snapshot:()=>({version:2 as const,baselines:[],commitments:held?[{owner:{instance_id:instance(62001)}} as never]:[]})},
+    ledger:{persistenceBlocked:false,snapshot:()=>({version:3 as const,baselines:[],pool_baselines:[],leases:[],commitments:held?[{owner:{instance_id:instance(62001)}} as never]:[]})},
     domains:{persistenceBlocked:false,snapshot:()=>({version:1 as const,domains:[]})},
     slots:{persistenceBlocked:false,snapshot:()=>({version:1 as const,slots:leased?[{instance_id:instance(62001),lease:{}} as never]:[]})},
     coordinator,assertOwner:vi.fn(()=>{}),assertAvailable:vi.fn(()=>{}),assertControlProtection:vi.fn(()=>{}),

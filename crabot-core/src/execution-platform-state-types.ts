@@ -1,4 +1,4 @@
-import type { ExecutionResourceBaseline, ExecutionResourceCommitment, ExecutionResourceVector } from './execution-resource-types.js'
+import type { ExecutionResourceBaseline, ExecutionResourceCommitment, ExecutionResourceVector, ExecutionResourcePoolBaseline, ExecutionResourcePoolLease } from './execution-resource-types.js'
 import type { ExecutionDomainRecord } from './execution-domain-types.js'
 import type { LinuxExecutionResourceSlot, LinuxExecutionResourceOperationRecord } from './execution-opensandbox-types.js'
 import type { LinuxExecutionManagedCoreRecord } from './execution-managed-core-types.js'
@@ -75,6 +75,8 @@ export function hasExecutionInstanceProvisionShape(provision: ExecutionInstanceP
 export interface ExecutionPlatformRecordMap {
   instance: ExecutionPlatformInstance
   baseline: ExecutionResourceBaseline
+  pool_baseline: ExecutionResourcePoolBaseline
+  pool_lease: ExecutionResourcePoolLease
   commitment: ExecutionResourceCommitment
   domain: ExecutionDomainRecord
   work_slot: LinuxExecutionResourceSlot

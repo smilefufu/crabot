@@ -13,10 +13,10 @@ export type ExecutionPlatformStateChange = { [K in Kind]: {
 } }[Kind]
 type EncodedChange = { kind: Kind; key: string; before: string | null; after: string | null }
 const file = 'execution-state.sqlite'
-const kinds: Kind[] = ['instance', 'baseline', 'commitment', 'domain', 'work_slot', 'control_slot', 'core', 'work_dispatch', 'control_dispatch', 'provision']
+const kinds: Kind[] = ['instance', 'baseline', 'pool_baseline', 'pool_lease', 'commitment', 'domain', 'work_slot', 'control_slot', 'core', 'work_dispatch', 'control_dispatch', 'provision']
 const schema = [
   `CREATE TABLE platform_metadata (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), profile TEXT NOT NULL) STRICT`,
-  `CREATE TABLE execution_records (kind TEXT NOT NULL CHECK (kind IN ('instance','baseline','commitment','domain','work_slot','control_slot','core','work_dispatch','control_dispatch','provision')), id TEXT NOT NULL CHECK (length(id) BETWEEN 1 AND 256), content TEXT NOT NULL CHECK (json_valid(content)), PRIMARY KEY (kind, id)) WITHOUT ROWID, STRICT`,
+  `CREATE TABLE execution_records (kind TEXT NOT NULL CHECK (kind IN ('instance','baseline','pool_baseline','pool_lease','commitment','domain','work_slot','control_slot','core','work_dispatch','control_dispatch','provision')), id TEXT NOT NULL CHECK (length(id) BETWEEN 1 AND 256), content TEXT NOT NULL CHECK (json_valid(content)), PRIMARY KEY (kind, id)) WITHOUT ROWID, STRICT`,
 ]
 const unavailable = (): never => { throw new Error('Execution state unavailable; new execution admission is blocked') }
 const positive = (v: number) => Number.isSafeInteger(v) && v > 0
@@ -92,6 +92,7 @@ function key(kind: Kind, value: unknown): string {
   let id: unknown
   switch (kind) {
     case 'commitment': id = item.commitment_id;break
+    case 'pool_lease': id = item.lease_id;break
     case 'domain': id = item.domain_id;break
     case 'instance':
     case 'provision': id = item.instance_id;break
@@ -150,7 +151,7 @@ function matchesRows(db: Database.Database, changes: EncodedChange[], side: 'bef
 function verifySchema(db: Database.Database): void {
   const actual = db.prepare("SELECT name, sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name").all()
   const expected = [{ name: 'execution_records', sql: schema[1] }, { name: 'platform_metadata', sql: schema[0] }]
-  if (db.pragma('user_version', { simple: true }) !== 2 || !isDeepStrictEqual(actual, expected)) return unavailable()
+  if (db.pragma('user_version', { simple: true }) !== 3 || !isDeepStrictEqual(actual, expected)) return unavailable()
 }
 
 /** One fixed Root store, under the caller's OS lock. No external work or callbacks execute inside SQL transactions. */
@@ -196,7 +197,7 @@ export class ExecutionPlatformState {
         for (const sql of schema) db!.exec(sql)
         db!.prepare('INSERT INTO platform_metadata (singleton, profile) VALUES (1, ?)').run(JSON.stringify(profile))
         apply(db!, changes, profile)
-        db!.pragma('user_version = 2')
+        db!.pragma('user_version = 3')
       }).immediate()
       files(state, profile);assertOwner()
       const directoryFd = fs.openSync(state, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW)

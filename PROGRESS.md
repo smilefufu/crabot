@@ -250,11 +250,11 @@
 | Linux user mode | 原设置／认证组件及普通 UID 的 OpenSandbox API、离线候选通过；已核联网 Codex 可认证读用户控制面；OS 系统单元可由 root 持有三限额而以本人 UID 运行 | OS 替代路线的最小资源策略与真实 Codex 尚不兼容，不能据此换方案；现阶段推荐既有受限 Root，个人启动分层已于 12 月 12 日确认，待实现并验正式个人整链 |
 | macOS user mode | VM／文件／浏览器原型及本人确认组件；同源实际 VM 8 MiB、背压／退出已验；中性 RPC 相邻 249 项及实际普通 UID 原生 Unix peer 的 unknown／兄弟独立／断连收尾通过 | 原父退出会丢停止观察，[私有终态记录方案](crabot-docs/superpowers/specs/2026-12-12-macos-vm-terminal-record-design.md)已于 12 月 12 日确认、待实现；正式所有者、客体身份／业务、资源档位、本人实际确认、Intel 和原生外部限额仍待验 |
 | Windows user mode | 原生 Job 组件基本工作、资源覆盖已有；现有 VM 已登录，实际版本 10.0.26300.9974 已只读核实 | Guest Agent 当前未运行／未安装，官方 CLI 明确报错（exit 0 不算执行成功）；原 MXC G3 内 Node 0xc0000142 尚未复验；真实负载／回收／恢复及 x64 仍待验，不放宽安全策略 |
-| 200 实例与动态弹性 | 登记／catalog／对象边界扩至 200、OFFSET 100..20000；实际私有文件的第 200／201 边界和 SQLite 200 登记投影通过，旧绑定不变；固定 B／K 纯计算通过 | 位池方案已于 12 月 12 日确认；平台 B／新租约／Core activate-park 尚未接，旧预分配与永久 B 仍在，不能报告弹性或 200 原生实例通过；下一步闭合并实现新持久类型与事务 |
+| 200 实例与动态弹性 | 登记／catalog 200 边界、OFFSET 与固定 B／K 计算通过；新平台 B／原控制和工作租约、Snapshot v3／SQLite schema3 已实现，实际 SQL 的同事务预留／归还及确认丢失后重读通过 | Core activate-park、物理位池与 Root 正式接线尚未实现，旧运行路径仍用永久 B；不能报告弹性或 200 原生实例通过，下一步原生控制位与租约对应 |
 | 长期记录与额度稳健 | 原 4096 条生产 profile 的真实组件复现：4091 条 stopped 行可阻断兄弟新域，零未结 C 仍可达；正向小规模对照通过 | [有界记录回收方案](crabot-docs/superpowers/specs/2026-12-10-linux-system-retired-domain-reclamation-design.md)已于 12 月 12 日确认、待实现；未知工作继续保留，不能手工删库清账 |
 | 外部 Worker 与共用后台 | 旧固定载体、任务 UI、会话／trace 组件有验证；已按 12 月 11 日确认收缩 | system 只 builtin，仍须验证旧 Worker 精确退出与拒绝恢复／自动派发；user 最多存在 3 个、自带沙盒与整树资源／回收待实现；各平台后台修复／重试和发行矩阵保持 |
 
-- **2026-12-12 五项推荐方案全部获准**：按[实施计划](crabot-docs/superpowers/plans/2026-12-12-harness-sandbox-five-approved-designs-implementation.md)继续，不再等待这些设计确认。main 两条新提交已无冲突合入至 c336264c。首步登记／容量实现：200／201 新边界先红后绿，Core 最新按文件合计 337、Node 管理／恢复 52、旧登记分配 5 项通过及 Core 构建通过；数量是组件回归，非正式包／200 个真实账号。两个运行器配置失败和 SQL 只读夹具错误已纠正，保护门禁未放宽。下一步平台 B／新租约与同一 SQL 事务，再接控制位 park 和实际位池；尚未归还旧未知账，不提产品 PR。
+- **2026-12-12 五项推荐方案全部获准**：按[实施计划](crabot-docs/superpowers/plans/2026-12-12-harness-sandbox-five-approved-designs-implementation.md)继续，不再等待这些设计确认。main 无冲突合入至 c336264c。登记／容量首步 Core 337、Node 52、旧登记 5 项通过；本轮新账本相关 25 文件按最新逐文件结果共 755、管理入口 105 项及 Core 构建通过。平台 B 只计一次，未知租约占位，控制与工作分角色结算；实际 SQL 覆盖租约／C 同事务、容量拒绝、落盘后确认丢失、原库恢复及跨 UID 旧回调。首轮重复域占位反例已修；旧快照断言及运行器错误保留，不放宽门禁。见[组件记录](crabot-docs/research/2026-12-12-system-pool-ledger-transactions.md)。当前只取得账本组件资格，原生位池／Core park、GC 及其它四项未完成，不提产品 PR。
 - Windows 实机前提已解除：CUA 实际观察本人桌面及 cmd 输出 10.0.26300.9974，输入捕获最后核为 0。UTM 官方 exec 当前报 Guest Agent 未运行／未安装，返回码虽为 0 但没有执行成功，不将其计作版本或业务证据。未安装软件、未改安全策略、未重启 VM；本轮未复验 MXC／Node 或真实 Job 工作。记录 `system-slot-pool-registration-20261212/windows-preflight.json`，后续沿原策略修复测试通道，不再要求重复登录。
 
 - P127 取证源码 `f4ee3d39`、封签 `924373e5…e23b`；模型为本地确定性夹具，实际 Root／Core／Agent／Git／内核和持久投递真实。首轮设置误判、QA 端口／输入错误和失败时序均留在历史及证据中，不据单轮成功掩盖未通过范围。

@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { ExecutionResourceLedger } from './execution-resource-ledger.js'
-import { ExecutionPlatformState } from './execution-platform-state.js'
-import type { ExecutionResourceBaseline, ExecutionResourceCommitment, ExecutionResourceVector } from './execution-resource-types.js'
+import { ExecutionPlatformState, type ExecutionPlatformStateChange } from './execution-platform-state.js'
+import type { ExecutionResourceBaseline, ExecutionResourceCommitment, ExecutionResourceVector, ExecutionResourcePoolBaseline } from './execution-resource-types.js'
 import type { ExecutionInstanceProvision, ExecutionPlatformInstance } from './execution-platform-state-types.js'
 import { controlUuid } from './execution-control-protocol.js'
 
@@ -9,13 +9,15 @@ import { controlUuid } from './execution-control-protocol.js'
 export class SqliteExecutionResourceLedger extends ExecutionResourceLedger {
   private readonly persisted: Map<string, ExecutionResourceCommitment>
   constructor(private readonly store: ExecutionPlatformState, capacity: ExecutionResourceVector,
-    instanceLimits: ReadonlyMap<string, ExecutionResourceVector>, baselines: ReadonlyArray<ExecutionResourceBaseline>) {
+    instanceLimits: ReadonlyMap<string, ExecutionResourceVector>, baselines: ReadonlyArray<ExecutionResourceBaseline>, poolBaselines: ReadonlyArray<ExecutionResourcePoolBaseline> = []) {
     const instances = store.list('instance')
     if (instances.length !== instanceLimits.size || instances.some(item => !isDeepStrictEqual(item.limit, instanceLimits.get(item.instance_id)))) {
       throw new Error('Execution state instance inventory differs from trusted configuration')
     }
-    const snapshot = { version: 2 as const, baselines: store.list('baseline'), commitments: store.list('commitment') }
+    const snapshot = { version: 3 as const, baselines: store.list('baseline'), pool_baselines: store.list('pool_baseline'),
+      leases: store.list('pool_lease'), commitments: store.list('commitment') }
     const persisted = new Map(snapshot.commitments.map(item => [item.commitment_id, item]))
+    const leases = new Map(snapshot.leases.map(item => [item.lease_id, item]))
     super(capacity, instanceLimits, snapshot, baselines, (before, after) => {
       const id = (before || after)!.commitment_id
       const original = persisted.get(id) ?? null
@@ -24,11 +26,34 @@ export class SqliteExecutionResourceLedger extends ExecutionResourceLedger {
       if (after) persisted.set(id, structuredClone(after))
       else persisted.delete(id)
       return true
+    }, poolBaselines, change => {
+      const id = (change.before || change.after)!.lease_id, original = leases.get(id) ?? null
+      if (change.before ? !original : original !== null) throw new Error('Original pool lease changed')
+      if (original && change.before) {
+        const comparable = original.kind === 'control' && change.before.kind === 'control' ? { ...original, state: change.before.state } : original
+        if (!isDeepStrictEqual(comparable, change.before)) throw new Error('Original pool lease binding changed')
+      }
+      const changes: ExecutionPlatformStateChange[] = [{ kind: 'pool_lease', key: id, before: original, after: change.after }]
+      const row = change.commitment
+      const commitmentId = row && (row.before || row.after)!.commitment_id
+      if (row && commitmentId) {
+        const prior = persisted.get(commitmentId) ?? null
+        if (row.before ? !prior : prior !== null) throw new Error('Original pool commitment changed')
+        changes.push({ kind: 'commitment', key: commitmentId, before: prior, after: row.after })
+      }
+      store.commit(changes)
+      if (row && commitmentId) {
+        if (row.after) persisted.set(commitmentId, structuredClone(row.after))
+        else persisted.delete(commitmentId)
+      }
+      if (change.after) leases.set(id, structuredClone(change.after))
+      else leases.delete(id)
+      return true
     })
     this.persisted = persisted
   }
 
-  get persistenceBlocked(): boolean { return this.store.persistenceBlocked }
+  get persistenceBlocked(): boolean { return this.store.persistenceBlocked || super.persistenceBlocked }
 
   stagePriorBootSettlement(originals: readonly ExecutionResourceCommitment[]): () => void {
     const values = structuredClone([...originals]), sameOriginal = () => values.every(row => isDeepStrictEqual(this.persisted.get(row.commitment_id), row))
