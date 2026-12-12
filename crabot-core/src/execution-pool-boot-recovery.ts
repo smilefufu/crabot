@@ -14,11 +14,13 @@ import { installedExecutionPoolBootNative } from './execution-installed-pool-boo
 import { installedExecutionPoolSlice } from './execution-installed-pool-slice.js'
 import { installedExecutionPoolAccountPlan, isOriginalExecutionPoolAccount } from './execution-installed-pool-accounts.js'
 import { installedExecutionPoolAccountWorkspace } from './execution-installed-pool-account-workspace.js'
+import { ExecutionPoolPriorBootSettlementJournal } from './execution-pool-prior-boot-settlement-journal.js'
+import { readExecutionPoolPriorBootRetainedSettlement } from './execution-pool-prior-boot-completion.js'
 import type { ExecutionBootContext } from './execution-platform-boot.js'
 import type { LinuxExecutionInstalledProfile } from './execution-installed-profile.js'
 import type { LinuxExecutionObjectCapacityProfile } from './execution-linux-object-types.js'
 import type { LinuxExecutionPoolPreparationRecord } from './execution-slot-pool-preparation-types.js'
-import type { ExecutionPoolBootPlatformRecord, ExecutionPoolBootPlatformAttempt, ExecutionPoolBootRegistryEntry } from './execution-pool-boot-types.js'
+import type { ExecutionPoolBootPlatformRecord, ExecutionPoolBootPlatformAttempt, ExecutionPoolBootRegistryEntry, ExecutionPoolBootRetainedSource } from './execution-pool-boot-types.js'
 import type { LinuxExecutionPoolAccountPlan } from './execution-pool-account-types.js'
 import type { ExecutionInstanceProvision } from './execution-platform-state-types.js'
 import type { LinuxExecutionResourcePoolSlot } from './execution-control-pool-types.js'
@@ -120,12 +122,31 @@ export class ExecutionPoolBootRecovery {
       || store.list('control_dispatch').length) return unknown()
     for (const row of this.first.slots) if (!isDeepStrictEqual(store.read('pool_baseline',row.slot.baseline.baseline_id),row.slot.baseline)) return unknown()
   }
-  private slotJournal(row: LinuxExecutionPoolPreparationRecord['slots'][number]) {
+  private settlement(store: ExecutionPlatformState, retained: ExecutionPoolBootRetainedSource): string | null {
+    this.available(store)
+    const original = retained.source, id = original.lease?.kind === 'control' ? original.lease.instance_id
+      : original.lease?.owner.instance_id ?? original.work_slot?.instance_id
+    if (!id) return unknown()
+    const provision = store.read('provision', id)
+    if (!provision?.pool_prior_boot_settlement) return null
+    const journal = new ExecutionPoolPriorBootSettlementJournal(path.join(this.directory,'pool-prior-boot-instances'),provision.uid,
+      this.input.node,this.helper,this.input.assertOwner)
+    return readExecutionPoolPriorBootRetainedSettlement(store,retained,journal,this.input.context.binding,digest(this.input.profile))
+  }
+  private confirmRetained(store: ExecutionPlatformState, journal: ExecutionPoolBootSlotJournal): void {
+    const record = journal.confirmDurable(),retained = record?.retained
+    if (!retained || retained.settlement_sha256 !== null) return
+    const proof = this.settlement(store,retained)
+    if (proof !== null) { retained.settlement_sha256 = proof;journal.write(record!) }
+  }
+  private slotJournal(row: LinuxExecutionPoolPreparationRecord['slots'][number], store: ExecutionPlatformState) {
     return new ExecutionPoolBootSlotJournal(path.join(this.directory,'pool-boot-slots','slot-'+row.slot.baseline.baseline_id+'.json'),row.slot,
-      this.input.context,this.initial,this.input.node,this.helper,this.input.assertOwner)
+      this.input.context,this.initial,this.input.node,this.helper,this.input.assertOwner,
+      (retained,proof)=>this.settlement(store,retained)===proof)
   }
   private source(store: ExecutionPlatformState, row: LinuxExecutionPoolPreparationRecord['slots'][number], journal: ExecutionPoolBootSlotJournal | null) {
     this.available(store)
+    if (journal) this.confirmRetained(store,journal)
     const record = journal?.confirmDurable() ?? null, stock = store.read('pool_slot',row.slot.baseline.baseline_id), original = {...row.slot,identity:row.identity!}
     if (!stock) return unknown()
     if (record && isDeepStrictEqual(record.current.context,this.input.context)) return {source:record.current.source,predecessor:record.current.predecessor}
@@ -158,7 +179,7 @@ export class ExecutionPoolBootRecovery {
       if (!exists(slotsDirectory)) fs.mkdirSync(slotsDirectory,{mode:0o700})
       for (const row of this.first.slots) {
         this.current(record,store)
-        const journal = this.slotJournal(row),source = this.source(store,row,journal)
+        const journal = this.slotJournal(row,store),source = this.source(store,row,journal)
         await recoverExecutionPoolBootSlot(journal,store,source.source,source.predecessor,
           installedExecutionPoolBootNative(this.preparation,journal,this.input.objects,this.input.node,this.helper,this.input.native,this.input.assertOwner),this.input.assertOwner)
         this.current(record,store)
@@ -201,7 +222,7 @@ export class ExecutionPoolBootRecovery {
     try {
       this.current(record,store);this.available(store)
       const positions = this.first.slots.map(row=>{
-        const inventory = readExecutionPoolBootInventory(this.preparation,store,this.input.context,this.slotJournal(row),this.input.node,this.helper,this.input.assertOwner)
+        const inventory = readExecutionPoolBootInventory(this.preparation,store,this.input.context,this.slotJournal(row,store),this.input.node,this.helper,this.input.assertOwner)
         return {baseline_id:row.slot.baseline.baseline_id,identity:inventory.slot.identity}
       })
       this.current(record,store)
@@ -219,7 +240,7 @@ export class ExecutionPoolBootRecovery {
       if (record && record.current.context.binding.boot_id === source.binding.boot_id && !isDeepStrictEqual(record.current.context,source)) return unknown()
       for (const row of this.first.slots) {
         const file = path.join(this.directory,'pool-boot-slots','slot-'+row.slot.baseline.baseline_id+'.json')
-        const journal = exists(file) ? this.slotJournal(row) : null,saved = journal?.read()
+        const journal = exists(file) ? this.slotJournal(row,store) : null,saved = journal?.read()
         if (saved && saved.current.context.binding.boot_id === source.binding.boot_id
           && (!isDeepStrictEqual(saved.current.context,source) || !isDeepStrictEqual(record?.current.context,source))) return unknown()
         this.source(store,row,journal)
@@ -253,7 +274,7 @@ export class ExecutionPoolBootRecovery {
     const inventory = (store:ExecutionPlatformState,id:string) => {
       this.available(store);const record=read(),row=this.first.slots.find(row=>row.slot.baseline.baseline_id===id)
       if(!row||record.current.accounts.some(e=>e.phase==='pending'))return unknown()
-      const journal=this.slotJournal(row)
+      const journal=this.slotJournal(row,store)
       const current=()=>{this.available(store);read()}
       const value=readExecutionPoolBootInventory(this.preparation,store,this.input.context,journal,this.input.node,this.helper,current)
       return {value,journal,row,current}

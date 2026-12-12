@@ -16,6 +16,10 @@ import { ExecutionPlatformBootJournal, prepareExecutionBoot, type ExecutionBootC
 import { ExecutionPlatformInstallJournal, executionInstallSteps } from './execution-platform-install.js'
 import type { LinuxExecutionInstalledProfile } from './execution-installed-profile.js'
 import * as poolSlice from './execution-installed-pool-slice.js'
+import { readExecutionPoolInstancePriorBootSource } from './execution-pool-prior-boot-source.js'
+import { executionPoolPriorBootExitScope } from './execution-pool-prior-boot-native-exit.js'
+import { ExecutionPoolPriorBootSettlementJournal, executionPoolPriorBootSettlementProof, type ExecutionPoolPriorBootSettlementAttempt } from './execution-pool-prior-boot-settlement-journal.js'
+import { executionPoolPriorBootSettlementChanges } from './execution-pool-prior-boot-settlement-state.js'
 
 // Real original preparation, bounded job and per-slot records, SQLite and resource ledger.
 // Native effects and workspace/NSS observation are explicit seams; no business or actual C return.
@@ -88,7 +92,7 @@ async function fixture(){
     store.close();const writer=new ExecutionPlatformState(directory,p.state_limits,owner);try{fn(writer)}finally{writer.close()}
   }
   const next=(n:number)=>{input.context={operation_id:uuid(90+n),binding:{...binding,boot_id:uuid(n)},source_boot_id:input.context.binding.boot_id}}
-  const hold=()=>{
+  const hold=(reserved=false)=>{
     const limits=new Map(store.list('instance').map(row=>[row.instance_id,row.limit])),book=new SqliteExecutionResourceLedger(store,p.capacity,limits,[],slots.map(s=>s.baseline),
       (before,after)=>stageExecutionControlPoolCore(store,slots[0],input.node,before,after),
       (before,after,commitment)=>stageExecutionWorkPoolDomain(store,slots.find(s=>s.baseline.baseline_id===(after||before)!.baseline_id)!,before,after,commitment))
@@ -97,7 +101,7 @@ async function fixture(){
     book.commitControlSlot(control.lease)
     const work=book.reserveWorkSlot(slots[3].baseline.baseline_id,{owner:{instance_id:instance,runtime_id:'old-core'},execution_id:'old-work',domain_id:uuid(61),
       uid:a.uid,gid:a.gid,boot_id:uuid(1),binding_sha256:executionAccountBinding(a)})
-    if(work.status!=='reserved')throw new Error('work reserve');book.commit(work.commitment);return book
+    if(work.status!=='reserved')throw new Error('work reserve');if(!reserved)book.commit(work.commitment);return book
   }
   const ready=()=>{open().verify();return record().current.accounts.filter((e:any)=>e.phase==='prepared').length}
   return {directory,p,store,slots,input,accounts,registry,owner,open,record,next,hold,created,observed,effects,rows,update,ready,
@@ -105,6 +109,51 @@ async function fixture(){
 }
 
 describe.skipIf(!process.getuid)('pool-only shared boot producer with actual SQL and explicit Native/workspace seams',()=>{
+  it.each(['exact','changed_receipt'] as const)('confirms the SQL-committed/Root-exited window only from the %s original outcome',async outcome=>{
+    const f=await fixture();f.hold(true);const recovery=f.open();await recovery.restore()
+    const repair=recovery.openRepair(),store=new ExecutionPlatformState(f.directory,f.p.state_limits,f.owner);stores.push(store)
+    const plan=installedExecutionPoolAccountPlan(f.accounts[0],f.p),helper={parent:{parent:'crabot-execution-helpers.slice',
+      cgroup_path:'/crabot.slice/crabot-execution.slice/crabot-execution-helpers.slice',...f.p.helpers},budget:f.p.helper_budget,slots_max_bytes:f.p.slots_max_bytes}
+    const originals=store.list('pool_lease').filter(l=>l.uid===plan.account.uid).map(l=>({stock:store.read('pool_slot',l.baseline_id)!,source:repair.source(store,l.baseline_id)}))
+    const source=readExecutionPoolInstancePriorBootSource(store,plan,f.input.context.binding.boot_id,originals,f.input.node,helper)
+    const digest=(v:unknown)=>createHash('sha256').update(JSON.stringify(v)).digest('hex')
+    const native_exit={source_sha256:digest(source),binding:f.input.context.binding,slots:source.slots.map(row=>{
+      const scope=executionPoolPriorBootExitScope(row)
+      return {baseline_id:row.stock.baseline.baseline_id,identity:row.stock.identity,host:{source_boot_id:row.source.slot.identity.boot_id,
+        boot_id:f.input.context.binding.boot_id,absent_cgroups:scope.groups.map(g=>'/sys/fs/cgroup'+g.cgroup_path).sort(),absent_runtime:scope.runtime,
+        units:scope.groups.map(g=>({Id:g.unit,LoadState:'not-found',ActiveState:'inactive',FragmentPath:'',ControlGroup:'',InvocationID:'',Job:''})).sort((a,b)=>a.Id.localeCompare(b.Id)),
+        mountinfo_sha256:'f'.repeat(64)}}
+    })}
+    const operation_id=f.record().current.accounts.find((r:any)=>r.uid===plan.account.uid).operation_id
+    const attempt:ExecutionPoolPriorBootSettlementAttempt={origin:{uid:plan.account.uid,gid:plan.account.gid,operation_id:uuid(900),
+      binding:f.input.context.binding,boot_operation_id:f.input.context.operation_id,instance_operation_id:operation_id,source,native_exit,
+      objects:{boot_inventory_sha256:'d'.repeat(64),domains:[],settled:[],not_dispatched:source.slots.filter(r=>r.source.domain).map(r=>({
+        baseline_id:r.stock.baseline.baseline_id,source_boot_id:r.source.slot.identity.boot_id,domain_id:r.source.domain!.domain_id}))}},
+      phase:'removing',targets:[],final_native_exit:null}
+    const directory=path.join(f.directory,'pool-prior-boot-instances');fs.mkdirSync(directory,{mode:0o700})
+    const journal=new ExecutionPoolPriorBootSettlementJournal(directory,plan.account.uid,f.input.node,helper,f.owner),record={version:1 as const,current:attempt,previous:null}
+    journal.write(record);attempt.phase='ready';attempt.final_native_exit=native_exit;journal.write(record)
+    const proof=executionPoolPriorBootSettlementProof(attempt);attempt.phase='committing';journal.write(record)
+    store.commitAndConfirm(executionPoolPriorBootSettlementChanges(source,proof));store.close()
+    // No journal-confirmed or retained-marker write: this is the real SQL-committed/Root-exited window.
+    if(outcome==='changed_receipt'){
+      f.update(writer=>{const before=writer.read('provision',plan.instance_id)!;writer.commit([{kind:'provision',key:plan.instance_id,before,
+        after:{...before,pool_prior_boot_settlement:{...proof,intent_sha256:'e'.repeat(64)}}}])})
+      f.next(3);await expect(f.open().restore()).rejects.toThrow('OUTCOME_UNKNOWN')
+      expect(f.created.filter(row=>row.boot===uuid(3))).toEqual([]);expect(f.rows('pool_lease')).toEqual([])
+      for(const row of source.slots){const saved=JSON.parse(fs.readFileSync(path.join(f.directory,'pool-boot-slots','slot-'+row.stock.baseline.baseline_id+'.json'),'utf8'))
+        expect(saved.retained.settlement_sha256).toBeNull()}
+      return
+    }
+    f.next(3);await f.open().restore()
+    expect(f.ready()).toBe(2);expect(f.rows('pool_lease')).toEqual([]);expect(f.rows('commitment')).toEqual([])
+    expect(f.created.filter(row=>row.boot===uuid(3))).toHaveLength(7)
+    for(const row of source.slots){
+      const saved=JSON.parse(fs.readFileSync(path.join(f.directory,'pool-boot-slots','slot-'+row.stock.baseline.baseline_id+'.json'),'utf8'))
+      expect(saved.retained.settlement_sha256).toBe(digest(proof));expect(saved.retained.source.slot.identity.boot_id).toBe(uuid(1))
+    }
+    expect(new ExecutionPoolPriorBootSettlementJournal(directory,plan.account.uid,f.input.node,helper,f.owner).read()!.current.phase).toBe('committing')
+  })
   it('observes the exact current stock through the fixed native definition without releasing the original graph',async()=>{
     const f=await fixture(),book=f.hold(),recovery=f.open();await recovery.restore()
     const repair=recovery.openRepair(),store=new ExecutionPlatformState(f.directory,f.p.state_limits,f.owner);stores.push(store)

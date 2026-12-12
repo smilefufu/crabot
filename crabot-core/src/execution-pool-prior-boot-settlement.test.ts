@@ -14,6 +14,12 @@ import { executionAccountBinding } from './execution-account-binding.js'
 import { readExecutionPoolBootSource } from './execution-pool-boot-source.js'
 import { readExecutionPoolInstancePriorBootSource } from './execution-pool-prior-boot-source.js'
 import { executionPoolPriorBootSettlementChanges } from './execution-pool-prior-boot-settlement-state.js'
+import { executionPoolPriorBootExitScope } from './execution-pool-prior-boot-native-exit.js'
+import { ExecutionPoolPriorBootSettlementJournal, executionPoolPriorBootSettlementProof,
+  executionPoolPriorBootSettlementSource, type ExecutionPoolPriorBootSettlementAttempt } from './execution-pool-prior-boot-settlement-journal.js'
+import { readExecutionPoolPriorBootCompletion, readExecutionPoolPriorBootRetainedSettlement } from './execution-pool-prior-boot-completion.js'
+import { executionPoolPriorBootRemovalTargets } from './execution-pool-prior-boot-removal.js'
+import { readExecutionPriorBootObjectFacts } from './execution-prior-boot-objects.js'
 import type { LinuxExecutionInstalledProfile } from './execution-installed-profile.js'
 import type { LinuxExecutionResourcePoolSlot } from './execution-control-pool-types.js'
 import type { ExecutionPoolInstancePriorBootSettlement } from './execution-platform-state-types.js'
@@ -22,7 +28,7 @@ const mib=1048576,uuid=(n:number)=>'57000000-0000-4000-8000-'+String(n).padStart
 const oldBoot=uuid(1),boot=uuid(2),node='/opt/crabot/node',hash=(v:unknown)=>createHash('sha256').update(JSON.stringify(v)).digest('hex')
 const directories:string[]=[],stores:ExecutionPlatformState[]=[]
 afterEach(()=>{vi.restoreAllMocks();for(const s of stores.splice(0))s.close();for(const d of directories.splice(0))fs.rmSync(d,{recursive:true,force:true})})
-function fixture(sealed=false){
+function fixture(sealed=false,reserved=false){
   const directory=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'crabot-pool-settlement-')));directories.push(directory);fs.chmodSync(directory,0o700)
   const profile={work_parent:{memory_bytes:8192*mib,pids:2048,nano_cpus:1000000000},core_budget:{memory_bytes:1024*mib,pids:256,nano_cpus:1000000000}} as LinuxExecutionInstalledProfile
   const plans=['first','second','next'].map((user,i)=>installedExecutionPoolAccountPlan({uid:62001+i,gid:62001+i,user,home:'/home/'+user,
@@ -57,9 +63,9 @@ function fixture(sealed=false){
   claim(0,0);claim(1,1);claim(2,0,true);claim(3,0,true);claim(4,1,true)
   const work=initial.snapshot().leases.find(r=>r.baseline_id===oldSlots[2].baseline.baseline_id)!
   if(work.kind!=='work')throw new Error('work fixture role')
-  const commitment=store.read('commitment',work.commitment_id)!;initial.commit(commitment)
+  const commitment=store.read('commitment',work.commitment_id)!;if(!reserved)initial.commit(commitment)
   const domain=store.read('domain',work.domain_id)!,slot=oldSlots[2]
-  store.commit([{kind:'domain',key:domain.domain_id,before:domain,after:{...domain,state:'ready',sandbox_id:uuid(50)}},
+  if(!reserved)store.commit([{kind:'domain',key:domain.domain_id,before:domain,after:{...domain,state:'ready',sandbox_id:uuid(50)}},
     {kind:'work_slot',key:work.baseline_id,before:null,after:{baseline_id:work.baseline_id,instance_id:work.owner.instance_id,parent:slot.parent,identity:slot.identity,
       lease:{lease_id:work.lease_id,domain_id:work.domain_id,owner:work.owner,execution_id:work.execution_id,commitment_id:work.commitment_id,
         resources:slot.baseline.commitment_resources,state:'assigned',resource_floor:null}}}])
@@ -90,6 +96,205 @@ function fixture(sealed=false){
   }
   return {directory,store,policy,plans,stock,inputs,source,proof,capture,memory,helper,profileBytes}
 }
+
+function journalFixture(created=false){
+  const f=fixture(false,!created),source=structuredClone(f.source),binding=f.proof.binding
+  const objects:ExecutionPoolPriorBootSettlementAttempt['origin']['objects']={boot_inventory_sha256:'d'.repeat(64),domains:[],settled:[],
+    not_dispatched:source.slots.filter(r=>r.source.domain&&r.source.commitment?.state==='reserved').map(r=>({baseline_id:r.stock.baseline.baseline_id,
+      source_boot_id:r.source.slot.identity.boot_id,domain_id:r.source.domain!.domain_id}))}
+  if(created){
+    const row=source.slots.find(r=>r.source.domain?.state==='ready')!,domain=row.source.domain!,plan_sha256='c'.repeat(64)
+    const aggregate=row.source.slot.parent.parent.replace(/\.slice$/,'-'+domain.domain_id.replace(/-/g,'')+'.slice')
+    const parent=row.source.slot.parent.cgroup_path+'/'+aggregate
+    const limits={domain:{parent:aggregate,cgroup_path:parent,memory_bytes:1408*mib,pids:224,nano_cpus:1000000000},
+      work:{parent:aggregate.replace(/\.slice$/,'-work.slice'),cgroup_path:parent+'/'+aggregate.replace(/\.slice$/,'-work.slice'),memory_bytes:1280*mib,pids:192,nano_cpus:500000000},
+      auxiliary:{parent:aggregate.replace(/\.slice$/,'-auxiliary.slice'),cgroup_path:parent+'/'+aggregate.replace(/\.slice$/,'-auxiliary.slice'),memory_bytes:128*mib,pids:32,nano_cpus:500000000}}
+    const identity={domain_id:domain.domain_id,owner:domain.owner,execution_id:domain.execution_id,commitment_id:domain.commitment_id,plan_sha256,
+      backend:{boot_id:oldBoot,core_id:binding.core_id,server_pid:100,server_start_ticks:'100'}}
+    const facts=['work','auxiliary'].map((role,i)=>{
+      const limit=limits[role as 'work'|'auxiliary']
+      return readExecutionPriorBootObjectFacts({Id:String(i+1).repeat(64),Image:'sha256:'+String(i+1).repeat(64),
+        Config:{User:i?'':source.uid+':'+source.gid,Labels:{'crabot.domain_id':domain.domain_id,'crabot.instance_id':source.instance.instance_id,
+          'crabot.runtime_id':domain.owner.runtime_id,'crabot.commitment_id':domain.commitment_id,'crabot.plan_sha256':plan_sha256,
+          [i?'opensandbox.io/egress-sidecar-for':'opensandbox.io/id']:domain.sandbox_id}},
+        State:{Running:false,Paused:false,Restarting:false,Dead:false,Pid:0,Status:'exited'},HostConfig:{Privileged:false,CgroupParent:limit.parent,
+          Memory:limit.memory_bytes,MemorySwap:limit.memory_bytes,NanoCpus:limit.nano_cpus,PidsLimit:limit.pids,RestartPolicy:{Name:'no',MaximumRetryCount:0}}},String(i+1).repeat(64))
+    })
+    objects.domains.push({baseline_id:row.stock.baseline.baseline_id,source_boot_id:oldBoot,objects:{boot_inventory_sha256:objects.boot_inventory_sha256,
+      domains:[{domain_id:domain.domain_id,plan_sha256,objects_sha256:hash(facts),creation:{version:2,...identity,phase:'dispatching'},
+        receipt:{version:1,...identity,state:'created',sandbox_id:domain.sandbox_id!,reason_code:null},limits,objects:facts}]}})
+  }
+  const native=(s=source,b=binding)=>structuredClone({source_sha256:hash(s),binding:b,slots:s.slots.map(row=>{
+    const part=objects.domains.find(p=>p.baseline_id===row.stock.baseline.baseline_id)?.objects.domains[0]
+    const scope=executionPoolPriorBootExitScope(row,part?{baseline_id:row.stock.baseline.baseline_id,domain_id:part.domain_id,limits:part.limits}:undefined)
+    return {baseline_id:row.stock.baseline.baseline_id,identity:row.stock.identity,host:{source_boot_id:row.source.slot.identity.boot_id,
+      boot_id:b.boot_id,absent_cgroups:scope.groups.map(g=>'/sys/fs/cgroup'+g.cgroup_path).sort(),absent_runtime:scope.runtime,
+      units:scope.groups.map(g=>({Id:g.unit,LoadState:'not-found',ActiveState:'inactive',FragmentPath:'',ControlGroup:'',InvocationID:'',Job:''})).sort((a,b)=>a.Id.localeCompare(b.Id)),
+      mountinfo_sha256:'f'.repeat(64)}}
+  })})
+  const attempt:ExecutionPoolPriorBootSettlementAttempt={origin:{uid:source.uid,gid:source.gid,operation_id:uuid(70),binding,
+    boot_operation_id:uuid(71),instance_operation_id:uuid(72),source,objects,native_exit:native()},
+    phase:'removing',targets:executionPoolPriorBootRemovalTargets({source,original:objects,context:{binding,operation_id:uuid(71),source_boot_id:oldBoot}}),final_native_exit:null}
+  const open=()=>new ExecutionPoolPriorBootSettlementJournal(f.directory,source.uid,node,f.helper,()=>{})
+  const record={version:1 as const,current:attempt,previous:null}
+  return {...f,attempt,record,open,native}
+}
+
+describe.skipIf(!process.getuid)('bounded real private pool recovery journal; source and Native evidence explicitly injected',()=>{
+  it('persists each exact stopped-object dispatch and absence, never skipping or reversing a delete',()=>{
+    const f=journalFixture(true);expect(f.attempt.targets).toHaveLength(2);f.open().write(f.record)
+    const skip=structuredClone(f.record);skip.current.targets[0].state='absent'
+    expect(()=>f.open().write(skip)).toThrow('OUTCOME_UNKNOWN')
+    for(let i=0;i<2;i++){
+      f.attempt.targets[i].state='dispatching';f.open().write(f.record);expect(f.open().confirmDurable()).toEqual(f.record)
+      const ready=structuredClone(f.record);ready.current.phase='ready';ready.current.final_native_exit=f.native()
+      expect(()=>f.open().write(ready)).toThrow('OUTCOME_UNKNOWN')
+      f.attempt.targets[i].state='absent';f.open().write(f.record)
+      const reverse=structuredClone(f.record);reverse.current.targets[i].state='dispatching'
+      expect(()=>f.open().write(reverse)).toThrow('OUTCOME_UNKNOWN')
+    }
+    f.attempt.phase='ready';f.attempt.final_native_exit=f.native();f.open().write(f.record)
+    expect(executionPoolPriorBootSettlementProof(f.open().read()!.current).objects_exit_sha256).toBe(hash({objects:f.attempt.origin.objects,targets:f.attempt.targets}))
+  })
+  it('persists immutable old ownership, reopens, and binds exact final source and Native hashes',()=>{
+    const f=journalFixture(),sql=fs.readFileSync(path.join(f.directory,'execution-state.sqlite'))
+    f.open().write(f.record);expect(f.open().read()).toEqual(f.record)
+    expect(()=>executionPoolPriorBootSettlementProof(f.attempt)).toThrow('OUTCOME_UNKNOWN')
+    f.attempt.final_native_exit=f.native();f.attempt.phase='ready';f.open().write(f.record)
+    const proof=executionPoolPriorBootSettlementProof(f.attempt)
+    expect(proof.source_sha256).toBe(hash(f.source));expect(proof.native_exit_sha256).toBe(hash(f.attempt.final_native_exit))
+    f.attempt.phase='committing';f.open().write(f.record);f.attempt.phase='committed';f.open().write(f.record)
+    expect(f.open().read()!.current.phase).toBe('committed');expect(fs.readFileSync(path.join(f.directory,'execution-state.sqlite'))).toEqual(sql)
+  })
+  it('continues after another boot with actual new stock while retaining original source and its Native proof',()=>{
+    const f=journalFixture();f.open().write(f.record)
+    f.attempt.final_native_exit=f.native();f.attempt.phase='ready';f.open().write(f.record)
+    const original=structuredClone(f.attempt.origin),stocks=f.source.slots.map((r,i)=>({...r.stock,
+      identity:{boot_id:uuid(80),cgroup_inode:String(800+i),invocation_id:String(80+i).padStart(32,'0')}}))
+    f.attempt.continuation={binding:{...f.proof.binding,boot_id:uuid(80)},boot_operation_id:uuid(81),instance_operation_id:uuid(82),stocks}
+    f.attempt.phase='removing';f.attempt.final_native_exit=null;f.open().write(f.record)
+    const effective=executionPoolPriorBootSettlementSource(f.attempt)
+    f.store.commit(stocks.map(after=>({kind:'pool_slot',key:after.baseline.baseline_id,before:f.store.read('pool_slot',after.baseline.baseline_id),after})))
+    const actual=readExecutionPoolInstancePriorBootSource(f.store,f.plans[0],uuid(80),f.source.slots.map((row,i)=>({...row,stock:stocks[i]})),node,f.helper)
+    expect(hash(effective)).toBe(hash(actual))
+    expect(effective.slots.map(r=>r.stock)).toEqual(stocks);expect(effective.slots.map(r=>r.source)).toEqual(f.source.slots.map(r=>r.source))
+    f.attempt.final_native_exit=f.native(effective,f.attempt.continuation.binding);f.attempt.phase='ready';f.open().write(f.record)
+    const proof=executionPoolPriorBootSettlementProof(f.attempt)
+    expect(proof.source_sha256).toBe(hash(effective));expect(proof.source_sha256).not.toBe(hash(f.source))
+    expect(proof.intent_sha256).toBe(hash({origin:original,continuation:f.attempt.continuation}))
+    expect(f.open().read()!.current.origin).toEqual(original)
+  })
+  it.each(['source','binding','missing_stock','reordered_stock','old_native','wrong_native_identity','wrong_native_paths','wrong_inventory','extra_object_field',
+    'missing_domain','duplicate_domain','foreign_domain','skipped_phase','origin_replaced','unexpected_previous','bad_uid'] as const)('rejects %s and keeps the original durable intent',fault=>{
+    const f=journalFixture();f.open().write(f.record);const next=structuredClone(f.record)
+    if(fault==='source')next.current.origin.source.slots[0].source.lease!.gid++
+    if(fault==='binding')next.current.origin.binding.core_id='e'.repeat(64)
+    if(['missing_stock','reordered_stock'].includes(fault)){
+      next.current.continuation={binding:{...f.proof.binding,boot_id:uuid(80)},boot_operation_id:uuid(81),instance_operation_id:uuid(82),
+        stocks:f.source.slots.map((r,i)=>({...r.stock,identity:{...r.stock.identity,boot_id:uuid(80),cgroup_inode:String(800+i)}}))}
+      if(fault==='missing_stock')next.current.continuation.stocks.pop();else next.current.continuation.stocks.reverse()
+    }
+    if(['old_native','wrong_native_identity','wrong_native_paths'].includes(fault)){
+      next.current.phase='ready';next.current.final_native_exit=f.native()
+      if(fault==='old_native')next.current.final_native_exit.binding.boot_id=oldBoot
+      if(fault==='wrong_native_identity')next.current.final_native_exit.slots[0].identity.cgroup_inode='8888'
+      if(fault==='wrong_native_paths')next.current.final_native_exit.slots[0].host.absent_cgroups.push('/sys/fs/cgroup/foreign.slice')
+    }
+    if(fault==='wrong_inventory')next.current.origin.objects.boot_inventory_sha256='invalid'
+    if(fault==='extra_object_field')Object.assign(next.current.origin.objects.not_dispatched[0],{container_id:'e'.repeat(64)})
+    if(fault==='missing_domain')next.current.origin.objects.not_dispatched.pop()
+    if(fault==='duplicate_domain')next.current.origin.objects.not_dispatched.push(structuredClone(next.current.origin.objects.not_dispatched[0]))
+    if(fault==='foreign_domain')next.current.origin.objects.not_dispatched[0].domain_id=uuid(99)
+    if(fault==='skipped_phase'){next.current.phase='committing';next.current.final_native_exit=f.native()}
+    if(fault==='origin_replaced')next.current.origin.operation_id=uuid(99)
+    if(fault==='unexpected_previous')next.previous=structuredClone(next.current) as never
+    if(fault==='bad_uid')next.current.origin.uid++
+    expect(()=>f.open().write(next)).toThrow('OUTCOME_UNKNOWN');expect(f.open().read()).toEqual(f.record)
+  })
+  it('rejects a new boot after commit dispatch, reopening only the existing transaction outcome',()=>{
+    const f=journalFixture();f.open().write(f.record);f.attempt.phase='ready';f.attempt.final_native_exit=f.native();f.open().write(f.record)
+    f.attempt.phase='committing';f.open().write(f.record)
+    const before=structuredClone(f.record);f.attempt.continuation={binding:{...f.proof.binding,boot_id:uuid(80)},boot_operation_id:uuid(81),
+      instance_operation_id:uuid(82),stocks:f.source.slots.map(r=>({...r.stock,identity:{...r.stock.identity,boot_id:uuid(80)}}))}
+    f.attempt.phase='removing';f.attempt.final_native_exit=null
+    expect(()=>f.open().write(f.record)).toThrow('OUTCOME_UNKNOWN');expect(f.open().read()).toEqual(before)
+  })
+  it('recovers only its fixed safe scratch and confirms the durable original record',()=>{
+    const f=journalFixture();f.open().write(f.record)
+    fs.writeFileSync(path.join(f.directory,'u'+f.source.uid+'.json.tmp'),'unfinished',{mode:0o600})
+    expect(f.open().confirmDurable()).toEqual(f.record)
+    expect(fs.existsSync(path.join(f.directory,'u'+f.source.uid+'.json.tmp'))).toBe(false)
+  })
+  it.each(['symlink','hardlink','public','oversized','revoked'] as const)('rejects private-file ownership failure: %s',fault=>{
+    const f=journalFixture();f.open().write(f.record);const file=path.join(f.directory,'u'+f.source.uid+'.json')
+    if(fault==='symlink'){fs.renameSync(file,file+'.original');fs.symlinkSync(file+'.original',file)}
+    if(fault==='hardlink')fs.linkSync(file,file+'.other')
+    if(fault==='public')fs.chmodSync(file,0o644)
+    if(fault==='oversized')fs.appendFileSync(file,' '.repeat(1048576))
+    expect(()=>fault==='revoked'?new ExecutionPoolPriorBootSettlementJournal(f.directory,f.source.uid,node,f.helper,()=>{throw new Error('revoked')}):f.open()).toThrow()
+  })
+})
+
+describe.skipIf(!process.getuid)('original pool settlement completion after exact SQL, never a new tenant launcher',()=>{
+  function completed(){
+    const f=journalFixture();f.open().write(f.record);f.attempt.phase='ready';f.attempt.final_native_exit=f.native();f.open().write(f.record)
+    const proof=executionPoolPriorBootSettlementProof(f.attempt);f.attempt.phase='committing';f.open().write(f.record)
+    f.store.commitAndConfirm(executionPoolPriorBootSettlementChanges(f.source,proof))
+    const read=()=>readExecutionPoolPriorBootCompletion(f.store,f.source.uid,f.source.instance.instance_id,f.open(),f.source.provision.profile_sha256)
+    return {...f,proof,read}
+  }
+  it('confirms an original committing transaction without writing it again',()=>{
+    const f=completed(),bytes=fs.readFileSync(path.join(f.directory,'execution-state.sqlite'))
+    expect(f.read()).toEqual({attempt:f.attempt,proof:f.proof,source:f.source})
+    expect(fs.readFileSync(path.join(f.directory,'execution-state.sqlite'))).toEqual(bytes)
+  })
+  it('qualifies the held original only from the same saved intent, exact SQL receipt and full original outcome',()=>{
+    const f=completed(),retained={source:f.source.slots[0].source},binding={...f.proof.binding,boot_id:uuid(90)}
+    expect(readExecutionPoolPriorBootRetainedSettlement(f.store,retained,f.open(),binding,f.source.provision.profile_sha256)).toBe(hash(f.proof))
+    const foreign=structuredClone(retained);foreign.source.lease!.lease_id=uuid(91)
+    expect(readExecutionPoolPriorBootRetainedSettlement(f.store,foreign,f.open(),binding,f.source.provision.profile_sha256)).toBeNull()
+    expect(()=>readExecutionPoolPriorBootRetainedSettlement(f.store,retained,f.open(),{...binding,core_id:'e'.repeat(64)},f.source.provision.profile_sha256)).toThrow('OUTCOME_UNKNOWN')
+  })
+  it('accepts fixed positions now reused by a different UID, preserving all new ownership',()=>{
+    const f=completed(),m=f.memory(),next=f.plans[2],stock=f.source.slots[0].stock
+    const reserved=m.ledger.reserveControlSlot(stock.baseline.baseline_id,{uid:next.account.uid,gid:next.account.gid,boot_id:boot,
+      instance_id:next.instance_id,binding_sha256:executionAccountBinding(next.account),startup_id:uuid(88)})
+    if(reserved.status!=='reserved')throw new Error('new tenant fixture capacity')
+    const lease=m.ledger.commitControlSlot(reserved.lease),newCore=f.store.read('core',stock.baseline.baseline_id),bytes=fs.readFileSync(path.join(f.directory,'execution-state.sqlite'))
+    expect(f.read()?.proof).toEqual(f.proof);expect(f.store.read('core',stock.baseline.baseline_id)).toEqual(newCore)
+    expect(f.store.read('pool_lease',lease.lease_id)).toEqual(lease);expect(fs.readFileSync(path.join(f.directory,'execution-state.sqlite'))).toEqual(bytes)
+  })
+  it.each(['missing_intent','changed_receipt','old_lease','old_C','old_work','live_domain','missing_domain','old_launch','missing_core','wrong_uid','wrong_profile'] as const)(
+    'rejects incomplete or unrelated confirmation: %s',fault=>{
+      const f=completed(),old=f.source.slots.find(r=>r.source.lease?.kind==='work')!,control=f.source.slots[0].source
+      if(fault==='missing_intent')fs.unlinkSync(path.join(f.directory,'u'+f.source.uid+'.json'))
+      if(fault==='changed_receipt'){const before=f.store.read('provision',f.source.instance.instance_id)!;f.store.commit([{kind:'provision',key:before.instance_id,before,
+        after:{...before,pool_prior_boot_settlement:{...f.proof,intent_sha256:'e'.repeat(64)}}}])}
+      if(fault==='old_lease')f.store.commit([{kind:'pool_lease',key:old.source.lease!.lease_id,before:null,after:old.source.lease}])
+      if(fault==='old_C')f.store.commit([{kind:'commitment',key:old.source.commitment!.commitment_id,before:null,after:old.source.commitment}])
+      if(fault==='old_work'){
+        const lease=old.source.lease!;if(lease.kind!=='work')throw new Error('fixture role')
+        f.store.commit([{kind:'work_slot',key:lease.baseline_id,before:null,after:{baseline_id:lease.baseline_id,instance_id:f.source.instance.instance_id,parent:old.source.slot.parent,
+          identity:old.source.slot.identity,lease:{lease_id:lease.lease_id,domain_id:lease.domain_id,owner:lease.owner,execution_id:lease.execution_id,commitment_id:lease.commitment_id,
+            resources:old.source.slot.baseline.commitment_resources,state:'unknown',resource_floor:null}}}])
+      }
+      if(fault==='live_domain'||fault==='missing_domain'){const before=f.store.read('domain',old.source.domain!.domain_id)!;f.store.commit([{kind:'domain',key:before.domain_id,before,
+        after:fault==='missing_domain'?null:{...before,state:'ready'}}])}
+      if(fault==='old_launch'){
+        const lease=control.lease!;if(lease.kind!=='control')throw new Error('fixture role')
+        const parent={...control.slot.parent,memory_bytes:control.slot.parent.memory_bytes+control.slot.baseline.commitment_resources.memory_bytes,
+          pids:control.slot.parent.pids+control.slot.baseline.commitment_resources.pids}
+        f.store.commit([{kind:'core',key:control.slot.baseline.baseline_id,before:f.store.read('core',control.slot.baseline.baseline_id),after:{...control.core!,phase:'starting',
+          launch:{startup_id:lease.startup_id,unit:'crabot-core-'+lease.startup_id.replace(/-/g,'')+'.service',parent,parent_identity:control.slot.identity,
+            limits:{memory_bytes:parent.memory_bytes,pids:parent.pids,nano_cpus:parent.nano_cpus}}}}])
+      }
+      if(fault==='missing_core')f.store.commit([{kind:'core',key:control.slot.baseline.baseline_id,before:f.store.read('core',control.slot.baseline.baseline_id),after:null}])
+      const bytes=fs.readFileSync(path.join(f.directory,'execution-state.sqlite'))
+      expect(()=>readExecutionPoolPriorBootCompletion(f.store,f.source.uid+(fault==='wrong_uid'?1:0),f.source.instance.instance_id,f.open(),
+        fault==='wrong_profile'?'e'.repeat(64):f.source.provision.profile_sha256)).toThrow('OUTCOME_UNKNOWN')
+      expect(fs.readFileSync(path.join(f.directory,'execution-state.sqlite'))).toEqual(bytes)
+    })
+})
 
 describe.skipIf(!process.getuid)('exact prior-boot pool accounting, actual SQLite, exit evidence explicitly injected',()=>{
   it('reads only the target original graph without fabricating permanent geometry or changing SQL',()=>{
