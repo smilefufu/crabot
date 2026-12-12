@@ -31,6 +31,8 @@ import { SqliteExecutionResourceLedger } from './sqlite-execution-resource-ledge
 import { SqliteExecutionDomainRegistry } from './sqlite-execution-domain-registry.js'
 import { SqliteExecutionRecordJournal } from './sqlite-execution-record-journal.js'
 import { LinuxExecutionInstanceProvisioner } from './execution-linux-instance-provisioner.js'
+import { ExecutionPoolAccountProvisioner } from './execution-pool-account-provisioner.js'
+import { isOriginalExecutionPoolAccount } from './execution-installed-pool-accounts.js'
 import type { LinuxExecutionAccount, LinuxExecutionWorkspaceAccount } from './execution-linux-resources.js'
 import type { LinuxExecutionSlotPoolConfiguration } from './execution-control-pool-types.js'
 import { copyLinuxExecutionPoolSlot } from './execution-resource-pool-slot.js'
@@ -85,6 +87,7 @@ interface Dependencies {
   assertAvailable(peer: WorkerProcessIdentity, uid: number, method: 'start_core' | 'stop_core' | 'prepare_instance' | 'recover_instance'): void | Promise<void>
   diagnose?(value: LinuxExecutionManagedCoreDiagnostic): void
   provisioning?: Pick<ConstructorParameters<typeof LinuxExecutionInstanceProvisioner>[2], 'resolve' | 'prepare' | 'observe'>
+  poolAccounts?: Pick<ConstructorParameters<typeof ExecutionPoolAccountProvisioner>[2], 'resolve' | 'prepare' | 'observe'>
   bootRepair?: ReturnType<typeof installedBootInstances.openRepair>
   priorBootRecovery?: Pick<ConstructorParameters<typeof ExecutionPriorBootInstanceRecovery>[0], 'context' | 'profile' | 'egressImage'>
     & Pick<ConstructorParameters<typeof ExecutionPriorBootInstanceRecovery>[1], 'inventory' | 'qualify' | 'sourceReceipt' | 'assertAvailable'>
@@ -116,9 +119,12 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
   const poolSlots = c.slot_pool?.slots.map(copyLinuxExecutionPoolSlot), controlSlots = poolSlots?.filter(slot => slot.baseline.kind === 'control'),
     workSlots = poolSlots?.filter(slot => slot.baseline.kind === 'work')
   if (c.slot_pool && (storage.kind !== 'sqlite' || c.deployment_mode === 'user' || c.baselines.length || c.controls.length || c.work_slots.length
-    || d.provisioning || d.bootRepair || d.priorBootRecovery || !controlSlots?.length || controlSlots.length > 200
+    || !d.poolAccounts || d.provisioning || d.bootRepair || d.priorBootRecovery || !controlSlots?.length || controlSlots.length > 200
     || workSlots?.length !== controlSlots.length + 1 || poolSlots!.some(slot => slot.identity.boot_id !== c.boot_id)
     || !Number.isSafeInteger(c.slot_pool.core_wait_ms) || c.slot_pool.core_wait_ms < 1 || c.slot_pool.core_wait_ms > 90000)) throw new ExecutionControlError('NOT_READY')
+  if (d.poolAccounts && !c.slot_pool) throw new ExecutionControlError('NOT_READY')
+  if (c.slot_pool && (typeof d.poolAccounts!.resolve !== 'function' || typeof d.poolAccounts!.prepare !== 'function'
+    || typeof d.poolAccounts!.observe !== 'function')) throw new ExecutionControlError('NOT_READY')
   if (!d.network || typeof d.network.backend !== 'function') throw new ExecutionControlError('NOT_READY')
   const control = d.native.inspectProcess(process.pid)
   if (!control) throw new ExecutionControlError('NOT_READY')
@@ -162,7 +168,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
     const launchers = new Map<number, LinuxExecutionManagedCoreLauncher>()
     const bindings = new Map<number, SharedConfiguration['controls'][number]>()
     const unavailable = new Map<number, 'OWNER_UNVERIFIED' | 'CONTROL_UNVERIFIED'>()
-    const qualifyCoreInstallation = async () => {
+    const qualifyFixedInstallation = async () => {
       assertControlProtection();store?.assertAvailable();const qualified = await d.qualifyInstallation()
       assertControlProtection();store?.assertAvailable();return qualified
     }
@@ -182,7 +188,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
           node: c.programs.node, controller_entry: c.programs.controller, core_entry: c.programs.core },
           new SqliteExecutionRecordJournal(store!, 'core', slot.baseline.baseline_id), {
             native: d.native, ledger, assertOwner, verifyAccount: verifyIdentity, objects,
-            qualifyInstallation: qualifyCoreInstallation, diagnose: value => { diagnostics?.report(value);return d.diagnose?.(value) },
+            qualifyInstallation: qualifyFixedInstallation, diagnose: value => { diagnostics?.report(value);return d.diagnose?.(value) },
             prepareParent: async (record, original) => {
               assertControlProtection()
               if (record.baseline_id !== slot.baseline.baseline_id || !isDeepStrictEqual(original, launch)) throw new ExecutionControlError('NOT_READY')
@@ -234,7 +240,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
         // Retry only excluded original records; never replace an active in-memory owner.
         const launcher = new LinuxExecutionManagedCoreLauncher({ ...item, deployment_mode: c.deployment_mode, account: { ...item.account, enabled: true }, node: c.programs.node,
           controller_entry: c.programs.controller, core_entry: c.programs.core }, journal, {
-          native: d.native, ledger, assertOwner, qualifyInstallation: qualifyCoreInstallation,
+          native: d.native, ledger, assertOwner, qualifyInstallation: qualifyFixedInstallation,
           verifyAccount,objects, diagnose: value => { diagnostics?.report(value);return d.diagnose?.(value) },
           prepareParent: async (record, launch) => {
             assertControlProtection()
@@ -269,7 +275,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       assertOwner()
       try { store?.assertAvailable();return true } catch { assertOwner();return false }
     }
-    const provisionedAccounts = new Map<string, LinuxExecutionAccount>()
+    const provisionedAccounts = new Map<string, LinuxExecutionAccount | LinuxExecutionWorkspaceAccount>()
     platform = new ExecutionOpenSandboxClient(c.platform)
     const resources = new LinuxExecutionResources(c.resources.installation, {
       account: id => provisionedAccounts.get(id) ?? c.resources.inventory.account(id),
@@ -374,6 +380,47 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
           }
         },
       }) : undefined
+    const poolAccountProvisioner = pool && store && d.poolAccounts && ledger instanceof SqliteExecutionResourceLedger
+      ? new ExecutionPoolAccountProvisioner(store, ledger, {
+        assertOwner, resolve: uid => {
+          const plan = d.poolAccounts!.resolve(uid)
+          if (!verifyAccount(plan.account)) throw new ExecutionControlError('NOT_READY')
+          return plan
+        },
+        qualify: async () => {
+          const qualified = await qualifyFixedInstallation()
+          if (qualified === true) await objects?.verifyProtection()
+          assertControlProtection();store.assertAvailable();return qualified
+        },
+        prepare: (plan, original, current) => d.poolAccounts!.prepare(plan, original, current),
+        observe: (plan, original, current) => d.poolAccounts!.observe(plan, original, current),
+        stage: plan => {
+          if (!verifyAccount(plan.account)) throw new ExecutionControlError('NOT_READY')
+          const previous = provisionedAccounts.get(plan.instance_id) ?? c.resources.inventory.account(plan.instance_id)
+          if (previous && !isDeepStrictEqual(previous, plan.resources)) throw new ExecutionControlError('NOT_READY')
+          return () => {
+            assertOwner();store.assertAvailable()
+            if (!verifyAccount(plan.account)) throw new ExecutionControlError('NOT_READY')
+            provisionedAccounts.set(plan.instance_id, structuredClone(plan.resources))
+          }
+        },
+      }) : undefined
+    const verifyPreparedPoolAccount = async (uid: number) => {
+      const plan = d.poolAccounts!.resolve(uid), original = store!.read('provision', plan.instance_id)
+      const current = () => {
+        assertControlProtection();store!.assertAvailable()
+        if (!verifyAccount(plan.account) || !isDeepStrictEqual(d.poolAccounts!.resolve(uid), plan)
+          || !isOriginalExecutionPoolAccount(plan, original) || original.phase !== 'prepared'
+          || !isDeepStrictEqual(store!.read('provision', plan.instance_id), original)
+          || !isDeepStrictEqual(store!.read('instance', plan.instance_id), { instance_id: plan.instance_id, limit: plan.limit })
+          || !isDeepStrictEqual(provisionedAccounts.get(plan.instance_id) ?? c.resources.inventory.account(plan.instance_id), plan.resources)) {
+          throw new ExecutionControlError('NOT_READY')
+        }
+      }
+      current()
+      if (await d.poolAccounts!.observe(structuredClone(plan), structuredClone(original!), current) !== true) throw new ExecutionControlError('NOT_READY')
+      current()
+    }
     const recovery = store && provisioner && d.bootRepair && d.priorBootRecovery
       && ledger instanceof SqliteExecutionResourceLedger && domains instanceof SqliteExecutionDomainRegistry
       ? new ExecutionPriorBootInstanceRecovery({ directory: executionPriorBootSettlementsDirectory, plans: c.plans, node: c.programs.node,
@@ -404,11 +451,13 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       }) : undefined
     const startup = new ExecutionStartupControl({ native: d.native, accounts, launchers: { get size() { return pool ? accounts().length : bindings.size }, get: resolveLauncher }, controlPool: pool,
       domains, ledger, slots, coordinator, assertOwner, assertControlProtection,
-      prepareInstance: provisioner ? (uid, current) => provisioner.prepare(uid, current) : undefined,
+      prepareInstance: poolAccountProvisioner ? (uid, current) => poolAccountProvisioner.prepare(uid, current)
+        : provisioner ? (uid, current) => provisioner.prepare(uid, current) : undefined,
       recoverInstance: recovery ? (uid, current) => recovery.recover(uid, current) : undefined,
-      assertAvailable: (peer, uid, method) => {
+      assertAvailable: async (peer, uid, method) => {
         if (method !== 'stop_core' && diagnostics && !diagnostics.available) throw new ExecutionControlError('NOT_READY')
-        return d.assertAvailable(peer, uid, method)
+        await d.assertAvailable(peer, uid, method)
+        if (method === 'start_core' && pool) await verifyPreparedPoolAccount(uid)
       } })
     const controlServer = new ExecutionControlServer(generation, authority, fd => d.native.inspectPeer(fd), new ExecutionControlDispatch(coordinator), c.wire.control)
     const startupServer = new ExecutionStartupServer(generation, startup, fd => d.native.inspectPeer(fd), c.wire.startup)

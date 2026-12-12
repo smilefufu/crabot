@@ -8,6 +8,9 @@ import { ExecutionPlatformState } from './execution-platform-state.js'
 import type { LinuxExecutionResourcePoolSlot } from './execution-control-pool-types.js'
 import type { ExecutionStartupControl } from './execution-startup-control.js'
 import type { ExecutionControlDispatch } from './execution-control-dispatch.js'
+import { installedExecutionPoolAccountPlan } from './execution-installed-pool-accounts.js'
+import { executionAccountBinding } from './execution-account-binding.js'
+import type { LinuxExecutionInstalledProfile } from './execution-installed-profile.js'
 
 // Real SQL, both pool owners, launcher record validation and startup/coordinator.
 // Root/file ownership, NSS, network, Native park and unused backend/sockets are seams.
@@ -52,20 +55,27 @@ function fixture(controlCount=1){
     parent:{parent:'crabot-slot'+i+'.slice',cgroup_path:'/crabot.slice/crabot-slot'+i+'.slice',memory_bytes:(kind==='control'?128:32)*mib,pids:kind==='control'?4:2,nano_cpus:1000000000},
     identity:{boot_id:uuid(2),cgroup_inode:String(100+i),invocation_id:'a'.repeat(32)}}))
   const limits=new Map(accounts.map((_,i)=>[instance(i+1),{memory_bytes:2048*mib,pids:512}]))
+  const accountProfile={work_parent:{memory_bytes:1024*mib,pids:256,nano_cpus:1000000000},core_budget:{memory_bytes:1024*mib,pids:256,nano_cpus:1000000000}} as LinuxExecutionInstalledProfile
+  const accountPlan=(uid:number)=>installedExecutionPoolAccountPlan(accounts.find(a=>a.uid===uid)!,accountProfile)
   const profile={database_bytes:1048576,journal_bytes:2097152,record_bytes:16384,records:200,transaction_bytes:262144,transaction_records:20,cache_bytes:65536,busy_ms:20}
   ExecutionPlatformState.initialize(state,profile,[
     ...[...limits].map(([instance_id,limit])=>({kind:'instance' as const,key:instance_id,before:null,after:{instance_id,limit}})),
+    ...accounts.map(a=>({kind:'provision' as const,key:accountPlan(a.uid).instance_id,before:null,after:{version:1 as const,operation_id:uuid(a.uid),uid:a.uid,
+      instance_id:accountPlan(a.uid).instance_id,binding_sha256:executionAccountBinding(a),profile_sha256:accountPlan(a.uid).profile_sha256,phase:'prepared' as const}})),
     ...positions.flatMap(slot=>[{kind:'pool_baseline' as const,key:slot.baseline.baseline_id,before:null,after:slot.baseline},
       {kind:'pool_slot' as const,key:slot.baseline.baseline_id,before:null,after:slot}]),
   ],()=>{})
   const configuration={state,plans:state,boot_id:uuid(2),deployment_mode:'system' as const,programs:{node:'/opt/crabot/node',controller:'/opt/crabot/controller.js',core:'/opt/crabot/core.js'},
     capacity:{memory_bytes:3072*mib,pids:1024},instance_limits:limits,baselines:[],controls:[],work_slots:[],slot_pool:{slots:positions,core_wait_ms:10},
-    state_limits:profile,helper:{},platform:{port:18011},resources:{installation:{},inventory:{account:()=>undefined,profile:()=>undefined}},
+    state_limits:profile,helper:{},platform:{port:18011},resources:{installation:{},inventory:{account:(id:string)=>{
+      const a=accounts.find(a=>accountPlan(a.uid).instance_id===id);return a?accountPlan(a.uid).resources:undefined
+    },profile:()=>undefined}},
     admission:{total:8,per_instance:2,wait_ms:100},wire:{control:{},startup:{}}} as unknown as Parameters<typeof createLinuxExecutionServices>[0]
   const peer={pid:900,parent:1,owner:'0',started:'root-cli',executable:'/usr/bin/cli'},root={...peer,pid:process.pid,started:'root-service'}
   const registry={read:vi.fn(()=>accounts),verifyAccount:vi.fn(account=>account)},assertOwner=vi.fn()
   const dependencies={installedCoreId:'f'.repeat(64),native:{inspectProcess:(pid:number)=>pid===process.pid?root:peer,inspectProcessArguments:()=>[],inspectPeer:()=>peer},
     registry,qualifyControl:async()=>true,qualifyInstallation:async()=>false,assertAvailable:vi.fn(),
+    poolAccounts:{resolve:accountPlan,prepare:vi.fn(async()=>{}),observe:vi.fn(async()=>true)},
     checkPolicy:async()=>({state:'not_ready',reason_codes:['BACKEND_UNAVAILABLE']}),
     network:{anchor:{...root,pid:1400},backend:()=>null}} as unknown as Parameters<typeof createLinuxExecutionServices>[1]
   captured.park.mockImplementation(async lease=>({state:'parked',lease_id:lease.lease_id}));captured.fresh.mockResolvedValue(undefined)
@@ -74,13 +84,71 @@ function fixture(controlCount=1){
     try{return store.list(kind)}finally{store.close()}
   }
   const update=(mutate:(store:ExecutionPlatformState)=>void)=>{const store=new ExecutionPlatformState(state,profile,assertOwner);try{mutate(store)}finally{store.close()}}
-  return {state,accounts,instance,positions,configuration,dependencies,registry,rows,update,
+  return {state,accounts,instance,positions,configuration,dependencies,registry,rows,update,accountPlan,
+    mutateCurrent:(mutate:(store:ExecutionPlatformState)=>void)=>mutate(captured.supervisor.mock.calls.at(-1)![4]),
     open:()=>createLinuxExecutionServices(configuration,dependencies,uuid(3),assertOwner),
-    call:(uid:number,method:'get_core'|'start_core'|'stop_core'='get_core')=>captured.startup!.call({uid:0,instance_id:null,peer,isCurrent:()=>true},
+    call:(uid:number,method:'get_core'|'start_core'|'stop_core'|'prepare_instance'='get_core')=>captured.startup!.call({uid:0,instance_id:null,peer,isCurrent:()=>true},
       {version:1,id:1,generation:uuid(3),method,uid})}
 }
 
 describe.skipIf(process.platform==='win32')('actual Root pool composition with explicit OS/backend seams',()=>{
+  it('requires account preparation dependencies and never accepts them in a non-pool assembly',async()=>{
+    const f=fixture(),original=f.dependencies.poolAccounts
+    delete f.dependencies.poolAccounts
+    await expect(f.open()).rejects.toThrow('NOT_READY')
+    f.dependencies.poolAccounts={...original!,observe:undefined!}
+    await expect(f.open()).rejects.toThrow('NOT_READY')
+    f.dependencies.poolAccounts=original;delete f.configuration.slot_pool
+    await expect(f.open()).rejects.toThrow('NOT_READY')
+  })
+
+  it('holds new Core admission before control C if original account preparation or mount proof is absent',async()=>{
+    const f=fixture(2),service=await f.open()
+    try{
+      f.dependencies.poolAccounts!.observe=vi.fn(async()=>false)
+      await expect(f.call(62001,'start_core')).rejects.toThrow('NOT_READY')
+      expect(f.rows('pool_lease')).toEqual([]);expect(f.rows('core')).toEqual([]);expect(captured.park).not.toHaveBeenCalled()
+      f.dependencies.poolAccounts!.observe=vi.fn(async()=>true)
+      f.mutateCurrent(store=>{const row=store.read('provision',f.instance(1))!;store.commit([{kind:'provision',key:row.instance_id,before:row,after:{...row,phase:'unknown'}}])})
+      await expect(f.call(62001,'start_core')).rejects.toThrow('NOT_READY')
+      expect(f.rows('pool_lease')).toEqual([]);expect(f.dependencies.poolAccounts!.prepare).not.toHaveBeenCalled()
+      await expect(f.call(62002,'start_core')).rejects.toThrow('NOT_READY')
+      expect(f.rows('pool_lease')).toMatchObject([{kind:'control',uid:62002,state:'unknown'}])
+    }finally{await service.close()}
+  })
+
+  it('prepares only account files through the Root startup entry and publishes them after SQL before permitting a Core attempt',async()=>{
+    const f=fixture(),id=f.instance(1)
+    f.update(store=>store.commit([
+      {kind:'provision',key:id,before:store.read('provision',id),after:null},
+      {kind:'instance',key:id,before:store.read('instance',id),after:null},
+    ]))
+    f.configuration.instance_limits=new Map([...f.configuration.instance_limits].filter(([key])=>key!==id))
+    f.configuration.resources.inventory.account=()=>undefined;f.dependencies.qualifyInstallation=async()=>true
+    const service=await f.open()
+    try{
+      const prepare=vi.fn(async()=>{expect(f.rows('provision').find(r=>r.instance_id===id)!.phase).toBe('preparing')})
+      f.dependencies.poolAccounts!.prepare=prepare
+      await expect(f.call(62001,'prepare_instance')).resolves.toEqual({uid:62001,instance_id:id,prepared:true})
+      expect(prepare).toHaveBeenCalledOnce();expect(f.rows('pool_lease')).toEqual([]);expect(f.rows('core')).toEqual([])
+      expect(captured.resources.mock.calls[0][1].account(id)).toEqual(f.accountPlan(62001).resources)
+      f.dependencies.qualifyInstallation=async()=>false
+      await expect(f.call(62001,'start_core')).rejects.toThrow('NOT_READY')
+      expect(f.rows('pool_lease')).toMatchObject([{kind:'control',instance_id:id,state:'unknown'}])
+    }finally{await service.close()}
+  })
+
+  it('does not acquire a Core slot if original prepared SQL changes during fresh workspace observation',async()=>{
+    const f=fixture(),service=await f.open()
+    try{
+      f.dependencies.poolAccounts!.observe=vi.fn(async()=>{
+        f.mutateCurrent(store=>{const r=store.read('provision',f.instance(1))!;store.commit([{kind:'provision',key:r.instance_id,before:r,after:{...r,operation_id:uuid(999)}}])})
+        return true
+      })
+      await expect(f.call(62001,'start_core')).rejects.toThrow('NOT_READY');expect(f.rows('pool_lease')).toEqual([])
+    }finally{await service.close()}
+  })
+
   it('queries registered accounts without allocating a control slot, Core or work domain',async()=>{
     const f=fixture(),service=await f.open()
     try{
@@ -111,7 +179,9 @@ describe.skipIf(process.platform==='win32')('actual Root pool composition with e
     const f=fixture(),service=await f.open()
     try{
       await expect(f.call(62001,'start_core')).rejects.toThrow('NOT_READY');f.accounts[0].enabled=false
+      f.dependencies.poolAccounts!.observe=vi.fn(async()=>false)
       await expect(f.call(62001,'stop_core')).resolves.toMatchObject({phase:'idle',work_settled:true})
+      expect(f.dependencies.poolAccounts!.observe).not.toHaveBeenCalled()
       expect(f.rows('pool_lease')).toEqual([])
       await expect(f.call(62001,'start_core')).rejects.toThrow('NOT_READY')
     }finally{await service.close()}
