@@ -32,7 +32,7 @@ function openRecord(directory: string, file: string, maxBytes: number): number {
   } catch (error) { fs.closeSync(fd); throw error }
 }
 
-function load<T>(directory: string, file: string, maxBytes: number, sync = false): { snapshot: T; sha256: string } {
+function load<T>(directory: string, file: string, maxBytes: number, sync = false): { snapshot: T; sha256: string; bytes: Buffer; mode: number } {
   const fd = openRecord(directory, file, maxBytes)
   try {
     const bytes = Buffer.alloc(maxBytes+1)
@@ -41,7 +41,7 @@ function load<T>(directory: string, file: string, maxBytes: number, sync = false
     if (length > maxBytes) throw new Error('Execution journal record exceeds its byte limit')
     const content = bytes.subarray(0, length)
     if (sync) fs.fsyncSync(fd)
-    return { snapshot: JSON.parse(content.toString('utf8')), sha256: createHash('sha256').update(content).digest('hex') }
+    return { snapshot: JSON.parse(content.toString('utf8')), sha256: createHash('sha256').update(content).digest('hex'), bytes: content, mode: fs.fstatSync(fd).mode }
   } finally { fs.closeSync(fd) }
 }
 
@@ -69,11 +69,21 @@ export class PrivateExecutionJournal<T> {
   }
 
   write(snapshot: T): void {
+    this.requireCurrent()
+    this.replace(Buffer.from(JSON.stringify(snapshot)+'\n'))
+  }
+
+  /** Recharges only this original private record; never serializes its parsed snapshot. */
+  republish(): void {
+    const original = this.requireCurrent()
+    this.replace(original.bytes)
+    if ((this.requireCurrent().mode & 0o777) !== 0o600) throw new Error('Republished execution journal mode changed')
+  }
+
+  private replace(bytes: Buffer): void {
     const temporary=path.join(this.directory,'.'+this.file+'.'+randomUUID()+'.tmp')
     let created=false
     try {
-      this.requireCurrent()
-      const bytes=Buffer.from(JSON.stringify(snapshot)+'\n')
       if(bytes.length>this.maxBytes)throw new Error('Execution journal exceeds byte limit')
       const fd=fs.openSync(temporary,fs.constants.O_WRONLY|fs.constants.O_CREAT|fs.constants.O_EXCL|fs.constants.O_NOFOLLOW,0o600)
       created=true
@@ -97,8 +107,10 @@ export class PrivateExecutionJournal<T> {
     syncDirectory(this.directory)
   }
 
-  private requireCurrent(sync = false): void {
-    if (load<T>(this.directory, this.file, this.maxBytes, sync).sha256 !== this.recordHash) throw new Error('Execution journal changed outside its owner')
+  private requireCurrent(sync = false) {
+    const loaded = load<T>(this.directory, this.file, this.maxBytes, sync)
+    if (loaded.sha256 !== this.recordHash) throw new Error('Execution journal changed outside its owner')
+    return loaded
   }
 }
 

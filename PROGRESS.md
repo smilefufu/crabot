@@ -244,6 +244,8 @@
 
 ### Harness 安全执行与资源治理（2026-12-13，开发／逐平台验收中，未提产品 PR）
 
+- helper 收据缓存原字节重存方案已于 12 月 13 日明确获准并实现：原完整退出、最新请求／原生父组／原租约核验后，Root 在 retired 前重存同一有限私有结果；重开 Root 可补作，换租户／旧 boot／pending／活进程不重写。IO 未确认保留 confirmed 与 C、阻断依赖写者；仍核实际对象容量，不放宽限额。六文件 237 项（含三类收据、异步新操作占位、原字节及刷盘失败）与 Core 构建通过；这是组件结果，待新 ARM64 正式包复验。
+
 - 目标保持：system mode 强制隔离和实际 CPU／内存／进程限额，跨用户访问为红线；user mode 默认开启，允许本人严重警告和独立认证后长期关闭、正常重启生效并持续提示。人类成果保留在本人原授权工作区。磁盘限额及存储迁移暂缓。
 - [已确认的实施计划及剩余工作量](crabot-docs/superpowers/plans/2026-12-09-harness-sandbox-approved-followups-implementation.md)记录验收条件、阻断、有效工时及外部等待。此前 254 行历史已[逐字归档](crabot-docs/research/2026-12-10-harness-sandbox-qualification-progress-history.md)，原失败、包／源码摘要、修复来源及边界保留。新独立优化记 follow-up；**完整所需链路通过前不提产品 PR**。
 

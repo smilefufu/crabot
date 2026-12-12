@@ -14,6 +14,7 @@ import { LinuxExecutionResourceSupervisor } from './execution-linux-resource-sup
 import type { ExecutionPlatformState, ExecutionPlatformStateChange } from './execution-platform-state.js'
 import type { LinuxExecutionResourcePoolSlot, LinuxExecutionControlPoolRequest, LinuxExecutionControlPoolSlot } from './execution-control-pool-types.js'
 import { ExecutionResourceLedger } from './execution-resource-ledger.js'
+import { PrivateExecutionJournal } from './private-execution-journal.js'
 
 vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
 afterEach(() => { vi.restoreAllMocks() })
@@ -166,7 +167,10 @@ function fixture(kind: 'activate' | 'reclaim' = 'activate') {
       expect(file).toBe('/usr/bin/systemctl')
       const unit = args[args.length - 1], facts = unitFacts.get(unit)
       if (args[0] === 'show') {
-        if (!facts) return callback(new Error('unit missing'), '', '')
+        if (!facts) return callback(null, args.filter(value => value.startsWith('--property=')).map(value => {
+          const key = value.slice(11), missing: Record<string, string> = { Id: unit, LoadState: 'not-found', ActiveState: 'inactive', Transient: 'no' }
+          return key + '=' + (missing[key] ?? '')
+        }).join('\n'), '')
         return callback(null, args.filter(value => value.startsWith('--property=')).map(value => value.slice(11))
           .filter(key => facts[key] !== undefined).map(key => key + '=' + facts[key]).join('\n'), '')
       }
@@ -328,6 +332,145 @@ function workPoolFixture() {
   return { ...f, sql, ledger, configured, first, take, returnC, open,
     dispatch: () => sql.rows.get('work_dispatch:' + configured.baseline.baseline_id) as LinuxExecutionResourceOperationRecord }
 }
+
+describe('qualified original helper receipt cache; native lifecycle seams', () => {
+  function original(kind: 'work' | 'control' | 'pool') {
+    if (kind === 'pool') {
+      const f = poolFixture(), used = f.ledger.used()
+      return { ...f, run: (s: LinuxExecutionResourceSupervisor) => s.runControlPool(f.lease, 'activate_control'),
+        reconcile: (s: LinuxExecutionResourceSupervisor) => s.reconcileControlPool(f.lease.baseline_id),
+        row: f.dispatch, file: f.state + '/pool-core-result-' + f.lease.baseline_id + '.json', used: () => expect(f.ledger.used()).toEqual(used) }
+    }
+    const f = fixture(), control = kind === 'control' ? f.control() : null
+    return { ...f, run: (s: LinuxExecutionResourceSupervisor) => control ? s.prepareControl(control.slot.baseline_id) : s.run(f.record, 'activate'),
+      reconcile: (s: LinuxExecutionResourceSupervisor) => control ? s.reconcileControl(control.slot.baseline_id) : s.reconcile(f.record),
+      row: () => f.json(control?.dispatchFile ?? f.dispatchFile),
+      file: f.state + (control ? '/core-result-' + control.slot.baseline_id : '/slot-result-' + f.slot.baseline_id) + '.json', used: () => {} }
+  }
+
+  it.each(['work', 'control', 'pool'] as const)('republishes %s bytes only after the original helper is wholly collected, before retired publication', async kind => {
+    const f = original(kind), publish = PrivateExecutionJournal.prototype.republish, seen: string[] = []
+    vi.spyOn(PrivateExecutionJournal.prototype, 'republish').mockImplementation(function (this: PrivateExecutionJournal<unknown>) {
+      const row = f.row(), file = '/run/systemd/transient/' + row.request.helper.unit, bytes = f.files.get(f.file)!
+      expect(row.phase).toBe('confirmed');expect(f.files.has(file)).toBe(false);expect(f.unitFacts.has(row.request.helper.unit)).toBe(false)
+      publish.call(this);expect(f.files.get(f.file)).toBe(bytes);seen.push(bytes)
+    })
+    await f.run(f.open())
+    expect(seen).toHaveLength(1);expect(f.row().phase).toBe('retired');f.used()
+  })
+
+  it.each(['work', 'control', 'pool'] as const)('reopens retired %s results once per original operation without another helper or accounting change', async kind => {
+    const f = original(kind);await f.run(f.open())
+    const bytes = f.files.get(f.file), publish = vi.spyOn(PrivateExecutionJournal.prototype, 'republish'), reopened = f.open()
+    await f.reconcile(reopened);await f.reconcile(reopened)
+    expect(publish).toHaveBeenCalledOnce();expect(f.files.get(f.file)).toBe(bytes);f.used()
+    expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(1)
+  })
+
+  it.each(['work', 'control', 'pool'] as const)('retains confirmed %s and C on receipt I/O failure; restart resumes only original metadata', async kind => {
+    const f = original(kind), supervisor = f.open()
+    const publish = vi.spyOn(PrivateExecutionJournal.prototype, 'republish').mockImplementationOnce(() => { throw new Error('lost receipt fsync') })
+    await expect(f.run(supervisor)).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
+    expect(supervisor.persistenceBlocked).toBe(true);expect(f.row().phase).toBe('confirmed');f.used()
+    publish.mockRestore();await f.reconcile(f.open())
+    expect(f.row().phase).toBe('retired');f.used()
+    expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(1)
+  })
+
+  it.each(['pending', 'operation', 'invocation', 'lease', 'missing', 'extra'] as const)('leaves an ineligible %s result untouched instead of fabricating a new result', async mode => {
+    const f = fixture();await f.open().run(f.record, 'activate')
+    const file = f.state + '/slot-result-' + f.slot.baseline_id + '.json', raw = f.json(file)
+    if (mode === 'pending') { raw.state = 'pending';raw.helper_invocation_id = null;raw.memory_current_bytes = null }
+    if (mode === 'operation') raw.operation_id = 'a0000000-0000-4000-8000-000000000099'
+    if (mode === 'invocation') raw.helper_invocation_id = 'c'.repeat(32)
+    if (mode === 'lease') raw.lease_id = 'a0000000-0000-4000-8000-000000000099'
+    if (mode === 'extra') raw.untrusted = true
+    if (mode === 'missing') f.files.delete(file);else f.files.set(file, JSON.stringify(raw))
+    const bytes = f.files.get(file), publish = vi.spyOn(PrivateExecutionJournal.prototype, 'republish')
+    await f.open().reconcile(f.record)
+    expect(publish).not.toHaveBeenCalled();expect(f.files.get(file)).toBe(bytes)
+  })
+
+  it.each(['boot', 'inode', 'parent-invocation'] as const)('does not republish across changed Native %s identity', async mode => {
+    const f = fixture();await f.open().run(f.record, 'activate')
+    if (mode === 'boot') f.files.set('/proc/sys/kernel/random/boot_id', 'e0000000-0000-4000-8000-000000000099')
+    if (mode === 'inode') f.inode(999n)
+    if (mode === 'parent-invocation') f.unitFacts.get(f.slot.parent.parent)!.InvocationID = '9'.repeat(32)
+    const publish = vi.spyOn(PrivateExecutionJournal.prototype, 'republish')
+    await f.open().reconcile(f.record)
+    expect(publish).not.toHaveBeenCalled()
+  })
+
+  it('does not mistake missing artifacts for an absent pending systemd job', async () => {
+    const f = fixture();await f.open().run(f.record, 'activate')
+    const row = f.json(f.dispatchFile)
+    f.unitFacts.set(row.request.helper.unit, { Id: row.request.helper.unit, LoadState: 'loaded', Transient: 'yes',
+      FragmentPath: '', ControlGroup: '', InvocationID: row.helper_invocation_id, Job: '42', ActiveState: 'activating',
+      SubState: 'start', MemoryMax: '', MemorySwapMax: '', TasksMax: '', Description: '', Type: '', RemainAfterExit: '',
+      Restart: '', ExecMainCode: '', ExecMainStatus: '', ExecMainPID: '', Result: '' })
+    const publish = vi.spyOn(PrivateExecutionJournal.prototype, 'republish')
+    await expect(f.open().reconcile(f.record)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(publish).not.toHaveBeenCalled();expect(f.json(f.dispatchFile)).toEqual(row)
+  })
+
+  it('does not rewrite the old renter result once replacement control C has already been reserved', async () => {
+    const f = poolFixture();await f.open().runControlPool(f.lease, 'activate_control')
+    f.replace()
+    const publish = vi.spyOn(PrivateExecutionJournal.prototype, 'republish'), raw = f.files.get(f.state + '/pool-core-result-' + f.lease.baseline_id + '.json')
+    await f.open().reconcileControlPool(f.lease.baseline_id)
+    expect(publish).not.toHaveBeenCalled();expect(f.files.get(f.state + '/pool-core-result-' + f.lease.baseline_id + '.json')).toBe(raw)
+  })
+
+  it('adopts the sealed old work receipt after original C return without changing the stopped domain or B', async () => {
+    const f = workPoolFixture(), supervisor = f.open()
+    await supervisor.run(f.first.record, 'activate');f.slot.lease!.state = 'reclaiming'
+    const sealed = await supervisor.run(f.first.record, 'reclaim');f.returnC(sealed.resource_floor)
+    const before = structuredClone([...f.sql.rows]), used = f.ledger.used(), publish = vi.spyOn(PrivateExecutionJournal.prototype, 'republish')
+    await f.open().reconcile(f.first.record)
+    expect(publish).toHaveBeenCalledOnce();expect([...f.sql.rows]).toEqual(before);expect(f.ledger.used()).toEqual(used)
+  })
+
+  it('skips a live permanent Core receipt while admitting an independent work helper', async () => {
+    const f = fixture(), control = f.control(), supervisor = f.open()
+    await supervisor.prepareControl(control.slot.baseline_id)
+    const core = f.json(control.coreFile);core.phase = 'running';f.files.set(control.coreFile, JSON.stringify(core))
+    const publish = vi.spyOn(PrivateExecutionJournal.prototype, 'republish')
+    await f.open().run(f.record, 'activate')
+    expect(publish).toHaveBeenCalledOnce() // Only the new work result; never the live Core's old receipt.
+  })
+
+  it('does not let a delayed old receipt callback rewrite or return the next operation result', async () => {
+    const f = fixture();await f.open().run(f.record, 'activate')
+    const old = f.json(f.dispatchFile), reopened = f.open(), execute = vi.mocked(execFile).getMockImplementation()!
+    let release: (() => void) | undefined
+    vi.mocked(execFile).mockImplementation(((file: string, args: string[], options: any, callback: any) => {
+      if (args[0] === 'show' && args.at(-1) === old.request.helper.unit && !release) {
+        release = () => (execute as any)(file, args, options, callback);return
+      }
+      ;(execute as any)(file, args, options, callback)
+    }) as typeof execFile)
+    const pending = reopened.reconcile(f.record).catch(error => error)
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'))
+    await reopened.run(f.record, 'activate')
+    const latest = f.json(f.dispatchFile), bytes = f.files.get(f.state + '/slot-result-' + f.slot.baseline_id + '.json')
+    expect(latest.request.operation_id).not.toBe(old.request.operation_id)
+    release!();expect(await pending).toHaveProperty('code', 'OUTCOME_UNKNOWN')
+    expect(f.json(f.dispatchFile)).toEqual(latest);expect(f.files.get(f.state + '/slot-result-' + f.slot.baseline_id + '.json')).toBe(bytes)
+  })
+
+  it('reissues eligible retired receipts before the original Native capacity check and still refuses when capacity remains full', async () => {
+    const f = fixture(), control = f.control();await f.open().prepareControl(control.slot.baseline_id)
+    let adopted = false
+    const publish = PrivateExecutionJournal.prototype.republish
+    vi.spyOn(PrivateExecutionJournal.prototype, 'republish').mockImplementation(function (this: PrivateExecutionJournal<unknown>) { adopted = true;publish.call(this) })
+    const objects = { inventory: vi.fn(), verify: vi.fn(async () => {
+      expect(adopted).toBe(true);throw new ExecutionControlError('CAPACITY_WAIT')
+    }) }
+    await expect(f.open(undefined, objects as unknown as LinuxExecutionObjectCapacity).run(f.record, 'activate')).rejects.toThrow('CAPACITY_WAIT')
+    expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(1)
+    expect(f.json(control.dispatchFile).phase).toBe('retired')
+  })
+})
 
 describe('pooled work through the original shared supervisor; OS/SQL persistence seams', () => {
   it('refuses an orphan helper dispatch whose original work metadata cannot be identified', async () => {

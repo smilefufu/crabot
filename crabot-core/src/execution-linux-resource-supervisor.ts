@@ -94,6 +94,7 @@ async function command(file: string, args: string[]): Promise<string> {
 
 type HelperRequest = LinuxExecutionResourceOperationRequest | LinuxExecutionControlReclaimRequest | LinuxExecutionControlPoolRequest
 type HelperRecord = LinuxExecutionResourceOperationRecord | LinuxExecutionControlReclaimRecord | LinuxExecutionControlPoolRecord
+type HelperResult = LinuxExecutionResourceOperationResult | LinuxExecutionControlReclaimResult | LinuxExecutionControlPoolResult
 interface ControlPool {
   slots: ReadonlyArray<LinuxExecutionControlPoolSlot>
   ledger: Pick<ExecutionResourceLedger, 'snapshot' | 'getPoolBaseline' | 'persistenceBlocked'>
@@ -112,6 +113,7 @@ export class LinuxExecutionResourceSupervisor {
   private readonly busy = new Set<string>()
   private readonly preparingHelpers = new Set<string>()
   private readonly installed = new Map<string, string>()
+  private readonly republishedReceipts = new Map<string, string>()
   private readonly controls = new Map<string, LinuxExecutionControlSlot>()
   private readonly poolControls = new Map<string, LinuxExecutionControlPoolSlot>()
   private readonly poolWorks = new Map<string, LinuxExecutionResourcePoolSlot>()
@@ -234,6 +236,7 @@ export class LinuxExecutionResourceSupervisor {
     this.busy.add(slot.baseline_id)
     this.preparingHelpers.add(slot.baseline_id)
     try {
+      await this.republishRetiredReceipts()
       this.installation()
       this.objectInventory()
       await this.objects?.verify('helper')
@@ -280,7 +283,12 @@ export class LinuxExecutionResourceSupervisor {
       if (phase === 'retired') return null
       return unknown()
     }
-    if (phase === 'retired') return structuredClone(dispatch.value.observed_result)
+    if (phase === 'retired') {
+      const original = dispatch.value
+      await this.republishReceipt(dispatch)
+      if (dispatch.value !== original) return unknown()
+      return structuredClone(original.observed_result)
+    }
     if (phase === 'prepared') {
       this.save(dispatch, { ...dispatch.value, phase: 'retired' })
       return null
@@ -384,6 +392,7 @@ export class LinuxExecutionResourceSupervisor {
     if (this.busy.has(baseline_id)) return unknown()
     this.busy.add(baseline_id)
     try {
+      await this.republishRetiredReceipts()
       this.installation()
       const initial=await this.controlTarget(slot)
       if(initial.ready)return
@@ -427,7 +436,10 @@ export class LinuxExecutionResourceSupervisor {
     if (!dispatch) return null
     if (dispatch.value.phase === 'retired') {
       if (!this.collected(dispatch.value.request)) return unknown()
-      return structuredClone(dispatch.value.observed_result)
+      const original = dispatch.value
+      await this.republishReceipt(dispatch)
+      if (dispatch.value !== original) return unknown()
+      return structuredClone(original.observed_result)
     }
     if (dispatch.value.phase === 'prepared') {
       if (!this.collected(dispatch.value.request)) return unknown()
@@ -475,6 +487,7 @@ export class LinuxExecutionResourceSupervisor {
     if (this.busy.has(lease.baseline_id)) return unknown()
     this.busy.add(lease.baseline_id)
     try {
+      await this.republishRetiredReceipts()
       const previous = this.poolDispatch(lease.baseline_id)
       if (previous && previous.value.phase !== 'retired') return unknown()
       if (previous?.value.request.lease.lease_id === lease.lease_id && previous.value.request.kind === kind) {
@@ -529,7 +542,10 @@ export class LinuxExecutionResourceSupervisor {
     const request = dispatch.value.request
     if (dispatch.value.phase === 'retired') {
       if (!this.collected(request)) return unknown()
-      return structuredClone(dispatch.value.observed_result)
+      const original = dispatch.value
+      await this.republishReceipt(dispatch)
+      if (dispatch.value !== original) return unknown()
+      return structuredClone(original.observed_result)
     }
     this.poolCurrent(request.slot, request.lease)
     if (dispatch.value.phase === 'prepared') {
@@ -791,7 +807,7 @@ export class LinuxExecutionResourceSupervisor {
   }
 
   private async retire(dispatch: Dispatch): Promise<void> {
-    const { request, helper_invocation_id } = dispatch.value
+    const original = dispatch.value, { request, helper_invocation_id } = original
     if (dispatch.value.phase !== 'confirmed' || !helper_invocation_id) return unknown()
     if (!this.collected(request)) {
       const facts = await this.unit(request.helper.unit)
@@ -804,7 +820,104 @@ export class LinuxExecutionResourceSupervisor {
         await pause(50)
       }
     }
-    this.save(dispatch, { ...dispatch.value, phase: 'retired' })
+    await this.republishReceipt(dispatch)
+    if (dispatch.value !== original) return unknown()
+    this.save(dispatch, { ...original, phase: 'retired' })
+  }
+
+  private async republishRetiredReceipts(): Promise<void> {
+    for (const dispatch of this.dispatches.values()) if (dispatch.value.phase === 'retired') await this.republishReceipt(dispatch)
+  }
+
+  /** Only the latest original request may move its finite, already produced receipt into Root's budget. */
+  private async republishReceipt(dispatch: Dispatch): Promise<void> {
+    const original = dispatch.value, request = original.request, id = baselineOf(request)
+    if (!this.receiptCurrent(dispatch, original)) return
+    const key = request.operation_id + ':' + original.helper_invocation_id
+    if (this.republishedReceipts.get(id) === key) return
+    let receipt: PrivateExecutionJournal<HelperResult>
+    try {
+      receipt = new PrivateExecutionJournal(this.state, transportPrefix(request) + '-result-' + id + '.json', 8192)
+      const result = receipt.initial
+      if (isPoolRequest(request)) this.poolResult(result as LinuxExecutionControlPoolResult, request)
+      else if (request.kind === 'reclaim_control') this.controlResult(result as LinuxExecutionControlReclaimResult, request)
+      else this.resultIdentity(result as LinuxExecutionResourceOperationResult, request)
+      if (result.state === 'pending' || result.helper_invocation_id !== original.helper_invocation_id) return
+    } catch { return } // Missing or unqualified original results confer no new authority.
+    const helper = await this.unit(request.helper.unit)
+    if (!this.receiptCurrent(dispatch, original)) return
+    if (helper.get('LoadState') !== 'not-found' || helper.get('ActiveState') !== 'inactive' || helper.get('Transient') !== 'no'
+      || helper.get('FragmentPath') !== '' || helper.get('ControlGroup') !== '' || helper.get('InvocationID') !== '' || helper.get('Job') !== '') return unknown()
+    const parent = await this.unit(request.slot.parent.parent)
+    if (!this.receiptCurrent(dispatch, original)) return
+    this.transient(parent, request.slot.parent.parent)
+    if (parent.get('ControlGroup') !== request.slot.parent.cgroup_path || parent.get('InvocationID') !== request.slot.identity.invocation_id
+      || parent.get('Job') !== '') return
+    if (this.republishedReceipts.get(id) === key) return
+    try { receipt.republish() }
+    catch { this.blocked = true;throw new ExecutionControlError('SERVICE_UNAVAILABLE') }
+    this.republishedReceipts.set(id, key)
+  }
+
+  private receiptCurrent(dispatch: Dispatch, original: HelperRecord): boolean {
+    this.writable()
+    const request = original.request, id = baselineOf(request), slot = request.slot
+    if (dispatch.value !== original || this.dispatches.get(id) !== dispatch || !['confirmed', 'retired'].includes(original.phase)
+      || !original.helper_invocation_id || !original.helper_exit || !original.observed_result || !this.collected(request)
+      || read('/proc/sys/kernel/random/boot_id', 64) !== slot.identity.boot_id) return false
+    const group = '/sys/fs/cgroup' + slot.parent.cgroup_path
+    directory(group)
+    if (fs.statSync(group, { bigint: true }).ino.toString() !== slot.identity.cgroup_inode) return false
+    const kind = isPoolRequest(request) ? 'pool_control_dispatch' : request.kind === 'reclaim_control' ? 'control_dispatch' : 'work_dispatch'
+    const persisted = this.store ? this.store.read(kind, id)
+      : new PrivateExecutionJournal(this.state, this.filename(id, request.kind === 'reclaim_control'), 32768).initial
+    if (!isDeepStrictEqual(persisted, original)) return false
+    if (request.kind === 'reclaim_control') {
+      const core = this.store ? this.store.read('core', id)
+        : new PrivateExecutionJournal<LinuxExecutionManagedCoreRecord>(this.state, 'core-' + id + '.json', 16384).initial
+      if (core?.phase !== 'idle') return false
+      this.controlCurrent(request.slot)
+      return true
+    }
+    if (isPoolRequest(request)) {
+      if (!this.pool || !this.store || !isDeepStrictEqual(this.poolControls.get(id), slot)
+        || !isDeepStrictEqual(this.store.read('pool_slot', id), slot) || !isDeepStrictEqual(this.store.read('pool_baseline', id), request.slot.baseline)) return false
+      const occupants = this.pool.ledger.snapshot().leases.filter(row => row.baseline_id === id)
+      if (occupants.length) {
+        if (occupants.length !== 1 || occupants[0].kind !== 'control' || occupants[0].lease_id !== request.lease.lease_id) return false
+        assertCurrentControlPoolLease(occupants[0], request.lease)
+        const stored = this.store.read('pool_lease', request.lease.lease_id)
+        if (!stored || stored.kind !== 'control') return false
+        assertCurrentControlPoolLease(stored, request.lease)
+      } else {
+        if (this.store.read('pool_lease', request.lease.lease_id)) return false
+        assertIdleExecutionControlRecord(this.store.read('core', id)!, { baseline_id: id, instance_id: request.lease.instance_id, uid: request.lease.uid })
+        if (flat(group + '/cgroup.events').get('populated') !== '0' || flat(group + '/cgroup.stat').get('nr_descendants') !== '0') return false
+      }
+      return true
+    }
+    const work = request.slot, current = this.slots.snapshot().slots.find(row => row.baseline_id === id)
+    if (!current || current.instance_id !== request.slot.instance_id || !isDeepStrictEqual(current.parent, slot.parent)
+      || !isDeepStrictEqual(current.identity, slot.identity)) return false
+    if (current.lease && !isDeepStrictEqual({ ...current.lease, state: work.lease!.state, resource_floor: work.lease!.resource_floor }, work.lease)) return false
+    if (!this.poolWorks.has(id)) return current.lease !== null
+    if (!this.pool || !this.store || !request.pool_lease || !isDeepStrictEqual(this.store.read('pool_slot', id), this.poolWorks.get(id))
+      || !isDeepStrictEqual(this.store.read('pool_baseline', id), this.poolWorks.get(id)!.baseline)) return false
+    const occupants = this.pool.ledger.snapshot().leases.filter(row => row.baseline_id === id)
+    if (occupants.length) {
+      if (occupants.length !== 1 || !isDeepStrictEqual(occupants[0], request.pool_lease)
+        || !isDeepStrictEqual(this.store.read('pool_lease', request.pool_lease.lease_id), request.pool_lease)) return false
+      this.workPoolCurrent(request)
+    } else {
+      const domain = this.store.read('domain', work.lease!.domain_id)
+      if (original.observed_result.state !== 'sealed' || !domain || domain.state !== 'stopped'
+        || domain.commitment_id !== work.lease!.commitment_id || domain.execution_id !== work.lease!.execution_id
+        || !isDeepStrictEqual(domain.owner, work.lease!.owner) || this.store.read('commitment', work.lease!.commitment_id)
+        || this.pool.ledger.snapshot().commitments.some(row => row.commitment_id === work.lease!.commitment_id)
+        || this.store.read('pool_lease', request.pool_lease.lease_id)
+        || flat(group + '/cgroup.events').get('populated') !== '0' || flat(group + '/cgroup.stat').get('nr_descendants') !== '0') return false
+    }
+    return true
   }
 
   private async unit(name: string): Promise<Map<string, string>> {
