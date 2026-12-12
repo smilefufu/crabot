@@ -114,7 +114,7 @@ describe.skipIf(process.platform==='win32')('actual Root pool composition with e
     vi.spyOn(LinuxExecutionManagedCoreLauncher.prototype,'lookup').mockReturnValue(scenario==='unverified_core'?undefined:{} as NonNullable<ReturnType<LinuxExecutionManagedCoreLauncher['lookup']>>)
     const service=await f.open(),pool=captured.resources.mock.calls.at(-1)![6] as LinuxExecutionWorkPool
     try{
-      expect((pool as any).ledger.snapshot().leases[0].state).toBe('unknown')
+      expect((pool as any).ledger.snapshot().leases.find((row:any)=>row.kind==='control').state).toBe('unknown')
       if(scenario==='changed_tuple')f.mutateCurrent(store=>{const row=store.read('pool_lease',original.lease_id)!;store.commit([
         {kind:'pool_lease',key:row.lease_id,before:row,after:{...row,binding_sha256:'c'.repeat(64)}},
       ])})

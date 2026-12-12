@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { LinuxExecutionResourcePoolSlot } from './execution-control-pool-types.js'
 import type { ExecutionControlPoolLease } from './execution-resource-types.js'
-import { assertCurrentControlPoolLease, copyControlPoolLease, copyLinuxExecutionControlPoolSlot, copyLinuxExecutionPoolSlot } from './execution-resource-pool-slot.js'
+import { assertCurrentControlPoolLease, copyControlPoolLease, copyLinuxExecutionControlPoolSlot, copyLinuxExecutionPoolSlot, copyLinuxExecutionPlannedPoolSlot } from './execution-resource-pool-slot.js'
 
 const id = (n: number) => 'a0000000-0000-4000-8000-' + String(n).padStart(12, '0')
 const slot = (): LinuxExecutionResourcePoolSlot => ({
@@ -14,6 +14,13 @@ const lease = (): ExecutionControlPoolLease => ({ kind: 'control', lease_id: id(
   instance_id: 'b'.repeat(64), uid: 62001, gid: 62001, binding_sha256: 'c'.repeat(64), boot_id: id(3), startup_id: id(5), state: 'committed' })
 
 describe('fixed native pool configuration and original control lease shapes', () => {
+  it('copies the closed plan without inventing or accepting a native identity',()=>{
+    const {identity,...source}=slot(),copied=copyLinuxExecutionPlannedPoolSlot(source)
+    source.baseline.resources.pids=999;source.parent.pids=999
+    expect('identity' in copied).toBe(false);expect(copied.baseline.resources.pids).toBe(4)
+    expect(()=>copyLinuxExecutionPlannedPoolSlot({...copied,identity} as typeof copied)).toThrow()
+    expect(()=>copyLinuxExecutionPlannedPoolSlot({...copied,uid:62001} as typeof copied)).toThrow()
+  })
   it('copies every mutable field without assigning any instance to platform B', () => {
     const source = slot(), copied = copyLinuxExecutionControlPoolSlot(source)
     source.baseline.resources.pids = 999; source.parent.pids = 999; source.identity.cgroup_inode = '999'

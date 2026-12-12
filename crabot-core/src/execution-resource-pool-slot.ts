@@ -4,15 +4,16 @@ import { copyLinuxResourceIdentity } from './execution-resource-floor.js'
 import { controlUuid } from './execution-control-protocol.js'
 import { isDeepStrictEqual } from 'node:util'
 import type { ExecutionControlPoolLease } from './execution-resource-types.js'
+import type { LinuxExecutionPlannedPoolSlot } from './execution-slot-pool-preparation-types.js'
 
 const closed = (value: unknown, fields: string) => !!value && typeof value === 'object' && !Array.isArray(value)
   && Object.keys(value).sort().join(',') === fields
 const positive = (value: number) => Number.isSafeInteger(value) && value > 0
 
 /** Shape only: the Root owner must compare this fixed configuration with its original SQL/native identity. */
-export function copyLinuxExecutionPoolSlot(value: LinuxExecutionResourcePoolSlot): LinuxExecutionResourcePoolSlot {
+export function copyLinuxExecutionPlannedPoolSlot(value: LinuxExecutionPlannedPoolSlot): LinuxExecutionPlannedPoolSlot {
   const b = value?.baseline, p = value?.parent
-  if (!closed(value, 'baseline,identity,parent') || !closed(b, 'baseline_id,commitment_resources,kind,pool_id,resources,slot_id')
+  if (!closed(value, 'baseline,parent') || !closed(b, 'baseline_id,commitment_resources,kind,pool_id,resources,slot_id')
     || !controlUuid(b.baseline_id) || !controlUuid(b.pool_id) || !['control', 'work'].includes(b.kind)
     || !positive(b.slot_id) || b.slot_id > (b.kind === 'control' ? 200 : 201)
     || !closed(b.resources, 'memory_bytes,pids') || !closed(b.commitment_resources, 'memory_bytes,pids')
@@ -23,7 +24,13 @@ export function copyLinuxExecutionPoolSlot(value: LinuxExecutionResourcePoolSlot
     || typeof p.cgroup_path !== 'string' || !path.isAbsolute(p.cgroup_path) || p.cgroup_path !== path.normalize(p.cgroup_path)
     || path.basename(p.cgroup_path) !== p.parent || /[\0\r\n]/.test(p.cgroup_path)) throw new Error('Invalid platform resource pool slot')
   return { baseline: { ...b, resources: { ...b.resources }, commitment_resources: { ...b.commitment_resources } },
-    parent: { ...p }, identity: copyLinuxResourceIdentity(value.identity) }
+    parent: { ...p } }
+}
+
+/** Shape only: native identity still comes from the original protected observation. */
+export function copyLinuxExecutionPoolSlot(value: LinuxExecutionResourcePoolSlot): LinuxExecutionResourcePoolSlot {
+  if (!closed(value, 'baseline,identity,parent')) throw new Error('Invalid platform resource pool slot')
+  return { ...copyLinuxExecutionPlannedPoolSlot({ baseline: value.baseline, parent: value.parent }), identity: copyLinuxResourceIdentity(value.identity) }
 }
 
 export function copyLinuxExecutionControlPoolSlot(value: LinuxExecutionControlPoolSlot): LinuxExecutionControlPoolSlot {
