@@ -462,8 +462,8 @@ export class LinuxExecutionResourceSupervisor {
   }
 
   /** Same global helper quota as work. Only the original owner can activate or park a pool parent. */
-  async runControlPool(reference: ExecutionControlPoolLease, kind: LinuxExecutionControlPoolRequest['kind']): Promise<LinuxExecutionControlPoolResult> {
-    this.writable()
+  async runControlPool(reference: ExecutionControlPoolLease, kind: LinuxExecutionControlPoolRequest['kind'], assertCurrent: () => void = () => {}): Promise<LinuxExecutionControlPoolResult> {
+    this.writable();assertCurrent()
     const lease = copyControlPoolLease(reference), slot = this.poolControls.get(lease.baseline_id)
     if (!slot || !['activate_control', 'park_control'].includes(kind) || this.busy.has(lease.baseline_id)) return unknown()
     let current = this.poolCurrent(slot, lease)
@@ -485,7 +485,18 @@ export class LinuxExecutionResourceSupervisor {
         }
         if (kind === 'activate_control' && previous.value.helper_invocation_id !== null) return unknown()
       }
-      this.installation();this.assertHelperCapacity()
+      const capacityDeadline = performance.now() + this.policy.budget.timeout_ms + 7000
+      for (;;) {
+        assertCurrent();current = this.poolCurrent(slot, lease)
+        if (kind === 'activate_control' && current.state !== 'committed' || kind === 'park_control' && current.state !== 'unknown') throw new ExecutionControlError('NOT_READY')
+        if (performance.now() >= capacityDeadline) throw new ExecutionControlError('CAPACITY_WAIT')
+        try { this.assertHelperCapacity();break }
+        catch (error) {
+          if (!(error instanceof ExecutionControlError) || error.code !== 'CAPACITY_WAIT') throw error
+        }
+        await pause(50)
+      }
+      this.installation()
       this.limits(this.policy.parent.cgroup_path, this.policy.parent.memory_bytes, this.policy.parent.pids, this.policy.parent.nano_cpus)
       const operation_id = randomUUID(), unit = 'crabot-resource-' + operation_id.replace(/-/g, '') + '.service'
       const request: LinuxExecutionControlPoolRequest = { version: 1, operation_id, kind, slot: structuredClone(slot), lease: structuredClone(current),
@@ -497,7 +508,7 @@ export class LinuxExecutionResourceSupervisor {
       this.transport('pool-core-operation-' + lease.baseline_id + '.json', request)
       this.transport('pool-core-result-' + lease.baseline_id + '.json', { version: 1, operation_id, baseline_id: lease.baseline_id,
         lease_id: lease.lease_id, helper_invocation_id: null, state: 'pending', memory_current_bytes: null })
-      await this.launch(dispatch)
+      await this.launch(dispatch, undefined, assertCurrent)
       const deadline = performance.now() + request.helper.timeout_ms + 7000
       for (;;) {
         this.poolCurrent(slot, lease)
@@ -641,10 +652,11 @@ export class LinuxExecutionResourceSupervisor {
     return {memory:after.memory,ready:after.memory<=budget}
   }
 
-  private async launch<T extends HelperRecord>(dispatch: Dispatch<T>,record?:ExecutionDomainRecord): Promise<void> {
+  private async launch<T extends HelperRecord>(dispatch: Dispatch<T>,record?:ExecutionDomainRecord,assertCurrent:()=>void=()=>{}): Promise<void> {
     const { request } = dispatch.value
     const { helper } = request
     const assertPrepared=()=>{
+      assertCurrent()
       if(dispatch.value.phase!=='prepared'||!this.collected(request))return unknown()
       if(request.kind==='reclaim_control')this.controlCurrent(request.slot)
       else if(isPoolRequest(request)) {

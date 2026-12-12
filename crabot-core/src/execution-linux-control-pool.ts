@@ -107,7 +107,7 @@ export class LinuxExecutionControlPool {
       }
       current()
       this.ledger.markControlSlotUnknown(lease)
-      const parked = await this.dependencies.supervisor.runControlPool(lease, 'park_control')
+      const parked = await this.dependencies.supervisor.runControlPool(lease, 'park_control', current)
       current()
       if (parked.state !== 'parked') return fail('OUTCOME_UNKNOWN')
       await this.dependencies.supervisor.verifyControlPoolParked(lease)

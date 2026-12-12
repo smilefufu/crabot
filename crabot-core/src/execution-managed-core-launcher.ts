@@ -38,7 +38,7 @@ interface Dependencies {
   assertOwner(): void
   qualifyInstallation(): Promise<boolean>
   verifyAccount(account: Account): boolean
-  prepareParent(record: LinuxExecutionManagedCoreRecord, launch: Configuration['launch']): Promise<boolean>
+  prepareParent(record: LinuxExecutionManagedCoreRecord, launch: Configuration['launch'], assertCurrent: () => void): Promise<boolean>
   objects?: LinuxExecutionObjectCapacity
   diagnose?(value: LinuxExecutionManagedCoreDiagnostic): void
 }
@@ -164,7 +164,7 @@ export class LinuxExecutionManagedCoreLauncher {
       if (await this.dependencies.qualifyInstallation() !== true) return unavailable()
       stage = 'verify_capacity';this.dependencies.assertOwner();await this.checkCapacity(false, c.pool_lease !== undefined)
       stage = 'prepare_parent'
-      if (await this.dependencies.prepareParent(this.snapshot(), structuredClone(c.launch)) !== true) return unavailable()
+      if (await this.dependencies.prepareParent(this.snapshot(), structuredClone(c.launch), assertCurrent) !== true) return unavailable()
       stage = 'verify_capacity';this.dependencies.assertOwner();await this.checkCapacity()
       stage = 'verify_programs'
       for (const file of [c.node, c.controller_entry, c.core_entry, '/usr/bin/env']) protectedPath(file, false)

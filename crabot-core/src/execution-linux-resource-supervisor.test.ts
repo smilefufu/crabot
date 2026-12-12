@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
+import { performance } from 'node:perf_hooks'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { LinuxExecutionResourceHelperPolicy, LinuxExecutionResourceOperationRecord, LinuxExecutionResourceOperationRequest, LinuxExecutionResourceSlot } from './execution-opensandbox-types.js'
 import type { ExecutionDomainRecord } from './execution-domain-types.js'
@@ -184,12 +185,13 @@ function fixture(kind: 'activate' | 'reclaim' = 'activate') {
   return { state, slot, record, slots, policy, files, unitFacts, commands, phases, dispatchFile, json, open,
     mode: (next: typeof mode) => { mode = next }, failPhase: (next: string | null) => { failedPhase = next },
     inode: (value: bigint) => { inodes.set(target, value) }, target,
-    control: () => {
-      const value: LinuxExecutionControlSlot = { baseline_id: 'f0000000-0000-4000-8000-000000000001', instance_id: 'a'.repeat(64), uid: 62001,
-        parent: { parent: 'crabot-core-a.slice', cgroup_path: '/crabot.slice/crabot-core.slice/crabot-core-a.slice', memory_bytes: 16 * mib, pids: 32, nano_cpus: 500000000 },
-        identity: { boot_id: slot.identity.boot_id, cgroup_inode: '303', invocation_id: 'd'.repeat(32) } }
+    control: (index = 1) => {
+      const name = index === 1 ? 'a' : 'b'
+      const value: LinuxExecutionControlSlot = { baseline_id: 'f0000000-0000-4000-8000-' + String(index).padStart(12, '0'), instance_id: name.repeat(64), uid: 62000 + index,
+        parent: { parent: 'crabot-core-' + name + '.slice', cgroup_path: '/crabot.slice/crabot-core.slice/crabot-core-' + name + '.slice', memory_bytes: 16 * mib, pids: 32, nano_cpus: 500000000 },
+        identity: { boot_id: slot.identity.boot_id, cgroup_inode: String(302 + index), invocation_id: (index === 1 ? 'd' : 'e').repeat(32) } }
       const group = '/sys/fs/cgroup' + value.parent.cgroup_path
-      parents(group);setLimits(group, value.parent.memory_bytes, value.parent.pids);inodes.set(group, 303n)
+      parents(group);setLimits(group, value.parent.memory_bytes, value.parent.pids);inodes.set(group, BigInt(value.identity.cgroup_inode))
       files.set(group + '/memory.current', '20480');files.set(group + '/cgroup.stat', 'nr_descendants 0\nnr_dying_descendants 1')
       const facts = baseFacts(value.parent.parent, value.parent.cgroup_path);facts.InvocationID = value.identity.invocation_id
       unitFacts.set(value.parent.parent, facts);files.set('/run/systemd/transient/' + value.parent.parent, '[Slice]')
@@ -232,15 +234,18 @@ function sqliteFixtureStore() {
   return { store, rows, phases, fail: (phase: string) => { failure = phase } }
 }
 
-function poolFixture() {
+function poolFixture(controlCount = 1) {
   const f = fixture(), sql = sqliteFixtureStore(), control = f.control(), mib = 1048576
   const slot: LinuxExecutionControlPoolSlot = { baseline: { baseline_id: control.slot.baseline_id,
     pool_id: 'e0000000-0000-4000-8000-000000000001', slot_id: 1, kind: 'control',
     resources: { memory_bytes: control.slot.parent.memory_bytes, pids: control.slot.parent.pids }, commitment_resources: { memory_bytes: 64 * mib, pids: 8 } },
     parent: { ...control.slot.parent }, identity: { ...control.slot.identity } }
+  const additional = controlCount === 2 ? f.control(2) : undefined
+  const positions: LinuxExecutionControlPoolSlot[] = [slot, ...(additional ? [{ baseline: { ...slot.baseline, baseline_id: additional.slot.baseline_id, slot_id: 2 },
+    parent: additional.slot.parent, identity: additional.slot.identity }] : [])]
   const ledger = new ExecutionResourceLedger({ memory_bytes: 256 * mib, pids: 128 },
     new Map([[control.slot.instance_id, { memory_bytes: 128 * mib, pids: 64 }], ['b'.repeat(64), { memory_bytes: 128 * mib, pids: 64 }]]),
-    undefined, [], undefined, [slot.baseline], change => {
+    undefined, [], undefined, positions.map(value => value.baseline), change => {
       if (change.after) sql.rows.set('pool_lease:' + change.after.lease_id, structuredClone(change.after))
       else sql.rows.delete('pool_lease:' + change.before!.lease_id)
       return true
@@ -253,7 +258,18 @@ function poolFixture() {
   sql.rows.set('pool_slot:' + slot.baseline.baseline_id, structuredClone(slot))
   sql.rows.set('pool_baseline:' + slot.baseline.baseline_id, structuredClone(slot.baseline))
   sql.rows.set('core:' + slot.baseline.baseline_id, f.json(control.coreFile))
-  const open = (objects?: LinuxExecutionObjectCapacity, store = sql.store) => f.open(store, objects, { slots: [slot], ledger })
+  let otherLease: typeof lease | undefined
+  if (additional) {
+    const second = positions[1], reserved = ledger.reserveControlSlot(second.baseline.baseline_id, { instance_id: additional.slot.instance_id,
+      uid: additional.slot.uid, gid: additional.slot.uid, boot_id: second.identity.boot_id, binding_sha256: 'b'.repeat(64),
+      startup_id: 'e0000000-0000-4000-8000-000000000003' })
+    if (reserved.status !== 'reserved') throw new Error('Expected second original control')
+    otherLease = ledger.commitControlSlot(reserved.lease)
+    sql.rows.set('pool_slot:' + second.baseline.baseline_id, structuredClone(second))
+    sql.rows.set('pool_baseline:' + second.baseline.baseline_id, structuredClone(second.baseline))
+    sql.rows.set('core:' + second.baseline.baseline_id, f.json(additional.coreFile))
+  }
+  const open = (objects?: LinuxExecutionObjectCapacity, store = sql.store) => f.open(store, objects, { slots: positions, ledger })
   const replace = () => {
     ledger.releaseControlSlot(lease, 'stopped')
     const next = ledger.reserveControlSlot(slot.baseline.baseline_id, { instance_id: 'b'.repeat(64), uid: 62002, gid: 62002,
@@ -264,7 +280,7 @@ function poolFixture() {
       instance_id: 'b'.repeat(64), uid: 62002, phase: 'idle', launch: null, birth: null })
     return next.lease
   }
-  return { ...f, sql, poolSlot: slot, lease, ledger, open, replace, group: control.group,
+  return { ...f, sql, poolSlot: slot, lease, otherLease, ledger, open, replace, group: control.group,
     dispatch: () => sql.rows.get('pool_control_dispatch:' + slot.baseline.baseline_id) }
 }
 
@@ -378,6 +394,88 @@ describe('pooled work through the original shared supervisor; OS/SQL persistence
 })
 
 describe('pool control through the original shared helper supervisor (OS/SQL seams)', () => {
+  it.each(['within_deadline', 'after_deadline'] as const)('waits before preparing the second control helper until the first original helper is retired: %s', async timing => {
+    const f = poolFixture(2)
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0)
+    let release!: () => void, entered!: () => void
+    const ready = new Promise<void>(resolve => { entered = resolve })
+    const objects = { inventory: vi.fn(), verifyHelperLaunch: vi.fn(), verify: vi.fn(async () => {}) }
+    objects.verify.mockImplementationOnce(async () => { entered();await new Promise<void>(resolve => { release = resolve }) })
+    const supervisor = f.open(objects as unknown as LinuxExecutionObjectCapacity), used = f.ledger.used()
+    const first = supervisor.runControlPool(f.lease, 'activate_control')
+    await ready
+    let state = 'waiting'
+    const second = supervisor.runControlPool(f.otherLease!, 'activate_control').then(result => { state = result.state;return result }, error => { state = error.code;throw error })
+    void second.catch(() => {})
+    try {
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(state).toBe('waiting')
+      expect(f.sql.rows.has('pool_control_dispatch:' + f.otherLease!.baseline_id)).toBe(false)
+    } finally { release() }
+    expect((await first).state).toBe('active')
+    if (timing === 'after_deadline') {
+      clock.mockReturnValue(f.policy.budget.timeout_ms + 7000)
+      await expect(second).rejects.toThrow('CAPACITY_WAIT')
+      expect(f.sql.rows.has('pool_control_dispatch:' + f.otherLease!.baseline_id)).toBe(false)
+    } else expect((await second).state).toBe('active')
+    expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(timing === 'within_deadline' ? 2 : 1)
+    expect(f.sql.phases).toEqual(Array.from({ length: timing === 'within_deadline' ? 2 : 1 }, () => ['prepared', 'dispatching', 'confirmed', 'retired']).flat())
+    expect(f.ledger.used()).toEqual(used)
+  })
+
+  it('times out before preparing a new helper while an original unknown work helper retains the shared quota', async () => {
+    const f = poolFixture(), supervisor = f.open(), used = f.ledger.used()
+    f.mode('lost-start');await expect(supervisor.run(f.record, 'activate')).rejects.toThrow('OUTCOME_UNKNOWN')
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0)
+    try {
+      let state = 'waiting'
+      const pending = supervisor.runControlPool(f.lease, 'activate_control').catch(error => { state = error.code;return error })
+      await vi.advanceTimersByTimeAsync(1);expect(state).toBe('waiting')
+      clock.mockReturnValue(f.policy.budget.timeout_ms + 7000)
+      await vi.advanceTimersByTimeAsync(50)
+      expect((await pending).code).toBe('CAPACITY_WAIT')
+      expect(f.sql.rows.has('pool_control_dispatch:' + f.lease.baseline_id)).toBe(false)
+      expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(1)
+      expect(f.ledger.used()).toEqual(used)
+    } finally { vi.useRealTimers() }
+  })
+
+  it.each(['request', 'lease'] as const)('rejects a changed original %s during helper-quota waiting without a new dispatch', async changed => {
+    const f = poolFixture(), supervisor = f.open()
+    f.mode('lost-start');await expect(supervisor.run(f.record, 'activate')).rejects.toThrow('OUTCOME_UNKNOWN')
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      let current = true, state = 'waiting'
+      const pending = supervisor.runControlPool(f.lease, 'activate_control', () => { if (!current) throw new Error('original request revoked') })
+        .catch(error => { state = 'rejected';return error })
+      await vi.advanceTimersByTimeAsync(1);expect(state).toBe('waiting')
+      if (changed === 'request') current = false
+      else f.replace() // Trusted-observer fault seam; not native exit evidence.
+      const after = f.ledger.snapshot()
+      await vi.advanceTimersByTimeAsync(50);expect(await pending).toBeInstanceOf(Error)
+      expect(f.sql.rows.has('pool_control_dispatch:' + f.lease.baseline_id)).toBe(false)
+      expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(1)
+      expect(f.ledger.snapshot()).toEqual(after)
+    } finally { vi.useRealTimers() }
+  })
+
+  it('rechecks the original request after asynchronous object verification and never dispatches a revoked prepared operation', async () => {
+    const f = poolFixture()
+    let release!: () => void, entered!: () => void, current = true
+    const ready = new Promise<void>(resolve => { entered = resolve })
+    const objects = { inventory: vi.fn(), verifyHelperLaunch: vi.fn(), verify: vi.fn(async () => {}) }
+    objects.verify.mockImplementationOnce(async () => { entered();await new Promise<void>(resolve => { release = resolve }) })
+    const supervisor = f.open(objects as unknown as LinuxExecutionObjectCapacity)
+    const pending = supervisor.runControlPool(f.lease, 'activate_control', () => { if (!current) throw new Error('original request revoked') })
+    void pending.catch(() => {})
+    await ready;current = false;release()
+    await expect(pending).rejects.toThrow('original request revoked')
+    expect(f.dispatch().phase).toBe('prepared');expect(f.commands.filter(call => call.file === '/usr/bin/systemd-run')).toHaveLength(0)
+    expect(await supervisor.reconcileControlPool(f.lease.baseline_id)).toBeNull()
+    expect(f.dispatch().phase).toBe('retired');expect(f.ledger.snapshot().leases).toHaveLength(1)
+  })
+
   it('counts a physical pool work position once when its current work record is also present', async () => {
     const f = poolFixture(), snapshot = f.ledger.snapshot.bind(f.ledger)
     vi.spyOn(f.ledger, 'snapshot').mockImplementation(() => ({ ...snapshot(), pool_baselines: [...snapshot().pool_baselines,

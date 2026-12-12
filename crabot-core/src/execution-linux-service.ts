@@ -189,10 +189,10 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
           new SqliteExecutionRecordJournal(store!, 'core', slot.baseline.baseline_id), {
             native: d.native, ledger, assertOwner, verifyAccount: verifyIdentity, objects,
             qualifyInstallation: qualifyFixedInstallation, diagnose: value => { diagnostics?.report(value);return d.diagnose?.(value) },
-            prepareParent: async (record, original) => {
+            prepareParent: async (record, original, assertCurrent) => {
               assertControlProtection()
               if (record.baseline_id !== slot.baseline.baseline_id || !isDeepStrictEqual(original, launch)) throw new ExecutionControlError('NOT_READY')
-              const result = await supervisor.runControlPool(lease, 'activate_control')
+              const result = await supervisor.runControlPool(lease, 'activate_control', assertCurrent)
               assertControlProtection();return result.state === 'active'
             },
           })

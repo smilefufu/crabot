@@ -80,7 +80,7 @@ function fixture(controlCount=1){
     poolAccounts:{resolve:accountPlan,prepare:vi.fn(async()=>{}),observe:vi.fn(async()=>true)},
     checkPolicy:async()=>({state:'not_ready',reason_codes:['BACKEND_UNAVAILABLE']}),
     network:{anchor:{...root,pid:1400},backend:()=>null}} as unknown as Parameters<typeof createLinuxExecutionServices>[1]
-  captured.park.mockImplementation(async lease=>({state:'parked',lease_id:lease.lease_id}));captured.fresh.mockResolvedValue(undefined)
+  captured.park.mockImplementation(async (lease,_kind,current?:()=>void)=>{current?.();return {state:'parked',lease_id:lease.lease_id}});captured.fresh.mockResolvedValue(undefined)
   const rows=(kind:Parameters<ExecutionPlatformState['list']>[0])=>{
     const store=new ExecutionPlatformState(state,profile,assertOwner,true)
     try{return store.list(kind)}finally{store.close()}
@@ -205,7 +205,7 @@ describe.skipIf(process.platform==='win32')('actual Root pool composition with e
       expect(f.rows('core')[0]).toMatchObject({phase:'idle',uid:62001})
       await expect(f.call(62002,'start_core')).rejects.toThrow('CAPACITY_WAIT')
       await expect(f.call(62001,'stop_core')).resolves.toMatchObject({phase:'idle',work_settled:true})
-      expect(captured.park).toHaveBeenCalledWith(expect.objectContaining({lease_id:'lease_id' in first?first.lease_id:''}),'park_control')
+      expect(captured.park).toHaveBeenCalledWith(expect.objectContaining({lease_id:'lease_id' in first?first.lease_id:''}),'park_control',expect.any(Function))
       expect(captured.fresh).toHaveBeenCalledOnce();expect(f.rows('pool_lease')).toEqual([])
       await expect(f.call(62002,'start_core')).rejects.toThrow('NOT_READY')
       expect(f.rows('pool_lease')[0]).toMatchObject({kind:'control',uid:62002,baseline_id:f.positions[0].baseline.baseline_id})

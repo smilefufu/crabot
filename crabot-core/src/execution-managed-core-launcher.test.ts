@@ -131,6 +131,16 @@ function poolFixture(commit = true) {
 }
 
 describe('Core owned by an original platform control lease', () => {
+  it('passes the current start request into parent preparation and retains C if it is revoked before dispatch', async () => {
+    const f = poolFixture(), launcher = f.make();let current = true
+    f.deps.prepareParent.mockImplementation(async (...args: unknown[]) => {
+      expect(args[2]).toBeTypeOf('function');current = false;(args[2] as () => void)();return true
+    })
+    await expect(launcher.start(() => { if (!current) throw new Error('original start revoked') })).rejects.toThrow('original start revoked')
+    expect(f.saved().phase).toBe('idle');expect(f.ledger.snapshot().leases[0].state).toBe('unknown')
+    expect(f.calls.some(call => call.args.includes('StartTransientUnit'))).toBe(false)
+  })
+
   it('checks B before activation, B+C afterward, and uses the lease startup rather than an independent UUID', async () => {
     const f = poolFixture(), launcher = f.make(), birth = await launcher.start()
     expect(f.ledger.getBaseline(f.configuration.baseline_id)).toBeNull()
