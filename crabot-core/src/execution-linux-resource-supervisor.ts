@@ -638,7 +638,8 @@ export class LinuxExecutionResourceSupervisor {
     const objects=this.objects
     try {
       const baselines = this.pool?.ledger.snapshot().pool_baselines ?? []
-      objects?.inventory(this.slots.snapshot().slots.length + baselines.filter(row => row.kind === 'work').length,
+      const pooledWork = baselines.filter(row => row.kind === 'work'), ids = new Set(pooledWork.map(row => row.baseline_id))
+      objects?.inventory(this.slots.snapshot().slots.filter(slot => !ids.has(slot.baseline_id)).length + pooledWork.length,
         this.controls.size + baselines.filter(row => row.kind === 'control').length, this.policy.max_in_flight)
       await objects?.verify('helper')
       assertPrepared()
@@ -834,7 +835,7 @@ export class LinuxExecutionResourceSupervisor {
       return
     }
     if (!value.resource_floor) return unknown()
-    const slot = request.slot, floor = copyResourceFloor(value.resource_floor, { baseline_id: slot.baseline_id, instance_id: slot.instance_id,
+    const slot = request.slot, floor = copyResourceFloor(value.resource_floor, { baseline_id: slot.baseline_id,
       resources: { memory_bytes: slot.parent.memory_bytes, pids: slot.parent.pids } })
     if (floor.lease_id !== slot.lease!.lease_id || !isDeepStrictEqual(floor.identity, slot.identity)
       || value.memory_current_bytes !== floor.memory_current_bytes) return unknown()

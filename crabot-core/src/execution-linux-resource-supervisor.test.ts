@@ -268,6 +268,18 @@ function poolFixture() {
 }
 
 describe('pool control through the original shared helper supervisor (OS/SQL seams)', () => {
+  it('counts a physical pool work position once when its current work record is also present', async () => {
+    const f = poolFixture(), snapshot = f.ledger.snapshot.bind(f.ledger)
+    vi.spyOn(f.ledger, 'snapshot').mockImplementation(() => ({ ...snapshot(), pool_baselines: [...snapshot().pool_baselines,
+      { baseline_id: f.slot.baseline_id, pool_id: 'e0000000-0000-4000-8000-000000000004', slot_id: 1, kind: 'work',
+        resources: { memory_bytes: f.slot.parent.memory_bytes, pids: f.slot.parent.pids }, commitment_resources: f.slot.lease!.resources }] }))
+    const objects = { inventory: vi.fn((work, controls, helpers) => {
+      if (work !== 1 || controls !== 1 || helpers !== 1) throw new ExecutionControlError('NOT_READY')
+    }), verify: vi.fn(async () => {}), verifyHelperLaunch: vi.fn() } as unknown as LinuxExecutionObjectCapacity
+    const result = await f.open(objects).runControlPool(f.lease, 'activate_control')
+    expect(result.state).toBe('active')
+  })
+
   it('refuses the legacy permanent-control provisioner after pool configuration is selected', () => {
     const f = poolFixture(), supervisor = f.open()
     expect(() => supervisor.stageControl(f.control().slot, [])).toThrow('NOT_READY')

@@ -8,6 +8,9 @@ import type { ExecutionPlatformState } from './execution-platform-state.js'
 import { PrivateExecutionJournal } from './private-execution-journal.js'
 import { copyLinuxResourceIdentity, copyResourceFloor } from './execution-resource-floor.js'
 import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
+import type { LinuxExecutionResourcePoolSlot } from './execution-control-pool-types.js'
+import type { ExecutionWorkPoolLease } from './execution-resource-types.js'
+import { copyLinuxExecutionPoolSlot } from './execution-resource-pool-slot.js'
 
 type Configuration = Omit<LinuxExecutionResourceSlot, 'lease'>
 const FILE = 'resource-slots.json'
@@ -27,12 +30,29 @@ export class LinuxExecutionSlots {
   private readonly journal: { initial: LinuxExecutionResourceSlotSnapshot; write(snapshot: LinuxExecutionResourceSlotSnapshot, changed: LinuxExecutionResourceSlot): void }
   private readonly slots = new Map<string, LinuxExecutionResourceSlot>()
   private readonly persisted = new Map<string, LinuxExecutionResourceSlot>()
+  private pool?: Map<string, LinuxExecutionResourcePoolSlot>
   private blocked = false
 
-  constructor(directory: string, private readonly ledger: Pick<ExecutionResourceLedger, 'getBaseline' | 'snapshot'> & { persistenceBlocked: boolean },
-    configuration: ReadonlyArray<Configuration>, maxBytes: number, private readonly store?: ExecutionPlatformState, bootId?: string,
-    withheld?: ReadonlySet<string>) {
+  constructor(directory: string, private readonly ledger: Pick<ExecutionResourceLedger, 'getBaseline' | 'snapshot'>
+    & Partial<Pick<ExecutionResourceLedger, 'getPoolBaseline'>> & { persistenceBlocked: boolean },
+    configuration: ReadonlyArray<Configuration>, maxBytes: number, private readonly store?: ExecutionPlatformState, private readonly bootId?: string,
+    withheld?: ReadonlySet<string>, poolConfiguration?: ReadonlyArray<LinuxExecutionResourcePoolSlot>) {
     if (bootId !== undefined && !controlUuid(bootId)) throw new Error('Invalid execution resource slot boot')
+    if (poolConfiguration !== undefined) {
+      if (!store || configuration.length || !Array.isArray(poolConfiguration) || !poolConfiguration.length || poolConfiguration.length > 201
+        || typeof ledger.getPoolBaseline !== 'function' || ledger.snapshot().baselines.length) throw new Error('Invalid work pool configuration')
+      this.pool = new Map()
+      for (const value of poolConfiguration) {
+        const slot = copyLinuxExecutionPoolSlot(value), id = slot.baseline.baseline_id
+        if (slot.baseline.kind !== 'work' || this.pool.has(id) || !isDeepStrictEqual(ledger.getPoolBaseline(id), slot.baseline)
+          || !isDeepStrictEqual(store.read('pool_slot', id), slot)
+          || [...this.pool.values()].some(other => slot.parent.cgroup_path === other.parent.cgroup_path
+            || slot.parent.cgroup_path.startsWith(other.parent.cgroup_path + '/') || other.parent.cgroup_path.startsWith(slot.parent.cgroup_path + '/'))) throw new Error('Original work pool configuration differs')
+        this.pool.set(id, slot)
+      }
+      const baselines = ledger.snapshot().pool_baselines.filter(row => row.kind === 'work')
+      if (baselines.length !== this.pool.size || baselines.some(b => !this.pool!.has(b.baseline_id))) throw new Error('Work pool inventory differs')
+    }
     if (store) {
       const values = store.list('work_slot')
       for (const slot of values) this.persisted.set(slot.baseline_id, slot)
@@ -49,14 +69,14 @@ export class LinuxExecutionSlots {
     }
     const snapshot = this.journal.initial
     keys(snapshot, 'slots,version')
-    if (snapshot.version !== 1 || !Array.isArray(snapshot.slots) || snapshot.slots.length !== expected.size) {
+    if (snapshot.version !== 1 || !Array.isArray(snapshot.slots) || (this.pool ? snapshot.slots.length > this.pool.size : snapshot.slots.length !== expected.size)) {
       throw new Error('Execution resource slot inventory differs from trusted configuration')
     }
     const domains = new Set<string>(), commitments = new Set<string>(), leases = new Set<string>(), groups = new Set<string>(), ids = new Set<string>()
     for (const value of snapshot.slots) {
       const slot = this.copy(value), configured = expected.get(slot.baseline_id)
-      if (!configured || ids.has(slot.baseline_id) || groups.has(slot.parent.cgroup_path)
-        || JSON.stringify({ ...slot, lease: null }) !== JSON.stringify(configured)) throw new Error('Execution resource slot configuration changed')
+      if (ids.has(slot.baseline_id) || groups.has(slot.parent.cgroup_path)
+        || !this.pool && (!configured || JSON.stringify({ ...slot, lease: null }) !== JSON.stringify(configured))) throw new Error('Execution resource slot configuration changed')
       groups.add(slot.parent.cgroup_path);ids.add(slot.baseline_id)
       if (slot.lease) {
         const lease = slot.lease
@@ -65,6 +85,7 @@ export class LinuxExecutionSlots {
         }
         domains.add(lease.domain_id);commitments.add(lease.commitment_id);leases.add(lease.lease_id)
         this.verifyRestoredCommitment(lease)
+        if (this.pool) this.verifyPoolLease(slot)
         lease.state = 'unknown'
       }
       // A prior-boot lease still has to agree with the ledger, but its slot cannot participate in this boot's admission.
@@ -77,13 +98,13 @@ export class LinuxExecutionSlots {
     PrivateExecutionJournal.initialize(directory, FILE, snapshot)
   }
 
-  get persistenceBlocked(): boolean { return this.blocked || this.ledger.persistenceBlocked }
+  get persistenceBlocked(): boolean { return this.blocked || this.ledger.persistenceBlocked || this.store?.persistenceBlocked === true }
   snapshot(): LinuxExecutionResourceSlotSnapshot { return { version: 1, slots: [...this.slots.values()].map(slot => this.copy(slot)) } }
 
   /** Validate before the completion transaction; publish only its exact new rows afterward. */
   stageProvision(values: ReadonlyArray<LinuxExecutionResourceSlot>): () => void {
     this.writable()
-    if (!this.store || !Array.isArray(values)) throw new ExecutionControlError('NOT_READY')
+    if (!this.store || this.pool || !Array.isArray(values)) throw new ExecutionControlError('NOT_READY')
     const additions = values.map(value => this.copy(value)), ids = new Set<string>()
     const immutable = (slot: LinuxExecutionResourceSlot) => ({ ...slot, lease: null })
     const roots = [...this.slots.values()].map(slot => slot.parent.cgroup_path)
@@ -122,6 +143,34 @@ export class LinuxExecutionSlots {
     return this.copy(slot)
   }
 
+  /** Fixed platform metadata only; no synthetic instance baseline or execution authority. */
+  poolSlots(): LinuxExecutionResourcePoolSlot[] {
+    return this.pool ? [...this.pool.values()].map(copyLinuxExecutionPoolSlot) : []
+  }
+
+  /** Occupancy filter only. Native eligibility must still be proved before dispatch. */
+  availablePoolSlots(): LinuxExecutionResourcePoolSlot[] {
+    this.writable()
+    if (!this.pool) throw new ExecutionControlError('NOT_READY')
+    const occupied = new Set(this.ledger.snapshot().leases.map(row => row.baseline_id))
+    return this.poolSlots().filter(slot => (this.bootId === undefined || slot.identity.boot_id === this.bootId)
+      && !occupied.has(slot.baseline.baseline_id) && !this.persisted.get(slot.baseline.baseline_id)?.lease)
+  }
+
+  /** Resolve a committed original assignment without creating its mutable native work record. */
+  poolAllocation(record: ExecutionDomainRecord): LinuxExecutionResourceSlot {
+    this.writable()
+    const lease = this.requirePoolLease(record), configured = this.pool!.get(lease.baseline_id)!
+    const current = this.slots.get(lease.baseline_id)
+    if (current?.lease) {
+      const original = this.lookup(record)
+      if (!original || original.lease!.lease_id !== lease.lease_id) throw new ExecutionControlError('OUTCOME_UNKNOWN')
+      return original
+    }
+    return this.copy({ baseline_id: lease.baseline_id, instance_id: lease.owner.instance_id,
+      parent: configured.parent, identity: configured.identity, lease: null })
+  }
+
   claim(record: ExecutionDomainRecord, baseline_id?: string): LinuxExecutionResourceSlot | null {
     this.writable()
     if (!controlUuid(record.domain_id) || record.state !== 'preparing' || record.sandbox_id !== null || this.lookup(record)) {
@@ -131,11 +180,13 @@ export class LinuxExecutionSlots {
     if (!held || held.state !== 'committed' || held.owner.instance_id !== record.owner.instance_id
       || held.owner.runtime_id !== record.owner.runtime_id || held.execution_id !== record.execution_id) throw new ExecutionControlError('NOT_READY')
     if ([...this.slots.values()].some(slot => slot.lease?.commitment_id === record.commitment_id)) throw new ExecutionControlError('OUTCOME_UNKNOWN')
-    const available = [...this.slots.values()].find(value => value.instance_id === record.owner.instance_id && value.lease === null
+    const assigned = this.pool && this.requirePoolLease(record)
+    if (assigned && baseline_id !== undefined && assigned.baseline_id !== baseline_id) throw new ExecutionControlError('UNAUTHORIZED')
+    const available = assigned ? this.poolAllocation(record) : [...this.slots.values()].find(value => value.instance_id === record.owner.instance_id && value.lease === null
       && (baseline_id === undefined || value.baseline_id === baseline_id))
     if (!available) return null
     const slot = this.copy(available)
-    slot.lease = { lease_id: randomUUID(), domain_id: record.domain_id, owner: { ...record.owner }, execution_id: record.execution_id,
+    slot.lease = { lease_id: assigned ? assigned.lease_id : randomUUID(), domain_id: record.domain_id, owner: { ...record.owner }, execution_id: record.execution_id,
       commitment_id: record.commitment_id, resources: { ...held.resources }, state: 'assigned', resource_floor: null }
     this.save(slot)
     return this.copy(slot)
@@ -162,7 +213,8 @@ export class LinuxExecutionSlots {
     if (!this.lookup(record)) return false
     const slot = this.original(record, lease_id)
     if (record.state !== 'stopped' || slot.lease!.state !== 'sealed' || !slot.lease!.resource_floor
-      || this.ledger.snapshot().commitments.some(item => item.commitment_id === record.commitment_id)) throw new ExecutionControlError('OUTCOME_UNKNOWN')
+      || this.ledger.snapshot().commitments.some(item => item.commitment_id === record.commitment_id)
+      || this.pool && this.ledger.snapshot().leases.some(item => item.lease_id === lease_id)) throw new ExecutionControlError('OUTCOME_UNKNOWN')
     slot.lease = null
     this.save(slot)
     return true
@@ -172,15 +224,19 @@ export class LinuxExecutionSlots {
     this.writable()
     const selected = this.lookup(record)
     if (!selected || selected.lease!.lease_id !== lease_id) throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    if (this.pool) this.verifyPoolLease(selected)
     return selected
   }
 
   private copy(value: LinuxExecutionResourceSlot): LinuxExecutionResourceSlot {
     keys(value, 'baseline_id,identity,instance_id,lease,parent')
     identifier(value.baseline_id);identifier(value.instance_id)
-    const baseline = this.ledger.getBaseline(value.baseline_id), role = value.parent
+    const configured = this.pool?.get(value.baseline_id)
+    const baseline = this.pool ? configured?.baseline : this.ledger.getBaseline(value.baseline_id), role = value.parent
     keys(role, 'cgroup_path,memory_bytes,nano_cpus,parent,pids')
-    if (!baseline || baseline.instance_id !== value.instance_id || role.memory_bytes !== baseline.resources.memory_bytes || role.pids !== baseline.resources.pids
+    if (!baseline || (!this.pool && this.ledger.getBaseline(value.baseline_id)!.instance_id !== value.instance_id)
+      || this.pool && (!isDeepStrictEqual(role, configured!.parent) || !isDeepStrictEqual(value.identity, configured!.identity))
+      || role.memory_bytes !== baseline.resources.memory_bytes || role.pids !== baseline.resources.pids
       || typeof role.parent !== 'string' || !/^[A-Za-z0-9_-]{1,220}\.slice$/.test(role.parent)
       || typeof role.cgroup_path !== 'string' || !path.isAbsolute(role.cgroup_path) || path.normalize(role.cgroup_path) !== role.cgroup_path
       || path.basename(role.cgroup_path) !== role.parent || !Number.isSafeInteger(role.nano_cpus) || role.nano_cpus <= 0) {
@@ -209,7 +265,7 @@ export class LinuxExecutionSlots {
   }
 
   private floor(slot: LinuxExecutionResourceSlot, value: ExecutionResourceFloorEvidence): ExecutionResourceFloorEvidence {
-    const proof = copyResourceFloor(value, this.ledger.getBaseline(slot.baseline_id))
+    const proof = copyResourceFloor(value, this.pool?.get(slot.baseline_id)?.baseline ?? this.ledger.getBaseline(slot.baseline_id))
     if (!slot.lease || proof.lease_id !== slot.lease.lease_id || JSON.stringify(proof.identity) !== JSON.stringify(slot.identity)) {
       throw new Error('Resource floor belongs to another lease or kernel generation')
     }
@@ -231,10 +287,33 @@ export class LinuxExecutionSlots {
   private save(slot: LinuxExecutionResourceSlot): void {
     try {
       const changed = this.copy(slot), next = this.snapshot()
-      next.slots = next.slots.map(value => value.baseline_id === changed.baseline_id ? changed : value)
+      const index = next.slots.findIndex(value => value.baseline_id === changed.baseline_id)
+      if (index < 0) next.slots.push(changed)
+      else next.slots[index] = changed
       this.journal.write(next, this.copy(changed))
       this.slots.set(changed.baseline_id, this.copy(changed))
     }
     catch { this.blocked = true;throw new ExecutionControlError('SERVICE_UNAVAILABLE') }
+  }
+
+  private requirePoolLease(record: ExecutionDomainRecord): ExecutionWorkPoolLease {
+    const snapshot = this.ledger.snapshot(), lease = snapshot.leases.find(row => row.kind === 'work' && row.domain_id === record.domain_id)
+    const held = snapshot.commitments.find(row => row.commitment_id === record.commitment_id)
+    const configured = lease && this.pool?.get(lease.baseline_id)
+    if (!lease || lease.kind !== 'work' || !configured || held?.state !== 'committed' || lease.boot_id !== configured.identity.boot_id
+      || this.bootId !== undefined && lease.boot_id !== this.bootId
+      || lease.commitment_id !== record.commitment_id || lease.execution_id !== record.execution_id || !isDeepStrictEqual(lease.owner, record.owner)
+      || !isDeepStrictEqual(held.resources, configured.baseline.commitment_resources)) throw new ExecutionControlError('NOT_READY')
+    if (!isDeepStrictEqual(this.store!.read('pool_slot', lease.baseline_id), configured)) throw new ExecutionControlError('NOT_READY')
+    return lease
+  }
+
+  private verifyPoolLease(slot: LinuxExecutionResourceSlot): void {
+    const lease = slot.lease!, snapshot = this.ledger.snapshot()
+    const original = snapshot.leases.find(row => row.lease_id === lease.lease_id)
+    if (!original && lease.resource_floor && !snapshot.commitments.some(row => row.commitment_id === lease.commitment_id)
+      && !snapshot.leases.some(row => row.baseline_id === slot.baseline_id)) return
+    if (!original || original.kind !== 'work' || original.baseline_id !== slot.baseline_id || original.boot_id !== slot.identity.boot_id || original.domain_id !== lease.domain_id
+      || original.execution_id !== lease.execution_id || original.commitment_id !== lease.commitment_id || !isDeepStrictEqual(original.owner, lease.owner)) throw new Error('Original work pool lease differs')
   }
 }

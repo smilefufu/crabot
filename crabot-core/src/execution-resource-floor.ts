@@ -12,7 +12,7 @@ export function copyLinuxResourceIdentity(value: LinuxExecutionResourceIdentity)
   return { boot_id: value.boot_id, cgroup_inode: value.cgroup_inode, invocation_id: value.invocation_id }
 }
 
-export function copyResourceFloor(value: ExecutionResourceFloorEvidence, baseline: ExecutionResourceBaseline | null): ExecutionResourceFloorEvidence {
+export function copyResourceFloor(value: ExecutionResourceFloorEvidence, baseline: Pick<ExecutionResourceBaseline, 'baseline_id' | 'resources'> | null): ExecutionResourceFloorEvidence {
   if (!value || Object.keys(value).sort().join(',') !== 'baseline_id,identity,lease_id,limit,memory_current_bytes'
     || !baseline || value.baseline_id !== baseline.baseline_id || !controlUuid(value.lease_id)
     || !value.limit || Object.keys(value.limit).sort().join(',') !== 'memory_bytes,pids'
