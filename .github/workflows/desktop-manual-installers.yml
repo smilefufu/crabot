@@ -1,7 +1,12 @@
-name: Desktop manual test installers
+name: Release 0.9.0-rc.5 native installers
 on:
   workflow_dispatch:
     inputs:
+      source_ref:
+        description: 'Exact clean source commit to package after merge'
+        type: string
+        required: true
+        default: '14a67274bee037c02f755f926137c09523e252df'
       target:
         description: 'Native Mac/Windows installer or standard Ubuntu DEB'
         type: choice
@@ -255,6 +260,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref }}
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -349,7 +356,7 @@ jobs:
           node .github/scripts/smoke-development-coexistence.mjs --background-only 2>&1 | tee .desktop-build/development-source-boot.log
       - name: Build same-source offline GUI and Core installer
         run: |
-          node scripts/desktop/stage-core.mjs --out=.desktop-build/manual/core --version=0.1.0-desktop.19
+          node scripts/desktop/stage-core.mjs --out=.desktop-build/manual/core --version=0.9.0-rc.5
           node .github/scripts/verify-release-payload.mjs "$GITHUB_WORKSPACE/.desktop-build/manual/core"
           node --input-type=module <<'NODE'
           import { createRequire } from 'node:module';
@@ -460,6 +467,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref }}
       - uses: actions/download-artifact@v4
         with:
           name: crabot-win32-x64-offline-test-${{ github.sha }}
