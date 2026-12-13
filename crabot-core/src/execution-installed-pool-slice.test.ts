@@ -12,10 +12,12 @@ const plan=():LinuxExecutionPlannedPoolSlot=>({baseline:{baseline_id:id,pool_id:
   memory_bytes:134217728,pids:4,nano_cpus:1000000000}})
 afterEach(()=>{vi.restoreAllMocks();command.mockReset()})
 describe('neutral fixed native pool slice authority boundaries',()=>{
-  function parked(){
+  function parked(kind:'control'|'work'='control'){
     // Actual systemd/kernel I/O are observation seams; this tests the bounded readback gate, not Linux acceptance.
     vi.spyOn(process,'platform','get').mockReturnValue('linux');vi.spyOn(process,'getuid').mockReturnValue(0);vi.spyOn(process,'geteuid').mockReturnValue(0)
-    const p=plan(),group='/sys/fs/cgroup'+p.parent.cgroup_path,config=executionShutdownDropIn(p.parent.parent),identity={boot_id:boot,cgroup_inode:'77',invocation_id:'a'.repeat(32)}
+    const p=plan()
+    if(kind==='work'){p.baseline.kind='work';p.parent.parent='crabot-execution-wslot1.slice';p.parent.cgroup_path='/crabot.slice/crabot-execution.slice/'+p.parent.parent}
+    const group='/sys/fs/cgroup'+p.parent.cgroup_path,config=executionShutdownDropIn(p.parent.parent),identity={boot_id:boot,cgroup_inode:'77',invocation_id:'a'.repeat(32)}
     const values=new Map<string,string>([['/proc/sys/kernel/random/boot_id',boot],[config,executionShutdownConfig],
       [group+'/memory.max',String(p.parent.memory_bytes)],[group+'/memory.swap.max','0'],[group+'/pids.max','4'],[group+'/cgroup.max.descendants','8'],
       [group+'/cgroup.procs',''],[group+'/cgroup.threads',''],[group+'/cgroup.events','populated 0\nfrozen 0'],[group+'/pids.current','0'],
@@ -40,7 +42,7 @@ describe('neutral fixed native pool slice authority boundaries',()=>{
     vi.spyOn(fs,'closeSync').mockImplementation(fd=>{files.delete(fd)})
     const write=vi.spyOn(fs,'writeFileSync').mockImplementation(()=>{}),create=vi.spyOn(fs,'mkdirSync').mockImplementation(()=>undefined)
     const runtime=(fault?:string)=>{
-      const directory='/run/systemd/transient/'+p.parent.parent+'.d/',description='crabot-control-pool-operation-'+id
+      const directory='/run/systemd/transient/'+p.parent.parent+'.d/',description=(kind==='control'?'crabot-control-pool-operation-':'crabot-resource-operation-')+id
       facts.Description=description
       const overrides=[['MemoryMax','[Slice]','134217728'],['TasksMax','[Slice]','4'],['Description','[Unit]',description]]
       facts.DropInPaths=[config,...overrides.map(([key])=>directory+'50-'+key+'.conf')].join(' ')
@@ -58,6 +60,35 @@ describe('neutral fixed native pool slice authority boundaries',()=>{
     const f=parked();f.runtime()
     expect(await f.native.observeParked(f.identity)).toEqual(f.identity)
     await expect(f.native.observe()).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.write).not.toHaveBeenCalled();expect(f.create).not.toHaveBeenCalled()
+  })
+  it.each([50,100])('accepts only the fixed work CPU share %s without granting new execution',async weight=>{
+    const f=parked('work');f.runtime()
+    const file='/run/systemd/transient/'+f.facts.Id+'.d/50-CPUWeight.conf'
+    f.facts.DropInPaths+=' '+file;f.values.set(file,'# Created via PID1\n[Slice]\nCPUWeight='+weight+'\n')
+    expect(await f.native.observeParked(f.identity)).toEqual(f.identity)
+    expect(f.write).not.toHaveBeenCalled();expect(f.create).not.toHaveBeenCalled()
+  })
+  it.each([50,100])('recognizes a current CPU-only override %s before any resource operation',async weight=>{
+    const f=parked('work'),file='/run/systemd/transient/'+f.facts.Id+'.d/50-CPUWeight.conf'
+    f.facts.DropInPaths+=' '+file;f.values.set(file,'[Slice]\nCPUWeight='+weight+'\n')
+    f.values.set(f.group+'/cgroup.stat','nr_descendants 0\nnr_dying_descendants 0')
+    expect(await f.native.observe()).toEqual(f.identity)
+    expect(f.write).not.toHaveBeenCalled();expect(f.create).not.toHaveBeenCalled()
+  })
+  it('does not accept unrelated fresh overrides together with a valid CPU share',async()=>{
+    const f=parked('work'),directory='/run/systemd/transient/'+f.facts.Id+'.d/'
+    f.facts.DropInPaths+=' '+directory+'50-CPUWeight.conf '+directory+'50-MemoryMax.conf'
+    f.values.set(directory+'50-CPUWeight.conf','[Slice]\nCPUWeight=100\n')
+    f.values.set(directory+'50-MemoryMax.conf','[Slice]\nMemoryMax=134217728\n')
+    await expect(f.native.observe()).rejects.toThrow('OUTCOME_UNKNOWN')
+  })
+  it.each(['control','weight','directive','section'] as const)('rejects an unapproved CPU override: %s',async fault=>{
+    const f=parked(fault==='control'?'control':'work');f.runtime()
+    const file='/run/systemd/transient/'+f.facts.Id+'.d/50-CPUWeight.conf'
+    const body=fault==='weight'?'[Slice]\nCPUWeight=10000':fault==='directive'?'[Slice]\nCPUWeight=50\nDelegate=yes':fault==='section'?'[Service]\nCPUWeight=50':'[Slice]\nCPUWeight=50'
+    f.facts.DropInPaths+=' '+file;f.values.set(file,body+'\n')
+    await expect(f.native.observeParked(f.identity)).rejects.toThrow('OUTCOME_UNKNOWN')
     expect(f.write).not.toHaveBeenCalled();expect(f.create).not.toHaveBeenCalled()
   })
   it.each(['value','directive','section','path','duplicate','description'])('refuses changed runtime property %s',async fault=>{

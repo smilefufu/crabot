@@ -40,6 +40,16 @@ function command(file:'/usr/bin/systemctl'|'/usr/bin/busctl',args:string[]):Prom
     (error,stdout)=>error?reject(new ExecutionControlError('OUTCOME_UNKNOWN')):resolve(stdout.trim())))
 }
 
+function cpuOverride(slot:LinuxExecutionPlannedPoolSlot,paths:string[]):{file:string;lines:string[]}|null {
+  const file='/run/systemd/transient/'+slot.parent.parent+'.d/50-CPUWeight.conf'
+  if(!paths.includes(file))return null
+  if(slot.baseline.kind!=='work')unknown()
+  protectedDirectory(path.dirname(file))
+  const lines=read(file,1024,true).split('\n').map(line=>line.trim()).filter(line=>line&&!line.startsWith('#'))
+  if(![50,100].some(weight=>isDeepStrictEqual(lines,['[Slice]','CPUWeight='+weight])))unknown()
+  return {file,lines}
+}
+
 function parkedOverrides(slot:LinuxExecutionPlannedPoolSlot,facts:Map<string,string>,initialDescription:string,config:string):void {
   const description=facts.get('Description')!,prefix=slot.baseline.kind==='control'?'crabot-control-pool-operation-':'crabot-resource-operation-'
   if(description!==initialDescription&&(!description.startsWith(prefix)||!controlUuid(description.slice(prefix.length))))unknown()
@@ -50,6 +60,8 @@ function parkedOverrides(slot:LinuxExecutionPlannedPoolSlot,facts:Map<string,str
     [directory+'50-Description.conf',['[Unit]','Description='+description]],
   ])
   const paths=facts.get('DropInPaths')!.split(' ')
+  const cpu=cpuOverride(slot,paths)
+  if(cpu)properties.set(cpu.file,cpu.lines)
   if(!paths.includes(config)||new Set(paths).size!==paths.length||paths.some(p=>p!==config&&!properties.has(p))
     ||description!==initialDescription&&!paths.includes(directory+'50-Description.conf'))unknown()
   for(const file of paths){
@@ -87,7 +99,13 @@ export function installedExecutionPoolSlice(input:LinuxExecutionPlannedPoolSlot,
       ||facts.get('MemoryMax')!==String(role.memory_bytes)||facts.get('TasksMax')!==String(role.pids)
       ||!hasExecutionShutdownOrdering(facts.get('DefaultDependencies')!,facts.get('Before')!,facts.get('Conflicts')!))unknown()
     if(parked)parkedOverrides(slot,facts,description,config)
-    else if(facts.get('Description')!==description||facts.get('DropInPaths')!==config)unknown()
+    else {
+      if(facts.get('Description')!==description)unknown()
+      if(facts.get('DropInPaths')!==config){
+        const paths=facts.get('DropInPaths')!.split(' '),cpu=cpuOverride(slot,paths)
+        if(!cpu||paths.length!==2||!paths.includes(config))unknown()
+      }
+    }
     protectedDirectory(path.dirname(config))
     if(read(config,1024,true)!==executionShutdownConfig.trim())unknown()
     const group='/sys/fs/cgroup'+role.cgroup_path;protectedDirectory(group)

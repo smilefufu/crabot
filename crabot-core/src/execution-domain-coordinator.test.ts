@@ -6,6 +6,7 @@ import { ExecutionDomainCoordinator, type ExecutionDomainBackend, type Execution
 import { DurableExecutionResourceLedger } from './durable-execution-resource-ledger.js'
 import { DurableExecutionDomainRegistry } from './durable-execution-domain-registry.js'
 import { ExecutionResourceAdmission } from './execution-resource-admission.js'
+import { ExecutionControlError } from './execution-control-protocol.js'
 import type { ExecutionControlContext } from './execution-control-dispatch.js'
 import type { ExecutionControlCreateRequest } from './execution-control-types.js'
 import type { ExecutionDomainEvidence, ExecutionDomainRecord } from './execution-domain-types.js'
@@ -13,7 +14,7 @@ import type { ExecutionDomainEvidence, ExecutionDomainRecord } from './execution
 const roots:string[]=[],admissions:ExecutionResourceAdmission[]=[]
 afterEach(()=>{vi.restoreAllMocks();for(const admission of admissions.splice(0))admission.close();for(const directory of roots.splice(0))fs.rmSync(directory,{recursive:true,force:true})})
 const proof=(record:ExecutionDomainRecord,state:'running'|'stopped'='running'):ExecutionDomainEvidence=>({...record,state,creation_settled:true,ownership_verified:true,isolation_verified:true,resource_limits_verified:true,resources_reclaimed:state==='stopped',resource_floor:null})
-function fixture(recordCapacity?:ExecutionDomainRecordCapacity,metadata?:ConstructorParameters<typeof ExecutionDomainCoordinator>[7]) {
+function fixture(recordCapacity?:ExecutionDomainRecordCapacity,metadata?:ConstructorParameters<typeof ExecutionDomainCoordinator>[7],afterResourceReturn?:()=>void) {
   const directory=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'crabot-domain-coordinator-')));roots.push(directory);fs.chmodSync(directory,0o700)
   DurableExecutionResourceLedger.initialize(directory);DurableExecutionDomainRegistry.initialize(directory)
   const ledger=new DurableExecutionResourceLedger(directory,{memory_bytes:1000,pids:10},new Map([['a',{memory_bytes:1000,pids:10}],['b',{memory_bytes:1000,pids:10}]]),32768)
@@ -28,11 +29,32 @@ function fixture(recordCapacity?:ExecutionDomainRecordCapacity,metadata?:Constru
     stop:vi.fn(async record=>proof(record,'stopped')),prepareResourceReturn:vi.fn(async record=>proof(record,'stopped')),
     write:vi.fn(async()=>{}),read:vi.fn(async()=>({chunks:[],next_offset:0,eof:false,exit_code:null})),retire:vi.fn(async()=>{})}
   const policy=vi.fn(async()=>({state:'ready' as const,reason_codes:[]}))
-  const coordinator=new ExecutionDomainCoordinator(ledger,domains,admission,backend,policy,5000,recordCapacity,metadata)
+  const coordinator=new ExecutionDomainCoordinator(ledger,domains,admission,backend,policy,5000,recordCapacity,metadata,afterResourceReturn)
   return {directory,ledger,domains,admission,context,request,backend,policy,coordinator,create,releasePreparation,expire:()=>{current=false}}
 }
 
 describe.skipIf(process.platform==='win32')('durable real-backend dispatch ordering',()=>{
+  it('rebalances only after original credits return and preserves a known stop if CPU verification fails',async()=>{
+    const returned=vi.fn(()=>{expect(f.ledger.snapshot().commitments).toEqual([]);throw new Error('CPU readback unknown')})
+    const f=fixture(undefined,undefined,returned)
+    const original=await f.coordinator.create(f.context,f.request)
+    const stopped=await f.coordinator.stop(f.context,original)
+    expect(stopped.state).toBe('stopped');expect(returned).toHaveBeenCalledTimes(1)
+    expect(f.backend.retire).toHaveBeenCalledWith(stopped)
+    expect(await f.coordinator.status(f.context)).toEqual({state:'not_ready',reason_codes:['CONTROL_UNVERIFIED']})
+    await expect(f.coordinator.create(f.context,{...f.request,execution_id:'another'})).rejects.toThrow('NOT_READY')
+    expect(f.create).toHaveBeenCalledTimes(1);expect(f.ledger.snapshot().commitments).toEqual([])
+  })
+
+  it('does not let capacity housekeeping turn a never-dispatched failure into an unknown business execution',async()=>{
+    const returned=vi.fn(()=>{throw new Error('CPU update unavailable')}),f=fixture(undefined,undefined,returned)
+    vi.mocked(f.backend.prepare).mockResolvedValueOnce({resources:{memory_bytes:600,pids:1},releasePreparation:f.releasePreparation,
+      create:async()=>{throw new ExecutionControlError('NOT_READY')}})
+    await expect(f.coordinator.create(f.context,f.request)).rejects.toThrow('NOT_READY')
+    expect(returned).toHaveBeenCalledTimes(1);expect(f.create).not.toHaveBeenCalled()
+    expect(f.ledger.snapshot().commitments).toEqual([])
+  })
+
   it('delegates an ACK only to the trusted metadata owner without stopping or replaying business',async()=>{
     const metadata={pending:()=>[],retire:vi.fn(async()=>{}),beforeCreate:vi.fn(async()=>{}),resume:vi.fn(async()=>{})}
     const f=fixture(undefined,metadata)

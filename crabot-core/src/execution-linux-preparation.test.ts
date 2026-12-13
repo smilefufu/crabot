@@ -19,7 +19,7 @@ import * as workspaceAnchors from './execution-linux-workspace-anchor.js'
 vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
 afterEach(() => { vi.restoreAllMocks() })
 
-function fixture(resolveProvider?: LinuxExecutionProviderResolver, pooled = false) {
+function fixture(resolveProvider?: LinuxExecutionProviderResolver, pooled = false, poolCpu?:{apply():void}) {
   vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');vi.spyOn(process, 'getuid').mockReturnValue(0)
   const memory = 1048576, group = '/crabot.slice/crabot-a.slice', files = new Map<string, string>([
     ['/proc/self/mountinfo', '26 21 7:1 / /volume rw,nodev,nosuid - ext4 /dev/loop1 rw,nodev,nosuid'],
@@ -94,7 +94,7 @@ function fixture(resolveProvider?: LinuxExecutionProviderResolver, pooled = fals
     account: () => pooled?account:{...account,parent:{parent:'crabot-a.slice',cgroup_path:group,memory_bytes:16*memory,pids:64,nano_cpus:1000000000}},
     profile: () => ({ work: { memory_bytes: memory, pids: 16, nano_cpus: 250000000 }, auxiliary: { memory_bytes: memory, pids: 16, nano_cpus: 250000000 },
       disk_bytes: memory, runtime_bytes: memory }),
-  }, {} as ExecutionOpenSandboxClient, { inspectPeer: () => null, inspectProcess: () => null },slots,supervisor,pooled?allocator:undefined)
+  }, {} as ExecutionOpenSandboxClient, { inspectPeer: () => null, inspectProcess: () => null },slots,supervisor,pooled?allocator:undefined,poolCpu)
   const context: ExecutionControlContext = { uid: 62001, peer: { pid: 10, parent: 1, owner: '62001', started: 'boot:start', executable: '/opt/node' },
     owner: { instance_id: 'a', runtime_id: 'one' }, connection_id: 'one', isCurrent: () => true }
   const request: ExecutionControlCreateRequest = { version: 1, id: 1, generation: 'a0000000-0000-4000-8000-000000000001',
@@ -112,6 +112,20 @@ const providerDomain = (request: ExecutionControlCreateRequest): ExecutionContro
 })
 
 describe('Linux preparation producer settlement', () => {
+  it.each(['unverified','disconnected'] as const)('does not create a domain after CPU policy is %s',async failure=>{
+    const apply=vi.fn(()=>{
+      expect(f.activate).toHaveBeenCalledOnce()
+      expect(execFile).not.toHaveBeenCalled()
+      if(failure==='unverified')throw new ExecutionControlError('NOT_READY')
+      f.context.isCurrent=()=>false
+    })
+    const f=fixture(undefined,true,{apply}),prepared=await f.resources.prepare(f.context,f.request);f.admit()
+    await expect(prepared.materialize(f.record,prepared.plan(f.record))).rejects.toThrow(failure==='unverified'?'NOT_READY':'STALE_INSTANCE')
+    expect(apply).toHaveBeenCalledOnce();expect(execFile).not.toHaveBeenCalled()
+    expect(f.slot.lease).not.toBeNull();expect(prepared.preparationSettled()).toBe(true)
+    prepared.releasePreparation()
+  })
+
   it('binds a pool allocator to the original request and refuses a disconnected, changed or released preparation before Root reserve', async()=>{
     const f=fixture(undefined,true),prepared=await f.resources.prepare(f.context,f.request),resources={memory_bytes:2097152,pids:32}
     expect(prepared.allocator!.reserve(f.record.owner,'work',resources).status).toBe('capacity_wait')

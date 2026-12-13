@@ -138,7 +138,8 @@ export class LinuxExecutionResources implements OpenSandboxResources {
   private readonly preparationScopes=new Map<string,PreparationScope>()
   constructor(private readonly installation:FixedLinuxInstallation,private readonly inventory:LinuxExecutionInventory,
     private readonly platform:ExecutionOpenSandboxClient,native:NativeInspector,private readonly slots:LinuxExecutionSlots,
-    private readonly supervisor:LinuxExecutionResourceSupervisor,private readonly poolAllocator?:ExecutionResourceAllocator) {
+    private readonly supervisor:LinuxExecutionResourceSupervisor,private readonly poolAllocator?:ExecutionResourceAllocator,
+    private readonly poolCpu?:{apply():void}) {
     this.root();protectedDirectory(installation.runtime_directory)
     if(!slots||!supervisor)throw new ExecutionControlError('NOT_READY')
     if((slots.poolSlots?.().length??0)>0&&!poolAllocator)throw new ExecutionControlError('NOT_READY')
@@ -291,6 +292,7 @@ export class LinuxExecutionResources implements OpenSandboxResources {
       }
       finally{scope.pending--}
       current(record)
+      if(this.poolCpu){this.poolCpu.apply();current(record)}
       const domain=this.directory(record),io=path.join(domain,'io'),runtime=path.join(domain,'runtime')
       fs.mkdirSync(domain,{mode:0o700})
       await this.createRole(linuxExecutionDomainLimit(plan),scope)

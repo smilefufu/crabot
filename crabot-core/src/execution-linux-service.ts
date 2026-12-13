@@ -43,6 +43,7 @@ import { stageExecutionControlPoolCore } from './execution-control-pool-core-sta
 import { stageExecutionWorkPoolDomain } from './execution-work-pool-domain-state.js'
 import { LinuxExecutionControlPool } from './execution-linux-control-pool.js'
 import { LinuxExecutionWorkPool } from './execution-linux-work-pool.js'
+import { LinuxExecutionWorkCpu } from './execution-linux-work-cpu.js'
 import { LinuxExecutionObjectCapacity } from './execution-linux-object-capacity.js'
 import type { LinuxExecutionManagedCoreDiagnostic } from './execution-managed-core-types.js'
 import { ExecutionManagedCoreDiagnostics } from './execution-managed-core-diagnostics.js'
@@ -98,6 +99,7 @@ interface Dependencies {
   diagnose?(value: LinuxExecutionManagedCoreDiagnostic): void
   provisioning?: Pick<ConstructorParameters<typeof LinuxExecutionInstanceProvisioner>[2], 'resolve' | 'prepare' | 'observe'>
   poolAccounts?: Pick<ConstructorParameters<typeof ExecutionPoolAccountProvisioner>[2], 'resolve' | 'prepare' | 'observe'>
+  workCpu?: Pick<LinuxExecutionWorkCpu, 'ready' | 'apply'>
   poolBootSource?(store: ExecutionPlatformState, baseline_id: string): ExecutionPoolBootSlotSource
   poolBoot?: ReturnType<typeof installedBootPools.openRepair>
   bootRepair?: ReturnType<typeof installedBootInstances.openRepair>
@@ -137,7 +139,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
     || !d.poolAccounts || d.provisioning || d.bootRepair || d.priorBootRecovery || !controlSlots?.length || controlSlots.length > 200
     || workSlots?.length !== controlSlots.length + 1 || poolSlots!.some(slot => slot.identity.boot_id !== c.boot_id)
     || !Number.isSafeInteger(c.slot_pool.core_wait_ms) || c.slot_pool.core_wait_ms < 1 || c.slot_pool.core_wait_ms > 90000)) throw new ExecutionControlError('NOT_READY')
-  if ((d.poolAccounts || d.poolBootSource || d.poolBoot || d.poolPriorBootRecovery) && !c.slot_pool) throw new ExecutionControlError('NOT_READY')
+  if ((d.poolAccounts || d.poolBootSource || d.poolBoot || d.poolPriorBootRecovery || d.workCpu) && !c.slot_pool) throw new ExecutionControlError('NOT_READY')
   if (d.poolBoot && typeof d.poolBoot.repairWorkspace !== 'function') throw new ExecutionControlError('NOT_READY')
   if (d.poolPriorBootRecovery && (!d.poolBoot || !Buffer.isBuffer(d.poolPriorBootRecovery.profile_bytes)
     || d.poolPriorBootRecovery.context.binding.boot_id !== c.boot_id
@@ -277,12 +279,31 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
     }
     for (const uid of bindings.keys()) resolveLauncher(uid)
     if (pool) for (const row of ledger.snapshot().leases) if (row.kind === 'control') resolveLauncher(row.uid)
+    const workCpu = pool ? d.workCpu ?? new LinuxExecutionWorkCpu(() => {
+      assertOwner();store!.assertAvailable()
+      for (const slot of workSlots!) if (!isDeepStrictEqual(store!.read('pool_slot', slot.baseline.baseline_id), slot)
+        || !isDeepStrictEqual(store!.read('pool_baseline', slot.baseline.baseline_id), slot.baseline)) throw new ExecutionControlError('NOT_READY')
+      const leases = ledger.snapshot().leases.filter(row => row.kind === 'work')
+      const actual = store!.list('pool_lease').filter(row => row.kind === 'work')
+      const sorted = (rows: typeof leases) => [...rows].sort((a, b) => a.lease_id.localeCompare(b.lease_id))
+      if (!isDeepStrictEqual(sorted(leases), sorted(actual))) throw new ExecutionControlError('NOT_READY')
+      return { slots: workSlots!, leases }
+    }, assertOwner) : undefined
+    const balanceWorkCpu = () => {
+      try { workCpu?.apply() } catch {
+        const stage = workCpu instanceof LinuxExecutionWorkCpu ? workCpu.lastFailure : 'unknown'
+        console.warn('[crabot-execution] CPU_WEIGHT_UNVERIFIED stage='+stage+': 工作 CPU 分配未核实，暂停新执行；原硬限额和退出／结算规则保持。请查看本服务日志并排除实际原因，重启控制服务后复验。')
+        throw new ExecutionControlError('NOT_READY')
+      }
+    }
+    try { balanceWorkCpu() } catch { /* Management remains available while new work stays closed. */ }
     const workPool = pool && ledger instanceof SqliteExecutionResourceLedger ? new LinuxExecutionWorkPool(slots, ledger, store!, {
       assertOwner, account: id => {
         const entries = accounts().filter(a => instanceId(a) === id)
         return entries.length === 1 ? entries[0] : undefined
       }, verifyAccount: verifyIdentity, assertCurrent: (owner, account) => {
         assertControlProtection()
+        if (!workCpu!.ready) throw new ExecutionControlError('NOT_READY')
         const core = resolveLauncher(account.uid), record = core?.snapshot()
         const held = ledger.snapshot().leases.find(row => row.kind === 'control' && row.instance_id === owner.instance_id)
         const original = held && store!.read('pool_lease', held.lease_id)
@@ -302,7 +323,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
     const resources = new LinuxExecutionResources(c.resources.installation, {
       account: id => provisionedAccounts.get(id) ?? c.resources.inventory.account(id),
       profile: id => c.resources.inventory.profile(id),
-    }, platform, d.native, slots, supervisor, workPool)
+    }, platform, d.native, slots, supervisor, workPool, workCpu ? { apply: balanceWorkCpu } : undefined)
     const captureServer = (): OpenSandboxCreationBinding => {
       const roles = d.network.backend()
       assertOwner()
@@ -332,9 +353,11 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
     const coordinator = new ExecutionDomainCoordinator(ledger, domains, admission, backend, async context => {
       assertOwner()
       if (!stateAvailable()) return { state: 'not_ready', reason_codes: ['STORAGE_UNAVAILABLE'] }
+      if (workCpu && !workCpu.ready) return { state: 'not_ready', reason_codes: ['CONTROL_UNVERIFIED'] }
       if (network.verifyControl() !== true) return { state: 'not_ready', reason_codes: ['CONTROL_UNVERIFIED'] }
       const status = await d.checkPolicy(context);assertOwner()
       if (!stateAvailable()) return { state: 'not_ready', reason_codes: ['STORAGE_UNAVAILABLE'] }
+      if (workCpu && !workCpu.ready) return { state: 'not_ready', reason_codes: ['CONTROL_UNVERIFIED'] }
       if (network.verifyControl() !== true) return { state: 'not_ready', reason_codes: ['CONTROL_UNVERIFIED'] }
       if (status.state !== 'ready') return status
       if(objects) {
@@ -349,7 +372,8 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       }
       assertOwner();return status
     }, c.admission.wait_ms,pool?{per_instance:2*c.work_slots_per_instance!,pending:id=>metadataOwner().pending(id)}:undefined,
-      pool?{pending:id=>metadataOwner().pending(id),retire:(context,id)=>metadataOwner().retire(context,id),beforeCreate:id=>metadataOwner().beforeCreate(id),resume:id=>metadataOwner().resume(id)}:undefined)
+      pool?{pending:id=>metadataOwner().pending(id),retire:(context,id)=>metadataOwner().retire(context,id),beforeCreate:id=>metadataOwner().beforeCreate(id),resume:id=>metadataOwner().resume(id)}:undefined,
+      workCpu ? balanceWorkCpu : undefined)
     if(pool&&store&&domains instanceof SqliteExecutionDomainRegistry&&storage.kind==='sqlite') {
       const directory=path.join(c.state,'domain-gc')
       assertControlProtection();verifyPrivateExecutionJournalDirectory(c.state)

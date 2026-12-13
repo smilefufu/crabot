@@ -61,7 +61,7 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
   constructor(private readonly ledger: ExecutionResourceLedger & { readonly persistenceBlocked: boolean }, private readonly domains: ExecutionDomainRegistry,
     private readonly admission: ExecutionResourceAdmission, private readonly backend: ExecutionDomainBackend,
     private readonly checkPolicy:(context:ExecutionControlContext)=>Promise<Omit<ExecutionControlStatus,'owner'>>, private readonly waitMs:number,
-    recordCapacity?:ExecutionDomainRecordCapacity,private readonly metadata?:Metadata) {
+    recordCapacity?:ExecutionDomainRecordCapacity,private readonly metadata?:Metadata,private readonly afterResourceReturn?:()=>void) {
     if(!Number.isSafeInteger(waitMs)||waitMs<1||waitMs>2147483647)throw new Error('Finite domain admission wait required')
     if(recordCapacity) {
       const limit=recordCapacity.per_instance
@@ -83,6 +83,11 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
 
   /** Root invokes this only after independently confirmed capacity return outside a work-domain stop. */
   notifyCapacityChanged():void {if(!this.admissionSuspended)this.admission.notifyCapacityChanged()}
+
+  private capacityReturned():void {
+    try{this.afterResourceReturn?.()}catch{this.admissionSuspended=true}
+    if(!this.admissionSuspended)this.admission.notifyCapacityChanged()
+  }
 
   async assertWorkAllowed(context:ExecutionControlContext):Promise<void> {
     if((await this.status(context)).state!=='ready')throw new ExecutionControlError('NOT_READY')
@@ -155,10 +160,10 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
         if(!creation.dispatched && !this.domains.persistenceBlocked) {
           // This owner knows no backend operation was attempted; a null domain has no payload.
           this.domains.confirmStopped({...creation.record,state:'stopped',creation_settled:true,ownership_verified:true,isolation_verified:false,resource_limits_verified:false,resources_reclaimed:true,resource_floor:null})
-          this.admission.notifyCapacityChanged()
+          this.capacityReturned()
         }else this.uncertain(creation.record)
       }else if(commitment&&!registerAttempted) {
-        this.ledger.release(commitment,'not_dispatched');this.admission.notifyCapacityChanged()
+        this.ledger.release(commitment,'not_dispatched');this.capacityReturned()
       }
       if(error instanceof ExecutionControlError)throw error
       throw new ExecutionControlError(creation.dispatched?'OUTCOME_UNKNOWN':'SERVICE_UNAVAILABLE')
@@ -297,7 +302,7 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
     try {
       const held=this.ledger.snapshot().commitments.some(value=>value.commitment_id===record.commitment_id)
       const released=held?this.domains.confirmStopped(await this.backend.prepareResourceReturn(record)):record
-      this.admission.notifyCapacityChanged()
+      this.capacityReturned()
       await this.backend.retire(released)
       return released
     }catch{throw new ExecutionControlError('OUTCOME_UNKNOWN')}

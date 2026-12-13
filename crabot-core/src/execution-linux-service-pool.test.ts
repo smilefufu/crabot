@@ -92,6 +92,7 @@ function fixture(controlCount=1){
   const dependencies={installedCoreId:'f'.repeat(64),native:{inspectProcess:(pid:number)=>pid===process.pid?root:peer,inspectProcessArguments:()=>[],inspectPeer:()=>peer},
     registry,qualifyControl:async()=>true,qualifyInstallation:async()=>false,assertAvailable:vi.fn(),
     poolAccounts:{resolve:accountPlan,prepare:vi.fn(async()=>{}),observe:vi.fn(async()=>true)},
+    workCpu:{ready:true,apply:vi.fn()},
     checkPolicy:async()=>({state:'not_ready',reason_codes:['BACKEND_UNAVAILABLE']}),
     network:{anchor:{...root,pid:1400},backend:()=>null}} as unknown as Parameters<typeof createLinuxExecutionServices>[1]
   captured.park.mockImplementation(async (lease,_kind,current?:()=>void)=>{current?.();return {state:'parked',lease_id:lease.lease_id}});captured.fresh.mockResolvedValue(undefined)
@@ -108,6 +109,19 @@ function fixture(controlCount=1){
 }
 
 describe.skipIf(process.platform==='win32')('actual Root pool composition with explicit OS/backend seams',()=>{
+  it('initializes CPU policy and passes the same guarded writer to materialization; unverified policy denies new leases',async()=>{
+    const f=fixture(),service=await f.open()
+    try {
+      expect(f.dependencies.workCpu!.apply).toHaveBeenCalledTimes(1)
+      const resources=captured.resources.mock.calls.at(-1)!
+      resources[7].apply();expect(f.dependencies.workCpu!.apply).toHaveBeenCalledTimes(2)
+      Object.assign(f.dependencies.workCpu!,{ready:false})
+      const pool=resources[6] as LinuxExecutionWorkPool
+      expect(()=>pool.reserve({instance_id:f.instance(1),runtime_id:'one'},'new-work',{memory_bytes:mib,pids:1})).toThrow('NOT_READY')
+      expect(f.rows('pool_lease')).toEqual([]);expect(f.rows('commitment')).toEqual([])
+    } finally {await service.close()}
+  })
+
   it.each([true,false])('requires an independent Native Core-exit permit before Root consumes an unacknowledged record: qualified=%s',async qualified=>{
     const f=fixture(),original={domain_id:uuid(91),owner:{instance_id:f.instance(1),runtime_id:'a'.repeat(64)},execution_id:'original',
       commitment_id:uuid(92),sandbox_id:'original-sandbox',state:'stopped' as const,stop_requested:true}
