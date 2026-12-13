@@ -361,6 +361,17 @@ describe.skipIf(!process.getuid)('original pool settlement completion after exac
     expect(f.read()).toEqual({attempt:f.attempt,proof:f.proof,source:f.source})
     expect(fs.readFileSync(path.join(f.directory,'execution-state.sqlite'))).toEqual(bytes)
   })
+  it.each([false,true])('retains the exact original completed settlement across profile rebinds with forged first reference=%s',forged=>{
+    const f=completed(),id=f.source.instance.instance_id,original=f.store.read('provision',id)!
+    let row={...original,profile_sha256:'d'.repeat(64),prepared_profile_sha256:forged?'e'.repeat(64):original.profile_sha256}
+    f.store.commit([{kind:'provision',key:id,before:original,after:row}])
+    const read=()=>readExecutionPoolPriorBootCompletion(f.store,f.source.uid,id,f.open(),row.profile_sha256)
+    if(forged){expect(read).toThrow('OUTCOME_UNKNOWN');return}
+    expect(read()?.proof).toEqual(f.proof)
+    const next={...row,profile_sha256:'f'.repeat(64)};f.store.commit([{kind:'provision',key:id,before:row,after:next}]);row=next
+    expect(read()?.proof).toEqual(f.proof)
+    expect(f.store.read('provision',id)!.prepared_profile_sha256).toBe(original.profile_sha256)
+  })
   it('qualifies the held original only from the same saved intent, exact SQL receipt and full original outcome',()=>{
     const f=completed(),retained={source:f.source.slots[0].source},binding={...f.proof.binding,boot_id:uuid(90)}
     expect(readExecutionPoolPriorBootRetainedSettlement(f.store,retained,f.open(),binding,f.source.provision.profile_sha256)).toBe(hash(f.proof))

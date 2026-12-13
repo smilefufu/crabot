@@ -711,9 +711,13 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
     if (target.digest !== binding.profile_sha256 || plan.target.id !== binding.core_id) fail('maintenance_unverified')
     const [{ ExecutionPlatformUpgradeJournal, executionPlatformUpgradeFile, prepareExecutionUpgrade, readExecutionUpgradeLedger,
       rebindExecutionUpgradeLedger }, { ExecutionPlatformBootJournal, executionBootRecoveryFile, assertExecutionBootPrepared, bootDigest },
-      { installedExecutionProvisioning }] = await Promise.all([
+      { installedExecutionProvisioning },{executionPoolGeneration},{readExecutionPoolStock},{readInstalledExecutionPoolUpgrade},
+      {rebindExecutionPoolUpgradeLedger},{LinuxExecutionObjectCapacity}] = await Promise.all([
       import('../../crabot-core/dist/execution-platform-upgrade.js'), import('../../crabot-core/dist/execution-platform-boot.js'),
       import('../../crabot-core/dist/execution-installed-provisioning.js'),
+      import('../../crabot-core/dist/execution-pool-generation.js'),import('../../crabot-core/dist/execution-pool-stock.js'),
+      import('../../crabot-core/dist/execution-installed-pool-upgrade.js'),import('../../crabot-core/dist/execution-platform-pool-upgrade.js'),
+      import('../../crabot-core/dist/execution-linux-object-capacity.js'),
     ])
     const owned = () => { assert();assertJob() }
     const journal = new ExecutionPlatformUpgradeJournal(executionPlatformUpgradeFile, owned)
@@ -724,17 +728,31 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
     const sourceBinding = { boot_id: binding.boot_id, core_id: plan.source.id, profile_sha256: source.digest }
     if (original?.binding.core_id !== sourceBinding.core_id || original.binding.profile_sha256 !== sourceBinding.profile_sha256
       || continuing && previous.target.binding.boot_id !== binding.boot_id) fail('maintenance_unverified')
+    const poolGeneration=deployment_mode==='system'?executionPoolGeneration(first,{read:()=>original},sourceBinding,owned):null
+    const poolStock=poolGeneration?readExecutionPoolStock(state,source.profile,sourceBinding,poolGeneration,installed.programs.node,owned):null
+    if(poolStock)readExecutionPoolStock(state,profile,sourceBinding,poolGeneration,installed.programs.node,owned)
+    const poolFacts=poolStock?poolGeneration.facts(poolStock.first,poolStock.stock):null
     for (const name of ['state', 'account', 'credentials']) {
-      if (!isDeepStrictEqual(await observe(name), original.steps.find(row => row.step === name)?.facts)) fail('boot_persistent_state_unverified')
+      let expected=original.steps.find(row => row.step === name)?.facts
+      if(name==='state'&&poolFacts&&expected){
+        const {pool_preparation_sha256,pool_boot_source_record_sha256,pool_boot_source_attempt_sha256,...database}=expected
+        expected=database
+      }
+      if (!isDeepStrictEqual(await observe(name), expected)) fail('boot_persistent_state_unverified')
     }
     if (!continuing) {
       assertExecutionBootPrepared({ read: () => original }, boot, sourceBinding)
       journal.begin(initial, original, binding, plan.id, bootRecord ? bootDigest(bootRecord) : null)
     }
-    const instanceProof = async (store, material) => {
+    const instanceProof = async (store, material, mixed = false) => {
       owned()
       if (!read('/sys/fs/cgroup' + role('helpers').cgroup_path + '/cgroup.events', 1024, false)
         .toString().split('\n').includes('populated 0')) fail('maintenance_unverified')
+      if(poolStock){
+        await new LinuxExecutionObjectCapacity(state,owned).verifyProtection();owned()
+        return readInstalledExecutionPoolUpgrade(store,material.profile,poolStock,objects(),registry,installed.programs.node,native,owned,
+          mixed?target.profile:undefined)
+      }
       const observed = readExecutionUpgradeLedger(store, registry.read(), material.profile, binding.boot_id)
       const verifier = installedExecutionProvisioning(material.profile, objects(), registry, owned)
       for (const { plan: account, provision, control, work_slots } of observed) {
@@ -794,8 +812,12 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
     const checkUpgradeStep = async step => {
       stage = step;owned()
       if (step === 'state') {
-        const store = new ExecutionPlatformState(state, profile.state_limits, owned, true)
-        try { await instanceProof(store, target) } finally { store.close() }
+        const dispatching=journal.read()?.target.steps.find(row=>row.step==='state')?.status==='dispatching'
+        const store = new ExecutionPlatformState(state, profile.state_limits, owned, !(poolStock&&dispatching))
+        try {
+          if(poolStock&&dispatching)rebindExecutionPoolUpgradeLedger(store,await instanceProof(store,source,true),profile)
+          await instanceProof(store,target)
+        } finally { store.close() }
       } else if (step === 'configuration') {
         for (const [name, content] of Object.entries(currentConfig)) {
           if (read(state + '/' + name, 32768).toString() !== content) fail('boot_persistent_state_unverified')
@@ -804,14 +826,18 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
         const current = engineStorage()
         if (!engineBefore || Object.keys(current).some(key => current[key] !== engineBefore[key])) fail('boot_engine_storage_unverified')
       }
-      return observe(step)
+      const facts=await observe(step)
+      return step==='state'&&poolFacts?{...facts,...poolFacts}:facts
     }
     await prepareExecutionUpgrade(journal, plan.id, binding, {
       apply: async step => {
         stage = step;owned()
         if (step === 'state') {
           const store = new ExecutionPlatformState(state, source.profile.state_limits, owned)
-          try { rebindExecutionUpgradeLedger(store, await instanceProof(store, source), profile) } finally { store.close() }
+          try {
+            if(poolStock)rebindExecutionPoolUpgradeLedger(store,await instanceProof(store,source,true),profile)
+            else rebindExecutionUpgradeLedger(store,await instanceProof(store,source),profile)
+          } finally { store.close() }
         } else if (step === 'configuration') {
           await changeConfig()
         } else if (step === 'units') {

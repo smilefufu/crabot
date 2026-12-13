@@ -27,12 +27,20 @@ interface Driver {
 export class ExecutionSlotPoolPreparationJournal {
   private readonly storage: ExecutionPlatformRecordFile<LinuxExecutionPoolPreparationRecord>
   constructor(file: string, private readonly profile: LinuxExecutionInstalledProfile, private readonly binding: ExecutionInstallBinding,
-    assertOwner: () => void) {
+    assertOwner: () => void,private readonly qualifyGeneration?:(first:LinuxExecutionPoolPreparationRecord,target:ExecutionInstallBinding)=>true) {
     assertExecutionInstallBinding(binding)
     this.storage = new ExecutionPlatformRecordFile(file,524288,assertOwner,v=>this.decode(v),invalid,true)
   }
   read(): LinuxExecutionPoolPreparationRecord | null { return this.storage.read() }
   confirmDurable(): LinuxExecutionPoolPreparationRecord | null { return this.storage.confirmDurable() }
+  assertContext(target:ExecutionInstallBinding):true {
+    assertExecutionInstallBinding(target)
+    const first=this.read()
+    if(!first||first.phase!=='prepared')return invalid()
+    if(this.qualifyGeneration) {if(this.qualifyGeneration(first,target)!==true)return invalid()}
+    else if(first.binding.core_id!==target.core_id||first.binding.profile_sha256!==target.profile_sha256)return invalid()
+    return true
+  }
   write(value: LinuxExecutionPoolPreparationRecord): void {
     this.storage.write(value,(before,after)=>{
       if (!before) {
@@ -65,6 +73,13 @@ export class ExecutionSlotPoolPreparationJournal {
     if (v.phase==='prepared' && unfinished) return invalid()
     return structuredClone(v)
   }
+}
+
+/** Test readers retain the original strict binding; production may provide only its verified Root generation authority. */
+export function assertExecutionPoolPreparationContext(preparation:Pick<ExecutionSlotPoolPreparationJournal,'read'>
+  &Partial<Pick<ExecutionSlotPoolPreparationJournal,'assertContext'>>,first:LinuxExecutionPoolPreparationRecord,target:ExecutionInstallBinding):void {
+  if(preparation.assertContext) {if(preparation.assertContext(target)!==true)invalid()}
+  else if(first.binding.core_id!==target.core_id||first.binding.profile_sha256!==target.profile_sha256)invalid()
 }
 
 function originalCatalog(store: ExecutionPlatformState, record: LinuxExecutionPoolPreparationRecord): void {

@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
+import { isDeepStrictEqual } from 'node:util'
 import { copyLinuxExecutionPlannedPoolSlot } from './execution-resource-pool-slot.js'
 import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
 import { copyLinuxResourceIdentity } from './execution-resource-floor.js'
@@ -50,7 +51,7 @@ export function installedExecutionPoolSlice(input:LinuxExecutionPlannedPoolSlot,
     assertCurrent()
     if(read('/proc/sys/kernel/random/boot_id',64)!==boot_id)unknown()
   }
-  const observe=async():Promise<LinuxExecutionResourceIdentity>=>{
+  const inspect=async(parked?:LinuxExecutionResourceIdentity):Promise<LinuxExecutionResourceIdentity>=>{
     current();const role=slot.parent
     const text=await command('/usr/bin/systemctl',['--system','--no-pager','--no-ask-password','show',role.parent,...properties.map(p=>'--property='+p)])
     current();const facts=new Map<string,string>()
@@ -75,7 +76,9 @@ export function installedExecutionPoolSlice(input:LinuxExecutionPlannedPoolSlot,
       ||read(group+'/cgroup.max.descendants')!==String(maximum)||read(group+'/cgroup.procs')!==''||read(group+'/cgroup.threads')!==''
       ||!read(group+'/cgroup.events').split('\n').includes('populated 0')||read(group+'/pids.current')!=='0')unknown()
     const stat=read(group+'/cgroup.stat').split('\n')
-    if(!stat.includes('nr_descendants 0')||!stat.includes('nr_dying_descendants 0'))unknown()
+    const dying=stat.find(row=>row.startsWith('nr_dying_descendants '))?.slice('nr_dying_descendants '.length)
+    if(!stat.includes('nr_descendants 0')||!dying||!/^(0|[1-9][0-9]*)$/.test(dying)
+      ||BigInt(dying)>BigInt(parked?maximum:0)||parked&&!isDeepStrictEqual(identity,copyLinuxResourceIdentity(parked)))unknown()
     const memory=read(group+'/memory.current'),cpu=read(group+'/cpu.max').split(' ')
     if(!/^(0|[1-9][0-9]*)$/.test(memory)||BigInt(memory)>BigInt(role.memory_bytes)||cpu.length!==2
       ||!cpu.every(n=>/^[1-9][0-9]*$/.test(n))||BigInt(cpu[0])*1000000000n!==BigInt(role.nano_cpus)*BigInt(cpu[1]))unknown()
@@ -105,8 +108,10 @@ export function installedExecutionPoolSlice(input:LinuxExecutionPlannedPoolSlot,
       await command('/usr/bin/systemctl',['start',role.parent]);current()
       const group='/sys/fs/cgroup'+role.cgroup_path;protectedDirectory(group)
       fs.writeFileSync(group+'/cgroup.max.descendants',String(maximum))
-      return observe()
+      return inspect()
     },
-    observe,
+    observe:()=>inspect(),
+    /** Same fixed parent, real B floor and empty process tree; bounded dying objects are still charged to its existing ceiling. */
+    observeParked:(identity:LinuxExecutionResourceIdentity)=>inspect(identity),
   }
 }

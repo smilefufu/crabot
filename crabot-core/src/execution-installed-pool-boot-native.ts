@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { ExecutionControlError } from './execution-control-protocol.js'
 import { installedExecutionPoolSlice } from './execution-installed-pool-slice.js'
 import { readExecutionPoolBootNativeExit } from './execution-pool-boot-native-exit.js'
+import { assertExecutionPoolPreparationContext } from './execution-slot-pool-preparation.js'
 import type { ExecutionSlotPoolPreparationJournal } from './execution-slot-pool-preparation.js'
 import type { ExecutionPoolBootSlotJournal } from './execution-pool-boot-slot.js'
 import type { ExecutionPoolBootSlotSource, ExecutionPoolBootSlotAttempt } from './execution-pool-boot-types.js'
@@ -21,8 +22,8 @@ export function installedExecutionPoolBootNative(preparation: Pick<ExecutionSlot
     const record = journal.confirmDurable(), first = preparation.read(), target = journal.context.binding
     if (!record || record.current.phase !== phase || !isDeepStrictEqual(record.current.context,journal.context)
       || operation_id !== undefined && operation_id !== record.current.operation_id
-      || !first || first.phase !== 'prepared' || createHash('sha256').update(JSON.stringify(first)).digest('hex') !== journal.initial
-      || first.binding.core_id !== target.core_id || first.binding.profile_sha256 !== target.profile_sha256) return unknown()
+      || !first || first.phase !== 'prepared' || createHash('sha256').update(JSON.stringify(first)).digest('hex') !== journal.initial) return unknown()
+    assertExecutionPoolPreparationContext(preparation,first,target)
     const row = first.slots.find(row=>row.slot.baseline.baseline_id === journal.planned.baseline.baseline_id)
     if (!row || row.phase !== 'observed' || !row.identity || !isDeepStrictEqual(row.slot,journal.planned)
       || !record.previous && !isDeepStrictEqual(record.current.predecessor,{...row.slot,identity:row.identity})

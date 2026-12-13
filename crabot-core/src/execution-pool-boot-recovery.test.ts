@@ -20,6 +20,9 @@ import { readExecutionPoolInstancePriorBootSource } from './execution-pool-prior
 import { executionPoolPriorBootExitScope } from './execution-pool-prior-boot-native-exit.js'
 import { ExecutionPoolPriorBootSettlementJournal, executionPoolPriorBootSettlementProof, type ExecutionPoolPriorBootSettlementAttempt } from './execution-pool-prior-boot-settlement-journal.js'
 import { executionPoolPriorBootSettlementChanges } from './execution-pool-prior-boot-settlement-state.js'
+import { executionPoolGeneration } from './execution-pool-generation.js'
+import { readExecutionPoolUpgradeLedger,rebindExecutionPoolUpgradeLedger } from './execution-platform-pool-upgrade.js'
+import type { ExecutionPlatformInstallRecord } from './execution-platform-install.js'
 
 // Real original preparation, bounded job and per-slot records, SQLite and resource ledger.
 // Native effects and workspace/NSS observation are explicit seams; no business or actual C return.
@@ -109,6 +112,28 @@ async function fixture(){
 }
 
 describe.skipIf(!process.getuid)('pool-only shared boot producer with actual SQL and explicit Native/workspace seams',()=>{
+  it('rebuilds stock on the first new-release kernel boot and the following boot while preserving initial preparation',async()=>{
+    const f=await fixture();await f.open().restore()
+    const firstFile=path.join(f.directory,'pool-preparation.json'),before=fs.readFileSync(firstFile),preparation=JSON.parse(before.toString())
+    const initial:ExecutionPlatformInstallRecord={version:1,operation_id:uuid(800),binding:preparation.binding,phase:'prepared',
+      steps:executionInstallSteps.map(step=>({step,status:'completed',facts:{verified:1}}))}
+    const reader={read:()=>structuredClone(initial)},source=executionPoolGeneration(reader,reader,f.input.context.binding,f.owner)
+    const target={...f.p,image:'sha256:'+'c'.repeat(64)},nextBinding={...f.input.context.binding,core_id:'c'.repeat(64),
+      profile_sha256:createHash('sha256').update(JSON.stringify(target)).digest('hex')}
+    const effective:ExecutionPlatformInstallRecord={...structuredClone(initial),operation_id:uuid(801),binding:nextBinding}
+    effective.steps.find(row=>row.step==='state')!.facts={verified:1,...source.facts(preparation,f.record())}
+    f.update(store=>rebindExecutionPoolUpgradeLedger(store,readExecutionPoolUpgradeLedger(store,f.accounts,f.p,uuid(2),store.list('pool_slot')),target))
+    for(const n of [3,4]){
+      const context={operation_id:uuid(900+n),binding:{...nextBinding,boot_id:uuid(n)},source_boot_id:uuid(n-1)}
+      const generation=executionPoolGeneration(reader,{read:()=>structuredClone(effective)},context.binding,f.owner)
+      const recovery=new ExecutionPoolBootRecovery(f.directory,{...f.input,profile:target,context,generation})
+      await recovery.restore();recovery.verify()
+      expect(f.record().current.context).toEqual(context);expect(f.rows('pool_slot').every(row=>row.identity.boot_id===uuid(n))).toBe(true)
+      expect(f.rows('provision').every(row=>row.prepared_profile_sha256!==undefined)).toBe(true)
+      expect(fs.readFileSync(firstFile)).toEqual(before)
+    }
+    expect(f.rows('commitment')).toEqual([]);expect(f.rows('pool_lease')).toEqual([])
+  })
   it.each(['exact','explicit','changed_receipt'] as const)('confirms the SQL-committed/Root-exited window only from the %s original outcome',async outcome=>{
     const f=await fixture();f.hold(true);const recovery=f.open();await recovery.restore()
     const repair=recovery.openRepair(),store=new ExecutionPlatformState(f.directory,f.p.state_limits,f.owner);stores.push(store)

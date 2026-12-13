@@ -1,14 +1,65 @@
 import fs from 'node:fs'
+import { executionShutdownConfig,executionShutdownDropIn } from './execution-systemd-shutdown.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { installedExecutionPoolSlice } from './execution-installed-pool-slice.js'
 import type { LinuxExecutionPlannedPoolSlot } from './execution-slot-pool-preparation-types.js'
+const command=vi.hoisted(()=>vi.fn())
+vi.mock('node:child_process',()=>({execFile:(...args:unknown[])=>command(...args)}))
 
 const id='54000000-0000-4000-8000-000000000001',boot='54000000-0000-4000-8000-000000000002'
 const plan=():LinuxExecutionPlannedPoolSlot=>({baseline:{baseline_id:id,pool_id:id,slot_id:1,kind:'control',resources:{memory_bytes:134217728,pids:4},
   commitment_resources:{memory_bytes:939524096,pids:252}},parent:{parent:'crabot-execution-cslot1.slice',cgroup_path:'/crabot.slice/crabot-execution.slice/crabot-execution-cslot1.slice',
   memory_bytes:134217728,pids:4,nano_cpus:1000000000}})
-afterEach(()=>vi.restoreAllMocks())
+afterEach(()=>{vi.restoreAllMocks();command.mockReset()})
 describe('neutral fixed native pool slice authority boundaries',()=>{
+  function parked(){
+    // Actual systemd/kernel I/O are observation seams; this tests the bounded readback gate, not Linux acceptance.
+    vi.spyOn(process,'platform','get').mockReturnValue('linux');vi.spyOn(process,'getuid').mockReturnValue(0);vi.spyOn(process,'geteuid').mockReturnValue(0)
+    const p=plan(),group='/sys/fs/cgroup'+p.parent.cgroup_path,config=executionShutdownDropIn(p.parent.parent),identity={boot_id:boot,cgroup_inode:'77',invocation_id:'a'.repeat(32)}
+    const values=new Map<string,string>([['/proc/sys/kernel/random/boot_id',boot],[config,executionShutdownConfig],
+      [group+'/memory.max',String(p.parent.memory_bytes)],[group+'/memory.swap.max','0'],[group+'/pids.max','4'],[group+'/cgroup.max.descendants','8'],
+      [group+'/cgroup.procs',''],[group+'/cgroup.threads',''],[group+'/cgroup.events','populated 0\nfrozen 0'],[group+'/pids.current','0'],
+      [group+'/cgroup.stat','nr_descendants 0\nnr_dying_descendants 1'],[group+'/memory.current','134217728'],[group+'/cpu.max','100000 100000']])
+    const facts={Id:p.parent.parent,LoadState:'loaded',Transient:'yes',FragmentPath:'/run/systemd/transient/'+p.parent.parent,ControlGroup:p.parent.cgroup_path,
+      InvocationID:identity.invocation_id,Job:'',Description:'original-operation',DefaultDependencies:'no',DropInPaths:config,Before:'',Conflicts:'',
+      MemoryMax:String(p.parent.memory_bytes),TasksMax:'4'}
+    command.mockImplementation((_file:unknown,_args:unknown,_options:unknown,callback:(error:null,text:string)=>void)=>
+      callback(null,Object.entries(facts).map(([k,v])=>k+'='+v).join('\n')))
+    vi.spyOn(fs,'realpathSync').mockImplementation(((p:unknown)=>p) as typeof fs.realpathSync)
+    vi.spyOn(fs,'lstatSync').mockImplementation((()=>({uid:0,mode:0o40755,isDirectory:()=>true})) as unknown as typeof fs.lstatSync)
+    vi.spyOn(fs,'statSync').mockImplementation((()=>({ino:77n})) as unknown as typeof fs.statSync)
+    vi.spyOn(fs,'statfsSync').mockImplementation((()=>({type:0x63677270n})) as unknown as typeof fs.statfsSync)
+    const files=new Map<number,{bytes:Buffer;offset:number}>();let next=10
+    vi.spyOn(fs,'openSync').mockImplementation(((file:string)=>{const value=values.get(file)
+      if(value===undefined&&!/\/cgroup\.(procs|threads|subtree_control)$/.test(file))throw Error('unexpected read '+file)
+      const fd=next++;files.set(fd,{bytes:Buffer.from(value??''),offset:0});return fd}) as typeof fs.openSync)
+    vi.spyOn(fs,'fstatSync').mockImplementation((()=>({uid:0,mode:0o100444,nlink:1,isFile:()=>true})) as unknown as typeof fs.fstatSync)
+    vi.spyOn(fs,'readSync').mockImplementation(((fd:number,buffer:Buffer,offset:number,length:number)=>{
+      const f=files.get(fd)!,n=Math.min(length,f.bytes.length-f.offset);f.bytes.copy(buffer,offset,f.offset,f.offset+n);f.offset+=n;return n
+    }) as typeof fs.readSync)
+    vi.spyOn(fs,'closeSync').mockImplementation(fd=>{files.delete(fd)})
+    const write=vi.spyOn(fs,'writeFileSync').mockImplementation(()=>{}),create=vi.spyOn(fs,'mkdirSync').mockImplementation(()=>undefined)
+    return {values,facts,group,identity,write,create,native:installedExecutionPoolSlice(p,boot,8,'original-operation',()=>{})}
+  }
+  it('observes an exact empty parked B parent with bounded charged dying objects while fresh creation still requires zero',async()=>{
+    const f=parked()
+    expect(await f.native.observeParked(f.identity)).toEqual(f.identity)
+    await expect(f.native.observe()).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.write).not.toHaveBeenCalled();expect(f.create).not.toHaveBeenCalled()
+  })
+  it.each(['memory','pids','process','descendants','dying','identity','description','limit'] as const)('refuses a parked %s violation without modifying it',async fault=>{
+    const f=parked()
+    if(fault==='memory')f.values.set(f.group+'/memory.current','134217729')
+    if(fault==='pids')f.values.set(f.group+'/pids.current','1')
+    if(fault==='process')f.values.set(f.group+'/cgroup.procs','123')
+    if(fault==='descendants')f.values.set(f.group+'/cgroup.stat','nr_descendants 1\nnr_dying_descendants 0')
+    if(fault==='dying')f.values.set(f.group+'/cgroup.stat','nr_descendants 0\nnr_dying_descendants 9')
+    if(fault==='identity')f.identity.invocation_id='b'.repeat(32)
+    if(fault==='description')f.facts.Description='other-operation'
+    if(fault==='limit')f.values.set(f.group+'/memory.max','268435456')
+    await expect(f.native.observeParked(f.identity)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.write).not.toHaveBeenCalled();expect(f.create).not.toHaveBeenCalled()
+  })
   it.each(['parent','path','boot','maximum','description'] as const)('rejects non-fixed %s before any OS operation',field=>{
     const p=plan(),read=vi.spyOn(fs,'realpathSync');let b=boot,max=8,description='original-operation'
     if(field==='parent')p.parent.parent='system.slice'

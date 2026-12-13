@@ -27,9 +27,11 @@ export function readExecutionPoolPriorBootCompletion(store: Store, uid: number, 
       ['committing', 'committed'].includes(attempt.phase) && attempt.origin.operation_id === provision.pool_prior_boot_settlement!.operation_id)
     if (candidates.length !== 1) return unknown()
     const attempt = candidates[0], source = executionPoolPriorBootSettlementSource(attempt), proof = executionPoolPriorBootSettlementProof(attempt)
+    const expected={...source.provision,profile_sha256:profileSha256,pool_prior_boot_settlement:proof,
+      ...(provision.prepared_profile_sha256===undefined?{}:{prepared_profile_sha256:source.provision.prepared_profile_sha256??source.provision.profile_sha256})}
     if (source.uid !== uid || source.instance.instance_id !== instanceId || !isDeepStrictEqual(proof, provision.pool_prior_boot_settlement)
       || !isDeepStrictEqual(store.read('instance', instanceId), source.instance)
-      || !isDeepStrictEqual(provision, { ...source.provision, profile_sha256: profileSha256, pool_prior_boot_settlement: proof })) return unknown()
+      || !isDeepStrictEqual(provision, expected)) return unknown()
     const workIds = new Set(source.slots.flatMap(row => [
       ...(row.source.lease?.kind === 'work' ? [row.source.lease.lease_id] : []),
       ...(row.source.work_slot?.instance_id === instanceId && row.source.work_slot.lease ? [row.source.work_slot.lease.lease_id] : []),

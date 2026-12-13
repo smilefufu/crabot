@@ -18,9 +18,8 @@ import { createLinuxExecutionProviderResolver } from './execution-linux-provider
 import { installedExecutionProvisioning } from './execution-installed-provisioning.js'
 import { recoverInstalledExecutionPoolCatalog } from './execution-installed-pool-catalog.js'
 import { installedExecutionPoolAccountWorkspace } from './execution-installed-pool-account-workspace.js'
-import { ExecutionSlotPoolPreparationJournal } from './execution-slot-pool-preparation.js'
-import { ExecutionPoolBootSlotJournal } from './execution-pool-boot-slot.js'
-import type { LinuxExecutionPoolPreparationRecord } from './execution-slot-pool-preparation-types.js'
+import { readExecutionPoolStock } from './execution-pool-stock.js'
+import { readInstalledExecutionPoolGeneration } from './execution-pool-generation.js'
 import { installedBootInstances } from './execution-installed-boot-instances.js'
 import { installedBootPools } from './execution-installed-boot-pools.js'
 import type { ExecutionBootContext } from './execution-platform-boot.js'
@@ -126,25 +125,14 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
     const poolBoot = pooled && input.boot ? installedBootPools.openRepair({context:input.boot,profile,objects,registry,assertOwner,blockedUids:[],
       node:programs.node,native}) : undefined
     const store = new ExecutionPlatformState(state, profile.state_limits, assertOwner, true)
-    let catalog
+    let catalog,poolWorkspaceBoot:ExecutionBootContext|undefined
     try {
       if (pooled) {
-        const first = new PrivateExecutionJournal<LinuxExecutionPoolPreparationRecord>(state,'pool-preparation.json',524288).initial
-        if (first?.binding.core_id !== input.core_id || first.binding.profile_sha256 !== createHash('sha256').update(profileBytes).digest('hex')) return invalid()
-        const journal = new ExecutionSlotPoolPreparationJournal(state+'/pool-preparation.json',profile,first.binding,assertOwner)
-        const initial = journal.confirmDurable(), sha = createHash('sha256').update(JSON.stringify(initial)).digest('hex')
-        const recovery = input.boot ? new ExecutionPlatformBootJournal(executionBootRecoveryFile,assertOwner) : null
-        const assertPrepared = () => {
-          assertOwner()
-          const actual = recovery!.read()?.current, expected = input.boot!
-          if (!actual || actual.phase !== 'prepared' || actual.operation_id !== expected.operation_id || actual.source_boot_id !== expected.source_boot_id
-            || !isDeepStrictEqual(actual.binding,expected.binding)) return invalid()
-        }
-        catalog = recoverInstalledExecutionPoolCatalog(journal,store,registry.read(),profile,objects,objects.platform.identity.boot_id,input.boot ? {
-          context:input.boot,node:programs.node,helper:{parent:role('helpers'),budget:profile.helper_budget,slots_max_bytes:profile.slots_max_bytes},assertPrepared,
-          journal:slot=>new ExecutionPoolBootSlotJournal(state+'/pool-boot-slots/slot-'+slot.baseline.baseline_id+'.json',slot,input.boot!,sha,programs.node,
-            {parent:role('helpers'),budget:profile.helper_budget,slots_max_bytes:profile.slots_max_bytes},assertOwner),
-        } : undefined)
+        const binding={core_id:input.core_id,profile_sha256:createHash('sha256').update(profileBytes).digest('hex'),boot_id:objects.platform.identity.boot_id}
+        const provenance=readExecutionPoolStock(state,profile,binding,readInstalledExecutionPoolGeneration(state,binding,assertOwner),programs.node,assertOwner)
+        if(input.boot&&!isDeepStrictEqual(provenance.boot?.context,input.boot))return invalid()
+        poolWorkspaceBoot=provenance.boot?.context
+        catalog=recoverInstalledExecutionPoolCatalog(provenance.journal,store,registry.read(),profile,objects,binding.boot_id,provenance.boot)
       } else catalog = { ...recoverInstalledExecutionCatalog(store, registry.read(), profile, objects.platform.identity.boot_id, bootRepair?.blocked()),
         slot_pool:undefined,poolBootSource:undefined }
     }
@@ -238,8 +226,8 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
           return coordinateSystemBootAutostart(objects.platform.identity.boot_id, targets, current, run)
         },
         provisioning, priorBootRecovery, poolPriorBootRecovery, bootRepair, poolBoot, poolBootSource:catalog.poolBootSource,
-        poolAccounts: pooled ? installedExecutionPoolAccountWorkspace(profile, registry, assertOwner,input.boot ? {
-          context:input.boot,node:programs.node,native,timeout_ms:profile.helper_budget.timeout_ms,
+        poolAccounts: pooled ? installedExecutionPoolAccountWorkspace(profile, registry, assertOwner,poolWorkspaceBoot ? {
+          context:poolWorkspaceBoot,node:programs.node,native,timeout_ms:profile.helper_budget.timeout_ms,
         } : undefined) : undefined, installedCoreId: input.core_id,
       }, generation, assertOwner)
       return { ...services, close: async () => { try { await services.close() } finally { inspection.close() } } }

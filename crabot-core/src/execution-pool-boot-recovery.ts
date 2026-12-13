@@ -17,6 +17,7 @@ import { installedExecutionPoolAccountWorkspace } from './execution-installed-po
 import { ExecutionPoolPriorBootSettlementJournal } from './execution-pool-prior-boot-settlement-journal.js'
 import { readExecutionPoolPriorBootCompletion, readExecutionPoolPriorBootRetainedSettlement } from './execution-pool-prior-boot-completion.js'
 import { executionPoolBootHeldIdentity } from './execution-pool-boot-source.js'
+import type { ExecutionPoolGeneration } from './execution-pool-generation.js'
 import type { ExecutionBootContext } from './execution-platform-boot.js'
 import type { LinuxExecutionInstalledProfile } from './execution-installed-profile.js'
 import type { LinuxExecutionObjectCapacityProfile } from './execution-linux-object-types.js'
@@ -37,6 +38,7 @@ interface Input {
   native: Parameters<typeof installedExecutionPoolBootNative>[5]
   blockedUids: readonly number[]
   assertOwner(): void
+  generation?:ExecutionPoolGeneration
 }
 const unknown = (): never => { throw new ExecutionControlError('OUTCOME_UNKNOWN') }
 const closed = (v: unknown, fields: string) => !!v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).sort().join(',') === fields
@@ -68,6 +70,18 @@ function attempt(value: ExecutionPoolBootPlatformAttempt): void {
   }
 }
 
+/** Private platform stock record only; install provenance and current Native ownership remain caller checks. */
+export function copyExecutionPoolBootPlatformRecord(value:ExecutionPoolBootPlatformRecord,initial:string):ExecutionPoolBootPlatformRecord {
+  if(!closed(value,'current,initial_preparation_sha256,previous,version')||value.version!==1||value.initial_preparation_sha256!==initial)unknown()
+  attempt(value.current)
+  if(value.previous!==null){
+    attempt(value.previous)
+    if(value.current.context.operation_id===value.previous.context.operation_id
+      ||value.current.context.binding.boot_id===value.previous.context.binding.boot_id)unknown()
+  }
+  return structuredClone(value)
+}
+
 /** One fixed platform job. The installed wrapper fixes directory; Native effects retain their own journals. */
 export class ExecutionPoolBootRecovery {
   private readonly preparation: ExecutionSlotPoolPreparationJournal
@@ -79,9 +93,11 @@ export class ExecutionPoolBootRecovery {
     this.input = {...input,context:structuredClone(input.context),blockedUids:[...input.blockedUids]}
     input.assertOwner();context(input.context)
     const raw = new PrivateExecutionJournal<LinuxExecutionPoolPreparationRecord>(directory,'pool-preparation.json',524288).initial
-    if (raw?.binding.core_id !== input.context.binding.core_id || raw.binding.profile_sha256 !== input.context.binding.profile_sha256
-      || raw.binding.boot_id === input.context.binding.boot_id) unknown()
-    this.preparation = new ExecutionSlotPoolPreparationJournal(path.join(directory,'pool-preparation.json'),input.profile,raw.binding,input.assertOwner)
+    if(input.generation)input.generation.assertContext(raw,input.context.binding)
+    else if(raw?.binding.core_id!==input.context.binding.core_id||raw.binding.profile_sha256!==input.context.binding.profile_sha256)unknown()
+    if(raw.binding.boot_id===input.context.binding.boot_id)unknown()
+    this.preparation = new ExecutionSlotPoolPreparationJournal(path.join(directory,'pool-preparation.json'),input.profile,raw.binding,input.assertOwner,
+      input.generation?.assertContext)
     const first = this.preparation.confirmDurable()
     if (!first || first.phase !== 'prepared' || first.slots.filter(r=>r.slot.baseline.kind === 'control').length !== input.objects.max_control_slots
       || first.slots.filter(r=>r.slot.baseline.kind === 'work').length !== input.objects.max_work_slots) unknown()
@@ -91,15 +107,12 @@ export class ExecutionPoolBootRecovery {
     this.journal = new ExecutionPlatformRecordFile(path.join(directory,'pool-boot.json'),1048576,input.assertOwner,v=>this.decode(v),unknown,true)
   }
   private decode(value: ExecutionPoolBootPlatformRecord): ExecutionPoolBootPlatformRecord {
-    if (!closed(value,'current,initial_preparation_sha256,previous,version') || value.version !== 1 || value.initial_preparation_sha256 !== this.initial) return unknown()
-    attempt(value.current)
+    value=copyExecutionPoolBootPlatformRecord(value,this.initial)
     if (value.previous !== null) {
-      attempt(value.previous)
-      if (value.current.context.operation_id === value.previous.context.operation_id
-        || value.current.context.binding.boot_id === value.previous.context.binding.boot_id
-        || value.current.context.binding.core_id !== value.previous.context.binding.core_id
-        || value.current.context.binding.profile_sha256 !== value.previous.context.binding.profile_sha256) return unknown()
+      if(!this.input.generation&&(value.current.context.binding.core_id!==value.previous.context.binding.core_id
+        ||value.current.context.binding.profile_sha256!==value.previous.context.binding.profile_sha256))return unknown()
     }
+    this.input.generation?.assertRecord(this.first,value)
     return structuredClone(value)
   }
   private save(record: ExecutionPoolBootPlatformRecord): void {

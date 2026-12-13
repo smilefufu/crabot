@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { ExecutionControlError } from './execution-control-protocol.js'
 import { readExecutionPoolBootStockSource, executionPoolBootHeldIdentity as held } from './execution-pool-boot-source.js'
+import { assertExecutionPoolPreparationContext } from './execution-slot-pool-preparation.js'
 import type { ExecutionSlotPoolPreparationJournal } from './execution-slot-pool-preparation.js'
 import type { ExecutionPoolBootSlotJournal } from './execution-pool-boot-slot.js'
 import type { ExecutionPlatformState } from './execution-platform-state.js'
@@ -49,8 +50,8 @@ export function readExecutionPoolBootInventory(preparation: Pick<ExecutionSlotPo
   const first = preparation.read(), record = journal.confirmDurable(), planned = journal.planned
   if (!first || first.phase !== 'prepared' || !record || record.current.phase !== 'applied'
     || !isDeepStrictEqual(record.current.context,context) || !isDeepStrictEqual(journal.context,context)
-    || first.binding.core_id !== context.binding.core_id || first.binding.profile_sha256 !== context.binding.profile_sha256
     || createHash('sha256').update(JSON.stringify(first)).digest('hex') !== journal.initial) return unknown()
+  assertExecutionPoolPreparationContext(preparation,first,context.binding)
   const row = first.slots.find(row=>row.slot.baseline.baseline_id === planned.baseline.baseline_id)
   if (!row || row.phase !== 'observed' || !row.identity || !isDeepStrictEqual(row.slot,planned)
     || !record.previous && !isDeepStrictEqual(record.current.predecessor,{...row.slot,identity:row.identity})) return unknown()

@@ -64,7 +64,8 @@ export function installedExecutionPoolAccountWorkspace(profile:LinuxExecutionIns
     if(absent(path.join(receiptDirectory,name)))return null
     const journal=new PrivateExecutionJournal<LinuxExecutionPoolAccountReceipt>(receiptDirectory,name,maximum)
     const receipt=copyExecutionPoolAccountReceipt(journal.initial)
-    if(receipt.operation_id!==original.operation_id||receipt.binding_sha256!==original.binding_sha256||receipt.profile_sha256!==original.profile_sha256)unknown()
+    if(receipt.operation_id!==original.operation_id||receipt.binding_sha256!==original.binding_sha256
+      ||receipt.profile_sha256!==(original.prepared_profile_sha256??original.profile_sha256))unknown()
     journal.confirmDurable();current(plan,original,outer);return {journal,receipt}
   }
   const observe=async(plan:LinuxExecutionPoolAccountPlan,original:ExecutionInstanceProvision,outer:()=>void):Promise<boolean>=>{
