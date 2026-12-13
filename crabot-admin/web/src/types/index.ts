@@ -306,6 +306,20 @@ export interface ChannelPluginCatalogEntry {
   installed_version?: string
   previous_version?: string
   rollback_available?: boolean
+  description?: string
+  experimental?: boolean
+}
+
+export interface ChannelPluginCatalogResponse {
+  items: ChannelPluginCatalogEntry[]
+  registry_serial?: number
+  refreshed_at?: string
+}
+
+export interface ChannelPluginRefreshCatalogResult {
+  items: ChannelPluginCatalogEntry[]
+  registry_serial: number
+  refreshed_at: string
 }
 
 export interface ChannelPluginUpdateCheckItem {
@@ -315,6 +329,11 @@ export interface ChannelPluginUpdateCheckItem {
   latest_compatible_version?: string
   update_available: boolean
   error?: string
+}
+
+export interface ChannelPluginUpdateCheckResult {
+  items: ChannelPluginUpdateCheckItem[]
+  registry_refresh_error?: string
 }
 
 export interface ChannelPluginUpgradeResult {

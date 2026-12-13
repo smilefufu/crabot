@@ -4,8 +4,9 @@ import { storage } from '../utils/storage'
 import { adminUrl, desktopConnection, isDesktop } from './desktop-host'
 import type {
   ChannelImplementation,
-  ChannelPluginCatalogEntry,
-  ChannelPluginUpdateCheckItem,
+  ChannelPluginCatalogResponse,
+  ChannelPluginRefreshCatalogResult,
+  ChannelPluginUpdateCheckResult,
   ChannelPluginUpgradeResult,
   ChannelInstance,
   ChannelConfig,
@@ -18,7 +19,12 @@ import type {
 export const channelService = {
   // Implementation
   listPlugins() {
-    return api.get<{ items: ChannelPluginCatalogEntry[] }>('/channel-plugins')
+    return api.get<ChannelPluginCatalogResponse>('/channel-plugins')
+  },
+  refreshPluginCatalog() {
+    return getWebClient().request('/channel-plugins/refresh-catalog', z.unknown(), {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', timeoutMs: 30_000,
+    }) as Promise<ChannelPluginRefreshCatalogResult>
   },
   installPlugin(id: string) {
     return getWebClient().request(`/channel-plugins/${encodeURIComponent(id)}/install`, z.unknown(), {
@@ -26,7 +32,7 @@ export const channelService = {
     }) as Promise<{ implementation: ChannelImplementation }>
   },
   checkPluginUpdates(implementationId?: string) {
-    return api.post<{ items: ChannelPluginUpdateCheckItem[] }>(
+    return api.post<ChannelPluginUpdateCheckResult>(
       '/channel-plugins/check-updates',
       implementationId ? { implementation_id: implementationId } : {},
     )

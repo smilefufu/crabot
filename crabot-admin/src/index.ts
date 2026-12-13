@@ -2492,6 +2492,18 @@ export class AdminModule extends ModuleBase {
         sendJson(res, 200, await this.channelManager.listPlugins())
         return
       }
+      if (pathname === '/api/channel-plugins/refresh-catalog' && req.method === 'POST') {
+        if (!onboardingHuman) { sendJson(res, 403, { error: 'Human Admin credential required' }); return }
+        try {
+          sendJson(res, 200, await this.channelManager.refreshCatalog())
+        } catch (error) {
+          const message = error instanceof RpcError && error.code === 'CHANNEL_REGISTRY_REFRESH_FAILED'
+            ? error.message
+            : '刷新官方渠道目录失败，请检查国内 npm 源及网络后重试；已保留本地目录缓存。'
+          sendJson(res, 503, { code: 'CHANNEL_REGISTRY_REFRESH_FAILED', error: message })
+        }
+        return
+      }
       if (/^\/api\/channel-plugins\/[^/]+\/install$/.test(pathname) && req.method === 'POST') {
         if (!onboardingHuman) { sendJson(res, 403, { error: 'Human Admin credential required' }); return }
         try {

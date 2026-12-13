@@ -27,9 +27,13 @@ export function NewChannel() {
   const requested = search.get('implementation_id')
   const [impls, setImpls] = useState<ChannelImplementation[]>([])
   const [plugins, setPlugins] = useState<ChannelPluginCatalogEntry[]>([])
+  const [catalogMeta, setCatalogMeta] = useState<Record<string, ChannelPluginCatalogEntry>>({})
   const [prepared, setPrepared] = useState<Record<string, ChannelImplementation>>({})
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [refreshingCatalog, setRefreshingCatalog] = useState(false)
+  const [refreshNotice, setRefreshNotice] = useState('')
+  const [refreshError, setRefreshError] = useState('')
   const [catalogOpen, setCatalogOpen] = useState(false)
   const [installing, setInstalling] = useState<Set<string>>(new Set())
   const pending = useRef(new Set<string>())
@@ -37,18 +41,25 @@ export function NewChannel() {
   const [choosing, setChoosing] = useState<string | null>(null)
   const selected = useRef<HTMLElement>(null)
 
+  const applyCatalogItems = useCallback((items: ChannelPluginCatalogEntry[], installedImpls: ChannelImplementation[]) => {
+    const meta: Record<string, ChannelPluginCatalogEntry> = {}
+    for (const item of items) meta[item.implementation_id] = item
+    setCatalogMeta(meta)
+    setPlugins(items.filter(plugin => !plugin.installed && !installedImpls.some(impl => impl.id === plugin.implementation_id)))
+  }, [])
+
   const load = useCallback(async () => {
     setLoading(true)
     setError('')
     try {
       const [implementations, catalog] = await Promise.all([channelService.listImplementations(), channelService.listPlugins()])
       setImpls(implementations.items)
-      setPlugins(catalog.items.filter(plugin => !plugin.installed && !implementations.items.some(impl => impl.id === plugin.implementation_id)))
+      applyCatalogItems(catalog.items, implementations.items)
       setCatalogOpen(implementations.items.length === 0)
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : '无法读取协作入口，请重试')
     } finally { setLoading(false) }
-  }, [])
+  }, [applyCatalogItems])
 
   useEffect(() => { void load() }, [load])
   useEffect(() => {
@@ -57,6 +68,25 @@ export function NewChannel() {
       selected.current?.focus()
     }
   }, [loading, requested])
+
+  const refreshCatalog = async () => {
+    setRefreshingCatalog(true)
+    setRefreshError('')
+    setRefreshNotice('')
+    try {
+      const refreshed = await channelService.refreshPluginCatalog()
+      applyCatalogItems(refreshed.items, impls)
+      const unreadyCount = refreshed.items.filter(
+        plugin => !plugin.installed && !impls.some(impl => impl.id === plugin.implementation_id),
+      ).length
+      if (unreadyCount > 0) setCatalogOpen(true)
+      setRefreshNotice(`已刷新官方平台目录（共 ${refreshed.items.length} 个官方插件）`)
+    } catch (failure) {
+      setRefreshError(failure instanceof Error ? failure.message : '刷新目录失败，请重试')
+    } finally {
+      setRefreshingCatalog(false)
+    }
+  }
 
   const install = async (id: string) => {
     if (pending.current.has(id)) return
@@ -78,12 +108,15 @@ export function NewChannel() {
     {configurationActions(impl).map((action, index) => <Button key={action.to} type="button" variant={index === 0 ? 'primary' : 'secondary'} onClick={() => navigate(action.to)}>{action.label}</Button>)}
   </div>
 
-  const readyCard = (impl: ChannelImplementation) => <section key={impl.id} aria-label={`${impl.name} 配置`} ref={impl.id === requested ? selected : undefined} tabIndex={impl.id === requested ? -1 : undefined} className={`collaboration-card${impl.id === requested ? ' collaboration-card--selected' : ''}`}>
-    <h3>{impl.name}</h3>
-    <p className="collaboration-description">{collaborationDescription(impl.platform)}</p>
-    <p className="collaboration-ready">插件已就绪，下一步设置账号</p>
-    {actions(impl)}
-  </section>
+  const readyCard = (impl: ChannelImplementation) => {
+    const meta = catalogMeta[impl.id]
+    return <section key={impl.id} aria-label={`${impl.name} 配置`} ref={impl.id === requested ? selected : undefined} tabIndex={impl.id === requested ? -1 : undefined} className={`collaboration-card${impl.id === requested ? ' collaboration-card--selected' : ''}`}>
+      <h3>{impl.name}</h3>
+      <p className="collaboration-description">{collaborationDescription(impl.platform, meta?.description)}</p>
+      <p className="collaboration-ready">插件已就绪，下一步设置账号</p>
+      {actions(impl)}
+    </section>
+  }
 
   const pluginCard = (plugin: ChannelPluginCatalogEntry) => {
     const id = plugin.implementation_id
@@ -105,7 +138,7 @@ export function NewChannel() {
     }
     return <article className="collaboration-card" key={id}>
       <h3>{plugin.name}</h3>
-      <p className="collaboration-description">{collaborationDescription(plugin.platform)}</p>
+      <p className="collaboration-description">{collaborationDescription(plugin.platform, plugin.description)}</p>
       <p className={impl ? 'collaboration-ready' : 'collaboration-muted'} role="status">{status}</p>
       {failed && <p role="alert" className="error-message">{failed}</p>}
       <div className="collaboration-actions">
@@ -121,16 +154,27 @@ export function NewChannel() {
     </article>
   }
 
-  const ready = impls.filter(impl => !isExperimentalChannel(impl.id))
-  const experimentalReady = impls.filter(impl => isExperimentalChannel(impl.id))
-  const available = plugins.filter(plugin => !isExperimentalChannel(plugin.implementation_id))
-  const experimentalAvailable = plugins.filter(plugin => isExperimentalChannel(plugin.implementation_id))
+  const ready = impls.filter(impl => !isExperimentalChannel(catalogMeta[impl.id] ?? impl.id))
+  const experimentalReady = impls.filter(impl => isExperimentalChannel(catalogMeta[impl.id] ?? impl.id))
+  const available = plugins.filter(plugin => !isExperimentalChannel(plugin))
+  const experimentalAvailable = plugins.filter(plugin => isExperimentalChannel(plugin))
 
   return <MainLayout><div className="collaboration-page">
     <p className="collaboration-breadcrumb">协作入口 / 添加入口</p>
     <header className="collaboration-header">
-      <h1>在哪里与 CRABOT 协作？</h1>
-      <p className="collaboration-description">连接你日常使用的平台，在熟悉的地方交流、处理任务。</p>
+      <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: '1rem', flexWrap: 'wrap' }}>
+        <div>
+          <h1>在哪里与 CRABOT 协作？</h1>
+          <p className="collaboration-description">连接你日常使用的平台，在熟悉的地方交流、处理任务。</p>
+        </div>
+        {!loading && !error && (
+          <Button type="button" variant="secondary" disabled={refreshingCatalog} onClick={() => void refreshCatalog()}>
+            {refreshingCatalog ? '刷新目录中…' : '刷新目录'}
+          </Button>
+        )}
+      </div>
+      {refreshNotice && <p role="status" className="collaboration-muted">{refreshNotice}</p>}
+      {refreshError && <p role="alert" className="error-message">{refreshError}</p>}
     </header>
     {loading ? <Loading /> : error ? <div><p role="alert" className="error-message">{error}</p><Button variant="secondary" onClick={() => void load()}>重新加载</Button></div> : <>
       {requested && !impls.some(impl => impl.id === requested) && <p role="status" className="collaboration-muted">指定的协作插件尚未就绪，请先选择平台完成接入。</p>}

@@ -193,4 +193,57 @@ describe('ModuleList (P6-D)', () => {
     expect(within(region).getByText('已回滚至 v0.1.1')).toBeInTheDocument()
   })
 
+  it('打开模块页不自动刷新目录；显式刷新目录与检查更新可发现新官方渠道并优雅展示刷新告警', async () => {
+    const initialPlugins = [{
+      implementation_id: 'channel-feishu',
+      name: '飞书',
+      platform: 'feishu',
+      package_name: 'crabot-channel-feishu',
+      version: '0.1.1',
+      installed: true,
+      installed_version: '0.1.1',
+    }]
+    const matrixPlugin = {
+      implementation_id: 'channel-matrix',
+      name: 'Matrix',
+      platform: 'matrix',
+      package_name: 'crabot-channel-matrix',
+      version: '0.1.0',
+      installed: false,
+      description: '在企业私有化 Matrix 房间中协作',
+      experimental: false,
+    }
+    vi.mocked(channelService.listPlugins)
+      .mockResolvedValueOnce({ items: initialPlugins })
+      .mockResolvedValueOnce({ items: [...initialPlugins, matrixPlugin] })
+    vi.mocked(channelService.refreshPluginCatalog).mockResolvedValue({
+      items: [...initialPlugins, matrixPlugin],
+      registry_serial: 2,
+      refreshed_at: '2026-12-13T06:00:00.000Z',
+    })
+    vi.mocked(channelService.checkPluginUpdates).mockResolvedValue({
+      items: [{
+        implementation_id: 'channel-feishu',
+        package_name: 'crabot-channel-feishu',
+        installed_version: '0.1.1',
+        latest_compatible_version: '0.1.1',
+        update_available: false,
+      }],
+      registry_refresh_error: '刷新官方渠道目录失败，已继续使用本地目录检查更新。',
+    })
+
+    render(<MemoryRouter><ModuleList /></MemoryRouter>)
+    const region = await screen.findByRole('region', { name: '可安装的协作插件' })
+    expect(channelService.refreshPluginCatalog).not.toHaveBeenCalled()
+
+    fireEvent.click(within(region).getByRole('button', { name: '刷新目录' }))
+    await within(region).findByText('Matrix')
+    expect(within(region).getByText('在企业私有化 Matrix 房间中协作')).toBeInTheDocument()
+    expect(channelService.refreshPluginCatalog).toHaveBeenCalledTimes(1)
+
+    fireEvent.click(within(region).getByRole('button', { name: '检查更新' }))
+    expect(await within(region).findByRole('alert')).toHaveTextContent('刷新官方渠道目录失败')
+    expect(within(region).getByText('已安装插件均为最新兼容版本')).toBeInTheDocument()
+  })
+
 })

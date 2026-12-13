@@ -137,4 +137,49 @@ describe('real Channel installation HTTP boundary', () => {
     expect(await request('/api/channel-plugins/channel-feishu/install', 'POST', 'admin', {})).toMatchObject({ status: 409, body: { code: 'CHANNEL_UPGRADE_CONFLICT' } })
     install.mockRestore()
   })
+
+  it('enforces human-admin auth, 200 payload, and sanitized 503 for POST /api/channel-plugins/refresh-catalog', async () => {
+    const refresh = vi.spyOn(manager, 'refreshCatalog')
+    expect((await request('/api/channel-plugins/refresh-catalog', 'POST', '', {})).status).toBe(401)
+    expect((await request('/api/channel-plugins/refresh-catalog', 'POST', 'internal', {})).status).toBe(403)
+    expect((await request('/api/channel-plugins/refresh-catalog', 'POST', 'agent-cli', {})).status).toBe(403)
+    expect(refresh).not.toHaveBeenCalled()
+
+    const listRes = await request('/api/channel-plugins', 'GET', 'admin')
+    expect(listRes.status).toBe(200)
+    expect(listRes.body.items[0]).toMatchObject({
+      description: expect.any(String),
+      experimental: expect.any(Boolean),
+    })
+
+    refresh.mockResolvedValueOnce({
+      items: [{
+        implementation_id: 'channel-matrix',
+        name: 'Matrix',
+        platform: 'matrix',
+        package_name: 'crabot-channel-matrix',
+        version: '0.1.0',
+        installed: false,
+        description: 'Matrix 渠道',
+        experimental: false,
+      }],
+      registry_serial: 2,
+      refreshed_at: '2026-12-13T06:00:00.000Z',
+    })
+    expect(await request('/api/channel-plugins/refresh-catalog', 'POST', 'admin', {})).toMatchObject({
+      status: 200,
+      body: {
+        registry_serial: 2,
+        refreshed_at: '2026-12-13T06:00:00.000Z',
+        items: [expect.objectContaining({ implementation_id: 'channel-matrix', description: 'Matrix 渠道', experimental: false })],
+      },
+    })
+
+    refresh.mockRejectedValueOnce(new Error('raw-internal-registry-leak /tmp/secret'))
+    const errRes = await request('/api/channel-plugins/refresh-catalog', 'POST', 'admin', {})
+    expect(errRes.status).toBe(503)
+    expect(errRes.body.code).toBe('CHANNEL_REGISTRY_REFRESH_FAILED')
+    expect(errRes.body.error).not.toContain('raw-internal-registry-leak')
+    refresh.mockRestore()
+  })
 })

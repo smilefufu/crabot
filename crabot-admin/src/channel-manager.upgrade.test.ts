@@ -497,4 +497,246 @@ describe('ChannelManager independent upgrade and rollback', () => {
     await expect(manager.rollbackPlugin('channel-feishu')).rejects.toMatchObject({ code: 'CHANNEL_UPGRADE_FAILED' })
     expect(manager.getStartupError('fs-main')).toContain('重启失败')
   })
+
+  it('discovers matrix via signed @crabot/channel-registry, enforces revoked_versions, and degrades gracefully on checkPluginUpdates', async () => {
+    // @ts-expect-error ESM release helper script
+    const { generateRegistryKeys, packRegistry } = await import('../../scripts/pack-channel-registry.mjs')
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'channel-registry-mgr-'))
+    const work = await fs.mkdtemp(path.join(os.tmpdir(), 'channel-registry-work-'))
+    roots.push(root, work)
+
+    const generated = await generateRegistryKeys({ outDir: path.join(work, 'keys') })
+    const publicKeys = {
+      'key-2026-primary': generated.keys['key-2026-primary'].publicKeyPem,
+      'key-2026-backup': generated.keys['key-2026-backup'].publicKeyPem,
+    }
+
+    const packSignedRegistry = async (serial: number, ver: string, revoked: Record<string, string[]> = {}) => {
+      const input = path.join(work, `manifest-${serial}.json`)
+      await fs.writeFile(input, JSON.stringify({
+        schema_version: 1,
+        serial,
+        published_at: '2026-12-13T00:00:00.000Z',
+        revoked_key_ids: [],
+        revoked_versions: revoked,
+        channels: [
+          {
+            implementation_id: 'channel-feishu',
+            platform: 'feishu',
+            name: '飞书 / Lark',
+            package_name: 'crabot-channel-feishu',
+            baseline_version: '0.1.1',
+            compatible_range: '>=0.1.1 <0.2.0',
+            host_api: 1,
+            description: '飞书协作通道',
+            experimental: false,
+          },
+          {
+            implementation_id: 'channel-matrix',
+            platform: 'matrix',
+            name: 'Matrix',
+            package_name: 'crabot-channel-matrix',
+            baseline_version: '0.1.0',
+            compatible_range: '>=0.1.0 <0.2.0',
+            host_api: 1,
+            description: '私有化 Matrix 协作渠道',
+            experimental: false,
+          },
+        ],
+      }), 'utf8')
+      const summary = await packRegistry({
+        inputPath: input,
+        keyId: 'key-2026-primary',
+        privateKeyPath: generated.keys['key-2026-primary'].privateKeyPath,
+        version: ver,
+        outDir: path.join(work, 'out'),
+      })
+      return { summary, tgz: await fs.readFile(summary.path) }
+    }
+
+    let registryRelease = await packSignedRegistry(1, '0.1.0')
+    let registryAvailable = true
+    let matrixVersions = ['0.1.0', '0.1.2']
+    const mm = createSimulatedMm()
+
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (url.includes('%40crabot%2Fchannel-registry')) {
+        if (!registryAvailable) throw new Error('registry offline')
+        const tgzUrl = `https://cdn.npmmirror.com/@crabot/channel-registry/-/channel-registry-${registryRelease.summary.version}.tgz`
+        return {
+          ok: true,
+          status: 200,
+          url,
+          json: async () => ({
+            versions: {
+              [registryRelease.summary.version]: {
+                crabot: { registry_schema: 1 },
+                dist: { tarball: tgzUrl, integrity: registryRelease.summary.integrity },
+              },
+            },
+          }),
+        }
+      }
+      if (url.includes('cdn.npmmirror.com/@crabot/channel-registry')) {
+        return {
+          ok: true,
+          status: 200,
+          url,
+          arrayBuffer: async () => registryRelease.tgz.buffer.slice(
+            registryRelease.tgz.byteOffset,
+            registryRelease.tgz.byteOffset + registryRelease.tgz.byteLength,
+          ),
+        }
+      }
+      const pkg = decodeURIComponent(url.replace(`${CHANNEL_NPM_REGISTRY}/`, ''))
+      if (pkg === 'crabot-channel-matrix') {
+        return { ok: true, status: 200, url, json: async () => createPackument(matrixVersions) }
+      }
+      return { ok: true, status: 200, url, json: async () => createPackument(pkg === 'crabot-channel-feishu' ? ['0.1.1'] : ['0.1.3']) }
+    })
+
+    const execute = vi.fn(async (_cmd: string, args: string[]) => {
+      const stage = args[args.indexOf('--prefix') + 1]
+      const spec = args.at(-1)!
+      const at = spec.lastIndexOf('@')
+      const pkgName = spec.slice(0, at)
+      const version = spec.slice(at + 1)
+      await writeSyntheticStage(stage, { name: pkgName, version, hostApi: 1 })
+      await fs.writeFile(path.join(stage, 'package-lock.json'), JSON.stringify({ packages: {} }))
+      return { stdout: '', stderr: '' }
+    })
+
+    const manager = new ChannelManager(root, mm.rpc as any, {
+      fetch: fetchMock as any,
+      execute: execute as any,
+      registryPublicKeys: publicKeys,
+      pollIntervalMs: 5,
+    })
+    await manager.initialize()
+
+    expect((await manager.listPlugins()).items.some(i => i.implementation_id === 'channel-matrix')).toBe(false)
+    const refreshed = await manager.refreshCatalog()
+    expect(refreshed.registry_serial).toBe(1)
+    expect(refreshed.items.find(i => i.implementation_id === 'channel-matrix')).toMatchObject({
+      package_name: 'crabot-channel-matrix',
+      description: '私有化 Matrix 协作渠道',
+      experimental: false,
+    })
+
+    const installed = await manager.installPlugin('channel-matrix')
+    expect(installed.version).toBe('0.1.2')
+
+    // Upgrade to 0.1.3 skipping revoked 0.1.4; revoke 0.1.2 as well so rollback is unavailable
+    matrixVersions = ['0.1.0', '0.1.2', '0.1.3', '0.1.4']
+    registryRelease = await packSignedRegistry(2, '0.1.1', { 'crabot-channel-matrix': ['0.1.2', '0.1.4'] })
+    const checked = await manager.checkPluginUpdates()
+    expect(checked.registry_refresh_error).toBeUndefined()
+    expect(checked.items.find(i => i.implementation_id === 'channel-matrix')).toMatchObject({
+      latest_compatible_version: '0.1.3',
+    })
+
+    // Re-install/upgrade skipping revoked 0.1.2 & 0.1.4
+    registryRelease = await packSignedRegistry(3, '0.1.2', { 'crabot-channel-matrix': ['0.1.4'] })
+    await manager.refreshCatalog()
+    const upgraded = await manager.upgradePlugin('channel-matrix')
+    expect(upgraded.implementation.version).toBe('0.1.3')
+
+    registryRelease = await packSignedRegistry(4, '0.1.3', { 'crabot-channel-matrix': ['0.1.2', '0.1.4'] })
+    await manager.refreshCatalog()
+    await expect(manager.rollbackPlugin('channel-matrix')).rejects.toMatchObject({ code: 'CHANNEL_ROLLBACK_UNAVAILABLE' })
+
+    // Graceful degradation when registry fetch fails during checkPluginUpdates()
+    registryAvailable = false
+    const degraded = await manager.checkPluginUpdates()
+    expect(degraded.registry_refresh_error).toContain('刷新官方渠道目录失败')
+    expect(degraded.items.find(i => i.implementation_id === 'channel-matrix')?.installed_version).toBe('0.1.3')
+  })
+
+  it('persists 0o600 local configs and generically syncs x-runtime-path updates while preserving masked secrets', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'channel-generic-config-'))
+    roots.push(root)
+    let runtimeState = {
+      platform: 'matrix',
+      credentials: { homeserver_url: 'https://im.example.com', as_token: '***', bot_user_id: '@bot:im.example.com' },
+      group: { only_respond_to_mentions: true },
+      cache: { max_days: 30 },
+    }
+    const mm = createSimulatedMm()
+    mm.rpc.resolve = vi.fn(async (query: any) => [{ module_id: query.module_id, port: 19901 }])
+    mm.rpc.call = vi.fn(async (_port: number, method: string, params: any) => {
+      if (method === 'update_config') {
+        if (params.config.group?.only_respond_to_mentions !== undefined) {
+          runtimeState = { ...runtimeState, group: { only_respond_to_mentions: params.config.group.only_respond_to_mentions } }
+        }
+        if (params.config.cache?.max_days !== undefined) {
+          runtimeState = { ...runtimeState, cache: { max_days: params.config.cache.max_days } }
+        }
+        if (params.config.credentials?.homeserver_url) {
+          runtimeState = { ...runtimeState, credentials: { ...runtimeState.credentials, homeserver_url: params.config.credentials.homeserver_url } }
+        }
+        return { config: runtimeState, requires_restart: Boolean(params.config.credentials) }
+      }
+      return {}
+    })
+
+    const pkgDir = path.join(root, 'channel-packages/crabot-channel-telegram/0.1.3/node_modules/crabot-channel-telegram')
+    await fs.mkdir(path.join(pkgDir, 'dist'), { recursive: true })
+    await fs.writeFile(path.join(pkgDir, 'package.json'), JSON.stringify({ name: 'crabot-channel-telegram', version: '0.1.3', main: 'dist/main.js', crabot: { host_api: 1 } }))
+    await fs.writeFile(path.join(pkgDir, 'dist/main.js'), 'exports.apply=()=>{};exports.createConfig=()=>({})')
+    await fs.writeFile(path.join(pkgDir, 'crabot-module.yaml'), `module_id: channel-telegram
+config_schema:
+  type: object
+  properties:
+    TELEGRAM_BOT_TOKEN:
+      type: string
+      format: password
+      x-runtime-path: credentials.as_token
+    TELEGRAM_HOMESERVER:
+      type: string
+      x-runtime-path: credentials.homeserver_url
+    TELEGRAM_ONLY_MENTION:
+      type: string
+      x-runtime-path: group.only_respond_to_mentions
+    TELEGRAM_CACHE_DAYS:
+      type: string
+      x-runtime-path: cache.max_days
+`)
+    await fs.writeFile(path.join(root, 'channel-packages/crabot-channel-telegram/0.1.3/installation.json'), JSON.stringify({ name: 'crabot-channel-telegram', version: '0.1.3' }))
+
+    const manager = new ChannelManager(root, mm.rpc as any)
+    await manager.initialize()
+    await manager.createInstance({
+      implementation_id: 'channel-telegram',
+      name: 'tg-1',
+      auto_start: false,
+      env: { TELEGRAM_BOT_TOKEN: 'real-secret-token', TELEGRAM_HOMESERVER: 'https://im.example.com' },
+    })
+    if (process.platform !== 'win32') {
+      const mode = (await fs.stat(path.join(root, 'channel-configs/tg-1.json'))).mode & 0o777
+      expect(mode).toBe(0o600)
+    }
+
+    // Masked '***' does NOT overwrite existing secret, while non-password and new secrets sync back
+    await manager.updateConfig({
+      instance_id: 'tg-1',
+      config: {
+        credentials: { as_token: '***', homeserver_url: 'https://im2.example.com' },
+        group: { only_respond_to_mentions: false },
+        cache: { max_days: 14 },
+      },
+    })
+    expect(await manager.loadLocalConfig('tg-1')).toEqual({
+      TELEGRAM_BOT_TOKEN: 'real-secret-token',
+      TELEGRAM_HOMESERVER: 'https://im2.example.com',
+      TELEGRAM_ONLY_MENTION: 'false',
+      TELEGRAM_CACHE_DAYS: '14',
+    })
+
+    await manager.updateConfig({
+      instance_id: 'tg-1',
+      config: { credentials: { as_token: 'rotated-secret' } },
+    })
+    expect((await manager.loadLocalConfig('tg-1'))?.TELEGRAM_BOT_TOKEN).toBe('rotated-secret')
+  })
 })
