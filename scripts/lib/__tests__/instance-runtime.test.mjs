@@ -221,11 +221,15 @@ test('a stale creator PID cannot adopt a process born before the current control
   const ended = once(unrelated, 'exit')
   t.after(async () => { if (unrelated.exitCode === null && unrelated.signalCode === null) unrelated.kill('SIGKILL'); await ended })
   await once(unrelated, 'message')
-  const inspect = identity.inspectProcess, list = identity.listProcessIds, original = inspect(unrelated.pid)
+  const inspect = identity.inspectProcess, list = identity.listProcessIds
+  const children = identity.listChildProcessIds, original = inspect(unrelated.pid)
   await pause(25)
   const f = await fixture(t)
   let stopping = false, adopted = false, invalidBirth = false
+  // The stop path asks the OS for the children of each owned process first
+  // (PR #253); the forged parent only matters once the pid is observed that way.
   identity.listProcessIds = () => [unrelated.pid]
+  identity.listChildProcessIds = pid => pid === f.record.controller.pid ? [unrelated.pid] : []
   identity.inspectProcess = pid => {
     if (pid !== unrelated.pid) return inspect(pid)
     if (stopping) { adopted = true; throw new Error('unrelated older process was adopted into the stop set') }
@@ -244,7 +248,7 @@ test('a stale creator PID cannot adopt a process born before the current control
     assert.equal(identity.sameProcess(original, inspect(unrelated.pid)), true)
     assert.equal(readInstanceRuntime(f.data), null)
     assert.equal(readFileSync(f.marker, 'utf8'), 'graceful')
-  } finally { identity.inspectProcess = inspect; identity.listProcessIds = list }
+  } finally { identity.inspectProcess = inspect; identity.listProcessIds = list; identity.listChildProcessIds = children }
 })
 
 for (let iteration = 0; iteration < 8; iteration++) test('Windows repeated Unicode-path registration retains exact parent identity through delayed startup: ' + (iteration + 1), { skip: process.platform !== 'win32', timeout: 30000 }, async t => {
