@@ -60,7 +60,8 @@ const notReady = (): never => { throw new ExecutionControlError('NOT_READY') }
 export class ExecutionPoolPriorBootInstanceRecovery {
   private readonly config: Configuration
   constructor(configuration: Configuration, private readonly dependencies: Dependencies) {
-    this.config = { ...structuredClone(configuration), profile_bytes: Buffer.from(configuration.profile_bytes) }
+    const {historicalNode,...data}=configuration
+    this.config = { ...structuredClone(data), profile_bytes: Buffer.from(data.profile_bytes),historicalNode }
   }
 
   async recover(uid: number, assertRequest: () => void): Promise<ExecutionInstanceRecovered> {

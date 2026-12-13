@@ -184,6 +184,14 @@ function recoveryFixture(){
 }
 
 describe.skipIf(!process.getuid)('pool recovery owner with real SQL, journal, backend lifecycle and memory publication; Native/provenance explicitly injected',()=>{
+  it('retains the live historical-node verifier while cloning only recovery data',async()=>{
+    const f=recoveryFixture(),historicalNode=vi.fn(()=>node)
+    const recovery=new ExecutionPoolPriorBootInstanceRecovery({...f.config,historicalNode},f.dependencies)
+    const result=await recovery.recover(f.source.uid,f.current)
+    expect(result.settled).toBe(true)
+    expect(historicalNode).toHaveBeenCalled()
+    expect(f.dependencies.complete).toHaveBeenCalledOnce()
+  })
   it('settles the complete original graph once, preserving sibling rows, fixed B and new physical stock',async()=>{
     const f=recoveryFixture(),sibling=f.store.list('pool_lease').filter(row=>row.uid!==f.source.uid),stock=f.store.list('pool_slot'),before=f.memory.ledger.used()
     const result=await f.open().recover(f.source.uid,f.current)
