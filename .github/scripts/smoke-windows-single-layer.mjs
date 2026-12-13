@@ -23,7 +23,7 @@ try {
   await verifyDesktopPrograms(path.join(target, 'program/core'), gui, record)
   for (const absent of ['data', 'desktop-installation.json', 'current-release.json', 'CrabotInstaller.exe', 'resources/offline']) await assert.rejects(fs.lstat(path.join(target, absent)), { code: 'ENOENT' })
   const verifyShortcut = path.join(root, 'verify-shortcuts.ps1')
-  await fs.writeFile(verifyShortcut, `$s=New-Object -ComObject WScript.Shell; foreach($k in @('Programs','Desktop')){$p=Join-Path ([Environment]::GetFolderPath($k)) 'Crabot.lnk'; if(!(Test-Path -LiteralPath $p)){throw "Missing $k shortcut: $p"}; if($s.CreateShortcut($p).TargetPath -ne $env:CRABOT_EXPECTED_GUI){throw "Unexpected $k shortcut target"}}`)
+  await fs.writeFile(verifyShortcut, `$s=New-Object -ComObject WScript.Shell; foreach($k in @('Programs','Desktop')){$p=Join-Path ([Environment]::GetFolderPath($k)) 'Crabot.lnk'; if(!(Test-Path -LiteralPath $p)){throw "Missing $k shortcut: $p"}; if($s.CreateShortcut($p).TargetPath -ne $env:CRABOT_EXPECTED_GUI){throw "Unexpected $k shortcut target: '"+$s.CreateShortcut($p).TargetPath+"' expected '"+$env:CRABOT_EXPECTED_GUI+"'"}}`)
   await execute(path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'), ['-NoProfile', '-NonInteractive', '-File', verifyShortcut], { env: { ...process.env, CRABOT_EXPECTED_GUI: path.join(gui, 'Crabot.exe') }, timeout: 30000 })
   console.log('CRABOT_WINDOWS_SINGLE_LAYER ' + JSON.stringify({ exact_exe: true, full_gui_and_core_inventory: true, desktop_and_start_menu_shortcuts: true, elapsed_ms: Date.now() - started, data_initialized: false, second_installer: false, gui_or_core_started: false }))
 } catch (error) { failure = error; throw error } finally {
