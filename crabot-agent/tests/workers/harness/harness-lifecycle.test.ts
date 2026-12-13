@@ -1,4 +1,5 @@
 import { BUILTIN_WORKER_PERMISSIONS } from '../../../src/workers/builtin/runtime.js'
+import * as executionProtection from '../../../src/engine/execution-protection.js'
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { promises as fs } from 'fs'
 import { tmpdir } from 'os'
@@ -366,6 +367,25 @@ afterEach(async () => {
 })
 
 describe('WorkerHarness.executionStatus', () => {
+  it.each(['codex','claude-code','builtin'] as const)('system legacy stop does not use %s adapter exit as external tree proof',async impl=>{
+    const mode=vi.spyOn(executionProtection,'requiresManagedSystemExecution').mockReturnValue(false)
+    try {
+      const {harness,fake}=await makeHarness({implId:impl})
+      const worker=await harness.spawnWorker(spawnParams({impl,principal_permissions:{...BUILTIN_WORKER_PERMISSIONS,
+        storage:{scope:'all',access:'readwrite'}}}))
+      mode.mockReturnValue(true)
+      const operation=await harness.requestWorkerStop(worker.worker_id)
+      const [after]=await harness.listWorkers(worker.manager_key)
+      expect(fake.killCalls).toHaveLength(1)
+      expect(operation.status).toBe(impl==='builtin'?'succeeded':'unknown')
+      expect(after.task.status).toBe(impl==='builtin'?'closed':'halted')
+      if(impl!=='builtin'){
+        expect(after.task.halt?.stop_unverified).toBe(true)
+        expect(operation.detail).toContain('管理员')
+      }
+    } finally {mode.mockRestore()}
+  })
+
   it('已结束控制操作的持久回执尚未消费时仍不得跳过', async () => {
     const { harness, workersDir } = await makeHarness({}, {
       hasPendingWorkerNotification: async () => false,

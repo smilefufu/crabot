@@ -6858,6 +6858,12 @@ export class WorkerHarness {
       return this.settleControlOperation(current, 'unknown', error instanceof Error ? error.message : String(error))
     }
     if (operation.kind === 'stop' && this.workspaceRelocationStopWorkers.has(operation.worker_id)) return current
+    if (operation.kind === 'stop' && found?.worker.incarnations.some(item => isExecutableIncarnation(item)
+      && (item.incarnation_id === operation.incarnation_id || item.forked_from !== undefined)
+      && externalExecutionRestriction(item.impl))) {
+      return this.settleControlOperation(current, 'unknown',
+        '原外部执行整树退出尚未核实；适配器退出不能作为原 Root 工作域证明。请管理员核对原域退出和额度归还；旧无保护首次接入须沿原转换作业完成开机换代，未自动恢复或重做任务。')
+    }
     // `cancelAfterVerifiedStop` / `supersedeAfterVerifiedStop` writes ledger truth before the
     // operation becomes succeeded, so restart reconciliation can complete either boundary.
     if (operation.kind === 'stop' && !handoffSupersede && found?.worker.task.status === 'closed') {
