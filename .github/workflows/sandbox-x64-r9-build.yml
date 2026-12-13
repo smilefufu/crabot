@@ -3,6 +3,13 @@ on:
   push:
     branches:
       - test/sandbox-x64-r9-20261214
+    paths:
+      - .github/qualification/crabot-r9-source.bundle
+      - .github/scripts/sandbox-x64-public-build.py
+      - .github/scripts/sandbox-x64-reuse-public-scrapling.py
+      - .github/scripts/sandbox-x64-current-capacity.json
+      - .github/scripts/sandbox-x64-r9-source.json
+      - .github/scripts/sandbox-x64-restore-source.py
 permissions:
   contents: read
 jobs:
