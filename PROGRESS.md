@@ -261,7 +261,7 @@
 - 回收源码 `4bd1a37c` 已保存，main 13 提交合入 `accf6405`；CLI／Desktop 构建、Shared 403／Client 40 通过。Core 全量 fork 152 文件／3533 项通过、17 跳过；pool boot 默认线程退出崩溃而 fork 正常退出。三个 Node 原失败用例独立复验 3／3；混用运行器、缺正式 Python 与 Electron 边界夹具失败分开记账，未宣称所有模块全量通过。
 - P129 第二轮消费后误判 cleanup_unknown 已以 `6518d88c` 修复，117 项及构建通过。P129r2 新正式包全量独立核验、188.011 秒初装、51.413 秒双冷建、七轮 14 次真实 Git／独立 committed 投递与 14 次 Root ACK 回收通过，跨 UID 原位复用；5.221 秒 stop 全 C／租约／域零，重复 stop／47.385 秒再启与新 Git 通过。原夹具最后 ready 收401、正常重登后才首次发第七轮，原失败保留。原资源池升级在目标 state 拒绝；确认丢失、同 boot 原意图恢复、断电后结算与新增 Git 已取得结果；共享池升级已补接线、仍待不同发行解释器路径和新正式包全链。200及其它平台保持待验，不以初装替代升级。重复包及可重建旧程序回收约9.1 GiB客体空间，原包、账本、失败及home保留。[实测与边界](crabot-docs/research/2026-12-13-system-domain-record-metadata-components.md#p129r2-正常链路七轮实测)。
 
-- 共享池升级：原收据保留、逐账号真实 SQL CAS／同原作业提交丢确认续办、旧库存与当前运行权限分开核、首次与再次新版内核启动接线已实现；11 文件最新265项及 Node 68项／Core构建通过。只读实机查明旧 Core birth 仍含旧发行 Node 路径，需补不同路径回归后封正式包；尚未宣称升级通过。旧快照仅清可重建 overlay2，客体实测再释放8,568,152,064字节，原账本／卷／失败材料／安装保留。[证据与剩余阻断](crabot-docs/research/2026-12-13-linux-pool-upgrade-component-qualification.md)。
+- 共享池升级：原收据保留、逐账号真实 SQL CAS／同原作业提交丢确认续办、旧库存与当前运行权限分开核、首次与再次新版内核启动接线已实现；11 文件最新265项及 Node 68项／Core构建通过。只读实机查明旧 Core birth 仍含旧发行 Node 路径；不同路径已先红后绿修复，限于原私有旧 kernel 记录，当前运行身份不放宽。新增受影响6文件最新198项／Core与Agent构建通过，待新正式包全链，尚未宣称升级通过。旧快照仅清可重建 overlay2，客体实测再释放8,568,152,064字节，原账本／卷／失败材料／安装保留。[证据与剩余阻断](crabot-docs/research/2026-12-13-linux-pool-upgrade-component-qualification.md)。
 
 | 交付范围 | 当前已验证 | 剩余验收／阻断 |
 | --- | --- | --- |

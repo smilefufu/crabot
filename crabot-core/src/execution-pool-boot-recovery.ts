@@ -146,7 +146,7 @@ export class ExecutionPoolBootRecovery {
     const provision = store.read('provision', id)
     if (!provision?.pool_prior_boot_settlement) return null
     const journal = new ExecutionPoolPriorBootSettlementJournal(path.join(this.directory,'pool-prior-boot-instances'),provision.uid,
-      this.input.node,this.helper,this.input.assertOwner)
+      this.input.node,this.helper,this.input.assertOwner,this.historicalNode)
     return readExecutionPoolPriorBootRetainedSettlement(store,retained,journal,this.input.context.binding,digest(this.input.profile))
   }
   private confirmRetained(store: ExecutionPlatformState, journal: ExecutionPoolBootSlotJournal): void {
@@ -158,8 +158,10 @@ export class ExecutionPoolBootRecovery {
   private slotJournal(row: LinuxExecutionPoolPreparationRecord['slots'][number], store: ExecutionPlatformState) {
     return new ExecutionPoolBootSlotJournal(path.join(this.directory,'pool-boot-slots','slot-'+row.slot.baseline.baseline_id+'.json'),row.slot,
       this.input.context,this.initial,this.input.node,this.helper,this.input.assertOwner,
-      (retained,proof)=>this.settlement(store,retained)===proof)
+      (retained,proof)=>this.settlement(store,retained)===proof,this.historicalNode)
   }
+  private readonly historicalNode=(source:Parameters<ExecutionPoolGeneration['historicalNode']>[1])=>
+    this.input.generation?.historicalNode(this.input.node,source)??this.input.node
   private source(store: ExecutionPlatformState, row: LinuxExecutionPoolPreparationRecord['slots'][number], journal: ExecutionPoolBootSlotJournal | null) {
     this.available(store)
     if (journal) this.confirmRetained(store,journal)
@@ -306,7 +308,7 @@ export class ExecutionPoolBootRecovery {
       completeSettlement:(store:ExecutionPlatformState,source:ExecutionPoolInstancePriorBootSource,proof:ExecutionPoolInstancePriorBootSettlement)=>{
         this.available(store);read()
         const journal=new ExecutionPoolPriorBootSettlementJournal(path.join(this.directory,'pool-prior-boot-instances'),source.uid,
-          this.input.node,this.helper,this.input.assertOwner)
+          this.input.node,this.helper,this.input.assertOwner,this.historicalNode)
         const completed=readExecutionPoolPriorBootCompletion(store,source.uid,source.instance.instance_id,journal,digest(this.input.profile))
         if(!completed||!isDeepStrictEqual(completed.source,source)||!isDeepStrictEqual(completed.proof,proof)
           ||proof.binding.core_id!==this.input.context.binding.core_id||proof.binding.profile_sha256!==this.input.context.binding.profile_sha256)return unknown()

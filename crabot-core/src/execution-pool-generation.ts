@@ -1,13 +1,13 @@
 import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import { ExecutionControlError } from './execution-control-protocol.js'
+import { ExecutionControlError,controlUuid } from './execution-control-protocol.js'
 import { ExecutionPlatformInstallJournal, executionInstallFile, assertExecutionInstallBinding,
   parseExecutionPlatformInstallRecord, type ExecutionInstallBinding, type ExecutionInstallFacts,
   type ExecutionPlatformInstallRecord } from './execution-platform-install.js'
 import { activeExecutionPlatformInstall, ExecutionPlatformUpgradeJournal, executionPlatformUpgradeFile } from './execution-platform-upgrade.js'
 import type { LinuxExecutionPoolPreparationRecord } from './execution-slot-pool-preparation-types.js'
-import type { ExecutionPoolBootPlatformRecord } from './execution-pool-boot-types.js'
+import type { ExecutionPoolBootPlatformRecord,ExecutionPoolBootSlotSource } from './execution-pool-boot-types.js'
 
 type Reader={read():ExecutionPlatformInstallRecord|null}
 export type ExecutionPoolGeneration=ReturnType<typeof executionPoolGeneration>
@@ -50,7 +50,19 @@ export function executionPoolGeneration(initial:Reader,effective:Reader,expected
     }
     own();return true
   }
-  return {assertPreparation,assertRecord,assertContext:(preparation:LinuxExecutionPoolPreparationRecord,target:ExecutionInstallBinding):true=>{
+  return {assertPreparation,assertRecord,historicalNode:(node:string,source:ExecutionPoolBootSlotSource):string=>{
+    own()
+    const executable=source.core?.birth?.controller?.executable
+    if(executable===undefined||executable===node)return node
+    // Private old-kernel metadata only. This path is never returned to a launcher or a live SQL Core reader.
+    const layout=node.match(/^(\/.+\/releases\/)[a-f0-9]{64}(\/\.product-runtime\/node\/bin\/node)$/)
+    if(!layout||path.normalize(node)!==node||/[\0\r\n]/.test(node)
+      ||!controlUuid(source.slot?.identity?.boot_id)||source.slot.identity.boot_id===binding.boot_id
+      ||typeof executable!=='string'||!executable.startsWith(layout[1])||!executable.endsWith(layout[2]))invalid()
+    const release=executable.slice(layout[1].length,-layout[2].length)
+    if(!/^[a-f0-9]{64}$/.test(release)||!changed&&release!==current.binding.core_id)invalid()
+    return executable
+  },assertContext:(preparation:LinuxExecutionPoolPreparationRecord,target:ExecutionInstallBinding):true=>{
     assertPreparation(preparation);assertExecutionInstallBinding(target)
     if(!isDeepStrictEqual(target,binding))invalid()
     return true

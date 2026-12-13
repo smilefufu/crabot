@@ -12,7 +12,7 @@ import { executionPoolBootExitScope } from './execution-pool-boot-native-exit.js
 import { SqliteExecutionResourceLedger } from './sqlite-execution-resource-ledger.js'
 import { stageExecutionControlPoolCore } from './execution-control-pool-core-state.js'
 import { stageExecutionWorkPoolDomain } from './execution-work-pool-domain-state.js'
-import { ExecutionPlatformBootJournal, prepareExecutionBoot, type ExecutionBootContext } from './execution-platform-boot.js'
+import { ExecutionPlatformBootJournal, prepareExecutionBoot, executionBootSteps,type ExecutionBootContext } from './execution-platform-boot.js'
 import { ExecutionPlatformInstallJournal, executionInstallSteps } from './execution-platform-install.js'
 import type { LinuxExecutionInstalledProfile } from './execution-installed-profile.js'
 import * as poolSlice from './execution-installed-pool-slice.js'
@@ -23,6 +23,8 @@ import { executionPoolPriorBootSettlementChanges } from './execution-pool-prior-
 import { executionPoolGeneration } from './execution-pool-generation.js'
 import { readExecutionPoolUpgradeLedger,rebindExecutionPoolUpgradeLedger } from './execution-platform-pool-upgrade.js'
 import type { ExecutionPlatformInstallRecord } from './execution-platform-install.js'
+import { readExecutionPoolStock } from './execution-pool-stock.js'
+import { copyExecutionPoolBootSource } from './execution-pool-boot-source.js'
 
 // Real original preparation, bounded job and per-slot records, SQLite and resource ledger.
 // Native effects and workspace/NSS observation are explicit seams; no business or actual C return.
@@ -112,6 +114,38 @@ async function fixture(){
 }
 
 describe.skipIf(!process.getuid)('pool-only shared boot producer with actual SQL and explicit Native/workspace seams',()=>{
+  it('reads the exact private old-kernel Core birth after the selected release changes its Node path',async()=>{
+    const f=await fixture(),oldNode='/opt/crabot/releases/'+'a'.repeat(64)+'/.product-runtime/node/bin/node',nextNode='/opt/crabot/releases/'+'c'.repeat(64)+'/.product-runtime/node/bin/node'
+    f.input.node=oldNode;const book=f.hold(true),slot=f.slots[0],lease=book.snapshot().leases.find(row=>row.kind==='control')!
+    if(lease.kind!=='control')throw Error('fixture control')
+    const original=f.store.read('core',slot.baseline.baseline_id)!,parent={...slot.parent,memory_bytes:slot.baseline.resources.memory_bytes+slot.baseline.commitment_resources.memory_bytes,
+      pids:slot.baseline.resources.pids+slot.baseline.commitment_resources.pids}
+    const limits={memory_bytes:parent.memory_bytes,pids:parent.pids,nano_cpus:parent.nano_cpus},unit='crabot-core-'+lease.startup_id.replace(/-/g,'')+'.service'
+    f.store.commit([{kind:'core',key:original.baseline_id,before:original,after:{...original,phase:'running',launch:{startup_id:lease.startup_id,unit,parent,parent_identity:slot.identity,limits},
+      birth:{instance_id:lease.instance_id,uid:lease.uid,startup_id:lease.startup_id,unit,cgroup_path:parent.cgroup_path+'/'+unit,identity:{...slot.identity,cgroup_inode:'991'},limits,
+        controller:{pid:3001,parent:1,owner:String(lease.uid),executable:oldNode,started:'original-kernel-start'}}}}])
+    await f.open().restore()
+    const first=JSON.parse(fs.readFileSync(path.join(f.directory,'pool-preparation.json'),'utf8')),hash=(v:unknown)=>createHash('sha256').update(JSON.stringify(v)).digest('hex')
+    const initial:ExecutionPlatformInstallRecord={version:1,operation_id:uuid(810),binding:first.binding,phase:'prepared',
+      steps:executionInstallSteps.map(step=>({step,status:'completed',facts:{verified:1}}))}
+    const reader={read:()=>structuredClone(initial)},source=executionPoolGeneration(reader,reader,f.input.context.binding,f.owner)
+    const selected={...f.input.context.binding,core_id:'c'.repeat(64)},effective:ExecutionPlatformInstallRecord={...structuredClone(initial),operation_id:uuid(811),binding:selected}
+    effective.steps.find(row=>row.step==='state')!.facts={verified:1,...source.facts(first,f.record())}
+    // Shared boot completion/selected install are explicit provenance seams; per-slot journals and SQL are real.
+    fs.writeFileSync(path.join(f.directory,'boot-recovery.json'),JSON.stringify({version:1,initial_install_sha256:hash(initial),previous:null,
+      current:{...f.input.context,phase:'prepared',steps:executionBootSteps.map(step=>({step,status:'completed',facts:{verified:1}}))}})+'\n',{mode:0o600})
+    const generation=executionPoolGeneration(reader,{read:()=>structuredClone(effective)},selected,f.owner),store=new ExecutionPlatformState(f.directory,f.p.state_limits,f.owner,true)
+    stores.push(store);const before=store.list('pool_lease')
+    const stock=readExecutionPoolStock(f.directory,f.p,selected,generation,nextNode,f.owner)
+    expect(stock.inventory(store)).toHaveLength(f.slots.length)
+    const saved=stock.boot!.journal({baseline:slot.baseline,parent:slot.parent}).confirmDurable()!
+    expect(saved.current.source.core!.birth!.controller.executable).toBe(oldNode)
+    expect(saved.retained!.source.core!.birth!.controller.executable).toBe(oldNode)
+    expect(()=>copyExecutionPoolBootSource(saved.current.source,nextNode,stock.boot!.helper)).toThrow('OUTCOME_UNKNOWN')
+    expect(()=>generation.assertContext(first,f.input.context.binding)).toThrow('OUTCOME_UNKNOWN')
+    expect(readExecutionPoolStock(f.directory,f.p,f.input.context.binding,source,nextNode,f.owner).inventory(store)).toHaveLength(f.slots.length)
+    expect(store.list('pool_lease')).toEqual(before);expect(store.list('commitment')).not.toEqual([])
+  })
   it('rebuilds stock on the first new-release kernel boot and the following boot while preserving initial preparation',async()=>{
     const f=await fixture();await f.open().restore()
     const firstFile=path.join(f.directory,'pool-preparation.json'),before=fs.readFileSync(firstFile),preparation=JSON.parse(before.toString())

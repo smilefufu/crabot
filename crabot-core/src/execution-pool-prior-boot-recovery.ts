@@ -32,6 +32,7 @@ interface Configuration {
   profile_bytes: Buffer
   context: ExecutionBootContext
   egressImage: string
+  historicalNode?:(source:ExecutionPoolBootSlotSource)=>string
 }
 interface Dependencies {
   store: ExecutionPlatformState
@@ -216,6 +217,6 @@ export class ExecutionPoolPriorBootInstanceRecovery {
       const fd = fs.openSync(parent, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW)
       try { fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
     }
-    return new ExecutionPoolPriorBootSettlementJournal(c.directory, uid, c.node, c.helper, owner)
+    return new ExecutionPoolPriorBootSettlementJournal(c.directory, uid, c.node, c.helper, owner,c.historicalNode)
   }
 }

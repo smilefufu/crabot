@@ -50,7 +50,8 @@ export class ExecutionPoolBootSlotJournal {
   readonly context: ExecutionBootContext
   constructor(file: string, planned: LinuxExecutionPlannedPoolSlot, target: ExecutionBootContext, readonly initial: string,
     private readonly node: string, private readonly helper: Helper, assertOwner: ()=>void,
-    private readonly qualifySettlement?: (retained: ExecutionPoolBootRetainedSource, proof: string)=>boolean) {
+    private readonly qualifySettlement?: (retained: ExecutionPoolBootRetainedSource, proof: string)=>boolean,
+    private readonly historicalNode?:(source:ExecutionPoolBootSlotSource)=>string) {
     this.planned = copyLinuxExecutionPlannedPoolSlot(planned);this.context = structuredClone(target);context(target)
     if (!sha(initial) || path.basename(file) !== 'slot-'+planned.baseline.baseline_id+'.json') unknown()
     this.storage = new ExecutionPlatformRecordFile(file,262144,assertOwner,value=>this.decode(value),unknown,true)
@@ -61,7 +62,7 @@ export class ExecutionPoolBootSlotJournal {
     if (!closed(value,'context,host_exit,identity,operation_id,phase,predecessor,source') || !controlUuid(value.operation_id)
       || value.operation_id === value.context?.operation_id || !phases.includes(value.phase)) return unknown()
     context(value.context)
-    value.source = copyExecutionPoolBootSource(value.source,this.node,this.helper)
+    value.source = copyExecutionPoolBootSource(value.source,this.historicalNode?.(value.source)??this.node,this.helper)
     value.predecessor = copyLinuxExecutionPoolSlot(value.predecessor)
     if (!isDeepStrictEqual(material(value.source.slot),this.planned) || !isDeepStrictEqual(material(value.predecessor),this.planned)
       || value.source.slot.identity.boot_id === value.context.binding.boot_id || value.predecessor.identity.boot_id === value.context.binding.boot_id) return unknown()
@@ -83,7 +84,7 @@ export class ExecutionPoolBootSlotJournal {
     if (value.retained !== null) {
       const retained = value.retained
       if (!closed(retained,'host_exit,settlement_sha256,source') || retained.settlement_sha256 !== null && !sha(retained.settlement_sha256)) return unknown()
-      retained.source = copyExecutionPoolBootSource(retained.source,this.node,this.helper)
+      retained.source = copyExecutionPoolBootSource(retained.source,this.historicalNode?.(retained.source)??this.node,this.helper)
       if (!held(retained.source) || !isDeepStrictEqual(material(retained.source.slot),this.planned)) return unknown()
       hostExit(retained.host_exit,retained.source)
       if (retained.settlement_sha256 === null && !isDeepStrictEqual(held(retained.source),held(value.current.source))) return unknown()

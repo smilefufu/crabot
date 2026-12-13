@@ -15,6 +15,7 @@ import type { ExecutionPriorBootRemovalTarget } from './execution-prior-boot-rem
 import type { readExecutionPoolPriorBootObjects } from './execution-pool-prior-boot-objects.js'
 import type { ExecutionPoolInstancePriorBootSource, ExecutionPoolInstancePriorBootNativeExit } from './execution-pool-prior-boot-types.js'
 import type { LinuxExecutionResourcePoolSlot } from './execution-control-pool-types.js'
+import type { ExecutionPoolBootSlotSource } from './execution-pool-boot-types.js'
 
 type Objects = Awaited<ReturnType<typeof readExecutionPoolPriorBootObjects>>
 type Helper = Parameters<typeof copyExecutionPoolBootSource>[2]
@@ -115,7 +116,8 @@ function proof(attempt: ExecutionPoolPriorBootSettlementAttempt): ExecutionPoolI
 }
 
 /** Validates saved shape and monotone facts, never grants OS/engine/source or SQL authority. */
-function decodeAttempt(attempt: ExecutionPoolPriorBootSettlementAttempt, uid: number, node: string, helper: Helper): void {
+function decodeAttempt(attempt: ExecutionPoolPriorBootSettlementAttempt, uid: number, node: string, helper: Helper,
+  historicalNode?:(source:ExecutionPoolBootSlotSource)=>string): void {
   keys(attempt, Object.prototype.hasOwnProperty.call(attempt, 'continuation') ? 'continuation,final_native_exit,origin,phase,targets' : 'final_native_exit,origin,phase,targets')
   const origin = attempt.origin, source = origin?.source
   keys(origin, 'binding,boot_operation_id,gid,instance_operation_id,native_exit,objects,operation_id,source,uid')
@@ -131,7 +133,7 @@ function decodeAttempt(attempt: ExecutionPoolPriorBootSettlementAttempt, uid: nu
     || source.provision.instance_id !== source.instance.instance_id || !Array.isArray(source.slots) || !source.slots.length || source.slots.length > 401) return unknown()
   source.slots.forEach((row, index) => {
     keys(row, 'source,stock')
-    const stock = copyLinuxExecutionPoolSlot(row.stock), original = copyExecutionPoolBootSource(row.source, node, helper), lease = original.lease
+    const stock = copyLinuxExecutionPoolSlot(row.stock), original = copyExecutionPoolBootSource(row.source, historicalNode?.(row.source)??node, helper), lease = original.lease
     if (!isDeepStrictEqual(stock, { ...original.slot, identity: stock.identity }) || stock.identity.boot_id !== origin.binding.boot_id
       || original.slot.identity.boot_id === stock.identity.boot_id || index > 0 && source.slots[index - 1].stock.baseline.baseline_id >= stock.baseline.baseline_id
       || lease && (lease.uid !== uid || lease.gid !== origin.gid || lease.binding_sha256 !== source.provision.binding_sha256
@@ -196,13 +198,14 @@ export function executionPoolPriorBootSettlementProof(attempt: ExecutionPoolPrio
 
 export class ExecutionPoolPriorBootSettlementJournal {
   private readonly storage: ExecutionPlatformRecordFile<RecordFile>
-  constructor(directory: string, uid: number, node: string, helper: Helper, assertOwner: () => void) {
+  constructor(directory: string, uid: number, node: string, helper: Helper, assertOwner: () => void,
+    historicalNode?:(source:ExecutionPoolBootSlotSource)=>string) {
     const decode = (value: RecordFile): RecordFile => {
       keys(value, 'current,previous,version')
       if (value.version !== 1 || Buffer.byteLength(JSON.stringify(value) + '\n') > maximum) return unknown()
-      decodeAttempt(value.current, uid, node, helper)
+      decodeAttempt(value.current, uid, node, helper,historicalNode)
       if (value.previous !== null) {
-        decodeAttempt(value.previous, uid, node, helper)
+        decodeAttempt(value.previous, uid, node, helper,historicalNode)
         if (value.previous.phase !== 'committed' || value.previous.origin.operation_id === value.current.origin.operation_id
           || value.previous.origin.source.instance.instance_id !== value.current.origin.source.instance.instance_id
           || !isDeepStrictEqual(value.current.origin.source.provision.pool_prior_boot_settlement, proof(value.previous))) return unknown()

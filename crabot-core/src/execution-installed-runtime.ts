@@ -19,7 +19,7 @@ import { installedExecutionProvisioning } from './execution-installed-provisioni
 import { recoverInstalledExecutionPoolCatalog } from './execution-installed-pool-catalog.js'
 import { installedExecutionPoolAccountWorkspace } from './execution-installed-pool-account-workspace.js'
 import { readExecutionPoolStock } from './execution-pool-stock.js'
-import { readInstalledExecutionPoolGeneration } from './execution-pool-generation.js'
+import { readInstalledExecutionPoolGeneration,type ExecutionPoolGeneration } from './execution-pool-generation.js'
 import { installedBootInstances } from './execution-installed-boot-instances.js'
 import { installedBootPools } from './execution-installed-boot-pools.js'
 import type { ExecutionBootContext } from './execution-platform-boot.js'
@@ -126,10 +126,12 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
       node:programs.node,native}) : undefined
     const store = new ExecutionPlatformState(state, profile.state_limits, assertOwner, true)
     let catalog,poolWorkspaceBoot:ExecutionBootContext|undefined
+    let poolGeneration:ExecutionPoolGeneration|undefined
     try {
       if (pooled) {
         const binding={core_id:input.core_id,profile_sha256:createHash('sha256').update(profileBytes).digest('hex'),boot_id:objects.platform.identity.boot_id}
-        const provenance=readExecutionPoolStock(state,profile,binding,readInstalledExecutionPoolGeneration(state,binding,assertOwner),programs.node,assertOwner)
+        poolGeneration=readInstalledExecutionPoolGeneration(state,binding,assertOwner)
+        const provenance=readExecutionPoolStock(state,profile,binding,poolGeneration,programs.node,assertOwner)
         if(input.boot&&!isDeepStrictEqual(provenance.boot?.context,input.boot))return invalid()
         poolWorkspaceBoot=provenance.boot?.context
         catalog=recoverInstalledExecutionPoolCatalog(provenance.journal,store,registry.read(),profile,objects,binding.boot_id,provenance.boot)
@@ -198,7 +200,8 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
       const priorBootRecovery: Dependencies['priorBootRecovery'] = !pooled && recoveryMaterial ? {
         ...recoveryMaterial, profile, sourceReceipt: (plan, original) => provisioning!.boot.source(plan, original),
       } : undefined
-      const poolPriorBootRecovery: Dependencies['poolPriorBootRecovery'] = pooled ? recoveryMaterial : undefined
+      const poolPriorBootRecovery: Dependencies['poolPriorBootRecovery'] = pooled&&recoveryMaterial ? {...recoveryMaterial,
+        historicalNode:source=>poolGeneration!.historicalNode(programs.node,source)} : undefined
       const services = await createLinuxExecutionServices({ state, plans: state + '/plans', boot_id: objects.platform.identity.boot_id,
         deployment_mode: input.deployment_mode,
         programs, capacity: profile.capacity, instance_limits: catalog.instance_limits, baselines: catalog.baselines,

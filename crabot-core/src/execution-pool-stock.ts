@@ -53,7 +53,7 @@ export function readExecutionPoolStock(directory:string,profile:LinuxExecutionIn
     budget:profile.helper_budget,slots_max_bytes:profile.slots_max_bytes}
   const boot=stock?{context:stock.current.context,node,helper,assertPrepared:current,
     journal:(slot:LinuxExecutionPlannedPoolSlot)=>new ExecutionPoolBootSlotJournal(path.join(directory,'pool-boot-slots/slot-'+slot.baseline.baseline_id+'.json'),
-      slot,stock.current.context,initial,node,helper,assertOwner)}:undefined
+      slot,stock.current.context,initial,node,helper,assertOwner,undefined,source=>generation.historicalNode(node,source))}:undefined
   const inventory=(store:ExecutionPlatformState)=>{
     current()
     return boot?first!.slots.map(row=>readExecutionPoolBootInventory(journal,store,boot.context,boot.journal(row.slot),node,helper,current).slot)

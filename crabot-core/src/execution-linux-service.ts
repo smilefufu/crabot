@@ -103,7 +103,7 @@ interface Dependencies {
   bootRepair?: ReturnType<typeof installedBootInstances.openRepair>
   priorBootRecovery?: Pick<ConstructorParameters<typeof ExecutionPriorBootInstanceRecovery>[0], 'context' | 'profile' | 'egressImage'>
     & Pick<ConstructorParameters<typeof ExecutionPriorBootInstanceRecovery>[1], 'inventory' | 'qualify' | 'sourceReceipt' | 'assertAvailable'>
-  poolPriorBootRecovery?: Pick<ConstructorParameters<typeof ExecutionPoolPriorBootInstanceRecovery>[0], 'context' | 'profile_bytes' | 'egressImage'>
+  poolPriorBootRecovery?: Pick<ConstructorParameters<typeof ExecutionPoolPriorBootInstanceRecovery>[0], 'context' | 'profile_bytes' | 'egressImage' | 'historicalNode'>
     & Pick<ConstructorParameters<typeof ExecutionPoolPriorBootInstanceRecovery>[1], 'inventory' | 'qualify' | 'assertAvailable'>
   coordinateBootAutostart?(targets: () => readonly number[], assertCurrent: () => void,
     run: (targets: readonly number[]) => Promise<void>): Promise<void>
@@ -504,7 +504,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       && ledger instanceof SqliteExecutionResourceLedger && domains instanceof SqliteExecutionDomainRegistry
       ? new ExecutionPoolPriorBootInstanceRecovery({ directory: executionPoolPriorBootSettlementsDirectory, plans: c.plans,
         node: c.programs.node, helper: c.helper, context: d.poolPriorBootRecovery.context,
-        profile_bytes: d.poolPriorBootRecovery.profile_bytes, egressImage: d.poolPriorBootRecovery.egressImage }, {
+        profile_bytes: d.poolPriorBootRecovery.profile_bytes, egressImage: d.poolPriorBootRecovery.egressImage,historicalNode:d.poolPriorBootRecovery.historicalNode }, {
         store, platform, native: d.native, assertOwner, resolve: uid => {
           const plan = d.poolAccounts!.resolve(uid)
           if (!verifyIdentity(plan.account)) throw new ExecutionControlError('NOT_READY')

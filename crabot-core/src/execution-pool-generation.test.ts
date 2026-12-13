@@ -7,6 +7,7 @@ import { executionPoolGeneration,readInstalledExecutionPoolGeneration } from './
 import { executionInstallSteps,executionInstallFile,ExecutionPlatformInstallJournal,type ExecutionInstallBinding,type ExecutionPlatformInstallRecord } from './execution-platform-install.js'
 import type { LinuxExecutionPoolPreparationRecord } from './execution-slot-pool-preparation-types.js'
 import type { ExecutionPoolBootPlatformRecord } from './execution-pool-boot-types.js'
+import type { ExecutionPoolBootSlotSource } from './execution-pool-boot-types.js'
 
 // Generation provenance only. Prepared pool geometry, private readers, actual OS ownership and Native stock are caller seams.
 const uuid=(n:number)=>'92000000-0000-4000-8000-'+String(n).padStart(12,'0'),sha=(x:unknown)=>createHash('sha256').update(JSON.stringify(x)).digest('hex')
@@ -29,6 +30,27 @@ function fixture(){
 }
 
 describe('bounded pool provenance under the existing verified install/handoff chain',()=>{
+  const node=(letter:string)=>'/opt/crabot/releases/'+letter.repeat(64)+'/.product-runtime/node/bin/node'
+  const birth=(executable:string,boot=1)=>({slot:{identity:{boot_id:uuid(boot)}},core:{birth:{controller:{executable}}}}) as ExecutionPoolBootSlotSource
+  it('retains original old-kernel paths only for private historical decoding, including the original source handoff',()=>{
+    const f=fixture();f.advance('b');const generation=f.open()
+    const source=executionPoolGeneration(f.initial,f.initial,release('a',2),f.owner)
+    expect(generation.historicalNode(node('b'),birth(node('a')))).toBe(node('a'))
+    expect(source.historicalNode(node('b'),birth(node('a')))).toBe(node('a'))
+    expect(()=>source.historicalNode(node('b'),birth(node('c')))).toThrow('OUTCOME_UNKNOWN')
+    expect(()=>generation.assertContext(f.preparation,release('a',2))).toThrow('OUTCOME_UNKNOWN')
+  })
+  it.each(['same-boot','other-root','malformed-release','relative-segment','unsealed-current','revoked'] as const)(
+    'refuses historical decoder path substitution: %s',fault=>{
+      const f=fixture();f.advance('b');const generation=f.open();let current=node('b'),source=birth(node('a'))
+      if(fault==='same-boot')source=birth(node('a'),2)
+      if(fault==='other-root')source=birth(node('a').replace('/opt/crabot/','/opt/other/'))
+      if(fault==='malformed-release')source=birth(node('a').replace('a'.repeat(64),'xyz'))
+      if(fault==='relative-segment')source=birth(node('a').replace('/releases/','/releases/../releases/'))
+      if(fault==='unsealed-current')current='/opt/crabot/node'
+      if(fault==='revoked')f.owner.mockImplementation(()=>{throw Error('original writer revoked')})
+      expect(()=>generation.historicalNode(current,source)).toThrow()
+    })
   it.skipIf(!process.getuid)('reads the original install beside the Root state directory, never from a fabricated file inside it',()=>{
     const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'crabot-pool-generation-')))
     try{
