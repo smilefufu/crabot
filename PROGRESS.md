@@ -259,7 +259,7 @@
 - [已确认的实施计划及剩余工作量](crabot-docs/superpowers/plans/2026-12-09-harness-sandbox-approved-followups-implementation.md)记录验收条件、阻断、有效工时及外部等待。此前 254 行历史已[逐字归档](crabot-docs/research/2026-12-10-harness-sandbox-qualification-progress-history.md)，原失败、包／源码摘要、修复来源及边界保留。新独立优化记 follow-up；**完整所需链路通过前不提产品 PR**。
 
 - 回收源码 `4bd1a37c` 已保存，main 13 提交合入 `accf6405`；CLI／Desktop 构建、Shared 403／Client 40 通过。Core 全量 fork 152 文件／3533 项通过、17 跳过；pool boot 默认线程退出崩溃而 fork 正常退出。三个 Node 原失败用例独立复验 3／3；混用运行器、缺正式 Python 与 Electron 边界夹具失败分开记账，未宣称所有模块全量通过。
-- P129（源码 `49fd00dd`／封签 `ed024097…45d98`）正式包独立核全 33,339 项及 340 个 ARM64 ELF，180.914 秒正式初装、双 UID 45.789 秒管理员冷建、首轮双真实 Git／Core ACK 原生回收通过。第二轮实证：已消费删除的域被 MCP 后续观察误判 cleanup_unknown；局部修复保留原可信停止和闭流事实，仍核当前运行代／UUID，117 项及构建通过，待新正式包。实际升级在目标 state 拒绝，资源池升级／Root 与 boot 来源接线尚缺，仍为阻断；旧现场完整归档，不以初装替代升级。两份无引用客体重复包清理约 3.24 GiB，宿主原件完整留存；导入新镜像后客体约 5.15 GiB 可用。[包／失败与边界](crabot-docs/research/2026-12-13-system-domain-record-metadata-components.md#p129-正式包与升级阻断)。
+- P129（源码 `49fd00dd`／封签 `ed024097…45d98`）180.914 秒正式初装、双 UID 45.789 秒管理员冷建、首轮双真实 Git／Core ACK 回收及最终公开 stop 全额度归零通过。第二轮消费后被 MCP 误判 cleanup_unknown，局部修复 `6518d88c` 保留原可信停止和闭流事实，仍核当前运行代／UUID，117 项及构建通过；P129r2 已独立核全 33,339 项／340 个 ARM64 ELF／736 编译项，正做正式初装与多轮实机。资源池升级在目标 state 拒绝，升级／Root 与 boot 来源接线仍缺；旧现场保留，不以初装替代升级。重复包及零引用可重建旧程序共回收约 9.13 GiB 客体空间，宿主完整原包、原账本／失败作业和所有 home 保留。[包／失败与边界](crabot-docs/research/2026-12-13-system-domain-record-metadata-components.md#p129-正式包与升级阻断)。
 
 | 交付范围 | 当前已验证 | 剩余验收／阻断 |
 | --- | --- | --- |
