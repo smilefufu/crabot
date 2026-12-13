@@ -259,7 +259,7 @@
 - [已确认的实施计划及剩余工作量](crabot-docs/superpowers/plans/2026-12-09-harness-sandbox-approved-followups-implementation.md)记录验收条件、阻断、有效工时及外部等待。此前 254 行历史已[逐字归档](crabot-docs/research/2026-12-10-harness-sandbox-qualification-progress-history.md)，原失败、包／源码摘要、修复来源及边界保留。新独立优化记 follow-up；**完整所需链路通过前不提产品 PR**。
 
 - 回收源码 `4bd1a37c` 已保存，main 13 提交合入 `accf6405`；CLI／Desktop 构建、Shared 403／Client 40 通过。Core 全量 fork 152 文件／3533 项通过、17 跳过；pool boot 默认线程退出崩溃而 fork 正常退出。三个 Node 原失败用例独立复验 3／3；混用运行器、缺正式 Python 与 Electron 边界夹具失败分开记账，未宣称所有模块全量通过。
-- P129（源码 `49fd00dd`／封签 `ed024097…45d98`）180.914 秒正式初装、双 UID 45.789 秒管理员冷建、首轮双真实 Git／Core ACK 回收及最终公开 stop 全额度归零通过。第二轮消费后被 MCP 误判 cleanup_unknown，局部修复 `6518d88c` 保留原可信停止和闭流事实，仍核当前运行代／UUID，117 项及构建通过；P129r2 已独立核全 33,339 项／340 个 ARM64 ELF／736 编译项，正做正式初装与多轮实机。资源池升级在目标 state 拒绝，升级／Root 与 boot 来源接线仍缺；旧现场保留，不以初装替代升级。重复包及零引用可重建旧程序共回收约 9.13 GiB 客体空间，宿主完整原包、原账本／失败作业和所有 home 保留。[包／失败与边界](crabot-docs/research/2026-12-13-system-domain-record-metadata-components.md#p129-正式包与升级阻断)。
+- P129 第二轮消费后误判 cleanup_unknown 已以 `6518d88c` 修复，117 项及构建通过。P129r2 新正式包全量独立核验、188.011 秒初装、51.413 秒双冷建、七轮 14 次真实 Git／独立 committed 投递与 14 次 Root ACK 回收通过，跨 UID 原位复用；5.221 秒 stop 全 C／租约／域零，重复 stop／47.385 秒再启与新 Git 通过。原夹具最后 ready 收401、正常重登后才首次发第七轮，原失败保留。资源池升级在目标 state 拒绝，升级／Root／boot 来源接线仍缺；ACK故障、意图中断／跨 boot、200及其它平台保持待验，不以初装替代升级。重复包及可重建旧程序回收约9.1 GiB客体空间，原包、账本、失败及home保留。[实测与边界](crabot-docs/research/2026-12-13-system-domain-record-metadata-components.md#p129r2-正常链路七轮实测)。
 
 | 交付范围 | 当前已验证 | 剩余验收／阻断 |
 | --- | --- | --- |
@@ -271,7 +271,7 @@
 | macOS user mode | VM／文件／浏览器原型及本人确认组件；同源实际 VM 8 MiB、背压／退出已验；中性 RPC 相邻 249 项及实际普通 UID 原生 Unix peer 的 unknown／兄弟独立／断连收尾通过 | 原父退出会丢停止观察，[私有终态记录方案](crabot-docs/superpowers/specs/2026-12-12-macos-vm-terminal-record-design.md)已于 12 月 12 日确认、待实现；正式所有者、客体身份／业务、资源档位、本人实际确认、Intel 和原生外部限额仍待验 |
 | Windows user mode | 原生 Job 组件基本工作、资源覆盖已有；现有 VM 已登录，实际版本 10.0.26300.9974 已只读核实 | Guest Agent 当前未运行／未安装，官方 CLI 明确报错（exit 0 不算执行成功）；原 MXC G3 内 Node 0xc0000142 尚未复验；真实负载／回收／恢复及 x64 仍待验，不放宽安全策略 |
 | 200 实例与动态弹性 | 登记／catalog 200 边界及 B／K 计算；原 SQL 事务／helper／Root 组合已验；P128r2 实际 3 控制＋4 工作位、双实例 Git／工作归还和双 Core 断电后显式结算已验 | 尚未实际 200 UID 登记／超过 K 轮换、CPU 公平及旧版转换／升级；P128r3 新池在途断电与原字节修复后业务复用已通过；仍不能报告 200 实例全链通过 |
-| 长期记录与额度稳健 | `4bd1a37c` 已接 Root／Core、完整退休资格、原意图恢复及真实 Core 退出收尾；Core 去重 663、Node 29 与 Linux 原生 UID 正反例通过；原 4096 文件／SQL 算法 8193 轮、DB 12 KiB、兄弟原账保持 | [证据与边界](crabot-docs/research/2026-12-13-system-domain-record-metadata-components.md)：当前正式 P128r3 未含本轮 GC；新包真实 Root→Core→Agent→Git、一秒确认、迟到／丢失、意图中断及跨 boot 待验。8193 轮不是 8193 个容器，原生 sleep 探针不是完整 Core 并跑；其它平台未资格 |
+| 长期记录与额度稳健 | `6518d88c` 正式 P129r2 已验正常七轮／14 真实 Git及实际 Core ACK、停止／控制与跨 UID 工作复用，最终工作 C／租约／domain／plans／意图零；此前 Core663、Node29、原生 UID 正反例及 8193 文件／SQL组件寿命验证保留 | [证据与边界](crabot-docs/research/2026-12-13-system-domain-record-metadata-components.md)：一秒确认的实机故障、迟到／丢失、意图中断、跨 boot、资源池升级及其它平台仍待验。8193 轮不是8193个容器；正常14次不能代替故障矩阵 |
 | 外部 Worker 与共用后台 | 旧固定载体、任务 UI、会话／trace 组件有验证；已按 12 月 11 日确认收缩 | system 只 builtin，仍须验证旧 Worker 精确退出与拒绝恢复／自动派发；user 最多存在 3 个、自带沙盒与整树资源／回收待实现；各平台后台修复／重试和发行矩阵保持 |
 
 - **2026-12-12 五项推荐方案全部获准**：按[实施计划](crabot-docs/superpowers/plans/2026-12-12-harness-sandbox-five-approved-designs-implementation.md)继续，不再等待设计确认。main 无冲突合入至 c336264c；账本／原 SQL、有限控制位／Core 和工作位／helper、Root 原请求公平准入已取得组件与部分原生资格，详见[账本](crabot-docs/research/2026-12-12-system-pool-ledger-transactions.md)、[控制位](crabot-docs/research/2026-12-12-system-control-pool-native.md)及[工作位](crabot-docs/research/2026-12-12-work-pool-domain-transaction.md)。平台 B 只计一次，未知留 C，跨 UID 旧回调拒绝；组件不代表正式发行或其它四项完成。
