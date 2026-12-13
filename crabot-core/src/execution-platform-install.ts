@@ -5,6 +5,8 @@ import { ExecutionPlatformRecordFile } from './execution-platform-record-file.js
 export const executionInstallFile = '/var/lib/crabot-execution-install.json'
 export const executionInstallSteps = ['state', 'account', 'credentials', 'configuration', 'units', 'platform_parent',
   'infrastructure_parent', 'helpers_parent', 'object_capacity', 'security_policy', 'anchor', 'engine', 'images', 'uplink', 'server'] as const
+const linuxUserBaseSteps = ['state', 'account', 'credentials', 'configuration', 'units', 'platform_parent',
+  'infrastructure_parent', 'helpers_parent', 'object_capacity'] as const
 export type ExecutionInstallStep = typeof executionInstallSteps[number]
 export interface ExecutionInstallBinding { core_id: string; profile_sha256: string; boot_id: string }
 export type ExecutionInstallFacts = Record<string, string | number>
@@ -75,6 +77,18 @@ interface Driver {
 
 /** Fixed first-install steps only. The driver is internal trusted OS code, never caller-supplied RPC. */
 export async function prepareExecutionPlatform(journal: ExecutionPlatformInstallJournal, driver: Driver, assertOwner: () => void) {
+  const record = await prepareInstallationSteps(journal, driver, assertOwner, false)
+  return { operation_id: record.operation_id, prepared: true as const }
+}
+
+/** Original first-install prefix only; this does not qualify the anchor, Root service, backend or business. */
+export async function prepareLinuxUserExecutionPlatformPrefix(journal: ExecutionPlatformInstallJournal, driver: Driver, assertOwner: () => void) {
+  return prepareInstallationSteps(journal, driver, assertOwner, true)
+}
+
+async function prepareInstallationSteps(journal: ExecutionPlatformInstallJournal, driver: Driver, assertOwner: () => void, personalBase: boolean) {
+  const steps = personalBase ? linuxUserBaseSteps : executionInstallSteps
+  if (personalBase && !isDeepStrictEqual(executionInstallSteps.slice(0, steps.length), [...steps])) invalid()
   assertOwner();const expected = structuredClone(await driver.preflight());assertOwner();binding(expected)
   let record = journal.read()
   if (record && !isDeepStrictEqual(record.binding, expected)) {
@@ -94,11 +108,11 @@ export async function prepareExecutionPlatform(journal: ExecutionPlatformInstall
     journal.write(record)
   }
   // Prepared platforms belong to the runtime's recovery rules; old SQL contents/services may have legitimately changed.
-  if (record.phase === 'prepared') return { operation_id: record.operation_id, prepared: true as const }
-  const unknown = record.steps.find(row => row.status === 'dispatching')
+  if (record.phase === 'prepared' && !personalBase) return record
+  const unknown = record.steps.slice(0, steps.length).find(row => row.status === 'dispatching')
   if (unknown) throw Object.assign(new Error('平台准备步骤 ' + unknown.step + ' 的原派发结果未知；核查原服务和准备记录，保留现场，不重复创建。'),
     { code: 'CRABOT_EXECUTION_INSTALL_UNKNOWN', install_step: unknown.step })
-  for (const step of executionInstallSteps) {
+  for (const step of steps) {
     const previous = record.steps.find(row => row.step === step)
     if (previous) { await driver.verify(step, structuredClone(previous.facts!));assertOwner();journal.read();continue }
     record.steps.push({ step, status: 'dispatching' });journal.write(record)
@@ -106,11 +120,11 @@ export async function prepareExecutionPlatform(journal: ExecutionPlatformInstall
     await driver.verify(step, structuredClone(actual));assertOwner();journal.read()
     record.steps[record.steps.length - 1] = { step, status: 'completed', facts: structuredClone(actual) };journal.write(record)
   }
-  for (const row of record.steps) {
+  for (const row of record.steps.slice(0, steps.length)) {
     await driver.verify(row.step, structuredClone(row.facts!));assertOwner();journal.read()
   }
-  record.phase = 'prepared';journal.write(record)
-  return { operation_id: record.operation_id, prepared: true as const }
+  if (!personalBase) { record.phase = 'prepared';journal.write(record) }
+  return structuredClone(record)
 }
 
 export function assertExecutionPlatformPrepared(journal: ExecutionPlatformInstallJournal, expected: ExecutionInstallBinding): void {
