@@ -99,8 +99,24 @@ export async function controlSystemUser(entry, action, previous, { permit, obser
         return { state: 'stopped' }
       } finally { releaseCliLock(lifecycle) }
     }
+    const stopUnverifiedController = async originalError => {
+      const lifecycle = await acquireCliLock(dataDir, 'system-stop-owned-instance')
+      try {
+        available(entry, { permit })
+        const original = await executionRequest(entry, { method: 'get_core' })
+        if (original?.uid !== entry.uid || original.phase !== 'running' || original.controller?.owner !== String(entry.uid)
+          || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(original.startup_id ?? '')
+          || previous && previous.generation !== 'execution:' + original.startup_id) throw originalError
+        available(entry, { permit })
+        // Local absence is not exit evidence. Only Root can collect this original birth and return its credit.
+        await executionRequest(entry, { method: 'stop_core', startup_id: original.startup_id })
+        if ((await observe(entry)).state !== 'stopped') throw systemError('本人旧工作尚未确认停止。', 'CRABOT_SYSTEM_STOP_UNKNOWN')
+        return { state: 'stopped' }
+      } finally { releaseCliLock(lifecycle) }
+    }
     let current
     try { current = await observe(entry) } catch (error) {
+      if (action === 'stop' && error.code === 'CRABOT_SYSTEM_INSTANCE_CHANGED') return await stopUnverifiedController(error)
       if (action !== 'stop' || error.code !== 'CRABOT_SYSTEM_WORK_UNSETTLED') throw error
       return await settleStopped()
     }

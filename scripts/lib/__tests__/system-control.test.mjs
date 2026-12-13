@@ -83,6 +83,60 @@ test('an idle Core with unconfirmed Root resource settlement is not reported as 
     invoke: () => assert.fail(), executionRequest: async () => { throw pending } }), error => error === pending)
 })
 
+test('explicit stop hands a locally unverified controller to Root using only its exact original startup', async t => {
+  const entry = fixture(t), requests = [], startup_id = 'a0000000-0000-4000-8000-000000000001'
+  const unavailable = Object.assign(new Error('original controller exited'), { code: 'CRABOT_SYSTEM_INSTANCE_CHANGED' })
+  let observations = 0
+  const result = await controlSystemUser(entry, 'stop', undefined, { available: () => {},
+    observe: () => { if (++observations === 1) throw unavailable; return stopped },
+    invoke: () => assert.fail('no local signal or service invocation'), executionRequest: async (bound, request) => {
+      assert.equal(bound, entry);assert.ok(cliLockToken(path.join(entry.data_dir, 'cli.lock')))
+      requests.push(request)
+      if (request.method === 'get_core') return { uid: entry.uid, phase: 'running', startup_id, controller: { owner: String(entry.uid) } }
+      assert.deepEqual(request, { method: 'stop_core', startup_id })
+    } })
+  assert.deepEqual(result, { state: 'stopped' })
+  assert.deepEqual(requests, [{ method: 'get_core' }, { method: 'stop_core', startup_id }])
+})
+
+test('unverified-controller stop preserves preview binding, complete Root identity and original errors', async t => {
+  const entry = fixture(t), startup_id = 'a0000000-0000-4000-8000-000000000001'
+  for (const change of [{ uid: 1003 }, { phase: 'starting' }, { controller: null }, { controller: { owner: '0' } },
+    { startup_id: '../not-an-id' }, { startup_id: 'a0000000-0000-4000-8000-000000000002' }]) {
+    const original = Object.assign(new Error('identity unknown'), { code: 'CRABOT_SYSTEM_INSTANCE_CHANGED' }), requests = []
+    await assert.rejects(controlSystemUser(entry, 'stop', running('execution:' + startup_id), { available: () => {},
+      observe: () => { throw original }, invoke: () => assert.fail(), executionRequest: async (_, request) => {
+        requests.push(request);return { uid: entry.uid, phase: 'running', startup_id, controller: { owner: String(entry.uid) }, ...change }
+      } }), error => error === original)
+    assert.deepEqual(requests, [{ method: 'get_core' }])
+  }
+})
+
+test('unverified-controller stop never reports success when Root refuses or the final observation is unsettled', async t => {
+  const entry = fixture(t), startup_id = 'a0000000-0000-4000-8000-000000000001'
+  for (const mode of ['Root-refuses', 'still-running', 'revoked']) {
+    const pending = Object.assign(new Error('original exit unknown'), { code: 'CRABOT_SYSTEM_SERVICE_UNSETTLED' }), requests = []
+    let observations = 0, revoked = false
+    await assert.rejects(controlSystemUser(entry, 'stop', undefined, {
+      available: () => { if (revoked) throw pending },
+      observe: () => { if (++observations === 1) throw Object.assign(new Error('unverified'), { code: 'CRABOT_SYSTEM_INSTANCE_CHANGED' });return running('replacement') },
+      invoke: () => assert.fail(), executionRequest: async (_, request) => {
+        requests.push(request)
+        if (request.method === 'get_core') { revoked = mode === 'revoked';return { uid: entry.uid, phase: 'running', startup_id, controller: { owner: String(entry.uid) } } }
+        if (mode === 'Root-refuses') throw pending
+      } }), mode === 'still-running' ? { code: 'CRABOT_SYSTEM_STOP_UNKNOWN' } : error => error === pending)
+    assert.equal(requests.some(request => request.method === 'start_core'), false)
+    if (mode === 'revoked') assert.deepEqual(requests, [{ method: 'get_core' }])
+  }
+})
+
+test('unknown controller status still refuses start and restart without any resource operation', async t => {
+  const entry = fixture(t), original = Object.assign(new Error('unverified'), { code: 'CRABOT_SYSTEM_INSTANCE_CHANGED' })
+  for (const action of ['start', 'restart']) await assert.rejects(controlSystemUser(entry, action, undefined, {
+    available: () => {}, observe: () => { throw original }, invoke: () => assert.fail(), executionRequest: () => assert.fail(),
+  }), error => error === original)
+})
+
 test('a replacement after idle resource settlement is refused without stopping or starting it', async t => {
   const entry = fixture(t); let checks = 0
   await assert.rejects(controlSystemUser(entry, 'stop', stopped, { available: () => {},
