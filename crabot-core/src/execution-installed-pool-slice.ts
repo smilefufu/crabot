@@ -40,6 +40,26 @@ function command(file:'/usr/bin/systemctl'|'/usr/bin/busctl',args:string[]):Prom
     (error,stdout)=>error?reject(new ExecutionControlError('OUTCOME_UNKNOWN')):resolve(stdout.trim())))
 }
 
+function parkedOverrides(slot:LinuxExecutionPlannedPoolSlot,facts:Map<string,string>,initialDescription:string,config:string):void {
+  const description=facts.get('Description')!,prefix=slot.baseline.kind==='control'?'crabot-control-pool-operation-':'crabot-resource-operation-'
+  if(description!==initialDescription&&(!description.startsWith(prefix)||!controlUuid(description.slice(prefix.length))))unknown()
+  const directory='/run/systemd/transient/'+slot.parent.parent+'.d/'
+  const properties=new Map([
+    [directory+'50-MemoryMax.conf',['[Slice]','MemoryMax='+slot.parent.memory_bytes]],
+    [directory+'50-TasksMax.conf',['[Slice]','TasksMax='+slot.parent.pids]],
+    [directory+'50-Description.conf',['[Unit]','Description='+description]],
+  ])
+  const paths=facts.get('DropInPaths')!.split(' ')
+  if(!paths.includes(config)||new Set(paths).size!==paths.length||paths.some(p=>p!==config&&!properties.has(p))
+    ||description!==initialDescription&&!paths.includes(directory+'50-Description.conf'))unknown()
+  for(const file of paths){
+    if(file===config)continue
+    protectedDirectory(path.dirname(file))
+    const lines=read(file,1024,true).split('\n').map(line=>line.trim()).filter(line=>line&&!line.startsWith('#'))
+    if(!isDeepStrictEqual(lines,properties.get(file)))unknown()
+  }
+}
+
 /** Fixed native slice operations only. Caller owns original intent, boot/recovery and resource accounting. */
 export function installedExecutionPoolSlice(input:LinuxExecutionPlannedPoolSlot,boot_id:string,maximum:number,description:string,assertCurrent:()=>void){
   const slot=copyLinuxExecutionPlannedPoolSlot(input),name='crabot-execution-'+(slot.baseline.kind==='control'?'cslot':'wslot')+slot.baseline.slot_id+'.slice'
@@ -63,9 +83,11 @@ export function installedExecutionPoolSlice(input:LinuxExecutionPlannedPoolSlot,
     const config=executionShutdownDropIn(role.parent)
     if(facts.size!==properties.length||facts.get('Id')!==role.parent||facts.get('LoadState')!=='loaded'||facts.get('Transient')!=='yes'
       ||facts.get('FragmentPath')!=='/run/systemd/transient/'+role.parent||facts.get('ControlGroup')!==role.cgroup_path
-      ||facts.get('Description')!==description||facts.get('Job')!==''||facts.get('DropInPaths')!==config
+      ||facts.get('Job')!==''
       ||facts.get('MemoryMax')!==String(role.memory_bytes)||facts.get('TasksMax')!==String(role.pids)
       ||!hasExecutionShutdownOrdering(facts.get('DefaultDependencies')!,facts.get('Before')!,facts.get('Conflicts')!))unknown()
+    if(parked)parkedOverrides(slot,facts,description,config)
+    else if(facts.get('Description')!==description||facts.get('DropInPaths')!==config)unknown()
     protectedDirectory(path.dirname(config))
     if(read(config,1024,true)!==executionShutdownConfig.trim())unknown()
     const group='/sys/fs/cgroup'+role.cgroup_path;protectedDirectory(group)

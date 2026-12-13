@@ -39,8 +39,32 @@ describe('neutral fixed native pool slice authority boundaries',()=>{
     }) as typeof fs.readSync)
     vi.spyOn(fs,'closeSync').mockImplementation(fd=>{files.delete(fd)})
     const write=vi.spyOn(fs,'writeFileSync').mockImplementation(()=>{}),create=vi.spyOn(fs,'mkdirSync').mockImplementation(()=>undefined)
-    return {values,facts,group,identity,write,create,native:installedExecutionPoolSlice(p,boot,8,'original-operation',()=>{})}
+    const runtime=(fault?:string)=>{
+      const directory='/run/systemd/transient/'+p.parent.parent+'.d/',description='crabot-control-pool-operation-'+id
+      facts.Description=description
+      const overrides=[['MemoryMax','[Slice]','134217728'],['TasksMax','[Slice]','4'],['Description','[Unit]',description]]
+      facts.DropInPaths=[config,...overrides.map(([key])=>directory+'50-'+key+'.conf')].join(' ')
+      for(const [key,section,value] of overrides)values.set(directory+'50-'+key+'.conf','# Created via PID1\n'+section+'\n'+key+'='+value+'\n')
+      if(fault==='value')values.set(directory+'50-MemoryMax.conf','[Slice]\nMemoryMax=268435456\n')
+      if(fault==='directive')values.set(directory+'50-TasksMax.conf','[Slice]\nTasksMax=4\nDelegate=yes\n')
+      if(fault==='section')values.set(directory+'50-Description.conf','[Service]\nDescription='+description+'\n')
+      if(fault==='path')facts.DropInPaths+=' '+directory+'50-Delegate.conf'
+      if(fault==='duplicate')facts.DropInPaths+=' '+directory+'50-MemoryMax.conf'
+      if(fault==='description')facts.Description='unexpected-user-label'
+    }
+    return {values,facts,group,identity,write,create,runtime,native:installedExecutionPoolSlice(p,boot,8,'original-operation',()=>{})}
   }
+  it('qualifies a used parked parent with original identity and only verified bounded PID1 property overrides',async()=>{
+    const f=parked();f.runtime()
+    expect(await f.native.observeParked(f.identity)).toEqual(f.identity)
+    await expect(f.native.observe()).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.write).not.toHaveBeenCalled();expect(f.create).not.toHaveBeenCalled()
+  })
+  it.each(['value','directive','section','path','duplicate','description'])('refuses changed runtime property %s',async fault=>{
+    const f=parked();f.runtime(fault)
+    await expect(f.native.observeParked(f.identity)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.write).not.toHaveBeenCalled();expect(f.create).not.toHaveBeenCalled()
+  })
   it('observes an exact empty parked B parent with bounded charged dying objects while fresh creation still requires zero',async()=>{
     const f=parked()
     expect(await f.native.observeParked(f.identity)).toEqual(f.identity)
