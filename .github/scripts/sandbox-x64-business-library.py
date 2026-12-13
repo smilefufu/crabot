@@ -114,8 +114,8 @@ def inventory():
 
 def only_scoped_instances(state):
     assert set(current_cores(state))==set(ACCOUNTS.values())
-    assert sum(k=='baseline' for k,_ in state)==7
-    assert sum(k=='control_slot' for k,_ in state)==3 and sum(k=='work_slot' for k,_ in state)==4
+    assert sum(k=='pool_baseline' for k,_ in state)==7
+    assert sum(k=='pool_slot' and v['baseline']['kind']=='control' for k,v in state)==3 and sum(k=='pool_slot' and v['baseline']['kind']=='work' for k,v in state)==4
 
 #!/usr/bin/python3
 """Enroll two entirely new local fixtures through the released administrator CLI and run --all."""
@@ -680,6 +680,7 @@ for(const name of fs.readdirSync(base+'/'+day).filter(n=>n.endsWith('.jsonl'))){
  const sends=folded.trace.spans.filter(s=>s.type==='tool_call'&&s.details.name==='send_message'&&JSON.parse(s.details.input_summary).content?.includes(marker));
  if(sends.length)matches.push({file,folded,sends});
 }
+if(matches.length===0){console.log(JSON.stringify({pending:true}));process.exit(0)}
 assert.equal(matches.length,1);const {file,folded,sends}=matches[0];assert.equal(sends.length,1);
 const git=folded.trace.spans.filter(s=>s.type==='tool_call'&&s.details.name==='mcp__git__git_log');assert.equal(git.length,1);
 for(const span of [git[0],sends[0]]){assert.equal(span.status,'completed');assert.equal(span.details.is_error,false)}
@@ -696,8 +697,15 @@ const sha=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest
 console.log(JSON.stringify({installed_TraceLog_foldFile:true,trace_id:folded.trace.trace_id,trace_sha256:sha(file),
  journal_sha256:sha(journals[0].file),journal_state:'committed',commit}));
 """
-    return json.loads(subprocess.check_output([str(RELEASE/'.product-runtime/node/bin/node'),'-e',code,
-        str(RELEASE),str(fixture.data),marker,commit],text=True,timeout=15))
+    def read():
+        result=subprocess.run([str(RELEASE/'.product-runtime/node/bin/node'),'-e',code,
+            str(RELEASE),str(fixture.data),marker,commit],text=True,capture_output=True,timeout=15)
+        if result.returncode:
+            emit('CRABOT_X64_DIAGNOSTIC',{'name':'independent-terminal-reader','stderr_tail':result.stderr[-3000:]})
+            result.check_returncode()
+        value=json.loads(result.stdout)
+        return None if value.get('pending') is True else value
+    return wait_for(read,'original trace ended and delivery committed',30,.3)
 
 def wait_returned():
 

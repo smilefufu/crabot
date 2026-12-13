@@ -2,6 +2,10 @@
 import importlib.util
 from pathlib import Path
 import tempfile
+import json
+import subprocess
+import threading
+import types
 import unittest
 
 spec=importlib.util.spec_from_file_location('business',Path(__file__).with_name('sandbox-x64-business-library.py'))
@@ -39,6 +43,42 @@ class OriginalRetirement(unittest.TestCase):
     def test_present_nonterminal_original_domain_is_rejected(self):
         with self.assertRaises(AssertionError):
             business.was_released(self.previous,self.current+[('domain',{'domain_id':'original-domain','state':'ready'})],None)
+
+
+class TerminalDelivery(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root=Path(self.temp.name)
+        release=self.root/'release';(release/'crabot-agent/dist/core').mkdir(parents=True)
+        (release/'crabot-agent/dist/core/trace-log.js').write_text("exports.TraceLog=class{foldFile(p){return JSON.parse(require('fs').readFileSync(p))}}")
+        (release/'.product-runtime/node/bin').mkdir(parents=True)
+        import shutil
+        (release/'.product-runtime/node/bin/node').symlink_to(shutil.which('node'))
+        business.RELEASE=release;business.emit=lambda *args:None
+        self.data=self.root/'data';self.traces=self.data/'agent/traces/traces-v4/2026-12-14';self.traces.mkdir(parents=True)
+        journals=self.data/'admin/chat-delivery-journal';journals.mkdir(parents=True)
+        (journals/'message.json').write_text(json.dumps({'platform_message_id':'original-message','state':'committed','finalized_content':'marker'}))
+        self.row={'ended':False,'trace':{'trace_id':'original-trace','status':'completed','spans':[
+          {'type':'tool_call','status':'completed','details':{'name':'mcp__git__git_log','is_error':False,'output_summary':'tool\n'+json.dumps({'log':'abc local qualification log 1'})}},
+          {'type':'tool_call','status':'completed','details':{'name':'send_message','is_error':False,'input_summary':json.dumps({'content':'marker','channel_id':'admin-web','session_id':'admin-chat'}),'output_summary':'tool\n'+json.dumps({'platform_message_id':'original-message'})}}
+        ]}}
+        self.file=self.traces/'original.jsonl';self.file.write_text(json.dumps(self.row));self.fixture=types.SimpleNamespace(data=self.data)
+
+    def test_committed_message_still_waits_for_original_trace_end(self):
+        # The journal and successful send span are already present; only end is delayed.
+        def finish():
+            self.row['ended']=True
+            replacement=self.traces/'next';replacement.write_text(json.dumps(self.row));replacement.replace(self.file)
+        timer=threading.Timer(.5,finish);timer.start();self.addCleanup(timer.join)
+        result=business.independently_fold_delivery(self.fixture,'marker','abc')
+        self.assertEqual(result['trace_id'],'original-trace')
+        self.assertEqual(result['journal_state'],'committed')
+
+    def test_wrong_git_output_is_an_error_and_never_retried_as_pending(self):
+        self.row['ended']=True;self.file.write_text(json.dumps(self.row))
+        with self.assertRaises(subprocess.CalledProcessError):
+            business.independently_fold_delivery(self.fixture,'marker','wrong-commit')
 
 
 if __name__=='__main__':unittest.main()
