@@ -257,11 +257,11 @@
 - 补上既有设计漏接线：worker task 进入 `closed` 时调用 `removeTerminalShellsByTask`，清该 task 名下终态 shell；7d GC 仍作兜底。
 - 定向验证：`workerBecameClosed` + `cleanupTerminalBackgroundForTask` 相关测试通过。未部署到本机 release 实例（实例此前已手工压库恢复）。
 
-### Harness 安全执行与资源治理（2026-12-13，开发／逐平台验收中，未提产品 PR）
+### Harness 安全执行与资源治理（2026-12-14，开发／逐平台验收中，未提产品 PR）
 
-- **最新正式 ARM64 R6**：源码 `a92daed0`，封签 `aaa17cab…0189c`，全包独立核验；普通受管升级约 373.723 秒，A healthy／B kept_stopped，无手动属性或缓存修补。管理员批量双实例、三轮六次真实 Git／独立 committed 投递、控制／工作额度及域全零、重复 stop 和原位复用通过。真实正常整机重启后按原自启设置仅恢复 A；本人原文件与首次安装记录不变，再一份新 Git／committed 投递通过。[实测及夹具边界](crabot-docs/research/2026-12-13-linux-arm64-r6-normal-upgrade-reboot.md)。本地确定性模型夹具；公网下载 CLI 与异常窗口不计通过。
-- **当前修复**：[删除前保存原容器身份](crabot-docs/superpowers/specs/2026-12-13-linux-domain-deletion-source-design.md)已明确获准，Control 0.1.112／[实施计划](crabot-docs/superpowers/plans/2026-12-13-linux-domain-deletion-source-implementation.md)已补。私有原子来源、跨 boot 原子集／完整 ID 复读和同原域有界消费已接，14 文件 688 项、脚本 22 项和 Core 构建通过；未进正式包。旧 A 缺历史仍保留一工作 C／两租约，不补造来源。完成收据在正常元数据清理后的兼容修复 `d58235ac`，244 项及真实 B 只读比较已验；真正完成后 GC／Root 重载仍待故障链终验。
-- **空间**：仅清理已退休且无引用的三个旧程序副本，逐文件核验并保留宿主完整原包，释放 5,447,614,464 客体字节；另回收 R6 当轮组装临时量 6,342,758,400 客体字节，两者不冒充宿主净回收。旧账、home、凭据、原失败与恢复材料保留；证据已导回宿主。宿主当前约 45 GiB 可用。
+- **最新正式 ARM64 R7**：源码 `70fede25`，封签 `f90048cb…b2fd6`，全包独立核验；R6→R7 普通升级、A healthy／B kept_stopped、三轮六次真实 Git／独立 committed 投递、全 C／租约／域及来源记录清零、重复 stop 和复用通过。真实 Git 后捕获两容器已删／原 C 未还并强制 kernel 重启：正式共享恢复及 Root 发布，原额度／租约、来源与本人文件保持，普通 start 拒绝。**本人 recover 在持久目标阶段拒绝，完整故障链未通过**；原 C 一笔／三租约及 B 五条原行保留。[实测、失败和夹具修正](crabot-docs/research/2026-12-14-linux-arm64-r7-deletion-provenance-qualification.md)。[R6 正常整机恢复](crabot-docs/research/2026-12-13-linux-arm64-r6-normal-upgrade-reboot.md)结果仍有效。
+- **当前修复**：[删除前保存原容器身份](crabot-docs/superpowers/specs/2026-12-13-linux-domain-deletion-source-design.md)已明确获准，Control 0.1.112／[实施计划](crabot-docs/superpowers/plans/2026-12-13-linux-domain-deletion-source-implementation.md)已补。私有原子来源、跨 boot 原子集／完整 ID 复读和同原域有界消费已接，14 文件 688 项、脚本 22 项和构建通过；已进 R7。实机遗漏既有 dispatching 阶段，以 `5d4b9859` 两行修复、真实持久日志先红后绿，323 项／构建通过；保留原状态机和失败现场，修复后正式包待验。旧 A 缺历史仍保留一工作 C／两租约，不补造来源。完成收据在正常元数据清理后的兼容修复 `d58235ac`，244 项及真实 B 只读比较已验；真正完成后 GC／Root 重载仍待故障链终验。
+- **空间**：仅清理已退休且无引用的三个旧程序副本，逐文件核验并保留宿主完整原包，释放 5,447,614,464 客体字节；另回收 R6 当轮组装临时量 6,342,758,400 客体字节，两者不冒充宿主净回收。旧账、home、凭据、原失败与恢复材料保留；证据已导回宿主。另回收 R7 本轮构建临时量约 6.34GB 客体字节和 23.56MB 宿主逻辑编译副本；原失败盘不动。宿主当前约 56 GiB 可用。
 - 原 74 行阶段记录已[逐字归档](crabot-docs/research/2026-12-13-harness-progress-before-r6-history.md)，其中“待实现”描述仅适用于各自历史时点；更早 254 行[历史](crabot-docs/research/2026-12-10-harness-sandbox-qualification-progress-history.md)继续保留。新独立优化记 follow-up，**完整所需链路通过前不提产品 PR**。
 
 | 交付范围 | 当前已验证 | 剩余验收／阻断 |
