@@ -191,4 +191,68 @@ describe('Channel package update selection, active pointer, and cleanup', () => 
     expect(warn).toHaveBeenCalled()
     rmSpy.mockRestore()
   })
+
+  it('supports scoped packages, validates implementation_id, blocks traversal, and filters revoked_versions', async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'channel-package-scoped-'))
+    directories.push(directory)
+    const scopedItem = {
+      platform: 'sample',
+      name: 'Sample Scoped',
+      implementation_id: 'channel-sample',
+      package_name: '@crabot/channel-sample',
+      baseline_version: '0.1.0',
+      compatible_range: '>=0.1.0 <0.2.0',
+      host_api: 1,
+      version: '0.1.0',
+    }
+    const store = new ChannelPackageStore(directory, () => [...CHANNEL_CATALOG, scopedItem])
+
+    expect(() => store.packagePath({ name: '../evil', version: '0.1.0' })).toThrow('Unsupported Channel package')
+    expect(() => store.packagePath({ name: '@crabot/../../evil', version: '0.1.0' })).toThrow('Unsupported Channel package')
+
+    const def1 = { name: '@crabot/channel-sample', version: '0.1.0' }
+    const def2 = { name: '@crabot/channel-sample', version: '0.1.2' }
+    const execute = vi.fn(async (_command: string, args: string[]) => {
+      const stage = args[args.indexOf('--prefix') + 1]
+      const spec = args.at(-1)!
+      const ver = spec.slice(spec.lastIndexOf('@') + 1)
+      const mod = path.join(stage, 'node_modules', '@crabot', 'channel-sample')
+      await fs.mkdir(path.join(mod, 'dist'), { recursive: true })
+      await fs.writeFile(path.join(mod, 'package.json'), JSON.stringify({
+        name: '@crabot/channel-sample', version: ver, main: 'dist/main.js', crabot: { host_api: 1 },
+      }))
+      await fs.writeFile(path.join(mod, 'dist/main.js'), 'exports.apply=()=>{};exports.createConfig=()=>({})')
+      await fs.writeFile(path.join(mod, 'crabot-module.yaml'), 'module_id: channel-sample')
+      await fs.writeFile(path.join(stage, 'package-lock.json'), JSON.stringify({ packages: {} }))
+      return { stdout: '', stderr: '' }
+    })
+
+    const installed1 = await store.ensure(def1, { execute: execute as any })
+    expect(installed1).toBe(store.packagePath(def1))
+    expect(store.installedSync(def1)).toBe(installed1)
+    expect(store.installationRecordPath(def1)).toBe(path.join(directory, '@crabot', 'channel-sample', '0.1.0', 'installation.json'))
+
+    await store.ensure(def2, { execute: execute as any })
+    await store.writeActiveVersion('@crabot/channel-sample', '0.1.2', '0.1.0')
+    expect(store.resolveActiveSync(scopedItem)).toMatchObject({
+      version: '0.1.2',
+      previous_version: '0.1.0',
+      rollback_available: true,
+    })
+
+    // Revoking previous version 0.1.0 disables rollback; revoking active 0.1.2 skips it cleanly
+    expect(store.resolveActiveSync(scopedItem, ['0.1.0'])).toMatchObject({
+      version: '0.1.2',
+      rollback_available: false,
+    })
+    expect(store.resolveActiveSync(scopedItem, ['0.1.2'])).toMatchObject({
+      version: '0.1.0',
+      rollback_available: false,
+    })
+    expect(store.resolveActiveSync(scopedItem, ['0.1.0', '0.1.2'])).toBeUndefined()
+    expect(selectLatestCompatibleVersion({ '0.1.0': {}, '0.1.1': {}, '0.1.2': {} }, scopedItem, ['0.1.2'])).toBe('0.1.1')
+
+    await store.cleanupOldVersions('@crabot/channel-sample', ['0.1.2'])
+    expect(await fs.readdir(path.join(directory, '@crabot', 'channel-sample'))).toEqual(['0.1.2'])
+  })
 })

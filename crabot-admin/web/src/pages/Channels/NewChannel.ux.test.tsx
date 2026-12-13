@@ -5,7 +5,7 @@ import { NewChannel } from './NewChannel'
 import { channelService } from '../../services/channel'
 
 vi.mock('../../components/Layout/MainLayout', () => ({ MainLayout: ({ children }: any) => <div>{children}</div> }))
-vi.mock('../../services/channel', () => ({ channelService: { listImplementations: vi.fn(), listPlugins: vi.fn(), installPlugin: vi.fn(), createInstance: vi.fn(), onboardBegin: vi.fn() } }))
+vi.mock('../../services/channel', () => ({ channelService: { listImplementations: vi.fn(), listPlugins: vi.fn(), refreshPluginCatalog: vi.fn(), installPlugin: vi.fn(), createInstance: vi.fn(), onboardBegin: vi.fn() } }))
 const feishu = { id: 'channel-feishu', name: '飞书', platform: 'feishu', onboarding_methods: [{ id: 'device_code_oauth', name: '扫码授权' }] }
 const slack = { id: 'channel-slack', name: 'Slack', platform: 'slack', onboarding_methods: [{ id: 'local-cli', name: '本地授权' }] }
 const telegram = { id: 'channel-telegram', name: 'Telegram', platform: 'telegram', config_schema: { type: 'object', properties: { token: { type: 'string' } } } }
@@ -126,4 +126,33 @@ it('未安装定位参数只提示，不自动接入或创建', async () => {
   view('/channels/new?implementation_id=channel-slack')
   expect(await screen.findByRole('status')).toHaveTextContent('指定的协作插件尚未就绪')
   await waitFor(() => expect(channelService.installPlugin).not.toHaveBeenCalled())
+})
+it('挂载时不自动刷新目录；点击刷新目录后显示新官方渠道 Matrix 及描述', async () => {
+  const matrixPlugin = {
+    implementation_id: 'channel-matrix',
+    name: 'Matrix',
+    platform: 'matrix',
+    package_name: 'crabot-channel-matrix',
+    version: '0.1.0',
+    installed: false,
+    description: '在企业私有化 Matrix 房间中与 CRABOT 协作。',
+    experimental: false,
+  }
+  vi.mocked(channelService.refreshPluginCatalog).mockResolvedValue({
+    items: [
+      ...plugins.map(plugin => ({ ...plugin, installed: plugin.implementation_id === feishu.id })),
+      matrixPlugin,
+    ],
+    registry_serial: 2,
+    refreshed_at: '2026-12-13T06:00:00.000Z',
+  })
+  view()
+  await screen.findByRole('button', { name: '扫码连接飞书' })
+  expect(channelService.refreshPluginCatalog).not.toHaveBeenCalled()
+
+  fireEvent.click(screen.getByRole('button', { name: '刷新目录' }))
+  const catalog = await screen.findByRole('region', { name: '其他协作平台' })
+  expect(within(catalog).getByRole('button', { name: '接入 Matrix' })).toBeInTheDocument()
+  expect(within(catalog).getByText('在企业私有化 Matrix 房间中与 CRABOT 协作。')).toBeInTheDocument()
+  expect(channelService.refreshPluginCatalog).toHaveBeenCalledTimes(1)
 })

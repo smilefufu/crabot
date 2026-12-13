@@ -162,6 +162,7 @@ export const ModuleList: React.FC = () => {
   const [installErrors, setInstallErrors] = useState<Record<string, string>>({})
   const [pluginNotices, setPluginNotices] = useState<Record<string, string>>({})
   const [checkingUpdates, setCheckingUpdates] = useState(false)
+  const [refreshingCatalog, setRefreshingCatalog] = useState(false)
   const [updateCheckSummary, setUpdateCheckSummary] = useState('')
   const [updateCheckError, setUpdateCheckError] = useState('')
   const [updateChecks, setUpdateChecks] = useState<Record<string, ChannelPluginUpdateCheckItem>>({})
@@ -239,12 +240,33 @@ export const ModuleList: React.FC = () => {
     }
   }
 
+  const handleRefreshCatalog = async () => {
+    setRefreshingCatalog(true)
+    setUpdateCheckError('')
+    setUpdateCheckSummary('')
+    try {
+      const response = await channelService.refreshPluginCatalog()
+      setPlugins(response.items)
+      setUpdateCheckSummary(`已刷新官方插件目录（共 ${response.items.length} 个官方插件）`)
+    } catch (error) {
+      setUpdateCheckError(error instanceof Error ? error.message : '刷新目录失败，请重试')
+    } finally {
+      setRefreshingCatalog(false)
+    }
+  }
+
   const handleCheckUpdates = async () => {
     setCheckingUpdates(true)
     setUpdateCheckError('')
     setUpdateCheckSummary('')
     try {
       const response = await channelService.checkPluginUpdates()
+      try {
+        const refreshedCatalog = await channelService.listPlugins()
+        setPlugins(refreshedCatalog.items)
+      } catch {
+        // 刷新本地目录列表失败时不阻断更新检查结果展示
+      }
       const nextChecks: Record<string, ChannelPluginUpdateCheckItem> = {}
       const nextErrors: Record<string, string> = {}
       let upgradableCount = 0
@@ -257,6 +279,7 @@ export const ModuleList: React.FC = () => {
       }
       setUpdateChecks(nextChecks)
       setInstallErrors(previous => ({ ...previous, ...nextErrors }))
+      if (response.registry_refresh_error) setUpdateCheckError(response.registry_refresh_error)
       if (upgradableCount > 0) setUpdateCheckSummary(`发现 ${upgradableCount} 个插件可升级`)
       else if (failedCount > 0) setUpdateCheckSummary('部分插件检查更新失败，请查看对应卡片提示')
       else setUpdateCheckSummary('已安装插件均为最新兼容版本')
@@ -354,6 +377,7 @@ export const ModuleList: React.FC = () => {
           {plugin.installed && <Button aria-label={`添加${plugin.name}协作入口`} disabled={busy} onClick={() => navigate(`/channels/new?implementation_id=${encodeURIComponent(plugin.implementation_id)}`)}>添加协作入口</Button>}
         </div>
       </div>
+      {plugin.description && <p className="collaboration-muted" style={{ marginTop: '0.35rem', marginBottom: 0, fontSize: '0.875rem' }}>{plugin.description}</p>}
       {pluginNotices[plugin.implementation_id] && <p style={{ marginTop: '0.5rem', fontSize: '0.875rem', color: 'var(--color-success, #16a34a)' }}>{pluginNotices[plugin.implementation_id]}</p>}
       {installErrors[plugin.implementation_id] && <p role="alert" className="error-message">{installErrors[plugin.implementation_id]}</p>}
     </Card>
@@ -449,18 +473,23 @@ export const ModuleList: React.FC = () => {
       )}
 
       <section aria-label="可安装的协作插件" style={{ marginBottom: '2rem' }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '1rem', marginBottom: '0.75rem' }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '1rem', marginBottom: '0.75rem', flexWrap: 'wrap' }}>
           <h2 style={{ fontSize: '1.25rem', fontWeight: 600 }}>可安装的协作插件</h2>
-          <Button variant="secondary" disabled={checkingUpdates} onClick={handleCheckUpdates}>
-            {checkingUpdates ? '检查更新中…' : '检查更新'}
-          </Button>
+          <div style={{ display: 'flex', gap: '0.5rem' }}>
+            <Button variant="secondary" disabled={refreshingCatalog || checkingUpdates} onClick={handleRefreshCatalog}>
+              {refreshingCatalog ? '刷新目录中…' : '刷新目录'}
+            </Button>
+            <Button variant="secondary" disabled={checkingUpdates || refreshingCatalog} onClick={handleCheckUpdates}>
+              {checkingUpdates ? '检查更新中…' : '检查更新'}
+            </Button>
+          </div>
         </div>
         <p className="collaboration-muted" style={{ marginBottom: '1rem' }}>安装插件后添加协作入口，完成账号设置。在熟悉的平台上与 CRABOT 协作。</p>
         {updateCheckSummary && <p style={{ marginBottom: '0.75rem', fontSize: '0.875rem', color: 'var(--text-secondary)' }}>{updateCheckSummary}</p>}
         {updateCheckError && <p role="alert" className="error-message" style={{ marginBottom: '0.75rem' }}>{updateCheckError}</p>}
-        <div style={{ display: 'grid', gap: '0.75rem' }}>{plugins.filter(plugin => !isExperimentalChannel(plugin.implementation_id)).map(renderPlugin)}</div>
-        <ExperimentalChannels count={plugins.filter(plugin => isExperimentalChannel(plugin.implementation_id)).length}>
-          <div style={{ display: 'grid', gap: '0.75rem' }}>{plugins.filter(plugin => isExperimentalChannel(plugin.implementation_id)).map(renderPlugin)}</div>
+        <div style={{ display: 'grid', gap: '0.75rem' }}>{plugins.filter(plugin => !isExperimentalChannel(plugin)).map(renderPlugin)}</div>
+        <ExperimentalChannels count={plugins.filter(plugin => isExperimentalChannel(plugin)).length}>
+          <div style={{ display: 'grid', gap: '0.75rem' }}>{plugins.filter(plugin => isExperimentalChannel(plugin)).map(renderPlugin)}</div>
         </ExperimentalChannels>
       </section>
 
