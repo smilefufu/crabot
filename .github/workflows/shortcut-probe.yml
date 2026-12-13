@@ -9,7 +9,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Probe shortcut target with and without icon
-        shell: pwsh
+        shell: powershell
         run: |
           # The name is built from code points so the probe itself never
           # depends on how the runner encoded this script file.
