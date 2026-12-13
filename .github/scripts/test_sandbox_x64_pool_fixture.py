@@ -71,14 +71,20 @@ class TerminalDelivery(unittest.TestCase):
             self.row['ended']=True
             replacement=self.traces/'next';replacement.write_text(json.dumps(self.row));replacement.replace(self.file)
         timer=threading.Timer(.5,finish);timer.start();self.addCleanup(timer.join)
-        result=business.independently_fold_delivery(self.fixture,'marker','abc')
+        result=business.independently_fold_delivery(self.fixture,'marker','abc','local qualification log 1')
         self.assertEqual(result['trace_id'],'original-trace')
         self.assertEqual(result['journal_state'],'committed')
 
     def test_wrong_git_output_is_an_error_and_never_retried_as_pending(self):
         self.row['ended']=True;self.file.write_text(json.dumps(self.row))
         with self.assertRaises(subprocess.CalledProcessError):
-            business.independently_fold_delivery(self.fixture,'marker','wrong-commit')
+            business.independently_fold_delivery(self.fixture,'marker','wrong-commit','local qualification log 1')
+
+    def test_gate_subject_must_not_be_mistaken_for_commit_hash(self):
+        self.row['ended']=True;self.file.write_text(json.dumps(self.row))
+        with self.assertRaises(subprocess.CalledProcessError):
+            business.independently_fold_delivery(self.fixture,'marker','local qualification log 1','local qualification log 1')
+
 
 
 if __name__=='__main__':unittest.main()

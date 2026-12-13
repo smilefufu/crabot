@@ -668,10 +668,10 @@ def receipt(fixture, marker, commits):
             return {'trace': trace, 'commits': commits, 'durable_admin_receipt': True}
     return None
 
-def independently_fold_delivery(fixture, marker, commit):
+def independently_fold_delivery(fixture, marker, commit_hash, subject):
     code = r"""
 const fs=require('node:fs'),assert=require('node:assert/strict'),crypto=require('node:crypto');
-const [release,data,marker,commit]=process.argv.slice(1),{TraceLog}=require(release+'/crabot-agent/dist/core/trace-log.js');
+const [release,data,marker,commit,subject]=process.argv.slice(1),{TraceLog}=require(release+'/crabot-agent/dist/core/trace-log.js');
 const log=new TraceLog('/unused'),base=data+'/agent/traces/traces-v4',matches=[];
 for(const day of fs.readdirSync(base).filter(n=>/^\d{4}-\d{2}-\d{2}$/.test(n)))
 for(const name of fs.readdirSync(base+'/'+day).filter(n=>n.endsWith('.jsonl'))){
@@ -685,7 +685,7 @@ assert.equal(matches.length,1);const {file,folded,sends}=matches[0];assert.equal
 const git=folded.trace.spans.filter(s=>s.type==='tool_call'&&s.details.name==='mcp__git__git_log');assert.equal(git.length,1);
 for(const span of [git[0],sends[0]]){assert.equal(span.status,'completed');assert.equal(span.details.is_error,false)}
 const summary=s=>JSON.parse(s.details.output_summary.slice(s.details.output_summary.indexOf('\n')+1));
-assert.ok(summary(git[0]).log.startsWith(commit+' local qualification log '));
+assert.equal(summary(git[0]).log,commit+' '+subject);
 const input=JSON.parse(sends[0].details.input_summary),message=summary(sends[0]);
 assert.equal(input.channel_id,'admin-web');assert.equal(input.session_id,'admin-chat');
 const journals=fs.readdirSync(data+'/admin/chat-delivery-journal').filter(n=>n.endsWith('.json')).map(n=>{
@@ -699,7 +699,7 @@ console.log(JSON.stringify({installed_TraceLog_foldFile:true,trace_id:folded.tra
 """
     def read():
         result=subprocess.run([str(RELEASE/'.product-runtime/node/bin/node'),'-e',code,
-            str(RELEASE),str(fixture.data),marker,commit],text=True,capture_output=True,timeout=15)
+            str(RELEASE),str(fixture.data),marker,commit_hash,subject],text=True,capture_output=True,timeout=15)
         if result.returncode:
             emit('CRABOT_X64_DIAGNOSTIC',{'name':'independent-terminal-reader','stderr_tail':result.stderr[-3000:]})
             result.check_returncode()
@@ -771,8 +771,11 @@ def git_round(pair, number):
         tasks = [future.result(timeout=65) for future in futures]
     delivered = [wait_for(lambda f=fixture, t=task, g=gate: receipt(f, t['marker'], [g.commit]),
                           'durable Git delivery', 30, .3) for fixture, task, gate in zip(pair, tasks, gates)]
-    independent=[independently_fold_delivery(fixture,task['marker'],gate.commit)
-                 for fixture,task,gate in zip(pair,tasks,gates)]
+    independent=[]
+    for fixture,task,gate in zip(pair,tasks,gates):
+        commit_hash=subprocess.check_output(['/usr/bin/sudo','-n','-H','-u',fixture.name,'--','/usr/bin/git',
+            '-C',str(fixture.work/gate.repo),'rev-parse','--short','HEAD'],text=True,timeout=5).strip()
+        independent.append(independently_fold_delivery(fixture,task['marker'],commit_hash,gate.commit))
     wait_returned()
     for proof in previous:
         was_released(proof, rows(), None)
