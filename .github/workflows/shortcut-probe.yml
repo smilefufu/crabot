@@ -1,0 +1,28 @@
+name: Shortcut encoding probe
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Probe shortcut target with and without icon
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:TEMP "选择的程序 目录"; New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Set-Content -LiteralPath (Join-Path $dir 'app.exe') -Value 'x'
+          $target = Join-Path $dir 'app.exe'
+          $ws = New-Object -ComObject WScript.Shell
+          $plain = Join-Path $env:TEMP 'plain.lnk'
+          $s = $ws.CreateShortcut($plain); $s.TargetPath = $target; $s.Save()
+          $iconed = Join-Path $env:TEMP 'iconed.lnk'
+          $s = $ws.CreateShortcut($iconed); $s.TargetPath = $target; $s.IconLocation = "$target,0"; $s.Save()
+          foreach ($name in @('plain.lnk','iconed.lnk')) {
+            $p = Join-Path $env:TEMP $name
+            $t = $ws.CreateShortcut($p).TargetPath
+            $codes = ([int[]][char[]]$t) -join ','
+            "PROBE $name target=[$t] exists=$(Test-Path -LiteralPath $t) codes=$codes"
+          }
+          "PROBE expected=[$target] exists=$(Test-Path -LiteralPath $target) codes=$(([int[]][char[]]$target) -join ',')"
