@@ -214,7 +214,7 @@ describe('bounded Linux object capacity',()=>{
     const open=vi.spyOn(fs.promises,'open').mockResolvedValue(handle as unknown as Awaited<ReturnType<typeof fs.promises.open>>)
     return {...f,role,group,handle,open}
   }
-  it('reclaims only an empty retired infrastructure group and counts three replacement services plus the unchanged future reserve',async()=>{
+  it('reclaims only empty retired infrastructure and counts the replacement generation plus the unchanged future reserve',async()=>{
     const f=retiredInfrastructure()
     await expect(f.capacity.recoverRetiredInfrastructureCache()).resolves.toBe(true)
     expect(f.open).toHaveBeenCalledWith(f.group+'/memory.reclaim',fs.constants.O_WRONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK)
@@ -222,6 +222,14 @@ describe('bounded Linux object capacity',()=>{
     expect(f.handle.write).toHaveBeenCalledWith(Buffer.from('419430400'))
     expect(f.handle.close).toHaveBeenCalledOnce()
     f.stats(f.role,3,5)
+    await expect(f.capacity.verify('infrastructure')).resolves.toBeUndefined()
+  })
+  it('does not finish upgrade cache recovery with room for services but too little room for the configured work proxies',async()=>{
+    const f=retiredInfrastructure()
+    f.stats(f.role,0,7)
+    await expect(f.capacity.recoverRetiredInfrastructureCache()).resolves.toBe(true)
+    expect(f.handle.write).toHaveBeenCalledOnce()
+    f.stats(f.role,3+f.profile.max_work_slots,5)
     await expect(f.capacity.verify('infrastructure')).resolves.toBeUndefined()
   })
   it.each(['live','populated','pid','process','inode','job','memory'] as const)('does not reclaim unverified infrastructure for %s',async fault=>{

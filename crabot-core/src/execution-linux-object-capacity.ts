@@ -174,8 +174,8 @@ export class LinuxExecutionObjectCapacity {
     const room=()=>{
       empty()
       try {
-        // Three replacement services must fit in addition to the unchanged normal future reserve.
-        checks.forEach(check=>this.kernel({...check,reserve:check.reserve+(check.scope===p.helpers?0:3)}))
+        // Replacement services and every configured work proxy must fit beside the unchanged future reserve.
+        checks.forEach(check=>this.kernel({...check,reserve:check.reserve+(check.scope===p.helpers?0:p.max_work_slots+3)}))
         return true
       } catch(error) {
         if(error instanceof ExecutionControlError&&error.code==='CAPACITY_WAIT')return false
