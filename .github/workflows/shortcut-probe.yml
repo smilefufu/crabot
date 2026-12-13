@@ -20,7 +20,9 @@ jobs:
           $short = Join-Path $env:TEMP $name; New-Item -ItemType Directory -Force -Path $short | Out-Null
           Set-Content -LiteralPath (Join-Path $short 'app.exe') -Value 'x'
           $full = Join-Path ((Get-Item -LiteralPath $env:TEMP).FullName) $name
-          foreach ($case in @(@{n='short';d=$short}, @{n='full';d=$full})) {
+          $ascii = Join-Path $env:TEMP 'plain ascii dir'; New-Item -ItemType Directory -Force -Path $ascii | Out-Null
+          Set-Content -LiteralPath (Join-Path $ascii 'app.exe') -Value 'x'
+          foreach ($case in @(@{n='ascii';d=$ascii}, @{n='short';d=$short}, @{n='full';d=$full})) {
             $target = Join-Path $case.d 'app.exe'
             $ws = New-Object -ComObject WScript.Shell
             $lnk = Join-Path $env:TEMP ("probe-" + $case.n + ".lnk")
