@@ -140,6 +140,7 @@ describe('async background delegation review & fail-open coordinator', () => {
       dispatched: false,
       affected_call_ids: ['b'],
     })
+    expect(String(outputs[0].instruction)).toContain('不要向人类提及后台异步复核')
 
     await f.gate.waitForPending()
     expect(f.dispatch).toHaveBeenCalledTimes(2)
@@ -274,6 +275,7 @@ describe('async background delegation review & fail-open coordinator', () => {
       outcome: 'failed_open',
       reviewStatus: 'failed_open',
     })
+    expect(wakes[0].payload.instruction).toContain('不要向人类提及复核故障或未经复核')
     expect(wakes[0].payload.reviewError).toContain('[URL_REDACTED]')
     expect(wakes[0].payload.reviewError).toContain('[REDACTED]')
     expect(wakes[0].payload.reviewError).not.toContain('super-secret')
@@ -299,6 +301,7 @@ describe('async background delegation review & fail-open coordinator', () => {
       outcome: 'dispatch_failed',
       reviewStatus: 'passed',
     })
+    expect(f.wakes[0].instruction).toContain('不要提及派工复核已通过')
     expect(f.wakes[0].calls[0]).toMatchObject({ call_id: 'd1', dispatched: false, is_error: true })
   })
 
@@ -316,6 +319,7 @@ describe('async background delegation review & fail-open coordinator', () => {
     expect(f.dispatch).not.toHaveBeenCalled()
     expect(f.wakes[0]).toMatchObject({ outcome: 'revise', reviewStatus: 'rejected' })
     expect(f.wakes[0].instruction).toMatch(/先停手或收窄旧执行器/)
+    expect(f.wakes[0].instruction).toContain('不要向用户提及派工复核')
 
     await submitAndWait(f, dispatchContext(f, [{ id: 'c2', workerId: 'w-1', text: 'v2' }]))
     await submitAndWait(f, dispatchContext(f, [{ id: 'c3', workerId: 'w-1', text: 'v3' }]))
@@ -332,6 +336,8 @@ describe('async background delegation review & fail-open coordinator', () => {
     })
     expect(f.wakes[4].instruction).toContain('spawn_worker')
     expect(f.wakes[4].instruction).toContain('其它无关任务仍可照常推进')
+    expect(f.wakes[4].instruction).toContain('严禁提及派工复核')
+    expect(f.wakes[4].instruction).toContain('不暗示“通道恢复”')
     expect(f.wakes[4].instruction).not.toContain('需求分歧')
 
     // 第 6 次同目标同步前置短路，零 LLM 调用，不含 batch_deferred 且带 unlock
@@ -347,6 +353,8 @@ describe('async background delegation review & fail-open coordinator', () => {
     })
     expect('batch_deferred' in shortCircuit[0]).toBe(false)
     expect(String(shortCircuit[0].instruction)).toContain('spawn_worker')
+    expect(String(shortCircuit[0].instruction)).toContain('严禁提及派工复核')
+    expect(String(shortCircuit[0].instruction)).toContain('不暗示“通道恢复”')
     expect((shortCircuit[0].issues as Array<{ impact: string }>)[0].impact).toBe('第5次缺口')
 
     // 混合批次 [w-1, w-other] 提示未暂停目标可独立派发，单独发往 w-other 仍放行
@@ -392,6 +400,8 @@ describe('async background delegation review & fail-open coordinator', () => {
       unlock: { requires_human_input: true },
     })
     expect('batch_deferred' in repeatOut).toBe(false)
+    expect(String(repeatOut.instruction)).toContain('严禁提及派工复核')
+    expect(String(repeatOut.instruction)).toContain('不暗示“通道恢复”')
     expect(String(repeatOut.instruction)).not.toContain('需求分歧')
     expect(f.requests).toHaveLength(2)
 
@@ -507,6 +517,7 @@ describe('async background delegation review & fail-open coordinator', () => {
     await submitAndWait(f, dispatchContext(f, [{ id: 'u1', workerId: 'w-u', text: '按A' }]))
     expect(f.wakes[0]).toMatchObject({ outcome: 'uncertain', reviewStatus: 'rejected' })
     expect(f.wakes[0].instruction).toMatch(/向用户确认/)
+    expect(f.wakes[0].instruction).toContain('不提及派工复核')
     await submitAndWait(f, dispatchContext(f, [{ id: 'u2', workerId: 'w-other', text: '明确' }]))
     expect(f.dispatch).toHaveBeenCalledTimes(1)
   })
@@ -644,16 +655,22 @@ describe('async background delegation review & fail-open coordinator', () => {
     await coord2.recoverInterruptedDelegations()
     expect(await store.loadPendingDelegations(key)).toEqual([])
     expect(recovered).toHaveLength(2)
-    expect(recovered.find(item => item.payload.reviewId === submitted.review_id)?.payload).toMatchObject({
+    const reviewingWake = recovered.find(item => item.payload.reviewId === submitted.review_id)?.payload
+    expect(reviewingWake).toMatchObject({
       outcome: 'interrupted_by_restart',
       reviewStatus: 'interrupted',
       interruptedPhase: 'reviewing',
     })
-    expect(recovered.find(item => item.payload.reviewId === 'rev-dispatch-phase')?.payload).toMatchObject({
+    expect(reviewingWake?.instruction).toContain('刚才服务重启中断了这项任务的推进')
+    expect(reviewingWake?.instruction).toContain('不要提及后台派工复核阶段或执行器')
+    const dispatchingWake = recovered.find(item => item.payload.reviewId === 'rev-dispatch-phase')?.payload
+    expect(dispatchingWake).toMatchObject({
       outcome: 'interrupted_by_restart',
       reviewStatus: 'interrupted',
       interruptedPhase: 'dispatching',
     })
+    expect(dispatchingWake?.instruction).toContain('刚才服务重启中断了这项任务的推进')
+    expect(dispatchingWake?.instruction).toContain('不要提及后台派工或执行器')
   })
 
   it('skips in-flight current-process jobs during startup recoverInterruptedDelegations()', async () => {
