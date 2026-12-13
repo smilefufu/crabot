@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentMcpRequest } from 'crabot-shared'
 import { beginAgentMcpDomain, managedDesktopControlPollMs } from './execution-agent-mcp-factory.js'
 import { ExecutionDomainChannel } from './execution-domain-channel.js'
+import type { ExecutionControlDomain } from './execution-control-types.js'
 
 const temporary: string[] = []
 afterEach(() => { vi.restoreAllMocks();for (const p of temporary.splice(0)) fs.rmSync(p, { recursive: true, force: true }) })
@@ -174,5 +175,64 @@ describe('bundled Git call capacity', () => {
     const prepared = beginAgentMcpDomain(root, async () => client as any, request, new AbortController().signal, owner, { memory_bytes, pids })
     await prepared.channel
     expect(prepared.call_concurrency).toBe(expected)
+  })
+})
+
+describe('original MCP stop after consumed metadata retirement', () => {
+  function original(domainId = 'a0000000-0000-4000-8000-000000000002') {
+    let currentOwner = { ...owner }, record: ExecutionControlDomain | null = null, stopUnknown = false
+    const call = vi.fn(async (request: any) => {
+      if (request.method === 'get_status') return { owner: currentOwner, state: 'ready', reason_codes: [] }
+      if (request.method === 'create_domain') {
+        record = { domain_id: domainId, execution_id: request.execution_id,
+          state: 'ready', stop_requested: false, prior_runtime: false }
+        return { ...record }
+      }
+      if (request.method === 'write_input') return { accepted: true, input_sequence: request.input_sequence }
+      if (request.method === 'stop_domain') {
+        if (stopUnknown || !record) throw new Error('Original stop unknown')
+        record = { ...record, state: 'stopped', stop_requested: true };return { ...record }
+      }
+      if (request.method === 'inspect_execution' || request.method === 'get_domain') return record && { ...record }
+      throw new Error('Unexpected operation')
+    })
+    const client = { call, close: vi.fn(), consumeStopped: vi.fn(async (stopped: ExecutionControlDomain) => {
+      expect(stopped).toEqual(record)
+      expect(stopped).toMatchObject({ state: 'stopped', stop_requested: true, prior_runtime: false })
+      record = null
+    }) }
+    const preparation = beginAgentMcpDomain('/fixed/installation', async () => client as any, {
+      operation: 'open', preparation_id: 'a0000000-0000-4000-8000-000000000001', server_name: 'git',
+      command: 'node', args: ['/fixed/installation/crabot-mcp-tools/dist/git/main.js'], env: {},
+    }, new AbortController().signal, owner, { memory_bytes: 1024 ** 3, pids: 192 })
+    return { preparation, client, call, missing: () => record === null,
+      loseRecord: () => { record = null;stopUnknown = true },
+      replaceOwner: () => { currentOwner = { ...owner, runtime_id: 'c'.repeat(64) } } }
+  }
+
+  it('retains the actual original stop observation when its consumption removes the Root row', async () => {
+    const f = original();await f.preparation.channel
+    expect(await f.preparation.observeStopped()).toBe(false)
+    await f.preparation.stop()
+    expect(f.client.consumeStopped).toHaveBeenCalledOnce();expect(f.missing()).toBe(true)
+    expect(await f.preparation.observeStopped()).toBe(true)
+    expect(f.call.mock.calls.filter(([r]) => r.method === 'create_domain')).toHaveLength(1)
+  })
+
+  it('does not turn an absent record and an unknown original stop into an exit proof', async () => {
+    const f = original();await f.preparation.channel;f.loseRecord()
+    await expect(f.preparation.stop()).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.client.consumeStopped).not.toHaveBeenCalled()
+    expect(await f.preparation.observeStopped()).toBe(false)
+  })
+
+  it('rejects the retained original stop when the current Core owner has changed', async () => {
+    const f = original();await f.preparation.channel;await f.preparation.stop();f.replaceOwner()
+    expect(await f.preparation.observeStopped()).toBe(false)
+  })
+
+  it('retains the original MCP domain identity shape check after metadata is consumed', async () => {
+    const f = original('unqualified-domain');await f.preparation.channel;await f.preparation.stop()
+    expect(await f.preparation.observeStopped()).toBe(false)
   })
 })

@@ -53,11 +53,13 @@ describe('Core owned-domain byte channel', () => {
     const consume=vi.fn(async(domain:ExecutionControlDomain,deadline:number)=>{
       expect(domain).toMatchObject({state:'stopped',stop_requested:true,prior_runtime:false})
       expect(channel.stdin.destroyed&&channel.stdout.destroyed&&channel.stderr.destroyed).toBe(true)
+      expect(channel.stopConfirmed).toBe(false)
       expect(deadline).toBeLessThanOrEqual(started+limits.closeMs+5)
       expect(f.call.mock.calls.at(-1)![0].method).toBe('stop_domain')
     })
     f.client.consumeStopped=consume
     await channel.close();expect(consume).toHaveBeenCalledOnce();expect(f.client.close).toHaveBeenCalledOnce()
+    expect(channel.stopConfirmed).toBe(true)
   })
 
   it('keeps a known stopped result successful when metadata confirmation fails',async()=>{
@@ -65,6 +67,7 @@ describe('Core owned-domain byte channel', () => {
     f.client.consumeStopped=consume
     await expect(channel.close()).resolves.toBeUndefined()
     expect(consume).toHaveBeenCalledOnce();expect(count(f,'stop_domain')).toBe(1);expect(count(f,'create_domain')).toBe(1)
+    expect(channel.stopConfirmed).toBe(true)
   })
 
   it('never sends consumption confirmation for an unknown original stop',async()=>{
@@ -73,6 +76,17 @@ describe('Core owned-domain byte channel', () => {
     f.call.mockImplementation(request=>request.method==='stop_domain'?Promise.reject(new ExecutionControlError('OUTCOME_UNKNOWN')):original(request))
     await expect(channel.close()).rejects.toThrow('OUTCOME_UNKNOWN')
     expect(consume).not.toHaveBeenCalled()
+    expect(channel.stopConfirmed).toBe(false)
+  })
+
+  it.each([{ prior_runtime: true }, { stop_requested: false }])('does not retain invalid stopped facts as a proof: %j', async changed => {
+    const f=fixture(),channel=await f.open(),original=f.call.getMockImplementation()!
+    f.call.mockImplementation(async request=>{
+      const result=await original(request)
+      return request.method==='stop_domain'?{...result,...changed}:result
+    })
+    await channel.close()
+    expect(channel.stopConfirmed).toBe(false)
   })
 
   it('withdraws queued input without stopping the domain until a separate exact close', async () => {

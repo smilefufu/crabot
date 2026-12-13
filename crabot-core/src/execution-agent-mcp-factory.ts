@@ -108,7 +108,7 @@ export function beginAgentMcpDomain(root: string, connect: () => Promise<Client>
         const status = await client.call({ method: 'get_status' })
         if (!status || !('owner' in status) || status.owner.instance_id !== owner.instance_id || status.owner.runtime_id !== owner.runtime_id) return false
         const value = await client.call({ method: 'inspect_execution', execution_id })
-        if (value === null) return knownFailure
+        if (value === null) return knownFailure || channel?.stopConfirmed === true && controlUuid(channel.domainId)
         return Object.keys(value).sort().join(',') === 'domain_id,execution_id,prior_runtime,state,stop_requested'
           && 'domain_id' in value && controlUuid(value.domain_id) && value.execution_id === execution_id
           && value.prior_runtime === false && value.state === 'stopped' && value.stop_requested === true

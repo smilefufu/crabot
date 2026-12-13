@@ -258,7 +258,8 @@
 - 目标保持：system mode 强制隔离和实际 CPU／内存／进程限额，跨用户访问为红线；user mode 默认开启，允许本人严重警告和独立认证后长期关闭、正常重启生效并持续提示。人类成果保留在本人原授权工作区。磁盘限额及存储迁移暂缓。
 - [已确认的实施计划及剩余工作量](crabot-docs/superpowers/plans/2026-12-09-harness-sandbox-approved-followups-implementation.md)记录验收条件、阻断、有效工时及外部等待。此前 254 行历史已[逐字归档](crabot-docs/research/2026-12-10-harness-sandbox-qualification-progress-history.md)，原失败、包／源码摘要、修复来源及边界保留。新独立优化记 follow-up；**完整所需链路通过前不提产品 PR**。
 
-- 回收源码 `4bd1a37c` 已保存，本轮 main 13 提交合入 `accf6405`；两处冲突分别保留卸载后菜单刷新／沙盒状态刷新和完整进程测试替身。CLI／Desktop 构建通过，Shared 403／Client 40 通过。Core 首轮受环境监听／进程观察权限影响，脚本全量混合 Node／Vitest 的运行器失败已拆分补验；Desktop 544 通过／4 失败／61 跳过、Node 脚本 2924 通过／28 失败／158 跳过，失败仍在定性，不宣称全量通过，不提产品 PR。新包组装改为复用原封签基底但不复制旧镜像，Guest 当前约 10.5 GiB 可用，原始包与恢复证据保持。
+- 回收源码 `4bd1a37c` 已保存，main 13 提交合入 `accf6405`；CLI／Desktop 构建、Shared 403／Client 40 通过。Core 全量 fork 152 文件／3533 项通过、17 跳过；pool boot 默认线程退出崩溃而 fork 正常退出。三个 Node 原失败用例独立复验 3／3；混用运行器、缺正式 Python 与 Electron 边界夹具失败分开记账，未宣称所有模块全量通过。
+- P129（源码 `49fd00dd`／封签 `ed024097…45d98`）正式包独立核全 33,339 项及 340 个 ARM64 ELF，180.914 秒正式初装、双 UID 45.789 秒管理员冷建、首轮双真实 Git／Core ACK 原生回收通过。第二轮实证：已消费删除的域被 MCP 后续观察误判 cleanup_unknown；局部修复保留原可信停止和闭流事实，仍核当前运行代／UUID，117 项及构建通过，待新正式包。实际升级在目标 state 拒绝，资源池升级／Root 与 boot 来源接线尚缺，仍为阻断；旧现场完整归档，不以初装替代升级。两份无引用客体重复包清理约 3.24 GiB，宿主原件完整留存；导入新镜像后客体约 5.15 GiB 可用。[包／失败与边界](crabot-docs/research/2026-12-13-system-domain-record-metadata-components.md#p129-正式包与升级阻断)。
 
 | 交付范围 | 当前已验证 | 剩余验收／阻断 |
 | --- | --- | --- |

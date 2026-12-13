@@ -41,6 +41,7 @@ export class ExecutionDomainChannel {
   private openingUntil: number | null = null
   private createCapacityRejected = false
   private disposed = false
+  private confirmedStop = false
   private closing?: Promise<void>
 
   private constructor(private readonly client: Client, private readonly owner: ExecutionResourceOwner,
@@ -108,6 +109,7 @@ export class ExecutionDomainChannel {
 
   get exitCode(): number | null { return this.observedExit }
   get domainId(): string | undefined { return this.domain?.domain_id }
+  get stopConfirmed(): boolean { return this.phase === 'closed' && this.confirmedStop }
 
   /** Serializes only short fresh proofs, not MCP/business requests; one private writer slot is reserved. */
   assertCurrent = (): Promise<void> => this.verify(false)
@@ -149,6 +151,7 @@ export class ExecutionDomainChannel {
       } catch { throw new ExecutionControlError('OUTCOME_UNKNOWN') }
       finally {
         if(consumed) {
+          this.confirmedStop = consumed.prior_runtime === false && consumed.stop_requested === true
           try{await this.client.consumeStopped?.(consumed,deadline)}catch{ /* Metadata failure cannot revoke known business stop. */ }
         }
         clearTimeout(timer); this.disposeClient(); this.phase = 'closed'
