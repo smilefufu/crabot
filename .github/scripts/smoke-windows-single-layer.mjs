@@ -23,15 +23,12 @@ try {
   await verifyDesktopPrograms(path.join(target, 'program/core'), gui, record)
   for (const absent of ['data', 'desktop-installation.json', 'current-release.json', 'CrabotInstaller.exe', 'resources/offline']) await assert.rejects(fs.lstat(path.join(target, absent)), { code: 'ENOENT' })
   const verifyShortcut = path.join(root, 'verify-shortcuts.ps1')
-  // The link and the expectation are compared after resolving both to the
-  // canonical file: the same path may be written as a short 8.3 name on one
-  // side and a full name on the other, and a broken target stops resolving.
-  const resolve = 'param([string]$Text) $item = $null; try { $item = Get-Item -LiteralPath $Text } catch { throw "Unresolvable shortcut target: $Text" }; return [string]$item.FullName'
-  await fs.writeFile(verifyShortcut, `$resolve = { ${resolve} }\n` +
-    `$s=New-Object -ComObject WScript.Shell; foreach($k in @('Programs','Desktop')){\n` +
-    `  $p=Join-Path ([Environment]::GetFolderPath($k)) 'Crabot.lnk'; if(!(Test-Path -LiteralPath $p)){throw "Missing $k shortcut: $p"}\n` +
-    `  $r=& $resolve ([string]$s.CreateShortcut($p).TargetPath); $e=& $resolve ([string]$env:CRABOT_EXPECTED_GUI)\n` +
-    `  if($r -ne $e){throw "Unexpected $k shortcut target: '$r' expected '$e'"}}\n`)
+  // One line, like the comparison this replaces: that form is proven to read
+  // the real target on the CI PowerShell. Both sides resolve to the canonical
+  // file first, so the same path written as a short 8.3 name on one side and a
+  // full name on the other no longer reads as a difference; a broken target
+  // fails to resolve and is named.
+  await fs.writeFile(verifyShortcut, `$s=New-Object -ComObject WScript.Shell; foreach($k in @('Programs','Desktop')){$p=Join-Path ([Environment]::GetFolderPath($k)) 'Crabot.lnk'; if(!(Test-Path -LiteralPath $p)){throw "Missing $k shortcut: $p"}; $t=$s.CreateShortcut($p).TargetPath; if([string]::IsNullOrWhiteSpace($t)){throw "Empty $k shortcut target"}; if(!(Test-Path -LiteralPath $t -PathType Leaf)){throw "Unresolvable $k shortcut target: '$t'"}; $r=(Get-Item -LiteralPath $t).FullName; $e=(Get-Item -LiteralPath $env:CRABOT_EXPECTED_GUI).FullName; if($r -ne $e){throw "Unexpected $k shortcut target: '$r' expected '$e'"}}`)
 
   await execute(path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'), ['-NoProfile', '-NonInteractive', '-File', verifyShortcut], { env: { ...process.env, CRABOT_EXPECTED_GUI: path.join(gui, 'Crabot.exe') }, timeout: 30000 })
   console.log('CRABOT_WINDOWS_SINGLE_LAYER ' + JSON.stringify({ exact_exe: true, full_gui_and_core_inventory: true, desktop_and_start_menu_shortcuts: true, elapsed_ms: Date.now() - started, data_initialized: false, second_installer: false, gui_or_core_started: false }))
