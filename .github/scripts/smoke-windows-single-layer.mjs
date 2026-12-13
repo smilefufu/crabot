@@ -26,7 +26,7 @@ try {
   // The link and the expectation are compared after resolving both to the
   // canonical file: the same path may be written as a short 8.3 name on one
   // side and a full name on the other, and a broken target stops resolving.
-  const resolve = 'param([string]$Text) try { return [string](Get-Item -LiteralPath $Text).FullName } catch { throw "Unresolvable shortcut target: $Text" }'
+  const resolve = 'param([string]$Text) $item = $null; try { $item = Get-Item -LiteralPath $Text } catch { throw "Unresolvable shortcut target: $Text" }; return [string]$item.FullName'
   await fs.writeFile(verifyShortcut, `$resolve = { ${resolve} }\n` +
     `$s=New-Object -ComObject WScript.Shell; foreach($k in @('Programs','Desktop')){\n` +
     `  $p=Join-Path ([Environment]::GetFolderPath($k)) 'Crabot.lnk'; if(!(Test-Path -LiteralPath $p)){throw "Missing $k shortcut: $p"}\n` +
