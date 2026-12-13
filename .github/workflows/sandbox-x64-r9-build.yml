@@ -27,13 +27,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22.22.3'
-      - name: Fetch the approved fixed draft asset
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Reuse the verified source bundle from this test branch
         shell: bash
-        run: |
-          gh api --allow-escape-sequences -H 'Accept: application/octet-stream' \
-            repos/smilefufu/crabot/releases/assets/875877249 > "$RUNNER_TEMP/r9-source.bundle"
+        run: cp qualifier/.github/qualification/crabot-r9-source.bundle "$RUNNER_TEMP/r9-source.bundle"
       - name: Verify source restoration and prepare native build tools
         shell: bash
         run: |
