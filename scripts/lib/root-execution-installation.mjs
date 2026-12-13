@@ -4,7 +4,7 @@ import path from 'node:path'
 import { createHash } from 'node:crypto'
 import location from './cli-location.cjs'
 import product from './product-runtime.cjs'
-import { verifyCoreRelease } from './core-release.mjs'
+import { verifyCoreRelease, verifyLinuxUserCoreBase, isLinuxUserExecutionBackendPath } from './core-release.mjs'
 import hostExecution from './system-host-execution.cjs'
 
 const fail = (detail = '') => { throw Object.assign(new Error('执行保护安装无法核验。' + detail + '请管理员检查当前选中的完整受管发行及其只读权限，使用完整匹配安装包修复。'),
@@ -19,14 +19,17 @@ function protectedEntry(file, directory, readable = true) {
   }
 }
 
-function protectedTree(root, directory = root) {
+function protectedTree(root, directory = root, linuxUserBase = false) {
   protectedEntry(directory, true)
   for (const name of fs.readdirSync(directory)) {
-    const file = path.join(directory, name), info = fs.lstatSync(file)
+    const file = path.join(directory, name)
+    if (linuxUserBase && isLinuxUserExecutionBackendPath(path.relative(root, file).split(path.sep).join('/'))) continue
+    const info = fs.lstatSync(file)
     if (info.isSymbolicLink()) {
       const relative = path.relative(root, fs.realpathSync(file))
-      if (info.uid !== 0 || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) fail('载荷链接 ' + JSON.stringify(file) + ' 的归属或边界不安全。')
-    } else if (info.isDirectory()) protectedTree(root, file)
+      if (info.uid !== 0 || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)
+        || linuxUserBase && isLinuxUserExecutionBackendPath(relative.split(path.sep).join('/'))) fail('载荷链接 ' + JSON.stringify(file) + ' 的归属或边界不安全。')
+    } else if (info.isDirectory()) protectedTree(root, file, linuxUserBase)
     else protectedEntry(file, false)
   }
 }
@@ -39,6 +42,15 @@ async function digest(file) {
 
 /** Current installation integrity/ownership only; no process, resource or backend readiness is granted. */
 export async function verifyRootExecutionInstallation(root, scope) {
+  return verifyRootInstallation(root, scope, false)
+}
+
+/** Personal base integrity only; this never qualifies the execution backend or grants business readiness. */
+export async function verifyLinuxUserExecutionBaseInstallation(root) {
+  return verifyRootInstallation(root, 'user', true)
+}
+
+async function verifyRootInstallation(root, scope, linuxUserBase) {
   let stage = '管理员身份与规范安装路径'
   try {
     if (!['system', 'user'].includes(scope) || process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0 || typeof root !== 'string'
@@ -52,12 +64,13 @@ export async function verifyRootExecutionInstallation(root, scope) {
     const launcher = path.join(install, 'bin/crabot')
     protectedEntry(path.dirname(launcher), true)
     for (const file of [launcher, path.join(install, 'cli-installation.json'), path.join(install, 'current-core')]) protectedEntry(file, false)
-    protectedTree(root)
+    if (linuxUserBase && hostExecution.requiresManagedSystemExecution({ scope })) fail('宿主已有 system mode 登记，不能选择个人底座入口。')
+    protectedTree(root, root, linuxUserBase)
     stage = '当前 ' + scope + ' 版本选择'
     const selected = location.assertSelectedCli(root)
     if (!selected || selected.scope !== scope || selected.root !== install || selected.coreRoot !== root) fail('当前目录不是所需模式的已选中 Core。')
-    stage = '完整 Core 文件清单'
-    const release = await verifyCoreRelease(root)
+    stage = linuxUserBase ? '个人启动底座文件清单' : '完整 Core 文件清单'
+    const release = await (linuxUserBase ? verifyLinuxUserCoreBase(root) : verifyCoreRelease(root))
     if (release.inventory_sha256 !== selected.id) fail('完整 Core 文件清单与所选版本不一致。')
     stage = '内置运行环境与固定程序'
     const runtime = product.loadProductRuntime(root, { required: true })

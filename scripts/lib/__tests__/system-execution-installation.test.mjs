@@ -12,7 +12,7 @@ import { verifySystemExecutionInstallation } from '../system-execution-installat
 import { verifyLinuxUserExecutionInstallation } from '../linux-user-execution-installation.mjs'
 import { createLinuxUserManagedCoreLauncher } from '../linux-user-managed-core.mjs'
 import { bindLinuxUserController } from '../linux-user-controller.mjs'
-import { verifyExecutionInstallation } from '../root-execution-installation.mjs'
+import { verifyExecutionInstallation, verifyLinuxUserExecutionBaseInstallation } from '../root-execution-installation.mjs'
 
 const digest = bytes => createHash('sha256').update(bytes).digest('hex')
 const options = { skip: process.platform === 'win32' }
@@ -175,6 +175,40 @@ test('a Root-published personal payload returns only its fixed controller withou
   assert.equal(fs.existsSync(path.join(f.install, 'state')), false)
   await assert.rejects(verifySystemExecutionInstallation(f.root), { code: 'CRABOT_EXECUTION_INSTALLATION_UNVERIFIED' })
 })
+
+test('personal base verifies protected programs independently of a damaged backend', options, async t => {
+  const f = await fixture(t, 'user')
+  fs.mkdirSync(path.join(f.root, '.execution-images'))
+  fs.writeFileSync(path.join(f.root, '.execution-images/work.tar'), 'original image')
+  await f.reseal()
+  fs.unlinkSync(path.join(f.root, '.execution-images/work.tar'))
+  const value = await verifyLinuxUserExecutionBaseInstallation(f.root)
+  assert.equal(value.core_id, f.id)
+  assert.equal(value.programs.controller, path.join(f.root, 'scripts/linux-user-service.mjs'))
+  assert.equal(Object.isFrozen(value), true)
+  await assert.rejects(verifyLinuxUserExecutionInstallation(f.root), { code: 'CRABOT_EXECUTION_INSTALLATION_UNVERIFIED' })
+})
+
+for (const fault of ['owner', 'writable', 'controller', 'scope', 'selection', 'forced-system', 'link']) {
+  test('personal base retains Root and program boundaries for ' + fault, options, async t => {
+    const f = await fixture(t, fault === 'scope' ? 'system' : 'user')
+    if (fault === 'owner') f.patch.set(path.join(f.root, 'node_modules/nested/code.js'), { uid: 62001 })
+    if (fault === 'writable') fs.chmodSync(path.join(f.root, 'node_modules/nested/code.js'), 0o666)
+    if (fault === 'controller') fs.unlinkSync(path.join(f.root, 'scripts/linux-user-service.mjs'))
+    if (fault === 'selection') fs.writeFileSync(path.join(f.install, 'current-core'), 'd'.repeat(64) + '\n')
+    if (fault === 'forced-system') {
+      const exists = fs.existsSync
+      t.mock.method(fs, 'existsSync', p => p === '/etc/crabot/cluster.version' || exists(p))
+    }
+    if (fault === 'link') {
+      fs.mkdirSync(path.join(f.root, '.execution-runtime'))
+      fs.writeFileSync(path.join(f.root, '.execution-runtime/backend.js'), '// backend fixture')
+      fs.symlinkSync('../.execution-runtime/backend.js', path.join(f.root, 'node_modules/backend.js'))
+      await f.reseal()
+    }
+    await assert.rejects(verifyLinuxUserExecutionBaseInstallation(f.root), { code: 'CRABOT_EXECUTION_INSTALLATION_UNVERIFIED' })
+  })
+}
 
 for (const kind of ['scope', 'owner', 'bytes', 'controller', 'selection', 'effective-uid']) {
   test('personal payload verification refuses ' + kind + ' changes before granting fixed program references', options, async t => {
