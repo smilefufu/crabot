@@ -1,0 +1,10 @@
+{
+  "source": "b26e33d53a55d596e86f283ccbd4efa0c2e66840",
+  "bundle_ref": "refs/heads/feat/harness-sandbox-admin-20261203",
+  "bytes": 3095615,
+  "sha256": "a7358e1f2a3ae9b2abae5782d14eedd49de22244cec2a548da1b02d88afa0b48",
+  "release_id": 473825419,
+  "asset_id": 875877249,
+  "release_tag": "sandbox-qualification-p09-20261208",
+  "draft": true
+}

@@ -1,0 +1,63 @@
+name: Temporary R9 same-source native x64 package
+on:
+  push:
+    branches:
+      - test/sandbox-x64-r9-20261214
+permissions:
+  contents: read
+jobs:
+  native-r9-package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: qualifier
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          path: product-source
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.3'
+      - name: Fetch the approved fixed draft asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh api --allow-escape-sequences -H 'Accept: application/octet-stream' \
+            repos/smilefufu/crabot/releases/assets/875877249 > "$RUNNER_TEMP/r9-source.bundle"
+      - name: Verify source restoration and prepare native build tools
+        shell: bash
+        run: |
+          python3 -I -B qualifier/.github/scripts/test_sandbox_x64_restore_source.py
+          python3 -I -B qualifier/.github/scripts/test_sandbox_x64_current_build.py
+          python3 -I -B qualifier/.github/scripts/sandbox-x64-restore-source.py \
+            --source="$GITHUB_WORKSPACE/product-source" --bundle="$RUNNER_TEMP/r9-source.bundle"
+          sudo -n apt-get update -qq
+          sudo -n apt-get install -y --no-install-recommends build-essential libcurl4-openssl-dev libexpat1-dev zlib1g-dev
+      - name: Build the same source as ARM64 using fixed verified inputs
+        shell: bash
+        run: |
+          python3 -I -B qualifier/.github/scripts/sandbox-x64-public-build.py \
+            --source="$GITHUB_WORKSPACE/product-source"
+      - name: Retain native package and immutable input proof
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: x64-r9-formal-package
+          retention-days: 14
+          compression-level: 0
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/crabot-x64-current-build/*.log
+            ${{ runner.temp }}/crabot-x64-current-build/package-proof.json
+            ${{ runner.temp }}/crabot-x64-current-build/public-dependency-reuse.json
+            ${{ runner.temp }}/crabot-x64-current-build/current-system-linux-x64.tar.gz
