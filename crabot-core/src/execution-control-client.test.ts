@@ -53,6 +53,14 @@ it('bounds pending requests and returns unknown on a mutating request timeout wi
   await vi.advanceTimersByTimeAsync(51);await rejection
   expect(socket.packets).toHaveLength(1);expect(socket.destroyed).toBe(true)
 })
+it('keeps a lost metadata write distinct from a read without replaying any business bytes',async()=>{
+  const client=await connectExecutionControl('/run/crabot',()=>server,limits)
+  vi.useFakeTimers()
+  const pending=client.call({method:'retire_domain',domain_id:'original'}),rejected=expect(pending).rejects.toThrow('OUTCOME_UNKNOWN')
+  await vi.advanceTimersByTimeAsync(51);await rejected
+  expect(socket.packets).toHaveLength(1)
+  expect(JSON.parse(socket.packets[0].subarray(4).toString()).method).toBe('retire_domain')
+})
 it('does not expose arbitrary server error text or accept a response for another request',async()=>{
   for(const response of [{version:1,id:1,ok:false,error:{code:'raw-secret'}},{version:1,id:2,ok:true,result:null}]) {
     socket=new ClientSocket()

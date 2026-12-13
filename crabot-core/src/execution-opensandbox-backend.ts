@@ -1,4 +1,7 @@
 import path from 'node:path'
+import fs from 'node:fs'
+import { createHash } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import type { ExecutionControlContext } from './execution-control-dispatch.js'
 import type { ExecutionControlCreateRequest, ExecutionControlOutput } from './execution-control-types.js'
 import type { ExecutionDomainBackend, PreparedExecutionDomain } from './execution-domain-coordinator.js'
@@ -11,6 +14,7 @@ import { OpenSandboxCreationJournal, sameOpenSandboxCreationBinding, validOpenSa
 import { ExecutionOpenSandboxClient } from './execution-opensandbox-client.js'
 import { ExecutionBridgeClient } from './execution-bridge-client.js'
 import { controlErrorCode, controlUuid, ExecutionControlError } from './execution-control-protocol.js'
+import type { DomainRetirementQualification } from './execution-domain-retirement-files.js'
 
 export interface PreparedOpenSandboxResources {
   resources:ExecutionResourceVector
@@ -34,6 +38,8 @@ export interface OpenSandboxResources {
   reclaim(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<ExecutionDomainEvidence>
   reconcile(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<void>
   retire(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<void>
+  assertRetired?(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan|null):Promise<void>
+  forgetRetired?(record:ExecutionDomainRecord):void
 }
 interface Creation {active:boolean;owned:boolean;attempted:boolean;settled:boolean;preparationSettled():boolean}
 type StopStage='verify_plan'|'observe_creation'|'observe_preparation'|'reconcile_slot'|'dispose_preparation'
@@ -233,6 +239,50 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
       throw error
     }
     receipt?.remove()
+    this.creations.delete(record.domain_id)
+  }
+
+  /** Original producer closure only; neither a resource-return proof nor permission to remove metadata. */
+  assertRetirementQuiescent(record:ExecutionDomainRecord):void {
+    this.assertOpen()
+    const creation=this.creations.get(record.domain_id)
+    if(record.state!=='stopped'||!controlUuid(record.domain_id)||this.bridges.has(record.domain_id)||this.observers.has(record.domain_id)
+      ||creation&&(creation.active||!creation.preparationSettled()))throw new ExecutionControlError('NOT_READY')
+  }
+
+  /** Root independently qualifies a stopped original. It never repeats a backend or helper operation. */
+  async qualifyRetirement(record:ExecutionDomainRecord):Promise<DomainRetirementQualification> {
+    record=structuredClone(record)
+    this.assertRetirementQuiescent(record)
+    if(!this.resources.assertRetired)throw new ExecutionControlError('NOT_READY')
+    let plan:OpenSandboxExecutionPlan
+    try{plan=this.load(record)}catch(error){
+      const local=this.creations.get(record.domain_id)
+      if((error as NodeJS.ErrnoException).code!=='ENOENT'||record.sandbox_id!==null||!local||local.active||local.attempted||!local.preparationSettled())throw new ExecutionControlError('NOT_READY')
+      const absent=()=>{
+        for(const role of ['domain','creation','create-receipt']) {
+          try{fs.lstatSync(path.join(this.plans,role+'-'+record.domain_id+'.json'));throw new ExecutionControlError('NOT_READY')}
+          catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error}
+        }
+      }
+      absent()
+      await this.resources.assertRetired(record,null)
+      this.assertRetirementQuiescent(record);absent()
+      if(this.creations.get(record.domain_id)!==local||local.active||local.attempted)throw new ExecutionControlError('NOT_READY')
+      return {sha256:createHash('sha256').update(JSON.stringify({original:record,not_attempted:true})).digest('hex'),absent:['domain','creation','create-receipt']}
+    }
+    const creator=new OpenSandboxCreationJournal(this.plans,plan),stage=creator.load(record).initial
+    if(stage.version!==2||stage.phase!=='retired'||creator.receipt(stage))throw new ExecutionControlError('NOT_READY')
+    await this.resources.assertRetired(record,plan)
+    if((await this.platform.containers(record.domain_id)).length||record.sandbox_id&&(await this.platform.sandboxContainers(record.sandbox_id)).length)throw new ExecutionControlError('NOT_READY')
+    this.assertRetirementQuiescent(record)
+    if(!isDeepStrictEqual(this.load(record),plan)||!isDeepStrictEqual(creator.load(record).initial,stage)||creator.receipt(stage))throw new ExecutionControlError('NOT_READY')
+    return {sha256:createHash('sha256').update(JSON.stringify({original:record,plan,creation:stage})).digest('hex'),absent:['create-receipt']}
+  }
+
+  forgetRetired(record:ExecutionDomainRecord):void {
+    this.assertRetirementQuiescent(record)
+    this.resources.forgetRetired?.(record)
     this.creations.delete(record.domain_id)
   }
 

@@ -9,7 +9,7 @@ import location from './cli-location.cjs'
 import product from './product-runtime.cjs'
 import { SystemOperationStore } from './system-operation.mjs'
 import { systemError } from './system-registry.mjs'
-import { verifyRootExecutable } from './system-user.mjs'
+import { verifyRootDirectory, verifyRootExecutable } from './system-user.mjs'
 import { readSystemBootId } from './system-context.mjs'
 import { coordinatorUnit } from './system-coordinator.mjs'
 import { assertExecutionHostMountNamespace, readExecutionHostNamespace } from './execution-host-namespace.mjs'
@@ -25,6 +25,18 @@ const execute = promisify(execFile)
 const digest = bytes => createHash('sha256').update(bytes).digest('hex')
 const reject = detail => { throw systemError(detail, 'CRABOT_SYSTEM_PLATFORM_HANDOFF_UNVERIFIED') }
 const unverified = () => reject('执行保护交接的原身份或退出结果尚未核实。请先用 sudo crabot system status 查看原作业。')
+
+/** Source Root may finish an original intent; a target that does not understand it may never inherit it. */
+export function assertExecutionRetirementHandoff(sourceRoot) {
+  const directory=path.join(state,'domain-gc'),module=path.join(sourceRoot,'crabot-core/dist/execution-domain-metadata-owner.js')
+  const pending=()=>reject('上次工作的内部记录尚待整理，暂不交接执行保护。请核对 crabot-execution.service 日志，设施恢复后重试原实例的正常停止，再用 sudo crabot system recover 继续原作业；不要手删状态或放宽限额。')
+  let supported=false
+  try{fs.lstatSync(module);verifyRootExecutable(module);supported=true}catch(error){if(error.code!=='ENOENT')return pending()}
+  let info
+  try{info=fs.lstatSync(directory)}catch(error){if(error.code==='ENOENT'&&!supported)return;return pending()}
+  try{verifyRootDirectory(directory)}catch{return pending()}
+  if((info.mode&0o777)!==0o700||fs.readdirSync(directory).length)pending()
+}
 
 function readBounded(file, maximum) {
   verifyRootExecutable(file)
@@ -188,6 +200,7 @@ export async function systemExecutionUpgradeOperations(plan, { registry, checkSn
       || facts.MainPID !== '0' || fs.existsSync(controlGroup + '/cgroup.events')
       && !readBounded(controlGroup + '/cgroup.events', 1024).toString().split('\n').includes('populated 0')) unverified()
     if (original.boot_id === readSystemBootId() && isDeepStrictEqual(native.inspectProcess(original.peer.pid), original.peer)) unverified()
+    assertExecutionRetirementHandoff(source.root)
     assertJob()
   }
   const prepare = async original => {
@@ -223,6 +236,7 @@ export async function systemExecutionUpgradeOperations(plan, { registry, checkSn
           || ledger.list('domain').some(row => row.state !== 'stopped') || ledger.list('commitment').length
           || ledger.list('work_slot').some(row => row.lease !== null)) unverified()
       } finally { ledger.close() }
+      assertExecutionRetirementHandoff(source.root)
       if (!producerMatch(original, await checkSource())) unverified()
       return original
     },

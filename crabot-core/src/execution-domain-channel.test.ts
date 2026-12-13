@@ -48,6 +48,33 @@ const count = (f: ReturnType<typeof fixture>, method: ExecutionControlRequest['m
 const fakeClock = () => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] })
 
 describe('Core owned-domain byte channel', () => {
+  it('consumes metadata only after stopped and I/O closure, using the remaining original deadline',async()=>{
+    const f=fixture(),channel=await f.open(),started=Date.now()
+    const consume=vi.fn(async(domain:ExecutionControlDomain,deadline:number)=>{
+      expect(domain).toMatchObject({state:'stopped',stop_requested:true,prior_runtime:false})
+      expect(channel.stdin.destroyed&&channel.stdout.destroyed&&channel.stderr.destroyed).toBe(true)
+      expect(deadline).toBeLessThanOrEqual(started+limits.closeMs+5)
+      expect(f.call.mock.calls.at(-1)![0].method).toBe('stop_domain')
+    })
+    f.client.consumeStopped=consume
+    await channel.close();expect(consume).toHaveBeenCalledOnce();expect(f.client.close).toHaveBeenCalledOnce()
+  })
+
+  it('keeps a known stopped result successful when metadata confirmation fails',async()=>{
+    const f=fixture(),channel=await f.open(),consume=vi.fn(async()=>{throw new Error('metadata only')})
+    f.client.consumeStopped=consume
+    await expect(channel.close()).resolves.toBeUndefined()
+    expect(consume).toHaveBeenCalledOnce();expect(count(f,'stop_domain')).toBe(1);expect(count(f,'create_domain')).toBe(1)
+  })
+
+  it('never sends consumption confirmation for an unknown original stop',async()=>{
+    const f=fixture(),channel=await f.open(),original=f.call.getMockImplementation()!,consume=vi.fn(async()=>{})
+    f.client.consumeStopped=consume
+    f.call.mockImplementation(request=>request.method==='stop_domain'?Promise.reject(new ExecutionControlError('OUTCOME_UNKNOWN')):original(request))
+    await expect(channel.close()).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(consume).not.toHaveBeenCalled()
+  })
+
   it('withdraws queued input without stopping the domain until a separate exact close', async () => {
     const f = fixture(), channel = await f.open(), original = f.call.getMockImplementation()!
     let finish!: () => void
@@ -382,8 +409,9 @@ describe('Core owned-domain byte channel', () => {
     const f = fixture(), channel = await f.open()
     const pending = expect(write(channel, Buffer.from('late input'))).rejects.toThrow('NOT_READY')
     await vi.advanceTimersByTimeAsync(1)
-    await channel.close()
-    await vi.advanceTimersByTimeAsync(3 * limits.pollMs)
+    const closing=channel.close()
+    await vi.advanceTimersByTimeAsync(4 * limits.pollMs)
+    await closing
     await pending
     expect(count(f, 'get_status')).toBe(2)
     expect(writes(f)).toHaveLength(1)

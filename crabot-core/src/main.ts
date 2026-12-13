@@ -19,6 +19,7 @@ import { ExecutionAgentWorkerTerminalBroker } from './execution-agent-worker-ter
 import { ExecutionAgentManagedCodexBroker } from './execution-agent-managed-codex-broker.js'
 import { beginAgentMcpDomain } from './execution-agent-mcp-factory.js'
 import { connectExecutionControl } from './execution-control-client.js'
+import { ExecutionDomainRetirementClient } from './execution-domain-retirement-client.js'
 import { parseLinuxExecutionInstalledProfile } from './execution-installed-profile.js'
 import { unpreparedUserSandbox } from './user-sandbox-startup.js'
 
@@ -163,13 +164,16 @@ async function main(): Promise<void> {
   })
 
 
-  const connectAgentDomain = () => connectExecutionControl('/run/crabot-execution-control',
+  const openAgentDomain = () => connectExecutionControl('/run/crabot-execution-control',
     require('../../scripts/lib/process-identity.cjs').inspectPeerCredentials,
     { inFlight: 4, frameBytes: 65536, pendingBytes: 131080, requestMs: 45000 })
   const agentMcpDomains = managedSystem ? new ExecutionAgentMcpRegistry(32) : undefined
   const installedExecutionProfile = managedSystem
     ? parseLinuxExecutionInstalledProfile(JSON.parse(fs.readFileSync(path.join(CRABOT_ROOT, 'execution-profile.json'), 'utf-8')))
     : undefined
+  const domainRetirement=installedExecutionProfile?new ExecutionDomainRetirementClient(managedSystem.owner,
+    2*installedExecutionProfile.work_slots_per_instance,openAgentDomain):undefined
+  const connectAgentDomain=domainRetirement?.connect??openAgentDomain
   const work = installedExecutionProfile?.workload.work
   const agentMcpBroker = work && agentMcpDomains ? new ExecutionAgentMcpBroker(agentMcpDomains, (request, signal, desktop) =>
     beginAgentMcpDomain(CRABOT_ROOT, connectAgentDomain, request, signal, managedSystem.owner, work, desktop), 32, 64) : undefined

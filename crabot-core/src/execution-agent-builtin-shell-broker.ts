@@ -203,6 +203,7 @@ export class ExecutionAgentBuiltinShellBroker {
       for (const entry of this.calls.values()) {
         if (entry.domain?.domain_id === domain.domain_id) this.forget(entry)
       }
+      try{await client.consumeStopped?.(stopped,Date.now())}catch{ /* Retain only the metadata handle; business stop is confirmed. */ }
       return true
     } catch {
       return false

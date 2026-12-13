@@ -92,6 +92,54 @@ export class LinuxExecutionObjectCapacity {
     await this.observe(this.checks('provision').map(check=>({...check,reserve:0})))
   }
 
+  /** Read-only proof over every original fixed Core parent; other UIDs may keep running. No credit return. */
+  async qualifyCoreExit(targets:ReadonlyArray<Target>,uid:number,native:{inspectProcess(pid:number):{pid:number;owner:string}|null},
+    assertIdle:()=>true):Promise<()=>true> {
+    const p=this.profile()
+    if(!Number.isSafeInteger(uid)||uid<1||uid>0xfffffffe||targets.length!==p.max_control_slots)invalid()
+    const checks=targets.map(target=>({...this.checks('control',target,p).at(-1)!,reserve:0}))
+    if(checks.some((c,i)=>checks.some((other,j)=>i!==j&&(c.scope.cgroup_path===other.scope.cgroup_path
+      ||within(c.scope.cgroup_path,other.scope.cgroup_path)))))invalid()
+    const current=()=>{this.profile();if(assertIdle()!==true)invalid()}
+    current()
+    // Keep PID 1 queries sequential within Root's existing process budget.
+    for(const check of checks){await this.observe([check]);current()}
+    const verify=():true=>{
+      current()
+      for(const check of checks) {
+        const root='/sys/fs/cgroup'+check.scope.cgroup_path,before=this.kernel(check)
+        const pids=count(read(root+'/pids.max',128))
+        if(pids<1||pids>1048576)invalid()
+        const directories=[root],seen=new Set<number>();let visited=0
+        while(directories.length) {
+          const directory=directories.pop()!
+          if(++visited>p.control_max_descendants+1||fs.realpathSync(directory)!==directory)invalid()
+          const info=fs.lstatSync(directory)
+          if(!info.isDirectory()||info.uid!==0||info.mode&0o022)invalid()
+          for(const name of ['cgroup.procs','cgroup.threads','cgroup.subtree_control']) {
+            const file=fs.lstatSync(directory+'/'+name)
+            if(!file.isFile()||file.uid!==0||file.mode&0o022)invalid()
+          }
+          const procs=read(directory+'/cgroup.procs',Math.min(1048576,pids*16))
+          for(const value of procs?procs.split('\n'):[]) {
+            if(!/^[1-9][0-9]*$/.test(value)||!Number.isSafeInteger(Number(value)))invalid()
+            const pid=Number(value);seen.add(pid)
+            if(seen.size>pids)invalid()
+            const peer=native.inspectProcess(pid)
+            if(!peer||peer.pid!==pid||!/^(0|[1-9][0-9]*)$/.test(peer.owner)||!Number.isSafeInteger(Number(peer.owner))
+              ||Number(peer.owner)>0xfffffffe||Number(peer.owner)===uid)invalid()
+          }
+          const entries=fs.readdirSync(directory,{withFileTypes:true})
+          if(entries.length>p.control_max_descendants+256||entries.some(entry=>entry.isSymbolicLink()))invalid()
+          for(const entry of entries)if(entry.isDirectory())directories.push(path.join(directory,entry.name))
+        }
+        if(visited!==before.visible+1||this.kernel(check).visible!==before.visible)invalid()
+      }
+      current();return true
+    }
+    verify();return verify
+  }
+
   /** Observe the object about to be created while retaining the full in-helper reserve. */
   verifyHelperLaunch(pending:ReadonlyArray<string>):void {
     const p=this.profile()

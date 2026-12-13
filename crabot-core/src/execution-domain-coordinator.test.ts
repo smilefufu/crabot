@@ -13,7 +13,7 @@ import type { ExecutionDomainEvidence, ExecutionDomainRecord } from './execution
 const roots:string[]=[],admissions:ExecutionResourceAdmission[]=[]
 afterEach(()=>{vi.restoreAllMocks();for(const admission of admissions.splice(0))admission.close();for(const directory of roots.splice(0))fs.rmSync(directory,{recursive:true,force:true})})
 const proof=(record:ExecutionDomainRecord,state:'running'|'stopped'='running'):ExecutionDomainEvidence=>({...record,state,creation_settled:true,ownership_verified:true,isolation_verified:true,resource_limits_verified:true,resources_reclaimed:state==='stopped',resource_floor:null})
-function fixture(recordCapacity?:ExecutionDomainRecordCapacity) {
+function fixture(recordCapacity?:ExecutionDomainRecordCapacity,metadata?:ConstructorParameters<typeof ExecutionDomainCoordinator>[7]) {
   const directory=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'crabot-domain-coordinator-')));roots.push(directory);fs.chmodSync(directory,0o700)
   DurableExecutionResourceLedger.initialize(directory);DurableExecutionDomainRegistry.initialize(directory)
   const ledger=new DurableExecutionResourceLedger(directory,{memory_bytes:1000,pids:10},new Map([['a',{memory_bytes:1000,pids:10}],['b',{memory_bytes:1000,pids:10}]]),32768)
@@ -28,11 +28,78 @@ function fixture(recordCapacity?:ExecutionDomainRecordCapacity) {
     stop:vi.fn(async record=>proof(record,'stopped')),prepareResourceReturn:vi.fn(async record=>proof(record,'stopped')),
     write:vi.fn(async()=>{}),read:vi.fn(async()=>({chunks:[],next_offset:0,eof:false,exit_code:null})),retire:vi.fn(async()=>{})}
   const policy=vi.fn(async()=>({state:'ready' as const,reason_codes:[]}))
-  const coordinator=new ExecutionDomainCoordinator(ledger,domains,admission,backend,policy,5000,recordCapacity)
+  const coordinator=new ExecutionDomainCoordinator(ledger,domains,admission,backend,policy,5000,recordCapacity,metadata)
   return {directory,ledger,domains,admission,context,request,backend,policy,coordinator,create,releasePreparation,expire:()=>{current=false}}
 }
 
 describe.skipIf(process.platform==='win32')('durable real-backend dispatch ordering',()=>{
+  it('delegates an ACK only to the trusted metadata owner without stopping or replaying business',async()=>{
+    const metadata={pending:()=>[],retire:vi.fn(async()=>{}),beforeCreate:vi.fn(async()=>{}),resume:vi.fn(async()=>{})}
+    const f=fixture(undefined,metadata)
+    await f.coordinator.retire(f.context,'original')
+    expect(metadata.retire).toHaveBeenCalledWith(f.context,'original')
+    expect(f.backend.prepare).not.toHaveBeenCalled();expect(f.backend.stop).not.toHaveBeenCalled()
+    f.expire();await expect(f.coordinator.retire(f.context,'original')).rejects.toThrow('STALE_INSTANCE')
+    expect(metadata.retire).toHaveBeenCalledOnce()
+  })
+
+  it('fails closed when this composition has no trusted metadata owner',async()=>{
+    const f=fixture()
+    await expect(f.coordinator.retire(f.context,'original')).rejects.toThrow('NOT_READY')
+  })
+
+  it('reserves record capacity before awaiting startup-intent recovery',async()=>{
+    const releases:Array<()=>void>=[]
+    const metadata={pending:()=>[],retire:vi.fn(async()=>{}),resume:vi.fn(async()=>{}),beforeCreate:vi.fn(()=>new Promise<void>(resolve=>{releases.push(resolve)}))}
+    const f=fixture({per_instance:2,pending:()=>[]},metadata)
+    const first=f.coordinator.create(f.context,{...f.request,execution_id:'first'})
+    const second=f.coordinator.create(f.context,{...f.request,execution_id:'second'})
+    const completed=Promise.allSettled([first,second])
+    await expect(f.coordinator.create(f.context,{...f.request,execution_id:'third'})).rejects.toThrow('CAPACITY_WAIT')
+    expect(f.backend.prepare).not.toHaveBeenCalled()
+    f.expire()
+    // Resolve both independent preparations; neither expired actor may reach business preparation.
+    releases.forEach(resolve=>resolve())
+    expect((await completed).every(result=>result.status==='rejected')).toBe(true)
+    expect(f.backend.prepare).not.toHaveBeenCalled();expect(f.coordinator.hasWork('a')).toBe(false)
+  })
+
+  it('checks exact creation and retirement activity without blocking an unrelated sibling',async()=>{
+    const f=fixture(),original=await f.coordinator.create(f.context,f.request)
+    expect(f.coordinator.assertMetadataQuiescent(original)).toBe(true)
+    let finish!:()=>void
+    vi.mocked(f.backend.retire).mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+    const closing=f.coordinator.stop(f.context,original)
+    await vi.waitFor(()=>expect(f.backend.retire).toHaveBeenCalledOnce())
+    expect(()=>f.coordinator.assertMetadataQuiescent(original)).toThrow('NOT_READY')
+    expect(f.coordinator.assertMetadataQuiescent({...original,domain_id:'other',execution_id:'other'})).toBe(true)
+    finish();await closing
+    expect(f.coordinator.assertMetadataQuiescent(original)).toBe(true)
+  })
+
+  it('resumes already authorized metadata before reopening partially deleted backend materials',async()=>{
+    const metadata={pending:()=>[],retire:vi.fn(async()=>{}),beforeCreate:vi.fn(async()=>{}),resume:vi.fn(async()=>{})}
+    const f=fixture(undefined,metadata),original=await f.coordinator.create(f.context,f.request)
+    await f.coordinator.stop(f.context,original)
+    metadata.resume.mockImplementationOnce(async()=>{vi.spyOn(f.domains,'snapshot').mockReturnValue({version:1,domains:[]})})
+    await f.coordinator.stopInstance('a',()=>{})
+    expect(metadata.resume).toHaveBeenCalledWith('a');expect(f.backend.retire).toHaveBeenCalledOnce()
+    expect(f.backend.stop).toHaveBeenCalledOnce()
+  })
+
+  it('keeps a qualified metadata-only failure separate while stopping other live work',async()=>{
+    const metadata={pending:():ExecutionDomainRecord[]=>[],retire:vi.fn(async()=>{}),beforeCreate:vi.fn(async()=>{}),resume:vi.fn(async()=>{})}
+    const f=fixture(undefined,metadata),original=await f.coordinator.create(f.context,f.request)
+    const stopped=await f.coordinator.stop(f.context,original)
+    await f.coordinator.create(f.context,{...f.request,execution_id:'second'})
+    metadata.pending=()=>[stopped];metadata.resume.mockRejectedValueOnce(new Error('only original GC file failed'))
+    vi.spyOn(console,'warn').mockImplementation(()=>{})
+    await expect(f.coordinator.stopInstance('a',()=>{})).resolves.toBeUndefined()
+    expect(f.backend.stop).toHaveBeenCalledTimes(2);expect(f.backend.retire).toHaveBeenCalledTimes(2)
+    expect(f.domains.snapshot().domains.every(record=>record.state==='stopped')).toBe(true)
+    expect(f.ledger.snapshot().commitments).toEqual([])
+  })
+
   it('isolates stopped-record accumulation before resource or backend preparation',async()=>{
     const f=fixture({per_instance:4,pending:()=>[]})
     for(let i=0;i<4;i++) {

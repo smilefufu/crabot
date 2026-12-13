@@ -8,6 +8,7 @@ import { ExecutionResourceAdmission } from './execution-resource-admission.js'
 import type { ExecutionResourceAllocator } from './execution-resource-admission.js'
 import { managedCodexWorkerPrefix } from 'crabot-shared/dist/agent-managed-codex-session.js'
 import { ExecutionControlError } from './execution-control-protocol.js'
+import { isDeepStrictEqual } from 'node:util'
 
 /** Private factory plan, built from verified root policy. Never supplied by the IPC caller. */
 export interface PreparedExecutionDomain {
@@ -29,6 +30,13 @@ export interface ExecutionDomainBackend {
 export interface ExecutionDomainRecordCapacity {
   per_instance: number
   pending(instance_id: string): ReadonlyArray<Pick<ExecutionDomainRecord,'domain_id'|'owner'>>
+}
+/** Trusted metadata lifecycle; never a business stop or a capacity-return proof. */
+interface Metadata {
+  pending(instance:string):ExecutionDomainRecord[]
+  retire(context:ExecutionControlContext,domain_id:string):Promise<void>
+  beforeCreate(instance:string):Promise<void>
+  resume(instance:string):Promise<void>
 }
 interface Creation {
   instance_id: string
@@ -53,7 +61,7 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
   constructor(private readonly ledger: ExecutionResourceLedger & { readonly persistenceBlocked: boolean }, private readonly domains: ExecutionDomainRegistry,
     private readonly admission: ExecutionResourceAdmission, private readonly backend: ExecutionDomainBackend,
     private readonly checkPolicy:(context:ExecutionControlContext)=>Promise<Omit<ExecutionControlStatus,'owner'>>, private readonly waitMs:number,
-    recordCapacity?:ExecutionDomainRecordCapacity) {
+    recordCapacity?:ExecutionDomainRecordCapacity,private readonly metadata?:Metadata) {
     if(!Number.isSafeInteger(waitMs)||waitMs<1||waitMs>2147483647)throw new Error('Finite domain admission wait required')
     if(recordCapacity) {
       const limit=recordCapacity.per_instance
@@ -103,6 +111,7 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
     this.creating.set(identity,creation)
     let commitment:ExecutionResourceCommitment|undefined,registerAttempted=false,plan:PreparedExecutionDomain|undefined
     try {
+      if(this.metadata){await this.metadata.beforeCreate(instance);this.current(context)}
       await this.assertWorkAllowed(context)
       plan=await this.backend.prepare(context,request);this.current(context)
       if(![plan.resources.memory_bytes,plan.resources.pids].every(value=>Number.isSafeInteger(value)&&value>0))throw new ExecutionControlError('NOT_READY')
@@ -170,6 +179,19 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
     return this.stopRecorded(record)
   }
 
+  async retire(context:ExecutionControlContext,domain_id:string):Promise<void> {
+    this.current(context)
+    if(!this.metadata)throw new ExecutionControlError('NOT_READY')
+    await this.metadata.retire(context,domain_id);this.current(context)
+  }
+
+  assertMetadataQuiescent(record:ExecutionDomainRecord):true {
+    if(this.creating.has(key(record.owner.instance_id,record.owner.runtime_id,record.execution_id))||this.stopping.has(record.domain_id)) {
+      throw new ExecutionControlError('NOT_READY')
+    }
+    return true
+  }
+
   hasWork(instance_id:string):boolean {
     return [...this.creating.values()].some(c=>c.instance_id===instance_id)||this.instanceStops.has(instance_id)
   }
@@ -184,9 +206,18 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
       const pending=[...this.creating.values()].filter(c=>c.instance_id===instance_id)
       for(const creation of pending)creation.abort.abort()
       await Promise.all(pending.map(c=>c.settled));assertOwner()
+      // An original durable intent may already have consumed its plan. Resume that metadata only.
+      let intent:ExecutionDomainRecord|undefined
+      if(this.metadata) {
+        try{intent=this.metadata.pending(instance_id)[0];await this.metadata.resume(instance_id)}catch{
+          assertOwner();try{console.warn('[execution metadata] original intent remains pending for instance '+instance_id)}catch{}
+        }
+        assertOwner()
+      }
       let unknown=false
       for(const record of this.domains.snapshot().domains.filter(r=>r.owner.instance_id===instance_id)) {
         assertOwner()
+        if(record.state==='stopped'&&intent&&isDeepStrictEqual(record,intent))continue
         try{await this.stopRecorded(record)}catch{unknown=true}
         assertOwner()
       }

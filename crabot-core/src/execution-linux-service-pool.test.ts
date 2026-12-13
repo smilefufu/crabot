@@ -20,7 +20,8 @@ import type { ExecutionPoolBootSlotSource } from './execution-pool-boot-types.js
 // Real SQL, both pool owners, launcher record validation and startup/coordinator.
 // Root/file ownership, NSS, network, Native park and unused backend/sockets are seams.
 const captured=vi.hoisted(()=>({startup:null as ExecutionStartupControl|null,dispatch:null as ExecutionControlDispatch|null,
-  supervisor:vi.fn(),resources:vi.fn(),park:vi.fn(),fresh:vi.fn(),close:vi.fn(),poolRecovery:vi.fn(),poolRecover:vi.fn()}))
+  supervisor:vi.fn(),resources:vi.fn(),park:vi.fn(),fresh:vi.fn(),close:vi.fn(),poolRecovery:vi.fn(),poolRecover:vi.fn(),
+  qualifyRetirement:vi.fn(),quiescent:vi.fn(),forgetRetired:vi.fn(),coreExit:vi.fn(),retire:vi.fn()}))
 vi.mock('./execution-pool-prior-boot-recovery.js',()=>({ExecutionPoolPriorBootInstanceRecovery:class{
   constructor(...args:unknown[]){captured.poolRecovery(...args)}
   recover=captured.poolRecover
@@ -33,10 +34,12 @@ vi.mock('./execution-linux-resource-supervisor.js',()=>({LinuxExecutionResourceS
   runControlPool=captured.park
   verifyControlPoolParked=captured.fresh
 }}))
-vi.mock('./execution-linux-object-capacity.js',()=>({LinuxExecutionObjectCapacity:class{async verifyProtection(){}}}))
+vi.mock('./execution-linux-object-capacity.js',()=>({LinuxExecutionObjectCapacity:class{async verifyProtection(){} qualifyCoreExit=captured.coreExit}}))
 vi.mock('./execution-opensandbox-client.js',()=>({ExecutionOpenSandboxClient:class{close=captured.close}}))
 vi.mock('./execution-linux-resources.js',()=>({LinuxExecutionResources:class{constructor(...args:unknown[]){captured.resources(...args)}}}))
-vi.mock('./execution-opensandbox-backend.js',()=>({ExecutionOpenSandboxBackend:class{close=captured.close}}))
+vi.mock('./execution-opensandbox-backend.js',()=>({ExecutionOpenSandboxBackend:class{
+  close=captured.close;qualifyRetirement=captured.qualifyRetirement;assertRetirementQuiescent=captured.quiescent;forgetRetired=captured.forgetRetired;retire=captured.retire
+}}))
 vi.mock('./execution-control-server.js',()=>({ExecutionControlServer:class{
   constructor(_generation:unknown,_authority:unknown,_native:unknown,dispatch:ExecutionControlDispatch){captured.dispatch=dispatch}
 }}))
@@ -52,8 +55,12 @@ function fixture(controlCount=1){
   const state=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'crabot-root-pool-')));directories.push(state);fs.chmodSync(state,0o700)
   const lstat=fs.lstatSync,fstat=fs.fstatSync
   vi.spyOn(process,'platform','get').mockReturnValue('linux');vi.spyOn(process,'getuid').mockReturnValue(0)
-  vi.spyOn(fs,'lstatSync').mockImplementation(((...args:Parameters<typeof fs.lstatSync>)=>Object.assign(lstat(...args)!,{uid:0})) as typeof fs.lstatSync)
-  vi.spyOn(fs,'fstatSync').mockImplementation(((...args:Parameters<typeof fs.fstatSync>)=>Object.assign(fstat(...args),{uid:0})) as typeof fs.fstatSync)
+  vi.spyOn(fs,'lstatSync').mockImplementation(((...args:Parameters<typeof fs.lstatSync>)=>{
+    const info=lstat(...args)!;return Object.assign(info,{uid:typeof info.uid==='bigint'?0n:0})
+  }) as typeof fs.lstatSync)
+  vi.spyOn(fs,'fstatSync').mockImplementation(((...args:Parameters<typeof fs.fstatSync>)=>{
+    const info=fstat(...args);return Object.assign(info,{uid:typeof info.uid==='bigint'?0n:0})
+  }) as typeof fs.fstatSync)
   const accounts=[1,2,3].map(n=>({uid:62000+n,gid:62000+n,user:'qa'+n,home:'/home/qa'+n,data_dir:'/home/qa'+n+'/.crabot/data-'+n*100,
     port_offset:n*100,enabled:true,autostart:false}))
   const instance=(n:number)=>createHash('sha256').update(String(accounts[n-1].uid)+'\0'+accounts[n-1].data_dir).digest('hex')
@@ -76,7 +83,7 @@ function fixture(controlCount=1){
   ],()=>{})
   const configuration={state,plans:state,boot_id:uuid(2),deployment_mode:'system' as const,programs:{node:'/opt/crabot/node',controller:'/opt/crabot/controller.js',core:'/opt/crabot/core.js'},
     capacity:{memory_bytes:3072*mib,pids:1024},instance_limits:limits,baselines:[],controls:[],work_slots:[],slot_pool:{slots:positions,core_wait_ms:10},
-    state_limits:profile,helper:{max_in_flight:1},platform:{port:18011},resources:{installation:{},inventory:{account:(id:string)=>{
+    state_limits:profile,work_slots_per_instance:2,helper:{max_in_flight:1},platform:{port:18011},resources:{installation:{},inventory:{account:(id:string)=>{
       const a=accounts.find(a=>accountPlan(a.uid).instance_id===id);return a?accountPlan(a.uid).resources:undefined
     },profile:()=>undefined}},
     admission:{total:8,per_instance:2,wait_ms:100},wire:{control:{},startup:{}}} as unknown as Parameters<typeof createLinuxExecutionServices>[0]
@@ -101,6 +108,44 @@ function fixture(controlCount=1){
 }
 
 describe.skipIf(process.platform==='win32')('actual Root pool composition with explicit OS/backend seams',()=>{
+  it.each([true,false])('requires an independent Native Core-exit permit before Root consumes an unacknowledged record: qualified=%s',async qualified=>{
+    const f=fixture(),original={domain_id:uuid(91),owner:{instance_id:f.instance(1),runtime_id:'a'.repeat(64)},execution_id:'original',
+      commitment_id:uuid(92),sandbox_id:'original-sandbox',state:'stopped' as const,stop_requested:true}
+    f.update(store=>store.commit([{kind:'domain',key:original.domain_id,before:null,after:original}]))
+    for(const role of ['domain','creation','create-receipt'])fs.writeFileSync(path.join(f.state,role+'-'+original.domain_id+'.json'),'{}',{mode:0o600})
+    captured.qualifyRetirement.mockResolvedValue({sha256:'f'.repeat(64),absent:[]})
+    captured.coreExit.mockImplementation(async(targets,uid,native,idle)=>{
+      expect(targets).toHaveLength(1);expect(uid).toBe(62001);expect(native).toBe(f.dependencies.native);expect(idle()).toBe(true)
+      return ()=>{if(!qualified)throw new ExecutionControlError('NOT_READY');return true}
+    })
+    const service=await f.open()
+    try {
+      await expect(f.call(62001,'stop_core')).resolves.toMatchObject({phase:'idle',work_settled:true})
+      expect(captured.coreExit).toHaveBeenCalledOnce();expect(captured.retire).toHaveBeenCalledOnce()
+      expect(f.rows('domain')).toEqual(qualified?[]:[original]);expect(f.rows('pool_lease')).toEqual([])
+      expect(captured.qualifyRetirement).toHaveBeenCalledTimes(qualified?1:0)
+    }finally{await service.close()}
+  })
+
+  it('wires authenticated metadata consumption to the original Root SQL owner without changing sibling C',async()=>{
+    const f=fixture(),original={domain_id:uuid(91),owner:{instance_id:f.instance(1),runtime_id:'a'.repeat(64)},execution_id:'original',
+      commitment_id:uuid(92),sandbox_id:'original-sandbox',state:'stopped' as const,stop_requested:true}
+    const sibling={...original,domain_id:uuid(93),commitment_id:uuid(94),sandbox_id:'sibling-sandbox',owner:{instance_id:f.instance(2),runtime_id:'b'.repeat(64)}}
+    f.update(store=>store.commit([original,sibling].map(after=>({kind:'domain',key:after.domain_id,before:null,after}))))
+    for(const role of ['domain','creation','create-receipt'])fs.writeFileSync(path.join(f.state,role+'-'+original.domain_id+'.json'),'{}',{mode:0o600})
+    captured.qualifyRetirement.mockResolvedValue({sha256:'f'.repeat(64),absent:[]})
+    const service=await f.open()
+    try {
+      const before=f.rows('pool_lease'),context={uid:62001,peer:f.dependencies.native.inspectProcess(900)!,owner:original.owner,connection_id:'original',isCurrent:()=>true}
+      await expect(captured.dispatch!.call(context,{version:1,id:1,generation:uuid(3),method:'retire_domain',domain_id:original.domain_id})).resolves.toBeNull()
+      expect(f.rows('domain')).toEqual([sibling]);expect(f.rows('pool_lease')).toEqual(before)
+      expect(captured.qualifyRetirement).toHaveBeenCalledWith(original);expect(captured.forgetRetired).toHaveBeenCalledWith(original)
+      expect(fs.readdirSync(path.join(f.state,'domain-gc'))).toEqual([])
+      await expect(captured.dispatch!.call(context,{version:1,id:2,generation:uuid(3),method:'retire_domain',domain_id:sibling.domain_id})).rejects.toThrow('UNAUTHORIZED')
+      expect(captured.qualifyRetirement).toHaveBeenCalledOnce()
+    }finally{await service.close()}
+  })
+
   function recovery(f:ReturnType<typeof fixture>){
     f.configuration.helper={...f.configuration.helper,parent:{parent:'crabot-execution-helpers.slice',cgroup_path:'/crabot.slice/crabot-execution.slice/crabot-execution-helpers.slice',
       memory_bytes:128*mib,pids:32,nano_cpus:1000000000},budget:{memory_bytes:64*mib,pids:8,nano_cpus:500000000,timeout_ms:5000},slots_max_bytes:32768}

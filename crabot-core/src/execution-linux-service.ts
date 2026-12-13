@@ -1,5 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { createHash } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
 import type { WorkerProcessIdentity } from 'crabot-shared'
 import type { ExecutionResourceBaseline, ExecutionResourceVector } from './execution-resource-types.js'
 import type { ExecutionControlContext } from './execution-control-dispatch.js'
@@ -12,12 +14,13 @@ import { LinuxExecutionSlots } from './execution-linux-slots.js'
 import { LinuxExecutionResourceSupervisor } from './execution-linux-resource-supervisor.js'
 import { LinuxExecutionManagedCoreLauncher } from './execution-managed-core-launcher.js'
 import { LinuxExecutionManagedCoreAuthority } from './execution-managed-core-authority.js'
-import { PrivateExecutionJournal } from './private-execution-journal.js'
+import { PrivateExecutionJournal, verifyPrivateExecutionJournalDirectory } from './private-execution-journal.js'
 import { ExecutionResourceAdmission } from './execution-resource-admission.js'
 import { ExecutionOpenSandboxClient } from './execution-opensandbox-client.js'
 import { ExecutionOpenSandboxBackend } from './execution-opensandbox-backend.js'
 import { LinuxExecutionResources } from './execution-linux-resources.js'
 import { ExecutionDomainCoordinator } from './execution-domain-coordinator.js'
+import { ExecutionDomainMetadataOwner } from './execution-domain-metadata-owner.js'
 import { ExecutionControlAuthority } from './execution-control-authority.js'
 import { ExecutionControlDispatch } from './execution-control-dispatch.js'
 import { ExecutionControlServer } from './execution-control-server.js'
@@ -68,6 +71,7 @@ interface SharedConfiguration {
   work_slots: ConstructorParameters<typeof LinuxExecutionSlots>[2]
   controls: ReadonlyArray<Omit<CoreConfiguration, 'node' | 'controller_entry' | 'core_entry'>>
   slot_pool?: LinuxExecutionSlotPoolConfiguration
+  work_slots_per_instance?: number
   helper: LinuxExecutionResourceHelperPolicy
   platform: ConstructorParameters<typeof ExecutionOpenSandboxClient>[0]
   resources: { installation: ConstructorParameters<typeof LinuxExecutionResources>[0]; inventory: {
@@ -129,6 +133,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
   const poolSlots = c.slot_pool?.slots.map(copyLinuxExecutionPoolSlot), controlSlots = poolSlots?.filter(slot => slot.baseline.kind === 'control'),
     workSlots = poolSlots?.filter(slot => slot.baseline.kind === 'work')
   if (c.slot_pool && (storage.kind !== 'sqlite' || c.deployment_mode === 'user' || c.baselines.length || c.controls.length || c.work_slots.length
+    || !Number.isSafeInteger(c.work_slots_per_instance) || c.work_slots_per_instance! < 1 || c.work_slots_per_instance! > 64
     || !d.poolAccounts || d.provisioning || d.bootRepair || d.priorBootRecovery || !controlSlots?.length || controlSlots.length > 200
     || workSlots?.length !== controlSlots.length + 1 || poolSlots!.some(slot => slot.identity.boot_id !== c.boot_id)
     || !Number.isSafeInteger(c.slot_pool.core_wait_ms) || c.slot_pool.core_wait_ms < 1 || c.slot_pool.core_wait_ms > 90000)) throw new ExecutionControlError('NOT_READY')
@@ -316,6 +321,8 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       const held = ledger.snapshot().commitments.find(commitment => commitment.commitment_id === actual.commitment_id)
       if (held && held.state !== 'reserved') ledger.markUnknown(actual)
     }, storage.kind === 'sqlite' ? captureServer : undefined)
+    let metadata:ExecutionDomainMetadataOwner|undefined
+    const metadataOwner=()=>{if(!metadata)throw new ExecutionControlError('NOT_READY');return metadata}
     const coordinator = new ExecutionDomainCoordinator(ledger, domains, admission, backend, async context => {
       assertOwner()
       if (!stateAvailable()) return { state: 'not_ready', reason_codes: ['STORAGE_UNAVAILABLE'] }
@@ -335,7 +342,22 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
         return { state: 'not_ready', reason_codes: ['BACKEND_UNAVAILABLE'] }
       }
       assertOwner();return status
-    }, c.admission.wait_ms)
+    }, c.admission.wait_ms,pool?{per_instance:2*c.work_slots_per_instance!,pending:id=>metadataOwner().pending(id)}:undefined,
+      pool?{pending:id=>metadataOwner().pending(id),retire:(context,id)=>metadataOwner().retire(context,id),beforeCreate:id=>metadataOwner().beforeCreate(id),resume:id=>metadataOwner().resume(id)}:undefined)
+    if(pool&&store&&domains instanceof SqliteExecutionDomainRegistry&&storage.kind==='sqlite') {
+      const directory=path.join(c.state,'domain-gc')
+      assertControlProtection();verifyPrivateExecutionJournalDirectory(c.state)
+      try{fs.mkdirSync(directory,{mode:0o700})}catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error}
+      metadata=new ExecutionDomainMetadataOwner({directory,plans:c.plans,per_instance:2*c.work_slots_per_instance!,maximum_records:storage.limits.records,
+        control_slots:controlSlots!.length,work_slots:workSlots!.length},{store,ledger,domains,slots,backend,
+        assertOwner:()=>{assertOwner();return true},assertQuiescent:record=>coordinator.assertMetadataQuiescent(record)})
+      for(const {instance_id} of store.list('instance')) {
+        try{await metadata.beforeCreate(instance_id)}catch{
+          assertControlProtection();store.assertAvailable()
+          console.warn('[execution metadata] original intent remains pending for instance '+instance_id)
+        }
+      }
+    }
     const births = new LinuxExecutionManagedCoreAuthority(d.native, id => {
       for (const launcher of launchers.values()) { const birth = launcher.lookup(id);if (birth) return birth }
       return undefined
@@ -521,6 +543,19 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
     }
     const startup = new ExecutionStartupControl({ native: d.native, accounts, launchers: { get size() { return pool ? accounts().length : bindings.size }, get: resolveLauncher }, controlPool: pool,
       domains, ledger, slots, coordinator, assertOwner, assertControlProtection,
+      retireMetadata:metadata&&objects&&store?(uid,current)=>{
+        const account=accounts().find(account=>account.uid===uid)
+        if(!account)throw new ExecutionControlError('UNAUTHORIZED')
+        const id=instanceId(account),idle=():true=>{
+          current();store.assertAvailable()
+          if(!verifyIdentity(account)||coordinator.hasWork(id)||store.list('core').some(row=>row.uid===uid
+            &&(row.instance_id!==id||row.phase!=='idle'||row.launch!==null||row.birth!==null)))throw new ExecutionControlError('NOT_READY')
+          return true
+        }
+        if(!domains.snapshot().domains.some(row=>row.owner.instance_id===id)&&!metadata!.pending(id).length)return Promise.resolve()
+        return objects.qualifyCoreExit(controlSlots!.map(slot=>({parent:slot.parent,identity:slot.identity})),uid,d.native,idle)
+          .then(verify=>metadata!.afterCoreExit(id,verify))
+      }:undefined,
       prepareInstance: poolAccountProvisioner ? (uid, current) => poolAccountProvisioner.prepare(uid, current)
         : provisioner ? (uid, current) => provisioner.prepare(uid, current) : undefined,
       recoverInstance: poolRecovery ? (uid, current) => poolRecovery.recover(uid, current)

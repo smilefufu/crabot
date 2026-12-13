@@ -34,7 +34,7 @@ function fixture(receiptBound=false) {
     inspect:vi.fn(async actual=>proof(actual)),inspectPreparation:vi.fn(async actual=>({...proof(actual),state:'stopped' as const})),disposePreparation:vi.fn(async()=>{}),
     verifySandboxObjects:vi.fn(async()=>{}),
     bridgeSocket:vi.fn(()=>'/private/domain/control.sock'),waitBridge:vi.fn(async()=>{}),verifyBridgePeer:vi.fn(async()=>{}),dispose:vi.fn(async()=>{}),reconcile:vi.fn(async()=>{}),
-    reclaim:vi.fn(async actual=>({...proof(actual),state:'stopped' as const})),retire:vi.fn(async()=>{})}
+    reclaim:vi.fn(async actual=>({...proof(actual),state:'stopped' as const})),retire:vi.fn(async()=>{}),assertRetired:vi.fn(async()=>{})}
   const bridge={write:vi.fn(async()=>{}),read:vi.fn(async()=>({chunks:[],next_offset:0,eof:false,exit_code:null})),close:vi.fn()}
   const connect=vi.spyOn(ExecutionBridgeClient,'connect').mockResolvedValue(bridge as unknown as ExecutionBridgeClient)
   const captureServer=vi.fn(()=>binding)
@@ -60,6 +60,86 @@ function fixture(receiptBound=false) {
 }
 
 describe.skipIf(process.platform==='win32')('trusted OpenSandbox lifecycle assembly',()=>{
+  async function metadataRetired() {
+    const f=fixture(true);f.persist();f.persistReceipt({state:'created',sandbox_id:f.sandbox})
+    f.record.state='stopped';f.record.sandbox_id=f.sandbox
+    await f.backend.retire(f.record)
+    vi.mocked(f.resources.retire).mockClear()
+    return f
+  }
+
+  it('qualifies original retired metadata only through Native and both exact container observations, without stopping anything',async()=>{
+    const f=await metadataRetired(),names=fs.readdirSync(f.directory),before=names.map(n=>fs.readFileSync(path.join(f.directory,n),'utf8'))
+    const qualified=await f.backend.qualifyRetirement(f.record)
+    expect(qualified).toEqual({sha256:expect.stringMatching(/^[a-f0-9]{64}$/),absent:['create-receipt']})
+    expect(f.resources.assertRetired).toHaveBeenCalledWith(f.record,f.plan)
+    expect(f.platform.containers).toHaveBeenCalledWith(f.record.domain_id)
+    expect(f.platform.sandboxContainers).toHaveBeenCalledWith(f.sandbox)
+    expect(f.resources.retire).not.toHaveBeenCalled();expect(f.resources.reconcile).not.toHaveBeenCalled()
+    expect(f.platform.createSandbox).not.toHaveBeenCalled();expect(f.platform.deleteSandbox).not.toHaveBeenCalled()
+    expect(fs.readdirSync(f.directory)).toEqual(names)
+    expect(names.map(n=>fs.readFileSync(path.join(f.directory,n),'utf8'))).toEqual(before)
+  })
+
+  it.each(['not-stopped','not-retired','receipt','Native','domain-container','id-container','missing-Native'] as const)(
+    'retains %s without deleting metadata or issuing backend stop/create',async problem=>{
+      const f=await metadataRetired()
+      if(problem==='not-stopped')f.record.state='unknown'
+      if(problem==='not-retired'){
+        const journal=new PrivateExecutionJournal<any>(f.directory,f.creationFile,4096)
+        journal.write({...journal.initial,phase:'dispatching'})
+      }
+      if(problem==='receipt')f.persistReceipt({state:'created',sandbox_id:f.sandbox})
+      if(problem==='Native')vi.mocked(f.resources.assertRetired!).mockRejectedValueOnce(new ExecutionControlError('OUTCOME_UNKNOWN'))
+      if(problem==='domain-container')f.platform.containers.mockResolvedValueOnce([{}])
+      if(problem==='id-container')f.platform.sandboxContainers.mockResolvedValueOnce([{}])
+      if(problem==='missing-Native')delete f.resources.assertRetired
+      await expect(f.backend.qualifyRetirement(f.record)).rejects.toThrow()
+      expect(fs.existsSync(path.join(f.directory,'domain-'+f.record.domain_id+'.json'))).toBe(true)
+      expect(f.resources.retire).not.toHaveBeenCalled();expect(f.platform.createSandbox).not.toHaveBeenCalled();expect(f.platform.deleteSandbox).not.toHaveBeenCalled()
+    })
+
+  it('does not infer an unattempted creation from missing files after a Backend reload',async()=>{
+    const f=fixture(true);f.record.state='stopped'
+    await expect(f.backend.qualifyRetirement(f.record)).rejects.toThrow()
+    expect(f.resources.assertRetired).not.toHaveBeenCalled();expect(f.platform.createSandbox).not.toHaveBeenCalled()
+  })
+
+  it('uses only the current original owner knowledge for a creation that failed before writing any plan',async()=>{
+    const f=fixture(true)
+    f.prepared.plan.mockImplementationOnce(()=>{throw new ExecutionControlError('NOT_READY')})
+    await expect(f.create()).rejects.toThrow('NOT_READY');f.record.state='stopped'
+    const qualified=await f.backend.qualifyRetirement(f.record)
+    expect(qualified.absent).toEqual(['domain','creation','create-receipt'])
+    expect(f.resources.assertRetired).toHaveBeenCalledWith(f.record,null)
+    expect(f.platform.createSandbox).not.toHaveBeenCalled();expect(fs.readdirSync(f.directory)).toEqual([])
+    f.backend.forgetRetired(f.record)
+    await expect(f.backend.qualifyRetirement(f.record)).rejects.toThrow('NOT_READY')
+  })
+
+  it('does not qualify a stopped-looking record while its original preparation producer is still active',async()=>{
+    const f=fixture(true);let finish!:()=>void
+    f.prepared.materialize.mockImplementationOnce(()=>new Promise<void>(resolve=>{finish=resolve}))
+    const creating=f.create(),result=expect(creating).rejects.toThrow()
+    await vi.waitFor(()=>expect(f.prepared.materialize).toHaveBeenCalledOnce())
+    f.record.state='stopped'
+    await expect(f.backend.qualifyRetirement(f.record)).rejects.toThrow('NOT_READY')
+    expect(f.resources.assertRetired).not.toHaveBeenCalled()
+    f.expire();finish();await result
+    expect(f.platform.createSandbox).not.toHaveBeenCalled()
+  })
+
+  it('rechecks original producers and material after an asynchronous observation',async()=>{
+    const f=await metadataRetired()
+    f.platform.containers.mockImplementationOnce(async()=>{
+      const journal=new PrivateExecutionJournal<any>(f.directory,f.creationFile,4096)
+      journal.write({...journal.initial,phase:'dispatching'})
+      return []
+    })
+    await expect(f.backend.qualifyRetirement(f.record)).rejects.toThrow()
+    expect(f.platform.deleteSandbox).not.toHaveBeenCalled();expect(f.resources.retire).not.toHaveBeenCalled()
+  })
+
   it('keeps the Root allocation capability in memory and out of persisted plans and workload requests',async()=>{
     const f=fixture(),allocator:ExecutionResourceAllocator={reserve:vi.fn(()=>({status:'capacity_wait',scope:'platform'}))}
     Object.assign(f.prepared,{allocator})

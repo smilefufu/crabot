@@ -300,8 +300,12 @@ export class ExecutionAgentBuiltinFileBroker {
       if (!original || !('domain_id' in original) || original.domain_id !== domain_id || original.execution_id !== execution_id
         || original.prior_runtime !== false || original.stop_requested !== true) return false
       const stopped = await connection.call({ method: 'stop_domain', domain_id })
-      return !!stopped && 'domain_id' in stopped && stopped.domain_id === domain_id && stopped.execution_id === execution_id
+      const complete=!!stopped && 'domain_id' in stopped && stopped.domain_id === domain_id && stopped.execution_id === execution_id
         && stopped.prior_runtime === false && stopped.stop_requested === true && stopped.state === 'stopped'
+      if(complete) {
+        try{await connection.consumeStopped?.(stopped,Date.now())}catch{ /* Business stop is known; metadata remains pending. */ }
+      }
+      return complete
     } catch { return false }
     finally { clearTimeout(timer); client?.close() }
   }

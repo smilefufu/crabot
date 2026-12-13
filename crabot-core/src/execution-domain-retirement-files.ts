@@ -55,6 +55,13 @@ export class ExecutionDomainRetirementFiles {
     return original?[copyExecutionDomainRecord(original)]:[]
   }
 
+  /** Only the trusted Root registration owner supplies an already committed instance. */
+  includeInstance(instance:string):void {
+    if(!hash(instance)||!this.instances.has(instance)&&this.instances.size>=200)fail()
+    verifyPrivateExecutionJournalDirectory(this.directory);verifyPrivateExecutionJournalDirectory(this.plans)
+    this.instances.add(instance)
+  }
+
   run(original:ExecutionDomainRecord,qualification?:DomainRetirementQualification):void {
     const record=copyExecutionDomainRecord(original),instance=record.owner.instance_id
     if(!isDeepStrictEqual(record,original)||record.state!=='stopped'||!controlUuid(record.domain_id)||!hash(record.owner.runtime_id))fail()

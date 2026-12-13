@@ -61,6 +61,45 @@ function pooledStartup() {
 }
 
 describe('Root startup composition with on-demand control ownership (pool/native seams)', () => {
+  it.each([true,false])('qualifies retired history before assigning a new control identity: ready=%s',async ready=>{
+    const f=pooledStartup(),retireMetadata=vi.fn(async(uid:number,current:()=>void)=>{
+      current();f.calls.push('metadata'+uid)
+      if(!ready&&uid===62001)throw new Error('original metadata remains')
+    })
+    const control=new ExecutionStartupControl({...f.dependencies,controlPool:f.pool,retireMetadata})
+    vi.spyOn(console,'warn').mockImplementation(()=>{})
+    const call=(uid:number)=>control.call({...control.authorize(f.peer),isCurrent:f.isCurrent},parseExecutionStartupRequest({...base,method:'start_core',uid}))
+    if(ready) {
+      await expect(call(62001)).resolves.toMatchObject({phase:'running'})
+      expect(f.calls).toEqual(['metadata62001','acquire62001','start62001'])
+    }else {
+      await expect(call(62001)).rejects.toThrow('NOT_READY')
+      expect(f.pool.acquire).not.toHaveBeenCalled();expect(f.records[0].phase).toBe('idle')
+      f.peer.owner='0';await expect(call(62002)).resolves.toMatchObject({uid:62002,phase:'running'})
+      expect(f.reservations.has(62001)).toBe(false);expect(f.reservations.has(62002)).toBe(true)
+    }
+  })
+
+  it.each(['success','metadata-failure','core-failure','work-failure'] as const)('keeps original stop semantics across metadata retirement: %s',async problem=>{
+    const f=fixture(),retireMetadata=vi.fn(async(_uid:number,current:()=>void)=>{
+      current();expect(f.records[0].phase).toBe('idle')
+      expect(f.coordinator.stopInstance).toHaveBeenCalledWith(f.instance(62001),expect.any(Function))
+      if(problem==='metadata-failure')throw new Error('record cleanup only')
+    })
+    const control=new ExecutionStartupControl({...f.dependencies,retireMetadata})
+    f.records[0].phase='running';f.records[0].launch={startup_id:startup} as never
+    if(problem==='core-failure')vi.mocked(f.launchers.get(62001)!.stop).mockRejectedValueOnce(new Error('original exit unknown'))
+    if(problem==='work-failure')f.coordinator.stopInstance.mockRejectedValueOnce(new Error('original C remains'))
+    vi.spyOn(console,'warn').mockImplementation(()=>{})
+    const stopped=control.call({...control.authorize(f.peer),isCurrent:f.isCurrent},parseExecutionStartupRequest({...base,method:'stop_core',startup_id:startup}))
+    if(problem==='core-failure'||problem==='work-failure') {
+      await expect(stopped).rejects.toThrow('OUTCOME_UNKNOWN');expect(retireMetadata).not.toHaveBeenCalled()
+    }else {
+      await expect(stopped).resolves.toMatchObject({phase:'idle',work_settled:true})
+      expect(retireMetadata).toHaveBeenCalledOnce();expect(f.records[0].phase).toBe('idle')
+    }
+  })
+
   it('reports unallocated registration without reserve and cannot prove a controller without a launcher', async () => {
     const f = pooledStartup()
     await expect(f.call({ method: 'get_core' })).resolves.toMatchObject({ uid: 62001, phase: 'idle', startup_id: null, controller: null, work_settled: true })

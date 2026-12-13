@@ -63,6 +63,78 @@ function fixture() {
 }
 
 describe('bounded Linux object capacity',()=>{
+  function exitFixture() {
+    const f=fixture(),first=f.target,second={parent:{parent:'crabot-other.slice',cgroup_path:'/crabot.slice/crabot-other.slice'},
+      identity:{...first.identity,cgroup_inode:'105'}}
+    const targets=[first,second],entries=new Map<string,string[]>()
+    for(const target of targets) {
+      const root='/sys/fs/cgroup'+target.parent.cgroup_path
+      f.files.set(root+'/cgroup.max.descendants',String(f.profile.control_max_descendants))
+      f.files.set(root+'/cgroup.stat','nr_descendants 0\nnr_dying_descendants 0')
+      f.files.set(root+'/pids.max','256');f.files.set(root+'/cgroup.procs','')
+      f.inodes.set(root,BigInt(target.identity.cgroup_inode));entries.set(root,[])
+      f.facts.set(target.parent.parent,{Id:target.parent.parent,LoadState:'loaded',Transient:'yes',
+        FragmentPath:'/run/systemd/transient/'+target.parent.parent,ControlGroup:target.parent.cgroup_path,InvocationID:target.identity.invocation_id,Job:''})
+    }
+    const stat=vi.mocked(fs.lstatSync).getMockImplementation()!
+    vi.mocked(fs.lstatSync).mockImplementation(((file,...args)=>{
+      const info=stat(file,...args)
+      if(/\/cgroup\.(procs|threads|subtree_control)$/.test(String(file)))return {...info,isFile:()=>true,isDirectory:()=>false}
+      return info
+    }) as typeof fs.lstatSync)
+    vi.spyOn(fs,'readdirSync').mockImplementation(((file)=> (entries.get(String(file))??[]).map(name=>({name,isDirectory:()=>true,isSymbolicLink:()=>false}))) as typeof fs.readdirSync)
+    const native={inspectProcess:vi.fn((pid:number)=>({pid,owner:'62002'}))},idle=vi.fn(()=>true as const)
+    const active=(index:number,pid:number)=>{
+      const root='/sys/fs/cgroup'+targets[index].parent.cgroup_path,child=root+'/crabot-core-original.service'
+      entries.set(root,['crabot-core-original.service']);entries.set(child,[])
+      f.files.set(root+'/cgroup.stat','nr_descendants 1\nnr_dying_descendants 0');f.files.set(child+'/cgroup.procs',String(pid))
+    }
+    return {...f,targets,native,idle,active,entries,qualify:()=>f.capacity.qualifyCoreExit(targets,62001,native,idle)}
+  }
+
+  it('qualifies actual Core-parent absence while a different UID remains running in another fixed parent',async()=>{
+    const f=exitFixture();f.active(1,222)
+    const verify=await f.qualify();expect(verify()).toBe(true)
+    expect(f.native.inspectProcess).toHaveBeenCalledWith(222)
+    expect(vi.mocked(execFile).mock.calls.every(([program,args])=>program==='/usr/bin/systemctl'&&args?.[0]==='show')).toBe(true)
+    expect(f.descriptors.size).toBe(0)
+  })
+
+  it('refuses the old UID in any fixed parent even when its saved Core record is idle',async()=>{
+    const f=exitFixture();f.active(1,222);f.native.inspectProcess.mockReturnValue({pid:222,owner:'62001'})
+    await expect(f.qualify()).rejects.toThrow('NOT_READY')
+    expect(f.descriptors.size).toBe(0)
+  })
+
+  it('rechecks Native absence after qualification instead of treating an old sample as a permanent permit',async()=>{
+    const f=exitFixture(),verify=await f.qualify()
+    f.active(0,333);f.native.inspectProcess.mockReturnValue({pid:333,owner:'62001'})
+    expect(()=>verify()).toThrow('NOT_READY')
+  })
+
+  it.each(['manager-job','parent-inode','delegated-file','missing-peer','descendant-count','idle','async-idle'] as const)(
+    'refuses unverified Core/producer exit for %s',async problem=>{
+      const f=exitFixture(),root='/sys/fs/cgroup'+f.targets[0].parent.cgroup_path
+      if(problem==='manager-job')f.facts.get(f.targets[0].parent.parent)!.Job='112/start'
+      if(problem==='parent-inode')f.inodes.set(root,999n)
+      if(problem==='delegated-file'){
+        const stat=vi.mocked(fs.lstatSync).getMockImplementation()!
+        vi.mocked(fs.lstatSync).mockImplementation(((file,...args)=>String(file)===root+'/cgroup.procs'
+          ?{...stat(file,...args),uid:62001}:stat(file,...args)) as typeof fs.lstatSync)
+      }
+      if(problem==='missing-peer'){f.active(0,333);f.native.inspectProcess.mockReturnValue(null as never)}
+      if(problem==='descendant-count')f.files.set(root+'/cgroup.stat','nr_descendants 1\nnr_dying_descendants 0')
+      if(problem==='idle')f.idle.mockImplementation(()=>{throw new Error('NOT_READY')})
+      if(problem==='async-idle')f.idle.mockReturnValue(Promise.resolve(true) as never)
+      await expect(f.qualify()).rejects.toThrow('NOT_READY');expect(f.descriptors.size).toBe(0)
+    })
+
+  it('requires the complete fixed control inventory before making any exit claim',async()=>{
+    const f=exitFixture()
+    await expect(f.capacity.qualifyCoreExit(f.targets.slice(0,1),62001,f.native,f.idle)).rejects.toThrow('NOT_READY')
+    expect(execFile).not.toHaveBeenCalled()
+  })
+
   it.each([200,201])('keeps the fixed control object ceiling at 200 for profile %s',count=>{
     const f=fixture();f.profile.max_control_slots=count
     f.profile.platform.max_descendants=8*f.profile.max_work_slots+4*count+f.profile.max_helpers+5;f.save()

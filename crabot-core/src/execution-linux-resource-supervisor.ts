@@ -5,6 +5,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
 import { isDeepStrictEqual } from 'node:util'
 import type { ExecutionDomainRecord, ExecutionResourceFloorEvidence } from './execution-domain-types.js'
+import { referencesDomainWork } from './execution-domain-registry.js'
 import type { LinuxExecutionManagedCoreRecord } from './execution-managed-core-types.js'
 import type { LinuxExecutionControlSlot, LinuxExecutionControlReclaimRequest, LinuxExecutionControlReclaimResult, LinuxExecutionControlReclaimRecord } from './execution-control-reclaim-types.js'
 import { assertIdleExecutionControlRecord, copyExecutionControlSlot } from './execution-control-reclaim.js'
@@ -195,6 +196,23 @@ export class LinuxExecutionResourceSupervisor {
   }
 
   get persistenceBlocked(): boolean { return this.blocked || this.slots.persistenceBlocked || this.store?.persistenceBlocked === true || this.pool?.ledger.persistenceBlocked === true }
+
+  /** Read-only original producer qualification. Never reconciles, dispatches or retires a replacement helper. */
+  async assertRetired(record:ExecutionDomainRecord):Promise<void> {
+    this.writable()
+    if(record.state!=='stopped')return unknown()
+    for(const [baseline,entry] of this.dispatches) {
+      if(entry.value.request.kind!=='activate'&&entry.value.request.kind!=='reclaim')continue
+      const original=this.workDispatch(entry)?.value,lease=original?.request.slot.lease
+      if(!original||!lease||!referencesDomainWork(record,lease))continue
+      if(lease.domain_id!==record.domain_id||lease.commitment_id!==record.commitment_id||lease.execution_id!==record.execution_id
+        ||!isDeepStrictEqual(lease.owner,record.owner)||original.phase!=='retired'||this.busy.has(baseline)||this.preparingHelpers.has(baseline))return unknown()
+      const facts=await this.unit(original.request.helper.unit)
+      this.writable()
+      if(entry.value!==original||this.busy.has(baseline)||this.preparingHelpers.has(baseline)||!this.collected(original.request)
+        ||facts.get('LoadState')!=='not-found'||facts.get('Job')!==''||facts.get('ControlGroup')!==''||facts.get('InvocationID')!=='')return unknown()
+    }
+  }
 
   /** A fixed online provisioner supplies already charged B and commits the original slot before publication. */
   stageControl(value: LinuxExecutionControlSlot, work: ReadonlyArray<LinuxExecutionResourceSlot>): () => void {

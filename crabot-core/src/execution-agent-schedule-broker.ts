@@ -7,6 +7,7 @@ import {
 import type { connectExecutionControl } from './execution-control-client.js'
 import { ExecutionDomainChannel } from './execution-domain-channel.js'
 import type { ExecutionResourceOwner } from './execution-resource-types.js'
+import type { ExecutionControlDomain } from './execution-control-types.js'
 
 type Client = Awaited<ReturnType<typeof connectExecutionControl>>
 type Prepare = Extract<AgentScheduleScriptRequest, { operation: 'prepare' }>
@@ -210,7 +211,11 @@ export class ExecutionAgentScheduleBroker {
       // A stopped domain can still own a sealed work slot until Root retires it.
       const stopped = await client.call({ method: 'stop_domain', domain_id: domain.domain_id })
       current()
-      return this.observedStopped(stopped, domain)
+      const complete=this.observedStopped(stopped, domain)
+      if(complete) {
+        try{await client.consumeStopped?.(stopped as ExecutionControlDomain,Date.now())}catch{ /* Business stop is known; metadata remains pending. */ }
+      }
+      return complete
     } catch { return false }
     finally { client?.close() }
   }

@@ -457,6 +457,37 @@ export class LinuxExecutionResources implements OpenSandboxResources {
     this.preparationScopes.delete(record.domain_id)
   }
 
+  /** Checks only the old domain. The shared parent may already belong to another renter. */
+  async assertRetired(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan|null):Promise<void> {
+    const roles=plan?this.roles(plan):[]
+    if(plan&&(plan.domain_id!==record.domain_id||plan.owner.instance_id!==record.owner.instance_id||plan.owner.runtime_id!==record.owner.runtime_id
+      ||plan.execution_id!==record.execution_id||plan.commitment_id!==record.commitment_id))throw new ExecutionControlError('NOT_READY')
+    const current=()=>{
+      this.root()
+      const scope=this.preparationScopes.get(record.domain_id)
+      if(record.state!=='stopped'||this.slots.persistenceBlocked||this.supervisor.persistenceBlocked||this.slots.lookup(record)
+        ||scope&&(scope.pending!==0||scope.uncertain)||present(this.directory(record))
+        ||roles.some(role=>!this.unitCollected(role)||present(path.dirname(executionShutdownDropIn(role.parent)))))throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    }
+    current()
+    await this.supervisor.assertRetired(record)
+    current()
+    if(roles.length) {
+      const facts=await this.unitFacts(roles)
+      current()
+      if([...facts.values()].some(value=>value.Job!==''||value.ControlGroup!==''||value.FragmentPath!==''||value.DropInPaths!==''))throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    }
+  }
+
+  /** Retire only settled in-memory preparation bookkeeping after Root consumed its original metadata. */
+  forgetRetired(record:ExecutionDomainRecord):void {
+    this.root()
+    const scope=this.preparationScopes.get(record.domain_id)
+    if(record.state!=='stopped'||this.slots.persistenceBlocked||this.supervisor.persistenceBlocked||this.slots.lookup(record)
+      ||scope&&(scope.pending!==0||scope.uncertain)||present(this.directory(record)))throw new ExecutionControlError('NOT_READY')
+    this.preparationScopes.delete(record.domain_id)
+  }
+
   private async waitForReusableFloor(record:ExecutionDomainRecord) {
     const deadline=performance.now()+1500
     let proof=await this.supervisor.verifyFloor(record)

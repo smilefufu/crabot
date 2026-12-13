@@ -4,16 +4,22 @@ import type { WorkerProcessIdentity } from 'crabot-shared'
 import { createExecutionRpcSession, validateExecutionRpcLimits, type ExecutionRpcLimits } from './execution-rpc-session.js'
 import { readExecutionControlDescriptor } from './execution-control-listener.js'
 import { ExecutionControlError, parseExecutionControlRequest } from './execution-control-protocol.js'
-import type { ExecutionControlRequest, ExecutionControlResult, ExecutionControlRequestBase } from './execution-control-types.js'
+import type { ExecutionControlDomain, ExecutionControlRequest, ExecutionControlResult, ExecutionControlRequestBase } from './execution-control-types.js'
+
+type Session=Awaited<ReturnType<typeof connectExecutionChannel<ExecutionControlRequest,ExecutionControlResult>>>
+export type ExecutionControlClient=Session & {
+  /** Core calls this only after consuming stopped and closing the original I/O callbacks. */
+  consumeStopped?(domain:ExecutionControlDomain,deadline:number):Promise<void>
+}
 
 type PeerCredentials=Pick<WorkerProcessIdentity,'owner'|'pid'|'started'>
 const same=(expected:WorkerProcessIdentity,actual:PeerCredentials|null)=>!!actual && actual.owner===expected.owner && actual.pid===expected.pid
   && actual.started===expected.started
 
 /** Authenticates root before sending any business bytes. No reconnect/retry or backend key. */
-export function connectExecutionControl(directory:string,inspectPeer:(fd:number)=>PeerCredentials|null,limits:ExecutionRpcLimits) {
+export function connectExecutionControl(directory:string,inspectPeer:(fd:number)=>PeerCredentials|null,limits:ExecutionRpcLimits):Promise<ExecutionControlClient> {
   return connectExecutionChannel<ExecutionControlRequest,ExecutionControlResult>(directory,inspectPeer,limits,parseExecutionControlRequest,
-    request=>['create_domain','stop_domain','write_input'].includes(request.method))
+    request=>['create_domain','stop_domain','retire_domain','write_input'].includes(request.method))
 }
 
 /** Neutral root-authenticated transport. Each caller supplies its own strict protocol and mutation semantics. */

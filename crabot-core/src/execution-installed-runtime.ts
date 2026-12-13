@@ -214,7 +214,7 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
       const services = await createLinuxExecutionServices({ state, plans: state + '/plans', boot_id: objects.platform.identity.boot_id,
         deployment_mode: input.deployment_mode,
         programs, capacity: profile.capacity, instance_limits: catalog.instance_limits, baselines: catalog.baselines,
-        work_slots: catalog.work_slots, controls: catalog.controls, slot_pool: catalog.slot_pool,
+        work_slots: catalog.work_slots, controls: catalog.controls, slot_pool: catalog.slot_pool,work_slots_per_instance:profile.work_slots_per_instance,
         helper: { parent: role('helpers'), budget: profile.helper_budget, max_in_flight: profile.helper_concurrency,
           slots_max_bytes: profile.slots_max_bytes, node_path: programs.node, node_sha256: await digest(programs.node),
           program_path: programs.helper, program_sha256: await digest(programs.helper) },

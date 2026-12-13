@@ -131,8 +131,9 @@ export class ExecutionDomainChannel {
     this.closing = Promise.resolve().then(async () => {
       const deadline = Date.now() + this.limits.closeMs
       const timer = setTimeout(() => this.disposeClient(), this.limits.closeMs)
+      let consumed:ExecutionControlDomain|undefined
       try {
-        while (this.active) { if (Date.now() >= deadline) throw new ExecutionControlError('OUTCOME_UNKNOWN'); await wait(this.limits.pollMs) }
+        while (this.active||this.checking||this.pumping) { if (Date.now() >= deadline) throw new ExecutionControlError('OUTCOME_UNKNOWN'); await wait(this.limits.pollMs) }
         if (!this.domain && this.createCapacityRejected) this.domain = await this.failedCapacityDomain()
         if (!this.domain) return
         let domain = this.domainResult(await this.call({ method: 'stop_domain', domain_id: this.domain.domain_id }))
@@ -144,8 +145,14 @@ export class ExecutionDomainChannel {
         if (this.createCapacityRejected && (domain.prior_runtime || !domain.stop_requested)) {
           throw new ExecutionControlError('OUTCOME_UNKNOWN')
         }
+        consumed=domain
       } catch { throw new ExecutionControlError('OUTCOME_UNKNOWN') }
-      finally { clearTimeout(timer); this.disposeClient(); this.phase = 'closed' }
+      finally {
+        if(consumed) {
+          try{await this.client.consumeStopped?.(consumed,deadline)}catch{ /* Metadata failure cannot revoke known business stop. */ }
+        }
+        clearTimeout(timer); this.disposeClient(); this.phase = 'closed'
+      }
     })
     return this.closing
   }

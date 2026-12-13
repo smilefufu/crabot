@@ -241,6 +241,59 @@ describe('Linux persistent workspace without a disk quota prerequisite',()=>{
   })
 })
 
+describe('read-only original Native retirement for metadata',()=>{
+  function retired() {
+    const f=fixture(),heldSlot=structuredClone(f.slot);f.record.state='stopped';f.complete()
+    const helper=vi.fn(async()=>{});Object.assign(f.supervisor,{assertRetired:helper})
+    for(const role of f.roles){f.collect(role.parent);Object.assign(f.facts.get(role.parent)!,{Transient:'no',FragmentPath:'',ControlGroup:'',DropInPaths:''})}
+    return {...f,helper,heldSlot}
+  }
+
+  it('only observes original absent roles, helpers and temporary storage after the original lease is gone',async()=>{
+    const f=retired()
+    await expect(f.resources.assertRetired(f.record,f.plan)).resolves.toBeUndefined()
+    expect(f.helper).toHaveBeenCalledWith(f.record)
+    expect(f.commands.every(c=>c.file==='/usr/bin/systemctl'&&c.args[0]==='show')).toBe(true)
+    expect(f.reclaimNative).not.toHaveBeenCalled();expect(f.seal).not.toHaveBeenCalled()
+  })
+
+  it('forgets only settled in-memory preparation after metadata consumption and preserves a sibling',()=>{
+    const f=retired(),scopes:Map<string,unknown>=Reflect.get(f.resources,'preparationScopes'),sibling={pending:0,uncertain:false}
+    scopes.set(f.record.domain_id,{pending:0,uncertain:false});scopes.set('sibling',sibling)
+    f.resources.forgetRetired(f.record)
+    expect(scopes.size).toBe(1);expect(scopes.get('sibling')).toBe(sibling)
+    expect(f.commands).toEqual([])
+  })
+
+  it.each([{pending:1,uncertain:false},{pending:0,uncertain:true}])('preserves unresolved preparation bookkeeping %j',scope=>{
+    const f=retired(),scopes:Map<string,unknown>=Reflect.get(f.resources,'preparationScopes')
+    scopes.set(f.record.domain_id,scope)
+    expect(()=>f.resources.forgetRetired(f.record)).toThrow('NOT_READY');expect(scopes.get(f.record.domain_id)).toBe(scope)
+  })
+
+  it.each(['not-stopped','lease','runtime','role','definition','job','preparing','uncertain'] as const)(
+    'keeps %s original metadata without changing any resources',async problem=>{
+      const f=retired(),role=f.roles[0]
+      if(problem==='not-stopped')f.record.state='unknown'
+      if(problem==='lease')vi.spyOn(Reflect.get(f.resources,'slots'),'lookup').mockReturnValue(f.heldSlot)
+      if(problem==='runtime')f.nodes.set('/run/cqresources/'+f.record.domain_id,f.directory)
+      if(problem==='role')f.nodes.set('/sys/fs/cgroup'+role.cgroup_path,f.directory)
+      if(problem==='definition')f.nodes.set('/run/systemd/transient/'+role.parent,f.fragment)
+      if(problem==='job')Object.assign(f.facts.get(role.parent)!,{Job:'12'})
+      if(problem==='preparing'||problem==='uncertain')Reflect.get(f.resources,'preparationScopes').set(f.record.domain_id,{pending:problem==='preparing'?1:0,uncertain:problem==='uncertain'})
+      await expect(f.resources.assertRetired(f.record,f.plan)).rejects.toThrow()
+      expect(f.commands.every(c=>c.args[0]==='show')).toBe(true);expect(f.reclaimNative).not.toHaveBeenCalled()
+    })
+
+  it('rechecks the old domain after a helper observation yields and leaves a replacement role intact',async()=>{
+    const f=retired(),group='/sys/fs/cgroup'+f.roles[0].cgroup_path
+    f.helper.mockImplementationOnce(async()=>{f.nodes.set(group,f.directory)})
+    await expect(f.resources.assertRetired(f.record,f.plan)).rejects.toThrow()
+    expect(f.nodes.has(group)).toBe(true);expect(f.reclaimNative).not.toHaveBeenCalled()
+    expect(f.commands.every(c=>c.args[0]==='show')).toBe(true)
+  })
+})
+
 describe('Linux work-domain shutdown ordering',()=>{
   it('publishes the fixed config before creating a slice and reads back both shutdown dependencies',async()=>{
     const f=fixture(), role=f.roles[2], fact=f.facts.get(role.parent)!

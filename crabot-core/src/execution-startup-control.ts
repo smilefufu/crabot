@@ -27,11 +27,18 @@ interface Dependencies {
   assertAvailable(peer: WorkerProcessIdentity, uid: number, method: 'start_core' | 'stop_core' | 'prepare_instance' | 'recover_instance'): void | Promise<void>
   prepareInstance?(uid: number, assertCurrent: () => void): Promise<ExecutionInstancePrepared>
   recoverInstance?(uid: number, assertCurrent: () => void): Promise<ExecutionInstanceRecovered>
+  retireMetadata?(uid:number,assertCurrent:()=>void):Promise<void>
 }
 const same = (a: WorkerProcessIdentity, b: WorkerProcessIdentity | null) => !!b && a.pid === b.pid && a.parent === b.parent
   && a.owner === b.owner && a.executable === b.executable && a.started === b.started
 const fail = (code: 'UNAUTHORIZED' | 'STALE_INSTANCE' | 'NOT_READY' | 'OUTCOME_UNKNOWN'): never => { throw new ExecutionControlError(code) }
 const instance = (account: Account) => createHash('sha256').update(String(account.uid) + '\0' + account.data_dir).digest('hex')
+
+function reportMetadataPending(uid:number,error:unknown):void {
+  const code=error instanceof ExecutionControlError?error.code:'SERVICE_UNAVAILABLE'
+  try{console.warn('[crabot-execution] 内部记录尚待整理，业务仍受原有准入检查。uid='+uid+' stage=retire_metadata code='+code
+    +'。请核对 crabot-execution.service 日志，设施恢复后重试原实例的正常停止，不要手删状态或放宽限额。')}catch{}
+}
 
 /** Root service composition only. Uses real launchers/domains, never caller-selected programs. */
 export class ExecutionStartupControl {
@@ -158,6 +165,12 @@ export class ExecutionStartupControl {
         acceptStart()
         if (!account.enabled || before.phase !== 'idle' || !before.work_settled) return fail('NOT_READY')
         this.dependencies.assertControlProtection();current()
+        if(this.dependencies.retireMetadata) {
+          try{await this.dependencies.retireMetadata(account.uid,current)}catch(error){
+            current();reportMetadataPending(account.uid,error);return fail('NOT_READY')
+          }
+          acceptStart();this.dependencies.assertControlProtection();current()
+        }
         dispatched = true
         launcher ??= this.dependencies.controlPool?.acquire(account.uid, () => { acceptStart();this.dependencies.assertControlProtection();current() })
         if (!launcher || this.state(account, launcher).phase !== 'idle') return fail('NOT_READY')
@@ -189,6 +202,12 @@ export class ExecutionStartupControl {
     await this.dependencies.coordinator.stopInstance(before.instance_id, verifyOwner);current()
     const after = this.state(account, launcher)
     if (after.phase !== 'idle' || !after.work_settled) return fail('OUTCOME_UNKNOWN')
+    if(this.dependencies.retireMetadata) {
+      try{await this.dependencies.retireMetadata(account.uid,current)}catch(error){
+        current();reportMetadataPending(account.uid,error)
+      }
+      current()
+    }
     if (this.dependencies.controlPool) {
       await this.dependencies.controlPool.settleStopped(account.uid, current)
       this.dependencies.assertOwner()

@@ -333,6 +333,56 @@ function workPoolFixture() {
     dispatch: () => sql.rows.get('work_dispatch:' + configured.baseline.baseline_id) as LinuxExecutionResourceOperationRecord }
 }
 
+describe('read-only helper retirement for original metadata; native lifecycle seams', () => {
+  it('checks the original retired helper without dispatch, reset, repayment or journal writes', async () => {
+    const f=fixture('reclaim'),supervisor=f.open()
+    await supervisor.run(f.record,'reclaim')
+    const before=f.commands.length,phases=[...f.phases]
+    await expect(supervisor.assertRetired({...f.record,state:'stopped'})).resolves.toBeUndefined()
+    expect(f.commands.slice(before).every(c=>c.file==='/usr/bin/systemctl'&&c.args[0]==='show')).toBe(true)
+    expect(f.phases).toEqual(phases)
+  })
+
+  it.each(['prepared','confirmed'] as const)('retains a %s original helper even when its unit is absent', async phase => {
+    const f=fixture('reclaim');await f.open().run(f.record,'reclaim')
+    const raw=f.json(f.dispatchFile);raw.phase=phase
+    if(phase==='prepared'){raw.helper_invocation_id=null;raw.helper_exit=null;raw.observed_result=null}
+    f.files.set(f.dispatchFile,JSON.stringify(raw)+'\n')
+    const supervisor=f.open(),before=f.commands.length
+    await expect(supervisor.assertRetired({...f.record,state:'stopped'})).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.commands).toHaveLength(before)
+  })
+
+  it('refuses a retained systemd job or replacement helper without stopping it', async () => {
+    const f=fixture('reclaim'),supervisor=f.open();await supervisor.run(f.record,'reclaim')
+    const request=f.json(f.dispatchFile).request,before=f.commands.length
+    f.unitFacts.set(request.helper.unit,{Id:request.helper.unit,LoadState:'not-found',Job:'22',Transient:'no'})
+    await expect(supervisor.assertRetired({...f.record,state:'stopped'})).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(f.commands.slice(before).every(c=>c.args[0]==='show')).toBe(true)
+  })
+
+  it('does not use another domain helper as permission or try to retire that helper', async () => {
+    const f=fixture('reclaim'),supervisor=f.open();await supervisor.run(f.record,'reclaim')
+    const raw=f.json(f.dispatchFile),before=f.commands.length
+    raw.phase='confirmed';f.files.set(f.dispatchFile,JSON.stringify(raw)+'\n')
+    const other={...f.record,state:'stopped' as const,domain_id:'d0000000-0000-4000-8000-000000000002',
+      owner:{instance_id:'b',runtime_id:'two'},commitment_id:'other',execution_id:'other'}
+    await expect(f.open().assertRetired(other)).resolves.toBeUndefined()
+    expect(f.commands).toHaveLength(before)
+  })
+
+  it('keeps control helpers outside the work-domain retirement proof',async()=>{
+    const f=fixture('reclaim'),control=f.control(),supervisor=f.open()
+    await supervisor.prepareControl(control.slot.baseline_id)
+    await supervisor.run(f.record,'reclaim')
+    const before=f.commands.length
+    await expect(supervisor.assertRetired({...f.record,state:'stopped'})).resolves.toBeUndefined()
+    const queried=f.commands.slice(before)
+    expect(queried.every(c=>c.args[0]==='show')).toBe(true)
+    expect(queried.every(c=>!c.args.includes(f.json(control.dispatchFile).request.helper.unit))).toBe(true)
+  })
+})
+
 describe('qualified original helper receipt cache; native lifecycle seams', () => {
   function original(kind: 'work' | 'control' | 'pool') {
     if (kind === 'pool') {
