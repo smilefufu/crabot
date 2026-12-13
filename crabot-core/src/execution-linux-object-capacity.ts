@@ -156,6 +156,54 @@ export class LinuxExecutionObjectCapacity {
     }
   }
 
+  /** Upgrade only: all original infrastructure trees have exited. No limits, files or credits are changed. */
+  async recoverRetiredInfrastructureCache():Promise<boolean> {
+    const p=this.profile(),s=p.infrastructure,group='/sys/fs/cgroup'+s.cgroup_path
+    const checks=this.checks('infrastructure',undefined,p)
+    const unchanged=checks.map(check=>({...check,reserve:0}))
+    await this.observe(unchanged)
+    const maximum=count(read(group+'/memory.max',128))
+    const empty=()=>{
+      this.profile()
+      const stat=this.kernel({scope:s,reserve:0}),memory=count(read(group+'/memory.current',128))
+      if(stat.visible!==0||fields(read(group+'/cgroup.events',128),' ').get('populated')!=='0'
+        ||read(group+'/cgroup.procs',128)!==''||read(group+'/pids.current',128)!=='0'
+        ||maximum===0||read(group+'/memory.max',128)!==String(maximum)||memory>maximum)invalid()
+      return memory
+    }
+    const room=()=>{
+      empty()
+      try {
+        // Three replacement services must fit in addition to the unchanged normal future reserve.
+        checks.forEach(check=>this.kernel({...check,reserve:check.reserve+(check.scope===p.helpers?0:3)}))
+        return true
+      } catch(error) {
+        if(error instanceof ExecutionControlError&&error.code==='CAPACITY_WAIT')return false
+        throw error
+      }
+    }
+    for(let pass=0;pass<2;pass++) {
+      if(room())return true
+      let handle
+      try{handle=await fs.promises.open(group+'/memory.reclaim',fs.constants.O_WRONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK)}
+      catch{return false}
+      try {
+        const file=await handle.stat()
+        if(!file.isFile()||file.uid!==0||file.mode&0o022)return false
+        await this.observe(unchanged)
+        const bytes=Buffer.from(String(Math.min(empty(),1073741824)))
+        try{if((await handle.write(bytes)).bytesWritten!==bytes.length)return false}
+        catch(error){if((error as NodeJS.ErrnoException).code!=='EAGAIN')return false}
+      } finally {await handle.close()}
+      const until=performance.now()+1000
+      while(performance.now()<until) {
+        if(room())return true
+        await new Promise<void>(resolve=>setTimeout(resolve,100))
+      }
+    }
+    return room()
+  }
+
   async recoverIdleHelperCache(pending:ReadonlyArray<string>):Promise<boolean> {
     if(pending.length)return false
     if(this.helperCacheRecovery)return this.helperCacheRecovery

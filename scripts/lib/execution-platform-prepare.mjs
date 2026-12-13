@@ -840,6 +840,11 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
           } finally { store.close() }
         } else if (step === 'configuration') {
           await changeConfig()
+          // The source Root and all backend trees have exited. Retired cache still counts toward the unchanged object ceiling.
+          if (!await new LinuxExecutionObjectCapacity(state, owned).recoverRetiredInfrastructureCache()) {
+            console.warn('[crabot-execution] 原基础服务缓存尚未收口；后续启动仍按实际对象容量核验，不放宽限额。')
+          }
+          owned()
         } else if (step === 'units') {
           for (const [name, content] of Object.entries(oldUnits)) {
             const file = '/etc/systemd/system/' + name

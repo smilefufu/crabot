@@ -201,6 +201,62 @@ describe('bounded Linux object capacity',()=>{
     const f=fixture();f.capacity.inventory(2,2,2)
     for(const row of [[3,2,2],[2,3,2],[2,2,3],[-1,0,0],[NaN,0,0]])expect(()=>f.capacity.inventory(...row as [number,number,number])).toThrow('CAPACITY_WAIT')
   })
+  function retiredInfrastructure() {
+    const f=fixture(),role=f.profile.infrastructure,group='/sys/fs/cgroup'+role.cgroup_path
+    f.stats(role,0,9)
+    for(const [name,value] of Object.entries({'cgroup.events':'populated 0\nfrozen 0','cgroup.procs':'',
+      'pids.current':'0','memory.max':'536870912','memory.current':'419430400'}))f.files.set(group+'/'+name,value)
+    const write=vi.fn(async(bytes:Buffer)=>{
+      f.stats(role,0,5)
+      throw Object.assign(new Error('partial reclaim'),{code:'EAGAIN'})
+    })
+    const handle={write,close:vi.fn(async()=>{}),stat:vi.fn(async()=>({isFile:()=>true,uid:0,mode:0o100200}))}
+    const open=vi.spyOn(fs.promises,'open').mockResolvedValue(handle as unknown as Awaited<ReturnType<typeof fs.promises.open>>)
+    return {...f,role,group,handle,open}
+  }
+  it('reclaims only an empty retired infrastructure group and counts three replacement services plus the unchanged future reserve',async()=>{
+    const f=retiredInfrastructure()
+    await expect(f.capacity.recoverRetiredInfrastructureCache()).resolves.toBe(true)
+    expect(f.open).toHaveBeenCalledWith(f.group+'/memory.reclaim',fs.constants.O_WRONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK)
+    expect(f.handle.write).toHaveBeenCalledOnce()
+    expect(f.handle.write).toHaveBeenCalledWith(Buffer.from('419430400'))
+    expect(f.handle.close).toHaveBeenCalledOnce()
+    f.stats(f.role,3,5)
+    await expect(f.capacity.verify('infrastructure')).resolves.toBeUndefined()
+  })
+  it.each(['live','populated','pid','process','inode','job','memory'] as const)('does not reclaim unverified infrastructure for %s',async fault=>{
+    const f=retiredInfrastructure()
+    if(fault==='live')f.stats(f.role,1,9)
+    if(fault==='populated')f.files.set(f.group+'/cgroup.events','populated 1\nfrozen 0')
+    if(fault==='pid')f.files.set(f.group+'/pids.current','1')
+    if(fault==='process')f.files.set(f.group+'/cgroup.procs','888')
+    if(fault==='inode')f.inodes.set(f.group,999n)
+    if(fault==='job')f.facts.get(f.role.parent)!.Job='11/start'
+    if(fault==='memory')f.files.set(f.group+'/memory.current','536870913')
+    await expect(f.capacity.recoverRetiredInfrastructureCache()).rejects.toThrow('NOT_READY')
+    expect(f.handle.write).not.toHaveBeenCalled()
+  })
+  it.each([false,true])('bounds infrastructure cache attempts and keeps actual capacity blocked after unproved reclaim, error %s',async error=>{
+    vi.useFakeTimers({toFake:['setTimeout','performance']})
+    const f=retiredInfrastructure()
+    f.handle.write.mockImplementation(async bytes=>{
+      if(error)throw Object.assign(new Error('private kernel error'),{code:'EIO'})
+      return {bytesWritten:bytes.length} as never
+    })
+    const pending=f.capacity.recoverRetiredInfrastructureCache()
+    await vi.runAllTimersAsync()
+    await expect(pending).resolves.toBe(false)
+    expect(f.handle.write).toHaveBeenCalledTimes(error?1:2)
+    expect(f.handle.close).toHaveBeenCalledTimes(error?1:2)
+    f.stats(f.role,3,9)
+    await expect(f.capacity.verify('infrastructure')).rejects.toThrow('CAPACITY_WAIT')
+  })
+  it('rechecks the exact parent after opening its reclaim file, before writing',async()=>{
+    const f=retiredInfrastructure()
+    f.handle.stat.mockImplementation(async()=>{f.inodes.set(f.group,999n);return {isFile:()=>true,uid:0,mode:0o100200}})
+    await expect(f.capacity.recoverRetiredInfrastructureCache()).rejects.toThrow('NOT_READY')
+    expect(f.handle.write).not.toHaveBeenCalled();expect(f.handle.close).toHaveBeenCalledOnce()
+  })
   it('recovers budget for a verified empty helper group after a bounded cache write reports EAGAIN', async () => {
     const f=fixture(), role=f.profile.helpers
     const group='/sys/fs/cgroup'+role.cgroup_path
