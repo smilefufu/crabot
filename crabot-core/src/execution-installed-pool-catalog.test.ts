@@ -105,6 +105,24 @@ function stockGeneration(f:Awaited<ReturnType<typeof bootFixture>>){
 }
 
 describe.skipIf(!process.getuid)('installed pool catalog from actual original preparation and SQLite',()=>{
+  it('compares boot database identity separately only after verifying the original pool provenance',async()=>{
+    const f=await bootFixture(),g=stockGeneration(f),file=path.join(path.dirname(f.file),'execution-state.sqlite'),info=fs.statSync(file,{bigint:true})
+    const database={database_dev:info.dev.toString(),database_inode:info.ino.toString()}
+    g.upgraded.steps.find(row=>row.step==='state')!.facts={...database,...g.source.facts(f.journal.read()!,g.stock as never)}
+    const generation=executionPoolGeneration({read:()=>structuredClone(g.first)},{read:()=>structuredClone(g.upgraded)},g.nextBinding,f.owner)
+    const before=fs.readFileSync(file)
+    expect(g.upgraded.steps.find(row=>row.step==='state')!.facts).not.toEqual(database)
+    expect(generation.databaseFacts(f.journal.read()!,g.stock as never)).toEqual(database)
+    expect(generation.databaseFacts(f.journal.read()!,g.stock as never)).not.toEqual({...database,database_inode:'999'})
+    expect(fs.readFileSync(file)).toEqual(before)
+  })
+  it.each(['preparation','physical-record','writer'] as const)('does not discard boot provenance facts when %s is unverified',async fault=>{
+    const f=await bootFixture(),g=stockGeneration(f),first=f.journal.read()!,stock=structuredClone(g.stock)
+    if(fault==='preparation')first.operation_id=uuid(999)
+    if(fault==='physical-record')stock.current.accounts[0].operation_id=uuid(999)
+    if(fault==='writer')f.owner.mockImplementation(()=>{throw new Error('owner changed')})
+    expect(()=>g.generation.databaseFacts(first,stock as never)).toThrow(fault==='writer'?'owner changed':'OUTCOME_UNKNOWN')
+  })
   it('resumes a real dispatched upgrade after the first account committed but its acknowledgement was lost',async()=>{
     const f=await bootFixture(),g=stockGeneration(f),file=path.join(path.dirname(f.file),'platform-upgrade.json'),operation=uuid(701)
     let store=f.db;const journal=()=>new ExecutionPlatformUpgradeJournal(file,f.owner)

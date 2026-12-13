@@ -557,7 +557,19 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
         }
       }
       for (const name of ['state', 'account', 'credentials', 'units']) {
-        if (!isDeepStrictEqual(await observe(name), initialFacts(name))) fail('boot_persistent_state_unverified')
+        let expected=initialFacts(name)
+        if(name==='state'&&recoverInstances.kind==='pool') {
+          const [{executionPoolGeneration},{copyExecutionPoolBootPlatformRecord}]=await Promise.all([
+            import('../../crabot-core/dist/execution-pool-generation.js'),import('../../crabot-core/dist/execution-pool-boot-recovery.js'),
+          ])
+          const preparation=JSON.parse(read(state+'/pool-preparation.json',524288).toString())
+          const physicalFile=state+'/pool-boot.json'
+          const physical=absent(physicalFile)?null:copyExecutionPoolBootPlatformRecord(JSON.parse(read(physicalFile,1048576).toString()),
+            digest(JSON.stringify(preparation)))
+          // Pool provenance is verified separately; the database observation contains only its original identity.
+          expected=executionPoolGeneration(first,install,binding,assert).databaseFacts(preparation,physical)
+        }
+        if (!isDeepStrictEqual(await observe(name), expected)) fail('boot_persistent_state_unverified')
       }
       const engine = engineStorage(), originalEngine = initialFacts('engine')
       if (engine.data_dev !== originalEngine?.data_dev || engine.data_inode !== originalEngine?.data_inode

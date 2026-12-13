@@ -50,7 +50,11 @@ export function executionPoolGeneration(initial:Reader,effective:Reader,expected
     }
     own();return true
   }
-  return {assertPreparation,assertRecord,historicalNode:(node:string,source:ExecutionPoolBootSlotSource):string=>{
+  return {assertPreparation,assertRecord,databaseFacts:(preparation:LinuxExecutionPoolPreparationRecord,record:ExecutionPoolBootPlatformRecord|null):ExecutionInstallFacts=>{
+    assertRecord(preparation,record)
+    const {pool_preparation_sha256,pool_boot_source_record_sha256,pool_boot_source_attempt_sha256,...database}=facts
+    return database
+  },historicalNode:(node:string,source:ExecutionPoolBootSlotSource):string=>{
     own()
     const executable=source.core?.birth?.controller?.executable
     if(executable===undefined||executable===node)return node
