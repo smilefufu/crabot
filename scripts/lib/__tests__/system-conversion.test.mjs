@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { planSystemConversion, executeSystemConversion } from '../system-conversion.mjs'
+import { executeSystemConversionRecovery } from '../system-conversion-recovery.mjs'
 
 function fixture({ fail, selectedAfterFailure, saveFailure, initiallyStopped = true, stoppedBeforeRequest = false } = {}) {
   const source = { version: 'v2026.10.15.1', installRoot: '/opt/crabot-old', code_fingerprint: 'a'.repeat(64) }
@@ -18,7 +19,7 @@ function fixture({ fail, selectedAfterFailure, saveFailure, initiallyStopped = t
     return { entry, observation }
   })
   const plan = planSystemConversion({ installRoot: '/opt/crabot-managed', source, target, instances })
-  const calls = [], journals = [], states = new Map(instances.map(item => [item.entry.uid, item.observation.runtime_state]))
+  const calls = [], journals = [], states = new Map(instances.map(item => [item.entry.uid, item.observation.runtime_state])),generations=new Map()
   let command = 'legacy', fenceId = randomUUID()
   const action = (name, apply = () => ({})) => async (...args) => {
     const uid = args[0]?.uid, key = name + (uid ? ':' + uid : '')
@@ -27,6 +28,8 @@ function fixture({ fail, selectedAfterFailure, saveFailure, initiallyStopped = t
     return apply(...args)
   }
   const operations = {
+    readLegacyExitIdentity:()=>({boot_id:'60000000-0000-4000-8000-000000000001',machine_id:'a'.repeat(32)}),
+    verifyLegacyExitSource:async()=>{},verify:async()=>{},verifyTargetData:async()=>({verified:true,service_started:false}),
     save: async value => { journals.push(structuredClone(value)); if (saveFailure === value.stage) throw new Error('controlled journal failure') },
     checkTargetPlatform: async () => {},
     prepareTargetPlatform: async () => {},
@@ -39,18 +42,68 @@ function fixture({ fail, selectedAfterFailure, saveFailure, initiallyStopped = t
     sealSource: action('sealSource'), cancelSnapshot: action('cancelSnapshot'), restoreSource: action('restoreSource'),
     startSource: action('startSource', entry => { states.set(entry.uid, 'running'); return { state: 'started' } }),
     migrate: action('migrate', () => ({ migrated: true, service_started: false })), register: action('register'), configure: action('configure'),
-    startTarget: action('startTarget', entry => { states.set(entry.uid, 'running'); return { state: 'started', generation: randomUUID() } }),
-    observeTarget: action('observeTarget', entry => ({ state: states.get(entry.uid) })),
+    startTarget: action('startTarget', entry => { states.set(entry.uid, 'running');const generation=randomUUID();generations.set(entry.uid,generation);return { state: 'started', generation } }),
+    observeTarget: action('observeTarget', entry => states.get(entry.uid)==='stopped'?{state:'stopped',generation:null}:
+      {state:'running',generation:generations.get(entry.uid),ready:true,core_id:target.id,core_version:target.version}),
   }
-  return { plan, operations, calls, journals, states, fenceId, run: () => executeSystemConversion(plan, operations) }
+  const runInitial=()=>executeSystemConversion(plan,operations)
+  const run=async()=>{
+    const first=await runInitial()
+    if(first.error?.code!=='CRABOT_SYSTEM_LEGACY_REBOOT_REQUIRED'||first.results.some(row=>row.error))return first
+    assert.equal(calls.some(call=>call.startsWith('snapshot:')),false)
+    // Explicit OS observation seam: a new coordinator after the fixture boot.
+    operations.readLegacyExitIdentity=()=>({boot_id:'60000000-0000-4000-8000-000000000002',machine_id:'a'.repeat(32)})
+    return executeSystemConversionRecovery(plan,first,{mode:'continue',operations})
+  }
+  return { plan, operations, calls, journals, states, fenceId, run,runInitial }
 }
+
+test('first unprotected conversion persists the actual host before stop and never snapshots on the same boot',async()=>{
+  const f=fixture(),actual={boot_id:'60000000-0000-4000-8000-000000000001',machine_id:'a'.repeat(32)}
+  f.operations.readLegacyExitIdentity=()=>actual
+  const stop=f.operations.stop
+  f.operations.stop=async(...args)=>{
+    assert.equal(f.journals.at(-1).legacy_exit_boot_id,actual.boot_id)
+    assert.equal(f.journals.at(-1).legacy_exit_machine_id,actual.machine_id)
+    return stop(...args)
+  }
+  const result=await f.runInitial()
+  assert.equal(result.phase,'interrupted');assert.equal(result.error.code,'CRABOT_SYSTEM_LEGACY_REBOOT_REQUIRED')
+  assert.equal(result.legacy_exit_boot_id,actual.boot_id)
+  assert.deepEqual(f.calls,['fence','stop:1001'])
+  assert.equal(await f.operations.selected(),'legacy')
+})
+
+test('unknown old shutdown still reaches a recorded reboot gate without data or backup',async()=>{
+  const f=fixture({fail:'stop:1001'}),actual={boot_id:'60000000-0000-4000-8000-000000000001',machine_id:'a'.repeat(32)}
+  f.operations.readLegacyExitIdentity=()=>actual
+  const result=await f.runInitial()
+  assert.equal(result.phase,'interrupted');assert.equal(result.error.code,'CRABOT_SYSTEM_LEGACY_REBOOT_REQUIRED')
+  assert.equal(result.legacy_exit_boot_id,actual.boot_id);assert.equal(result.results[0].stopped,false)
+  assert.deepEqual(f.calls,['fence','stop:1001'])
+})
+test('one unknown original shutdown still requests the other planned original and retains the same boot gate',async()=>{
+  const f=fixture({fail:'stop:1001',initiallyStopped:false})
+  const result=await f.runInitial()
+  assert.equal(result.error.code,'CRABOT_SYSTEM_LEGACY_REBOOT_REQUIRED')
+  assert.deepEqual(f.calls,['fence','stop:1001','stop:1002'])
+  assert.deepEqual(result.results.map(row=>row.stopped),[false,true])
+  assert.equal(result.results[0].error.code,'CRABOT_CONTROLLED_FAILURE')
+})
+
+test('a failed original host persistence prevents even the first old shutdown',async()=>{
+  const f=fixture({saveFailure:'legacy_exit_boot_recorded'})
+  f.operations.readLegacyExitIdentity=()=>({boot_id:'60000000-0000-4000-8000-000000000001',machine_id:'a'.repeat(32)})
+  await assert.rejects(f.runInitial(),{code:'CRABOT_SYSTEM_JOURNAL_FAILED'})
+  assert.deepEqual(f.calls,['fence'])
+})
 
 test('conversion keeps a real legacy source distinct, snapshots all UIDs before switching, and preserves stopped users', async () => {
   const f = fixture(), result = await f.run()
   assert.equal(f.plan.source.version, 'v2026.10.15.1'); assert.equal(f.plan.source.id, undefined)
   assert.equal(result.exit_code, 0)
   assert.deepEqual(f.calls, ['fence', 'stop:1001', 'snapshot:1001', 'snapshot:1002', 'selectTarget', 'sealSource',
-    'migrate:1001', 'register:1001', 'configure:1001', 'startTarget:1001', 'migrate:1002', 'register:1002', 'configure:1002', 'observeTarget:1002'])
+    'migrate:1001', 'register:1001', 'configure:1001', 'observeTarget:1001', 'startTarget:1001', 'observeTarget:1001', 'migrate:1002', 'register:1002', 'configure:1002', 'observeTarget:1002'])
   assert.equal(f.states.get(1002), 'stopped')
   assert.equal(f.journals.some(value => value.stage === 'migration_dispatched' && value.current_uid === 1001 && !value.results[0].migrated), true)
 })
@@ -104,7 +157,7 @@ test('conversion opens each registered UID before observing it or authorizing it
   }
   const result = await f.run()
   assert.deepEqual(opened, [1001, 1002])
-  assert.deepEqual(result.results.map(row => row.state), ['healthy', 'kept_stopped'])
+  assert.deepEqual(result.results.map(row => row.state), ['healthy', 'observed_stopped'])
 })
 
 test('unverified stopped hints and conflicting identity/data bindings do not become a conversion plan', () => {
@@ -126,10 +179,11 @@ for (const failure of ['fence', 'stop:1001']) test('unconfirmed source fencing o
   assert.equal(f.calls.some(value => value.startsWith('migrate:')), false)
 })
 
-test('a data preparation failure restores source only after all UID preparations are cancelled', async () => {
+test('a backup failure after explicit boot continuation retains the old fence without reopening unprotected execution', async () => {
   const f = fixture({ fail: 'snapshot:1002' }), result = await f.run()
   assert.equal(result.exit_code, 1)
-  assert.deepEqual(f.calls, ['fence', 'stop:1001', 'snapshot:1001', 'snapshot:1002', 'cancelSnapshot:1001', 'cancelSnapshot:1002', 'restoreSource', 'startSource:1001'])
+  assert.deepEqual(f.calls, ['fence', 'stop:1001', 'snapshot:1001', 'snapshot:1002'])
+  assert.equal(result.phase,'interrupted');assert.equal(f.states.get(1001),'stopped')
   assert.equal(f.states.get(1002), 'stopped')
 })
 

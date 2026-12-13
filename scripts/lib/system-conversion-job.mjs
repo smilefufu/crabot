@@ -4,7 +4,7 @@ import path from 'node:path'
 import fs from 'node:fs'
 import { isDeepStrictEqual } from 'node:util'
 import cliLocation from './cli-location.cjs'
-import { systemConversionRecoveryOptions } from './system-conversion-recovery.mjs'
+import { hasPendingLegacyConversionPreparation, systemConversionRecoveryOptions } from './system-conversion-recovery.mjs'
 import { validateSystemConversionPlan, verifySystemConversionRegistry } from './system-conversion.mjs'
 import { LegacySystemEntryFence } from './legacy-system-fence.mjs'
 import { LegacySystemCommandLink } from './legacy-system-command.mjs'
@@ -21,6 +21,7 @@ import { executionInstallDiagnostic } from './execution-install-diagnostics.mjs'
 import { readSystemBootId } from './system-context.mjs'
 import { SystemOperationStore } from './system-operation.mjs'
 import { runBounded } from './run-bounded.mjs'
+import { readLegacyConversionHost } from './system-conversion-boot.mjs'
 const fail = () => { throw systemError('旧共享转换来源、目标或账号绑定已改变，未派发本次动作。', 'CRABOT_SYSTEM_CONVERSION_UNVERIFIED') }
 async function prepareServices(plan) {
   if (!systemdAvailable()) throw systemError('旧共享托管转换需要可用systemd；原部署保持。', 'CRABOT_SYSTEMD_UNAVAILABLE')
@@ -92,7 +93,7 @@ function targetPlatform(plan, root, registry, verifySealedSource) {
 // Dependency overrides are current-UID filesystem fixtures, not CLI/env inputs.
 export async function systemConversionOperations(plan, { root, registry,
   fence = new LegacySystemEntryFence(), command = new LegacySystemCommandLink(), processes = collectLegacySystemProcesses,
-  legacy = runLegacySystemConversion, target = runSystemUser, prepare = prepareServices, platform } = {}) {
+  legacy = runLegacySystemConversion, target = runSystemUser, prepare = prepareServices, platform, legacyHost = readLegacyConversionHost } = {}) {
   validateSystemConversionPlan(plan); registry.authority()
   root = path.resolve(root)
   const installation = cliLocation.locateCliInstallation(root)
@@ -118,6 +119,7 @@ export async function systemConversionOperations(plan, { root, registry,
   })
   return {
     ...platform,
+    readLegacyExitIdentity: () => { registry.authority(); return legacyHost() },
     checkTargetPlatform: async () => { await platform.checkTargetPlatform(); await prepare(plan) },
     fence: async () => { coverage(false); return fence.fence(plan.source, plan.id) },
     stop: entry => invokeLegacy(entry, 'stop-legacy'), snapshot: entry => invokeLegacy(entry, 'snapshot'),
@@ -147,15 +149,17 @@ function verifyRecoveryService(plan) {
 
 export async function systemConversionRecoveryOperations(plan, { root, registry, prior,
   fence = new LegacySystemEntryFence(), command = new LegacySystemCommandLink(), processes = collectLegacySystemProcesses,
-  target = runSystemUser, legacy = runLegacySystemConversion, verifyService = verifyRecoveryService, platform } = {}) {
+  target = runSystemUser, legacy = runLegacySystemConversion, verifyService = verifyRecoveryService, platform,
+  legacyHost = readLegacyConversionHost } = {}) {
   systemConversionRecoveryOptions(plan, prior); root = path.resolve(root)
-  const protectedTarget = prior.target_platform !== undefined
+  const preparationPending=hasPendingLegacyConversionPreparation(prior)
+  const protectedTarget = prior.target_platform !== undefined||preparationPending
   const checked = (entry, registered = true) => {
     if (!plan.instances.some(item => isDeepStrictEqual(item.entry, entry))
       || registered && !registry.read().some(value => value.enabled && isDeepStrictEqual(value, entry))) fail()
     registry.verifyAccount(entry)
   }
-  const verifySource = async (id, { allowFenced = false, allowLegacy = false } = {}) => {
+  const verifySource = async (id, { allowFenced = false, allowLegacy = false, verifyExit = true } = {}) => {
     registry.authority()
     const installation = cliLocation.assertSelectedCli(root)
     if (!installation || installation.scope !== 'system' || installation.root !== plan.install_root
@@ -167,25 +171,26 @@ export async function systemConversionRecoveryOperations(plan, { root, registry,
     const selected = await command.selected(plan)
     if (selected !== 'target' && !(allowLegacy && selected === 'legacy' && original.phase === 'fenced')) fail()
     await verifyService(plan)
-    assertLegacySystemProcessCoverage(plan, processes(plan.source.installRoot, { trustedTargetRoot: plan.install_root }), { stopped: true })
+    if(verifyExit)assertLegacySystemProcessCoverage(plan, processes(plan.source.installRoot, { trustedTargetRoot: plan.install_root }), { stopped: true })
     return original
   }
-  const verify = async () => {
+  const verify = async (verifyExit=true) => {
     if (protectedTarget) {
       const store = new SystemOperationStore(registry), record = store.read(store.file(plan.id), true)
       const progress = record?.phase === 'running' && record.recovery ? record.progress : prior
       if (!progress || progress.id !== plan.id || progress.source_fence_id !== prior.source_fence_id) fail()
-      const pending = progress.target_platform === 'pending'
-      await verifySource(prior.source_fence_id, { allowFenced: pending, allowLegacy: pending })
+      const pending = progress.target_platform === 'pending'||preparationPending&&progress.target_platform===undefined
+      await verifySource(prior.source_fence_id, { allowFenced: pending, allowLegacy: pending,verifyExit })
       verifySystemConversionRegistry(registry, plan, progress)
     } else {
-      await verifySource(prior.source_fence_id)
+      await verifySource(prior.source_fence_id,{verifyExit})
       for (const { entry } of plan.instances) checked(entry)
     }
   }
-  await verify()
+  await verify(!preparationPending)
   const invoke = (entry, action, previous) => { checked(entry); return target(entry, { root, operationId: plan.id, action, ...(previous ? { previous } : {}) }) }
-  const operations = { verify, verifyTargetData: entry => {
+  const operations = { verify:()=>verify(),verifyLegacyExitSource:()=>verify(false),
+    readLegacyExitIdentity:()=>{registry.authority();return legacyHost()},verifyTargetData: entry => {
     checked(entry, !protectedTarget)
     return legacy(entry, { root, operationId: plan.id, action: 'check-migration' })
   }, observeTarget: entry => invoke(entry, 'inspect'), startTarget: (entry, previous) => invoke(entry, 'start', previous) }
@@ -203,6 +208,7 @@ export async function systemConversionRecoveryOperations(plan, { root, registry,
       if ((await verifySource(id, { allowFenced: true })).phase === 'fenced') await fence.seal(plan.source.installRoot, id, plan.id)
       await verifySource(id)
     },
+    snapshot:entry=>{checked(entry,false);return legacy(entry,{root,operationId:plan.id,action:'snapshot'})},
     migrate: entry => { checked(entry, false); return legacy(entry, { root, operationId: plan.id, action: 'migrate' }) },
     register: entry => { checked(entry, false); return registry.registerConverted(entry, { operationId: plan.id }) },
     configure: entry => invoke(entry, 'configure-service'),

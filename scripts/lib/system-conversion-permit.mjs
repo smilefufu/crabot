@@ -3,7 +3,8 @@
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { isSystemConversionSnapshot, validateSystemConversionPlan, validateSystemConversionInstance } from './system-conversion.mjs'
-import { systemConversionRecoveryOptions } from './system-conversion-recovery.mjs'
+import { hasPendingLegacyConversionPreparation, systemConversionRecoveryOptions } from './system-conversion-recovery.mjs'
+import { hasLegacyConversionExitRecord } from './system-conversion-boot.mjs'
 import { systemError } from './system-registry.mjs'
 const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(value)
 const fail = () => { throw systemError('旧共享转换委托与当前根作业阶段不符，未派发本次动作。', 'CRABOT_SYSTEM_CONVERSION_PERMIT') }
@@ -20,7 +21,7 @@ export function conversionStopMaintenanceMatches(permit, maintenance, bootId) {
 }
 export function validateLegacySystemConversionPermit(permit) {
   const data = ['snapshot', 'migrate', 'cancel-preparation', 'check-migration'].includes(permit?.action)
-  const recoveringMigration = permit?.action === 'migrate' && uuid(permit.recovery_id)
+  const recoveringMigration = ['snapshot','migrate'].includes(permit?.action) && uuid(permit.recovery_id)
   const fields = ['schema_version', 'id', 'kind', 'action', 'operation_id', 'boot_id', 'source_fence_id', 'entry', 'source', 'observation',
     ...(data ? ['install_root', 'target', 'snapshot'] : []), ...(recoveringMigration ? ['recovery_id'] : [])]
   if (!permit || Object.keys(permit).length !== fields.length || fields.some(key => !Object.hasOwn(permit, key))
@@ -38,7 +39,7 @@ export function validateLegacySystemConversionPermit(permit) {
 export function createLegacySystemConversionPermit({ record, maintenance, entry, sourceFence, bootId, action = 'stop-legacy' }) {
   const plan = validateSystemConversionPlan(record?.plan), progress = record.progress
   if (!Object.hasOwn(stages, action) || record.schema_version !== 1 || record.phase !== 'running' || record.boot_id !== bootId
-    || !['check-migration', 'migrate'].includes(action) && record.recovery
+    || !['check-migration', 'migrate','snapshot'].includes(action) && record.recovery
     || progress?.schema_version !== 1 || progress.kind !== 'conversion' || progress.id !== plan.id || progress.phase !== 'running'
     || progress.stage !== stages[action] || progress.current_uid !== entry.uid || progress.allow_start !== undefined
     || !Array.isArray(progress.results) || !uuid(progress.source_fence_id)
@@ -62,21 +63,28 @@ export function createLegacySystemConversionPermit({ record, maintenance, entry,
       || progress.results.some(current => current.stopped !== true || current.migration_dispatched || current.migrated)) fail()
   } else {
     if (progress.results.some(current => current.stopped !== true)) fail()
-    let original
+    let original,rebootedPreparation=false
     if (record.recovery) {
       const recovery = record.recovery
       if (!uuid(recovery.id) || recovery.id !== maintenance.recovery_id || !['continue', 'cancel'].includes(recovery.mode)
         || recovery.mode !== progress.recovery_mode) fail()
       systemConversionRecoveryOptions(plan, recovery.base_progress)
+      const base=recovery.base_progress
+      rebootedPreparation=hasPendingLegacyConversionPreparation(base)&&hasLegacyConversionExitRecord(base)
+        &&hasLegacyConversionExitRecord(progress)&&base.legacy_exit_boot_id!==bootId
+        &&progress.legacy_exit_boot_id===base.legacy_exit_boot_id&&progress.legacy_exit_machine_id===base.legacy_exit_machine_id
       original = recovery.base_progress.results.find(current => current.uid === entry.uid)
-      if (!original || !isDeepStrictEqual(row.snapshot, original.snapshot)) fail()
+      const newSnapshot=rebootedPreparation&&original?.snapshot===undefined&&original.snapshot_dispatched!==true
+        &&isSystemConversionSnapshot(row.snapshot,plan)
+      if (!original || !isDeepStrictEqual(row.snapshot, original.snapshot)&&!newSnapshot) fail()
+      if(action==='snapshot'&&(!rebootedPreparation||original.snapshot_dispatched===true||original.snapshot!==undefined))fail()
     }
     if (action === 'check-migration') {
       if (!original?.migrated || row.migrated !== true
         || record.recovery.base_progress.target_platform === undefined && (row.registered !== true || row.configured !== true)) fail()
     } else if (action === 'migrate') {
       if (progress.target_platform !== 'ready' || row.migration_dispatched !== true || row.migrated === true
-        || record.recovery && (record.recovery.mode !== 'continue' || record.recovery.base_progress.target_platform === undefined
+        || record.recovery && (record.recovery.mode !== 'continue' || record.recovery.base_progress.target_platform === undefined&&!rebootedPreparation
           || original.migration_dispatched || original.migrated)
         || progress.results.some(current => !isSystemConversionSnapshot(current.snapshot, plan))) fail()
     } else if (progress.results.some(current => current.migration_dispatched || current.migrated)
@@ -85,7 +93,7 @@ export function createLegacySystemConversionPermit({ record, maintenance, entry,
   const permit = validateLegacySystemConversionPermit({ schema_version: 1, id: randomUUID(), kind: 'legacy-system-conversion', action,
     operation_id: plan.id, boot_id: bootId, source_fence_id: progress.source_fence_id,
     entry: structuredClone(entry), source: structuredClone(plan.source), observation: structuredClone(item.observation),
-    ...(action === 'migrate' && record.recovery ? { recovery_id: record.recovery.id } : {}),
+    ...(['snapshot','migrate'].includes(action) && record.recovery ? { recovery_id: record.recovery.id } : {}),
     ...(data ? { install_root: plan.install_root, target: structuredClone(plan.target), snapshot: ['migrate', 'check-migration'].includes(action) ? structuredClone(row.snapshot) : null } : {}) })
   if (!conversionMaintenanceMatches(permit, maintenance, bootId)) fail()
   return permit

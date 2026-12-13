@@ -1,14 +1,36 @@
 // Continue from verified source snapshots and the original target stages.
 import { advanceSystemConversionProtection, completeSystemConversionAccount,
-  hasStoppedSystemConversionSources, validateSystemConversionPlan } from './system-conversion.mjs'
+  hasStoppedSystemConversionSources, isSystemConversionSnapshot, validateSystemConversionPlan } from './system-conversion.mjs'
+import { captureLegacyConversionExit, hasLegacyConversionExitRecord, requireLegacyConversionExit } from './system-conversion-boot.mjs'
 import { systemError } from './system-registry.mjs'
 const fail = () => { throw systemError('旧转换的退出、备份或当前阶段尚未核实，需专用阶段核对；未重放未知动作。', 'CRABOT_SYSTEM_CONVERSION_RECOVERY_REQUIRED') }
 const protectionFlags = ['migration_dispatched', 'migrated', 'registration_dispatched', 'registered',
   'configure_dispatched', 'configured', 'provision_dispatched', 'provisioned']
+export function hasPendingLegacyConversionPreparation(prior){
+  return prior.target_platform===undefined&&Array.isArray(prior.results)
+    &&prior.results.every(row=>protectionFlags.every(flag=>row[flag]!==true))
+}
 export function systemConversionRecoveryOptions(plan, prior) {
   validateSystemConversionPlan(plan)
   if (prior?.schema_version !== 1 || prior.kind !== 'conversion' || prior.id !== plan.id
-    || !['running', 'interrupted', 'completed'].includes(prior.phase) || !hasStoppedSystemConversionSources(plan, prior)) fail()
+    || !['running', 'interrupted', 'completed'].includes(prior.phase)) fail()
+  const bootRecorded=hasLegacyConversionExitRecord(prior)
+  if(hasPendingLegacyConversionPreparation(prior)){
+    if(!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(prior.source_fence_id??'')||prior.results.length!==plan.instances.length)fail()
+    for(let i=0;i<plan.instances.length;i++){
+      const {entry,observation}=plan.instances[i],row=prior.results[i]
+      if(row.uid!==entry.uid||row.user!==entry.user||row.originally_running!==(observation.runtime_state==='running')
+        ||typeof row.resume_required!=='boolean'||row.resume_required&&!row.originally_running||typeof row.stopped!=='boolean'
+        ||row.stop_dispatched!==undefined&&typeof row.stop_dispatched!=='boolean'
+        ||protectionFlags.some(flag=>row[flag]!==undefined&&typeof row[flag]!=='boolean')
+        ||row.snapshot_dispatched!==undefined&&typeof row.snapshot_dispatched!=='boolean'
+        ||row.snapshot_dispatched===true&&!isSystemConversionSnapshot(row.snapshot,plan)
+        ||row.snapshot!==undefined&&(row.snapshot_dispatched!==true||!isSystemConversionSnapshot(row.snapshot,plan))
+        ||row.start_dispatched!==undefined||row.started!==undefined||!['pending','unknown'].includes(row.state))fail()
+    }
+    return {continue:true,cancel:false}
+  }
+  if(!hasStoppedSystemConversionSources(plan,prior))fail()
   const protectedTarget = prior.target_platform !== undefined
   if (protectedTarget && !['pending', 'prepare_dispatched', 'ready'].includes(prior.target_platform)) fail()
   let canCancel = !protectedTarget || prior.target_platform === 'ready'
@@ -26,7 +48,7 @@ export function systemConversionRecoveryOptions(plan, prior) {
       || row.start_dispatched && !row.provisioned)
     if (row.originally_running !== (observation.runtime_state === 'running')
       || typeof row.resume_required !== 'boolean' || row.resume_required && !row.originally_running
-      || row.originally_running && row.stop_dispatched !== true
+      || row.originally_running && row.stop_dispatched !== true && !bootRecorded
       || !protectedTarget && !dataReady || inconsistentProtection
       || row.start_dispatched !== undefined && typeof row.start_dispatched !== 'boolean' || row.started !== undefined && typeof row.started !== 'boolean'
       || row.started === true && row.start_dispatched !== true
@@ -55,18 +77,44 @@ export async function executeSystemConversionRecovery(plan, prior, { mode, opera
     catch { throw systemError('恢复进度无法写入，未继续派发，保护和原记录已保留。', 'CRABOT_SYSTEM_JOURNAL_FAILED') }
   }
   const stage = async (name, uid) => { result.stage = name; result.current_uid = uid; delete result.allow_start; await save() }
+  const interrupted=async error=>{
+    if(error.code==='CRABOT_SYSTEM_JOURNAL_FAILED')throw error
+    result.phase='interrupted';result.exit_code=1
+    result.error={code:error.code??'CRABOT_SYSTEM_RECOVERY_UNKNOWN',message:error.message}
+    await save();return result
+  }
   await save()
+  const preparationPending=hasPendingLegacyConversionPreparation(prior)
+  if(prior.phase!=='completed'||hasLegacyConversionExitRecord(prior)){
+    try{
+      await stage('legacy_exit_observing')
+      await operations.verifyLegacyExitSource()
+      const current=operations.readLegacyExitIdentity()
+      if(captureLegacyConversionExit(result,current))await stage('legacy_exit_boot_recorded')
+      requireLegacyConversionExit(plan,result,current)
+      if(preparationPending){
+        await operations.verify()
+        for(const row of result.results)row.stopped=true
+        await stage('legacy_exit_verified')
+        for(let i=0;i<plan.instances.length;i++){
+          const {entry}=plan.instances[i],row=result.results[i]
+          if(row.snapshot!==undefined)continue
+          if(row.snapshot_dispatched)fail()
+          row.snapshot_dispatched=true;await stage('snapshot_dispatched',row.uid)
+          const snapshot=await operations.snapshot(entry,plan.id)
+          if(!isSystemConversionSnapshot(snapshot,plan))fail()
+          row.snapshot=snapshot;await stage('snapshot_ready',row.uid)
+        }
+        result.target_platform='pending';await stage('target_platform_pending')
+      }
+    }catch(error){return interrupted(error)}
+  }
   const protectedTarget = result.target_platform !== undefined
   if (protectedTarget) {
     try {
       await operations.verify()
       await advanceSystemConversionProtection(result, operations, stage, { recovering: true })
-    } catch (error) {
-      if (error.code === 'CRABOT_SYSTEM_JOURNAL_FAILED') throw error
-      result.phase = 'interrupted'; result.exit_code = 1
-      result.error = { code: error.code ?? 'CRABOT_SYSTEM_RECOVERY_UNKNOWN', message: error.message }
-      await save(); return result
-    }
+    } catch (error) {return interrupted(error)}
   }
   for (let index = 0; index < plan.instances.length; index++) {
     const { entry } = plan.instances[index], row = result.results[index], previous = prior.results[index]

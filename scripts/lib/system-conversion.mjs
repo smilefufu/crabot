@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { validLegacySystemDirectoryIdentity } from './legacy-system-directory.mjs'
 import { validateSystemEntries, systemError } from './system-registry.mjs'
 import { legacyLinuxSystemRelease } from './legacy-release-files.mjs'
+import { captureLegacyConversionExit, requireLegacyConversionExit } from './system-conversion-boot.mjs'
 const catalog = JSON.parse(readFileSync(new URL('../desktop/legacy-releases.json', import.meta.url), 'utf8'))
 const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(value)
 const hash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
@@ -185,97 +186,28 @@ export async function executeSystemConversion(plan, operations) {
     if (!uuid(fenced?.id) || fenced.operation_id !== plan.id || fenced.phase !== 'fenced'
       || ['version', 'installRoot', 'code_fingerprint'].some(key => fenced.installation?.[key] !== plan.source[key])) fail('旧共享入口隔离结果无法核验。')
     result.source_fence_id = fenced.id; await stage('source_fenced')
+    const host = operations.readLegacyExitIdentity()
+    captureLegacyConversionExit(result, host); await stage('legacy_exit_boot_recorded')
     for (const row of result.results.filter(row => row.originally_running)) {
       row.stop_dispatched = true; await stage('stop_dispatched', row.uid)
-      const item = items.get(row.uid), stopped = await operations.stop(item.entry, item.observation)
-      if (stopped?.state !== 'stopped') fail('旧实例尚未确认停止，未切换软件。')
-      row.stopped = true
-      if (stopped.request_acknowledged === null) row.resume_required = false
+      try {
+        const item = items.get(row.uid), stopped = await operations.stop(item.entry, item.observation)
+        if (stopped?.state !== 'stopped') fail('旧实例尚未确认停止，未切换软件。')
+        row.stopped = true
+        if (stopped.request_acknowledged === null) row.resume_required = false
+      } catch (error) {
+        if (error.code === 'CRABOT_SYSTEM_JOURNAL_FAILED') throw error
+        row.state = 'unknown'; row.error = errorOf(error)
+      }
       await save()
     }
+    // This coordinator cannot survive a kernel reboot. Data work belongs only
+    // to a later, explicitly continued coordinator after its own Native check.
+    requireLegacyConversionExit(plan, result, host)
   } catch (error) {
     if (error.code === 'CRABOT_SYSTEM_JOURNAL_FAILED') throw error
     // An incomplete fence or still-unknown shutdown cannot safely reopen old
     // launchers. Explicit recovery first observes the exact original processes.
     return interrupted(error)
   }
-  let preparationError
-  try {
-    for (const row of result.results) {
-      row.snapshot_dispatched = true; await stage('snapshot_dispatched', row.uid)
-      const snapshot = await operations.snapshot(items.get(row.uid).entry, plan.id)
-      if (!isSystemConversionSnapshot(snapshot, plan)) fail('旧实例备份回执不属于本次转换。')
-      row.snapshot = snapshot; await stage('snapshot_ready', row.uid)
-    }
-    result.target_platform = 'pending'
-    await stage('command_switch_dispatched')
-    await operations.selectTarget()
-    await stage('target_command_selected')
-  } catch (error) {
-    if (error.code === 'CRABOT_SYSTEM_JOURNAL_FAILED') throw error
-    preparationError = error
-  }
-  if (preparationError) {
-    result.error = errorOf(preparationError)
-    let stillLegacy = false
-    try { stillLegacy = await operations.selected() === 'legacy' } catch {}
-    if (!stillLegacy) return interrupted(preparationError)
-    // All UIDs were stopped. Remove every dispatched pre-data preparation
-    // before restoring the shared old entry files; unknown cancellation fences all.
-    try {
-      for (const row of result.results.filter(row => row.snapshot_dispatched)) {
-        await stage('source_preparation_cancel_dispatched', row.uid)
-        await operations.cancelSnapshot(items.get(row.uid).entry, plan.id)
-      }
-      await stage('source_restore_dispatched')
-      await operations.restoreSource(result.source_fence_id, plan.id)
-      await stage('source_restored')
-    } catch (error) {
-      if (error.code === 'CRABOT_SYSTEM_JOURNAL_FAILED') throw error
-      return interrupted(error)
-    }
-    for (const row of result.results) {
-      row.state = 'kept_stopped'
-      if (row.resume_required) {
-        try {
-          row.start_dispatched = true; await stage('source_start_dispatched', row.uid)
-          const started = await operations.startSource(items.get(row.uid).entry)
-          if (started?.state !== 'started') fail('旧实例尚未恢复健康。')
-          row.state = 'healthy'; row.started = true; row.version = plan.source.version
-        } catch (error) {
-          if (error.code === 'CRABOT_SYSTEM_JOURNAL_FAILED') throw error
-          row.state = 'unknown'; row.error = errorOf(error)
-        }
-      }
-      await save()
-    }
-    return finish()
-  }
-  try {
-    await advanceSystemConversionProtection(result, operations, stage)
-  } catch (error) {
-    if (error.code === 'CRABOT_SYSTEM_JOURNAL_FAILED') throw error
-    return interrupted(error)
-  }
-  for (const row of result.results) {
-    const item = items.get(row.uid)
-    try {
-      await completeSystemConversionAccount(row, item.entry, operations, stage, save)
-      if (row.resume_required) {
-        row.start_dispatched = true; await stage('target_start_dispatched', row.uid)
-        result.allow_start = { uid: row.uid, core_id: plan.target.id }; await save()
-        const started = await operations.startTarget(item.entry)
-        if (started?.state !== 'started') fail('目标实例尚未恢复健康。')
-        row.state = 'healthy'; row.started = true; row.generation = started.generation
-      } else {
-        if ((await operations.observeTarget(item.entry)).state !== 'stopped') fail('原停止用户出现非预期运行，未终止新实例。')
-        row.state = 'kept_stopped'
-      }
-    } catch (error) {
-      if (error.code === 'CRABOT_SYSTEM_JOURNAL_FAILED') throw error
-      row.state = 'unknown'; row.error = errorOf(error)
-    }
-    await save()
-  }
-  return finish()
 }

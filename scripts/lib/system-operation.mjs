@@ -160,7 +160,7 @@ export class SystemOperationStore {
       }
       await checkCoordinator(record)
       const items = record.plan.instances ?? record.plan.items
-      if (record.plan.kind === 'conversion' && record.progress?.target_platform !== undefined) {
+      if (record.plan.kind === 'conversion') {
         verifySystemConversionRegistry(this.registry, record.plan, record.progress)
       } else {
         const entries = this.registry.read()

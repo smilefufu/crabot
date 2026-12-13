@@ -114,6 +114,32 @@ function dataFixture(action) {
   }
   return f
 }
+function rebootedPreparation(action){
+  const f=dataFixture(action),id=randomUUID(),old=randomUUID()
+  Object.assign(f.record.progress,{legacy_exit_boot_id:old,legacy_exit_machine_id:'a'.repeat(32),recovery_mode:'continue'})
+  const base=structuredClone(f.record.progress),row=base.results[0]
+  base.stage='legacy_exit_boot_recorded';delete base.target_platform;delete base.recovery_mode
+  Object.assign(row,{resume_required:true,state:'unknown',stopped:false,snapshot_dispatched:false})
+  delete row.snapshot;delete row.migration_dispatched
+  f.record.recovery={id,mode:'continue',base_progress:base};f.maintenance.recovery_id=id
+  return f
+}
+for(const action of ['snapshot','migrate'])test('rebooted original conversion can issue only its new '+action+' under the same recovery',()=>{
+  const f=rebootedPreparation(action),permit=createLegacySystemConversionPermit(f)
+  assert.equal(permit.recovery_id,f.record.recovery.id)
+  assert.equal(conversionMaintenanceMatches(permit,f.maintenance,f.bootId),true)
+})
+for(const changed of ['same-boot','machine-changed','original-missing','already-snapshotted','recovery-changed']){
+  test('rebooted snapshot refuses a changed original witness or prior dispatch: '+changed,()=>{
+    const f=rebootedPreparation('snapshot'),base=f.record.recovery.base_progress
+    if(changed==='same-boot')base.legacy_exit_boot_id=f.record.progress.legacy_exit_boot_id=f.bootId
+    if(changed==='machine-changed')f.record.progress.legacy_exit_machine_id='b'.repeat(32)
+    if(changed==='original-missing'){delete base.legacy_exit_boot_id;delete base.legacy_exit_machine_id}
+    if(changed==='already-snapshotted')base.results[0].snapshot_dispatched=true
+    if(changed==='recovery-changed')f.maintenance.recovery_id=randomUUID()
+    assert.throws(()=>createLegacySystemConversionPermit(f))
+  })
+}
 for (const action of ['snapshot', 'migrate', 'cancel-preparation']) test('dedicated data permit pins the root phase/source/target and carries no arbitrary command: ' + action, () => {
   const f = dataFixture(action), permit = createLegacySystemConversionPermit(f)
   assert.equal(permit.action, action); assert.equal(permit.install_root, f.record.plan.install_root)

@@ -50,8 +50,10 @@ async function fixture(t, { failure, nested = false } = {}) {
   await registry.update(() => [], { create: true })
   const store = new SystemOperationStore(registry), calls = [], fence = new LegacySystemEntryFence(policy)
   const command = new LegacySystemCommandLink({ command: commandFile, directory: metadata, ...policy })
-  let running = true
+  let running = true,host={boot_id:'60000000-0000-4000-8000-000000000001',machine_id:'a'.repeat(32)}
+  const targetStates=new Map()
   const dependencies = { root: core, registry, fence, command,
+    legacyHost:()=>host,
     prepare: async () => { calls.push('prepare-services') },
     platform: { checkTargetPlatform: async () => {}, prepareTargetPlatform: async () => {},
       verifyTargetPlatform: async () => {}, provisionTarget: async () => {} },
@@ -76,12 +78,22 @@ async function fixture(t, { failure, nested = false } = {}) {
     target: async (entry, request) => {
       calls.push(request.action + ':' + entry.uid)
       assert.ok(registry.read().some(value => value.uid === entry.uid))
-      if (request.action === 'inspect') return { state: 'stopped' }
-      if (request.action === 'start') return { state: 'started', generation: randomUUID() }
+      if (request.action === 'inspect') return targetStates.get(entry.uid)??{ state: 'stopped',generation:null }
+      if (request.action === 'start') {const generation=randomUUID();targetStates.set(entry.uid,{state:'running',ready:true,
+        generation,core_id:plan.target.id,core_version:plan.target.version});return { state: 'started', generation }}
       assert.equal(request.action, 'configure-service'); return { configured: true }
     },
   }
-  const run = async () => { const conversion = await systemConversionOperations(plan, dependencies); await store.prepare(plan); return store.run(plan.id, { conversion }) }
+  const run = async () => {
+    const conversion = await systemConversionOperations(plan, dependencies);await store.prepare(plan)
+    const first=await store.run(plan.id,{conversion})
+    if(first.error?.code!=='CRABOT_SYSTEM_LEGACY_REBOOT_REQUIRED'||first.results.some(row=>row.error))return first
+    assert.equal(calls.some(call=>call.startsWith('snapshot:')),false)
+    host={...host,boot_id:'60000000-0000-4000-8000-000000000002'}
+    const attempt=await store.prepareRecovery(plan.id,'continue',{checkCoordinator:async()=>{}})
+    const ops=await systemConversionRecoveryOperations(plan,{...dependencies,prior:attempt.recovery.base_progress,verifyService:()=>{}})
+    return store.runRecovery(plan.id,attempt.recovery.id,ops)
+  }
   return { parent, source, core, registry, store, plan, fence, command, dependencies, calls, run }
 }
 test('filesystem metadata coordinator connects fenced source, all backups, atomic command switch and per-UID registration without opening employee data', options, async t => {
@@ -91,18 +103,17 @@ test('filesystem metadata coordinator connects fenced source, all backups, atomi
   assert.equal(result.exit_code, 0); assert.equal(await f.command.selected(f.plan), 'target')
   assert.equal((await f.fence.inspect(f.source)).phase, 'data_changing')
   assert.deepEqual(f.calls, ['prepare-services', 'stop-legacy:1001', 'snapshot:1001', 'snapshot:1002',
-    'migrate:1001', 'configure-service:1001', 'start:1001', 'migrate:1002', 'configure-service:1002', 'inspect:1002'])
-  assert.deepEqual(result.results.map(row => row.state), ['healthy', 'kept_stopped'])
+    'migrate:1001', 'configure-service:1001', 'inspect:1001', 'start:1001', 'inspect:1001', 'migrate:1002', 'configure-service:1002', 'inspect:1002'])
+  assert.deepEqual(result.results.map(row => row.state), ['healthy', 'observed_stopped'])
   assert.equal(f.registry.read().length, 2)
   for (const { entry } of f.plan.instances) await assert.rejects(fs.lstat(entry.data_dir), { code: 'ENOENT' })
 })
-test('pre-data backup failure cancels every dispatched preparation and restores only the original running set through its dedicated role', options, async t => {
+test('post-boot backup failure keeps the exact old fence and never resumes unprotected source roles', options, async t => {
   const f = await fixture(t, { failure: 'snapshot:1002' }), result = await f.run()
   assert.equal(result.exit_code, 1); assert.equal(await f.command.selected(f.plan), 'legacy')
-  assert.equal((await f.fence.inspect(f.source)).phase, 'restored')
-  assert.deepEqual(f.calls, ['prepare-services', 'stop-legacy:1001', 'snapshot:1001', 'snapshot:1002',
-    'cancel-preparation:1001', 'cancel-preparation:1002', 'start-legacy:1001'])
-  assert.deepEqual(f.registry.read(), []); assert.deepEqual(result.results.map(row => row.state), ['healthy', 'kept_stopped'])
+  assert.equal((await f.fence.inspect(f.source)).phase, 'fenced')
+  assert.deepEqual(f.calls, ['prepare-services', 'stop-legacy:1001', 'snapshot:1001', 'snapshot:1002'])
+  assert.deepEqual(f.registry.read(), []); assert.equal(result.phase,'interrupted')
 })
 test('unknown old shutdown keeps source fenced and never switches, backs up or automatically restores', options, async t => {
   const f = await fixture(t, { failure: 'stop-legacy:1001' }), result = await f.run()

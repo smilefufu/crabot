@@ -103,6 +103,7 @@ export async function installSystemCore({ sourceRoot, installRoot, version, regi
     || !isDeepStrictEqual(plan.source, source)) throw systemError('转换预检来源或目标变化，未进入维护。')
   await command.target(plan)
   log('旧system转换 ' + source.version + ' → ' + prepared.version + '；' + plan.instances.length + '个用户。原数据和端口保持，按本人备份实际迁移的配置/数据库。')
+  log('本次旧无保护部署首次接入需要维护停机和一次管理员整机重启。原入口隔离后先保留作业；重启前不备份、迁移或恢复业务。Crabot 不自动重启服务器，请先保存其它业务工作。')
   for (const { entry, observation } of plan.instances) log(entry.user + '\t' + (observation.runtime_state === 'running' ? '维护停机后恢复' : '保持停止'))
   log('已准备管理入口：' + prepared.command + ' system status；SSH断线后可用此入口检查作业。')
   if (!await confirm()) throw systemError('已取消转换，旧实例和数据保持；准备载荷已保留。')
