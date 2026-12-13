@@ -39,10 +39,11 @@ export function readExecutionPoolPriorBootCompletion(store: Store, uid: number, 
     if (store.list('work_slot').some(row => row.lease && workIds.has(row.lease.lease_id))) return unknown()
     for (const row of source.slots) {
       const original = row.source, id = row.stock.baseline.baseline_id, lease = original.lease
+      const domain = original.domain ? store.read('domain', original.domain.domain_id) : null
       if (!isDeepStrictEqual(store.read('pool_baseline', id), row.stock.baseline)
         || lease && store.read('pool_lease', lease.lease_id) !== null
         || original.commitment && store.read('commitment', original.commitment.commitment_id) !== null
-        || original.domain && !isDeepStrictEqual(store.read('domain', original.domain.domain_id), { ...original.domain, state: 'stopped', stop_requested: true })
+        || original.domain && domain !== null && !isDeepStrictEqual(domain, { ...original.domain, state: 'stopped', stop_requested: true })
         || original.control_dispatch && store.read('pool_control_dispatch', id)?.request.operation_id === original.control_dispatch.request.operation_id
         || original.work_dispatch && store.read('work_dispatch', id)?.request.operation_id === original.work_dispatch.request.operation_id) return unknown()
       // Pool rows may now belong to another UID. Only the old startup is forbidden, not a legitimate replacement.

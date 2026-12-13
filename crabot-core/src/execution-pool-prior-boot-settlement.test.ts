@@ -364,6 +364,21 @@ describe.skipIf(!process.getuid)('original pool settlement completion after exac
     const read=()=>readExecutionPoolPriorBootCompletion(f.store,f.source.uid,f.source.instance.instance_id,f.open(),f.source.provision.profile_sha256)
     return {...f,proof,read}
   }
+  function consumeMetadata(f:ReturnType<typeof completed>){
+    const {domains}=f.memory()
+    for(const row of f.source.slots)if(row.source.domain)domains.consumeStoppedDomain(f.store.read('domain',row.source.domain.domain_id)!)
+  }
+  it.each(['committing','committed'] as const)('retains the exact %s receipt after legitimate metadata consumption',phase=>{
+    const f=completed();f.attempt.phase=phase;f.open().write(f.record)
+    consumeMetadata(f)
+    expect(f.source.slots.filter(row=>row.source.domain).every(row=>f.store.read('domain',row.source.domain!.domain_id)===null)).toBe(true)
+    const before=f.memory().ledger.snapshot(),bytes=fs.readFileSync(path.join(f.directory,'execution-state.sqlite'))
+    expect(f.read()).toEqual({attempt:f.attempt,proof:f.proof,source:f.source})
+    for(const row of f.source.slots)expect(readExecutionPoolPriorBootRetainedSettlement(f.store,{source:row.source},f.open(),
+      {...f.proof.binding,boot_id:uuid(90)},f.source.provision.profile_sha256)).toBe(hash(f.proof))
+    expect(f.memory().ledger.snapshot()).toEqual(before)
+    expect(fs.readFileSync(path.join(f.directory,'execution-state.sqlite'))).toEqual(bytes)
+  })
   it('confirms an original committing transaction without writing it again',()=>{
     const f=completed(),bytes=fs.readFileSync(path.join(f.directory,'execution-state.sqlite'))
     expect(f.read()).toEqual({attempt:f.attempt,proof:f.proof,source:f.source})
@@ -387,8 +402,9 @@ describe.skipIf(!process.getuid)('original pool settlement completion after exac
     expect(readExecutionPoolPriorBootRetainedSettlement(f.store,foreign,f.open(),binding,f.source.provision.profile_sha256)).toBeNull()
     expect(()=>readExecutionPoolPriorBootRetainedSettlement(f.store,retained,f.open(),{...binding,core_id:'e'.repeat(64)},f.source.provision.profile_sha256)).toThrow('OUTCOME_UNKNOWN')
   })
-  it('accepts fixed positions now reused by a different UID, preserving all new ownership',()=>{
-    const f=completed(),m=f.memory(),next=f.plans[2],stock=f.source.slots[0].stock
+  it.each([false,true])('accepts fixed positions now reused by a different UID after metadata consumed=%s, preserving all new ownership',consumed=>{
+    const f=completed();if(consumed)consumeMetadata(f)
+    const m=f.memory(),next=f.plans[2],stock=f.source.slots[0].stock
     const reserved=m.ledger.reserveControlSlot(stock.baseline.baseline_id,{uid:next.account.uid,gid:next.account.gid,boot_id:boot,
       instance_id:next.instance_id,binding_sha256:executionAccountBinding(next.account),startup_id:uuid(88)})
     if(reserved.status!=='reserved')throw new Error('new tenant fixture capacity')
@@ -396,9 +412,10 @@ describe.skipIf(!process.getuid)('original pool settlement completion after exac
     expect(f.read()?.proof).toEqual(f.proof);expect(f.store.read('core',stock.baseline.baseline_id)).toEqual(newCore)
     expect(f.store.read('pool_lease',lease.lease_id)).toEqual(lease);expect(fs.readFileSync(path.join(f.directory,'execution-state.sqlite'))).toEqual(bytes)
   })
-  it.each(['missing_intent','changed_receipt','old_lease','old_C','old_work','live_domain','missing_domain','old_launch','missing_core','wrong_uid','wrong_profile'] as const)(
-    'rejects incomplete or unrelated confirmation: %s',fault=>{
+  it.each([false,true].flatMap(consumed=>['missing_intent','changed_receipt','old_lease','old_C','old_work','live_domain','changed_domain','old_launch','missing_core','wrong_uid','wrong_profile'].map(fault=>({consumed,fault}))))(
+    'rejects incomplete or unrelated confirmation: $fault after metadata consumed=$consumed',({consumed,fault})=>{
       const f=completed(),old=f.source.slots.find(r=>r.source.lease?.kind==='work')!,control=f.source.slots[0].source
+      if(consumed)consumeMetadata(f)
       if(fault==='missing_intent')fs.unlinkSync(path.join(f.directory,'u'+f.source.uid+'.json'))
       if(fault==='changed_receipt'){const before=f.store.read('provision',f.source.instance.instance_id)!;f.store.commit([{kind:'provision',key:before.instance_id,before,
         after:{...before,pool_prior_boot_settlement:{...f.proof,intent_sha256:'e'.repeat(64)}}}])}
@@ -410,8 +427,10 @@ describe.skipIf(!process.getuid)('original pool settlement completion after exac
           identity:old.source.slot.identity,lease:{lease_id:lease.lease_id,domain_id:lease.domain_id,owner:lease.owner,execution_id:lease.execution_id,commitment_id:lease.commitment_id,
             resources:old.source.slot.baseline.commitment_resources,state:'unknown',resource_floor:null}}}])
       }
-      if(fault==='live_domain'||fault==='missing_domain'){const before=f.store.read('domain',old.source.domain!.domain_id)!;f.store.commit([{kind:'domain',key:before.domain_id,before,
-        after:fault==='missing_domain'?null:{...before,state:'ready'}}])}
+      if(fault==='live_domain'||fault==='changed_domain'){
+        const original=old.source.domain!,before=f.store.read('domain',original.domain_id),stopped={...original,state:'stopped' as const,stop_requested:true}
+        f.store.commit([{kind:'domain',key:original.domain_id,before,after:fault==='live_domain'?{...stopped,state:'ready'}:{...stopped,execution_id:'changed'}}])
+      }
       if(fault==='old_launch'){
         const lease=control.lease!;if(lease.kind!=='control')throw new Error('fixture role')
         const parent={...control.slot.parent,memory_bytes:control.slot.parent.memory_bytes+control.slot.baseline.commitment_resources.memory_bytes,
