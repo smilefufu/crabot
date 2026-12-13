@@ -18,6 +18,7 @@ import { executionPoolPriorBootExitScope } from './execution-pool-prior-boot-nat
 import { ExecutionPoolPriorBootSettlementJournal, executionPoolPriorBootSettlementProof,
   executionPoolPriorBootSettlementSource, type ExecutionPoolPriorBootSettlementAttempt } from './execution-pool-prior-boot-settlement-journal.js'
 import { readExecutionPoolPriorBootCompletion, readExecutionPoolPriorBootRetainedSettlement } from './execution-pool-prior-boot-completion.js'
+import { removeExecutionPriorBootObjects } from './execution-prior-boot-removal.js'
 import { executionPoolPriorBootRemovalTargets } from './execution-pool-prior-boot-removal.js'
 import { readExecutionPriorBootObjectFacts } from './execution-prior-boot-objects.js'
 import { ExecutionPoolPriorBootInstanceRecovery } from './execution-pool-prior-boot-recovery.js'
@@ -184,6 +185,34 @@ function recoveryFixture(){
 }
 
 describe.skipIf(!process.getuid)('pool recovery owner with real SQL, journal, backend lifecycle and memory publication; Native/provenance explicitly injected',()=>{
+  it.each([0,1])('persists the existing intermediate target stage before verifying %s remaining originals, using the real journal',async present=>{
+    const f=journalFixture(true),attempt=f.attempt,part=attempt.origin.objects.domains[0].objects,domain=part.domains[0]
+    const facts=structuredClone(domain.objects),source=attempt.origin.source
+    for(const slot of source.slots)if(slot.source.domain?.domain_id===domain.domain_id)slot.source.domain={...slot.source.domain,state:'unknown',stop_requested:true}
+    domain.deletion_source={version:1,domain_id:domain.domain_id,owner:domain.creation.owner,execution_id:domain.creation.execution_id,
+      commitment_id:domain.creation.commitment_id,plan_sha256:domain.plan_sha256,backend:domain.creation.backend,sandbox_id:domain.receipt.sandbox_id,
+      create_receipt_sha256:createHash('sha256').update(JSON.stringify(domain.receipt)+'\n').digest('hex'),
+      objects:facts.map(({state:_,...identity})=>identity)}
+    domain.objects=facts.slice(0,present);domain.objects_sha256=hash(domain.objects)
+    attempt.origin.native_exit=f.native(source)
+    const journal=f.open();journal.write(f.record)
+    const held=f.store.list('commitment'),remaining=new Map(domain.objects.map(object=>[object.id,object])),states:string[][]=[]
+    const removeStoppedContainer=vi.fn(async(id:string)=>{remaining.delete(id)})
+    const result=await removeExecutionPriorBootObjects({scope:{instance_id:source.instance.instance_id,uid:source.uid,gid:source.gid,source_boot_id:oldBoot,core_id:attempt.origin.binding.core_id},
+      original:part,targets:attempt.targets,assertCurrent:()=>{},platform:{
+        containers:async()=>[...remaining.keys()].map(Id=>({Id})),sandboxContainers:async()=>[...remaining.keys()].map(Id=>({Id})),
+        container:async id=>{const o=remaining.get(id);return o?{Id:o.id,Image:o.image,Config:{User:o.user,Labels:o.labels},State:o.state,HostConfig:o.host}:null},removeStoppedContainer},
+      persist:targets=>{
+        const current=journal.confirmDurable()!;journal.write({...current,current:{...current.current,targets:structuredClone([...targets])}})
+        states.push(targets.map(target=>target.state));return true
+      }})
+    expect(result.map(target=>target.state)).toEqual(['absent','absent'])
+    expect(states).toEqual([['dispatching','pending'],['absent','pending'],['absent','dispatching'],['absent','absent']])
+    expect(journal.confirmDurable()!.current.targets).toEqual(result)
+    expect(removeStoppedContainer).toHaveBeenCalledTimes(present)
+    expect(f.store.list('commitment')).toEqual(held)
+  })
+
   it('retains the live historical-node verifier while cloning only recovery data',async()=>{
     const f=recoveryFixture(),historicalNode=vi.fn(()=>node)
     const recovery=new ExecutionPoolPriorBootInstanceRecovery({...f.config,historicalNode},f.dependencies)

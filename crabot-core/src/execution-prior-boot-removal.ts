@@ -119,6 +119,8 @@ export async function removeExecutionPriorBootObjects(input: Input): Promise<Exe
     const inspect = async (id: string) => { const value = await input.platform.container(id);input.assertCurrent();return value }
     for (const target of targets) {
       input.assertCurrent()
+      // Persist this original target check before its fresh observation, keeping the existing durable state sequence.
+      if(target.state==='pending'&&expected.get(target.container_id)!.initiallyAbsent)checkpoint(target.container_id,'dispatching')
       const value = await inspect(target.container_id)
       if (target.state === 'absent') { if (value !== null) return unknown();continue }
       if (value === null) {
