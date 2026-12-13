@@ -195,6 +195,77 @@ describe.skipIf(process.platform==='win32')('bounded original domain files and d
     expect(()=>f.open().pending(f.a.owner.instance_id)).toThrow()
   })
 
+  it.each(['same','next'])('resumes the committed original after a verified %s atomic temporary was left by an interrupted writer',mode=>{
+    const f=fixture()
+    vi.spyOn(fs,'unlinkSync').mockImplementationOnce(()=>{throw Error('dispatch persisted')})
+    expect(()=>f.open().run(f.a,f.qualify)).toThrow('dispatch persisted');vi.restoreAllMocks()
+    const intent=JSON.parse(fs.readFileSync(f.intent(),'utf8')),temporary=structuredClone(intent)
+    if(mode==='next') {
+      fs.unlinkSync(f.files(f.a)[0]);temporary.files[0].phase='complete'
+    }
+    const temp=path.join(f.gc,'.'+f.a.owner.instance_id+'.json.10000000-0000-4000-8000-000000000001.tmp')
+    fs.writeFileSync(temp,JSON.stringify(temporary)+'\n',{mode:0o600})
+    expect(f.open().pending(f.a.owner.instance_id)).toEqual([f.a])
+    const original=fs.readFileSync(f.intent())
+    f.qualified.delete(f.a.domain_id)
+    expect(()=>f.open().run(f.a)).toThrow('Original Native retirement is unverified')
+    expect(fs.readFileSync(f.intent())).toEqual(original);expect(fs.existsSync(temp)).toBe(true)
+    f.qualified.add(f.a.domain_id);f.open().run(f.a)
+    expect(fs.readdirSync(f.gc)).toEqual([]);expect(f.records.has(f.a.domain_id)).toBe(false)
+    expect(f.records.get(f.b.domain_id)).toEqual(f.b);expect(f.deps.consumeStoppedDomain).toHaveBeenCalledOnce()
+  })
+
+  it.each(['partial','operation','qualification','original','phase-jump','symlink','hardlink','public','oversize','fifo','multiple'])('preserves a %s atomic temporary and the original intent without freezing its sibling',kind=>{
+    const f=fixture()
+    vi.spyOn(fs,'unlinkSync').mockImplementationOnce(()=>{throw Error('dispatch persisted')})
+    expect(()=>f.open().run(f.a,f.qualify)).toThrow('dispatch persisted');vi.restoreAllMocks()
+    const original=fs.readFileSync(f.intent()),intent=JSON.parse(original.toString()),temporary=structuredClone(intent)
+    const temp=path.join(f.gc,'.'+f.a.owner.instance_id+'.json.10000000-0000-4000-8000-000000000001.tmp')
+    if(kind==='operation')temporary.operation_id='10000000-0000-4000-8000-000000000002'
+    if(kind==='qualification')temporary.qualification_sha256='c'.repeat(64)
+    if(kind==='original')temporary.original=f.b
+    if(kind==='phase-jump')temporary.files.forEach((file:{phase:string})=>{file.phase='complete'})
+    fs.writeFileSync(temp,kind==='partial'?'incomplete':JSON.stringify(temporary)+'\n',{mode:0o600})
+    if(kind==='symlink'){fs.renameSync(temp,path.join(f.directory,'original-temp'));fs.symlinkSync(path.join(f.directory,'original-temp'),temp)}
+    if(kind==='hardlink')fs.linkSync(temp,path.join(f.directory,'temp-link'))
+    if(kind==='public')fs.chmodSync(temp,0o644)
+    if(kind==='oversize')fs.writeFileSync(temp,'x'.repeat(8193))
+    if(kind==='fifo'){fs.unlinkSync(temp);execFileSync('/usr/bin/mkfifo',['-m','600',temp])}
+    if(kind==='multiple')fs.copyFileSync(temp,temp.replace('000000000001.tmp','000000000002.tmp'))
+    expect(()=>f.open().run(f.a)).toThrow()
+    expect(fs.readFileSync(f.intent())).toEqual(original);expect(fs.lstatSync(temp)).toBeDefined()
+    expect(f.records.get(f.a.domain_id)).toEqual(f.a);expect(f.deps.consumeStoppedDomain).not.toHaveBeenCalled()
+    f.open().run(f.b,f.qualify);expect(f.records.has(f.b.domain_id)).toBe(false)
+    expect(fs.readFileSync(f.intent())).toEqual(original)
+  })
+
+  it.each(['writer','row','replacement','sync'])('does not consume metadata when %s changes during temporary retirement',kind=>{
+    const f=fixture()
+    vi.spyOn(fs,'unlinkSync').mockImplementationOnce(()=>{throw Error('dispatch persisted')})
+    expect(()=>f.open().run(f.a,f.qualify)).toThrow('dispatch persisted');vi.restoreAllMocks()
+    const original=fs.readFileSync(f.intent()),temp=path.join(f.gc,'.'+f.a.owner.instance_id+'.json.10000000-0000-4000-8000-000000000001.tmp')
+    fs.writeFileSync(temp,original,{mode:0o600})
+    if(kind==='row')f.records.set(f.a.domain_id,{...f.a,execution_id:'replacement'})
+    if(kind==='writer'||kind==='replacement')f.deps.assertCurrent.mockImplementationOnce(()=>true).mockImplementationOnce(()=>{
+      if(kind==='writer')throw Error('Original writer revoked')
+      fs.renameSync(temp,path.join(f.directory,'old-temporary'));fs.writeFileSync(temp,original,{mode:0o600});return true
+    })
+    if(kind==='sync') {
+      const sync=fs.fsyncSync
+      vi.spyOn(fs,'fsyncSync').mockImplementation(fd=>{
+        if(fs.fstatSync(fd).isDirectory()&&!fs.existsSync(temp))throw Error('temporary removal sync unknown')
+        sync(fd)
+      })
+    }
+    expect(()=>f.open().run(f.a)).toThrow()
+    expect(fs.readFileSync(f.intent())).toEqual(original);expect(f.deps.consumeStoppedDomain).not.toHaveBeenCalled()
+    expect(f.files(f.a).every(file=>fs.existsSync(file))).toBe(true)
+    if(kind==='sync') {
+      vi.restoreAllMocks();f.open().run(f.a)
+      expect(f.records.has(f.a.domain_id)).toBe(false);expect(fs.readdirSync(f.gc)).toEqual([])
+    } else expect(fs.existsSync(temp)).toBe(true)
+  })
+
   it.each(['confirmed','confirmation-lost'])('composes real SQLite, ledger, files and reopened original intent with SQL %s',mode=>{
     const f=fixture(),limits=new Map([f.a,f.b].map(r=>[r.owner.instance_id,{memory_bytes:1000,pids:10}]))
     const state=path.join(f.directory,'state');fs.mkdirSync(state,{mode:0o700})

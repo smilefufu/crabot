@@ -50,8 +50,10 @@ export class ExecutionDomainRetirementFiles {
   }
 
   pending(instance:string):ExecutionDomainRecord[] {
-    this.instance(instance);this.noTemporary(instance)
-    const original=this.load(instance)?.initial.original??this.removing.get(instance)?.original
+    this.instance(instance)
+    const journal=this.load(instance)
+    if(!journal)this.noTemporary(instance)
+    const original=journal?.initial.original??this.removing.get(instance)?.original
     return original?[copyExecutionDomainRecord(original)]:[]
   }
 
@@ -65,11 +67,17 @@ export class ExecutionDomainRetirementFiles {
   run(original:ExecutionDomainRecord,qualification?:DomainRetirementQualification):void {
     const record=copyExecutionDomainRecord(original),instance=record.owner.instance_id
     if(!isDeepStrictEqual(record,original)||record.state!=='stopped'||!controlUuid(record.domain_id)||!hash(record.owner.runtime_id))fail()
-    this.instance(instance);this.noTemporary(instance)
+    this.instance(instance)
     if(this.running.has(instance))fail()
     this.running.add(instance)
     try {
       let journal=this.load(instance)
+      if(journal) {
+        const intent=journal.initial
+        if(!isDeepStrictEqual(intent.original,record)||qualification&&qualification.sha256!==intent.qualification_sha256)fail()
+        this.current(record,intent.qualification_sha256);this.row(record,intent.sql!=='pending')
+        this.clearTemporary(instance,journal)
+      } else this.noTemporary(instance)
       const removing=this.removing.get(instance)
       if(!journal&&removing) {
         if(!isDeepStrictEqual(removing.original,record)||this.dependencies.findDomain(record.domain_id)!==null)fail()
@@ -146,6 +154,32 @@ export class ExecutionDomainRetirementFiles {
   private noTemporary(instance:string):void {
     if(fs.readdirSync(this.directory).some(file=>file.startsWith('.'+instance+'.json.')))throw new Error('Original retirement temporary is unconfirmed')
   }
+  private clearTemporary(instance:string,journal:PrivateExecutionJournal<Intent>):void {
+    const names=fs.readdirSync(this.directory).filter(file=>file.startsWith('.'+instance+'.json.'))
+    if(!names.length)return
+    const intent=journal.initial
+    const name=names[0],match=new RegExp('^\\.'+instance+'\\.json\\.([a-f0-9-]{36})\\.tmp$').exec(name)
+    if(names.length!==1||!match||!controlUuid(match[1]))fail()
+    journal.confirmDurable()
+    const original=this.readFile(name,8192,this.directory)
+    if(!original)fail()
+    const fd=fs.openSync(path.join(this.directory,name),fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK)
+    const bytes=Buffer.alloc(8193);let length=0,read:number
+    try{while(length<bytes.length&&(read=fs.readSync(fd,bytes,length,bytes.length-length,null))>0)length+=read}
+    finally{fs.closeSync(fd)}
+    if(length!==original.size||createHash('sha256').update(bytes.subarray(0,length)).digest('hex')!==original.sha256)fail()
+    const temporary=JSON.parse(bytes.subarray(0,length).toString('utf8')),next=structuredClone(intent)
+    const index=next.files.findIndex(file=>file.phase!=='complete')
+    if(index>=0)next.files[index].phase=next.files[index].phase==='pending'?'dispatching':'complete'
+    else if(next.sql!=='complete')next.sql=next.sql==='pending'?'dispatching':'complete'
+    if(!isDeepStrictEqual(temporary,intent)&&!isDeepStrictEqual(temporary,next))fail()
+    // Never adopt the uncommitted state. Resume only the original intent under its fresh retirement authority.
+    this.current(intent.original,intent.qualification_sha256);this.row(intent.original,intent.sql!=='pending')
+    if(!isDeepStrictEqual(this.readFile(name,8192,this.directory),original))fail()
+    fs.unlinkSync(path.join(this.directory,name))
+    syncPrivateExecutionJournalDirectory(this.directory)
+    if(this.readFile(name,8192,this.directory)!==null)fail()
+  }
   private load(instance:string):PrivateExecutionJournal<Intent>|null {
     let journal:PrivateExecutionJournal<Intent>
     try {journal=new PrivateExecutionJournal(this.directory,instance+'.json',8192)}
@@ -168,9 +202,9 @@ export class ExecutionDomainRetirementFiles {
     if(value.sql!=='pending'&&value.files.some(f=>f.phase!=='complete'))fail()
     return journal
   }
-  private readFile(name:string,maximum:number):OriginalFile|null {
-    verifyPrivateExecutionJournalDirectory(this.plans)
-    const file=path.join(this.plans,name)
+  private readFile(name:string,maximum:number,directory=this.plans):OriginalFile|null {
+    verifyPrivateExecutionJournalDirectory(directory)
+    const file=path.join(directory,name)
     let fd:number
     try {fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK)}
     catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return null;throw error}
