@@ -244,21 +244,21 @@
 
 ### Harness 安全执行与资源治理（2026-12-13，开发／逐平台验收中，未提产品 PR）
 
-- helper 原字节重存方案已获准并实现，六文件 237 项和 Core 构建通过。新正式包 `815ab82a`／封签 `922683da…93177` 在同一 VM 真实重启后完成 199 秒正式初始化、双冷建、两轮四次真实 Git 与 committed 投递独立核验；两 UID 交叉复用原工作位。6.238 秒停止后全部控制／工作 C 与租约零、B 保持；2.190 秒空闲重复 stop 成功，49.239 秒控制位再启复用。只读观察捕获 14 次原操作同字节／不同 inode，最终 helper 活跃／dying 均零，无试验回收辅助。原未知仍留 C、不放宽硬限额。[源码／包／实测与边界](crabot-docs/research/2026-12-13-linux-helper-receipt-cache-qualification.md)；当前池在途断电、三阈值和其余约定范围继续验收，未提产品 PR。
+- helper 原字节重存方案已获准并实现，六文件 237 项和 Core 构建通过。新正式包 `815ab82a`／封签 `922683da…93177` 在同一 VM 真实重启后完成 199 秒正式初始化、双冷建、两轮四次真实 Git 与 committed 投递独立核验；两 UID 交叉复用原工作位。6.238 秒停止后全部控制／工作 C 与租约零、B 保持；2.190 秒空闲重复 stop 成功，49.239 秒控制位再启复用。只读观察捕获 14 次原操作同字节／不同 inode，最终 helper 活跃／dying 均零，无试验回收辅助。原未知仍留 C、不放宽硬限额。[源码／包／实测与边界](crabot-docs/research/2026-12-13-linux-helper-receipt-cache-qualification.md)；当前池在途断电与显式恢复已通过（见下表），Work 与 Core 实际三阈值已触发；Core OOM 本人收尾修复已原生复验，待最终正式包。200／历史回收和其它模式／平台继续验收，未提产品 PR。
 
 - 目标保持：system mode 强制隔离和实际 CPU／内存／进程限额，跨用户访问为红线；user mode 默认开启，允许本人严重警告和独立认证后长期关闭、正常重启生效并持续提示。人类成果保留在本人原授权工作区。磁盘限额及存储迁移暂缓。
 - [已确认的实施计划及剩余工作量](crabot-docs/superpowers/plans/2026-12-09-harness-sandbox-approved-followups-implementation.md)记录验收条件、阻断、有效工时及外部等待。此前 254 行历史已[逐字归档](crabot-docs/research/2026-12-10-harness-sandbox-qualification-progress-history.md)，原失败、包／源码摘要、修复来源及边界保留。新独立优化记 follow-up；**完整所需链路通过前不提产品 PR**。
 
 | 交付范围 | 当前已验证 | 剩余验收／阻断 |
 | --- | --- | --- |
-| Linux ARM64 system mode | P128r3 正式初始化／双冷建、三轮六次真实 Git 与独立 committed 投递、跨 UID 原位复用、C／租约全归零与重复 stop；真实双 Git 在途断电后四租约／C 原样保留、本人启动拒绝、逐 UID 结算且兄弟不变、本人／管理员重启及新 Git 通过。helper dying 零；旧 P127／P128r2 分开留证 | 实际三阈值、历史回收、200 实例弹性及旧 Worker 退出待验；最终发行须核受影响故障分支。实测拒绝文案已补修复入口，64 项回归通过，待下一正式包；其它平台／模式仍未完成 |
+| Linux ARM64 system mode | P128r3 正式初始化／双冷建、三轮六次真实 Git 与独立 committed 投递、跨 UID 原位复用、C／租约全归零与重复 stop；真实双 Git 在途断电后四租约／C 原样保留、本人启动拒绝、逐 UID 结算且兄弟不变、本人／管理员重启及新 Git 通过。Work／Core 实际 CPU、内存与 PIDs 三阈值均触发，新增八次 Git／committed 投递独立通过；Core OOM 影响本人、旧额度保留，精确结算与新业务通过。最终 helper 可见 0／dying 1（限额内） | Core OOM 本人 stop 修复 dd9dab49：62＋153 项及普通 UID／真实 Root 原生验证通过，未覆盖原封签文件，待最终包；历史回收、200 弹性及旧 Worker 退出待验。实测拒绝文案已补修复入口，64 项回归通过，待下一正式包；其它平台／模式仍未完成 |
 | 隔离、文件和桌面 | P125 原位 Write/Read/Edit/Glob/Grep、人类读写读回、兄弟 UID 实际拒绝；有头 Scrapling 页面、本人认证 RFB 查看／键鼠、Chromium 内层保护、兄弟 Git 与持久投递 | 这些是 ARM64 原生结果；不能替代其它架构、OS 或原生应用例外的独立资格 |
 | 后端与故障恢复 | P127 两类持久材料损坏／显式修复；原 Root 生产者暂停后的连接拒绝、旧额度保留、原域退出核实后显式暖恢复及新 Git | 继续核最终发行的受影响失败分支；不得清未知账、自动重做旧业务或放宽健康期限 |
 | 同源码 Linux x64 | [run 48532437798](https://github.com/smilefufu/crabot/actions/runs/48532437798) 已通过 15 步正式安装、管理员双实例、三轮 6 次真实 Git／持久投递、内核限额、归还复用及整机重启；最终双 Core idle／工作资源零 | 原包文件协作 [48541503851](https://github.com/smilefufu/crabot/actions/runs/48541503851)、有头桌面／实际后台键鼠 [48548113634](https://github.com/smilefufu/crabot/actions/runs/48548113634) 已验；实际硬阈值、连接拒绝暖恢复 [48552839964](https://github.com/smilefufu/crabot/actions/runs/48552839964)、两类材料显式修复 [48556445872](https://github.com/smilefufu/crabot/actions/runs/48556445872) 已验；新资源池等改动后仍须最终合包回归，不代表 user mode／200 实例／真人审批完成 |
 | Linux user mode | 原设置／认证组件及普通 UID 的 OpenSandbox API、离线候选通过；已核联网 Codex 可认证读用户控制面；OS 系统单元可由 root 持有三限额而以本人 UID 运行 | OS 替代路线的最小资源策略与真实 Codex 尚不兼容，不能据此换方案；现阶段推荐既有受限 Root，个人启动分层已于 12 月 12 日确认，待实现并验正式个人整链 |
 | macOS user mode | VM／文件／浏览器原型及本人确认组件；同源实际 VM 8 MiB、背压／退出已验；中性 RPC 相邻 249 项及实际普通 UID 原生 Unix peer 的 unknown／兄弟独立／断连收尾通过 | 原父退出会丢停止观察，[私有终态记录方案](crabot-docs/superpowers/specs/2026-12-12-macos-vm-terminal-record-design.md)已于 12 月 12 日确认、待实现；正式所有者、客体身份／业务、资源档位、本人实际确认、Intel 和原生外部限额仍待验 |
 | Windows user mode | 原生 Job 组件基本工作、资源覆盖已有；现有 VM 已登录，实际版本 10.0.26300.9974 已只读核实 | Guest Agent 当前未运行／未安装，官方 CLI 明确报错（exit 0 不算执行成功）；原 MXC G3 内 Node 0xc0000142 尚未复验；真实负载／回收／恢复及 x64 仍待验，不放宽安全策略 |
-| 200 实例与动态弹性 | 登记／catalog 200 边界及 B／K 计算；原 SQL 事务／helper／Root 组合已验；P128r2 实际 3 控制＋4 工作位、双实例 Git／工作归还和双 Core 断电后显式结算已验 | 尚未实际 200 UID 登记／超过 K 轮换、CPU 公平及旧版转换／升级；新池工作在途断电与 helper 残留待收口，不能报告 200 实例全链通过 |
+| 200 实例与动态弹性 | 登记／catalog 200 边界及 B／K 计算；原 SQL 事务／helper／Root 组合已验；P128r2 实际 3 控制＋4 工作位、双实例 Git／工作归还和双 Core 断电后显式结算已验 | 尚未实际 200 UID 登记／超过 K 轮换、CPU 公平及旧版转换／升级；P128r3 新池在途断电与原字节修复后业务复用已通过；仍不能报告 200 实例全链通过 |
 | 长期记录与额度稳健 | 原 4096 profile 的跨实例阻断已复现；retire_domain／同步本人名额组件 177 项通过；再新增原 SQL 行消费 13 项、相关 109 项与 Core 构建通过，未知提交不先发布 | [组件边界及下一步](crabot-docs/research/2026-12-13-system-domain-record-metadata-components.md)：完整私有意图／文件资格及 Core 确认、原退出收尾、最坏预算／两轮上限待完成；SQL 原语不提供 Native 退休许可，正式工厂未开启 |
 | 外部 Worker 与共用后台 | 旧固定载体、任务 UI、会话／trace 组件有验证；已按 12 月 11 日确认收缩 | system 只 builtin，仍须验证旧 Worker 精确退出与拒绝恢复／自动派发；user 最多存在 3 个、自带沙盒与整树资源／回收待实现；各平台后台修复／重试和发行矩阵保持 |
 
