@@ -171,7 +171,7 @@ function recoveryFixture(){
     },complete:vi.fn((source,proof)=>{
       expect(f.store.read('provision',source.instance.instance_id)?.pool_prior_boot_settlement).toEqual(proof)
       expect(memory.ledger.snapshot().leases.some(row=>source.slots.some(s=>s.source.lease?.lease_id===row.lease_id))).toBe(false)
-    }),prepare:vi.fn(async uid=>({uid,instance_id:f.plans[0].instance_id,prepared:true})),notifyCapacityChanged:vi.fn()}
+    }),retireOriginal:vi.fn(async(_source,current)=>{current()}),prepare:vi.fn(async uid=>({uid,instance_id:f.plans[0].instance_id,prepared:true})),notifyCapacityChanged:vi.fn()}
   const current=()=>{if(!valid)throw new Error('request expired')},open=()=>new ExecutionPoolPriorBootInstanceRecovery(config,dependencies)
   const saved=()=>new ExecutionPoolPriorBootSettlementJournal(config.directory,f.source.uid,node,f.helper,()=>{}).confirmDurable()!
   return {...f,config,dependencies,native,current,open,saved,stage,get memory(){return memory},
@@ -185,6 +185,46 @@ function recoveryFixture(){
 }
 
 describe.skipIf(!process.getuid)('pool recovery owner with real SQL, journal, backend lifecycle and memory publication; Native/provenance explicitly injected',()=>{
+  it('retires only the captured original after confirmed SQL and memory return, before publishing facilities ready',async()=>{
+    const f=recoveryFixture(),brother=f.store.list('commitment').filter(c=>c.owner.instance_id!==f.source.instance.instance_id)
+    const retireOriginal=vi.fn(async(source:typeof f.source,current:()=>void)=>{
+      current();expect(source).toEqual(f.source)
+      expect(f.saved().current.phase).toBe('committed')
+      expect(f.store.read('provision',source.instance.instance_id)?.pool_prior_boot_settlement).toBeTruthy()
+      expect(f.store.list('commitment').filter(c=>c.owner.instance_id===source.instance.instance_id)).toEqual([])
+      expect(f.memory.ledger.snapshot().leases.some(l=>source.slots.some(r=>r.source.lease?.lease_id===l.lease_id))).toBe(false)
+      for(const row of source.slots)if(row.source.domain)expect(f.store.read('domain',row.source.domain.domain_id)).toEqual({...row.source.domain,state:'stopped',stop_requested:true})
+    })
+    f.dependencies.prepare.mockImplementationOnce(async uid=>{
+      expect(retireOriginal).toHaveBeenCalledOnce();return {uid,instance_id:f.source.instance.instance_id,prepared:true}
+    })
+    await expect(new ExecutionPoolPriorBootInstanceRecovery(f.config,{...f.dependencies,retireOriginal}).recover(f.source.uid,f.current)).resolves.toMatchObject({settled:true,prepared:true})
+    expect(retireOriginal).toHaveBeenCalledOnce();expect(f.store.list('commitment')).toEqual(brother)
+  })
+
+  it('keeps confirmed credit returned when original retirement is pending and continues the same proof without redoing settlement',async()=>{
+    const f=recoveryFixture(),retireOriginal=vi.fn(async(_source:typeof f.source,current:()=>void)=>{current();throw new Error('original retirement pending')})
+    vi.spyOn(console,'error').mockImplementation(()=>{})
+    const recovery=new ExecutionPoolPriorBootInstanceRecovery(f.config,{...f.dependencies,retireOriginal})
+    await expect(recovery.recover(f.source.uid,f.current)).resolves.toMatchObject({settled:true,prepared:false})
+    expect(f.saved().current.phase).toBe('committed');expect(f.dependencies.prepare).not.toHaveBeenCalled()
+    const state=f.store.list('commitment'),proof=f.store.read('provision',f.source.instance.instance_id)!.pool_prior_boot_settlement
+    retireOriginal.mockImplementation(async(_source,current)=>{current()})
+    await expect(recovery.recover(f.source.uid,f.current)).resolves.toMatchObject({settled:true,prepared:true})
+    expect(retireOriginal.mock.calls.map(([source])=>source)).toEqual([f.source,f.source])
+    expect(f.store.list('commitment')).toEqual(state)
+    expect(f.store.read('provision',f.source.instance.instance_id)!.pool_prior_boot_settlement).toEqual(proof)
+  })
+
+  it('stops facilities publication after authority expires during original retirement, retaining confirmed accounting',async()=>{
+    const f=recoveryFixture(),retireOriginal=vi.fn(async(_source:typeof f.source,current:()=>void)=>{f.expire();current()})
+    vi.spyOn(console,'error').mockImplementation(()=>{})
+    await expect(new ExecutionPoolPriorBootInstanceRecovery(f.config,{...f.dependencies,retireOriginal}).recover(f.source.uid,f.current)).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(retireOriginal).toHaveBeenCalledOnce();expect(f.dependencies.prepare).not.toHaveBeenCalled()
+    expect(f.saved().current.phase).toBe('committed')
+    expect(f.store.list('commitment').some(c=>c.owner.instance_id===f.source.instance.instance_id)).toBe(false)
+  })
+
   it.each([0,1])('persists the existing intermediate target stage before verifying %s remaining originals, using the real journal',async present=>{
     const f=journalFixture(true),attempt=f.attempt,part=attempt.origin.objects.domains[0].objects,domain=part.domains[0]
     const facts=structuredClone(domain.objects),source=attempt.origin.source

@@ -49,6 +49,7 @@ interface Dependencies {
   stage(source: Source, proof: Proof): () => void
   publishCompleted(source: Source, proof: Proof): void
   complete(source: Source, proof: Proof): void
+  retireOriginal(source: Source, current: () => void): Promise<void>
   prepare(uid: number, current: () => void): Promise<ExecutionInstancePrepared>
   notifyCapacityChanged(): void
 }
@@ -88,7 +89,7 @@ export class ExecutionPoolPriorBootInstanceRecovery {
           d.assertOwner();d.store.assertAvailable();d.complete(completed.source, completed.proof)
           const done = structuredClone(record);done.current.phase = 'committed';journal!.write(done);record = done
         }
-        if (!this.unsettled(plan)) return await this.prepare(plan, current)
+        if (!this.unsettled(plan)) return await this.prepare(plan, completed.source, current)
       }
       if (record?.current.phase === 'committing' || d.target(plan).phase === 'pending' || !this.unsettled(plan)) return notReady()
       stage = 'read_source'
@@ -173,7 +174,7 @@ export class ExecutionPoolPriorBootInstanceRecovery {
       // Confirmed accounting and old-cache publication finish synchronously even after a client deadline expires.
       stage = 'publish_memory';publish();d.notifyCapacityChanged();d.assertOwner();d.store.assertAvailable();d.complete(source, proof)
       const done = structuredClone(active);done.current.phase = 'committed';owned.write(done)
-      return await this.prepare(plan, current)
+      return await this.prepare(plan, source, current)
     } catch (error) {
       console.error('[crabot-execution-pool-recovery] uid=' + uid + ' stage=' + stage + ' code=' + (error instanceof ExecutionControlError ? error.code : 'OUTCOME_UNKNOWN'))
       if (error instanceof ExecutionControlError) throw error
@@ -194,14 +195,16 @@ export class ExecutionPoolPriorBootInstanceRecovery {
     const originals = [...ids].sort().map(id => ({ stock: d.store.read('pool_slot', id)!, source: d.source(id) }))
     return readExecutionPoolInstancePriorBootSource(d.store, plan, this.config.context.binding.boot_id, originals, this.config.node, this.config.helper)
   }
-  private async prepare(plan: LinuxExecutionPoolAccountPlan, current: () => void): Promise<ExecutionInstanceRecovered> {
-    current();let prepared = false
+  private async prepare(plan: LinuxExecutionPoolAccountPlan, source: Source, current: () => void): Promise<ExecutionInstanceRecovered> {
+    current();let prepared = false, stage = 'retire_metadata'
     try {
+      await this.dependencies.retireOriginal(structuredClone(source), current);current()
+      stage = 'prepare_facilities'
       const result = await this.dependencies.prepare(plan.account.uid, current);current()
       if (!result || Object.keys(result).sort().join(',') !== 'instance_id,prepared,uid' || result.uid !== plan.account.uid
         || result.instance_id !== plan.instance_id || result.prepared !== true) return unknown()
       prepared = true
-    } catch { current();console.error('[crabot-execution-pool-recovery] uid=' + plan.account.uid + ' stage=prepare_facilities code=NOT_READY') }
+    } catch { current();console.error('[crabot-execution-pool-recovery] uid=' + plan.account.uid + ' stage=' + stage + ' code=NOT_READY') }
     return { uid: plan.account.uid, instance_id: plan.instance_id, settled: true, prepared }
   }
   private open(uid: number, create = false): ExecutionPoolPriorBootSettlementJournal | null {

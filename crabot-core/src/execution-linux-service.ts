@@ -538,6 +538,25 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
             { ...row.source.domain, state: 'stopped', stop_requested: true }))) throw new ExecutionControlError('OUTCOME_UNKNOWN')
           slots.retireCompletedPoolSettlement(source, proof);retirePoolControl(source)
         }, complete: (source, proof) => d.poolBoot!.completeSettlement(store, source, proof),
+        retireOriginal: async (source, current) => {
+          const originalBackend = backend
+          if (!originalBackend) throw new ExecutionControlError('NOT_READY')
+          for (const row of source.slots) {
+            const original = row.source.domain
+            if (!original) continue
+            current();store.assertAvailable()
+            const record = store.read('domain', original.domain_id)
+            if (!record) continue
+            if (!isDeepStrictEqual(record, { ...original, state: 'stopped', stop_requested: true })
+              || store.read('commitment', record.commitment_id) !== null
+              || ledger.snapshot().commitments.some(value => value.commitment_id === record.commitment_id)
+              || row.source.lease && store.read('pool_lease', row.source.lease.lease_id) !== null
+              || store.list('work_slot').some(value => value.lease?.domain_id === record.domain_id)
+              || slots.lookup(record)) throw new ExecutionControlError('OUTCOME_UNKNOWN')
+            originalBackend.assertRetirementQuiescent(record)
+            await originalBackend.retire(record);current()
+          }
+        },
         prepare: (uid, current) => poolAccountProvisioner.prepare(uid, current), notifyCapacityChanged: () => admission!.notifyCapacityChanged(),
       }) : undefined
     const assertCurrentPoolBoot = (uid: number) => {
