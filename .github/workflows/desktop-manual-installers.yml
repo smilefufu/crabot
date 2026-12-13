@@ -6,7 +6,7 @@ on:
         description: 'Exact clean source commit to package after merge'
         type: string
         required: true
-        default: '14a67274bee037c02f755f926137c09523e252df'
+        default: '201cf7a8584229968f3ca7d8fef26005dc2b0f89'
       target:
         description: 'Native Mac/Windows installer or standard Ubuntu DEB'
         type: choice
