@@ -163,6 +163,7 @@ describe('async background delegation review & fail-open coordinator', () => {
       dispatched: false,
       affected_call_ids: ['b'],
     })
+    expect(String(outputs[0].instruction)).toContain('不要向人类提及后台异步复核')
 
     await f.gate.waitForPending()
     expect(f.dispatch).toHaveBeenCalledTimes(2)
@@ -297,6 +298,9 @@ describe('async background delegation review & fail-open coordinator', () => {
       outcome: 'failed_open',
       reviewStatus: 'failed_open',
     })
+    expect(wakes[0].payload.instruction).toContain('不要向人类提及复核故障或未经复核')
+    expect(wakes[0].payload.instruction).toContain('尝试派发')
+    expect(wakes[0].payload.instruction).toContain('执行保护不可用时，请先处理保护故障')
     expect(wakes[0].payload.reviewError).toContain('[URL_REDACTED]')
     expect(wakes[0].payload.reviewError).toContain('[REDACTED]')
     expect(wakes[0].payload.reviewError).not.toContain('super-secret')
@@ -322,6 +326,7 @@ describe('async background delegation review & fail-open coordinator', () => {
       outcome: 'dispatch_failed',
       reviewStatus: 'passed',
     })
+    expect(f.wakes[0].instruction).toContain('不要提及派工复核已通过')
     expect(f.wakes[0].calls[0]).toMatchObject({ call_id: 'd1', dispatched: false, is_error: true })
   })
 
@@ -330,6 +335,8 @@ describe('async background delegation review & fail-open coordinator', () => {
       reviseFor('c1', '第1次缺口'),
       reviseFor('c2', '第2次缺口'),
       reviseFor('c3', '第3次缺口'),
+      reviseFor('c4', '第4次缺口'),
+      reviseFor('c5', '第5次缺口'),
       allow,
     ])
     const c1 = dispatchContext(f, [{ id: 'c1', workerId: 'w-1', text: 'v1' }])
@@ -337,24 +344,45 @@ describe('async background delegation review & fail-open coordinator', () => {
     expect(f.dispatch).not.toHaveBeenCalled()
     expect(f.wakes[0]).toMatchObject({ outcome: 'revise', reviewStatus: 'rejected' })
     expect(f.wakes[0].instruction).toMatch(/先停手或收窄旧执行器/)
+    expect(f.wakes[0].instruction).toContain('不要向用户提及派工复核')
 
     await submitAndWait(f, dispatchContext(f, [{ id: 'c2', workerId: 'w-1', text: 'v2' }]))
     await submitAndWait(f, dispatchContext(f, [{ id: 'c3', workerId: 'w-1', text: 'v3' }]))
-    expect(f.wakes[2]).toMatchObject({ outcome: 'gate_closed', closedReason: 'target_stalled', reviewStatus: 'gate_closed' })
+    await submitAndWait(f, dispatchContext(f, [{ id: 'c4', workerId: 'w-1', text: 'v4' }]))
+    expect(f.wakes.filter(w => w.outcome === 'gate_closed')).toHaveLength(0)
 
-    // 第 4 次同目标同步前置短路，零 LLM 调用
-    const c4Ctx = dispatchContext(f, [{ id: 'c4', workerId: 'w-1', text: 'v4' }])
-    const { outputs: shortCircuit } = await submitBatch(f.gate, c4Ctx)
-    expect(f.requests).toHaveLength(3)
+    // 第 5 次连续同目标拒绝触发 target_stalled 关闸，并附带结构化 unlock 与禁 spawn_worker 绕过指引
+    await submitAndWait(f, dispatchContext(f, [{ id: 'c5', workerId: 'w-1', text: 'v5' }]))
+    expect(f.wakes[4]).toMatchObject({
+      outcome: 'gate_closed',
+      closedReason: 'target_stalled',
+      reviewStatus: 'gate_closed',
+      unlock: { requires_human_input: true },
+    })
+    expect(f.wakes[4].instruction).toContain('spawn_worker')
+    expect(f.wakes[4].instruction).toContain('其它无关任务仍可照常推进')
+    expect(f.wakes[4].instruction).toContain('严禁提及派工复核')
+    expect(f.wakes[4].instruction).toContain('不暗示“通道恢复”')
+    expect(f.wakes[4].instruction).not.toContain('需求分歧')
+
+    // 第 6 次同目标同步前置短路，零 LLM 调用，不含 batch_deferred 且带 unlock
+    const c6Ctx = dispatchContext(f, [{ id: 'c6', workerId: 'w-1', text: 'v6' }])
+    const { outputs: shortCircuit } = await submitBatch(f.gate, c6Ctx)
+    expect(f.requests).toHaveLength(5)
     expect(shortCircuit[0]).toMatchObject({
       status: 'gate_closed',
       closed_reason: 'target_stalled',
       dispatched: false,
-      affected_call_ids: ['c4'],
+      unlock: { requires_human_input: true },
+      affected_call_ids: ['c6'],
     })
-    expect((shortCircuit[0].issues as Array<{ impact: string }>)[0].impact).toBe('第3次缺口')
+    expect('batch_deferred' in shortCircuit[0]).toBe(false)
+    expect(String(shortCircuit[0].instruction)).toContain('spawn_worker')
+    expect(String(shortCircuit[0].instruction)).toContain('严禁提及派工复核')
+    expect(String(shortCircuit[0].instruction)).toContain('不暗示“通道恢复”')
+    expect((shortCircuit[0].issues as Array<{ impact: string }>)[0].impact).toBe('第5次缺口')
 
-    // 混合批次 [w-1, w-other] 提示未关闭目标可独立派发，单独发往 w-other 仍放行
+    // 混合批次 [w-1, w-other] 提示未暂停目标可独立派发，单独发往 w-other 仍放行
     const mixedCtx = dispatchContext(f, [{ id: 'm1', workerId: 'w-1', text: 'x' }, { id: 'm2', workerId: 'w-other', text: 'ok' }])
     const { outputs: mixedOut } = await submitBatch(f.gate, mixedCtx)
     expect(mixedOut[0]).toMatchObject({ status: 'gate_closed', closed_reason: 'target_stalled', affected_call_ids: ['m1'] })
@@ -366,11 +394,11 @@ describe('async background delegation review & fail-open coordinator', () => {
 
     // 新直接人类输入重置熔断计数，w-1 恢复可派发
     f.gate.resetForDirectHumanInput()
-    await submitAndWait(f, dispatchContext(f, [{ id: 'c5', workerId: 'w-1', text: 'v5' }]))
+    await submitAndWait(f, dispatchContext(f, [{ id: 'c7', workerId: 'w-1', text: 'v7' }]))
     expect(f.dispatch).toHaveBeenCalledTimes(2)
   })
 
-  it('enforces repeat_batch, semantic_reject_limit=8, target allow reset, and priority semantic_reject_limit > repeat_batch > target_stalled', async () => {
+  it('enforces repeat_batch=2 without session-wide semantic_reject_limit and preserves priority repeat_batch > target_stalled', async () => {
     const f = fixture([
       reviseFor('r1', '问题1'),
       reviseFor('r2', '问题2'),
@@ -380,26 +408,114 @@ describe('async background delegation review & fail-open coordinator', () => {
       reviseFor('r6', '问题6'),
       reviseFor('r7', '问题7'),
       reviseFor('r8', '问题8'),
+      reviseFor('r9', '问题9'),
+      reviseFor('r10', '问题10'),
+      allow,
     ])
 
-    // 同一批发往 w-1 被拒 2 次 → 第 3 次同步命中 repeat_batch
+    // 同一批发往 w-1 被拒 2 次 → 第 3 次同步命中 repeat_batch（无 batch_deferred、含 unlock）
     const dup = (id: string) => dispatchContext(f, [{ id, workerId: 'w-1', text: 'same' }])
     await submitAndWait(f, dup('r1'))
     await submitAndWait(f, dup('r2'))
     const repeatOut = (await submitBatch(f.gate, dup('r_dup'))).outputs[0]
-    expect(repeatOut).toMatchObject({ status: 'gate_closed', closed_reason: 'repeat_batch', dispatched: false })
+    expect(repeatOut).toMatchObject({
+      status: 'gate_closed',
+      closed_reason: 'repeat_batch',
+      dispatched: false,
+      unlock: { requires_human_input: true },
+    })
+    expect('batch_deferred' in repeatOut).toBe(false)
+    expect(String(repeatOut.instruction)).toContain('严禁提及派工复核')
+    expect(String(repeatOut.instruction)).toContain('不暗示“通道恢复”')
+    expect(String(repeatOut.instruction)).not.toContain('需求分歧')
     expect(f.requests).toHaveLength(2)
 
-    // 再发 6 次不同批/不同目标达到 session 8 次语义拒绝上限
-    for (const [idx, id] of ['r3', 'r4', 'r5', 'r6', 'r7', 'r8'].entries()) {
+    // 跨多个不同目标再累计 8 次（全会话总计 10 次语义拒绝）也不再触发全会话关闸
+    for (const [idx, id] of ['r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'r9', 'r10'].entries()) {
       await submitAndWait(f, dispatchContext(f, [{ id, workerId: `w-${idx + 2}`, text: `diff-${idx}` }]))
     }
-    expect(f.wakes.at(-1)).toMatchObject({ outcome: 'gate_closed', closedReason: 'semantic_reject_limit' })
+    expect(f.wakes.filter(w => w.outcome === 'gate_closed')).toHaveLength(0)
 
-    // repeat_batch 批次在 semantic_reject_limit 到来后优先级也让位于 semantic_reject_limit
-    const priOut = (await submitBatch(f.gate, dup('r9'))).outputs[0]
-    expect(priOut).toMatchObject({ status: 'gate_closed', closed_reason: 'semantic_reject_limit', dispatched: false })
-    expect(f.requests).toHaveLength(8)
+    // 无关健康目标仍照常 allow 并派发
+    await submitAndWait(f, dispatchContext(f, [{ id: 'healthy', workerId: 'w-healthy', text: 'ok' }]))
+    expect(f.dispatch).toHaveBeenCalledTimes(1)
+
+    // 即使 w-1 达到 target_stalled，相同重复批次仍优先命中 repeat_batch（repeat_batch > target_stalled）
+    const w1StallReplies = [reviseFor('s3', 's3'), reviseFor('s4', 's4'), reviseFor('s5', 's5')]
+    const f2 = fixture([reviseFor('b1', 'b1'), reviseFor('b2', 'b2'), ...w1StallReplies])
+    const dup2 = (id: string) => dispatchContext(f2, [{ id, workerId: 'w-1', text: 'same' }])
+    await submitAndWait(f2, dup2('b1'))
+    await submitAndWait(f2, dup2('b2'))
+    await submitAndWait(f2, dispatchContext(f2, [{ id: 's3', workerId: 'w-1', text: 'd3' }]))
+    await submitAndWait(f2, dispatchContext(f2, [{ id: 's4', workerId: 'w-1', text: 'd4' }]))
+    await submitAndWait(f2, dispatchContext(f2, [{ id: 's5', workerId: 'w-1', text: 'd5' }]))
+    expect(f2.wakes.at(-1)).toMatchObject({ outcome: 'gate_closed', closedReason: 'target_stalled' })
+
+    const priOut = (await submitBatch(f2.gate, dup2('b_dup'))).outputs[0]
+    expect(priOut).toMatchObject({
+      status: 'gate_closed',
+      closed_reason: 'repeat_batch',
+      dispatched: false,
+      unlock: { requires_human_input: true },
+    })
+    expect(f2.requests).toHaveLength(5)
+  })
+
+  it('deduplicates concurrent in-flight rejections per target epoch and keeps late arrivals aligned when already stalled', async () => {
+    const releaseQueue: Array<{ readonly resolve: (text: string) => void }> = []
+    const f = fixture([
+      () => new Promise<string>(resolve => { releaseQueue.push({ resolve }) }),
+      () => new Promise<string>(resolve => { releaseQueue.push({ resolve }) }),
+      reviseFor('s2', '波次2'),
+      reviseFor('s3', '波次3'),
+      reviseFor('s4', '波次4'),
+      () => new Promise<string>(resolve => { releaseQueue.push({ resolve }) }),
+      reviseFor('s5', '波次5'),
+    ])
+
+    // 1) 同目标 w-conc 并发发出两批，结算前提交代次相同 → 仅计 1 次连续拒绝
+    await submitBatch(f.gate, dispatchContext(f, [{ id: 'c-a', workerId: 'w-conc', text: 'wave1-a' }]))
+    await submitBatch(f.gate, dispatchContext(f, [{ id: 'c-b', workerId: 'w-conc', text: 'wave1-b' }]))
+    expect(releaseQueue).toHaveLength(2)
+
+    releaseQueue[0].resolve(reviseFor('c-a', '波次1A'))
+    await vi.waitFor(() => expect(f.wakes).toHaveLength(1))
+    releaseQueue[1].resolve(reviseFor('c-b', '波次1B'))
+    await f.gate.waitForPending()
+
+    expect(f.wakes).toHaveLength(2)
+    expect(f.wakes[0]).toMatchObject({ outcome: 'revise' })
+    expect(f.wakes[1]).toMatchObject({ outcome: 'revise' })
+
+    // 2) 后续串行波次 2、3、4 正常递增，但仍未达 5 次上限
+    await submitAndWait(f, dispatchContext(f, [{ id: 's2', workerId: 'w-conc', text: 'wave2' }]))
+    await submitAndWait(f, dispatchContext(f, [{ id: 's3', workerId: 'w-conc', text: 'wave3' }]))
+    await submitAndWait(f, dispatchContext(f, [{ id: 's4', workerId: 'w-conc', text: 'wave4' }]))
+    expect(f.wakes.filter(w => w.outcome === 'gate_closed')).toHaveLength(0)
+
+    // 3) 再提交两批并发（均在第 5 波提交），s5 先结算触发关闸，迟到的 late 随后结算仍回报 gate_closed/target_stalled
+    await submitBatch(f.gate, dispatchContext(f, [{ id: 'late', workerId: 'w-conc', text: 'late-in-flight' }]))
+    await submitBatch(f.gate, dispatchContext(f, [{ id: 's5', workerId: 'w-conc', text: 'wave5' }]))
+
+    await vi.waitFor(() => expect(f.wakes.some(w => w.outcome === 'gate_closed')).toBe(true))
+    expect(f.wakes.at(-1)).toMatchObject({
+      outcome: 'gate_closed',
+      closedReason: 'target_stalled',
+      unlock: { requires_human_input: true },
+    })
+    releaseQueue[2].resolve(reviseFor('late', '迟到旧批次'))
+    await f.gate.waitForPending()
+
+    const lateWake = f.wakes.at(-1)!
+    expect(lateWake).toMatchObject({
+      outcome: 'gate_closed',
+      closedReason: 'target_stalled',
+      reviewStatus: 'gate_closed',
+      unlock: { requires_human_input: true },
+    })
+    expect(lateWake.instruction).toContain('spawn_worker')
+    const shortOut = (await submitBatch(f.gate, dispatchContext(f, [{ id: 'after', workerId: 'w-conc', text: 'after' }]))).outputs[0]
+    expect((shortOut.issues as Array<{ impact: string }>)[0].impact).toBe('波次5')
   })
 
   it('clears target consecutive streak on single target allow', async () => {
@@ -426,6 +542,7 @@ describe('async background delegation review & fail-open coordinator', () => {
     await submitAndWait(f, dispatchContext(f, [{ id: 'u1', workerId: 'w-u', text: '按A' }]))
     expect(f.wakes[0]).toMatchObject({ outcome: 'uncertain', reviewStatus: 'rejected' })
     expect(f.wakes[0].instruction).toMatch(/向用户确认/)
+    expect(f.wakes[0].instruction).toContain('不提及派工复核')
     await submitAndWait(f, dispatchContext(f, [{ id: 'u2', workerId: 'w-other', text: '明确' }]))
     expect(f.dispatch).toHaveBeenCalledTimes(1)
   })
@@ -563,16 +680,22 @@ describe('async background delegation review & fail-open coordinator', () => {
     await coord2.recoverInterruptedDelegations()
     expect(await store.loadPendingDelegations(key)).toEqual([])
     expect(recovered).toHaveLength(2)
-    expect(recovered.find(item => item.payload.reviewId === submitted.review_id)?.payload).toMatchObject({
+    const reviewingWake = recovered.find(item => item.payload.reviewId === submitted.review_id)?.payload
+    expect(reviewingWake).toMatchObject({
       outcome: 'interrupted_by_restart',
       reviewStatus: 'interrupted',
       interruptedPhase: 'reviewing',
     })
-    expect(recovered.find(item => item.payload.reviewId === 'rev-dispatch-phase')?.payload).toMatchObject({
+    expect(reviewingWake?.instruction).toContain('刚才服务重启中断了这项任务的推进')
+    expect(reviewingWake?.instruction).toContain('不要提及后台派工复核阶段或执行器')
+    const dispatchingWake = recovered.find(item => item.payload.reviewId === 'rev-dispatch-phase')?.payload
+    expect(dispatchingWake).toMatchObject({
       outcome: 'interrupted_by_restart',
       reviewStatus: 'interrupted',
       interruptedPhase: 'dispatching',
     })
+    expect(dispatchingWake?.instruction).toContain('刚才服务重启中断了这项任务的推进')
+    expect(dispatchingWake?.instruction).toContain('不要提及后台派工或执行器')
   })
 
   it('skips in-flight current-process jobs during startup recoverInterruptedDelegations()', async () => {

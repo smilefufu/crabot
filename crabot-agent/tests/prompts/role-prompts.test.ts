@@ -104,4 +104,25 @@ describe('独立角色提示词', () => {
     const targetLine = prompt.split('\n').find(line => line.startsWith('当前会话：'))!
     expect(JSON.parse(targetLine.slice('当前会话：'.length))).toEqual({ channel_id: channelId, session_id: sessionId })
   })
+
+  it('普通主控禁止对外和在任务板泄露内部复核、熔断与派工通道术语，暂停时以业务人话说明四要素', () => {
+    const manager = assembleManagerSystemPrompt({ managerKey: 'fixture::synthetic', isSystemThread: false })
+    for (const phrase of [
+      '不对外泄露内部复核',
+      '派工/投递通道',
+      'gate_closed',
+      'target_stalled',
+      '不会自动继续',
+      '严禁说“通道恢复后继续”',
+      '也不写内部复核、熔断或派工通道等机制术语',
+    ]) {
+      expect(manager).toContain(phrase)
+    }
+    const worker = assembleBuiltinWorkerPrompt({ workspaceRoot: '/fixture', imageAvailable: false })
+    const daily = assembleManagerSystemPrompt({ managerKey: 'fixture::daily', isSystemThread: true, isBuiltinDailyReflection: true })
+    for (const prompt of [worker, daily]) {
+      expect(prompt).not.toContain('不对外泄露内部复核')
+      expect(prompt).not.toContain('也不写内部复核、熔断或派工通道等机制术语')
+    }
+  })
 })

@@ -5297,8 +5297,12 @@ export class ModuleManager {
     const adminRpcPort = this.modules.get('admin-web')?.port
     const runtimeId = (validationPermit && this.workspaceValidationPermits.get(validationPermit)?.runtimeId) ?? this.runtimeRegistry.createRuntimeId()
 
+    const inheritedEnv = runtime.module_type === 'channel'
+      ? filterChannelInheritedEnv(process.env)
+      : process.env
+
     const childEnv: Record<string, string> = {
-      ...process.env,
+      ...inheritedEnv,
       ...runtime.env,
       ...envOverride,
       Crabot_MODULE_ID: moduleId,
@@ -6292,6 +6296,20 @@ export class ModuleManager {
 interface ResolveParamsInternal {
   module_id?: ModuleId
   module_type?: string
+}
+
+const CHANNEL_ENV_INHERIT_ALLOWLIST_RE =
+  /^(?:PATH|HOME|USERPROFILE|APPDATA|LOCALAPPDATA|PROGRAMDATA|SYSTEMROOT|SYSTEMDRIVE|WINDIR|TEMP|TMP|TMPDIR|SHELL|USER|LOGNAME|USERDOMAIN|COMSPEC|PATHEXT|LANG|LC_[A-Z0-9_]+|TZ|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|NODE_EXTRA_CA_CERTS|SSL_CERT_FILE|SSL_CERT_DIR|NODE_ENV|DEBUG|XDG_[A-Z0-9_]+|CRABOT_PRODUCT_ROOT)$/i
+
+/** Filters host environment variables inherited by Channel child processes to avoid leaking unrelated credentials. */
+export function filterChannelInheritedEnv(env: NodeJS.ProcessEnv): Record<string, string> {
+  const filtered: Record<string, string> = {}
+  for (const [key, value] of Object.entries(env)) {
+    if (value !== undefined && CHANNEL_ENV_INHERIT_ALLOWLIST_RE.test(key)) {
+      filtered[key] = value
+    }
+  }
+  return filtered
 }
 
 // 默认导出

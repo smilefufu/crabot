@@ -1,5 +1,11 @@
 # Crabot 项目进度
 
+### v2026.12.13.1 / 0.9.0-rc.5 Windows 增量发包（2026-12-13，已公开发包与下载页上线）
+
+- [发布页](https://github.com/smilefufu/crabot/releases/tag/v2026.12.13.1)（标题：`Crabot v2026.12.13.1 (Desktop 0.9.0-rc.5 · Windows)`，`make_latest: false`；`Latest` 保持 rc.4 供 Mac/Linux），源码固定 `201cf7a8584229968f3ca7d8fef26005dc2b0f89`，收录 Windows 卸载重做（#292/#293/#297/#298：标准卸载程序、只许完成不许失败、可选删除数据、超 260 字符路径修复、被拒后菜单恢复）。
+- 附件 3 个（Windows x64 安装包 `553300011` B / sha256 `a7c6ead776fe057966ad892604d8cc5b9861f25c6264cb8fd00172394383dcfa` + `.sha256` + [0.9.0-rc.5-verification.json](https://github.com/smilefufu/crabot/releases/download/v2026.12.13.1/0.9.0-rc.5-verification.json)）→ 发布构建 [49057886260](https://github.com/smilefufu/crabot/actions/runs/49057886260)：安装器构建与单层实机验收通过；末位 EXE 实机 UI 验收作业在收尾阶段撞 30 分钟作业限时被标记取消，UI 全程日志（制品 `windows-wrapper-ui-acceptance-*`）显示安装向导各页正常，未重跑（用户指示特殊情况不拦发版）。
+- 下载站 `crab.vongcloud.com` 已原子切流至 `releases/20261213-0.9.0-rc.5`：releases.json 置顶 rc.5、verify.cjs 16 项全过、首页/下载页/GitHub 直链实测 200（安装包抽验 PE 头一致）。构建前修复主干 5 处发布链路测试漂移（windows-offline-update / instance-runtime stale-creator / legacy-desktop 复制清单 / 单层验收快捷方式比较与 ASCII 目标目录）；站点侧 refresh-releases.py 兼容 python3.8、source 页面文件同步 rc.4、verify.cjs 五处旧数据假设改动态推导（服务器 PROGRESS.md 有记录）。
+- **未完成**：国内 CDN（cdn.wowpy.cn）上传在用户手里，传完核验补 `domestic_url`；真机 Win10/11 人工验收；PR 2（删除旧方案代码）。
 ### 桌面卸载简化与 Windows 实装实卸验收（2026-12-11 至 12-13，PR #292/#293/#297/#298，已合并）
 
 - 卸载简化 PR 1 [#292](https://github.com/smilefufu/crabot/pull/292) + [#293](https://github.com/smilefufu/crabot/pull/293)：Windows 用随包生成的标准卸载程序（`uninstall.exe`），应用停止服务后写下待删清单，再由卸载程序删除；删不掉的列为残留逐项报告，唯一不开始删除的情形是服务未能确认停止；新增“同时删除应用数据”（默认不勾，工作成果保留）。协议 `protocol-desktop` §7.3 v1.16.1（删除范围与 v1.15.0 相同），spec `2026-10-24-desktop-retained-data-uninstall-design.md`。

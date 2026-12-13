@@ -4,7 +4,12 @@ import fsSync from 'node:fs'
 import { createRequire } from 'node:module'
 import yaml from 'js-yaml'
 import semver from 'semver'
-import { CHANNEL_CATALOG, CHANNEL_HOST_API, type ChannelCatalogItem } from './channel-catalog.js'
+import {
+  CHANNEL_CATALOG,
+  CHANNEL_HOST_API,
+  isValidChannelPackageName,
+  type ChannelCatalogItem,
+} from './channel-catalog.js'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 
@@ -23,6 +28,7 @@ export interface FetchMetadataOptions {
   registry?: string
   fetch?: typeof globalThis.fetch
   timeoutMs?: number
+  revokedVersions?: readonly string[]
 }
 export interface ActivePluginRecord {
   active_version: string
@@ -38,6 +44,15 @@ export interface ResolvedActivePackage {
   directory: string
   previous_version?: string
   rollback_available: boolean
+}
+
+/** 校验 npm 请求或下载重定向来源域名，仅允许目标源及国内 npmmirror 专属 CDN。 */
+export function assertTrustedRegistryOrigin(actualUrl: string | undefined, allowedOrigin: string, message = 'Channel metadata escaped its registry'): void {
+  if (!actualUrl) return
+  const actualOrigin = new URL(actualUrl).origin
+  if (actualOrigin !== allowedOrigin && !(allowedOrigin === CHANNEL_NPM_REGISTRY && actualOrigin === 'https://cdn.npmmirror.com')) {
+    throw new Error(message)
+  }
 }
 
 function isHostApiCompatible(manifest: unknown, expectedHostApi: number): boolean {
@@ -57,14 +72,17 @@ function isStableVersionInRange(version: string, item: Pick<ChannelCatalogItem, 
   return semver.satisfies(version, item.compatible_range, { includePrerelease: false })
 }
 
-/** 从 packument versions 字典中筛选满足兼容线、非预发布、未废弃且宿主代际匹配的最高版本。 */
+/** 从 packument versions 字典中筛选满足兼容线、非预发布、未废弃、未吊销且宿主代际匹配的最高版本。 */
 export function selectLatestCompatibleVersion(
   versions: Record<string, unknown>,
   item: Pick<ChannelCatalogItem, 'baseline_version' | 'compatible_range' | 'host_api'>,
+  revokedVersions?: readonly string[],
 ): string | undefined {
   if (!versions || typeof versions !== 'object') return undefined
+  const revoked = revokedVersions && revokedVersions.length > 0 ? new Set(revokedVersions) : undefined
   const candidates: string[] = []
   for (const [version, metadata] of Object.entries(versions)) {
+    if (revoked?.has(version)) continue
     if (!isStableVersionInRange(version, item)) continue
     if (!metadata || typeof metadata !== 'object') continue
     if ((metadata as { deprecated?: unknown }).deprecated) continue
@@ -79,13 +97,55 @@ export function selectLatestCompatibleVersion(
 export class ChannelPackageStore {
   private readonly pending = new Map<string, Promise<string>>()
   private activeStateWrites: Promise<unknown> = Promise.resolve()
-  constructor(private readonly directory: string) {}
 
-  packagePath(definition: PackageDefinition): string {
-    if (!CHANNEL_CATALOG.some(item => item.package_name === definition.name) || !/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/.test(definition.version)) {
+  constructor(
+    private readonly directory: string,
+    private readonly catalogProvider: () => readonly ChannelCatalogItem[] = () => CHANNEL_CATALOG,
+  ) {}
+
+  private resolveSafePackageRoot(packageName: string): string {
+    if (!isValidChannelPackageName(packageName)) {
       throw new Error('Unsupported Channel package')
     }
-    return path.resolve(this.directory, definition.name, definition.version, 'node_modules', definition.name)
+    const base = path.resolve(this.directory)
+    const resolved = path.resolve(base, ...packageName.split('/'))
+    if (!resolved.startsWith(base + path.sep)) {
+      throw new Error('Unsupported Channel package')
+    }
+    return resolved
+  }
+
+  private packageRoot(packageName: string): string {
+    if (!this.catalogProvider().some(item => item.package_name === packageName)) {
+      throw new Error('Unsupported Channel package')
+    }
+    return this.resolveSafePackageRoot(packageName)
+  }
+
+  private versionRoot(definition: PackageDefinition): string {
+    if (!/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/.test(definition.version)) {
+      throw new Error('Unsupported Channel package')
+    }
+    const pkgRoot = this.packageRoot(definition.name)
+    const resolved = path.resolve(pkgRoot, definition.version)
+    if (!resolved.startsWith(pkgRoot + path.sep)) {
+      throw new Error('Unsupported Channel package')
+    }
+    return resolved
+  }
+
+  packagePath(definition: PackageDefinition): string {
+    const verRoot = this.versionRoot(definition)
+    const modulesRoot = path.resolve(verRoot, 'node_modules')
+    const resolved = path.resolve(modulesRoot, ...definition.name.split('/'))
+    if (!resolved.startsWith(modulesRoot + path.sep)) {
+      throw new Error('Unsupported Channel package')
+    }
+    return resolved
+  }
+
+  installationRecordPath(definition: PackageDefinition): string {
+    return path.join(this.versionRoot(definition), 'installation.json')
   }
 
   private activeStatePath(): string {
@@ -135,10 +195,12 @@ export class ChannelPackageStore {
     return operation
   }
 
-  /** 离线解析某官方插件当前激活且合法的安装版本；无激活记录或记录落出兼容线时按兼容线最高本地版兜底。 */
-  resolveActiveSync(item: ChannelCatalogItem): ResolvedActivePackage | undefined {
+  /** 离线解析某官方插件当前激活且合法的未吊销安装版本；无激活记录或记录落出兼容线时按兼容线最高本地版兜底。 */
+  resolveActiveSync(item: ChannelCatalogItem, revokedVersions?: readonly string[]): ResolvedActivePackage | undefined {
+    const revoked = revokedVersions && revokedVersions.length > 0 ? new Set(revokedVersions) : undefined
     const record = this.readActiveStateSync().plugins[item.package_name]
     const verify = (version: string): string | undefined => {
+      if (revoked?.has(version)) return undefined
       if (!isStableVersionInRange(version, item)) return undefined
       return this.installedSync({ name: item.package_name, version })
     }
@@ -154,12 +216,12 @@ export class ChannelPackageStore {
     }
 
     if (!activeVersion || !activeDir) {
-      const packageDir = path.join(this.directory, item.package_name)
       try {
+        const packageDir = this.packageRoot(item.package_name)
         const candidates = fsSync.readdirSync(packageDir, { withFileTypes: true })
           .filter(entry => entry.isDirectory() && !entry.name.startsWith('.'))
           .map(entry => entry.name)
-          .filter(version => isStableVersionInRange(version, item))
+          .filter(version => !revoked?.has(version) && isStableVersionInRange(version, item))
           .sort(semver.rcompare)
         for (const version of candidates) {
           const dir = this.installedSync({ name: item.package_name, version })
@@ -183,7 +245,7 @@ export class ChannelPackageStore {
     }
   }
 
-  /** 查询国内 npm 源包元数据并选出兼容当前宿主的最高稳定版本。 */
+  /** 查询国内 npm 源包元数据并选出兼容当前宿主的最高未吊销稳定版本。 */
   async fetchLatestCompatibleVersion(item: ChannelCatalogItem, options: FetchMetadataOptions = {}): Promise<string | undefined> {
     const registry = (options.registry ?? CHANNEL_NPM_REGISTRY).replace(/\/+$/, '')
     const allowedOrigin = new URL(registry).origin
@@ -196,18 +258,13 @@ export class ChannelPackageStore {
         headers: { Accept: 'application/json' },
         signal: controller.signal,
       })
-      if (response.url) {
-        const actualOrigin = new URL(response.url).origin
-        if (actualOrigin !== allowedOrigin && !(allowedOrigin === CHANNEL_NPM_REGISTRY && actualOrigin === 'https://cdn.npmmirror.com')) {
-          throw new Error('Channel metadata escaped its registry')
-        }
-      }
+      assertTrustedRegistryOrigin(response.url, allowedOrigin, 'Channel metadata escaped its registry')
       if (!response.ok) throw new Error(`Metadata HTTP ${response.status}`)
       const payload = await response.json() as { versions?: Record<string, unknown> }
       if (!payload || typeof payload !== 'object' || !payload.versions || typeof payload.versions !== 'object') {
         throw new Error('Invalid Channel package metadata')
       }
-      return selectLatestCompatibleVersion(payload.versions, item)
+      return selectLatestCompatibleVersion(payload.versions, item, options.revokedVersions)
     } finally {
       clearTimeout(timer)
     }
@@ -216,7 +273,12 @@ export class ChannelPackageStore {
   /** 清理除保留集合外的更早闲置版本目录；文件被占用时仅警告跳过。 */
   async cleanupOldVersions(packageName: string, keepVersions: readonly string[]): Promise<void> {
     const keep = new Set(keepVersions.filter(Boolean))
-    const packageDir = path.join(this.directory, packageName)
+    let packageDir: string
+    try {
+      packageDir = this.resolveSafePackageRoot(packageName)
+    } catch {
+      return
+    }
     let entries: fsSync.Dirent[]
     try {
       entries = await fs.readdir(packageDir, { withFileTypes: true })
@@ -235,9 +297,9 @@ export class ChannelPackageStore {
   }
 
   installedSync(definition: PackageDefinition): string | undefined {
-    const directory = this.packagePath(definition)
     try {
-      const record = JSON.parse(fsSync.readFileSync(path.join(directory, '../../installation.json'), 'utf8'))
+      const directory = this.packagePath(definition)
+      const record = JSON.parse(fsSync.readFileSync(this.installationRecordPath(definition), 'utf8'))
       if (record.name !== definition.name || record.version !== definition.version) return undefined
       return this.validateDirectory(directory, definition)
     } catch { return undefined }
@@ -245,17 +307,19 @@ export class ChannelPackageStore {
 
   private validateDirectory(directory: string, definition: PackageDefinition): string | undefined {
     try {
-      const catalogItem = CHANNEL_CATALOG.find(item => item.package_name === definition.name)
-      const expectedHostApi = catalogItem?.host_api ?? CHANNEL_HOST_API
+      const catalogItem = this.catalogProvider().find(item => item.package_name === definition.name)
+      if (!catalogItem) return undefined
+      const expectedHostApi = catalogItem.host_api ?? CHANNEL_HOST_API
       const manifest = JSON.parse(fsSync.readFileSync(path.join(directory, 'package.json'), 'utf8'))
       if (manifest.name !== definition.name || manifest.version !== definition.version || manifest.main !== 'dist/main.js') return undefined
       if (!isHostApiCompatible(manifest, expectedHostApi)) return undefined
       fsSync.accessSync(path.join(directory, manifest.main))
       const metadata = yaml.load(fsSync.readFileSync(path.join(directory, 'crabot-module.yaml'), 'utf8')) as { module_id?: string; onboarding_methods?: { handler: string }[] }
-      if (metadata.module_id !== definition.name.replace('crabot-', '')) return undefined
+      if (metadata.module_id !== catalogItem.implementation_id) return undefined
+      const resolvedRoot = path.resolve(directory)
       for (const method of metadata.onboarding_methods ?? []) {
-        const handler = path.resolve(directory, method.handler)
-        if (!handler.startsWith(directory + path.sep)) return undefined
+        const handler = path.resolve(resolvedRoot, method.handler)
+        if (!handler.startsWith(resolvedRoot + path.sep)) return undefined
         fsSync.accessSync(handler)
       }
       const requirePackage = createRequire(path.join(directory, 'package.json'))
@@ -271,7 +335,7 @@ export class ChannelPackageStore {
   ensure(definition: PackageDefinition, options: InstallOptions = {}): Promise<string> {
     definition = { ...definition }
     options = { ...options }
-    const destination = path.dirname(path.dirname(this.packagePath(definition)))
+    const destination = this.versionRoot(definition)
     const previous = this.pending.get(destination)
     if (previous) return previous
     const installation = this.install(definition, destination, options)
@@ -283,8 +347,9 @@ export class ChannelPackageStore {
   private async install(definition: PackageDefinition, destination: string, options: InstallOptions): Promise<string> {
     const installed = await this.installed(definition)
     if (installed) return installed
-    const catalogItem = CHANNEL_CATALOG.find(item => item.package_name === definition.name)
-    const expectedHostApi = catalogItem?.host_api ?? CHANNEL_HOST_API
+    const catalogItem = this.catalogProvider().find(item => item.package_name === definition.name)
+    if (!catalogItem) throw new Error('Unsupported Channel package')
+    const expectedHostApi = catalogItem.host_api ?? CHANNEL_HOST_API
     const registry = options.registry ?? CHANNEL_NPM_REGISTRY
     const origin = new URL(registry).origin
     const cache = options.cache ?? path.join(this.directory, '.npm-cache')
@@ -324,7 +389,7 @@ export class ChannelPackageStore {
         if (actual !== origin && !(origin === CHANNEL_NPM_REGISTRY && actual === 'https://cdn.npmmirror.com')) throw new Error('Channel download escaped its registry')
         downloads.add(actual)
       }
-      const packageDirectory = path.join(stage, 'node_modules', definition.name)
+      const packageDirectory = path.join(stage, 'node_modules', ...definition.name.split('/'))
       const manifest = JSON.parse(await fs.readFile(path.join(packageDirectory, 'package.json'), 'utf8'))
       if (manifest.name !== definition.name || manifest.version !== definition.version || manifest.main !== 'dist/main.js') throw new Error('Installed Channel package does not match the catalog')
       if (!isHostApiCompatible(manifest, expectedHostApi)) throw new Error('Installed Channel host_api is incompatible')

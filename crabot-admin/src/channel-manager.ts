@@ -15,7 +15,10 @@ import { generateTimestamp, RpcError, RpcCallError, type RpcClient, validateInst
 import type {
   ChannelImplementation,
   ChannelPluginCatalogEntry,
+  ChannelPluginCatalogResponse,
+  ChannelPluginRefreshCatalogResult,
   ChannelPluginUpdateCheckItem,
+  ChannelPluginUpdateCheckResult,
   ChannelPluginUpgradeResult,
   ChannelInstance,
   ChannelConfig,
@@ -27,7 +30,8 @@ import type {
   ChannelOnboardingMethod,
 } from './types.js'
 import { ChannelPackageStore, type FetchMetadataOptions, type InstallOptions } from './channel-package.js'
-import { CHANNEL_CATALOG, type ChannelCatalogItem } from './channel-catalog.js'
+import { type ChannelCatalogItem } from './channel-catalog.js'
+import { ChannelRegistryStore, type EffectiveChannelCatalog } from './channel-registry.js'
 import type { OnConflict } from './backup/import/import-types.js'
 
 const DEFAULT_POLL_INTERVAL_MS = 200
@@ -42,11 +46,23 @@ export interface ChannelManagerOptions {
   pollIntervalMs?: number
   startTimeoutMs?: number
   stopTimeoutMs?: number
+  registryPublicKeys?: Readonly<Record<string, string>>
+  registryPackageName?: string
 }
 
 interface MmModuleRuntimeSummary {
   module_id: string
   status: string
+}
+
+function getNestedProperty(obj: unknown, dotPath: string): unknown {
+  let cursor: unknown = obj
+  for (const part of dotPath.split('.')) {
+    if (!part || part === '__proto__' || part === 'constructor' || part === 'prototype') return undefined
+    if (!cursor || typeof cursor !== 'object' || Array.isArray(cursor) || !Object.prototype.hasOwnProperty.call(cursor, part)) return undefined
+    cursor = (cursor as Record<string, unknown>)[part]
+  }
+  return cursor
 }
 
 // ============================================================================
@@ -58,22 +74,28 @@ export class ChannelManager {
   private readonly startupErrors = new Map<string, string>()
   private instances: Map<string, ChannelInstance> = new Map()
   private instanceWrites: Promise<unknown> = Promise.resolve()
-  private slackConfigUpdates: Promise<unknown> = Promise.resolve()
-  private wechatConfigUpdates: Promise<unknown> = Promise.resolve()
+  private readonly instanceConfigUpdates = new Map<string, Promise<unknown>>()
   private readonly activePluginOps = new Set<string>()
   private readonly pendingInstalls = new Map<string, Promise<ChannelImplementation>>()
+  private pendingCatalogRefresh?: Promise<ChannelPluginRefreshCatalogResult>
 
   private readonly dataDir: string
   private readonly implementationsFilePath: string
   private readonly instancesFilePath: string
   private readonly configsDir: string
   private readonly rpcClient: RpcClient
+  private readonly registryStore: ChannelRegistryStore
   private readonly packageStore: ChannelPackageStore
   private readonly options: ChannelManagerOptions
 
   constructor(dataDir: string, rpcClient: RpcClient, options: ChannelManagerOptions = {}) {
     this.dataDir = dataDir
-    this.packageStore = new ChannelPackageStore(path.join(dataDir, 'channel-packages'))
+    const packagesDir = path.join(dataDir, 'channel-packages')
+    this.registryStore = new ChannelRegistryStore(packagesDir, {
+      publicKeys: options.registryPublicKeys,
+      packageName: options.registryPackageName,
+    })
+    this.packageStore = new ChannelPackageStore(packagesDir, () => this.registryStore.getEffectiveCatalogSync().items)
     this.implementationsFilePath = path.join(dataDir, 'channel-implementations.json')
     this.instancesFilePath = path.join(dataDir, 'channel-instances.json')
     this.configsDir = path.join(dataDir, 'channel-configs')
@@ -89,8 +111,12 @@ export class ChannelManager {
 
   getStartupError(id: string): string | undefined { return this.startupErrors.get(id) }
 
-  private catalogItem(id: string): ChannelCatalogItem {
-    const item = CHANNEL_CATALOG.find(entry => entry.implementation_id === id)
+  private effectiveCatalog(): EffectiveChannelCatalog {
+    return this.registryStore.getEffectiveCatalogSync()
+  }
+
+  private catalogItem(id: string, catalog = this.effectiveCatalog()): ChannelCatalogItem {
+    const item = catalog.items.find(entry => entry.implementation_id === id)
     if (!item) throw new RpcError('NOT_FOUND', `Unknown Channel: ${id}`)
     return item
   }
@@ -119,7 +145,7 @@ export class ChannelManager {
   private readImplementationFromPackage(item: ChannelCatalogItem, version: string, directory: string): ChannelImplementation {
     const metadata = yaml.load(fsSync.readFileSync(path.join(directory, 'crabot-module.yaml'), 'utf8')) as Record<string, unknown>
     const previous = this.implementations.get(item.implementation_id)
-    const installedAt = fsSync.statSync(path.join(directory, '../../installation.json')).mtime.toISOString()
+    const installedAt = fsSync.statSync(this.packageStore.installationRecordPath({ name: item.package_name, version })).mtime.toISOString()
     return {
       id: item.implementation_id,
       name: item.name,
@@ -134,30 +160,64 @@ export class ChannelManager {
     }
   }
 
-  async listPlugins(): Promise<{ items: ChannelPluginCatalogEntry[] }> {
+  async listPlugins(): Promise<ChannelPluginCatalogResponse> {
+    const catalog = this.effectiveCatalog()
+    const items: ChannelPluginCatalogEntry[] = catalog.items.map(item => {
+      const revoked = catalog.revokedVersions[item.package_name]
+      const active = this.packageStore.resolveActiveSync(item, revoked)
+      return {
+        implementation_id: item.implementation_id,
+        name: item.name,
+        platform: item.platform,
+        package_name: item.package_name,
+        version: active?.version ?? item.baseline_version,
+        installed: Boolean(active),
+        baseline_version: item.baseline_version,
+        rollback_available: active?.rollback_available ?? false,
+        ...(item.description !== undefined ? { description: item.description } : {}),
+        ...(item.experimental !== undefined ? { experimental: item.experimental } : {}),
+        ...(active ? {
+          installed_version: active.version,
+          ...(active.previous_version ? { previous_version: active.previous_version } : {}),
+        } : {}),
+      }
+    })
     return {
-      items: CHANNEL_CATALOG.map(item => {
-        const active = this.packageStore.resolveActiveSync(item)
-        return {
-          implementation_id: item.implementation_id,
-          name: item.name,
-          platform: item.platform,
-          package_name: item.package_name,
-          version: active?.version ?? item.baseline_version,
-          installed: Boolean(active),
-          baseline_version: item.baseline_version,
-          rollback_available: active?.rollback_available ?? false,
-          ...(active ? {
-            installed_version: active.version,
-            ...(active.previous_version ? { previous_version: active.previous_version } : {}),
-          } : {}),
-        }
-      }),
+      items,
+      ...(catalog.serial !== undefined ? { registry_serial: catalog.serial } : {}),
+      ...(catalog.refreshedAt ? { refreshed_at: catalog.refreshedAt } : {}),
     }
   }
 
+  /** 显式从国内 npm 源刷新 @crabot/channel-registry 官方签名目录并原子更新本地缓存。 */
+  async refreshCatalog(): Promise<ChannelPluginRefreshCatalogResult> {
+    if (this.pendingCatalogRefresh) return this.pendingCatalogRefresh
+    const pending = (async (): Promise<ChannelPluginRefreshCatalogResult> => {
+      try {
+        const refreshed = await this.registryStore.refresh(this.metadataOptions())
+        const listed = await this.listPlugins()
+        return {
+          items: listed.items,
+          registry_serial: refreshed.serial ?? 1,
+          refreshed_at: refreshed.refreshedAt ?? new Date().toISOString(),
+        }
+      } catch {
+        throw new RpcError(
+          'CHANNEL_REGISTRY_REFRESH_FAILED',
+          '刷新官方渠道目录失败，请检查国内 npm 源及网络后重试；已保留本地目录缓存。',
+        )
+      } finally {
+        this.pendingCatalogRefresh = undefined
+      }
+    })()
+    this.pendingCatalogRefresh = pending
+    return pending
+  }
+
   async installPlugin(id: string): Promise<ChannelImplementation> {
-    const item = this.catalogItem(id)
+    const catalog = this.effectiveCatalog()
+    const item = this.catalogItem(id, catalog)
+    const revokedVersions = catalog.revokedVersions[item.package_name]
     if (this.activePluginOps.has(id)) {
       throw new RpcError('CHANNEL_UPGRADE_CONFLICT', '该插件正在执行升级或回滚操作，请稍后再试')
     }
@@ -168,7 +228,10 @@ export class ChannelManager {
 
     const installation = (async () => {
       try {
-        const version = await this.packageStore.fetchLatestCompatibleVersion(item, this.metadataOptions())
+        const version = await this.packageStore.fetchLatestCompatibleVersion(item, {
+          ...this.metadataOptions(),
+          revokedVersions,
+        })
         if (!version) {
           throw new RpcError('CHANNEL_INSTALL_FAILED', '未找到兼容当前主程序的插件版本，请检查国内 npm 源或升级主程序')
         }
@@ -188,13 +251,26 @@ export class ChannelManager {
     finally { this.pendingInstalls.delete(id) }
   }
 
-  /** 显式向国内 npm 源检查单个或全部官方插件的兼容新版本。 */
-  async checkPluginUpdates(implementationId?: string): Promise<{ items: ChannelPluginUpdateCheckItem[] }> {
-    const targets = implementationId !== undefined ? [this.catalogItem(implementationId)] : [...CHANNEL_CATALOG]
-    const items = await Promise.all(targets.map(async (item): Promise<ChannelPluginUpdateCheckItem> => {
-      const installed_version = this.packageStore.resolveActiveSync(item)?.version
+  /** 显式向国内 npm 源检查单个或全部官方插件的兼容新版本；全量检查时先尝试刷新官方目录并优雅降级。 */
+  async checkPluginUpdates(implementationId?: string): Promise<ChannelPluginUpdateCheckResult> {
+    let registryRefreshError: string | undefined
+    if (implementationId === undefined) {
       try {
-        const latest = await this.packageStore.fetchLatestCompatibleVersion(item, this.metadataOptions())
+        await this.refreshCatalog()
+      } catch {
+        registryRefreshError = '刷新官方渠道目录失败，已继续使用本地目录检查更新。'
+      }
+    }
+    const catalog = this.effectiveCatalog()
+    const targets = implementationId !== undefined ? [this.catalogItem(implementationId, catalog)] : catalog.items
+    const items = await Promise.all(targets.map(async (item): Promise<ChannelPluginUpdateCheckItem> => {
+      const revokedVersions = catalog.revokedVersions[item.package_name]
+      const installed_version = this.packageStore.resolveActiveSync(item, revokedVersions)?.version
+      try {
+        const latest = await this.packageStore.fetchLatestCompatibleVersion(item, {
+          ...this.metadataOptions(),
+          revokedVersions,
+        })
         if (!latest) {
           return {
             implementation_id: item.implementation_id,
@@ -221,7 +297,10 @@ export class ChannelManager {
         }
       }
     }))
-    return { items }
+    return {
+      items,
+      ...(registryRefreshError ? { registry_refresh_error: registryRefreshError } : {}),
+    }
   }
 
   /** 升级已安装的官方插件至同兼容线最高稳定版；运行中实例重启失败时自动回滚至上一版本。 */
@@ -229,17 +308,22 @@ export class ChannelManager {
     id: string,
     hooks?: { onReload?: (implementation: ChannelImplementation) => Promise<void> },
   ): Promise<ChannelPluginUpgradeResult> {
-    const item = this.catalogItem(id)
+    const catalog = this.effectiveCatalog()
+    const item = this.catalogItem(id, catalog)
+    const revokedVersions = catalog.revokedVersions[item.package_name]
     this.assertNoPluginOpConflict(id)
     this.activePluginOps.add(id)
     try {
       const current = this.getImplementation(id)
-      const activeBefore = this.packageStore.resolveActiveSync(item)
+      const activeBefore = this.packageStore.resolveActiveSync(item, revokedVersions)
       if (!current || !activeBefore) throw new RpcError('CHANNEL_NOT_INSTALLED', '请先在模块页安装此 Channel 插件')
 
       let latest: string | undefined
       try {
-        latest = await this.packageStore.fetchLatestCompatibleVersion(item, this.metadataOptions())
+        latest = await this.packageStore.fetchLatestCompatibleVersion(item, {
+          ...this.metadataOptions(),
+          revokedVersions,
+        })
       } catch {
         throw new RpcError('CHANNEL_UPGRADE_FAILED', '检查更新失败，请检查国内 npm 源及网络后重试；原有版本已保留。')
       }
@@ -279,21 +363,26 @@ export class ChannelManager {
     }
   }
 
-  /** 将已安装的官方插件人工回滚到上一已保留的兼容版本。 */
+  /** 将已安装的官方插件人工回滚到上一已保留的兼容未吊销版本。 */
   async rollbackPlugin(
     id: string,
     hooks?: { onReload?: (implementation: ChannelImplementation) => Promise<void> },
   ): Promise<ChannelPluginUpgradeResult> {
-    const item = this.catalogItem(id)
+    const catalog = this.effectiveCatalog()
+    const item = this.catalogItem(id, catalog)
+    const revokedVersions = catalog.revokedVersions[item.package_name]
     this.assertNoPluginOpConflict(id)
     this.activePluginOps.add(id)
     try {
       const current = this.getImplementation(id)
-      const active = this.packageStore.resolveActiveSync(item)
+      const active = this.packageStore.resolveActiveSync(item, revokedVersions)
       if (!current || !active || !active.rollback_available || !active.previous_version) {
         throw new RpcError('CHANNEL_ROLLBACK_UNAVAILABLE', '当前没有可用的上一版本可回滚')
       }
       const previousVersion = active.previous_version
+      if (revokedVersions?.includes(previousVersion)) {
+        throw new RpcError('CHANNEL_ROLLBACK_UNAVAILABLE', '上一版本已被安全吊销，无法回滚')
+      }
       const previousDirectory = this.packageStore.installedSync({ name: item.package_name, version: previousVersion })
       if (!previousDirectory) {
         throw new RpcError('CHANNEL_ROLLBACK_UNAVAILABLE', '上一版本目录缺失或未通过完整性校验，无法回滚')
@@ -339,8 +428,9 @@ export class ChannelManager {
     items: ChannelImplementation[]
     pagination: { page: number; page_size: number; total_items: number; total_pages: number }
   } {
-    let items = CHANNEL_CATALOG.flatMap(item => {
-      const installed = this.getImplementation(item.implementation_id)
+    const catalog = this.effectiveCatalog()
+    let items = catalog.items.flatMap(item => {
+      const installed = this.getImplementation(item.implementation_id, catalog)
       return installed ? [installed] : []
     })
 
@@ -363,10 +453,10 @@ export class ChannelManager {
     }
   }
 
-  getImplementation(id: string): ChannelImplementation | undefined {
-    const item = CHANNEL_CATALOG.find(entry => entry.implementation_id === id)
+  getImplementation(id: string, catalog = this.effectiveCatalog()): ChannelImplementation | undefined {
+    const item = catalog.items.find(entry => entry.implementation_id === id)
     if (!item) return undefined
-    const active = this.packageStore.resolveActiveSync(item)
+    const active = this.packageStore.resolveActiveSync(item, catalog.revokedVersions[item.package_name])
     if (!active) return undefined
     return this.readImplementationFromPackage(item, active.version, active.directory)
   }
@@ -732,8 +822,7 @@ export class ChannelManager {
    */
   async saveLocalConfig(instanceId: string, config: Record<string, string>): Promise<void> {
     const configPath = path.join(this.configsDir, `${instanceId}.json`)
-    const mode = this.instances.get(instanceId)?.implementation_id === 'channel-slack' ? 0o600 : undefined
-    await this.atomicWriteFile(configPath, JSON.stringify(config, null, 2), mode)
+    await this.atomicWriteFile(configPath, JSON.stringify(config, null, 2), 0o600)
   }
 
   async updateInstance(params: UpdateChannelInstanceParams): Promise<ChannelInstance> {
@@ -813,16 +902,58 @@ export class ChannelManager {
   }
 
   async updateConfig(params: UpdateChannelConfigParams): Promise<{ config: ChannelConfig; requires_restart: boolean }> {
-    if (this.instances.get(params.instance_id)?.implementation_id === 'channel-wechat') {
-      const update = this.wechatConfigUpdates.then(() => this.applyConfig(params))
-      this.wechatConfigUpdates = update.catch(() => {})
-      return update
-    }
-    if (this.instances.get(params.instance_id)?.implementation_id !== 'channel-slack') return this.applyConfig(params)
-    // Serialize Slack RPC + bootstrap mirror so concurrent saves cannot restore an older env on restart.
-    const update = this.slackConfigUpdates.then(() => this.applyConfig(params))
-    this.slackConfigUpdates = update.catch(() => {})
+    const previous = this.instanceConfigUpdates.get(params.instance_id) ?? Promise.resolve()
+    const update = previous.then(() => this.applyConfig(params))
+    const settled = update.catch(() => {})
+    this.instanceConfigUpdates.set(params.instance_id, settled)
+    void settled.finally(() => {
+      if (this.instanceConfigUpdates.get(params.instance_id) === settled) {
+        this.instanceConfigUpdates.delete(params.instance_id)
+      }
+    })
     return update
+  }
+
+  private async syncRuntimeConfigToLocal(
+    instance: ChannelInstance,
+    params: UpdateChannelConfigParams,
+    resultConfig: ChannelConfig,
+  ): Promise<void> {
+    const impl = this.getImplementation(instance.implementation_id)
+    const properties = impl?.config_schema && typeof impl.config_schema === 'object'
+      ? (impl.config_schema as { properties?: Record<string, unknown> }).properties
+      : undefined
+    if (!properties || typeof properties !== 'object') return
+
+    const local = (await this.loadLocalConfig(params.instance_id)) ?? {}
+    let changed = false
+    for (const [envKey, rawProp] of Object.entries(properties)) {
+      if (!rawProp || typeof rawProp !== 'object') continue
+      const prop = rawProp as { 'x-runtime-path'?: unknown; format?: unknown }
+      const runtimePath = prop['x-runtime-path']
+      if (typeof runtimePath !== 'string' || !runtimePath.trim()) continue
+
+      if (prop.format === 'password') {
+        const raw = getNestedProperty(params.config, runtimePath)
+        if (typeof raw === 'string' && raw !== '***' && local[envKey] !== raw) {
+          local[envKey] = raw
+          changed = true
+        }
+        continue
+      }
+
+      const resolved = getNestedProperty(resultConfig, runtimePath)
+      if (typeof resolved === 'string' || typeof resolved === 'number' || typeof resolved === 'boolean') {
+        const next = String(resolved)
+        if (local[envKey] !== next) {
+          local[envKey] = next
+          changed = true
+        }
+      }
+    }
+    if (changed) {
+      await this.saveLocalConfig(params.instance_id, local)
+    }
   }
 
   private async applyConfig(params: UpdateChannelConfigParams): Promise<{ config: ChannelConfig; requires_restart: boolean }> {
@@ -848,8 +979,7 @@ export class ChannelManager {
       const local = (await this.loadLocalConfig(params.instance_id)) ?? {}
       local.WECHAT_ONLY_RESPOND_TO_MENTIONS = String(value)
       await this.saveLocalConfig(params.instance_id, local)
-    }
-    if (instance.implementation_id === 'channel-slack') {
+    } else if (instance.implementation_id === 'channel-slack') {
       // Slack persists before applying; keep Admin's stopped-instance form and restart env in sync.
       const local = (await this.loadLocalConfig(params.instance_id)) ?? {}
       if (!result.config.group || !result.config.cache) throw new Error('Slack returned incomplete persisted config')
@@ -861,6 +991,8 @@ export class ChannelManager {
         if (value && value !== '***') local[env] = value
       }
       await this.saveLocalConfig(params.instance_id, local)
+    } else if (instance.implementation_id !== 'channel-wechat') {
+      await this.syncRuntimeConfigToLocal(instance, params, result.config)
     }
     return result
   }
@@ -901,8 +1033,9 @@ export class ChannelManager {
    * 对 auto_start: true 的实例额外调用 startModule。
    */
   async registerBuiltinInstanceDefinitions(): Promise<ChannelInstance[]> {
+    const catalog = this.effectiveCatalog()
     const instances = Array.from(this.instances.values()).filter(instance =>
-      CHANNEL_CATALOG.some(item => item.implementation_id === instance.implementation_id))
+      catalog.items.some(item => item.implementation_id === instance.implementation_id))
 
     if (instances.length === 0) {
       return []
