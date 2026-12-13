@@ -24,17 +24,15 @@ const DISPATCH_TOOLS = new Set(['spawn_worker', 'send_to_worker'])
 /** 同一派工方案（批次内容指纹）被语义拒绝上限；仅计 revise/uncertain。 */
 const MAX_REJECTS_PER_BATCH = 2
 /** 同一派工目标连续被语义拒绝上限；任一涉及该目标的 allow 清零。 */
-const MAX_CONSECUTIVE_REJECTS_PER_TARGET = 3
-/** 会话级纯语义拒绝安全阀；新直接人类输入到来时清零。 */
-const MAX_SEMANTIC_REJECTS_PER_SESSION = 8
+const MAX_CONSECUTIVE_REJECTS_PER_TARGET = 5
 /** 近期已结算记录环缓冲区上限（仅用于 cancel_pending_delegation 状态精确反馈）。 */
 const MAX_RECENT_SETTLED = 32
 const MAX_SILENT_RECEIPTS = 16
 
 const fingerprint = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 
-/** 派工复核门关闭原因（优先级：semantic_reject_limit > repeat_batch > target_stalled）。 */
-export type GateClosedReason = 'repeat_batch' | 'target_stalled' | 'semantic_reject_limit'
+/** 派工复核门关闭原因（优先级：repeat_batch > target_stalled）。 */
+export type GateClosedReason = 'repeat_batch' | 'target_stalled'
 
 /** 跨异步回合共享的派工复核门控函数。 */
 export type DelegationReviewGate = (context: ToolBatchContext) => Promise<ReadonlyArray<ToolDefinition>>
@@ -111,6 +109,7 @@ export interface DelegationReviewWakePayload {
   readonly outcome: Exclude<DelegationReviewOutcome, 'allow' | 'cancelled'>
   readonly reviewStatus: 'passed' | 'failed_open' | 'rejected' | 'gate_closed' | 'interrupted'
   readonly closedReason?: GateClosedReason
+  readonly unlock?: { readonly requires_human_input: true }
   readonly reviewError?: string
   readonly issues?: ReadonlyArray<ReviewIssue>
   readonly calls: ReadonlyArray<PendingDelegationCallSummary | SettledDelegationDispatchResult>
@@ -238,16 +237,13 @@ function buildDeferredInstruction(params: {
   readonly hasOpenTargetsInBatch: boolean
 }): string {
   const { closedReason, verdict, hasOpenTargetsInBatch } = params
-  if (closedReason === 'semantic_reject_limit') {
-    return '本会话累计语义拒绝已达上限，复核门已关闭。停止重试派工，保留当前结果并直接向用户报告未解决的需求分歧。'
-  }
   if (closedReason === 'repeat_batch') {
-    return `该派工方案已被拒绝 ${MAX_REJECTS_PER_BATCH} 次，复核门已关闭。停止重试该方案，保留结果并直接向用户报告未解决的需求分歧。`
+    return `该完全相同的派工方案已被语义复核拒绝 ${MAX_REJECTS_PER_BATCH} 次，不再重复提交且不会自动恢复（需用户新消息确认后才可重用原方案）。请针对上述具体问题实质修订后重派；若无法自行消除，请保留当前结果并向用户说清卡点，请用户确认派工方案。`
   }
   if (closedReason === 'target_stalled') {
     return hasOpenTargetsInBatch
-      ? '该派工目标已连续多次未通过复核，该目标复核门已关闭。停止继续向该目标派工，直接向用户报告未解决的分歧；同批其它未关闭目标可拆出独立派发。'
-      : '该派工目标已连续多次未通过复核，该目标复核门已关闭。停止继续向该目标派工，保留结果并直接向用户报告未解决的需求分歧。'
+      ? `该派工目标已连续 ${MAX_CONSECUTIVE_REJECTS_PER_TARGET} 次未通过派工复核，当前目标已暂停且不会自动恢复（需用户新消息确认后解除）。请停止继续向该目标派工，也不要另开新执行器（spawn_worker）接替同一任务绕过暂停，保留当前结果并向用户说清这项任务反复卡在哪个具体问题上，请用户确认派工方案；同批其它未暂停的无关目标可拆出独立派发。`
+      : `该派工目标已连续 ${MAX_CONSECUTIVE_REJECTS_PER_TARGET} 次未通过派工复核，当前目标已暂停且不会自动恢复（需用户新消息确认后解除）。请停止继续向该目标派工，也不要另开新执行器（spawn_worker）接替同一任务绕过暂停；保留当前结果，直接向用户说清这项任务反复卡在哪个具体问题上，请用户确认派工方案。其它无关任务仍可照常推进。`
   }
   if (verdict?.verdict === 'uncertain') {
     return '复核发现需由用户裁决的歧义，本次未派工；不要自行猜测重派，直接向用户确认。'
@@ -261,8 +257,12 @@ export class DelegationCircuitBreaker {
   private readonly lastBatchIssues = new Map<string, { readonly callIds: ReadonlyArray<string>; readonly issues: ReadonlyArray<ReviewIssue> }>()
   private readonly targetConsecutiveRejects = new Map<string, number>()
   private readonly lastTargetIssues = new Map<string, ReadonlyArray<ReviewIssue>>()
-  private semanticRejects = 0
-  private lastSemanticIssues: ReadonlyArray<ReviewIssue> = []
+  /** 按目标维护单调递增拒绝代次，防止并发在途与跨 reset 迟到响应重复扣分。 */
+  private readonly targetRejectEpoch = new Map<string, number>()
+
+  snapshotTargetEpochs(batchTargets: ReadonlyArray<{ readonly target: string }>): ReadonlyMap<string, number> {
+    return new Map(batchTargets.map(item => [item.target, this.targetRejectEpoch.get(item.target) ?? 0]))
+  }
 
   checkPreClosed(
     batchKey: string,
@@ -272,30 +272,26 @@ export class DelegationCircuitBreaker {
     const stalledTargets = [...new Set(
       batchTargets.filter(item => (this.targetConsecutiveRejects.get(item.target) ?? 0) >= MAX_CONSECUTIVE_REJECTS_PER_TARGET).map(item => item.target),
     )]
-    const closedReason: GateClosedReason | undefined = this.semanticRejects >= MAX_SEMANTIC_REJECTS_PER_SESSION
-      ? 'semantic_reject_limit'
-      : (this.batchRejects.get(batchKey) ?? 0) >= MAX_REJECTS_PER_BATCH
-        ? 'repeat_batch'
-        : stalledTargets.length > 0
-          ? 'target_stalled'
-          : undefined
+    const closedReason: GateClosedReason | undefined = (this.batchRejects.get(batchKey) ?? 0) >= MAX_REJECTS_PER_BATCH
+      ? 'repeat_batch'
+      : stalledTargets.length > 0
+        ? 'target_stalled'
+        : undefined
     if (!closedReason) return undefined
-    const issues = closedReason === 'semantic_reject_limit'
-      ? rebindIssues(this.lastSemanticIssues, allCallIds, '本会话累计语义拒绝已达上限', '本会话累计语义拒绝已达上限，复核门已关闭。')
-      : closedReason === 'repeat_batch'
-        ? rebindIssues(
-            this.lastBatchIssues.get(batchKey)?.issues ?? [],
-            allCallIds,
-            `同一派工方案已被拒绝 ${MAX_REJECTS_PER_BATCH} 次`,
-            '复核门已关闭。',
-            this.lastBatchIssues.get(batchKey)?.callIds,
-          )
-        : stalledTargets.flatMap(target => rebindIssues(
-            this.lastTargetIssues.get(target) ?? [],
-            batchTargets.filter(item => item.target === target).map(item => item.call.id),
-            `派工目标 ${target} 已连续未通过复核`,
-            '该派工目标已关闭，复核门已关闭。',
-          ))
+    const issues = closedReason === 'repeat_batch'
+      ? rebindIssues(
+          this.lastBatchIssues.get(batchKey)?.issues ?? [],
+          allCallIds,
+          `同一派工方案已被拒绝 ${MAX_REJECTS_PER_BATCH} 次`,
+          '该派工方案已暂停。',
+          this.lastBatchIssues.get(batchKey)?.callIds,
+        )
+      : stalledTargets.flatMap(target => rebindIssues(
+          this.lastTargetIssues.get(target) ?? [],
+          batchTargets.filter(item => item.target === target).map(item => item.call.id),
+          `派工目标 ${target} 已连续未通过复核`,
+          '该派工目标已暂停。',
+        ))
     const hasOpenTargetsInBatch = batchTargets.some(item => (this.targetConsecutiveRejects.get(item.target) ?? 0) < MAX_CONSECUTIVE_REJECTS_PER_TARGET)
     return { closedReason, issues, hasOpenTargetsInBatch }
   }
@@ -312,27 +308,32 @@ export class DelegationCircuitBreaker {
     batchTargets: ReadonlyArray<{ readonly call: ToolBatchContext['calls'][number]; readonly target: string }>,
     allCallIds: ReadonlyArray<string>,
     verdict: ReviewVerdict,
+    submittedTargetEpochs?: ReadonlyMap<string, number>,
   ): { readonly closedReason?: GateClosedReason; readonly hasOpenTargetsInBatch: boolean } {
     this.batchRejects.set(batchKey, (this.batchRejects.get(batchKey) ?? 0) + 1)
     this.lastBatchIssues.set(batchKey, { callIds: allCallIds, issues: verdict.issues })
-    this.semanticRejects++
-    this.lastSemanticIssues = verdict.issues
 
     const attributedIds = new Set(verdict.issues.flatMap(issue => issue.call_ids))
     const attributedTargets = new Set(batchTargets.filter(item => attributedIds.has(item.call.id)).map(item => item.target))
     let anyTargetStalled = false
     for (const target of attributedTargets) {
-      const next = (this.targetConsecutiveRejects.get(target) ?? 0) + 1
-      this.targetConsecutiveRejects.set(target, next)
-      const targetCallIds = new Set(batchTargets.filter(item => item.target === target).map(item => item.call.id))
-      this.lastTargetIssues.set(target, verdict.issues.filter(issue => issue.call_ids.some(id => targetCallIds.has(id))))
+      const currentCount = this.targetConsecutiveRejects.get(target) ?? 0
+      const currentEpoch = this.targetRejectEpoch.get(target) ?? 0
+      const submittedEpoch = submittedTargetEpochs?.get(target) ?? currentEpoch
+      const isCurrentWave = submittedEpoch === currentEpoch
+      let next = currentCount
+      if (isCurrentWave) {
+        next = currentCount + 1
+        this.targetConsecutiveRejects.set(target, next)
+        this.targetRejectEpoch.set(target, currentEpoch + 1)
+      }
+      if (isCurrentWave || !this.lastTargetIssues.has(target)) {
+        const targetCallIds = new Set(batchTargets.filter(item => item.target === target).map(item => item.call.id))
+        this.lastTargetIssues.set(target, verdict.issues.filter(issue => issue.call_ids.some(id => targetCallIds.has(id))))
+      }
       if (next >= MAX_CONSECUTIVE_REJECTS_PER_TARGET) anyTargetStalled = true
     }
-    const closedReason: GateClosedReason | undefined = this.semanticRejects >= MAX_SEMANTIC_REJECTS_PER_SESSION
-      ? 'semantic_reject_limit'
-      : anyTargetStalled
-        ? 'target_stalled'
-        : undefined
+    const closedReason: GateClosedReason | undefined = anyTargetStalled ? 'target_stalled' : undefined
     const hasOpenTargetsInBatch = batchTargets.some(item => (this.targetConsecutiveRejects.get(item.target) ?? 0) < MAX_CONSECUTIVE_REJECTS_PER_TARGET)
     return { closedReason, hasOpenTargetsInBatch }
   }
@@ -342,8 +343,6 @@ export class DelegationCircuitBreaker {
     this.lastBatchIssues.clear()
     this.targetConsecutiveRejects.clear()
     this.lastTargetIssues.clear()
-    this.semanticRejects = 0
-    this.lastSemanticIssues = []
   }
 }
 
@@ -616,7 +615,7 @@ export class DelegationReviewCoordinator {
                 status: 'gate_closed',
                 closed_reason: preClosed.closedReason,
                 dispatched: false,
-                batch_deferred: true,
+                unlock: { requires_human_input: true },
                 affected_call_ids: ids,
                 issues: preClosed.issues.filter(item => item.call_ids.some(id => ids.includes(id))),
                 other_call_issues: preClosed.issues.filter(item => !item.call_ids.some(id => ids.includes(id))),
@@ -645,6 +644,7 @@ export class DelegationReviewCoordinator {
 
       const submitOnce = (): Promise<void> => {
         if (submitPromise) return submitPromise
+        const submittedTargetEpochs = breaker.snapshotTargetEpochs(batchTargets)
         submitPromise = (async () => {
           if (this.disposed) return
           const createdAt = (this.options.now?.() ?? new Date()).toISOString()
@@ -688,6 +688,7 @@ export class DelegationReviewCoordinator {
             allCallIds,
             batchKey,
             batchTargets,
+            submittedTargetEpochs,
             deferredCalls,
             capturedWorkerContext,
             record,
@@ -753,11 +754,12 @@ export class DelegationReviewCoordinator {
     readonly allCallIds: string[]
     readonly batchKey: string
     readonly batchTargets: ReadonlyArray<{ readonly call: ToolBatchContext['calls'][number]; readonly target: string }>
+    readonly submittedTargetEpochs: ReadonlyMap<string, number>
     readonly deferredCalls: ReadonlyArray<DeferredDispatchCall>
     readonly capturedWorkerContext: WorkerToolsContext | undefined
     readonly record: PendingDelegationRecord
   }): Promise<void> {
-    const { job, context, snapshot, snapshotSha256, allCallIds, batchKey, batchTargets, deferredCalls, capturedWorkerContext, record } = params
+    const { job, context, snapshot, snapshotSha256, allCallIds, batchKey, batchTargets, submittedTargetEpochs, deferredCalls, capturedWorkerContext, record } = params
     const key = job.key
     const startedAtMs = Date.now()
     const requestEvents: LLMRequestEvent[] = []
@@ -941,6 +943,7 @@ export class DelegationReviewCoordinator {
       batchTargets,
       allCallIds,
       semanticVerdict,
+      submittedTargetEpochs,
     )
     await this.options.store?.removePendingDelegation(key, job.reviewId)
     this.recordSettledState(key, job.reviewId, 'completed')
@@ -979,7 +982,7 @@ export class DelegationReviewCoordinator {
       reviewId: job.reviewId,
       outcome,
       reviewStatus: closedReason ? 'gate_closed' : 'rejected',
-      ...(closedReason ? { closedReason } : {}),
+      ...(closedReason ? { closedReason, unlock: { requires_human_input: true } } : {}),
       issues: semanticVerdict.issues,
       calls: job.calls,
       instruction,

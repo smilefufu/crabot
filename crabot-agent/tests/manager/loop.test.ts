@@ -3769,13 +3769,19 @@ describe('ManagerLoop', () => {
       expect(JSON.stringify(calls[2].messages)).not.toContain('[系统复核]')
     })
 
-    it('continuation 共享主 attempt 派工复核熔断计数：同目标第 3 次拒绝触发 target_stalled', async () => {
+    it('continuation 共享主 attempt 派工复核熔断计数：同目标第 5 次拒绝触发 target_stalled', async () => {
       const reviseOf = (id: string, impact: string) => JSON.stringify({
         verdict: 'revise',
         issues: [{ call_ids: [id], source_quote: '必须核实', handoff_quote: '跳过', impact }],
       })
       const { adapter, calls, reviewCalls, queue } = makeAdapter({
-        reviewQueue: [reviseOf('sw-1', '缺口1'), reviseOf('sw-2', '缺口2'), reviseOf('sw-3', '缺口3')],
+        reviewQueue: [
+          reviseOf('sw-1', '缺口1'),
+          reviseOf('sw-2', '缺口2'),
+          reviseOf('sw-3', '缺口3'),
+          reviseOf('sw-4', '缺口4'),
+          reviseOf('sw-5', '缺口5'),
+        ],
       })
       const reviewObservations: Array<{ closed_reason?: string }> = []
       const { traceWriter } = traceRecorder()
@@ -3787,19 +3793,30 @@ describe('ManagerLoop', () => {
       })
       let loop!: ManagerLoop
       let sent = 0
+      const serialReviewAdapter: LLMAdapter = {
+        ...adapter,
+        async *stream(params) {
+          if (params.systemPrompt !== DELEGATION_REVIEW_PROMPT) {
+            await loop.waitForPendingDelegations()
+          }
+          yield* adapter.stream(params)
+        },
+      }
       queue.push(
         { toolCalls: [{ name: 'send_to_worker', id: 'sw-1', input: { worker_id: 'w-shared', text: 'v1' } }], stopReason: 'tool_use' },
         { toolCalls: [{ name: 'send_to_worker', id: 'sw-2', input: { worker_id: 'w-shared', text: 'v2' } }], stopReason: 'tool_use' },
-        { toolCalls: [{ name: 'send_message', id: 'send-1', input: { post_send_action: 'spawn_worker' } }], stopReason: 'tool_use' },
-        // maxTurns=3 触发 continuation（[系统复核]），continuation 内同目标第 3 次（触发 target_stalled）与第 4 次（零 LLM 短路）
         { toolCalls: [{ name: 'send_to_worker', id: 'sw-3', input: { worker_id: 'w-shared', text: 'v3' } }], stopReason: 'tool_use' },
         { toolCalls: [{ name: 'send_to_worker', id: 'sw-4', input: { worker_id: 'w-shared', text: 'v4' } }], stopReason: 'tool_use' },
-        { text: '已向用户报告分歧', stopReason: 'end_turn' },
+        { toolCalls: [{ name: 'send_message', id: 'send-1', input: { post_send_action: 'spawn_worker' } }], stopReason: 'tool_use' },
+        // maxTurns=5 触发 continuation（[系统复核]），continuation 内同目标第 5 次（触发 target_stalled）与第 6 次（零 LLM 短路）
+        { toolCalls: [{ name: 'send_to_worker', id: 'sw-5', input: { worker_id: 'w-shared', text: 'v5' } }], stopReason: 'tool_use' },
+        { toolCalls: [{ name: 'send_to_worker', id: 'sw-6', input: { worker_id: 'w-shared', text: 'v6' } }], stopReason: 'tool_use' },
+        { text: '已向用户说明卡点并请确认派工方案', stopReason: 'end_turn' },
       )
       loop = new ManagerLoop(baseDeps({
         store,
-        adapter,
-        maxTurns: 3,
+        adapter: serialReviewAdapter,
+        maxTurns: 5,
         traceWriter,
         toolFace: () => [
           defineTool({
@@ -3823,11 +3840,33 @@ describe('ManagerLoop', () => {
 
       expect(result.outcome).toBe('completed')
       expect(sent).toBe(0)
-      expect(reviewCalls).toHaveLength(3)
-      expect(JSON.stringify(calls[3].messages)).toContain('[系统复核]')
-      expect(reviewObservations.map(o => o.closed_reason)).toEqual([undefined, undefined, 'target_stalled', 'target_stalled'])
-      expect(JSON.stringify(calls[5].messages)).toContain('target_stalled')
-      expect(JSON.stringify(calls[5].messages)).toContain('缺口3')
+      expect(reviewCalls).toHaveLength(5)
+      expect(JSON.stringify(calls[5].messages)).toContain('[系统复核]')
+      expect(reviewObservations.map(o => o.closed_reason)).toEqual([undefined, undefined, undefined, undefined, 'target_stalled', 'target_stalled'])
+      let sw6Content: string | undefined
+      for (const msg of calls[7].messages) {
+        if ('toolResults' in msg) {
+          const hit = msg.toolResults.find((item) => item.tool_use_id === 'sw-6')
+          if (hit) sw6Content = hit.content
+        }
+      }
+      expect(sw6Content).toBeTruthy()
+      const shortCircuit = JSON.parse(sw6Content!.replace(/^\[[^\]]+\]\n/, '')) as {
+        status: string
+        closed_reason: string
+        dispatched: boolean
+        unlock: { requires_human_input: boolean }
+        issues: Array<{ impact: string }>
+      }
+      expect(shortCircuit).toMatchObject({
+        status: 'gate_closed',
+        closed_reason: 'target_stalled',
+        dispatched: false,
+        unlock: { requires_human_input: true },
+      })
+      expect('batch_deferred' in shortCircuit).toBe(false)
+      expect(shortCircuit.issues[0].impact).toBe('缺口5')
+      expect(JSON.stringify(calls[7].messages)).not.toContain('batch_deferred')
     })
   })
 
@@ -4783,11 +4822,92 @@ describe('ManagerLoop 入站图片视觉注入', () => {
       await loop.waitForPendingDelegations()
       expect(spawned).toEqual(['w-async-1'])
 
-      // allow + 派发成功静默结算，在下次唤醒附带轻量回执
+      // allow + 派发成功静默结算，在下次唤醒附带轻量回执（无在途时不附带在途清单）
       await loop.wakeUp(workerEventWake('w-other'))
-      const msg3 = JSON.stringify(calls[3].messages)
+      const last = calls[3].messages.at(-1)
+      const msg3 = last && 'content' in last && typeof last.content === 'string' ? last.content : ''
       expect(msg3).toContain('[后台派工已静默送达回执]')
       expect(msg3).toContain('w-async-1')
+      expect(msg3).not.toContain('[在途后台派工复核]')
+      loop.dispose()
+    })
+
+    it('非人类 worker_event 唤醒存在在途复核时附带在途清单，瞬态任务板系统提示不追加尾部，gate_closed 唤醒携带 unlock', async () => {
+      let releaseReview!: () => void
+      const reviewGate = new Promise<void>(resolve => { releaseReview = resolve })
+      const { adapter, calls, queue } = makeAdapter()
+      const slowReviewAdapter: LLMAdapter = {
+        ...adapter,
+        async *stream(params) {
+          if (params.systemPrompt === DELEGATION_REVIEW_PROMPT) {
+            await reviewGate
+            yield* chunksFromContent([{ type: 'text', text: '{"verdict":"allow","issues":[]}' }], 'end_turn')
+            return
+          }
+          yield* adapter.stream(params)
+        },
+      }
+      queue.push(
+        { toolCalls: [{ name: 'spawn_worker', id: 'sp-in-flight', input: { title: '在途检查', prompt: '执行核查' } }], stopReason: 'tool_use' },
+        { text: '已提交复核。', stopReason: 'end_turn' },
+        { text: '收到进度，先不重复派。', stopReason: 'end_turn' },
+        { text: '已核对任务板。', stopReason: 'end_turn' },
+        { text: '已自省任务板。', stopReason: 'end_turn' },
+        { text: '已收到关闸唤醒。', stopReason: 'end_turn' },
+      )
+      const loop = new ManagerLoop(baseDeps({
+        store,
+        adapter: slowReviewAdapter,
+        hasPendingReply: () => false,
+        toolFace: () => [defineTool({
+          name: 'spawn_worker',
+          description: 'spawn',
+          inputSchema: { type: 'object', properties: {} },
+          call: async () => ({ output: JSON.stringify({ worker_id: 'w-inflight', status: 'spawned' }) }),
+        })],
+      }))
+
+      await loop.wakeUp(timed({ kind: 'human_messages', messages: [makeChannelMessage('启动核查')] }))
+
+      const lastText = (call: LLMStreamParams): string => {
+        const lastMsg = call.messages.at(-1)
+        return lastMsg && 'content' in lastMsg && typeof lastMsg.content === 'string' ? lastMsg.content : ''
+      }
+
+      // 1) worker_event 唤醒存在在途复核时，尾部附带 [在途后台派工复核] 与通用提示语
+      await loop.wakeUp(workerEventWake('w-existing'))
+      const workerMsg = lastText(calls[2])
+      expect(workerMsg).toContain('[在途后台派工复核]')
+      expect(workerMsg).toContain('在途检查')
+      expect(workerMsg).toContain('新消息或新进展')
+
+      // 2) workboard_admin_update 与 workboard_idle_review 保留系统提示不附带在途清单
+      await loop.wakeUp(timed({ kind: 'workboard_admin_update', noticeRevision: 1 }))
+      expect(lastText(calls[3])).not.toBe('')
+      expect(lastText(calls[3])).not.toContain('[在途后台派工复核]')
+      await loop.wakeUp(timed({ kind: 'workboard_idle_review' }))
+      expect(lastText(calls[4])).not.toBe('')
+      expect(lastText(calls[4])).not.toContain('[在途后台派工复核]')
+
+      releaseReview()
+      await loop.waitForPendingDelegations()
+
+      // 3) 异步 gate_closed 唤醒包含 unlock: { requires_human_input: true }
+      await loop.wakeUp(timed({
+        kind: 'delegation_review_result',
+        payload: {
+          reviewId: 'rev-closed',
+          outcome: 'gate_closed',
+          reviewStatus: 'gate_closed',
+          closedReason: 'target_stalled',
+          unlock: { requires_human_input: true },
+          calls: [{ name: 'send_to_worker', target: 'worker:w-1', summary: 'v5' }],
+          instruction: '当前目标已暂停且不会自动恢复。',
+        },
+      }))
+      const wakeMsg = lastText(calls[5])
+      expect(wakeMsg).toContain('[后台派工复核结果]')
+      expect(wakeMsg).toContain('"unlock":{"requires_human_input":true}')
       loop.dispose()
     })
 

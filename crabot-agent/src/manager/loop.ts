@@ -1071,11 +1071,9 @@ export class ManagerLoop {
       return ''
     }
     const sections: string[] = []
-    if (isHumanWake(envelope.wake)) {
-      const inFlight = coordinator.listInFlight(this.deps.key)
-      if (inFlight.length > 0) {
-        sections.push(formatInFlightDelegationsTail(inFlight))
-      }
+    const inFlight = coordinator.listInFlight(this.deps.key)
+    if (inFlight.length > 0) {
+      sections.push(formatInFlightDelegationsTail(inFlight))
     }
     const receipts = coordinator.takeSilentReceipts(this.deps.key)
     if (receipts.length > 0) {
@@ -3668,7 +3666,7 @@ function renderWorkerEvent(event: HarnessEvent): string {
 function formatInFlightDelegationsTail(inFlight: ReadonlyArray<PendingDelegationSnapshot>): string {
   return [
     '[在途后台派工复核]',
-    '以下派工仍在后台复核或即将派发（系统不会因新人类消息自动中止它们）。若新消息使某项不再需要，仅对尚处于 reviewing 阶段的条目可调用 cancel_pending_delegation(review_id, reason) 取消：',
+    '以下派工仍在后台复核或即将派发（系统不会因新消息或新进展自动中止它们）。若新消息或新进展使某项不再需要，或需合并修订避免对同目标重复派工，仅对尚处于 reviewing 阶段的条目可调用 cancel_pending_delegation(review_id, reason) 取消：',
     JSON.stringify(inFlight.map((item) => ({
       review_id: item.review_id,
       phase: item.phase,
@@ -3707,6 +3705,7 @@ function formatDelegationReviewResultWake(payload: DelegationReviewWakePayload):
       outcome: payload.outcome,
       review_status: payload.reviewStatus,
       ...(payload.closedReason ? { closed_reason: payload.closedReason } : {}),
+      ...(payload.unlock ? { unlock: payload.unlock } : {}),
       ...(payload.reviewError ? { review_error: payload.reviewError } : {}),
       ...(payload.interruptedPhase ? { interrupted_phase: payload.interruptedPhase } : {}),
       ...(payload.issues ? { issues: payload.issues } : {}),
