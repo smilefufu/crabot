@@ -14,6 +14,7 @@ import { OpenSandboxCreationJournal, sameOpenSandboxCreationBinding, validOpenSa
 import { ExecutionOpenSandboxClient } from './execution-opensandbox-client.js'
 import { ExecutionBridgeClient } from './execution-bridge-client.js'
 import { controlErrorCode, controlUuid, ExecutionControlError } from './execution-control-protocol.js'
+import { ExecutionDomainDeletionSource } from './execution-domain-deletion-source.js'
 import type { DomainRetirementQualification } from './execution-domain-retirement-files.js'
 
 export interface PreparedOpenSandboxResources {
@@ -28,7 +29,7 @@ export interface PreparedOpenSandboxResources {
 export interface OpenSandboxResources {
   prepare(context:ExecutionControlContext,request:ExecutionControlCreateRequest):Promise<PreparedOpenSandboxResources>
   inspect(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan,containers:ReadonlyArray<unknown>):Promise<ExecutionDomainEvidence>
-  verifySandboxObjects(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<void>
+  verifySandboxObjects(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<unknown[]>
   inspectPreparation(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<ExecutionDomainEvidence>
   disposePreparation(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan,verifiedRollbackSandboxId?:string):Promise<void>
   bridgeSocket(record:ExecutionDomainRecord):string
@@ -43,7 +44,7 @@ export interface OpenSandboxResources {
 }
 interface Creation {active:boolean;owned:boolean;attempted:boolean;settled:boolean;preparationSettled():boolean}
 type StopStage='verify_plan'|'observe_creation'|'observe_preparation'|'reconcile_slot'|'dispose_preparation'
-  |'verify_created_sandbox'|'delete_sandbox'|'observe_exit'|'dispose_volumes'|'reclaim_slot'|'retire_slot'
+  |'verify_created_sandbox'|'persist_deletion_source'|'delete_sandbox'|'observe_exit'|'dispose_volumes'|'reclaim_slot'|'retire_slot'
 
 function reportDomainDiagnostic(record:ExecutionDomainRecord,stage:StopStage|'prepare_resources',error?:unknown):void {
   const code=error instanceof ExecutionControlError&&controlErrorCode(error.code)?error.code:'OUTCOME_UNKNOWN'
@@ -53,6 +54,7 @@ function reportDomainDiagnostic(record:ExecutionDomainRecord,stage:StopStage|'pr
     &&Object.getOwnPropertyDescriptor(error,'cause')?.value==='ECONNREFUSED'
   const hint=connectionRefused?'管理连接被拒绝（ECONNREFUSED）。服务可能仍在准备；请核对专用 OpenSandbox 原服务的状态、日志和实际管理接口，确认就绪后显式重试原实例的停止。保留原账本和额度，不重放业务。'
     :stage==='observe_creation'?'请管理员检查专用 OpenSandbox 和原创建回执，待原结果可核验后重试停止。'
+    :stage==='persist_deletion_source'?'删除前的原对象身份尚未可靠保存；未派发删除，原额度保留。请管理员检查 Root 私有 plans 目录的可写性、可用空间及原记录一致性，修复后显式重试原实例的停止；不要手删记录。'
     :stage==='prepare_resources'?capacityHint+'容量恢复后，核对原域和额度状态。'
     :stage==='retire_slot'||(stage==='reclaim_slot'&&code==='CAPACITY_WAIT')?capacityHint+'容量恢复后，重试原实例的停止。'
     :'请核对原停止记录和实际资源状态。'
@@ -72,7 +74,8 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
 
   constructor(private readonly plans:string,private readonly platform:ExecutionOpenSandboxClient,private readonly resources:OpenSandboxResources,
     private readonly unknown:(record:ExecutionDomainRecord)=>void,
-    private readonly captureServer?:()=>OpenSandboxCreationBinding) {}
+    private readonly captureServer?:()=>OpenSandboxCreationBinding,
+    private readonly assertOriginal?:(record:ExecutionDomainRecord)=>void) {}
 
   async prepare(context:ExecutionControlContext,request:ExecutionControlCreateRequest):Promise<PreparedExecutionDomain> {
     this.assertOpen()
@@ -198,7 +201,19 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
         if(settled)await this.resources.reconcile(record,plan)
         if(creation.version===2&&record.sandbox_id) {
           stage='verify_created_sandbox'
-          await this.resources.verifySandboxObjects(record,plan)
+          const objects=await this.resources.verifySandboxObjects(record,plan)
+          stage='persist_deletion_source'
+          const assertCurrent=()=>{this.assertOpen();this.assertOriginal?.(record)}
+          const receipt=creator.receipt(creation)
+          if(!receipt)throw new ExecutionControlError('OUTCOME_UNKNOWN')
+          receipt.confirmDurable()
+          const source=new ExecutionDomainDeletionSource(this.plans,record,plan,creation,receipt.initial,assertCurrent)
+          const saved=source.capture(objects),present=new Set(objects.map(value=>(value as {Id:string}).Id))
+          for(const original of saved.objects)if(!present.has(original.id)) {
+            if(await this.platform.container(original.id)!==null)throw new ExecutionControlError('OUTCOME_UNKNOWN')
+            assertCurrent()
+          }
+          source.read();assertCurrent()
         }
         stage='delete_sandbox'
         if(record.sandbox_id)await this.platform.deleteSandbox(record.sandbox_id)
@@ -260,16 +275,17 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
       const local=this.creations.get(record.domain_id)
       if((error as NodeJS.ErrnoException).code!=='ENOENT'||record.sandbox_id!==null||!local||local.active||local.attempted||!local.preparationSettled())throw new ExecutionControlError('NOT_READY')
       const absent=()=>{
-        for(const role of ['domain','creation','create-receipt']) {
+        for(const role of ['domain','creation','create-receipt','deletion-source']) {
           try{fs.lstatSync(path.join(this.plans,role+'-'+record.domain_id+'.json'));throw new ExecutionControlError('NOT_READY')}
           catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error}
         }
       }
       absent()
+      this.assertNoDeletionTemporary(record)
       await this.resources.assertRetired(record,null)
       this.assertRetirementQuiescent(record);absent()
       if(this.creations.get(record.domain_id)!==local||local.active||local.attempted)throw new ExecutionControlError('NOT_READY')
-      return {sha256:createHash('sha256').update(JSON.stringify({original:record,not_attempted:true})).digest('hex'),absent:['domain','creation','create-receipt']}
+      return {sha256:createHash('sha256').update(JSON.stringify({original:record,not_attempted:true})).digest('hex'),absent:['domain','creation','create-receipt','deletion-source']}
     }
     const creator=new OpenSandboxCreationJournal(this.plans,plan),stage=creator.load(record).initial
     if(stage.version!==2||stage.phase!=='retired'||creator.receipt(stage))throw new ExecutionControlError('NOT_READY')
@@ -277,7 +293,16 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
     if((await this.platform.containers(record.domain_id)).length||record.sandbox_id&&(await this.platform.sandboxContainers(record.sandbox_id)).length)throw new ExecutionControlError('NOT_READY')
     this.assertRetirementQuiescent(record)
     if(!isDeepStrictEqual(this.load(record),plan)||!isDeepStrictEqual(creator.load(record).initial,stage)||creator.receipt(stage))throw new ExecutionControlError('NOT_READY')
-    return {sha256:createHash('sha256').update(JSON.stringify({original:record,plan,creation:stage})).digest('hex'),absent:['create-receipt']}
+    const source=new ExecutionDomainDeletionSource(this.plans,record,plan,stage,null,()=>{this.assertRetirementQuiescent(record)})
+    const deletion=source.read()
+    this.assertNoDeletionTemporary(record)
+    return {sha256:createHash('sha256').update(JSON.stringify({original:record,plan,creation:stage,...(deletion?{deletion_source:deletion}:{})})).digest('hex'),
+      absent:deletion?['create-receipt']:['create-receipt','deletion-source']}
+  }
+
+  private assertNoDeletionTemporary(record:ExecutionDomainRecord):void {
+    try{fs.lstatSync(path.join(this.plans,'deletion-source-'+record.domain_id+'.json.tmp'));throw new ExecutionControlError('NOT_READY')}
+    catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error}
   }
 
   forgetRetired(record:ExecutionDomainRecord):void {

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
+import { ExecutionDomainDeletionSource, type ExecutionDomainDeletionRecord } from './execution-domain-deletion-source.js'
 import { OpenSandboxCreationJournal } from './execution-opensandbox-creation.js'
 import { PrivateExecutionJournal } from './private-execution-journal.js'
 import { assertExecutionInstallBinding } from './execution-platform-install.js'
@@ -72,10 +73,10 @@ export function readExecutionPriorBootObjectFacts(value: unknown, expectedId: st
     image: object.Image,
   }
 }
-function listing(values: unknown[]): string[] {
-  if (!Array.isArray(values) || values.length !== 2) return unknown()
+function listing(values: unknown[], subset=false): string[] {
+  if (!Array.isArray(values) || (subset ? values.length > 2 : values.length !== 2)) return unknown()
   const ids = values.map(value => (value as { Id?: unknown } | null)?.Id)
-  if (!ids.every(id) || new Set(ids).size !== 2) return unknown()
+  if (!ids.every(id) || new Set(ids).size !== ids.length) return unknown()
   return ids.sort()
 }
 
@@ -140,7 +141,10 @@ function readOriginalMaterial(input: PlanInput, scope: ReturnType<typeof readOri
 function readOriginalPlan(input: PlanInput, scope: ReturnType<typeof readOriginalIdentity>, subject: Subject) {
   const material = readOriginalMaterial(input, scope, subject), receipt = material.receipt
   if (material.creation.phase !== 'dispatching' || receipt?.state !== 'created' || receipt.sandbox_id !== subject.domain.sandbox_id) return unknown()
-  return { ...material, receipt }
+  const deletionJournal=new ExecutionDomainDeletionSource(input.plans,subject.domain,material.plan,material.creation,receipt,input.assertCurrent,input.egressImage)
+  const deletion=deletionJournal.read()??undefined
+  if(deletion&&!subject.domain.stop_requested)return unknown()
+  return { ...material, receipt, deletion, deletionJournal }
 }
 
 /** Original positive creation stage/receipt only. No engine observation, effect replay, exit assertion or resource return. */
@@ -157,17 +161,18 @@ export function readExecutionOriginalBackendCreation(input: PlanInput): Executio
 }
 
 function verifyOriginalFacts(input: PlanInput, scope: ReturnType<typeof readOriginalIdentity>, domain: ExecutionDomainRecord,
-  plan: OpenSandboxExecutionPlan, objects: ReturnType<typeof readExecutionPriorBootObjectFacts>[]) {
-  const listed = listing(objects.map(object => ({ Id: object.id })))
+  plan: OpenSandboxExecutionPlan, objects: ReturnType<typeof readExecutionPriorBootObjectFacts>[], deletion?:ExecutionDomainDeletionRecord) {
+  const listed = listing(objects.map(object => ({ Id: object.id })),!!deletion)
+  if(deletion&&objects.some(object=>{const {state:_,...identity}=object;return !deletion.objects.some(original=>isDeepStrictEqual(original,identity))}))return unknown()
   if (objects.some(object => typeof object.user !== 'string'
     || !object.labels['opensandbox.io/egress-sidecar-for'] && object.user !== input.account.uid + ':' + input.account.gid
     || ['Running', 'Paused', 'Restarting', 'Dead'].some(key => object.state[key] !== false))) return unknown()
   const { proveBootInventory } = require('../../scripts/lib/execution-boot-backend.mjs') as {
     proveBootInventory(objects: unknown[], domains: ExecutionDomainRecord[], planFor: (id: string) => OpenSandboxExecutionPlan,
-      egressImage: string): { stopped_objects: number; inventory_sha256: string; retained_object_ids: string[] }
+      egressImage: string, requireEmpty?:boolean, deletionFor?:(id:string)=>unknown): { stopped_objects: number; inventory_sha256: string; retained_object_ids: string[] }
   }
-  const checked = proveBootInventory(objects, [domain], () => plan, scope.egressImage)
-  if (checked.stopped_objects !== 2 || !isDeepStrictEqual(checked.retained_object_ids, listed)) return unknown()
+  const checked = proveBootInventory(objects, [domain], () => plan, scope.egressImage,false,deletion?()=>deletion.objects:undefined)
+  if (checked.stopped_objects !== listed.length || !isDeepStrictEqual(checked.retained_object_ids, listed)) return unknown()
   return checked
 }
 
@@ -181,22 +186,26 @@ export async function readExecutionOriginalBackendObjects(input: Input) {
       creation: Extract<OpenSandboxCreationRecord, { version: 2 }>;
       receipt: Extract<OpenSandboxCreateReceipt, { state: 'created' }>;
       limits: { domain: ExecutionBackendRoleLimit; work: ExecutionBackendRoleLimit; auxiliary: ExecutionBackendRoleLimit };
-      objects: ReturnType<typeof readExecutionPriorBootObjectFacts>[] }[] = []
+      objects: ReturnType<typeof readExecutionPriorBootObjectFacts>[]; deletion_source?:ExecutionDomainDeletionRecord }[] = []
     for (const subject of source.subjects) {
       const { domain } = subject
       input.assertCurrent()
-      const { plan, creation, receipt, limits, journals } = readOriginalPlan(input, scope, subject)
-      const labelled = listing(await input.platform.containers(domain.domain_id));input.assertCurrent()
-      const sandbox = listing(await input.platform.sandboxContainers(receipt.sandbox_id));input.assertCurrent()
-      if (!isDeepStrictEqual(labelled, sandbox) || labelled.some(value => !inventoryIds.has(value))) return unknown()
+      const { plan, creation, receipt, limits, journals, deletion, deletionJournal } = readOriginalPlan(input, scope, subject)
+      const labelled = listing(await input.platform.containers(domain.domain_id),!!deletion);input.assertCurrent()
+      const sandbox = listing(await input.platform.sandboxContainers(receipt.sandbox_id),!!deletion);input.assertCurrent()
+      if (!isDeepStrictEqual(labelled, sandbox) || labelled.some(value => !inventoryIds.has(value))
+        ||deletion&&labelled.some(value=>!deletion.objects.some(object=>object.id===value))) return unknown()
       const objects = []
-      for (const target of labelled) {
-        objects.push(readExecutionPriorBootObjectFacts(await input.platform.container(target), target));input.assertCurrent()
+      for (const target of deletion?deletion.objects.map(row=>row.id):labelled) {
+        const actual=await input.platform.container(target);input.assertCurrent()
+        if(actual===null) {if(!deletion||labelled.includes(target))return unknown();continue}
+        if(!labelled.includes(target))return unknown()
+        objects.push(readExecutionPriorBootObjectFacts(actual,target))
       }
-      const checked = verifyOriginalFacts(input, scope, domain, plan, objects)
-      originals.push(...journals)
+      const checked = verifyOriginalFacts(input, scope, domain, plan, objects,deletion)
+      originals.push(...journals,{confirmDurable:()=>{deletionJournal.read()}})
       proof.push({ domain_id: domain.domain_id, plan_sha256: creation.plan_sha256,
-        objects_sha256: checked.inventory_sha256, creation, receipt, limits, objects })
+        objects_sha256: checked.inventory_sha256, creation, receipt, limits, objects,...(deletion?{deletion_source:deletion}:{}) })
     }
     input.assertCurrent()
     for (const journal of originals) journal.confirmDurable()
@@ -221,8 +230,9 @@ export function verifyExecutionOriginalBackendSavedPlans(input: PlanInput, saved
       const actual = readOriginalPlan(input, scope, subject)
       if (savedDomain.plan_sha256 !== actual.creation.plan_sha256 || !isDeepStrictEqual(savedDomain.creation, actual.creation)
         || !isDeepStrictEqual(savedDomain.receipt, actual.receipt) || !isDeepStrictEqual(savedDomain.limits, actual.limits)) return unknown()
-      if (verifyOriginalFacts(input, scope, domain, actual.plan, savedDomain.objects).inventory_sha256 !== savedDomain.objects_sha256) return unknown()
-      originals.push(...actual.journals)
+      if(!isDeepStrictEqual(savedDomain.deletion_source,actual.deletion))return unknown()
+      if (verifyOriginalFacts(input, scope, domain, actual.plan, savedDomain.objects,actual.deletion).inventory_sha256 !== savedDomain.objects_sha256) return unknown()
+      originals.push(...actual.journals,{confirmDurable:()=>{actual.deletionJournal.read()}})
     }
     input.assertCurrent()
     for (const journal of originals) journal.confirmDurable()

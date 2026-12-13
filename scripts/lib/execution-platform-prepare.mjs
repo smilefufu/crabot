@@ -604,13 +604,14 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
       assert()
     }
     const { OpenSandboxCreationJournal } = await import('../../crabot-core/dist/execution-opensandbox-creation.js')
+    const { ExecutionDomainDeletionSource } = await import('../../crabot-core/dist/execution-domain-deletion-source.js')
     const backendFacts = async (context, publish = false) => {
       const pinned = await imageFacts(), listing = await docker(['ps', '--all', '--no-trunc', '--format', '{{.ID}}'])
       const ids = listing ? listing.split('\n') : []
       if (ids.length > slots * 2 || ids.some(id => !/^[a-f0-9]{64}$/.test(id))) fail('boot_backend_unverified')
       const hostFields = ['RestartPolicy', 'Privileged', 'CgroupParent', 'Memory', 'MemorySwap', 'NanoCpus', 'PidsLimit']
       const host = hostFields.map(field => JSON.stringify(field) + ':{{json .HostConfig.' + field + '}}').join(',')
-      const template = '{"id":{{json .Id}},"labels":{{json .Config.Labels}},"state":{{json .State}},"host":{' + host + '},"image":{{json .Image}}}'
+      const template = '{"id":{{json .Id}},"user":{{json .Config.User}},"labels":{{json .Config.Labels}},"state":{{json .State}},"host":{' + host + '},"image":{{json .Image}}}'
       const observed = []
       for (const id of ids) {
         const object = JSON.parse(await docker(['container', 'inspect', '--format', template, id]))
@@ -628,7 +629,13 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
           verifiedPlans.set(id, plan)
           return plan
         }
-        const { retained_object_ids, ...proof } = proveBootInventory(observed, originals, planFor, imageSet.images.egress.id, !!interrupted)
+        const deletionFor=id=>{
+          const plan=planFor(id),domain=domains.get(id),creator=new OpenSandboxCreationJournal(state+'/plans',plan)
+          const creation=creator.load(domain).initial
+          if(creation.version!==2)fail('boot_backend_unverified')
+          return new ExecutionDomainDeletionSource(state+'/plans',domain,plan,creation,creator.receipt(creation)?.initial??null,assert,imageSet.images.egress.id).read()?.objects
+        }
+        const { retained_object_ids, ...proof } = proveBootInventory(observed, originals, planFor, imageSet.images.egress.id, !!interrupted,deletionFor)
         const inventory = JSON.stringify({ version: 1, binding: context.binding, operation_id: context.operation_id,
           object_ids: retained_object_ids }) + '\n'
         if (Buffer.byteLength(inventory) > bootInventoryMaximum) fail('boot_backend_unverified')
@@ -758,6 +765,7 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
     }
     const instanceProof = async (store, material, mixed = false) => {
       owned()
+      if(fs.readdirSync(state+'/plans').some(name=>name.startsWith('deletion-source-')))fail('maintenance_unverified')
       if (!read('/sys/fs/cgroup' + role('helpers').cgroup_path + '/cgroup.events', 1024, false)
         .toString().split('\n').includes('populated 0')) fail('maintenance_unverified')
       if(poolStock){

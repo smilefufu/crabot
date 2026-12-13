@@ -34,11 +34,40 @@ function fixture() {
   consumeStoppedDomain:vi.fn((r:ExecutionDomainRecord)=>{records.delete(r.domain_id);return true as const})}
   const open=()=>new ExecutionDomainRetirementFiles(gc,plans,new Set([a.owner.instance_id,b.owner.instance_id]),deps)
   const intent=(r=a)=>path.join(gc,r.owner.instance_id+'.json')
-  const qualify={sha256:'f'.repeat(64),absent:[] as Array<'domain'|'creation'|'create-receipt'>}
+  const qualify={sha256:'f'.repeat(64),absent:['deletion-source'] as Array<'domain'|'creation'|'create-receipt'|'deletion-source'>}
   return {directory,plans,gc,a,b,files,records,qualified,deps,open,intent,qualify}
 }
 
 describe.skipIf(process.platform==='win32')('bounded original domain files and durable GC intent',()=>{
+  it('consumes the original deletion source in the same durable file intent before consuming the SQL domain',()=>{
+    const f=fixture(),source=path.join(f.plans,'deletion-source-'+f.a.domain_id+'.json')
+    fs.writeFileSync(source,'{"original":true}',{mode:0o600})
+    const consume=f.deps.consumeStoppedDomain.getMockImplementation()!
+    f.deps.consumeStoppedDomain.mockImplementation(original=>{expect(fs.existsSync(source)).toBe(false);return consume(original)})
+    f.open().run(f.a,f.qualify)
+    expect(fs.existsSync(source)).toBe(false);expect(f.records.get(f.b.domain_id)).toEqual(f.b)
+  })
+
+  it.each([false,true])('resumes an old three-file intent only without a new deletion source (source=%s)',hasSource=>{
+    const f=fixture(),unlink=fs.unlinkSync
+    vi.spyOn(fs,'unlinkSync').mockImplementation(file=>{if(String(file)===f.files(f.a)[0])throw Error('cut before unlink');unlink(file)})
+    expect(()=>f.open().run(f.a,f.qualify)).toThrow('cut before unlink');vi.restoreAllMocks()
+    const original=JSON.parse(fs.readFileSync(f.intent(),'utf8'));original.files=original.files.slice(0,3)
+    fs.writeFileSync(f.intent(),JSON.stringify(original)+'\n',{mode:0o600})
+    const source=path.join(f.plans,'deletion-source-'+f.a.domain_id+'.json')
+    if(hasSource)fs.writeFileSync(source,'{"original":true}',{mode:0o600})
+    if(hasSource){expect(()=>f.open().run(f.a)).toThrow();expect(f.records.has(f.a.domain_id)).toBe(true);expect(fs.existsSync(source)).toBe(true)}
+    else{f.open().run(f.a);expect(f.records.has(f.a.domain_id)).toBe(false)}
+  })
+
+  it('keeps the domain and SQL row when the fixed deletion source scratch is unresolved',()=>{
+    const f=fixture(),source=path.join(f.plans,'deletion-source-'+f.a.domain_id+'.json.tmp')
+    fs.writeFileSync(source,'unfinished',{mode:0o600})
+    expect(()=>f.open().run(f.a,f.qualify)).toThrow()
+    expect(f.files(f.a).every(file=>fs.existsSync(file))).toBe(true)
+    expect(f.deps.consumeStoppedDomain).not.toHaveBeenCalled();expect(fs.readFileSync(source,'utf8')).toBe('unfinished')
+  })
+
   it('persists each file dispatch before unlink and deletes the original SQL row only after files are durably gone',()=>{
     const f=fixture(),unlink=fs.unlinkSync,events:string[]=[]
     fs.writeFileSync(path.join(f.plans,'shared-slot.json'),'untouched',{mode:0o600})
@@ -93,7 +122,7 @@ describe.skipIf(process.platform==='win32')('bounded original domain files and d
     const f=fixture();fs.unlinkSync(f.files(f.a)[2])
     expect(()=>f.open().run(f.a,f.qualify)).toThrow()
     expect(fs.readdirSync(f.gc)).toEqual([]);expect(f.deps.consumeStoppedDomain).not.toHaveBeenCalled()
-    f.open().run(f.a,{...f.qualify,absent:['create-receipt']})
+    f.open().run(f.a,{...f.qualify,absent:['create-receipt','deletion-source']})
     expect(f.records.has(f.a.domain_id)).toBe(false)
   })
 

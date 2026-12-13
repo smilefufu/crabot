@@ -113,7 +113,7 @@ describe.skipIf(process.platform==='win32')('actual Root pool composition with e
       commitment_id:uuid(92),sandbox_id:'original-sandbox',state:'stopped' as const,stop_requested:true}
     f.update(store=>store.commit([{kind:'domain',key:original.domain_id,before:null,after:original}]))
     for(const role of ['domain','creation','create-receipt'])fs.writeFileSync(path.join(f.state,role+'-'+original.domain_id+'.json'),'{}',{mode:0o600})
-    captured.qualifyRetirement.mockResolvedValue({sha256:'f'.repeat(64),absent:[]})
+    captured.qualifyRetirement.mockResolvedValue({sha256:'f'.repeat(64),absent:['deletion-source']})
     captured.coreExit.mockImplementation(async(targets,uid,native,idle)=>{
       expect(targets).toHaveLength(1);expect(uid).toBe(62001);expect(native).toBe(f.dependencies.native);expect(idle()).toBe(true)
       return ()=>{if(!qualified)throw new ExecutionControlError('NOT_READY');return true}
@@ -133,7 +133,7 @@ describe.skipIf(process.platform==='win32')('actual Root pool composition with e
     const sibling={...original,domain_id:uuid(93),commitment_id:uuid(94),sandbox_id:'sibling-sandbox',owner:{instance_id:f.instance(2),runtime_id:'b'.repeat(64)}}
     f.update(store=>store.commit([original,sibling].map(after=>({kind:'domain',key:after.domain_id,before:null,after}))))
     for(const role of ['domain','creation','create-receipt'])fs.writeFileSync(path.join(f.state,role+'-'+original.domain_id+'.json'),'{}',{mode:0o600})
-    captured.qualifyRetirement.mockResolvedValue({sha256:'f'.repeat(64),absent:[]})
+    captured.qualifyRetirement.mockResolvedValue({sha256:'f'.repeat(64),absent:['deletion-source']})
     const service=await f.open()
     try {
       const before=f.rows('pool_lease'),context={uid:62001,peer:f.dependencies.native.inspectProcess(900)!,owner:original.owner,connection_id:'original',isCurrent:()=>true}

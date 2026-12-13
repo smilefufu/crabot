@@ -28,7 +28,7 @@ function fixture(count=2,maximum=4096) {
   let domains=new SqliteExecutionDomainRegistry(store,ledger),current=true
   const context:ExecutionControlContext={uid:62001,peer:{pid:123,parent:1,owner:'62001',started:'original',executable:'/fixed/node'},
     owner:{instance_id:id(0),runtime_id:'a'.repeat(64)},connection_id:'original',isCurrent:()=>current}
-  const backend={qualifyRetirement:vi.fn(async(_r:ExecutionDomainRecord)=>({sha256:'f'.repeat(64),absent:[]})),
+  const backend={qualifyRetirement:vi.fn(async(_r:ExecutionDomainRecord)=>({sha256:'f'.repeat(64),absent:['deletion-source']})),
     assertRetirementQuiescent:vi.fn((_r:ExecutionDomainRecord)=>{}),forgetRetired:vi.fn((_r:ExecutionDomainRecord)=>{})}
   const slots={snapshot:()=>({version:1 as const,slots:store.list('work_slot')}),persistenceBlocked:false}
   const dependencies={store,ledger,get domains(){return domains},slots,backend,assertOwner:vi.fn(()=>true as const),assertQuiescent:vi.fn(()=>true as const)}
@@ -87,7 +87,7 @@ describe.skipIf(process.platform==='win32')('Root metadata owner with real SQLit
       f.backend.qualifyRetirement.mockImplementationOnce(async()=>{
         if(problem==='peer')f.expire()
         else expect(f.ledger.reserve(original.owner,original.execution_id,{memory_bytes:100,pids:1}).status).toBe('reserved')
-        return {sha256:'f'.repeat(64),absent:[]}
+        return {sha256:'f'.repeat(64),absent:['deletion-source']}
       })
       await expect(owner.retire(f.context,original.domain_id)).rejects.toThrow()
       expect(f.store.read('domain',original.domain_id)).toEqual(original);expect(fs.readdirSync(f.gc)).toEqual([])
@@ -120,7 +120,7 @@ describe.skipIf(process.platform==='win32')('Root metadata owner with real SQLit
 
   it('serializes only metadata for one instance while a sibling proceeds',async()=>{
     const f=fixture(),a=f.stop(f.ready()),b=f.stop(f.ready(id(1),'brother')),owner=f.open();let finish!:()=>void
-    f.backend.qualifyRetirement.mockImplementationOnce(()=>new Promise(resolve=>{finish=()=>resolve({sha256:'f'.repeat(64),absent:[]})}))
+    f.backend.qualifyRetirement.mockImplementationOnce(()=>new Promise(resolve=>{finish=()=>resolve({sha256:'f'.repeat(64),absent:['deletion-source']})}))
     const first=owner.retire(f.context,a.domain_id)
     await vi.waitFor(()=>expect(f.backend.qualifyRetirement).toHaveBeenCalledOnce())
     await expect(owner.retire(f.context,a.domain_id)).rejects.toThrow('NOT_READY')

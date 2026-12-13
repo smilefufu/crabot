@@ -332,14 +332,16 @@ export class LinuxExecutionResources implements OpenSandboxResources {
     const evidence=await this.observer.inspect(record,plan,containers)
     return {...evidence,resources_reclaimed:false,resource_floor:null}
   }
-  async verifySandboxObjects(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<void> {
+  async verifySandboxObjects(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<unknown[]> {
     this.root()
     this.originalSlot(record,plan)
     if(record.sandbox_id===null)throw new ExecutionControlError('OUTCOME_UNKNOWN')
     const objects=await this.platform.sandboxContainers(record.sandbox_id)
-    if(!objects.length)return
-    await this.verifyActiveRoles(record,plan)
-    await this.observer.verifySandboxObjects(record,plan,objects)
+    const byDomain=await this.platform.containers(record.domain_id)
+    const ids=(values:unknown[])=>values.map(value=>(value as {Id:string}).Id).sort()
+    if(JSON.stringify(ids(objects))!==JSON.stringify(ids(byDomain)))throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    if(objects.length)await this.verifyActiveRoles(record,plan)
+    return this.observer.verifySandboxObjects(record,plan,objects)
   }
   async inspectPreparation(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan,verifiedRollbackSandboxId?:string) {
     this.root()

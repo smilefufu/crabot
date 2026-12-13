@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
 import { readExecutionPriorBootObjectFacts, type readExecutionPriorBootObjects } from './execution-prior-boot-objects.js'
@@ -35,7 +36,7 @@ function originalObjects(scope: Input['scope'], original: Input['original']) {
     || !Number.isSafeInteger(scope.gid) || scope.gid < 0 || scope.gid > 0xfffffffe
     || !hash(original.boot_inventory_sha256) || original.domains.length > 64
     || new Set(original.domains.map(row => row.domain_id)).size !== original.domains.length) return unknown()
-  const expected = new Map<string, { domain_id: string; facts: ReturnType<typeof readExecutionPriorBootObjectFacts> }>()
+  const expected = new Map<string, { domain_id: string; facts: ReturnType<typeof readExecutionPriorBootObjectFacts> | null; initiallyAbsent:boolean }>()
   for (const domain of original.domains) {
     const c = domain.creation, r = domain.receipt
     if (!controlUuid(domain.domain_id) || c.version !== 2 || c.phase !== 'dispatching' || c.domain_id !== domain.domain_id
@@ -43,24 +44,39 @@ function originalObjects(scope: Input['scope'], original: Input['original']) {
       || !hash(domain.plan_sha256) || !hash(domain.objects_sha256) || c.plan_sha256 !== domain.plan_sha256 || r.plan_sha256 !== c.plan_sha256
       || r.version !== 1 || r.state !== 'created' || !controlUuid(r.sandbox_id) || r.domain_id !== c.domain_id
       || r.execution_id !== c.execution_id || r.commitment_id !== c.commitment_id || !isDeepStrictEqual(r.owner, c.owner)
-      || !isDeepStrictEqual(r.backend, c.backend) || !Array.isArray(domain.objects) || domain.objects.length !== 2) return unknown()
+      || !isDeepStrictEqual(r.backend, c.backend) || !Array.isArray(domain.objects) || domain.objects.length > 2) return unknown()
+    const deletion=domain.deletion_source
+    if(deletion&&(!keys(deletion,'backend,commitment_id,create_receipt_sha256,domain_id,execution_id,objects,owner,plan_sha256,sandbox_id,version')
+      ||deletion.version!==1||deletion.domain_id!==domain.domain_id||!isDeepStrictEqual(deletion.owner,c.owner)
+      ||deletion.execution_id!==c.execution_id||deletion.commitment_id!==c.commitment_id||deletion.plan_sha256!==c.plan_sha256
+      ||!isDeepStrictEqual(deletion.backend,c.backend)||deletion.sandbox_id!==r.sandbox_id
+      ||deletion.create_receipt_sha256!==createHash('sha256').update(JSON.stringify(r)+'\n').digest('hex')
+      ||!Array.isArray(deletion.objects)||deletion.objects.length!==2||deletion.objects[0].id>=deletion.objects[1].id))return unknown()
+    const identities=deletion?.objects??domain.objects
+    if(identities.length!==2||new Set(domain.objects.map(row=>row.id)).size!==domain.objects.length
+      ||domain.objects.some(row=>!identities.some(identity=>identity.id===row.id)))return unknown()
     const roles = new Set<string>()
-    for (const facts of domain.objects) {
-      const labels = facts.labels, sidecar = labels['opensandbox.io/egress-sidecar-for'], role = sidecar ? 'auxiliary' : 'work'
-      const limit = domain.limits[role], state = facts.state, host = facts.host
-      if (!hash(facts.id) || expected.has(facts.id) || roles.has(role) || typeof facts.user !== 'string'
-        || !sidecar && facts.user !== scope.uid + ':' + scope.gid
+    for (const identity of identities) {
+      const facts=domain.objects.find(row=>row.id===identity.id)??null
+      if(deletion&&facts) {
+        const {state:_,...observedIdentity}=facts
+        if(!isDeepStrictEqual(observedIdentity,identity))return unknown()
+      }
+      const labels = identity.labels, sidecar = labels['opensandbox.io/egress-sidecar-for'], role = sidecar ? 'auxiliary' : 'work'
+      const limit = domain.limits[role], state = facts?.state, host = identity.host
+      if (!hash(identity.id) || expected.has(identity.id) || roles.has(role) || typeof identity.user !== 'string'
+        || !sidecar && identity.user !== scope.uid + ':' + scope.gid
         || labels['crabot.domain_id'] !== domain.domain_id || labels['crabot.instance_id'] !== scope.instance_id
         || labels['crabot.runtime_id'] !== c.owner.runtime_id || labels['crabot.commitment_id'] !== c.commitment_id
         || labels['crabot.plan_sha256'] !== c.plan_sha256 || (sidecar ?? labels['opensandbox.io/id']) !== r.sandbox_id
-        || typeof facts.image !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(facts.image)
-        || ['Running', 'Paused', 'Restarting', 'Dead'].some(key => state[key] !== false) || state.Pid !== 0
-        || !['created', 'exited'].includes(state.Status as string) || host.Privileged !== false
+        || typeof identity.image !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(identity.image)
+        || state&&(['Running', 'Paused', 'Restarting', 'Dead'].some(key => state[key] !== false) || state.Pid !== 0
+        || !['created', 'exited'].includes(state.Status as string)) || host.Privileged !== false
         || !['', 'no'].includes(host.RestartPolicy.Name as string) || host.RestartPolicy.MaximumRetryCount !== 0
         || ![limit.memory_bytes, limit.nano_cpus, limit.pids].every(value => Number.isSafeInteger(value) && value > 0)
         || host.CgroupParent !== limit.parent || host.Memory !== limit.memory_bytes || host.MemorySwap !== limit.memory_bytes
         || host.NanoCpus !== limit.nano_cpus || host.PidsLimit !== limit.pids) return unknown()
-      roles.add(role);expected.set(facts.id, { domain_id: domain.domain_id, facts })
+      roles.add(role);expected.set(identity.id, { domain_id: domain.domain_id, facts,initiallyAbsent:facts===null })
     }
   }
   return expected
@@ -88,7 +104,7 @@ export async function removeExecutionPriorBootObjects(input: Input): Promise<Exe
       const sameDomain = targets.filter(row => row.domain_id === domain.domain_id)
       const allowed = sameDomain.filter(row => row.state !== 'absent').map(row => row.container_id)
       if (!isDeepStrictEqual(labelled, sandbox) || labelled.some(id => !allowed.includes(id))
-        || sameDomain.some(row => row.state === 'pending' && !labelled.includes(row.container_id))) return unknown()
+        || sameDomain.some(row => row.state === 'pending' && !labelled.includes(row.container_id)&&!expected.get(row.container_id)!.initiallyAbsent)) return unknown()
     }
     const checkpoint = (id: string, state: ExecutionPriorBootRemovalTarget['state']) => {
       input.assertCurrent()
@@ -106,10 +122,11 @@ export async function removeExecutionPriorBootObjects(input: Input): Promise<Exe
       const value = await inspect(target.container_id)
       if (target.state === 'absent') { if (value !== null) return unknown();continue }
       if (value === null) {
-        if (target.state !== 'dispatching') return unknown()
+        if (target.state !== 'dispatching'&&!expected.get(target.container_id)!.initiallyAbsent) return unknown()
         checkpoint(target.container_id, 'absent');continue
       }
       const before = expected.get(target.container_id)!.facts
+      if(!before)return unknown()
       if (!isDeepStrictEqual(readExecutionPriorBootObjectFacts(value, target.container_id), before)) return unknown()
       if (target.state === 'pending') checkpoint(target.container_id, 'dispatching')
       input.assertCurrent()

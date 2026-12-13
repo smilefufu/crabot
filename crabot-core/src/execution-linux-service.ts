@@ -320,7 +320,13 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       domains.markUnknown(actual)
       const held = ledger.snapshot().commitments.find(commitment => commitment.commitment_id === actual.commitment_id)
       if (held && held.state !== 'reserved') ledger.markUnknown(actual)
-    }, storage.kind === 'sqlite' ? captureServer : undefined)
+    }, storage.kind === 'sqlite' ? captureServer : undefined, record => {
+      assertOwner()
+      store?.assertAvailable()
+      const original=store?store.read('domain',record.domain_id):domains.snapshot().domains.find(row=>row.domain_id===record.domain_id)
+      if(!record.stop_requested||!isDeepStrictEqual(original,record))
+        throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    })
     let metadata:ExecutionDomainMetadataOwner|undefined
     const metadataOwner=()=>{if(!metadata)throw new ExecutionControlError('NOT_READY');return metadata}
     const coordinator = new ExecutionDomainCoordinator(ledger, domains, admission, backend, async context => {

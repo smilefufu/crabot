@@ -20,6 +20,7 @@ export interface LinuxExecutionMount {
   writable:boolean
 }
 interface ContainerFacts {
+  original:unknown
   id:string
   pid:number
   running:boolean
@@ -145,10 +146,12 @@ export class LinuxExecutionObserver {
     }catch{return result}
   }
 
-  async verifySandboxObjects(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan,inventory:ReadonlyArray<unknown>):Promise<void> {
+  async verifySandboxObjects(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan,inventory:ReadonlyArray<unknown>):Promise<unknown[]> {
     this.originalDomain(record,plan)
     const facts=await this.containerFacts(record,plan,inventory)
     if(facts.length===2&&facts[0].role===facts[1].role)throw new Error('duplicate domain role')
+    if(facts.some(fact=>fact.role==='auxiliary'&&object(fact.original).Image!==this.egressImage))throw new Error('auxiliary image changed')
+    return facts.map(fact=>fact.original)
   }
 
   private async containerFacts(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan,inventory:ReadonlyArray<unknown>):Promise<ContainerFacts[]> {
@@ -230,7 +233,7 @@ export class LinuxExecutionObserver {
     }else if(state.Pid!==0)throw new Error('exited engine still has a process')
     const egressConfigured = role === 'auxiliary' && actual.Image === this.egressImage
       && matchesEgressEnvironment(config.Env, record.sandbox_id, plan.request_json)
-    return {id,pid:state.Pid,running:state.Running,role,network:host.NetworkMode,egressConfigured}
+    return {original:actual,id,pid:state.Pid,running:state.Running,role,network:host.NetworkMode,egressConfigured}
   }
 
   private process(pid:number,group:string,uid:number,gid?:number):void {

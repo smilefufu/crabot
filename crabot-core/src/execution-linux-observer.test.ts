@@ -96,7 +96,9 @@ describe('Linux native domain observations',()=>{
         case 'missing': aux.Config.Env.pop(); break
       }
       expect(await f.inspect()).toMatchObject({ state: 'unknown', isolation_verified: false })
-      await expect(f.observer.verifySandboxObjects(f.record, f.plan, f.containers.map(item => ({ Id: item.Id })))).resolves.toBeUndefined()
+      const deletion=f.observer.verifySandboxObjects(f.record,f.plan,f.containers.map(item=>({Id:item.Id})))
+      if(change==='image')await expect(deletion).rejects.toThrow('auxiliary image changed')
+      else await expect(deletion).resolves.toEqual(f.containers)
     },
   )
 

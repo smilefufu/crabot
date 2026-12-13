@@ -24,15 +24,20 @@ function fixture(receiptBound=false) {
   const binding={boot_id:'b0000000-0000-4000-8000-000000000001',core_id:'a'.repeat(64),server_pid:1402,server_start_ticks:'40120'}
   const role={parent:'crabot-work.slice',cgroup_path:'/crabot.slice/crabot-work.slice',memory_bytes:1024,nano_cpus:100000000,pids:32}
   const plan:OpenSandboxExecutionPlan={version:1,domain_id:record.domain_id,owner:record.owner,execution_id:record.execution_id,commitment_id:record.commitment_id,
-    request_json:JSON.stringify({env:{CRABOT_BRIDGE_TOKEN:'a'.repeat(64)}}),workload_uid:62001,workload_gid:62001,roles:{work:{...role},auxiliary:{...role}}}
+    request_json:JSON.stringify({image:{uri:'sha256:'+'1'.repeat(64)},env:{CRABOT_BRIDGE_TOKEN:'a'.repeat(64)}}),workload_uid:62001,workload_gid:62001,roles:{work:{...role},auxiliary:{...role}}}
   const proof=(actual:ExecutionDomainRecord):ExecutionDomainEvidence=>({...actual,state:'running',creation_settled:false,ownership_verified:true,isolation_verified:true,resource_limits_verified:true,resources_reclaimed:false,resource_floor:null})
   const platform={createSandbox:vi.fn(async(_request:object)=>sandbox),deleteSandbox:vi.fn(async(_id:string)=>{}),
-    containers:vi.fn<[string],Promise<unknown[]>>(async()=>[]),sandboxContainers:vi.fn<[string],Promise<unknown[]>>(async()=>[]),close:vi.fn()}
+    container:vi.fn(async(_id:string)=>null),containers:vi.fn<[string],Promise<unknown[]>>(async()=>[]),sandboxContainers:vi.fn<[string],Promise<unknown[]>>(async()=>[]),close:vi.fn()}
   const prepared={resources:{memory_bytes:2048,pids:64},plan:vi.fn(()=>plan),materialize:vi.fn(async()=>{}),
     preparationSettled:vi.fn(()=>true),releasePreparation:vi.fn()}
+  const originalObjects=()=>['work','auxiliary'].map((role,i)=>({Id:String(i+3).repeat(64),Image:'sha256:'+'1'.repeat(64),
+    Config:{User:i?'':'62001:62001',Labels:{'crabot.domain_id':record.domain_id,'crabot.plan_sha256':createHash('sha256').update(JSON.stringify(plan)+'\n').digest('hex'),
+      'crabot.instance_id':record.owner.instance_id,'crabot.runtime_id':record.owner.runtime_id,'crabot.commitment_id':record.commitment_id,
+      [i?'opensandbox.io/egress-sidecar-for':'opensandbox.io/id']:sandbox}},
+    HostConfig:{Privileged:false,CgroupParent:plan.roles[role as 'work'|'auxiliary'].parent,Memory:1024,MemorySwap:1024,NanoCpus:100000000,PidsLimit:32,RestartPolicy:{Name:'no',MaximumRetryCount:0}}}))
   const resources:OpenSandboxResources={prepare:vi.fn(async()=>prepared),
     inspect:vi.fn(async actual=>proof(actual)),inspectPreparation:vi.fn(async actual=>({...proof(actual),state:'stopped' as const})),disposePreparation:vi.fn(async()=>{}),
-    verifySandboxObjects:vi.fn(async()=>{}),
+    verifySandboxObjects:vi.fn(async()=>originalObjects()),
     bridgeSocket:vi.fn(()=>'/private/domain/control.sock'),waitBridge:vi.fn(async()=>{}),verifyBridgePeer:vi.fn(async()=>{}),dispose:vi.fn(async()=>{}),reconcile:vi.fn(async()=>{}),
     reclaim:vi.fn(async actual=>({...proof(actual),state:'stopped' as const})),retire:vi.fn(async()=>{}),assertRetired:vi.fn(async()=>{})}
   const bridge={write:vi.fn(async()=>{}),read:vi.fn(async()=>({chunks:[],next_offset:0,eof:false,exit_code:null})),close:vi.fn()}
@@ -56,7 +61,7 @@ function fixture(receiptBound=false) {
   const persistReceipt=(value:Record<string,unknown>)=>PrivateExecutionJournal.initialize(directory,receiptFile,
     {version:1,...identity,backend:binding,sandbox_id:null,reason_code:null,...value})
   return {directory,record,sandbox,plan,proof,prepared,platform,resources,bridge,connect,unknown,backend,context,request,remember,begin,create,persist,
-    persistReceipt,creationFile,receiptFile,binding,captureServer,expire:()=>{current=false}}
+    persistReceipt,creationFile,receiptFile,binding,captureServer,originalObjects,expire:()=>{current=false}}
 }
 
 describe.skipIf(process.platform==='win32')('trusted OpenSandbox lifecycle assembly',()=>{
@@ -71,7 +76,7 @@ describe.skipIf(process.platform==='win32')('trusted OpenSandbox lifecycle assem
   it('qualifies original retired metadata only through Native and both exact container observations, without stopping anything',async()=>{
     const f=await metadataRetired(),names=fs.readdirSync(f.directory),before=names.map(n=>fs.readFileSync(path.join(f.directory,n),'utf8'))
     const qualified=await f.backend.qualifyRetirement(f.record)
-    expect(qualified).toEqual({sha256:expect.stringMatching(/^[a-f0-9]{64}$/),absent:['create-receipt']})
+    expect(qualified).toEqual({sha256:expect.stringMatching(/^[a-f0-9]{64}$/),absent:['create-receipt','deletion-source']})
     expect(f.resources.assertRetired).toHaveBeenCalledWith(f.record,f.plan)
     expect(f.platform.containers).toHaveBeenCalledWith(f.record.domain_id)
     expect(f.platform.sandboxContainers).toHaveBeenCalledWith(f.sandbox)
@@ -99,6 +104,38 @@ describe.skipIf(process.platform==='win32')('trusted OpenSandbox lifecycle assem
       expect(f.resources.retire).not.toHaveBeenCalled();expect(f.platform.createSandbox).not.toHaveBeenCalled();expect(f.platform.deleteSandbox).not.toHaveBeenCalled()
     })
 
+  it('never dispatches deletion before the exact original identities are durably saved',async()=>{
+    const f=fixture(true);f.persist();f.persistReceipt({state:'created',sandbox_id:f.sandbox})
+    f.record.stop_requested=true;f.record.sandbox_id=f.sandbox
+    vi.spyOn(fs,'linkSync').mockImplementation(()=>{throw Error('source persistence failed')})
+    await expect(f.backend.stop(f.record)).rejects.toThrow()
+    expect(f.platform.deleteSandbox).not.toHaveBeenCalled()
+    expect(f.resources.dispose).not.toHaveBeenCalled();expect(f.resources.reclaim).not.toHaveBeenCalled()
+  })
+
+  it('refuses to invent a deletion source from an empty first inventory',async()=>{
+    const f=fixture(true);f.persist();f.persistReceipt({state:'created',sandbox_id:f.sandbox})
+    f.record.stop_requested=true;f.record.sandbox_id=f.sandbox
+    vi.mocked(f.resources.verifySandboxObjects).mockResolvedValueOnce([])
+    await expect(f.backend.stop(f.record)).rejects.toThrow()
+    expect(f.platform.deleteSandbox).not.toHaveBeenCalled();expect(f.resources.reclaim).not.toHaveBeenCalled()
+  })
+
+  it('preserves the same original source after deletion when reclamation fails, then rechecks full IDs on explicit retry',async()=>{
+    const f=fixture(true);f.persist();f.persistReceipt({state:'created',sandbox_id:f.sandbox})
+    f.record.stop_requested=true;f.record.sandbox_id=f.sandbox
+    vi.mocked(f.resources.inspect).mockImplementation(async actual=>({...f.proof(actual),state:'stopped'}))
+    const file=path.join(f.directory,'deletion-source-'+f.record.domain_id+'.json')
+    f.platform.deleteSandbox.mockImplementation(async()=>{expect(JSON.parse(fs.readFileSync(file,'utf8')).objects).toHaveLength(2)})
+    vi.mocked(f.resources.reclaim).mockRejectedValueOnce(new ExecutionControlError('CAPACITY_WAIT'))
+    await expect(f.backend.stop(f.record)).rejects.toThrow('CAPACITY_WAIT')
+    const bytes=fs.readFileSync(file),inode=fs.statSync(file).ino
+    vi.mocked(f.resources.verifySandboxObjects).mockResolvedValueOnce([])
+    await expect(f.backend.stop(f.record)).resolves.toMatchObject({state:'stopped',creation_settled:true})
+    expect(f.platform.container.mock.calls.map(([id])=>id)).toEqual(['3'.repeat(64),'4'.repeat(64)])
+    expect(fs.readFileSync(file)).toEqual(bytes);expect(fs.statSync(file).ino).toBe(inode)
+  })
+
   it('does not infer an unattempted creation from missing files after a Backend reload',async()=>{
     const f=fixture(true);f.record.state='stopped'
     await expect(f.backend.qualifyRetirement(f.record)).rejects.toThrow()
@@ -110,7 +147,7 @@ describe.skipIf(process.platform==='win32')('trusted OpenSandbox lifecycle assem
     f.prepared.plan.mockImplementationOnce(()=>{throw new ExecutionControlError('NOT_READY')})
     await expect(f.create()).rejects.toThrow('NOT_READY');f.record.state='stopped'
     const qualified=await f.backend.qualifyRetirement(f.record)
-    expect(qualified.absent).toEqual(['domain','creation','create-receipt'])
+    expect(qualified.absent).toEqual(['domain','creation','create-receipt','deletion-source'])
     expect(f.resources.assertRetired).toHaveBeenCalledWith(f.record,null)
     expect(f.platform.createSandbox).not.toHaveBeenCalled();expect(fs.readdirSync(f.directory)).toEqual([])
     f.backend.forgetRetired(f.record)
@@ -194,6 +231,7 @@ describe.skipIf(process.platform==='win32')('trusted OpenSandbox lifecycle assem
       expect(f.remember).toHaveBeenCalledWith(f.sandbox)
       expect(actual.sandbox_id).toBe(f.sandbox)
       checked=true
+      return f.originalObjects()
     })
     f.platform.deleteSandbox.mockImplementation(async()=>{expect(checked).toBe(true)})
     expect(await f.backend.stop(f.record,f.remember)).toMatchObject({sandbox_id:f.sandbox,state:'stopped',creation_settled:true})

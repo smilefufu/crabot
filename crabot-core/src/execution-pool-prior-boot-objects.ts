@@ -117,7 +117,7 @@ export async function readExecutionPoolPriorBootObjects(input: Input): Promise<P
         }
       }
       const objects = await readExecutionOriginalBackendObjects(createdInput(owned, row, material));input.assertCurrent()
-      const { objects_sha256: _hash, objects: _objects, ...observed } = objects.domains[0]
+      const { objects_sha256: _hash, objects: _objects, deletion_source:_deletion, ...observed } = objects.domains[0]
       if (!isDeepStrictEqual(material, observed)) return unknown()
       proof.domains.push({ baseline_id: row.stock.baseline.baseline_id, source_boot_id: row.source.slot.identity.boot_id, objects })
     }

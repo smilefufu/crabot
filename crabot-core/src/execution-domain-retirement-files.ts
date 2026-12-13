@@ -7,7 +7,7 @@ import type { ExecutionDomainRecord } from './execution-domain-types.js'
 import { controlUuid } from './execution-control-protocol.js'
 import { PrivateExecutionJournal, verifyPrivateExecutionJournalDirectory, syncPrivateExecutionJournalDirectory } from './private-execution-journal.js'
 
-type Role = 'domain' | 'creation' | 'create-receipt'
+type Role = 'domain' | 'creation' | 'create-receipt' | 'deletion-source'
 interface OriginalFile { device: string; inode: string; size: number; sha256: string }
 interface FileStep { name: string; identity: OriginalFile | null; phase: 'pending' | 'dispatching' | 'complete' }
 interface Intent {
@@ -26,7 +26,7 @@ interface Dependencies {
   /** Original synchronous SQL CAS and post-commit memory publication; never returns capacity itself. */
   consumeStoppedDomain(original: ExecutionDomainRecord): true
 }
-const roles:Role[]=['domain','creation','create-receipt']
+const roles:Role[]=['domain','creation','create-receipt','deletion-source']
 const hash=(value:unknown):value is string=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value)
 const keys=(value:unknown,expected:string)=>!!value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).sort().join(',')===expected
 function fail():never {throw new Error('Original domain file or retirement intent is unverified')}
@@ -138,13 +138,18 @@ export class ExecutionDomainRetirementFiles {
   }
 
   private filename(role:Role,domain:string):string {return role+'-'+domain+'.json'}
-  private maximum(role:Role):number {return role==='domain'?65536:4096}
+  private maximum(role:Role):number {return role==='domain'?65536:role==='deletion-source'?16384:4096}
+  private noSourceTemporary(domain:string):void {
+    try{fs.lstatSync(path.join(this.plans,this.filename('deletion-source',domain)+'.tmp'));fail()}
+    catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error}
+  }
   private instance(id:string):void {
     if(!this.instances.has(id))fail()
     verifyPrivateExecutionJournalDirectory(this.directory);verifyPrivateExecutionJournalDirectory(this.plans)
   }
   private current(record:ExecutionDomainRecord,digest:string):void {
     this.instance(record.owner.instance_id)
+    this.noSourceTemporary(record.domain_id)
     if(this.dependencies.assertCurrent(structuredClone(record),digest)!==true)fail()
   }
   private row(original:ExecutionDomainRecord,allowAbsent:boolean):void {
@@ -188,11 +193,14 @@ export class ExecutionDomainRetirementFiles {
     const value=journal.initial
     if(!keys(value,'files,operation_id,original,qualification_sha256,sql,version')||value.version!==1||!controlUuid(value.operation_id)
       ||!hash(value.qualification_sha256)||!['pending','dispatching','complete'].includes(value.sql)
-      ||!Array.isArray(value.files)||value.files.length!==3)fail()
+      ||!Array.isArray(value.files)||![3,4].includes(value.files.length))fail()
     const record=copyExecutionDomainRecord(value.original)
     if(!isDeepStrictEqual(record,value.original)||record.owner.instance_id!==instance||!hash(record.owner.runtime_id)
       ||!controlUuid(record.domain_id)||record.state!=='stopped')fail()
-    for(let i=0;i<3;i++) {
+    this.noSourceTemporary(record.domain_id)
+    // Old three-file intents cannot silently skip a new positive deletion source.
+    if(value.files.length===3&&this.readFile(this.filename('deletion-source',record.domain_id),16384)!==null)fail()
+    for(let i=0;i<value.files.length;i++) {
       const f=value.files[i],identity=f?.identity
       if(!keys(f,'identity,name,phase')||f.name!==this.filename(roles[i],record.domain_id)||!['pending','dispatching','complete'].includes(f.phase))fail()
       if(identity===null) {if(f.phase!=='complete')fail()}

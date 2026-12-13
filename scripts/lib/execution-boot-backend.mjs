@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import { createHash } from 'node:crypto'
 
 const hash = value => createHash('sha256').update(value).digest('hex')
@@ -7,7 +8,7 @@ const unverified = () => {
 }
 
 /** Read-only proof for old inert objects. Their original work accounting belongs to the ledger. */
-export function proveBootInventory(objects, domains, planFor, egressImage, requireEmpty = false) {
+export function proveBootInventory(objects, domains, planFor, egressImage, requireEmpty = false, deletionFor) {
   if (requireEmpty && objects.length !== 0) return unverified()
   const current = new Map(domains.map(row => [row.domain_id, row]))
   const seen = new Set(), roles = new Set(), facts = []
@@ -32,6 +33,17 @@ export function proveBootInventory(objects, domains, planFor, egressImage, requi
       || host.NanoCpus !== limit.nano_cpus || host.PidsLimit !== limit.pids
       || image !== (sidecar ? egressImage : JSON.parse(plan.request_json).image?.uri)) return unverified()
     seen.add(id);roles.add(key);facts.push([id, key])
+  }
+  for (const domainId of new Set(facts.map(([, key]) => key.split(':')[0]))) {
+    const present = objects.filter(object => object.labels['crabot.domain_id'] === domainId)
+    const source = deletionFor?.(domainId)
+    if (source) {
+      if (!Array.isArray(source) || source.length !== 2 || new Set(source.map(object => object.id)).size !== 2
+        || present.some(object => { const { state, ...identity } = object;
+          const names=['crabot.domain_id','crabot.plan_sha256','crabot.instance_id','crabot.runtime_id','crabot.commitment_id','opensandbox.io/id','opensandbox.io/egress-sidecar-for']
+          identity.labels=Object.fromEntries(names.filter(key=>identity.labels[key]!==undefined).map(key=>[key,identity.labels[key]]))
+          return !source.some(original => isDeepStrictEqual(original, identity)) })) return unverified()
+    } else if (present.length !== 2) return unverified()
   }
   facts.sort(([a], [b]) => a.localeCompare(b))
   return { stopped_objects: facts.length, inventory_sha256: hash(JSON.stringify(facts)),

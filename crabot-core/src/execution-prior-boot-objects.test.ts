@@ -3,7 +3,10 @@ import os from 'node:os'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ExecutionDomainDeletionSource } from './execution-domain-deletion-source.js'
+import { OpenSandboxCreationJournal } from './execution-opensandbox-creation.js'
 import { PrivateExecutionJournal } from './private-execution-journal.js'
+import { executionPriorBootRemovalTargets, removeExecutionPriorBootObjects } from './execution-prior-boot-removal.js'
 import { readExecutionPriorBootObjects, verifyExecutionPriorBootSavedObjects } from './execution-prior-boot-objects.js'
 import { readExecutionOriginalBackendObjects, verifyExecutionOriginalBackendSavedObjects } from './execution-prior-boot-objects.js'
 import type { OpenSandboxExecutionPlan } from './execution-opensandbox-types.js'
@@ -87,6 +90,33 @@ function fixture(pooled = false) {
 }
 
 describe('prior-boot original container ownership reader', () => {
+  it.each([0,1,2])('uses original durable deletion identities when %s exact objects remain, without claiming missing objects exited',async count=>{
+    const f=fixture(), domain=f.source.domains[0];domain.stop_requested=true
+    const plan=new PrivateExecutionJournal<OpenSandboxExecutionPlan>(f.input.plans,f.planFile,65536).initial
+    const creator=new OpenSandboxCreationJournal(f.input.plans,plan),creation=creator.load(domain).initial
+    if(creation.version!==2)throw Error('fixture')
+    const reader=new ExecutionDomainDeletionSource(f.input.plans,domain,plan,creation,creator.receipt(creation)!.initial,f.input.assertCurrent,f.input.egressImage)
+    const source=reader.capture(f.objects)
+    f.objects.splice(count)
+    const ids=f.objects.map(row=>row.Id)
+    f.platform.containers.mockImplementation(async()=>ids.map(Id=>({Id})))
+    f.platform.sandboxContainers.mockImplementation(async()=>ids.map(Id=>({Id})))
+    f.inventory.object_ids=ids;f.replaceInventory()
+    const proof=await readExecutionPriorBootObjects(f.input)
+    expect(proof.domains[0].objects).toHaveLength(count)
+    expect(proof.domains[0].deletion_source).toEqual(source)
+    expect(f.platform.container.mock.calls.map(([id])=>id).sort()).toEqual([workId,auxiliaryId])
+    expect(()=>verifyExecutionPriorBootSavedObjects(f.input,proof)).not.toThrow()
+    const scope={instance_id:instanceId,uid:f.input.account.uid,gid:f.input.account.gid,source_boot_id:oldBoot,core_id:coreId}
+    const targets=executionPriorBootRemovalTargets(scope,proof),removed:string[]=[]
+    expect(targets.map(row=>row.container_id)).toEqual([workId,auxiliaryId])
+    const removeStoppedContainer=vi.fn(async(id:string)=>{removed.push(id);const at=f.objects.findIndex(row=>row.Id===id);if(at>=0)f.objects.splice(at,1);const listed=ids.indexOf(id);if(listed>=0)ids.splice(listed,1)})
+    const result=await removeExecutionPriorBootObjects({scope,original:proof,targets,platform:{...f.platform,removeStoppedContainer},
+      assertCurrent:f.input.assertCurrent,persist:()=>true})
+    expect(result.map(row=>row.state)).toEqual(['absent','absent'])
+    expect(removed).toHaveLength(count)
+  })
+
   function pool(f:ReturnType<typeof fixture>) {
     const work=f.source.work_slots[0],c=f.source.commitments[0],pool_id='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
     const slot={baseline:{baseline_id:work.baseline_id,pool_id,slot_id:1,kind:'work' as const,resources:{memory_bytes:work.parent.memory_bytes,pids:work.parent.pids},
@@ -105,6 +135,49 @@ describe('prior-boot original container ownership reader', () => {
       slots:[{stock:{...slot,identity:{boot_id:boot,cgroup_inode:'600',invocation_id:'f'.repeat(32)}},source:original}]}
     return {...f.input,source}
   }
+  it.each([0,1,2])('preserves all original targets through pooled recovery with %s objects remaining',async count=>{
+    const f=fixture(true);f.source.domains[0].stop_requested=true
+    const plan=new PrivateExecutionJournal<OpenSandboxExecutionPlan>(f.input.plans,f.planFile,65536).initial
+    const creator=new OpenSandboxCreationJournal(f.input.plans,plan),creation=creator.load(f.source.domains[0]).initial
+    if(creation.version!==2)throw Error('fixture')
+    new ExecutionDomainDeletionSource(f.input.plans,f.source.domains[0],plan,creation,creator.receipt(creation)!.initial,f.input.assertCurrent,f.input.egressImage).capture(f.objects)
+    f.objects.splice(count)
+    f.platform.containers.mockImplementation(async()=>f.objects.map(row=>({Id:row.Id})))
+    f.platform.sandboxContainers.mockImplementation(async()=>f.objects.map(row=>({Id:row.Id})))
+    f.inventory.object_ids=f.objects.map(row=>row.Id);f.replaceInventory()
+    const input=pool(f),original=await readExecutionPoolPriorBootObjects(input),removed:string[]=[]
+    verifyExecutionPoolPriorBootSavedPlans(input,original)
+    const targets=executionPoolPriorBootRemovalTargets({...input,original})
+    expect(targets.map(row=>row.container_id)).toEqual([workId,auxiliaryId])
+    const result=await removeExecutionPoolPriorBootObjects({...input,original,targets,persist:()=>true,
+      platform:{...f.platform,removeStoppedContainer:async id=>{removed.push(id);f.objects.splice(f.objects.findIndex(row=>row.Id===id),1)}}})
+    expect(result.every(row=>row.state==='absent')).toBe(true);expect(removed).toHaveLength(count)
+  })
+
+  it.each(['source-owner','source-boot','source-receipt','extra-target','list-disagreement','404-conflict','wrong-image','running','missing-source'] as const)(
+    'refuses a conflicting deletion source or current observation: %s',async fault=>{
+      const f=fixture();f.source.domains[0].stop_requested=true
+      const plan=new PrivateExecutionJournal<OpenSandboxExecutionPlan>(f.input.plans,f.planFile,65536).initial
+      const creator=new OpenSandboxCreationJournal(f.input.plans,plan),creation=creator.load(f.source.domains[0]).initial
+      if(creation.version!==2)throw Error('fixture')
+      new ExecutionDomainDeletionSource(f.input.plans,f.source.domains[0],plan,creation,creator.receipt(creation)!.initial,f.input.assertCurrent,f.input.egressImage).capture(f.objects)
+      f.objects.splice(1)
+      const file='deletion-source-'+domainId+'.json'
+      if(fault==='source-owner')f.changeFile(file,value=>{value.owner.instance_id='0'.repeat(64)})
+      if(fault==='source-boot')f.changeFile(file,value=>{value.backend.boot_id=previousBoot})
+      if(fault==='source-receipt')f.changeFile(file,value=>{value.create_receipt_sha256='0'.repeat(64)})
+      if(fault==='missing-source')fs.unlinkSync(path.join(f.input.plans,file))
+      if(fault==='wrong-image')f.objects[0].Image='sha256:'+'9'.repeat(64)
+      if(fault==='running')f.objects[0].State.Running=true
+      if(fault==='extra-target'){const stranger=structuredClone(f.objects[0]);stranger.Id='9'.repeat(64);f.objects.push(stranger)}
+      f.platform.containers.mockImplementation(async()=>f.objects.map(row=>({Id:row.Id})))
+      f.platform.sandboxContainers.mockImplementation(async()=>f.objects.map(row=>({Id:row.Id})))
+      if(fault==='list-disagreement')f.platform.sandboxContainers.mockResolvedValue([])
+      if(fault==='404-conflict')f.platform.container.mockResolvedValueOnce(null)
+      f.inventory.object_ids=f.objects.map(row=>row.Id).sort();f.replaceInventory()
+      await expect(readExecutionPriorBootObjects(f.input)).rejects.toThrow('OUTCOME_UNKNOWN')
+    })
+
   it('reads actual private creation files and both stopped roles from a real-shaped pool subject without permanent control geometry',async()=>{
     const f=fixture(true),input=pool(f),files=f.files(),source=structuredClone(input.source)
     const proof=await readExecutionPoolPriorBootObjects(input)
