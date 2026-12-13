@@ -115,5 +115,7 @@ export class PrivateExecutionJournal<T> {
 }
 
 function checkName(file: string): void {
-  if(!/^[a-z][a-z0-9-]{0,63}\.json$/.test(file))throw new Error('Execution journal filename must be fixed')
+  if(!/^(?:[a-z][a-z0-9-]{0,63}|[a-f0-9]{64})\.json$/.test(file))throw new Error('Execution journal filename must be fixed')
 }
+
+export { verifyDirectory as verifyPrivateExecutionJournalDirectory, syncDirectory as syncPrivateExecutionJournalDirectory }

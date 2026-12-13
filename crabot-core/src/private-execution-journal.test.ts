@@ -13,6 +13,23 @@ afterEach(() => {
   for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
 })
 
+describe.skipIf(process.platform === 'win32')('fixed domain-GC instance filenames', () => {
+  it('accepts the exact SHA-256 instance filename including a leading digit', () => {
+    const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'crabot-journal-instance-')))
+    directories.push(directory);fs.chmodSync(directory, 0o700)
+    const file = '0'.repeat(64) + '.json'
+    PrivateExecutionJournal.initialize(directory, file, { version: 1 })
+    const journal = new PrivateExecutionJournal(directory, file, 8192)
+    journal.write({ version: 2 });journal.remove()
+    expect(fs.readdirSync(directory)).toEqual([])
+  })
+
+  it.each(['0.json', '0'.repeat(63) + '.json', '0'.repeat(65) + '.json', '../' + '0'.repeat(64) + '.json', 'a/b.json'])(
+    'rejects an arbitrary or non-exact hash filename: %s', file => {
+      expect(() => PrivateExecutionJournal.initialize('/unused', file, {})).toThrow('Execution journal filename must be fixed')
+    })
+})
+
 describe.skipIf(process.platform === 'win32')('private execution journal special files', () => {
   it.each(['load', 'write', 'republish'])('rejects a FIFO without blocking during %s', operation => {
     const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'crabot-journal-fifo-')))
