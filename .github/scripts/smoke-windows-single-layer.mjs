@@ -13,7 +13,14 @@ const info = JSON.parse(await fs.readFile(path.join(project, 'installer-location
 assert.equal(info.bootstrap, 'windows-first-launch')
 const distribution = path.join(project, 'distribution'), installers = (await fs.readdir(distribution)).filter(file => file.endsWith('offline-candidate.exe'))
 assert.equal(installers.length, 1)
-const root = await fs.mkdtemp(path.join(tmpdir(), 'Crabot exact EXE ')), target = path.join(root, '选择的程序 目录'), started = Date.now()
+// An ASCII target with spaces. A non-ASCII name here is not representable in
+// the system code page of an en-US runner, and the shortcut API fails through
+// it (probe run 49057609102: ASCII resolves, a CJK name is rejected and a
+// silent write leaves question marks in the link). A Chinese-locale system
+// resolves the same name; real installs there also rewrite the links on first
+// launch. Non-ASCII installation paths are covered end to end by the removal
+// acceptance in desktop.yml, which starts the application from one.
+const root = await fs.mkdtemp(path.join(tmpdir(), 'Crabot exact EXE ')), target = path.join(root, 'chosen programs dir'), started = Date.now()
 let failure
 try {
   await execute(path.join(distribution, installers[0]), ['/S', '/D=' + target], { windowsVerbatimArguments: true, timeout: 600000, maxBuffer: 16 * 1024 * 1024 })
