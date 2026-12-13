@@ -156,7 +156,8 @@ test('offline installer discovery loads outside the checkout without Core or old
   const f = await defaultFixture(t), bootstrap = path.join(f.home, 'installer/bootstrap')
   const repository = fileURLToPath(new URL('../../../', import.meta.url))
   for (const relative of ['scripts/lib/legacy-desktop.mjs', 'scripts/lib/source-installation.mjs', 'scripts/lib/legacy-release-identity.mjs', 'scripts/lib/legacy-release-files.mjs',
-    'scripts/lib/mode.mjs', 'scripts/lib/process-identity.cjs', 'scripts/desktop/legacy-releases.json', 'crabot-native/build/Release/crabot-native.node']) {
+    'scripts/lib/mode.mjs', 'scripts/lib/process-identity.cjs', 'scripts/lib/native-build.cjs',
+    'scripts/desktop/legacy-releases.json', 'crabot-native/build/Release/crabot-native.node']) {
     const target = path.join(bootstrap, relative)
     await fs.mkdir(path.dirname(target), { recursive: true }); await fs.copyFile(path.join(repository, relative), target)
   }

@@ -48,7 +48,12 @@ async function run({ guiRunning = false, coreRunning = false, cancel = false, im
     if (name === './controller.js') return { DesktopController: Controller }
     if (name === './login-startup.js') return { LoginStartup: class {} }
     if (name === './operation-progress-window.js') return { createOperationProgressWindow: () => ({ ready: Promise.resolve(), update() {}, close() { effects.push('progress-closed') } }) }
-    if (name === './installation-entries.js') return { replaceInstallationEntries: async () => { effects.push('entries') } }
+    if (name === './installation-entries.js') return {
+      replaceInstallationEntries: async () => { effects.push('entries') },
+      // The Windows desktop directory the real module resolves; the fixture
+      // home carries no APPDATA override, so this is the plain home fallback.
+      resolveWindowsDesktopDir: (home, env, app) => path.join(home, 'Desktop'),
+    }
     return resolve(name)
   } })
   let result, error
