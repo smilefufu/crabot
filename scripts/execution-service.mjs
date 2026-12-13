@@ -1,10 +1,10 @@
-// Native _execution-service clears the environment/fds and selects this exact release.
-// Keep this prelude free of native and third-party imports until the whole payload is verified.
+// Native service roles clear the environment/fds and select this exact release.
+// Keep this prelude free of native and third-party imports until its fixed material set is verified.
 import { fileURLToPath } from 'node:url'
 import fs from 'node:fs'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
-import { verifyExecutionInstallation } from './lib/root-execution-installation.mjs'
+import { verifyExecutionInstallation, verifyLinuxUserExecutionBaseInstallation } from './lib/root-execution-installation.mjs'
 import product from './lib/product-runtime.cjs'
 import { executionInstallRetry } from './lib/execution-install-diagnostics.mjs'
 import { activeExecutionBootInvocation, executionManagerState } from './lib/execution-systemd-boot.mjs'
@@ -12,8 +12,15 @@ import { activeExecutionBootInvocation, executionManagerState } from './lib/exec
 const root = path.resolve(fileURLToPath(new URL('../', import.meta.url)))
 let stage = 'verify_installation'
 try {
-  if (process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0 || process.argv.length !== 2) throw new Error('unverified invocation')
-  const installed = await verifyExecutionInstallation(root)
+  const personalBase = process.argv.length === 3 && process.argv[2] === 'user-base'
+  if (process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0 || process.argv.length !== 2 && !personalBase) throw new Error('unverified invocation')
+  const installed = personalBase
+    ? Object.freeze({ ...await verifyLinuxUserExecutionBaseInstallation(root), deployment_mode: 'user' })
+    : await verifyExecutionInstallation(root)
+  const qualifyComplete = async () => {
+    const current = await verifyExecutionInstallation(root)
+    return current.core_id === installed.core_id && current.deployment_mode === installed.deployment_mode
+  }
   const runtime = product.loadProductRuntime(root, { required: true })
   if (process.execPath !== installed.programs.node || !runtime.executables.python) throw new Error('unverified runtime')
   const python = fs.realpathSync(path.join(runtime.pythonHome, 'bin/python3.12'))
@@ -47,7 +54,7 @@ try {
   const uplink = resolveLinuxAccount('crabot-execution-uplink')
   const bootActivation = await activeExecutionBootInvocation()
   stage = 'recover_original_platform'
-  const service = await listenExecutionServices(native, (generation, assertOwner) => {
+  const service = await listenExecutionServices(native, async (generation, assertOwner) => {
     stage = 'verify_first_install'
     const first = new ExecutionPlatformInstallJournal(executionInstallFile, assertOwner)
     const handoff = new ExecutionPlatformUpgradeJournal(executionPlatformUpgradeFile, assertOwner)
@@ -63,13 +70,15 @@ try {
       stage = 'verify_boot_recovery'
       boot = assertExecutionBootPrepared(install, new ExecutionPlatformBootJournal(executionBootRecoveryFile, assertOwner), binding)
     }
+    if (personalBase) {
+      // The existing installed graph includes backend execution, so base integrity alone cannot qualify it.
+      stage = 'verify_backend_material'
+      if (!await qualifyComplete()) throw new Error('unverified backend installation')
+    }
     stage = 'recover_original_platform'
     return createInstalledLinuxExecutionServices({ root, core_id: installed.core_id, deployment_mode: installed.deployment_mode,
       programs: installed.programs, python, native, registry, uplink, boot,
-      qualifyInstallation: async () => {
-        const current = await verifyExecutionInstallation(root)
-        return current.core_id === installed.core_id && current.deployment_mode === installed.deployment_mode
-      },
+      qualifyInstallation: qualifyComplete,
       assertAvailable,
     }, generation, assertOwner)
   })
@@ -110,6 +119,7 @@ try {
     verify_boot_recovery: '检查 crabot-execution-boot.service 及本次开机的恢复记录。修复可确认的前提后通过固定 boot unit 复验，保留原设施和账本。',
     verify_platform: '检查 Linux real/effective root 与固定受管入口。',
     verify_user_registration: '检查 /var/lib/crabot-user-sandbox 的原 Root 目录、本机机器标识与本人 installation.json，保留原登记、账本和成果；不要另建空记录代替损坏登记。',
+    verify_backend_material: '启动底座已核验，现有执行后端仍须核对完整匹配发行；检查 .execution-runtime、.execution-images 及固定程序，保留原账和未确认工作。',
     verify_capacity_profile: '检查当前完整发行的 execution-profile.json、架构及预算覆盖，使用匹配完整安装包修复。',
     read_original_platform_identity: '检查 /var/lib/crabot-execution 内原 object-capacity.json、platform-key.json 和 uplink-account.json 的身份与私有权限；不重建原凭据。',
     verify_fixed_services: '检查固定 control/network/engine/server/uplink 服务定义、原 MainPID/InvocationID 和实际限额；不借接替换进程。',

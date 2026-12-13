@@ -5,7 +5,7 @@ import path from 'node:path'
 import { tmpdir } from 'node:os'
 import { spawn } from 'node:child_process'
 
-async function run(t, scenario) {
+async function run(t, scenario, personalBase = false) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(tmpdir(), 'crabot-execution-mode-')))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const write = (name, text) => { fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true }); fs.writeFileSync(path.join(root, name), text) }
@@ -17,10 +17,16 @@ async function run(t, scenario) {
   write('preload.mjs', `import fs from 'node:fs';Object.defineProperty(process,'platform',{value:'linux'});process.getuid=()=>0;process.geteuid=()=>0;
     const read=fs.readFileSync;fs.readFileSync=(p,...args)=>p==='/proc/sys/kernel/random/boot_id'?'b0000000-0000-4000-8000-000000000001':read(p,...args);`)
   write('runtime/bin/python3.12', 'fixture-runtime-not-executed'); write('execution-profile.json', '{}')
-  write('scripts/lib/root-execution-installation.mjs', prefix + `let n=0;export const verifyExecutionInstallation=async()=>{
-    n++;return {core_id:'a'.repeat(64),deployment_mode:process.env.SCENARIO==='system'||process.env.SCENARIO==='changed'&&n>1?'system':'user',
-      programs:{node:process.execPath,controller:root+'/fixed-controller',core:root+'/fixed-core',helper:root+'/fixed-helper'}};
-  }`)
+  write('scripts/lib/root-execution-installation.mjs', prefix + `let n=0;
+    const installed=()=>({core_id:'a'.repeat(64),programs:{node:process.execPath,controller:root+'/fixed-controller',core:root+'/fixed-core',helper:root+'/fixed-helper'}});
+    export const verifyExecutionInstallation=async()=>{mark('full-qualification');
+      if(process.env.SCENARIO==='backend-broken')throw Error('backend material absent');
+      n++;return {...installed(),deployment_mode:process.env.SCENARIO==='system'||process.env.SCENARIO==='changed'&&n>1?'system':'user'};
+    };
+    export const verifyLinuxUserExecutionBaseInstallation=async()=>{mark('base-qualification');
+      if(process.env.SCENARIO==='base-broken'||process.env.SCENARIO==='system')throw Error('base or mode unqualified');
+      return installed();
+    }`)
   write('scripts/lib/product-runtime.cjs', `module.exports={loadProductRuntime:()=>({executables:{python:process.env.FIXTURE_ROOT+'/runtime/bin/python3.12'},pythonHome:process.env.FIXTURE_ROOT+'/runtime'})}`)
   write('scripts/lib/execution-install-diagnostics.mjs', 'export const executionInstallRetry=()=>"fixed repair"')
   write('scripts/lib/execution-systemd-boot.mjs', 'export const activeExecutionBootInvocation=async()=>null;export const executionManagerState=async()=>"running"')
@@ -35,7 +41,7 @@ async function run(t, scenario) {
   write('crabot-core/dist/execution-platform-install.js', `export const executionInstallFile='fixed';export class ExecutionPlatformInstallJournal{
     read(){return {binding:{boot_id:'b0000000-0000-4000-8000-000000000001'}}}
   }`)
-  write('crabot-core/dist/execution-platform-upgrade.js', 'export const executionPlatformUpgradeFile="fixed";export class ExecutionPlatformUpgradeJournal{read(){return null}};export const activeExecutionPlatformInstall=first=>first')
+  write('crabot-core/dist/execution-platform-upgrade.js', 'export const executionPlatformUpgradeFile="fixed";export class ExecutionPlatformUpgradeJournal{read(){return null}};export const activeExecutionPlatformInstall=first=>{if(process.env.SCENARIO==="unprepared")throw Error("not prepared");return first}')
   write('crabot-core/dist/execution-platform-boot.js', 'export const executionBootRecoveryFile="fixed";export class ExecutionPlatformBootJournal{};export const assertExecutionBootPrepared=()=>{throw new Error("unexpected boot")};')
   write('crabot-core/dist/execution-service-listener.js', prefix + `export const listenExecutionServices=async(native,factory)=>{
     await factory('c0000000-0000-4000-8000-000000000001',()=>{});
@@ -47,7 +53,7 @@ async function run(t, scenario) {
     return {};
   }`)
   let stdout = '', stderr = '', signalled = false
-  const child = spawn(process.execPath, ['--import', path.join(root, 'preload.mjs'), path.join(root, 'scripts/execution-service.mjs')], {
+  const child = spawn(process.execPath, ['--import', path.join(root, 'preload.mjs'), path.join(root, 'scripts/execution-service.mjs'), ...(personalBase ? ['user-base'] : [])], {
     env: { PATH: process.env.PATH, FIXTURE_ROOT: root, SCENARIO: scenario }, stdio: ['ignore', 'pipe', 'pipe'],
   })
   const result = await new Promise((resolve, reject) => {
@@ -83,4 +89,39 @@ test('a failed personal registration source never constructs the control graph o
 test('Root qualification rejects a changed metadata deployment mode within the same service generation', async t => {
   const r = await run(t, 'changed'); assert.equal(r.code, 0, r.stderr)
   assert.ok(r.events.includes('graph:user:false')); assert.ok(r.events.includes('closed'))
+})
+
+test('fixed personal base prelude preserves full qualification of the existing backend graph', async t => {
+  const r = await run(t, 'user', true); assert.equal(r.code, 0, r.stderr)
+  assert.equal(r.events.filter(value => value === 'base-qualification').length, 1)
+  assert.equal(r.events.filter(value => value === 'full-qualification').length, 2)
+  assert.ok(r.events.includes('personal-account'))
+  assert.ok(r.events.includes('graph:user:true')); assert.ok(!r.events.includes('system-registry'))
+})
+
+test('personal base alone never qualifies the existing backend graph after backend damage', async t => {
+  const r = await run(t, 'backend-broken', true); assert.equal(r.code, 1)
+  assert.ok(r.events.includes('base-qualification')); assert.ok(r.events.includes('full-qualification'))
+  assert.match(r.stderr, /verify_backend_material/)
+  assert.ok(!r.events.some(value => value.startsWith('graph:')))
+})
+
+test('original full entry still refuses backend material failure before loading the graph', async t => {
+  const r = await run(t, 'backend-broken'); assert.equal(r.code, 1)
+  assert.match(r.stderr, /verify_installation/); assert.ok(r.events.includes('full-qualification'))
+  assert.ok(!r.events.includes('base-qualification')); assert.ok(!r.events.some(value => value.startsWith('graph:')))
+})
+
+for (const scenario of ['base-broken', 'system']) {
+test('personal base rejects ' + scenario + ' before importing the service graph', async t => {
+  const r = await run(t, scenario, true); assert.equal(r.code, 1)
+  assert.ok(r.events.includes('base-qualification')); assert.match(r.stderr, /verify_installation/)
+  assert.ok(!r.events.some(value => value.startsWith('personal-registry:') || value.startsWith('graph:')))
+})
+}
+
+test('personal base qualification does not bypass the original platform preparation gate', async t => {
+  const r = await run(t, 'unprepared', true); assert.equal(r.code, 1)
+  assert.match(r.stderr, /verify_first_install/); assert.ok(r.events.includes('base-qualification'))
+  assert.ok(!r.events.some(value => value.startsWith('graph:')))
 })
