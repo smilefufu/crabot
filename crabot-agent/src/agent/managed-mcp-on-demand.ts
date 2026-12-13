@@ -100,7 +100,11 @@ export class ManagedMcpOnDemand {
 
   close(): Promise<void> {
     this.retired = true
-    return this.stopCurrent()
+    return this.stopCurrent().catch(error => {
+      // Unknown cleanup still blocks ordinary use; explicit same-config recovery must remain reachable.
+      if (this.lastError?.code === 'cleanup_unknown') this.retired = false
+      throw error
+    })
   }
 
   private async ensureOpen(requireIdle?: true): Promise<ManagedMcpConnection> {

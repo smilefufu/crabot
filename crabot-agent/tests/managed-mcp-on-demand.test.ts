@@ -71,6 +71,30 @@ describe('on-demand managed MCP lifecycle', () => {
     }
   })
 
+  it('keeps ordinary calls blocked after failed retirement while permitting an explicit original-stop check', async () => {
+    const first = managedConnection(vi.fn(async () => { throw new Error('Root disconnected during cleanup') }))
+    const second = managedConnection()
+    let confirmed = false
+    const open = vi.fn(async (_signal: AbortSignal, _changed: () => void, requireIdle?: true) => {
+      if (open.mock.calls.length === 1) return first
+      expect(requireIdle).toBe(true)
+      if (!confirmed) throw new ManagedMcpCallError('capacity_wait')
+      return second
+    })
+    const service = new ManagedMcpOnDemand('git', catalogue, open)
+    try {
+      await service.use(signal(), async () => {})
+      await expect(service.close()).rejects.toMatchObject({ code: 'cleanup_unknown' })
+      await expect(service.use(signal(), async () => {})).rejects.toMatchObject({ code: 'cleanup_unknown' })
+      await expect(service.restart(signal())).rejects.toMatchObject({ code: 'capacity_wait' })
+      await expect(service.use(signal(), async () => {})).rejects.toMatchObject({ code: 'cleanup_unknown' })
+      confirmed = true
+      await service.restart(signal())
+      await expect(service.use(signal(), async connection => connection)).resolves.toBe(second)
+      expect(first.close).toHaveBeenCalledOnce()
+    } finally { await service.close().catch(() => {}) }
+  })
+
   it('cancels one waiter without stopping the shared first connection', async () => {
     let finish!: (connection: ReturnType<typeof managedConnection>) => void
     const opened = managedConnection()

@@ -228,13 +228,15 @@ export class McpConnector {
     const replacedDemand = [...this.clients].filter((entry): entry is [string, ManagedMcpOnDemand] =>
       entry[1] instanceof ManagedMcpOnDemand && candidate.clients.get(entry[0]) !== entry[1])
     await Promise.all(replacedDemand.map(async ([name, current]) => {
+      const originalDigest = this.configDigests.get(name)
       try { await current.close() } catch {
         const replacement = candidate.clients.get(name)
         if (replacement && candidate.borrowedCatalogs.get(name)?.client !== replacement) {
           await replacement.close().catch(() => {})
         }
         candidate.clients.set(name, current)
-        candidate.configDigests.delete(name)
+        if (originalDigest) candidate.configDigests.set(name, originalDigest)
+        else candidate.configDigests.delete(name)
         candidate.serverCatalogs.delete(name)
         candidate.markServerStale(name)
         candidate.serverStatuses.set(name, current.status)

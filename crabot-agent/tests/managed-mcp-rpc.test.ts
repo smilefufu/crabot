@@ -245,6 +245,37 @@ describe('Agent stdio through actual Core MCP wiring', () => {
       await f.cleanup()
     }
   }, 10_000)
+  it('retains exact configuration identity across failed disable and restore so explicit recovery can reach Core', async () => {
+    const f = await fixture(false, undefined, true)
+    const connector = new McpConnector(f.factory, () => tools)
+    const config = { ...fixedGit, args: [...fixedGit.args] }
+    try {
+      await connector.connectAll([config])
+      expect(await connector.reconnectOne(config)).toMatchObject({ status: 'error' })
+      await connector.replaceWith(await connector.prepareReplacement([]))
+      await connector.replaceWith(await connector.prepareReplacement([config]))
+      expect(connector.getAllTools()).toHaveLength(0)
+      const openings = () => f.requests.filter(request => request.operation === 'open')
+      const beforeChanged = openings().length
+      expect(await connector.reconnectOne({ ...config, env: { DIFFERENT_CONFIG: '1' } })).toMatchObject({ status: 'error' })
+      expect(openings()).toHaveLength(beforeChanged)
+      expect(await connector.reconnectOne(config)).toMatchObject({ status: 'error' })
+      expect(f.creates).toHaveBeenCalledOnce()
+      expect(f.stops).toHaveBeenCalledOnce()
+      f.confirmOriginalStop()
+      expect(await connector.reconnectOne(config)).toMatchObject({ name: 'git', status: 'connected' })
+      const authorization = { role: 'manager', entry: 'mcp_skill', available: () => true, check: async () => allowed } as const
+      const git = authorizeTool(connector.getAllTools().find(tool => tool.name === 'mcp__git__git_log')!, authorization)
+      expect(await git.call({ text: 'new-after-restored-config' }, {})).toMatchObject({ output: 'new-after-restored-config' })
+      expect(f.creates).toHaveBeenCalledTimes(2)
+      expect(f.stops).toHaveBeenCalledOnce()
+      expect(openings().slice(1)).toEqual(Array(2).fill(expect.objectContaining({ require_idle: true })))
+    } finally {
+      await connector.disconnectAll()
+      await f.cleanup()
+    }
+  }, 10_000)
+
   it('carries a bounded MCP result larger than one 64 KiB transport buffer', async () => {
     const f = await fixture()
     try {
