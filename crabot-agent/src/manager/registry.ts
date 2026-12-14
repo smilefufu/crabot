@@ -1130,6 +1130,7 @@ export class ManagerRegistry {
           detail: {
             ...(event.detail ?? {}),
             ...(event.task_status ? { outcome: event.task_status } : {}),
+            ...(found.worker.report_to.thread_id ? { thread_id: found.worker.report_to.thread_id } : {}),
             trigger_type: found.worker.origin.trigger_type,
             task_id: found.worker.task.id,
             request_id: found.worker.origin.request?.request_id,

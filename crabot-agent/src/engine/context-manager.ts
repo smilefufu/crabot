@@ -184,7 +184,7 @@ const SUMMARY_EXCERPTS_HEADER =
   '\n\n[以下为已折叠历史中的近期高价值原话摘录（按时间正序，原样保留，未经摘要改写）]\n'
 
 export const MANAGER_SUMMARY_RECALL_HINT =
-  '如需核实早于此时间的原始口径、约定或细节，请调用 get_history(keyword=..., before=...) 回查聊天记录；如需核实执行器运行状态或各轮历史汇报原文，请用 list_workers / get_worker_state / get_worker_turn 查询'
+  '如需核实早于此时间的原始口径、约定或细节，请调用 get_history(keyword=..., before=...) 回查聊天记录，或用 get_history(thread_id=...) 回查指定话题完整讨论；如需核实执行器运行状态或各轮历史汇报原文，请用 list_workers / get_worker_state / get_worker_turn 查询'
 
 const SUMMARY_INPUT_BUDGET_RATIO = 0.8
 const OMISSION_MARKER = '[内容已省略：上下文容量裁剪，不能视为完整证据]'
@@ -620,6 +620,7 @@ const DEFAULT_COMPACT_SYSTEM_PROMPT = `你正在为一个长任务压缩上下�
 - 关键文件、命令、测试/验证结果、数据结论或决策依据；同主题只保留最新权威结果。
 - 任务板、项目文档或代码仓库已有持久正文时，只记索引路径/ID 与关键结论，不要抄录大段原文或工具 JSON。
 - 涉及执行器运行状态或历史汇报时，保留执行器 worker_id、关键回合 turn_id、当前状态与核心结论（只留指针与结论，不抄大段原文）。
+- 涉及群内 Thread（话题）讨论时，保留活跃 thread_id、一句话主题与关联 worker_id 指针（不抄大段原文）。
 - 工具调用只保留会改变后续判断的关键结果（含失败结果，避免重跑或误判成功），省略无关过程流水。
 
 已作废或被替换的信息:
@@ -636,7 +637,7 @@ const DEFAULT_COMPACT_SYSTEM_PROMPT = `你正在为一个长任务压缩上下�
 - 已经完成、取消或被用户否定的事项与已完结的旧提醒全部移出，不要堆砌历史“不要重复”清单。
 
 压缩规则:
-- 优先保留当前目标、用户纠偏、用户决定、硬约束及来源、仍易误用的作废信息、关键验证证据（含关键 worker_id / turn_id 指针）和当前下一步。
+- 优先保留当前目标、用户纠偏、用户决定、硬约束及来源、仍易误用的作废信息、关键验证证据（含关键 worker_id / turn_id / thread_id 指针）和当前下一步。
 - 主动控制篇幅（软目标约 2000~4000 字）：合并已完结里程碑、删除跨节重复表述、将持久状态收窄为索引，但绝不能为了缩短而丢失会改变后续决策的信息。
 - 不要按时间线流水账复述对话。
 - 不要把旧结论和新纠偏混在一起；冲突时，以用户最后明确纠正或确认的内容为准。

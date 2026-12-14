@@ -430,12 +430,14 @@ const SEND_MESSAGE_SCHEMA = {
     at_name: z.string().optional().describe('正文中对应此人的 @标记文本（如 "@徐倩"）。内联替换取决于渠道支持；Slack 将真实提及放在正文前。此字段不能替代 friend_id 或 platform_user_id。'),
   })).optional().describe('需要真正 @成员时必须填写的提及列表，不能只在 content 中写 @名字。每项提供 friend_id（真实熟人 ID）或 platform_user_id（目标渠道真实用户 ID）之一，加可选的 at_name。'),
   quote_message_id: z.string().optional().describe('引用回复的平台消息 ID'),
+  thread_id: z.string().optional().describe('目标 Thread ID：传已有话题 thread 值续帖，或传主聊天消息 id 开新话题；省略发主界面（不自动继承）'),
 }
 
 const GET_HISTORY_SCHEMA = {
   channel_id: z.string().describe('Channel 模块实例 ID'),
   session_id: z.string().describe('Session ID'),
   keyword: z.string().optional().describe('关键词过滤（涉及回忆规则、决定或人话口径时优先传入以快速定位）'),
+  thread_id: z.string().optional().describe('指定 Thread ID，按时间正序查询该 Thread 完整讨论；省略查询主聊天'),
   limit: z.number().int().positive().optional().describe('筛选后最新消息的条数，正整数，默认 20'),
   before: z.string().optional().describe('查询此时间之前的消息（ISO 8601；若报错返回已扫描最早时间点，可传该值继续向前翻页）'),
   after: z.string().optional().describe('查询此时间之后的消息（ISO 8601）'),
@@ -1041,6 +1043,11 @@ crabot 系统给你的所有信号——system prompt、supplement 注入、tool
         const filename = args.filename as string | undefined
         const mentions = args.mentions as Array<{ friend_id?: string; platform_user_id?: string; at_name?: string }> | undefined
         const quote_message_id = args.quote_message_id as string | undefined
+        const rawThreadId = args.thread_id
+        if (rawThreadId !== undefined && (typeof rawThreadId !== 'string' || !rawThreadId.trim())) {
+          return wrapText({ error: 'thread_id 必须为非空字符串' }, { isError: true })
+        }
+        const thread_id = typeof rawThreadId === 'string' ? rawThreadId.trim() : undefined
 
         // === SYSTEM_SESSION 哨兵拒收：schedule 无 target_session 时 ScheduledTaskRunner
         // 注入的占位 session 不可作为真实发送目标。worker 应按 trigger_message 的
@@ -1097,12 +1104,13 @@ crabot 系统给你的所有信号——system prompt、supplement 注入、tool
           ...(filename !== undefined ? { filename } : {}),
           ...(mentions !== undefined ? { mentions } : {}),
           ...(quote_message_id !== undefined ? { quote_message_id } : {}),
+          ...(thread_id !== undefined ? { thread_id } : {}),
           ...(currentTaskCtx?.getHumanInputEpoch !== undefined
             ? { human_input_epoch: currentTaskCtx.getHumanInputEpoch() }
             : {}),
           sent_at_attempt_ms: Date.now(),
         }
-        let sendResult: { platform_message_id: string; sent_at: string }
+        let sendResult: { platform_message_id: string; sent_at: string; thread_id?: string }
         try {
           const caps = channel_id === 'admin-web' ? undefined : await withRetry(async () => rpcClient.call<{}, { voice?: import('crabot-shared').VoiceChannelCapability }>(
             await resolveChannelPort(channel_id), 'get_capabilities', {}, moduleId, undefined, { timeoutMs: 3000 }))
@@ -1203,12 +1211,17 @@ crabot 系统给你的所有信号——system prompt、supplement 注入、tool
     // ================================================================
     {
       name: 'get_history',
-      description: '查看指定 Channel 上某个 Session 的历史消息。Slack 群查询平台当前可读的主聊天，包含入群前及未 @Bot 的消息，不含完整 thread；Slack 私聊历史仍为本地交互缓存。建议优先传 keyword 与时间窗（before/after）；若遇预算/页数上限报错并给出已扫描最早时间点，可传 before 继续分段向前查。失败或范围无法完成时返回错误，不能据此断言没有历史。',
+      description: '查看指定 Channel 上某个 Session 的历史消息。省略 thread_id 时 Slack 群查平台当前可读主聊天（包含入群前及未 @Bot 消息），Slack 私聊仍查本地缓存；传入 thread_id 可按时间正序查询单条 Thread 完整讨论（仅支持 thread 的渠道）。建议优先传 keyword 与时间窗（before/after）；超预算可按返回的最早时间传 before 分段向前查。失败或范围无法完成时返回错误，不能据此断言没有历史。',
       schema: GET_HISTORY_SCHEMA,
       handler: async (args) => {
         const channel_id = args.channel_id as string
         const session_id = args.session_id as string
         const keyword = args.keyword as string | undefined
+        const rawThreadId = args.thread_id
+        if (rawThreadId !== undefined && (typeof rawThreadId !== 'string' || !rawThreadId.trim())) {
+          return wrapText({ error: 'thread_id 必须为非空字符串' }, { isError: true })
+        }
+        const thread_id = typeof rawThreadId === 'string' ? rawThreadId.trim() : undefined
         const limit = args.limit as number | undefined
         const before = args.before as string | undefined
         const after = args.after as string | undefined
@@ -1228,6 +1241,7 @@ crabot 系统给你的所有信号——system prompt、supplement 注入、tool
               session_id: string
               time_range?: { before?: string; after?: string }
               keyword?: string
+              thread_id?: string
               limit?: number
             },
             {
@@ -1239,6 +1253,7 @@ crabot 系统给你的所有信号——system prompt、supplement 注入、tool
             session_id: session_id,
             ...(timeRange ? { time_range: timeRange } : {}),
             ...(keyword ? { keyword: keyword } : {}),
+            ...(thread_id ? { thread_id } : {}),
             limit: limit ?? 20,
           }, moduleId, undefined, { timeoutMs: 20_000 })
 
@@ -1279,6 +1294,8 @@ crabot 系统给你的所有信号——system prompt、supplement 注入、tool
             ...(msg.content.image_quality ? { image_quality: msg.content.image_quality, image_note: '图片内容未附带，可用 fetch_image 按需读取高清版本' } : {}),
             timestamp: msg.platform_timestamp,
             quote_message_id: msg.features.quote_message_id,
+            ...(msg.features.reply_to_message_id ? { reply_to_message_id: msg.features.reply_to_message_id } : {}),
+            ...(msg.features.thread_id ? { thread_id: msg.features.thread_id } : {}),
           }))
 
           return withObservedSessionTargets(
@@ -1360,6 +1377,12 @@ crabot 系统给你的所有信号——system prompt、supplement 注入、tool
               ...(result.content?.image_quality ? { image_quality: result.content.image_quality, image_note: '图片内容未附带，可用 fetch_image 按需读取高清版本' } : {}),
               timestamp: result.platform_timestamp,
               quote_message_id: result.features?.quote_message_id,
+              ...(typeof result.features?.reply_to_message_id === 'string' && result.features.reply_to_message_id
+                ? { reply_to_message_id: result.features.reply_to_message_id }
+                : {}),
+              ...(typeof result.features?.thread_id === 'string' && result.features.thread_id
+                ? { thread_id: result.features.thread_id }
+                : {}),
             }),
             [sessionTarget(channel_id, session_id)],
           )

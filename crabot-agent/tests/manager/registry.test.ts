@@ -852,6 +852,36 @@ describe('ManagerRegistry', () => {
     expect(rendered).toContain('"trigger_type":"message"')
     expect(rendered).toContain('"task_id":"task-memory"')
     expect(rendered).toContain('"outcome":"completed"')
+    expect(rendered).not.toContain('"thread_id"')
+  })
+
+  it('routeWorkerEvent: 为带 thread_id 的 Worker 在事件 detail 中透出 thread_id', async () => {
+    const { adapter, queue, calls } = makeAdapter()
+    queue.push({ text: '已收到话题执行器完成事件', stopReason: 'end_turn' })
+    const owningKey = 'feishu::group-thread' as ManagerKey
+    const baseWorker = makeLedgerWorker('w-threaded', owningKey)
+    const worker = {
+      ...baseWorker,
+      report_to: { ...baseWorker.report_to, thread_id: 'om_thread_1' },
+    }
+    const registry = new ManagerRegistry(baseRegistryDeps({
+      adapter,
+      ledger: fakeLedger({ 'w-threaded': worker }),
+    }))
+
+    await registry.routeWorkerEvent({
+      ts: '2026-01-01T00:00:00.000Z',
+      kind: 'state_changed',
+      worker_id: 'w-threaded',
+      seq: 2,
+      task_status: 'completed',
+      detail: { to: 'exited', summary: '话题处理完毕' },
+    })
+
+    const rendered = calls[0].messages.map((message) =>
+      typeof message.content === 'string' ? message.content : JSON.stringify(message.content),
+    ).join('\n')
+    expect(rendered).toContain('"thread_id":"om_thread_1"')
   })
 
   it('routeWorkerEvent: 台账查不到该 worker 时落系统线程', async () => {

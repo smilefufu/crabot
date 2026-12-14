@@ -265,7 +265,7 @@ function messagingToolToDefinition(tool: MessagingTool, deps: ToolFaceDeps): Too
   if (isSendMessage) {
     description = deps.voice
       ? '向指定会话发送文本、媒体 URL 或本地文件。当前语音会话的回复使用 <voice_reply>...</voice_reply>，本工具用于其它渠道的消息投递；标签外的普通 assistant text 留作内部记录。只发送人类需要知道的进展、结果或问题，不外发内部系统提醒。已成功投递的内容不重复发送；没有后续工作或需要等待人类回复时，结束本回合，无需再发送收尾消息。'
-      : '向指定会话发送文本、媒体 URL 或本地文件。人类只能看到成功投递的消息；普通 assistant text 留作内部记录，不代表已经回复。只发送人类需要知道的进展、结果或问题，不外发内部系统提醒。已成功投递的内容不重复发送；没有后续工作或需要等待人类回复时，结束本回合，无需再发送收尾消息。'
+      : '向指定会话发送文本、媒体 URL 或本地文件。人类只能看到成功投递的消息；普通 assistant text 留作内部记录，不代表已经回复。回复带 thread="..." 的话题时显式传相同 thread_id，对主群消息开新话题时传该消息 id 作为 thread_id，不传发主界面（不自动继承）。只发送人类需要知道的进展、结果或问题，不外发内部系统提醒。已成功投递的内容不重复发送；没有后续工作或需要等待人类回复时，结束本回合，无需再发送收尾消息。'
   }
 
   return defineTool({
