@@ -130,7 +130,7 @@ function readMacVmBuildFile(file, maximum) {
   } finally { fs.closeSync(fd) }
 }
 
-function resolveMacUserSandboxVm(root, expectedSha256) {
+function inspectMacUserSandboxVm(root, expectedSha256) {
   if (process.platform !== 'darwin') throw failure('当前平台不支持 macOS 私有虚拟机')
   const directory = path.dirname(resolveNative(root)), program = path.join(directory, 'crabot-user-sandbox-vm')
   try {
@@ -143,10 +143,14 @@ function resolveMacUserSandboxVm(root, expectedSha256) {
       || isSourceTree(root) && record.signature !== macUserSandboxVmSignature(root, base.signature)
       || expectedSha256 !== undefined && record.sha256 !== expectedSha256
       || record.sha256 !== sha(readMacVmBuildFile(program, 8 * 1024 * 1024)) || !(fs.statSync(program).mode & 0o111)) throw Error('unqualified')
-    return program
+    return { program, sha256: record.sha256 }
   } catch {
     throw Object.assign(new Error('私有虚拟机运行程序来源无法核验；请重新准备所选发行的沙盒组件。'), { code: 'CRABOT_NATIVE_PREPARATION' })
   }
+}
+
+function resolveMacUserSandboxVm(root, expectedSha256) {
+  return inspectMacUserSandboxVm(root, expectedSha256).program
 }
 
 function macUserSandboxVmSignature(root, signature) {
@@ -168,4 +172,4 @@ function writeMacUserSandboxVmReceipt(root, directory, signature, vmSignature = 
 
 module.exports = { failure, isSourceTree, nativeFiles, trustedPaths, nativeSignature, nativeReady,
   standardDirectory, bootstrapDirectory, writeNativeReceipt, resolveNative, resolveMacUserSandboxOwner,
-  macUserSandboxVmSignature, writeMacUserSandboxVmReceipt, resolveMacUserSandboxVm }
+  macUserSandboxVmSignature, writeMacUserSandboxVmReceipt, resolveMacUserSandboxVm, inspectMacUserSandboxVm }
