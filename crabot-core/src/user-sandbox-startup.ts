@@ -24,6 +24,9 @@ export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
     return originalVmReason ?? 'PROFILE_UNQUALIFIED'
   }
 
+  const windowsReasons: ExecutionControlReasonCode[] | undefined = platform === 'win32'
+    ? require('../../scripts/lib/windows-execution-owner.cjs').unpreparedWindowsExecutionReasons()
+    : undefined
   let version: string | null = null
   try { version = readCoreVersion(coreRoot) } catch { /* The current version may be unavailable in diagnostics. */ }
   return {
@@ -38,7 +41,7 @@ export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
     },
     async observe(): Promise<NonNullable<GetLocalUserSandboxStatusResult>> {
       return {
-        deployment_mode: 'user', state: 'not_ready', reason_codes: [reason()],
+        deployment_mode: 'user', state: 'not_ready', reason_codes: windowsReasons ? [...windowsReasons] : [reason()],
         core_version: version, observed_at: new Date().toISOString(),
         user_sandbox: {
           platform, desired_policy: 'enabled', running_policy: 'enabled', settings_revision: 0, owner_verification: 'unavailable',

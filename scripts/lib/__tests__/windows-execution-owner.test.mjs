@@ -1,0 +1,171 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createRequire } from 'node:module'
+import { join } from 'node:path'
+const require = createRequire(import.meta.url)
+const selected = process.env.CRABOT_JOB_TEST_CORE_ROOT
+const { createWindowsMxcExecutionOwner, unpreparedWindowsExecutionReasons } = require(selected ? join(selected, 'scripts/lib/windows-execution-owner.cjs') : '../windows-execution-owner.cjs')
+
+// Exercise only the admission lifecycle here. The kernel and actual MXC have separate native cases.
+const signal = new AbortController().signal
+const file = (path, byte) => ({ path, sha256: byte.repeat(64) })
+function fixture(overrides = {}) {
+  const calls = [], admitted = new Set()
+  const scope = {}
+  let current = true, status = 'prepared', allowHash = true
+  const native = {
+    isWindowsExecutionStandardUser() { return true },
+    createWindowsExecutionScope(...budget) { calls.push(budget); return scope },
+    pinDirectory(dir) { calls.push('pin'); return dir },
+    releaseDirectoryPin() { calls.push('unpin') },
+    isPrivateDirectory() { return true }, isPrivateFile() { return true },
+    reserveWindowsExecutionWork(owner) {
+      assert.equal(owner, scope)
+      const handle = {}
+      admitted.add(handle)
+      return handle
+    },
+    prepareWindowsExecutionWork(handle, image, argv, dir, materials) {
+      assert.ok(admitted.has(handle))
+      assert.deepEqual(argv, ['--config', 'C:\\Control\\policy.json'])
+      assert.deepEqual(materials, ['C:\\Control\\policy.json'])
+      assert.equal(image, 'C:\\Installed\\wxc-exec.exe')
+      assert.equal(dir, 'C:\\Control')
+      calls.push('prepare')
+    },
+    observeWindowsExecutionWork(handle) {
+      assert.ok(admitted.has(handle))
+      return { state: status, active_processes: status === 'stopped' ? 0 : 1, process: {pid:23,started:'original'} }
+    },
+    resumeWindowsExecutionWork(handle) { assert.ok(admitted.has(handle)); calls.push('resume'); status = 'running' },
+    terminateWindowsExecutionWork(handle) { assert.ok(admitted.has(handle)); calls.push('stop'); status = 'stopping' },
+    closeWindowsExecutionWork(handle) {
+      assert.equal(status,'stopped'); assert.ok(admitted.delete(handle)); calls.push('close')
+    },
+    closeWindowsExecutionScope(owner) { assert.equal(scope,owner); assert.equal(admitted.size,0); calls.push('scope-close') },
+    ...overrides,
+  }
+  const launch = { executable: file('C:\\Installed\\wxc-exec.exe','a'), policy: file('C:\\Control\\policy.json','b'),
+    directory: 'C:\\Control', requireCurrent() { if (!current) throw new Error('owner changed') } }
+  const owner = createWindowsMxcExecutionOwner({memory_bytes:10485760,pids:3,cpu_rate:1250},
+    async reference => { assert.equal(reference, 'bound work'); return launch },
+    {native, digest: async path => allowHash ? (path === launch.executable.path ? 'a' : 'b').repeat(64) : 'f'.repeat(64)})
+  return {owner,calls,launch,admitted,phase: p => {status=p},stale:()=>{current=false},badHash:()=>{allowHash=false}}
+}
+
+test('ties both fixed materials and the original Windows handle to an admitted work reference',async()=>{
+  const f = fixture()
+  const work = await f.owner.prepare('bound work', signal)
+  assert.ok(!f.calls.includes('resume'))
+  assert.equal(work.observe().state,'prepared')
+  await work.start(signal)
+  assert.equal(work.observe().state,'running')
+  work.cancel()
+  assert.equal(work.observe().state,'stopping')
+  assert.throws(()=>work.close(),/exit/)
+  f.phase('stopped'); work.close(); f.owner.close()
+  assert.equal(f.admitted.size,0)
+  assert.deepEqual(f.calls.filter(x=>typeof x==='string' && x!=='pin' && x!=='unpin'),['prepare','resume','stop','close','scope-close'])
+})
+test('stale authority, edited materials or abort cannot start or release the original tree',async()=>{
+  for(const cause of ['authority','digest','abort']){
+    const f = fixture(), controller = new AbortController()
+    const work = await f.owner.prepare('bound work',controller.signal)
+    if(cause==='authority') f.stale()
+    if(cause==='digest') f.badHash()
+    if(cause==='abort') controller.abort()
+    await assert.rejects(work.start(controller.signal))
+    assert.ok(!f.calls.includes('resume'))
+    assert.ok(f.calls.includes('stop'))
+    assert.equal(f.admitted.size,1)
+    f.phase('stopped');work.close();f.owner.close()
+  }
+})
+test('rejects a caller-supplied host image and retains all names before protected dispatch',async()=>{
+  const f=fixture()
+  f.launch.executable.path='C:\\Windows\\System32\\cmd.exe'
+  await assert.rejects(f.owner.prepare('bound work',signal),/MXC/)
+  assert.ok(!f.calls.includes('prepare'))
+  f.owner.close()
+})
+test('a service or elevated Windows session is rejected before any budget or workload is created',()=>{
+  const native = {isWindowsExecutionStandardUser:()=>false,createWindowsExecutionScope:()=>assert.fail('unqualified work')}
+  assert.throws(()=>createWindowsMxcExecutionOwner({memory_bytes:1,pids:1,cpu_rate:1},()=>assert.fail('unexpected launch'),{native}),/standard user/)
+})
+test('creation failure retains the original job until it can actually be observed empty', async () => {
+  const f = fixture({prepareWindowsExecutionWork() { throw new Error('native startup interrupted') }})
+  let original
+  await assert.rejects(f.owner.prepare('bound work', signal), error => {
+    assert.equal(error.code, 'OUTCOME_UNKNOWN')
+    original = error.work
+    return true
+  })
+  assert.equal(f.admitted.size, 1)
+  assert.ok(!f.calls.includes('resume'))
+  assert.ok(!f.calls.includes('unpin'))
+  assert.throws(() => original.close(), /exit/)
+  assert.throws(() => f.owner.close(), /retained/)
+  await assert.rejects(original.start(signal))
+  f.phase('stopped')
+  original.close()
+  f.owner.close()
+  assert.equal(f.admitted.size, 0)
+})
+test('failure before an original job is reserved cannot have created a workload', async () => {
+  const f = fixture({reserveWindowsExecutionWork() { throw new Error('create empty job denied') }})
+  await assert.rejects(f.owner.prepare('bound work', signal), /create empty job denied/)
+  assert.equal(f.admitted.size, 0)
+  assert.equal(f.calls.filter(x => x === 'pin').length, f.calls.filter(x => x === 'unpin').length)
+  f.owner.close()
+})
+test('cancelling during the final authority check refuses late resume and retains the original tree',async()=>{
+  const f=fixture()
+  let release, reached
+  const waiting=new Promise(resolve=>{reached=resolve})
+  let checks=0
+  f.launch.requireCurrent = async () => {
+    if (++checks === 2) { reached(); await new Promise(resolve=>{release=resolve}) }
+  }
+  const original=await f.owner.prepare('bound work',signal)
+  const starting=original.start(signal)
+  await waiting
+  original.cancel();release()
+  await assert.rejects(starting,/changed/)
+  assert.ok(!f.calls.includes('resume'))
+  assert.throws(()=>f.owner.close(),/retained/)
+  f.phase('stopped'); original.close(); f.owner.close()
+})
+
+test('Windows readiness diagnostics distinguish the current execution token and aggregate Job support', () => {
+  const failure = () => { throw new Error('unavailable') }
+  assert.deepEqual(unpreparedWindowsExecutionReasons(failure), ['PROFILE_UNQUALIFIED', 'OWNER_UNVERIFIED', 'RESOURCE_UNVERIFIED'])
+  for (const owner of [false, true]) {
+    for (const resources of [false, true]) {
+      const empty = {}
+      let closed = false
+      const reasons = unpreparedWindowsExecutionReasons(() => ({
+        isWindowsExecutionStandardUser: () => owner,
+        createWindowsExecutionScope(memory, pids, cpu) {
+          assert.ok(memory > 0 && pids === 1 && cpu > 0)
+          if (!resources) failure()
+          return empty
+        },
+        closeWindowsExecutionScope(scope) {
+          assert.equal(scope, empty)
+          closed = true
+        },
+        reserveWindowsExecutionWork: () => assert.fail('readiness diagnostics must not create work'),
+      }))
+      const expected = ['PROFILE_UNQUALIFIED']
+      if (!owner) expected.push('OWNER_UNVERIFIED')
+      if (!resources) expected.push('RESOURCE_UNVERIFIED')
+      assert.deepEqual(reasons, expected)
+      assert.equal(closed, resources)
+    }
+  }
+  assert.deepEqual(unpreparedWindowsExecutionReasons(() => ({
+    isWindowsExecutionStandardUser: failure,
+    createWindowsExecutionScope: () => ({}),
+    closeWindowsExecutionScope: failure,
+  })), ['PROFILE_UNQUALIFIED', 'OWNER_UNVERIFIED', 'RESOURCE_UNVERIFIED'])
+})

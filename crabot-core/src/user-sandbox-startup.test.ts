@@ -33,10 +33,12 @@ it('shows the default protected user policy and refuses work before the backend 
   const report = await protection!.observe()
   expect(isExecutionProtectionStatus(report)).toBe(true)
   expect(report).toMatchObject({
-    deployment_mode: 'user', state: 'not_ready', reason_codes: ['PROFILE_UNQUALIFIED'], core_version: '1.2.3',
+    deployment_mode: 'user', state: 'not_ready', core_version: '1.2.3',
     user_sandbox: { platform: process.platform, desired_policy: 'enabled', running_policy: 'enabled',
       settings_revision: 0, owner_verification: 'unavailable' },
   })
+  expect(report.reason_codes).toContain('PROFILE_UNQUALIFIED')
+  if (process.platform !== 'win32') expect(report.reason_codes).toEqual(['PROFILE_UNQUALIFIED'])
   await expect(protection!.assertReady()).rejects.toThrow('默认沙盒暂未就绪')
 })
 
@@ -50,4 +52,31 @@ it('refuses to derive a running policy from a stale or unselected user release',
   const { root, core } = installation('user')
   fs.writeFileSync(path.join(root, 'current-core'), 'c'.repeat(64) + '\n')
   expect(() => unpreparedUserSandbox(core)).toThrow('不是当前版本')
+})
+
+it('keeps a selected Windows installation unavailable and reports the original base checks once per startup', async () => {
+  const { core } = installation('user')
+  const windows = require('../../scripts/lib/windows-execution-owner.cjs')
+  const original = windows.unpreparedWindowsExecutionReasons
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+  let checks = 0
+  try {
+    Object.defineProperty(process, 'platform', { ...platform, value: 'win32' })
+    windows.unpreparedWindowsExecutionReasons = () => {
+      checks++
+      return ['PROFILE_UNQUALIFIED', 'RESOURCE_UNVERIFIED']
+    }
+    const protection = unpreparedUserSandbox(core)!
+    for (let index = 0; index < 2; index++) {
+      const report = await protection.observe()
+      expect(isExecutionProtectionStatus(report)).toBe(true)
+      expect(report.reason_codes).toEqual(['PROFILE_UNQUALIFIED', 'RESOURCE_UNVERIFIED'])
+      expect(report.user_sandbox.owner_verification).toBe('unavailable')
+      await expect(protection.assertReady()).rejects.toThrow('默认沙盒暂未就绪')
+    }
+    expect(checks).toBe(1)
+  } finally {
+    Object.defineProperty(process, 'platform', platform)
+    windows.unpreparedWindowsExecutionReasons = original
+  }
 })

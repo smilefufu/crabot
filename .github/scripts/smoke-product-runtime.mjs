@@ -48,16 +48,22 @@ try {
     const arch = await run(node, ['-p', 'process.arch'])
     assert.equal(arch, runtime.manifest.arch)
     const suite = join(source, 'scripts/lib/__tests__/process-job.test.mjs')
-    const tap = await run(node, ['--test', '--test-reporter=tap', suite], {
+    const protectedSuite = join(source, 'scripts/lib/__tests__/windows-execution-job.test.mjs')
+    const ownerSuite = join(source, 'scripts/lib/__tests__/windows-execution-owner.test.mjs')
+    const tap = await run(node, ['--test', '--test-reporter=tap', suite, protectedSuite, ownerSuite], {
       env: { SystemRoot: process.env.SystemRoot, Path: env[pathKey], TEMP: data, TMP: data, CRABOT_JOB_TEST_CORE_ROOT: root },
     })
     assert.match(tap, /^ok \d+ - a refused assignment closes the fixture without creating a descendant\r?$/m)
     assert.match(tap, /^ok \d+ - a job still owns and kills a detached descendant after the root exits\r?$/m)
     assert.match(tap, /^ok \d+ - closing the job kills members that outlive the root\r?$/m)
+    assert.match(tap, /^ok \d+ - protected Windows work reads back aggregate limits before both Node and a native file comparison run\r?$/m)
+    assert.match(tap, /^ok \d+ - protected Windows work keeps a detached descendant and cancels only the original workload\r?$/m)
+    assert.match(tap, /^ok \d+ - protected Windows process limit covers sibling jobs and is reusable only after the first tree exits\r?$/m)
     assert.match(tap, /^# skipped 0\r?$/m)
     report.windows_job = {
       node_arch: arch, os_machine: await run(node, ['-p', 'require("node:os").machine()']),
       exit_checks: ['refused_assignment', 'explicit_termination', 'last_handle_close'],
+      resource_checks: ['suspended_aggregate_limits', 'node_and_native_work', 'original_job_cancel', 'aggregate_process_slot_reuse'],
     }
   }
   const agentPython = join(pythonPath.split(delimiter)[0], process.platform === 'win32' ? 'python.exe' : 'python')
