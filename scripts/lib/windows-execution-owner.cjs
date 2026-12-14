@@ -6,6 +6,7 @@ const { win32 } = require('node:path')
 async function digest(path, maximum, signal) {
   const file = await fs.open(path, 'r')
   try {
+    signal.throwIfAborted()
     const stat = await file.stat()
     if (!stat.isFile() || stat.size < 1 || stat.size > maximum) throw new Error('Unexpected Windows work material size')
     const result = createHash('sha256')
@@ -69,24 +70,25 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
       releasePins()
       throw error
     }
-    let attempted = false, cancelling = false, kernelClosed = false
+    let attempted = false, kernelClosed = false
+    const retirement = new AbortController()
+    const interruptChecks = () => {
+      if (!retirement.signal.aborted) retirement.abort(new Error('Windows work authorization has changed'))
+    }
     const owned = Object.freeze({
       observe() { return native.observeWindowsExecutionWork(original) },
       async start(currentSignal) {
-        if (attempted || cancelling || kernelClosed) throw new Error('The original Windows work cannot start again')
+        if (attempted || retirement.signal.aborted || kernelClosed) throw new Error('The original Windows work cannot start again')
         attempted = true
-        const requirePending = () => {
-          currentSignal.throwIfAborted()
-          if (cancelling || kernelClosed) throw new Error('Windows work authorization has changed')
-        }
         try {
+          const checking = AbortSignal.any([currentSignal, retirement.signal])
           for (const [path, maximum, expected] of [[image, 512 * 1024**2, imageHash], [policy, 1024**2, policyHash]]) {
-            requirePending()
-            if (await checksum(path, maximum, currentSignal) !== expected) throw new Error('Windows MXC work material changed')
+            checking.throwIfAborted()
+            if (await checksum(path, maximum, checking) !== expected) throw new Error('Windows MXC work material changed')
           }
-          requirePending()
-          await requireCurrent(currentSignal)
-          requirePending()
+          checking.throwIfAborted()
+          await requireCurrent(checking)
+          checking.throwIfAborted()
           if (native.isWindowsExecutionStandardUser() !== true || !native.isPrivateDirectory(directory) || !native.isPrivateFile(policy))
             throw new Error('Windows work authorization has changed')
           native.resumeWindowsExecutionWork(original)
@@ -97,8 +99,8 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
       },
       cancel() {
         if (kernelClosed) return
-        cancelling = true
-        native.terminateWindowsExecutionWork(original)
+        try { native.terminateWindowsExecutionWork(original) }
+        finally { interruptChecks() }
       },
       close() {
         if (!kernelClosed) {
@@ -106,6 +108,7 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
           // This releases the kernel work handle. The caller still needs the original backend's own settlement proof.
           native.closeWindowsExecutionWork(original)
           kernelClosed = true
+          interruptChecks()
         }
         releasePins()
         retained.delete(slot)

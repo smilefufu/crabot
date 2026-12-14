@@ -49,8 +49,8 @@ function fixture(overrides = {}, options = {}) {
     directory: 'C:\\Control', requireCurrent() { if (!current) throw new Error('owner changed') } }
   const owner = createWindowsMxcExecutionOwner({memory_bytes:10485760,pids:options.pids ?? 3,cpu_rate:1250},
     async reference => { assert.equal(reference, 'bound work'); await options.beforeResolve?.(); return launch },
-    {native, digest: async path => {
-      await options.beforeDigest?.(path)
+    {native, digest: async (path, maximum, digestSignal) => {
+      await options.beforeDigest?.(path, digestSignal)
       return allowHash ? (path === launch.executable.path ? 'a' : 'b').repeat(64) : 'f'.repeat(64)
     }})
   return {owner,calls,launch,admitted,phase: p => {status=p},stale:()=>{current=false},badHash:()=>{allowHash=false}}
@@ -71,13 +71,13 @@ test('ties both fixed materials and the original Windows handle to an admitted w
   assert.deepEqual(f.calls.filter(x=>typeof x==='string' && x!=='pin' && x!=='unpin'),['prepare','resume','stop','close','scope-close'])
 })
 test('stale authority, edited materials or abort cannot start or release the original tree',async()=>{
-  for(const cause of ['authority','digest','abort']){
+  for(const cause of ['authority','digest','abort','missing signal']){
     const f = fixture(), controller = new AbortController()
     const work = await f.owner.prepare('bound work',controller.signal)
     if(cause==='authority') f.stale()
     if(cause==='digest') f.badHash()
     if(cause==='abort') controller.abort()
-    await assert.rejects(work.start(controller.signal))
+    await assert.rejects(work.start(cause==='missing signal' ? undefined : controller.signal))
     assert.ok(!f.calls.includes('resume'))
     assert.ok(f.calls.includes('stop'))
     assert.equal(f.admitted.size,1)
@@ -269,4 +269,72 @@ test('a retired Windows work never reads another material or calls its old autho
     replacement.close()
     f.owner.close()
   }
+})
+
+test('Windows cancellation and verified exit interrupt the original pending checks', async () => {
+  for (const pendingStage of ['material', 'authority']) {
+    const entered = Promise.withResolvers(), finish = Promise.withResolvers()
+    let checking
+    function hold(input) {
+      checking = input
+      entered.resolve()
+      input.addEventListener('abort', finish.resolve, { once: true })
+      return finish.promise
+    }
+    const f = fixture({}, { pids: 1, beforeDigest: (path, input) => {
+      if (pendingStage === 'material' && !checking) return hold(input)
+    } })
+    let checks = 0
+    f.launch.requireCurrent = input => {
+      if (++checks === 2 && pendingStage === 'authority') return hold(input)
+    }
+    const original = await f.owner.prepare('bound work', signal)
+    const starting = original.start(signal)
+    await entered.promise
+    if (pendingStage === 'material') {
+      original.cancel()
+      await assert.rejects(f.owner.prepare('bound work', signal), { code: 'CAPACITY_WAIT' })
+    }
+    f.phase('stopped')
+    original.close()
+    const interrupted = checking.aborted
+    finish.resolve()
+    await assert.rejects(starting, /authorization has changed/)
+    assert.equal(interrupted, true)
+    assert.equal(signal.aborted, false)
+    const replacement = await f.owner.prepare('bound work', signal)
+    await replacement.start(signal)
+    assert.equal(replacement.observe().state, 'running')
+    replacement.cancel()
+    f.phase('stopped')
+    replacement.close()
+    f.owner.close()
+  }
+})
+
+test('a failed Windows stop interrupts pending authorization and retains the original reservation', async () => {
+  const entered = Promise.withResolvers(), finish = Promise.withResolvers()
+  const f = fixture({ terminateWindowsExecutionWork() { throw new Error('original stop unconfirmed') } }, { pids: 1 })
+  let calls = 0, checking
+  f.launch.requireCurrent = input => {
+    if (++calls === 2) {
+      checking = input
+      entered.resolve()
+      input.addEventListener('abort', finish.resolve, { once: true })
+      return finish.promise
+    }
+  }
+  const original = await f.owner.prepare('bound work', signal)
+  const starting = original.start(signal)
+  await entered.promise
+  assert.throws(() => original.cancel(), /stop unconfirmed/)
+  const interrupted = checking.aborted
+  finish.resolve()
+  await assert.rejects(starting, /stop unconfirmed/)
+  assert.equal(interrupted, true)
+  await assert.rejects(f.owner.prepare('bound work', signal), { code: 'CAPACITY_WAIT' })
+  assert.throws(() => original.close(), /exit/)
+  f.phase('stopped')
+  original.close()
+  f.owner.close()
 })
