@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { Socket } from 'node:net'
 import type { WorkerProcessIdentity } from 'crabot-shared'
-import { ExecutionControlAuthority } from './execution-control-authority.js'
+import type { ExecutionControlAuthority } from './execution-control-authority.js'
 import { ExecutionControlDispatch, type ExecutionControlContext } from './execution-control-dispatch.js'
 import { controlErrorCode, controlUuid, ExecutionControlError, parseExecutionControlRequest } from './execution-control-protocol.js'
 import type { ExecutionControlRequest, ExecutionControlResponse } from './execution-control-types.js'
@@ -35,7 +35,7 @@ export class ExecutionControlServer {
   private rateStart = Date.now()
   private requests = 0
 
-  constructor(readonly generation: string, private readonly authority: ExecutionControlAuthority,
+  constructor(readonly generation: string, private readonly authority: Pick<ExecutionControlAuthority, "authorize" | "revalidate">,
     private readonly inspectPeer: (fd: number) => WorkerProcessIdentity | null, private readonly dispatch: ExecutionControlDispatch,
     private readonly limits: ExecutionControlLimits) {
     if (!controlUuid(generation) || limitKeys.some(key => !Number.isSafeInteger(limits[key]) || limits[key] < 1)

@@ -3,7 +3,7 @@ import { createConnection, type Socket } from 'node:net'
 import path from 'node:path'
 import type { Duplex } from 'node:stream'
 import { isDeepStrictEqual } from 'node:util'
-import { EXECUTION_CONTROL_REASON_CODES } from 'crabot-shared/dist/execution-protection-status.js'
+import { isMacGuestWorkStatus } from './macos-user-guest-work-status.js'
 import { readExecutionControlDescriptor } from './execution-control-listener.js'
 import { controlErrorCode, controlId, controlUuid, ExecutionControlError, parseExecutionControlRequest, validateExecutionOutput } from './execution-control-protocol.js'
 import type { ExecutionControlDescriptor, ExecutionControlRequest } from './execution-control-types.js'
@@ -48,11 +48,8 @@ function response(request: ExecutionControlRequest, value: unknown, acceptOwner:
   const result = value.result
   switch (request.method) {
     case 'get_status': {
-      if (!fields(result, 'owner,reason_codes,state') || !fields(result.owner, 'instance_id,runtime_id') || !digest(result.owner.instance_id)
-        || !digest(result.owner.runtime_id) || typeof result.state !== 'string' || !['ready','not_ready','unknown'].includes(result.state) || !Array.isArray(result.reason_codes)
-        || result.reason_codes.length > EXECUTION_CONTROL_REASON_CODES.length || result.reason_codes.some(c => !EXECUTION_CONTROL_REASON_CODES.includes(c))
-        || result.state === 'ready' && result.reason_codes.length > 0) return failed()
-      acceptOwner({ instance_id: result.owner.instance_id as string, runtime_id: result.owner.runtime_id as string })
+      if (!isMacGuestWorkStatus(result)) return failed()
+      acceptOwner({ ...result.owner })
       return
     }
     case 'write_input':

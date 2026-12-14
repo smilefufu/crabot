@@ -4,6 +4,7 @@ import type { Duplex } from 'node:stream'
 import { isDeepStrictEqual, TextDecoder } from 'node:util'
 import { ExecutionControlError } from './execution-control-error.js'
 import { MacUserGuestChannels } from './macos-user-guest-channels.js'
+import { macGuestWorkClient } from './macos-user-guest-work-client.js'
 import type { MacUserGuestSessionFrame } from './macos-user-guest-channel-types.js'
 
 type Bind = Extract<MacUserGuestSessionFrame, { event: 'bind' }>
@@ -13,7 +14,7 @@ const uuid = (v: unknown): v is string => typeof v === 'string' && v !== '000000
   && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(v)
 
 /** Only the selected VMM supplies this stream. Each successful result belongs to its original Core and physical connection. */
-export function bindMacUserGuestHost(transport: Duplex, original: () => Original): Promise<{ guest_boot_id: string; channels: MacUserGuestChannels }> {
+export function bindMacUserGuestHost(transport: Duplex, original: () => Original): Promise<{ guest_boot_id: string; channels: MacUserGuestChannels; openWork: ReturnType<typeof macGuestWorkClient> }> {
   return new Promise((resolve, reject) => {
     const deadline = performance.now() + 5000, nonce = randomBytes(32).toString('hex')
     let expected: Original, bytes = 0, written = false, guestBoot: string | undefined, done = false
@@ -31,7 +32,7 @@ export function bindMacUserGuestHost(transport: Duplex, original: () => Original
       if (!current() || performance.now() >= deadline || transport.readableLength) return fail()
       cleanup()
       const channels = MacUserGuestChannels.host(transport, current)
-      done = true; resolve({ channels, guest_boot_id: guestBoot })
+      done = true; resolve({ channels, guest_boot_id: guestBoot, openWork: macGuestWorkClient(channels, expected.vm_id, current) })
     }
     function read() {
       try {
