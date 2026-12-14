@@ -64,6 +64,7 @@ export function bindMacUserGuestHost(transport: Duplex, original: () => Original
       const frame: Bind = { version: 1, event: 'bind', ...expected, nonce }
       const body = Buffer.from(JSON.stringify(frame)), header = Buffer.alloc(4)
       header.writeUInt32BE(body.length)
+      if (performance.now() >= deadline) return fail()
       transport.write(Buffer.concat([header, body]), error => {
         if (done) return
         try { if (error) return fail(); written = true; finish() } catch { fail() }

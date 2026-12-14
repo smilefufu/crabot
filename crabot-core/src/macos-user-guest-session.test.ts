@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { performance } from 'node:perf_hooks'
 import { Duplex, PassThrough } from 'node:stream'
 import { afterEach, expect, it, vi } from 'vitest'
 import { bindMacUserGuestHost } from './macos-user-guest-session.js'
@@ -55,6 +56,31 @@ it.each(['nonce', 'wrong-role', 'extra', 'bad-boot', 'duplicate', 'size', 'inval
   })
   await expect(bindMacUserGuestHost(f.host, f.current)).rejects.toThrow()
   expect(f.host.destroyed).toBe(true)
+})
+it.each([4999, 5000])('sends the first bind only while the original identity proof is current at %i ms', async elapsed => {
+  const f = fixture(), write = vi.spyOn(f.host, 'write')
+  const now = vi.spyOn(performance, 'now').mockReturnValue(0)
+  f.current.mockImplementation(() => {
+    now.mockReturnValue(elapsed)
+    return { ...f.original }
+  })
+  f.guest.once('data', bytes => {
+    const bind = JSON.parse(bytes.subarray(4))
+    f.guest.write(packet({ version: 1, event: 'bound', nonce: bind.nonce, guest_boot_id: f.boot }))
+  })
+  try {
+    const result = bindMacUserGuestHost(f.host, f.current)
+    if (elapsed < 5000) {
+      const session = await result
+      expect(session.guest_boot_id).toBe(f.boot)
+      expect(write).toHaveBeenCalledOnce()
+      session.channels.close()
+    } else {
+      await expect(result).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
+      expect(write).not.toHaveBeenCalled()
+      expect(f.host.destroyed).toBe(true)
+    }
+  } finally { now.mockRestore() }
 })
 it('bounds a silent peer and never opens a channel', async () => {
   vi.useFakeTimers()
