@@ -3,6 +3,7 @@ import { promises as fs } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { WorkerHarness } from '../../../src/workers/harness/harness.js'
+import { QueryReceiptStore } from '../../../src/workers/harness/query-receipt-store.js'
 import { LedgerStore } from '../../../src/workers/harness/ledger-store.js'
 import { WorkspaceManager } from '../../../src/workers/harness/workspace-manager.js'
 import { WorkerContextStore } from '../../../src/workers/harness/context-store.js'
@@ -150,6 +151,37 @@ describe.each(['codex', 'claude-code'] as const)('system legacy %s', impl => {
     expect(adapter.spawn).not.toHaveBeenCalled()
     expect(adapter.resume).not.toHaveBeenCalled()
   })
+})
+
+it('preserves unknown stop when the original external process is no longer bound to its adapter', async () => {
+  const { harness, adapter, ledger } = await fixture('claude-code')
+  vi.mocked(adapter.kill).mockRejectedValue(Object.assign(Error('original process unavailable'), { code: 'OUTCOME_UNKNOWN' }))
+  const before = (await ledger.findWorker(workerId))!.worker.incarnations
+  await expect(harness.requestWorkerStop(workerId)).resolves.toMatchObject({ status: 'unknown' })
+  const worker = (await ledger.findWorker(workerId))!.worker
+  expect(worker.task.halt?.stop_unverified).toBe(true)
+  expect(worker.incarnations).toEqual(before)
+  expect(adapter.state).not.toHaveBeenCalled()
+})
+
+it.each(['startup', 'timeout'])('addresses only the original external side query during %s cleanup', async stage => {
+  const { harness, ledger, adapter, handle } = await fixture('claude-code')
+  const original = (await ledger.findWorker(workerId))!.worker.incarnations[0]
+  const queryId = 'old-side-query', created = new Date(Date.now() - 60000).toISOString()
+  const fork = { ...original, ...handle, seq: 2, incarnation_id: 'original-side-incarnation', session_ref: 'original-side-session',
+    query_id: queryId, forked_from: handle.incarnation_id, state: 'running' as const }
+  await ledger.upsertWorker(managerKey, workerId, current => ({ ...current!, incarnations: [...current!.incarnations, fork] }))
+  const store = (harness as unknown as { queryReceiptStore: QueryReceiptStore }).queryReceiptStore
+  await store.create({ query_id: queryId, worker_id: workerId, manager_key: managerKey, question_preview: 'fixture',
+    created_at: created, updated_at: created, establishment_deadline_at: created, state: 'starting',
+    manager_notification: { status: 'not_required' } })
+  if (stage === 'startup') await harness.reconcileQueryReceiptsOnStartup()
+  else await harness.sweepLiveness()
+  expect(adapter.kill).toHaveBeenCalledWith({ worker_id: workerId, seq: fork.seq, incarnation_id: fork.incarnation_id,
+    impl: fork.impl, session_ref: fork.session_ref, query_id: queryId })
+  expect(adapter.fork).not.toHaveBeenCalled()
+  expect(await store.get(workerId, queryId)).toMatchObject({ state: 'failed', failure: { certainty: 'unknown' } })
+  expect((await ledger.findWorker(workerId))!.worker.incarnations[0]).toEqual(original)
 })
 
 it('does not declare an unknown deployment dead or rehydrate its old external worker', async () => {

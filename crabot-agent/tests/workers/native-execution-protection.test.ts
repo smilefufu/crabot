@@ -70,6 +70,29 @@ describe('native Worker execution protection', () => {
     },
   )
 
+  it.each([['claude-code', ClaudeCodeAdapter], ['codex', CodexWorkerAdapter]] as const)(
+    'retains an unknown %s stop when only the old named terminal is known',
+    async (impl, Adapter) => {
+      vi.spyOn(protection, 'requiresManagedSystemExecution').mockReturnValue(false)
+      vi.spyOn(protection, 'installedPersonalExecutionPlatform').mockReturnValue('darwin')
+      const dataDir = await mkdtemp(join(tmpdir(), 'crabot-unknown-stop-')), tmux = new TmuxDriver()
+      const probe = vi.spyOn(tmux, 'isAlive').mockRejectedValue(Error('a terminal name is not the original process'))
+      const kill = vi.spyOn(tmux, 'killSession').mockResolvedValue(undefined)
+      const adapter = new Adapter({ dataDir, tmux })
+      try {
+        await mkdir(join(dataDir, 'original'))
+        await writeFile(join(dataDir, 'original', 'meta-1.json'), JSON.stringify({ seq: 1, workspace_root: dataDir, session_id: 'old' }))
+        await expect(adapter.kill({ worker_id: 'original', incarnation_id: 'original-incarnation', seq: 1, impl, session_ref: 'old' }))
+          .rejects.toHaveProperty('code', 'OUTCOME_UNKNOWN')
+        expect(probe).not.toHaveBeenCalled()
+        expect(kill).not.toHaveBeenCalled()
+      } finally {
+        await adapter.dispose()
+        await rm(dataDir, { recursive: true, force: true })
+      }
+    },
+  )
+
   it('rejects app-server startup before spawning a process', () => {
     vi.spyOn(protection, 'assertHostExecutionAllowed').mockImplementation(() => { throw new Error(refusal) })
     let client: CodexAppServerClient | undefined

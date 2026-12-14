@@ -42,7 +42,7 @@ import { homedir, tmpdir } from 'os'
 import { execFile } from 'child_process'
 import { buildChildEnv } from '../../core/runtime-env.js'
 import { assertHostExecutionAllowed } from '../../engine/execution-protection.js'
-import { externalExecutionRestriction } from '../execution-policy.js'
+import { assertOriginalExternalStop, externalExecutionRestriction } from '../execution-policy.js'
 import { resolveBashPath, resolveNativeShellPath, BASH_NOT_FOUND_MESSAGE } from '../../utils/resolve-bash-path.js'
 import { connectionCapabilitiesFor } from '../connections/registry.js'
 import { promisify } from 'util'
@@ -2093,6 +2093,11 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     }
     const history = await workspaceHistoryFor(h, this.deps.readWorkspaceHistory)
     if (history || externalExecutionRestriction(this.implId)) {
+      const held = this.runtimes.get(instanceKey(h))
+      if (!history && h.impl === this.implId && h.incarnation_id && held?.incarnation_id === h.incarnation_id
+        && held.managedSession?.thread_id === h.session_ref && held.managedObservation?.output) {
+        return { kind: 'headless_text', text: held.managedObservation.output }
+      }
       const final = await readFinalTerminalSnapshot(dir, h.seq)
       await history?.verify()
       return final ? { kind: 'final_terminal', ...final } : { kind: 'unavailable', unavailable_reason: 'no_final_terminal_snapshot' }
@@ -2404,11 +2409,15 @@ export class CodexWorkerAdapter implements WorkerAdapter {
 
   async kill(h: IncarnationHandle): Promise<void> {
     this.assertActive()
-    // Meta reconstruction makes kill work after an agent restart; missing meta and already-exited
-    // incarnations are both idempotent no-ops.
-    const runtime = await this.ensureRuntime(h)
-    if (!runtime) return
+    const key = instanceKey(h)
+    const restricted = !!externalExecutionRestriction(this.implId)
+    const runtime = restricted ? this.runtimes.get(key) : await this.ensureRuntime(h)
     await this.getMutex(h.worker_id).run(async () => {
+      if (restricted || externalExecutionRestriction(this.implId)) {
+        assertOriginalExternalStop(this.implId, h, runtime, this.runtimes.get(key) === runtime
+          && Boolean(runtime?.headlessClient || runtime?.managedSession || runtime?.managedTerminal))
+      }
+      if (!runtime) return
       if (runtime.controlState.kind === 'exited') return // 幂等:不覆盖原 ended_reason
       runtime.killed = true
       if (runtime.headlessClient) await runtime.headlessClient.terminate()
