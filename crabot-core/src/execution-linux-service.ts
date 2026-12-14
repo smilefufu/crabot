@@ -97,6 +97,7 @@ interface Dependencies {
   registry: { read(): ReadonlyArray<Account>; verifyAccount(account: Account): Pick<Account, 'uid' | 'gid' | 'user' | 'home'> }
   captureUserPolicy?: ConstructorParameters<typeof LinuxExecutionManagedCoreLauncher>[2]['captureUserPolicy']
   readUserSetting?(uid: number, running: LinuxUserCorePolicy): VerifiedUserSandboxSetting
+  userOwnerAvailable?(uid: number): boolean
   saveUserSetting?(uid: number, running: LinuxUserCorePolicy, change: Readonly<UserSandboxChange>,
     check: ExecutionSettingCheck, assertCurrent: () => void): Promise<VerifiedUserSandboxSetting>
   network: {
@@ -680,8 +681,12 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
         if (!context.isCurrent() || !isDeepStrictEqual(policy, currentPolicy(context))) throw new ExecutionControlError('STALE_INSTANCE')
       })
     } : undefined
+    const ownerAvailable = personalSettings && d.saveUserSetting && d.userOwnerAvailable ? (context: ExecutionControlContext) => {
+      currentPolicy(context)
+      try { return d.userOwnerAvailable!(context.uid) === true } catch { return false }
+    } : undefined
     const controlServer = new ExecutionControlServer(generation, authority, fd => d.native.inspectPeer(fd),
-      new ExecutionControlDispatch(coordinator, readSetting, saveSetting), c.wire.control)
+      new ExecutionControlDispatch(coordinator, readSetting, saveSetting, ownerAvailable), c.wire.control)
     const startupServer = new ExecutionStartupServer(generation, startup, fd => {
       const peer = d.native.inspectPeer(fd)
       return guest && peer?.owner !== '0' ? null : peer

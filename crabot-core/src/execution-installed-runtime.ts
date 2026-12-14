@@ -39,6 +39,7 @@ interface InstalledRuntime {
   registry: Dependencies['registry']
   captureUserPolicy?: Dependencies['captureUserPolicy']
   readUserSetting?: Dependencies['readUserSetting']
+  userOwnerAvailable?: Dependencies['userOwnerAvailable']
   saveUserSetting?: Dependencies['saveUserSetting']
   uplink: { uid: number; gid: number }
   qualifyInstallation: Dependencies['qualifyInstallation']
@@ -237,7 +238,7 @@ async function assembleInstalledServices(input: InstalledRuntime, generation: st
             profile: id => isInstalledDomainCreationProfile(id) ? profile.workload : undefined } },
         admission: profile.admission, wire: profile.wire, state_limits: profile.state_limits }, {
         native, registry, captureUserPolicy: input.captureUserPolicy, readUserSetting: input.readUserSetting,
-        saveUserSetting: input.saveUserSetting, network: { anchor, backend: () => {
+        saveUserSetting: input.saveUserSetting, userOwnerAvailable: input.userOwnerAvailable, network: { anchor, backend: () => {
           if (input.personalBase?.backendQualified === false) return null
           const engine = peer('engine'), server = peer('server'), uplink = peer('uplink')
           return engine && server && uplink ? { engine, server, uplink, ...input.uplink } : null

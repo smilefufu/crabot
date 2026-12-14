@@ -48,6 +48,22 @@ function fixture() {
 }
 
 describe('fixed native Linux owner authentication', () => {
+  it.each(['current', 'original bus', 'local seat', 'helper birth', 'cancelled', 'expired'])(
+    'rechecks the authenticated native subject before consuming the receipt (%s)', async cause => {
+      const f = fixture()
+      const verify = await f.auth.authenticate(f.change, f.signal.signal)
+      if (cause === 'original bus') f.host.currentSubject.mockResolvedValueOnce({ ...f.subject, bus_id: 'b'.repeat(32) })
+      if (cause === 'local seat') f.mutate((response, args) => {
+        if (args.at(-1) === 'TimestampMonotonic') response.data = 123001
+        return response
+      })
+      if (cause === 'helper birth') f.host.inspectProcess.mockReturnValueOnce({ ...f.subject.peer, started: 'replacement' })
+      if (cause === 'cancelled') f.signal.abort()
+      if (cause === 'expired') vi.spyOn(Date, 'now').mockReturnValue(f.change.expires_at)
+      if (cause === 'current') await expect(verify()).resolves.toBeUndefined()
+      else await expect(verify()).rejects.toHaveProperty('code', 'FORBIDDEN')
+      expect(f.checks).toEqual([0, 1, 0])
+    })
   it('requires explicit fixed-action authentication, the same native subject, and no retained grant', async () => {
     const f = fixture()
     await f.auth.authenticate(f.change, f.signal.signal)

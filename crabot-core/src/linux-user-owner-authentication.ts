@@ -29,7 +29,7 @@ export class LinuxUserOwnerAuthentication {
     host.assertOwner()
   }
 
-  async authenticate(input: Readonly<UserSandboxChange>, signal: AbortSignal): Promise<void> {
+  async authenticate(input: Readonly<UserSandboxChange>, signal: AbortSignal): Promise<() => Promise<void>> {
     if (this.busy) throw unavailable()
     this.busy = true
     try {
@@ -46,9 +46,14 @@ export class LinuxUserOwnerAuthentication {
       this.requireResult(await this.authorize(subject, change, signal, true), true)
       if (!isDeepStrictEqual(before, await this.inspect(subject, change, signal))) throw denied()
       this.requireResult(await this.authorize(subject, change, signal, false), false)
-      if (!isDeepStrictEqual(subject, await this.host.currentSubject(change, signal))
-        || !isDeepStrictEqual(before, await this.inspect(subject, change, signal))) throw denied()
-      this.current(change, signal)
+      const verify = async () => {
+        this.current(change, signal)
+        if (!isDeepStrictEqual(subject, await this.host.currentSubject(change, signal))
+          || !isDeepStrictEqual(before, await this.inspect(subject, change, signal))) throw denied()
+        this.current(change, signal)
+      }
+      await verify()
+      return verify
     } finally { this.busy = false }
   }
 

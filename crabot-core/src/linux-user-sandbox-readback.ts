@@ -7,7 +7,7 @@ import { executionControlOwner } from './execution-control-authority.js'
 import { connectExecutionControl, type ExecutionControlClient } from './execution-control-client.js'
 import { controlUuid } from './execution-control-protocol.js'
 import { isExecutionControlStatus } from './execution-control-status.js'
-import { enableLinuxUserSandbox } from './linux-user-sandbox-enable.js'
+import { createLinuxUserSandboxWriter } from './linux-user-sandbox-enable.js'
 import type { ExecutionControlStatus } from './execution-control-types.js'
 import type { CreateUserSandboxSettingAuthority } from './user-sandbox-setting-channel.js'
 
@@ -35,8 +35,9 @@ export function linuxUserSandboxReadback(coreRoot: string, dataDir: string, vers
       client = await connectExecutionControl('/run/crabot-execution-control', native.inspectPeerCredentials,
         { inFlight: 1, frameBytes: 8192, pendingBytes: 16392, requestMs: 2000 })
       const result = await client.call({ method: 'read_user_sandbox_setting' })
-      if (!result || !('setting' in result) || Object.keys(result).sort().join(',') !== 'runtime,setting'
-        || !isDeepStrictEqual(result.runtime, runtime)) throw unavailable()
+      if (!result || !('setting' in result) || !isDeepStrictEqual(result.runtime, runtime)) throw unavailable()
+      const available = result.owner_verification === 'available'
+      if (Object.keys(result).sort().join(',') !== (available ? 'owner_verification,runtime,setting' : 'runtime,setting')) throw unavailable()
       const { setting } = result
       if (!isVerifiedUserSandboxSetting(setting) || !controlUuid(setting.installation_id)
         || setting.owner !== String(process.getuid?.())) throw unavailable()
@@ -48,21 +49,27 @@ export function linuxUserSandboxReadback(coreRoot: string, dataDir: string, vers
         status = facts
       }
       if (!isDeepStrictEqual(current(), runtime)) throw unavailable()
-      return { setting, status }
+      return { setting, status, available }
     } catch { throw unavailable() }
     finally { client?.close() }
   }
 
-  const createUserSandboxSettingAuthority: CreateUserSandboxSettingAuthority = verify => ({
-    read: async () => (await query(false)).setting,
-    async confirmDisable() { throw unavailable() },
-    async save(change, confirmation, signal) {
-      if (confirmation || change.desired_policy !== 'enabled' || change.owner !== String(process.getuid?.())) throw unavailable()
-      return enableLinuxUserSandbox(change, signal, verify, current, native.inspectPeerCredentials)
-    },
-  })
+  const createUserSandboxSettingAuthority: CreateUserSandboxSettingAuthority = verify => {
+    const writer = createLinuxUserSandboxWriter(verify, current, native.inspectPeerCredentials)
+    return {
+      read: async () => (await query(false)).setting,
+      async confirmDisable(change, signal) {
+        if (change.owner !== String(process.getuid?.())) throw unavailable()
+        return writer.confirmDisable(change, signal)
+      },
+      async save(change, confirmation, signal) {
+        if (change.owner !== String(process.getuid?.())) throw unavailable()
+        return writer.save(change, confirmation, signal)
+      },
+    }
+  }
   async function observe(): Promise<NonNullable<GetLocalUserSandboxStatusResult>> {
-    const { setting, status } = await query(true)
+    const { setting, status, available } = await query(true)
     const { desired_policy, running_policy, settings_revision } = setting
     if (running_policy === 'enabled' && !status) throw unavailable()
     // A qualified backend alone cannot turn this management-only Core into a work executor.
@@ -70,7 +77,7 @@ export function linuxUserSandboxReadback(coreRoot: string, dataDir: string, vers
       deployment_mode: 'user', core_version: version, observed_at: new Date().toISOString(),
       state: status?.state === 'unknown' ? 'unknown' : 'not_ready',
       reason_codes: status?.state === 'ready' ? ['PROFILE_UNQUALIFIED'] : status?.reason_codes ?? [],
-      user_sandbox: { platform: 'linux', desired_policy, running_policy, settings_revision, owner_verification: 'unavailable' },
+      user_sandbox: { platform: 'linux', desired_policy, running_policy, settings_revision, owner_verification: available ? 'available' : 'unavailable' },
     }
   }
   return { observe, createUserSandboxSettingAuthority }

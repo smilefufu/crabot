@@ -19,7 +19,7 @@ const same=(expected:WorkerProcessIdentity,actual:PeerCredentials|null)=>!!actua
 /** Authenticates root before sending any business bytes. No reconnect/retry or backend key. */
 export function connectExecutionControl(directory:string,inspectPeer:(fd:number)=>PeerCredentials|null,limits:ExecutionRpcLimits):Promise<ExecutionControlClient> {
   return connectExecutionChannel<ExecutionControlRequest,ExecutionControlResult>(directory,inspectPeer,limits,parseExecutionControlRequest,
-    request=>['create_domain','stop_domain','retire_domain','write_input','save_user_sandbox_setting'].includes(request.method))
+    request=>['create_domain','stop_domain','retire_domain','write_input','save_user_sandbox_setting','confirm_disable_user_sandbox'].includes(request.method))
 }
 
 /** Neutral root-authenticated transport. Each caller supplies its own strict protocol and mutation semantics. */

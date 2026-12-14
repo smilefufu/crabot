@@ -36,6 +36,17 @@ function fixture() {
 }
 
 const test = it.skipIf(process.platform === 'win32')
+test('only advertises a verified owner facility for this installation, never work eligibility', async () => {
+  const f = fixture()
+  const result = { setting: f.setting, runtime: f.runtime, owner_verification: 'available' }
+  f.call.mockResolvedValueOnce(result)
+  await expect(f.protection.observe()).resolves.toMatchObject({ state: 'not_ready', user_sandbox: { owner_verification: 'available' } })
+  for (const extra of [{ owner_verification: true }, { owner_verification: 'approved' }, { receipt: 'forged' }]) {
+    f.call.mockResolvedValueOnce({ ...result, ...extra })
+    await expect(f.protection.observe()).rejects.toHaveProperty('code', 'NOT_READY')
+  }
+  await expect(f.protection.assertReady()).rejects.toHaveProperty('code', 'SERVICE_UNAVAILABLE')
+})
 test('shows the saved preference and running policy separately on a backend outage, without leaking identifiers', async () => {
   const f = fixture()
   expect(await f.protection.observe()).toEqual({ core_version: '1.2.3', deployment_mode: 'user', state: 'not_ready',

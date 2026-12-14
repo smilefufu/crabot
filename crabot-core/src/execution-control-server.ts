@@ -2,10 +2,12 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { Socket } from 'node:net'
 import type { WorkerProcessIdentity } from 'crabot-shared'
+import { isUserSandboxOwnerConfirmation } from 'crabot-shared/dist/user-sandbox-setting.js'
 import type { ExecutionControlAuthority } from './execution-control-authority.js'
-import { ExecutionControlDispatch, type ExecutionControlContext } from './execution-control-dispatch.js'
+import { ExecutionControlDispatch, type ExecutionControlContext, type ExecutionSettingCheck } from './execution-control-dispatch.js'
 import { controlErrorCode, controlUuid, ExecutionControlError, parseExecutionControlRequest } from './execution-control-protocol.js'
-import type { ExecutionControlHumanCheck, ExecutionControlHumanReply, ExecutionControlRequest, ExecutionControlResponse } from './execution-control-types.js'
+import type { ExecutionControlConfirmedSave, ExecutionControlHumanCheck, ExecutionControlHumanReply,
+  ExecutionControlOwnerCheck, ExecutionControlRequest, ExecutionControlResponse } from './execution-control-types.js'
 import { ExecutionControlWire } from './execution-control-wire.js'
 
 export interface ExecutionControlLimits {
@@ -22,7 +24,7 @@ export interface ExecutionControlLimits {
   requestsPerUidSecond: number
 }
 interface UidUsage { connections: number; active: number; requests: number }
-const mutation = (request: ExecutionControlRequest) => ['create_domain','stop_domain','retire_domain','write_input','save_user_sandbox_setting'].includes(request.method)
+const mutation = (request: ExecutionControlRequest) => ['create_domain','stop_domain','retire_domain','write_input','save_user_sandbox_setting','confirm_disable_user_sandbox'].includes(request.method)
 const limitKeys:ReadonlyArray<keyof ExecutionControlLimits>=['connections','connectionsPerUid','inFlight','inFlightPerUid','inFlightPerConnection',
   'frameBytes','pendingBytes','requestMs','idleMs','requestsPerSecond','requestsPerUidSecond']
 
@@ -61,7 +63,7 @@ export class ExecutionControlServer {
     usage.connections++
     let open = true, lastId = 0, active = 0
     let setting: AbortController | undefined
-    let check: { expected: ExecutionControlHumanReply; resolve(): void; reject(error: Error): void } | undefined
+    let check: { expected: ExecutionControlHumanReply | ExecutionControlConfirmedSave; resolve(): void; reject(error: Error): void } | undefined
     const pending = new Map<ExecutionControlRequest,()=>void>()
     const context: ExecutionControlContext = Object.freeze({...actor, connection_id:randomUUID(), isCurrent:()=>{
       if (!open || this.closed) return false
@@ -79,7 +81,7 @@ export class ExecutionControlServer {
     }
     const close = () => wire.close()
     const wire = new ExecutionControlWire(socket,this.limits.frameBytes,this.limits.pendingBytes,value=>{
-      // A save owns this connection. No other request can answer or outlive its login check.
+      // A setting owns this connection. Only its next exact proof or confirmed save can advance it.
       if (setting) {
         if (!check || !context.isCurrent() || !isDeepStrictEqual(value, check.expected)) return close()
         check.resolve()
@@ -90,7 +92,9 @@ export class ExecutionControlServer {
       try { request=parseExecutionControlRequest(value) } catch { wire.close(); return }
       if (request.generation!==this.generation || request.id!==lastId+1 || !context.isCurrent()) { wire.close(); return }
       lastId=request.id
-      if (request.method === 'save_user_sandbox_setting') setting = new AbortController()
+      const disabling = request.method === 'confirm_disable_user_sandbox'
+      const change = 'change' in request ? request.change : undefined
+      if (change) setting = new AbortController()
       this.resetRate()
       if (++this.requests>this.limits.requestsPerSecond || ++usage!.requests>this.limits.requestsPerUidSecond
         || this.active>=this.limits.inFlight || usage!.active>=this.limits.inFlightPerUid || active>=this.limits.inFlightPerConnection) {
@@ -99,19 +103,31 @@ export class ExecutionControlServer {
       this.active++; usage!.active++; active++
       let unknownRecorded=false, replied=false
       const requestContext: ExecutionControlContext = Object.freeze({...context,isCurrent:()=>!replied && context.isCurrent()})
-      let checked = false
-      const change = request.method === 'save_user_sandbox_setting' ? request.change : undefined
-      const proof = setting && change ? {
-        signal: setting.signal,
-        verify: () => new Promise<void>((resolve, reject) => {
-          if (!requestContext.isCurrent() || checked || change.expires_at <= Date.now()) throw new ExecutionControlError('UNAUTHORIZED')
-          checked = true
-          const header = { version: 1 as const, id: request.id, generation: this.generation, check_id: randomUUID() }
-          const ask: ExecutionControlHumanCheck = { ...header, method: 'verify_user_sandbox_human', params: { challenge_id: change.challenge_id } }
-          check = { resolve, reject, expected: { ...header, result: { verified: true, human_session: change.human_session } } }
+      let proof: ExecutionSettingCheck | undefined
+      if (setting && change) {
+        const header = { version: 1 as const, id: request.id, generation: this.generation }
+        const exchange = (ask: ExecutionControlHumanCheck | ExecutionControlOwnerCheck,
+          expected: ExecutionControlHumanReply | ExecutionControlConfirmedSave) => new Promise<void>((resolve, reject) => {
+          if (!requestContext.isCurrent() || check || change.expires_at <= Date.now()) throw new ExecutionControlError('UNAUTHORIZED')
+          check = { resolve, reject, expected }
           void wire.send(ask).catch(close)
-        }),
-      } : undefined
+        })
+        let checks = 0, required = disabling ? 2 : 1
+        proof = { signal: setting.signal, verify: async () => {
+          if (checks >= required) throw new ExecutionControlError('UNAUTHORIZED')
+          const stamp = { ...header, check_id: randomUUID() }
+          await exchange({ ...stamp, method: 'verify_user_sandbox_human', params: { challenge_id: change.challenge_id } },
+            { ...stamp, result: { verified: true, human_session: change.human_session } })
+          checks++
+        } }
+        if (disabling) proof.confirm = async confirmation => {
+          if (checks !== 2 || required !== 2 || !isUserSandboxOwnerConfirmation(confirmation)
+            || confirmation.challenge_id !== change.challenge_id) throw new ExecutionControlError('UNAUTHORIZED')
+          await exchange({ ...header, method: 'confirm_disable_user_sandbox', confirmation },
+            { ...header, method: 'save_user_sandbox_setting', change, confirmation })
+          required = 3
+        }
+      }
       const unknown = () => {
         if (setting || unknownRecorded || !mutation(request)) return
         unknownRecorded=true

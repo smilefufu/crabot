@@ -13,6 +13,15 @@ import { linuxUserRegistrationBinding } from './linux-user-installation-record.j
 import { LinuxUserSandboxSettingAuthority, readLinuxUserStartupPolicy } from './user-sandbox-setting-authority.js'
 
 type InstallationSource = Pick<LinuxUserInstallationRegistry, 'readInstallation'>
+type SettingOwner = ReturnType<typeof acquireLinuxUserSandboxOwner>
+interface OwnerSession {
+  verify(): Promise<void>
+  release(): Promise<void>
+}
+type AuthenticateOwner = (change: Readonly<UserSandboxChange>, signal: AbortSignal, current: () => void) => Promise<OwnerSession>
+
+// The original Admin re-reads status between confirm and save. Only that runtime can share the live read lock.
+const confirming = new Map<number, { registry: InstallationSource; running: LinuxUserCorePolicy; owner: SettingOwner }>()
 
 function settingBinding(uid: number, original: ReturnType<InstallationSource['readInstallation']>) {
   if (original.account.uid !== uid) throw new ExecutionControlError('NOT_READY')
@@ -25,15 +34,15 @@ function checkRevision(running: LinuxUserCorePolicy, revision: number, policy: L
   }
 }
 
-function readPreference(uid: number, native: ExecutionControlLockNative, registry: InstallationSource) {
-  const owner = acquireLinuxUserSandboxOwner(uid, native)
+function readPreference(uid: number, native: ExecutionControlLockNative, registry: InstallationSource, held?: SettingOwner) {
+  const owner = held ?? acquireLinuxUserSandboxOwner(uid, native)
   try {
     const original = registry.readInstallation(uid)
     const preference = readLinuxUserStartupPolicy(owner.directory, settingBinding(uid, original), owner.assertOwner)
     owner.assertOwner()
     if (!isDeepStrictEqual(registry.readInstallation(uid), original)) throw new ExecutionControlError('NOT_READY')
     return { installation_id: original.installation_id, current: { registration_binding: linuxUserRegistrationBinding(original), ...preference } }
-  } finally { owner.release() }
+  } finally { if (!held) owner.release() }
 }
 
 /** Only a new Core adopts the durable preference as its running policy. */
@@ -43,39 +52,62 @@ export function captureLinuxUserCorePolicy(uid: number, native: ExecutionControl
 
 export function readLinuxUserCoreSetting(uid: number, running: LinuxUserCorePolicy, native: ExecutionControlLockNative,
   registry: InstallationSource): VerifiedUserSandboxSetting {
-  const { installation_id, current } = readPreference(uid, native, registry)
+  const active = confirming.get(uid)
+  const held = active?.registry === registry && isDeepStrictEqual(active.running, running) ? active.owner : undefined
+  const { installation_id, current } = readPreference(uid, native, registry, held)
   const original = copyLinuxUserCorePolicy(running, current.registration_binding)
   checkRevision(original, current.settings_revision, current.policy)
   return { installation_id, owner: String(uid), desired_policy: current.policy, running_policy: original.policy,
     settings_revision: current.settings_revision }
 }
 
-/** Re-enable only. This path cannot mint or consume a native disable receipt. */
+/** Holds the original write lock through authentication, Admin acknowledgement and durable readback. */
 export async function saveLinuxUserCoreSetting(uid: number, running: LinuxUserCorePolicy, change: Readonly<UserSandboxChange>,
   check: ExecutionSettingCheck, assertCurrent: () => void, native: ExecutionControlLockNative,
-  registry: InstallationSource): Promise<VerifiedUserSandboxSetting> {
+  registry: InstallationSource, authenticate?: AuthenticateOwner): Promise<VerifiedUserSandboxSetting> {
   const owner = acquireLinuxUserSandboxOwner(uid, native)
+  let session: OwnerSession | undefined
   let saved = false
   try {
     assertCurrent()
     const original = registry.readInstallation(uid), binding = settingBinding(uid, original)
     const policy = copyLinuxUserCorePolicy(running, linuxUserRegistrationBinding(original))
-    if (change.desired_policy !== 'enabled' || change.owner !== String(uid) || change.installation_id !== binding.installation_id) {
+    if (change.owner !== String(uid) || change.installation_id !== binding.installation_id) {
       throw new ExecutionControlError('UNAUTHORIZED')
+    }
+    const current = () => {
+      owner.assertOwner()
+      assertCurrent()
+      if (!isDeepStrictEqual(original, registry.readInstallation(uid))) throw new ExecutionControlError('NOT_READY')
     }
     const authority = new LinuxUserSandboxSettingAuthority(owner.directory, binding, policy.policy, {
       assertOwner: owner.assertOwner,
-      async authenticateOwner() { throw new ExecutionControlError('UNAUTHORIZED') },
+      async authenticateOwner(input, signal) {
+        if (!authenticate) throw new ExecutionControlError('UNAUTHORIZED')
+        session = await authenticate(input, signal, current)
+        if (!session) throw new ExecutionControlError('NOT_READY')
+      },
       async requireCurrent() {
-        assertCurrent()
+        current()
         await check.verify()
-        if (!isDeepStrictEqual(original, registry.readInstallation(uid))) throw new ExecutionControlError('NOT_READY')
-        assertCurrent()
+        current()
+        if (session) {
+          await session.verify()
+          current()
+        }
       },
     })
     const before = await authority.read()
     checkRevision(policy, before.settings_revision, before.desired_policy)
-    const result = await authority.save(change, undefined, check.signal)
+    let confirmation
+    if (change.desired_policy === 'disabled') {
+      if (!authenticate || !check.confirm) throw new ExecutionControlError('UNAUTHORIZED')
+      confirmation = await authority.confirmDisable(change, check.signal)
+      confirming.set(uid, { registry, running: policy, owner })
+      await check.confirm(confirmation)
+      current()
+    }
+    const result = await authority.save(change, confirmation, check.signal)
     saved = true
     assertCurrent()
     if (!isDeepStrictEqual(result, await authority.read())) throw new ExecutionControlError('OUTCOME_UNKNOWN')
@@ -85,7 +117,11 @@ export async function saveLinuxUserCoreSetting(uid: number, running: LinuxUserCo
     if (saved || code === 'OUTCOME_UNKNOWN') throw new ExecutionControlError('OUTCOME_UNKNOWN')
     if (error instanceof ExecutionControlError) throw error
     throw new ExecutionControlError(code === 'FORBIDDEN' ? 'UNAUTHORIZED' : 'NOT_READY')
-  } finally { owner.release() }
+  } finally {
+    confirming.delete(uid)
+    await session?.release()
+    owner.release()
+  }
 }
 
 /** Fixed Root preparation composition. Release/data/work-exit qualification is owned by the original preparer. */

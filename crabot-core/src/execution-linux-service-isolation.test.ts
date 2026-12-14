@@ -109,6 +109,8 @@ describe.skipIf(process.platform === 'win32')('per-instance Core recovery isolat
     f.dependencies.readUserSetting = read
     const save = vi.fn()
     f.dependencies.saveUserSetting = save
+    const available = vi.fn(() => true)
+    f.dependencies.userOwnerAvailable = available
     const service = await f.open()
     try {
       const uid = f.accounts[0].uid
@@ -121,6 +123,11 @@ describe.skipIf(process.platform === 'win32')('per-instance Core recovery isolat
       const check = { verify: vi.fn(), signal: new AbortController().signal }
       await expect(captured.dispatch!.call({ uid, peer, owner, connection_id: 'test', isCurrent: () => true },
         enableRequest(String(uid)), check)).rejects.toHaveProperty('code', 'UNAUTHORIZED')
+      const { change, ...request } = enableRequest(String(uid))
+      await expect(captured.dispatch!.call({ uid, peer, owner, connection_id: 'test', isCurrent: () => true },
+        { ...request, method: 'confirm_disable_user_sandbox', change: { ...change, desired_policy: 'disabled' } },
+        { ...check, confirm: vi.fn() })).rejects.toHaveProperty('code', 'UNAUTHORIZED')
+      expect(available).not.toHaveBeenCalled()
       expect(save).not.toHaveBeenCalled()
       expect(check.verify).not.toHaveBeenCalled()
       f.unchanged()

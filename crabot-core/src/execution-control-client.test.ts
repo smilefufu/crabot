@@ -4,7 +4,7 @@ const mocks=vi.hoisted(()=>({connect:vi.fn(),descriptor:vi.fn()}))
 vi.mock('node:net',()=>({createConnection:mocks.connect}))
 vi.mock('./execution-control-listener.js',()=>({readExecutionControlDescriptor:mocks.descriptor}))
 import { connectExecutionControl } from './execution-control-client.js'
-import { enableLinuxUserSandbox } from './linux-user-sandbox-enable.js'
+import { createLinuxUserSandboxWriter } from './linux-user-sandbox-enable.js'
 
 class ClientSocket extends EventEmitter {
   _handle={fd:101}
@@ -33,13 +33,14 @@ function enableFixture() {
     running_policy: 'disabled', settings_revision: 2 }
   const controller = new AbortController(), verify = vi.fn(async () => {})
   const current = vi.fn(() => runtime)
-  const start = () => enableLinuxUserSandbox(change, controller.signal, verify, current, () => server)
+  const writer = createLinuxUserSandboxWriter(verify, current, () => server)
+  const start = () => writer.save(change, undefined, controller.signal)
   const header = { version: 1, id: 1, generation: descriptor.generation, check_id: '22222222-2222-4222-8222-222222222222' }
   const ask = { ...header, method: 'verify_user_sandbox_human', params: { challenge_id: change.challenge_id } }
   const answer = { ...header, result: { verified: true, human_session: change.human_session } }
   const done = { version: 1, id: 1, ok: true, result: { runtime, setting } }
   const sent = () => socket.packets.map(frame => JSON.parse(frame.subarray(4).toString()))
-  return { start, verify, current, change, controller, ask, answer, done, sent, setting }
+  return { start, verify, current, change, controller, ask, answer, done, sent, setting, writer }
 }
 
 async function flush() { for (let i = 0; i < 15; i++) await Promise.resolve() }
@@ -79,6 +80,60 @@ it.each(['wrong challenge','other target','old login','cancel','Root replaced','
     expect(socket.destroyed).toBe(true)
   },
 )
+
+it.each(['success','wrong receipt','other login','other signal','abort','lost','same revision','duplicate check','early receipt'])(
+  'keeps OS confirmation and save on one original socket (%s)', async cause => {
+    const f = enableFixture(), signal = f.controller.signal
+    const change = { ...f.change, desired_policy: 'disabled' as const }
+    const confirmation = { challenge_id: change.challenge_id, receipt: 'private' }
+    const header = { version: 1, id: 1, generation: descriptor.generation }
+    const method = 'confirm_disable_user_sandbox'
+    await expect(f.writer.save(change, confirmation, signal)).rejects.toThrow()
+    expect(mocks.connect).not.toHaveBeenCalled()
+    const pending = f.writer.confirmDisable(change, signal)
+    await flush()
+    expect(f.sent()).toEqual([{ ...header, method, change }])
+    socket.reply(f.ask); await flush()
+    if (cause === 'early receipt') socket.reply({ ...header, method, confirmation })
+    else socket.reply(cause === 'duplicate check' ? f.ask : { ...f.ask, check_id: '3'.repeat(8) + f.ask.check_id.slice(8) })
+    await flush()
+    if (['duplicate check','early receipt'].includes(cause)) {
+      await expect(pending).rejects.toThrow()
+      expect(socket.destroyed).toBe(true)
+      return
+    }
+    socket.reply({ ...header, method, confirmation })
+    const issued = await pending
+    expect(issued).toEqual(confirmation)
+    expect(f.sent()).toHaveLength(3)
+    if (cause === 'abort') f.controller.abort()
+    const saving = f.writer.save(cause === 'other login' ? { ...change, human_session: 'e'.repeat(64) } : { ...change },
+      cause === 'wrong receipt' ? { ...issued, receipt: 'wrong' } : issued,
+      cause === 'other signal' ? new AbortController().signal : signal)
+    if (!['success','lost','same revision'].includes(cause)) {
+      await expect(saving).rejects.toThrow()
+      expect(f.sent()).toHaveLength(3)
+    } else {
+      await flush()
+      expect(f.sent()[3]).toEqual({ ...header, method: 'save_user_sandbox_setting', change, confirmation })
+      socket.reply({ ...f.ask, check_id: '4'.repeat(8) + f.ask.check_id.slice(8) }); await flush()
+      expect(f.verify).toHaveBeenCalledTimes(3)
+      if (cause === 'same revision') {
+        socket.reply({ ...f.done, result: { ...f.done.result, setting: { ...f.setting, desired_policy: 'disabled', settings_revision: 1 } } })
+        await expect(saving).rejects.toHaveProperty('code','OUTCOME_UNKNOWN')
+      } else if (cause === 'lost') {
+        socket.destroy()
+        await expect(saving).rejects.toHaveProperty('code','OUTCOME_UNKNOWN')
+      } else {
+        const setting = { ...f.setting, running_policy: 'enabled', desired_policy: 'disabled' }
+        socket.reply({ ...f.done, result: { ...f.done.result, setting } })
+        await expect(saving).resolves.toEqual(setting)
+      }
+    }
+    await expect(f.writer.save(change, confirmation, signal)).rejects.toThrow()
+    expect(socket.destroyed).toBe(true)
+    expect(mocks.connect).toHaveBeenCalledTimes(1)
+  })
 
 it('authenticates exact root socket credentials before sending and preserves generation',async()=>{
   const peer=vi.fn(()=>server),client=await connectExecutionControl('/run/crabot',peer,limits)
