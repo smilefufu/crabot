@@ -17,8 +17,9 @@ import { ManagedDesktopWeb } from './managed-desktop-web.js'
 import { verifiedBrowserOrigin } from './private-http-origin.js'
 import { EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE, isExecutionProtectionUnavailable,
   type VerifyAdminChatExecutionReadyParams, type VerifyAdminChatExecutionReadyResult } from 'crabot-shared'
-import type { UserSandboxSettingController } from './user-sandbox-setting.js'
-import type { VerifyUserSandboxHumanParams, VerifyUserSandboxHumanResult } from 'crabot-shared/dist/user-sandbox-setting.js'
+import { UserSandboxSettingController } from './user-sandbox-setting.js'
+import { isUserSandboxChallengeId, type AdminUserSandboxSettingParams, type VerifyUserSandboxHumanParams,
+  type VerifyUserSandboxHumanResult, type VerifiedUserSandboxSetting, type UserSandboxOwnerConfirmation } from 'crabot-shared/dist/user-sandbox-setting.js'
 import { parseAdminManagedCodexApprovalRequest, parseAdminManagedCodexApprovalResult,
   type VerifyManagedCodexHumanParams, type VerifyManagedCodexHumanResult } from 'crabot-shared/dist/admin-managed-codex-approval.js'
 import { parseChatMultipartMetadata } from 'crabot-client'
@@ -3489,22 +3490,16 @@ export class AdminModule extends ModuleBase {
       sendJson(res, 403, { code: 'FORBIDDEN', message: '请在当前管理后台提交沙盒设置。' })
       return
     }
-    const controller = this.userSandboxSettings
     const runtime = process.env.CRABOT_MODULE_RUNTIME_ID
     const bearer = req.headers.authorization?.slice(7)
-    if (!controller || !runtime || !bearer) {
+    if (!runtime || !bearer) {
       sendJson(res, 409, { code: 'NOT_READY', message: '此安装的本机沙盒设置暂不可用。' })
       return
     }
     const lifetime = new AbortController()
     const onClose = () => lifetime.abort()
     res.once('close', onClose)
-    const requireCurrent = async () => {
-      if (this.userSandboxSettings !== controller || process.env.CRABOT_MODULE_RUNTIME_ID !== runtime
-        || !(await this.verifyHumanToken(bearer)) || lifetime.signal.aborted) {
-        throw new RpcError('FORBIDDEN', '当前管理会话已失效。')
-      }
-    }
+    let controller: UserSandboxSettingController | undefined
     try {
       const status = await this.rpcClient.callModuleManagerSensitive('get_execution_protection_status', {}, this.config.moduleId, { timeoutMs: 4000 })
       if (!isExecutionProtectionStatus(status) || status.deployment_mode !== 'user') {
@@ -3513,11 +3508,36 @@ export class AdminModule extends ModuleBase {
       const body = await this.readJsonBody<unknown>(req, 1024).catch(() => {
         throw new RpcError('INVALID_PARAMS', '无法识别本次沙盒设置。')
       })
+      if (this.userSandboxSettings) throw new RpcError('NOT_READY', '正在处理本机沙盒设置。')
+      const call = <R>(params: AdminUserSandboxSettingParams, timeoutMs: number): Promise<R> =>
+        this.rpcClient.callModuleManagerSensitive('admin_user_sandbox_setting', params, this.config.moduleId,
+          { authorizationBearer: bearer, timeoutMs })
+      controller = new UserSandboxSettingController({
+        read: () => call<VerifiedUserSandboxSetting>({ action: 'read' }, 4000),
+        confirmDisable: change => {
+          if (status.user_sandbox.owner_verification !== 'available') throw new RpcError('NOT_READY', '此安装的本人验证暂不可用。')
+          return call<UserSandboxOwnerConfirmation>({ action: 'confirm_disable', change }, change.expires_at - Date.now() + 1000)
+        },
+        save: async (change, confirmation) => {
+          try { return await call<VerifiedUserSandboxSetting>({ action: 'save', change, ...(confirmation ? { confirmation } : {}) },
+            change.expires_at - Date.now() + 1000) }
+          catch (error) {
+            if (['FORBIDDEN', 'NOT_READY', 'INVALID_PARAMS'].includes((error as { code?: string }).code ?? '')) throw error
+            throw new RpcError('OUTCOME_UNKNOWN', '请重新读取沙盒设置，核实本次保存结果。')
+          }
+        },
+      }, async challenge_id => { await call({ action: 'cancel', challenge_id }, 3000) })
+      this.userSandboxSettings = controller
       const result = await controller.save(body, {
         admin_runtime_id: runtime,
         human_session: crypto.createHash('sha256').update(bearer).digest('hex'),
         signal: lifetime.signal,
-        requireCurrent,
+        requireCurrent: async () => {
+          if (this.userSandboxSettings !== controller || process.env.CRABOT_MODULE_RUNTIME_ID !== runtime
+            || !(await this.verifyHumanToken(bearer)) || lifetime.signal.aborted) {
+            throw new RpcError('FORBIDDEN', '当前管理会话已失效。')
+          }
+        },
       })
       if (!res.destroyed) sendJson(res, 200, result)
     } catch (error) {
@@ -3539,6 +3559,7 @@ export class AdminModule extends ModuleBase {
           sendJson(res, 503, { code: 'SERVICE_UNAVAILABLE', message: '本机沙盒设置服务暂不可用。' })
       }
     } finally {
+      if (this.userSandboxSettings === controller) this.userSandboxSettings = undefined
       res.off('close', onClose)
     }
   }
@@ -3826,7 +3847,15 @@ export class AdminModule extends ModuleBase {
   }
 
   private async handleVerifyUserSandboxHuman(params: VerifyUserSandboxHumanParams, context?: RpcHandlerContext): Promise<VerifyUserSandboxHumanResult> {
-    return this.verifyCurrentHumanLogin(params, context)
+    if (params && typeof params === 'object' && !Array.isArray(params) && Object.keys(params).join(',') === 'challenge_id') {
+      if (!isUserSandboxChallengeId(params.challenge_id)) throw new RpcError('INVALID_PARAMS', '无法识别本次沙盒设置挑战。')
+      const login = await this.verifyCurrentHumanLogin({}, context)
+      if (!this.userSandboxSettings?.isLiveChallenge(params.challenge_id, login.human_session, process.env.CRABOT_MODULE_RUNTIME_ID)) {
+        throw new RpcError('FORBIDDEN', '原沙盒设置请求已失效。')
+      }
+      return login
+    }
+    return this.verifyCurrentHumanLogin(params as Record<string, never>, context)
   }
 
   /** Read-only login identity; each caller retains its own task or setting authority. */

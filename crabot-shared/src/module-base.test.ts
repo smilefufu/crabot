@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import http from 'node:http'
 import test from 'node:test'
 import {
+  ModuleBase,
   RpcClient,
   RpcCallError,
   RpcError,
@@ -15,6 +16,7 @@ import { MEMORY_DATA_RPC_METHODS } from './memory-access.js'
 
 const SENSITIVE_METHODS: SensitiveRpcMethod[] = [
   'verify_user_sandbox_human',
+  'admin_user_sandbox_setting',
   'agent_builtin_shell',
   'agent_mcp',
   'get_mcp_call_admission_status',
@@ -170,7 +172,8 @@ test('callSensitive rejects methods outside the sensitive closure before network
   )
 })
 
-for (const method of ['get_agent_config', 'verify_user_sandbox_human'] as const) test(method + ' puts bearer only in Authorization on sensitive transport', async () => {
+test('get_agent_config puts bearer only in Authorization on sensitive transport', async () => {
+  const method = 'get_agent_config'
   const bearer = 'wire-bearer-marker-7f3bc89a'
   const responseSecret = 'response-secret-marker-b96fd470'
   let capturedBody = ''
@@ -191,7 +194,7 @@ for (const method of ['get_agent_config', 'verify_user_sandbox_human'] as const)
     const result = await new RpcClient().callSensitive(
       address.port,
       method,
-      method === 'get_agent_config' ? { instance_id: 'crabot-agent' } : {},
+      { instance_id: 'crabot-agent' },
       'forged-audit-source',
       { authorizationBearer: bearer },
     )
@@ -201,6 +204,46 @@ for (const method of ['get_agent_config', 'verify_user_sandbox_human'] as const)
     assert.equal(capturedBody.includes('forged-audit-source'), true)
   } finally {
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()))
+  }
+})
+
+test('settings never send credentials through HTTP or standalone control, and the HTTP listener has no setting methods', async () => {
+  const methods = ['admin_user_sandbox_setting', 'verify_user_sandbox_human'] as const
+  let server!: http.Server, requests = 0, calls = 0
+  class Probe extends ModuleBase {
+    protected async onStart() { for (const method of methods) this.registerMethod(method, () => { calls++; return {} }) }
+    protected async onStop() {}
+    protected get listenHost() { return '127.0.0.1' }
+    protected createServer(handler: http.RequestListener) {
+      server = http.createServer((req, res) => { requests++; handler(req, res) })
+      return server
+    }
+  }
+  const module = new Probe({ moduleId: 'probe', moduleType: 'probe', port: 0, version: '1', protocolVersion: '1' })
+  const transport = process.env.CRABOT_RPC_TRANSPORT
+  delete process.env.CRABOT_RPC_TRANSPORT
+  try {
+    await module.start()
+    const port = (server.address() as { port: number }).port
+    for (const mode of ['http', 'ipc']) {
+      process.env.CRABOT_RPC_TRANSPORT = mode
+      for (const method of methods) {
+        await assert.rejects(new RpcClient(port).callModuleManagerSensitive(method, {}, 'probe', { authorizationBearer: 'fixture-only' }),
+          (error: RpcError) => error.code === 'FORBIDDEN')
+      }
+    }
+    assert.equal(requests, 0)
+    for (const method of methods) {
+      const res = await fetch('http://127.0.0.1:' + port + '/' + method, { method: 'POST', body: '{}' })
+      assert.equal(res.status, 404)
+      await res.text()
+    }
+    assert.equal(calls, 0)
+  } finally {
+    if (transport === undefined) delete process.env.CRABOT_RPC_TRANSPORT
+    else process.env.CRABOT_RPC_TRANSPORT = transport
+    server?.closeAllConnections()
+    await module.stop()
   }
 })
 

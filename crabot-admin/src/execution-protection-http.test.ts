@@ -7,7 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { EXECUTION_PROTECTION_RETRY_MESSAGE, EXECUTION_PROTECTION_UNAVAILABLE, type ExecutionProtectionStatus } from 'crabot-shared'
 import { newCredentialsFromPassword, writeCredentials } from './credentials.js'
 import type { DesktopClaims } from './desktop-session.js'
-import { UserSandboxSettingController } from './user-sandbox-setting.js'
+import type { AdminUserSandboxSettingParams, UserSandboxChange, VerifyUserSandboxHumanParams } from 'crabot-shared/dist/user-sandbox-setting.js'
 import AdminModule from './index.js'
 
 const secret = 'execution-protection-test'
@@ -22,7 +22,8 @@ const unpreparedUser: ExecutionProtectionStatus = {
     owner_verification: 'unavailable' },
 }
 let root: string, server: http.Server, endpoint: string
-let app: { handleWebRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void>; userSandboxSettings?: UserSandboxSettingController }
+let app: { handleWebRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void>
+  handleVerifyUserSandboxHuman(params: VerifyUserSandboxHumanParams, context: { authorizationBearer: string }): Promise<unknown> }
 const call = vi.fn()
 const callAgent = vi.fn()
 const desktop = { session_id: 'test-session', instance_id: 'test-instance', generation: 'test-generation' }
@@ -104,36 +105,88 @@ it('keeps the closed cutover reply for unauthenticated requests and other causes
   expect(callAgent).not.toHaveBeenCalled()
 })
 
-it('uses a same-origin human request and a qualified user setting authority for a new preference', async () => {
-  vi.stubEnv('CRABOT_MODULE_RUNTIME_ID', 'fixture-original-admin')
+function settingRequest(signal?: AbortSignal, sub = 'admin', origin = new URL(endpoint).origin) {
   const target = endpoint.replace(route, '/api/execution-protection/user/setting')
-  const headers = { ...authorization('admin'), Origin: new URL(target).origin, 'Content-Type': 'application/json' }
-  const body = JSON.stringify({ desired_policy: 'disabled', expected_revision: 0 })
-  const request = (requestHeaders = headers) => fetch(target, { method: 'POST', headers: requestHeaders, body })
-  expect((await request()).status).toBe(409)
-  expect((await request({ ...headers, ...authorization('agent-cli') })).status).toBe(403)
-  expect(call).not.toHaveBeenCalled()
+  return fetch(target, { method: 'POST', headers: { ...authorization(sub), Origin: origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ desired_policy: 'disabled', expected_revision: 0 }), signal })
+}
+const qualifiedUser = { ...unpreparedUser, user_sandbox: { ...unpreparedUser.user_sandbox, owner_verification: 'available' } }
+const originalSetting = { installation_id: 'original-installation', owner: 'original-owner', desired_policy: 'enabled',
+  running_policy: 'enabled', settings_revision: 0 } as const
 
-  const original = { installation_id: 'original-installation', owner: 'original-owner', desired_policy: 'enabled',
-    running_policy: 'enabled', settings_revision: 0 } as const
-  const confirm = vi.fn(async ({ challenge_id }: { challenge_id: string }) => ({ challenge_id, receipt: 'fixture' }))
-  const save = vi.fn(async () => ({ ...original, desired_policy: 'disabled' as const, settings_revision: 1 }))
-  app.userSandboxSettings = new UserSandboxSettingController({ read: async () => original, confirmDisable: confirm, save })
-  expect((await request()).status).toBe(403)
-  call.mockResolvedValue({ ...status, deployment_mode: 'user', user_sandbox: {
-    platform: 'darwin', desired_policy: 'enabled', running_policy: 'enabled', settings_revision: 0, owner_verification: 'available',
-  } })
-  expect((await request({ ...headers, Origin: 'https://outside.invalid' })).status).toBe(403)
-  expect(confirm).not.toHaveBeenCalled()
-  const response = await request()
+it('transports a same-origin human choice with the original live challenge and bearer in metadata only', async () => {
+  vi.stubEnv('CRABOT_MODULE_RUNTIME_ID', 'fixture-original-admin')
+  expect((await settingRequest(undefined, 'agent-cli')).status).toBe(403)
+  expect((await settingRequest(undefined, 'admin', 'https://outside.invalid')).status).toBe(403)
+  expect(call).not.toHaveBeenCalled()
+  expect((await settingRequest()).status).toBe(403)
+  expect(call.mock.calls.map(([method]) => method)).toEqual(['get_execution_protection_status'])
+
+  let original: UserSandboxChange | undefined, bearer: string | undefined
+  const actions: string[] = []
+  call.mockImplementation(async (method: string, params: AdminUserSandboxSettingParams, _source: string, metadata: { authorizationBearer: string }) => {
+    if (method === 'get_execution_protection_status') return qualifiedUser
+    expect(method).toBe('admin_user_sandbox_setting')
+    expect(metadata.authorizationBearer).toBeTruthy()
+    expect(JSON.stringify(params)).not.toContain(metadata.authorizationBearer)
+    actions.push(params.action)
+    if (params.action === 'read') return originalSetting
+    if (params.action === 'confirm_disable') {
+      original = params.change; bearer = metadata.authorizationBearer
+      await expect(app.handleVerifyUserSandboxHuman({ challenge_id: original.challenge_id }, metadata))
+        .resolves.toEqual({ verified: true, human_session: original.human_session })
+      await expect(app.handleVerifyUserSandboxHuman({ challenge_id: original.challenge_id }, { authorizationBearer: 'retired' }))
+        .rejects.toHaveProperty('code', 'FORBIDDEN')
+      return { challenge_id: original.challenge_id, receipt: 'fixture-confirmation' }
+    }
+    expect(params).toEqual({ action: 'save', change: original, confirmation: { challenge_id: original!.challenge_id, receipt: 'fixture-confirmation' } })
+    return { ...originalSetting, desired_policy: 'disabled', settings_revision: 1 }
+  })
+  const response = await settingRequest()
   expect(response.status).toBe(200)
   expect(response.headers.get('Cache-Control')).toBe('no-store')
   expect(await response.json()).toEqual({ desired_policy: 'disabled', settings_revision: 1, restart_required: true })
-  expect(confirm.mock.calls[0][0]).toMatchObject({
-    installation_id: original.installation_id, owner: original.owner, admin_runtime_id: 'fixture-original-admin',
-    desired_policy: 'disabled', expected_revision: 0,
+  expect(actions).toEqual(['read', 'confirm_disable', 'save'])
+  expect(original).toMatchObject({ admin_runtime_id: 'fixture-original-admin', expected_revision: 0, desired_policy: 'disabled' })
+  await expect(app.handleVerifyUserSandboxHuman({ challenge_id: original!.challenge_id }, { authorizationBearer: bearer! }))
+    .rejects.toHaveProperty('code', 'FORBIDDEN')
+})
+
+it('revokes the original HTTP challenge when the browser leaves and discards a late native reply', async () => {
+  vi.stubEnv('CRABOT_MODULE_RUNTIME_ID', 'fixture-original-admin')
+  let entered!: () => void, finish!: () => void, canceled!: () => void
+  const confirming = new Promise<void>(resolve => { entered = resolve })
+  const canceledCall = new Promise<void>(resolve => { canceled = resolve })
+  let original: UserSandboxChange | undefined, bearer = ''
+  const actions: string[] = []
+  call.mockImplementation(async (method: string, params: AdminUserSandboxSettingParams, _source: string, metadata: { authorizationBearer: string }) => {
+    if (method === 'get_execution_protection_status') return qualifiedUser
+    actions.push(params.action)
+    if (params.action === 'read') return originalSetting
+    if (params.action === 'confirm_disable') {
+      original = params.change; bearer = metadata.authorizationBearer
+      const wait = new Promise<void>(resolve => { finish = resolve })
+      entered(); await wait
+      return { challenge_id: original.challenge_id, receipt: 'late' }
+    }
+    if (params.action === 'cancel') {
+      expect(params.challenge_id).toBe(original!.challenge_id)
+      expect(metadata.authorizationBearer).toBe(bearer)
+      canceled()
+      return { acknowledged: true }
+    }
+    throw Error('unexpected save')
   })
-  expect(save).toHaveBeenCalledOnce()
+  const browser = new AbortController()
+  const response = settingRequest(browser.signal).catch(() => undefined)
+  try {
+    await confirming
+    browser.abort()
+    await canceledCall
+    await expect(app.handleVerifyUserSandboxHuman({ challenge_id: original!.challenge_id }, { authorizationBearer: bearer }))
+      .rejects.toHaveProperty('code', 'FORBIDDEN')
+  } finally { finish?.(); await response }
+  expect(actions).toEqual(['read', 'confirm_disable', 'cancel'])
 })
 
 it('requires a human Admin session and sends no credentials or caller parameters to the fixed RPC', async () => {
