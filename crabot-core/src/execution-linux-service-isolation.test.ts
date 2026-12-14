@@ -214,6 +214,39 @@ describe.skipIf(process.platform === 'win32')('per-instance Core recovery isolat
     } finally { await service.close() }
   })
 
+  it('keeps settings readable with old work and distinguishes settlement from a verified personal control channel', async () => {
+    const first = personalCore('disabled')
+    const { f } = first
+    const second = personalCore('disabled', 1, f)
+    f.dependencies.readUserSetting = uid => ({ owner: String(uid), installation_id: '11111111-1111-4111-8111-111111111111',
+      running_policy: 'disabled', desired_policy: 'enabled', settings_revision: 2 })
+    const service = await f.open()
+    try {
+      const context = ({ uid, slot, controller }: typeof first) => ({
+        uid, owner: { instance_id: slot.instance_id, runtime_id: 'current-runtime-' + uid },
+        peer: { ...controller, pid: controller.pid + 1, parent: controller.pid },
+        connection_id: 'personal-control-' + uid, isCurrent: () => true,
+      })
+      const dispatch = captured.dispatch!
+      const frame = { version: 1 as const, generation: 'c0000000-0000-4000-8000-000000000001', id: 1 }
+      const read = { ...frame, method: 'read_user_sandbox_setting' as const }
+      await expect(f.call(first.uid)).resolves.toMatchObject({ phase: 'running', work_settled: false })
+      await expect(dispatch.call(context(first), read)).resolves.toMatchObject({
+        setting: { owner: first.owner, running_policy: 'disabled', desired_policy: 'enabled' },
+      })
+      await expect(dispatch.call(context(first), { ...frame, method: 'get_status' })).resolves.toMatchObject({
+        state: 'not_ready', reason_codes: ['PRIOR_RUNTIME_UNSETTLED'],
+      })
+      await expect(dispatch.call(context(second), read)).resolves.toMatchObject({ setting: { owner: second.owner } })
+      network.control.mockReturnValue(false)
+      await expect(f.call(second.uid)).resolves.toMatchObject({ phase: 'running', work_settled: true })
+      await expect(dispatch.call(context(second), read)).rejects.toHaveProperty('code', 'NOT_READY')
+      expect(f.dependencies.checkPolicy).not.toHaveBeenCalled()
+      expect(f.dependencies.network.backend).not.toHaveBeenCalled()
+      f.unchanged()
+    } finally { await service.close() }
+  })
+
   it('keeps other personal runtime commitments charged and denies new work before the backend is touched', async () => {
     const { f, controller } = personalCore('enabled')
     const other = personalCore('enabled', 1, f)
