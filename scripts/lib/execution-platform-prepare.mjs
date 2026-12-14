@@ -226,7 +226,7 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
   const imageSet = parseExecutionImages(JSON.parse(imageBytes.toString('utf8')), profile)
   const runtime = product.loadProductRuntime(root, { required: true })
   const python = fs.realpathSync(path.join(runtime.pythonHome, 'bin/python3.12'))
-  const units = renderLinuxExecutionUnits(root, profile, python)
+  const units = renderLinuxExecutionUnits(root, profile, python, deployment_mode)
   const registry = deployment_mode === 'system' ? new SystemRegistry()
     : new (await import('../../crabot-core/dist/linux-user-installation-registry.js')).LinuxUserInstallationRegistry(installed.core_id)
   const binding = { core_id: installed.core_id, profile_sha256: digest(profileBytes), boot_id: read('/proc/sys/kernel/random/boot_id', 64, false).toString().trim() }

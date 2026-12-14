@@ -5,7 +5,7 @@ import type { WorkerProcessIdentity } from 'crabot-shared'
 import type { LinuxExecutionObjectCapacityProfile } from './execution-linux-object-types.js'
 import type { ExecutionBackendRoleLimit } from './execution-opensandbox-types.js'
 import { isQualifiedLinuxExecutionArchitecture, parseLinuxExecutionInstalledProfile, type LinuxExecutionPlatformServiceRole } from './execution-installed-profile.js'
-import { executionUnitNames, renderLinuxExecutionUnits } from './execution-installed-units.js'
+import { executionUnitNames, linuxExecutionControlArgument, renderLinuxExecutionUnits } from './execution-installed-units.js'
 import { recoverInstalledExecutionCatalog } from './execution-installed-catalog.js'
 import { LinuxExecutionServiceAuthority } from './execution-linux-service-authority.js'
 import { LinuxExecutionObjectCapacity } from './execution-linux-object-capacity.js'
@@ -77,7 +77,7 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
     const profileBytes = read(path.join(root, 'execution-profile.json'), 32768, false)
     const profile = parseLinuxExecutionInstalledProfile(JSON.parse(profileBytes.toString('utf8')))
     if (profile.arch !== (process.arch === 'x64' ? 'amd64' : process.arch)) return invalid()
-    const units = renderLinuxExecutionUnits(root, profile, input.python)
+    const units = renderLinuxExecutionUnits(root, profile, input.python, input.deployment_mode)
     stage = 'read_original_platform_identity'
     const objects = new PrivateExecutionJournal<LinuxExecutionObjectCapacityProfile>(state, 'object-capacity.json', 8192).initial
     const names = { platform: 'crabot-execution.slice', infrastructure: 'crabot-execution-infrastructure.slice', helpers: 'crabot-execution-helpers.slice' }
@@ -93,7 +93,7 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
     const role = (kind: keyof typeof names): ExecutionBackendRoleLimit => ({ parent: objects[kind].parent,
       cgroup_path: objects[kind].cgroup_path, ...(kind === 'platform' ? profile.platform : profile[kind]) })
     const commands = {
-      control: { path: path.join(root, 'bin/crabot'), argv: [path.join(root, 'bin/crabot'), '_execution-service'], executable: programs.node },
+      control: { path: path.join(root, 'bin/crabot'), argv: [path.join(root, 'bin/crabot'), linuxExecutionControlArgument(input.deployment_mode)], executable: programs.node },
       anchor: { path: '/usr/bin/sleep', argv: ['/usr/bin/sleep', 'infinity'], executable: '/usr/bin/sleep' },
       engine: { path: path.join(root, '.execution-runtime/bin/dockerd'), argv: [path.join(root, '.execution-runtime/bin/dockerd'), '--config-file=' + state + '/daemon.json'], executable: path.join(root, '.execution-runtime/bin/dockerd') },
       server: { path: path.join(root, 'bin/crabot'), argv: [path.join(root, 'bin/crabot'), '_execution-server'], executable: fs.realpathSync(input.python) },

@@ -24,13 +24,19 @@ export function renderLinuxExecutionBootUnit(root: string): string {
     + 'StandardOutput=journal\nStandardError=journal\n\n[Install]\nWantedBy=multi-user.target\n'
 }
 
+export function linuxExecutionControlArgument(mode: 'system' | 'user' = 'system'): string {
+  if (mode === 'system') return '_execution-service'
+  if (mode === 'user') return '_execution-user-service'
+  throw new Error('Unverified installed execution mode')
+}
+
 /** Fixed service programs only; not a general systemd or root command renderer. */
-export function renderLinuxExecutionUnits(root: string, profile: LinuxExecutionInstalledProfile, python: string): Record<LinuxExecutionPlatformServiceRole, string> {
+export function renderLinuxExecutionUnits(root: string, profile: LinuxExecutionInstalledProfile, python: string, mode?: 'system' | 'user'): Record<LinuxExecutionPlatformServiceRole, string> {
   assertInstalledRoot(root)
   if (python !== path.resolve(python) || !python.startsWith(root + path.sep) || /[\0\r\n]/.test(python)) throw new Error('Unverified installed execution root')
   const p = parseLinuxExecutionInstalledProfile(profile)
   const commands: Record<LinuxExecutionPlatformServiceRole, string[]> = {
-    control: [path.join(root, 'bin/crabot'), '_execution-service'], anchor: ['/usr/bin/sleep', 'infinity'],
+    control: [path.join(root, 'bin/crabot'), linuxExecutionControlArgument(mode)], anchor: ['/usr/bin/sleep', 'infinity'],
     engine: [path.join(root, '.execution-runtime/bin/dockerd'), '--config-file=/var/lib/crabot-execution/daemon.json'],
     server: [path.join(root, 'bin/crabot'), '_execution-server'],
     uplink: [path.join(root, 'bin/crabot'), '_execution-uplink'],

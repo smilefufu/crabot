@@ -24,7 +24,7 @@ try {
     import('../crabot-core/dist/execution-installed-profile.js'), import('../crabot-core/dist/execution-installed-units.js')])
   const profileBytes = fs.readFileSync(path.join(root, 'execution-profile.json'))
   const profile = parseLinuxExecutionInstalledProfile(JSON.parse(profileBytes.toString('utf8')))
-  const units = renderLinuxExecutionUnits(root, profile, python)
+  const units = renderLinuxExecutionUnits(root, profile, python, installed.deployment_mode)
   const objects = new PrivateExecutionJournal(state, 'object-capacity.json', 8192).initial
   const scope = objects.platform
   if (scope?.parent !== 'crabot-execution.slice' || scope.cgroup_path !== '/crabot.slice/crabot-execution.slice') throw new Error('unverified parent')

@@ -76,7 +76,7 @@ function run(t, mode, scenario = 'initial', entry = 'prepare') {
     constructor(file,profile,binding,owner){owner();if(file!=='/var/lib/crabot-execution/pool-preparation.json')throw Error('wrong pool record');mark('pool-journal')}
   };export const prepareInstalledExecutionSlotPools=async(j,p,b,store,driver,owner)=>{owner();mark('pool-barrier');if(scenario==='pool-failed')throw Object.assign(Error('unknown pool'),{code:'OUTCOME_UNKNOWN'})}`)
   write('crabot-core/dist/execution-installed-slot-pool-native.js', prefix + 'export const installedExecutionSlotPoolNative=()=>{mark("pool-native");return {}}')
-  write('crabot-core/dist/execution-installed-units.js', 'export const renderLinuxExecutionUnits=()=>({});export const executionUnitNames={};export const renderLinuxExecutionBootUnit=()=>"fixed";export const executionBootUnitName="fixed.service"')
+  write('crabot-core/dist/execution-installed-units.js', prefix + 'export const renderLinuxExecutionUnits=(_root,_profile,_python,selected)=>{if(selected!==mode)throw Error("incorrect installed unit mode");return {}};export const executionUnitNames={};export const renderLinuxExecutionBootUnit=()=>"fixed";export const executionBootUnitName="fixed.service"')
   write('crabot-core/dist/execution-platform-state.js', prefix + 'export class ExecutionPlatformState{assertAvailable(){mark("persistent-state-proof");stop()}close(){}}')
   write('crabot-core/dist/execution-linux-service-authority.js', 'export class LinuxExecutionServiceAuthority{}')
   write('crabot-core/dist/linux-user-installation-registry.js', prefix + `export class LinuxUserInstallationRegistry{
@@ -84,6 +84,7 @@ function run(t, mode, scenario = 'initial', entry = 'prepare') {
   }`)
   write('crabot-core/dist/execution-platform-upgrade.js', 'export const executionPlatformUpgradeFile="fixed";export class ExecutionPlatformUpgradeJournal{read(){return null}};export const activeExecutionPlatformInstall=first=>first')
   write('crabot-core/dist/execution-opensandbox-creation.js', 'export class OpenSandboxCreationJournal{}')
+  write('crabot-core/dist/execution-domain-deletion-source.js', 'export class ExecutionDomainDeletionSource{constructor(){throw Error("unexpected deletion operation")}}')
   write('crabot-core/dist/execution-platform-boot.js', prefix + `export const executionBootRecoveryFile='fixed';export class ExecutionPlatformBootJournal{readForGeneration(){return null}read(){return null}}
     export const prepareExecutionBoot=async(first,recovery,binding,hooks)=>{
       if(scenario.startsWith('interrupted')){await hooks.preflightInterrupted({}, {previous:undefined,interrupted:null});stop()}

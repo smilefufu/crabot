@@ -57,6 +57,17 @@ describe('sealed execution profile and fixed units', () => {
     const p = profile();change(p)
     expect(() => parseLinuxExecutionInstalledProfile(p)).toThrow(/profile/)
   })
+  it('selects the personal Root entry using the verified install mode and preserves the service budget', () => {
+    const root = '/opt/crabot-user-sandbox/releases/' + 'c'.repeat(64)
+    const python = root + '/runtime/bin/python3'
+    const system = renderLinuxExecutionUnits(root, profile(), python, 'system')
+    const personal = renderLinuxExecutionUnits(root, profile(), python, 'user')
+    expect(personal.control).toContain('ExecStart=:"' + root + '/bin/crabot" "_execution-user-service"')
+    expect(personal.control.replace('"_execution-user-service"', '"_execution-service"')).toEqual(system.control)
+    for (const role of ['anchor', 'engine', 'uplink', 'server'] as const) expect(personal[role]).toEqual(system[role])
+    expect(renderLinuxExecutionUnits(root, profile(), python)).toEqual(system)
+    expect(() => renderLinuxExecutionUnits(root, profile(), python, 'other' as 'user')).toThrow(/mode/)
+  })
   it('renders only fixed programs in the selected release, with both management and service limits', () => {
     const root = '/opt/crabot/releases/' + 'b'.repeat(64), units = renderLinuxExecutionUnits(root, profile(), root + '/python/bin/python3')
     expect(units.control).toContain('ExecStart=:"' + root + '/bin/crabot" "_execution-service"')
