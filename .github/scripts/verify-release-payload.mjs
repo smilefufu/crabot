@@ -13,6 +13,7 @@
 import { existsSync, readdirSync, statSync } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
 import { createRequire } from 'node:module'
+import { verifyWindowsMxcPayload } from '../../scripts/desktop/windows-mxc-payload.mjs'
 import runtime from '../../scripts/lib/scrapling-runtime.cjs'
 import computerUseRuntime from '../../scripts/lib/computer-use-runtime.cjs'
 
@@ -98,6 +99,7 @@ const stagedRequire = createRequire(join(resolve(stagingDir), 'package.json'))
 const native = stagedRequire('./crabot-native/build/Release/crabot-native.node')
 if (native.inspectProcess(process.pid)?.pid !== process.pid) throw new Error('Release native process helper cannot inspect its own runtime')
 if (process.platform === 'win32') {
+  if (process.arch === 'x64') await verifyWindowsMxcPayload(stagingDir)
   const owner = stagedRequire('./scripts/lib/windows-execution-owner.cjs')
   if (typeof owner.createWindowsMxcExecutionOwner !== 'function' || typeof owner.unpreparedWindowsExecutionReasons !== 'function') {
     throw new Error('Release Windows execution owner is incomplete')

@@ -1,0 +1,39 @@
+// Build-time input from https://github.com/microsoft/mxc/releases/tag/v1.1.0.
+// mxc-release-binaries.zip SHA-256: 31a44963e288e3af23bc2e7e350608ed28f7c76b922ee7a7f1758a486dda37b3, member x64/wxc-exec.exe.
+import { createHash } from 'node:crypto'
+import { promises as fs } from 'node:fs'
+import path from 'node:path'
+
+const directory = 'crabot-native/vendor/mxc/1.1.0/win32-x64'
+const files = [
+  ['wxc-exec.exe', 12700472, 'cb8f9253a2288bbb5e980d63216068ea3b640ebaf845ba3fccc0d3fe822f7a0d'],
+  ['LICENSE', 1140, 'd9a1b1e30d633d5732ea18e3cba9538d293ebc53e1a9e4e96ab739e0c5c4f1cb'],
+  ['THIRD-PARTY-NOTICES.txt', 492327, '595c973b4a4cf9e3ef235444e0abc2a8aecf4786ea6d0de592877a3289a5547f'],
+]
+
+export async function verifyWindowsMxcPayload(root) {
+  const target = path.join(await fs.realpath(root), directory)
+  if (await fs.realpath(target) !== target || (await fs.readdir(target)).length !== files.length) {
+    throw new Error('Unexpected Windows x64 MXC payload directory')
+  }
+  for (const [name, size, sha256] of files) {
+    const file = path.join(target, name), stat = await fs.lstat(file)
+    if (!stat.isFile() || stat.size !== size || createHash('sha256').update(await fs.readFile(file)).digest('hex') !== sha256) {
+      throw new Error('Incomplete Windows x64 MXC release payload: ' + name)
+    }
+  }
+}
+
+export async function stageWindowsMxcPayload(root, output) {
+  await verifyWindowsMxcPayload(root)
+  const target = path.join(output, directory)
+  await fs.mkdir(path.dirname(target), { recursive: true })
+  await fs.mkdir(target)
+  try {
+    for (const [name] of files) await fs.copyFile(path.join(root, directory, name), path.join(target, name))
+    await verifyWindowsMxcPayload(output)
+  } catch (error) {
+    await fs.rm(target, { recursive: true, force: true })
+    throw error
+  }
+}

@@ -319,6 +319,8 @@ jobs:
           Copy-Item -Recurse $Runtime $TempDir
           Copy-Item scrapling-runtime.json $TempDir
           Copy-Item -Recurse .computer-use-runtime $TempDir
+          node --input-type=module -e "import { stageWindowsMxcPayload } from './scripts/desktop/windows-mxc-payload.mjs'; await stageWindowsMxcPayload(process.cwd(), process.argv[1])" "$TempDir"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           node .github/scripts/verify-release-payload.mjs "$TempDir"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

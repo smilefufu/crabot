@@ -9,6 +9,7 @@ import product from '../lib/product-runtime.cjs'
 import scrapling from '../lib/scrapling-runtime.cjs'
 import computerUse from '../lib/computer-use-runtime.cjs'
 import { slimCore } from './slim-core.mjs'
+import { stageWindowsMxcPayload } from './windows-mxc-payload.mjs'
 import { writeCoreRelease, verifyCoreRelease } from '../lib/core-release.mjs'
 import { readExecutionRuntime } from '../lib/execution-runtime.mjs'
 import { readExecutionImages } from '../lib/execution-images.mjs'
@@ -82,6 +83,7 @@ try {
   for (const module of modules) await copySource(path.join(root, module), path.join(output, module), { module: true })
   await copySource(path.join(root, 'crabot-memory'), path.join(output, 'crabot-memory'), { module: true, python: true })
   await fs.cp(path.join(root, 'crabot-native/build/Release'), path.join(output, 'crabot-native/build/Release'), { recursive: true })
+  if (process.platform === 'win32' && process.arch === 'x64') await stageWindowsMxcPayload(root, output)
   const cuaRelative = path.relative(root, cua.directory).split(path.sep).join('/')
   const resourceFiles = new Set([...Object.keys(runtime.manifest.files), ...Object.keys(JSON.parse(await fs.readFile(path.join(cua.directory, 'ready.json'), 'utf8')).files)
     .map(file => cuaRelative + '/' + file), cuaRelative + '/ready.json'])
