@@ -145,6 +145,13 @@ export class FeishuChannel {
   private static readonly DOC_TITLE_TTL_MS = 60 * 60 * 1000 // 1h
   private static readonly DOC_TITLE_CACHE_MAX = 500
 
+  /** thread_id (omt_...) → thread 内首个/已有锚点 message_id (om_...)，用于出站 reply(..., reply_in_thread: true) */
+  private readonly threadAnchorCache = new Map<string, string>()
+  /** `${chatId}:${threadId}` → Crabot 是否已参与该群 Thread（§4.2 Tier 1 正/负缓存） */
+  private readonly participatedThreads = new Map<string, boolean>()
+  private static readonly THREAD_CACHE_MAX = 2000
+  private static readonly COLD_THREAD_CHECK_TIMEOUT_MS = 3000
+
   constructor(
     private readonly config: FeishuChannelInitConfig,
     private readonly events: { publishEvent(event: Event): Promise<void> },
@@ -267,7 +274,7 @@ export class FeishuChannel {
   // 事件处理
   // ============================================================================
 
-  private async handleMessageReceive(payload: { sender?: { sender_id?: { open_id?: string }; sender_type?: string }; message?: { message_id?: string; chat_id?: string; chat_type?: string; message_type?: string; content?: string; create_time?: string; mentions?: Array<{ key: string; id: { open_id?: string }; name: string }>; root_id?: string; parent_id?: string } }): Promise<void> {
+  private async handleMessageReceive(payload: { sender?: { sender_id?: { open_id?: string }; sender_type?: string }; message?: { message_id?: string; chat_id?: string; chat_type?: string; message_type?: string; content?: string; create_time?: string; mentions?: Array<{ key: string; id: { open_id?: string }; name: string }>; root_id?: string; parent_id?: string; thread_id?: string } }): Promise<void> {
     const message = payload.message
     if (!message?.message_id || !message.chat_id) return
     if (payload.sender?.sender_type === 'app') return // 忽略 app 自身/其他 bot
@@ -278,11 +285,22 @@ export class FeishuChannel {
     const platformSessionId = isGroup ? message.chat_id : (senderOpenId || message.chat_id)
     const sessionType: SessionType = isGroup ? 'group' : 'private'
 
+    const threadId = normalizeOptionalId(message.thread_id)
+    if (threadId) {
+      this.rememberThreadAnchor(threadId, message.message_id)
+    }
+
     const mentions = message.mentions ?? []
     const isMentionCrab = isGroup ? detectMentionCrab(mentions, this.botOpenId) : false
 
+    if (isGroup && threadId && isMentionCrab) {
+      this.setBoundedMap(this.participatedThreads, `${message.chat_id}:${threadId}`, true)
+    }
+
     if (isGroup && this.feishuConfig.only_respond_to_mentions && !isMentionCrab) {
-      return
+      if (!threadId) return
+      const participated = await this.hasParticipatedInThread(message.chat_id, threadId, normalizeOptionalId(message.root_id))
+      if (!participated) return
     }
 
     const mapped = mapMessageContent(message.message_type ?? 'text', message.content ?? '{}', mentions)
@@ -323,6 +341,7 @@ export class FeishuChannel {
         ...(mapped.features.mentions ? { mentions: mapped.features.mentions } : {}),
         ...(message.parent_id ? { reply_to_message_id: message.parent_id } : {}),
         ...(message.root_id && message.root_id !== message.parent_id ? { root_message_id: message.root_id } : {}),
+        ...(threadId ? { thread_id: threadId } : {}),
       },
       platform_timestamp: platformTimestamp,
     }
@@ -825,17 +844,91 @@ export class FeishuChannel {
     const session = this.sessionManager.findById(params.session_id)
     if (!session) throwError('NOT_FOUND', `Session not found: ${params.session_id}`)
 
+    const targetThreadId = parseOptionalThreadId(params.features?.thread_id)
+    const explicitReplyTarget = normalizeOptionalId(params.features?.quote_message_id)
+      ?? normalizeOptionalId(params.features?.reply_to_message_id)
+
     const receive: SendReceive = {
       type: session.type === 'group' ? 'chat_id' : 'open_id',
       id: session.platform_session_id,
     }
 
-    let result: { message_id: string; create_time: string }
+    if (targetThreadId !== undefined || explicitReplyTarget !== undefined) {
+      const replyInThread = targetThreadId !== undefined
+      const firstReplyTarget = explicitReplyTarget
+        ?? await this.resolveThreadAnchorMessageId(session.id, targetThreadId!)
 
-    if (params.features?.reply_to_message_id) {
-      const { msgType, contentJson } = await this.buildSendPayload(params)
-      result = await this.client.reply(params.features.reply_to_message_id, msgType, contentJson)
-    } else if (params.content.type === 'image') {
+      if (params.content.type === 'image' || params.content.type === 'file') {
+        const { msgType, contentJson } = await this.buildMediaPayload(params.content)
+        const result = await this.client.reply(firstReplyTarget, msgType, contentJson, replyInThread)
+        const sentAt = isoFromMillis(result.create_time) ?? generateTimestamp()
+        const canonicalThreadId = this.recordThreadOutbound(session.platform_session_id, targetThreadId, firstReplyTarget, result)
+        await this.messageStore.append(
+          session.id,
+          this.buildOutboundStored(result.message_id, params.content, sentAt, {
+            ...(canonicalThreadId ? { thread_id: canonicalThreadId } : {}),
+            ...(explicitReplyTarget ? { reply_to_message_id: explicitReplyTarget } : {}),
+          }),
+        )
+        return {
+          platform_message_id: result.message_id,
+          ...(canonicalThreadId ? { thread_id: canonicalThreadId } : {}),
+          sent_at: sentAt,
+        }
+      }
+
+      const rawText = params.content.text ?? ''
+      const rawChunks = splitTextByTableLimit(rawText)
+      const mentionMap = this.resolveMentions(params.features?.mentions)
+      let firstResult: { message_id: string; thread_id?: string; create_time: string } | undefined
+      let lastResult!: { message_id: string; thread_id?: string; create_time: string }
+      let canonicalThreadId: string | undefined = targetThreadId?.startsWith('omt_') ? targetThreadId : undefined
+
+      for (let i = 0; i < rawChunks.length; i++) {
+        const rawChunk = rawChunks[i]
+        const spec = this.buildTextSendSpec(rawChunk, mentionMap)
+        if (i === 0) {
+          lastResult = await this.client.reply(firstReplyTarget, spec.msgType, spec.contentJson, replyInThread)
+          firstResult = lastResult
+        } else if (replyInThread) {
+          lastResult = await this.client.reply(firstResult!.message_id, spec.msgType, spec.contentJson, true)
+        } else {
+          lastResult = spec.card
+            ? await this.client.sendCard(receive, spec.card)
+            : await this.client.sendText(receive, spec.sendText)
+        }
+        canonicalThreadId = this.recordThreadOutbound(
+          session.platform_session_id,
+          canonicalThreadId ?? targetThreadId,
+          i === 0 ? firstReplyTarget : firstResult!.message_id,
+          lastResult,
+        ) ?? canonicalThreadId
+        const chunkSentAt = isoFromMillis(lastResult.create_time) ?? generateTimestamp()
+        await this.messageStore.append(
+          session.id,
+          this.buildOutboundStored(
+            lastResult.message_id,
+            rawChunks.length === 1 ? params.content : { ...params.content, text: rawChunk },
+            chunkSentAt,
+            {
+              ...(canonicalThreadId ? { thread_id: canonicalThreadId } : {}),
+              ...(i === 0 && explicitReplyTarget ? { reply_to_message_id: explicitReplyTarget } : {}),
+            },
+          ),
+        )
+      }
+
+      const finalSentAt = isoFromMillis(lastResult.create_time) ?? generateTimestamp()
+      return {
+        platform_message_id: lastResult.message_id,
+        ...(canonicalThreadId ? { thread_id: canonicalThreadId } : {}),
+        sent_at: finalSentAt,
+      }
+    }
+
+    let result: { message_id: string; thread_id?: string; create_time: string }
+
+    if (params.content.type === 'image') {
       const imageKey = await this.materializeImage(params.content)
       result = await this.client.sendImage(receive, imageKey)
     } else if (params.content.type === 'file') {
@@ -849,15 +942,10 @@ export class FeishuChannel {
       const mentionMap = this.resolveMentions(params.features?.mentions)
       let lastResult!: { message_id: string; create_time: string }
       for (const rawChunk of rawChunks) {
-        const willUseMarkdown = decideMarkdownEnabled(this.feishuConfig.markdown_format, rawChunk)
-        const mode: 'text' | 'card' = willUseMarkdown ? 'card' : 'text'
-        // 先做内联替换（at_name 匹配），再对未匹配的 mention 末尾追加
-        const { text: inlinedText, unmatched } = replaceMentionsInline(rawChunk, mentionMap, mode)
-        const sendText = injectMentionTags(inlinedText, unmatched, mode)
-        const card = this.buildMarkdownCard(sendText)
-        lastResult = card
-          ? await this.client.sendCard(receive, card)
-          : await this.client.sendText(receive, sendText)
+        const spec = this.buildTextSendSpec(rawChunk, mentionMap)
+        lastResult = spec.card
+          ? await this.client.sendCard(receive, spec.card)
+          : await this.client.sendText(receive, spec.sendText)
         const chunkSentAt = isoFromMillis(lastResult.create_time) ?? generateTimestamp()
         await this.messageStore.append(
           session.id,
@@ -880,25 +968,33 @@ export class FeishuChannel {
     return { platform_message_id: result.message_id, sent_at: sentAt }
   }
 
-  private async buildSendPayload(params: SendMessageParams): Promise<{ msgType: string; contentJson: string }> {
-    if (params.content.type === 'image') {
-      const imageKey = await this.materializeImage(params.content)
+  private async buildMediaPayload(content: MessageContent): Promise<{ msgType: string; contentJson: string }> {
+    if (content.type === 'image') {
+      const imageKey = await this.materializeImage(content)
       return { msgType: 'image', contentJson: JSON.stringify({ image_key: imageKey }) }
     }
-    if (params.content.type === 'file') {
-      const fileKey = await this.materializeFile(params.content)
-      return { msgType: 'file', contentJson: JSON.stringify({ file_key: fileKey }) }
-    }
-    const rawText = params.content.text ?? ''
-    const mentionMap = this.resolveMentions(params.features?.mentions)
-    const willUseMarkdown = decideMarkdownEnabled(this.feishuConfig.markdown_format, rawText)
+    const fileKey = await this.materializeFile(content)
+    return { msgType: 'file', contentJson: JSON.stringify({ file_key: fileKey }) }
+  }
+
+  private buildTextSendSpec(
+    rawChunk: string,
+    mentionMap: Array<{ open_id: string; at_name?: string }>,
+  ): {
+    msgType: 'interactive' | 'text'
+    card: ReturnType<FeishuChannel['buildMarkdownCard']>
+    sendText: string
+    contentJson: string
+  } {
+    const willUseMarkdown = decideMarkdownEnabled(this.feishuConfig.markdown_format, rawChunk)
     const mode: 'text' | 'card' = willUseMarkdown ? 'card' : 'text'
-    const { text: inlinedText, unmatched } = replaceMentionsInline(rawText, mentionMap, mode)
-    const text = injectMentionTags(inlinedText, unmatched, mode)
-    const card = this.buildMarkdownCard(text)
+    // 先做内联替换（at_name 匹配），再对未匹配的 mention 末尾追加
+    const { text: inlinedText, unmatched } = replaceMentionsInline(rawChunk, mentionMap, mode)
+    const sendText = injectMentionTags(inlinedText, unmatched, mode)
+    const card = this.buildMarkdownCard(sendText)
     return card
-      ? { msgType: 'interactive', contentJson: JSON.stringify(card) }
-      : { msgType: 'text', contentJson: JSON.stringify({ text }) }
+      ? { msgType: 'interactive', card, sendText, contentJson: JSON.stringify(card) }
+      : { msgType: 'text', card: null, sendText, contentJson: JSON.stringify({ text: sendText }) }
   }
 
   /**
@@ -955,7 +1051,12 @@ export class FeishuChannel {
       .map((m) => ({ open_id: m.platform_user_id, at_name: m.at_name }))
   }
 
-  private buildOutboundStored(messageId: string, content: MessageContent, timestamp: string): StoredMessage {
+  private buildOutboundStored(
+    messageId: string,
+    content: MessageContent,
+    timestamp: string,
+    extraFeatures?: { thread_id?: string; reply_to_message_id?: string },
+  ): StoredMessage {
     return {
       direction: 'outbound',
       platform_message_id: messageId,
@@ -964,7 +1065,11 @@ export class FeishuChannel {
         platform_display_name: this.botName ?? 'Crabot',
       },
       content,
-      features: { is_mention_crab: false },
+      features: {
+        is_mention_crab: false,
+        ...(extraFeatures?.reply_to_message_id ? { reply_to_message_id: extraFeatures.reply_to_message_id } : {}),
+        ...(extraFeatures?.thread_id ? { thread_id: extraFeatures.thread_id } : {}),
+      },
       platform_timestamp: timestamp,
     }
   }
@@ -980,7 +1085,7 @@ export class FeishuChannel {
   private handleGetCapabilities(): ChannelCapabilities {
     return {
       supported_message_types: ['text', 'image', 'file'],
-      supported_features: ['mention', 'quote', 'reaction'],
+      supported_features: ['mention', 'quote', 'reaction', 'thread'],
       supports_history_query: true,
       supports_platform_user_query: true,
       max_message_length: null,
@@ -1038,6 +1143,7 @@ export class FeishuChannel {
     const session = this.sessionManager.findById(params.session_id)
     if (!session) throw new RpcError('NOT_FOUND', 'Session not found')
 
+    const threadId = parseOptionalThreadId(params.thread_id)
     if (params.limit !== undefined && (!Number.isInteger(params.limit) || params.limit < 1)) {
       throw new RpcError('INVALID_ARGUMENT', 'limit must be a positive integer')
     }
@@ -1052,7 +1158,11 @@ export class FeishuChannel {
     if (!Number.isFinite(before) || (after !== undefined && (!Number.isFinite(after) || after > before))) {
       throw new RpcError('INVALID_ARGUMENT', 'time_range must contain valid timestamps with after <= before')
     }
-    const chatId = session.type === 'group' ? session.platform_session_id : await this.resolvePrivateHistoryChatId(session.id)
+    const chatId = threadId
+      ? undefined
+      : session.type === 'group'
+        ? session.platform_session_id
+        : await this.resolvePrivateHistoryChatId(session.id)
     const keyword = params.keyword?.toLowerCase()
     const items: HistoryMessage[] = []
     const seenIds = new Set<string>()
@@ -1074,34 +1184,51 @@ export class FeishuChannel {
       }
       let remote: Awaited<ReturnType<FeishuClient['listMessages']>>
       try {
-        remote = await this.client.listMessages({
-          container_id_type: 'chat',
-          container_id: chatId,
-          start_time: after === undefined ? undefined : String(Math.ceil(after / 1000) - 1),
-          // 飞书按秒筛选；向外取整后再按原始毫秒边界精确过滤。
-          end_time: String(Math.floor(before / 1000) + 1),
-          page_size: 50,
-          sort_type: 'ByCreateTimeDesc',
-          page_token: pageToken,
-        })
+        remote = threadId
+          ? await this.client.listMessages({
+              container_id_type: 'thread',
+              container_id: threadId,
+              page_size: 50,
+              sort_type: 'ByCreateTimeDesc',
+              page_token: pageToken,
+            })
+          : await this.client.listMessages({
+              container_id_type: 'chat',
+              container_id: chatId!,
+              start_time: after === undefined ? undefined : String(Math.ceil(after / 1000) - 1),
+              // 飞书按秒筛选；向外取整后再按原始毫秒边界精确过滤。
+              end_time: String(Math.floor(before / 1000) + 1),
+              page_size: 50,
+              sort_type: 'ByCreateTimeDesc',
+              page_token: pageToken,
+            })
       } catch (err) {
         if (isPermissionDenied(err)) throw err
         throw new RpcError('CHANNEL_HISTORY_UNAVAILABLE', `Feishu history query failed: ${err instanceof Error ? err.message : String(err)}`)
       }
+      let pageOldestMs: number | undefined
       for (const raw of remote.items) {
-        const message = await this.historyMapper(raw, session.id)
+        const mappedMsg = await this.historyMapper(raw, session.id)
+        const message = threadId && !mappedMsg.features.thread_id
+          ? { ...mappedMsg, features: { ...mappedMsg.features, thread_id: threadId } }
+          : mappedMsg
+        if (threadId && message.platform_message_id) {
+          this.rememberThreadAnchor(threadId, message.platform_message_id)
+        }
         if (seenIds.has(message.platform_message_id)) continue
         seenIds.add(message.platform_message_id)
         const timestamp = Date.parse(message.platform_timestamp)
         if (Number.isFinite(timestamp)) {
           earliestScannedMs = earliestScannedMs === undefined ? timestamp : Math.min(earliestScannedMs, timestamp)
+          pageOldestMs = pageOldestMs === undefined ? timestamp : Math.min(pageOldestMs, timestamp)
         }
         if (timestamp > before || (after !== undefined && timestamp < after)) continue
         if (keyword && !`${message.content.text ?? ''} ${message.content.filename ?? ''}`.toLowerCase().includes(keyword)) continue
         items.push(message)
         if (params.limit !== undefined && items.length >= params.limit) break
       }
-      if (!remote.has_more || (params.limit !== undefined && items.length >= params.limit)) {
+      const reachedBeforeAfter = threadId !== undefined && after !== undefined && pageOldestMs !== undefined && pageOldestMs < after
+      if (!remote.has_more || reachedBeforeAfter || (params.limit !== undefined && items.length >= params.limit)) {
         items.sort((a, b) => Date.parse(a.platform_timestamp) - Date.parse(b.platform_timestamp))
         const start = (page - 1) * pageSize
         return paginated(items.slice(start, start + pageSize), page, pageSize, items.length)
@@ -1113,6 +1240,144 @@ export class FeishuChannel {
       seenTokens.add(pageToken)
     }
     throw budgetError('Feishu history query exceeded 20 pages')
+  }
+
+  private setBoundedMap<V>(map: Map<string, V>, key: string, value: V): void {
+    if (map.has(key)) map.delete(key)
+    else if (map.size >= FeishuChannel.THREAD_CACHE_MAX) {
+      const oldest = map.keys().next().value
+      if (oldest !== undefined) map.delete(oldest)
+    }
+    map.set(key, value)
+  }
+
+  private getBoundedMap<V>(map: Map<string, V>, key: string): V | undefined {
+    if (!map.has(key)) return undefined
+    const value = map.get(key)!
+    map.delete(key)
+    map.set(key, value)
+    return value
+  }
+
+  private rememberThreadAnchor(threadId: string | undefined, messageId: string | undefined): void {
+    if (!threadId?.startsWith('omt_')) return
+    const cleanMsgId = normalizeOptionalId(messageId)
+    if (!cleanMsgId) return
+    if (this.threadAnchorCache.has(threadId)) {
+      this.getBoundedMap(this.threadAnchorCache, threadId)
+      return
+    }
+    this.setBoundedMap(this.threadAnchorCache, threadId, cleanMsgId)
+  }
+
+  private recordThreadOutbound(
+    platformSessionId: string,
+    targetThreadId: string | undefined,
+    replyTargetMsgId: string,
+    result: { message_id: string; thread_id?: string },
+  ): string | undefined {
+    const canonicalThreadId = normalizeOptionalId(result.thread_id)
+      ?? (targetThreadId?.startsWith('omt_') ? targetThreadId : undefined)
+    if (!canonicalThreadId) return undefined
+    this.rememberThreadAnchor(canonicalThreadId, replyTargetMsgId)
+    this.rememberThreadAnchor(canonicalThreadId, result.message_id)
+    this.setBoundedMap(this.participatedThreads, `${platformSessionId}:${canonicalThreadId}`, true)
+    return canonicalThreadId
+  }
+
+  private async resolveThreadAnchorMessageId(sessionId: string, threadId: string): Promise<string> {
+    if (!threadId.startsWith('omt_')) return threadId
+    const cached = this.getBoundedMap(this.threadAnchorCache, threadId)
+    if (cached) return cached
+
+    const stored = await this.messageStore.findThreadAnchorMessageId(sessionId, threadId)
+    if (stored) {
+      this.rememberThreadAnchor(threadId, stored)
+      return stored
+    }
+
+    try {
+      const remote = await this.client.listMessages({
+        container_id_type: 'thread',
+        container_id: threadId,
+        page_size: 1,
+        sort_type: 'ByCreateTimeAsc',
+      })
+      const anchorId = normalizeOptionalId(remote.items[0]?.message_id)
+      if (!anchorId) {
+        throwError('CHANNEL_SEND_FAILED', `No anchor message found for thread ${threadId}`)
+      }
+      this.rememberThreadAnchor(threadId, anchorId)
+      return anchorId
+    } catch (err) {
+      if (isPermissionDenied(err)) throw err
+      if (err instanceof Error && (err as Error & { code?: string }).code === 'CHANNEL_SEND_FAILED') throw err
+      throwError(
+        'CHANNEL_SEND_FAILED',
+        `Failed to resolve anchor message for thread ${threadId}: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+  }
+
+  private isBotParticipantInRawMessage(raw: Record<string, unknown>): boolean {
+    const sender = (raw.sender as Record<string, unknown> | undefined) ?? {}
+    const senderId = typeof sender.id === 'string' ? sender.id : ''
+    const senderType = typeof sender.sender_type === 'string' ? sender.sender_type : ''
+    const isBotSender =
+      (this.botOpenId !== null && senderId === this.botOpenId) ||
+      (senderType === 'app' && Boolean(this.feishuConfig.app_id) && senderId === this.feishuConfig.app_id)
+    if (isBotSender) return true
+    const rawMentions = (raw.mentions as Array<Record<string, unknown>> | undefined) ?? []
+    return detectMentionCrab(normalizeRESTMentions(rawMentions), this.botOpenId)
+  }
+
+  private async hasParticipatedInThread(chatId: string, threadId: string, rootMessageId?: string): Promise<boolean> {
+    const cacheKey = `${chatId}:${threadId}`
+    const cached = this.getBoundedMap(this.participatedThreads, cacheKey)
+    if (cached !== undefined) return cached
+
+    const existingSession = this.sessionManager.findByPlatformId(chatId)
+    if (existingSession && await this.messageStore.hasThreadParticipation(existingSession.id, threadId, rootMessageId)) {
+      this.setBoundedMap(this.participatedThreads, cacheKey, true)
+      return true
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const remote = await Promise.race([
+        this.client.listMessages({
+          container_id_type: 'thread',
+          container_id: threadId,
+          page_size: 50,
+          sort_type: 'ByCreateTimeDesc',
+        }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error('cold thread participation check timed out')),
+            FeishuChannel.COLD_THREAD_CHECK_TIMEOUT_MS,
+          )
+        }),
+      ])
+      let participated = false
+      for (const raw of remote.items) {
+        const msgId = normalizeOptionalId(raw.message_id)
+        if (msgId) this.rememberThreadAnchor(threadId, msgId)
+        if (this.isBotParticipantInRawMessage(raw)) {
+          participated = true
+          break
+        }
+      }
+      this.setBoundedMap(this.participatedThreads, cacheKey, participated)
+      return participated
+    } catch (err) {
+      console.warn(
+        `[FeishuChannel] cold thread participation check failed for ${threadId}:`,
+        err instanceof Error ? err.message : String(err),
+      )
+      return false
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
   }
 
   private async resolvePrivateHistoryChatId(sessionId: string): Promise<string> {
@@ -1681,6 +1946,11 @@ export class FeishuChannel {
       content = mapped.content
     }
 
+    const rawThreadId = normalizeOptionalId(m.thread_id)
+    if (rawThreadId && messageId) {
+      this.rememberThreadAnchor(rawThreadId, messageId)
+    }
+
     const features: MessageFeatures = {
       is_mention_crab: false,
       ...(mapped.features.mentions ? { mentions: mapped.features.mentions } : {}),
@@ -1691,6 +1961,7 @@ export class FeishuChannel {
         (m as Record<string, unknown>).root_id !== (m as Record<string, unknown>).parent_id
         ? { root_message_id: (m as Record<string, unknown>).root_id as string }
         : {}),
+      ...(rawThreadId ? { thread_id: rawThreadId } : {}),
     }
 
     return {
@@ -1826,4 +2097,18 @@ function docTitleLabel(title: string): string {
 
 function isPermissionDenied(err: unknown): boolean {
   return err instanceof RpcError && err.code === 'PERMISSION_DENIED'
+}
+
+function normalizeOptionalId(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+function parseOptionalThreadId(raw: unknown): string | undefined {
+  if (raw === undefined) return undefined
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new RpcError('INVALID_ARGUMENT', 'thread_id must be a non-empty string')
+  }
+  return raw.trim()
 }

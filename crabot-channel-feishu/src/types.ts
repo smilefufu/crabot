@@ -169,6 +169,7 @@ export interface SendMessageParams {
 
 export interface SendMessageResult {
   platform_message_id: string
+  thread_id?: string
   sent_at: string
 }
 
@@ -211,6 +212,7 @@ export interface GetMessageParams {
 
 export interface GetHistoryParams {
   session_id: SessionId
+  thread_id?: string
   time_range?: TimeRange
   keyword?: string
   /** 筛选后最新 N 条，正整数；存在时优先于 pagination。 */

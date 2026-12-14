@@ -8,7 +8,7 @@ import { MAX_FILE_BYTES } from './media-transport.js'
 import { ConfigStore } from './config.js'
 import { Store, paginate } from './store.js'
 import { SlackClient } from './slack-client.js'
-import { normalizeHistoryTimeRange, queryChannelHistory, type GetHistoryParams } from './history.js'
+import { normalizeHistoryTimeRange, parseOptionalSlackThreadTs, queryChannelHistory, type GetHistoryParams } from './history.js'
 import { displayName, type ChannelMessage, type HistoryMessage, type MessageContent, type PaginationParams,
   type Session, type SlackApi, type SlackConversation, type SlackEnvelope, type SlackResult, type SlackUser } from './types.js'
 
@@ -16,7 +16,7 @@ export interface SlackChannelInit {
   module_id: string; port: number; data_dir: string; env: Record<string, string | undefined>
 }
 const CAPABILITIES = {
-  supported_message_types: ['text', 'image', 'file'], supported_features: ['mention', 'reaction'], supports_history_query: true,
+  supported_message_types: ['text', 'image', 'file'], supported_features: ['mention', 'reaction', 'thread'], supports_history_query: true,
   supports_platform_user_query: true, max_message_length: 4000, max_file_size: MAX_FILE_BYTES, supports_file_path: true,
   supports_media_fetch: true, supports_image_fetch: true,
   supports_list_contacts: true, supports_list_groups: true, supports_list_group_members: true,
@@ -31,8 +31,11 @@ export class SlackChannel extends ModuleBase {
   private pending: Promise<unknown> = Promise.resolve()
   private queued = 0
   private accepting = true
+  private static readonly THREAD_PARTICIPATION_CACHE_MAX = 2000
+  private static readonly COLD_THREAD_CHECK_TIMEOUT_MS = 3000
   private readonly seen = new Map<string, number>()
   private readonly lastSend = new Map<string, number>()
+  private readonly participatedThreads = new Map<string, boolean>()
   private cleanup?: ReturnType<typeof setInterval>
 
   constructor(private readonly init: SlackChannelInit, api?: SlackApi) {
@@ -73,8 +76,10 @@ export class SlackChannel extends ModuleBase {
     }))
     this.registerMethod<GetHistoryParams, unknown>('get_history', p => {
       const session = this.store.session(p.session_id)
-      if (session.type === 'group') return queryChannelHistory(this.api, session.platform_session_id, this.identity.user_id, p,
-        raw => this.media.project(session.id, session.platform_session_id, raw.ts!, raw))
+      if (session.type === 'group' || p.thread_id !== undefined) {
+        return queryChannelHistory(this.api, session.platform_session_id, this.identity.user_id, p,
+          raw => this.media.project(session.id, session.platform_session_id, raw.ts!, raw))
+      }
       return paginate(this.store.history(p.session_id, this.settings.value.cache, normalizeHistoryTimeRange(p.time_range), p.keyword), p.pagination, p.limit)
     })
     this.registerMethod<{ session_id: string; platform_message_id: string }, unknown>('get_message', p => {
@@ -191,8 +196,17 @@ export class SlackChannel extends ModuleBase {
       const features = messageFeatures(e, this.identity.user_id)
       // DM uses its native conversation id. MPIM is intentionally excluded.
       const isDm = e.channel.startsWith('D')
-      if (!isDm && onlyMentions && !features.is_mention_crab) { this.markSeen(key); return }
       if (e.channel_type === 'mpim') { this.markSeen(key); return }
+      const threadTs = typeof features.thread_id === 'string' && features.thread_id ? features.thread_id : undefined
+      if (!isDm && threadTs && features.is_mention_crab) {
+        this.rememberThreadParticipation(`${e.channel}:${threadTs}`, true)
+      }
+      if (!isDm && onlyMentions && !features.is_mention_crab) {
+        if (!threadTs || !(await this.hasParticipatedInThread(e.channel, threadTs))) {
+          this.markSeen(key)
+          return
+        }
+      }
       let conversation: SlackConversation | undefined
       try {
         conversation = (await this.api.call('conversations.info', { channel: e.channel })).channel
@@ -225,6 +239,68 @@ export class SlackChannel extends ModuleBase {
   private markSeen(key: string) {
     this.seen.set(key, Date.now())
     if (this.seen.size > 10000) this.seen.delete(this.seen.keys().next().value!)
+  }
+  private getCachedThreadParticipation(key: string): boolean | undefined {
+    if (!this.participatedThreads.has(key)) return undefined
+    const value = this.participatedThreads.get(key)!
+    this.participatedThreads.delete(key)
+    this.participatedThreads.set(key, value)
+    return value
+  }
+  private rememberThreadParticipation(key: string, participated: boolean): void {
+    if (this.participatedThreads.has(key)) this.participatedThreads.delete(key)
+    else if (this.participatedThreads.size >= SlackChannel.THREAD_PARTICIPATION_CACHE_MAX) {
+      const oldest = this.participatedThreads.keys().next().value
+      if (oldest !== undefined) this.participatedThreads.delete(oldest)
+    }
+    this.participatedThreads.set(key, participated)
+  }
+  private async hasParticipatedInThread(channelId: string, threadTs: string): Promise<boolean> {
+    const cacheKey = `${channelId}:${threadTs}`
+    const cached = this.getCachedThreadParticipation(cacheKey)
+    if (cached !== undefined) return cached
+
+    const session = [...this.store.sessions.values()].find(s => s.platform_session_id === channelId)
+    if (session) {
+      const local = this.store.messages(session.id, this.settings.value.cache)
+      const hit = local.some(m => {
+        const sameThread = String(m.features?.thread_id ?? '') === threadTs || m.platform_message_id === threadTs
+        if (!sameThread) return false
+        return m.sender.platform_user_id === this.identity.user_id || m.features?.is_mention_crab === true
+      })
+      if (hit) {
+        this.rememberThreadParticipation(cacheKey, true)
+        return true
+      }
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const result = await Promise.race([
+        this.api.call('conversations.replies', { channel: channelId, ts: threadTs, limit: 50 }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error('cold thread participation check timed out')),
+            SlackChannel.COLD_THREAD_CHECK_TIMEOUT_MS,
+          )
+        }),
+      ])
+      if (result.ok === false || !Array.isArray(result.messages)) return false
+      const participated = result.messages.some(raw => {
+        if (!raw || typeof raw !== 'object') return false
+        return raw.user === this.identity.user_id || messageFeatures(raw, this.identity.user_id).is_mention_crab
+      })
+      this.rememberThreadParticipation(cacheKey, participated)
+      return participated
+    } catch (error) {
+      console.warn(
+        `[Slack] cold thread participation check failed for ${channelId}:${threadTs}:`,
+        error instanceof Error ? error.message : String(error),
+      )
+      return false
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
   }
   private async user(id: string): Promise<SlackUser> {
     if (!/^[UW][A-Z0-9]+$/.test(id || '')) throw new RpcError('INVALID_ARGUMENT', 'Slack 用户 ID 无效')
@@ -288,7 +364,8 @@ export class SlackChannel extends ModuleBase {
   private async send(p: { session_id: string; content: MessageContent; features?: Record<string, unknown> }) {
     const session = this.store.session(p.session_id)
     if (!p.content || !['text', 'image', 'file'].includes(p.content.type) || p.content.handle) throw new RpcError('CHANNEL_UNSUPPORTED_MESSAGE_TYPE', 'Slack 只支持文字、图片与文件发送')
-    for (const [key, value] of Object.entries(p.features || {})) if (key !== 'mentions' && value !== undefined) throw new RpcError('CHANNEL_UNSUPPORTED_FEATURE', 'Slack 首版不支持线程、引用或自定义投递目标')
+    for (const [key, value] of Object.entries(p.features || {})) if (key !== 'mentions' && key !== 'thread_id' && value !== undefined) throw new RpcError('CHANNEL_UNSUPPORTED_FEATURE', 'Slack 不支持单条引用或自定义投递目标')
+    const threadTs = parseOptionalSlackThreadTs(p.features?.thread_id)
     const hasMedia = p.content.type !== 'text'
     if (p.content.text !== undefined && typeof p.content.text !== 'string') throw new RpcError('INVALID_ARGUMENT', '消息正文必须是文字')
     if (!hasMedia && (!p.content.text?.trim() || p.content.file_path || p.content.media_url || p.content.media?.length)) throw new RpcError('INVALID_ARGUMENT', '文字消息正文不能为空且不能携带媒体来源')
@@ -298,9 +375,13 @@ export class SlackChannel extends ModuleBase {
     let unknown = false
     const confirm = (ts: string) => {
       this.lastSend.set(session.id, Date.now()); sent.push(ts)
+      if (threadTs && session.type === 'group') {
+        this.rememberThreadParticipation(`${session.platform_session_id}:${threadTs}`, true)
+      }
     }
     const cache = (ts: string, content: MessageContent) => {
-      const features = content.type === 'text' ? messageFeatures({ text: content.text }, this.identity.user_id) : { is_mention_crab: false }
+      const baseFeatures = content.type === 'text' ? messageFeatures({ text: content.text }, this.identity.user_id) : { is_mention_crab: false }
+      const features = threadTs ? { ...baseFeatures, thread_id: threadTs } : baseFeatures
       const message: HistoryMessage = { platform_message_id: ts, sender: { platform_user_id: this.identity.user_id, platform_display_name: 'Crabot' }, content, features, platform_timestamp: new Date(Number(ts) * 1000).toISOString() }
       this.store.append(session.id, message, this.settings.value.cache)
     }
@@ -313,13 +394,21 @@ export class SlackChannel extends ModuleBase {
     try {
       for (const chunk of chunks) {
         await pace(); unknown = true
-        const result = await this.api.call('chat.postMessage', { channel: session.platform_session_id, text: chunk.source, blocks: chunk.blocks, mrkdwn: true, unfurl_links: false, unfurl_media: false })
+        const result = await this.api.call('chat.postMessage', {
+          channel: session.platform_session_id,
+          ...(threadTs ? { thread_ts: threadTs } : {}),
+          text: chunk.source,
+          blocks: chunk.blocks,
+          mrkdwn: true,
+          unfurl_links: false,
+          unfurl_media: false,
+        })
         if (!result.ts || !/^\d+\.\d+$/.test(result.ts)) throw new RpcError('CHANNEL_SEND_FAILED', 'Slack 未返回有效消息 ID，结果未知')
         unknown = false; confirm(result.ts); cache(result.ts, { type: 'text', text: chunk.source })
       }
       for (const source of sources) {
         await pace()
-        const result = await this.media.share(source, session.platform_session_id)
+        const result = await this.media.share(source, session.platform_session_id, threadTs)
         uploaded.push(...result.uploaded)
         // A confirmed share is retained even if local media indexing fails next.
         confirm(result.ts)
@@ -336,7 +425,11 @@ export class SlackChannel extends ModuleBase {
       throw new RpcError(e.code, e.message, { ...e.details, sent_platform_message_ids: sent, partial_success: sent.length > 0,
         ...(hasMedia ? { uploaded_file_ids: [...uploaded, ...(Array.isArray(e.details?.uploaded_file_ids) ? e.details.uploaded_file_ids : [])], delivery_unknown: e.details?.delivery_unknown === true || unknown } : {}) })
     }
-    return { platform_message_id: sent[sent.length - 1], sent_at: new Date(Number(sent[sent.length - 1]) * 1000).toISOString() }
+    return {
+      platform_message_id: sent[sent.length - 1],
+      ...(threadTs ? { thread_id: threadTs } : {}),
+      sent_at: new Date(Number(sent[sent.length - 1]) * 1000).toISOString(),
+    }
   }
 }
 function matches(text: string, query?: string) { return !query || text.toLowerCase().includes(query.toLowerCase()) }

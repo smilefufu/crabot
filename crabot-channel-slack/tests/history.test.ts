@@ -272,4 +272,59 @@ describe('Slack remote channel history', () => {
     expect(domTimeout.message).toContain('平台网络请求失败（TIMEOUT）')
     expect(domTimeout.message).not.toContain('xoxb-secret')
   })
+
+  it('queries conversations.replies across all oldest-first pages when thread_id is passed and returns the latest N replies', async () => {
+    const s = setup()
+    s.api.call
+      .mockResolvedValueOnce({
+        ok: true,
+        messages: [
+          { type: 'message', user: 'U1', ts: '100.000001', text: 'root without thread_ts' },
+          raw('101.000001', 'reply 1', { thread_ts: '100.000001' }),
+          raw('102.000001', 'reply 2', { thread_ts: '100.000001' }),
+        ],
+        has_more: true,
+        response_metadata: { next_cursor: 'p2' },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        messages: [
+          raw('103.000001', 'reply 3', { thread_ts: '100.000001' }),
+          raw('104.000001', 'reply 4', { thread_ts: '100.000001' }),
+        ],
+        has_more: false,
+      })
+
+    const res = await s.rpc({ thread_id: '100.000001', limit: 3 })
+    expect(s.api.call).toHaveBeenCalledTimes(2)
+    expect(s.api.call).toHaveBeenNthCalledWith(1, 'conversations.replies', expect.objectContaining({
+      channel: 'C1',
+      ts: '100.000001',
+      limit: 200,
+      inclusive: true,
+    }))
+    expect(res.items.map((m: any) => m.platform_message_id)).toEqual(['102.000001', '103.000001', '104.000001'])
+    expect(res.items.every((m: any) => m.features.thread_id === '100.000001')).toBe(true)
+
+    // Root message without thread_ts gets backfilled with features.thread_id when returning full thread
+    s.api.call.mockReset()
+    s.api.call.mockResolvedValueOnce({
+      ok: true,
+      messages: [
+        { type: 'message', user: 'U1', ts: '100.000001', text: 'root match' },
+        raw('102.000001', 'reply match', { thread_ts: '100.000001' }),
+        raw('103.000001', 'skip', { thread_ts: '100.000001' }),
+      ],
+      has_more: false,
+    })
+    const filtered = await s.rpc({ thread_id: '100.000001', keyword: 'match', time_range: { after: '1970-01-01T00:01:40.000Z', before: '1970-01-01T00:01:43.000Z' } })
+    expect(filtered.items.map((m: any) => m.platform_message_id)).toEqual(['100.000001', '102.000001'])
+    expect(filtered.items[0].features.thread_id).toBe('100.000001')
+
+    s.api.call.mockClear()
+    for (const bad of ['', 'bad', 'omt_1']) {
+      await expect(s.rpc({ thread_id: bad })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' })
+    }
+    expect(s.api.call).not.toHaveBeenCalled()
+  })
 })

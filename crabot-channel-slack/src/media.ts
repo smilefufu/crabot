@@ -212,7 +212,7 @@ export class SlackMedia {
     }
     return sources
   }
-  async share(source: UploadSource, conversationId: string) {
+  async share(source: UploadSource, conversationId: string, threadTs?: string) {
     const uploaded: string[] = []
     let unknown = false
     try {
@@ -223,7 +223,13 @@ export class SlackMedia {
         uploaded.push(allocation.file_id)
         signal.throwIfAborted(); unknown = true
         let result
-        try { result = await this.options.api.call('files.completeUploadExternal', { files: [{ id: allocation.file_id, title: source.filename }], channel_id: conversationId }) }
+        try {
+          result = await this.options.api.call('files.completeUploadExternal', {
+            files: [{ id: allocation.file_id, title: source.filename }],
+            channel_id: conversationId,
+            ...(threadTs ? { thread_ts: threadTs } : {}),
+          })
+        }
         catch (error) {
           if (error instanceof RpcError && ['UNAUTHORIZED', 'PERMISSION_DENIED', 'RATE_LIMITED', 'NOT_FOUND'].includes(error.code)) unknown = false
           throw error
