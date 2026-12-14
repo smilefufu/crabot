@@ -83,8 +83,22 @@ static napi_value StandardUser(napi_env env, napi_value*) {
   Check(GetTokenInformation(primary.value, TokenSessionId, &session, sizeof(session), &size), "Inspect original Windows session");
   TOKEN_ELEVATION elevation{};
   Check(GetTokenInformation(primary.value, TokenElevation, &elevation, sizeof(elevation), &size), "Inspect original Windows token elevation");
+  DWORD groupBytes = 0;
+  GetTokenInformation(primary.value, TokenGroups, nullptr, 0, &groupBytes);
+  Check(GetLastError() == ERROR_INSUFFICIENT_BUFFER && groupBytes >= offsetof(TOKEN_GROUPS, Groups), "Measure original Windows logon groups");
+  std::vector<BYTE> groupData(groupBytes);
+  Check(GetTokenInformation(primary.value, TokenGroups, groupData.data(), groupBytes, &groupBytes), "Inspect original Windows logon groups");
+  const auto* groups = reinterpret_cast<const TOKEN_GROUPS*>(groupData.data());
+  bool interactive = false;
+  for (DWORD i = 0; i < groups->GroupCount; ++i) {
+    const auto& group = groups->Groups[i];
+    if ((group.Attributes & SE_GROUP_ENABLED) && !(group.Attributes & SE_GROUP_USE_FOR_DENY_ONLY) && IsWellKnownSid(group.Sid, WinInteractiveSid)) {
+      interactive = true;
+      break;
+    }
+  }
   napi_value result;
-  napi_get_boolean(env, session != 0 && !elevatedGroup && !elevation.TokenIsElevated && PrivateFileCurrentOwner() != "S-1-5-18", &result);
+  napi_get_boolean(env, interactive && session != 0 && !elevatedGroup && !elevation.TokenIsElevated && PrivateFileCurrentOwner() != "S-1-5-18", &result);
   return result;
 }
 static void Membership(const Work& w) {
