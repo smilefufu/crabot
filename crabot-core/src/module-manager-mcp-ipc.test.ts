@@ -74,6 +74,16 @@ it.each([
       return
     }
     expect(owner).toBe(state);expect(broker.call).toHaveBeenCalledOnce();expect(() => guard!()).not.toThrow()
+    if (exchange.scenario === 'new-handle') {
+      const detached = new Promise<void>(resolve => child.once('disconnect', resolve))
+      child.disconnect()
+      await detached
+      expect(child.exitCode).toBeNull()
+      expect(child.signalCode).toBeNull()
+      expect(state.finalizeStarted).toBe(false)
+      expect(broker.revokeOwner).toHaveBeenCalledWith(state)
+      expect(() => guard!()).toThrow()
+    }
     await mm.stopModuleProcess('crabot-agent', 'shutdown')
     expect(() => guard!()).toThrow()
     expect(child.exitCode !== null || child.signalCode !== null).toBe(true)

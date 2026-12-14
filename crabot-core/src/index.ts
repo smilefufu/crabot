@@ -1074,7 +1074,7 @@ export class ModuleManager {
     if (!this.observeUserSandboxProtection || this.observeExecutionProtection) {
       throw new RuntimeRpcError('FORBIDDEN', '此安装不提供个人外部 Worker 执行入口。')
     }
-    const { state, current, workAllowed } = this.agentExecutionCaller(context)
+    const { state, current, workAllowed } = this.agentExecutionCaller(context, true)
     const request = parsePersonalExternalWorkerRequest(params)
     const control = this.agentUserExternalWorker
     if (!control) throw new RuntimeRpcError('NOT_READY', '尚未核实本机外部 Worker 的工具沙盒、整树限额和退出回收。请查看管理后台的执行保护状态。')
@@ -1151,7 +1151,7 @@ export class ModuleManager {
     }, params)
   }
 
-  private agentExecutionCaller(context?: RpcHandlerContext) {
+  private agentExecutionCaller(context?: RpcHandlerContext, requireConnected = false) {
     const child = context?.runtimeChild, state = child && this.childStates.get(child)
     const original = this.runtimeBearers.get('crabot-agent')
     if (!this.useIpc || !child || !state || state.moduleId !== 'crabot-agent') {
@@ -1166,7 +1166,7 @@ export class ModuleManager {
         || state.moduleId !== 'crabot-agent' || state.child !== child || this.processes.get('crabot-agent') !== child
         || this.childStates.get(child) !== state || this.runtimeBearers.get('crabot-agent') !== original || original.child !== child
         || state.finalizeStarted || state.rootExited || child.signalCode !== null || child.exitCode !== null
-        || !sameProcess) {
+        || (requireConnected && !child.connected) || !sameProcess) {
         throw Object.assign(new Error('Original direct Agent IPC is required'), { code: 'FORBIDDEN' })
       }
     }
@@ -5593,6 +5593,11 @@ export class ModuleManager {
       logEnded: false,
     }
     this.childStates.set(proc, childState)
+    if (ipc && moduleId === 'crabot-agent' && this.agentUserExternalWorker) {
+      const revoke = () => this.agentUserExternalWorker?.revokeOwner(childState)
+      if (proc.connected) proc.once('disconnect', revoke)
+      else revoke()
+    }
     if ((this.agentMcpBroker && (moduleId === 'crabot-agent' || moduleId === 'admin-web'))
       || ((this.agentWorkerTerminalBroker || this.agentManagedCodexBroker || this.observeUserSandboxProtection) && moduleId === 'crabot-agent')) {
       try {
