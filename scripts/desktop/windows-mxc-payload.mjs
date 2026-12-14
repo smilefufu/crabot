@@ -11,6 +11,14 @@ const files = [
   ['THIRD-PARTY-NOTICES.txt', 492327, '595c973b4a4cf9e3ef235444e0abc2a8aecf4786ea6d0de592877a3289a5547f'],
 ]
 
+// The JS path adapters can still exist when an older native addon lacks the operation.
+export function verifyWindowsJobFileBindings(native, binding) {
+  for (const method of ['pinDirectory', 'releaseDirectoryPin', 'isPrivateDirectory', 'isPrivateFile']) {
+    if (typeof native[method] !== 'function') throw new Error('Release Windows native addon is missing ' + method)
+    if (typeof binding[method] !== 'function') throw new Error('Release Windows Job binding is missing ' + method)
+  }
+}
+
 export async function verifyWindowsMxcPayload(root) {
   const target = path.join(await fs.realpath(root), directory)
   if (await fs.realpath(target) !== target || (await fs.readdir(target)).length !== files.length) {

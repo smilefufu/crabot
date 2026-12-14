@@ -13,7 +13,7 @@
 import { existsSync, readdirSync, statSync } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
 import { createRequire } from 'node:module'
-import { verifyWindowsMxcPayload } from '../../scripts/desktop/windows-mxc-payload.mjs'
+import { verifyWindowsJobFileBindings, verifyWindowsMxcPayload } from '../../scripts/desktop/windows-mxc-payload.mjs'
 import runtime from '../../scripts/lib/scrapling-runtime.cjs'
 import computerUseRuntime from '../../scripts/lib/computer-use-runtime.cjs'
 
@@ -105,6 +105,7 @@ if (process.platform === 'win32') {
     throw new Error('Release Windows execution owner is incomplete')
   }
   const binding = stagedRequire('./scripts/lib/process-identity.cjs')
+  verifyWindowsJobFileBindings(native, binding)
   for (const method of ['isWindowsExecutionStandardUser', 'createWindowsExecutionScope', 'reserveWindowsExecutionWork',
     'prepareWindowsExecutionWork', 'observeWindowsExecutionWork', 'resumeWindowsExecutionWork',
     'terminateWindowsExecutionWork', 'closeWindowsExecutionWork', 'closeWindowsExecutionScope']) {

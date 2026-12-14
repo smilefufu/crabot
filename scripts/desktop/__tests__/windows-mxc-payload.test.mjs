@@ -4,7 +4,7 @@ import { promises as fs } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { stageWindowsMxcPayload, verifyWindowsMxcPayload } from '../windows-mxc-payload.mjs'
+import { stageWindowsMxcPayload, verifyWindowsJobFileBindings, verifyWindowsMxcPayload } from '../windows-mxc-payload.mjs'
 import { verifyCoreRelease, writeCoreRelease } from '../../lib/core-release.mjs'
 
 const repository = fileURLToPath(new URL('../../../', import.meta.url))
@@ -57,4 +57,16 @@ test('an incomplete source leaves no candidate Windows payload', async t => {
   await fs.copyFile(path.join(repository, directory, 'LICENSE'), path.join(input, directory, 'LICENSE'))
   await assert.rejects(stageWindowsMxcPayload(input, output))
   await assert.rejects(fs.stat(path.join(output, directory)), { code: 'ENOENT' })
+})
+
+test('Windows Job packaging requires each file operation on both the native addon and the wrapper', () => {
+  const methods = ['pinDirectory', 'releaseDirectoryPin', 'isPrivateDirectory', 'isPrivateFile']
+  const available = Object.fromEntries(methods.map(name => [name, () => assert.fail('Packaging must not operate on files')]))
+  assert.doesNotThrow(() => verifyWindowsJobFileBindings(available, available))
+  for (const name of methods) {
+    const missing = { ...available }
+    delete missing[name]
+    assert.throws(() => verifyWindowsJobFileBindings(missing, available), { message: 'Release Windows native addon is missing ' + name })
+    assert.throws(() => verifyWindowsJobFileBindings(available, missing), { message: 'Release Windows Job binding is missing ' + name })
+  }
 })
