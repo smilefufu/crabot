@@ -40,6 +40,13 @@ jobs:
           git -C original-fixture apply --unidiff-zero "$GITHUB_WORKSPACE/.github/scripts/sandbox-x64-p130-desktop-case.patch"
           cp .github/scripts/sandbox-x64-current-guest.py .github/scripts/sandbox-x64-business-library.py original-fixture/.github/scripts/
           node --check original-fixture/.github/scripts/sandbox-x64-desktop-ui.mjs
+          python3 -I -B - <<'PYTHON'
+          import hashlib, re
+          from pathlib import Path
+          scripts = Path('original-fixture/.github/scripts')
+          pin, = re.findall(r'([0-9a-f]{64}) /var/lib/crabot-x64-qualification/desktop-guest\.py \| /usr/bin/sha256sum -c -', (scripts / 'sandbox-x64-desktop-ui.mjs').read_text())
+          assert hashlib.sha256((scripts / 'sandbox-x64-desktop-guest.py').read_bytes()).hexdigest() == pin
+          PYTHON
           python3 -I -B .github/scripts/test_sandbox_x64_pool_fixture.py
           sudo -n apt-get update -qq
           sudo -n apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils ovmf

@@ -22,11 +22,14 @@ def prepare_fixture(kind, root, here):
     for filename in ('sandbox-x64-business-library.py', 'sandbox-x64-current-guest.py'):
         shutil.copyfile(here / filename, scripts / filename)
         assert (here / filename).read_bytes() == (scripts / filename).read_bytes()
-    if kind in ('materials', 'warm'):
-        patch = here / f'sandbox-x64-p130-{kind}-reuse.patch'
-        command = ['git', '-C', str(root), 'apply', '--unidiff-zero']
+    command = ['git', '-C', str(root), 'apply', '--unidiff-zero']
+    for patch in (here / 'sandbox-x64-p130-preparation-diagnostics.patch', here / f'sandbox-x64-p130-{kind}-reuse.patch'):
         subprocess.run([*command, '--check', str(patch)], check=True)
         subprocess.run([*command, str(patch)], check=True)
+    host = ast.parse((scripts / f'sandbox-x64-{kind}-host.py').read_bytes())
+    unit, = [ast.literal_eval(n.value) for n in ast.walk(host) if isinstance(n, ast.Assign)
+             and any(isinstance(t, ast.Name) and t.id == 'unit' for t in n.targets)]
+    assert {'Type=exec', 'RuntimeMaxSec=1800', 'TimeoutStopSec=15'} <= set(unit.splitlines())
     for file in scripts.glob(f'sandbox-x64-{kind}-*.py'):
         ast.parse(file.read_bytes())
 

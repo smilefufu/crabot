@@ -1,0 +1,38 @@
+--- a/.github/scripts/sandbox-x64-current-guest.py
++++ b/.github/scripts/sandbox-x64-current-guest.py
+@@ -55,0 +56,32 @@
++
++
++
++def preparation_diagnostic(stage, code=None):
++    # Report the fixed preparation record and the installer's own repair message.
++    # Pass no account configuration, per-step facts or service environment to serial.
++    value = {'stage': stage, 'exit': code}
++    for label, file in [('install', Path('/var/lib/crabot-execution-install.json')),
++                        ('boot', STATE / 'boot-recovery.json')]:
++        if file.is_file() and file.stat().st_size <= 1048576:
++            try:
++                row = json.loads(file.read_bytes())
++                row = row['current'] if label == 'boot' else row
++                value[label] = {'phase': row['phase'], 'steps': [
++                    [item['step'], item['status']] for item in row['steps'][:24]]}
++            except (KeyError, ValueError, TypeError):
++                value[label] = 'unreadable'
++    log = HERE / 'install.log'
++    messages = []
++    if log.is_file():
++        with log.open('rb') as f:
++            f.seek(max(0, f.seek(0, 2) - 12288))
++            messages.extend(f.read(12288).decode(errors='replace').splitlines())
++    try:
++        journal = subprocess.run(['/usr/bin/journalctl', '--boot=0', '--unit=crabot-execution-boot.service',
++                                  '--no-pager', '--output=cat', '-n', '20'], capture_output=True, timeout=8)
++        messages.extend(journal.stdout[-12288:].decode(errors='replace').splitlines())
++    except (OSError, subprocess.TimeoutExpired):
++        pass
++    allowed = ('[crabot-execution] 首次准备失败，阶段=', '[crabot-execution-boot] 恢复失败，阶段=')
++    value['repair_messages'] = [line[line.index(prefix):][:1100] for line in messages for prefix in allowed if prefix in line][-4:]
++    emit('CRABOT_X64_DIAGNOSTIC', value)
+@@ -82,0 +115,2 @@
++    if result.returncode != 0:
++        preparation_diagnostic("formal_install", result.returncode)

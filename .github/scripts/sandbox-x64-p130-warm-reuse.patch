@@ -5,3 +5,16 @@
 -        assert before[2]['baseline_id'] == after[2]['baseline_id'] and before[0]['domain_id'] != after[0]['domain_id']
 -        assert before[1]['resources'] == after[1]['resources'] and before[2]['lease']['lease_id'] != after[2]['lease']['lease_id']
 +    verify_reused_slots(first, second)
+@@ -91,0 +90,2 @@
++    if 'preparation_diagnostic' in globals():
++        preparation_diagnostic(step)
+--- a/.github/scripts/sandbox-x64-warm-host.py
++++ b/.github/scripts/sandbox-x64-warm-host.py
+@@ -125 +125 @@
+-Type=oneshot
++Type=exec
+@@ -127 +127,3 @@
+-TimeoutStartSec=1800
++TimeoutStartSec=30
++RuntimeMaxSec=1800
++TimeoutStopSec=15

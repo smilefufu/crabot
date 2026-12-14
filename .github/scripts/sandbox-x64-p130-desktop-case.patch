@@ -1,15 +1,3 @@
---- a/.github/scripts/sandbox-x64-desktop-host.py
-+++ b/.github/scripts/sandbox-x64-desktop-host.py
-@@ -72,2 +72,2 @@
--                assert ready['source'] == '3244d0a1ad8cabc6aa9e5e52c1d8fe418d06f8b2'
--                assert ready['seal'] == '3e8cfcc57ceb7d1e04824f31134ef1a30f75bcc025faed76b9429e6aca5058ea'
-+                assert ready['source'] == '6c2cea5028000d4f2ed288dadd1219d4516b230f'
-+                assert ready['seal'] == '93f4478ccc9e841f25f98bbd8aa6f5a3e7c98467826f499e9026704dad701948'
---- a/.github/scripts/sandbox-x64-desktop-ui.mjs
-+++ b/.github/scripts/sandbox-x64-desktop-ui.mjs
-@@ -9 +9 @@
--const results = { source: '3244d0a1ad8cabc6aa9e5e52c1d8fe418d06f8b2', seal: '3e8cfcc57ceb7d1e04824f31134ef1a30f75bcc025faed76b9429e6aca5058ea', observations: [] }
-+const results = { source: '6c2cea5028000d4f2ed288dadd1219d4516b230f', seal: '93f4478ccc9e841f25f98bbd8aa6f5a3e7c98467826f499e9026704dad701948', observations: [] }
 --- a/.github/scripts/sandbox-x64-desktop-guest.py
 +++ b/.github/scripts/sandbox-x64-desktop-guest.py
 @@ -227,5 +227,11 @@
@@ -36,3 +24,18 @@
 -            kind=='commitment' or kind=='work_slot' and item.get('lease') for kind,item in state)
 -    wait_for(cleared,'successor Git and all remaining test work is reclaimed',80,.4)
 +    wait_returned()
+--- a/.github/scripts/sandbox-x64-desktop-host.py
++++ b/.github/scripts/sandbox-x64-desktop-host.py
+@@ -72,2 +72,2 @@
+-                assert ready['source'] == '3244d0a1ad8cabc6aa9e5e52c1d8fe418d06f8b2'
+-                assert ready['seal'] == '3e8cfcc57ceb7d1e04824f31134ef1a30f75bcc025faed76b9429e6aca5058ea'
++                assert ready['source'] == '6c2cea5028000d4f2ed288dadd1219d4516b230f'
++                assert ready['seal'] == '93f4478ccc9e841f25f98bbd8aa6f5a3e7c98467826f499e9026704dad701948'
+--- a/.github/scripts/sandbox-x64-desktop-ui.mjs
++++ b/.github/scripts/sandbox-x64-desktop-ui.mjs
+@@ -9 +9 @@
+-const results = { source: '3244d0a1ad8cabc6aa9e5e52c1d8fe418d06f8b2', seal: '3e8cfcc57ceb7d1e04824f31134ef1a30f75bcc025faed76b9429e6aca5058ea', observations: [] }
++const results = { source: '6c2cea5028000d4f2ed288dadd1219d4516b230f', seal: '93f4478ccc9e841f25f98bbd8aa6f5a3e7c98467826f499e9026704dad701948', observations: [] }
+@@ -81 +81 @@
+-printf '%s  %s\\n' 68c9f72b6b99cd488a80d503cfa195a244e88bb4666beaf14273c80dc1f5c090 /var/lib/crabot-x64-qualification/desktop-guest.py | /usr/bin/sha256sum -c -
++printf '%s  %s\\n' 30aa29b5f982b818a5520b7024f54bfc109bf536586db905485ada10162b6a77 /var/lib/crabot-x64-qualification/desktop-guest.py | /usr/bin/sha256sum -c -

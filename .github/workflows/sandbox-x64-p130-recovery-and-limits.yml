@@ -6,6 +6,7 @@ on:
     paths:
       - .github/workflows/sandbox-x64-p130-recovery-and-limits.yml
       - .github/scripts/sandbox-x64-p130-matrix-preflight.py
+      - .github/scripts/sandbox-x64-p130-preparation-diagnostics.patch
       - .github/scripts/sandbox-x64-p130-*-reuse.patch
 permissions:
   contents: read

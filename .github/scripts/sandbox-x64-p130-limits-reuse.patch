@@ -1,0 +1,10 @@
+--- a/.github/scripts/sandbox-x64-limits-host.py
++++ b/.github/scripts/sandbox-x64-limits-host.py
+@@ -123 +123 @@
+-Type=oneshot
++Type=exec
+@@ -125 +125,3 @@
+-TimeoutStartSec=1800
++TimeoutStartSec=30
++RuntimeMaxSec=1800
++TimeoutStopSec=15
