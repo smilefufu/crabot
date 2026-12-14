@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -57,6 +57,31 @@ test('the same-owner readback follows only the original registered process gener
     if (child.exitCode === null && child.signalCode === null) child.kill()
     await exited.catch(() => {})
   }
+})
+
+test('human status only reports a verified stop and preserves an unreadable runtime for repair', async t => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'crabot-sandbox-status-'))
+  t.after(() => rm(dataDir, { recursive: true, force: true }))
+  function status(...args) {
+    const result = spawnSync(process.execPath, [join(release, 'scripts/status.mjs'), ...args], {
+      env: { ...process.env, DATA_DIR: dataDir, HOME: dataDir, USERPROFILE: dataDir, CRABOT_PORT_OFFSET: '0' },
+      encoding: 'utf8', timeout: 10_000,
+    })
+    assert.equal(result.status, 0, result.stderr)
+    return result.stdout
+  }
+  assert.match(status(), /Modules: instance not running/)
+  createInstanceRuntime({ dataDir, root: release, mmPort: 19992 })
+  assert.match(status(), /正在启动.*沙盒状态暂时无法核验/)
+  const file = join(dataDir, 'instance-runtime.json')
+  await writeFile(file, '{')
+  const display = status()
+  assert.match(display, /无法核验实例.*沙盒.*crabot status/)
+  assert.doesNotMatch(display, /instance not running|已启用沙盒|沙盒已关闭/)
+  const json = JSON.parse(status('--json'))
+  assert.equal(json.running, false)
+  assert.equal(json.modules, null)
+  assert.equal(await readFile(file, 'utf8'), '{')
 })
 
 test('distinguishes the active opt-out, preference awaiting restart and a failed check', () => {
