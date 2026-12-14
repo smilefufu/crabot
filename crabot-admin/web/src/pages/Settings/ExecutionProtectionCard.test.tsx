@@ -113,6 +113,17 @@ it('shows the saved user mode choice alongside the sandbox policy that is actual
   expect(screen.queryByText(/到「模块」页检查 crabot-agent 和 memory-default/)).toBeNull()
 })
 
+it('explains Linux personal setup when the local sandbox profile cannot be verified', async () => {
+  request.mockResolvedValue({ ...status, state: 'not_ready', deployment_mode: 'user', reason_codes: ['PROFILE_UNQUALIFIED'],
+    user_sandbox: { platform: 'linux', desired_policy: 'enabled', running_policy: 'enabled', settings_revision: 0, owner_verification: 'unavailable' },
+  })
+  render(<ExecutionProtectionCard />)
+  const hint = await screen.findByText(/系统管理员.*个人沙盒/, { selector: 'p' })
+  expect(hint).toHaveTextContent(/处理器架构.*完整安装包.*本人账号.*重新启动/)
+  expect(screen.getByText(/PROFILE_UNQUALIFIED/, { selector: 'pre' })).toHaveTextContent(hint.textContent!)
+  expect(screen.queryByRole('button', { name: /关闭沙盒/ })).toBeNull()
+})
+
 it('explains manual module recovery when Linux personal sandbox protection becomes ready', async () => {
   const personal = { ...status, deployment_mode: 'user', reason_codes: ['BACKEND_UNAVAILABLE'],
     user_sandbox: { platform: 'linux', desired_policy: 'enabled', running_policy: 'enabled', settings_revision: 0, owner_verification: 'unavailable' },

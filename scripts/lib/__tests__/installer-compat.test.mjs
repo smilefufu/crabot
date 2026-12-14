@@ -250,6 +250,39 @@ function bundledPathFixture(t) {
   return { home, core, installed, env: { HOME: home, TEST_CORE: core, CRABOT_INSTALL_DIR: installed, SHELL: '/bin/bash', PATH: '/usr/bin:/bin:/usr/sbin:/sbin' } }
 }
 
+test('bundled Linux personal installer distinguishes sandbox preparation from ordinary startup', unix, t => {
+  for (const [os, arch, preparer] of [['Linux', 'x86_64', true], ['Linux', 'aarch64', true], ['Darwin', 'arm64', true], ['Linux', 'x86_64', false]]) {
+    const f = bundledPathFixture(t)
+    mkdirSync(join(f.core, 'scripts'))
+    writeFileSync(join(f.core, 'core-release.json'), '{}')
+    writeFileSync(join(f.core, 'scripts/install-core.mjs'), `
+      if (!process.argv.includes('--scope=user')) throw Error('unexpected scope')
+    `)
+    writeFileSync(join(f.installed, 'current-core'), 'fixture\n')
+    const scripts = join(f.installed, 'releases/fixture/scripts')
+    mkdirSync(scripts, { recursive: true })
+    if (preparer) writeFileSync(join(scripts, 'execution-user-prepare.mjs'), "throw Error('requires separate authorization')")
+    const result = bash(`
+      SOURCE_IS_LOCAL=true; SOURCE_DIR="$TEST_CORE"; CRABOT_VERSION=latest
+      uname() { case "$1" in -s) echo "$TEST_OS";; -m) echo "$TEST_ARCH";; esac; }
+      getconf() { echo 'glibc 2.35'; }
+      configure_path() { :; }
+      main
+    `, { ...f.env, TEST_OS: os, TEST_ARCH: arch })
+    assert.equal(result.status, 0, result.stdout + result.stderr)
+    if (os === 'Linux' && preparer) {
+      assert.match(result.stdout, /系统管理员.*同版.*个人沙盒/)
+      assert.match(result.stdout, /工作区.*CPU.*内存.*进程数/)
+      assert.match(result.stdout, /本人账号.*crabot start.*后台密码/)
+      assert.match(result.stdout, /全局设置.*执行保护.*重新核验/)
+      assert.doesNotMatch(result.stdout, /sudo crabot start|--system/)
+    } else {
+      assert.match(result.stdout, /Run 'crabot start'/)
+      assert.doesNotMatch(result.stdout, /个人沙盒/)
+    }
+  }
+})
+
 test('bundled CLI PATH setup uses its own Node and preserves login preferences without adding nvm', unix, t => {
   const f = bundledPathFixture(t)
   writeFileSync(join(f.home, '.profile'), 'export PRESERVED_PROFILE=present\n')
