@@ -28,7 +28,11 @@ function renderNotice() {
   </ExecutionProtectionNoticeProvider></MemoryRouter>)
 }
 async function refresh() {
-  await act(async () => { await serverQueries.invalidateQueries({ queryKey: ['server', getServerScope(), 'execution-protection-notice'] }) })
+  await act(async () => {
+    await serverQueries.invalidateQueries({ queryKey: ['server', getServerScope(), 'execution-protection-notice'] })
+    // Query observers publish on the next turn. Observe each response before starting another refresh.
+    await new Promise<void>(resolve => setTimeout(resolve, 0))
+  })
 }
 afterEach(() => { serverQueries.clear(); vi.resetAllMocks() })
 
@@ -75,14 +79,27 @@ it('notifies once for an unchanged preparation failure and opens the repair sect
   expect(screen.queryByText(/沙盒已关闭/)).toBeNull()
 })
 
-it('does not present a pending shutdown or a system-mode failure as an actual opt-out', async () => {
-  request.mockResolvedValueOnce(on).mockResolvedValueOnce({
+it('notifies the current system user once per observed outage and links to administrator repair instructions', async () => {
+  const failure: ExecutionProtectionStatus = {
     deployment_mode: 'system', core_version: off.core_version, observed_at: off.observed_at,
-    reason_codes: ['BACKEND_UNAVAILABLE'], state: 'not_ready',
-  })
+    reason_codes: ['BACKEND_UNAVAILABLE', 'CONTROL_UNVERIFIED'], state: 'not_ready',
+  }
+  request.mockResolvedValueOnce(on).mockResolvedValueOnce(failure)
+    .mockResolvedValueOnce({ ...failure, reason_codes: [...failure.reason_codes].reverse() })
+    .mockResolvedValueOnce({ ...failure, state: 'ready', reason_codes: [] })
+    .mockResolvedValueOnce(failure)
   renderNotice()
   await waitFor(() => expect(request).toHaveBeenCalledOnce())
-  await refresh()
-  expect(screen.queryByText(/沙盒已关闭/)).toBeNull()
   expect(warning).not.toHaveBeenCalled()
+  await refresh()
+  await waitFor(() => expect(warning).toHaveBeenCalledOnce())
+  expect(warning.mock.calls[0][0]).toContain('管理员')
+  expect(screen.queryByText(/沙盒已关闭/)).toBeNull()
+  await refresh()
+  expect(warning).toHaveBeenCalledTimes(1)
+  await refresh()
+  await refresh()
+  await waitFor(() => expect(warning).toHaveBeenCalledTimes(2))
+  act(() => warning.mock.calls[1][1].action.onClick())
+  expect(screen.getByRole('heading', { name: '全局设置' })).toBeVisible()
 })

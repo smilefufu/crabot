@@ -36,16 +36,19 @@ function CurrentExecutionProtectionNotice({ children }: { children: ReactNode })
 
   useEffect(() => {
     if (!status || observation.isError) return
-    if (user?.running_policy !== 'enabled' || status.state === 'ready') {
+    if (user?.running_policy === 'disabled' || status.state === 'ready') {
       notified.current = undefined
       return
     }
     if (status.state !== 'not_ready') return
-    const incident = scope + '/' + [...new Set(status.reason_codes)].sort().join(',')
+    const incident = scope + '/' + status.deployment_mode + '/' + [...new Set(status.reason_codes)].sort().join(',')
     if (notified.current === incident) return
     notified.current = incident
-    warning('沙盒未就绪，需要沙盒的新任务暂时无法启动。', {
-      id: 'user-sandbox-preparation',
+    const message = status.deployment_mode === 'system'
+      ? '本实例的沙盒未就绪，新任务暂时无法启动。请查看原因和管理员修复步骤。'
+      : '沙盒未就绪，需要沙盒的新任务暂时无法启动。'
+    warning(message, {
+      id: status.deployment_mode + '-sandbox-preparation',
       action: { label: '查看原因', onClick: () => navigate(settingsUrl) },
     })
   }, [scope, status, user, observation.isError, warning, navigate])
