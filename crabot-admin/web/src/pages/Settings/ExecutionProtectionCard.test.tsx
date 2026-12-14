@@ -48,6 +48,7 @@ it('keeps the stopped-module repair visible after protection becomes ready witho
   expect(await screen.findByText('专用沙盒服务暂不可用')).toBeVisible()
   fireEvent.click(screen.getByRole('button', { name: '重新核验' }))
   expect(await screen.findByText('基础执行保护已就绪')).toBeVisible()
+  expect(screen.queryByText(/已执行的任务无需重做/)).toBeNull()
   expect(screen.getByText(/到「模块」页检查 crabot-agent 和 memory-default/)).toBeVisible()
   expect(screen.getByText(/只重启状态为 stopped 的模块.*crabot system status/)).toBeVisible()
   expect(request.mock.calls.map(args => args[0])).toEqual(['/execution-protection/status', '/execution-protection/status'])
@@ -110,6 +111,39 @@ it('shows the saved user mode choice alongside the sandbox policy that is actual
   expect(screen.getByText('已保存开启沙盒，重启 Crabot 后生效。')).toBeVisible()
   expect(screen.queryByText('当前无法启动需要沙盒的新任务。')).toBeNull()
   expect(screen.queryByText(/到「模块」页检查 crabot-agent 和 memory-default/)).toBeNull()
+})
+
+it('explains manual module recovery when Linux personal sandbox protection becomes ready', async () => {
+  const personal = { ...status, deployment_mode: 'user', reason_codes: ['BACKEND_UNAVAILABLE'],
+    user_sandbox: { platform: 'linux', desired_policy: 'enabled', running_policy: 'enabled', settings_revision: 0, owner_verification: 'unavailable' },
+  }
+  request.mockResolvedValueOnce(personal).mockResolvedValueOnce({ ...personal, state: 'ready', reason_codes: [] })
+  render(<ExecutionProtectionCard />)
+  expect(await screen.findByText('本机沙盒暂不可用')).toBeVisible()
+  expect(screen.queryByText(/已执行的任务无需重做/)).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: '重新核验' }))
+  expect(await screen.findByText('基础执行保护已就绪')).toBeVisible()
+  const hint = screen.getByText(/已执行的任务无需重做/)
+  expect(hint).toBeVisible()
+  expect(hint).toHaveTextContent(/如果任务仍不能运行.*「模块」.*memory-default.*crabot-agent.*stopped.*「重启」/)
+  expect(hint).toHaveTextContent(/「重新核验」只检查保护状态/)
+  expect(request.mock.calls.map(([route, , options]) => [route, options.method ?? 'GET'])).toEqual([
+    ['/execution-protection/status', 'GET'], ['/execution-protection/status', 'GET'],
+  ])
+})
+
+it.each([
+  ['darwin', 'enabled', 'ready'],
+  ['win32', 'enabled', 'ready'],
+  ['linux', 'disabled', 'not_ready'],
+] as const)('omits the Linux recovery hint for %s with sandbox %s', async (platform, policy, state) => {
+  request.mockResolvedValue({ ...status, deployment_mode: 'user', state, reason_codes: [],
+    user_sandbox: { platform, desired_policy: policy, running_policy: policy, settings_revision: 1, owner_verification: 'unavailable' },
+  })
+  render(<ExecutionProtectionCard />)
+  const expected = policy === 'disabled' ? '沙盒已关闭' : '基础执行保护已就绪'
+  expect(await screen.findByText(expected)).toBeVisible()
+  expect(screen.queryByText(/已执行的任务无需重做/)).toBeNull()
 })
 
 it('gives the installation owner a platform-specific repair while the default protection is unavailable', async () => {

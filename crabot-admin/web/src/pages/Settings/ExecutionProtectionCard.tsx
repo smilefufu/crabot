@@ -248,6 +248,9 @@ export function ExecutionProtectionCard() {
       {status?.deployment_mode === 'system' && !checking && state === 'ready' && <p className="settings-card__hint">
         如果任务仍不能运行，请到「模块」页检查 crabot-agent 和 memory-default。只重启状态为 stopped 的模块，再请管理员运行 crabot system status 确认实例恢复。
       </p>}
+      {user?.platform === 'linux' && user.running_policy === 'enabled' && state === 'ready' && <p className="settings-card__hint">
+        如果任务仍不能运行，请到「模块」页的「运行状态」，先检查 memory-default，再检查 crabot-agent。只对显示 stopped（已停止）的模块点「重启」。「重新核验」只检查保护状态，已执行的任务无需重做。
+      </p>}
       {status?.deployment_mode === 'system' && <>
         <Button variant="secondary" aria-expanded={desktopOpen} onClick={() => setDesktopOpen(open => !open)}>专属桌面</Button>
         {desktopOpen && <ManagedDesktopPanel executionReady={state === 'ready' && !checking} />}
