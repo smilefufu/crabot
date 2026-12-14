@@ -6,11 +6,11 @@ import { isDeepStrictEqual } from 'node:util'
 import type { WorkerProcessIdentity } from 'crabot-shared'
 import type { ExecutionResourceLedger } from './execution-resource-ledger.js'
 import type { ExecutionControlPoolLease } from './execution-resource-types.js'
-import type { LinuxExecutionManagedCoreBirth, LinuxExecutionManagedCoreDiagnostic, LinuxExecutionManagedCoreLaunch, LinuxExecutionManagedCoreRecord } from './execution-managed-core-types.js'
+import type { LinuxExecutionManagedCoreBirth, LinuxExecutionManagedCoreDiagnostic, LinuxExecutionManagedCoreLaunch, LinuxExecutionManagedCoreRecord, LinuxUserCorePolicy } from './execution-managed-core-types.js'
 import type { ExecutionControllerProof } from './execution-startup-types.js'
 import { LinuxExecutionManagedCoreAuthority } from './execution-managed-core-authority.js'
 import type { PrivateExecutionJournal } from './private-execution-journal.js'
-import { assertExecutionManagedCoreLaunch, copyExecutionManagedCoreRecord } from './execution-managed-core-record.js'
+import { assertExecutionManagedCoreLaunch, copyExecutionManagedCoreRecord, copyLinuxUserCorePolicy } from './execution-managed-core-record.js'
 import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
 import type { LinuxExecutionObjectCapacity } from './execution-linux-object-capacity.js'
 
@@ -28,7 +28,7 @@ interface Configuration {
   node: string
   controller_entry: string
   core_entry: string
-  launch: Omit<LinuxExecutionManagedCoreLaunch, 'startup_id' | 'unit'>
+  launch: Omit<LinuxExecutionManagedCoreLaunch, 'startup_id' | 'unit' | 'user_sandbox'>
   wait_ms: number
 }
 interface Dependencies {
@@ -38,6 +38,7 @@ interface Dependencies {
   assertOwner(): void
   qualifyInstallation(): Promise<boolean>
   verifyAccount(account: Account): boolean
+  captureUserPolicy?(uid: number): LinuxUserCorePolicy
   prepareParent(record: LinuxExecutionManagedCoreRecord, launch: Configuration['launch'], assertCurrent: () => void): Promise<boolean>
   objects?: LinuxExecutionObjectCapacity
   diagnose?(value: LinuxExecutionManagedCoreDiagnostic): void
@@ -117,7 +118,7 @@ export class LinuxExecutionManagedCoreLauncher {
     this.record = copyExecutionManagedCoreRecord(journal.initial, {
       baseline_id: c.baseline_id, instance_id: c.instance_id, uid: a.uid,
       parent: c.launch.parent, identity: c.launch.parent_identity,
-    }, c.node)
+    }, c.node, a.registration_binding)
     if (c.pool_lease !== undefined && (mode !== 'system' || !this.hasBudget())) unavailable()
     dependencies.assertOwner()
   }
@@ -168,7 +169,8 @@ export class LinuxExecutionManagedCoreLauncher {
       stage = 'verify_capacity';this.dependencies.assertOwner();await this.checkCapacity()
       stage = 'verify_programs'
       for (const file of [c.node, c.controller_entry, c.core_entry, '/usr/bin/env']) protectedPath(file, false)
-      const startup_id = c.pool_lease?.startup_id ?? randomUUID(), launch = { ...structuredClone(c.launch), startup_id, unit: 'crabot-core-' + startup_id.replace(/-/g, '') + '.service' }
+      const startup_id = c.pool_lease?.startup_id ?? randomUUID()
+      const launch: LinuxExecutionManagedCoreLaunch = { ...structuredClone(c.launch), startup_id, unit: 'crabot-core-' + startup_id.replace(/-/g, '') + '.service' }
       // Do not inherit the caller or manager's environment into Node. Limits and
       // UID apply to env as well, before it execs the fixed controller.
       const a = c.account, clean = ['HOME=' + a.home, 'USER=' + a.user, 'LOGNAME=' + a.user, 'PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin',
@@ -187,6 +189,12 @@ export class LinuxExecutionManagedCoreLauncher {
       stage = 'verify_capacity';await this.checkCapacity();this.dependencies.assertOwner()
       assertCurrent()
       stage = 'persist_starting'
+      if (c.deployment_mode === 'user') {
+        try { launch.user_sandbox = copyLinuxUserCorePolicy(this.dependencies.captureUserPolicy?.(a.uid), a.registration_binding) }
+        catch { return unavailable() }
+        this.dependencies.assertOwner()
+        assertCurrent()
+      }
       this.save({ ...this.record, phase: 'starting', launch })
       stage = 'dispatch_start'
       await command('/usr/bin/busctl', ['--system', '--', 'call', 'org.freedesktop.systemd1', '/org/freedesktop/systemd1', 'org.freedesktop.systemd1.Manager',

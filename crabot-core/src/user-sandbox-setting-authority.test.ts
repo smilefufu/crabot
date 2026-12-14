@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { LinuxUserSandboxSettingAuthority } from './user-sandbox-setting-authority.js'
+import { LinuxUserSandboxSettingAuthority, readLinuxUserStartupPolicy } from './user-sandbox-setting-authority.js'
 import { UserSandboxSettingController } from '../../crabot-admin/src/user-sandbox-setting.js'
 
 const directories: string[] = []
@@ -32,6 +32,35 @@ function fixture() {
 }
 
 describe.skipIf(process.platform === 'win32')('independent user sandbox settings transaction', () => {
+  it('captures only durable settings for this installation, independently of a running Core', async () => {
+    const f = fixture(), read = () => readLinuxUserStartupPolicy(f.directory, f.binding, f.host.assertOwner)
+    expect(read()).toEqual({ policy: 'enabled', settings_revision: 0 })
+    expect(fs.existsSync(f.file)).toBe(false)
+    const change = f.change(), proof = await f.authority.confirmDisable(change, f.life.signal)
+    expect(read().policy).toBe('enabled')
+    await f.authority.save(change, proof, f.life.signal)
+    const original = read()
+    expect(original).toEqual({ policy: 'disabled', settings_revision: 1 })
+    expect(() => readLinuxUserStartupPolicy(f.directory, { ...f.binding, installation_id: randomUUID() }, f.host.assertOwner)).toThrow()
+    await f.authority.save(f.change({ desired_policy: 'enabled', expected_revision: 1 }), undefined, f.life.signal)
+    expect(read()).toEqual({ policy: 'enabled', settings_revision: 2 })
+    expect(original.policy).toBe('disabled')
+    fs.writeFileSync(f.file, '{')
+    expect(read).toThrow()
+  })
+
+  it('never promotes an unpublished setting or removes a foreign temporary file on startup', () => {
+    const f = fixture(), temp = f.file + '.tmp'
+    const read = () => readLinuxUserStartupPolicy(f.directory, f.binding, f.host.assertOwner)
+    fs.writeFileSync(temp, JSON.stringify({ version: 1, binding: f.binding, desired_policy: 'disabled',
+      settings_revision: 1, last_challenge_id: randomUUID() }), { mode: 0o600 })
+    expect(read()).toEqual({ policy: 'enabled', settings_revision: 0 })
+    expect(fs.existsSync(temp)).toBe(false)
+    fs.symlinkSync(f.directory, temp)
+    expect(read).toThrow()
+    expect(fs.lstatSync(temp).isSymbolicLink()).toBe(true)
+  })
+
   it('defaults to enabled and persists one confirmed choice without changing the current running policy', async () => {
     const f = fixture()
     await expect(f.authority.read()).resolves.toEqual({ installation_id: f.binding.installation_id, owner: '1000',

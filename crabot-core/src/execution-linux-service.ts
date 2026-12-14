@@ -88,6 +88,7 @@ type Storage = { kind: 'sqlite'; limits: ExecutionPlatformStoreLimits; coreId: s
 interface Dependencies {
   native: Native
   registry: { read(): ReadonlyArray<Account>; verifyAccount(account: Account): Pick<Account, 'uid' | 'gid' | 'user' | 'home'> }
+  captureUserPolicy?: ConstructorParameters<typeof LinuxExecutionManagedCoreLauncher>[2]['captureUserPolicy']
   network: {
     anchor: WorkerProcessIdentity
     backend(): { engine: WorkerProcessIdentity; server: WorkerProcessIdentity; uplink: WorkerProcessIdentity; uid: number; gid: number } | null
@@ -263,6 +264,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
         const launcher = new LinuxExecutionManagedCoreLauncher({ ...item, deployment_mode: c.deployment_mode, account: { ...item.account, enabled: true }, node: c.programs.node,
           controller_entry: c.programs.controller, core_entry: c.programs.core }, journal, {
           native: d.native, ledger, assertOwner, qualifyInstallation: qualifyFixedInstallation,
+          captureUserPolicy: c.deployment_mode === 'user' ? d.captureUserPolicy : undefined,
           verifyAccount,objects, diagnose: value => { diagnostics?.report(value);return d.diagnose?.(value) },
           prepareParent: async (record, launch) => {
             assertControlProtection()

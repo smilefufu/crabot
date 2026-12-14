@@ -34,12 +34,19 @@ export interface LinuxExecutionManagedCoreBirth {
 }
 
 /** Canonical fields: protocol-execution-control §1.2. Root-only fixed control slot. */
+export interface LinuxUserCorePolicy {
+  registration_binding: string
+  policy: 'enabled' | 'disabled'
+  settings_revision: number
+}
+
 export interface LinuxExecutionManagedCoreLaunch {
   startup_id: string
   unit: string
   parent: ExecutionBackendRoleLimit
   parent_identity: LinuxExecutionResourceIdentity
   limits: LinuxExecutionControlBudget
+  user_sandbox?: LinuxUserCorePolicy
 }
 
 export interface LinuxExecutionManagedCoreRecord {

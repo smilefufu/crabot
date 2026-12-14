@@ -37,6 +37,7 @@ interface InstalledRuntime {
   programs: Parameters<typeof createLinuxExecutionServices>[0]['programs'] & { helper: string }
   native: Dependencies['native']
   registry: Dependencies['registry']
+  captureUserPolicy?: Dependencies['captureUserPolicy']
   uplink: { uid: number; gid: number }
   qualifyInstallation: Dependencies['qualifyInstallation']
   personalBase?: { anchor: LinuxUserBaseAnchorFacts; qualify: Dependencies['qualifyInstallation']; backendQualified: boolean }
@@ -222,7 +223,7 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
           inventory: { account: id => catalog.resources.get(id),
             profile: id => isInstalledDomainCreationProfile(id) ? profile.workload : undefined } },
         admission: profile.admission, wire: profile.wire, state_limits: profile.state_limits }, {
-        native, registry, network: { anchor, backend: () => {
+        native, registry, captureUserPolicy: input.captureUserPolicy, network: { anchor, backend: () => {
           if (input.personalBase?.backendQualified === false) return null
           const engine = peer('engine'), server = peer('server'), uplink = peer('uplink')
           return engine && server && uplink ? { engine, server, uplink, ...input.uplink } : null

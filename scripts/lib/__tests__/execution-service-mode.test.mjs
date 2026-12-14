@@ -38,6 +38,10 @@ async function run(t, scenario, personalBase = false) {
     constructor(id){mark('personal-registry:'+id);if(process.env.SCENARIO==='bad')throw new Error('private registration content')}
     read(){return [{uid:1001}]}verifyAccount(){mark('personal-account')}
   }`)
+  write('crabot-core/dist/linux-user-installation.js', prefix + `export function captureLinuxUserCorePolicy(uid,native,registry){
+    if(native.marker!=='native-boundary-fixture'||registry.read()[0].uid!==uid)throw Error('wrong personal owner')
+    mark('capture-policy:'+uid)
+  }`)
   write('crabot-core/dist/execution-platform-install.js', `export const executionInstallFile='fixed';export class ExecutionPlatformInstallJournal{
     read(){return {phase:process.env.SCENARIO==='prefix-only'?'preparing':'prepared',binding:{boot_id:'b0000000-0000-4000-8000-000000000001'}}}
   }`)
@@ -54,6 +58,7 @@ async function run(t, scenario, personalBase = false) {
   }`)
   write('crabot-core/dist/execution-installed-runtime.js', prefix + `export const createInstalledLinuxExecutionServices=async input=>{
     const account=input.registry.read()[0];await input.assertAvailable({owner:'0'},account.uid,'start_core');
+    input.captureUserPolicy?.(account.uid);
     if(input.personalBase){
       mark('personal-anchor:'+input.personalBase.anchor.pid);mark('backend-available:'+input.personalBase.backendQualified);
       mark('management-core:'+await input.personalBase.qualify());
@@ -83,6 +88,7 @@ async function run(t, scenario, personalBase = false) {
 test('actual Root entry uses personal inventory and forwards personal mode without employee maintenance authorization', async t => {
   const r = await run(t, 'user'); assert.equal(r.code, 0, r.stderr)
   assert.ok(r.events.includes('personal-registry:' + 'a'.repeat(64))); assert.ok(r.events.includes('personal-account'))
+  assert.ok(r.events.includes('capture-policy:1001'))
   assert.ok(r.events.includes('graph:user:true')); assert.ok(r.events.includes('suspended')); assert.ok(r.events.includes('closed'))
   assert.ok(!r.events.includes('system-registry')); assert.ok(!r.events.includes('system-availability'))
 })
@@ -90,6 +96,7 @@ test('actual Root system entry keeps the original registry and maintenance adapt
   const r = await run(t, 'system'); assert.equal(r.code, 0, r.stderr)
   assert.ok(r.events.includes('system-registry')); assert.ok(r.events.includes('system-availability')); assert.ok(r.events.includes('graph:system:true'))
   assert.ok(!r.events.includes('personal-account'))
+  assert.ok(!r.events.includes('capture-policy:1001'))
 })
 test('a failed personal registration source never constructs the control graph or exposes its original error content', async t => {
   const r = await run(t, 'bad'); assert.equal(r.code, 1)

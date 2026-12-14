@@ -49,7 +49,7 @@ function fixture() {
   }
   vi.mocked(execFile).mockImplementation(((file: string, args: string[], options: any, callback: any) => {
     calls.push({ file, args, options })
-    if (args.includes('StartTransientUnit')) expect(saved.phase).toBe('starting')
+    if (args.includes('StartTransientUnit')) { expect(saved.phase).toBe('starting'); stopped = false }
     if (args[0] === 'stop') {
       expect(saved.phase).toBe('stopping');if (!stopStuck) stopped = true
       if (delayedJob) { job = '99';setTimeout(() => { job = '' }, 20) }
@@ -66,7 +66,7 @@ function fixture() {
   vi.spyOn(fs, 'realpathSync').mockImplementation(file => String(file))
   vi.spyOn(fs, 'lstatSync').mockImplementation(file => {
     const name = String(file)
-    if (stopped && (name.startsWith(parent + '/') || name.startsWith('/run/systemd/transient/crabot-core-'))) throw Object.assign(new Error('gone'), { code: 'ENOENT' })
+    if (stopped && (name.startsWith(parent + '/crabot-core-') || name.startsWith('/run/systemd/transient/crabot-core-'))) throw Object.assign(new Error('gone'), { code: 'ENOENT' })
     return { uid: delegated && name.endsWith('/cgroup.procs') ? 62001 : 0, mode: 0o755,
       isDirectory: () => ![configuration.node, configuration.controller_entry, configuration.core_entry, '/usr/bin/env'].includes(name), isFile: () => true } as fs.Stats
   })
@@ -289,20 +289,74 @@ describe('Core owned by an original platform control lease', () => {
     })
 })
 
+function personalFixture() {
+  const f = fixture()
+  Object.assign(f.configuration, { deployment_mode: 'user' })
+  Object.assign(f.configuration.account, { port_offset: 0, registration_binding: 'a'.repeat(64) })
+  const policy = { registration_binding: 'a'.repeat(64), policy: 'disabled', settings_revision: 1 }
+  const captureUserPolicy = vi.fn(() => policy)
+  Object.assign(f.deps, { captureUserPolicy })
+  return { ...f, policy, captureUserPolicy }
+}
+
 describe('fixed root managed Core launch slot', () => {
-  it('launches a registered personal binding at offset zero with the same pre-exec limits and birth proof', async () => {
-    const f = fixture()
-    Object.assign(f.configuration, { deployment_mode: 'user' })
-    f.configuration.account.port_offset = 0
-    Object.assign(f.configuration.account, { registration_binding: 'a'.repeat(64) })
+  it('records the original personal choice before dispatch and keeps it through recovery and stop', async () => {
+    const f = personalFixture(), original = { ...f.policy }
     const launcher = f.make(), birth = await launcher.start()
+    expect(f.captureUserPolicy).toHaveBeenCalledWith(f.configuration.account.uid)
+    expect(f.writes[0]).toMatchObject({ phase: 'starting', launch: { user_sandbox: original } })
+    Object.assign(f.policy, { policy: 'enabled', settings_revision: 2 })
+    expect(launcher.snapshot().launch?.user_sandbox).toEqual(original)
+    const recovered = f.make()
+    expect(recovered.snapshot().launch?.user_sandbox).toEqual(original)
+    expect(f.captureUserPolicy).toHaveBeenCalledOnce()
     const args = f.calls.find(call => call.args.includes('StartTransientUnit'))!.args
+    expect(args.join('|')).not.toContain(original.registration_binding)
     expect(args).toContain('CRABOT_PORT_OFFSET=0')
     expect(args.join('|')).toContain('MemorySwapMax|t|0')
     expect(args.join('|')).toContain('NoNewPrivileges|b|true')
     expect(launcher.lookup(birth.instance_id)).toEqual(birth)
-    await launcher.stop(birth.startup_id)
-    expect(launcher.snapshot().phase).toBe('idle')
+    await recovered.stop(birth.startup_id)
+    expect(f.writes.find(r => r.phase === 'stopping')?.launch?.user_sandbox).toEqual(original)
+    expect(recovered.snapshot()).toMatchObject({ phase: 'idle', launch: null })
+    const next = await recovered.start()
+    expect(next.startup_id).not.toBe(birth.startup_id)
+    expect(recovered.snapshot().launch?.user_sandbox).toEqual({ ...original, policy: 'enabled', settings_revision: 2 })
+    expect(f.captureUserPolicy).toHaveBeenCalledTimes(2)
+    await recovered.stop(next.startup_id)
+  })
+  it.each(['missing', 'failed', 'changed', 'uppercase', 'zero', 'unsafe', 'extra', 'policy'])(
+    'refuses a %s personal startup policy before writing or launching', async problem => {
+      const f = personalFixture()
+      if (problem === 'missing') Object.assign(f.deps, { captureUserPolicy: undefined })
+      if (problem === 'failed') f.captureUserPolicy.mockImplementation(() => { throw new Error('private path') })
+      if (problem === 'changed') f.policy.registration_binding = 'b'.repeat(64)
+      if (problem === 'uppercase') f.policy.registration_binding = 'A'.repeat(64)
+      if (problem === 'zero') f.policy.settings_revision = 0
+      if (problem === 'unsafe') f.policy.settings_revision = Number.MAX_SAFE_INTEGER + 1
+      if (problem === 'extra') Object.assign(f.policy, { bypass: true })
+      if (problem === 'policy') f.policy.policy = 'maybe'
+      await expect(f.make().start()).rejects.toThrow('NOT_READY')
+      expect(f.writes).toEqual([])
+      expect(f.calls.some(c => c.args.includes('StartTransientUnit'))).toBe(false)
+    })
+  it('does not reinterpret an old running personal Core using a newer preference', async () => {
+    const f = personalFixture()
+    const birth = await f.make().start()
+    delete f.saved().launch!.user_sandbox
+    const recovered = f.make()
+    expect(recovered.snapshot().launch).not.toHaveProperty('user_sandbox')
+    await recovered.stop(birth.startup_id)
+    expect(f.captureUserPolicy).toHaveBeenCalledOnce()
+  })
+  it('rejects personal settings in system storage and any launch configuration', async () => {
+    const f = fixture(), injected = { registration_binding: 'a'.repeat(64), policy: 'disabled', settings_revision: 1 }
+    await f.make().start()
+    Object.assign(f.saved().launch!, { user_sandbox: injected })
+    expect(() => f.make()).toThrow('NOT_READY')
+    delete f.saved().launch!.user_sandbox
+    Object.assign(f.configuration.launch, { user_sandbox: injected })
+    expect(() => f.make()).toThrow('NOT_READY')
   })
   it.each([undefined, 'system'])('keeps offset zero invalid for the %s employee launcher', mode => {
     const f = fixture(); Object.assign(f.configuration, { deployment_mode: mode })

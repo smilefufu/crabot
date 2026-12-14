@@ -7,7 +7,10 @@ vi.mock('./linux-user-installation-store.js', () => ({ LinuxUserInstallationStor
   readonly marker = 'original-store-fixture'
   constructor(...args: unknown[]) { construct(...args) }
 } }))
-import { openLinuxUserInstallation } from './linux-user-installation.js'
+const readSetting = vi.hoisted(() => vi.fn())
+vi.mock('./user-sandbox-setting-authority.js', () => ({ readLinuxUserStartupPolicy: readSetting }))
+import { captureLinuxUserCorePolicy, openLinuxUserInstallation } from './linux-user-installation.js'
+import { linuxUserRegistrationBinding } from './linux-user-installation-record.js'
 
 beforeEach(() => { vi.clearAllMocks() })
 afterEach(() => { vi.restoreAllMocks() })
@@ -24,6 +27,28 @@ function fixture() {
   const host = () => construct.mock.calls[0][2] as { assertOwner(): void; verifyAccount(account: unknown): boolean; qualifyPrepared: typeof qualify }
   return { native, owner, identity, qualify, order, open, host }
 }
+
+it.each(['valid', 'changed', 'wrong-user', 'invalid-setting', 'release-unknown'])('captures a %s personal setting only under the original lock', problem => {
+  const f = fixture(), original = { ...f.identity, version: 1 as const, installation_id: '11111111-1111-4111-8111-111111111111',
+    data_dir: '/home/person/.crabot/data', core_id: 'a'.repeat(64), source_scope: 'user' as const }
+  const readInstallation = vi.fn(() => structuredClone(original))
+  if (problem === 'changed') readInstallation.mockReturnValueOnce(original).mockReturnValueOnce({ ...original, data_dir: '/home/person/other' })
+  if (problem === 'wrong-user') original.account.uid++
+  readSetting.mockReturnValue({ policy: 'enabled', settings_revision: 0 })
+  if (problem === 'invalid-setting') readSetting.mockImplementationOnce(() => { throw new Error('bad setting') })
+  if (problem === 'release-unknown') f.owner.release.mockImplementationOnce(() => { throw new Error('uncertain') })
+  const capture = () => captureLinuxUserCorePolicy(1000, f.native, { readInstallation })
+  if (problem === 'valid') {
+    expect(capture()).toEqual({ registration_binding: linuxUserRegistrationBinding(original), policy: 'enabled', settings_revision: 0 })
+    expect(readInstallation).toHaveBeenCalledTimes(2)
+    expect(readSetting).toHaveBeenCalledWith(f.owner.directory, { owner_uid: 1000, installation_id: original.installation_id,
+      machine_id: original.machine_id, data_dir: original.data_dir }, f.owner.assertOwner)
+    expect(acquire.mock.invocationCallOrder[0]).toBeLessThan(readSetting.mock.invocationCallOrder[0])
+    expect(f.owner.release.mock.invocationCallOrder[0]).toBeGreaterThan(readInstallation.mock.invocationCallOrder[1])
+  } else expect(capture).toThrow()
+  if (problem === 'wrong-user') expect(readSetting).not.toHaveBeenCalled()
+  expect(f.owner.release).toHaveBeenCalledOnce()
+})
 
 it('binds the store only after original Root ownership and actual identity, keeping release qualification independent', () => {
   const f = fixture(), result = f.open()

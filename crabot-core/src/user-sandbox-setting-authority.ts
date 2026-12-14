@@ -39,6 +39,34 @@ const closed = (value: unknown, fields: string): boolean => !!value && typeof va
 const unavailable = () => new RuntimeRpcError('NOT_READY', '本机沙盒设置状态需重新核验。')
 const denied = () => new RuntimeRpcError('FORBIDDEN', '本次沙盒设置未取得有效的本人确认。')
 
+function openSettings(directory: string, source: UserSandboxBinding, assertOwner: () => void) {
+  assertOwner()
+  if (!closed(source, 'data_dir,installation_id,machine_id,owner_uid') || !uuid(source.installation_id)
+    || !/^[0-9a-f]{32}$/.test(source.machine_id) || !revision(source.owner_uid) || source.owner_uid > 0xfffffffe
+    || typeof source.data_dir !== 'string' || source.data_dir.length > 4096 || source.data_dir.includes('\0')
+    || source.data_dir !== path.resolve(source.data_dir) || source.data_dir === path.parse(source.data_dir).root) throw unavailable()
+  const binding = Object.freeze({ ...source })
+  const decode = (value: UserSandboxSettingRecord): UserSandboxSettingRecord => {
+    if (!closed(value, 'binding,desired_policy,last_challenge_id,settings_revision,version') || value.version !== 1
+      || !closed(value.binding, 'data_dir,installation_id,machine_id,owner_uid')
+      || Object.keys(binding).some(key => value.binding[key as keyof UserSandboxBinding] !== binding[key as keyof UserSandboxBinding])
+      || !['enabled', 'disabled'].includes(value.desired_policy) || !revision(value.settings_revision)
+      || (value.settings_revision === 0 ? value.desired_policy !== 'enabled' || value.last_challenge_id !== null : !uuid(value.last_challenge_id))) {
+      throw unavailable()
+    }
+    return structuredClone(value)
+  }
+  const file = new ExecutionPlatformRecordFile(path.join(directory, 'user-sandbox-setting.json'), 8192,
+    assertOwner, decode, () => { throw unavailable() }, true)
+  return { binding, file, current: file.confirmDurable() }
+}
+
+/** Called under the same native settings lock before Root persists a new Core startup. */
+export function readLinuxUserStartupPolicy(directory: string, binding: UserSandboxBinding, assertOwner: () => void) {
+  const { current } = openSettings(directory, binding, assertOwner)
+  return { policy: current?.desired_policy ?? 'enabled', settings_revision: current?.settings_revision ?? 0 }
+}
+
 /** A bounded Root-owned setting transaction. Native identity/authentication and transport are supplied by the fixed host service. */
 export class LinuxUserSandboxSettingAuthority implements UserSandboxSettingAuthority {
   private readonly binding: UserSandboxBinding
@@ -49,17 +77,11 @@ export class LinuxUserSandboxSettingAuthority implements UserSandboxSettingAutho
 
   constructor(directory: string, binding: UserSandboxBinding,
     private readonly runningPolicy: VerifiedUserSandboxSetting['running_policy'], private readonly host: UserSandboxSettingHost) {
-    host.assertOwner()
-    if (!closed(binding, 'data_dir,installation_id,machine_id,owner_uid') || !uuid(binding.installation_id)
-      || !/^[0-9a-f]{32}$/.test(binding.machine_id) || !revision(binding.owner_uid) || binding.owner_uid > 0xfffffffe
-      || typeof binding.data_dir !== 'string' || binding.data_dir.length > 4096 || binding.data_dir.includes('\0')
-      || binding.data_dir !== path.resolve(binding.data_dir) || binding.data_dir === path.parse(binding.data_dir).root
-      || !['enabled', 'disabled'].includes(runningPolicy)) throw unavailable()
-    this.binding = Object.freeze({ ...binding })
-    this.file = new ExecutionPlatformRecordFile(path.join(directory, 'user-sandbox-setting.json'), 8192,
-      () => this.assertOwner(), value => this.decode(value), () => { throw unavailable() }, true)
-    const current = this.file.confirmDurable()
-    if (runningPolicy === 'disabled' && !(current?.settings_revision)) throw unavailable()
+    if (!['enabled', 'disabled'].includes(runningPolicy)) throw unavailable()
+    const opened = openSettings(directory, binding, () => this.assertOwner())
+    this.binding = opened.binding
+    this.file = opened.file
+    if (runningPolicy === 'disabled' && !opened.current?.settings_revision) throw unavailable()
   }
 
   async read(): Promise<VerifiedUserSandboxSetting> {
@@ -142,17 +164,6 @@ export class LinuxUserSandboxSettingAuthority implements UserSandboxSettingAutho
     if (current.settings_revision !== change.expected_revision) throw unavailable()
     if (current.last_challenge_id === change.challenge_id) throw denied()
     return current
-  }
-
-  private decode(value: UserSandboxSettingRecord): UserSandboxSettingRecord {
-    if (!closed(value, 'binding,desired_policy,last_challenge_id,settings_revision,version') || value.version !== 1
-      || !closed(value.binding, 'data_dir,installation_id,machine_id,owner_uid')
-      || Object.keys(this.binding).some(key => value.binding[key as keyof UserSandboxBinding] !== this.binding[key as keyof UserSandboxBinding])
-      || !['enabled', 'disabled'].includes(value.desired_policy) || !revision(value.settings_revision)
-      || (value.settings_revision === 0 ? value.desired_policy !== 'enabled' || value.last_challenge_id !== null : !uuid(value.last_challenge_id))) {
-      throw unavailable()
-    }
-    return structuredClone(value)
   }
 
   private result(record: UserSandboxSettingRecord): VerifiedUserSandboxSetting {

@@ -50,7 +50,7 @@ export function readExecutionPriorBootSource(store: State, plan: LinuxExecutionI
     || !isDeepStrictEqual(control.parent, parents.control)) return invalid()
   const rawCore = store.read('core', control.baseline_id)
   if (!rawCore) return invalid()
-  const core = copyExecutionManagedCoreRecord(rawCore, control, node)
+  const core = copyExecutionManagedCoreRecord(rawCore, control, node, plan.account.registration_binding)
   const slots = store.list('work_slot').filter(row => row.instance_id === id)
   if (slots.length !== parents.slots.length) return invalid()
   const work_slots = plan.baselines.filter(row => row.baseline_id !== plan.control_baseline_id).map((baseline, index) => {

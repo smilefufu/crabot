@@ -36,13 +36,15 @@ try {
     import('../crabot-core/dist/execution-platform-upgrade.js'),
     import('../crabot-core/dist/execution-platform-boot.js'),
   ])
-  let registry, assertAvailable
+  let registry, assertAvailable, captureUserPolicy
   if (installed.deployment_mode === 'user') {
     stage = 'verify_user_registration'
     const { LinuxUserInstallationRegistry } = await import('../crabot-core/dist/linux-user-installation-registry.js')
+    const { captureLinuxUserCorePolicy } = await import('../crabot-core/dist/linux-user-installation.js')
     registry = new LinuxUserInstallationRegistry(installed.core_id, (uid, reason) => {
       console.error('[crabot-execution] personal_registration uid=' + uid + ' reason=' + reason + '；请检查原 Root 个人登记、本机账号及所选完整发行，保留原数据和账本。')
     })
+    captureUserPolicy = uid => captureLinuxUserCorePolicy(uid, native, registry)
     assertAvailable = (_peer, uid) => {
       const account = registry.read().find(a => a.uid === uid)
       if (!account) throw new Error('personal registration unavailable')
@@ -103,7 +105,7 @@ try {
     }
     stage = 'recover_original_platform'
     return createInstalledLinuxExecutionServices({ root, core_id: installed.core_id, deployment_mode: installed.deployment_mode,
-      programs: installed.programs, python, native, registry, uplink, boot, personalBase: personal,
+      programs: installed.programs, python, native, registry, captureUserPolicy, uplink, boot, personalBase: personal,
       qualifyInstallation: qualifyComplete,
       assertAvailable,
     }, generation, assertOwner)
