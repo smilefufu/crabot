@@ -7,7 +7,7 @@ import zlib from 'node:zlib'
 // @ts-expect-error ESM release helper script
 import { signRegistryPayload } from '../../scripts/pack-channel-registry.mjs'
 import { RpcCallError, RpcError } from 'crabot-shared'
-import { ChannelManager, type ChannelManagerOptions } from './channel-manager.js'
+import { ChannelManager, DEFAULT_STOP_TIMEOUT_MS, type ChannelManagerOptions } from './channel-manager.js'
 import { CHANNEL_NPM_REGISTRY, ChannelPackageStore } from './channel-package.js'
 
 const roots: string[] = []
@@ -940,5 +940,35 @@ config_schema:
       update_available: true,
     })
     expect(feishuMetaHits).toBe(hitsAfterRollback + 1)
+  })
+
+  it('waits past MM shutdown_timeout by default and logs rollout stop timeout before rolling back', async () => {
+    expect(DEFAULT_STOP_TIMEOUT_MS).toBeGreaterThanOrEqual(35_000)
+
+    const feishuPackument = { payload: createPackument(['0.1.2']) }
+    const { manager, mm } = await setupManager({
+      packuments: { 'crabot-channel-feishu': feishuPackument },
+      managerOptions: { pollIntervalMs: 5, stopTimeoutMs: 25 },
+    })
+    await manager.installPlugin('channel-feishu')
+    await manager.createInstance({ implementation_id: 'channel-feishu', name: 'fs-hang', auto_start: false })
+    mm.statuses.set('fs-hang', 'running')
+
+    let stopCalls = 0
+    mm.rpc.stopModule.mockImplementation(async (moduleId: string) => {
+      stopCalls += 1
+      mm.statuses.set(moduleId, stopCalls === 1 ? 'stopping' : 'stopped')
+    })
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    feishuPackument.payload = createPackument(['0.1.2', '0.1.3'])
+    await expect(manager.upgradePlugin('channel-feishu')).rejects.toMatchObject({ code: 'CHANNEL_UPGRADE_ROLLED_BACK' })
+
+    expect(warnSpy).toHaveBeenCalledWith(
+      '[ChannelManager] Plugin rollout failed for channel-feishu -> 0.1.3:',
+      expect.stringContaining('Module fs-hang stop timed out'),
+    )
+    expect(manager.getImplementation('channel-feishu')?.version).toBe('0.1.2')
+    expect(mm.statuses.get('fs-hang')).toBe('running')
   })
 })

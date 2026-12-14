@@ -46,8 +46,13 @@ describe('Cordis platform business adapter', () => {
 
 async function runChannelHostChild(
   pluginCode: string,
-  onRpcCall?: (msg: { id: string; call: { method: string } }, reply: (error: { code: string; message: string }) => void) => void,
+  onRpcCall?: (
+    msg: { id: string; call: { method: string } },
+    reply: (error: { code: string; message: string }) => void,
+    rpc: { replyResult: (value?: unknown) => void; callMethod: (id: string, method: string, params?: unknown) => void },
+  ) => void,
   timeoutMs = 3000,
+  onRpcReply?: (msg: { kind: string; id: string; value?: unknown; error?: unknown }) => void,
 ): Promise<{ code: number | null; signal: NodeJS.Signals | null; stderr: string }> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'crabot-channel-host-'))
   const pluginPath = path.join(dir, 'plugin.cjs')
@@ -64,13 +69,29 @@ async function runChannelHostChild(
   })
   let stderr = ''
   child.stderr!.on('data', chunk => { stderr += String(chunk) })
-  if (onRpcCall) {
+  if (onRpcCall || onRpcReply) {
     child.on('message', (msg: unknown) => {
-      const rpc = msg as { type?: string; kind?: string; id?: string; call?: { method: string } }
-      if (rpc?.type === 'crabot:rpc' && rpc.kind === 'call' && rpc.id && rpc.call) {
-        onRpcCall({ id: rpc.id, call: rpc.call }, error => {
-          if (child.connected) child.send({ type: 'crabot:rpc', kind: 'error', id: rpc.id, error })
-        })
+      const rpc = msg as { type?: string; kind?: string; id?: string; call?: { method: string }; value?: unknown; error?: unknown }
+      if (rpc?.type !== 'crabot:rpc' || !rpc.id) return
+      if (rpc.kind === 'call' && rpc.call && onRpcCall) {
+        onRpcCall(
+          { id: rpc.id, call: rpc.call },
+          error => {
+            if (child.connected) child.send({ type: 'crabot:rpc', kind: 'error', id: rpc.id, error })
+          },
+          {
+            replyResult: (value = {}) => {
+              if (child.connected) child.send({ type: 'crabot:rpc', kind: 'result', id: rpc.id, value })
+            },
+            callMethod: (id, method, params = {}) => {
+              if (child.connected) {
+                child.send({ type: 'crabot:rpc', kind: 'call', id, call: { target: 21099, source: 'module-manager', method, params } })
+              }
+            },
+          },
+        )
+      } else if ((rpc.kind === 'result' || rpc.kind === 'error') && onRpcReply) {
+        onRpcReply({ kind: rpc.kind, id: rpc.id, value: rpc.value, error: rpc.error })
       }
     })
   }
@@ -79,7 +100,7 @@ async function runChannelHostChild(
     const [code, signal] = await Promise.race([
       closed,
       new Promise<never>((_resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error(`channel-host hung on startup failure (stderr=${stderr})`)), timeoutMs)
+        const timer = setTimeout(() => reject(new Error(`channel-host timed out after ${timeoutMs}ms (stderr=${stderr})`)), timeoutMs)
         closed.finally(() => clearTimeout(timer))
       }),
     ])
@@ -127,5 +148,37 @@ describe('CordisChannelHost startup failure process exit', () => {
     expect(result.stderr).toContain('Cordis Channel cleanup failed:')
     expect(result.stderr).toContain('Cordis Channel startup failed:')
     expect(result.stderr).toContain('register rejected')
+  })
+
+  it('exits with code 0 after shutdown RPC even when third-party SDK handles remain refd', async () => {
+    let shutdownReply: { kind: string; id: string; value?: unknown; error?: unknown } | undefined
+    const result = await runChannelHostChild(
+      `
+        exports.createConfig = () => ({ module_id: 'leaky-sdk-fixture', module_type: 'channel', version: '0.1.0', protocol_version: '0.2.0' });
+        exports.apply = async (ctx, config) => {
+          await ctx.effect(() => {
+            setInterval(() => {}, 60000);
+            ctx.crabotChannels.set(config.module_id, {
+              methods: {},
+              getHealthDetails: async () => ({}),
+            });
+            return async () => {};
+          });
+        };
+      `,
+      ({ call }, _replyError, rpc) => {
+        if (call.method === 'register') {
+          rpc.replyResult({})
+          setTimeout(() => rpc.callMethod('stop-1', 'shutdown'), 20)
+        }
+      },
+      2000,
+      reply => {
+        if (reply.id === 'stop-1') shutdownReply = reply
+      },
+    )
+    expect(shutdownReply).toMatchObject({ kind: 'result', id: 'stop-1', value: {} })
+    expect(result.code).toBe(0)
+    expect(result.signal).toBeNull()
   })
 })

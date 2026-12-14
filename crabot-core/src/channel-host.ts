@@ -51,6 +51,9 @@ export class CordisChannelHost extends ModuleBase {
     if (status !== 'healthy' || !this.channel?.getHealthStatus) return status
     return this.channel.getHealthStatus(details)
   }
+  protected exitAfterStop(): void {
+    setTimeout(() => process.exit(0), 20)
+  }
   protected async getHealthDetails(): Promise<Record<string, unknown>> {
     if (!this.channel) throw new Error('Cordis channel has not started')
     return this.channel.getHealthDetails()
@@ -71,6 +74,7 @@ export async function startCordisChannel(): Promise<CordisChannelHost> {
   try {
     await host.start()
     await host.register(config.runtime_bearer)
+    host.exitProcessOnStop = true
     return host
   } catch (error) {
     process.removeListener('SIGINT', shutdown)

@@ -36,7 +36,7 @@ import type { OnConflict } from './backup/import/import-types.js'
 
 const DEFAULT_POLL_INTERVAL_MS = 200
 const DEFAULT_START_TIMEOUT_MS = 45_000
-const DEFAULT_STOP_TIMEOUT_MS = 15_000
+export const DEFAULT_STOP_TIMEOUT_MS = 35_000
 const DEFAULT_CATALOG_REFRESH_COOLDOWN_MS = 5 * 60_000
 const DEFAULT_UPDATE_CHECK_COOLDOWN_MS = 10 * 60_000
 
@@ -817,7 +817,11 @@ export class ChannelManager {
         restarted.push(instance.id)
       }
       return restarted
-    } catch {
+    } catch (error) {
+      console.warn(
+        `[ChannelManager] Plugin rollout failed for ${targetImpl.id} -> ${targetImpl.version}:`,
+        error instanceof Error ? error.message : String(error),
+      )
       if (!options.rollbackImpl) {
         for (const instance of touchedRunning) {
           if (!restarted.includes(instance.id)) {
