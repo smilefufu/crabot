@@ -45,6 +45,7 @@ import { createReadStream, createWriteStream } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { pipeline } from 'node:stream/promises'
+import { isDeepStrictEqual } from 'node:util'
 import yaml from 'js-yaml'
 import { buildBackupOverview } from './openclaw-import/build-overview.js'
 import { runImport, type ImportSelections } from './openclaw-import/run-import.js'
@@ -11931,6 +11932,8 @@ export class AdminModule extends ModuleBase {
       // 校验 mode/provider format 与当前发布的 translator capability；Agent 不可用 503。
       const nextImpls = body.config!.implementations as Record<string, { enabled?: boolean; connection?: { mode: string; provider_id?: string } }>
       const current = await this.workerImplementationStore.load()
+      const installation = require('../../scripts/lib/cli-location.cjs').assertSelectedCli(path.resolve(__dirname, '../..'))
+      const systemMode = require('../../scripts/lib/system-host-execution.cjs').requiresManagedSystemExecution(installation)
       const transitions: Array<{ impl: 'claude-code' | 'codex'; enabled: boolean; connection?: { mode: string; provider_id?: string; model_id?: string } }> = []
       // P6-C：把 default 指向非 builtin CLI 同样需要 Agent 校验（ready/translator）。
       const nextDefault = (body.config!.default_impl ?? current.default_impl) as string
@@ -11948,7 +11951,8 @@ export class AdminModule extends ModuleBase {
           transitions.push({ impl, enabled: true, connection: next.connection as never })
         }
       }
-      if (transitions.length > 0) {
+      // system 不会启用外部执行器；旧配置在下面的 CAS 写入时逐项核对。
+      if (!systemMode && transitions.length > 0) {
         let statuses: Array<{ impl: string; installed: boolean; version?: string; connection_capabilities?: Array<{ mode: string; provider_formats?: string[] }> }>
         try {
           const result = await this.callAgentRpc<Record<string, never>, { items: never[] }>('list_worker_implementation_status', {})
@@ -11991,11 +11995,16 @@ export class AdminModule extends ModuleBase {
           }
         }
       }
-      const updated = await this.workerImplementationStore.update(body.expected_revision, (current) => ({
-        revision: current.revision, // store 会 +1
-        default_impl: body.config!.default_impl ?? current.default_impl,
-        implementations: body.config!.implementations,
-      }) as never)
+      const updated = await this.workerImplementationStore.update(body.expected_revision, (current) => {
+        const defaultImpl = body.config!.default_impl ?? current.default_impl
+        if (systemMode && (['claude-code', 'codex'] as const).some(impl =>
+          (defaultImpl === impl && defaultImpl !== current.default_impl)
+          || !isDeepStrictEqual(nextImpls?.[impl], current.implementations[impl]),
+        )) {
+          throw new Error('系统部署只支持内置 Worker。外部执行器配置只读。')
+        }
+        return { revision: current.revision, default_impl: defaultImpl, implementations: body.config!.implementations } as never
+      })
       sendJson(res, 200, { config: updated })
     } catch (error) {
       const code = (error as { code?: unknown }).code
