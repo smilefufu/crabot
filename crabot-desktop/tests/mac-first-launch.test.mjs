@@ -39,13 +39,20 @@ test('cancel and read-only DMG do not initialize business data or publish a loca
 })
 test('default first launch creates only external data and reopen uses the same data without dialogs', mac, async t => {
   const f = fixture(t)
+  const warning = t.mock.method(console, 'warn', () => {})
   const selected = await exports.prepareMacAppData(f.options)
+  assert.equal(warning.mock.callCount(), 1)
+  const [message] = warning.mock.calls[0].arguments
+  assert.match(message, /CRABOT_MAC_VM_INITIALIZATION/)
+  assert.match(message, /管理后台「执行保护」.*核实原准备记录.*原安装入口继续/)
+  assert.match(message, /错误码.*原数据目录的位置.*支持人员/)
   assert.equal(selected, join(f.home, 'Library/Application Support/Crabot/data'))
   assert.equal(existsSync(join(selected, 'desktop-managed.json')), true)
   assert.equal(existsSync(join(selected, 'Contents')), false)
   const count = f.messages.length
   assert.equal(await exports.prepareMacAppData(f.options), selected)
   assert.equal(f.messages.length, count)
+  assert.equal(warning.mock.callCount(), 1)
   assert.equal(binding.readMacAppBinding({ home: f.home }).app_path, f.appPath)
   assert.deepEqual(f.selected, [selected, selected])
 })

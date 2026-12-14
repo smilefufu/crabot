@@ -69,6 +69,6 @@ export async function prepareInstalledMacVm({ scope, coreRoot, dataDir, installR
     return initializeMacUserVm({ scope, coreRoot, dataDir, installRoot, registrationDir, releaseId, assertCurrent }, fresh)
   } catch (error) {
     const code = typeof error?.code === 'string' && /^[A-Z0-9_]{1,64}$/.test(error.code) ? error.code : 'CRABOT_MAC_VM_INITIALIZATION'
-    console.warn(`[Crabot] 个人沙盒准备未完成（${code}）。管理后台可继续使用。请保留原数据目录，检查原安装包完整性与本机写入权限，然后从原安装入口重试。`)
+    console.warn(`[Crabot] 个人沙盒准备未完成（${code}）。请保留原数据目录，到管理后台「执行保护」查看状态。只有能核实原准备记录时，才能从原安装入口继续。若无法继续，请记下此错误码和原数据目录的位置，联系支持人员核查。`)
   }
 }
