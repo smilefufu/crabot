@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { executionInstallSteps, type ExecutionPlatformInstallRecord } from './execution-platform-install.js'
-import { prepareLinuxUserBaseAnchor } from './linux-user-execution-base-anchor.js'
+import { prepareLinuxUserBaseAnchor, readLinuxUserBaseAnchor } from './linux-user-execution-base-anchor.js'
 
 const binding = { core_id: 'a'.repeat(64), profile_sha256: 'b'.repeat(64), boot_id: '520793df-b400-4797-a920-c65f49d9545e' }
 const anchor = { pid: 42, parent: 1, owner: '0', executable: '/usr/bin/sleep', started: binding.boot_id + '\n:123',
@@ -23,6 +23,32 @@ function fixture() {
   return { file, original, driver, prepare: () => prepareLinuxUserBaseAnchor(file, () => structuredClone(original), binding, driver, () => {}) }
 }
 describe.skipIf(!process.getuid)('original personal base anchor under the platform writer', () => {
+  it('reads only a completed private receipt bound to the same original prefix, boot and operation', async () => {
+    const f = fixture()
+    const read = () => readLinuxUserBaseAnchor(f.file, () => f.original, binding, () => {})
+    expect(read()).toBeNull()
+    await f.prepare()
+    const bytes = fs.readFileSync(f.file)
+    expect(read()).toEqual(anchor)
+    f.original.steps.push({ step: 'security_policy', status: 'dispatching' })
+    expect(read()).toEqual(anchor)
+    f.original.operation_id = '154762ec-eaa1-4eac-a581-a872fa451d44'
+    expect(read).toThrow()
+    expect(fs.readFileSync(f.file)).toEqual(bytes)
+    expect(f.driver.start).toHaveBeenCalledTimes(1)
+  })
+  it('never qualifies a missing original, interrupted dispatch or changed anchor for the Root reader', async () => {
+    const f = fixture()
+    f.driver.start.mockRejectedValueOnce(new Error('unknown'))
+    await expect(f.prepare()).rejects.toThrow()
+    expect(() => readLinuxUserBaseAnchor(f.file, () => f.original, binding, () => {})).toThrow()
+    const g = fixture()
+    await g.prepare()
+    expect(() => readLinuxUserBaseAnchor(g.file, () => null, binding, () => {})).toThrow()
+    g.original.steps.push({ step: 'security_policy', status: 'completed', facts: { inode: '33' } },
+      { step: 'anchor', status: 'completed', facts: { ...anchor, pid: 99 } })
+    expect(() => readLinuxUserBaseAnchor(g.file, () => g.original, binding, () => {})).toThrow()
+  })
   it('starts once after durable intent, survives new writers and independent later backend failure', async () => {
     const f = fixture()
     expect(await f.prepare()).toEqual(anchor)

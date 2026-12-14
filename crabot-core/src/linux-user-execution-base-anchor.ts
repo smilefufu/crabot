@@ -48,21 +48,36 @@ function decode(r: LinuxUserExecutionBaseRecord): LinuxUserExecutionBaseRecord {
   return structuredClone(r)
 }
 
+function originalPrefix(current: ExecutionPlatformInstallRecord | null, binding: ExecutionInstallBinding) {
+  if (!current) return invalid()
+  const original = parseExecutionPlatformInstallRecord(current)
+  const prefix = original.steps.slice(0, linuxUserBaseSteps.length)
+  if (!isDeepStrictEqual(original.binding, binding) || prefix.length !== linuxUserBaseSteps.length
+    || prefix.some(row => row.status !== 'completed')) return invalid()
+  return { operation_id: original.operation_id, binding: original.binding,
+    prefix_sha256: createHash('sha256').update(JSON.stringify(prefix)).digest('hex'),
+    originalAnchor: original.steps.find(row => row.step === 'anchor') }
+}
+
+/** A service reader cannot create, recover or complete an anchor. An existing receipt must match the original install. */
+export function readLinuxUserBaseAnchor(file: string, readOriginal: () => ExecutionPlatformInstallRecord | null,
+  binding: ExecutionInstallBinding, assertOwner: () => void): LinuxUserBaseAnchorFacts | null {
+  const journal = new ExecutionPlatformRecordFile(file, 8192, assertOwner, decode, invalid)
+  const record = journal.read()
+  if (!record) return null
+  const { originalAnchor, ...identity } = originalPrefix(readOriginal(), binding)
+  const { version, anchor, ...saved } = record
+  if (version !== 1 || !isDeepStrictEqual(saved, identity)) return invalid()
+  if (anchor.status !== 'completed' || originalAnchor?.status === 'dispatching') return unknown()
+  if (originalAnchor && !isDeepStrictEqual(anchor.facts, originalAnchor.facts)) return invalid()
+  assertOwner()
+  return anchor.facts
+}
+
 /** The initial user-mode writer owns both journals and the fixed service start. No backend readiness follows from this receipt. */
 export async function prepareLinuxUserBaseAnchor(file: string, readOriginal: () => ExecutionPlatformInstallRecord | null,
   binding: ExecutionInstallBinding, driver: Driver, assertOwner: () => void): Promise<LinuxUserBaseAnchorFacts> {
-  const source = () => {
-    assertOwner()
-    const current = readOriginal()
-    if (!current) return invalid()
-    const original = parseExecutionPlatformInstallRecord(current)
-    const prefix = original.steps.slice(0, linuxUserBaseSteps.length)
-    if (!isDeepStrictEqual(original.binding, binding) || prefix.length !== linuxUserBaseSteps.length
-      || prefix.some(row => row.status !== 'completed')) return invalid()
-    return { operation_id: original.operation_id, binding: original.binding,
-      prefix_sha256: createHash('sha256').update(JSON.stringify(prefix)).digest('hex'),
-      originalAnchor: original.steps.find(row => row.step === 'anchor') }
-  }
+  const source = () => { assertOwner();return originalPrefix(readOriginal(), binding) }
   const { originalAnchor, ...identity } = source()
   const assertCurrent = () => {
     const { originalAnchor: currentAnchor, ...current } = source()

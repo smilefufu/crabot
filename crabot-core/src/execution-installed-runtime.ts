@@ -8,6 +8,7 @@ import { isQualifiedLinuxExecutionArchitecture, parseLinuxExecutionInstalledProf
 import { executionUnitNames, linuxExecutionControlArgument, renderLinuxExecutionUnits } from './execution-installed-units.js'
 import { recoverInstalledExecutionCatalog } from './execution-installed-catalog.js'
 import { LinuxExecutionServiceAuthority } from './execution-linux-service-authority.js'
+import type { LinuxUserBaseAnchorFacts } from './linux-user-execution-base-anchor.js'
 import { LinuxExecutionObjectCapacity } from './execution-linux-object-capacity.js'
 import { ExecutionPlatformState } from './execution-platform-state.js'
 import { PrivateExecutionJournal } from './private-execution-journal.js'
@@ -38,6 +39,7 @@ interface InstalledRuntime {
   registry: Dependencies['registry']
   uplink: { uid: number; gid: number }
   qualifyInstallation: Dependencies['qualifyInstallation']
+  personalBase?: { anchor: LinuxUserBaseAnchorFacts; qualify: Dependencies['qualifyInstallation']; backendQualified: boolean }
   assertAvailable: Dependencies['assertAvailable']
   boot?: ExecutionBootContext
 }
@@ -76,6 +78,7 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
   let stage = 'verify_platform'
   try {
     if (process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0) return invalid()
+    if (input.personalBase && (input.deployment_mode !== 'user' || input.boot)) return invalid()
     const { root, programs, native, registry } = input
     stage = 'verify_capacity_profile'
     const profileBytes = read(path.join(root, 'execution-profile.json'), 32768, false)
@@ -114,6 +117,7 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
     }
     const control = await authorities.get('control')!.claim(), anchor = await authorities.get('anchor')!.claim();assertOwner()
     if (!control || control.pid !== process.pid || !anchor) return invalid()
+    if (input.personalBase && !isDeepStrictEqual(authorities.get('anchor')!.currentResourceFacts(), input.personalBase.anchor)) return invalid()
     stage = 'verify_object_capacity'
     const capacity = new LinuxExecutionObjectCapacity(state, assertOwner)
     await capacity.verifyProtection();assertOwner()
@@ -156,6 +160,7 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
     })
     const checkBackendProtection = async (): Promise<Omit<ExecutionControlStatus, 'owner'>> => {
       assertOwner()
+      if (input.personalBase?.backendQualified === false) return { state: 'not_ready', reason_codes: ['BACKEND_UNAVAILABLE'] }
       if (!isQualifiedLinuxExecutionArchitecture(process.arch)) return { state: 'not_ready', reason_codes: ['PROFILE_UNQUALIFIED'] }
       await Promise.all(['engine', 'server', 'uplink'].map(name => authorities.get(name as LinuxExecutionPlatformServiceRole)!.claim()));assertOwner()
       if (!peer('engine') || !peer('server') || !peer('uplink')) return { state: 'not_ready', reason_codes: ['BACKEND_UNAVAILABLE'] }
@@ -218,12 +223,14 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
             profile: id => isInstalledDomainCreationProfile(id) ? profile.workload : undefined } },
         admission: profile.admission, wire: profile.wire, state_limits: profile.state_limits }, {
         native, registry, network: { anchor, backend: () => {
+          if (input.personalBase?.backendQualified === false) return null
           const engine = peer('engine'), server = peer('server'), uplink = peer('uplink')
           return engine && server && uplink ? { engine, server, uplink, ...input.uplink } : null
         } },
         qualifyControl: async () => { assertOwner();return peer('control')?.pid === process.pid && !!peer('anchor') },
         qualifyInstallation: async () => {
-          const result = await input.qualifyInstallation();assertOwner()
+          // This gate is used by the Core launcher and account provisioner. Work admission checks the backend separately.
+          const result = await (input.personalBase?.qualify ?? input.qualifyInstallation)();assertOwner()
           return result === true && read(path.join(root, 'execution-profile.json'), 32768, false).equals(profileBytes)
         },
         checkPolicy: checkBackendProtection,

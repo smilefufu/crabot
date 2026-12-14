@@ -112,6 +112,11 @@ export class LinuxExecutionServiceAuthority {
     } catch (error) { return this.unavailable(error) }
   }
 
+  currentResourceFacts(): (WorkerProcessIdentity & LinuxExecutionResourceIdentity) | null {
+    const peer = this.current()
+    return peer && this.birth ? { ...peer, ...this.birth.identity } : null
+  }
+
   private async bind(): Promise<WorkerProcessIdentity | null> {
     try {
       const d = this.definition;this.fragment()

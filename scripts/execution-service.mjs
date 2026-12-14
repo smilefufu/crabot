@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 import fs from 'node:fs'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { verifyExecutionInstallation, verifyLinuxUserExecutionBaseInstallation } from './lib/root-execution-installation.mjs'
 import product from './lib/product-runtime.cjs'
 import { executionInstallRetry } from './lib/execution-install-diagnostics.mjs'
@@ -62,22 +63,47 @@ try {
       core_id: installed.core_id, profile_sha256: createHash('sha256').update(fs.readFileSync(path.join(root, 'execution-profile.json'))).digest('hex'),
       boot_id: fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(),
     }
-    if (handoff.read()) stage = 'verify_platform_handoff'
+    const upgrading = handoff.read()
+    if (upgrading) stage = 'verify_platform_handoff'
     const install = activeExecutionPlatformInstall(first, handoff, binding)
-    const original = install.read()
+    const initial = personalBase && !upgrading ? first.read() : null
+    let personal
+    if (initial?.binding.boot_id === binding.boot_id) {
+      stage = 'verify_user_base'
+      const { linuxUserBaseFile, readLinuxUserBaseAnchor } = await import('../crabot-core/dist/linux-user-execution-base-anchor.js')
+      const readAnchor = () => readLinuxUserBaseAnchor(linuxUserBaseFile, () => first.read(), binding, assertOwner)
+      const anchor = readAnchor()
+      if (anchor) {
+        const qualify = async () => {
+          assertOwner()
+          const current = await verifyLinuxUserExecutionBaseInstallation(root)
+          assertOwner()
+          return current.core_id === installed.core_id && isDeepStrictEqual(readAnchor(), anchor)
+        }
+        let backendQualified = false
+        if (initial.phase === 'prepared') {
+          install.read()
+          try { backendQualified = await qualifyComplete() } catch { assertOwner() }
+        }
+        if (!isDeepStrictEqual(readAnchor(), anchor)) throw new Error('original personal base changed')
+        personal = { anchor, qualify, backendQualified }
+      }
+    }
+    stage = upgrading ? 'verify_platform_handoff' : 'verify_first_install'
+    const original = personal ? initial : install.read()
     let boot
     if (original.binding.boot_id !== binding.boot_id) {
       stage = 'verify_boot_recovery'
       boot = assertExecutionBootPrepared(install, new ExecutionPlatformBootJournal(executionBootRecoveryFile, assertOwner), binding)
     }
-    if (personalBase) {
-      // The existing installed graph includes backend execution, so base integrity alone cannot qualify it.
+    if (personalBase && !personal) {
+      // Older complete installations and previous-boot handoffs still use the full original proof.
       stage = 'verify_backend_material'
       if (!await qualifyComplete()) throw new Error('unverified backend installation')
     }
     stage = 'recover_original_platform'
     return createInstalledLinuxExecutionServices({ root, core_id: installed.core_id, deployment_mode: installed.deployment_mode,
-      programs: installed.programs, python, native, registry, uplink, boot,
+      programs: installed.programs, python, native, registry, uplink, boot, personalBase: personal,
       qualifyInstallation: qualifyComplete,
       assertAvailable,
     }, generation, assertOwner)
@@ -119,6 +145,7 @@ try {
     verify_boot_recovery: '检查 crabot-execution-boot.service 及本次开机的恢复记录。修复可确认的前提后通过固定 boot unit 复验，保留原设施和账本。',
     verify_platform: '检查 Linux real/effective root 与固定受管入口。',
     verify_user_registration: '检查 /var/lib/crabot-user-sandbox 的原 Root 目录、本机机器标识与本人 installation.json，保留原登记、账本和成果；不要另建空记录代替损坏登记。',
+    verify_user_base: '请管理员核对原个人准备记录、user-base.json 和原网络服务的实际身份及限额，在原安装执行修复。此前未核实的工作继续保留。',
     verify_backend_material: '启动底座已核验，现有执行后端仍须核对完整匹配发行；检查 .execution-runtime、.execution-images 及固定程序，保留原账和未确认工作。',
     verify_capacity_profile: '检查当前完整发行的 execution-profile.json、架构及预算覆盖，使用匹配完整安装包修复。',
     read_original_platform_identity: '检查 /var/lib/crabot-execution 内原 object-capacity.json、platform-key.json 和 uplink-account.json 的身份与私有权限；不重建原凭据。',

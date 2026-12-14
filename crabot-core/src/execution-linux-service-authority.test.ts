@@ -63,11 +63,14 @@ describe('fixed platform service original identity source',()=>{
   it('binds the exact loaded command and returns a copy while rechecking original kernel facts',async()=>{
     const f=fixture(),peer=await f.service.claim();expect(peer).toEqual(f.peer);expect(execFile).toHaveBeenCalledTimes(4)
     Object.assign(peer!,{started:'caller edit'});expect(f.service.current()).toEqual(f.peer);expect(execFile).toHaveBeenCalledTimes(4)
+    expect(f.service.currentResourceFacts()).toEqual({ ...f.peer, boot_id:f.definition.parent_identity.boot_id,
+      cgroup_inode:'102', invocation_id:f.manager.InvocationID })
     expect(f.descriptors.size).toBe(0)
     expect(vi.mocked(execFile).mock.calls.every(([,args,options])=>args?.includes('--system')&&(options as any).timeout===5000)).toBe(true)
   })
   it('does not adopt a replacement process or unit under the same name after binding',async()=>{
     const f=fixture();await f.service.claim();f.peer.started='replacement'
+    expect(f.service.currentResourceFacts()).toBeNull()
     expect(await f.service.claim()).toBeNull();expect(f.service.current()).toBeNull();expect(f.service.lastFailure).toBe('PROCESS_CHANGED')
     expect(execFile).toHaveBeenCalledTimes(4)
   })

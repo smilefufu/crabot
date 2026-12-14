@@ -20,7 +20,7 @@ async function run(t, scenario, personalBase = false) {
   write('scripts/lib/root-execution-installation.mjs', prefix + `let n=0;
     const installed=()=>({core_id:'a'.repeat(64),programs:{node:process.execPath,controller:root+'/fixed-controller',core:root+'/fixed-core',helper:root+'/fixed-helper'}});
     export const verifyExecutionInstallation=async()=>{mark('full-qualification');
-      if(process.env.SCENARIO==='backend-broken')throw Error('backend material absent');
+      if(['backend-broken','damaged-backend'].includes(process.env.SCENARIO))throw Error('backend material absent');
       n++;return {...installed(),deployment_mode:process.env.SCENARIO==='system'||process.env.SCENARIO==='changed'&&n>1?'system':'user'};
     };
     export const verifyLinuxUserExecutionBaseInstallation=async()=>{mark('base-qualification');
@@ -39,8 +39,13 @@ async function run(t, scenario, personalBase = false) {
     read(){return [{uid:1001}]}verifyAccount(){mark('personal-account')}
   }`)
   write('crabot-core/dist/execution-platform-install.js', `export const executionInstallFile='fixed';export class ExecutionPlatformInstallJournal{
-    read(){return {binding:{boot_id:'b0000000-0000-4000-8000-000000000001'}}}
+    read(){return {phase:process.env.SCENARIO==='prefix-only'?'preparing':'prepared',binding:{boot_id:'b0000000-0000-4000-8000-000000000001'}}}
   }`)
+  write('crabot-core/dist/linux-user-execution-base-anchor.js', prefix + `export const linuxUserBaseFile='private-base';
+    export const readLinuxUserBaseAnchor=(_file,original)=>{mark('original-base-receipt');original();
+      if(process.env.SCENARIO==='wrong-original')throw Error('fixture changed original');
+      return ['prefix-only','qualified-base','damaged-backend'].includes(process.env.SCENARIO)?{pid:42}:null};
+  `)
   write('crabot-core/dist/execution-platform-upgrade.js', 'export const executionPlatformUpgradeFile="fixed";export class ExecutionPlatformUpgradeJournal{read(){return null}};export const activeExecutionPlatformInstall=first=>{if(process.env.SCENARIO==="unprepared")throw Error("not prepared");return first}')
   write('crabot-core/dist/execution-platform-boot.js', 'export const executionBootRecoveryFile="fixed";export class ExecutionPlatformBootJournal{};export const assertExecutionBootPrepared=()=>{throw new Error("unexpected boot")};')
   write('crabot-core/dist/execution-service-listener.js', prefix + `export const listenExecutionServices=async(native,factory)=>{
@@ -49,7 +54,12 @@ async function run(t, scenario, personalBase = false) {
   }`)
   write('crabot-core/dist/execution-installed-runtime.js', prefix + `export const createInstalledLinuxExecutionServices=async input=>{
     const account=input.registry.read()[0];await input.assertAvailable({owner:'0'},account.uid,'start_core');
-    const qualified=await input.qualifyInstallation();mark('graph:'+input.deployment_mode+':'+qualified);
+    if(input.personalBase){
+      mark('personal-anchor:'+input.personalBase.anchor.pid);mark('backend-available:'+input.personalBase.backendQualified);
+      mark('management-core:'+await input.personalBase.qualify());
+    }else{
+      const qualified=await input.qualifyInstallation();mark('graph:'+input.deployment_mode+':'+qualified);
+    }
     return {};
   }`)
   let stdout = '', stderr = '', signalled = false
@@ -124,4 +134,20 @@ test('personal base qualification does not bypass the original platform preparat
   const r = await run(t, 'unprepared', true); assert.equal(r.code, 1)
   assert.match(r.stderr, /verify_first_install/); assert.ok(r.events.includes('base-qualification'))
   assert.ok(!r.events.some(value => value.startsWith('graph:')))
+})
+
+for (const [scenario, permitted] of [['prefix-only', false], ['damaged-backend', false], ['qualified-base', true]]) {
+  test('personal management verifies its own base when ' + scenario, async t => {
+    const r = await run(t, scenario, true); assert.equal(r.code, 0, r.stderr)
+    assert.ok(r.events.includes('personal-anchor:42'))
+    assert.ok(r.events.includes('management-core:true'))
+    assert.ok(r.events.includes('backend-available:' + permitted))
+    assert.equal(r.events.includes('full-qualification'), scenario !== 'prefix-only')
+    assert.ok(r.events.includes('closed'))
+  })
+}
+test('mismatched original base receipt cannot fall back to the full backend', async t => {
+  const r = await run(t, 'wrong-original', true); assert.equal(r.code, 1)
+  assert.match(r.stderr, /verify_user_base/)
+  assert.ok(!r.events.includes('full-qualification'));assert.ok(!r.events.includes('closed'))
 })
