@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { TmuxDriver } from '../../src/workers/tmux/driver.js'
@@ -8,6 +8,7 @@ import * as protection from '../../src/engine/execution-protection.js'
 import { ClaudeCodeAdapter } from '../../src/workers/claude-code/adapter.js'
 import { CodexWorkerAdapter } from '../../src/workers/codex/adapter.js'
 import { CodexAppServerClient } from '../../src/workers/codex/app-server-client.js'
+import { verifyNativeBinding } from '../../src/workers/provision/native-runtime.js'
 import { executionAdmission } from '../../src/workers/execution-policy.js'
 import { BUILTIN_WORKER_PERMISSIONS } from '../../src/workers/builtin/runtime.js'
 
@@ -18,6 +19,20 @@ const caps = { skills: [], mcp_servers: [] }
 afterEach(() => vi.restoreAllMocks())
 
 describe('native Worker execution protection', () => {
+  it('refuses to provision a bound Codex project when its private runtime is missing', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'codex-bound-profile-'))
+    try {
+      const project = join(dir, 'project'), source = join(dir, 'source')
+      await mkdir(project); await mkdir(source)
+      const adapter = new CodexWorkerAdapter({ dataDir: join(dir, 'data'), codexHomeSource: source })
+      const bound = { root: project, workspace_id: 'default' }
+      await expect(adapter.provision(bound, caps)).rejects.toThrow(/私有运行目录/)
+      expect(await readdir(project)).toEqual([])
+      await expect(verifyNativeBinding({ root: project }, bound)).rejects.toThrow()
+      await expect(verifyNativeBinding({ root: project }, { root: project })).resolves.toBeUndefined()
+    } finally { await rm(dir, { recursive: true, force: true }) }
+  })
+
   it.skipIf(process.platform !== 'darwin')('shows the Mac App resource restriction while its sealed host carrier stays unavailable', () => {
     const app = require('../../../scripts/lib/mac-app-binding.cjs')
     const host = require('../../../scripts/lib/system-host-execution.cjs')
