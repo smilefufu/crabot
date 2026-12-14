@@ -7,6 +7,8 @@ import importlib.util
 import json
 import os
 import sys
+import subprocess
+from unittest.mock import patch
 import tempfile
 import unittest
 from pathlib import Path
@@ -128,6 +130,31 @@ class OriginalTerminal(unittest.TestCase):
         self.assertFalse(G.original_ready({'running':True,'modules':None}))
         modules[0] = {'module_id':'admin-web','status':'starting'}
         self.assertFalse(G.original_ready({'running':True,'modules':modules}))
+
+    def test_owner_umask_applies_after_login_before_the_unchanged_original_command(self):
+        with patch.object(G.pwd,'getpwnam') as lookup:
+            lookup.return_value.pw_uid=G.ACCOUNTS[G.A]
+            args=G.owner(G.A,'/bin/sh','-c','umask; printf "%s" "$1"','command','space retained')
+        sudo_end=args.index('--')
+        self.assertEqual(args[:sudo_end],['/usr/bin/sudo','-n','-H','-u',G.A])
+        original_mask=os.umask(0o002)
+        try:
+            out=subprocess.check_output(args[sudo_end+1:],text=True)
+        finally:
+            os.umask(original_mask)
+        mask,argv=out.splitlines()
+        self.assertEqual(int(mask,8),0o077)
+        self.assertEqual(argv,'space retained')
+
+    def test_only_original_account_booleans_and_named_probe_stages_are_public(self):
+        out=R.safe_failure({'step':'official_conversion_installer_prompt',
+          'owner_checks':{G.A:{'manifest_bounded':True,'manifest_owner':False,
+                               'account_identity':'private-value','account_note':'private-value'},
+                          'private-value':{'manifest_owner':True}},
+          'owner_probe':{G.A:'manifest',G.B:'private-value','private-value':'unavailable'}})
+        self.assertEqual(out['owner_checks'],{G.A:{'manifest_owner':False,'manifest_bounded':True}})
+        self.assertEqual(out['owner_probe'],{G.A:'manifest'})
+        self.assertNotIn('private-value',json.dumps(out))
 
     def test_normal_owner_confirmation_has_a_real_controlling_terminal(self):
         command = ('import os,sys; t=os.open("/dev/tty",os.O_RDWR); '

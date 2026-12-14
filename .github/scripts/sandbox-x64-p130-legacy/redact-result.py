@@ -40,6 +40,16 @@ def safe_failure(value):
     if matches(value.get('code'),r'CRABOT_[A-Z0-9_]{1,75}'):done['code']=value['code']
     for key in ('installed_candidate_selected','maintenance_record_present'):
         if type(value.get(key)) is bool: done[key]=value[key]
+    owners=value.get('owner_checks')
+    if isinstance(owners,dict):
+        keys=('account_identity','directory_owner','directory_write_protected','manifest_owner','manifest_write_protected',
+              'manifest_single_regular','manifest_bounded','manifest_binding')
+        done['owner_checks']={name:{k:owners[name][k] for k in keys if type(owners[name].get(k)) is bool}
+                              for name in ('cqp100-a','cqp100-b') if isinstance(owners.get(name),dict)}
+    probe=value.get('owner_probe')
+    if isinstance(probe,dict):
+        allowed=('shared_fingerprint','manifest','account','runtime','observed_running','observed_stopped','other_original_state','unavailable')
+        done['owner_probe']={name:probe[name] for name in ('cqp100-a','cqp100-b') if probe.get(name) in allowed}
     if value.get('terminal_ending') in ('pty_eio','eof','process_exit'):
         done['terminal_ending']=value['terminal_ending']
     if type(value.get('exit')) is int and -255 <= value['exit'] <= 255: done['exit']=value['exit']

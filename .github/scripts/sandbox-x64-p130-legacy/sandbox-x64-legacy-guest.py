@@ -186,7 +186,10 @@ def old_install():
 
 def owner(name, *args):
     require(name in ACCOUNTS and pwd.getpwnam(name).pw_uid == ACCOUNTS[name], 'original fixture owner')
-    return ['/usr/bin/sudo', '-n', '-H', '-u', name, '--', *map(str,args)]
+    # Historical init creates its own manifest and directories with the caller's umask.
+    # Apply the private mask after sudo/PAM establishes the original employee, before any file is created.
+    return ['/usr/bin/sudo', '-n', '-H', '-u', name, '--', '/bin/sh', '-c',
+            'umask 077; exec "$@"', 'original-fixture-owner', *map(str,args)]
 
 class TerminalEnded(RuntimeError):
     def __init__(self, proc, ending):
@@ -256,6 +259,78 @@ def status_owner(name, off):
     raw = run(*command)
     return json.loads(raw[raw.index('{'):])
 
+OWNER_FACTS = ('account_identity','directory_owner','directory_write_protected','manifest_owner','manifest_write_protected',
+               'manifest_single_regular','manifest_bounded','manifest_binding')
+OWNER_EVIDENCE = {}
+
+def original_account_facts(name, off):
+    account = pwd.getpwnam(name)
+    # Exactly the fixture owner reads its own bounded manifest. Only fixed booleans leave this process.
+    script = r'''
+import json,os,pathlib,pwd,stat,sys
+user,uid,gid,home,offset=sys.argv[1:]
+uid,gid,offset=map(int,(uid,gid,offset))
+a=pwd.getpwuid(os.getuid())
+directory=pathlib.Path(home,'.crabot'); manifest=directory/'instance.json'
+parent=directory.lstat(); f=manifest.lstat()
+regular=stat.S_ISREG(f.st_mode) and f.st_nlink==1
+bounded=regular and f.st_size<=65536
+value={}
+if bounded:
+ fd=os.open(manifest,os.O_RDONLY|os.O_NOFOLLOW)
+ try:
+  opened=os.fstat(fd)
+  if (opened.st_dev,opened.st_ino,opened.st_size,opened.st_ctime_ns)==(f.st_dev,f.st_ino,f.st_size,f.st_ctime_ns):
+   value=json.loads(os.read(fd,65537))
+ finally: os.close(fd)
+print(json.dumps(dict(
+ account_identity=os.getuid()==uid and os.getgid()==gid and a.pw_name==user and a.pw_dir==home,
+ directory_owner=stat.S_ISDIR(parent.st_mode) and parent.st_uid==uid,
+ directory_write_protected=parent.st_mode&0o022==0,
+ manifest_owner=f.st_uid==uid,manifest_write_protected=f.st_mode&0o022==0,
+ manifest_single_regular=regular,manifest_bounded=bounded,
+ manifest_binding=value.get('mode')=='system' and value.get('port_offset')==offset and value.get('crabot_home')=='/opt/crabot')))
+'''
+    result = json.loads(run(*owner(name, '/usr/bin/python3', '-I', '-B', '-c', script, name, account.pw_uid,
+                                   account.pw_gid, account.pw_dir, off)))
+    require(set(result)==set(OWNER_FACTS) and all(type(value) is bool for value in result.values()), 'original account evidence')
+    return result
+
+def diagnose_original_account(bindings):
+    # Use exactly the selected candidate, shared code and original UID. No stop, provision, approval or migration.
+    core = NEW / 'releases' / SEAL
+    node = core / '.product-runtime/node/bin/node'
+    source = (core / 'scripts/lib/legacy-system-release.mjs').as_uri()
+    account_mod = (core / 'scripts/lib/legacy-system-account.mjs').as_uri()
+    runtime = (core / 'scripts/lib/legacy-system-runtime.mjs').as_uri()
+    same = "const {discoverLegacySystemRelease}=await import(process.argv[1]);const release=await discoverLegacySystemRelease({root:'/opt/crabot'});"
+    signature = run(node, '--input-type=module', '-e', same + 'console.log(release.code_fingerprint)', source, timeout=16)
+    require(re.fullmatch('[0-9a-f]{64}',signature) is not None, 'shared code observation')
+    observer = same + """
+const [file, runtime, name, uid, gid, home, off, expected]=process.argv.slice(2);
+const account={user:name,uid:Number(uid),gid:Number(gid),home},ctx={account,release,port_offset_hint:Number(off)};
+let at='shared_fingerprint';
+try {
+ if(release.code_fingerprint!==expected)throw Error();
+ const {readLegacySystemManifest,discoverLegacySystemAccount}=await import(file);
+ at='manifest'; readLegacySystemManifest(account);
+ at='account'; await discoverLegacySystemAccount(ctx);
+ at='runtime'; const observed=await (await import(runtime)).discoverLegacySystemDeployment(ctx);
+ console.log(observed.runtime_state==='running'?'observed_running':observed.runtime_state==='stopped'?'observed_stopped':'other_original_state');
+} catch(e) { console.log(at); }
+"""
+    results={}
+    for name in ACCOUNTS:
+        a = pwd.getpwnam(name)
+        try:
+            value=run(*owner(name,node,'--input-type=module','-e',observer,source,account_mod,runtime,
+                             name,a.pw_uid,a.pw_gid,a.pw_dir,bindings[name]['port_offset'],signature),timeout=16)
+            results[name]=value if value in ('shared_fingerprint','manifest','account','runtime','observed_running',
+                                             'observed_stopped','other_original_state') else 'unavailable'
+        except (OSError,subprocess.SubprocessError,ValueError):
+            results[name]='unavailable'
+    return results
+
 def original_ready(status):
     modules = status.get('modules')
     if status.get('running') is not True or not isinstance(modules, list): return False
@@ -273,6 +348,8 @@ def old_pair():
         require(manifest['mode'] == 'system' and manifest['crabot_home'] == str(OLD)
                 and data == Path('/home', name, '.crabot', 'data-' + str(off)) and data.stat().st_uid == uid,
                 'old owner data binding')
+        OWNER_EVIDENCE[name] = original_account_facts(name, off)
+        require(all(OWNER_EVIDENCE[name].values()), 'original employee manifest is not eligible')
         login = LAB / name
         login.mkdir(mode=0o700)
         password = secrets.token_urlsafe(30).encode()
@@ -293,7 +370,10 @@ def old_pair():
     run(*owner(A, '/usr/bin/env', 'CRABOT_PORT_OFFSET=' + str(bindings[A]['port_offset']), PUBLIC, 'start', '-d'), timeout=150)
     wait(lambda: original_ready(status_owner(A, bindings[A]['port_offset'])), 'old A original modules', 180)
     require(status_owner(B, bindings[B]['port_offset'])['running'] is False, 'old B remained stopped')
-    save('old-registered-pair', {'bindings': bindings, 'running': [A], 'stopped': [B], 'external_worker_exercised': False})
+    for name, binding in bindings.items():
+        OWNER_EVIDENCE[name] = original_account_facts(name, binding['port_offset'])
+        require(all(OWNER_EVIDENCE[name].values()), 'original employee manifest changed before conversion')
+    save('old-registered-pair', {'owner_checks': OWNER_EVIDENCE, 'bindings': bindings, 'running': [A], 'stopped': [B], 'external_worker_exercised': False})
     return bindings
 
 def conversion_plan(job, bindings):
@@ -509,6 +589,8 @@ def main():
         if STEP in ('official_conversion_installer_prompt','official_conversion_after_confirmation'):
             summary['installed_candidate_selected'] = (NEW / 'current-core').is_file() and (NEW / 'current-core').read_text().strip() == SEAL
             summary['maintenance_record_present'] = path.is_file()
+        if OWNER_EVIDENCE:
+            summary['owner_checks'] = OWNER_EVIDENCE
         if isinstance(exc, TerminalEnded):
             summary['terminal_ending'] = exc.ending
             if exc.exit is not None: summary['exit'] = exc.exit
@@ -544,6 +626,12 @@ def main():
             err = exc.stderr or ''
             if isinstance(err, bytes): err = err.decode(errors='replace')
             clues.update(key for key,text in known.items() if text.lower() in err.lower())
+        if (STEP == 'official_conversion_installer_prompt' and 'legacy_owner' in clues and
+                summary.get('installed_candidate_selected') and not summary.get('maintenance_record_present')):
+            try:
+                summary['owner_probe']=diagnose_original_account(read(HERE / 'old-registered-pair.json')['bindings'])
+            except (OSError,ValueError,KeyError,subprocess.SubprocessError):
+                summary['owner_probe']={}
         if clues: summary['clues'] = sorted(clues)
         if isinstance(exc, subprocess.CalledProcessError):
             summary['exit'] = exc.returncode
