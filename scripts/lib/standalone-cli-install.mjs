@@ -46,7 +46,7 @@ async function initializeBinding(dataDir, installRoot) {
 }
 
 async function checkData(dataDir, installRoot, selected) {
-  if (!await present(dataDir)) return
+  if (!await present(dataDir)) return true
   if (management.readDesktopManagement(dataDir)) fail('此实例由桌面管理，请从桌面安装 crabot 命令；不会复制另一套运行环境。')
   const instance = inspectInstance(dataDir)
   if (instance.state !== 'stopped') fail('实例尚未停止，请先使用已有 crabot stop，再重新安装。')
@@ -65,6 +65,7 @@ async function checkData(dataDir, installRoot, selected) {
     try { lock = JSON.parse(await fs.readFile(file, 'utf8')) } catch {}
     if (!lock?.owner || typeof lock.token !== 'string') fail('发现旧版操作锁，请保留旧安装并先完成迁移。')
   }
+  return !ownData
 }
 
 export async function installStandaloneCli({ sourceRoot, installRoot, dataDir, scope = 'user', version }) {
@@ -82,7 +83,7 @@ export async function installStandaloneCli({ sourceRoot, installRoot, dataDir, s
     dataDir = path.resolve(dataDir)
     await checkData(dataDir, canonicalRoot(installRoot), selected)
   }
-  let lock, macVm, freshMacVm = false
+  let lock, macVm, freshMacVm = false, linuxWorkspace
   try {
     const prepared = await prepareCliPayload({ sourceRoot, installRoot, scope, version, repair: scope === 'user', dataDir,
       beforeWrite: async () => {
@@ -91,13 +92,27 @@ export async function installStandaloneCli({ sourceRoot, installRoot, dataDir, s
         dataDir = binding ? management.requireExistingDataRoot(dataDir) : management.ensurePrivateDataRoot(dataDir)
         lock = await acquireCliLock(dataDir, 'install-standalone-cli')
         assertVersionMaintenanceAllowsStart(dataDir)
-        await checkData(dataDir, canonicalRoot(installRoot), selected)
+        const newData = await checkData(dataDir, canonicalRoot(installRoot), selected)
+        if (process.platform === 'linux' && !selected && process.getuid() > 0 && process.geteuid() === process.getuid()) {
+          linuxWorkspace = newData && !await present(path.join(installRoot, 'cli-installation.json')) ? 'create' : 'verify'
+        }
         if (process.platform === 'darwin') {
           macVm = await import('./macos-vm-installation.mjs')
           freshMacVm = !selected && !await present(path.join(installRoot, 'cli-installation.json')) && macVm.freshMacVmCli(installRoot, dataDir)
         }
       } })
     if (scope === 'user') await initializeBinding(dataDir, prepared.installRoot)
+    if (linuxWorkspace) {
+      const { WorkspaceCatalog } = await import('../../crabot-shared/dist/workspace-catalog.js')
+      const catalog = new WorkspaceCatalog({ dataRoot: dataDir, files: identity,
+        storageRoot: linuxWorkspace === 'create' ? process.env.WORKER_WORKSPACES_DIR || undefined : undefined })
+      if (linuxWorkspace === 'create') await catalog.initialize()
+      const workspace = await catalog.get('default').catch(error => {
+        if (error.code !== 'WORKSPACE_NOT_FOUND' && error.code !== 'WORKSPACE_STATE_INVALID') throw error
+        throw Object.assign(new Error('请从原安装或备份恢复原工作区登记，核对默认目录后用原安装包重试。', { cause: error }), { code: error.code })
+      })
+      management.requireExistingDataRoot(workspace.root, { label: '已登记的默认工作区' })
+    }
     await selectCliPayload(prepared, { dataDir, expected: selected })
     if (macVm) await macVm.prepareInstalledMacVm({ scope, coreRoot: prepared.coreRoot, dataDir, installRoot: prepared.installRoot,
       lock, fresh: freshMacVm, verifiedCliId: prepared.id })
