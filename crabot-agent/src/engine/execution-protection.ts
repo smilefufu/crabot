@@ -12,6 +12,11 @@ export function requiresManagedSystemExecution(): boolean {
   return require('../../../scripts/lib/system-host-execution.cjs').requiresManagedSystemExecution(assertSelectedCli(coreRoot))
 }
 
+export function installedPersonalExecutionPlatform(): NodeJS.Platform | undefined {
+  const { selectedHostInstallation } = require('../../../scripts/lib/system-host-execution.cjs')
+  if (selectedHostInstallation(coreRoot)) return process.platform
+}
+
 /** Local refusal; never a Provider outage or a reason for lossy context recovery. */
 export class ExecutionProtectionError extends RpcError {
   readonly cause: unknown

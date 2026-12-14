@@ -1,9 +1,9 @@
 import { beforeEach, expect, test, vi } from 'vitest'
 import type { ResolvedPermissions } from '../../src/types.js'
 import { executionAdmission, assertExecutionPolicy } from '../../src/workers/execution-policy.js'
-import { assertHostExecutionAllowed, requiresManagedSystemExecution } from '../../src/engine/execution-protection.js'
+import { assertHostExecutionAllowed, installedPersonalExecutionPlatform, requiresManagedSystemExecution } from '../../src/engine/execution-protection.js'
 
-vi.mock('../../src/engine/execution-protection.js', () => ({ assertHostExecutionAllowed: vi.fn(), requiresManagedSystemExecution: vi.fn() }))
+vi.mock('../../src/engine/execution-protection.js', () => ({ assertHostExecutionAllowed: vi.fn(), installedPersonalExecutionPlatform: vi.fn(), requiresManagedSystemExecution: vi.fn() }))
 const permissions = { storage: { scope: 'all', access: 'readwrite' }, tool_access: { file_io: true, shell: true } } as unknown as ResolvedPermissions
 beforeEach(() => { vi.resetAllMocks();vi.mocked(requiresManagedSystemExecution).mockReturnValue(true) })
 
@@ -29,4 +29,15 @@ test('user still checks the original host permission gate; this does not activat
   vi.mocked(requiresManagedSystemExecution).mockReturnValue(false)
   vi.mocked(assertHostExecutionAllowed).mockImplementation(() => { throw Error('unprepared user protection') })
   expect(executionAdmission('codex', permissions).status).toBe('blocked');expect(assertHostExecutionAllowed).toHaveBeenCalledOnce()
+})
+
+test.each(['linux', 'darwin', 'win32'] as const)('an installed %s personal instance refuses an external host carrier before checking ordinary host access', platform => {
+  vi.mocked(requiresManagedSystemExecution).mockReturnValue(false)
+  vi.mocked(installedPersonalExecutionPlatform).mockReturnValue(platform)
+  for (const impl of ['codex', 'claude-code'] as const) {
+    expect(executionAdmission(impl, permissions)).toMatchObject({ status: 'blocked', reasons: [expect.stringContaining('子进程')] })
+    expect(() => assertExecutionPolicy(impl, permissions, true)).toThrow(/EXECUTION_POLICY_UNSUPPORTED/)
+  }
+  expect(executionAdmission('builtin', permissions)).toEqual({ status: 'allowed', reasons: [] })
+  expect(assertHostExecutionAllowed).not.toHaveBeenCalled()
 })

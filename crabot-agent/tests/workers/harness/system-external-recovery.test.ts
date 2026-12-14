@@ -127,12 +127,14 @@ describe.each(['codex', 'claude-code'] as const)('system legacy %s', impl => {
     expect(adapter.kill).not.toHaveBeenCalled()
   })
 
-  it('keeps exact original stop and verification available', async () => {
+  it('stops only the original handle and retains an unknown exit when only the adapter has stopped', async () => {
     const { harness, ledger, adapter, handle } = await fixture(impl)
-    expect(await harness.requestWorkerStop(workerId)).toMatchObject({ status: 'succeeded', incarnation_id: handle.incarnation_id })
+    expect(await harness.requestWorkerStop(workerId)).toMatchObject({ status: 'unknown', incarnation_id: handle.incarnation_id })
     expect(adapter.kill).toHaveBeenCalledWith(handle)
-    expect(adapter.state).toHaveBeenCalledWith(handle)
-    expect((await ledger.findWorker(workerId))!.worker.task.status).toBe('closed')
+    expect(adapter.state).not.toHaveBeenCalled()
+    const { task, incarnations } = (await ledger.findWorker(workerId))!.worker
+    expect(task).toMatchObject({ status: 'halted', halt: { stop_unverified: true } })
+    expect(incarnations[0]).toMatchObject({ incarnation_id: handle.incarnation_id, state: 'idle' })
     expect(adapter.spawn).not.toHaveBeenCalled()
     expect(adapter.resume).not.toHaveBeenCalled()
   })
@@ -164,4 +166,21 @@ it.each(['builtin', 'codex'] as const)('retains startup reconciliation for %s in
   if (impl === 'codex') vi.mocked(protection.requiresManagedSystemExecution).mockReturnValue(false)
   expect(await harness.reconcileOnStartup()).toEqual({ revived: [workerId], failed: [], unchanged: [] })
   expect(adapter.state).toHaveBeenCalledOnce()
+})
+
+it('keeps unqualified personal workers out of recovery and points their owner to the instance after an unverified stop', async () => {
+  vi.mocked(protection.requiresManagedSystemExecution).mockReturnValue(false)
+  vi.spyOn(protection, 'installedPersonalExecutionPlatform').mockReturnValue('darwin')
+  const { harness, ledger, adapter, handle } = await fixture('codex')
+  expect(await harness.reconcileOnStartup()).toMatchObject({ revived: [], unchanged: [workerId] })
+  const result = await harness.sendToWorker(workerId, 'continue', { managerKey })
+  expect(result).toMatchObject({ status: 'failed', certainty: 'not_delivered', reason: expect.stringContaining('macOS') })
+  expect(await harness.requestWorkerStop(workerId)).toMatchObject({
+    status: 'unknown', incarnation_id: handle.incarnation_id, detail: expect.stringContaining('管理后台'),
+  })
+  expect(adapter.kill).toHaveBeenCalledWith(handle)
+  expect(adapter.state).not.toHaveBeenCalled()
+  expect(adapter.resume).not.toHaveBeenCalled()
+  expect(adapter.sendInput).not.toHaveBeenCalled()
+  expect((await ledger.findWorker(workerId))!.worker.task.halt?.stop_unverified).toBe(true)
 })

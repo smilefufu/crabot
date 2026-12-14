@@ -7035,7 +7035,7 @@ export class WorkerHarness {
       && (item.incarnation_id === operation.incarnation_id || item.forked_from !== undefined)
       && externalExecutionRestriction(item.impl))) {
       return this.settleControlOperation(current, 'unknown',
-        '原外部执行整树退出尚未核实；适配器退出不能作为原 Root 工作域证明。请管理员核对原域退出和额度归还；旧无保护首次接入须沿原转换作业完成开机换代，未自动恢复或重做任务。')
+        '尚未确认原外部 Worker 及全部子进程都已退出。请在管理后台查看执行保护状态。系统部署请管理员核对原工作域退出和额度归还，旧版首次接入保护时继续原转换作业。')
     }
     // `cancelAfterVerifiedStop` / `supersedeAfterVerifiedStop` writes ledger truth before the
     // operation becomes succeeded, so restart reconciliation can complete either boundary.
