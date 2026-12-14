@@ -27,6 +27,19 @@ export async function submitSystemOperation(plan, { root, store, recoveryId, log
   await run('/usr/bin/systemd-run', ['--quiet', '--unit=' + unit, '--service-type=exec',
     '--property=WorkingDirectory=/', '--property=Restart=no', '--property=TasksAccounting=yes', node, job, plan.id, ...(recoveryId ? [recoveryId] : [])], options)
   log('已提交作业 ' + plan.id + '；SSH断开后继续，可运行sudo crabot system status查看。')
+  const coordinatorStopped = async () => {
+    let state
+    try {
+      state = await run('/usr/bin/systemctl', ['show', unit, '--property=ActiveState', '--value'], options)
+    } catch (error) {
+      if (error instanceof Error) {
+        error.message = '无法从 systemd 查询作业 ' + plan.id + ' 的进度，作业仍可能在运行。'
+          + '请运行 sudo crabot system status，按此编号核对作业结果和各实例状态。确认前不要重复提交。'
+      }
+      throw error
+    }
+    return ['failed', 'inactive'].includes(state.stdout.trim())
+  }
   const displayed = new Map()
   let lastStage
   for (;;) {
@@ -52,8 +65,7 @@ export async function submitSystemOperation(plan, { root, store, recoveryId, log
       catch (error) {
         if (error.code !== 'CRABOT_SYSTEM_JOURNAL_FAILED') throw error
         // The coordinator publishes the private result before the public fence.
-        const state = await run('/usr/bin/systemctl', ['show', unit, '--property=ActiveState', '--value'], options)
-        if (!['failed', 'inactive'].includes(state.stdout.trim())) {
+        if (!await coordinatorStopped()) {
           await new Promise(resolve => setTimeout(resolve, 500)); continue
         }
         completed = store.completion(plan.id)
@@ -62,8 +74,7 @@ export async function submitSystemOperation(plan, { root, store, recoveryId, log
       if (progress.error) log(progress.error.message)
       return completed.exit_code ?? 1
     }
-    const state = await run('/usr/bin/systemctl', ['show', unit, '--property=ActiveState', '--value'], options)
-    if (['failed', 'inactive'].includes(state.stdout.trim())) throw systemError('协调作业已停止，结果需要核对；维护记录保留，请运行system status，不自动重试。', 'CRABOT_SYSTEM_OPERATION_INTERRUPTED')
+    if (await coordinatorStopped()) throw systemError('协调作业已停止，结果需要核对；维护记录保留，请运行system status，不自动重试。', 'CRABOT_SYSTEM_OPERATION_INTERRUPTED')
     await new Promise(resolve => setTimeout(resolve, 500))
   }
 }

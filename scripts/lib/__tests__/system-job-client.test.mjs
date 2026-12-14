@@ -54,3 +54,38 @@ test('interrupted completion remains a failure after its journal publication fin
   assert.equal(await submitSystemOperation(f.plan, f.options), 1)
   assert.ok(f.logs.some(line => line.startsWith('作业中断，保留维护保护')))
 })
+
+for (const phase of ['running', 'completed']) {
+  test('a lost systemd status reply keeps the submitted job identifiable during ' + phase, options, async t => {
+    const f = fixture(t, { phase })
+    const recoveryId = phase === 'completed' ? '22222222-2222-4222-8222-222222222222' : undefined
+    const lost = Object.assign(new Error('Message recipient disconnected from message bus without replying'), { code: 1 })
+    const run = async (command, args) => {
+      const result = await f.options.run(command)
+      if (command === '/usr/bin/systemctl') {
+        assert.deepEqual(args, ['show', recoveryId ? 'crabot-recovery-' + recoveryId : 'crabot-operation-' + f.plan.id,
+          '--property=ActiveState', '--value'])
+        throw lost
+      }
+      return result
+    }
+    await assert.rejects(submitSystemOperation(f.plan, { ...f.options, recoveryId, run }), error => {
+      assert.equal(error, lost)
+      assert.equal(error.code, 1)
+      assert.ok(error.message.includes(f.plan.id))
+      assert.match(error.message, /systemd.*仍可能在运行.*sudo crabot system status.*不要重复提交/)
+      assert.doesNotMatch(error.message, /Message recipient|作业已停止|--continue|--cancel/)
+      return true
+    })
+    assert.deepEqual(f.counts(), { completions: phase === 'completed' ? 1 : 0, prepared: recoveryId ? 0 : 1, submitted: 1, observations: 1 })
+    assert.ok(!f.logs.some(line => line.startsWith('作业结束')))
+  })
+}
+
+test('a submission failure does not claim that a systemd status check failed', options, async t => {
+  const f = fixture(t)
+  const failure = new Error('submission failed')
+  const run = async () => { throw failure }
+  await assert.rejects(submitSystemOperation(f.plan, { ...f.options, run }), { message: 'submission failed' })
+  assert.deepEqual(f.logs, [])
+})
