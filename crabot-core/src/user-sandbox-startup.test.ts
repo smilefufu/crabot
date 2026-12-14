@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { isExecutionProtectionStatus } from 'crabot-shared'
 import { unpreparedUserSandbox } from './user-sandbox-startup.js'
 
@@ -135,14 +135,28 @@ it('keeps protected work unavailable when the selected Windows x64 Core contains
   try {
     Object.defineProperty(process, 'platform', { value: 'win32' })
     Object.defineProperty(process, 'arch', { value: 'x64' })
-    windows.unpreparedWindowsExecutionReasons = () => original(() => ({
+    const work = vi.fn()
+    const native = {
       isWindowsExecutionStandardUser: () => true,
       createWindowsExecutionScope: () => emptyScope,
       closeWindowsExecutionScope: (scope: object) => expect(scope).toBe(emptyScope),
-    }))
+      reserveWindowsExecutionWork: work,
+      prepareWindowsExecutionWork: work,
+      resumeWindowsExecutionWork: work,
+      observeWindowsExecutionWork: work,
+      terminateWindowsExecutionWork: work,
+      closeWindowsExecutionWork: work,
+    }
+    windows.unpreparedWindowsExecutionReasons = () => original(() => native)
     const gate = unpreparedUserSandbox(selected)!
     expect(await gate.observe()).toMatchObject({ state: 'not_ready', reason_codes: ['PROFILE_UNQUALIFIED'] })
     await expect(gate.assertReady()).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
+
+    windows.unpreparedWindowsExecutionReasons = () => original(() => ({ ...native, terminateWindowsExecutionWork: undefined }))
+    const incomplete = unpreparedUserSandbox(selected)!
+    expect(await incomplete.observe()).toMatchObject({ state: 'not_ready', reason_codes: ['PROFILE_UNQUALIFIED', 'RESOURCE_UNVERIFIED'] })
+    await expect(incomplete.assertReady()).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
+    expect(work).not.toHaveBeenCalled()
   } finally {
     windows.unpreparedWindowsExecutionReasons = original
     Object.defineProperty(process, 'arch', arch)
