@@ -1,0 +1,50 @@
+name: P130 native x64 workspace collaboration
+on:
+  push:
+    branches:
+      - test/sandbox-x64-p130-20261214
+    paths:
+      - .github/workflows/sandbox-x64-p130-files.yml
+      - .github/scripts/sandbox-x64-p130-files-library.py
+      - .github/scripts/sandbox-x64-p130-file-preflight.py
+permissions:
+  contents: read
+  actions: read
+jobs:
+  files:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 2aa64d4a4ab0b51debcc7136a832b5c8295ce0f7
+          path: original-files-fixture
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 49195699192
+          name: x64-r9-formal-package
+          path: ${{ runner.temp }}/crabot-x64-current-build
+      - name: Check the original fixture and sealed package
+        run: |
+          python3 -I -B .github/scripts/sandbox-x64-p130-file-preflight.py
+          python3 -I -B .github/scripts/test_sandbox_x64_pool_fixture.py
+          sudo -n apt-get update -qq
+          sudo -n apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils ovmf
+          sudo -n --preserve-env=RUNNER_TEMP python3 -I -B .github/scripts/test_sandbox_x64_artifact_handoff.py
+      - name: Verify the real worker and original human workspace
+        run: sudo -n --preserve-env=RUNNER_TEMP python3 -I -B original-files-fixture/.github/scripts/sandbox-x64-files-host.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: x64-p130-original-workspace-evidence
+          retention-days: 14
+          compression-level: 0
+          path: |
+            ${{ runner.temp }}/crabot-x64-current-kvm/*.log
+            ${{ runner.temp }}/crabot-x64-current-kvm/result.json
+            ${{ runner.temp }}/crabot-x64-current-build/package-proof.json
