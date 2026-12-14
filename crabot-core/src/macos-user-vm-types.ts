@@ -1,3 +1,5 @@
+import type { WorkerProcessIdentity } from 'crabot-shared'
+
 /** Canonical internal carrier fields: protocol-macos-user-vm. Not execution readiness. */
 export interface MacUserSandboxVmSubject {
   pid: number
@@ -53,4 +55,45 @@ export interface MacUserSandboxVmTerminalBinding {
   started: string
   host_boot_id: string
   terminal: MacUserSandboxVmTerminalFile
+}
+
+export interface MacUserVmOriginalFile {
+  device: string
+  inode: string
+  persistent: { volume_uuid: string; link_id: string; birth_seconds: string; birth_nanoseconds: number } | null
+}
+export interface MacUserVmOwnerBinding {
+  installation_id: string
+  instance_id: string
+  owner_uid: number
+  machine_binding_sha256: string
+  install_scope: 'user' | 'desktop'
+  install_root: string
+  data_dir: string
+  install_identity: MacUserVmOriginalFile
+  data_identity: MacUserVmOriginalFile
+  facility_identity: MacUserVmOriginalFile
+  writer_identity: MacUserVmOriginalFile
+}
+export interface MacUserVmOriginalIntent {
+  vm_id: string
+  host_boot_id: string
+  core_generation: string
+  core: WorkerProcessIdentity
+  selected_core_id: string
+  native_executable: string
+  native_sha256: string
+  kernel_sha256: string
+  initrd_sha256: string
+  cpu_count: number
+  memory_bytes: number
+  disk: MacUserVmOriginalFile & { bytes: number }
+  terminal: MacUserVmOriginalFile
+  native: WorkerProcessIdentity | null
+}
+export interface MacUserVmOwnerRecord {
+  version: 1
+  binding: MacUserVmOwnerBinding
+  original: MacUserVmOriginalIntent | null
+  physical_outcome: 'held' | 'stopped' | 'not_started' | 'host_rebooted' | null
 }
