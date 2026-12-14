@@ -1,3 +1,4 @@
+from configparser import ConfigParser
 import sys
 from pathlib import Path
 import unittest
@@ -7,6 +8,16 @@ import macos_user_guest_activation as activation
 
 
 class GuestActivationTests(unittest.TestCase):
+    def test_system_service_passes_the_vsock_to_its_original_root_receiver(self):
+        unit = ConfigParser()
+        unit.read(Path(activation.__file__).with_name(activation.TEMPLATE))
+        service = unit['Service']
+        self.assertEqual(service['StandardInput'], 'socket')
+        self.assertNotIn('User', service)
+        self.assertEqual(service['Group'], 'root')
+        self.assertEqual(service['NoNewPrivileges'], 'yes')
+        self.assertEqual(service['ExecStart'], '/usr/bin/python3 -I -B /run/crabot-mac-guest/init/macos_user_guest_activation.py accept')
+
     def test_only_original_socket_template_can_supply_a_host_connection(self):
         for name in ('crabot-mac-guest-vsock@0-2:109-4294967295:43871.service',
                      'crabot-mac-guest-vsock@1-37:43871-2:9955.service'):

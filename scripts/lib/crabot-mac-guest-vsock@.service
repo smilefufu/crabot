@@ -4,7 +4,7 @@ DefaultDependencies=no
 
 [Service]
 Type=exec
-User=root
+# Inherit PID 1's UID. An explicit User makes systemd try to chown the VSOCK stdin as a terminal.
 Group=root
 UMask=0077
 WorkingDirectory=/
