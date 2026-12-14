@@ -29,12 +29,12 @@ async function main(): Promise<void> {
   // A desktop removal fence blocks direct MM startup before any data/PID work.
   require('../../scripts/lib/desktop-installation.cjs').locateDesktopCore(CRABOT_ROOT)
   const managedSystem = await require('../../scripts/lib/system-execution-control.mjs').verifyManagedSystemCoreStartup(CRABOT_ROOT)
-  const userSandbox = managedSystem ? undefined : unpreparedUserSandbox(CRABOT_ROOT)
   const ADMIN_DIR = path.join(CRABOT_ROOT, 'crabot-admin')
   const AGENT_DIR = path.join(CRABOT_ROOT, 'crabot-agent')
   const PORT_OFF = parseInt(process.env.CRABOT_PORT_OFFSET || '0', 10)
   const DATA_DIR = process.env.DATA_DIR
     || path.join(homedir(), '.crabot', PORT_OFF > 0 ? `data-${PORT_OFF}` : 'data')
+  const userSandbox = managedSystem ? undefined : unpreparedUserSandbox(CRABOT_ROOT, DATA_DIR)
   const managedStartup = Boolean(process.env.CRABOT_INSTANCE_GENERATION)
   const locks = require('../../scripts/lib/cli-lock.mjs')
   let startupLock: string | undefined
