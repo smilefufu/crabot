@@ -74,7 +74,8 @@ function privateDirectory(file, assertOwner) {
   assertOwner()
 }
 
-const connect = requestMs => connectExecutionStartup('/run/crabot-execution-startup', native.inspectPeerCredentials,
+const startupDirectory = '/run/crabot-execution-startup'
+const connect = requestMs => connectExecutionStartup(startupDirectory, native.inspectPeerCredentials,
   { inFlight: 1, frameBytes: 8192, pendingBytes: 16392, requestMs })
 
 /** First installation and exact retry. Different Core selection still requires the separate upgrade handoff. */
@@ -165,7 +166,10 @@ export async function prepareLinuxUserInstallation(source, request) {
       stage = 'prepare_platform'
       let connection
       try { connection = await connect(1000) }
-      catch (error) { if (error.code !== 'SERVICE_UNAVAILABLE') throw error }
+      catch (error) {
+        const firstStart = error.code === 'ENOENT' && error.path === startupDirectory && !present(startupDirectory)
+        if (error.code !== 'SERVICE_UNAVAILABLE' && !firstStart) throw error
+      }
       finally { connection?.close() }
       await current()
       if (!connection) {

@@ -24,6 +24,7 @@ function run(t, scenario = 'valid') {
     for(const dir of ['/run','/var/lib','/opt','/proc/sys/kernel/random'])fs.mkdirSync(dir,{recursive:true,mode:0o755});
     if(!['cold','platform-failed','orphan-runtime'].includes(process.env.SCENARIO))fs.mkdirSync('/var/lib/crabot-execution',{mode:0o700});
     if(process.env.SCENARIO==='orphan-runtime')fs.mkdirSync('/run/crabot-execution-domains',{mode:0o700});
+    if(process.env.SCENARIO==='startup-reappeared')fs.mkdirSync('/run/crabot-execution-startup',{mode:0o755});
     fs.writeFileSync('/proc/sys/kernel/random/boot_id','11111111-1111-4111-8111-111111111111');
     fs.mkdirSync(globalThis.fixture.published,{recursive:true});fs.writeFileSync(globalThis.fixture.published+'/execution-profile.json','{"state_limits":{}}');
     if(process.env.SCENARIO==='bad-lock')fs.writeFileSync('/run/crabot-user-sandbox-prepare.lock','keep',{mode:0o644});
@@ -55,7 +56,10 @@ function run(t, scenario = 'valid') {
   write('crabot-core/dist/execution-platform-install.js', 'export const executionInstallFile="/var/lib/crabot-execution-install.json";export class ExecutionPlatformInstallJournal{}')
   write('crabot-core/dist/execution-platform-upgrade.js', 'export const executionPlatformUpgradeFile="/var/lib/crabot-execution-upgrade.json";export class ExecutionPlatformUpgradeJournal{};export const activeExecutionPlatformInstall=(_a,_b,binding)=>({read:()=>({binding})})')
   write('crabot-core/dist/execution-platform-boot.js', 'export const executionBootRecoveryFile="/var/lib/crabot-execution-boot.json";export class ExecutionPlatformBootJournal{};export const assertExecutionBootPrepared=()=>{throw Error("unexpected boot recovery")}')
-  write('crabot-core/dist/execution-startup-client.js', base + `import{createHash}from'node:crypto';export async function connectExecutionStartup(){mark('connect');if(!state.ready)throw Object.assign(Error('not published'),{code:'SERVICE_UNAVAILABLE'});return{close:()=>mark('client-closed'),
+  write('crabot-core/dist/execution-startup-client.js', base + `import{createHash}from'node:crypto';export async function connectExecutionStartup(directory){mark('connect');
+    if(!state.ready||state.scenario==='startup-reappeared'||state.scenario==='startup-record-missing')
+      throw Object.assign(Error('not published'),{code:'ENOENT',path:state.scenario==='startup-record-missing'?directory+'/service.json':directory});
+    return{close:()=>mark('client-closed'),
     async call(request){mark('prepare:'+request.uid);if(state.scenario==='prepare-failed')throw Object.assign(Error('unknown preparation'),{code:'OUTCOME_UNKNOWN'});return{uid:request.uid,prepared:true,instance_id:createHash('sha256').update(request.uid+'\\0/home/original/data').digest('hex')}}}}`)
   write('run.mjs', `import{prepareLinuxUserInstallation as prepare}from'./scripts/lib/linux-user-installation-prepare.mjs';const state=globalThis.fixture;state.request={uid:1001,data_dir:'/home/original/data'};
     const source={root:'/fixed/source',core_id:state.core,programs:{node:process.execPath}};try{const result=await prepare(source,state.request);if(state.scenario==='retry')await prepare(source,state.request);console.log(JSON.stringify({...state,result}))}
@@ -84,6 +88,14 @@ test('exact retry preserves original installation and settings identity', t => {
   const r = run(t, 'retry'); assert.equal(r.error, undefined); assert.equal(r.writes, 0)
   assert.equal(r.record.installation_id, '22222222-2222-4222-8222-222222222222'); assert.equal(r.released, 2)
   assert.equal(r.events.includes('original-state'), false)
+})
+
+for (const scenario of ['startup-reappeared', 'startup-record-missing']) test(scenario + ' cannot become a fresh platform', t => {
+  const r = run(t, scenario)
+  assert.equal(r.error.code, 'ENOENT')
+  assert.equal(r.error.stage, 'prepare_platform')
+  assert.ok(!r.events.includes('platform'))
+  assert.ok(!r.events.some(value => value.startsWith('prepare:')))
 })
 
 for (const scenario of ['system', 'ordinary', 'bad-lock', 'full', 'different-core', 'different-data', 'different-scope', 'old-state', 'publish-failed', 'replaced-lock', 'orphan-runtime']) test(scenario + ' refuses without new registration or dispatch', t => {
