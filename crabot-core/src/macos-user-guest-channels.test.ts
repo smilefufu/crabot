@@ -161,6 +161,27 @@ it('carries a maximum inner control frame across its smaller receive window', as
   hostWire.close(); await tick()
   expect(f.left.destroyed).toBe(false)
 })
+it('rechecks the original owner before writing queued bytes to the physical channel', async () => {
+  const f = fixture(), first = await f.host.open(), next = await f.host.open()
+  await tick()
+  const originalWrite = f.left._write.bind(f.left)
+  let acknowledge!: () => void
+  const sent = vi.spyOn(f.left, '_write').mockImplementationOnce((bytes, encoding, callback) => {
+    originalWrite(bytes, encoding, error => { acknowledge = () => callback(error) })
+  })
+  first.write('first', () => {})
+  await tick()
+  expect(f.accepted[0].readableLength).toBe(5)
+  const queued = new Promise<Error | null | undefined>(resolve => next.write('pending', error => resolve(error)))
+  f.revoke()
+  acknowledge()
+  await tick()
+  expect(sent).toHaveBeenCalledTimes(1)
+  expect(await queued).toBeInstanceOf(Error)
+  expect(first.destroyed).toBe(true)
+  expect(next.destroyed).toBe(true)
+  await expect(f.host.open()).rejects.toThrow('SERVICE_UNAVAILABLE')
+})
 it('invalidates all logical connections when the original owner is no longer current', async () => {
   const f = fixture(echo), a = await f.host.open(), b = await f.host.open()
   f.revoke(); a.write('refused', () => {}); await tick()

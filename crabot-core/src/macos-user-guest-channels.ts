@@ -121,6 +121,7 @@ export class MacUserGuestChannels {
         const item = this.queue[0]
         await this.pace()
         if (this.closed) return
+        if (this.current() !== true) throw unavailable()
         let timer: NodeJS.Timeout | undefined
         try {
           await Promise.race([this.wire.send(item.frame), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(unavailable()), 5000) })])
