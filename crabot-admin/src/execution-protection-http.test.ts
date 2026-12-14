@@ -152,6 +152,17 @@ it('transports a same-origin human choice with the original live challenge and b
     .rejects.toHaveProperty('code', 'FORBIDDEN')
 })
 
+it('reports the personal setting service read failure before asking for confirmation or applying the change', async () => {
+  vi.stubEnv('CRABOT_MODULE_RUNTIME_ID', 'fixture-original-admin')
+  call.mockResolvedValueOnce(qualifiedUser).mockRejectedValueOnce(new Error('private read failure'))
+  const response = await settingRequest()
+  expect(response.status).toBe(503)
+  expect(await response.json()).toEqual({ code: 'SERVICE_UNAVAILABLE', message: '本机沙盒设置服务暂不可用。' })
+  expect(call.mock.calls.map(([method, params]) => [method, params])).toEqual([
+    ['get_execution_protection_status', {}], ['admin_user_sandbox_setting', { action: 'read' }],
+  ])
+})
+
 it('revokes the original HTTP challenge when the browser leaves and discards a late native reply', async () => {
   vi.stubEnv('CRABOT_MODULE_RUNTIME_ID', 'fixture-original-admin')
   let entered!: () => void, finish!: () => void, canceled!: () => void

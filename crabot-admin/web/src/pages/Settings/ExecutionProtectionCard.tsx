@@ -92,6 +92,9 @@ function settingFailureMessage(error: unknown): string {
     if (error.status === 403 && error.body.code === 'FORBIDDEN') {
       return '本次设置未获得授权。请核对当前登录，关闭沙盒时需由安装用户在本机完成身份确认。'
     }
+    if (error.status === 503 && error.body.code === 'SERVICE_UNAVAILABLE') {
+      return '本机沙盒设置服务暂不可用。请先核对刷新后的下次启动策略。服务恢复后，若仍需更改，请再次提交设置。'
+    }
     if (error.status === 409 && error.body.code === 'NOT_READY') {
       return '当前无法提交设置。请核对刷新后的选择和本机设置服务是否可用，再决定是否重试。'
     }

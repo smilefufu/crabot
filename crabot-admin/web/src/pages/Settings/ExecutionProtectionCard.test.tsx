@@ -194,6 +194,8 @@ it.each([false, true])('revokes the request on pagehide and reads the actual rev
 it.each([
   [new ClientError('forbidden', 'private response', 403, { code: 'FORBIDDEN', message: 'private response' }), '本次设置未获得授权'],
   [new ClientError('conflict', 'private response', 409, { code: 'NOT_READY' }), '当前无法提交设置'],
+  [new ClientError('http', 'private response', 503, { code: 'SERVICE_UNAVAILABLE' }), '本机沙盒设置服务暂不可用'],
+  [new ClientError('http', 'private response', 503, { code: 'UNEXPECTED' }), '本次请求没有返回可核实的保存结果'],
   [new ClientError('conflict', 'private response', 409, { code: 'OUTCOME_UNKNOWN' }), '本次请求没有返回可核实的保存结果'],
   [new ClientError('timeout', 'private response'), '本次请求没有返回可核实的保存结果'],
   [new ClientError('conflict', 'private response', 409, { code: 'FORBIDDEN' }), '本次请求没有返回可核实的保存结果'],
