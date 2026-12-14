@@ -29,8 +29,11 @@ const accountName = 'crabot-execution-uplink', execute = promisify(execFile)
 const environment = { PATH: '/usr/sbin:/usr/bin:/sbin:/bin', HOME: state, DOCKER_CONFIG: state + '/docker-client',
   LANG: 'C.UTF-8', SYSTEMD_COLORS: '0', SYSTEMD_PAGER: 'cat' }
 const digest = bytes => createHash('sha256').update(bytes).digest('hex')
-const fail = (reason = 'original_effect_unverified') => { throw Object.assign(new Error('固定平台准备前提或原效果无法核验。'),
-  { code: 'CRABOT_EXECUTION_INSTALL_UNVERIFIED', install_reason: reason }) }
+const fail = (reason = 'original_effect_unverified', hostReserveShortfalls) => {
+  const error = Object.assign(new Error('固定平台准备前提或原效果无法核验。'), { code: 'CRABOT_EXECUTION_INSTALL_UNVERIFIED', install_reason: reason })
+  if (hostReserveShortfalls) Object.defineProperty(error, 'host_reserve_shortfalls', { value: hostReserveShortfalls })
+  throw error
+}
 const unitProperties = name => ['Id', 'ControlGroup', 'InvocationID', 'Job', 'Transient', 'FragmentPath', 'DropInPaths', 'NeedDaemonReload',
   ...(name.endsWith('.slice') ? [] : ['MainPID'])]
 export function parseExecutionInstallUnitFacts(name, text) {
@@ -139,25 +142,41 @@ export async function waitForExecutionControlPublication(open, assertCurrent, {
 
 export function assertExecutionHostReserve(profile, reserve) {
   const memory = fs.existsSync('/sys/fs/cgroup/memory.max') ? read('/sys/fs/cgroup/memory.max', 64, false).toString().trim() : 'max'
-  const effectiveMemory = memory === 'max' ? os.totalmem() : Math.min(os.totalmem(), Number(memory))
+  const totalMemory = os.totalmem()
+  const effectiveMemory = memory === 'max' ? totalMemory : Math.min(totalMemory, Number(memory))
   // The boot helper itself has a CPU quota. Host reserve is measured at the platform root, not in that helper.
   const cpuSet = '/sys/fs/cgroup/cpuset.cpus.effective'
   let effectiveCpu = executionHostCpuCount(read(fs.existsSync(cpuSet) ? cpuSet : '/sys/devices/system/cpu/online', 32768, false).toString()) * 1000000000
+  let cpuMeasured = Number.isSafeInteger(effectiveCpu)
   if (fs.existsSync('/sys/fs/cgroup/cpu.max')) {
     const values = read('/sys/fs/cgroup/cpu.max', 128, false).toString().trim().split(' ')
+    cpuMeasured = cpuMeasured && values.length === 2 && /^[1-9][0-9]*$/.test(values[1]) && Number.isSafeInteger(Number(values[1]))
     if (values[0] !== 'max') {
       if (values.length !== 2 || !values.every(v => /^[1-9][0-9]*$/.test(v))) fail('host_reserve_unverified')
+      cpuMeasured = cpuMeasured && Number.isSafeInteger(Number(values[0]))
       effectiveCpu = Math.min(effectiveCpu, Math.floor(Number(values[0]) / Number(values[1]) * 1000000000))
     }
   }
-  let effectivePids = Math.min(Number(read('/proc/sys/kernel/pid_max', 64, false).toString().trim()), Number(read('/proc/sys/kernel/threads-max', 64, false).toString().trim()))
-  if (fs.existsSync('/sys/fs/cgroup/pids.max')) {
-    const value = read('/sys/fs/cgroup/pids.max', 64, false).toString().trim()
-    if (value !== 'max') effectivePids = Math.min(effectivePids, Number(value))
-  }
+  const pidMax = read('/proc/sys/kernel/pid_max', 64, false).toString().trim()
+  const threadsMax = read('/proc/sys/kernel/threads-max', 64, false).toString().trim()
+  const pidLimit = fs.existsSync('/sys/fs/cgroup/pids.max') ? read('/sys/fs/cgroup/pids.max', 64, false).toString().trim() : 'max'
+  const effectivePids = Math.min(Number(pidMax), Number(threadsMax), pidLimit === 'max' ? Infinity : Number(pidLimit))
   if (!Number.isSafeInteger(effectiveMemory) || !Number.isSafeInteger(effectiveCpu) || !Number.isSafeInteger(effectivePids)
     || profile.platform.memory_bytes + reserve.memory_bytes > effectiveMemory
-    || profile.platform.nano_cpus + reserve.nano_cpus > effectiveCpu || profile.platform.pids + reserve.pids > effectivePids) fail('host_reserve_insufficient')
+    || profile.platform.nano_cpus + reserve.nano_cpus > effectiveCpu || profile.platform.pids + reserve.pids > effectivePids) {
+    const isLimit = value => value === 'max' || /^(0|[1-9][0-9]*)$/.test(value)
+    const shortfalls = {}
+    const record = (field, actual, measured) => {
+      const required = profile.platform[field] + reserve[field]
+      if (measured && Number.isSafeInteger(actual) && actual >= 0 && Number.isSafeInteger(required) && actual < required) {
+        shortfalls[field] = { actual, required }
+      }
+    }
+    record('memory_bytes', effectiveMemory, Number.isSafeInteger(totalMemory) && totalMemory > 0 && isLimit(memory))
+    record('nano_cpus', effectiveCpu, cpuMeasured)
+    record('pids', effectivePids, /^[1-9][0-9]*$/.test(pidMax) && /^[1-9][0-9]*$/.test(threadsMax) && isLimit(pidLimit))
+    fail('host_reserve_insufficient', shortfalls)
+  }
 }
 
 export function assertInitialExecutionHost(root, profile, images) {

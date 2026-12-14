@@ -3,6 +3,32 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assertLinuxUserPreparationRole, verifyLinuxUserPreparationSource } from './lib/linux-user-preparation-source.mjs'
 
+function hostReserveRepair(shortfalls) {
+  const differences = [], vmResources = []
+  const units = [
+    ['memory_bytes', '内存', 2 ** 30, 'GiB', '字节'],
+    ['nano_cpus', 'CPU', 1e9, '核', '纳核'],
+    ['pids', '进程数', 1, '个', '个'],
+  ]
+  let needsPids = false
+  for (const [field, name, scale, unit, baseUnit] of units) {
+    const { actual, required } = shortfalls?.[field] ?? {}
+    if (!Number.isSafeInteger(actual) || actual < 0 || !Number.isSafeInteger(required) || required <= actual) continue
+    const scaled = value => Number((value / scale).toFixed(2))
+    const useBaseUnit = scaled(actual) === scaled(required) || (actual > 0 && scaled(actual) === 0)
+    const format = value => useBaseUnit ? value + ' ' + baseUnit
+      : (scaled(value) === value / scale ? '' : '约 ') + scaled(value) + ' ' + unit
+    differences.push(name + '实际可用 ' + format(actual) + '，需要 ' + format(required) + '。')
+    if (field === 'pids') needsPids = true
+    else vmResources.push(field === 'nano_cpus' ? 'vCPU' : name)
+  }
+  let repair = differences.length ? differences.join('') + '所需容量含宿主预留。'
+    : '本次未取得可确认的资源差额。请管理员核对 Linux 的实际可用内存、CPU 和进程数上限。'
+  if (vmResources.length) repair += '请管理员提高上述资源的有效上限。使用固定规格虚拟机时，请在宿主的虚拟机设置中增加' + vmResources.join('和') + '，再核对客体实际可用量。'
+  if (needsPids) repair += '请管理员核对 Linux 和 cgroup 的进程数上限，使有效上限达到所需值。'
+  return repair + '请保留原登记和额度，回到原管理员准备入口重试。看到“本人安装与平台设施准备已核验”表示准备成功。'
+}
+
 const root = path.resolve(fileURLToPath(new URL('../', import.meta.url)))
 let stage = 'verify_role'
 const deadline = setTimeout(() => {
@@ -46,6 +72,8 @@ try {
     repair = '请先从本人原安装运行 crabot status 并查看数据目录里的 user-sandbox/startup.log。管理员核对 crabot-execution.service 中原实例的启动和停止记录，确认原 Core 已停止后再重试准备。'
   } else if (anchorFailure) {
     repair = '请管理员用 systemctl status crabot-execution-network.service 核对原进程，并与 /var/lib/crabot-execution/user-base.json 的原启动记录比对。保留记录和额度，确认原效果后从个人准备入口重试。'
+  } else if (detail === 'prepare_platform' && code === 'CRABOT_EXECUTION_INSTALL_UNVERIFIED' && error?.install_reason === 'host_reserve_insufficient') {
+    repair = hostReserveRepair(error.host_reserve_shortfalls)
   }
   console.error('[crabot-user-sandbox] 管理员准备失败，阶段=' + detail + '，原因=' + code + '。' + repair)
   process.exitCode = 64

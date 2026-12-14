@@ -14,13 +14,20 @@ function run(t, mode, scenario = 'initial', entry = 'prepare') {
   write('package.json', '{"type":"module"}')
   const prefix = String.raw`import fs from 'node:fs';const root=process.env.FIXTURE_ROOT,mode=process.env.MODE,scenario=process.env.SCENARIO;
     const mark=value=>fs.appendFileSync(root+'/events',value+'\n');const stop=()=>{throw Object.assign(new Error('fixture boundary'),{code:'FIXTURE_STOP'})};`
-  write('preload.mjs', `import fs from 'node:fs';import cp from 'node:child_process';import {syncBuiltinESMExports} from 'node:module';
+  write('preload.mjs', `import fs from 'node:fs';import os from 'node:os';import cp from 'node:child_process';import {syncBuiltinESMExports} from 'node:module';
     Object.defineProperty(process,'platform',{value:'linux'});process.getuid=()=>0;process.geteuid=()=>0;
     const root=process.env.FIXTURE_ROOT,original={...fs},virtual=new Map(),fdPaths=new Map();
     const texts={'/proc/sys/kernel/random/boot_id':'b0000000-0000-4000-8000-000000000001',
       '/sys/fs/cgroup/memory.max':'max','/sys/fs/cgroup/cpu.max':'max 100000','/sys/fs/cgroup/cpuset.cpus.effective':'0-3',
       '/sys/fs/cgroup/pids.max':'max','/proc/sys/kernel/pid_max':'4194304','/proc/sys/kernel/threads-max':'4194304',
       '/sys/kernel/security/apparmor/profiles':'crabot-sandbox-v1 (enforce)','/var/lib/crabot-execution/object-capacity.json':'{}'};
+    const scenario=process.env.SCENARIO;
+    if(scenario.startsWith('host-capacity-')){
+      os.totalmem=()=>16*2**30;
+      texts['/sys/fs/cgroup/memory.max']={'host-capacity-short':String(10.5*2**30),'host-capacity-empty':'','host-capacity-unknown':'unreadable','host-capacity-zero':'0'}[scenario]??String(12*2**30);
+      texts['/sys/fs/cgroup/cpu.max']=scenario==='host-capacity-short'?'350000 100000':'400000 100000';
+      texts['/sys/fs/cgroup/pids.max']=scenario==='host-capacity-short'?'1800':'2304';
+    }
     for(const [file,text] of Object.entries(texts)){const target=root+'/host-'+virtual.size;original.writeFileSync(target,text,{mode:0o600});virtual.set(file,target)}
     const real=file=>virtual.get(String(file))??file;
     fs.realpathSync=file=>String(file).startsWith(root)?original.realpathSync(file):file;
@@ -38,10 +45,13 @@ function run(t, mode, scenario = 'initial', entry = 'prepare') {
     fs.readFileSync=(file,...args)=>original.readFileSync(real(file),...args);
     fs.mkdirSync=()=>{throw Error('unexpected mkdir')};
     cp.execFile=(...args)=>args.at(-1)(Object.assign(new Error('fixture command boundary'),{code:'FIXTURE_STOP'}));syncBuiltinESMExports();`)
-  write('execution-profile.json', JSON.stringify({ arch: 'arm64', platform: { memory_bytes: 1, nano_cpus: 1, pids: 1 }, infrastructure: {}, helpers: {}, work_slots_per_instance: 1, helper_concurrency: 1,
+  const capacityFixture = scenario.startsWith('host-capacity-')
+  const platform = capacityFixture ? { memory_bytes: 10 * 2 ** 30, nano_cpus: 3e9, pids: 1792 } : { memory_bytes: 1, nano_cpus: 1, pids: 1 }
+  const host_reserve = capacityFixture ? { memory_bytes: 2 * 2 ** 30, nano_cpus: 1e9, pids: 512 } : { memory_bytes: 1, nano_cpus: 1, pids: 1 }
+  write('execution-profile.json', JSON.stringify({ arch: 'arm64', platform, infrastructure: {}, helpers: {}, work_slots_per_instance: 1, helper_concurrency: 1,
     capacity:{memory_bytes:3,pids:3},core_budget:{memory_bytes:1,pids:1},work_baseline:{memory_bytes:1,pids:1},
     workload:{work:{memory_bytes:1,pids:1},auxiliary:{memory_bytes:1,pids:1}} }))
-  write('.execution-images/manifest.json', JSON.stringify({ arch: 'arm64', images: { work: { bytes: 1 } }, host_reserve: { memory_bytes: 1, nano_cpus: 1, pids: 1 } }))
+  write('.execution-images/manifest.json', JSON.stringify({ arch: 'arm64', images: { work: { bytes: 1 } }, host_reserve }))
   write('.execution-images/work.tar', 'x'); write('.execution-runtime/server/opensandbox_server/services/docker/security/apparmor.profile', 'fixture')
   write('python/bin/python3.12', 'fixture-not-executed')
   write('scripts/lib/product-runtime.cjs', 'module.exports={loadProductRuntime:()=>({pythonHome:process.env.FIXTURE_ROOT+"/python"})}')
@@ -104,7 +114,7 @@ function run(t, mode, scenario = 'initial', entry = 'prepare') {
     try{if(process.env.ENTRY==='system-adapter')await prepareInstalledExecutionPlatform(root,installed);
       else if(process.env.ENTRY==='recover')await recoverExecutionPlatformForInstallation(root,installed,instances);
       else await prepareExecutionPlatformForInstallation(root,installed)}
-    catch(e){console.log(JSON.stringify({code:e.code,reason:e.install_reason,stage:e.install_step,message:e.message,stack:e.stack}))}`)
+    catch(e){console.log(JSON.stringify({code:e.code,reason:e.install_reason,stage:e.install_step,message:e.message,stack:e.stack,shortfalls:e.host_reserve_shortfalls}))}`)
   const result = spawnSync(process.execPath, ['--import', path.join(root, 'preload.mjs'), path.join(root, 'run.mjs')], {
     env: { PATH: process.env.PATH, FIXTURE_ROOT: root, MODE: mode, SCENARIO: scenario, ENTRY: entry }, encoding: 'utf8', timeout: 10000, maxBuffer: 65536,
   })
@@ -122,6 +132,27 @@ test('personal preparation verifies its registered accounts before taking the pl
 test('system preparation preserves the authority and maintenance checks for an empty registry', t => {
   const r = run(t, 'system'); assert.equal(r.code, 'FIXTURE_STOP')
   assert.deepEqual(r.events, ['system-registry', 'system-authority', 'system-maintenance', 'owner'])
+})
+test('host capacity identifies each measured shortfall before the writer, preserving the original refusal', t => {
+  const r = run(t, 'user', 'host-capacity-short')
+  assert.equal(r.code, 'CRABOT_EXECUTION_INSTALL_UNVERIFIED'); assert.equal(r.reason, 'host_reserve_insufficient')
+  assert.ok(!r.events.includes('owner'))
+  assert.deepEqual(r.shortfalls, {
+    memory_bytes: { actual: 10.5 * 2 ** 30, required: 12 * 2 ** 30 },
+    nano_cpus: { actual: 3.5e9, required: 4e9 },
+    pids: { actual: 1800, required: 2304 },
+  })
+})
+test('host capacity distinguishes missing, zero and sufficient measurements without changing admission', t => {
+  for (const scenario of ['host-capacity-unknown', 'host-capacity-empty']) {
+    const r = run(t, 'user', scenario)
+    assert.equal(r.reason, 'host_reserve_insufficient'); assert.deepEqual(r.shortfalls ?? {}, {})
+    assert.ok(!r.events.includes('owner'))
+  }
+  const zero = run(t, 'user', 'host-capacity-zero')
+  assert.deepEqual(zero.shortfalls, { memory_bytes: { actual: 0, required: 12 * 2 ** 30 } })
+  const enough = run(t, 'user', 'host-capacity-enough')
+  assert.equal(enough.code, 'FIXTURE_STOP'); assert.ok(enough.events.includes('owner')); assert.equal(enough.shortfalls, undefined)
 })
 test('registered system accounts still require the original stopped upgrade results', t => {
   const r = run(t, 'system', 'registered-unverified'); assert.equal(r.reason, 'maintenance_unverified'); assert.ok(!r.events.includes('owner'))
