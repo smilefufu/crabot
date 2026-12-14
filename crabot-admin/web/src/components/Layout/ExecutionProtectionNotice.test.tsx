@@ -1,9 +1,11 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, expect, it, vi } from 'vitest'
+import { ClientError } from 'crabot-client'
+import { ExecutionProtectionCard } from '../../pages/Settings/ExecutionProtectionCard'
 import type { ExecutionProtectionStatus } from 'crabot-shared'
 import { ExecutionProtectionNotice, ExecutionProtectionNoticeProvider } from './ExecutionProtectionNotice'
-import { getServerScope, serverQueries } from '../../services/server-state'
+import { getServerScope, serverQueries, setServerScope } from '../../services/server-state'
 
 const { request, warning } = vi.hoisted(() => ({ request: vi.fn(), warning: vi.fn() }))
 vi.mock('../../services/api', () => ({ getWebClient: () => ({ request }) }))
@@ -21,10 +23,10 @@ const off: ExecutionProtectionStatus = {
 const on: ExecutionProtectionStatus = {
   ...off, state: 'ready', user_sandbox: { ...off.user_sandbox, running_policy: 'enabled', desired_policy: 'disabled' },
 }
-function renderNotice() {
-  render(<MemoryRouter initialEntries={['/chat']}><ExecutionProtectionNoticeProvider>
+function renderNotice(settings = <h1>全局设置</h1>) {
+  return render(<MemoryRouter initialEntries={['/chat']}><ExecutionProtectionNoticeProvider>
     <ExecutionProtectionNotice />
-    <Routes><Route path="/chat" element={null} /><Route path="/settings" element={<h1>全局设置</h1>} /></Routes>
+    <Routes><Route path="/chat" element={null} /><Route path="/settings" element={settings} /></Routes>
   </ExecutionProtectionNoticeProvider></MemoryRouter>)
 }
 async function refresh() {
@@ -102,4 +104,72 @@ it('notifies the current system user once per observed outage and links to admin
   await waitFor(() => expect(warning).toHaveBeenCalledTimes(2))
   act(() => warning.mock.calls[1][1].action.onClick())
   expect(screen.getByRole('heading', { name: '全局设置' })).toBeVisible()
+})
+
+it('uses the settings page status read and manual retry for the persistent warning', async () => {
+  request.mockResolvedValueOnce(off)
+    .mockRejectedValueOnce(new ClientError('http', 'unavailable', 503, { code: 'SERVICE_UNAVAILABLE' }))
+    .mockResolvedValueOnce(off)
+  const { container } = renderNotice(<ExecutionProtectionCard />)
+  fireEvent.click(await screen.findByText('沙盒已关闭'))
+  fireEvent.click(screen.getByRole('link', { name: '查看执行保护设置' }))
+  expect(await screen.findByText(/管理后台已连接，本次无法读取本实例的执行保护状态/)).toBeVisible()
+  expect(screen.queryByRole('button', { name: '关闭沙盒…' })).toBeNull()
+  expect(await screen.findByText('上次核验时沙盒已关闭')).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: '重新核验' }))
+  expect(await screen.findByText(/Crabot 正以你的账号直接运行命令和工具/)).toBeVisible()
+  await waitFor(() => expect(container.querySelector('.sandbox-status summary')?.textContent?.trim()).toBe('⚠ 沙盒已关闭'))
+  expect(request.mock.calls.map(([route, , options]) => [route, options.method ?? 'GET'])).toEqual(
+    Array(3).fill(['/execution-protection/status', 'GET']))
+  request.mockResolvedValueOnce({
+    deployment_mode: 'unverified', state: 'unknown', reason_codes: [], observed_at: off.observed_at, core_version: null,
+  })
+  fireEvent.click(screen.getByRole('button', { name: '重新核验' }))
+  await waitFor(() => expect(screen.queryByRole('button', { name: '重新核验' })).toBeNull())
+  expect(screen.getByText('上次核验时沙盒已关闭')).toBeVisible()
+  expect(request).toHaveBeenCalledTimes(4)
+})
+
+it('keeps a later successful settings recheck after an earlier background read returns off', async () => {
+  let finishOld!: (status: ExecutionProtectionStatus) => void
+  request.mockResolvedValueOnce(off).mockResolvedValueOnce(off)
+    .mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve }))
+    .mockResolvedValueOnce(on)
+  const { container } = renderNotice(<ExecutionProtectionCard />)
+  fireEvent.click(await screen.findByText('沙盒已关闭'))
+  fireEvent.click(screen.getByRole('link', { name: '查看执行保护设置' }))
+  expect(await screen.findByText(/Crabot 正以你的账号直接运行命令和工具/)).toBeVisible()
+  let background!: Promise<void>
+  act(() => {
+    background = serverQueries.invalidateQueries({ queryKey: ['server', getServerScope(), 'execution-protection-notice'] })
+  })
+  await waitFor(() => expect(request).toHaveBeenCalledTimes(3))
+  fireEvent.click(screen.getByRole('button', { name: '重新核验' }))
+  expect(await screen.findByText('基础执行保护已就绪')).toBeVisible()
+  await act(async () => { finishOld(off); await background })
+  await waitFor(() => expect(container.querySelector('.sandbox-status')).toBeNull())
+  expect(request).toHaveBeenCalledTimes(4)
+})
+
+it('discards a late settings result when the selected instance changes', async () => {
+  const original = getServerScope()
+  let finishOld!: (status: ExecutionProtectionStatus) => void
+  request.mockResolvedValueOnce(off)
+    .mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve }))
+    .mockResolvedValueOnce(on)
+  const view = renderNotice(<ExecutionProtectionCard />)
+  try {
+    fireEvent.click(await screen.findByText('沙盒已关闭'))
+    fireEvent.click(screen.getByRole('link', { name: '查看执行保护设置' }))
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(2))
+    await act(async () => { setServerScope(original + '/replacement') })
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(3))
+    await act(async () => { finishOld(off) })
+    expect(view.container.querySelector('.sandbox-status')).toBeNull()
+    expect(screen.queryByText(/Crabot 正以你的账号直接运行命令和工具/)).toBeNull()
+    expect(request).toHaveBeenCalledTimes(3)
+  } finally {
+    view.unmount()
+    setServerScope(original)
+  }
 })

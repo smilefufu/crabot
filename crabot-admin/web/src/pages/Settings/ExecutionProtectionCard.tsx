@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ClientError, z } from 'crabot-client'
-import { isExecutionProtectionStatus, isSetUserSandboxPreferenceResult,
+import { isSetUserSandboxPreferenceResult,
   type ExecutionControlReasonCode, type ExecutionProtectionStatus, type SetUserSandboxPreferenceRequest } from 'crabot-shared/dist/execution-protection-status.js'
 import { Button } from '../../components/Common/Button'
 import { Card } from '../../components/Common/Card'
 import { ConfirmModal } from '../../components/Common/ConfirmModal'
+import { useReadExecutionProtectionStatus } from '../../components/Layout/ExecutionProtectionNotice'
 import { useToast } from '../../contexts/ToastContext'
 import { getWebClient } from '../../services/api'
 import { ManagedDesktopPanel } from './ManagedDesktopPanel'
@@ -126,6 +127,7 @@ function settingFailureMessage(error: unknown): string {
 }
 
 export function ExecutionProtectionCard() {
+  const readProtection = useReadExecutionProtectionStatus()
   const toast = useToast()
   const [observation, setObservation] = useState<ExecutionProtectionStatus | 'service_unavailable'>()
   const status = typeof observation === 'object' ? observation : undefined
@@ -164,8 +166,8 @@ export function ExecutionProtectionCard() {
     const controller = new AbortController()
     async function readStatus() {
       try {
-        const result = await getWebClient().request('/execution-protection/status', z.unknown(), { signal: controller.signal, timeoutMs: 5000 })
-        if (!controller.signal.aborted) setObservation(isExecutionProtectionStatus(result) ? result : undefined)
+        const result = await readProtection(controller.signal)
+        if (!controller.signal.aborted) setObservation(result)
       } catch (error) {
         if (!controller.signal.aborted) setObservation(hasErrorResponse(error, 503, 'SERVICE_UNAVAILABLE') ? 'service_unavailable' : undefined)
       } finally {
@@ -174,7 +176,7 @@ export function ExecutionProtectionCard() {
     }
     void readStatus()
     return () => controller.abort()
-  }, [refreshCount])
+  }, [refreshCount, readProtection])
   if (status?.deployment_mode === 'unverified') return null
 
   const state = status?.state ?? 'unknown'

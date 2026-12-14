@@ -1,17 +1,31 @@
-import { createContext, useContext, useEffect, useRef, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useRef, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link, useNavigate } from 'react-router-dom'
 import { z } from 'crabot-client'
-import { isExecutionProtectionStatus, type UserSandboxStatus } from 'crabot-shared/dist/execution-protection-status.js'
+import { isExecutionProtectionStatus, type ExecutionProtectionStatus, type UserSandboxStatus } from 'crabot-shared/dist/execution-protection-status.js'
 import { useAuth } from '../../contexts/AuthContext'
 import { useToast } from '../../contexts/ToastContext'
 import { getWebClient } from '../../services/api'
-import { serverQueries, useServerScope } from '../../services/server-state'
+import { getServerScope, serverQueries, useServerScope } from '../../services/server-state'
 import './ExecutionProtectionNotice.css'
 
 export const EXECUTION_PROTECTION_SECTION = 'execution-protection'
 const settingsUrl = '/settings#' + EXECUTION_PROTECTION_SECTION
-const NoticeContext = createContext<{ user: UserSandboxStatus; stale: boolean } | undefined>(undefined)
+type Notice = { user?: UserSandboxStatus; stale: boolean }
+
+async function readStatus(signal: AbortSignal): Promise<ExecutionProtectionStatus | undefined> {
+  const result = await getWebClient().request('/execution-protection/status', z.unknown(), { signal, timeoutMs: 5000 })
+  return isExecutionProtectionStatus(result) ? result : undefined
+}
+
+const NoticeContext = createContext<Notice & { read: typeof readStatus }>({ stale: false, read: readStatus })
+export function useReadExecutionProtectionStatus() {
+  return useContext(NoticeContext).read
+}
+
+class UnverifiedDeployment extends Error {
+  constructor(readonly status: ExecutionProtectionStatus) { super('Current execution protection unavailable') }
+}
 
 function CurrentExecutionProtectionNotice({ children }: { children: ReactNode }) {
   const scope = useServerScope()
@@ -21,10 +35,9 @@ function CurrentExecutionProtectionNotice({ children }: { children: ReactNode })
   const observation = useQuery({
     queryKey: ['server', scope, 'execution-protection-notice'],
     queryFn: async ({ signal }) => {
-      const result = await getWebClient().request('/execution-protection/status', z.unknown(), { signal, timeoutMs: 5000 })
-      if (!isExecutionProtectionStatus(result) || result.deployment_mode === 'unverified') {
-        throw new Error('Current execution protection unavailable')
-      }
+      const result = await readStatus(signal)
+      if (!result) throw new Error('Invalid execution protection status')
+      if (result.deployment_mode === 'unverified') throw new UnverifiedDeployment(result)
       return result
     },
     staleTime: 5000,
@@ -53,7 +66,18 @@ function CurrentExecutionProtectionNotice({ children }: { children: ReactNode })
     })
   }, [scope, status, user, observation.isError, warning, navigate])
 
-  return <NoticeContext.Provider value={user ? { user, stale: observation.isError } : undefined}>
+  const { refetch } = observation
+  const read = useCallback(async (signal: AbortSignal) => {
+    const source = getServerScope()
+    const result = await refetch({ cancelRefetch: true })
+    if (signal.aborted || source !== getServerScope()) return
+    if (result.isError) {
+      if (result.error instanceof UnverifiedDeployment) return result.error.status
+      throw result.error
+    }
+    return result.fetchStatus === 'idle' ? result.data : undefined
+  }, [refetch])
+  return <NoticeContext.Provider value={{ user, stale: observation.isError, read }}>
     {children}
   </NoticeContext.Provider>
 }
@@ -66,7 +90,7 @@ export function ExecutionProtectionNoticeProvider({ children }: { children: Reac
 
 export function ExecutionProtectionNotice() {
   const status = useContext(NoticeContext)
-  if (status?.user.running_policy !== 'disabled') return null
+  if (status.user?.running_policy !== 'disabled') return null
 
   return <details className="sandbox-status">
     <summary>
