@@ -1,4 +1,4 @@
-import { workspaceHistoryFor, nativeHistorySource, readNativeHistoryText, nativeHistoryDirectory, nativeHistorySourcePath, type WorkspaceHistoryReader } from '../relocated-native-history.js'
+import { workspaceHistoryFor, nativeHistorySource, readNativeHistoryText, nativeHistoryDirectory, nativeHistorySourcePath, type OriginalNativeHistoryReader, type WorkspaceHistoryReader } from '../relocated-native-history.js'
 import { RuntimeRpcError, type WorkspaceRelocationIncarnation } from 'crabot-shared'
 import type { ManagedCodexObservation } from 'crabot-shared/dist/managed-codex-session.js'
 import { captureMetadataNativeProcesses } from '../cold-native-processes.js'
@@ -489,14 +489,20 @@ async function readSessionIdFromRolloutContent(
   path: string,
   throwOnAccessError: boolean = false,
   scope?: ManagedNativeScope,
+  readHeader?: (file: string) => Promise<string>,
 ): Promise<string | undefined> {
   let raw: string
   try {
-    raw = scope ? await readManagedRolloutHeader(scope, path) : await fs.readFile(path, 'utf-8')
+    if (readHeader) raw = await readHeader(path)
+    else raw = scope ? await readManagedRolloutHeader(scope, path) : await fs.readFile(path, 'utf-8')
   } catch (err) {
     if (throwOnAccessError && (err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
     return undefined
   }
+  return parsedRolloutSessionId(raw, !!(scope || readHeader), readHeader ? undefined : path)
+}
+
+function parsedRolloutSessionId(raw: string, allowId: boolean, diagnosticPath?: string): string | undefined {
   const firstLine = raw.split('\n', 1)[0]
   if (!firstLine) return undefined
   let parsed: { type?: unknown; payload?: { session_id?: unknown; id?: unknown } }
@@ -505,10 +511,10 @@ async function readSessionIdFromRolloutContent(
   } catch {
     return undefined
   }
-  const id = parsed?.payload?.session_id ?? (scope ? parsed?.payload?.id : undefined)
+  const id = parsed?.payload?.session_id ?? (allowId ? parsed?.payload?.id : undefined)
   if (parsed?.type === 'session_meta' && typeof id === 'string') {
     if (!UUID_RE.test(id)) {
-      console.warn(`[codex-adapter] rollout content session_id is not a valid UUID, falling back to filename parse: ${path} id='${id.slice(0, 50)}'`)
+      if (diagnosticPath) console.warn(`[codex-adapter] rollout content session_id is not a valid UUID, falling back to filename parse: ${diagnosticPath} id='${id.slice(0, 50)}'`)
       return undefined
     }
     return id
@@ -537,6 +543,7 @@ async function findRolloutFileBySessionId(
   sessionId: string,
   throwOnAccessError: boolean = false,
   scope?: ManagedNativeScope,
+  history?: { entries: (directory: string) => Promise<Dirent[]>; header: (file: string) => Promise<string> },
 ): Promise<string | undefined> {
   const candidates: string[] = []
 
@@ -544,7 +551,8 @@ async function findRolloutFileBySessionId(
     if (depth > 4) return undefined
     let entries: Dirent[]
     try {
-      entries = scope
+      if (history) entries = await history.entries(dir)
+      else entries = scope
         ? await withManagedNativeDirectory(scope.root, scope.binding, dir, directory => fs.readdir(directory, { withFileTypes: true }))
         : await fs.readdir(dir, { withFileTypes: true })
     } catch (err) {
@@ -560,9 +568,9 @@ async function findRolloutFileBySessionId(
       }
       const match = ROLLOUT_FILENAME_RE.exec(entry.name)
       if (!match) continue
-      if (scope && !entry.isFile()) continue
+      if ((scope || history) && !entry.isFile()) continue
       if (match[1] === sessionId) {
-        if (!scope || await readSessionIdFromRolloutContent(full, throwOnAccessError, scope) === sessionId) return full
+        if (!scope && !history || await readSessionIdFromRolloutContent(full, throwOnAccessError, scope, history?.header) === sessionId) return full
         continue
       }
       candidates.push(full)
@@ -574,9 +582,9 @@ async function findRolloutFileBySessionId(
   if (exact) return exact
 
   for (const candidate of candidates) {
-    const contentSessionId = await readSessionIdFromRolloutContent(candidate, throwOnAccessError, scope)
+    const contentSessionId = await readSessionIdFromRolloutContent(candidate, throwOnAccessError, scope, history?.header)
     if (contentSessionId === sessionId) {
-      console.warn(`[codex-adapter] rollout file located via content session_id fallback (filename uuid did not match): ${candidate}`)
+      if (!history) console.warn(`[codex-adapter] rollout file located via content session_id fallback (filename uuid did not match): ${candidate}`)
       return candidate
     }
   }
@@ -632,6 +640,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     private readonly deps: {
       readonly dataDir: string
       readonly readWorkspaceHistory?: WorkspaceHistoryReader
+      readonly readOriginalNativeHistory?: OriginalNativeHistoryReader
       readonly codexBin?: string
       readonly tmux?: TmuxDriver
       /** 真实登录态所在的 CODEX_HOME,默认 ~/.codex;provision 从这里搬一份 auth.json 到
@@ -2288,7 +2297,8 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     // runtime)。ensureRuntime 现在从 meta 的 session_discovery + workspace_root(本轮新增
     // 持久化)重新推导出 rolloutPath(见 findRolloutFileBySessionId),readTrace 因此也能在
     // 无常驻 runtime 时工作。
-    const historical = await nativeHistorySource(h, this.deps.readWorkspaceHistory, () => this.readMetaFile(join(this.deps.dataDir, h.worker_id), h.seq))
+    const historical = await nativeHistorySource(h, this.deps.readWorkspaceHistory, () => this.readMetaFile(join(this.deps.dataDir, h.worker_id), h.seq),
+      externalExecutionRestriction(this.implId) && !this.deps.managedTerminal && !this.managedSession ? this.deps.readOriginalNativeHistory ?? null : undefined)
     let filePath: string
     let scope: ManagedNativeScope | undefined
     if (historical) {
@@ -2298,7 +2308,11 @@ export class CodexWorkerAdapter implements WorkerAdapter {
       if (meta.session_discovery === 'discovered') {
         try {
           const sessions = await nativeHistoryDirectory(historical, join(originalHome, 'sessions'))
-          rollout = await findRolloutFileBySessionId(sessions, h.session_ref)
+          const retained = historical.original ? {
+            entries: async (directory: string) => fs.readdir(await nativeHistoryDirectory(historical, directory), { withFileTypes: true }),
+            header: (file: string) => readNativeHistoryText(historical, file, true),
+          } : undefined
+          rollout = await findRolloutFileBySessionId(sessions, h.session_ref, false, undefined, retained)
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
         }
@@ -2343,6 +2357,10 @@ export class CodexWorkerAdapter implements WorkerAdapter {
       }
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { sourceAvailable: false, events: [], nextCursor: cursor ?? { offset: 0 } }
       throw err
+    }
+
+    if (historical?.original && parsedRolloutSessionId(raw, true) !== h.session_ref) {
+      return { sourceAvailable: false, events: [], nextCursor: cursor ?? { offset: 0 } }
     }
 
     // 半行纪律(对齐 cli-events.ts watch()):trace(rollout)文件由 codex 持续追加、这里懒

@@ -57,7 +57,7 @@ import type { ManagerKey } from '../workers/harness/ledger-types'
 import { BuiltinWorkerAdapter } from '../workers/builtin/adapter.js'
 import { ClaudeCodeAdapter } from '../workers/claude-code/adapter.js'
 import { CodexWorkerAdapter } from '../workers/codex/adapter.js'
-import type { WorkerAdapter, WorkerImplId, CapabilityBundle, WorkerCapabilityContext, SpawnSpec } from '../workers/types.js'
+import type { IncarnationHandle, WorkerAdapter, WorkerImplId, CapabilityBundle, WorkerCapabilityContext, SpawnSpec } from '../workers/types.js'
 import type { BuiltinRuntimeFactory } from '../workers/builtin/runtime.js'
 
 import { ManagerRegistry, SYSTEM_TASKS_MANAGER_KEY } from './registry.js'
@@ -653,6 +653,10 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
 
   // --- step 2:把空壳 Map 交给 harness ---
   const harness = new WorkerHarness(harnessDeps)
+  const readOriginalNativeHistory = async (handle: IncarnationHandle) => {
+    const original = await harness.readOriginalNativeHistory(handle)
+    return original && { ...original, connectionHome: join(agentDir, 'worker-impls', 'runtime', handle.worker_id) }
+  }
 
   // --- step 3 + 4:构造三个 adapter 时传 harness.handleStateChange,再 set 回同一个 Map ---
   adapters.set(
@@ -673,6 +677,7 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
     'claude-code',
     new ClaudeCodeAdapter({
       dataDir: adapterDataDir('claude-code'),
+      readOriginalNativeHistory,
       readWorkspaceHistory: handle => handle.incarnation_id ? harness.workspaceHistoryRead(handle.worker_id, handle.incarnation_id) : Promise.resolve(null),
       onStateChange: harness.handleStateChange,
       onNativeActivity: harness.handleNativeActivity,
@@ -683,6 +688,7 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
     'codex',
     new CodexWorkerAdapter({
       dataDir: adapterDataDir('codex'),
+      readOriginalNativeHistory,
       readWorkspaceHistory: handle => handle.incarnation_id ? harness.workspaceHistoryRead(handle.worker_id, handle.incarnation_id) : Promise.resolve(null),
       onStateChange: harness.handleStateChange,
       onNativeActivity: harness.handleNativeActivity,

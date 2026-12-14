@@ -4486,6 +4486,29 @@ export class WorkerHarness {
     return this.deps.workspaces.hasHistory()
   }
 
+  /** Original native history only. Resolve the retained worker and workspace without launching or provisioning. */
+  async readOriginalNativeHistory(handle: IncarnationHandle) {
+    if (!handle.incarnation_id || !externalExecutionRestriction(handle.impl)) return null
+    const unavailable = () => new Error('CAPABILITY_UNKNOWN: original native history ownership unavailable')
+    const read = async () => {
+      const found = await this.deps.ledger.findWorker(handle.worker_id)
+      const incarnation = found?.worker.incarnations.find(item => item.incarnation_id === handle.incarnation_id)
+      if (!found || !incarnation || !isExecutableIncarnation(incarnation) || incarnation.impl !== handle.impl
+        || incarnation.seq !== handle.seq || incarnation.session_ref !== handle.session_ref
+        || handle.query_id !== undefined && incarnation.query_id !== handle.query_id) throw unavailable()
+      await this.requireWorkspaceOwnership(handle.worker_id, incarnation.workspace)
+      if (await this.deps.workspaces.locateHistory(found.managerKey, handle.worker_id, handle.incarnation_id!)) throw unavailable()
+      const workspace = await this.deps.workspaces.resolveExisting(handle.worker_id, incarnation.workspace, found.worker.workspace_id)
+      if (workspace.root !== await fs.realpath(incarnation.workspace)) throw unavailable()
+      const { dev, ino } = await fs.stat(workspace.root, { bigint: true })
+      return { manager: found.managerKey, recordedRoot: incarnation.workspace, workspace, dev, ino }
+    }
+    const original = await read()
+    return { recordedRoot: original.recordedRoot, workspace: original.workspace, verify: async () => {
+      if (!isDeepStrictEqual(await read(), original)) throw unavailable()
+    } }
+  }
+
   /** Closed history only. The returned managed scope is never supplied to execution or write entrypoints. */
   async workspaceHistoryRead(workerId: string, incarnationId: string) {
     const readOwner = async () => {

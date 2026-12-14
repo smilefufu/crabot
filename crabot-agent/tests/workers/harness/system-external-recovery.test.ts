@@ -178,6 +178,21 @@ describe.each(['codex', 'claude-code'] as const)('system legacy %s', impl => {
   })
 })
 
+it('binds a restricted original trace to the existing worker, owner, native session and workspace', async () => {
+  const { harness, ledger, handle, adapter } = await fixture('claude-code')
+  const before = (await ledger.findWorker(workerId))!.worker
+  const binding = await harness.readOriginalNativeHistory(handle)
+  expect(binding?.recordedRoot).toBe(before.incarnations[0].workspace)
+  expect(binding?.workspace.root).toBe(await fs.realpath(before.incarnations[0].workspace))
+  await expect(binding!.verify()).resolves.toBeUndefined()
+  await expect(harness.readOriginalNativeHistory({ ...handle, seq: 2 })).rejects.toThrow()
+  await ledger.upsertWorker(managerKey, workerId, current => ({ ...current!, incarnations: current!.incarnations.map(inc =>
+    ({ ...inc, session_ref: 'changed-session' })) }))
+  await expect(binding!.verify()).rejects.toThrow()
+  expect(adapter.state).not.toHaveBeenCalled()
+  expect(adapter.resume).not.toHaveBeenCalled()
+})
+
 it('preserves unknown stop when the original external process is no longer bound to its adapter', async () => {
   const { harness, adapter, ledger } = await fixture('claude-code')
   vi.mocked(adapter.kill).mockRejectedValue(Object.assign(Error('original process unavailable'), { code: 'OUTCOME_UNKNOWN' }))
