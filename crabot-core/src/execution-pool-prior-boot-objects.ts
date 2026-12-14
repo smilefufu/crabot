@@ -3,7 +3,9 @@ import path from 'node:path'
 import { ExecutionControlError, controlUuid } from './execution-control-protocol.js'
 import { ExecutionPlatformRecordFile } from './execution-platform-record-file.js'
 import { copyResourceFloor } from './execution-resource-floor.js'
+import { copyPoolLease } from './execution-resource-ledger.js'
 import { readExecutionOriginalBackendCreation, readExecutionOriginalBackendObjects, readExecutionOriginalBackendInventory, verifyExecutionOriginalBackendSavedPlans } from './execution-prior-boot-objects.js'
+import type { ExecutionPlatformRecordMap } from './execution-platform-state-types.js'
 import type { ExecutionPoolInstancePriorBootSource } from './execution-pool-prior-boot-types.js'
 
 type OriginalInput = Parameters<typeof readExecutionOriginalBackendObjects>[0]
@@ -19,6 +21,43 @@ interface Proof {
 }
 const unknown = (): never => { throw new ExecutionControlError('OUTCOME_UNKNOWN') }
 type Slot = ExecutionPoolInstancePriorBootSource['slots'][number]
+interface BootInventoryRows {
+  domains: ExecutionPlatformRecordMap['domain'][]
+  leases: ExecutionPlatformRecordMap['pool_lease'][]
+  slots: ExecutionPlatformRecordMap['work_slot'][]
+  commitments: ExecutionPlatformRecordMap['commitment'][]
+}
+
+/** Only for matching inert pool objects before instance recovery. No SQL attachment or credit return. */
+export function readExecutionPoolBootDomains(input: Pick<Input, 'context' | 'plans' | 'egressImage' | 'assertCurrent'>,
+  observed: ReadonlySet<string>, rows: BootInventoryRows) {
+  const bound = new Set(rows.domains.map(row => row.sandbox_id))
+  return rows.domains.map(domain => {
+    if (domain.sandbox_id !== null || !observed.has(domain.domain_id)) return domain
+    const claims = rows.leases.filter(row => row.kind === 'work' && row.domain_id === domain.domain_id)
+    if (claims.length !== 1 || !['preparing', 'stopping', 'unknown'].includes(domain.state)) return unknown()
+    const lease = copyPoolLease(claims[0])
+    const slot = rows.slots.find(row => row.baseline_id === lease.baseline_id)
+    if (lease.kind !== 'work' || !slot?.lease || slot.lease.lease_id !== lease.lease_id
+      || slot.identity.boot_id !== lease.boot_id || slot.instance_id !== domain.owner.instance_id
+      || slot.lease.domain_id !== domain.domain_id) return unknown()
+    const commitment = rows.commitments.find(row => row.commitment_id === domain.commitment_id)
+    if (!commitment || !['committed', 'unknown'].includes(commitment.state)
+      || !isDeepStrictEqual(slot.lease.resources, commitment.resources)
+      || [lease, slot.lease, commitment].some(row => row.commitment_id !== domain.commitment_id
+        || row.execution_id !== domain.execution_id || !isDeepStrictEqual(row.owner, domain.owner))) return unknown()
+    const [material] = readExecutionOriginalBackendCreation({
+      ...input, account: { uid: lease.uid, gid: lease.gid },
+      source: { uid: lease.uid, instance_id: domain.owner.instance_id, source_boot_id: lease.boot_id,
+        subjects: [{ domain, parent: slot.parent, resources: commitment.resources }] },
+    })
+    if (material.creation.phase !== 'dispatching' || material.receipt?.state !== 'created'
+      || bound.has(material.receipt.sandbox_id)) return unknown()
+    bound.add(material.receipt.sandbox_id)
+    return { ...domain, sandbox_id: material.receipt.sandbox_id }
+  })
+}
+
 function inputFor<T extends Pick<Input, 'source' | 'assertCurrent'>>(input: T, row: Slot, subject: boolean) {
   const s = row.source, domain = s.domain, slot = s.work_slot
   const resources = s.commitment?.resources ?? (domain?.state === 'stopped' && !s.lease && slot?.lease?.resource_floor ? slot.lease.resources : null)

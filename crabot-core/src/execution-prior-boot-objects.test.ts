@@ -10,7 +10,7 @@ import { executionPriorBootRemovalTargets, removeExecutionPriorBootObjects } fro
 import { readExecutionPriorBootObjects, verifyExecutionPriorBootSavedObjects } from './execution-prior-boot-objects.js'
 import { readExecutionOriginalBackendObjects, verifyExecutionOriginalBackendSavedObjects } from './execution-prior-boot-objects.js'
 import type { OpenSandboxExecutionPlan } from './execution-opensandbox-types.js'
-import { readExecutionPoolPriorBootObjects, verifyExecutionPoolPriorBootSavedPlans } from './execution-pool-prior-boot-objects.js'
+import { readExecutionPoolBootDomains, readExecutionPoolPriorBootObjects, verifyExecutionPoolPriorBootSavedPlans } from './execution-pool-prior-boot-objects.js'
 import { copyExecutionPoolBootSource } from './execution-pool-boot-source.js'
 import type { ExecutionPoolInstancePriorBootSource } from './execution-pool-prior-boot-types.js'
 import { executionPoolPriorBootRemovalTargets, removeExecutionPoolPriorBootObjects } from './execution-pool-prior-boot-removal.js'
@@ -282,6 +282,49 @@ describe('prior-boot original container ownership reader', () => {
       verifyExecutionPoolPriorBootSavedPlans(input,proof)
       for(const call of Object.values(f.platform))expect(call).not.toHaveBeenCalled()
     })
+  function lateCreation() {
+    const f = fixture(true), input = pool(f), row = input.source.slots[0].source
+    const domain = row.domain!, commitment = row.commitment!
+    domain.sandbox_id = null
+    domain.state = 'unknown'
+    commitment.state = 'unknown'
+    const records = { domains: [domain], leases: [row.lease!], slots: [row.work_slot!], commitments: [commitment] }
+    return { f, input, records, read: (ids = [domainId]) => readExecutionPoolBootDomains(input, new Set(ids), records) }
+  }
+
+  it('uses a verified late creation only for the pool inventory and preserves the original SQL graph for settlement', async () => {
+    const { f, input, records, read } = lateCreation(), before = structuredClone(records), files = f.files()
+    const [observed] = read()
+    expect(observed).toEqual({ ...before.domains[0], sandbox_id: sandboxId })
+    const plan = new PrivateExecutionJournal<OpenSandboxExecutionPlan>(input.plans, f.planFile, 65536).initial
+    const journal = new OpenSandboxCreationJournal(input.plans, plan)
+    journal.verifyOriginalForBoot(observed, boot, coreId)
+    expect(() => journal.verifyOriginalForBoot(records.domains[0], boot, coreId)).toThrow('OUTCOME_UNKNOWN')
+    expect(read([])).toEqual(before.domains)
+    const proof = await readExecutionPoolPriorBootObjects(input)
+    expect(proof.domains[0].objects.domains[0].receipt.sandbox_id).toBe(sandboxId)
+    expect(records).toEqual(before)
+    expect(f.files()).toEqual(files)
+  })
+
+  it.each(['accepted', 'missing', 'wrong boot', 'wrong owner', 'foreign slot', 'duplicate lease', 'reserved', 'stopped', 'other sandbox owner'] as const)(
+    'does not derive an unattached pool identity from %s', fault => {
+      const { f, records, read } = lateCreation()
+      if (fault === 'accepted') f.changeFile(f.receiptFile, r => { r.state = 'accepted';r.sandbox_id = null })
+      if (fault === 'missing') fs.unlinkSync(path.join(f.input.plans, f.receiptFile))
+      if (fault === 'wrong boot') records.leases[0].boot_id = previousBoot
+      if (fault === 'wrong owner') records.leases[0].uid++
+      if (fault === 'foreign slot') records.slots[0].lease!.lease_id = previousBoot
+      if (fault === 'duplicate lease') records.leases.push(structuredClone(records.leases[0]))
+      if (fault === 'reserved') records.commitments[0].state = 'reserved'
+      if (fault === 'stopped') records.domains[0].state = 'stopped'
+      if (fault === 'other sandbox owner') records.domains.push({ ...records.domains[0], domain_id: previousBoot, sandbox_id: sandboxId })
+      const before = structuredClone(records), files = f.files()
+      expect(() => read()).toThrow('OUTCOME_UNKNOWN')
+      expect(records).toEqual(before)
+      expect(f.files()).toEqual(files)
+    })
+
   it('uses only the exact persisted created ID when the original SQL attachment reply was lost',async()=>{
     const f=fixture(true),input=pool(f);input.source.slots[0].source.domain!.sandbox_id=null
     const source=structuredClone(input.source),proof=await readExecutionPoolPriorBootObjects(input)

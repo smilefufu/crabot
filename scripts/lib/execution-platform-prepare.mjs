@@ -639,7 +639,15 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
       }
       const store = new ExecutionPlatformState(state, profile.state_limits, assert, true)
       try {
-        const originals = store.list('domain'), domains = new Map(originals.map(row => [row.domain_id, row]))
+        let originals = store.list('domain')
+        if (recoverInstances.kind === 'pool' && observed.length) {
+          const { readExecutionPoolBootDomains } = await import('../../crabot-core/dist/execution-pool-prior-boot-objects.js')
+          originals = readExecutionPoolBootDomains({ context, plans: state + '/plans', egressImage: imageSet.images.egress.id, assertCurrent: assert },
+            new Set(observed.map(object => object.labels?.['crabot.domain_id'])), {
+              domains: originals, leases: store.list('pool_lease'), slots: store.list('work_slot'), commitments: store.list('commitment'),
+            })
+        }
+        const domains = new Map(originals.map(row => [row.domain_id, row]))
         const verifiedPlans = new Map()
         const planFor = id => {
           if (verifiedPlans.has(id)) return verifiedPlans.get(id)
