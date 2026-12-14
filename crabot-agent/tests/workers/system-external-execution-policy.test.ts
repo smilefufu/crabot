@@ -36,6 +36,11 @@ test.each(['linux', 'darwin', 'win32'] as const)('an installed %s personal insta
   vi.mocked(installedPersonalExecutionPlatform).mockReturnValue(platform)
   for (const impl of ['codex', 'claude-code'] as const) {
     expect(executionAdmission(impl, permissions)).toMatchObject({ status: 'blocked', reasons: [expect.stringContaining('子进程')] })
+    const detail = executionAdmission(impl, permissions).reasons.join(' ')
+    if (impl === 'claude-code') {
+      expect(detail).toMatch(/Bash.*文件工具.*MCP/)
+      if (platform === 'win32') expect(detail).toContain('WSL2')
+    } else expect(detail).toMatch(/工作区.*读取.*联网.*MCP/)
     expect(() => assertExecutionPolicy(impl, permissions, true)).toThrow(/EXECUTION_POLICY_UNSUPPORTED/)
   }
   expect(executionAdmission('builtin', permissions)).toEqual({ status: 'allowed', reasons: [] })

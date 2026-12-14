@@ -9,7 +9,7 @@ const { createWindowsMxcExecutionOwner, unpreparedWindowsExecutionReasons } = re
 // Exercise only the admission lifecycle here. The kernel and actual MXC have separate native cases.
 const signal = new AbortController().signal
 const file = (path, byte) => ({ path, sha256: byte.repeat(64) })
-function fixture(overrides = {}) {
+function fixture(overrides = {}, options = {}) {
   const calls = [], admitted = new Set()
   const scope = {}
   let current = true, status = 'prepared', allowHash = true
@@ -47,8 +47,8 @@ function fixture(overrides = {}) {
   }
   const launch = { executable: file('C:\\Installed\\wxc-exec.exe','a'), policy: file('C:\\Control\\policy.json','b'),
     directory: 'C:\\Control', requireCurrent() { if (!current) throw new Error('owner changed') } }
-  const owner = createWindowsMxcExecutionOwner({memory_bytes:10485760,pids:3,cpu_rate:1250},
-    async reference => { assert.equal(reference, 'bound work'); return launch },
+  const owner = createWindowsMxcExecutionOwner({memory_bytes:10485760,pids:options.pids ?? 3,cpu_rate:1250},
+    async reference => { assert.equal(reference, 'bound work'); await options.beforeResolve?.(); return launch },
     {native, digest: async path => allowHash ? (path === launch.executable.path ? 'a' : 'b').repeat(64) : 'f'.repeat(64)})
   return {owner,calls,launch,admitted,phase: p => {status=p},stale:()=>{current=false},badHash:()=>{allowHash=false}}
 }
@@ -168,4 +168,52 @@ test('Windows readiness diagnostics distinguish the current execution token and 
     createWindowsExecutionScope: () => ({}),
     closeWindowsExecutionScope: failure,
   })), ['PROFILE_UNQUALIFIED', 'OWNER_UNVERIFIED', 'RESOURCE_UNVERIFIED'])
+})
+
+test('outstanding Windows admissions are bounded before asynchronous reference lookup', async () => {
+  let release
+  let lookups = 0
+  const f = fixture({}, { pids: 1, beforeResolve: async () => {
+    if (++lookups === 1) await new Promise(resolve => { release = resolve })
+  } })
+  const pending = f.owner.prepare('bound work', signal)
+  try {
+    await assert.rejects(f.owner.prepare('bound work', signal), { code: 'CAPACITY_WAIT' })
+    assert.equal(lookups, 1)
+    assert.equal(f.admitted.size, 0)
+  } finally { release() }
+  const work = await pending
+  await assert.rejects(f.owner.prepare('bound work', signal), { code: 'CAPACITY_WAIT' })
+  assert.equal(lookups, 1)
+  work.cancel()
+  f.phase('stopped')
+  work.close()
+  const next = await f.owner.prepare('bound work', signal)
+  assert.equal(lookups, 2)
+  next.cancel()
+  f.phase('stopped')
+  next.close()
+  f.owner.close()
+})
+
+test('unconfirmed setup failure retains an admission until the same original job is closed', async () => {
+  const f = fixture({ prepareWindowsExecutionWork() { throw new Error('setup interrupted') } }, { pids: 1 })
+  let previous
+  await assert.rejects(f.owner.prepare('bound work', signal), error => {
+    previous = error.work
+    return error.code === 'OUTCOME_UNKNOWN'
+  })
+  await assert.rejects(f.owner.prepare('bound work', signal), { code: 'CAPACITY_WAIT' })
+  assert.equal(f.admitted.size, 1)
+  f.phase('stopped')
+  previous.close()
+  let later
+  await assert.rejects(f.owner.prepare('bound work', signal), error => {
+    later = error.work
+    return error.code === 'OUTCOME_UNKNOWN'
+  })
+  assert.notEqual(later, previous)
+  f.phase('stopped')
+  later.close()
+  f.owner.close()
 })
