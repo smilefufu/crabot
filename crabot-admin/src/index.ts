@@ -545,6 +545,18 @@ function normalizeSceneProfileTextField(
  */
 const CRABOT_HOME = process.env.CRABOT_HOME ?? path.resolve(__dirname, '../..')
 
+// Mirror Core's protected startup selection. Management must work even when the sandbox cannot report ready.
+function usesFixedModuleEnvironment(moduleId: string): boolean {
+  if (moduleId === 'crabot-agent') return true
+  if (moduleId !== 'admin-web') return false
+  const root = path.resolve(__dirname, '../..')
+  const installation = require('../../scripts/lib/cli-location.cjs').assertSelectedCli(root)
+  if (require('../../scripts/lib/system-host-execution.cjs').requiresManagedSystemExecution(installation)) return true
+  if (installation) return installation.scope === 'user' || installation.scope === 'desktop'
+  if (process.platform === 'darwin') return Boolean(require('../../scripts/lib/mac-app-binding.cjs').macAppPathForCore(root))
+  return process.platform === 'linux' && Boolean(require('../../scripts/lib/ubuntu-app-binding.cjs').ubuntuAppForCore(root))
+}
+
 /**
  * admin-web 伪 channel 的 id（spec 2026-06-10-master-chat-redesign §4）：manager 的
  * `send_message` 与 worker 的结果回报都经它路由回聊天界面。任务状态卡的归属判据。
@@ -10782,10 +10794,9 @@ export class AdminModule extends ModuleBase {
   private async handleStartModuleAdmin(params: {
     module_id: string
   }): Promise<{ status: 'accepted'; tracking_id: string }> {
-    if (params.module_id !== 'crabot-agent') await this.channelManager.ensureInstanceDefinition(params.module_id)
-    const mergedConfig = params.module_id === 'crabot-agent'
-      ? undefined
-      : await this.resolveModuleStartEnv(params.module_id)
+    const fixed = usesFixedModuleEnvironment(params.module_id)
+    if (!fixed) await this.channelManager.ensureInstanceDefinition(params.module_id)
+    const mergedConfig = fixed ? undefined : await this.resolveModuleStartEnv(params.module_id)
 
     return this.rpcClient.callModuleManager('start_module', {
       module_id: params.module_id,
@@ -10807,10 +10818,9 @@ export class AdminModule extends ModuleBase {
     module_id: string
     force?: boolean
   }): Promise<{ status: 'accepted'; tracking_id: string }> {
-    if (params.module_id !== 'crabot-agent') await this.channelManager.ensureInstanceDefinition(params.module_id)
-    const env = params.module_id === 'crabot-agent'
-      ? undefined
-      : await this.resolveModuleStartEnv(params.module_id)
+    const fixed = usesFixedModuleEnvironment(params.module_id)
+    if (!fixed) await this.channelManager.ensureInstanceDefinition(params.module_id)
+    const env = fixed ? undefined : await this.resolveModuleStartEnv(params.module_id)
     return this.rpcClient.callModuleManager('restart_module', {
       module_id: params.module_id,
       force: params.force,
