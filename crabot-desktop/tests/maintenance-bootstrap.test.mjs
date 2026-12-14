@@ -4,12 +4,12 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { tmpdir } from 'node:os'
 import { createRequire } from 'node:module'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 const desktop = fileURLToPath(new URL('../', import.meta.url)), require = createRequire(new URL('../package.json', import.meta.url))
 test('the GUI ships its exact fixed maintenance bootstrap and loads it independently without Core', { timeout: 90000 }, async t => {
-  const { desktopMaintenanceBootstrap } = await import('../../scripts/lib/desktop-maintenance-bootstrap.mjs')
+  const { desktopGuiBootstrap } = await import('../../scripts/lib/desktop-maintenance-bootstrap.mjs')
   const root = await fs.mkdtemp(path.join(tmpdir(), 'crabot-fixed-gui-bootstrap-'))
   t.after(() => fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }))
   const generated = path.join(desktop, 'dist/bootstrap')
@@ -23,9 +23,13 @@ test('the GUI ships its exact fixed maintenance bootstrap and loads it independe
     }
   }
   await walk(generated)
-  assert.deepEqual(files.sort(), [...desktopMaintenanceBootstrap, 'scripts/lib/desktop-first-launch.mjs', 'scripts/desktop/extract-paired-release.py', 'crabot-native/build/Release/crabot-native.node'].sort())
+  assert.deepEqual(files.sort(), [...desktopGuiBootstrap(), 'scripts/lib/desktop-first-launch.mjs', 'scripts/desktop/extract-paired-release.py', 'crabot-native/build/Release/crabot-native.node'].sort())
   const source = path.join(root, 'source'), bootstrap = path.join(source, 'dist/bootstrap')
   await fs.mkdir(source); await fs.cp(generated, bootstrap, { recursive: true })
+  if (process.platform === 'darwin') {
+    const vm = await import(pathToFileURL(path.join(bootstrap, 'scripts/lib/macos-vm-installation.mjs')).href)
+    assert.equal(typeof vm.prepareInstalledMacVm, 'function')
+  }
   for (const file of ['installation-entries.js', 'installation-removal.js', 'login-startup.js']) await fs.copyFile(path.join(desktop, 'dist', file), path.join(source, 'dist', file))
   await fs.writeFile(path.join(source, 'package.json'), '{"type":"module"}')
   const parser = path.join(source, 'node_modules/@electron/asar')
@@ -40,4 +44,15 @@ test('the GUI ships its exact fixed maintenance bootstrap and loads it independe
   const report = JSON.parse(await fs.readFile(path.join(root, 'report.json'), 'utf8'))
   assert.deepEqual(report, { fixed_gui_bootstrap_loaded: true, initial_frame_loaded: true, initial_job_loaded: true, source_exit_verifier_loaded: true, program_inventory_loaded: true, cli_entry_removal_loaded: true, native_helper_loaded: true, native_reference_query_loaded: true, core_present: false, business_mm_started: false,
     stop_called: false, host_executed: false, removal_published: false })
+})
+
+test('the packaged macOS GUI requires its first-launch VM preparation and its static dependencies', async () => {
+  const { verifyDesktopAsar } = await import('../../scripts/lib/desktop-asar.mjs')
+  for (const file of ['macos-vm-installation.mjs', 'cli-location.cjs', 'macos-vm-release.cjs']) {
+    const reader = { statFile: (_archive, entry) => {
+      if (entry === path.posix.join('dist/bootstrap/scripts/lib', file)) throw Error('missing ' + file)
+    } }
+    assert.throws(() => verifyDesktopAsar(reader, 'fixture', 'darwin'), { message: 'missing ' + file })
+    assert.doesNotThrow(() => verifyDesktopAsar(reader, 'fixture', 'linux'))
+  }
 })

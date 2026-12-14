@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { createRequire } from 'node:module'
 import vm from 'node:vm'
 import { verifyDesktopAsar, verifyInstallerAsar } from '../desktop-asar.mjs'
-import { desktopMaintenanceBootstrap } from '../desktop-maintenance-bootstrap.mjs'
+import { desktopGuiBootstrap, desktopMaintenanceBootstrap } from '../desktop-maintenance-bootstrap.mjs'
 const desktopRequire = createRequire(new URL('../../../crabot-desktop/package.json', import.meta.url))
 const builderRequire = createRequire(createRequire(desktopRequire.resolve('electron-builder')).resolve('app-builder-lib/package.json'))
 const asar = builderRequire('@electron/asar')
@@ -23,7 +23,7 @@ async function fixture(t, missingTray = false, installer = false, pair, omitted 
     'dist/installer-main.js', 'dist/retained-reinstall.js', 'dist/legacy-takeover.js',
     'dist/bootstrap/scripts/lib/legacy-desktop-discovery.mjs', 'dist/bootstrap/scripts/lib/legacy-desktop-handoff.mjs', 'dist/bootstrap/scripts/lib/legacy-desktop-programs.mjs', 'dist/bootstrap/scripts/lib/legacy-desktop-takeover.mjs', 'dist/bootstrap/scripts/desktop/legacy-python-bootstrap.json', 'dist/installer-preload.cjs', 'dist/installation-progress-window.js', 'dist/installation-entries.js',
     'dist/bootstrap/scripts/lib/desktop-payload.mjs', 'dist/bootstrap/scripts/lib/desktop-preparation-files.mjs', 'dist/bootstrap/scripts/lib/desktop-repair.mjs', 'dist/bootstrap/scripts/lib/desktop-program-proof.mjs', 'dist/bootstrap/scripts/lib/desktop-removal-proof.mjs', 'dist/bootstrap/scripts/lib/desktop-removal-host.mjs', 'dist/bootstrap/scripts/lib/module-process-start.cjs', 'dist/bootstrap/scripts/lib/instance-controller.mjs', 'dist/bootstrap/scripts/lib/core-release.mjs', 'dist/bootstrap/scripts/lib/physical-fs.cjs']) files[file] = 'installer fixture'
-  for (const file of desktopMaintenanceBootstrap) files['dist/bootstrap/' + file] = 'fixed maintenance fixture'
+  for (const file of desktopGuiBootstrap('darwin')) files['dist/bootstrap/' + file] = 'fixed maintenance fixture'
   for (const file of ['dist/operation-progress-window.js', 'dist/operation-progress.js', 'dist/ubuntu-removal-progress.js', 'dist/removal-progress-window.js', 'dist/removal-preload.cjs', 'dist/installation-entries.js', 'dist/installation-removal.js']) files[file] = 'fixed progress fixture'
   if (pair) files['dist/desktop-release.json'] = pair.text
   for (const file of omitted) delete files[file]
