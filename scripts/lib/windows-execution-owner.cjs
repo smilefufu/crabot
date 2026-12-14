@@ -1,0 +1,115 @@
+'use strict'
+const { createHash } = require('node:crypto')
+const fs = require('node:fs/promises')
+const { win32 } = require('node:path')
+
+async function digest(path, maximum, signal) {
+  const file = await fs.open(path, 'r')
+  try {
+    const stat = await file.stat()
+    if (!stat.isFile() || stat.size < 1 || stat.size > maximum) throw new Error('Unexpected Windows work material size')
+    const result = createHash('sha256')
+    const stream = file.createReadStream({ autoClose: false, signal })
+    for await (const block of stream) result.update(block)
+    return result.digest('hex')
+  } finally { await file.close() }
+}
+
+function localPath(path) {
+  return typeof path === 'string' && /^[a-z]:\\/i.test(path) && win32.normalize(path) === path && !/[\0\r\n"]/.test(path)
+}
+
+// Private to the trusted installation owner. Only its catalogue resolves a reference
+// to the pinned MXC image and policy. No business input supplies a program or argv.
+function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}) {
+  const native = dependencies.native ?? require('./process-identity.cjs')
+  const checksum = dependencies.digest ?? digest
+  if (native.isWindowsExecutionStandardUser() !== true) throw new Error('Windows MXC execution requires an interactive standard user')
+  const scope = native.createWindowsExecutionScope(budget.memory_bytes, budget.pids, budget.cpu_rate)
+  const retained = new Set()
+  let closed = false
+  async function prepare(reference, signal) {
+    signal.throwIfAborted()
+    if (closed) throw new Error('Windows execution owner has closed')
+    const selected = await resolveLaunch(reference, signal)
+    const directory = selected.directory
+    const image = selected.executable?.path, policy = selected.policy?.path
+    const imageHash = selected.executable?.sha256, policyHash = selected.policy?.sha256
+    if (!localPath(directory) || !localPath(image) || !localPath(policy) || win32.basename(image).toLowerCase() !== 'wxc-exec.exe'
+      || win32.dirname(policy) !== directory || win32.basename(policy).toLowerCase() !== 'policy.json'
+      || !/^[0-9a-f]{64}$/.test(imageHash) || !/^[0-9a-f]{64}$/.test(policyHash) || typeof selected.requireCurrent !== 'function') {
+      throw new Error('Expected verified Windows MXC image and original private policy')
+    }
+    const requireCurrent = selected.requireCurrent.bind(selected)
+    await requireCurrent(signal)
+    signal.throwIfAborted()
+    if (closed) throw new Error('Windows execution owner has closed')
+    const pins = []
+    const releasePins = () => {
+      while (pins.length) { native.releaseDirectoryPin(pins[pins.length - 1]); pins.pop() }
+    }
+    let original
+    try {
+      for (const dir of new Set([win32.dirname(image), directory])) pins.push(native.pinDirectory(dir))
+      if (!native.isPrivateDirectory(directory) || !native.isPrivateFile(policy)) throw new Error('Windows MXC control material is not private')
+      original = native.reserveWindowsExecutionWork(scope)
+    } catch (error) {
+      releasePins()
+      throw error
+    }
+    let attempted = false, cancelling = false, kernelClosed = false
+    const owned = Object.freeze({
+      observe() { return native.observeWindowsExecutionWork(original) },
+      async start(currentSignal) {
+        if (attempted || cancelling || kernelClosed) throw new Error('The original Windows work cannot start again')
+        attempted = true
+        try {
+          currentSignal.throwIfAborted()
+          if (await checksum(image, 512 * 1024**2, currentSignal) !== imageHash
+            || await checksum(policy, 1024**2, currentSignal) !== policyHash) throw new Error('Windows MXC work material changed')
+          await requireCurrent(currentSignal)
+          currentSignal.throwIfAborted()
+          if (cancelling || kernelClosed || native.isWindowsExecutionStandardUser() !== true || !native.isPrivateDirectory(directory) || !native.isPrivateFile(policy))
+            throw new Error('Windows work authorization has changed')
+          native.resumeWindowsExecutionWork(original)
+        } catch (error) {
+          if (!kernelClosed) owned.cancel()
+          throw error
+        }
+      },
+      cancel() {
+        if (kernelClosed) return
+        cancelling = true
+        native.terminateWindowsExecutionWork(original)
+      },
+      close() {
+        if (!kernelClosed) {
+          if (owned.observe().state !== 'stopped') throw new Error('Original Windows work tree exit has not been verified')
+          // This releases the kernel work handle. The caller still needs the original backend's own settlement proof.
+          native.closeWindowsExecutionWork(original)
+          kernelClosed = true
+        }
+        releasePins()
+        retained.delete(owned)
+      },
+    })
+    retained.add(owned)
+    try {
+      native.prepareWindowsExecutionWork(original, image, ['--config', policy], directory, [policy])
+    } catch (cause) {
+      let failure = cause
+      try { owned.cancel() } catch (stopError) { failure = new AggregateError([cause, stopError], 'Windows work still needs cancellation') }
+      const error = new Error('Windows work creation could not be verified', { cause: failure })
+      error.code = 'OUTCOME_UNKNOWN'
+      Object.defineProperty(error, 'work', { value: owned })
+      throw error
+    }
+    return owned
+  }
+  return Object.freeze({ prepare, close() {
+    if (retained.size) throw new Error('Windows execution owner still has retained work')
+    if (!closed) { native.closeWindowsExecutionScope(scope); closed = true }
+  } })
+}
+
+module.exports = { createWindowsMxcExecutionOwner }
