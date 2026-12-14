@@ -24,7 +24,7 @@ import { inspectInstance } from './lib/instance-runtime.mjs'
 import { launchBackgroundCore } from './lib/background-core.mjs'
 import scraplingRuntime from './lib/scrapling-runtime.cjs'
 import { runBounded } from './lib/scrapling-prepare.mjs'
-import { verifyCoreRelease } from './lib/core-release.mjs'
+import { verifyCoreRelease, verifyLinuxUserCoreBase } from './lib/core-release.mjs'
 import cliLocation from './lib/cli-location.cjs'
 import { prepareSystemStartupData } from './lib/system-startup-data.mjs'
 import { assertVersionMaintenanceAllowsStart } from './lib/version-maintenance.mjs'
@@ -34,8 +34,12 @@ import { resolveWebPort, isLoopbackListenHost } from './lib/web-port.mjs'
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const ROOT = resolve(__dirname, '..')
 const HOME_CRABOT = resolve(homedir(), '.crabot')
-if (existsSync(resolve(ROOT, 'core-release.json')) && !existsSync(resolve(ROOT, 'desktop-host.json'))) await verifyCoreRelease(ROOT)
-assertVersionMaintenanceAllowsStart(resolveCliDataDir({ homeDir: HOME_CRABOT }))
+const sealed = existsSync(resolve(ROOT, 'core-release.json'))
+const initialDataDir = resolveCliDataDir({ homeDir: HOME_CRABOT })
+const personal = process.platform === 'linux' && sealed
+  ? await (await import('./lib/linux-user-lifecycle.mjs')).installedLinuxUserLifecycle(ROOT, initialDataDir) : null
+if (sealed && !existsSync(resolve(ROOT, 'desktop-host.json'))) await (personal ? verifyLinuxUserCoreBase : verifyCoreRelease)(ROOT)
+assertVersionMaintenanceAllowsStart(initialDataDir)
 
 // auto-init：缺 instance.json → 同步调 crabot init（在 const OFFSET 读取前）
 if (!isDevelopmentTree(ROOT) && !hasInstance(HOME_CRABOT) && !management.readDesktopManagement(resolveCliDataDir({ homeDir: HOME_CRABOT }))) {
@@ -65,8 +69,15 @@ const DATA_DIR = resolveCliDataDir({ homeDir: HOME_CRABOT })
 const OFFSET = parseInt(process.env.CRABOT_PORT_OFFSET || '0', 10)
 // Hold the operation lock before environment preparation can write to DATA_DIR.
 // Version replacement must not race these earlier startup writers.
-let startupLock
-if (!hasInheritedCliLock(DATA_DIR)) {
+let startupLock, operation
+const inherited = hasInheritedCliLock(DATA_DIR)
+if (personal) {
+  if (DATA_DIR !== initialDataDir) throw new Error('个人数据目录已变化，请从原安装核实启动位置。')
+  if (inherited) throw new Error('原实例仍在维护，请完成维护后重新启动。')
+  operation = await personal.lock('start')
+  process.on('exit', () => releaseCliLock(operation))
+}
+if (!inherited) {
   try {
     startupLock = await acquireStartupLock(DATA_DIR, 'start')
     process.on('exit', () => releaseCliLock(startupLock))
@@ -76,7 +87,7 @@ if (!hasInheritedCliLock(DATA_DIR)) {
   }
 }
 assertVersionMaintenanceAllowsStart(DATA_DIR)
-const prepared = prepareCoreEnvironment({ root: ROOT, dataDir: DATA_DIR })
+const prepared = prepareCoreEnvironment({ root: ROOT, dataDir: DATA_DIR, loadInstallationEnv: personal ? false : undefined })
 Object.assign(process.env, prepared.env)
 
 if (!prepared.runtime && scraplingRuntime.runtimeRequired(DATA_DIR)) {
@@ -142,6 +153,24 @@ const single = checkSingleInstance(DATA_DIR)
 if (!single.ok) {
   console.error(`[crabot] already running (pid=${single.runningPid}). Run 'crabot stop' first.`)
   process.exit(1)
+}
+
+if (personal) {
+  // The fixed controller takes this lock itself for preflight, migrations and original Core birth.
+  releaseCliLock(startupLock)
+  startupLock = undefined
+  const ready = async record => {
+    console.log(`[crabot] MM ready (local IPC); Admin Web: http://localhost:${record.web_port}`)
+    await printSandboxObservation(record.generation)
+  }
+  try {
+    if (DAEMON_MODE) {
+      const { record } = await personal.start()
+      await ready(record)
+      console.log(`[crabot] Started. PID ${record.controller.pid}. Run \`crabot status\` to check, \`crabot stop\` to stop.`)
+    } else await personal.foreground(operation, ready)
+    process.exit(0)
+  } catch (error) { console.error(`[crabot] ${error.message}`); process.exit(1) }
 }
 
 const MM_PORT = 19000 + OFFSET

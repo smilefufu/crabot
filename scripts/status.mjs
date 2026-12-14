@@ -40,7 +40,10 @@ const ENDPOINTS = {
 // 受管实例以真实运行身份判定；模块 RPC 可达性单独报告，不能把暂时不可达当成停机。
 let modules = null, running = false, privateControl = false, liveGeneration
 try {
-  const instance = inspectInstance(DATA_DIR)
+  const personal = process.platform === 'linux' && existsSync(resolve(ROOT, 'core-release.json'))
+    ? await (await import('./lib/linux-user-lifecycle.mjs')).installedLinuxUserLifecycle(ROOT, DATA_DIR) : null
+  const observe = () => personal ? personal.current() : inspectInstance(DATA_DIR)
+  const instance = await observe()
   if (instance.state === 'legacy') {
     // Read-only compatibility; this is not an ownership proof and cannot authorize takeover/stop.
     modules = await probeMmModules(19000 + OFFSET)
@@ -49,9 +52,9 @@ try {
     privateControl = instance.record.control_transport === 'pipe'
     ENDPOINTS.mm.url = privateControl ? null : `http://localhost:${instance.record.mm_port}`
     if (privateControl) { ENDPOINTS.mm.transport = 'pipe'; ENDPOINTS.admin_rpc.url = null; ENDPOINTS.admin_rpc.transport = 'ipc' }
-    const snapshot = await probeMmModules(instance.record.mm_port, undefined, { dataDir: DATA_DIR })
-    const latest = inspectInstance(DATA_DIR)
-    if (latest.state === 'running' && latest.record.generation === instance.record.generation) {
+    const snapshot = await probeMmModules(instance.record.mm_port, undefined, { dataDir: DATA_DIR, expectedServer: personal ? instance.record.mm : undefined })
+    const latest = await observe()
+    if (latest.state === 'running' && latest.record.generation === instance.record.generation && latest.startupId === instance.startupId) {
       running = true; modules = snapshot; liveGeneration = latest.record.generation
       if (Number.isInteger(latest.record.web_port)) ENDPOINTS.admin_ui.url = `http://localhost:${latest.record.web_port}`
     }
