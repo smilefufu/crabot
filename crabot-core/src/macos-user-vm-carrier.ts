@@ -1,14 +1,19 @@
-import { spawn, type ChildProcess } from 'node:child_process'
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import type { Duplex } from 'node:stream'
 import path from 'node:path'
 import { TextDecoder, isDeepStrictEqual } from 'node:util'
 import { RuntimeRpcError, type WorkerProcessIdentity } from 'crabot-shared'
-import type { MacUserSandboxVmConfiguration } from './macos-user-vm-types.js'
+import { readMacUserSandboxVmTerminal } from './macos-user-vm-terminal.js'
+import type { MacUserSandboxVmConfiguration, MacUserSandboxVmTerminalBinding } from './macos-user-vm-types.js'
 
 interface CarrierHost {
   /** Original exclusive VM record, installation and resource reservation. No Actor-supplied proof. */
   assertOwner(): void
   requireCurrent(): Promise<void>
+  hostBootId(): string
+  /** Persist the original producer under the owner's existing launch intent before configure. */
+  bindOriginal(binding: MacUserSandboxVmTerminalBinding): void
+  confirmTerminalDirectory(binding: MacUserSandboxVmTerminalBinding): void
   program(): string
   inspectProcess(pid: number): WorkerProcessIdentity | null
   originalExited(original: WorkerProcessIdentity): boolean
@@ -16,6 +21,7 @@ interface CarrierHost {
 }
 type Profile = Omit<MacUserSandboxVmConfiguration, 'version' | 'command' | 'parent_started'>
 type Materials = readonly [number, number, number, number]
+type TerminalOutcome = 'stopped' | 'not_started' | 'unknown'
 const unavailable = () => new RuntimeRpcError('NOT_READY', '本机私有 VM 载体无法核验；请查看执行保护诊断后重试。')
 const closed = (v: unknown, fields: string): v is Record<string, unknown> => !!v && typeof v === 'object'
   && !Array.isArray(v) && Object.keys(v).sort().join(',') === fields
@@ -25,16 +31,28 @@ const failures = ['INVALID_CONFIGURATION', 'VIRTUALIZATION_UNAVAILABLE', 'VM_STA
 
 /** Fixed carrier transport only. It neither verifies guest execution protection nor releases a resource ledger. */
 export class MacUserSandboxVmCarrier {
-  private attempt?: object
+  private attempt?: { session?: CarrierSession }
   constructor(private readonly host: CarrierHost) {
     if (process.platform !== 'darwin') throw unavailable()
     host.assertOwner()
   }
 
-  async launch(input: Profile, materials: Materials): Promise<{ transport: Duplex; stop(): Promise<'stopped' | 'unknown'> }> {
+  /** Inspect only the bound attempt, including a failed launch which never returned a session. */
+  reobserve(binding: MacUserSandboxVmTerminalBinding): TerminalOutcome {
+    const attempt = this.attempt
+    if (!attempt?.session?.matches(binding)) return 'unknown'
+    return this.finish(attempt.session, attempt.session.observeTerminal('reobserve'))
+  }
+
+  private finish(session: CarrierSession, result: TerminalOutcome): TerminalOutcome {
+    if (result !== 'unknown' && this.attempt?.session === session) this.attempt = undefined
+    return result
+  }
+
+  async launch(input: Profile, materials: Materials): Promise<{ transport: Duplex; stop(): Promise<TerminalOutcome> }> {
     if (this.attempt) throw unavailable()
-    const attempt = this.attempt = {}
-    let session: CarrierSession | undefined
+    const attempt: { session?: CarrierSession } = {}
+    this.attempt = attempt
     try {
       if (!closed(input, 'cpu_count,disk,initrd_sha256,kernel_sha256,memory_bytes,terminal,vm_id') || !uuid(input.vm_id)
         || !integer(input.cpu_count) || !integer(input.memory_bytes) || input.memory_bytes % 1048576 !== 0
@@ -55,15 +73,14 @@ export class MacUserSandboxVmCarrier {
         || !/^[0-9]+:[0-9]+$/.test(observed.started) || !path.isAbsolute(program)
         || path.basename(program) !== 'crabot-user-sandbox-vm') throw unavailable()
       const parent = { ...observed }, config: MacUserSandboxVmConfiguration = { ...profile, version: 1, command: 'configure', parent_started: parent.started }
-      session = new CarrierSession(program, config, fds, parent, this.host)
+      const boot = this.host.hostBootId()
+      if (!uuid(boot)) throw unavailable()
+      const session = attempt.session = new CarrierSession(program, config, fds, parent, boot, this.host)
       await session.open()
-      return { transport: session.transport, stop: async () => {
-        const result = await session!.stop()
-        if (result === 'stopped' && this.attempt === attempt) this.attempt = undefined
-        return result
-      } }
+      return { transport: session.transport, stop: async () => this.finish(session, await session.stop()) }
     } catch {
-      if ((!session || await session.stop() === 'stopped') && this.attempt === attempt) this.attempt = undefined
+      if (attempt.session) this.finish(attempt.session, await attempt.session.stop())
+      else if (this.attempt === attempt) this.attempt = undefined
       throw unavailable()
     }
   }
@@ -73,6 +90,8 @@ class CarrierSession {
   private readonly child: ChildProcess
   readonly transport: Duplex
   private original?: WorkerProcessIdentity
+  private binding?: MacUserSandboxVmTerminalBinding
+  private readonly terminalFd: number
   private readonly seen = new Set<string>()
   private readonly changes = new Set<() => void>()
   private buffer = Buffer.alloc(0)
@@ -86,10 +105,11 @@ class CarrierSession {
   private failed = false
   private ended = false
   private readonly exited: Promise<void>
-  private stopping?: Promise<'stopped' | 'unknown'>
+  private stopping?: Promise<TerminalOutcome>
 
   constructor(private readonly program: string, private readonly config: MacUserSandboxVmConfiguration, materials: [number, number, number, number],
-    private readonly parent: WorkerProcessIdentity, private readonly host: CarrierHost) {
+    private readonly parent: WorkerProcessIdentity, boot: string, private readonly host: CarrierHost) {
+    this.terminalFd = materials[3]
     this.child = spawn(program, [], { cwd: '/', env: { PATH: '/usr/bin:/bin', LANG: 'C' },
       stdio: ['pipe', 'pipe', 'pipe', materials[0], materials[1], materials[2], 'pipe', materials[3]] })
     const channels: readonly (NodeJS.ReadableStream | NodeJS.WritableStream | null | undefined)[] = this.child.stdio
@@ -101,6 +121,12 @@ class CarrierSession {
         if (!peer || peer.pid !== this.child.pid || peer.parent !== parent.pid || peer.owner !== parent.owner
           || !/^[0-9]+:[0-9]+$/.test(peer.started) || path.normalize(peer.executable) !== path.normalize(program)) throw unavailable()
         this.original = { ...peer }
+        const binding: MacUserSandboxVmTerminalBinding = { vm_id: config.vm_id, started: peer.started, host_boot_id: boot,
+          subject: { pid: peer.pid, parent_pid: parent.pid, parent_started: parent.started, owner_uid: Number(parent.owner) },
+          terminal: { ...config.terminal } }
+        host.assertOwner()
+        if (host.bindOriginal(structuredClone(binding)) !== undefined) throw unavailable()
+        this.binding = binding
       } catch { this.fail() }
     })
     this.child.once('error', () => this.fail())
@@ -121,11 +147,32 @@ class CarrierSession {
     await this.wait('connected', 65000); await this.current()
   }
 
-  stop(): Promise<'stopped' | 'unknown'> {
+  matches(binding: MacUserSandboxVmTerminalBinding): boolean {
+    return !!this.binding && isDeepStrictEqual(binding, this.binding)
+  }
+
+  observeTerminal(source: 'stop' | 'reobserve'): TerminalOutcome {
+    const original = this.original, binding = this.binding
+    if (!this.ended || !original || !binding) return 'unknown'
+    try {
+      const record = readMacUserSandboxVmTerminal(this.terminalFd, binding, {
+        assertOwner: () => this.host.assertOwner(),
+        originalExited: () => this.host.originalExited(original),
+        confirmDurable: () => this.host.confirmTerminalDirectory(structuredClone(binding)),
+      })
+      if (record.event === 'not_started') {
+        return this.seen.has('running') || this.seen.has('stopped') ? 'unknown' : 'not_started'
+      }
+      if (source === 'stop' && (this.invalid || !this.seen.has('stopped'))) return 'unknown'
+      return 'stopped'
+    } catch { return 'unknown' }
+  }
+
+  stop(): Promise<TerminalOutcome> {
     return this.stopping ??= this.stopOriginal()
   }
 
-  private async stopOriginal(): Promise<'stopped' | 'unknown'> {
+  private async stopOriginal(): Promise<TerminalOutcome> {
     if (!this.ended && !this.invalid && !this.failed && this.configured && !this.stopSent) {
       this.stopSent = true
       try { await this.send({ version: 1, command: 'stop', vm_id: this.config.vm_id }) } catch { this.fail() }
@@ -134,15 +181,12 @@ class CarrierSession {
       if (this.original) try { this.host.terminate(this.original) } catch { /* Retain the original attempt as unknown. */ }
       await this.waitClose(5000)
     }
-    try {
-      return !this.invalid && this.seen.has('stopped') && this.ended && this.original && this.host.originalExited(this.original)
-        ? 'stopped' : 'unknown'
-    } catch { return 'unknown' }
+    return this.observeTerminal('stop')
   }
 
   private async current(): Promise<void> {
     this.host.assertOwner(); await this.host.requireCurrent(); this.host.assertOwner()
-    if (this.invalid || this.failed || this.ended || this.seen.has('stopped') || !this.original || this.host.program() !== this.program
+    if (this.invalid || this.failed || this.ended || this.seen.has('stopped') || !this.binding || !this.original || this.host.program() !== this.program
       || !isDeepStrictEqual(this.parent, this.host.inspectProcess(this.parent.pid))
       || !isDeepStrictEqual(this.original, this.host.inspectProcess(this.original.pid))) throw unavailable()
   }
@@ -232,11 +276,15 @@ class CarrierSession {
   }
 }
 
-export function createMacUserSandboxVmCarrier(coreRoot: string, owner: Pick<CarrierHost, 'assertOwner' | 'requireCurrent'>): MacUserSandboxVmCarrier {
+export function createMacUserSandboxVmCarrier(coreRoot: string,
+  owner: Pick<CarrierHost, 'assertOwner' | 'requireCurrent' | 'bindOriginal' | 'confirmTerminalDirectory'>): MacUserSandboxVmCarrier {
   if (process.platform !== 'darwin') throw unavailable()
   const native = require('../../scripts/lib/process-identity.cjs'), build = require('../../scripts/lib/native-build.cjs')
   const { probeKnownProcessExit } = require('../../scripts/lib/known-process-exit.cjs')
   return new MacUserSandboxVmCarrier({ assertOwner: () => owner.assertOwner(), requireCurrent: () => owner.requireCurrent(),
+    hostBootId: () => execFileSync('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'],
+      { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', LANG: 'C' }, timeout: 1000, maxBuffer: 256 }).trim().toLowerCase(),
+    bindOriginal: binding => owner.bindOriginal(binding), confirmTerminalDirectory: binding => owner.confirmTerminalDirectory(binding),
     program: () => build.resolveMacUserSandboxVm(coreRoot), inspectProcess: (pid: number) => native.inspectProcess(pid),
     originalExited: original => probeKnownProcessExit([original]).state === 'stopped',
     terminate: original => native.terminateKnownProcess(original) })
