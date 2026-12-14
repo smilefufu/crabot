@@ -130,7 +130,7 @@ function readMacVmBuildFile(file, maximum) {
   } finally { fs.closeSync(fd) }
 }
 
-function resolveMacUserSandboxVm(root) {
+function resolveMacUserSandboxVm(root, expectedSha256) {
   if (process.platform !== 'darwin') throw failure('当前平台不支持 macOS 私有虚拟机')
   const directory = path.dirname(resolveNative(root)), program = path.join(directory, 'crabot-user-sandbox-vm')
   try {
@@ -141,6 +141,7 @@ function resolveMacUserSandboxVm(root) {
     if (!record || Object.keys(record).sort().join(',') !== 'base_signature,sha256,signature,version' || record.version !== 1
       || !/^[0-9a-f]{64}$/.test(record.signature) || record.base_signature !== base.signature
       || isSourceTree(root) && record.signature !== macUserSandboxVmSignature(root, base.signature)
+      || expectedSha256 !== undefined && record.sha256 !== expectedSha256
       || record.sha256 !== sha(readMacVmBuildFile(program, 8 * 1024 * 1024)) || !(fs.statSync(program).mode & 0o111)) throw Error('unqualified')
     return program
   } catch {
