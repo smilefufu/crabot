@@ -14,8 +14,8 @@ export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
   const deb = ubuntu && ubuntu.ubuntuAppForCore(coreRoot)
   if (!app && !deb && installation?.scope !== 'user' && installation?.scope !== 'desktop') return undefined
 
-  let originalVmReason: ExecutionControlReasonCode | undefined
-  function reason(): ExecutionControlReasonCode {
+  let originalVmReason: ExecutionControlReasonCode | undefined = 'PROFILE_UNQUALIFIED'
+  function reason(): ExecutionControlReasonCode | undefined {
     if (deb) {
       try {
         if (ubuntu.ubuntuAppForCore(coreRoot) !== deb || ubuntu.requireUbuntuAppBinding({ coreRoot }).data_dir !== dataDir) return 'CONTROL_UNVERIFIED'
@@ -29,7 +29,7 @@ export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
           || requireExistingDataRoot(bound.data_dir) !== dataDir) return 'CONTROL_UNVERIFIED'
       } catch { return 'CONTROL_UNVERIFIED' }
     }
-    return originalVmReason ?? 'PROFILE_UNQUALIFIED'
+    return originalVmReason
   }
 
   const windowsReasons: ExecutionControlReasonCode[] | undefined = platform === 'win32'
@@ -43,9 +43,10 @@ export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
     bindProtectedWork: linux?.bindProtectedWork,
     createUserSandboxSettingAuthority: linux?.createUserSandboxSettingAuthority,
     recoverOriginalVm: platform === 'darwin' && dataDir ? async () => {
+      originalVmReason = undefined
       try {
         const { recoverMacUserVmForCore } = await import('./macos-user-vm-startup.js')
-        originalVmReason = await recoverMacUserVmForCore(coreRoot, dataDir)
+        originalVmReason = await recoverMacUserVmForCore(coreRoot, dataDir) ?? 'PROFILE_UNQUALIFIED'
       } catch { originalVmReason = 'CONTROL_UNVERIFIED' }
     } : undefined,
     async assertReady(): Promise<void> {
@@ -53,8 +54,11 @@ export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
     },
     async observe(): Promise<NonNullable<GetLocalUserSandboxStatusResult>> {
       if (linux) return linux.observe()
+      const currentReason = reason()
+      const reasons = currentReason ? [currentReason] : []
       return {
-        deployment_mode: 'user', state: 'not_ready', reason_codes: windowsReasons ? [...windowsReasons] : [reason()],
+        deployment_mode: 'user', state: currentReason ? 'not_ready' : 'unknown',
+        reason_codes: windowsReasons ? [...windowsReasons] : reasons,
         core_version: version, observed_at: new Date().toISOString(),
         user_sandbox: {
           platform, desired_policy: 'enabled', running_policy: 'enabled', settings_revision: 0, owner_verification: 'unavailable',

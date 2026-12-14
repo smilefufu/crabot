@@ -40,6 +40,40 @@ describe.skipIf(process.platform !== 'darwin')('unprepared self-contained Mac Ap
     await expect(protection!.assertReady()).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
   })
 
+  it('reports an unknown observation while checking original VM storage and never rechecks on read', async () => {
+    const f = appFixture()
+    const mac = require('../../scripts/lib/mac-app-binding.cjs')
+    vi.spyOn(mac, 'bindingFile').mockReturnValue(f.file)
+    const preparing = path.join(f.data, '.macos-user-vm-preparing')
+    fs.mkdirSync(preparing, { mode: 0o700 })
+    const protection = unpreparedUserSandbox(f.core, f.data)!
+    const recovery = protection.recoverOriginalVm!()
+    const pending = await protection.observe()
+    expect(isExecutionProtectionStatus(pending)).toBe(true)
+    expect(pending).toMatchObject({ deployment_mode: 'user', state: 'unknown', reason_codes: [],
+      user_sandbox: { desired_policy: 'enabled', running_policy: 'enabled', owner_verification: 'unavailable' } })
+    await expect(protection.assertReady()).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
+    await recovery
+    expect(await protection.observe()).toMatchObject({ state: 'not_ready', reason_codes: ['STORAGE_UNAVAILABLE'] })
+    fs.rmdirSync(preparing)
+    expect(await protection.observe()).toMatchObject({ state: 'not_ready', reason_codes: ['STORAGE_UNAVAILABLE'] })
+    const reopened = unpreparedUserSandbox(f.core, f.data)!
+    await reopened.recoverOriginalVm!()
+    expect(await reopened.observe()).toMatchObject({ state: 'not_ready', reason_codes: ['PROFILE_UNQUALIFIED'] })
+  })
+
+  it('keeps an independently verified App binding failure visible during the VM check', async () => {
+    const f = appFixture()
+    const mac = require('../../scripts/lib/mac-app-binding.cjs')
+    vi.spyOn(mac, 'bindingFile').mockReturnValue(f.file)
+    fs.writeFileSync(f.file, 'unreadable record')
+    const protection = unpreparedUserSandbox(f.core, f.data)!
+    const recovery = protection.recoverOriginalVm!()
+    const pending = await protection.observe()
+    await recovery
+    expect(pending).toMatchObject({ state: 'not_ready', reason_codes: ['CONTROL_UNVERIFIED'] })
+  })
+
   it.each(['other-data', 'missing-marker', 'invalid-marker', 'missing-binding'] as const)('retains management and denies business on %s', async failure => {
     const f = appFixture()
     const marker = path.join(f.core, 'desktop-host.json')
