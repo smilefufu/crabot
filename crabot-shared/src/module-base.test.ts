@@ -17,6 +17,7 @@ import { MEMORY_DATA_RPC_METHODS } from './memory-access.js'
 const SENSITIVE_METHODS: SensitiveRpcMethod[] = [
   'verify_user_sandbox_human',
   'admin_user_sandbox_setting',
+  'agent_user_external_worker',
   'agent_builtin_shell',
   'agent_mcp',
   'get_mcp_call_admission_status',
@@ -207,8 +208,8 @@ test('get_agent_config puts bearer only in Authorization on sensitive transport'
   }
 })
 
-test('settings never send credentials through HTTP or standalone control, and the HTTP listener has no setting methods', async () => {
-  const methods = ['admin_user_sandbox_setting', 'verify_user_sandbox_human'] as const
+test('sensitive local controls never use HTTP or standalone control, and the HTTP listener has no corresponding methods', async () => {
+  const methods = ['admin_user_sandbox_setting', 'verify_user_sandbox_human', 'agent_user_external_worker'] as const
   let server!: http.Server, requests = 0, calls = 0
   class Probe extends ModuleBase {
     protected async onStart() { for (const method of methods) this.registerMethod(method, () => { calls++; return {} }) }

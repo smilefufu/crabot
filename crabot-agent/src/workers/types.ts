@@ -1,5 +1,7 @@
 import type { WorkspaceRelocationIncarnation, WorkerProcessIdentity } from 'crabot-shared'
 import type { ModelFormat } from 'crabot-shared'
+import type { PersonalInputResult, WorkerContractState, WorkerTerminalView } from 'crabot-shared/dist/personal-external-worker.js'
+export type { WorkerContractState, WorkerTerminalView } from 'crabot-shared/dist/personal-external-worker.js'
 import type { ToolDefinition, LLMAdapter } from '../engine/index.js'
 import type { LLMThinkingConfig } from '../engine/llm-adapter-types.js'
 import type { Resolvable } from '../engine/types.js'
@@ -155,13 +157,12 @@ export interface WorkerImplementationStatus {
   /** 必须脱敏；不得包含 endpoint credential、Authorization、assertion、terminal bytes 或本地 secret 路径。 */
   detail?: string
 }
-export type WorkerContractState = 'running' | 'idle' | 'exited'
 export type CliControlState =
   | { readonly kind: 'running' }
   | { readonly kind: 'waiting_text' }
   | { readonly kind: 'waiting_action'; readonly reason: string }
   | { readonly kind: 'exited'; readonly reason?: IncarnationEndReason }
-export type InitialInputDisposition = 'accepted' | 'not_pasted' | 'pending_in_ui'
+export type InitialInputDisposition = PersonalInputResult['disposition']
 export type IncarnationEndReason =
   | 'completed' | 'failed' | 'killed' | 'superseded' | 'crashed' | 'pre_migration'
 
@@ -438,9 +439,7 @@ export interface IncarnationRef {
  * 3. 后续再接新信号(比如 cc 拿到真实终态、或带上本轮耗时)是加一个具名字段,所有调用点
  *    不动。
  */
-export interface InitialInputResult {
-  readonly control_state: CliControlState['kind']
-  readonly disposition: InitialInputDisposition
+export interface InitialInputResult extends PersonalInputResult {
   readonly report?: StateChangeReport
 }
 
@@ -487,12 +486,6 @@ export interface StateChangeReport {
   /** cc Notification 的解析载荷；harness 映射为 manager-facing detail。 */
   readonly notification?: { readonly type: string; readonly message?: string; readonly title?: string }
 }
-
-export type WorkerTerminalView =
-  | { kind: 'live_terminal'; text: string; captured_at: string }
-  | { kind: 'final_terminal'; text: string; captured_at: string }
-  | { kind: 'headless_text'; text: string; captured_at?: string }
-  | { kind: 'unavailable'; unavailable_reason: string }
 
 export interface DetectResult {
   installed: boolean

@@ -41,6 +41,10 @@ const nonTextControl = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]|\r
 const uint64 = (value: unknown): value is string => typeof value === 'string' && /^(?:0|[1-9][0-9]{0,19})$/.test(value)
   && BigInt(value) <= 18446744073709551615n
 
+export function isExecutionTerminalText(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && !nonTextControl.test(value) && Buffer.from(value).toString('utf8') === value
+}
+
 export function isExecutionWorkerRuntimeBinding(value: unknown): value is ExecutionWorkerRuntimeBinding {
   return fields(value, 'device,inode') && uint64(value.device) && uint64(value.inode) && value.inode !== '0'
 }
@@ -60,8 +64,7 @@ export function parseExecutionTerminalRequest(bytes: Buffer): ExecutionTerminalR
       }
       case 'paste': {
         const text = input.text
-        if (keys !== 'id,operation,text' || typeof text !== 'string' || !text.length || nonTextControl.test(text)
-          || Buffer.from(text).toString('utf8') !== text) throw invalid()
+        if (keys !== 'id,operation,text' || !isExecutionTerminalText(text)) throw invalid()
         return { id, operation: 'paste', text }
       }
       case 'keys': {
