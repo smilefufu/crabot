@@ -64,6 +64,38 @@ async function fixture() {
 }
 
 describe.skipIf(process.platform === 'win32')('qualified personal external execution owner with a real original presence record', () => {
+  it.each(['before-reserve', 'before-dispatch'] as const)('refuses ineligible native protection %s without consuming a slot', async stage => {
+    const f = await fixture()
+    const missing = Object.assign(new Error('native sandbox unavailable'), { code: 'NOT_READY' })
+    if (stage === 'before-reserve') f.beforeAuthorize.mockRejectedValueOnce(missing)
+    else f.beforeVerify.mockResolvedValueOnce(undefined).mockRejectedValueOnce(missing)
+    await expect(f.call(f.register(fresh()))).rejects.toMatchObject({ code: 'NOT_READY' })
+    expect(f.launches).toEqual([])
+    expect(f.persisted()).toEqual([])
+    expect(f.host.confirmStopped).not.toHaveBeenCalled()
+    await Promise.all(Array.from({ length: 3 }, () => f.call(f.register(fresh()))))
+    expect(f.persisted()).toHaveLength(3)
+  })
+
+  it('retains a started tool that refused its own sandbox until the original facility settles the complete boundary', async () => {
+    const f = await fixture()
+    f.beforeLaunch.mockRejectedValueOnce(Object.assign(new Error('native sandbox startup failed'), { code: 'NOT_READY' }))
+    await expect(f.call(f.register(fresh()))).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' })
+    const [failed] = f.persisted()
+    expect(failed).toMatchObject({ phase: 'dispatching', presence_id: f.launches[0] })
+    const nextAgent = {}
+    await f.call(f.register(fresh()), nextAgent)
+    await f.call(f.register(fresh()), nextAgent)
+    await expect(f.call(f.register(fresh()), nextAgent)).rejects.toMatchObject({ code: 'CAPACITY_WAIT' })
+    f.host.confirmStopped.mockImplementation(async original => original.presence_id === failed.presence_id)
+    f.control.revokeOwner(f.owner)
+    await vi.waitFor(() => expect(f.persisted()).toHaveLength(2))
+    expect(f.persisted().map(p => p.presence_id)).not.toContain(failed.presence_id)
+    await f.call(f.register(fresh()), nextAgent)
+    expect(f.persisted()).toHaveLength(3)
+    expect(f.launches).toHaveLength(4)
+  })
+
   it('admits three of eight real opens across tool, spawn, resume and fork while authorization is in flight', async () => {
     const f = await fixture(), wait = deferred<void>(), parent = randomUUID(), query = randomUUID()
     f.beforeAuthorize.mockImplementation(() => wait.promise)
