@@ -112,4 +112,20 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
   } })
 }
 
-module.exports = { createWindowsMxcExecutionOwner }
+// This empty-job probe describes the installed execution base. It starts no work
+// and cannot qualify the MXC backend, a particular workload or human consent.
+function unpreparedWindowsExecutionReasons(loadNative = () => require('./process-identity.cjs')) {
+  const reasons = ['PROFILE_UNQUALIFIED']
+  let native
+  try { native = loadNative() } catch { return [...reasons, 'OWNER_UNVERIFIED', 'RESOURCE_UNVERIFIED'] }
+  try {
+    if (native.isWindowsExecutionStandardUser() !== true) reasons.push('OWNER_UNVERIFIED')
+  } catch { reasons.push('OWNER_UNVERIFIED') }
+  try {
+    const empty = native.createWindowsExecutionScope(64 * 1024 * 1024, 1, 100)
+    native.closeWindowsExecutionScope(empty)
+  } catch { reasons.push('RESOURCE_UNVERIFIED') }
+  return reasons
+}
+
+module.exports = { createWindowsMxcExecutionOwner, unpreparedWindowsExecutionReasons }

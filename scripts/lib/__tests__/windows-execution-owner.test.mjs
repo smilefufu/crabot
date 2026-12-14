@@ -4,7 +4,7 @@ import { createRequire } from 'node:module'
 import { join } from 'node:path'
 const require = createRequire(import.meta.url)
 const selected = process.env.CRABOT_JOB_TEST_CORE_ROOT
-const { createWindowsMxcExecutionOwner } = require(selected ? join(selected, 'scripts/lib/windows-execution-owner.cjs') : '../windows-execution-owner.cjs')
+const { createWindowsMxcExecutionOwner, unpreparedWindowsExecutionReasons } = require(selected ? join(selected, 'scripts/lib/windows-execution-owner.cjs') : '../windows-execution-owner.cjs')
 
 // Exercise only the admission lifecycle here. The kernel and actual MXC have separate native cases.
 const signal = new AbortController().signal
@@ -134,4 +134,38 @@ test('cancelling during the final authority check refuses late resume and retain
   assert.ok(!f.calls.includes('resume'))
   assert.throws(()=>f.owner.close(),/retained/)
   f.phase('stopped'); original.close(); f.owner.close()
+})
+
+test('Windows readiness diagnostics distinguish the current execution token and aggregate Job support', () => {
+  const failure = () => { throw new Error('unavailable') }
+  assert.deepEqual(unpreparedWindowsExecutionReasons(failure), ['PROFILE_UNQUALIFIED', 'OWNER_UNVERIFIED', 'RESOURCE_UNVERIFIED'])
+  for (const owner of [false, true]) {
+    for (const resources of [false, true]) {
+      const empty = {}
+      let closed = false
+      const reasons = unpreparedWindowsExecutionReasons(() => ({
+        isWindowsExecutionStandardUser: () => owner,
+        createWindowsExecutionScope(memory, pids, cpu) {
+          assert.ok(memory > 0 && pids === 1 && cpu > 0)
+          if (!resources) failure()
+          return empty
+        },
+        closeWindowsExecutionScope(scope) {
+          assert.equal(scope, empty)
+          closed = true
+        },
+        reserveWindowsExecutionWork: () => assert.fail('readiness diagnostics must not create work'),
+      }))
+      const expected = ['PROFILE_UNQUALIFIED']
+      if (!owner) expected.push('OWNER_UNVERIFIED')
+      if (!resources) expected.push('RESOURCE_UNVERIFIED')
+      assert.deepEqual(reasons, expected)
+      assert.equal(closed, resources)
+    }
+  }
+  assert.deepEqual(unpreparedWindowsExecutionReasons(() => ({
+    isWindowsExecutionStandardUser: failure,
+    createWindowsExecutionScope: () => ({}),
+    closeWindowsExecutionScope: failure,
+  })), ['PROFILE_UNQUALIFIED', 'OWNER_UNVERIFIED', 'RESOURCE_UNVERIFIED'])
 })
