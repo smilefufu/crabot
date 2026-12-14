@@ -49,7 +49,7 @@ import type { TerminalInteraction } from '../tmux/terminal-interaction.js'
 import { AsyncMutex } from '../async-mutex.js'
 import { writeMetaAtomic, maxSeqOnDisk, latestModifiedMs } from '../meta-store.js'
 import { buildChildEnv } from '../../core/runtime-env.js'
-import { assertHostExecutionAllowed } from '../../engine/execution-protection.js'
+import { assertHostExecutionAllowed, installedPersonalExecutionPlatform } from '../../engine/execution-protection.js'
 import { assertOriginalExternalStop, externalExecutionRestriction } from '../execution-policy.js'
 import { resolveNativeShellPath } from '../../utils/resolve-bash-path.js'
 import { buildScrubbedChildEnv } from '../connections/secret-env.js'
@@ -158,11 +158,38 @@ const MCP_CONFIG_IGNORE_ENTRIES = [
   // writeSensitiveFileAtomic(`.mcp.json`) 的同目录 crash residue：`..mcp.json.tmp-<uuid>`。
   `/..mcp.json.tmp-*`,
 ] as const
-/** 只允许 provision 生成的 task-scoped MCP，禁止与宿主 user/local scope 求并集。 */
-const STRICT_MCP_CONFIG_ARGS = `--mcp-config ${MCP_CONFIG_FILE} --strict-mcp-config`
-function privateConfigArgs(workspace: Workspace): string {
-  if (!workspace.runtime_root) return STRICT_MCP_CONFIG_ARGS
-  return `--mcp-config ${shQuote(join(workspace.runtime_root, MCP_CONFIG_FILE))} --strict-mcp-config --settings ${shQuote(join(workspace.runtime_root, '.claude/settings.json'))} --plugin-dir ${shQuote(join(workspace.runtime_root, 'claude-plugin'))}`
+function usesPersonalClaudeSettings(workspace: Workspace): boolean {
+  if (!installedPersonalExecutionPlatform()) return false
+  if (!workspace.workspace_id || !workspace.runtime_root) {
+    throw new WorkerImplUnavailableError('个人 Claude Code 缺少已核验的私有运行目录。')
+  }
+  return true
+}
+
+function claudeWorkerSettings(workspace: Workspace, personal: boolean) {
+  const channel = nativeEventChannel(workspace, '.claude')
+  return {
+    hooks: {
+      Stop: [{ hooks: [{ type: 'command', command: channel.hookCommand('stop') }] }],
+      Notification: [{ hooks: [{ type: 'command', command: channel.hookCommand('notification') }] }],
+    },
+    permissions: { defaultMode: 'auto' },
+    ...(personal ? { sandbox: { enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false, autoAllowBashIfSandboxed: false } } : {}),
+  }
+}
+
+/** All native entry points use the same original workspace, task MCPs and permission policy. */
+export function claudeWorkerConfigArgs(workspace: Workspace): string[] {
+  const personal = usesPersonalClaudeSettings(workspace)
+  const runtime = workspace.runtime_root
+  const args = ['--mcp-config', runtime ? join(runtime, MCP_CONFIG_FILE) : MCP_CONFIG_FILE, '--strict-mcp-config']
+  if (runtime) {
+    // A personal Worker cannot inherit a command exclusion or a weaker sandbox from a project or user file.
+    const settings = personal ? JSON.stringify(claudeWorkerSettings(workspace, true)) : join(runtime, '.claude/settings.json')
+    args.push('--settings', settings, '--plugin-dir', join(runtime, 'claude-plugin'))
+    if (personal) args.push('--setting-sources', '')
+  }
+  return args
 }
 
 /** 防止含凭据的 project MCP 配置被 worker 的普通 `git add -A` 带进仓库。 */
@@ -472,6 +499,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
   async preflightProvision(ws: Workspace, _caps: CapabilityBundle): Promise<void> {
     this.assertActive()
     assertHostExecutionAllowed()
+    usesPersonalClaudeSettings(ws)
     await verifyPrivateNativeRuntime(ws)
     assertHostExecutionAllowed()
     if (!ws.runtime_root) await assertWorkspaceFilesUntracked(ws.root, [MCP_CONFIG_FILE], 'ClaudeCodeAdapter.provision')
@@ -487,18 +515,13 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
     // hook 写入目录必须先 mkdir——printf >> 对缺目录静默失败(Task 2 评审裁决)。
     await fs.mkdir(claudeDir, { recursive: true })
 
-    const channel = nativeEventChannel(ws, '.claude')
-    const settings = {
-      hooks: {
-        Stop: [{ hooks: [{ type: 'command', command: channel.hookCommand('stop') }] }],
-        Notification: [{ hooks: [{ type: 'command', command: channel.hookCommand('notification') }] }],
-      },
-      permissions: { defaultMode: 'auto' },
-    }
-    await fs.writeFile(join(claudeDir, 'settings.json'), JSON.stringify(settings, null, 2) + '\n', 'utf-8')
+    const personal = usesPersonalClaudeSettings(ws)
+    const settings = JSON.stringify(claudeWorkerSettings(ws, personal), null, 2) + '\n'
+    if (personal) await writeSensitiveFileAtomic(join(claudeDir, 'settings.json'), settings)
+    else await fs.writeFile(join(claudeDir, 'settings.json'), settings, 'utf-8')
 
     const mcpServers = caps.mcp_servers as unknown as ProvisionSources['mcpServers']
-    await this.preAcceptStartupDialogs(ws.root, mcpServers.map((s) => s.name))
+    if (!personal) await this.preAcceptStartupDialogs(ws.root, mcpServers.map((s) => s.name))
 
     if (ws.runtime_root) {
       const plugin = join(provisionRoot, 'claude-plugin')
@@ -969,7 +992,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
     // 不同 binary」的版本错配/command not found 由此杜绝。
     const spawnBin = await this.resolveBinForCommand()
     if (!spawnBin) throw new WorkerImplUnavailableError(`ClaudeCodeAdapter.spawn: no user-level claude installation`)
-    const command = `${spawnBin} ${privateConfigArgs(spec.workspace)} --append-system-prompt ${shQuote(workspaceWorkerTaskInstructions(nativeRuntimeRoot(spec.workspace)))} --session-id ${sessionId} --permission-mode auto`
+    const command = `${spawnBin} ${claudeWorkerConfigArgs(spec.workspace).map(shQuote).join(' ')} --append-system-prompt ${shQuote(workspaceWorkerTaskInstructions(nativeRuntimeRoot(spec.workspace)))} --session-id ${sessionId} --permission-mode auto`
     const eventChannel = nativeEventChannel(spec.workspace, '.claude')
     const eventWatchOffset = await eventChannel.endOffset()
     const stopBaseline = await this.initialStopBaseline(eventChannel)
@@ -1105,7 +1128,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
       // 入口已校验 UUID 格式,拼接时再加引号转义,提高防御深度)。
       const resumeBin = await this.resolveBinForCommand()
       if (!resumeBin) throw new WorkerImplUnavailableError(`ClaudeCodeAdapter.resume: no user-level claude installation`)
-      const command = `${resumeBin} ${privateConfigArgs(workspace)} --append-system-prompt ${shQuote(workspaceWorkerTaskInstructions(nativeRuntimeRoot(workspace)))} --permission-mode auto --resume ${shQuote(prev.session_ref)}`
+      const command = `${resumeBin} ${claudeWorkerConfigArgs(workspace).map(shQuote).join(' ')} --append-system-prompt ${shQuote(workspaceWorkerTaskInstructions(nativeRuntimeRoot(workspace)))} --permission-mode auto --resume ${shQuote(prev.session_ref)}`
 
       // 锁纪律与 spawn 一致:tmux newSession 成功之后才落 meta(running)+注册 runtime。
       const eventChannel = nativeEventChannel(workspace, '.claude')
@@ -1242,9 +1265,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
         '--output-format', 'stream-json',
         '--verbose',
         '--include-partial-messages',
-        '--mcp-config', prevRuntime.runtimeRoot ? join(prevRuntime.runtimeRoot, MCP_CONFIG_FILE) : MCP_CONFIG_FILE,
-        ...(prevRuntime.runtimeRoot ? ['--settings', join(prevRuntime.runtimeRoot, '.claude/settings.json'), '--plugin-dir', join(prevRuntime.runtimeRoot, 'claude-plugin')] : []),
-        '--strict-mcp-config',
+        ...claudeWorkerConfigArgs(workspace),
         '--append-system-prompt', instructionPrompt,
       ]
       const forkBin = await this.resolveBinForCommand()
