@@ -2,7 +2,13 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-const native = process.platform === 'win32' ? (await import('../process-identity.cjs')).default : null
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+// The release smoke uses the selected payload's native module with its own Node.
+const selected = process.env.CRABOT_JOB_TEST_CORE_ROOT
+const binding = selected ? pathToFileURL(join(selected, 'scripts/lib/process-identity.cjs')).href : '../process-identity.cjs'
+const native = process.platform === 'win32' ? (await import(binding)).default : null
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
 const windowsOnly = { skip: process.platform !== 'win32' }
 

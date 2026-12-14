@@ -43,6 +43,23 @@ try {
   }
   report.node = await run(runtime.executables.node, ['--version'])
   assert.equal(await run(runtime.executables.node, ['-p', 'process.execPath']), await fs.realpath(runtime.executables.node))
+  if (process.platform === 'win32') {
+    const node = runtime.executables.node
+    const arch = await run(node, ['-p', 'process.arch'])
+    assert.equal(arch, runtime.manifest.arch)
+    const suite = join(source, 'scripts/lib/__tests__/process-job.test.mjs')
+    const tap = await run(node, ['--test', '--test-reporter=tap', suite], {
+      env: { SystemRoot: process.env.SystemRoot, Path: env[pathKey], TEMP: data, TMP: data, CRABOT_JOB_TEST_CORE_ROOT: root },
+    })
+    assert.match(tap, /^ok \d+ - a refused assignment closes the fixture without creating a descendant\r?$/m)
+    assert.match(tap, /^ok \d+ - a job still owns and kills a detached descendant after the root exits\r?$/m)
+    assert.match(tap, /^ok \d+ - closing the job kills members that outlive the root\r?$/m)
+    assert.match(tap, /^# skipped 0\r?$/m)
+    report.windows_job = {
+      node_arch: arch, os_machine: await run(node, ['-p', 'require("node:os").machine()']),
+      exit_checks: ['refused_assignment', 'explicit_termination', 'last_handle_close'],
+    }
+  }
   const agentPython = join(pythonPath.split(delimiter)[0], process.platform === 'win32' ? 'python.exe' : 'python')
   report.python = await run(agentPython, ['-I', '-X', 'utf8', '-c', 'import sys,pip; print(sys.version.split()[0])'])
   assert.match(report.python, /^3\.12\./)
