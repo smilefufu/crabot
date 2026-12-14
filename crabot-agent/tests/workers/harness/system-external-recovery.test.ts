@@ -3,6 +3,7 @@ import { promises as fs } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { WorkerHarness } from '../../../src/workers/harness/harness.js'
+import { WorkerControlOperationStore } from '../../../src/workers/harness/worker-control-operation-store.js'
 import { QueryReceiptStore } from '../../../src/workers/harness/query-receipt-store.js'
 import { LedgerStore } from '../../../src/workers/harness/ledger-store.js'
 import { WorkspaceManager } from '../../../src/workers/harness/workspace-manager.js'
@@ -50,7 +51,7 @@ async function fixture(impl: WorkerImplId, state: WorkerContractState = 'idle') 
     implId: impl, detect: async () => ({ installed: true, activated: true }),
     provision: vi.fn(async () => {}), spawn: vi.fn(async () => handle),
     resume: vi.fn(async () => handle), fork: vi.fn(async () => handle),
-    sendInput: vi.fn(async () => {}),
+    sendInput: vi.fn(async () => {}), interrupt: vi.fn(async () => {}),
     readTerminal: async () => ({ kind: 'unavailable', unavailable_reason: 'headless_without_text' }),
     state: vi.fn(async () => current.state),
     readTrace: vi.fn(async () => ({ events: [], nextCursor: { offset: 0 } })),
@@ -118,6 +119,30 @@ describe.each(['codex', 'claude-code'] as const)('system legacy %s', impl => {
     expect(adapter.provision).not.toHaveBeenCalled()
     expect(adapter.spawn).not.toHaveBeenCalled()
     await expect(fs.stat(join(dir, 'workspaces'))).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('refuses a new interrupt without touching an old external session', async () => {
+    const { harness, adapter, ledger } = await fixture(impl, 'running')
+    const before = (await ledger.findWorker(workerId))!.worker
+    await expect(harness.requestWorkerInterrupt(workerId)).rejects.toThrow(/system mode/)
+    expect(adapter.interrupt).not.toHaveBeenCalled()
+    expect(adapter.state).not.toHaveBeenCalled()
+    expect((await ledger.findWorker(workerId))!.worker).toEqual(before)
+  })
+
+  it.each(['interrupt', 'ui_response'] as const)('retains an unverified old %s control after restart', async kind => {
+    const { harness, adapter, ledger, handle } = await fixture(impl)
+    const store = new WorkerControlOperationStore(join(dir, 'workers'))
+    const operation = await store.create({ worker_id: workerId, manager_key: managerKey, incarnation_id: handle.incarnation_id,
+      impl, seq: handle.seq, kind, actor: 'manager', created_at: new Date().toISOString() })
+    await store.transition(workerId, operation.operation_id, 'executing', new Date().toISOString())
+    const before = (await ledger.findWorker(workerId))!.worker
+    await harness.reconcileControlOperationsOnStartup()
+    const after = new WorkerControlOperationStore(join(dir, 'workers'))
+    expect(await after.get(workerId, operation.operation_id)).toMatchObject({ status: 'unknown' })
+    expect(adapter.interrupt).not.toHaveBeenCalled()
+    expect(adapter.state).not.toHaveBeenCalled()
+    expect((await ledger.findWorker(workerId))!.worker).toEqual(before)
   })
 
   it('refuses handoff to another external executor before stopping its source', async () => {
