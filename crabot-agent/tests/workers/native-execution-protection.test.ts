@@ -1,4 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { TmuxDriver } from '../../src/workers/tmux/driver.js'
+import { writeFinalTerminalSnapshot } from '../../src/workers/tmux/terminal-snapshot.js'
 import * as protection from '../../src/engine/execution-protection.js'
 import { ClaudeCodeAdapter } from '../../src/workers/claude-code/adapter.js'
 import { CodexWorkerAdapter } from '../../src/workers/codex/adapter.js'
@@ -32,6 +37,35 @@ describe('native Worker execution protection', () => {
         await expect(adapter.respondToUi(previous, { kind: 'keys', keys: ['Enter'] })).rejects.toThrow(refusal)
       } finally {
         await adapter.dispose()
+      }
+    },
+  )
+
+  it.each([['claude-code', ClaudeCodeAdapter], ['codex', CodexWorkerAdapter]] as const)(
+    'reads %s terminal history without reopening the old carrier in restricted system or user mode',
+    async (impl, Adapter) => {
+      const system = vi.spyOn(protection, 'requiresManagedSystemExecution').mockReturnValue(true)
+      vi.spyOn(protection, 'installedPersonalExecutionPlatform').mockReturnValue('linux')
+      const dataDir = await mkdtemp(join(tmpdir(), 'crabot-terminal-history-'))
+      const workerDir = join(dataDir, 'original'), tmux = new TmuxDriver()
+      const probe = vi.spyOn(tmux, 'isAlive').mockRejectedValue(Error('live carrier cannot be inspected'))
+      const adapter = new Adapter({ dataDir, tmux })
+      const handle = { worker_id: 'original', incarnation_id: 'original-incarnation', seq: 1, impl, session_ref: 'original-session' }
+      try {
+        await mkdir(workerDir)
+        await writeFile(join(workerDir, 'meta-1.json'), JSON.stringify({ seq: 1, workspace_root: dataDir, session_id: 'original-session' }))
+        await writeFinalTerminalSnapshot(workerDir, 1, 'saved terminal')
+        for (const mode of [true, false]) {
+          system.mockReturnValue(mode)
+          await expect(adapter.readTerminal(handle)).resolves.toMatchObject({ kind: 'final_terminal', text: 'saved terminal' })
+          expect(probe).not.toHaveBeenCalled()
+        }
+        await rm(join(workerDir, 'terminal-final-1.json'))
+        await expect(adapter.readTerminal(handle)).resolves.toEqual({ kind: 'unavailable', unavailable_reason: 'no_final_terminal_snapshot' })
+        expect(probe).not.toHaveBeenCalled()
+      } finally {
+        await adapter.dispose()
+        await rm(dataDir, { recursive: true, force: true })
       }
     },
   )

@@ -42,6 +42,7 @@ import { homedir, tmpdir } from 'os'
 import { execFile } from 'child_process'
 import { buildChildEnv } from '../../core/runtime-env.js'
 import { assertHostExecutionAllowed } from '../../engine/execution-protection.js'
+import { externalExecutionRestriction } from '../execution-policy.js'
 import { resolveBashPath, resolveNativeShellPath, BASH_NOT_FOUND_MESSAGE } from '../../utils/resolve-bash-path.js'
 import { connectionCapabilitiesFor } from '../connections/registry.js'
 import { promisify } from 'util'
@@ -2091,9 +2092,9 @@ export class CodexWorkerAdapter implements WorkerAdapter {
       return chunk ? { kind: 'headless_text', text: chunk } : { kind: 'unavailable', unavailable_reason: 'headless_without_text' }
     }
     const history = await workspaceHistoryFor(h, this.deps.readWorkspaceHistory)
-    if (history) {
+    if (history || externalExecutionRestriction(this.implId)) {
       const final = await readFinalTerminalSnapshot(dir, h.seq)
-      await history.verify()
+      await history?.verify()
       return final ? { kind: 'final_terminal', ...final } : { kind: 'unavailable', unavailable_reason: 'no_final_terminal_snapshot' }
     }
     const runtime = await this.ensureRuntime(h)
