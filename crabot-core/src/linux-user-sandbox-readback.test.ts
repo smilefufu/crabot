@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import { createHash } from 'node:crypto'
 import { afterEach, expect, it, vi } from 'vitest'
+import { isExecutionProtectionStatus } from 'crabot-shared/dist/execution-protection-status.js'
 import { unpreparedUserSandbox } from './user-sandbox-startup.js'
 
 const connect = vi.hoisted(() => vi.fn())
@@ -49,6 +50,18 @@ test('shows the saved preference and running policy separately on a backend outa
   expect(await authority.read()).toEqual(f.setting)
   expect(f.call.mock.calls).toEqual([[{ method: 'read_user_sandbox_setting' }]])
   expect(f.close).toHaveBeenCalledTimes(3)
+})
+
+test('reports the disabled runtime in the public format even while the work backend is still unavailable', async () => {
+  const f = fixture()
+  f.setting.running_policy = 'disabled'
+  f.setting.desired_policy = 'enabled'
+  const status = await f.protection.observe()
+  expect(f.call.mock.calls).toEqual([[{ method: 'read_user_sandbox_setting' }]])
+  expect(isExecutionProtectionStatus(status)).toBe(true)
+  expect(status).toMatchObject({ state: 'not_ready', reason_codes: [],
+    user_sandbox: { desired_policy: 'enabled', running_policy: 'disabled', settings_revision: 3 } })
+  await expect(f.protection.assertReady()).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
 })
 
 test.each(['uid', 'runtime', 'instance', 'reply', 'zero', 'unreachable', 'changed', 'status'])(

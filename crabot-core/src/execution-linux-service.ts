@@ -9,10 +9,10 @@ import fs from 'node:fs'
 import path from 'node:path'
 import type { WorkerProcessIdentity } from 'crabot-shared'
 import type { ExecutionResourceBaseline, ExecutionResourceVector } from './execution-resource-types.js'
-import type { ExecutionControlContext } from './execution-control-dispatch.js'
+import type { ExecutionControlContext, ExecutionSettingCheck } from './execution-control-dispatch.js'
 import type { ExecutionControlStatus } from './execution-control-types.js'
 import type { LinuxUserCorePolicy } from './execution-managed-core-types.js'
-import type { VerifiedUserSandboxSetting } from 'crabot-shared/dist/user-sandbox-setting.js'
+import type { UserSandboxChange, VerifiedUserSandboxSetting } from 'crabot-shared/dist/user-sandbox-setting.js'
 import type { ExecutionControlLimits } from './execution-control-server.js'
 import type { LinuxExecutionResourceHelperPolicy, OpenSandboxCreationBinding } from './execution-opensandbox-types.js'
 import { DurableExecutionResourceLedger } from './durable-execution-resource-ledger.js'
@@ -97,6 +97,8 @@ interface Dependencies {
   registry: { read(): ReadonlyArray<Account>; verifyAccount(account: Account): Pick<Account, 'uid' | 'gid' | 'user' | 'home'> }
   captureUserPolicy?: ConstructorParameters<typeof LinuxExecutionManagedCoreLauncher>[2]['captureUserPolicy']
   readUserSetting?(uid: number, running: LinuxUserCorePolicy): VerifiedUserSandboxSetting
+  saveUserSetting?(uid: number, running: LinuxUserCorePolicy, change: Readonly<UserSandboxChange>,
+    check: ExecutionSettingCheck, assertCurrent: () => void): Promise<VerifiedUserSandboxSetting>
   network: {
     anchor: WorkerProcessIdentity
     backend(): { engine: WorkerProcessIdentity; server: WorkerProcessIdentity; uplink: WorkerProcessIdentity; uid: number; gid: number } | null
@@ -654,20 +656,32 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
         if (method === 'start_core' || method === 'stop_core') assertCurrentPoolBoot(uid)
         if (method === 'start_core' && pool) await verifyPreparedPoolAccount(uid)
       } })
-    const readSetting = c.deployment_mode === 'user' && !guest ? (context: ExecutionControlContext) => {
+    const personalSettings = c.deployment_mode === 'user' && !guest
+    const currentPolicy = (context: ExecutionControlContext) => {
       assertControlProtection()
       const record = launchers.get(context.uid)?.snapshot()
       if (!record || record.phase !== 'running' || record.uid !== context.uid || record.instance_id !== context.owner.instance_id
         || record.birth?.controller.pid !== context.peer.parent || context.peer.owner !== String(record.uid)) {
         throw new ExecutionControlError('STALE_INSTANCE')
       }
-      if (!record.launch?.user_sandbox || !d.readUserSetting) throw new ExecutionControlError('NOT_READY')
-      const setting = d.readUserSetting(record.uid, record.launch.user_sandbox)
+      if (!record.launch?.user_sandbox) throw new ExecutionControlError('NOT_READY')
+      return record.launch.user_sandbox
+    }
+    const readSetting = personalSettings ? (context: ExecutionControlContext) => {
+      if (!d.readUserSetting) throw new ExecutionControlError('NOT_READY')
+      const setting = d.readUserSetting(context.uid, currentPolicy(context))
       assertControlProtection()
       return setting
     } : undefined
+    const saveSetting = personalSettings ? (context: ExecutionControlContext, change: Readonly<UserSandboxChange>, check: ExecutionSettingCheck) => {
+      if (!d.saveUserSetting) throw new ExecutionControlError('NOT_READY')
+      const policy = currentPolicy(context)
+      return d.saveUserSetting(context.uid, policy, change, check, () => {
+        if (!context.isCurrent() || !isDeepStrictEqual(policy, currentPolicy(context))) throw new ExecutionControlError('STALE_INSTANCE')
+      })
+    } : undefined
     const controlServer = new ExecutionControlServer(generation, authority, fd => d.native.inspectPeer(fd),
-      new ExecutionControlDispatch(coordinator, readSetting), c.wire.control)
+      new ExecutionControlDispatch(coordinator, readSetting, saveSetting), c.wire.control)
     const startupServer = new ExecutionStartupServer(generation, startup, fd => {
       const peer = d.native.inspectPeer(fd)
       return guest && peer?.owner !== '0' ? null : peer

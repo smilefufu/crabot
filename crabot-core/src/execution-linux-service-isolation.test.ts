@@ -96,11 +96,19 @@ function fixture() {
     } }
 }
 
+function enableRequest(owner: string) {
+  return { version: 1 as const, id: 1, generation: 'c0000000-0000-4000-8000-000000000001', method: 'save_user_sandbox_setting' as const,
+    change: { owner, admin_runtime_id: 'admin', human_session: 'a'.repeat(64), installation_id: '11111111-1111-4111-8111-111111111111',
+      challenge_id: '22222222-2222-4222-8222-222222222222', desired_policy: 'enabled' as const, expected_revision: 1, expires_at: Date.now() + 5000 } }
+}
+
 describe.skipIf(process.platform === 'win32')('per-instance Core recovery isolation', () => {
-  it('refuses personal settings in system mode even when a reader is supplied', async () => {
+  it('refuses personal settings in system mode even when a reader and writer are supplied', async () => {
     const f = fixture(); f.configuration.deployment_mode = 'system'
     const read = vi.fn()
     f.dependencies.readUserSetting = read
+    const save = vi.fn()
+    f.dependencies.saveUserSetting = save
     const service = await f.open()
     try {
       const uid = f.accounts[0].uid
@@ -110,11 +118,16 @@ describe.skipIf(process.platform === 'win32')('per-instance Core recovery isolat
         { version: 1, generation: 'c0000000-0000-4000-8000-000000000001', id: 1, method: 'read_user_sandbox_setting' }))
         .rejects.toHaveProperty('code', 'UNAUTHORIZED')
       expect(read).not.toHaveBeenCalled()
+      const check = { verify: vi.fn(), signal: new AbortController().signal }
+      await expect(captured.dispatch!.call({ uid, peer, owner, connection_id: 'test', isCurrent: () => true },
+        enableRequest(String(uid)), check)).rejects.toHaveProperty('code', 'UNAUTHORIZED')
+      expect(save).not.toHaveBeenCalled()
+      expect(check.verify).not.toHaveBeenCalled()
       f.unchanged()
     } finally { await service.close() }
   })
 
-  it('reads the original personal settings with outstanding work and no backend, never a sibling or an old parent', async () => {
+  it('can read and re-enable the original personal setting with outstanding work and no backend, never a sibling or an old parent', async () => {
     const f = fixture(); f.configuration.deployment_mode = 'user'
     for (const [i, a] of f.accounts.entries()) Object.assign(a, { port_offset: 0, registration_binding: String(i + 1).repeat(64) })
     const slot = f.controls[0], uid = slot.account.uid, owner = String(uid)
@@ -129,6 +142,14 @@ describe.skipIf(process.platform === 'win32')('per-instance Core recovery isolat
       desired_policy: 'disabled' as const, running_policy: 'enabled' as const, settings_revision: 1 }
     const read = vi.fn(() => setting)
     f.dependencies.readUserSetting = read
+    f.dependencies.saveUserSetting = vi.fn(async (originalUid, capturedPolicy, _change, check, current) => {
+      expect(originalUid).toBe(uid)
+      expect(capturedPolicy).toEqual(policy)
+      current()
+      await check.verify()
+      current()
+      return { ...setting, desired_policy: 'enabled' as const, settings_revision: 2 }
+    })
     const service = await f.open()
     try {
       const runtime = { instance_id: slot.instance_id, runtime_id: 'current' }
@@ -142,6 +163,15 @@ describe.skipIf(process.platform === 'win32')('per-instance Core recovery isolat
       await expect(dispatch.call({ ...context, owner: { ...runtime, instance_id: f.controls[1].instance_id } }, request)).rejects.toThrow()
       await expect(dispatch.call({ ...context, uid: 62002 }, request)).rejects.toThrow()
       expect(read).toHaveBeenCalledTimes(1)
+      const enable = enableRequest(owner)
+      const check = { verify: vi.fn(), signal: new AbortController().signal }
+      await expect(dispatch.call({ ...context, peer: { ...peer, parent: 300 } }, enable, check)).rejects.toThrow()
+      await expect(dispatch.call({ ...context, uid: 62002 }, enable, check)).rejects.toThrow()
+      await expect(dispatch.call(context, enable, check)).resolves.toMatchObject({
+        runtime, setting: { desired_policy: 'enabled', settings_revision: 2 },
+      })
+      expect(check.verify).toHaveBeenCalledTimes(1)
+      expect(f.dependencies.saveUserSetting).toHaveBeenCalledTimes(1)
       expect(f.dependencies.checkPolicy).not.toHaveBeenCalled()
       expect(f.dependencies.network.backend).not.toHaveBeenCalled()
       f.unchanged()

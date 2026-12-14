@@ -7,6 +7,7 @@ import { executionControlOwner } from './execution-control-authority.js'
 import { connectExecutionControl, type ExecutionControlClient } from './execution-control-client.js'
 import { controlUuid } from './execution-control-protocol.js'
 import { isExecutionControlStatus } from './execution-control-status.js'
+import { enableLinuxUserSandbox } from './linux-user-sandbox-enable.js'
 import type { ExecutionControlStatus } from './execution-control-types.js'
 import type { CreateUserSandboxSettingAuthority } from './user-sandbox-setting-channel.js'
 
@@ -41,7 +42,7 @@ export function linuxUserSandboxReadback(coreRoot: string, dataDir: string, vers
         || setting.owner !== String(process.getuid?.())) throw unavailable()
       if (setting.settings_revision === 0 && (setting.running_policy !== 'enabled' || setting.desired_policy !== 'enabled')) throw unavailable()
       let status: ExecutionControlStatus | undefined
-      if (includeStatus) {
+      if (includeStatus && setting.running_policy === 'enabled') {
         const facts = await client.call({ method: 'get_status' })
         if (!isExecutionControlStatus(facts) || !isDeepStrictEqual(facts.owner, runtime)) throw unavailable()
         status = facts
@@ -52,20 +53,23 @@ export function linuxUserSandboxReadback(coreRoot: string, dataDir: string, vers
     finally { client?.close() }
   }
 
-  const createUserSandboxSettingAuthority: CreateUserSandboxSettingAuthority = () => ({
+  const createUserSandboxSettingAuthority: CreateUserSandboxSettingAuthority = verify => ({
     read: async () => (await query(false)).setting,
     async confirmDisable() { throw unavailable() },
-    async save() { throw unavailable() },
+    async save(change, confirmation, signal) {
+      if (confirmation || change.desired_policy !== 'enabled' || change.owner !== String(process.getuid?.())) throw unavailable()
+      return enableLinuxUserSandbox(change, signal, verify, current, native.inspectPeerCredentials)
+    },
   })
   async function observe(): Promise<NonNullable<GetLocalUserSandboxStatusResult>> {
     const { setting, status } = await query(true)
-    if (!status) throw unavailable()
     const { desired_policy, running_policy, settings_revision } = setting
+    if (running_policy === 'enabled' && !status) throw unavailable()
     // A qualified backend alone cannot turn this management-only Core into a work executor.
     return {
       deployment_mode: 'user', core_version: version, observed_at: new Date().toISOString(),
-      state: status.state === 'ready' ? 'not_ready' : status.state,
-      reason_codes: status.state === 'ready' ? ['PROFILE_UNQUALIFIED'] : status.reason_codes,
+      state: status?.state === 'unknown' ? 'unknown' : 'not_ready',
+      reason_codes: status?.state === 'ready' ? ['PROFILE_UNQUALIFIED'] : status?.reason_codes ?? [],
       user_sandbox: { platform: 'linux', desired_policy, running_policy, settings_revision, owner_verification: 'unavailable' },
     }
   }

@@ -1,13 +1,18 @@
 import { EXECUTION_CONTROL_REASON_CODES } from 'crabot-shared'
-import { isVerifiedUserSandboxSetting, type VerifiedUserSandboxSetting } from 'crabot-shared/dist/user-sandbox-setting.js'
+import { isVerifiedUserSandboxSetting, type UserSandboxChange, type VerifiedUserSandboxSetting } from 'crabot-shared/dist/user-sandbox-setting.js'
 import type { ExecutionControlActor } from './execution-control-authority.js'
 import type { ExecutionControlDomain, ExecutionControlOutput, ExecutionControlRequest, ExecutionControlResult, ExecutionControlStatus } from './execution-control-types.js'
 import type { ExecutionDomainRecord } from './execution-domain-types.js'
-import { controlBase64, controlId, ExecutionControlError, validateExecutionOutput } from './execution-control-protocol.js'
+import { controlBase64, controlId, ExecutionControlError, matchesSavedSetting, validateExecutionOutput } from './execution-control-protocol.js'
 
 export interface ExecutionControlContext extends ExecutionControlActor {
   readonly connection_id: string
   isCurrent(): boolean
+}
+
+export interface ExecutionSettingCheck {
+  readonly signal: AbortSignal
+  verify(): Promise<void>
 }
 
 /** Private trusted implementation, not a user-provided callback or raw platform proxy. */
@@ -32,10 +37,22 @@ const unauthorized = (): never => { throw new ExecutionControlError('UNAUTHORIZE
 export class ExecutionControlDispatch {
   private readonly writers = new Map<string,{connection: string; sequence: number; busy: boolean}>()
   constructor(private readonly operations: ExecutionControlOperations,
-    private readonly readUserSetting?: (context: ExecutionControlContext) => VerifiedUserSandboxSetting) {}
+    private readonly readUserSetting?: (context: ExecutionControlContext) => VerifiedUserSandboxSetting,
+    private readonly saveUserSetting?: (context: ExecutionControlContext, change: Readonly<UserSandboxChange>,
+      check: ExecutionSettingCheck) => Promise<VerifiedUserSandboxSetting>) {}
 
-  async call(context: ExecutionControlContext, request: ExecutionControlRequest): Promise<ExecutionControlResult> {
+  async call(context: ExecutionControlContext, request: ExecutionControlRequest, check?: ExecutionSettingCheck): Promise<ExecutionControlResult> {
     this.current(context)
+    if (request.method === 'save_user_sandbox_setting') {
+      const { change } = request, remaining = change.expires_at - Date.now()
+      if (!check || check.signal.aborted || !this.saveUserSetting || change.desired_policy !== 'enabled' || change.owner !== String(context.uid)
+        || remaining <= 0 || remaining > 60_000) return unauthorized()
+      const setting = await this.saveUserSetting(context, change, check)
+      if (!context.isCurrent() || !matchesSavedSetting(setting, change)) {
+        throw new ExecutionControlError('OUTCOME_UNKNOWN')
+      }
+      return { runtime: { ...context.owner }, setting: { ...setting } }
+    }
     if (request.method === 'read_user_sandbox_setting') {
       if (!this.readUserSetting) return unauthorized()
       const setting = this.readUserSetting(context)

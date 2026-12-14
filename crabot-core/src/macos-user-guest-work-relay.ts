@@ -118,7 +118,8 @@ export class MacUserGuestWorkRelay {
     const host = new ExecutionControlWire(channel, this.limits.frameBytes, this.limits.pendingBytes, value => {
       current()
       const request = parseExecutionControlRequest(value)
-      if (request.method === 'read_user_sandbox_setting' || request.generation !== this.vmId || request.id !== lastId + 1 || pending.size >= this.limits.inFlight
+      if (request.method === 'read_user_sandbox_setting' || request.method === 'save_user_sandbox_setting'
+        || request.generation !== this.vmId || request.id !== lastId + 1 || pending.size >= this.limits.inFlight
         || !verified && request.method !== 'get_status') return close()
       lastId = request.id
       pending.set(request.id, { request, timer: setTimeout(close, this.limits.requestMs) })

@@ -39,6 +39,7 @@ interface InstalledRuntime {
   registry: Dependencies['registry']
   captureUserPolicy?: Dependencies['captureUserPolicy']
   readUserSetting?: Dependencies['readUserSetting']
+  saveUserSetting?: Dependencies['saveUserSetting']
   uplink: { uid: number; gid: number }
   qualifyInstallation: Dependencies['qualifyInstallation']
   personalBase?: { anchor: LinuxUserBaseAnchorFacts; qualify: Dependencies['qualifyInstallation']; backendQualified: boolean }
@@ -235,7 +236,8 @@ async function assembleInstalledServices(input: InstalledRuntime, generation: st
           inventory: { account: id => catalog.resources.get(id),
             profile: id => isInstalledDomainCreationProfile(id) ? profile.workload : undefined } },
         admission: profile.admission, wire: profile.wire, state_limits: profile.state_limits }, {
-        native, registry, captureUserPolicy: input.captureUserPolicy, readUserSetting: input.readUserSetting, network: { anchor, backend: () => {
+        native, registry, captureUserPolicy: input.captureUserPolicy, readUserSetting: input.readUserSetting,
+        saveUserSetting: input.saveUserSetting, network: { anchor, backend: () => {
           if (input.personalBase?.backendQualified === false) return null
           const engine = peer('engine'), server = peer('server'), uplink = peer('uplink')
           return engine && server && uplink ? { engine, server, uplink, ...input.uplink } : null

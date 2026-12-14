@@ -19,19 +19,27 @@ const same=(expected:WorkerProcessIdentity,actual:PeerCredentials|null)=>!!actua
 /** Authenticates root before sending any business bytes. No reconnect/retry or backend key. */
 export function connectExecutionControl(directory:string,inspectPeer:(fd:number)=>PeerCredentials|null,limits:ExecutionRpcLimits):Promise<ExecutionControlClient> {
   return connectExecutionChannel<ExecutionControlRequest,ExecutionControlResult>(directory,inspectPeer,limits,parseExecutionControlRequest,
-    request=>['create_domain','stop_domain','retire_domain','write_input'].includes(request.method))
+    request=>['create_domain','stop_domain','retire_domain','write_input','save_user_sandbox_setting'].includes(request.method))
 }
 
 /** Neutral root-authenticated transport. Each caller supplies its own strict protocol and mutation semantics. */
 export async function connectExecutionChannel<Request extends ExecutionControlRequestBase,Result extends object|null>(
   directory:string,inspectPeer:(fd:number)=>PeerCredentials|null,limits:ExecutionRpcLimits,parse:(value:unknown)=>Request,isMutation:(request:Request)=>boolean) {
   validateExecutionRpcLimits(limits)
+  const {socket,generation,current}=await openExecutionSocket(directory,inspectPeer,limits.requestMs)
+  try { return createExecutionRpcSession<Request,Result>(socket,generation,current,limits,parse,isMutation) }
+  catch { socket.destroy();throw new ExecutionControlError('SERVICE_UNAVAILABLE') }
+}
+
+/** Open the selected Root socket without granting any method or accepting peer identity from a frame. */
+export async function openExecutionSocket(directory:string,inspectPeer:(fd:number)=>PeerCredentials|null,requestMs:number) {
+  if (!Number.isSafeInteger(requestMs) || requestMs < 1) throw new ExecutionControlError('INVALID_REQUEST')
   const descriptor=readExecutionControlDescriptor(directory)
   const socket=createConnection(path.join(directory,descriptor.socket_name))
   socket.on('error',()=>{})
   try {
     await new Promise<void>((resolve,reject)=>{
-      const timer=setTimeout(()=>finish(new ExecutionControlError('SERVICE_UNAVAILABLE')),limits.requestMs)
+      const timer=setTimeout(()=>finish(new ExecutionControlError('SERVICE_UNAVAILABLE')),requestMs)
       const error=()=>finish(new ExecutionControlError('SERVICE_UNAVAILABLE'))
       const ready=()=>finish()
       const finish=(failure?:Error)=>{
@@ -46,6 +54,6 @@ export async function connectExecutionChannel<Request extends ExecutionControlRe
       return Number.isSafeInteger(fd) && fd!>=0 && latest.generation===descriptor.generation
         && same(descriptor.server,latest.server) && same(descriptor.server,inspectPeer(fd!))
     }
-    return createExecutionRpcSession<Request,Result>(socket,descriptor.generation,current,limits,parse,isMutation)
+    return {socket,generation:descriptor.generation,current}
   }catch{socket.destroy();throw new ExecutionControlError('SERVICE_UNAVAILABLE')}
 }
