@@ -69,7 +69,14 @@ function run(t, mode, scenario = 'initial', entry = 'prepare') {
   write('crabot-core/dist/execution-platform-owner.js', prefix + `export const acquireExecutionPlatformOwner=()=>{mark('owner');if(scenario==='initial'||scenario.includes('registered'))stop();return {assertOwner(){},release(){mark('released')}}}`)
   write('crabot-core/dist/execution-platform-install.js', prefix + `export const executionInstallFile='fixed';export class ExecutionPlatformInstallJournal{
     read(){return {binding:{boot_id:'b0000000-0000-4000-8000-000000000002'},steps:[]}}
-  };export const prepareExecutionPlatform=()=>{if(scenario.startsWith('pool-'))return {};stop()}`)
+  };export const prepareExecutionPlatform=()=>{if(scenario.startsWith('pool-')){mark('full-platform');return {}};stop()};
+    export const prepareLinuxUserExecutionPlatformPrefix=(_journal,_driver,owner)=>{owner();mark('user-base-prefix')}`)
+  write('crabot-core/dist/linux-user-execution-base-anchor.js', prefix + `export const linuxUserBaseFile='/var/lib/crabot-execution/user-base.json';
+    export const prepareLinuxUserBaseAnchor=(file,_read,_binding,_driver,owner)=>{
+      owner();if(file!==linuxUserBaseFile)throw Error('unexpected personal anchor record');mark('user-base-anchor');
+      if(scenario==='pool-anchor-unknown')throw Object.assign(Error('unknown original anchor'),{install_reason:'user_base_anchor_unknown'});
+      return {pid:42}
+    }`)
   write('crabot-core/dist/execution-installed-profile.js', 'export const parseLinuxExecutionInstalledProfile=x=>x')
   write('crabot-core/dist/execution-slot-pool-plan.js', 'export const sizeLinuxExecutionSlotPools=()=>({control_slots:3,work_slots:4})')
   write('crabot-core/dist/execution-slot-pool-preparation.js', prefix + `export class ExecutionSlotPoolPreparationJournal{
@@ -151,15 +158,21 @@ test('personal boot completion does not arm employee autostart or inspect its ma
 test('system initial pool barrier runs under the original writer before control start', t => {
   const r = run(t, 'system', 'pool-ready')
   assert.equal(r.code, 'FIXTURE_STOP', JSON.stringify(r));assert.equal(r.stage, 'control_start')
-  assert.deepEqual(r.events.slice(-5), ['owner', 'pool-journal', 'pool-native', 'pool-barrier', 'released'])
+  assert.deepEqual(r.events.slice(-6), ['owner', 'full-platform', 'pool-journal', 'pool-native', 'pool-barrier', 'released'])
 })
 test('unknown initial pool preparation retains its stage and releases the writer without starting control', t => {
   const r = run(t, 'system', 'pool-failed')
   assert.equal(r.code, 'OUTCOME_UNKNOWN', JSON.stringify(r));assert.equal(r.stage, 'pool_preparation')
-  assert.deepEqual(r.events.slice(-5), ['owner', 'pool-journal', 'pool-native', 'pool-barrier', 'released'])
+  assert.deepEqual(r.events.slice(-6), ['owner', 'full-platform', 'pool-journal', 'pool-native', 'pool-barrier', 'released'])
 })
 test('personal preparation never switches to the system resource-pool initializer', t => {
   const r = run(t, 'user', 'pool-ready')
   assert.equal(r.code, 'FIXTURE_STOP', JSON.stringify(r));assert.equal(r.stage, 'control_start')
   assert.ok(!r.events.some(value => value.startsWith('pool-')))
+  assert.deepEqual(r.events.slice(-5), ['owner', 'user-base-prefix', 'user-base-anchor', 'full-platform', 'released'])
+})
+test('personal preparation retains an unknown base anchor before any full backend effects', t => {
+  const r = run(t, 'user', 'pool-anchor-unknown')
+  assert.equal(r.reason, 'user_base_anchor_unknown', JSON.stringify(r))
+  assert.ok(!r.events.includes('full-platform')); assert.ok(r.events.includes('released'))
 })

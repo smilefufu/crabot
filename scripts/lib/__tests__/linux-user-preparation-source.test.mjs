@@ -32,7 +32,9 @@ function run(t, scenario = 'valid', input = { uid: 1001, data_dir: '/home/origin
   write('scripts/lib/system-host-execution.cjs', `module.exports={requiresManagedSystemExecution:()=>process.env.SCENARIO==='system'}`)
   write('scripts/lib/execution-host-namespace.mjs', `export function assertExecutionHostMountNamespace(){if(process.env.SCENARIO==='mount')throw Error('PRIVATE_NAMESPACE_DETAIL')}`)
   write('scripts/lib/linux-user-installation-prepare.mjs', `if(!globalThis.events.includes('full-inventory'))throw Error('preparation imported before source verification');globalThis.events.push('graph');
-    export async function prepareLinuxUserInstallation(source,request){if(process.env.SCENARIO==='private-error')throw Object.assign(Error('PRIVATE_REQUEST_BODY'),{code:'OUTCOME_UNKNOWN',user_prepare_stage:'prepare_instance'});return{...request,source:source.core_id,events:globalThis.events}}`)
+    export async function prepareLinuxUserInstallation(source,request){if(process.env.SCENARIO==='private-error')throw Object.assign(Error('PRIVATE_REQUEST_BODY'),{code:'OUTCOME_UNKNOWN',user_prepare_stage:'prepare_instance'});
+      if(process.env.SCENARIO?.startsWith('user_base_anchor_'))throw Object.assign(Error('PRIVATE_REQUEST_BODY'),{code:'CRABOT_EXECUTION_INSTALL_UNKNOWN',user_prepare_stage:'prepare_platform',install_reason:process.env.SCENARIO});
+      return{...request,source:source.core_id,events:globalThis.events}}`)
   const result = spawnSync(process.execPath, ['--import', path.join(root, 'preload.mjs'), path.join(root, 'scripts/execution-user-prepare.mjs'), ...extra], {
     input: typeof input === 'string' ? input : JSON.stringify(input), encoding: 'utf8', timeout: 5000, maxBuffer: 65536,
     env: { PATH: process.env.PATH, FIXTURE_ROOT: root, SCENARIO: scenario },
@@ -66,5 +68,12 @@ test('does not accept a caller-selected argument or reveal raw preparation excep
   const argument = run(t, 'valid', undefined, ['--caller']); assert.equal(argument.status, 64); assert.equal(argument.stdout, '')
   const failure = run(t, 'private-error'); assert.equal(failure.status, 64)
   assert.match(failure.stderr, /prepare_instance/); assert.match(failure.stderr, /OUTCOME_UNKNOWN/)
+  assert.doesNotMatch(failure.stderr, /PRIVATE_REQUEST_BODY|\/home\/original/)
+})
+
+for (const reason of ['user_base_anchor_unknown', 'user_base_anchor_unverified']) test(reason + ' identifies the original fixed service and receipt', t => {
+  const failure = run(t, reason)
+  assert.equal(failure.status, 64)
+  assert.match(failure.stderr, /crabot-execution-network\.service/); assert.match(failure.stderr, /user-base\.json/)
   assert.doesNotMatch(failure.stderr, /PRIVATE_REQUEST_BODY|\/home\/original/)
 })

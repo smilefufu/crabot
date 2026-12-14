@@ -888,7 +888,7 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
       await prepareUpgrade(journal)
       return
     }
-    const result = recoverInstances ? await restoreBoot(journal) : await prepareExecutionPlatform(journal, { preflight, assertFresh: async () => {
+    const driver = { preflight, assertFresh: async () => {
       if (!absent(state)) fail('original_state_without_install_record')
       for (const name of Object.keys(definitions)) if (!absent('/etc/systemd/system/' + name)
         || !absent('/run/systemd/transient/' + name) || !absent('/etc/systemd/system/' + name + '.d')) fail('platform_unit_conflict')
@@ -900,7 +900,33 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
       if (accounts.split('\n').some(row => row.startsWith(accountName + ':'))) fail('account_conflict')
       const groups = await run('/usr/bin/getent', ['group'])
       if (groups.split('\n').some(row => row.startsWith(accountName + ':'))) fail('account_conflict')
-    }, apply, verify: async (step, original) => { stage = step;assert();if (!isDeepStrictEqual(await observe(step), original)) fail();assert() } }, assert)
+    }, apply, verify: async (step, original) => { stage = step;assert();if (!isDeepStrictEqual(await observe(step), original)) fail();assert() } }
+    let result
+    if (recoverInstances) result = await restoreBoot(journal)
+    else {
+      if (deployment_mode === 'user') {
+        const { prepareLinuxUserExecutionPlatformPrefix } = await import('../../crabot-core/dist/execution-platform-install.js')
+        const { linuxUserBaseFile, prepareLinuxUserBaseAnchor } = await import('../../crabot-core/dist/linux-user-execution-base-anchor.js')
+        // The full immutable selection was verified immediately before taking this writer.
+        await prepareLinuxUserExecutionPlatformPrefix(journal, { ...driver, preflight: async () => { assert();return binding } }, assert)
+        stage = 'user_base_anchor'
+        const original = await prepareLinuxUserBaseAnchor(linuxUserBaseFile, () => journal.read(), binding, {
+          assertIdle: async () => {
+            const facts = await show(executionUnitNames.anchor)
+            if (facts.MainPID !== '0' || facts.ControlGroup || facts.InvocationID && !/^0{32}$/.test(facts.InvocationID)) fail('user_base_anchor_unverified')
+          },
+          start: () => apply('anchor'), observe: () => serviceFacts('anchor'),
+        }, assert)
+        driver.apply = async step => {
+          if (step !== 'anchor') return apply(step)
+          stage = 'anchor'
+          const current = await serviceFacts('anchor')
+          if (!isDeepStrictEqual(current, original)) fail('user_base_anchor_unverified')
+          return current
+        }
+      }
+      result = await prepareExecutionPlatform(journal, driver, assert)
+    }
     if (deployment_mode === 'system' && !recoverInstances) {
       stage = 'pool_preparation';assert()
       const [{ ExecutionSlotPoolPreparationJournal, prepareInstalledExecutionSlotPools }, { installedExecutionSlotPoolNative }] = await Promise.all([

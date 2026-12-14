@@ -5,7 +5,7 @@ import { ExecutionPlatformRecordFile } from './execution-platform-record-file.js
 export const executionInstallFile = '/var/lib/crabot-execution-install.json'
 export const executionInstallSteps = ['state', 'account', 'credentials', 'configuration', 'units', 'platform_parent',
   'infrastructure_parent', 'helpers_parent', 'object_capacity', 'security_policy', 'anchor', 'engine', 'images', 'uplink', 'server'] as const
-const linuxUserBaseSteps = ['state', 'account', 'credentials', 'configuration', 'units', 'platform_parent',
+export const linuxUserBaseSteps = ['state', 'account', 'credentials', 'configuration', 'units', 'platform_parent',
   'infrastructure_parent', 'helpers_parent', 'object_capacity'] as const
 export type ExecutionInstallStep = typeof executionInstallSteps[number]
 export interface ExecutionInstallBinding { core_id: string; profile_sha256: string; boot_id: string }
