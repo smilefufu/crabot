@@ -24,7 +24,7 @@ import { ExecutionDomainMetadataOwner } from './execution-domain-metadata-owner.
 import { ExecutionControlAuthority } from './execution-control-authority.js'
 import { ExecutionControlDispatch } from './execution-control-dispatch.js'
 import { ExecutionControlServer } from './execution-control-server.js'
-import { ExecutionStartupControl } from './execution-startup-control.js'
+import { ExecutionStartupControl, hasUnsettledExecutionWork } from './execution-startup-control.js'
 import { ExecutionStartupServer } from './execution-startup-server.js'
 import { ExecutionControlError } from './execution-control-protocol.js'
 import { LinuxExecutionManagementNetwork } from './execution-linux-network.js'
@@ -357,6 +357,8 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       if (!stateAvailable()) return { state: 'not_ready', reason_codes: ['STORAGE_UNAVAILABLE'] }
       if (workCpu && !workCpu.ready) return { state: 'not_ready', reason_codes: ['CONTROL_UNVERIFIED'] }
       if (network.verifyControl() !== true) return { state: 'not_ready', reason_codes: ['CONTROL_UNVERIFIED'] }
+      if (c.deployment_mode === 'user' && hasUnsettledExecutionWork({ domains, ledger, slots },
+        context.owner.instance_id, context.owner.runtime_id)) return { state: 'not_ready', reason_codes: ['PRIOR_RUNTIME_UNSETTLED'] }
       const status = await d.checkPolicy(context);assertOwner()
       if (!stateAvailable()) return { state: 'not_ready', reason_codes: ['STORAGE_UNAVAILABLE'] }
       if (workCpu && !workCpu.ready) return { state: 'not_ready', reason_codes: ['CONTROL_UNVERIFIED'] }
@@ -594,7 +596,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
         && (lease.kind === 'control' ? lease.uid === uid : lease.owner.instance_id === id))) throw new ExecutionControlError('OUTCOME_UNKNOWN')
     }
     const startup = new ExecutionStartupControl({ native: d.native, accounts, launchers: { get size() { return pool ? accounts().length : bindings.size }, get: resolveLauncher }, controlPool: pool,
-      domains, ledger, slots, coordinator, assertOwner, assertControlProtection,
+      deployment_mode: c.deployment_mode, domains, ledger, slots, coordinator, assertOwner, assertControlProtection,
       acquireStartGuard: c.deployment_mode === 'user'
         ? () => require('../../scripts/lib/linux-user-preparation-owner.mjs').acquireLinuxUserPreparationOwner() : undefined,
       retireMetadata:metadata&&objects&&store?(uid,current)=>{

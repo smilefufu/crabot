@@ -118,6 +118,16 @@ test('personal start waits for the real MM and web and stops only the acknowledg
   assert.ok(f.closed > 0)
 })
 
+test('a management-only startup checks the original web session without claiming work settlement', async t => {
+  const f = await fixture(t), client = await f.open()
+  f.remote.work_settled = false
+  const started = await client.start()
+  assert.equal(started.state, 'running')
+  assert.equal(f.remote.work_settled, false)
+  assert.deepEqual(f.probe, { port: 19000, dataDir: f.data, expectedServer: f.record.mm })
+  assert.deepEqual(f.calls.filter(c => c.method !== 'get_core'), [{ method: 'start_core', uid: 1010 }])
+})
+
 test('foreground stop after restart cannot stop the replacement', async t => {
   const f = await fixture(t), client = await f.open()
   const old = f.activate()

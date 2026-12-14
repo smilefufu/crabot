@@ -97,6 +97,29 @@ function fixture() {
 }
 
 describe.skipIf(process.platform === 'win32')('per-instance Core recovery isolation', () => {
+  it('keeps other personal runtime commitments charged and denies new work before the backend is touched', async () => {
+    const f = fixture(); f.configuration.deployment_mode = 'user'
+    for (const [i, a] of f.accounts.entries()) Object.assign(a, { port_offset: 0, registration_binding: String(i + 1).repeat(64) })
+    vi.mocked(f.dependencies.checkPolicy).mockResolvedValue({ state: 'ready', reason_codes: [] })
+    const service = await f.open()
+    try {
+      const owner = { instance_id: f.controls[0].instance_id, runtime_id: 'new-runtime-a' }
+      const context = { uid: 62001, owner, peer: { pid: 300, parent: 1, owner: '62001', started: 'new', executable: '/opt/crabot/node' },
+        connection_id: 'personal-control', isCurrent: () => true }
+      const request = { version: 1 as const, generation: 'c0000000-0000-4000-8000-000000000001', id: 1 }
+      const dispatch = captured.dispatch!
+      await expect(dispatch.call(context, { ...request, method: 'get_status' })).resolves.toEqual({
+        owner, state: 'not_ready', reason_codes: ['PRIOR_RUNTIME_UNSETTLED'],
+      })
+      await expect(dispatch.call(context, { ...request, method: 'create_domain', execution_id: 'new-work', profile_id: 'git',
+        workspace_id: 'default' })).rejects.toHaveProperty('code', 'NOT_READY')
+      expect(f.dependencies.checkPolicy).not.toHaveBeenCalled()
+      await expect(f.status()).resolves.toMatchObject({ state: 'ready' })
+      await expect(dispatch.call({ ...context, owner: { ...owner, runtime_id: 'original-runtime-a' } },
+        { ...request, method: 'get_status' })).resolves.toMatchObject({ state: 'ready' })
+      f.unchanged()
+    } finally { await service.close() }
+  })
   it('uses personal offset-zero launchers and withdraws only a replaced registration while retaining its original commitments', async () => {
     const f = fixture(); f.configuration.deployment_mode = 'user'
     for (const [i, a] of f.accounts.entries()) Object.assign(a, { port_offset: 0, registration_binding: String(i + 1).repeat(64) })

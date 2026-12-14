@@ -5,6 +5,7 @@ import type { DurableExecutionDomainRegistry } from './durable-execution-domain-
 import type { DurableExecutionResourceLedger } from './durable-execution-resource-ledger.js'
 import type { ExecutionDomainCoordinator } from './execution-domain-coordinator.js'
 import type { LinuxExecutionManagedCoreLauncher } from './execution-managed-core-launcher.js'
+import type { ExecutionResourceOwner } from './execution-resource-types.js'
 import type { LinuxExecutionControlPool } from './execution-linux-control-pool.js'
 import type { LinuxExecutionSlots } from './execution-linux-slots.js'
 import { ExecutionControlError } from './execution-control-protocol.js'
@@ -15,6 +16,7 @@ interface StartGuard { assertOwner(): void; release(): void }
 export interface ExecutionStartupActor { uid: number; instance_id: string | null; peer: WorkerProcessIdentity }
 export interface ExecutionStartupContext extends ExecutionStartupActor { isCurrent(): boolean }
 interface Dependencies {
+  deployment_mode?: 'system' | 'user'
   native: { inspectProcess(pid: number): WorkerProcessIdentity | null }
   accounts(): ReadonlyArray<Account>
   launchers: Pick<ReadonlyMap<number, LinuxExecutionManagedCoreLauncher>, 'size' | 'get'>
@@ -35,6 +37,17 @@ const same = (a: WorkerProcessIdentity, b: WorkerProcessIdentity | null) => !!b 
   && a.owner === b.owner && a.executable === b.executable && a.started === b.started
 const fail = (code: 'UNAUTHORIZED' | 'STALE_INSTANCE' | 'NOT_READY' | 'OUTCOME_UNKNOWN'): never => { throw new ExecutionControlError(code) }
 const instance = (account: Account) => createHash('sha256').update(String(account.uid) + '\0' + account.data_dir).digest('hex')
+
+/** Lifecycle observes all work. Personal business admission excludes only its verified live runtime. */
+export function hasUnsettledExecutionWork(records: Pick<Dependencies, 'domains' | 'ledger' | 'slots'>,
+  instanceId: string, activeRuntime?: string): boolean {
+  const outstanding = (owner: ExecutionResourceOwner) =>
+    owner.instance_id === instanceId && (activeRuntime === undefined || owner.runtime_id !== activeRuntime)
+  return records.domains.snapshot().domains.some(row => row.state !== 'stopped' && outstanding(row.owner))
+    || records.ledger.snapshot().commitments.some(row => outstanding(row.owner))
+    || records.slots.snapshot().slots.some(slot => slot.instance_id === instanceId && slot.lease !== null
+      && (activeRuntime === undefined || slot.lease.owner.runtime_id !== activeRuntime))
+}
 
 function reportMetadataPending(uid:number,error:unknown):void {
   const code=error instanceof ExecutionControlError?error.code:'SERVICE_UNAVAILABLE'
@@ -171,7 +184,9 @@ export class ExecutionStartupControl {
       const before = this.state(account, launcher)
       if (request.method === 'start_core') {
         acceptStart()
-        if (!account.enabled || before.phase !== 'idle' || !before.work_settled) return fail('NOT_READY')
+        if (!account.enabled || before.phase !== 'idle') return fail('NOT_READY')
+        if (!before.work_settled && (this.dependencies.deployment_mode !== 'user' || this.dependencies.controlPool
+          || !launcher || !startGuard || this.dependencies.coordinator.hasWork(id))) return fail('NOT_READY')
         this.dependencies.assertControlProtection();current()
         if(this.dependencies.retireMetadata) {
           try{await this.dependencies.retireMetadata(account.uid,current)}catch(error){
@@ -236,9 +251,7 @@ export class ExecutionStartupControl {
     if (record && (record.instance_id !== id || record.uid !== account.uid)
       || !record && d.ledger.snapshot().leases.some(row => row.kind === 'control' && row.instance_id === id)
       || d.domains.persistenceBlocked || d.ledger.persistenceBlocked || d.slots.persistenceBlocked) return fail('NOT_READY')
-    const work_settled = !d.coordinator.hasWork(id) && !d.domains.snapshot().domains.some(r => r.owner.instance_id === id && r.state !== 'stopped')
-      && !d.ledger.snapshot().commitments.some(c => c.owner.instance_id === id)
-      && !d.slots.snapshot().slots.some(slot => slot.instance_id === id && slot.lease !== null)
+    const work_settled = !d.coordinator.hasWork(id) && !hasUnsettledExecutionWork(d, id)
     return { uid: account.uid, instance_id: id, phase: record?.phase ?? 'idle', startup_id: record?.launch?.startup_id ?? null,
       controller: record?.birth ? { ...record.birth.controller } : null, work_settled }
   }

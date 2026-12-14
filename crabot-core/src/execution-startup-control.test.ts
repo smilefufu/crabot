@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ExecutionStartupControl } from './execution-startup-control.js'
+import { ExecutionStartupControl, hasUnsettledExecutionWork } from './execution-startup-control.js'
 import { parseExecutionStartupRequest } from './execution-startup-protocol.js'
 import type { LinuxExecutionManagedCoreLauncher } from './execution-managed-core-launcher.js'
 import type { LinuxExecutionManagedCoreRecord } from './execution-managed-core-types.js'
@@ -325,6 +325,53 @@ describe('restricted root-owned startup surface',()=>{
     expect(()=>f.control.authorize({...f.peer,owner:'0'})).toThrow('UNAUTHORIZED')
     const actor=f.control.authorize(f.peer);f.peer.started='replacement'
     expect(()=>f.control.revalidate(actor)).toThrow('UNAUTHORIZED')
+  })
+  it.each(['held','leased'] as const)('starts only personal management over %s work without returning any resources', async kind => {
+    const f = fixture(), guard = { assertOwner: vi.fn(), release: vi.fn() }
+    f[kind]()
+    const control = new ExecutionStartupControl({ ...f.dependencies, deployment_mode: 'user', acquireStartGuard: () => guard })
+    const call = (method: string) => control.call({ ...control.authorize(f.peer), isCurrent: f.isCurrent },
+      parseExecutionStartupRequest({ ...base, method }))
+    await expect(call('get_core')).resolves.toMatchObject({ phase: 'idle', work_settled: false })
+    await expect(call('start_core')).resolves.toMatchObject({ phase: 'running', startup_id: startup, work_settled: false })
+    await expect(call('get_core')).resolves.toMatchObject({ phase: 'running', work_settled: false })
+    expect(f.calls).toEqual(['start62001'])
+    expect(guard.assertOwner).toHaveBeenCalled()
+    expect(guard.release).toHaveBeenCalledOnce()
+    expect(f.coordinator.stopInstance).not.toHaveBeenCalled()
+  })
+  it.each(['no-guard','pending','occupied','blocked','system'])('does not start management with %s', async problem => {
+    const f = fixture(), guard = { assertOwner: vi.fn(), release: vi.fn() }
+    f.held()
+    if (problem === 'pending') f.pending()
+    if (problem === 'occupied') f.records[0].phase = 'stopping'
+    if (problem === 'blocked') f.dependencies.ledger.persistenceBlocked = true
+    const control = new ExecutionStartupControl({ ...f.dependencies, deployment_mode: problem === 'system' ? 'system' : 'user',
+      acquireStartGuard: problem === 'no-guard' ? undefined : () => guard })
+    await expect(control.call({ ...control.authorize(f.peer), isCurrent: f.isCurrent },
+      parseExecutionStartupRequest({ ...base, method: 'start_core' }))).rejects.toThrow('NOT_READY')
+    expect(f.calls).toEqual([])
+  })
+  it.each(['domain','commitment','lease'] as const)('keeps old %s ownership separate from live work and siblings', kind => {
+    const f = fixture(), owner = { instance_id: f.instance(62001), runtime_id: 'old' }
+    const record = { owner, state: 'unknown' }
+    if (kind === 'domain') f.dependencies.domains.snapshot = () => ({ version: 1, domains: [record as never] })
+    if (kind === 'commitment') f.dependencies.ledger.snapshot = () =>
+      ({ version: 3, baselines: [], pool_baselines: [], leases: [], commitments: [record as never] })
+    if (kind === 'lease') f.dependencies.slots.snapshot = () =>
+      ({ version: 1, slots: [{ instance_id: owner.instance_id, lease: record } as never] })
+    expect(hasUnsettledExecutionWork(f.dependencies, owner.instance_id, 'new')).toBe(true)
+    expect(hasUnsettledExecutionWork(f.dependencies, owner.instance_id, 'old')).toBe(false)
+    expect(hasUnsettledExecutionWork(f.dependencies, f.instance(62002), 'new')).toBe(false)
+    expect(hasUnsettledExecutionWork(f.dependencies, owner.instance_id)).toBe(true)
+    if (kind === 'domain') {
+      record.state = 'stopped'
+      expect(hasUnsettledExecutionWork(f.dependencies, owner.instance_id, 'new')).toBe(false)
+    }
+    if (kind === 'commitment') f.dependencies.ledger.snapshot = () =>
+      ({ version: 3, baselines: [], pool_baselines: [], leases: [], commitments: [] })
+    if (kind === 'lease') f.dependencies.slots.snapshot = () => ({ version: 1, slots: [] })
+    expect(hasUnsettledExecutionWork(f.dependencies, owner.instance_id, 'new')).toBe(false)
   })
   it.each(['held','leased','pending'] as const)('does not launch over unsettled %s work',async kind=>{
     const f=fixture();f[kind]()
