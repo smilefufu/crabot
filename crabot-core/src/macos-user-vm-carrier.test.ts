@@ -70,6 +70,7 @@ function fixture(options: { holdClose?: boolean; omitStopped?: boolean; neverSta
   const host = { assertOwner: vi.fn(), requireCurrent: vi.fn(async () => {}), program: vi.fn(() => peer.executable),
     inspectProcess: vi.fn((pid: number) => pid === parent.pid ? parent : pid === peer.pid && !exited ? peer : null),
     hostBootId: vi.fn(() => boot), bindOriginal: vi.fn((_binding: MacUserSandboxVmTerminalBinding) => {}),
+    commitPhysicalOutcome: vi.fn((_binding: MacUserSandboxVmTerminalBinding, _outcome: 'stopped' | 'not_started') => {}),
     confirmTerminalDirectory: vi.fn((_binding: MacUserSandboxVmTerminalBinding) => {
       const dir = fs.openSync(directory, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY)
       try { fs.fsyncSync(dir) } finally { fs.closeSync(dir) }
@@ -132,6 +133,19 @@ describe.skipIf(process.platform !== 'darwin')('Core fixed macOS VM carrier', ()
     expect(await session.stop()).toBe('unknown')
     await expect(f.carrier.launch(f.profile, f.materials)).rejects.toMatchObject({ code: 'NOT_READY' })
     expect(mocks.spawn).toHaveBeenCalledTimes(1)
+  })
+  it('holds the attempt after a failed durable settlement and retries the original once without issuing a new command', async () => {
+    const f = fixture(), current = await f.carrier.launch(f.profile, f.materials)
+    f.host.commitPhysicalOutcome.mockImplementationOnce(() => { throw Error('storage unavailable') })
+    expect(await current.stop()).toBe('unknown')
+    const bound = f.host.bindOriginal.mock.calls[0][0]
+    expect(f.host.commitPhysicalOutcome).toHaveBeenCalledWith(bound, 'stopped')
+    await expect(f.carrier.launch(f.profile, f.materials)).rejects.toMatchObject({ code: 'NOT_READY' })
+    expect(f.carrier.reobserve({ ...bound, started: '999:1' })).toBe('unknown')
+    expect(f.host.commitPhysicalOutcome).toHaveBeenCalledTimes(1)
+    expect(f.carrier.reobserve(bound)).toBe('stopped')
+    expect(f.host.commitPhysicalOutcome).toHaveBeenCalledTimes(2)
+    expect(f.commands.map(frame => frame.command)).toEqual(['configure', 'connect', 'stop'])
   })
   it('cannot certify exit from a close callback when the original OS generation remains unknown', async () => {
     const f = fixture(), session = await f.carrier.launch(f.profile, f.materials)

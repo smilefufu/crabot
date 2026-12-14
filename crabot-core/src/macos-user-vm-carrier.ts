@@ -22,6 +22,7 @@ interface CarrierHost {
   /** Persist the original producer under the owner's existing launch intent before configure. */
   bindOriginal(binding: MacUserSandboxVmTerminalBinding): void
   confirmTerminalDirectory(binding: MacUserSandboxVmTerminalBinding): void
+  commitPhysicalOutcome?(binding: MacUserSandboxVmTerminalBinding, outcome: 'stopped' | 'not_started'): void
   /** Current durable predecessor from the exclusive owner, with its pinned original terminal file. */
   previousForRecovery?(): PriorCarrier | null
   program(expectedSha256?: string): string
@@ -198,10 +199,10 @@ class CarrierSession {
         confirmDurable: () => this.host.confirmTerminalDirectory(structuredClone(binding)),
       })
       if (record.event === 'not_started') {
-        return this.seen.has('running') || this.seen.has('stopped') ? 'unknown' : 'not_started'
-      }
-      if (source === 'stop' && (this.invalid || !this.seen.has('stopped'))) return 'unknown'
-      return 'stopped'
+        if (this.seen.has('running') || this.seen.has('stopped')) return 'unknown'
+      } else if (source === 'stop' && (this.invalid || !this.seen.has('stopped'))) return 'unknown'
+      if (this.host.commitPhysicalOutcome?.(structuredClone(binding), record.event) !== undefined) return 'unknown'
+      return record.event
     } catch { return 'unknown' }
   }
 
@@ -314,7 +315,7 @@ class CarrierSession {
 }
 
 export function createMacUserSandboxVmCarrier(coreRoot: string,
-  owner: Pick<CarrierHost, 'assertOwner' | 'requireCurrent' | 'bindOriginal' | 'confirmTerminalDirectory' | 'previousForRecovery'>): MacUserSandboxVmCarrier {
+  owner: Pick<CarrierHost, 'assertOwner' | 'requireCurrent' | 'bindOriginal' | 'confirmTerminalDirectory' | 'commitPhysicalOutcome' | 'previousForRecovery'>): MacUserSandboxVmCarrier {
   if (process.platform !== 'darwin') throw unavailable()
   const native = require('../../scripts/lib/process-identity.cjs'), build = require('../../scripts/lib/native-build.cjs')
   const { probeKnownProcessExit } = require('../../scripts/lib/known-process-exit.cjs')
@@ -322,6 +323,7 @@ export function createMacUserSandboxVmCarrier(coreRoot: string,
     hostBootId: () => execFileSync('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'],
       { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', LANG: 'C' }, timeout: 1000, maxBuffer: 256 }).trim().toLowerCase(),
     bindOriginal: binding => owner.bindOriginal(binding), confirmTerminalDirectory: binding => owner.confirmTerminalDirectory(binding),
+    commitPhysicalOutcome: (binding, outcome) => owner.commitPhysicalOutcome?.(binding, outcome),
     previousForRecovery: () => owner.previousForRecovery?.() ?? null,
     program: expectedSha256 => build.resolveMacUserSandboxVm(coreRoot, expectedSha256), inspectProcess: (pid: number) => native.inspectProcess(pid),
     originalExited: original => probeKnownProcessExit([original]).state === 'stopped',

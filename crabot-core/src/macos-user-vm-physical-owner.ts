@@ -54,6 +54,7 @@ export const macVmRegistration = 'macos-vm-installation.json'
 export const macVmFacility = 'macos-user-vm'
 export const macVmRecord = 'vm-owner.json'
 export const macVmWriter = 'writer'
+type PhysicalProfile = Pick<MacUserVmOriginalIntent, 'vm_id' | 'kernel_sha256' | 'initrd_sha256' | 'cpu_count' | 'memory_bytes'>
 
 /** One live OS writer. The file class checks the current UID, fixed private record, parent chain and durable replacement. */
 export class MacUserVmPhysicalOwner {
@@ -63,6 +64,7 @@ export class MacUserVmPhysicalOwner {
   private readonly record: ExecutionPlatformRecordFile<MacUserVmOwnerRecord>
   private readonly binding: MacUserVmOwnerBinding
   private closed = false
+  private currentCarrier?: ReturnType<typeof createMacUserSandboxVmCarrier>
 
   constructor(private readonly selected: MacUserVmSelectedInstallation) {
     uid()
@@ -131,27 +133,66 @@ export class MacUserVmPhysicalOwner {
     this.assertOwner()
   }
 
-  /** Records a qualified profile before spawn. It does not launch a carrier or admit guest work. */
-  reserve(profile: Pick<MacUserVmOriginalIntent, 'vm_id' | 'kernel_sha256' | 'initrd_sha256' | 'cpu_count' | 'memory_bytes'>,
-    diskFd: number, terminalFd: number): void {
-    const prior = this.read(), core = native().inspectProcess(process.pid)
-    if (prior.physical_outcome === 'held' || !core || core.pid !== process.pid || core.executable !== this.selected.node
-      || core.owner !== String(uid()) || diskFd === terminalFd) unavailable()
-    const disk = pinned(diskFd, path.join(this.facility, 'disk.raw'), false, true), terminal = fileId(terminalFd)
+  private terminalPath(terminal: MacUserVmOriginalFile): string {
     const entry = [0, 1].map(slot => path.join(this.facility, 'terminal-' + slot)).find(name => {
       try {
         const s = fs.lstatSync(name, { bigint: true })
         return String(s.dev) === terminal.device && String(s.ino) === terminal.inode
       } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error }
     })
-    if (!entry || pinned(terminalFd, entry, false, true).size !== 0n || disk.size <= 0n || disk.size > BigInt(Number.MAX_SAFE_INTEGER)
+    return entry ?? unavailable()
+  }
+  /** Records a qualified profile before spawn. It does not launch a carrier or admit guest work. */
+  reserve(profile: PhysicalProfile, diskFd: number, terminalFd: number): MacUserVmOriginalIntent {
+    const prior = this.read(), core = native().inspectProcess(process.pid), boot = macVmHostBoot()
+    if (prior.physical_outcome === 'held' || !core || core.pid !== process.pid || core.executable !== this.selected.node
+      || core.owner !== String(uid()) || diskFd === terminalFd) unavailable()
+    const disk = pinned(diskFd, path.join(this.facility, 'disk.raw'), false, true), diskId = fileId(diskFd), terminal = fileId(terminalFd)
+    if (pinned(terminalFd, this.terminalPath(terminal), false, true).size !== 0n || disk.size <= 0n || disk.size > BigInt(Number.MAX_SAFE_INTEGER)
+      || prior.original && (!sameMacVmOriginalFile(prior.original.disk, diskId, prior.original.host_boot_id !== boot)
+        || BigInt(prior.original.disk.bytes) !== disk.size || prior.original.vm_id === profile.vm_id)
       || prior.original && sameMacVmOriginalFile(prior.original.terminal, terminal, prior.original.terminal.device !== terminal.device)) unavailable()
     const { program, sha256 } = require('../../scripts/lib/native-build.cjs').inspectMacUserSandboxVm(this.selected.coreRoot)
-    const original = { ...profile, host_boot_id: macVmHostBoot(), core_generation: this.selected.coreGeneration, core: core!,
+    const original = { ...profile, host_boot_id: boot, core_generation: this.selected.coreGeneration, core: core!,
       selected_core_id: this.selected.releaseId, native_executable: program, native_sha256: sha256,
-      disk: { ...fileId(diskFd), bytes: Number(disk.size) }, terminal, native: null }
+      disk: { ...diskId, bytes: Number(disk.size) }, terminal, native: null }
     if (!isMacUserVmOriginalIntent(original, uid())) unavailable()
     this.persist(prior, { ...prior, original, physical_outcome: 'held' })
+    return original
+  }
+
+  /** Local qualified owner only. The caller holds its four original descriptors until confirmed physical exit. */
+  async launchQualified(profile: PhysicalProfile, materials: readonly [number, number, number, number], requireProfile: () => Promise<void>) {
+    const plan = { ...profile }, fds: [number, number, number, number] = [...materials]
+    if (new Set(fds).size !== 4 || fds.some(fd => !Number.isSafeInteger(fd) || fd <= 2) || await requireProfile() !== undefined) unavailable()
+    const original = this.reserve(plan, fds[2], fds[3]), { disk, terminal } = original
+    const currentOriginal = () => {
+      const prior = this.read()
+      if (!prior.original || !isDeepStrictEqual({ ...prior.original, native: null }, original) || original.host_boot_id !== macVmHostBoot()
+        || !isDeepStrictEqual(original.core, native().inspectProcess(process.pid)) || original.core_generation !== this.selected.coreGeneration
+        || original.selected_core_id !== this.selected.releaseId
+        || require('../../scripts/lib/native-build.cjs').resolveMacUserSandboxVm(this.selected.coreRoot, original.native_sha256) !== original.native_executable
+        || !sameMacVmOriginalFile(disk, fileId(fds[2]), false) || !sameMacVmOriginalFile(terminal, fileId(fds[3]), false)
+        || pinned(fds[2], path.join(this.facility, 'disk.raw'), false, true).size !== BigInt(disk.bytes)
+        || pinned(fds[3], this.terminalPath(terminal), false, true).size > 8192n) unavailable()
+      return prior
+    }
+    const carrier = createMacUserSandboxVmCarrier(this.selected.coreRoot, {
+      assertOwner: () => this.assertOwner(), requireCurrent: async () => {
+        if (await requireProfile() !== undefined || currentOriginal().physical_outcome !== 'held') unavailable()
+      },
+      bindOriginal: binding => this.bindOriginal(binding), confirmTerminalDirectory: binding => this.confirmTerminalDirectory(binding),
+      commitPhysicalOutcome: (binding, outcome) => {
+        const prior = currentOriginal()
+        this.confirmTerminalDirectory(binding)
+        if (prior.physical_outcome === outcome && isDeepStrictEqual(this.record.confirmDurable(), prior)) return
+        if (prior.physical_outcome !== 'held') unavailable()
+        this.persist(prior, { ...prior, physical_outcome: outcome })
+      },
+    })
+    this.currentCarrier = carrier
+    return carrier.launch({ ...plan, disk: { device: disk.device, inode: disk.inode, bytes: disk.bytes },
+      terminal: { device: terminal.device, inode: terminal.inode } }, fds)
   }
 
   /** Only the selected carrier's actual new OS child can complete the pre-configure write. */
@@ -185,6 +226,10 @@ export class MacUserVmPhysicalOwner {
   recover(): MacUserVmOwnerRecord['physical_outcome'] {
     const prior = this.read(), original = prior.original
     if (!original || prior.physical_outcome !== 'held' || !original.native) return prior.physical_outcome
+    if (this.currentCarrier && isDeepStrictEqual(original.core, native().inspectProcess(process.pid))) {
+      const result = this.currentCarrier.reobserve(this.terminalBinding(original, original.native))
+      return result === 'unknown' ? 'held' : result
+    }
     const build = require('../../scripts/lib/native-build.cjs')
     const programStillMatches = () => {
       try { return this.selected.releaseId === original.selected_core_id && this.selected.node === original.core.executable
@@ -227,9 +272,7 @@ export class MacUserVmPhysicalOwner {
       const { install_identity, data_identity, facility_identity, writer_identity } = this.binding
       return [install_identity, data_identity, facility_identity, writer_identity].every(anchor => anchor.persistent) ? 'host_rebooted' : 'held'
     }
-    const binding: MacUserSandboxVmTerminalBinding = { vm_id: original.vm_id, subject: { pid: producer.pid,
-      parent_pid: original.core.pid, parent_started: original.core.started, owner_uid: this.binding.owner_uid },
-      started: producer.started, host_boot_id: original.host_boot_id, terminal: { device: original.terminal.device, inode: original.terminal.inode } }
+    const binding = this.terminalBinding(original, producer)
     const carrier = createMacUserSandboxVmCarrier(this.selected.coreRoot, {
       assertOwner: recheck, requireCurrent: async () => unavailable(), bindOriginal: () => unavailable(),
       previousForRecovery: () => ({ binding, core: original.core, native: producer, nativeSha256: original.native_sha256, terminalFd }),
@@ -238,5 +281,9 @@ export class MacUserVmPhysicalOwner {
     const result = carrier.reobservePrevious(binding)
     return result === 'unknown' ? 'held' : result
   }
-
+  private terminalBinding(original: MacUserVmOriginalIntent, producer: WorkerProcessIdentity): MacUserSandboxVmTerminalBinding {
+    return { vm_id: original.vm_id, subject: { pid: producer.pid, parent_pid: original.core.pid, parent_started: original.core.started,
+      owner_uid: this.binding.owner_uid }, started: producer.started, host_boot_id: original.host_boot_id,
+      terminal: { device: original.terminal.device, inode: original.terminal.inode } }
+  }
 }

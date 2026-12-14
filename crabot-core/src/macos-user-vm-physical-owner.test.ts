@@ -71,6 +71,19 @@ describe.skipIf(process.platform !== 'darwin')('macOS original VM reservations',
     f.revoke()
     expect(() => next.read()).toThrow()
   })
+  it('requires the same original private disk before reusing a settled host reservation', () => {
+    const f = fixture(), prior = { ...f.prior, physical_outcome: 'stopped' as const }
+    f.store(f.record, prior)
+    fs.renameSync(f.disk, f.disk + '.original')
+    fs.writeFileSync(f.disk, 'disk', { mode: 0o600 })
+    const disk = fs.openSync(f.disk, 'r+'), terminal = fs.openSync(path.join(f.facility, 'terminal-1'), 'wx+', 0o600)
+    const owner = f.open()
+    try {
+      expect(() => owner.reserve({ vm_id: randomUUID(), cpu_count: 1, memory_bytes: 1024 ** 3,
+        kernel_sha256: '3'.repeat(64), initrd_sha256: '4'.repeat(64) }, disk, terminal)).toThrow()
+      expect(owner.read()).toEqual(prior)
+    } finally { fs.closeSync(terminal); fs.closeSync(disk) }
+  })
   it('confirms a complete prior-boot fixture once and preserves the original device numbers and private data', () => {
     const f = fixture(), prior = f.prior
     prior.original!.host_boot_id = randomUUID()
