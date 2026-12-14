@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
 import { test as nodeTest } from 'node:test'
-import { mkdtempSync, mkdirSync, copyFileSync, writeFileSync, rmSync } from 'node:fs'
+import fs, { mkdtempSync, mkdirSync, copyFileSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -18,7 +18,7 @@ async function fixture(t) {
   const uid = 1010, data = '/home/test/data', id = 'e'.repeat(64)
   const instance = createHash('sha256').update(uid + '\0' + data).digest('hex')
   const payload = '/opt/crabot-user-sandbox', core = payload + '/releases/' + id
-  const source = '/home/test/app/releases/' + id
+  const source = join(dir, 'app/releases', id)
   const controller = { pid: 15, parent: 1, owner: String(uid), started: 'a', executable: core + '/.product-runtime/node/bin/node' }
   const mm = { ...controller, pid: 16, parent: 15, started: 'b' }
   const idle = { uid, instance_id: instance, phase: 'idle', work_settled: true, startup_id: null, controller: null }
@@ -61,7 +61,8 @@ async function fixture(t) {
     : {root:'/opt/crabot-user-sandbox',coreRoot:root,id:f.selected,scope:'user'}}`)
   write('system-host-execution.cjs', 'module.exports={requiresManagedSystemExecution:()=>f.isSystem}')
   write('ubuntu-app-binding.cjs', 'module.exports={ubuntuAppForCore:()=>null}')
-  write('desktop-management.cjs', 'module.exports={requireExistingDataRoot:x=>x,ensurePrivateDataRoot:x=>x,readDesktopManagement:()=>null}')
+  write('desktop-management.cjs', `module.exports={requireExistingDataRoot:x=>x,ensurePrivateDataRoot:x=>x,readDesktopManagement:()=>null,
+    initializeDesktopManagement:()=>{ f.initializedWithLock=f.writer }}`)
   write('core-release.mjs', 'export const readInstalledCoreRelease=async()=>({inventory_sha256:f.id})')
   write('root-protected-path.mjs', 'export const verifyRootOwnedPath=(name)=>f.rootChecks.push(name)')
   write('standalone-cli-install.mjs', 'export const readStandaloneCliBinding=async()=>({data_dir:f.binding})')
@@ -69,7 +70,9 @@ async function fixture(t) {
     export const identity={inspectProcess:pid=>f.processes[pid],sameProcess:(a,b)=>!!b&&a.pid===b.pid&&a.started===b.started}`)
   write('mm-probe.mjs', 'export const probeHealthStatus=async(port,_,opts)=>{f.probe={port,...opts};return "healthy"}')
   write('cli-lock.mjs', `export const acquireCliLock=async dir=>{f.locked=dir;return dir},hasInheritedCliLock=()=>false,
-    releaseCliLock=key=>{if(key===f.locked) f.locked=null}`)
+    cliLockToken=()=>undefined,
+    acquireStartupLock=async()=>{f.writer='writer';return f.writer},
+    releaseCliLock=key=>{if(key===f.locked) f.locked=null; if(key===f.writer) f.writer=null}`)
   write('../../crabot-core/dist/execution-startup-client.js', `export const connectExecutionStartup=async()=>({call:f.call,close:()=>f.closed++})`)
   writeFileSync(join(dir,'package.json'), '{"type":"module"}')
   t.mock.method(globalThis, 'fetch', async (url, options) => {
@@ -80,6 +83,23 @@ async function fixture(t) {
   })
   const { linuxUserLifecycle } = await import(pathToFileURL(join(lib, 'linux-user-lifecycle.mjs')))
   state.open = () => linuxUserLifecycle(source, data)
+  state.desktop = async () => {
+    const desktop = join(dir, 'scripts/desktop')
+    mkdirSync(desktop)
+    mkdirSync(source, { recursive: true })
+    writeFileSync(join(source, 'core-release.json'), '{}')
+    copyFileSync(new URL('../../desktop/start-core.mjs', import.meta.url), join(desktop, 'start-core.mjs'))
+    write('mode.mjs', 'export const detectMode=()=>"user"')
+    write('version-maintenance.mjs', 'export const assertVersionMaintenanceAllowsStart=()=>{}')
+    write('core-preparation.mjs', 'export const prepareCoreEnvironment=undefined,applyStartupMigrations=undefined')
+    write('web-port.mjs', 'export const resolveWebPort=undefined,isLoopbackListenHost=undefined')
+    write('core-preflight.mjs', 'export const runCorePreflight=undefined')
+    write('background-core.mjs', 'export const launchBackgroundCore=undefined')
+    const lstat = fs.lstatSync
+    t.mock.method(fs, 'lstatSync', (file, ...args) => file === payload ? {} : lstat(file, ...args))
+    const { startDesktopCore } = await import(pathToFileURL(join(desktop, 'start-core.mjs')))
+    return startDesktopCore({ root: source, dataDir: data, source: {} })
+  }
   return state
 }
 
@@ -204,4 +224,28 @@ test('an unsettled idle owner uses an exact idle cleanup without claiming a repl
   await client.stop()
   assert.deepEqual(f.calls.map(c => c.method), ['get_core', 'stop_core'])
   assert.match(f.calls[1].startup_id, /^[0-9a-f-]{36}$/)
+})
+
+test('an idle desktop observation never authorizes stopping a later start', async t => {
+  const f = await fixture(t), client = await f.open()
+  const original = await client.current()
+  f.activate()
+  await assert.rejects(client.stop(original.startupId), { code: 'CRABOT_INSTANCE_CHANGED' })
+  assert.equal(f.running, true)
+  assert.ok(f.calls.every(c => c.method === 'get_core'))
+})
+
+test('desktop prepares its login under the data lock, then hands startup to the same original owner exactly once', async t => {
+  const f = await fixture(t), dispatch = f.call
+  f.call = async cmd => {
+    if (cmd.method === 'start_core') {
+      assert.equal(f.initializedWithLock, 'writer')
+      assert.equal(f.writer, null)
+      assert.equal(f.locked, join(f.data, 'user-sandbox'))
+    }
+    return dispatch(cmd)
+  }
+  assert.deepEqual(await f.desktop(), { ready: true, record: f.record })
+  assert.equal(f.calls.filter(c => c.method === 'start_core').length, 1)
+  assert.equal(f.locked, null)
 })

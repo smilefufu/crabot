@@ -43,12 +43,25 @@ export async function startDesktopCore({ root, dataDir, source = process.env, on
     throw Object.assign(new Error('此部署需要使用原管理方式；桌面不会自动接管 system/dev 实例。'), { code: 'CRABOT_DESKTOP_TAKEOVER_REQUIRED' })
   }
   management.requireExistingDataRoot(dataDir)
-  const lock = cliLockToken(join(dataDir, 'cli.lock')) ? undefined : await acquireStartupLock(dataDir, 'desktop-start')
+  const personal = process.platform === 'linux' && existsSync(join(root, 'core-release.json'))
+    ? await (await import('../lib/linux-user-lifecycle.mjs')).installedLinuxUserLifecycle(root, dataDir) : null
+  const inherited = cliLockToken(join(dataDir, 'cli.lock'))
+  if (personal && inherited) throw Object.assign(new Error('请先完成当前实例维护，再从桌面启动。'), { code: 'CRABOT_MAINTENANCE_PENDING' })
+  const operation = await personal?.lock('desktop-start')
+  let lock
   try {
+    if (!inherited) lock = await acquireStartupLock(dataDir, 'desktop-start')
     assertVersionMaintenanceAllowsStart(dataDir)
     const current = inspectInstance(dataDir)
     if (current.state !== 'stopped') throw Object.assign(new Error('请先核对已有实例。'), { code: 'CRABOT_DESKTOP_TAKEOVER_REQUIRED' })
     management.initializeDesktopManagement(dataDir)
+    if (personal) {
+      releaseCliLock(lock)
+      lock = undefined
+      stage('launch_controller')
+      const { record } = await personal.start()
+      return { record, ready: true }
+    }
     stage('prepare_environment')
     const { env, runtime, managed } = prepareCoreEnvironment({ root, dataDir, source: { ...source, CRABOT_PRODUCT_REQUIRED: '1', CRABOT_ORPHAN_RECOVERY_INTERACTIVE: '0' } })
     if (!runtime) throw new Error('内置运行环境缺失，请修复安装。')
@@ -78,5 +91,8 @@ export async function startDesktopCore({ root, dataDir, source = process.env, on
     await applyStartupMigrations(root, dataDir, env)
     stage('launch_controller')
     return await launchBackgroundCore({ root, dataDir, env, mmPort, webPort })
-  } finally { if (lock) releaseCliLock(lock) }
+  } finally {
+    if (lock) releaseCliLock(lock)
+    if (operation) releaseCliLock(operation)
+  }
 }

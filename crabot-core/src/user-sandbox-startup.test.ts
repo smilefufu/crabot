@@ -48,6 +48,36 @@ it('keeps the user policy separate from system installations and developer trees
   expect(unpreparedUserSandbox(root)).toBeUndefined()
 })
 
+it.skipIf(process.platform === 'win32')('keeps a Linux DEB management-only even without a standalone CLI installation', async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'crabot-deb-startup-')))
+  directories.push(root)
+  const core = path.join(root, 'Crabot/resources/core'), data = path.join(root, 'data')
+  fs.mkdirSync(core, { recursive: true })
+  fs.mkdirSync(data, { mode: 0o700 })
+  fs.writeFileSync(path.join(core, '../package-type'), 'deb\n')
+  fs.writeFileSync(path.join(core, 'desktop-host.json'), JSON.stringify({ schema_version: 1, platform: 'linux', arch: 'x64' }))
+  const ubuntu = require('../../scripts/lib/ubuntu-app-binding.cjs')
+  const prior = process.env.XDG_CONFIG_HOME
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+  try {
+    process.env.XDG_CONFIG_HOME = path.join(root, 'config')
+    ubuntu.writeUbuntuAppBinding({ coreRoot: core, dataDir: data })
+    Object.defineProperty(process, 'platform', { ...platform, value: 'linux' })
+    const protection = unpreparedUserSandbox(core, data)
+    expect(protection).toBeDefined()
+    await expect(protection!.assertReady()).rejects.toThrow('默认沙盒暂未就绪')
+    expect(await protection!.observe()).toMatchObject({
+      state: 'not_ready', reason_codes: ['PROFILE_UNQUALIFIED'],
+      user_sandbox: { platform: 'linux', desired_policy: 'enabled', running_policy: 'enabled' },
+    })
+    expect((await unpreparedUserSandbox(core, root)!.observe()).reason_codes).toEqual(['CONTROL_UNVERIFIED'])
+  } finally {
+    if (prior === undefined) delete process.env.XDG_CONFIG_HOME
+    else process.env.XDG_CONFIG_HOME = prior
+    Object.defineProperty(process, 'platform', platform)
+  }
+})
+
 it('refuses to derive a running policy from a stale or unselected user release', () => {
   const { root, core } = installation('user')
   fs.writeFileSync(path.join(root, 'current-core'), 'c'.repeat(64) + '\n')

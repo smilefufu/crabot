@@ -25,8 +25,13 @@ export async function readLocalUserSandboxStatus(dataDir, expectedGeneration) {
 
 export async function describeInstalledUserSandbox(root, dataDir, expectedGeneration) {
   let scope
-  try { scope = cliLocation.locateCliInstallation(root)?.scope }
-  catch { return undefined }
+  try {
+    scope = cliLocation.locateCliInstallation(root)?.scope
+    if (!scope && process.platform === 'linux') {
+      const { default: ubuntu } = await import('./ubuntu-app-binding.cjs')
+      if (ubuntu.ubuntuAppForCore(root) && ubuntu.requireUbuntuAppBinding({ coreRoot: root }).data_dir === dataDir) scope = 'desktop'
+    }
+  } catch { return undefined }
   if (scope !== 'user' && scope !== 'desktop') return undefined
   return userSandboxStatusMessage(await readLocalUserSandboxStatus(dataDir, expectedGeneration))
 }

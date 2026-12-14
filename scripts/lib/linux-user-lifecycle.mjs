@@ -132,7 +132,7 @@ export async function linuxUserLifecycle(root, dataDir) {
 
   async function stop(expected) {
     const before = await current()
-    if (expected && before.startupId !== expected) throw changed()
+    if (expected !== undefined && before.startupId !== expected) throw changed()
     if (before.state === 'stopped' && before.settled) return
     // An idle controller can still own outstanding work. A fresh ID cannot stop a concurrent new startup.
     const stopped = observe(await request('stop_core', before.startupId ?? randomUUID()))

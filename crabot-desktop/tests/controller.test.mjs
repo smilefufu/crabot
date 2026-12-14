@@ -6,6 +6,35 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { tmpdir } from 'node:os'
 
+test('packaged Linux reconnect and stop use the trusted personal service and its original startup', async t => {
+  const coreRoot = await fs.mkdtemp(path.join(tmpdir(), 'personal-controller-'))
+  await fs.writeFile(path.join(coreRoot, 'core-release.json'), '{}')
+  const controller = new DesktopController({ coreRoot, dataRoot: '/fixture', appVersion: 'fixture', platform: 'linux', packaged: true })
+  t.after(async () => { controller.close(); await fs.rm(coreRoot, { recursive: true, force: true }) })
+  const events = []
+  const managed = {
+    current: async () => ({ state: 'running', record: { generation: 'private', mm: { pid: 123 } }, startupId: 'original' }),
+    lock: async () => { events.push('operation'); return 'operation' },
+    stop: async id => events.push('stop-' + id),
+  }
+  controller.load = async file => {
+    if (file.endsWith('linux-user-lifecycle.mjs')) return { installedLinuxUserLifecycle: async () => managed }
+    if (file.endsWith('cli-lock.mjs')) return {
+      acquireCliLock: async () => { events.push('data'); return 'data' },
+      releaseCliLock: handle => events.push('release-' + handle),
+    }
+    throw new Error('Unexpected direct process access')
+  }
+  controller.host.reconnect = async () => { events.push('reconnect') }
+  await controller.reconnect()
+  assert.deepEqual(events, ['reconnect'])
+  assert.equal((await controller.stop()).phase, 'stopped')
+  assert.deepEqual(events, ['reconnect', 'operation', 'data', 'stop-original', 'release-data', 'release-operation'])
+  managed.current = async () => { throw new Error('Unverified controller') }
+  assert.equal((await controller.stop()).phase, 'error')
+  assert.equal(events.filter(event => event.startsWith('stop-')).length, 1)
+})
+
 test('a stopped GUI observes an externally started shared core without starting it itself', async t => {
   const controller = new DesktopController({ coreRoot: '/unused', dataRoot: '/unused', appVersion: 'fixture', platform: process.platform })
   t.after(() => controller.close())

@@ -9,10 +9,17 @@ export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
   if (platform !== 'linux' && platform !== 'darwin' && platform !== 'win32') return undefined
   const mac = platform === 'darwin' && require('../../scripts/lib/mac-app-binding.cjs')
   const app = !installation && mac && mac.macAppPathForCore(coreRoot)
-  if (!app && installation?.scope !== 'user' && installation?.scope !== 'desktop') return undefined
+  const ubuntu = !installation && platform === 'linux' && require('../../scripts/lib/ubuntu-app-binding.cjs')
+  const deb = ubuntu && ubuntu.ubuntuAppForCore(coreRoot)
+  if (!app && !deb && installation?.scope !== 'user' && installation?.scope !== 'desktop') return undefined
 
   let originalVmReason: ExecutionControlReasonCode | undefined
   function reason(): ExecutionControlReasonCode {
+    if (deb) {
+      try {
+        if (ubuntu.ubuntuAppForCore(coreRoot) !== deb || ubuntu.requireUbuntuAppBinding({ coreRoot }).data_dir !== dataDir) return 'CONTROL_UNVERIFIED'
+      } catch { return 'CONTROL_UNVERIFIED' }
+    }
     if (app) {
       try {
         const bound = mac.readMacAppBinding()
