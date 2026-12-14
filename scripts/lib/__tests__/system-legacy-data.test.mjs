@@ -5,6 +5,8 @@ import path from 'node:path'
 import { tmpdir, userInfo } from 'node:os'
 import { randomUUID, createHash } from 'node:crypto'
 import { maintainLegacySystemUser } from '../system-legacy-data.mjs'
+import { discoverLegacySystemRelease } from '../legacy-system-release.mjs'
+import { materializeLegacySystemPreview } from './fixtures/legacy-release.mjs'
 import { newCredentialsFromPassword, verifyPassword } from '../../../crabot-admin/dist/credentials.js'
 import { writeCoreRelease, verifyCoreRelease } from '../core-release.mjs'
 import { readVersionMaintenance, assertVersionMaintenanceAllowsStart } from '../version-maintenance.mjs'
@@ -75,6 +77,27 @@ test('legacy UID snapshot includes the original home manifest, migrates once, an
   await assert.rejects(f.invoke('migrate', { snapshot }))
   assert.equal(await fsp.readFile(path.join(f.sourceRoot, 'retained'), 'utf8'), 'old shared base retained')
   await assert.rejects(fsp.stat(path.join(f.dataDir, 'instance-runtime.json')), { code: 'ENOENT' })
+})
+
+test('the pinned Linux x64 preview survives UID snapshot, migration and recovery readback', options, async t => {
+  // Simulate the release target only. All employee files and migration steps run under the actual test UID.
+  for (const [name, value] of Object.entries({ platform: 'linux', arch: 'x64' })) {
+    const original = Object.getOwnPropertyDescriptor(process, name)
+    Object.defineProperty(process, name, { ...original, value })
+    t.after(() => Object.defineProperty(process, name, original))
+  }
+  const f = await fixture(t)
+  const version = await materializeLegacySystemPreview(f.sourceRoot)
+  const release = await discoverLegacySystemRelease({ root: f.sourceRoot, ownerUid: process.getuid(), checkRoot: () => {} })
+  Object.assign(f.params.source, release)
+  f.params.observation.code_fingerprint = release.code_fingerprint
+  const snapshot = await f.invoke('snapshot')
+  assert.equal(readVersionMaintenance(f.dataDir).source_version, version)
+  assert.deepEqual(await f.invoke('migrate', { snapshot }), { migrated: true, service_started: false })
+  await assert.rejects(f.invoke('check-migration', { snapshot, operationId: randomUUID() }))
+  assert.deepEqual(await f.invoke('check-migration', { snapshot }), { verified: true, service_started: false })
+  await assert.rejects(f.invoke('migrate', { snapshot }))
+  assert.equal(await fsp.readFile(path.join(f.dataDir, 'fixture/content'), 'utf8'), 'before changed')
 })
 
 test('pre-data environment failure can cancel only this preparation, leaving manifest, source and backup intact', options, async t => {
