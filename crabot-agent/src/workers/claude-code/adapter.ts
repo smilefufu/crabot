@@ -1,5 +1,5 @@
 import { workspaceHistoryFor, nativeHistorySource, readNativeHistoryText, nativeHistoryDirectory, type NativeHistorySource, type OriginalNativeHistoryReader, type WorkspaceHistoryReader } from '../relocated-native-history.js'
-import type { WorkspaceRelocationIncarnation } from 'crabot-shared'
+import { RuntimeRpcError, type WorkspaceRelocationIncarnation } from 'crabot-shared'
 import { captureMetadataNativeProcesses } from '../cold-native-processes.js'
 import { captureHeadlessNativeProcesses } from '../headless-native-processes.js'
 import { nativeRuntimeRoot, nativeEventChannel, nativeEventSource, runtimeWorkspace, verifyNativeBinding, verifyPrivateNativeRuntime, verifyNativeRuntimeMetadata } from '../provision/native-runtime.js'
@@ -158,9 +158,13 @@ const MCP_CONFIG_IGNORE_ENTRIES = [
   // writeSensitiveFileAtomic(`.mcp.json`) 的同目录 crash residue：`..mcp.json.tmp-<uuid>`。
   `/..mcp.json.tmp-*`,
 ] as const
-function usesPersonalClaudeSettings(workspace: Workspace): boolean {
-  if (!installedPersonalExecutionPlatform()) return false
-  if (!workspace.workspace_id || !workspace.runtime_root) {
+function checkPersonalClaudeSandbox(workspace?: Workspace): boolean {
+  const platform = installedPersonalExecutionPlatform()
+  if (!platform) return false
+  if (platform === 'win32') {
+    throw new RuntimeRpcError('NOT_READY', '当前 Windows 安装无法用 Claude Code 的 Bash 沙盒运行任务。该沙盒需要 WSL2，请使用内置 Worker。')
+  }
+  if (workspace && (!workspace.workspace_id || !workspace.runtime_root)) {
     throw new WorkerImplUnavailableError('个人 Claude Code 缺少已核验的私有运行目录。')
   }
   return true
@@ -180,7 +184,7 @@ function claudeWorkerSettings(workspace: Workspace, personal: boolean) {
 
 /** All native entry points use the same original workspace, task MCPs and permission policy. */
 export function claudeWorkerConfigArgs(workspace: Workspace): string[] {
-  const personal = usesPersonalClaudeSettings(workspace)
+  const personal = checkPersonalClaudeSandbox(workspace)
   const runtime = workspace.runtime_root
   const args = ['--mcp-config', runtime ? join(runtime, MCP_CONFIG_FILE) : MCP_CONFIG_FILE, '--strict-mcp-config']
   if (runtime) {
@@ -499,7 +503,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
   async preflightProvision(ws: Workspace, _caps: CapabilityBundle): Promise<void> {
     this.assertActive()
     assertHostExecutionAllowed()
-    usesPersonalClaudeSettings(ws)
+    checkPersonalClaudeSandbox(ws)
     await verifyPrivateNativeRuntime(ws)
     assertHostExecutionAllowed()
     if (!ws.runtime_root) await assertWorkspaceFilesUntracked(ws.root, [MCP_CONFIG_FILE], 'ClaudeCodeAdapter.provision')
@@ -515,7 +519,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
     // hook 写入目录必须先 mkdir——printf >> 对缺目录静默失败(Task 2 评审裁决)。
     await fs.mkdir(claudeDir, { recursive: true })
 
-    const personal = usesPersonalClaudeSettings(ws)
+    const personal = checkPersonalClaudeSandbox(ws)
     const settings = JSON.stringify(claudeWorkerSettings(ws, personal), null, 2) + '\n'
     if (personal) await writeSensitiveFileAtomic(join(claudeDir, 'settings.json'), settings)
     else await fs.writeFile(join(claudeDir, 'settings.json'), settings, 'utf-8')
@@ -976,6 +980,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
   async spawn(spec: SpawnSpec): Promise<IncarnationHandle> {
     this.assertActive()
     assertHostExecutionAllowed()
+    checkPersonalClaudeSandbox(spec.workspace)
     await verifyPrivateNativeRuntime(spec.workspace)
     const seq = 1
     const sessionId = randomUUID()
@@ -1072,6 +1077,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
   async resume(prev: IncarnationRef, wakeInput: string, opts?: ResumeOptions): Promise<IncarnationHandle> {
     this.assertActive()
     assertHostExecutionAllowed()
+    checkPersonalClaudeSandbox(opts?.workspace)
     // API 边界校验:session_ref 必须是有效 UUID 格式,防止 shell 注入
     validateSessionRef(prev.session_ref)
 
@@ -1202,6 +1208,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
   async fork(prev: IncarnationRef, forkInput: string, opts: ForkOptions): Promise<IncarnationHandle> {
     this.assertActive()
     assertHostExecutionAllowed()
+    checkPersonalClaudeSandbox(opts.workspace)
     // API 边界校验:session_ref 必须是有效 UUID 格式,防止 shell 注入
     validateSessionRef(prev.session_ref)
     const remainingMs = Date.parse(opts.establishment_deadline_at) - Date.now()

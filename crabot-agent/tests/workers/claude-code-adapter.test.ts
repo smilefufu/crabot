@@ -146,8 +146,8 @@ describe('ClaudeCodeAdapter.provision', () => {
     await fs.rm(ws, { recursive: true, force: true }).catch(() => {})
   })
 
-  it('requires the native Bash sandbox in the selected personal private profile and leaves human settings alone', async () => {
-    const platform = vi.spyOn(executionProtection, 'installedPersonalExecutionPlatform').mockReturnValue('darwin')
+  it.each(['darwin', 'linux'] as const)('requires the native Bash sandbox in the selected %s personal private profile and leaves human settings alone', async system => {
+    const platform = vi.spyOn(executionProtection, 'installedPersonalExecutionPlatform').mockReturnValue(system)
     try {
       const project = path.join(await fs.realpath(ws), 'project'), privateRoot = path.join(await fs.realpath(ws), 'private')
       await fs.mkdir(project); await fs.mkdir(privateRoot, { mode: 0o700 })
@@ -172,6 +172,37 @@ describe('ClaudeCodeAdapter.provision', () => {
       expect(args).toContain('--strict-mcp-config')
     } finally { platform.mockRestore() }
   })
+
+  it.each(['preflight', 'provision', 'config', 'spawn', 'resume', 'fork'] as const)(
+    'refuses native Windows personal Claude at %s before allocating or launching a worker',
+    async operation => {
+      const platform = vi.spyOn(executionProtection, 'installedPersonalExecutionPlatform').mockReturnValue('win32')
+      try {
+        const project = path.join(await fs.realpath(ws), 'project'), runtime = path.join(await fs.realpath(ws), 'private')
+        await fs.mkdir(project); await fs.mkdir(runtime, { mode: 0o700 })
+        const workspace = { root: project, runtime_root: runtime, workspace_id: 'default' }
+        const resolver = vi.fn(async () => ({ global_detected: false }))
+        const adapter = new ClaudeCodeAdapter({ dataDir: path.join(ws, 'workers'), claudeConfigPath, resolveUserLevelBinary: resolver })
+        const caps = { skills: [], mcp_servers: [] }
+        const original = { worker_id: randomUUID(), incarnation_id: randomUUID(), seq: 1, session_ref: randomUUID() }
+        const tryOperation = {
+          preflight: () => adapter.preflightProvision(workspace, caps),
+          provision: () => adapter.provision(workspace, caps),
+          config: () => claudeWorkerConfigArgs(workspace),
+          spawn: () => adapter.spawn({ ...original, workspace, prompt: 'test' }),
+          resume: () => adapter.resume(original, 'test', { workspace }),
+          fork: () => adapter.fork(original, 'test', { workspace, query_id: randomUUID(), establishment_deadline_at: new Date(Date.now() + 10_000).toISOString() }),
+        }
+        const attempt = async () => tryOperation[operation]()
+        await expect(attempt()).rejects.toMatchObject({ code: 'NOT_READY', message: expect.stringContaining('WSL2') })
+        expect(resolver).not.toHaveBeenCalled()
+        expect(await fs.readdir(runtime)).toEqual([])
+        expect(await fs.readdir(project)).toEqual([])
+        await expect(fs.stat(path.join(ws, 'workers'))).rejects.toMatchObject({ code: 'ENOENT' })
+        await expect(fs.stat(claudeConfigPath)).rejects.toMatchObject({ code: 'ENOENT' })
+      } finally { platform.mockRestore() }
+    },
+  )
 
   it('refuses a selected personal installation without a private native runtime before writing anything', async () => {
     const platform = vi.spyOn(executionProtection, 'installedPersonalExecutionPlatform').mockReturnValue('linux')
