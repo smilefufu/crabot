@@ -21,6 +21,8 @@ import { promises as fs } from 'fs'
 import { tmpdir } from 'os'
 import { join, resolve } from 'path'
 
+import * as catalogue from '../../src/agent/builtin-mcp-catalog.js'
+import type { McpConnector } from '../../src/agent/mcp-connector.js'
 import { UnifiedAgent } from '../../src/unified-agent.js'
 import { ConfigLoader } from '../../src/core/config-loader.js'
 import * as agentHandlerModule from '../../src/agent/agent-handler.js'
@@ -286,6 +288,38 @@ describe('builtin worker 生产装配（PR F 第 2 步）', () => {
     await expect(spawnBuiltin(internals, 'wechat::refused')).rejects.toThrow('执行保护不可用')
     expect(await harness.listWorkers('wechat::refused')).toHaveLength(0)
     expect(llm.adapter.stream).not.toHaveBeenCalled()
+  })
+
+  it('routes protected personal tools to Core and publishes builtin Git without opening a work domain', async () => {
+    const tool = { name: 'git_log', inputSchema: { type: 'object', properties: {} } }
+    await fs.writeFile(join(tmpRoot, 'builtin-mcp-catalog.json'), JSON.stringify({
+      schema_version: 1, servers: { git: [tool], lsp: [tool], scrapling: [tool] },
+    }), { mode: 0o600 })
+    const originalCatalogue = catalogue.createBuiltinMcpCatalogue
+    vi.spyOn(catalogue, 'createBuiltinMcpCatalogue').mockImplementation((_root, data) => originalCatalogue(tmpRoot, data))
+    const { internals } = boot()
+    const root = '/opt/crabot-user-sandbox'
+    const location = require('../../../scripts/lib/cli-location.cjs')
+    vi.stubGlobal('process', Object.create(process, { platform: { value: 'linux' } }))
+    try {
+      vi.spyOn(location, 'assertSelectedCli').mockReturnValue({ scope: 'user', selected: true, root,
+        coreRoot: join(root, 'releases', 'a'.repeat(64)) })
+      const agent = internals as unknown as {
+        mcpConnector: McpConnector
+        builtinBgRegistry: { managedShellRpc(): unknown }
+        scheduleScriptRunner: { deps: { managedScript(): unknown } }
+      }
+      const runtime = internals.buildBuiltinWorkerRuntime({ worker_id: 'original', workspace: { root: tmpRoot }, principal_permissions: testPrincipal() })!
+      const files = resolveTools(runtime).filter(tool => ['Read','Write','Edit','Glob','Grep'].includes(tool.name))
+      expect(files.map(tool => tool.name).sort()).toEqual(['Edit','Glob','Grep','Read','Write'])
+      expect(files.every(tool => tool.traceMetadata?.managed_file_tool)).toBe(true)
+      expect(typeof agent.builtinBgRegistry.managedShellRpc()).toBe('function')
+      expect(typeof agent.scheduleScriptRunner.deps.managedScript()).toBe('function')
+      await agent.mcpConnector.connectAll([{ name: 'git', transport: 'stdio', command: 'node',
+        args: [join(tmpRoot, 'crabot-mcp-tools', 'dist', 'git', 'main.js')] }])
+      expect(agent.mcpConnector.getAllTools().map(available => available.name)).toContain('mcp__git__git_log')
+      expect(vi.mocked(internals.rpcClient.callModuleManagerSensitive).mock.calls.some(([method]) => method === 'agent_mcp')).toBe(false)
+    } finally { vi.unstubAllGlobals() }
   })
 
   it('injects the current Core proof into the production builtin runtime, without caching readiness', async () => {

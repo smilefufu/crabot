@@ -18,7 +18,7 @@ import { retireLegacyWorkerComputerUse } from './agent/computer-use-legacy.js'
 import { ComputerUseOwner, isStandardComputerUse } from './agent/computer-use-owner.js'
 import { executionObservation, requestObservation, persistObservation, observationFile, readObservation } from './permissions/execution-observation.js'
 import { assertExecutionPolicy, executionAdmission, externalExecutionRestriction } from './workers/execution-policy.js'
-import { assertHostExecutionAllowed, ExecutionProtectionError, requiresManagedSystemExecution } from './engine/execution-protection.js'
+import { assertHostExecutionAllowed, ExecutionProtectionError, requiresManagedSystemExecution, requiresManagedWork } from './engine/execution-protection.js'
 import { EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE } from 'crabot-shared'
 import { authorizeTool, roleAuthorization, entryAuthorization, fileAuthorization, assertAuthorizedTools } from './permissions/tool-authorization.js'
 /**
@@ -890,7 +890,7 @@ export class UnifiedAgent extends ModuleBase {
   /** Per-worker serialization preserves background-shell exit order across async log rendering. */
   private readonly builtinBgDeliveryTails = new Map<string, Promise<void>>()
   /** One registry instance serializes Worker shells and builtin children across startup recovery. */
-  private readonly builtinBgRegistry = new BgEntityRegistry(undefined, () => requiresManagedSystemExecution() ? request =>
+  private readonly builtinBgRegistry = new BgEntityRegistry(undefined, () => requiresManagedWork() ? request =>
     this.rpcClient.callModuleManagerSensitive('agent_builtin_shell', request, this.config.moduleId, {
       authorizationBearer: ConfigLoader.getRuntimeBearer(),
       timeoutMs: request.operation === 'read' ? 5000 : request.operation === 'start' ? 15000 : 95000,
@@ -999,7 +999,7 @@ export class UnifiedAgent extends ModuleBase {
       this.rpcClient.callModuleManagerSensitive('agent_mcp', request, this.config.moduleId,
         { authorizationBearer: ConfigLoader.getRuntimeBearer(), timeoutMs: request.operation === 'open' || request.operation === 'close' ? 95000 : 5000 }))
     this.mcpConnector = new McpConnector(mcpTransport,
-      config => requiresManagedSystemExecution() ? builtinMcpCatalogue(config) : undefined)
+      config => requiresManagedWork() ? builtinMcpCatalogue(config) : undefined)
 
     this.traceStore = new TraceStore(
       100,
@@ -1017,7 +1017,7 @@ export class UnifiedAgent extends ModuleBase {
       markerDir: path.join(getAgentDataDir(), 'schedule-script-active'),
       cwd: process.env.CRABOT_HOME ?? path.resolve(__dirname, '../..'),
       deliver: (result) => this.deliverScheduleScriptResult(result),
-      managedScript: () => requiresManagedSystemExecution() ? (request, timeoutMs) =>
+      managedScript: () => requiresManagedWork() ? (request, timeoutMs) =>
         this.rpcClient.callModuleManagerSensitive('agent_schedule_script', request, this.config.moduleId,
           { authorizationBearer: ConfigLoader.getRuntimeBearer(), timeoutMs }) : undefined,
     })
@@ -1964,7 +1964,7 @@ export class UnifiedAgent extends ModuleBase {
     // 档位 = worker 固定档位 ∩ 派活人档位（见 `narrowWorkerPermissions`）。
     const fileSpecs: Record<string, [string, boolean]> = { Read: ['file_path', false], Write: ['file_path', true], Edit: ['file_path', true], Glob: ['path', false], Grep: ['path', false] }
     const internalNames = new Set(['Skill', 'Output', 'Kill', 'ListEntities'])
-    const managedFiles = requiresManagedSystemExecution()
+    const managedFiles = requiresManagedWork()
     const external = new Set(externalTools)
     const fixedProduct = new Set([...tmpPageTools, ...imageTools])
     const effectiveTools = configFiltered.map(tool => {

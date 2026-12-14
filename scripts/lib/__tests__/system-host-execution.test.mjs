@@ -1,6 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import fs from 'node:fs'
+import location from '../cli-location.cjs'
+import host from '../system-host-execution.cjs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { assertHostExecutionAllowed, selectedHostInstallation } from '../system-host-execution.cjs'
@@ -32,8 +35,10 @@ test('selected system releases refuse the host execution path', async t => {
 test('source and selected user installations still use their existing host path', async t => {
   const source = await fixture(t)
   assert.doesNotThrow(() => assertHostExecutionAllowed(source.directory))
+  assert.equal(host.requiresManagedWork(source.directory), false)
   await select(source, 'user')
   assert.doesNotThrow(() => assertHostExecutionAllowed(source.root))
+  assert.equal(host.requiresManagedWork(source.root), false)
 })
 
 test('a sealed program without a current verified installation cannot use the host path', async t => {
@@ -51,4 +56,22 @@ test('personal external worker admission distinguishes the selected installation
   assert.equal(selectedHostInstallation(source.root)?.scope, 'user')
   await select(source, 'user', 'c'.repeat(64))
   assert.throws(() => selectedHostInstallation(source.root), { code: 'CRABOT_CLI_INSTALLATION' })
+})
+
+test('the fixed Linux personal release selects managed work without granting system or host access', async t => {
+  const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')
+  Object.defineProperty(process, 'platform', { ...originalPlatform, value: 'linux' })
+  t.after(() => Object.defineProperty(process, 'platform', originalPlatform))
+  const root = '/opt/crabot-user-sandbox', coreRoot = path.join(root, 'releases', coreId)
+  const selected = { root, coreRoot, id: coreId, scope: 'user', selected: true }
+  const exists = fs.existsSync
+  t.mock.method(fs, 'existsSync', file => String(file).startsWith('/etc/crabot/') ? false : exists(file))
+  const resolve = t.mock.method(location, 'assertSelectedCli', () => selected)
+  assert.equal(host.requiresManagedWork(coreRoot), true)
+  assert.equal(host.requiresManagedSystemExecution(selected), false)
+  assert.equal(host.selectedHostInstallation(coreRoot), selected)
+  assert.throws(() => host.assertHostExecutionAllowed(coreRoot), { code: 'CRABOT_EXECUTION_UNAVAILABLE' })
+  resolve.mock.mockImplementation(() => null)
+  assert.throws(() => host.requiresManagedWork(coreRoot), { code: 'CRABOT_EXECUTION_UNAVAILABLE' })
+  assert.throws(() => host.assertHostExecutionAllowed(coreRoot), { code: 'CRABOT_EXECUTION_UNAVAILABLE' })
 })

@@ -42,7 +42,7 @@ function readCatalogue(root: string): Record<BuiltinServer, Tool[]> {
   }
 }
 
-// Only the managed system Agent uses this release-supplied catalogue.
+// The managed Agent uses the release catalogue to discover tools without starting a work domain.
 export function createBuiltinMcpCatalogue(root: string, dataDir: string): BuiltinMcpCatalogue {
   let catalogue: Record<BuiltinServer, Tool[]> | undefined
   return config => {

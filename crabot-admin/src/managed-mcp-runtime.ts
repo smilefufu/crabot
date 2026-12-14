@@ -5,8 +5,7 @@ import type { MCPServerManager, MCPServerRegistryEntry } from './mcp-skill-manag
 type AgentMcpConfig = ReturnType<MCPServerManager['toAgentConfig']>
 type PreparedEnvironment = { command: string; args: string[]; env: Record<string, string> }
 const { validateManagedMcp } = require('../../scripts/lib/managed-mcp-config.cjs')
-const cliLocation = require('../../scripts/lib/cli-location.cjs')
-const { assertHostExecutionAllowed, requiresManagedSystemExecution } = require('../../scripts/lib/system-host-execution.cjs')
+const { assertHostExecutionAllowed, requiresManagedWork } = require('../../scripts/lib/system-host-execution.cjs')
 const coreRoot = path.resolve(__dirname, '../..')
 const inFlight = new Map<string, Promise<PreparedEnvironment>>()
 // Python base publication is shared. Serialize bounded offline preparation to avoid two initial publishers.
@@ -39,7 +38,7 @@ export async function resolveManagedMcpConfig(
 ): Promise<AgentMcpConfig> {
   if (!entry.managed_runtime) return config
   validateManagedMcp(entry)
-  if (requiresManagedSystemExecution(cliLocation.assertSelectedCli(coreRoot))) {
+  if (requiresManagedWork(coreRoot)) {
     return { ...config, command: 'node', args: [path.join(coreRoot, 'scripts/lib/managed-mcp-run.cjs'),
       entry.id, entry.managed_runtime, entry.command!, ...(config.args ?? [])] }
   }

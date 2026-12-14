@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import runtime from '../scrapling-runtime.cjs'
+import host from '../system-host-execution.cjs'
 import { prepareRuntime, runBounded } from '../scrapling-prepare.mjs'
 const repo = new URL('../../../', import.meta.url)
 async function fixture() {
@@ -27,7 +28,7 @@ async function builder(root, directory) {
   await fs.writeFile(join(directory, 'inventory.json'), JSON.stringify({ files, command: 'python-launcher', node: 'node-launcher', browser: 'chromium-launcher' }))
 }
 const entry = { name: 'scrapling', is_builtin: true, enabled: true, command: 'scrapling', args: ['mcp'] }
-test('sealed runtime relocates; custom commands and nonbuiltin names preserve their exact config', async () => {
+test('sealed runtime relocates; custom commands and nonbuiltin names preserve their exact config', async t => {
   const root = await fixture()
   const moved = root + '-moved'
   try {
@@ -39,6 +40,11 @@ test('sealed runtime relocates; custom commands and nonbuiltin names preserve th
     assert.deepEqual(parsed.args.slice(0, 2), ['-I', '-B'])
     assert.equal(parsed.id, config.id)
     assert.equal(parsed.env.CUSTOM, 'kept')
+    const selection = t.mock.method(host, 'requiresManagedPersonalWork', () => true)
+    const personal = runtime.resolveScraplingConfig(moved, join(moved, 'instance'), entry, config)
+    assert.equal(personal.env.CRABOT_SCRAPLING_SYSTEM, '1')
+    assert.equal(personal.command, parsed.command)
+    selection.mock.restore()
     assert.equal(parsed.env.BROWSER_CDP_URL, undefined)
     assert.equal(runtime.resolveScraplingConfig(moved, '', { ...entry, is_builtin: false }, config), config)
     assert.equal(runtime.resolveScraplingConfig(moved, '', { ...entry, args: ['mcp', '--http'] }, config), config)

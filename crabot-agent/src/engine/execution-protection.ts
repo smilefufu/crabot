@@ -12,6 +12,10 @@ export function requiresManagedSystemExecution(): boolean {
   return require('../../../scripts/lib/system-host-execution.cjs').requiresManagedSystemExecution(assertSelectedCli(coreRoot))
 }
 
+export function requiresManagedWork(): boolean {
+  return require('../../../scripts/lib/system-host-execution.cjs').requiresManagedWork(coreRoot)
+}
+
 export function installedPersonalExecutionPlatform(): NodeJS.Platform | undefined {
   if (process.platform === 'darwin'
     && require('../../../scripts/lib/mac-app-binding.cjs').macAppPathForCore(coreRoot)) return 'darwin'

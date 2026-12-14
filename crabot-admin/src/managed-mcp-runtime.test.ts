@@ -10,13 +10,17 @@ vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
 const entry = (id: string): MCPServerRegistryEntry => ({ id, name: id, transport: 'stdio', command: 'npx',
   managed_runtime: 'node', env: { MCP_TOKEN: 'own-mcp-token' }, enabled: true, is_builtin: false,
   is_essential: false, can_disable: true, created_at: '', updated_at: '' })
-afterEach(() => { vi.restoreAllMocks(); vi.resetAllMocks(); vi.unstubAllEnvs() })
+afterEach(() => { vi.restoreAllMocks(); vi.resetAllMocks(); vi.unstubAllEnvs(); vi.unstubAllGlobals() })
 
 describe('async managed MCP preparation', () => {
-  it('system mode projects only the domain launcher and never executes host preparation', async () => {
+  it.each(['system', 'personal'] as const)('%s managed release projects only the domain launcher and never executes host preparation', async mode => {
     const coreRoot = path.resolve(__dirname, '../..')
     const cliLocation = require('../../scripts/lib/cli-location.cjs')
-    const selected = vi.spyOn(cliLocation, 'assertSelectedCli').mockReturnValue({ scope: 'system', selected: true })
+    vi.stubGlobal('process', Object.create(process, { platform: { value: 'linux' } }))
+    vi.mocked(childProcess.execFile).mockImplementation(() => { throw new Error('Unexpected host environment preparation') })
+    const root = '/opt/crabot-user-sandbox'
+    const selected = vi.spyOn(cliLocation, 'assertSelectedCli').mockReturnValue(mode === 'system' ? { scope: 'system', selected: true }
+      : { scope: 'user', root, coreRoot: path.join(root, 'releases', 'a'.repeat(64)), selected: true })
     const exists = fs.existsSync
     vi.spyOn(fs, 'existsSync').mockImplementation(file => String(file).startsWith('/etc/crabot/') ? false : exists(file))
     const server = { ...entry('domain-only'), command: 'uvx', managed_runtime: 'python' as const, args: ['--offline', 'own-package'] }

@@ -1,4 +1,4 @@
-const { assertSelectedCli } = require('./cli-location.cjs')
+const cliLocation = require('./cli-location.cjs')
 const fs = require('node:fs')
 const path = require('node:path')
 
@@ -8,9 +8,32 @@ function requiresManagedSystemExecution(installation) {
     && (fs.existsSync('/etc/crabot/system/instances.json') || fs.existsSync('/etc/crabot/cluster.version'))
 }
 
+const personalRoot = '/opt/crabot-user-sandbox'
+const personalReleases = path.join(personalRoot, 'releases')
+const personalUnavailable = () => Object.assign(new Error('此 Linux 个人安装的工具需要受管执行保护，请在管理后台重新核验。'), {
+  code: 'CRABOT_EXECUTION_UNAVAILABLE',
+})
+
+function requiresManagedPersonalWork(coreRoot, installation) {
+  if (process.platform !== 'linux') return false
+  // A missing selection in the reserved location must never select a host tool.
+  if (path.dirname(coreRoot) !== personalReleases) {
+    const canonical = installation?.coreRoot ?? fs.realpathSync(coreRoot)
+    if (path.dirname(canonical) !== personalReleases) return false
+  }
+  const selected = installation === undefined ? cliLocation.assertSelectedCli(coreRoot) : installation
+  if (!selected?.selected || selected.scope !== 'user' || selected.root !== personalRoot) throw personalUnavailable()
+  return true
+}
+
+function requiresManagedWork(coreRoot) {
+  const installation = cliLocation.assertSelectedCli(coreRoot)
+  return requiresManagedSystemExecution(installation) || requiresManagedPersonalWork(coreRoot, installation)
+}
+
 /** The caller supplies its own installed program root, never a tool or configuration path. */
 function selectedHostInstallation(coreRoot) {
-  const installation = assertSelectedCli(coreRoot)
+  const installation = cliLocation.assertSelectedCli(coreRoot)
   const sealed = (path.basename(path.dirname(coreRoot)) === 'releases' && /^[a-f0-9]{64}$/.test(path.basename(coreRoot)))
     || fs.existsSync(path.join(coreRoot, 'core-release.json')) || fs.existsSync(path.join(coreRoot, 'core-files.json'))
   if (requiresManagedSystemExecution(installation) || !installation && sealed) {
@@ -22,7 +45,8 @@ function selectedHostInstallation(coreRoot) {
 }
 
 function assertHostExecutionAllowed(coreRoot) {
-  selectedHostInstallation(coreRoot)
+  const installation = selectedHostInstallation(coreRoot)
+  if (requiresManagedPersonalWork(coreRoot, installation)) throw personalUnavailable()
 }
 
-module.exports = { assertHostExecutionAllowed, requiresManagedSystemExecution, selectedHostInstallation }
+module.exports = { assertHostExecutionAllowed, requiresManagedSystemExecution, requiresManagedWork, requiresManagedPersonalWork, selectedHostInstallation }
