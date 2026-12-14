@@ -25,12 +25,23 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
   const native = dependencies.native ?? require('./process-identity.cjs')
   const checksum = dependencies.digest ?? digest
   if (native.isWindowsExecutionStandardUser() !== true) throw new Error('Windows MXC execution requires an interactive standard user')
-  const scope = native.createWindowsExecutionScope(budget.memory_bytes, budget.pids, budget.cpu_rate)
+  const { memory_bytes, pids, cpu_rate } = budget
+  const scope = native.createWindowsExecutionScope(memory_bytes, pids, cpu_rate)
   const retained = new Set()
   let closed = false
   async function prepare(reference, signal) {
     signal.throwIfAborted()
     if (closed) throw new Error('Windows execution owner has closed')
+    if (retained.size >= pids) throw Object.assign(new Error('Windows work capacity is unavailable'), { code: 'CAPACITY_WAIT' })
+    const slot = { work: null }
+    retained.add(slot)
+    try { return await prepareReserved(reference, signal, slot) }
+    catch (error) {
+      if (!slot.work) retained.delete(slot)
+      throw error
+    }
+  }
+  async function prepareReserved(reference, signal, slot) {
     const selected = await resolveLaunch(reference, signal)
     const directory = selected.directory
     const image = selected.executable?.path, policy = selected.policy?.path
@@ -90,10 +101,10 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
           kernelClosed = true
         }
         releasePins()
-        retained.delete(owned)
+        retained.delete(slot)
       },
     })
-    retained.add(owned)
+    slot.work = owned
     try {
       native.prepareWindowsExecutionWork(original, image, ['--config', policy], directory, [policy])
     } catch (cause) {
