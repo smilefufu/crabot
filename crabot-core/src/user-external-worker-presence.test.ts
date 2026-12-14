@@ -49,6 +49,29 @@ describe.skipIf(process.platform === 'win32')('user external Worker presence und
     expect(f.open().list()).toHaveLength(1);expect(f.host.assertInitialInventoryEmpty).toHaveBeenCalledOnce()
   })
 
+  it('a delayed first-inventory check cannot erase concurrent admissions or recycle an unverified exit', async () => {
+    const f = await fixture(false)
+    let finishInventory!: () => void
+    f.host.assertInitialInventoryEmpty.mockImplementationOnce(() => new Promise(resolve => { finishInventory = resolve }))
+    const late = initializeUserExternalWorkerPresence(f.directory, binding, f.host)
+    const owner = await initializeUserExternalWorkerPresence(f.directory, binding, f.host)
+
+    const requests = Array.from({ length: 8 }, (_, i) => Promise.resolve().then(() => owner.reserve(identity(i % 2 ? 'codex' : 'claude-code'))))
+    const results = await Promise.allSettled(requests)
+    const admitted = results.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])
+    expect(admitted).toHaveLength(3)
+    expect(results.filter(result => result.status === 'rejected').map(result => result.reason.code)).toEqual(Array(5).fill('CAPACITY_WAIT'))
+    for (const original of admitted) owner.markDispatching(original.presence_id)
+
+    finishInventory()
+    await expect(late).rejects.toMatchObject({ code: 'NOT_READY' })
+    const current = f.open()
+    expect(current.list().map(item => item.presence_id)).toEqual(admitted.map(item => item.presence_id))
+    f.host.confirmStopped.mockResolvedValueOnce(false)
+    await expect(current.settleExited(admitted[0].presence_id, new AbortController().signal)).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' })
+    expect(() => current.reserve(identity())).toThrowError(expect.objectContaining({ code: 'CAPACITY_WAIT' }))
+  })
+
   it('rejects duplicate business incarnation before dispatch and preserves the first reservation', async () => {
     const f = await fixture(), input = identity(), first = f.owner!.reserve(input)
     input.impl = 'claude-code'
