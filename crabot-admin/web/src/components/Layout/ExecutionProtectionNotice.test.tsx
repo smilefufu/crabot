@@ -239,3 +239,40 @@ it('keeps a card inside the notice provider from reading standalone while login 
     auth.isTemp = false
   }
 })
+
+it.each(['before', 'after'] as const)('keeps a cancelled setting on its original instance when it finishes %s the switch', async when => {
+  const original = getServerScope()
+  const system: ExecutionProtectionStatus = {
+    deployment_mode: 'system', state: 'ready', reason_codes: [], core_version: '2.0.0', observed_at: off.observed_at,
+  }
+  let rejectSetting!: (reason: Error) => void
+  let originalRequest!: AbortSignal
+  request.mockImplementation(async (route, _schema, options) => {
+    if (route !== '/execution-protection/user/setting') return getServerScope() === original ? off : system
+    originalRequest = options.signal
+    return new Promise((_resolve, reject) => { rejectSetting = reject })
+  })
+  const view = await openVerifiedPersonalSettings()
+  const finishOriginal = () => act(async () => { rejectSetting(new ClientError('cancelled', 'Request cancelled')) })
+  const unknown = /本次请求没有返回可核实的保存结果/
+  try {
+    fireEvent.click(screen.getByRole('button', { name: '关闭沙盒…' }))
+    fireEvent.click(screen.getByRole('button', { name: '了解风险，关闭沙盒' }))
+    await waitFor(() => expect(originalRequest).toBeDefined())
+    if (when === 'before') {
+      await finishOriginal()
+      expect(await screen.findByText(unknown)).toBeVisible()
+    }
+    await act(async () => { setServerScope(original + '/next-desktop-generation') })
+    expect(await screen.findByText('此安装要求使用沙盒。管理后台已连接。')).toBeVisible()
+    if (when === 'after') {
+      await finishOriginal()
+      expect(originalRequest.aborted).toBe(true)
+    }
+    expect(screen.queryByText(unknown)).toBeNull()
+    expect(request.mock.calls.filter(([route]) => route === '/execution-protection/user/setting')).toHaveLength(1)
+  } finally {
+    view.unmount()
+    setServerScope(original)
+  }
+})

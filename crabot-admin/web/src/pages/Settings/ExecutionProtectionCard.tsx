@@ -147,6 +147,8 @@ export function ExecutionProtectionCard() {
     setRefreshCount(count => count + 1)
   }, [])
   useEffect(() => {
+    setSaving(false)
+    setSettingError('')
     const cancel = () => {
       mutation.current?.abort()
       mutation.current = null
@@ -164,7 +166,7 @@ export function ExecutionProtectionCard() {
       window.removeEventListener('pageshow', restore)
       cancel()
     }
-  }, [recheck])
+  }, [recheck, scope])
   useEffect(() => {
     const controller = new AbortController()
     async function readStatus() {
