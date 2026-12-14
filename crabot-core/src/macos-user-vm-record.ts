@@ -31,6 +31,7 @@ export function isMacUserVmOwnerBinding(value: unknown): value is MacUserVmOwner
     && (value.install_scope === 'desktop' || value.install_scope === 'user') && absolute(value.install_root) && absolute(value.data_dir)
     && file(value.install_identity) && file(value.data_identity) && file(value.facility_identity) && file(value.writer_identity)
 }
+export { file as isMacUserVmOriginalFile }
 export function isMacUserVmOriginalIntent(value: unknown, owner: number): value is MacUserVmOriginalIntent {
   if (!closed(value, 'core,core_generation,cpu_count,disk,host_boot_id,initrd_sha256,kernel_sha256,memory_bytes,native,native_executable,native_sha256,selected_core_id,terminal,vm_id')
     || !uuid(value.vm_id) || !uuid(value.host_boot_id) || !uuid(value.core_generation) || !processId(value.core, owner)
