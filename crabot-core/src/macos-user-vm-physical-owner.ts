@@ -363,31 +363,36 @@ export class MacUserVmPhysicalOwner {
     if (!programStillMatches()) return 'held'
     const boot = macVmHostBoot(), changedBoot = boot !== original.host_boot_id
     const matches = (expected: MacUserVmOriginalFile, fd: number) => sameMacVmOriginalFile(expected, fileId(fd), changedBoot)
+    // Across boots, a device number alone cannot identify a replacement.
+    const differentOriginal = (expected: MacUserVmOriginalFile, observed: MacUserVmOriginalFile) =>
+      !changedBoot && (expected.device !== observed.device || expected.inode !== observed.inode)
+      || !!expected.persistent && !!observed.persistent && !isDeepStrictEqual(expected.persistent, observed.persistent)
     const diskName = path.join(this.facility, 'disk.raw'), disk = fs.openSync(diskName, readFlags)
     try {
       const diskStat = pinned(disk, diskName, false, true)
       if (diskStat.size !== BigInt(original.disk.bytes)) return 'STORAGE_UNAVAILABLE'
       const diskIdentity = fileId(disk)
       if (!sameMacVmOriginalFile(original.disk, diskIdentity, changedBoot)) {
-        // Earlier-boot device numbers alone cannot prove that the original was replaced.
-        if (!changedBoot && (original.disk.device !== diskIdentity.device || original.disk.inode !== diskIdentity.inode)
-          || original.disk.persistent && diskIdentity.persistent && !isDeepStrictEqual(original.disk.persistent, diskIdentity.persistent)) {
-          return 'STORAGE_UNAVAILABLE'
-        }
+        if (differentOriginal(original.disk, diskIdentity)) return 'STORAGE_UNAVAILABLE'
         return 'held'
       }
-      let missingSlots = 0
+      let slotsWithoutOriginal = 0
       for (const slot of [0, 1]) {
         const name = path.join(this.facility, 'terminal-' + slot)
         let terminal: number
         try { terminal = fs.openSync(name, readFlags) } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-          missingSlots++
+          slotsWithoutOriginal++
           continue
         }
         try {
           const terminalStat = pinned(terminal, name, false, true)
-          if (terminalStat.size > 8192n || !matches(original.terminal, terminal)) continue
+          const identity = fileId(terminal)
+          if (!sameMacVmOriginalFile(original.terminal, identity, changedBoot)) {
+            if (differentOriginal(original.terminal, identity)) slotsWithoutOriginal++
+            continue
+          }
+          if (terminalStat.size > 8192n) return 'STORAGE_UNAVAILABLE'
           const recheck = () => {
             this.assertOwner()
             if (!isDeepStrictEqual(this.read(), prior) || macVmHostBoot() !== boot || !programStillMatches() || !matches(original.disk, disk)
@@ -401,7 +406,7 @@ export class MacUserVmPhysicalOwner {
           return outcome
         } finally { fs.closeSync(terminal) }
       }
-      return missingSlots === 2 ? 'STORAGE_UNAVAILABLE' : 'held'
+      return slotsWithoutOriginal === 2 ? 'STORAGE_UNAVAILABLE' : 'held'
     } finally { fs.closeSync(disk) }
   }
   private observeOriginal(original: MacUserVmOriginalIntent, producer: WorkerProcessIdentity, terminalFd: number,

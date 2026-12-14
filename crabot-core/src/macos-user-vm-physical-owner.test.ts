@@ -234,6 +234,28 @@ describe.skipIf(process.platform !== 'darwin')('two original Mac terminal slots'
     return { f, state, reference, receipt, oldBytes, alternate, previous, sha,
       reserve: (owner: MacUserVmPhysicalOwner, fd = previous) => owner.reserve(profile, disk, fd) }
   }
+  it.each(['missing-current', 'oversized-current', 'unverified-prior-boot', 'live-original-core'] as const)(
+    'reports only confirmed storage faults when both receipt slots have been used: %s', fault => {
+      const s = slots(), held = { ...s.state, physical_outcome: 'held' as const }, original = held.original!
+      if (fault === 'oversized-current') fs.writeFileSync(s.f.terminal, Buffer.alloc(8193))
+      else fs.renameSync(s.f.terminal, s.f.terminal + '.kept')
+      if (fault === 'unverified-prior-boot') {
+        original.host_boot_id = randomUUID()
+        original.terminal.persistent = null
+      }
+      if (fault === 'live-original-core') {
+        original.core = require('../../scripts/lib/process-identity.cjs').inspectProcess(process.pid)
+        original.native!.parent = original.core.pid
+      }
+      s.f.store(s.f.record, held)
+      const before = fs.readFileSync(s.f.record), owner = s.f.open()
+      expect(owner.recoverStatusReason()).toBe(fault === 'missing-current' || fault === 'oversized-current'
+        ? 'STORAGE_UNAVAILABLE' : 'PRIOR_RUNTIME_UNSETTLED')
+      expect(owner.recover()).toBe('held')
+      expect(fs.readFileSync(s.f.record)).toEqual(before)
+      expect(fs.readFileSync(s.alternate)).toEqual(s.oldBytes)
+    },
+  )
   it.each(['stopped', 'not_started', 'host_rebooted'] as const)('collects only the older slot and keeps the settled %s source', current => {
     const s = slots(current), owner = s.f.open(), before = fs.readFileSync(s.f.terminal)
     s.reserve(owner)
