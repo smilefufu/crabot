@@ -6885,6 +6885,7 @@ export class WorkerHarness {
     },
   ): Promise<WorkerControlOperation> {
     this.assertSynchronousInputDeadline(options?.inputDeadline?.deadlineAt, options?.inputDeadline?.deliveryId)
+    if (kind === 'interrupt') assertWorkerCarrierProtection(incarnation.impl)
     if (!incarnation.incarnation_id) throw new Error(`worker ${worker.worker_id} incarnation has no stable identity`)
     const adapter = this.deps.adapters.get(incarnation.impl)
     if (!adapter) throw new Error(`worker adapter unavailable: ${incarnation.impl}`)
@@ -6911,6 +6912,7 @@ export class WorkerHarness {
       this.assertSynchronousInputDeadline(options?.inputDeadline?.deadlineAt, options?.inputDeadline?.deliveryId)
       const handle = handleForIncarnation(worker.worker_id, incarnation)
       if (kind === 'interrupt') {
+        assertWorkerCarrierProtection(incarnation.impl)
         if (!adapter.interrupt) throw new Error(`worker impl '${incarnation.impl}' does not support interrupt`)
         await adapter.interrupt(handle)
       } else {
@@ -7039,6 +7041,10 @@ export class WorkerHarness {
     }
     if (!found || !incarnation || !isExecutableIncarnation(incarnation)) {
       return this.settleControlOperation(current, 'unknown', 'target incarnation is no longer available for verification')
+    }
+    if (operation.kind !== 'stop') {
+      const restriction = externalExecutionRestriction(incarnation.impl)
+      if (restriction) return this.settleControlOperation(current, 'unknown', restriction)
     }
     const adapter = this.deps.adapters.get(incarnation.impl)
     if (!adapter) return this.settleControlOperation(current, 'unknown', `worker adapter unavailable: ${incarnation.impl}`)

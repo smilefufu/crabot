@@ -93,6 +93,28 @@ describe('native Worker execution protection', () => {
     },
   )
 
+  it('does not create a Codex app server for old child history when an earlier probe was successful', async () => {
+    vi.spyOn(protection, 'requiresManagedSystemExecution').mockReturnValue(false)
+    vi.spyOn(protection, 'installedPersonalExecutionPlatform').mockReturnValue('darwin')
+    const dir = await mkdtemp(join(tmpdir(), 'crabot-old-codex-child-')), tmux = new TmuxDriver()
+    const adapter = new CodexWorkerAdapter({ dataDir: dir, tmux })
+    const handle = { impl: 'codex' as const, worker_id: 'original', incarnation_id: 'original-identity', seq: 1,
+      session_ref: '11111111-1111-4111-8111-111111111111' }
+    const probe = vi.spyOn(tmux, 'isAlive').mockRejectedValue(Error('child history cannot probe the original terminal'))
+    try {
+      await mkdir(join(dir, 'original'))
+      await writeFile(join(dir, 'original', 'meta-1.json'), JSON.stringify({ seq: 1, workspace_root: dir, session_id: handle.session_ref }))
+      Object.assign(adapter, { appServerSubagentSupported: true })
+      await expect(adapter.listSubagents(handle)).rejects.toMatchObject({ code: 'NOT_READY' })
+      await expect(adapter.getSubagent(handle, 'original-child')).rejects.toMatchObject({ code: 'NOT_READY' })
+      await expect(adapter.readSubagentTrace(handle, 'original-child')).rejects.toMatchObject({ code: 'NOT_READY' })
+      expect(probe).not.toHaveBeenCalled()
+    } finally {
+      await adapter.dispose()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
   it('rejects app-server startup before spawning a process', () => {
     vi.spyOn(protection, 'assertHostExecutionAllowed').mockImplementation(() => { throw new Error(refusal) })
     let client: CodexAppServerClient | undefined
