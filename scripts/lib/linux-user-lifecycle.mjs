@@ -60,8 +60,15 @@ export async function linuxUserLifecycle(root, dataDir) {
   async function verify() {
     if (process.platform !== 'linux' || !Number.isSafeInteger(uid) || uid <= 0 || uid !== process.getuid() || uid !== process.geteuid()
       || (process.env.CRABOT_PORT_OFFSET || '0') !== '0' || await selectedId(root, dataDir) !== id) throw changed()
-    verifyRootOwnedPath(protectedRoot, true)
-    for (const file of ['cli-installation.json', 'current-core', 'releases/' + id + '/core-release.json']) verifyRootOwnedPath(join(payload, file), false)
+    try {
+      verifyRootOwnedPath(protectedRoot, true)
+      for (const file of ['cli-installation.json', 'current-core', 'releases/' + id + '/core-release.json']) verifyRootOwnedPath(join(payload, file), false)
+    } catch (error) {
+      if (error.code === 'ENOENT') {
+        error.message = '缺少配套的个人沙盒安装文件。请保留原安装和工作区，联系管理员用同版本完整安装包核对并修复。修复后从原安装运行 crabot status 重新核验。\n' + error.message
+      }
+      throw error
+    }
     const installed = cliLocation.assertSelectedCli(protectedRoot)
     if (installed?.scope !== 'user' || installed.root !== payload || installed.coreRoot !== protectedRoot || installed.id !== id) throw changed()
   }

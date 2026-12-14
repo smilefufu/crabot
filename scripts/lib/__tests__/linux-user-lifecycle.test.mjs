@@ -64,7 +64,7 @@ async function fixture(t) {
   write('desktop-management.cjs', `module.exports={requireExistingDataRoot:x=>x,ensurePrivateDataRoot:x=>x,readDesktopManagement:()=>null,
     initializeDesktopManagement:()=>{ f.initializedWithLock=f.writer }}`)
   write('core-release.mjs', 'export const readInstalledCoreRelease=async()=>({inventory_sha256:f.id})')
-  write('root-protected-path.mjs', 'export const verifyRootOwnedPath=(name)=>f.rootChecks.push(name)')
+  write('root-protected-path.mjs', 'export const verifyRootOwnedPath=name=>{f.rootChecks.push(name);f.checkRoot?.(name)}')
   write('standalone-cli-install.mjs', 'export const readStandaloneCliBinding=async()=>({data_dir:f.binding})')
   write('instance-runtime.mjs', `export const inspectInstance=()=>f.running ? {state:'running',record:f.record}:{state:'stopped',record:null}
     export const identity={inspectProcess:pid=>f.processes[pid],sameProcess:(a,b)=>!!b&&a.pid===b.pid&&a.started===b.started}`)
@@ -172,6 +172,22 @@ test('a lost start reply never falls back to direct launch, resubmits or leaks t
   await assert.rejects(client.start(), error => error.message.includes('crabot status') && !error.message.includes('sensitive'))
   assert.deepEqual(f.calls.map(c=>c.method), ['get_core','start_core'])
   assert.equal(f.running, true)
+})
+
+test('a missing protected release explains the repair before contacting Root and preserves the OS error', async t => {
+  const f = await fixture(t)
+  const missing = join(f.source, 'core-release.json')
+  f.checkRoot = name => {
+    if (name === join(f.core, 'core-release.json')) fs.lstatSync(missing)
+  }
+  await assert.rejects(f.open(), {
+    code: 'ENOENT', path: missing, message: /个人沙盒.*管理员.*同版本.*crabot status/,
+  })
+  assert.deepEqual(f.calls, [])
+  f.checkRoot = undefined
+  const client = await f.open()
+  assert.equal((await client.current()).state, 'stopped')
+  assert.deepEqual(f.calls.map(call => call.method), ['get_core'])
 })
 
 test('wrong data binding, protected selection or effective identity fails before contacting Root', async t => {
