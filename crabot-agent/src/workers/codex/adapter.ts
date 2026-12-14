@@ -2477,10 +2477,16 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     return { fork: this.appServerForkSupported, revive: true, goalMode: false, subagent: this.appServerSubagentSupported, structuredTrace: true }
   }
 
+  private assertChildReadAllowed(): void {
+    const restriction = externalExecutionRestriction(this.implId)
+    if (restriction) throw new RuntimeRpcError('NOT_READY', restriction)
+  }
+
   private async childReadContext(h: IncarnationHandle): Promise<{
     sessionId: string; workspaceRoot: string; codexHome: string; verify?: () => Promise<void>
   } | undefined> {
     if (this.managedSession) throw new CapabilityNotSupportedError('codex', 'subagent')
+    this.assertChildReadAllowed()
     const historical = await nativeHistorySource(h, this.deps.readWorkspaceHistory,
       () => this.readMetaFile(join(this.deps.dataDir, h.worker_id), h.seq))
     if (historical) {
@@ -2509,6 +2515,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     const env = await this.buildEnv({ CODEX_HOME: context.codexHome })
     await context.verify?.()
     const command = `${resolved.cmd}${context.verify ? ' -c features.plugins=false -c features.recommended_plugins=false' : ''} app-server --stdio`
+    this.assertChildReadAllowed()
     const client = new CodexAppServerClient({ command, cwd: context.workspaceRoot, env })
     const deadlineAt = new Date(Date.now() + 10_000).toISOString()
     try {
@@ -2543,6 +2550,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     const env = await this.buildEnv({ CODEX_HOME: context.codexHome })
     await context.verify?.()
     const command = `${resolved.cmd}${context.verify ? ' -c features.plugins=false -c features.recommended_plugins=false' : ''} app-server --stdio`
+    this.assertChildReadAllowed()
     const client = new CodexAppServerClient({ command, cwd: context.workspaceRoot, env })
     const deadlineAt = new Date(Date.now() + 10_000).toISOString()
     try {
