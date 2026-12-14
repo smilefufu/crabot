@@ -7,10 +7,21 @@ import type { HistoryMessage, PaginationParams, SlackApi, SlackHistoryMessage } 
 interface HistoryTimeRange { start?: string; end?: string; after?: string; before?: string }
 export interface GetHistoryParams {
   session_id: string
+  thread_id?: string
   time_range?: HistoryTimeRange
   keyword?: string
   limit?: number
   pagination?: PaginationParams
+}
+
+export const SLACK_TS_RE = /^\d+\.\d{1,6}$/
+
+export function parseOptionalSlackThreadTs(raw: unknown): string | undefined {
+  if (raw === undefined) return undefined
+  if (typeof raw !== 'string' || !SLACK_TS_RE.test(raw)) {
+    throw new RpcError('INVALID_ARGUMENT', 'Slack thread_id 必须是有效的消息 ts')
+  }
+  return raw
 }
 
 export function normalizeHistoryTimeRange(range?: HistoryTimeRange) {
@@ -69,12 +80,13 @@ function formatHistoryCallError(error: unknown): never {
 
 async function fetchHistoryPageWithRetry(
   api: SlackApi,
+  method: 'conversations.history' | 'conversations.replies',
   args: Record<string, unknown>,
   startedAt: number,
 ) {
   for (let attempt = 0; ; attempt++) {
     try {
-      const result = await api.call('conversations.history', args)
+      const result = await api.call(method, args)
       if (result.ok !== true) throw platformError({ data: result }, 'CHANNEL_HISTORY_UNAVAILABLE')
       return result
     } catch (error) {
@@ -124,6 +136,7 @@ function mapMessage(raw: SlackHistoryMessage, botUserId: string, time: bigint): 
 export async function queryChannelHistory(api: SlackApi, conversationId: string, botUserId: string, params: GetHistoryParams, projectMedia?: (raw: SlackHistoryMessage) => Promise<HistoryMessage['content']>) {
   // Validate before platform access; limit keeps its existing precedence over pagination.
   paginate([], params.pagination, params.limit)
+  const threadId = parseOptionalSlackThreadTs(params.thread_id)
   if (params.keyword !== undefined && typeof params.keyword !== 'string') throw new RpcError('INVALID_ARGUMENT', '历史关键词必须为字符串')
   const started = Date.now(), range = normalizeHistoryTimeRange(params.time_range)
   const start = range?.start === undefined ? undefined : Date.parse(range.start)
@@ -133,17 +146,21 @@ export async function queryChannelHistory(api: SlackApi, conversationId: string,
   const finish = () => paginate(items.sort((a, b) => a.time < b.time ? -1 : a.time > b.time ? 1 : 0).map(i => i.message), params.pagination, params.limit)
   if (lower >= upper) return finish()
   const keyword = params.keyword?.toLowerCase(), ids = new Set<string>(), cursors = new Set<string>()
-  const pageLimit = !keyword && params.limit !== undefined
-    ? Math.min(HISTORY_MAX_PAGE_LIMIT, Math.max(HISTORY_MIN_ADAPTIVE_PAGE_LIMIT, params.limit))
-    : HISTORY_MAX_PAGE_LIMIT
+  const pageLimit = threadId
+    ? HISTORY_MAX_PAGE_LIMIT
+    : !keyword && params.limit !== undefined
+      ? Math.min(HISTORY_MAX_PAGE_LIMIT, Math.max(HISTORY_MIN_ADAPTIVE_PAGE_LIMIT, params.limit))
+      : HISTORY_MAX_PAGE_LIMIT
+  const method = threadId ? 'conversations.replies' : 'conversations.history'
   let cursor = ''
   let earliestScannedMs: number | undefined
   for (let page = 0; page < HISTORY_MAX_PAGES; page++) {
     if (page > 0 && Date.now() - started >= HISTORY_MAX_WALL_CLOCK_MS) {
       throwBudgetUnavailable(`超过 ${Math.floor(HISTORY_MAX_WALL_CLOCK_MS / 1000)} 秒查询时间预算`, earliestScannedMs)
     }
-    const result = await fetchHistoryPageWithRetry(api, {
+    const result = await fetchHistoryPageWithRetry(api, method, {
       channel: conversationId,
+      ...(threadId ? { ts: threadId } : {}),
       limit: pageLimit,
       inclusive: true,
       latest: slackTime(end),
@@ -167,9 +184,13 @@ export async function queryChannelHistory(api: SlackApi, conversationId: string,
       if (time < lower || time >= upper) continue
       const message = mapMessage(raw, botUserId, time)
       if (!message || (keyword && !message.content.text!.toLowerCase().includes(keyword))) continue
+      if (threadId && !message.features.thread_id) {
+        message.features = { ...message.features, thread_id: threadId }
+      }
       if (raw.files?.length && projectMedia) message.content = await projectMedia(raw)
       items.push({ message, time })
-      if (params.limit !== undefined && items.length >= params.limit) return finish()
+      // conversations.replies returns oldest-first across pages; do not truncate before scanning all pages.
+      if (!threadId && params.limit !== undefined && items.length >= params.limit) return finish()
     }
     const next = result.response_metadata?.next_cursor?.trim() || ''
     if (!next && result.has_more !== true) return finish()

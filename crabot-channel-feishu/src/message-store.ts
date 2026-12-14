@@ -100,6 +100,33 @@ export class MessageStore {
     return records.find((r) => r.platform_message_id === platformMessageId)
   }
 
+  /** 判断本地缓存中同 thread_id（或对应根消息 ID）是否已有 Bot 出站或 @Bot 入站参与记录。 */
+  async hasThreadParticipation(sessionId: string, threadId: string, rootMessageId?: string): Promise<boolean> {
+    if (!threadId) return false
+    const records = await this.readRecords(sessionId)
+    return records.some((r) => {
+      const storedThreadId = r.features?.thread_id
+      const matchesThread =
+        (storedThreadId !== undefined && String(storedThreadId) === threadId) ||
+        (rootMessageId !== undefined && r.platform_message_id === rootMessageId)
+      if (!matchesThread) return false
+      return r.direction === 'outbound' || r.features?.is_mention_crab === true
+    })
+  }
+
+  /** 从本地缓存查找指定 thread_id 对应的任一飞书消息 ID（om_...）作为 reply 锚点。 */
+  async findThreadAnchorMessageId(sessionId: string, threadId: string): Promise<string | undefined> {
+    if (!threadId) return undefined
+    const records = await this.readRecords(sessionId)
+    for (const r of records) {
+      const storedThreadId = r.features?.thread_id
+      if (storedThreadId !== undefined && String(storedThreadId) === threadId && r.platform_message_id) {
+        return r.platform_message_id
+      }
+    }
+    return undefined
+  }
+
   // ── 内部方法 ──────────────────────────────────────────────────────────────
 
   private sessionFilePath(sessionId: string): string {

@@ -88,6 +88,10 @@ describe('Slack official SDK boundary',()=>{
     await expect(client.call('conversations.history', { channel: 'C1', limit: 200 })).resolves.toEqual({ ok: true, messages: [] })
     expect(state.call).toHaveBeenCalledTimes(2)
     expect(state.lastClientOptions).toBe(state.historyWebOptions)
+    state.call.mockResolvedValueOnce({ ok: true, messages: [] })
+    await expect(client.call('conversations.replies', { channel: 'C1', ts: '100.1', limit: 50 })).resolves.toEqual({ ok: true, messages: [] })
+    expect(state.call).toHaveBeenCalledTimes(3)
+    expect(state.lastClientOptions).toBe(state.historyWebOptions)
   })
   it('logs sanitized socket lifecycle transitions and resets connected on close', () => {
     const client = new SlackClient('xoxb-secret', 'xapp-secret')
@@ -231,6 +235,7 @@ describe('Slack sanitized network error diagnostics', () => {
 
   it.each([
     ['conversations.history', { code: 'slack_webapi_request_error', message: 'xoxb-secret', original: { cause: { code: 'ECONNRESET' } } }, 'slack_webapi_request_error>ECONNRESET'],
+    ['conversations.replies', { code: 'slack_webapi_request_error', message: 'xoxb-secret', original: { cause: { code: 'ECONNRESET' } } }, 'slack_webapi_request_error>ECONNRESET'],
     ['conversations.list', { code: 'slack_webapi_request_error', original: new DOMException('timed out', 'TimeoutError') }, 'slack_webapi_request_error>TIMEOUT'],
     ['users.list', { code: 'slack_webapi_http_error', statusCode: 502 }, 'slack_webapi_http_error>HTTP_502'],
   ])('surfaces sanitized network code in read-only %s calls and logs origin-only proxy', async (method, rawErr, expectedCode) => {

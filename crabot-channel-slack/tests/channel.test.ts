@@ -88,18 +88,23 @@ describe('Slack ordinary conversation routing', () => {
     expect(incoming[0].payload.message.content).not.toHaveProperty('image_quality')
     expect(incoming[0].payload.message.content.text).toContain('attachment_id=F1')
   })
-  it('admits DMs and real group mentions; thread history grants no exception', async () => {
+  it('admits DMs and real group mentions; admits follow-ups only in participated threads', async () => {
     const s = setup()
     await s.receive(s.message('D1', 'hi'), 'dm')
     await s.receive(s.message('C1', '<@B1> hi', { thread_ts: '100.001' }), 'mention')
     await s.receive(s.message('C1', 'follow up', { thread_ts: '100.001' }), 'follow')
+    await s.receive(s.message('C1', 'unparticipated follow', { thread_ts: '200.001' }), 'other-thread')
     await s.receive(s.message('C1', '@Crabot / <@B10>'), 'fake')
     const incoming = s.events.filter(e => e.type === 'channel.message_received').map(e => e.payload.message)
-    expect(incoming).toHaveLength(2)
+    expect(incoming).toHaveLength(3)
     expect(incoming[0].session.type).toBe('private')
     expect(incoming[1].session.type).toBe('group')
     expect(incoming[1].features.thread_id).toBe('100.001')
+    expect(incoming[1].features.is_mention_crab).toBe(true)
     expect(incoming[1].sender).toEqual({ platform_user_id: 'U1', platform_display_name: 'Alice' })
+    expect(incoming[2].session.type).toBe('group')
+    expect(incoming[2].features.thread_id).toBe('100.001')
+    expect(incoming[2].features.is_mention_crab).toBe(false)
     expect(await s.rpc('get_message', { session_id: incoming[1].session.session_id, platform_message_id: incoming[1].platform_message_id })).toMatchObject({ features: { thread_id: '100.001' } })
   })
   it('hot reloads false, keeps it through restart, masks tokens, validates atomically', async () => {
@@ -153,7 +158,7 @@ describe('Slack ordinary conversation routing', () => {
     expect(Object.values(first.session.permissions.tool_access)).not.toContain(true)
     expect(first.session.permissions.storage).toBeNull()
   })
-  it('stores attachment placeholders and thread relationship; always sends to main surface', async () => {
+  it('stores attachment placeholders and routes thread_id while rejecting quote/target features', async () => {
     const s = setup(), e = s.message('D1', 'see', { thread_ts:'99.001', files:[{name:'secret.png'}] })
     await s.receive(e)
     const session = (await s.rpc('get_sessions')).items[0]
@@ -161,11 +166,140 @@ describe('Slack ordinary conversation routing', () => {
     expect(history[0].content.text).toContain('secret.png')
     expect(history[0].content.text).toContain('平台未提供文件 ID')
     expect(history[0].features.thread_id).toBe('99.001')
-    await s.rpc('send_message', { session_id:session.id, content:{type:'text',text:'answer'}, request_ids:['SECRET'], task_id:'SECRET' })
+    const mainRes = await s.rpc('send_message', { session_id:session.id, content:{type:'text',text:'answer'}, request_ids:['SECRET'], task_id:'SECRET' })
+    expect(mainRes.thread_id).toBeUndefined()
     const sent = s.api.call.mock.calls.filter(c => c[0] === 'chat.postMessage')
     expect(sent[0][1]).toEqual({channel:'D1',text:'answer',blocks:[{type:'markdown',text:'answer'}],mrkdwn:true,unfurl_links:false,unfurl_media:false})
-    for (const features of [{thread_id:'99'}, {quote_message_id:'99'}, {reply_to_message_id:'99'}, {native_channel_id:'C2'}]) await expect(s.rpc('send_message', {session_id:session.id,content:{type:'text',text:'x'},features})).rejects.toMatchObject({code:'CHANNEL_UNSUPPORTED_FEATURE'})
+    await expect(s.rpc('send_message', {session_id:session.id,content:{type:'text',text:'x'},features:{thread_id:'99'}})).rejects.toMatchObject({code:'INVALID_ARGUMENT'})
+    for (const features of [{quote_message_id:'99.001'}, {reply_to_message_id:'99.001'}, {native_channel_id:'C2'}, {thread_id:'99.001', quote_message_id:'99.001'}]) await expect(s.rpc('send_message', {session_id:session.id,content:{type:'text',text:'x'},features})).rejects.toMatchObject({code:'CHANNEL_UNSUPPORTED_FEATURE'})
     await expect(s.rpc('send_message',{session_id:session.id,content:{type:'file',file_path:'/sensitive'}})).rejects.toMatchObject({code:'CHANNEL_FILE_NOT_FOUND'})
+  })
+})
+
+describe('Slack thread outbound, D2 participation gate, and DM thread history', () => {
+  it('declares thread capability without quote and passes thread_ts across split text and uploaded media', async () => {
+    const s = setup()
+    const base = Math.floor(Date.now() / 1000)
+    const rootTs = `${base}.000001`
+    const chunkTs = `${base}.000002`
+    const fileTs = `${base}.000003`
+    const caps = await s.rpc('get_capabilities')
+    expect(caps.supported_features).toContain('thread')
+    expect(caps.supported_features).not.toContain('quote')
+
+    await s.receive(s.message('C1', '<@B1> start', { ts: rootTs }))
+    const session = (await s.rpc('get_sessions')).items[0]
+
+    const file = path.join(s.dir, 'note.txt')
+    fs.writeFileSync(file, 'hello')
+    const media = (s.channel as any).media
+    vi.spyOn(media.transport, 'upload').mockResolvedValue(undefined)
+    s.api.call.mockImplementation(async (method: string, args: any) => {
+      if (method === 'chat.postMessage') return { ts: chunkTs }
+      if (method === 'files.getUploadURLExternal') return { upload_url: 'https://upload.invalid', file_id: 'F99' }
+      if (method === 'files.completeUploadExternal') return { ok: true }
+      if (method === 'files.info') return { file: { id: args.file, name: 'note.txt', shares: { public: { C1: [{ ts: fileTs }] } } } }
+      return {}
+    })
+
+    const longText = `${'a'.repeat(3500)}\n\n${'b'.repeat(3500)}`
+    const sendRes = await s.rpc('send_message', {
+      session_id: session.id,
+      content: { type: 'file', text: longText, file_path: file },
+      features: { thread_id: rootTs },
+    })
+    expect(sendRes).toMatchObject({ platform_message_id: fileTs, thread_id: rootTs })
+
+    const posts = s.api.call.mock.calls.filter(c => c[0] === 'chat.postMessage').map(c => c[1])
+    expect(posts.length).toBeGreaterThanOrEqual(2)
+    for (const p of posts) {
+      expect(p.thread_ts).toBe(rootTs)
+      expect(p).not.toHaveProperty('reply_broadcast')
+    }
+    const completeCall = s.api.call.mock.calls.find(c => c[0] === 'files.completeUploadExternal')!
+    expect(completeCall[1]).toMatchObject({ channel_id: 'C1', thread_ts: rootTs })
+    expect(completeCall[1]).not.toHaveProperty('reply_broadcast')
+
+    const stored = (s.channel as any).store.messages(session.id, { max_days: 30, max_messages_per_session: 1000 })
+    expect(stored.find((m: any) => m.platform_message_id === fileTs)?.features.thread_id).toBe(rootTs)
+
+    for (const bad of ['', 'omt_1', '100']) {
+      await expect(s.rpc('send_message', { session_id: session.id, content: { type: 'text', text: 'x' }, features: { thread_id: bad } }))
+        .rejects.toMatchObject({ code: 'INVALID_ARGUMENT' })
+    }
+  })
+
+  it('enforces D2 3-tier gate across root mention persistence, cold replies, negative cache, send flip, and 3s timeout', async () => {
+    const s = setup()
+    const base = Math.floor(Date.now() / 1000)
+    const r1 = `${base}.000001`, r2 = `${base}.000002`
+    const c1 = `${base + 1}.000001`, c2 = `${base + 1}.000002`, c3 = `${base + 1}.000003`
+    const n1 = `${base + 2}.000001`, n2 = `${base + 2}.000002`, n3 = `${base + 2}.000003`, nOut = `${base + 2}.000005`, n4 = `${base + 2}.000006`
+    const t1 = `${base + 3}.000001`, t2 = `${base + 3}.000002`
+    // Root message mentioned bot without thread_ts -> restart admits follow-up via Tier 2 local store without conversations.replies
+    await s.receive(s.message('C1', '<@B1> root help', { ts: r1 }))
+    const restarted = setup(s.dir)
+    await restarted.receive(restarted.message('C1', 'follow after restart', { ts: r2, thread_ts: r1 }))
+    const recvRestarted = restarted.events.filter(e => e.type === 'channel.message_received').map(e => e.payload.message)
+    expect(recvRestarted).toHaveLength(1)
+    expect(recvRestarted[0].features).toMatchObject({ thread_id: r1, is_mention_crab: false })
+    expect(restarted.api.call.mock.calls.filter(c => c[0] === 'conversations.replies')).toHaveLength(0)
+
+    // Tier 3 cold check positive match by raw.user === botUserId
+    s.api.call.mockImplementation(async (method: string, args: any) => {
+      if (method === 'conversations.info') return { channel: { id: args.channel, is_im: false, is_member: true, name: 'room' } }
+      if (method === 'users.info') return { user: { id: args.user, name: 'Alice', profile: {} } }
+      if (method === 'conversations.replies') {
+        if (args.ts === c1) return { ok: true, messages: [{ ts: c2, user: 'B1', text: 'bot replied' }] }
+        return { ok: true, messages: [{ ts: args.ts, user: 'U2', text: 'no bot here' }] }
+      }
+      if (method === 'chat.postMessage') return { ts: nOut }
+      return {}
+    })
+    await s.receive(s.message('C1', 'cold follow', { ts: c3, thread_ts: c1 }))
+    expect(s.events.filter(e => e.type === 'channel.message_received')).toHaveLength(2)
+
+    // Tier 3 negative cache + flip on outbound send
+    await s.receive(s.message('C1', 'stranger 1', { ts: n2, thread_ts: n1 }))
+    await s.receive(s.message('C1', 'stranger 2', { ts: n3, thread_ts: n1 }))
+    expect(s.api.call.mock.calls.filter(c => c[0] === 'conversations.replies' && c[1].ts === n1)).toHaveLength(1)
+    const session = (await s.rpc('get_sessions')).items[0]
+    await s.rpc('send_message', { session_id: session.id, content: { type: 'text', text: 'joining' }, features: { thread_id: n1 } })
+    await s.receive(s.message('C1', 'now admitted', { ts: n4, thread_ts: n1 }))
+    expect(s.events.filter(e => e.type === 'channel.message_received')).toHaveLength(3)
+
+    // 3s timeout fail-closed
+    vi.useFakeTimers()
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      let markColdStarted!: () => void
+      const coldCheckStarted = new Promise<void>(resolve => { markColdStarted = resolve })
+      s.api.call.mockImplementation(async (method: string) => {
+        if (method === 'conversations.replies') {
+          markColdStarted()
+          return new Promise(() => {})
+        }
+        return {}
+      })
+      const p = s.receive(s.message('C1', 'timeout follow', { ts: t2, thread_ts: t1 }))
+      await coldCheckStarted
+      await vi.advanceTimersByTimeAsync(3100)
+      await p
+      expect(s.events.filter(e => e.type === 'channel.message_received')).toHaveLength(3)
+    } finally {
+      vi.useRealTimers()
+      warnSpy.mockRestore()
+    }
+  })
+
+  it('routes DM get_history with thread_id via conversations.replies and surfaces PERMISSION_DENIED without missing_scope fallback', async () => {
+    const s = setup()
+    const dmTs = `${Math.floor(Date.now() / 1000)}.000001`
+    await s.receive(s.message('D1', 'dm root', { ts: dmTs }))
+    const session = (await s.rpc('get_sessions')).items[0]
+    s.api.call.mockResolvedValueOnce({ ok: false, error: 'missing_scope', needed: 'im:history' })
+    await expect(s.rpc('get_history', { session_id: session.id, thread_id: dmTs })).rejects.toMatchObject({ code: 'PERMISSION_DENIED' })
+    expect((await s.rpc('get_history', { session_id: session.id })).items).toHaveLength(1)
   })
 })
 
