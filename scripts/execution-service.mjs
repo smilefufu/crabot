@@ -27,7 +27,8 @@ try {
   const python = fs.realpathSync(path.join(runtime.pythonHome, 'bin/python3.12'))
   stage = 'load_fixed_components'
   const [{ default: native }, { SystemRegistry, resolveLinuxAccount }, { assertExecutionStartupAvailable },
-    { listenExecutionServices }, { createInstalledLinuxExecutionServices }, { ExecutionPlatformInstallJournal, executionInstallFile },
+    { listenExecutionServices }, { createInstalledLinuxExecutionServices, createInstalledMacGuestExecutionServices },
+    { ExecutionPlatformInstallJournal, executionInstallFile },
     { activeExecutionPlatformInstall, ExecutionPlatformUpgradeJournal, executionPlatformUpgradeFile },
     { ExecutionPlatformBootJournal, executionBootRecoveryFile, assertExecutionBootPrepared }] = await Promise.all([
     import('./lib/process-identity.cjs'), import('./lib/system-registry.mjs'), import('./lib/system-execution-control.mjs'),
@@ -54,6 +55,12 @@ try {
     registry = new SystemRegistry()
     assertAvailable = (peer, uid, method) => assertExecutionStartupAvailable(peer, uid, method, { registry, inspect: native.inspectProcess, root })
   }
+  stage = 'verify_private_guest'
+  const macGuest = installed.deployment_mode === 'user' && fs.existsSync('/run/crabot-mac-guest/init')
+    && (await import('../crabot-core/dist/macos-user-guest-ingress.js')).isInstalledMacPrivateGuest(root)
+  if (macGuest && !personalBase) throw new Error('unverified guest service invocation')
+  const createInstalledServices = macGuest ? createInstalledMacGuestExecutionServices : createInstalledLinuxExecutionServices
+  stage = 'verify_fixed_services'
   const uplink = resolveLinuxAccount('crabot-execution-uplink')
   const bootActivation = await activeExecutionBootInvocation()
   stage = 'recover_original_platform'
@@ -78,9 +85,10 @@ try {
       if (anchor) {
         const qualify = async () => {
           assertOwner()
-          const current = await verifyLinuxUserExecutionBaseInstallation(root)
+          const qualified = macGuest ? await qualifyComplete()
+            : (await verifyLinuxUserExecutionBaseInstallation(root)).core_id === installed.core_id
           assertOwner()
-          return current.core_id === installed.core_id && isDeepStrictEqual(readAnchor(), anchor)
+          return qualified && isDeepStrictEqual(readAnchor(), anchor)
         }
         let backendQualified = false
         if (initial.phase === 'prepared') {
@@ -98,13 +106,14 @@ try {
       stage = 'verify_boot_recovery'
       boot = assertExecutionBootPrepared(install, new ExecutionPlatformBootJournal(executionBootRecoveryFile, assertOwner), binding)
     }
-    if (personalBase && !personal) {
-      // Older complete installations and previous-boot handoffs still use the full original proof.
+    if (macGuest || (personalBase && !personal)) {
+      // The private guest has no management-only role. Reuse this startup's full check when available.
       stage = 'verify_backend_material'
-      if (!await qualifyComplete()) throw new Error('unverified backend installation')
+      const qualified = personal?.backendQualified ?? await qualifyComplete()
+      if (!qualified) throw new Error('unverified backend installation')
     }
     stage = 'recover_original_platform'
-    return createInstalledLinuxExecutionServices({ root, core_id: installed.core_id, deployment_mode: installed.deployment_mode,
+    return createInstalledServices({ root, core_id: installed.core_id, deployment_mode: installed.deployment_mode,
       programs: installed.programs, python, native, registry, captureUserPolicy, uplink, boot, personalBase: personal,
       qualifyInstallation: qualifyComplete,
       assertAvailable,
@@ -147,6 +156,7 @@ try {
     verify_boot_recovery: '检查 crabot-execution-boot.service 及本次开机的恢复记录。修复可确认的前提后通过固定 boot unit 复验，保留原设施和账本。',
     verify_platform: '检查 Linux real/effective root 与固定受管入口。',
     verify_user_registration: '检查 /var/lib/crabot-user-sandbox 的原 Root 目录、本机机器标识与本人 installation.json，保留原登记、账本和成果；不要另建空记录代替损坏登记。',
+    verify_private_guest: '无法核实 Mac 沙盒的启动程序或服务。请保留原私有盘，用匹配版本修复安装后重试。',
     verify_user_base: '请管理员核对原个人准备记录、user-base.json 和原网络服务的实际身份及限额，在原安装执行修复。此前未核实的工作继续保留。',
     verify_backend_material: '启动底座已核验，现有执行后端仍须核对完整匹配发行；检查 .execution-runtime、.execution-images 及固定程序，保留原账和未确认工作。',
     verify_capacity_profile: '检查当前完整发行的 execution-profile.json、架构及预算覆盖，使用匹配完整安装包修复。',

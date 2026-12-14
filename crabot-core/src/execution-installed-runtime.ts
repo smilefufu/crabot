@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import type { WorkerProcessIdentity } from 'crabot-shared'
 import type { LinuxExecutionObjectCapacityProfile } from './execution-linux-object-types.js'
 import type { ExecutionBackendRoleLimit } from './execution-opensandbox-types.js'
@@ -13,8 +13,6 @@ import { LinuxExecutionObjectCapacity } from './execution-linux-object-capacity.
 import { ExecutionPlatformState } from './execution-platform-state.js'
 import { PrivateExecutionJournal } from './private-execution-journal.js'
 import { createLinuxExecutionServices, createMacUserGuestExecutionServices } from './execution-linux-service.js'
-import type { OriginalGuestRole } from './macos-user-guest-work-authority.js'
-import { acquireExecutionPlatformOwner } from './execution-platform-owner.js'
 import { ExecutionOpenSandboxClient } from './execution-opensandbox-client.js'
 import { ExecutionControlError } from './execution-control-protocol.js'
 import { createLinuxExecutionProviderResolver } from './execution-linux-provider-egress.js'
@@ -80,26 +78,14 @@ export function createInstalledLinuxExecutionServices(input: InstalledRuntime, g
   return assembleInstalledServices(input,generation,assertOwner,createLinuxExecutionServices)
 }
 
-/** The sole private VM guest Root keeps the same original SQL writer lock as the standard installed Linux service. */
-export async function openInstalledMacGuestWork(input: InstalledRuntime, role: OriginalGuestRole) {
+/** The private guest uses the same original local Root writer and keeps its administrator recovery publication. */
+export function createInstalledMacGuestExecutionServices(input: InstalledRuntime, generation: string, assertOwner: () => void) {
   if (input.deployment_mode !== 'user' || process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0) return invalid()
-  const native = require('../../scripts/lib/process-identity.cjs')
-  const owner = acquireExecutionPlatformOwner(native)
-  try {
-    owner.assertOwner()
-    if (await input.qualifyInstallation() !== true) return invalid()
-    owner.assertOwner()
-    const services = await assembleInstalledServices(input,randomUUID(),owner.assertOwner,
-      (configuration,dependencies,generation,current) => createMacUserGuestExecutionServices(configuration,dependencies,generation,current,role))
-    let closing: Promise<void> | undefined
-    return { close: () => closing ??= (async () => {
-      owner.assertOwner();services.suspendAdmission()
-      await services.close();owner.release()
-    })() }
-  } catch (error) { owner.release();throw error }
+  return assembleInstalledServices(input,generation,assertOwner,(configuration,dependencies,id,current) =>
+    createMacUserGuestExecutionServices(configuration,dependencies,id,current,input.python,input.root),true)
 }
 
-async function assembleInstalledServices(input: InstalledRuntime, generation: string, assertOwner: () => void, createServices: typeof createLinuxExecutionServices) {
+async function assembleInstalledServices(input: InstalledRuntime, generation: string, assertOwner: () => void, createServices: typeof createLinuxExecutionServices, retainGuestUnknown = false) {
   assertOwner()
   let stage = 'verify_platform'
   try {
@@ -272,7 +258,8 @@ async function assembleInstalledServices(input: InstalledRuntime, generation: st
       }, generation, assertOwner)
       return { ...services, close: async () => { try { await services.close() } finally { inspection.close() } } }
     } catch (error) { inspection.close();throw error }
-  } catch {
+  } catch (error) {
+    if (retainGuestUnknown && error instanceof ExecutionControlError && error.code === 'OUTCOME_UNKNOWN') throw error
     throw Object.assign(new ExecutionControlError('NOT_READY'), { root_stage: stage })
   }
 }

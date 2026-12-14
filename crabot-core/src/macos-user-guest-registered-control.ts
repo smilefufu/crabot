@@ -24,12 +24,12 @@ interface Sources {
   core(): LinuxExecutionManagedCoreRecord | null
   workspace(): LinuxExecutionWorkspace | undefined
   observeWorkspace: typeof observeLinuxExecutionWorkspaceAnchor
-  inspectParent(parent: Control['launch']['parent'], identity: Control['launch']['parent_identity']): boolean
+  inspectParent(parent: Control['launch']['parent'], identity: Control['launch']['parent_identity'], expectedChildren: 0 | 1): boolean
 }
 const stale = (): never => { throw new ExecutionControlError('STALE_INSTANCE') }
 
 /** Sources come from the one installed guest Root while it holds the ordinary platform writer lock. */
-export function macGuestRegisteredControl(original: Control, role: Subject, source: Sources) {
+export function macGuestRegisteredControl(original: Control, role: Subject, source: Sources, initialChildren: 0 | 1 = 1) {
   const control = structuredClone(original)
   const account = control.account
   const id = createHash('sha256').update(String(account.uid) + '\0' + account.data_dir).digest('hex')
@@ -52,16 +52,16 @@ export function macGuestRegisteredControl(original: Control, role: Subject, sour
     || prepared.version !== 1 || !controlUuid(prepared.operation_id) || prepared.instance_id !== id || prepared.uid !== account.uid
     || prepared.binding_sha256 !== executionAccountBinding(account) || !/^[a-f0-9]{64}$/.test(prepared.profile_sha256)) stale()
   const idleCore = { version: 1, baseline_id: control.baseline_id, instance_id: id, uid: account.uid, phase: 'idle', launch: null, birth: null }
-  const requireCurrent = () => {
+  const requireCurrent = (expectedChildren: 0 | 1 = 1) => {
     source.current()
     const accounts = source.accounts()
     if (accounts.length !== 1 || !isDeepStrictEqual(accounts[0], account) || source.verify(account) !== true
       || !isDeepStrictEqual(source.slot(), slot) || !isDeepStrictEqual(source.baseline(), baseline)
       || !isDeepStrictEqual(source.provision(), prepared) || !isDeepStrictEqual(source.core(), idleCore)
       || !isDeepStrictEqual(source.workspace(), workspace) || source.observeWorkspace(binding, source.current) !== true
-      || source.inspectParent(parent, identity) !== true) stale()
+      || source.inspectParent(parent, identity, expectedChildren) !== true) stale()
     source.current()
   }
-  requireCurrent()
+  requireCurrent(initialChildren)
   return { group: parent.cgroup_path + '/guest-work', requireCurrent }
 }

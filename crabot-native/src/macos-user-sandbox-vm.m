@@ -312,7 +312,7 @@ int main(int argc, const char *argv[]) {
         if (!valid) { emit(@{ @"version": @1, @"event": @"failed", @"vm_id": NSNull.null, @"code": @"INVALID_CONFIGURATION" }); [terminal writeEvent:@"not_started" vmID:nil]; return 2; }
         VZLinuxBootLoader *loader = [[VZLinuxBootLoader alloc] initWithKernelURL:[NSURL fileURLWithPath:@"/dev/fd/3"]];
         loader.initialRamdiskURL = [NSURL fileURLWithPath:@"/dev/fd/4"];
-        loader.commandLine = @"rdinit=/init apparmor=1 security=apparmor cgroup_no_v1=all cloud-init=disabled";
+        loader.commandLine = @"rdinit=/init apparmor=1 security=apparmor cgroup_no_v1=all cloud-init=disabled crabot.mac_guest=1";
         NSError *error = nil;
         VZDiskImageStorageDeviceAttachment *disk = [[VZDiskImageStorageDeviceAttachment alloc] initWithURL:[NSURL fileURLWithPath:@"/dev/fd/5"] readOnly:NO
             cachingMode:VZDiskImageCachingModeAutomatic synchronizationMode:VZDiskImageSynchronizationModeFull error:&error];

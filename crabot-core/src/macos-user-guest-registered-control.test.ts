@@ -28,12 +28,19 @@ function fixture() {
   return { source, bind: () => macGuestRegisteredControl(control, selected, source as any) }
 }
 describe('Mac private guest original single-instance control', () => {
+  it('requires the charged parent to be empty before creating the original child and occupied for work', () => {
+    const { source } = fixture()
+    const binding = macGuestRegisteredControl(control, selected, source as any, 0)
+    expect(source.inspectParent).toHaveBeenLastCalledWith(parent, identity, 0)
+    binding.requireCurrent()
+    expect(source.inspectParent).toHaveBeenLastCalledWith(parent, identity, 1)
+  })
   it('derives the only child group from the charged original parent and rechecks the account, workspace, and unused Linux Core slot', () => {
     const t = fixture(), binding = t.bind()
     expect(binding.group).toBe(parent.cgroup_path + '/guest-work')
     expect(binding.requireCurrent()).toBeUndefined()
     expect(t.source.observeWorkspace).toHaveBeenCalledWith({ source: data_dir + '/workspaces/default', target: workspace.path, uid, gid }, expect.any(Function))
-    expect(t.source.inspectParent).toHaveBeenCalledWith(parent, identity)
+    expect(t.source.inspectParent).toHaveBeenCalledWith(parent, identity, 1)
     expect(t.source.current).toHaveBeenCalled()
     t.source.verify.mockReturnValue(false)
     expect(() => binding.requireCurrent()).toThrow()

@@ -1,0 +1,19 @@
+[Unit]
+Description=Crabot private Mac guest fixed connection receiver
+DefaultDependencies=no
+
+[Service]
+Type=exec
+User=root
+Group=root
+UMask=0077
+WorkingDirectory=/
+ExecStart=/usr/bin/python3 -I -B /run/crabot-mac-guest/init/macos_user_guest_activation.py accept
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=yes
+MemoryMax=64M
+MemorySwapMax=0
+TasksMax=8
+CPUQuota=50%

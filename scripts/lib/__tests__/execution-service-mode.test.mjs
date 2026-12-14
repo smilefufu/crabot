@@ -5,7 +5,7 @@ import path from 'node:path'
 import { tmpdir } from 'node:os'
 import { spawn } from 'node:child_process'
 
-async function run(t, scenario, personalBase = false) {
+async function run(t, scenario, personalBase = false, guest = 'absent') {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(tmpdir(), 'crabot-execution-mode-')))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const write = (name, text) => { fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true }); fs.writeFileSync(path.join(root, name), text) }
@@ -15,6 +15,7 @@ async function run(t, scenario, personalBase = false) {
   fs.copyFileSync(new URL('../../execution-service.mjs', import.meta.url), path.join(root, 'scripts/execution-service.mjs'))
   // Test only the actual Root entry's composition and shutdown. Installation, OS identity and backend graph are explicit substitutes.
   write('preload.mjs', `import fs from 'node:fs';Object.defineProperty(process,'platform',{value:'linux'});process.getuid=()=>0;process.geteuid=()=>0;
+    const exists=fs.existsSync;fs.existsSync=p=>p==='/run/crabot-mac-guest/init'?process.env.GUEST!=='absent':exists(p);
     const read=fs.readFileSync;fs.readFileSync=(p,...args)=>p==='/proc/sys/kernel/random/boot_id'?'b0000000-0000-4000-8000-000000000001':read(p,...args);`)
   write('runtime/bin/python3.12', 'fixture-runtime-not-executed'); write('execution-profile.json', '{}')
   write('scripts/lib/root-execution-installation.mjs', prefix + `let n=0;
@@ -48,7 +49,7 @@ async function run(t, scenario, personalBase = false) {
   write('crabot-core/dist/linux-user-execution-base-anchor.js', prefix + `export const linuxUserBaseFile='private-base';
     export const readLinuxUserBaseAnchor=(_file,original)=>{mark('original-base-receipt');original();
       if(process.env.SCENARIO==='wrong-original')throw Error('fixture changed original');
-      return ['prefix-only','qualified-base','damaged-backend'].includes(process.env.SCENARIO)?{pid:42}:null};
+      return ['prefix-only','qualified-base','damaged-backend','changed'].includes(process.env.SCENARIO)?{pid:42}:null};
   `)
   write('crabot-core/dist/execution-platform-upgrade.js', 'export const executionPlatformUpgradeFile="fixed";export class ExecutionPlatformUpgradeJournal{read(){return null}};export const activeExecutionPlatformInstall=first=>{if(process.env.SCENARIO==="unprepared")throw Error("not prepared");return first}')
   write('crabot-core/dist/execution-platform-boot.js', 'export const executionBootRecoveryFile="fixed";export class ExecutionPlatformBootJournal{};export const assertExecutionBootPrepared=()=>{throw new Error("unexpected boot")};')
@@ -56,7 +57,17 @@ async function run(t, scenario, personalBase = false) {
     await factory('c0000000-0000-4000-8000-000000000001',()=>{});
     return {suspendAdmission(){mark('suspended')},async close(){mark('closed')}};
   }`)
-  write('crabot-core/dist/execution-installed-runtime.js', prefix + `export const createInstalledLinuxExecutionServices=async input=>{
+  write('crabot-core/dist/macos-user-guest-ingress.js', prefix + `export function isInstalledMacPrivateGuest(selected) {
+    mark('guest-check');
+    if(selected!==root||process.env.GUEST==='invalid')throw Error('guest mismatch');
+    return process.env.GUEST==='original';
+  }`)
+  write('crabot-core/dist/execution-installed-runtime.js', prefix + `export const createInstalledMacGuestExecutionServices=async input=>{
+    mark('guest-graph:'+input.deployment_mode);
+    if(input.personalBase)mark('guest-anchor:'+input.personalBase.anchor.pid)
+    mark('guest-recheck:'+await (input.personalBase?.qualify ?? input.qualifyInstallation)());
+  };
+  export const createInstalledLinuxExecutionServices=async input=>{
     const account=input.registry.read()[0];await input.assertAvailable({owner:'0'},account.uid,'start_core');
     input.captureUserPolicy?.(account.uid);
     if(input.personalBase){
@@ -69,7 +80,7 @@ async function run(t, scenario, personalBase = false) {
   }`)
   let stdout = '', stderr = '', signalled = false
   const child = spawn(process.execPath, ['--import', path.join(root, 'preload.mjs'), path.join(root, 'scripts/execution-service.mjs'), ...(personalBase ? ['user-base'] : [])], {
-    env: { PATH: process.env.PATH, FIXTURE_ROOT: root, SCENARIO: scenario }, stdio: ['ignore', 'pipe', 'pipe'],
+    env: { PATH: process.env.PATH, FIXTURE_ROOT: root, SCENARIO: scenario, GUEST: guest }, stdio: ['ignore', 'pipe', 'pipe'],
   })
   const result = await new Promise((resolve, reject) => {
     const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('Root entry fixture did not finish')) }, 5000)
@@ -157,4 +168,48 @@ test('mismatched original base receipt cannot fall back to the full backend', as
   const r = await run(t, 'wrong-original', true); assert.equal(r.code, 1)
   assert.match(r.stderr, /verify_user_base/)
   assert.ok(!r.events.includes('full-qualification'));assert.ok(!r.events.includes('closed'))
+})
+
+test('the original Mac guest requires a complete backend at entry and on recheck under the personal unit', async t => {
+  const r = await run(t, 'qualified-base', true, 'original')
+  assert.equal(r.code, 0, r.stderr)
+  assert.ok(r.events.includes('guest-graph:user'))
+  assert.ok(r.events.includes('guest-anchor:42'))
+  assert.ok(r.events.includes('guest-recheck:true'))
+  assert.equal(r.events.filter(e => e === 'full-qualification').length, 2)
+  assert.ok(r.events.indexOf('full-qualification') < r.events.indexOf('guest-graph:user'))
+  assert.ok(!r.events.some(e => e.startsWith('management-core:')))
+})
+
+for (const [scenario, personal, guest] of [
+  ['prefix-only', true, 'original'], ['damaged-backend', true, 'original'],
+  ['wrong-original', true, 'original'], ['qualified-base', true, 'invalid'], ['user', false, 'original'],
+]) {
+  test('no guest or substitute management graph on ' + [scenario, personal, guest].join('/'), async t => {
+    const r = await run(t, scenario, personal, guest)
+    assert.equal(r.code, 1)
+    assert.ok(!r.events.some(e => /^(guest-graph|graph|management-core):/.test(e)))
+    if (guest === 'invalid' || !personal) {
+      assert.match(r.stderr, /verify_private_guest.*保留原私有盘/)
+      assert.doesNotMatch(r.stderr, /guest mismatch|verify_user_registration/)
+    }
+  })
+}
+
+test('the original private guest rechecks the complete backend after a release mode change', async t => {
+  const r = await run(t, 'changed', true, 'original')
+  assert.equal(r.code, 0, r.stderr)
+  assert.ok(r.events.includes('guest-graph:user') && r.events.includes('guest-recheck:false'))
+  assert.ok(!r.events.includes('system-registry'))
+})
+
+test('a Linux marker alone does not switch roles or disable ordinary personal repair', async t => {
+  const r = await run(t, 'damaged-backend', true, 'marker')
+  assert.equal(r.code, 0, r.stderr)
+  assert.ok(r.events.includes('guest-check'))
+  assert.ok(r.events.includes('management-core:true') && r.events.includes('backend-available:false'))
+  assert.ok(!r.events.includes('guest-graph:user'))
+  const system = await run(t, 'system', false, 'original')
+  assert.equal(system.code, 0, system.stderr)
+  assert.ok(system.events.includes('graph:system:true') && !system.events.includes('guest-check'))
 })

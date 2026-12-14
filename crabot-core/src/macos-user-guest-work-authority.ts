@@ -77,11 +77,11 @@ export function macGuestOrdinaryIdentity(status: string, uid: number, gid: numbe
 }
 
 /** The installed parent covers the ordinary service's one leaf and keeps all its memory and processes charged. */
-export function inspectMacGuestControlParent(parent: ExecutionBackendRoleLimit, original: LinuxExecutionResourceIdentity): boolean {
+export function inspectMacGuestControlParent(parent: ExecutionBackendRoleLimit, original: LinuxExecutionResourceIdentity, expectedChildren: 0 | 1 = 1): boolean {
   const directory = cgroups + parent.cgroup_path
   protectedPath(directory,true)
   return kernelText('/proc/sys/kernel/random/boot_id',64) === original.boot_id && sameCgroupLimits(directory,original.cgroup_inode,parent)
-    && kernelText(directory+'/cgroup.procs',128) === '' && kernelText(directory+'/cgroup.stat',8192).split('\n').includes('nr_descendants 1')
+    && kernelText(directory+'/cgroup.procs',128) === '' && kernelText(directory+'/cgroup.stat',8192).split('\n').includes('nr_descendants ' + expectedChildren)
 }
 
 /** Local to the private Linux guest. The OS peer must be the Root's exact original ordinary child. */

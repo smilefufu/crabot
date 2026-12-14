@@ -1,5 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
-import { inspectMacGuestControlParent, listenMacUserGuestWork, type OriginalGuestRole } from './macos-user-guest-work-authority.js'
+import { inspectMacGuestControlParent, listenMacUserGuestWork } from './macos-user-guest-work-authority.js'
+import { launchMacGuestOrdinary } from './macos-user-guest-ordinary.js'
+import { startMacUserGuestIngress } from './macos-user-guest-ingress.js'
 import { macGuestRegisteredControl } from './macos-user-guest-registered-control.js'
 import { observeLinuxExecutionWorkspaceAnchor } from './execution-linux-workspace-anchor.js'
 import { createHash } from 'node:crypto'
@@ -126,13 +128,13 @@ export async function createLinuxExecutionServices(configuration: LinuxExecution
 
 /** Called by the fixed private VM guest Root only, separately from the Linux two-surface service. */
 export function createMacUserGuestExecutionServices(configuration: LinuxExecutionServiceConfiguration, dependencies: InstalledDependencies,
-  generation: string, assertOwner: () => void, role: OriginalGuestRole) {
-  if (configuration.deployment_mode !== 'user' || configuration.slot_pool || configuration.controls.length !== 1
-    || configuration.programs.node !== process.execPath || configuration.boot_id !== role.guestBoot
+  generation: string, assertOwner: () => void, python: string, root: string) {
+  if (configuration.deployment_mode !== 'user' || configuration.slot_pool || configuration.controls.length > 1
+    || configuration.programs.node !== process.execPath
     || !/^[a-f0-9]{64}$/.test(dependencies.installedCoreId)) throw new ExecutionControlError('NOT_READY')
   return assembleLinuxExecutionServices(configuration, dependencies, generation, assertOwner, {
     kind:'sqlite', limits:configuration.state_limits, coreId:dependencies.installedCoreId,
-  }, role)
+  }, { python, root })
 }
 
 /** Explicit old research-fixture composition. The fixed product entrypoint does not select JSON persistence. */
@@ -140,7 +142,7 @@ export async function createLegacyLinuxExecutionServices(configuration: LegacyCo
   return assembleLinuxExecutionServices(configuration, dependencies, generation, assertOwner, { kind: 'legacy', records: configuration.records })
 }
 
-async function assembleLinuxExecutionServices(configuration: SharedConfiguration, dependencies: Dependencies, generation: string, assertOwner: () => void, storage: Storage, guestRole?: OriginalGuestRole) {
+async function assembleLinuxExecutionServices(configuration: SharedConfiguration, dependencies: Dependencies, generation: string, assertOwner: () => void, storage: Storage, guest?: { python: string; root: string }) {
   assertOwner()
   if (process.platform !== 'linux' || process.getuid?.() !== 0 || await dependencies.qualifyControl() !== true) throw new ExecutionControlError('NOT_READY')
   assertOwner()
@@ -187,6 +189,16 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
   const store = storage.kind === 'sqlite' ? new ExecutionPlatformState(c.state, storage.limits, assertOwner) : undefined
   const diagnostics = store ? new ExecutionManagedCoreDiagnostics(c.state, assertOwner) : undefined
   let guestWork: Awaited<ReturnType<typeof listenMacUserGuestWork>> | undefined
+  let ordinary: Awaited<ReturnType<typeof launchMacGuestOrdinary>> | undefined
+  let ingress: ReturnType<typeof startMacUserGuestIngress> | undefined, guestPreparation: Promise<void> | undefined
+  let guestFailure: unknown
+  const closeGuest = async () => {
+    if (ingress) await ingress.close()
+    await guestPreparation
+    await guestWork?.close()
+    await ordinary?.close()
+    if (guestFailure instanceof ExecutionControlError && guestFailure.code === 'OUTCOME_UNKNOWN') throw guestFailure
+  }
   let admission: ExecutionResourceAdmission | undefined, platform: ExecutionOpenSandboxClient | undefined, backend: ExecutionOpenSandboxBackend | undefined
   try {
     const ledger = storage.kind === 'sqlite' ? new SqliteExecutionResourceLedger(store!, c.capacity, c.instance_limits, c.baselines, poolSlots?.map(slot => slot.baseline),
@@ -246,6 +258,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       bindings.set(item.account.uid, item)
     }
     const resolveLauncher = (uid: number): LinuxExecutionManagedCoreLauncher | undefined => {
+      if (guest) return undefined
       assertOwner()
       if (pool) {
         accounts() // Shared registry failure must not become a per-position error.
@@ -294,7 +307,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
         unavailable.set(uid, 'CONTROL_UNVERIFIED');return undefined
       }
     }
-    if (!guestRole) for (const uid of bindings.keys()) resolveLauncher(uid)
+    for (const uid of bindings.keys()) resolveLauncher(uid)
     if (pool) for (const row of ledger.snapshot().leases) if (row.kind === 'control') resolveLauncher(row.uid)
     const workCpu = pool ? d.workCpu ?? new LinuxExecutionWorkCpu(() => {
       assertOwner();store!.assertAvailable()
@@ -632,13 +645,17 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       recoverInstance: poolRecovery ? (uid, current) => poolRecovery.recover(uid, current)
         : recovery ? (uid, current) => recovery.recover(uid, current) : undefined,
       assertAvailable: async (peer, uid, method) => {
+        if (guest && (method === 'start_core' || method === 'stop_core')) throw new ExecutionControlError('UNAUTHORIZED')
         if (method !== 'stop_core' && diagnostics && !diagnostics.available) throw new ExecutionControlError('NOT_READY')
         await d.assertAvailable(peer, uid, method)
         if (method === 'start_core' || method === 'stop_core') assertCurrentPoolBoot(uid)
         if (method === 'start_core' && pool) await verifyPreparedPoolAccount(uid)
       } })
     const controlServer = new ExecutionControlServer(generation, authority, fd => d.native.inspectPeer(fd), new ExecutionControlDispatch(coordinator), c.wire.control)
-    const startupServer = new ExecutionStartupServer(generation, startup, fd => d.native.inspectPeer(fd), c.wire.startup)
+    const startupServer = new ExecutionStartupServer(generation, startup, fd => {
+      const peer = d.native.inspectPeer(fd)
+      return guest && peer?.owner !== '0' ? null : peer
+    }, c.wire.startup)
     let admissionSuspended = false, bootStarts: Promise<void> | undefined
     const runBootStarts = async (invocationId: string) => {
       const repair = d.bootRepair ?? d.poolBoot
@@ -675,20 +692,34 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
     const suspendAdmission = () => {
       assertOwner();admissionSuspended = true;coordinator.suspendAdmission();startup.suspendStarts()
     }
-    if (guestRole) {
+    if (guest && c.controls.length === 1) {
       const control = c.controls[0], id = control.instance_id
-      const source = macGuestRegisteredControl(control,guestRole,{
-        current: () => { assertControlProtection();store!.assertAvailable() }, accounts, verify:verifyAccount,
-        slot: () => store!.read('control_slot',control.baseline_id), baseline: () => ledger.getBaseline(control.baseline_id),
-        provision: () => store!.read('provision',id), core: () => store!.read('core',control.baseline_id),
-        workspace: () => c.resources.inventory.account(id)?.workspaces.get('default'),
-        observeWorkspace:observeLinuxExecutionWorkspaceAnchor, inspectParent:inspectMacGuestControlParent,
+      const service = startMacUserGuestIngress(guest.root,assertOwner)
+      ingress = service
+      guestPreparation = service.connection.then(async connection => {
+        if (admissionSuspended || connection.guestBoot !== c.boot_id) throw new ExecutionControlError('NOT_READY')
+        const role = { uid:control.account.uid, gid:control.account.gid, dataDir:control.account.data_dir,
+          guestBoot:connection.guestBoot, limits:control.launch.limits }
+        const source = macGuestRegisteredControl(control,role,{
+          current: () => { assertControlProtection();store!.assertAvailable() }, accounts, verify:verifyAccount,
+          slot: () => store!.read('control_slot',control.baseline_id), baseline: () => ledger.getBaseline(control.baseline_id),
+          provision: () => store!.read('provision',id), core: () => store!.read('core',control.baseline_id),
+          workspace: () => c.resources.inventory.account(id)?.workspaces.get('default'),
+          observeWorkspace:observeLinuxExecutionWorkspaceAnchor, inspectParent:inspectMacGuestControlParent,
+        },0)
+        ordinary = await launchMacGuestOrdinary(guest.python,control,connection,source.requireCurrent,assertOwner)
+        if (admissionSuspended) throw new ExecutionControlError('NOT_READY')
+        guestWork = await listenMacUserGuestWork(ordinary.role,coordinator,c.wire.control,source.group)
+        ordinary.attach()
+      }).catch(async error => {
+        guestFailure = error
+        try { await service.close(); await guestWork?.close(); await ordinary?.close() }
+        catch { guestFailure = new ExecutionControlError('OUTCOME_UNKNOWN') }
+        if (!admissionSuspended) console.error('[crabot-execution] mac_guest_work_unavailable：原客体连接、普通服务或控制额度未核实。请保留原盘，在管理后台查看故障并显式重试。')
       })
-      const requireChargedWorkspace = () => { guestRole.requireChargedWorkspace();source.requireCurrent();guestRole.requireChargedWorkspace() }
-      guestWork = await listenMacUserGuestWork({ ...guestRole,requireChargedWorkspace },coordinator,c.wire.control,source.group)
     }
     return { control: controlServer, startup: startupServer,
-      startBootInstances: (invocationId: string) => bootStarts ??= runBootStarts(invocationId),
+      startBootInstances: (invocationId: string) => bootStarts ??= guest ? Promise.resolve() : runBootStarts(invocationId),
       suspendAdmission,
       drainForShutdown: (deadline: number) => startup.drainForShutdown(deadline, c.helper.max_in_flight, assertCurrentPoolBoot),
       get diagnostics_available() { assertOwner();return diagnostics?.available ?? true },
@@ -697,12 +728,12 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       try {
         assertOwner();admissionSuspended = true
         await bootStarts?.catch(() => {})
-        await guestWork?.close()
+        await closeGuest()
         admission!.close();backend!.close();assertOwner()
       } finally { store?.close() }
     } }
   } catch (error) {
-    try { await guestWork?.close();admission?.close();if (backend) backend.close();else platform?.close() } finally { store?.close() }
+    try { await closeGuest();admission?.close();if (backend) backend.close();else platform?.close() } finally { store?.close() }
     throw error
   }
 }
