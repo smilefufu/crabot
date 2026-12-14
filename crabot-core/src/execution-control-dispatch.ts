@@ -1,4 +1,5 @@
 import { EXECUTION_CONTROL_REASON_CODES } from 'crabot-shared'
+import { isVerifiedUserSandboxSetting, type VerifiedUserSandboxSetting } from 'crabot-shared/dist/user-sandbox-setting.js'
 import type { ExecutionControlActor } from './execution-control-authority.js'
 import type { ExecutionControlDomain, ExecutionControlOutput, ExecutionControlRequest, ExecutionControlResult, ExecutionControlStatus } from './execution-control-types.js'
 import type { ExecutionDomainRecord } from './execution-domain-types.js'
@@ -30,10 +31,18 @@ const unauthorized = (): never => { throw new ExecutionControlError('UNAUTHORIZE
 
 export class ExecutionControlDispatch {
   private readonly writers = new Map<string,{connection: string; sequence: number; busy: boolean}>()
-  constructor(private readonly operations: ExecutionControlOperations) {}
+  constructor(private readonly operations: ExecutionControlOperations,
+    private readonly readUserSetting?: (context: ExecutionControlContext) => VerifiedUserSandboxSetting) {}
 
   async call(context: ExecutionControlContext, request: ExecutionControlRequest): Promise<ExecutionControlResult> {
     this.current(context)
+    if (request.method === 'read_user_sandbox_setting') {
+      if (!this.readUserSetting) return unauthorized()
+      const setting = this.readUserSetting(context)
+      this.current(context)
+      if (!isVerifiedUserSandboxSetting(setting) || setting.owner !== String(context.uid)) return unavailable()
+      return { runtime: { ...context.owner }, setting: { ...setting } }
+    }
     if (request.method === 'get_status') {
       const status = await this.operations.status(context)
       this.current(context)

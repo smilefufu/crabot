@@ -9,7 +9,7 @@ vi.mock('./linux-user-installation-store.js', () => ({ LinuxUserInstallationStor
 } }))
 const readSetting = vi.hoisted(() => vi.fn())
 vi.mock('./user-sandbox-setting-authority.js', () => ({ readLinuxUserStartupPolicy: readSetting }))
-import { captureLinuxUserCorePolicy, openLinuxUserInstallation } from './linux-user-installation.js'
+import { captureLinuxUserCorePolicy, openLinuxUserInstallation, readLinuxUserCoreSetting } from './linux-user-installation.js'
 import { linuxUserRegistrationBinding } from './linux-user-installation-record.js'
 
 beforeEach(() => { vi.clearAllMocks() })
@@ -27,6 +27,26 @@ function fixture() {
   const host = () => construct.mock.calls[0][2] as { assertOwner(): void; verifyAccount(account: unknown): boolean; qualifyPrepared: typeof qualify }
   return { native, owner, identity, qualify, order, open, host }
 }
+
+it('binds current personal settings to the original installation without changing the running policy', () => {
+  const f = fixture(), original = { ...f.identity, version: 1 as const, installation_id: '11111111-1111-4111-8111-111111111111',
+    data_dir: '/home/person/.crabot/data', core_id: 'a'.repeat(64), source_scope: 'user' as const }
+  const registry = { readInstallation: vi.fn(() => structuredClone(original)) }
+  readSetting.mockReturnValue({ policy: 'enabled', settings_revision: 2 })
+  const running = captureLinuxUserCorePolicy(1000, f.native, registry)
+  const read = () => readLinuxUserCoreSetting(1000, running, f.native, registry)
+  readSetting.mockReturnValue({ policy: 'disabled', settings_revision: 3 })
+  expect(read()).toEqual({ installation_id: original.installation_id, owner: '1000', settings_revision: 3,
+    desired_policy: 'disabled', running_policy: 'enabled' })
+  for (const revision of [1, 2]) {
+    readSetting.mockReturnValue({ policy: 'disabled', settings_revision: revision })
+    expect(read).toThrow()
+  }
+  readSetting.mockReturnValue({ policy: 'disabled', settings_revision: 3 })
+  original.installation_id = '22222222-2222-4222-8222-222222222222'
+  expect(read).toThrow()
+  expect(f.owner.release).toHaveBeenCalledTimes(5)
+})
 
 it.each(['valid', 'changed', 'wrong-user', 'invalid-setting', 'release-unknown'])('captures a %s personal setting only under the original lock', problem => {
   const f = fixture(), original = { ...f.identity, version: 1 as const, installation_id: '11111111-1111-4111-8111-111111111111',

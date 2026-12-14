@@ -11,6 +11,8 @@ import type { WorkerProcessIdentity } from 'crabot-shared'
 import type { ExecutionResourceBaseline, ExecutionResourceVector } from './execution-resource-types.js'
 import type { ExecutionControlContext } from './execution-control-dispatch.js'
 import type { ExecutionControlStatus } from './execution-control-types.js'
+import type { LinuxUserCorePolicy } from './execution-managed-core-types.js'
+import type { VerifiedUserSandboxSetting } from 'crabot-shared/dist/user-sandbox-setting.js'
 import type { ExecutionControlLimits } from './execution-control-server.js'
 import type { LinuxExecutionResourceHelperPolicy, OpenSandboxCreationBinding } from './execution-opensandbox-types.js'
 import { DurableExecutionResourceLedger } from './durable-execution-resource-ledger.js'
@@ -94,6 +96,7 @@ interface Dependencies {
   native: Native
   registry: { read(): ReadonlyArray<Account>; verifyAccount(account: Account): Pick<Account, 'uid' | 'gid' | 'user' | 'home'> }
   captureUserPolicy?: ConstructorParameters<typeof LinuxExecutionManagedCoreLauncher>[2]['captureUserPolicy']
+  readUserSetting?(uid: number, running: LinuxUserCorePolicy): VerifiedUserSandboxSetting
   network: {
     anchor: WorkerProcessIdentity
     backend(): { engine: WorkerProcessIdentity; server: WorkerProcessIdentity; uplink: WorkerProcessIdentity; uid: number; gid: number } | null
@@ -651,7 +654,20 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
         if (method === 'start_core' || method === 'stop_core') assertCurrentPoolBoot(uid)
         if (method === 'start_core' && pool) await verifyPreparedPoolAccount(uid)
       } })
-    const controlServer = new ExecutionControlServer(generation, authority, fd => d.native.inspectPeer(fd), new ExecutionControlDispatch(coordinator), c.wire.control)
+    const readSetting = c.deployment_mode === 'user' && !guest ? (context: ExecutionControlContext) => {
+      assertControlProtection()
+      const record = launchers.get(context.uid)?.snapshot()
+      if (!record || record.phase !== 'running' || record.uid !== context.uid || record.instance_id !== context.owner.instance_id
+        || record.birth?.controller.pid !== context.peer.parent || context.peer.owner !== String(record.uid)) {
+        throw new ExecutionControlError('STALE_INSTANCE')
+      }
+      if (!record.launch?.user_sandbox || !d.readUserSetting) throw new ExecutionControlError('NOT_READY')
+      const setting = d.readUserSetting(record.uid, record.launch.user_sandbox)
+      assertControlProtection()
+      return setting
+    } : undefined
+    const controlServer = new ExecutionControlServer(generation, authority, fd => d.native.inspectPeer(fd),
+      new ExecutionControlDispatch(coordinator, readSetting), c.wire.control)
     const startupServer = new ExecutionStartupServer(generation, startup, fd => {
       const peer = d.native.inspectPeer(fd)
       return guest && peer?.owner !== '0' ? null : peer

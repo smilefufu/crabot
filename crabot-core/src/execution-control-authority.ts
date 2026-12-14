@@ -23,6 +23,11 @@ const same = (left: WorkerProcessIdentity, right: WorkerProcessIdentity | null) 
   && left.pid === right.pid && left.parent === right.parent && left.owner === right.owner && left.started === right.started && left.executable === right.executable
 const hash = (text: string) => createHash('sha256').update(text).digest('hex')
 
+/** Names the observed process. Only the server's original managed birth can authorize it. */
+export function executionControlOwner(peer: WorkerProcessIdentity, dataDir: string, bootId: string): ExecutionResourceOwner {
+  return { instance_id: hash(peer.owner+'\0'+dataDir), runtime_id: hash(bootId+'\0'+peer.owner+'\0'+peer.pid+'\0'+peer.started) }
+}
+
 /** Native identity, administrator inventory and current managed birth; no employee JSON or frame claims. */
 export class ExecutionControlAuthority {
   constructor(private readonly native: ExecutionPeerInspector, private readonly accounts: () => ReadonlyArray<RegisteredExecutionAccount>,
@@ -43,9 +48,8 @@ export class ExecutionControlAuthority {
         || path.normalize(entries[0].data_dir) !== entries[0].data_dir || entries[0].data_dir === '/' || /[\0\r\n]/.test(entries[0].data_dir)) throw new Error('account')
       const args = this.native.inspectProcessArguments(peer.pid)
       if (args.length !== 2 || args[0] !== this.node || args[1] !== this.coreEntry || !same(peer,this.native.inspectProcess(peer.pid))) throw new Error('entry')
-      const instance_id = hash(peer.owner+'\0'+entries[0].data_dir)
-      if (this.verifyManaged(peer,instance_id) !== true || !same(peer,this.native.inspectProcess(peer.pid))) throw new Error('birth')
-      const owner = { instance_id, runtime_id: hash(this.bootId+'\0'+peer.owner+'\0'+peer.pid+'\0'+peer.started) }
+      const owner = executionControlOwner(peer, entries[0].data_dir, this.bootId)
+      if (this.verifyManaged(peer,owner.instance_id) !== true || !same(peer,this.native.inspectProcess(peer.pid))) throw new Error('birth')
       return Object.freeze({ uid, peer: Object.freeze({ ...peer }), owner: Object.freeze(owner) })
     } catch { throw new ExecutionControlError('UNAUTHORIZED') }
   }

@@ -61,6 +61,7 @@ export function parseExecutionControlRequest(value: unknown): ExecutionControlRe
   const base = ['version','id','generation','method']
   let fields: string[]
   switch (input.method) {
+    case 'read_user_sandbox_setting':
     case 'get_status': fields = []; break
     case 'create_domain': {
       const { version, id, generation, method, ...creation } = input

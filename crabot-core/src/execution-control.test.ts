@@ -36,6 +36,28 @@ function dispatchFixture() {
 }
 
 describe('restricted execution protocol',()=>{
+  it('reads only the original personal setting without work admission or a client-supplied identity', async () => {
+    const f = dispatchFixture(), request = { ...base, method: 'read_user_sandbox_setting' as const }
+    expect(parseExecutionControlRequest(request)).toEqual(request)
+    for (const extra of [{ uid: 62001 }, { data_dir: account.data_dir }, { desired_policy: 'disabled' }, { bearer: 'secret' }]) {
+      expect(() => parseExecutionControlRequest({ ...request, ...extra })).toThrow('INVALID_REQUEST')
+    }
+    await expect(f.dispatch.call(f.context, request)).rejects.toThrow('UNAUTHORIZED')
+    const setting = { installation_id: generation, owner: String(f.context.uid),
+      desired_policy: 'disabled' as const, running_policy: 'enabled' as const, settings_revision: 1 }
+    const read = vi.fn(() => setting)
+    const dispatch = new ExecutionControlDispatch(f.operations, read)
+    await expect(dispatch.call(f.context, request)).resolves.toEqual({ runtime: f.context.owner, setting })
+    expect(read).toHaveBeenCalledWith(f.context)
+    expect(f.operations.status).not.toHaveBeenCalled()
+    expect(f.operations.assertWorkAllowed).not.toHaveBeenCalled()
+    read.mockReturnValueOnce({ ...setting, owner: '62002' })
+    await expect(dispatch.call(f.context, request)).rejects.toThrow()
+    read.mockImplementationOnce(() => { f.expire(); return setting })
+    await expect(dispatch.call(f.context, request)).rejects.toThrow('STALE_INSTANCE')
+    expect(f.operations.create).not.toHaveBeenCalled()
+  })
+
   it('accepts only the documented methods and references',()=>{
     for(const input of [
       {method:'get_status'},{method:'create_domain',execution_id:'e',profile_id:'browser',workspace_id:'default'},

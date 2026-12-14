@@ -218,6 +218,7 @@ async function main(): Promise<void> {
     observeExecutionProtection: managedSystem ? () => require('../../scripts/lib/system-execution-control.mjs')
       .observeManagedSystemExecutionProtection(CRABOT_ROOT, managedSystem) : undefined,
     observeUserSandboxProtection: userSandbox?.observe,
+    createUserSandboxSettingAuthority: userSandbox?.createUserSandboxSettingAuthority,
   })
 
   // 优雅关闭

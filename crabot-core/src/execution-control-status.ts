@@ -1,7 +1,7 @@
 import { EXECUTION_CONTROL_REASON_CODES } from 'crabot-shared/dist/execution-protection-status.js'
 import type { ExecutionControlStatus } from './execution-control-types.js'
 
-export function isMacGuestWorkStatus(value: unknown): value is ExecutionControlStatus {
+export function isExecutionControlStatus(value: unknown): value is ExecutionControlStatus {
   if (!value || typeof value !== 'object' || Object.keys(value).sort().join(',') !== 'owner,reason_codes,state') return false
   const s = value as ExecutionControlStatus
   return !!s.owner && typeof s.owner === 'object' && Object.keys(s.owner).sort().join(',') === 'instance_id,runtime_id'

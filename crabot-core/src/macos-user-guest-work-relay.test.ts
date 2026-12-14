@@ -46,6 +46,12 @@ function setup(onRequest?: (r: ExecutionControlRequest, wire: ExecutionControlWi
     await host.open(), vm, () => true, limits, parseExecutionControlRequest, r => r.method === 'stop_domain')
   return { vm, original, current, requests, roots, open, host, client }
 }
+it('does not relay personal Linux setting requests into a Mac guest after verification', async () => {
+  const f = setup(), client = await f.client()
+  await client.call({ method: 'get_status' })
+  await expect(client.call({ method: 'read_user_sandbox_setting' })).rejects.toThrow()
+  expect(f.requests.map(r => r.method)).toEqual(['get_status'])
+})
 it('preserves the per-connection request ids and scope, substitutes only the original Root generation and closes channels independently', async () => {
   const f = setup(), left = await f.client(), right = await f.client()
   const status = { owner, state: 'ready', reason_codes: [] }

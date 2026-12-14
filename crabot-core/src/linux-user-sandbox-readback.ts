@@ -1,0 +1,73 @@
+import fs from 'node:fs'
+import { isDeepStrictEqual } from 'node:util'
+import { RuntimeRpcError } from 'crabot-shared'
+import type { GetLocalUserSandboxStatusResult } from 'crabot-shared/dist/execution-protection-status.js'
+import { isVerifiedUserSandboxSetting } from 'crabot-shared/dist/user-sandbox-setting.js'
+import { executionControlOwner } from './execution-control-authority.js'
+import { connectExecutionControl, type ExecutionControlClient } from './execution-control-client.js'
+import { controlUuid } from './execution-control-protocol.js'
+import { isExecutionControlStatus } from './execution-control-status.js'
+import type { ExecutionControlStatus } from './execution-control-types.js'
+import type { CreateUserSandboxSettingAuthority } from './user-sandbox-setting-channel.js'
+
+const unavailable = () => new RuntimeRpcError('NOT_READY', '无法核实本机个人沙盒设置，请检查原安装和启动服务后重试。')
+
+/** Only the Core running from the original Root-selected payload can query these facts. */
+export function linuxUserSandboxReadback(coreRoot: string, dataDir: string, version: string | null) {
+  const native = require('../../scripts/lib/process-identity.cjs')
+  const { assertSelectedCli } = require('../../scripts/lib/cli-location.cjs')
+  function current() {
+    const installation = assertSelectedCli(coreRoot), uid = process.getuid?.()
+    if (process.platform !== 'linux' || !uid || uid !== process.geteuid?.() || (process.env.CRABOT_PORT_OFFSET || '0') !== '0'
+      || installation?.root !== '/opt/crabot-user-sandbox' || installation.scope !== 'user'
+      || installation.coreRoot !== coreRoot || coreRoot !== installation.root + '/releases/' + installation.id) throw unavailable()
+    const peer = native.inspectProcess(process.pid)
+    const boot = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()
+    if (!peer || peer.pid !== process.pid || peer.owner !== String(uid) || !controlUuid(boot)) throw unavailable()
+    return executionControlOwner(peer, dataDir, boot)
+  }
+
+  async function query(includeStatus: boolean) {
+    let client: ExecutionControlClient | undefined
+    try {
+      const runtime = current()
+      client = await connectExecutionControl('/run/crabot-execution-control', native.inspectPeerCredentials,
+        { inFlight: 1, frameBytes: 8192, pendingBytes: 16392, requestMs: 2000 })
+      const result = await client.call({ method: 'read_user_sandbox_setting' })
+      if (!result || !('setting' in result) || Object.keys(result).sort().join(',') !== 'runtime,setting'
+        || !isDeepStrictEqual(result.runtime, runtime)) throw unavailable()
+      const { setting } = result
+      if (!isVerifiedUserSandboxSetting(setting) || !controlUuid(setting.installation_id)
+        || setting.owner !== String(process.getuid?.())) throw unavailable()
+      if (setting.settings_revision === 0 && (setting.running_policy !== 'enabled' || setting.desired_policy !== 'enabled')) throw unavailable()
+      let status: ExecutionControlStatus | undefined
+      if (includeStatus) {
+        const facts = await client.call({ method: 'get_status' })
+        if (!isExecutionControlStatus(facts) || !isDeepStrictEqual(facts.owner, runtime)) throw unavailable()
+        status = facts
+      }
+      if (!isDeepStrictEqual(current(), runtime)) throw unavailable()
+      return { setting, status }
+    } catch { throw unavailable() }
+    finally { client?.close() }
+  }
+
+  const createUserSandboxSettingAuthority: CreateUserSandboxSettingAuthority = () => ({
+    read: async () => (await query(false)).setting,
+    async confirmDisable() { throw unavailable() },
+    async save() { throw unavailable() },
+  })
+  async function observe(): Promise<NonNullable<GetLocalUserSandboxStatusResult>> {
+    const { setting, status } = await query(true)
+    if (!status) throw unavailable()
+    const { desired_policy, running_policy, settings_revision } = setting
+    // A qualified backend alone cannot turn this management-only Core into a work executor.
+    return {
+      deployment_mode: 'user', core_version: version, observed_at: new Date().toISOString(),
+      state: status.state === 'ready' ? 'not_ready' : status.state,
+      reason_codes: status.state === 'ready' ? ['PROFILE_UNQUALIFIED'] : status.reason_codes,
+      user_sandbox: { platform: 'linux', desired_policy, running_policy, settings_revision, owner_verification: 'unavailable' },
+    }
+  }
+  return { observe, createUserSandboxSettingAuthority }
+}

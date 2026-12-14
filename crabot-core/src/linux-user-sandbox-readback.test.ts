@@ -1,0 +1,68 @@
+import fs from 'node:fs'
+import { createHash } from 'node:crypto'
+import { afterEach, expect, it, vi } from 'vitest'
+import { unpreparedUserSandbox } from './user-sandbox-startup.js'
+
+const connect = vi.hoisted(() => vi.fn())
+vi.mock('./execution-control-client.js', () => ({ connectExecutionControl: connect }))
+afterEach(() => { vi.restoreAllMocks(); connect.mockReset() })
+
+function fixture() {
+  const data = '/home/test/data', id = 'a'.repeat(64), root = '/opt/crabot-user-sandbox'
+  const coreRoot = root + '/releases/' + id
+  const cli = require('../../scripts/lib/cli-location.cjs'), native = require('../../scripts/lib/process-identity.cjs')
+  vi.spyOn(process, 'platform', 'get').mockReturnValue('linux')
+  vi.spyOn(process, 'getuid').mockReturnValue(1000)
+  vi.spyOn(process, 'geteuid').mockReturnValue(1000)
+  const selected = vi.spyOn(cli, 'assertSelectedCli').mockReturnValue({ root, id, coreRoot, scope: 'user' })
+  vi.spyOn(cli, 'readCoreVersion').mockReturnValue('1.2.3')
+  const boot = 'abcd0000-0000-4000-8000-000000000001'
+  const peer = { pid: process.pid, parent: process.ppid, owner: '1000', started: 'start', executable: coreRoot + '/node' }
+  vi.spyOn(native, 'inspectProcess').mockReturnValue(peer)
+  const readFile = fs.readFileSync
+  vi.spyOn(fs, 'readFileSync').mockImplementation(((name: string, ...args: unknown[]) =>
+    name === '/proc/sys/kernel/random/boot_id' ? boot + '\n' : Reflect.apply(readFile, fs, [name, ...args])) as typeof fs.readFileSync)
+  const hash = (...parts: string[]) => createHash('sha256').update(parts.join('\0')).digest('hex')
+  const runtime = { instance_id: hash('1000', data), runtime_id: hash(boot, '1000', String(peer.pid), 'start') }
+  const setting = { installation_id: '11111111-1111-4111-8111-111111111111', owner: '1000', running_policy: 'enabled',
+    desired_policy: 'disabled', settings_revision: 3 }
+  const status = { owner: runtime, state: 'not_ready', reason_codes: ['BACKEND_UNAVAILABLE'] }
+  const call = vi.fn(async ({ method }) => method === 'read_user_sandbox_setting' ? { runtime, setting } : status)
+  const close = vi.fn()
+  connect.mockResolvedValue({ call, close })
+  const protection = unpreparedUserSandbox(coreRoot, data)!
+  return { protection, runtime, setting, status, call, close, selected }
+}
+
+const test = it.skipIf(process.platform === 'win32')
+test('shows the saved preference and running policy separately on a backend outage, without leaking identifiers', async () => {
+  const f = fixture()
+  expect(await f.protection.observe()).toEqual({ core_version: '1.2.3', deployment_mode: 'user', state: 'not_ready',
+    reason_codes: ['BACKEND_UNAVAILABLE'], observed_at: expect.any(String), user_sandbox: { platform: 'linux',
+      desired_policy: 'disabled', running_policy: 'enabled', settings_revision: 3, owner_verification: 'unavailable' } })
+  expect(f.close).toHaveBeenCalledTimes(1)
+  f.status.state = 'ready'; f.status.reason_codes = []
+  await expect(f.protection.assertReady()).rejects.toThrow()
+  await expect(f.protection.observe()).resolves.toMatchObject({ state: 'not_ready', reason_codes: ['PROFILE_UNQUALIFIED'] })
+  const authority = f.protection.createUserSandboxSettingAuthority!(() => Promise.resolve())
+  f.call.mockClear()
+  expect(await authority.read()).toEqual(f.setting)
+  expect(f.call.mock.calls).toEqual([[{ method: 'read_user_sandbox_setting' }]])
+  expect(f.close).toHaveBeenCalledTimes(3)
+})
+
+test.each(['uid', 'runtime', 'instance', 'reply', 'zero', 'unreachable', 'changed', 'status'])(
+  'refuses an unverified %s without guessing default enabled', async problem => {
+    const f = fixture()
+    if (problem === 'uid') f.setting.owner = '1001'
+    if (problem === 'runtime') f.runtime.runtime_id = '1'.repeat(64)
+    if (problem === 'instance') f.runtime.instance_id = 'f'.repeat(64)
+    if (problem === 'reply') Object.assign(f.setting, { other: 'private' })
+    if (problem === 'zero') f.setting.settings_revision = 0
+    if (problem === 'unreachable') f.call.mockRejectedValueOnce(new Error('private path'))
+    if (problem === 'changed') f.selected.mockImplementation(() => { throw new Error('private location') })
+    if (problem === 'status') f.status.owner = { ...f.runtime, runtime_id: 'b'.repeat(64) }
+    await expect(f.protection.observe()).rejects.toMatchObject({ code: 'NOT_READY', message: expect.not.stringContaining('private') })
+    expect(f.close).toHaveBeenCalledTimes(connect.mock.calls.length)
+  },
+)

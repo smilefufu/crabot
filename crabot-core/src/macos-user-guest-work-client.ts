@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util'
-import { isMacGuestWorkStatus } from './macos-user-guest-work-status.js'
+import { isExecutionControlStatus } from './execution-control-status.js'
 import type { MacUserGuestChannels } from './macos-user-guest-channels.js'
 import { createExecutionRpcSession, type ExecutionRpcLimits } from './execution-rpc-session.js'
 import { ExecutionControlError, parseExecutionControlRequest } from './execution-control-protocol.js'
@@ -15,7 +15,7 @@ export function macGuestWorkClient(channels: MacUserGuestChannels, vmId: string,
       parseExecutionControlRequest, request => ['create_domain','stop_domain','retire_domain','write_input'].includes(request.method))
     try {
       const status = await client.call({method:'get_status'})
-      if (!isMacGuestWorkStatus(status) || current() !== true || original && !isDeepStrictEqual(original,status.owner)) {
+      if (!isExecutionControlStatus(status) || current() !== true || original && !isDeepStrictEqual(original,status.owner)) {
         channels.close(); throw new ExecutionControlError('STALE_INSTANCE')
       }
       original ??= Object.freeze({...status.owner})

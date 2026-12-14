@@ -3,7 +3,7 @@ import { createConnection, type Socket } from 'node:net'
 import path from 'node:path'
 import type { Duplex } from 'node:stream'
 import { isDeepStrictEqual } from 'node:util'
-import { isMacGuestWorkStatus } from './macos-user-guest-work-status.js'
+import { isExecutionControlStatus } from './execution-control-status.js'
 import { readExecutionControlDescriptor } from './execution-control-listener.js'
 import { controlErrorCode, controlId, controlUuid, ExecutionControlError, parseExecutionControlRequest, validateExecutionOutput } from './execution-control-protocol.js'
 import type { ExecutionControlDescriptor, ExecutionControlRequest } from './execution-control-types.js'
@@ -48,7 +48,7 @@ function response(request: ExecutionControlRequest, value: unknown, acceptOwner:
   const result = value.result
   switch (request.method) {
     case 'get_status': {
-      if (!isMacGuestWorkStatus(result)) return failed()
+      if (!isExecutionControlStatus(result)) return failed()
       acceptOwner({ ...result.owner })
       return
     }
@@ -118,7 +118,7 @@ export class MacUserGuestWorkRelay {
     const host = new ExecutionControlWire(channel, this.limits.frameBytes, this.limits.pendingBytes, value => {
       current()
       const request = parseExecutionControlRequest(value)
-      if (request.generation !== this.vmId || request.id !== lastId + 1 || pending.size >= this.limits.inFlight
+      if (request.method === 'read_user_sandbox_setting' || request.generation !== this.vmId || request.id !== lastId + 1 || pending.size >= this.limits.inFlight
         || !verified && request.method !== 'get_status') return close()
       lastId = request.id
       pending.set(request.id, { request, timer: setTimeout(close, this.limits.requestMs) })

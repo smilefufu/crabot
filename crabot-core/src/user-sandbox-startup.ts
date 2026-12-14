@@ -1,4 +1,5 @@
 import { RuntimeRpcError } from 'crabot-shared'
+import { linuxUserSandboxReadback } from './linux-user-sandbox-readback.js'
 import type { ExecutionControlReasonCode, GetLocalUserSandboxStatusResult } from 'crabot-shared/dist/execution-protection-status.js'
 
 /** Installed user instances keep management available while no trusted backend has been prepared. */
@@ -36,7 +37,10 @@ export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
     : undefined
   let version: string | null = null
   try { version = readCoreVersion(coreRoot) } catch { /* The current version may be unavailable in diagnostics. */ }
+  const linux = platform === 'linux' && installation?.scope === 'user' && installation.root === '/opt/crabot-user-sandbox' && dataDir
+    ? linuxUserSandboxReadback(coreRoot, dataDir, version) : undefined
   return {
+    createUserSandboxSettingAuthority: linux?.createUserSandboxSettingAuthority,
     recoverOriginalVm: platform === 'darwin' && dataDir ? async () => {
       try {
         const { recoverMacUserVmForCore } = await import('./macos-user-vm-startup.js')
@@ -47,6 +51,7 @@ export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
       throw new RuntimeRpcError('SERVICE_UNAVAILABLE', '默认沙盒暂未就绪，请使用管理后台查看本机的修复说明。')
     },
     async observe(): Promise<NonNullable<GetLocalUserSandboxStatusResult>> {
+      if (linux) return linux.observe()
       return {
         deployment_mode: 'user', state: 'not_ready', reason_codes: windowsReasons ? [...windowsReasons] : [reason()],
         core_version: version, observed_at: new Date().toISOString(),

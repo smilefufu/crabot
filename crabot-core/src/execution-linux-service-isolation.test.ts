@@ -97,6 +97,57 @@ function fixture() {
 }
 
 describe.skipIf(process.platform === 'win32')('per-instance Core recovery isolation', () => {
+  it('refuses personal settings in system mode even when a reader is supplied', async () => {
+    const f = fixture(); f.configuration.deployment_mode = 'system'
+    const read = vi.fn()
+    f.dependencies.readUserSetting = read
+    const service = await f.open()
+    try {
+      const uid = f.accounts[0].uid
+      const peer = { pid: 201, parent: 200, owner: String(uid), started: 'current', executable: f.configuration.programs.node }
+      const owner = { instance_id: f.controls[0].instance_id, runtime_id: 'current' }
+      await expect(captured.dispatch!.call({ uid, peer, owner, connection_id: 'test', isCurrent: () => true },
+        { version: 1, generation: 'c0000000-0000-4000-8000-000000000001', id: 1, method: 'read_user_sandbox_setting' }))
+        .rejects.toHaveProperty('code', 'UNAUTHORIZED')
+      expect(read).not.toHaveBeenCalled()
+      f.unchanged()
+    } finally { await service.close() }
+  })
+
+  it('reads the original personal settings with outstanding work and no backend, never a sibling or an old parent', async () => {
+    const f = fixture(); f.configuration.deployment_mode = 'user'
+    for (const [i, a] of f.accounts.entries()) Object.assign(a, { port_offset: 0, registration_binding: String(i + 1).repeat(64) })
+    const slot = f.controls[0], uid = slot.account.uid, owner = String(uid)
+    const policy = { registration_binding: '1'.repeat(64), policy: 'enabled' as const, settings_revision: 0 }
+    const startup_id = 'd0000000-0000-4000-8000-000000000001', unit = 'crabot-core-' + startup_id.replaceAll('-', '') + '.service'
+    const controller = { pid: 200, parent: 1, owner, executable: f.configuration.programs.node, started: 'original' }
+    const birth = { uid, instance_id: slot.instance_id, startup_id, unit, controller, limits: slot.launch.limits,
+      identity: { ...slot.launch.parent_identity, cgroup_inode: '511' }, cgroup_path: slot.launch.parent.cgroup_path + '/' + unit }
+    fs.writeFileSync(f.file(0), JSON.stringify({ version: 1, uid, baseline_id: slot.baseline_id, instance_id: slot.instance_id,
+      phase: 'running', launch: { ...slot.launch, startup_id, unit, user_sandbox: policy }, birth }))
+    const setting = { owner, installation_id: '11111111-1111-4111-8111-111111111111',
+      desired_policy: 'disabled' as const, running_policy: 'enabled' as const, settings_revision: 1 }
+    const read = vi.fn(() => setting)
+    f.dependencies.readUserSetting = read
+    const service = await f.open()
+    try {
+      const runtime = { instance_id: slot.instance_id, runtime_id: 'current' }
+      const peer = { ...controller, pid: 201, parent: controller.pid }
+      const context = { uid, owner: runtime, peer, connection_id: 'connection', isCurrent: () => true }
+      const request = { version: 1 as const, generation: startup_id, id: 1, method: 'read_user_sandbox_setting' as const }
+      const dispatch = captured.dispatch!
+      await expect(dispatch.call(context, request)).resolves.toEqual({ runtime, setting })
+      expect(read).toHaveBeenCalledWith(uid, policy)
+      await expect(dispatch.call({ ...context, peer: { ...peer, parent: 300 } }, request)).rejects.toThrow()
+      await expect(dispatch.call({ ...context, owner: { ...runtime, instance_id: f.controls[1].instance_id } }, request)).rejects.toThrow()
+      await expect(dispatch.call({ ...context, uid: 62002 }, request)).rejects.toThrow()
+      expect(read).toHaveBeenCalledTimes(1)
+      expect(f.dependencies.checkPolicy).not.toHaveBeenCalled()
+      expect(f.dependencies.network.backend).not.toHaveBeenCalled()
+      f.unchanged()
+    } finally { await service.close() }
+  })
+
   it('keeps other personal runtime commitments charged and denies new work before the backend is touched', async () => {
     const f = fixture(); f.configuration.deployment_mode = 'user'
     for (const [i, a] of f.accounts.entries()) Object.assign(a, { port_offset: 0, registration_binding: String(i + 1).repeat(64) })
