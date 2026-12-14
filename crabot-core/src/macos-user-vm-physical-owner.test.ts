@@ -59,6 +59,41 @@ describe.skipIf(process.platform !== 'darwin')('macOS original VM reservations',
       expect(owner.read()).toEqual(before)
     } finally { reserve.mockRestore(); inspect.mockRestore() }
   })
+  it.each(['closed', 'changed', 'directory', 'empty', 'unlinked', 'write-only', 'group-writable', 'valid'] as const)('checks %s boot material before recording the reservation', async fault => {
+    const f = fixture(), initial = { ...f.prior, original: null, physical_outcome: null }
+    f.store(f.record, initial)
+    const owner = f.open(), boot = path.join(f.facility, 'qa-boot'), initrd = path.join(f.facility, 'qa-initrd')
+    fs.writeFileSync(boot, 'kernel', { mode: 0o600 })
+    fs.writeFileSync(initrd, fault === 'empty' ? '' : 'initrd', { mode: 0o600 })
+    if (fault === 'group-writable') fs.chmodSync(initrd, 0o620)
+    const fds: [number, number, number, number] = [fs.openSync(boot, 'r'), fs.openSync(fault === 'directory' ? f.facility : initrd, fault === 'write-only' ? 'a' : 'r'),
+      fs.openSync(f.disk, 'r+'), fs.openSync(f.terminal, 'r+')]
+    if (fault === 'unlinked') fs.unlinkSync(initrd)
+    const profile = { vm_id: randomUUID(), cpu_count: 1, memory_bytes: 1024 ** 3,
+      kernel_sha256: createHash('sha256').update('kernel').digest('hex'), initrd_sha256: createHash('sha256').update('initrd').digest('hex') }
+    const reserve = owner.reserve.bind(owner), stopBeforeSpawn = Error('test stopped before VMM spawn')
+    const observed = vi.spyOn(owner, 'reserve').mockImplementation((...args) => { reserve(...args); throw stopBeforeSpawn })
+    let closed = false
+    try {
+      const attempt = owner.launchQualified(profile, fds, async () => {
+        if (fault === 'closed' && !closed) { fs.closeSync(fds[0]); closed = true }
+        if (fault === 'changed') fs.writeFileSync(boot, 'edited')
+      })
+      if (fault === 'valid') {
+        await expect(attempt).rejects.toBe(stopBeforeSpawn)
+        expect(owner.read()).toMatchObject({ physical_outcome: 'held', original: { vm_id: profile.vm_id, native: null } })
+      } else {
+        const label = fault === 'closed' || fault === 'changed' ? 'Linux 内核' : '启动映像'
+        await expect(attempt).rejects.toMatchObject({ code: 'NOT_READY', message: expect.stringContaining(label) })
+        expect(observed).not.toHaveBeenCalled()
+        expect(owner.read()).toEqual(initial)
+      }
+    } finally {
+      observed.mockRestore()
+      for (const fd of closed ? fds.slice(1) : fds) fs.closeSync(fd)
+    }
+  })
+
   it('durably reserves the current Core and exact original files before allowing any native identity', () => {
     const f = fixture()
     f.store(f.record, { ...f.prior, original: null, physical_outcome: null })

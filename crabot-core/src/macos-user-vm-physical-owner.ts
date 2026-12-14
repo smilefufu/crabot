@@ -46,6 +46,26 @@ function pinned(fd: number, name: string, directory: boolean, privateOnly: boole
     || privateOnly && (stat.uid !== BigInt(uid()) || (stat.mode & 0o7777n) !== (directory ? 0o700n : 0o600n))) unavailable()
   return stat
 }
+// Descriptor numbers may be reused while the profile and signed VMM are being verified.
+function observeBootFile(fd: number, label: string): () => void {
+  const owner = BigInt(uid())
+  const stamp = () => {
+    try {
+      const file = fs.fstatSync(fd, { bigint: true })
+      if (file.isFile() && file.nlink === 1n && (file.uid === 0n || file.uid === owner) && !(file.mode & 0o022n)
+        && file.size > 0n && file.size <= 512n * 1024n * 1024n) return [file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs]
+    } catch { /* No original stat for a closed descriptor. */ }
+    return null
+  }
+  const original = stamp()
+  return () => {
+    try {
+      // Native independently requires O_RDONLY and verifies the full sealed digest before configuring the guest.
+      if (original && isDeepStrictEqual(original, stamp()) && fs.readSync(fd, Buffer.alloc(1), 0, 1, 0) === 1) return
+    } catch { /* A write-only or closed descriptor cannot supply the guest. */ }
+    throw new RuntimeRpcError('NOT_READY', '本次私有虚拟机的' + label + '文件已变化、无法读取或不符合发行要求。请使用原安装包修复执行保护后，在管理后台重试。')
+  }
+}
 function terminalSnapshot(fd: number, name: string) {
   const inspect = () => pinned(fd, name, false, true), before = inspect()
   if (before.size > 8192n) unavailable()
@@ -227,10 +247,13 @@ export class MacUserVmPhysicalOwner {
   /** Local qualified owner only. The caller holds its four original descriptors until confirmed physical exit. */
   async launchQualified(profile: PhysicalProfile, materials: readonly [number, number, number, number], requireProfile: () => Promise<void>) {
     const plan = { ...profile }, fds: [number, number, number, number] = [...materials]
-    if (new Set(fds).size !== 4 || fds.some(fd => !Number.isSafeInteger(fd) || fd <= 2) || await requireProfile() !== undefined) unavailable()
+    if (new Set(fds).size !== 4 || fds.some(fd => !Number.isSafeInteger(fd) || fd <= 2)) unavailable()
+    const bootFiles = [observeBootFile(fds[0], 'Linux 内核'), observeBootFile(fds[1], '启动映像（initrd）')]
+    if (await requireProfile() !== undefined) unavailable()
     const { verifyMacUserVmProgram } = require('../../scripts/lib/macos-vm-release.cjs')
     const { sha256 } = await verifyMacUserVmProgram(this.selected.coreRoot)
     if (await requireProfile() !== undefined) unavailable()
+    for (const check of bootFiles) check()
     const original = this.reserve(plan, fds[2], fds[3], sha256), { disk, terminal } = original
     const currentOriginal = () => {
       const prior = this.read()
@@ -246,6 +269,7 @@ export class MacUserVmPhysicalOwner {
     const carrier = createMacUserSandboxVmCarrier(this.selected.coreRoot, {
       assertOwner: () => this.assertOwner(), requireCurrent: async () => {
         if (await requireProfile() !== undefined || currentOriginal().physical_outcome !== 'held') unavailable()
+        for (const check of bootFiles) check()
       },
       bindOriginal: binding => this.bindOriginal(binding), confirmTerminalDirectory: binding => this.confirmTerminalDirectory(binding),
       commitPhysicalOutcome: (binding, outcome) => {
