@@ -61,21 +61,25 @@ const repairs: Record<ExecutionControlReasonCode, { title: string; summary: stri
 }
 
 const unknownRepair = '还无法确定原因。请系统管理员检查服务器上的执行保护状态。'
+const unknownUserRepair = '本次核验没有取得具体原因。请重新核验，若仍无法确定，可复制诊断详情给管理员。'
 const userPlatform = { linux: 'Linux', darwin: 'macOS', win32: 'Windows' }
 const userBackendRepair = {
   linux: '检查本机是否已完成沙盒安装及资源控制授权。',
   darwin: '检查本机是否支持虚拟化，以及随包的 Linux 虚拟机是否准备完成。',
   win32: '检查当前 Windows 版本与安装包是否支持所需的沙盒。',
 }
-const userRepairs: Record<ExecutionControlReasonCode, string> = {
+const userRepairs: Record<Exclude<ExecutionControlReasonCode, 'BACKEND_UNAVAILABLE'>, string> = {
   CONTROL_UNVERIFIED: '检查 Crabot 当前安装的启动组件和系统授权。',
-  BACKEND_UNAVAILABLE: '检查沙盒是否已经准备并能启动。',
   PROFILE_UNQUALIFIED: '使用与当前操作系统版本和处理器架构匹配的完整 Crabot 安装包。',
   RESOURCE_UNVERIFIED: '检查本实例是否已取得所需的 CPU、内存和进程资源控制权限。',
   CAPACITY_EXHAUSTED: '等待正在使用沙盒的任务结束，再核验可用额度。',
   PRIOR_RUNTIME_UNSETTLED: '检查上一次运行留下的任务是否已退出，保留任务目录和成果。',
   STORAGE_UNAVAILABLE: '检查本实例的数据目录是否可访问，以及磁盘是否有可用空间。',
   OWNER_UNVERIFIED: '用安装 Crabot 的本机账号打开管理后台并重新核验。',
+}
+
+function userRepair(code: ExecutionControlReasonCode, platform: keyof typeof userPlatform): string {
+  return code === 'BACKEND_UNAVAILABLE' ? userBackendRepair[platform] : userRepairs[code]
 }
 
 function settingFailureMessage(error: unknown): string {
@@ -136,9 +140,11 @@ export function ExecutionProtectionCard() {
       '下次启动策略  ' + (user.desired_policy === 'enabled' ? '要求沙盒' : '关闭沙盒'),
       '设置修订  ' + user.settings_revision,
     ] : []),
-    ...reasons.map(code => code + '  ' + (user ? userRepairs[code] : repairs[code].title + '\n' + repairs[code].action)),
+    ...reasons.map(code => code + '  ' + (user ? userRepair(code, user.platform) : repairs[code].title + '\n' + repairs[code].action)),
+    ...(user?.platform === 'win32' && reasons.includes('BACKEND_UNAVAILABLE')
+      ? ['在本人电脑的「事件查看器 → Windows 日志 → 应用程序」中，按任务失败时间查找 Application Error 或 Windows Error Reporting。如有对应记录，可记下故障模块名和异常代码。'] : []),
     ...(state === 'unknown' && reasons.length === 0
-      ? [user ? userBackendRepair[user.platform] : '用服务器当前发行的 crabot system status 核对实际状态。'] : []),
+      ? [user ? unknownUserRepair : '用服务器当前发行的 crabot system status 核对实际状态。'] : []),
   ].join('\n') : ''
 
   const copy = async () => {
@@ -210,17 +216,16 @@ export function ExecutionProtectionCard() {
       </>}
       {needsRepair && <>
         {state === 'not_ready' && <p className="settings-card__hint">当前无法启动需要沙盒的新任务。</p>}
-        {user && <p className="settings-card__hint">{userBackendRepair[user.platform]}</p>}
         {reasons.length ? (
           <ul>
             {reasons.map(code => (
               <li key={code}>
-                <strong>{repairs[code].title}</strong>
-                <p>{user ? userRepairs[code] : repairs[code].summary}</p>
+                <strong>{user && code === 'BACKEND_UNAVAILABLE' ? '本机沙盒暂不可用' : repairs[code].title}</strong>
+                <p>{user ? userRepair(code, user.platform) : repairs[code].summary}</p>
               </li>
             ))}
           </ul>
-        ) : !user && <p className="settings-card__hint">{status ? unknownRepair : '请重新连接管理后台，然后点「重新核验」查看本实例的执行保护状态。'}</p>}
+        ) : <p className="settings-card__hint">{user ? unknownUserRepair : status ? unknownRepair : '请重新连接管理后台，然后点「重新核验」查看本实例的执行保护状态。'}</p>}
         <p className="settings-card__hint">处理后点「重新核验」，确认显示「基础执行保护已就绪」。</p>
       </>}
       {status && <details>

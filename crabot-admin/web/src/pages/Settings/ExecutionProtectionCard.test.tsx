@@ -108,6 +108,24 @@ it('gives the installation owner a platform-specific repair while the default pr
   expect(await screen.findByText('检查当前 Windows 版本与安装包是否支持所需的沙盒。')).toBeVisible()
   expect(screen.getByText('当前无法启动需要沙盒的新任务。')).toBeVisible()
   expect(screen.queryByText(/请系统管理员检查共享沙盒服务/)).toBeNull()
+  fireEvent.click(screen.getByText('诊断详情'))
+  expect(screen.getByText(/事件查看器 → Windows 日志 → 应用程序/)).toHaveTextContent(/故障模块名.*异常代码/)
+  expect(screen.queryByText(/0xC0000142/i)).toBeNull()
+})
+
+it.each([
+  { state: 'not_ready', reasons: ['CAPACITY_EXHAUSTED'], expected: '等待正在使用沙盒的任务结束，再核验可用额度。' },
+  { state: 'not_ready', reasons: ['PRIOR_RUNTIME_UNSETTLED'], expected: '检查上一次运行留下的任务是否已退出，保留任务目录和成果。' },
+  { state: 'unknown', reasons: [], expected: '本次核验没有取得具体原因。请重新核验，若仍无法确定，可复制诊断详情给管理员。' },
+])('only shows the relevant next step for a personal installation with $state and $reasons', async ({ state, reasons, expected }) => {
+  request.mockResolvedValue({ ...status, deployment_mode: 'user', state, reason_codes: reasons,
+    user_sandbox: { platform: 'win32', desired_policy: 'enabled', running_policy: 'enabled', settings_revision: 0, owner_verification: 'unavailable' },
+  })
+  render(<ExecutionProtectionCard />)
+  expect(await screen.findByText(expected)).toBeVisible()
+  expect(screen.queryByText(/检查当前 Windows 版本/)).toBeNull()
+  expect(screen.queryByText(/事件查看器/)).toBeNull()
+  expect(request).toHaveBeenCalledOnce()
 })
 
 it('refuses a mixed system and user preference report', async () => {
