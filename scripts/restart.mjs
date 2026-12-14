@@ -55,7 +55,8 @@ async function main() {
     process.on('exit', () => releaseCliLock(cliLockPath))
 
     const preflight = personal ? await acquireCliLock(DATA_DIR, 'restart-preflight') : undefined
-    try { await preflightRestart(CRABOT_HOME, DATA_DIR) } finally { releaseCliLock(preflight) }
+    try { await preflightRestart(CRABOT_HOME, DATA_DIR, { linuxUserBase: Boolean(personal) }) }
+    finally { releaseCliLock(preflight) }
     console.log('[restart] stop')
     node(['stop'], cliLockPath)
     console.log('[restart] start -d')

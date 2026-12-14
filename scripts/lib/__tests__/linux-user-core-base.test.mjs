@@ -4,8 +4,10 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { tmpdir } from 'node:os'
 import * as release from '../core-release.mjs'
+import product from '../product-runtime.cjs'
+import { preflightRestart } from '../../upgrade-lib/preflight.mjs'
 
-async function fixture(t, links = []) {
+async function fixture(t, links = [], extra = {}) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), 'crabot-user-base-')))
   t.after(() => fs.rm(root, { recursive: true, force: true }))
   for (const [name, content] of Object.entries({
@@ -13,6 +15,7 @@ async function fixture(t, links = []) {
     'cli.mjs': '// fixed CLI', 'core/main.js': '// management Core',
     '.product-runtime/node/bin/node': 'fixed runtime',
     '.execution-runtime/bin/engine': 'fixed backend', '.execution-images/work.tar': 'fixed image',
+    ...extra,
   })) {
     await fs.mkdir(path.dirname(path.join(root, name)), { recursive: true })
     await fs.writeFile(path.join(root, name), content)
@@ -23,6 +26,30 @@ async function fixture(t, links = []) {
   return root
 }
 const integrity = { code: 'CRABOT_CORE_INTEGRITY' }
+
+test('only managed personal restart can preflight with missing sandbox material', { skip: process.platform === 'win32' }, async t => {
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')
+  Object.defineProperty(process, 'platform', { value: 'linux' })
+  t.after(() => Object.defineProperty(process, 'platform', platform))
+  t.mock.method(product, 'loadProductRuntime', () => ({}))
+  const root = await fixture(t, [], {
+    'crabot-core/dist/main.js': 'core', 'crabot-core/dist/orphan-recovery-preflight.js': 'preflight',
+    'crabot-admin/dist/main.js': 'admin', 'crabot-agent/dist/main.js': 'agent',
+    'scripts/prepare-shared-requests.mjs': 'prepare', 'scripts/check-release.mjs': 'check',
+  })
+  const data = await fs.mkdtemp(path.join(tmpdir(), 'crabot-restart-data-'))
+  t.after(() => fs.rm(data, { recursive: true, force: true }))
+  const original = await preflightRestart(root, data)
+  const managed = () => preflightRestart(root, data, { linuxUserBase: true })
+  await fs.unlink(path.join(root, '.execution-images/work.tar'))
+  await assert.rejects(preflightRestart(root, data), integrity)
+  assert.deepEqual(await managed(), original)
+  await fs.writeFile(path.join(root, 'crabot-core/dist/main.js'), 'bad!')
+  await assert.rejects(managed(), integrity)
+  await fs.unlink(path.join(root, 'scripts/check-release.mjs'))
+  await assert.rejects(managed(), integrity)
+  assert.deepEqual(await fs.readdir(data), [])
+})
 
 test('Linux personal base keeps the original full release identity after backend-only damage', async t => {
   const root = await fixture(t)
