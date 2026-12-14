@@ -499,7 +499,7 @@ main() {
     else
       download_release "$platform"
       if [ -f "$CRABOT_RELEASE_ROOT/core-release.json" ]; then bundled_source="$CRABOT_RELEASE_ROOT"
-      elif [ -e "$CRABOT_RELEASE_ROOT/.product-runtime" ] || [ -e "$CRABOT_RELEASE_ROOT/product-runtime.json" ]; then
+      elif [ -e "$CRABOT_RELEASE_ROOT/.product-runtime" ] || [ -e "$CRABOT_RELEASE_ROOT/product-runtime.json" ] || [ -e "$CRABOT_RELEASE_ROOT/core-files.json" ]; then
         error "Bundled release metadata is missing; original installation preserved."; return 1
       fi
     fi

@@ -398,7 +398,8 @@ if (-not $FromSource) {
         if (Test-Path -LiteralPath (Join-Path $downloadedRelease.Root 'core-release.json') -PathType Leaf) {
             $bundledSource = $downloadedRelease.Root
         } elseif ((Test-Path -LiteralPath (Join-Path $downloadedRelease.Root '.product-runtime')) -or
-                  (Test-Path -LiteralPath (Join-Path $downloadedRelease.Root 'product-runtime.json'))) {
+                  (Test-Path -LiteralPath (Join-Path $downloadedRelease.Root 'product-runtime.json')) -or
+                  (Test-Path -LiteralPath (Join-Path $downloadedRelease.Root 'core-files.json'))) {
             throw 'Bundled release metadata is missing; original installation preserved.'
         }
     }

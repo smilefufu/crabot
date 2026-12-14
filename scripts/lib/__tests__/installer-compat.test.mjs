@@ -326,13 +326,17 @@ test('bundled PATH setup preserves a broken custom link and rejects a shared wri
 
 
 test('remote complete releases use bundled Node before host setup and reject broken payloads', unix, t => {
-  for (const mode of ['complete', 'missing-metadata', 'bad-checksum']) {
+  for (const mode of ['complete', 'missing-metadata', 'index-only', 'bad-checksum']) {
     const home = fixture(t), payload = join(home, 'payload'), archive = join(home, 'release.tar.gz')
-    mkdirSync(join(payload, '.product-runtime/node/bin'), { recursive: true })
-    copyFileSync(process.execPath, join(payload, '.product-runtime/node/bin/node'), constants.COPYFILE_FICLONE)
-    chmodSync(join(payload, '.product-runtime/node/bin/node'), 0o755)
-    if (mode !== 'missing-metadata') writeFileSync(join(payload, 'core-release.json'), '{}')
-    mkdirSync(join(payload, 'scripts'))
+    mkdirSync(join(payload, 'scripts'), { recursive: true })
+    if (mode === 'index-only') {
+      writeFileSync(join(payload, 'core-files.json'), '{}')
+    } else {
+      mkdirSync(join(payload, '.product-runtime/node/bin'), { recursive: true })
+      copyFileSync(process.execPath, join(payload, '.product-runtime/node/bin/node'), constants.COPYFILE_FICLONE)
+      chmodSync(join(payload, '.product-runtime/node/bin/node'), 0o755)
+      if (mode !== 'missing-metadata') writeFileSync(join(payload, 'core-release.json'), '{}')
+    }
     writeFileSync(join(payload, 'scripts/install-core.mjs'), "if(!process.argv.includes('--scope=user')||!process.argv.includes('--expected-version=fixture')||!process.argv.some(v=>v.startsWith('--install-root=')))process.exit(98);console.log('BUNDLED_INSTALL_ENTRY');process.exit(47)")
     const packed = spawnSync('tar', ['-czf', archive, '-C', home, 'payload'], { encoding: 'utf8' })
     assert.equal(packed.status, 0, packed.stderr)
@@ -353,7 +357,7 @@ test('remote complete releases use bundled Node before host setup and reject bro
     if (mode === 'complete') assert.match(output, /BUNDLED_INSTALL_ENTRY/)
     else {
       assert.doesNotMatch(output, /BUNDLED_INSTALL_ENTRY/)
-      assert.match(output, mode === 'missing-metadata' ? /metadata is missing/ : /Checksum verification failed/)
+      assert.match(output, mode === 'bad-checksum' ? /Checksum verification failed/ : /metadata is missing/)
     }
     assert.equal(existsSync(join(home, 'installed')), false)
     assert.deepEqual(readdirSync(home).filter(name => name.startsWith('crabot-install.')), [])
