@@ -1,0 +1,208 @@
+import { RuntimeRpcError } from 'crabot-shared'
+import { parsePersonalExternalWorkerRequest, parsePersonalExternalWorkerResult } from 'crabot-shared/dist/personal-external-worker.js'
+import type {
+  PersonalExternalWorkerRequest, PersonalExternalWorkerResult, PersonalInputResult, WorkerContractState, WorkerTerminalView,
+} from 'crabot-shared/dist/personal-external-worker.js'
+import type { UserExternalWorkerControl } from './user-external-worker-control.js'
+import type { UserExternalWorkerPresence, UserExternalWorkerPresenceOwner } from './user-external-worker-presence.js'
+
+type Open = Extract<PersonalExternalWorkerRequest, { operation: 'open' }>
+type Verify = () => Promise<void>
+
+/** Every native operation uses the original bounded handle. Input checks its ordinary input surface at the actual write. */
+export interface PersonalExternalWorkerNativeSession {
+  readonly session_ref: string
+  readonly initial_input?: PersonalInputResult
+  inputIfOrdinary(text: string, verify: Verify, signal: AbortSignal): Promise<PersonalInputResult>
+  observe(verify: Verify, signal: AbortSignal): Promise<{ state: WorkerContractState; terminal: WorkerTerminalView }>
+  interrupt(verify: Verify, signal: AbortSignal): Promise<void>
+  close(): Promise<void>
+}
+
+/** Created by the fixed installation after looking up the original task and permissions. Claims consume the original receipt once. */
+export interface PersonalExternalWorkerOrigin {
+  verify(signal: AbortSignal): Promise<void>
+  claimOpen(signal: AbortSignal): Promise<void>
+  claimInput(deliveryId: string, text: string, signal: AbortSignal): Promise<void>
+  launch(presence: Readonly<UserExternalWorkerPresence>, verify: Verify, signal: AbortSignal): Promise<PersonalExternalWorkerNativeSession>
+}
+
+interface Session {
+  id: string
+  owner: object
+  presence: Readonly<UserExternalWorkerPresence>
+  origin: PersonalExternalWorkerOrigin
+  abort: AbortController
+  inFlight: boolean
+  dispatchAttempted: boolean
+  stopAttempted: boolean
+  native?: PersonalExternalWorkerNativeSession
+  cleanup?: Promise<void>
+}
+
+const denied = () => new RuntimeRpcError('FORBIDDEN', '个人外部 Worker 请求与原 Agent、执行代或业务授权不符。')
+const unavailable = () => new RuntimeRpcError('NOT_READY', '外部 Worker 暂时无法执行此操作，请查看原任务和执行保护状态。')
+const unknown = () => new RuntimeRpcError('OUTCOME_UNKNOWN', '尚未核实原外部 Worker 的操作或退出结果，请从原任务查看状态。')
+const full = () => new RuntimeRpcError('CAPACITY_WAIT', '本实例已有三个外部 Worker 在准备、运行或等待核实退出。')
+function preflightError(error: unknown) {
+  if (error instanceof RuntimeRpcError) return error
+  const code = (error as { code?: string } | null)?.code
+  if (code === 'FORBIDDEN' || code === 'UNAUTHORIZED') return denied()
+  if (code === 'CAPACITY_WAIT') return full()
+  return code === 'OUTCOME_UNKNOWN' ? unknown() : unavailable()
+}
+
+/** Lives with the qualified installation's private writer and native facility. No platform is inferred from this implementation. */
+export class UserExternalWorkerExecutionOwner implements UserExternalWorkerControl {
+  private readonly sessions = new Map<string, Session>()
+  private readonly preparing = new Map<AbortController, object>()
+  private readonly revoked = new WeakSet<object>()
+  private draining = false
+
+  constructor(private readonly presences: UserExternalWorkerPresenceOwner,
+    private readonly resolveOpen: (request: Open, signal: AbortSignal) => Promise<PersonalExternalWorkerOrigin>) {}
+
+  async call(owner: object, input: PersonalExternalWorkerRequest, current: () => void, workAllowed: () => void,
+    sessionId: string): Promise<PersonalExternalWorkerResult> {
+    const original = () => {
+      current()
+      if (this.draining || this.revoked.has(owner)) throw denied()
+    }
+    original()
+    const request = parsePersonalExternalWorkerRequest(input)
+    if (request.operation === 'open') return this.open(owner, sessionId, request, original, workAllowed)
+    const entry = this.sessions.get(request.session_id)
+    if (!entry || entry.owner !== owner || sessionId !== entry.id) throw denied()
+    if (request.operation === 'close') {
+      await this.retire(entry)
+      original()
+      return { stopped: true }
+    }
+    if (entry.abort.signal.aborted || !entry.native || entry.inFlight) throw unavailable()
+    const native = entry.native, signal = entry.abort.signal
+    const { check, verify } = this.guard(entry.origin, signal, original, request.operation === 'input' ? workAllowed : undefined)
+    let effect = false
+    entry.inFlight = true
+    try {
+      await verify()
+      check()
+      let result: PersonalExternalWorkerResult
+      if (request.operation === 'input') {
+        await entry.origin.claimInput(request.delivery_id, request.text, signal)
+        await verify()
+        check()
+        effect = true
+        result = { input: await native.inputIfOrdinary(request.text, verify, signal) }
+      } else if (request.operation === 'interrupt') {
+        effect = true
+        await native.interrupt(verify, signal)
+        result = { acknowledged: true }
+      } else {
+        result = await native.observe(verify, signal)
+      }
+      await verify()
+      check()
+      return parsePersonalExternalWorkerResult(request, result)
+    } catch (error) {
+      throw effect ? unknown() : preflightError(error)
+    } finally {
+      entry.inFlight = false
+      if (signal.aborted) void this.retire(entry).catch(() => {})
+    }
+  }
+
+  revokeOwner(owner: object): void {
+    this.revoked.add(owner)
+    for (const [pending, original] of this.preparing) if (original === owner) pending.abort()
+    const entries = [...this.sessions.values()].filter(entry => entry.owner === owner)
+    for (const entry of entries) entry.abort.abort()
+    void this.retireAll(entries)
+  }
+
+  async drain(): Promise<void> {
+    this.draining = true
+    for (const pending of this.preparing.keys()) pending.abort()
+    const entries = [...this.sessions.values()]
+    for (const entry of entries) entry.abort.abort()
+    await this.retireAll(entries)
+  }
+
+  private guard(origin: PersonalExternalWorkerOrigin, signal: AbortSignal, current: () => void, workAllowed?: () => void) {
+    const check = () => {
+      current()
+      if (signal.aborted) throw denied()
+      workAllowed?.()
+    }
+    return { check, verify: async () => { check();await origin.verify(signal);check() } }
+  }
+
+  private async open(owner: object, id: string, request: Open, current: () => void, workAllowed: () => void): Promise<PersonalExternalWorkerResult> {
+    workAllowed()
+    if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id) || this.sessions.has(id)) throw denied()
+    if (this.presences.list().length + this.preparing.size >= 3) throw full()
+    const abort = new AbortController(), signal = abort.signal
+    this.preparing.set(abort, owner)
+    let entry: Session | undefined
+    try {
+      const origin = await this.resolveOpen(request, signal)
+      const { check, verify } = this.guard(origin, signal, current, workAllowed)
+      await verify()
+      check()
+      if (this.sessions.has(id)) throw denied()
+      const { worker_id, incarnation_id, impl } = request
+      const presence = this.presences.reserve({ worker_id, incarnation_id, impl })
+      this.preparing.delete(abort)
+      entry = { id, owner, presence, origin, abort, inFlight: true, dispatchAttempted: false, stopAttempted: false }
+      this.sessions.set(id, entry)
+      await origin.claimOpen(signal)
+      await verify()
+      check()
+      // A failed persistent mark can already have reached disk. Never cancel a possibly dispatched entry.
+      entry.dispatchAttempted = true
+      this.presences.markDispatching(presence.presence_id)
+      check()
+      entry.native = await origin.launch(Object.freeze({ ...presence, phase: 'dispatching' }), verify, signal)
+      await verify()
+      check()
+      const result = { session_id: id, session_ref: entry.native.session_ref,
+        ...(entry.native.initial_input === undefined ? {} : { initial_input: entry.native.initial_input }) }
+      return parsePersonalExternalWorkerResult(request, result)
+    } catch (error) {
+      abort.abort()
+      if (entry) {
+        entry.inFlight = false
+        try { await this.retire(entry) } catch { throw unknown() }
+      }
+      throw entry?.dispatchAttempted ? unknown() : preflightError(error)
+    } finally {
+      this.preparing.delete(abort)
+      if (entry) entry.inFlight = false
+    }
+  }
+
+  private async retireAll(entries: Session[]): Promise<void> {
+    // The installation has at most three entries and a single durable writer for exit settlement.
+    for (const entry of entries) {
+      try { await this.retire(entry) } catch { /* The original record still occupies its slot. */ }
+    }
+  }
+
+  private retire(entry: Session): Promise<void> {
+    entry.abort.abort()
+    if (entry.inFlight) return Promise.reject(unknown())
+    if (entry.cleanup) return entry.cleanup
+    entry.cleanup = Promise.resolve().then(async () => {
+      if (!entry.dispatchAttempted) {
+        this.presences.cancelPrepared(entry.presence.presence_id)
+      } else {
+        if (entry.native && !entry.stopAttempted) {
+          entry.stopAttempted = true
+          try { await entry.native.close() } catch { /* Only the native exit proof can settle this presence. */ }
+        }
+        await this.presences.settleExited(entry.presence.presence_id, new AbortController().signal)
+      }
+      if (this.sessions.get(entry.id) === entry) this.sessions.delete(entry.id)
+    }).catch(() => { throw unknown() }).finally(() => { entry.cleanup = undefined })
+    return entry.cleanup
+  }
+}
