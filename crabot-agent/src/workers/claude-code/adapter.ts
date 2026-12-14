@@ -1,4 +1,4 @@
-import { workspaceHistoryFor, nativeHistorySource, readNativeHistoryText, nativeHistoryDirectory, type NativeHistorySource, type WorkspaceHistoryReader } from '../relocated-native-history.js'
+import { workspaceHistoryFor, nativeHistorySource, readNativeHistoryText, nativeHistoryDirectory, type NativeHistorySource, type OriginalNativeHistoryReader, type WorkspaceHistoryReader } from '../relocated-native-history.js'
 import type { WorkspaceRelocationIncarnation } from 'crabot-shared'
 import { captureMetadataNativeProcesses } from '../cold-native-processes.js'
 import { captureHeadlessNativeProcesses } from '../headless-native-processes.js'
@@ -359,6 +359,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
     private readonly deps: {
       readonly dataDir: string
       readonly readWorkspaceHistory?: WorkspaceHistoryReader
+      readonly readOriginalNativeHistory?: OriginalNativeHistoryReader
       readonly claudeBin?: string
       readonly tmux?: TmuxDriver
       /** cc trace 文件根目录,默认 ~/.claude/projects;detect() 的 activated 检查也复用它
@@ -1631,6 +1632,11 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
     return { events, nextCursor: { offset: consumed } }
   }
 
+  private nativeHistoryForRead(h: IncarnationHandle) {
+    const original = externalExecutionRestriction(this.implId) ? this.deps.readOriginalNativeHistory ?? null : undefined
+    return nativeHistorySource(h, this.deps.readWorkspaceHistory, () => this.readMetaFile(join(this.deps.dataDir, h.worker_id), h.seq), original)
+  }
+
   private async readTraceWindow(
     h: IncarnationHandle,
     cursor?: TraceCursor,
@@ -1639,7 +1645,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
     // 里(meta.json 不落它)，进程重启后无法重建路径。现在从 meta 里的 workspace_root 字段
     // (本轮新增持久化)重建它,readTrace 因此也能在
     // 无常驻 runtime 时工作,不再是"只能对本进程内常驻的化身调用"。
-    const historical = await nativeHistorySource(h, this.deps.readWorkspaceHistory, () => this.readMetaFile(join(this.deps.dataDir, h.worker_id), h.seq))
+    const historical = await this.nativeHistoryForRead(h)
     let filePath: string
     if (historical) {
       filePath = join(this.claudeProjectsDir, projectSlug(historical.history.before_root), `${h.session_ref}.jsonl`)
@@ -1692,7 +1698,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
   }
 
   private async readSubagentRecords(h: IncarnationHandle): Promise<ReadonlyArray<ClaudeSubagentRecord>> {
-    const historical = await nativeHistorySource(h, this.deps.readWorkspaceHistory, () => this.readMetaFile(join(this.deps.dataDir, h.worker_id), h.seq))
+    const historical = await this.nativeHistoryForRead(h)
     let childrenDir: string
     if (historical) {
       childrenDir = join(this.claudeProjectsDir, projectSlug(historical.history.before_root), h.session_ref, 'subagents')
