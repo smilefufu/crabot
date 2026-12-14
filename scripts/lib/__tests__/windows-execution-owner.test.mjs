@@ -49,7 +49,10 @@ function fixture(overrides = {}, options = {}) {
     directory: 'C:\\Control', requireCurrent() { if (!current) throw new Error('owner changed') } }
   const owner = createWindowsMxcExecutionOwner({memory_bytes:10485760,pids:options.pids ?? 3,cpu_rate:1250},
     async reference => { assert.equal(reference, 'bound work'); await options.beforeResolve?.(); return launch },
-    {native, digest: async path => allowHash ? (path === launch.executable.path ? 'a' : 'b').repeat(64) : 'f'.repeat(64)})
+    {native, digest: async path => {
+      await options.beforeDigest?.(path)
+      return allowHash ? (path === launch.executable.path ? 'a' : 'b').repeat(64) : 'f'.repeat(64)
+    }})
   return {owner,calls,launch,admitted,phase: p => {status=p},stale:()=>{current=false},badHash:()=>{allowHash=false}}
 }
 
@@ -216,4 +219,54 @@ test('unconfirmed setup failure retains an admission until the same original job
   f.phase('stopped')
   later.close()
   f.owner.close()
+})
+
+test('an aborted catalogue lookup never enters the next Windows authorization check', async () => {
+  const lookup = Promise.withResolvers()
+  const f = fixture({}, { pids: 1, beforeResolve: () => lookup.promise })
+  let checks = 0
+  f.launch.requireCurrent = () => { checks++ }
+  const controller = new AbortController()
+  const pending = f.owner.prepare('bound work', controller.signal)
+  controller.abort()
+  lookup.resolve()
+  await assert.rejects(pending, { name: 'AbortError' })
+  assert.equal(checks, 0)
+  assert.equal(f.admitted.size, 0)
+  f.owner.close()
+})
+
+test('a retired Windows work never reads another material or calls its old authority after slot reuse', async () => {
+  for (const pauseAfter of [1, 2]) {
+    const reading = Promise.withResolvers(), finish = Promise.withResolvers()
+    const reads = []
+    const f = fixture({}, { pids: 1, beforeDigest: async path => {
+      reads.push(path)
+      if (reads.length === pauseAfter) {
+        reading.resolve()
+        await finish.promise
+      }
+    } })
+    let oldChecks = 0
+    f.launch.requireCurrent = () => { oldChecks++ }
+    const old = await f.owner.prepare('bound work', signal)
+    const starting = old.start(signal)
+    await reading.promise
+    old.cancel()
+    f.phase('stopped')
+    old.close()
+    f.launch.requireCurrent = () => {}
+    const replacement = await f.owner.prepare('bound work', signal)
+    finish.resolve()
+    await assert.rejects(starting, /authorization has changed/)
+    assert.equal(reads.length, pauseAfter)
+    assert.equal(oldChecks, 1)
+    assert.ok(!f.calls.includes('resume'))
+    await replacement.start(signal)
+    assert.equal(replacement.observe().state, 'running')
+    replacement.cancel()
+    f.phase('stopped')
+    replacement.close()
+    f.owner.close()
+  }
 })

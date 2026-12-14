@@ -43,6 +43,7 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
   }
   async function prepareReserved(reference, signal, slot) {
     const selected = await resolveLaunch(reference, signal)
+    signal.throwIfAborted()
     const directory = selected.directory
     const image = selected.executable?.path, policy = selected.policy?.path
     const imageHash = selected.executable?.sha256, policyHash = selected.policy?.sha256
@@ -74,13 +75,19 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
       async start(currentSignal) {
         if (attempted || cancelling || kernelClosed) throw new Error('The original Windows work cannot start again')
         attempted = true
+        const requirePending = () => {
+          currentSignal.throwIfAborted()
+          if (cancelling || kernelClosed) throw new Error('Windows work authorization has changed')
+        }
         try {
-          currentSignal.throwIfAborted()
-          if (await checksum(image, 512 * 1024**2, currentSignal) !== imageHash
-            || await checksum(policy, 1024**2, currentSignal) !== policyHash) throw new Error('Windows MXC work material changed')
+          for (const [path, maximum, expected] of [[image, 512 * 1024**2, imageHash], [policy, 1024**2, policyHash]]) {
+            requirePending()
+            if (await checksum(path, maximum, currentSignal) !== expected) throw new Error('Windows MXC work material changed')
+          }
+          requirePending()
           await requireCurrent(currentSignal)
-          currentSignal.throwIfAborted()
-          if (cancelling || kernelClosed || native.isWindowsExecutionStandardUser() !== true || !native.isPrivateDirectory(directory) || !native.isPrivateFile(policy))
+          requirePending()
+          if (native.isWindowsExecutionStandardUser() !== true || !native.isPrivateDirectory(directory) || !native.isPrivateFile(policy))
             throw new Error('Windows work authorization has changed')
           native.resumeWindowsExecutionWork(original)
         } catch (error) {
