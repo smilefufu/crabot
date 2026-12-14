@@ -12,6 +12,7 @@ function run(t, scenario = 'valid') {
   const write = (file, value) => { const full = path.join(root, file); fs.mkdirSync(path.dirname(full), { recursive: true }); fs.writeFileSync(full, value) }
   write('package.json', '{"type":"module"}')
   write('scripts/lib/linux-user-installation-prepare.mjs', fs.readFileSync(new URL('../linux-user-installation-prepare.mjs', import.meta.url)))
+  write('scripts/lib/linux-user-preparation-owner.mjs', fs.readFileSync(new URL('../linux-user-preparation-owner.mjs', import.meta.url)))
   write('scripts/lib/root-protected-path.mjs', fs.readFileSync(new URL('../root-protected-path.mjs', import.meta.url)))
   const base = `import fs from 'node:fs';export const state=globalThis.fixture;const mark=value=>state.events.push(value);`
   write('preload.mjs', `import fs from 'node:fs';import path from 'node:path';
@@ -22,14 +23,16 @@ function run(t, scenario = 'valid') {
     Object.defineProperty(process,'platform',{value:'linux'});process.getuid=()=>0;process.geteuid=()=>process.env.SCENARIO==='ordinary'?1001:0;
     const core='a'.repeat(64);globalThis.fixture={events:[],scenario:process.env.SCENARIO,core,published:'/opt/crabot-user-sandbox/releases/'+core,record:null,writes:0,ready:!['cold','platform-failed'].includes(process.env.SCENARIO),released:0};
     for(const dir of ['/run','/var/lib','/opt','/proc/sys/kernel/random'])fs.mkdirSync(dir,{recursive:true,mode:0o755});
-    if(!['cold','platform-failed','orphan-runtime'].includes(process.env.SCENARIO))fs.mkdirSync('/var/lib/crabot-execution',{mode:0o700});
+    if(!['cold','platform-failed','orphan-runtime','lost-original-platform','registered-only'].includes(process.env.SCENARIO))fs.mkdirSync('/var/lib/crabot-execution',{mode:0o700});
+    if(process.env.SCENARIO==='lost-original-platform')fs.writeFileSync('/var/lib/crabot-execution-install.json','{"steps":[{"step":"state","status":"completed"}]}');
+    if(process.env.SCENARIO==='registered-only')globalThis.fixture.ready=false;
     if(process.env.SCENARIO==='orphan-runtime')fs.mkdirSync('/run/crabot-execution-domains',{mode:0o700});
     if(process.env.SCENARIO==='startup-reappeared')fs.mkdirSync('/run/crabot-execution-startup',{mode:0o755});
     fs.writeFileSync('/proc/sys/kernel/random/boot_id','11111111-1111-4111-8111-111111111111');
     fs.mkdirSync(globalThis.fixture.published,{recursive:true});fs.writeFileSync(globalThis.fixture.published+'/execution-profile.json','{"state_limits":{}}');
     if(process.env.SCENARIO==='bad-lock')fs.writeFileSync('/run/crabot-user-sandbox-prepare.lock','keep',{mode:0o644});
     if(process.env.SCENARIO==='full'){fs.mkdirSync('/var/lib/crabot-user-sandbox',{mode:0o700});for(let i=1;i<=99;i++)fs.mkdirSync('/var/lib/crabot-user-sandbox/'+i,{mode:0o700})}
-    if(['previous','different-core','different-data','different-scope','retry','settings-writer'].includes(process.env.SCENARIO))globalThis.fixture.record={version:1,installation_id:'22222222-2222-4222-8222-222222222222',machine_id:'b'.repeat(32),account:{uid:1001,gid:1002,user:'original',home:'/home/original'},data_dir:process.env.SCENARIO==='different-data'?'/home/other/data':'/home/original/data',core_id:process.env.SCENARIO==='different-core'?'c'.repeat(64):core,source_scope:process.env.SCENARIO==='different-scope'?'desktop':'user'};
+    if(['previous','different-core','different-data','different-scope','retry','settings-writer','original-core-pending','lost-original-platform','registered-only'].includes(process.env.SCENARIO))globalThis.fixture.record={version:1,installation_id:'22222222-2222-4222-8222-222222222222',machine_id:'b'.repeat(32),account:{uid:1001,gid:1002,user:'original',home:'/home/original'},data_dir:process.env.SCENARIO==='different-data'?'/home/other/data':'/home/original/data',core_id:process.env.SCENARIO==='different-core'?'c'.repeat(64):core,source_scope:process.env.SCENARIO==='different-scope'?'desktop':'user'};
     if(globalThis.fixture.record){fs.mkdirSync('/var/lib/crabot-user-sandbox/1001',{recursive:true,mode:0o700});fs.writeFileSync('/var/lib/crabot-user-sandbox/1001/installation.json',JSON.stringify(globalThis.fixture.record),{mode:0o600})}
   `)
   write('scripts/lib/process-identity.cjs', `const fs=require('node:fs');module.exports={inspectProcess:pid=>({pid,parent:1,owner:'0',started:'original',executable:process.execPath}),
@@ -50,10 +53,10 @@ function run(t, scenario = 'valid') {
     register(selection){mark('register');const previous=structuredClone(state.record);const next={version:1,installation_id:state.record?.installation_id??'33333333-3333-4333-8333-333333333333',machine_id:'b'.repeat(32),account:{uid,gid:1002,user:'original',home:'/home/original'},...selection};
       if(!qualify(next,state.record))throw Error('NOT_READY');if(!state.record)state.writes++;state.record=structuredClone(next);if(!qualify(next,previous))throw Error('NOT_READY');return structuredClone(next)}}}}`)
   write('crabot-core/dist/linux-user-installation-registry.js', base + `export class LinuxUserInstallationRegistry{readInstallation(){mark('read-registration');return structuredClone(state.record)}}`)
-  write('crabot-core/dist/linux-user-preparation-state.js', base + `export function assertNoLinuxUserPlatformRecords(){mark('original-state');if(state.scenario==='old-state')throw Object.assign(Error('original records retained'),{code:'NOT_READY'})}`)
+  write('crabot-core/dist/linux-user-preparation-state.js', base + `export function assertNoLinuxUserPlatformRecords(){mark('original-state');if(state.scenario==='old-state')throw Object.assign(Error('original records retained'),{code:'NOT_READY'})};export function assertLinuxUserPreparationCoreStopped(){mark('original-core');if(state.scenario==='original-core-pending')throw Object.assign(Error('original Core unresolved'),{code:'NOT_READY'})}`)
   write('crabot-core/dist/execution-platform-state.js', base + `export class ExecutionPlatformState{constructor(_p,_profile,_assert,readonly){if(readonly!==true)throw Error('writer forbidden');mark('readonly-state')}close(){mark('state-closed')}}`)
   write('crabot-core/dist/execution-installed-profile.js', 'export const parseLinuxExecutionInstalledProfile=value=>value')
-  write('crabot-core/dist/execution-platform-install.js', 'export const executionInstallFile="/var/lib/crabot-execution-install.json";export class ExecutionPlatformInstallJournal{}')
+  write('crabot-core/dist/execution-platform-install.js', base + `export const executionInstallFile="/var/lib/crabot-execution-install.json";export class ExecutionPlatformInstallJournal{read(){return state.scenario==='lost-original-platform'?JSON.parse(fs.readFileSync(executionInstallFile)):null}}`)
   write('crabot-core/dist/execution-platform-upgrade.js', 'export const executionPlatformUpgradeFile="/var/lib/crabot-execution-upgrade.json";export class ExecutionPlatformUpgradeJournal{};export const activeExecutionPlatformInstall=(_a,_b,binding)=>({read:()=>({binding})})')
   write('crabot-core/dist/execution-platform-boot.js', 'export const executionBootRecoveryFile="/var/lib/crabot-execution-boot.json";export class ExecutionPlatformBootJournal{};export const assertExecutionBootPrepared=()=>{throw Error("unexpected boot recovery")}')
   write('crabot-core/dist/execution-startup-client.js', base + `import{createHash}from'node:crypto';export async function connectExecutionStartup(directory){mark('connect');
@@ -88,6 +91,30 @@ test('exact retry preserves original installation and settings identity', t => {
   const r = run(t, 'retry'); assert.equal(r.error, undefined); assert.equal(r.writes, 0)
   assert.equal(r.record.installation_id, '22222222-2222-4222-8222-222222222222'); assert.equal(r.released, 2)
   assert.equal(r.events.includes('original-state'), false)
+})
+
+test('a preparation retry refuses an unresolved Root birth even if the ordinary lifecycle file is absent', t => {
+  const r = run(t, 'original-core-pending')
+  assert.equal(r.error.code, 'NOT_READY')
+  assert.equal(r.error.stage, 'verify_original_core')
+  assert.equal(r.writes, 0)
+  assert.deepEqual(r.events.filter(event => event === 'register' || event === 'platform' || event.startsWith('prepare:')), [])
+  assert.equal(r.released, 1)
+})
+
+test('an original registration with a completed state step cannot lose its ledger and proceed', t => {
+  const r = run(t, 'lost-original-platform')
+  assert.equal(r.error?.stage, 'verify_original_state')
+  assert.equal(r.writes, 0)
+  assert.deepEqual(r.events.filter(event => ['connect', 'platform', 'prepare:1001'].includes(event)), [])
+})
+
+test('an interrupted first registration can still prepare its platform for the first time', t => {
+  const r = run(t, 'registered-only')
+  assert.equal(r.error, undefined)
+  assert.equal(r.writes, 0)
+  assert.equal(r.result.prepared, true)
+  assert.ok(r.events.includes('platform'))
 })
 
 for (const scenario of ['startup-reappeared', 'startup-record-missing']) test(scenario + ' cannot become a fresh platform', t => {

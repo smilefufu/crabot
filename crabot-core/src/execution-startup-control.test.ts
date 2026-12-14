@@ -414,3 +414,37 @@ describe('restricted root-owned startup surface',()=>{
     expect(()=>parseExecutionStartupRequest({...base,...change})).toThrow('INVALID_REQUEST')
   })
 })
+it('holds the personal preparation writer from before startup checks through verified birth, including failures', async () => {
+  const f = fixture()
+  let held = false
+  const guard = {
+    assertOwner: vi.fn(() => { if (!held) throw new Error('preparation writer lost') }),
+    release: vi.fn(() => { held = false }),
+  }
+  const acquireStartGuard = vi.fn(() => {
+    if (held) throw new Error('administrator is preparing')
+    held = true
+    return guard
+  })
+  const control = new ExecutionStartupControl({ ...f.dependencies, acquireStartGuard })
+  const call = (method: 'get_core' | 'start_core') => control.call({ ...control.authorize(f.peer), isCurrent: f.isCurrent },
+    parseExecutionStartupRequest({ ...base, method }))
+  held = true
+  await expect(call('get_core')).resolves.toMatchObject({ phase: 'idle' })
+  await expect(call('start_core')).rejects.toThrow('NOT_READY')
+  expect(f.launchers.get(62001)!.start).not.toHaveBeenCalled()
+  expect(guard.release).not.toHaveBeenCalled()
+  held = false
+  f.dependencies.assertAvailable.mockImplementation(() => { expect(held).toBe(true) })
+  vi.mocked(f.launchers.get(62001)!.start).mockImplementationOnce(async current => {
+    expect(held).toBe(true)
+    held = false
+    current!()
+    throw new Error('continued after failed writer verification')
+  })
+  await expect(call('start_core')).rejects.toThrow('OUTCOME_UNKNOWN')
+  expect(guard.release).toHaveBeenCalledTimes(1)
+  await expect(call('start_core')).resolves.toMatchObject({ phase: 'running' })
+  expect(held).toBe(false)
+  expect(guard.release).toHaveBeenCalledTimes(2)
+})

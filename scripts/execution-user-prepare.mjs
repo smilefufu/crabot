@@ -41,9 +41,12 @@ try {
   const detail = typeof error?.user_prepare_stage === 'string' && /^[a-z_]{1,48}$/.test(error.user_prepare_stage) ? error.user_prepare_stage : stage
   const code = typeof error?.code === 'string' && /^[A-Z_]{1,64}$/.test(error.code) ? error.code : 'NOT_READY'
   const anchorFailure = detail === 'prepare_platform' && ['user_base_anchor_unknown', 'user_base_anchor_unverified'].includes(error?.install_reason)
-  const repair = anchorFailure
-    ? '请管理员用 systemctl status crabot-execution-network.service 核对原进程，并与 /var/lib/crabot-execution/user-base.json 的原启动记录比对。保留记录和额度，确认原效果后从个人准备入口重试。'
-    : '请保留原数据、登记和额度；管理员检查完整匹配只读包、有限宿主准备环境及原执行平台诊断后，从原准备入口显式重试。本次不降级、不清账或重做业务。'
+  let repair = '请保留原数据、登记和额度；管理员检查完整匹配只读包、有限宿主准备环境及原执行平台诊断后，从原准备入口显式重试。本次不降级、不清账或重做业务。'
+  if (detail === 'verify_original_core') {
+    repair = '请先从本人原安装运行 crabot status 并查看数据目录里的 user-sandbox/startup.log。管理员核对 crabot-execution.service 中原实例的启动和停止记录，确认原 Core 已停止后再重试准备。'
+  } else if (anchorFailure) {
+    repair = '请管理员用 systemctl status crabot-execution-network.service 核对原进程，并与 /var/lib/crabot-execution/user-base.json 的原启动记录比对。保留记录和额度，确认原效果后从个人准备入口重试。'
+  }
   console.error('[crabot-user-sandbox] 管理员准备失败，阶段=' + detail + '，原因=' + code + '。' + repair)
   process.exitCode = 64
 } finally { clearTimeout(deadline) }

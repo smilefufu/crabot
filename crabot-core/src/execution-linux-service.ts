@@ -593,6 +593,8 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
     }
     const startup = new ExecutionStartupControl({ native: d.native, accounts, launchers: { get size() { return pool ? accounts().length : bindings.size }, get: resolveLauncher }, controlPool: pool,
       domains, ledger, slots, coordinator, assertOwner, assertControlProtection,
+      acquireStartGuard: c.deployment_mode === 'user'
+        ? () => require('../../scripts/lib/linux-user-preparation-owner.mjs').acquireLinuxUserPreparationOwner() : undefined,
       retireMetadata:metadata&&objects&&store?(uid,current)=>{
         const account=accounts().find(account=>account.uid===uid)
         if(!account)throw new ExecutionControlError('UNAUTHORIZED')

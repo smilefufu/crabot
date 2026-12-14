@@ -8,6 +8,7 @@ import location from './cli-location.cjs'
 import hostExecution from './system-host-execution.cjs'
 import { verifyRootOwnedPath } from './root-protected-path.mjs'
 import { publishLinuxUserExecutionPayload } from './linux-user-payload.mjs'
+import { acquireLinuxUserPreparationOwner } from './linux-user-preparation-owner.mjs'
 import { withLinuxUserPreparationRole } from './linux-user-preparation-role.mjs'
 import { verifyLinuxUserExecutionInstallation } from './linux-user-execution-installation.mjs'
 import { prepareExecutionPlatformForInstallation } from './execution-platform-prepare.mjs'
@@ -15,7 +16,7 @@ import { openLinuxUserDataDirectory } from '../../crabot-core/dist/linux-user-da
 import { openLinuxUserInstallation } from '../../crabot-core/dist/linux-user-installation.js'
 import { LinuxUserInstallationRegistry } from '../../crabot-core/dist/linux-user-installation-registry.js'
 import { readLinuxUserInstallationIdentity } from '../../crabot-core/dist/linux-user-installation-identity.js'
-import { assertNoLinuxUserPlatformRecords } from '../../crabot-core/dist/linux-user-preparation-state.js'
+import { assertLinuxUserPreparationCoreStopped, assertNoLinuxUserPlatformRecords } from '../../crabot-core/dist/linux-user-preparation-state.js'
 import { ExecutionPlatformState } from '../../crabot-core/dist/execution-platform-state.js'
 import { parseLinuxExecutionInstalledProfile } from '../../crabot-core/dist/execution-installed-profile.js'
 import { ExecutionPlatformInstallJournal, executionInstallFile } from '../../crabot-core/dist/execution-platform-install.js'
@@ -24,44 +25,9 @@ import { ExecutionPlatformBootJournal, executionBootRecoveryFile, assertExecutio
 import { connectExecutionStartup } from '../../crabot-core/dist/execution-startup-client.js'
 
 const registrations = '/var/lib/crabot-user-sandbox', payload = '/opt/crabot-user-sandbox'
-const lockFile = '/run/crabot-user-sandbox-prepare.lock', retained = new Set()
 const unavailable = () => Object.assign(new Error('本机个人准备尚未核验，请保留原登记和账本，检查失败阶段后从原固定准备入口重试。'), { code: 'NOT_READY' })
 const digest = value => createHash('sha256').update(value).digest('hex')
 function present(file) { try { return fs.lstatSync(file, { bigint: true }) } catch (error) { if (error.code === 'ENOENT') return null; throw error } }
-const same = (a, b) => a && b && ['dev', 'ino', 'uid', 'mode', 'nlink'].every(key => a[key] === b[key])
-
-function acquirePreparationOwner() {
-  verifyRootOwnedPath('/run', true)
-  const inspect = optional => {
-    const info = present(lockFile)
-    if (!info && optional) return null
-    if (!info?.isFile() || info.uid !== 0n || (info.mode & 0o7777n) !== 0o600n || info.nlink !== 1n || info.size > 4096n) throw unavailable()
-    return info
-  }
-  inspect(true)
-  const processIdentity = native.inspectProcess(process.pid)
-  if (!processIdentity || processIdentity.owner !== '0') throw unavailable()
-  const handle = native.tryFileLock(lockFile, JSON.stringify({ pid: process.pid }))
-  if (!handle) throw unavailable()
-  retained.add(handle)
-  let active = true, original
-  const assertOwner = () => {
-    if (!active || process.getuid?.() !== 0 || process.geteuid?.() !== 0 || !retained.has(handle)
-      || !isDeepStrictEqual(processIdentity, native.inspectProcess(process.pid)) || !same(original, inspect(false))) throw unavailable()
-    verifyRootOwnedPath('/run', true)
-  }
-  const release = () => {
-    let changed
-    try { if (original) assertOwner() } catch (error) { changed = error }
-    active = false
-    try { native.releaseFileLock(handle); retained.delete(handle) }
-    catch { throw Object.assign(unavailable(), { code: 'OUTCOME_UNKNOWN' }) }
-    if (changed) throw changed
-  }
-  try { original = inspect(false); assertOwner(); return { assertOwner, release } }
-  catch (error) { release(); throw error }
-}
-
 function privateDirectory(file, assertOwner) {
   assertOwner()
   verifyRootOwnedPath(path.dirname(file), true)
@@ -89,7 +55,7 @@ export async function prepareLinuxUserInstallation(source, request) {
     || /[\u0000-\u001f\u007f]/.test(request.data_dir)) throw unavailable()
   source = Object.freeze({ root: source.root, core_id: source.core_id, programs: Object.freeze({ node: source.programs.node }) })
   request = Object.freeze({ ...request })
-  const owner = acquirePreparationOwner()
+  const owner = acquireLinuxUserPreparationOwner()
   let installation, reader, directory, stage = 'verify_account'
   try {
     const identity = readLinuxUserInstallationIdentity(request.uid)
@@ -139,16 +105,21 @@ export async function prepareLinuxUserInstallation(source, request) {
       const profileBytes = fs.readFileSync(path.join(publication.core_root, 'execution-profile.json'))
       const profile = parseLinuxExecutionInstalledProfile(JSON.parse(profileBytes.toString('utf8')))
       stage = 'verify_original_state'
-      if (!previous) {
-        if (present('/var/lib/crabot-execution')) {
-          const state = new ExecutionPlatformState('/var/lib/crabot-execution', profile.state_limits, assertRegistration, true)
-          try { assertNoLinuxUserPlatformRecords(state, request.uid, request.data_dir) } finally { state.close() }
-        } else {
-          const originals = [executionInstallFile, executionPlatformUpgradeFile, executionBootRecoveryFile,
-            '/run/crabot-execution-control', '/run/crabot-execution-startup', '/run/crabot-execution-engine',
-            '/run/crabot-execution-domains', '/run/crabot-execution-workspaces', '/sys/fs/cgroup/crabot.slice/crabot-execution.slice']
-          if (originals.some(file => present(file))) throw unavailable()
-        }
+      if (present('/var/lib/crabot-execution')) {
+        if (previous) stage = 'verify_original_core'
+        const state = new ExecutionPlatformState('/var/lib/crabot-execution', profile.state_limits, assertRegistration, true)
+        try {
+          if (previous) assertLinuxUserPreparationCoreStopped(state, request.uid, request.data_dir)
+          else assertNoLinuxUserPlatformRecords(state, request.uid, request.data_dir)
+        } finally { state.close() }
+      } else {
+        // A registration may predate the first platform step. It cannot replace a dispatched ledger.
+        const journal = new ExecutionPlatformInstallJournal(executionInstallFile, assertRegistration).read()
+        if (journal && (!previous || journal.steps.length > 0)) throw unavailable()
+        const originals = [executionPlatformUpgradeFile, executionBootRecoveryFile,
+          '/run/crabot-execution-control', '/run/crabot-execution-startup', '/run/crabot-execution-engine',
+          '/run/crabot-execution-domains', '/run/crabot-execution-workspaces', '/sys/fs/cgroup/crabot.slice/crabot-execution.slice']
+        if (originals.some(file => present(file))) throw unavailable()
       }
       await current()
       stage = 'register'

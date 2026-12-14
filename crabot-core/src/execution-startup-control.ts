@@ -11,6 +11,7 @@ import { ExecutionControlError } from './execution-control-protocol.js'
 import type { ExecutionInstancePrepared, ExecutionInstanceRecovered, ExecutionStartupRequest, ExecutionStartupResult, ExecutionStartupState } from './execution-startup-types.js'
 
 interface Account { uid: number; data_dir: string; enabled: boolean }
+interface StartGuard { assertOwner(): void; release(): void }
 export interface ExecutionStartupActor { uid: number; instance_id: string | null; peer: WorkerProcessIdentity }
 export interface ExecutionStartupContext extends ExecutionStartupActor { isCurrent(): boolean }
 interface Dependencies {
@@ -24,6 +25,7 @@ interface Dependencies {
   coordinator: Pick<ExecutionDomainCoordinator, 'stopInstance' | 'hasWork' | 'notifyCapacityChanged'>
   assertOwner(): void
   assertControlProtection(): void
+  acquireStartGuard?(): StartGuard
   assertAvailable(peer: WorkerProcessIdentity, uid: number, method: 'start_core' | 'stop_core' | 'prepare_instance' | 'recover_instance'): void | Promise<void>
   prepareInstance?(uid: number, assertCurrent: () => void): Promise<ExecutionInstancePrepared>
   recoverInstance?(uid: number, assertCurrent: () => void): Promise<ExecutionInstanceRecovered>
@@ -111,8 +113,10 @@ export class ExecutionStartupControl {
     this.current(context)
     if (context.uid !== 0 && (context.uid !== request.uid || request.method === 'prepare_instance' || request.method === 'recover_instance')) return fail('UNAUTHORIZED')
     const account = this.account(request.uid), id = instance(account)
+    let startGuard: StartGuard | undefined
     const current = () => {
       this.current(context)
+      startGuard?.assertOwner()
       const actual = this.account(request.uid)
       if (instance(actual) !== id || actual.enabled !== account.enabled) fail('STALE_INSTANCE')
     }
@@ -159,6 +163,10 @@ export class ExecutionStartupControl {
     this.busy.add(account.uid)
     let dispatched = false
     try {
+      if (request.method === 'start_core') {
+        startGuard = this.dependencies.acquireStartGuard?.()
+        current()
+      }
       await this.dependencies.assertAvailable(context.peer, account.uid, request.method);current()
       const before = this.state(account, launcher)
       if (request.method === 'start_core') {
@@ -185,7 +193,11 @@ export class ExecutionStartupControl {
     } catch (error) {
       if (error instanceof ExecutionControlError) throw error
       return fail(dispatched ? 'OUTCOME_UNKNOWN' : 'NOT_READY')
-    } finally { this.busy.delete(account.uid) }
+    } finally {
+      try { startGuard?.release() }
+      catch { throw new ExecutionControlError(dispatched ? 'OUTCOME_UNKNOWN' : 'NOT_READY') }
+      finally { this.busy.delete(account.uid) }
+    }
   }
 
   private async stopOwned(account: Account, launcher: LinuxExecutionManagedCoreLauncher | undefined, before: ExecutionStartupState,

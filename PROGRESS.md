@@ -268,7 +268,7 @@
 - **正式 ARM64 异常恢复**：R9（b26e33d5）实测删除后额度尚未归还时强制重启，A 首次恢复 90.423 秒得到未知，按原意图显式继续 86.666 秒成功，B 独立归还。随后无需额外 stop，双实例完成真实 Git，Root 换代保留原 Core，正常整机重启仅 A 自启。共十一份持久投递。[R9 原始记录](crabot-docs/research/2026-12-14-linux-arm64-r9-recovery-qualification.md)
 - **修复和证据**：已批准删除前原身份／Control 0.1.112、pending 派发、完成后 GC 重载与原后端精确退休均在本轮新包；不放宽 90 秒门禁，不自动重做旧业务。[R8 历史](crabot-docs/research/2026-12-14-linux-arm64-r8-deletion-recovery-qualification.md)保留十一份旧包交付及退休漏接原失败。缺历史旧 A、R7 未结算原盘均保留，不补造／清账。
 - **同源原生 x64**。P130 与 ARM64 同为 `6c2cea50`。原生 x86_64 正式包通过 15 步安装、管理员双实例、三轮六次真实 Git 与持久投递、额度回收复用及整机重启。两次启动串口与收据已独立核对，最终工作额度归零。[构建](https://github.com/smilefufu/crabot/actions/runs/49195699192) · [原生 KVM](https://github.com/smilefufu/crabot/actions/runs/49198756350)
-- **空间**。已核验并清除旧轮重复缓存。P130 新清理客体 10 个重复传输件，共 4,093,898,161 字节，客体可用约 22.12 GiB。宿主另测约 171 GiB 可用。原包、失败盘、账本、home 和证据保留。
+- **空间**。已核验并清除旧轮重复缓存。P130 新清理客体 10 个重复传输件，共 4,093,898,161 字节，客体可用约 22.12 GiB。14:00 宿主另测约 140 GiB 可用。原包、失败盘、账本、home 和证据保留。
 - 原 74 行阶段记录已[逐字归档](crabot-docs/research/2026-12-13-harness-progress-before-r6-history.md)，其中“待实现”描述仅适用于各自历史时点；更早 254 行[历史](crabot-docs/research/2026-12-10-harness-sandbox-qualification-progress-history.md)继续保留。新独立优化记 follow-up，**完整所需链路通过前不提产品 PR**。
 
 | 交付范围 | 当前已验证 | 剩余验收／阻断 |
@@ -277,18 +277,18 @@
 | 隔离、文件和桌面 | P125 原位 Write/Read/Edit/Glob/Grep、人类读写读回、兄弟 UID 实际拒绝；有头 Scrapling 页面、本人认证 RFB 查看／键鼠、Chromium 内层保护、兄弟 Git 与持久投递 | 这些是 ARM64 原生结果；不能替代其它架构、OS 或原生应用例外的独立资格 |
 | 后端与故障恢复 | P127 两类持久材料损坏／显式修复；原 Root 生产者暂停后的连接拒绝、旧额度保留、原域退出核实后显式暖恢复及新 Git | 继续核最终发行的受影响失败分支；不得清未知账、自动重做旧业务或放宽健康期限 |
 | 同源码 Linux x64 | P130 的六组固定 system 用例全部通过。最后一组独立核实四次客体启动、原网络引用及容量材料分别损坏时拒绝、原物恢复后两人共八份 Git 已提交投递 | 接下来最终修改须进同源的新双架构候选，再核对受影响链路。[硬限额](https://github.com/smilefufu/crabot/actions/runs/49210021574) · [四次开机恢复](https://github.com/smilefufu/crabot/actions/runs/49213483352) |
-| Linux user mode | 普通用户从原 ARM64 正式包完成个人安装需 22.323 秒。定位首次误拒固定启动目录；同包显式管理员修复用 181.357 秒完成全部 15 步。个人登记与安装收据逐字节保持 | 实例开通在本人默认工作区准备阶段返回未知，原预算保留。后端坏时独立管理、本人设置、重启后的硬限与完整业务仍待实机。[个人首次准备](crabot-docs/research/2026-12-14-linux-validation-environment-recovery.md#个人安装首次准备) |
-| macOS user mode | 同一真实 Core 与原私有盘上，第一台 VZ 已退出但核不到原盘时继续占额度；原盘复位后只结算一次，第二台 VZ 在同盘启动并正常退出。正式工作镜像的文件工具已跨两次客体启动读写 | 此轮安装登记和小型启动模块为夹具。产品安装、宿主跨真重启、Guest 业务和外部工具总资源仍待验 |
+| Linux user mode | ARM64 个人安装 22.323 秒，管理员显式修复后 15 步通过。第二账号受管接口启动 20.930 秒、停止 0.189 秒，后台、默认开启和 3 CPU／1 GiB／256 PIDs 读回通过。首次工作区修复及准备锁跨进程互斥在原生客体通过，14 条原账记录摘要一致 | 第一账号开通未知仍保留预算。公开启停、后端故障时管理、设置和真实业务待正式包。[个人首次准备](crabot-docs/research/2026-12-14-linux-validation-environment-recovery.md#个人安装首次准备) |
+| macOS user mode | 原盘缺失保持占用，复位后一次结清，真实 VZ 连续两次启停。CLI 混合候选安装与启停、同安装再次登记、双通道实际 Guest Root 身份及同 UID 无关进程拒绝已验证，当前业务状态为未就绪 | 第三次启动遇到两份旧记录均非空，按已确认的[文件复用协议](crabot-docs/protocols/protocol-macos-user-vm.md)验证五次连续启停。正式包、宿主重启、Guest 业务和外部工具总资源待验 |
 | Windows user mode | 早前已在真实 Windows 10.0.26300.9974 核验 Job 的基础资源限制。本次找到同一 UTM 快照并启动了原 VM | VM 当前锁屏，Guest Agent 返回不可用，须本人登录才能读取原 Node `0xc0000142` 的诊断。实际负载、回收、恢复及 x64 待验 |
 | 200 实例与动态弹性 | P130 正式包 200 个 Linux 用户、201 拒绝且原登记和 SQL 不变。原生双工作域完成 CPU 竞争；新机首轮双冷创建返回收尾未知，两份原始收据确认后分别 stop，4→2→0 租约、7 个基准位置 | 六人三轮真实 Git 投递、较大档位三域竞争待验。原失败留存、原业务未重放。[原始事实与耗时](crabot-docs/research/2026-12-14-linux-validation-environment-recovery.md#200-人登记与首轮轮换) |
 | 长期记录与额度稳健 | 原真实 Git／Root 换代证据保留。P130 正式回收模块在隔离 SQL 与真实文件上完成 8,193 次确认，16 次重开、峰值 6 行／12 KiB。模拟对端无回应时实际客户端 1,012.775 毫秒结束等待 | 实机新 Git 在沙盒冷建时被拒，尚未到达原 Core 套接字的一秒收尾。正常停止后域、承诺和 3 份租约均归零；原生生产者与实际任务的结果独立记账。[长期运行](crabot-docs/research/2026-12-14-linux-validation-environment-recovery.md#正式回收模块的长期运行) |
-| 外部 Worker 与共用后台 | 并发八次申请仅接纳三个存在实体。真实 HTTP→Admin 子进程 IPC→私有设置文件验证了网页关闭撤销、过时代际拒绝及写入后断开读回；系统本人验证使用固定测试回调 | 旧版真实外部整树退出、各平台原生本人认证、个人外部工具硬限与设置重启仍待验 |
+| 外部 Worker 与共用后台 | 并发八次申请仅接纳三个存在实体。个人 Agent→Core 固定入口核实原 Agent。Chrome 实验通过关页撤销、写后读回和一键开启，另核实关页时原生 Mac 确认进程退出。Mac 本机 Codex 0.149.1 允许工作区写入、拒绝相邻目录写入，仍可读取相邻文件 | 派工全文回查与首投收据待讨论。旧版真实整树退出、各平台本人确认成功、随包工具自带沙盒、总资源及设置重启仍待验 |
 
-- **旧 system 外部停止**：修复仅凭 Codex／Claude 适配器 exited 返回 succeeded／关闭任务，保留原精确停止并使用 unknown／stop_unverified；新回归先红，276 相关回归与 Agent 编译通过。属于已批准旧兼容收尾，首次转换 `legacy_exit_boot_id`／同机记录和原作业恢复已实现、330 转换与相邻回归通过；实际旧 x64 正式包重启及旧后代退出尚未验证；不据此报告全项通过。
+- **旧 system 外部停止**：修复仅凭 Codex／Claude 适配器 exited 返回 succeeded／关闭任务，保留原精确停止并使用 unknown／stop_unverified；新回归先红，276 相关回归与 Agent 编译通过。属于已批准旧兼容收尾，首次转换 `legacy_exit_boot_id`／同机记录和原作业恢复已实现、330 转换与相邻回归通过；旧 x64 已通过两次真实启动及同 boot 拒绝；在 A 员工助手发现与 Root 不同的旧版本列表，修复 21c310039 后 197 项回归通过；新包转换、原外部树退出与新 Git 待验。[CI 原运行](https://github.com/smilefufu/crabot/actions/runs/49220300138)
 - **实际 CPU 竞争**。P130 原工作域 LSP 与 Git 在同用户下实测 CPU 49.64%／50.36%，跨用户时 50.08%／49.92%。正式 Root 管理权重与额度，使用内核计数。较早 25%／25%／50% 的三域结果来自独立组件。
 - 早期正式 200／201 和独立 CPU 组件结果保留，调度不依据空闲时 RSS 超卖。[登记与组件原始证据](crabot-docs/research/2026-12-14-pool-registration-cpu-and-x64-qualification.md)
 - **持久 VM 与 P130 正式包**。新机完成 R9→P130 正式升级，原两实例保持停机。管理员启动后验证双实例、原槽复用与正常整机重启，仅 A 自启，B 手动启动后两项新业务均完成。当前源码六份真实 Git 的原 trace 与 committed 投递已导回，最终全部工作和控制额度归零。旧临时 VM 的未知账独立保留。[边界、失败和归档](crabot-docs/research/2026-12-14-linux-validation-environment-recovery.md#p130-正式包cpu-竞争与整机重启)
-- **剩余工时与四线分工**。Linux system 含集成约 24–42 有效小时；全量 114–188 人时。四线并行的条件性关键路径为 41–69 有效小时，另计真人操作和 CI。macOS 外部进程硬限额与 Windows 原 Node 故障仍会影响排期。[逐项验收和估算](crabot-docs/research/2026-12-14-harness-remaining-deliveries.md)
+- **剩余工时与四线分工**。已合 main 56855e1c6。Linux system 含集成约 23–40 有效小时；全量 112–185 人时。四线并行的条件性关键路径为 39–66 有效小时，另计真人操作和 CI。macOS 外部进程硬限额与 Windows 原 Node 故障仍会影响排期。[逐项验收和估算](crabot-docs/research/2026-12-14-harness-remaining-deliveries.md)
 - **固定范围和顺序**：[剩余工作与验收计划](crabot-docs/superpowers/plans/2026-12-09-harness-sandbox-approved-followups-implementation.md)继续有效；12 月 12 日[五项方案](crabot-docs/superpowers/plans/2026-12-12-harness-sandbox-five-approved-designs-implementation.md)均已获准，不再重复确认。先收口 ARM64 异常恢复／有界回收，再实际 200 UID 与动态弹性及最终同源码 x64；Linux／macOS／Windows user mode 和后台 UX 分别记账，不能以 ARM64 正常链代替。
 - 外部 Worker 最新范围：system 首版只 builtin，由可信后端拒绝外部新建、恢复和自动派发，核旧 Worker 退出和额度；user 最多同时存在 3 个（含空闲／未知退出），使用自身真实沙盒，保留整树总资源和退出回收。取消旧 system 外部 Worker 全量沙盒／MCP／真人授权整链；实现与基本业务验收仍未完成。
 - 个人模式默认沙盒；人类可明确关闭并长期记住、持续可见提示、一键再开，经正常重启生效。system 必须具备保护才接新业务；修复提示和重试入口属于本次验收。磁盘配额／存储迁移暂不做，人类成果位置不变。
