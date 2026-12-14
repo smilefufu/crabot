@@ -7,6 +7,7 @@ import { Loading } from '../../components/Common/Loading'
 import type {
   ChannelInstance,
   ChannelImplementation,
+  ChannelPluginUpdateCheckItem,
   ChannelConfig as ChannelConfigType,
   JsonSchema,
   JsonSchemaProperty,
@@ -267,10 +268,29 @@ export const ChannelConfig: React.FC = () => {
   const [createPlatform, setCreatePlatform] = useState('')
   const [createEnv, setCreateEnv] = useState<Record<string, string>>({})
   const [creating, setCreating] = useState(false)
+  const [upgradablePlugins, setUpgradablePlugins] = useState<ChannelPluginUpdateCheckItem[]>([])
+  const [upgradingPluginId, setUpgradingPluginId] = useState<string | null>(null)
 
   useEffect(() => {
+    let active = true
     loadInstances()
     loadImplementations()
+    const checkUpdates = channelService.checkPluginUpdates?.(undefined, { force: false })
+    if (checkUpdates && typeof checkUpdates.then === 'function') {
+      void checkUpdates
+        .then((result) => {
+          if (!active || !Array.isArray(result?.items)) return
+          setUpgradablePlugins(
+            result.items.filter(
+              (item) => Boolean(item.update_available && item.installed_version && item.latest_compatible_version),
+            ),
+          )
+        })
+        .catch(() => {
+          // 静默降级，不影响协作入口主列表与配置
+        })
+    }
+    return () => { active = false }
   }, [])
 
   // 生命周期请求可能先返回处理中状态，持续刷新以便停止完成后显示删除入口。
@@ -363,6 +383,25 @@ export const ChannelConfig: React.FC = () => {
   // 查找实例对应的 implementation
   const getImplForInstance = (instance: ChannelInstance): ChannelImplementation | undefined =>
     implementations.find((i) => i.id === instance.implementation_id)
+
+  const handleUpgradePlugin = async (item: ChannelPluginUpdateCheckItem) => {
+    if (upgradingPluginId) return
+    setUpgradingPluginId(item.implementation_id)
+    try {
+      const result = await channelService.upgradePlugin(item.implementation_id)
+      setUpgradablePlugins((prev) => prev.filter((p) => p.implementation_id !== item.implementation_id))
+      const notice = result.restarted_instances.length > 0
+        ? `已升级至 v${result.implementation.version}，已重启实例：${result.restarted_instances.join('、')}`
+        : `已升级至 v${result.implementation.version}`
+      toast.success(notice)
+      await Promise.all([loadImplementations(), loadInstances()])
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '插件升级失败，请重试')
+      await Promise.all([loadImplementations(), loadInstances()])
+    } finally {
+      setUpgradingPluginId(null)
+    }
+  }
 
   // ---------- 运行时配置（模块运行中） ----------
 
@@ -613,6 +652,35 @@ export const ChannelConfig: React.FC = () => {
         </div>
 
         {error && <div className="error-message">{error}</div>}
+
+        {upgradablePlugins.length > 0 && (
+          <section aria-label="协作插件可升级提示" style={{ display: 'grid', gap: '0.5rem', marginBottom: '1rem' }}>
+            {upgradablePlugins.map((item) => {
+              const pluginName = implementations.find((impl) => impl.id === item.implementation_id)?.name ?? item.implementation_id
+              const busy = upgradingPluginId === item.implementation_id
+              return (
+                <div
+                  key={item.implementation_id}
+                  className="collaboration-card"
+                  role="status"
+                  style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem', flexWrap: 'wrap', padding: '0.75rem 1rem', borderColor: 'var(--accent)' }}
+                >
+                  <span style={{ fontSize: '0.875rem', color: 'var(--text-primary)' }}>
+                    <strong>{pluginName}</strong> 插件有新版本 <code>v{item.latest_compatible_version}</code>（当前 <code>v{item.installed_version}</code>）
+                  </span>
+                  <Button
+                    type="button"
+                    variant="primary"
+                    disabled={Boolean(upgradingPluginId)}
+                    onClick={() => void handleUpgradePlugin(item)}
+                  >
+                    {busy ? '升级中…' : `升级到 v${item.latest_compatible_version}`}
+                  </Button>
+                </div>
+              )
+            })}
+          </section>
+        )}
 
         <ChannelOnboardingCallout
           visible={!onboardingDismissed && !(showCreateForm && selectedImpl?.id === 'channel-voice') && instances.some(instance => instance.implementation_id !== 'channel-voice')}

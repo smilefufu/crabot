@@ -40,6 +40,13 @@ export function NewChannel() {
   const [installErrors, setInstallErrors] = useState<Record<string, string>>({})
   const [choosing, setChoosing] = useState<string | null>(null)
   const selected = useRef<HTMLElement>(null)
+  const mounted = useRef(true)
+  const refreshSeq = useRef(0)
+
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
 
   const applyCatalogItems = useCallback((items: ChannelPluginCatalogEntry[], installedImpls: ChannelImplementation[]) => {
     const meta: Record<string, ChannelPluginCatalogEntry> = {}
@@ -53,12 +60,41 @@ export function NewChannel() {
     setError('')
     try {
       const [implementations, catalog] = await Promise.all([channelService.listImplementations(), channelService.listPlugins()])
+      if (!mounted.current) return
       setImpls(implementations.items)
       applyCatalogItems(catalog.items, implementations.items)
       setCatalogOpen(implementations.items.length === 0)
+
+      const autoRefresh = channelService.refreshPluginCatalog?.({ force: false })
+      if (autoRefresh && typeof autoRefresh.then === 'function') {
+        const seq = ++refreshSeq.current
+        const knownIds = new Set(catalog.items.map(item => item.implementation_id))
+        setRefreshingCatalog(true)
+        void autoRefresh
+          .then(refreshed => {
+            if (!mounted.current || refreshSeq.current !== seq || !Array.isArray(refreshed?.items)) return
+            const discoveredNew = refreshed.items.some(
+              item => !knownIds.has(item.implementation_id)
+                && !item.installed
+                && !implementations.items.some(impl => impl.id === item.implementation_id),
+            )
+            if (discoveredNew) setCatalogOpen(true)
+            applyCatalogItems(refreshed.items, implementations.items)
+          })
+          .catch(() => {
+            // 进页静默刷新失败时不阻塞也不弹错误，保留本地缓存目录
+          })
+          .finally(() => {
+            if (mounted.current && refreshSeq.current === seq) setRefreshingCatalog(false)
+          })
+      }
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : '无法读取协作入口，请重试')
-    } finally { setLoading(false) }
+      if (mounted.current) {
+        setError(failure instanceof Error ? failure.message : '无法读取协作入口，请重试')
+      }
+    } finally {
+      if (mounted.current) setLoading(false)
+    }
   }, [applyCatalogItems])
 
   useEffect(() => { void load() }, [load])
@@ -70,11 +106,13 @@ export function NewChannel() {
   }, [loading, requested])
 
   const refreshCatalog = async () => {
+    const seq = ++refreshSeq.current
     setRefreshingCatalog(true)
     setRefreshError('')
     setRefreshNotice('')
     try {
-      const refreshed = await channelService.refreshPluginCatalog()
+      const refreshed = await channelService.refreshPluginCatalog({ force: true })
+      if (!mounted.current || refreshSeq.current !== seq) return
       applyCatalogItems(refreshed.items, impls)
       const unreadyCount = refreshed.items.filter(
         plugin => !plugin.installed && !impls.some(impl => impl.id === plugin.implementation_id),
@@ -82,9 +120,11 @@ export function NewChannel() {
       if (unreadyCount > 0) setCatalogOpen(true)
       setRefreshNotice(`已刷新官方平台目录（共 ${refreshed.items.length} 个官方插件）`)
     } catch (failure) {
-      setRefreshError(failure instanceof Error ? failure.message : '刷新目录失败，请重试')
+      if (mounted.current && refreshSeq.current === seq) {
+        setRefreshError(failure instanceof Error ? failure.message : '刷新目录失败，请重试')
+      }
     } finally {
-      setRefreshingCatalog(false)
+      if (mounted.current && refreshSeq.current === seq) setRefreshingCatalog(false)
     }
   }
 

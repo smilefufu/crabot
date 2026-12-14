@@ -30,6 +30,7 @@ describe('ModuleList (P6-D)', () => {
     ])
     vi.mocked(channelService.listPlugins).mockResolvedValue({ items: [] })
     vi.mocked(channelService.listImplementations).mockResolvedValue({ items: [] } as never)
+    vi.mocked(channelService.checkPluginUpdates).mockResolvedValue({ items: [] })
   })
 
   it('唯一 live agent 是静态 core；legacy 以 unsupported 摘要呈现且不含 raw', async () => {
@@ -90,7 +91,7 @@ describe('ModuleList (P6-D)', () => {
     expect(channelService.createInstance).not.toHaveBeenCalled()
   })
 
-  it('打开模块页不自动检查更新；显式检查更新与升级完成后刷新状态', async () => {
+  it('打开模块页非阻塞自动检查更新（force: false）并展示升级提示；显式点击检查更新强制重查（force: true）与升级完成后刷新状态', async () => {
     let version = '0.1.1'
     let rollbackAvailable = false
     let previousVersion: string | undefined
@@ -129,11 +130,12 @@ describe('ModuleList (P6-D)', () => {
 
     render(<MemoryRouter><ModuleList /></MemoryRouter>)
     const region = await screen.findByRole('region', { name: '可安装的协作插件' })
-    expect(channelService.checkPluginUpdates).not.toHaveBeenCalled()
-
-    fireEvent.click(within(region).getByRole('button', { name: '检查更新' }))
     await within(region).findByText('可升级至 v0.1.4')
     expect(within(region).getByText('发现 1 个插件可升级')).toBeInTheDocument()
+    expect(channelService.checkPluginUpdates).toHaveBeenCalledWith(undefined, { force: false })
+
+    fireEvent.click(within(region).getByRole('button', { name: '检查更新' }))
+    await waitFor(() => expect(channelService.checkPluginUpdates).toHaveBeenCalledWith(undefined, { force: true }))
 
     fireEvent.click(within(region).getByRole('button', { name: '升级到 v0.1.4' }))
     await within(region).findByText('v0.1.4')
@@ -213,13 +215,15 @@ describe('ModuleList (P6-D)', () => {
       description: '在企业私有化 Matrix 房间中协作',
       experimental: false,
     }
-    vi.mocked(channelService.listPlugins)
-      .mockResolvedValueOnce({ items: initialPlugins })
-      .mockResolvedValueOnce({ items: [...initialPlugins, matrixPlugin] })
-    vi.mocked(channelService.refreshPluginCatalog).mockResolvedValue({
-      items: [...initialPlugins, matrixPlugin],
-      registry_serial: 2,
-      refreshed_at: '2026-12-13T06:00:00.000Z',
+    let currentPlugins: any[] = initialPlugins
+    vi.mocked(channelService.listPlugins).mockImplementation(async () => ({ items: currentPlugins }))
+    vi.mocked(channelService.refreshPluginCatalog).mockImplementation(async () => {
+      currentPlugins = [...initialPlugins, matrixPlugin]
+      return {
+        items: currentPlugins,
+        registry_serial: 2,
+        refreshed_at: '2026-12-13T06:00:00.000Z',
+      }
     })
     vi.mocked(channelService.checkPluginUpdates).mockResolvedValue({
       items: [{
@@ -234,16 +238,19 @@ describe('ModuleList (P6-D)', () => {
 
     render(<MemoryRouter><ModuleList /></MemoryRouter>)
     const region = await screen.findByRole('region', { name: '可安装的协作插件' })
+    await waitFor(() => expect(channelService.checkPluginUpdates).toHaveBeenCalledWith(undefined, { force: false }))
     expect(channelService.refreshPluginCatalog).not.toHaveBeenCalled()
+    expect(within(region).queryByRole('alert')).toBeNull()
 
     fireEvent.click(within(region).getByRole('button', { name: '刷新目录' }))
     await within(region).findByText('Matrix')
     expect(within(region).getByText('在企业私有化 Matrix 房间中协作')).toBeInTheDocument()
-    expect(channelService.refreshPluginCatalog).toHaveBeenCalledTimes(1)
+    expect(channelService.refreshPluginCatalog).toHaveBeenCalledWith({ force: true })
 
     fireEvent.click(within(region).getByRole('button', { name: '检查更新' }))
     expect(await within(region).findByRole('alert')).toHaveTextContent('刷新官方渠道目录失败')
     expect(within(region).getByText('已安装插件均为最新兼容版本')).toBeInTheDocument()
+    expect(channelService.checkPluginUpdates).toHaveBeenCalledWith(undefined, { force: true })
   })
 
 })

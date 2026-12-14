@@ -2545,10 +2545,25 @@ export class AdminModule extends ModuleBase {
         sendJson(res, 200, await this.channelManager.listPlugins())
         return
       }
+      const parseOptionalForceFlag = (rawBody: unknown): boolean | undefined => {
+        if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) return undefined
+        const raw = (rawBody as { force?: unknown }).force
+        if (raw === undefined) return undefined
+        if (typeof raw !== 'boolean') throw new RpcError('INVALID_PARAMS', 'force 必须为布尔值')
+        return raw
+      }
       if (pathname === '/api/channel-plugins/refresh-catalog' && req.method === 'POST') {
         if (!onboardingHuman) { sendJson(res, 403, { error: 'Human Admin credential required' }); return }
+        const body = await this.readJsonBody<{ force?: unknown }>(req).catch(() => ({} as { force?: unknown }))
+        let force: boolean | undefined
         try {
-          sendJson(res, 200, await this.channelManager.refreshCatalog())
+          force = parseOptionalForceFlag(body)
+        } catch (error) {
+          sendJson(res, 400, { code: 'INVALID_PARAMS', error: error instanceof Error ? error.message : 'force 必须为布尔值' })
+          return
+        }
+        try {
+          sendJson(res, 200, await this.channelManager.refreshCatalog(force !== undefined ? { force } : {}))
         } catch (error) {
           const message = error instanceof RpcError && error.code === 'CHANNEL_REGISTRY_REFRESH_FAILED'
             ? error.message
@@ -2576,14 +2591,21 @@ export class AdminModule extends ModuleBase {
       }
       if (pathname === '/api/channel-plugins/check-updates' && req.method === 'POST') {
         if (!onboardingHuman) { sendJson(res, 403, { error: 'Human Admin credential required' }); return }
-        const body = await this.readJsonBody<{ implementation_id?: unknown }>(req).catch(() => ({} as { implementation_id?: unknown }))
+        const body = await this.readJsonBody<{ implementation_id?: unknown; force?: unknown }>(req).catch(() => ({} as { implementation_id?: unknown; force?: unknown }))
         const implementationId = body && typeof body === 'object' && !Array.isArray(body) ? body.implementation_id : undefined
         if (implementationId !== undefined && (typeof implementationId !== 'string' || !implementationId.trim())) {
           sendJson(res, 400, { code: 'INVALID_PARAMS', error: 'implementation_id 无效' })
           return
         }
+        let force: boolean | undefined
         try {
-          sendJson(res, 200, await this.channelManager.checkPluginUpdates(implementationId as string | undefined))
+          force = parseOptionalForceFlag(body)
+        } catch (error) {
+          sendJson(res, 400, { code: 'INVALID_PARAMS', error: error instanceof Error ? error.message : 'force 必须为布尔值' })
+          return
+        }
+        try {
+          sendJson(res, 200, await this.channelManager.checkPluginUpdates(implementationId as string | undefined, force !== undefined ? { force } : {}))
         } catch (error) {
           const code = error instanceof RpcError ? error.code : undefined
           sendJson(res, code === 'NOT_FOUND' ? 404 : 500, {

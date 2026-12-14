@@ -82,16 +82,21 @@ describe('real Channel installation HTTP boundary', () => {
     expect(upgrade).not.toHaveBeenCalled()
     expect(rollback).not.toHaveBeenCalled()
 
-    // Invalid / unknown check-updates vs success
+    // Invalid / unknown check-updates vs success + force flag validation
     expect(await request('/api/channel-plugins/check-updates', 'POST', 'admin', { implementation_id: '  ' })).toMatchObject({
       status: 400,
       body: { code: 'INVALID_PARAMS' },
     })
+    expect(await request('/api/channel-plugins/check-updates', 'POST', 'admin', { force: 'nope' })).toMatchObject({
+      status: 400,
+      body: { code: 'INVALID_PARAMS' },
+    })
     check.mockResolvedValueOnce({ items: [{ implementation_id: 'channel-feishu', package_name: 'crabot-channel-feishu', installed_version: '0.1.1', latest_compatible_version: '0.1.4', update_available: true }] })
-    expect(await request('/api/channel-plugins/check-updates', 'POST', 'admin')).toMatchObject({
+    expect(await request('/api/channel-plugins/check-updates', 'POST', 'admin', { force: false })).toMatchObject({
       status: 200,
       body: { items: [expect.objectContaining({ update_available: true, latest_compatible_version: '0.1.4' })] },
     })
+    expect(check).toHaveBeenCalledWith(undefined, { force: false })
     check.mockRestore()
 
     // Unknown channel 404
@@ -152,6 +157,10 @@ describe('real Channel installation HTTP boundary', () => {
       experimental: expect.any(Boolean),
     })
 
+    expect(await request('/api/channel-plugins/refresh-catalog', 'POST', 'admin', { force: 'yes' })).toMatchObject({
+      status: 400,
+      body: { code: 'INVALID_PARAMS' },
+    })
     refresh.mockResolvedValueOnce({
       items: [{
         implementation_id: 'channel-matrix',
@@ -166,7 +175,7 @@ describe('real Channel installation HTTP boundary', () => {
       registry_serial: 2,
       refreshed_at: '2026-12-13T06:00:00.000Z',
     })
-    expect(await request('/api/channel-plugins/refresh-catalog', 'POST', 'admin', {})).toMatchObject({
+    expect(await request('/api/channel-plugins/refresh-catalog', 'POST', 'admin', { force: false })).toMatchObject({
       status: 200,
       body: {
         registry_serial: 2,
@@ -174,6 +183,7 @@ describe('real Channel installation HTTP boundary', () => {
         items: [expect.objectContaining({ implementation_id: 'channel-matrix', description: 'Matrix 渠道', experimental: false })],
       },
     })
+    expect(refresh).toHaveBeenCalledWith({ force: false })
 
     refresh.mockRejectedValueOnce(new Error('raw-internal-registry-leak /tmp/secret'))
     const errRes = await request('/api/channel-plugins/refresh-catalog', 'POST', 'admin', {})
