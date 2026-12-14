@@ -18,6 +18,17 @@ const born = (value: unknown) => typeof value === 'string' && /^[1-9][0-9]{0,19}
 const positive = (value: number) => Number.isSafeInteger(value) && value > 0 && value <= 0xfffffffe
 const fileId = (value: unknown) => typeof value === 'string' && /^[1-9][0-9]{0,19}$/.test(value)
 
+// Parses and binds bytes only. Each caller independently proves origin, ownership and effect.
+export function macVmTerminalContent(bytes: Buffer, original: MacUserSandboxVmTerminalBinding): MacUserSandboxVmTerminalRecord {
+  let value: MacUserSandboxVmTerminalRecord
+  try { value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) }
+  catch { throw unavailable() }
+  if (!closed(value, 'event,host_boot_id,started,subject,version,vm_id') || value.version !== 1
+    || !['stopped', 'not_started'].includes(value.event) || value.vm_id !== original.vm_id && !(value.event === 'not_started' && value.vm_id === null)
+    || !isDeepStrictEqual(value.subject, original.subject) || value.started !== original.started || value.host_boot_id !== original.host_boot_id) throw unavailable()
+  return value
+}
+
 /** Validates one original physical fact only. Core close, cold ownership and guest accounting remain separate. */
 export function readMacUserSandboxVmTerminal(fd: number, binding: MacUserSandboxVmTerminalBinding,
   host: TerminalHost): MacUserSandboxVmTerminalRecord {
@@ -44,10 +55,7 @@ export function readMacUserSandboxVmTerminal(fd: number, binding: MacUserSandbox
     let size = 0, count = 0
     while (size < bytes.length && (count = fs.readSync(fd, bytes, size, bytes.length - size, size)) > 0) size += count
     if (size !== Number(before.size)) throw unavailable()
-    const value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, size))) as MacUserSandboxVmTerminalRecord
-    if (!closed(value, 'event,host_boot_id,started,subject,version,vm_id') || value.version !== 1
-      || !['stopped', 'not_started'].includes(value.event) || value.vm_id !== original.vm_id && !(value.event === 'not_started' && value.vm_id === null)
-      || !isDeepStrictEqual(value.subject, original.subject) || value.started !== original.started || value.host_boot_id !== original.host_boot_id) throw unavailable()
+    const value = macVmTerminalContent(bytes.subarray(0, size), original)
     fs.fsyncSync(fd)
     if (host.confirmDurable() !== undefined) throw unavailable()
     current()

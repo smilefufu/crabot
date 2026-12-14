@@ -96,4 +96,5 @@ export interface MacUserVmOwnerRecord {
   binding: MacUserVmOwnerBinding
   original: MacUserVmOriginalIntent | null
   physical_outcome: 'held' | 'stopped' | 'not_started' | 'host_rebooted' | null
+  previous_terminal?: { host_boot_id: string; terminal: MacUserVmOriginalFile; sha256: string }
 }

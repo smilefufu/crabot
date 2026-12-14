@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { RuntimeRpcError, type WorkerProcessIdentity } from 'crabot-shared'
 import { ExecutionPlatformRecordFile } from './execution-platform-record-file.js'
 import { createMacUserSandboxVmCarrier } from './macos-user-vm-carrier.js'
+import { macVmTerminalContent } from './macos-user-vm-terminal.js'
 import { bindMacUserGuestHost } from './macos-user-guest-session.js'
 import { isMacUserVmOriginalIntent, isMacUserVmOwnerBinding, isMacUserVmOwnerRecord, sameMacVmOriginalFile } from './macos-user-vm-record.js'
 import type { MacUserVmOriginalFile, MacUserVmOriginalIntent, MacUserVmOwnerBinding, MacUserVmOwnerRecord, MacUserSandboxVmTerminalBinding } from './macos-user-vm-types.js'
@@ -44,6 +45,23 @@ function pinned(fd: number, name: string, directory: boolean, privateOnly: boole
     || stat.uid !== 0n && stat.uid !== BigInt(uid()) || stat.mode & 0o022n
     || privateOnly && (stat.uid !== BigInt(uid()) || (stat.mode & 0o7777n) !== (directory ? 0o700n : 0o600n))) unavailable()
   return stat
+}
+function terminalSnapshot(fd: number, name: string) {
+  const inspect = () => pinned(fd, name, false, true), before = inspect()
+  if (before.size > 8192n) unavailable()
+  const bytes = Buffer.alloc(Number(before.size))
+  let count = 0
+  while (count < bytes.length) {
+    const read = fs.readSync(fd, bytes, count, bytes.length - count, count)
+    if (!read) unavailable()
+    count += read
+  }
+  const requireCurrent = () => {
+    const after = inspect()
+    if ((['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'] as const).some(key => before[key] !== after[key])) unavailable()
+  }
+  requireCurrent()
+  return { bytes, sha256: createHash('sha256').update(bytes).digest('hex'), requireCurrent }
 }
 export function macVmHostBoot(): string {
   const id = execFileSync('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'],
@@ -150,7 +168,8 @@ export class MacUserVmPhysicalOwner {
     if (prior.physical_outcome === 'held' || !core || core.pid !== process.pid || core.executable !== this.selected.node
       || core.owner !== String(uid()) || diskFd === terminalFd) unavailable()
     const disk = pinned(diskFd, path.join(this.facility, 'disk.raw'), false, true), diskId = fileId(diskFd), terminal = fileId(terminalFd)
-    if (pinned(terminalFd, this.terminalPath(terminal), false, true).size !== 0n || disk.size <= 0n || disk.size > BigInt(Number.MAX_SAFE_INTEGER)
+    const targetName = this.terminalPath(terminal)
+    if (disk.size <= 0n || disk.size > BigInt(Number.MAX_SAFE_INTEGER)
       || prior.original && (!sameMacVmOriginalFile(prior.original.disk, diskId, prior.original.host_boot_id !== boot)
         || BigInt(prior.original.disk.bytes) !== disk.size || prior.original.vm_id === profile.vm_id)
       || prior.original && sameMacVmOriginalFile(prior.original.terminal, terminal, prior.original.terminal.device !== terminal.device)) unavailable()
@@ -159,8 +178,50 @@ export class MacUserVmPhysicalOwner {
       selected_core_id: this.selected.releaseId, native_executable: program, native_sha256: sha256,
       disk: { ...diskId, bytes: Number(disk.size) }, terminal, native: null }
     if (!isMacUserVmOriginalIntent(original, uid())) unavailable()
-    this.persist(prior, { ...prior, original, physical_outcome: 'held' })
+    const next: MacUserVmOwnerRecord = { ...prior, original, physical_outcome: 'held' }
+    if (prior.original) next.previous_terminal = this.rotateTerminal(prior, boot, diskFd, terminalFd, targetName)
+    else if (pinned(terminalFd, targetName, false, true).size !== 0n) unavailable()
+    this.persist(prior, next)
     return original
+  }
+
+  private rotateTerminal(prior: MacUserVmOwnerRecord, boot: string, diskFd: number, targetFd: number, targetName: string) {
+    const current = prior.original!, outcome = prior.physical_outcome, previous = prior.previous_terminal
+    if (!current.native || !outcome || outcome === 'held' || outcome === 'host_rebooted' && boot === current.host_boot_id) return unavailable()
+    const other = path.basename(targetName) === 'terminal-0' ? 'terminal-1' : 'terminal-0'
+    const currentName = path.join(this.facility, other), currentFd = fs.openSync(currentName, readFlags)
+    try {
+      const checkSources = () => {
+        if (!isDeepStrictEqual(this.read(), prior) || macVmHostBoot() !== boot
+          || pinned(diskFd, path.join(this.facility, 'disk.raw'), false, true).size !== BigInt(current.disk.bytes)
+          || !sameMacVmOriginalFile(current.disk, fileId(diskFd), boot !== current.host_boot_id)
+          || !sameMacVmOriginalFile(current.terminal, fileId(currentFd), boot !== current.host_boot_id)
+          || previous && !sameMacVmOriginalFile(previous.terminal, fileId(targetFd), boot !== previous.host_boot_id)) unavailable()
+      }
+      checkSources()
+      if (!isDeepStrictEqual(this.record.confirmDurable(), prior)) unavailable()
+      const settled = terminalSnapshot(currentFd, currentName)
+      if (settled.bytes.length) {
+        const receipt = macVmTerminalContent(settled.bytes, this.terminalBinding(current, current.native))
+        if (outcome !== 'host_rebooted' && receipt.event !== outcome) unavailable()
+      } else if (outcome !== 'host_rebooted') unavailable()
+      const target = terminalSnapshot(targetFd, targetName)
+      if (target.bytes.length && (!previous || previous.sha256 !== target.sha256)) {
+        throw new RuntimeRpcError('NOT_READY', '备用退出记录的来源或内容无法核验。请保留原安装和私有盘，恢复原记录后从管理后台重试。')
+      }
+      checkSources()
+      settled.requireCurrent()
+      target.requireCurrent()
+      if (previous) {
+        if (target.bytes.length) fs.ftruncateSync(targetFd, 0)
+        // A verified empty previous slot may have been cleared before its last sync completed.
+        fs.fsyncSync(targetFd)
+      }
+      checkSources()
+      settled.requireCurrent()
+      if (pinned(targetFd, targetName, false, true).size !== 0n) unavailable()
+      return { host_boot_id: current.host_boot_id, terminal: current.terminal, sha256: settled.sha256 }
+    } finally { fs.closeSync(currentFd) }
   }
 
   /** Local qualified owner only. The caller holds its four original descriptors until confirmed physical exit. */

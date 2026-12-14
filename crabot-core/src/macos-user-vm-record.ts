@@ -44,8 +44,14 @@ export function isMacUserVmOriginalIntent(value: unknown, owner: number): value 
     && value.native.parent === value.core.pid && value.native.executable === value.native_executable
 }
 export function isMacUserVmOwnerRecord(value: unknown): value is MacUserVmOwnerRecord {
-  if (!closed(value, 'binding,original,physical_outcome,version') || value.version !== 1 || !isMacUserVmOwnerBinding(value.binding)) return false
-  if (value.original === null) return value.physical_outcome === null
+  const withPrevious = !!value && typeof value === 'object' && 'previous_terminal' in value
+  if (!closed(value, withPrevious ? 'binding,original,physical_outcome,previous_terminal,version' : 'binding,original,physical_outcome,version')) return false
+  if (value.version !== 1 || !isMacUserVmOwnerBinding(value.binding)) return false
+  if (value.original === null) return !withPrevious && value.physical_outcome === null
+  if (withPrevious) {
+    const prior = value.previous_terminal
+    if (!closed(prior, 'host_boot_id,sha256,terminal') || !uuid(prior.host_boot_id) || !digest(prior.sha256) || !file(prior.terminal)) return false
+  }
   return isMacUserVmOriginalIntent(value.original, value.binding.owner_uid)
     && (value.physical_outcome === 'held' || value.original.native !== null
       && (value.physical_outcome === 'stopped' || value.physical_outcome === 'not_started' || value.physical_outcome === 'host_rebooted'))

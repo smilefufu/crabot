@@ -133,3 +133,83 @@ describe.skipIf(process.platform !== 'darwin')('macOS original VM reservations',
     expect(fs.existsSync(f.enrollment)).toBe(false)
   })
 })
+
+describe.skipIf(process.platform !== 'darwin')('two original Mac terminal slots', () => {
+  function slots(current: 'stopped' | 'not_started' | 'host_rebooted' = 'stopped') {
+    const f = fixture(), o = f.prior.original!, producer = o.native!
+    if (current === 'host_rebooted') o.host_boot_id = randomUUID()
+    const receipt = Buffer.from(JSON.stringify({ version: 1, event: current === 'not_started' ? 'not_started' : 'stopped',
+      vm_id: current === 'not_started' ? null : o.vm_id, host_boot_id: o.host_boot_id, started: producer.started,
+      subject: { pid: producer.pid, parent_pid: o.core.pid, parent_started: o.core.started, owner_uid: f.prior.binding.owner_uid } }) + '\n')
+    const alternate = path.join(f.facility, 'terminal-1'), disk = fs.openSync(f.disk, 'r+')
+    const previous = fs.openSync(alternate, 'wx+', 0o600)
+    cleanups.push(() => { fs.closeSync(disk); fs.closeSync(previous) })
+    if (current !== 'host_rebooted') fs.writeFileSync(f.terminal, receipt)
+    const oldBytes = Buffer.from('already authenticated bytes from two generations ago')
+    fs.writeSync(previous, oldBytes)
+    const bin = require(require('../../scripts/lib/native-build.cjs').resolveNative(path.resolve(__dirname, '../..')))
+    const sha = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex')
+    const reference = { host_boot_id: macVmHostBoot(), terminal: bin.inspectMacVmOriginal(previous), sha256: sha(oldBytes) }
+    const profile = { vm_id: randomUUID(), cpu_count: 1, memory_bytes: 1024 ** 3, kernel_sha256: '2'.repeat(64), initrd_sha256: '3'.repeat(64) }
+    const state = { ...f.prior, physical_outcome: current, previous_terminal: reference }
+    f.store(f.record, state)
+    return { f, state, reference, receipt, oldBytes, alternate, previous, sha,
+      reserve: (owner: MacUserVmPhysicalOwner, fd = previous) => owner.reserve(profile, disk, fd) }
+  }
+  it.each(['stopped', 'not_started', 'host_rebooted'] as const)('collects only the older slot and keeps the settled %s source', current => {
+    const s = slots(current), owner = s.f.open(), before = fs.readFileSync(s.f.terminal)
+    s.reserve(owner)
+    expect(fs.readFileSync(s.f.terminal)).toEqual(before)
+    expect(fs.statSync(s.alternate).size).toBe(0)
+    expect(owner.read()).toMatchObject({ physical_outcome: 'held', original: { native: null }, previous_terminal: {
+      host_boot_id: s.state.original!.host_boot_id, terminal: s.state.original!.terminal, sha256: s.sha(before) } })
+    expect(() => s.reserve(owner)).toThrow()
+  })
+  it('retains a complete original receipt across a settled host reboot and rejects unrelated nonempty bytes', () => {
+    const s = slots('host_rebooted'), owner = s.f.open()
+    fs.writeFileSync(s.f.terminal, 'invalid original terminal')
+    expect(() => s.reserve(owner)).toThrow()
+    expect(fs.readFileSync(s.alternate)).toEqual(s.oldBytes)
+    fs.writeFileSync(s.f.terminal, s.receipt)
+    s.reserve(owner)
+    expect(owner.read().previous_terminal?.sha256).toBe(s.sha(s.receipt))
+  })
+  it.each(['unrecorded', 'replaced', 'changed', 'bad-current', 'empty-stopped', 'changed-disk', 'still-held', 'bad-reference'] as const)('preserves all original bytes and the published state for %s', fault => {
+    const s = slots()
+    if (fault === 'unrecorded') s.f.store(s.f.record, { ...s.f.prior, physical_outcome: 'stopped' })
+    if (fault === 'replaced') { fs.renameSync(s.alternate, s.alternate + '.kept'); fs.writeFileSync(s.alternate, '', { mode: 0o600 }) }
+    if (fault === 'changed') fs.writeFileSync(s.alternate, 'different')
+    if (fault === 'bad-current') fs.writeFileSync(s.f.terminal, JSON.stringify({ ...JSON.parse(s.receipt.toString()), vm_id: randomUUID() }))
+    if (fault === 'empty-stopped') fs.truncateSync(s.f.terminal, 0)
+    if (fault === 'changed-disk') { fs.renameSync(s.f.disk, s.f.disk + '.kept'); fs.writeFileSync(s.f.disk, 'disk', { mode: 0o600 }) }
+    if (fault === 'still-held') s.f.store(s.f.record, { ...s.state, physical_outcome: 'held' })
+    if (fault === 'bad-reference') s.f.store(s.f.record, { ...s.state, previous_terminal: { ...s.reference, extra: 1 } })
+    const bytes = [s.f.terminal, s.alternate, s.f.record].map(f => fs.readFileSync(f))
+    const fd = fs.openSync(s.alternate, 'r+')
+    try { expect(() => s.reserve(s.f.open(), fd)).toThrow() } finally { fs.closeSync(fd) }
+    expect([s.f.terminal, s.alternate, s.f.record].map(f => fs.readFileSync(f))).toEqual(bytes)
+  })
+  it.each(['before-clear', 'after-clear', 'after-sync', 'before-publish', 'after-publish'] as const)('recovers after interruption %s using the original locked files', phase => {
+    const s = slots(), owner = s.f.open()
+    let cleared = false
+    const truncate = fs.ftruncateSync, sync = fs.fsyncSync, rename = fs.renameSync
+    fs.ftruncateSync = (fd, length) => {
+      if (fd === s.previous && phase === 'before-clear') throw Error('test interrupted before clear')
+      truncate(fd,length)
+      if (fd === s.previous) { cleared = true; if (phase === 'after-clear') throw Error('test interrupted after clear') }
+    }
+    fs.fsyncSync = fd => { sync(fd); if (cleared && fd === s.previous && phase === 'after-sync') throw Error('test interrupted after sync') }
+    fs.renameSync = (from,to) => {
+      if (to === s.f.record && phase === 'before-publish') throw Error('test interrupted before publish')
+      rename(from,to)
+      if (to === s.f.record && phase === 'after-publish') throw Error('test interrupted after publish')
+    }
+    try { expect(() => s.reserve(owner)).toThrow() }
+    finally { fs.ftruncateSync=truncate;fs.fsyncSync=sync;fs.renameSync=rename;owner.close() }
+    expect(fs.readFileSync(s.f.terminal)).toEqual(s.receipt)
+    const retry=s.f.open()
+    if (phase === 'after-publish') { expect(retry.read().physical_outcome).toBe('held');expect(() => s.reserve(retry)).toThrow() }
+    else { expect(retry.read().physical_outcome).toBe('stopped');expect(() => s.reserve(retry)).not.toThrow() }
+    expect(fs.statSync(s.alternate).size).toBe(0)
+  })
+})
