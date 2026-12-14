@@ -94,8 +94,21 @@ if (missing.length > 0) {
   process.exit(1)
 }
 
-const native = createRequire(join(resolve(stagingDir), 'package.json'))('./crabot-native/build/Release/crabot-native.node')
+const stagedRequire = createRequire(join(resolve(stagingDir), 'package.json'))
+const native = stagedRequire('./crabot-native/build/Release/crabot-native.node')
 if (native.inspectProcess(process.pid)?.pid !== process.pid) throw new Error('Release native process helper cannot inspect its own runtime')
+if (process.platform === 'win32') {
+  const owner = stagedRequire('./scripts/lib/windows-execution-owner.cjs')
+  if (typeof owner.createWindowsMxcExecutionOwner !== 'function' || typeof owner.unpreparedWindowsExecutionReasons !== 'function') {
+    throw new Error('Release Windows execution owner is incomplete')
+  }
+  const binding = stagedRequire('./scripts/lib/process-identity.cjs')
+  for (const method of ['isWindowsExecutionStandardUser', 'createWindowsExecutionScope', 'reserveWindowsExecutionWork',
+    'prepareWindowsExecutionWork', 'observeWindowsExecutionWork', 'resumeWindowsExecutionWork',
+    'terminateWindowsExecutionWork', 'closeWindowsExecutionWork', 'closeWindowsExecutionScope']) {
+    if (typeof binding[method] !== 'function') throw new Error('Release Windows Job binding is missing ' + method)
+  }
+}
 runtime.loadRuntime(stagingDir, { full: true })
 computerUseRuntime.loadRuntime(stagingDir, { full: true })
 
