@@ -409,4 +409,126 @@ describe('handleMessageReceived —— 入站分流（P7/PR A 测试网 ①）',
       expect(internals.crabSelfHandles.has('wechat')).toBe(false)
     })
   })
+
+  describe('直接回复/引用 Crabot 原话绕过 group_attention 延迟', () => {
+    it('热路径命中近期出站缓存时立即进入 group lane 且不发起 get_message RPC', async () => {
+      boot({ configured: true, attentionMinMs: 120_000 })
+      const friend = makeFriend('f-1')
+      ;(internals as unknown as { recordOutboundMessageId: (c: string, s: string, m: string) => void })
+        .recordOutboundMessageId('feishu-fengyan', 'group-1', 'om_bot_1')
+
+      const base = makeMessage({ id: 'hm-warm', type: 'group', channelId: 'feishu-fengyan', sessionId: 'group-1' })
+      await internals.onEvent(authorizedEvent({
+        message: {
+          ...base,
+          features: { is_mention_crab: false, reply_to_message_id: 'om_bot_1', thread_id: 'omt_1' },
+        },
+        friend,
+      }))
+      await new Promise((resolve) => process.nextTick(resolve))
+
+      expect(internals.attentionScheduler.getBufferSize('group-1')).toBe(0)
+      expect(rpcCalls.filter(c => c.method === 'get_message')).toHaveLength(0)
+      expect(landings).toHaveLength(1)
+      expect(landings[0].path).toBe('group')
+      if (landings[0].path === 'group') {
+        expect(landings[0].batch[0].messages.map(m => m.message.platform_message_id)).toEqual(['hm-warm'])
+      }
+    })
+
+    it('冷路径通过 get_message + Bot 身份立即放行并回填缓存供后续复用', async () => {
+      boot({ configured: true, attentionMinMs: 120_000 })
+      internals.channelPorts.set('feishu-fengyan', 18003)
+      const friend = makeFriend('f-1')
+      let getMessageCalls = 0
+      internals.rpcClient.call = async (port, method, params) => {
+        rpcCalls.push({ port: port as number, method: method as string, params })
+        if (method === 'get_message') {
+          getMessageCalls += 1
+          return {
+            platform_message_id: 'om_bot_old',
+            sender: { platform_user_id: 'ou_bot', platform_display_name: '棉花糖' },
+            content: { type: 'text', text: '收到' },
+            features: { is_mention_crab: false },
+            platform_timestamp: '2026-12-14T08:06:27.000Z',
+          }
+        }
+        return {}
+      }
+
+      const first = makeMessage({ id: 'hm-cold-1', type: 'group', channelId: 'feishu-fengyan', sessionId: 'group-1' })
+      await internals.onEvent(authorizedEvent({
+        message: {
+          ...first,
+          features: { is_mention_crab: false, reply_to_message_id: 'om_bot_old', thread_id: 'omt_1' },
+        },
+        friend,
+        crab_display_name: '棉花糖',
+        crab_self_handle: '@ou_bot',
+      }))
+      await new Promise((resolve) => process.nextTick(resolve))
+
+      expect(getMessageCalls).toBe(1)
+      expect(internals.attentionScheduler.getBufferSize('group-1')).toBe(0)
+      expect(landings).toHaveLength(1)
+
+      const second = makeMessage({ id: 'hm-cold-2', type: 'group', channelId: 'feishu-fengyan', sessionId: 'group-1' })
+      await internals.onEvent(authorizedEvent({
+        message: {
+          ...second,
+          features: { is_mention_crab: false, reply_to_message_id: 'om_bot_old', thread_id: 'omt_1' },
+        },
+        friend,
+      }))
+      await new Promise((resolve) => process.nextTick(resolve))
+
+      expect(getMessageCalls).toBe(1)
+      expect(landings).toHaveLength(2)
+    })
+
+    it('回复他人消息或 get_message 失败时降级保留在 group_attention 缓冲中', async () => {
+      boot({ configured: true, attentionMinMs: 120_000 })
+      internals.channelPorts.set('feishu-fengyan', 18003)
+      const friend = makeFriend('f-1')
+      internals.rpcClient.call = async (port, method, params) => {
+        rpcCalls.push({ port: port as number, method: method as string, params })
+        const p = params as { platform_message_id?: string }
+        if (method === 'get_message' && p.platform_message_id === 'om_human_1') {
+          return {
+            platform_message_id: 'om_human_1',
+            sender: { platform_user_id: 'ou_human', platform_display_name: '张三' },
+            content: { type: 'text', text: '普通人类发言' },
+            features: { is_mention_crab: false },
+            platform_timestamp: '2026-12-14T08:06:27.000Z',
+          }
+        }
+        if (method === 'get_message') throw new Error('channel unavailable')
+        return {}
+      }
+
+      const toHuman = makeMessage({ id: 'hm-human', type: 'group', channelId: 'feishu-fengyan', sessionId: 'group-1' })
+      await internals.onEvent(authorizedEvent({
+        message: {
+          ...toHuman,
+          features: { is_mention_crab: false, reply_to_message_id: 'om_human_1', thread_id: 'omt_1' },
+        },
+        friend,
+        crab_display_name: '棉花糖',
+        crab_self_handle: '@ou_bot',
+      }))
+
+      const onError = makeMessage({ id: 'hm-err', type: 'group', channelId: 'feishu-fengyan', sessionId: 'group-2' })
+      await internals.onEvent(authorizedEvent({
+        message: {
+          ...onError,
+          features: { is_mention_crab: false, reply_to_message_id: 'om_missing', thread_id: 'omt_2' },
+        },
+        friend,
+      }))
+
+      expect(internals.attentionScheduler.getBufferSize('group-1')).toBe(1)
+      expect(internals.attentionScheduler.getBufferSize('group-2')).toBe(1)
+      expect(landings).toHaveLength(0)
+    })
+  })
 })

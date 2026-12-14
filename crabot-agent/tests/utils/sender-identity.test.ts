@@ -106,4 +106,37 @@ describe('resolveSenderIdentity', () => {
     const msg = makeMsg({ platform_user_id: 'assistant', platform_display_name: 'Crabot' })
     expect(resolveSenderIdentity({ msg, senderFriend: baseFriend })).toBe('assistant')
   })
+
+  it('platform_user_id="_self" → assistant（wechat 缓存出站）', () => {
+    const msg = makeMsg({ platform_user_id: '_self', platform_display_name: 'bot', type: 'group' })
+    expect(resolveSenderIdentity({ msg, senderFriend: baseFriend, isGroup: true })).toBe('assistant')
+  })
+
+  it('Feishu/Matrix 群出站命中 crabSelfHandle → assistant', () => {
+    const feishuMsg = makeMsg({ platform_user_id: 'ou_bot_1', platform_display_name: '棉花糖', type: 'group' })
+    expect(resolveSenderIdentity({
+      msg: feishuMsg,
+      senderFriend: baseFriend,
+      crabSelfHandle: '@ou_bot_1',
+      isGroup: true,
+    })).toBe('assistant')
+
+    const matrixMsg = makeMsg({ platform_user_id: '@crabot:im.example', platform_display_name: 'Crabot', type: 'group' })
+    expect(resolveSenderIdentity({
+      msg: matrixMsg,
+      senderFriend: baseFriend,
+      crabSelfHandle: '@crabot:im.example',
+      isGroup: true,
+    })).toBe('assistant')
+  })
+
+  it('isKnownOutbound=true 时直接归为 assistant', () => {
+    const msg = makeMsg({ platform_user_id: 'unknown_id', platform_display_name: '未知昵称', type: 'group' })
+    expect(resolveSenderIdentity({
+      msg,
+      senderFriend: baseFriend,
+      isKnownOutbound: true,
+      isGroup: true,
+    })).toBe('assistant')
+  })
 })

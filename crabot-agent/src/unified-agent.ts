@@ -38,6 +38,7 @@ import { assertWorkspaceExecutionAllowed, ModuleBase, RpcError, generateId, sha2
   type VerifyExecutionReadyResult, type AgentCliExecutionRef, type ModuleConfig, type Event, type ModuleId,
   type ReconnectMcpServerParams, type ReconnectMcpServerResult } from 'crabot-shared'
 import { resolveTimezone } from './utils/time.js'
+import { resolveSenderIdentity } from './utils/sender-identity.js'
 import type {
   UnifiedAgentConfig,
   OrchestrationConfig,
@@ -818,6 +819,73 @@ export class UnifiedAgent extends ModuleBase {
    * 用于 manager / worker prompt 区分多 bot 群里"哪个 @ 是我"。
    */
   private crabSelfHandles: Map<ModuleId, string> = new Map()
+  /** 近期已发出的平台消息 ID（有界 FIFO 集合），用于同步识别直接回复/引用 Crabot 原话，避免每条 reply_to 都冷查 get_message。 */
+  private readonly recentOutboundMessageIds = new Set<string>()
+  private static readonly MAX_RECENT_OUTBOUND_IDS = 2000
+
+  private recordOutboundMessageId(channelId: string, sessionId: string, platformMessageId?: string): void {
+    if (!platformMessageId) return
+    const key = `${channelId}\0${sessionId}\0${platformMessageId}`
+    if (this.recentOutboundMessageIds.has(key)) return
+    this.recentOutboundMessageIds.add(key)
+    if (this.recentOutboundMessageIds.size > UnifiedAgent.MAX_RECENT_OUTBOUND_IDS) {
+      const oldest = this.recentOutboundMessageIds.values().next().value
+      if (oldest !== undefined) this.recentOutboundMessageIds.delete(oldest)
+    }
+  }
+
+  private isKnownOutboundMessage(channelId: string, sessionId: string, platformMessageId: string): boolean {
+    if (!platformMessageId) return false
+    return this.recentOutboundMessageIds.has(`${channelId}\0${sessionId}\0${platformMessageId}`)
+  }
+
+  private async isDirectReplyToCrab(
+    channelId: ModuleId,
+    sessionId: SessionId,
+    targetId: string,
+    fallbackTimestamp: string,
+  ): Promise<boolean> {
+    if (this.isKnownOutboundMessage(channelId, sessionId, targetId)) return true
+    try {
+      const channelPort = await this.getChannelPort(channelId)
+      if (!channelPort) return false
+      const res = await this.rpcClient.call<
+        { session_id: string; platform_message_id: string },
+        {
+          platform_message_id?: string
+          sender?: { platform_user_id: string; platform_display_name?: string }
+          content?: { type?: string; text?: string }
+          features?: { is_mention_crab?: boolean }
+          platform_timestamp?: string
+        }
+      >(channelPort, 'get_message', { session_id: sessionId, platform_message_id: targetId }, this.config.moduleId, undefined, { timeoutMs: 2000 })
+      if (!res?.sender) return false
+      const msg: ChannelMessage = {
+        platform_message_id: res.platform_message_id ?? targetId,
+        session: { session_id: sessionId, channel_id: channelId, type: 'group' },
+        sender: {
+          platform_user_id: res.sender.platform_user_id,
+          platform_display_name: res.sender.platform_display_name ?? '',
+        },
+        content: {
+          type: (res.content?.type as ChannelMessage['content']['type']) ?? 'text',
+          ...(res.content?.text !== undefined ? { text: res.content.text } : {}),
+        },
+        features: { is_mention_crab: res.features?.is_mention_crab ?? false },
+        platform_timestamp: res.platform_timestamp ?? fallbackTimestamp,
+      }
+      const isAssistant = resolveSenderIdentity({
+        msg,
+        crabDisplayName: this.crabDisplayNames.get(channelId),
+        crabSelfHandle: this.crabSelfHandles.get(channelId),
+        isGroup: true,
+      }) === 'assistant'
+      if (isAssistant) this.recordOutboundMessageId(channelId, sessionId, targetId)
+      return isAssistant
+    } catch {
+      return false
+    }
+  }
 
   /** Per-worker serialization preserves background-shell exit order across async log rendering. */
   private readonly builtinBgDeliveryTails = new Map<string, Promise<void>>()
@@ -1415,6 +1483,13 @@ export class UnifiedAgent extends ModuleBase {
         // 飞书只读工具仅在存在对应 Channel 实例时注入；探测在 onStart 执行，
         // 必须使用 getter，避免构造时固定为 false。
         get enableFeishuDocTool(): boolean { return self.feishuChannelAvailable },
+        onDispatched: (entry, sendResult) => {
+          self.recordOutboundMessageId(entry.channel_id, entry.session_id, sendResult.platform_message_id)
+        },
+        getCrabDisplayName: (channelId) => self.crabDisplayNames.get(channelId),
+        getCrabSelfHandle: (channelId) => self.crabSelfHandles.get(channelId),
+        isKnownOutboundMessage: (channelId, sessionId, platformMessageId) =>
+          self.isKnownOutboundMessage(channelId, sessionId, platformMessageId),
         // P6-A §11.5-9：Admin Chat 出站 delivery 事务钩子（只作用于 exact admin-web::admin-chat）。
         adminChatDelivery: {
           prepare: (entry, content) => self.prepareAdminChatDelivery(entry, content),
@@ -2671,9 +2746,20 @@ export class UnifiedAgent extends ModuleBase {
       this.crabSelfHandles.set(session.channel_id, crab_self_handle)
     }
 
-    // 群聊消息走注意力调度（@mention 消息立即触发巡检）
+    // 群聊消息走注意力调度（@mention 或直接回复/引用 Crabot 原话立即触发巡检）
     if (session.type === 'group') {
-      this.attentionScheduler.enqueue(session.session_id, message, friend)
+      const replyTargetId = message.features.quote_message_id ?? message.features.reply_to_message_id
+      let immediate = message.features.is_mention_crab
+      if (!immediate && replyTargetId) {
+        immediate = this.isKnownOutboundMessage(session.channel_id, session.session_id, replyTargetId)
+          || await this.isDirectReplyToCrab(session.channel_id, session.session_id, replyTargetId, message.platform_timestamp)
+      }
+      this.attentionScheduler.enqueue(
+        session.session_id,
+        message,
+        friend,
+        immediate ? { immediate: true } : undefined,
+      )
       return
     }
 

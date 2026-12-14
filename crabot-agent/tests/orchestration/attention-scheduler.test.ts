@@ -45,4 +45,19 @@ describe('AttentionScheduler snapshot', () => {
     expect(scheduler.snapshotBuffer('missing')).toEqual([])
     expect(scheduler.getBufferSize('missing')).toBe(0)
   })
+
+  it('immediate=true 时即使 is_mention_crab=false 也立即触发巡检（直接回复 Crabot）', () => {
+    const flush = vi.fn(async () => undefined)
+    const scheduler = new AttentionScheduler(
+      { group_attention_min_ms: 120_000, group_attention_max_ms: 1_800_000 },
+      flush,
+    )
+    const msg = message('pm-reply-to-bot', '看看话题里能不能收到')
+    scheduler.enqueue('group-1', msg, {} as Friend, { immediate: true })
+
+    expect(flush).toHaveBeenCalledTimes(1)
+    expect(flush).toHaveBeenCalledWith('group-1', [expect.objectContaining({ message: msg })])
+    expect(scheduler.getBufferSize('group-1')).toBe(0)
+    scheduler.stopAll()
+  })
 })

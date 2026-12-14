@@ -25,23 +25,39 @@ export function resolveSenderIdentity(args: {
   msg?: ChannelMessage
   senderFriend?: Friend
   crabDisplayName?: string
+  crabSelfHandle?: string
+  isKnownOutbound?: boolean
   /** 显式覆盖；否则从 msg.session.type 推断 */
   isGroup?: boolean
   /** backward-compat 显式标记 */
   from_crab?: boolean
 }): SenderIdentity {
-  if (args.from_crab) return 'assistant'
+  if (args.from_crab || args.isKnownOutbound) return 'assistant'
   if (!args.msg) return 'stranger'
 
-  const { msg, senderFriend, crabDisplayName } = args
+  const { msg, senderFriend, crabDisplayName, crabSelfHandle } = args
   const isGroup = args.isGroup ?? (msg.session.type === 'group')
 
-  // channel-outbound 兜底标识：telegram message-store outbound 用 'self'，
+  // channel-outbound 兜底标识：telegram message-store outbound 用 'self'，wechat 用 '_self'，
   // admin-web get_chat_history assistant 消息用 'assistant'，
   // dispatcher 预回复注入的 ChannelMessage 也用 'self'。
   // Spec: 2026-06-03-dispatcher-immediate-reply-and-overdue-removal-design.md §6
-  if (msg.sender.platform_user_id === 'self' || msg.sender.platform_user_id === 'assistant') {
+  if (
+    msg.sender.platform_user_id === 'self' ||
+    msg.sender.platform_user_id === '_self' ||
+    msg.sender.platform_user_id === 'assistant'
+  ) {
     return 'assistant'
+  }
+
+  if (crabSelfHandle) {
+    const normalized = crabSelfHandle.startsWith('@') ? crabSelfHandle.slice(1) : crabSelfHandle
+    if (
+      normalized &&
+      (msg.sender.platform_user_id === crabSelfHandle || msg.sender.platform_user_id === normalized)
+    ) {
+      return 'assistant'
+    }
   }
 
   if (crabDisplayName && msg.sender.platform_display_name === crabDisplayName) {
