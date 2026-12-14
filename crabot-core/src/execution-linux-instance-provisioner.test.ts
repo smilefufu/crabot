@@ -96,6 +96,22 @@ describe.skipIf(process.platform === 'win32')('online provisioning state and liv
     expect(f.store.list('provision')).toEqual([])
   })
 
+  it('keeps the original ledger intact when a new account has no eligible workspace', async () => {
+    const f = fixture()
+    const before = f.ledger.snapshot()
+    f.dependencies.verifyWorkspaceSource = vi.fn(() => { throw new Error('missing original workspace') })
+    await expect(f.call()).rejects.toMatchObject({ code: 'NOT_READY' })
+    expect(f.store.list('provision')).toEqual([])
+    expect(f.ledger.snapshot()).toEqual(before)
+    expect(f.dependencies.prepare).not.toHaveBeenCalled()
+    f.dependencies.verifyWorkspaceSource = vi.fn()
+    await expect(f.call()).resolves.toMatchObject({ prepared: true })
+    f.dependencies.verifyWorkspaceSource = vi.fn(() => { throw new Error('existing operation must observe its original effects') })
+    await expect(f.call()).resolves.toMatchObject({ prepared: true })
+    expect(f.dependencies.verifyWorkspaceSource).not.toHaveBeenCalled()
+    expect(f.dependencies.prepare).toHaveBeenCalledOnce()
+  })
+
   it('retains an unknown dispatched attempt and B; a new owner observes it without replay', async () => {
     const f = fixture();vi.mocked(f.dependencies.prepare).mockRejectedValueOnce(new Error('private OS error'))
     await expect(f.call()).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' })

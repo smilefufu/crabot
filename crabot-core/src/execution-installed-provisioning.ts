@@ -22,12 +22,14 @@ type Account = LinuxExecutionServiceConfiguration['controls'][number]['account']
 const state = '/var/lib/crabot-execution', workspaceRoot = '/run/crabot-execution-workspaces'
 interface Receipt { version: 1; operation_id: string; binding_sha256: string; profile_sha256: string; prepared: LinuxExecutionPreparedInstance }
 const receiptDirectory = state + '/provision-results', receiptMaximum = 65536
-type Stage = 'probe_parents' | 'create_parents' | 'prepare_workspace' | 'verify_original_effects' | 'persist_prepare_receipt' | 'read_original_receipt'
+type Stage = 'probe_parents' | 'create_parents' | 'verify_workspace_source' | 'prepare_workspace' | 'verify_original_effects' | 'persist_prepare_receipt' | 'read_original_receipt'
 function diagnose(uid: number, stage: Stage, error: unknown): void {
   const code = error instanceof ExecutionControlError ? error.code : 'OPERATION_FAILED'
   let repair: string
   if (stage === 'persist_prepare_receipt' || stage === 'read_original_receipt') {
     repair = '检查原 provision-results/u' + uid + '.json、目录权限、可用空间及匹配发行；保留原意图与收据，不重建空记录。'
+  } else if (stage === 'verify_workspace_source') {
+    repair = '请从本人原安装初始化默认工作区，并核对现有目录的归属与权限后重试。首次开通尚未预留额度。'
   } else if (stage === 'prepare_workspace') {
     repair = '检查本人原 workspaces/default 的身份、私有权限及原只读挂载事实；不放宽跨用户权限或重复挂载。'
   } else {
@@ -235,11 +237,16 @@ export function installedExecutionProvisioning(profile: LinuxExecutionInstalledP
       if (!read('/sys/fs/cgroup' + role.cgroup_path + '/cgroup.events').split('\n').includes('populated 0')) return unknown()
     }
   }
+  const verifySource = (plan: LinuxExecutionInstancePlan, current: () => void) => verifyLinuxExecutionWorkspaceSource(anchor(plan), current)
   return {
     resolve,
+    verifyWorkspaceSource: (plan: LinuxExecutionInstancePlan, current: () => void) => {
+      try { verifySource(plan, current) }
+      catch (error) { diagnose(plan.account.uid, 'verify_workspace_source', error);throw error }
+    },
     boot: {
       source: readReceipt,
-      verifySource: (plan: LinuxExecutionInstancePlan, current: () => void) => verifyLinuxExecutionWorkspaceSource(anchor(plan), current),
+      verifySource,
       prepare: async (plan: LinuxExecutionInstancePlan, operationId: string, current: () => void) => {
         if (!controlUuid(operationId)) return unknown()
         const prepared = await createResources(plan, 'crabot-boot-' + operationId, current, () => {})

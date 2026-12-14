@@ -33,6 +33,7 @@ interface Dependencies {
   assertOwner(): void
   resolve(uid: number): LinuxExecutionInstancePlan
   qualify(): Promise<boolean>
+  verifyWorkspaceSource?(plan: LinuxExecutionInstancePlan, assertCurrent: () => void): void
   prepare(plan: LinuxExecutionInstancePlan, original: ExecutionInstanceProvision, assertCurrent: () => void): Promise<LinuxExecutionPreparedInstance>
   /** Read-only original-effect observation. not_dispatched requires proof of no prior OS dispatch. */
   observe(plan: LinuxExecutionInstancePlan, original: ExecutionInstanceProvision, assertCurrent: () => void): Promise<LinuxExecutionPreparedInstance | 'not_dispatched' | null>
@@ -69,6 +70,8 @@ export class LinuxExecutionInstanceProvisioner {
         || this.store.list('control_slot').some(item => item.uid === uid && item.instance_id !== plan.instance_id)) return failure('STALE_INSTANCE')
       original = this.store.read('provision', plan.instance_id)
       if (!original) {
+        this.dependencies.verifyWorkspaceSource?.(plan, current)
+        current()
         original = { version: 1, operation_id: randomUUID(), uid, instance_id: plan.instance_id,
           binding_sha256: executionInstanceBinding(plan), profile_sha256: plan.profile_sha256, phase: 'reserved' }
         const reserved = this.ledger.registerProvision({ instance_id: plan.instance_id, limit: plan.limit }, plan.baselines, original)

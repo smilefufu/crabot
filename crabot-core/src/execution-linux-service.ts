@@ -97,7 +97,7 @@ interface Dependencies {
   checkPolicy(context: ExecutionControlContext): Promise<Omit<ExecutionControlStatus, 'owner'>>
   assertAvailable(peer: WorkerProcessIdentity, uid: number, method: 'start_core' | 'stop_core' | 'prepare_instance' | 'recover_instance'): void | Promise<void>
   diagnose?(value: LinuxExecutionManagedCoreDiagnostic): void
-  provisioning?: Pick<ConstructorParameters<typeof LinuxExecutionInstanceProvisioner>[2], 'resolve' | 'prepare' | 'observe'>
+  provisioning?: Pick<ConstructorParameters<typeof LinuxExecutionInstanceProvisioner>[2], 'resolve' | 'prepare' | 'observe' | 'verifyWorkspaceSource'>
   poolAccounts?: Pick<ConstructorParameters<typeof ExecutionPoolAccountProvisioner>[2], 'resolve' | 'prepare' | 'observe'>
   workCpu?: Pick<LinuxExecutionWorkCpu, 'ready' | 'apply'>
   poolBootSource?(store: ExecutionPlatformState, baseline_id: string): ExecutionPoolBootSlotSource
@@ -395,6 +395,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
     const authority = new ExecutionControlAuthority(d.native, accounts, c.programs.node, c.programs.core, c.boot_id, births.verify)
     const provisioner = store && d.provisioning && ledger instanceof SqliteExecutionResourceLedger
       ? new LinuxExecutionInstanceProvisioner(store, ledger, { assertOwner,
+        verifyWorkspaceSource: d.provisioning.verifyWorkspaceSource,
         prepare: (plan, original, current) => d.provisioning!.prepare(plan, original, current),
         observe: (plan, original, current) => d.provisioning!.observe(plan, original, current),
         repairBoot: d.bootRepair ? (plan, current, stage) => d.bootRepair!.repair(store, plan, current, stage) : undefined,
