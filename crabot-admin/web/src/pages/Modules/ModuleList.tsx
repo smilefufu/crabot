@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react'
+import React, { useState, useEffect, useCallback, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { legacyArchiveService, type LegacyAgentArchiveSummary } from '../../services/legacy-archive'
 import { channelService } from '../../services/channel'
@@ -171,6 +171,13 @@ export const ModuleList: React.FC = () => {
   const [runningModules, setRunningModules] = useState<RunningModule[]>([])
   const [runningLoading, setRunningLoading] = useState(false)
   const [logModal, setLogModal] = useState<{ id: string; content: string } | null>(null)
+  const mountedRef = useRef(true)
+  const updateCheckSeqRef = useRef(0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
 
   const loadRunningModules = useCallback(async () => {
     setRunningLoading(true)
@@ -210,10 +217,38 @@ export const ModuleList: React.FC = () => {
   }
 
   useEffect(() => {
-    loadAllModules()
+    void loadAllModules().then((loaded) => {
+      if (!loaded) return
+      const autoCheck = channelService.checkPluginUpdates?.(undefined, { force: false })
+      if (!autoCheck || typeof autoCheck.then !== 'function') return
+      const seq = ++updateCheckSeqRef.current
+      void autoCheck
+        .then(async (response) => {
+          if (!mountedRef.current || updateCheckSeqRef.current !== seq || !Array.isArray(response?.items)) return
+          const nextChecks: Record<string, ChannelPluginUpdateCheckItem> = {}
+          let upgradableCount = 0
+          for (const item of response.items) {
+            nextChecks[item.implementation_id] = item
+            if (item.update_available) upgradableCount += 1
+          }
+          setUpdateChecks(nextChecks)
+          if (upgradableCount > 0) setUpdateCheckSummary(`发现 ${upgradableCount} 个插件可升级`)
+          try {
+            const refreshedCatalog = await channelService.listPlugins?.()
+            if (mountedRef.current && updateCheckSeqRef.current === seq && Array.isArray(refreshedCatalog?.items)) {
+              setPlugins(refreshedCatalog.items)
+            }
+          } catch {
+            // 静默忽略目录复读失败
+          }
+        })
+        .catch(() => {
+          // 进页静默检查更新失败时不弹错，保留本地展示
+        })
+    })
   }, [])
 
-  const loadAllModules = async () => {
+  const loadAllModules = async (): Promise<boolean> => {
     try {
       setLoading(true)
       setError('')
@@ -231,12 +266,15 @@ export const ModuleList: React.FC = () => {
         ...channelResponse.items.map(toModuleItemFromChannel),
       ]
 
+      if (!mountedRef.current) return false
       setModules(allModules)
       setPlugins(pluginResponse.items)
+      return true
     } catch (err) {
-      setError(err instanceof Error ? err.message : '加载失败')
+      if (mountedRef.current) setError(err instanceof Error ? err.message : '加载失败')
+      return false
     } finally {
-      setLoading(false)
+      if (mountedRef.current) setLoading(false)
     }
   }
 
@@ -245,7 +283,7 @@ export const ModuleList: React.FC = () => {
     setUpdateCheckError('')
     setUpdateCheckSummary('')
     try {
-      const response = await channelService.refreshPluginCatalog()
+      const response = await channelService.refreshPluginCatalog({ force: true })
       setPlugins(response.items)
       setUpdateCheckSummary(`已刷新官方插件目录（共 ${response.items.length} 个官方插件）`)
     } catch (error) {
@@ -256,14 +294,16 @@ export const ModuleList: React.FC = () => {
   }
 
   const handleCheckUpdates = async () => {
+    const seq = ++updateCheckSeqRef.current
     setCheckingUpdates(true)
     setUpdateCheckError('')
     setUpdateCheckSummary('')
     try {
-      const response = await channelService.checkPluginUpdates()
+      const response = await channelService.checkPluginUpdates(undefined, { force: true })
+      if (!mountedRef.current || updateCheckSeqRef.current !== seq) return
       try {
         const refreshedCatalog = await channelService.listPlugins()
-        setPlugins(refreshedCatalog.items)
+        if (mountedRef.current && updateCheckSeqRef.current === seq) setPlugins(refreshedCatalog.items)
       } catch {
         // 刷新本地目录列表失败时不阻断更新检查结果展示
       }
@@ -284,9 +324,11 @@ export const ModuleList: React.FC = () => {
       else if (failedCount > 0) setUpdateCheckSummary('部分插件检查更新失败，请查看对应卡片提示')
       else setUpdateCheckSummary('已安装插件均为最新兼容版本')
     } catch (error) {
-      setUpdateCheckError(error instanceof Error ? error.message : '检查更新失败，请重试')
+      if (mountedRef.current && updateCheckSeqRef.current === seq) {
+        setUpdateCheckError(error instanceof Error ? error.message : '检查更新失败，请重试')
+      }
     } finally {
-      setCheckingUpdates(false)
+      if (mountedRef.current && updateCheckSeqRef.current === seq) setCheckingUpdates(false)
     }
   }
 

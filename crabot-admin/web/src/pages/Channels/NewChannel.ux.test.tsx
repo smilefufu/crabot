@@ -127,7 +127,7 @@ it('未安装定位参数只提示，不自动接入或创建', async () => {
   expect(await screen.findByRole('status')).toHaveTextContent('指定的协作插件尚未就绪')
   await waitFor(() => expect(channelService.installPlugin).not.toHaveBeenCalled())
 })
-it('挂载时不自动刷新目录；点击刷新目录后显示新官方渠道 Matrix 及描述', async () => {
+it('挂载时后台非阻塞自动刷新目录（force: false）并展示新发现的 Matrix；断网静默降级，点击刷新目录强制刷新（force: true）', async () => {
   const matrixPlugin = {
     implementation_id: 'channel-matrix',
     name: 'Matrix',
@@ -138,21 +138,32 @@ it('挂载时不自动刷新目录；点击刷新目录后显示新官方渠道 
     description: '在企业私有化 Matrix 房间中与 CRABOT 协作。',
     experimental: false,
   }
-  vi.mocked(channelService.refreshPluginCatalog).mockResolvedValue({
+  const refreshedPayload = {
     items: [
       ...plugins.map(plugin => ({ ...plugin, installed: plugin.implementation_id === feishu.id })),
       matrixPlugin,
     ],
     registry_serial: 2,
     refreshed_at: '2026-12-13T06:00:00.000Z',
-  })
+  }
+  vi.mocked(channelService.refreshPluginCatalog)
+    .mockResolvedValueOnce(refreshedPayload)
+    .mockResolvedValueOnce(refreshedPayload)
   view()
   await screen.findByRole('button', { name: '扫码连接飞书' })
-  expect(channelService.refreshPluginCatalog).not.toHaveBeenCalled()
-
-  fireEvent.click(screen.getByRole('button', { name: '刷新目录' }))
   const catalog = await screen.findByRole('region', { name: '其他协作平台' })
   expect(within(catalog).getByRole('button', { name: '接入 Matrix' })).toBeInTheDocument()
   expect(within(catalog).getByText('在企业私有化 Matrix 房间中与 CRABOT 协作。')).toBeInTheDocument()
-  expect(channelService.refreshPluginCatalog).toHaveBeenCalledTimes(1)
+  expect(channelService.refreshPluginCatalog).toHaveBeenCalledWith({ force: false })
+
+  fireEvent.click(screen.getByRole('button', { name: '刷新目录' }))
+  await screen.findByText('已刷新官方平台目录（共 6 个官方插件）')
+  expect(channelService.refreshPluginCatalog).toHaveBeenLastCalledWith({ force: true })
+})
+it('挂载自动刷新目录失败时静默降级保留本地列表，不弹错误警告', async () => {
+  vi.mocked(channelService.refreshPluginCatalog).mockRejectedValueOnce(new Error('network error'))
+  view()
+  await screen.findByRole('button', { name: '扫码连接飞书' })
+  await waitFor(() => expect(channelService.refreshPluginCatalog).toHaveBeenCalledWith({ force: false }))
+  expect(screen.queryByRole('alert')).toBeNull()
 })

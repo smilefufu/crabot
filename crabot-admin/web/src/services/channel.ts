@@ -21,9 +21,10 @@ export const channelService = {
   listPlugins() {
     return api.get<ChannelPluginCatalogResponse>('/channel-plugins')
   },
-  refreshPluginCatalog() {
+  refreshPluginCatalog(options?: { force?: boolean }) {
+    const body = options?.force === undefined ? {} : { force: options.force }
     return getWebClient().request('/channel-plugins/refresh-catalog', z.unknown(), {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', timeoutMs: 30_000,
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), timeoutMs: 30_000,
     }) as Promise<ChannelPluginRefreshCatalogResult>
   },
   installPlugin(id: string) {
@@ -31,11 +32,11 @@ export const channelService = {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', timeoutMs: 650_000,
     }) as Promise<{ implementation: ChannelImplementation }>
   },
-  checkPluginUpdates(implementationId?: string) {
-    return api.post<ChannelPluginUpdateCheckResult>(
-      '/channel-plugins/check-updates',
-      implementationId ? { implementation_id: implementationId } : {},
-    )
+  checkPluginUpdates(implementationId?: string, options?: { force?: boolean }) {
+    const body: Record<string, unknown> = {}
+    if (implementationId) body.implementation_id = implementationId
+    if (options?.force !== undefined) body.force = options.force
+    return api.post<ChannelPluginUpdateCheckResult>('/channel-plugins/check-updates', body)
   },
   upgradePlugin(id: string) {
     return getWebClient().request(`/channel-plugins/${encodeURIComponent(id)}/upgrade`, z.unknown(), {

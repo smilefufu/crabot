@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import zlib from 'node:zlib'
+// @ts-expect-error ESM release helper script
+import { signRegistryPayload } from '../../scripts/pack-channel-registry.mjs'
 import { RpcCallError, RpcError } from 'crabot-shared'
 import { ChannelManager, type ChannelManagerOptions } from './channel-manager.js'
 import { CHANNEL_NPM_REGISTRY, ChannelPackageStore } from './channel-package.js'
@@ -738,5 +742,203 @@ config_schema:
       config: { credentials: { as_token: 'rotated-secret' } },
     })
     expect((await manager.loadLocalConfig('tg-1'))?.TELEGRAM_BOT_TOKEN).toBe('rotated-secret')
+  })
+
+  it('respects cooldown caching for force=false catalog refresh and update checks, invalidates on mutation, and never caches total offline errors', async () => {
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519', {
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    })
+    const payload = {
+      schema_version: 1,
+      serial: 1,
+      published_at: '2026-12-14T00:00:00.000Z',
+      revoked_key_ids: [],
+      revoked_versions: {},
+      channels: [
+        {
+          implementation_id: 'channel-feishu',
+          platform: 'feishu',
+          name: '飞书',
+          package_name: 'crabot-channel-feishu',
+          baseline_version: '0.1.1',
+          compatible_range: '>=0.1.1 <0.2.0',
+          host_api: 1,
+        },
+        {
+          implementation_id: 'channel-matrix',
+          platform: 'matrix',
+          name: 'Matrix',
+          package_name: 'crabot-channel-matrix',
+          baseline_version: '0.1.0',
+          compatible_range: '>=0.1.0 <0.2.0',
+          host_api: 1,
+        },
+      ],
+    }
+    const envelope = signRegistryPayload({ payload, keyId: 'key-2026-primary', privateKeyPem: privateKey })
+    const entryBytes = Buffer.from(JSON.stringify(envelope, null, 2), 'utf8')
+    const header = Buffer.alloc(512, 0)
+    Buffer.from('package/manifest.signed.json', 'utf8').copy(header, 0)
+    Buffer.from('0000644\0', 'ascii').copy(header, 100)
+    Buffer.from('0000000\0', 'ascii').copy(header, 108)
+    Buffer.from('0000000\0', 'ascii').copy(header, 116)
+    Buffer.from(`${entryBytes.length.toString(8).padStart(11, '0')}\0`, 'ascii').copy(header, 124)
+    Buffer.from('00000000000\0', 'ascii').copy(header, 136)
+    Buffer.from('        ', 'ascii').copy(header, 148)
+    header[156] = '0'.charCodeAt(0)
+    Buffer.from('ustar\0', 'ascii').copy(header, 257)
+    Buffer.from('00', 'ascii').copy(header, 263)
+    let sum = 0
+    for (const byte of header) sum += byte
+    Buffer.from(`${sum.toString(8).padStart(6, '0')}\0 `, 'ascii').copy(header, 148)
+    const pad = Buffer.alloc((512 - (entryBytes.length % 512)) % 512, 0)
+    const tgzBuffer = zlib.gzipSync(Buffer.concat([header, entryBytes, pad, Buffer.alloc(1024, 0)]))
+    const integrity = `sha512-${crypto.createHash('sha512').update(tgzBuffer).digest('base64')}`
+
+    let clock = 1_000_000
+    let feishuVersions = ['0.1.1', '0.1.3']
+    let offline = false
+    const registryUrl = `${CHANNEL_NPM_REGISTRY}/${encodeURIComponent('@crabot/channel-registry')}`
+    const tarballUrl = `${CHANNEL_NPM_REGISTRY}/@crabot/channel-registry/-/channel-registry-0.1.0.tgz`
+    let registryMetaHits = 0
+    let feishuMetaHits = 0
+
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'channel-cooldown-'))
+    roots.push(root)
+    const mm = createSimulatedMm()
+
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const url = String(input)
+      if (offline) throw new Error('offline')
+      if (url === registryUrl) {
+        registryMetaHits += 1
+        return {
+          ok: true,
+          status: 200,
+          url,
+          json: async () => ({
+            versions: {
+              '0.1.0': { crabot: { registry_schema: 1 }, dist: { tarball: tarballUrl, integrity } },
+            },
+          }),
+        } as unknown as Response
+      }
+      if (url === tarballUrl) {
+        return {
+          ok: true,
+          status: 200,
+          url,
+          headers: new Headers({ 'content-length': String(tgzBuffer.length) }),
+          arrayBuffer: async () => tgzBuffer.buffer.slice(tgzBuffer.byteOffset, tgzBuffer.byteOffset + tgzBuffer.byteLength),
+        } as unknown as Response
+      }
+      const pkg = decodeURIComponent(url.replace(`${CHANNEL_NPM_REGISTRY}/`, ''))
+      if (pkg === 'crabot-channel-feishu') feishuMetaHits += 1
+      const versions = pkg === 'crabot-channel-feishu' ? feishuVersions : ['0.1.0']
+      return {
+        ok: true,
+        status: 200,
+        url,
+        json: async () => createPackument(versions),
+      } as unknown as Response
+    })
+
+    const execute = vi.fn(async (_cmd: string, args: string[]) => {
+      const stage = args[args.indexOf('--prefix') + 1]
+      const spec = args.at(-1)!
+      const at = spec.lastIndexOf('@')
+      const pkgName = spec.slice(0, at)
+      const version = spec.slice(at + 1)
+      await writeSyntheticStage(stage, { name: pkgName, version, hostApi: 1 })
+      await fs.writeFile(
+        path.join(stage, 'package-lock.json'),
+        JSON.stringify({ packages: { [`node_modules/${pkgName}`]: { resolved: `${CHANNEL_NPM_REGISTRY}/${pkgName}/-/${pkgName}-${version}.tgz` } } }),
+      )
+      return { stdout: '', stderr: '' }
+    })
+
+    const manager = new ChannelManager(root, mm.rpc as any, {
+      fetch: fetchMock as unknown as typeof fetch,
+      execute: execute as any,
+      registryPublicKeys: { 'key-2026-primary': publicKey },
+      catalogRefreshCooldownMs: 5 * 60_000,
+      updateCheckCooldownMs: 10 * 60_000,
+      now: () => clock,
+    })
+    await manager.initialize()
+
+    // Total offline failure must NOT poison update-check cooldown cache
+    offline = true
+    const offlineCheck = await manager.checkPluginUpdates(undefined, { force: false })
+    expect(offlineCheck.registry_refresh_error).toContain('刷新官方渠道目录失败')
+    expect(offlineCheck.items.every(i => Boolean(i.error))).toBe(true)
+
+    offline = false
+    const firstCatalog = await manager.refreshCatalog({ force: false })
+    expect(firstCatalog.items.some(i => i.implementation_id === 'channel-matrix')).toBe(true)
+    expect(registryMetaHits).toBe(1)
+
+    // Within 5 min cooldown: force=false reuses cache, force=true bypasses cooldown
+    clock += 60_000
+    await manager.refreshCatalog({ force: false })
+    expect(registryMetaHits).toBe(1)
+
+    await manager.refreshCatalog({ force: true })
+    expect(registryMetaHits).toBe(2)
+
+    // Past 5 min cooldown: force=false hits registry again
+    clock += 5 * 60_000 + 1
+    await manager.refreshCatalog({ force: false })
+    expect(registryMetaHits).toBe(3)
+
+    // checkPluginUpdates(undefined, { force: false }) hits cache within 10 min
+    const check1 = await manager.checkPluginUpdates(undefined, { force: false })
+    expect(check1.items.find(i => i.implementation_id === 'channel-feishu')?.latest_compatible_version).toBe('0.1.3')
+    expect(feishuMetaHits).toBe(1)
+
+    clock += 2 * 60_000
+    await manager.checkPluginUpdates(undefined, { force: false })
+    expect(feishuMetaHits).toBe(1)
+
+    // force=true bypasses cooldown & picks up 0.1.4
+    feishuVersions = ['0.1.1', '0.1.3', '0.1.4']
+    const forcedCheck = await manager.checkPluginUpdates(undefined, { force: true })
+    expect(forcedCheck.items.find(i => i.implementation_id === 'channel-feishu')?.latest_compatible_version).toBe('0.1.4')
+    expect(feishuMetaHits).toBe(2)
+
+    // installPlugin invalidates update-check cache immediately
+    feishuVersions = ['0.1.1', '0.1.3']
+    await manager.installPlugin('channel-feishu')
+    const hitsAfterInstall = feishuMetaHits
+    feishuVersions = ['0.1.1', '0.1.3', '0.1.4']
+    const checkAfterInstall = await manager.checkPluginUpdates(undefined, { force: false })
+    expect(checkAfterInstall.items.find(i => i.implementation_id === 'channel-feishu')).toMatchObject({
+      installed_version: '0.1.3',
+      latest_compatible_version: '0.1.4',
+      update_available: true,
+    })
+    expect(feishuMetaHits).toBe(hitsAfterInstall + 1)
+
+    // upgradePlugin invalidates update-check cache immediately
+    await manager.upgradePlugin('channel-feishu')
+    const hitsAfterUpgrade = feishuMetaHits
+    const afterUpgrade = await manager.checkPluginUpdates(undefined, { force: false })
+    expect(afterUpgrade.items.find(i => i.implementation_id === 'channel-feishu')).toMatchObject({
+      installed_version: '0.1.4',
+      update_available: false,
+    })
+    expect(feishuMetaHits).toBe(hitsAfterUpgrade + 1)
+
+    // rollbackPlugin invalidates update-check cache immediately
+    await manager.rollbackPlugin('channel-feishu')
+    const hitsAfterRollback = feishuMetaHits
+    const afterRollback = await manager.checkPluginUpdates(undefined, { force: false })
+    expect(afterRollback.items.find(i => i.implementation_id === 'channel-feishu')).toMatchObject({
+      installed_version: '0.1.3',
+      latest_compatible_version: '0.1.4',
+      update_available: true,
+    })
+    expect(feishuMetaHits).toBe(hitsAfterRollback + 1)
   })
 })

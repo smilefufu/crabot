@@ -37,6 +37,8 @@ import type { OnConflict } from './backup/import/import-types.js'
 const DEFAULT_POLL_INTERVAL_MS = 200
 const DEFAULT_START_TIMEOUT_MS = 45_000
 const DEFAULT_STOP_TIMEOUT_MS = 15_000
+const DEFAULT_CATALOG_REFRESH_COOLDOWN_MS = 5 * 60_000
+const DEFAULT_UPDATE_CHECK_COOLDOWN_MS = 10 * 60_000
 
 export interface ChannelManagerOptions {
   registry?: string
@@ -48,6 +50,9 @@ export interface ChannelManagerOptions {
   stopTimeoutMs?: number
   registryPublicKeys?: Readonly<Record<string, string>>
   registryPackageName?: string
+  catalogRefreshCooldownMs?: number
+  updateCheckCooldownMs?: number
+  now?: () => number
 }
 
 interface MmModuleRuntimeSummary {
@@ -78,6 +83,10 @@ export class ChannelManager {
   private readonly activePluginOps = new Set<string>()
   private readonly pendingInstalls = new Map<string, Promise<ChannelImplementation>>()
   private pendingCatalogRefresh?: Promise<ChannelPluginRefreshCatalogResult>
+  private pendingAutoUpdateCheck?: Promise<ChannelPluginUpdateCheckResult>
+  private lastCatalogRefreshAt?: number
+  private cachedUpdateCheck?: { checkedAt: number; result: ChannelPluginUpdateCheckResult }
+  private updateCheckEpoch = 0
 
   private readonly dataDir: string
   private readonly implementationsFilePath: string
@@ -87,6 +96,9 @@ export class ChannelManager {
   private readonly registryStore: ChannelRegistryStore
   private readonly packageStore: ChannelPackageStore
   private readonly options: ChannelManagerOptions
+  private readonly catalogRefreshCooldownMs: number
+  private readonly updateCheckCooldownMs: number
+  private readonly now: () => number
 
   constructor(dataDir: string, rpcClient: RpcClient, options: ChannelManagerOptions = {}) {
     this.dataDir = dataDir
@@ -101,6 +113,9 @@ export class ChannelManager {
     this.configsDir = path.join(dataDir, 'channel-configs')
     this.rpcClient = rpcClient
     this.options = options
+    this.catalogRefreshCooldownMs = options.catalogRefreshCooldownMs ?? DEFAULT_CATALOG_REFRESH_COOLDOWN_MS
+    this.updateCheckCooldownMs = options.updateCheckCooldownMs ?? DEFAULT_UPDATE_CHECK_COOLDOWN_MS
+    this.now = options.now ?? (() => Date.now())
   }
 
   async initialize(): Promise<void> {
@@ -189,12 +204,35 @@ export class ChannelManager {
     }
   }
 
-  /** 显式从国内 npm 源刷新 @crabot/channel-registry 官方签名目录并原子更新本地缓存。 */
-  async refreshCatalog(): Promise<ChannelPluginRefreshCatalogResult> {
+  private invalidateUpdateCheckCache(): void {
+    this.updateCheckEpoch += 1
+    this.cachedUpdateCheck = undefined
+  }
+
+  /** 从国内 npm 源刷新 @crabot/channel-registry 官方签名目录并原子更新本地缓存；force=false 时在冷却窗口内复用已验签缓存。 */
+  async refreshCatalog(options: { force?: boolean } = {}): Promise<ChannelPluginRefreshCatalogResult> {
+    const force = options.force !== false
+    if (!force) {
+      const catalog = this.effectiveCatalog()
+      if (catalog.serial !== undefined && catalog.refreshedAt) {
+        const refreshedMs = this.lastCatalogRefreshAt ?? Date.parse(catalog.refreshedAt)
+        const age = this.now() - refreshedMs
+        if (Number.isFinite(age) && age >= 0 && age < this.catalogRefreshCooldownMs) {
+          const listed = await this.listPlugins()
+          return {
+            items: listed.items,
+            registry_serial: catalog.serial,
+            refreshed_at: catalog.refreshedAt,
+          }
+        }
+      }
+    }
     if (this.pendingCatalogRefresh) return this.pendingCatalogRefresh
     const pending = (async (): Promise<ChannelPluginRefreshCatalogResult> => {
       try {
         const refreshed = await this.registryStore.refresh(this.metadataOptions())
+        this.lastCatalogRefreshAt = this.now()
+        this.invalidateUpdateCheckCache()
         const listed = await this.listPlugins()
         return {
           items: listed.items,
@@ -237,6 +275,7 @@ export class ChannelManager {
         }
         await this.packageStore.ensure({ name: item.package_name, version }, this.installOptions())
         await this.packageStore.writeActiveVersion(item.package_name, version)
+        this.invalidateUpdateCheckCache()
         const implementation = this.getImplementation(id)
         if (!implementation) throw new RpcError('CHANNEL_INSTALL_FAILED', '插件安装不完整，请重试')
         return implementation
@@ -251,12 +290,44 @@ export class ChannelManager {
     finally { this.pendingInstalls.delete(id) }
   }
 
-  /** 显式向国内 npm 源检查单个或全部官方插件的兼容新版本；全量检查时先尝试刷新官方目录并优雅降级。 */
-  async checkPluginUpdates(implementationId?: string): Promise<ChannelPluginUpdateCheckResult> {
+  /** 向国内 npm 源检查单个或全部官方插件的兼容新版本；全量检查且 force=false 时复用冷却缓存，先刷新官方目录并优雅降级。 */
+  async checkPluginUpdates(
+    implementationId?: string,
+    options: { force?: boolean } = {},
+  ): Promise<ChannelPluginUpdateCheckResult> {
+    const force = options.force !== false
+    if (implementationId === undefined) {
+      if (!force && this.cachedUpdateCheck) {
+        const age = this.now() - this.cachedUpdateCheck.checkedAt
+        if (age >= 0 && age < this.updateCheckCooldownMs) {
+          return structuredClone(this.cachedUpdateCheck.result)
+        }
+      }
+      if (!force && this.pendingAutoUpdateCheck) {
+        return this.pendingAutoUpdateCheck
+      }
+      const run = this.performPluginUpdateCheck(undefined, force)
+      if (!force) {
+        const wrapped = run.finally(() => {
+          if (this.pendingAutoUpdateCheck === wrapped) this.pendingAutoUpdateCheck = undefined
+        })
+        this.pendingAutoUpdateCheck = wrapped
+        return wrapped
+      }
+      return run
+    }
+    return this.performPluginUpdateCheck(implementationId, force)
+  }
+
+  private async performPluginUpdateCheck(
+    implementationId: string | undefined,
+    force: boolean,
+  ): Promise<ChannelPluginUpdateCheckResult> {
+    const epoch = this.updateCheckEpoch
     let registryRefreshError: string | undefined
     if (implementationId === undefined) {
       try {
-        await this.refreshCatalog()
+        await this.refreshCatalog({ force })
       } catch {
         registryRefreshError = '刷新官方渠道目录失败，已继续使用本地目录检查更新。'
       }
@@ -297,10 +368,19 @@ export class ChannelManager {
         }
       }
     }))
-    return {
+    const result: ChannelPluginUpdateCheckResult = {
       items,
       ...(registryRefreshError ? { registry_refresh_error: registryRefreshError } : {}),
     }
+    if (
+      implementationId === undefined
+      && epoch === this.updateCheckEpoch
+      && !result.registry_refresh_error
+      && result.items.some(item => !item.error)
+    ) {
+      this.cachedUpdateCheck = { checkedAt: this.now(), result: structuredClone(result) }
+    }
+    return result
   }
 
   /** 升级已安装的官方插件至同兼容线最高稳定版；运行中实例重启失败时自动回滚至上一版本。 */
@@ -338,15 +418,18 @@ export class ChannelManager {
       }
 
       await this.packageStore.writeActiveVersion(item.package_name, latest, current.version)
+      this.invalidateUpdateCheckCache()
       const nextImpl = this.getImplementation(id)
       if (!nextImpl) {
         await this.packageStore.writeActiveVersion(item.package_name, current.version, activeBefore.previous_version)
+        this.invalidateUpdateCheckCache()
         throw new RpcError('CHANNEL_UPGRADE_FAILED', '新版插件核验失败，已保留原版本。')
       }
       try {
         await hooks?.onReload?.(nextImpl)
       } catch {
         await this.packageStore.writeActiveVersion(item.package_name, current.version, activeBefore.previous_version)
+        this.invalidateUpdateCheckCache()
         await hooks?.onReload?.(current).catch(() => {})
         throw new RpcError('CHANNEL_UPGRADE_FAILED', '插件授权入口重载失败，已保留原版本。')
       }
@@ -357,6 +440,7 @@ export class ChannelManager {
         onReload: hooks?.onReload,
       })
       await this.packageStore.cleanupOldVersions(item.package_name, [latest, current.version])
+      this.invalidateUpdateCheckCache()
       return { implementation: nextImpl, previous_version: current.version, restarted_instances }
     } finally {
       this.activePluginOps.delete(id)
@@ -389,10 +473,12 @@ export class ChannelManager {
       }
       const previousImpl = this.readImplementationFromPackage(item, previousVersion, previousDirectory)
       await this.packageStore.writeActiveVersion(item.package_name, previousVersion, current.version)
+      this.invalidateUpdateCheckCache()
       try {
         await hooks?.onReload?.(previousImpl)
       } catch {
         await this.packageStore.writeActiveVersion(item.package_name, current.version, previousVersion)
+        this.invalidateUpdateCheckCache()
         await hooks?.onReload?.(current).catch(() => {})
         throw new RpcError('CHANNEL_UPGRADE_FAILED', '回滚版本授权入口重载失败，已维持当前版本。')
       }
@@ -400,6 +486,7 @@ export class ChannelManager {
       const restarted_instances = await this.applyImplementationToInstances(item, previousImpl, {
         onReload: hooks?.onReload,
       })
+      this.invalidateUpdateCheckCache()
       return { implementation: previousImpl, previous_version: current.version, restarted_instances }
     } finally {
       this.activePluginOps.delete(id)
