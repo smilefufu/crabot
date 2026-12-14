@@ -181,9 +181,11 @@ export function ExecutionProtectionCard() {
   const user = !checking && status?.deployment_mode === 'user' ? status.user_sandbox : undefined
   const serviceUnavailable = observation === 'service_unavailable'
   const readFailureDetails = serviceUnavailable
-    ? '执行保护状态查询  HTTP 503（SERVICE_UNAVAILABLE）\n本次未取得有效状态回执。请检查本实例的 Crabot 安装和启动服务后重新核验。' : ''
+    ? '执行保护状态查询  HTTP 503（SERVICE_UNAVAILABLE）\n本次未取得有效状态回执。请检查本实例的 Crabot 安装和启动服务。'
+      + '\n若 Crabot 运行在 Linux 上，请管理员核对本实例当前的 CPU、内存和进程数上限是否与启动时的配置一致。'
+      + '\n修复后点「重新核验」。' : ''
   const readRepair = serviceUnavailable
-    ? '管理后台已连接，本次无法读取本实例的执行保护状态。请检查本实例的 Crabot 安装和启动服务，再点「重新核验」。'
+    ? '管理后台已连接，本次无法读取本实例的执行保护状态。请点「重新核验」。如果仍然失败，展开「诊断详情」，点「复制脱敏诊断」，把诊断和失败时间发给管理员。'
     : '请重新连接管理后台，然后点「重新核验」查看本实例的执行保护状态。'
   const disabled = user?.running_policy === 'disabled'
   const needsRestart = user && user.desired_policy !== user.running_policy
