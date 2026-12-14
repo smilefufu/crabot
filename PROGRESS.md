@@ -274,7 +274,7 @@
 | Linux user mode | 分层三万底座成员及损坏正反例已验；固定 Native 入口实际 ARM64 八组／111 回归、固定准备前缀与相邻 104 项通过；原服务／boot／全部 SQL 行不变，临时载荷已回收 | 入口／前缀尚未切入正式单元及 ready；独立准备／开机、后端坏时管理、运行策略／本人设置及真实业务待验；底座不代替后端资格。Native 线程退出一次 139 留证，forks 51 项 exit0 复验，不据此报完整链通过。[组件边界](crabot-docs/research/2026-12-13-linux-user-base-material-verification.md) |
 | macOS user mode | 原生写入和严格读取五类终态已验。`12603ef7c` 将同一 Core 的退出核验接入调用器，两轮 Apple Silicon 真机验证原启动失败、只读重验及新 VM 正常停机，61 项定向回归通过 | 产品持久所有者、换 boot／卷身份、Guest 业务／资源、本人设置、Intel 及外部整树限额待验。[证据](crabot-docs/research/2026-12-11-macos-user-vm-carrier.md#同一次-core-运行中的退出核验) |
 | Windows user mode | 早前已在真实 Windows 10.0.26300.9974 核验 Job 的基础资源限制。本次找到同一 UTM 快照并启动了原 VM | VM 当前锁屏，Guest Agent 返回不可用，须本人登录才能读取原 Node `0xc0000142` 的诊断。实际负载、回收、恢复及 x64 待验 |
-| 200 实例与动态弹性 | 原环境真实 200 个 NSS 正式开通，第 201 个被拒后原登记和 SQL 不变。P130 正式包实测 A 单域权重 100、双域各 50、回到单域 100，B 随后实际复用归还额度 | 新机正在重建 198 个登记。新增 80 人时共 82 人，账内零租约，七个基准槽保持原值。六 UID 业务轮换／独立投递、较大档位及最终矩阵待验。两个工作域达到现有业务内存上限，首轮三域夹具未达并发门槛。冷创建期限方案待确认 |
+| 200 实例与动态弹性 | P130 正式包 200 个 Linux 用户、201 拒绝且原登记和 SQL 不变。原生双工作域完成 CPU 竞争；新机首轮双冷创建返回收尾未知，两份原始收据确认后分别 stop，4→2→0 租约、7 个基准位置 | 六人三轮真实 Git 投递、较大档位三域竞争待验。原失败留存、原业务未重放。[原始事实与耗时](crabot-docs/research/2026-12-14-linux-validation-environment-recovery.md#200-人登记与首轮轮换) |
 | 长期记录与额度稳健 | P129r2 正常14 Git；又验确认丢失、同 boot Root 真退出续原意图／显式重连，以及 kernel 断电后共享保护、B 独立恢复和 A 原 C 结算，额外九份 Git／committed 投递独立通过；8193 文件／SQL组件结果保留 | [故障与边界](crabot-docs/research/2026-12-13-system-domain-record-metadata-components.md#p129r2-确认丢失与真实-root-换代)：原临时件阻断已用 `2a759372` 真实 Native／SQL 组件修复，旧正式 Root 重载后新增 Git／committed 投递通过；额外故障投递累计 10 次。`93a88532` 配置恢复修复49项，已纳入 R6；异常分支仍待正式包故障复验。R6 普通池升级／正常重启已验；异常删除窗口／完成后 GC 的正式 Root 换代及新 Git 已在 R8 实测；新退休接线已在 R9 正式包通过；一秒实测及更大历史实测仍待验 |
 | 外部 Worker 与共用后台 | 旧固定载体、任务 UI、会话／trace 组件有验证；已按 12 月 11 日确认收缩 | system 只 builtin，仍须验证旧 Worker 精确退出与拒绝恢复／自动派发；user 最多存在 3 个、自带沙盒与整树资源／回收待实现；各平台后台修复／重试和发行矩阵保持 |
 
@@ -282,7 +282,7 @@
 - **实际 CPU 竞争**。P130 原工作域 LSP 与 Git 在同用户下实测 CPU 49.64%／50.36%，跨用户时 50.08%／49.92%。正式 Root 管理权重与额度，使用内核计数。较早 25%／25%／50% 的三域结果来自独立组件。
 - 早期正式 200／201 和独立 CPU 组件结果保留，调度不依据空闲时 RSS 超卖。[登记与组件原始证据](crabot-docs/research/2026-12-14-pool-registration-cpu-and-x64-qualification.md)
 - **持久 VM 与 P130 正式包**。新机完成 R9→P130 正式升级，原两实例保持停机。管理员启动后验证双实例、原槽复用与正常整机重启，仅 A 自启，B 手动启动后两项新业务均完成。当前源码六份真实 Git 的原 trace 与 committed 投递已导回，最终全部工作和控制额度归零。旧临时 VM 的未知账独立保留。[边界、失败和归档](crabot-docs/research/2026-12-14-linux-validation-environment-recovery.md#p130-正式包cpu-竞争与整机重启)
-- **剩余工时**。12 项范围逐行重估，Linux system 含主线集成约 27–46 有效小时，全部约 121–199。此次抵扣同源 x64 正常链及 macOS 同一 Core 退出核验。CI 运行、排队和等待真人操作单列。[逐项通过条件和依据](crabot-docs/research/2026-12-14-harness-remaining-deliveries.md)
+- **剩余工时与四线分工**。现分 Linux、macOS、Windows、公共 Worker／后台四线。已合 main 3edf87ece，13 份 Agent 回归 250／252，余下两项在原 main 也出现。Linux system 含集成约 27–46 有效小时，全量 121–199 人时；并行后条件性关键路径 44–73 有效小时。macOS 普通身份 launchd 整树三项硬上限已被实测排除，Windows 原 Node 诊断待本地登录。[逐项状态和条件](crabot-docs/research/2026-12-14-harness-remaining-deliveries.md)
 - **固定范围和顺序**：[剩余工作与验收计划](crabot-docs/superpowers/plans/2026-12-09-harness-sandbox-approved-followups-implementation.md)继续有效；12 月 12 日[五项方案](crabot-docs/superpowers/plans/2026-12-12-harness-sandbox-five-approved-designs-implementation.md)均已获准，不再重复确认。先收口 ARM64 异常恢复／有界回收，再实际 200 UID 与动态弹性及最终同源码 x64；Linux／macOS／Windows user mode 和后台 UX 分别记账，不能以 ARM64 正常链代替。
 - 外部 Worker 最新范围：system 首版只 builtin，由可信后端拒绝外部新建、恢复和自动派发，核旧 Worker 退出和额度；user 最多同时存在 3 个（含空闲／未知退出），使用自身真实沙盒，保留整树总资源和退出回收。取消旧 system 外部 Worker 全量沙盒／MCP／真人授权整链；实现与基本业务验收仍未完成。
 - 个人模式默认沙盒；人类可明确关闭并长期记住、持续可见提示、一键再开，经正常重启生效。system 必须具备保护才接新业务；修复提示和重试入口属于本次验收。磁盘配额／存储迁移暂不做，人类成果位置不变。
