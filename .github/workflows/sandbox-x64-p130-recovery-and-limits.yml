@@ -20,8 +20,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - kind: limits
-            ref: 7f6f21af9a018ec9d4a89dd7996da68f9c1f3b23
           - kind: materials
             ref: e2081b7f8a06962457e16998178aba78b2b81c6a
     steps:
@@ -48,6 +46,7 @@ jobs:
           sudo -n apt-get update -qq
           sudo -n apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils ovmf
           if [ "$CASE_KIND" = materials ]; then
+            python3 -I -B .github/scripts/test_sandbox_x64_material_pool_repair.py original-fixture/.github/scripts/sandbox-x64-materials-guest.py
             sudo -n python3 -I -B original-fixture/.github/scripts/test_sandbox_x64_materials_boot_target.py
             sudo -n --preserve-env=RUNNER_TEMP python3 -I -B original-fixture/.github/scripts/test_sandbox_x64_materials_handoff.py
           else

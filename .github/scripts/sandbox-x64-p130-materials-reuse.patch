@@ -9,17 +9,37 @@
 +    slot_files = {f'pool-boot-slots/slot-{slot}.json' for slot in slots}
 +    assert slot_files == {str(file.relative_to(STATE)) for file in (STATE / 'pool-boot-slots').iterdir()}
 +    hashes = {name: checksum(STATE / name) for name in [*MATERIALS, *sorted(slot_files)]}
-@@ -144,4 +149 @@
+@@ -80,0 +86,13 @@
++
++
++def verify_manual_pool_repair(state, new_boot, source_boot, seal, expected_uids):
++    boot = json.loads((state / 'boot-recovery.json').read_bytes())['current']
++    attempt = json.loads((state / 'pool-boot.json').read_bytes())['current']
++    assert boot['phase'] == 'prepared' and new_boot != source_boot
++    assert boot['binding']['boot_id'] == new_boot and boot['binding']['core_id'] == seal
++    assert boot['source_boot_id'] == source_boot
++    assert attempt['context'] == {key: boot[key] for key in ('binding', 'operation_id', 'source_boot_id')}
++    assert attempt['autostart_invocation_id'] is None
++    accounts = attempt['accounts']
++    assert len(accounts) == len(expected_uids) and {entry['uid'] for entry in accounts} == expected_uids
++    assert all(entry['phase'] == 'prepared' and entry['autostart'] == 'off' for entry in accounts)
+@@ -124,3 +142,2 @@
+-    attempt = json.loads((STATE / 'boot-instances.json').read_bytes())['current']
+-    assert attempt['boot_id'] == Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+-    assert attempt['autostart_invocation_id'] is None and all(row['autostart'] == 'off' for row in attempt['entries'])
++    verify_manual_pool_repair(STATE, Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
++                              proof['boot'], SEAL, set(ACCOUNTS.values()))
+@@ -144,4 +161 @@
 -    for before, after in zip(first, second):
 -        was_released(before, rows(), after)
 -        assert before[2]['baseline_id'] == after[2]['baseline_id']
 -        assert before[0]['domain_id'] != after[0]['domain_id']
 +    verify_reused_slots(first, second)
-@@ -154,0 +157 @@
+@@ -154,0 +169 @@
 +    assert all(row['phase'] == 'idle' for row in current_cores(rows()).values())
-@@ -173 +176 @@
+@@ -173 +188 @@
 -    MATERIALS = ['boot-recovery.json', 'boot-instances.json', 'object-capacity.json', 'execution-state.sqlite', 'host-netns.json']
 +    MATERIALS = ['boot-recovery.json', 'pool-preparation.json', 'pool-boot.json', 'object-capacity.json', 'execution-state.sqlite', 'host-netns.json']
-@@ -221,0 +225,2 @@
+@@ -221,0 +237,2 @@
 +    if 'preparation_diagnostic' in globals():
 +        preparation_diagnostic(step)
