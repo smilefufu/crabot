@@ -40,6 +40,7 @@ export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
   const linux = platform === 'linux' && installation?.scope === 'user' && installation.root === '/opt/crabot-user-sandbox' && dataDir
     ? linuxUserSandboxReadback(coreRoot, dataDir, version) : undefined
   return {
+    bindProtectedWork: linux?.bindProtectedWork,
     createUserSandboxSettingAuthority: linux?.createUserSandboxSettingAuthority,
     recoverOriginalVm: platform === 'darwin' && dataDir ? async () => {
       try {

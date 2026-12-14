@@ -393,6 +393,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       if (network.verifyControl() !== true) return { state: 'not_ready', reason_codes: ['CONTROL_UNVERIFIED'] }
       if (c.deployment_mode === 'user' && hasUnsettledExecutionWork({ domains, ledger, slots },
         context.owner.instance_id, context.owner.runtime_id)) return { state: 'not_ready', reason_codes: ['PRIOR_RUNTIME_UNSETTLED'] }
+      if (personalSettings && currentPolicy(context).policy !== 'enabled') throw new ExecutionControlError('NOT_READY')
       const status = await d.checkPolicy(context);assertOwner()
       if (!stateAvailable()) return { state: 'not_ready', reason_codes: ['STORAGE_UNAVAILABLE'] }
       if (workCpu && !workCpu.ready) return { state: 'not_ready', reason_codes: ['CONTROL_UNVERIFIED'] }

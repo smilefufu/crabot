@@ -49,7 +49,7 @@ export function linuxUserSandboxReadback(coreRoot: string, dataDir: string, vers
         status = facts
       }
       if (!isDeepStrictEqual(current(), runtime)) throw unavailable()
-      return { setting, status, available }
+      return { runtime, setting, status, available }
     } catch { throw unavailable() }
     finally { client?.close() }
   }
@@ -68,17 +68,43 @@ export function linuxUserSandboxReadback(coreRoot: string, dataDir: string, vers
       },
     }
   }
-  async function observe(): Promise<NonNullable<GetLocalUserSandboxStatusResult>> {
-    const { setting, status, available } = await query(true)
+  function report({ setting, status, available }: Awaited<ReturnType<typeof query>>, protectedWork: boolean): NonNullable<GetLocalUserSandboxStatusResult> {
     const { desired_policy, running_policy, settings_revision } = setting
     if (running_policy === 'enabled' && !status) throw unavailable()
-    // A qualified backend alone cannot turn this management-only Core into a work executor.
+    // A qualified backend alone cannot turn a management-only Core into a work executor.
+    const missingBrokers = !protectedWork && status?.state === 'ready'
     return {
       deployment_mode: 'user', core_version: version, observed_at: new Date().toISOString(),
-      state: status?.state === 'unknown' ? 'unknown' : 'not_ready',
-      reason_codes: status?.state === 'ready' ? ['PROFILE_UNQUALIFIED'] : status?.reason_codes ?? [],
+      state: missingBrokers ? 'not_ready' : status?.state ?? 'not_ready',
+      reason_codes: missingBrokers ? ['PROFILE_UNQUALIFIED'] : status?.reason_codes ?? [],
       user_sandbox: { platform: 'linux', desired_policy, running_policy, settings_revision, owner_verification: available ? 'available' : 'unavailable' },
     }
   }
-  return { observe, createUserSandboxSettingAuthority }
+
+  async function bindProtectedWork() {
+    const { runtime, setting } = await query(false)
+    if (setting.running_policy !== 'enabled') return
+    const installation = setting.installation_id
+    // Bind identity only. No successful observation is a permit for the next operation.
+    const verify = async () => {
+      const facts = await query(true)
+      if (!isDeepStrictEqual(facts.runtime, runtime) || facts.setting.installation_id !== installation
+        || facts.setting.running_policy !== 'enabled' || !facts.status) throw unavailable()
+      return facts
+    }
+    return {
+      owner: Object.freeze(runtime),
+      observe: async (): Promise<NonNullable<GetLocalUserSandboxStatusResult>> => report(await verify(), true),
+      async assertReady(): Promise<void> {
+        const facts = await verify().catch(() => undefined)
+        if (facts?.status?.state !== 'ready') {
+          throw new RuntimeRpcError('SERVICE_UNAVAILABLE', '当前无法核实个人沙盒已就绪，请到管理后台查看执行保护状态。')
+        }
+      },
+    }
+  }
+  return {
+    observe: async (): Promise<NonNullable<GetLocalUserSandboxStatusResult>> => report(await query(true), false),
+    bindProtectedWork, createUserSandboxSettingAuthority,
+  }
 }

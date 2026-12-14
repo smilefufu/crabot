@@ -102,6 +102,21 @@ function enableRequest(owner: string) {
       challenge_id: '22222222-2222-4222-8222-222222222222', desired_policy: 'enabled' as const, expected_revision: 1, expires_at: Date.now() + 5000 } }
 }
 
+function personalCore(mode: 'enabled' | 'disabled' | undefined, index = 0, f = fixture()) {
+  f.configuration.deployment_mode = 'user'
+  for (const [i, a] of f.accounts.entries()) Object.assign(a, { port_offset: 0, registration_binding: String(i + 1).repeat(64) })
+  const slot = f.controls[index], uid = slot.account.uid, owner = String(uid)
+  const policy = { registration_binding: String(index + 1).repeat(64), policy: mode, settings_revision: mode === 'enabled' ? 0 : 1 }
+  const startup_id = 'd0000000-0000-4000-8000-00000000000' + (index + 1), unit = 'crabot-core-' + startup_id.replaceAll('-', '') + '.service'
+  const controller = { pid: 200 + index * 10, parent: 1, owner, executable: f.configuration.programs.node, started: 'original' }
+  const birth = { uid, instance_id: slot.instance_id, startup_id, unit, controller, limits: slot.launch.limits,
+    identity: { ...slot.launch.parent_identity, cgroup_inode: String(511 + index) }, cgroup_path: slot.launch.parent.cgroup_path + '/' + unit }
+  fs.writeFileSync(f.file(index), JSON.stringify({ version: 1, uid, baseline_id: slot.baseline_id, instance_id: slot.instance_id,
+    phase: 'running', launch: { ...slot.launch, startup_id, unit, user_sandbox: mode ? policy : undefined }, birth }))
+  f.before.set(path.basename(f.file(index)), fs.readFileSync(f.file(index)))
+  return { f, slot, uid, owner, policy, startup_id, controller }
+}
+
 describe.skipIf(process.platform === 'win32')('per-instance Core recovery isolation', () => {
   it('refuses personal settings in system mode even when a reader and writer are supplied', async () => {
     const f = fixture(); f.configuration.deployment_mode = 'system'
@@ -134,17 +149,31 @@ describe.skipIf(process.platform === 'win32')('per-instance Core recovery isolat
     } finally { await service.close() }
   })
 
+  it.each(['enabled', 'disabled', undefined] as const)('checks the original personal launch policy %s before protected work', async mode => {
+    const { f, slot, uid, controller } = personalCore(mode)
+    vi.mocked(f.dependencies.checkPolicy).mockResolvedValue({ state: 'ready', reason_codes: [] })
+    const service = await f.open()
+    try {
+      const owner = { instance_id: slot.instance_id, runtime_id: 'original-runtime-a' }
+      const context = { uid, owner, peer: { ...controller, pid: 201, parent: controller.pid },
+        connection_id: 'personal-work', isCurrent: () => true }
+      const frame = { version: 1 as const, id: 1, generation: 'c0000000-0000-4000-8000-000000000001' }
+      const status = captured.dispatch!.call(context, { ...frame, method: 'get_status' })
+      if (mode === 'enabled') {
+        await expect(status).resolves.toEqual({ owner, state: 'ready', reason_codes: [] })
+        expect(f.dependencies.checkPolicy).toHaveBeenCalledTimes(1)
+      } else {
+        await expect(status).rejects.toMatchObject({ code: 'NOT_READY' })
+        await expect(captured.dispatch!.call(context, { ...frame, method: 'create_domain', execution_id: 'no-work',
+          profile_id: 'mcp-stdio-v1', workspace_id: 'default' })).rejects.toMatchObject({ code: 'NOT_READY' })
+        expect(f.dependencies.checkPolicy).not.toHaveBeenCalled()
+      }
+      f.unchanged()
+    } finally { await service.close() }
+  })
+
   it('can read and re-enable the original personal setting with outstanding work and no backend, never a sibling or an old parent', async () => {
-    const f = fixture(); f.configuration.deployment_mode = 'user'
-    for (const [i, a] of f.accounts.entries()) Object.assign(a, { port_offset: 0, registration_binding: String(i + 1).repeat(64) })
-    const slot = f.controls[0], uid = slot.account.uid, owner = String(uid)
-    const policy = { registration_binding: '1'.repeat(64), policy: 'enabled' as const, settings_revision: 0 }
-    const startup_id = 'd0000000-0000-4000-8000-000000000001', unit = 'crabot-core-' + startup_id.replaceAll('-', '') + '.service'
-    const controller = { pid: 200, parent: 1, owner, executable: f.configuration.programs.node, started: 'original' }
-    const birth = { uid, instance_id: slot.instance_id, startup_id, unit, controller, limits: slot.launch.limits,
-      identity: { ...slot.launch.parent_identity, cgroup_inode: '511' }, cgroup_path: slot.launch.parent.cgroup_path + '/' + unit }
-    fs.writeFileSync(f.file(0), JSON.stringify({ version: 1, uid, baseline_id: slot.baseline_id, instance_id: slot.instance_id,
-      phase: 'running', launch: { ...slot.launch, startup_id, unit, user_sandbox: policy }, birth }))
+    const { f, slot, uid, owner, policy, startup_id, controller } = personalCore('enabled')
     const setting = { owner, installation_id: '11111111-1111-4111-8111-111111111111',
       desired_policy: 'disabled' as const, running_policy: 'enabled' as const, settings_revision: 1 }
     const read = vi.fn(() => setting)
@@ -186,13 +215,13 @@ describe.skipIf(process.platform === 'win32')('per-instance Core recovery isolat
   })
 
   it('keeps other personal runtime commitments charged and denies new work before the backend is touched', async () => {
-    const f = fixture(); f.configuration.deployment_mode = 'user'
-    for (const [i, a] of f.accounts.entries()) Object.assign(a, { port_offset: 0, registration_binding: String(i + 1).repeat(64) })
+    const { f, controller } = personalCore('enabled')
+    const other = personalCore('enabled', 1, f)
     vi.mocked(f.dependencies.checkPolicy).mockResolvedValue({ state: 'ready', reason_codes: [] })
     const service = await f.open()
     try {
       const owner = { instance_id: f.controls[0].instance_id, runtime_id: 'new-runtime-a' }
-      const context = { uid: 62001, owner, peer: { pid: 300, parent: 1, owner: '62001', started: 'new', executable: '/opt/crabot/node' },
+      const context = { uid: 62001, owner, peer: { ...controller, pid: 300, parent: controller.pid },
         connection_id: 'personal-control', isCurrent: () => true }
       const request = { version: 1 as const, generation: 'c0000000-0000-4000-8000-000000000001', id: 1 }
       const dispatch = captured.dispatch!
@@ -202,7 +231,9 @@ describe.skipIf(process.platform === 'win32')('per-instance Core recovery isolat
       await expect(dispatch.call(context, { ...request, method: 'create_domain', execution_id: 'new-work', profile_id: 'git',
         workspace_id: 'default' })).rejects.toHaveProperty('code', 'NOT_READY')
       expect(f.dependencies.checkPolicy).not.toHaveBeenCalled()
-      await expect(f.status()).resolves.toMatchObject({ state: 'ready' })
+      await expect(dispatch.call({ ...context, uid: other.uid, owner: { instance_id: other.slot.instance_id, runtime_id: 'current-runtime-b' },
+        peer: { ...other.controller, pid: 301, parent: other.controller.pid } },
+        { ...request, method: 'get_status' })).resolves.toMatchObject({ state: 'ready' })
       await expect(dispatch.call({ ...context, owner: { ...owner, runtime_id: 'original-runtime-a' } },
         { ...request, method: 'get_status' })).resolves.toMatchObject({ state: 'ready' })
       f.unchanged()

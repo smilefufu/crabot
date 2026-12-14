@@ -36,6 +36,56 @@ function fixture() {
 }
 
 const test = it.skipIf(process.platform === 'win32')
+test('binds protected work to this Core and checks the current policy and backend again at each admission', async () => {
+  const f = fixture()
+  f.setting.settings_revision = 0
+  f.setting.desired_policy = 'enabled'
+  const work = await f.protection.bindProtectedWork!()
+  expect(work!.owner).toEqual(f.runtime)
+  expect(f.call.mock.calls).toEqual([[{ method: 'read_user_sandbox_setting' }]])
+  await expect(work!.assertReady()).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
+  await expect(work!.observe()).resolves.toMatchObject({ state: 'not_ready', reason_codes: ['BACKEND_UNAVAILABLE'] })
+  f.status.state = 'ready'; f.status.reason_codes = []
+  f.setting.settings_revision++
+  f.setting.desired_policy = 'disabled'
+  await expect(work!.observe()).resolves.toMatchObject({ deployment_mode: 'user', state: 'ready', reason_codes: [],
+    user_sandbox: { running_policy: 'enabled', desired_policy: 'disabled' } })
+  f.call.mockClear()
+  await expect(work!.assertReady()).resolves.toBeUndefined()
+  f.status.state = 'not_ready'; f.status.reason_codes = ['PRIOR_RUNTIME_UNSETTLED']
+  await expect(work!.assertReady()).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
+  expect(f.call.mock.calls.map(([r]) => r.method)).toEqual(['read_user_sandbox_setting', 'get_status',
+    'read_user_sandbox_setting', 'get_status'])
+  expect(f.close).toHaveBeenCalledTimes(6)
+})
+
+test.each(['disabled', 'installation', 'unknown', 'wrong-owner', 'connection', 'selection'])(
+  'does not allow protected work after %s and never starts an alternative command', async problem => {
+    const f = fixture()
+    f.status.state = 'ready'; f.status.reason_codes = []
+    const work = await f.protection.bindProtectedWork!()
+    if (problem === 'disabled') f.setting.running_policy = 'disabled'
+    if (problem === 'installation') f.setting.installation_id = '88888888-8888-4888-8888-888888888888'
+    if (problem === 'unknown') f.status.state = 'unknown'
+    if (problem === 'wrong-owner') f.status.owner = { ...f.runtime, runtime_id: 'c'.repeat(64) }
+    if (problem === 'connection') f.call.mockRejectedValue(new Error('private socket'))
+    if (problem === 'selection') f.selected.mockImplementation(() => { throw new Error('private path') })
+    await expect(work!.assertReady()).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
+    if (problem === 'unknown') await expect(work!.observe()).resolves.toMatchObject({ state: 'unknown', reason_codes: [] })
+    else await expect(work!.observe()).rejects.toMatchObject({ code: 'NOT_READY' })
+    expect(f.call.mock.calls.every(([r]) => ['get_status', 'read_user_sandbox_setting'].includes(r.method))).toBe(true)
+    expect(f.close).toHaveBeenCalledTimes(connect.mock.calls.length)
+  })
+
+test('a disabled running generation has no OpenSandbox work even if re-enable is pending', async () => {
+  const f = fixture()
+  f.setting.running_policy = 'disabled'
+  f.setting.desired_policy = 'enabled'
+  await expect(f.protection.bindProtectedWork!()).resolves.toBeUndefined()
+  expect(f.call.mock.calls).toEqual([[{ method: 'read_user_sandbox_setting' }]])
+  await expect(f.protection.assertReady()).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
+})
+
 test('only advertises a verified owner facility for this installation, never work eligibility', async () => {
   const f = fixture()
   const result = { setting: f.setting, runtime: f.runtime, owner_verification: 'available' }

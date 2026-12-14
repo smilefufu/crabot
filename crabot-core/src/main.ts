@@ -89,7 +89,7 @@ async function main(): Promise<void> {
   }
 
   // 加载环境变量文件（统一从根目录 .env 读取）
-  const envFiles = managedSystem || isDevelopmentTree(CRABOT_ROOT) ? [] : [
+  const envFiles = managedSystem || userSandbox?.bindProtectedWork || isDevelopmentTree(CRABOT_ROOT) ? [] : [
     path.join(CRABOT_ROOT, '.env'),
   ]
   let envLoaded = false
@@ -168,19 +168,24 @@ async function main(): Promise<void> {
   const openAgentDomain = () => connectExecutionControl('/run/crabot-execution-control',
     require('../../scripts/lib/process-identity.cjs').inspectPeerCredentials,
     { inFlight: 4, frameBytes: 65536, pendingBytes: 131080, requestMs: 45000 })
-  const agentMcpDomains = managedSystem ? new ExecutionAgentMcpRegistry(32) : undefined
-  const installedExecutionProfile = managedSystem
+  // An unverified startup can still serve management, but never acquires work brokers.
+  const protectedUser = managedStartup ? await userSandbox?.bindProtectedWork?.().catch(() => undefined) : undefined
+  const workOwner = managedSystem?.owner ?? protectedUser?.owner
+  const agentMcpDomains = workOwner ? new ExecutionAgentMcpRegistry(32) : undefined
+  const installedExecutionProfile = workOwner
     ? parseLinuxExecutionInstalledProfile(JSON.parse(fs.readFileSync(path.join(CRABOT_ROOT, 'execution-profile.json'), 'utf-8')))
     : undefined
-  const domainRetirement=installedExecutionProfile?new ExecutionDomainRetirementClient(managedSystem.owner,
-    2*installedExecutionProfile.work_slots_per_instance,openAgentDomain):undefined
+  // Only system installations use pooled slots and the matching retirement protocol.
+  const domainRetirement = managedSystem && installedExecutionProfile
+    ? new ExecutionDomainRetirementClient(managedSystem.owner, 2 * installedExecutionProfile.work_slots_per_instance, openAgentDomain)
+    : undefined
   const connectAgentDomain=domainRetirement?.connect??openAgentDomain
   const work = installedExecutionProfile?.workload.work
   const agentMcpBroker = work && agentMcpDomains ? new ExecutionAgentMcpBroker(agentMcpDomains, (request, signal, desktop) =>
-    beginAgentMcpDomain(CRABOT_ROOT, connectAgentDomain, request, signal, managedSystem.owner, work, desktop), 32, 64) : undefined
-  const agentScheduleBroker = managedSystem ? new ExecutionAgentScheduleBroker(connectAgentDomain, managedSystem.owner) : undefined
-  const agentBuiltinShellBroker = managedSystem ? new ExecutionAgentBuiltinShellBroker(connectAgentDomain, managedSystem.owner) : undefined
-  const agentBuiltinFileBroker = managedSystem ? new ExecutionAgentBuiltinFileBroker(connectAgentDomain, managedSystem.owner) : undefined
+    beginAgentMcpDomain(CRABOT_ROOT, connectAgentDomain, request, signal, workOwner, work, desktop), 32, 64) : undefined
+  const agentScheduleBroker = workOwner ? new ExecutionAgentScheduleBroker(connectAgentDomain, workOwner) : undefined
+  const agentBuiltinShellBroker = workOwner ? new ExecutionAgentBuiltinShellBroker(connectAgentDomain, workOwner) : undefined
+  const agentBuiltinFileBroker = workOwner ? new ExecutionAgentBuiltinFileBroker(connectAgentDomain, workOwner) : undefined
   // system mode only admits builtin; retained external domains still use their original cleanup paths.
   const workerExecutors: readonly ('codex' | 'claude-code')[] = []
   const agentWorkerTerminalBroker = managedSystem
@@ -213,11 +218,11 @@ async function main(): Promise<void> {
     agentWorkerTerminalBroker,
     agentManagedCodexBroker,
     assertExecutionReady: managedSystem ? () => require('../../scripts/lib/system-execution-control.mjs')
-      .assertManagedSystemExecutionReady(CRABOT_ROOT, managedSystem) : userSandbox?.assertReady,
+      .assertManagedSystemExecutionReady(CRABOT_ROOT, managedSystem) : protectedUser?.assertReady ?? userSandbox?.assertReady,
     allowDevelopmentAdminChat: !managedStartup && isDevelopmentTree(CRABOT_ROOT),
     observeExecutionProtection: managedSystem ? () => require('../../scripts/lib/system-execution-control.mjs')
       .observeManagedSystemExecutionProtection(CRABOT_ROOT, managedSystem) : undefined,
-    observeUserSandboxProtection: userSandbox?.observe,
+    observeUserSandboxProtection: protectedUser?.observe ?? userSandbox?.observe,
     createUserSandboxSettingAuthority: userSandbox?.createUserSandboxSettingAuthority,
   })
 
