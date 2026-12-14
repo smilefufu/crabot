@@ -191,6 +191,26 @@ it.each([
   expect(request).toHaveBeenCalledOnce()
 })
 
+it.each([
+  ['STORAGE_UNAVAILABLE', '原沙盒记录或磁盘暂时无法核实', /保留原.*不要删除或替换.*原安装.*重新启动 Crabot/],
+  ['PRIOR_RUNTIME_UNSETTLED', '本实例的上次工作仍待核对', /上一次的沙盒.*退出.*保留.*重新启动 Crabot/],
+] as const)('guides Mac recovery for %s without starting recovery from a status read', async (code, title, hint) => {
+  request.mockResolvedValue({ ...status, deployment_mode: 'user', reason_codes: [code],
+    user_sandbox: { platform: 'darwin', desired_policy: 'enabled', running_policy: 'enabled', settings_revision: 1, owner_verification: 'available' },
+  })
+  render(<ExecutionProtectionCard />)
+  expect(await screen.findByText(title)).toBeVisible()
+  expect(screen.getByText(hint, { selector: 'p' })).toBeVisible()
+  expect(screen.queryByText('执行账本暂不可用')).toBeNull()
+  fireEvent.click(screen.getByText('诊断详情'))
+  expect(screen.getByText(hint, { selector: 'pre' })).toHaveTextContent(code)
+  fireEvent.click(screen.getByRole('button', { name: '重新核验' }))
+  await waitFor(() => expect(request).toHaveBeenCalledTimes(2))
+  expect(request.mock.calls.map(([route, , options]) => [route, options.method ?? 'GET'])).toEqual([
+    ['/execution-protection/status', 'GET'], ['/execution-protection/status', 'GET'],
+  ])
+})
+
 it('refuses a mixed system and user preference report', async () => {
   request.mockResolvedValue({ ...status, user_sandbox: {
     platform: 'linux', desired_policy: 'disabled', running_policy: 'disabled', settings_revision: 9, owner_verification: 'available',

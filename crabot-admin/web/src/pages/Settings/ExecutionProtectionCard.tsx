@@ -81,9 +81,19 @@ const userRepairs: Record<Exclude<ExecutionControlReasonCode, 'BACKEND_UNAVAILAB
   OWNER_UNVERIFIED: '用安装 Crabot 的本机账号打开管理后台并重新核验。',
 }
 
+function reasonTitle(code: ExecutionControlReasonCode, platform?: keyof typeof userPlatform): string {
+  if (platform && code === 'BACKEND_UNAVAILABLE') return '本机沙盒暂不可用'
+  if (platform === 'darwin' && code === 'STORAGE_UNAVAILABLE') return '原沙盒记录或磁盘暂时无法核实'
+  return repairs[code].title
+}
+
 function userRepair(code: ExecutionControlReasonCode, platform: keyof typeof userPlatform): string {
   if (platform === 'linux' && code === 'PROFILE_UNQUALIFIED') {
     return '请确认使用与本机处理器架构匹配的完整安装包。若尚未准备，请系统管理员用同版安装包为此账号准备个人沙盒。完成后用本人账号重新启动 Crabot。'
+  }
+  if (platform === 'darwin') {
+    if (code === 'STORAGE_UNAVAILABLE') return '请保留原沙盒记录和磁盘，不要删除或替换。确认原安装的数据目录和磁盘可读写、有可用空间后，从原安装重新启动 Crabot。若仍失败，请复制脱敏诊断交给管理员。'
+    if (code === 'PRIOR_RUNTIME_UNSETTLED') return '还无法确认上一次的沙盒已安全退出。请保留任务文件，等原任务结束后正常退出并重新启动 Crabot。若仍失败，请复制脱敏诊断交给管理员。'
   }
   if (platform === 'win32') {
     if (code === 'OWNER_UNVERIFIED') return '请用安装 Crabot 的账号登录 Windows 桌面，完整退出 Crabot，再以普通权限从「开始」菜单打开，回到这里重新核验。'
@@ -264,7 +274,7 @@ export function ExecutionProtectionCard() {
           <ul>
             {reasons.map(code => (
               <li key={code}>
-                <strong>{user && code === 'BACKEND_UNAVAILABLE' ? '本机沙盒暂不可用' : repairs[code].title}</strong>
+                <strong>{reasonTitle(code, user?.platform)}</strong>
                 <p>{user ? userRepair(code, user.platform) : repairs[code].summary}</p>
               </li>
             ))}
