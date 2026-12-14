@@ -4,7 +4,7 @@
 
 - Spec `crabot-docs/superpowers/specs/2026-12-13-official-channel-registry-design.md`、协议 `protocol-admin.md` **v0.5.22**（§3.11）与 `protocol-channel.md` **v0.1.11**（`crabot-docs` `77c3203`）；合并 commit `26680457`（`@claude` Approve 后自动合并）。
 - 核心实现：新增签名目录包源 `registry/channel-registry.json` 与签名/校验打包工具 `scripts/pack-channel-registry.mjs`（Ed25519 双公钥 + `serial` 防回滚 + 密钥/版本吊销）；`crabot-admin` 实现 `ChannelRegistryClient`（后台拉取与签名校验）、`ChannelPackageStore` 兼容线版本查询/激活指针/升级/回滚，以及基于 `crabot-module.yaml` `x-runtime-path` 的通用配置回写；`crabot-core` 为 Channel 宿主进程收口环境变量白名单避免泄露非关联密钥；Admin Web 支持通用官方目录与版本升级/回滚展示。
-- **待完成运营衔接**：发布 `crabot-channel-feishu@0.1.3` 与 `crabot-channel-slack@0.1.5`（含 PR #302 群内 Thread 能力）；待独立仓 `crabot-channel-matrix@0.1.0` 对齐 `protocol-channel.md` v0.1.12 并发至 npm/`npmmirror` 后，再签名发布 `@crabot/channel-registry@0.1.0`。
+- **运营发包与全链路实测（2026-12-14，已完成）**：`crabot-channel-feishu@0.1.3`（PR #302 Thread 支持）、`crabot-channel-slack@0.1.5`（PR #302 Thread 支持）、独立仓 `crabot-channel-matrix@0.1.0`（`protocol-channel.md` v0.1.12 对齐）与签名目录包 `@crabot/channel-registry@0.1.0`（`serial: 1`，`key-2026-primary`）均已发布至 npmjs.org 并同步 `npmmirror`；已通过真实 `ChannelRegistryStore.refresh()` + `ChannelPackageStore.ensure()` 实网拉取验签、发现 `channel-matrix` 并安装激活 `crabot-channel-matrix@0.1.0`，同时核验 `feishu@0.1.3` / `slack@0.1.5` 解析正常。
 
 ### v2026.12.13.1 / 0.9.0-rc.5 Windows 增量发包（2026-12-13，已公开发包与下载页上线）
 
