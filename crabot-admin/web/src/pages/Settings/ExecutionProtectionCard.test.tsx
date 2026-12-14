@@ -161,6 +161,33 @@ it('shows the risks before submitting a user sandbox opt-out, then refreshes the
   expect(screen.queryByRole('alert')).toBeNull()
 })
 
+it.each([false, true])('revokes the request on pagehide and reads the actual revision on cache restore (committed=%s)', async committed => {
+  const policy = { platform: 'darwin', desired_policy: 'enabled', running_policy: 'enabled', settings_revision: 3, owner_verification: 'available' } as const
+  const personal = { ...status, deployment_mode: 'user', state: 'ready', reason_codes: [], user_sandbox: policy }
+  let reply!: (value: unknown) => void
+  request.mockResolvedValueOnce(personal)
+    .mockReturnValueOnce(new Promise(resolve => { reply = resolve }))
+    .mockResolvedValueOnce(committed
+      ? { ...personal, user_sandbox: { ...policy, desired_policy: 'disabled', settings_revision: 4 } }
+      : personal)
+  render(<ExecutionProtectionCard />)
+  fireEvent.click(await screen.findByRole('button', { name: '关闭沙盒…' }))
+  fireEvent.click(screen.getByRole('button', { name: '了解风险，关闭沙盒' }))
+  const signal = request.mock.calls[1][2].signal as AbortSignal
+  fireEvent(window, new Event('pagehide'))
+  expect(signal.aborted).toBe(true)
+  fireEvent(window, Object.assign(new Event('pageshow'), { persisted: true }))
+  const next = await screen.findByRole('button', { name: committed ? '重新开启沙盒' : '关闭沙盒…' })
+  await waitFor(() => expect(next).toBeEnabled())
+  expect(screen.queryByRole('dialog')).toBeNull()
+  reply({ desired_policy: 'disabled', settings_revision: 4, restart_required: true })
+  await Promise.resolve()
+  expect(screen.queryByText('已保存关闭沙盒，重启 Crabot 后生效。') !== null).toBe(committed)
+  expect(request.mock.calls.map(([route]) => route)).toEqual([
+    '/execution-protection/status', '/execution-protection/user/setting', '/execution-protection/status',
+  ])
+})
+
 it.each([
   [new ClientError('forbidden', 'private response', 403, { code: 'FORBIDDEN', message: 'private response' }), '本次设置未获得授权'],
   [new ClientError('conflict', 'private response', 409, { code: 'NOT_READY' }), '当前无法提交设置'],
