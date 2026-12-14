@@ -1,0 +1,501 @@
+#!/usr/bin/python3
+"""Disposable native KVM only. Real published preview -> protected system conversion."""
+import concurrent.futures
+import errno
+import hashlib
+import json
+import os
+import pty
+import pwd
+import re
+import secrets
+import select
+import stat
+import subprocess
+import time
+import traceback
+from pathlib import Path
+
+HERE = Path('/var/lib/crabot-x64-qualification')
+STATE = Path('/var/lib/crabot-execution')
+LAB = HERE / 'lab'
+OLD = Path('/opt/crabot')
+NEW = OLD / '.managed'
+PUBLIC = Path('/usr/local/bin/crabot')
+TARGET = NEW / 'bin/crabot'
+JOBS = Path('/etc/crabot/system/jobs')
+ACCOUNTS = {'cqp100-a': 62178, 'cqp100-b': 62179}
+A, B = ACCOUNTS
+TAG = 'v2026.12.4.1'
+ASSET = 'crabot-' + TAG + '-linux-x64.tar.gz'
+OLD_SHA = '83ab7af5d1fc3a69d1d015c4503b53df988fbb03086d4b64aad4454c1882bfe9'
+OLD_SIZE = 394850412
+OLD_INSTALLER = 'b3c589a892ab4e7e6c289a4b1d719a00699e8cbec24d9e7f21717e674d6f9315'
+SOURCE = '6c2cea5028000d4f2ed288dadd1219d4516b230f'
+SEAL = '93f4478ccc9e841f25f98bbd8aa6f5a3e7c98467826f499e9026704dad701948'
+NEW_SHA = '9bded24eb533df7f292841ebd141d718e22848d6fefc6b823d49fae03e011b89'
+ENV = {'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+       'HOME': '/root', 'LANG': 'C.UTF-8', 'DEBIAN_FRONTEND': 'noninteractive'}
+YES = '确认转换并维护重启原运行实例？[y/N] '.encode()
+NO_DATA_WORK = ('snapshot_dispatched', 'snapshot', 'migration_dispatched', 'migrated', 'registration_dispatched', 'registered',
+                'configure_dispatched', 'configured', 'provision_dispatched', 'provisioned', 'start_dispatched', 'started')
+STEP = 'preflight'
+
+def require(condition, label):
+    if not condition:
+        raise ValueError(label)
+
+def read(file):
+    return json.loads(Path(file).read_bytes())
+
+def digest(file):
+    with Path(file).open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+def machine():
+    return Path('/etc/machine-id').read_text().strip()
+
+def boot():
+    return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+
+def emit(tag, fields):
+    with open('/dev/ttyS0', 'w') as serial:
+        serial.write(tag + ' ' + json.dumps(fields, sort_keys=True) + '\n')
+        serial.flush()
+
+def save(name, values):
+    with (HERE / (name + '.json')).open('x') as f:
+        json.dump(values, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    fd = os.open(HERE, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    emit('CRABOT_X64_PHASE', {'name': name, 'success': True, 'facts': values})
+
+def run(*args, timeout=30):
+    return subprocess.check_output(list(map(str, args)), env=ENV, cwd='/', stderr=subprocess.PIPE,
+                                   text=True, timeout=timeout).strip()
+
+def command(args, logfile, timeout=180):
+    with (HERE / logfile).open('xb') as log:
+        return subprocess.run(list(map(str, args)), env=ENV, cwd='/', stdin=subprocess.DEVNULL,
+                              stdout=log, stderr=subprocess.STDOUT, timeout=timeout).returncode
+
+def wait(check, label, seconds=90):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if value := check():
+            return value
+        time.sleep(.4)
+    raise TimeoutError(label)
+
+def guard(case):
+    require(os.getuid() == os.geteuid() == 0 and os.uname().machine == 'x86_64', 'native x86_64 root required')
+    require(os.cpu_count() == 4 and os.uname().nodename == 'crabot-x64-current', 'expected KVM fixture configuration')
+    require(run('/usr/bin/systemd-detect-virt', '--vm') in ('kvm', 'qemu'), 'disposable KVM required')
+    require(Path('/proc/1/comm').read_text().strip() == 'systemd' and
+            Path('/sys/module/apparmor/parameters/enabled').read_text().strip() == 'Y' and
+            Path('/sys/fs/cgroup/cgroup.controllers').is_file(), 'kernel preflight')
+    require(HERE.resolve(strict=True) == HERE and HERE.stat().st_uid == 0, 'qualification directory authority')
+    require((case['source'], case['seal'], case['sha256']) == (SOURCE, SEAL, NEW_SHA), 'candidate identity')
+    vdc = Path('/dev/vdc')
+    require(stat.S_ISBLK(vdc.stat().st_mode) and Path('/sys/class/block/vdc/ro').read_text().strip() == '1',
+            'readonly candidate block device')
+    require(digest(HERE / 'legacy-install.sh') == OLD_INSTALLER, 'old published installer digest')
+    require(digest(HERE / 'business-library.py') == case['business_library_sha256'], 'business library digest')
+
+def prepare(case):
+    require(not any(p.exists() or p.is_symlink() for p in (OLD, PUBLIC, STATE, Path('/etc/crabot'))), 'fresh isolated OS')
+    require(all(name not in {p.pw_name for p in pwd.getpwall()} and uid not in {p.pw_uid for p in pwd.getpwall()}
+                and not Path('/home', name).exists() for name, uid in ACCOUNTS.items()), 'lab identities already exist')
+    run('/usr/bin/apt-get', 'update', '-qq', timeout=240)
+    run('/usr/bin/apt-get', 'install', '-y', '--no-install-recommends', 'apparmor', 'iproute2', 'iptables',
+        'logrotate', 'ca-certificates', 'curl', 'sudo', 'git', 'python3', timeout=240)
+    count = case['bytes']
+    require(int(Path('/sys/class/block/vdc/size').read_text()) * 512 == count + (-count) % 512, 'sealed length')
+    whole = hashlib.sha256()
+    with open('/dev/vdc', 'rb', buffering=0) as stream:
+        remaining = count
+        while remaining:
+            block = stream.read(min(remaining, 8 * 1024**2))
+            require(bool(block), 'short candidate')
+            whole.update(block)
+            remaining -= len(block)
+        require(stream.read(513) == bytes((-count) % 512), 'unexpected candidate padding')
+    require(whole.hexdigest() == NEW_SHA, 'candidate digest')
+    candidate = HERE / 'candidate'
+    candidate.mkdir(mode=0o700)
+    run('/usr/bin/tar', '--extract', '--gzip', '--no-same-owner', '--file=/dev/vdc',
+        '--directory=' + str(candidate), timeout=360)
+    meta = read(candidate / 'core-release.json')
+    require(meta['commit'] == SOURCE and meta['inventory_sha256'] == SEAL and meta['arch'] == 'x64'
+            and meta['source_dirty'] is False, 'new core manifest')
+    # The historical installer requires real system tools. Copy only the two pinned executables.
+    runtime = read(candidate / 'product-runtime.json')['executables']
+    versions = {}
+    for tool in ('node', 'uv'):
+        source = (candidate / runtime[tool]).resolve(strict=True)
+        target = Path('/usr/local/bin', tool)
+        require(source.is_relative_to(candidate / '.product-runtime') and source.is_file() and
+                not target.exists() and not target.is_symlink(), 'preexisting or unverified fixture tool')
+        run('/usr/bin/install', '-m', '0755', source, target)
+        versions[tool] = run('/usr/bin/sudo', '-n', '-u', 'nobody', '--', tool, '--version')
+    require(versions['node'].startswith('v22.') and versions['uv'].startswith('uv 0.13.0'), 'old runtime prerequisites')
+    run('/usr/local/bin/uv', '--no-config', '--show-settings', 'python', 'list', '--only-downloads', '--output-format', 'json')
+    LAB.mkdir(mode=0o700)
+    save('fixed-inputs', {'legacy_archive_sha256': OLD_SHA, 'candidate_sha256': NEW_SHA, 'source': SOURCE,
+                         'seal': SEAL, 'system_tools_for_legacy': versions})
+    return candidate
+
+def old_install():
+    # Capture the original installer's own downloaded file descriptor before its normal cleanup.
+    temp = HERE / 'old-tmp'
+    temp.mkdir(mode=0o700)
+    env = dict(ENV, TMPDIR=str(temp))
+    with (HERE / 'published-install.log').open('xb') as log:
+        proc = subprocess.Popen(['/usr/bin/bash', str(HERE / 'legacy-install.sh'), '--system', '--version=' + TAG],
+                                env=env, cwd='/', stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                umask=0o022)
+        source = None
+        try:
+            until = time.monotonic() + 840
+            while time.monotonic() < until and proc.poll() is None:
+                if source is None:
+                    for file in temp.glob('crabot-install.*/' + ASSET):
+                        source = file.open('rb')
+                        break
+                time.sleep(.2)
+            require(proc.poll() == 0, 'historical installer failed; private published-install.log')
+            require(source is not None and os.fstat(source.fileno()).st_size == OLD_SIZE and
+                    hashlib.file_digest(source, 'sha256').hexdigest() == OLD_SHA, 'legacy installer actually consumed unexpected archive')
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            if source is not None:
+                source.close()
+    require((OLD / 'VERSION').read_text().strip() == TAG and PUBLIC.resolve() == OLD / 'cli.mjs'
+            and not (OLD / 'core-release.json').exists(), 'real public legacy installation')
+    require(digest(OLD / 'cli.mjs') == '5f52740d46b974ed3f32129e307d5762cd8d642dacb4e368b7a938cab61ebb19', 'old CLI identity')
+    save('published-legacy-installed', {'tag': TAG, 'actual_download_bytes': OLD_SIZE, 'actual_download_sha256': OLD_SHA,
+                                       'normal_public_command': True, 'external_worker_exercised': False})
+
+def owner(name, *args):
+    require(name in ACCOUNTS and pwd.getpwnam(name).pw_uid == ACCOUNTS[name], 'original fixture owner')
+    return ['/usr/bin/sudo', '-n', '-H', '-u', name, '--', *map(str,args)]
+
+def dialog(proc, master, expected, seconds):
+    """Match prompts in order with fragmentation; secret inputs never enter serial evidence."""
+    until = time.monotonic() + seconds
+    size = 0
+    pending = b''
+    for prompt, reply in expected:
+        while prompt not in pending:
+            require(time.monotonic() < until and proc.poll() is None, 'official interactive prompt expired')
+            if not select.select([master], [], [], .5)[0]:
+                continue
+            block = os.read(master, 16384)
+            size += len(block)
+            require(bool(block) and size <= 4 * 1024**2, 'unexpected terminal length')
+            pending = (pending[-max(4096,len(prompt)):] + block)
+        pending = pending.split(prompt, 1)[1]
+        if reply is not None:
+            os.write(master, reply + b'\r')
+
+def start_pty(args):
+    master, slave = pty.openpty()
+    try:
+        proc = subprocess.Popen(list(map(str, args)), cwd='/', env=ENV, stdin=slave, stdout=slave, stderr=slave,
+                                close_fds=True, umask=0o022)
+        return proc, master
+    finally:
+        os.close(slave)
+
+def finish_pty(proc, master, seconds):
+    until = time.monotonic() + seconds
+    while proc.poll() is None and time.monotonic() < until:
+        if select.select([master], [], [], .25)[0]:
+            try:
+                if not os.read(master, 65536): break
+            except OSError as exc:
+                if exc.errno != errno.EIO: raise
+                break
+    return proc.wait(timeout=2)
+
+def status_owner(name, off):
+    command = owner(name, '/usr/bin/env', 'CRABOT_PORT_OFFSET=' + str(off), PUBLIC, 'status', '--json')
+    raw = run(*command)
+    return json.loads(raw[raw.index('{'):])
+
+def old_pair():
+    bindings = {}
+    for name, uid in ACCOUNTS.items():
+        run('/usr/sbin/useradd', '--uid', str(uid), '--user-group', '--groups', 'crabot', '--create-home', '--shell', '/bin/bash', name)
+        run(*owner(name, PUBLIC, 'init'), timeout=60)
+        manifest = read(Path('/home', name, '.crabot/instance.json'))
+        off, data = manifest['port_offset'], Path(manifest['data_dir'])
+        require(manifest['mode'] == 'system' and manifest['crabot_home'] == str(OLD)
+                and data == Path('/home', name, '.crabot', 'data-' + str(off)) and data.stat().st_uid == uid,
+                'old owner data binding')
+        login = LAB / name
+        login.mkdir(mode=0o700)
+        password = secrets.token_urlsafe(30).encode()
+        (login / 'fresh-fixture-password').write_bytes(password+b'\n')
+        args = owner(name, '/usr/bin/env', 'CRABOT_PORT_OFFSET=' + str(off), PUBLIC)
+        proc, master = start_pty([*args, 'start'])
+        try:
+            dialog(proc, master, [(b'Set admin password: ', password), (b'Confirm password: ', password),
+                                  (b'Password saved.', None)], 150)
+            wait(lambda: status_owner(name, off)['running'], 'official old foreground startup', 120)
+            run(*args, 'stop', timeout=75)
+            require(finish_pty(proc, master, 35) == 0, 'old foreground did not retire normally')
+        finally:
+            os.close(master)
+        require(status_owner(name, off)['running'] is False, 'old original stop')
+        bindings[name] = {'uid': uid, 'data_dir': str(data), 'port_offset': off}
+    require(len({v['port_offset'] for v in bindings.values()}) == 2, 'distinct legacy ports')
+    run(*owner(A, '/usr/bin/env', 'CRABOT_PORT_OFFSET=' + str(bindings[A]['port_offset']), PUBLIC, 'start', '-d'), timeout=150)
+    wait(lambda: status_owner(A, bindings[A]['port_offset'])['running'], 'old A official startup')
+    require(status_owner(B, bindings[B]['port_offset'])['running'] is False, 'old B remained stopped')
+    save('old-registered-pair', {'bindings': bindings, 'running': [A], 'stopped': [B], 'external_worker_exercised': False})
+    return bindings
+
+def conversion_plan(job, bindings):
+    plan = job['plan']
+    require(re.fullmatch(r'[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}', plan['id']) is not None,
+            'unexpected job ID')
+    require(plan['kind'] == 'conversion' and plan['source']['version'] == TAG and
+            plan['source']['installRoot'] == str(OLD) and plan['target']['id'] == SEAL and
+            plan['install_root'] == str(NEW), 'incorrect conversion source or selected target')
+    require(len(plan['instances']) == len(ACCOUNTS) and
+            {x['entry']['user'] for x in plan['instances']} == set(ACCOUNTS), 'original conversion members')
+    for item in plan['instances']:
+        entry, observation = item['entry'], item['observation']
+        name = entry['user']
+        require(all(entry[key] == val and observation[key] == val for key, val in bindings[name].items())
+                and entry['enabled'] and entry['autostart'] is False, 'converted owner or directory changed')
+        require(observation['runtime_state'] == ('running' if name == A else 'stopped'), 'incorrect original selection')
+        if name == A:
+            mm, controller = observation['mm'], observation['controller']
+            require(mm['pid'] != controller['pid'] and mm['parent'] == controller['pid']
+                    and mm['owner'] == controller['owner'] == str(ACCOUNTS[A])
+                    and observation['data_binding'] == 'observed_running', 'old IPC process identity')
+    return plan
+
+def refused(job, bindings, identity, current_boot):
+    plan = conversion_plan(job, bindings)
+    p = job['progress']
+    require(job['phase'] == p['phase'] == 'interrupted' and p['id'] == plan['id'] and p['exit_code'] == 1
+            and p['error']['code'] == 'CRABOT_SYSTEM_LEGACY_REBOOT_REQUIRED', 'missing same-boot refusal')
+    require(p['legacy_exit_machine_id'] == identity and p['legacy_exit_boot_id'] == current_boot and
+            p.get('source_fence_id') and p.get('target_platform') is None, 'missing source/boot fence')
+    by_name = {r['user']:r for r in p['results']}
+    require(set(by_name) == set(ACCOUNTS) and by_name[A]['originally_running'] and by_name[A]['stop_dispatched']
+            and by_name[A]['resume_required'] and by_name[A]['stopped'] and by_name[B]['stopped']
+            and not by_name[B]['originally_running'] and not by_name[B].get('stop_dispatched'), 'unknown old stop')
+    require(not any(row.get(key) for row in by_name.values() for key in NO_DATA_WORK), 'data work before new boot')
+    return {'job_id': plan['id'], 'plan_digest': hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest(),
+            'source_fence_id': p['source_fence_id'], 'code': p['error']['code']}
+
+def completed(job, before, bindings, identity, new_boot):
+    plan = conversion_plan(job, bindings)
+    p = job['progress']
+    require(before['machine_id'] == identity and before['boot_id'] != new_boot
+            and p['legacy_exit_machine_id'] == identity and p['legacy_exit_boot_id'] == before['boot_id'],
+            'same machine and different real boot required')
+    require(plan['id'] == before['job_id'] == p['id'] and
+            hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest() == before['plan_digest']
+            and p['source_fence_id'] == before['source_fence_id'], 'prior plan or fence replaced')
+    require(job['phase'] == p['phase'] == 'completed' and p['exit_code'] == 0 and p['target_platform'] == 'ready',
+            'target protection or completion missing')
+    require(job['recovery']['mode'] == p['recovery_mode'] == 'continue'
+            and job['recovery']['previous_attempt_id'] == before['same_boot_attempt']
+            and job['recovery']['id'] != before['same_boot_attempt'] and job['boot_id'] == new_boot,
+            'new-boot coordinator did not continue the same original job')
+    results = {r['user']:r for r in p['results']}
+    require(set(results) == set(ACCOUNTS) and all(r.get('snapshot') and r.get('migrated') and r.get('registered')
+            and r.get('provisioned') for r in results.values()), 'original accounts not fully converted')
+    require(results[A].get('started') and results[A]['state'] == 'healthy' and not results[B].get('start_dispatched')
+            and results[B]['state'] in ('kept_stopped', 'observed_stopped'), 'original selection not preserved')
+    return {'original_job_completed': True, 'running': [A], 'stopped': [B], 'original_bindings': bindings}
+
+def first(case):
+    global STEP
+    STEP = 'prepare_qualified_candidate'
+    candidate = prepare(case)
+    STEP = 'install_exact_published_old_release'
+    old_install()
+    STEP = 'old_instances_and_local_passwords'
+    bindings = old_pair()
+    STEP = 'official_conversion_installer_prompt'
+    proc, master = start_pty(['/usr/bin/bash', candidate / 'install.sh', '--system', '--install-dir=' + str(OLD)])
+    try:
+        dialog(proc, master, [(YES, b'y')], 420)
+        result = finish_pty(proc, master, 420)
+    finally:
+        os.close(master)
+    require(result != 0, 'old conversion unexpectedly completed on original boot')
+    maintenance = read(JOBS.parent / 'maintenance.json')
+    require(maintenance['operation'] == 'conversion' and maintenance['phase'] == 'interrupted', 'initial maintenance state')
+    key = maintenance['id']
+    require(re.fullmatch(r'[0-9a-f-]{36}', key) is not None, 'invalid original job ID')
+    path = JOBS / (key + '.json')
+    evidence = refused(read(path), bindings, machine(), boot())
+    require(evidence['job_id'] == key, 'original job and maintenance mismatch')
+    require(TARGET.exists() and (NEW / 'current-core').read_text().strip() == SEAL, 'prepared management command')
+    STEP = 'explicit_original_boot_continue_denied'
+    require(command([TARGET, 'system', 'recover', key, '--continue', '--yes'], 'same-boot-continue.log', 210) != 0,
+            'same-boot continue unexpectedly accepted')
+    retry = read(path)
+    require(retry['recovery']['mode'] == retry['progress']['recovery_mode'] == 'continue'
+            and retry['recovery']['previous_attempt_id'] is None and retry['boot_id'] == boot()
+            and re.fullmatch(r'[0-9a-f-]{36}', retry['recovery']['id']), 'same-boot recovery never reached its coordinator')
+    require(refused(retry, bindings, machine(), boot()) == evidence and PUBLIC.resolve() != TARGET.resolve(),
+            'refusal must retain original plan and command selection')
+    save('before-reboot', {**evidence, 'boot_id': boot(), 'machine_id': machine(), 'bindings': bindings,
+                           'same_boot_attempt': retry['recovery']['id'], 'original_old_stops_verified': True, 'same_boot_no_data_changes': True})
+
+def converted_business(case, before):
+    # Reuse the original two-account Git MCP, cgroup and independent trace/delivery validator.
+    source = (HERE / 'business-library.py').read_bytes()
+    require(hashlib.sha256(source).hexdigest() == case['business_library_sha256'], 'business script changed')
+    settings = dict(globals())
+    exec(compile(source, 'business-library.py', 'exec'), settings)
+    core = NEW / 'releases' / SEAL
+    settings.update(INSTALL=NEW, RELEASE=core, RELEASE_ID=SEAL, SOURCE=SOURCE, LAB=LAB, CASE={**case, 'machine_id': machine()},
+                    CLI=str(TARGET), TAG='x64-old-conversion', DOCKER=[str(core/'.execution-runtime/bin/docker'),
+                    '--host', 'unix:///run/crabot-execution-engine/engine.sock'])
+    def originals():
+        records = {r['user']: r for r in settings['registry']()}
+        require(set(records) == set(ACCOUNTS) and all(
+            r['enabled'] and r['autostart'] is False and
+            all(r[key] == value for key, value in before['bindings'][name].items())
+            for name, r in records.items()), 'converted registry changed')
+        return records
+    settings['registered_pair'] = originals
+    originals()
+    (LAB/'new-platform-ready').touch(mode=0o600, exist_ok=False)
+    settings['guard']()
+    wait(lambda: settings['operational_instances'](settings['status'](), {A}), 'A recovered, B stopped', 120)
+    save('converted-selection', {'running': [A], 'stopped': [B], 'imported_autostart_values': [False, False]})
+    result = settings['batch']('start', 'start-imported-test-users')
+    require(result['exit_code'] == 0 and result['phase'] == 'completed', 'admin batch on original UIDs')
+    wait(lambda: settings['operational_instances'](settings['status'](), set(ACCOUNTS)), 'both imported instances ready', 160)
+    pair = []
+    try:
+        for name in ACCOUNTS:
+            fixture = settings['CataloguedFixture'](name)
+            pair.append(fixture)
+            fixture.configure(True)
+            def protected():
+                try:
+                    return fixture.api('GET','/execution-protection/status')['state'] == 'ready'
+                except RuntimeError as error:
+                    if 'HTTP 503' not in str(error): raise
+                    return False
+            wait(protected, 'protected converted account')
+        first_work, one = settings['git_round'](pair, 1)
+        save('converted-real-git', one)
+        next_work, two = settings['git_round'](pair, 2)
+        settings['verify_reused_slots'](first_work, next_work)
+        save('converted-work-reuse', {**two, 'same_slot_new_lease': True})
+    finally:
+        for fixture in pair:
+            fixture.close()
+    result = settings['batch']('stop', 'stop-imported-test-users')
+    require(result['exit_code'] == 0 and result['phase'] == 'completed', 'admin stop')
+    settings['wait_returned']()
+    records = settings['rows']()
+    require({v['uid'] for k,v in records if k == 'core' and v['phase'] == 'idle'} == set(ACCOUNTS.values()) and
+            not any(k == 'pool_lease' for k,v in records), 'final protected resource return')
+
+def second(case):
+    global STEP
+    before = read(HERE/'before-reboot.json')
+    STEP = 'new_boot_original_job_continue'
+    require(machine() == before['machine_id'] and boot() != before['boot_id'], 'expected actual reboot on original machine')
+    key = before['job_id']
+    jobfile = JOBS / (key + '.json')
+    require(refused(read(jobfile), before['bindings'], machine(), before['boot_id'])['job_id'] == key,
+            'original conversion state changed while off')
+    rc = command([TARGET, 'system', 'recover', key, '--continue', '--yes'], 'new-boot-continue.log', 720)
+    require(rc == 0, 'official new-boot continue failed')
+    job = read(jobfile)
+    result = completed(job, before, before['bindings'], machine(), boot())
+    require(PUBLIC.resolve() == TARGET.resolve(), 'shared command not switched to prepared installation')
+    install = read('/var/lib/crabot-execution-install.json')
+    require(install['phase'] == 'prepared' and install['binding']['core_id'] == SEAL and
+            install['binding']['boot_id'] == boot() and all(s['status'] == 'completed' for s in install['steps']),
+            'protected platform on current boot')
+    save('original-conversion-resumed', {**result, 'job_id': key, 'original_boot': before['boot_id'], 'new_boot': boot(),
+         'machine_id': machine(), 'plan_digest': hashlib.sha256(json.dumps(job['plan'], sort_keys=True).encode()).hexdigest(),
+         'source_fence_id': job['progress']['source_fence_id'], 'same_boot_attempt': job['recovery']['previous_attempt_id'],
+         'new_boot_attempt': job['recovery']['id']})
+    STEP = 'two_imported_owners_real_git_and_reuse'
+    converted_business(case, before)
+    save('complete', {'source': SOURCE, 'seal': SEAL, 'old_tag': TAG, 'same_machine_new_boot': True,
+                      'dual_instance_git_rounds': 2, 'independent_terminal_deliveries': 4, 'final_original_leases_returned': True,
+                      'model_is_local_fixture': True, 'real_managed_old_external_worker': 'not_exercised'})
+
+def main():
+    case = read(HERE / 'input.json')
+    guard(case)  # A host or unexpected environment must never reach the power action below.
+    os.umask(0o077)
+    reboot = False
+    try:
+        wait(lambda: run('/usr/bin/systemctl', 'show', '--property=SystemState', '--value', timeout=8)
+             in ('running', 'degraded'), 'OS boot before administrator conversion', 180)
+        if (HERE / 'before-reboot.json').exists():
+            second(case)
+        else:
+            first(case)
+            reboot = True
+    except BaseException as exc:
+        summary = {'step': STEP, 'type': type(exc).__name__,
+                   'frames': [{'function':f.name,'line':f.lineno} for f in traceback.extract_tb(exc.__traceback__)[-8:]]}
+        if type(exc) in (ValueError, TimeoutError) and len(str(exc)) <= 110:
+            summary['condition'] = str(exc)
+        path = JOBS.parent / 'maintenance.json'
+        if path.is_file():
+            try:
+                maint = read(path)
+                if re.fullmatch(r'[0-9a-f-]{36}', maint.get('id', '')):
+                    phase = read(JOBS / (maint['id'] + '.json'))['progress'] or {}
+                    for public, value in [('job_phase', phase.get('phase')), ('job_stage', phase.get('stage')),
+                                          ('code', (phase.get('error') or {}).get('code'))]:
+                        if isinstance(value,str) and re.fullmatch(r'[A-Za-z0-9_]{1,90}',value):
+                            summary[public] = value
+            except (OSError, KeyError, ValueError):
+                pass
+        known = {'missing_shared_node': 'system-level Node not found', 'missing_shared_uv':'system-level uv not found',
+                 'old_python_dependencies': 'Preparing Python', 'tls': 'SSL certificate', 'network_dns':'Could not resolve host',
+                 'network_timeout':'timed out', 'network_http_403':'403', 'network_http_404':'404', 'disk_full':'No space left',
+                 'uv_versions':'System uv cannot prepare', 'integrity':'checksum mismatch', 'released_asset_check':'Verifying checksum',
+                 'applying_old_payload':'Installing verified package', 'legacy_memory_setup':'Setting up Python environment',
+                 'legacy_registration':'Creating /etc/crabot/ skeleton'}
+        clues = set()
+        # The local disk may contain a password; only fixed classifier keys cross the serial boundary.
+        for filename in ('published-install.log','same-boot-continue.log','new-boot-continue.log'):
+            file = HERE / filename
+            if file.is_file() and not file.is_symlink():
+                with file.open('rb') as log:
+                    log.seek(max(0, file.stat().st_size - 131072))
+                    part = log.read(131072).decode(errors='replace').lower()
+                clues.update(key for key,text in known.items() if text.lower() in part)
+        if isinstance(exc, subprocess.CalledProcessError):
+            err = exc.stderr or ''
+            if isinstance(err, bytes): err = err.decode(errors='replace')
+            clues.update(key for key,text in known.items() if text.lower() in err.lower())
+        if clues: summary['clues'] = sorted(clues)
+        if isinstance(exc, subprocess.CalledProcessError):
+            summary['exit'] = exc.returncode
+        emit('CRABOT_X64_FAILED', summary)
+        raise
+    finally:
+        subprocess.run(['/usr/bin/systemctl','--no-block','reboot' if reboot else 'poweroff'], timeout=10, check=False)
+
+if __name__ == '__main__':
+    main()

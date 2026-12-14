@@ -1,0 +1,65 @@
+name: P130 native x64 published preview conversion
+on:
+  push:
+    branches:
+      - test/sandbox-x64-p130-20261214
+    paths:
+      - .github/workflows/sandbox-x64-p130-legacy-conversion.yml
+      - .github/scripts/sandbox-x64-p130-legacy/**
+permissions:
+  actions: read
+  contents: read
+jobs:
+  published-preview:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 72
+    env:
+      QA: .github/scripts/sandbox-x64-p130-legacy
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check conversion and evidence fixtures
+        run: python3 -I -B "$QA/test-legacy-fixture.py"
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 49195699192
+          name: x64-r9-formal-package
+          path: ${{ runner.temp }}/crabot-x64-current-build
+      - name: Preflight native image, historical source and KVM inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          sudo -n apt-get update -qq
+          sudo -n apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils ovmf
+          sudo -n --preserve-env=RUNNER_TEMP python3 -I -B .github/scripts/test_sandbox_x64_artifact_handoff.py
+          mkdir "$RUNNER_TEMP/legacy-input"
+          input="$RUNNER_TEMP/legacy-input/crabot-v2026.12.4.1-linux-x64.tar.gz"
+          curl -fLsS --connect-timeout 15 --max-time 480 --retry 2 --retry-max-time 700 \
+            'https://github.com/smilefufu/crabot/releases/download/v2026.12.4.1/crabot-v2026.12.4.1-linux-x64.tar.gz' -o "$input"
+          python3 -I -B "$QA/prepare-fixture.py" --scripts .github/scripts --old-archive "$input" \
+            --output "$RUNNER_TEMP/legacy-seed" > "$RUNNER_TEMP/legacy-inputs.json"
+      - name: Run the two boots on the original isolated native KVM disk
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          sudo -n --preserve-env=RUNNER_TEMP python3 -I -B "$RUNNER_TEMP/legacy-seed/sandbox-x64-current-host.py" \
+            > "$RUNNER_TEMP/legacy-private-host.log" 2>&1
+      - name: Compare serials, original job and four committed deliveries
+        if: always()
+        shell: bash
+        run: |
+          python3 -I -B "$QA/redact-result.py" "$RUNNER_TEMP/crabot-x64-current-kvm" \
+            "$RUNNER_TEMP/legacy-conversion-result.json" --require-success
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: x64-p130-published-preview-conversion
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/legacy-inputs.json
+            ${{ runner.temp }}/legacy-conversion-result.json
