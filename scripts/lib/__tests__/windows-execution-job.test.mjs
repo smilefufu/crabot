@@ -116,12 +116,11 @@ test('protected Windows process limit covers sibling jobs and is reusable only a
 
 test('losing the original Windows execution owner ends its remaining descendant and preserves another owner', windows, async t => {
   const { directory, prepare } = await environment(t)
-  const independent = prepare(process.execPath, ['-e', 'setTimeout(() => {}, 25000)'])
+  const independent = prepare(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'])
   native.resumeWindowsExecutionWork(independent)
   const binding = fileURLToPath(new URL(library, import.meta.url))
-  const marker = join(directory, 'original-child.txt')
   const rootProgram = [
-    "const child = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 25000)'],",
+    "const child = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'],",
     "  { detached: true, windowsHide: true, stdio: 'ignore' })",
     "child.unref()",
     "require('node:fs').writeFileSync(process.argv[1], String(child.pid))",
@@ -144,25 +143,37 @@ test('losing the original Windows execution owner ends its remaining descendant 
     "}, 25)",
     "process.on('message', () => { void scope; void work; void deadline })",
   ].join('\n')
-  const owner = spawn(process.execPath, ['-e', ownerProgram, binding, directory, rootProgram, marker], {
-    stdio: ['ignore', 'ignore', 'ignore', 'ipc'], windowsHide: true,
-  })
-  const exit = once(owner, 'exit')
-  t.after(async () => { if (owner.exitCode === null && owner.signalCode === null) owner.kill(); await exit })
-  const [proof] = await Promise.race([
-    once(owner, 'message', { signal: AbortSignal.timeout(15000) }),
-    exit.then(() => { throw new Error('Original Windows owner exited before observing its descendant') }),
-  ])
-  assert.equal(proof.owner.pid, owner.pid)
-  assert.equal(proof.owner.parent, process.pid)
-  assert.ok(native.sameProcess(proof.owner, native.inspectProcess(owner.pid)))
-  assert.equal(proof.original.state, 'running')
-  assert.equal(proof.original.exit_code, 0)
-  assert.equal(proof.original.active_processes, 1)
-  assert.equal(proof.descendant.parent, proof.original.process.pid)
-  assert.ok(native.sameProcess(proof.descendant, native.inspectProcess(proof.descendant.pid)))
-  assert.ok(owner.kill())
-  await exit
-  await until(() => !native.sameProcess(proof.descendant, native.inspectProcess(proof.descendant.pid)))
-  assert.equal(native.observeWindowsExecutionWork(independent).state, 'running')
+  async function runOwner(markerName) {
+    const marker = join(directory, markerName)
+    const owner = spawn(process.execPath, ['-e', ownerProgram, binding, directory, rootProgram, marker], {
+      stdio: ['ignore', 'ignore', 'ignore', 'ipc'], windowsHide: true,
+    })
+    const exit = once(owner, 'exit')
+    t.after(async () => { if (owner.exitCode === null && owner.signalCode === null) owner.kill(); await exit })
+    const [proof] = await Promise.race([
+      once(owner, 'message', { signal: AbortSignal.timeout(15000) }),
+      exit.then(() => { throw new Error('Original Windows owner exited before observing its descendant') }),
+    ])
+    assert.equal(proof.owner.pid, owner.pid)
+    assert.equal(proof.owner.parent, process.pid)
+    assert.ok(native.sameProcess(proof.owner, native.inspectProcess(owner.pid)))
+    assert.equal(proof.original.state, 'running')
+    assert.equal(proof.original.exit_code, 0)
+    assert.equal(proof.original.active_processes, 1)
+    assert.equal(proof.original.instance_active_processes, 1)
+    assert.equal(proof.original.memory_bytes, memory)
+    assert.equal(proof.original.cpu_rate, 1250)
+    assert.equal(proof.original.pids, 3)
+    assert.equal(proof.descendant.parent, proof.original.process.pid)
+    assert.ok(native.sameProcess(proof.descendant, native.inspectProcess(proof.descendant.pid)))
+    assert.ok(owner.kill())
+    await exit
+    await until(() => !native.sameProcess(proof.descendant, native.inspectProcess(proof.descendant.pid)))
+    assert.equal(native.observeWindowsExecutionWork(independent).state, 'running')
+    return proof.owner
+  }
+  const previous = await runOwner('original-child.txt')
+  const replacement = await runOwner('restarted-child.txt')
+  assert.equal(replacement.owner, previous.owner)
+  assert.ok(!native.sameProcess(previous, replacement))
 })
