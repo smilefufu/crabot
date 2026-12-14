@@ -218,6 +218,42 @@ it.each([
   ])
 })
 
+it('discards the last personal setting during a fresh read, explains a status service failure, and recovers by GET alone', async () => {
+  const personal: ExecutionProtectionStatus = {
+    ...status, deployment_mode: 'user', reason_codes: ['BACKEND_UNAVAILABLE'],
+    user_sandbox: { platform: 'linux', running_policy: 'enabled', desired_policy: 'disabled', settings_revision: 3, owner_verification: 'unavailable' },
+  }
+  let failRead!: (error: Error) => void
+  request.mockResolvedValueOnce(personal)
+    .mockImplementationOnce(() => new Promise((_resolve, reject) => { failRead = reject }))
+    .mockResolvedValueOnce({ ...personal, reason_codes: ['PROFILE_UNQUALIFIED'],
+      user_sandbox: { ...personal.user_sandbox, desired_policy: 'enabled', settings_revision: 4 } })
+
+  render(<ExecutionProtectionCard />)
+  const saved = '已保存关闭沙盒，重启 Crabot 后生效。'
+  expect(await screen.findByText(saved)).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: '重新核验' }))
+  expect(screen.getByRole('status')).toHaveTextContent('正在核验执行保护')
+  expect(screen.queryByText(saved)).toBeNull()
+  expect(screen.queryByRole('button', { name: '重新开启沙盒' })).toBeNull()
+  expect(screen.queryByText('诊断详情')).toBeNull()
+
+  failRead(new ClientError('http', 'private internal error', 503, { code: 'SERVICE_UNAVAILABLE' }))
+  expect(await screen.findByText('当前执行保护状态暂无法核验')).toBeVisible()
+  expect(screen.queryByText(/管理后台已连接.*无法读取本实例的执行保护状态/)).toBeInTheDocument()
+  expect(screen.queryByText(/请重新连接管理后台/)).toBeNull()
+  fireEvent.click(screen.getByText('诊断详情'))
+  expect(screen.getByText(/HTTP 503.*SERVICE_UNAVAILABLE/)).toBeVisible()
+  expect(screen.queryByText(/设置修订/)).toBeNull()
+  expect(screen.queryByText(/private internal error|已保存关闭沙盒|基础执行保护已就绪/)).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: '重新核验' }))
+  expect(await screen.findByText('当前发行或宿主的保护配置待核验')).toBeVisible()
+  expect(screen.queryByText(saved)).toBeNull()
+  expect(screen.getByText(/本人验证暂不可用/)).toBeVisible()
+  expect(request.mock.calls.map(([path, , options]) => [path, options.method ?? 'GET'])).toEqual(
+    Array.from({ length: 3 }, () => ['/execution-protection/status', 'GET']))
+})
+
 it('gives a mode-neutral next step when the current installation cannot be read', async () => {
   request.mockRejectedValueOnce(new Error('private socket'))
   render(<ExecutionProtectionCard />)

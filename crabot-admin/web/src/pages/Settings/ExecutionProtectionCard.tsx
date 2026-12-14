@@ -87,24 +87,28 @@ function userRepair(code: ExecutionControlReasonCode, platform: keyof typeof use
   return code === 'BACKEND_UNAVAILABLE' ? userBackendRepair[platform] : userRepairs[code]
 }
 
+function hasErrorResponse(error: unknown, status: number, code: string): boolean {
+  return error instanceof ClientError && error.status === status && !!error.body && typeof error.body === 'object'
+    && 'code' in error.body && error.body.code === code
+}
+
 function settingFailureMessage(error: unknown): string {
-  if (error instanceof ClientError && error.body && typeof error.body === 'object' && 'code' in error.body) {
-    if (error.status === 403 && error.body.code === 'FORBIDDEN') {
-      return '本次设置未获得授权。请核对当前登录，关闭沙盒时需由安装用户在本机完成身份确认。'
-    }
-    if (error.status === 503 && error.body.code === 'SERVICE_UNAVAILABLE') {
-      return '本机沙盒设置服务暂不可用。请先核对刷新后的下次启动策略。服务恢复后，若仍需更改，请再次提交设置。'
-    }
-    if (error.status === 409 && error.body.code === 'NOT_READY') {
-      return '当前无法提交设置。请核对刷新后的选择和本机设置服务是否可用，再决定是否重试。'
-    }
+  if (hasErrorResponse(error, 403, 'FORBIDDEN')) {
+    return '本次设置未获得授权。请核对当前登录，关闭沙盒时需由安装用户在本机完成身份确认。'
+  }
+  if (hasErrorResponse(error, 503, 'SERVICE_UNAVAILABLE')) {
+    return '本机沙盒设置服务暂不可用。请先核对刷新后的下次启动策略。服务恢复后，若仍需更改，请再次提交设置。'
+  }
+  if (hasErrorResponse(error, 409, 'NOT_READY')) {
+    return '当前无法提交设置。请核对刷新后的选择和本机设置服务是否可用，再决定是否重试。'
   }
   return '本次请求没有返回可核实的保存结果。请先核对刷新后的下次启动策略，再决定是否重试。'
 }
 
 export function ExecutionProtectionCard() {
   const toast = useToast()
-  const [status, setStatus] = useState<ExecutionProtectionStatus>()
+  const [observation, setObservation] = useState<ExecutionProtectionStatus | 'service_unavailable'>()
+  const status = typeof observation === 'object' ? observation : undefined
   const [checking, setChecking] = useState(true)
   const [refreshCount, setRefreshCount] = useState(0)
   const [desktopOpen, setDesktopOpen] = useState(false)
@@ -113,6 +117,7 @@ export function ExecutionProtectionCard() {
   const [settingError, setSettingError] = useState('')
   const mutation = useRef<AbortController | null>(null)
   const recheck = useCallback(() => {
+    setConfirmDisable(false)
     setChecking(true)
     setRefreshCount(count => count + 1)
   }, [])
@@ -124,7 +129,6 @@ export function ExecutionProtectionCard() {
     const restore = (event: PageTransitionEvent) => {
       if (!event.persisted) return
       setSaving(false)
-      setConfirmDisable(false)
       setSettingError('')
       recheck()
     }
@@ -141,9 +145,9 @@ export function ExecutionProtectionCard() {
     async function readStatus() {
       try {
         const result = await getWebClient().request('/execution-protection/status', z.unknown(), { signal: controller.signal, timeoutMs: 5000 })
-        if (!controller.signal.aborted) setStatus(isExecutionProtectionStatus(result) ? result : undefined)
-      } catch {
-        if (!controller.signal.aborted) setStatus(undefined)
+        if (!controller.signal.aborted) setObservation(isExecutionProtectionStatus(result) ? result : undefined)
+      } catch (error) {
+        if (!controller.signal.aborted) setObservation(hasErrorResponse(error, 503, 'SERVICE_UNAVAILABLE') ? 'service_unavailable' : undefined)
       } finally {
         if (!controller.signal.aborted) setChecking(false)
       }
@@ -154,7 +158,13 @@ export function ExecutionProtectionCard() {
   if (status?.deployment_mode === 'unverified') return null
 
   const state = status?.state ?? 'unknown'
-  const user = status?.deployment_mode === 'user' ? status.user_sandbox : undefined
+  const user = !checking && status?.deployment_mode === 'user' ? status.user_sandbox : undefined
+  const serviceUnavailable = observation === 'service_unavailable'
+  const readFailureDetails = serviceUnavailable
+    ? '执行保护状态查询  HTTP 503（SERVICE_UNAVAILABLE）\n本次未取得有效状态回执。请检查本实例的 Crabot 安装和启动服务后重新核验。' : ''
+  const readRepair = serviceUnavailable
+    ? '管理后台已连接，本次无法读取本实例的执行保护状态。请检查本实例的 Crabot 安装和启动服务，再点「重新核验」。'
+    : '请重新连接管理后台，然后点「重新核验」查看本实例的执行保护状态。'
   const disabled = user?.running_policy === 'disabled'
   const needsRestart = user && user.desired_policy !== user.running_policy
   const actualMessage = disabled ? '沙盒已关闭' : statusMessages[state]
@@ -176,7 +186,7 @@ export function ExecutionProtectionCard() {
       ? ['在本人电脑的「事件查看器 → Windows 日志 → 应用程序」中，按任务失败时间查找 Application Error 或 Windows Error Reporting。如有对应记录，可记下故障模块名和异常代码。'] : []),
     ...(state === 'unknown' && reasons.length === 0
       ? [user ? unknownUserRepair : '用服务器当前发行的 crabot system status 核对实际状态。'] : []),
-  ].join('\n') : ''
+  ].join('\n') : readFailureDetails
 
   const copy = async () => {
     try {
@@ -208,7 +218,6 @@ export function ExecutionProtectionCard() {
       if (!request.signal.aborted) {
         mutation.current = null
         setSaving(false)
-        setConfirmDisable(false)
         recheck()
       }
     }
@@ -251,10 +260,10 @@ export function ExecutionProtectionCard() {
               </li>
             ))}
           </ul>
-        ) : <p className="settings-card__hint">{user ? unknownUserRepair : status ? unknownRepair : '请重新连接管理后台，然后点「重新核验」查看本实例的执行保护状态。'}</p>}
-        <p className="settings-card__hint">处理后点「重新核验」，确认显示「基础执行保护已就绪」。</p>
+        ) : <p className="settings-card__hint">{user ? unknownUserRepair : status ? unknownRepair : readRepair}</p>}
+        {status && <p className="settings-card__hint">处理后点「重新核验」，确认显示「基础执行保护已就绪」。</p>}
       </>}
-      {status && <details>
+      {!checking && details && <details>
         <summary>诊断详情</summary>
         <pre style={{ whiteSpace: 'pre-wrap' }}>{details}</pre>
         <Button variant="secondary" onClick={() => void copy()}>复制脱敏诊断</Button>
