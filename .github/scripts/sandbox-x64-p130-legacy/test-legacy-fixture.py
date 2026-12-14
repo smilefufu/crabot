@@ -122,6 +122,27 @@ class Acceptance(unittest.TestCase):
     def test_original_and_target_inputs_are_identical_in_host_and_guest(self):
         self.assertEqual((P.OLD_SIZE,P.OLD_SHA,P.INSTALLER_SHA,P.SOURCE,P.SEAL,P.NEW_SHA),
                          (G.OLD_SIZE,G.OLD_SHA,G.OLD_INSTALLER,G.SOURCE,G.SEAL,G.NEW_SHA))
+    def test_snapshot_diagnostic_uses_only_the_original_recovery_and_current_uid(self):
+        job=copy.deepcopy(self.job)
+        job['progress'].update(stage='snapshot_dispatched',current_uid=G.ACCOUNTS[G.A])
+        job['progress']['error']={'code':'CRABOT_SYSTEM_CONVERSION_PERMIT',
+            'message':'旧实例转换结果尚未核验，原数据和保护已保留；请检查员工本人诊断与保留备份。'}
+        job['plan']['target']['id']=G.SEAL
+        job['progress']['results'][0]['snapshot_dispatched']=True
+        for name,row in zip(G.ACCOUNTS,job['progress']['results']):row['uid']=G.ACCOUNTS[name]
+        with patch.object(G,'owner_snapshot_diagnostic',return_value={'log':'absent'}) as probe:
+            snap=G.failed_snapshot(job)
+            self.assertEqual(snap['cause'],'unclassified_helper_error')
+            self.assertEqual(snap['owner'],G.A)
+            self.assertEqual(snap['received'],[False,False])
+            probe.assert_called_once_with(G.A,job['plan']['id'])
+            job['progress']['current_uid']=0
+            self.assertIsNone(G.failed_snapshot(job))
+            job['progress']['current_uid']=G.ACCOUNTS[G.A]
+            job['plan']['id']='private/elsewhere'
+            self.assertIsNone(G.failed_snapshot(job))
+            self.assertEqual(probe.call_count,1)
+
 class OriginalTerminal(unittest.TestCase):
     def test_original_core_must_have_initialized_all_original_modules(self):
         modules = [{'id': name, 'status':'running'} for name in ('admin-web','crabot-agent','memory-default')]
@@ -155,6 +176,29 @@ class OriginalTerminal(unittest.TestCase):
         self.assertEqual(out['owner_checks'],{G.A:{'manifest_owner':False,'manifest_bounded':True}})
         self.assertEqual(out['owner_probe'],{G.A:'manifest'})
         self.assertNotIn('private-value',json.dumps(out))
+
+    def test_owner_log_projection_refuses_aliases_and_never_returns_source_text(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target=Path(folder).resolve()/'maintenance.log'
+            target.write_text('private sample '+str(G.NEW/'releases'/G.SEAL/'scripts/lib/system-legacy-data.mjs')+
+                              ':128:28\n仍有未收口模块记录，未开始备份。\n')
+            target.chmod(0o600)
+            def run(file):
+                return json.loads(subprocess.check_output([sys.executable,'-I','-B','-c',G.OWNER_SNAPSHOT_READER,
+                    str(file),str(G.NEW/'releases'/G.SEAL)],text=True))
+            self.assertEqual(run(target),{'log':'qualified','cause':'old_module_receipts','line':128})
+            alias=target.with_name('alias')
+            alias.symlink_to(target)
+            self.assertEqual(run(alias),{'log':'unavailable'})
+            target.chmod(0o644)
+            self.assertEqual(run(target),{'log':'unavailable'})
+            self.assertEqual(run(target.with_name('missing')),{'log':'absent'})
+
+    def test_public_snapshot_projection_drops_unrecognized_values(self):
+        row=R.safe_failure({'step':'new_boot_original_job_continue','snapshot_diagnostic':{
+            'owner':G.A,'cause':'private-value','received':[True,False],'dispatched':[True,'private-value'],
+            'log':'qualified','owner_cause':'private-value','line':121,'body':'private-value'}})
+        self.assertEqual(row['snapshot_diagnostic'],{'owner':G.A,'received':[True,False],'log':'qualified','line':121})
 
     def test_normal_owner_confirmation_has_a_real_controlling_terminal(self):
         command = ('import os,sys; t=os.open("/dev/tty",os.O_RDWR); '

@@ -191,6 +191,68 @@ def owner(name, *args):
     return ['/usr/bin/sudo', '-n', '-H', '-u', name, '--', '/bin/sh', '-c',
             'umask 077; exec "$@"', 'original-fixture-owner', *map(str,args)]
 
+# Only the original employee reads this qualified file. The parent receives fixed labels.
+OWNER_SNAPSHOT_READER = r"""
+import json, os, re, stat, sys
+from pathlib import Path
+file,release=map(Path,sys.argv[1:3])
+out={'log':'unavailable'}
+try:
+    if file.resolve()!=file:raise ValueError()
+    fd=os.open(file,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,'rb') as stream:
+        s=os.fstat(fd)
+        if not stat.S_ISREG(s.st_mode) or s.st_uid!=os.getuid() or s.st_nlink!=1 or stat.S_IMODE(s.st_mode)!=0o600:raise ValueError()
+        stream.seek(max(0,s.st_size-65536))
+        tail=stream.read(65536).decode(errors='replace')
+        a,b=os.fstat(fd),file.lstat()
+        if not all(getattr(s,k)==getattr(a,k)==getattr(b,k) for k in ('st_dev','st_ino','st_size','st_mtime_ns','st_ctime_ns')):raise ValueError()
+    out={'log':'qualified'}
+    clues={'old_module_receipts':'仍有未收口模块记录','backup_requires_stop':'必须持有操作锁并确认实例停止',
+           'backup_scope':'迁移数据含无法由当前备份覆盖','legacy_python_check':'无法安全检查旧 Python 依赖',
+           'legacy_python_rebuild':'旧 Python','candidate_integrity':'核心发行文件不完整或已改变',
+           'path_denied':'EACCES','missing_file':'ENOENT','disk_full':'ENOSPC','sqlite_busy':'SQLITE_BUSY'}
+    for key,phrase in clues.items():
+        if phrase in tail:
+            out['cause']=key
+            break
+    m=re.search(re.escape(str(release/'scripts/lib/system-legacy-data.mjs'))+r':(\d{1,3}):\d+',tail)
+    if m and 62<=int(m[1])<=170:out['line']=int(m[1])
+except FileNotFoundError:out={'log':'absent'}
+except (OSError,ValueError):pass
+print(json.dumps(out))
+"""
+
+def owner_snapshot_diagnostic(name, job_id):
+    off=100 if name==A else 200
+    file=Path('/home',name,'.crabot','data-'+str(off),'system-conversion',job_id,'maintenance.log')
+    raw=run(*owner(name,'/usr/bin/python3','-I','-B','-c',OWNER_SNAPSHOT_READER,file,NEW/'releases'/SEAL),timeout=8)
+    result=json.loads(raw)
+    return result if isinstance(result,dict) else {}
+
+def failed_snapshot(job):
+    plan,phase=job['plan'],job['progress']
+    err=phase.get('error') or {}
+    rows=phase.get('results',[])
+    if not (phase.get('stage')=='snapshot_dispatched' and phase.get('phase')=='interrupted' and
+            plan.get('target',{}).get('id')==SEAL and re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}',plan.get('id','')) and
+            phase.get('id')==plan['id'] and [r.get('uid') for r in rows]==list(ACCOUNTS.values()) and
+            [r.get('user') for r in rows]==list(ACCOUNTS) and phase.get('current_uid') in ACCOUNTS.values()):
+        return None
+    name=next(r['user'] for r in rows if r['uid']==phase['current_uid'])
+    messages={'authority':'旧共享转换委托与当前根作业阶段不符','root_lock':'转换动作必须持有当前根作业锁',
+              'target_binding':'转换助手与固定目标核心不一致','target_integrity':'转换目标核心已改变',
+              'unclassified_helper_error':'旧实例转换结果尚未核验，原数据和保护已保留'}
+    cause=next((key for key,prefix in messages.items() if str(err.get('message','')).startswith(prefix)),'other')
+    out={'owner':name,'cause':cause,'received':[isinstance(r.get('snapshot'),dict) for r in rows],
+         'dispatched':[r.get('snapshot_dispatched') is True for r in rows]}
+    try:diag=owner_snapshot_diagnostic(name,plan['id'])
+    except (OSError,ValueError,subprocess.SubprocessError):diag={'log':'unavailable'}
+    out['log']=diag.get('log')
+    if 'line' in diag:out['line']=diag['line']
+    if 'cause' in diag:out['owner_cause']=diag['cause']
+    return out
+
 class TerminalEnded(RuntimeError):
     def __init__(self, proc, ending):
         super().__init__('official command closed its terminal before confirmation')
@@ -579,12 +641,15 @@ def main():
             try:
                 maint = read(path)
                 if re.fullmatch(r'[0-9a-f-]{36}', maint.get('id', '')):
-                    phase = read(JOBS / (maint['id'] + '.json'))['progress'] or {}
+                    job = read(JOBS / (maint['id'] + '.json'))
+                    phase = job['progress'] or {}
+                    if STEP=='new_boot_original_job_continue' and (snap:=failed_snapshot(job)):
+                        summary['snapshot_diagnostic']=snap
                     for public, value in [('job_phase', phase.get('phase')), ('job_stage', phase.get('stage')),
                                           ('code', (phase.get('error') or {}).get('code'))]:
                         if isinstance(value,str) and re.fullmatch(r'[A-Za-z0-9_]{1,90}',value):
                             summary[public] = value
-            except (OSError, KeyError, ValueError):
+            except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
                 pass
         if STEP in ('official_conversion_installer_prompt','official_conversion_after_confirmation'):
             summary['installed_candidate_selected'] = (NEW / 'current-core').is_file() and (NEW / 'current-core').read_text().strip() == SEAL

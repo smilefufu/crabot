@@ -50,6 +50,21 @@ def safe_failure(value):
     if isinstance(probe,dict):
         allowed=('shared_fingerprint','manifest','account','runtime','observed_running','observed_stopped','other_original_state','unavailable')
         done['owner_probe']={name:probe[name] for name in ('cqp100-a','cqp100-b') if probe.get(name) in allowed}
+    snapshot=value.get('snapshot_diagnostic')
+    if done['step']=='new_boot_original_job_continue' and isinstance(snapshot,dict):
+        projection={}
+        for key,allowed in {
+            'owner':('cqp100-a','cqp100-b'),'log':('absent','unavailable','qualified'),
+            'cause':('authority','root_lock','target_binding','target_integrity','unclassified_helper_error','other'),
+            'owner_cause':('old_module_receipts','backup_requires_stop','backup_scope','legacy_python_check',
+                           'legacy_python_rebuild','candidate_integrity','path_denied','missing_file','disk_full','sqlite_busy')
+        }.items():
+            if snapshot.get(key) in allowed:projection[key]=snapshot[key]
+        for key in ('dispatched','received'):
+            flags=snapshot.get(key)
+            if isinstance(flags,list) and len(flags)==2 and all(type(v) is bool for v in flags):projection[key]=flags
+        if type(snapshot.get('line')) is int and 62<=snapshot['line']<=170:projection['line']=snapshot['line']
+        done['snapshot_diagnostic']=projection
     if value.get('terminal_ending') in ('pty_eio','eof','process_exit'):
         done['terminal_ending']=value['terminal_ending']
     if type(value.get('exit')) is int and -255 <= value['exit'] <= 255: done['exit']=value['exit']
