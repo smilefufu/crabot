@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { WorkerProcessIdentity } from 'crabot-shared'
 import type { LinuxExecutionObjectCapacityProfile } from './execution-linux-object-types.js'
 import type { ExecutionBackendRoleLimit } from './execution-opensandbox-types.js'
@@ -12,7 +12,9 @@ import type { LinuxUserBaseAnchorFacts } from './linux-user-execution-base-ancho
 import { LinuxExecutionObjectCapacity } from './execution-linux-object-capacity.js'
 import { ExecutionPlatformState } from './execution-platform-state.js'
 import { PrivateExecutionJournal } from './private-execution-journal.js'
-import { createLinuxExecutionServices } from './execution-linux-service.js'
+import { createLinuxExecutionServices, createMacUserGuestExecutionServices } from './execution-linux-service.js'
+import type { OriginalGuestRole } from './macos-user-guest-work-authority.js'
+import { acquireExecutionPlatformOwner } from './execution-platform-owner.js'
 import { ExecutionOpenSandboxClient } from './execution-opensandbox-client.js'
 import { ExecutionControlError } from './execution-control-protocol.js'
 import { createLinuxExecutionProviderResolver } from './execution-linux-provider-egress.js'
@@ -74,7 +76,30 @@ export function isInstalledDomainCreationProfile(id: string): boolean {
 }
 
 /** Actual installed Root composition, called only under the two-surface listener's original OS lock. */
-export async function createInstalledLinuxExecutionServices(input: InstalledRuntime, generation: string, assertOwner: () => void) {
+export function createInstalledLinuxExecutionServices(input: InstalledRuntime, generation: string, assertOwner: () => void) {
+  return assembleInstalledServices(input,generation,assertOwner,createLinuxExecutionServices)
+}
+
+/** The sole private VM guest Root keeps the same original SQL writer lock as the standard installed Linux service. */
+export async function openInstalledMacGuestWork(input: InstalledRuntime, role: OriginalGuestRole) {
+  if (input.deployment_mode !== 'user' || process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0) return invalid()
+  const native = require('../../scripts/lib/process-identity.cjs')
+  const owner = acquireExecutionPlatformOwner(native)
+  try {
+    owner.assertOwner()
+    if (await input.qualifyInstallation() !== true) return invalid()
+    owner.assertOwner()
+    const services = await assembleInstalledServices(input,randomUUID(),owner.assertOwner,
+      (configuration,dependencies,generation,current) => createMacUserGuestExecutionServices(configuration,dependencies,generation,current,role))
+    let closing: Promise<void> | undefined
+    return { close: () => closing ??= (async () => {
+      owner.assertOwner();services.suspendAdmission()
+      await services.close();owner.release()
+    })() }
+  } catch (error) { owner.release();throw error }
+}
+
+async function assembleInstalledServices(input: InstalledRuntime, generation: string, assertOwner: () => void, createServices: typeof createLinuxExecutionServices) {
   assertOwner()
   let stage = 'verify_platform'
   try {
@@ -212,7 +237,7 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
       } : undefined
       const poolPriorBootRecovery: Dependencies['poolPriorBootRecovery'] = pooled&&recoveryMaterial ? {...recoveryMaterial,
         historicalNode:source=>poolGeneration!.historicalNode(programs.node,source)} : undefined
-      const services = await createLinuxExecutionServices({ state, plans: state + '/plans', boot_id: objects.platform.identity.boot_id,
+      const services = await createServices({ state, plans: state + '/plans', boot_id: objects.platform.identity.boot_id,
         deployment_mode: input.deployment_mode,
         programs, capacity: profile.capacity, instance_limits: catalog.instance_limits, baselines: catalog.baselines,
         work_slots: catalog.work_slots, controls: catalog.controls, slot_pool: catalog.slot_pool,work_slots_per_instance:profile.work_slots_per_instance,

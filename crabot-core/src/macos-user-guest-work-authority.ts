@@ -10,8 +10,10 @@ import { listenExecutionControl } from './execution-control-listener.js'
 import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
 import { ExecutionControlServer, type ExecutionControlLimits } from './execution-control-server.js'
 import type { LinuxExecutionControlBudget } from './execution-managed-core-types.js'
+import type { ExecutionBackendRoleLimit } from './execution-opensandbox-types.js'
+import type { LinuxExecutionResourceIdentity } from './execution-domain-types.js'
 
-const group = '/crabot-mac-guest/control'
+const fixedGroup = '/crabot-mac-guest/control'
 const cgroups = '/sys/fs/cgroup'
 const workDirectory = '/run/crabot-mac-guest/work'
 const entry = path.join(__dirname, 'macos-user-guest-work-service.js')
@@ -20,7 +22,7 @@ const hash = (values: string[]) => createHash('sha256').update(values.join('\0')
 const positive = (n: number) => Number.isSafeInteger(n) && n > 0
 
 /** Values from the original guest Root's charged launch, never request fields. */
-interface OriginalGuestRole {
+export interface OriginalGuestRole {
   child: ChildProcess
   uid: number
   gid: number
@@ -55,6 +57,33 @@ function protectedPath(name: string, directory: boolean): void {
     if (current === '/') return
   }
 }
+function sameCgroupLimits(directory: string, inode: string, limits: LinuxExecutionControlBudget): boolean {
+  const cpu = kernelText(directory+'/cpu.max',128).split(' ')
+  return fs.statfsSync(directory,{bigint:true}).type === 0x63677270n && fs.statSync(directory,{bigint:true}).ino.toString() === inode
+    && kernelText(directory+'/memory.max',128) === String(limits.memory_bytes) && kernelText(directory+'/memory.swap.max',128) === '0'
+    && kernelText(directory+'/pids.max',128) === String(limits.pids) && cpu.length === 2 && cpu.every(n => /^[1-9][0-9]*$/.test(n))
+    && BigInt(cpu[0])*1000000000n === BigInt(cpu[1])*BigInt(limits.nano_cpus)
+}
+
+/** Real, effective, saved and filesystem identities must all remain ordinary in the original guest. */
+export function macGuestOrdinaryIdentity(status: string, uid: number, gid: number): boolean {
+  const lines = status.split('\n')
+  const field = (name: string) => lines.find(line => line.startsWith(name + ':'))?.slice(name.length + 1).trim()
+  const ids = (name: string, expected: number) => field(name)?.split(/\s+/).join(',') === Array(4).fill(String(expected)).join(',')
+  const groups = field('Groups')
+  return ids('Uid', uid) && ids('Gid', gid) && groups !== undefined
+    && (groups === '' || groups.split(/\s+/).every(group => group === String(gid))) && field('NoNewPrivs') === '1'
+    && ['CapInh', 'CapPrm', 'CapEff', 'CapAmb'].every(name => /^0+$/.test(field(name) ?? ''))
+}
+
+/** The installed parent covers the ordinary service's one leaf and keeps all its memory and processes charged. */
+export function inspectMacGuestControlParent(parent: ExecutionBackendRoleLimit, original: LinuxExecutionResourceIdentity): boolean {
+  const directory = cgroups + parent.cgroup_path
+  protectedPath(directory,true)
+  return kernelText('/proc/sys/kernel/random/boot_id',64) === original.boot_id && sameCgroupLimits(directory,original.cgroup_inode,parent)
+    && kernelText(directory+'/cgroup.procs',128) === '' && kernelText(directory+'/cgroup.stat',8192).split('\n').includes('nr_descendants 1')
+}
+
 /** Local to the private Linux guest. The OS peer must be the Root's exact original ordinary child. */
 export class MacUserGuestWorkAuthority {
   private readonly peer: WorkerProcessIdentity
@@ -63,9 +92,10 @@ export class MacUserGuestWorkAuthority {
   private readonly limits: LinuxExecutionControlBudget
   private readonly native: {inspectProcess(pid: number): WorkerProcessIdentity | null; inspectProcessArguments(pid: number): string[]}
 
-  constructor(private readonly role: Readonly<OriginalGuestRole>) {
+  constructor(private readonly role: Readonly<OriginalGuestRole>, private readonly group = fixedGroup) {
     if (process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0 || !role.child.pid
       || ![role.uid,role.gid].every(n => positive(n) && n <= 0xfffffffe) || !controlUuid(role.vmId) || !controlUuid(role.guestBoot)
+      || group !== fixedGroup && group !== '/crabot.slice/crabot-execution.slice/crabot-execution-u' + role.uid + '.slice/crabot-execution-u' + role.uid + '-control.slice/guest-work'
       || !/^[1-9][0-9]{0,19}$/.test(role.cgroupInode) || role.dataDir !== path.resolve(role.dataDir) || role.dataDir === '/'
       || ![role.limits.memory_bytes,role.limits.pids,role.limits.nano_cpus].every(positive)) denied()
     this.role = Object.freeze({ ...role })
@@ -91,7 +121,7 @@ export class MacUserGuestWorkAuthority {
 
   private requireCurrent(): void {
     try {
-      const r = this.role, peer = this.peer, directory = cgroups + group
+      const r = this.role, peer = this.peer, group = this.group, directory = cgroups + group
       r.requireChargedWorkspace()
       if (r.child.pid !== peer.pid || r.child.exitCode !== null || r.child.signalCode !== null
         || !isDeepStrictEqual(this.native.inspectProcess(peer.pid), peer) || kernelText('/proc/sys/kernel/random/boot_id', 64) !== r.guestBoot
@@ -105,15 +135,11 @@ export class MacUserGuestWorkAuthority {
         if (current === cgroups) break
       }
       const status = kernelText('/proc/' + peer.pid + '/status', 16384)
-      const ids = (which: string, expected: number) => status.split('\n').find(line => line.startsWith(which + ':'))?.split(':')[1].trim().split(/\s+/).join(',') === Array(4).fill(String(expected)).join(',')
-      const cpu = kernelText(directory + '/cpu.max',128).split(' ')
-      if (!ids('Uid',r.uid) || !ids('Gid',r.gid) || !/^NoNewPrivs:\s*1$/m.test(status)
-        || !['CapEff','CapPrm','CapAmb'].every(key => new RegExp('^'+key+':\\s*0+$','m').test(status))
+      if (!macGuestOrdinaryIdentity(status, r.uid, r.gid)
         || !isDeepStrictEqual(this.native.inspectProcessArguments(peer.pid), [this.node,entry])
         || kernelText('/proc/' + peer.pid + '/cgroup',1024) !== '0::' + group
-        || kernelText(directory+'/memory.max',128) !== String(this.limits.memory_bytes) || kernelText(directory+'/memory.swap.max',128) !== '0'
-        || kernelText(directory+'/pids.max',128) !== String(this.limits.pids) || cpu.length !== 2 || cpu.some(n => !/^[1-9][0-9]*$/.test(n))
-        || BigInt(cpu[0])*1000000000n !== BigInt(cpu[1])*BigInt(this.limits.nano_cpus)) denied()
+        || !sameCgroupLimits(directory,r.cgroupInode,this.limits)
+        || kernelText(directory+'/cgroup.procs',128) !== String(peer.pid) || !kernelText(directory+'/cgroup.stat',8192).split('\n').includes('nr_descendants 0')) denied()
       r.requireChargedWorkspace()
       if (!isDeepStrictEqual(this.native.inspectProcess(peer.pid), peer)
         || fs.statSync(directory,{bigint:true}).ino.toString() !== r.cgroupInode
@@ -122,8 +148,8 @@ export class MacUserGuestWorkAuthority {
   }
 }
 /** Only the original guest Root calls this for its supervised child and genuine workspace/ledger operations. */
-export function listenMacUserGuestWork(role: OriginalGuestRole, operations: ExecutionControlOperations, limits: ExecutionControlLimits) {
-  const authority = new MacUserGuestWorkAuthority(role)
+export function listenMacUserGuestWork(role: OriginalGuestRole, operations: ExecutionControlOperations, limits: ExecutionControlLimits, group = fixedGroup) {
+  const authority = new MacUserGuestWorkAuthority(role,group)
   const native = require('../../scripts/lib/process-identity.cjs')
   return listenExecutionControl(workDirectory, native, generation =>
     new ExecutionControlServer(generation, authority, fd => native.inspectPeer(fd), new ExecutionControlDispatch(operations), limits))
