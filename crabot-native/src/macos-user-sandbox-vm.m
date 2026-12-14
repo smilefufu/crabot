@@ -269,6 +269,9 @@ static BOOL parentPipe(NSDictionary *original) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250ll * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ [self connect]; });
             return;
         }
+        if (connection.destinationPort != 43871 || connection.fileDescriptor < 0) {
+            [connection close]; [self fail:@"VSOCK_UNAVAILABLE"]; return;
+        }
         self.connection = connection;
         if (!emit(@{ @"version": @1, @"event": @"connected", @"vm_id": self.vmID })) { [self fail:@"CONTROL_LOST"]; return; }
         [self bridge];
