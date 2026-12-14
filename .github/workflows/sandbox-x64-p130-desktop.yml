@@ -1,0 +1,59 @@
+name: P130 native x64 authenticated desktop and workspace
+on:
+  push:
+    branches:
+      - test/sandbox-x64-p130-20261214
+    paths:
+      - .github/workflows/sandbox-x64-p130-desktop.yml
+      - .github/scripts/sandbox-x64-p130-desktop-case.patch
+permissions:
+  contents: read
+  actions: read
+jobs:
+  desktop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 7d3403da24c3180283a6d7507555416475319fcf
+          path: original-fixture
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 49195699192
+          name: x64-r9-formal-package
+          path: ${{ runner.temp }}/crabot-x64-current-build
+      - name: Check original package, guest and authenticated viewer
+        run: |
+          python3 -I -B - <<'PY'
+          from pathlib import Path
+          import os, runpy
+          verify = runpy.run_path('.github/scripts/sandbox-x64-p130-matrix-preflight.py')['verify_package']
+          verify(Path(os.environ['RUNNER_TEMP']).resolve(strict=True) / 'crabot-x64-current-build')
+          PY
+          git -C original-fixture apply --unidiff-zero --check "$GITHUB_WORKSPACE/.github/scripts/sandbox-x64-p130-desktop-case.patch"
+          git -C original-fixture apply --unidiff-zero "$GITHUB_WORKSPACE/.github/scripts/sandbox-x64-p130-desktop-case.patch"
+          cp .github/scripts/sandbox-x64-current-guest.py .github/scripts/sandbox-x64-business-library.py original-fixture/.github/scripts/
+          node --check original-fixture/.github/scripts/sandbox-x64-desktop-ui.mjs
+          python3 -I -B .github/scripts/test_sandbox_x64_pool_fixture.py
+          sudo -n apt-get update -qq
+          sudo -n apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils ovmf
+          sudo -n --preserve-env=RUNNER_TEMP python3 -I -B original-fixture/.github/scripts/test_sandbox_x64_desktop_handoff.py
+      - name: Verify the original owner viewer, headed Scrapling and neighbor Git
+        run: sudo -n --preserve-env=RUNNER_TEMP python3 -I -B original-fixture/.github/scripts/sandbox-x64-desktop-host.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: x64-p130-authenticated-desktop-evidence
+          retention-days: 14
+          compression-level: 0
+          path: |
+            ${{ runner.temp }}/crabot-x64-current-kvm/*.log
+            ${{ runner.temp }}/crabot-x64-current-kvm/result.json
+            ${{ runner.temp }}/crabot-x64-current-kvm/browser-ui.json
+            ${{ runner.temp }}/crabot-x64-current-build/package-proof.json
