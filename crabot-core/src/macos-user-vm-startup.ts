@@ -29,7 +29,8 @@ export async function selectedMacUserVmCore(coreRoot: string, dataDir: string): 
   const registrationDir = app ? path.dirname(mac.bindingFile(homedir())) : installRoot
   const registration = path.join(registrationDir, macVmRegistration)
   if (!present(registration)) {
-    if (present(path.join(dataDir, macVmFacility))) throw missingRegistration
+    if ([macVmFacility, '.macos-user-vm-preparing', 'macos-vm-initialization.json', 'macos-vm-initialization.json.tmp'].some(name => present(path.join(dataDir, name)))
+      || present(path.join(registrationDir, 'macos-vm-installation.pending'))) throw missingRegistration
     return undefined
   }
   const checkSelection = () => {

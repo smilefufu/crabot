@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import vm from 'node:vm'
 import binding from '../../scripts/lib/mac-app-binding.cjs'
+import { cliLockToken } from '../../scripts/lib/cli-lock.mjs'
 const require = createRequire(import.meta.url), ts = require('typescript')
 const source = readFileSync(new URL('../src/mac-first-launch.ts', import.meta.url), 'utf8')
 const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } }).outputText
@@ -47,6 +48,26 @@ test('default first launch creates only external data and reopen uses the same d
   assert.equal(f.messages.length, count)
   assert.equal(binding.readMacAppBinding({ home: f.home }).app_path, f.appPath)
   assert.deepEqual(f.selected, [selected, selected])
+})
+test('enrolls under the original App data lock and resumes only its pending operation on reopen', mac, async t => {
+  const f = fixture(t), originalLoad = f.options.load, attempts = []
+  let pending = true
+  f.options.load = async name => name === 'macos-vm-installation.mjs' ? {
+    freshMacVmData: () => true,
+    pendingMacVmInstallation: () => pending,
+    prepareInstalledMacVm: async input => {
+      assert.equal(input.scope, 'desktop'); assert.equal(input.coreRoot, f.options.coreRoot)
+      assert.equal(input.dataDir, binding.readMacAppBinding({ home: f.home }).data_dir)
+      assert.equal(input.installRoot, realpathSync(f.appPath)); assert.ok(cliLockToken(input.lock))
+      attempts.push(input.fresh)
+    },
+  } : originalLoad(name)
+  const selected = await exports.prepareMacAppData(f.options)
+  assert.equal(await exports.prepareMacAppData(f.options), selected)
+  pending = false
+  assert.equal(await exports.prepareMacAppData(f.options), selected)
+  assert.deepEqual(attempts, [true, false])
+  assert.equal(f.messages.length, 1)
 })
 test('failure to present the selected profile preserves its existing data choice for retry', mac, async t => {
   const f = fixture(t), present = f.options.onDataSelected

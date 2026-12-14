@@ -82,7 +82,7 @@ export async function installStandaloneCli({ sourceRoot, installRoot, dataDir, s
     dataDir = path.resolve(dataDir)
     await checkData(dataDir, canonicalRoot(installRoot), selected)
   }
-  let lock
+  let lock, macVm, freshMacVm = false
   try {
     const prepared = await prepareCliPayload({ sourceRoot, installRoot, scope, version, repair: scope === 'user', dataDir,
       beforeWrite: async () => {
@@ -92,9 +92,15 @@ export async function installStandaloneCli({ sourceRoot, installRoot, dataDir, s
         lock = await acquireCliLock(dataDir, 'install-standalone-cli')
         assertVersionMaintenanceAllowsStart(dataDir)
         await checkData(dataDir, canonicalRoot(installRoot), selected)
+        if (process.platform === 'darwin') {
+          macVm = await import('./macos-vm-installation.mjs')
+          freshMacVm = !selected && !await present(path.join(installRoot, 'cli-installation.json')) && macVm.freshMacVmCli(installRoot, dataDir)
+        }
       } })
     if (scope === 'user') await initializeBinding(dataDir, prepared.installRoot)
     await selectCliPayload(prepared, { dataDir, expected: selected })
+    if (macVm) await macVm.prepareInstalledMacVm({ scope, coreRoot: prepared.coreRoot, dataDir, installRoot: prepared.installRoot,
+      lock, fresh: freshMacVm, verifiedCliId: prepared.id })
     return prepared
   } finally { if (lock) releaseCliLock(lock) }
 }

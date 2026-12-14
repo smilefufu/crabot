@@ -44,7 +44,16 @@ export async function prepareMacAppData(options: {
   }
   if (previous) {
     selected = management.requireExistingDataRoot(previous.data_dir, { label: '数据目录' })
-    if (previous.app_path === realpathSync(appPath) && !legacy) { await options.onDataSelected?.(selected); return selected }
+    if (previous.app_path === realpathSync(appPath) && !legacy) {
+      const vm = await load('macos-vm-installation.mjs')
+      if (vm.pendingMacVmInstallation(selected, path.dirname(binding.bindingFile(home)))) {
+        const { acquireExistingCliLock, releaseCliLock } = await load('cli-lock.mjs')
+        const lock = await acquireExistingCliLock(selected, 'mac-first-launch')
+        try { await vm.prepareInstalledMacVm({ scope: 'desktop', coreRoot, dataDir: selected, installRoot: realpathSync(appPath), lock, fresh: false, home }) }
+        finally { releaseCliLock(lock) }
+      }
+      await options.onDataSelected?.(selected); return selected
+    }
     if (previous.app_path !== realpathSync(appPath) && existsSync(previous.app_path)) {
       const answer = await dialog.showMessageBox({ type: 'question', title: '使用已有数据', message: '用当前 Crabot 打开已有数据？',
         detail: `数据：${selected}\n另一份App仍在：${previous.app_path}\n两份App共用同一个正式实例。开发环境不受影响。`, buttons: ['使用已有数据', '取消'], defaultId: 0, cancelId: 1 })
@@ -90,8 +99,10 @@ export async function prepareMacAppData(options: {
   try {
     const current = inspectInstance(selected)
     if (current.state === 'legacy' || current.record && current.record.install_root !== realpathSync(coreRoot)) throw Object.assign(new Error('所选数据仍属于另一部署，请先用原命令停止并选择独立数据位置。'), { code: 'CRABOT_DESKTOP_TAKEOVER_REQUIRED' })
+    const vm = await load('macos-vm-installation.mjs'), fresh = !previous && vm.freshMacVmData(selected)
     management.initializeDesktopManagement(selected)
     binding.writeMacAppBinding({ appPath, dataDir: selected, home })
+    await vm.prepareInstalledMacVm({ scope: 'desktop', coreRoot, dataDir: selected, installRoot: realpathSync(appPath), lock, fresh, home })
     await options.onDataSelected?.(selected)
   } finally { releaseCliLock(lock) }
   return selected
