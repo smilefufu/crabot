@@ -41,7 +41,7 @@ import { randomUUID } from 'crypto'
 import { homedir, tmpdir } from 'os'
 import { execFile } from 'child_process'
 import { buildChildEnv } from '../../core/runtime-env.js'
-import { assertHostExecutionAllowed } from '../../engine/execution-protection.js'
+import { assertHostExecutionAllowed, installedPersonalExecutionPlatform } from '../../engine/execution-protection.js'
 import { assertOriginalExternalStop, externalExecutionRestriction } from '../execution-policy.js'
 import { resolveBashPath, resolveNativeShellPath, BASH_NOT_FOUND_MESSAGE } from '../../utils/resolve-bash-path.js'
 import { connectionCapabilitiesFor } from '../connections/registry.js'
@@ -1835,6 +1835,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
 
     const workspace = runtimeWorkspace(prevRuntime)
     await verifyNativeBinding(workspace, opts?.workspace)
+    const personalWorkspace = installedPersonalExecutionPlatform() ? await fs.realpath(workspace.root) : undefined
     const dir = prevRuntime.dir
     let runtime!: Runtime
     await this.getMutex(prev.worker_id).run(async () => {
@@ -1965,6 +1966,12 @@ export class CodexWorkerAdapter implements WorkerAdapter {
       }
       validateSessionRef(thread.id)
       if (thread.id === prev.session_ref) throw new Error('codex app-server fork reused the parent thread id')
+      if (personalWorkspace) {
+        const sandbox = asTable(forkResult.sandbox).type
+        if ((sandbox !== 'readOnly' && sandbox !== 'workspaceWrite') || forkResult.cwd !== personalWorkspace) {
+          throw new Error('Codex 未确认在本任务工作区使用自身沙盒。请检查 Codex 沙盒设置，或使用内置 Worker。')
+        }
+      }
       forkThreadId = thread.id
       runtime.sessionId = thread.id
 

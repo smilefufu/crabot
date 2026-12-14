@@ -7,6 +7,7 @@ import * as path from 'node:path'
 import { parse as parseToml, stringify as stringifyToml } from 'smol-toml'
 import { CodexWorkerAdapter, eventsFilePath, WorkerExitedError } from '../../src/workers/codex/adapter.js'
 import { ForkEstablishmentError } from '../../src/workers/errors.js'
+import * as protection from '../../src/engine/execution-protection.js'
 import { TmuxDriver, type TmuxSessionSpec } from '../../src/workers/tmux/driver.js'
 import type { TmuxControlEndpoint } from '../../src/workers/tmux/control-monitor.js'
 import { CliEventChannel } from '../../src/workers/cli-events.js'
@@ -1743,6 +1744,39 @@ describe('CodexWorkerAdapter.fork — app-server', () => {
       text: expect.stringContaining('按本次新请求查证、解释或执行'),
     }])
     expect((turnRequest?.params.input as Array<{ text: string }>)[0].text).toContain('侧问问题')
+  })
+
+  it.each([
+    ['readOnly', true, true], ['workspaceWrite', true, true],
+    ['dangerFullAccess', true, false], ['externalSandbox', true, false], ['missing', true, false],
+    ['workspaceWrite', false, false],
+  ] as const)('personal fork checks native policy %s and original cwd %s before sending input', async (policy, sameCwd, allowed) => {
+    const selected = vi.spyOn(protection, 'installedPersonalExecutionPlatform').mockReturnValue('darwin')
+    const requestFile = path.join(dataDir, 'personal-fork-requests.jsonl'), pidsFile = path.join(dataDir, 'personal-fork-pids')
+    const args = `FAKE_FORK_SANDBOX=${policy} FAKE_FORK_CWD=${shQuote(sameCwd ? await fs.realpath(workspaceRoot) : dataDir)} FAKE_REQUEST_FILE=${shQuote(requestFile)} FAKE_PID_FILE=${shQuote(pidsFile)}`
+    const adapter = new CodexWorkerAdapter({ dataDir, codexHomeSource: codexHome, tmux: new NoopTmux(), codexBin: appServerBin('happy', args) })
+    try {
+      await adapter.detect()
+      await fs.writeFile(requestFile, '')
+      await fs.writeFile(pidsFile, '')
+      const original = { worker_id: workerId, seq: 1, session_ref: parentSessionId }
+      const opening = adapter.fork(original, 'synthetic request', options())
+      if (allowed) {
+        const handle = await opening
+        await waitForState(adapter, handle, 'exited')
+      } else {
+        await expect(opening.then(async handle => {
+          await waitForState(adapter, handle, 'exited')
+        })).rejects.toMatchObject({ stage: 'fork_create', certainty: 'not_started', message: expect.stringContaining('自身沙盒') })
+        await expect(fs.access(path.join(dataDir, workerId, 'meta-2.json'))).rejects.toThrow()
+        const pids = (await fs.readFile(pidsFile, 'utf8')).trim().split('\n').map(Number)
+        expect(pids).toHaveLength(1)
+        expect(require('../../../scripts/lib/process-identity.cjs').isProcessExited(pids[0])).toBe(true)
+      }
+      const requests = (await fs.readFile(requestFile, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+      expect(requests.map(r => r.method)).toEqual(allowed ? ['thread/fork', 'turn/start'] : ['thread/fork'])
+      expect(requests[0].params).toEqual({ threadId: parentSessionId, ephemeral: true, excludeTurns: true })
+    } finally { await adapter.dispose(); selected.mockRestore() }
   })
 
   it('private project fork restores managed MCP configuration after operation-time provider refresh', async () => {
