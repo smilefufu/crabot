@@ -84,6 +84,39 @@ test('stale authority, edited materials or abort cannot start or release the ori
     f.phase('stopped');work.close();f.owner.close()
   }
 })
+test('cancelling the original Windows admission prevents a fresh start signal from resuming the same work', async () => {
+  for (const stage of ['before start', 'during material verification']) {
+    const admission = new AbortController()
+    const entered = Promise.withResolvers(), proceed = Promise.withResolvers()
+    const f = fixture({}, { pids: 1, beforeDigest: async () => {
+      if (stage === 'during material verification') {
+        entered.resolve()
+        await proceed.promise
+      }
+    } })
+    const work = await f.owner.prepare('bound work', admission.signal)
+    if (stage === 'before start') admission.abort()
+    const starting = work.start(signal)
+    if (stage === 'during material verification') {
+      await entered.promise
+      admission.abort()
+      proceed.resolve()
+    }
+    await assert.rejects(starting, { name: 'AbortError' })
+    assert.ok(!f.calls.includes('resume'))
+    assert.ok(f.calls.includes('stop'))
+    await assert.rejects(f.owner.prepare('bound work', signal), { code: 'CAPACITY_WAIT' })
+    f.phase('stopped')
+    work.close()
+    const replacement = await f.owner.prepare('bound work', signal)
+    await replacement.start(signal)
+    assert.equal(replacement.observe().state, 'running')
+    replacement.cancel()
+    f.phase('stopped')
+    replacement.close()
+    f.owner.close()
+  }
+})
 test('rejects a caller-supplied host image and retains all names before protected dispatch',async()=>{
   const f=fixture()
   f.launch.executable.path='C:\\Windows\\System32\\cmd.exe'

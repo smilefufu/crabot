@@ -81,7 +81,7 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
         if (attempted || retirement.signal.aborted || kernelClosed) throw new Error('The original Windows work cannot start again')
         attempted = true
         try {
-          const checking = AbortSignal.any([currentSignal, retirement.signal])
+          const checking = AbortSignal.any([signal, currentSignal, retirement.signal])
           for (const [path, maximum, expected] of [[image, 512 * 1024**2, imageHash], [policy, 1024**2, policyHash]]) {
             checking.throwIfAborted()
             if (await checksum(path, maximum, checking) !== expected) throw new Error('Windows MXC work material changed')
