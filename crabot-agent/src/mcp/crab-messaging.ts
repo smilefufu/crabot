@@ -20,6 +20,7 @@ import {
   dispatchOutboundMessage,
   type OutboundMessage,
   type OutboundDispatchDeps,
+  type OutboundSendResult,
   type PathMapping,
 } from '../agent/outbound-dispatch.js'
 
@@ -41,6 +42,10 @@ export interface CrabMessagingDeps {
    */
   readonly authorizeFile?: import('../agent/outbound-dispatch.js').OutboundDispatchDeps['authorizeFile']
   readonly adminChatDelivery?: import('../agent/outbound-dispatch.js').AdminChatDeliveryHooks
+  readonly onDispatched?: import('../agent/outbound-dispatch.js').OnDispatchedHook
+  readonly getCrabDisplayName?: (channelId: string) => string | undefined
+  readonly getCrabSelfHandle?: (channelId: string) => string | undefined
+  readonly isKnownOutboundMessage?: (channelId: string, sessionId: string, platformMessageId: string) => boolean
   /**
    * 可选：返回当前调用 mcp 工具的 task 上下文。
    * Worker 调用路径返回非空（含 taskId + humanQueue 引用），用于 send_message(intent='ask_human')。
@@ -1085,8 +1090,15 @@ crabot 系统给你的所有信号——system prompt、supplement 注入、tool
           ...(deps.adminChatDelivery ? { adminChatDelivery: deps.adminChatDelivery } : {}),
           ...(sandboxPathMappingsRef ? { sandboxPathMappingsRef } : {}),
           ...((() => {
-            const taskCtx = deps.getTaskContext?.()
-            return taskCtx?.onDispatched ? { onDispatched: taskCtx.onDispatched } : {}
+            const depOnDispatched = deps.onDispatched
+            const taskOnDispatched = deps.getTaskContext?.()?.onDispatched
+            if (!depOnDispatched && !taskOnDispatched) return {}
+            return {
+              onDispatched: (entry: OutboundMessage, result: OutboundSendResult) => {
+                depOnDispatched?.(entry, result)
+                taskOnDispatched?.(entry, result)
+              },
+            }
           })()),
         }
 

@@ -807,4 +807,43 @@ describe('ManagerLoop episode trace wiring', () => {
     expect(onLlmRetry).toHaveBeenCalledTimes(1)
     expect(listeners.size).toBe(0)
   }, 5_000)
+
+  it('marks quoted Feishu/Bot message as identity="assistant" and requires_reply=true using crabSelfHandle/crabDisplayName', async () => {
+    const rpcClient = {
+      call: vi.fn(async () => ({
+        platform_message_id: 'om_bot',
+        sender: { platform_user_id: 'ou_bot', platform_display_name: '棉花糖' },
+        content: { type: 'text', text: '收到，我在。有什么要办的直接说。' },
+        features: { is_mention_crab: false },
+        platform_timestamp: '2026-12-14T08:06:27.000Z',
+      })),
+    }
+    const { adapter, calls } = makeAdapter()
+    const loop = new ManagerLoop({
+      ...deps(adapter, traceWriter),
+      quotedPrefetch: {
+        rpcClient: rpcClient as never,
+        moduleId: 'test',
+        resolveChannelPort: async () => 1234,
+        getCrabDisplayName: () => '棉花糖',
+        getCrabSelfHandle: () => '@ou_bot',
+      },
+    })
+
+    const replyToBot: ChannelMessage = {
+      ...makeMessage('看看话题里的内容你能不能收到'),
+      session: { session_id: 'sess-trace', channel_id: 'wechat', type: 'group' },
+      features: { is_mention_crab: false, reply_to_message_id: 'om_bot', thread_id: 'omt_1' },
+    }
+
+    const result = await loop.wakeUp(timed({ kind: 'attention_flush', messages: [replyToBot] }))
+    const promptText = calls[0].messages.map(m => typeof m.content === 'string' ? m.content : '').join('\n')
+    expect(promptText).toMatch(/<quoted_message\b[^>]*\bidentity="assistant"/)
+    expect(promptText).not.toMatch(/<quoted_message\b[^>]*\bidentity="stranger"/)
+
+    const restored = new TraceStore(100, join(dataDir, 'traces'), 'traces-running.jsonl', 'traces-v3-')
+    expect(restored.getManagerEpisode(result.episodeId)?.human_inputs?.items.map((item) => ({
+      preview: item.preview, requires_reply: item.requires_reply,
+    }))).toEqual([{ preview: '看看话题里的内容你能不能收到', requires_reply: true }])
+  })
 })

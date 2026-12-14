@@ -54,12 +54,17 @@ export class AttentionScheduler {
    * 接收一条群聊消息，加入缓冲队列。
    * 不重置定时器——只在没有 pending timer 时按需调度。
    */
-  enqueue(sessionId: SessionId, message: ChannelMessage, friend: Friend): void {
+  enqueue(
+    sessionId: SessionId,
+    message: ChannelMessage,
+    friend: Friend,
+    options?: { immediate?: boolean },
+  ): void {
     const state = this.getOrCreateState(sessionId)
     state.buffer.push({ message, friend })
 
-    // @mention 消息立即触发巡检
-    if (message.features.is_mention_crab) {
+    // @mention 或直接回复/引用 Crabot 自身发言 → 立即触发巡检
+    if (message.features.is_mention_crab || options?.immediate) {
       this.flushNow(sessionId, state)
       return
     }

@@ -24,6 +24,9 @@ export interface PrefetchQuotedDeps {
   readonly rpcClient: RpcClient
   readonly moduleId: string
   readonly resolveChannelPort: (channelId: string) => Promise<number>
+  readonly getCrabDisplayName?: (channelId: string) => string | undefined
+  readonly getCrabSelfHandle?: (channelId: string) => string | undefined
+  readonly isKnownOutboundMessage?: (channelId: string, sessionId: string, platformMessageId: string) => boolean
 }
 
 /** channel.get_message RPC 响应（参 protocol-channel.md §3.4 HistoryMessage） */

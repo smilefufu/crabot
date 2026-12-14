@@ -1012,13 +1012,22 @@ export class ManagerLoop {
     const { messages, friend, senderFriends } = envelope.wake
     if (messages.length === 0 || messages.every((message) => this.quotedByMessage.has(message))) return
     const { channelId, sessionId } = splitManagerKey(this.deps.key)
+    const crabDisplayName = this.deps.quotedPrefetch.getCrabDisplayName?.(channelId)
+    const crabSelfHandle = this.deps.quotedPrefetch.getCrabSelfHandle?.(channelId)
+    const isKnownOutboundMessage = this.deps.quotedPrefetch.isKnownOutboundMessage
     let quoted: ReadonlyMap<string, QuotedMessageEntry> = new Map()
     try {
       quoted = await prefetchQuotedMessages(
         messages, [], channelId, sessionId,
         messages[0].session.type === 'group' ? 'group' : 'private',
         this.deps.quotedPrefetch,
-        (msg) => resolveSenderIdentity({ msg, senderFriend: senderFriends ? senderFriends.find(f => f.id === msg.sender.friend_id) : friend }),
+        (msg) => resolveSenderIdentity({
+          msg,
+          senderFriend: senderFriends ? senderFriends.find(f => f.id === msg.sender.friend_id) : friend,
+          ...(crabDisplayName !== undefined ? { crabDisplayName } : {}),
+          ...(crabSelfHandle !== undefined ? { crabSelfHandle } : {}),
+          ...(isKnownOutboundMessage?.(channelId, sessionId, msg.platform_message_id) ? { isKnownOutbound: true } : {}),
+        }),
       )
     } catch {
       // A malformed Channel response must not prevent admission of the human message.
@@ -1044,7 +1053,9 @@ export class ManagerLoop {
     if (message.features.is_mention_crab) return true
     const quotedId = message.features.quote_message_id ?? message.features.reply_to_message_id
     if (quotedId === undefined) return false
-    return this.quotedByMessage.get(message)?.get(quotedId)?.identity === 'assistant'
+    if (this.quotedByMessage.get(message)?.get(quotedId)?.identity === 'assistant') return true
+    const { channelId, sessionId } = splitManagerKey(this.deps.key)
+    return this.deps.quotedPrefetch?.isKnownOutboundMessage?.(channelId, sessionId, quotedId) ?? false
   }
 
   private directHumanInputSummaries(
