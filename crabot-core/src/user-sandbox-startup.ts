@@ -1,5 +1,5 @@
 import { RuntimeRpcError } from 'crabot-shared'
-import type { GetLocalUserSandboxStatusResult } from 'crabot-shared/dist/execution-protection-status.js'
+import type { ExecutionControlReasonCode, GetLocalUserSandboxStatusResult } from 'crabot-shared/dist/execution-protection-status.js'
 
 /** Installed user instances keep management available while no trusted backend has been prepared. */
 export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
@@ -11,7 +11,8 @@ export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
   const app = !installation && mac && mac.macAppPathForCore(coreRoot)
   if (!app && installation?.scope !== 'user' && installation?.scope !== 'desktop') return undefined
 
-  function reason(): 'CONTROL_UNVERIFIED' | 'PROFILE_UNQUALIFIED' {
+  let originalVmReason: ExecutionControlReasonCode | undefined
+  function reason(): ExecutionControlReasonCode {
     if (app) {
       try {
         const bound = mac.readMacAppBinding()
@@ -20,12 +21,18 @@ export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
           || requireExistingDataRoot(bound.data_dir) !== dataDir) return 'CONTROL_UNVERIFIED'
       } catch { return 'CONTROL_UNVERIFIED' }
     }
-    return 'PROFILE_UNQUALIFIED'
+    return originalVmReason ?? 'PROFILE_UNQUALIFIED'
   }
 
   let version: string | null = null
   try { version = readCoreVersion(coreRoot) } catch { /* The current version may be unavailable in diagnostics. */ }
   return {
+    recoverOriginalVm: platform === 'darwin' && dataDir ? async () => {
+      try {
+        const { recoverMacUserVmForCore } = await import('./macos-user-vm-startup.js')
+        originalVmReason = await recoverMacUserVmForCore(coreRoot, dataDir)
+      } catch { originalVmReason = 'CONTROL_UNVERIFIED' }
+    } : undefined,
     async assertReady(): Promise<void> {
       throw new RuntimeRpcError('SERVICE_UNAVAILABLE', '默认沙盒暂未就绪，请使用管理后台查看本机的修复说明。')
     },

@@ -42,6 +42,7 @@ async function main(): Promise<void> {
     require('../../scripts/lib/mm-startup.cjs').verifyManagedMmStartup({
       root: CRABOT_ROOT, dataDir: DATA_DIR, generation: process.env.CRABOT_INSTANCE_GENERATION,
     })
+    void userSandbox?.recoverOriginalVm?.()
   } else {
     // Direct/dev startup prepares data before publishing its own PID or ingress.
     fs.mkdirSync(DATA_DIR, { recursive: true })
