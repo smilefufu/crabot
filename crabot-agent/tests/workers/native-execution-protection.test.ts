@@ -18,6 +18,21 @@ const caps = { skills: [], mcp_servers: [] }
 afterEach(() => vi.restoreAllMocks())
 
 describe('native Worker execution protection', () => {
+  it.skipIf(process.platform !== 'darwin')('shows the Mac App resource restriction while its sealed host carrier stays unavailable', () => {
+    const app = require('../../../scripts/lib/mac-app-binding.cjs')
+    const host = require('../../../scripts/lib/system-host-execution.cjs')
+    const shape = vi.spyOn(app, 'macAppPathForCore').mockReturnValue('/fixture/Crabot.app')
+    const selected = vi.spyOn(host, 'selectedHostInstallation').mockImplementation(() => { throw new Error('sealed host carrier unavailable') })
+    const principal = { ...BUILTIN_WORKER_PERMISSIONS, storage: { scope: 'all', access: 'readwrite' } as const }
+    for (const impl of ['claude-code', 'codex'] as const) {
+      const admission = executionAdmission(impl, principal)
+      expect(admission.status).toBe('blocked')
+      expect(admission.reasons.join()).toContain('当前 macOS 安装无法对外部 Worker 及全部子进程共同限制')
+    }
+    expect(shape).toHaveBeenCalledTimes(2)
+    expect(selected).not.toHaveBeenCalled()
+  })
+
   it.each([['claude-code', ClaudeCodeAdapter], ['codex', CodexWorkerAdapter]] as const)(
     'refuses %s detection and work on a persisted session before reaching the native runtime',
     async (impl, Adapter) => {
