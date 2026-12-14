@@ -114,6 +114,9 @@ it('gives the installation owner a platform-specific repair while the default pr
 })
 
 it.each([
+  { state: 'not_ready', reasons: ['OWNER_UNVERIFIED'], expected: '请用安装 Crabot 的账号登录 Windows 桌面，完整退出 Crabot，再以普通权限从「开始」菜单打开，回到这里重新核验。' },
+  { state: 'not_ready', reasons: ['RESOURCE_UNVERIFIED'], expected: '请完整退出并重新启动 Crabot，再点「重新核验」。如果仍无法核验资源限额，请复制诊断详情，将 Windows 版本和处理器架构一起提供给管理员。' },
+  { state: 'not_ready', reasons: ['PROFILE_UNQUALIFIED'], expected: '本次核验未能确认这台 Windows 电脑具备所需的沙盒能力。请记下 Windows 版本和处理器架构，连同诊断详情交给管理员核对安装包是否支持。' },
   { state: 'not_ready', reasons: ['CAPACITY_EXHAUSTED'], expected: '等待正在使用沙盒的任务结束，再核验可用额度。' },
   { state: 'not_ready', reasons: ['PRIOR_RUNTIME_UNSETTLED'], expected: '检查上一次运行留下的任务是否已退出，保留任务目录和成果。' },
   { state: 'unknown', reasons: [], expected: '本次核验没有取得具体原因。请重新核验，若仍无法确定，可复制诊断详情给管理员。' },

@@ -79,6 +79,11 @@ const userRepairs: Record<Exclude<ExecutionControlReasonCode, 'BACKEND_UNAVAILAB
 }
 
 function userRepair(code: ExecutionControlReasonCode, platform: keyof typeof userPlatform): string {
+  if (platform === 'win32') {
+    if (code === 'OWNER_UNVERIFIED') return '请用安装 Crabot 的账号登录 Windows 桌面，完整退出 Crabot，再以普通权限从「开始」菜单打开，回到这里重新核验。'
+    if (code === 'RESOURCE_UNVERIFIED') return '请完整退出并重新启动 Crabot，再点「重新核验」。如果仍无法核验资源限额，请复制诊断详情，将 Windows 版本和处理器架构一起提供给管理员。'
+    if (code === 'PROFILE_UNQUALIFIED') return '本次核验未能确认这台 Windows 电脑具备所需的沙盒能力。请记下 Windows 版本和处理器架构，连同诊断详情交给管理员核对安装包是否支持。'
+  }
   return code === 'BACKEND_UNAVAILABLE' ? userBackendRepair[platform] : userRepairs[code]
 }
 
