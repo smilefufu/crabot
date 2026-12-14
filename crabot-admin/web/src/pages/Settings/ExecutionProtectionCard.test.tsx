@@ -157,6 +157,32 @@ it.each([
   expect(screen.queryByText(/已执行的任务无需重做/)).toBeNull()
 })
 
+it('guides a Linux owner through an unsettled previous run and only reads status on retry', async () => {
+  const personal: ExecutionProtectionStatus = {
+    ...status, deployment_mode: 'user',
+    user_sandbox: { platform: 'linux', desired_policy: 'enabled', running_policy: 'enabled', settings_revision: 0, owner_verification: 'unavailable' },
+  }
+  request.mockResolvedValueOnce(personal).mockResolvedValueOnce(personal)
+    .mockResolvedValueOnce({ ...personal, state: 'ready', reason_codes: [] })
+  render(<ExecutionProtectionCard />)
+  const hint = await screen.findByText(/crabot stop/, { selector: 'li p' })
+  expect(hint).toHaveTextContent(/复制脱敏诊断.*下次启动策略.*安装 Crabot 的账号.*关闭本实例和管理后台/)
+  expect(hint).toHaveTextContent(/停止成功后.*crabot start -d.*重新核验/)
+  expect(hint).toHaveTextContent(/停止失败.*保留原任务文件.*系统管理员/)
+  fireEvent.click(screen.getByText('诊断详情'))
+  expect(screen.getByText(/PRIOR_RUNTIME_UNSETTLED/, { selector: 'pre' })).toHaveTextContent(/下次启动策略\s+要求沙盒/)
+  const retry = screen.getByRole('button', { name: '重新核验' })
+  fireEvent.click(retry)
+  await waitFor(() => expect(retry).toBeEnabled())
+  expect(screen.getByText(/crabot stop/, { selector: 'li p' })).toBeVisible()
+  fireEvent.click(retry)
+  expect(await screen.findByText('基础执行保护已就绪')).toBeVisible()
+  expect(screen.queryByText(/crabot stop/, { selector: 'li p' })).toBeNull()
+  expect(request.mock.calls.map(([route, , options]) => [route, options.method ?? 'GET'])).toEqual(
+    Array(3).fill(['/execution-protection/status', 'GET']),
+  )
+})
+
 it('gives the installation owner a platform-specific repair while the default protection is unavailable', async () => {
   request.mockResolvedValue({
     ...status, deployment_mode: 'user', reason_codes: ['BACKEND_UNAVAILABLE'],

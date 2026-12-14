@@ -100,6 +100,10 @@ function userRepair(code: ExecutionControlReasonCode, platform: keyof typeof use
     if (code === 'RESOURCE_UNVERIFIED') return '请完整退出并重新启动 Crabot，再点「重新核验」。如果仍无法核验资源限额，请复制诊断详情，将 Windows 版本和处理器架构一起提供给管理员。'
     if (code === 'PROFILE_UNQUALIFIED') return '本次核验未能确认这台 Windows 电脑具备所需的沙盒能力。请记下 Windows 版本和处理器架构，连同诊断详情交给管理员核对安装包是否支持。'
   }
+  if (platform === 'linux' && code === 'PRIOR_RUNTIME_UNSETTLED') {
+    return '先展开「诊断详情」，复制脱敏诊断并查看下次启动策略。方便暂停工作时，用安装 Crabot 的账号在终端执行 crabot stop。这会关闭本实例和管理后台。'
+      + '停止成功后执行 crabot start -d，再回到这里点「重新核验」。如果停止失败或仍提示上次工作待核对，请保留原任务文件，把诊断和失败时间交给系统管理员核对原任务是否退出、资源是否归还。'
+  }
   return code === 'BACKEND_UNAVAILABLE' ? userBackendRepair[platform] : userRepairs[code]
 }
 
