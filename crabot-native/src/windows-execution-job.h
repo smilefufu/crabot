@@ -162,6 +162,10 @@ static napi_value Reserve(napi_env env, napi_value* args) {
   auto scope = *Original<std::shared_ptr<Scope>>(env, args[0], scopeTag);
   if (!scope) throw std::runtime_error("Windows instance job is closed");
   CheckLimits(*scope);
+  if (Active(scope->job.value) >= scope->limit.processes) {
+    napi_throw_error(env, "CAPACITY_WAIT", "Windows work capacity is unavailable");
+    return nullptr;
+  }
   auto w = std::make_unique<Work>();
   w->parent = scope;
   w->job.value = CreateJobObjectW(nullptr, nullptr); Check(w->job.value != nullptr, "Create original Windows work job");

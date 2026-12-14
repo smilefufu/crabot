@@ -173,6 +173,28 @@ test('Windows readiness diagnostics distinguish the current execution token and 
   })), ['PROFILE_UNQUALIFIED', 'OWNER_UNVERIFIED', 'RESOURCE_UNVERIFIED'])
 })
 
+test('aggregate Windows capacity waits without retaining a new work or blocking later reuse', async () => {
+  let full = true
+  const f = fixture({ reserveWindowsExecutionWork() {
+    if (full) throw Object.assign(new Error('Windows work capacity is unavailable'), { code: 'CAPACITY_WAIT' })
+    const handle = {}
+    f.admitted.add(handle)
+    return handle
+  } }, { pids: 1 })
+  await assert.rejects(f.owner.prepare('bound work', signal), error =>
+    error.code === 'CAPACITY_WAIT' && !error.work)
+  assert.equal(f.admitted.size, 0)
+  assert.equal(f.calls.filter(x => x === 'pin').length, f.calls.filter(x => x === 'unpin').length)
+  assert.ok(!f.calls.includes('prepare'))
+  full = false
+  const next = await f.owner.prepare('bound work', signal)
+  await next.start(signal)
+  next.cancel()
+  f.phase('stopped')
+  next.close()
+  f.owner.close()
+})
+
 test('outstanding Windows admissions are bounded before asynchronous reference lookup', async () => {
   let release
   let lookups = 0

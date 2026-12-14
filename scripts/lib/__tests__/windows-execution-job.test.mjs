@@ -89,11 +89,15 @@ test('protected Windows work keeps a detached descendant and cancels only the or
 })
 
 test('protected Windows process limit covers sibling jobs and is reusable only after the first tree exits',windows,async t=>{
-  const {directory,prepare,reserve}=await environment(t,1)
+  const {directory,prepare,reserve}=await environment(t,2)
   const marker=join(directory,'must-not-run.txt')
-  const first=prepare(process.execPath,['-e','setTimeout(()=>{},18000)'])
-  native.resumeWindowsExecutionWork(first)
   const denied = reserve()
+  const root = "require('node:child_process').spawn(process.execPath,['-e','setTimeout(()=>{},18000)'],{stdio:'ignore',windowsHide:true})"
+  const first=prepare(process.execPath,['-e',root])
+  native.resumeWindowsExecutionWork(first)
+  await until(() => native.observeWindowsExecutionWork(first).active_processes === 2)
+  assert.equal(native.observeWindowsExecutionWork(first).instance_active_processes, 2)
+  assert.throws(() => reserve(), { code: 'CAPACITY_WAIT' })
   assert.throws(() => native.prepareWindowsExecutionWork(denied, process.execPath,
     ['-e', "require('node:fs').writeFileSync(process.argv[1],'unadmitted')", marker], directory, []))
   assert.throws(() => native.resumeWindowsExecutionWork(denied))
