@@ -6,6 +6,14 @@ import { RuntimeRpcError, type WorkerProcessIdentity } from 'crabot-shared'
 import { readMacUserSandboxVmTerminal } from './macos-user-vm-terminal.js'
 import type { MacUserSandboxVmConfiguration, MacUserSandboxVmTerminalBinding } from './macos-user-vm-types.js'
 
+interface PriorCarrier {
+  binding: MacUserSandboxVmTerminalBinding
+  core: WorkerProcessIdentity
+  native: WorkerProcessIdentity
+  nativeSha256: string
+  terminalFd: number
+}
+
 interface CarrierHost {
   /** Original exclusive VM record, installation and resource reservation. No Actor-supplied proof. */
   assertOwner(): void
@@ -14,7 +22,9 @@ interface CarrierHost {
   /** Persist the original producer under the owner's existing launch intent before configure. */
   bindOriginal(binding: MacUserSandboxVmTerminalBinding): void
   confirmTerminalDirectory(binding: MacUserSandboxVmTerminalBinding): void
-  program(): string
+  /** Current durable predecessor from the exclusive owner, with its pinned original terminal file. */
+  previousForRecovery?(): PriorCarrier | null
+  program(expectedSha256?: string): string
   inspectProcess(pid: number): WorkerProcessIdentity | null
   originalExited(original: WorkerProcessIdentity): boolean
   terminate(original: WorkerProcessIdentity): void
@@ -42,6 +52,33 @@ export class MacUserSandboxVmCarrier {
     const attempt = this.attempt
     if (!attempt?.session?.matches(binding)) return 'unknown'
     return this.finish(attempt.session, attempt.session.observeTerminal('reobserve'))
+  }
+
+  /** Same-boot cold observation. A replacement Core cannot observe its predecessor's ChildProcess close. */
+  reobservePrevious(expected: MacUserSandboxVmTerminalBinding): TerminalOutcome {
+    try {
+      if (this.attempt || this.host.assertOwner() !== undefined) return 'unknown'
+      const source = this.host.previousForRecovery?.()
+      if (!source || !isDeepStrictEqual(source.binding, expected)) return 'unknown'
+      const original = structuredClone(source)
+      const { core, native, binding } = original
+      const sender = binding.subject
+      if (typeof original.nativeSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(original.nativeSha256)
+        || core.pid !== sender.parent_pid || core.started !== sender.parent_started || core.pid === native.pid
+        || core.owner !== String(sender.owner_uid) || !path.isAbsolute(core.executable)
+        || native.parent !== core.pid || native.pid !== sender.pid || native.started !== binding.started
+        || native.owner !== core.owner || path.basename(native.executable) !== 'crabot-user-sandbox-vm') return 'unknown'
+
+      return readMacUserSandboxVmTerminal(original.terminalFd, binding, {
+        assertOwner: () => {
+          if (this.attempt || this.host.assertOwner() !== undefined || this.host.hostBootId() !== binding.host_boot_id
+            || this.host.program(original.nativeSha256) !== native.executable || !isDeepStrictEqual(expected, binding)
+            || !isDeepStrictEqual(this.host.previousForRecovery?.(), original)) throw unavailable()
+        },
+        originalExited: () => this.host.originalExited(core) === true && this.host.originalExited(native) === true,
+        confirmDurable: () => this.host.confirmTerminalDirectory(structuredClone(binding)),
+      }).event
+    } catch { return 'unknown' }
   }
 
   private finish(session: CarrierSession, result: TerminalOutcome): TerminalOutcome {
@@ -277,7 +314,7 @@ class CarrierSession {
 }
 
 export function createMacUserSandboxVmCarrier(coreRoot: string,
-  owner: Pick<CarrierHost, 'assertOwner' | 'requireCurrent' | 'bindOriginal' | 'confirmTerminalDirectory'>): MacUserSandboxVmCarrier {
+  owner: Pick<CarrierHost, 'assertOwner' | 'requireCurrent' | 'bindOriginal' | 'confirmTerminalDirectory' | 'previousForRecovery'>): MacUserSandboxVmCarrier {
   if (process.platform !== 'darwin') throw unavailable()
   const native = require('../../scripts/lib/process-identity.cjs'), build = require('../../scripts/lib/native-build.cjs')
   const { probeKnownProcessExit } = require('../../scripts/lib/known-process-exit.cjs')
@@ -285,7 +322,8 @@ export function createMacUserSandboxVmCarrier(coreRoot: string,
     hostBootId: () => execFileSync('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'],
       { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', LANG: 'C' }, timeout: 1000, maxBuffer: 256 }).trim().toLowerCase(),
     bindOriginal: binding => owner.bindOriginal(binding), confirmTerminalDirectory: binding => owner.confirmTerminalDirectory(binding),
-    program: () => build.resolveMacUserSandboxVm(coreRoot), inspectProcess: (pid: number) => native.inspectProcess(pid),
+    previousForRecovery: () => owner.previousForRecovery?.() ?? null,
+    program: expectedSha256 => build.resolveMacUserSandboxVm(coreRoot, expectedSha256), inspectProcess: (pid: number) => native.inspectProcess(pid),
     originalExited: original => probeKnownProcessExit([original]).state === 'stopped',
     terminate: original => native.terminateKnownProcess(original) })
 }
