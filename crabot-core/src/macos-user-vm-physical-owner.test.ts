@@ -174,6 +174,41 @@ describe.skipIf(process.platform !== 'darwin')('two original Mac terminal slots'
     s.reserve(owner)
     expect(owner.read().previous_terminal?.sha256).toBe(s.sha(s.receipt))
   })
+  it('requires durable prior-boot settlement and the matching older VM receipt before a third reservation', ({ skip }) => {
+    const s = slots('host_rebooted'), original = s.state.original!
+    if (!original.disk.persistent) return skip()
+    const previousReceipt = Buffer.from(JSON.stringify({ ...JSON.parse(s.receipt.toString()), vm_id: randomUUID() }) + '\n')
+    const held = { ...s.state, physical_outcome: 'held' as const, previous_terminal: {
+      ...s.reference, host_boot_id: original.host_boot_id, sha256: s.sha(previousReceipt),
+    } }
+    s.f.store(s.f.record, held)
+    fs.writeFileSync(s.alternate, previousReceipt)
+    expect(previousReceipt.length).toBe(s.receipt.length)
+    const first = s.f.open()
+    expect(() => s.reserve(first)).toThrow()
+    expect(first.read()).toEqual(held)
+    expect(fs.readFileSync(s.alternate)).toEqual(previousReceipt)
+    expect(first.recover()).toBe('host_rebooted')
+    first.close()
+
+    const recovered = s.f.open()
+    const settled = { ...held, physical_outcome: 'host_rebooted' }
+    expect(recovered.read()).toEqual(settled)
+    // A complete record from the current VM cannot stand in for the older VM's record in this slot.
+    fs.writeFileSync(s.alternate, s.receipt)
+    expect(() => s.reserve(recovered)).toThrow()
+    expect(recovered.read()).toEqual(settled)
+    expect(fs.readFileSync(s.alternate)).toEqual(s.receipt)
+    expect(fs.statSync(s.f.terminal).size).toBe(0)
+
+    fs.writeFileSync(s.alternate, previousReceipt)
+    const next = s.reserve(recovered)
+    expect(next.vm_id).not.toBe(original.vm_id)
+    expect(recovered.read()).toMatchObject({ original: next, physical_outcome: 'held', previous_terminal: {
+      host_boot_id: original.host_boot_id, terminal: original.terminal, sha256: s.sha(Buffer.alloc(0)),
+    } })
+    expect(fs.statSync(s.alternate).size).toBe(0)
+  })
   it.each(['unrecorded', 'replaced', 'same-bytes-replacement', 'changed', 'bad-current', 'empty-stopped', 'changed-disk', 'still-held', 'bad-reference'] as const)('preserves all original bytes and the published state for %s', fault => {
     const s = slots()
     if (fault === 'unrecorded') s.f.store(s.f.record, { ...s.f.prior, physical_outcome: 'stopped' })
