@@ -2,12 +2,26 @@ import { RuntimeRpcError } from 'crabot-shared'
 import type { GetLocalUserSandboxStatusResult } from 'crabot-shared/dist/execution-protection-status.js'
 
 /** Installed user instances keep management available while no trusted backend has been prepared. */
-export function unpreparedUserSandbox(coreRoot: string) {
+export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
   const { assertSelectedCli, readCoreVersion } = require('../../scripts/lib/cli-location.cjs')
   const installation = assertSelectedCli(coreRoot)
   const platform = process.platform
-  if ((installation?.scope !== 'user' && installation?.scope !== 'desktop')
-    || (platform !== 'linux' && platform !== 'darwin' && platform !== 'win32')) return undefined
+  if (platform !== 'linux' && platform !== 'darwin' && platform !== 'win32') return undefined
+  const mac = platform === 'darwin' && require('../../scripts/lib/mac-app-binding.cjs')
+  const app = !installation && mac && mac.macAppPathForCore(coreRoot)
+  if (!app && installation?.scope !== 'user' && installation?.scope !== 'desktop') return undefined
+
+  function reason(): 'CONTROL_UNVERIFIED' | 'PROFILE_UNQUALIFIED' {
+    if (app) {
+      try {
+        const bound = mac.readMacAppBinding()
+        const { requireExistingDataRoot } = require('../../scripts/lib/desktop-management.cjs')
+        if (mac.macAppForCore(coreRoot) !== app || bound?.app_path !== app
+          || requireExistingDataRoot(bound.data_dir) !== dataDir) return 'CONTROL_UNVERIFIED'
+      } catch { return 'CONTROL_UNVERIFIED' }
+    }
+    return 'PROFILE_UNQUALIFIED'
+  }
 
   let version: string | null = null
   try { version = readCoreVersion(coreRoot) } catch { /* The current version may be unavailable in diagnostics. */ }
@@ -17,7 +31,7 @@ export function unpreparedUserSandbox(coreRoot: string) {
     },
     async observe(): Promise<NonNullable<GetLocalUserSandboxStatusResult>> {
       return {
-        deployment_mode: 'user', state: 'not_ready', reason_codes: ['PROFILE_UNQUALIFIED'],
+        deployment_mode: 'user', state: 'not_ready', reason_codes: [reason()],
         core_version: version, observed_at: new Date().toISOString(),
         user_sandbox: {
           platform, desired_policy: 'enabled', running_policy: 'enabled', settings_revision: 0, owner_verification: 'unavailable',

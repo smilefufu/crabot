@@ -1,0 +1,54 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { isExecutionProtectionStatus } from 'crabot-shared'
+import { unpreparedUserSandbox } from './user-sandbox-startup.js'
+
+const cleanups: (() => void)[] = []
+afterEach(() => {
+  vi.restoreAllMocks()
+  for (const cleanup of cleanups.splice(0)) cleanup()
+})
+
+function appFixture() {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'crabot-qualified-app-')))
+  cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }))
+  const home = path.join(root, 'home'), data = path.join(root, '正常数据')
+  const app = path.join(root, 'Crabot.app'), core = path.join(app, 'Contents', 'Resources', 'core')
+  fs.mkdirSync(home, { mode: 0o700 }); fs.mkdirSync(data, { mode: 0o700 }); fs.mkdirSync(core, { recursive: true })
+  fs.writeFileSync(path.join(core, 'desktop-host.json'), JSON.stringify({ schema_version: 1, platform: 'darwin', arch: process.arch }))
+  fs.writeFileSync(path.join(core, 'core-release.json'), JSON.stringify({ schema_version: 1, version: '1.2.3' }))
+  const mac = require('../../scripts/lib/mac-app-binding.cjs')
+  mac.writeMacAppBinding({ appPath: app, dataDir: data, home })
+  const actual = mac.readMacAppBinding
+  vi.spyOn(mac, 'readMacAppBinding').mockImplementation(() => actual({ home }))
+  return { core, data, file: mac.bindingFile(home) as string }
+}
+
+describe.skipIf(process.platform !== 'darwin')('unprepared self-contained Mac App startup', () => {
+  it('opens personal status and keeps work refused for the bound App, including after damage to its binding', async () => {
+    const f = appFixture(), protection = unpreparedUserSandbox(f.core, f.data)
+    expect(protection).toBeDefined()
+    const original = await protection!.observe()
+    expect(isExecutionProtectionStatus(original)).toBe(true)
+    expect(original).toMatchObject({ deployment_mode: 'user', state: 'not_ready', reason_codes: ['PROFILE_UNQUALIFIED'],
+      core_version: '1.2.3', user_sandbox: { platform: 'darwin', desired_policy: 'enabled', running_policy: 'enabled', owner_verification: 'unavailable' } })
+    await expect(protection!.assertReady()).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
+    fs.writeFileSync(f.file, 'unreadable record')
+    expect(await protection!.observe()).toMatchObject({ state: 'not_ready', reason_codes: ['CONTROL_UNVERIFIED'] })
+    await expect(protection!.assertReady()).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
+  })
+
+  it.each(['other-data', 'missing-marker', 'invalid-marker', 'missing-binding'] as const)('retains management and denies business on %s', async failure => {
+    const f = appFixture()
+    const marker = path.join(f.core, 'desktop-host.json')
+    if (failure === 'missing-marker') fs.unlinkSync(marker)
+    if (failure === 'invalid-marker') fs.writeFileSync(marker, '{')
+    if (failure === 'missing-binding') fs.unlinkSync(f.file)
+    const protection = unpreparedUserSandbox(f.core, failure === 'other-data' ? path.dirname(f.data) : f.data)
+    expect(protection).toBeDefined()
+    expect(await protection!.observe()).toMatchObject({ state: 'not_ready', reason_codes: ['CONTROL_UNVERIFIED'] })
+    await expect(protection!.assertReady()).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
+  })
+})
