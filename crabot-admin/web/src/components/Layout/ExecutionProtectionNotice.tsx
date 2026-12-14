@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useRef, type ReactNode } from 'react'
+import { createContext, useContext, useEffect, useRef, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link, useNavigate } from 'react-router-dom'
 import { z } from 'crabot-client'
@@ -6,21 +6,33 @@ import { isExecutionProtectionStatus, type ExecutionProtectionStatus, type UserS
 import { useAuth } from '../../contexts/AuthContext'
 import { useToast } from '../../contexts/ToastContext'
 import { getWebClient } from '../../services/api'
-import { getServerScope, serverQueries, useServerScope } from '../../services/server-state'
+import { serverQueries, useServerScope } from '../../services/server-state'
 import './ExecutionProtectionNotice.css'
 
 export const EXECUTION_PROTECTION_SECTION = 'execution-protection'
 const settingsUrl = '/settings#' + EXECUTION_PROTECTION_SECTION
-type Notice = { user?: UserSandboxStatus; stale: boolean }
+type CurrentProtection = {
+  scope: string
+  status?: ExecutionProtectionStatus
+  error: unknown
+  pending: boolean
+  refetch: () => Promise<unknown>
+}
 
-async function readStatus(signal: AbortSignal): Promise<ExecutionProtectionStatus | undefined> {
+async function readExecutionProtectionStatus(signal: AbortSignal): Promise<ExecutionProtectionStatus | undefined> {
   const result = await getWebClient().request('/execution-protection/status', z.unknown(), { signal, timeoutMs: 5000 })
   return isExecutionProtectionStatus(result) ? result : undefined
 }
 
-const NoticeContext = createContext<Notice & { read: typeof readStatus }>({ stale: false, read: readStatus })
-export function useReadExecutionProtectionStatus() {
-  return useContext(NoticeContext).read
+const NoticeContext = createContext<{
+  user?: UserSandboxStatus
+  stale: boolean
+  current?: CurrentProtection
+  standaloneRead?: typeof readExecutionProtectionStatus
+}>({ stale: false, standaloneRead: readExecutionProtectionStatus })
+
+export function useExecutionProtectionSource() {
+  return useContext(NoticeContext)
 }
 
 class UnverifiedDeployment extends Error {
@@ -35,7 +47,7 @@ function CurrentExecutionProtectionNotice({ children }: { children: ReactNode })
   const observation = useQuery({
     queryKey: ['server', scope, 'execution-protection-notice'],
     queryFn: async ({ signal }) => {
-      const result = await readStatus(signal)
+      const result = await readExecutionProtectionStatus(signal)
       if (!result) throw new Error('Invalid execution protection status')
       if (result.deployment_mode === 'unverified') throw new UnverifiedDeployment(result)
       return result
@@ -66,25 +78,23 @@ function CurrentExecutionProtectionNotice({ children }: { children: ReactNode })
     })
   }, [scope, status, user, observation.isError, warning, navigate])
 
-  const { refetch } = observation
-  const read = useCallback(async (signal: AbortSignal) => {
-    const source = getServerScope()
-    const result = await refetch({ cancelRefetch: true })
-    if (signal.aborted || source !== getServerScope()) return
-    if (result.isError) {
-      if (result.error instanceof UnverifiedDeployment) return result.error.status
-      throw result.error
-    }
-    return result.fetchStatus === 'idle' ? result.data : undefined
-  }, [refetch])
-  return <NoticeContext.Provider value={{ user, stale: observation.isError, read }}>
+  let currentStatus = status
+  if (observation.isError) {
+    currentStatus = observation.error instanceof UnverifiedDeployment ? observation.error.status : undefined
+  }
+  const current = {
+    scope, status: currentStatus, error: observation.error, pending: observation.isPending, refetch: observation.refetch,
+  }
+  return <NoticeContext.Provider value={{ user, stale: observation.isError, current }}>
     {children}
   </NoticeContext.Provider>
 }
 
 export function ExecutionProtectionNoticeProvider({ children }: { children: ReactNode }) {
   const { isAuthenticated, isTemp } = useAuth()
-  if (!isAuthenticated || isTemp !== false) return <>{children}</>
+  if (!isAuthenticated || isTemp !== false) {
+    return <NoticeContext.Provider value={{ stale: false }}>{children}</NoticeContext.Provider>
+  }
   return <CurrentExecutionProtectionNotice>{children}</CurrentExecutionProtectionNotice>
 }
 

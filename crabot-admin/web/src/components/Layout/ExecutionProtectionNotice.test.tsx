@@ -7,9 +7,11 @@ import type { ExecutionProtectionStatus } from 'crabot-shared'
 import { ExecutionProtectionNotice, ExecutionProtectionNoticeProvider } from './ExecutionProtectionNotice'
 import { getServerScope, serverQueries, setServerScope } from '../../services/server-state'
 
-const { request, warning } = vi.hoisted(() => ({ request: vi.fn(), warning: vi.fn() }))
+const { request, warning, auth } = vi.hoisted(() => ({
+  request: vi.fn(), warning: vi.fn(), auth: { isAuthenticated: true, isTemp: false as boolean | null },
+}))
 vi.mock('../../services/api', () => ({ getWebClient: () => ({ request }) }))
-vi.mock('../../contexts/AuthContext', () => ({ useAuth: () => ({ isAuthenticated: true, isTemp: false }) }))
+vi.mock('../../contexts/AuthContext', () => ({ useAuth: () => auth }))
 vi.mock('../../contexts/ToastContext', () => ({ useToast: () => ({ warning }) }))
 
 const off: ExecutionProtectionStatus = {
@@ -171,5 +173,69 @@ it('discards a late settings result when the selected instance changes', async (
   } finally {
     view.unmount()
     setServerScope(original)
+  }
+})
+
+async function openVerifiedPersonalSettings() {
+  const view = renderNotice(<ExecutionProtectionCard />)
+  fireEvent.click(await screen.findByText('沙盒已关闭'))
+  fireEvent.click(screen.getByRole('link', { name: '查看执行保护设置' }))
+  expect(await screen.findByRole('button', { name: '关闭沙盒…' })).toBeVisible()
+  expect(screen.getByText(/Crabot 正以你的账号直接运行命令和工具/)).toBeVisible()
+  return view
+}
+
+it('locks the already verified personal card when the subsequent header poll fails', async () => {
+  request.mockResolvedValueOnce(off).mockResolvedValueOnce(off)
+    .mockRejectedValueOnce(new ClientError('http', 'unavailable', 503, { code: 'SERVICE_UNAVAILABLE' }))
+    .mockResolvedValueOnce(off)
+  await openVerifiedPersonalSettings()
+  fireEvent.click(screen.getByRole('button', { name: '关闭沙盒…' }))
+  expect(screen.getByRole('dialog')).toBeVisible()
+  await refresh()
+  expect(await screen.findByText('上次核验时沙盒已关闭')).toBeVisible()
+  expect(screen.queryByRole('button', { name: '关闭沙盒…' })).toBeNull()
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(screen.getByText(/管理后台已连接，本次无法读取本实例的执行保护状态/)).toBeVisible()
+  expect(screen.queryByText(/设置修订/)).toBeNull()
+  await refresh()
+  expect(await screen.findByRole('button', { name: '关闭沙盒…' })).toBeVisible()
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(request.mock.calls.map(([route, , options]) => [route, options.method ?? 'GET'])).toEqual(
+    Array(4).fill(['/execution-protection/status', 'GET']))
+})
+
+it('replaces an already verified personal card when the mounted settings view switches to system', async () => {
+  const original = getServerScope()
+  request.mockResolvedValueOnce(off).mockResolvedValueOnce(off).mockResolvedValueOnce({
+    deployment_mode: 'system', state: 'ready', reason_codes: [], core_version: '2.0.0', observed_at: off.observed_at,
+  })
+  const view = await openVerifiedPersonalSettings()
+  try {
+    await act(async () => { setServerScope(original + '/ready-system') })
+    await waitFor(() => expect(view.container.querySelector('.sandbox-status')).toBeNull())
+    expect(await screen.findByText('此安装要求使用沙盒。管理后台已连接。')).toBeVisible()
+    expect(screen.getByText('基础执行保护已就绪')).toBeVisible()
+    expect(screen.queryByRole('button', { name: '关闭沙盒…' })).toBeNull()
+    expect(screen.queryByText(/Crabot 正以你的账号直接运行命令和工具/)).toBeNull()
+    expect(screen.queryByText(/设置修订/)).toBeNull()
+    expect(request.mock.calls.map(([route, , options]) => [route, options.method ?? 'GET'])).toEqual(
+      Array(3).fill(['/execution-protection/status', 'GET']))
+  } finally {
+    view.unmount()
+    setServerScope(original)
+  }
+})
+
+it('keeps a card inside the notice provider from reading standalone while login verification is pending', async () => {
+  auth.isTemp = null
+  request.mockResolvedValue(off)
+  try {
+    render(<MemoryRouter><ExecutionProtectionNoticeProvider><ExecutionProtectionCard /></ExecutionProtectionNoticeProvider></MemoryRouter>)
+    await act(async () => {})
+    expect(request).not.toHaveBeenCalled()
+    expect(screen.queryByRole('button', { name: '关闭沙盒…' })).toBeNull()
+  } finally {
+    auth.isTemp = false
   }
 })

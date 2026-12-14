@@ -5,7 +5,7 @@ import { isSetUserSandboxPreferenceResult,
 import { Button } from '../../components/Common/Button'
 import { Card } from '../../components/Common/Card'
 import { ConfirmModal } from '../../components/Common/ConfirmModal'
-import { useReadExecutionProtectionStatus } from '../../components/Layout/ExecutionProtectionNotice'
+import { useExecutionProtectionSource } from '../../components/Layout/ExecutionProtectionNotice'
 import { useToast } from '../../contexts/ToastContext'
 import { getWebClient } from '../../services/api'
 import { ManagedDesktopPanel } from './ManagedDesktopPanel'
@@ -127,20 +127,23 @@ function settingFailureMessage(error: unknown): string {
 }
 
 export function ExecutionProtectionCard() {
-  const readProtection = useReadExecutionProtectionStatus()
+  const { current, standaloneRead } = useExecutionProtectionSource()
+  const refetch = current?.refetch
+  const scope = current?.scope ?? 'standalone'
   const toast = useToast()
-  const [observation, setObservation] = useState<ExecutionProtectionStatus | 'service_unavailable'>()
-  const status = typeof observation === 'object' ? observation : undefined
-  const [checking, setChecking] = useState(true)
+  const [standalone, setStandalone] = useState<{ status?: ExecutionProtectionStatus; error?: unknown }>({})
+  const { status, error } = current ?? (standaloneRead ? standalone : {})
+  const [reading, setReading] = useState(true)
+  const checking = reading || current?.pending === true
   const [refreshCount, setRefreshCount] = useState(0)
   const [desktopOpen, setDesktopOpen] = useState(false)
-  const [confirmDisable, setConfirmDisable] = useState(false)
+  const [confirmScope, setConfirmScope] = useState<string>()
   const [saving, setSaving] = useState(false)
   const [settingError, setSettingError] = useState('')
   const mutation = useRef<AbortController | null>(null)
   const recheck = useCallback(() => {
-    setConfirmDisable(false)
-    setChecking(true)
+    setConfirmScope(undefined)
+    setReading(true)
     setRefreshCount(count => count + 1)
   }, [])
   useEffect(() => {
@@ -166,22 +169,29 @@ export function ExecutionProtectionCard() {
     const controller = new AbortController()
     async function readStatus() {
       try {
-        const result = await readProtection(controller.signal)
-        if (!controller.signal.aborted) setObservation(result)
+        if (refetch) {
+          await refetch()
+        } else if (standaloneRead) {
+          const status = await standaloneRead(controller.signal)
+          if (!controller.signal.aborted) setStandalone({ status })
+        }
       } catch (error) {
-        if (!controller.signal.aborted) setObservation(hasErrorResponse(error, 503, 'SERVICE_UNAVAILABLE') ? 'service_unavailable' : undefined)
+        if (standaloneRead && !controller.signal.aborted) setStandalone({ error })
       } finally {
-        if (!controller.signal.aborted) setChecking(false)
+        if (!controller.signal.aborted) setReading(false)
       }
     }
     void readStatus()
     return () => controller.abort()
-  }, [refreshCount, readProtection])
-  if (status?.deployment_mode === 'unverified') return null
+  }, [refreshCount, refetch, standaloneRead])
+  const canDisable = status?.deployment_mode === 'user' && status.user_sandbox.desired_policy === 'enabled'
+    && status.user_sandbox.owner_verification === 'available'
+  useEffect(() => { setConfirmScope(undefined) }, [scope, canDisable])
+  if ((!current && !standaloneRead) || status?.deployment_mode === 'unverified') return null
 
   const state = status?.state ?? 'unknown'
   const user = !checking && status?.deployment_mode === 'user' ? status.user_sandbox : undefined
-  const serviceUnavailable = observation === 'service_unavailable'
+  const serviceUnavailable = hasErrorResponse(error, 503, 'SERVICE_UNAVAILABLE')
   const readFailureDetails = serviceUnavailable
     ? '执行保护状态查询  HTTP 503（SERVICE_UNAVAILABLE）\n本次未取得有效状态回执。请检查本实例的 Crabot 安装和启动服务。'
       + '\n若 Crabot 运行在 Linux 上，请管理员核对本实例当前的 CPU、内存和进程数上限是否与启动时的配置一致。'
@@ -261,8 +271,8 @@ export function ExecutionProtectionCard() {
       </p>}
       {user?.desired_policy === 'disabled' && <Button variant="secondary" disabled={checking || saving}
         onClick={() => void savePolicy('enabled')}>重新开启沙盒</Button>}
-      {user?.desired_policy === 'enabled' && user.owner_verification === 'available' &&
-        <Button variant="secondary" disabled={checking || saving} onClick={() => setConfirmDisable(true)}>关闭沙盒…</Button>}
+      {!checking && canDisable &&
+        <Button variant="secondary" disabled={checking || saving} onClick={() => setConfirmScope(scope)}>关闭沙盒…</Button>}
       {user?.desired_policy === 'enabled' && user.owner_verification === 'unavailable' &&
         <p className="settings-card__hint">此安装的本人验证暂不可用，关闭设置保持锁定。</p>}
       {status?.deployment_mode === 'system' && <p className="settings-card__hint">此安装要求使用沙盒。管理后台已连接。</p>}
@@ -295,7 +305,7 @@ export function ExecutionProtectionCard() {
         <pre style={{ whiteSpace: 'pre-wrap' }}>{details}</pre>
         <Button variant="secondary" onClick={() => void copy()}>复制脱敏诊断</Button>
       </details>}
-      <ConfirmModal open={!!user && confirmDisable} title="关闭沙盒" loading={saving}
+      <ConfirmModal open={!checking && canDisable && confirmScope === scope} title="关闭沙盒" loading={saving}
         message="关闭后，Crabot 会在重启时改为直接用你的账号运行命令和工具。"
         warning={{
           title: '关闭前请确认你了解这些风险',
@@ -305,7 +315,7 @@ export function ExecutionProtectionCard() {
           note: '重新开启沙盒无法撤销已经发生的影响。继续时需要在本机完成系统身份确认。',
         }}
         cancelText="保持开启（推荐）" confirmText="了解风险，关闭沙盒" confirmVariant="danger"
-        onCancel={() => setConfirmDisable(false)} onConfirm={() => void savePolicy('disabled')} />
+        onCancel={() => setConfirmScope(undefined)} onConfirm={() => void savePolicy('disabled')} />
     </Card>
   )
 }
