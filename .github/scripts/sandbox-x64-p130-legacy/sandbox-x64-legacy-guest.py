@@ -2,6 +2,7 @@
 """Disposable native KVM only. Real published preview -> protected system conversion."""
 import concurrent.futures
 import errno
+import functools
 import hashlib
 import json
 import os
@@ -187,19 +188,42 @@ def owner(name, *args):
     require(name in ACCOUNTS and pwd.getpwnam(name).pw_uid == ACCOUNTS[name], 'original fixture owner')
     return ['/usr/bin/sudo', '-n', '-H', '-u', name, '--', *map(str,args)]
 
-def dialog(proc, master, expected, seconds):
+class TerminalEnded(RuntimeError):
+    def __init__(self, proc, ending):
+        super().__init__('official command closed its terminal before confirmation')
+        self.ending = ending
+        try:
+            self.exit = proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.exit = None
+
+def read_terminal(master, size):
+    try:
+        data = os.read(master, size)
+        return data, 'eof' if not data else None
+    except OSError as exc:
+        if exc.errno != errno.EIO: raise
+        return b'', 'pty_eio'
+
+def dialog(proc, master, expected, seconds, transcript=None):
     """Match prompts in order with fragmentation; secret inputs never enter serial evidence."""
     until = time.monotonic() + seconds
     size = 0
     pending = b''
     for prompt, reply in expected:
         while prompt not in pending:
-            require(time.monotonic() < until and proc.poll() is None, 'official interactive prompt expired')
+            require(time.monotonic() < until, 'official interactive prompt expired')
             if not select.select([master], [], [], .5)[0]:
+                if proc.poll() is not None:
+                    raise TerminalEnded(proc, 'process_exit')
                 continue
-            block = os.read(master, 16384)
+            block, ending = read_terminal(master, 16384)
+            if ending:
+                raise TerminalEnded(proc, ending)
             size += len(block)
-            require(bool(block) and size <= 4 * 1024**2, 'unexpected terminal length')
+            require(size <= 4 * 1024**2, 'unexpected terminal length')
+            if transcript is not None:
+                transcript.write(block)
             pending = (pending[-max(4096,len(prompt)):] + block)
         pending = pending.split(prompt, 1)[1]
         if reply is not None:
@@ -209,26 +233,35 @@ def start_pty(args):
     master, slave = pty.openpty()
     try:
         proc = subprocess.Popen(list(map(str, args)), cwd='/', env=ENV, stdin=slave, stdout=slave, stderr=slave,
-                                close_fds=True, umask=0o022)
+                                close_fds=True, umask=0o022, preexec_fn=functools.partial(os.login_tty, 0))
         return proc, master
     finally:
         os.close(slave)
 
-def finish_pty(proc, master, seconds):
+def finish_pty(proc, master, seconds, transcript=None):
     until = time.monotonic() + seconds
-    while proc.poll() is None and time.monotonic() < until:
-        if select.select([master], [], [], .25)[0]:
-            try:
-                if not os.read(master, 65536): break
-            except OSError as exc:
-                if exc.errno != errno.EIO: raise
-                break
+    while time.monotonic() < until:
+        exited = proc.poll() is not None
+        if select.select([master], [], [], 0 if exited else .25)[0]:
+            block, ending = read_terminal(master, 65536)
+            if ending: break
+            if transcript is not None:
+                require(transcript.tell() + len(block) <= 4 * 1024**2, 'unexpected conversion terminal length')
+                transcript.write(block)
+        elif exited: break
     return proc.wait(timeout=2)
 
 def status_owner(name, off):
     command = owner(name, '/usr/bin/env', 'CRABOT_PORT_OFFSET=' + str(off), PUBLIC, 'status', '--json')
     raw = run(*command)
     return json.loads(raw[raw.index('{'):])
+
+def original_ready(status):
+    modules = status.get('modules')
+    if status.get('running') is not True or not isinstance(modules, list): return False
+    running = {module.get('module_id', module.get('id')) for module in modules
+               if isinstance(module, dict) and module.get('status') == 'running'}
+    return {'admin-web', 'crabot-agent', 'memory-default'} <= running
 
 def old_pair():
     bindings = {}
@@ -249,7 +282,7 @@ def old_pair():
         try:
             dialog(proc, master, [(b'Set admin password: ', password), (b'Confirm password: ', password),
                                   (b'Password saved.', None)], 150)
-            wait(lambda: status_owner(name, off)['running'], 'official old foreground startup', 120)
+            wait(lambda: original_ready(status_owner(name, off)), 'original admin, agent and memory startup', 180)
             run(*args, 'stop', timeout=75)
             require(finish_pty(proc, master, 35) == 0, 'old foreground did not retire normally')
         finally:
@@ -258,7 +291,7 @@ def old_pair():
         bindings[name] = {'uid': uid, 'data_dir': str(data), 'port_offset': off}
     require(len({v['port_offset'] for v in bindings.values()}) == 2, 'distinct legacy ports')
     run(*owner(A, '/usr/bin/env', 'CRABOT_PORT_OFFSET=' + str(bindings[A]['port_offset']), PUBLIC, 'start', '-d'), timeout=150)
-    wait(lambda: status_owner(A, bindings[A]['port_offset'])['running'], 'old A official startup')
+    wait(lambda: original_ready(status_owner(A, bindings[A]['port_offset'])), 'old A original modules', 180)
     require(status_owner(B, bindings[B]['port_offset'])['running'] is False, 'old B remained stopped')
     save('old-registered-pair', {'bindings': bindings, 'running': [A], 'stopped': [B], 'external_worker_exercised': False})
     return bindings
@@ -333,8 +366,11 @@ def first(case):
     STEP = 'official_conversion_installer_prompt'
     proc, master = start_pty(['/usr/bin/bash', candidate / 'install.sh', '--system', '--install-dir=' + str(OLD)])
     try:
-        dialog(proc, master, [(YES, b'y')], 420)
-        result = finish_pty(proc, master, 420)
+        # The administrator transcript contains the conversion command only, never the employees' password dialogs.
+        with (HERE / 'administrator-conversion.log').open('xb') as transcript:
+            dialog(proc, master, [(YES, b'y')], 420, transcript)
+            STEP = 'official_conversion_after_confirmation'
+            result = finish_pty(proc, master, 420, transcript)
     finally:
         os.close(master)
     require(result != 0, 'old conversion unexpectedly completed on original boot')
@@ -470,15 +506,34 @@ def main():
                             summary[public] = value
             except (OSError, KeyError, ValueError):
                 pass
+        if STEP in ('official_conversion_installer_prompt','official_conversion_after_confirmation'):
+            summary['installed_candidate_selected'] = (NEW / 'current-core').is_file() and (NEW / 'current-core').read_text().strip() == SEAL
+            summary['maintenance_record_present'] = path.is_file()
+        if isinstance(exc, TerminalEnded):
+            summary['terminal_ending'] = exc.ending
+            if exc.exit is not None: summary['exit'] = exc.exit
         known = {'missing_shared_node': 'system-level Node not found', 'missing_shared_uv':'system-level uv not found',
                  'old_python_dependencies': 'Preparing Python', 'tls': 'SSL certificate', 'network_dns':'Could not resolve host',
-                 'network_timeout':'timed out', 'network_http_403':'403', 'network_http_404':'404', 'disk_full':'No space left',
+                 'network_timeout':'timed out', 'network_http_403':'returned error: 403', 'network_http_404':'returned error: 404', 'disk_full':'No space left',
                  'uv_versions':'System uv cannot prepare', 'integrity':'checksum mismatch', 'released_asset_check':'Verifying checksum',
                  'applying_old_payload':'Installing verified package', 'legacy_memory_setup':'Setting up Python environment',
-                 'legacy_registration':'Creating /etc/crabot/ skeleton'}
+                 'legacy_registration':'Creating /etc/crabot/ skeleton',
+                 'candidate_install_entered':'正在校验和安装内置环境', 'legacy_code_verified':'正在准备完整新版',
+                 'old_pair_observed':'按本人备份实际迁移的配置', 'confirmation_offered':'确认转换并维护重启原运行实例',
+                 'interactive_terminal_required':'请在交互终端重新运行安装器', 'legacy_code_unsupported':'共享代码',
+                 'candidate_identity':'完整性校验', 'legacy_command':'共享命令', 'unknown_owner_effect':'该用户操作失败或结果未知',
+                 'legacy_ipc':'预览版原', 'legacy_directory':'旧实例目录身份', 'legacy_runtime':'实际目录、端口或来源',
+                 'legacy_hints':'旧端口注册表', 'legacy_plan':'旧共享预检', 'legacy_owner':'旧实例清单或账号来源',
+                 'platform_preflight':'阶段=preflight', 'platform_namespace':'宿主挂载 namespace',
+                 'platform_reserve':'资源预留', 'path_denied':'EACCES', 'missing_input':'ENOENT'}
         clues = set()
         # The local disk may contain a password; only fixed classifier keys cross the serial boundary.
-        for filename in ('published-install.log','same-boot-continue.log','new-boot-continue.log'):
+        relevant_logs = {'install_exact_published_old_release':'published-install.log',
+                         'official_conversion_installer_prompt':'administrator-conversion.log',
+                         'official_conversion_after_confirmation':'administrator-conversion.log',
+                         'explicit_original_boot_continue_denied':'same-boot-continue.log',
+                         'new_boot_original_job_continue':'new-boot-continue.log'}
+        for filename in [relevant_logs[STEP]] if STEP in relevant_logs else []:
             file = HERE / filename
             if file.is_file() and not file.is_symlink():
                 with file.open('rb') as log:

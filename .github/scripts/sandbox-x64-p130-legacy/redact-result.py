@@ -10,11 +10,14 @@ MAX_SERIAL = 16 * 1024**2
 STEPS = [('fixed-inputs','published-legacy-installed','old-registered-pair','before-reboot'),
          ('original-conversion-resumed','converted-selection','converted-real-git','converted-work-reuse','complete')]
 FAILURES = {'preflight','prepare_qualified_candidate','install_exact_published_old_release','old_instances_and_local_passwords',
-            'official_conversion_installer_prompt','explicit_original_boot_continue_denied','new_boot_original_job_continue',
+            'official_conversion_installer_prompt','official_conversion_after_confirmation','explicit_original_boot_continue_denied','new_boot_original_job_continue',
             'two_imported_owners_real_git_and_reuse'}
 CLUES = {'missing_shared_node','missing_shared_uv','old_python_dependencies','tls','network_dns','network_timeout',
          'network_http_403','network_http_404','disk_full','uv_versions','integrity','released_asset_check',
-         'applying_old_payload','legacy_memory_setup','legacy_registration'}
+         'applying_old_payload','legacy_memory_setup','legacy_registration','candidate_install_entered','legacy_code_verified',
+         'old_pair_observed','confirmation_offered','interactive_terminal_required','legacy_code_unsupported','candidate_identity',
+         'legacy_command','unknown_owner_effect','legacy_ipc','legacy_directory','legacy_runtime','legacy_hints','legacy_plan',
+         'legacy_owner','platform_preflight','platform_namespace','platform_reserve','path_denied','missing_input'}
 SOURCE='6c2cea5028000d4f2ed288dadd1219d4516b230f'
 SEAL='93f4478ccc9e841f25f98bbd8aa6f5a3e7c98467826f499e9026704dad701948'
 NEW_SHA='9bded24eb533df7f292841ebd141d718e22848d6fefc6b823d49fae03e011b89'
@@ -35,7 +38,11 @@ def safe_failure(value):
     for key in ('type','job_phase','job_stage'):
         if matches(value.get(key),r'[a-zA-Z_][A-Za-z0-9_]{0,79}'): done[key]=value[key]
     if matches(value.get('code'),r'CRABOT_[A-Z0-9_]{1,75}'):done['code']=value['code']
-    if type(value.get('exit')) is int: done['exit']=value['exit']
+    for key in ('installed_candidate_selected','maintenance_record_present'):
+        if type(value.get(key)) is bool: done[key]=value[key]
+    if value.get('terminal_ending') in ('pty_eio','eof','process_exit'):
+        done['terminal_ending']=value['terminal_ending']
+    if type(value.get('exit')) is int and -255 <= value['exit'] <= 255: done['exit']=value['exit']
     if isinstance(value.get('clues'),list): done['clues']=sorted(CLUES.intersection(value['clues']))
     return done
 

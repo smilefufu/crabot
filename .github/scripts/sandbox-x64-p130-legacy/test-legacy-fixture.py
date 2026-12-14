@@ -5,6 +5,8 @@ import copy
 import hashlib
 import importlib.util
 import json
+import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -118,6 +120,50 @@ class Acceptance(unittest.TestCase):
     def test_original_and_target_inputs_are_identical_in_host_and_guest(self):
         self.assertEqual((P.OLD_SIZE,P.OLD_SHA,P.INSTALLER_SHA,P.SOURCE,P.SEAL,P.NEW_SHA),
                          (G.OLD_SIZE,G.OLD_SHA,G.OLD_INSTALLER,G.SOURCE,G.SEAL,G.NEW_SHA))
+class OriginalTerminal(unittest.TestCase):
+    def test_original_core_must_have_initialized_all_original_modules(self):
+        modules = [{'id': name, 'status':'running'} for name in ('admin-web','crabot-agent','memory-default')]
+        self.assertTrue(G.original_ready({'running':True,'modules':modules}))
+        self.assertFalse(G.original_ready({'running':True,'modules':modules[:2]}))
+        self.assertFalse(G.original_ready({'running':True,'modules':None}))
+        modules[0] = {'module_id':'admin-web','status':'starting'}
+        self.assertFalse(G.original_ready({'running':True,'modules':modules}))
+
+    def test_normal_owner_confirmation_has_a_real_controlling_terminal(self):
+        command = ('import os,sys; t=os.open("/dev/tty",os.O_RDWR); '
+                   'os.write(t, b"confirm? "); answer=os.read(t, 64); '
+                   'sys.exit(0 if answer.strip()==b"yes" else 1)')
+        proc, master = G.start_pty([sys.executable, '-I', '-B', '-c', command])
+        try:
+            G.dialog(proc, master, [(b'confirm? ', b'yes')], 5)
+            self.assertEqual(G.finish_pty(proc, master, 3), 0)
+        finally:
+            os.close(master)
+            if proc.poll() is None: proc.kill()
+            proc.wait(timeout=3)
+
+    def test_preconfirmation_exit_keeps_only_fixed_public_facts(self):
+        command = 'import sys; print("private-fixture-value", flush=True); sys.exit(17)'
+        proc, master = G.start_pty([sys.executable, '-I', '-B', '-c', command])
+        try:
+            with tempfile.TemporaryFile() as private:
+                with self.assertRaises(G.TerminalEnded) as caught:
+                    G.dialog(proc, master, [(b'never offered', b'yes')], 5, private)
+                private.seek(0)
+                self.assertIn(b'private-fixture-value', private.read())
+            error = caught.exception
+            result=R.safe_failure({'step':'official_conversion_installer_prompt', 'exit':error.exit,
+                  'terminal_ending':error.ending, 'clues':['legacy_directory','private-fixture-value'],
+                  'stdout':'private-fixture-value'})
+            self.assertEqual(result['exit'],17)
+            self.assertIn(result['terminal_ending'],('pty_eio','eof','process_exit'))
+            self.assertEqual(result['clues'],['legacy_directory'])
+            self.assertNotIn('private-fixture-value',json.dumps(result))
+        finally:
+            os.close(master)
+            if proc.poll() is None: proc.kill()
+            proc.wait(timeout=3)
+
 class PublicReceipt(unittest.TestCase):
     def facts(self):
         a,b='cqp100-a','cqp100-b'
