@@ -46,11 +46,12 @@ test('the same-owner readback follows only the original registered process gener
     child.send('start')
     const [message] = await ready
     assert.equal(message, 'ready')
-    assert.deepEqual(await readLocalUserSandboxStatus(dataDir, record.generation), off)
-    assert.equal(await readLocalUserSandboxStatus(dataDir, 'not-the-original-generation'), null)
+    assert.deepEqual(await readLocalUserSandboxStatus(dataDir, record.generation, release), off)
+    assert.equal(await readLocalUserSandboxStatus(dataDir, record.generation, join(release, 'scripts')), null)
+    assert.equal(await readLocalUserSandboxStatus(dataDir, 'not-the-original-generation', release), null)
     child.disconnect()
     assert.deepEqual(await exited, [0, null])
-    assert.equal(await readLocalUserSandboxStatus(dataDir, record.generation), null)
+    assert.equal(await readLocalUserSandboxStatus(dataDir, record.generation, release), null)
   } finally {
     if (child.connected) child.disconnect()
     if (child.exitCode === null && child.signalCode === null) child.kill()

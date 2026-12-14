@@ -1,22 +1,27 @@
+import { realpathSync } from 'node:fs'
 import { inspectInstance, identity } from './instance-runtime.mjs'
 import cliLocation from './cli-location.cjs'
 
 /** Display-only observation of the originally selected runtime. No HTTP or historical fallback. */
-export async function readLocalUserSandboxStatus(dataDir, expectedGeneration) {
+export async function readLocalUserSandboxStatus(dataDir, expectedGeneration, coreRoot) {
   let connection
   try {
-    if (!expectedGeneration) return null
+    if (!expectedGeneration || !coreRoot) return null
+    // On managed Linux, the CLI and desktop both use the Core copy selected by Root.
+    const personal = process.platform === 'linux'
+      ? await (await import('./linux-user-lifecycle.mjs')).installedLinuxUserLifecycle(coreRoot, dataDir) : null
+    const expectedRoot = personal ? personal.protectedRoot : realpathSync(coreRoot)
     const current = inspectInstance(dataDir)
     const original = current.record
     if (current.state !== 'running' || original.control_transport !== 'pipe' || !original.mm
-      || original.generation !== expectedGeneration) return null
+      || original.generation !== expectedGeneration || original.install_root !== expectedRoot) return null
     const { default: control } = await import('./runtime-control.cjs')
     connection = await control.openRuntimeControl(dataDir, { expectedGeneration, expectedServer: original.mm })
     const result = await connection.call({ target: original.mm_port, source: 'local-sandbox-status',
       method: 'get_local_user_sandbox_status', params: {} }, { timeoutMs: 1500 })
     const { isExecutionProtectionStatus } = await import('../../crabot-shared/dist/execution-protection-status.js')
     const latest = inspectInstance(dataDir)
-    if (latest.state !== 'running' || latest.record.generation !== expectedGeneration
+    if (latest.state !== 'running' || latest.record.generation !== expectedGeneration || latest.record.install_root !== expectedRoot
       || !identity.sameProcess(original.mm, latest.record.mm)) return null
     return isExecutionProtectionStatus(result) && result.deployment_mode === 'user' ? result : null
   } catch { return null }
@@ -42,7 +47,7 @@ export async function describeInstalledUserSandbox(root, dataDir, expectedGenera
     }
   } catch { return undefined }
   if (scope !== 'user' && scope !== 'desktop') return undefined
-  return userSandboxStatusMessage(await readLocalUserSandboxStatus(dataDir, expectedGeneration))
+  return userSandboxStatusMessage(await readLocalUserSandboxStatus(dataDir, expectedGeneration, root))
 }
 
 const protectedStateMessage = {

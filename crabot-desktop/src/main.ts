@@ -594,7 +594,7 @@ async function boot() {
       || sandboxObservation?.generation === state.generation) return
     sandboxReading = state
     void loadCore('scripts/lib/user-sandbox-readback.mjs').then(({ readLocalUserSandboxStatus }) =>
-      readLocalUserSandboxStatus(dataRoot, state.generation)).then(status => {
+      readLocalUserSandboxStatus(dataRoot, state.generation, coreRoot)).then(status => {
       if (!status || quitting || controller?.host.snapshot() !== state) return
       sandboxObservation = { generation: state.generation, disabled: status.user_sandbox.running_policy === 'disabled' }
       updateMenus()

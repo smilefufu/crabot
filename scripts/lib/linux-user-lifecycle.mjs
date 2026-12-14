@@ -172,5 +172,5 @@ export async function linuxUserLifecycle(root, dataDir) {
     }
   }
 
-  return { current, start, stop, lock, foreground }
+  return { current, start, stop, lock, foreground, protectedRoot }
 }

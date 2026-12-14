@@ -83,6 +83,15 @@ async function fixture(t) {
   })
   const { linuxUserLifecycle } = await import(pathToFileURL(join(lib, 'linux-user-lifecycle.mjs')))
   state.open = () => linuxUserLifecycle(source, data)
+  state.prepareReadback = async () => {
+    copyFileSync(new URL('../user-sandbox-readback.mjs', import.meta.url), join(lib, 'user-sandbox-readback.mjs'))
+    mkdirSync(join(dir, 'crabot-shared/dist'), { recursive: true })
+    write('../../crabot-shared/dist/execution-protection-status.js', 'export const isExecutionProtectionStatus=()=>true')
+    write('runtime-control.cjs', `module.exports={openRuntimeControl:async()=>({
+      call:async()=>{f.reads++;f.duringRead?.();return {deployment_mode:'user'}},close(){} })}`)
+    const { readLocalUserSandboxStatus } = await import(pathToFileURL(join(lib, 'user-sandbox-readback.mjs')))
+    return () => readLocalUserSandboxStatus(data, record.generation, source)
+  }
   state.desktop = async () => {
     const desktop = join(dir, 'scripts/desktop')
     mkdirSync(desktop)
@@ -102,6 +111,26 @@ async function fixture(t) {
   }
   return state
 }
+
+test('the sandbox indicator follows the selected Root copy only, without an extra service request', async t => {
+  const f = await fixture(t)
+  await f.desktop()
+  const read = await f.prepareReadback()
+  const calls = f.calls.length
+  f.reads = 0
+  assert.deepEqual(await read(), { deployment_mode: 'user' })
+  f.record.install_root = f.source
+  assert.equal(await read(), null)
+  f.record.install_root = f.core
+  f.selected = 'a'.repeat(64)
+  assert.equal(await read(), null)
+  assert.equal(f.reads, 1)
+  f.selected = f.id
+  f.duringRead = () => { f.record = { ...f.record, install_root: f.source } }
+  assert.equal(await read(), null)
+  assert.equal(f.reads, 2)
+  assert.equal(f.calls.length, calls)
+})
 
 test('personal start waits for the real MM and web and stops only the acknowledged startup', async t => {
   const f = await fixture(t), client = await f.open()
