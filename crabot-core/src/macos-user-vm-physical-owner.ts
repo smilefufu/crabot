@@ -54,6 +54,7 @@ export const macVmRegistration = 'macos-vm-installation.json'
 export const macVmFacility = 'macos-user-vm'
 export const macVmRecord = 'vm-owner.json'
 export const macVmWriter = 'writer'
+export { native as macVmNative, pinned as checkMacVmPath, uid as macVmUid }
 type PhysicalProfile = Pick<MacUserVmOriginalIntent, 'vm_id' | 'kernel_sha256' | 'initrd_sha256' | 'cpu_count' | 'memory_bytes'>
 
 /** One live OS writer. The file class checks the current UID, fixed private record, parent chain and durable replacement. */
