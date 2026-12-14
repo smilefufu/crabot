@@ -22,6 +22,7 @@ export interface SendReceive {
 
 export interface SendResult {
   message_id: string
+  thread_id?: string
   create_time: string
 }
 
@@ -246,12 +247,13 @@ export class FeishuClient {
     return this.normalizeSendResp(resp)
   }
 
-  private normalizeSendResp(resp: { code?: number; msg?: string; data?: { message_id?: string; create_time?: string } }): SendResult {
+  private normalizeSendResp(resp: { code?: number; msg?: string; data?: { message_id?: string; thread_id?: string; create_time?: string } }): SendResult {
     if (resp.code && resp.code !== 0) {
       throw new FeishuClientError({ code: 'CHANNEL_SEND_FAILED', message: resp.msg ?? `send failed (code=${resp.code})` })
     }
     return {
       message_id: resp.data?.message_id ?? '',
+      ...(typeof resp.data?.thread_id === 'string' && resp.data.thread_id ? { thread_id: resp.data.thread_id } : {}),
       create_time: resp.data?.create_time ?? new Date().toISOString(),
     }
   }
@@ -376,7 +378,7 @@ export class FeishuClient {
   }
 
   /** 历史消息查询：im.v1.message.list */
-  async listMessages(params: { container_id_type: 'chat'; container_id: string; start_time?: string; end_time?: string; page_size?: number; page_token?: string; sort_type?: 'ByCreateTimeAsc' | 'ByCreateTimeDesc' }): Promise<{ items: Array<Record<string, unknown>>; page_token?: string; has_more: boolean }> {
+  async listMessages(params: { container_id_type: 'chat' | 'thread'; container_id: string; start_time?: string; end_time?: string; page_size?: number; page_token?: string; sort_type?: 'ByCreateTimeAsc' | 'ByCreateTimeDesc' }): Promise<{ items: Array<Record<string, unknown>>; page_token?: string; has_more: boolean }> {
     // The SDK accepts query fields at runtime, but its types predate original-card reads.
     const query = {
       container_id_type: params.container_id_type,

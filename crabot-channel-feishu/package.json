@@ -1,6 +1,6 @@
 {
   "name": "crabot-channel-feishu",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Crabot Channel module for Feishu / Lark via long-lived event subscription",
   "main": "dist/main.js",
   "scripts": {

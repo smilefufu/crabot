@@ -82,7 +82,7 @@ function createSocketLogger() {
 const SAFE_ERROR_CODE_RE = /^(?:[A-Z][A-Z0-9_]+|slack_[a-z_]+)$/
 const READ_ONLY_API_METHODS = new Set([
   'auth.test', 'bots.info', 'conversations.history', 'conversations.info',
-  'conversations.list', 'conversations.members', 'files.info', 'users.info', 'users.list',
+  'conversations.list', 'conversations.members', 'conversations.replies', 'files.info', 'users.info', 'users.list',
 ])
 
 export function extractNetworkErrorCode(error: unknown): string | undefined {
@@ -339,7 +339,7 @@ export class SlackClient implements SlackApi {
   }
 
   async call(method: string, args: Record<string, unknown> = {}): Promise<SlackResult> {
-    const client = method === 'conversations.history' ? this.historyWeb : this.web
+    const client = method === 'conversations.history' || method === 'conversations.replies' ? this.historyWeb : this.web
     try { return await client.apiCall(method, args) as SlackResult }
     catch (error) {
       let fallback = 'SERVICE_UNAVAILABLE'
