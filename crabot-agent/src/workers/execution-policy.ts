@@ -3,12 +3,15 @@ import path from 'node:path'
 import { realpathSync } from 'node:fs'
 import type { ResolvedPermissions } from '../types.js'
 import type { WorkerImplId } from './types.js'
-import { assertHostExecutionAllowed, requiresManagedSystemExecution } from '../engine/execution-protection.js'
+import { assertHostExecutionAllowed, installedPersonalExecutionPlatform, requiresManagedSystemExecution } from '../engine/execution-protection.js'
 
 export function externalExecutionRestriction(impl: WorkerImplId): string | undefined {
   if (impl === 'builtin') return
   try {
     if (requiresManagedSystemExecution()) return '本版本 system mode 只支持内置 Worker，不提供外部执行器。'
+    const platform = installedPersonalExecutionPlatform()
+    if (platform === 'darwin') return '当前 macOS 安装无法对外部 Worker 及全部子进程共同限制 CPU、内存和进程数。请使用内置 Worker。'
+    if (platform) return '此安装尚未核实外部 Worker 及全部子进程的资源限额、退出回收与执行器自身沙盒。请使用内置 Worker。'
   } catch { return '部署模式无法核验，外部 Worker 暂不可用。' }
 }
 

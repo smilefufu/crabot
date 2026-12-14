@@ -9,7 +9,7 @@ function requiresManagedSystemExecution(installation) {
 }
 
 /** The caller supplies its own installed program root, never a tool or configuration path. */
-function assertHostExecutionAllowed(coreRoot) {
+function selectedHostInstallation(coreRoot) {
   const installation = assertSelectedCli(coreRoot)
   const sealed = (path.basename(path.dirname(coreRoot)) === 'releases' && /^[a-f0-9]{64}$/.test(path.basename(coreRoot)))
     || fs.existsSync(path.join(coreRoot, 'core-release.json')) || fs.existsSync(path.join(coreRoot, 'core-files.json'))
@@ -18,6 +18,11 @@ function assertHostExecutionAllowed(coreRoot) {
       code: 'CRABOT_EXECUTION_UNAVAILABLE',
     })
   }
+  return installation
 }
 
-module.exports = { assertHostExecutionAllowed, requiresManagedSystemExecution }
+function assertHostExecutionAllowed(coreRoot) {
+  selectedHostInstallation(coreRoot)
+}
+
+module.exports = { assertHostExecutionAllowed, requiresManagedSystemExecution, selectedHostInstallation }

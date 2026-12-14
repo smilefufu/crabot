@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { assertHostExecutionAllowed } from '../system-host-execution.cjs'
+import { assertHostExecutionAllowed, selectedHostInstallation } from '../system-host-execution.cjs'
 
 const coreId = 'a'.repeat(64)
 
@@ -41,4 +41,14 @@ test('a sealed program without a current verified installation cannot use the ho
   assert.throws(() => assertHostExecutionAllowed(source.root), { code: 'CRABOT_EXECUTION_UNAVAILABLE' })
   await select(source, 'user', 'c'.repeat(64))
   assert.throws(() => assertHostExecutionAllowed(source.root), { code: 'CRABOT_CLI_INSTALLATION' })
+})
+
+test('personal external worker admission distinguishes the selected installation from source and unverified releases', async t => {
+  const source = await fixture(t)
+  assert.equal(selectedHostInstallation(source.directory), null)
+  assert.throws(() => selectedHostInstallation(source.root), { code: 'CRABOT_EXECUTION_UNAVAILABLE' })
+  await select(source, 'user')
+  assert.equal(selectedHostInstallation(source.root)?.scope, 'user')
+  await select(source, 'user', 'c'.repeat(64))
+  assert.throws(() => selectedHostInstallation(source.root), { code: 'CRABOT_CLI_INSTALLATION' })
 })
