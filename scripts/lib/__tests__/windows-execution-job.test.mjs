@@ -88,30 +88,62 @@ test('protected Windows work keeps a detached descendant and cancels only the or
   assert.equal(other.instance_active_processes,1)
 })
 
-test('protected Windows process limit covers sibling jobs and is reusable only after the first tree exits',windows,async t=>{
-  const {directory,prepare,reserve}=await environment(t,2)
-  const marker=join(directory,'must-not-run.txt')
-  const denied = reserve()
-  const root = "require('node:child_process').spawn(process.execPath,['-e','setTimeout(()=>{},18000)'],{stdio:'ignore',windowsHide:true})"
-  const first=prepare(process.execPath,['-e',root])
-  native.resumeWindowsExecutionWork(first)
-  await until(() => native.observeWindowsExecutionWork(first).active_processes === 2)
-  assert.equal(native.observeWindowsExecutionWork(first).instance_active_processes, 2)
-  assert.throws(() => reserve(), { code: 'CAPACITY_WAIT' })
-  assert.throws(() => native.prepareWindowsExecutionWork(denied, process.execPath,
-    ['-e', "require('node:fs').writeFileSync(process.argv[1],'unadmitted')", marker], directory, []))
-  assert.throws(() => native.resumeWindowsExecutionWork(denied))
-  native.terminateWindowsExecutionWork(denied)
-  await until(() => native.observeWindowsExecutionWork(denied).state === 'stopped')
-  assert.equal(native.observeWindowsExecutionWork(denied).active_processes, 0)
-  assert.equal(native.observeWindowsExecutionWork(first).state, 'running')
-  await assert.rejects(readFile(marker),{code:'ENOENT'})
-  native.terminateWindowsExecutionWork(first)
-  await until(()=>native.observeWindowsExecutionWork(first).state==='stopped')
-  const second=prepare(process.execPath,['-e',"require('node:fs').writeFileSync(process.argv[1],'new work')",marker])
-  native.resumeWindowsExecutionWork(second)
-  await until(()=>native.observeWindowsExecutionWork(second).state==='stopped')
-  assert.equal(await readFile(marker,'utf8'),'new work')
+test('protected Windows process limit covers sibling jobs and is reusable only after the first tree exits', windows, async t => {
+  const limited = await environment(t, 2)
+  // Its cleanup runs last, after both scopes release work in this directory.
+  const control = await environment(t, 3)
+  const directory = control.directory
+  const marker = join(directory, 'third-process.txt')
+  const pair = ['-e', "require('node:child_process').spawn(process.execPath,['-e','setTimeout(()=>{},18000)'],{stdio:'ignore',windowsHide:true})"]
+  const probe = ['-e', "require('node:fs').writeFileSync(process.argv[1],'bounded third process',{flag:'wx'});process.exit(37)", marker]
+  const prepare = (work, args) => native.prepareWindowsExecutionWork(work, process.execPath, args, directory, [])
+  async function runProbe(work) {
+    native.resumeWindowsExecutionWork(work)
+    await until(() => native.observeWindowsExecutionWork(work).state === 'stopped')
+    assert.equal(native.observeWindowsExecutionWork(work).exit_code, 37)
+    assert.equal(await readFile(marker, 'utf8'), 'bounded third process')
+  }
+
+  for (const [budget, owner] of [[3, control], [2, limited]]) {
+    // Reserving before saturation lets the third prepare reach CreateProcessW.
+    const extra = owner.reserve()
+    const original = owner.reserve()
+    prepare(original, pair)
+    native.resumeWindowsExecutionWork(original)
+    await until(() => native.observeWindowsExecutionWork(original).active_processes === 2)
+    const active = native.observeWindowsExecutionWork(original)
+    assert.deepEqual([active.memory_bytes, active.cpu_rate, active.pids, active.instance_active_processes], [memory, 1250, budget, 2])
+
+    if (budget === 3) {
+      prepare(extra, probe)
+      const third = native.observeWindowsExecutionWork(extra)
+      assert.deepEqual([third.state, third.active_processes, third.instance_active_processes], ['prepared', 1, 3])
+      await runProbe(extra)
+      await rm(marker)
+    } else {
+      assert.throws(() => owner.reserve(), { code: 'CAPACITY_WAIT' })
+      assert.throws(() => prepare(extra, probe), {
+        code: 'CRABOT_WINDOWS_EXECUTION_JOB', message: 'Prepare suspended Windows work (Windows 1816)',
+      })
+      assert.throws(() => native.resumeWindowsExecutionWork(extra))
+      native.terminateWindowsExecutionWork(extra)
+      await until(() => native.observeWindowsExecutionWork(extra).state === 'stopped')
+      assert.equal(native.observeWindowsExecutionWork(extra).active_processes, 0)
+      await assert.rejects(readFile(marker), { code: 'ENOENT' })
+    }
+
+    const survivor = native.observeWindowsExecutionWork(original)
+    assert.deepEqual([survivor.state, survivor.active_processes, survivor.instance_active_processes], ['running', 2, 2])
+    native.terminateWindowsExecutionWork(original)
+    await until(() => native.observeWindowsExecutionWork(original).state === 'stopped')
+    assert.equal(native.observeWindowsExecutionWork(original).instance_active_processes, 0)
+  }
+
+  const reused = limited.reserve()
+  prepare(reused, probe)
+  await runProbe(reused)
+  assert.equal(native.observeWindowsExecutionWork(reused).instance_active_processes, 0)
+  t.diagnostic('same third process exited 37 at limit 3, got Win32 quota error 1816 at limit 2, exited 37 after both original processes stopped')
 })
 
 test('losing the original Windows execution owner ends its remaining descendant and preserves another owner', windows, async t => {
