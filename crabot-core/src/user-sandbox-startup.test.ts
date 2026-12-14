@@ -110,3 +110,42 @@ it('keeps a selected Windows installation unavailable and reports the original b
     windows.unpreparedWindowsExecutionReasons = original
   }
 })
+
+it('keeps protected work unavailable when the selected Windows x64 Core contains the verified MXC but lacks G3 qualification', async () => {
+  const { root, core } = installation('user')
+  const { stageWindowsMxcPayload } = require('../../scripts/desktop/windows-mxc-payload.mjs')
+  const { writeCoreRelease, verifyCoreRelease } = require('../../scripts/lib/core-release.mjs')
+  await stageWindowsMxcPayload(path.resolve(__dirname, '../..'), core)
+  fs.unlinkSync(path.join(core, 'core-release.json'))
+  for (const file of ['package.json', 'product-runtime.json']) {
+    fs.writeFileSync(path.join(core, file), JSON.stringify({ version: '1.2.3' }))
+  }
+  const release = { schema_version: 1, version: '1.2.3', platform: 'win32', arch: 'x64', commit: 'a'.repeat(40), source_dirty: false }
+  await writeCoreRelease(core, release)
+  const id = (await verifyCoreRelease(core, release)).inventory_sha256
+  const selected = path.join(root, 'releases', id)
+  fs.renameSync(core, selected)
+  fs.writeFileSync(path.join(root, 'current-core'), id + '\n')
+
+  const windows = require('../../scripts/lib/windows-execution-owner.cjs')
+  const original = windows.unpreparedWindowsExecutionReasons
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+  const arch = Object.getOwnPropertyDescriptor(process, 'arch')!
+  const emptyScope = {}
+  try {
+    Object.defineProperty(process, 'platform', { value: 'win32' })
+    Object.defineProperty(process, 'arch', { value: 'x64' })
+    windows.unpreparedWindowsExecutionReasons = () => original(() => ({
+      isWindowsExecutionStandardUser: () => true,
+      createWindowsExecutionScope: () => emptyScope,
+      closeWindowsExecutionScope: (scope: object) => expect(scope).toBe(emptyScope),
+    }))
+    const gate = unpreparedUserSandbox(selected)!
+    expect(await gate.observe()).toMatchObject({ state: 'not_ready', reason_codes: ['PROFILE_UNQUALIFIED'] })
+    await expect(gate.assertReady()).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
+  } finally {
+    windows.unpreparedWindowsExecutionReasons = original
+    Object.defineProperty(process, 'arch', arch)
+    Object.defineProperty(process, 'platform', platform)
+  }
+})
