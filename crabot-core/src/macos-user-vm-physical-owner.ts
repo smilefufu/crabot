@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { RuntimeRpcError, type WorkerProcessIdentity } from 'crabot-shared'
 import { ExecutionPlatformRecordFile } from './execution-platform-record-file.js'
 import { createMacUserSandboxVmCarrier } from './macos-user-vm-carrier.js'
+import { bindMacUserGuestHost } from './macos-user-guest-session.js'
 import { isMacUserVmOriginalIntent, isMacUserVmOwnerBinding, isMacUserVmOwnerRecord, sameMacVmOriginalFile } from './macos-user-vm-record.js'
 import type { MacUserVmOriginalFile, MacUserVmOriginalIntent, MacUserVmOwnerBinding, MacUserVmOwnerRecord, MacUserSandboxVmTerminalBinding } from './macos-user-vm-types.js'
 
@@ -192,8 +193,19 @@ export class MacUserVmPhysicalOwner {
       },
     })
     this.currentCarrier = carrier
-    return carrier.launch({ ...plan, disk: { device: disk.device, inode: disk.inode, bytes: disk.bytes },
+    const live = await carrier.launch({ ...plan, disk: { device: disk.device, inode: disk.inode, bytes: disk.bytes },
       terminal: { device: terminal.device, inode: terminal.inode } }, fds)
+    let bound = false
+    return { ...live, bindGuestChannels: async () => {
+      if (bound) unavailable()
+      bound = true
+      return bindMacUserGuestHost(live.transport, () => {
+        const prior = currentOriginal(), nativeProcess = prior.original?.native
+        if (prior.physical_outcome !== 'held' || !nativeProcess || !isDeepStrictEqual(nativeProcess, native().inspectProcess(nativeProcess.pid))) unavailable()
+        return { installation_id: this.binding.installation_id, instance_id: this.binding.instance_id,
+          core_generation: original.core_generation, vm_id: original.vm_id }
+      })
+    } }
   }
 
   /** Only the selected carrier's actual new OS child can complete the pre-configure write. */
