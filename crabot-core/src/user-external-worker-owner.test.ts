@@ -176,6 +176,73 @@ describe.skipIf(process.platform === 'win32')('qualified personal external execu
     await expect(f.call(f.register(fresh()))).rejects.toMatchObject({ code: 'FORBIDDEN' })
   })
 
+  it.each([false, true])('settles each revoked in-flight session through the original writer (first exit unknown=%s)', async unresolved => {
+    const f = await fixture(), finishReads = deferred<void>(), finishFirstCheck = deferred<void>()
+    const sessionIds: string[] = []
+    for (let i = 0; i < 3; i++) {
+      const opened = await f.call(f.register(fresh()))
+      if (!('session_id' in opened)) throw new Error('expected a worker session')
+      sessionIds.push(opened.session_id)
+    }
+    const originals = f.persisted()
+    f.native.observe.mockImplementation(async () => {
+      await finishReads.promise
+      return { state: 'exited', terminal: { kind: 'headless_text', text: 'original output' } }
+    })
+    f.host.confirmStopped.mockImplementation(async original => {
+      if (original.presence_id !== originals[0].presence_id) return true
+      await finishFirstCheck.promise
+      return !unresolved
+    })
+    const reads = Promise.allSettled(sessionIds.map(session_id => f.call({ operation: 'observe', session_id })))
+    await vi.waitFor(() => expect(f.native.observe).toHaveBeenCalledTimes(3))
+    f.control.revokeOwner(f.owner)
+    finishReads.resolve()
+    expect((await reads).every(result => result.status === 'rejected')).toBe(true)
+    await vi.waitFor(() => expect(f.native.close).toHaveBeenCalledTimes(3))
+    expect(f.persisted()).toEqual(originals)
+    await vi.waitFor(() => expect(f.host.confirmStopped).toHaveBeenCalledTimes(1))
+    finishFirstCheck.resolve()
+    await vi.waitFor(() => expect(f.persisted()).toEqual(unresolved ? [originals[0]] : []))
+    expect(f.host.confirmStopped.mock.calls.map(([p]) => p.presence_id).sort()).toEqual(
+      originals.map(p => p.presence_id).sort())
+    expect(f.native.close).toHaveBeenCalledTimes(3)
+  })
+
+  it('an explicit close while another original exit check is active still reports unknown and does not repeat the native close', async () => {
+    const f = await fixture(), finish = deferred<void>()
+    const first = await f.call(f.register(fresh())), second = await f.call(f.register(fresh()))
+    if (!('session_id' in first) || !('session_id' in second)) throw new Error('expected two sessions')
+    f.host.confirmStopped.mockImplementationOnce(async () => { await finish.promise;return true }).mockResolvedValue(true)
+    const firstClose = f.call({ operation: 'close', session_id: first.session_id })
+    await vi.waitFor(() => expect(f.host.confirmStopped).toHaveBeenCalledOnce())
+    await expect(f.call({ operation: 'close', session_id: second.session_id })).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' })
+    expect(f.persisted()).toHaveLength(2)
+    finish.resolve()
+    await expect(firstClose).resolves.toEqual({ stopped: true })
+    await expect(f.call({ operation: 'close', session_id: second.session_id })).resolves.toEqual({ stopped: true })
+    expect(f.native.close).toHaveBeenCalledTimes(2)
+    expect(f.persisted()).toEqual([])
+  })
+
+  it('can cancel two concurrent undispatched preparations without holding the writer between synchronous removals', async () => {
+    const f = await fixture(), failBoth = deferred<void>()
+    let checks = 0
+    f.beforeVerify.mockImplementation(async () => {
+      if (++checks <= 2) return
+      await failBoth.promise
+      throw forbid()
+    })
+    const opens = Promise.allSettled([f.call(f.register(fresh())), f.call(f.register(fresh()))])
+    await vi.waitFor(() => expect(f.persisted().map(p => p.phase)).toEqual(['prepared', 'prepared']))
+    failBoth.resolve()
+    const results = await opens
+    expect(results.map(r => r.status === 'rejected' && r.reason.code)).toEqual(['FORBIDDEN', 'FORBIDDEN'])
+    expect(f.persisted()).toEqual([])
+    expect(f.host.confirmStopped).not.toHaveBeenCalled()
+    expect(f.native.close).not.toHaveBeenCalled()
+  })
+
   it('keeps the dispatched presence when a real first-input result is missing', async () => {
     const f = await fixture(), request = fresh()
     request.initial = { kind: 'delivery', delivery_id: randomUUID(), text: 'first real action' }

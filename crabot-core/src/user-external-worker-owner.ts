@@ -58,6 +58,7 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
   private readonly preparing = new Map<AbortController, object>()
   private readonly revoked = new WeakSet<object>()
   private draining = false
+  private pendingRelease?: Promise<void>
 
   constructor(private readonly presences: UserExternalWorkerPresenceOwner,
     private readonly resolveOpen: (request: Open, signal: AbortSignal) => Promise<PersonalExternalWorkerOrigin>) {}
@@ -187,20 +188,34 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
     }
   }
 
+  private async releasePresence(entry: Session): Promise<void> {
+    const previous = this.pendingRelease
+    if (previous && !this.draining && !this.revoked.has(entry.owner)) throw unknown()
+    const release = () => {
+      if (!entry.dispatchAttempted) return this.presences.cancelPrepared(entry.presence.presence_id)
+      return this.presences.settleExited(entry.presence.presence_id, new AbortController().signal)
+    }
+    // Revoked sessions have no caller left to retry a busy writer. Each of the three can check its own receipt.
+    const pending = previous ? previous.catch(() => {}).then(release) : release()
+    if (!pending) return
+    this.pendingRelease = pending
+    try {
+      await pending
+    } finally {
+      if (this.pendingRelease === pending) this.pendingRelease = undefined
+    }
+  }
+
   private retire(entry: Session): Promise<void> {
     entry.abort.abort()
     if (entry.inFlight) return Promise.reject(unknown())
     if (entry.cleanup) return entry.cleanup
     entry.cleanup = Promise.resolve().then(async () => {
-      if (!entry.dispatchAttempted) {
-        this.presences.cancelPrepared(entry.presence.presence_id)
-      } else {
-        if (entry.native && !entry.stopAttempted) {
-          entry.stopAttempted = true
-          try { await entry.native.close() } catch { /* Only the native exit proof can settle this presence. */ }
-        }
-        await this.presences.settleExited(entry.presence.presence_id, new AbortController().signal)
+      if (entry.native && !entry.stopAttempted) {
+        entry.stopAttempted = true
+        try { await entry.native.close() } catch { /* Only the native exit proof can settle this presence. */ }
       }
+      await this.releasePresence(entry)
       if (this.sessions.get(entry.id) === entry) this.sessions.delete(entry.id)
     }).catch(() => { throw unknown() }).finally(() => { entry.cleanup = undefined })
     return entry.cleanup
