@@ -174,11 +174,20 @@ describe.skipIf(process.platform !== 'darwin')('two original Mac terminal slots'
     s.reserve(owner)
     expect(owner.read().previous_terminal?.sha256).toBe(s.sha(s.receipt))
   })
-  it.each(['unrecorded', 'replaced', 'changed', 'bad-current', 'empty-stopped', 'changed-disk', 'still-held', 'bad-reference'] as const)('preserves all original bytes and the published state for %s', fault => {
+  it.each(['unrecorded', 'replaced', 'same-bytes-replacement', 'changed', 'bad-current', 'empty-stopped', 'changed-disk', 'still-held', 'bad-reference'] as const)('preserves all original bytes and the published state for %s', fault => {
     const s = slots()
     if (fault === 'unrecorded') s.f.store(s.f.record, { ...s.f.prior, physical_outcome: 'stopped' })
-    if (fault === 'replaced') { fs.renameSync(s.alternate, s.alternate + '.kept'); fs.writeFileSync(s.alternate, '', { mode: 0o600 }) }
-    if (fault === 'changed') fs.writeFileSync(s.alternate, 'different')
+    if (fault === 'replaced' || fault === 'same-bytes-replacement') {
+      fs.renameSync(s.alternate, s.alternate + '.kept')
+      fs.writeFileSync(s.alternate, fault === 'same-bytes-replacement' ? s.oldBytes : '', { mode: 0o600 })
+      expect(fs.statSync(s.alternate, { bigint: true }).ino.toString()).not.toBe(s.reference.terminal.inode)
+    }
+    if (fault === 'changed') {
+      expect(fs.writeSync(s.previous, Buffer.from([s.oldBytes[0] ^ 1]), 0, 1, 0)).toBe(1)
+      const original = fs.statSync(s.alternate, { bigint: true })
+      expect(original.ino.toString()).toBe(s.reference.terminal.inode)
+      expect(original.size).toBe(BigInt(s.oldBytes.length))
+    }
     if (fault === 'bad-current') fs.writeFileSync(s.f.terminal, JSON.stringify({ ...JSON.parse(s.receipt.toString()), vm_id: randomUUID() }))
     if (fault === 'empty-stopped') fs.truncateSync(s.f.terminal, 0)
     if (fault === 'changed-disk') { fs.renameSync(s.f.disk, s.f.disk + '.kept'); fs.writeFileSync(s.f.disk, 'disk', { mode: 0o600 }) }
