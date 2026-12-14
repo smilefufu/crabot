@@ -602,7 +602,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
             { ...row.source.domain, state: 'stopped', stop_requested: true }))) throw new ExecutionControlError('OUTCOME_UNKNOWN')
           slots.retireCompletedPoolSettlement(source, proof);retirePoolControl(source)
         }, complete: (source, proof) => d.poolBoot!.completeSettlement(store, source, proof),
-        retireOriginal: async (source, current) => {
+        retireOriginal: async (source, current, receipts) => {
           const originalBackend = backend
           if (!originalBackend) throw new ExecutionControlError('NOT_READY')
           for (const row of source.slots) {
@@ -618,7 +618,8 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
               || store.list('work_slot').some(value => value.lease?.domain_id === record.domain_id)
               || slots.lookup(record)) throw new ExecutionControlError('OUTCOME_UNKNOWN')
             originalBackend.assertRetirementQuiescent(record)
-            await originalBackend.retire(record);current()
+            const late = record.sandbox_id === null ? receipts.find(receipt => receipt.domain_id === record.domain_id) : undefined
+            await originalBackend.retire(record, late);current()
           }
         },
         prepare: (uid, current) => poolAccountProvisioner.prepare(uid, current), notifyCapacityChanged: () => admission!.notifyCapacityChanged(),

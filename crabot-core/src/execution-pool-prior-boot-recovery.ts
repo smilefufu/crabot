@@ -16,6 +16,7 @@ import type { ExecutionPlatformState } from './execution-platform-state.js'
 import type { ExecutionBootContext } from './execution-platform-boot.js'
 import type { LinuxExecutionPoolAccountPlan } from './execution-pool-account-types.js'
 import type { ExecutionOpenSandboxClient } from './execution-opensandbox-client.js'
+import type { OpenSandboxCreateReceipt } from './execution-opensandbox-types.js'
 import type { ExecutionPoolBootSlotSource } from './execution-pool-boot-types.js'
 import type { ExecutionPoolInstancePriorBootSource } from './execution-pool-prior-boot-types.js'
 import type { ExecutionPoolInstancePriorBootSettlement } from './execution-platform-state-types.js'
@@ -24,6 +25,8 @@ import type { ExecutionInstancePrepared, ExecutionInstanceRecovered } from './ex
 type NativeInput = Parameters<typeof readExecutionPoolPriorBootNativeExit>[0]
 type Source = ExecutionPoolInstancePriorBootSource
 type Proof = ExecutionPoolInstancePriorBootSettlement
+type Originals = ExecutionPoolPriorBootSettlementAttempt['origin']['objects']['domains']
+type CreatedReceipt = Extract<OpenSandboxCreateReceipt, { state: 'created' }>
 interface Configuration {
   directory: string
   plans: string
@@ -49,7 +52,7 @@ interface Dependencies {
   stage(source: Source, proof: Proof): () => void
   publishCompleted(source: Source, proof: Proof): void
   complete(source: Source, proof: Proof): void
-  retireOriginal(source: Source, current: () => void): Promise<void>
+  retireOriginal(source: Source, current: () => void, receipts: readonly CreatedReceipt[]): Promise<void>
   prepare(uid: number, current: () => void): Promise<ExecutionInstancePrepared>
   notifyCapacityChanged(): void
 }
@@ -89,7 +92,7 @@ export class ExecutionPoolPriorBootInstanceRecovery {
           d.assertOwner();d.store.assertAvailable();d.complete(completed.source, completed.proof)
           const done = structuredClone(record);done.current.phase = 'committed';journal!.write(done);record = done
         }
-        if (!this.unsettled(plan)) return await this.prepare(plan, completed.source, current)
+        if (!this.unsettled(plan)) return await this.prepare(plan, completed.source, current, completed.attempt.origin.objects.domains)
       }
       if (record?.current.phase === 'committing' || d.target(plan).phase === 'pending' || !this.unsettled(plan)) return notReady()
       stage = 'read_source'
@@ -174,7 +177,7 @@ export class ExecutionPoolPriorBootInstanceRecovery {
       // Confirmed accounting and old-cache publication finish synchronously even after a client deadline expires.
       stage = 'publish_memory';publish();d.notifyCapacityChanged();d.assertOwner();d.store.assertAvailable();d.complete(source, proof)
       const done = structuredClone(active);done.current.phase = 'committed';owned.write(done)
-      return await this.prepare(plan, source, current)
+      return await this.prepare(plan, source, current, done.current.origin.objects.domains)
     } catch (error) {
       console.error('[crabot-execution-pool-recovery] uid=' + uid + ' stage=' + stage + ' code=' + (error instanceof ExecutionControlError ? error.code : 'OUTCOME_UNKNOWN'))
       if (error instanceof ExecutionControlError) throw error
@@ -195,10 +198,11 @@ export class ExecutionPoolPriorBootInstanceRecovery {
     const originals = [...ids].sort().map(id => ({ stock: d.store.read('pool_slot', id)!, source: d.source(id) }))
     return readExecutionPoolInstancePriorBootSource(d.store, plan, this.config.context.binding.boot_id, originals, this.config.node, this.config.helper)
   }
-  private async prepare(plan: LinuxExecutionPoolAccountPlan, source: Source, current: () => void): Promise<ExecutionInstanceRecovered> {
+  private async prepare(plan: LinuxExecutionPoolAccountPlan, source: Source, current: () => void, originals: Originals): Promise<ExecutionInstanceRecovered> {
     current();let prepared = false, stage = 'retire_metadata'
     try {
-      await this.dependencies.retireOriginal(structuredClone(source), current);current()
+      const receipts = originals.map(part => part.objects.domains[0].receipt)
+      await this.dependencies.retireOriginal(structuredClone(source), current, structuredClone(receipts));current()
       stage = 'prepare_facilities'
       const result = await this.dependencies.prepare(plan.account.uid, current);current()
       if (!result || Object.keys(result).sort().join(',') !== 'instance_id,prepared,uid' || result.uid !== plan.account.uid

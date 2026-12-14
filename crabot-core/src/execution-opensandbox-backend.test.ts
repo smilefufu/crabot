@@ -65,6 +65,49 @@ function fixture(receiptBound=false, executionId='work') {
 }
 
 describe.skipIf(process.platform==='win32')('trusted OpenSandbox lifecycle assembly',()=>{
+  function lateCreation() {
+    const f=fixture(true);f.persist();f.persistReceipt({state:'created',sandbox_id:f.sandbox})
+    f.record.state='stopped';f.record.stop_requested=true
+    const file=path.join(f.directory,f.receiptFile)
+    const saved=JSON.parse(fs.readFileSync(file,'utf8'))
+    const phase=()=>JSON.parse(fs.readFileSync(path.join(f.directory,f.creationFile),'utf8')).phase
+    return {...f,file,saved,phase}
+  }
+  it('retires the exact late receipt after settlement without attaching the ID to SQL or repeating deletion',async()=>{
+    const f=lateCreation(),original=structuredClone(f.record)
+    await expect(f.backend.retire(f.record)).rejects.toThrow('OUTCOME_UNKNOWN')
+    await f.backend.retire(f.record,f.saved)
+    expect(f.phase()).toBe('retired');expect(fs.existsSync(f.file)).toBe(false)
+    await f.backend.retire(f.record,f.saved)
+    expect(f.record).toEqual(original);expect(f.remember).not.toHaveBeenCalled()
+    expect(f.platform.deleteSandbox).not.toHaveBeenCalled()
+  })
+  it('requires the same receipt when retrying between retirement and receipt removal',async()=>{
+    const f=lateCreation()
+    vi.mocked(f.resources.retire).mockRejectedValueOnce(new Error('interrupted'))
+    await expect(f.backend.retire(f.record,f.saved)).rejects.toThrow('interrupted')
+    expect(f.phase()).toBe('retired');expect(fs.existsSync(f.file)).toBe(true)
+    await expect(f.backend.retire(f.record,{...f.saved,sandbox_id:f.record.domain_id})).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(fs.existsSync(f.file)).toBe(true)
+    await f.backend.retire(f.record,f.saved)
+    expect(fs.existsSync(f.file)).toBe(false)
+  })
+  it.each(['missing receipt','missing plan','owner','server','id','attached','not stopped','unconfirmed'] as const)(
+    'refuses %s before retiring a late creation',async change=>{
+      const f=lateCreation()
+      if(change==='missing receipt')fs.unlinkSync(f.file)
+      if(change==='missing plan')fs.unlinkSync(path.join(f.directory,'domain-'+f.record.domain_id+'.json'))
+      if(change==='owner')f.saved.owner.runtime_id='replacement'
+      if(change==='server')f.saved.backend.server_pid++
+      if(change==='id')f.saved.sandbox_id=f.record.domain_id
+      if(change==='attached')f.record.sandbox_id=f.sandbox
+      if(change==='not stopped')f.record.stop_requested=false
+      if(change==='unconfirmed')f.saved.state='accepted'
+      await expect(f.backend.retire(f.record,f.saved)).rejects.toThrow()
+      expect(f.phase()).toBe('dispatching');expect(f.resources.retire).not.toHaveBeenCalled()
+      expect(fs.existsSync(f.file)).toBe(change!=='missing receipt')
+    })
+
   async function metadataRetired() {
     const f=fixture(true);f.persist();f.persistReceipt({state:'created',sandbox_id:f.sandbox})
     f.record.state='stopped';f.record.sandbox_id=f.sandbox

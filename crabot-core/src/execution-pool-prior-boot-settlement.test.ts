@@ -31,7 +31,7 @@ const mib=1048576,uuid=(n:number)=>'57000000-0000-4000-8000-'+String(n).padStart
 const oldBoot=uuid(1),boot=uuid(2),node='/opt/crabot/node',hash=(v:unknown)=>createHash('sha256').update(JSON.stringify(v)).digest('hex')
 const directories:string[]=[],stores:ExecutionPlatformState[]=[]
 afterEach(()=>{vi.restoreAllMocks();for(const s of stores.splice(0))s.close();for(const d of directories.splice(0))fs.rmSync(d,{recursive:true,force:true})})
-function fixture(sealed=false,reserved=false){
+function fixture(sealed=false,reserved=false,late=false){
   const directory=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'crabot-pool-settlement-')));directories.push(directory);fs.chmodSync(directory,0o700)
   const profile={work_parent:{memory_bytes:8192*mib,pids:2048,nano_cpus:1000000000},core_budget:{memory_bytes:1024*mib,pids:256,nano_cpus:1000000000}} as LinuxExecutionInstalledProfile
   const plans=['first','second','next'].map((user,i)=>installedExecutionPoolAccountPlan({uid:62001+i,gid:62001+i,user,home:'/home/'+user,
@@ -68,7 +68,8 @@ function fixture(sealed=false,reserved=false){
   if(work.kind!=='work')throw new Error('work fixture role')
   const commitment=store.read('commitment',work.commitment_id)!;if(!reserved)initial.commit(commitment)
   const domain=store.read('domain',work.domain_id)!,slot=oldSlots[2]
-  if(!reserved)store.commit([{kind:'domain',key:domain.domain_id,before:domain,after:{...domain,state:'ready',sandbox_id:uuid(50)}},
+  if(late)initial.markUnknown(commitment)
+  if(!reserved)store.commit([{kind:'domain',key:domain.domain_id,before:domain,after:{...domain,state:late?'unknown':'ready',sandbox_id:late?null:uuid(50)}},
     {kind:'work_slot',key:work.baseline_id,before:null,after:{baseline_id:work.baseline_id,instance_id:work.owner.instance_id,parent:slot.parent,identity:slot.identity,
       lease:{lease_id:work.lease_id,domain_id:work.domain_id,owner:work.owner,execution_id:work.execution_id,commitment_id:work.commitment_id,
         resources:slot.baseline.commitment_resources,state:'assigned',resource_floor:null}}}])
@@ -100,13 +101,14 @@ function fixture(sealed=false,reserved=false){
   return {directory,store,policy,plans,stock,inputs,source,proof,capture,memory,helper,profileBytes}
 }
 
-function journalFixture(created=false){
-  const f=fixture(false,!created),source=structuredClone(f.source),binding=f.proof.binding
+function journalFixture(created=false,late=false){
+  const f=fixture(false,!created,late),source=structuredClone(f.source),binding=f.proof.binding
   const objects:ExecutionPoolPriorBootSettlementAttempt['origin']['objects']={boot_inventory_sha256:'d'.repeat(64),domains:[],settled:[],
     not_dispatched:source.slots.filter(r=>r.source.domain&&r.source.commitment?.state==='reserved').map(r=>({baseline_id:r.stock.baseline.baseline_id,
       source_boot_id:r.source.slot.identity.boot_id,domain_id:r.source.domain!.domain_id}))}
   if(created){
-    const row=source.slots.find(r=>r.source.domain?.state==='ready')!,domain=row.source.domain!,plan_sha256='c'.repeat(64)
+    const row=source.slots.find(r=>r.source.domain?.state===(late?'unknown':'ready'))!,domain=row.source.domain!,plan_sha256='c'.repeat(64)
+    const sandbox=late?uuid(50):domain.sandbox_id!
     const aggregate=row.source.slot.parent.parent.replace(/\.slice$/,'-'+domain.domain_id.replace(/-/g,'')+'.slice')
     const parent=row.source.slot.parent.cgroup_path+'/'+aggregate
     const limits={domain:{parent:aggregate,cgroup_path:parent,memory_bytes:1408*mib,pids:224,nano_cpus:1000000000},
@@ -119,13 +121,13 @@ function journalFixture(created=false){
       return readExecutionPriorBootObjectFacts({Id:String(i+1).repeat(64),Image:'sha256:'+String(i+1).repeat(64),
         Config:{User:i?'':source.uid+':'+source.gid,Labels:{'crabot.domain_id':domain.domain_id,'crabot.instance_id':source.instance.instance_id,
           'crabot.runtime_id':domain.owner.runtime_id,'crabot.commitment_id':domain.commitment_id,'crabot.plan_sha256':plan_sha256,
-          [i?'opensandbox.io/egress-sidecar-for':'opensandbox.io/id']:domain.sandbox_id}},
+          [i?'opensandbox.io/egress-sidecar-for':'opensandbox.io/id']:sandbox}},
         State:{Running:false,Paused:false,Restarting:false,Dead:false,Pid:0,Status:'exited'},HostConfig:{Privileged:false,CgroupParent:limit.parent,
           Memory:limit.memory_bytes,MemorySwap:limit.memory_bytes,NanoCpus:limit.nano_cpus,PidsLimit:limit.pids,RestartPolicy:{Name:'no',MaximumRetryCount:0}}},String(i+1).repeat(64))
     })
     objects.domains.push({baseline_id:row.stock.baseline.baseline_id,source_boot_id:oldBoot,objects:{boot_inventory_sha256:objects.boot_inventory_sha256,
       domains:[{domain_id:domain.domain_id,plan_sha256,objects_sha256:hash(facts),creation:{version:2,...identity,phase:'dispatching'},
-        receipt:{version:1,...identity,state:'created',sandbox_id:domain.sandbox_id!,reason_code:null},limits,objects:facts}]}})
+        receipt:{version:1,...identity,state:'created',sandbox_id:sandbox,reason_code:null},limits,objects:facts}]}})
   }
   const native=(s=source,b=binding)=>structuredClone({source_sha256:hash(s),binding:b,slots:s.slots.map(row=>{
     const part=objects.domains.find(p=>p.baseline_id===row.stock.baseline.baseline_id)?.objects.domains[0]
@@ -143,8 +145,8 @@ function journalFixture(created=false){
   return {...f,attempt,record,open,native}
 }
 
-function recoveryFixture(){
-  const f=fixture(false,true),context={binding:f.proof.binding,operation_id:uuid(71),source_boot_id:oldBoot}
+function recoveryFixture(f=fixture(false,true)){
+  const context={binding:f.proof.binding,operation_id:uuid(71),source_boot_id:oldBoot}
   let memory=f.memory(),target={operation_id:uuid(72),phase:'blocked' as const},valid=true
   const config={directory:path.join(f.directory,'pool-recovery'),plans:f.directory,node,helper:f.helper,profile_bytes:f.profileBytes,context,egressImage:'sha256:'+'e'.repeat(64)}
   const native=vi.spyOn(nativeExitModule,'readExecutionPoolPriorBootNativeExit').mockImplementation(async input=>{
@@ -426,6 +428,29 @@ describe.skipIf(!process.getuid)('bounded real private pool recovery journal; so
 })
 
 describe.skipIf(!process.getuid)('original pool settlement completion after exact SQL, never a new tenant launcher',()=>{
+  it('reopens the exact late creation after commit without rewriting the stopped domain or charging twice',async()=>{
+    const f=journalFixture(true,true),d=recoveryFixture(f),journal=f.open()
+    journal.write(f.record)
+    for(const target of f.attempt.targets){
+      target.state='dispatching';journal.write(f.record)
+      target.state='absent';journal.write(f.record)
+    }
+    f.attempt.phase='ready';f.attempt.final_native_exit=f.native();journal.write(f.record)
+    const proof=executionPoolPriorBootSettlementProof(f.attempt)
+    f.attempt.phase='committing';journal.write(f.record)
+    f.store.commitAndConfirm(executionPoolPriorBootSettlementChanges(f.source,proof))
+    f.attempt.phase='committed';journal.write(f.record)
+    const original=f.attempt.origin.objects.domains[0].objects.domains[0]
+    const commit=vi.spyOn(f.store,'commitAndConfirm'),retireOriginal=vi.fn(async()=>{})
+    const recovery=new ExecutionPoolPriorBootInstanceRecovery({...d.config,directory:f.directory},{
+      ...d.dependencies,retireOriginal,
+    })
+    await expect(recovery.recover(f.source.uid,d.current)).resolves.toMatchObject({settled:true,prepared:true})
+    expect(retireOriginal).toHaveBeenCalledWith(f.source,expect.any(Function),[original.receipt])
+    expect(f.store.read('domain',original.domain_id)).toMatchObject({state:'stopped',stop_requested:true,sandbox_id:null})
+    expect(commit).not.toHaveBeenCalled();expect(d.dependencies.platform.removeStoppedContainer).not.toHaveBeenCalled()
+  })
+
   function completed(){
     const f=journalFixture();f.open().write(f.record);f.attempt.phase='ready';f.attempt.final_native_exit=f.native();f.open().write(f.record)
     const proof=executionPoolPriorBootSettlementProof(f.attempt);f.attempt.phase='committing';f.open().write(f.record)

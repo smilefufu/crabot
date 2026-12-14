@@ -8,7 +8,7 @@ import type { ExecutionDomainBackend, PreparedExecutionDomain } from './executio
 import type { ExecutionResourceAllocator } from './execution-resource-admission.js'
 import type { ExecutionDomainEvidence, ExecutionDomainRecord } from './execution-domain-types.js'
 import type { ExecutionResourceVector } from './execution-resource-types.js'
-import type { OpenSandboxCreationBinding, OpenSandboxCreationRecord, OpenSandboxExecutionPlan } from './execution-opensandbox-types.js'
+import type { OpenSandboxCreateReceipt, OpenSandboxCreationBinding, OpenSandboxCreationRecord, OpenSandboxExecutionPlan } from './execution-opensandbox-types.js'
 import { PrivateExecutionJournal } from './private-execution-journal.js'
 import { OpenSandboxCreationJournal, sameOpenSandboxCreationBinding, validOpenSandboxCreationBinding } from './execution-opensandbox-creation.js'
 import { ExecutionOpenSandboxClient } from './execution-opensandbox-client.js'
@@ -237,13 +237,24 @@ export class ExecutionOpenSandboxBackend implements ExecutionDomainBackend {
     }
   }
 
-  async retire(record:ExecutionDomainRecord):Promise<void> {
+  async retire(record:ExecutionDomainRecord,late?:Extract<OpenSandboxCreateReceipt,{state:'created'}>):Promise<void> {
     if(record.state!=='stopped')throw new ExecutionControlError('NOT_READY')
     let plan:OpenSandboxExecutionPlan
-    try{plan=this.load(record)}catch(error){if(record.sandbox_id===null&&(error as NodeJS.ErrnoException).code==='ENOENT')return;throw error}
+    try{plan=this.load(record)}catch(error){
+      if(!late&&record.sandbox_id===null&&(error as NodeJS.ErrnoException).code==='ENOENT')return
+      throw error
+    }
     const creator=new OpenSandboxCreationJournal(this.plans,plan),journal=creator.load(record),stage=journal.initial
     const receipt=stage.version===2?creator.receipt(stage):undefined
-    if(receipt&&(receipt.initial.state==='accepted'||receipt.initial.sandbox_id!==record.sandbox_id))throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    if(late) {
+      // Only the committed pool settlement can supply the receipt missed by SQL attachment.
+      const {phase,...identity}=stage
+      const consumed=phase==='retired'&&!receipt
+      const expected={...identity,version:1,state:'created',sandbox_id:late.sandbox_id,reason_code:null}
+      if(record.sandbox_id!==null||!record.stop_requested||stage.version!==2||!['dispatching','retired'].includes(phase)
+        ||!controlUuid(late.sandbox_id)||!isDeepStrictEqual(late,expected)
+        ||!consumed&&!isDeepStrictEqual(receipt?.initial,late))throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    } else if(receipt&&(receipt.initial.state==='accepted'||receipt.initial.sandbox_id!==record.sandbox_id))throw new ExecutionControlError('OUTCOME_UNKNOWN')
     if(stage.version===2) {
       if(stage.phase!=='retired')journal.write({...stage,phase:'retired'})
       else journal.confirmDurable()
