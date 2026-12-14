@@ -59,11 +59,12 @@ try {
     assert.match(tap, /^ok \d+ - protected Windows work reads back aggregate limits before both Node and a native file comparison run\r?$/m)
     assert.match(tap, /^ok \d+ - protected Windows work keeps a detached descendant and cancels only the original workload\r?$/m)
     assert.match(tap, /^ok \d+ - protected Windows process limit covers sibling jobs and is reusable only after the first tree exits\r?$/m)
+    assert.match(tap, /^ok \d+ - losing the original Windows execution owner ends its remaining descendant and preserves another owner\r?$/m)
     assert.match(tap, /^# skipped 0\r?$/m)
     report.windows_job = {
       node_arch: arch, os_machine: await run(node, ['-p', 'require("node:os").machine()']),
       exit_checks: ['refused_assignment', 'explicit_termination', 'last_handle_close'],
-      resource_checks: ['suspended_aggregate_limits', 'node_and_native_work', 'original_job_cancel', 'aggregate_process_slot_reuse'],
+      resource_checks: ['suspended_aggregate_limits', 'node_and_native_work', 'original_job_cancel', 'aggregate_process_slot_reuse', 'owner_exit_cleanup'],
     }
   }
   const agentPython = join(pythonPath.split(delimiter)[0], process.platform === 'win32' ? 'python.exe' : 'python')

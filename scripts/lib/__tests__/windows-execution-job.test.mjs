@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { once } from 'node:events'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const selected = process.env.CRABOT_JOB_TEST_CORE_ROOT
 const library = selected ? pathToFileURL(join(selected, 'scripts/lib/process-identity.cjs')).href : '../process-identity.cjs'
@@ -106,4 +108,57 @@ test('protected Windows process limit covers sibling jobs and is reusable only a
   native.resumeWindowsExecutionWork(second)
   await until(()=>native.observeWindowsExecutionWork(second).state==='stopped')
   assert.equal(await readFile(marker,'utf8'),'new work')
+})
+
+test('losing the original Windows execution owner ends its remaining descendant and preserves another owner', windows, async t => {
+  const { directory, prepare } = await environment(t)
+  const independent = prepare(process.execPath, ['-e', 'setTimeout(() => {}, 25000)'])
+  native.resumeWindowsExecutionWork(independent)
+  const binding = fileURLToPath(new URL(library, import.meta.url))
+  const marker = join(directory, 'original-child.txt')
+  const rootProgram = [
+    "const child = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 25000)'],",
+    "  { detached: true, windowsHide: true, stdio: 'ignore' })",
+    "child.unref()",
+    "require('node:fs').writeFileSync(process.argv[1], String(child.pid))",
+  ].join('\n')
+  const ownerProgram = [
+    "const [binding, directory, rootProgram, marker] = process.argv.slice(1)",
+    "const native = require(binding), fs = require('node:fs')",
+    "const scope = native.createWindowsExecutionScope(536870912, 3, 1250)",
+    "const work = native.reserveWindowsExecutionWork(scope)",
+    "native.prepareWindowsExecutionWork(work, process.execPath, ['-e', rootProgram, marker], directory, [])",
+    "native.resumeWindowsExecutionWork(work)",
+    "const deadline = setTimeout(() => process.exit(10), 15000)",
+    "const poll = setInterval(() => {",
+    "  const original = native.observeWindowsExecutionWork(work)",
+    "  if (original.exit_code !== 0 || original.active_processes !== 1 || !fs.existsSync(marker)) return",
+    "  const descendant = native.inspectProcess(Number(fs.readFileSync(marker, 'utf8')))",
+    "  if (descendant.parent !== original.process.pid) throw Error('Original descendant changed')",
+    "  clearInterval(poll)",
+    "  process.send({ owner: native.inspectProcess(process.pid), original, descendant })",
+    "}, 25)",
+    "process.on('message', () => { void scope; void work; void deadline })",
+  ].join('\n')
+  const owner = spawn(process.execPath, ['-e', ownerProgram, binding, directory, rootProgram, marker], {
+    stdio: ['ignore', 'ignore', 'ignore', 'ipc'], windowsHide: true,
+  })
+  const exit = once(owner, 'exit')
+  t.after(async () => { if (owner.exitCode === null && owner.signalCode === null) owner.kill(); await exit })
+  const [proof] = await Promise.race([
+    once(owner, 'message', { signal: AbortSignal.timeout(15000) }),
+    exit.then(() => { throw new Error('Original Windows owner exited before observing its descendant') }),
+  ])
+  assert.equal(proof.owner.pid, owner.pid)
+  assert.equal(proof.owner.parent, process.pid)
+  assert.ok(native.sameProcess(proof.owner, native.inspectProcess(owner.pid)))
+  assert.equal(proof.original.state, 'running')
+  assert.equal(proof.original.exit_code, 0)
+  assert.equal(proof.original.active_processes, 1)
+  assert.equal(proof.descendant.parent, proof.original.process.pid)
+  assert.ok(native.sameProcess(proof.descendant, native.inspectProcess(proof.descendant.pid)))
+  assert.ok(owner.kill())
+  await exit
+  await until(() => !native.sameProcess(proof.descendant, native.inspectProcess(proof.descendant.pid)))
+  assert.equal(native.observeWindowsExecutionWork(independent).state, 'running')
 })
