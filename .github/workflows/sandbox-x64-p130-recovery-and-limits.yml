@@ -1,0 +1,72 @@
+name: P130 native x64 recovery and hard limits
+on:
+  push:
+    branches:
+      - test/sandbox-x64-p130-20261214
+    paths:
+      - .github/workflows/sandbox-x64-p130-recovery-and-limits.yml
+      - .github/scripts/sandbox-x64-p130-matrix-preflight.py
+      - .github/scripts/sandbox-x64-p130-*-reuse.patch
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 78
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kind: limits
+            ref: 7f6f21af9a018ec9d4a89dd7996da68f9c1f3b23
+          - kind: warm
+            ref: 578f9d673657300f19a4f403c0c27d25a5d32137
+          - kind: materials
+            ref: e2081b7f8a06962457e16998178aba78b2b81c6a
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          path: original-fixture
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 49195699192
+          name: x64-r9-formal-package
+          path: ${{ runner.temp }}/crabot-x64-current-build
+      - name: Prepare exact package, original guest and current lifecycle checks
+        env:
+          CASE_KIND: ${{ matrix.kind }}
+        run: |
+          python3 -I -B .github/scripts/sandbox-x64-p130-matrix-preflight.py "$CASE_KIND"
+          python3 -I -B .github/scripts/test_sandbox_x64_pool_fixture.py
+          sudo -n apt-get update -qq
+          sudo -n apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils ovmf
+          if [ "$CASE_KIND" = materials ]; then
+            sudo -n python3 -I -B original-fixture/.github/scripts/test_sandbox_x64_materials_boot_target.py
+            sudo -n --preserve-env=RUNNER_TEMP python3 -I -B original-fixture/.github/scripts/test_sandbox_x64_materials_handoff.py
+          else
+            sudo -n --preserve-env=RUNNER_TEMP python3 -I -B .github/scripts/test_sandbox_x64_artifact_handoff.py
+          fi
+          if [ "$CASE_KIND" = warm ]; then
+            python3 -I -B original-fixture/.github/scripts/test_sandbox_x64_warm_readiness.py
+          fi
+      - name: Verify original case in its own bounded native KVM
+        env:
+          CASE_KIND: ${{ matrix.kind }}
+        run: sudo -n --preserve-env=RUNNER_TEMP python3 -I -B "original-fixture/.github/scripts/sandbox-x64-$CASE_KIND-host.py"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: x64-p130-${{ matrix.kind }}-evidence
+          retention-days: 14
+          compression-level: 0
+          path: |
+            ${{ runner.temp }}/crabot-x64-current-kvm/*.log
+            ${{ runner.temp }}/crabot-x64-current-kvm/result.json
+            ${{ runner.temp }}/crabot-x64-current-build/package-proof.json

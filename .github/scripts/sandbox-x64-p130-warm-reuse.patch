@@ -1,0 +1,7 @@
+--- a/.github/scripts/sandbox-x64-warm-guest.py
++++ b/.github/scripts/sandbox-x64-warm-guest.py
+@@ -22,3 +22 @@
+-    for before, after in zip(first, second):
+-        assert before[2]['baseline_id'] == after[2]['baseline_id'] and before[0]['domain_id'] != after[0]['domain_id']
+-        assert before[1]['resources'] == after[1]['resources'] and before[2]['lease']['lease_id'] != after[2]['lease']['lease_id']
++    verify_reused_slots(first, second)
