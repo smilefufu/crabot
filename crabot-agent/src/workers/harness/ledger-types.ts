@@ -157,7 +157,7 @@ export interface LedgerWorker {
     creator_friend_id?: FriendId
     trigger_type: 'message' | 'scheduled' | 'system'
   }
-  report_to: { channel_id: ModuleId; session_id: SessionId }
+  report_to: { channel_id: ModuleId; session_id: SessionId; thread_id?: string }
   incarnations: Incarnation[]
   /** Missing on historical ledgers means no recovery work is inferred. */
   recovery_notices?: WorkerRecoveryNotice[]

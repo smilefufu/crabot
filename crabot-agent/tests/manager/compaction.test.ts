@@ -4,6 +4,8 @@ import {
   managerPolicyForWindow,
   type CompactionPolicy,
 } from '../../src/manager/compaction'
+import { MANAGER_SUMMARY_RECALL_HINT } from '../../src/engine/context-manager.js'
+import { assembleManagerSystemPrompt } from '../../src/manager/prompt.js'
 
 const POLICY: CompactionPolicy = {
   keepRecent: 3,
@@ -30,5 +32,23 @@ describe('managerPolicyForWindow', () => {
 
   it('keeps the configured fallback when context_window is absent', () => {
     expect(managerPolicyForWindow(POLICY, undefined)).toBe(POLICY)
+  })
+})
+
+describe('thread compaction recall & manager group prompt rules', () => {
+  it('MANAGER_SUMMARY_RECALL_HINT includes get_history(thread_id=...) recall guidance', () => {
+    expect(MANAGER_SUMMARY_RECALL_HINT).toContain('get_history(thread_id=...)')
+  })
+
+  it('assembleManagerSystemPrompt includes group thread delivery and worker thread reuse rules', () => {
+    const prompt = assembleManagerSystemPrompt({
+      managerKey: 'feishu::oc_group_1',
+      isSystemThread: false,
+      isGroup: true,
+    })
+    expect(prompt).toContain('thread_id')
+    expect(prompt).toContain('不同 thread_id（含主聊天与不同话题之间）禁止复用同一执行器')
+    expect(prompt).toContain('已参与 Thread（话题）内未 @ 你的跟帖同样只在向你追问或需要你接话时回应，成员互聊默认沉默')
+    expect(prompt).toContain('send_message 传相同 thread_id（系统不自动继承）')
   })
 })

@@ -47,6 +47,7 @@ export interface OutboundMessage {
     readonly at_name?: string
   }>
   readonly quote_message_id?: string
+  readonly thread_id?: string
   /** The human-input epoch current when this delivery was initiated. */
   readonly human_input_epoch?: number
   readonly sent_at_attempt_ms: number
@@ -97,6 +98,7 @@ export interface OutboundDispatchDeps {
 export interface OutboundSendResult {
   readonly platform_message_id: string
   readonly sent_at: string
+  readonly thread_id?: string
 }
 
 // ============================================================================
@@ -251,6 +253,7 @@ export async function dispatchOutboundMessage(
   const hasFeatures =
     (platformMentions !== undefined && platformMentions.length > 0)
     || entry.quote_message_id !== undefined
+    || entry.thread_id !== undefined
 
   // P6-A §11.7：admin-chat 目标先落 prepared delivery（delivery_id + claim 的 request IDs），
   // 再做首次 RPC。crab-messaging 的 withRetry 会整段重跑 dispatch——同一 tool invocation 的
@@ -276,6 +279,9 @@ export async function dispatchOutboundMessage(
               : {}),
             ...(entry.quote_message_id !== undefined
               ? { quote_message_id: entry.quote_message_id }
+              : {}),
+            ...(entry.thread_id !== undefined
+              ? { thread_id: entry.thread_id }
               : {}),
           },
         }

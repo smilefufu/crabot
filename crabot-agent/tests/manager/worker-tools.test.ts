@@ -805,6 +805,22 @@ describe('spawn_worker', () => {
 
     expect(fake.spawnCalls).toHaveLength(0)
   })
+
+  it('传入 thread_id 时写入 report_to.thread_id，空串在进 harness 前拒绝', async () => {
+    const { harness, fake } = await makeHarness()
+    const tools = buildWorkerTools({ harness, context: () => CTX })
+    const spawnWorker = tools.find((t) => t.name === 'spawn_worker')!
+
+    const invalidRes = await spawnWorker.call({ title: 't', prompt: 'p', thread_id: '   ' }, {})
+    expect(invalidRes.isError).toBe(true)
+    expect(fake.spawnCalls).toHaveLength(0)
+
+    const okRes = await spawnWorker.call({ title: '话题分析', prompt: '查看问题', thread_id: ' om_thread_1 ' }, {})
+    expect(okRes.isError).toBe(false)
+    const parsed = parseOutput(okRes.output)
+    const worker = await harness.findWorker(parsed.worker_id as string)
+    expect(worker?.worker.report_to).toEqual({ ...CTX.reportTo, thread_id: 'om_thread_1' })
+  })
 })
 
 // ---- send_to_worker ----
@@ -916,6 +932,30 @@ describe('send_to_worker', () => {
       certainty: 'not_delivered',
       reason: expect.stringMatching(/already has an incarnation/),
     })
+  })
+
+  it('匹配 thread_id 正常投递；不一致返回 isError:true 且包含 WORKER_THREAD_MISMATCH，空串提前拒绝', async () => {
+    const { harness, fake } = await makeHarness()
+    const threaded = await harness.spawnWorker(directSpawnParams({
+      thread_id: 'om_thread_1',
+      report_to: { ...CTX.reportTo, thread_id: 'om_thread_1' },
+    }))
+    const tools = buildWorkerTools({ harness, context: () => CTX })
+    const sendToWorker = tools.find((t) => t.name === 'send_to_worker')!
+
+    const invalidRes = await sendToWorker.call({ worker_id: threaded.worker_id, text: '跟进', thread_id: '  ' }, {})
+    expect(invalidRes.isError).toBe(true)
+    expect(fake.sendInputCalls).toHaveLength(0)
+
+    const mismatch = await sendToWorker.call({ worker_id: threaded.worker_id, text: '串台', thread_id: 'om_thread_2' }, {})
+    expect(mismatch.isError).toBe(true)
+    expect(mismatch.output).toContain('WORKER_THREAD_MISMATCH')
+    expect(fake.sendInputCalls).toHaveLength(0)
+
+    const matched = await sendToWorker.call({ worker_id: threaded.worker_id, text: '继续', thread_id: 'om_thread_1' }, {})
+    expect(matched.isError).toBe(false)
+    expect(parseOutput(matched.output)).toMatchObject({ status: 'delivered', worker_id: threaded.worker_id })
+    expect(fake.sendInputCalls).toHaveLength(1)
   })
 })
 
@@ -1085,6 +1125,25 @@ describe('list_workers', () => {
     expect(parsed.total_terminal).toBe(1)
     expect(parsed.pagination).toMatchObject({ total_items: 2, total_pages: 2 })
     expect(parsed.workers).toHaveLength(1)
+  })
+
+  it('存在 report_to.thread_id 时在 list_workers 透出 thread_id', async () => {
+    const { harness } = await makeHarness()
+    const threaded = await harness.spawnWorker(directSpawnParams({
+      title: '话题任务',
+      thread_id: 'om_thread_77',
+      report_to: { ...CTX.reportTo, thread_id: 'om_thread_77' },
+    }))
+    const mainWorker = await harness.spawnWorker(directSpawnParams({ title: '主聊天任务' }))
+    const listWorkers = buildWorkerTools({ harness, context: () => CTX }).find((t) => t.name === 'list_workers')!
+
+    const out = await listWorkers.call({}, {})
+    expect(out.isError).toBe(false)
+    const parsed = parseOutput(out.output) as { workers: Array<Record<string, unknown>> }
+    const threadedSummary = parsed.workers.find((w) => w.worker_id === threaded.worker_id)
+    const mainSummary = parsed.workers.find((w) => w.worker_id === mainWorker.worker_id)
+    expect(threadedSummary?.thread_id).toBe('om_thread_77')
+    expect(mainSummary).not.toHaveProperty('thread_id')
   })
 })
 
