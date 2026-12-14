@@ -10,6 +10,10 @@ export interface MacUserSandboxVmDisk {
   inode: string
   bytes: number
 }
+export interface MacUserSandboxVmTerminalFile {
+  device: string
+  inode: string
+}
 export interface MacUserSandboxVmConfiguration {
   version: 1
   command: 'configure'
@@ -20,6 +24,7 @@ export interface MacUserSandboxVmConfiguration {
   kernel_sha256: string
   initrd_sha256: string
   disk: MacUserSandboxVmDisk
+  terminal: MacUserSandboxVmTerminalFile
 }
 export interface MacUserSandboxVmCommand {
   version: 1
@@ -34,3 +39,18 @@ export type MacUserSandboxVmEvent =
   | { version: 1; event: 'connected'; vm_id: string }
   | { version: 1; event: 'stopped'; vm_id: string }
   | { version: 1; event: 'failed'; vm_id: string | null; code: MacUserSandboxVmFailure }
+export interface MacUserSandboxVmTerminalRecord {
+  version: 1
+  event: 'stopped' | 'not_started'
+  vm_id: string | null
+  subject: MacUserSandboxVmSubject
+  started: string
+  host_boot_id: string
+}
+export interface MacUserSandboxVmTerminalBinding {
+  vm_id: string
+  subject: MacUserSandboxVmSubject
+  started: string
+  host_boot_id: string
+  terminal: MacUserSandboxVmTerminalFile
+}

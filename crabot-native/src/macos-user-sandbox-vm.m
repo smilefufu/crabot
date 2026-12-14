@@ -12,6 +12,7 @@
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -106,6 +107,67 @@ static BOOL parentPipe(NSDictionary *original) {
         && length == sizeof(parent) && parent == [original[@"parent_pid"] intValue];
 }
 
+@interface TerminalRecord : NSObject
+@property(copy) NSDictionary *original;
+@property(copy) NSString *started;
+@property(copy) NSString *boot;
+@property struct stat file;
+@property BOOL attempted;
+- (instancetype)initWithSubject:(NSDictionary *)original;
+- (BOOL)matchesFile:(NSDictionary *)value;
+- (BOOL)writeEvent:(NSString *)event vmID:(NSString *)vmID;
+@end
+
+@implementation TerminalRecord
+- (BOOL)inspect:(struct stat *)value size:(off_t)size {
+    int flags = fcntl(7, F_GETFL);
+    return flags >= 0 && (flags & O_ACCMODE) == O_RDWR && !(flags & O_APPEND) && fstat(7, value) == 0
+        && S_ISREG(value->st_mode) && value->st_uid == getuid() && value->st_nlink == 1
+        && (value->st_mode & 07777) == 0600 && value->st_size == size;
+}
+- (instancetype)initWithSubject:(NSDictionary *)original {
+    if (!(self = [super init]) || !original || getuid() == 0 || getuid() != geteuid()) return nil;
+    struct stat file = {0}; struct proc_bsdinfo own = {0}; char boot[37] = {0}; size_t length = sizeof(boot);
+    if (![self inspect:&file size:0] || proc_pidinfo(getpid(), PROC_PIDTBSDINFO, 0, &own, sizeof(own)) != sizeof(own)
+        || own.pbi_uid != getuid() || sysctlbyname("kern.bootsessionuuid", boot, &length, NULL, 0)
+        || length != sizeof(boot) || boot[36] || strnlen(boot, sizeof(boot)) != 36) return nil;
+    for (int fd = 3; fd <= 6; ++fd) {
+        struct stat other = {0};
+        if (!fstat(fd, &other) && other.st_dev == file.st_dev && other.st_ino == file.st_ino) return nil;
+    }
+    self.original = original; self.file = file;
+    self.started = [NSString stringWithFormat:@"%llu:%llu", (unsigned long long)own.pbi_start_tvsec, (unsigned long long)own.pbi_start_tvusec];
+    self.boot = [[NSString alloc] initWithBytes:boot length:36 encoding:NSUTF8StringEncoding].lowercaseString;
+    if (!matches(self.boot, @"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")) return nil;
+    return self;
+}
+- (BOOL)current:(struct stat *)value size:(off_t)size {
+    struct stat original = self.file;
+    return [self inspect:value size:size] && value->st_dev == original.st_dev && value->st_ino == original.st_ino;
+}
+- (BOOL)matchesFile:(NSDictionary *)value {
+    struct stat current = {0}; struct stat original = self.file;
+    return closed(value, @[@"device", @"inode"]) && [self current:&current size:0]
+        && [[NSString stringWithFormat:@"%llu", (unsigned long long)original.st_dev] isEqual:value[@"device"]]
+        && [[NSString stringWithFormat:@"%llu", (unsigned long long)original.st_ino] isEqual:value[@"inode"]];
+}
+- (BOOL)writeEvent:(NSString *)event vmID:(NSString *)vmID {
+    if (self.attempted) return NO;
+    self.attempted = YES;
+    struct stat before = {0}, after = {0}; struct stat original = self.file;
+    if (![self current:&before size:0] || before.st_mtimespec.tv_sec != original.st_mtimespec.tv_sec
+        || before.st_mtimespec.tv_nsec != original.st_mtimespec.tv_nsec || before.st_ctimespec.tv_sec != original.st_ctimespec.tv_sec
+        || before.st_ctimespec.tv_nsec != original.st_ctimespec.tv_nsec) return NO;
+    NSData *bytes = [NSJSONSerialization dataWithJSONObject:@{ @"version": @1, @"event": event,
+        @"vm_id": vmID ?: NSNull.null, @"subject": self.original, @"started": self.started, @"host_boot_id": self.boot } options:0 error:nil];
+    if (!bytes || !bytes.length || bytes.length > 8192 || pwrite(7, bytes.bytes, bytes.length, 0) != (ssize_t)bytes.length
+        || ftruncate(7, bytes.length) || fsync(7) || ![self current:&after size:bytes.length]) return NO;
+    unsigned char observed[8192];
+    return pread(7, observed, bytes.length, 0) == (ssize_t)bytes.length && memcmp(observed, bytes.bytes, bytes.length) == 0
+        && [self current:&after size:bytes.length];
+}
+@end
+
 @interface Carrier : NSObject <VZVirtualMachineDelegate>
 @property(strong) VZVirtualMachine *vm;
 @property(strong) VZVirtioSocketConnection *connection;
@@ -116,6 +178,7 @@ static BOOL parentPipe(NSDictionary *original) {
 @property BOOL forcing;
 @property uint64_t connectDeadline;
 @property(strong) dispatch_source_t watcher;
+@property(strong) TerminalRecord *terminal;
 - (void)stop;
 - (void)fail:(NSString *)code;
 - (void)finish;
@@ -129,8 +192,13 @@ static BOOL parentPipe(NSDictionary *original) {
     [self stop];
 }
 - (void)finish {
-    if (self.vm.state != VZVirtualMachineStateStopped) return;
+    if (!self.vm || self.vm.state != VZVirtualMachineStateStopped) return;
+    if (!self.closing) alarm(10);
     self.closing = YES;
+    if (![self.terminal writeEvent:@"stopped" vmID:self.vmID]) {
+        if (!self.failed) emit(@{ @"version": @1, @"event": @"failed", @"vm_id": self.vmID, @"code": @"VM_STOP_UNKNOWN" });
+        _exit(3);
+    }
     emit(@{ @"version": @1, @"event": @"stopped", @"vm_id": self.vmID });
     _exit(self.failed ? 1 : 0);
 }
@@ -215,12 +283,18 @@ int main(int argc, const char *argv[]) {
         if (argc != 1 && !probe) return 2;
         signal(SIGPIPE, SIG_IGN); signal(SIGTERM, cancelRequest); signal(SIGINT, cancelRequest); signal(SIGALRM, deadline);
         NSDictionary *original = subject(); BOOL available = original && getuid() != 0 && VZVirtualMachine.isSupported;
-        if (!original || !emit(@{ @"version": @1, @"event": @"ready", @"available": @(available), @"subject": original })) return 2;
+        if (!original) return 2;
+        if (!probe) alarm(10);
+        TerminalRecord *terminal = probe ? nil : [[TerminalRecord alloc] initWithSubject:original];
+        if (!emit(@{ @"version": @1, @"event": @"ready", @"available": @(available), @"subject": original })) {
+            [terminal writeEvent:@"not_started" vmID:nil]; return 2;
+        }
         if (probe) return 0;
-        if (!available) { emit(@{ @"version": @1, @"event": @"failed", @"vm_id": NSNull.null, @"code": @"VIRTUALIZATION_UNAVAILABLE" }); return 2; }
+        if (!available) { emit(@{ @"version": @1, @"event": @"failed", @"vm_id": NSNull.null, @"code": @"VIRTUALIZATION_UNAVAILABLE" }); [terminal writeEvent:@"not_started" vmID:nil]; return 2; }
+        if (!terminal) { emit(@{ @"version": @1, @"event": @"failed", @"vm_id": NSNull.null, @"code": @"INVALID_CONFIGURATION" }); return 2; }
         alarm(10); size_t remaining = 16384;
         NSDictionary *input = readFrame(&remaining, 5000);
-        BOOL valid = closed(input, @[@"version", @"command", @"vm_id", @"parent_started", @"cpu_count", @"memory_bytes", @"kernel_sha256", @"initrd_sha256", @"disk"])
+        BOOL valid = closed(input, @[@"version", @"command", @"vm_id", @"parent_started", @"cpu_count", @"memory_bytes", @"kernel_sha256", @"initrd_sha256", @"disk", @"terminal"])
             && integer(input[@"version"], 1) && [input[@"version"] intValue] == 1 && [input[@"command"] isEqual:@"configure"]
             && matches(input[@"vm_id"], @"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
             && [input[@"parent_started"] isEqual:original[@"parent_started"]]
@@ -230,9 +304,9 @@ int main(int argc, const char *argv[]) {
             && [input[@"memory_bytes"] unsignedLongLongValue] >= VZVirtualMachineConfiguration.minimumAllowedMemorySize
             && [input[@"memory_bytes"] unsignedLongLongValue] % (1024 * 1024) == 0
             && matches(input[@"kernel_sha256"], @"^[0-9a-f]{64}$") && matches(input[@"initrd_sha256"], @"^[0-9a-f]{64}$")
-            && [original isEqual:subject()] && parentPipe(original)
+            && [original isEqual:subject()] && parentPipe(original) && [terminal matchesFile:input[@"terminal"]]
             && fixedMaterial(3, input[@"kernel_sha256"]) && fixedMaterial(4, input[@"initrd_sha256"]) && privateDisk(input[@"disk"]);
-        if (!valid) { emit(@{ @"version": @1, @"event": @"failed", @"vm_id": NSNull.null, @"code": @"INVALID_CONFIGURATION" }); return 2; }
+        if (!valid) { emit(@{ @"version": @1, @"event": @"failed", @"vm_id": NSNull.null, @"code": @"INVALID_CONFIGURATION" }); [terminal writeEvent:@"not_started" vmID:nil]; return 2; }
         VZLinuxBootLoader *loader = [[VZLinuxBootLoader alloc] initWithKernelURL:[NSURL fileURLWithPath:@"/dev/fd/3"]];
         loader.initialRamdiskURL = [NSURL fileURLWithPath:@"/dev/fd/4"];
         loader.commandLine = @"rdinit=/init apparmor=1 security=apparmor cgroup_no_v1=all cloud-init=disabled";
@@ -246,8 +320,8 @@ int main(int argc, const char *argv[]) {
         config.entropyDevices = @[[[VZVirtioEntropyDeviceConfiguration alloc] init]];
         config.socketDevices = @[[[VZVirtioSocketDeviceConfiguration alloc] init]];
         config.networkDevices = @[]; config.directorySharingDevices = @[]; config.serialPorts = @[];
-        if (!disk || ![config validateWithError:&error]) { emit(@{ @"version": @1, @"event": @"failed", @"vm_id": input[@"vm_id"], @"code": @"INVALID_CONFIGURATION" }); return 2; }
-        carrier = [[Carrier alloc] init]; carrier.vmID = input[@"vm_id"];
+        if (!disk || ![config validateWithError:&error]) { emit(@{ @"version": @1, @"event": @"failed", @"vm_id": input[@"vm_id"], @"code": @"INVALID_CONFIGURATION" }); [terminal writeEvent:@"not_started" vmID:input[@"vm_id"]]; return 2; }
+        carrier = [[Carrier alloc] init]; carrier.vmID = input[@"vm_id"]; carrier.terminal = terminal;
         carrier.vm = [[VZVirtualMachine alloc] initWithConfiguration:config]; carrier.vm.delegate = carrier;
         carrier.watcher = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
         dispatch_source_set_timer(carrier.watcher, DISPATCH_TIME_NOW, 100ll * NSEC_PER_MSEC, 10ll * NSEC_PER_MSEC);

@@ -15,7 +15,7 @@ interface CarrierHost {
   terminate(original: WorkerProcessIdentity): void
 }
 type Profile = Omit<MacUserSandboxVmConfiguration, 'version' | 'command' | 'parent_started'>
-type Materials = readonly [number, number, number]
+type Materials = readonly [number, number, number, number]
 const unavailable = () => new RuntimeRpcError('NOT_READY', '本机私有 VM 载体无法核验；请查看执行保护诊断后重试。')
 const closed = (v: unknown, fields: string): v is Record<string, unknown> => !!v && typeof v === 'object'
   && !Array.isArray(v) && Object.keys(v).sort().join(',') === fields
@@ -36,16 +36,19 @@ export class MacUserSandboxVmCarrier {
     const attempt = this.attempt = {}
     let session: CarrierSession | undefined
     try {
-      if (!closed(input, 'cpu_count,disk,initrd_sha256,kernel_sha256,memory_bytes,vm_id') || !uuid(input.vm_id)
+      if (!closed(input, 'cpu_count,disk,initrd_sha256,kernel_sha256,memory_bytes,terminal,vm_id') || !uuid(input.vm_id)
         || !integer(input.cpu_count) || !integer(input.memory_bytes) || input.memory_bytes % 1048576 !== 0
         || typeof input.kernel_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(input.kernel_sha256)
         || typeof input.initrd_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(input.initrd_sha256)
         || !closed(input.disk, 'bytes,device,inode') || !integer(input.disk.bytes)
         || typeof input.disk.device !== 'string' || !/^[1-9][0-9]{0,19}$/.test(input.disk.device)
         || typeof input.disk.inode !== 'string' || !/^[1-9][0-9]{0,19}$/.test(input.disk.inode)
-        || !Array.isArray(materials) || materials.length !== 3 || new Set(materials).size !== 3
+        || !closed(input.terminal, 'device,inode')
+        || typeof input.terminal.device !== 'string' || !/^[1-9][0-9]{0,19}$/.test(input.terminal.device)
+        || typeof input.terminal.inode !== 'string' || !/^[1-9][0-9]{0,19}$/.test(input.terminal.inode)
+        || !Array.isArray(materials) || materials.length !== 4 || new Set(materials).size !== 4
         || !materials.every(fd => integer(fd) && fd > 2)) throw unavailable()
-      const profile = Object.freeze({ ...input, disk: Object.freeze({ ...input.disk }) }), fds = [...materials] as [number, number, number]
+      const profile = Object.freeze({ ...input, disk: Object.freeze({ ...input.disk }), terminal: Object.freeze({ ...input.terminal }) }), fds = [...materials] as [number, number, number, number]
       this.host.assertOwner(); await this.host.requireCurrent(); this.host.assertOwner()
       const observed = this.host.inspectProcess(process.pid), program = this.host.program()
       if (!observed || observed.pid !== process.pid || observed.owner !== String(process.getuid!()) || observed.owner === '0'
@@ -85,10 +88,10 @@ class CarrierSession {
   private readonly exited: Promise<void>
   private stopping?: Promise<'stopped' | 'unknown'>
 
-  constructor(private readonly program: string, private readonly config: MacUserSandboxVmConfiguration, materials: [number, number, number],
+  constructor(private readonly program: string, private readonly config: MacUserSandboxVmConfiguration, materials: [number, number, number, number],
     private readonly parent: WorkerProcessIdentity, private readonly host: CarrierHost) {
     this.child = spawn(program, [], { cwd: '/', env: { PATH: '/usr/bin:/bin', LANG: 'C' },
-      stdio: ['pipe', 'pipe', 'pipe', ...materials, 'pipe'] })
+      stdio: ['pipe', 'pipe', 'pipe', materials[0], materials[1], materials[2], 'pipe', materials[3]] })
     const channels: readonly (NodeJS.ReadableStream | NodeJS.WritableStream | null | undefined)[] = this.child.stdio
     this.transport = channels[6] as Duplex
     this.exited = new Promise(resolve => this.child.once('close', () => { this.ended = true; this.changed(); resolve() }))
