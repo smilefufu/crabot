@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { ClientError, z } from 'crabot-client'
 import { isExecutionProtectionStatus, isSetUserSandboxPreferenceResult,
   type ExecutionControlReasonCode, type ExecutionProtectionStatus, type SetUserSandboxPreferenceRequest } from 'crabot-shared/dist/execution-protection-status.js'
@@ -104,7 +104,30 @@ export function ExecutionProtectionCard() {
   const [saving, setSaving] = useState(false)
   const [settingError, setSettingError] = useState('')
   const mutation = useRef<AbortController | null>(null)
-  useEffect(() => () => mutation.current?.abort(), [])
+  const recheck = useCallback(() => {
+    setChecking(true)
+    setRefreshCount(count => count + 1)
+  }, [])
+  useEffect(() => {
+    const cancel = () => {
+      mutation.current?.abort()
+      mutation.current = null
+    }
+    const restore = (event: PageTransitionEvent) => {
+      if (!event.persisted) return
+      setSaving(false)
+      setConfirmDisable(false)
+      setSettingError('')
+      recheck()
+    }
+    window.addEventListener('pagehide', cancel)
+    window.addEventListener('pageshow', restore)
+    return () => {
+      window.removeEventListener('pagehide', cancel)
+      window.removeEventListener('pageshow', restore)
+      cancel()
+    }
+  }, [recheck])
   useEffect(() => {
     const controller = new AbortController()
     async function readStatus() {
@@ -154,11 +177,6 @@ export function ExecutionProtectionCard() {
     } catch { toast.error('请选中详情中的诊断文本复制') }
   }
 
-  const recheck = () => {
-    setChecking(true)
-    setRefreshCount(count => count + 1)
-  }
-
   const savePolicy = async (policy: SetUserSandboxPreferenceRequest['desired_policy']) => {
     if (!user || mutation.current) return
     const request = new AbortController()
@@ -179,8 +197,8 @@ export function ExecutionProtectionCard() {
     } catch (error) {
       if (!request.signal.aborted) setSettingError(settingFailureMessage(error))
     } finally {
-      mutation.current = null
       if (!request.signal.aborted) {
+        mutation.current = null
         setSaving(false)
         setConfirmDisable(false)
         recheck()
