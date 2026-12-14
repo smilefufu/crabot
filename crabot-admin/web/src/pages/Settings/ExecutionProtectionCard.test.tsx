@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type { ExecutionProtectionStatus } from 'crabot-shared'
+import { ClientError } from 'crabot-client'
 import { beforeEach, expect, it, vi } from 'vitest'
 import { ExecutionProtectionCard } from './ExecutionProtectionCard'
 
@@ -140,4 +141,37 @@ it('shows the risks before submitting a user sandbox opt-out, then refreshes the
   expect(request.mock.calls[1][0]).toBe('/execution-protection/user/setting')
   expect(JSON.parse(request.mock.calls[1][2].body)).toEqual({ desired_policy: 'disabled', expected_revision: 3 })
   expect(screen.queryByRole('alert')).toBeNull()
+})
+
+it.each([
+  [new ClientError('forbidden', 'private response', 403, { code: 'FORBIDDEN', message: 'private response' }), '本次设置未获得授权'],
+  [new ClientError('conflict', 'private response', 409, { code: 'NOT_READY' }), '当前无法提交设置'],
+  [new ClientError('conflict', 'private response', 409, { code: 'OUTCOME_UNKNOWN' }), '本次请求没有返回可核实的保存结果'],
+  [new ClientError('timeout', 'private response'), '本次请求没有返回可核实的保存结果'],
+  [new ClientError('conflict', 'private response', 409, { code: 'FORBIDDEN' }), '本次请求没有返回可核实的保存结果'],
+] as const)('keeps a specific safe recovery step after an unsuccessful setting change (%s)', async (failure, expected) => {
+  const active: ExecutionProtectionStatus = {
+    ...status, deployment_mode: 'user', state: 'ready', reason_codes: [],
+    user_sandbox: { platform: 'linux', desired_policy: 'enabled', running_policy: 'enabled', settings_revision: 3, owner_verification: 'available' },
+  }
+  request.mockResolvedValueOnce(active).mockRejectedValueOnce(failure).mockResolvedValueOnce(active)
+  render(<ExecutionProtectionCard />)
+  fireEvent.click(await screen.findByRole('button', { name: '关闭沙盒…' }))
+  fireEvent.click(screen.getByRole('button', { name: '了解风险，关闭沙盒' }))
+  const error = await screen.findByRole('alert')
+  expect(error).toHaveTextContent(expected)
+  expect(error).toHaveTextContent('核对')
+  expect(screen.queryByText(/private response/)).toBeNull()
+  expect(await screen.findByText('基础执行保护已就绪')).toBeVisible()
+  expect(request.mock.calls.map(([path]) => path)).toEqual([
+    '/execution-protection/status', '/execution-protection/user/setting', '/execution-protection/status',
+  ])
+})
+
+it('gives a mode-neutral next step when the current installation cannot be read', async () => {
+  request.mockRejectedValueOnce(new Error('private socket'))
+  render(<ExecutionProtectionCard />)
+  expect(await screen.findByText('当前执行保护状态暂无法核验')).toBeVisible()
+  expect(screen.getByText(/重新连接管理后台/)).toBeVisible()
+  expect(screen.queryByText(/请系统管理员检查服务器/)).toBeNull()
 })

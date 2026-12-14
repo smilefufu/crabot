@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { z } from 'crabot-client'
+import { ClientError, z } from 'crabot-client'
 import { isExecutionProtectionStatus, isSetUserSandboxPreferenceResult,
   type ExecutionControlReasonCode, type ExecutionProtectionStatus, type SetUserSandboxPreferenceRequest } from 'crabot-shared/dist/execution-protection-status.js'
 import { Button } from '../../components/Common/Button'
@@ -78,6 +78,18 @@ const userRepairs: Record<ExecutionControlReasonCode, string> = {
   OWNER_UNVERIFIED: '用安装 Crabot 的本机账号打开管理后台并重新核验。',
 }
 
+function settingFailureMessage(error: unknown): string {
+  if (error instanceof ClientError && error.body && typeof error.body === 'object' && 'code' in error.body) {
+    if (error.status === 403 && error.body.code === 'FORBIDDEN') {
+      return '本次设置未获得授权。请核对当前登录，关闭沙盒时需由安装用户在本机完成身份确认。'
+    }
+    if (error.status === 409 && error.body.code === 'NOT_READY') {
+      return '当前无法提交设置。请核对刷新后的选择和本机设置服务是否可用，再决定是否重试。'
+    }
+  }
+  return '本次请求没有返回可核实的保存结果。请先核对刷新后的下次启动策略，再决定是否重试。'
+}
+
 export function ExecutionProtectionCard() {
   const toast = useToast()
   const [status, setStatus] = useState<ExecutionProtectionStatus>()
@@ -86,6 +98,7 @@ export function ExecutionProtectionCard() {
   const [desktopOpen, setDesktopOpen] = useState(false)
   const [confirmDisable, setConfirmDisable] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [settingError, setSettingError] = useState('')
   const mutation = useRef<AbortController | null>(null)
   useEffect(() => () => mutation.current?.abort(), [])
   useEffect(() => {
@@ -145,6 +158,7 @@ export function ExecutionProtectionCard() {
     const request = new AbortController()
     mutation.current = request
     setSaving(true)
+    setSettingError('')
     try {
       const result = await getWebClient().request('/execution-protection/user/setting', z.unknown(), {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -156,8 +170,8 @@ export function ExecutionProtectionCard() {
         throw new Error('Unverified sandbox preference')
       }
       toast.success(result.restart_required ? '设置已保存，重启 Crabot 后生效。' : '沙盒设置已保存。')
-    } catch {
-      if (!request.signal.aborted) toast.error('无法确认沙盒设置已保存。请核对刷新后的状态再重试。')
+    } catch (error) {
+      if (!request.signal.aborted) setSettingError(settingFailureMessage(error))
     } finally {
       mutation.current = null
       if (!request.signal.aborted) {
@@ -173,6 +187,7 @@ export function ExecutionProtectionCard() {
       <Button variant="secondary" disabled={checking} onClick={recheck}>重新核验</Button>
     }>
       <p role="status" className="settings-card__hint">{message}</p>
+      {settingError && <p role="alert" className="settings-card__hint">{settingError}</p>}
       {disabled && <p role="alert" className="settings-card__hint">
         Crabot 正以你的账号直接运行命令和工具，可以访问该账号可用的文件和凭据。
       </p>}
@@ -205,7 +220,7 @@ export function ExecutionProtectionCard() {
               </li>
             ))}
           </ul>
-        ) : !user && <p className="settings-card__hint">{unknownRepair}</p>}
+        ) : !user && <p className="settings-card__hint">{status ? unknownRepair : '请重新连接管理后台，然后点「重新核验」查看本实例的执行保护状态。'}</p>}
         <p className="settings-card__hint">处理后点「重新核验」，确认显示「基础执行保护已就绪」。</p>
       </>}
       {status && <details>
