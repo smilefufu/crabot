@@ -71,9 +71,9 @@ def main():
     package = temporary / 'crabot-x64-current-build/package-proof.json'
     proof = json.loads(package.read_bytes())
     archive = package.parent / 'current-system-linux-x64.tar.gz'
-    assert proof['source']=='b26e33d53a55d596e86f283ccbd4efa0c2e66840'
-    assert proof['seal']=='08ab754f0bf698ccddc0cb11d24bb9af11b0dd06a2de23c44e6557691a51480c'
-    assert proof['sha256']=='2c960334a74283e3a216fad37d0a6c15baafc0e180528239fdb2716a982501a0'
+    assert proof['source']=='6c2cea5028000d4f2ed288dadd1219d4516b230f'
+    assert proof['seal']=='93f4478ccc9e841f25f98bbd8aa6f5a3e7c98467826f499e9026704dad701948'
+    assert proof['sha256']=='9bded24eb533df7f292841ebd141d718e22848d6fefc6b823d49fae03e011b89'
     identity = lambda info: (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
     original = archive.stat()
     assert stat.S_ISREG(original.st_mode) and not archive.is_symlink() and original.st_size == proof['bytes']
@@ -131,7 +131,7 @@ WantedBy=multi-user.target
     user_data.write_text('#cloud-config\n' + json.dumps({'hostname': 'crabot-x64-current', 'ssh_pwauth': False, 'write_files': files,
                          'runcmd': [['systemctl', 'daemon-reload'], ['systemctl', 'enable', '--now', 'crabot-x64-qualification.service']]}) + '\n')
     metadata = stage / 'meta-data'
-    metadata.write_text('instance-id: crabot-x64-r9-20261214\nlocal-hostname: crabot-x64-current\n')
+    metadata.write_text('instance-id: crabot-x64-p130-20261214\nlocal-hostname: crabot-x64-current\n')
     network = stage / 'network-config'
     network.write_text(json.dumps({'version': 2, 'ethernets': {'test-nic': {'match': {'macaddress': '52:54:00:12:34:56'},
                               'dhcp4': True, 'optional': True}}}) + '\n')

@@ -714,6 +714,15 @@ def wait_returned():
         return not any(kind in ('domain','commitment') or kind=='work_slot' and item.get('lease') or kind=='pool_lease' and item['kind']=='work' for kind,item in state) and not inventory() and not list((STATE/'plans').glob('deletion-source-*')) and not list((STATE/'domain-gc').glob('*.json'))
     wait_for(settled, 'work quota and original metadata returned', 82, 0.95)
 
+def verify_reused_slots(previous, current):
+    assert len(previous) == len(current) == 2
+    def slots(proofs):
+        return {slot['baseline_id']: commitment['resources'] for _,commitment,slot,_ in proofs}
+    assert len(slots(previous)) == 2 and slots(previous) == slots(current)
+    domain_ids = {domain['domain_id'] for domain,_,_,_ in previous + current}
+    lease_ids = {slot['lease']['lease_id'] for _,_,slot,_ in previous + current}
+    assert len(domain_ids) == len(lease_ids) == 4
+
 def git_round(pair, number):
     gates = [GitReadGate(fixture, 12000000 + secrets.randbelow(900000)) for fixture in pair]
     previous = []

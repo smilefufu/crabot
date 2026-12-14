@@ -1,8 +1,8 @@
-name: Temporary R9 native x64 pool full chain
+name: Temporary P130 native x64 pool full chain
 on:
   push:
     branches:
-      - test/sandbox-x64-r9-20261214
+      - test/sandbox-x64-p130-20261214
     paths:
       - .github/workflows/sandbox-x64-r9-kvm.yml
       - .github/scripts/sandbox-x64-current-host.py
@@ -13,18 +13,18 @@ permissions:
   contents: read
   actions: read
 jobs:
-  native-r9-chain:
+  native-p130-chain:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Reuse the successful immutable native R9 package
+      - name: Reuse the verified native P130 package
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 49149418155
+          run-id: 49195699192
           name: x64-r9-formal-package
           path: ${{ runner.temp }}/crabot-x64-current-build
       - name: Preflight exact package, fixture and Root evidence handoff
@@ -42,7 +42,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: x64-r9-pool-evidence
+          name: x64-p130-pool-evidence
           retention-days: 14
           compression-level: 0
           if-no-files-found: warn
@@ -54,7 +54,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: x64-r9-pool-failed-guest
+          name: x64-p130-pool-failed-guest
           retention-days: 7
           compression-level: 1
           if-no-files-found: ignore

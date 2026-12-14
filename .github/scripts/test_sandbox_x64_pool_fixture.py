@@ -45,6 +45,26 @@ class OriginalRetirement(unittest.TestCase):
             business.was_released(self.previous,self.current+[('domain',{'domain_id':'original-domain','state':'ready'})],None)
 
 
+class SlotReuse(unittest.TestCase):
+    def proof(self, slot, domain, lease, memory=128):
+        return ({'domain_id': domain}, {'resources': {'memory_bytes': memory, 'pids': 16}},
+                {'baseline_id': slot, 'lease': {'lease_id': lease}}, [])
+
+    def test_concurrent_owners_can_exchange_the_original_slots(self):
+        before = [self.proof('s1','d1','l1'), self.proof('s2','d2','l2',256)]
+        after = [self.proof('s2','d3','l3',256), self.proof('s1','d4','l4')]
+        business.verify_reused_slots(before, after)
+
+    def test_each_original_slot_amount_and_new_identity_is_required(self):
+        before = [self.proof('s1','d1','l1'), self.proof('s2','d2','l2')]
+        valid = self.proof('s1','d3','l3')
+        for invalid in [self.proof('s3','d4','l4'), self.proof('s1','d4','l4'),
+                        self.proof('s2','d4','l4',64), self.proof('s2','d1','l4'),
+                        self.proof('s2','d4','l1'), self.proof('s2','d3','l3')]:
+            with self.subTest(proof=invalid), self.assertRaises(AssertionError):
+                business.verify_reused_slots(before, [valid, invalid])
+
+
 class TerminalDelivery(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory()

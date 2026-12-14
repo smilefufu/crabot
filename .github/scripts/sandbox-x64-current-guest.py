@@ -16,7 +16,7 @@ HERE = Path('/var/lib/crabot-x64-qualification')
 STATE = Path('/var/lib/crabot-execution')
 CASE = json.loads((HERE / 'input.json').read_bytes())
 SEAL, EXPECTED_COMMIT = CASE['seal'], CASE['source']
-TAG = 'native-x64-r9'
+TAG = 'native-x64-p130'
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8', 'DEBIAN_FRONTEND': 'noninteractive'}
 os.umask(0o077)
 
@@ -172,9 +172,7 @@ try:
         save('git-round-one' if first else 'git-after-reboot', one)
         if first:
             after, two = git_round(actual, 2)
-            for old, new in zip(before, after):
-                assert old[2]['baseline_id'] == new[2]['baseline_id'] and old[0]['domain_id'] != new[0]['domain_id']
-                assert old[1]['resources'] == new[1]['resources'] and old[2]['lease']['lease_id'] != new[2]['lease']['lease_id']
+            verify_reused_slots(before, after)
             save('git-round-two-reused', {**two, 'same_slots_new_domains': True, 'same_resources_new_leases': True})
     finally:
         for fixture in actual:
