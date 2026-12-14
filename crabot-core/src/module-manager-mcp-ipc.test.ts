@@ -17,6 +17,12 @@ it.each([
     params: { operation: 'close', session_id: 'a0000000-0000-4000-8000-000000000001' }, result: { failed: true, code: 'FORBIDDEN' } },
   { method: 'agent_user_external_worker', brokerOption: 'agentUserExternalWorker', scenario: 'no-native-facility',
     params: { operation: 'close', session_id: 'a0000000-0000-4000-8000-000000000001' }, result: { failed: true, code: 'NOT_READY' } },
+  { method: 'agent_user_external_worker', brokerOption: 'agentUserExternalWorker', scenario: 'new-handle',
+    params: { operation: 'open', worker_id: 'original-worker', incarnation_id: 'b0000000-0000-4000-8000-000000000001', impl: 'codex', source: { kind: 'spawn' } },
+    result: { session_ref: 'fixed-provider-ref' } },
+  { method: 'agent_user_external_worker', brokerOption: 'agentUserExternalWorker', scenario: 'wrong-handle',
+    params: { operation: 'open', worker_id: 'original-worker', incarnation_id: 'b0000000-0000-4000-8000-000000000001', impl: 'codex', source: { kind: 'spawn' } },
+    result: { failed: true, code: 'OUTCOME_UNKNOWN' } },
   { method: 'agent_managed_codex_session', brokerOption: 'agentManagedCodexBroker',
     params: { operation: 'close', session_id: 'a0000000-0000-4000-8000-000000000001' }, result: { stopped: true } },
 ])('binds $method to the original native Agent child and rejects old authorization after stop', async exchange => {
@@ -35,10 +41,15 @@ it.each([
     } catch(error) { fs.writeFileSync(${JSON.stringify(receipt)},JSON.stringify({failed:true,code:String(error.code??'unknown')})) }
     process.on('SIGTERM',()=>{clearInterval(timer);process.exit(0)})
   `)
-  let guard: (() => void) | undefined, owner: unknown
-  const broker = { call: vi.fn(async (original: object, params: unknown, current: () => void, work: () => void) => {
+  let guard: (() => void) | undefined, owner: unknown, issuedSessionId: string | undefined
+  const broker = { call: vi.fn(async (original: object, params: unknown, current: () => void, work: () => void, id?: string) => {
     owner = original;guard = current;current();work()
     expect(params).toEqual(exchange.params)
+    if (exchange.scenario === 'new-handle' || exchange.scenario === 'wrong-handle') {
+      expect(id).toMatch(/^[a-f0-9-]{36}$/);issuedSessionId = id
+      return { session_id: exchange.scenario === 'new-handle' ? id : 'c0000000-0000-4000-8000-000000000001',
+        session_ref: 'fixed-provider-ref' }
+    }
     return exchange.result
   }), revokeDesktopPreparation: vi.fn(), revokeOwner: vi.fn(), drain: vi.fn(async () => {}) }
   const mm = new ModuleManager({ port: 19999, modules: [], shutdown_timeout: 0.2 }, data,
@@ -52,10 +63,13 @@ it.each([
     await expect(mm.dispatchRuntimeCall({ target: 19999, method: exchange.method, params: exchange.params }))
       .rejects.toHaveProperty('code', 'FORBIDDEN')
     await mm.startModuleProcess('crabot-agent')
-    await vi.waitFor(async () => expect(JSON.parse(await fs.readFile(receipt, 'utf8'))).toEqual(exchange.result), { timeout: 5000 })
+    await vi.waitFor(async () => {
+      const message = JSON.parse(await fs.readFile(receipt, 'utf8'))
+      expect(message).toEqual(exchange.scenario === 'new-handle' ? { ...exchange.result, session_id: issuedSessionId } : exchange.result)
+    }, { timeout: 5000 })
     const child = mm.processes.get('crabot-agent'), state = mm.childStates.get(child)
     expect(state.mcpIdentity).toMatchObject({ pid: child.pid, parent: process.pid, executable: process.execPath })
-    if (exchange.scenario) {
+    if (exchange.scenario === 'system' || exchange.scenario === 'no-native-facility') {
       expect(broker.call).not.toHaveBeenCalled()
       return
     }

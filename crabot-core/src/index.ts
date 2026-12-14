@@ -1079,12 +1079,17 @@ export class ModuleManager {
     const control = this.agentUserExternalWorker
     if (!control) throw new RuntimeRpcError('NOT_READY', '尚未核实本机外部 Worker 的工具沙盒、整树限额和退出回收。请查看管理后台的执行保护状态。')
     if (request.operation === 'open' || request.operation === 'input') workAllowed()
-    const result = await control.call(state, request, current, workAllowed)
+    const sessionId = request.operation === 'open' ? crypto.randomUUID() : request.session_id
+    const result = await control.call(state, request, current, workAllowed, sessionId)
     try { current() } catch (error) {
       if (request.operation === 'observe') throw error
       throw new RuntimeRpcError('OUTCOME_UNKNOWN', '原 Agent 已更换，无法向原会话确认这次操作的结果。')
     }
-    return parsePersonalExternalWorkerResult(request, result)
+    const reply = parsePersonalExternalWorkerResult(request, result)
+    if ('session_id' in reply && reply.session_id !== sessionId) {
+      throw new RuntimeRpcError('OUTCOME_UNKNOWN', '执行设施未返回原会话的结果，请从原任务查看状态。')
+    }
+    return reply
   }
 
   private async handleAgentWorkerTerminal(params: unknown, context?: RpcHandlerContext): Promise<import('crabot-shared/dist/agent-worker-terminal.js').AgentWorkerTerminalResult> {
