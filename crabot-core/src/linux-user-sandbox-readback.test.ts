@@ -36,6 +36,37 @@ function fixture() {
 }
 
 const test = it.skipIf(process.platform === 'win32')
+test('paces each fresh personal readiness check before opening Root and leaves capacity for work', async () => {
+  const f = fixture()
+  f.status.state = 'ready'; f.status.reason_codes = []
+  const work = (await f.protection.bindProtectedWork!())!
+  const opened: number[] = []
+  vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] })
+  try {
+    connect.mockImplementation(async () => {
+      opened.push(performance.now())
+      return { call: f.call, close: f.close }
+    })
+    const burst = Promise.allSettled(Array.from({ length: 8 }, () => work.assertReady()))
+    await vi.advanceTimersByTimeAsync(600)
+    const results = await burst
+    expect(results.filter(r => r.status === 'fulfilled')).toHaveLength(4)
+    expect(opened).toEqual([0, 200, 400, 600])
+    for (const r of results) if (r.status === 'rejected') expect(r.reason.code).toBe('SERVICE_UNAVAILABLE')
+    const verify = work.assertReady()
+    const refused = expect(verify).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
+    await vi.advanceTimersByTimeAsync(199)
+    expect(opened).toHaveLength(4)
+    f.status.state = 'unknown'
+    await vi.advanceTimersByTimeAsync(1)
+    await refused
+    expect(opened).toHaveLength(5)
+    expect(f.call.mock.calls.map(([r]) => r.method)).toEqual(['read_user_sandbox_setting',
+      ...Array(5).fill(['read_user_sandbox_setting', 'get_status']).flat()])
+    expect(f.close).toHaveBeenCalledTimes(6)
+  } finally { vi.useRealTimers() }
+})
+
 test('binds protected work to this Core and checks the current policy and backend again at each admission', async () => {
   const f = fixture()
   f.setting.settings_revision = 0

@@ -17,6 +17,7 @@ const unavailable = () => new RuntimeRpcError('NOT_READY', '无法核实本机�
 export function linuxUserSandboxReadback(coreRoot: string, dataDir: string, version: string | null) {
   const native = require('../../scripts/lib/process-identity.cjs')
   const { assertSelectedCli } = require('../../scripts/lib/cli-location.cjs')
+  const waitForReadinessSlot: () => Promise<void> = require('../../scripts/lib/execution-readiness.cjs')(unavailable)
   function current() {
     const installation = assertSelectedCli(coreRoot), uid = process.getuid?.()
     if (process.platform !== 'linux' || !uid || uid !== process.geteuid?.() || (process.env.CRABOT_PORT_OFFSET || '0') !== '0'
@@ -31,6 +32,7 @@ export function linuxUserSandboxReadback(coreRoot: string, dataDir: string, vers
   async function query(includeStatus: boolean) {
     let client: ExecutionControlClient | undefined
     try {
+      if (includeStatus) await waitForReadinessSlot()
       const runtime = current()
       client = await connectExecutionControl('/run/crabot-execution-control', native.inspectPeerCredentials,
         { inFlight: 1, frameBytes: 8192, pendingBytes: 16392, requestMs: 2000 })

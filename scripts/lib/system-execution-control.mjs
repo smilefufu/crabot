@@ -7,6 +7,7 @@ import { SystemRegistry, systemError } from './system-registry.mjs'
 import { assertSystemControlAvailable, assertSystemServiceStartAllowed, ownSystemEntry, applySystemUserBinding, systemMaintenanceAllowsStart, readSystemBootId } from './system-context.mjs'
 import cliLocation from './cli-location.cjs'
 import hostExecution from './system-host-execution.cjs'
+import createReadinessWait from './execution-readiness.cjs'
 import { connectExecutionControl } from '../../crabot-core/dist/execution-control-client.js'
 import { readSystemUserPermit, verifyRootDirectory } from './system-user.mjs'
 import { coordinatorIsRunning, coordinatorOwnsPid } from './system-coordinator.mjs'
@@ -31,26 +32,7 @@ const unavailable = reason => {
   return Object.assign(systemError(repairMessages[code], 'CRABOT_EXECUTION_UNAVAILABLE'), { reason_code: code })
 }
 
-const readinessSpacingMs = 200
-const readinessQueueLimit = 4
-const readinessWaitMs = 1000
-let nextReadinessAt = 0
-let pendingReadiness = 0
-let readinessQueue = Promise.resolve()
-
-async function waitForReadinessSlot() {
-  if (pendingReadiness >= readinessQueueLimit) throw unavailable('CAPACITY_WAIT')
-  const deadline = performance.now() + readinessWaitMs
-  pendingReadiness++
-  const slot = readinessQueue.then(async () => {
-    const delay = Math.ceil(nextReadinessAt - performance.now())
-    if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay))
-    if (performance.now() >= deadline) throw unavailable('CAPACITY_WAIT')
-    nextReadinessAt = performance.now() + readinessSpacingMs
-  })
-  readinessQueue = slot.catch(() => {})
-  try { await slot } finally { pendingReadiness-- }
-}
+const waitForReadinessSlot = createReadinessWait(() => unavailable('CAPACITY_WAIT'))
 
 /** Called before MM creates any employee state. A configuration flag or an own PID file is not a birth proof. */
 export async function verifyManagedSystemCoreStartup(root, { required, entry, open, waitMs = 15000 } = {}) {
