@@ -81,7 +81,7 @@ export async function recoverMacUserVmForCore(coreRoot: string, dataDir: string)
     const selected = await selectedMacUserVmCore(coreRoot, dataDir)
     if (!selected) return undefined
     const physical = new MacUserVmPhysicalOwner(selected)
-    try { return physical.recover() === 'held' ? 'PRIOR_RUNTIME_UNSETTLED' : undefined }
+    try { return physical.recoverStatusReason() }
     finally { physical.close() }
   } catch (error) { return error === missingRegistration ? 'STORAGE_UNAVAILABLE' : 'CONTROL_UNVERIFIED' }
 }

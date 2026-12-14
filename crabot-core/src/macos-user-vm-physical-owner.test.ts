@@ -114,6 +114,34 @@ describe.skipIf(process.platform !== 'darwin')('macOS original VM reservations',
     expect(owner.recover()).toBe('held')
     expect(owner.read()).toEqual(f.prior)
   })
+  it.each(['missing-disk', 'replaced-disk', 'missing-terminals', 'missing-stable-id', 'unbound'] as const)(
+    'reports verified storage faults separately while retaining the reservation for %s', fault => {
+      const f = fixture(), original = f.prior.original!
+      if (fault === 'missing-disk' || fault === 'replaced-disk') fs.renameSync(f.disk, f.disk + '.kept')
+      if (fault === 'replaced-disk') fs.writeFileSync(f.disk, 'disk', { mode: 0o600 })
+      if (fault === 'missing-terminals') fs.renameSync(f.terminal, f.terminal + '.kept')
+      if (fault === 'missing-stable-id') { original.host_boot_id = randomUUID(); original.disk.persistent = null }
+      if (fault === 'unbound') original.native = null
+      f.store(f.record, f.prior)
+      const bytes = fs.readFileSync(f.record), inode = fs.statSync(f.record).ino
+      const owner = f.open()
+      expect(owner.recoverStatusReason()).toBe(fault === 'unbound' || fault === 'missing-stable-id'
+        ? 'PRIOR_RUNTIME_UNSETTLED' : 'STORAGE_UNAVAILABLE')
+      expect(owner.read().physical_outcome).toBe('held')
+      expect(fs.readFileSync(f.record)).toEqual(bytes)
+      expect(fs.statSync(f.record).ino).toBe(inode)
+    },
+  )
+  it('reports an unsettled original process ahead of a missing disk', () => {
+    const f = fixture(), original = f.prior.original!
+    original.core = require('../../scripts/lib/process-identity.cjs').inspectProcess(process.pid)
+    original.native!.parent = original.core.pid
+    f.store(f.record, f.prior)
+    fs.renameSync(f.disk, f.disk + '.kept')
+    const owner = f.open()
+    expect(owner.recoverStatusReason()).toBe('PRIOR_RUNTIME_UNSETTLED')
+    expect(owner.read()).toEqual(f.prior)
+  })
   it('preserves the original reservation when the OS lock is acquired on its same-name replacement', () => {
     const f = fixture(), writer = path.join(f.facility, macVmWriter)
     fs.renameSync(writer, writer + '.kept'); fs.writeFileSync(writer, 'different bytes', { mode: 0o600 })

@@ -298,6 +298,29 @@ export class MacUserVmPhysicalOwner {
 
   /** Reconcile only the VM's host reservation. Guest work and its ledger stay untouched. */
   recover(): MacUserVmOwnerRecord['physical_outcome'] {
+    const outcome = this.recoverOriginal()
+    return outcome === 'STORAGE_UNAVAILABLE' ? 'held' : outcome
+  }
+
+  recoverStatusReason(): 'STORAGE_UNAVAILABLE' | 'PRIOR_RUNTIME_UNSETTLED' | undefined {
+    try {
+      const outcome = this.recoverOriginal()
+      if (outcome !== 'STORAGE_UNAVAILABLE') return outcome === 'held' ? 'PRIOR_RUNTIME_UNSETTLED' : undefined
+    } catch (error) {
+      const failure = error as NodeJS.ErrnoException
+      if (failure.code !== 'ENOENT' || failure.path !== path.join(this.facility, 'disk.raw')) throw error
+    }
+    const original = this.read().original
+    if (original?.native) {
+      const { probeKnownProcessExit } = require('../../scripts/lib/known-process-exit.cjs')
+      try {
+        if (probeKnownProcessExit([original.core, original.native]).state === 'stopped') return 'STORAGE_UNAVAILABLE'
+      } catch { /* The earlier process generation is still unverified. */ }
+    }
+    return 'PRIOR_RUNTIME_UNSETTLED'
+  }
+
+  private recoverOriginal(): MacUserVmOwnerRecord['physical_outcome'] | 'STORAGE_UNAVAILABLE' {
     const prior = this.read(), original = prior.original
     if (!original || prior.physical_outcome !== 'held' || !original.native) return prior.physical_outcome
     if (this.currentCarrier && isDeepStrictEqual(original.core, native().inspectProcess(process.pid))) {
@@ -316,11 +339,25 @@ export class MacUserVmPhysicalOwner {
     const diskName = path.join(this.facility, 'disk.raw'), disk = fs.openSync(diskName, readFlags)
     try {
       const diskStat = pinned(disk, diskName, false, true)
-      if (diskStat.size !== BigInt(original.disk.bytes) || !matches(original.disk, disk)) return 'held'
+      if (diskStat.size !== BigInt(original.disk.bytes)) return 'STORAGE_UNAVAILABLE'
+      const diskIdentity = fileId(disk)
+      if (!sameMacVmOriginalFile(original.disk, diskIdentity, changedBoot)) {
+        // Earlier-boot device numbers alone cannot prove that the original was replaced.
+        if (!changedBoot && (original.disk.device !== diskIdentity.device || original.disk.inode !== diskIdentity.inode)
+          || original.disk.persistent && diskIdentity.persistent && !isDeepStrictEqual(original.disk.persistent, diskIdentity.persistent)) {
+          return 'STORAGE_UNAVAILABLE'
+        }
+        return 'held'
+      }
+      let missingSlots = 0
       for (const slot of [0, 1]) {
         const name = path.join(this.facility, 'terminal-' + slot)
         let terminal: number
-        try { terminal = fs.openSync(name, readFlags) } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; throw error }
+        try { terminal = fs.openSync(name, readFlags) } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+          missingSlots++
+          continue
+        }
         try {
           const terminalStat = pinned(terminal, name, false, true)
           if (terminalStat.size > 8192n || !matches(original.terminal, terminal)) continue
@@ -337,7 +374,7 @@ export class MacUserVmPhysicalOwner {
           return outcome
         } finally { fs.closeSync(terminal) }
       }
-      return 'held'
+      return missingSlots === 2 ? 'STORAGE_UNAVAILABLE' : 'held'
     } finally { fs.closeSync(disk) }
   }
   private observeOriginal(original: MacUserVmOriginalIntent, producer: WorkerProcessIdentity, terminalFd: number,
