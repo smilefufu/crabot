@@ -9,7 +9,8 @@ const components = {
   'computer-use': ['scripts/prepare-computer-use.mjs', 'scripts/lib/computer-use-runtime.cjs', 'scripts/computer-use/runtime.json', 'crabot-mcp-tools/dist/computer-use/service.js'],
 }
 export async function verifyReleasePackage(root, version, { run = runBounded } = {}) {
-  if (existsSync(join(root, 'core-release.json'))) {
+  const bundled = ['core-release.json', 'core-files.json', 'product-runtime.json', '.product-runtime']
+  if (bundled.some(file => existsSync(join(root, file)))) {
     await verifyCoreRelease(root, { version: version?.replace(/^v/, '') })
     return // Complete bundled payloads do not run network/dependency preparers.
   }

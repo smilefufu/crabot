@@ -72,11 +72,27 @@ test('asset selection uses Windows ZIP and rejects unpublished architectures', (
   assert.match(release.getReleaseUrls('v2026.10.12.4', 'darwin-x64').url, /darwin-x64\.tar\.gz$/)
   assert.throws(() => release.detectPlatform('linux', 'arm64'), /unsupported platform/)
 })
-test('legacy v4 checks Scrapling and rejects mixed or incomplete new Cua packages', async t => {
-  const { verifyReleasePackage } = await import('../release-package.mjs')
+function legacyV4(t) {
   const root = fixture(t)
   const files = ['cli.mjs', 'package.json', 'dist/cli/main.js', 'scripts/start.mjs', 'crabot-memory/pyproject.toml', 'crabot-memory/uv.lock', 'scripts/prepare-scrapling.mjs', 'scripts/lib/scrapling-runtime.cjs', 'scripts/scrapling/runtime.json', 'scrapling-runtime.json']
   for (const file of files) { mkdirSync(join(root, file, '..'), { recursive: true }); writeFileSync(join(root, file), file.endsWith('package.json') ? '{}' : '') }
+  return root
+}
+for (const marker of ['core-files.json', 'product-runtime.json', '.product-runtime']) {
+  test(`upgrade rejects a missing Core manifest before legacy component checks when ${marker} remains`, async t => {
+    const { verifyReleasePackage } = await import('../release-package.mjs')
+    const root = legacyV4(t)
+    if (marker === '.product-runtime') mkdirSync(join(root, marker))
+    else writeFileSync(join(root, marker), '{}')
+    const calls = []
+    await assert.rejects(verifyReleasePackage(root, 'v2026.10.12.4', { run: async (...args) => calls.push(args) }),
+      { code: 'CRABOT_CORE_INTEGRITY' })
+    assert.equal(calls.length, 0)
+  })
+}
+test('legacy v4 checks Scrapling and rejects mixed or incomplete new Cua packages', async t => {
+  const { verifyReleasePackage } = await import('../release-package.mjs')
+  const root = legacyV4(t)
   const calls = []
   await verifyReleasePackage(root, 'v2026.10.12.4', { run: async (...args) => calls.push(args) })
   assert.equal(calls.length, 1)
