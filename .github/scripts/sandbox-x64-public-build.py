@@ -12,8 +12,8 @@ import time
 import urllib.parse
 import urllib.request
 
-SOURCE = 'b26e33d53a55d596e86f283ccbd4efa0c2e66840'
-VERSION = '0.0.0-sandbox-x64-20261214p129r9'
+SOURCE = '6c2cea5028000d4f2ed288dadd1219d4516b230f'
+VERSION = '0.0.0-sandbox-x64-20261214p130'
 
 
 def digest(file):

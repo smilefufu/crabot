@@ -1,10 +1,7 @@
 {
-  "source": "b26e33d53a55d596e86f283ccbd4efa0c2e66840",
-  "bundle_ref": "refs/heads/feat/harness-sandbox-admin-20261203",
-  "bytes": 3095615,
-  "sha256": "a7358e1f2a3ae9b2abae5782d14eedd49de22244cec2a548da1b02d88afa0b48",
-  "release_id": 473825419,
-  "asset_id": 875877249,
-  "release_tag": "sandbox-qualification-p09-20261208",
-  "draft": true
+  "source": "6c2cea5028000d4f2ed288dadd1219d4516b230f",
+  "bundle_ref": "refs/qualification/p130-source",
+  "bytes": 3056202,
+  "sha256": "c219a6d2f85aad5d1c717ce779b5ca66cc2d6d753930bfe2ac9b7661c350628d",
+  "transport": "same temporary QA branch; no product branch push or public release"
 }

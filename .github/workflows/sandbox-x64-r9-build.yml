@@ -1,8 +1,8 @@
-name: Temporary R9 same-source native x64 package
+name: Temporary P130 same-source native x64 package
 on:
   push:
     branches:
-      - test/sandbox-x64-r9-20261214
+      - test/sandbox-x64-p130-20261214
     paths:
       - .github/qualification/crabot-r9-source.bundle
       - .github/scripts/sandbox-x64-public-build.py
