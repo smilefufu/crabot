@@ -128,6 +128,12 @@ for (const scenario of ['startup-reappeared', 'startup-record-missing']) test(sc
 for (const scenario of ['system', 'ordinary', 'bad-lock', 'full', 'different-core', 'different-data', 'different-scope', 'old-state', 'publish-failed', 'replaced-lock', 'orphan-runtime']) test(scenario + ' refuses without new registration or dispatch', t => {
   const r = run(t, scenario); assert(r.error)
   assert.equal(r.writes, 0); assert.equal(r.events.some(value => value.startsWith('prepare:')), false)
+  if (scenario === 'different-data') {
+    assert.equal(r.error.stage, 'verify_data')
+    assert.equal(r.error.code, 'NOT_READY')
+    assert.equal(r.events.includes('role'), false, 'the ordinary role would create cli.lock in the unrelated directory')
+    assert.ok(r.events.includes('data-closed'))
+  }
   if (r.events.includes('acquire')) assert.equal(r.released, 1)
 })
 

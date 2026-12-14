@@ -73,6 +73,8 @@ export async function prepareLinuxUserInstallation(source, request) {
     if (present(path.join(registrations, String(request.uid), 'installation.json'))) {
       reader = new LinuxUserInstallationRegistry(source.core_id)
       previous = reader.readInstallation(request.uid)
+      // The ordinary preparation process takes a persistent cli.lock in this directory.
+      if (previous.data_dir !== request.data_dir) throw unavailable()
     } else {
       installation = openLinuxUserInstallation(request.uid, native, (next, old) => {
         assertCurrent()
@@ -94,7 +96,7 @@ export async function prepareLinuxUserInstallation(source, request) {
       sourceScope = scope
       const current = async () => { assertRegistration(); await verify(); assertRegistration() }
       await current()
-      if (previous && (previous.data_dir !== request.data_dir || previous.source_scope !== scope || previous.core_id !== source.core_id)) throw unavailable()
+      if (previous && (previous.source_scope !== scope || previous.core_id !== source.core_id)) throw unavailable()
       stage = 'publish_core'
       // Code publication has its own global lease; account/NSS checks belong at the surrounding phase boundaries.
       publication = await publishLinuxUserExecutionPayload({ sourceRoot: source.root, installRoot: payload, assertOwner: owner.assertOwner })
