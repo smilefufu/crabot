@@ -782,7 +782,7 @@ describe('P5 集成：manager 栈启动接线（Task 6）', () => {
     const stack = internals.managerStack!
     const traces = (agent as unknown as { traceStore: import('../../src/core/trace-store.js').TraceStore }).traceStore
     const pending = { episodeId: 'resume-pending', state: { key: 'test::pending' } } as import('../../src/manager/resume-checkpoint.js').ManagerResumeCheckpoint
-    const completed = { episodeId: 'resume-completed', state: { key: 'test::completed' } } as import('../../src/manager/resume-checkpoint.js').ManagerResumeCheckpoint
+    const completed = { episodeId: 'resume-completed', finished: true, state: { key: 'test::completed' } } as import('../../src/manager/resume-checkpoint.js').ManagerResumeCheckpoint
     traces.startManagerEpisode(pending.episodeId, pending.state.key, { type: 'human_message', summary: 'pending' })
     traces.startManagerEpisode(completed.episodeId, completed.state.key, { type: 'human_message', summary: 'completed' })
     traces.finishManagerEpisode(completed.episodeId, { status: 'completed', outcome: { summary: 'done' } })
@@ -973,6 +973,8 @@ describe('P5 集成：manager 栈启动接线（Task 6）', () => {
     const setDispatcher = vi.fn()
     const release = vi.fn().mockResolvedValue(undefined)
     const lateHandler = {
+      setBgShellJudge: vi.fn(),
+      setWorkerGoalResolver: vi.fn(),
       setBuiltinShellExitDispatcher: setDispatcher,
       setBuiltinChildExitDispatcher: vi.fn(),
       releaseRecoveredWorkerEntityExits: release,
