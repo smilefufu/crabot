@@ -5795,13 +5795,7 @@ export class WorkerHarness {
         const adapter = this.deps.adapters.get(incarnation.impl)
         if (adapter) {
           try {
-            await adapter.kill({
-              worker_id: receipt.worker_id,
-              seq: incarnation.seq,
-              impl: incarnation.impl,
-              session_ref: incarnation.session_ref,
-              query_id: receipt.query_id,
-            })
+            await adapter.kill(handleForIncarnation(receipt.worker_id, incarnation))
           } catch (error) {
             console.error(`[WorkerHarness] failed to stop recovered query ${receipt.query_id}:`, error)
           }
@@ -6072,13 +6066,7 @@ export class WorkerHarness {
         const adapter = this.deps.adapters.get(incarnation.impl)
         if (adapter) {
           try {
-            await adapter.kill({
-              worker_id: receipt.worker_id,
-              seq: incarnation.seq,
-              impl: incarnation.impl,
-              session_ref: incarnation.session_ref,
-              query_id: receipt.query_id,
-            })
+            await adapter.kill(handleForIncarnation(receipt.worker_id, incarnation))
           } catch (error) {
             console.error(`[WorkerHarness] failed to stop expired query ${receipt.query_id}:`, error)
           }
@@ -6954,6 +6942,9 @@ export class WorkerHarness {
           console.error(`[WorkerHarness] failed to settle expired redirect control operation ${executing.operation_id}:`, settlementError)
         })
         throw error
+      }
+      if (kind === 'stop' && incarnation.impl !== 'builtin' && (error as { code?: string } | null)?.code === 'OUTCOME_UNKNOWN') {
+        return this.settleControlOperation(executing, 'unknown', '无法核实原 Worker 的退出，请在管理后台查看执行保护状态。')
       }
       return this.settleControlOperation(
         executing,

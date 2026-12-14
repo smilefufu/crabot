@@ -50,7 +50,7 @@ import { AsyncMutex } from '../async-mutex.js'
 import { writeMetaAtomic, maxSeqOnDisk, latestModifiedMs } from '../meta-store.js'
 import { buildChildEnv } from '../../core/runtime-env.js'
 import { assertHostExecutionAllowed } from '../../engine/execution-protection.js'
-import { externalExecutionRestriction } from '../execution-policy.js'
+import { assertOriginalExternalStop, externalExecutionRestriction } from '../execution-policy.js'
 import { resolveNativeShellPath } from '../../utils/resolve-bash-path.js'
 import { buildScrubbedChildEnv } from '../connections/secret-env.js'
 import { workspaceGitBridgeEnv } from '../workspace-git-capability.js'
@@ -1803,11 +1803,15 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
 
   async kill(h: IncarnationHandle): Promise<void> {
     this.assertActive()
-    // Meta reconstruction makes kill work after an agent restart; missing meta and already-exited
-    // incarnations are both idempotent no-ops.
-    const runtime = await this.ensureRuntime(h)
-    if (!runtime) return
+    const key = instanceKey(h)
+    const restricted = !!externalExecutionRestriction(this.implId)
+    const runtime = restricted ? this.runtimes.get(key) : await this.ensureRuntime(h)
     await this.getMutex(h.worker_id).run(async () => {
+      if (restricted || externalExecutionRestriction(this.implId)) {
+        assertOriginalExternalStop(this.implId, h, runtime, this.runtimes.get(key) === runtime
+          && Boolean(runtime?.headlessChild))
+      }
+      if (!runtime) return
       if (runtime.controlState.kind === 'exited') return // 幂等:不覆盖原 ended_reason
       runtime.killed = true
       if (runtime.headlessChild) {

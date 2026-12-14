@@ -213,7 +213,10 @@ describe('Codex adapter original managed App Server session', () => {
     expect(await adapter.state(h)).toBe('idle')
     expect(changed).toHaveBeenCalledTimes(1); expect(changed).toHaveBeenCalledWith(h, 'idle', { completionSource: 'codex_turn_complete' })
     expect(session.close).not.toHaveBeenCalled()
+    const observations = session.observe.mock.calls.length
     expect(await adapter.readTerminal(h)).toMatchObject({ kind: 'headless_text', text: 'original output' })
+    expect(await adapter.readTerminal({ ...h, incarnation_id: randomUUID() })).toMatchObject({ kind: 'unavailable' })
+    expect(session.observe).toHaveBeenCalledTimes(observations)
     expect((await meta(root, h)).state).toBe('idle')
   })
 
@@ -373,6 +376,16 @@ describe('Codex adapter original managed App Server session', () => {
     await failed
     expect(changed).not.toHaveBeenCalled()
     await expect(adapter.state(h)).rejects.toThrow()
+  })
+
+  it('stops only the original bound Codex session when external execution is restricted', async () => {
+    const original = await adapter.spawn(spec)
+    for (const other of [{ ...original, incarnation_id: randomUUID() }, { ...original, incarnation_id: undefined }]) {
+      await expect(adapter.stop(other)).rejects.toHaveProperty('code', 'OUTCOME_UNKNOWN')
+    }
+    expect(session.close).not.toHaveBeenCalled()
+    await adapter.stop(original)
+    expect(session.close).toHaveBeenCalledOnce()
   })
 
   it('does not reopen an already stopped incarnation or repeat its opening input', async () => {
