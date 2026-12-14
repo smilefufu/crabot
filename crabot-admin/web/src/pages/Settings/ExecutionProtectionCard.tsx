@@ -60,7 +60,10 @@ const repairs: Record<ExecutionControlReasonCode, { title: string; summary: stri
   },
 }
 
-const unknownRepair = '还无法确定原因。请系统管理员检查服务器上的执行保护状态。'
+const unknownRepair = '本次未能确定原因。请展开「诊断详情」，点击「复制脱敏诊断」，将结果交给系统管理员。'
+const unknownSystemDetails = '请管理员运行 sudo crabot system status 核对实例状态。'
+  + '\n仅本实例异常时，请按核验时间核对账号、Core 进程身份及实际生效的 CPU、内存和进程数上限。'
+  + '\n多个实例同时异常时，请检查 crabot-execution.service 的状态和日志。'
 const unknownUserRepair = '本次核验没有取得具体原因。请重新核验，若仍无法确定，可复制诊断详情给管理员。'
 const userPlatform = { linux: 'Linux', darwin: 'macOS', win32: 'Windows' }
 const userBackendRepair = {
@@ -185,7 +188,7 @@ export function ExecutionProtectionCard() {
     ...(user?.platform === 'win32' && reasons.includes('BACKEND_UNAVAILABLE')
       ? ['在本人电脑的「事件查看器 → Windows 日志 → 应用程序」中，按任务失败时间查找 Application Error 或 Windows Error Reporting。如有对应记录，可记下故障模块名和异常代码。'] : []),
     ...(state === 'unknown' && reasons.length === 0
-      ? [user ? unknownUserRepair : '用服务器当前发行的 crabot system status 核对实际状态。'] : []),
+      ? [user ? unknownUserRepair : unknownSystemDetails] : []),
   ].join('\n') : readFailureDetails
 
   const copy = async () => {

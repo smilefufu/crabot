@@ -53,6 +53,21 @@ it('keeps the stopped-module repair visible after protection becomes ready witho
   expect(request.mock.calls.map(args => args[0])).toEqual(['/execution-protection/status', '/execution-protection/status'])
 })
 
+it('gives system administrators a per-instance check without claiming an unknown cause', async () => {
+  request.mockResolvedValueOnce({ ...status, state: 'unknown', reason_codes: [] })
+    .mockResolvedValueOnce({ ...status, state: 'ready', reason_codes: [] })
+  render(<ExecutionProtectionCard />)
+  expect(await screen.findByText('当前执行保护状态暂无法核验')).toBeVisible()
+  expect(screen.getByText(/未能确定原因.*复制脱敏诊断.*系统管理员/)).toBeVisible()
+  fireEvent.click(screen.getByText('诊断详情'))
+  expect(screen.getByText(/sudo crabot system status.*仅本实例.*CPU、内存和进程数.*多个实例/)).toBeVisible()
+  expect(screen.queryByText(/BACKEND_UNAVAILABLE|RESOURCE_UNVERIFIED|PRIOR_RUNTIME_UNSETTLED/)).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: '重新核验' }))
+  expect(await screen.findByText('基础执行保护已就绪')).toBeVisible()
+  expect(screen.queryByText(/仅本实例/)).toBeNull()
+  expect(request.mock.calls.map(args => args[0])).toEqual(['/execution-protection/status', '/execution-protection/status'])
+})
+
 it('reports an unknown observation after a failed check and hides the system card for unverified modes', async () => {
   request.mockRejectedValueOnce(new Error('/private/raw-socket'))
     .mockResolvedValueOnce({ ...status, deployment_mode: 'unverified', state: 'unknown', reason_codes: [], core_version: null })
@@ -259,5 +274,5 @@ it('gives a mode-neutral next step when the current installation cannot be read'
   render(<ExecutionProtectionCard />)
   expect(await screen.findByText('当前执行保护状态暂无法核验')).toBeVisible()
   expect(screen.getByText(/重新连接管理后台/)).toBeVisible()
-  expect(screen.queryByText(/请系统管理员检查服务器/)).toBeNull()
+  expect(screen.queryByText(/未能确定原因.*复制脱敏诊断.*系统管理员/)).toBeNull()
 })
