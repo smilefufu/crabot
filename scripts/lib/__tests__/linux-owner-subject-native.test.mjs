@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
+import { createInterface } from 'node:readline'
 import fs from 'node:fs'
 import nativeBuild from '../native-build.cjs'
 
@@ -13,6 +14,7 @@ const directory = process.platform === 'linux' ? path.dirname(nativeBuild.resolv
 const subject = directory ? require(path.join(directory, 'crabot-owner-subject.node')) : null
 const native = directory ? require(path.join(directory, 'crabot-native.node')) : null
 const live = process.platform === 'linux' && process.getuid() > 0 && fs.existsSync('/run/dbus/system_bus_socket')
+const holder = path.join(root, 'scripts/linux-user-owner.cjs')
 const query = (method, name) => JSON.parse(execFileSync('/usr/bin/busctl', ['--system', '--json=short', '--timeout=2s',
   'call', 'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', method, ...(name ? ['s', name] : [])],
 { encoding: 'utf8', timeout: 3000, maxBuffer: 8192, env: { PATH: '/usr/bin:/bin', LANG: 'C' } })).data[0]
@@ -31,6 +33,34 @@ test('Linux native subject API accepts no endpoint or forged handle', { skip: pr
   assert.throws(() => subject.close({}), { code: 'CRABOT_OWNER_SUBJECT' })
   if (process.getuid() === 0) assert.throws(() => subject.open(), { code: 'CRABOT_OWNER_SUBJECT' })
 })
+
+test('the fixed owner holder rejects arguments, root and unsupported systems without reporting a subject', () => {
+  assert.ok(fs.statSync(holder).isFile())
+  const reject = args => assert.throws(() => execFileSync(process.execPath, [holder, ...args],
+    { timeout: 3000, stdio: 'pipe' }), error => error.status === 1 && !error.stdout.length && !error.stderr.length)
+  reject(['--user', '1000'])
+  if (process.platform !== 'linux' || !process.getuid()) reject([])
+})
+
+for (const mode of ['eof', 'unexpected input']) {
+  test('fixed holder releases the same connection after ' + mode, { skip: !live, timeout: 10000 }, async t => {
+    const child = spawn(process.execPath, [holder], { cwd: '/', stdio: 'pipe', env: { PATH: '/usr/bin:/bin', LANG: 'C' } })
+    const closed = once(child, 'close')
+    t.after(async () => { if (child.exitCode === null && child.signalCode === null) child.kill();await closed })
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
+    const first = await lines.next()
+    assert.equal(first.done, false)
+    const reported = JSON.parse(first.value)
+    assert.deepEqual(Object.keys(reported).sort(), ['bus_id', 'bus_name'])
+    assert.equal(reported.bus_id, query('GetId'))
+    assert.equal(query('GetConnectionUnixUser', reported.bus_name), process.getuid())
+    assert.equal(query('GetConnectionUnixProcessID', reported.bus_name), child.pid)
+    child.stdin.end(mode === 'eof' ? '' : 'approve\n')
+    assert.deepEqual(await closed, [mode === 'eof' ? 0 : 1, null])
+    assert.equal((await lines.next()).done, true)
+    requireDisconnected(reported.bus_name)
+  })
+}
 
 test('native subject binds the actual user, process and bus; late old close cannot release its replacement', { skip: !live }, t => {
   const prior = process.env.DBUS_SYSTEM_BUS_ADDRESS
