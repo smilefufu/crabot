@@ -285,6 +285,12 @@ function mapError(prefix: string, error: unknown): ToolCallResult {
       isError: true,
     }
   }
+  if (details.code === 'WORKER_THREAD_MISMATCH') {
+    return {
+      output: `${prefix} 失败 [WORKER_THREAD_MISMATCH]: ${message}`,
+      isError: true,
+    }
+  }
   return { output: `${prefix} 失败: ${message}`, isError: true }
 }
 
@@ -312,6 +318,7 @@ function summarizeWorker(worker: LedgerWorker) {
       },
     } : {}),
     ...(worker.task.closed ? { task_closed: { at: worker.task.closed.at, by: worker.task.closed.by } } : {}),
+    ...(worker.report_to.thread_id ? { thread_id: worker.report_to.thread_id } : {}),
     ...(mainline ? { incarnation_state: mainline.state, impl: mainline.impl } : {}),
     updated_at: worker.updated_at,
   }
@@ -485,22 +492,28 @@ export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
         },
         impl: { type: 'string', enum: WORKER_IMPL_IDS as unknown as string[], description: '执行器实现,缺省按部署偏好' },
         workspace: { type: 'string', description: '已确认项目在本机的实际目录；同项目复用同一路径。无法确定项目或远程查询不需要本机项目文件时省略，使用默认工作区的隔离任务目录；远程路径写入任务说明' },
+        thread_id: { type: 'string', description: '可选群内 Thread ID（宿主自动装配讨论原文）；不传为主聊天' },
       },
       required: ['title', 'prompt'],
     },
     isReadOnly: false,
     call: async (input, callContext): Promise<ToolCallResult> => {
-      const { title, prompt, impl, workspace } = input as {
+      const { title, prompt, impl, workspace, thread_id } = input as {
         title?: string
         prompt?: string
         impl?: string
         workspace?: string
+        thread_id?: unknown
       }
       if (!title || typeof title !== 'string') return invalid('spawn_worker: title 必填且为字符串')
       if (!prompt || typeof prompt !== 'string') return invalid('spawn_worker: prompt 必填且为字符串')
       if (impl !== undefined && !isWorkerImplId(impl)) {
         return invalid(`spawn_worker: impl 取值非法 '${impl}',合法值: ${WORKER_IMPL_IDS.join('/')}`)
       }
+      if (thread_id !== undefined && (typeof thread_id !== 'string' || thread_id.trim().length === 0)) {
+        return invalid('spawn_worker: thread_id 必须为非空字符串')
+      }
+      const trimmedThreadId = thread_id !== undefined ? thread_id.trim() : undefined
 
       const ctx = context()
       if (!ctx.principalPermissions) return invalid('CAPABILITY_UNKNOWN: 缺少可信主体授权，无法新建执行器。')
@@ -516,13 +529,17 @@ export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
             // triggerType 覆盖(如 Task 8 的 scheduled 路由)。
             trigger_type: ctx.triggerType ?? 'message',
           },
-          report_to: ctx.reportTo,
+          report_to: {
+            ...ctx.reportTo,
+            ...(trimmedThreadId && trimmedThreadId !== '0' ? { thread_id: trimmedThreadId } : {}),
+          },
           target_session: ctx.targetSession,
           // 权限档位随 spawn 下传并落盘(§8.2)——worker 之后所有化身都用这一份,
           // 不再回头查会话级缓存。
           principal_permissions: ctx.principalPermissions,
           impl,
           workspace,
+          ...(trimmedThreadId !== undefined ? { thread_id: trimmedThreadId } : {}),
         }
         const caller = workerRequestCaller(callContext)
         const result = caller ? await harness.spawnRequestWorker(spawnParams, caller) : { status: 'spawned' as const, worker: await harness.spawnWorker(spawnParams) }
@@ -559,21 +576,27 @@ export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
           type: 'boolean',
           description: '是否立即改变当前任务方向；CLI 执行器先中断并确认完成，再投递文本。',
         },
+        thread_id: { type: 'string', description: '当前请求关联的群内 Thread ID（须与创建时一致，宿主自动增量同步）；不传视为主聊天' },
       },
       required: ['worker_id', 'text'],
     },
     isReadOnly: false,
     call: async (input, callContext): Promise<ToolCallResult> => {
-      const { worker_id, text, immediate_redirect } = input as {
+      const { worker_id, text, immediate_redirect, thread_id } = input as {
         worker_id?: string
         text?: string
         immediate_redirect?: unknown
+        thread_id?: unknown
       }
       if (!worker_id || typeof worker_id !== 'string') return invalid('send_to_worker: worker_id 必填且为字符串')
       if (typeof text !== 'string' || text.length === 0) return invalid('send_to_worker: text 必填且为非空字符串')
       if (immediate_redirect !== undefined && typeof immediate_redirect !== 'boolean') {
         return invalid('send_to_worker: immediate_redirect 必须为布尔值')
       }
+      if (thread_id !== undefined && (typeof thread_id !== 'string' || thread_id.trim().length === 0)) {
+        return invalid('send_to_worker: thread_id 必须为非空字符串')
+      }
+      const trimmedThreadId = thread_id !== undefined ? thread_id.trim() : undefined
 
       const deadlineAt = Date.now() + INPUT_DELIVERY_TIMEOUT_MS
       try {
@@ -584,6 +607,7 @@ export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
           deadline_at: new Date(deadlineAt).toISOString(),
           ...(workerRequestCaller(callContext) ? { authorize: async () => { await authorizeWorker(worker_id, callContext) } } : {}),
           ...(immediate_redirect !== undefined ? { immediate_redirect } : {}),
+          ...(trimmedThreadId !== undefined ? { thread_id: trimmedThreadId } : {}),
           ...(legacyContinuationAuth ? { legacyContinuationAuth } : {}),
         })
         if (result.status === 'delivered' && !isFrozenWorkerContext()) deps.onWorkerContinuation?.(worker_id)

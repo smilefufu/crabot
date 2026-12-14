@@ -302,6 +302,45 @@ describe('dispatchOutboundMessage', () => {
     expect(sendPayload.features?.quote_message_id).toBe('parent-msg-99')
   })
 
+  it('thread_id → features.thread_id，并与 quote_message_id 组合透传且保留回传 thread_id', async () => {
+    const captured: Array<{ method: string; payload: unknown }> = []
+    const onDispatched = vi.fn()
+    const deps: OutboundDispatchDeps = {
+      authorizeFile: async () => {},
+      rpcClient: {
+        call: vi.fn(async (_port: number, method: string, payload: unknown) => {
+          captured.push({ method, payload })
+          if (method === 'send_message') {
+            return { platform_message_id: 'm-thread-1', sent_at: '2026-12-14T10:00:00.000Z', thread_id: 'thread-root-7' }
+          }
+          return {}
+        }),
+      } as never,
+      moduleId: 'm',
+      resolveChannelPort: async () => 19009,
+      getAdminPort: async () => 19001,
+      onDispatched,
+    }
+
+    const entry = makeEntry({ quote_message_id: 'msg-quote-5', thread_id: 'thread-root-7' })
+    const res = await dispatchOutboundMessage(entry, deps)
+
+    const sendCall = captured.find((c) => c.method === 'send_message')
+    const sendPayload = sendCall!.payload as {
+      features?: { quote_message_id?: string; thread_id?: string }
+    }
+    expect(sendPayload.features).toEqual({
+      quote_message_id: 'msg-quote-5',
+      thread_id: 'thread-root-7',
+    })
+    expect(res).toEqual({
+      platform_message_id: 'm-thread-1',
+      sent_at: '2026-12-14T10:00:00.000Z',
+      thread_id: 'thread-root-7',
+    })
+    expect(onDispatched).toHaveBeenCalledWith(entry, res)
+  })
+
   it('resolveChannelPort 失败 → 抛错', async () => {
     const deps: OutboundDispatchDeps = {
       authorizeFile: async () => {},

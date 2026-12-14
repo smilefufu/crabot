@@ -153,6 +153,19 @@ import {
   type HistoricalHarnessEvent,
 } from './worker-events'
 import { WorkerContextStore, type WorkerContext } from './context-store'
+import {
+  WorkerThreadCursorStore,
+  WorkerThreadMismatchError,
+  normalizeWorkerThreadId,
+  parseOptionalThreadId,
+  prepareContinuationThreadContext,
+  prepareSpawnThreadContext,
+  resolveEffectiveThreadId,
+  type FetchThreadHistoryFn,
+  type PreparedContinuationThreadContext,
+  type PreparedSpawnThreadContext,
+} from './thread-context.js'
+export { WorkerThreadMismatchError } from './thread-context.js'
 import { captureWorkspaceInstructions } from './workspace-instructions'
 import { WorkspaceGitInspector, workspaceGitError, appendWorkspaceGitObservation, summarizeWorkspaceGit } from './workspace-git-inspector'
 import {
@@ -806,6 +819,8 @@ export interface HarnessDeps {
   readonly validateLegacyContinuationAuth?: (auth: LegacyContinuationAuth) => Promise<boolean>
   /** Stops background recovery delivery from creating new work during shutdown. */
   readonly isClosing?: () => boolean
+  /** Fetches channel thread messages for Worker thread context injection. */
+  readonly fetchThreadHistory?: FetchThreadHistoryFn
 }
 
 interface WorkerTurnActivityRead {
@@ -823,6 +838,7 @@ export interface SpawnWorkerParams {
   readonly impl?: WorkerImplId
   readonly workspace?: string
   readonly goal?: string
+  readonly thread_id?: string
   /**
    * 派活时 manager 按 `origin.creator_friend_id` 算好的发起人权限档位(§8.2"manager 算好
    * 结果随 spawn 下传")。builtin adapter 把它随 workspace/origin 一起落盘,该 worker 之后
@@ -841,6 +857,7 @@ export interface HarnessSendToWorkerOptions {
   /** Interrupt a non-builtin mainline before delivering this direction change. */
   readonly immediate_redirect?: boolean
   readonly managerKey?: ManagerKey
+  readonly thread_id?: string
   /** Absolute deadline created by the Manager tool before authorization starts. */
   readonly deadline_at?: string
   readonly onSettled?: InboxItem['onSettled']
@@ -1062,10 +1079,12 @@ export class WorkerHarness {
   }
 
   private readonly deps: HarnessDeps
+  private readonly threadCursorStore: WorkerThreadCursorStore
 
   constructor(deps: HarnessDeps) {
     this.deps = wrapLedgerForWorkerTaskClosed(deps)
     this.contextStore = new WorkerContextStore(deps.workersDir)
+    this.threadCursorStore = new WorkerThreadCursorStore(deps.workersDir)
     this.inputDeliveryStore = new InputDeliveryStore(deps.workersDir)
     this.queryReceiptStore = new QueryReceiptStore(deps.workersDir)
     this.turnStore = new WorkerTurnStore(deps.workersDir)
@@ -1343,6 +1362,7 @@ export class WorkerHarness {
   async spawnRequestWorker(p: SpawnWorkerParams, caller: ConversationRequestAuthority): Promise<{ status: 'spawned' | 'existing'; worker: LedgerWorker }> {
     this.deps.assertExecutionAdmission?.()
     if (p.builtin) throw new Error('REQUEST_SPAWN_RUNTIME_MUST_BE_HOST_CONFIGURED')
+    const requestThreadId = resolveEffectiveThreadId(p.thread_id, p.report_to.thread_id)
     const guard = this.deps.requestGuard?.()
     if (!guard) throw new Error('CAPABILITY_UNKNOWN: Worker request guard unavailable')
     const choices = new Map<RequestPermissionSource['kind'], WorkerImplId>()
@@ -1367,7 +1387,7 @@ export class WorkerHarness {
       return await caller.run(checkSpawn, async frame => {
         admitted = true
         if (p.managerKey !== frame.request.manager_key) throw new Error('Request spawn manager mismatch')
-        const workerId = `w-request-${sha256CanonicalJson([frame.request.request_id, caller.executionScope, p.title, p.prompt, p.impl ?? null, p.workspace ?? null, p.goal ?? null])}`
+        const workerId = `w-request-${sha256CanonicalJson([frame.request.request_id, caller.executionScope, p.title, p.prompt, p.impl ?? null, p.workspace ?? null, p.goal ?? null, requestThreadId ?? null])}`
         let mutex = this.requestSpawnMutexes.get(workerId)
         if (!mutex) { mutex = new AsyncMutex(); this.requestSpawnMutexes.set(workerId, mutex) }
         return mutex.run(() => caller.run(checkSpawn, async frame => {
@@ -1386,7 +1406,12 @@ export class WorkerHarness {
           }, async () => undefined)
           const worker = await this.spawnWorkerInternal({ ...p, impl: choices.get(frame.current.kind),
             origin: { ...p.origin, trigger_type: 'message', creator_friend_id: frame.source.sender_friend_id ?? undefined, request },
-            report_to: { channel_id: frame.source.message.session.channel_id, session_id: frame.source.message.session.session_id },
+            report_to: {
+              channel_id: frame.source.message.session.channel_id,
+              session_id: frame.source.message.session.session_id,
+              ...(requestThreadId ? { thread_id: requestThreadId } : {}),
+            },
+            ...(requestThreadId ? { thread_id: requestThreadId } : {}),
             target_session: { ...frame.source.message.session, type: 'group' }, principal_permissions: principal,
           }, workerId, recheckSpawn, (file, write, managed) => caller.run(source => checkFileAccess(source.resolved, file, '/', write, managed), async () => undefined))
           return { status: 'spawned' as const, worker }
@@ -1408,6 +1433,7 @@ export class WorkerHarness {
   private async spawnWorkerAdmitted(p: SpawnWorkerParams, workerId: string, beforeProvision?: () => Promise<void>, authorizeFile?: (file: string, write: boolean, managed: ManagedWorkspaceScope) => Promise<void>): Promise<LedgerWorker> {
     this.deps.assertExecutionAdmission?.()
     if (!p.principal_permissions) throw Object.assign(new Error('CAPABILITY_UNKNOWN: Worker principal unavailable'), { code: 'CAPABILITY_UNKNOWN' })
+    const effectiveThreadId = resolveEffectiveThreadId(p.thread_id, p.report_to.thread_id)
     const incarnationId = randomUUID()
     // P6-C §2：显式/省略统一走纯选择器（显式只查自己不 fallback；省略 default→固定顺序）。
     // 选择器抛 WORKER_IMPLEMENTATION_NOT_READY（含 ready list/reasons），无任何副作用。
@@ -1460,6 +1486,40 @@ export class WorkerHarness {
       const access = await checkFileAccess(p.principal_permissions, file, '/', write, managed)
       if (!access.allowed) throw new Error(access.reason)
     }
+    let preparedThread: PreparedSpawnThreadContext | undefined
+    if (effectiveThreadId && this.deps.fetchThreadHistory) {
+      try {
+        preparedThread = await prepareSpawnThreadContext({
+          workerId,
+          workersDir: this.deps.workersDir,
+          workspaceRoot: workspace.root,
+          isDefaultTaskWorkspace:
+            workspace.workspace_id === 'default' ||
+            (p.workspace === undefined && workspace.workspace_id === undefined),
+          channelId: p.report_to.channel_id,
+          sessionId: p.report_to.session_id,
+          threadId: effectiveThreadId,
+          prompt: p.prompt,
+          incarnationId,
+          impl,
+          now: this.deps.now(),
+          fetchThreadHistory: this.deps.fetchThreadHistory,
+          canReadFile: async (file) => {
+            try {
+              await authorize(file, false)
+              return true
+            } catch {
+              return false
+            }
+          },
+        })
+      } catch (error) {
+        releaseFence()
+        await disposeAdmission()
+        throw error
+      }
+    }
+    const assembledPrompt = preparedThread?.assembledPrompt ?? p.prompt
     return this.withLock(workerId, async () => {
       const startedAt = this.deps.now()
       const workspaceGit = (await this.checkWorkspaceGit(workspace.root, p.principal_permissions, undefined, authorize)).current
@@ -1486,7 +1546,11 @@ export class WorkerHarness {
           created_at: startedAt,
         },
         origin: p.origin,
-        report_to: p.report_to,
+        report_to: {
+          channel_id: p.report_to.channel_id,
+          session_id: p.report_to.session_id,
+          ...(effectiveThreadId ? { thread_id: effectiveThreadId } : {}),
+        },
         incarnations: [
           {
             incarnation_id: incarnationId,
@@ -1547,10 +1611,11 @@ export class WorkerHarness {
                 workspace_git: gitContext,
               })
             : undefined)
+        if (preparedThread?.writeContextFile) await preparedThread.writeContextFile()
         const spec: SpawnSpec = {
           worker_id: workerId,
           incarnation_id: incarnationId,
-          prompt: appendWorkspaceGitObservation(p.prompt, workspaceGit),
+          prompt: appendWorkspaceGitObservation(assembledPrompt, workspaceGit),
           workspace_git: gitContext,
           workspace,
           ...(impl === 'builtin' ? { workspace_instructions: instructions } : {}),
@@ -1645,10 +1710,18 @@ export class WorkerHarness {
           admissionRetained = true
         }
       }
+      if (preparedThread) {
+        await this.threadCursorStore.write(workerId, {
+          ...preparedThread.cursor,
+          ...(spawnedHandle.session_ref ? { session_ref: spawnedHandle.session_ref } : {}),
+          updated_at: now,
+        })
+      }
+
       const inbox = this.getInbox(workerId)
       inbox.release()
       if (initialState !== 'exited' && initialInput?.disposition === 'not_pasted') {
-        inbox.enqueueFront({ text: p.prompt, raw: false, enqueued_at: now })
+        inbox.enqueueFront({ text: assembledPrompt, raw: false, enqueued_at: now })
         inbox.hold('waiting_action')
       } else if (initialState !== 'exited' && initialInput?.disposition === 'pending_in_ui') {
         inbox.hold('input_pending')
@@ -1692,11 +1765,26 @@ export class WorkerHarness {
     return this.trackExecutionAdmission(() => this.sendToWorkerAdmitted(workerId, text, opts))
   }
 
+  private assertWorkerThreadMatch(
+    worker: LedgerWorker,
+    requestedThreadOpt: string | undefined,
+    enforce: boolean,
+  ): void {
+    if (!enforce) return
+    const workerThread = normalizeWorkerThreadId(worker.report_to.thread_id)
+    const requestedThread = normalizeWorkerThreadId(requestedThreadOpt)
+    if (workerThread !== requestedThread) {
+      throw new WorkerThreadMismatchError(worker.worker_id, workerThread, requestedThread)
+    }
+  }
+
   private async sendToWorkerAdmitted(
     workerId: string,
     text: string,
     opts?: HarnessSendToWorkerOptions,
   ): Promise<SendToWorkerResult | void> {
+    const requestedThreadOpt = parseOptionalThreadId(opts?.thread_id, 'thread_id')
+    const enforceThreadMatch = opts?.managerKey !== undefined || requestedThreadOpt !== undefined
     const inbox = this.getInbox(workerId)
     let enqueued = true
     let receipt: WorkerInputDeliveryReceipt | undefined
@@ -1712,6 +1800,58 @@ export class WorkerHarness {
 
     // "读台账状态 → 判断 cancelled/化身 → 入信箱"在同一临界区完成,不允许 check-then-act 跨 await。
     try {
+      this.assertSynchronousInputDeadline(synchronousDeadlineAt, deliveryId)
+      let preparedContinuation: PreparedContinuationThreadContext | undefined
+      const preFound = await this.deps.ledger.findWorker(workerId)
+      if (preFound) {
+        if (preFound.worker.task.status === 'closed') throw new TaskCancelledError(workerId)
+        this.assertWorkerThreadMatch(preFound.worker, requestedThreadOpt, enforceThreadMatch)
+        const preMainline = mainlineIncarnation(preFound.worker)
+        if (opts?.rejectStoppedParent && preMainline?.ended_reason === 'killed') {
+          throw new TaskCancelledError(workerId)
+        }
+        if (
+          enforceThreadMatch &&
+          preFound.worker.report_to.thread_id &&
+          this.deps.fetchThreadHistory &&
+          preMainline &&
+          isExecutableIncarnation(preMainline)
+        ) {
+          const preContext = await this.contextStore.read(workerId)
+          const preManaged = this.deps.workspaces.fileScope(workerId, preMainline.workspace)
+          const canReadFile = async (file: string): Promise<boolean> => {
+            if (!preContext?.principal_permissions) return false
+            try {
+              const access = await checkFileAccess(preContext.principal_permissions, file, '/', false, preManaged)
+              return access.allowed
+            } catch {
+              return false
+            }
+          }
+          const willHandoffFromExited =
+            preMainline.state === 'exited' &&
+            this.deps.adapters.get(preMainline.impl)?.capabilities().revive !== true
+          const runPrepare = () =>
+            prepareContinuationThreadContext({
+              worker: preFound.worker,
+              mainline: preMainline,
+              threadId: preFound.worker.report_to.thread_id!,
+              workersDir: this.deps.workersDir,
+              userText: text,
+              now: this.deps.now(),
+              cursorStore: this.threadCursorStore,
+              fetchThreadHistory: this.deps.fetchThreadHistory!,
+              canReadFile,
+              forceFullReload: willHandoffFromExited,
+            })
+          preparedContinuation =
+            synchronousDeadlineAt !== undefined && deliveryId !== undefined
+              ? await this.awaitWithinDeadline(runPrepare, synchronousDeadlineAt, deliveryId)
+              : await runPrepare()
+        }
+      }
+      const effectiveText = preparedContinuation?.effectiveText ?? text
+
       const prepare = () => this.withLock(workerId, async () => {
       this.assertSynchronousInputDeadline(synchronousDeadlineAt, deliveryId)
       const found = await this.deps.ledger.findWorker(workerId)
@@ -1724,6 +1864,8 @@ export class WorkerHarness {
       if (found.worker.task.status === 'closed') throw new TaskCancelledError(workerId)
       const mainline = requireMainlineIncarnation(found.worker)
       if (opts?.rejectStoppedParent && mainline.ended_reason === 'killed') throw new TaskCancelledError(workerId)
+      this.assertWorkerThreadMatch(found.worker, requestedThreadOpt, enforceThreadMatch)
+      await preparedContinuation?.writeContextFile?.()
       if (
         opts?.immediate_redirect === true &&
         isExecutableIncarnation(mainline) &&
@@ -1773,8 +1915,31 @@ export class WorkerHarness {
       }
 
       const durableReceipt = receipt
+      const commitThreadCursorIfDelivered = async (settlement: InboxSettlement) => {
+        if (!preparedContinuation?.nextCursor || settlement !== 'delivered') return
+        if (durableReceipt) {
+          const latestReceipt = await this.inputDeliveryStore.get(workerId, durableReceipt.delivery_id)
+          if (latestReceipt?.state !== 'delivered') return
+        }
+        const latestFound = await this.deps.ledger.findWorker(workerId)
+        const latestMainline = latestFound ? mainlineIncarnation(latestFound.worker) : undefined
+        const executableMainline = latestMainline && isExecutableIncarnation(latestMainline)
+          ? latestMainline
+          : undefined
+        await this.threadCursorStore.write(workerId, {
+          ...preparedContinuation.nextCursor,
+          ...(executableMainline
+            ? {
+                incarnation_id: executableMainline.incarnation_id ?? preparedContinuation.nextCursor.incarnation_id,
+                impl: executableMainline.impl,
+                ...(executableMainline.session_ref ? { session_ref: executableMainline.session_ref } : {}),
+              }
+            : {}),
+          updated_at: this.deps.now(),
+        })
+      }
       const item: InboxItem = {
-        text,
+        text: effectiveText,
         raw: opts?.raw ?? false,
         enqueued_at: this.deps.now(),
         allow_terminal_continuation: true,
@@ -1799,11 +1964,19 @@ export class WorkerHarness {
                 !this.isSynchronousInputDeadlineExpired(Date.parse(durableReceipt.deadline_at)) &&
                 (await this.inputDeliveryStore.get(workerId, durableReceipt.delivery_id))?.state === 'pending',
               onSettled: async (settlement, detail) => {
-                await this.settleDurableInput(durableReceipt, text, settlement, detail)
+                await this.settleDurableInput(durableReceipt, effectiveText, settlement, detail)
+                await commitThreadCursorIfDelivered(settlement)
                 await opts?.onSettled?.(settlement, detail)
               },
             }
-          : opts?.onSettled ? { onSettled: opts.onSettled } : {}),
+          : (preparedContinuation || opts?.onSettled)
+            ? {
+                onSettled: async (settlement, detail) => {
+                  await commitThreadCursorIfDelivered(settlement)
+                  await opts?.onSettled?.(settlement, detail)
+                },
+              }
+            : {}),
         ...(opts?.dedupeKey ? { dedupe_key: opts.dedupeKey } : {}),
         ...(opts?.legacyContinuationAuth ? { legacy_continuation_auth: opts.legacyContinuationAuth } : {}),
       }

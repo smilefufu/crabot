@@ -620,6 +620,31 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
     },
     isClosing: deps.isClosing,
     validateLegacyContinuationAuth: (auth) => principals.validateLegacyContinuationAuth(auth),
+    fetchThreadHistory: async ({ channel_id, session_id, thread_id, after, limit }) => {
+      const port = await deps.messagingDeps.resolveChannelPort(channel_id)
+      const result = await deps.messagingDeps.rpcClient.call<
+        {
+          session_id: string
+          thread_id: string
+          time_range?: { after?: string }
+          limit: number
+        },
+        { items?: ReadonlyArray<import('../workers/harness/thread-context.js').ThreadHistoryMessage> }
+      >(
+        port,
+        'get_history',
+        {
+          session_id,
+          thread_id,
+          ...(after ? { time_range: { after } } : {}),
+          limit: limit ?? 200,
+        },
+        deps.messagingDeps.moduleId,
+        undefined,
+        { timeoutMs: 20_000 },
+      )
+      return Array.isArray(result?.items) ? result.items : []
+    },
   }
 
   // --- step 2:把空壳 Map 交给 harness ---
