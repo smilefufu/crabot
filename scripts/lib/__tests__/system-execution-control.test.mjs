@@ -255,7 +255,7 @@ test('bursts of fresh Core readiness checks leave a bounded number of spaced Roo
 })
 
 for (const [code, message] of [
-  ['CAPACITY_WAIT', /可承诺额度不足/],
+  ['CAPACITY_WAIT', /可分配的资源不足/],
   ['NOT_READY', /必要保护尚未就绪/],
   ['INVALID_REQUEST', /发行.*版本/],
   ['SERVICE_UNAVAILABLE', /原因尚未确定/],
@@ -272,7 +272,11 @@ for (const [code, message] of [
       assert.match(error.message, /管理员/)
       assert.match(error.message, /核验|检查/)
       assert.doesNotMatch(error.message, /private-backend|sudo chmod|chmod -R|systemctl restart/)
-      if (code === 'CAPACITY_WAIT') assert.doesNotMatch(error.message, /服务尚未就绪|服务损坏/)
+      if (code === 'CAPACITY_WAIT') {
+        assert.match(error.message, /查看自己的任务.*等资源释放后.*重试原命令/)
+        assert.match(error.message, /管理员检查.*资源上限.*尚未确认退出.*保持执行保护开启/)
+        assert.doesNotMatch(error.message, /服务尚未就绪|服务损坏|已停止|自动重试/)
+      }
       if (code === 'NOT_READY') assert.match(error.message, /sudo crabot system status/)
       if (code === 'SERVICE_UNAVAILABLE') {
         assert.match(error.message, /systemctl status crabot-execution\.service --no-pager/)
