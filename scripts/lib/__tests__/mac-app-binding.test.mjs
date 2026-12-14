@@ -21,6 +21,22 @@ test('Mac GUI and owning bundled CLI resolve the same external data without copy
   assert.equal(readFileSync(join(f.dataDir, 'retained'), 'utf8'), 'business')
   assert.throws(() => binding.applyMacAppEnvironment(f.core, { home: f.home, env: { DATA_DIR: f.home } }), /冲突/)
 })
+test('sandbox status follows only the bound app and its original data directory', mac, async t => {
+  const { describeInstalledUserSandbox } = await import('../user-sandbox-readback.mjs')
+  const f = fixture(t)
+  const previous = process.env.HOME
+  process.env.HOME = f.home
+  t.after(() => { if (previous === undefined) delete process.env.HOME; else process.env.HOME = previous })
+  assert.equal(await describeInstalledUserSandbox(f.core, f.dataDir), undefined)
+  binding.writeMacAppBinding(f)
+  assert.match(await describeInstalledUserSandbox(f.core, f.dataDir), /沙盒状态暂时无法核验/)
+  assert.equal(await describeInstalledUserSandbox(f.core, f.home), undefined)
+  assert.equal(await describeInstalledUserSandbox(f.root, f.dataDir), undefined)
+  const moved = join(f.root, 'Other.app')
+  renameSync(f.appPath, moved)
+  assert.equal(await describeInstalledUserSandbox(join(moved, 'Contents/Resources/core'), f.dataDir), undefined)
+})
+
 test('source CLI ignores the Mac locator, including a broken locator', mac, t => {
   const f = fixture(t); binding.writeMacAppBinding(f)
   writeFileSync(binding.bindingFile(f.home), 'broken')

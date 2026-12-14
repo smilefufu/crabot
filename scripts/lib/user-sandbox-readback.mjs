@@ -27,6 +27,15 @@ export async function describeInstalledUserSandbox(root, dataDir, expectedGenera
   let scope
   try {
     scope = cliLocation.locateCliInstallation(root)?.scope
+    if (!scope && process.platform === 'darwin') {
+      const { default: mac } = await import('./mac-app-binding.cjs')
+      const app = mac.macAppForCore(root)
+      const bound = app && mac.readMacAppBinding()
+      if (bound && bound.app_path === app && bound.data_dir === dataDir) {
+        const { default: management } = await import('./desktop-management.cjs')
+        if (management.requireExistingDataRoot(bound.data_dir) === dataDir) scope = 'desktop'
+      }
+    }
     if (!scope && process.platform === 'linux') {
       const { default: ubuntu } = await import('./ubuntu-app-binding.cjs')
       if (ubuntu.ubuntuAppForCore(root) && ubuntu.requireUbuntuAppBinding({ coreRoot: root }).data_dir === dataDir) scope = 'desktop'
