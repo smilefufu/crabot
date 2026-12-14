@@ -1,6 +1,6 @@
 --- a/.github/scripts/sandbox-x64-current-guest.py
 +++ b/.github/scripts/sandbox-x64-current-guest.py
-@@ -55,0 +56,32 @@
+@@ -55,0 +56,39 @@
 +
 +
 +
@@ -32,7 +32,14 @@
 +        pass
 +    allowed = ('[crabot-execution] 首次准备失败，阶段=', '[crabot-execution-boot] 恢复失败，阶段=')
 +    value['repair_messages'] = [line[line.index(prefix):][:1100] for line in messages for prefix in allowed if prefix in line][-4:]
++    installed = value.get('install')
++    if stage == 'formal_install' and isinstance(installed, dict) and installed['steps'][-1:] == [['server', 'dispatching']]:
++        try:
++            value['original_server'] = observe_preparation_server(Path('/opt/crabot/releases') / SEAL)
++        except (OSError, ValueError, TypeError, subprocess.TimeoutExpired) as error:
++            value['original_server_observation_error'] = type(error).__name__
++
 +    emit('CRABOT_X64_DIAGNOSTIC', value)
-@@ -82,0 +115,2 @@
+@@ -82,0 +122,2 @@
 +    if result.returncode != 0:
 +        preparation_diagnostic("formal_install", result.returncode)

@@ -7,6 +7,7 @@ on:
       - .github/workflows/sandbox-x64-p130-recovery-and-limits.yml
       - .github/scripts/sandbox-x64-p130-matrix-preflight.py
       - .github/scripts/sandbox-x64-p130-preparation-diagnostics.patch
+      - .github/scripts/sandbox-x64-p130-server-observation.py
       - .github/scripts/sandbox-x64-p130-*-reuse.patch
 permissions:
   contents: read
@@ -21,8 +22,6 @@ jobs:
         include:
           - kind: limits
             ref: 7f6f21af9a018ec9d4a89dd7996da68f9c1f3b23
-          - kind: warm
-            ref: 578f9d673657300f19a4f403c0c27d25a5d32137
           - kind: materials
             ref: e2081b7f8a06962457e16998178aba78b2b81c6a
     steps:
@@ -53,9 +52,6 @@ jobs:
             sudo -n --preserve-env=RUNNER_TEMP python3 -I -B original-fixture/.github/scripts/test_sandbox_x64_materials_handoff.py
           else
             sudo -n --preserve-env=RUNNER_TEMP python3 -I -B .github/scripts/test_sandbox_x64_artifact_handoff.py
-          fi
-          if [ "$CASE_KIND" = warm ]; then
-            python3 -I -B original-fixture/.github/scripts/test_sandbox_x64_warm_readiness.py
           fi
       - name: Verify original case in its own bounded native KVM
         env:

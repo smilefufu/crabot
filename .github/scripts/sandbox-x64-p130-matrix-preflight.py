@@ -26,6 +26,14 @@ def prepare_fixture(kind, root, here):
     for patch in (here / 'sandbox-x64-p130-preparation-diagnostics.patch', here / f'sandbox-x64-p130-{kind}-reuse.patch'):
         subprocess.run([*command, '--check', str(patch)], check=True)
         subprocess.run([*command, str(patch)], check=True)
+    base = scripts / 'sandbox-x64-current-guest.py'
+    original = base.read_text()
+    marker = '\ndef preparation_diagnostic('
+    assert original.count(marker) == 1
+    observation = (here / 'sandbox-x64-p130-server-observation.py').read_text()
+    guest = original.replace(marker, '\n' + observation + '\n' + marker)
+    ast.parse(guest)
+    base.write_text(guest)
     host = ast.parse((scripts / f'sandbox-x64-{kind}-host.py').read_bytes())
     unit, = [ast.literal_eval(n.value) for n in ast.walk(host) if isinstance(n, ast.Assign)
              and any(isinstance(t, ast.Name) and t.id == 'unit' for t in n.targets)]
