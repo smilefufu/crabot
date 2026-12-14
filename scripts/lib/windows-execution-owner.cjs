@@ -143,6 +143,10 @@ function unpreparedWindowsExecutionReasons(loadNative = () => require('./process
     if (native.isWindowsExecutionStandardUser() !== true) reasons.push('OWNER_UNVERIFIED')
   } catch { reasons.push('OWNER_UNVERIFIED') }
   try {
+    const jobMethods = ['createWindowsExecutionScope', 'reserveWindowsExecutionWork', 'prepareWindowsExecutionWork',
+      'observeWindowsExecutionWork', 'resumeWindowsExecutionWork', 'terminateWindowsExecutionWork',
+      'closeWindowsExecutionWork', 'closeWindowsExecutionScope']
+    if (jobMethods.some(method => typeof native[method] !== 'function')) return [...reasons, 'RESOURCE_UNVERIFIED']
     const empty = native.createWindowsExecutionScope(64 * 1024 * 1024, 1, 100)
     native.closeWindowsExecutionScope(empty)
   } catch { reasons.push('RESOURCE_UNVERIFIED') }

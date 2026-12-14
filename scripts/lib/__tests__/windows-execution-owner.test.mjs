@@ -139,6 +139,16 @@ test('cancelling during the final authority check refuses late resume and retain
   f.phase('stopped'); original.close(); f.owner.close()
 })
 
+const unexpectedWorkCall = () => assert.fail('readiness diagnostics must not create or operate on work')
+const diagnosticWorkMethods = {
+  reserveWindowsExecutionWork: unexpectedWorkCall,
+  prepareWindowsExecutionWork: unexpectedWorkCall,
+  resumeWindowsExecutionWork: unexpectedWorkCall,
+  observeWindowsExecutionWork: unexpectedWorkCall,
+  terminateWindowsExecutionWork: unexpectedWorkCall,
+  closeWindowsExecutionWork: unexpectedWorkCall,
+}
+
 test('Windows readiness diagnostics distinguish the current execution token and aggregate Job support', () => {
   const failure = () => { throw new Error('unavailable') }
   assert.deepEqual(unpreparedWindowsExecutionReasons(failure), ['PROFILE_UNQUALIFIED', 'OWNER_UNVERIFIED', 'RESOURCE_UNVERIFIED'])
@@ -157,7 +167,7 @@ test('Windows readiness diagnostics distinguish the current execution token and 
           assert.equal(scope, empty)
           closed = true
         },
-        reserveWindowsExecutionWork: () => assert.fail('readiness diagnostics must not create work'),
+        ...diagnosticWorkMethods,
       }))
       const expected = ['PROFILE_UNQUALIFIED']
       if (!owner) expected.push('OWNER_UNVERIFIED')
@@ -167,10 +177,26 @@ test('Windows readiness diagnostics distinguish the current execution token and 
     }
   }
   assert.deepEqual(unpreparedWindowsExecutionReasons(() => ({
+    ...diagnosticWorkMethods,
     isWindowsExecutionStandardUser: failure,
     createWindowsExecutionScope: () => ({}),
     closeWindowsExecutionScope: failure,
   })), ['PROFILE_UNQUALIFIED', 'OWNER_UNVERIFIED', 'RESOURCE_UNVERIFIED'])
+})
+
+test('Windows readiness reports incomplete Job controls before allocating its empty probe', () => {
+  let emptyCreated = 0
+  const scope = {
+    createWindowsExecutionScope() { emptyCreated++; return {} },
+    closeWindowsExecutionScope() {},
+    ...diagnosticWorkMethods,
+  }
+  for (const missing of Object.keys(scope)) {
+    const native = { ...scope, [missing]: undefined, isWindowsExecutionStandardUser: () => true }
+    assert.deepEqual(unpreparedWindowsExecutionReasons(() => native),
+      ['PROFILE_UNQUALIFIED', 'RESOURCE_UNVERIFIED'], missing)
+  }
+  assert.equal(emptyCreated, 0)
 })
 
 test('aggregate Windows capacity waits without retaining a new work or blocking later reuse', async () => {
