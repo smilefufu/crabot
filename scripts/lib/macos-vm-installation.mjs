@@ -6,7 +6,6 @@ import { isDeepStrictEqual } from 'node:util'
 import location from './cli-location.cjs'
 import mac from './mac-app-binding.cjs'
 import management from './desktop-management.cjs'
-import build from './native-build.cjs'
 import release from './macos-vm-release.cjs'
 import { cliLockToken } from './cli-lock.mjs'
 
@@ -49,7 +48,7 @@ export async function prepareInstalledMacVm({ scope, coreRoot, dataDir, installR
       }
     }
     selection()
-    const { program } = build.inspectMacUserSandboxVm(coreRoot)
+    const { program } = await release.verifyMacUserVmProgram(coreRoot)
     const fixed = [path.join(coreRoot, 'core-release.json'), path.join(coreRoot, 'core-files.json'), program,
       path.join(path.dirname(program), 'macos-user-vm-build.json'), app ? mac.bindingFile(home) : path.join(dataDir, 'cli-managed.json')]
     const initial = fixed.map(stamp)

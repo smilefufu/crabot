@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { MacUserVmOwnerRecord } from './macos-user-vm-types.js'
 import { MacUserVmPhysicalOwner, macVmFacility, macVmHostBoot, macVmRecord, macVmRegistration, macVmWriter } from './macos-user-vm-physical-owner.js'
 import { isMacUserVmOwnerRecord } from './macos-user-vm-record.js'
@@ -44,6 +44,21 @@ function fixture() {
   } }
 }
 describe.skipIf(process.platform !== 'darwin')('macOS original VM reservations', () => {
+
+  it('rejects an unqualified signed program before it reserves the original disk or launches a VM', async () => {
+    const f = fixture(), owner = f.open(), before = owner.read()
+    const build = require('../../scripts/lib/native-build.cjs')
+    const program = '/usr/bin/true', sha256 = createHash('sha256').update(fs.readFileSync(program)).digest('hex')
+    const inspect = vi.spyOn(build, 'inspectMacUserSandboxVm').mockReturnValue({ program, sha256 })
+    const reserve = vi.spyOn(owner, 'reserve').mockImplementation(() => { throw Error('unexpected reservation') })
+    try {
+      await expect(owner.launchQualified({ vm_id: randomUUID(), cpu_count: 1, memory_bytes: 1024 ** 3,
+        kernel_sha256: '3'.repeat(64), initrd_sha256: '4'.repeat(64) }, [3, 4, 5, 6], async () => {}))
+        .rejects.toMatchObject({ code: 'CRABOT_NATIVE_PREPARATION' })
+      expect(reserve).not.toHaveBeenCalled()
+      expect(owner.read()).toEqual(before)
+    } finally { reserve.mockRestore(); inspect.mockRestore() }
+  })
   it('durably reserves the current Core and exact original files before allowing any native identity', () => {
     const f = fixture()
     f.store(f.record, { ...f.prior, original: null, physical_outcome: null })

@@ -163,7 +163,7 @@ export class MacUserVmPhysicalOwner {
     return entry ?? unavailable()
   }
   /** Records a qualified profile before spawn. It does not launch a carrier or admit guest work. */
-  reserve(profile: PhysicalProfile, diskFd: number, terminalFd: number): MacUserVmOriginalIntent {
+  reserve(profile: PhysicalProfile, diskFd: number, terminalFd: number, expectedNativeSha256?: string): MacUserVmOriginalIntent {
     const prior = this.read(), core = native().inspectProcess(process.pid), boot = macVmHostBoot()
     if (prior.physical_outcome === 'held' || !core || core.pid !== process.pid || core.executable !== this.selected.node
       || core.owner !== String(uid()) || diskFd === terminalFd) unavailable()
@@ -173,7 +173,7 @@ export class MacUserVmPhysicalOwner {
       || prior.original && (!sameMacVmOriginalFile(prior.original.disk, diskId, prior.original.host_boot_id !== boot)
         || BigInt(prior.original.disk.bytes) !== disk.size || prior.original.vm_id === profile.vm_id)
       || prior.original && sameMacVmOriginalFile(prior.original.terminal, terminal, prior.original.terminal.device !== terminal.device)) unavailable()
-    const { program, sha256 } = require('../../scripts/lib/native-build.cjs').inspectMacUserSandboxVm(this.selected.coreRoot)
+    const { program, sha256 } = require('../../scripts/lib/native-build.cjs').inspectMacUserSandboxVm(this.selected.coreRoot, expectedNativeSha256)
     const original = { ...profile, host_boot_id: boot, core_generation: this.selected.coreGeneration, core: core!,
       selected_core_id: this.selected.releaseId, native_executable: program, native_sha256: sha256,
       disk: { ...diskId, bytes: Number(disk.size) }, terminal, native: null }
@@ -228,7 +228,10 @@ export class MacUserVmPhysicalOwner {
   async launchQualified(profile: PhysicalProfile, materials: readonly [number, number, number, number], requireProfile: () => Promise<void>) {
     const plan = { ...profile }, fds: [number, number, number, number] = [...materials]
     if (new Set(fds).size !== 4 || fds.some(fd => !Number.isSafeInteger(fd) || fd <= 2) || await requireProfile() !== undefined) unavailable()
-    const original = this.reserve(plan, fds[2], fds[3]), { disk, terminal } = original
+    const { verifyMacUserVmProgram } = require('../../scripts/lib/macos-vm-release.cjs')
+    const { sha256 } = await verifyMacUserVmProgram(this.selected.coreRoot)
+    if (await requireProfile() !== undefined) unavailable()
+    const original = this.reserve(plan, fds[2], fds[3], sha256), { disk, terminal } = original
     const currentOriginal = () => {
       const prior = this.read()
       if (!prior.original || !isDeepStrictEqual({ ...prior.original, native: null }, original) || original.host_boot_id !== macVmHostBoot()
