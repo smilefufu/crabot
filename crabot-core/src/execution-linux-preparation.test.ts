@@ -3,6 +3,7 @@ import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LinuxExecutionResources } from './execution-linux-resources.js'
+import { isInstalledDomainCreationProfile } from './execution-installed-runtime.js'
 import type { ExecutionControlContext } from './execution-control-dispatch.js'
 import type { ExecutionControlCreateRequest } from './execution-control-types.js'
 import type { ExecutionDomainRecord } from './execution-domain-types.js'
@@ -19,7 +20,8 @@ import * as workspaceAnchors from './execution-linux-workspace-anchor.js'
 vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
 afterEach(() => { vi.restoreAllMocks() })
 
-function fixture(resolveProvider?: LinuxExecutionProviderResolver, pooled = false, poolCpu?:{apply():void}) {
+function fixture(resolveProvider?: LinuxExecutionProviderResolver, pooled = false, poolCpu?:{apply():void},
+  acceptsProfile: (id: string) => boolean = () => true) {
   vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');vi.spyOn(process, 'getuid').mockReturnValue(0)
   const memory = 1048576, group = '/crabot.slice/crabot-a.slice', files = new Map<string, string>([
     ['/proc/self/mountinfo', '26 21 7:1 / /volume rw,nodev,nosuid - ext4 /dev/loop1 rw,nodev,nosuid'],
@@ -92,8 +94,8 @@ function fixture(resolveProvider?: LinuxExecutionProviderResolver, pooled = fals
       workspaces: new Map([['default', { path: '/volume/work', volume: '/volume', max_bytes: 16 * memory, max_inodes: 128 }]]) }
   const resources = new LinuxExecutionResources({ runtime_directory: '/run/cqresources', image: 'sha256:' + '1'.repeat(64), arch: 'arm64', resolveProvider }, {
     account: () => pooled?account:{...account,parent:{parent:'crabot-a.slice',cgroup_path:group,memory_bytes:16*memory,pids:64,nano_cpus:1000000000}},
-    profile: () => ({ work: { memory_bytes: memory, pids: 16, nano_cpus: 250000000 }, auxiliary: { memory_bytes: memory, pids: 16, nano_cpus: 250000000 },
-      disk_bytes: memory, runtime_bytes: memory }),
+    profile: id => acceptsProfile(id) ? { work: { memory_bytes: memory, pids: 16, nano_cpus: 250000000 }, auxiliary: { memory_bytes: memory, pids: 16, nano_cpus: 250000000 },
+      disk_bytes: memory, runtime_bytes: memory } : undefined,
   }, {} as ExecutionOpenSandboxClient, { inspectPeer: () => null, inspectProcess: () => null },slots,supervisor,pooled?allocator:undefined,poolCpu)
   const context: ExecutionControlContext = { uid: 62001, peer: { pid: 10, parent: 1, owner: '62001', started: 'boot:start', executable: '/opt/node' },
     owner: { instance_id: 'a', runtime_id: 'one' }, connection_id: 'one', isCurrent: () => true }
@@ -112,6 +114,24 @@ const providerDomain = (request: ExecutionControlCreateRequest): ExecutionContro
 })
 
 describe('Linux preparation producer settlement', () => {
+  it.each(['worker-terminal-v1', 'worker-codex-v1'])('the installed control service refuses new %s before provider or resource preparation', async profile_id => {
+    const resolveProvider = vi.fn(async () => ['1.1.1.1'])
+    const f = fixture(resolveProvider, false, undefined, isInstalledDomainCreationProfile)
+    await expect(f.resources.prepare(f.context, { ...providerDomain(f.request), profile_id })).rejects.toMatchObject({ code: 'NOT_READY' })
+    expect(resolveProvider).not.toHaveBeenCalled()
+    expect(f.claim).not.toHaveBeenCalled()
+    expect(f.activate).not.toHaveBeenCalled()
+    expect(f.slot.lease).toBeNull()
+  })
+
+  it.each(['mcp-stdio-v1', 'schedule-script-v1', 'builtin-shell-v1', 'builtin-file-v1'])('the installed control service prepares %s with the original limits', async profile_id => {
+    const f = fixture(undefined, false, undefined, isInstalledDomainCreationProfile)
+    const task = profile_id.startsWith('builtin-') ? { task_workspace: providerDomain(f.request).task_workspace } : {}
+    const prepared = await f.resources.prepare(f.context, { ...f.request, profile_id, ...task })
+    expect(prepared.resources).toEqual({ memory_bytes: 2097152, pids: 32 })
+    prepared.releasePreparation()
+  })
+
   it.each(['unverified','disconnected'] as const)('does not create a domain after CPU policy is %s',async failure=>{
     const apply=vi.fn(()=>{
       expect(f.activate).toHaveBeenCalledOnce()

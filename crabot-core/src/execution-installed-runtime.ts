@@ -66,6 +66,10 @@ async function digest(file: string): Promise<string> {
   return sha.digest('hex')
 }
 
+export function isInstalledDomainCreationProfile(id: string): boolean {
+  return ['mcp-stdio-v1', 'schedule-script-v1', 'builtin-shell-v1', 'builtin-file-v1'].includes(id)
+}
+
 /** Actual installed Root composition, called only under the two-surface listener's original OS lock. */
 export async function createInstalledLinuxExecutionServices(input: InstalledRuntime, generation: string, assertOwner: () => void) {
   assertOwner()
@@ -211,7 +215,7 @@ export async function createInstalledLinuxExecutionServices(input: InstalledRunt
           program_path: programs.helper, program_sha256: await digest(programs.helper) },
         platform, resources: { installation: { runtime_directory: '/run/crabot-execution-domains', image: profile.image, arch: profile.arch, resolveProvider },
           inventory: { account: id => catalog.resources.get(id),
-            profile: id => ['mcp-stdio-v1', 'schedule-script-v1', 'builtin-shell-v1', 'builtin-file-v1', 'worker-terminal-v1', 'worker-codex-v1'].includes(id) ? profile.workload : undefined } },
+            profile: id => isInstalledDomainCreationProfile(id) ? profile.workload : undefined } },
         admission: profile.admission, wire: profile.wire, state_limits: profile.state_limits }, {
         native, registry, network: { anchor, backend: () => {
           const engine = peer('engine'), server = peer('server'), uplink = peer('uplink')

@@ -17,9 +17,9 @@ import type { ExecutionControlCreateRequest } from './execution-control-types.js
 
 const roots:string[]=[]
 afterEach(()=>{vi.restoreAllMocks();for(const root of roots.splice(0))fs.rmSync(root,{recursive:true,force:true})})
-function fixture(receiptBound=false) {
+function fixture(receiptBound=false, executionId='work') {
   const directory=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'crabot-osb-backend-')));fs.chmodSync(directory,0o700);roots.push(directory)
-  const record:ExecutionDomainRecord={domain_id:'70000000-0000-4000-8000-000000000001',owner:{instance_id:'a',runtime_id:'one'},execution_id:'work',commitment_id:'commit',sandbox_id:null,state:'preparing',stop_requested:false}
+  const record:ExecutionDomainRecord={domain_id:'70000000-0000-4000-8000-000000000001',owner:{instance_id:'a',runtime_id:'one'},execution_id:executionId,commitment_id:'commit',sandbox_id:null,state:'preparing',stop_requested:false}
   const sandbox='80000000-0000-4000-8000-000000000001'
   const binding={boot_id:'b0000000-0000-4000-8000-000000000001',core_id:'a'.repeat(64),server_pid:1402,server_start_ticks:'40120'}
   const role={parent:'crabot-work.slice',cgroup_path:'/crabot.slice/crabot-work.slice',memory_bytes:1024,nano_cpus:100000000,pids:32}
@@ -212,6 +212,22 @@ describe.skipIf(process.platform==='win32')('trusted OpenSandbox lifecycle assem
     })
     await expect(complete.create()).resolves.toBe(complete.sandbox)
     expect(complete.remember).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    'worker-terminal-10000000-0000-4000-8000-000000000001',
+    'worker-codex-w-10000000-0000-4000-8000-000000000001-20000000-0000-4000-8000-000000000002',
+  ])('closes retained %s from its original persisted plan and receipt', async executionId => {
+    const f = fixture(true, executionId)
+    f.persist()
+    f.persistReceipt({ state: 'created', sandbox_id: f.sandbox })
+    f.record.stop_requested = true
+    vi.mocked(f.resources.inspect).mockImplementation(async actual => ({ ...f.proof(actual), state: 'stopped' }))
+    const result = await f.backend.stop(f.record, f.remember)
+    expect(result).toMatchObject({ execution_id: executionId, sandbox_id: f.sandbox, state: 'stopped', creation_settled: true })
+    expect(f.platform.deleteSandbox).toHaveBeenCalledWith(f.sandbox)
+    expect(f.resources.prepare).not.toHaveBeenCalled()
+    expect(f.platform.createSandbox).not.toHaveBeenCalled()
   })
 
   it('attaches the original durable ID after a lost reply only during stop and checks the objects before deletion',async()=>{
