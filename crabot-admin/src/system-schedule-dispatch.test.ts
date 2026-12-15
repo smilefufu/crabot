@@ -86,6 +86,37 @@ describe.skipIf(!process.getuid)('ordinary schedules wait in their original Admi
     expect(f.send).toHaveBeenCalledTimes(1)
   })
 
+  it('releases the turn on a clock rollback and restores only the unattempted occurrence', async () => {
+    const prior = add('prior'), pending = add('pending')
+    store.begin(prior.trigger_id, prior.applied, Date.now())
+    const first = fixture()
+    first.prepare.mockResolvedValueOnce(19002).mockImplementationOnce(async () => {
+      vi.setSystemTime(pending.admitted_at - 76)
+      return 19002
+    })
+    const run = first.pump.wake()
+    await vi.advanceTimersByTimeAsync(500)
+    await run
+    expect(first.report.mock.calls).toEqual([['store']])
+    expect(first.send).not.toHaveBeenCalled()
+    expect(first.request.mock.calls.map(([p]) => p.action)).toEqual(['request', 'finish'])
+    await first.pump.stop()
+    store.close()
+
+    vi.setSystemTime(pending.admitted_at + 1000)
+    store = new SystemScheduleIntake(dir, limits)
+    expect(store.restore(plans, Date.now()).attempted).toEqual([prior.trigger_id])
+    expect(store.waiting(Date.now())).toEqual([pending])
+    const restarted = fixture()
+    const recovery = restarted.pump.wake()
+    await vi.advanceTimersByTimeAsync(500)
+    await recovery
+    await restarted.pump.wake()
+    expect(restarted.send.mock.calls.map(([, item]) => item.trigger_id)).toEqual([pending.trigger_id])
+    expect(restarted.confirmed).toHaveBeenCalledTimes(1)
+    expect(store.restore(plans, Date.now()).attempted).toEqual([prior.trigger_id])
+  })
+
   it('holds the next occurrence in the same conversation while another conversation can move', async () => {
     const f = fixture()
     add('a1', 'a'); add('a2', 'a'); add('b', 'b')
