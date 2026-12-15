@@ -70,7 +70,47 @@ async function* checked(root, name, item, maximum) {
   } finally { await fd.close() }
 }
 
-export async function readMacGuestSource(directory, { version, arch, commit }) {
+// Verify the guest's declared runtime against the Core inventory already hashed by verifyCoreRelease.
+// Never execute Linux programs or compare their platform to the build host.
+async function verifyTemplateRuntime(root, files, runtime, arch) {
+  const fail = part => { throw new Error('Incomplete Mac guest Linux runtime: ' + part) }
+  if (runtime.schema_version !== 1 || runtime.platform !== 'linux' || runtime.arch !== arch
+    || runtime.executables?.node !== '.product-runtime/node/bin/node'
+    || !['node', 'python'].every(name => /^\d+\.\d+\.\d+$/.test(runtime.versions?.[name]))
+    || !runtime.files || typeof runtime.files !== 'object' || Array.isArray(runtime.files)
+    || !Array.isArray(runtime.path_entries) || !runtime.path_entries.length || !Array.isArray(runtime.seed_wheels)) fail('manifest')
+  const validName = name => typeof name === 'string' && !/[\\:\0]/.test(name)
+    && name.split('/').every(piece => piece && piece !== '.' && piece !== '..')
+  const original = async (name, part) => {
+    if (!validName(name)) fail(part)
+    const resolved = await fs.realpath(path.join(root, name)).catch(() => fail(part))
+    if (!resolved.startsWith(root + path.sep)) fail(part)
+    return resolved
+  }
+  const checked = new Set()
+  async function verifyFile(name, part, executable = false) {
+    if (!validName(name) || !Object.hasOwn(runtime.files, name)) fail(part)
+    const expected = runtime.files[name]
+    let item = files[name]
+    if (item?.type !== 'file') item = files[path.relative(root, await original(name, part)).split(path.sep).join('/')]
+    if (!expected || item?.type !== 'file' || item.size !== expected.size || item.sha256 !== expected.sha256
+      || executable && !(item.mode & 0o001)) fail(part)
+    checked.add(name)
+  }
+  for (const name of ['node', 'python', 'uv', 'bash', 'git', 'rg']) await verifyFile(runtime.executables?.[name], name, true)
+  for (const name of runtime.seed_wheels) await verifyFile(name, 'seed wheel')
+  for (const name of Object.keys(runtime.files)) if (!checked.has(name)) await verifyFile(name, 'inventory')
+  for (const name of [...runtime.path_entries, runtime.python_home, runtime.memory_packages]) {
+    if (!(await fs.stat(await original(name, 'directory'))).isDirectory()) fail('directory')
+  }
+}
+
+// Receiver-only qualification does not build a template or assert that the Linux installer can run.
+export function readMacGuestSource(directory, selected) {
+  return inspectMacGuestSource(directory, selected, false)
+}
+
+async function inspectMacGuestSource(directory, { version, arch, commit }, forTemplate) {
   const root = await fs.realpath(directory)
   const release = await verifyCoreRelease(root, { version, platform: 'linux', arch })
   if (!['arm64', 'x64'].includes(arch) || release.version !== version || release.commit !== commit || release.source_dirty) {
@@ -91,6 +131,10 @@ export async function readMacGuestSource(directory, { version, arch, commit }) {
     const chunks = []
     for await (const part of checked(root, name, { ...item, bytes: item.size }, maximum)) chunks.push(part)
     return Buffer.concat(chunks)
+  }
+  if (forTemplate) {
+    const runtime = await read('product-runtime.json', files['product-runtime.json'].size)
+    await verifyTemplateRuntime(root, files, JSON.parse(runtime), arch)
   }
   const parts = [member(1, 'crabot-guest', 0o040755)]
   for (const name of [...receiver, ...installers]) {
@@ -130,7 +174,7 @@ function diskHeader(size) {
 // Only the clean-image builder supplies expected identities. Never infer them
 // from the input directory. The caller owns the entire unpublished candidate.
 export async function stageMacGuestPayload(output, selected, inputs) {
-  const guest = await readMacGuestSource(inputs.linux, selected)
+  const guest = await inspectMacGuestSource(inputs.linux, selected, true)
   const dir = path.join(output, 'crabot-native/build/Release')
   if (inputs.arch !== selected.arch || guest.guest_core_id !== inputs.guest_core_id || await fs.realpath(dir) !== dir) throw new Error('Wrong Mac guest build selection')
   const input = (name, limit) => checked(inputs.base, name, inputs[name], limit)

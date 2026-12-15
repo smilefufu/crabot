@@ -109,9 +109,25 @@ test('rejects missing and linked inputs and checks the entire original release',
 const sha = bytes => createHash('sha256').update(bytes).digest('hex')
 const releaseDir = 'crabot-native/build/Release'
 
-async function staging(t, arch = target.arch) {
+async function staging(t, arch = target.arch, change) {
   const selected = { ...target, arch }
-  const linux = await fixture(t, undefined, { arch })
+  const linux = await fixture(t, async file => {
+    const executables = { node: '.product-runtime/node/bin/node', python: 'runtime/python',
+      uv: 'runtime/uv', bash: 'runtime/bash', git: 'runtime/git', rg: 'runtime/rg' }
+    const library = 'runtime/lib/os.py', wheel = 'runtime/seed.whl', files = {}
+    await fs.mkdir(file('runtime/lib'), { recursive: true })
+    for (const name of [...Object.values(executables), library, wheel]) {
+      const body = Buffer.from(name)
+      await fs.writeFile(file(name), body)
+      await fs.chmod(file(name), Object.values(executables).includes(name) ? 0o755 : 0o644)
+      files[name] = { size: body.length, sha256: sha(body) }
+    }
+    const runtime = { schema_version: 1, platform: 'linux', arch, version: selected.version,
+      versions: { node: '22.22.3', python: '3.12.12' }, executables, files,
+      path_entries: ['runtime'], python_home: 'runtime/lib', memory_packages: 'runtime/lib', seed_wheels: [wheel] }
+    await change?.(file, runtime)
+    await fs.writeFile(file('product-runtime.json'), JSON.stringify(runtime))
+  }, { arch })
   const source = await readMacGuestSource(linux, selected)
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'mac-stage-')))
   t.after(() => fs.rm(root, { recursive: true, force: true }))
@@ -129,6 +145,33 @@ async function staging(t, arch = target.arch) {
   }
   return { selected, inputs, source, bytes, output, dir: path.join(output, releaseDir) }
 }
+
+test('refuses an incomplete but correctly sealed Linux runtime before staging any template files', { skip: process.platform === 'win32' }, async t => {
+  for (const change of [
+    file => fs.unlink(file('runtime/python')),
+    file => fs.writeFile(file('runtime/python'), 'runtime/broken'),
+    file => fs.chmod(file('runtime/python'), 0o644),
+    file => fs.unlink(file('runtime/lib/os.py')),
+    (_file, runtime) => { delete runtime.executables.python },
+    (_file, runtime) => { runtime.executables.node = runtime.executables.git },
+    (_file, runtime) => { delete runtime.files['runtime/seed.whl'] },
+    (_file, runtime) => { runtime.python_home = '../other' },
+    (_file, runtime) => { runtime.arch = 'x64' },
+  ]) {
+    const { output, selected, inputs, dir } = await staging(t, 'arm64', change)
+    await assert.rejects(stageMacGuestPayload(output, selected, inputs), /Mac guest.*runtime/)
+    assert.deepEqual(await fs.readdir(dir), [])
+  }
+})
+
+test('accepts an original internal Linux runtime link with the declared target bytes', { skip: process.platform === 'win32' }, async t => {
+  const { output, selected, inputs } = await staging(t, 'arm64', async (file, runtime) => {
+    await fs.rename(file('runtime/python'), file('runtime/python3.12'))
+    await fs.symlink('python3.12', file('runtime/python'))
+    runtime.files['runtime/python3.12'] = runtime.files['runtime/python']
+  })
+  await stageMacGuestPayload(output, selected, inputs)
+})
 
 for (const arch of ['arm64', 'x64']) {
   test('builds a single-member disk, matching receiver and Core metadata for ' + arch, { skip: process.platform === 'win32' }, async t => {
