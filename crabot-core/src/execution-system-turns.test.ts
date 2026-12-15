@@ -60,6 +60,24 @@ describe('authenticated system accounts waiting for an execution turn', () => {
     expect(f.request(1).state).toBe('ready')
   })
 
+  it('keeps the next check short while the last position is being taken, without granting it twice', () => {
+    const f = fixture(1)
+    expect(f.request(1).state).toBe('ready')
+    f.state.available = 0
+    const busy = f.request(2)
+    if (busy.state !== 'waiting') throw Error('Expected the original debit to block this account')
+    expect(busy.retry_after_ms).toBeLessThanOrEqual(1000)
+    f.advance(busy.retry_after_ms)
+    f.finish(1)
+    const full = f.request(2)
+    if (full.state !== 'waiting') throw Error('The work is still charged after the turn finishes')
+    expect(full.retry_after_ms).toBeGreaterThan(busy.retry_after_ms)
+    f.advance(full.retry_after_ms)
+    f.state.available = 1
+    expect(f.request(3).state).toBe('waiting')
+    expect(f.request(2).state).toBe('ready')
+  })
+
   it('does not renew a grant on a repeated request or let a late finish affect the next grant', () => {
     const f = fixture(1), first = f.request(1)
     if (first.state !== 'ready') throw Error('Expected first grant')

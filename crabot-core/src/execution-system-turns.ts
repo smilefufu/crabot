@@ -84,7 +84,8 @@ export class SystemExecutionTurns {
     // Slow the tail without making the next owner wait for an entire backoff cycle.
     // Two polls including client jitter fit inside the 35 s expiry even at the tail.
     const aheadOfCapacity = Math.max(0, ahead + issued - capacity.available + 1)
-    const delay = (capacity.available ? 250 : 1500) + aheadOfCapacity * 250
+    // A short handoff can temporarily consume the last slot. Back off fully once it ends if the work is still charged.
+    const delay = (capacity.available || issued ? 250 : 1500) + aheadOfCapacity * 250
     return { state: 'waiting', turn_id: id, retry_after_ms: entry.eligible ? Math.min(15_000, delay) : 15_000 }
   }
 
