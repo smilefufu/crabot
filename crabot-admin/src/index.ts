@@ -855,6 +855,9 @@ export class AdminModule extends ModuleBase {
   private systemTurns?: SystemExecutionTurn
   private systemScheduleStore?: SystemScheduleIntake
   private systemScheduleDispatch?: SystemScheduleDispatch
+  private readonly systemScheduleLimit = 4096
+  private readonly scheduleAdmissions = new Map<string, { current: Schedule; tail: Promise<void> }>()
+  private admittingSchedules = 0
   private schedulesUnreadable = false
 
   // Memory v2 REST router
@@ -7381,7 +7384,7 @@ export class AdminModule extends ModuleBase {
       let store: SystemScheduleIntake | undefined
       try {
         store = new SystemScheduleIntake(path.resolve(this.adminConfig.data_dir), {
-          records: 4096, bytes: 8 * 1024 * 1024, lifetimeMs: 24 * 60 * 60 * 1000,
+          records: this.systemScheduleLimit, bytes: 8 * 1024 * 1024, lifetimeMs: 24 * 60 * 60 * 1000,
         })
         const review = store.restore(this.schedules, Date.now())
         if (review.attempted.length || review.expired.length) {
@@ -7436,6 +7439,7 @@ export class AdminModule extends ModuleBase {
     const turns = this.systemTurns
     this.systemScheduleDispatch = undefined
     this.systemScheduleStore = undefined
+    this.scheduleAdmissions.clear()
     this.systemTurns = undefined
     try { await Promise.all([dispatch?.stop(), turns?.stop()]) }
     catch { console.warn('[Admin] 定时执行机会归还未确认，等待原服务核实或到期。') }
@@ -7495,10 +7499,32 @@ export class AdminModule extends ModuleBase {
   private async admitSystemSchedule(timer: Schedule, scheduledFor: string): Promise<void> {
     const store = this.systemScheduleStore, plan = this.schedules.get(timer.id)
     if (!store || !this.cutoverActivated || !plan?.enabled || !sameSchedulePlan(timer, plan)) return
+    if (this.admittingSchedules >= this.systemScheduleLimit) {
+      console.warn('[Admin] 本次定时未受理，正在核验的定时指令已满。请检查渠道响应和触发频率。')
+      return
+    }
+    // Follow only our own plan updates. A user edit invalidates the old callbacks.
+    const prior = this.scheduleAdmissions.get(plan.id)
+    const batch = prior?.current === plan ? prior : { current: plan, tail: Promise.resolve() }
+    const work = batch.tail.then(() => this.recordSystemSchedule(store, batch, scheduledFor))
+    batch.tail = work
+    this.scheduleAdmissions.set(plan.id, batch)
+    this.admittingSchedules++
+    try { await work }
+    finally {
+      this.admittingSchedules--
+      if (this.scheduleAdmissions.get(plan.id)?.tail === work) this.scheduleAdmissions.delete(plan.id)
+    }
+  }
+
+  private async recordSystemSchedule(store: SystemScheduleIntake, batch: { current: Schedule }, scheduledFor: string): Promise<void> {
+    const plan = batch.current
+    if (this.systemScheduleStore !== store || !this.cutoverActivated || !plan.enabled || this.schedules.get(plan.id) !== plan) return
     try {
       const repaired = plan.target_session?.channel_id === 'admin-web' ? plan : await this.repairScheduleTargetSessionReference(plan)
       if (this.systemScheduleStore !== store || this.schedules.get(plan.id) !== plan) return
       if (repaired !== plan) {
+        batch.current = repaired
         this.schedules.set(plan.id, repaired)
         if (repaired.trigger.type !== 'once') this.scheduleEngine.update(plan.id, repaired)
         await this.saveData()
@@ -7511,6 +7537,7 @@ export class AdminModule extends ModuleBase {
       if (this.systemScheduleStore !== store || !this.cutoverActivated || this.schedules.get(plan.id) !== repaired) return
       const item = store.admit(repaired, scheduledFor, Date.now(), this.calculateNextTriggerTime(repaired.trigger))
       if (!isDeepStrictEqual(item.schedule, JSON.parse(JSON.stringify(repaired)))) return
+      batch.current = item.applied
       this.schedules.set(plan.id, item.applied)
       if (!item.applied.enabled) this.scheduleEngine.disable(plan.id)
       await this.saveData()

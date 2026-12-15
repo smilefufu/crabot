@@ -314,6 +314,46 @@ describe.skipIf(!process.getuid)('per-instance ordinary timer intake before Agen
     expect(intake.restore(new Map(), later).attempted).toEqual([b.trigger_id])
   })
 
+  it('reclaims confirmed interval ticks after a verified disable without accepting a stale projection', () => {
+    const plan: Schedule = { ...once('a'), trigger: { type: 'interval', seconds: 1 } }
+    const first = intake.admit(plan, due, now)
+    const second = intake.admit(first.applied, new Date(now + 1000).toISOString(), now + 1000)
+    for (const item of [first, second]) {
+      intake.begin(item.trigger_id, second.applied, now + 1000)
+      intake.confirm(item.trigger_id)
+    }
+    const later = now + limits.lifetimeMs + 1000
+    const disabled = { ...second.applied, enabled: false, updated_at: new Date(later).toISOString() }
+    const file = join(root, 'schedules.json')
+    for (const [snapshot, expected] of [[{ ...disabled, execution_count: plan.execution_count }, 0], [disabled, 2]] as const) {
+      reopen()
+      writeFileSync(file, JSON.stringify([snapshot], null, 2))
+      expect(intake.retireAfterSave(file, later, [snapshot])).toBe(expected)
+    }
+  })
+
+  it('reclaims a deleted acknowledged plan only after expiry and a verified save, keeping unknown attempts', () => {
+    const file = join(root, 'schedules.json')
+    const a = intake.admit(once('deleted'), due, now)
+    const b = intake.admit(once('unknown'), due, now)
+    intake.admit(once('expired'), due, now)
+    intake.begin(a.trigger_id, a.applied, now)
+    intake.confirm(a.trigger_id)
+    intake.begin(b.trigger_id, b.applied, now)
+    reopen()
+    const later = now + limits.lifetimeMs
+    writeFileSync(file, JSON.stringify([a.applied], null, 2))
+    expect(() => intake.retireAfterSave(file, later, [])).toThrow()
+    reopen()
+    writeFileSync(file, '[]')
+    expect(intake.retireAfterSave(file, later - 1, [])).toBe(0)
+    reopen()
+    expect(intake.retireAfterSave(file, later, [])).toBe(2)
+    reopen()
+    expect(intake.restore(new Map(), later).attempted).toEqual([b.trigger_id])
+    expect(() => intake.admit(once('deleted'), due, later)).toThrow()
+  })
+
   it('recovers a full store after cancellation and expiry, with larger unrelated plans and one unknown attempt', () => {
     intake.close()
     intake = new SystemScheduleIntake(root, { ...limits, records: 3, bytes: 4096 })

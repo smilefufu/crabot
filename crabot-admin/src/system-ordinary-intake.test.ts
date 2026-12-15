@@ -60,6 +60,79 @@ describe.skipIf(!process.getuid)('real Admin automatic schedule admission on a m
     admin.startSchedules()
   }
 
+  it.each(['accept', 'repair', 'replace'])('keeps overlapping interval ticks in order and bound to the live plan (%s)', async action => {
+    admin.ensureAgentPort = async () => 0
+    admin.startSchedules()
+    const s: Schedule = { ...plan(), trigger: { type: 'interval', seconds: 1 } }
+    if (action === 'repair') {
+      const session = { id: 'room', channel_id: 'chat', type: 'group' as const, platform_session_id: 'original' }
+      s.target_session = { channel_id: session.channel_id, session_id: session.id, type: session.type }
+      admin.resolveChannelSession = async () => session
+      admin.listChannelSessions = async () => [session]
+      admin.resolvePrincipalPermissions = async () => ({ resolved: { cli_access: { schedule: 'write' } } })
+    }
+    admin.schedules.set(s.id, s)
+    const due = [2, 1].map(offset => new Date(Date.now() - offset * 1000).toISOString())
+    let release!: () => void
+    const pending = new Promise<void>(resolve => { release = resolve })
+    const verify = admin.authorizeSystemSchedule.bind(admin)
+    const checks = vi.spyOn(admin, 'authorizeSystemSchedule').mockImplementationOnce(async (...args) => {
+      await pending
+      return verify(...args)
+    })
+    const first = admin.admitSystemSchedule(s, due[0])
+    await vi.waitFor(() => expect(checks).toHaveBeenCalledOnce())
+    admin.scheduleEngine.stop()
+    const next = admin.schedules.get(s.id)
+    if (action === 'repair') expect(next.target_session.platform_session_id).toBe('original')
+    const second = admin.admitSystemSchedule(next, due[1])
+    const other = plan('independent')
+    admin.schedules.set(other.id, other)
+    await admin.admitSystemSchedule(other, (other.trigger as { execute_at: string }).execute_at)
+    expect(admin.schedules.get(other.id).execution_count).toBe(1)
+    if (action === 'replace') {
+      await admin.handleUpdateSchedule({ schedule_id: s.id, enabled: false })
+      await admin.handleUpdateSchedule({ schedule_id: s.id, enabled: true })
+      admin.scheduleEngine.stop()
+    }
+    release()
+    await Promise.all([first, second])
+    const expected = action === 'replace' ? [] : due
+    expect(admin.schedules.get(s.id).execution_count).toBe(expected.length)
+    const waiting = () => admin.systemScheduleStore.waiting(Date.now())
+      .filter((item: { schedule: Schedule }) => item.schedule.id === s.id)
+    expect(waiting().map((item: { scheduled_for: string }) => item.scheduled_for)).toEqual(expected)
+    expect(rpc).not.toHaveBeenCalled()
+    await admin.stopSystemSchedules()
+    launch()
+    admin.ensureAgentPort = async () => 0
+    await admin.loadData()
+    admin.startSchedules()
+    admin.scheduleEngine.stop()
+    expect(admin.schedules.get(s.id).execution_count).toBe(expected.length)
+    expect(waiting()).toHaveLength(expected.length)
+    expect(rpc.mock.calls.map(([, method]) => method)).not.toContain('trigger_schedule')
+    expect(control).not.toHaveBeenCalled()
+  })
+
+  it('bounds pending admission before a slow check and returns the position after refusal', async () => {
+    admin.systemScheduleLimit = 1
+    admin.ensureAgentPort = async () => 0
+    admin.startSchedules()
+    const s: Schedule = { ...plan(), trigger: { type: 'interval', seconds: 1 } }
+    admin.schedules.set(s.id, s)
+    const verify = vi.spyOn(admin, 'authorizeSystemSchedule').mockResolvedValueOnce(false)
+    const [first, second, next] = [3, 2, 1].map(n => new Date(Date.now() - n * 1000).toISOString())
+    await Promise.all([admin.admitSystemSchedule(s, first), admin.admitSystemSchedule(s, second)])
+    expect(verify).toHaveBeenCalledOnce()
+    expect(admin.systemScheduleStore.waiting(Date.now())).toEqual([])
+    expect(admin.schedules.get(s.id).execution_count).toBe(0)
+    await admin.admitSystemSchedule(s, next)
+    expect(admin.systemScheduleStore.waiting(Date.now())).toMatchObject([{ scheduled_for: next }])
+    expect(admin.schedules.get(s.id).execution_count).toBe(1)
+    expect(control).not.toHaveBeenCalled()
+  })
+
   it('requests a turn without any business fields and sends the frozen once instruction exactly once', async () => {
     const s = plan()
     await due(s)

@@ -296,10 +296,12 @@ export class SystemScheduleIntake {
       for (const row of rows) {
         const item = this.observe(row, now), plan = persisted.get(row.id)
         if (now < this.expiresAt(item) || !['accepted', 'expired', 'cancelled'].includes(item.phase)) continue
-        // Explicit cancellation can be followed by deletion or an edit to the enabled flag.
-        const cancelled = item.phase === 'cancelled' && (!plan || (plan.created_at === item.schedule.created_at
-          && plan.execution_count >= item.applied.execution_count && Date.parse(plan.last_triggered_at ?? '') >= item.admitted_at))
-        if (!cancelled && (!plan || !reflects(plan, item.applied))) continue
+        // A verified complete save can also prove the plan was deleted.
+        if (plan && !reflects(plan, item.applied)) {
+          const counted = plan.created_at === item.schedule.created_at
+            && plan.execution_count >= item.applied.execution_count && Date.parse(plan.last_triggered_at ?? '') >= item.admitted_at
+          if (!counted || (item.phase !== 'cancelled' && !sameSchedulePlan(plan, item.schedule))) continue
+        }
         if (remove.run(row.trigger_id, item.phase).changes !== 1) throw new Error('无法核实定时记录已回收。')
         retired++
       }
