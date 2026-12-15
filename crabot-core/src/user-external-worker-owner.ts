@@ -34,6 +34,7 @@ interface Session {
   origin: PersonalExternalWorkerOrigin
   abort: AbortController
   inFlight: boolean
+  openFailed?: boolean
   dispatchAttempted: boolean
   stopAttempted: boolean
   native?: PersonalExternalWorkerNativeSession
@@ -59,6 +60,7 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
   private readonly revoked = new WeakSet<object>()
   private draining = false
   private pendingRelease?: Promise<void>
+  private rechecking?: Promise<void>
 
   constructor(private readonly presences: UserExternalWorkerPresenceOwner,
     private readonly resolveOpen: (request: Open, signal: AbortSignal) => Promise<PersonalExternalWorkerOrigin>) {}
@@ -126,6 +128,7 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
     const entries = [...this.sessions.values()]
     for (const entry of entries) entry.abort.abort()
     await this.retireAll(entries)
+    await this.rechecking?.catch(() => {})
   }
 
   private guard(origin: PersonalExternalWorkerOrigin, signal: AbortSignal, current: () => void, workAllowed?: () => void) {
@@ -140,7 +143,10 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
   private async open(owner: object, id: string, request: Open, current: () => void, workAllowed: () => void): Promise<PersonalExternalWorkerResult> {
     workAllowed()
     if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id) || this.sessions.has(id)) throw denied()
-    if (this.presences.list().length + this.preparing.size >= 3) throw full()
+    const presences = this.presences.list()
+    // Only bound preflight here. reserve() still counts every durable slot until settlement.
+    const abandoned = presences.filter(p => this.canRecheck(p))
+    if (presences.length - abandoned.length + this.preparing.size >= 3) throw full()
     const abort = new AbortController(), signal = abort.signal
     this.preparing.set(abort, owner)
     let entry: Session | undefined
@@ -149,6 +155,12 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
       const { check, verify } = this.guard(origin, signal, current, workAllowed)
       await verify()
       check()
+      const pending = this.rechecking ?? this.recheckExits(abandoned, signal)
+      if (pending) {
+        await pending
+        await verify()
+        check()
+      }
       if (this.sessions.has(id)) throw denied()
       const { worker_id, incarnation_id, impl } = request
       const presence = this.presences.reserve({ worker_id, incarnation_id, impl })
@@ -158,6 +170,12 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
       await origin.claimOpen(signal)
       await verify()
       check()
+      // Another open may have begun a receipt check while this source was being claimed.
+      if (this.rechecking) {
+        await this.rechecking
+        await verify()
+        check()
+      }
       // A busy writer has not attempted the mark. Keep this reservation cancellable.
       if (this.pendingRelease) throw unknown()
       // A failed persistent mark can already have reached disk. Never cancel a possibly dispatched entry.
@@ -174,7 +192,8 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
       abort.abort()
       if (entry) {
         entry.inFlight = false
-        const cleanup = this.retire(entry, true)
+        entry.openFailed = true
+        const cleanup = this.retire(entry)
         if (this.pendingRelease) {
           void cleanup.catch(() => {})
           throw unknown()
@@ -188,6 +207,50 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
     }
   }
 
+  private sessionFor(presenceId: string): Session | undefined {
+    return [...this.sessions.values()].find(entry => entry.presence.presence_id === presenceId)
+  }
+
+  private canRecheck(presence: UserExternalWorkerPresence): boolean {
+    if (presence.phase !== 'dispatching') return false
+    const entry = this.sessionFor(presence.presence_id)
+    if (!entry) return true // The installation reopened under its original exclusive writer.
+    if (entry.inFlight || entry.cleanup || (entry.native && !entry.stopAttempted)) return false
+    return entry.openFailed === true || this.revoked.has(entry.owner)
+  }
+
+  private recheckExits(abandoned: UserExternalWorkerPresence[], signal: AbortSignal): Promise<void> | undefined {
+    if (!abandoned.length || this.pendingRelease) return
+    // The same bounded writer serves concurrent opens. Never close a native handle again here.
+    const pending = Promise.resolve().then(() => this.settleAbandoned(abandoned, signal)).finally(() => {
+      this.rechecking = undefined
+      if (this.pendingRelease === pending) this.pendingRelease = undefined
+    })
+    this.rechecking = pending
+    this.pendingRelease = pending
+    return pending
+  }
+
+  private async settleAbandoned(abandoned: UserExternalWorkerPresence[], signal: AbortSignal): Promise<void> {
+    for (const { presence_id: id } of abandoned) {
+      if (signal.aborted) return
+      const original = this.presences.list().find(p => p.presence_id === id)
+      if (!original || !this.canRecheck(original)) continue
+      const entry = this.sessionFor(id)
+      const settlement = this.presences.settleExited(id, signal)
+      if (entry) entry.cleanup = settlement
+      try {
+        await settlement
+        if (entry) this.sessions.delete(entry.id)
+      } catch {
+        // Missing evidence holds just this slot. A lost writer or uncertain save blocks the batch.
+        this.presences.list()
+      } finally {
+        if (entry) entry.cleanup = undefined
+      }
+    }
+  }
+
   private async retireAll(entries: Session[]): Promise<void> {
     // The installation has at most three entries and a single durable writer for exit settlement.
     for (const entry of entries) {
@@ -195,9 +258,9 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
     }
   }
 
-  private async releasePresence(entry: Session, failedOpen: boolean): Promise<void> {
+  private async releasePresence(entry: Session): Promise<void> {
     const previous = this.pendingRelease
-    const callerCanRetry = !failedOpen && !this.draining && !this.revoked.has(entry.owner)
+    const callerCanRetry = !entry.openFailed && !this.draining && !this.revoked.has(entry.owner)
     if (previous && callerCanRetry) throw unknown()
     const release = () => {
       if (!entry.dispatchAttempted) return this.presences.cancelPrepared(entry.presence.presence_id)
@@ -214,7 +277,7 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
     }
   }
 
-  private retire(entry: Session, failedOpen = false): Promise<void> {
+  private retire(entry: Session): Promise<void> {
     entry.abort.abort()
     if (entry.inFlight) return Promise.reject(unknown())
     if (entry.cleanup) return entry.cleanup
@@ -223,7 +286,7 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
         entry.stopAttempted = true
         try { await entry.native.close() } catch { /* Only the native exit proof can settle this presence. */ }
       }
-      await this.releasePresence(entry, failedOpen)
+      await this.releasePresence(entry)
       if (this.sessions.get(entry.id) === entry) this.sessions.delete(entry.id)
     }).catch(() => { throw unknown() }).finally(() => { entry.cleanup = undefined })
     return entry.cleanup

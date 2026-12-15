@@ -56,11 +56,18 @@ async function fixture() {
     }
   })
   const control = new UserExternalWorkerExecutionOwner(presence, resolveOpen)
+  const reopen = () => new UserExternalWorkerExecutionOwner(new UserExternalWorkerPresenceOwner(directory, binding, host), resolveOpen)
+  const reserve = (dispatched: boolean) => {
+    const { worker_id, incarnation_id, impl } = fresh()
+    const { presence_id } = presence.reserve({ worker_id, incarnation_id, impl })
+    if (dispatched) presence.markDispatching(presence_id)
+    return presence_id
+  }
   const owner = {}, current = vi.fn(), work = vi.fn()
   const call = (request: PersonalExternalWorkerRequest, peer: object = owner) => control.call(peer, request, current, work, request.operation === 'open' ? randomUUID() : request.session_id)
   const register = (request: Open) => { registered.set(request.incarnation_id, structuredClone(request));return request }
   return { presence, persisted, host, native, deliveries, registered, claimed, beforeAuthorize, beforeLaunch, beforeVerify,
-    resolveOpen, launches, control, owner, current, work, register, call }
+    resolveOpen, launches, control, owner, current, work, register, call, reopen, reserve }
 }
 
 describe.skipIf(process.platform === 'win32')('qualified personal external execution owner with a real original presence record', () => {
@@ -207,6 +214,122 @@ describe.skipIf(process.platform === 'win32')('qualified personal external execu
     expect(f.host.confirmStopped.mock.calls.map(([p]) => p.presence_id).sort()).toEqual(
       originals.map(p => p.presence_id).sort())
     expect(f.native.close).toHaveBeenCalledTimes(3)
+  })
+
+  it('rechecks only abandoned exits on the next authorized open and releases each proven slot', async () => {
+    const f = await fixture(), next = {}
+    const old = await Promise.all(Array.from({ length: 3 }, () => f.call(f.register(fresh()))))
+    f.control.revokeOwner(f.owner)
+    await vi.waitFor(() => expect(f.host.confirmStopped).toHaveBeenCalledTimes(3))
+    const original = f.persisted()
+    expect(original).toHaveLength(3)
+    f.host.confirmStopped.mockClear().mockRejectedValueOnce(new Error('receipt missing'))
+      .mockResolvedValueOnce(true).mockResolvedValueOnce(false)
+    await expect(f.call(fresh(), next)).rejects.toMatchObject({ code: 'FORBIDDEN' })
+    expect(f.host.confirmStopped).not.toHaveBeenCalled()
+    await f.call(f.register(fresh()), next)
+    expect(f.host.confirmStopped.mock.calls.map(([p]) => p)).toEqual(original)
+    expect(f.persisted()).toEqual([original[0], original[2], expect.objectContaining({ presence_id: f.launches[3] })])
+    await expect(f.call(f.register(fresh()), next)).rejects.toMatchObject({ code: 'CAPACITY_WAIT' })
+    f.host.confirmStopped.mockClear().mockResolvedValue(true)
+    await f.call(f.register(fresh()), next)
+    expect(f.host.confirmStopped.mock.calls.map(([p]) => p)).toEqual([original[0], original[2]])
+    await f.call(f.register(fresh()), next)
+    await expect(f.call(f.register(fresh()), next)).rejects.toMatchObject({ code: 'CAPACITY_WAIT' })
+    for (const result of old) {
+      if (!('session_id' in result)) throw new Error('expected a worker session')
+      await expect(f.call({ operation: 'close', session_id: result.session_id }, next)).rejects.toMatchObject({ code: 'FORBIDDEN' })
+    }
+    expect(f.native.close).toHaveBeenCalledTimes(3)
+    expect(f.persisted().map(p => p.presence_id)).toEqual(f.launches.slice(3))
+    expect(f.host.confirmStopped).toHaveBeenCalledTimes(2)
+  })
+
+  it('rechecks a failed open without waiting for capacity to fill or for the same Agent to disconnect', async () => {
+    const f = await fixture()
+    f.beforeLaunch.mockRejectedValueOnce(new Error('launch outcome lost'))
+    await expect(f.call(f.register(fresh()))).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' })
+    const [failed] = f.persisted()
+    f.host.confirmStopped.mockClear().mockResolvedValue(true)
+    await f.call(f.register(fresh()))
+    expect(f.host.confirmStopped.mock.calls.map(([p]) => p)).toEqual([failed])
+    expect(f.persisted().map(p => p.presence_id)).toEqual([f.launches[1]])
+    expect(f.native.close).not.toHaveBeenCalled()
+  })
+
+  it('shares one exit check across a burst after reopening and never guesses a prepared record was abandoned', async () => {
+    const f = await fixture(), finish = deferred<boolean>()
+    const prepared = f.reserve(false), a = f.reserve(true), b = f.reserve(true)
+    const control = f.reopen()
+    f.host.confirmStopped.mockImplementationOnce(() => finish.promise).mockResolvedValue(true)
+    const burst = Promise.allSettled(Array.from({ length: 8 }, () =>
+      control.call(f.owner, f.register(fresh()), f.current, f.work, randomUUID())))
+    await vi.waitFor(() => expect(f.host.confirmStopped).toHaveBeenCalledOnce())
+    expect(f.resolveOpen.mock.calls.length).toBeLessThanOrEqual(3)
+    expect(f.persisted()).toHaveLength(3)
+    expect(f.launches).toEqual([])
+    finish.resolve(true)
+    const results = await burst
+    expect(results.filter(r => r.status === 'fulfilled')).toHaveLength(2)
+    expect(results.filter(r => r.status === 'rejected').map(r => r.reason.code)).toEqual(Array(6).fill('CAPACITY_WAIT'))
+    expect(f.host.confirmStopped.mock.calls.map(([p]) => p.presence_id)).toEqual([a, b])
+    expect(f.persisted().map(p => p.presence_id)).toEqual([prepared, ...f.launches])
+    expect(f.launches).toHaveLength(2)
+    expect(f.native.close).not.toHaveBeenCalled()
+  })
+
+  it.each(['disconnect', 'authority', 'writer', 'publish'] as const)('blocks a new launch on %s during a late exit check', async failure => {
+    const f = await fixture(), finish = deferred<boolean>()
+    const old = f.reserve(true)
+    f.host.confirmStopped.mockImplementationOnce(() => finish.promise)
+    const outcome = f.call(f.register(fresh())).catch(error => error)
+    await vi.waitFor(() => expect(f.host.confirmStopped).toHaveBeenCalledOnce())
+    if (failure === 'disconnect') f.control.revokeOwner(f.owner)
+    if (failure === 'authority') f.registered.clear()
+    if (failure === 'writer') f.host.assertOwner.mockImplementation(() => { throw new Error('lost writer') })
+    const publish = failure === 'publish' ? vi.spyOn(fs, 'renameSync').mockImplementationOnce(() => { throw new Error('no write') }) : undefined
+    try {
+      finish.resolve(true)
+      expect(await outcome).toMatchObject({ code: ['disconnect', 'authority'].includes(failure) ? 'FORBIDDEN' : 'NOT_READY' })
+      if (failure === 'publish') await expect(f.call(f.register(fresh()))).rejects.toMatchObject({ code: 'NOT_READY' })
+    } finally { publish?.mockRestore();f.host.assertOwner.mockReset() }
+    expect(f.launches).toEqual([])
+    expect(f.claimed.size).toBe(0)
+    if (failure !== 'authority') expect(f.persisted().map(p => p.presence_id)).toEqual([old])
+  })
+
+  it('does not take over an unresolved close that the original caller can still finish', async () => {
+    const f = await fixture()
+    const result = await f.call(f.register(fresh()))
+    if (!('session_id' in result)) throw new Error('expected a worker session')
+    const close = { operation: 'close', session_id: result.session_id } as const
+    await expect(f.call(close)).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' })
+    f.host.confirmStopped.mockClear().mockResolvedValue(true)
+    await Promise.all([f.call(f.register(fresh())), f.call(f.register(fresh()))])
+    await expect(f.call(f.register(fresh()))).rejects.toMatchObject({ code: 'CAPACITY_WAIT' })
+    expect(f.host.confirmStopped).not.toHaveBeenCalled()
+    await expect(f.call(close)).resolves.toEqual({ stopped: true })
+    expect(f.native.close).toHaveBeenCalledOnce()
+  })
+
+  it('keeps a valid prepared open when a second request rechecks a late receipt before its dispatch', async () => {
+    const f = await fixture(), hold = deferred<void>(), reached = deferred<void>(), receipt = deferred<boolean>()
+    f.reserve(true)
+    f.host.confirmStopped.mockResolvedValueOnce(false).mockImplementationOnce(() => receipt.promise)
+    f.beforeVerify.mockImplementation(async () => {
+      if (f.beforeVerify.mock.calls.length === 3) { reached.resolve();await hold.promise }
+    })
+    const first = f.call(f.register(fresh()))
+    await reached.promise
+    const both = Promise.allSettled([first, f.call(f.register(fresh()))])
+    await vi.waitFor(() => expect(f.host.confirmStopped).toHaveBeenCalledTimes(2))
+    hold.resolve()
+    await new Promise<void>(done => setImmediate(done))
+    expect(f.launches).toEqual([])
+    receipt.resolve(true)
+    expect((await both).map(r => r.status)).toEqual(['fulfilled', 'fulfilled'])
+    expect(f.launches).toHaveLength(2)
+    expect(f.persisted().map(p => p.presence_id)).toEqual(f.launches)
   })
 
   it('an explicit close while another original exit check is active still reports unknown and does not repeat the native close', async () => {
