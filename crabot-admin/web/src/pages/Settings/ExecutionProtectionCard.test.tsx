@@ -229,7 +229,7 @@ it('keeps work blocked and gives a next step when the Windows launch identity st
 })
 
 it.each([
-  ['STORAGE_UNAVAILABLE', '原沙盒记录或磁盘暂时无法核实', /保留原.*不要删除或替换.*原安装.*重新启动 Crabot/],
+  ['STORAGE_UNAVAILABLE', '原沙盒记录或磁盘暂时无法核实', /保留原.*不要删除或替换.*磁盘空间.*桌面版.*命令行版.*同版本.*原安装目录.*重新启动 Crabot/],
   ['PRIOR_RUNTIME_UNSETTLED', '本实例的上次工作仍待核对', /上一次的沙盒.*退出.*保留.*重新启动 Crabot/],
 ] as const)('guides Mac recovery for %s without starting recovery from a status read', async (code, title, hint) => {
   request.mockResolvedValue({ ...status, deployment_mode: 'user', reason_codes: [code],

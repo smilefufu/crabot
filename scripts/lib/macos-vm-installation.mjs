@@ -68,6 +68,8 @@ export async function prepareInstalledMacVm({ scope, coreRoot, dataDir, installR
     return await initializeMacUserVm({ scope, coreRoot, dataDir, installRoot, registrationDir, releaseId, assertCurrent }, fresh)
   } catch (error) {
     const code = typeof error?.code === 'string' && /^[A-Z0-9_]{1,64}$/.test(error.code) ? error.code : 'CRABOT_MAC_VM_INITIALIZATION'
-    console.warn(`[Crabot] 个人沙盒准备未完成（${code}）。请保留原数据目录，到管理后台「执行保护」查看状态。只有能核实原准备记录时，才能从原安装入口继续。若无法继续，请记下此错误码和原数据目录的位置，联系支持人员核查。`)
+    const reason = code === 'ENOSPC' ? '磁盘空间不足，请先释放空间。' : ''
+    const retry = app ? '请退出后重新打开原应用。' : '请先停止 Crabot，用同版本安装包在原安装目录重试，再重新启动 Crabot。'
+    console.warn(`[Crabot] 个人沙盒准备未完成（${code}）。${reason}请保留原数据目录和沙盒磁盘。${retry}只有能核实原准备记录时才能继续。若仍失败，请到管理后台「执行保护」复制脱敏诊断，联系支持人员核查。`)
   }
 }

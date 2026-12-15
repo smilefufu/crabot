@@ -94,7 +94,7 @@ function userRepair(code: ExecutionControlReasonCode, platform: keyof typeof use
     return '请确认使用与本机处理器架构匹配的完整安装包。若尚未准备，请系统管理员用同版安装包为此账号准备个人沙盒。完成后用本人账号重新启动 Crabot。'
   }
   if (platform === 'darwin') {
-    if (code === 'STORAGE_UNAVAILABLE') return '请保留原沙盒记录和磁盘，不要删除或替换。确认原安装的数据目录和磁盘可读写、有可用空间后，从原安装重新启动 Crabot。若仍失败，请复制脱敏诊断交给管理员。'
+    if (code === 'STORAGE_UNAVAILABLE') return '请保留原沙盒记录和磁盘，不要删除或替换。检查数据目录的读写权限和可用磁盘空间。若首次准备中断，桌面版请退出并重新打开原应用，命令行版请先停止 Crabot，用同版本安装包在原安装目录重试。修复后重新启动 Crabot。仍有问题时，请复制脱敏诊断交给管理员。'
     if (code === 'PRIOR_RUNTIME_UNSETTLED') return '还无法确认上一次的沙盒已安全退出。请保留任务文件，等原任务结束后正常退出并重新启动 Crabot。若仍失败，请复制脱敏诊断交给管理员。'
   }
   if (platform === 'win32') {
