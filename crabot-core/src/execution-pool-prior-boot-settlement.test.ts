@@ -22,6 +22,7 @@ import { removeExecutionPriorBootObjects } from './execution-prior-boot-removal.
 import { executionPoolPriorBootRemovalTargets } from './execution-pool-prior-boot-removal.js'
 import { readExecutionPriorBootObjectFacts } from './execution-prior-boot-objects.js'
 import { ExecutionPoolPriorBootInstanceRecovery } from './execution-pool-prior-boot-recovery.js'
+import { ExecutionControlError } from './execution-control-protocol.js'
 import * as nativeExitModule from './execution-pool-prior-boot-native-exit.js'
 import type { LinuxExecutionInstalledProfile } from './execution-installed-profile.js'
 import type { LinuxExecutionResourcePoolSlot } from './execution-control-pool-types.js'
@@ -323,6 +324,34 @@ describe.skipIf(!process.getuid)('pool recovery owner with real SQL, journal, ba
     if(which==='new_Root')f.reload();f.dependencies.stage=original
     await expect(f.open().recover(f.source.uid,f.current)).resolves.toMatchObject({settled:true})
     expect(commit).toHaveBeenCalledTimes(1);expect(f.saved().current.phase).toBe('committed')
+  })
+  it('rechecks the same settlement once a request expires after credit but before facility preparation',async()=>{
+    const f=recoveryFixture(),commit=vi.spyOn(f.store,'commitAndConfirm')
+    const siblings=f.store.list('pool_lease').filter(row=>row.uid!==f.source.uid)
+    const otherWork=f.store.list('commitment').filter(row=>row.owner.instance_id!==f.source.instance.instance_id)
+    const before=f.memory.ledger.used(),log=vi.spyOn(console,'error').mockImplementation(()=>{})
+    let expired=false
+    vi.mocked(f.dependencies.notifyCapacityChanged).mockImplementationOnce(()=>{expired=true})
+    await expect(f.open().recover(f.source.uid,()=>{
+      if(expired)throw new ExecutionControlError('STALE_INSTANCE')
+    })).rejects.toThrow('STALE_INSTANCE')
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('stage=publish_memory code=STALE_INSTANCE'))
+    expect(f.dependencies.retireOriginal).not.toHaveBeenCalled()
+    expect(f.dependencies.prepare).not.toHaveBeenCalled()
+    const original=f.saved().current,used=f.memory.ledger.used()
+    expect(original.phase).toBe('committed')
+    expect(used.memory_bytes).toBeLessThan(before.memory_bytes)
+    expect(f.store.list('pool_lease')).toEqual(siblings)
+    expect(f.store.list('commitment')).toEqual(otherWork)
+
+    await expect(f.open().recover(f.source.uid,f.current)).resolves.toMatchObject({settled:true,prepared:true})
+    expect(commit).toHaveBeenCalledOnce()
+    expect(f.dependencies.complete).toHaveBeenCalledOnce()
+    expect(f.dependencies.prepare).toHaveBeenCalledOnce()
+    expect(f.saved().current).toEqual(original)
+    expect(f.memory.ledger.used()).toEqual(used)
+    expect(f.store.list('pool_lease')).toEqual(siblings)
+    expect(f.store.list('commitment')).toEqual(otherWork)
   })
   it('settles a disabled account but does not turn a failed preparation into new business permission',async()=>{
     const f=recoveryFixture();f.plans[0].account.enabled=false
