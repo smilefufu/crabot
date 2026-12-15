@@ -1,6 +1,8 @@
 // Build host only. Never use an installed VM's initrd, registrations or disk as an input.
 import { createHash } from 'node:crypto'
-import { constants, promises as fs } from 'node:fs'
+import { constants, createWriteStream, promises as fs } from 'node:fs'
+import { pipeline } from 'node:stream/promises'
+import { createGzip } from 'node:zlib'
 import path from 'node:path'
 import { verifyCoreRelease } from '../lib/core-release.mjs'
 
@@ -17,6 +19,29 @@ function member(ino, name, mode, body = Buffer.alloc(0)) {
   return Buffer.concat([header, label, Buffer.alloc(-(header.length + label.length) & 3), body, Buffer.alloc(-body.length & 3)])
 }
 
+async function* checked(root, name, item, maximum) {
+  const file = path.join(root, name)
+  if (!Number.isSafeInteger(item?.bytes) || item.bytes < 1 || item.bytes > maximum || await fs.realpath(file) !== file) {
+    throw new Error('Invalid Mac guest source ' + name)
+  }
+  const fd = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    const stat = await fd.stat()
+    if (!stat.isFile() || stat.nlink !== 1 || stat.mode & 0o022 || stat.size !== item.bytes
+      || (item.mode !== undefined && item.mode !== (stat.mode & 0o777))) throw new Error('Invalid Mac guest file ' + name)
+    const hash = createHash('sha256')
+    let count = 0
+    for await (const chunk of fd.createReadStream({ autoClose: false, end: item.bytes - 1 })) {
+      count += chunk.length
+      hash.update(chunk)
+      yield chunk
+    }
+    if (count !== item.bytes || (await fd.stat()).size !== count || hash.digest('hex') !== item.sha256) {
+      throw new Error('Changed Mac guest file ' + name)
+    }
+  } finally { await fd.close() }
+}
+
 export async function readMacGuestSource(directory, { version, arch, commit }) {
   const root = await fs.realpath(directory)
   const release = await verifyCoreRelease(root, { version, platform: 'linux', arch })
@@ -27,23 +52,11 @@ export async function readMacGuestSource(directory, { version, arch, commit }) {
   if (sha(index) !== release.inventory_sha256) throw new Error('Linux Core inventory changed while assembling Mac guest')
   const { files } = JSON.parse(index)
   async function read(name, maximum) {
-    const file = path.join(root, name), item = files[name]
-    if (item?.type !== 'file' || item.size < 1 || item.size > maximum || item.mode & 0o022 || await fs.realpath(file) !== file) {
-      throw new Error('Missing or invalid Mac guest input ' + name)
-    }
-    const fd = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-    try {
-      const stat = await fd.stat()
-      if (!stat.isFile() || stat.nlink !== 1 || stat.size !== item.size || (stat.mode & 0o777) !== item.mode) throw new Error('Invalid Mac guest file ' + name)
-      const body = Buffer.alloc(item.size)
-      for (let position = 0; position < body.length;) {
-        const { bytesRead } = await fd.read(body, position, body.length - position, position)
-        if (!bytesRead) throw new Error('Truncated Mac guest file ' + name)
-        position += bytesRead
-      }
-      if ((await fd.stat()).size !== item.size || sha(body) !== item.sha256) throw new Error('Changed Mac guest file ' + name)
-      return body
-    } finally { await fd.close() }
+    const item = files[name]
+    if (item?.type !== 'file') throw new Error('Missing or invalid Mac guest input ' + name)
+    const chunks = []
+    for await (const part of checked(root, name, { ...item, bytes: item.size }, maximum)) chunks.push(part)
+    return Buffer.concat(chunks)
   }
   const parts = [member(1, 'crabot-guest', 0o040755)]
   for (const name of receiver) {
@@ -56,4 +69,58 @@ export async function readMacGuestSource(directory, { version, arch, commit }) {
   if (JSON.parse(profile).arch !== (arch === 'x64' ? 'amd64' : 'arm64')) throw new Error('Wrong Mac guest profile architecture')
   const catalogue = await read('builtin-mcp-catalog.json', 256 * 1024)
   return { guest_core_id: release.inventory_sha256, receiver: Buffer.concat(parts), profile, catalogue }
+}
+
+// Stream the complete logical disk. The fixed header uses base-256 beyond the
+// 11 octal digits supported by ustar, including for sparse disks over 8 GiB.
+function diskHeader(size) {
+  const block = Buffer.alloc(512)
+  block.write('disk.raw')
+  block.write('0000600\0' + '0000000\0' + '0000000\0', 100)
+  if (size < 8 * 1024 ** 3) block.write(size.toString(8).padStart(11, '0'), 124)
+  else { block[124] = 0x80; block.writeBigUInt64BE(BigInt(size), 128) }
+  block.write('00000000000', 136)
+  block.fill(32, 148, 156)
+  block.write('0', 156)
+  block.write('ustar\0' + '00', 257)
+  const sum = block.reduce((total, byte) => total + byte, 0)
+  block.write(sum.toString(8).padStart(6, '0') + '\0 ', 148)
+  return block
+}
+
+// Only the clean-image builder supplies expected identities. Never infer them
+// from the input directory. The caller owns the entire unpublished candidate.
+export async function stageMacGuestPayload(output, selected, inputs) {
+  const guest = await readMacGuestSource(inputs.linux, selected)
+  const dir = path.join(output, 'crabot-native/build/Release')
+  if (inputs.arch !== selected.arch || guest.guest_core_id !== inputs.guest_core_id || await fs.realpath(dir) !== dir) throw new Error('Wrong Mac guest build selection')
+  const input = (name, limit) => checked(inputs.base, name, inputs[name], limit)
+  const stage = async (name, source, ...filters) => {
+    const hash = createHash('sha256')
+    async function* digest(stream) {
+      for await (const chunk of stream) { hash.update(chunk); yield chunk }
+    }
+    await pipeline(source, ...filters, digest, createWriteStream(path.join(dir, name), { flags: 'wx', mode: 0o644 }))
+    return hash.digest('hex')
+  }
+  const limit = 512 * 1024 ** 2
+  const kernel = await stage('guest-kernel.bin', input('guest-kernel.bin', limit))
+  const initrd = await stage('guest-initrd.bin', async function* () {
+    const padding = -inputs['guest-initrd.bin'].bytes & 3
+    yield* input('guest-initrd.bin', limit - padding - guest.receiver.length)
+    yield Buffer.alloc(padding)
+    yield guest.receiver
+  })
+  const { bytes, sha256 } = inputs['disk.raw']
+  const template = await stage('guest-seed.tar.gz', async function* () {
+    yield diskHeader(bytes)
+    yield* input('disk.raw', Number.MAX_SAFE_INTEGER)
+    yield Buffer.alloc((512 - bytes % 512) % 512 + 1024)
+  }, createGzip())
+  const descriptor = { version: 1, arch: selected.arch, source_commit: selected.commit, guest_core_id: guest.guest_core_id,
+    kernel_sha256: kernel, initrd_sha256: initrd, template_sha256: template, disk: { bytes, sha256 } }
+  const write = (file, data) => fs.writeFile(file, data, { flag: 'wx', mode: 0o644 })
+  await write(path.join(output, 'execution-profile.json'), guest.profile)
+  await write(path.join(output, 'builtin-mcp-catalog.json'), guest.catalogue)
+  await write(path.join(dir, 'guest-release.json'), JSON.stringify(descriptor))
 }

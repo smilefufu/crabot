@@ -6,7 +6,10 @@ import { fileURLToPath } from 'node:url'
 import os from 'node:os'
 import path from 'node:path'
 import { writeCoreRelease } from '../../lib/core-release.mjs'
-import { readMacGuestSource } from '../macos-guest-source.mjs'
+import { createHash } from 'node:crypto'
+import { gunzipSync } from 'node:zlib'
+import { readMacGuestSource, stageMacGuestPayload } from '../macos-guest-source.mjs'
+import materials from '../../lib/macos-vm-guest-materials.cjs'
 
 const source = fileURLToPath(new URL('../../../', import.meta.url))
 const receiver = ['scripts/execution/macos-user-guest-init.sh', 'scripts/lib/macos_user_guest_activation.py',
@@ -81,4 +84,88 @@ test('rejects missing and linked inputs and checks the entire original release',
   const corrupt = await fixture(t)
   await fs.appendFile(path.join(corrupt, 'product-runtime.json'), ' ')
   await assert.rejects(readMacGuestSource(corrupt, target), { code: 'CRABOT_CORE_INTEGRITY' })
+})
+
+const sha = bytes => createHash('sha256').update(bytes).digest('hex')
+const releaseDir = 'crabot-native/build/Release'
+
+async function staging(t, arch = target.arch) {
+  const selected = { ...target, arch }
+  const linux = await fixture(t, undefined, { arch })
+  const source = await readMacGuestSource(linux, selected)
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'mac-stage-')))
+  t.after(() => fs.rm(root, { recursive: true, force: true }))
+  const output = path.join(root, 'output')
+  await fs.mkdir(path.join(output, releaseDir), { recursive: true })
+  for (const name of ['package.json', 'product-runtime.json']) await fs.copyFile(path.join(linux, name), path.join(output, name))
+  const disk = Buffer.alloc(256 * 1024 + 37)
+  disk.write('fresh filesystem')
+  disk[disk.length - 1] = 15
+  const bytes = { 'guest-kernel.bin': Buffer.from('kernel'), 'guest-initrd.bin': Buffer.from('initramfs'), 'disk.raw': disk }
+  const inputs = { linux, base: root, arch, guest_core_id: source.guest_core_id }
+  for (const [name, data] of Object.entries(bytes)) {
+    await fs.writeFile(path.join(root, name), data, { mode: 0o600 })
+    inputs[name] = { bytes: data.length, sha256: sha(data) }
+  }
+  return { selected, inputs, source, bytes, output, dir: path.join(output, releaseDir) }
+}
+
+for (const arch of ['arm64', 'x64']) {
+  test('builds a single-member disk, matching receiver and Core metadata for ' + arch, { skip: process.platform === 'win32' }, async t => {
+    const { selected, inputs, source, bytes, output, dir } = await staging(t, arch)
+    await stageMacGuestPayload(output, selected, inputs)
+    const read = name => fs.readFile(path.join(dir, name))
+    assert.deepEqual((await fs.readdir(dir)).sort(), ['guest-initrd.bin', 'guest-kernel.bin', 'guest-release.json', 'guest-seed.tar.gz'])
+    const initrd = await read('guest-initrd.bin'), template = await read('guest-seed.tar.gz')
+    assert.deepEqual(initrd, Buffer.concat([bytes['guest-initrd.bin'], Buffer.alloc(3), source.receiver]))
+    assert.deepEqual(bytes['guest-kernel.bin'], await read('guest-kernel.bin'))
+    assert.deepEqual(gunzipSync(template).subarray(512, 512 + bytes['disk.raw'].length), bytes['disk.raw'])
+    if (process.platform === 'darwin') {
+      assert.deepEqual(execFileSync('/usr/bin/tar', ['-xzOf', '-', 'disk.raw'], { input: template }), bytes['disk.raw'])
+    }
+    assert.deepEqual(JSON.parse(await read('guest-release.json')), {
+      version: 1, arch, source_commit: selected.commit, guest_core_id: source.guest_core_id,
+      kernel_sha256: sha(bytes['guest-kernel.bin']), initrd_sha256: sha(initrd), template_sha256: sha(template), disk: inputs['disk.raw'],
+    })
+    assert.deepEqual(await fs.readFile(path.join(output, 'execution-profile.json')), source.profile)
+    assert.deepEqual(await fs.readFile(path.join(output, 'builtin-mcp-catalog.json')), source.catalogue)
+    if (process.platform !== 'darwin' || process.arch !== arch) return
+    await writeCoreRelease(output, { schema_version: 1, ...selected, platform: 'darwin', source_dirty: false })
+    const seal = JSON.parse(await fs.readFile(path.join(output, 'core-release.json'))).inventory_sha256
+    const opened = await materials.openMacUserVmGuestMaterials(output, seal)
+    try {
+      const file = await fs.open(path.join(inputs.base, 'installed.raw'), 'wx+', 0o600)
+      try {
+        const check = await opened.extractTo(file.fd)
+        check()
+        assert.deepEqual(await file.readFile(), bytes['disk.raw'])
+      } finally { await file.close() }
+    } finally { opened.close() }
+  })
+}
+
+test('refuses a different sealed Linux Core and changed build inputs before sealing a Mac release', { skip: process.platform === 'win32' }, async t => {
+  for (const name of ['guest_core_id', 'arch', 'guest-kernel.bin', 'guest-initrd.bin', 'disk.raw']) {
+    const { output, selected, inputs, bytes, dir } = await staging(t)
+    if (name === 'guest_core_id') inputs.guest_core_id = 'f'.repeat(64)
+    else if (name === 'arch') inputs.arch = 'x64'
+    else {
+      bytes[name][0] ^= 1
+      await fs.writeFile(path.join(inputs.base, name), bytes[name])
+    }
+    await assert.rejects(stageMacGuestPayload(output, selected, inputs), /Mac guest/)
+    await assert.rejects(fs.access(path.join(dir, 'guest-release.json')), { code: 'ENOENT' })
+  }
+})
+
+test('never follows linked disk inputs or overwrites a stale staged file', { skip: process.platform === 'win32' }, async t => {
+  for (const link of [true, false]) {
+    const { output, selected, inputs, dir } = await staging(t)
+    const file = path.join(dir, 'guest-seed.tar.gz')
+    if (link) await fs.link(path.join(inputs.base, 'disk.raw'), path.join(inputs.base, 'copy'))
+    else await fs.writeFile(file, 'keep')
+    await assert.rejects(stageMacGuestPayload(output, selected, inputs))
+    if (!link) assert.equal(await fs.readFile(file, 'utf8'), 'keep')
+    await assert.rejects(fs.access(path.join(dir, 'guest-release.json')), { code: 'ENOENT' })
+  }
 })
