@@ -90,24 +90,55 @@ it('keeps a selected Windows installation unavailable and reports the original b
   const original = windows.unpreparedWindowsExecutionReasons
   const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
   let checks = 0
+  const checkedAt = new Date('2026-12-16T00:00:00Z')
+  vi.useFakeTimers({ toFake: ['Date'] })
   try {
     Object.defineProperty(process, 'platform', { ...platform, value: 'win32' })
     windows.unpreparedWindowsExecutionReasons = () => {
       checks++
       return ['PROFILE_UNQUALIFIED', 'RESOURCE_UNVERIFIED']
     }
+    vi.setSystemTime(checkedAt)
     const protection = unpreparedUserSandbox(core)!
-    for (let index = 0; index < 2; index++) {
+    for (const delay of [1_000, 60_000]) {
+      vi.setSystemTime(checkedAt.getTime() + delay)
       const report = await protection.observe()
+      expect(report.observed_at).toBe(checkedAt.toISOString())
       expect(isExecutionProtectionStatus(report)).toBe(true)
       expect(report.reason_codes).toEqual(['PROFILE_UNQUALIFIED', 'RESOURCE_UNVERIFIED'])
       expect(report.user_sandbox.owner_verification).toBe('unavailable')
       await expect(protection.assertReady()).rejects.toThrow('默认沙盒暂未就绪')
     }
     expect(checks).toBe(1)
+
+    const nextCheck = new Date('2026-12-16T01:00:00Z')
+    vi.setSystemTime(nextCheck)
+    const restarted = unpreparedUserSandbox(core)!
+    vi.setSystemTime(nextCheck.getTime() + 1_000)
+    expect((await restarted.observe()).observed_at).toBe(nextCheck.toISOString())
+    expect((await protection.observe()).observed_at).toBe(checkedAt.toISOString())
+    expect(checks).toBe(2)
   } finally {
+    vi.useRealTimers()
     Object.defineProperty(process, 'platform', platform)
     windows.unpreparedWindowsExecutionReasons = original
+  }
+})
+
+it.each(['linux', 'darwin'])('timestamps a fresh %s observation when it reads the current protection', async platform => {
+  const { core } = installation('user')
+  const original = Object.getOwnPropertyDescriptor(process, 'platform')!
+  vi.useFakeTimers({ toFake: ['Date'] })
+  try {
+    Object.defineProperty(process, 'platform', { ...original, value: platform })
+    const protection = unpreparedUserSandbox(core)!
+    for (const now of ['2026-12-16T00:00:00.000Z', '2026-12-16T01:00:00.000Z']) {
+      vi.setSystemTime(new Date(now))
+      expect((await protection.observe()).observed_at).toBe(now)
+    }
+  } finally {
+    vi.useRealTimers()
+    Object.defineProperty(process, 'platform', original)
   }
 })
 

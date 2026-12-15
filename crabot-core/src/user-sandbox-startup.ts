@@ -35,6 +35,7 @@ export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
   const windowsReasons: ExecutionControlReasonCode[] | undefined = platform === 'win32'
     ? require('../../scripts/lib/windows-execution-owner.cjs').unpreparedWindowsExecutionReasons()
     : undefined
+  const windowsObservedAt = windowsReasons ? new Date().toISOString() : undefined
   let version: string | null = null
   try { version = readCoreVersion(coreRoot) } catch { /* The current version may be unavailable in diagnostics. */ }
   const linux = platform === 'linux' && installation?.scope === 'user' && installation.root === '/opt/crabot-user-sandbox' && dataDir
@@ -59,7 +60,7 @@ export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
       return {
         deployment_mode: 'user', state: currentReason ? 'not_ready' : 'unknown',
         reason_codes: windowsReasons ? [...windowsReasons] : reasons,
-        core_version: version, observed_at: new Date().toISOString(),
+        core_version: version, observed_at: windowsObservedAt ?? new Date().toISOString(),
         user_sandbox: {
           platform, desired_policy: 'enabled', running_policy: 'enabled', settings_revision: 0, owner_verification: 'unavailable',
         },
