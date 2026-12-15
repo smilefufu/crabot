@@ -329,7 +329,8 @@ describe('restricted root-owned startup surface',()=>{
   it.each(['held','leased'] as const)('starts only personal management over %s work without returning any resources', async kind => {
     const f = fixture(), guard = { assertOwner: vi.fn(), release: vi.fn() }
     f[kind]()
-    const control = new ExecutionStartupControl({ ...f.dependencies, deployment_mode: 'user', acquireStartGuard: () => guard })
+    const retireMetadata = vi.fn(async () => {})
+    const control = new ExecutionStartupControl({ ...f.dependencies, deployment_mode: 'user', acquireStartGuard: () => guard, retireMetadata })
     const call = (method: string) => control.call({ ...control.authorize(f.peer), isCurrent: f.isCurrent },
       parseExecutionStartupRequest({ ...base, method }))
     await expect(call('get_core')).resolves.toMatchObject({ phase: 'idle', work_settled: false })
@@ -339,7 +340,44 @@ describe('restricted root-owned startup surface',()=>{
     expect(guard.assertOwner).toHaveBeenCalled()
     expect(guard.release).toHaveBeenCalledOnce()
     expect(f.coordinator.stopInstance).not.toHaveBeenCalled()
+    expect(retireMetadata).not.toHaveBeenCalled()
   })
+  it('keeps personal management available during a local retirement failure and preserves the verified stop', async () => {
+    const f = fixture(), guard = { assertOwner: vi.fn(), release: vi.fn() }
+    const retireMetadata = vi.fn(async () => { throw new Error('original domain plan unavailable') })
+    const control = new ExecutionStartupControl({ ...f.dependencies, deployment_mode: 'user', acquireStartGuard: () => guard, retireMetadata })
+    const call = (request: object) => control.call({ ...control.authorize(f.peer), isCurrent: f.isCurrent },
+      parseExecutionStartupRequest({ ...base, ...request }))
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    await expect(call({ method: 'start_core' })).resolves.toMatchObject({ phase: 'running', work_settled: true })
+    expect(f.dependencies.assertAvailable).toHaveBeenCalledTimes(2)
+    await expect(call({ method: 'stop_core', startup_id: startup })).resolves.toMatchObject({ phase: 'idle', work_settled: true })
+    expect(f.calls).toEqual(['start62001', 'stop62001', 'work' + f.instance(62001)])
+    expect(retireMetadata).toHaveBeenCalledTimes(2)
+    expect(warning).toHaveBeenCalledTimes(2)
+    expect(guard.release).toHaveBeenCalledOnce()
+  })
+  it.each(['installation', 'storage', 'network', 'peer', 'work', 'no-guard'] as const)(
+    'refuses personal management when %s is unverified after retirement fails', async fault => {
+      const f = fixture(), guard = { assertOwner: vi.fn(), release: vi.fn() }
+      const unavailable = () => { throw new Error('original start authority unavailable') }
+      const retireMetadata = vi.fn(async () => {
+        if (fault === 'installation') f.dependencies.assertAvailable.mockImplementation(unavailable)
+        if (fault === 'storage') f.dependencies.ledger.persistenceBlocked = true
+        if (fault === 'network') f.dependencies.assertControlProtection.mockImplementation(unavailable)
+        if (fault === 'peer') f.expire()
+        if (fault === 'work') f.pending()
+        throw new Error('original domain plan unavailable')
+      })
+      vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const control = new ExecutionStartupControl({ ...f.dependencies, deployment_mode: 'user',
+        acquireStartGuard: fault === 'no-guard' ? undefined : () => guard, retireMetadata })
+      const result = control.call({ ...control.authorize(f.peer), isCurrent: f.isCurrent },
+        parseExecutionStartupRequest({ ...base, method: 'start_core' }))
+      await expect(result).rejects.toThrow(fault === 'peer' ? 'STALE_INSTANCE' : 'NOT_READY')
+      expect(retireMetadata).toHaveBeenCalledOnce()
+      expect(f.calls).toEqual([])
+    })
   it.each(['no-guard','pending','occupied','blocked','system'])('does not start management with %s', async problem => {
     const f = fixture(), guard = { assertOwner: vi.fn(), release: vi.fn() }
     f.held()

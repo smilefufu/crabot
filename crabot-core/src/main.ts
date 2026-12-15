@@ -175,9 +175,8 @@ async function main(): Promise<void> {
   const installedExecutionProfile = workOwner
     ? parseLinuxExecutionInstalledProfile(JSON.parse(fs.readFileSync(path.join(CRABOT_ROOT, 'execution-profile.json'), 'utf-8')))
     : undefined
-  // Only system installations use pooled slots and the matching retirement protocol.
-  const domainRetirement = managedSystem && installedExecutionProfile
-    ? new ExecutionDomainRetirementClient(managedSystem.owner, 2 * installedExecutionProfile.work_slots_per_instance, openAgentDomain)
+  const domainRetirement = workOwner && installedExecutionProfile && process.platform === 'linux'
+    ? new ExecutionDomainRetirementClient(workOwner, 2 * installedExecutionProfile.work_slots_per_instance, openAgentDomain, !!protectedUser)
     : undefined
   const connectAgentDomain=domainRetirement?.connect??openAgentDomain
   const work = installedExecutionProfile?.workload.work

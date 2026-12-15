@@ -10,6 +10,7 @@ import { ExecutionControlError } from './execution-control-protocol.js'
 
 type Kind = 'work' | 'control' | 'helper' | 'infrastructure' | 'provision'
 interface Target { parent: { parent: string; cgroup_path: string }; identity: LinuxExecutionResourceIdentity }
+interface CoreExitNative { inspectProcess(pid:number):{pid:number;owner:string}|null }
 interface Check { scope: LinuxExecutionObjectScope; reserve: number }
 const environment={PATH:'/usr/bin:/bin',LANG:'C',SYSTEMD_COLORS:'0',SYSTEMD_PAGER:'cat'}
 const properties=['Id','LoadState','Transient','FragmentPath','ControlGroup','InvocationID','Job']
@@ -93,10 +94,21 @@ export class LinuxExecutionObjectCapacity {
   }
 
   /** Read-only proof over every original fixed Core parent; other UIDs may keep running. No credit return. */
-  async qualifyCoreExit(targets:ReadonlyArray<Target>,uid:number,native:{inspectProcess(pid:number):{pid:number;owner:string}|null},
-    assertIdle:()=>true):Promise<()=>true> {
+  async qualifyCoreExit(targets:ReadonlyArray<Target>,uid:number,native:CoreExitNative,assertIdle:()=>true):Promise<()=>true> {
+    return this.qualifyCoreParents(targets,uid,native,assertIdle,'pool')
+  }
+
+  /** Only the registered personal Core parent is eligible, and its entire tree must be empty. */
+  async qualifyPersonalCoreExit(target:Target,uid:number,native:CoreExitNative,assertIdle:()=>true):Promise<()=>true> {
+    keys(target,'identity,parent')
+    keys(target.parent,'cgroup_path,parent')
+    return this.qualifyCoreParents([target],uid,native,assertIdle,'personal')
+  }
+
+  private async qualifyCoreParents(targets:ReadonlyArray<Target>,uid:number,native:CoreExitNative,assertIdle:()=>true,
+    layout:'pool'|'personal'):Promise<()=>true> {
     const p=this.profile()
-    if(!Number.isSafeInteger(uid)||uid<1||uid>0xfffffffe||targets.length!==p.max_control_slots)invalid()
+    if(!Number.isSafeInteger(uid)||uid<1||uid>0xfffffffe||targets.length!==(layout==='personal'?1:p.max_control_slots))invalid()
     const checks=targets.map(target=>({...this.checks('control',target,p).at(-1)!,reserve:0}))
     if(checks.some((c,i)=>checks.some((other,j)=>i!==j&&(c.scope.cgroup_path===other.scope.cgroup_path
       ||within(c.scope.cgroup_path,other.scope.cgroup_path)))))invalid()
@@ -126,7 +138,7 @@ export class LinuxExecutionObjectCapacity {
             const pid=Number(value);seen.add(pid)
             if(seen.size>pids)invalid()
             const peer=native.inspectProcess(pid)
-            if(!peer||peer.pid!==pid||!/^(0|[1-9][0-9]*)$/.test(peer.owner)||!Number.isSafeInteger(Number(peer.owner))
+            if(layout==='personal'||!peer||peer.pid!==pid||!/^(0|[1-9][0-9]*)$/.test(peer.owner)||!Number.isSafeInteger(Number(peer.owner))
               ||Number(peer.owner)>0xfffffffe||Number(peer.owner)===uid)invalid()
           }
           const entries=fs.readdirSync(directory,{withFileTypes:true})

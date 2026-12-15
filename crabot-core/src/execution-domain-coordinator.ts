@@ -29,6 +29,7 @@ export interface ExecutionDomainBackend {
 /** Trusted metadata inventory only. Pending entries are original durable GC intents. */
 export interface ExecutionDomainRecordCapacity {
   per_instance: number
+  personal?: boolean
   pending(instance_id: string): ReadonlyArray<Pick<ExecutionDomainRecord,'domain_id'|'owner'>>
 }
 /** Trusted metadata lifecycle; never a business stop or a capacity-return proof. */
@@ -57,6 +58,7 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
   private readonly instanceStops=new Map<string,Promise<void>>()
   private admissionSuspended=false
   private readonly recordCapacity?:ExecutionDomainRecordCapacity
+  private readonly reportedFull = new Set<string>()
 
   constructor(private readonly ledger: ExecutionResourceLedger & { readonly persistenceBlocked: boolean }, private readonly domains: ExecutionDomainRegistry,
     private readonly admission: ExecutionResourceAdmission, private readonly backend: ExecutionDomainBackend,
@@ -66,7 +68,7 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
     if(recordCapacity) {
       const limit=recordCapacity.per_instance
       if(!Number.isSafeInteger(limit)||limit<2||limit>128||limit%2||typeof recordCapacity.pending!=='function')throw new Error('Finite domain record capacity required')
-      this.recordCapacity={per_instance:limit,pending:instance=>recordCapacity.pending(instance)}
+      this.recordCapacity={per_instance:limit,personal:recordCapacity.personal,pending:instance=>recordCapacity.pending(instance)}
     }
   }
 
@@ -317,7 +319,15 @@ export class ExecutionDomainCoordinator implements ExecutionControlOperations {
       if(creation.record)ids.add(creation.record.domain_id)
       else anonymous++
     }
-    if(ids.size+anonymous>=this.recordCapacity.per_instance)throw new ExecutionControlError('CAPACITY_WAIT')
+    if (ids.size + anonymous < this.recordCapacity.per_instance) {
+      this.reportedFull.delete(instance)
+      return
+    }
+    if (this.recordCapacity.personal && !this.reportedFull.has(instance)) {
+      this.reportedFull.add(instance)
+      try { console.warn('[crabot-execution] 个人工作记录已满，暂停新工作。请等待在途工作结束。若仍未恢复，请核对 crabot-execution.service 日志，修复后重试原实例的正常停止。instance=' + instance) } catch {}
+    }
+    throw new ExecutionControlError('CAPACITY_WAIT')
   }
 
   private lookup(id:string):ExecutionDomainRecord|null {return this.domains.snapshot().domains.find(record=>record.domain_id===id)??null}

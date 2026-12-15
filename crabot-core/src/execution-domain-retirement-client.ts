@@ -9,9 +9,11 @@ export class ExecutionDomainRetirementClient {
   private readonly pending=new Map<string,ExecutionControlDomain>()
   private busy=false
   private overflow=false
+  private reportedFull=false
   private readonly owner:ExecutionResourceOwner
 
-  constructor(owner:ExecutionResourceOwner,private readonly capacity:number,private readonly open:()=>Promise<ExecutionControlClient>) {
+  constructor(owner:ExecutionResourceOwner,private readonly capacity:number,private readonly open:()=>Promise<ExecutionControlClient>,
+    private readonly personal=false) {
     if(!owner||Object.keys(owner).sort().join(',')!=='instance_id,runtime_id'
       ||![owner.instance_id,owner.runtime_id].every(id=>/^[a-f0-9]{64}$/.test(id))
       ||!Number.isSafeInteger(capacity)||capacity<2||capacity>128||capacity%2)throw new ExecutionControlError('NOT_READY')
@@ -22,7 +24,13 @@ export class ExecutionDomainRetirementClient {
     const client=await this.open()
     await this.flush(client,Date.now()+1000)
     return {close:()=>client.close(),call:command=>{
-      if(command.method==='create_domain'&&(this.overflow||this.pending.size>=this.capacity))return Promise.reject(new ExecutionControlError('CAPACITY_WAIT'))
+      if (command.method === 'create_domain' && (this.overflow || this.pending.size >= this.capacity)) {
+        if (this.personal && !this.reportedFull) {
+          this.reportedFull=true
+          try { console.warn('[crabot-execution] 待确认的停止记录已满，暂停新工作。请核对 crabot-execution.service 日志，修复后重试原实例的正常停止。') } catch {}
+        }
+        return Promise.reject(new ExecutionControlError('CAPACITY_WAIT'))
+      }
       return client.call(command)
     },consumeStopped:async(domain,deadline)=>{
       this.remember(domain)
@@ -62,6 +70,7 @@ export class ExecutionDomainRetirementClient {
           console.warn('[execution metadata] original retirement session ended without new exit proof: '+id)
         }
         if(this.pending.get(id)===original)this.pending.delete(id)
+        if(!this.overflow && this.pending.size < this.capacity)this.reportedFull=false
       }
     }catch(error){
       if(error instanceof ExecutionControlError&&error.code==='STALE_INSTANCE')client.close()

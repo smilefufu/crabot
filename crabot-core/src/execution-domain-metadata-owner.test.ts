@@ -146,6 +146,15 @@ describe.skipIf(process.platform==='win32')('Root metadata owner with real SQLit
     expect(f.store.read('domain',original.domain_id)).toEqual(original)
   })
 
+  it('counts each registered personal installation and its fixed records without requiring an entire pool',()=>{
+    const f=fixture(2),{directory,plans,per_instance}=f.configuration
+    const open=(maximum_records:number)=>new ExecutionDomainMetadataOwner(
+      {directory,plans,per_instance,maximum_records,personal:true},f.dependencies)
+    expect(()=>open(36)).not.toThrow()
+    expect(()=>open(35)).toThrow('NOT_READY')
+    expect(()=>open(0)).toThrow('NOT_READY')
+  })
+
   it('preflights all 200 fixed budgets against the unchanged 4096 record profile',()=>{
     expect(()=>fixture(200).open()).not.toThrow()
     expect(()=>fixture(201).open()).toThrow('NOT_READY')

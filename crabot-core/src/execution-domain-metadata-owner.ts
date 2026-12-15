@@ -11,7 +11,8 @@ import { ExecutionDomainRetirementFiles, type DomainRetirementQualification } fr
 import { referencesDomainWork } from './execution-domain-registry.js'
 import { ExecutionControlError } from './execution-control-protocol.js'
 
-interface Configuration { directory:string;plans:string;per_instance:number;maximum_records:number;control_slots:number;work_slots:number }
+type Configuration = { directory:string;plans:string;per_instance:number;maximum_records:number } &
+  ({ personal:true } | { personal?:false;control_slots:number;work_slots:number })
 interface Dependencies {
   store:Pick<ExecutionPlatformState,'assertAvailable'|'list'>
   ledger:Pick<ExecutionResourceLedger,'snapshot'|'persistenceBlocked'>
@@ -30,7 +31,8 @@ export class ExecutionDomainMetadataOwner {
 
   constructor(private readonly configuration:Configuration,private readonly dependencies:Dependencies) {
     const c=configuration
-    if(![c.per_instance,c.maximum_records,c.control_slots,c.work_slots].every(n=>Number.isSafeInteger(n)&&n>0)
+    const sizes=c.personal?[c.per_instance,c.maximum_records]:[c.per_instance,c.maximum_records,c.control_slots,c.work_slots]
+    if(!sizes.every(n=>Number.isSafeInteger(n)&&n>0)
       ||c.per_instance<2||c.per_instance>128||c.per_instance%2||c.maximum_records>65536)throw new ExecutionControlError('NOT_READY')
     const instances=this.inventory()
     this.files=new ExecutionDomainRetirementFiles(c.directory,c.plans,instances,{
@@ -134,11 +136,14 @@ export class ExecutionDomainMetadataOwner {
   private inventory():Set<string> {
     const d=this.dependencies,c=this.configuration
     this.owner();d.store.assertAvailable()
-    const instances=new Set(d.store.list('instance').map(row=>row.instance_id)),n=instances.size,m=c.control_slots+c.work_slots
+    const instances=new Set(d.store.list('instance').map(row=>row.instance_id)),n=instances.size
     if(n>200||[...instances].some(id=>!/^[a-f0-9]{64}$/.test(id)))throw new ExecutionControlError('NOT_READY')
-    const maxima:Record<keyof ExecutionPlatformRecordMap,number>={instance:n,provision:n,core:Math.max(n,c.control_slots),domain:n*c.per_instance,
-      baseline:0,control_slot:0,control_dispatch:0,pool_baseline:m,pool_slot:m,pool_lease:m,pool_control_dispatch:c.control_slots,
-      work_slot:c.work_slots,work_dispatch:c.work_slots,commitment:c.work_slots}
+    const controls=c.personal?n:c.control_slots,work=c.personal?n*c.per_instance/2:c.work_slots
+    const pooled=c.personal?0:controls+work,fixed=c.personal?controls:0
+    const maxima:Record<keyof ExecutionPlatformRecordMap,number>={instance:n,provision:n,core:Math.max(n,controls),domain:n*c.per_instance,
+      baseline:c.personal?controls+work:0,control_slot:fixed,control_dispatch:fixed,
+      pool_baseline:pooled,pool_slot:pooled,pool_lease:pooled,pool_control_dispatch:c.personal?0:controls,
+      work_slot:work,work_dispatch:work,commitment:work}
     if(Object.values(maxima).reduce((sum,value)=>sum+value,0)>c.maximum_records)throw new ExecutionControlError('NOT_READY')
     return instances
   }

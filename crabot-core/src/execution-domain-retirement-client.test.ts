@@ -94,6 +94,21 @@ describe('Core-lifetime bounded retirement confirmations, transport mocked',()=>
     await expect(client.call({method:'create_domain',execution_id:'new',profile_id:'mcp-stdio-v1',workspace_id:'default'})).resolves.toBeNull()
   })
 
+  it('explains a full personal confirmation queue once until the next successful drain',async()=>{
+    const f=fixture(),warn=vi.spyOn(console,'warn').mockImplementation(()=>{})
+    const queue=new ExecutionDomainRetirementClient(owner,2,f.open,true)
+    for(let cycle=1;cycle<=2;cycle++){
+      const client=await queue.connect()
+      await client.consumeStopped!(stopped(2*cycle),Date.now())
+      await client.consumeStopped!(stopped(2*cycle+1),Date.now())
+      for(let i=0;i<2;i++)await expect(client.call({method:'create_domain',execution_id:'new',profile_id:'mcp-stdio-v1',workspace_id:'default'})).rejects.toThrow('CAPACITY_WAIT')
+      expect(warn).toHaveBeenCalledTimes(cycle)
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/记录.*crabot-execution\.service.*正常停止/))
+    }
+    expect(f.acks()).toHaveLength(2)
+    expect(f.call.mock.calls.some(([command])=>command.method==='create_domain')).toBe(false)
+  })
+
   it('keeps only one metadata flush in flight while allowing another ordinary connection',async()=>{
     const f=fixture(),client=await f.queue.connect(),original=f.call.getMockImplementation()!
     let finish!:(value:null)=>void

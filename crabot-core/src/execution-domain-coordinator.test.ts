@@ -136,6 +136,20 @@ describe.skipIf(process.platform==='win32')('durable real-backend dispatch order
     expect(f.domains.persistenceBlocked).toBe(false);expect(f.ledger.persistenceBlocked).toBe(false)
   })
 
+  it('reports exhausted personal history once, without consuming or reclaiming any work',async()=>{
+    const warn=vi.spyOn(console,'warn').mockImplementation(()=>{})
+    const f=fixture({per_instance:2,personal:true,pending:()=>[]})
+    for(let i=0;i<2;i++) {
+      const domain=await f.coordinator.create(f.context,{...f.request,execution_id:'done-'+i})
+      await f.coordinator.stop(f.context,domain)
+    }
+    for(let i=0;i<2;i++)await expect(f.coordinator.create(f.context,f.request)).rejects.toThrow('CAPACITY_WAIT')
+    expect(warn).toHaveBeenCalledOnce()
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/记录.*crabot-execution\.service.*正常停止/))
+    expect(f.backend.prepare).toHaveBeenCalledTimes(2)
+    expect(f.domains.snapshot().domains).toHaveLength(2)
+  })
+
   it('reserves anonymous creation records before the first asynchronous turn',async()=>{
     const f=fixture({per_instance:4,pending:()=>[]})
     const pending=Array.from({length:4},(_,i)=>f.coordinator.create(f.context,{...f.request,execution_id:'parallel-'+i}))

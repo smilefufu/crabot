@@ -185,12 +185,16 @@ export class ExecutionStartupControl {
       if (request.method === 'start_core') {
         acceptStart()
         if (!account.enabled || before.phase !== 'idle') return fail('NOT_READY')
-        if (!before.work_settled && (this.dependencies.deployment_mode !== 'user' || this.dependencies.controlPool
-          || !launcher || !startGuard || this.dependencies.coordinator.hasWork(id))) return fail('NOT_READY')
+        const personalManagement = this.dependencies.deployment_mode === 'user' && !this.dependencies.controlPool && !!launcher && !!startGuard
+        if (!before.work_settled && (!personalManagement || this.dependencies.coordinator.hasWork(id))) return fail('NOT_READY')
         this.dependencies.assertControlProtection();current()
-        if(this.dependencies.retireMetadata) {
-          try{await this.dependencies.retireMetadata(account.uid,current)}catch(error){
-            current();reportMetadataPending(account.uid,error);return fail('NOT_READY')
+        if (before.work_settled && this.dependencies.retireMetadata) {
+          try { await this.dependencies.retireMetadata(account.uid, current) }
+          catch (error) {
+            current();reportMetadataPending(account.uid, error)
+            if (!personalManagement) return fail('NOT_READY')
+            await this.dependencies.assertAvailable(context.peer, account.uid, 'start_core');current()
+            if (this.dependencies.coordinator.hasWork(id)) return fail('NOT_READY')
           }
           acceptStart();this.dependencies.assertControlProtection();current()
         }

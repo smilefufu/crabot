@@ -3,6 +3,7 @@ import { execFile, execFileSync } from 'node:child_process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LinuxExecutionObjectCapacity } from './execution-linux-object-capacity.js'
 import type { LinuxExecutionObjectCapacityProfile } from './execution-linux-object-types.js'
+import type { ExecutionBackendRoleLimit } from './execution-opensandbox-types.js'
 
 vi.mock('node:child_process',()=>({execFile:vi.fn(),execFileSync:vi.fn()}))
 afterEach(()=>{vi.useRealTimers();vi.restoreAllMocks()})
@@ -94,7 +95,9 @@ describe('bounded Linux object capacity',()=>{
 
   it('qualifies actual Core-parent absence while a different UID remains running in another fixed parent',async()=>{
     const f=exitFixture();f.active(1,222)
-    const verify=await f.qualify();expect(verify()).toBe(true)
+    const parents=f.targets.map(target=>({...target,parent:{...target.parent,memory_bytes:1073741824,nano_cpus:1000000000,pids:256}}))
+    const verify=await f.capacity.qualifyCoreExit(parents,62001,f.native,f.idle)
+    expect(verify()).toBe(true)
     expect(f.native.inspectProcess).toHaveBeenCalledWith(222)
     expect(vi.mocked(execFile).mock.calls.every(([program,args])=>program==='/usr/bin/systemctl'&&args?.[0]==='show')).toBe(true)
     expect(f.descriptors.size).toBe(0)
@@ -128,6 +131,47 @@ describe('bounded Linux object capacity',()=>{
       if(problem==='async-idle')f.idle.mockReturnValue(Promise.resolve(true) as never)
       await expect(f.qualify()).rejects.toThrow('NOT_READY');expect(f.descriptors.size).toBe(0)
     })
+
+  it('qualifies the one original personal control parent without claiming other platform slots',async()=>{
+    const f=exitFixture(),original=f.targets[0]
+    const parent:ExecutionBackendRoleLimit={...original.parent,memory_bytes:1073741824,nano_cpus:1000000000,pids:256}
+    const target={parent:{parent:parent.parent,cgroup_path:parent.cgroup_path},identity:original.identity}
+    f.profile.max_control_slots=99
+    f.profile.platform.max_descendants=8*f.profile.max_work_slots+4*f.profile.max_control_slots+f.profile.max_helpers+5
+    f.save()
+    f.active(1,222)
+    await expect(f.capacity.qualifyPersonalCoreExit({...target,parent},62001,f.native,f.idle)).rejects.toThrow('NOT_READY')
+    await expect(f.capacity.qualifyCoreExit([target],62001,f.native,f.idle)).rejects.toThrow('NOT_READY')
+    const verify=await f.capacity.qualifyPersonalCoreExit(target,62001,f.native,f.idle)
+    expect(verify()).toBe(true)
+    expect(vi.mocked(execFile).mock.calls.map(([,args])=>args?.[1])).toEqual([target.parent.parent])
+    expect(f.native.inspectProcess).not.toHaveBeenCalled()
+    f.inodes.set('/sys/fs/cgroup'+target.parent.cgroup_path,999n)
+    expect(()=>verify()).toThrow('NOT_READY')
+    expect(f.descriptors.size).toBe(0)
+  })
+
+  it.each(['62001','62002','0'])('refuses a live descendant with UID %s in the original personal control parent',async owner=>{
+    const f=exitFixture(),target=f.targets[0]
+    const verify=await f.capacity.qualifyPersonalCoreExit(target,62001,f.native,f.idle)
+    f.active(0,222)
+    f.native.inspectProcess.mockReturnValue({pid:222,owner})
+    expect(()=>verify()).toThrow('NOT_READY')
+    await expect(f.capacity.qualifyPersonalCoreExit(target,62001,f.native,f.idle)).rejects.toThrow('NOT_READY')
+    expect(f.native.inspectProcess).toHaveBeenCalledWith(222)
+    expect(f.descriptors.size).toBe(0)
+  })
+
+  it('requires one original personal control parent and its original systemd invocation',async()=>{
+    const f=exitFixture()
+    for(const target of [undefined,[],f.targets]){
+      await expect(f.capacity.qualifyPersonalCoreExit(target as never,62001,f.native,f.idle)).rejects.toThrow('NOT_READY')
+    }
+    expect(execFile).not.toHaveBeenCalled()
+    f.facts.get(f.targets[0].parent.parent)!.InvocationID='c'.repeat(32)
+    await expect(f.capacity.qualifyPersonalCoreExit(f.targets[0],62001,f.native,f.idle)).rejects.toThrow('NOT_READY')
+    expect(f.descriptors.size).toBe(0)
+  })
 
   it('requires the complete fixed control inventory before making any exit claim',async()=>{
     const f=exitFixture()

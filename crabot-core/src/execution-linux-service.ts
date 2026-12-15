@@ -37,6 +37,8 @@ import { ExecutionControlError } from './execution-control-protocol.js'
 import { LinuxExecutionManagementNetwork } from './execution-linux-network.js'
 import { ExecutionPlatformState } from './execution-platform-state.js'
 import type { ExecutionPlatformStoreLimits } from './execution-platform-state-types.js'
+import { hasExecutionInstanceProvisionShape } from './execution-platform-state-types.js'
+import { executionAccountBinding } from './execution-account-binding.js'
 import { SqliteExecutionResourceLedger } from './sqlite-execution-resource-ledger.js'
 import { SqliteExecutionDomainRegistry } from './sqlite-execution-domain-registry.js'
 import { SqliteExecutionRecordJournal } from './sqlite-execution-record-journal.js'
@@ -384,11 +386,27 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       if(!record.stop_requested||!isDeepStrictEqual(original,record))
         throw new ExecutionControlError('OUTCOME_UNKNOWN')
     })
-    let metadata:ExecutionDomainMetadataOwner|undefined
-    const metadataOwner=()=>{if(!metadata)throw new ExecutionControlError('NOT_READY');return metadata}
+    const personalHistory = storage.kind === 'sqlite' && c.deployment_mode === 'user' && !guest
+    const trackHistory = !!pool || personalHistory
+    const perInstance = trackHistory ? 2 * c.work_slots_per_instance! : 0
+    let metadata: ExecutionDomainMetadataOwner | undefined
+    function metadataOwner(): ExecutionDomainMetadataOwner {
+      if (metadata) return metadata
+      if (!trackHistory || !store || !(domains instanceof SqliteExecutionDomainRegistry)
+        || storage.kind !== 'sqlite' || !backend) throw new ExecutionControlError('NOT_READY')
+      const directory = path.join(c.state, 'domain-gc')
+      assertControlProtection();store.assertAvailable();verifyPrivateExecutionJournalDirectory(c.state)
+      try { fs.mkdirSync(directory, { mode: 0o700 }) }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }
+      const positions = personalHistory ? { personal: true as const } : { control_slots: controlSlots!.length, work_slots: workSlots!.length }
+      metadata = new ExecutionDomainMetadataOwner({ directory, plans: c.plans, per_instance: perInstance,
+        maximum_records: storage.limits.records, ...positions }, { store, ledger, domains, slots, backend,
+        assertOwner: () => { assertOwner();return true }, assertQuiescent: record => coordinator.assertMetadataQuiescent(record) })
+      return metadata
+    }
     const coordinator = new ExecutionDomainCoordinator(ledger, domains, admission, backend, async context => {
       assertOwner()
-      if (!stateAvailable()) return { state: 'not_ready', reason_codes: ['STORAGE_UNAVAILABLE'] }
+      if (!stateAvailable() || personalHistory && !metadata) return { state: 'not_ready', reason_codes: ['STORAGE_UNAVAILABLE'] }
       if (workCpu && !workCpu.ready) return { state: 'not_ready', reason_codes: ['CONTROL_UNVERIFIED'] }
       if (network.verifyControl() !== true) return { state: 'not_ready', reason_codes: ['CONTROL_UNVERIFIED'] }
       if (c.deployment_mode === 'user' && hasUnsettledExecutionWork({ domains, ledger, slots },
@@ -410,17 +428,18 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
         return { state: 'not_ready', reason_codes: ['BACKEND_UNAVAILABLE'] }
       }
       assertOwner();return status
-    }, c.admission.wait_ms,pool?{per_instance:2*c.work_slots_per_instance!,pending:id=>metadataOwner().pending(id)}:undefined,
-      pool?{pending:id=>metadataOwner().pending(id),retire:(context,id)=>metadataOwner().retire(context,id),beforeCreate:id=>metadataOwner().beforeCreate(id),resume:id=>metadataOwner().resume(id)}:undefined,
+    }, c.admission.wait_ms,trackHistory?{per_instance:perInstance,personal:personalHistory,pending:id=>metadataOwner().pending(id)}:undefined,
+      trackHistory?{pending:id=>metadataOwner().pending(id),retire:(context,id)=>metadataOwner().retire(context,id),beforeCreate:id=>metadataOwner().beforeCreate(id),resume:id=>metadataOwner().resume(id)}:undefined,
       workCpu ? balanceWorkCpu : undefined)
-    if(pool&&store&&domains instanceof SqliteExecutionDomainRegistry&&storage.kind==='sqlite') {
-      const directory=path.join(c.state,'domain-gc')
-      assertControlProtection();verifyPrivateExecutionJournalDirectory(c.state)
-      try{fs.mkdirSync(directory,{mode:0o700})}catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error}
-      metadata=new ExecutionDomainMetadataOwner({directory,plans:c.plans,per_instance:2*c.work_slots_per_instance!,maximum_records:storage.limits.records,
-        control_slots:controlSlots!.length,work_slots:workSlots!.length},{store,ledger,domains,slots,backend,
-        assertOwner:()=>{assertOwner();return true},assertQuiescent:record=>coordinator.assertMetadataQuiescent(record)})
-      for(const {instance_id} of store.list('instance')) {
+    if (trackHistory && store) {
+      try { metadataOwner() }
+      catch (error) {
+        if (!personalHistory) throw error
+        assertControlProtection();store.assertAvailable();verifyPrivateExecutionJournalDirectory(c.state)
+        console.warn('[crabot-execution] 无法核实个人工作记录。保留原件，暂停新工作。请核对 crabot-execution.service，修复后重试正常停止。')
+      }
+      for (const {instance_id} of store.list('instance')) {
+        if (!metadata) break
         try{await metadata.beforeCreate(instance_id)}catch{
           assertControlProtection();store.assertAvailable()
           console.warn('[execution metadata] original intent remains pending for instance '+instance_id)
@@ -631,23 +650,51 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       if (ledger.snapshot().leases.some(lease=>lease.boot_id !== c.boot_id
         && (lease.kind === 'control' ? lease.uid === uid : lease.owner.instance_id === id))) throw new ExecutionControlError('OUTCOME_UNKNOWN')
     }
+    const retireMetadata = trackHistory && objects && store ? (uid: number, current: () => void) => {
+      const account = accounts().find(account => account.uid === uid)
+      if (!account) throw new ExecutionControlError('UNAUTHORIZED')
+      const id = instanceId(account)
+      const idle = (): true => {
+        current();store.assertAvailable()
+        if (!verifyIdentity(account) || coordinator.hasWork(id) || store.list('core').some(row => row.uid === uid
+          && (row.instance_id !== id || row.phase !== 'idle' || row.launch !== null || row.birth !== null))) {
+          throw new ExecutionControlError('NOT_READY')
+        }
+        return true
+      }
+      const history = metadataOwner()
+      if (!domains.snapshot().domains.some(row => row.owner.instance_id === id) && !history.pending(id).length) return Promise.resolve()
+      if (!personalHistory) {
+        const targets = controlSlots!.map(slot => ({ parent: slot.parent, identity: slot.identity }))
+        return objects.qualifyCoreExit(targets, uid, d.native, idle).then(verify => history.afterCoreExit(id, verify))
+      }
+      const binding = bindings.get(uid)
+      const provision = store.read('provision', id)
+      if (!binding || binding.instance_id !== id || !provision || !hasExecutionInstanceProvisionShape(provision)
+        || provision.uid !== uid || provision.instance_id !== id || provision.phase !== 'prepared'
+        || provision.binding_sha256 !== executionAccountBinding(account)) throw new ExecutionControlError('NOT_READY')
+      const target = { parent: binding.launch.parent, identity: binding.launch.parent_identity }
+      const verifyPersonal = (): true => {
+        idle()
+        const controls = store.list('control_slot').filter(row => row.uid === uid || row.instance_id === id)
+        const cores = store.list('core').filter(row => row.uid === uid || row.instance_id === id)
+        if (!verifyAccount(binding.account) || target.identity.boot_id !== c.boot_id
+          || !isDeepStrictEqual(provision, store.read('provision', id))
+          || !isDeepStrictEqual(controls, [{ ...target, uid, instance_id: id, baseline_id: binding.baseline_id }])
+          || cores.length !== 1 || cores[0].baseline_id !== binding.baseline_id || cores[0].uid !== uid
+          || hasUnsettledExecutionWork({ domains, ledger, slots }, id)) throw new ExecutionControlError('NOT_READY')
+        return true
+      }
+      verifyPersonal()
+      const { parent, cgroup_path } = target.parent
+      return objects.qualifyPersonalCoreExit({ parent: { parent, cgroup_path }, identity: target.identity }, uid, d.native, verifyPersonal)
+        .then(verify => history.afterCoreExit(id, verify))
+    } : undefined
     const startup = new ExecutionStartupControl({ native: d.native, accounts, launchers: { get size() { return pool ? accounts().length : bindings.size }, get: resolveLauncher }, controlPool: pool,
       deployment_mode: c.deployment_mode, domains, ledger, slots, coordinator, assertOwner, assertControlProtection,
       acquireStartGuard: c.deployment_mode === 'user'
         ? () => require('../../scripts/lib/linux-user-preparation-owner.mjs').acquireLinuxUserPreparationOwner() : undefined,
-      retireMetadata:metadata&&objects&&store?(uid,current)=>{
-        const account=accounts().find(account=>account.uid===uid)
-        if(!account)throw new ExecutionControlError('UNAUTHORIZED')
-        const id=instanceId(account),idle=():true=>{
-          current();store.assertAvailable()
-          if(!verifyIdentity(account)||coordinator.hasWork(id)||store.list('core').some(row=>row.uid===uid
-            &&(row.instance_id!==id||row.phase!=='idle'||row.launch!==null||row.birth!==null)))throw new ExecutionControlError('NOT_READY')
-          return true
-        }
-        if(!domains.snapshot().domains.some(row=>row.owner.instance_id===id)&&!metadata!.pending(id).length)return Promise.resolve()
-        return objects.qualifyCoreExit(controlSlots!.map(slot=>({parent:slot.parent,identity:slot.identity})),uid,d.native,idle)
-          .then(verify=>metadata!.afterCoreExit(id,verify))
-      }:undefined,
+      retireMetadata,
       prepareInstance: poolAccountProvisioner ? (uid, current) => poolAccountProvisioner.prepare(uid, current)
         : provisioner ? (uid, current) => provisioner.prepare(uid, current) : undefined,
       recoverInstance: poolRecovery ? (uid, current) => poolRecovery.recover(uid, current)
@@ -656,6 +703,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
         if (guest && (method === 'start_core' || method === 'stop_core')) throw new ExecutionControlError('UNAUTHORIZED')
         if (method !== 'stop_core' && diagnostics && !diagnostics.available) throw new ExecutionControlError('NOT_READY')
         await d.assertAvailable(peer, uid, method)
+        if (personalHistory && method === 'start_core') store!.assertAvailable()
         if (method === 'start_core' || method === 'stop_core') assertCurrentPoolBoot(uid)
         if (method === 'start_core' && pool) await verifyPreparedPoolAccount(uid)
       } })

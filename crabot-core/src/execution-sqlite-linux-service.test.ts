@@ -4,6 +4,7 @@ import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createLinuxExecutionServices } from './execution-linux-service.js'
+import { executionAccountBinding } from './execution-account-binding.js'
 import { ExecutionPlatformState } from './execution-platform-state.js'
 import type { ExecutionPlatformStoreLimits } from './execution-platform-state-types.js'
 import type { ExecutionStartupControl } from './execution-startup-control.js'
@@ -13,6 +14,7 @@ import type { ExecutionOpenSandboxBackend } from './execution-opensandbox-backen
 import type { LinuxExecutionPreparedInstance, LinuxExecutionInstancePlan } from './execution-linux-instance-provisioner.js'
 
 const captured = vi.hoisted(() => ({ startup: null as ExecutionStartupControl | null, dispatch: null as ExecutionControlDispatch | null,
+  personalExit: vi.fn(), qualifyRetirement: vi.fn(),
   store: null as ExecutionPlatformState | null, inventory: null as ConstructorParameters<typeof LinuxExecutionResources>[1] | null,
   prepare: vi.fn(), stageControl: vi.fn(() => () => {}), clientClose: vi.fn(), constructBackend: vi.fn(), recovery: vi.fn(), recover: vi.fn() }))
 vi.mock('./execution-prior-boot-recovery.js', () => ({ ExecutionPriorBootInstanceRecovery: class {
@@ -25,6 +27,7 @@ vi.mock('./execution-linux-network.js', () => ({ LinuxExecutionManagementNetwork
 // This suite exercises SQL/catalog ownership; real kernel object checks have their own suite.
 vi.mock('./execution-linux-object-capacity.js',()=>({LinuxExecutionObjectCapacity:class {
   inventory=()=>{};verify=async()=>{};verifyProtection=async()=>{}
+  qualifyPersonalCoreExit = captured.personalExit
 }}))
 vi.mock('./execution-linux-resource-supervisor.js', () => ({ LinuxExecutionResourceSupervisor: class {
   constructor(_state: unknown, _slots: unknown, _policy: unknown, _controls: unknown, store: ExecutionPlatformState) { captured.store = store }
@@ -37,6 +40,10 @@ vi.mock('./execution-linux-resources.js', () => ({ LinuxExecutionResources: clas
 } }))
 vi.mock('./execution-opensandbox-backend.js', () => ({ ExecutionOpenSandboxBackend: class {
   constructor(...args: ConstructorParameters<typeof ExecutionOpenSandboxBackend>) { captured.constructBackend(...args) }
+  retire = vi.fn()
+  qualifyRetirement = captured.qualifyRetirement
+  assertRetirementQuiescent = vi.fn()
+  forgetRetired = vi.fn()
   close = captured.clientClose
 } }))
 vi.mock('./execution-control-server.js', () => ({ ExecutionControlServer: class {
@@ -54,12 +61,13 @@ afterEach(() => {
   vi.restoreAllMocks();vi.clearAllMocks();captured.constructBackend.mockReset();captured.clientClose.mockReset()
   for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
 })
-function fixture() {
+function fixture(personal = false) {
   const state = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'crabot-sqlite-service-')))
   directories.push(state);fs.chmodSync(state, 0o700)
   const boot_id = 'b0000000-0000-4000-8000-000000000001', budget = { memory_bytes: 134217728, pids: 32 }
   const accounts = [62001, 62002].map((uid, i) => ({ uid, gid: uid, user: 'fixture-' + i, home: '/home/fixture-' + i,
-    data_dir: '/home/fixture-' + i + '/.crabot/data-' + (i + 1) * 100, port_offset: (i + 1) * 100, enabled: true, autostart: false }))
+    data_dir: '/home/fixture-' + i + '/.crabot/data' + (personal ? '' : '-' + (i + 1) * 100), port_offset: personal ? 0 : (i + 1) * 100,
+    ...(personal ? { registration_binding: String(i + 1).repeat(64) } : {}), enabled: true, autostart: false }))
   const controls = accounts.map((account, i) => ({ account, baseline_id: 'a0000000-0000-4000-8000-00000000000' + (i + 1),
     instance_id: createHash('sha256').update(String(account.uid) + '\0' + account.data_dir).digest('hex'), wait_ms: 1,
     launch: { parent: { parent: 'crabot-' + i + '.slice', cgroup_path: '/crabot.slice/crabot-' + i + '.slice', ...budget, nano_cpus: 500000000 },
@@ -77,8 +85,9 @@ function fixture() {
   ], () => {})
   const lstat = fs.lstatSync, fstat = fs.fstatSync
   vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');vi.spyOn(process, 'getuid').mockReturnValue(0)
-  vi.spyOn(fs, 'lstatSync').mockImplementation(((...args: Parameters<typeof fs.lstatSync>) => Object.assign(lstat(...args)!, { uid: 0 })) as typeof fs.lstatSync)
-  vi.spyOn(fs, 'fstatSync').mockImplementation(((...args: Parameters<typeof fs.fstatSync>) => Object.assign(fstat(...args), { uid: 0 })) as typeof fs.fstatSync)
+  const rootOwned = (info: fs.Stats | fs.BigIntStats) => Object.assign(info, { uid: typeof info.uid === 'bigint' ? 0n : 0 })
+  vi.spyOn(fs, 'lstatSync').mockImplementation(((...args: Parameters<typeof fs.lstatSync>) => rootOwned(lstat(...args)!)) as typeof fs.lstatSync)
+  vi.spyOn(fs, 'fstatSync').mockImplementation(((...args: Parameters<typeof fs.fstatSync>) => rootOwned(fstat(...args))) as typeof fs.fstatSync)
   const peer = { pid: 900, parent: 1, owner: '0', started: 'root-cli', executable: '/usr/bin/root-cli' }, root = { ...peer, pid: process.pid, started: 'control' }
   const configuration = { state, plans: state, boot_id, controls, baselines, capacity: { memory_bytes: 1073741824, pids: 256 }, instance_limits,
     state_limits: profile, work_slots: [], programs: { node: '/fixed/node', controller: '/fixed/controller', core: '/fixed/core' },
@@ -95,16 +104,108 @@ function fixture() {
     registry: { read: () => accounts, verifyAccount: (value: unknown) => value }, qualifyControl: async () => true, qualifyInstallation: async () => false,
     network: { anchor: { ...root, pid: 1400 }, backend: () => ({ engine: { ...root, pid: 1401 }, server: { ...root, pid: 1402 }, uplink: { ...root, pid: 1403, owner: '63001' }, uid: 63001, gid: 63002 }) },
     checkPolicy, assertAvailable: () => {} } as unknown as Parameters<typeof createLinuxExecutionServices>[1]
+  if (personal) {
+    configuration.deployment_mode = 'user'
+    configuration.work_slots_per_instance = 2
+  }
   const open = () => createLinuxExecutionServices(configuration, dependencies, 'c0000000-0000-4000-8000-000000000001', assertOwner)
   const get = (uid: number) => captured.startup!.call({ uid: 0, instance_id: null, peer, isCurrent: () => true }, { version: 1, generation: 'c0000000-0000-4000-8000-000000000001', id: 1, method: 'get_core', uid })
   const status = () => captured.dispatch!.call({ uid: 62002, peer, owner: { instance_id: controls[1].instance_id, runtime_id: 'current-b' }, connection_id: 'fixture', isCurrent: () => true },
     { version: 1, generation: 'c0000000-0000-4000-8000-000000000001', id: 1, method: 'get_status' })
   const prepare = (uid: number) => captured.startup!.call({ uid: 0, instance_id: null, peer, isCurrent: () => true },
     { version: 1, generation: 'c0000000-0000-4000-8000-000000000001', id: 1, method: 'prepare_instance', uid })
-  return { state, configuration, controls, records, checkPolicy, assertOwner, dependencies, accounts, open, get, status, prepare }
+  return { state, configuration, controls, records, checkPolicy, assertOwner, dependencies, accounts, peer, open, get, status, prepare }
+}
+
+async function personalHistory(blockDirectory = false) {
+  const f = fixture(true)
+  const { baseline_id, instance_id, account, launch } = f.controls[0]
+  const owner = { instance_id, runtime_id: 'c'.repeat(64) }
+  const domain = { domain_id: 'd0000000-0000-4000-8000-000000000001', execution_id: 'original-work', owner,
+    commitment_id: 'e0000000-0000-4000-8000-000000000001', sandbox_id: 'original', state: 'stopped' as const, stop_requested: true }
+  const provision = { version: 1 as const, uid: account.uid, instance_id, operation_id: 'b0000000-0000-4000-8000-000000000004',
+    binding_sha256: executionAccountBinding(account), profile_sha256: 'e'.repeat(64), phase: 'prepared' as const }
+  const db = new ExecutionPlatformState(f.state, profile, f.assertOwner)
+  try {
+    db.commit([{ kind: 'domain', key: domain.domain_id, before: null, after: domain },
+      { kind: 'provision', key: instance_id, before: null, after: provision }])
+  } finally { db.close() }
+  const files = ['creation', 'domain', 'deletion-source'].map(role => path.join(f.state, role + '-' + domain.domain_id + '.json'))
+  const directory = path.join(f.state, 'domain-gc')
+  if (blockDirectory) fs.writeFileSync(directory, 'retain', { mode: 0o600 })
+  for (const file of files) fs.writeFileSync(file, '{}', { mode: 0o600 })
+  captured.qualifyRetirement.mockResolvedValue({ sha256: 'a'.repeat(64), absent: ['create-receipt'] })
+  captured.personalExit.mockImplementation(async (target, uid, native, idle) => {
+    const { parent, cgroup_path } = launch.parent
+    expect(target).toEqual({ parent: { parent, cgroup_path }, identity: launch.parent_identity })
+    expect(uid).toBe(account.uid)
+    expect(native).toBe(f.dependencies.native)
+    expect(idle()).toBe(true)
+    return idle
+  })
+  const service = await f.open()
+  const stop = () => captured.startup!.call({ uid: 0, instance_id: null, peer: f.peer, isCurrent: () => true },
+    { version: 1, generation: 'c0000000-0000-4000-8000-000000000001', id: 1, method: 'stop_core', uid: account.uid })
+  const acknowledge = (runtime_id: string) => captured.dispatch!.call({ uid: account.uid, peer: f.peer,
+    owner: { instance_id, runtime_id }, connection_id: 'original', isCurrent: () => true },
+    { version: 1, generation: 'c0000000-0000-4000-8000-000000000001', id: 1, method: 'retire_domain', domain_id: domain.domain_id })
+  return { service, stop, acknowledge, domain, provision, files, baseline_id, account, store: captured.store!,
+    directory, get: f.get, status: f.status }
 }
 
 describe.skipIf(process.platform === 'win32')('SQLite product graph storage ownership; OS and backend mocked', () => {
+  it('retains the personal management endpoint when its retirement directory is unavailable and retries only after repair', async () => {
+    const f = await personalHistory(true)
+    try {
+      await expect(f.get(f.account.uid)).resolves.toMatchObject({ phase: 'idle', work_settled: true })
+      await expect(f.status()).resolves.toMatchObject({ state: 'not_ready', reason_codes: ['STORAGE_UNAVAILABLE'] })
+      await expect(f.acknowledge(f.domain.owner.runtime_id)).rejects.toThrow()
+      expect(fs.readFileSync(f.directory, 'utf8')).toBe('retain')
+      expect(f.store.list('domain')).toEqual([f.domain])
+      expect(f.files.every(file => fs.existsSync(file))).toBe(true)
+      fs.unlinkSync(f.directory)
+      await expect(f.stop()).resolves.toMatchObject({ phase: 'idle', work_settled: true })
+      expect(f.store.list('domain')).toEqual([])
+    } finally { await f.service.close() }
+  })
+
+  it('accepts a fixed personal retirement only from the original Core generation', async () => {
+    const f = await personalHistory()
+    try {
+      await expect(f.acknowledge('b'.repeat(64))).rejects.toThrow('UNAUTHORIZED')
+      expect(f.files.every(file => fs.existsSync(file))).toBe(true)
+      await expect(f.acknowledge(f.domain.owner.runtime_id)).resolves.toBeNull()
+      expect(captured.personalExit).not.toHaveBeenCalled()
+      expect(f.store.list('domain')).toEqual([])
+      expect(f.files.some(file => fs.existsSync(file))).toBe(false)
+    } finally { await f.service.close() }
+  })
+
+  it.each(['original', 'missing', 'duplicate', 'rebound', 'live', 'late'] as const)('checks the personal installation and one original control parent again after exit: %s', async problem => {
+    const f = await personalHistory()
+    try {
+      const original = f.store.read('control_slot', f.baseline_id)!
+      if (problem === 'missing') f.store.commit([{ kind: 'control_slot', key: f.baseline_id, before: original, after: null }])
+      if (problem === 'duplicate') {
+        const key = 'a0000000-0000-4000-8000-000000000099'
+        f.store.commit([{ kind: 'control_slot', key, before: null, after: { ...original, baseline_id: key } }])
+      }
+      const replaceBinding = () => f.store.commit([{ kind: 'provision', key: f.provision.instance_id, before: f.provision,
+        after: { ...f.provision, binding_sha256: 'a'.repeat(64) } }])
+      if (problem === 'rebound') replaceBinding()
+      if (problem === 'live') captured.personalExit.mockResolvedValueOnce(() => { throw Error('original still running') })
+      if (problem === 'late') captured.qualifyRetirement.mockImplementationOnce(async () => {
+        replaceBinding()
+        return { sha256: 'a'.repeat(64), absent: ['create-receipt'] }
+      })
+      if (problem === 'missing') await expect(f.stop()).rejects.toThrow('NOT_READY')
+      else await expect(f.stop()).resolves.toMatchObject({ phase: 'idle', work_settled: true })
+      expect(f.store.list('domain')).toEqual(problem === 'original' ? [] : [f.domain])
+      for (const file of f.files) expect(fs.existsSync(file)).toBe(problem !== 'original')
+      expect(captured.qualifyRetirement).toHaveBeenCalledTimes(['original','late'].includes(problem) ? 1 : 0)
+    } finally { await f.service.close() }
+  })
+
   it('binds explicit recovery to the original Root store and authenticated UID gate, independently of ordinary prepare', async () => {
     const f = fixture(), control = f.controls[1]
     f.dependencies.bootRepair = { blocked: () => new Set(), settlementTarget: vi.fn() } as any
