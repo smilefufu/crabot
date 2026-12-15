@@ -331,13 +331,14 @@ export class MacUserVmPhysicalOwner {
 
   recoverStatusReason(): 'STORAGE_UNAVAILABLE' | 'PRIOR_RUNTIME_UNSETTLED' | undefined {
     try {
-      const outcome = this.recoverOriginal()
+      const outcome = this.recoverOriginal(true)
       if (outcome !== 'STORAGE_UNAVAILABLE') return outcome === 'held' ? 'PRIOR_RUNTIME_UNSETTLED' : undefined
     } catch (error) {
       const failure = error as NodeJS.ErrnoException
       if (failure.code !== 'ENOENT' || failure.path !== path.join(this.facility, 'disk.raw')) throw error
     }
-    const original = this.read().original
+    const { original, physical_outcome } = this.read()
+    if (original && physical_outcome !== 'held') return 'STORAGE_UNAVAILABLE'
     if (original?.native) {
       const { probeKnownProcessExit } = require('../../scripts/lib/known-process-exit.cjs')
       try {
@@ -347,10 +348,10 @@ export class MacUserVmPhysicalOwner {
     return 'PRIOR_RUNTIME_UNSETTLED'
   }
 
-  private recoverOriginal(): MacUserVmOwnerRecord['physical_outcome'] | 'STORAGE_UNAVAILABLE' {
-    const prior = this.read(), original = prior.original
-    if (!original || prior.physical_outcome !== 'held' || !original.native) return prior.physical_outcome
-    if (this.currentCarrier && isDeepStrictEqual(original.core, native().inspectProcess(process.pid))) {
+  private recoverOriginal(inspectSettledDisk = false): MacUserVmOwnerRecord['physical_outcome'] | 'STORAGE_UNAVAILABLE' {
+    const prior = this.read(), original = prior.original, held = prior.physical_outcome === 'held'
+    if (!original?.native || !held && !inspectSettledDisk) return prior.physical_outcome
+    if (held && this.currentCarrier && isDeepStrictEqual(original.core, native().inspectProcess(process.pid))) {
       const result = this.currentCarrier.reobserve(this.terminalBinding(original, original.native))
       return result === 'unknown' ? 'held' : result
     }
@@ -360,7 +361,7 @@ export class MacUserVmPhysicalOwner {
         && build.resolveMacUserSandboxVm(this.selected.coreRoot, original.native_sha256) === original.native_executable }
       catch { return false }
     }
-    if (!programStillMatches()) return 'held'
+    if (!programStillMatches()) return prior.physical_outcome
     const boot = macVmHostBoot(), changedBoot = boot !== original.host_boot_id
     const matches = (expected: MacUserVmOriginalFile, fd: number) => sameMacVmOriginalFile(expected, fileId(fd), changedBoot)
     // Across boots, a device number alone cannot identify a replacement.
@@ -374,8 +375,10 @@ export class MacUserVmPhysicalOwner {
       const diskIdentity = fileId(disk)
       if (!sameMacVmOriginalFile(original.disk, diskIdentity, changedBoot)) {
         if (differentOriginal(original.disk, diskIdentity)) return 'STORAGE_UNAVAILABLE'
-        return 'held'
+        return prior.physical_outcome
       }
+      // A settled VM still needs its registered disk for the next start.
+      if (!held) return prior.physical_outcome
       let slotsWithoutOriginal = 0
       for (const slot of [0, 1]) {
         const name = path.join(this.facility, 'terminal-' + slot)

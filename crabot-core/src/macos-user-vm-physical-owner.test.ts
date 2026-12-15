@@ -134,6 +134,45 @@ describe.skipIf(process.platform !== 'darwin')('macOS original VM reservations',
       expect(owner.read()).toEqual(prior)
     } finally { fs.closeSync(terminal); fs.closeSync(disk) }
   })
+  it.each(['stopped', 'not_started', 'host_rebooted'] as const)('reports a missing or replaced registered disk after %s without changing settlement', outcome => {
+    const f = fixture(), prior = { ...f.prior, physical_outcome: outcome }
+    if (outcome === 'host_rebooted') prior.original!.host_boot_id = randomUUID()
+    f.store(f.record, prior)
+    const bytes = fs.readFileSync(f.record), inode = fs.statSync(f.record).ino, owner = f.open()
+    expect(owner.recoverStatusReason()).toBeUndefined()
+    fs.renameSync(f.disk, f.disk + '.kept')
+    expect(owner.recoverStatusReason()).toBe('STORAGE_UNAVAILABLE')
+    fs.writeFileSync(f.disk, 'disk', { flag: 'wx', mode: 0o600 })
+    const canIdentifyReplacement = outcome !== 'host_rebooted' || prior.original!.disk.persistent !== null
+    expect(owner.recoverStatusReason()).toBe(canIdentifyReplacement ? 'STORAGE_UNAVAILABLE' : undefined)
+    expect(owner.recover()).toBe(outcome)
+    fs.renameSync(f.disk + '.kept', f.disk)
+    expect(owner.recoverStatusReason()).toBeUndefined()
+    expect(fs.readFileSync(f.record)).toEqual(bytes)
+    expect(fs.statSync(f.record).ino).toBe(inode)
+  })
+  it('preserves an earlier settlement when a new boot cannot prove disk identity', () => {
+    const f = fixture(), prior = f.prior
+    prior.physical_outcome = 'stopped'
+    prior.original!.host_boot_id = randomUUID()
+    prior.original!.disk.persistent = null
+    f.store(f.record, prior)
+    fs.renameSync(f.disk, f.disk + '.kept')
+    fs.writeFileSync(f.disk, 'disk', { flag: 'wx', mode: 0o600 })
+    const owner = f.open()
+    expect(owner.recoverStatusReason()).toBeUndefined()
+    expect(owner.read()).toEqual(prior)
+  })
+  it.each(['no-original', 'different-release'] as const)('does not report a missing disk without a matching registered VM for %s', kind => {
+    const f = fixture()
+    fs.renameSync(f.disk, f.disk + '.kept')
+    const prior = kind === 'no-original' ? { ...f.prior, original: null, physical_outcome: null }
+      : { ...f.prior, original: { ...f.prior.original!, selected_core_id: 'f'.repeat(64) }, physical_outcome: 'stopped' as const }
+    f.store(f.record, prior)
+    const owner = f.open()
+    expect(owner.recoverStatusReason()).toBeUndefined()
+    expect(owner.read()).toEqual(prior)
+  })
   it('confirms a complete prior-boot fixture once and preserves the original device numbers and private data', () => {
     const f = fixture(), prior = f.prior
     prior.original!.host_boot_id = randomUUID()
