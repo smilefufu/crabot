@@ -76,9 +76,17 @@ describe('mergeMasterChannelIdentity', () => {
 })
 
 describe('buildOnboardingPushMessage', () => {
-  it('包含 scope_grant_url 和主人称号', () => {
-    const msg = buildOnboardingPushMessage('https://open.feishu.cn/app/xxx/auth?q=a,b,c')
+  it('包含 scope_grant_url 和主人称号，且不含硬编码平台名', () => {
+    const msg = buildOnboardingPushMessage('https://open.example.com/app/xxx/auth?q=a,b,c')
     expect(msg).toContain('您是这台 Crabot 的主人')
-    expect(msg).toContain('https://open.feishu.cn/app/xxx/auth?q=a,b,c')
+    expect(msg).toContain('https://open.example.com/app/xxx/auth?q=a,b,c')
+    expect(msg).toContain('平台开发者后台')
+    expect(msg).not.toContain('飞书')
+  })
+
+  it('传入 platformName 时带出对应平台开发者后台文案', () => {
+    const msg = buildOnboardingPushMessage('https://im.vongcloud.com/auth', 'Matrix')
+    expect(msg).toContain('Matrix 开发者后台')
+    expect(msg).toContain('https://im.vongcloud.com/auth')
   })
 })

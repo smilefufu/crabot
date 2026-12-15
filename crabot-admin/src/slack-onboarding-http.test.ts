@@ -42,7 +42,7 @@ beforeEach(async () => {
   app.channelIdentityIndex.clear()
   await app.saveData()
   await fs.rm(path.join(root, 'slack-onboarding-receipts'), { recursive: true, force: true })
-  app.slackOnboarding = new SlackOnboardingSessions(root, (channelId, identity) => app.ensureSlackOnboardingMaster(channelId, identity))
+  app.slackOnboarding = new SlackOnboardingSessions(root, (channelId, identity) => app.ensureVerifiedOnboardingMaster(channelId, identity))
 })
 afterAll(async () => { await new Promise<void>(resolve => server.close(() => resolve())); await fs.rm(root, { recursive: true, force: true }) })
 async function request(action: string, subject?: string, extra: Record<string, unknown> = {}) {
@@ -114,7 +114,7 @@ describe('real Admin browser HTTP boundary', () => {
     app.friends.set(friend.id, { ...friend, channel_identities: [] })
     app.channelIdentityIndex.clear()
     await app.saveData()
-    app.slackOnboarding = new SlackOnboardingSessions(root, (channelId, identity) => app.ensureSlackOnboardingMaster(channelId, identity))
+    app.slackOnboarding = new SlackOnboardingSessions(root, (channelId, identity) => app.ensureVerifiedOnboardingMaster(channelId, identity))
     const retry = await (await request('finish', 'human-a', { name: 'Slack-test' })).json()
     expect(retry).toEqual(first)
     expect((await app.handleResolveFriend({ channel_id: 'Slack-test', platform_user_id: 'UOWNER' })).friend).toBeNull()

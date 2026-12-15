@@ -239,17 +239,19 @@ export class FeishuOnboarder implements Onboarder {
     const session = this.sessions.get(sessionId)
     if (!session?.result) throw new Error('会话不存在或尚未完成扫码')
     const { app_id, app_secret, open_id, domain } = session.result
+    const ownerId = open_id?.trim()
     const env: Record<string, string> = {
       FEISHU_APP_ID: app_id,
       FEISHU_APP_SECRET: app_secret,
       FEISHU_DOMAIN: domain,
       FEISHU_ONLY_RESPOND_TO_MENTIONS: 'true',
     }
-    if (open_id) env.FEISHU_OWNER_OPEN_ID = open_id
+    if (ownerId) env.FEISHU_OWNER_OPEN_ID = ownerId
     this.sessions.delete(sessionId)
     return {
       env,
       suggested_name: undefined,
+      ...(ownerId ? { authorized_identity: { platform_user_id: ownerId } } : {}),
       scope_grant_url: buildScopeGrantUrl(app_id, domain),
       event_subscription: buildEventSubscriptionGuide(app_id, domain),
     }

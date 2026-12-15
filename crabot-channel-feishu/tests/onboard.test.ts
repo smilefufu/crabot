@@ -233,6 +233,33 @@ describe('finish', () => {
       FEISHU_OWNER_OPEN_ID: 'ou_x',
       FEISHU_ONLY_RESPOND_TO_MENTIONS: 'true',
     })
+    expect(r.authorized_identity).toEqual({ platform_user_id: 'ou_x' })
+  })
+
+  it('omits authorized_identity and FEISHU_OWNER_OPEN_ID when open_id is empty', async () => {
+    let pollCalled = false
+    const fetchImpl = makeFetch(async (init) => {
+      const action = bodyAction(init)
+      if (action === 'init') return jsonResponse({ supported_auth_methods: ['client_secret'] })
+      if (action === 'begin') return jsonResponse({ device_code: 'dc', verification_uri_complete: 'https://x', interval: 0, expire_in: 600 })
+      if (action === 'poll' && !pollCalled) {
+        pollCalled = true
+        return jsonResponse({
+          client_id: 'cli_x',
+          client_secret: 'secret_x',
+          user_info: { open_id: '   ', tenant_brand: 'lark' },
+        })
+      }
+      throw new Error('unexpected')
+    })
+    const ob = new FeishuOnboarder({ fetchImpl, delayMs: async () => {} })
+    const { session_id } = await ob.begin({ domain: 'lark' })
+    const events: OnboarderEvent[] = []
+    for await (const ev of ob.poll(session_id)) events.push(ev)
+    expect(events[0].type).toBe('success')
+    const r = await ob.finish(session_id)
+    expect(r.authorized_identity).toBeUndefined()
+    expect(r.env.FEISHU_OWNER_OPEN_ID).toBeUndefined()
   })
 
   it('throws when session does not exist or has no result', async () => {
