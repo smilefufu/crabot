@@ -42,24 +42,37 @@ describe.skipIf(process.platform !== 'darwin')('unprepared self-contained Mac Ap
 
   it('reports an unknown observation while checking original VM storage and never rechecks on read', async () => {
     const f = appFixture()
+    vi.useFakeTimers({ toFake: ['Date'] })
+    cleanups.push(() => vi.useRealTimers())
+    const startedAt = '2026-12-16T00:00:00.000Z'
+    const checkedAt = '2026-12-16T00:01:00.000Z'
+    vi.setSystemTime(new Date(startedAt))
     const mac = require('../../scripts/lib/mac-app-binding.cjs')
     vi.spyOn(mac, 'bindingFile').mockReturnValue(f.file)
     const preparing = path.join(f.data, '.macos-user-vm-preparing')
     fs.mkdirSync(preparing, { mode: 0o700 })
     const protection = unpreparedUserSandbox(f.core, f.data)!
     const recovery = protection.recoverOriginalVm!()
-    const pending = await protection.observe()
+    const reading = protection.observe()
+    vi.setSystemTime(new Date(checkedAt))
+    const pending = await reading
     expect(isExecutionProtectionStatus(pending)).toBe(true)
-    expect(pending).toMatchObject({ deployment_mode: 'user', state: 'unknown', reason_codes: [],
+    expect(pending).toMatchObject({ deployment_mode: 'user', state: 'unknown', reason_codes: [], observed_at: startedAt,
       user_sandbox: { desired_policy: 'enabled', running_policy: 'enabled', owner_verification: 'unavailable' } })
     await expect(protection.assertReady()).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
     await recovery
-    expect(await protection.observe()).toMatchObject({ state: 'not_ready', reason_codes: ['STORAGE_UNAVAILABLE'] })
+    const later = '2026-12-16T00:10:00.000Z'
+    vi.setSystemTime(new Date(later))
+    expect(await protection.observe()).toMatchObject({ reason_codes: ['STORAGE_UNAVAILABLE'], observed_at: checkedAt })
     fs.rmdirSync(preparing)
-    expect(await protection.observe()).toMatchObject({ state: 'not_ready', reason_codes: ['STORAGE_UNAVAILABLE'] })
+    expect(await protection.observe()).toMatchObject({ state: 'not_ready', reason_codes: ['STORAGE_UNAVAILABLE'], observed_at: checkedAt })
     const reopened = unpreparedUserSandbox(f.core, f.data)!
     await reopened.recoverOriginalVm!()
-    expect(await reopened.observe()).toMatchObject({ state: 'not_ready', reason_codes: ['PROFILE_UNQUALIFIED'] })
+    const latest = '2026-12-16T00:20:00.000Z'
+    vi.setSystemTime(new Date(latest))
+    expect(await reopened.observe()).toMatchObject({ state: 'not_ready', reason_codes: ['PROFILE_UNQUALIFIED'], observed_at: later })
+    fs.writeFileSync(f.file, 'unreadable record')
+    expect(await protection.observe()).toMatchObject({ state: 'not_ready', reason_codes: ['CONTROL_UNVERIFIED'], observed_at: latest })
   })
 
   it('keeps an independently verified App binding failure visible during the VM check', async () => {

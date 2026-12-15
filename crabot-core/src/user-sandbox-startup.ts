@@ -15,7 +15,8 @@ export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
   if (!app && !deb && installation?.scope !== 'user' && installation?.scope !== 'desktop') return undefined
 
   let originalVmReason: ExecutionControlReasonCode | undefined = 'PROFILE_UNQUALIFIED'
-  function reason(): ExecutionControlReasonCode | undefined {
+  let originalVmObservedAt: string | undefined
+  function bindingFailure(): ExecutionControlReasonCode | undefined {
     if (deb) {
       try {
         if (ubuntu.ubuntuAppForCore(coreRoot) !== deb || ubuntu.requireUbuntuAppBinding({ coreRoot }).data_dir !== dataDir) return 'CONTROL_UNVERIFIED'
@@ -29,7 +30,6 @@ export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
           || requireExistingDataRoot(bound.data_dir) !== dataDir) return 'CONTROL_UNVERIFIED'
       } catch { return 'CONTROL_UNVERIFIED' }
     }
-    return originalVmReason
   }
 
   const windowsReasons: ExecutionControlReasonCode[] | undefined = platform === 'win32'
@@ -45,22 +45,26 @@ export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
     createUserSandboxSettingAuthority: linux?.createUserSandboxSettingAuthority,
     recoverOriginalVm: platform === 'darwin' && dataDir ? async () => {
       originalVmReason = undefined
+      originalVmObservedAt = undefined
       try {
         const { recoverMacUserVmForCore } = await import('./macos-user-vm-startup.js')
         originalVmReason = await recoverMacUserVmForCore(coreRoot, dataDir) ?? 'PROFILE_UNQUALIFIED'
       } catch { originalVmReason = 'CONTROL_UNVERIFIED' }
+      originalVmObservedAt = new Date().toISOString()
     } : undefined,
     async assertReady(): Promise<void> {
       throw new RuntimeRpcError('SERVICE_UNAVAILABLE', '默认沙盒暂未就绪，请使用管理后台查看本机的修复说明。')
     },
     async observe(): Promise<NonNullable<GetLocalUserSandboxStatusResult>> {
       if (linux) return linux.observe()
-      const currentReason = reason()
+      const currentBindingFailure = bindingFailure()
+      const currentReason = currentBindingFailure ?? originalVmReason
+      const observedAt = windowsObservedAt ?? (currentBindingFailure ? undefined : originalVmObservedAt)
       const reasons = currentReason ? [currentReason] : []
       return {
         deployment_mode: 'user', state: currentReason ? 'not_ready' : 'unknown',
         reason_codes: windowsReasons ? [...windowsReasons] : reasons,
-        core_version: version, observed_at: windowsObservedAt ?? new Date().toISOString(),
+        core_version: version, observed_at: observedAt ?? new Date().toISOString(),
         user_sandbox: {
           platform, desired_policy: 'enabled', running_policy: 'enabled', settings_revision: 0, owner_verification: 'unavailable',
         },
