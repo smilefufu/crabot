@@ -208,6 +208,38 @@ describe.skipIf(!process.getuid)('ordinary schedules wait in their original Admi
     expect(f.send.mock.calls.map(([, item]) => item.trigger_id)).toEqual([a.trigger_id])
   })
 
+  it.each(['turn', 'occurrence'])('never sends or replays if the %s expires while committing the attempt', async expiry => {
+    const f = fixture(), original = add('a')
+    const begin = store.begin.bind(store)
+    vi.spyOn(store, 'begin').mockImplementationOnce((...args) => {
+      const item = begin(...args)
+      // The synchronous write can cross a deadline before any timeout callback runs.
+      if (expiry === 'turn') vi.spyOn(performance, 'now').mockReturnValueOnce(performance.now() + 5000)
+      else vi.setSystemTime(store.expiresAt(original))
+      return item
+    })
+    const run = f.pump.wake()
+    await vi.advanceTimersByTimeAsync(500)
+    await run
+    expect(f.send).not.toHaveBeenCalled()
+    expect(f.confirmed).not.toHaveBeenCalled()
+    expect(f.report.mock.calls).toEqual([['turn']])
+    expect(f.request).toHaveBeenCalledTimes(2)
+    const [{ turn_id }] = f.request.mock.calls[0]
+    expect(f.request.mock.calls[1]).toEqual([{ action: 'finish', turn_id }])
+    await f.pump.stop()
+    store.close()
+
+    store = new SystemScheduleIntake(dir, limits)
+    expect(store.restore(plans, Date.now()).attempted).toEqual([original.trigger_id])
+    const restarted = fixture()
+    const recovery = restarted.pump.wake()
+    await vi.advanceTimersByTimeAsync(500)
+    await recovery
+    expect(restarted.request).not.toHaveBeenCalled()
+    expect(restarted.send).not.toHaveBeenCalled()
+  })
+
   it('does not acquire a turn for an invalid route or attempt a route lost at handoff', async () => {
     const f = fixture(), a = add('a')
     f.prepare.mockResolvedValueOnce(-1)
