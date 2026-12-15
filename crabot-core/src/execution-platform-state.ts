@@ -57,8 +57,7 @@ function files(value: string, profile: Pick<ExecutionPlatformStoreLimits, 'datab
   const actual = inspect(path.join(value, file), profile.database_bytes)
   if (identity && (identity.dev !== actual.dev || identity.ino !== actual.ino)) return unavailable()
   for (const suffix of ['-wal', '-shm']) {
-    try { fs.lstatSync(path.join(value, file + suffix));return unavailable() }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+    if (fs.lstatSync(path.join(value, file + suffix), { throwIfNoEntry: false })) return unavailable()
   }
   try { inspect(path.join(value, file + '-journal'), profile.journal_bytes) }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }

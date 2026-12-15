@@ -227,6 +227,29 @@ describe.skipIf(process.platform === 'win32')('Root-private execution SQLite rec
     expect(() => new ExecutionPlatformState(state, profile, owner)).toThrow('Execution state unavailable')
   })
 
+  it.each(['-wal', '-shm'])('checks for %s on every read without throwing for an absent entry', suffix => {
+    const { state, db } = create(), name = file(state) + suffix
+    const stat = vi.spyOn(fs, 'lstatSync')
+    expect(db.read('instance', 'b')).toEqual(instance('b'))
+    expect(db.list('instance')).toEqual([instance('b')])
+    const results = stat.mock.results.filter((_, i) => stat.mock.calls[i][0] === name)
+    expect(results.map(r => r.type)).toEqual(['return', 'return'])
+    fs.symlinkSync('missing', name)
+    expect(() => db.read('instance', 'b')).toThrow('Execution state unavailable')
+    expect(db.persistenceBlocked).toBe(true)
+  })
+
+  it('blocks subsequent reads when the absence of a SQLite side file is uncertain', () => {
+    const { state, db } = create(), stat = fs.lstatSync
+    vi.spyOn(fs, 'lstatSync').mockImplementation(((name, options) => {
+      if (name === file(state) + '-shm') throw Object.assign(new Error('controlled lookup failure'), { code: 'EIO' })
+      return stat(name, options)
+    }) as typeof fs.lstatSync)
+    expect(() => db.list('instance')).toThrow('Execution state unavailable')
+    vi.restoreAllMocks()
+    expect(() => db.read('instance', 'b')).toThrow('Execution state unavailable')
+  })
+
   it('detects owner loss before writes, external writers and replacement files', () => {
     const { state, db } = create();db.close()
     let owned = true
