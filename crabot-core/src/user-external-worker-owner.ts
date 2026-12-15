@@ -39,6 +39,7 @@ interface Session {
   stopAttempted: boolean
   native?: PersonalExternalWorkerNativeSession
   cleanup?: Promise<void>
+  lateCheck?: Promise<void>
 }
 
 const denied = () => new RuntimeRpcError('FORBIDDEN', '个人外部 Worker 请求与原 Agent、执行代或业务授权不符。')
@@ -59,8 +60,8 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
   private readonly preparing = new Map<AbortController, object>()
   private readonly revoked = new WeakSet<object>()
   private draining = false
-  private pendingRelease?: Promise<void>
-  private rechecking?: Promise<void>
+  private pendingRelease?: Promise<void | boolean>
+  private rechecking?: Promise<boolean>
 
   constructor(private readonly presences: UserExternalWorkerPresenceOwner,
     private readonly resolveOpen: (request: Open, signal: AbortSignal) => Promise<PersonalExternalWorkerOrigin>) {}
@@ -157,9 +158,15 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
       check()
       const pending = this.rechecking ?? this.recheckExits(abandoned, signal)
       if (pending) {
-        await pending
+        const completed = await pending
         await verify()
         check()
+        // A cancelled reader cannot settle its remaining records. Join or start one authorized pass.
+        if (!completed) {
+          await (this.rechecking ?? this.recheckExits(abandoned, signal))
+          await verify()
+          check()
+        }
       }
       if (this.sessions.has(id)) throw denied()
       const { worker_id, incarnation_id, impl } = request
@@ -219,7 +226,7 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
     return entry.openFailed === true || this.revoked.has(entry.owner)
   }
 
-  private recheckExits(abandoned: UserExternalWorkerPresence[], signal: AbortSignal): Promise<void> | undefined {
+  private recheckExits(abandoned: UserExternalWorkerPresence[], signal: AbortSignal): Promise<boolean> | undefined {
     if (!abandoned.length || this.pendingRelease) return
     // The same bounded writer serves concurrent opens. Never close a native handle again here.
     const pending = Promise.resolve().then(() => this.settleAbandoned(abandoned, signal)).finally(() => {
@@ -231,14 +238,15 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
     return pending
   }
 
-  private async settleAbandoned(abandoned: UserExternalWorkerPresence[], signal: AbortSignal): Promise<void> {
+  private async settleAbandoned(abandoned: UserExternalWorkerPresence[], signal: AbortSignal): Promise<boolean> {
     for (const { presence_id: id } of abandoned) {
-      if (signal.aborted) return
+      if (signal.aborted) return false
       const original = this.presences.list().find(p => p.presence_id === id)
       if (!original || !this.canRecheck(original)) continue
       const entry = this.sessionFor(id)
       const settlement = this.presences.settleExited(id, signal)
-      if (entry) entry.cleanup = settlement
+      // Concurrent opens can share this check. An ordinary close is still excluded by canRecheck.
+      if (entry) entry.lateCheck = settlement
       try {
         await settlement
         if (entry) this.sessions.delete(entry.id)
@@ -246,9 +254,10 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
         // Missing evidence holds just this slot. A lost writer or uncertain save blocks the batch.
         this.presences.list()
       } finally {
-        if (entry) entry.cleanup = undefined
+        if (entry) entry.lateCheck = undefined
       }
     }
+    return !signal.aborted
   }
 
   private async retireAll(entries: Session[]): Promise<void> {
@@ -281,6 +290,7 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
     entry.abort.abort()
     if (entry.inFlight) return Promise.reject(unknown())
     if (entry.cleanup) return entry.cleanup
+    if (entry.lateCheck) return entry.lateCheck
     entry.cleanup = Promise.resolve().then(async () => {
       if (entry.native && !entry.stopAttempted) {
         entry.stopAttempted = true

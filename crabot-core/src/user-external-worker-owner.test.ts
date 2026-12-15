@@ -245,6 +245,68 @@ describe.skipIf(process.platform === 'win32')('qualified personal external execu
     expect(f.host.confirmStopped).toHaveBeenCalledTimes(2)
   })
 
+  it('admits staggered opens sharing a revoked session check without counting the check twice', async () => {
+    const f = await fixture(), next = {}, entered = deferred<void>(), finish = deferred<boolean>()
+    await Promise.all(Array.from({ length: 3 }, () => f.call(f.register(fresh()))))
+    f.control.revokeOwner(f.owner)
+    await vi.waitFor(() => expect(f.host.confirmStopped).toHaveBeenCalledTimes(3))
+    const old = f.persisted()
+    f.host.confirmStopped.mockClear().mockImplementationOnce(() => { entered.resolve();return finish.promise }).mockResolvedValue(true)
+    const open = () => f.call(f.register(fresh()), next)
+    const first = open()
+    await entered.promise
+    const burst = Promise.allSettled([first, open(), open(), open()])
+    expect(f.persisted()).toEqual(old)
+    expect(f.launches).toHaveLength(3)
+    finish.resolve(true)
+    const results = await burst
+    expect(results.map(r => r.status === 'fulfilled' ? 'opened' : r.reason.code)).toEqual(['opened', 'opened', 'opened', 'CAPACITY_WAIT'])
+    expect(f.host.confirmStopped.mock.calls.map(([p]) => p)).toEqual(old)
+    expect(f.native.close).toHaveBeenCalledTimes(3)
+    expect(f.launches).toHaveLength(6)
+    expect(f.persisted().map(p => p.presence_id)).toEqual(f.launches.slice(3))
+  })
+
+  it('lets a successor arriving during an aborted read check the remaining receipts under its own authority', async () => {
+    const f = await fixture(), next = {}, entered = deferred<void>(), finish = deferred<boolean>()
+    const old = [f.reserve(true), f.reserve(true), f.reserve(true)]
+    f.host.confirmStopped.mockImplementationOnce(() => { entered.resolve();return finish.promise }).mockResolvedValue(true)
+    const first = expect(f.call(f.register(fresh()))).rejects.toMatchObject({ code: 'FORBIDDEN' })
+    await entered.promise
+    f.control.revokeOwner(f.owner)
+    const request = f.register(fresh()), successor = f.call(request, next)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(f.host.confirmStopped).toHaveBeenCalledOnce()
+    expect(f.host.confirmStopped.mock.calls[0][1].aborted).toBe(true)
+    expect(f.persisted().map(p => p.presence_id)).toEqual(old)
+    expect(f.launches).toEqual([])
+    finish.resolve(true)
+    await first
+    await expect(successor).resolves.toMatchObject({ session_id: expect.any(String) })
+    expect(f.host.confirmStopped.mock.calls.slice(1).map(([p, signal]) => !signal.aborted && p.presence_id)).toEqual(old)
+    expect([...f.claimed]).toEqual([request.incarnation_id])
+    expect(f.persisted().map(p => p.presence_id)).toEqual(f.launches)
+    expect(f.launches).toHaveLength(1)
+  })
+
+  it('does not repeat a completed check if its first applicant is subsequently refused capacity', async () => {
+    const f = await fixture(), entered = deferred<void>(), finish = deferred<void>(), verify = deferred<void>()
+    const old = [f.reserve(true), f.reserve(true), f.reserve(true)]
+    f.host.confirmStopped.mockImplementationOnce(async () => { entered.resolve();await finish.promise;return false })
+    const first = expect(f.call(f.register(fresh()))).rejects.toMatchObject({ code: 'CAPACITY_WAIT' })
+    await entered.promise
+    const second = expect(f.call(f.register(fresh()))).rejects.toMatchObject({ code: 'CAPACITY_WAIT' })
+    await new Promise<void>(resolve => setImmediate(resolve))
+    f.beforeVerify.mockResolvedValueOnce(undefined).mockImplementationOnce(() => verify.promise)
+    finish.resolve()
+    await first
+    verify.resolve()
+    await second
+    expect(f.host.confirmStopped.mock.calls.map(([p]) => p.presence_id)).toEqual(old)
+    expect(f.persisted().map(p => p.presence_id)).toEqual(old)
+    expect(f.claimed.size).toBe(0)
+  })
+
   it('rechecks a failed open without waiting for capacity to fill or for the same Agent to disconnect', async () => {
     const f = await fixture()
     f.beforeLaunch.mockRejectedValueOnce(new Error('launch outcome lost'))
