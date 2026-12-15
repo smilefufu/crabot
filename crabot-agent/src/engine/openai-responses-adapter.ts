@@ -4,8 +4,10 @@
  * 用于直连 OpenAI Responses API (chatgpt.com/backend-api/codex 或 api.openai.com)
  */
 
+import { createHash } from 'node:crypto'
+import { isPlainTextReasoningData } from './stream-processor.js'
 import type { LLMAdapter, LLMAdapterConfig, LLMStreamParams } from './llm-adapter-types.js'
-import { isToolResultMessage, extractText, buildImageUrl, readSSEEvents, capToolResultForLLM, thinkingEffortValue } from './llm-adapter-types.js'
+import { OpenAIRequestError, isToolResultMessage, extractText, buildImageUrl, readSSEEvents, capToolResultForLLM, thinkingEffortValue } from './llm-adapter-types.js'
 import type { EngineMessage, ToolDefinition, StreamChunk, ContentBlock, LLMTokenUsage } from './types.js'
 import { HttpResponseError, StreamProtocolError, parseRetryAfterMs } from './retry-utils.js'
 import { withStreamTimeout } from './stream-timeout.js'
@@ -26,7 +28,11 @@ function splitEncodedToolId(id: string): { callId: string; itemId?: string } {
   return itemId ? { callId, itemId } : { callId }
 }
 
-export function normalizeMessagesForResponses(messages: ReadonlyArray<EngineMessage>): Record<string, unknown>[] {
+function toolItemId(callId: string): string {
+  return 'fc_' + createHash('sha256').update(callId).digest('hex').slice(0, 32)
+}
+
+export function normalizeMessagesForResponses(messages: ReadonlyArray<EngineMessage>, toolCompat = false): Record<string, unknown>[] {
   const result: Record<string, unknown>[] = []
 
   for (const msg of messages) {
@@ -68,6 +74,7 @@ export function normalizeMessagesForResponses(messages: ReadonlyArray<EngineMess
           continue
         }
         if (block.type === 'raw_reasoning') {
+          if (toolCompat && isPlainTextReasoningData(block.data)) continue
           flushText()
           result.push(block.data as Record<string, unknown>)
           continue
@@ -75,9 +82,11 @@ export function normalizeMessagesForResponses(messages: ReadonlyArray<EngineMess
         if (block.type === 'tool_use') {
           flushText()
           const { callId, itemId } = splitEncodedToolId(block.id)
+          // 仅补工具项 ID，工具结果仍用原始 call_id 关联。
+          const id = itemId ?? (toolCompat ? toolItemId(callId) : undefined)
           result.push({
             type: 'function_call',
-            ...(itemId ? { id: itemId } : {}),
+            ...(id ? { id } : {}),
             call_id: callId,
             name: block.name,
             arguments: JSON.stringify(block.input),
@@ -164,7 +173,7 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
   }
 
   private async *streamOnce(params: LLMStreamParams): AsyncGenerator<StreamChunk> {
-    const input = normalizeMessagesForResponses(params.messages)
+    const input = normalizeMessagesForResponses(params.messages, params.responsesToolCompat)
     const tools = params.tools.map(toResponsesTool)
 
     // ChatGPT Codex 后端：endpoint 形如 https://chatgpt.com/backend-api/codex
@@ -218,7 +227,10 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
     if (!response.ok) {
       const errorText = await response.text()
       const retryAfter = parseRetryAfterMs(response.headers.get('retry-after'))
-      throw new HttpResponseError(response.status, errorText, 'openai-responses-adapter', retryAfter)
+      const canCorrect = input.some(item =>
+        (item.type === 'function_call' && !item.id) || isPlainTextReasoningData(item))
+      const RequestError = canCorrect ? OpenAIRequestError : HttpResponseError
+      throw new RequestError(response.status, errorText, 'openai-responses-adapter', retryAfter)
     }
 
     if (!response.body) {
