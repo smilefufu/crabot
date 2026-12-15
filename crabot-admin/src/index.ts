@@ -7403,6 +7403,15 @@ export class AdminModule extends ModuleBase {
   }
 
   private createSystemScheduleDispatch(store: SystemScheduleIntake, turns: SystemExecutionTurn): SystemScheduleDispatch {
+    const guidance = {
+      store: '无法核实定时记录。请保留原件，检查后台数据目录的权限、可用空间和相关日志。',
+      prepare: '未能确认派发条件。请核对 Agent 状态、计划有效期、原会话和创建人权限。',
+      turn: '未能确认执行机会仍有效。请检查执行保护和原任务记录。',
+      send: '未确认 Agent 是否接收。请核对原任务和会话回复，系统不会自动重发。',
+      confirm: 'Agent 已接收，后台未能确认记录已保存。请检查可用空间并核对原任务，系统不会自动重发。',
+      event: 'Agent 已接收，触发通知发布失败。请核对原任务和会话回复，勿重复提交。',
+      finish: '未确认执行机会已归还。请等待原服务核实或到期，若持续出现请检查执行保护。',
+    }
     return new SystemScheduleDispatch(store, turns, {
       current: id => this.cutoverActivated ? this.schedules.get(id) : undefined,
       prepare: async plan => {
@@ -7429,7 +7438,7 @@ export class AdminModule extends ModuleBase {
       confirmed: item => this.publishAdminEvent('admin.schedule_triggered', {
         schedule_id: item.schedule.id, trigger_id: item.trigger_id, trigger_type: item.schedule.trigger.type,
       }),
-      report: stage => console.warn(`[Admin] 定时处理未完成（${stage}）。请检查执行保护、原计划和 Agent 记录，未核实的交接不会重发。`),
+      report: stage => console.warn(`[Admin] 定时处理未完成（${stage}）。${guidance[stage]}`),
     })
   }
 

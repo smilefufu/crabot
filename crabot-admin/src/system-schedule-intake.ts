@@ -187,7 +187,13 @@ export class SystemScheduleIntake {
 
   private observe(row: Row, now: number) {
     const item = receipt(row)
-    if (!Number.isSafeInteger(now) || now < item.admitted_at) throw new Error('无法核实本次定时受理时间。')
+    const validTime = Number.isSafeInteger(now)
+    if (!validTime || now < item.admitted_at) {
+      if (validTime) {
+        console.warn('[Admin] 服务器时间早于已记录的定时受理时间。请管理员核对服务器时间和原记录。时间恢复正常后，若任务仍在等待，可在「运行状态」重启本人后台 admin-web。请勿重复提交。')
+      }
+      throw new Error('无法核实本次定时受理时间。')
+    }
     if (item.phase === 'waiting' && now - item.admitted_at >= this.limits.lifetimeMs) {
       this.transition(row.trigger_id, 'expired')
       item.phase = 'expired'

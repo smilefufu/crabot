@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import AdminModule from './index.js'
+import type { SystemScheduleIntake } from './system-schedule-intake.js'
 import type { Schedule } from './types.js'
 
 function plan(id = 'scheduled'): Schedule {
@@ -44,6 +45,7 @@ describe.skipIf(!process.getuid)('real Admin automatic schedule admission on a m
   afterEach(async () => {
     admin.scheduleEngine.stop()
     await admin.stopSystemSchedules?.()
+    vi.restoreAllMocks()
     vi.unstubAllEnvs()
     rmSync(root, { recursive: true, force: true })
   })
@@ -178,11 +180,41 @@ describe.skipIf(!process.getuid)('real Admin automatic schedule admission on a m
     expect(rpc).toHaveBeenCalledTimes(1)
   })
 
+  it('explains an earlier server clock and dispatches the waiting original first on the next arrival', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    admin.startSchedules()
+    const store: SystemScheduleIntake = admin.systemScheduleStore
+    const begin = store.begin.bind(store)
+    vi.spyOn(store, 'begin').mockImplementationOnce((id, current, _now, selected) =>
+      begin(id, current, selected!.admitted_at - 76, selected))
+    await due(plan('private-first'))
+    await vi.waitFor(() => expect(control).toHaveBeenCalledTimes(2))
+    expect(control.mock.calls.map(([, p]) => p.action)).toEqual(['request', 'finish'])
+    const [original] = store.waiting(Date.now())
+    expect(rpc).not.toHaveBeenCalled()
+    const log = warn.mock.calls.flat().join(' ')
+    expect(log).toMatch(/服务器时间早于.*受理时间.*核对.*重启.*admin-web/)
+    expect(log).not.toContain(original.trigger_id)
+    expect(log).not.toContain(original.schedule.id)
+    expect(log).not.toContain(original.instruction.title)
+    await due(plan('private-next'))
+    await vi.waitFor(() => expect(rpc).toHaveBeenCalledTimes(2))
+    expect(rpc.mock.calls.map(([, , p]) => p.schedule_id)).toEqual(['private-first', 'private-next'])
+    expect(rpc.mock.calls[0][2].trigger_id).toBe(original.trigger_id)
+    expect(store.waiting(Date.now())).toEqual([])
+    expect(new Set(control.mock.calls.map(([, p]) => p.turn_id)).size).toBe(3)
+  })
+
   it('leaves a lost business response pending review without a retry, event or double count', async () => {
     const s = plan()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     rpc.mockRejectedValueOnce(new Error('receipt lost'))
     await due(s)
     await vi.waitFor(() => expect(rpc).toHaveBeenCalledTimes(1))
+    const log = warn.mock.calls.flat().join(' ')
+    expect(log).toMatch(/send.*未确认 Agent 是否接收.*核对.*不会自动重发/)
+    expect(log).not.toContain('receipt lost')
+    expect(log).not.toContain('服务器时间')
     expect(admin.publishAdminEvent).not.toHaveBeenCalled()
     await restart(s)
     await admin.systemScheduleDispatch.wake()
