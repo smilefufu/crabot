@@ -133,10 +133,12 @@ export class ExecutionPoolBootRecovery {
   }
   private available(store: ExecutionPlatformState): void {
     this.input.assertOwner();store.assertAvailable()
-    if (!isDeepStrictEqual(this.preparation.read(),this.first) || store.list('pool_slot').length !== this.first.slots.length
-      || store.list('pool_baseline').length !== this.first.slots.length || store.list('baseline').length || store.list('control_slot').length
+    if (!isDeepStrictEqual(this.preparation.read(),this.first) || store.list('pool_slot').length !== this.first.slots.length) return unknown()
+    const baselines = new Map(store.list('pool_baseline').map(row=>[row.baseline_id,row]))
+    if (baselines.size !== this.first.slots.length || store.list('baseline').length || store.list('control_slot').length
       || store.list('control_dispatch').length) return unknown()
-    for (const row of this.first.slots) if (!isDeepStrictEqual(store.read('pool_baseline',row.slot.baseline.baseline_id),row.slot.baseline)) return unknown()
+    for (const {slot} of this.first.slots) if (!isDeepStrictEqual(baselines.get(slot.baseline.baseline_id),slot.baseline)) return unknown()
+    store.assertAvailable()
   }
   private settlement(store: ExecutionPlatformState, retained: ExecutionPoolBootRetainedSource): string | null {
     this.available(store)

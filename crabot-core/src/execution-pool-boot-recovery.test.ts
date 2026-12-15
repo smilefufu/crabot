@@ -237,7 +237,7 @@ describe.skipIf(!process.getuid)('pool-only shared boot producer with actual SQL
       'Crabot pool boot '+saved.current.operation_id+' '+slot.baseline.baseline_id,expect.any(Function))
     expect(source.lease).not.toBeNull();expect(book.snapshot()).toEqual(before);expect(observe).toHaveBeenCalledOnce()
   })
-  it.each(['identity','stock','writer'] as const)('refuses current-stock qualification when original %s changes across native observation',async fault=>{
+  it.each(['identity','stock','other baseline','writer'] as const)('refuses current-stock qualification when original %s changes across native observation',async fault=>{
     const f=await fixture();f.hold();const recovery=f.open();await recovery.restore()
     const repair=recovery.openRepair(),store=new ExecutionPlatformState(f.directory,f.p.state_limits,f.owner);stores.push(store)
     const slot=store.read('pool_slot',f.slots[0].baseline.baseline_id)!,before=store.list('pool_lease')
@@ -246,12 +246,37 @@ describe.skipIf(!process.getuid)('pool-only shared boot producer with actual SQL
         current()
         if(fault==='writer')f.owner.mockImplementation(()=>{throw new Error('native write owner lost')})
         if(fault==='stock')store.commit([{kind:'pool_slot',key:slot.baseline.baseline_id,before:slot,after:{...slot,identity:{...slot.identity,cgroup_inode:'999'}}}])
+        if(fault==='other baseline'){
+          const before=f.slots[1].baseline
+          store.commit([{kind:'pool_baseline',key:before.baseline_id,before,after:null}])
+        }
         return fault==='identity'?{...slot.identity,invocation_id:'f'.repeat(32)}:slot.identity
       },
     }))
     await expect(repair.observeStock(store,slot,()=>{})).rejects.toThrow()
     if(fault==='writer')f.owner.mockImplementation(()=>{})
     expect(store.list('pool_lease')).toEqual(before)
+  })
+  it('checks every baseline without querying unrelated rows again before the first native effect',async()=>{
+    const f=await fixture(),recovery=f.open()
+    const read=vi.spyOn(ExecutionPlatformState.prototype,'read')
+    hooks.native.mockImplementationOnce(()=>{throw new Error('stop before creation')})
+    await expect(recovery.restore()).rejects.toThrow('stop before creation')
+    const first=f.slots[0].baseline.baseline_id
+    expect(read.mock.calls.filter(([kind,id])=>kind==='pool_baseline'&&id!==first)).toEqual([])
+    expect(f.created).toEqual([])
+  })
+  it.each(['resources','replacement'] as const)('rejects changed baseline %s with the original row count before any effect',async fault=>{
+    const f=await fixture(),recovery=f.open(),before=f.slots.at(-1)!.baseline
+    const replacement={...before,baseline_id:uuid(600)}
+    f.update(store=>store.commit(fault==='resources'
+      ? [{kind:'pool_baseline',key:before.baseline_id,before,after:{...before,resources:{...before.resources,pids:before.resources.pids+1}}}]
+      : [{kind:'pool_baseline',key:before.baseline_id,before,after:null},
+        {kind:'pool_baseline',key:replacement.baseline_id,before:null,after:replacement}]))
+    expect(f.rows('pool_baseline')).toHaveLength(f.slots.length)
+    await expect(recovery.restore()).rejects.toThrow('OUTCOME_UNKNOWN')
+    expect(fs.existsSync(path.join(f.directory,'pool-boot.json'))).toBe(false)
+    expect(hooks.native).not.toHaveBeenCalled()
   })
   it('captures targets before Native effects, preserves two old charges and leaves only that account source-blocked',async()=>{
     const f=await fixture(),book=f.hold(),before=book.snapshot(),sql=f.rows('pool_lease'),recovery=f.open()
