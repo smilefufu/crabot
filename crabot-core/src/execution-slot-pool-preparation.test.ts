@@ -25,9 +25,14 @@ function profile():LinuxExecutionInstalledProfile {
     admission:{total:4,per_instance:2,wait_ms:1000},wire:{control:{...wire},startup:{...wire}},
     workload:{work:{...budget(1280,192),nano_cpus:500000000},auxiliary:{...budget(128,32),nano_cpus:500000000},runtime_bytes:64*mib}}
 }
-function fixture(){
+function fixture(capacity?: LinuxExecutionInstalledProfile['capacity']){
   const directory=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'crabot-pool-preparation-')));directories.push(directory);fs.chmodSync(directory,0o700)
   const p=profile(),file=path.join(directory,'pool-preparation.json');let owned=true
+  if (capacity) {
+    p.platform.memory_bytes += capacity.memory_bytes - p.capacity.memory_bytes
+    p.platform.pids += capacity.pids - p.capacity.pids
+    p.capacity = capacity
+  }
   const owner=()=>{if(!owned)throw new Error('owner lost')}
   ExecutionPlatformState.initialize(directory,p.state_limits,[],owner)
   const open=()=>{const db=new ExecutionPlatformState(directory,p.state_limits,owner);stores.push(db);return db}
@@ -152,6 +157,54 @@ describe.skipIf(!process.getuid)('first fixed pool preparation, actual bounded S
     const other=path.join(path.dirname(f.file),'other.json'),journal=new ExecutionSlotPoolPreparationJournal(other,f.p,binding,f.owner)
     record.phase='prepared';for(const r of record.slots){r.phase='observed';r.identity=row.identity}
     expect(()=>journal.write(record)).toThrow();expect(fs.existsSync(other)).toBe(false)
+  })
+
+  it.each([
+    { tier: '5 GiB', memory_bytes: 5120 * mib, pids: 1024, controls: 3 },
+    { tier: '7 GiB', memory_bytes: 7168 * mib, pids: 1280, controls: 4 },
+    { tier: '200 online and one full work', memory_bytes: 222_969_200_640, pids: 51_826, controls: 200 },
+    { tier: 'one byte short', memory_bytes: 222_969_200_639, pids: 51_826, controls: null },
+    { tier: 'one task short', memory_bytes: 222_969_200_640, pids: 51_825, controls: null },
+  ])('checks the $tier release at the first system pool preparation', async ({ memory_bytes, pids, controls }) => {
+    const f = fixture({ memory_bytes, pids })
+    const nativeBoundary = new Error('stop before the first native slot')
+    f.driver.assertFresh.mockRejectedValueOnce(nativeBoundary)
+    if (controls === null) {
+      await expect(f.run()).rejects.toMatchObject({ code: 'CRABOT_EXECUTION_PROFILE_UNVERIFIED' })
+      expect(fs.existsSync(f.file)).toBe(false)
+      expect(f.driver.assertFresh).not.toHaveBeenCalled()
+    } else {
+      await expect(f.run()).rejects.toBe(nativeBoundary)
+      const slots = f.journal().read()!.slots
+      expect(slots.filter(row => row.slot.baseline.kind === 'control')).toHaveLength(controls)
+      expect(slots.filter(row => row.slot.baseline.kind === 'work')).toHaveLength(controls + 1)
+    }
+    expect(f.db().list('pool_baseline')).toEqual([])
+    expect(f.db().list('pool_lease')).toEqual([])
+    expect(f.driver.create).not.toHaveBeenCalled()
+  })
+
+  it('keeps the original uncertain outcome if the pool receipt is missing but its database is occupied', async () => {
+    const f = fixture({ memory_bytes: 222_969_200_639, pids: 51_826 })
+    const previous = { instance_id: 'old', limit: { memory_bytes: 10, pids: 1 } }
+    f.db().commit([{ kind: 'instance', key: 'old', before: null, after: previous }])
+    await expect(f.run()).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' })
+    expect(f.db().read('instance', 'old')).toEqual(previous)
+    expect(fs.existsSync(f.file)).toBe(false)
+    expect(f.driver.assertFresh).not.toHaveBeenCalled()
+  })
+
+  it('resumes an original 200-control preparation without requalifying it as a new release', async () => {
+    const f = fixture({ memory_bytes: 222_969_200_639, pids: 51_826 }), journal = f.journal()
+    const operation_id = uuid(3), slots = installedExecutionSlotPoolPlan(f.p, operation_id)
+    journal.write({ version: 1, operation_id, binding, phase: 'preparing',
+      slots: slots.map(slot => ({ slot, phase: 'reserved', identity: null })) })
+    const original = fs.readFileSync(f.file), nativeBoundary = new Error('resume original native step')
+    f.driver.assertFresh.mockRejectedValueOnce(nativeBoundary)
+    await expect(f.run(journal)).rejects.toBe(nativeBoundary)
+    expect(fs.readFileSync(f.file)).toEqual(original)
+    expect(f.driver.assertFresh).toHaveBeenCalledWith(slots[0])
+    expect(f.driver.create).not.toHaveBeenCalled()
   })
 
   it('derives deterministic independent role pools and bounds the 200/201-position journal',()=>{
