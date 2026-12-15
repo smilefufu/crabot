@@ -52,21 +52,22 @@ function pinned(fd: number, name: string, directory: boolean, privateOnly: boole
   return stat
 }
 // Descriptor numbers may be reused while the profile and signed VMM are being verified.
-function observeBootFile(fd: number, label: string): () => void {
+function observeBootFile(fd: number, label: string): (selectedFd?: number) => void {
   const owner = BigInt(uid())
-  const stamp = () => {
+  const stamp = (descriptor: number) => {
     try {
-      const file = fs.fstatSync(fd, { bigint: true })
+      const file = fs.fstatSync(descriptor, { bigint: true })
       if (file.isFile() && file.nlink === 1n && (file.uid === 0n || file.uid === owner) && !(file.mode & 0o022n)
         && file.size > 0n && file.size <= 512n * 1024n * 1024n) return [file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs]
     } catch { /* No original stat for a closed descriptor. */ }
     return null
   }
-  const original = stamp()
-  return () => {
+  const original = stamp(fd)
+  return selectedFd => {
     try {
       // Native independently requires O_RDONLY and verifies the full sealed digest before configuring the guest.
-      if (original && isDeepStrictEqual(original, stamp()) && fs.readSync(fd, Buffer.alloc(1), 0, 1, 0) === 1) return
+      if (original && isDeepStrictEqual(original, stamp(fd)) && (selectedFd === undefined || isDeepStrictEqual(original, stamp(selectedFd)))
+        && fs.readSync(fd, Buffer.alloc(1), 0, 1, 0) === 1) return
     } catch { /* A write-only or closed descriptor cannot supply the guest. */ }
     throw new RuntimeRpcError('NOT_READY', '本次私有虚拟机的' + label + '文件已变化、无法读取或不符合发行要求。请使用原安装包修复执行保护后，在管理后台重试。')
   }
@@ -279,6 +280,16 @@ export class MacUserVmPhysicalOwner {
     const { sha256 } = await verifyMacUserVmProgram(this.selected.coreRoot)
     if (await requireProfile() !== undefined) unavailable()
     for (const check of bootFiles) check()
+    if (this.read().physical_outcome === 'held') unavailable()
+    const { openMacUserVmGuestMaterials } = require('../../scripts/lib/macos-vm-guest-materials.cjs')
+    const release = await openMacUserVmGuestMaterials(this.selected.coreRoot, this.selected.releaseId).catch(unavailable)
+    try {
+      if (await requireProfile() !== undefined) unavailable()
+      try { release.assertCurrent() } catch { return unavailable() }
+      if (release.kernelSha256 !== plan.kernel_sha256 || release.initrdSha256 !== plan.initrd_sha256) unavailable()
+      bootFiles[0](release.kernelFd)
+      bootFiles[1](release.initrdFd)
+    } finally { release.close() }
     const original = this.reserve(plan, fds[2], fds[3], sha256), { disk, terminal } = original
     const currentOriginal = () => {
       const prior = this.read()

@@ -63,23 +63,42 @@ describe.skipIf(process.platform !== 'darwin')('macOS original VM reservations',
       expect(owner.read()).toEqual(before)
     } finally { reserve.mockRestore(); inspect.mockRestore() }
   })
-  it.each(['closed', 'changed', 'directory', 'empty', 'unlinked', 'write-only', 'group-writable', 'valid'] as const)('checks %s boot material before recording the reservation', async fault => {
-    const f = fixture(), initial = { ...f.prior, original: null, physical_outcome: null }
+  it.each(['closed', 'changed', 'directory', 'empty', 'unlinked', 'write-only', 'group-writable',
+    'other-kernel', 'other-initrd', 'wrong-digest', 'previous-held', 'profile-lost', 'valid'] as const)('checks %s boot material before recording the reservation', async fault => {
+    const f = fixture(), initial = fault === 'previous-held' ? f.prior : { ...f.prior, original: null, physical_outcome: null }
     f.store(f.record, initial)
-    const owner = f.open(), boot = path.join(f.facility, 'qa-boot'), initrd = path.join(f.facility, 'qa-initrd')
-    fs.writeFileSync(boot, 'kernel', { mode: 0o600 })
-    fs.writeFileSync(initrd, fault === 'empty' ? '' : 'initrd', { mode: 0o600 })
+    const core = path.join(f.selected.installRoot, 'release'), dir = path.join(core, 'crabot-native/build/Release')
+    const { writeMacGuestSeed } = await import('../../scripts/lib/__tests__/macos-vm-guest-seed.fixture.mjs')
+    const { dir: seed } = await writeMacGuestSeed(path.join(f.selected.installRoot, 'seed'))
+    fs.cpSync(seed, dir, { recursive: true })
+    const installed = path.dirname(require('../../scripts/lib/native-build.cjs').resolveMacUserSandboxVm(f.selected.coreRoot))
+    for (const name of ['crabot-user-sandbox-vm', 'native-build.json', 'macos-user-vm-build.json']) {
+      fs.copyFileSync(path.join(installed, name), path.join(dir, name))
+    }
+    const { writeCoreRelease } = await import('../../scripts/lib/core-release.mjs')
+    await writeCoreRelease(core, { schema_version: 1, version: '1.0.0', platform: 'darwin', arch: process.arch,
+      commit: 'a'.repeat(40), source_dirty: false })
+    f.selected.coreRoot = core
+    f.selected.releaseId = JSON.parse(fs.readFileSync(path.join(core, 'core-release.json'), 'utf8')).inventory_sha256
+    const owner = f.open()
+    const boot = path.join(fault === 'other-kernel' ? seed : dir, 'guest-kernel.bin')
+    const initrd = path.join(fault === 'other-initrd' ? seed : dir, 'guest-initrd.bin')
+    if (fault === 'empty') fs.truncateSync(initrd, 0)
     if (fault === 'group-writable') fs.chmodSync(initrd, 0o620)
     const fds: [number, number, number, number] = [fs.openSync(boot, 'r'), fs.openSync(fault === 'directory' ? f.facility : initrd, fault === 'write-only' ? 'a' : 'r'),
       fs.openSync(f.disk, 'r+'), fs.openSync(f.terminal, 'r+')]
     if (fault === 'unlinked') fs.unlinkSync(initrd)
     const profile = { vm_id: randomUUID(), cpu_count: 1, memory_bytes: 1024 ** 3,
       kernel_sha256: createHash('sha256').update('kernel').digest('hex'), initrd_sha256: createHash('sha256').update('initrd').digest('hex') }
+    if (fault === 'wrong-digest') profile.initrd_sha256 = 'f'.repeat(64)
     const reserve = owner.reserve.bind(owner), stopBeforeSpawn = Error('test stopped before VMM spawn')
     const observed = vi.spyOn(owner, 'reserve').mockImplementation((...args) => { reserve(...args); throw stopBeforeSpawn })
+    const media = vi.spyOn(require('../../scripts/lib/macos-vm-guest-materials.cjs'), 'openMacUserVmGuestMaterials')
+    const lost = Error('original resource profile is no longer available')
     let closed = false
     try {
       const attempt = owner.launchQualified(profile, fds, async () => {
+        if (fault === 'profile-lost' && media.mock.calls.length) throw lost
         if (fault === 'closed' && !closed) { fs.closeSync(fds[0]); closed = true }
         if (fault === 'changed') fs.writeFileSync(boot, 'edited')
       })
@@ -87,13 +106,25 @@ describe.skipIf(process.platform !== 'darwin')('macOS original VM reservations',
         await expect(attempt).rejects.toBe(stopBeforeSpawn)
         expect(owner.read()).toMatchObject({ physical_outcome: 'held', original: { vm_id: profile.vm_id, native: null } })
       } else {
-        const label = fault === 'closed' || fault === 'changed' ? 'Linux 内核' : '启动映像'
-        await expect(attempt).rejects.toMatchObject({ code: 'NOT_READY', message: expect.stringContaining(label) })
+        if (fault === 'profile-lost') {
+          await expect(attempt).rejects.toBe(lost)
+          const opened = await media.mock.results[0].value
+          for (const fd of [opened.kernelFd, opened.initrdFd]) {
+            expect(() => fs.fstatSync(fd)).toThrowError(expect.objectContaining({ code: 'EBADF' }))
+          }
+          expect(fs.fstatSync(fds[0]).isFile()).toBe(true)
+        } else if (fault === 'other-kernel' || fault === 'other-initrd' || fault === 'wrong-digest' || fault === 'previous-held') {
+          await expect(attempt).rejects.toMatchObject({ code: 'NOT_READY' })
+          if (fault === 'previous-held') expect(media).not.toHaveBeenCalled()
+        } else {
+          const label = fault === 'closed' || fault === 'changed' ? 'Linux 内核' : '启动映像'
+          await expect(attempt).rejects.toMatchObject({ code: 'NOT_READY', message: expect.stringContaining(label) })
+        }
         expect(observed).not.toHaveBeenCalled()
         expect(owner.read()).toEqual(initial)
       }
     } finally {
-      observed.mockRestore()
+      media.mockRestore(); observed.mockRestore()
       for (const fd of closed ? fds.slice(1) : fds) fs.closeSync(fd)
     }
   })
