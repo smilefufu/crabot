@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { MacUserVmOwnerRecord } from './macos-user-vm-types.js'
 import { MacUserVmPhysicalOwner, macVmFacility, macVmHostBoot, macVmRecord, macVmRegistration, macVmWriter } from './macos-user-vm-physical-owner.js'
 import { isMacUserVmOwnerRecord, macVmInitialization } from './macos-user-vm-record.js'
+import { initializeMacUserVm } from './macos-user-vm-enrollment.js'
 
 const cleanups: (() => void)[] = []
 afterEach(() => { for (const close of cleanups.splice(0).reverse()) close() })
@@ -42,7 +43,7 @@ function fixture() {
   let current = true
   const selected = { scope: 'user' as const, dataDir: data, registrationDir: install, installRoot: install, coreRoot: path.resolve(__dirname, '../..'),
     releaseId: '1'.repeat(64), node: core.executable, coreGeneration: generation, assertCurrent() { if (!current) throw Error('stale selected installation') } }
-  return { prior, store, record, disk, terminal, enrollment, job, facility, revoke() { current = false }, open() {
+  return { prior, store, selected, record, disk, terminal, enrollment, job, facility, revoke() { current = false }, open() {
     const owner = new MacUserVmPhysicalOwner(selected); cleanups.push(() => owner.close()); return owner
   } }
 }
@@ -159,6 +160,24 @@ describe.skipIf(process.platform !== 'darwin')('macOS original VM reservations',
         kernel_sha256: '3'.repeat(64), initrd_sha256: '4'.repeat(64) }, disk, terminal)).toThrow()
       expect(owner.read()).toEqual(prior)
     } finally { fs.closeSync(terminal); fs.closeSync(disk) }
+  })
+  it('preserves a legacy disk already used by its recorded VM across an installer release change', async () => {
+    const f = fixture(), previous = { ...f.prior, physical_outcome: 'stopped' as const }
+    f.store(f.record, previous)
+    const job = JSON.parse(fs.readFileSync(f.job, 'utf8'))
+    delete job.first_disk
+    f.store(f.job, job)
+    fs.writeFileSync(f.disk, 'work')
+    const changed = { ...f.selected, releaseId: 'e'.repeat(64) }, recorded = fs.readFileSync(f.record), savedJob = fs.readFileSync(f.job)
+    expect((await initializeMacUserVm(changed, false))?.binding).toEqual(previous.binding)
+    expect(fs.statSync(f.disk, { bigint: true }).ino.toString()).toBe(previous.original!.disk.inode)
+    expect(fs.readFileSync(f.disk, 'utf8')).toBe('work')
+    fs.renameSync(f.disk, f.disk + '.kept')
+    fs.writeFileSync(f.disk, 'work', { mode: 0o600 })
+    await expect(initializeMacUserVm(changed, false)).rejects.toThrow()
+    expect(fs.readFileSync(f.record)).toEqual(recorded)
+    expect(fs.readFileSync(f.job)).toEqual(savedJob)
+    expect(fs.readFileSync(f.disk + '.kept', 'utf8')).toBe('work')
   })
   it.each(['stopped', 'not_started', 'host_rebooted'] as const)('reports a missing or replaced registered disk after %s without changing settlement', outcome => {
     const f = fixture(), prior = { ...f.prior, physical_outcome: outcome }
