@@ -8,6 +8,7 @@ import { ConfirmModal } from '../../components/Common/ConfirmModal'
 import { useExecutionProtectionSource } from '../../components/Layout/ExecutionProtectionNotice'
 import { useToast } from '../../contexts/ToastContext'
 import { getWebClient } from '../../services/api'
+import { isDesktop, useDesktopState } from '../../services/desktop-host'
 import { ManagedDesktopPanel } from './ManagedDesktopPanel'
 
 const statusMessages = {
@@ -130,7 +131,11 @@ export function ExecutionProtectionCard() {
   const { current, standaloneRead } = useExecutionProtectionSource()
   const refetch = current?.refetch
   const scope = current?.scope ?? 'standalone'
+  const host = useDesktopState()
+  const connected = !isDesktop || host?.phase === 'ready'
   const toast = useToast()
+  const { dismiss } = toast
+  const savedNotice = useRef<string | undefined>(undefined)
   const [standalone, setStandalone] = useState<{ status?: ExecutionProtectionStatus; error?: unknown }>({})
   const { status, error } = current ?? (standaloneRead ? standalone : {})
   const [reading, setReading] = useState(true)
@@ -152,6 +157,10 @@ export function ExecutionProtectionCard() {
     const cancel = () => {
       mutation.current?.abort()
       mutation.current = null
+      if (savedNotice.current) {
+        dismiss(savedNotice.current)
+        savedNotice.current = undefined
+      }
     }
     const restore = (event: PageTransitionEvent) => {
       if (!event.persisted) return
@@ -166,7 +175,7 @@ export function ExecutionProtectionCard() {
       window.removeEventListener('pageshow', restore)
       cancel()
     }
-  }, [recheck, scope])
+  }, [connected, dismiss, recheck, scope])
   useEffect(() => {
     const controller = new AbortController()
     async function readStatus() {
@@ -186,7 +195,7 @@ export function ExecutionProtectionCard() {
     void readStatus()
     return () => controller.abort()
   }, [refreshCount, refetch, standaloneRead])
-  const canDisable = status?.deployment_mode === 'user' && status.user_sandbox.desired_policy === 'enabled'
+  const canDisable = connected && status?.deployment_mode === 'user' && status.user_sandbox.desired_policy === 'enabled'
     && status.user_sandbox.owner_verification === 'available'
   useEffect(() => { setConfirmScope(undefined) }, [scope, canDisable])
   if ((!current && !standaloneRead) || status?.deployment_mode === 'unverified') return null
@@ -247,7 +256,8 @@ export function ExecutionProtectionCard() {
       if (!isSetUserSandboxPreferenceResult(result) || result.desired_policy !== policy) {
         throw new Error('Unverified sandbox preference')
       }
-      toast.success(result.restart_required ? '设置已保存，重启 Crabot 后生效。' : '沙盒设置已保存。')
+      savedNotice.current = toast.success(result.restart_required ? '设置已保存，重启 Crabot 后生效。' : '沙盒设置已保存。',
+        { id: 'user-sandbox-setting-' + scope })
     } catch (error) {
       if (!request.signal.aborted) setSettingError(settingFailureMessage(error))
     } finally {
