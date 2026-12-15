@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ClientError, z } from 'crabot-client'
 import { isSetUserSandboxPreferenceResult,
   type ExecutionControlReasonCode, type ExecutionProtectionStatus, type SetUserSandboxPreferenceRequest } from 'crabot-shared/dist/execution-protection-status.js'
@@ -197,7 +197,7 @@ export function ExecutionProtectionCard() {
   }, [refreshCount, refetch, standaloneRead])
   const canDisable = connected && status?.deployment_mode === 'user' && status.user_sandbox.desired_policy === 'enabled'
     && status.user_sandbox.owner_verification === 'available'
-  useEffect(() => { setConfirmScope(undefined) }, [scope, canDisable])
+  useLayoutEffect(() => { setConfirmScope(undefined) }, [scope, canDisable])
   if ((!current && !standaloneRead) || status?.deployment_mode === 'unverified') return null
 
   const state = status?.state ?? 'unknown'

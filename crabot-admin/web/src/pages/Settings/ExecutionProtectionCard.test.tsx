@@ -267,9 +267,18 @@ it('shows the risks before submitting a user sandbox opt-out, then refreshes the
   request.mockResolvedValueOnce(user)
     .mockResolvedValueOnce({ desired_policy: 'disabled', settings_revision: 4, restart_required: true })
     .mockResolvedValueOnce({ ...user, user_sandbox: { ...user.user_sandbox, desired_policy: 'disabled', settings_revision: 4 } })
-  render(<ExecutionProtectionCard />)
-  fireEvent.click(await screen.findByRole('button', { name: '关闭沙盒…' }))
-  expect(screen.getByText(/任务可能读取该账号可访问的文件、登录状态和凭据/)).toBeVisible()
+  const { container } = render(<ExecutionProtectionCard />)
+  // Click as soon as the status first enables the button, before any deferred cleanup.
+  const observer = new MutationObserver(() => {
+    const button = screen.queryByRole('button', { name: '关闭沙盒…' })
+    if (!button) return
+    observer.disconnect()
+    fireEvent.click(button)
+  })
+  observer.observe(container, { childList: true, subtree: true })
+  try {
+    expect(await screen.findByText(/任务可能读取该账号可访问的文件、登录状态和凭据/)).toBeVisible()
+  } finally { observer.disconnect() }
   expect(request).toHaveBeenCalledTimes(1)
   fireEvent.click(screen.getByRole('button', { name: '保持开启（推荐）' }))
   expect(request).toHaveBeenCalledTimes(1)
