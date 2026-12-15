@@ -10,6 +10,7 @@ import scrapling from '../lib/scrapling-runtime.cjs'
 import computerUse from '../lib/computer-use-runtime.cjs'
 import { slimCore } from './slim-core.mjs'
 import { stageWindowsMxcPayload } from './windows-mxc-payload.mjs'
+import { stageMacNativeBinaries } from './macos-guest-source.mjs'
 import { writeCoreRelease, verifyCoreRelease } from '../lib/core-release.mjs'
 import { readExecutionRuntime } from '../lib/execution-runtime.mjs'
 import { readExecutionImages } from '../lib/execution-images.mjs'
@@ -82,7 +83,8 @@ try {
   await copySource(path.join(root, 'scripts'), path.join(output, 'scripts'))
   for (const module of modules) await copySource(path.join(root, module), path.join(output, module), { module: true })
   await copySource(path.join(root, 'crabot-memory'), path.join(output, 'crabot-memory'), { module: true, python: true })
-  await fs.cp(path.join(root, 'crabot-native/build/Release'), path.join(output, 'crabot-native/build/Release'), { recursive: true })
+  if (process.platform === 'darwin') await stageMacNativeBinaries(root, output, 'v' + runtime.manifest.versions.node)
+  else await fs.cp(path.join(root, 'crabot-native/build/Release'), path.join(output, 'crabot-native/build/Release'), { recursive: true })
   if (process.platform === 'win32' && process.arch === 'x64') await stageWindowsMxcPayload(root, output)
   const cuaRelative = path.relative(root, cua.directory).split(path.sep).join('/')
   const resourceFiles = new Set([...Object.keys(runtime.manifest.files), ...Object.keys(JSON.parse(await fs.readFile(path.join(cua.directory, 'ready.json'), 'utf8')).files)
@@ -139,7 +141,8 @@ try {
   }
   await fs.mkdir(path.join(output, 'bin'))
   const nativeCommand = process.platform === 'win32' ? 'crabot.exe' : 'crabot'
-  await fs.copyFile(path.join(root, 'crabot-native/build/Release', nativeCommand), path.join(output, 'bin', nativeCommand))
+  const nativeRoot = process.platform === 'darwin' ? output : root
+  await fs.copyFile(path.join(nativeRoot, 'crabot-native/build/Release', nativeCommand), path.join(output, 'bin', nativeCommand))
   if (process.platform !== 'win32') await fs.chmod(path.join(output, 'bin/crabot'), 0o755)
   const cmd = relative => '@echo off\r\nsetlocal DisableDelayedExpansion\r\n"%~dp0' + relative + 'bin\\crabot.exe" %*\r\nexit /b %errorlevel%\r\n'
   await fs.writeFile(path.join(output, 'bin/crabot.cmd'), cmd('..\\'))

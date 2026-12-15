@@ -5,11 +5,35 @@ import { pipeline } from 'node:stream/promises'
 import { createGzip } from 'node:zlib'
 import path from 'node:path'
 import { verifyCoreRelease } from '../lib/core-release.mjs'
+import build from '../lib/native-build.cjs'
 
 const receiver = ['scripts/execution/macos-user-guest-init.sh', 'scripts/lib/macos_user_guest_activation.py',
   'scripts/lib/macos_user_guest_handoff.py', 'scripts/lib/macos_user_guest_session.py',
   'scripts/lib/crabot-mac-guest-vsock.socket', 'scripts/lib/crabot-mac-guest-vsock@.service']
 const sha = bytes => createHash('sha256').update(bytes).digest('hex')
+
+// Native output can also contain a developer's old disks or guest media.
+// Only the compiler's two receipt sets belong in the shared Core.
+export async function stageMacNativeBinaries(root, output, nodeVersion) {
+  const source = build.standardDirectory(root), target = build.standardDirectory(output)
+  const names = [...build.nativeFiles(), 'native-build.json', 'crabot-user-sandbox-vm', 'macos-user-vm-build.json']
+  build.trustedPaths(root, names.map(name => path.join(source, name)))
+  const signature = build.nativeSignature(root, nodeVersion)
+  const vmSignature = build.macUserSandboxVmSignature(root, signature)
+  await fs.mkdir(path.dirname(target), { recursive: true })
+  await fs.mkdir(target)
+  for (const name of names) {
+    const file = path.join(source, name), stat = await fs.lstat(file)
+    if (!stat.isFile() || stat.nlink !== 1) throw new Error('Invalid Mac native output ' + name)
+    await fs.copyFile(file, path.join(target, name), constants.COPYFILE_EXCL)
+  }
+  build.inspectMacUserSandboxVm(output)
+  const base = JSON.parse(await fs.readFile(path.join(target, 'native-build.json')))
+  const vm = JSON.parse(await fs.readFile(path.join(target, 'macos-user-vm-build.json')))
+  if (base.node !== nodeVersion || vm.signature !== vmSignature || !build.nativeReady(output, target, signature)) {
+    throw new Error('Mac native output does not match the current sources')
+  }
+}
 
 // Fixed newc members only. https://docs.kernel.org/driver-api/early-userspace/buffer-format.html
 function member(ino, name, mode, body = Buffer.alloc(0)) {
