@@ -72,6 +72,22 @@ it('leaves request capacity for management during a burst of turn requests', asy
   expect(take).toHaveBeenCalledTimes(2)
 })
 
+it('keeps room inside the turn budget to finish a grant before using management capacity', async () => {
+  const request = { action: 'request', turn_id: generation } as const
+  const f = fixture({ requestsPerSecond: 8, requestsPerUidSecond: 8 }, undefined, undefined,
+    (_owner, params) => params.action === 'finish' ? { state: 'finished', turn_id: params.turn_id }
+      : { state: 'waiting', turn_id: params.turn_id, retry_after_ms: 1000 })
+  const socket = f.socket()
+  for (let id = 1; id <= 5; id++) {
+    socket.request({ ...base, id, method: 'system_execution_turn', turn: id === 5 ? { ...request, action: 'finish' } : request })
+    await settle()
+  }
+  socket.request({ ...base, id: 6 })
+  await settle()
+  expect(socket.replies().map(r => r.ok ? r.result.turn?.state ?? r.result.state : r.error.code))
+    .toEqual(['waiting', 'waiting', 'waiting', 'CAPACITY_WAIT', 'finished', 'not_ready'])
+})
+
 describe('original setting connection', () => {
   const setting = { installation_id: generation, owner: peer.owner, desired_policy: 'enabled' as const,
     running_policy: 'disabled' as const, settings_revision: 2 }

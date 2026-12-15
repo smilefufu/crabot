@@ -8,6 +8,8 @@ import { assertSystemControlAvailable, assertSystemServiceStartAllowed, ownSyste
 import cliLocation from './cli-location.cjs'
 import hostExecution from './system-host-execution.cjs'
 import createReadinessWait from './execution-readiness.cjs'
+import { isSystemExecutionTurnParams, isSystemExecutionTurnResult } from '../../crabot-shared/dist/system-execution-turn.js'
+import { ExecutionControlError } from '../../crabot-core/dist/execution-control-error.js'
 import { connectExecutionControl } from '../../crabot-core/dist/execution-control-client.js'
 import { readSystemUserPermit, verifyRootDirectory } from './system-user.mjs'
 import { coordinatorIsRunning, coordinatorOwnsPid } from './system-coordinator.mjs'
@@ -81,6 +83,45 @@ async function readManagedSystemExecutionStatus(root, original, { entry, open } 
 export async function assertManagedSystemExecutionReady(root, original, options) {
   const status = await readManagedSystemExecutionStatus(root, original, options)
   if (status.state !== 'ready' || !Array.isArray(status.reason_codes) || status.reason_codes.length !== 0) throw unavailable()
+}
+
+/** The trusted Core already has its original startup owner. The employee frame contains no owner or business input. */
+export async function requestManagedSystemExecutionTurn(root, original, params, current, { entry, open } = {}) {
+  if (!isSystemExecutionTurnParams(params)) throw unavailable('INVALID_REQUEST')
+  const verifyCore = () => {
+    current()
+    if (cliLocation.assertSelectedCli(root)?.scope !== 'system') throw unavailable()
+  }
+  let client
+  try {
+    verifyCore()
+    const bound = entry ?? applySystemUserBinding(ownSystemEntry())
+    const expected = original?.owner
+    if (!expected || Object.keys(expected).sort().join(',') !== 'instance_id,runtime_id'
+      || expected.instance_id !== instance(bound) || typeof expected.runtime_id !== 'string' || !/^[a-f0-9]{64}$/.test(expected.runtime_id)) throw unavailable()
+    const { instance_id, runtime_id } = expected
+    const connectCore = open ?? (options => connectExecutionControl('/run/crabot-execution-control', native.inspectPeerCredentials,
+      { ...limits, ...options }))
+    client = await connectCore({ requestMs: 1000 })
+    verifyCore()
+    let result
+    try { result = await client.call({ method: 'system_execution_turn', turn: params }) }
+    catch (error) {
+      verifyCore()
+      if (params.action === 'request' && error instanceof ExecutionControlError && error.code === 'CAPACITY_WAIT') {
+        return { state: 'waiting', turn_id: params.turn_id, retry_after_ms: 1000 }
+      }
+      throw error
+    }
+    verifyCore()
+    if (!result || Object.keys(result).sort().join(',') !== 'owner,turn' || !result.owner
+      || Object.keys(result.owner).sort().join(',') !== 'instance_id,runtime_id'
+      || result.owner.instance_id !== instance_id || result.owner.runtime_id !== runtime_id
+      || !isSystemExecutionTurnResult(result.turn, params)) throw unavailable()
+    return result.turn
+  } catch (error) {
+    throw unavailable(error instanceof ExecutionControlError && error.code === 'NOT_READY' ? 'NOT_READY' : undefined)
+  } finally { client?.close() }
 }
 
 export async function observeManagedSystemExecutionProtection(root, original, options) {

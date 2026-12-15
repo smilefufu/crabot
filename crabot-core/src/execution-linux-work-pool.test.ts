@@ -68,10 +68,67 @@ function fixture(count = 2) {
       ownership_verified: true, isolation_verified: false, resource_limits_verified: false, resources_reclaimed: true, resource_floor: null })
     return { store, ledger, domains, slots, pool, queue, get, register, stop }
   }
-  return { ...open(), open, owner, account, accounts, verifyAccount, assertCurrent }
+  return { ...open(), open, owner, account, accounts, verifyAccount, assertCurrent, database: path.join(directory, 'execution-state.sqlite') }
 }
 
 describe.skipIf(process.platform === 'win32')('Root work pool through the existing finite fair admission', () => {
+  it('reads complete Work and Auxiliary capacity without changing SQL bytes, slots or commitments', () => {
+    const f = fixture(3), owner = f.owner(), baseline = fixed(1).baseline
+    const before = fs.readFileSync(f.database), snapshot = f.ledger.snapshot()
+    const used = f.ledger.used()
+    f.ledger.setCapacity({ memory_bytes: used.memory_bytes + 2 * baseline.commitment_resources.memory_bytes,
+      pids: used.pids + 2 * baseline.commitment_resources.pids })
+    expect(f.pool.turnCapacity(owner)).toEqual({ available: 2, canStart: true, reusable: false })
+    f.ledger.setCapacity({ memory_bytes: used.memory_bytes + baseline.commitment_resources.memory_bytes - 1, pids: 128 })
+    expect(f.pool.turnCapacity(owner).available).toBe(0)
+    f.ledger.setCapacity({ memory_bytes: 512 * mib, pids: used.pids + baseline.commitment_resources.pids - 1 })
+    expect(f.pool.turnCapacity(owner).available).toBe(0)
+    f.ledger.setCapacity({ memory_bytes: 512 * mib, pids: 128 })
+    f.ledger.setInstanceLimit(owner.instance_id, { memory_bytes: 96 * mib - 1, pids: 128 })
+    expect(f.pool.turnCapacity(owner)).toEqual({ available: 3, canStart: false, reusable: false })
+    f.ledger.setInstanceLimit(owner.instance_id, { memory_bytes: 96 * mib, pids: 17 })
+    expect(f.pool.turnCapacity(owner).canStart).toBe(false)
+    f.ledger.setInstanceLimit(owner.instance_id, { memory_bytes: 96 * mib, pids: 18 })
+    expect(f.pool.turnCapacity(owner).canStart).toBe(true)
+    expect(f.ledger.snapshot()).toEqual(snapshot)
+    expect(f.slots.snapshot().slots).toEqual([])
+    expect(fs.readFileSync(f.database)).toEqual(before)
+  })
+
+  it.each(['stop', 'unknown'] as const)('counts only the ready original MCP for its own current generation and preserves the charge after %s', async reason => {
+    const f = fixture(1), owner = f.owner(), c = await f.get(1, 'mcp-' + uuid(20)), record = f.register(c)
+    f.slots.claim(record)
+    expect(f.pool.turnCapacity(owner)).toMatchObject({ available: 0, reusable: false })
+    const attached = f.domains.attachSandbox(record, 'original-sandbox')
+    const ready = f.domains.acceptReady({ ...attached, state: 'running', creation_settled: true, ownership_verified: true,
+      isolation_verified: true, resource_limits_verified: true, resources_reclaimed: false, resource_floor: null })
+    const charged = f.ledger.used(), before = fs.readFileSync(f.database)
+    expect(f.pool.turnCapacity(owner)).toMatchObject({ available: 0, reusable: true })
+    expect(f.pool.turnCapacity(f.owner(2)).reusable).toBe(false)
+    expect(f.pool.turnCapacity({ ...owner, runtime_id: 'replacement' }).reusable).toBe(false)
+    expect(fs.readFileSync(f.database)).toEqual(before)
+    if (reason === 'stop') f.domains.requestStop(ready)
+    else {
+      f.ledger.markUnknown(c)
+      expect(f.store.read('domain', ready.domain_id)?.state).toBe('ready')
+    }
+    expect(f.pool.turnCapacity(owner)).toMatchObject({ available: 0, reusable: false })
+    expect(f.ledger.used()).toEqual(charged)
+  })
+
+  it('never treats two charged one-shot domains as reusable or grants another position to their owner', async () => {
+    const f = fixture(3)
+    f.ledger.setCapacity({ memory_bytes: 512 * mib, pids: 128 })
+    for (const name of ['builtin-shell-', 'schedule-script-']) {
+      const r = f.register(await f.get(1, name + uuid(1)))
+      f.slots.claim(r)
+      const attached = f.domains.attachSandbox(r, name + 'sandbox')
+      f.domains.acceptReady({ ...attached, state: 'running', creation_settled: true, ownership_verified: true,
+        isolation_verified: true, resource_limits_verified: true, resources_reclaimed: false, resource_floor: null })
+    }
+    expect(f.pool.turnCapacity(f.owner())).toEqual({ available: 1, canStart: false, reusable: false })
+    expect(f.pool.turnCapacity(f.owner(2))).toEqual({ available: 1, canStart: true, reusable: false })
+  })
   it('charges full fixed C and publishes the exact lease/domain together only when the queue grants', async () => {
     const f = fixture(), c = await f.get(1, 'small-profile'), lease = f.ledger.snapshot().leases[0]
     expect(c.resources).toEqual(fixed(1).baseline.commitment_resources)
@@ -113,8 +170,10 @@ describe.skipIf(process.platform === 'win32')('Root work pool through the existi
     f.slots.seal(record, { baseline_id: fixed(1).baseline.baseline_id, lease_id: lease.lease_id, identity: fixed(1).identity,
       limit: fixed(1).baseline.resources, memory_current_bytes: 0 })
     const done = f.stop(record)
+    expect(f.pool.turnCapacity(f.owner(2)).available).toBe(0)
     expect(f.pool.reserve(f.owner(2), 'blocked', { memory_bytes: mib, pids: 1 }).status).toBe('capacity_wait')
     f.slots.complete(done, lease.lease_id)
+    expect(f.pool.turnCapacity(f.owner(2)).available).toBe(1)
     expect(f.pool.reserve(f.owner(2), 'allowed', { memory_bytes: mib, pids: 1 }).status).toBe('reserved')
   })
 

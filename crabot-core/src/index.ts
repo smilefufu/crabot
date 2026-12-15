@@ -9,6 +9,8 @@
 import { spawn, ChildProcess } from 'node:child_process'
 import crypto from 'node:crypto'
 import { parsePersonalExternalWorkerRequest, parsePersonalExternalWorkerResult } from 'crabot-shared/dist/personal-external-worker.js'
+import { isSystemExecutionTurnParams, isSystemExecutionTurnResult,
+  type SystemExecutionTurnParams, type SystemExecutionTurnResult } from 'crabot-shared/dist/system-execution-turn.js'
 import type { UserExternalWorkerControl } from './user-external-worker-control.js'
 import type { AdminManagedCodexApprovalResult, VerifyManagedCodexHumanResult,
   VerifyManagedCodexWorkerResult } from 'crabot-shared/dist/admin-managed-codex-approval.js'
@@ -242,6 +244,7 @@ export interface ModuleManagerOptions {
   confirmOrphanTermination?: (candidate: OrphanTerminationCandidate) => Promise<boolean>
   /** Trusted startup hook; never provided by an RPC or module definition. */
   assertExecutionReady?: () => Promise<void>
+  systemExecutionTurn?: (params: SystemExecutionTurnParams, assertCurrent: () => void) => Promise<SystemExecutionTurnResult>
   allowDevelopmentAdminChat?: boolean
   observeExecutionProtection?: () => Promise<ExecutionProtectionStatus>
   observeUserSandboxProtection?: () => Promise<NonNullable<GetLocalUserSandboxStatusResult>>
@@ -498,6 +501,8 @@ export class ModuleManager {
   private readonly assertExecutionReady?: () => Promise<void>
   private readonly initialModuleStarts = new Map<ModuleId, InitialModuleStart>()
   private readonly initialModuleStartsUsed = new Set<ModuleId>()
+  private readonly systemExecutionTurn?: ModuleManagerOptions['systemExecutionTurn']
+  private systemTurnPending = false
   private readonly allowDevelopmentAdminChat: boolean
   private readonly observeExecutionProtection?: () => Promise<ExecutionProtectionStatus>
   private readonly userSandboxSetting?: UserSandboxSettingChannel
@@ -520,6 +525,7 @@ export class ModuleManager {
     this.config = { ...DEFAULT_CONFIG, ...config }
     this.useIpc = options.transport === 'ipc'
     this.assertExecutionReady = options.assertExecutionReady
+    this.systemExecutionTurn = this.useIpc ? options.systemExecutionTurn : undefined
     this.allowDevelopmentAdminChat = options.allowDevelopmentAdminChat === true
     this.observeExecutionProtection = options.observeExecutionProtection
     this.observeUserSandboxProtection = options.observeUserSandboxProtection
@@ -585,6 +591,7 @@ export class ModuleManager {
     this.registerMethod('verify_execution_ready', this.handleVerifyExecutionReady.bind(this))
     this.registerMethod('admin_user_sandbox_setting', this.handleAdminUserSandboxSetting.bind(this))
     this.registerMethod('get_execution_protection_status', this.handleGetExecutionProtectionStatus.bind(this))
+    this.registerMethod('system_execution_turn', this.handleSystemExecutionTurn.bind(this))
     this.registerMethod('verify_admin_chat_execution_ready', this.handleVerifyAdminChatExecutionReady.bind(this))
     this.registerMethod('managed_desktop', this.handleManagedDesktop.bind(this))
     this.registerMethod('agent_mcp', this.handleAgentMcp.bind(this))
@@ -741,6 +748,9 @@ export class ModuleManager {
     if (call.method === 'agent_user_external_worker' && call.target !== this.config.port) {
       throw new RuntimeRpcError('FORBIDDEN', '个人外部 Worker 只接受原 Agent 到 Core 的直接请求。')
     }
+    if (call.method === 'system_execution_turn' && call.target !== this.config.port) {
+      throw new RuntimeRpcError('FORBIDDEN', 'Current direct Admin to Core IPC is required')
+    }
     if (call.method === 'admin_user_sandbox_setting' && call.target !== this.config.port) {
       throw new RuntimeRpcError('FORBIDDEN', '沙盒设置只接受原 Admin 到 Core 的直接请求。')
     }
@@ -757,7 +767,7 @@ export class ModuleManager {
         ...(runtimeChild && (call.method === 'agent_mcp' || call.method === 'agent_schedule_script' || call.method === 'agent_builtin_shell'
           || call.method === 'agent_builtin_file' || call.method === 'agent_worker_terminal' || call.method === 'get_execution_protection_status'
           || call.method === 'agent_user_external_worker' || call.method === 'agent_managed_codex_session' || call.method === 'admin_managed_codex_approval' || call.method === 'verify_admin_chat_execution_ready'
-          || call.method === 'managed_desktop' || call.method === 'admin_user_sandbox_setting') ? { runtimeChild } : {}),
+          || call.method === 'managed_desktop' || call.method === 'admin_user_sandbox_setting' || call.method === 'system_execution_turn') ? { runtimeChild } : {}),
       })
     }
     const runtime = Array.from(this.modules.values()).find(module => module.port === call.target)
@@ -1017,11 +1027,12 @@ export class ModuleManager {
     return broker.call(state, params, current, workAllowed)
   }
 
-  private desktopRuntime(moduleId: 'admin-web' | 'crabot-agent', child?: ChildProcess) {
+  private protectedChildRuntime(moduleId: 'admin-web' | 'crabot-agent', child: ChildProcess | undefined,
+    denial = 'The original protected desktop runtime is required') {
     const verifyState = this.pinMcpStatusChild(moduleId, moduleId === 'admin-web' ? 'admin' : 'agent', child)
     const original = child && this.childStates.get(child)
     const identity = original?.mcpIdentity
-    const forbidden = () => new RuntimeRpcError('FORBIDDEN', 'The original protected desktop runtime is required')
+    const forbidden = () => new RuntimeRpcError('FORBIDDEN', denial)
     if (!child?.pid || !original || !identity) throw forbidden()
     const pid = child.pid
     const native = require('../../scripts/lib/process-identity.cjs')
@@ -1038,11 +1049,11 @@ export class ModuleManager {
   private async handleManagedDesktop(params: unknown, context?: RpcHandlerContext): Promise<ManagedDesktopResult> {
     const desktop = this.managedDesktopAdmin
     if (!desktop) throw new RuntimeRpcError('NOT_READY', 'Managed desktop protection is unavailable')
-    const admin = this.desktopRuntime('admin-web', context?.runtimeChild)
+    const admin = this.protectedChildRuntime('admin-web', context?.runtimeChild)
     const request = parseManagedDesktopRequest(params)
     if (request.operation !== 'prepare') return desktop.call(request, admin)
     if (!this.assertExecutionReady || this.managementOnly) throw new RuntimeRpcError('NOT_READY', 'Execution protection is unavailable')
-    const agent = this.desktopRuntime('crabot-agent', this.processes.get('crabot-agent'))
+    const agent = this.protectedChildRuntime('crabot-agent', this.processes.get('crabot-agent'))
     this.assertWorkspaceStartAllowed('crabot-agent')
     await this.assertExecutionReady()
     this.assertWorkspaceStartAllowed('crabot-agent')
@@ -1217,6 +1228,45 @@ export class ModuleManager {
         || child.pid !== pid || child.exitCode !== null || child.signalCode !== null || !original || !current
         || !native.sameProcess(original, current)) throw forbidden()
     }
+  }
+
+  private async handleSystemExecutionTurn(params: unknown, context?: RpcHandlerContext): Promise<SystemExecutionTurnResult> {
+    const started = performance.now()
+    const denied = 'Current direct Admin to Core IPC is required'
+    if (!this.systemExecutionTurn) throw new RuntimeRpcError('FORBIDDEN', denied)
+    const child = context?.runtimeChild
+    const admin = this.protectedChildRuntime('admin-web', child, denied)
+    if (!isSystemExecutionTurnParams(params)) throw new RuntimeRpcError('INVALID_PARAMS', 'Invalid execution turn')
+    const turn = Object.freeze({ action: params.action, turn_id: params.turn_id })
+    const assertCurrent = () => {
+      admin.assertCurrent()
+      if (!child?.connected) throw new RuntimeRpcError('FORBIDDEN', denied)
+      if (turn.action === 'request') {
+        if (this.managementOnly) throw new RuntimeRpcError(EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE)
+        this.assertWorkspaceStartAllowed('crabot-agent')
+      }
+    }
+    assertCurrent()
+    const unavailable = () => new RuntimeRpcError('SERVICE_UNAVAILABLE', 'Current execution turn is unavailable')
+    if (this.systemTurnPending) throw unavailable()
+    this.systemTurnPending = true
+    try {
+      let result: SystemExecutionTurnResult
+      try { result = await this.systemExecutionTurn(turn, assertCurrent) }
+      catch (error) {
+        assertCurrent()
+        if ((error as { reason_code?: string })?.reason_code === 'NOT_READY') {
+          throw new RuntimeRpcError(EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE)
+        }
+        throw unavailable()
+      }
+      assertCurrent()
+      if (!isSystemExecutionTurnResult(result, turn)) throw unavailable()
+      if (result.state !== 'ready') return result
+      const remaining = result.valid_for_ms - Math.ceil(performance.now() - started)
+      if (remaining < 1) throw unavailable()
+      return { ...result, valid_for_ms: remaining }
+    } finally { this.systemTurnPending = false }
   }
 
   private async handleVerifyAdminChatExecutionReady(
@@ -5404,10 +5454,13 @@ export class ModuleManager {
       ...(adminRpcPort && moduleId !== 'admin-web' ? { CRABOT_ADMIN_ENDPOINT: `http://localhost:${adminRpcPort}` } : {}),
       ...(moduleId === 'admin-web' ? { CRABOT_ADMIN_STARTUP_MODE: 'core-agent-cutover', CRABOT_ADMIN_CUTOVER_BEARER: (() => { const token = crypto.randomBytes(32).toString('base64url'); (runtime as ModuleRuntime & { _pendingCutover?: { token: string; child: ChildProcess; revoked: boolean } })._pendingCutover = { token, child: undefined as unknown as ChildProcess, revoked: false }; return token })() } : {}),
     }
-    if (moduleId !== 'admin-web') {
-      for (const key of Object.keys(childEnv)) {
-        if (['CRABOT_JWT_SECRET', 'CRABOT_ADMIN_PASSWORD', 'CRABOT_ADMIN_CUTOVER_BEARER'].includes(key.toUpperCase())) delete childEnv[key]
-      }
+    for (const key of Object.keys(childEnv)) {
+      const name = key.toUpperCase()
+      if (name === 'CRABOT_SYSTEM_EXECUTION_TURNS' || (moduleId !== 'admin-web'
+        && ['CRABOT_JWT_SECRET', 'CRABOT_ADMIN_PASSWORD', 'CRABOT_ADMIN_CUTOVER_BEARER'].includes(name))) delete childEnv[key]
+    }
+    if (this.systemExecutionTurn && ipc && moduleId === 'admin-web' && runtime.module_type === 'admin' && !runtime.is_installed) {
+      childEnv.CRABOT_SYSTEM_EXECUTION_TURNS = '1'
     }
     delete childEnv.CRABOT_VOICE_RUNTIME_BEARER
     // Runtime credentials bind only the exact core Agent or voice child.
@@ -5599,6 +5652,7 @@ export class ModuleManager {
       else revoke()
     }
     if ((this.agentMcpBroker && (moduleId === 'crabot-agent' || moduleId === 'admin-web'))
+      || (this.systemExecutionTurn && moduleId === 'admin-web' && runtime.module_type === 'admin' && !runtime.is_installed)
       || ((this.agentWorkerTerminalBroker || this.agentManagedCodexBroker || this.observeUserSandboxProtection) && moduleId === 'crabot-agent')) {
       try {
         const identity = require('../../scripts/lib/process-identity.cjs').inspectProcess(proc.pid)

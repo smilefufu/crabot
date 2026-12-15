@@ -96,10 +96,11 @@ export class ExecutionControlServer {
       const change = 'change' in request ? request.change : undefined
       if (change) setting = new AbortController()
       this.resetRate()
-      // Decline excess turn requests before they consume the room needed for status and cleanup.
+      // Half stays available for management. Reserve part of the turn budget for finishes.
+      const turnShare = request.method === 'system_execution_turn' && request.turn.action === 'request' ? 3 / 8 : 1 / 2
       const turnBusy = request.method === 'system_execution_turn' && (
-        this.requests >= Math.ceil(this.limits.requestsPerSecond / 2) || usage!.requests >= Math.ceil(this.limits.requestsPerUidSecond / 2)
-        || this.active >= Math.ceil(this.limits.inFlight / 2) || usage!.active >= Math.ceil(this.limits.inFlightPerUid / 2))
+        this.requests >= Math.ceil(this.limits.requestsPerSecond * turnShare) || usage!.requests >= Math.ceil(this.limits.requestsPerUidSecond / 2)
+        || this.active >= Math.ceil(this.limits.inFlight * turnShare) || usage!.active >= Math.ceil(this.limits.inFlightPerUid / 2))
       if (turnBusy || ++this.requests>this.limits.requestsPerSecond || ++usage!.requests>this.limits.requestsPerUidSecond
         || this.active>=this.limits.inFlight || usage!.active>=this.limits.inFlightPerUid || active>=this.limits.inFlightPerConnection) {
         send({version:1,id:request.id,ok:false,error:{code:'CAPACITY_WAIT'}}); return

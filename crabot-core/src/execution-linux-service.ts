@@ -52,6 +52,7 @@ import { stageExecutionControlPoolCore } from './execution-control-pool-core-sta
 import { stageExecutionWorkPoolDomain } from './execution-work-pool-domain-state.js'
 import { LinuxExecutionControlPool } from './execution-linux-control-pool.js'
 import { LinuxExecutionWorkPool } from './execution-linux-work-pool.js'
+import { SystemExecutionTurns } from './execution-system-turns.js'
 import { LinuxExecutionWorkCpu } from './execution-linux-work-cpu.js'
 import { LinuxExecutionObjectCapacity } from './execution-linux-object-capacity.js'
 import type { LinuxExecutionManagedCoreDiagnostic } from './execution-managed-core-types.js'
@@ -743,8 +744,9 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       currentPolicy(context)
       try { return d.userOwnerAvailable!(context.uid) === true } catch { return false }
     } : undefined
+    const turns = workPool && !guest && c.deployment_mode !== 'user' ? new SystemExecutionTurns(workPool) : undefined
     const controlServer = new ExecutionControlServer(generation, authority, fd => d.native.inspectPeer(fd),
-      new ExecutionControlDispatch(coordinator, readSetting, saveSetting, ownerAvailable), c.wire.control)
+      new ExecutionControlDispatch(coordinator, readSetting, saveSetting, ownerAvailable, turns?.turn.bind(turns)), c.wire.control)
     const startupServer = new ExecutionStartupServer(generation, startup, fd => {
       const peer = d.native.inspectPeer(fd)
       return guest && peer?.owner !== '0' ? null : peer

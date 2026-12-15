@@ -209,7 +209,7 @@ test('get_agent_config puts bearer only in Authorization on sensitive transport'
 })
 
 test('sensitive local controls never use HTTP or standalone control, and the HTTP listener has no corresponding methods', async () => {
-  const methods = ['admin_user_sandbox_setting', 'verify_user_sandbox_human', 'agent_user_external_worker'] as const
+  const methods = ['admin_user_sandbox_setting', 'verify_user_sandbox_human', 'agent_user_external_worker', 'system_execution_turn'] as const
   let server!: http.Server, requests = 0, calls = 0
   class Probe extends ModuleBase {
     protected async onStart() { for (const method of methods) this.registerMethod(method, () => { calls++; return {} }) }

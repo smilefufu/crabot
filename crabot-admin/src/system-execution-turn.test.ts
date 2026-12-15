@@ -83,13 +83,27 @@ describe('one original Admin execution turn', () => {
     expect(timestamps).toHaveLength(11)
     expect(timestamps[0]).toBeLessThan(250)
     for (let i = 1; i < timestamps.length; i++) {
-      const minimum = Math.min(250 * 2 ** (i - 1), 30_000)
+      const minimum = Math.min(250 * 2 ** (i - 1), 500)
       expect(timestamps[i] - timestamps[i - 1]).toBeGreaterThanOrEqual(minimum)
       expect(timestamps[i] - timestamps[i - 1]).toBeLessThan(minimum + 250)
     }
     await handle.finish()
     expect(await handle.ready).toBe(false)
     expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('honors a long wait but checks promptly once the server moves the owner to the front', async () => {
+    const stamps: number[] = []
+    const turns = new SystemExecutionTurn(async p => {
+      if (p.action === 'finish') return { state: 'finished', turn_id: p.turn_id }
+      stamps.push(performance.now())
+      return { state: 'waiting', turn_id: p.turn_id, retry_after_ms: stamps.length < 5 ? 15_000 : 250 }
+    })
+    const handle = turns.tryStart()!
+    for (let i = 0; i < 6; i++) await vi.advanceTimersToNextTimerAsync()
+    expect(stamps[4] - stamps[0]).toBeGreaterThanOrEqual(60_000)
+    expect(stamps[5] - stamps[4]).toBeLessThan(750)
+    await handle.finish()
   })
 
   it('deducts the original RPC flight time and rechecks expiry after asynchronous authorization', async () => {

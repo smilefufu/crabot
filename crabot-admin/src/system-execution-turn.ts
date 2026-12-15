@@ -15,7 +15,8 @@ export interface SystemExecutionTurnHandle {
 }
 
 const staggerMs = 250
-const maxBackoffMs = 30_000
+// The server paces a full queue. A long local backoff can outlive its waiting entry after one busy reply.
+const maxBackoffMs = 500
 
 /** The caller keeps the original work in its own store and uses bounded sensitive RPCs. */
 export class SystemExecutionTurn {

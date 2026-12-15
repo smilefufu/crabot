@@ -334,6 +334,14 @@ export class ExecutionResourceLedger {
     return { memory_bytes: Number(total.memory_bytes), pids: Number(total.pids) }
   }
 
+  /** Remaining committed-budget headroom. Unknown commitments and occupied baselines stay charged. */
+  remaining(instance_id?: string): ExecutionResourceVector {
+    this.assertMutable()
+    const limit = instance_id === undefined ? this.capacity : this.instanceLimits.get(instance_id)
+    if (!limit) throw new Error('Unregistered resource owner')
+    return available(limit, this.used(instance_id))
+  }
+
   snapshot(): ExecutionResourceLedgerSnapshot {
     return { version: 3, baselines: Array.from(this.baselines.values(), copyBaseline), pool_baselines: Array.from(this.poolBaselines.values(), copyPoolBaseline),
       leases: Array.from(this.leases.values(), copyPoolLease), commitments: Array.from(this.commitments.values(), copyCommitment) }

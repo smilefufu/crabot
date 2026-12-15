@@ -172,6 +172,7 @@ const SENSITIVE_RPC_METHODS = new Set<SensitiveRpcMethod>([
 
 function isDirectChildIpcMethod(method: string): boolean {
   return method === 'admin_user_sandbox_setting' || method === 'verify_user_sandbox_human' || method === 'agent_user_external_worker'
+    || method === 'system_execution_turn'
 }
 
 export function isSensitiveRpcCall(method: string, params: unknown): boolean {
@@ -305,6 +306,7 @@ export class RpcClient {
     const peer = standalone ? undefined : getProcessRpcPeer()
     if (!peer && isDirectChildIpcMethod(method)) {
       if (method === 'agent_user_external_worker') throw new RpcError('FORBIDDEN', '个人外部 Worker 只接受原 Agent 到 Core 的直接连接。')
+      if (method === 'system_execution_turn') throw new RpcError('FORBIDDEN', '执行机会只接受原 Admin 到 Core 的直接连接。')
       throw new RpcError('FORBIDDEN', '沙盒设置只接受当前 Admin 与 Core 之间的直接连接。')
     }
     if (peer || standalone) {
