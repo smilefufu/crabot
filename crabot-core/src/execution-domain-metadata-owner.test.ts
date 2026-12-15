@@ -6,6 +6,7 @@ import { ExecutionPlatformState } from './execution-platform-state.js'
 import { SqliteExecutionResourceLedger } from './sqlite-execution-resource-ledger.js'
 import { SqliteExecutionDomainRegistry } from './sqlite-execution-domain-registry.js'
 import { ExecutionDomainMetadataOwner } from './execution-domain-metadata-owner.js'
+import { PrivateExecutionJournal } from './private-execution-journal.js'
 import type { ExecutionControlContext } from './execution-control-dispatch.js'
 import type { ExecutionDomainRecord } from './execution-domain-types.js'
 
@@ -92,6 +93,30 @@ describe.skipIf(process.platform==='win32')('Root metadata owner with real SQLit
       await expect(owner.retire(f.context,original.domain_id)).rejects.toThrow()
       expect(f.store.read('domain',original.domain_id)).toEqual(original);expect(fs.readdirSync(f.gc)).toEqual([])
       expect(f.backend.forgetRetired).not.toHaveBeenCalled()
+    }
+  })
+
+  it('resumes a saved intent before the first file removal exactly once while a sibling remains charged',async()=>{
+    const f=fixture(),original=f.stop(f.ready()),sibling=f.ready(id(1),'brother')
+    const before=f.ledger.snapshot(),owner=f.open()
+    vi.spyOn(PrivateExecutionJournal.prototype,'confirmDurable').mockImplementationOnce(()=>{throw Error('cut before first removal')})
+    await expect(owner.retire(f.context,original.domain_id)).rejects.toThrow('cut before first removal')
+    expect(owner.pending(id(0))).toEqual([original])
+    expect(fs.readdirSync(f.plans)).toHaveLength(3)
+    expect(f.store.read('domain',original.domain_id)).toEqual(original)
+    expect(f.backend.forgetRetired).not.toHaveBeenCalled()
+
+    for(let i=0;i<2;i++){
+      f.reloadDomains()
+      await f.open().beforeCreate(id(0))
+      expect(f.store.read('domain',original.domain_id)).toBeNull()
+      expect(f.store.read('domain',sibling.domain_id)).toEqual(sibling)
+      expect(f.ledger.snapshot()).toEqual(before)
+      expect(f.backend.qualifyRetirement).toHaveBeenCalledOnce()
+      expect(f.backend.forgetRetired).toHaveBeenCalledOnce()
+      expect(f.backend.forgetRetired).toHaveBeenCalledWith(original)
+      expect(fs.readdirSync(f.plans)).toEqual([])
+      expect(fs.readdirSync(f.gc)).toEqual([])
     }
   })
 
