@@ -1,5 +1,10 @@
 # Crabot 项目进度
 
+### 通用 Channel Onboarding 协议与近期通道修复（2026-12-14 至 12-15，PR #303 已合并）
+
+- PR [#303](https://github.com/smilefufu/crabot/pull/303)（merge `ad72a86f`，`@claude` Approve 后自动合并）：依据 `crabot-docs` `702dd71`（Spec `2026-12-15-generic-channel-onboarding-design.md`、`crabot-module-spec v0.2.1`、`base-protocol v0.2.19`、`protocol-admin v0.5.25`），升级 `onboarding_methods[].params_schema` 前后端渲染/校验与 `finishResult.authorized_identity` 通用自动认主及 fail-closed 冲突保护，移除 `crabot-admin` 飞书硬编码并迁移主仓 `crabot-channel-feishu`（已升版至 `0.1.4` 打包就绪，待发布 npm/npmmirror）。
+- 同步收口前序渠道修复：进页自动刷新官方目录与查更横幅（`8b002fb8`）、`CordisChannelHost` shutdown 退出与停机超时对齐（`eb9e97b4`）、直接回复/引用 Crabot 跳过 `group_attention` 120s 延迟（`0092f143`、`protocol-agent-v3` v3.23.24）。
+
 ### 官方签名 Channel Registry 与通用渠道接入（2026-12-13，PR #300，已合并）
 
 - Spec `crabot-docs/superpowers/specs/2026-12-13-official-channel-registry-design.md`、协议 `protocol-admin.md` **v0.5.22**（§3.11）与 `protocol-channel.md` **v0.1.11**（`crabot-docs` `77c3203`）；合并 commit `26680457`（`@claude` Approve 后自动合并）。
