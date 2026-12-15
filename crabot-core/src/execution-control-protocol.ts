@@ -1,4 +1,4 @@
-import { isExecutionTaskWorkspaceBinding } from 'crabot-shared'
+import { isExecutionTaskWorkspaceBinding } from 'crabot-shared/dist/agent-builtin-shell.js'
 import { isManagedProviderHostname } from 'crabot-shared/dist/agent-worker-terminal.js'
 import { MANAGED_CODEX_EXECUTION_PREFIX, managedCodexWorkerPrefix } from 'crabot-shared/dist/agent-managed-codex-session.js'
 import { isManagedCodexId } from 'crabot-shared/dist/managed-codex-session.js'
