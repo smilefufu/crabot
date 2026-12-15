@@ -3,7 +3,7 @@
  */
 
 import type { LLMAdapter, LLMAdapterConfig, LLMStreamParams } from './llm-adapter-types.js'
-import { isToolResultMessage, extractText, buildImageUrl, readSSELines, mergeConsecutiveUserMessages, capToolResultForLLM, thinkingEffortValue } from './llm-adapter-types.js'
+import { OpenAIRequestError, isToolResultMessage, extractText, buildImageUrl, readSSELines, mergeConsecutiveUserMessages, capToolResultForLLM, thinkingEffortValue } from './llm-adapter-types.js'
 import type { EngineMessage, ToolDefinition, StreamChunk, ContentBlock, LLMTokenUsage } from './types.js'
 import { HttpResponseError, StreamProtocolError, parseRetryAfterMs } from './retry-utils.js'
 
@@ -11,6 +11,7 @@ const MAX_DIAGNOSTIC_EVENTS = 256
 const MAX_DIAGNOSTIC_BYTES = 256 * 1024
 import { withStreamTimeout } from './stream-timeout.js'
 import { fetchLlm } from './llm-fetch.js'
+import { OpenAIResponsesAdapter } from './openai-responses-adapter.js'
 import { buildPromptCacheKey } from './prompt-cache-key.js'
 
 // --- OpenAI Message Types ---
@@ -249,6 +250,10 @@ export class OpenAIAdapter implements LLMAdapter {
   }
 
   async *stream(params: LLMStreamParams): AsyncGenerator<StreamChunk> {
+    if (this.format === 'openai' && params.responsesToolCompat) {
+      yield* new OpenAIResponsesAdapter(this.config).stream(params)
+      return
+    }
     // 只加 TTFB/空闲超时；重试统一由 callNonStreaming 单层处理（含配置热切换唤醒）。
     yield* withStreamTimeout((signal) => this.streamOnce({ ...params, signal }), params.signal)
   }
@@ -291,7 +296,8 @@ export class OpenAIAdapter implements LLMAdapter {
     if (!response.ok) {
       const errorText = await response.text()
       const retryAfter = parseRetryAfterMs(response.headers.get('retry-after'))
-      throw new HttpResponseError(response.status, errorText, 'openai-adapter', retryAfter)
+      const RequestError = this.format === 'openai' ? OpenAIRequestError : HttpResponseError
+      throw new RequestError(response.status, errorText, 'openai-adapter', retryAfter)
     }
 
     if (!response.body) {
