@@ -2142,6 +2142,30 @@ export interface GetChatHistoryResult {
 // ============================================================================
 
 /**
+ * Onboarding 参数 JSON Schema 属性（crabot-module-spec §3.2 / protocol-admin §3.11）
+ */
+export interface ChannelOnboardingParamProperty {
+  type: 'string' | 'boolean' | 'number' | 'integer'
+  title?: string
+  description?: string
+  default?: string | boolean | number
+  enum?: (string | number)[]
+  enum_titles?: string[]
+  format?: 'password' | 'uri' | 'email' | string
+  readOnly?: boolean
+  'x-ui-hidden'?: boolean
+}
+
+/**
+ * Onboarding 参数 JSON Schema（crabot-module-spec §3.2 / protocol-admin §3.11）
+ */
+export interface ChannelOnboardingParamsSchema {
+  type: string
+  required?: string[]
+  properties?: Record<string, ChannelOnboardingParamProperty>
+}
+
+/**
  * Channel 模块声明的交互式配置入口（base-protocol §10）
  */
 export interface ChannelOnboardingMethod {
@@ -2155,6 +2179,8 @@ export interface ChannelOnboardingMethod {
   type: 'device_code' | 'redirect' | 'pending' | 'challenge_code'
   /** handler 文件，相对模块根目录；导出 createOnboarder() 工厂 */
   handler: string
+  /** 可选：启动 onboarding 前由 Admin 渲染与校验的参数 Schema */
+  params_schema?: ChannelOnboardingParamsSchema
 }
 
 /**

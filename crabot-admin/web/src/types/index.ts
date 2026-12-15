@@ -293,6 +293,7 @@ export interface ChannelOnboardingMethod {
   description?: string
   type: 'device_code' | 'redirect' | 'pending' | 'challenge_code'
   handler: string
+  params_schema?: JsonSchema
 }
 
 export interface ChannelPluginCatalogEntry {
