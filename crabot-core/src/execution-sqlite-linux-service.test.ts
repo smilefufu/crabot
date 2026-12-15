@@ -3,7 +3,9 @@ import os from 'node:os'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createLinuxExecutionServices } from './execution-linux-service.js'
+import { createLinuxExecutionServices, createMacUserGuestExecutionServices } from './execution-linux-service.js'
+import { installedExecutionInstancePlan, installedExecutionInstanceParents, recoverInstalledExecutionCatalog } from './execution-installed-catalog.js'
+import type { LinuxExecutionInstalledProfile } from './execution-installed-profile.js'
 import { executionAccountBinding } from './execution-account-binding.js'
 import { ExecutionPlatformState } from './execution-platform-state.js'
 import type { ExecutionPlatformStoreLimits } from './execution-platform-state-types.js'
@@ -17,6 +19,13 @@ const captured = vi.hoisted(() => ({ startup: null as ExecutionStartupControl | 
   personalExit: vi.fn(), qualifyRetirement: vi.fn(),
   store: null as ExecutionPlatformState | null, inventory: null as ConstructorParameters<typeof LinuxExecutionResources>[1] | null,
   prepare: vi.fn(), stageControl: vi.fn(() => () => {}), clientClose: vi.fn(), constructBackend: vi.fn(), recovery: vi.fn(), recover: vi.fn() }))
+const guest = vi.hoisted(() => ({
+  ingress: vi.fn(), inspectParent: vi.fn(), observeWorkspace: vi.fn(), ordinary: vi.fn(), work: vi.fn(), attach: vi.fn(),
+}))
+vi.mock('./macos-user-guest-ingress.js', () => ({ startMacUserGuestIngress: guest.ingress }))
+vi.mock('./macos-user-guest-ordinary.js', () => ({ launchMacGuestOrdinary: guest.ordinary }))
+vi.mock('./macos-user-guest-work-authority.js', () => ({ inspectMacGuestControlParent: guest.inspectParent, listenMacUserGuestWork: guest.work }))
+vi.mock('./execution-linux-workspace-anchor.js', () => ({ observeLinuxExecutionWorkspaceAnchor: guest.observeWorkspace }))
 vi.mock('./execution-prior-boot-recovery.js', () => ({ ExecutionPriorBootInstanceRecovery: class {
   constructor(...args: unknown[]) { captured.recovery(...args) }
   recover = captured.recover
@@ -61,11 +70,11 @@ afterEach(() => {
   vi.restoreAllMocks();vi.clearAllMocks();captured.constructBackend.mockReset();captured.clientClose.mockReset()
   for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
 })
-function fixture(personal = false) {
+function fixture(personal = false, registered = [62001, 62002]) {
   const state = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'crabot-sqlite-service-')))
   directories.push(state);fs.chmodSync(state, 0o700)
   const boot_id = 'b0000000-0000-4000-8000-000000000001', budget = { memory_bytes: 134217728, pids: 32 }
-  const accounts = [62001, 62002].map((uid, i) => ({ uid, gid: uid, user: 'fixture-' + i, home: '/home/fixture-' + i,
+  const accounts = registered.map((uid, i) => ({ uid, gid: uid, user: 'fixture-' + i, home: '/home/fixture-' + i,
     data_dir: '/home/fixture-' + i + '/.crabot/data' + (personal ? '' : '-' + (i + 1) * 100), port_offset: personal ? 0 : (i + 1) * 100,
     ...(personal ? { registration_binding: String(i + 1).repeat(64) } : {}), enabled: true, autostart: false }))
   const controls = accounts.map((account, i) => ({ account, baseline_id: 'a0000000-0000-4000-8000-00000000000' + (i + 1),
@@ -116,6 +125,197 @@ function fixture(personal = false) {
     { version: 1, generation: 'c0000000-0000-4000-8000-000000000001', id: 1, method: 'prepare_instance', uid })
   return { state, configuration, controls, records, checkPolicy, assertOwner, dependencies, accounts, peer, open, get, status, prepare }
 }
+
+function freshGuest() {
+  const f = fixture(true, []), uid = 62003
+  const account = { uid, gid: uid, user: 'guest', home: '/home/guest', data_dir: '/home/guest/.crabot/data',
+    port_offset: 0, registration_binding: 'c'.repeat(64), enabled: true, autostart: false }
+  f.accounts.push(account)
+  f.configuration.programs.node = process.execPath
+  const selected = { core_budget: { memory_bytes: 134217728, pids: 32, nano_cpus: 500000000 },
+    work_baseline: { memory_bytes: 67108864, pids: 16 }, work_slots_per_instance: 2,
+    work_parent: { memory_bytes: 536870912, pids: 128, nano_cpus: 500000000 }, core_wait_ms: 10 } as LinuxExecutionInstalledProfile
+  const plan = installedExecutionInstancePlan(account, selected), parents = installedExecutionInstanceParents(plan, selected)
+  const identity = (n: number) => ({ boot_id: f.configuration.boot_id, cgroup_inode: String(100 + n), invocation_id: String(n).repeat(32) })
+  const prepared = { control: { baseline_id: plan.control_baseline_id, instance_id: plan.instance_id, uid, parent: parents.control, identity: identity(1) },
+    work_slots: parents.slots.map((parent, i) => ({ baseline_id: plan.baselines[i + 1].baseline_id, instance_id: plan.instance_id,
+      lease: null, parent, identity: identity(i + 2) })) }
+  const nativePrepare = vi.fn(async () => structuredClone(prepared))
+  f.dependencies.qualifyInstallation = async () => true
+  f.dependencies.provisioning = { resolve: () => structuredClone(plan), prepare: nativePrepare, observe: async () => structuredClone(prepared) }
+  let connect!: (boot: string) => void, disconnect!: () => void
+  guest.ingress.mockImplementation(() => {
+    let reject!: (error: Error) => void
+    const connection = new Promise((resolve, fail) => {
+      reject = fail
+      connect = boot => resolve({ guestBoot: boot })
+    })
+    disconnect = () => reject(new Error('fixture host disconnected'))
+    return { connection, close: async () => reject(new Error('fixture connection closed')) }
+  })
+  guest.observeWorkspace.mockReturnValue(true)
+  guest.inspectParent.mockReturnValue(true)
+  guest.ordinary.mockImplementation(async (_python, _control, _connection, check) => {
+    check(0)
+    return { role: {}, close: async () => {}, attach: guest.attach }
+  })
+  guest.work.mockResolvedValue({ close: async () => {} })
+  const openGuest = async (generation = 'c0000000-0000-4000-8000-000000000001') => {
+    const db = new ExecutionPlatformState(f.state, profile, f.assertOwner)
+    let catalog
+    try { catalog = recoverInstalledExecutionCatalog(db, f.accounts, selected, f.configuration.boot_id) } finally { db.close() }
+    const configuration = { ...f.configuration, controls: catalog.controls, baselines: catalog.baselines,
+      instance_limits: catalog.instance_limits, work_slots: catalog.work_slots,
+      resources: { ...f.configuration.resources, inventory: { ...f.configuration.resources.inventory, account: (id: string) => catalog.resources.get(id) } } }
+    return createMacUserGuestExecutionServices(configuration, f.dependencies, generation,
+      f.assertOwner, '/fixture/python', '/fixture/release')
+  }
+  return { ...f, uid, account, plan, prepared, nativePrepare, openGuest, connect: (boot = f.configuration.boot_id) => connect(boot),
+    disconnect: () => disconnect() }
+}
+
+describe.skipIf(process.platform === 'win32')('Mac private guest first control publication in the original SQLite service', () => {
+  it('accepts once after cold preparation, using the published workspace and charged parent, and waits for the host handshake', async () => {
+    const f = freshGuest(), graph = await f.openGuest()
+    try {
+      expect(guest.ingress).not.toHaveBeenCalled()
+      await expect(f.prepare(f.uid)).resolves.toEqual({ uid: f.uid, instance_id: f.plan.instance_id, prepared: true })
+      expect(captured.store!.list('control_slot')).toEqual([f.prepared.control])
+      expect(captured.store!.list('work_slot')).toHaveLength(2)
+      expect(guest.ingress).toHaveBeenCalledOnce()
+      expect(guest.observeWorkspace).toHaveBeenCalledWith({ source: f.account.data_dir + '/workspaces/default',
+        target: '/run/crabot-execution-workspaces/' + f.plan.instance_id, uid: f.uid, gid: f.uid }, expect.any(Function))
+      expect(guest.inspectParent).toHaveBeenCalledWith(f.prepared.control.parent, f.prepared.control.identity, 0)
+      await f.prepare(f.uid)
+      expect(guest.ingress).toHaveBeenCalledOnce()
+      expect(guest.ordinary).not.toHaveBeenCalled()
+      expect(guest.work).not.toHaveBeenCalled()
+      f.connect()
+      await vi.waitFor(() => expect(guest.attach).toHaveBeenCalledOnce())
+    } finally { await graph.close() }
+    const generation = 'd0000000-0000-4000-8000-000000000002', next = await f.openGuest(generation)
+    try {
+      expect(guest.ingress).toHaveBeenCalledTimes(2)
+      await captured.startup!.call({ uid: 0, instance_id: null, peer: f.peer, isCurrent: () => true },
+        { version: 1, generation, id: 1, method: 'prepare_instance', uid: f.uid })
+      expect(guest.ingress).toHaveBeenCalledTimes(2)
+    } finally { await next.close() }
+  })
+
+  it.each(['account', 'extra_sql_slot', 'extra_sql_provision', 'workspace', 'control_parent'] as const)('refuses %s before opening a connection and retains the prepared row', async wrong => {
+    const f = freshGuest(), graph = await f.openGuest()
+    try {
+      if (wrong === 'account') f.accounts.push({ ...f.account, uid: f.uid + 1, gid: f.uid + 1 })
+      if (wrong === 'extra_sql_slot') {
+        const other = { ...f.prepared.control, baseline_id: 'a0000000-0000-4000-8000-000000000009', uid: f.uid + 1, instance_id: 'e'.repeat(64) }
+        captured.store!.commit([{ kind: 'control_slot', key: other.baseline_id, before: null, after: other }])
+      }
+      if (wrong === 'extra_sql_provision') {
+        const other = { version: 1 as const, uid: f.uid + 1, instance_id: 'e'.repeat(64), operation_id: 'a0000000-0000-4000-8000-000000000009',
+          phase: 'unknown' as const, profile_sha256: f.plan.profile_sha256, binding_sha256: 'f'.repeat(64) }
+        captured.store!.commit([{ kind: 'provision', key: other.instance_id, before: null, after: other }])
+      }
+      if (wrong === 'workspace') guest.observeWorkspace.mockReturnValue(false)
+      if (wrong === 'control_parent') guest.inspectParent.mockReturnValue(false)
+      await expect(f.prepare(f.uid)).resolves.toMatchObject({ prepared: true })
+      expect(captured.store!.read('provision', f.plan.instance_id)?.phase).toBe('prepared')
+      expect(guest.ingress).not.toHaveBeenCalled()
+      expect(guest.work).not.toHaveBeenCalled()
+    } finally { await graph.close() }
+  })
+
+  it('does not open after failed provisioning', async () => {
+    const f = freshGuest(), graph = await f.openGuest()
+    try {
+      f.nativePrepare.mockRejectedValueOnce(new Error('uncertain OS preparation'))
+      await expect(f.prepare(f.uid)).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' })
+      expect(captured.store!.read('provision', f.plan.instance_id)?.phase).toBe('unknown')
+      expect(guest.ingress).not.toHaveBeenCalled()
+    } finally { await graph.close() }
+  })
+
+  it('keeps ordinary Linux personal provisioning independent of the Mac ingress', async () => {
+    const linux = freshGuest(), personal = await linux.open()
+    try {
+      await expect(linux.prepare(linux.uid)).resolves.toMatchObject({ prepared: true })
+      expect(guest.ingress).not.toHaveBeenCalled()
+    } finally { await personal.close() }
+  })
+
+  it.each(['throw', 'disconnect', 'bad_boot', 'registration_changed', 'stop_after_prepare'] as const)('keeps the original reservation and opens no second receiver after %s', async wrong => {
+    const f = freshGuest(), graph = await f.openGuest()
+    try {
+      if (wrong === 'throw') guest.ingress.mockImplementationOnce(() => { throw new Error('original receiver unavailable') })
+      await expect(f.prepare(f.uid)).resolves.toMatchObject({ prepared: true })
+      expect(guest.ingress).toHaveBeenCalledOnce()
+      if (wrong === 'disconnect') f.disconnect()
+      if (wrong === 'bad_boot') f.connect('b0000000-0000-4000-8000-000000000009')
+      if (wrong === 'registration_changed') {
+        f.accounts[0] = { ...f.account, registration_binding: 'd'.repeat(64) }
+        f.connect()
+      }
+      if (wrong === 'stop_after_prepare') { graph.suspendAdmission(); f.connect() }
+      await new Promise(resolve => setImmediate(resolve))
+      if (wrong === 'registration_changed') await expect(f.prepare(f.uid)).rejects.toThrow()
+      else if (wrong !== 'stop_after_prepare') await f.prepare(f.uid)
+      expect(guest.ingress).toHaveBeenCalledOnce()
+      expect(guest.ordinary).not.toHaveBeenCalled()
+      expect(guest.work).not.toHaveBeenCalled()
+      expect(captured.store!.read('provision', f.plan.instance_id)?.phase).toBe('prepared')
+      expect(captured.store!.list('baseline')).toHaveLength(3)
+    } finally { await graph.close() }
+  })
+
+  it('rejects an ordinary caller and a competing preparation while the original Root holds its single prepare', async () => {
+    const f = freshGuest(), graph = await f.openGuest()
+    let finish!: () => void
+    f.nativePrepare.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(f.prepared) }))
+    try {
+      await expect(captured.startup!.call({ uid: f.uid, instance_id: f.plan.instance_id,
+        peer: { ...f.peer, owner: String(f.uid) }, isCurrent: () => true },
+        { version: 1, generation: 'c0000000-0000-4000-8000-000000000001', id: 1, method: 'prepare_instance', uid: f.uid }))
+        .rejects.toMatchObject({ code: 'UNAUTHORIZED' })
+      const pending = f.prepare(f.uid)
+      await vi.waitFor(() => expect(f.nativePrepare).toHaveBeenCalledOnce())
+      await expect(f.prepare(f.uid)).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' })
+      expect(guest.ingress).not.toHaveBeenCalled()
+      finish()
+      await expect(pending).resolves.toMatchObject({ prepared: true })
+      expect(guest.ingress).toHaveBeenCalledOnce()
+    } finally { await graph.close() }
+  })
+
+  it('closes a late work listener without attaching it after suspension', async () => {
+    const f = freshGuest(), graph = await f.openGuest(), close = vi.fn(async () => {})
+    let finish!: () => void
+    guest.work.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ close }) }))
+    try {
+      await f.prepare(f.uid)
+      f.connect()
+      await vi.waitFor(() => expect(guest.work).toHaveBeenCalledOnce())
+      graph.suspendAdmission()
+      finish()
+      await vi.waitFor(() => expect(close).toHaveBeenCalledOnce())
+      expect(guest.attach).not.toHaveBeenCalled()
+      expect(captured.store!.read('provision', f.plan.instance_id)?.phase).toBe('prepared')
+    } finally { await graph.close() }
+  })
+
+  it('ignores a late native completion after the original service suspends admission', async () => {
+    const f = freshGuest(), graph = await f.openGuest()
+    let finish!: () => void
+    f.nativePrepare.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(f.prepared) }))
+    try {
+      const pending = f.prepare(f.uid)
+      await vi.waitFor(() => expect(f.nativePrepare).toHaveBeenCalledOnce())
+      graph.suspendAdmission()
+      finish()
+      await expect(pending).rejects.toThrow()
+      expect(guest.ingress).not.toHaveBeenCalled()
+      expect(captured.store!.read('provision', f.plan.instance_id)?.phase).toBe('unknown')
+    } finally { await graph.close() }
+  })
+})
 
 async function personalHistory(blockDirectory = false) {
   const f = fixture(true)

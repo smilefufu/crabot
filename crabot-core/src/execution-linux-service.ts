@@ -357,9 +357,10 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       try { store?.assertAvailable();return true } catch { assertOwner();return false }
     }
     const provisionedAccounts = new Map<string, LinuxExecutionAccount | LinuxExecutionWorkspaceAccount>()
+    const resourceAccount = (id: string) => provisionedAccounts.get(id) ?? c.resources.inventory.account(id)
     platform = new ExecutionOpenSandboxClient(c.platform)
     const resources = new LinuxExecutionResources(c.resources.installation, {
-      account: id => provisionedAccounts.get(id) ?? c.resources.inventory.account(id),
+      account: resourceAccount,
       profile: id => c.resources.inventory.profile(id),
     }, platform, d.native, slots, supervisor, workPool, workCpu ? { apply: balanceWorkCpu } : undefined)
     const captureServer = (): OpenSandboxCreationBinding => {
@@ -696,7 +697,14 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
         ? () => require('../../scripts/lib/linux-user-preparation-owner.mjs').acquireLinuxUserPreparationOwner() : undefined,
       retireMetadata,
       prepareInstance: poolAccountProvisioner ? (uid, current) => poolAccountProvisioner.prepare(uid, current)
-        : provisioner ? (uid, current) => provisioner.prepare(uid, current) : undefined,
+        : provisioner ? (uid, current) => {
+          const prepared = provisioner.prepare(uid, current)
+          if (!guest || c.controls.length) return prepared
+          return prepared.then(result => {
+            startGuestIngress(uid, result.instance_id, current)
+            return result
+          })
+        } : undefined,
       recoverInstance: poolRecovery ? (uid, current) => poolRecovery.recover(uid, current)
         : recovery ? (uid, current) => recovery.recover(uid, current) : undefined,
       assertAvailable: async (peer, uid, method) => {
@@ -777,32 +785,52 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
     const suspendAdmission = () => {
       assertOwner();admissionSuspended = true;coordinator.suspendAdmission();startup.suspendStarts()
     }
-    if (guest && c.controls.length === 1) {
-      const control = c.controls[0], id = control.instance_id
-      const service = startMacUserGuestIngress(guest.root,assertOwner)
-      ingress = service
-      guestPreparation = service.connection.then(async connection => {
-        if (admissionSuspended || connection.guestBoot !== c.boot_id) throw new ExecutionControlError('NOT_READY')
+    function startGuestIngress(uid: number, id: string, current: () => void) {
+      if (!guest || guestPreparation || admissionSuspended) return
+      // Keep the one attempt for this Root even when revalidation or the connection fails.
+      guestPreparation = Promise.resolve().then(async () => {
+        current()
+        const control = bindings.get(uid)
+        if (!control || control.instance_id !== id) throw new ExecutionControlError('NOT_READY')
+        const ready = () => {
+          if (admissionSuspended || bindings.size !== 1 || bindings.get(uid) !== control) throw new ExecutionControlError('NOT_READY')
+          assertControlProtection();store!.assertAvailable()
+        }
         const role = { uid:control.account.uid, gid:control.account.gid, dataDir:control.account.data_dir,
-          guestBoot:connection.guestBoot, limits:control.launch.limits }
+          guestBoot:c.boot_id, limits:control.launch.limits }
         const source = macGuestRegisteredControl(control,role,{
-          current: () => { assertControlProtection();store!.assertAvailable() }, accounts, verify:verifyAccount,
-          slot: () => store!.read('control_slot',control.baseline_id), baseline: () => ledger.getBaseline(control.baseline_id),
-          provision: () => store!.read('provision',id), core: () => store!.read('core',control.baseline_id),
-          workspace: () => c.resources.inventory.account(id)?.workspaces.get('default'),
+          current:ready, accounts, verify:verifyAccount,
+          slot: () => {
+            const slots = store!.list('control_slot')
+            return slots.length === 1 ? slots[0] : null
+          },
+          baseline: () => ledger.getBaseline(control.baseline_id),
+          provision: () => {
+            const rows = store!.list('provision')
+            return rows.length === 1 ? rows[0] : null
+          },
+          core: () => store!.read('core',control.baseline_id),
+          workspace: () => resourceAccount(id)?.workspaces.get('default'),
           observeWorkspace:observeLinuxExecutionWorkspaceAnchor, inspectParent:inspectMacGuestControlParent,
         },0)
+        const service = startMacUserGuestIngress(guest.root,assertOwner)
+        ingress = service
+        const connection = await service.connection
+        if (connection.guestBoot !== c.boot_id) throw new ExecutionControlError('NOT_READY')
+        source.requireCurrent(0)
         ordinary = await launchMacGuestOrdinary(guest.python,control,connection,source.requireCurrent,assertOwner)
-        if (admissionSuspended) throw new ExecutionControlError('NOT_READY')
+        ready()
         guestWork = await listenMacUserGuestWork(ordinary.role,coordinator,c.wire.control,source.group)
+        source.requireCurrent(1)
         ordinary.attach()
       }).catch(async error => {
         guestFailure = error
-        try { await service.close(); await guestWork?.close(); await ordinary?.close() }
+        try { await ingress?.close(); await guestWork?.close(); await ordinary?.close() }
         catch { guestFailure = new ExecutionControlError('OUTCOME_UNKNOWN') }
         if (!admissionSuspended) console.error('[crabot-execution] mac_guest_work_unavailable：原客体连接、普通服务或控制额度未核实。请保留原盘，在管理后台查看故障并显式重试。')
       })
     }
+    if (guest && c.controls.length === 1) startGuestIngress(c.controls[0].account.uid, c.controls[0].instance_id, assertOwner)
     return { control: controlServer, startup: startupServer,
       startBootInstances: (invocationId: string) => bootStarts ??= guest ? Promise.resolve() : runBootStarts(invocationId),
       suspendAdmission,
