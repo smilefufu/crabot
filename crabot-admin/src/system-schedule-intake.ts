@@ -57,6 +57,12 @@ export function sameSchedulePlan(a: Schedule, b: Schedule): boolean {
   return samePlan(storedPlan(a), storedPlan(b))
 }
 
+// Only for retiring an acknowledged occurrence. Dispatch still needs the exact original plan.
+function sameAcknowledgedSource(current: Schedule, original: Schedule): boolean {
+  const { name, description, trigger, task_template, script } = original
+  return sameSchedulePlan({ ...current, name, description, trigger, task_template, script }, original)
+}
+
 function reflects(current: Schedule, applied: Schedule) {
   const observed = storedPlan(current)
   return isDeepStrictEqual(observed, storedPlan(applied))
@@ -300,7 +306,9 @@ export class SystemScheduleIntake {
         if (plan && !reflects(plan, item.applied)) {
           const counted = plan.created_at === item.schedule.created_at
             && plan.execution_count >= item.applied.execution_count && Date.parse(plan.last_triggered_at ?? '') >= item.admitted_at
-          if (!counted || (item.phase !== 'cancelled' && !sameSchedulePlan(plan, item.schedule))) continue
+          if (!counted) continue
+          if (item.phase === 'accepted' && !sameAcknowledgedSource(plan, item.schedule)) continue
+          if (item.phase === 'expired' && !sameSchedulePlan(plan, item.schedule)) continue
         }
         if (remove.run(row.trigger_id, item.phase).changes !== 1) throw new Error('无法核实定时记录已回收。')
         retired++

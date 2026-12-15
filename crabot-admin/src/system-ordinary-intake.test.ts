@@ -159,6 +159,25 @@ describe.skipIf(!process.getuid)('real Admin automatic schedule admission on a m
     expect(control).not.toHaveBeenCalled()
   })
 
+  it('recovers the only intake position after a confirmed plan is renamed without replaying it', async () => {
+    admin.systemScheduleLimit = 1
+    const original = plan()
+    await due(original)
+    await admin.systemScheduleDispatch.wake()
+    expect(rpc).toHaveBeenCalledTimes(1)
+    await admin.handleUpdateSchedule({ schedule_id: original.id, name: '更名' })
+    const later = Date.now() + 2 * 86400000
+    const when = new Date(later).toISOString()
+    const next: Schedule = { ...plan('next'), trigger: { type: 'once', execute_at: when } }
+    const admit = () => admin.systemScheduleStore.admit(next, when, later)
+    expect(admit).toThrow(/已满/)
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(later)
+    try { await admin.saveData() } finally { clock.mockRestore() }
+    expect(admit().phase).toBe('waiting')
+    expect(admin.schedules.get(original.id)).toMatchObject({ name: '更名', execution_count: 1, enabled: false })
+    expect(rpc).toHaveBeenCalledTimes(1)
+  })
+
   it('leaves a lost business response pending review without a retry, event or double count', async () => {
     const s = plan()
     rpc.mockRejectedValueOnce(new Error('receipt lost'))

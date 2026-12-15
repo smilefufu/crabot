@@ -332,6 +332,41 @@ describe.skipIf(!process.getuid)('per-instance ordinary timer intake before Agen
     }
   })
 
+  it('retires a confirmed occurrence after a plan edit only with its original identity and durable counts', () => {
+    const a = intake.admit(once('a'), due, now)
+    intake.begin(a.trigger_id, a.applied, now)
+    intake.confirm(a.trigger_id)
+    const later = now + limits.lifetimeMs
+    const edited: Schedule = { ...a.applied, name: '更名', description: '更正说明',
+      trigger: { type: 'interval', seconds: 60 }, updated_at: new Date(later).toISOString(),
+      task_template: { ...a.schedule.task_template!, title: '另一项指令' } }
+    const file = join(root, 'schedules.json')
+    const retire = (plan: Schedule) => {
+      reopen()
+      writeFileSync(file, JSON.stringify([plan], null, 2))
+      return intake.retireAfterSave(file, later, [plan])
+    }
+    for (const change of [{ creator_friend_id: 'other' }, { target_session: once('b').target_session },
+      { is_builtin: true }, { created_at: edited.updated_at }, { execution_count: a.schedule.execution_count },
+      { last_triggered_at: new Date(now - 1).toISOString() }]) {
+      expect(retire({ ...edited, ...change })).toBe(0)
+    }
+    expect(retire(edited)).toBe(1)
+    expect(retire(edited)).toBe(0)
+  })
+
+  it('keeps an edited waiting or unconfirmed original out of the acknowledgement cleanup', () => {
+    const waiting = intake.admit(once('waiting'), due, now)
+    const unknown = intake.admit(once('unknown'), due, now)
+    intake.begin(unknown.trigger_id, unknown.applied, now)
+    const later = now + limits.lifetimeMs
+    const plans = new Map([waiting, unknown].map(item => [item.schedule.id, { ...item.applied, name: '更名' }]))
+    expect(intake.begin(waiting.trigger_id, plans.get('waiting'), now)).toBeUndefined()
+    expect(intake.retireConfirmed(plans, later)).toBe(0)
+    reopen()
+    expect(intake.restore(plans, later)).toEqual({ expired: [waiting.trigger_id], attempted: [unknown.trigger_id] })
+  })
+
   it('reclaims a deleted acknowledged plan only after expiry and a verified save, keeping unknown attempts', () => {
     const file = join(root, 'schedules.json')
     const a = intake.admit(once('deleted'), due, now)
