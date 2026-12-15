@@ -189,16 +189,32 @@ describe.skipIf(process.platform !== 'darwin')('macOS original VM reservations',
     expect(owner.recoverStatusReason()).toBeUndefined()
     expect(owner.read()).toEqual(prior)
   })
-  it.each(['no-original', 'different-release'] as const)('does not report a missing disk without a matching registered VM for %s', kind => {
+  it('keeps the original diagnosis for a settled VM from a different release', () => {
     const f = fixture()
-    if (kind === 'no-original') fs.unlinkSync(f.job)
     fs.renameSync(f.disk, f.disk + '.kept')
-    const prior = kind === 'no-original' ? { ...f.prior, original: null, physical_outcome: null }
-      : { ...f.prior, original: { ...f.prior.original!, selected_core_id: 'f'.repeat(64) }, physical_outcome: 'stopped' as const }
+    const prior = { ...f.prior, original: { ...f.prior.original!, selected_core_id: 'f'.repeat(64) }, physical_outcome: 'stopped' as const }
     f.store(f.record, prior)
     const owner = f.open()
     expect(owner.recoverStatusReason()).toBeUndefined()
     expect(owner.read()).toEqual(prior)
+  })
+  it.each(['missing-job', 'no-stable-id'] as const)('diagnoses a first reservation when the registered %s is unverified', fault => {
+    const f = fixture(), initial = { ...f.prior, original: null, physical_outcome: null }
+    f.store(f.record, initial)
+    const original = fs.readFileSync(f.job), job = JSON.parse(original.toString())
+    if (fault === 'missing-job') fs.renameSync(f.job, f.job + '.kept')
+    else {
+      job.host_boot_id = randomUUID()
+      job.first_disk.persistent = null
+      f.store(f.job, job)
+    }
+    const bytes = fs.readFileSync(f.record), disk = fs.readFileSync(f.disk), owner = f.open()
+    expect(owner.recoverStatusReason()).toBe(fault === 'missing-job' ? 'STORAGE_UNAVAILABLE' : 'CONTROL_UNVERIFIED')
+    expect(fs.readFileSync(f.record)).toEqual(bytes)
+    expect(fs.readFileSync(f.disk)).toEqual(disk)
+    if (fault === 'missing-job') fs.renameSync(f.job + '.kept', f.job)
+    else fs.writeFileSync(f.job, original)
+    expect(owner.recoverStatusReason()).toBeUndefined()
   })
   it.each(['missing', 'replacement', 'size'] as const)('reports a registered first disk problem before any launch: %s', fault => {
     const f = fixture(), initial = { ...f.prior, original: null, physical_outcome: null }

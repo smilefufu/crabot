@@ -191,8 +191,8 @@ export class MacUserVmPhysicalOwner {
     const file = new ExecutionPlatformRecordFile<MacUserVmInitialization>(path.join(this.selected.dataDir, macVmInitialization),
       65536, () => this.assertOwner(), value => isMacUserVmInitialization(value) ? value : unavailable(), unavailable)
     const job = confirm ? file.confirmDurable() : file.read()
-    if (!job?.first_disk) return
-    if (!job.registration_source || !isDeepStrictEqual(job.binding, this.binding)) return unavailable()
+    if (!job) return
+    if (!job.first_disk || !job.registration_source || !isDeepStrictEqual(job.binding, this.binding)) return unavailable()
     const name = path.join(this.selected.registrationDir, macVmRegistration), fd = fs.openSync(name, readFlags)
     try {
       pinned(fd, name, false, true)
@@ -354,10 +354,10 @@ export class MacUserVmPhysicalOwner {
     return outcome === 'STORAGE_UNAVAILABLE' ? 'held' : outcome
   }
 
-  recoverStatusReason(): 'STORAGE_UNAVAILABLE' | 'PRIOR_RUNTIME_UNSETTLED' | undefined {
+  recoverStatusReason(): 'STORAGE_UNAVAILABLE' | 'PRIOR_RUNTIME_UNSETTLED' | 'CONTROL_UNVERIFIED' | undefined {
     if (!this.read().original) {
       const first = this.firstDisk(macVmHostBoot(), false)
-      if (!first) return
+      if (!first) return 'STORAGE_UNAVAILABLE'
       const name = path.join(this.facility, 'disk.raw')
       let fd: number
       try { fd = fs.openSync(name, readFlags) } catch (error) {
@@ -365,8 +365,9 @@ export class MacUserVmPhysicalOwner {
         throw error
       }
       try {
-        if (pinned(fd, name, false, true).size !== BigInt(first.reference.bytes) ||
-          differentOriginal(first.reference, fileId(fd), first.acrossBoot)) return 'STORAGE_UNAVAILABLE'
+        const size = pinned(fd, name, false, true).size, identity = fileId(fd)
+        if (size !== BigInt(first.reference.bytes) || differentOriginal(first.reference, identity, first.acrossBoot)) return 'STORAGE_UNAVAILABLE'
+        if (!sameMacVmOriginalFile(first.reference, identity, first.acrossBoot)) return 'CONTROL_UNVERIFIED'
         return
       } finally { fs.closeSync(fd) }
     }
