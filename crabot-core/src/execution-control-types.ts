@@ -4,8 +4,9 @@ import type { ExecutionWorkerRuntimeBinding } from 'crabot-shared/dist/execution
 import type { UserSandboxChange, UserSandboxOwnerConfirmation, VerifiedUserSandboxSetting, VerifyUserSandboxHumanResult } from 'crabot-shared/dist/user-sandbox-setting.js'
 import type { ExecutionResourceOwner } from './execution-resource-types.js'
 import type { ExecutionDomainRecord } from './execution-domain-types.js'
+import type { SystemExecutionTurnParams, SystemExecutionTurnResult } from 'crabot-shared/dist/system-execution-turn.js'
 
-export type ExecutionControlMethod = 'get_status' | 'read_user_sandbox_setting' | 'save_user_sandbox_setting' | 'confirm_disable_user_sandbox' | 'create_domain' | 'get_domain' | 'inspect_execution' | 'stop_domain' | 'retire_domain' | 'write_input' | 'read_output'
+export type ExecutionControlMethod = 'get_status' | 'system_execution_turn' | 'read_user_sandbox_setting' | 'save_user_sandbox_setting' | 'confirm_disable_user_sandbox' | 'create_domain' | 'get_domain' | 'inspect_execution' | 'stop_domain' | 'retire_domain' | 'write_input' | 'read_output'
 export type ExecutionControlErrorCode = 'INVALID_REQUEST' | 'UNAUTHORIZED' | 'STALE_INSTANCE' | 'NOT_READY' | 'CAPACITY_WAIT' | 'OUTCOME_UNKNOWN' | 'SERVICE_UNAVAILABLE'
 export type { ExecutionControlReasonCode } from 'crabot-shared'
 export type { ExecutionTaskWorkspaceBinding } from 'crabot-shared'
@@ -14,6 +15,14 @@ export interface ExecutionControlRequestBase {
   version: 1
   id: number
   generation: string
+}
+export interface ExecutionControlTurnRequest extends ExecutionControlRequestBase {
+  method: 'system_execution_turn'
+  turn: SystemExecutionTurnParams
+}
+export interface ExecutionControlTurnResult {
+  owner: ExecutionResourceOwner
+  turn: SystemExecutionTurnResult
 }
 export interface ExecutionControlStatusRequest extends ExecutionControlRequestBase {
   method: 'get_status'
@@ -83,7 +92,7 @@ export interface ExecutionControlReadRequest extends ExecutionControlRequestBase
   offset: number
   max_bytes: number
 }
-export type ExecutionControlRequest = ExecutionControlStatusRequest | ExecutionControlUserSettingRequest | ExecutionControlSaveUserSettingRequest | ExecutionControlConfirmUserSettingRequest | ExecutionControlCreateRequest | ExecutionControlDomainRequest | ExecutionControlRetireRequest | ExecutionControlInspectRequest | ExecutionControlWriteRequest | ExecutionControlReadRequest
+export type ExecutionControlRequest = ExecutionControlStatusRequest | ExecutionControlTurnRequest | ExecutionControlUserSettingRequest | ExecutionControlSaveUserSettingRequest | ExecutionControlConfirmUserSettingRequest | ExecutionControlCreateRequest | ExecutionControlDomainRequest | ExecutionControlRetireRequest | ExecutionControlInspectRequest | ExecutionControlWriteRequest | ExecutionControlReadRequest
 
 export interface ExecutionControlStatus {
   owner: ExecutionResourceOwner
@@ -113,7 +122,7 @@ export interface ExecutionControlUserSetting {
   setting: VerifiedUserSandboxSetting
   owner_verification?: 'available'
 }
-export type ExecutionControlResult = ExecutionControlStatus | ExecutionControlUserSetting | ExecutionControlDomain | ExecutionControlOutput | { accepted: true; input_sequence: number } | null
+export type ExecutionControlResult = ExecutionControlStatus | ExecutionControlTurnResult | ExecutionControlUserSetting | ExecutionControlDomain | ExecutionControlOutput | { accepted: true; input_sequence: number } | null
 export type ExecutionControlResponse = { version: 1; id: number; ok: true; result: ExecutionControlResult } | { version: 1; id: number; ok: false; error: { code: ExecutionControlErrorCode } }
 export interface ExecutionControlDescriptor {
   version: 1

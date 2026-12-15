@@ -1,3 +1,4 @@
+import { isExecutionControlStatus } from './execution-control-status.js'
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { RuntimeRpcError, type AgentMcpRequest } from 'crabot-shared'
@@ -42,7 +43,7 @@ export function beginAgentMcpDomain(root: string, connect: () => Promise<Client>
     const client = await connect()
     try {
       const status = await client.call({ method: 'get_status' })
-      if (!status || !('owner' in status) || status.owner?.instance_id !== expectedOwner.instance_id || status.owner.runtime_id !== expectedOwner.runtime_id
+      if (!isExecutionControlStatus(status) || status.owner.instance_id !== expectedOwner.instance_id || status.owner.runtime_id !== expectedOwner.runtime_id
         || status.state !== 'ready' || status.reason_codes.length) throw new ExecutionControlError('NOT_READY')
       owner = { ...status.owner }
       let env = request.env
@@ -106,7 +107,7 @@ export function beginAgentMcpDomain(root: string, connect: () => Promise<Client>
       const client = await connect()
       try {
         const status = await client.call({ method: 'get_status' })
-        if (!status || !('owner' in status) || status.owner.instance_id !== owner.instance_id || status.owner.runtime_id !== owner.runtime_id) return false
+        if (!isExecutionControlStatus(status) || status.owner.instance_id !== owner.instance_id || status.owner.runtime_id !== owner.runtime_id) return false
         const value = await client.call({ method: 'inspect_execution', execution_id })
         if (value === null) return knownFailure || channel?.stopConfirmed === true && controlUuid(channel.domainId)
         return Object.keys(value).sort().join(',') === 'domain_id,execution_id,prior_runtime,state,stop_requested'

@@ -1,3 +1,4 @@
+import { isExecutionControlStatus } from './execution-control-status.js'
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { BUILTIN_FILE_DOMAIN_CALLS, BUILTIN_FILE_OUTPUT_BYTES, parseAgentBuiltinFileRequest, type AgentBuiltinFileOutput,
@@ -294,7 +295,7 @@ export class ExecutionAgentBuiltinFileBroker {
       const connection = client
       timer = setTimeout(() => connection.close(), 20000)
       const status = await connection.call({ method: 'get_status' })
-      if (!status || !('owner' in status) || status.owner?.instance_id !== this.owner.instance_id
+      if (!isExecutionControlStatus(status) || status.owner.instance_id !== this.owner.instance_id
         || status.owner.runtime_id !== this.owner.runtime_id) return false
       const original = await connection.call({ method: 'get_domain', domain_id })
       if (!original || !('domain_id' in original) || original.domain_id !== domain_id || original.execution_id !== execution_id

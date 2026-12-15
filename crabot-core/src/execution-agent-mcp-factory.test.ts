@@ -71,6 +71,14 @@ describe('standard Scrapling domain cache adaptation', () => {
     const original = structuredClone(f.request.env)
     await f.start();expect(f.open.mock.calls[0][3].env).toEqual(original)
   })
+  it('does not treat a scheduling turn as proof that the MCP owner is ready', async () => {
+    const f = fixture()
+    const extra = { turn: { state: 'ready', turn_id: 'aeeb87be-cab1-45c1-a0d0-55da19ba751e', valid_for_ms: 200 } }
+    f.client.call.mockResolvedValueOnce({ owner, state: 'ready', reason_codes: [], ...extra })
+    await expect(f.start()).rejects.toHaveProperty('code', 'NOT_READY')
+    expect(f.open).not.toHaveBeenCalled()
+  })
+
   it('does not bypass the original owner and readiness checks', async () => {
     const f = fixture();f.client.call.mockResolvedValue({ owner: { ...owner, runtime_id: 'c'.repeat(64) }, state: 'ready', reason_codes: [] })
     await expect(f.start()).rejects.toHaveProperty('code', 'NOT_READY')

@@ -94,7 +94,8 @@ it.each([false, true])('rechecks only the original stopped domain on a retained 
     const original = { domain_id, execution_id: 'builtin-file-' + attempt_id, prior_runtime: false, stop_requested: true }
     f.channel.domainId = domain_id
     f.channel.close.mockRejectedValueOnce(new Error('original reclaim not yet confirmed'))
-    f.rpc.call.mockResolvedValueOnce({ owner: sameRuntime ? owner : { ...owner, runtime_id: 'c'.repeat(64) } })
+    f.rpc.call.mockResolvedValueOnce({ owner: sameRuntime ? owner : { ...owner, runtime_id: 'c'.repeat(64) },
+      state: 'not_ready', reason_codes: ['BACKEND_UNAVAILABLE'] })
       .mockResolvedValueOnce({ ...original, state: 'unknown' })
       .mockResolvedValueOnce({ ...original, state: 'stopped' })
     await f.call(prepare)

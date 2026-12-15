@@ -1,3 +1,4 @@
+import { isExecutionControlStatus } from './execution-control-status.js'
 import { Readable, Writable } from 'node:stream'
 import type { connectExecutionControl } from './execution-control-client.js'
 import type { ExecutionControlCreateRequest, ExecutionControlDomain, ExecutionControlResult } from './execution-control-types.js'
@@ -219,7 +220,7 @@ export class ExecutionDomainChannel {
     this.operating()
     const result = await this.call({ method: 'get_status' })
     this.operating()
-    if (!result || !('owner' in result) || !result.owner || result.owner.instance_id !== this.owner.instance_id || result.owner.runtime_id !== this.owner.runtime_id) throw new ExecutionControlError('STALE_INSTANCE')
+    if (!isExecutionControlStatus(result) || result.owner.instance_id !== this.owner.instance_id || result.owner.runtime_id !== this.owner.runtime_id) throw new ExecutionControlError('STALE_INSTANCE')
     if (result.state !== 'ready' || !Array.isArray(result.reason_codes) || result.reason_codes.length) throw new ExecutionControlError('NOT_READY')
   }
 

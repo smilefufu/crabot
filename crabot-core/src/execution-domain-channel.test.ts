@@ -162,6 +162,14 @@ describe('Core owned-domain byte channel', () => {
     channel.setOutputReadEnabled(false)
   })
 
+  it('refuses a turn response mixed into a status read before opening a domain', async () => {
+    const f = fixture()
+    const extra = { turn: { state: 'ready', turn_id: 'aeeb87be-cab1-45c1-a0d0-55da19ba751e', valid_for_ms: 200 } }
+    f.call.mockResolvedValueOnce({ owner, state: 'ready', reason_codes: [], ...extra })
+    await expect(f.open()).rejects.toThrow()
+    expect(count(f, 'create_domain')).toBe(0)
+  })
+
   it('does not create or send business data if the original owner is not ready', async () => {
     const f = fixture(); f.setReady(false)
     await expect(f.open()).rejects.toThrow('NOT_READY')

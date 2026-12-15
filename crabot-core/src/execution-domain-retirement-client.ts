@@ -1,3 +1,4 @@
+import { isExecutionControlStatus } from './execution-control-status.js'
 import { isDeepStrictEqual } from 'node:util'
 import type { ExecutionControlClient } from './execution-control-client.js'
 import type { ExecutionControlDomain } from './execution-control-types.js'
@@ -59,7 +60,7 @@ export class ExecutionDomainRetirementClient {
     },Math.max(1,deadline-Date.now()))})
     try {
       const status=await Promise.race([client.call({method:'get_status'}),expired])
-      if(!status||!('owner' in status)||!isDeepStrictEqual(status.owner,this.owner))throw new ExecutionControlError('STALE_INSTANCE')
+      if(!isExecutionControlStatus(status)||!isDeepStrictEqual(status.owner,this.owner))throw new ExecutionControlError('STALE_INSTANCE')
       for(const [id,original] of this.pending) {
         if(Date.now()>=deadline)break
         try {
