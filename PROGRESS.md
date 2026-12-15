@@ -266,9 +266,9 @@
 ### Harness 安全执行与资源治理（2026-12-15，开发／逐平台验收中，未提产品 PR）
 
 - **ARM64 创建迟到与故障恢复**。[P137 新机复验 P135 正式包](crabot-docs/research/2026-12-15-linux-system-late-create-reboot.md#p137-在独立来宾上复验-p135-正式包)通过。原 5 秒期限，7.638 秒收到创建回执，断电后 A 受阻、B 可用。沿原作业继续一次，归还 A 的控制租约和 1,408 MiB／224 个任务的工作额度，B 租约不变。批量启动清除原停止记录和两份材料。三轮双人 Git 共六份独立交付，工作位跨人复用，原失败请求未重放，停机零容器、零租约、零待处理材料。
-- **原位升级仍受阻**。P135 的 `0e3d9a12a` 在独立机首装通过。原 P133 升级受系统更新重载和后端换进程影响，A 仅后台可用，B 停止，原维护记录保留。原作业已结束，恢复该现场须单独授权。[中断诊断](crabot-docs/research/2026-12-15-sandbox-status-and-personal-tool-checks.md#管理员作业失去状态回复)及临时作业回归已验。原 200 人账本和 P134 故障盘保持不变。
+- **[P141 原位升级与整机重启](crabot-docs/research/2026-12-15-linux-system-upgrade-on-copy.md)**。P133 独立副本在系统更新后恢复保护，P135 正式升级 483.141 秒。升级和同盘开机均只恢复 A，管理员补起 B。网页 4/4、真实 Git 8/8，工作位复用，两次停机均零租约和零容器。[原首次升级](crabot-docs/research/2026-12-15-sandbox-status-and-personal-tool-checks.md#管理员作业失去状态回复)维护记录仍保留，原机结清待授权。
 - **同源原生 x64**。P130 与 ARM64 同为 `6c2cea50`。原生 x86_64 正式包通过 15 步安装、管理员双实例、三轮六次真实 Git 与持久投递、额度回收复用及整机重启。两次启动串口与收据已独立核对，最终工作额度归零。[构建](https://github.com/smilefufu/crabot/actions/runs/49195699192) · [原生 KVM](https://github.com/smilefufu/crabot/actions/runs/49198756350)
-- **空间**。P135 临时个人机、P136 个人机各回收 13.18 GiB。P137 保存恢复、限额和退出记录后停机，只回收本轮临时机和配置，宿主实测增加 8.90 GiB，回收后可用 17.38 GiB。保留安装包、旧失败盘、[Mac P133 归档](crabot-docs/research/2026-12-15-macos-guest-and-status-recheck.md#保留原始证据)及原账。
+- **[空间](crabot-docs/research/2026-12-15-linux-system-upgrade-on-copy.md#证据与清理)**。P131 个人测试机停机后整盘逐字节核验，归档净增 9.07 GiB。P141 只回收本轮临时副本，清理后可用 20.44 GiB。保留原安装包、200 人原机、P134 故障盘、[Mac P133 归档](crabot-docs/research/2026-12-15-macos-guest-and-status-recheck.md#保留原始证据)及原账。
 - 原 74 行阶段记录已[逐字归档](crabot-docs/research/2026-12-13-harness-progress-before-r6-history.md)，其中“待实现”描述仅适用于各自历史时点；更早 254 行[历史](crabot-docs/research/2026-12-10-harness-sandbox-qualification-progress-history.md)继续保留。新独立优化记 follow-up，**完整所需链路通过前不提产品 PR**。
 
 | 交付范围 | 当前已验证 | 剩余验收／阻断 |
