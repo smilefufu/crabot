@@ -8,8 +8,8 @@ import { ExecutionPlatformRecordFile } from './execution-platform-record-file.js
 import { createMacUserSandboxVmCarrier } from './macos-user-vm-carrier.js'
 import { macVmTerminalContent } from './macos-user-vm-terminal.js'
 import { bindMacUserGuestHost } from './macos-user-guest-session.js'
-import { isMacUserVmOriginalIntent, isMacUserVmOwnerBinding, isMacUserVmOwnerRecord, sameMacVmOriginalFile } from './macos-user-vm-record.js'
-import type { MacUserVmOriginalFile, MacUserVmOriginalIntent, MacUserVmOwnerBinding, MacUserVmOwnerRecord, MacUserSandboxVmTerminalBinding } from './macos-user-vm-types.js'
+import { isMacUserVmInitialization, isMacUserVmOriginalIntent, isMacUserVmOwnerBinding, isMacUserVmOwnerRecord, macVmInitialization, sameMacVmOriginalFile } from './macos-user-vm-record.js'
+import type { MacUserVmInitialization, MacUserVmOriginalFile, MacUserVmOriginalIntent, MacUserVmOwnerBinding, MacUserVmOwnerRecord, MacUserSandboxVmTerminalBinding } from './macos-user-vm-types.js'
 
 /** Produced by the installed local startup facility, never from an Agent/Guest request. */
 export interface MacUserVmSelectedInstallation {
@@ -37,6 +37,11 @@ function native(): NonNullable<typeof localNative> {
   return localNative ??= require(require('../../scripts/lib/native-build.cjs').resolveNative(path.resolve(__dirname, '../..')))
 }
 function fileId(fd: number): MacUserVmOriginalFile { return native().inspectMacVmOriginal(fd) }
+function differentOriginal(expected: MacUserVmOriginalFile, observed: MacUserVmOriginalFile, changedBoot: boolean) {
+  // Across boots, a device number alone cannot identify a replacement.
+  return !changedBoot && (expected.device !== observed.device || expected.inode !== observed.inode)
+    || !!expected.persistent && !!observed.persistent && !isDeepStrictEqual(expected.persistent, observed.persistent)
+}
 function pinned(fd: number, name: string, directory: boolean, privateOnly: boolean) {
   if (name !== fs.realpathSync(name)) unavailable()
   const stat = fs.fstatSync(fd, { bigint: true }), linked = fs.lstatSync(name, { bigint: true })
@@ -182,6 +187,21 @@ export class MacUserVmPhysicalOwner {
     })
     return entry ?? unavailable()
   }
+  private firstDisk(boot: string, confirm: boolean) {
+    const file = new ExecutionPlatformRecordFile<MacUserVmInitialization>(path.join(this.selected.dataDir, macVmInitialization),
+      65536, () => this.assertOwner(), value => isMacUserVmInitialization(value) ? value : unavailable(), unavailable)
+    const job = confirm ? file.confirmDurable() : file.read()
+    if (!job?.first_disk) return
+    if (!job.registration_source || !isDeepStrictEqual(job.binding, this.binding)) return unavailable()
+    const name = path.join(this.selected.registrationDir, macVmRegistration), fd = fs.openSync(name, readFlags)
+    try {
+      pinned(fd, name, false, true)
+      const acrossBoot = job.host_boot_id !== boot
+      if (!sameMacVmOriginalFile(job.registration_source, fileId(fd), acrossBoot) || !isDeepStrictEqual(file.read(), job)) unavailable()
+      this.assertOwner()
+      return { reference: job.first_disk, acrossBoot }
+    } finally { fs.closeSync(fd) }
+  }
   /** Records a qualified profile before spawn. It does not launch a carrier or admit guest work. */
   reserve(profile: PhysicalProfile, diskFd: number, terminalFd: number, expectedNativeSha256?: string): MacUserVmOriginalIntent {
     const prior = this.read(), core = native().inspectProcess(process.pid), boot = macVmHostBoot()
@@ -200,7 +220,12 @@ export class MacUserVmPhysicalOwner {
     if (!isMacUserVmOriginalIntent(original, uid())) unavailable()
     const next: MacUserVmOwnerRecord = { ...prior, original, physical_outcome: 'held' }
     if (prior.original) next.previous_terminal = this.rotateTerminal(prior, boot, diskFd, terminalFd, targetName)
-    else if (pinned(terminalFd, targetName, false, true).size !== 0n) unavailable()
+    else {
+      const first = this.firstDisk(boot, true) ?? unavailable()
+      const current = pinned(diskFd, path.join(this.facility, 'disk.raw'), false, true)
+      if (!sameMacVmOriginalFile(first.reference, fileId(diskFd), first.acrossBoot) || current.size !== BigInt(first.reference.bytes)
+        || pinned(terminalFd, targetName, false, true).size !== 0n) unavailable()
+    }
     this.persist(prior, next)
     return original
   }
@@ -330,6 +355,21 @@ export class MacUserVmPhysicalOwner {
   }
 
   recoverStatusReason(): 'STORAGE_UNAVAILABLE' | 'PRIOR_RUNTIME_UNSETTLED' | undefined {
+    if (!this.read().original) {
+      const first = this.firstDisk(macVmHostBoot(), false)
+      if (!first) return
+      const name = path.join(this.facility, 'disk.raw')
+      let fd: number
+      try { fd = fs.openSync(name, readFlags) } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'STORAGE_UNAVAILABLE'
+        throw error
+      }
+      try {
+        if (pinned(fd, name, false, true).size !== BigInt(first.reference.bytes) ||
+          differentOriginal(first.reference, fileId(fd), first.acrossBoot)) return 'STORAGE_UNAVAILABLE'
+        return
+      } finally { fs.closeSync(fd) }
+    }
     try {
       const outcome = this.recoverOriginal(true)
       if (outcome !== 'STORAGE_UNAVAILABLE') return outcome === 'held' ? 'PRIOR_RUNTIME_UNSETTLED' : undefined
@@ -364,17 +404,13 @@ export class MacUserVmPhysicalOwner {
     if (!programStillMatches()) return prior.physical_outcome
     const boot = macVmHostBoot(), changedBoot = boot !== original.host_boot_id
     const matches = (expected: MacUserVmOriginalFile, fd: number) => sameMacVmOriginalFile(expected, fileId(fd), changedBoot)
-    // Across boots, a device number alone cannot identify a replacement.
-    const differentOriginal = (expected: MacUserVmOriginalFile, observed: MacUserVmOriginalFile) =>
-      !changedBoot && (expected.device !== observed.device || expected.inode !== observed.inode)
-      || !!expected.persistent && !!observed.persistent && !isDeepStrictEqual(expected.persistent, observed.persistent)
     const diskName = path.join(this.facility, 'disk.raw'), disk = fs.openSync(diskName, readFlags)
     try {
       const diskStat = pinned(disk, diskName, false, true)
       if (diskStat.size !== BigInt(original.disk.bytes)) return 'STORAGE_UNAVAILABLE'
       const diskIdentity = fileId(disk)
       if (!sameMacVmOriginalFile(original.disk, diskIdentity, changedBoot)) {
-        if (differentOriginal(original.disk, diskIdentity)) return 'STORAGE_UNAVAILABLE'
+        if (differentOriginal(original.disk, diskIdentity, changedBoot)) return 'STORAGE_UNAVAILABLE'
         return prior.physical_outcome
       }
       // A settled VM still needs its registered disk for the next start.
@@ -392,7 +428,7 @@ export class MacUserVmPhysicalOwner {
           const terminalStat = pinned(terminal, name, false, true)
           const identity = fileId(terminal)
           if (!sameMacVmOriginalFile(original.terminal, identity, changedBoot)) {
-            if (differentOriginal(original.terminal, identity)) slotsWithoutOriginal++
+            if (differentOriginal(original.terminal, identity, changedBoot)) slotsWithoutOriginal++
             continue
           }
           if (terminalStat.size > 8192n) return 'STORAGE_UNAVAILABLE'

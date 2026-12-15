@@ -1,7 +1,7 @@
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import type { WorkerProcessIdentity } from 'crabot-shared'
-import type { MacUserVmOriginalFile, MacUserVmOriginalIntent, MacUserVmOwnerBinding, MacUserVmOwnerRecord } from './macos-user-vm-types.js'
+import type { MacUserVmInitialization, MacUserVmOriginalFile, MacUserVmOriginalIntent, MacUserVmOwnerBinding, MacUserVmOwnerRecord } from './macos-user-vm-types.js'
 
 type Fields = Record<string, unknown>
 const closed = (value: unknown, fields: string): value is Fields => !!value && typeof value === 'object'
@@ -32,6 +32,15 @@ export function isMacUserVmOwnerBinding(value: unknown): value is MacUserVmOwner
     && file(value.install_identity) && file(value.data_identity) && file(value.facility_identity) && file(value.writer_identity)
 }
 export { file as isMacUserVmOriginalFile }
+export const macVmInitialization = 'macos-vm-initialization.json'
+export function isMacUserVmInitialization(value: unknown): value is MacUserVmInitialization {
+  const withDisk = !!value && typeof value === 'object' && 'first_disk' in value
+  if (!closed(value, withDisk ? 'binding,first_disk,host_boot_id,registration_source,release_id,version'
+    : 'binding,host_boot_id,registration_source,release_id,version')) return false
+  return value.version === 1 && isMacUserVmOwnerBinding(value.binding) && uuid(value.host_boot_id) && digest(value.release_id)
+    && (value.registration_source === null || file(value.registration_source))
+    && (!withDisk || value.first_disk === null && value.registration_source === null || file(value.first_disk, true))
+}
 export function isMacUserVmOriginalIntent(value: unknown, owner: number): value is MacUserVmOriginalIntent {
   if (!closed(value, 'core,core_generation,cpu_count,disk,host_boot_id,initrd_sha256,kernel_sha256,memory_bytes,native,native_executable,native_sha256,selected_core_id,terminal,vm_id')
     || !uuid(value.vm_id) || !uuid(value.host_boot_id) || !uuid(value.core_generation) || !processId(value.core, owner)

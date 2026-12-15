@@ -75,6 +75,14 @@ export interface MacUserVmOwnerBinding {
   facility_identity: MacUserVmOriginalFile
   writer_identity: MacUserVmOriginalFile
 }
+export interface MacUserVmInitialization {
+  version: 1
+  binding: MacUserVmOwnerBinding
+  host_boot_id: string
+  release_id: string
+  registration_source: MacUserVmOriginalFile | null
+  first_disk?: (MacUserVmOriginalFile & { bytes: number }) | null
+}
 export interface MacUserVmOriginalIntent {
   vm_id: string
   host_boot_id: string

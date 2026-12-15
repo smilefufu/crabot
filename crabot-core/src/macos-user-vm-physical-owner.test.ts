@@ -5,7 +5,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { MacUserVmOwnerRecord } from './macos-user-vm-types.js'
 import { MacUserVmPhysicalOwner, macVmFacility, macVmHostBoot, macVmRecord, macVmRegistration, macVmWriter } from './macos-user-vm-physical-owner.js'
-import { isMacUserVmOwnerRecord } from './macos-user-vm-record.js'
+import { isMacUserVmOwnerRecord, macVmInitialization } from './macos-user-vm-record.js'
 
 const cleanups: (() => void)[] = []
 afterEach(() => { for (const close of cleanups.splice(0).reverse()) close() })
@@ -36,10 +36,13 @@ function fixture() {
   const store = (file: string, value: unknown) => fs.writeFileSync(file, JSON.stringify(value) + '\n', { mode: 0o600 })
   const enrollment = path.join(install, macVmRegistration), record = path.join(facility, macVmRecord)
   store(enrollment, { version: 1, binding }); store(record, prior)
+  const job = path.join(data, macVmInitialization)
+  store(job, { version: 1, binding, host_boot_id: boot, release_id: '1'.repeat(64),
+    registration_source: id(enrollment), first_disk: { ...id(disk), bytes: 4 } })
   let current = true
   const selected = { scope: 'user' as const, dataDir: data, registrationDir: install, installRoot: install, coreRoot: path.resolve(__dirname, '../..'),
     releaseId: '1'.repeat(64), node: core.executable, coreGeneration: generation, assertCurrent() { if (!current) throw Error('stale selected installation') } }
-  return { prior, store, record, disk, terminal, enrollment, facility, revoke() { current = false }, open() {
+  return { prior, store, record, disk, terminal, enrollment, job, facility, revoke() { current = false }, open() {
     const owner = new MacUserVmPhysicalOwner(selected); cleanups.push(() => owner.close()); return owner
   } }
 }
@@ -109,6 +112,29 @@ describe.skipIf(process.platform !== 'darwin')('macOS original VM reservations',
       expect(owner.read().original!.native).toBeNull()
     } finally { fs.closeSync(terminal); fs.closeSync(disk) }
   })
+  it.each(['replacement', 'size', 'registration', 'binding', 'unknown-boot', 'legacy', 'missing-job'] as const)(
+    'rejects a first reservation with an unverified %s before charging any host budget', fault => {
+      const f = fixture(), initial = { ...f.prior, original: null, physical_outcome: null }
+      f.store(f.record, initial)
+      const job = JSON.parse(fs.readFileSync(f.job, 'utf8'))
+      if (fault === 'replacement') { fs.renameSync(f.disk, f.disk + '.kept'); fs.writeFileSync(f.disk, 'disk', { mode: 0o600 }) }
+      if (fault === 'size') fs.truncateSync(f.disk, 3)
+      if (fault === 'registration') { fs.renameSync(f.enrollment, f.enrollment + '.kept'); fs.copyFileSync(f.enrollment + '.kept', f.enrollment) }
+      if (fault === 'binding') job.binding.installation_id = randomUUID()
+      if (fault === 'unknown-boot') { job.host_boot_id = randomUUID(); job.first_disk.persistent = null }
+      if (fault === 'legacy') delete job.first_disk
+      if (fault === 'missing-job') fs.unlinkSync(f.job)
+      else f.store(f.job, job)
+      const owner = f.open(), disk = fs.openSync(f.disk, 'r+'), terminal = fs.openSync(f.terminal, 'r+')
+      const bytes = fs.readFileSync(f.record)
+      try {
+        expect(() => owner.reserve({ vm_id: randomUUID(), cpu_count: 1, memory_bytes: 1024 ** 3,
+          kernel_sha256: '3'.repeat(64), initrd_sha256: '4'.repeat(64) }, disk, terminal)).toThrow()
+        expect(fs.readFileSync(f.record)).toEqual(bytes)
+        expect(owner.read()).toEqual(initial)
+      } finally { fs.closeSync(terminal); fs.closeSync(disk) }
+    },
+  )
   it('allows only the original locked writer, keeps a same-boot unknown held and releases the lock on close', () => {
     const f = fixture(), owner = f.open()
     expect(() => f.open()).toThrow()
@@ -165,6 +191,7 @@ describe.skipIf(process.platform !== 'darwin')('macOS original VM reservations',
   })
   it.each(['no-original', 'different-release'] as const)('does not report a missing disk without a matching registered VM for %s', kind => {
     const f = fixture()
+    if (kind === 'no-original') fs.unlinkSync(f.job)
     fs.renameSync(f.disk, f.disk + '.kept')
     const prior = kind === 'no-original' ? { ...f.prior, original: null, physical_outcome: null }
       : { ...f.prior, original: { ...f.prior.original!, selected_core_id: 'f'.repeat(64) }, physical_outcome: 'stopped' as const }
@@ -172,6 +199,21 @@ describe.skipIf(process.platform !== 'darwin')('macOS original VM reservations',
     const owner = f.open()
     expect(owner.recoverStatusReason()).toBeUndefined()
     expect(owner.read()).toEqual(prior)
+  })
+  it.each(['missing', 'replacement', 'size'] as const)('reports a registered first disk problem before any launch: %s', fault => {
+    const f = fixture(), initial = { ...f.prior, original: null, physical_outcome: null }
+    f.store(f.record, initial)
+    const owner = f.open(), state = fs.readFileSync(f.record), job = fs.readFileSync(f.job)
+    expect(owner.recoverStatusReason()).toBeUndefined()
+    if (fault === 'size') fs.truncateSync(f.disk, 3)
+    else {
+      fs.renameSync(f.disk, f.disk + '.kept')
+      if (fault === 'replacement') fs.writeFileSync(f.disk, 'disk', { mode: 0o600 })
+    }
+    expect(owner.recoverStatusReason()).toBe('STORAGE_UNAVAILABLE')
+    expect(owner.recover()).toBeNull()
+    expect(fs.readFileSync(f.record)).toEqual(state)
+    expect(fs.readFileSync(f.job)).toEqual(job)
   })
   it('confirms a complete prior-boot fixture once and preserves the original device numbers and private data', () => {
     const f = fixture(), prior = f.prior

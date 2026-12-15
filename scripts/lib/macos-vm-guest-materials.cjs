@@ -19,16 +19,24 @@ const zeros = Buffer.alloc(65536)
 function stamp(stat) {
   return [stat.dev, stat.ino, stat.uid, stat.mode, stat.nlink, stat.size, stat.mtimeNs, stat.ctimeNs]
 }
+function readExactly(fd, bytes, size, position) {
+  let count = 0
+  while (count < size) {
+    const n = fs.readSync(fd, bytes, count, size - count, position + count)
+    if (!n) fail()
+    count += n
+  }
+}
 function smallData(file) {
   const bytes = Buffer.alloc(file.bytes)
-  let pos = 0
-  while (pos < bytes.length) {
-    const n = fs.readSync(file.fd, bytes, pos, bytes.length - pos, pos)
-    if (!n) fail()
-    pos += n
-  }
+  readExactly(file.fd, bytes, bytes.length, 0)
   file.current()
   return bytes
+}
+async function fileHash(file) {
+  const digest = createHash('sha256')
+  for await (const bytes of chunks(file)) digest.update(bytes)
+  return digest.digest('hex')
 }
 async function* chunks(file) {
   for (let pos = 0; pos < file.bytes;) {
@@ -59,6 +67,19 @@ function checkHeader(header, expected) {
     || headerSize(header.subarray(148, 156)) !== BigInt(sum) || headerSize(header.subarray(124, 136)) !== BigInt(expected)) fail()
 }
 
+// A resumed job may only extend its existing original after verifying every saved byte.
+function extendDisk(raw, part, position, existingSize, scratch) {
+  const retained = Math.min(part.length, Math.max(0, existingSize - position))
+  readExactly(raw, scratch, retained, position)
+  if (!part.subarray(0, retained).equals(scratch.subarray(0, retained))) fail()
+  if (part.subarray(retained).equals(zeros.subarray(0, part.length - retained))) return
+  for (let pos = retained; pos < part.length;) {
+    const count = fs.writeSync(raw, part, pos, part.length - pos, position + pos)
+    if (!count) fail()
+    pos += count
+  }
+}
+
 /** A single regular raw member, streamed to a caller-owned staging FD. No archive pathname is opened. */
 async function extract(template, expected, raw, current) {
   current()
@@ -70,41 +91,30 @@ async function extract(template, expected, raw, current) {
   const source = async function* () {
     for await (const bytes of chunks(template)) { compressed.update(bytes); yield bytes }
   }
-  const prefix = Buffer.alloc(65536)
-  await pipeline(source, createGunzip({ chunkSize: 65536 }), async outputStream => {
-    for await (const chunk of outputStream) {
-      let offset = 0
-      if (headerRead < 512) {
-        offset = chunk.copy(header, headerRead, 0, Math.min(512 - headerRead, chunk.length))
-        headerRead += offset
-        if (headerRead === 512) checkHeader(header, expected.bytes)
-      }
-      const count = Math.min(expected.bytes - written, chunk.length - offset)
-      if (count) {
-        const part = chunk.subarray(offset, offset + count)
-        content.update(part)
-        // A resumed job may only extend its existing original after verifying every saved byte.
-        const retained = Math.min(count, Math.max(0, output.size - written))
-        let pos = 0
-        while (pos < retained) {
-          const n = fs.readSync(raw, prefix, pos, retained - pos, written + pos)
-          if (!n) fail()
-          pos += n
-        }
-        if (!part.subarray(0, retained).equals(prefix.subarray(0, retained))) fail()
-        if (!part.subarray(retained).equals(zeros.subarray(0, count - retained))) {
-          while (pos < count) {
-            const n = fs.writeSync(raw, part, pos, count - pos, written + pos)
-            if (!n) fail()
-            pos += n
-          }
-        }
-        written += count; offset += count
-      }
-      const padding = chunk.subarray(offset)
-      tail += padding.length
-      // Two zero blocks end the archive; a final 20-block tar record may be zero-padded.
-      if (tail > minTail + 9728 || !padding.equals(zeros.subarray(0, padding.length))) fail()
+  const scratch = Buffer.alloc(zeros.length)
+  function acceptChunk(chunk) {
+    let offset = 0
+    if (headerRead < 512) {
+      offset = chunk.copy(header, headerRead, 0, Math.min(512 - headerRead, chunk.length))
+      headerRead += offset
+      if (headerRead === 512) checkHeader(header, expected.bytes)
+    }
+    const count = Math.min(expected.bytes - written, chunk.length - offset)
+    if (count) {
+      const part = chunk.subarray(offset, offset + count)
+      content.update(part)
+      extendDisk(raw, part, written, output.size, scratch)
+      written += count
+      offset += count
+    }
+    const padding = chunk.subarray(offset)
+    tail += padding.length
+    // Two zero blocks end the archive; a final 20-block tar record may be zero-padded.
+    if (tail > minTail + 9728 || !padding.equals(zeros.subarray(0, padding.length))) fail()
+  }
+  await pipeline(source, createGunzip({ chunkSize: scratch.length }), async outputStream => {
+    for await (const buffer of outputStream) {
+      for (let start = 0; start < buffer.length; start += scratch.length) acceptChunk(buffer.subarray(start, start + scratch.length))
     }
   })
   if (compressed.digest('hex') !== template.sha256 || content.digest('hex') !== expected.sha256
@@ -112,74 +122,88 @@ async function extract(template, expected, raw, current) {
   current()
   if (fs.fstatSync(raw).size < written) fs.ftruncateSync(raw, written)
   fs.fsyncSync(raw)
-  if (fs.fstatSync(raw).size !== written) fail()
+  const synced = fs.fstatSync(raw, { bigint: true })
+  if (synced.nlink !== 1n || synced.size !== BigInt(written)) fail()
+  const original = stamp(synced)
+  const assertStored = () => {
+    current()
+    if (!isDeepStrictEqual(stamp(fs.fstatSync(raw, { bigint: true })), original)) fail()
+  }
+  if (await fileHash({ fd: raw, bytes: written, current: assertStored }) !== expected.sha256) fail()
+  return assertStored
 }
 
 /** Only an original installer or owner supplies the already selected immutable Core and inventory digest. */
 async function openMacUserVmGuestMaterials(root, releaseId) {
   const pins = []
   let closed = false
-  const close = () => { if (!closed) { closed = true; for (const p of pins.reverse()) fs.closeSync(p.fd) } }
+  function close() {
+    if (closed) return
+    closed = true
+    for (const p of pins.reverse()) fs.closeSync(p.fd)
+  }
   function pin(relative, maximum, item) {
     const name = path.join(root, relative)
     if (fs.realpathSync(name) !== name) fail()
     const fd = fs.openSync(name, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
     const file = { fd }
     pins.push(file)
-    const s = fs.fstatSync(fd, { bigint:true })
+    const s = fs.fstatSync(fd, { bigint: true })
     if (!s.isFile() || s.nlink !== 1n || (s.uid !== 0n && s.uid !== BigInt(process.getuid())) || s.mode & 0o022n
       || s.size < 1n || s.size > BigInt(maximum)) fail()
     file.bytes = Number(s.size)
-    if (item !== undefined && (!keys(item,'mode,sha256,size,type') || item.type !== 'file' || item.size !== file.bytes
+    if (item !== undefined && (!keys(item, 'mode,sha256,size,type') || item.type !== 'file' || item.size !== file.bytes
       || item.mode !== Number(s.mode & 0o777n) || !hash(item.sha256))) fail()
     const original = stamp(s)
     file.current = () => {
-      if (closed || fs.realpathSync(name) !== name || !isDeepStrictEqual(original,stamp(fs.lstatSync(name,{bigint:true})))
-        || !isDeepStrictEqual(original,stamp(fs.fstatSync(fd,{bigint:true})))) fail()
+      if (closed || fs.realpathSync(name) !== name || !isDeepStrictEqual(original, stamp(fs.lstatSync(name, { bigint: true })))
+        || !isDeepStrictEqual(original, stamp(fs.fstatSync(fd, { bigint: true })))) fail()
     }
     file.current()
     return file
   }
   try {
     if (process.platform !== 'darwin' || !hash(releaseId) || fs.realpathSync(root) !== root) fail()
-    const release = JSON.parse(smallData(pin('core-release.json',65536))), index = smallData(pin('core-files.json',64*1024**2))
-    if (release.schema_version !== 1 || release.platform !== 'darwin' || !['x64','arm64'].includes(release.arch) || release.arch !== process.arch
-      || !/^[a-f0-9]{40}$/.test(release.commit) || release.inventory_sha256 !== releaseId || sha(index) !== releaseId) fail()
+    const release = JSON.parse(smallData(pin('core-release.json', 65536)))
+    const index = smallData(pin('core-files.json', 64 * 1024 ** 2))
+    if (release.schema_version !== 1 || release.platform !== 'darwin' || !['x64', 'arm64'].includes(release.arch) || release.arch !== process.arch
+      || release.source_dirty !== false || !/^[a-f0-9]{40}$/.test(release.commit) || release.inventory_sha256 !== releaseId || sha(index) !== releaseId) fail()
     const inventory = JSON.parse(index)
     if (inventory.schema_version !== 1) fail()
     const member = (name, maximum) => {
       const relative = relativeDir + '/' + name, item = inventory.files[relative]
       if (!item) fail()
-      return { ...pin(relative, maximum, item), sha256:item.sha256 }
+      return { ...pin(relative, maximum, item), sha256: item.sha256 }
     }
     const receipt = member('guest-release.json', 8192), body = smallData(receipt)
     if (sha(body) !== receipt.sha256) fail()
     const meta = JSON.parse(body)
-    if (!keys(meta,'arch,disk,guest_core_id,initrd_sha256,kernel_sha256,source_commit,template_sha256,version')
+    if (!keys(meta, 'arch,disk,guest_core_id,initrd_sha256,kernel_sha256,source_commit,template_sha256,version')
       || meta.version !== 1 || meta.arch !== release.arch || meta.source_commit !== release.commit || !hash(meta.guest_core_id)
-      || !keys(meta.disk,'bytes,sha256') || !positive(meta.disk.bytes) || !hash(meta.disk.sha256)) fail()
+      || !keys(meta.disk, 'bytes,sha256') || !positive(meta.disk.bytes) || !hash(meta.disk.sha256)) fail()
     const files = {}
     for (const [role, name] of Object.entries(fixed)) {
-      const file = files[role] = member(name,role === 'template' ? Number.MAX_SAFE_INTEGER : 512*1024**2)
+      const file = files[role] = member(name, role === 'template' ? Number.MAX_SAFE_INTEGER : 512 * 1024 ** 2)
       if (file.sha256 !== meta[role + '_sha256']) fail()
-      if (role !== 'template') {
-        const checksum = createHash('sha256')
-        for await (const bytes of chunks(file)) checksum.update(bytes)
-        if (checksum.digest('hex') !== file.sha256) fail()
-      }
+      if (role !== 'template' && await fileHash(file) !== file.sha256) fail()
     }
     const assertCurrent = () => { for (const p of pins) p.current() }
     assertCurrent()
-    const disk = Object.freeze({...meta.disk})
-    return Object.freeze({guestCoreId:meta.guest_core_id,kernelSha256:files.kernel.sha256,initrdSha256:files.initrd.sha256,
-      kernelFd:files.kernel.fd,initrdFd:files.initrd.fd,disk,assertCurrent,close,
+    const disk = Object.freeze({ ...meta.disk })
+    return Object.freeze({
+      guestCoreId: meta.guest_core_id, kernelSha256: files.kernel.sha256, initrdSha256: files.initrd.sha256,
+      kernelFd: files.kernel.fd, initrdFd: files.initrd.fd, disk, assertCurrent, close,
       async extractTo(fd) {
         try {
-          const target = fs.fstatSync(fd, { bigint:true })
-          if (pins.some(p => { const s = fs.fstatSync(p.fd, { bigint:true }); return s.dev === target.dev && s.ino === target.ino })) fail()
-          await extract(files.template,disk,fd,assertCurrent)
+          const target = fs.fstatSync(fd, { bigint: true })
+          for (const pin of pins) {
+            const s = fs.fstatSync(pin.fd, { bigint: true })
+            if (s.dev === target.dev && s.ino === target.ino) fail()
+          }
+          return await extract(files.template, disk, fd, assertCurrent)
         } catch (error) { if (error.code === 'ENOSPC') throw error; fail() }
-      }})
+      },
+    })
   } catch { close(); return fail() }
 }
 module.exports = { openMacUserVmGuestMaterials }
