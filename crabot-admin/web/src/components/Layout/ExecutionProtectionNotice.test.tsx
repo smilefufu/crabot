@@ -6,6 +6,7 @@ import { ExecutionProtectionCard } from '../../pages/Settings/ExecutionProtectio
 import type { ExecutionProtectionStatus } from 'crabot-shared'
 import { ExecutionProtectionNotice, ExecutionProtectionNoticeProvider } from './ExecutionProtectionNotice'
 import { getServerScope, serverQueries, setServerScope } from '../../services/server-state'
+import { storage } from '../../utils/storage'
 
 const { request, warning, auth } = vi.hoisted(() => ({
   request: vi.fn(), warning: vi.fn(), auth: { isAuthenticated: true, isTemp: false as boolean | null },
@@ -40,6 +41,92 @@ async function refresh() {
 }
 afterEach(() => { serverQueries.clear(); vi.resetAllMocks() })
 
+it.each([true, false])('restores cached browser diagnostics only for a signed-in browser (signedIn=%s)', async signedIn => {
+  const fault: ExecutionProtectionStatus = {
+    deployment_mode: 'system', state: 'not_ready', reason_codes: ['BACKEND_UNAVAILABLE'],
+    core_version: '1.0.0', observed_at: off.observed_at,
+  }
+  storage.setToken('test-session', new Date(Date.now() + 60_000).toISOString())
+  request.mockResolvedValue(fault)
+  const view = render(<MemoryRouter><ExecutionProtectionNoticeProvider>
+    <input aria-label="另一项设置" /><ExecutionProtectionCard />
+  </ExecutionProtectionNoticeProvider></MemoryRouter>)
+  try {
+    expect(await screen.findByText('专用沙盒服务暂不可用')).toBeVisible()
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '保留' } })
+    const reads = request.mock.calls.length
+    fireEvent(window, Object.assign(new Event('pagehide'), { persisted: true }))
+    if (!signedIn) storage.clearToken()
+    expect(screen.queryByText('专用沙盒服务暂不可用')).toBeNull()
+    let completeRead!: (value: ExecutionProtectionStatus) => void
+    request.mockImplementation(() => new Promise(resolve => { completeRead = resolve }))
+    fireEvent(window, Object.assign(new Event('pageshow'), { persisted: true }))
+    if (signedIn) {
+      await waitFor(() => expect(request).toHaveBeenCalledTimes(reads + 1))
+      expect(screen.queryByText('专用沙盒服务暂不可用')).toBeNull()
+      await act(async () => { completeRead({ ...fault, state: 'ready', reason_codes: [] }) })
+      expect(await screen.findByText('基础执行保护已就绪')).toBeVisible()
+    } else {
+      await refresh()
+    }
+    expect(screen.queryByText('专用沙盒服务暂不可用')).toBeNull()
+    expect(screen.getByRole('textbox')).toHaveValue('保留')
+    expect(request.mock.calls.slice(reads).map(([route, , options]) => [route, options.method ?? 'GET']))
+      .toEqual(signedIn ? [['/execution-protection/status', 'GET']] : [])
+  } finally {
+    view.unmount()
+    storage.clearToken()
+  }
+})
+
+it.each([
+  ['outage', new ClientError('http', 'unavailable', 503), true],
+  ['unverified', { deployment_mode: 'unverified', state: 'unknown', reason_codes: [], core_version: null, observed_at: off.observed_at }, true],
+  ['unknown', { deployment_mode: 'system', state: 'unknown', reason_codes: [], core_version: null, observed_at: off.observed_at }, true],
+  ['unauthorized', new ClientError('unauthorized', 'denied', 401), false],
+  ['forbidden', new ClientError('forbidden', 'denied', 403), false],
+] as const)('shows a neutral warning and retry link after browser history restoration (%s)', async (scenario, response, showWarning) => {
+  const expiry = new Date(Date.now() + 60_000).toISOString()
+  storage.setToken('first-login', expiry)
+  request.mockResolvedValue(off)
+  const view = render(<MemoryRouter><ExecutionProtectionNoticeProvider><ExecutionProtectionNotice /><ExecutionProtectionCard />
+  </ExecutionProtectionNoticeProvider></MemoryRouter>)
+  try {
+    const header = () => view.container.querySelector('.sandbox-status')
+    await waitFor(() => expect(header()).toHaveTextContent('沙盒已关闭'))
+    fireEvent(window, Object.assign(new Event('pagehide'), { persisted: true }))
+    expect(header()).toBeNull()
+    if (scenario === 'unverified') storage.setToken('replacement-login', expiry)
+    const reads = request.mock.calls.length
+    if (response instanceof Error) request.mockRejectedValue(response)
+    else request.mockResolvedValue(response)
+    fireEvent(window, Object.assign(new Event('pageshow'), { persisted: true }))
+    const key = ['server', getServerScope(), 'execution-protection-notice']
+    await waitFor(() => {
+      expect(request).toHaveBeenCalledTimes(reads + 1)
+      expect(serverQueries.getQueryState(key)?.fetchStatus).toBe('idle')
+    })
+    if (showWarning) {
+      fireEvent.click(await screen.findByText('沙盒状态暂时无法核验'))
+      expect(header()).toHaveTextContent('重新核验')
+      expect(header()).not.toHaveTextContent(/上次|沙盒已关闭|凭据|重启/)
+      expect(screen.getByRole('link', { name: '查看执行保护设置' })).toHaveAttribute('href', '/settings#execution-protection')
+      expect(screen.queryByRole('button', { name: '关闭沙盒…' })).toBeNull()
+      request.mockResolvedValue(on)
+      fireEvent.click(screen.getByRole('button', { name: '重新核验' }))
+      expect(await screen.findByText('基础执行保护已就绪')).toBeVisible()
+      expect(header()).toBeNull()
+      expect(request).toHaveBeenCalledTimes(reads + 2)
+    } else {
+      expect(header()).toBeNull()
+      expect(screen.queryByRole('button', { name: '重新核验' })).toBeNull()
+    }
+  } finally {
+    view.unmount()
+    storage.clearToken()
+  }
+})
+
 it('shows the actual off state despite a saved re-enable and links directly to execution settings', async () => {
   request.mockResolvedValue(off)
   renderNotice()
@@ -50,6 +137,27 @@ it('shows the actual off state despite a saved re-enable and links directly to e
   fireEvent.click(settings)
   expect(screen.getByRole('heading', { name: '全局设置' })).toBeVisible()
   expect(warning).not.toHaveBeenCalled()
+})
+
+it('withdraws a restored unknown warning if the browser login clears in another document', async () => {
+  storage.setToken('original-login', new Date(Date.now() + 60_000).toISOString())
+  request.mockResolvedValue(off)
+  const view = renderNotice()
+  try {
+    await screen.findByText('沙盒已关闭')
+    fireEvent(window, Object.assign(new Event('pagehide'), { persisted: true }))
+    request.mockRejectedValue(new Error('unreachable'))
+    fireEvent(window, Object.assign(new Event('pageshow'), { persisted: true }))
+    expect(await screen.findByText('沙盒状态暂时无法核验')).toBeVisible()
+    const reads = request.mock.calls.length
+    storage.clearToken()
+    fireEvent(window, new StorageEvent('storage', { storageArea: localStorage, key: 'crabot_admin_token' }))
+    expect(screen.queryByText('沙盒状态暂时无法核验')).toBeNull()
+    expect(request).toHaveBeenCalledTimes(reads)
+  } finally {
+    view.unmount()
+    storage.clearToken()
+  }
 })
 
 it('keeps the last verified off warning through a lost or unverified response, clearing it on a fresh running state', async () => {
