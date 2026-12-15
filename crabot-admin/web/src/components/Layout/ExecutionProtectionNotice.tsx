@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { flushSync } from 'react-dom'
 import { useQuery } from '@tanstack/react-query'
 import { Link, useNavigate } from 'react-router-dom'
@@ -46,8 +46,14 @@ class UnverifiedDeployment extends Error {
 function CurrentExecutionProtectionNotice({ children }: { children: ReactNode }) {
   const scope = useServerScope()
   const navigate = useNavigate()
-  const { warning } = useToast()
-  const notified = useRef<string | undefined>(undefined)
+  const { warning, dismiss } = useToast()
+  const notified = useRef<{ incident: string; id: string } | undefined>(undefined)
+  const clearNotice = useCallback(() => {
+    if (!notified.current) return
+    dismiss(notified.current.id)
+    notified.current = undefined
+  }, [dismiss])
+  useEffect(() => clearNotice, [scope, clearNotice])
   const [historyView, setHistoryView] = useState<{ scope: string; phase: 'cached' | 'restored' }>()
   const suspended = historyView?.phase === 'cached'
   const restored = historyView?.scope === scope && historyView.phase === 'restored'
@@ -102,21 +108,21 @@ function CurrentExecutionProtectionNotice({ children }: { children: ReactNode })
   useEffect(() => {
     if (!status || observation.isError) return
     if (user?.running_policy === 'disabled' || status.state === 'ready') {
-      notified.current = undefined
+      clearNotice()
       return
     }
     if (status.state !== 'not_ready') return
     const incident = scope + '/' + status.deployment_mode + '/' + [...new Set(status.reason_codes)].sort().join(',')
-    if (notified.current === incident) return
-    notified.current = incident
+    if (notified.current?.incident === incident) return
+    clearNotice()
     const message = status.deployment_mode === 'system'
       ? '本实例的沙盒未就绪，新任务暂时无法启动。请查看原因和管理员修复步骤。'
       : '沙盒未就绪，需要沙盒的新任务暂时无法启动。'
-    warning(message, {
-      id: status.deployment_mode + '-sandbox-preparation',
-      action: { label: '查看原因', onClick: () => navigate(settingsUrl) },
+    const id = warning(message, {
+      action: { label: '查看原因', onClick: () => { if (notified.current?.incident === incident) navigate(settingsUrl) } },
     })
-  }, [scope, status, user, observation.isError, warning, navigate])
+    notified.current = { incident, id }
+  }, [scope, status, user, observation.isError, warning, clearNotice, navigate])
 
   let currentStatus = status
   if (observation.isError) {

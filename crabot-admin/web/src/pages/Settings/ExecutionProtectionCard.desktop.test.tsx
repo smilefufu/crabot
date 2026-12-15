@@ -86,3 +86,25 @@ it('leaves only the current installation feedback after a completed change and p
   expect(screen.getByText('独立通知')).toBeVisible()
   expect(writes()).toHaveLength(1)
 })
+
+it.each(['retry', 'switch'] as const)('removes the preparation warning after the current installation is ready (%s)', async scenario => {
+  let ready = false
+  host.request.mockImplementation(async () => ({
+    deployment_mode: 'system', state: ready ? 'ready' : 'not_ready', reason_codes: ready ? [] : ['BACKEND_UNAVAILABLE'],
+    core_version: '1.0.0', observed_at: '2026-12-15T01:00:00.000Z',
+  }))
+  showSettings()
+  expect(await screen.findByText('专用沙盒服务暂不可用')).toBeVisible()
+  expect(await screen.findByRole('button', { name: '查看原因' })).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: '显示其它通知' }))
+  const prior = host.request.mock.calls.length
+  ready = true
+  if (scenario === 'retry') fireEvent.click(screen.getByRole('button', { name: '重新核验' }))
+  else act(() => host.select('b'))
+  expect(await screen.findByText('基础执行保护已就绪')).toBeVisible()
+  await waitFor(() => expect(screen.queryByRole('button', { name: '查看原因' })).toBeNull(), { timeout: 900 })
+  expect(screen.queryByText(/本实例的沙盒未就绪/)).toBeNull()
+  expect(screen.getByText('独立通知')).toBeVisible()
+  expect(host.request.mock.calls.slice(prior).map(([route, , options]) => [route, options?.method ?? 'GET']))
+    .toEqual([['/execution-protection/status', 'GET']])
+})

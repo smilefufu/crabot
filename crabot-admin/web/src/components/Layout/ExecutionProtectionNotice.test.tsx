@@ -8,12 +8,12 @@ import { ExecutionProtectionNotice, ExecutionProtectionNoticeProvider } from './
 import { getServerScope, serverQueries, setServerScope } from '../../services/server-state'
 import { storage } from '../../utils/storage'
 
-const { request, warning, auth } = vi.hoisted(() => ({
-  request: vi.fn(), warning: vi.fn(), auth: { isAuthenticated: true, isTemp: false as boolean | null },
+const { request, warning, dismiss, auth } = vi.hoisted(() => ({
+  request: vi.fn(), warning: vi.fn().mockReturnValue('warning-id'), dismiss: vi.fn(), auth: { isAuthenticated: true, isTemp: false as boolean | null },
 }))
 vi.mock('../../services/api', () => ({ getWebClient: () => ({ request }) }))
 vi.mock('../../contexts/AuthContext', () => ({ useAuth: () => auth }))
-vi.mock('../../contexts/ToastContext', () => ({ useToast: () => ({ warning }) }))
+vi.mock('../../contexts/ToastContext', () => ({ useToast: () => ({ warning, dismiss }) }))
 
 const off: ExecutionProtectionStatus = {
   deployment_mode: 'user', state: 'not_ready', reason_codes: [], core_version: '1.0.0',
