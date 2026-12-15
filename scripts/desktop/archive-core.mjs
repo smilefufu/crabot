@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { createHash } from 'node:crypto'
 import { runBounded } from '../lib/run-bounded.mjs'
 import { verifyCoreRelease } from '../lib/core-release.mjs'
+import { readMacCandidateInventory } from './macos-guest-source.mjs'
 import { stageRelease } from '../upgrade-lib/release.mjs'
 import product from '../lib/product-runtime.cjs'
 
@@ -22,9 +23,10 @@ if (!buildRelative || !inside(buildRelative)) throw new Error('Candidate archive
 if (inside(coreRelative)) throw new Error('Archive output cannot be inside the Core')
 const release = await verifyCoreRelease(root)
 if (release.source_dirty || await fs.stat(path.join(root, 'desktop-host.json')).catch(() => null)) throw new Error('Archive only a clean shared Core, not an App-owned copy')
+const macInventory = process.platform === 'darwin' ? await readMacCandidateInventory(root, release.inventory_sha256) : undefined
 const runtime = product.loadProductRuntime(root, { required: true, full: true })
 const windows = process.platform === 'win32'
-const index = JSON.parse(await fs.readFile(path.join(root, 'core-files.json'), 'utf8'))
+const index = macInventory ?? JSON.parse(await fs.readFile(path.join(root, 'core-files.json'), 'utf8'))
 if (windows && Object.values(index.files).some(file => file.type === 'link')) throw new Error('Windows ordinary ZIP requires a materialized payload without symlinks')
 const size = Object.values(index.files).reduce((sum, file) => sum + BigInt(file.size ?? 0), 0n)
 const space = await fs.statfs(path.dirname(output), { bigint: true })

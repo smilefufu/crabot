@@ -1,11 +1,13 @@
 // Build host only. Never use an installed VM's initrd, registrations or disk as an input.
 import { createHash } from 'node:crypto'
-import { constants, createWriteStream, promises as fs } from 'node:fs'
+import { constants, createReadStream, createWriteStream, promises as fs } from 'node:fs'
 import { pipeline } from 'node:stream/promises'
+import { buffer } from 'node:stream/consumers'
 import { createGzip } from 'node:zlib'
 import path from 'node:path'
 import { verifyCoreRelease } from '../lib/core-release.mjs'
 import build from '../lib/native-build.cjs'
+import materials from '../lib/macos-vm-guest-materials.cjs'
 
 const receiver = ['scripts/execution/macos-user-guest-init.sh', 'scripts/lib/macos_user_guest_activation.py',
   'scripts/lib/macos_user_guest_handoff.py', 'scripts/lib/macos_user_guest_session.py',
@@ -15,6 +17,23 @@ const receiver = ['scripts/execution/macos-user-guest-init.sh', 'scripts/lib/mac
   'scripts/lib/macos_user_guest_prepare.py', 'scripts/lib/crabot-mac-guest-prepare.service']
 const installers = ['scripts/lib/macos-user-guest-installation.mjs', 'scripts/lib/macos-user-guest-platform.mjs']
 const sha = bytes => createHash('sha256').update(bytes).digest('hex')
+
+// Older generic Mac candidates have no guest media. Any single declared member
+// of the fixed set requires the same complete selection checked by the installer.
+export async function readMacCandidateInventory(root, releaseId) {
+  const limit = 64 * 1024 ** 2
+  const bytes = await buffer(createReadStream(path.join(root, 'core-files.json'), {
+    flags: constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK, end: limit,
+  }))
+  if (bytes.length > limit || sha(bytes) !== releaseId) throw new Error('Mac candidate Core inventory changed during packaging')
+  const index = JSON.parse(bytes)
+  const members = ['guest-release.json', 'guest-kernel.bin', 'guest-initrd.bin', 'guest-seed.tar.gz']
+  if (members.some(name => Object.hasOwn(index.files, 'crabot-native/build/Release/' + name))) {
+    const opened = await materials.openMacUserVmGuestMaterials(root, releaseId)
+    opened.close()
+  }
+  return index
+}
 
 // Native output can also contain a developer's old disks or guest media.
 // Only the compiler's two receipt sets belong in the shared Core.

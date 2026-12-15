@@ -12,6 +12,7 @@ import product from '../lib/product-runtime.cjs'
 import scrapling from '../lib/scrapling-runtime.cjs'
 import computerUse from '../lib/computer-use-runtime.cjs'
 import { verifyCoreRelease } from '../lib/core-release.mjs'
+import { readMacCandidateInventory } from './macos-guest-source.mjs'
 import { verifyDesktopAsar } from '../lib/desktop-asar.mjs'
 import { buildUbuntuMaintenanceBackend } from './ubuntu-maintenance-backend.mjs'
 
@@ -27,6 +28,7 @@ const started = performance.now()
 const stage = phase => console.log(JSON.stringify({ component: 'desktop-package', phase, elapsed_ms: Math.round(performance.now() - started) }))
 stage('source-integrity-start')
 const release = await verifyCoreRelease(core)
+if (process.platform === 'darwin') await readMacCandidateInventory(core, release.inventory_sha256)
 stage('source-integrity-done')
 function checkSource() {
   if (release.source_dirty || execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim() !== release.commit

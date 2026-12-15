@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { promises as fs } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import os from 'node:os'
@@ -8,8 +8,9 @@ import path from 'node:path'
 import { writeCoreRelease } from '../../lib/core-release.mjs'
 import { createHash } from 'node:crypto'
 import { gunzipSync } from 'node:zlib'
-import { readMacGuestSource, stageMacGuestPayload } from '../macos-guest-source.mjs'
+import { readMacCandidateInventory, readMacGuestSource, stageMacGuestPayload } from '../macos-guest-source.mjs'
 import materials from '../../lib/macos-vm-guest-materials.cjs'
+import { writeMacGuestSeed } from '../../lib/__tests__/macos-vm-guest-seed.fixture.mjs'
 
 const source = fileURLToPath(new URL('../../../', import.meta.url))
 const receiver = ['scripts/execution/macos-user-guest-init.sh', 'scripts/lib/macos_user_guest_activation.py',
@@ -231,4 +232,44 @@ test('never follows linked disk inputs or overwrites a stale staged file', { ski
     if (!link) assert.equal(await fs.readFile(file, 'utf8'), 'keep')
     await assert.rejects(fs.access(path.join(dir, 'guest-release.json')), { code: 'ENOENT' })
   }
+})
+
+test('Mac CLI and App candidate packagers reject incomplete and mismatched guest materials before writing output', { skip: process.platform !== 'darwin' }, async t => {
+  await fs.mkdir(path.join(source, '.desktop-build'), { recursive: true })
+  const temporary = await fs.mkdtemp(path.join(source, '.desktop-build/mac-guest-candidate-'))
+  t.after(() => fs.rm(temporary, { recursive: true, force: true }))
+  for (const change of ['guest-release.json', 'guest-kernel.bin', 'arch', 'source']) {
+    const core = path.join(temporary, change)
+    const seed = await writeMacGuestSeed(core, change)
+    for (const name of ['core-files.json', 'core-release.json']) await fs.unlink(path.join(core, name))
+    if (change.endsWith('.json') || change.endsWith('.bin')) await fs.unlink(path.join(seed.dir, change))
+    for (const name of ['package.json', 'product-runtime.json']) {
+      await fs.writeFile(path.join(core, name), JSON.stringify({ version: '1.0.0' }))
+    }
+    await writeCoreRelease(core, { schema_version: 1, version: '1.0.0', platform: 'darwin', arch: process.arch,
+      commit: 'a'.repeat(40), source_dirty: false })
+    for (const packer of ['archive-core.mjs', 'package-application.mjs']) {
+      const output = path.join(temporary, change + '-' + packer)
+      const child = spawnSync(process.execPath, [path.join(source, 'scripts/desktop', packer), '--candidate=true',
+        '--core=' + core, '--out=' + output], { encoding: 'utf8' })
+      assert.equal(child.status, 1)
+      assert.match(child.stderr, /CRABOT_MAC_VM_INITIALIZATION/)
+      await assert.rejects(fs.stat(output), { code: 'ENOENT' })
+    }
+  }
+})
+
+test('Mac candidate inventory keeps a complete guest and earlier general-purpose metadata usable', { skip: process.platform !== 'darwin' }, async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'mac-guest-candidate-index-')))
+  t.after(() => fs.rm(root, { recursive: true, force: true }))
+  const original = await writeMacGuestSeed(root)
+  assert.equal(Object.keys((await readMacCandidateInventory(root, original.seal)).files).length, 4)
+  const legacy = path.join(root, 'legacy')
+  await fs.mkdir(legacy)
+  for (const name of ['execution-profile.json', 'builtin-mcp-catalog.json']) await fs.writeFile(path.join(legacy, name), '{}')
+  await writeCoreRelease(legacy, { schema_version: 1, version: '1.0.0', platform: 'darwin', arch: process.arch,
+    commit: 'a'.repeat(40), source_dirty: false })
+  const { inventory_sha256: seal } = JSON.parse(await fs.readFile(path.join(legacy, 'core-release.json')))
+  assert.equal(Object.keys((await readMacCandidateInventory(legacy, seal)).files).length, 2)
+  await assert.rejects(readMacCandidateInventory(legacy, original.seal), /inventory changed/)
 })
