@@ -6,7 +6,10 @@ import os from 'node:os'
 import path from 'node:path'
 import { ModuleBase, mountChannel, RpcError } from 'crabot-shared'
 import { CordisChannelHost } from './channel-host.js'
-vi.mock('crabot-shared', async original => ({ ...await original<typeof import('crabot-shared')>(), getProcessRpcPeer: () => ({}) }))
+vi.mock('crabot-shared/dist/runtime-rpc.js', async original => ({
+  ...await original<typeof import('crabot-shared/dist/runtime-rpc.js')>(),
+  getProcessRpcPeer: () => ({}),
+}))
 afterEach(() => vi.restoreAllMocks())
 
 describe('Cordis platform business adapter', () => {

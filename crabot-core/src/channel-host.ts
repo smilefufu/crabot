@@ -1,6 +1,8 @@
 import path from 'node:path'
 import { Context } from 'cordis'
-import { ModuleBase, getProcessRpcPeer, type Event, type ChannelService, type HealthResult } from 'crabot-shared'
+import type { Event, ChannelService, HealthResult } from 'crabot-shared'
+import { ModuleBase } from 'crabot-shared/dist/module-base.js'
+import { getProcessRpcPeer } from 'crabot-shared/dist/runtime-rpc.js'
 
 interface ChannelConfig {
   module_id: string
