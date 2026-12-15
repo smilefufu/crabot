@@ -225,6 +225,63 @@ describe.skipIf(process.platform === 'win32')('qualified personal external execu
     expect(f.persisted()).toEqual([])
   })
 
+  it.each([
+    { stage: 'verify', keep: 'none' },
+    { stage: 'mark', keep: 'original' },
+    { stage: 'launch', keep: 'none' },
+    { stage: 'launch', keep: 'pending' },
+  ] as const)('settles a failed open during another exit check ($stage, retain $keep)', async ({ stage, keep }) => {
+    const f = await fixture()
+    const opening = deferred<void>(), proceed = deferred<void>(), checking = deferred<void>(), finish = deferred<void>()
+    const first = await f.call(f.register(fresh()))
+    if (!('session_id' in first)) throw new Error('expected a worker session')
+    const pause = async () => {
+      opening.resolve();await proceed.promise
+      if (stage !== 'mark') throw forbid()
+    }
+    const launched = stage === 'launch'
+    if (launched) f.beforeLaunch.mockImplementationOnce(pause)
+    else f.beforeVerify.mockResolvedValueOnce(undefined).mockImplementationOnce(pause)
+    const failed = expect(f.call(f.register(fresh()))).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' })
+    await opening.promise
+    const [original, pending] = f.persisted()
+    expect(pending.phase).toBe(launched ? 'dispatching' : 'prepared')
+    const retained = { none: [], original: [original], pending: [pending] }[keep]
+    f.host.confirmStopped.mockImplementationOnce(async () => { checking.resolve();await finish.promise;return keep !== 'original' })
+      .mockImplementation(async p => keep !== 'pending' && p.presence_id === pending.presence_id)
+    const closing = f.call({ operation: 'close', session_id: first.session_id })
+    await checking.promise
+    proceed.resolve()
+    await failed
+    expect(f.persisted()).toEqual([original, pending])
+    expect(f.host.confirmStopped).toHaveBeenCalledOnce()
+    finish.resolve()
+    if (keep === 'original') await expect(closing).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' })
+    else await expect(closing).resolves.toEqual({ stopped: true })
+    const expected = launched ? [original.presence_id, pending.presence_id] : [original.presence_id]
+    await vi.waitFor(() => expect(f.host.confirmStopped.mock.calls.map(([p]) => p.presence_id)).toEqual(expected))
+    await vi.waitFor(() => expect(f.persisted()).toEqual(retained))
+    expect(f.launches).toEqual(expected)
+    expect(f.native.close).toHaveBeenCalledOnce()
+    await Promise.all(Array.from({ length: 3 - retained.length }, () => f.call(f.register(fresh()))))
+    await expect(f.call(f.register(fresh()))).rejects.toMatchObject({ code: 'CAPACITY_WAIT' })
+  })
+
+  it('never cancels an uncertain dispatch mark as a busy writer refusal', async () => {
+    const f = await fixture(), rename = fs.renameSync
+    const cancel = vi.spyOn(f.presence, 'cancelPrepared')
+    const publish = vi.spyOn(fs, 'renameSync').mockImplementationOnce(rename).mockImplementationOnce((from, to) => {
+      rename(from, to);throw Error('mark published before confirmation')
+    })
+    try {
+      await expect(f.call(f.register(fresh()))).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' })
+    } finally { publish.mockRestore() }
+    expect(f.persisted().map(p => p.phase)).toEqual(['dispatching'])
+    expect(cancel).not.toHaveBeenCalled()
+    expect(f.launches).toEqual([])
+    await expect(f.call(f.register(fresh()))).rejects.toMatchObject({ code: 'NOT_READY' })
+  })
+
   it('can cancel two concurrent undispatched preparations without holding the writer between synchronous removals', async () => {
     const f = await fixture(), failBoth = deferred<void>()
     let checks = 0

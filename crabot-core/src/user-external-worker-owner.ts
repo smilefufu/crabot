@@ -158,6 +158,8 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
       await origin.claimOpen(signal)
       await verify()
       check()
+      // A busy writer has not attempted the mark. Keep this reservation cancellable.
+      if (this.pendingRelease) throw unknown()
       // A failed persistent mark can already have reached disk. Never cancel a possibly dispatched entry.
       entry.dispatchAttempted = true
       this.presences.markDispatching(presence.presence_id)
@@ -172,7 +174,12 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
       abort.abort()
       if (entry) {
         entry.inFlight = false
-        try { await this.retire(entry) } catch { throw unknown() }
+        const cleanup = this.retire(entry, true)
+        if (this.pendingRelease) {
+          void cleanup.catch(() => {})
+          throw unknown()
+        }
+        try { await cleanup } catch { throw unknown() }
       }
       throw entry?.dispatchAttempted ? unknown() : preflightError(error)
     } finally {
@@ -188,14 +195,15 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
     }
   }
 
-  private async releasePresence(entry: Session): Promise<void> {
+  private async releasePresence(entry: Session, failedOpen: boolean): Promise<void> {
     const previous = this.pendingRelease
-    if (previous && !this.draining && !this.revoked.has(entry.owner)) throw unknown()
+    const callerCanRetry = !failedOpen && !this.draining && !this.revoked.has(entry.owner)
+    if (previous && callerCanRetry) throw unknown()
     const release = () => {
       if (!entry.dispatchAttempted) return this.presences.cancelPrepared(entry.presence.presence_id)
       return this.presences.settleExited(entry.presence.presence_id, new AbortController().signal)
     }
-    // Revoked sessions have no caller left to retry a busy writer. Each of the three can check its own receipt.
+    // A failed open never returned a handle. Like a revoked session, it has no caller to retry cleanup.
     const pending = previous ? previous.catch(() => {}).then(release) : release()
     if (!pending) return
     this.pendingRelease = pending
@@ -206,7 +214,7 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
     }
   }
 
-  private retire(entry: Session): Promise<void> {
+  private retire(entry: Session, failedOpen = false): Promise<void> {
     entry.abort.abort()
     if (entry.inFlight) return Promise.reject(unknown())
     if (entry.cleanup) return entry.cleanup
@@ -215,7 +223,7 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
         entry.stopAttempted = true
         try { await entry.native.close() } catch { /* Only the native exit proof can settle this presence. */ }
       }
-      await this.releasePresence(entry)
+      await this.releasePresence(entry, failedOpen)
       if (this.sessions.get(entry.id) === entry) this.sessions.delete(entry.id)
     }).catch(() => { throw unknown() }).finally(() => { entry.cleanup = undefined })
     return entry.cleanup
