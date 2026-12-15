@@ -105,6 +105,35 @@ describe('exact original removal under durable Root intent', () => {
     expect(f.removed).toEqual([workId, auxiliaryId])
   })
 
+  it.each(['unchanged', 'changed'] as const)('rechecks the %s remaining role after expiry at its durable dispatch', async state => {
+    const f = fixture()
+    const firstRequest = {
+      ...f.input,
+      assertCurrent() {
+        f.input.assertCurrent()
+        if (f.durable()[1].state === 'dispatching') throw new Error('original-authority-expired')
+      },
+    }
+    await expect(removeExecutionPriorBootObjects(firstRequest)).rejects.toThrow('original-authority-expired')
+    expect(f.removed).toEqual([workId])
+    expect(f.durable().map(row => row.state)).toEqual(['absent', 'dispatching'])
+
+    f.resume()
+    f.platform.container.mockClear()
+    if (state === 'changed') {
+      f.auxiliary.HostConfig.Memory++
+      await expect(removeExecutionPriorBootObjects(f.input)).rejects.toThrow('OUTCOME_UNKNOWN')
+      expect(f.removed).toEqual([workId])
+      expect(f.durable().map(row => row.state)).toEqual(['absent', 'dispatching'])
+    } else {
+      await removeExecutionPriorBootObjects(f.input)
+      expect(f.removed).toEqual([workId, auxiliaryId])
+      expect(f.durable().map(row => row.state)).toEqual(['absent', 'absent'])
+    }
+    expect(f.platform.container).toHaveBeenCalledWith(workId)
+    expect(f.platform.container).toHaveBeenCalledWith(auxiliaryId)
+  })
+
   it('continues the same intent after absence persistence fails without deleting that target again', async () => {
     const f = fixture(), save = f.persist.getMockImplementation()!
     f.persist.mockImplementationOnce(save).mockImplementationOnce(() => { throw new Error('controlled save failure') })
