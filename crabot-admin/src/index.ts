@@ -320,6 +320,9 @@ import { SubAgentManager, resolveSubAgentModel } from './subagent-manager.js'
 import { getPresetVendors, initVendorRegistry } from './vendor-registry.js'
 import { Cron } from 'croner'
 import { ScheduleEngine } from './schedule-engine.js'
+import { SystemExecutionTurn } from './system-execution-turn.js'
+import { SystemScheduleDispatch } from './system-schedule-dispatch.js'
+import { SystemScheduleIntake, sameSchedulePlan } from './system-schedule-intake.js'
 import { renderScheduleInstruction } from './schedule-instruction.js'
 import {
   collectDialogObjectChannelSessions,
@@ -848,6 +851,11 @@ export class AdminModule extends ModuleBase {
 
   // 调度引擎
   private scheduleEngine: ScheduleEngine
+  private readonly systemExecutionTurns: boolean
+  private systemTurns?: SystemExecutionTurn
+  private systemScheduleStore?: SystemScheduleIntake
+  private systemScheduleDispatch?: SystemScheduleDispatch
+  private schedulesUnreadable = false
 
   // Memory v2 REST router
   private memoryV2Router!: ReturnType<typeof createMemoryV2RestRouter>
@@ -902,6 +910,8 @@ export class AdminModule extends ModuleBase {
   ) {
     super(moduleConfig)
     this.adminConfig = { ...DEFAULT_ADMIN_CONFIG, ...adminConfig }
+    this.systemExecutionTurns = process.env.CRABOT_SYSTEM_EXECUTION_TURNS === '1'
+    delete process.env.CRABOT_SYSTEM_EXECUTION_TURNS
     this.workspaceService = new WorkspaceService({ dataRoot: path.resolve(this.adminConfig.data_dir, '..'),
       storageRoot: process.env.WORKER_WORKSPACES_DIR || undefined,
       execution: async () => WorkspaceExecutionInventorySchema.parse(await this.callAgentRpc('get_workspace_execution_admin', {})) })
@@ -1033,7 +1043,10 @@ export class AdminModule extends ModuleBase {
       parseInt(process.env.CRABOT_PORT_OFFSET || '0', 10)
     )
     this.scheduleEngine = new ScheduleEngine({
-      onTrigger: (schedule) => this.handleScheduleTrigger(schedule),
+      includeScheduledFor: this.systemExecutionTurns,
+      onTrigger: (schedule, scheduledFor) => scheduledFor === undefined
+        ? this.handleScheduleTrigger(schedule)
+        : this.admitSystemSchedule(schedule, scheduledFor),
     })
 
     this.onboardingManager = new OnboardingManager()
@@ -1480,10 +1493,8 @@ export class AdminModule extends ModuleBase {
         console.error('[Admin] worker implementation bootstrap failed (will retry on next start):',
           error instanceof Error ? error.message : String(error))
       }
-      const allSchedules = Array.from(this.schedules.values())
-      this.scheduleEngine.startAll(allSchedules)
-      console.log(`[Admin] ScheduleEngine started with ${allSchedules.filter(s => s.enabled).length} active schedules`)
       this.cutoverActivated = true
+      this.startSchedules()
     }
 
     // 启动 Web 服务器
@@ -1526,6 +1537,10 @@ export class AdminModule extends ModuleBase {
 
   protected override async onStop(): Promise<void> {
     this.stopCoreAgentCutoverRetry()
+    if (this.systemExecutionTurns) {
+      this.scheduleEngine.stop()
+      await this.stopSystemSchedules()
+    }
     const onboardingStop = this.onboardingManager.shutdown()
     void onboardingStop.catch(() => {})
     await this.workspaceService.close()
@@ -1544,8 +1559,7 @@ export class AdminModule extends ModuleBase {
     // 停止 waiting_human 超时扫描器
     if (this.waitingHumanScanTimer) clearInterval(this.waitingHumanScanTimer)
 
-    // 停止调度引擎
-    this.scheduleEngine.stop()
+    if (!this.systemExecutionTurns) this.scheduleEngine.stop()
 
     // 保存数据
     await this.saveData()
@@ -1611,6 +1625,7 @@ export class AdminModule extends ModuleBase {
             this.agentPort = port
           }
           this.wakeCoreAgentCutover()
+          void this.systemScheduleDispatch?.wake()
           this.voiceAdmin.replayPending().catch(() => console.warn('[Admin] Voice pending batches remain durable; replay will retry'))
           console.log(`[Admin] Core Agent started (port=${port}), publishing invalidation hint...`)
           this.publishAgentConfigInvalidation().catch((err: Error) => {
@@ -5854,6 +5869,10 @@ export class AdminModule extends ModuleBase {
     try {
       const schedulesData = await fs.readFile(this.schedulesFilePath, 'utf-8')
       const schedulesArray = JSON.parse(schedulesData) as Schedule[]
+      if (this.systemExecutionTurns && (!Array.isArray(schedulesArray)
+        || schedulesArray.some(s => !s?.id || !s.trigger) || new Set(schedulesArray.map(s => s.id)).size !== schedulesArray.length)) {
+        throw new Error('无法核实原定时计划。')
+      }
       for (const schedule of schedulesArray) {
         this.schedules.set(schedule.id, schedule)
       }
@@ -5861,8 +5880,13 @@ export class AdminModule extends ModuleBase {
 
       // 一次性迁移 legacy task_template.input.target_* → target_session（幂等，跑失败 no-op）
       await this.runScheduleMigration()
-    } catch {
-      console.log('[Admin] No existing schedules data')
+    } catch (error) {
+      if (this.systemExecutionTurns && (error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        this.schedulesUnreadable = true
+        console.error('[Admin] 无法读取原定时计划，已暂停定时服务。请核对 schedules.json 和访问权限后重启实例。')
+      } else {
+        console.log('[Admin] No existing schedules data')
+      }
     }
 
     // Legacy Admin tasks are no longer executable in v3. Any persisted non-terminal
@@ -5955,14 +5979,17 @@ export class AdminModule extends ModuleBase {
   }
 
   private async repairScheduleTargetSessionReference(schedule: Schedule): Promise<Schedule> {
+    const verifyOriginal = this.systemExecutionTurns && !schedule.is_builtin && !schedule.script
     const targetSessionLookup: TargetSessionRepairLookup = async (channelId, sessionId, platformSessionId, scheduleForLookup) => {
       const expectedType = scheduleForLookup?.target_session?.type
       if (platformSessionId && expectedType) {
         try {
           const sessions = await this.listChannelSessions(channelId as ModuleId)
-          const match = sessions.find(
+          const matches = sessions.filter(
             (s) => s.platform_session_id === platformSessionId && s.type === expectedType,
           )
+          const match = matches[0]
+          if (verifyOriginal && (matches.length !== 1 || match.channel_id !== channelId)) return undefined
           if (match) {
             return {
               session_id: match.id,
@@ -5978,6 +6005,7 @@ export class AdminModule extends ModuleBase {
 
       try {
         const session = await this.resolveChannelSession(channelId as ModuleId, sessionId)
+        if (verifyOriginal && (session.id !== sessionId || session.channel_id !== channelId)) return undefined
         return {
           session_id: session.id,
           type: session.type,
@@ -6045,8 +6073,12 @@ export class AdminModule extends ModuleBase {
     const friendPermissionConfigsArray = serializeFriendPermissionRecords(this.friendPermissionConfigs, this.friendStorageOverrides)
     await this.atomicWriteFile(this.friendPermissionConfigsFilePath, JSON.stringify(friendPermissionConfigsArray, null, 2))
 
-    const schedulesArray = Array.from(this.schedules.values())
-    await this.atomicWriteFile(this.schedulesFilePath, JSON.stringify(schedulesArray, null, 2))
+    if (!this.schedulesUnreadable) {
+      const schedulesArray = Array.from(this.schedules.values())
+      await this.atomicWriteFile(this.schedulesFilePath, JSON.stringify(schedulesArray, null, 2))
+      try { this.systemScheduleStore?.retireAfterSave(this.schedulesFilePath, Date.now(), schedulesArray) }
+      catch { console.warn('[Admin] 无法核实定时计划已保存，保留受理记录。请核对计划文件和可用空间。') }
+    }
 
     await this.saveTasks()
   }
@@ -6983,6 +7015,7 @@ export class AdminModule extends ModuleBase {
 
   private async handleCreateSchedule(params: CreateScheduleParams): Promise<{ schedule: ScheduleView }> {
     this.assertIngressOpen()
+    this.assertSchedulesReadable()
     // 验证 cron 表达式
     if (params.trigger.type === 'cron') {
       if (!this.isValidCronExpression(params.trigger.expression)) {
@@ -7112,6 +7145,7 @@ export class AdminModule extends ModuleBase {
 
   private async handleUpdateSchedule(params: UpdateScheduleParams): Promise<{ schedule: ScheduleView }> {
     this.assertIngressOpen()
+    this.assertSchedulesReadable()
     const existing = this.schedules.get(params.schedule_id)
     if (!existing) {
       throw new Error(AdminErrorCode.SCHEDULE_NOT_FOUND)
@@ -7178,6 +7212,7 @@ export class AdminModule extends ModuleBase {
       next_trigger_at: this.calculateNextTriggerTime(merged.trigger),
     }
 
+    if (this.systemExecutionTurns && params.enabled === false) await this.cancelSystemSchedule(existing)
     this.schedules.set(schedule.id, schedule)
 
     // 同步调度引擎
@@ -7202,6 +7237,7 @@ export class AdminModule extends ModuleBase {
 
   private async handleDeleteSchedule(params: DeleteScheduleParams): Promise<{ deleted: true }> {
     this.assertIngressOpen()
+    this.assertSchedulesReadable()
     const schedule = this.schedules.get(params.schedule_id)
     if (!schedule) {
       throw new Error(AdminErrorCode.SCHEDULE_NOT_FOUND)
@@ -7211,6 +7247,7 @@ export class AdminModule extends ModuleBase {
       throw new Error('Cannot delete builtin schedule. Use update to disable it instead.')
     }
 
+    if (this.systemExecutionTurns) await this.cancelSystemSchedule(schedule)
     this.scheduleEngine.remove(params.schedule_id)
     this.schedules.delete(params.schedule_id)
     await this.saveData()
@@ -7229,6 +7266,7 @@ export class AdminModule extends ModuleBase {
     accepted: true
     task_id?: string
   }> {
+    this.assertSchedulesReadable()
     const schedule = this.schedules.get(params.schedule_id)
     if (!schedule) {
       throw new Error(AdminErrorCode.SCHEDULE_NOT_FOUND)
@@ -7328,6 +7366,157 @@ export class AdminModule extends ModuleBase {
       return await completion
     } finally {
       if (this.dailyReflectionCompletionLock === completion) this.dailyReflectionCompletionLock = undefined
+    }
+  }
+
+  private assertSchedulesReadable(): void {
+    if (this.schedulesUnreadable) throw new RpcError('SERVICE_UNAVAILABLE', '请核实定时计划文件和访问权限后重启实例。')
+  }
+
+  private startSchedules(): void {
+    if (this.schedulesUnreadable) return
+    if (this.systemExecutionTurns && !this.systemScheduleDispatch) {
+      const turns = this.systemTurns ??= new SystemExecutionTurn(params =>
+        this.rpcClient.callModuleManagerSensitive('system_execution_turn', params, this.config.moduleId, { timeoutMs: 2000 }))
+      let store: SystemScheduleIntake | undefined
+      try {
+        store = new SystemScheduleIntake(path.resolve(this.adminConfig.data_dir), {
+          records: 4096, bytes: 8 * 1024 * 1024, lifetimeMs: 24 * 60 * 60 * 1000,
+        })
+        const review = store.restore(this.schedules, Date.now())
+        if (review.attempted.length || review.expired.length) {
+          console.warn(`[Admin] 定时交接待核实 ${review.attempted.length} 项，过期 ${review.expired.length} 项。请核对原任务记录，不会自动重发。`)
+        }
+        this.systemScheduleStore = store
+        this.systemScheduleDispatch = this.createSystemScheduleDispatch(store, turns)
+        void this.systemScheduleDispatch.wake()
+      } catch {
+        this.systemScheduleStore = undefined
+        store?.close()
+        console.error('[Admin] 无法核实本人定时受理记录，普通定时指令已暂停。请核对后台数据目录权限、原件和剩余空间后重启实例。')
+      }
+    }
+    this.scheduleEngine.startAll(Array.from(this.schedules.values()))
+  }
+
+  private createSystemScheduleDispatch(store: SystemScheduleIntake, turns: SystemExecutionTurn): SystemScheduleDispatch {
+    return new SystemScheduleDispatch(store, turns, {
+      current: id => this.cutoverActivated ? this.schedules.get(id) : undefined,
+      prepare: async plan => {
+        const port = await this.ensureAgentPort()
+        if (!port || !await this.authorizeSystemSchedule(plan, store)) return
+        if (this.agentPort === port) return port
+      },
+      send: async (port, item) => {
+        const s = item.schedule
+        try {
+          // An attempted RPC must not take the normal Agent reconnect-and-retry path.
+          const result = await this.rpcClient.call<unknown, { accepted: true }>(port, 'trigger_schedule', {
+            schedule_id: s.id, trigger_id: item.trigger_id, schedule_name: s.name,
+            ...item.instruction, target_session: s.target_session,
+            ...(s.creator_friend_id ? { creator_friend_id: s.creator_friend_id } : {}),
+          }, this.config.moduleId)
+          if (result?.accepted !== true) throw new Error('未收到原 Agent 的接收确认。')
+        } catch (error) {
+          if (error instanceof RpcCallError && error.code === 'AGENT_SCHEDULE_AUTH_REVOKED'
+            && error.details?.disable_schedule === true) await this.revokeSystemSchedule(s, store)
+          throw error
+        }
+      },
+      confirmed: item => this.publishAdminEvent('admin.schedule_triggered', {
+        schedule_id: item.schedule.id, trigger_id: item.trigger_id, trigger_type: item.schedule.trigger.type,
+      }),
+      report: stage => console.warn(`[Admin] 定时处理未完成（${stage}）。请检查执行保护、原计划和 Agent 记录，未核实的交接不会重发。`),
+    })
+  }
+
+  private async stopSystemSchedules(): Promise<void> {
+    const dispatch = this.systemScheduleDispatch
+    const store = this.systemScheduleStore
+    const turns = this.systemTurns
+    this.systemScheduleDispatch = undefined
+    this.systemScheduleStore = undefined
+    this.systemTurns = undefined
+    try { await Promise.all([dispatch?.stop(), turns?.stop()]) }
+    catch { console.warn('[Admin] 定时执行机会归还未确认，等待原服务核实或到期。') }
+    finally { store?.close() }
+  }
+
+  private async cancelSystemSchedule(plan: Schedule): Promise<void> {
+    if (!this.systemExecutionTurns || plan.is_builtin || plan.script || plan.task_template?.type === 'memory_curate') return
+    if (!this.systemScheduleDispatch) throw new RpcError('SERVICE_UNAVAILABLE', '无法核实待办，请修复定时受理记录后再试。')
+    await this.systemScheduleDispatch.cancel(plan.id)
+    if (this.schedules.get(plan.id) !== plan) throw new RpcError('ADMIN_SCHEDULE_CONTENT_CHANGED', '定时计划已变化，请刷新后再试。')
+  }
+
+  private async revokeSystemSchedule(plan: Schedule, store: SystemScheduleIntake): Promise<void> {
+    const current = this.schedules.get(plan.id)
+    if (!current || this.systemScheduleStore !== store || !sameSchedulePlan(plan, current)) return
+    await this.cancelSystemSchedule(current)
+    if (this.systemScheduleStore !== store || !current.enabled) return
+    this.scheduleEngine.disable(current.id)
+    this.schedules.set(current.id, { ...current, enabled: false, updated_at: generateTimestamp() })
+    await this.saveData()
+  }
+
+  private async authorizeSystemSchedule(plan: Schedule, store: SystemScheduleIntake): Promise<boolean> {
+    const target = plan.target_session, creator = plan.creator_friend_id
+    if (!target?.channel_id || !target.session_id || !['private', 'group'].includes(target.type)) return false
+    const adminMaster = target.channel_id === 'admin-web' && target.session_id === 'admin-chat' && creator === 'master'
+    if (target.type === 'private' && !adminMaster && (!creator || !this.friends.has(creator))) {
+      await this.revokeSystemSchedule(plan, store)
+      return false
+    }
+    const context = { channel_id: target.channel_id, session_id: target.session_id, session_type: target.type }
+    try {
+      await resolvePermissionSessionTarget(context, {
+        channelIds: () => [],
+        getSession: async (channel, session) => {
+          const original = await this.resolveChannelSession(channel, session)
+          if (target.platform_session_id && target.platform_session_id !== original.platform_session_id) {
+            throw new Error('定时目标与原会话不符。')
+          }
+          return original
+        },
+      })
+    } catch (error) {
+      if (error instanceof RpcError && error.code === 'NOT_FOUND') await this.revokeSystemSchedule(plan, store)
+      return false
+    }
+    const permissions = await this.resolvePrincipalPermissions({
+      ...context, ...(target.type === 'private' ? { sender_friend_id: creator } : {}),
+    })
+    if (permissions.sources?.fallback || !permissions.resolved?.cli_access) return false
+    if (permissions.resolved.cli_access.schedule === 'write') return true
+    await this.revokeSystemSchedule(plan, store)
+    return false
+  }
+
+  private async admitSystemSchedule(timer: Schedule, scheduledFor: string): Promise<void> {
+    const store = this.systemScheduleStore, plan = this.schedules.get(timer.id)
+    if (!store || !this.cutoverActivated || !plan?.enabled || !sameSchedulePlan(timer, plan)) return
+    try {
+      const repaired = plan.target_session?.channel_id === 'admin-web' ? plan : await this.repairScheduleTargetSessionReference(plan)
+      if (this.systemScheduleStore !== store || this.schedules.get(plan.id) !== plan) return
+      if (repaired !== plan) {
+        this.schedules.set(plan.id, repaired)
+        if (repaired.trigger.type !== 'once') this.scheduleEngine.update(plan.id, repaired)
+        await this.saveData()
+      }
+      if (!await this.authorizeSystemSchedule(repaired, store)) {
+        console.warn('[Admin] 未受理本次定时指令，请核对原会话和创建权限。')
+        return
+      }
+      if (this.systemScheduleStore === store && store.needsRetirement(Date.now())) await this.saveData()
+      if (this.systemScheduleStore !== store || !this.cutoverActivated || this.schedules.get(plan.id) !== repaired) return
+      const item = store.admit(repaired, scheduledFor, Date.now(), this.calculateNextTriggerTime(repaired.trigger))
+      if (!isDeepStrictEqual(item.schedule, JSON.parse(JSON.stringify(repaired)))) return
+      this.schedules.set(plan.id, item.applied)
+      if (!item.applied.enabled) this.scheduleEngine.disable(plan.id)
+      await this.saveData()
+      if (this.systemScheduleStore === store) void this.systemScheduleDispatch?.wake()
+    } catch {
+      console.error('[Admin] 无法核实本次定时受理。请核对原计划、会话权限、待核记录和可用空间后重启实例。')
     }
   }
 
@@ -8906,7 +9095,7 @@ export class AdminModule extends ModuleBase {
     // Open ingress before arming timers: an already-due one-shot must never fire into
     // the management-only gate and be lost.
     this.cutoverActivated = true
-    this.scheduleEngine.startAll(Array.from(this.schedules.values()))
+    this.startSchedules()
     this.cutoverRecoveryReason = null
   }
 
@@ -8926,6 +9115,7 @@ export class AdminModule extends ModuleBase {
           this.cutoverActivated = false
           this.configInvalidationPublicationEnabled = false
           this.scheduleEngine.stop()
+          await this.stopSystemSchedules()
           throw error
         }
       })

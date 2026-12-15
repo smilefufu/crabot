@@ -1,0 +1,259 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import AdminModule from './index.js'
+import type { Schedule } from './types.js'
+
+function plan(id = 'scheduled'): Schedule {
+  return {
+    id, name: 'original', enabled: true, execution_count: 0, creator_friend_id: 'master',
+    trigger: { type: 'once', execute_at: new Date(Date.now() - 500).toISOString() },
+    task_template: { title: 'at {{datetime}}', input: { date: '{{date}}' }, priority: 'normal', tags: [] },
+    target_session: { channel_id: 'admin-web', session_id: 'admin-chat', type: 'private' },
+    created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+  }
+}
+
+describe.skipIf(!process.getuid)('real Admin automatic schedule admission on a managed system', () => {
+  let root: string
+  let admin: any
+  let rpc: ReturnType<typeof vi.fn>
+  let control: ReturnType<typeof vi.fn>
+  function launch() {
+    vi.stubEnv('CRABOT_SYSTEM_EXECUTION_TURNS', '1')
+    admin = new AdminModule({
+      moduleId: 'admin-web', moduleType: 'admin', version: '0.1.0', protocolVersion: '0.1.0', port: 19802, subscriptions: [],
+    }, { data_dir: root, web_port: 13802, password_env: 'TEST_ADMIN', jwt_secret_env: 'TEST_JWT', token_ttl: 3600 })
+    admin.permissionTemplateManager.initSystemTemplates()
+    admin.dataLoaded = true
+    admin.cutoverActivated = true
+    admin.agentPort = 19002
+    admin.publishAdminEvent = vi.fn()
+    control = vi.fn(async (_method, p) => p.action === 'finish'
+      ? { state: 'finished', turn_id: p.turn_id }
+      : { state: 'ready', turn_id: p.turn_id, valid_for_ms: 5000 })
+    rpc = vi.fn(async () => ({ accepted: true }))
+    admin.rpcClient.callModuleManagerSensitive = control
+    admin.rpcClient.call = rpc
+  }
+  beforeEach(() => {
+    root = mkdtempSync(join(realpathSync(tmpdir()), 'system-admin-intake-'))
+    launch()
+  })
+  afterEach(async () => {
+    admin.scheduleEngine.stop()
+    await admin.stopSystemSchedules?.()
+    vi.unstubAllEnvs()
+    rmSync(root, { recursive: true, force: true })
+  })
+  async function due(s: Schedule) {
+    admin.schedules.set(s.id, s)
+    admin.startSchedules()
+    await vi.waitFor(() => expect(admin.schedules.get(s.id).execution_count).toBe(1))
+  }
+  async function restart(previous: Schedule) {
+    admin.scheduleEngine.stop()
+    await admin.stopSystemSchedules()
+    launch()
+    admin.schedules.set(previous.id, previous)
+    admin.startSchedules()
+  }
+
+  it('requests a turn without any business fields and sends the frozen once instruction exactly once', async () => {
+    const s = plan()
+    await due(s)
+    await vi.waitFor(() => expect(rpc).toHaveBeenCalledTimes(1))
+    const [method, request] = control.mock.calls[0]
+    expect(method).toBe('system_execution_turn')
+    expect(Object.keys(request).sort()).toEqual(['action', 'turn_id'])
+    expect(request.action).toBe('request')
+    const applied = admin.schedules.get(s.id)
+    expect(applied).toMatchObject({ enabled: false, execution_count: 1 })
+    const [port, operation, payload] = rpc.mock.calls[0]
+    expect([port, operation]).toEqual([19002, 'trigger_schedule'])
+    expect(payload).toMatchObject({ schedule_id: s.id, creator_friend_id: 'master', target_session: s.target_session,
+      title: 'at ' + applied.last_triggered_at, input: { date: applied.last_triggered_at.slice(0, 10) } })
+    expect(payload.trigger_id).not.toBe(request.turn_id)
+    expect(admin.publishAdminEvent).toHaveBeenCalledWith('admin.schedule_triggered', {
+      schedule_id: s.id, trigger_id: payload.trigger_id, trigger_type: 'once',
+    })
+    expect(control.mock.calls.at(-1)?.[1]).toEqual({ action: 'finish', turn_id: request.turn_id })
+    await restart(s)
+    await admin.systemScheduleDispatch.wake()
+    expect(admin.schedules.get(s.id).execution_count).toBe(1)
+    expect(rpc).not.toHaveBeenCalled()
+    expect(control).not.toHaveBeenCalled()
+  })
+
+  it('leaves a lost business response pending review without a retry, event or double count', async () => {
+    const s = plan()
+    rpc.mockRejectedValueOnce(new Error('receipt lost'))
+    await due(s)
+    await vi.waitFor(() => expect(rpc).toHaveBeenCalledTimes(1))
+    expect(admin.publishAdminEvent).not.toHaveBeenCalled()
+    await restart(s)
+    await admin.systemScheduleDispatch.wake()
+    expect(admin.systemScheduleStore.restore(admin.schedules, Date.now()).attempted).toHaveLength(1)
+    expect(rpc).not.toHaveBeenCalled()
+    expect(control).not.toHaveBeenCalled()
+  })
+
+  it('resumes an unattempted original occurrence on restart when no agent was available', async () => {
+    const s = plan()
+    admin.ensureAgentPort = async () => 0
+    await due(s)
+    const [original] = admin.systemScheduleStore.waiting(Date.now())
+    expect(rpc).not.toHaveBeenCalled()
+    await restart(s)
+    await vi.waitFor(() => expect(rpc).toHaveBeenCalledTimes(1))
+    expect(rpc.mock.calls[0][2].trigger_id).toBe(original.trigger_id)
+  })
+
+  it.each(['disable', 'delete'])('withdraws on %s even after once auto-disable', async kind => {
+    const s = plan()
+    control.mockImplementationOnce(async (_method, p) => ({ state: 'waiting', turn_id: p.turn_id, retry_after_ms: 30000 }))
+    await due(s)
+    await vi.waitFor(() => expect(control).toHaveBeenCalledTimes(1))
+    if (kind === 'disable') await admin.handleUpdateSchedule({ schedule_id: s.id, enabled: false })
+    else await admin.handleDeleteSchedule({ schedule_id: s.id })
+    expect(rpc).not.toHaveBeenCalled()
+    expect(admin.systemScheduleStore.waiting(Date.now())).toEqual([])
+    await restart(s)
+    await admin.systemScheduleDispatch.wake()
+    expect(rpc).not.toHaveBeenCalled()
+    expect(control).not.toHaveBeenCalled()
+  })
+
+  it('refuses an untrusted private creator before accepting, and verifies group write without a private identity', async () => {
+    const s = plan()
+    admin.startSchedules()
+    const other = { ...s, creator_friend_id: 'unknown' }
+    admin.schedules.set(s.id, other)
+    await admin.admitSystemSchedule(other, (s.trigger as { execute_at: string }).execute_at)
+    expect(control).not.toHaveBeenCalled()
+    expect(admin.schedules.get(s.id)).toMatchObject({ enabled: false, execution_count: 0 })
+    const g = { ...plan('group'), creator_friend_id: undefined, target_session: {
+      channel_id: 'group-channel', session_id: 'thread', type: 'group' as const,
+    }}
+    admin.resolveChannelSession = async () => ({ id: 'thread', channel_id: 'group-channel', type: 'group' })
+    admin.resolvePrincipalPermissions = vi.fn(async () => ({ resolved: { cli_access: { schedule: 'write' } } }))
+    admin.schedules.set(g.id, g)
+    await admin.admitSystemSchedule(g, (g.trigger as { execute_at: string }).execute_at)
+    await vi.waitFor(() => expect(rpc).toHaveBeenCalledTimes(1))
+    expect(rpc.mock.calls[0][2]).not.toHaveProperty('creator_friend_id')
+    expect(admin.resolvePrincipalPermissions).toHaveBeenCalledTimes(3)
+    for (const [context] of admin.resolvePrincipalPermissions.mock.calls) {
+      expect(context).toEqual({ channel_id: 'group-channel', session_id: 'thread', session_type: 'group' })
+    }
+  })
+
+  it('rechecks authorization and cancels a revoked occurrence after waiting', async () => {
+    const s = plan()
+    let allowed = true
+    admin.resolvePrincipalPermissions = async () => ({ resolved: { cli_access: { schedule: allowed ? 'write' : 'none' } } })
+    control.mockImplementationOnce(async (_method, p) => {
+      allowed = false
+      return { state: 'ready', turn_id: p.turn_id, valid_for_ms: 5000 }
+    })
+    await due(s)
+    await vi.waitFor(() => expect(control).toHaveBeenCalledTimes(2))
+    expect(rpc).not.toHaveBeenCalled()
+    expect(admin.systemScheduleStore.waiting(Date.now())).toEqual([])
+  })
+
+  it('never follows the legacy branch if the private store is unavailable', async () => {
+    const s = plan()
+    admin.startSchedules()
+    await admin.stopSystemSchedules()
+    chmodSync(join(root, 'system-intake'), 0o750)
+    admin.schedules.set(s.id, s)
+    admin.startSchedules()
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(rpc).not.toHaveBeenCalled()
+    expect(control).not.toHaveBeenCalled()
+    expect(admin.schedules.get(s.id).execution_count).toBe(0)
+  })
+
+  it('does not replace an unreadable schedule file during normal saves or dispatch partial plans', async () => {
+    const file = join(root, 'schedules.json')
+    writeFileSync(file, '[{"id":"cut-short"')
+    await admin.loadData()
+    admin.startSchedules()
+    await admin.saveData()
+    expect(readFileSync(file, 'utf8')).toBe('[{"id":"cut-short"')
+    expect(admin.systemScheduleDispatch).toBeUndefined()
+    await expect(admin.handleDeleteSchedule({ schedule_id: 'cut-short' })).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
+    expect(control).not.toHaveBeenCalled()
+  })
+
+  it('keeps personal automatic schedules on their existing route without opening an intake file', async () => {
+    vi.stubEnv('CRABOT_SYSTEM_EXECUTION_TURNS', undefined)
+    const personal: any = new AdminModule(admin.config, admin.adminConfig)
+    const s = plan()
+    personal.handleScheduleTrigger = vi.fn(async () => {})
+    personal.schedules.set(s.id, s)
+    try {
+      personal.startSchedules()
+      await vi.waitFor(() => expect(personal.handleScheduleTrigger).toHaveBeenCalledWith(s))
+      expect(existsSync(join(root, 'system-intake'))).toBe(false)
+    } finally { personal.scheduleEngine.stop() }
+  })
+
+  it('never adopts an unrelated group returned for an unbound local session during startup or automatic intake', async () => {
+    const s = { ...plan(), target_session: { channel_id: 'channel', session_id: 'original', type: 'group' as const } }
+    admin.resolveChannelSession = async () => ({ id: 'other', type: 'group', channel_id: 'channel', platform_session_id: 'unrelated' })
+    admin.resolvePrincipalPermissions = async () => ({ resolved: { cli_access: { schedule: 'write' } } })
+    admin.schedules.set(s.id, s)
+    await admin.runScheduleMigration()
+    expect(admin.schedules.get(s.id).target_session).toEqual(s.target_session)
+    admin.startSchedules()
+    await admin.admitSystemSchedule(s, (s.trigger as { execute_at: string }).execute_at)
+    expect(admin.schedules.get(s.id).target_session).toEqual(s.target_session)
+    expect(admin.systemScheduleStore.waiting(Date.now())).toEqual([])
+    expect(control).not.toHaveBeenCalled()
+  })
+
+  it('retains the original occurrence through a transient lookup failure and a different platform identity', async () => {
+    const g = { ...plan(), target_session: {
+      channel_id: 'channel', session_id: 'group', type: 'group' as const, platform_session_id: 'original',
+    }}
+    let identity = 'original'
+    admin.listChannelSessions = async () => []
+    admin.resolveChannelSession = async () => {
+      if (!identity) throw new Error('channel is unavailable')
+      return { id: 'group', channel_id: 'channel', type: 'group', platform_session_id: identity }
+    }
+    admin.resolvePrincipalPermissions = async () => ({ resolved: { cli_access: { schedule: 'write' } } })
+    control.mockImplementationOnce(async (_method, p) => {
+      identity = ''
+      return { state: 'ready', turn_id: p.turn_id, valid_for_ms: 5000 }
+    })
+    await due(g)
+    await admin.systemScheduleDispatch.wake()
+    const [original] = admin.systemScheduleStore.waiting(Date.now())
+    identity = 'different'
+    await admin.systemScheduleDispatch.wake()
+    expect(rpc).not.toHaveBeenCalled()
+    expect(control).toHaveBeenCalledTimes(2)
+    identity = 'original'
+    await admin.systemScheduleDispatch.wake()
+    expect(rpc).toHaveBeenCalledTimes(1)
+    expect(rpc.mock.calls[0][2]).toMatchObject({ target_session: g.target_session, trigger_id: original.trigger_id })
+  })
+
+  it('keeps a late completion from a stopped service from settling someone else’s new dispatch', async () => {
+    let respond!: () => void
+    rpc.mockImplementationOnce(() => new Promise(resolve => { respond = () => resolve({ accepted: true }) }))
+    const s = plan()
+    await due(s)
+    await vi.waitFor(() => expect(rpc).toHaveBeenCalledTimes(1))
+    const old = admin.systemScheduleDispatch.wake()
+    await restart(s)
+    respond()
+    await old
+    expect(admin.systemScheduleStore.restore(admin.schedules, Date.now()).attempted).toHaveLength(1)
+    expect(rpc).not.toHaveBeenCalled()
+    expect(admin.publishAdminEvent).not.toHaveBeenCalled()
+  })
+})

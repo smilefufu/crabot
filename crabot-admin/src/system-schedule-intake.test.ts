@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import Database from 'better-sqlite3'
-import { chmodSync, existsSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Schedule } from './types.js'
@@ -291,6 +291,50 @@ describe.skipIf(!process.getuid)('per-instance ordinary timer intake before Agen
     expect(() => intake.admit(once('a'), due, later)).toThrow()
     expect(intake.restore(persisted, later)).toEqual({ expired: [], attempted: [b.trigger_id] })
     expect(intake.waiting(later)).toEqual([])
+  })
+
+  it('reads back the saved file and retires only confirmed original records beyond retention', () => {
+    const file = join(root, 'schedules.json'), bad = join(root, 'linked.json')
+    const a = intake.admit(once('a'), due, now), b = intake.admit(once('b'), due, now)
+    intake.begin(a.trigger_id, a.applied, now)
+    intake.begin(b.trigger_id, b.applied, now)
+    intake.confirm(a.trigger_id)
+    writeFileSync(file, JSON.stringify([a.schedule, b.applied], null, 2))
+    symlinkSync(file, bad)
+    const later = now + limits.lifetimeMs
+    expect(() => intake.retireAfterSave(bad, later, [a.schedule, b.applied])).toThrow()
+    reopen()
+    expect(() => intake.retireAfterSave(file, later, [a.applied, b.applied])).toThrow()
+    reopen()
+    expect(intake.retireAfterSave(file, later, [a.schedule, b.applied])).toBe(0)
+    writeFileSync(file, JSON.stringify([a.applied, b.applied], null, 2))
+    expect(intake.retireAfterSave(file, later + 1, [a.applied, b.applied])).toBeUndefined()
+    expect(intake.retireAfterSave(file, later + limits.lifetimeMs, [a.applied, b.applied])).toBe(1)
+    reopen()
+    expect(intake.restore(new Map(), later).attempted).toEqual([b.trigger_id])
+  })
+
+  it('recovers a full store after cancellation and expiry, with larger unrelated plans and one unknown attempt', () => {
+    intake.close()
+    intake = new SystemScheduleIntake(root, { ...limits, records: 3, bytes: 4096 })
+    const a = intake.admit(once('a'), due, now)
+    const b = intake.admit(once('b'), due, now)
+    const c = intake.admit(once('c'), due, now)
+    intake.cancelWaiting('a')
+    intake.begin(c.trigger_id, c.applied, now)
+    expect(() => intake.admit(once('d'), due, now)).toThrow()
+    const file = join(root, 'schedules.json')
+    const unrelated = { ...once('extra'), enabled: false, name: '字'.repeat(27000) }
+    const plans = [{ ...a.applied, updated_at: new Date(now + 10).toISOString() }, b.applied, c.applied, unrelated]
+    writeFileSync(file, JSON.stringify(plans, null, 2))
+    const later = now + limits.lifetimeMs
+    expect(intake.retireAfterSave(file, later, plans)).toBe(2)
+    expect(intake.restore(new Map(), later)).toEqual({ attempted: [c.trigger_id], expired: [] })
+    expect(() => intake.admit(once('a'), due, later)).toThrow()
+    expect(() => intake.admit(once('b'), due, later)).toThrow()
+    const next = new Date(later).toISOString()
+    for (const id of ['d', 'e']) intake.admit({ ...once(id), trigger: { type: 'once', execute_at: next } }, next, later)
+    expect(intake.waiting(later)).toHaveLength(2)
   })
 
   it('checks the original private directory before creating or claiming anything', () => {

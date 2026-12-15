@@ -1,7 +1,7 @@
 import Database from 'better-sqlite3'
-import { randomUUID } from 'node:crypto'
-import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, realpathSync } from 'node:fs'
-import { join } from 'node:path'
+import { createHash, randomUUID } from 'node:crypto'
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, realpathSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { renderScheduleInstruction } from './schedule-instruction.js'
 import type { Schedule } from './types.js'
@@ -53,6 +53,10 @@ function storedPlan(schedule: Schedule): Schedule {
   return JSON.parse(JSON.stringify(schedule))
 }
 
+export function sameSchedulePlan(a: Schedule, b: Schedule): boolean {
+  return samePlan(storedPlan(a), storedPlan(b))
+}
+
 function reflects(current: Schedule, applied: Schedule) {
   const observed = storedPlan(current)
   return isDeepStrictEqual(observed, storedPlan(applied))
@@ -69,6 +73,7 @@ function syncDirectory(path: string) {
 export class SystemScheduleIntake {
   private readonly db: Database.Database
   private readonly assertOriginal: () => void
+  private nextSweep = 0
 
   constructor(adminDir: string, private readonly limits: Limits) {
     if (![limits.bytes, limits.records, limits.lifetimeMs].every(n => Number.isSafeInteger(n) && n > 0)) {
@@ -193,17 +198,29 @@ export class SystemScheduleIntake {
     }).immediate()
   }
 
+  expiresAt(item: ReturnType<typeof receipt>): number {
+    return item.admitted_at + this.limits.lifetimeMs
+  }
+
+  isEligible(item: ReturnType<typeof receipt>, current: Schedule | undefined): boolean {
+    return item.phase === 'waiting' && !!current && reflects(current, item.applied)
+  }
+
   /** The caller must separately verify current authorization, capacity and the original owner.
    * Only the caller that commits this transition may attempt the original RPC. */
-  begin(id: string, current: Schedule | undefined, now: number) {
+  begin(id: string, current: Schedule | undefined, now: number, selected?: ReturnType<typeof receipt>) {
     this.assertOriginal()
     if (!current) return
     return this.db.transaction(() => {
       const row = this.db.prepare("SELECT * FROM intake WHERE trigger_id=? AND phase='waiting'").get(id) as Row | undefined
       if (!row) return
       const item = this.observe(row, now)
-      if (item.phase !== 'waiting') return
-      if (!reflects(current, item.applied)) return
+      if (!this.isEligible(item, current)) return
+      if (selected && !isDeepStrictEqual(selected, item)) throw new Error('等待期间定时受理记录有变化。')
+      const original = renderScheduleInstruction(item.schedule, new Date(item.admitted_at))
+      if (!original || !isDeepStrictEqual(JSON.parse(JSON.stringify(original)), item.instruction)) {
+        throw new Error('无法核实已保存的定时指令。')
+      }
       this.transition(id, 'attempted')
       item.phase = 'attempted'
       return item
@@ -227,20 +244,64 @@ export class SystemScheduleIntake {
     }).immediate()
   }
 
+  needsRetirement(now: number): boolean {
+    if (now < this.nextSweep) return false
+    this.assertOriginal()
+    const due = this.db.prepare("SELECT 1 FROM intake WHERE phase!='attempted' AND json_extract(body,'$.admitted_at')<=? LIMIT 1")
+      .get(now - this.limits.lifetimeMs)
+    if (!due) this.nextSweep = now + Math.min(60_000, this.limits.lifetimeMs)
+    return !!due
+  }
+
+  /** Compare the file under the Admin save lock. Unrelated plans do not count against the intake budget. */
+  retireAfterSave(file: string, now: number, saved: readonly Schedule[]) {
+    if (now < this.nextSweep) return
+    if (!this.needsRetirement(now)) return 0
+    this.nextSweep = now + Math.min(60_000, this.limits.lifetimeMs)
+    const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW)
+    try {
+      const source = fstatSync(fd)
+      const expected = JSON.stringify(saved, null, 2)
+      if (!source.isFile() || source.uid !== process.getuid?.() || source.nlink !== 1 || source.size !== Buffer.byteLength(expected)) {
+        throw new Error('无法核实原定时计划文件。')
+      }
+      fsyncSync(fd)
+      syncDirectory(dirname(file))
+      const chunk = Buffer.alloc(64 * 1024), actual = createHash('sha256')
+      for (let pos = 0; pos < source.size;) {
+        const n = readSync(fd, chunk, 0, Math.min(chunk.length, source.size - pos), pos)
+        if (!n) throw new Error('无法读回原定时计划文件。')
+        actual.update(chunk.subarray(0, n))
+        pos += n
+      }
+      const current = lstatSync(file)
+      const persisted = new Map(saved.map(plan => [plan.id, plan]))
+      if (current.dev !== source.dev || current.ino !== source.ino || current.size !== source.size || current.ctimeMs !== source.ctimeMs
+        || persisted.size !== saved.length || !actual.digest().equals(createHash('sha256').update(expected).digest())) {
+        throw new Error('无法核实原定时计划文件。')
+      }
+      return this.retireConfirmed(persisted, now)
+    } finally { closeSync(fd) }
+  }
+
   /** Only after reading back the original durable schedule file. Never evict unknown attempts. */
   retireConfirmed(persisted: ReadonlyMap<string, Schedule>, now: number) {
     this.assertOriginal()
     if (!Number.isSafeInteger(now)) throw new Error('无法核实本次定时受理时间。')
     return this.db.transaction(() => {
       this.checkSize()
-      const rows = this.db.prepare("SELECT * FROM intake WHERE phase='accepted'").all() as Row[]
-      const remove = this.db.prepare("DELETE FROM intake WHERE trigger_id=? AND phase='accepted'")
+      const rows = this.db.prepare("SELECT * FROM intake WHERE phase!='attempted'").all() as Row[]
+      const remove = this.db.prepare("DELETE FROM intake WHERE trigger_id=? AND phase=?")
       let retired = 0
       for (const row of rows) {
-        const item = receipt(row), plan = persisted.get(row.id)
-        if (plan && now - item.admitted_at >= this.limits.lifetimeMs && reflects(plan, item.applied)) {
-          retired += remove.run(row.trigger_id).changes
-        }
+        const item = this.observe(row, now), plan = persisted.get(row.id)
+        if (now < this.expiresAt(item) || !['accepted', 'expired', 'cancelled'].includes(item.phase)) continue
+        // Explicit cancellation can be followed by deletion or an edit to the enabled flag.
+        const cancelled = item.phase === 'cancelled' && (!plan || (plan.created_at === item.schedule.created_at
+          && plan.execution_count >= item.applied.execution_count && Date.parse(plan.last_triggered_at ?? '') >= item.admitted_at))
+        if (!cancelled && (!plan || !reflects(plan, item.applied))) continue
+        if (remove.run(row.trigger_id, item.phase).changes !== 1) throw new Error('无法核实定时记录已回收。')
+        retired++
       }
       return retired
     }).immediate()
