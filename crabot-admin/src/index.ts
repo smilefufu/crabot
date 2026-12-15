@@ -320,6 +320,7 @@ import { SubAgentManager, resolveSubAgentModel } from './subagent-manager.js'
 import { getPresetVendors, initVendorRegistry } from './vendor-registry.js'
 import { Cron } from 'croner'
 import { ScheduleEngine } from './schedule-engine.js'
+import { renderScheduleInstruction } from './schedule-instruction.js'
 import {
   collectDialogObjectChannelSessions,
   extractChannelIdentityFromPrivateSession,
@@ -7353,29 +7354,6 @@ export class AdminModule extends ModuleBase {
     const now = new Date()
     const triggerId = generateId()
 
-    // 替换模板变量
-    const replaceVars = (text: string): string =>
-      text
-        .replace(/\{\{date\}\}/g, now.toISOString().slice(0, 10))
-        .replace(/\{\{time\}\}/g, now.toTimeString().slice(0, 8))
-        .replace(/\{\{datetime\}\}/g, now.toISOString())
-        .replace(/\{\{schedule_name\}\}/g, schedule.name)
-        .replace(/\{\{watermark\}\}/g, schedule.watermark ?? schedule.created_at)
-
-    const renderTemplateValue = (value: unknown): unknown => {
-      if (typeof value === 'string') return replaceVars(value)
-      if (Array.isArray(value)) return value.map(renderTemplateValue)
-      if (value && typeof value === 'object') {
-        return Object.fromEntries(
-          Object.entries(value as Record<string, unknown>).map(([key, nestedValue]) => [
-            key,
-            renderTemplateValue(nestedValue),
-          ]),
-        )
-      }
-      return value
-    }
-
     const template = schedule.task_template
     const targetSession = schedule.target_session ?? {
       channel_id: 'admin-web' as ModuleId,
@@ -7396,14 +7374,12 @@ export class AdminModule extends ModuleBase {
       const builtinDailyReflection = schedule.is_builtin === true
         && template?.type === 'daily_reflection'
       const retiredMemoryCurate = template?.type === 'memory_curate'
+      const instruction = renderScheduleInstruction(schedule, now)
       const payload = {
         schedule_id: schedule.id,
         trigger_id: triggerId,
         schedule_name: schedule.name,
-        ...(template ? {
-          title: replaceVars(template.title),
-          description: replaceVars(template.description ?? ''),
-        } : {}),
+        ...(instruction ? { title: instruction.title, description: instruction.description } : {}),
         target_session: targetSession,
         ...(schedule.creator_friend_id ? { creator_friend_id: schedule.creator_friend_id } : {}),
         ...(schedule.is_builtin ? { is_builtin: schedule.is_builtin } : {}),
@@ -7411,15 +7387,10 @@ export class AdminModule extends ModuleBase {
           task_type: template!.type,
         } : {}),
         ...(builtinDailyReflection ? { reflection_window: buildDailyReflectionWindow(schedule.watermark ?? schedule.created_at, now) } : {}),
-        ...(directMaintenance ? {
-          priority: template!.priority,
-          input: renderTemplateValue(template!.input) as Record<string, unknown> | undefined,
-          tags: template!.tags,
-        } : {}),
-        ...(!directMaintenance && template ? {
-          priority: template.priority,
-          input: renderTemplateValue(template.input) as Record<string, unknown> | undefined,
-          tags: template.tags,
+        ...(instruction ? {
+          priority: instruction.priority,
+          input: instruction.input,
+          tags: instruction.tags,
         } : {}),
         ...(schedule.script ? {
           script: {
