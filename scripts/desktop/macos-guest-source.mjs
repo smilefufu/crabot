@@ -9,7 +9,11 @@ import build from '../lib/native-build.cjs'
 
 const receiver = ['scripts/execution/macos-user-guest-init.sh', 'scripts/lib/macos_user_guest_activation.py',
   'scripts/lib/macos_user_guest_handoff.py', 'scripts/lib/macos_user_guest_session.py',
-  'scripts/lib/crabot-mac-guest-vsock.socket', 'scripts/lib/crabot-mac-guest-vsock@.service']
+  'scripts/lib/crabot-mac-guest-vsock.socket', 'scripts/lib/crabot-mac-guest-vsock@.service',
+  'scripts/lib/macos_user_guest_boot.py', 'scripts/lib/macos_user_guest_source.py',
+  'scripts/lib/macos_user_guest_first_boot.py', 'scripts/lib/macos_user_guest_account.py',
+  'scripts/lib/macos_user_guest_prepare.py', 'scripts/lib/crabot-mac-guest-prepare.service']
+const installers = ['scripts/lib/macos-user-guest-installation.mjs', 'scripts/lib/macos-user-guest-platform.mjs']
 const sha = bytes => createHash('sha256').update(bytes).digest('hex')
 
 // Native output can also contain a developer's old disks or guest media.
@@ -75,6 +79,12 @@ export async function readMacGuestSource(directory, { version, arch, commit }) {
   const index = await fs.readFile(path.join(root, 'core-files.json'))
   if (sha(index) !== release.inventory_sha256) throw new Error('Linux Core inventory changed while assembling Mac guest')
   const { files } = JSON.parse(index)
+  for (const name of ['cli.mjs', 'bin/crabot', '.product-runtime/node/bin/node']) {
+    const entry = files[name]
+    if (entry?.type !== 'file' || entry.size < 1 || (name !== 'cli.mjs' && !(entry.mode & 0o001))) {
+      throw new Error('Missing or invalid Mac guest preparation entry ' + name)
+    }
+  }
   async function read(name, maximum) {
     const item = files[name]
     if (item?.type !== 'file') throw new Error('Missing or invalid Mac guest input ' + name)
@@ -83,11 +93,16 @@ export async function readMacGuestSource(directory, { version, arch, commit }) {
     return Buffer.concat(chunks)
   }
   const parts = [member(1, 'crabot-guest', 0o040755)]
-  for (const name of receiver) {
-    const body = await read(name, name.endsWith('.py') ? 65536 : 4096)
+  for (const name of [...receiver, ...installers]) {
+    const body = await read(name, 65536)
     if (!body.equals(await fs.readFile(new URL('../../' + name, import.meta.url)))) throw new Error('Stale Mac guest receiver ' + name)
-    parts.push(member(parts.length + 1, 'crabot-guest/' + path.basename(name), 0o100644, body))
+    if (receiver.includes(name)) parts.push(member(parts.length + 1, 'crabot-guest/' + path.basename(name), 0o100644, body))
   }
+  // Pin exactly the bytes written by writeCoreRelease, independently of the disk's inventory.
+  const metadata = Buffer.from(JSON.stringify(release, null, 2) + '\n')
+  const pin = sha(metadata)
+  for await (const _ of checked(root, 'core-release.json', { bytes: metadata.length, sha256: pin }, 65536)) {}
+  parts.push(member(parts.length + 1, 'crabot-guest/core-release.sha256', 0o100644, Buffer.from(pin + '\n')))
   parts.push(member(0, 'TRAILER!!!', 0))
   const profile = await read('execution-profile.json', 32768)
   if (JSON.parse(profile).arch !== (arch === 'x64' ? 'amd64' : 'arm64')) throw new Error('Wrong Mac guest profile architecture')

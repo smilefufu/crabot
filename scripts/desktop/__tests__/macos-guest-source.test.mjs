@@ -14,16 +14,25 @@ import materials from '../../lib/macos-vm-guest-materials.cjs'
 const source = fileURLToPath(new URL('../../../', import.meta.url))
 const receiver = ['scripts/execution/macos-user-guest-init.sh', 'scripts/lib/macos_user_guest_activation.py',
   'scripts/lib/macos_user_guest_handoff.py', 'scripts/lib/macos_user_guest_session.py',
-  'scripts/lib/crabot-mac-guest-vsock.socket', 'scripts/lib/crabot-mac-guest-vsock@.service']
+  'scripts/lib/crabot-mac-guest-vsock.socket', 'scripts/lib/crabot-mac-guest-vsock@.service',
+  'scripts/lib/macos_user_guest_boot.py', 'scripts/lib/macos_user_guest_source.py',
+  'scripts/lib/macos_user_guest_first_boot.py', 'scripts/lib/macos_user_guest_account.py',
+  'scripts/lib/macos_user_guest_prepare.py', 'scripts/lib/crabot-mac-guest-prepare.service']
+const installers = ['scripts/lib/macos-user-guest-installation.mjs', 'scripts/lib/macos-user-guest-platform.mjs']
 const target = { version: '1.2.3', commit: 'a'.repeat(40), arch: 'arm64' }
 
 async function fixture(t, change, metadata = {}) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'mac-guest-core-')))
   t.after(() => fs.rm(root, { recursive: true, force: true }))
   const file = name => path.join(root, name)
-  for (const name of receiver) {
+  for (const name of [...receiver, ...installers]) {
     await fs.mkdir(path.dirname(file(name)), { recursive: true })
     await fs.copyFile(path.join(source, name), file(name))
+  }
+  for (const name of ['cli.mjs', 'bin/crabot', '.product-runtime/node/bin/node']) {
+    await fs.mkdir(path.dirname(file(name)), { recursive: true })
+    await fs.writeFile(file(name), 'unexecuted')
+    await fs.chmod(file(name), 0o755)
   }
   for (const name of ['package.json', 'product-runtime.json']) await fs.writeFile(file(name), JSON.stringify({ version: target.version }))
   await fs.writeFile(file('builtin-mcp-catalog.json'), '{"git":[]}')
@@ -43,7 +52,9 @@ for (const arch of ['arm64', 'x64']) {
     assert.deepEqual(result.profile, await fs.readFile(path.join(root, 'execution-profile.json')))
     const archive = (...args) => execFileSync('/usr/bin/tar', args, { input: result.receiver })
     const expected = receiver.map(name => 'crabot-guest/' + path.basename(name))
-    assert.deepEqual(archive('-tf', '-').toString().trim().split('\n').map(n => n.replace(/\/$/, '')), ['crabot-guest', ...expected])
+    const pin = 'crabot-guest/core-release.sha256'
+    assert.deepEqual(archive('-tf', '-').toString().trim().split('\n').map(n => n.replace(/\/$/, '')), ['crabot-guest', ...expected, pin])
+    assert.equal(archive('-xOf', '-', pin).toString(), sha(await fs.readFile(path.join(root, 'core-release.json'))) + '\n')
     for (const [i, name] of expected.entries()) {
       assert.deepEqual(archive('-xOf', '-', name), await fs.readFile(path.join(source, receiver[i])))
     }
@@ -57,7 +68,7 @@ test('rejects a different release identity or architecture even with a valid inv
   await assert.rejects(readMacGuestSource(await fixture(t), { ...target, version: '1.2.4' }))
 })
 
-for (const name of receiver) {
+for (const name of [...receiver, ...installers]) {
   test('rejects a sealed guest with a stale ' + path.basename(name), async t => {
     const root = await fixture(t, async file => {
       const bytes = await fs.readFile(file(name))
@@ -67,6 +78,15 @@ for (const name of receiver) {
     await assert.rejects(readMacGuestSource(root, target), /receiver/)
   })
 }
+
+test('rejects a missing or non-executable Linux preparation entry before sealing the guest', { skip: process.platform === 'win32' }, async t => {
+  for (const name of ['bin/crabot', '.product-runtime/node/bin/node']) {
+    const root = await fixture(t, file => fs.chmod(file(name), 0o644))
+    await assert.rejects(readMacGuestSource(root, target))
+  }
+  const missing = await fixture(t, file => fs.unlink(file('cli.mjs')))
+  await assert.rejects(readMacGuestSource(missing, target))
+})
 
 test('rejects the wrong profile architecture even when the Core architecture matches', async t => {
   const root = await fixture(t, file => fs.writeFile(file('execution-profile.json'), '{"arch":"amd64"}'))

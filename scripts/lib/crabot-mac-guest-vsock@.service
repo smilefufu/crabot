@@ -1,6 +1,8 @@
 [Unit]
 Description=Crabot private Mac guest fixed connection receiver
 DefaultDependencies=no
+Requisite=crabot-mac-guest-prepare.service
+After=crabot-mac-guest-prepare.service
 
 [Service]
 Type=exec
