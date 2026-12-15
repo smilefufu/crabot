@@ -37,7 +37,7 @@ try {
       MAINTENANCE: '请先核对并完成影响本实例的原管理员作业。',
       DISABLED: '原开机作业中此实例已停用；启用后请重新核对本人资料。',
       ACCOUNT_UNVERIFIED: '请核对本人的 Linux UID、GID、主目录和原登记。',
-      SOURCE_UNSETTLED: '请核对原开通收据、Core 退出、工作域和原额度结算记录。',
+      SOURCE_UNSETTLED: '开机时未能确认旧工作退出或额度结算。仅凭恢复命令超时或旧容器已消失，不能判断额度是否已归还。请管理员核对原开通收据、Core 退出、工作域和结算记录，并查看 journalctl -u crabot-execution.service -n 80 --no-pager。',
       WORKSPACE_UNVERIFIED: '请检查本人原 workspaces/default、pool-account-results/u<uid>.json 和 pool-workspace-boot/u<uid>.json 及对应 result 的原挂载生产者；活进程或未完成输出不能重挂，保留原记录。',
       OS_EFFECT_UNKNOWN: '请核对同一次恢复的固定资源组及其实际关机依赖、工作区挂载和已记录的派发结果。',
     }

@@ -37,7 +37,9 @@ test('unknown recovery keeps original accounting and points to exact private evi
     assert.equal(error.code, 'CRABOT_SYSTEM_SERVICE_UNSETTLED')
     assert.match(error.message, /原账.*保留/);assert.match(error.message, /\/pool-prior-boot-instances\/u62001\.json/)
     assert.match(error.message, /\/prior-boot-instances\/u62001\.json/)
-    assert.match(error.message, /user recover/);assert.doesNotMatch(error.message, /private-original-error|chmod|systemctl restart/)
+    assert.match(error.message, /超时.*容器.*不能判断额度是否已归还/)
+    assert.match(error.message, /journalctl.*user recover.*核对原结果.*执行设施已准备/)
+    assert.doesNotMatch(error.message, /private-original-error|chmod|systemctl restart|user add|旧额度已归还/)
     return true
   })
   assert.equal(calls, 1)
