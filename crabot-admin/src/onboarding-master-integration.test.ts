@@ -136,7 +136,7 @@ describe('Onboarding auto-master + push integration', () => {
   describe('Slack uses the same Master identity and permission path as Feishu', () => {
     it('persists the verified Slack nickname and resolves Master permissions without receiving a private message', async () => {
       const a = admin as any
-      const master = await a.ensureSlackOnboardingMaster('slack-one', { platform_user_id: 'UOWNER', platform_display_name: 'FuFu Z.' })
+      const master = await a.ensureVerifiedOnboardingMaster('slack-one', { platform_user_id: 'UOWNER', platform_display_name: 'FuFu Z.' })
       expect(master.display_name).toBe('FuFu Z.')
       const saved = JSON.parse(await fs.readFile(`${TEST_DATA_DIR}/friends.json`, 'utf8'))
       expect(saved).toEqual([expect.objectContaining({ id: master.friend_id, permission: 'master', display_name: 'FuFu Z.', channel_identities: [{ channel_id: 'slack-one', platform_user_id: 'UOWNER', platform_display_name: 'FuFu Z.' }] })])
@@ -158,14 +158,14 @@ describe('Onboarding auto-master + push integration', () => {
       const { friend } = a.handleCreateFriend({ display_name: '普通用户', permission: 'normal', channel_identities: [{ channel_id: 'slack-one', platform_user_id: 'UOWNER', platform_display_name: '普通用户' }] })
       await a.saveData()
       const before = await fs.readFile(`${TEST_DATA_DIR}/friends.json`, 'utf8')
-      expect(await a.ensureSlackOnboardingMaster('slack-one', { platform_user_id: 'UOWNER' })).toBeUndefined()
+      expect(await a.ensureVerifiedOnboardingMaster('slack-one', { platform_user_id: 'UOWNER' })).toBeUndefined()
       expect(a.friends.get(friend.id).permission).toBe('normal')
       expect(await fs.readFile(`${TEST_DATA_DIR}/friends.json`, 'utf8')).toBe(before)
     })
     it('does not replace a different Master identity already managed for this channel', async () => {
       const a = admin as any
       const { friend } = a.handleCreateFriend({ display_name: '原主人', permission: 'master', channel_identities: [{ channel_id: 'slack-one', platform_user_id: 'UOLD', platform_display_name: '原主人' }] })
-      expect(await a.ensureSlackOnboardingMaster('slack-one', { platform_user_id: 'UOWNER' })).toBeUndefined()
+      expect(await a.ensureVerifiedOnboardingMaster('slack-one', { platform_user_id: 'UOWNER' })).toBeUndefined()
       expect(a.friends.get(friend.id)).toEqual(friend)
       expect((await a.handleResolveFriend({ channel_id: 'slack-one', platform_user_id: 'UOLD' })).friend.id).toBe(friend.id)
       expect((await a.handleResolveFriend({ channel_id: 'slack-one', platform_user_id: 'UOWNER' })).friend).toBeNull()

@@ -295,6 +295,7 @@ import { resolvePermissionSessionTarget } from './permission-session-target.js'
 import { ModelProviderManager, imageResultToConfigFields } from './model-provider-manager.js'
 import { AgentManager } from './agent-manager.js'
 import { validateAgentSlotThinking } from './agent-config-thinking.js'
+import { validateOnboardingParams } from './onboarding-params.js'
 import { buildOnboardFinishResponse } from './onboard-finish-response.js'
 import { ChannelManager } from './channel-manager.js'
 import {
@@ -1035,7 +1036,7 @@ export class AdminModule extends ModuleBase {
     })
 
     this.onboardingManager = new OnboardingManager()
-    this.slackOnboarding = new SlackOnboardingSessions(this.adminConfig.data_dir, (channelId, identity) => this.ensureSlackOnboardingMaster(channelId, identity))
+    this.slackOnboarding = new SlackOnboardingSessions(this.adminConfig.data_dir, (channelId, identity) => this.ensureVerifiedOnboardingMaster(channelId, identity))
 
     this.versionService = new VersionService({
       crabotHome: CRABOT_HOME,
@@ -3058,11 +3059,12 @@ export class AdminModule extends ModuleBase {
       // ── 通用 Channel onboarding（base-protocol §10）─────────────────────
       // SSE poll 走 query string token（EventSource 不支持自定义 header），其他三条走标准 Bearer
       if (req.method === 'POST' && pathname === '/api/channels/onboard/begin') {
-        const body = await this.readJsonBody<{ implementation_id?: string; method_id?: string; params?: Record<string, unknown> }>(req).catch(() => ({} as { implementation_id?: string; method_id?: string; params?: Record<string, unknown> }))
+        const body = await this.readJsonBody<{ implementation_id?: string; method_id?: string; params?: unknown }>(req).catch(() => ({} as { implementation_id?: string; method_id?: string; params?: unknown }))
+        let preparedImplementation: ChannelImplementation | undefined
         if (body.implementation_id) {
           try {
-            const implementation = await this.channelManager.prepareOnboarding(body.implementation_id, body.method_id ?? '')
-            if (implementation) this.onboardingManager.loadFromImplementations([implementation])
+            preparedImplementation = await this.channelManager.prepareOnboarding(body.implementation_id, body.method_id ?? '')
+            if (preparedImplementation) this.onboardingManager.loadFromImplementations([preparedImplementation])
           } catch (error) {
             const missing = (error as { code?: string }).code === 'CHANNEL_NOT_INSTALLED'
             sendJson(res, missing ? 409 : 404, { code: missing ? 'CHANNEL_NOT_INSTALLED' : 'NOT_FOUND',
@@ -3073,9 +3075,25 @@ export class AdminModule extends ModuleBase {
         const onboarder = this.resolveOnboarder(res, body.implementation_id, body.method_id)
         if (!onboarder) return
         if (isSlackLocalOnboarding(body.implementation_id, body.method_id)) {
-          try { sendJson(res, 200, await this.slackOnboarding.begin(onboardingHuman, onboarder, { ...body.params, __admin_proxy: proxyManager.getConfig() }, this.channelManager)) }
+          const slackParams = body.params && typeof body.params === 'object' && !Array.isArray(body.params)
+            ? body.params as Record<string, unknown>
+            : {}
+          try { sendJson(res, 200, await this.slackOnboarding.begin(onboardingHuman, onboarder, { ...slackParams, __admin_proxy: proxyManager.getConfig() }, this.channelManager)) }
           catch (error) { this.sendSlackOnboardingError(res, error) }
-        } else await wrapJsonHandler(res, 'onboard begin failed', () => onboarder.begin(body.params))
+        } else {
+          const impl = preparedImplementation ?? (
+            typeof this.channelManager?.getImplementation === 'function' && body.implementation_id
+              ? this.channelManager.getImplementation(body.implementation_id)
+              : undefined
+          )
+          const method = impl?.onboarding_methods?.find((m) => m.id === body.method_id)
+          const validated = validateOnboardingParams(method?.params_schema, body.params)
+          if (!validated.ok) {
+            sendJson(res, 400, { code: 'invalid_params', error: validated.error })
+            return
+          }
+          await wrapJsonHandler(res, 'onboard begin failed', () => onboarder.begin(validated.params))
+        }
         return
       }
       if (req.method === 'POST' && pathname === '/api/channels/onboard/submit') {
@@ -3146,24 +3164,31 @@ export class AdminModule extends ModuleBase {
             auto_start: true,
             env: finishResult.env,
           })
-          const ownerOpenId = finishResult.env.FEISHU_OWNER_OPEN_ID
+          const authorizedIdentity = this.normalizeAuthorizedIdentity(finishResult.authorized_identity)
           let masterFriendId: FriendId | undefined
           let masterDisplayName: string | undefined
           let pushSent = false
-          if (ownerOpenId && instance?.id) {
-            const ensured = await this.ensureMasterForOnboarding(instance.id as ModuleId, ownerOpenId)
+          if (authorizedIdentity && instance?.id) {
+            const ensured = await this.ensureVerifiedOnboardingMaster(instance.id as ModuleId, authorizedIdentity)
             masterFriendId = ensured?.friend_id
             masterDisplayName = ensured?.display_name
-            if (finishResult.scope_grant_url) {
+            if (ensured && finishResult.scope_grant_url) {
+              const implName = body.implementation_id && typeof this.channelManager?.getImplementation === 'function'
+                ? this.channelManager.getImplementation(body.implementation_id)?.name
+                : undefined
               pushSent = await this.pushOnboardingGuide(
                 instance.id as ModuleId,
-                ownerOpenId,
+                authorizedIdentity.platform_user_id,
                 finishResult.scope_grant_url,
+                { platformName: implName },
               )
             }
           }
           return buildOnboardFinishResponse({
-            finishResult,
+            finishResult: {
+              ...finishResult,
+              authorized_identity: authorizedIdentity,
+            },
             instance: instance as unknown as { id: ModuleId } & Record<string, unknown>,
             masterFriendId,
             masterDisplayName,
@@ -7787,16 +7812,45 @@ export class AdminModule extends ModuleBase {
   // Channel onboarding 自动认主 + 引导推送
   // ============================================================================
 
-  private async ensureSlackOnboardingMaster(
+  private normalizeAuthorizedIdentity(
+    identity?: { platform_user_id?: unknown; platform_display_name?: unknown },
+  ): { platform_user_id: string; platform_display_name?: string } | undefined {
+    if (!identity || typeof identity.platform_user_id !== 'string') return undefined
+    const platformUserId = identity.platform_user_id.trim()
+    if (!platformUserId) return undefined
+    const displayName = typeof identity.platform_display_name === 'string'
+      ? identity.platform_display_name.trim()
+      : ''
+    return {
+      platform_user_id: platformUserId,
+      ...(displayName ? { platform_display_name: displayName } : {}),
+    }
+  }
+
+  private async ensureVerifiedOnboardingMaster(
     channelId: ModuleId,
-    identity: { platform_user_id: string; platform_display_name?: string },
+    identity: { platform_user_id?: unknown; platform_display_name?: unknown },
   ): Promise<{ friend_id: FriendId; display_name: string } | undefined> {
-    const linked = this.resolveFriendByChannelIdentity(channelId, identity.platform_user_id)
+    const normalized = this.normalizeAuthorizedIdentity(identity)
+    if (!normalized) return undefined
+    const linked = this.resolveFriendByChannelIdentity(channelId, normalized.platform_user_id)
+    if (linked && linked.permission !== 'master') {
+      console.warn(
+        `[Admin] onboarding auto-master blocked (channel=${channelId}): identity ${normalized.platform_user_id} already bound to non-master friend ${linked.id}`,
+      )
+      return undefined
+    }
     const master = this.findMasterFriend()
-    if ((linked && linked.permission !== 'master') || master?.channel_identities.some(
-      item => item.channel_id === channelId && item.platform_user_id !== identity.platform_user_id,
-    )) return undefined
-    return this.ensureMasterForOnboarding(channelId, identity.platform_user_id, identity.platform_display_name)
+    const conflict = master?.channel_identities.find(
+      item => item.channel_id === channelId && item.platform_user_id !== normalized.platform_user_id,
+    )
+    if (conflict) {
+      console.warn(
+        `[Admin] onboarding auto-master blocked (channel=${channelId}): existing master ${master!.id} already bound to different identity ${conflict.platform_user_id}`,
+      )
+      return undefined
+    }
+    return this.ensureMasterForOnboarding(channelId, normalized.platform_user_id, normalized.platform_display_name)
   }
 
   /**
@@ -7834,13 +7888,13 @@ export class AdminModule extends ModuleBase {
         console.log(`[Admin] onboarding: master friend ${friend.id} 已创建 (channel=${channelId})`)
         return { friend_id: friend.id, display_name: friend.display_name, created: true }
       }
-      // 有 master：channel_identity 的 platform_display_name 优先复用 master 现有 display_name
-      // 保持跨渠道一致。无 display_name 时回退到空字符串占位。
+      // 有 master：channel_identity 的 platform_display_name 优先复用 master 现有 display_name，
+      // 保持跨渠道一致；现有 display_name 为空时回退到新渠道授权昵称。
       const merge = mergeMasterChannelIdentity(
         existing.channel_identities,
         channelId,
         ownerOpenId,
-        existing.display_name || undefined,
+        existing.display_name || ownerDisplayName || undefined,
       )
       if (!merge.changed) {
         // A preceding persistence failure can leave the identity in memory; retry must still persist it.
@@ -7876,7 +7930,7 @@ export class AdminModule extends ModuleBase {
     channelId: ModuleId,
     ownerOpenId: string,
     scopeGrantUrl: string,
-    opts: { readyTimeoutMs?: number; pollIntervalMs?: number } = {},
+    opts: { readyTimeoutMs?: number; pollIntervalMs?: number; platformName?: string } = {},
   ): Promise<boolean> {
     const readyTimeoutMs = opts.readyTimeoutMs ?? 5000
     const pollIntervalMs = opts.pollIntervalMs ?? 200
@@ -7919,7 +7973,7 @@ export class AdminModule extends ModuleBase {
         'send_message',
         {
           session_id: sessionId,
-          content: { type: 'text', text: buildOnboardingPushMessage(scopeGrantUrl) },
+          content: { type: 'text', text: buildOnboardingPushMessage(scopeGrantUrl, opts.platformName) },
         },
         this.config.moduleId,
       )

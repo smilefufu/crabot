@@ -2,7 +2,7 @@
  * 通用 Channel onboarding 页：URL = /channels/new/:implId/:methodId
  *
  * 流程：
- *   1. 等用户填实例名 + 任意 method 自定义参数（暂只支持飞书 domain，可后续按 method.type 扩展）
+ *   1. 等用户填实例名 + 按 method.params_schema 声明的任意启动参数
  *   2. POST /channels/onboard/begin → 获得 ui_mode + verification_uri
  *   3. 按 ui_mode 渲（qrcode → SVG QR / redirect → 打开链接 / pending → 状态文本）
  *   4. 同时建 SSE poll → success → POST /channels/onboard/finish 拿到 instance → 跳转
@@ -16,7 +16,14 @@ import { Button } from '../../components/Common/Button'
 import { Loading } from '../../components/Common/Loading'
 import { channelService } from '../../services/channel'
 import { useToast } from '../../contexts/ToastContext'
-import type { ChannelImplementation, ChannelOnboardingMethod, OnboardBeginResult, OnboardPollEvent } from '../../types'
+import type {
+  ChannelImplementation,
+  ChannelOnboardingMethod,
+  JsonSchema,
+  JsonSchemaProperty,
+  OnboardBeginResult,
+  OnboardPollEvent,
+} from '../../types'
 import { SlackLocalOnboarding } from './SlackLocalOnboarding'
 import { EventSubscriptionCard } from './EventSubscriptionCard'
 
@@ -43,6 +50,153 @@ interface Status {
 
 // 与 crabot-shared/src/instance-id.ts 的 INSTANCE_ID_REGEX 保持一致（web 不依赖该包，字面量复制，改动需双向同步）
 const NAME_PATTERN = /^[\p{Script=Han}A-Za-z0-9-]{2,50}$/u
+
+function initOnboardingParamValues(schema?: JsonSchema): Record<string, string> {
+  const initial: Record<string, string> = {}
+  const properties = schema?.properties
+  if (!properties) return initial
+  for (const [key, prop] of Object.entries(properties)) {
+    if (prop.type === 'boolean') {
+      initial[key] = prop.default === true ? 'true' : 'false'
+    } else if (prop.default !== undefined && prop.default !== null) {
+      initial[key] = String(prop.default)
+    } else {
+      initial[key] = ''
+    }
+  }
+  return initial
+}
+
+function buildOnboardingParamsPayload(
+  schema: JsonSchema | undefined,
+  paramValues: Record<string, string>,
+): { ok: true; params: Record<string, unknown> } | { ok: false; error: string } {
+  if (!schema) return { ok: true, params: {} }
+  const properties = schema.properties ?? {}
+  const requiredSet = new Set(schema.required ?? [])
+  const params: Record<string, unknown> = {}
+
+  for (const reqKey of requiredSet) {
+    if (!Object.prototype.hasOwnProperty.call(properties, reqKey)) {
+      const raw = (paramValues[reqKey] ?? '').trim()
+      if (!raw) return { ok: false, error: `请填写必填参数：${reqKey}` }
+      params[reqKey] = paramValues[reqKey]
+    }
+  }
+
+  for (const [key, prop] of Object.entries(properties)) {
+    const label = prop.title?.trim() || key
+    const isRequired = requiredSet.has(key)
+    const raw = paramValues[key] ?? ''
+
+    if (prop.type === 'boolean') {
+      params[key] = raw === 'true'
+      continue
+    }
+
+    if (raw.trim() === '') {
+      if (isRequired) return { ok: false, error: `请填写必填参数：${label}` }
+      continue
+    }
+
+    if (prop.type === 'number' || prop.type === 'integer') {
+      const num = Number(raw.trim())
+      if (!Number.isFinite(num)) return { ok: false, error: `${label} 必须是有效数字` }
+      if (prop.type === 'integer' && !Number.isInteger(num)) return { ok: false, error: `${label} 必须是整数` }
+      if (Array.isArray(prop.enum) && !prop.enum.includes(num)) return { ok: false, error: `${label} 取值不在允许范围内` }
+      params[key] = num
+      continue
+    }
+
+    if (Array.isArray(prop.enum) && !prop.enum.includes(raw)) {
+      return { ok: false, error: `${label} 取值不在允许范围内` }
+    }
+    params[key] = raw
+  }
+
+  return { ok: true, params }
+}
+
+const OnboardingParamField: React.FC<{
+  propKey: string
+  prop: JsonSchemaProperty
+  value: string
+  required: boolean
+  onChange: (key: string, value: string) => void
+}> = ({ propKey, prop, value, required, onChange }) => {
+  const inputId = `onboard-param-${propKey}`
+  const label = prop.title?.trim() || propKey
+  const isReadOnly = prop.readOnly === true
+  const isBoolean = prop.type === 'boolean'
+  const inputType = prop.format === 'password'
+    ? 'password'
+    : prop.format === 'uri'
+      ? 'url'
+      : prop.format === 'email'
+        ? 'email'
+        : prop.type === 'number' || prop.type === 'integer'
+          ? 'number'
+          : 'text'
+
+  return (
+    <div className="form-group" style={{ marginBottom: '1rem' }}>
+      <label className="form-label schema-field__label" htmlFor={inputId}>
+        {label}
+        {required && <span className="schema-field__required">*</span>}
+        {isReadOnly && <span className="schema-field__readonly">（只读）</span>}
+      </label>
+      {prop.description && <p className="schema-field__desc">{prop.description}</p>}
+      {isBoolean ? (
+        <div className="schema-field__bool">
+          <label className="toggle-switch">
+            <input
+              id={inputId}
+              type="checkbox"
+              aria-label={label}
+              checked={value === 'true'}
+              onChange={(e) => onChange(propKey, String(e.target.checked))}
+              disabled={isReadOnly}
+            />
+            <span className="toggle-track" />
+          </label>
+          <span className={`schema-field__bool-label${value === 'true' ? ' schema-field__bool-label--on' : ''}`}>
+            {value === 'true' ? '已启用' : '已禁用'}
+          </span>
+        </div>
+      ) : Array.isArray(prop.enum) ? (
+        <select
+          id={inputId}
+          className="select"
+          value={value}
+          onChange={(e) => onChange(propKey, e.target.value)}
+          disabled={isReadOnly}
+          style={{ width: '100%' }}
+        >
+          {prop.default === undefined && (
+            <option value="" disabled={required}>{required ? '请选择…' : '（未设置）'}</option>
+          )}
+          {prop.enum.map((opt, idx) => (
+            <option key={String(opt)} value={String(opt)}>
+              {prop.enum_titles?.[idx] ?? String(opt)}
+            </option>
+          ))}
+        </select>
+      ) : (
+        <input
+          id={inputId}
+          className="input"
+          type={inputType}
+          step={prop.type === 'integer' ? 1 : prop.type === 'number' ? 'any' : undefined}
+          value={value}
+          onChange={(e) => onChange(propKey, e.target.value)}
+          placeholder={prop.default !== undefined && prop.default !== null ? String(prop.default) : ''}
+          disabled={isReadOnly}
+          style={{ width: '100%' }}
+        />
+      )}
+    </div>
+  )
+}
 
 export const NewChannelOnboarding: React.FC = () => {
   const { implId, methodId } = useParams()
@@ -71,12 +225,21 @@ const StandardChannelOnboarding: React.FC = () => {
   nameRef.current = name
 
   useEffect(() => {
+    setImplLoading(true)
+    setImplError('')
+    setImpl(null)
+    setMethod(null)
+    setParamValues({})
     channelService.getImplementation(implId)
       .then((r) => {
         setImpl(r.implementation)
         const m = r.implementation.onboarding_methods?.find((x) => x.id === methodId) ?? null
         setMethod(m)
-        if (!m) setImplError(`实现 "${implId}" 不包含入口 "${methodId}"`)
+        if (!m) {
+          setImplError(`实现 "${implId}" 不包含入口 "${methodId}"`)
+        } else {
+          setParamValues(initOnboardingParamValues(m.params_schema))
+        }
       })
       .catch((e) => setImplError(e instanceof Error ? e.message : '加载实现失败'))
       .finally(() => setImplLoading(false))
@@ -120,11 +283,14 @@ const StandardChannelOnboarding: React.FC = () => {
       setName(normalizedName)
       nameRef.current = normalizedName
     }
+    const built = buildOnboardingParamsPayload(method?.params_schema, paramValues)
+    if (!built.ok) {
+      toast.error(built.error)
+      return
+    }
     setStatus({ step: 'starting', message: '正在初始化…' })
     try {
-      const params: Record<string, unknown> = {}
-      for (const [k, v] of Object.entries(paramValues)) if (v) params[k] = v
-      const r = await channelService.onboardBegin(implId, methodId, params)
+      const r = await channelService.onboardBegin(implId, methodId, built.params)
       let qrSvg: string | undefined
       if (r.ui_mode === 'qrcode' && r.verification_uri) {
         qrSvg = await QRCode.toString(r.verification_uri, { type: 'svg', margin: 1, width: 240 })
@@ -139,7 +305,7 @@ const StandardChannelOnboarding: React.FC = () => {
     } catch (err) {
       setStatus({ step: 'error', message: err instanceof Error ? err.message : '启动失败' })
     }
-  }, [implId, methodId, name, paramValues, toast])
+  }, [implId, method, methodId, name, paramValues, toast])
 
   const handlePollEvent = useCallback((sessionId: string, ev: OnboardPollEvent) => {
     if (ev.type === 'pending') {
@@ -174,7 +340,7 @@ const StandardChannelOnboarding: React.FC = () => {
       toast.success(`协作入口 "${instanceName}" 创建成功`)
       // 统一收口：onboarding 完成后弹"确认主人昵称"卡片。同时承载 push_sent /
       // scope_grant_url 的状态展示 + 完成按钮的 navigate。
-      // master_friend_id 缺失（非飞书等无认主的 channel）就直接 navigate。
+      // master_friend_id 缺失（未提供核验身份或冲突未自动认主）就直接 navigate。
       if (!r.master_friend_id) {
         const target = instanceId ? `/channels/config?selected=${encodeURIComponent(instanceId)}` : '/channels/config'
         setStatus({ step: 'done', message: '实例已创建' })
@@ -262,8 +428,9 @@ const StandardChannelOnboarding: React.FC = () => {
         {status.step === 'idle' && (
           <div style={{ background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 8, padding: '1.25rem' }}>
             <div className="form-group" style={{ marginBottom: '1rem' }}>
-              <label className="form-label">实例名称</label>
+              <label className="form-label" htmlFor="onboard-instance-name">实例名称</label>
               <input
+                id="onboard-instance-name"
                 className="input"
                 type="text"
                 value={name}
@@ -276,20 +443,19 @@ const StandardChannelOnboarding: React.FC = () => {
               </p>
             </div>
 
-            {/* 飞书特有：domain 选择。其他模块如有自定义参数后续按 method 类型扩展 */}
-            {impl.id === 'channel-feishu' && (
-              <div className="form-group" style={{ marginBottom: '1.25rem' }}>
-                <label className="form-label">接入域</label>
-                <select
-                  className="select"
-                  value={paramValues.domain ?? 'feishu'}
-                  onChange={(e) => setParamValues((p) => ({ ...p, domain: e.target.value }))}
-                >
-                  <option value="feishu">国内（飞书 open.feishu.cn）</option>
-                  <option value="lark">国际版（Lark open.larksuite.com）</option>
-                </select>
-              </div>
-            )}
+            {/* 协议通用参数表单：由 method.params_schema 动态驱动 */}
+            {Object.entries(method.params_schema?.properties ?? {})
+              .filter(([, prop]) => prop['x-ui-hidden'] !== true)
+              .map(([key, prop]) => (
+                <OnboardingParamField
+                  key={key}
+                  propKey={key}
+                  prop={prop}
+                  value={paramValues[key] ?? ''}
+                  required={(method.params_schema?.required ?? []).includes(key)}
+                  onChange={(k, v) => setParamValues((prev) => ({ ...prev, [k]: v }))}
+                />
+              ))}
 
             <div style={{ display: 'flex', gap: '0.625rem' }}>
               <Button variant="primary" onClick={handleStart}>开始 {method.type === 'device_code' ? '扫码' : '授权'}</Button>
@@ -371,6 +537,7 @@ const StandardChannelOnboarding: React.FC = () => {
           <ClaimMasterNameCard
             initialDisplayName={status.masterDisplayName ?? ''}
             instanceName={status.pendingInstanceName ?? ''}
+            platformName={impl.name}
             scopeGrantUrl={status.scopeGrantUrl}
             eventSubscription={status.eventSubscription}
             pushSent={!!status.pushSent}
@@ -447,6 +614,7 @@ const OnboardingStatusPanel: React.FC<StatusPanelProps> = ({ display, message, s
 interface ClaimMasterNameCardProps {
   initialDisplayName: string
   instanceName: string
+  platformName?: string
   scopeGrantUrl?: string
   eventSubscription?: {
     url: string
@@ -461,6 +629,7 @@ interface ClaimMasterNameCardProps {
 const ClaimMasterNameCard: React.FC<ClaimMasterNameCardProps> = ({
   initialDisplayName,
   instanceName,
+  platformName,
   scopeGrantUrl,
   eventSubscription,
   pushSent,
@@ -469,6 +638,9 @@ const ClaimMasterNameCard: React.FC<ClaimMasterNameCardProps> = ({
 }) => {
   const [name, setName] = useState(initialDisplayName)
   const [submitting, setSubmitting] = useState(false)
+  const trimmedPlatform = platformName?.trim() ?? ''
+  const consoleTarget = trimmedPlatform ? `${trimmedPlatform} 开发者后台` : '平台开发者后台'
+  const channelLabel = trimmedPlatform || '当前渠道'
 
   const handleConfirm = async () => {
     try {
@@ -505,19 +677,19 @@ const ClaimMasterNameCard: React.FC<ClaimMasterNameCardProps> = ({
       {scopeGrantUrl && (
         <div style={{ marginTop: '1.25rem', padding: '0.875rem 1rem', background: 'rgba(245, 158, 11, 0.08)', border: '1px solid rgba(245, 158, 11, 0.4)', borderRadius: 6 }}>
           <p style={{ fontSize: '0.8125rem', fontWeight: 600, color: 'var(--text-primary)' }}>
-            还差一步：去飞书后台批准权限
+            还差一步：去{trimmedPlatform ? ` ${trimmedPlatform} ` : '平台'}开发者后台批准权限
           </p>
           <p style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: '0.375rem', lineHeight: 1.55 }}>
             {pushSent
-              ? '授权链接已通过飞书私聊推送给你。也可以直接点下方按钮在浏览器打开。'
-              : '飞书应用刚扫码完默认没有 API 作用域。点下方按钮去开发者后台勾选并提交（自建应用通常即时通过），否则群消息接收、@提及、群信息读取等功能会报权限错误。'}
+              ? `授权链接已通过${channelLabel}私聊推送给你。也可以直接点下方按钮在浏览器打开。`
+              : `新创建的渠道应用可能尚未开通所需 API 权限。点下方按钮前往${consoleTarget}勾选并提交，否则群消息接收、@提及、成员查询等功能会报权限错误。`}
           </p>
           <div style={{ marginTop: '0.625rem' }}>
             <Button
               variant="secondary"
               onClick={() => window.open(scopeGrantUrl, '_blank', 'noopener,noreferrer')}
             >
-              打开飞书后台批准权限 →
+              {`打开${consoleTarget}批准权限 →`}
             </Button>
           </div>
           <p style={{ fontSize: '0.65rem', color: 'var(--text-muted)', marginTop: '0.5rem', wordBreak: 'break-all' }}>
@@ -528,9 +700,9 @@ const ClaimMasterNameCard: React.FC<ClaimMasterNameCardProps> = ({
 
       {eventSubscription && (
         <EventSubscriptionCard
-          title="还差一步：去飞书后台订阅事件"
-          description="飞书的 scope 和事件订阅是两套独立配置。CRABOT 用到的事件清单如下，请到飞书后台手动添加："
-          buttonLabel="打开飞书事件订阅页 →"
+          title={`还差一步：去${trimmedPlatform ? ` ${trimmedPlatform} ` : '平台'}开发者后台订阅事件`}
+          description={`部分平台的 API 权限与事件订阅是两套独立配置。CRABOT 用到的事件清单如下，请前往${consoleTarget}手动添加：`}
+          buttonLabel="打开事件订阅页 →"
           url={eventSubscription.url}
           events={eventSubscription.events}
           extraInstructions={eventSubscription.extra_instructions}

@@ -1,6 +1,6 @@
 module_id: channel-feishu
 name: Feishu (飞书 / Lark)
-version: 0.1.3
+version: 0.1.4
 module_type: channel
 description: 飞书 / Lark Channel 模块，长连接事件订阅，无需公网回调
 
@@ -21,6 +21,15 @@ onboarding_methods:
     description: 用飞书 / Lark App 扫一扫即可创建并授权 Bot，无需手动复制 App ID / Secret
     type: device_code
     handler: dist/onboard.js
+    params_schema:
+      type: object
+      properties:
+        domain:
+          type: string
+          title: 接入域
+          enum: ["feishu", "lark"]
+          enum_titles: ["国内（飞书 open.feishu.cn）", "国际版（Lark open.larksuite.com）"]
+          default: "feishu"
 
 config_schema:
   type: object
