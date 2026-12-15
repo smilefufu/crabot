@@ -310,7 +310,9 @@ export function ExecutionProtectionCard() {
             ))}
           </ul>
         ) : <p className="settings-card__hint">{user ? unknownUserRepair : status ? unknownRepair : readRepair}</p>}
-        {status && <p className="settings-card__hint">处理后点「重新核验」，确认显示「基础执行保护已就绪」。</p>}
+        {status && <p className="settings-card__hint">{user?.platform === 'win32' && reasons.includes('PROFILE_UNQUALIFIED')
+          ? '「重新核验」只读取本次启动时的检查结果。管理员确认有适用于这台电脑且已通过沙盒验证的 Crabot 版本后，请安装该版本，重新启动 Crabot，再回到这里查看。'
+          : '处理后点「重新核验」，确认显示「基础执行保护已就绪」。'}</p>}
       </>}
       {!checking && details && <details>
         <summary>诊断详情</summary>

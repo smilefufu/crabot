@@ -217,6 +217,25 @@ it.each([
   expect(request).toHaveBeenCalledOnce()
 })
 
+it.each([false, true])('explains what a Windows profile recheck can verify with a second failure %s', async extraReason => {
+  request.mockResolvedValue({ ...status, deployment_mode: 'user',
+    reason_codes: extraReason ? ['PROFILE_UNQUALIFIED', 'RESOURCE_UNVERIFIED'] : ['PROFILE_UNQUALIFIED'],
+    user_sandbox: { platform: 'win32', desired_policy: 'enabled', running_policy: 'enabled', settings_revision: 0, owner_verification: 'unavailable' },
+  })
+  render(<ExecutionProtectionCard />)
+  await screen.findByText('当前无法启动需要沙盒的新任务。')
+  const hint = screen.getByText(/「重新核验」只读取本次启动时的检查结果/)
+  expect(hint).toHaveTextContent(/管理员确认.*已通过沙盒验证的 Crabot 版本.*安装.*重新启动 Crabot/)
+  expect(screen.queryByText(/确认显示「基础执行保护已就绪」/)).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: '重新核验' }))
+  await waitFor(() => expect(request).toHaveBeenCalledTimes(2))
+  expect(await screen.findByText('当前无法启动需要沙盒的新任务。')).toBeVisible()
+  expect(screen.getByText(/核验时间/, { selector: 'pre' })).toHaveTextContent(status.observed_at)
+  expect(request.mock.calls.map(([route, , options]) => [route, options.method ?? 'GET'])).toEqual(
+    Array(2).fill(['/execution-protection/status', 'GET']),
+  )
+})
+
 it('keeps work blocked and gives a next step when the Windows launch identity still cannot be verified', async () => {
   request.mockResolvedValue({ ...status, deployment_mode: 'user', reason_codes: ['PROFILE_UNQUALIFIED', 'OWNER_UNVERIFIED'],
     user_sandbox: { platform: 'win32', desired_policy: 'enabled', running_policy: 'enabled', settings_revision: 0, owner_verification: 'unavailable' },
