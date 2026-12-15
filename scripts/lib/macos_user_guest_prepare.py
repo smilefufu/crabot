@@ -1,5 +1,6 @@
 """Resume only the verified private guest's own first installation."""
 
+from contextlib import nullcontext
 import hashlib
 import json
 from pathlib import Path
@@ -80,7 +81,7 @@ def _check_directories(record):
             and _directory(data / 'workspaces/default') == record['workspace_inode'])
 
 
-def prepare_original(core_id):
+def prepare_original(core_id, describe_step=nullcontext):
     with writer(core_id) as job:
         job.require_machine()
         record = job.record
@@ -97,7 +98,8 @@ def prepare_original(core_id):
         installing = job.record['phase'] == 'install'
         if not installing:
             _check_directories(job.record)
-        _ordinary(core_id, installing)
+        with describe_step('普通安装未通过。请检查原安装包是否完整、默认工作区能否正常访问。'):
+            _ordinary(core_id, installing)
         job.require_machine()
         if installing:
             job.advance(data_inode=_directory(_data()), workspace_inode=_directory(_data() / 'workspaces/default'))
@@ -108,15 +110,17 @@ def prepare_original(core_id):
         if record['phase'] == 'platform':
             # Only the fixed Linux owner may resume its protected registration and platform journal.
             require(original or not present(PLATFORM))
-            identifier = _prepare_platform(core_id)
+            with describe_step('平台准备未通过。请检查虚拟机的保护组件是否齐全、分配的资源是否足够。'):
+                identifier = _prepare_platform(core_id)
             require(not original or identifier == original)
         else:
             require(record['phase'] == 'complete')
             identifier = record['installation_id']
         job.require_machine()
         _check_directories(record)
-        require(_registration(record) == identifier)
-        _verify_platform(core_id)
+        with describe_step('平台核验未通过。请核对原安装登记与同一发行的保护准备记录。'):
+            require(_registration(record) == identifier)
+            _verify_platform(core_id)
         job.require_machine()
         if record['phase'] == 'platform':
             job.advance(installation_id=identifier)

@@ -3,7 +3,7 @@ import io
 from pathlib import Path
 import sys
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import macos_user_guest_boot as boot
@@ -25,7 +25,7 @@ class FixedGuestBootTests(unittest.TestCase):
         self.prepare.assert_not_called()
         self.assertEqual(boot.run(['prepare']), 0)
         self.role.assert_called_with('prepare')
-        self.prepare.assert_called_once_with('e' * 64)
+        self.prepare.assert_called_once_with('e' * 64, ANY)
         self.machine.assert_called_once()
         self.assertEqual(self.source.call_count, 2)
 

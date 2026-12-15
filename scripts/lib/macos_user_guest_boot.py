@@ -1,5 +1,6 @@
 """Fixed boot steps selected locally by the measured init and the guest's systemd."""
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import sys
@@ -36,6 +37,7 @@ def _verify_role(role):
 
 def run(args):
     stage = 'ROLE'
+    repair_hint = ''
     try:
         if args not in (['machine'], ['prepare']):
             raise ValueError()
@@ -50,10 +52,20 @@ def run(args):
             initialize_machine(core_id)
         else:
             from macos_user_guest_prepare import prepare_original
-            prepare_original(core_id)
+
+            @contextmanager
+            def describe_step(hint):
+                nonlocal repair_hint
+                try:
+                    yield
+                except Exception:
+                    repair_hint = f' {hint}请保留原盘，修复后重新启动原实例进行核验。'
+                    raise
+
+            prepare_original(core_id, describe_step)
         return 0
     except Exception:
-        print(f'CRABOT_MAC_GUEST_{stage}_UNVERIFIED', file=sys.stderr)
+        print(f'CRABOT_MAC_GUEST_{stage}_UNVERIFIED{repair_hint}', file=sys.stderr)
         return 1
 
 

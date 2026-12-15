@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import macos_user_guest_boot as entry
 import macos_user_guest_first_boot as boot
 import macos_user_guest_prepare as prepare
 
@@ -81,6 +83,31 @@ class GuestPreparationTests(unittest.TestCase):
 
     def run_prepare(self):
         prepare.prepare_original(self.core)
+
+    def test_fixed_prepare_error_identifies_only_the_failing_step(self):
+        self.enterContext(patch.object(entry, '_verify_role'))
+        self.enterContext(patch('macos_user_guest_source.verify_source', return_value=self.core))
+        code = 'CRABOT_MAC_GUEST_PREPARE_UNVERIFIED'
+        retry = '请保留原盘，修复后重新启动原实例进行核验。'
+        cases = [
+            ('_ordinary', 'install', '普通安装未通过。请检查原安装包是否完整、默认工作区能否正常访问。'),
+            ('_check_directories', 'platform', ''),
+            ('_prepare_platform', 'platform', '平台准备未通过。请检查虚拟机的保护组件是否齐全、分配的资源是否足够。'),
+            ('_verify_platform', 'platform', '平台核验未通过。请核对原安装登记与同一发行的保护准备记录。'),
+        ]
+        for helper, phase, hint in cases:
+            with self.subTest(helper=helper):
+                failure = subprocess.CalledProcessError(64, ['/private/test-secret'], stderr=b'private input')
+                with (patch.object(prepare, helper, side_effect=failure) as operation,
+                      patch.object(sys, 'stderr', io.StringIO()) as err):
+                    self.assertEqual(entry.run(['prepare']), 1)
+                    operation.assert_called_once()
+                    self.assertEqual(err.getvalue(), code + (' ' + hint + retry if hint else '') + '\n')
+                self.assertEqual(self.current()['phase'], phase)
+        with patch.object(sys, 'stderr', io.StringIO()) as err:
+            self.assertEqual(entry.run(['prepare']), 0)
+            self.assertEqual(err.getvalue(), '')
+        self.assertEqual(self.current()['phase'], 'complete')
 
     def test_complete_rechecks_without_reinstall_register_or_dispatch(self):
         self.run_prepare()
