@@ -1,4 +1,4 @@
-import { EventEmitter } from 'node:events'
+import { EventEmitter, once } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -181,6 +181,36 @@ describe.skipIf(process.platform !== 'darwin')('Core fixed macOS VM carrier', ()
     f.host.requireCurrent.mockResolvedValueOnce().mockResolvedValueOnce().mockRejectedValue(new Error('revoked'))
     await expect(f.carrier.launch(f.profile, f.materials)).rejects.toMatchObject({ code: 'NOT_READY' })
     expect(f.commands.map(x => x.command)).toEqual(['configure', 'stop'])
+    const [original] = f.host.bindOriginal.mock.calls[0]
+    expect(f.host.commitPhysicalOutcome.mock.calls).toEqual([[original, 'stopped']])
+  })
+  it('holds the original VM across control loss before connect until its exit and receipt are confirmed', async () => {
+    const f = fixture({ holdClose: true })
+    const inputClosed = once(f.child.stdin, 'finish')
+    f.host.requireCurrent.mockResolvedValueOnce().mockResolvedValueOnce().mockImplementationOnce(async () => {
+      f.event({ version: 1, event: 'failed', vm_id: id, code: 'CONTROL_LOST' })
+    })
+    const opening = expect(f.carrier.launch(f.profile, f.materials)).rejects.toMatchObject({ code: 'NOT_READY' })
+    await inputClosed
+    const [original] = f.host.bindOriginal.mock.calls[0]
+    f.terminalRecord('stopped', id)
+    expect(f.carrier.reobserve(original)).toBe('unknown')
+
+    const later = { ...f.profile, vm_id: '33333333-3333-4333-8333-333333333333' }
+    await expect(f.carrier.launch(later, f.materials)).rejects.toMatchObject({ code: 'NOT_READY' })
+    f.host.originalExited.mockReturnValue(false)
+    f.close()
+    await opening
+    expect(f.carrier.reobserve(original)).toBe('unknown')
+    await expect(f.carrier.launch(later, f.materials)).rejects.toMatchObject({ code: 'NOT_READY' })
+    expect(mocks.spawn).toHaveBeenCalledTimes(1)
+
+    f.host.originalExited.mockReturnValue(true)
+    expect(f.carrier.reobserve({ ...original, vm_id: later.vm_id })).toBe('unknown')
+    expect(f.host.commitPhysicalOutcome).not.toHaveBeenCalled()
+    expect(f.carrier.reobserve(original)).toBe('stopped')
+    expect(f.host.commitPhysicalOutcome.mock.calls).toEqual([[original, 'stopped']])
+    expect(f.commands.map(frame => frame.command)).toEqual(['configure'])
   })
   it('captures the original producer before configure and refuses an unconfirmed binding', async () => {
     const f = fixture({ neverStarted: true })
