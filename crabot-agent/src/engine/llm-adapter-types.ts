@@ -14,6 +14,7 @@ import {
   getRetryAfterMs,
   interruptibleSleep,
   isOverloadedWithoutRetryAfter,
+  HttpResponseError,
   isRetryableError,
   isConnectionRecoveryError,
 } from './retry-utils.js'
@@ -48,6 +49,20 @@ async function* requestStream(adapter: LLMAdapter, params: LLMStreamParams): Asy
     yield* adapter.stream(params)
   } catch (error) {
     throw markLlmRequestFailure(error)
+  }
+}
+
+// 只在 OpenAI 请求被 HTTP 拒绝时使用。流内错误不触发跨格式补发。
+export class OpenAIRequestError extends HttpResponseError {
+  get rejectsResponseInput(): boolean {
+    if (this.status !== 400 || this.bodyCode !== 'invalid_request_error') return false
+    try {
+      const error = JSON.parse(this.body)?.error
+      return error?.type === 'invalid_request_error' && typeof error.message === 'string'
+        && /input: data did not match any variant of untagged enum ResponseInput\b/.test(error.message)
+    } catch {
+      return false
+    }
   }
 }
 
@@ -106,6 +121,8 @@ export interface AssistantTextConsumer {
 }
 
 export interface LLMStreamParams {
+  /** 仅本次调用的兼容重试使用，不写回模型配置。 */
+  readonly responsesToolCompat?: boolean
   readonly createTextConsumer?: () => AssistantTextConsumer
   /** Runs outside provider retry handling; may update messages before each actual attempt. */
   readonly beforeAttempt?: (
@@ -235,6 +252,8 @@ async function withStreamConsumptionRetry(
     ...(params.maxTokens !== undefined ? { maxTokens: params.maxTokens } : {}),
     ...(params.thinking !== undefined ? { thinking: params.thinking } : {}),
   }
+  // 每次逻辑调用最多纠正一次，配置切换不能把旧接口的兼容行为带到新模型。
+  let correctedRequest: typeof currentRequestParams | undefined
   let generic429Count = 0
   let appliedGeneration = params.initialConfigGeneration ?? params.configGeneration?.()
   // 每次消费配置变更授予 1 次额外 attempt 预算（封顶 maxRetries）——变更本身不挤占
@@ -282,13 +301,14 @@ async function withStreamConsumptionRetry(
       generic429Count = 0
     }
     if (params.signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+    const responsesToolCompat = correctedRequest === currentRequestParams
     const attemptStart = Date.now()
     requestAttempt++
     const observer = currentAdapter.onRequestLifecycle
     const request: LLMRequestEvent | undefined = observer || params.onRequestLifecycle ? {
       requestId: randomUUID(), callId, attempt: requestAttempt,
       providerId: currentAdapter.traceIdentity?.providerId,
-      format: currentAdapter.traceIdentity?.format,
+      format: responsesToolCompat ? 'openai-responses' : currentAdapter.traceIdentity?.format,
       model: currentRequestParams.model,
       toolCount: params.tools.length,
       startedAtMs: attemptStart, status: 'running',
@@ -317,7 +337,9 @@ async function withStreamConsumptionRetry(
     try {
       const processor = new StreamProcessor()
       const { model: _pModel, maxTokens: _pMaxTokens, thinking: _pThinking, ...baseParams } = params
-      for await (const chunk of requestStream(currentAdapter, { ...baseParams, ...currentRequestParams, messages: [...params.messages] } as LLMStreamParams)) {
+      for await (const chunk of requestStream(currentAdapter, {
+        ...baseParams, ...currentRequestParams, responsesToolCompat, messages: [...params.messages],
+      })) {
         if (params.signal?.aborted) {
           throw new DOMException('Aborted', 'AbortError')
         }
@@ -366,17 +388,26 @@ async function withStreamConsumptionRetry(
       lastError = err
       if (consumer?.externallyCommitted) throw err
       if (params.signal?.aborted) throw err
-      if (!isRetryableError(err)) throw err
+      const correctToolHistory = !correctedRequest && chunkCount === 0
+        && err instanceof OpenAIRequestError && err.rejectsResponseInput
+        && params.messages.some(m => isToolResultMessage(m) && m.toolResults.length > 0)
+      if (!correctToolHistory && !isRetryableError(err)) throw err
+      if (correctToolHistory) correctedRequest = currentRequestParams
       // 配置变更消费必须先于所有放弃判定（review 3rd）：变更落在最后一次失败上时，
       // 新 provider 也要拿到尝试机会——旧 provider 的 Retry-After 结论 / 退避结论 /
       // attempt 配额都不应结束本次调用。
-      if (params.configGeneration && params.configGeneration() !== appliedGeneration) {
-        // 立即换新配置重试：跳过本次 sleep（旧 provider 的等待指示不适用于新 provider）
-        await applyConfigChange()
+      const configChanged = params.configGeneration && params.configGeneration() !== appliedGeneration
+      if (configChanged) await applyConfigChange()
+      const connectionRecovery = params.retryPolicy?.disableConnectionRecovery ? false : isConnectionRecoveryError(err)
+      // 按实际请求数检查有限预算，避免立即换配置跳过退避时漏算请求。
+      if (!connectionRecovery && requestAttempt > maxRetries + configSwitchBudget) {
+        if (correctToolHistory) throw err
+        throw enrichGiveUp(err, requestAttempt, Date.now() - startedAt)
+      }
+      if (configChanged) {
         recoveryAttempt = 0
         continue
       }
-      const connectionRecovery = params.retryPolicy?.disableConnectionRecovery ? false : isConnectionRecoveryError(err)
       if (connectionRecovery) {
         const actualDelay = computeConnectionRecoveryDelayMs(recoveryAttempt++)
         observeRetry(err, 'connection_recovery', actualDelay)
@@ -420,13 +451,7 @@ async function withStreamConsumptionRetry(
           throw enrichGiveUp(err, attempt + 1, Date.now() - startedAt)
         }
       }
-      // 放弃可重试错误时把"尝试次数/总耗时"写进错误，让失败 trace 可诊断
-      // （否则 outcome 只剩一句裸 "fetch failed"，看不出是重试耗尽还是首次即挂）。
-      // 配额 = maxRetries + 每次配置变更授予的额外预算（applyConfigChange 内累计）。
-      if (attempt >= maxRetries + configSwitchBudget) {
-        throw enrichGiveUp(err, attempt + 1, Date.now() - startedAt)
-      }
-      const actualDelay = computeRetryDelayMs(attempt, delayMs, true, retryAfterMs)
+      const actualDelay = computeRetryDelayMs(attempt, correctToolHistory ? 0 : delayMs, true, retryAfterMs)
       observeRetry(err, 'bounded_retry', actualDelay, maxRetries + configSwitchBudget + 1)
       console.error(
         `[callNonStreaming] stream attempt ${attempt + 1}/${maxRetries + configSwitchBudget + 1} failed, retrying in ${actualDelay}ms (backoff):`,
