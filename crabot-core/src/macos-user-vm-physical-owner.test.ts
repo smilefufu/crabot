@@ -311,6 +311,9 @@ describe.skipIf(process.platform !== 'darwin')('two original Mac terminal slots'
       expect(stat.dev.toString()).toBe(s.reference.terminal.device)
       expect(stat.ino.toString()).not.toBe(s.reference.terminal.inode)
       expect(() => s.reserve(recovered, replacement)).toThrow()
+      // The previously opened original is still live, but no registered terminal path names it now.
+      expect(fs.fstatSync(s.previous, { bigint: true }).ino.toString()).toBe(s.reference.terminal.inode)
+      expect(() => s.reserve(recovered, s.previous)).toThrow()
     } finally { fs.closeSync(replacement) }
     expect(recovered.read()).toEqual(settled)
     expect(fs.readFileSync(s.alternate)).toEqual(previousReceipt)
