@@ -302,6 +302,23 @@ describe.skipIf(process.platform !== 'darwin')('two original Mac terminal slots'
     expect(fs.statSync(s.f.terminal).size).toBe(0)
 
     fs.writeFileSync(s.alternate, previousReceipt)
+    const kept = s.alternate + '.original'
+    fs.renameSync(s.alternate, kept)
+    fs.writeFileSync(s.alternate, previousReceipt, { flag: 'wx', mode: 0o600 })
+    const replacement = fs.openSync(s.alternate, 'r+')
+    try {
+      const stat = fs.fstatSync(replacement, { bigint: true })
+      expect(stat.dev.toString()).toBe(s.reference.terminal.device)
+      expect(stat.ino.toString()).not.toBe(s.reference.terminal.inode)
+      expect(() => s.reserve(recovered, replacement)).toThrow()
+    } finally { fs.closeSync(replacement) }
+    expect(recovered.read()).toEqual(settled)
+    expect(fs.readFileSync(s.alternate)).toEqual(previousReceipt)
+    expect(fs.readFileSync(kept)).toEqual(previousReceipt)
+    expect(fs.statSync(s.f.terminal).size).toBe(0)
+
+    fs.renameSync(kept, s.alternate)
+    expect(fs.statSync(s.alternate, { bigint: true }).ino.toString()).toBe(s.reference.terminal.inode)
     const next = s.reserve(recovered)
     expect(next.vm_id).not.toBe(original.vm_id)
     expect(recovered.read()).toMatchObject({ original: next, physical_outcome: 'held', previous_terminal: {
