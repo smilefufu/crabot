@@ -200,7 +200,7 @@ it('gives the installation owner a platform-specific repair while the default pr
 })
 
 it.each([
-  { state: 'not_ready', reasons: ['OWNER_UNVERIFIED'], expected: '请用安装 Crabot 的账号登录 Windows 桌面，完整退出 Crabot，再以普通权限从「开始」菜单打开，回到这里重新核验。' },
+  { state: 'not_ready', reasons: ['OWNER_UNVERIFIED'], expected: '请用安装 Crabot 的账号登录 Windows 桌面，完整退出 Crabot，再以普通权限从「开始」菜单打开，回到这里重新核验。若仍看到这条提示，请在「诊断详情」中点「复制脱敏诊断」，让管理员核对安装账号能否以标准用户身份运行 Crabot。' },
   { state: 'not_ready', reasons: ['RESOURCE_UNVERIFIED'], expected: '请完整退出并重新启动 Crabot，再点「重新核验」。如果仍无法核验资源限额，请复制诊断详情，将 Windows 版本和处理器架构一起提供给管理员。' },
   { state: 'not_ready', reasons: ['PROFILE_UNQUALIFIED'], expected: '本次核验未能确认这台 Windows 电脑具备所需的沙盒能力。请记下 Windows 版本和处理器架构，连同诊断详情交给管理员核对安装包是否支持。' },
   { state: 'not_ready', reasons: ['CAPACITY_EXHAUSTED'], expected: '等待正在使用沙盒的任务结束，再核验可用额度。' },
@@ -215,6 +215,17 @@ it.each([
   expect(screen.queryByText(/检查当前 Windows 版本/)).toBeNull()
   expect(screen.queryByText(/事件查看器/)).toBeNull()
   expect(request).toHaveBeenCalledOnce()
+})
+
+it('keeps work blocked and gives a next step when the Windows launch identity still cannot be verified', async () => {
+  request.mockResolvedValue({ ...status, deployment_mode: 'user', reason_codes: ['PROFILE_UNQUALIFIED', 'OWNER_UNVERIFIED'],
+    user_sandbox: { platform: 'win32', desired_policy: 'enabled', running_policy: 'enabled', settings_revision: 0, owner_verification: 'unavailable' },
+  })
+  render(<ExecutionProtectionCard />)
+  expect(await screen.findByText(/安装账号能否以标准用户身份运行 Crabot/, { selector: 'p' })).toBeVisible()
+  expect(screen.getByText(/本次核验未能确认这台 Windows 电脑具备所需的沙盒能力/, { selector: 'p' })).toBeVisible()
+  expect(screen.getByText('当前无法启动需要沙盒的新任务。')).toBeVisible()
+  expect(request.mock.calls.map(([route, , options]) => [route, options.method ?? 'GET'])).toEqual([['/execution-protection/status', 'GET']])
 })
 
 it.each([

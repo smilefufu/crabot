@@ -98,7 +98,7 @@ function userRepair(code: ExecutionControlReasonCode, platform: keyof typeof use
     if (code === 'PRIOR_RUNTIME_UNSETTLED') return '还无法确认上一次的沙盒已安全退出。请保留任务文件，等原任务结束后正常退出并重新启动 Crabot。若仍失败，请复制脱敏诊断交给管理员。'
   }
   if (platform === 'win32') {
-    if (code === 'OWNER_UNVERIFIED') return '请用安装 Crabot 的账号登录 Windows 桌面，完整退出 Crabot，再以普通权限从「开始」菜单打开，回到这里重新核验。'
+    if (code === 'OWNER_UNVERIFIED') return '请用安装 Crabot 的账号登录 Windows 桌面，完整退出 Crabot，再以普通权限从「开始」菜单打开，回到这里重新核验。若仍看到这条提示，请在「诊断详情」中点「复制脱敏诊断」，让管理员核对安装账号能否以标准用户身份运行 Crabot。'
     if (code === 'RESOURCE_UNVERIFIED') return '请完整退出并重新启动 Crabot，再点「重新核验」。如果仍无法核验资源限额，请复制诊断详情，将 Windows 版本和处理器架构一起提供给管理员。'
     if (code === 'PROFILE_UNQUALIFIED') return '本次核验未能确认这台 Windows 电脑具备所需的沙盒能力。请记下 Windows 版本和处理器架构，连同诊断详情交给管理员核对安装包是否支持。'
   }

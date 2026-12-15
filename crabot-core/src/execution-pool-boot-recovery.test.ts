@@ -327,13 +327,39 @@ describe.skipIf(!process.getuid)('pool-only shared boot producer with actual SQL
     await f.open().restore();expect(f.created).toHaveLength(7);expect(f.ready()).toBe(2)
   })
 
-  it('refuses a registry over 200 targets before recording any job or creating a physical position',async()=>{
+  it('rejects 201 targets without side effects and durably records 200 before the first native operation',async()=>{
     const f=await fixture(),before=f.rows('pool_slot')
-    f.registry.read.mockImplementation(()=>Array.from({length:201},(_,i)=>({...f.accounts[0],uid:63000+i,gid:63000+i,
-      user:'qa'+i,home:'/home/qa'+i,data_dir:'/home/qa'+i+'/.crabot/data-'+i*100,port_offset:i*100})))
+    const targets=Array.from({length:201},(_,i)=>({...f.accounts[0],uid:63000+i,gid:63000+i,
+      user:'qa'+i,home:'/home/qa'+i,data_dir:'/home/qa'+i+'/.crabot/data-'+i*100,port_offset:i*100}))
+    f.registry.read.mockReturnValue(targets)
     await expect(f.open().restore()).rejects.toThrow('OUTCOME_UNKNOWN')
     expect(fs.existsSync(path.join(f.directory,'pool-boot.json'))).toBe(false);expect(f.created).toEqual([])
+    expect(hooks.native).not.toHaveBeenCalled()
     expect(f.rows('pool_slot')).toEqual(before)
+
+    const allowed=targets.slice(1)
+    f.registry.read.mockReturnValue(allowed)
+    hooks.native.mockImplementationOnce(()=>{throw new Error('interrupted before native operation')})
+    await expect(f.open().restore()).rejects.toThrow('interrupted before native operation')
+    expect(f.record().current.accounts).toMatchObject(allowed.map(({uid})=>({uid,phase:'pending',autostart:'off'})))
+    expect(f.rows('pool_slot')).toEqual(before)
+  })
+
+  it('reopens only unclaimed autostarts and rechecks the current account before claiming',async()=>{
+    const f=await fixture(),recovery=f.open(),invocation='c'.repeat(32),other='d'.repeat(32)
+    await recovery.restore();recovery.armAutostart(invocation)
+    const first=recovery.openRepair()
+    expect(first.autostartTargets(invocation)).toEqual([62001,62002])
+    expect(first.claimAutostart(invocation,62001)).toBe(true)
+    const resumed=f.open().openRepair()
+    expect(resumed.autostartTargets(invocation)).toEqual([62002])
+    expect(resumed.claimAutostart(invocation,62001)).toBe(false)
+    expect(resumed.claimAutostart(other,62002)).toBe(false)
+    f.accounts[1].autostart=false
+    expect(resumed.claimAutostart(invocation,62002)).toBe(false)
+    f.accounts[1].autostart=true
+    expect(resumed.claimAutostart(invocation,62002)).toBe(true)
+    expect(f.open().openRepair().autostartTargets(invocation)).toEqual([])
   })
 
   it('keeps original target identities on a same-boot retry and blocks a changed account instead of substituting it',async()=>{
