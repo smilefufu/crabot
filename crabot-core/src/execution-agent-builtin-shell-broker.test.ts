@@ -23,7 +23,7 @@ function fixture() {
   return { channel, open, current, allowed, rpc, broker, child, call: (request: unknown) => broker.call(child, request, current, allowed) }
 }
 
-afterEach(() => vi.restoreAllMocks())
+afterEach(() => { vi.restoreAllMocks() })
 
 it('dispatches the original bound work once and keeps both real exit and original cleanup separate', async () => {
   const f = fixture()
@@ -87,4 +87,29 @@ it('does not claim cleanup until Root confirms the exact original execution', as
   f.rpc.call.mockResolvedValue({ ...domain, state: 'stopped', stop_requested: true })
   expect(await f.call({ operation: 'reconcile', domain })).toEqual({ stopped: true })
   expect(f.rpc.call).toHaveBeenLastCalledWith({ method: 'stop_domain', domain_id: domainId })
+})
+
+it('applies the original Agent, work and source checks to a native shell and only accepts its confirmed stop', async () => {
+  const f = fixture()
+  const backend = { open: vi.fn(async () => f.channel), confirmStopped: vi.fn(async () => false) }
+  const broker = new ExecutionAgentBuiltinShellBroker(backend, owner)
+  const call = (request: unknown) => broker.call(f.child, request, f.current, f.allowed)
+  const domain = { domain_id: domainId, execution_id: 'builtin-shell-' + attempt }
+  f.allowed.mockImplementationOnce(() => { throw new Error('Work is suspended') })
+  await expect(call(prepare)).rejects.toThrow()
+  expect(backend.open).not.toHaveBeenCalled()
+  expect(await call(prepare)).toEqual({ prepared: true, domain })
+  expect(backend.open).toHaveBeenCalledWith(prepare, domain.execution_id, f.current, f.allowed, expect.any(AbortSignal))
+  await expect(broker.call({}, start, f.current, f.allowed)).rejects.toHaveProperty('code', 'FORBIDDEN')
+  expect(f.channel.stdin.read()).toBeNull()
+  expect(await call(start)).toEqual({ started: true })
+  expect(f.channel.stdin.read()).toEqual(Buffer.from(source))
+  await expect(call(start)).rejects.toHaveProperty('code', 'NOT_READY')
+  expect(await call({ operation: 'reconcile', domain })).toEqual({ stopped: false })
+  backend.confirmStopped.mockResolvedValueOnce(true)
+  expect(await call({ operation: 'reconcile', domain })).toEqual({ stopped: true })
+  expect(backend.confirmStopped).toHaveBeenCalledWith(domain, f.current)
+  await expect(call({ operation: 'read', attempt_id: attempt, offset: 0 })).rejects.toHaveProperty('code', 'FORBIDDEN')
+  expect(f.open).not.toHaveBeenCalled()
+  expect(f.rpc.call).not.toHaveBeenCalled()
 })

@@ -9,6 +9,14 @@ import type { ExecutionResourceOwner } from './execution-resource-types.js'
 
 type Client = Awaited<ReturnType<typeof connectExecutionControl>>
 type Prepare = Extract<AgentBuiltinShellRequest, { operation: 'prepare' }>
+export type AgentBuiltinShellChannel = Pick<ExecutionDomainChannel,
+  'domainId' | 'stdin' | 'stdout' | 'stderr' | 'exitCode' | 'assertCurrent' | 'revokeInput' | 'close'>
+
+/** Only the execution owner for this instance may provide this private backend. */
+export interface NativeAgentBuiltinShellBackend {
+  open(request: Prepare, executionId: string, current: () => void, workAllowed: () => void, signal: AbortSignal): Promise<AgentBuiltinShellChannel>
+  confirmStopped(domain: AgentBuiltinShellDomain, current: () => void): Promise<boolean>
+}
 type Outcome = AgentBuiltinShellOutput['outcome']
 const maxStreamBytes = 1024 * 1024
 const maxReadBytes = 32768
@@ -21,9 +29,9 @@ interface ShellCall {
   owner: object
   request: Prepare
   abort: AbortController
-  opened: Promise<ExecutionDomainChannel>
+  opened: Promise<AgentBuiltinShellChannel>
   domain?: AgentBuiltinShellDomain
-  channel?: ExecutionDomainChannel
+  channel?: AgentBuiltinShellChannel
   started: boolean
   offset: number
   bytes: { stdout: number; stderr: number }
@@ -37,7 +45,7 @@ interface ShellCall {
 export class ExecutionAgentBuiltinShellBroker {
   private readonly calls = new Map<string, ShellCall>()
 
-  constructor(private readonly connect: () => Promise<Client>, private readonly owner: ExecutionResourceOwner) {}
+  constructor(private readonly backend: (() => Promise<Client>) | NativeAgentBuiltinShellBackend, private readonly owner: ExecutionResourceOwner) {}
 
   async call(owner: object, input: unknown, current: () => void, workAllowed: () => void): Promise<AgentBuiltinShellResult> {
     current()
@@ -90,12 +98,17 @@ export class ExecutionAgentBuiltinShellBroker {
     const execution_id = 'builtin-shell-' + request.attempt_id
     const abort = new AbortController()
     const opened = Promise.resolve().then(async () => {
-      const client = await this.connect()
-      try {
+      const verify = () => {
         current()
         workAllowed()
         if (abort.signal.aborted) return unavailable()
-      } catch (error) {
+      }
+      if (typeof this.backend !== 'function') {
+        verify()
+        return this.backend.open(request, execution_id, current, workAllowed, abort.signal)
+      }
+      const client = await this.backend()
+      try { verify() } catch (error) {
         client.close()
         throw error
       }
@@ -125,7 +138,7 @@ export class ExecutionAgentBuiltinShellBroker {
     }
   }
 
-  private read(entry: ShellCall, channel: ExecutionDomainChannel, offset: number): AgentBuiltinShellOutput {
+  private read(entry: ShellCall, channel: AgentBuiltinShellChannel, offset: number): AgentBuiltinShellOutput {
     if (offset !== entry.offset || !entry.started) {
       void this.close(entry, 'outcome_unknown')
       return unavailable('OUTCOME_UNKNOWN')
@@ -190,7 +203,15 @@ export class ExecutionAgentBuiltinShellBroker {
   private async reconcile(domain: AgentBuiltinShellDomain, current: () => void): Promise<boolean> {
     let client: Client | undefined
     try {
-      client = await this.connect()
+      if (typeof this.backend !== 'function') {
+        current()
+        const stopped = await this.backend.confirmStopped(domain, current)
+        current()
+        if (stopped !== true) return false
+        this.forgetStopped(domain)
+        return true
+      }
+      client = await this.backend()
       current()
       const found = await client.call({ method: 'get_domain', domain_id: domain.domain_id })
       current()
@@ -200,15 +221,19 @@ export class ExecutionAgentBuiltinShellBroker {
       current()
       if (!stopped || !('domain_id' in stopped) || stopped.domain_id !== domain.domain_id || stopped.execution_id !== domain.execution_id
         || stopped.state !== 'stopped' || !stopped.stop_requested) return false
-      for (const entry of this.calls.values()) {
-        if (entry.domain?.domain_id === domain.domain_id) this.forget(entry)
-      }
+      this.forgetStopped(domain)
       try{await client.consumeStopped?.(stopped,Date.now())}catch{ /* Retain only the metadata handle; business stop is confirmed. */ }
       return true
     } catch {
       return false
     } finally {
       client?.close()
+    }
+  }
+
+  private forgetStopped(domain: AgentBuiltinShellDomain): void {
+    for (const entry of this.calls.values()) {
+      if (entry.domain?.domain_id === domain.domain_id && entry.domain.execution_id === domain.execution_id) this.forget(entry)
     }
   }
 
