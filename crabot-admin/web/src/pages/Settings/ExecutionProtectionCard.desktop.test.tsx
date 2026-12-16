@@ -78,10 +78,13 @@ it('leaves only the current installation feedback after a completed change and p
   const restart = '已保存关闭沙盒，重启 Crabot 后生效。'
   expect(await screen.findByText(success)).toBeVisible()
   expect(await screen.findByText(restart)).toBeVisible()
+  expect(screen.getByText(/「退出 CRABOT」.*「停止服务并退出」/)).toBeVisible()
+  expect(screen.queryByText('crabot restart')).toBeNull()
   revision = 0
   act(() => host.select('b'))
   expect(await screen.findByRole('button', { name: '关闭沙盒…' })).toBeVisible()
   expect(screen.queryByText(restart)).toBeNull()
+  expect(screen.queryByText(/「退出 CRABOT」.*「停止服务并退出」/)).toBeNull()
   await waitFor(() => expect(screen.queryByText(success)).toBeNull(), { timeout: 800 })
   expect(screen.getByText('独立通知')).toBeVisible()
   expect(writes()).toHaveLength(1)
