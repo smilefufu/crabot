@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { createRequire } from 'node:module'
 import { PassThrough } from 'node:stream'
 import { once } from 'node:events'
 import { describe, expect, it, vi } from 'vitest'
@@ -28,7 +29,11 @@ function fixture() {
   const bind = vi.fn(async (_ref: WindowsBuiltinWorkReference, _signal: AbortSignal, _verifyCurrent: () => void) => { })
   const settleOriginal = vi.fn(async (_ref: WindowsBuiltinWorkReference, _proof: WindowsBuiltinStopProof) => true)
   const reconcileOriginal = vi.fn(async () => false)
-  const owner = { prepareStdio: vi.fn(async (_ref: WindowsBuiltinWorkReference, _signal: AbortSignal) => original) }
+  const owner = {
+    prepareStdio: vi.fn(async (_ref: WindowsBuiltinWorkReference, _signal: AbortSignal) => original),
+    failedPreparation: vi.fn((_ref: WindowsBuiltinWorkReference, _error: unknown):
+      { state: 'unknown'; work: ReturnType<typeof work> } | undefined => undefined)
+  }
   const hooks = { bind, settleOriginal, reconcileOriginal }
   const api = createWindowsBuiltinExecution(root, amount, owner, hooks)
   return { original, hooks, owner, api }
@@ -126,8 +131,45 @@ describe('Windows original builtin execution', () => {
     const p = f.api.beginMcp(git(), new AbortController().signal, undefined, empty); await expect(p.channel).rejects.toThrow()
     expect(await p.observeStopped()).toBe(false); expect(f.hooks.settleOriginal).not.toHaveBeenCalled()
   })
+  it('uses the fixed owner’s pre-creation proof only for the original reference and still needs confirmed settlement', async () => {
+    const { createWindowsMxcExecutionOwner } = createRequire(import.meta.url)('../../scripts/lib/windows-execution-owner.cjs')
+    const f = fixture(), failure = Object.assign(new Error('original installation unavailable'), { work: f.original })
+    const native = { isWindowsExecutionStandardUser: () => true, createWindowsExecutionScope: () => ({}),
+      reserveWindowsExecutionWork: vi.fn(), closeWindowsExecutionScope: vi.fn() }
+    const owner = createWindowsMxcExecutionOwner({ ...amount, cpu_rate: 1250 }, async () => { throw failure }, { native })
+    const api = createWindowsBuiltinExecution(root, amount, owner, f.hooks)
+    const attempt = api.beginMcp(git(), new AbortController().signal, undefined, empty)
+    await expect(attempt.channel).rejects.toBe(failure)
+    const ref = f.hooks.bind.mock.calls[0][0]
+    f.hooks.settleOriginal.mockResolvedValueOnce(false)
+    expect(await attempt.observeStopped()).toBe(false)
+    expect(f.hooks.settleOriginal.mock.calls[0]).toEqual([ref, { state: 'not_created' }])
+    expect(f.hooks.settleOriginal.mock.calls[0][0]).toBe(ref)
+    expect(await attempt.observeStopped()).toBe(true)
+    expect(owner.failedPreparation({ ...ref }, failure)).toBeUndefined()
+    expect(owner.failedPreparation(ref, new Error(failure.message))).toBeUndefined()
+    expect(native.reserveWindowsExecutionWork).not.toHaveBeenCalled()
+    expect(f.original.observe).not.toHaveBeenCalled()
+    owner.close()
+  })
+  it('keeps an unconfirmed reservation when an unrecognised error claims capacity or an exited work', async () => {
+    const f = fixture()
+    ended(f.original)
+    for (const fields of [{ code: 'CAPACITY_WAIT' }, { work: f.original }]) {
+      const fault = Object.assign(new Error('unverified native response'), fields)
+      f.owner.prepareStdio.mockRejectedValueOnce(fault)
+      const p = f.api.beginMcp(git(), new AbortController().signal, undefined, empty)
+      await expect(p.channel).rejects.toBe(fault)
+      expect(await p.observeStopped()).toBe(false)
+    }
+    expect(f.hooks.settleOriginal).not.toHaveBeenCalled()
+    expect(f.original.close).not.toHaveBeenCalled()
+  })
   it('cancels only the original returned with an uncertain launch, retains a live descendant', async () => {
-    const f = fixture(); f.owner.prepareStdio.mockRejectedValue(Object.assign(Error('uncertain'), { code: 'OUTCOME_UNKNOWN', work: f.original }))
+    const f = fixture(), failure = Object.assign(Error('uncertain'), { code: 'OUTCOME_UNKNOWN', work: f.original })
+    f.owner.prepareStdio.mockRejectedValue(failure)
+    f.owner.failedPreparation.mockImplementation((ref, error) => ref === f.hooks.bind.mock.calls[0][0] && error === failure
+      ? { state: 'unknown', work: f.original } : undefined)
     const p = f.api.beginMcp(git(), new AbortController().signal, undefined, empty); await expect(p.channel).rejects.toThrow()
     expect(await p.observeStopped()).toBe(false)
     f.original.cancel.mockImplementation(() => ended(f.original, 1))

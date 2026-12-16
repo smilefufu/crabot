@@ -32,7 +32,10 @@ interface OriginalWork {
   cancel(): void
   close(): void
 }
-interface WindowsWorkOwner { prepareStdio(original: WindowsBuiltinWorkReference, signal: AbortSignal): Promise<OriginalWork> }
+interface WindowsWorkOwner {
+  prepareStdio(original: WindowsBuiltinWorkReference, signal: AbortSignal): Promise<OriginalWork>
+  failedPreparation?(original: WindowsBuiltinWorkReference, error: unknown): { state: 'not_created' } | { state: 'unknown'; work: OriginalWork } | undefined
+}
 
 const refuse = (code = 'NOT_READY') => Object.assign(new Error('Windows protected work is unavailable or its original exit remains unconfirmed'), { code })
 const closeMs = 45000
@@ -61,10 +64,10 @@ class WindowsBuiltinAttempt {
       this.check(signal)
       try { this.work = await owner.prepareStdio(ref, signal) }
       catch (error) {
-        const failed = error as { code?: string; work?: OriginalWork }
-        this.work = failed?.work
-        // A definite capacity refusal from the fixed native owner has no outstanding creation.
-        this.originalKnown = !!this.work || failed?.code === 'CAPACITY_WAIT'
+        this.originalKnown = false
+        const failure = owner.failedPreparation?.(ref, error)
+        if (failure?.state === 'unknown') this.work = failure.work
+        this.originalKnown = !!this.work || failure?.state === 'not_created'
         throw error
       }
       this.check(signal)

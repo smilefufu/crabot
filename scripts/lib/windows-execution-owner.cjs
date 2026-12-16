@@ -30,16 +30,24 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
   const { memory_bytes, pids, cpu_rate } = budget
   const scope = native.createWindowsExecutionScope(memory_bytes, pids, cpu_rate)
   const retained = new Set()
+  const failures = new WeakMap()
   let closed = false
   async function prepare(reference, signal, stdio) {
-    signal.throwIfAborted()
-    if (closed) throw new Error('Windows execution owner has closed')
-    if (retained.size >= pids) throw Object.assign(new Error('Windows work capacity is unavailable'), { code: 'CAPACITY_WAIT' })
-    const slot = { work: null }
-    retained.add(slot)
-    try { return await prepareReserved(reference, signal, slot, stdio) }
-    catch (error) {
+    const tracked = stdio && reference !== null && typeof reference === 'object'
+    if (tracked) failures.delete(reference)
+    const slot = { work: null, enteredNative: false, failure: undefined }
+    try {
+      signal.throwIfAborted()
+      if (closed) throw new Error('Windows execution owner has closed')
+      if (retained.size >= pids) throw Object.assign(new Error('Windows work capacity is unavailable'), { code: 'CAPACITY_WAIT' })
+      retained.add(slot)
+      return await prepareReserved(reference, signal, slot, stdio)
+    } catch (error) {
       if (!slot.work) retained.delete(slot)
+      if (tracked && error !== null && typeof error === 'object') {
+        if (!slot.enteredNative) failures.set(reference, { error, outcome: Object.freeze({ state: 'not_created' }) })
+        else if (slot.failure === error) failures.set(reference, { error, outcome: Object.freeze({ state: 'unknown', work: slot.work }) })
+      }
       throw error
     }
   }
@@ -67,6 +75,8 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
     await requireCurrent(signal)
     signal.throwIfAborted()
     if (closed) throw new Error('Windows execution owner has closed')
+    // A later failure must account for the original Windows reservation and any attempted process.
+    slot.enteredNative = true
     const pins = []
     const releasePins = () => {
       while (pins.length) { native.releaseDirectoryPin(pins[pins.length - 1]); pins.pop() }
@@ -149,6 +159,7 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
       const error = new Error('Windows work creation could not be verified', { cause: failure })
       error.code = 'OUTCOME_UNKNOWN'
       Object.defineProperty(error, 'work', { value: owned })
+      slot.failure = error
       throw error
     }
     return owned
@@ -156,6 +167,10 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
   return Object.freeze({
     prepare: (reference, signal) => prepare(reference, signal, false),
     prepareStdio: (reference, signal) => prepare(reference, signal, true),
+    failedPreparation(reference, error) {
+      const entry = failures.get(reference)
+      return entry && entry.error === error ? entry.outcome : undefined
+    },
     close() {
       if (retained.size) throw new Error('Windows execution owner still has retained work')
       if (!closed) { native.closeWindowsExecutionScope(scope); closed = true }

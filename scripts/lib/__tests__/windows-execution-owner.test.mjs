@@ -51,7 +51,7 @@ function fixture(overrides = {}, options = {}) {
   const launch = { executable: file('C:\\Installed\\wxc-exec.exe','a'), policy: file('C:\\Control\\policy.json','b'),
     directory: 'C:\\Control', requireCurrent() { if (!current) throw new Error('owner changed') } }
   const owner = createWindowsMxcExecutionOwner({memory_bytes:10485760,pids:options.pids ?? 3,cpu_rate:1250},
-    async reference => { assert.equal(reference, 'bound work'); await options.beforeResolve?.(); return launch },
+    async reference => { assert.equal(reference, options.reference ?? 'bound work'); await options.beforeResolve?.(); return launch },
     {native, digest: options.readOriginalFiles ? undefined : async (path, maximum, digestSignal) => {
       await options.beforeDigest?.(path, digestSignal)
       return allowHash ? (path === launch.executable.path ? 'a' : 'b').repeat(64) : 'f'.repeat(64)
@@ -547,4 +547,44 @@ test('an incomplete Windows handoff installation fails before resource reservati
   f.launch.launcher=file('C:\\Installed\\bin\\crabot.exe','b')
   await assert.rejects(f.owner.prepareStdio('bound work',signal),/Windows MXC stream component/)
   assert.deepEqual(f.admitted.size,0);assert.ok(!f.calls.includes('pin'));f.owner.close()
+})
+
+test('capacity reported after the fixed native create is entered is not proof that no work was created', async () => {
+  const reference = Object.freeze({}), capacity = Object.assign(Error('original capacity'), { code: 'CAPACITY_WAIT' })
+  let creations = 0
+  const f = fixture({
+    ...transportPresent,
+    createPipeServer(address) { return address }, closePipeServer() {},
+    prepareWindowsMxcHandoff() { creations++; throw capacity },
+    terminateWindowsExecutionWork() { f.phase('stopped') },
+  }, { reference })
+  f.launch.launcher = file('C:\\Installed\\bin\\crabot.exe', 'b')
+  await assert.rejects(f.owner.prepareStdio(reference, signal), error => {
+    assert.equal(error, capacity)
+    assert.equal(f.owner.failedPreparation(reference, error), undefined)
+    return true
+  })
+  assert.equal(creations, 1)
+  f.owner.close()
+})
+
+test('after an uncertain handoff only the original failure and reference return its retained work', async () => {
+  const reference = Object.freeze({})
+  const f = fixture({
+    ...transportPresent,
+    createPipeServer(address) { return address }, closePipeServer() {},
+    prepareWindowsMxcHandoff() { throw Error('native outcome unknown') },
+  }, { reference })
+  f.launch.launcher = file('C:\\Installed\\bin\\crabot.exe', 'b')
+  await assert.rejects(f.owner.prepareStdio(reference, signal), error => {
+    assert.equal(error.code, 'OUTCOME_UNKNOWN')
+    assert.deepEqual(f.owner.failedPreparation(reference, error), { state: 'unknown', work: error.work })
+    assert.equal(f.owner.failedPreparation({ ...reference }, error), undefined)
+    assert.equal(f.owner.failedPreparation(reference, { code: error.code, work: error.work }), undefined)
+    assert.throws(() => error.work.close(), /exit/)
+    f.phase('stopped')
+    error.work.close()
+    return true
+  })
+  f.owner.close()
 })
