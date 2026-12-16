@@ -12,31 +12,50 @@ type Task = {
   workspace: { root: string; workspace_id: string; runtime_root: string }
   phase: 'opening' | 'active'; sessionRef: string; firstDeadlineAt: number
   delivery?: { deadlineAt: number; createdAt: string; pending: boolean; matchesPreview(text: string): boolean }
+  parent?: { incarnation_id: string; session_ref: string; seq: number }
+  initialReceipt?: { pending: boolean }
   permits(kind: 'group' | 'friend', current: unknown): boolean
 }
 export interface InstalledWorkerTaskReader {
-  task(workerId: string, incarnationId: string, impl: Open['impl'], signal: AbortSignal, deliveryId?: string): Promise<Task>
+  task(workerId: string, incarnationId: string, impl: Open['impl'], signal: AbortSignal, deliveryId?: string, derived?: Open): Promise<Task>
 }
 /** Binding a qualified carrier is read-only. Only its existing launch/claim methods may act on the original installation. */
-export type InstalledWorkerCarrier = (request: Open, workspace: Task['workspace'], signal: AbortSignal) => Promise<Omit<PersonalExternalWorkerOrigin, 'permissionRead'>>
+type BoundCarrier = Promise<Omit<PersonalExternalWorkerOrigin, 'permissionRead'>>
+export type InstalledWorkerCarrier = ((request: Open, workspace: Task['workspace'], signal: AbortSignal) => BoundCarrier) & {
+  /** This qualified native path must verify the original parent's native session and tree before acting. */
+  bindContinuation?(request: Open, workspace: Task['workspace'], parent: NonNullable<Task['parent']>, signal: AbortSignal): BoundCarrier
+}
 
 const denied = () => new RuntimeRpcError('FORBIDDEN', '本次外部 Worker 的原任务、投递或当前授权无法核实。')
 
 export function installedWorkerOpen(reader: InstalledWorkerTaskReader, carrier: InstalledWorkerCarrier) {
   return async (request: Open, signal: AbortSignal): Promise<PersonalExternalWorkerOrigin> => {
-    if (request.source.kind !== 'spawn' || request.initial?.kind !== 'delivery') throw denied()
-    const firstInput = request.initial, firstId = firstInput.delivery_id
-    const read = (signal: AbortSignal, deliveryId?: string) => reader.task(request.worker_id, request.incarnation_id, request.impl, signal, deliveryId)
-    const first = await read(signal, firstId)
-    if (signal.aborted || first.phase !== 'opening' || first.delivery || !(first.firstDeadlineAt > Date.now())) throw denied()
-    const host = await carrier(request, structuredClone(first.workspace), signal)
+    const derived = request.source.kind !== 'spawn'
+    const initial = request.initial
+    if (!initial || (request.source.kind === 'fork' ? initial.kind !== 'query' || initial.query_id !== request.source.query_id
+      : initial.kind !== 'delivery')) throw denied()
+    const firstId = initial.kind === 'delivery' ? initial.delivery_id : initial.query_id
+    const read = (signal: AbortSignal, deliveryId?: string) => reader.task(
+      request.worker_id, request.incarnation_id, request.impl, signal, deliveryId, derived ? request : undefined)
+    const first = await read(signal, derived ? undefined : firstId)
+    function firstReady(current: Task) {
+      return current.phase === 'opening' && (derived ? current.initialReceipt?.pending === true : current.delivery === undefined)
+        && current.firstDeadlineAt > Date.now()
+    }
+    if (signal.aborted || !firstReady(first)) throw denied()
+    const workspace = structuredClone(first.workspace)
+    let host: Awaited<BoundCarrier>
+    if (derived) {
+      if (!first.parent || !carrier.bindContinuation) throw denied()
+      host = await carrier.bindContinuation(request, workspace, structuredClone(first.parent), signal)
+    } else host = await carrier(request, workspace, signal)
     let latest = first, nativeRef: string | undefined
     let checkedInput: { id: string; deadlineAt: number; createdAt: string } | undefined
     const permissions = new OriginalWorkerRequestSources(first.source, first.scope, first.permissionSources, (kind, current) => latest.permits(kind, current))
     async function reload(signal: AbortSignal, deliveryId?: string) {
       await host.verify(signal)
       const current = await read(signal, deliveryId)
-      if (signal.aborted || current.binding !== first.binding) throw denied()
+      if (signal.aborted || current.binding !== first.binding || current.firstDeadlineAt !== first.firstDeadlineAt) throw denied()
       if (current.phase === 'active' && current.sessionRef !== nativeRef) throw denied()
       if (current.phase === 'opening' && latest.phase === 'active') throw denied()
       latest = current
@@ -48,14 +67,21 @@ export function installedWorkerOpen(reader: InstalledWorkerTaskReader, carrier: 
       return task.delivery
     }
     return {
-      verify: async signal => { await reload(signal) },
+      verify: async signal => {
+        const current = await reload(signal)
+        if (derived && current.phase === 'opening' && !firstReady(current)) throw denied()
+        if (derived && nativeRef !== undefined) {
+          const keptParentSession = nativeRef === first.parent!.session_ref
+          if (keptParentSession !== (request.source.kind === 'resume')) throw denied()
+        }
+      },
       permissionRead: async (operation, signal) => {
         if (operation.operation === 'open' && isDeepStrictEqual(operation, request)) {
-          const current = await reload(signal, firstId)
-          if (current.phase !== 'opening' || current.delivery) throw denied()
+          const current = await reload(signal, derived ? undefined : firstId)
+          if (!firstReady(current)) throw denied()
           return { sources: permissions, deadlineAt: first.firstDeadlineAt }
         }
-        if (operation.operation !== 'input' || operation.delivery_id === firstId) throw denied()
+        if (request.source.kind === 'fork' || operation.operation !== 'input' || operation.delivery_id === firstId) throw denied()
         const current = await reload(signal, operation.delivery_id)
         if (current.phase !== 'active') throw denied()
         const { deadlineAt, createdAt } = currentDelivery(current, operation.text)
@@ -63,8 +89,8 @@ export function installedWorkerOpen(reader: InstalledWorkerTaskReader, carrier: 
         return { sources: permissions, deadlineAt }
       },
       claimOpen: async signal => {
-        const current = await reload(signal, firstId)
-        if (current.phase !== 'opening' || currentDelivery(current, firstInput.text).deadlineAt !== first.firstDeadlineAt) throw denied()
+        const current = await reload(signal, derived ? undefined : firstId)
+        if (derived ? !firstReady(current) : current.phase !== 'opening' || currentDelivery(current, initial.text).deadlineAt !== first.firstDeadlineAt) throw denied()
         await host.claimOpen(signal)
       },
       claimInput: async (id, text, signal) => {

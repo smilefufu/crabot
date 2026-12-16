@@ -2,14 +2,19 @@ import { randomUUID } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, expect, it } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { ResolvedPermissions, ChannelMessage } from '../../src/types.js'
 import { TrustedHumanInputStore } from '../../src/manager/trusted-human-input-store.js'
 import { ConversationRequestStore } from '../../src/manager/conversation-request-store.js'
 import { LedgerStore, managerKeyToFilename } from '../../src/workers/harness/ledger-store.js'
 import { WorkerContextStore } from '../../src/workers/harness/context-store.js'
 import { WorkspaceManager } from '../../src/workers/harness/workspace-manager.js'
+import { QueryReceiptStore } from '../../src/workers/harness/query-receipt-store.js'
 import { InputDeliveryStore, INPUT_DELIVERY_TIMEOUT_MS } from '../../src/workers/harness/input-delivery-store.js'
+import { PersonalExternalWorkerSources } from '../../src/workers/personal-external-source.js'
+import { PersonalExternalWorkerSourceChecks, type VerifyPersonalWorkerSource } from '../../../crabot-core/src/user-external-worker-private-check.js'
+import { UserExternalWorkerExecutionOwner } from '../../../crabot-core/src/user-external-worker-owner.js'
+import { initializeUserExternalWorkerPresence } from '../../../crabot-core/src/user-external-worker-presence.js'
 import { installedWorkerOpen } from '../../../crabot-core/src/user-external-worker-originals.js'
 import { PersonalExternalWorkerOriginals } from '../../src/workers/personal-external-originals.js'
 
@@ -201,4 +206,122 @@ it.each(['working-directory', 'original-task'] as const)('detects replacement of
     await fs.writeFile(ledgerFile, JSON.stringify(original))
   }
   await expect(origin.verify(signal)).rejects.toMatchObject({ code: 'FORBIDDEN' })
+})
+
+it.each(['fork', 'resume'] as const)('qualifies the exact personal %s using the registered parent and original receipt', async kind => {
+  const child = randomUUID(), id = randomUUID(), parentRef = randomUUID()
+  const issued = new Date().toISOString(), deadline = Date.parse(issued) + (kind === 'fork' ? 30_000 : INPUT_DELIVERY_TIMEOUT_MS)
+  const ledger = new LedgerStore(path.join(data, 'agent', 'worker-ledgers'))
+  await ledger.upsertWorker(key, worker, item => {
+    const record = item!, parent = record.incarnations[0]
+    if (parent.impl === 'legacy') throw Error('unexpected legacy fixture')
+    return { ...record, task: { ...record.task, status: 'halted', halt: { halted_at: at, halt_reason: 'turn_end' } },
+      incarnations: [{ ...parent, session_ref: parentRef, ...(kind === 'fork' ? { state: 'idle' as const }
+        : { state: 'exited' as const, ended_at: at, ended_reason: 'completed' as const }) }] }
+  })
+  const dir = path.join(data, 'agent', 'workers'), question = 'Original synthetic question'
+  const query = new QueryReceiptStore(dir), deliveries = new InputDeliveryStore(dir)
+  if (kind === 'fork') await query.create({ query_id: id, worker_id: worker, manager_key: key, question_preview: question,
+    created_at: issued, updated_at: issued, establishment_deadline_at: new Date(deadline).toISOString(),
+    state: 'starting', manager_notification: { status: 'not_required' } })
+  else await deliveries.create({ delivery_id: id, worker_id: worker, manager_key: key, raw: false, text_preview: question,
+    created_at: issued, updated_at: issued, deadline_at: new Date(deadline).toISOString(),
+    state: 'pending', phase: 'continuing', manager_notification: { status: 'not_required' } })
+  const request = { operation: 'open' as const, worker_id: worker, incarnation_id: child, impl: 'codex' as const,
+    ...(kind === 'fork' ? { source: { kind, parent_incarnation_id: instance, query_id: id }, initial: { kind: 'query' as const, query_id: id, text: question } }
+      : { source: { kind, parent_incarnation_id: instance }, initial: { kind: 'delivery' as const, delivery_id: id, text: question } }) }
+  let binds = 0, claims = 0, launches = 0, closes = 0
+  const childRef = kind === 'fork' ? randomUUID() : parentRef
+  const onlySpawn = async () => { throw Error('must not run the ordinary factory for a derived session') }
+  await expect(installedWorkerOpen(originals, onlySpawn)(request, signal)).rejects.toMatchObject({ code: 'FORBIDDEN' })
+  const open = installedWorkerOpen(originals, Object.assign(onlySpawn, { bindContinuation: async (
+    _request: unknown, workspace: { root: string }, parent: { incarnation_id: string; session_ref: string; seq: number },
+  ) => {
+    expect(workspace.root).toBe(workspaceRoot)
+    expect(parent).toEqual({ incarnation_id: instance, session_ref: parentRef, seq: 1 })
+    binds++
+    return { verify: async () => {}, claimOpen: async () => { claims++ }, claimInput: async () => {}, launch: async () => {
+      launches++
+      return { session_ref: childRef, initial_input: { disposition: 'accepted' as const, control_state: 'running' as const },
+        observe: async () => ({ state: 'exited' as const, terminal: { kind: 'headless_text' as const, text: 'original' } }),
+        inputIfOrdinary: async () => { throw Error('no ordinary input expected') }, interrupt: async () => {}, close: async () => { closes++ } }
+    } }
+  } }))
+  const before = await versions(data)
+  await expect(open({ ...request, source: { ...request.source, parent_incarnation_id: randomUUID() } }, signal)).rejects.toMatchObject({ code: 'FORBIDDEN' })
+  await expect(open({ ...request, incarnation_id: instance }, signal)).rejects.toMatchObject({ code: 'FORBIDDEN' })
+  await expect(open({ ...request, initial: { ...request.initial, text: 'Different synthetic question' } }, signal)).rejects.toMatchObject({ code: 'FORBIDDEN' })
+  expect(binds).toBe(0)
+  const origin = await open(request, signal)
+  const permission = await origin.permissionRead(request, signal)
+  expect(permission.deadlineAt).toBe(deadline)
+  if (!('sources' in permission)) throw Error('expected original independent sources')
+  const source = { source_id: JSON.parse(await fs.readFile(sourceFile, 'utf8')).inputs[0].source_id, channel_id: 'qa', session_id: 'group', session_type: 'group',
+    platform_message_id: 'original-message', platform_user_id: 'original-person', sender_friend_id: null }
+  const originalAccess = { kind: 'group', subject_id: key, is_master: false, resolved: permissions }
+  const read = (params: Record<string, unknown>) => permission.sources.match({ source: 'crabot-agent', target: 7, method: 'resolve_request_permission_source', params })
+  expect(read({ kind: 'group', source })?.permits({ source: originalAccess })).toBe(true)
+  expect(read({ kind: 'group', source })?.permits({ source: { ...originalAccess, resolved: { ...permissions, tool_access: { ...permissions.tool_access, shell: false } } } })).toBe(false)
+  expect(await versions(data)).toEqual(before)
+
+  const privateDir = path.join(root, 'quota')
+  await fs.mkdir(privateDir, { mode: 0o700 })
+  const settled = new Set<string>()
+  const presence = await initializeUserExternalWorkerPresence(privateDir, { installation_id: randomUUID(), owner: 'fixture-owner' }, {
+    assertOwner: () => {}, assertInitialInventoryEmpty: async () => {}, confirmStopped: async original => settled.has(original.presence_id),
+  })
+  const other = [randomUUID(), randomUUID()].map(incarnation_id => {
+    const slot = presence.reserve({ worker_id: 'other', incarnation_id, impl: 'codex' })
+    return slot.presence_id
+  })
+  const owner = new UserExternalWorkerExecutionOwner(presence, open), agent = {}, session = randomUUID()
+  const checks = new PersonalExternalWorkerSourceChecks(), authorized = new PersonalExternalWorkerSources()
+  let correctRequest = false, allowed = true
+  const verified = (target: typeof request): VerifyPersonalWorkerSource => (action, permission, abort) => checks.verify(target, action, permission, {
+    child: agent, bearer: 'synthetic-private-peer', adminPort: 7, current: () => {},
+    readAdmin: async () => ({ source: allowed ? originalAccess : { ...originalAccess, resolved: { ...permissions, tool_access: { ...permissions.tool_access, shell: false } } } }),
+    askAgent: check => authorized.verify(check),
+  }, abort)
+  const issue = (target = request, sid = session, registered = target) => authorized.during(registered, deadline, async (challenge, action) => {
+    if (action === 'claim') expect(presence.list()).toHaveLength(3)
+    const result = await checks.read(challenge, agent, {
+      target: 7, source: 'crabot-agent', method: 'resolve_request_permission_source', metadata: { authorizationBearer: 'synthetic-private-peer' },
+      params: { kind: 'group', source: correctRequest ? source : { ...source, platform_message_id: 'another-request' } },
+    })
+    if (!result) throw Error('expected the original private reply')
+  }, () => owner.call(agent, target, () => {}, () => {}, sid, verified(target)))
+  await expect(issue()).rejects.toMatchObject({ code: 'FORBIDDEN' })
+  correctRequest = true
+  allowed = false
+  await expect(issue()).rejects.toMatchObject({ code: 'FORBIDDEN' })
+  expect(presence.list().map(p => p.presence_id)).toEqual(other)
+  expect(launches).toBe(0)
+  allowed = true
+  const samePreview = { ...request, initial: { ...request.initial, text: question.replace(' ', '  ') } }
+  await expect(issue(samePreview, randomUUID(), request)).rejects.toMatchObject({ code: 'FORBIDDEN' })
+  const expired = vi.spyOn(Date, 'now').mockReturnValue(deadline)
+  try { await expect(open(request, signal)).rejects.toMatchObject({ code: 'FORBIDDEN' }) }
+  finally { expired.mockRestore() }
+  await expect(issue()).resolves.toMatchObject({ session_ref: childRef })
+  expect(claims).toBe(1)
+  expect(launches).toBe(1)
+  const slot = presence.list().find(p => p.incarnation_id === child)!
+  const another = { ...request, incarnation_id: randomUUID() }
+  await expect(issue(another, randomUUID())).rejects.toMatchObject({ code: 'CAPACITY_WAIT' })
+  await expect(owner.call({}, { operation: 'close', session_id: session }, () => {}, () => {}, session)).rejects.toMatchObject({ code: 'FORBIDDEN' })
+  await expect(owner.call(agent, { operation: 'close', session_id: session }, () => {}, () => {}, session)).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' })
+  expect(presence.list()).toHaveLength(3)
+  await expect(issue(another, randomUUID())).rejects.toMatchObject({ code: 'CAPACITY_WAIT' })
+  expect(closes).toBe(1)
+  settled.add(slot.presence_id)
+  await expect(owner.call(agent, { operation: 'close', session_id: session }, () => {}, () => {}, session)).resolves.toEqual({ stopped: true })
+  expect(presence.list().map(p => p.presence_id)).toEqual(other)
+  expect(closes).toBe(1)
+  await expect(owner.call(agent, { operation: 'close', session_id: session }, () => {}, () => {}, session)).rejects.toMatchObject({ code: 'FORBIDDEN' })
+  expect(presence.list().map(p => p.presence_id)).toEqual(other)
+  if (kind === 'fork') await query.settleFailed(worker, id, { reason_code: 'query_submit_failed', phase: 'establishment', certainty: 'unknown', reason: 'unknown' }, issued)
+  else await deliveries.settleFailed(worker, id, { reason_code: 'delivery_attempt_failed', certainty: 'unknown', reason: 'unknown' }, issued)
+  await expect(open(request, signal)).rejects.toMatchObject({ code: 'FORBIDDEN' })
+  await expect(origin.claimOpen(signal)).rejects.toMatchObject({ code: 'FORBIDDEN' })
+  expect(claims).toBe(1)
 })

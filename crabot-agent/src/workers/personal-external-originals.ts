@@ -2,6 +2,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { RuntimeRpcError, sha256CanonicalJson } from 'crabot-shared'
+import type { PersonalExternalWorkerRequest } from 'crabot-shared/dist/personal-external-worker.js'
+import type { ExecutableIncarnation, LedgerWorker } from './harness/ledger-types.js'
+import type { WorkerQueryReceipt } from './harness/query-receipt-store.js'
 import { createWorkspaceMaintenanceFileAccess, sameIdentity, version } from '../core/workspace-maintenance-files.js'
 import { ConversationRequestStore, requestSourceFor } from '../manager/conversation-request-store.js'
 import { matchesRequestPermissionSource } from '../manager/request-permission-sources.js'
@@ -19,23 +22,85 @@ const files = createWorkspaceMaintenanceFileAccess(denied)
 const native = require('../../../scripts/lib/process-identity.cjs')
 type Tool = 'codex' | 'claude-code'
 
-function readDelivery(raw: string | undefined, id: string, workerId: string, manager: string) {
+type Open = Extract<PersonalExternalWorkerRequest, { operation: 'open' }>
+type Parent = { incarnation_id: string; session_ref: string; seq: number }
+
+function receipt<T>(raw: string | undefined, match: (entry: T) => boolean): T | undefined {
   if (raw === undefined) return
   const file = JSON.parse(raw)
   if (file.version !== 1 || !Array.isArray(file.receipts)) throw denied()
-  const matches = file.receipts.filter((entry: WorkerInputDeliveryReceipt) => entry.delivery_id === id) as WorkerInputDeliveryReceipt[]
+  const matches = (file.receipts as T[]).filter(match)
   if (matches.length > 1) throw denied()
-  const receipt = matches[0]
-  if (!receipt) return
-  const deadlineAt = Date.parse(receipt.deadline_at), created = Date.parse(receipt.created_at)
-  if (receipt.worker_id !== workerId || receipt.manager_key !== manager || typeof receipt.text_preview !== 'string'
+  return matches[0]
+}
+
+function readDelivery(raw: string | undefined, id: string, workerId: string, manager: string) {
+  const item = receipt<WorkerInputDeliveryReceipt>(raw, entry => entry.delivery_id === id)
+  if (!item) return
+  const deadlineAt = Date.parse(item.deadline_at), created = Date.parse(item.created_at)
+  if (item.worker_id !== workerId || item.manager_key !== manager || typeof item.text_preview !== 'string'
     || !Number.isSafeInteger(created) || !Number.isSafeInteger(deadlineAt) || created >= deadlineAt) throw denied()
+  const ordinary = item.state === 'pending' && item.raw === false && item.failure === undefined
+    && item.manager_notification?.status === 'not_required'
   return {
-    deadlineAt, createdAt: receipt.created_at,
-    matchesPreview: (text: string) => normalizeReceiptPreview(text) === receipt.text_preview,
-    pending: receipt.state === 'pending' && receipt.phase === 'attempting' && receipt.raw === false
-      && receipt.failure === undefined && receipt.manager_notification?.status === 'not_required',
+    deadlineAt, createdAt: item.created_at, preview: item.text_preview,
+    matchesPreview: (text: string) => normalizeReceiptPreview(text) === item.text_preview,
+    pending: ordinary && item.phase === 'attempting', continuing: ordinary && item.phase === 'continuing',
   }
+}
+
+function derivedReceipt(request: Open, original: (name: string) => string, manager: string) {
+  const { source, initial, worker_id } = request
+  if (source.kind === 'resume' && initial?.kind === 'delivery') {
+    const item = readDelivery(original('input-deliveries.json'), initial.delivery_id, worker_id, manager)
+    if (!item || item.deadlineAt - Date.parse(item.createdAt) > INPUT_DELIVERY_TIMEOUT_MS) throw denied()
+    return { id: initial.delivery_id, createdAt: item.createdAt, deadlineAt: item.deadlineAt, preview: item.preview, pending: item.continuing }
+  }
+  if (source.kind !== 'fork' || initial?.kind !== 'query' || initial.query_id !== source.query_id) throw denied()
+  const item = receipt<WorkerQueryReceipt>(original('query-receipts.json'), entry => entry.query_id === source.query_id)
+  if (!item || item.worker_id !== worker_id || item.manager_key !== manager || typeof item.question_preview !== 'string') throw denied()
+  const created = Date.parse(item.created_at), deadlineAt = Date.parse(item.establishment_deadline_at)
+  if (!Number.isSafeInteger(created) || deadlineAt !== created + 30_000) throw denied()
+  return { id: item.query_id, createdAt: item.created_at, deadlineAt, preview: item.question_preview,
+    pending: item.state === 'starting' && item.fork_seq === undefined && item.failure === undefined && item.manager_notification?.status === 'not_required' }
+}
+
+function originalParent(worker: LedgerWorker, request: Open) {
+  const { source, incarnation_id, impl } = request
+  if (source.kind === 'spawn' || source.parent_incarnation_id === incarnation_id) throw denied()
+  const mainlines = worker.incarnations.filter(i => i.forked_from === undefined)
+  const matches = worker.incarnations.filter(i => i.incarnation_id === source.parent_incarnation_id)
+  const target = worker.incarnations.filter(i => i.incarnation_id === incarnation_id)
+  const parent = matches[0], child = target[0]
+  const latest = mainlines.at(-1)
+  if (matches.length !== 1 || !parent || parent.impl !== impl || parent.forked_from !== undefined || parent.query_id !== undefined
+    || typeof parent.session_ref !== 'string' || !parent.session_ref || !Number.isSafeInteger(parent.seq) || parent.seq < 1
+    || target.length > 1 || worker.task.status === 'closed' || worker.task.halt?.stop_unverified) throw denied()
+  if (child && (child.impl !== impl || child.workspace !== parent.workspace || !child.session_ref
+    || child.seq === parent.seq || !Number.isSafeInteger(child.seq) || child.seq < 1 || child.ended_at || child.ended_reason
+    || (child.state !== 'running' && child.state !== 'idle'))) throw denied()
+  if (source.kind === 'fork') {
+    if (parent !== latest || parent.ended_at || parent.ended_reason || (parent.state !== 'idle' && parent.state !== 'running')
+      || !(worker.task.status === 'running' && !worker.task.halt || worker.task.status === 'halted' && worker.task.halt?.halt_reason === 'turn_end')
+      || child && (child.forked_from !== parent.incarnation_id || child.query_id !== source.query_id || child.session_ref === parent.session_ref)
+      || worker.incarnations.some(i => i.query_id === source.query_id && i !== child)) throw denied()
+  } else {
+    if (parent.state !== 'exited' || !parent.ended_at || !Number.isSafeInteger(Date.parse(parent.ended_at))
+      || !parent.ended_reason || !['completed', 'failed', 'crashed'].includes(parent.ended_reason)) throw denied()
+    if (child) {
+      if (latest !== child || mainlines.at(-2) !== parent || child.forked_from !== undefined
+        || child.query_id !== undefined || child.session_ref !== parent.session_ref) throw denied()
+    } else if (latest !== parent || worker.task.status !== 'halted' || !worker.task.halt
+      || !['turn_end', 'crashed'].includes(worker.task.halt.halt_reason)) throw denied()
+  }
+  return { parent, child }
+}
+
+function matchesInitialPreview(text: string, preview: string) {
+  if (normalizeReceiptPreview(text) === preview) return true
+  // Query and resume append the observed Git context after the original receipt has been created.
+  const marker = text.lastIndexOf('\n\n<workspace-git-observation>\n')
+  return marker >= 0 && text.endsWith('\n</workspace-git-observation>') && normalizeReceiptPreview(text.slice(0, marker)) === preview
 }
 
 /** Fixed data root supplied by the qualified installation. Accepts no file names from the Agent. */
@@ -50,7 +115,7 @@ export class PersonalExternalWorkerOriginals {
     } catch { throw denied() }
   }
 
-  async task(workerId: string, incarnationId: string, impl: Tool, signal: AbortSignal, deliveryId?: string) {
+  async task(workerId: string, incarnationId: string, impl: Tool, signal: AbortSignal, deliveryId?: string, derived?: Open) {
     if (!/^w-request-[0-9a-f]{64}$/.test(workerId)) throw denied()
     return this.withOriginals(signal, async (original, optional, directory) => {
       const context = validatePersistedContext(JSON.parse(original('agent', 'workers', workerId, 'context.json')), 'context.json')
@@ -63,21 +128,35 @@ export class PersonalExternalWorkerOriginals {
       if (records.length !== 1 || worker.task.id !== workerId || worker.manager_key !== key || !worker.workspace_id
         || worker.origin.trigger_type !== 'message' || !isDeepStrictEqual(worker.origin.request, context.request)
         || worker.capacity_wait || worker.task.closed) throw denied()
-      const mainlines = worker.incarnations.filter(item => item.forked_from === undefined)
-      const incarnation = mainlines[0]
-      if (mainlines.length !== 1 || worker.incarnations.filter(item => item.incarnation_id === incarnationId).length !== 1
-        || !incarnation || incarnation.impl !== impl || incarnation.incarnation_id !== incarnationId
-        || incarnation.seq !== 1 || incarnation.ended_at || incarnation.ended_reason
-        || incarnation.query_id !== undefined || typeof incarnation.session_ref !== 'string') throw denied()
-      const stop = incarnation.stop_evidence
-      if (stop && (incarnation.state !== 'idle' || stop.halt?.halt_reason !== 'turn_end' || !Number.isFinite(Date.parse(stop.halt.halted_at)))) throw denied()
-      const ready = worker.task.status === 'running' && !worker.task.halt && (incarnation.state === 'running' || incarnation.state === 'idle')
-      const turnEnded = worker.task.status === 'halted' && incarnation.state === 'idle' && worker.task.halt?.halt_reason === 'turn_end'
-        && Number.isFinite(Date.parse(worker.task.halt.halted_at))
-      let phase: 'opening' | 'active'
-      if (worker.task.status === 'queued' && !worker.task.halt && incarnation.session_ref === '' && incarnation.state === 'running') phase = 'opening'
-      else if (incarnation.session_ref !== '' && (ready || turnEnded)) phase = 'active'
-      else throw denied()
+      let incarnation: ExecutableIncarnation, phase: 'opening' | 'active', sessionRef: string
+      let parent: Parent | undefined, initialReceipt: ReturnType<typeof derivedReceipt> | undefined
+      if (derived) {
+        if (derived.worker_id !== workerId || derived.incarnation_id !== incarnationId || derived.impl !== impl || !derived.initial) throw denied()
+        const originalRun = originalParent(worker, derived)
+        incarnation = originalRun.parent
+        parent = { incarnation_id: incarnation.incarnation_id!, session_ref: incarnation.session_ref, seq: incarnation.seq }
+        phase = originalRun.child ? 'active' : 'opening'
+        sessionRef = originalRun.child?.session_ref ?? ''
+        initialReceipt = derivedReceipt(derived, name => original('agent', 'workers', workerId, name), key)
+        if (!matchesInitialPreview(derived.initial.text, initialReceipt.preview)) throw denied()
+      } else {
+        const mainlines = worker.incarnations.filter(item => item.forked_from === undefined)
+        const first = mainlines[0]
+        if (mainlines.length !== 1 || worker.incarnations.filter(item => item.incarnation_id === incarnationId).length !== 1
+          || !first || first.impl !== impl || first.incarnation_id !== incarnationId
+          || first.seq !== 1 || first.ended_at || first.ended_reason
+          || first.query_id !== undefined || typeof first.session_ref !== 'string') throw denied()
+        incarnation = first
+        const stop = incarnation.stop_evidence
+        if (stop && (incarnation.state !== 'idle' || stop.halt?.halt_reason !== 'turn_end' || !Number.isFinite(Date.parse(stop.halt.halted_at)))) throw denied()
+        const ready = worker.task.status === 'running' && !worker.task.halt && (incarnation.state === 'running' || incarnation.state === 'idle')
+        const turnEnded = worker.task.status === 'halted' && incarnation.state === 'idle' && worker.task.halt?.halt_reason === 'turn_end'
+          && Number.isFinite(Date.parse(worker.task.halt.halted_at))
+        if (worker.task.status === 'queued' && !worker.task.halt && incarnation.session_ref === '' && incarnation.state === 'running') phase = 'opening'
+        else if (incarnation.session_ref !== '' && (ready || turnEnded)) phase = 'active'
+        else throw denied()
+        sessionRef = incarnation.session_ref
+      }
 
       const manager = ['agent', 'managers', encodeSegment(key)]
       const sources = TrustedHumanInputStore.decodeState(key, JSON.parse(original(...manager, 'request-sources.json')))
@@ -119,7 +198,8 @@ export class PersonalExternalWorkerOriginals {
         requestId: request.request_id, requestCreated: request.created_at, delivery: request.delivery, selection: request.selection,
         workspace: workspace.root, workspaceId: worker.workspace_id, runtime: workspace.runtime_root,
         cwdId: cwd.dev + ':' + cwd.ino, runtimeId: runtime.dev + ':' + runtime.ino,
-        incarnation: incarnationId, impl, started, instructions: incarnation.workspace_instructions ?? null, git: incarnation.workspace_git ?? null,
+        incarnation: incarnationId, impl, started, ...(parent && initialReceipt ? { parent, source: derived!.source, first: {
+          id: initialReceipt.id, createdAt: initialReceipt.createdAt, deadlineAt: initialReceipt.deadlineAt, preview: initialReceipt.preview } } : {}), instructions: incarnation.workspace_instructions ?? null, git: incarnation.workspace_git ?? null,
       })
       return {
         binding, source: requestSourceFor(input), permissionSources: {
@@ -127,7 +207,7 @@ export class PersonalExternalWorkerOriginals {
           friend: request.permission_sources.friend ? { ...request.permission_sources.friend, kind: 'friend' as const } : null,
         }, scope, manager: key, reportTo: worker.report_to, principal,
         workspace: { root: workspace.root, workspace_id: worker.workspace_id, runtime_root: workspace.runtime_root },
-        phase, sessionRef: incarnation.session_ref, firstDeadlineAt: started + INPUT_DELIVERY_TIMEOUT_MS, delivery, permits,
+        phase, sessionRef, firstDeadlineAt: initialReceipt?.deadlineAt ?? started + INPUT_DELIVERY_TIMEOUT_MS, delivery, permits, parent, initialReceipt,
       }
     })
   }
@@ -153,6 +233,7 @@ export class PersonalExternalWorkerOriginals {
     const read = (name: string) => {
       directory(path.dirname(name))
       const id = version(files.owned(name))
+      if (versions.has(name) && versions.get(name) !== id) throw denied()
       versions.set(name, id)
       return files.readBoundBytes(name, id).toString('utf8')
     }
