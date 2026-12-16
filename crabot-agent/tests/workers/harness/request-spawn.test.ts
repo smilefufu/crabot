@@ -3,6 +3,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { RpcCallError, sha256CanonicalJson } from 'crabot-shared'
 import type { PersonalExternalWorkerRequest } from 'crabot-shared/dist/personal-external-worker.js'
+import { buildWorkerTools } from '../../../src/manager/tools/worker-tools.js'
+import { QueryReceiptStore } from '../../../src/workers/harness/query-receipt-store.js'
 import { InputDeliveryStore } from '../../../src/workers/harness/input-delivery-store.js'
 import { callPersonalExternalWorker } from '../../../src/workers/personal-external-client.js'
 import { promises as fs } from 'node:fs'
@@ -31,6 +33,7 @@ describe('request spawn binds before any carrier side effect', () => {
   let root: string, ledger: LedgerStore, contexts: WorkerContextStore, requests: ConversationRequestStore, guard: WorkerRequestGuard, harness: WorkerHarness, workspaces: WorkspaceManager
   let source: ConversationRequestSource, recordId: string, caller: ConversationRequestAuthority, params: SpawnWorkerParams
   let group: RequestPermissionSource, friend: RequestPermissionSource | null
+  let trustedInputs: TrustedHumanInputStore
   let originalResolve: WorkspaceManager['resolve']
   let provision: ReturnType<typeof vi.fn>, spawn: ReturnType<typeof vi.fn>, resolve: ReturnType<typeof vi.spyOn>, connection: ReturnType<typeof vi.fn>
   beforeEach(async () => {
@@ -40,10 +43,10 @@ describe('request spawn binds before any carrier side effect', () => {
     group = { kind: 'group', subject_id: key, is_master: false, resolved: structuredClone(permissions) }
     friend = { kind: 'friend', subject_id: 'actual-owner', is_master: true, resolved: { ...structuredClone(permissions), storage: { workspace_path: path.join(root, 'b'), access: 'readwrite' } } }
     const current = async (kind: 'group' | 'friend') => structuredClone(kind === 'group' ? group : friend)
-    const inputs = new TrustedHumanInputStore(path.join(root, 'managers'), { now: () => time, resolveSender: async () => ({ id: 'actual-owner', display_name: 'Owner', permission: 'master', channel_identities: [{ channel_id: 'voice', platform_user_id: 'actual-speaker' }], created_at: time, updated_at: time }) })
-    requests = new ConversationRequestStore(path.join(root, 'managers'), inputs, { now: () => time, resolveSources: async origin => { source = origin; return { group: structuredClone(group), friend: structuredClone(friend) } } })
+    trustedInputs = new TrustedHumanInputStore(path.join(root, 'managers'), { now: () => time, resolveSender: async () => ({ id: 'actual-owner', display_name: 'Owner', permission: 'master', channel_identities: [{ channel_id: 'voice', platform_user_id: 'actual-speaker' }], created_at: time, updated_at: time }) })
+    requests = new ConversationRequestStore(path.join(root, 'managers'), trustedInputs, { now: () => time, resolveSources: async origin => { source = origin; return { group: structuredClone(group), friend: structuredClone(friend) } } })
     const message: ChannelMessage = { platform_message_id: 'real-message', session: { channel_id: 'voice', session_id: 'shared', type: 'group' }, sender: { platform_user_id: 'actual-speaker', platform_display_name: 'Owner', friend_id: 'forged' }, content: { type: 'text', text: '在已授权目录完成任务，回原会话。' }, features: { is_mention_crab: true }, platform_timestamp: time }
-    const admitted = await inputs.capture(key, [message]), record = await requests.forInputs(key, admitted).create({ source_id: admitted[0].source_id, delivery: 'origin' }); recordId = record.request_id
+    const admitted = await trustedInputs.capture(key, [message]), record = await requests.forInputs(key, admitted).create({ source_id: admitted[0].source_id, delivery: 'origin' }); recordId = record.request_id
     caller = new ConversationRequestAuthority(requests, key, recordId, 'request', current)
     ledger = new LedgerStore(path.join(root, 'ledgers')); contexts = new WorkerContextStore(path.join(root, 'workers'))
     guard = new WorkerRequestGuard(ledger, contexts, requests, current)
@@ -282,6 +285,145 @@ describe('request spawn binds before any carrier side effect', () => {
       await (harness as any).flushInbox(worker.worker_id)
       expect(wire.mock.calls.filter(([,r])=>r.operation==='input')).toHaveLength(calls)
     })
+
+  it.each([
+    ['fork', 'ok'], ['resume', 'ok'], ['fork', 'other-request'], ['resume', 'revoked'],
+    ['fork', 'no-receipt'], ['resume', 'missing-meta'], ['fork', 'not_pasted'], ['resume', 'full'],
+    ['fork', 'expired'], ['resume', 'lost-reply'], ['resume', 'not_pasted'], ['resume', 'no-revive'], ['resume', 'replaced-parent'], ['resume', 'replaced-impl'],
+  ] as const)('opens one original personal %s through its private source: %s', async (kind, outcome) => {
+    const data = path.join(root, 'data')
+    const deps = { ...(harness as any).deps, workersDir: path.join(data, 'agent', 'workers') }
+    contexts = new WorkerContextStore(deps.workersDir)
+    guard = new WorkerRequestGuard(ledger, contexts, requests, async kind => structuredClone(kind === 'group' ? group : friend))
+    harness = new WorkerHarness(deps)
+    deps.now = () => new Date().toISOString()
+    const native = vi.fn(async () => { throw Error('ordinary host adapter called') })
+    deps.adapters.set('codex', { ...deps.adapters.get('builtin'), implId: 'codex', preflightProvision: async () => {},
+      provision: native, fork: native, resume: native, kill: native, readTerminal: native })
+    const admitted = (p?: ResolvedPermissions | null) => p?.storage?.access === 'readwrite'
+    deps.assertExecutionPolicy = (_: string, p?: ResolvedPermissions) => { if (!admitted(p)) throw Error('original permission required') }
+    vi.spyOn(executionPolicy, 'executionAdmission').mockImplementation((_, p) =>
+      ({ status: admitted(p) ? 'allowed' : 'blocked', reasons: [] }))
+    const parentRef = 'original-provider', childRef = kind === 'resume' ? parentRef : 'forked-provider'
+    const close: string[] = [], opens: Extract<PersonalExternalWorkerRequest, { operation: 'open' }>[] = []
+    const receiptFiles = new InputDeliveryStore(deps.workersDir), queries = new QueryReceiptStore(deps.workersDir)
+    const deadlines = new Map<string, number>()
+    const question = 'synthetic second question', sid = randomUUID(), childSid = randomUUID()
+    const wire = async (_method: string, req: PersonalExternalWorkerRequest) => {
+      if (req.operation === 'close') { close.push(req.session_id); return { stopped: true } }
+      if (req.operation !== 'open' || !req.initial) throw Error('unexpected operation')
+      const check = { request_sha256: sha256CanonicalJson(req), action: 'check', challenge_id: randomUUID() }
+      if (req.source.kind !== 'spawn' && outcome === 'full') throw new RpcCallError('CAPACITY_WAIT','original Core capacity')
+      if (req.source.kind !== 'spawn') {
+        const receipt = req.initial.kind === 'query' ? await queries.get(req.worker_id, req.initial.query_id)
+          : await receiptFiles.get(req.worker_id, req.initial.delivery_id)
+        expect(receipt).toBeDefined()
+        const originalEnd = receipt && ('establishment_deadline_at' in receipt ? receipt.establishment_deadline_at : receipt.deadline_at)
+        expect(deadlines.get(req.incarnation_id)).toBe(Date.parse(originalEnd!))
+      }
+      await harness.verifyPersonalExternalSource(check)
+      if (req.source.kind !== 'spawn' && outcome === 'expired') vi.spyOn(Date,'now').mockReturnValue(deadlines.get(req.incarnation_id)! + 1)
+      if (req.source.kind !== 'spawn' && outcome === 'revoked') friend = null
+      if (req.source.kind === 'fork' && outcome === 'no-receipt') {
+        await queries.settleFailed(req.worker_id,req.source.query_id,{reason_code:'query_submit_failed',phase:'establishment',certainty:'unknown',reason:'original failed'},deps.now())
+      }
+      await harness.verifyPersonalExternalSource({ ...check, action:'claim', challenge_id: randomUUID() })
+      const dir = path.join(data,'agent','worker-adapters','codex',req.worker_id)
+      await fs.mkdir(dir,{recursive:true,mode:0o700})
+      const seq = req.source.kind === 'spawn' ? 1 : 9
+      const ref = req.source.kind === 'spawn' ? parentRef : childRef
+      const obs = JSON.parse(req.initial.text.split('<workspace-git-observation>\n').at(-1)!.split('\n</workspace-git-observation>')[0])
+      await fs.writeFile(path.join(dir,'workspace-git-'+seq+'.json'), JSON.stringify({worker_id:req.worker_id,
+        incarnation_id:req.incarnation_id,workspace_root:obs.workspace_root,baseline:obs}),{mode:0o600})
+      const saved = (await ledger.findWorker(req.worker_id))!.worker
+      const workspace = await workspaces.resolveExisting(req.worker_id,saved.incarnations[0].workspace,saved.workspace_id)
+      if (req.source.kind === 'spawn' || outcome !== 'missing-meta') {
+        await fs.writeFile(path.join(dir,'meta-'+seq+'.json'),JSON.stringify({seq,state:'running',session_id:ref,
+          workspace_root:workspace.root,runtime_root:workspace.runtime_root,workspace_id:workspace.workspace_id}),{mode:0o600})
+      }
+      if (req.source.kind !== 'spawn') {
+        opens.push(req)
+        if (outcome === 'lost-reply') throw new RpcCallError('OUTCOME_UNKNOWN', 'synthetic return lost')
+      }
+      return {session_id:req.source.kind === 'spawn' ? sid : childSid,session_ref:ref,
+        initial_input:{control_state:'running',disposition:req.source.kind !== 'spawn' && outcome==='not_pasted' ? 'not_pasted' : 'accepted'}}
+    }
+    const transport = {
+      permission: async (params: unknown) => { expect(params).toEqual({kind:'friend', source}); return {source:structuredClone(friend)} },
+      call: (req: PersonalExternalWorkerRequest, end: number) => {
+        if (req.operation === 'open') deadlines.set(req.incarnation_id, end)
+        return callPersonalExternalWorker({callModuleManagerSensitive:wire as any},'test-only',req,end)
+      },
+    }
+    deps.getPersonalExternalWorker = () => transport
+    const {worker} = await harness.spawnRequestWorker({...params,impl:'codex'},caller)
+    const parent = worker.incarnations[0]
+    if (kind === 'resume') await ledger.upsertWorker(key,worker.worker_id,prev => prev && ({...prev,
+      task:{...prev.task,status:'halted',halt:{halt_reason:'turn_end',halted_at:deps.now()}},
+      incarnations:prev.incarnations.map(i => i.impl === 'codex' ? {...i,state:'exited',ended_reason:'completed',ended_at:deps.now()} : i)}))
+    const selectOther = vi.fn(() => { throw Error('must not select another implementation') })
+    if (outcome === 'no-revive') {
+      const adapter = deps.adapters.get('codex')
+      adapter.capabilities = () => ({ fork: true, revive: false })
+      deps.selectWorkerImpl = selectOther
+    }
+    if (outcome === 'replaced-parent' || outcome === 'replaced-impl') {
+      deps.adapters.get('builtin').sendInput = native
+      const store: InputDeliveryStore = (harness as any).inputDeliveryStore
+      const originalUpdate = store.updatePendingPhase.bind(store)
+      vi.spyOn(store, 'updatePendingPhase').mockImplementation(async (...args) => {
+        const result = await originalUpdate(...args)
+        if (args[2] === 'continuing') {
+          await ledger.upsertWorker(key, worker.worker_id, prev => prev && ({ ...prev, incarnations: [...prev.incarnations,
+            { ...parent, seq: 2, impl: outcome === 'replaced-impl' ? 'builtin' : 'codex', state: 'running', incarnation_id: randomUUID(), session_ref: 'new-parent' } ] }))
+        }
+        return result
+      })
+    }
+    let originalCaller = caller
+    if (outcome === 'other-request') {
+      const original = (await requests.get(key, recordId))!.source.message
+      const second = await trustedInputs.capture(key, [{ ...original, platform_message_id: 'second-original-message' }])
+      const other = await requests.forInputs(key, second).create({ source_id: second[0].source_id, delivery: 'origin' })
+      expect(other.request_id).not.toBe(recordId)
+      originalCaller = new ConversationRequestAuthority(requests, key, other.request_id, 'request',
+        async kind => structuredClone(kind === 'group' ? group : friend))
+    }
+    const tools = buildWorkerTools({
+      harness, requestGuard: guard, requestControl: { scope: 'request', authority: async () => originalCaller },
+      context: () => ({ managerKey: key, episodeId: 'synthetic-episode', creatorFriendId: 'actual-owner',
+        reportTo: worker.report_to, principalPermissions: params.principal_permissions }),
+    })
+    if (kind === 'fork') {
+      const reply = await tools.find(tool => tool.name === 'query_worker')!.call({worker_id:worker.worker_id, question}, {} as any)
+      expect(reply.isError).toBe(outcome !== 'ok')
+      if (outcome === 'ok') {
+        const returned = JSON.parse(reply.output as string)
+        expect(returned).toMatchObject({status:'started',fork_seq:9,query_id:(opens[0].source as any).query_id})
+        expect(await queries.get(worker.worker_id,returned.query_id)).toMatchObject({state:'running',fork_seq:9})
+      }
+    } else {
+      const reply = await tools.find(tool => tool.name === 'send_to_worker')!.call({worker_id:worker.worker_id,text:question}, {} as any)
+      expect(reply.isError).toBe(false)
+      const result = JSON.parse(reply.output as string)
+      expect(result.status).toBe(outcome === 'ok' ? 'delivered' : 'failed')
+      if (result.status === 'failed') expect(result.certainty).toBe(['missing-meta','lost-reply'].includes(outcome) ? 'unknown' : 'not_delivered')
+      const saved = await receiptFiles.get(worker.worker_id,result.delivery_id)
+      expect(saved?.state).toBe(result.status)
+      if (outcome === 'ok') expect(opens[0].initial).toMatchObject({kind:'delivery',delivery_id:result.delivery_id})
+      await (harness as any).flushInbox(worker.worker_id)
+    }
+    expect(native).not.toHaveBeenCalled()
+    expect(selectOther).not.toHaveBeenCalled()
+    expect(opens).toHaveLength(['ok', 'not_pasted', 'missing-meta', 'lost-reply'].includes(outcome) ? 1 : 0)
+    expect(close).toEqual(outcome === 'missing-meta' || (kind === 'fork' && outcome === 'not_pasted') ? [childSid] : [])
+    const current = (await ledger.findWorker(worker.worker_id))!.worker
+    if (outcome === 'ok' || (kind === 'resume' && outcome === 'not_pasted')) {
+      expect(opens[0].source).toMatchObject({kind,parent_incarnation_id:parent.incarnation_id})
+      expect(opens[0].initial!.text.startsWith(question+'\n\n<workspace-git-observation>')).toBe(true)
+      expect(current.incarnations.at(-1)).toMatchObject({seq:9,session_ref:childRef,incarnation_id:opens[0].incarnation_id})
+    } else expect(current.incarnations).toHaveLength(['replaced-parent', 'replaced-impl'].includes(outcome) ? 2 : 1)
+  })
 
   it.each(['original', 'exited', 'denied-before', 'denied-after', 'replaced-after', 'selection-lost', 'read-failed'] as const)(
     'observes only the authorized, original personal terminal: %s', async scenario => {

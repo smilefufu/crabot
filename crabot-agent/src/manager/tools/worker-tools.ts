@@ -672,9 +672,10 @@ export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
 
       try {
         await authorizeWorker(worker_id, callContext)
+        const requestCaller = workerRequestCaller(callContext)
         const result = await harness.queryWorker(worker_id, question, {
           managerKey: context().managerKey,
-          ...(workerRequestCaller(callContext) ? { authorize: async () => { await authorizeWorker(worker_id, callContext) } } : {}),
+          ...(requestCaller ? { requestCaller, authorize: async () => { await authorizeWorker(worker_id, callContext) } } : {}),
         })
         return ok(result)
       } catch (error) {

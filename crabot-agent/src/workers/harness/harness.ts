@@ -11,6 +11,8 @@ import type { ConversationRequestAuthority, RequestOperationFrame } from '../../
 import { isPersonalExternalWorkerOpenAtCapacity, personalSpawnCapacity } from '../personal-external-client.js'
 import { PersonalExternalWorkerSources } from '../personal-external-source.js'
 import { PersonalExternalInputFailure, sendPersonalExternalInput } from '../personal-external-input.js'
+import type { PersonalExternalWorkerRequest } from 'crabot-shared/dist/personal-external-worker.js'
+import { requestSourceFor } from '../../manager/conversation-request-store.js'
 import { openPersonalExternalSpawn, type PersonalExternalWorkerTransport } from '../personal-external-spawn.js'
 import type { RequestPermissionSource } from '../../manager/request-permission-sources.js'
 import { workerRequestSource, type WorkerRequestGuard } from './request-guard.js'
@@ -1053,6 +1055,7 @@ interface PersonalWorkerSession {
 }
 
 export class WorkerHarness {
+  private readonly personalInputCallers = new WeakMap<NonNullable<InboxItem['personalInput']>, ConversationRequestAuthority>()
   private readonly personalSources = new PersonalExternalWorkerSources()
   private readonly personalSessions = new Map<string, PersonalWorkerSession>()
 
@@ -2677,6 +2680,100 @@ export class WorkerHarness {
       && this.personalSessions.get(handle.incarnation_id) === session && this.deps.getPersonalExternalWorker?.() === session.transport
   }
 
+  private async openPersonalContinuation(
+    request: Extract<PersonalExternalWorkerRequest, { operation: 'open' }>,
+    transport: PersonalExternalWorkerTransport | undefined,
+    original: {
+      worker: LedgerWorker
+      parent: IncarnationRef
+      git: WorkerWorkspaceGitContext
+      workspace: { root: string; runtime_root?: string; workspace_id?: string }
+      deadline: number
+      caller?: ConversationRequestAuthority
+      authorize?: () => Promise<void>
+      receiptIsCurrent(): Promise<boolean>
+      entered?(): void
+    },
+  ): Promise<IncarnationHandle> {
+    const fork = request.source.kind === 'fork'
+    const fail = (attempted: boolean, full = false) => {
+      const capacityReason = '本实例三个外部 Worker 名额均在使用，本次申请尚未启动。'
+      if (!fork) {
+        const error = new PersonalExternalInputFailure(attempted ? 'unknown' : 'not_delivered')
+        if (full) error.message = capacityReason
+        return error
+      }
+      const reason = attempted ? '本次侧问是否已经开始尚未核实，请查看原任务。' : '无法核实原任务、父会话、侧问收据或当前权限。'
+      return new ForkEstablishmentError('fork_create', full ? capacityReason : reason, attempted ? 'unknown' : 'not_started')
+    }
+    const { worker, parent, git, workspace, caller, authorize, deadline } = original
+    const guard = this.deps.requestGuard?.()
+    if (!transport || !caller || !authorize || !guard || !parent.incarnation_id
+      || request.source.kind === 'spawn' || request.source.parent_incarnation_id !== parent.incarnation_id
+      || !Number.isSafeInteger(deadline)) throw fail(false)
+    const originalSession = this.personalSessions.get(parent.incarnation_id)
+    const selected = () => this.deps.getPersonalExternalWorker?.() === transport
+    const verify = () => caller.run(async source => (!originalSession || originalSession.permissionKind === source.kind)
+      && executionAdmission(request.impl, workerRequestSource(source).resolved).status === 'allowed'
+      ? { allowed: true } : { allowed: false, reason: '原请求的当前权限不足。' }, async frame => {
+      await authorize()
+      const bound = await guard.load(request.worker_id)
+      const main = bound && mainlineIncarnation(bound.worker)
+      if (!bound || !main || main.impl !== request.impl || main.incarnation_id !== parent.incarnation_id
+        || main.seq !== parent.seq || main.session_ref !== parent.session_ref || main.workspace !== workspace.root
+        || bound.worker.workspace_id !== workspace.workspace_id || (fork ? main.state === 'exited' : main.state !== 'exited')
+        || bound.request.status !== 'open' || bound.request.request_id !== frame.request.request_id
+        || bound.worker.manager_key !== frame.request.manager_key || !isDeepStrictEqual(bound.source, frame.source)
+        || !isDeepStrictEqual(bound.worker.origin.request, worker.origin.request) || !isDeepStrictEqual(bound.worker.report_to, worker.report_to)
+        || bound.worker.task.status === 'closed' || bound.worker.task.halt?.stop_unverified
+        || (originalSession && !this.matchesPersonalSession(originalSession, bound.worker, main))
+        || !await original.receiptIsCurrent() || !selected() || Date.now() >= deadline) throw fail(false)
+      return frame
+    })
+    let sent = false, denied = false, claimed = false
+    try {
+      const frame = await verify()
+      const root = dirname(dirname(this.deps.workersDir))
+      if (join(root, 'agent', 'workers') !== this.deps.workersDir) throw fail(false)
+      const { PersonalExternalWorkerOriginals } = await import('../personal-external-originals.js')
+      const reader = new PersonalExternalWorkerOriginals(() => root)
+      const readSequence = await reader.prepareContinuation(request.impl, parent, git, workspace)
+      const result = await this.personalSources.during(request, deadline, async (challenge, action) => {
+        try {
+          const current = await verify()
+          if (!isDeepStrictEqual(current.current, frame.current)) throw fail(false)
+          const reply = await transport.permission({ kind: frame.current.kind, source: requestSourceFor(frame.source) }, challenge, deadline)
+          if (!isDeepStrictEqual(reply.source, frame.current) || !isDeepStrictEqual((await verify()).current, frame.current)) throw fail(false)
+          if (action === 'claim') { claimed = true; original.entered?.() }
+        } catch (error) { denied = true; throw error }
+      }, () => { sent = true; return transport.call(request, deadline) })
+      if (!('session_id' in result) || result.session_id === originalSession?.sessionId) throw fail(true)
+      try {
+        if (!result.initial_input || (fork ? result.session_ref === parent.session_ref : result.session_ref !== parent.session_ref)
+          || (fork && result.initial_input.disposition !== 'accepted')) throw fail(true)
+        const seq = await readSequence(result.session_ref)
+        await verify()
+        const handle: IncarnationHandle = {
+          worker_id: request.worker_id, incarnation_id: request.incarnation_id, impl: request.impl, seq,
+          session_ref: result.session_ref, initial_input: result.initial_input,
+          ...(request.source.kind === 'fork' ? { query_id: request.source.query_id } : {}),
+        }
+        this.personalSessions.set(request.incarnation_id, {
+          sessionId: result.session_id, handle, permissionKind: frame.current.kind, transport,
+          request: structuredClone(worker.origin.request), reportTo: structuredClone(worker.report_to), workspace: workspace.root,
+        })
+        return handle
+      } catch (error) {
+        // A new session exists. Only its own Core can establish that it has stopped.
+        await transport.call({ operation: 'close', session_id: result.session_id }, Date.now() + 70_000)
+        throw error
+      }
+    } catch (error) {
+      const full = isPersonalExternalWorkerOpenAtCapacity(error)
+      throw fail(claimed || (sent && !denied && !full), full)
+    }
+  }
+
   private personalInboxInput(mainline: ExecutableIncarnation, text: string,
     receipt?: WorkerInputDeliveryReceipt, opts?: HarnessSendToWorkerOptions): NonNullable<InboxItem['personalInput']> {
     const incarnationId = mainline.incarnation_id
@@ -2702,7 +2799,9 @@ export class WorkerHarness {
     }
     // A requeued item can observe its own result, but cannot make a second submission.
     let attempt: ReturnType<typeof send> | undefined
-    return { incarnationId, send: entered => attempt ??= send(entered) }
+    const input: NonNullable<InboxItem['personalInput']> = { incarnationId, send: entered => attempt ??= send(entered) }
+    if (caller) this.personalInputCallers.set(input, caller)
+    return input
   }
 
   private async attemptInput(...args: Parameters<WorkerHarness['attemptInputAdmitted']>): Promise<InputAttempt> {
@@ -2853,7 +2952,8 @@ export class WorkerHarness {
 
         if (item.personalInput || (isExecutableIncarnation(incarnation) && this.usesPersonalCarrier(incarnation))) {
           if (!item.personalInput || !incarnation.incarnation_id || item.personalInput.incarnationId !== incarnation.incarnation_id
-            || incarnation.state === 'exited' || found.worker.task.status === 'closed') {
+            || found.worker.task.status === 'closed'
+            || (incarnation.state === 'exited' && (!this.personalInputCallers.has(item.personalInput) || item.raw || item.immediate_redirect))) {
             throw new PersonalExternalInputFailure('not_delivered')
           }
         }
@@ -3532,6 +3632,9 @@ export class WorkerHarness {
         }
         assertWorkerCarrierProtection(mainline.impl)
 
+        if (item?.personalInput && (mainline.incarnation_id !== item.personalInput.incarnationId
+          || mainline.seq !== sourceSeq || mainline.impl !== sourceImpl)) throw new PersonalExternalInputFailure('not_delivered')
+
         if (mainline.seq !== curSeq || mainline.impl !== curImpl) {
           // 并发窗口:拿锁之前,该 worker 已经被另一次并发触发的接续/切换抢先完成——主线已经
           // 前进到更新的化身(按 (impl, seq) 判定,不能只比 seq,见上面方法注释)。
@@ -3592,7 +3695,9 @@ export class WorkerHarness {
           throw new Error(`WorkerHarness.sendToWorker: no adapter registered for impl '${mainline.impl}' (continuation)`)
         }
 
-        if (adapter.capabilities().revive) {
+        const canResume = adapter.capabilities().revive
+        if (item?.personalInput && !canResume) throw new PersonalExternalInputFailure('not_delivered')
+        if (canResume) {
           const expiredBeforeRevive = this.expiredInboxDelivery(item, mainline.seq)
           if (expiredBeforeRevive) return expiredBeforeRevive
           const delivery = await this.reviveIncarnation(
@@ -3687,6 +3792,13 @@ export class WorkerHarness {
     item?: InboxItem,
   ): Promise<ContinuationDelivery> {
     this.deps.assertExecutionAdmission?.()
+    const personal = this.usesPersonalCarrier(mainline)
+    const originalTransport = personal ? this.deps.getPersonalExternalWorker?.() : undefined
+    const caller = item?.personalInput && this.personalInputCallers.get(item.personalInput)
+    if (personal && (!caller || !originalTransport || !item?.delivery_id || !item.deadline_at || !item.authorize
+      || item.raw || item.immediate_redirect || item.personalInput?.incarnationId !== mainline.incarnation_id)) {
+      throw new PersonalExternalInputFailure('not_delivered')
+    }
     // P6-B：resume 重验 ready（「已有 running incarnation 不杀，新 resume/handoff 重验」）。
     if (item?.authorize) await item.authorize()
     await this.deps.assertWorkerImplReady?.(mainline.impl)
@@ -3712,7 +3824,7 @@ export class WorkerHarness {
     const expiredAfterInstructions = this.expiredInboxDelivery(item, mainline.seq)
     if (expiredAfterInstructions) return expiredAfterInstructions
     // P6-B §6.5：resume 同样 operation-time 解析连接（revision 变化即拒绝）。
-    const admission = await this.deps.admitWorkerConnection?.(mainline.impl, worker.worker_id)
+    const admission = personal ? undefined : await this.deps.admitWorkerConnection?.(mainline.impl, worker.worker_id)
     const expiredAfterAdmission = this.expiredInboxDelivery(item, mainline.seq)
     if (expiredAfterAdmission) {
       if (admission) void admission.dispose().catch(() => {})
@@ -3723,7 +3835,7 @@ export class WorkerHarness {
     // resume 成功之后再补一次 adapter.sendInput。
     let sourceActivityBaseline: number | undefined
     try {
-      sourceActivityBaseline = await this.establishCliResumeActivityBaseline(worker.worker_id, mainline, adapter)
+      if (!personal) sourceActivityBaseline = await this.establishCliResumeActivityBaseline(worker.worker_id, mainline, adapter)
     } catch (error) {
       // 原生 session 不可读时不伪造 activity；接续本身仍可继续，后续读取再按既有降级处理。
       console.error(`[WorkerHarness] failed to establish native activity baseline for revived worker ${worker.worker_id}#${mainline.seq}:`, error)
@@ -3733,9 +3845,9 @@ export class WorkerHarness {
       if (admission) void admission.dispose().catch(() => {})
       return expiredBeforeResume
     }
-    let newHandle
+    let newHandle: IncarnationHandle
     try {
-      if (mainline.impl !== 'builtin') {
+      if (!personal && mainline.impl !== 'builtin') {
         const permissions = await this.currentWorkerPermissions(worker.worker_id, mainline.impl)
         const caps = this.deps.capabilityBundle ? await this.deps.capabilityBundle({ worker_id: worker.worker_id, impl: mainline.impl,
           principal_permissions: permissions ?? undefined }) : EMPTY_CAPABILITY_BUNDLE
@@ -3745,21 +3857,42 @@ export class WorkerHarness {
       }
       if (item?.authorize) await item.authorize()
       await this.assertWorkerExecutionPolicy(worker.worker_id, mainline.impl)
-      const resumeOptions: ResumeOptions = {
-        ...(worker.workspace_id ? { workspace: boundWorkspace } : {}),
-        workspace_git: gitContext,
-        ...(admission ? { connection_env: admission.env } : {}),
-        ...await this.executionEnv(workerContext ?? {}, {
-          kind: 'worker', worker_id: worker.worker_id, incarnation_id: incarnationId,
-        }),
-        incarnation_id: incarnationId,
-        ...(mainline.impl === 'builtin' ? { workspace_instructions: instructions } : {}),
+      let returnedHandle: IncarnationHandle
+      if (personal) {
+        if (!item?.delivery_id || !item.deadline_at || !mainline.incarnation_id || mainline.impl === 'builtin') {
+          throw new PersonalExternalInputFailure('not_delivered')
+        }
+        const { delivery_id, deadline_at } = item
+        returnedHandle = await this.openPersonalContinuation({
+          operation: 'open', impl: mainline.impl, worker_id: worker.worker_id, incarnation_id: incarnationId,
+          source: { kind: 'resume', parent_incarnation_id: mainline.incarnation_id },
+          initial: { kind: 'delivery', delivery_id, text: appendWorkspaceGitObservation(text, workspaceGit) },
+        }, originalTransport, {
+          worker, parent: prevRef, git: gitContext, workspace: boundWorkspace,
+          caller, authorize: item.authorize, deadline: Date.parse(deadline_at), entered: () => item.onDispatch?.('entered'),
+          receiptIsCurrent: async () => {
+            const receipt = await this.inputDeliveryStore.get(worker.worker_id, delivery_id)
+            return receipt?.manager_key === managerKey && receipt.state === 'pending' && receipt.phase === 'continuing'
+              && !receipt.raw && receipt.deadline_at === deadline_at && this.inputDeliveryControllers.get(delivery_id)?.signal.aborted === false
+          },
+        })
+      } else {
+        const resumeOptions: ResumeOptions = {
+          ...(worker.workspace_id ? { workspace: boundWorkspace } : {}),
+          workspace_git: gitContext,
+          ...(admission ? { connection_env: admission.env } : {}),
+          ...await this.executionEnv(workerContext ?? {}, {
+            kind: 'worker', worker_id: worker.worker_id, incarnation_id: incarnationId,
+          }),
+          incarnation_id: incarnationId,
+          ...(mainline.impl === 'builtin' ? { workspace_instructions: instructions } : {}),
+        }
+        if (item?.authorize) await item.authorize()
+        await this.assertWorkerExecutionPolicy(worker.worker_id, mainline.impl)
+        this.assertSynchronousInputDeadline(item?.deadline_at ? Date.parse(item.deadline_at) : undefined, item?.delivery_id)
+        item?.onDispatch?.('entered')
+        returnedHandle = await adapter.resume(prevRef, appendWorkspaceGitObservation(text, workspaceGit), resumeOptions)
       }
-      if (item?.authorize) await item.authorize()
-      await this.assertWorkerExecutionPolicy(worker.worker_id, mainline.impl)
-      this.assertSynchronousInputDeadline(item?.deadline_at ? Date.parse(item.deadline_at) : undefined, item?.delivery_id)
-      item?.onDispatch?.('entered')
-      const returnedHandle = await adapter.resume(prevRef, appendWorkspaceGitObservation(text, workspaceGit), resumeOptions)
       if (returnedHandle.incarnation_id !== undefined && returnedHandle.incarnation_id !== incarnationId) {
         throw new Error(`WorkerHarness.reviveIncarnation: adapter returned mismatched incarnation_id for ${worker.worker_id}`)
       }
@@ -3831,7 +3964,7 @@ export class WorkerHarness {
     })
 
     try {
-      await this.inheritCliNativeActivityCursor(mainline, newHandle, sourceActivityBaseline)
+      if (!personal) await this.inheritCliNativeActivityCursor(mainline, newHandle, sourceActivityBaseline)
     } catch (error) {
       // activity 观测是对已接受接续的补充；缓存暂不可读时仍让新化身继续运行。
       console.error(`[WorkerHarness] failed to inherit native activity cursor for revived worker ${worker.worker_id}#${newHandle.seq}:`, error)
@@ -3853,6 +3986,14 @@ export class WorkerHarness {
         ...uiSnapshotDetail(uiSnapshot),
         ...(turnOutcome ? { turn_id: turnOutcome.turn.turn_id, turn_pending: true } : {}),
       }, revived?.task.status)
+    }
+    if (personal && initialInput?.disposition === 'not_pasted') {
+      return { action: 'settled', settlement: 'dead_letter',
+        detail: { certainty: 'not_delivered', reason: 'delivery_attempt_failed', failureReason: '执行器确认本次接续输入未贴入。' } }
+    }
+    if (personal && initialState === 'exited' && initialInput?.disposition !== 'accepted') {
+      return { action: 'settled', settlement: 'dead_letter',
+        detail: { certainty: 'unknown', reason: 'delivery_attempt_failed', failureReason: '原接续已退出，输入是否送达尚未核实。' } }
     }
     return continuationDelivery(initialInput, initialState, newHandle, replayedConsumed)
   }
@@ -7586,7 +7727,7 @@ export class WorkerHarness {
   async queryWorker(
     workerId: string,
     question: string,
-    opts?: { readonly managerKey?: ManagerKey; readonly authorize?: () => Promise<void> },
+    opts?: Pick<HarnessSendToWorkerOptions, 'managerKey' | 'authorize' | 'requestCaller'>,
   ): Promise<QueryWorkerStartedResult> {
     return this.trackExecutionAdmission(() => this.queryWorkerAdmitted(workerId, question, opts))
   }
@@ -7594,11 +7735,14 @@ export class WorkerHarness {
   private async queryWorkerAdmitted(
     workerId: string,
     question: string,
-    opts?: { readonly managerKey?: ManagerKey; readonly authorize?: () => Promise<void> },
+    opts?: Pick<HarnessSendToWorkerOptions, 'managerKey' | 'authorize' | 'requestCaller'>,
   ): Promise<QueryWorkerStartedResult> {
     this.deps.assertExecutionAdmission?.()
     interface QueryPrep {
       readonly adapter: WorkerAdapter
+      readonly personal: boolean
+      readonly transport?: PersonalExternalWorkerTransport
+      readonly worker: LedgerWorker
       readonly implId: WorkerImplId
       readonly ref: IncarnationRef
       readonly workspace: string
@@ -7650,8 +7794,10 @@ export class WorkerHarness {
           'not_started',
         )
       }
+      const personal = this.usesPersonalCarrier(incarnation)
       return {
-        adapter: adapter!,
+        adapter: adapter!, personal, worker: found.worker,
+        transport: personal ? this.deps.getPersonalExternalWorker?.() : undefined,
         implId: incarnation.impl,
         ref: {
           worker_id: workerId,
@@ -7669,6 +7815,9 @@ export class WorkerHarness {
     let admission: Awaited<ReturnType<NonNullable<HarnessDeps['admitWorkerConnection']>>> | undefined
     let forkHandle: IncarnationHandle | undefined
     let forkDispatched = false
+    const forkOwner: Pick<WorkerAdapter, 'kill'> = prep.personal
+      ? { kill: handle => this.stopOriginalCarrier(handle, prep.adapter, new Set()) }
+      : prep.adapter
     let forkInstructions: Awaited<ReturnType<typeof captureWorkspaceInstructions>> | undefined
     let forkGit: WorkspaceGitObservation | undefined
     const forkIncarnationId = randomUUID()
@@ -7696,7 +7845,7 @@ export class WorkerHarness {
         capturedAt: this.deps.now(),
         authorize: (file, write) => this.assertWorkerFileAccess(workerId, file, write),
       }, permissions)
-      admission = await this.deps.admitWorkerConnection?.(prep.implId, workerId)
+      if (!prep.personal) admission = await this.deps.admitWorkerConnection?.(prep.implId, workerId)
       const forkOptions: ForkOptions = {
         ...(prep.workspaceId ? { workspace: await this.deps.workspaces.resolveExisting(workerId, prep.workspace, prep.workspaceId) } : {}),
         workspace_git: { worker_id: workerId, incarnation_id: forkIncarnationId, workspace_root: prep.workspace, baseline: forkGit },
@@ -7705,9 +7854,9 @@ export class WorkerHarness {
         establishment_deadline_at: prep.receipt.establishment_deadline_at,
         ...(prep.implId === 'builtin' ? { workspace_instructions: forkInstructions } : {}),
         ...(admission && Object.keys(admission.env).length > 0 ? { connection_env: admission.env } : {}),
-        ...await this.executionEnv(workerContext ?? {}, {
+        ...(!prep.personal ? await this.executionEnv(workerContext ?? {}, {
           kind: 'worker', worker_id: workerId, incarnation_id: forkIncarnationId,
-        }),
+        }) : {}),
       }
       if (opts?.authorize) await opts.authorize()
       await this.assertWorkerExecutionPolicy(workerId, prep.implId)
@@ -7719,12 +7868,27 @@ export class WorkerHarness {
           'not_started',
         )
       }
-      forkDispatched = true
-      forkHandle = await this.awaitForkEstablishment(
-        prep.adapter.fork(prep.ref, appendWorkspaceGitObservation(question, forkGit), forkOptions),
-        prep.adapter,
-        remainingMs,
-      )
+      const text = appendWorkspaceGitObservation(question, forkGit)
+      if (prep.personal) {
+        if (prep.implId === 'builtin' || !prep.ref.incarnation_id || !forkOptions.workspace || !forkOptions.workspace_git) {
+          throw new ForkEstablishmentError('fork_create', '无法核实原外部 Worker 的父会话。', 'not_started')
+        }
+        const query = prep.receipt.query_id
+        const session = this.openPersonalContinuation({
+          operation: 'open', impl: prep.implId, worker_id: workerId, incarnation_id: forkIncarnationId,
+          source: { kind: 'fork', parent_incarnation_id: prep.ref.incarnation_id, query_id: query },
+          initial: { kind: 'query', query_id: query, text },
+        }, prep.transport, {
+          worker: prep.worker, parent: prep.ref, git: forkOptions.workspace_git, workspace: forkOptions.workspace,
+          deadline: Date.parse(prep.receipt.establishment_deadline_at), caller: opts?.requestCaller, authorize: opts?.authorize,
+          receiptIsCurrent: async () => isDeepStrictEqual(await this.queryReceiptStore.get(workerId, query), prep.receipt),
+          entered: () => { forkDispatched = true },
+        })
+        forkHandle = await this.awaitForkEstablishment(session, forkOwner, remainingMs)
+      } else {
+        forkDispatched = true
+        forkHandle = await this.awaitForkEstablishment(prep.adapter.fork(prep.ref, text, forkOptions), forkOwner, remainingMs)
+      }
       if (forkHandle.incarnation_id !== undefined && forkHandle.incarnation_id !== forkIncarnationId) {
         throw new Error('adapter returned a fork handle with a mismatched incarnation_id')
       }
@@ -7735,7 +7899,7 @@ export class WorkerHarness {
     } catch (error) {
       if (forkHandle) {
         try {
-          await prep.adapter.kill(forkHandle)
+          await forkOwner.kill(forkHandle)
         } catch (killError) {
           console.error(`[WorkerHarness] failed to stop rejected query fork ${prep.receipt.query_id}:`, killError)
         }
@@ -7800,7 +7964,7 @@ export class WorkerHarness {
     } catch (error) {
       let forkStopped = false
       try {
-        await prep.adapter.kill(forkHandle)
+        await forkOwner.kill(forkHandle)
         forkStopped = true
       } catch {
         // The fork may still be running; the receipt must preserve that uncertainty.
@@ -7869,7 +8033,7 @@ export class WorkerHarness {
 
   private async awaitForkEstablishment(
     forkPromise: Promise<IncarnationHandle>,
-    adapter: WorkerAdapter,
+    adapter: Pick<WorkerAdapter, 'kill'>,
     remainingMs: number,
   ): Promise<IncarnationHandle> {
     let timer: ReturnType<typeof setTimeout> | undefined
