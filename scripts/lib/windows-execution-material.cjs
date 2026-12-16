@@ -10,14 +10,38 @@ function invalid() {
   throw Object.assign(new Error('Windows 执行保护无法核对原安装、运行身份或随包程序，请检查安装后重试。'), { code: 'CRABOT_EXECUTION_UNAVAILABLE' })
 }
 
+async function readProgram({ file, entry }, signal) {
+  signal.throwIfAborted()
+  if (entry?.type !== 'file' || !Number.isSafeInteger(entry.size) || entry.size < 1 || entry.size > 512 * 1024 ** 2
+    || !/^[a-f0-9]{64}$/.test(entry.sha256) || await fs.realpath(file) !== file) invalid()
+  const info = await fs.lstat(file)
+  if (!info.isFile() || info.nlink !== 1 || info.size !== entry.size || await digest(file, entry.size, signal) !== entry.sha256) invalid()
+  return Object.freeze({ path: file, sha256: entry.sha256 })
+}
+
+async function installedPrograms(coreRoot, id) {
+  const { readInstalledCoreInventory } = require('./core-release.mjs')
+  const { windowsMxcImage } = require('../desktop/windows-mxc-payload.mjs')
+  const { metadata, files } = await readInstalledCoreInventory(coreRoot)
+  const expected = files[windowsMxcImage.relative]
+  if (metadata.inventory_sha256 !== id || expected?.size !== windowsMxcImage.size || expected.sha256 !== windowsMxcImage.sha256) invalid()
+  const member = relative => ({ file: path.join(coreRoot, relative), entry: files[relative] })
+  return {
+    executable: member(windowsMxcImage.relative),
+    launcher: member('bin/crabot.exe'),
+    node: member('.product-runtime/node/node.exe'),
+    gitServer: member('crabot-mcp-tools/dist/git/main.js'),
+    git: member('.product-runtime/git/cmd/git.exe'),
+    bash: member('.product-runtime/git/bin/bash.exe'),
+  }
+}
+
 // A release selector is not authority. The original managed Core and its installation
 // must both still own this data directory. This check cannot qualify a workload.
 async function readWindowsWorkInstallation({ coreRoot, dataDir, installation, generation }) {
   if (process.platform !== 'win32' || process.arch !== 'x64' || !generation || !installation?.selected) invalid()
   const native = require('./process-identity.cjs')
   const { requireExistingDataRoot } = require('./desktop-management.cjs')
-  const { readInstalledCoreInventory } = require('./core-release.mjs')
-  const { windowsMxcImage } = require('../desktop/windows-mxc-payload.mjs')
   const { root, scope, id, record } = installation
   const self = native.inspectProcess(process.pid)
   const instance = createHash('sha256').update(self.owner + '\0' + dataDir).digest('hex')
@@ -45,28 +69,26 @@ async function readWindowsWorkInstallation({ coreRoot, dataDir, installation, ge
 
   const signal = new AbortController().signal
   await requireCurrent(signal)
-  const { metadata, files } = await readInstalledCoreInventory(coreRoot)
-  if (metadata.inventory_sha256 !== id) invalid()
-  async function original(relative) {
-    const entry = files[relative], file = path.join(coreRoot, relative)
-    if (entry?.type !== 'file' || !Number.isSafeInteger(entry.size) || entry.size < 1 || entry.size > 512 * 1024 ** 2
-      || !/^[a-f0-9]{64}$/.test(entry.sha256) || await fs.realpath(file) !== file) invalid()
-    const info = await fs.lstat(file)
-    if (!info.isFile() || info.nlink !== 1 || info.size !== entry.size || await digest(file, entry.size, signal) !== entry.sha256) invalid()
-    return Object.freeze({ path: file, sha256: entry.sha256 })
-  }
-  const expected = files[windowsMxcImage.relative]
-  if (expected?.size !== windowsMxcImage.size || expected.sha256 !== windowsMxcImage.sha256) invalid()
-  const programs = {
-    executable: await original(windowsMxcImage.relative),
-    launcher: await original('bin/crabot.exe'),
-    node: await original('.product-runtime/node/node.exe'),
-    gitServer: await original('crabot-mcp-tools/dist/git/main.js'),
-    git: await original('.product-runtime/git/cmd/git.exe'),
-    bash: await original('.product-runtime/git/bin/bash.exe'),
+  const programs = await installedPrograms(coreRoot, id)
+  const executable = await readProgram(programs.executable, signal)
+  const launcher = await readProgram(programs.launcher, signal)
+
+  // A missing optional tool must not disable independent work.
+  async function readTools(kind, signal) {
+    await requireCurrent(signal)
+    let tools
+    if (kind === 'git') tools = {
+      node: await readProgram(programs.node, signal),
+      gitServer: await readProgram(programs.gitServer, signal),
+      git: await readProgram(programs.git, signal),
+    }
+    else if (kind === 'bash') tools = { bash: await readProgram(programs.bash, signal) }
+    else invalid()
+    await requireCurrent(signal)
+    return Object.freeze(tools)
   }
   await requireCurrent(signal)
-  return Object.freeze({ ...programs, requireCurrent })
+  return Object.freeze({ executable, launcher, readTools, requireCurrent })
 }
 
 module.exports = { readWindowsWorkInstallation }

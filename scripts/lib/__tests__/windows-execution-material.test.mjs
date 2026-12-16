@@ -75,10 +75,12 @@ test('selected CLI checks the actual fixed payload and refuses a changed Core, p
   assert.equal(material.launcher.path, path.join(f.coreRoot, 'bin/crabot.exe'))
   assert.equal(material.launcher.sha256, digest('bin/crabot.exe'))
   assert.equal(material.executable.path, path.join(f.coreRoot, mxc))
-  assert.equal(material.gitServer.path, path.join(f.coreRoot, 'crabot-mcp-tools/dist/git/main.js'))
+  const { gitServer } = await material.readTools('git', signal)
+  assert.equal(gitServer.path, path.join(f.coreRoot, 'crabot-mcp-tools/dist/git/main.js'))
   await material.requireCurrent(signal)
   await f.publish({generation: randomUUID()})
   await assert.rejects(material.requireCurrent(signal))
+  await assert.rejects(material.readTools('bash', signal))
   await f.publish({mm: {...f.mm, started: '8'}})
   await assert.rejects(f.read())
   await f.publish({})
@@ -91,6 +93,21 @@ test('selected CLI checks the actual fixed payload and refuses a changed Core, p
   await f.read()
   await fs.writeFile(path.join(f.dataDir, 'cli-managed.json'), '{}')
   await assert.rejects(material.requireCurrent(signal))
+})
+
+test('a changed Git program blocks only Git and is detected again before the next use', async t => {
+  const f = await fixture(t)
+  const original = await f.read(), signal = new AbortController().signal
+  const server = path.join(f.coreRoot, 'crabot-mcp-tools/dist/git/main.js')
+  await fs.writeFile(server, 'Crabot-mcp-tools/dist/git/main.js')
+  const reopened = await f.read()
+  for (const material of [original, reopened]) {
+    await assert.rejects(material.readTools('git', signal))
+    const { bash } = await material.readTools('bash', signal)
+    assert.equal(bash.sha256, digest('.product-runtime/git/bin/bash.exe'))
+    await assert.rejects(material.readTools('other', signal))
+    await assert.rejects(material.readTools('bash', AbortSignal.abort()))
+  }
 })
 
 test('desktop checks original installation and account even with the same path and release', async t => {
