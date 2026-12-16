@@ -37,8 +37,10 @@ it('shows the default protected user policy and refuses work before the backend 
     user_sandbox: { platform: process.platform, desired_policy: 'enabled', running_policy: 'enabled',
       settings_revision: 0, owner_verification: 'unavailable' },
   })
-  expect(report.reason_codes).toContain('PROFILE_UNQUALIFIED')
-  if (process.platform !== 'win32') expect(report.reason_codes).toEqual(['PROFILE_UNQUALIFIED'])
+  const missingInput = process.platform === 'darwin' && process.arch === 'arm64' && Number(os.release().split('.')[0]) >= 24
+  const reason = missingInput ? 'BACKEND_UNAVAILABLE' : 'PROFILE_UNQUALIFIED'
+  expect(report.reason_codes).toContain(reason)
+  if (process.platform !== 'win32') expect(report.reason_codes).toEqual([reason])
   await expect(protection!.assertReady()).rejects.toThrow('默认沙盒暂未就绪')
 })
 
@@ -125,7 +127,8 @@ it('keeps a selected Windows installation unavailable and reports the original b
   }
 })
 
-it.each(['linux', 'darwin'])('timestamps a fresh %s observation when it reads the current protection', async platform => {
+it('timestamps a fresh Linux observation when it reads the current protection', async () => {
+  const platform = 'linux'
   const { core } = installation('user')
   const original = Object.getOwnPropertyDescriptor(process, 'platform')!
   vi.useFakeTimers({ toFake: ['Date'] })

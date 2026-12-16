@@ -32,12 +32,31 @@ describe.skipIf(process.platform !== 'darwin')('unprepared self-contained Mac Ap
     expect(protection).toBeDefined()
     const original = await protection!.observe()
     expect(isExecutionProtectionStatus(original)).toBe(true)
-    expect(original).toMatchObject({ deployment_mode: 'user', state: 'not_ready', reason_codes: ['PROFILE_UNQUALIFIED'],
+    expect(original).toMatchObject({ deployment_mode: 'user', state: 'not_ready', reason_codes: [
+        process.arch === 'arm64' && Number(os.release().split('.')[0]) >= 24 ? 'BACKEND_UNAVAILABLE' : 'PROFILE_UNQUALIFIED',
+      ],
       core_version: '1.2.3', user_sandbox: { platform: 'darwin', desired_policy: 'enabled', running_policy: 'enabled', owner_verification: 'unavailable' } })
     await expect(protection!.assertReady()).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
     fs.writeFileSync(f.file, 'unreadable record')
     expect(await protection!.observe()).toMatchObject({ state: 'not_ready', reason_codes: ['CONTROL_UNVERIFIED'] })
     await expect(protection!.assertReady()).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
+  })
+
+  it('dates the native check at startup and dates damage to the App binding when actually observed', async () => {
+    const f = appFixture()
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      vi.setSystemTime(new Date('2026-12-16T08:00:00.000Z'))
+      const first = unpreparedUserSandbox(f.core, f.data)!
+      vi.setSystemTime(new Date('2026-12-16T08:15:00.000Z'))
+      const restarted = unpreparedUserSandbox(f.core, f.data)!
+      expect((await first.observe()).observed_at).toBe('2026-12-16T08:00:00.000Z')
+      expect((await restarted.observe()).observed_at).toBe('2026-12-16T08:15:00.000Z')
+      fs.unlinkSync(f.file)
+      vi.setSystemTime(new Date('2026-12-16T08:20:00.000Z'))
+      expect(await first.observe()).toMatchObject({ observed_at: '2026-12-16T08:20:00.000Z', reason_codes: ['CONTROL_UNVERIFIED'] })
+      await expect(first.assertReady()).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
+    } finally { vi.useRealTimers() }
   })
 
   it('an old guest receipt cannot supply readiness, a work connection or cleanup authority for a native Mac session', async () => {

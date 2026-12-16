@@ -4,9 +4,11 @@ import { createHash } from 'node:crypto'
 import { promises as fs, constants } from 'node:fs'
 import path from 'node:path'
 
-const directory = 'crabot-native/vendor/mxc/1.2.0/darwin-arm64'
+import material from '../lib/macos-seatbelt-material.cjs'
+
+const { directory, executor } = material
 const entries = [
-  ['mxc-exec-mac', 4780928, '6151d6c9ef6d690d7d0602009c14a21ff0316e4feb7cdb595c89fdd03cce1af9', 0o755],
+  [executor.name, executor.size, executor.sha256, executor.mode],
   ['LICENSE.md', 1140, 'd9a1b1e30d633d5732ea18e3cba9538d293ebc53e1a9e4e96ab739e0c5c4f1cb', 0o644],
 ]
 
