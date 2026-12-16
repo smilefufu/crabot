@@ -21,6 +21,8 @@ import time
 _owner = runpy.run_path(str(Path(__file__).resolve().with_name("macos_seatbelt_owner.py")))
 OriginalDeliveryStopped, OriginalSeatbeltRun = _owner["OriginalDeliveryStopped"], _owner["OriginalSeatbeltRun"]
 SeatbeltUnavailable, unavailable = _owner["SeatbeltUnavailable"], _owner["unavailable"]
+_resources = runpy.run_path(str(Path(__file__).resolve().with_name("macos_seatbelt_resources.py")))
+kernel_process, pressure_permits_work = _resources["kernel_process"], _resources["pressure_permits_work"]
 
 
 def receive_frame(sock, maximum, deadline=None):
@@ -43,24 +45,6 @@ def receive_frame(sock, maximum, deadline=None):
 
 def send_frame(sock, data):
     sock.sendall(struct.pack(">I", len(data)) + data)
-
-
-def kernel_process(pid):
-    # proc_bsdinfo from Apple's sys/proc_info.h. Only the specific original process is queried.
-    layout = struct.Struct("=12I48s6I2Q")
-    proc = C.CDLL("/usr/lib/libproc.dylib", use_errno=True)
-    info = proc.proc_pidinfo
-    info.argtypes, info.restype = [C.c_int, C.c_int, C.c_uint64, C.c_void_p, C.c_int], C.c_int
-    buf = C.create_string_buffer(layout.size)
-    count = info(pid, 3, 0, buf, len(buf))  # PROC_PIDTBSDINFO
-    if not count and C.get_errno() == errno.ESRCH:
-        return None
-    if count != layout.size:
-        unavailable()
-    raw = layout.unpack(buf)
-    if raw[3] != pid or raw[-2] <= 0 or not 0 <= raw[-1] < 1000000:
-        unavailable()
-    return {"pid": pid, "parent": raw[4], "uid": raw[5], "started": f"{raw[-2]}:{raw[-1]}"}
 
 
 def verify_parent(control):
@@ -131,7 +115,7 @@ def forward(source, target, owner, deadline):
             remaining = remaining[size:]
 
 
-def dispatch(run, control, parent, root, receipt, request, source):
+def dispatch(run, control, parent, root, receipt, request, source, requires_stop):
     if (len(source) != request["stdin_bytes"] or b"\0" in source
             or hashlib.sha256(source).hexdigest() != request["source_sha256"]):
         unavailable()
@@ -144,6 +128,8 @@ def dispatch(run, control, parent, root, receipt, request, source):
         return replace(run.stop(), core_disconnected=True), False
     if current != parent or kernel_process(run.pid) != root:
         unavailable()
+    if not pressure_permits_work() or requires_stop():
+        return run.stop(), False
     receipt.append({"stage": "dispatching"})
     try:
         run.send_shell(source)
@@ -152,7 +138,7 @@ def dispatch(run, control, parent, root, receipt, request, source):
     with ThreadPoolExecutor(max_workers=2) as outputs:
         out = outputs.submit(forward, run.output, 1, control, run.deadline)
         err = outputs.submit(forward, run.errors, 2, control, run.deadline)
-        outcome = run.wait_for_owner_or_exit()
+        outcome = run.wait_for_owner_or_exit(requires_stop)
         return outcome, all((out.result(), err.result()))
 
 
@@ -163,12 +149,14 @@ def serve(control, terminal_fd):
         unavailable()
     request = json.loads(receive_frame(control, 8192, time.monotonic() + 45))  # Original managed shell open window.
     keys = {"binding", "workspace", "private", "workspace_device", "workspace_inode", "receipt_device", "receipt_inode",
-            "source_sha256", "stdin_bytes", "cpu_seconds", "file_bytes", "file_descriptors", "timeout_ms"}
+            "source_sha256", "stdin_bytes", "cpu_seconds", "file_bytes", "file_descriptors", "timeout_ms", "pids", "memory_bytes"}
     if (type(request) is not dict or set(request) != keys
             or not all(isinstance(request[k], str) and re.fullmatch(r"[0-9a-f]{64}", request[k]) for k in ("binding", "source_sha256"))
             or any(not isinstance(request[k], str) or not re.fullmatch("[1-9][0-9]{0,19}", request[k])
                    for k in ("workspace_device", "workspace_inode", "receipt_device", "receipt_inode"))
-            or type(request["stdin_bytes"]) is not int or not 1 <= request["stdin_bytes"] <= 65536):
+            or type(request["stdin_bytes"]) is not int or not 1 <= request["stdin_bytes"] <= 65536
+            or any(type(request[k]) is not int or not 0 < request[k] <= 2**53-1 for k in ("pids", "memory_bytes"))
+            or not pressure_permits_work()):
         unavailable()
     receipt = Receipt(terminal_fd, request)
     with OriginalSeatbeltRun.shell(Path(request["workspace"]), (int(request["workspace_device"]), int(request["workspace_inode"])),
@@ -180,15 +168,24 @@ def serve(control, terminal_fd):
         prepared = {"stage": "prepared", "owner": owner, "root": root}
         receipt.append(prepared)
         try:
-            send_frame(control, json.dumps(prepared).encode())
-            source = receive_frame(control, request["stdin_bytes"], run.deadline)
-        except (EOFError, BrokenPipeError, ConnectionResetError):
-            outcome = replace(run.stop(), core_disconnected=True)
-            output_complete = False
-        except TimeoutError:
-            outcome, output_complete = run.stop(timed_out=True), False
+            resources = _resources["OriginalWorkResources"](_resources["DarwinWorkKernel"](), owner, root)
+        except (OSError, _resources["ResourceUnverified"]):
+            resources = None
+        def requires_stop():
+            return resources is None or resources.requires_stop(request["pids"], request["memory_bytes"])
+        if requires_stop():
+            # Record the actual original wait and root exit. No permission to hand off the source was sent.
+            outcome, output_complete = run.stop(), False
         else:
-            outcome, output_complete = dispatch(run, control, parent, root, receipt, request, source)
+            try:
+                send_frame(control, json.dumps(prepared).encode())
+                source = receive_frame(control, request["stdin_bytes"], run.deadline)
+            except (EOFError, BrokenPipeError, ConnectionResetError):
+                outcome, output_complete = replace(run.stop(), core_disconnected=True), False
+            except TimeoutError:
+                outcome, output_complete = run.stop(timed_out=True), False
+            else:
+                outcome, output_complete = dispatch(run, control, parent, root, receipt, request, source, requires_stop)
         current = kernel_process(run.pid)
         root_ended = current is None or current["started"] != root["started"]
         receipt.append({"stage": "terminal", "exit_code": outcome.exit_code, "timed_out": outcome.timed_out,

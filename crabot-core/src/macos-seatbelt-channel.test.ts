@@ -11,7 +11,8 @@ it.skipIf(process.platform !== 'darwin' || !process.getuid?.())('withdraws the o
     const receipt = createMacSeatbeltReceipt(directory, domainId, binding)
     const authority = {
       coreRoot: directory, python: directory + '/unused', privateDirectory: directory, workspace: directory,
-      receipt, domainId, binding, limits: { cpu_seconds: 2, file_bytes: 524288, file_descriptors: 64, timeout_ms: 5000 },
+      receipt, domainId, binding, resources: { pids: 3, memory_bytes: 1048576 },
+      limits: { cpu_seconds: 2, file_bytes: 524288, file_descriptors: 64, timeout_ms: 5000 },
       assertCurrent: vi.fn(async () => {}), confirmPrepared: vi.fn(), recordSourceOffer: vi.fn(), confirmStopped: vi.fn(async () => false),
     }
     const request = { operation: 'prepare' as const, attempt_id: randomUUID(), task_workspace: {

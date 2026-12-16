@@ -6,6 +6,7 @@ import type { Duplex } from 'node:stream'
 import { isDeepStrictEqual } from 'node:util'
 import type { AgentBuiltinShellRequest, WorkerProcessIdentity } from 'crabot-shared'
 import type { AgentBuiltinShellChannel } from './execution-agent-builtin-shell-broker.js'
+import type { ExecutionResourceCommitment } from './execution-resource-types.js'
 import { readMacSeatbeltReceipt, type MacSeatbeltFileIdentity, type MacSeatbeltPrepared } from './macos-seatbelt-receipt.js'
 
 type Prepare = Extract<AgentBuiltinShellRequest, { operation: 'prepare' }>
@@ -18,6 +19,7 @@ export interface MacSeatbeltShellAdmission {
   domainId: string
   binding: string
   receipt: { fd: number; identity: MacSeatbeltFileIdentity }
+  resources: ExecutionResourceCommitment['resources']
   limits: { cpu_seconds: number; file_bytes: number; file_descriptors: number; timeout_ms: number }
   assertCurrent(): Promise<void>
   confirmPrepared(prepared: MacSeatbeltPrepared): void
@@ -123,7 +125,10 @@ export async function openMacSeatbeltShell(admission: MacSeatbeltShellAdmission,
       original.write(wire(Buffer.from(JSON.stringify({ binding, workspace: admission.workspace, private: privateDirectory,
         workspace_device: request.task_workspace.device, workspace_inode: request.task_workspace.inode,
         receipt_device: receipt.identity.device, receipt_inode: receipt.identity.inode,
-        source_sha256: request.source_sha256, stdin_bytes: request.stdin_bytes, ...admission.limits }))), error => { if (error) fail() })
+        source_sha256: request.source_sha256, stdin_bytes: request.stdin_bytes,
+        cpu_seconds: admission.limits.cpu_seconds, file_bytes: admission.limits.file_bytes,
+        file_descriptors: admission.limits.file_descriptors, timeout_ms: admission.limits.timeout_ms,
+        memory_bytes: admission.resources.memory_bytes, pids: admission.resources.pids }))), error => { if (error) fail() })
     })
     await verifyWork()
     const snapshot = read(true)

@@ -284,7 +284,7 @@ class OriginalSeatbeltRun:
         self.terminal = replace(self.stop(), core_disconnected=command == b"")
         return self.terminal
 
-    def wait_for_owner_or_exit(self):
+    def wait_for_owner_or_exit(self, requires_stop=None):
         original = self._control
         # The PID event only wakes the waiter. Exit code, cleanup and timeout always come from the handle.
         with closing(select.kqueue()) as queue:
@@ -300,14 +300,20 @@ class OriginalSeatbeltRun:
             terminal = self.try_exit()
             if terminal:
                 return terminal
-            events = queue.control(None, 2, max(0, self.deadline - time.monotonic()))
-            if any(item.flags & select.KQ_EV_ERROR for item in events):
-                unavailable()
-            if any(item.filter == select.KQ_FILTER_PROC for item in events):
-                return self._exit(True)
-            if not events:
-                return self.stop(timed_out=True)
-            return self._stop_on_control()
+            while True:
+                if requires_stop is not None and requires_stop():
+                    return self.stop(timed_out=time.monotonic() >= self.deadline)
+                remaining = self.deadline - time.monotonic()
+                if remaining <= 0:
+                    return self.stop(timed_out=True)
+                # Poll only the active original work. Kqueue still wakes immediately on exit or loss of the Core.
+                events = queue.control(None, 2, min(remaining, 0.25) if requires_stop else remaining)
+                if any(item.flags & select.KQ_EV_ERROR for item in events):
+                    unavailable()
+                if any(item.filter == select.KQ_FILTER_PROC for item in events):
+                    return self._exit(True)
+                if events:
+                    return self._stop_on_control()
 
     def close(self):
         if not self.handle:

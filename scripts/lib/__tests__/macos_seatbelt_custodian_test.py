@@ -47,14 +47,15 @@ class CustodianTest(unittest.TestCase):
         self.core.close()
         self.process.communicate(timeout=8)
 
-    def request(self, source, timeout_ms=6000):
+    def request(self, source, timeout_ms=6000, pids=8, memory_bytes=128 * 1024 * 1024):
         work = self.work.stat()
         record = os.fstat(self.fd)
         request = {"binding": self.binding, "workspace": str(self.work), "private": str(self.private),
                    "workspace_device": str(work.st_dev), "workspace_inode": str(work.st_ino),
                    "receipt_device": str(record.st_dev), "receipt_inode": str(record.st_ino),
                    "source_sha256": hashlib.sha256(source).hexdigest(), "stdin_bytes": len(source),
-                   "cpu_seconds": 3, "file_bytes": 524288, "file_descriptors": 96, "timeout_ms": timeout_ms}
+                   "cpu_seconds": 3, "file_bytes": 524288, "file_descriptors": 96, "timeout_ms": timeout_ms,
+                   "pids": pids, "memory_bytes": memory_bytes}
         return json.dumps(request).encode()
 
     def prepare(self, source):
@@ -69,6 +70,30 @@ class CustodianTest(unittest.TestCase):
         header, *lines = self.receipt.read_bytes().splitlines()
         self.assertEqual(header, self.binding.encode())
         return [json.loads(s) for s in lines]
+
+    def test_refuses_if_the_original_holder_and_shell_already_exceed_the_work_budget(self):
+        source = b"printf wrong > wrong"
+        send_frame(self.core, self.request(source, pids=1))
+        with self.assertRaises((EOFError, ConnectionResetError)):
+            receive_frame(self.core, 4096)
+        self.process.communicate(timeout=4)
+        phases = self.phases()
+        self.assertEqual([row["stage"] for row in phases], ["prepared", "terminal"])
+        self.assertTrue(phases[1]["native_cleanup_ok"] and phases[1]["original_root_ended"])
+        self.assertFalse((self.work / "wrong").exists())
+
+    def test_stops_an_over_budget_original_without_waiting_for_its_shell_timeout(self):
+        source = b"printf running > began; /bin/sleep 3 & /bin/sleep 3 & wait; printf wrong > late"
+        send_frame(self.core, self.request(source, pids=2))
+        self.assertEqual(json.loads(receive_frame(self.core, 4096))["stage"], "prepared")
+        send_frame(self.core, source)
+        self.process.communicate(timeout=2.5)
+        result = self.phases()[-1]
+        self.assertEqual(result["stage"], "terminal")
+        self.assertTrue(result["native_cleanup_ok"] and result["original_root_ended"])
+        self.assertFalse(result["timed_out"])
+        self.assertNotEqual(result["exit_code"], 0)
+        self.assertFalse((self.work / "late").exists())
 
     def test_duplex_output_and_native_exit_match_original_bound_receipt(self):
         part = b"x" * 128
