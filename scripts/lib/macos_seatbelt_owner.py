@@ -248,6 +248,9 @@ class OriginalSeatbeltRun:
             unavailable()
         if running.value:
             return None
+        if not blocking:
+            # MXC try_wait only reports the root exit. The original wait performs descendant cleanup.
+            return self._exit(True)
         warnings = C.c_void_p()
         if self.lib.mxc_sandbox_warnings_json(self.handle, C.byref(warnings)):
             unavailable()

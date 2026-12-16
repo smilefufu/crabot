@@ -65,6 +65,34 @@ class OriginalSeatbeltRunTest(unittest.TestCase):
             self.assertTrue(terminal.native_cleanup_ok)
             self.assertFalse((self.work / "partial").exists())
 
+    def test_status_poll_runs_the_original_cleanup_wait_before_reading_warnings(self):
+        import select
+        import time
+        from unittest.mock import patch
+        with self.start() as work:
+            events = []
+            wait = work.lib.mxc_sandbox_wait_with_error
+            warnings = work.lib.mxc_sandbox_warnings_json
+            def wait_original(*args):
+                result = wait(*args)
+                events.append("wait")
+                return result
+            def actual_warnings(*args):
+                events.append("warnings")
+                return warnings(*args)
+            with patch.object(work.lib, "mxc_sandbox_wait_with_error", wait_original), \
+                 patch.object(work.lib, "mxc_sandbox_warnings_json", actual_warnings):
+                work.send_shell(b"/bin/sleep 2 & exit 37")
+                deadline = time.monotonic() + 2
+                while (terminal := work.try_exit()) is None and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertIsNotNone(terminal)
+                self.assertEqual(terminal.exit_code, 37)
+                streams = [work.output, work.errors]
+                ready = select.select(streams, [], [], .5)[0]
+                drained = all(stream in ready and os.read(stream.fileno(), 1) == b"" for stream in streams)
+                self.assertEqual((events, drained), (["wait", "warnings"], True))
+
     def test_wrong_original_workspace_rejected_before_native_launch(self):
         moved = self.root / "old"
         self.work.rename(moved)
