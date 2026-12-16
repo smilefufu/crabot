@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { expect, it, vi } from 'vitest'
+import { LspClient } from '../src/lsp/lsp-client.js'
 import { LspServerManager } from '../src/lsp/lsp-server-manager.js'
 
 // A real child with a finite lifetime. A failed handshake must not start an untracked replacement.
@@ -47,3 +48,35 @@ it('waits for the failed child to exit before accepting a retry and drains a sta
     fs.rmSync(root, { recursive: true, force: true })
   }
 }, 15000)
+
+it('bounds automatic restarts even when each replacement finishes its handshake before crashing', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crabot-lsp-budget-'))
+  const starts = path.join(root, 'starts')
+  const child = `
+    const fs = require('node:fs'), rpc = require(process.argv[1])
+    fs.appendFileSync('starts', process.pid + '\\n')
+    // Cap the fixture even when the client fails to enforce its own budget.
+    if (fs.readFileSync('starts', 'utf8').trim().split('\\n').length > 2) process.exit(19)
+    const connection = rpc.createMessageConnection(new rpc.StreamMessageReader(process.stdin), new rpc.StreamMessageWriter(process.stdout))
+    connection.onRequest('initialize', () => ({ capabilities: {} }))
+    connection.onNotification('initialized', () => process.exit(17))
+    connection.listen()
+    setTimeout(() => process.exit(31), 3000)
+  `
+  const client = new LspClient({
+    command: process.execPath, args: ['-e', child, require.resolve('vscode-jsonrpc/node')], cwd: root, maxRestarts: 1,
+  })
+  const pids = () => fs.readFileSync(starts, 'utf8').trim().split('\n').map(Number)
+  try {
+    await client.start()
+    await vi.waitFor(() => {
+      expect(pids().length).toBeGreaterThanOrEqual(2)
+      expect(client.getState()).toBe('error')
+      for (const pid of pids()) expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }))
+    }, { timeout: 5000 })
+    expect(pids()).toHaveLength(2)
+  } finally {
+    await client.stop()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+}, 10000)

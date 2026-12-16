@@ -156,7 +156,7 @@ export class LspClient {
       await conn.sendNotification('initialized', {})
 
       this.state = 'running'
-      this.restartCount = 0
+      if (!this.restarting) this.restartCount = 0
     } catch (error) {
       await this.cleanup()
       this.state = 'error'
