@@ -3,7 +3,25 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { LspClient } from '../src/lsp/lsp-client.js'
-import { LspServerManager } from '../src/lsp/lsp-server-manager.js'
+import { getDefaultServerConfigs, LspServerManager } from '../src/lsp/lsp-server-manager.js'
+
+it('uses the bundled offline npx for protected Linux symbol queries without extending PATH', () => {
+  const originalPath = process.env.PATH
+  try {
+    vi.stubGlobal('process', Object.create(process, { platform: { value: 'linux' } }))
+    vi.stubEnv('CRABOT_SANDBOX', '1')
+    expect(getDefaultServerConfigs()[0]).toMatchObject({
+      command: process.execPath,
+      args: [path.join(path.dirname(process.execPath), 'npx'), '--offline', '--yes=false', 'typescript-language-server', '--stdio'],
+    })
+    expect(process.env.PATH).toBe(originalPath)
+    vi.stubEnv('CRABOT_SANDBOX', undefined)
+    expect(getDefaultServerConfigs()[0]).toMatchObject({ command: 'npx', args: ['typescript-language-server', '--stdio'] })
+  } finally {
+    vi.unstubAllEnvs()
+    vi.unstubAllGlobals()
+  }
+})
 
 function deferred<T>() {
   let resolve!: (value: T) => void, reject!: (error: Error) => void

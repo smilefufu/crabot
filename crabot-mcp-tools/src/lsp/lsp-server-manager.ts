@@ -225,11 +225,14 @@ export class LspServerManager {
  * Returns default server configs for common languages.
  */
 export function getDefaultServerConfigs(): LspServerConfig[] {
+  // The Linux work image exposes node on PATH, but npx only alongside the original Node binary.
+  const sandbox = process.platform === 'linux' && process.env.CRABOT_SANDBOX === '1'
+  const npx = sandbox ? [path.join(path.dirname(process.execPath), 'npx'), '--offline', '--yes=false'] : []
   return [
     {
       name: 'typescript-language-server',
-      command: 'npx',
-      args: ['typescript-language-server', '--stdio'],
+      command: sandbox ? process.execPath : 'npx',
+      args: [...npx, 'typescript-language-server', '--stdio'],
       extensions: ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'],
       languageIds: {
         '.ts': 'typescript',
