@@ -387,6 +387,10 @@ export const WorkersPage: React.FC = () => {
     )
   }
 
+  const readyTypeCount = config && agentStatus === 'available'
+    ? IMPLEMENTATIONS.filter(impl => readinessView(config.implementations[impl], statusOf(impl), agentStatus).tone === 'ready').length
+    : null
+
   return (
     <MainLayout>
       <div className="worker-config">
@@ -394,7 +398,10 @@ export const WorkersPage: React.FC = () => {
           <h1>Worker 配置</h1>
           {config && (
             <dl className="worker-config__summary" aria-label="Worker 配置概览">
-              <div><dt>可派用</dt><dd>{IMPLEMENTATIONS.filter((impl) => readinessView(config.implementations[impl], statusOf(impl), agentStatus).tone === 'ready').length}</dd></div>
+              <div>
+                <dt>可派用类型</dt>
+                <dd>{readyTypeCount === null ? '待核实' : `${readyTypeCount} 种`}</dd>
+              </div>
               <div><dt>默认派用</dt><dd>{IMPL_LABEL[config.default_impl]}{statusOf(config.default_impl)?.execution_restriction ? '（已保存，当前不可用）' : ''}</dd></div>
             </dl>
           )}

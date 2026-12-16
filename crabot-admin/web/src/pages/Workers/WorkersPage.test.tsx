@@ -215,6 +215,17 @@ describe('WorkersPage（P6-B §13）', () => {
     expect(within(codexRow!).getByText('未验证')).toBeTruthy()
   })
 
+  it('概览统计已就绪的执行器类型', async () => {
+    const ids = ['builtin', 'claude-code', 'codex'] as const
+    svc.getAll.mockResolvedValue(mergedResult({
+      ...baseConfig,
+      implementations: { builtin: { enabled: true }, 'claude-code': { enabled: true }, codex: { enabled: true } },
+    }, ids.map(impl => ({ ...readyStatus, impl }))))
+    render(<WorkersPage />)
+    const summary = await screen.findByLabelText('Worker 配置概览')
+    expect(within(summary).getByText('可派用类型').nextElementSibling).toHaveTextContent('3 种')
+  })
+
   it('派用偏好只在点击保存后提交', async () => {
     const enabled = {
       ...baseConfig,
@@ -248,5 +259,7 @@ describe('WorkersPage（P6-B §13）', () => {
     await waitFor(() => screen.getByRole('alert'))
     expect(screen.getByRole('alert')).toHaveTextContent('Agent 不可用')
     expect(screen.getAllByText('状态未知')).toHaveLength(3)
+    const summary = screen.getByLabelText('Worker 配置概览')
+    expect(within(summary).getByText('可派用类型').nextElementSibling).toHaveTextContent('待核实')
   })
 })
