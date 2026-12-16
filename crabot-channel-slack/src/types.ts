@@ -55,12 +55,12 @@ export interface SlackEnvelope {
   team_id?: string; api_app_id?: string; event_id?: string
   event?: { type?: string; channel?: string; channel_type?: 'im' | 'channel' | 'group' | 'mpim'; user?: string; bot_id?: string; subtype?: string
     text?: string; ts?: string; thread_ts?: string; hidden?: boolean
-    files?: SlackFile[] }
+    files?: SlackFile[]; message?: SlackHistoryMessage }
 }
 export interface SlackApi {
   connected: boolean
   call(method: string, args?: Record<string, unknown>): Promise<SlackResult>
-  start(onEvent: (body: SlackEnvelope) => Promise<void>): Promise<void>
+  start(onEvent: (body: SlackEnvelope) => Promise<void>, waitForOriginalReceipt?: boolean): Promise<void>
   stop(): Promise<void>
 }
 export interface PaginationParams { page: number; page_size: number }
