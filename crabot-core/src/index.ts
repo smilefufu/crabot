@@ -752,6 +752,12 @@ export class ModuleManager {
   }
 
   private async dispatchRuntimeCall(call: RuntimeRpcCall, bindings?: Map<number, { child: ChildProcess; peer: RuntimeRpcPeer }>, runtimeChild?: ChildProcess): Promise<unknown> {
+    if (this.systemExecutionTurn && call.method === 'on_event') {
+      const type = (call.params as { event?: { type?: string } } | null)?.event?.type
+      if (type === 'channel.message_authorized' || type === 'channel.message_received') {
+        throw new RuntimeRpcError('FORBIDDEN', '原渠道事件由本人的 Core 通知订阅者。')
+      }
+    }
     if (call.method === 'accept_system_channel_intake' || call.method === 'receive_system_channel_handoff') {
       throw new RuntimeRpcError('FORBIDDEN', 'Channel intake forwarding requires the original Core connection')
     }
@@ -796,7 +802,7 @@ export class ModuleManager {
           || call.method === 'agent_builtin_file' || call.method === 'agent_worker_terminal' || call.method === 'get_execution_protection_status'
           || call.method === 'agent_user_external_worker' || call.method === 'agent_managed_codex_session' || call.method === 'admin_managed_codex_approval' || call.method === 'verify_admin_chat_execution_ready'
           || call.method === 'managed_desktop' || call.method === 'admin_user_sandbox_setting' || call.method === 'system_execution_turn' || call.method === 'system_channel_handoff'
-          || call.method === 'system_channel_intake' || call.method === 'register_module_definition' || call.method === 'update_module_definition'
+          || call.method === 'system_channel_intake' || call.method === 'publish_event' || call.method === 'register_module_definition' || call.method === 'update_module_definition'
           || call.method === 'start_module' || call.method === 'restart_module') ? { runtimeChild } : {}),
       })
     }
@@ -2040,12 +2046,36 @@ export class ModuleManager {
     return { unsubscribed: true }
   }
 
-  private async handlePublishEvent(params: PublishEventParams): Promise<{ subscriber_count: number }> {
+  private channelEventRecipients(event: Event, subscribers: ModuleId[], caller?: ChildProcess): ModuleId[] {
+    if (!this.systemExecutionTurn || !['channel.message_received', 'channel.message_authorized'].includes(event.type)) return subscribers
+    const denied = '普通渠道事件只允许来自本人的原模块。'
+    const payload = event.payload as { channel_id?: string; message?: { session?: { channel_id?: string }; content?: { type?: string } } }
+    const id = payload?.channel_id, contentType = payload?.message?.content?.type
+    if (!id || payload.message?.session?.channel_id !== id || !contentType || !caller?.connected) throw new RuntimeRpcError('FORBIDDEN', denied)
+    const voice = this.isVoiceModule(id)
+    const authorized = event.type === 'channel.message_authorized'
+    if (authorized) {
+      this.protectedChildRuntime('admin-web', caller, denied)
+      if (event.source !== 'admin-web') throw new RuntimeRpcError('FORBIDDEN', denied)
+    } else {
+      if (event.source !== id) throw new RuntimeRpcError('FORBIDDEN', denied)
+      if (voice) {
+        const binding = this.runtimeBearers.get(id)
+        if (!binding || binding.child !== caller || binding.revoked) throw new RuntimeRpcError('FORBIDDEN', denied)
+        this.pinCurrentChild(id, 'channel', caller)
+      } else if (this.pinSystemChannel(caller).origin.channel_id !== id) throw new RuntimeRpcError('FORBIDDEN', denied)
+    }
+    if (voice || contentType === 'system_event') return subscribers
+    return subscribers.filter(subscriber => subscriber !== (authorized ? 'crabot-agent' : 'admin-web'))
+  }
+
+
+  private async handlePublishEvent(params: PublishEventParams, context?: RpcHandlerContext): Promise<{ subscriber_count: number }> {
     if (this.managementOnly && !params.event.type.startsWith('module_manager.')) {
       throw Object.assign(new Error('Event publication is closed during core Agent cutover'), { code: 'MODULE_MANAGER_CUTOVER_INCOMPLETE' })
     }
     const { event } = params
-    const matchingSubscribers = this.findSubscribers(event.type)
+    const matchingSubscribers = this.channelEventRecipients(event, this.findSubscribers(event.type), context?.runtimeChild)
 
     // 异步发送给所有订阅者
     await Promise.all(

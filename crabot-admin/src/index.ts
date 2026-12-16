@@ -41,7 +41,7 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 import type { Socket, Server as NetServer } from 'node:net'
 import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
-import { createReadStream, createWriteStream } from 'node:fs'
+import { createReadStream, createWriteStream, constants as fsConstants } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { pipeline } from 'node:stream/promises'
@@ -104,7 +104,7 @@ import { canonicalizeJson,
   proxyManager,
   ProxyManager,
   type ProxyConfig,
-  type RpcHandlerContext,
+  type RpcHandlerContext, type ResolvedModule,
   type MemoryDataRpcMethod,
   RpcError,
   RpcCallError,
@@ -320,6 +320,10 @@ import { SubAgentManager, resolveSubAgentModel } from './subagent-manager.js'
 import { getPresetVendors, initVendorRegistry } from './vendor-registry.js'
 import { Cron } from 'croner'
 import { ScheduleEngine } from './schedule-engine.js'
+import { getProcessRpcPeer } from 'crabot-shared/dist/runtime-rpc.js'
+import { isAcceptSystemChannelIntakeParams, type SystemChannelOrigin, type SystemChannelOriginal, type SystemChannelAccount } from 'crabot-shared/dist/system-channel-intake.js'
+import { SystemChannelIntake } from './system-channel-intake.js'
+import { SystemChannelDispatch } from './system-channel-dispatch.js'
 import { SystemExecutionTurn } from './system-execution-turn.js'
 import { SystemScheduleDispatch } from './system-schedule-dispatch.js'
 import { SystemScheduleIntake, sameSchedulePlan } from './system-schedule-intake.js'
@@ -852,6 +856,10 @@ export class AdminModule extends ModuleBase {
   // 调度引擎
   private scheduleEngine: ScheduleEngine
   private readonly systemExecutionTurns: boolean
+  private systemChannelStore?: SystemChannelIntake
+  private systemChannelDispatch?: SystemChannelDispatch
+  private readonly systemChannelBindings = new Map<string, {origin: SystemChannelOrigin; account: SystemChannelAccount}>()
+  private systemChannelFriendsVerified = true
   private systemTurns?: SystemExecutionTurn
   private systemScheduleStore?: SystemScheduleIntake
   private systemScheduleDispatch?: SystemScheduleDispatch
@@ -1252,6 +1260,7 @@ export class AdminModule extends ModuleBase {
     this.registerMethod('consume_admin_chat_assertion', this.handleConsumeAdminChatAssertion.bind(this))
     this.registerMethod('request_admin_chat_reactivation', this.handleRequestAdminChatReactivation.bind(this))
     this.registerMethod('chat_callback', this.handleChatCallback.bind(this))
+    this.registerMethod('accept_system_channel_intake', this.acceptSystemChannelIntake.bind(this))
     this.registerMethod('get_chat_history', this.handleGetChatHistory.bind(this))
     // admin-web 伪 channel：worker send_message 出站收口（spec 2026-06-10-master-chat-redesign §4）
     this.registerMethod('send_message', this.handleChatSendMessage.bind(this))
@@ -1630,6 +1639,7 @@ export class AdminModule extends ModuleBase {
           }
           this.wakeCoreAgentCutover()
           void this.systemScheduleDispatch?.wake()
+          this.systemChannelDispatch?.wake()
           this.voiceAdmin.replayPending().catch(() => console.warn('[Admin] Voice pending batches remain durable; replay will retry'))
           console.log(`[Admin] Core Agent started (port=${port}), publishing invalidation hint...`)
           this.publishAgentConfigInvalidation().catch((err: Error) => {
@@ -1662,6 +1672,8 @@ export class AdminModule extends ModuleBase {
 
       case 'channel.message_received': {
         const { channel_id, message, crab_display_name, crab_self_handle } = event.payload as { channel_id: ModuleId; message: ChannelMessageRef; crab_display_name?: string; crab_self_handle?: string }
+        if (this.systemExecutionTurns && ['text', 'image', 'file'].includes(message.content.type)
+          && this.channelManager.getInstance(channel_id)?.implementation_id !== 'channel-voice') return
         await this.handleChannelMessage(channel_id, message, crab_display_name, crab_self_handle)
         break
       }
@@ -5537,16 +5549,145 @@ export class AdminModule extends ModuleBase {
     if (!this.cutoverActivated) throw Object.assign(new Error('Core Agent cutover is incomplete'), { code: 'ADMIN_CORE_AGENT_CUTOVER_INCOMPLETE' })
   }
 
+  private originalChannelStore(): SystemChannelIntake {
+    const store = this.systemChannelStore
+    if (!this.systemExecutionTurns || !this.dataLoaded || !this.systemChannelFriendsVerified || !store || !getProcessRpcPeer()) {
+      throw new RpcError('SERVICE_UNAVAILABLE', '本人渠道收件尚未就绪。请核实后台状态和好友数据后重试。')
+    }
+    return store
+  }
+
+  private startSystemChannelIntake(): void {
+    if (!this.systemExecutionTurns || !this.dataLoaded || this.systemChannelStore) return
+    try {
+      this.systemChannelStore = new SystemChannelIntake(path.resolve(this.adminConfig.data_dir), {
+        records: 4096, bytes: 8 * 1024 * 1024, lifetimeMs: 24 * 60 * 60 * 1000,
+      }, {
+        requireCurrent: origin => this.requireSystemChannel(origin),
+        classify: async (origin, original) => {
+          const decision = await this.systemChannelDecision(origin, original)
+          if (decision.state !== 'authorized') return { state: decision.state }
+          return { state: 'authorized', authorized: {
+            message: decision.message, friend: decision.friend,
+            ...(original.crab_display_name !== undefined ? { crab_display_name: original.crab_display_name } : {}),
+            ...(original.crab_self_handle !== undefined ? { crab_self_handle: original.crab_self_handle } : {}),
+          } }
+        },
+        handleControl: async (origin, original) => {
+          const decision = await this.systemChannelDecision(origin, original)
+          await this.requireSystemChannel(origin)
+          return decision.state === 'control' && decision.perform()
+        },
+      })
+    } catch {
+      console.error('[Admin] 无法打开本人渠道收件记录。请核对后台数据目录的权限和可用空间，修复后重启后台。')
+    }
+  }
+
+  private async requireSystemChannel(origin: SystemChannelOrigin): Promise<void> {
+    const store = this.originalChannelStore(), peer = getProcessRpcPeer()!
+    const instanceId = process.env.CRABOT_INSTANCE_ID, mmPort = Number(process.env.CRABOT_MM_PORT)
+    const unavailable = () => new RpcError('SERVICE_UNAVAILABLE', '本人渠道的原运行或插件尚未核实。请核对渠道配置和模块状态。')
+    const instance = this.channelManager.getInstance(origin.channel_id)
+    const impl = this.channelManager.getImplementation(origin.implementation_id)
+    if (!instanceId || !Number.isSafeInteger(mmPort) || mmPort <= 0 || !instance?.module_registered
+      || !impl?.installed_path || impl.id === 'channel-voice' || instance.implementation_id !== impl.id) throw unavailable()
+    const { modules } = await peer.call<{modules: ResolvedModule[]}>({ target: mmPort, method: 'resolve', source: this.config.moduleId,
+      params: { module_id: origin.channel_id } }, 1000)
+    if (modules.length !== 1 || modules[0].module_id !== origin.channel_id || modules[0].module_type !== 'channel') throw unavailable()
+    const identity = await peer.call<unknown>({ target: modules[0].port, method: 'get_runtime_identity', source: this.config.moduleId, params: {} }, 1400)
+    const current = this.channelManager.getImplementation(origin.implementation_id)
+    if (this.originalChannelStore() !== store || getProcessRpcPeer() !== peer || this.channelManager.getInstance(origin.channel_id) !== instance
+      || current?.installed_path !== impl.installed_path || current.version !== impl.version
+      || !isDeepStrictEqual(identity, { instance_id: instanceId, module_id: origin.channel_id, runtime_id: origin.runtime_id })) throw unavailable()
+  }
+
+  private async acceptSystemChannelIntake(params: unknown, context?: RpcHandlerContext) {
+    if (context?.authorizationBearer || !isAcceptSystemChannelIntakeParams(params)) throw new RpcError('FORBIDDEN', '渠道来源或原件未核实。')
+    const store = this.originalChannelStore()
+    const result = await store.accept(params)
+    if (this.originalChannelStore() !== store) throw new RpcError('SERVICE_UNAVAILABLE', '原后台已停止收件。')
+    if (params.intake.action === 'open') this.systemChannelBindings.set(params.origin.channel_id, { origin: params.origin, account: params.intake.account })
+    if (this.cutoverActivated) this.systemChannelDispatch?.wake()
+    return result
+  }
+
+  private async systemChannelDecision(origin: SystemChannelOrigin, original: SystemChannelOriginal) {
+    this.originalChannelStore()
+    const { message } = original, channel = origin.channel_id, session = message.session
+    if (session.channel_id !== channel) throw new RpcError('FORBIDDEN', '原消息会话不符。')
+    if (session.type === 'group') {
+      const current = await this.resolveChannelSession(channel, session.session_id, this.getMasterPlatformUserIdsForChannel(channel))
+      if (current.channel_id !== channel || current.id !== session.session_id || current.type !== 'group'
+        || (current.platform_session_id !== undefined && current.platform_session_id !== original.platform_session_id)) {
+        throw new RpcError('SERVICE_UNAVAILABLE', '无法核实原群聊与平台会话。')
+      }
+      if (!sessionHasMasterParticipant(current, this.friends.values())) return { state: 'ignored' } as const
+    }
+    return this.ordinaryChannelDecision(channel, message, true)
+  }
+
+  private ordinaryChannelDecision<T extends ChannelMessageRef>(channel: ModuleId, message: T, verifyPending: boolean) {
+    const { platform_user_id: sender, platform_display_name: name } = message.sender
+    const friend = this.resolveFriendByChannelIdentity(channel, sender)
+    const body = normalizeSlash(message.content.text ?? '')
+    const control = (perform: () => Promise<boolean>) => ({ state: 'control', perform }) as const
+    if (CLAIM_COMMANDS.has(body)) {
+      if (message.session.type !== 'private') return { state: 'ignored' } as const
+      if (friend) return control(() => this.replyClaimHint(channel, message.session.session_id, sender, ALREADY_CLAIMED_HINT_TEXT))
+      return control(async () => {
+        const result = await this.handleUpsertPendingMessage({ channel_id: channel, platform_user_id: sender, platform_display_name: name,
+          content_preview: body, intent: CLAIM_PAIR_COMMANDS.has(body) ? 'pair' : 'apply', raw_message: message })
+        return !verifyPending || this.confirmChannelPendingMessage(result.pending_message)
+      })
+    }
+    if (friend?.permission === 'master') {
+      if (body.startsWith(GOAL_SHOW_PREFIX)) return control(() => this.handleGoalShowSlash(channel, message, body))
+      if (body.startsWith(GOAL_CLEAR_PREFIX)) return control(() => this.handleGoalClearSlash(channel, message, body))
+      if (body === GOAL_LIST_EXACT) return control(() => this.handleGoalListSlash(channel, message))
+      if (body === GOAL_SHOW_BARE || body === GOAL_CLEAR_BARE) return control(() => this.handleGoalSlashMissingId(channel, message, body))
+    }
+    if (friend) return { state: 'authorized', message: { ...message, sender: { ...message.sender, friend_id: friend.id } }, friend } as const
+    if (message.session.type === 'private') return this.isChannelClaimed(channel)
+      ? { state: 'ignored' } as const : control(() => this.replyClaimHint(channel, message.session.session_id, sender, UNCLAIMED_HINT_TEXT))
+    const now = generateTimestamp()
+    const guest: Friend = {
+      id: `guest:${channel}:${sender}` as FriendId, display_name: name || sender, permission: 'normal',
+      channel_identities: [{ channel_id: channel, platform_user_id: sender, platform_display_name: name || sender }],
+      created_at: now, updated_at: now,
+    }
+    return { state: 'authorized', message, friend: guest } as const
+  }
+
+  private async confirmChannelPendingMessage(pending: PendingMessage): Promise<boolean> {
+    const file = await fs.open(this.pendingMessagesFilePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK)
+    try {
+      const st = await file.stat()
+      if (!st.isFile() || st.nlink !== 1 || st.uid !== process.getuid?.() || st.size < 1 || st.size > 8 * 1024 * 1024) return false
+      const bytes = Buffer.alloc(st.size + 1)
+      let offset = 0
+      while (offset < bytes.length) {
+        const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset)
+        if (!bytesRead) break
+        offset += bytesRead
+      }
+      if (offset !== st.size) return false
+      const entries: unknown = JSON.parse(bytes.subarray(0, offset).toString('utf8'))
+      if (!Array.isArray(entries) || entries.filter(entry => isDeepStrictEqual(entry, pending)).length !== 1) return false
+      await file.sync()
+      const directory = await fs.open(path.dirname(this.pendingMessagesFilePath), fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW)
+      try { await directory.sync() } finally { await directory.close() }
+      const current = await fs.lstat(this.pendingMessagesFilePath)
+      return current.dev === st.dev && current.ino === st.ino && current.ctimeMs === st.ctimeMs && this.pendingMessages.get(pending.id) === pending
+    } finally { await file.close() }
+  }
+
+
   private async handleChannelMessage(channelId: ModuleId, message: ChannelMessageRef, crabDisplayName?: string, crabSelfHandle?: string): Promise<void> {
     if (!this.cutoverActivated) {
       console.warn(`[Admin] dropping channel message during management-only cutover: channel=${channelId}, sender=${message.sender.platform_user_id}`)
       return
     }
-    const { platform_user_id, platform_display_name } = message.sender
-    const friend = this.resolveFriendByChannelIdentity(channelId, platform_user_id)
-
-    console.log(`[Admin] 📩 handleChannelMessage: channel=${channelId}, sender=${platform_user_id} (${platform_display_name}), friend=${friend ? friend.id : 'NOT_FOUND'}, sessionType=${message.session.type}`)
-
     // 群聊：master 不在场直接丢弃
     if (message.session.type !== 'private') {
       const masterInGroup = await this.checkMasterInSession(channelId, message.session.session_id)
@@ -5574,91 +5715,11 @@ export class AdminModule extends ModuleBase {
       return
     }
 
-    // 认主类指令在 admin 层完整处理：不放行到 agent，避免 agent 看到指令字面后鹦鹉学舌。
-    // 已知 friend 发命令属于无意义/误触，回固定话术；未知发信人按现有 pending 队列流程。
-    // 用 normalizeSlash 而非裸 trim：IM/复制粘贴常在 slash 词尾带零宽字符，
-    // 裸 trim 去不掉，会让 "/认主" 精确匹配失败、漏到 dispatcher 触发无谓 LLM 调用。
-    const body = normalizeSlash(message.content.text ?? '')
-    if (CLAIM_COMMANDS.has(body)) {
-      if (message.session.type !== 'private') {
-        // 群聊里发命令现在没有特别语义，直接静默丢弃
-        console.log(`[Admin] ⚠️ Claim command in group session dropped: ${body} from ${platform_user_id} on ${channelId}`)
-        return
-      }
-      if (friend) {
-        console.log(`[Admin] ⚠️ Claim command from known friend ${friend.id} (${platform_user_id}) intercepted; replying with already-claimed hint`)
-        await this.replyClaimHint(channelId, message.session.session_id, platform_user_id, ALREADY_CLAIMED_HINT_TEXT)
-        return
-      }
-      const intent: 'pair' | 'apply' = CLAIM_PAIR_COMMANDS.has(body) ? 'pair' : 'apply'
-      await this.handleUpsertPendingMessage({
-        channel_id: channelId,
-        platform_user_id,
-        platform_display_name,
-        content_preview: body,
-        intent,
-        raw_message: message,
-      })
-      console.log(`[Admin] Upserted pending message (${intent}) for unknown sender: ${platform_user_id} (${platform_display_name})`)
-      return
+    const decision = this.ordinaryChannelDecision(channelId, message, false)
+    if (decision.state === 'control') await decision.perform()
+    else if (decision.state === 'authorized') {
+      await this.publishMessageAuthorizedEvent(channelId, decision.message, decision.friend, crabDisplayName, crabSelfHandle)
     }
-
-    // === Goal slash 拦截（master 触发，私聊 + 群聊均支持） ===
-    // 仅已认主 master friend 可触发；其他人发同样字面视为普通消息走 dispatcher（默认下面的 publish 路径）
-    // 群聊里 slash 不拦截会被 attentionScheduler buffer 后 join 成普通文本，导致 dispatcher 无法确定性匹配
-    if (friend?.permission === 'master') {
-      if (body.startsWith(GOAL_SHOW_PREFIX)) {
-        await this.handleGoalShowSlash(channelId, message, body)
-        return
-      }
-      if (body.startsWith(GOAL_CLEAR_PREFIX)) {
-        await this.handleGoalClearSlash(channelId, message, body)
-        return
-      }
-      if (body === GOAL_LIST_EXACT) {
-        await this.handleGoalListSlash(channelId, message)
-        return
-      }
-      if (body === GOAL_SHOW_BARE || body === GOAL_CLEAR_BARE) {
-        await this.handleGoalSlashMissingId(channelId, message, body)
-        return
-      }
-    }
-
-    if (friend) {
-      // 已知 Friend：填充 friend_id，发出授权事件
-      const authorizedMessage: ChannelMessageRef = {
-        ...message,
-        sender: {
-          ...message.sender,
-          friend_id: friend.id,
-        },
-      }
-      await this.publishMessageAuthorizedEvent(channelId, authorizedMessage, friend, crabDisplayName, crabSelfHandle)
-      return
-    }
-
-    // 未知发信人
-    if (message.session.type !== 'private') {
-      const guestFriend: Friend = {
-        id: `guest:${channelId}:${platform_user_id}` as FriendId,
-        display_name: platform_display_name || platform_user_id,
-        permission: 'normal',
-        channel_identities: [{ channel_id: channelId, platform_user_id, platform_display_name: platform_display_name || platform_user_id }],
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      }
-      await this.publishMessageAuthorizedEvent(channelId, message, guestFriend, crabDisplayName, crabSelfHandle)
-      return
-    }
-
-    // 已认主 channel 上的陌生人静默丢弃，未认主 channel 才回引导话术
-    if (this.isChannelClaimed(channelId)) {
-      console.log(`[Admin] ⚠️ Private message from unknown sender dropped (channel already claimed): ${platform_user_id}, text="${(message.content.text ?? '').slice(0, 30)}"`)
-      return
-    }
-    console.log(`[Admin] ⚠️ Unknown private sender ${platform_user_id} on unclaimed channel; replying with onboarding hint`)
-    await this.replyClaimHint(channelId, message.session.session_id, platform_user_id, UNCLAIMED_HINT_TEXT)
   }
 
   private isChannelClaimed(channelId: ModuleId): boolean {
@@ -5680,11 +5741,11 @@ export class AdminModule extends ModuleBase {
     sessionId: string,
     platformUserId: string,
     text: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const key = `${channelId}:${platformUserId}`
     const now = Date.now()
     const last = this.claimHintReplies.get(key) ?? 0
-    if (now - last < AdminModule.CLAIM_HINT_TTL_MS) return
+    if (now - last < AdminModule.CLAIM_HINT_TTL_MS) return true
     this.evictStaleClaimHintEntries(now)
     this.claimHintReplies.set(key, now)
 
@@ -5692,9 +5753,9 @@ export class AdminModule extends ModuleBase {
       const modules = await this.rpcClient.resolve({ module_id: channelId }, this.config.moduleId)
       if (modules.length === 0) {
         console.warn(`[Admin] replyClaimHint: channel module ${channelId} not resolvable`)
-        return
+        return false
       }
-      await this.rpcClient.call(
+      const result = await this.rpcClient.call<unknown, { platform_message_id?: string; sent_at?: string }>(
         modules[0].port,
         'send_message',
         {
@@ -5703,8 +5764,10 @@ export class AdminModule extends ModuleBase {
         },
         this.config.moduleId,
       )
+      return Boolean(result?.platform_message_id && result.sent_at)
     } catch (err) {
       console.warn(`[Admin] replyClaimHint failed for ${channelId}/${platformUserId}:`, err)
+      return false
     }
   }
 
@@ -5818,7 +5881,8 @@ export class AdminModule extends ModuleBase {
         }
       }
       console.log(`[Admin] Loaded ${this.friends.size} friends`)
-    } catch {
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') this.systemChannelFriendsVerified = false
       console.log('[Admin] No existing friends data, starting fresh')
     }
 
@@ -6334,7 +6398,7 @@ export class AdminModule extends ModuleBase {
     channelId: ModuleId,
     message: ChannelMessageRef,
     body: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const input = body.slice(GOAL_SHOW_PREFIX.length).trim()
     const activeTasks = this.listActiveTasksForChannelSession(
       channelId,
@@ -6357,7 +6421,7 @@ export class AdminModule extends ModuleBase {
           : formatGoalShowNoGoal(input, r.task)
       }
     }
-    await this.sendSlashResponse(channelId, message.session.session_id, text)
+    return this.sendSlashResponse(channelId, message.session.session_id, text)
   }
 
   /**
@@ -6368,7 +6432,7 @@ export class AdminModule extends ModuleBase {
     channelId: ModuleId,
     message: ChannelMessageRef,
     body: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const input = body.slice(GOAL_CLEAR_PREFIX.length).trim()
     const activeTasks = this.listActiveTasksForChannelSession(
       channelId,
@@ -6399,7 +6463,7 @@ export class AdminModule extends ModuleBase {
         }
       }
     }
-    await this.sendSlashResponse(channelId, message.session.session_id, text)
+    return this.sendSlashResponse(channelId, message.session.session_id, text)
   }
 
   /**
@@ -6409,13 +6473,13 @@ export class AdminModule extends ModuleBase {
   private async handleGoalListSlash(
     channelId: ModuleId,
     message: ChannelMessageRef,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const activeTasks = this.listActiveTasksForChannelSession(
       channelId,
       message.session.session_id,
     )
     const text = formatGoalListResponse(activeTasks)
-    await this.sendSlashResponse(channelId, message.session.session_id, text)
+    return this.sendSlashResponse(channelId, message.session.session_id, text)
   }
 
   /** `/目标` 或 `/清除目标`（漏 id）的引导话术 */
@@ -6423,14 +6487,14 @@ export class AdminModule extends ModuleBase {
     channelId: ModuleId,
     message: ChannelMessageRef,
     body: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const command = body === GOAL_SHOW_BARE ? '/目标' : '/清除目标'
     const activeTasks = this.listActiveTasksForChannelSession(
       channelId,
       message.session.session_id,
     )
     const text = formatMissingIdResponse(command, activeTasks)
-    await this.sendSlashResponse(channelId, message.session.session_id, text)
+    return this.sendSlashResponse(channelId, message.session.session_id, text)
   }
 
   /**
@@ -6466,7 +6530,7 @@ export class AdminModule extends ModuleBase {
     channelId: ModuleId,
     sessionId: string,
     text: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     try {
       const modules = await this.rpcClient.resolve(
         { module_id: channelId },
@@ -6474,16 +6538,18 @@ export class AdminModule extends ModuleBase {
       )
       if (modules.length === 0) {
         console.warn(`[Admin] sendSlashResponse: channel module ${channelId} not resolvable`)
-        return
+        return false
       }
-      await this.rpcClient.call(
+      const result = await this.rpcClient.call<unknown, { platform_message_id?: string; sent_at?: string }>(
         modules[0].port,
         'send_message',
         { session_id: sessionId, content: { type: 'text', text } },
         this.config.moduleId,
       )
+      return Boolean(result?.platform_message_id && result.sent_at)
     } catch (err) {
       console.warn(`[Admin] sendSlashResponse failed for ${channelId}:`, err)
+      return false
     }
   }
 
@@ -7383,12 +7449,22 @@ export class AdminModule extends ModuleBase {
   }
 
   private startSchedules(): void {
+    if (this.systemExecutionTurns) {
+      this.startSystemChannelIntake()
+      this.systemTurns ??= new SystemExecutionTurn(
+        params => this.rpcClient.callModuleManagerSensitive('system_execution_turn', params, this.config.moduleId, { timeoutMs: 2000 }),
+        () => { void this.systemScheduleDispatch?.wake(); this.systemChannelDispatch?.wake() },
+      )
+      if (this.systemChannelStore && !this.systemChannelDispatch) {
+        this.systemChannelDispatch = new SystemChannelDispatch(this.systemChannelStore, this.systemTurns,
+          params => this.rpcClient.callModuleManagerSensitive('system_channel_handoff', params, this.config.moduleId, { timeoutMs: 4000 }),
+          stage => console.warn(`[Admin] 渠道交接尚未核实（${stage}）。请核对原渠道和 Agent 模块状态，已尝试的消息只核对原结果。`))
+        this.systemChannelDispatch.wake()
+      }
+    }
     if (this.schedulesUnreadable) return
     if (this.systemExecutionTurns && !this.systemScheduleDispatch) {
-      const turns = this.systemTurns ??= new SystemExecutionTurn(
-        params => this.rpcClient.callModuleManagerSensitive('system_execution_turn', params, this.config.moduleId, { timeoutMs: 2000 }),
-        () => { void this.systemScheduleDispatch?.wake() },
-      )
+      const turns = this.systemTurns!
       let store: SystemScheduleIntake | undefined
       try {
         store = new SystemScheduleIntake(path.resolve(this.adminConfig.data_dir), {
@@ -7453,14 +7529,17 @@ export class AdminModule extends ModuleBase {
   private async stopSystemSchedules(): Promise<void> {
     const dispatch = this.systemScheduleDispatch
     const store = this.systemScheduleStore
-    const turns = this.systemTurns
+    const turns = this.systemTurns, channel = this.systemChannelDispatch, channelStore = this.systemChannelStore
+    this.systemChannelDispatch = undefined
+    this.systemChannelStore = undefined
+    this.systemChannelBindings.clear()
     this.systemScheduleDispatch = undefined
     this.systemScheduleStore = undefined
     this.scheduleAdmissions.clear()
     this.systemTurns = undefined
-    try { await Promise.all([dispatch?.stop(), turns?.stop()]) }
+    try { await Promise.all([dispatch?.stop(), channel?.stop(), turns?.stop()]) }
     catch { console.warn('[Admin] 定时执行机会归还未确认，等待原服务核实或到期。') }
-    finally { store?.close() }
+    finally { store?.close(); channelStore?.close() }
   }
 
   private async cancelSystemSchedule(plan: Schedule): Promise<void> {
@@ -9115,6 +9194,7 @@ export class AdminModule extends ModuleBase {
       await step(() => this.skillManager.scanWorkspaceSkills(this.workspaceDir))
       this.workspaceStartupSkillsPending = false
     }
+    this.startSystemChannelIntake()
     if (registerChannels) await step(() => this.channelManager.reRegisterInstances())
     await step(() => this.ensureBuiltinSchedules())
     await step(() => this.publishCurrentAgentConfigInvalidation())
@@ -10112,7 +10192,12 @@ export class AdminModule extends ModuleBase {
   private async handleDeleteChannelInstance(params: { instance_id: string }): Promise<{
     deleted: true
   }> {
+    const binding = this.systemChannelBindings.get(params.instance_id)
     await this.channelManager.deleteInstance(params.instance_id)
+    if (binding && this.systemChannelBindings.get(params.instance_id) === binding) {
+      this.systemChannelStore?.retire(binding.origin, binding.account)
+      this.systemChannelBindings.delete(params.instance_id)
+    }
     this.publishAdminEvent('admin.channel_instance_deleted', { instance_id: params.instance_id })
     return { deleted: true }
   }
@@ -10502,8 +10587,7 @@ export class AdminModule extends ModuleBase {
     id: string
   ): Promise<void> {
     try {
-      await this.channelManager.deleteInstance(id)
-      this.publishAdminEvent('admin.channel_instance_deleted', { instance_id: id })
+      await this.handleDeleteChannelInstance({ instance_id: id })
       res.writeHead(204)
       res.end()
     } catch (error) {

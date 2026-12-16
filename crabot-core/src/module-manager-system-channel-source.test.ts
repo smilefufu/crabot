@@ -121,3 +121,38 @@ it('preserves the registered voice path and rejects a later plugin path using it
   f.manager.rememberChannelStart(initial.module_id, changed, { runtimeChild: f.admin.child })
   expect(() => f.manager.systemChannelForStart(runtime, undefined, changed)).toThrow()
 })
+
+it('delivers ordinary authorization only to observers and preserves original system events from the current channel', async () => {
+  const f = fixture()
+  await f.register(f.admin.child)
+  const channel = f.attach(initial.module_id, 'channel', 20012, runtimeId)
+  const origin = { channel_id: initial.module_id, implementation_id: 'channel-telegram', runtime_id: runtimeId }
+  channel.state.systemChannel = { origin, definition: f.manager.systemChannels.get(channel.runtime) } as never
+  const agent = f.attach('crabot-agent', 'agent', 20013, 'original-agent')
+  const observer = f.attach('watcher', 'other', 20014, 'original-observer')
+  const event = (type: string, contentType: string) => ({
+    id: 'local-original', type, source: type === 'channel.message_received' ? origin.channel_id : 'admin-web',
+    payload: { channel_id: origin.channel_id, message: { session: { channel_id: origin.channel_id }, content: { type: contentType } } },
+    timestamp: new Date().toISOString(),
+  })
+  for (const id of ['admin-web', 'crabot-agent', 'watcher']) {
+    f.manager.subscriptions.push({ subscriber: id, eventTypes: ['channel.message_received', 'channel.message_authorized'] })
+  }
+  const publish = (input: ReturnType<typeof event>, child: unknown) => f.manager.dispatchRuntimeCall({
+    target: 19980, method: 'publish_event', source: input.source, params: { event: input },
+  }, undefined, child)
+  const authorized = event('channel.message_authorized', 'text')
+  await expect(publish(authorized, channel.child)).rejects.toHaveProperty('code', 'FORBIDDEN')
+  await expect(f.manager.dispatchRuntimeCall({ target: agent.runtime.port, method: 'on_event', source: 'admin-web',
+    params: { event: authorized } }, undefined, f.admin.child)).rejects.toHaveProperty('code', 'FORBIDDEN')
+  await publish(authorized, f.admin.child)
+  expect(agent.peer.call).not.toHaveBeenCalled()
+  expect(observer.peer.call).toHaveBeenCalledTimes(1)
+  const system = event('channel.message_received', 'system_event')
+  await expect(publish(system, f.admin.child)).rejects.toHaveProperty('code', 'FORBIDDEN')
+  await publish(system, channel.child)
+  expect(f.admin.peer.call).toHaveBeenCalledWith(expect.objectContaining({ method: 'on_event', params: { event: system } }), expect.any(Number))
+  await publish(event('channel.message_authorized', 'system_event'), f.admin.child)
+  expect(agent.peer.call).toHaveBeenCalledWith(expect.objectContaining({ method: 'on_event',
+    params: { event: expect.objectContaining({ type: 'channel.message_authorized' }) } }), expect.any(Number))
+})
