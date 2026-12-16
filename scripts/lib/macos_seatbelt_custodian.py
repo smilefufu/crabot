@@ -178,13 +178,13 @@ def serve(control, terminal_fd):
         unavailable()
     request = json.loads(receive_frame(control, 8192, time.monotonic() + 45))  # Original managed shell open window.
     keys = {"binding", "workspace", "private", "workspace_device", "workspace_inode", "receipt_device", "receipt_inode",
-            "source_sha256", "stdin_bytes", "cpu_seconds", "file_bytes", "file_descriptors", "timeout_ms", "pids", "memory_bytes"}
+            "source_sha256", "stdin_bytes", "cpu_seconds", "file_bytes", "file_descriptors", "timeout_ms", "pids", "memory_bytes", "nano_cpus"}
     if (type(request) is not dict or set(request) != keys
             or not all(isinstance(request[k], str) and re.fullmatch(r"[0-9a-f]{64}", request[k]) for k in ("binding", "source_sha256"))
             or any(not isinstance(request[k], str) or not re.fullmatch("[1-9][0-9]{0,19}", request[k])
                    for k in ("workspace_device", "workspace_inode", "receipt_device", "receipt_inode"))
             or type(request["stdin_bytes"]) is not int or not 1 <= request["stdin_bytes"] <= 65536
-            or any(type(request[k]) is not int or not 0 < request[k] <= 2**53-1 for k in ("pids", "memory_bytes"))
+            or any(type(request[k]) is not int or not 0 < request[k] <= 2**53-1 for k in ("pids", "memory_bytes", "nano_cpus"))
             or not pressure_permits_work()):
         unavailable()
     receipt = Receipt(terminal_fd, request)
@@ -202,7 +202,7 @@ def serve(control, terminal_fd):
         except (OSError, _resources["ResourceUnverified"]):
             resources = None
         def requires_stop():
-            return resources is None or resources.requires_stop(request["pids"], request["memory_bytes"])
+            return resources is None or resources.requires_stop(request["pids"], request["memory_bytes"], request["nano_cpus"])
         if requires_stop():
             # Record the actual original wait and root exit. No permission to hand off the source was sent.
             outcome, output_complete = run.stop(), False

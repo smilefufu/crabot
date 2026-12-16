@@ -49,7 +49,7 @@ class CustodianTest(unittest.TestCase):
         self.core.close()
         self.process.communicate(timeout=8)
 
-    def request(self, source, timeout_ms=6000, pids=8, memory_bytes=128 * 1024 * 1024):
+    def request(self, source, timeout_ms=6000, pids=8, memory_bytes=128 * 1024 * 1024, nano_cpus=1_000_000_000):
         work = self.work.stat()
         record = os.fstat(self.fd)
         request = {"binding": self.binding, "workspace": str(self.work), "private": str(self.private),
@@ -57,7 +57,7 @@ class CustodianTest(unittest.TestCase):
                    "receipt_device": str(record.st_dev), "receipt_inode": str(record.st_ino),
                    "source_sha256": hashlib.sha256(source).hexdigest(), "stdin_bytes": len(source),
                    "cpu_seconds": 3, "file_bytes": 524288, "file_descriptors": 96, "timeout_ms": timeout_ms,
-                   "pids": pids, "memory_bytes": memory_bytes}
+                   "pids": pids, "memory_bytes": memory_bytes, "nano_cpus": nano_cpus}
         return json.dumps(request).encode()
 
     def prepare(self, source):

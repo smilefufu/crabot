@@ -19,7 +19,7 @@ export interface MacSeatbeltShellAdmission {
   domainId: string
   binding: string
   receipt: { fd: number; identity: MacSeatbeltFileIdentity }
-  resources: ExecutionResourceCommitment['resources']
+  resources: ExecutionResourceCommitment['resources'] & { nano_cpus: number }
   limits: { cpu_seconds: number; file_bytes: number; file_descriptors: number; timeout_ms: number }
   assertCurrent(): Promise<void>
   confirmPrepared(prepared: MacSeatbeltPrepared): void
@@ -34,7 +34,7 @@ type ShellLedger = Pick<MacSeatbeltWorkLedger, 'requireWorkspace' | 'reserve' | 
 type ShellInstallation = {
   selected: { assertCurrent(): void }
   programs: MacSeatbeltShellAdmission['programs']
-  budget: { work: MacSeatbeltShellAdmission['resources'] & { nano_cpus: number }; shell: MacSeatbeltShellAdmission['limits'] }
+  budget: { work: MacSeatbeltShellAdmission['resources']; shell: MacSeatbeltShellAdmission['limits'] }
 }
 
 /** Only the original, already qualified installation can supply the existing ledger and work limits. */
@@ -55,7 +55,8 @@ export function createMacSeatbeltShellBackend(installed: ShellInstallation, ledg
       const committed = ledger.commit(reserved.commitment)
       const { original, receipt } = ledger.createReceipt(committed.commitment_id)
       return openMacSeatbeltShell({ programs, privateDirectory, workspace, domainId: original.domain_id, binding: original.binding,
-        receipt, resources: committed.resources, limits: budget.shell, async assertCurrent() { selected.assertCurrent() },
+        receipt, resources: { ...committed.resources, nano_cpus: budget.work.nano_cpus }, limits: budget.shell,
+        async assertCurrent() { selected.assertCurrent() },
         confirmPrepared(prepared) {
           const actual = readMacSeatbeltReceipt(privateDirectory, original.domain_id, original.binding, original.receipt, process.pid, true)
           if (!isDeepStrictEqual(actual.prepared, prepared) || actual.dispatched || actual.terminal) throw unavailable()
@@ -185,7 +186,7 @@ export async function openMacSeatbeltShell(admission: MacSeatbeltShellAdmission,
         source_sha256: request.source_sha256, stdin_bytes: request.stdin_bytes,
         cpu_seconds: admission.limits.cpu_seconds, file_bytes: admission.limits.file_bytes,
         file_descriptors: admission.limits.file_descriptors, timeout_ms: admission.limits.timeout_ms,
-        memory_bytes: admission.resources.memory_bytes, pids: admission.resources.pids }))), error => { if (error) fail() })
+        memory_bytes: admission.resources.memory_bytes, pids: admission.resources.pids, nano_cpus: admission.resources.nano_cpus }))), error => { if (error) fail() })
     })
     await verifyWork()
     const snapshot = read(true)

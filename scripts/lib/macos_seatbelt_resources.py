@@ -5,6 +5,7 @@ from functools import cache
 import os
 import struct
 import sys
+import time
 from typing import NamedTuple
 
 
@@ -61,6 +62,20 @@ def kernel_process(pid):
     return {"pid": pid, "parent": raw[4], "uid": raw[5], "started": f"{raw[-2]}:{raw[-1]}"}
 
 
+class MachTimebase(C.Structure):
+    _fields_ = [("numer", C.c_uint32), ("denom", C.c_uint32)]
+
+
+@cache
+def mach_timebase():
+    read = C.CDLL("/usr/lib/libSystem.B.dylib").mach_timebase_info
+    read.argtypes = [C.POINTER(MachTimebase)]
+    value = MachTimebase()
+    if read(C.byref(value)) or not value.numer or not value.denom:
+        unverified()
+    return value.numer, value.denom
+
+
 class DarwinWorkKernel:
     identify = staticmethod(kernel_process)
 
@@ -70,6 +85,11 @@ class DarwinWorkKernel:
             unverified()
         # The extra slot distinguishes a complete answer from a filled/truncated buffer.
         self.pids = (C.c_int * (maximum + 1))()
+
+    @staticmethod
+    def cpu_nanoseconds(ticks):
+        numer, denom = mach_timebase()
+        return ticks * numer // denom
 
     def children(self, pid):
         C.set_errno(0)
@@ -114,6 +134,7 @@ class OriginalWorkResources:
                 or kernel.identify(owner["pid"]) != owner):
             unverified()
         self.kernel, self.owner = kernel, owner.copy()
+        self.cpu_baseline = None
         self.known = {item["pid"]: item.copy() for item in (owner, root)}
 
     def _live(self, original):
@@ -129,7 +150,7 @@ class OriginalWorkResources:
             unverified()
         return True
 
-    def sample_known(self, stop_at=None):
+    def sample_known(self, stop_at=None, *, cpu_counters=None):
         kernel = self.kernel
         self._live(self.owner)
         pending = self.known.copy()
@@ -172,13 +193,42 @@ class OriginalWorkResources:
                     return KnownUsage(verified + 1, physical, cpu)
             if not self._live(original):
                 continue
+            if cpu_counters is not None:
+                cpu_counters[identity] = cpu
             usage = KnownUsage(usage.processes + 1, usage.physical_bytes + physical, usage.cpu_time + cpu)
             if stop_at is not None and usage.exceeds(*stop_at):
                 break
         return usage
 
-    def requires_stop(self, pids, memory_bytes):
+    def requires_stop(self, pids, memory_bytes, nano_cpus):
         try:
-            return self.sample_known((pids, memory_bytes)).exceeds(pids, memory_bytes)
+            started = time.monotonic_ns()
+            counters = {}
+            if self.sample_known((pids, memory_bytes), cpu_counters=counters).exceeds(pids, memory_bytes):
+                return True
+            finished = time.monotonic_ns()
+            if finished < started:
+                unverified()
+            if self.cpu_baseline is None:
+                self.kernel.cpu_nanoseconds(0)  # Verify the clock before the original source can be offered.
+                self.cpu_baseline = started, counters
+                return False
+            before, baseline = self.cpu_baseline
+            if started < before:
+                unverified()
+            # Start-to-finish bounds the time between both readings for every original member.
+            elapsed = finished - before
+            if elapsed < 250_000_000:
+                # Keep existing baselines and start counting newly seen members within this same interval.
+                self.cpu_baseline = before, {birth: baseline.get(birth, total) for birth, total in counters.items()}
+                return False
+            ticks = 0
+            for birth, total in counters.items():
+                change = total - baseline.get(birth, total)
+                if change < 0:
+                    unverified()
+                ticks += change
+            self.cpu_baseline = started, counters
+            return self.kernel.cpu_nanoseconds(ticks) * 1_000_000_000 > nano_cpus * elapsed
         except (OSError, ResourceUnverified):
             return True
