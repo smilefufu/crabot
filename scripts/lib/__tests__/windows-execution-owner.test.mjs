@@ -52,7 +52,7 @@ function fixture(overrides = {}, options = {}) {
     directory: 'C:\\Control', requireCurrent() { if (!current) throw new Error('owner changed') } }
   const owner = createWindowsMxcExecutionOwner({memory_bytes:10485760,pids:options.pids ?? 3,cpu_rate:1250},
     async reference => { assert.equal(reference, options.reference ?? 'bound work'); await options.beforeResolve?.(); return launch },
-    {native, digest: options.readOriginalFiles ? undefined : async (path, maximum, digestSignal) => {
+    {native, originals:options.originals, digest: options.readOriginalFiles ? undefined : async (path, maximum, digestSignal) => {
       await options.beforeDigest?.(path, digestSignal)
       return allowHash ? (path === launch.executable.path ? 'a' : 'b').repeat(64) : 'f'.repeat(64)
     }})
@@ -609,5 +609,43 @@ test('a declined empty Job reservation proves absence only after all original di
     assert.equal(creations, 0)
     assert.equal(pins > 0, releaseFails)
     if (!releaseFails) f.owner.close()
+  }
+})
+
+test('accounted Windows owner records creation before the original launcher and refuses an unrecorded dispatch', async () => {
+  for (const fail of [true, false]) {
+    const steps = [], reference = Object.freeze({})
+    const originals = {
+      markCreating(bound, budget) {
+        assert.equal(bound, reference)
+        assert.deepEqual(budget,{memory_bytes:10485760,pids:3,cpu_rate:1250})
+        steps.push('record')
+        if (fail) throw Error('original row could not be verified')
+        return Object.freeze({ work_id: 'bound' })
+      },
+      bindSuspended() { assert.fail('not started') },
+    }
+    const f = fixture({
+      ...transportPresent,
+      createPipeServer(address) { return address }, closePipeServer() {},
+      prepareWindowsMxcHandoff() { steps.push('create') },
+    }, { reference, originals })
+    f.launch.launcher = file('C:\\Installed\\bin\\crabot.exe','b')
+    await assert.rejects(f.owner.prepare(reference,signal))
+    assert.deepEqual(steps,[])
+    if (fail) {
+      let owned
+      await assert.rejects(f.owner.prepareStdio(reference,signal), error => {
+        owned = error.work
+        return error.code === 'OUTCOME_UNKNOWN'
+      })
+      assert.deepEqual(steps,['record'])
+      f.phase('stopped');owned.close()
+    } else {
+      const owned = await f.owner.prepareStdio(reference,signal)
+      assert.deepEqual(steps,['record','create'])
+      owned.cancel();f.phase('stopped');owned.close()
+    }
+    f.owner.close()
   }
 })

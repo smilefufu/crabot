@@ -78,3 +78,36 @@ test('long business reads and writes use Windows I/O completions and leave the s
   await new Promise((resolve,reject)=>channel.stdin.write('one',error=>error?reject(error):resolve()))
   assert.equal(completed,true)
 })
+
+test('a witnessed work cannot receive the grant before its own observation is durable and its authority is checked again', async t => {
+  for (const outcome of ['durable', 'write failed', 'cancelled', 'authority changed']) {
+    const f = await fixture(t)
+    const controller = new AbortController()
+    let authorised = true
+    const waiting = Promise.withResolvers()
+    const entered = Promise.withResolvers()
+    const current = () => { if (!authorised) throw Error('old authority') }
+    const start = f.receiver.accept(f.work, launch, current, controller.signal, async (work, signal) => {
+      assert.equal(work, f.work)
+      assert.equal(signal.aborted, false)
+      assert.ok(f.log.includes('bind'))
+      entered.resolve('observer waiting')
+      await waiting.promise
+      if (outcome === 'write failed') throw Error('original receipt write failed')
+    })
+    const point = await Promise.race([entered.promise, start.then(() => 'premature grant')])
+    assert.equal(point, 'observer waiting')
+    assert.ok(!f.log.includes('grant'))
+    if (outcome === 'cancelled') controller.abort(Error('cancelled original'))
+    if (outcome === 'authority changed') authorised = false
+    waiting.resolve()
+    if (outcome === 'durable') {
+      const channel = await start
+      assert.ok(channel.stdin.writable)
+      assert.equal(f.log.filter(x => x === 'grant').length, 1)
+    } else {
+      await assert.rejects(start, /write failed|cancelled original|old authority/)
+      assert.ok(!f.log.includes('grant'))
+    }
+  }
+})

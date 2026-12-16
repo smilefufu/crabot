@@ -19,9 +19,9 @@ const signal = () => new AbortController().signal
 const check = () => { }
 const unchangedProof = () => Object.freeze({ state: 'not_created' })
 const mx = { pid: 71, parent: 33, started: '130000000000111111', owner: common.owner, executable: 'C:\\Crabot\\wxc-exec.exe' }
-const observerId = { pid: 72, started: '130000000000111122', result_id: '21:' + '4'.repeat(32) }
+const observerId = { pid: 72, started: '130000000000111122', owner: common.owner, result_id: '21:' + '5'.repeat(32) }
 const stop = () => Object.freeze({ state: 'stopped', active_processes: 0, process: mx, exit_code: 9 })
-function fixture(t) {
+function fixture(t, observation = {}) {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'cq-win-original-account-')), file = path.join(d, 'work.sqlite')
   fs.writeFileSync(file, '', { flag: 'wx' })
   const opened = [], env = { binding: { ...common }, boot: randomUUID(), core: randomUUID(), holder: true, seen: null, calls: 0, closed: 0 }
@@ -34,6 +34,7 @@ function fixture(t) {
       file, fresh, binding: { ...env.binding }, assertCurrent() { if (!env.holder) throw Error('lost writer') }, close() { env.closed++ }
     }, { boot_id: env.boot, core_id: env.core, core: { pid: 4, started: '130000000000000001' }, budget: limit, per_work: amount },
       {
+        ...observation,
         confirm(row) {
           env.calls++
           return env.seen?.identity === row.work_id ? { work_id: row.work_id, boot_id: row.boot_id, ...env.seen.result } : undefined
@@ -232,4 +233,70 @@ test('published-file verification refuses an empty original and never consumes a
   assert.equal(fs.statSync(f.file).size, 0)
   assert.deepEqual(api.prepareWindowsWorkOriginals(f.subject, { state: 'resume', record: saved }, f.native), saved)
   assert.deepEqual(api.prepareWindowsWorkOriginals(f.subject, { state: 'verify', record: saved }, f.native), saved)
+})
+
+test('only the exact charged reference can start its own bounded observer slot and bind an ordinary distinct witness', async t => {
+  const { open, env } = fixture(t)
+  const records = open(true), first = createRef(), second = createRef()
+  await records.bind(first, signal(), check)
+  await records.bind(second, signal(), check)
+  assert.throws(() => records.markCreating(Object.freeze({ ...first })))
+  const a = records.markCreating(first), b = records.markCreating(second)
+  assert.ok(Object.isFrozen(a) && Object.isFrozen(a.resources))
+  assert.notEqual(a.work_id, b.work_id)
+  assert.deepEqual([a.slot, b.slot], [0, 1])
+  assert.equal(a.boot_id, env.boot)
+  assert.deepEqual(a.resources, amount)
+  assert.throws(() => records.markCreating(first))
+  const matching = { ...observerId, owner: common.owner, result_id: '21:' + '5'.repeat(32) }
+  for (const invalid of [
+    { ...matching, owner: 'S-1-5-21-1-2-3-1002' },
+    { ...matching, pid: mx.pid },
+    { ...matching, result_id: common.file_id },
+  ]) {
+    assert.throws(() => records.markObserved(first, mx, invalid))
+  }
+  const result = records.markObserved(first, mx, matching)
+  assert.equal(result.work_id, a.work_id)
+  assert.deepEqual(records.usage(), limit)
+})
+
+test('a funded creation ticket admits one original observer, and cannot be reused across a sibling or after an uncertain bind', async t => {
+  const business = {cpu_rate:400,memory_bytes:39000,pids:3}
+  const witness = {cpu_rate:100,memory_bytes:1000,pids:1}
+  const job = Object.freeze({})
+  const entered=Promise.withResolvers(),resume=Promise.withResolvers()
+  const {open} = fixture(t, {budget:witness, async bind(request) {
+    assert.equal(request.work,job)
+    assert.equal(request.ticket.slot,0)
+    assert.equal(request.ticket.resources.pids,4)
+    entered.resolve()
+    await resume.promise
+    return { mxc:mx, observer:observerId }
+  }})
+  const originals=open(true),a=createRef(),b=createRef()
+  await originals.bind(a,signal(),check);await originals.bind(b,signal(),check)
+  assert.throws(()=>originals.markCreating(a,{...business,pids:4}))
+  const ticket=originals.markCreating(a,business), other=originals.markCreating(b,business)
+  await assert.rejects(originals.bindSuspended(b,ticket,job,signal()))
+  const bind=originals.bindSuspended(a,ticket,job,signal())
+  await entered.promise
+  await assert.rejects(originals.bindSuspended(a,ticket,job,signal()))
+  await assert.rejects(originals.bindSuspended(a,other,job,signal()))
+  resume.resolve()
+  assert.equal(await bind,true)
+  await assert.rejects(originals.bindSuspended(a,ticket,job,signal()))
+  assert.deepEqual(originals.usage(),limit)
+})
+
+test('an observation alone cannot credit an active Core before its ordinary work handle is closed', async t => {
+  const {open,env}=fixture(t), originals=open(true),ref=createRef()
+  await originals.bind(ref,signal(),check)
+  originals.markCreating(ref)
+  const row=originals.markObserved(ref,mx,observerId)
+  env.seen={identity:row.work_id,result:{mxc_pid:mx.pid,mxc_started:mx.started,exit_code:9,active_processes:0,
+    observer_pid:observerId.pid,observer_started:observerId.started,observer_exited:true,result_id:observerId.result_id}}
+  assert.deepEqual(await originals.recover(check),{released:0,held:1})
+  assert.equal(await originals.reconcileOriginal(ref,check),false)
+  assert.equal(await originals.settleOriginal(ref,stop()),true)
 })

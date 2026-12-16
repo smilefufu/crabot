@@ -80,7 +80,7 @@ function createWindowsMxcStreams(native) {
     } })
   }
 
-  async function accept(work, launcher, check, signal) {
+  async function accept(work, launcher, check, signal, bindObserver) {
     if (accepting || closed) throw Error('Windows MXC handoff already used')
     accepting = true
     const bound = AbortSignal.any([signal, AbortSignal.timeout(5000)])
@@ -91,6 +91,11 @@ function createWindowsMxcStreams(native) {
       const identity = await readIdentity(output, bound)
       bound.throwIfAborted(); native.bindWindowsMxcHandoff(work, identity)
       await check(bound); bound.throwIfAborted()
+      if (bindObserver) {
+        await bindObserver(work, bound)
+        bound.throwIfAborted()
+        await check(bound); bound.throwIfAborted()
+      }
       native.verifyWindowsMxcHandoff(work)
       await native.writePipe(input, Buffer.from('A'))
       while (!native.windowsMxcLauncherExited(work)) await delay(10, undefined, { signal: bound })

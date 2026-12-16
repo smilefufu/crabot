@@ -27,12 +27,17 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
   const native = dependencies.native ?? require('./process-identity.cjs')
   const checksum = dependencies.digest ?? digest
   if (native.isWindowsExecutionStandardUser() !== true) throw new Error('Windows MXC execution requires an interactive standard user')
+  const originals = dependencies.originals
+  if (originals !== undefined && (typeof originals?.markCreating !== 'function' || typeof originals.bindSuspended !== 'function'))
+    throw new Error('Windows original work accounting is unavailable')
   const { memory_bytes, pids, cpu_rate } = budget
+  const businessLimit = Object.freeze({ memory_bytes, pids, cpu_rate })
   const scope = native.createWindowsExecutionScope(memory_bytes, pids, cpu_rate)
   const retained = new Set()
   const failures = new WeakMap()
   let closed = false
   async function prepare(reference, signal, stdio) {
+    if (originals && !stdio) throw new Error('Windows accounted work requires its original MXC handoff')
     const tracked = stdio && reference !== null && typeof reference === 'object'
     if (tracked) failures.delete(reference)
     const slot = { work: null, nativePending: false, failure: undefined }
@@ -92,7 +97,7 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
       slot.nativePending = false
       throw error
     }
-    let attempted = false, kernelClosed = false, pipes
+    let attempted = false, kernelClosed = false, pipes, ticket
     const retirement = new AbortController()
     const interruptChecks = () => {
       if (!retirement.signal.aborted) retirement.abort(new Error('Windows work authorization has changed'))
@@ -120,7 +125,13 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
           await assertAuthorized(checking)
           const peer = stdio ? owned.observe().process : null
           native.resumeWindowsExecutionWork(original)
-          if (stdio) return await pipes.accept(original, peer, assertAuthorized, checking)
+          if (stdio) {
+            const bindObserver = originals && (async (work, bound) => {
+              if (await originals.bindSuspended(reference, ticket, work, bound) !== true)
+                throw new Error('Windows original observer has not been recorded')
+            })
+            return await pipes.accept(original, peer, assertAuthorized, checking, bindObserver)
+          }
         } catch (error) {
           if (!kernelClosed) owned.cancel()
           throw error
@@ -148,6 +159,12 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
     try {
       if (stdio) {
         pipes = createWindowsMxcStreams(native)
+        if (originals) {
+          await assertAuthorized(signal)
+          signal.throwIfAborted()
+          ticket = originals.markCreating(reference, businessLimit)
+          if (!ticket || typeof ticket !== 'object' || !Object.isFrozen(ticket)) throw new Error('Windows work creation record is unavailable')
+        }
         native.prepareWindowsMxcHandoff(original, launcher, pipes.names, directory, image)
       } else native.prepareWindowsExecutionWork(original, image, ['--config', policy], directory, [policy])
     } catch (cause) {

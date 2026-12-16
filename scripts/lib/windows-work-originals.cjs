@@ -185,7 +185,7 @@ function acquireJournal(selection, expected, prepare, native) {
           && native.isOwnerOnlyFile(candidate) === true)
       }
     } finally { entries.closeSync() }
-    return Object.freeze({ file, binding: identity, fresh: !!prepare && first.bytes === 0, assertCurrent, close })
+    return Object.freeze({ file, nativeJournal: handle, binding: identity, fresh: !!prepare && first.bytes === 0, assertCurrent, close })
   } catch (error) {
     close()
     throw error
@@ -223,6 +223,7 @@ class WindowsWorkOriginals {
   #closed = false
   #references = new WeakMap()
   #uncharged = new WeakSet()
+  #tickets = new WeakMap()
   constructor(lease, runtime, observer) {
     this.#lease = lease
     try {
@@ -298,16 +299,35 @@ class WindowsWorkOriginals {
       throw error
     }
   }
-  markCreating(ref) {
-    this.#update(rows => {
+  markCreating(ref, businessLimit) {
+    const ticket = this.#update(rows => {
       const row = this.#find(ref, rows)
       requireOriginal(row.phase === 'reserved')
+      if (businessLimit !== undefined) {
+        const business = vector(businessLimit), observation = vector(this.#observer.budget)
+        requireOriginal(typeof this.#observer.bind === 'function' && resourceNames.every(k => business[k] <= row.resources[k] - observation[k]))
+      }
       row.phase = 'creating'
+      return Object.freeze({ work_id: row.work_id, boot_id: row.boot_id, slot: rows.indexOf(row), resources: Object.freeze({ ...row.resources }) })
     })
+    if (businessLimit !== undefined) this.#tickets.set(ref, ticket)
+    return ticket
+  }
+  async bindSuspended(ref, ticket, work, signal) {
+    signal.throwIfAborted()
+    requireOriginal(ticket && this.#tickets.get(ref) === ticket)
+    const rows = this.#rows(), row = this.#find(ref, rows)
+    requireOriginal(row.phase === 'creating' && row.work_id === ticket.work_id && rows[ticket.slot] === row)
+    // An interrupted bind may already have created the observer. Never start a second one.
+    this.#tickets.delete(ref)
+    const result = await this.#observer.bind({ work, ticket, journal: this.#lease.nativeJournal, signal })
+    this.markObserved(ref, result.mxc, result.observer)
+    return true
   }
   markObserved(ref, mxc, observer) {
     const process = processId(mxc), witness = { ...processId(observer), result_id: observer.result_id }
-    requireOriginal(mxc.owner === this.#selected.owner && fileId.test(witness.result_id))
+    requireOriginal(mxc.owner === this.#selected.owner && observer.owner === this.#selected.owner && process.pid !== witness.pid
+      && fileId.test(witness.result_id) && !['parent_id', 'directory_id', 'file_id', 'data_id'].some(k => this.#selected[k] === witness.result_id))
     return this.#update(rows => {
       const row = this.#find(ref, rows)
       requireOriginal(row.phase === 'creating')
@@ -324,6 +344,11 @@ class WindowsWorkOriginals {
       return true
     })
   }
+  async #readExit(row) {
+    const slot = this.#rows().findIndex(current => current.work_id === row.work_id)
+    requireOriginal(slot >= 0)
+    return this.#observer.confirm(structuredClone(row), this.#lease.nativeJournal, slot)
+  }
   async settleOriginal(ref, proof) {
     try {
       if (this.#uncharged.has(ref) && proof?.state === 'not_created') return true
@@ -332,19 +357,21 @@ class WindowsWorkOriginals {
       if (proof?.state === 'not_created') return row.phase === 'reserved' && this.#settle(row)
       if (row.phase !== 'observing' || proof?.state !== 'stopped' || proof.active_processes !== 0 || proof.process?.owner !== this.#selected.owner
         || !isDeepStrictEqual(processId(proof.process), row.mxc)) return false
-      const outcome = await this.#observer.confirm(structuredClone(row))
+      const outcome = await this.#readExit(row)
       if (!matchesRecordedExit(row, outcome) || outcome.exit_code !== proof.exit_code) return false
       return this.#settle(row, outcome)
     } catch { return false }
   }
   async #reconcile(row, current) {
     if (row.phase === 'settled') return true
-    if (row.phase === 'reserved' && row.core_id !== this.#runtime.core_id) {
+    // The current owner must close its actual work handle through the ordinary stop path.
+    if (row.core_id === this.#runtime.core_id) return false
+    if (row.phase === 'reserved') {
       current()
       return this.#settle(row)
     }
     if (row.phase !== 'observing') return false
-    const proof = await this.#observer.confirm(structuredClone(row))
+    const proof = await this.#readExit(row)
     current()
     return matchesRecordedExit(row, proof) && this.#settle(row, proof)
   }
