@@ -58,10 +58,27 @@ test('protected Windows work reads back aggregate limits before both Node and a 
   await until(()=>native.observeWindowsExecutionWork(work).state==='stopped')
   assert.equal(native.observeWindowsExecutionWork(work).exit_code,0)
   assert.equal(await readFile(marker,'utf8'),digest)
-  const compare=prepare(join(process.env.SystemRoot,'System32','fc.exe'),['/b',reference,marker],[reference,marker])
+  const different=join(directory,'different.txt'), report=join(directory,'comparisons.json')
+  await writeFile(different,'X'+digest.slice(1))
+  const binary=join(process.env.SystemRoot,'System32','fc.exe')
+  const compareFiles=`
+    const { spawnSync } = require('node:child_process')
+    const [binary, reference, copy, different, report] = process.argv.slice(1)
+    const results = [copy, different].map(file => {
+      const { status, signal, error } = spawnSync(binary, ['/b', reference, file], {
+        windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], timeout: 5000,
+      })
+      return [status, signal, error?.code ?? null]
+    })
+    require('node:fs').writeFileSync(report, JSON.stringify(results))
+  `
+  const compare=prepare(process.execPath,['-e',compareFiles,binary,reference,marker,different,report],
+    [binary,reference,marker,different])
   native.resumeWindowsExecutionWork(compare)
   await until(()=>native.observeWindowsExecutionWork(compare).state==='stopped')
-  assert.equal(native.observeWindowsExecutionWork(compare).exit_code,0)
+  const stopped=native.observeWindowsExecutionWork(compare)
+  assert.deepEqual([stopped.exit_code,stopped.active_processes,stopped.instance_active_processes],[0,0,0])
+  assert.deepEqual(JSON.parse(await readFile(report,'utf8')),[[0,null,null],[1,null,null]])
 })
 
 test('protected Windows work keeps a detached descendant and cancels only the original workload',windows,async t=>{
