@@ -56,9 +56,16 @@ async function runChannelHostChild(
   ) => void,
   timeoutMs = 3000,
   onRpcReply?: (msg: { kind: string; id: string; value?: unknown; error?: unknown }) => void,
+  systemPlugin?: 'v1' | 'legacy',
 ): Promise<{ code: number | null; signal: NodeJS.Signals | null; stderr: string }> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'crabot-channel-host-'))
-  const pluginPath = path.join(dir, 'plugin.cjs')
+  const pluginPath = path.join(dir, systemPlugin ? 'dist/main.js' : 'plugin.cjs')
+  if (systemPlugin) {
+    await fs.mkdir(path.dirname(pluginPath))
+    await fs.writeFile(path.join(dir, 'package.json'), JSON.stringify({
+      main: 'dist/main.js', ...(systemPlugin === 'v1' ? { crabot: { system_channel_intake: 1 } } : {}),
+    }))
+  }
   await fs.writeFile(pluginPath, pluginCode, 'utf8')
   const child = spawn(process.execPath, [path.resolve('dist/channel-host.js')], {
     env: {
@@ -66,6 +73,7 @@ async function runChannelHostChild(
       CRABOT_RPC_TRANSPORT: 'ipc',
       Crabot_PORT: '21099',
       CRABOT_CHANNEL_PLUGIN_PATH: pluginPath,
+      ...(systemPlugin ? { CRABOT_SYSTEM_CHANNEL_INTAKE: '1' } : {}),
     },
     stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
     serialization: 'advanced',
@@ -114,6 +122,48 @@ async function runChannelHostChild(
     await fs.rm(dir, { recursive: true, force: true })
   }
 }
+
+describe('registered Linux system Channel intake', () => {
+  const plugin = `
+    exports.createConfig = () => ({module_id:'tg-fixture',module_type:'channel',version:'1',protocol_version:'1'});
+    exports.apply = () => {throw Error('legacy consumption');};
+    exports.applySystemChannel = async (ctx, conf, intake) => {
+      console.error('platform started'); await intake.open({platform_account_id:'qa-account'});
+      console.error('platform consuming'); ctx.crabotChannels.set(conf.module_id,{ methods:{},getHealthDetails:async()=>({}) });
+    };
+  `
+  it('blocks an old package before loading any top-level platform code', async () => {
+    const result = await runChannelHostChild('throw Error("legacy plugin executed")', undefined, 3000, undefined, 'legacy')
+    expect(result.code).toBe(1)
+    expect(result.stderr).toContain('升级')
+    expect(result.stderr).not.toContain('legacy plugin executed')
+  })
+  it('a rejected registration prevents the selected plugin from starting the platform', async () => {
+    const result = await runChannelHostChild(plugin, ({call}, fail) => {
+      expect(call.method).toBe('register')
+      fail({code:'SERVICE_UNAVAILABLE',message:'register rejected'})
+    }, 3000, undefined, 'v1')
+    expect(result.code).toBe(1)
+    expect(result.stderr).toContain('register rejected')
+    expect(result.stderr).not.toMatch(/platform started|legacy consumption/)
+  })
+  it.each([false, true])('only consumes upon original Admin readiness (%s)', async ready => {
+    const order: string[] = []
+    const result = await runChannelHostChild(plugin, ({call}, _fail, rpc) => {
+      order.push(call.method)
+      if (call.method === 'register') rpc.replyResult({registered:true})
+      if (call.method === 'system_channel_intake') {
+        rpc.replyResult(ready ? {state:'ready'} : {subscriber_count:1})
+        if (ready) setTimeout(() => rpc.callMethod('close','shutdown'), 20)
+      }
+    }, 3000, undefined, 'v1')
+    expect(order).toEqual(['register','system_channel_intake'])
+    expect(result.code).toBe(ready ? 0 : 1)
+    expect(result.stderr).toContain('platform started')
+    expect(result.stderr.includes('platform consuming')).toBe(ready)
+    expect(result.stderr).not.toContain('legacy consumption')
+  })
+})
 
 describe('CordisChannelHost startup failure process exit', () => {
   it('exits with code 1 instead of hanging on IPC when plugin startup fails', async () => {

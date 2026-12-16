@@ -65,6 +65,7 @@ export interface TgMediaFile {
 
 export interface TgMessage {
   message_id: number
+  message_thread_id?: number
   from?: TgUser
   chat: TgChat
   date: number
