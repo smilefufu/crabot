@@ -36,6 +36,43 @@ function takeWork(ledger: ExecutionResourceLedger, n: number, slot = 20, sequenc
 }
 
 describe('platform pool accounting and original leases', () => {
+  it.each(['memory_bytes', 'pids'] as const)('keeps one work available when another Core would exhaust %s', field => {
+    const { ledger, changes } = fixture()
+    const exact = vector(3712, 748) // fixed pool, two control increments and one work
+    ledger.setCapacity({ ...exact, [field]: exact[field] - 1 })
+    takeControl(ledger, 0)
+    const before = ledger.snapshot()
+    expect(ledger.reserveControlSlot(id(11), control(1))).toEqual({ status: 'capacity_wait', scope: 'platform' })
+    expect(ledger.snapshot()).toEqual(before)
+    expect(changes).toHaveLength(1)
+
+    const work = takeWork(ledger, 0)
+    ledger.commit(work.commitment)
+    ledger.setCapacity(exact)
+    const second = takeControl(ledger, 1, 11)
+    expect(ledger.used()).toEqual(exact)
+    ledger.releaseWorkSlot(work.lease, 'stopped')
+    expect(takeWork(ledger, 1).lease.uid).toBe(second.uid)
+  })
+
+  it.each(['unknown', 'prior boot'] as const)('does not count %s work as usable or return its budget early', state => {
+    const { ledger } = fixture()
+    ledger.setCapacity(vector(3712, 748))
+    takeControl(ledger, 0)
+    const call = takeWork(ledger, 0)
+    ledger.commit(call.commitment)
+    if (state === 'unknown') ledger.markUnknown(call.commitment)
+    const held = ledger.snapshot()
+    const claim = control(1)
+    if (state === 'prior boot') claim.boot_id = id(4)
+    expect(ledger.reserveControlSlot(id(11), claim)).toEqual({ status: 'capacity_wait', scope: 'platform' })
+    expect(ledger.snapshot()).toEqual(held)
+    ledger.releaseWorkSlot(call.lease, 'stopped')
+    expect(ledger.reserveControlSlot(id(11), claim).status).toBe('reserved')
+    expect(ledger.reserveWorkSlot(id(20), { ...work(1), boot_id: claim.boot_id }).status).toBe('reserved')
+    expect(ledger.used()).toEqual(vector(3712, 748))
+  })
+
   it('charges 200 registrations no active peak, B once globally, and each occupied B+C to its owner', () => {
     const { ledger } = fixture()
     expect(ledger.used()).toEqual(vector(512, 20)); expect(ledger.used('i199')).toEqual(vector(0, 0))

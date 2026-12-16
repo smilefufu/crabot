@@ -163,22 +163,16 @@ describe.skipIf(!process.getuid)('first fixed pool preparation, actual bounded S
     { tier: '5 GiB', memory_bytes: 5120 * mib, pids: 1024, controls: 3 },
     { tier: '7 GiB', memory_bytes: 7168 * mib, pids: 1280, controls: 4 },
     { tier: '200 online and one full work', memory_bytes: 222_969_200_640, pids: 51_826, controls: 200 },
-    { tier: 'one byte short', memory_bytes: 222_969_200_639, pids: 51_826, controls: null },
-    { tier: 'one task short', memory_bytes: 222_969_200_640, pids: 51_825, controls: null },
+    { tier: 'one byte short of 200 online', memory_bytes: 222_969_200_639, pids: 51_826, controls: 200 },
+    { tier: 'one task short of 200 online', memory_bytes: 222_969_200_640, pids: 51_825, controls: 200 },
   ])('checks the $tier release at the first system pool preparation', async ({ memory_bytes, pids, controls }) => {
     const f = fixture({ memory_bytes, pids })
     const nativeBoundary = new Error('stop before the first native slot')
     f.driver.assertFresh.mockRejectedValueOnce(nativeBoundary)
-    if (controls === null) {
-      await expect(f.run()).rejects.toMatchObject({ code: 'CRABOT_EXECUTION_PROFILE_UNVERIFIED' })
-      expect(fs.existsSync(f.file)).toBe(false)
-      expect(f.driver.assertFresh).not.toHaveBeenCalled()
-    } else {
-      await expect(f.run()).rejects.toBe(nativeBoundary)
-      const slots = f.journal().read()!.slots
-      expect(slots.filter(row => row.slot.baseline.kind === 'control')).toHaveLength(controls)
-      expect(slots.filter(row => row.slot.baseline.kind === 'work')).toHaveLength(controls + 1)
-    }
+    await expect(f.run()).rejects.toBe(nativeBoundary)
+    const slots = f.journal().read()!.slots
+    expect(slots.filter(row => row.slot.baseline.kind === 'control')).toHaveLength(controls)
+    expect(slots.filter(row => row.slot.baseline.kind === 'work')).toHaveLength(controls + 1)
     expect(f.db().list('pool_baseline')).toEqual([])
     expect(f.db().list('pool_lease')).toEqual([])
     expect(f.driver.create).not.toHaveBeenCalled()

@@ -101,17 +101,6 @@ export async function prepareInstalledExecutionSlotPools(journal: ExecutionSlotP
     const operation_id=randomUUID(),slots=installedExecutionSlotPoolPlan(profile,operation_id)
     record={version:1,operation_id,binding:{...binding},phase:'preparing',slots:slots.map(slot=>({slot,phase:'reserved',identity:null}))}
     originalCatalog(store,record)
-    const controls = slots.filter(slot => slot.baseline.kind === 'control').length
-    if (controls === 200) {
-      for (const field of ['memory_bytes', 'pids'] as const) {
-        const required = BigInt(controls) * BigInt(profile.core_budget[field])
-          + BigInt(slots.length - controls) * BigInt(profile.work_baseline[field])
-          + BigInt(profile.workload.work[field]) + BigInt(profile.workload.auxiliary[field])
-        if (required > BigInt(profile.capacity[field])) {
-          throw Object.assign(new Error('发行容量不足以同时容纳 200 个常驻实例和一份完整工作。'), { code: 'CRABOT_EXECUTION_PROFILE_UNVERIFIED' })
-        }
-      }
-    }
     journal.write(record)
   }
   if (!isDeepStrictEqual(record.binding,binding)) return invalid()

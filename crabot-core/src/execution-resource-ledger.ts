@@ -446,7 +446,23 @@ export class ExecutionResourceLedger {
     const amount = { memory_bytes: baseline.resources.memory_bytes + baseline.commitment_resources.memory_bytes,
       pids: baseline.resources.pids + baseline.commitment_resources.pids }
     if (!Object.values(amount).every(Number.isSafeInteger) || !fits(amount, available(limit, this.used(instance)))) return 'instance'
-    if (!fits(baseline.commitment_resources, available(this.capacity, this.used()))) return 'platform'
+    const remaining = available(this.capacity, this.used())
+    if (!fits(baseline.commitment_resources, remaining)) return 'platform'
+    if (lease.kind === 'control' && !this.hasWorkCapacity(lease.boot_id, available(remaining, baseline.commitment_resources))) return 'platform'
+  }
+
+  // A live work reservation already carries its full cost. Uncertain or earlier-boot leases only consume capacity.
+  private hasWorkCapacity(boot: string, afterControl: ExecutionResourceVector): boolean {
+    const occupied = new Set<string>()
+    for (const lease of this.leases.values()) {
+      if (lease.kind !== 'work') continue
+      const state = this.commitments.get(lease.commitment_id)?.state
+      if (lease.boot_id === boot && (state === 'reserved' || state === 'committed')) return true
+      occupied.add(lease.baseline_id)
+    }
+    const slots = [...this.poolBaselines.values()].filter(slot => slot.kind === 'work')
+    // Standalone control ledgers have no work pool. Linux system requires K + 1 work slots at composition.
+    return slots.length === 0 || slots.some(slot => !occupied.has(slot.baseline_id) && fits(slot.commitment_resources, afterControl))
   }
 
   private requirePoolLease(reference: ExecutionResourcePoolLease, kind: 'control' | 'work'): ExecutionResourcePoolLease | null {
