@@ -91,6 +91,32 @@ darwin('holds funds in the same boot, on a changed work reference, missing proof
   expect(f.charges()).toHaveLength(1)
 })
 
+darwin('holds new work before any debit or publication while host memory pressure is high or unknown', () => {
+  const f = fixture(), sysctl = childProcess.execFileSync
+  let level = '2\n'
+  const reading = vi.spyOn(childProcess, 'execFileSync').mockImplementation((...args: Parameters<typeof sysctl>) => {
+    if (args[0] === '/usr/sbin/sysctl' && JSON.stringify(args[1]) === '["-n","kern.memorystatus_vm_pressure_level"]') {
+      if (level === 'failed') throw Error('unreadable')
+      return level
+    }
+    return (sysctl as (...values: any[]) => any)(...args)
+  })
+  const id = randomUUID(), offer = () => f.initial.reserve(id, { memory_bytes: 1024, pids: 2 })
+  const ledger = path.join(f.directory, 'resource-commitments.json'), bindings = path.join(f.directory, 'native-work-bindings.json')
+  const before = [ledger, bindings].map(file => fs.lstatSync(file, { bigint: true }).ino)
+  try {
+    for (level of ['2\n', '4\n']) expect(offer()).toEqual({ status: 'capacity_wait', scope: 'platform' })
+    for (level of ['0\n', '8\n', '1 2\n', 'failed']) expect(offer).toThrow()
+    expect(f.charges()).toEqual([])
+    expect([ledger, bindings].map(file => fs.lstatSync(file, { bigint: true }).ino)).toEqual(before)
+    level = '1\n'
+    expect(offer().status).toBe('reserved')
+    level = '2\n'
+    expect(f.initial.reserve(randomUUID(), { memory_bytes: 1024, pids: 2 }).status).toBe('capacity_wait')
+    expect(f.charges()).toHaveLength(1)
+  } finally { reading.mockRestore() }
+})
+
 darwin('checks the same real installation, account, APFS files and commitment across two Core generations before refunding once', () => {
   const f = fixture()
   // Only the earlier boot UUID is controlled. The new Core reads the current boot and all file and machine identities from Darwin.

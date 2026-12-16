@@ -57,9 +57,12 @@ function decode(rows: WorkSlot[]): WorkSlot[] {
   }
   return rows
 }
+function kernelValue(key: 'kern.bootsessionuuid' | 'kern.memorystatus_vm_pressure_level'): string {
+  return childProcess.execFileSync('/usr/sbin/sysctl', ['-n', key],
+    { env: { PATH: '/usr/bin:/bin', LANG: 'C' }, encoding: 'utf8', timeout: 1000, maxBuffer: 256 }).trim()
+}
 function currentBoot(): string {
-  const id = childProcess.execFileSync('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'],
-    { env: { PATH: '/usr/bin:/bin', LANG: 'C' }, encoding: 'utf8', timeout: 1000, maxBuffer: 256 }).trim().toLowerCase()
+  const id = kernelValue('kern.bootsessionuuid').toLowerCase()
   return uuid(id) ? id : fail()
 }
 function native(): { lockMacOriginalWriter(fd: number): boolean; macOriginalMachineBinding(salt: string): string
@@ -162,6 +165,9 @@ export class MacSeatbeltWorkLedger {
     }
     if (charges.size) fail()
     if (slots.length >= this.slotLimit) return { status: 'capacity_wait' as const, scope: 'instance' as const }
+    const pressure = kernelValue('kern.memorystatus_vm_pressure_level')
+    if (pressure === '2' || pressure === '4') return { status: 'capacity_wait' as const, scope: 'platform' as const }
+    if (pressure !== '1') return fail()
     return this.account.reserve({ instance_id: this.instanceId, runtime_id: this.selected.runtimeId }, executionId, amount)
   }
   commit(ref: ExecutionResourceCommitment) {
