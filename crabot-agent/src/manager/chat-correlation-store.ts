@@ -15,7 +15,9 @@
  * 纪律：assertion/JWT/credential/Authorization/setup bytes 一律不写入任何 journal。
  */
 
-import { promises as fs } from 'fs'
+import { constants, promises as fs } from 'fs'
+import { sha256CanonicalJson } from 'crabot-shared/dist/canonical-json.js'
+import type { SystemAdminChatIntakeParams, SystemAdminChatIntakeResult, SystemAdminChatTurn } from 'crabot-shared/dist/system-admin-chat-intake.js'
 import { join, dirname } from 'path'
 import { createHash, randomUUID } from 'crypto'
 import { encodeSegment, decodeSegment } from '../workers/harness/ledger-store.js'
@@ -24,6 +26,7 @@ import type { ChannelMessage } from '../types.js'
 
 export interface AdminChatWakeRecord {
   readonly kind: 'admin_chat_wake'
+  readonly append_to?: SystemAdminChatTurn
   readonly request_id: string
   readonly manager_key: ManagerKey
   /** canonical inbound fingerprint（原文 ChannelMessage 的 sha256，见 §3.4 request index）。 */
@@ -66,6 +69,42 @@ async function writeJsonAtomic(path: string, data: unknown): Promise<void> {
   const tmpPath = join(dirname(path), `.tmp-${randomUUID()}.json`)
   await fs.writeFile(tmpPath, JSON.stringify(data), { mode: 0o600 })
   await fs.rename(tmpPath, path)
+}
+
+function boundedReceiptReader() {
+  let remaining = 8 * 1024 * 1024
+  const readOriginal = async (file: string): Promise<string | undefined> => {
+    let handle
+    try {
+      handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+      const stat = await handle.stat()
+      if (!stat.isFile() || !Number.isSafeInteger(stat.size) || stat.size > remaining) throw new Error('unavailable')
+      remaining -= stat.size
+      const bytes = Buffer.alloc(stat.size + 1)
+      let offset = 0
+      while (offset < bytes.length) {
+        const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset)
+        if (!bytesRead) break
+        offset += bytesRead
+      }
+      if (offset !== stat.size) throw new Error('unavailable')
+      return bytes.toString('utf8', 0, offset)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    } finally { await handle?.close() }
+  }
+  return readOriginal
+}
+
+function isConfirmedChatDelivery(delivery: OutboundDeliveryRecord, name: string, requestId: string): boolean {
+  if (delivery.kind !== 'outbound_delivery' || delivery.status !== 'confirmed' || delivery.manager_key !== 'admin-web::admin-chat'
+    || name !== delivery.delivery_id + '.json' || delivery.target_session?.channel_id !== 'admin-web'
+    || delivery.target_session?.session_id !== 'admin-chat' || !Array.isArray(delivery.request_ids)
+    || !delivery.request_ids.includes(requestId)) return false
+  const payload = delivery.payload as { session_id?: string; content?: unknown; task_id?: string }
+  return payload?.session_id === 'admin-chat' && !!payload.content && delivery.payload_sha256 === dispatchPayloadSha256({
+    session_id: 'admin-chat', content: payload.content, request_ids: delivery.request_ids, task_id: payload.task_id ?? null,
+  })
 }
 
 export class AdminChatCorrelationStore {
@@ -111,6 +150,65 @@ export class AdminChatCorrelationStore {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return new Map()
       throw error
+    }
+  }
+
+  /** Read the original receipts without enqueueing work, repairing files or recreating history. */
+  async readSystemIntake(params: SystemAdminChatIntakeParams): Promise<SystemAdminChatIntakeResult> {
+    const key = params.manager_key
+    const unknown = { state: 'unconfirmed' } as const
+    const readOriginal = boundedReceiptReader()
+    try {
+      if (!(await fs.lstat(this.dirFor(key))).isDirectory()) return unknown
+      const indexed = JSON.parse(await readOriginal(this.indexPath(key)) ?? '[]') as AdminChatRequestIndexEntry[]
+      if (!Array.isArray(indexed) || indexed.length > 4096) return unknown
+      const matches = indexed.filter(record => record.request_id === params.request_id)
+      if (matches.length > 1) return unknown
+      const entry = matches[0]
+      if (entry && (entry.manager_key !== key || entry.message_sha256 !== params.payload_sha256)) return { state: 'conflict' }
+      if (entry && !['pending', 'settled', 'execution_protection_blocked'].includes(entry.status)) return unknown
+      if (entry?.status === 'execution_protection_blocked') return params.append_to ? unknown : { state: 'execution_protection_blocked' }
+
+      const journal = await readOriginal(this.wakesPath(key))
+      const lines = journal?.trimEnd().split('\n', 4097) ?? []
+      if (lines.length > 4096) return unknown
+      let original: AdminChatWakeRecord | undefined
+      for (const line of lines) {
+        if (!line) continue
+        const wake = JSON.parse(line) as AdminChatWakeRecord
+        if (wake.request_id !== params.request_id) continue
+        if (original || wake.kind !== 'admin_chat_wake' || !['pending','settled'].includes(wake.status)
+          || sha256CanonicalJson(wake.message) !== wake.message_sha256) return unknown
+        if (wake.manager_key !== key || wake.message_sha256 !== params.payload_sha256) return { state: 'conflict' }
+        if (wake.message.session?.channel_id !== 'admin-web' || wake.message.session?.session_id !== 'admin-chat') return unknown
+        original = wake
+      }
+      if (params.append_to && (original?.append_to?.runtime_id !== params.append_to.runtime_id
+        || original.append_to.episode_id !== params.append_to.episode_id)) return unknown
+      if (!original && !entry) return unknown
+      const received = original ? { state: 'received' } as const : unknown
+
+      let dir
+      try {
+        if (!(await fs.lstat(this.outboundDir(key))).isDirectory()) return received
+        dir = await fs.opendir(this.outboundDir(key))
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return received
+        throw error
+      }
+      let count = 0
+      for await (const file of dir) {
+        if (++count > 64) break
+        if (!file.isFile() || !file.name.endsWith('.json')) continue
+        const raw = await readOriginal(join(this.outboundDir(key), file.name))
+        if (!raw) continue
+        const delivery = JSON.parse(raw) as OutboundDeliveryRecord
+        if (!isConfirmedChatDelivery(delivery, file.name, params.request_id)) continue
+        return { state: 'delivered' }
+      }
+      return received
+    } catch {
+      return unknown
     }
   }
 

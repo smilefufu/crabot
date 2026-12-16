@@ -11,6 +11,7 @@ import crypto from 'node:crypto'
 import { parsePersonalExternalWorkerRequest, parsePersonalExternalWorkerResult } from 'crabot-shared/dist/personal-external-worker.js'
 import { isSystemExecutionTurnParams, isSystemExecutionTurnResult,
   type SystemExecutionTurnParams, type SystemExecutionTurnResult } from 'crabot-shared/dist/system-execution-turn.js'
+import { isSystemAdminChatIntakeParams, isSystemAdminChatIntakeResult } from 'crabot-shared/dist/system-admin-chat-intake.js'
 import type { UserExternalWorkerControl } from './user-external-worker-control.js'
 import type { AdminManagedCodexApprovalResult, VerifyManagedCodexHumanResult,
   VerifyManagedCodexWorkerResult } from 'crabot-shared/dist/admin-managed-codex-approval.js'
@@ -745,6 +746,39 @@ export class ModuleManager {
   }
 
   private async dispatchRuntimeCall(call: RuntimeRpcCall, bindings?: Map<number, { child: ChildProcess; peer: RuntimeRpcPeer }>, runtimeChild?: ChildProcess): Promise<unknown> {
+    if (call.method === 'accept_system_channel_intake' || call.method === 'receive_system_channel_handoff') {
+      throw new RuntimeRpcError('FORBIDDEN', 'Channel intake forwarding requires the original Core connection')
+    }
+    if ((call.method === 'system_channel_intake' || call.method === 'system_channel_handoff') && call.target !== this.config.port) {
+      throw new RuntimeRpcError('FORBIDDEN', 'Channel intake requires current direct IPC to Core')
+    }
+    if (call.method === 'get_system_admin_chat_intake') {
+      const agent = this.modules.get('crabot-agent')
+      if (!this.systemExecutionTurn || !agent || call.target !== agent.port) {
+        throw new RuntimeRpcError('FORBIDDEN', 'Current direct Admin to Agent IPC is required')
+      }
+      const child = this.processes.get('crabot-agent')
+      const admin = this.protectedChildRuntime('admin-web', runtimeChild, 'Current direct Admin to Agent IPC is required')
+      const target = this.protectedChildRuntime('crabot-agent', child, 'Current direct Admin to Agent IPC is required')
+      const peer = child && this.runtimePeers.get(child)
+      if (!peer || call.metadata?.authorizationBearer || !isSystemAdminChatIntakeParams(call.params)) {
+        throw new RuntimeRpcError('INVALID_PARAMS', 'Invalid admin chat receipt request')
+      }
+      const current = () => {
+        admin.assertCurrent()
+        target.assertCurrent()
+        if (!runtimeChild?.connected || !child?.connected) throw new RuntimeRpcError('FORBIDDEN', 'Current direct Admin to Agent IPC is required')
+      }
+      current()
+      const unavailable = () => new RuntimeRpcError('SERVICE_UNAVAILABLE', 'Chat receipt cannot be verified')
+      let receipt: unknown
+      try { receipt = await peer.call({ target: agent.port, source: 'admin-web', method: call.method, params: call.params }, 2000) }
+      catch { current(); throw unavailable() }
+      current()
+      if (!isSystemAdminChatIntakeResult(receipt) ||
+        (receipt.state === 'unconfirmed' && receipt.active_turn && receipt.active_turn.runtime_id !== target.original.runtimeId)) throw unavailable()
+      return receipt
+    }
     if (call.method === 'agent_user_external_worker' && call.target !== this.config.port) {
       throw new RuntimeRpcError('FORBIDDEN', '个人外部 Worker 只接受原 Agent 到 Core 的直接请求。')
     }
@@ -5652,7 +5686,8 @@ export class ModuleManager {
       else revoke()
     }
     if ((this.agentMcpBroker && (moduleId === 'crabot-agent' || moduleId === 'admin-web'))
-      || (this.systemExecutionTurn && moduleId === 'admin-web' && runtime.module_type === 'admin' && !runtime.is_installed)
+      || (this.systemExecutionTurn && !runtime.is_installed && ((moduleId === 'admin-web' && runtime.module_type === 'admin')
+        || (moduleId === 'crabot-agent' && runtime.module_type === 'agent')))
       || ((this.agentWorkerTerminalBroker || this.agentManagedCodexBroker || this.observeUserSandboxProtection) && moduleId === 'crabot-agent')) {
       try {
         const identity = require('../../scripts/lib/process-identity.cjs').inspectProcess(proc.pid)
