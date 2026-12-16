@@ -7,7 +7,7 @@ import { matchesRequestPermissionSource, type ConversationRequestSource, type Re
 import type { TrustedHumanInput } from '../../manager/trusted-human-input.js'
 import type { ConversationRequestRecord } from '../../manager/conversation-request.js'
 import { BUILTIN_WORKER_PERMISSIONS, narrowWorkerPermissions, workerCliExecutionPermissions } from '../builtin/runtime.js'
-import type { LedgerWorker } from './ledger-types.js'
+import type { LedgerWorker, ManagerKey } from './ledger-types.js'
 import type { LedgerStore } from './ledger-store.js'
 import type { WorkerContextStore } from './context-store.js'
 
@@ -28,9 +28,17 @@ export class WorkerRequestGuard {
     try { return await this.loadBound(workerId) }
     catch (cause) { throw Object.assign(new Error('CAPABILITY_UNKNOWN: Worker request binding/context unavailable'), { cause }) }
   }
+  async loadForWorker(found: { managerKey: ManagerKey; worker: LedgerWorker }): Promise<BoundWorkerRequest | null> {
+    try { return await this.loadBoundFromFound(found) }
+    catch (cause) { throw Object.assign(new Error('CAPABILITY_UNKNOWN: Worker request binding/context unavailable'), { cause }) }
+  }
   private async loadBound(workerId: string): Promise<BoundWorkerRequest | null> {
     const found = await this.ledger.findWorker(workerId)
     if (!found) throw new Error('Worker not found')
+    return this.loadBoundFromFound(found)
+  }
+  private async loadBoundFromFound(found: { managerKey: ManagerKey; worker: LedgerWorker }): Promise<BoundWorkerRequest | null> {
+    const workerId = found.worker.worker_id
     const context = await this.contexts.read(workerId), binding = found.worker.origin.request
     if (!binding && !context?.request) return null
     if (!binding || !context?.request || !isDeepStrictEqual(binding, context.request) || context.manager_key !== found.managerKey) throw new Error('Worker request binding/context mismatch')
@@ -70,7 +78,10 @@ export class WorkerRequestGuard {
   async authorizeControl(workerId: string, caller: ConversationRequestAuthority, checkCompleteOperation: (source: RequestPermissionSource) => Promise<PermissionDecision>): Promise<void> {
     const found = await this.ledger.findWorker(workerId)
     if (!found) throw new Error('Worker not found')
-    const bound = await this.load(workerId)
+    const bound = await this.loadForWorker(found)
+    return this.authorizeLoadedControl(found, bound, caller, checkCompleteOperation)
+  }
+  async authorizeLoadedControl(found: { managerKey: ManagerKey; worker: LedgerWorker }, bound: BoundWorkerRequest | null, caller: ConversationRequestAuthority, checkCompleteOperation: (source: RequestPermissionSource) => Promise<PermissionDecision>): Promise<void> {
     const personal = bound && bound.worker.origin.request!.execution_scope === 'request'
       && (bound.request.permission_sources.friend !== null || bound.request.delivery.kind === 'requester_private')
     if (personal && caller.executionScope !== 'request') throw new Error('REQUEST_CONTEXT_REQUIRED: 个人任务需在独立请求上下文中操作')
