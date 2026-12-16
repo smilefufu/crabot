@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { verifySystemChannelMedia, type SystemChannelMediaProof } from './system-channel-attachments.js'
+import { systemChannelAttachmentNames, verifySystemChannelMedia, type SystemChannelMediaProof } from './system-channel-attachments.js'
 import { sha256CanonicalJson } from 'crabot-shared/dist/canonical-json.js'
 import {
   isAcceptSystemChannelIntakeParams, isSystemChannelHandoffParams, isSystemChannelHandoffResult, systemChannelOriginalSha256,
@@ -144,6 +144,13 @@ export class SystemChannelIntake {
   revoke(origin: SystemChannelOrigin): void {
     if (isDeepStrictEqual(this.bindings.get(origin.channel_id)?.origin, origin)) this.bindings.delete(origin.channel_id)
   }
+  retire(origin: SystemChannelOrigin, account: SystemChannelAccount): boolean {
+    this.checkSource()
+    if (!isDeepStrictEqual(this.bindings.get(origin.channel_id), { origin, account })) return false
+    this.retireWaiting(origin.channel_id, saved => saved.origin.implementation_id === origin.implementation_id && isDeepStrictEqual(saved.account, account), 'channel_disabled')
+    this.revoke(origin)
+    return true
+  }
   private checkSize(): void {
     // Reserve the attempt ID, timestamps, phase and bounded reason at admission so later transitions still fit.
     const { n, b } = this.db.prepare(`SELECT count(*) AS n,total(length(CAST(ifnull(body,'') AS BLOB))
@@ -167,7 +174,7 @@ export class SystemChannelIntake {
       const prior = this.bindings.get(origin.channel_id)
       if (prior?.origin.runtime_id === origin.runtime_id && !isDeepStrictEqual(prior, { origin, account })) throw new Error('原运行已绑定其它平台账号。')
       if (!prior && this.bindings.size >= this.limits.records) throw new Error('本人渠道开放数已达上限。')
-      this.retireOtherBindings(origin, account)
+      this.retireWaiting(origin.channel_id, saved => saved.origin.implementation_id !== origin.implementation_id || !isDeepStrictEqual(saved.account, account), 'binding_changed')
       this.bindings.set(origin.channel_id, structuredClone({ origin, account }))
       return { state: 'ready' }
     }
@@ -300,12 +307,12 @@ export class SystemChannelIntake {
     }
     this.verify(after)
   }
-  private retireOtherBindings(origin: SystemChannelOrigin, account: SystemChannelAccount): void {
+  private retireWaiting(channelId: string, matches: (saved: Saved) => boolean, reason: 'binding_changed' | 'channel_disabled'): void {
     this.db.transaction(() => {
-      const rows = this.db.prepare("SELECT * FROM intake WHERE phase='waiting' AND json_extract(body,'$.origin.channel_id')=?").iterate(origin.channel_id) as Iterable<Row>
+      const rows = this.db.prepare("SELECT * FROM intake WHERE phase='waiting' AND json_extract(body,'$.origin.channel_id')=?").iterate(channelId) as Iterable<Row>
       for (const row of Array.from(rows)) {
         const saved = this.verify(row)!
-        if (saved.origin.implementation_id !== origin.implementation_id || !isDeepStrictEqual(saved.account, account)) this.move(row, 'terminal', 'binding_changed')
+        if (matches(saved)) this.move(row, 'terminal', reason)
       }
     }).immediate()
   }
@@ -324,7 +331,42 @@ export class SystemChannelIntake {
     this.checkSize()
     this.sweep(Date.now())
     const rows = this.db.prepare("SELECT * FROM intake WHERE phase IN ('waiting','attempted','enqueued') ORDER BY rowid").iterate() as Iterable<Row & { phase: SystemChannelWork['phase'] }>
-    return Array.from(rows, row => ({ id: row.id, phase: row.phase, ref: reference(this.verify(row)!, row), expires: row.source_ms + this.limits.lifetimeMs }))
+    const work: SystemChannelWork[] = []
+    for (const row of rows) {
+      const saved = this.verify(row)!
+      if (row.phase === 'waiting') {
+        const current = this.bindings.get(saved.origin.channel_id)
+        if (!current || current.origin.implementation_id !== saved.origin.implementation_id || !isDeepStrictEqual(current.account, saved.account)) continue
+      }
+      work.push({ id: row.id, phase: row.phase, ref: reference(saved, row), expires: row.source_ms + this.limits.lifetimeMs })
+    }
+    return work
+  }
+
+  async attachmentFailures(origin: SystemChannelOrigin, account: SystemChannelAccount): Promise<Array<{
+    receipt_id: string; platform_message_id: string; reason: 'attachment_unavailable'; filenames: string[]
+  }>> {
+    await this.bound(origin, account)
+    this.checkSize()
+    const rows = this.db.prepare(`SELECT * FROM intake WHERE phase='terminal' AND reason='attachment_unavailable'
+      AND json_extract(body,'$.origin.channel_id')=? ORDER BY rowid`).iterate(origin.channel_id) as Iterable<Row>
+    const failures = []
+    for (const row of rows) {
+      const saved = this.verify(row)!
+      if (saved.origin.implementation_id === origin.implementation_id && isDeepStrictEqual(saved.account, account)) {
+        failures.push({ receipt_id: row.id, platform_message_id: saved.original.message.platform_message_id,
+          reason: 'attachment_unavailable' as const, filenames: systemChannelAttachmentNames(saved.original) })
+      }
+    }
+    return failures
+  }
+
+  closedBeforeHandoff(id: string): boolean {
+    this.checkSource()
+    const row = this.byId(id)
+    if (!row || (row.phase !== 'terminal' && row.phase !== 'expired')) return false
+    this.verify(row)
+    return true
   }
 
   async beginHandoff(id: string, destination: Destination, allowed: () => boolean): Promise<SystemChannelAttempt | undefined> {

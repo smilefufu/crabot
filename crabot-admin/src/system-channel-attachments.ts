@@ -8,6 +8,18 @@ export type SystemChannelMediaProof =
   | { kind: 'handle'; id: string; handle: string }
   | { kind: 'file'; id: string; sha256: string; size: number }
 
+export function systemChannelAttachmentNames(original: SystemChannelOriginal): string[] {
+  const content = original.message.content
+  const names = content.media?.length ? content.media.map(part => part.filename) : [content.filename]
+  const fallback = content.type === 'image' ? '图片附件' : '文件附件'
+  return names.map((name, index) => {
+    // A transport URL, local path or control sequence is not a display filename.
+    const leaf = typeof name === 'string' && !/[:?#\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(name)
+      ? basename(name.replace(/\\/g, '/')).trim().slice(0, 120) : ''
+    return leaf && leaf !== '.' && leaf !== '..' ? leaf : names.length > 1 ? fallback + ' ' + (index + 1) : fallback
+  })
+}
+
 /** Verify the ordinary channel's own retained reference. Only opaque IDs and verified file digests leave this function. */
 export async function verifySystemChannelMedia(adminDir: string, origin: SystemChannelOrigin, account: SystemChannelAccount,
   original: SystemChannelOriginal, indexBytes: number): Promise<SystemChannelMediaProof[]> {
@@ -17,7 +29,6 @@ export async function verifySystemChannelMedia(adminDir: string, origin: SystemC
     if (content.handle || content.file_path || content.media_url || content.media?.length) throw new Error('缺少原平台附件编号。请重新发送该附件。')
     return []
   }
-  const label = (content.filename || content.type).slice(0, 120)
   try {
     if (origin.channel_id !== basename(origin.channel_id) || ['.', '..'].includes(origin.channel_id)) throw new Error()
     const dir = join(adminDir, 'channels', origin.channel_id)
@@ -30,8 +41,14 @@ export async function verifySystemChannelMedia(adminDir: string, origin: SystemC
       const fd = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW)
       try {
         const before = await fd.stat()
-        if (!before.isFile() || before.nlink !== 1 || before.uid !== folder.uid || (before.mode & 0o022) || before.size > indexBytes) throw new Error()
-        const record = JSON.parse(await fd.readFile('utf8'))[content.handle]
+        if (!before.isFile() || before.nlink !== 1 || before.uid !== folder.uid || (before.mode & 0o7777) !== 0o600 || before.size > indexBytes) throw new Error()
+        const bytes = Buffer.alloc(before.size)
+        for (let offset = 0; offset < bytes.length;) {
+          const { bytesRead } = await fd.read(bytes, offset, bytes.length - offset, offset)
+          if (!bytesRead) throw new Error()
+          offset += bytesRead
+        }
+        const record = JSON.parse(bytes.toString('utf8'))[content.handle]
         const credential = record?.credential
         if (record?.kind !== content.type || record.session_id !== original.message.session.session_id || !credential?.file_id
           || credential.file_unique_id !== ids[0] || credential.platform_account_id !== account.platform_account_id
@@ -74,6 +91,6 @@ export async function verifySystemChannelMedia(adminDir: string, origin: SystemC
     }
     return proofs
   } catch {
-    throw new Error('无法核实本人原附件「' + label + '」。请重新发送该附件。')
+    throw new Error('无法核实本人原附件「' + systemChannelAttachmentNames(original).join('、').slice(0, 240) + '」。请重新发送该附件。')
   }
 }

@@ -224,6 +224,22 @@ describe.skipIf(!process.getuid)('original user Channel receipt before platform 
     await open(account, { ...origin, runtime_id: allowedOrigin })
     expect(store.pendingWork()).toHaveLength(0)
   })
+  it('retires only never-sent originals of an explicitly disabled authenticated account, preserving unknown attempts and ordinary restarts', async () => {
+    await open()
+    await submit(message('waiting'))
+    const sent = await submit(message('attempted'))
+    if (sent.state !== 'accepted') throw Error('expected receipt')
+    await store.beginHandoff(sent.receipt_id, { action: 'submit' }, () => true)
+    expect(store.retire(origin, { platform_account_id: 'somebody-else' })).toBe(false)
+    expect(store.retire({ ...origin, runtime_id: 'late' }, account)).toBe(false)
+    store.revoke(origin)
+    expect(store.pendingWork().map(x => x.phase)).toEqual(['attempted'])
+    await open()
+    expect(store.pendingWork().map(x => x.phase)).toEqual(['waiting', 'attempted'])
+    expect(store.retire(origin, account)).toBe(true)
+    await open()
+    expect(store.pendingWork().map(x => x.phase)).toEqual(['attempted'])
+  })
   it('retains uncertain attempts beyond the ordinary window and only retires proved terminal records after their retention period', async () => {
     await open()
     const gone = message('gone')
@@ -257,6 +273,9 @@ describe.skipIf(!process.getuid)('original user Channel receipt before platform 
     fs.writeFileSync(index, JSON.stringify({ [handle]: { ...mapping, credential: { ...mapping.credential, platform_account_id: 'other' } } }), { mode: 0o600 })
     await expect(submit(file)).rejects.toThrow('report.txt')
     fs.writeFileSync(index, JSON.stringify({ [handle]: mapping }))
+    fs.chmodSync(index, 0o644)
+    await expect(submit(file)).rejects.toThrow('report.txt')
+    fs.chmodSync(index, 0o600)
     expect((await submit(file)).state).toBe('accepted')
     const photo = message('img')
     photo.attachment_ids = ['stable-photo']
@@ -275,6 +294,11 @@ describe.skipIf(!process.getuid)('original user Channel receipt before platform 
       expect(check.prepare('select phase,reason from intake where id=?').get(receipt.receipt_id))
         .toEqual({ phase: 'terminal', reason: 'attachment_unavailable' })
     } finally { check.close() }
+    expect(await store.attachmentFailures(origin, account)).toEqual([{
+      receipt_id: receipt.receipt_id, platform_message_id: 'img', reason: 'attachment_unavailable', filenames: ['图片附件']
+    }])
+    await expect(store.attachmentFailures(origin,{platform_account_id:'another-account'})).rejects.toThrow()
+    await expect(store.attachmentFailures({...origin, runtime_id:'retired'}, account)).rejects.toThrow()
     const bytes = fs.readFileSync(dbPath())
     for (const secret of ['private-download-secret', 'private-query-secret']) expect(bytes.includes(Buffer.from(secret))).toBe(false)
   })
