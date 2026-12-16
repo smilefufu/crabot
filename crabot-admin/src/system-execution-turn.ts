@@ -22,12 +22,22 @@ const maxBackoffMs = 500
 export class SystemExecutionTurn {
   private active?: SystemExecutionTurnHandle
   private stopped = false
+  private contended = false
 
-  constructor(private readonly request: RequestTurn) {}
+  constructor(private readonly request: RequestTurn, private readonly wakeWaiting?: () => void) {}
 
   tryStart(): SystemExecutionTurnHandle | undefined {
-    if (this.stopped || this.active) return undefined
-    this.active = new PendingTurn(this.request, () => { this.active = undefined })
+    if (this.stopped) return undefined
+    if (this.active) {
+      this.contended = true
+      return undefined
+    }
+    this.active = new PendingTurn(this.request, confirmed => {
+      this.active = undefined
+      const wake = confirmed && this.contended && !this.stopped
+      this.contended = false
+      if (wake) this.wakeWaiting?.()
+    })
     return this.active
   }
 
@@ -51,7 +61,7 @@ class PendingTurn implements SystemExecutionTurnHandle {
   private deadline = 0
   private backoffMs = staggerMs
 
-  constructor(private readonly request: RequestTurn, private readonly release: () => void) {
+  constructor(private readonly request: RequestTurn, private readonly release: (confirmed: boolean) => void) {
     this.schedulePoll(randomInt(staggerMs))
   }
 
@@ -70,14 +80,16 @@ class PendingTurn implements SystemExecutionTurnHandle {
   }
 
   private async releaseOriginal(): Promise<void> {
+    let confirmed = false
     try {
       if (this.pending) {
         // The original short request can still register the turn after local cancellation.
         await this.pending.catch(() => undefined)
         await this.exchange('finish')
       }
+      confirmed = true
     } finally {
-      this.release()
+      this.release(confirmed)
     }
   }
 
