@@ -2,6 +2,7 @@
 const { createHash } = require('node:crypto')
 const fs = require('node:fs/promises')
 const { win32 } = require('node:path')
+const { createWindowsMxcStreams } = require('./windows-mxc-streams.cjs')
 
 async function digest(path, maximum, signal) {
   const file = await fs.open(path, 'r')
@@ -30,19 +31,19 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
   const scope = native.createWindowsExecutionScope(memory_bytes, pids, cpu_rate)
   const retained = new Set()
   let closed = false
-  async function prepare(reference, signal) {
+  async function prepare(reference, signal, stdio) {
     signal.throwIfAborted()
     if (closed) throw new Error('Windows execution owner has closed')
     if (retained.size >= pids) throw Object.assign(new Error('Windows work capacity is unavailable'), { code: 'CAPACITY_WAIT' })
     const slot = { work: null }
     retained.add(slot)
-    try { return await prepareReserved(reference, signal, slot) }
+    try { return await prepareReserved(reference, signal, slot, stdio) }
     catch (error) {
       if (!slot.work) retained.delete(slot)
       throw error
     }
   }
-  async function prepareReserved(reference, signal, slot) {
+  async function prepareReserved(reference, signal, slot, stdio) {
     const selected = await resolveLaunch(reference, signal)
     signal.throwIfAborted()
     const directory = selected.directory
@@ -53,6 +54,15 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
       || !/^[0-9a-f]{64}$/.test(imageHash) || !/^[0-9a-f]{64}$/.test(policyHash) || typeof selected.requireCurrent !== 'function') {
       throw new Error('Expected verified Windows MXC image and original private policy')
     }
+    const launcher = stdio ? selected.launcher?.path : undefined
+    const launcherHash = stdio ? selected.launcher?.sha256 : undefined
+    if (stdio && (!localPath(launcher) || win32.basename(launcher).toLowerCase() !== 'crabot.exe'
+      || win32.basename(win32.dirname(launcher)).toLowerCase() !== 'bin' || !/^[0-9a-f]{64}$/.test(launcherHash ?? '')))
+      throw new Error('Expected the verified original Windows handoff launcher')
+    if (stdio && ['prepareWindowsMxcHandoff', 'bindWindowsMxcHandoff', 'verifyWindowsMxcHandoff', 'windowsMxcLauncherExited',
+      'createPipeServer', 'acceptPipe', 'closePipeServer', 'inspectPeer', 'readPipe', 'writePipe',
+      'readWindowsMxcPipe', 'writeWindowsMxcPipe', 'closeWindowsMxcPipe'].some(method => typeof native[method] !== 'function'))
+      throw new Error('Original Windows MXC stream component is unavailable')
     const requireCurrent = selected.requireCurrent.bind(selected)
     await requireCurrent(signal)
     signal.throwIfAborted()
@@ -63,17 +73,23 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
     }
     let original
     try {
-      for (const dir of new Set([win32.dirname(image), directory])) pins.push(native.pinDirectory(dir))
+      for (const dir of new Set([win32.dirname(image), directory, ...(stdio ? [win32.dirname(launcher)] : [])])) pins.push(native.pinDirectory(dir))
       if (!native.isPrivateDirectory(directory) || !native.isPrivateFile(policy)) throw new Error('Windows MXC control material is not private')
       original = native.reserveWindowsExecutionWork(scope)
     } catch (error) {
       releasePins()
       throw error
     }
-    let attempted = false, kernelClosed = false
+    let attempted = false, kernelClosed = false, pipes
     const retirement = new AbortController()
     const interruptChecks = () => {
       if (!retirement.signal.aborted) retirement.abort(new Error('Windows work authorization has changed'))
+    }
+    const assertAuthorized = async checking => {
+      await requireCurrent(checking)
+      checking.throwIfAborted()
+      if (native.isWindowsExecutionStandardUser() !== true || !native.isPrivateDirectory(directory) || !native.isPrivateFile(policy))
+        throw new Error('Windows work authorization has changed')
     }
     const owned = Object.freeze({
       observe() { return native.observeWindowsExecutionWork(original) },
@@ -82,16 +98,17 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
         attempted = true
         try {
           const checking = AbortSignal.any([signal, currentSignal, retirement.signal])
-          for (const [path, maximum, expected] of [[image, 512 * 1024**2, imageHash], [policy, 1024**2, policyHash]]) {
+          const materials = [[image, 512 * 1024**2, imageHash], [policy, 1024**2, policyHash]]
+          if (stdio) materials.push([launcher, 32 * 1024**2, launcherHash])
+          for (const [path, maximum, expected] of materials) {
             checking.throwIfAborted()
             if (await checksum(path, maximum, checking) !== expected) throw new Error('Windows MXC work material changed')
           }
           checking.throwIfAborted()
-          await requireCurrent(checking)
-          checking.throwIfAborted()
-          if (native.isWindowsExecutionStandardUser() !== true || !native.isPrivateDirectory(directory) || !native.isPrivateFile(policy))
-            throw new Error('Windows work authorization has changed')
+          await assertAuthorized(checking)
+          const peer = stdio ? owned.observe().process : null
           native.resumeWindowsExecutionWork(original)
+          if (stdio) return await pipes.accept(original, peer, assertAuthorized, checking)
         } catch (error) {
           if (!kernelClosed) owned.cancel()
           throw error
@@ -100,7 +117,7 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
       cancel() {
         if (kernelClosed) return
         try { native.terminateWindowsExecutionWork(original) }
-        finally { interruptChecks() }
+        finally { interruptChecks(); pipes?.close() }
       },
       close() {
         if (!kernelClosed) {
@@ -110,13 +127,17 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
           kernelClosed = true
           interruptChecks()
         }
+        pipes?.close()
         releasePins()
         retained.delete(slot)
       },
     })
     slot.work = owned
     try {
-      native.prepareWindowsExecutionWork(original, image, ['--config', policy], directory, [policy])
+      if (stdio) {
+        pipes = createWindowsMxcStreams(native)
+        native.prepareWindowsMxcHandoff(original, launcher, pipes.names, directory, image)
+      } else native.prepareWindowsExecutionWork(original, image, ['--config', policy], directory, [policy])
     } catch (cause) {
       let failure = cause
       const capacity = cause?.code === 'CAPACITY_WAIT'
@@ -132,10 +153,14 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
     }
     return owned
   }
-  return Object.freeze({ prepare, close() {
-    if (retained.size) throw new Error('Windows execution owner still has retained work')
-    if (!closed) { native.closeWindowsExecutionScope(scope); closed = true }
-  } })
+  return Object.freeze({
+    prepare: (reference, signal) => prepare(reference, signal, false),
+    prepareStdio: (reference, signal) => prepare(reference, signal, true),
+    close() {
+      if (retained.size) throw new Error('Windows execution owner still has retained work')
+      if (!closed) { native.closeWindowsExecutionScope(scope); closed = true }
+    },
+  })
 }
 
 // This empty-job probe describes the installed execution base. It starts no work

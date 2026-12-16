@@ -22,7 +22,9 @@ struct Scope {
 };
 struct Work {
   std::shared_ptr<Scope> parent;
-  JobHandle root, thread, job;
+  JobHandle root, thread, job, launcher;
+  std::wstring mxcImage;
+  bool mxcGranted = false;
   std::vector<std::unique_ptr<JobHandle>> materials;
   Identity identity;
   bool attempted = false, prepared = false, resumed = false, stopping = false;
@@ -106,10 +108,10 @@ static napi_value StandardUser(napi_env env, napi_value*) {
   napi_get_boolean(env, interactive && session != 0 && !elevatedGroup && !elevation.TokenIsElevated && PrivateFileCurrentOwner() != "S-1-5-18", &result);
   return result;
 }
-static void Membership(const Work& w) {
+static void Membership(const Work& w, HANDLE process) {
   BOOL parent = FALSE, local = FALSE;
-  Check(IsProcessInJob(w.root.value, w.parent->job.value, &parent), "Check Windows instance membership");
-  Check(IsProcessInJob(w.root.value, w.job.value, &local), "Check original Windows work membership");
+  Check(IsProcessInJob(process, w.parent->job.value, &parent), "Check Windows instance membership");
+  Check(IsProcessInJob(process, w.job.value, &local), "Check original Windows work membership");
   if (!parent || !local) throw std::runtime_error("Windows process is outside its original jobs");
 }
 static napi_value Create(napi_env env, napi_value* args) {
@@ -178,7 +180,7 @@ static napi_value Reserve(napi_env env, napi_value* args) {
   if (actual.BasicLimitInformation.LimitFlags != JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) throw std::runtime_error("Unexpected Windows work job limits");
   return Own(env, std::move(w), workTag);
 }
-static napi_value Prepare(napi_env env, napi_value* args) {
+static napi_value PrepareProcess(napi_env env, napi_value* args, unsigned slots) {
   auto w = Original<Work>(env, args[0], workTag);
   if (!w->job.value || w->attempted || w->stopping) throw std::runtime_error("Windows work cannot be prepared again");
   w->attempted = true;
@@ -210,22 +212,23 @@ static napi_value Prepare(napi_env env, napi_value* args) {
   Check(UpdateProcThreadAttribute(entry, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs, sizeof(jobs), nullptr, nullptr), "Bind both original Windows jobs before launch");
   STARTUPINFOEXW startup{}; startup.StartupInfo.cb = sizeof(startup); startup.lpAttributeList = entry;
   PROCESS_INFORMATION child{}; auto environment = Environment(cwd);
-  if (!HasProcessCapacity(env, *w->parent, 1)) return nullptr;
+  if (!HasProcessCapacity(env, *w->parent, slots)) return nullptr;
   Check(CreateProcessW(image.c_str(), command.data(), nullptr, nullptr, FALSE,
     CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
     environment.data(), cwd.c_str(), &startup.StartupInfo, &child), "Prepare suspended Windows work");
   w->root.value = child.hProcess; w->thread.value = child.hThread;
-  Membership(*w);
+  Membership(*w, w->root.value);
   w->identity = Inspect(static_cast<int>(child.dwProcessId));
   if (!w->identity.pid || w->identity.parent != static_cast<int>(GetCurrentProcessId()) || w->identity.owner != PrivateFileCurrentOwner())
     throw std::runtime_error("Original Windows workload identity is unavailable");
   const auto actualImage = PrivateFilePath(w->identity.executable);
   if (CompareStringOrdinal(actualImage.c_str(), -1, image.c_str(), -1, TRUE) != CSTR_EQUAL)
     throw std::runtime_error("Original Windows workload image changed");
-  if (!HasProcessCapacity(env, *w->parent, 0)) return nullptr;
+  if (!HasProcessCapacity(env, *w->parent, slots - 1)) return nullptr;
   w->prepared = true;
   napi_value result; napi_get_undefined(env, &result); return result;
 }
+static napi_value Prepare(napi_env env, napi_value* args) { return PrepareProcess(env, args, 1); }
 static bool RootExited(const Work& work) {
   if (!work.root.value) return true; // CreateProcess did not return a process handle.
   DWORD state = WaitForSingleObject(work.root.value, 0);
@@ -235,8 +238,8 @@ static bool RootExited(const Work& work) {
 static napi_value Resume(napi_env env, napi_value* args) {
   auto w = Original<Work>(env, args[0], workTag);
   if (!w->job.value || !w->prepared || w->resumed || w->stopping || RootExited(*w)) throw std::runtime_error("Windows work cannot be resumed");
-  CheckLimits(*w->parent); Membership(*w);
-  if (!HasProcessCapacity(env, *w->parent, 0)) return nullptr;
+  CheckLimits(*w->parent); Membership(*w, w->root.value);
+  if (!HasProcessCapacity(env, *w->parent, w->mxcImage.empty() ? 0 : 1)) return nullptr;
   w->resumed = true;
   if (ResumeThread(w->thread.value) != 1) {
     w->stopping = true;
@@ -245,16 +248,18 @@ static napi_value Resume(napi_env env, napi_value* args) {
   }
   napi_value result; napi_get_undefined(env, &result); return result;
 }
+#include "windows-mxc-job.h"
+#include "windows-mxc-pipe-io.h"
 static napi_value Observe(napi_env env, napi_value* args) {
   auto w = Original<Work>(env, args[0], workTag);
   if (!w->job.value) throw std::runtime_error("Windows work is closed");
   CheckLimits(*w->parent);
   const bool exited = RootExited(*w);
   const auto active = Active(w->job.value);
-  if (w->prepared && !exited) Membership(*w);
+  if (w->prepared && !exited) Membership(*w, w->root.value);
   const bool stopped = (w->stopping || w->prepared) && exited && !active;
   napi_value result, code; napi_create_object(env, &result); napi_get_null(env, &code);
-  if (exited && w->root.value) { DWORD value; Check(GetExitCodeProcess(w->root.value, &value), "Read original Windows exit"); code = Numeric(env, value); }
+  if (exited && w->root.value && (w->mxcImage.empty() || w->launcher.value)) { DWORD value; Check(GetExitCodeProcess(w->root.value, &value), "Read original Windows exit"); code = Numeric(env, value); }
   Property(env, result, "process", Object(env, w->identity)); Property(env, result, "exit_code", code);
   const char* state = stopped ? "stopped" : w->stopping ? "stopping" : w->resumed ? "running"
     : w->prepared ? "prepared" : w->attempted ? "unconfirmed" : "reserved";
@@ -280,6 +285,7 @@ static napi_value CloseWork(napi_env env, napi_value* args) {
     CloseHandle(w->job.value); w->job.value = nullptr;
     if (w->root.value) { CloseHandle(w->root.value); w->root.value = nullptr; }
     if (w->thread.value) { CloseHandle(w->thread.value); w->thread.value = nullptr; }
+    if (w->launcher.value) { CloseHandle(w->launcher.value); w->launcher.value = nullptr; }
     w->materials.clear();
     w->parent.reset();
   }
@@ -303,6 +309,13 @@ static void Register(napi_env env, napi_value exports) {
     {"createWindowsExecutionScope", nullptr, Call<3,Create>, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"reserveWindowsExecutionWork", nullptr, Call<1,Reserve>, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"prepareWindowsExecutionWork", nullptr, Call<5,Prepare>, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"prepareWindowsMxcHandoff", nullptr, Call<5,PrepareMxc>, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"bindWindowsMxcHandoff", nullptr, Call<2,BindMxc>, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"verifyWindowsMxcHandoff", nullptr, Call<1,VerifyMxc>, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"readWindowsMxcPipe", nullptr, Call<1,ReadMxcPipe>, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"writeWindowsMxcPipe", nullptr, Call<2,WriteMxcPipe>, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"closeWindowsMxcPipe", nullptr, Call<1,CloseMxcPipe>, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"windowsMxcLauncherExited", nullptr, Call<1,LauncherExited>, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"observeWindowsExecutionWork", nullptr, Call<1,Observe>, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"resumeWindowsExecutionWork", nullptr, Call<1,Resume>, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"terminateWindowsExecutionWork", nullptr, Call<1,Terminate>, nullptr, nullptr, nullptr, napi_default, nullptr},

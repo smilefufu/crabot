@@ -494,3 +494,57 @@ test('a failed Windows stop interrupts pending authorization and retains the ori
   original.close()
   f.owner.close()
 })
+
+const transportPresent = Object.fromEntries(['bindWindowsMxcHandoff', 'verifyWindowsMxcHandoff', 'windowsMxcLauncherExited',
+  'acceptPipe', 'inspectPeer', 'readPipe', 'writePipe', 'readWindowsMxcPipe', 'writeWindowsMxcPipe', 'closeWindowsMxcPipe']
+  .map(method => [method, () => assert.fail('unexpected dispatch before start')]))
+
+test('the stream entry cannot use a direct MXC or an unverified launcher',async()=>{
+  const f=fixture()
+  await assert.rejects(f.owner.prepareStdio('bound work',signal),/launcher/)
+  f.launch.launcher=file('C:\\Installed\\bin\\other.exe','b')
+  await assert.rejects(f.owner.prepareStdio('bound work',signal),/launcher/)
+  assert.equal(f.admitted.size,0);assert.ok(!f.calls.includes('prepare'))
+  f.owner.close()
+})
+
+test('the stream entry prepares only the pinned one-shot launcher with its original private control and source',async()=>{
+  const ends=[],closed=[]
+  const f=fixture({
+    ...transportPresent,
+    createPipeServer(address){ends.push(address);return address},
+    closePipeServer(server){closed.push(server)},
+    prepareWindowsMxcHandoff(_work,launcher,names,dir,image){
+      assert.equal(launcher,'C:\\Installed\\bin\\crabot.exe')
+      assert.equal(image,'C:\\Installed\\wxc-exec.exe');assert.equal(dir,'C:\\Control')
+      assert.deepEqual(names.map(name=>'\\\\.\\pipe\\crabot-desktop-'+name),ends)
+    },
+  })
+  f.launch.launcher=file('C:\\Installed\\bin\\crabot.exe','b')
+  const work=await f.owner.prepareStdio('bound work',signal)
+  work.cancel()
+  assert.deepEqual(closed,ends)
+  assert.ok(!f.calls.includes('prepare')&&!f.calls.includes('resume'))
+  await assert.rejects(work.start(signal),/cannot start/)
+  f.phase('stopped');work.close();f.owner.close()
+})
+
+test('losing only the fixed launcher digest before start cancels and retains until original stop is confirmed',async()=>{
+  const checked=[],f=fixture({
+    ...transportPresent,
+    createPipeServer(address){return address},closePipeServer(){},prepareWindowsMxcHandoff(){},
+  },{beforeDigest:path=>{checked.push(path)}})
+  f.launch.launcher=file('C:\\Installed\\bin\\crabot.exe','c')
+  const work=await f.owner.prepareStdio('bound work',signal)
+  await assert.rejects(work.start(signal),/material changed/)
+  assert.deepEqual(checked,[f.launch.executable.path,f.launch.policy.path,f.launch.launcher.path])
+  assert.ok(!f.calls.includes('resume'));assert.throws(()=>f.owner.close(),/retained/)
+  f.phase('stopped');work.close();f.owner.close()
+})
+
+test('an incomplete Windows handoff installation fails before resource reservation',async()=>{
+  const f=fixture({createPipeServer(){throw Error('pipe should not have been created')}})
+  f.launch.launcher=file('C:\\Installed\\bin\\crabot.exe','b')
+  await assert.rejects(f.owner.prepareStdio('bound work',signal),/Windows MXC stream component/)
+  assert.deepEqual(f.admitted.size,0);assert.ok(!f.calls.includes('pin'));f.owner.close()
+})
