@@ -45,6 +45,8 @@ async function fixture() {
     const verify = async () => { await beforeVerify();if (!registered.has(request.incarnation_id)) throw forbid() }
     const claim = (id: string) => { if (claimed.has(id)) throw forbid();claimed.add(id) }
     return { verify,
+      permissionRead: async () => ({ method: 'resolve_request_permission_source' as const, params: { source: request.worker_id },
+        deadlineAt: Date.now()+3000, permits: (value: unknown) => value === 'fixture-authorized' }),
       claimOpen: async () => { claim(request.incarnation_id);if (request.initial) claim(request.initial.kind === 'query' ? request.initial.query_id : request.initial.delivery_id) },
       claimInput: async (id: string, text: string) => { if (deliveries.get(id) !== text) throw forbid();claim(id) },
       launch: async (slot: { presence_id: string }, check: () => Promise<void>) => {
@@ -64,13 +66,35 @@ async function fixture() {
     return presence_id
   }
   const owner = {}, current = vi.fn(), work = vi.fn()
-  const call = (request: PersonalExternalWorkerRequest, peer: object = owner) => control.call(peer, request, current, work, request.operation === 'open' ? randomUUID() : request.session_id)
+  const verifySource = vi.fn(async () => {})
+  const call = (request: PersonalExternalWorkerRequest, peer: object = owner) => control.call(peer, request, current, work, request.operation === 'open' ? randomUUID() : request.session_id, verifySource)
   const register = (request: Open) => { registered.set(request.incarnation_id, structuredClone(request));return request }
   return { presence, persisted, host, native, deliveries, registered, claimed, beforeAuthorize, beforeLaunch, beforeVerify,
-    resolveOpen, launches, control, owner, current, work, register, call, reopen, reserve }
+    resolveOpen, launches, control, owner, current, work, register, call, reopen, reserve, verifySource }
 }
 
 describe.skipIf(process.platform === 'win32')('qualified personal external execution owner with a real original presence record', () => {
+  it('requires the original independent check and claim before any launch or first input', async () => {
+    const f = await fixture(), request = f.register(fresh())
+    await expect(f.control.call(f.owner,request,f.current,f.work,randomUUID())).rejects.toMatchObject({code:'FORBIDDEN'})
+    expect(f.persisted()).toEqual([])
+    const reversed = vi.fn(async (action: string) => { if (action==='claim') throw forbid() })
+    await expect(f.control.call(f.owner,request,f.current,f.work,randomUUID(),reversed)).rejects.toMatchObject({code:'FORBIDDEN'})
+    expect(reversed.mock.calls.map(([action])=>action)).toEqual(['check','claim'])
+    expect(f.claimed.size).toBe(0)
+    expect(f.launches).toEqual([])
+    expect(f.persisted()).toEqual([])
+  })
+  it('cannot launch when the original input deadline elapses during its claim', async () => {
+    const f = await fixture(), request = f.register(fresh()), now = Date.now()
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+    try {
+      const reverse = async (action: string) => { if (action === 'claim') clock.mockReturnValue(now+3000) }
+      await expect(f.control.call(f.owner,request,f.current,f.work,randomUUID(),reverse)).rejects.toMatchObject({code:'FORBIDDEN'})
+      expect(f.launches).toEqual([])
+      expect(f.persisted()).toEqual([])
+    } finally {clock.mockRestore()}
+  })
   it.each(['before-reserve', 'before-dispatch'] as const)('refuses ineligible native protection %s without consuming a slot', async stage => {
     const f = await fixture()
     const missing = Object.assign(new Error('native sandbox unavailable'), { code: 'NOT_READY' })
@@ -325,7 +349,7 @@ describe.skipIf(process.platform === 'win32')('qualified personal external execu
     const control = f.reopen()
     f.host.confirmStopped.mockImplementationOnce(() => finish.promise).mockResolvedValue(true)
     const burst = Promise.allSettled(Array.from({ length: 8 }, () =>
-      control.call(f.owner, f.register(fresh()), f.current, f.work, randomUUID())))
+      control.call(f.owner, f.register(fresh()), f.current, f.work, randomUUID(), f.verifySource)))
     await vi.waitFor(() => expect(f.host.confirmStopped).toHaveBeenCalledOnce())
     expect(f.resolveOpen.mock.calls.length).toBeLessThanOrEqual(3)
     expect(f.persisted()).toHaveLength(3)

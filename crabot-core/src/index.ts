@@ -15,6 +15,7 @@ import { isSystemAdminChatIntakeParams, isSystemAdminChatIntakeResult, isSystemA
 import { isAcceptSystemChannelIntakeParams, isSystemChannelIntakeParams, isSystemChannelIntakeResult,
   isSystemChannelHandoffParams, isSystemChannelHandoffResult, type SystemChannelOrigin } from 'crabot-shared/dist/system-channel-intake.js'
 import type { UserExternalWorkerControl } from './user-external-worker-control.js'
+import { PersonalExternalWorkerSourceChecks, type VerifyPersonalWorkerSource } from './user-external-worker-private-check.js'
 import type { AdminManagedCodexApprovalResult, VerifyManagedCodexHumanResult,
   VerifyManagedCodexWorkerResult } from 'crabot-shared/dist/admin-managed-codex-approval.js'
 import http from 'node:http'
@@ -519,6 +520,7 @@ export class ModuleManager {
   private readonly agentBuiltinShellBroker?: import('./execution-agent-builtin-shell-broker.js').ExecutionAgentBuiltinShellBroker
   private readonly agentBuiltinFileBroker?: import('./execution-agent-builtin-file-broker.js').ExecutionAgentBuiltinFileBroker
   private readonly agentUserExternalWorker?: UserExternalWorkerControl
+  private readonly personalWorkerSources = new PersonalExternalWorkerSourceChecks()
   private readonly agentWorkerTerminalBroker?: import('./execution-agent-worker-terminal-broker.js').ExecutionAgentWorkerTerminalBroker
   private readonly agentManagedCodexBroker?: import('./execution-agent-managed-codex-broker.js').ExecutionAgentManagedCodexBroker
 
@@ -751,7 +753,9 @@ export class ModuleManager {
     this.startAutoStartModules().catch(console.error)
   }
 
-  private async dispatchRuntimeCall(call: RuntimeRpcCall, bindings?: Map<number, { child: ChildProcess; peer: RuntimeRpcPeer }>, runtimeChild?: ChildProcess): Promise<unknown> {
+  private async dispatchRuntimeCall(call: RuntimeRpcCall, bindings?: Map<number, { child: ChildProcess; peer: RuntimeRpcPeer }>, runtimeChild?: ChildProcess, envelopeId?: string): Promise<unknown> {
+    const originalPermissionRead = this.personalWorkerSources.read(envelopeId, runtimeChild, call)
+    if (originalPermissionRead) return originalPermissionRead
     if (this.systemExecutionTurn && call.method === 'on_event') {
       const type = (call.params as { event?: { type?: string } } | null)?.event?.type
       if (type === 'channel.message_authorized' || type === 'channel.message_received') {
@@ -1150,7 +1154,9 @@ export class ModuleManager {
     if (!control) throw new RuntimeRpcError('NOT_READY', '尚未核实本机外部 Worker 的工具沙盒、整树限额和退出回收。请查看管理后台的执行保护状态。')
     if (request.operation === 'open' || request.operation === 'input') workAllowed()
     const sessionId = request.operation === 'open' ? crypto.randomUUID() : request.session_id
-    const result = await control.call(state, request, current, workAllowed, sessionId)
+    const verifySource = request.operation === 'open' || request.operation === 'input'
+      ? this.originalWorkerSource(request, state.child, context!.authorizationBearer!, current) : undefined
+    const result = await control.call(state, request, current, workAllowed, sessionId, verifySource)
     try { current() } catch (error) {
       if (request.operation === 'observe') throw error
       throw new RuntimeRpcError('OUTCOME_UNKNOWN', '原 Agent 已更换，无法向原会话确认这次操作的结果。')
@@ -1160,6 +1166,29 @@ export class ModuleManager {
       throw new RuntimeRpcError('OUTCOME_UNKNOWN', '执行设施未返回原会话的结果，请从原任务查看状态。')
     }
     return reply
+  }
+
+  private originalWorkerSource(request: ReturnType<typeof parsePersonalExternalWorkerRequest>, child: ChildProcess, bearer: string,
+    current: () => void): VerifyPersonalWorkerSource {
+    const agent = this.modules.get('crabot-agent'), peer = this.runtimePeers.get(child)
+    const admin = this.modules.get('admin-web'), adminChild = this.processes.get('admin-web')
+    const adminPeer = adminChild && this.runtimePeers.get(adminChild)
+    return async (action, permission, signal) => {
+      if (!agent || !peer || !admin || !adminChild || !adminPeer) throw new RuntimeRpcError('FORBIDDEN', '原 Agent 或本人后台的私有连接不可用。')
+      const verifyAdmin = this.protectedChildRuntime('admin-web', adminChild).assertCurrent
+      const assertPeers = () => {
+        current()
+        verifyAdmin()
+        if (!adminChild.connected || this.modules.get('crabot-agent') !== agent || this.runtimePeers.get(child) !== peer
+          || this.modules.get('admin-web') !== admin || this.runtimePeers.get(adminChild) !== adminPeer) {
+          throw new RuntimeRpcError('FORBIDDEN', '原 Agent 或本人后台已经换代。')
+        }
+      }
+      await this.personalWorkerSources.verify(request, action, permission, { child, bearer, adminPort: admin.port, current: assertPeers,
+        readAdmin: (call, timeout) => adminPeer.call(call, timeout),
+        askAgent: (params, timeout) => peer.call({ target: agent.port, source: 'module-manager', method: 'verify_user_external_worker_source', params }, timeout),
+      }, signal)
+    }
   }
 
   private async handleAgentWorkerTerminal(params: unknown, context?: RpcHandlerContext): Promise<import('crabot-shared/dist/agent-worker-terminal.js').AgentWorkerTerminalResult> {
@@ -5754,7 +5783,7 @@ export class ModuleManager {
     const runtimePeer = ipc || pipe ? new RuntimeRpcPeer(pipe ? new MemoryPipeChannel(proc) : proc) : undefined
     if (runtimePeer) {
       this.runtimePeers.set(proc, runtimePeer)
-      runtimePeer.handle(async call => {
+      runtimePeer.handle(async (call, envelopeId) => {
         await admitted
         if (this.processes.get(moduleId) !== proc || this.childStates.get(proc)?.finalizeStarted) {
           throw new RuntimeRpcError('SERVICE_UNAVAILABLE', 'Caller runtime is no longer current')
@@ -5763,7 +5792,7 @@ export class ModuleManager {
           && (call.params as { module_id?: unknown })?.module_id !== moduleId) {
           throw new RuntimeRpcError('FORBIDDEN', 'Registration must belong to the calling runtime')
         }
-        return this.dispatchRuntimeCall(call, undefined, proc)
+        return this.dispatchRuntimeCall(call, undefined, proc, envelopeId)
       })
     }
     let spawnError: Error | undefined
@@ -5876,6 +5905,7 @@ export class ModuleManager {
       else revoke()
     }
     if (systemChannel || (this.agentMcpBroker && (moduleId === 'crabot-agent' || moduleId === 'admin-web'))
+      || (this.agentUserExternalWorker && moduleId === 'admin-web' && runtime.module_type === 'admin' && !runtime.is_installed)
       || (this.systemExecutionTurn && !runtime.is_installed && ((moduleId === 'admin-web' && runtime.module_type === 'admin')
         || (moduleId === 'crabot-agent' && runtime.module_type === 'agent')))
       || ((this.agentWorkerTerminalBroker || this.agentManagedCodexBroker || this.observeUserSandboxProtection) && moduleId === 'crabot-agent')) {

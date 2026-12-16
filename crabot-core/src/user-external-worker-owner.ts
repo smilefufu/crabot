@@ -4,6 +4,7 @@ import type {
   PersonalExternalWorkerRequest, PersonalExternalWorkerResult, PersonalInputResult, WorkerContractState, WorkerTerminalView,
 } from 'crabot-shared/dist/personal-external-worker.js'
 import type { UserExternalWorkerControl } from './user-external-worker-control.js'
+import type { OriginalWorkerPermissionRead, VerifyPersonalWorkerSource } from './user-external-worker-private-check.js'
 import type { UserExternalWorkerPresence, UserExternalWorkerPresenceOwner } from './user-external-worker-presence.js'
 
 type Open = Extract<PersonalExternalWorkerRequest, { operation: 'open' }>
@@ -22,6 +23,7 @@ export interface PersonalExternalWorkerNativeSession {
 /** Created by the fixed installation after looking up the original task and permissions. Claims consume the original receipt once. */
 export interface PersonalExternalWorkerOrigin {
   verify(signal: AbortSignal): Promise<void>
+  permissionRead(request: PersonalExternalWorkerRequest, signal: AbortSignal): Promise<OriginalWorkerPermissionRead>
   claimOpen(signal: AbortSignal): Promise<void>
   claimInput(deliveryId: string, text: string, signal: AbortSignal): Promise<void>
   launch(presence: Readonly<UserExternalWorkerPresence>, verify: Verify, signal: AbortSignal): Promise<PersonalExternalWorkerNativeSession>
@@ -67,14 +69,17 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
     private readonly resolveOpen: (request: Open, signal: AbortSignal) => Promise<PersonalExternalWorkerOrigin>) {}
 
   async call(owner: object, input: PersonalExternalWorkerRequest, current: () => void, workAllowed: () => void,
-    sessionId: string): Promise<PersonalExternalWorkerResult> {
+    sessionId: string, verifySource?: VerifyPersonalWorkerSource): Promise<PersonalExternalWorkerResult> {
     const original = () => {
       current()
       if (this.draining || this.revoked.has(owner)) throw denied()
     }
     original()
     const request = parsePersonalExternalWorkerRequest(input)
-    if (request.operation === 'open') return this.open(owner, sessionId, request, original, workAllowed)
+    if (request.operation === 'open') {
+      if (!verifySource) throw denied()
+      return this.open(owner, sessionId, request, original, workAllowed, verifySource)
+    }
     const entry = this.sessions.get(request.session_id)
     if (!entry || entry.owner !== owner || sessionId !== entry.id) throw denied()
     if (request.operation === 'close') {
@@ -84,7 +89,8 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
     }
     if (entry.abort.signal.aborted || !entry.native || entry.inFlight) throw unavailable()
     const native = entry.native, signal = entry.abort.signal
-    const { check, verify } = this.guard(entry.origin, signal, original, request.operation === 'input' ? workAllowed : undefined)
+    let permission: OriginalWorkerPermissionRead | undefined
+    const { check, verify } = this.guard(entry.origin, signal, original, request.operation === 'input' ? workAllowed : undefined, () => permission)
     let effect = false
     entry.inFlight = true
     try {
@@ -92,6 +98,11 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
       check()
       let result: PersonalExternalWorkerResult
       if (request.operation === 'input') {
+        if (!verifySource) throw denied()
+        permission = await entry.origin.permissionRead(request, signal)
+        check()
+        await verifySource('claim', permission, signal)
+        check()
         await entry.origin.claimInput(request.delivery_id, request.text, signal)
         await verify()
         check()
@@ -132,16 +143,20 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
     await this.rechecking?.catch(() => {})
   }
 
-  private guard(origin: PersonalExternalWorkerOrigin, signal: AbortSignal, current: () => void, workAllowed?: () => void) {
+  private guard(origin: PersonalExternalWorkerOrigin, signal: AbortSignal, current: () => void, workAllowed?: () => void,
+    permission?: () => OriginalWorkerPermissionRead | undefined) {
     const check = () => {
       current()
       if (signal.aborted) throw denied()
       workAllowed?.()
+      const original = permission?.()
+      if (original && (!Number.isSafeInteger(original.deadlineAt) || Date.now() >= original.deadlineAt)) throw denied()
     }
     return { check, verify: async () => { check();await origin.verify(signal);check() } }
   }
 
-  private async open(owner: object, id: string, request: Open, current: () => void, workAllowed: () => void): Promise<PersonalExternalWorkerResult> {
+  private async open(owner: object, id: string, request: Open, current: () => void, workAllowed: () => void,
+    verifySource: VerifyPersonalWorkerSource): Promise<PersonalExternalWorkerResult> {
     workAllowed()
     if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id) || this.sessions.has(id)) throw denied()
     const presences = this.presences.list()
@@ -153,8 +168,13 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
     let entry: Session | undefined
     try {
       const origin = await this.resolveOpen(request, signal)
-      const { check, verify } = this.guard(origin, signal, current, workAllowed)
+      let permission: OriginalWorkerPermissionRead | undefined
+      const { check, verify } = this.guard(origin, signal, current, workAllowed, () => permission)
       await verify()
+      check()
+      permission = await origin.permissionRead(request, signal)
+      check()
+      await verifySource('check', permission, signal)
       check()
       const pending = this.rechecking ?? this.recheckExits(abandoned, signal)
       if (pending) {
@@ -174,6 +194,8 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
       this.preparing.delete(abort)
       entry = { id, owner, presence, origin, abort, inFlight: true, dispatchAttempted: false, stopAttempted: false }
       this.sessions.set(id, entry)
+      await verifySource('claim', permission, signal)
+      check()
       await origin.claimOpen(signal)
       await verify()
       check()
