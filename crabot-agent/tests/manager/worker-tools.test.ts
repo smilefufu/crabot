@@ -1,6 +1,7 @@
 import { ManagerToolCatalog, createManagerToolFaceState, NORMAL_MANAGER_CORE_NAMES, DAILY_REFLECTION_CORE_NAMES } from '../../src/manager/tools/tool-catalog.js'
 import { executeToolBatches } from '../../src/engine/tool-orchestration.js'
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import { RuntimeRpcError } from 'crabot-shared'
 import { promises as fs } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -730,6 +731,30 @@ describe('worker observation and turn closure', () => {
 // ---- spawn_worker ----
 
 describe('spawn_worker', () => {
+  it.each([
+    ['CAPACITY_WAIT', '原任务', '完成通知'],
+    ['OUTCOME_UNKNOWN', '原任务', '不要换工具重发'],
+  ])('distinguishes %s for the Manager without starting another Worker', async (code, taskHint, action) => {
+    const { harness } = await makeHarness()
+    const attempt = vi.spyOn(harness, 'spawnWorker').mockRejectedValue(new RuntimeRpcError(code, '原执行条件暂不可用'))
+    const spawn = buildWorkerTools({ harness, context: () => CTX }).find(tool => tool.name === 'spawn_worker')!
+    const result = await spawn.call({ title: 'synthetic', prompt: 'synthetic', impl: 'codex' }, {})
+    expect(result.isError).toBe(true)
+    expect(result.output).toContain(code)
+    expect(result.output).toContain(taskHint)
+    expect(result.output).toContain(action)
+    expect(attempt).toHaveBeenCalledTimes(1)
+    expect(attempt.mock.calls[0][0].impl).toBe('codex')
+  })
+  it('keeps an unrelated adapter error separate from a Core capacity response', async () => {
+    const { harness } = await makeHarness()
+    const attempt = vi.spyOn(harness, 'spawnWorker').mockRejectedValue(Object.assign(new Error('原适配器暂忙'), { code: 'CAPACITY_WAIT' }))
+    const spawn = buildWorkerTools({ harness, context: () => CTX }).find(tool => tool.name === 'spawn_worker')!
+    const result = await spawn.call({ title: 'synthetic', prompt: 'synthetic', impl: 'codex' }, {})
+    expect(result.isError).toBe(true)
+    expect(result.output).not.toContain('[CAPACITY_WAIT]')
+    expect(attempt).toHaveBeenCalledTimes(1)
+  })
   it('task=false 不影响当前会话派发；缺主体才拒绝新建执行器', async () => {
     const { harness, fake } = await makeHarness()
     const context: WorkerToolsContext = {
