@@ -9,6 +9,7 @@ import { createMacUserSandboxVmCarrier } from './macos-user-vm-carrier.js'
 import { macVmTerminalContent } from './macos-user-vm-terminal.js'
 import { bindMacUserGuestHost } from './macos-user-guest-session.js'
 import { isMacUserVmInitialization, isMacUserVmOriginalIntent, isMacUserVmOwnerBinding, isMacUserVmOwnerRecord, macVmInitialization, sameMacVmOriginalFile } from './macos-user-vm-record.js'
+import type { macGuestWorkClient } from './macos-user-guest-work-client.js'
 import type { MacUserVmInitialization, MacUserVmOriginalFile, MacUserVmOriginalIntent, MacUserVmOwnerBinding, MacUserVmOwnerRecord, MacUserSandboxVmTerminalBinding } from './macos-user-vm-types.js'
 
 /** Produced by the installed local startup facility, never from an Agent/Guest request. */
@@ -110,6 +111,10 @@ export class MacUserVmPhysicalOwner {
   private readonly record: ExecutionPlatformRecordFile<MacUserVmOwnerRecord>
   private readonly binding: MacUserVmOwnerBinding
   private closed = false
+  private stopping?: Promise<void>
+  private launching?: Promise<unknown>
+  private live?: { open: ReturnType<typeof macGuestWorkClient>; stop(): Promise<'stopped' | 'not_started' | 'unknown'> }
+  private confirmCurrentExit?: () => void
   private currentCarrier?: ReturnType<typeof createMacUserSandboxVmCarrier>
 
   constructor(private readonly selected: MacUserVmSelectedInstallation) {
@@ -141,6 +146,24 @@ export class MacUserVmPhysicalOwner {
     for (const item of this.pins.values()) fs.closeSync(item.fd)
     this.pins.clear()
   }
+  currentWork(): ReturnType<typeof macGuestWorkClient> | undefined {
+    this.assertOwner()
+    return this.stopping ? undefined : this.live?.open
+  }
+
+  closeForCore(): Promise<void> {
+    return this.stopping ??= Promise.resolve().then(() => this.stopCurrentVm())
+  }
+
+  private async stopCurrentVm(): Promise<void> {
+    if (this.closed) return
+    // A native process may already have been spawned while its binding is still pending.
+    await this.launching?.catch(() => {})
+    await this.live?.stop()
+    this.confirmCurrentExit?.()
+    this.close()
+  }
+
   private pin(name: string, directory: boolean, privateOnly: boolean): number {
     const prior = this.pins.get(name)
     if (prior) { pinned(prior.fd, name, directory, privateOnly); return prior.fd }
@@ -272,24 +295,35 @@ export class MacUserVmPhysicalOwner {
 
   /** Local qualified owner only. The caller holds its four original descriptors until confirmed physical exit. */
   async launchQualified(profile: PhysicalProfile, materials: readonly [number, number, number, number], requireProfile: () => Promise<void>) {
+    if (this.closed || this.stopping || this.launching) unavailable()
+    const attempt = this.startQualified(profile, materials, requireProfile)
+    this.launching = attempt
+    try { return await attempt } finally { this.launching = undefined }
+  }
+
+  private async startQualified(profile: PhysicalProfile, materials: readonly [number, number, number, number], requireProfile: () => Promise<void>) {
     const plan = { ...profile }, fds: [number, number, number, number] = [...materials]
     if (new Set(fds).size !== 4 || fds.some(fd => !Number.isSafeInteger(fd) || fd <= 2)) unavailable()
     const bootFiles = [observeBootFile(fds[0], 'Linux 内核'), observeBootFile(fds[1], '启动映像（initrd）')]
-    if (await requireProfile() !== undefined) unavailable()
+    const requireQualified = async () => {
+      if (this.stopping || await requireProfile() !== undefined || this.stopping) unavailable()
+    }
+    await requireQualified()
     const { verifyMacUserVmProgram } = require('../../scripts/lib/macos-vm-release.cjs')
     const { sha256 } = await verifyMacUserVmProgram(this.selected.coreRoot)
-    if (await requireProfile() !== undefined) unavailable()
+    await requireQualified()
     for (const check of bootFiles) check()
     if (this.read().physical_outcome === 'held') unavailable()
     const { openMacUserVmGuestMaterials } = require('../../scripts/lib/macos-vm-guest-materials.cjs')
     const release = await openMacUserVmGuestMaterials(this.selected.coreRoot, this.selected.releaseId).catch(unavailable)
     try {
-      if (await requireProfile() !== undefined) unavailable()
+      await requireQualified()
       try { release.assertCurrent() } catch { return unavailable() }
       if (release.kernelSha256 !== plan.kernel_sha256 || release.initrdSha256 !== plan.initrd_sha256) unavailable()
       bootFiles[0](release.kernelFd)
       bootFiles[1](release.initrdFd)
     } finally { release.close() }
+    if (this.stopping) unavailable()
     const original = this.reserve(plan, fds[2], fds[3], sha256), { disk, terminal } = original
     const currentOriginal = () => {
       const prior = this.read()
@@ -304,7 +338,8 @@ export class MacUserVmPhysicalOwner {
     }
     const carrier = createMacUserSandboxVmCarrier(this.selected.coreRoot, {
       assertOwner: () => this.assertOwner(), requireCurrent: async () => {
-        if (await requireProfile() !== undefined || currentOriginal().physical_outcome !== 'held') unavailable()
+        await requireQualified()
+        if (currentOriginal().physical_outcome !== 'held') unavailable()
         for (const check of bootFiles) check()
       },
       bindOriginal: binding => this.bindOriginal(binding), confirmTerminalDirectory: binding => this.confirmTerminalDirectory(binding),
@@ -317,19 +352,48 @@ export class MacUserVmPhysicalOwner {
       },
     })
     this.currentCarrier = carrier
+    this.confirmCurrentExit = () => {
+      currentOriginal()
+      const outcome = this.recover(), settled = currentOriginal()
+      if (outcome !== 'stopped' && outcome !== 'not_started' || outcome !== settled.physical_outcome
+        || !isDeepStrictEqual(this.record.confirmDurable(), settled)) unavailable()
+    }
     const live = await carrier.launch({ ...plan, disk: { device: disk.device, inode: disk.inode, bytes: disk.bytes },
       terminal: { device: terminal.device, inode: terminal.inode } }, fds)
-    let bound = false
-    return { ...live, bindGuestChannels: async () => {
-      if (bound) unavailable()
-      bound = true
-      return bindMacUserGuestHost(live.transport, () => {
+    let binding: ReturnType<typeof bindMacUserGuestHost> | undefined
+    let stopping = false
+    const bindGuestChannels = async () => {
+      if (binding || stopping || this.stopping) unavailable()
+      binding = bindMacUserGuestHost(live.transport, () => {
         const prior = currentOriginal(), nativeProcess = prior.original?.native
-        if (prior.physical_outcome !== 'held' || !nativeProcess || !isDeepStrictEqual(nativeProcess, native().inspectProcess(nativeProcess.pid))) unavailable()
+        if (stopping || this.stopping || prior.physical_outcome !== 'held' || !nativeProcess || !isDeepStrictEqual(nativeProcess, native().inspectProcess(nativeProcess.pid))) unavailable()
         return { installation_id: this.binding.installation_id, instance_id: this.binding.instance_id,
           core_generation: original.core_generation, vm_id: original.vm_id }
       })
-    } }
+      return binding
+    }
+    const open: ReturnType<typeof macGuestWorkClient> = async limits => {
+      const check = async () => {
+        await requireQualified()
+        if (this.live?.open !== open || stopping || currentOriginal().physical_outcome !== 'held') unavailable()
+      }
+      await check()
+      const { openWork } = await (binding ?? bindGuestChannels())
+      const result = await openWork(limits)
+      try { await check(); return result } catch (error) { result.client.close(); throw error }
+    }
+    const stop = async () => {
+      stopping = true
+      const outcome = await live.stop()
+      if (outcome !== 'unknown' && this.live?.open === open) {
+        this.live = undefined
+        this.confirmCurrentExit = undefined
+      }
+      return outcome
+    }
+    this.live = { open, stop }
+    if (this.stopping) { await stop(); return unavailable() }
+    return { ...live, stop, bindGuestChannels }
   }
 
   /** Only the selected carrier's actual new OS child can complete the pre-configure write. */

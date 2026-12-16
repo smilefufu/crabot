@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import os from 'node:os'
 import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
@@ -6,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { MacUserVmOwnerRecord } from './macos-user-vm-types.js'
 import { MacUserVmPhysicalOwner, macVmFacility, macVmHostBoot, macVmRecord, macVmRegistration, macVmWriter } from './macos-user-vm-physical-owner.js'
 import { isMacUserVmOwnerRecord, macVmInitialization } from './macos-user-vm-record.js'
+import { retainMacUserVmOwner } from './macos-user-vm-startup.js'
 import { initializeMacUserVm } from './macos-user-vm-enrollment.js'
 
 const cleanups: (() => void)[] = []
@@ -48,6 +50,57 @@ function fixture() {
   } }
 }
 describe.skipIf(process.platform !== 'darwin')('macOS original VM reservations', () => {
+  it('retains the verified current installation writer until this managed Core stops, without taking over a prior VM', async () => {
+    const f = fixture()
+    f.store(f.record, { ...f.prior, original: null, physical_outcome: null })
+    const result = retainMacUserVmOwner(f.selected)
+    expect(result.reason).toBeUndefined()
+    const physical = result.owner!
+    cleanups.push(() => physical.close())
+    const addon = require('../../scripts/lib/native-build.cjs').resolveNative(f.selected.coreRoot)
+    const otherProcessCanLock = () => execFileSync(process.execPath, ['-e', `
+      const fs = require('node:fs'), [addon, writer] = process.argv.slice(1)
+      const fd = fs.openSync(writer, fs.constants.O_RDWR | fs.constants.O_NOFOLLOW)
+      try { process.stdout.write(String(require(addon).lockMacVmWriter(fd))) }
+      finally { fs.closeSync(fd) }
+    `, addon, path.join(f.facility, macVmWriter)], { encoding: 'utf8', timeout: 3000, maxBuffer: 512, env: { PATH: '/usr/bin:/bin' } }) === 'true'
+    expect(otherProcessCanLock()).toBe(false)
+    expect(physical.currentWork()).toBeUndefined()
+    await physical.closeForCore()
+    expect(otherProcessCanLock()).toBe(true)
+    const next = f.open()
+    expect(next.read().physical_outcome).toBeNull()
+    expect(next.currentWork()).toBeUndefined()
+  })
+
+  it('cannot adopt the transport or the allowance of a previous VM from its on-disk record', async () => {
+    const f = fixture(), physical = f.open()
+    expect(physical.currentWork()).toBeUndefined()
+    await physical.closeForCore()
+    expect(JSON.parse(fs.readFileSync(f.record, 'utf8'))).toEqual(f.prior)
+  })
+
+  it('holds the original writer through a pending profile check, rejecting further launches and closing without a reservation', async () => {
+    const f = fixture(), owner = f.open(), initial = { ...f.prior, original: null, physical_outcome: null }
+    f.store(f.record, initial)
+    const fds = [fs.openSync(f.disk, 'r'), fs.openSync(f.disk, 'r'), fs.openSync(f.disk, 'r+'), fs.openSync(f.terminal, 'r+')] as const
+    const profile = { vm_id: randomUUID(), cpu_count: 1, memory_bytes: 1024 ** 3,
+      kernel_sha256: '3'.repeat(64), initrd_sha256: '4'.repeat(64) }
+    let release!: () => void
+    const pending = new Promise<void>(resolve => { release = resolve })
+    try {
+      const first = owner.launchQualified(profile, fds, () => pending)
+      const stopping = owner.closeForCore()
+      expect(owner.closeForCore()).toBe(stopping)
+      expect(() => f.open()).toThrow()
+      expect(owner.currentWork()).toBeUndefined()
+      await expect(owner.launchQualified(profile, fds, () => pending)).rejects.toMatchObject({ code: 'NOT_READY' })
+      release()
+      await expect(first).rejects.toMatchObject({ code: 'NOT_READY' })
+      await stopping
+      expect(f.open().read()).toEqual(initial)
+    } finally { release(); for (const fd of fds) fs.closeSync(fd) }
+  })
 
   it('rejects an unqualified signed program before it reserves the original disk or launches a VM', async () => {
     const f = fixture(), owner = f.open(), before = owner.read()
