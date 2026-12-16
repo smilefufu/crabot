@@ -110,6 +110,10 @@ if (process.platform === 'win32') {
   if (typeof owner.createWindowsMxcExecutionOwner !== 'function' || typeof owner.unpreparedWindowsExecutionReasons !== 'function') {
     throw new Error('Release Windows execution owner is incomplete')
   }
+  const originals = stagedRequire('./scripts/lib/windows-work-originals.cjs')
+  if (typeof originals.prepareWindowsWorkOriginals !== 'function' || typeof originals.openWindowsWorkOriginals !== 'function') {
+    throw new Error('Release Windows work journal is incomplete')
+  }
   const binding = stagedRequire('./scripts/lib/process-identity.cjs')
   verifyWindowsExecutionBindings(native, binding)
 }
