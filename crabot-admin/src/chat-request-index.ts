@@ -9,6 +9,7 @@
 import { promises as fs } from 'fs'
 import { join, dirname } from 'path'
 import { randomUUID } from 'crypto'
+import { durableAtomicWriteFile } from './durable-file.js'
 
 export type ChatRequestStatus = 'pending' | 'settled' | 'expired'
 
@@ -38,7 +39,7 @@ export class ChatRequestIndex {
   /** per-request 判准互斥锁（同 ID 并发入站串行）。 */
   private readonly mutexes = new Map<string, Promise<unknown>>()
 
-  constructor(private readonly dataDir: string) {}
+  constructor(private readonly dataDir: string, private readonly durable = false) {}
 
   private get filePath(): string {
     return join(this.dataDir, 'chat-request-index.json')
@@ -71,7 +72,8 @@ export class ChatRequestIndex {
     // 「index 无条目」会让后续 delivery 被 pending 校验拒绝、答案彻底丢失且无人重试。
     // 同时链本身不得被一次失败永久污染：失败只影响本次调用方，writeTail 恢复 resolved。
     const snapshot = Array.from(this.entries.values())
-    const run = this.writeTail.then(() => writeJsonAtomic(this.filePath, snapshot))
+    const run = this.writeTail.then(() => this.durable
+      ? durableAtomicWriteFile(this.filePath, JSON.stringify(snapshot, null, 2)) : writeJsonAtomic(this.filePath, snapshot))
     this.writeTail = run.catch(() => undefined)
     await run
   }
@@ -129,8 +131,16 @@ export class ChatRequestIndex {
       ...(input.user_message_id ? { user_message_id: input.user_message_id } : {}),
       created_at: new Date().toISOString(),
     }
+    const previous = this.entries.get(input.request_id)
     this.entries.set(input.request_id, entry)
-    await this.persist()
+    try { await this.persist() }
+    catch (error) {
+      if (this.durable && this.entries.get(input.request_id) === entry) {
+        if (previous) this.entries.set(input.request_id, previous)
+        else this.entries.delete(input.request_id)
+      }
+      throw error
+    }
     return entry
   }
 

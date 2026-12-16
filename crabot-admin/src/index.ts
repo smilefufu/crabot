@@ -306,6 +306,7 @@ import {
 } from './schedule-migration.js'
 import { ModuleInstaller } from './module-installer.js'
 import { ChatManager, buildChatTaskSnapshot } from './chat-manager.js'
+import { chatIntakeHttpError, type SystemChatLogin } from './system-chat-intake.js'
 import { MediaStore } from './media-store.js'
 import { handleTmpPageRequest, resolveTmpPageBaseUrl } from './tmp-page-proxy.js'
 import {
@@ -1472,6 +1473,7 @@ export class AdminModule extends ModuleBase {
         }
       },
       this.systemExecutionTurns,
+      grant => this.currentSystemChatLogin(grant),
     )
     this.chatManager.setOnChatSessionReady(() => {
       void (async () => {
@@ -3937,6 +3939,13 @@ export class AdminModule extends ModuleBase {
   private async verifyHumanToken(token: string): Promise<JwtPayload | null> {
     const payload = await this.verifyAuthenticatedToken(token)
     return payload?.sub === 'admin' && !payload.agent_cli ? payload : null
+  }
+
+  private async currentSystemChatLogin(grant: SystemChatLogin): Promise<boolean> {
+    if (!this.systemExecutionTurns || grant.instance_id !== process.env.CRABOT_INSTANCE_ID || grant.exp * 1000 <= Date.now()) return false
+    const cred = await readCredentials(this.adminConfig.data_dir)
+    if (grant.desktop) return grant.epoch === (cred?.token_epoch ?? 0) && this.desktopSessions?.validate(grant.desktop, grant.exp) === true
+    return !!cred && cred.token_epoch === grant.epoch
   }
 
   private async handleVerifyManagedCodexHuman(params: VerifyManagedCodexHumanParams, context?: RpcHandlerContext): Promise<VerifyManagedCodexHumanResult> {
@@ -11807,14 +11816,21 @@ export class AdminModule extends ModuleBase {
     if (!RequestIdSchema.safeParse(id).success) return sendJson(res, 400, { error: '请求编号无效。' })
     if (!this.systemExecutionTurns) return sendJson(res, 404, { error: '未找到这条后台文字。' })
     if (!this.chatManager) return sendJson(res, 503, { code: 'ADMIN_CHAT_INTAKE_UNAVAILABLE', error: '暂时无法核对原消息，请稍后重试。' })
+    let action: import('crabot-client').ChatIntakeAction | undefined
     if (req.method === 'POST') {
       const body = await this.readJsonBody<{ action?: unknown }>(req, 2048).catch(() => null)
-      if (!body || Object.keys(body).join(',') !== 'action' || !ChatIntakeActionSchema.safeParse(body.action).success) {
+      const parsed = ChatIntakeActionSchema.safeParse(body?.action)
+      if (!body || Object.keys(body).join(',') !== 'action' || !parsed.success) {
         return sendJson(res, 400, { error: '请求操作无效。' })
       }
+      action = parsed.data
     }
-    // Without an original proof of non-dispatch, neither action may change a pre-upgrade request.
-    const status = await this.chatManager.getSystemTextIntake(id)
+    let status
+    try { status = await this.chatManager.getSystemTextIntake(id,action,token) }
+    catch (error) {
+      if (error instanceof RpcError && error.code === 'FORBIDDEN') return sendJson(res,403,{error:'当前人类管理会话已失效。'})
+      return sendJson(res,503,{code:'ADMIN_CHAT_INTAKE_UNAVAILABLE',error:'暂时无法核对原消息，请检查本人存储后重试。'})
+    }
     if (!await this.verifyHumanToken(token)) return sendJson(res, 403, { error: '当前人类管理会话已失效。' })
     if (!status) return sendJson(res, 404, { error: '未找到这条后台文字。' })
     return sendJson(res, 200, status)
@@ -11925,6 +11941,8 @@ export class AdminModule extends ModuleBase {
         return
       }
       const conflict = (err as { code?: string })?.code === 'ADMIN_CHAT_REQUEST_CONFLICT'
+      const failure = chatIntakeHttpError(err)
+      if (failure) return sendJson(res,failure.status,{code:failure.code,error:failure.error})
       sendJson(res, conflict ? 409 : 400, { error: err instanceof Error ? err.message : 'invalid multipart request' })
     }
   }
