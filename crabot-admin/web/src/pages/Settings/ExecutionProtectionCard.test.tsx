@@ -207,7 +207,7 @@ it.each([
   { state: 'not_ready', reasons: ['RESOURCE_UNVERIFIED'], expected: '请完整退出并重新启动 Crabot，再点「重新核验」。如果仍无法核验资源限额，请复制诊断详情，将 Windows 版本和处理器架构一起提供给管理员。' },
   { state: 'not_ready', reasons: ['PROFILE_UNQUALIFIED'], expected: '本次核验未能确认这台 Windows 电脑具备所需的沙盒能力。请记下 Windows 版本和处理器架构，连同诊断详情交给管理员核对安装包是否支持。' },
   { state: 'not_ready', reasons: ['CAPACITY_EXHAUSTED'], expected: '等待正在使用沙盒的任务结束，再核验可用额度。' },
-  { state: 'not_ready', reasons: ['PRIOR_RUNTIME_UNSETTLED'], expected: '检查上一次运行留下的任务是否已退出，保留任务目录和成果。' },
+  { state: 'not_ready', reasons: ['PRIOR_RUNTIME_UNSETTLED'], expected: 'Crabot 还无法确认上次工作是否已退出，会保留它占用的额度。请保留原任务，避免重复执行。稍后重新打开 Crabot，它会自动核对原工作。再点「重新核验」查看结果。刷新页面只能查看状态。' },
   { state: 'unknown', reasons: [], expected: '本次核验没有取得具体原因。请重新核验，若仍无法确定，可复制诊断详情给管理员。' },
 ])('only shows the relevant next step for a personal installation with $state and $reasons', async ({ state, reasons, expected }) => {
   request.mockResolvedValue({ ...status, deployment_mode: 'user', state, reason_codes: reasons,
@@ -242,6 +242,31 @@ it.each([
   await waitFor(() => expect(request).toHaveBeenCalledTimes(2))
   expect(await screen.findByText('当前无法启动需要沙盒的新任务。')).toBeVisible()
   expect(screen.getByText(/核验时间/, { selector: 'pre' })).toHaveTextContent(status.observed_at)
+  expect(request.mock.calls.map(([route, , options]) => [route, options.method ?? 'GET'])).toEqual(
+    Array(2).fill(['/execution-protection/status', 'GET']),
+  )
+})
+
+it.each([
+  ['STORAGE_UNAVAILABLE', /保留原安装目录.*额度记录.*读写权限.*磁盘空间.*占用.*不要新建或覆盖.*管理员.*重新打开 Crabot.*重新核验/],
+  ['PRIOR_RUNTIME_UNSETTLED', /上次工作.*退出.*保留.*额度.*避免重复执行.*重新打开 Crabot.*自动核对.*重新核验.*刷新页面只能查看状态/],
+] as const)('shows Windows work recovery for %s alongside the actual startup profile', async (code, advice) => {
+  const unqualified: ExecutionProtectionStatus = { ...status, deployment_mode: 'user', reason_codes: ['PROFILE_UNQUALIFIED'],
+    user_sandbox: { platform: 'win32', desired_policy: 'enabled', running_policy: 'enabled', settings_revision: 0, owner_verification: 'unavailable' } }
+  request.mockResolvedValueOnce({ ...unqualified, reason_codes: [code, 'PROFILE_UNQUALIFIED'] }).mockResolvedValueOnce(unqualified)
+  render(<ExecutionProtectionCard />)
+  const repair = await screen.findByText(advice, { selector: 'li p' })
+  expect(repair).toBeVisible()
+  expect(screen.getByText(/本次核验未能确认这台 Windows 电脑/, { selector: 'li p' })).toBeVisible()
+  fireEvent.click(screen.getByText('诊断详情'))
+  const details = screen.getByText(/PROFILE_UNQUALIFIED/, { selector: 'pre' })
+  expect(details).toHaveTextContent(code)
+  expect(details).toHaveTextContent(repair.textContent!)
+  fireEvent.click(screen.getByRole('button', { name: '重新核验' }))
+  await waitFor(() => expect(screen.queryByText(advice, { selector: 'li p' })).toBeNull())
+  expect(await screen.findByText(/本次核验未能确认这台 Windows 电脑/, { selector: 'li p' })).toBeVisible()
+  expect(screen.getByText('当前无法启动需要沙盒的新任务。')).toBeVisible()
+  expect(screen.getByText(/PROFILE_UNQUALIFIED/, { selector: 'pre' })).not.toHaveTextContent(code)
   expect(request.mock.calls.map(([route, , options]) => [route, options.method ?? 'GET'])).toEqual(
     Array(2).fill(['/execution-protection/status', 'GET']),
   )
