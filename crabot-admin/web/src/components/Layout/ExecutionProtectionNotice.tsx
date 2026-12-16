@@ -39,6 +39,11 @@ export function useExecutionProtectionSource() {
   return useContext(NoticeContext)
 }
 
+export function hasErrorResponse(error: unknown, status: number, code: string): boolean {
+  return error instanceof ClientError && error.status === status && !!error.body && typeof error.body === 'object'
+    && 'code' in error.body && error.body.code === code
+}
+
 class UnverifiedDeployment extends Error {
   constructor(readonly status: ExecutionProtectionStatus) { super('Current execution protection unavailable') }
 }
@@ -106,23 +111,32 @@ function CurrentExecutionProtectionNotice({ children }: { children: ReactNode })
   }, [restored, observation.isSuccess, status])
 
   useEffect(() => {
-    if (!status || observation.isError) return
-    if (user?.running_policy === 'disabled' || status.state === 'ready') {
-      clearNotice()
-      return
+    const readFailure = scope + '/status-unavailable'
+    let incident: string, message: string
+    if (hasErrorResponse(observation.error, 503, 'SERVICE_UNAVAILABLE')
+        && !suspended && !restored && user?.running_policy !== 'disabled') {
+      incident = readFailure
+      message = '暂时无法核实本实例的沙盒状态。'
+    } else {
+      if (notified.current?.incident === readFailure && !observation.isPending) clearNotice()
+      if (!status || observation.isError) return
+      if (user?.running_policy === 'disabled' || status.state === 'ready') {
+        clearNotice()
+        return
+      }
+      if (status.state !== 'not_ready') return
+      incident = scope + '/' + status.deployment_mode + '/' + [...new Set(status.reason_codes)].sort().join(',')
+      message = status.deployment_mode === 'system'
+        ? '本实例的沙盒未就绪，新任务暂时无法启动。请查看原因和管理员修复步骤。'
+        : '沙盒未就绪，需要沙盒的新任务暂时无法启动。'
     }
-    if (status.state !== 'not_ready') return
-    const incident = scope + '/' + status.deployment_mode + '/' + [...new Set(status.reason_codes)].sort().join(',')
     if (notified.current?.incident === incident) return
     clearNotice()
-    const message = status.deployment_mode === 'system'
-      ? '本实例的沙盒未就绪，新任务暂时无法启动。请查看原因和管理员修复步骤。'
-      : '沙盒未就绪，需要沙盒的新任务暂时无法启动。'
     const id = warning(message, {
       action: { label: '查看原因', onClick: () => { if (notified.current?.incident === incident) navigate(settingsUrl) } },
     })
     notified.current = { incident, id }
-  }, [scope, status, user, observation.isError, warning, clearNotice, navigate])
+  }, [scope, status, user, observation.error, observation.isError, observation.isPending, suspended, restored, warning, clearNotice, navigate])
 
   let currentStatus = status
   if (observation.isError) {
