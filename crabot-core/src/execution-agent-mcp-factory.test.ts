@@ -159,7 +159,7 @@ describe('authorized standard Scrapling desktop preparation', () => {
   })
 })
 
-describe('bundled Git call capacity', () => {
+describe('bundled LSP call capacity', () => {
   it.each([
     ['matching installation', 1024 ** 3, 128, '', 2],
     ['less memory', 1024 ** 3 - 1, 128, '', 1],
@@ -167,12 +167,17 @@ describe('bundled Git call capacity', () => {
     ['custom script', 1024 ** 3, 128, 'args', 1],
     ['custom interpreter', 1024 ** 3, 128, 'command', 1],
     ['custom environment', 1024 ** 3, 128, 'env', 1],
+    ['retired Git service', 1024 ** 3, 128, 'retired', 1],
     ['alias', 1024 ** 3, 128, 'server_name', 1],
   ] as const)('uses the original workload limits for %s', async (_case, memory_bytes, pids, field, expected) => {
     const root = '/fixed/installation'
     const request: Extract<AgentMcpRequest, { operation: 'open' }> = {
       operation: 'open', preparation_id: 'a0000000-0000-4000-8000-000000000001',
-      server_name: 'git', command: 'node', args: [path.join(root, 'crabot-mcp-tools/dist/git/main.js')], env: {},
+      server_name: 'lsp', command: 'node', args: [path.join(root, 'crabot-mcp-tools/dist/lsp/main.js')], env: {},
+    }
+    if (field === 'retired') {
+      request.server_name = 'git'
+      request.args = [path.join(root, 'crabot-mcp-tools/dist/git/main.js')]
     }
     if (field === 'args') request.args = [path.join(root, 'custom.js')]
     if (field === 'command') request.command = 'nodejs'
@@ -210,8 +215,8 @@ describe('original MCP stop after consumed metadata retirement', () => {
       record = null
     }) }
     const preparation = beginAgentMcpDomain('/fixed/installation', async () => client as any, {
-      operation: 'open', preparation_id: 'a0000000-0000-4000-8000-000000000001', server_name: 'git',
-      command: 'node', args: ['/fixed/installation/crabot-mcp-tools/dist/git/main.js'], env: {},
+      operation: 'open', preparation_id: 'a0000000-0000-4000-8000-000000000001', server_name: 'lsp',
+      command: 'node', args: ['/fixed/installation/crabot-mcp-tools/dist/lsp/main.js'], env: {},
     }, new AbortController().signal, owner, { memory_bytes: 1024 ** 3, pids: 192 })
     return { preparation, client, call, missing: () => record === null,
       loseRecord: () => { record = null;stopUnknown = true },

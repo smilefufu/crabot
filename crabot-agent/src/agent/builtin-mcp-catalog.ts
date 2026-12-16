@@ -5,7 +5,7 @@ import { sha256CanonicalJson } from 'crabot-shared'
 import type { MCPServerConfig } from '../types.js'
 import { ManagedMcpCallError } from './managed-mcp-calls.js'
 
-const servers = ['git', 'lsp', 'scrapling'] as const
+const servers = ['lsp', 'scrapling'] as const
 type BuiltinServer = typeof servers[number]
 export type McpToolSchema = {
   name: string
@@ -36,7 +36,7 @@ function readCatalogue(root: string): Record<BuiltinServer, Tool[]> {
         || new Set(tools.map(tool => tool.name)).size !== tools.length) throw new Error('Invalid fixed MCP definitions')
       return tools
     }
-    return { git: readServer('git'), lsp: readServer('lsp'), scrapling: readServer('scrapling') }
+    return { lsp: readServer('lsp'), scrapling: readServer('scrapling') }
   } finally {
     closeSync(file)
   }
@@ -48,7 +48,7 @@ export function createBuiltinMcpCatalogue(root: string, dataDir: string): Builti
   return config => {
     if (config.transport !== 'stdio' || config.url !== undefined || config.headers !== undefined) return
     const { name } = config
-    if (name === 'git' || name === 'lsp') {
+    if (name === 'lsp') {
       if (config.command !== 'node' || config.args?.length !== 1 || config.args[0] !== path.join(root, 'crabot-mcp-tools', 'dist', name, 'main.js')
         || Object.keys(config.env ?? {}).length !== 0) return
     } else if (name === 'scrapling') {

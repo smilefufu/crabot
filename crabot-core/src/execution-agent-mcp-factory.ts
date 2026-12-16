@@ -26,10 +26,10 @@ export interface ManagedScraplingDesktopPreparation {
 export function beginAgentMcpDomain(root: string, connect: () => Promise<Client>, request: Open, signal: AbortSignal,
   expectedOwner: ExecutionResourceOwner, work: ExecutionResourceVector,
   desktop?: ManagedScraplingDesktopPreparation): AgentMcpPreparation {
-  const bundledGit = request.server_name === 'git' && request.command === 'node'
-    && request.args.length === 1 && request.args[0] === path.join(root, 'crabot-mcp-tools/dist/git/main.js')
+  const bundledLsp = request.server_name === 'lsp' && request.command === 'node'
+    && request.args.length === 1 && request.args[0] === path.join(root, 'crabot-mcp-tools/dist/lsp/main.js')
     && Object.keys(request.env).length === 0
-  const call_concurrency = bundledGit && work.memory_bytes >= 1024 ** 3 && work.pids >= 128 ? 2 : 1
+  const call_concurrency = bundledLsp && work.memory_bytes >= 1024 ** 3 && work.pids >= 128 ? 2 : 1
   const execution_id = 'mcp-' + randomUUID()
   let owner: ExecutionResourceOwner | undefined, channel: ExecutionDomainChannel | undefined
   let sent = false, knownFailure = false

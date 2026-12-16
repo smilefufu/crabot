@@ -63,11 +63,10 @@ async function discover(name, command, args) {
 }
 
 try {
-  const git = await discover('git', node, [path.join(root, 'crabot-mcp-tools/dist/git/main.js')])
   const lsp = await discover('lsp', node, [path.join(root, 'crabot-mcp-tools/dist/lsp/main.js')])
   const browser = await discover('scrapling', path.join(scraplingDirectory, scraplingManifest.command),
     ['-I', '-B', path.join(scraplingDirectory, 'server.py')])
-  const catalogue = JSON.stringify({ schema_version: 1, servers: { git, lsp, scrapling: browser } }) + '\n'
+  const catalogue = JSON.stringify({ schema_version: 1, servers: { lsp, scrapling: browser } }) + '\n'
   if (Buffer.byteLength(catalogue) > allowedBytes) throw new Error('Fixed MCP catalogue exceeds its byte limit')
   await fs.writeFile(output, catalogue, { flag: 'wx', mode: 0o644 })
 } finally {

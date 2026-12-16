@@ -9,7 +9,6 @@ export interface ManagedMcpConnection {
   transport: ManagedMcpTransport
 }
 
-const idleGitMs = 30_000
 const maximumUsers = 10
 const cancelled = () => new ManagedMcpCallError('cancelled')
 
@@ -30,7 +29,6 @@ export class ManagedMcpOnDemand {
   private retired = false
   private restarting = false
   private uses = 0
-  private idle?: NodeJS.Timeout
   private lastError?: ManagedMcpCallError
   private lastConnectedAt?: string
   private lastUpdatedAt = new Date().toISOString()
@@ -65,7 +63,6 @@ export class ManagedMcpOnDemand {
     if (this.retired || this.restarting) throw new ManagedMcpCallError('not_ready')
     if (this.uses >= maximumUsers) throw new ManagedMcpCallError('capacity_wait')
     this.uses++
-    clearTimeout(this.idle)
     try {
       const connection = await waitForConnection(this.ensureOpen(requireIdle), signal)
       if (signal.aborted) throw cancelled()
@@ -75,10 +72,7 @@ export class ManagedMcpOnDemand {
       return await invoke(connection)
     } finally {
       this.uses--
-      if (this.uses === 0) {
-        this.opening?.abort.abort()
-        this.scheduleIdle()
-      }
+      if (this.uses === 0) this.opening?.abort.abort()
     }
   }
 
@@ -150,7 +144,6 @@ export class ManagedMcpOnDemand {
   }
 
   private async stopCurrent(): Promise<void> {
-    clearTimeout(this.idle)
     const opening = this.opening
     opening?.abort.abort()
     await opening?.promise.catch(() => {})
@@ -162,7 +155,6 @@ export class ManagedMcpOnDemand {
   private stopConnection(connection: ManagedMcpConnection): Promise<void> {
     if (this.stopping) return this.stopping
     if (this.connection === connection) this.connection = undefined
-    clearTimeout(this.idle)
     // The SDK clears client.transport as soon as the stream closes. Keep the original
     // transport's close receipt so that local disconnection cannot look like cleanup.
     const stop = Promise.resolve().then(() => connection.transport.close()).then(() => {
@@ -176,17 +168,6 @@ export class ManagedMcpOnDemand {
     })
     this.stopping = stop
     return stop
-  }
-
-  private scheduleIdle(): void {
-    const current = this.connection
-    if (this.name !== 'git' || !current || this.retired || this.restarting || current.transport.pausedCalls) return
-    this.idle = setTimeout(() => {
-      if (this.uses === 0 && this.connection === current && !current.transport.pausedCalls) {
-        void this.stopConnection(current).catch(() => {})
-      }
-    }, idleGitMs)
-    this.idle.unref()
   }
 
   private setError(error: ManagedMcpCallError | undefined): void {

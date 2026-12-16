@@ -11,9 +11,9 @@ import type { AgentMcpByteChannel, AgentMcpPreparation } from './execution-agent
 import type { ManagedScraplingDesktopPreparation } from './execution-agent-mcp-factory.js'
 import type { ExecutionResourceVector } from './execution-resource-types.js'
 
-type OpenGit = Extract<AgentMcpRequest, { operation: 'open' }>
+type OpenMcp = Extract<AgentMcpRequest, { operation: 'open' }>
 type WorkIds = Readonly<{ domain_id: string; execution_id: string }>
-export type WindowsBuiltinWorkReference = WorkIds & ({ readonly kind: 'git' } | {
+export type WindowsBuiltinWorkReference = WorkIds & ({ readonly kind: 'lsp' } | {
   readonly kind: 'bash'; readonly task_workspace: Readonly<ExecutionTaskWorkspaceBinding>; readonly source_sha256: string; readonly stdin_bytes: number
 })
 export type WindowsBuiltinStopProof = Readonly<{ state: 'not_created' } | {
@@ -188,13 +188,13 @@ export function createWindowsBuiltinExecution(root: string, work: ExecutionResou
   if (!/^[a-z]:\\/i.test(root) || win32.normalize(root) !== root || !Number.isSafeInteger(work.pids) || work.pids <= 0
     || !Number.isSafeInteger(work.memory_bytes) || work.memory_bytes <= 0) throw refuse()
   const callConcurrency = work.memory_bytes >= 1024 ** 3 && work.pids >= 128 ? 2 : 1
-  const gitMain = win32.join(root, 'crabot-mcp-tools', 'dist', 'git', 'main.js')
+  const lspMain = win32.join(root, 'crabot-mcp-tools', 'dist', 'lsp', 'main.js')
   const shells = new Map<string, WindowsBuiltinAttempt>()
-  function beginMcp(request: OpenGit, signal: AbortSignal, desktop?: ManagedScraplingDesktopPreparation, verifyCurrent?: () => void): AgentMcpPreparation {
+  function beginMcp(request: OpenMcp, signal: AbortSignal, desktop?: ManagedScraplingDesktopPreparation, verifyCurrent?: () => void): AgentMcpPreparation {
     if (typeof verifyCurrent !== 'function') throw refuse()
-    if (desktop || request.server_name !== 'git' || request.command !== 'node' || request.args.length !== 1 || request.args[0] !== gitMain
+    if (desktop || request.server_name !== 'lsp' || request.command !== 'node' || request.args.length !== 1 || request.args[0] !== lspMain
       || Object.keys(request.env).length !== 0) throw refuse('FORBIDDEN')
-    const original = Object.freeze({ kind: 'git' as const, domain_id: randomUUID(), execution_id: 'mcp-' + randomUUID() })
+    const original = Object.freeze({ kind: 'lsp' as const, domain_id: randomUUID(), execution_id: 'mcp-' + randomUUID() })
     const attempt = new WindowsBuiltinAttempt(original, originals, owner, signal, verifyCurrent)
     return {
       call_concurrency: callConcurrency, channel: attempt.channel,

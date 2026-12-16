@@ -45,7 +45,7 @@ export class ManagedMcpCalls {
     return this.unavailable?.code === 'outcome_unknown' ? this.unavailable.message : undefined
   }
 
-  allowsParallelRead(name: string): boolean { return this.capacity === 2 && name === 'git_log' }
+  allowsParallelRead(name: string): boolean { return this.capacity === 2 && name === 'document_symbols' }
 
   async run<T>(name: string, controller: AbortController, assertCurrent: () => void, invoke: () => Promise<T>, authorize?: () => Promise<void>): Promise<T> {
     const { signal } = controller

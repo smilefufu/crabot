@@ -15,22 +15,21 @@ function managedConnection(close = vi.fn(async (): Promise<void> => {})) {
   return { client: client as unknown as Client, transport, close }
 }
 
-const catalogue = [{ name: 'git_log', inputSchema: { type: 'object' } }]
+const catalogue = [{ name: 'document_symbols', inputSchema: { type: 'object' } }]
 const signal = () => new AbortController().signal
 
 describe('on-demand managed MCP lifecycle', () => {
-  it('starts fresh only after the original idle Git transport has confirmed cleanup', async () => {
+  it('starts fresh only after the original disconnected transport has confirmed cleanup', async () => {
     vi.useFakeTimers()
     let confirmStop!: () => void
     const first = managedConnection(vi.fn(() => new Promise<void>(resolve => { confirmStop = resolve })))
     const second = managedConnection()
     const open = vi.fn().mockResolvedValueOnce(first).mockResolvedValueOnce(second)
-    const service = new ManagedMcpOnDemand('git', catalogue, open)
+    const service = new ManagedMcpOnDemand('lsp', catalogue, open)
     try {
       await service.use(signal(), async connection => expect(connection).toBe(first))
-      await vi.advanceTimersByTimeAsync(29_999)
-      expect(first.close).not.toHaveBeenCalled()
-      await vi.advanceTimersByTimeAsync(1)
+      first.client.onclose?.()
+      await vi.advanceTimersByTimeAsync(0)
       expect(first.close).toHaveBeenCalledOnce()
       expect(service.status.status).toBe('disconnected')
       const waiting = service.use(signal(), async connection => connection)
@@ -53,10 +52,11 @@ describe('on-demand managed MCP lifecycle', () => {
       if (requireIdle) throw new ManagedMcpCallError('capacity_wait')
       return first
     })
-    const service = new ManagedMcpOnDemand('git', catalogue, open)
+    const service = new ManagedMcpOnDemand('lsp', catalogue, open)
     try {
       await service.use(signal(), async () => {})
-      await vi.advanceTimersByTimeAsync(30_000)
+      first.client.onclose?.()
+      await vi.advanceTimersByTimeAsync(0)
       expect(first.close).toHaveBeenCalledOnce()
       expect(service.status).toMatchObject({ status: 'error', last_error: expect.stringContaining('MCP_CLEANUP_OUTCOME_UNKNOWN') })
       expect(service.client).toBeUndefined()
@@ -81,7 +81,7 @@ describe('on-demand managed MCP lifecycle', () => {
       if (!confirmed) throw new ManagedMcpCallError('capacity_wait')
       return second
     })
-    const service = new ManagedMcpOnDemand('git', catalogue, open)
+    const service = new ManagedMcpOnDemand('lsp', catalogue, open)
     try {
       await service.use(signal(), async () => {})
       await expect(service.close()).rejects.toMatchObject({ code: 'cleanup_unknown' })
@@ -119,7 +119,7 @@ describe('on-demand managed MCP lifecycle', () => {
     expect(opened.close).toHaveBeenCalledOnce()
   })
 
-  it.each(['lsp', 'scrapling'])('keeps state for used %s when idle', async name => {
+  it.each(['lsp', 'scrapling', 'git'])('keeps state for used %s when idle', async name => {
     vi.useFakeTimers()
     const connection = managedConnection()
     const service = new ManagedMcpOnDemand(name, catalogue, async () => connection)

@@ -27,7 +27,7 @@ async function fixture(t, scope = 'user') {
   const version = '1.2.3'
   for (const name of ['package.json', 'product-runtime.json']) await file(name, JSON.stringify({version}))
   for (const name of ['cli.mjs', 'bin/crabot.exe', '.product-runtime/node/node.exe', '.product-runtime/git/bin/bash.exe',
-    '.product-runtime/git/cmd/git.exe', 'crabot-mcp-tools/dist/git/main.js']) await file(name, name)
+    '.product-runtime/git/cmd/git.exe', 'crabot-mcp-tools/dist/lsp/main.js']) await file(name, name)
   await file(mxc, await fs.readFile(fileURLToPath(new URL('../../../' + mxc, import.meta.url))))
   await writeCoreRelease(stage, { schema_version: 1, platform: 'win32', arch: 'x64', commit: '1'.repeat(40), source_dirty: false, version })
   const id = digest(await fs.readFile(path.join(stage, 'core-files.json')))
@@ -75,8 +75,8 @@ test('selected CLI checks the actual fixed payload and refuses a changed Core, p
   assert.equal(material.launcher.path, path.join(f.coreRoot, 'bin/crabot.exe'))
   assert.equal(material.launcher.sha256, digest('bin/crabot.exe'))
   assert.equal(material.executable.path, path.join(f.coreRoot, mxc))
-  const { gitServer } = await material.readTools('git', signal)
-  assert.equal(gitServer.path, path.join(f.coreRoot, 'crabot-mcp-tools/dist/git/main.js'))
+  const { lspServer } = await material.readTools('lsp', signal)
+  assert.equal(lspServer.path, path.join(f.coreRoot, 'crabot-mcp-tools/dist/lsp/main.js'))
   await material.requireCurrent(signal)
   await f.publish({generation: randomUUID()})
   await assert.rejects(material.requireCurrent(signal))
@@ -95,14 +95,26 @@ test('selected CLI checks the actual fixed payload and refuses a changed Core, p
   await assert.rejects(material.requireCurrent(signal))
 })
 
-test('a changed Git program blocks only Git and is detected again before the next use', async t => {
+test('Git CLI is checked independently of the Node language server', async t => {
+  const f = await fixture(t)
+  const material = await f.read(), signal = new AbortController().signal
+  const tools = await material.readTools('git', signal)
+  assert.deepEqual(Object.keys(tools), ['git'])
+  await fs.writeFile(tools.git.path, 'modified')
+  await assert.rejects(material.readTools('git', signal))
+  assert.deepEqual(Object.keys(await material.readTools('lsp', signal)), ['node', 'lspServer'])
+})
+
+test('a changed LSP program blocks only LSP and is detected again before the next use', async t => {
   const f = await fixture(t)
   const original = await f.read(), signal = new AbortController().signal
-  const server = path.join(f.coreRoot, 'crabot-mcp-tools/dist/git/main.js')
-  await fs.writeFile(server, 'Crabot-mcp-tools/dist/git/main.js')
+  const server = path.join(f.coreRoot, 'crabot-mcp-tools/dist/lsp/main.js')
+  await fs.writeFile(server, 'Crabot-mcp-tools/dist/lsp/main.js')
   const reopened = await f.read()
   for (const material of [original, reopened]) {
-    await assert.rejects(material.readTools('git', signal))
+    await assert.rejects(material.readTools('lsp', signal))
+    const { git } = await material.readTools('git', signal)
+    assert.equal(git.sha256, digest('.product-runtime/git/cmd/git.exe'))
     const { bash } = await material.readTools('bash', signal)
     assert.equal(bash.sha256, digest('.product-runtime/git/bin/bash.exe'))
     await assert.rejects(material.readTools('other', signal))

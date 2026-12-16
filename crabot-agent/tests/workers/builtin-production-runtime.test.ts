@@ -290,12 +290,28 @@ describe('builtin worker 生产装配（PR F 第 2 步）', () => {
     expect(llm.adapter.stream).not.toHaveBeenCalled()
   })
 
-  it('routes protected personal tools to Core and publishes builtin Git without opening a work domain', async () => {
-    const tool = { name: 'git_log', inputSchema: { type: 'object', properties: {} } }
+  it('refuses a stale catalogue for the installed LSP without treating custom servers as builtins', async () => {
+    const tool = { name: 'document_symbols', inputSchema: { type: 'object' } }
+    const lsp = { name: 'lsp', transport: 'stdio' as const, command: 'node',
+      args: [join(tmpRoot, 'crabot-mcp-tools', 'dist', 'lsp', 'main.js')] }
+    const read = catalogue.createBuiltinMcpCatalogue(tmpRoot, tmpRoot)
+    expect(read({ ...lsp, args: [join(tmpRoot, 'custom.js')] })).toBeUndefined()
+    expect(read({ ...lsp, env: { EXTRA: '1' } })).toBeUndefined()
+    for (const servers of [{ git: [tool], lsp: [tool], scrapling: [tool] }, { lsp: [], scrapling: [tool] }]) {
+      await fs.writeFile(join(tmpRoot, 'builtin-mcp-catalog.json'), JSON.stringify({ schema_version: 1, servers }), { mode: 0o600 })
+      expect(() => read(lsp)).toThrow('MCP_CATALOG_UNAVAILABLE')
+    }
+  })
+
+  it('routes protected personal tools to Core and publishes builtin LSP without opening a work domain', async () => {
+    const tool = { name: 'document_symbols', inputSchema: { type: 'object', properties: {} } }
     await fs.writeFile(join(tmpRoot, 'builtin-mcp-catalog.json'), JSON.stringify({
-      schema_version: 1, servers: { git: [tool], lsp: [tool], scrapling: [tool] },
+      schema_version: 1, servers: { lsp: [tool], scrapling: [tool] },
     }), { mode: 0o600 })
     const originalCatalogue = catalogue.createBuiltinMcpCatalogue
+    const readCatalogue = originalCatalogue(tmpRoot, tmpRoot)
+    expect(readCatalogue({ name: 'git', transport: 'stdio', command: 'node',
+      args: [join(tmpRoot, 'crabot-mcp-tools', 'dist', 'git', 'main.js')] })).toBeUndefined()
     vi.spyOn(catalogue, 'createBuiltinMcpCatalogue').mockImplementation((_root, data) => originalCatalogue(tmpRoot, data))
     const { internals } = boot()
     const root = '/opt/crabot-user-sandbox'
@@ -315,9 +331,9 @@ describe('builtin worker 生产装配（PR F 第 2 步）', () => {
       expect(files.every(tool => tool.traceMetadata?.managed_file_tool)).toBe(true)
       expect(typeof agent.builtinBgRegistry.managedShellRpc()).toBe('function')
       expect(typeof agent.scheduleScriptRunner.deps.managedScript()).toBe('function')
-      await agent.mcpConnector.connectAll([{ name: 'git', transport: 'stdio', command: 'node',
-        args: [join(tmpRoot, 'crabot-mcp-tools', 'dist', 'git', 'main.js')] }])
-      expect(agent.mcpConnector.getAllTools().map(available => available.name)).toContain('mcp__git__git_log')
+      await agent.mcpConnector.connectAll([{ name: 'lsp', transport: 'stdio', command: 'node',
+        args: [join(tmpRoot, 'crabot-mcp-tools', 'dist', 'lsp', 'main.js')] }])
+      expect(agent.mcpConnector.getAllTools().map(available => available.name)).toContain('mcp__lsp__document_symbols')
       expect(vi.mocked(internals.rpcClient.callModuleManagerSensitive).mock.calls.some(([method]) => method === 'agent_mcp')).toBe(false)
     } finally { vi.unstubAllGlobals() }
   })

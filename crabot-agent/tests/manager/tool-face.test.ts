@@ -792,17 +792,17 @@ describe('buildManagerToolFace', () => {
     expect(buildManagerToolFace({ ...deps, externalMcpTools: [current] })).toEqual(restored)
   })
 
-  it('keeps the managed Git read qualification through the Manager authorization wrapper', async () => {
+  it('keeps the managed LSP read qualification through the Manager authorization wrapper', async () => {
     let permitted = true
     const call = vi.fn(async () => ({ output: 'qualified read', isError: false }))
-    const git = { name: 'mcp__git__git_log', description: 'read repository history', category: 'mcp_skill' as const,
+    const lsp = { name: 'mcp__lsp__document_symbols', description: 'list code symbols', category: 'mcp_skill' as const,
       inputSchema: { type: 'object' }, isReadOnly: true, [managedMcpParallelRead]: true, call }
     const state = createManagerToolFaceState()
-    const deps = makeDeps({ faceState: state, candidatePermissions: permissions, externalMcpTools: [git],
+    const deps = makeDeps({ faceState: state, candidatePermissions: permissions, externalMcpTools: [lsp],
       authorizeExternalMcpTool: async () => permitted })
     const face = buildManagerToolFace(deps)
-    await face.find(tool => tool.name === 'load_tool_family')!.call({ family: 'mcp__git' }, {})
-    const exposed = buildManagerToolFace(deps).find(tool => tool.name === git.name)!
+    await face.find(tool => tool.name === 'load_tool_family')!.call({ family: 'mcp__lsp' }, {})
+    const exposed = buildManagerToolFace(deps).find(tool => tool.name === lsp.name)!
     expect(exposed.isReadOnly).toBe(true)
     expect(await exposed.call({}, {})).toEqual({ output: 'qualified read', isError: false })
     permitted = false

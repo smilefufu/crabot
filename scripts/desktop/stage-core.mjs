@@ -29,6 +29,8 @@ async function copySource(source, target, { module = false, python = false } = {
     filter: item => {
       const relative = path.relative(source, item), parts = relative.split(path.sep)
       const repositoryPath = path.relative(root, item).split(path.sep).join('/')
+      // Incremental TypeScript builds can leave the retired server in dist.
+      if (repositoryPath === 'crabot-mcp-tools/dist/git') return false
       const compiled = repositoryPath === 'dist' || repositoryPath.startsWith('dist/') || /^crabot-[^/]+\/dist(?:\/|$)/.test(repositoryPath)
       if (!compiled && !trackedFiles.has(repositoryPath) && !trackedDirectories.has(repositoryPath)) return false
       if (parts.some(part => excluded.has(part))) return false

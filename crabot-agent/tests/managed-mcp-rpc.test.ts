@@ -16,11 +16,11 @@ import type { connectExecutionControl } from '../../crabot-core/src/execution-co
 import type { ExecutionControlDomain, ExecutionControlOutputChunk } from '../../crabot-core/src/execution-control-types.js'
 import type { AgentMcpRequest } from 'crabot-shared'
 
-const tools = ['echo', 'large', 'git_log'].map(name => ({
+const tools = ['echo', 'large', 'document_symbols'].map(name => ({
   name,
   inputSchema: { type: 'object', properties: { text: { type: 'string' } } },
 }))
-const fixedGit = { name: 'git', transport: 'stdio', command: 'node', args: ['/fixed/release/crabot-mcp-tools/dist/git/main.js'] } as const
+const fixedLsp = { name: 'lsp', transport: 'stdio', command: 'node', args: ['/fixed/release/crabot-mcp-tools/dist/lsp/main.js'] } as const
 
 /** Actual SDK, Agent factory, Core broker/registry/factory/channel. Root/OS and authentication are explicit doubles. */
 async function fixture(loseOpenReply = false, echo = async (text: string) => text, failFirstPreparation = false) {
@@ -110,7 +110,7 @@ async function fixture(loseOpenReply = false, echo = async (text: string) => tex
 }
 
 describe('Agent stdio through actual Core MCP wiring', () => {
-  it('lists the standard Git tools before any open and shares the first domain only for still authorized calls', async () => {
+  it('lists the standard LSP tools before any open and shares the first domain only for still authorized calls', async () => {
     const received = vi.fn(async (text: string) => text)
     const f = await fixture(false, received)
     let release!: () => void
@@ -120,12 +120,12 @@ describe('Agent stdio through actual Core MCP wiring', () => {
       return f.factory(...args)
     })
     const connector = new McpConnector(factory, () => tools)
-    const config = { ...fixedGit, args: [...fixedGit.args] }
+    const config = { ...fixedLsp, args: [...fixedLsp.args] }
     try {
       await connector.replaceWith(await connector.prepareReplacement([config]))
       expect(connector.count).toBe(0)
-      expect(connector.getServerStatuses()).toMatchObject([{ name: 'git', status: 'on_demand', tool_count: 3 }])
-      const tool = connector.getAllTools().find(tool => tool.name === 'mcp__git__git_log')!
+      expect(connector.getServerStatuses()).toMatchObject([{ name: 'lsp', status: 'on_demand', tool_count: 3 }])
+      const tool = connector.getAllTools().find(tool => tool.name === 'mcp__lsp__document_symbols')!
       expect(tool.isReadOnly).toBe(false)
       await expect(tool.call({}, {})).resolves.toMatchObject({ traceMetadata: { mcp_status: 'permission_changed' } })
       expect(factory).not.toHaveBeenCalled()
@@ -142,8 +142,8 @@ describe('Agent stdio through actual Core MCP wiring', () => {
       await expect(second).resolves.toMatchObject({ output: 'still authorized', isError: false })
       expect(received.mock.calls).toEqual([['still authorized']])
       expect(f.creates).toHaveBeenCalledOnce()
-      expect(connector.getAllTools().find(tool => tool.name === 'mcp__git__git_log')?.isReadOnly).toBe(true)
-      expect(connector.getServerStatuses()).toMatchObject([{ name: 'git', status: 'connected', tool_count: 3 }])
+      expect(connector.getAllTools().find(tool => tool.name === 'mcp__lsp__document_symbols')?.isReadOnly).toBe(true)
+      expect(connector.getServerStatuses()).toMatchObject([{ name: 'lsp', status: 'connected', tool_count: 3 }])
       const lostAtDispatch = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false)
       await expect(tool.call({ text: 'expired in dispatch' }, { authorizeMcpCall: lostAtDispatch })).resolves.toMatchObject({
         isError: true, traceMetadata: { mcp_status: 'permission_changed' },
@@ -163,7 +163,7 @@ describe('Agent stdio through actual Core MCP wiring', () => {
     const f = await fixture(false, received)
     const connector = new McpConnector(f.factory, () => tools.slice(0, 1))
     try {
-      await connector.connectAll([{ ...fixedGit, args: [...fixedGit.args] }])
+      await connector.connectAll([{ ...fixedLsp, args: [...fixedLsp.args] }])
       const tool = connector.getAllTools()[0]
       const authorization = { authorizeMcpCall: async () => true }
       await expect(tool.call({ text: 'must not dispatch' }, authorization)).resolves.toMatchObject({
@@ -191,9 +191,9 @@ describe('Agent stdio through actual Core MCP wiring', () => {
     })
     const connector = new McpConnector(f.factory)
     try {
-      await connector.connectAll([{ name: 'git', command: 'node', args: ['/fixed/release/crabot-mcp-tools/dist/git/main.js'] }])
+      await connector.connectAll([{ name: 'lsp', command: 'node', args: ['/fixed/release/crabot-mcp-tools/dist/lsp/main.js'] }])
       expect(connector.count).toBe(1)
-      const tool = connector.getAllTools().find(t => t.name === 'mcp__git__git_log')!
+      const tool = connector.getAllTools().find(t => t.name === 'mcp__lsp__document_symbols')!
       const [first, second] = await Promise.all([
         tool.call({ text: 'one' }, {} as never),
         tool.call({ text: 'two' }, {} as never),
@@ -203,7 +203,7 @@ describe('Agent stdio through actual Core MCP wiring', () => {
       expect([first.output, second.output]).toEqual(['one', 'two'])
       expect(f.creates).toHaveBeenCalledOnce()
       expect(f.stops).not.toHaveBeenCalled()
-      expect(f.launch()).toMatchObject({ argv: ['/opt/crabot-runtime/bin/node', '/opt/crabot-runtime/crabot-mcp-tools/dist/git/main.js'], cwd: '/workspace' })
+      expect(f.launch()).toMatchObject({ argv: ['/opt/crabot-runtime/bin/node', '/opt/crabot-runtime/crabot-mcp-tools/dist/lsp/main.js'], cwd: '/workspace' })
       expect(f.requests.every(r => !('domain_id' in r) && !('owner' in r) && !('profile_id' in r))).toBe(true)
     } finally {
       releaseResponses()
@@ -213,18 +213,18 @@ describe('Agent stdio through actual Core MCP wiring', () => {
     expect(f.stops).toHaveBeenCalledOnce()
     // Initialization, tool discovery, concurrent calls and cleanup observe the broker's real timer.
   }, 15_000)
-  it('reconnects only the requested Git MCP after Core confirms the previously unknown original stop', async () => {
+  it('reconnects only the requested LSP MCP after Core confirms the previously unknown original stop', async () => {
     const f = await fixture(false, undefined, true)
     const connector = new McpConnector(f.factory, () => tools)
-    const config = { ...fixedGit, args: [...fixedGit.args] }
+    const config = { ...fixedLsp, args: [...fixedLsp.args] }
     try {
       await connector.connectAll([config])
       expect(await connector.reconnectOne(config)).toMatchObject({
         status: 'error', last_error: expect.stringContaining('MCP_CLEANUP_OUTCOME_UNKNOWN'),
       })
       const authorization = { role: 'manager', entry: 'mcp_skill', available: () => true, check: async () => allowed } as const
-      const git = () => authorizeTool(connector.getAllTools().find(tool => tool.name === 'mcp__git__git_log')!, authorization)
-      expect(await git().call({ text: 'old-task' }, {})).toMatchObject({
+      const lsp = () => authorizeTool(connector.getAllTools().find(tool => tool.name === 'mcp__lsp__document_symbols')!, authorization)
+      expect(await lsp().call({ text: 'old-task' }, {})).toMatchObject({
         isError: true, traceMetadata: { mcp_status: 'cleanup_unknown' },
       })
       expect(await connector.reconnectOne(config)).toMatchObject({ status: 'error' })
@@ -232,8 +232,8 @@ describe('Agent stdio through actual Core MCP wiring', () => {
       expect(f.stops).toHaveBeenCalledOnce()
 
       f.confirmOriginalStop()
-      expect(await connector.reconnectOne(config)).toMatchObject({ name: 'git', status: 'connected' })
-      expect(await git().call({ text: 'new-task' }, {})).toMatchObject({ output: 'new-task' })
+      expect(await connector.reconnectOne(config)).toMatchObject({ name: 'lsp', status: 'connected' })
+      expect(await lsp().call({ text: 'new-task' }, {})).toMatchObject({ output: 'new-task' })
       expect(f.creates).toHaveBeenCalledTimes(2)
       expect(f.stops).toHaveBeenCalledOnce()
       const openings = f.requests.filter(request => request.operation === 'open')
@@ -248,7 +248,7 @@ describe('Agent stdio through actual Core MCP wiring', () => {
   it('retains exact configuration identity across failed disable and restore so explicit recovery can reach Core', async () => {
     const f = await fixture(false, undefined, true)
     const connector = new McpConnector(f.factory, () => tools)
-    const config = { ...fixedGit, args: [...fixedGit.args] }
+    const config = { ...fixedLsp, args: [...fixedLsp.args] }
     try {
       await connector.connectAll([config])
       expect(await connector.reconnectOne(config)).toMatchObject({ status: 'error' })
@@ -263,10 +263,10 @@ describe('Agent stdio through actual Core MCP wiring', () => {
       expect(f.creates).toHaveBeenCalledOnce()
       expect(f.stops).toHaveBeenCalledOnce()
       f.confirmOriginalStop()
-      expect(await connector.reconnectOne(config)).toMatchObject({ name: 'git', status: 'connected' })
+      expect(await connector.reconnectOne(config)).toMatchObject({ name: 'lsp', status: 'connected' })
       const authorization = { role: 'manager', entry: 'mcp_skill', available: () => true, check: async () => allowed } as const
-      const git = authorizeTool(connector.getAllTools().find(tool => tool.name === 'mcp__git__git_log')!, authorization)
-      expect(await git.call({ text: 'new-after-restored-config' }, {})).toMatchObject({ output: 'new-after-restored-config' })
+      const lsp = authorizeTool(connector.getAllTools().find(tool => tool.name === 'mcp__lsp__document_symbols')!, authorization)
+      expect(await lsp.call({ text: 'new-after-restored-config' }, {})).toMatchObject({ output: 'new-after-restored-config' })
       expect(f.creates).toHaveBeenCalledTimes(2)
       expect(f.stops).toHaveBeenCalledOnce()
       expect(openings().slice(1)).toEqual(Array(2).fill(expect.objectContaining({ require_idle: true })))

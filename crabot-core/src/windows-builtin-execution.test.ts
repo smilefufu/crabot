@@ -8,9 +8,9 @@ import { createWindowsBuiltinExecution, type WindowsBuiltinWorkReference, type W
 
 const root = 'C:\\Selected\\Core'
 const amount = { memory_bytes: 1024 ** 3, pids: 128 }
-const git = () => ({
-  operation: 'open' as const, preparation_id: randomUUID(), server_name: 'git', command: 'node',
-  args: [root + '\\crabot-mcp-tools\\dist\\git\\main.js'], env: {}
+const lsp = () => ({
+  operation: 'open' as const, preparation_id: randomUUID(), server_name: 'lsp', command: 'node',
+  args: [root + '\\crabot-mcp-tools\\dist\\lsp\\main.js'], env: {}
 })
 const empty = () => {}
 function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(r => { resolve = r }); return { promise, resolve } }
@@ -55,17 +55,19 @@ describe('Windows original builtin execution', () => {
     }
     expect(f.owner.prepareStdio).not.toHaveBeenCalled()
   })
-  it('accepts only the original bundled Git path, command and environment', () => {
+  it('accepts only the original bundled LSP path, command and environment', () => {
     const { api, hooks } = fixture()
-    for (const req of [{ ...git(), command: 'C:\\Windows\\node.exe' }, { ...git(), env: { PATH: 'x' } }, { ...git(), server_name: 'scrapling' },
-    { ...git(), args: ['C:\\Other\\crabot-mcp-tools\\dist\\git\\main.js'] }, { ...git(), args: [...git().args, 'extra'] }])
+    for (const req of [
+      { ...lsp(), server_name: 'git', args: [root + '\\crabot-mcp-tools\\dist\\git\\main.js'] },
+      { ...lsp(), command: 'C:\\Windows\\node.exe' }, { ...lsp(), env: { PATH: 'x' } }, { ...lsp(), server_name: 'scrapling' },
+      { ...lsp(), args: ['C:\\Other\\crabot-mcp-tools\\dist\\lsp\\main.js'] }, { ...lsp(), args: [...lsp().args, 'extra'] }])
       expect(() => api.beginMcp(req, new AbortController().signal, undefined, empty)).toThrow()
-    expect(() => api.beginMcp(git(), new AbortController().signal, {} as never, empty)).toThrow()
+    expect(() => api.beginMcp(lsp(), new AbortController().signal, {} as never, empty)).toThrow()
     expect(hooks.bind).not.toHaveBeenCalled()
   })
   it('requires the original Agent verifier and supplies the same fresh check for the final native grant', async () => {
     const f = fixture(), signal = new AbortController().signal
-    expect(() => f.api.beginMcp(git(), signal)).toThrow()
+    expect(() => f.api.beginMcp(lsp(), signal)).toThrow()
     expect(f.hooks.bind).not.toHaveBeenCalled()
     let current = true, dispatched = false
     const verify = () => { if (!current) throw Error('original Agent changed') }
@@ -75,26 +77,27 @@ describe('Windows original builtin execution', () => {
       dispatched = true
       return f.original.pipes
     })
-    const attempt = f.api.beginMcp(git(), signal, undefined, verify)
+    const attempt = f.api.beginMcp(lsp(), signal, undefined, verify)
     await expect(attempt.channel).rejects.toThrow('original Agent changed')
     expect(dispatched).toBe(false)
   })
   it('registers unique frozen Core object identities then opens the original owner; retained service calls use real capacity', async () => {
     const f = fixture(), other = work()
     f.owner.prepareStdio.mockResolvedValueOnce(f.original).mockResolvedValueOnce(other)
-    const a = f.api.beginMcp(git(), new AbortController().signal, undefined, empty), b = f.api.beginMcp(git(), new AbortController().signal, undefined, empty)
+    const a = f.api.beginMcp(lsp(), new AbortController().signal, undefined, empty), b = f.api.beginMcp(lsp(), new AbortController().signal, undefined, empty)
     expect(await a.channel).toBe(f.original.pipes); expect(await b.channel).toBe(other.pipes)
     expect(a.call_concurrency).toBe(2)
     const first = f.hooks.bind.mock.calls[0][0], second = f.hooks.bind.mock.calls[1][0]
+    expect(first.kind).toBe('lsp')
     expect(first).not.toBe(second); expect(Object.isFrozen(first)).toBe(true)
     expect(f.owner.prepareStdio.mock.calls[0][0]).toBe(first); expect(f.owner.prepareStdio.mock.calls[1][0]).toBe(second)
     const low = createWindowsBuiltinExecution(root, { memory_bytes: 512 * 1024 ** 2, pids: 32 }, f.owner, f.hooks)
-    const third = low.beginMcp(git(), new AbortController().signal, undefined, empty); expect(third.call_concurrency).toBe(1); await third.channel
+    const third = low.beginMcp(lsp(), new AbortController().signal, undefined, empty); expect(third.call_concurrency).toBe(1); await third.channel
     a.revokeInput(); expect(f.original.pipes.stdin.destroyed).toBe(true); expect(f.original.cancel).not.toHaveBeenCalled()
     expect(other.pipes.stdin.destroyed).toBe(false)
   })
   it('unconfirmed descendants and failed settlement retain the old work, concurrent successful reads only settle once', async () => {
-    const f = fixture(), p = f.api.beginMcp(git(), new AbortController().signal, undefined, empty); await p.channel
+    const f = fixture(), p = f.api.beginMcp(lsp(), new AbortController().signal, undefined, empty); await p.channel
     const ref = f.owner.prepareStdio.mock.calls[0][0]
     f.original.state.exit_code = 0
     expect(await p.observeStopped()).toBe(false); expect(f.hooks.settleOriginal).not.toHaveBeenCalled()
@@ -106,7 +109,7 @@ describe('Windows original builtin execution', () => {
     expect(f.original.close).toHaveBeenCalledTimes(1)
   })
   it('retains a stopped job when it only has an exited launcher or no verified MXC exit', async () => {
-    const f = fixture(), p = f.api.beginMcp(git(), new AbortController().signal, undefined, empty)
+    const f = fixture(), p = f.api.beginMcp(lsp(), new AbortController().signal, undefined, empty)
     await p.channel
     ended(f.original)
     for (const [process, exit_code] of [[null, 0], [{ ...f.original.state.process, executable: 'C:\\Core\\bin\\crabot.exe' }, 0],
@@ -125,7 +128,7 @@ describe('Windows original builtin execution', () => {
       if (held.status !== 'reserved') throw Error('original budget unavailable')
       ledger.commit(held.commitment)
     })
-    const p = f.api.beginMcp(git(), new AbortController().signal, undefined, empty)
+    const p = f.api.beginMcp(lsp(), new AbortController().signal, undefined, empty)
     await p.channel
     const ref = f.hooks.bind.mock.calls[0][0], events: string[] = []
     ended(f.original, 17)
@@ -165,7 +168,7 @@ describe('Windows original builtin execution', () => {
   it('a cancellation during identity binding creates no process and still needs the original accounting response', async () => {
     const f = fixture(), gate = deferred<void>(), bound = deferred<void>()
     f.hooks.bind.mockImplementation(async () => { bound.resolve(); await gate.promise })
-    const p = f.api.beginMcp(git(), new AbortController().signal, undefined, empty); await bound.promise
+    const p = f.api.beginMcp(lsp(), new AbortController().signal, undefined, empty); await bound.promise
     p.revokeInput(); gate.resolve()
     await expect(p.channel).rejects.toThrow(); expect(f.owner.prepareStdio).not.toHaveBeenCalled()
     f.hooks.settleOriginal.mockResolvedValueOnce(false)
@@ -174,7 +177,7 @@ describe('Windows original builtin execution', () => {
   })
   it('does not treat unknown native creation without an original handle as confirmed absence', async () => {
     const f = fixture(); f.owner.prepareStdio.mockRejectedValue(Object.assign(Error('contact lost'), { code: 'OUTCOME_UNKNOWN' }))
-    const p = f.api.beginMcp(git(), new AbortController().signal, undefined, empty); await expect(p.channel).rejects.toThrow()
+    const p = f.api.beginMcp(lsp(), new AbortController().signal, undefined, empty); await expect(p.channel).rejects.toThrow()
     expect(await p.observeStopped()).toBe(false); expect(f.hooks.settleOriginal).not.toHaveBeenCalled()
   })
   it('uses the fixed owner’s pre-creation proof only for the original reference and still needs confirmed settlement', async () => {
@@ -184,7 +187,7 @@ describe('Windows original builtin execution', () => {
       reserveWindowsExecutionWork: vi.fn(), closeWindowsExecutionScope: vi.fn() }
     const owner = createWindowsMxcExecutionOwner({ ...amount, cpu_rate: 1250 }, async () => { throw failure }, { native })
     const api = createWindowsBuiltinExecution(root, amount, owner, f.hooks)
-    const attempt = api.beginMcp(git(), new AbortController().signal, undefined, empty)
+    const attempt = api.beginMcp(lsp(), new AbortController().signal, undefined, empty)
     await expect(attempt.channel).rejects.toBe(failure)
     const ref = f.hooks.bind.mock.calls[0][0]
     f.hooks.settleOriginal.mockResolvedValueOnce(false)
@@ -204,7 +207,7 @@ describe('Windows original builtin execution', () => {
     for (const fields of [{ code: 'CAPACITY_WAIT' }, { work: f.original }]) {
       const fault = Object.assign(new Error('unverified native response'), fields)
       f.owner.prepareStdio.mockRejectedValueOnce(fault)
-      const p = f.api.beginMcp(git(), new AbortController().signal, undefined, empty)
+      const p = f.api.beginMcp(lsp(), new AbortController().signal, undefined, empty)
       await expect(p.channel).rejects.toBe(fault)
       expect(await p.observeStopped()).toBe(false)
     }
@@ -216,7 +219,7 @@ describe('Windows original builtin execution', () => {
     f.owner.prepareStdio.mockRejectedValue(failure)
     f.owner.failedPreparation.mockImplementation((ref, error) => ref === f.hooks.bind.mock.calls[0][0] && error === failure
       ? { state: 'unknown', work: f.original } : undefined)
-    const p = f.api.beginMcp(git(), new AbortController().signal, undefined, empty); await expect(p.channel).rejects.toThrow()
+    const p = f.api.beginMcp(lsp(), new AbortController().signal, undefined, empty); await expect(p.channel).rejects.toThrow()
     expect(await p.observeStopped()).toBe(false)
     f.original.cancel.mockImplementation(() => ended(f.original, 1))
     await p.stop(); await p.stop(); expect(f.original.cancel).toHaveBeenCalledTimes(1)

@@ -67,8 +67,8 @@ async function fixture(connectClient = true) {
   const transport = new ManagedMcpTransport(channel, { max_message_bytes: 8192, max_pending_write_bytes: 32768, call_concurrency: 2 })
   const client = new Client({ name: 'domain-client', version: '1' })
   if (connectClient) await client.connect(transport)
-  const callTool = (id: string, controller = new AbortController()) => transport.runToolCall('git_log', controller, () => {},
-    () => client.callTool({ name: 'git_log', arguments: { id } }, undefined, { signal: controller.signal }))
+  const callTool = (id: string, controller = new AbortController()) => transport.runToolCall('document_symbols', controller, () => {},
+    () => client.callTool({ name: 'document_symbols', arguments: { id } }, undefined, { signal: controller.signal }))
   return { client, callTool, server, transport, channel, root, call, operations, listed, peak: () => peak,
     setReady: (value: boolean) => { ready = value }, setUnknownStop: () => { unknownStop = true }, record: () => record,
     cleanup: async () => { await client.close().catch(() => {}); await transport.close().catch(() => {}); await server.close(); input.destroy(); output.destroy() } }
@@ -77,14 +77,14 @@ async function fixture(connectClient = true) {
 describe('MCP over the original Core domain channel', () => {
   it('uses the production Connector factory for real SDK discovery and parallel tool calls over the original domain', async () => {
     const f = await fixture(false), running = new Map<string, (value: any) => void>()
-    f.listed.mockResolvedValue({ tools: [{ name: 'git_log', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } }] })
+    f.listed.mockResolvedValue({ tools: [{ name: 'document_symbols', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } }] })
     f.server.setRequestHandler(CallToolRequestSchema, request => new Promise(resolve => { running.set(String(request.params.arguments?.id), resolve) }))
     const factory = vi.fn(async () => f.transport), connector = new McpConnector(factory)
     try {
       await connector.connectAll([{ name: 'scoped', command: 'node', args: ['fixed-mcp.js'] }])
       expect(connector.count).toBe(1)
       expect(factory).toHaveBeenCalledTimes(1)
-      const tool = connector.getAllTools().find(value => value.name === 'mcp__scoped__git_log')!
+      const tool = connector.getAllTools().find(value => value.name === 'mcp__scoped__document_symbols')!
       const first = tool.call({ id: 'first' }, {} as never), second = tool.call({ id: 'second' }, {} as never)
       await vi.waitFor(() => expect(running.size).toBe(2))
       running.get('first')!({ content: [{ type: 'text', text: '第一个结果' }] })

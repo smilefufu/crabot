@@ -102,17 +102,17 @@ it.each(['unknown','not_ready'])('keeps the Core in management on the initial Gu
   expect(f.requests).toEqual(['get_status'])
 })
 
-it('takes the built-in Git request through the original guest scope and respects a real protocol refusal before any input', async () => {
+it('takes the built-in LSP request through the original guest scope and respects a real protocol refusal before any input', async () => {
   const creations: ExecutionControlRequest[] = [], f = setup(undefined, request => creations.push(request))
   const ready = { owner, state: 'ready', reason_codes: [] }
   f.statuses.push(ready, ready, ready, ready)
   const work = (await bindMacUserVmCoreWork(f.open, '1.2.3'))!
-  const git = beginAgentMcpDomain('/fixed/core', work.connectAgentDomain, {
-    operation: 'open', preparation_id: randomUUID(), server_name: 'git', command: 'node',
-    args: ['/fixed/core/crabot-mcp-tools/dist/git/main.js'], env: {},
+  const lsp = beginAgentMcpDomain('/fixed/core', work.connectAgentDomain, {
+    operation: 'open', preparation_id: randomUUID(), server_name: 'lsp', command: 'node',
+    args: ['/fixed/core/crabot-mcp-tools/dist/lsp/main.js'], env: {},
   }, new AbortController().signal, work.owner, { memory_bytes: 1342177280, pids: 192 })
-  expect(git.call_concurrency).toBe(2)
-  await expect(git.channel).rejects.toMatchObject({ code: 'CAPACITY_WAIT' })
+  expect(lsp.call_concurrency).toBe(2)
+  await expect(lsp.channel).rejects.toMatchObject({ code: 'CAPACITY_WAIT' })
   expect(creations).toHaveLength(1)
   expect(creations[0]).toMatchObject({ profile_id: 'mcp-stdio-v1', workspace_id: 'default' })
   expect(f.requests).not.toContain('write_input')

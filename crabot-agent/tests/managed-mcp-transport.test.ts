@@ -37,8 +37,8 @@ describe('managed MCP byte transport', () => {
       if (id === 'first' && cooperative) extra.signal.addEventListener('abort', () => running.delete(id), { once: true })
     }))
     const client = new Client({ name: 'managed-client', version: '1' })
-    const invoke = (id: string, controller = new AbortController()) => transport.runToolCall('git_log', controller, () => {},
-      () => client.callTool({ name: 'git_log', arguments: { id } }, undefined, { signal: controller.signal }))
+    const invoke = (id: string, controller = new AbortController()) => transport.runToolCall('document_symbols', controller, () => {},
+      () => client.callTool({ name: 'document_symbols', arguments: { id } }, undefined, { signal: controller.signal }))
     try {
       await server.connect(new StdioServerTransport(stdin as PassThrough, stdout))
       await client.connect(transport)
@@ -64,10 +64,11 @@ describe('managed MCP byte transport', () => {
 
   it.each([1, 2] as const)('applies the original connection grant of %i before SDK dispatch', async callConcurrency => {
     const { stdin, stdout, transport } = create({ callConcurrency })
+    expect(transport.allowsParallelRead('git_log')).toBe(false)
     const server = new Server({ name: 'managed-test', version: '1' }, { capabilities: { tools: {} } })
     const running = new Map<string, () => void>()
     const seen: string[] = []
-    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: ['git_log', 'git_commit'].map(name => ({
+    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: ['document_symbols', 'get_diagnostics'].map(name => ({
       name, inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
     })) }))
     server.setRequestHandler(CallToolRequestSchema, request => new Promise(resolve => {
@@ -78,22 +79,22 @@ describe('managed MCP byte transport', () => {
     const connector = new McpConnector(async () => transport)
     try {
       await server.connect(new StdioServerTransport(stdin as PassThrough, stdout))
-      await connector.connectAll([{ name: 'git', command: 'node' }])
-      const tools = connector.getAllTools(), log = tools.find(tool => tool.name === 'mcp__git__git_log')!
-      const commit = tools.find(tool => tool.name === 'mcp__git__git_commit')!
-      expect(managedMcpParallelRead in log).toBe(callConcurrency === 2)
-      expect(managedMcpParallelRead in commit).toBe(false)
-      const blocks = [log, log, commit].map((tool, index) => ({
+      await connector.connectAll([{ name: 'lsp', command: 'node' }])
+      const tools = connector.getAllTools(), symbols = tools.find(tool => tool.name === 'mcp__lsp__document_symbols')!
+      const diagnostics = tools.find(tool => tool.name === 'mcp__lsp__get_diagnostics')!
+      expect(managedMcpParallelRead in symbols).toBe(callConcurrency === 2)
+      expect(managedMcpParallelRead in diagnostics).toBe(false)
+      const blocks = [symbols, symbols, diagnostics].map((tool, index) => ({
         type: 'tool_use' as const, id: String(index), name: tool.name, input: {},
       }))
       expect(partitionToolCalls(blocks, tools).map(batch => [batch.parallel, batch.blocks.length]))
         .toEqual(callConcurrency === 2 ? [[true, 2], [false, 1]] : [[false, 1], [false, 1], [false, 1]])
       const stop = new AbortController()
-      const first = log.call({ id: 'first' })
+      const first = symbols.call({ id: 'first' })
       await vi.waitFor(() => expect(seen).toEqual(['first']))
-      const second = log.call({ id: 'second' })
-      const exclusive = commit.call({ id: 'exclusive' })
-      const cancelled = log.call({ id: 'must-not-send' }, { abortSignal: stop.signal })
+      const second = symbols.call({ id: 'second' })
+      const exclusive = diagnostics.call({ id: 'exclusive' })
+      const cancelled = symbols.call({ id: 'must-not-send' }, { abortSignal: stop.signal })
       stop.abort()
       expect(await cancelled).toMatchObject({ isError: true, traceMetadata: { mcp_status: 'cancelled' } })
       if (callConcurrency === 2) {
@@ -117,21 +118,21 @@ describe('managed MCP byte transport', () => {
   it('publishes only the actual managed service that needs a reconnect', async () => {
     const { stdin, stdout, transport, close } = create()
     const server = new Server({ name: 'uncertain-catalog', version: '1' }, { capabilities: { tools: {} } })
-    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [{ name: 'git_log', inputSchema: { type: 'object' } }] }))
+    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [{ name: 'document_symbols', inputSchema: { type: 'object' } }] }))
     const entered = deferred()
     const done = deferred<{ content: Array<{ type: 'text'; text: string }> }>()
     server.setRequestHandler(CallToolRequestSchema, () => { entered.resolve();return done.promise })
     const connector = new McpConnector(async () => transport)
     try {
       await server.connect(new StdioServerTransport(stdin as PassThrough, stdout))
-      await connector.connectAll([{ name: 'git', command: 'node' }])
+      await connector.connectAll([{ name: 'lsp', command: 'node' }])
       expect(connector.getPausedCallServerNames()).toEqual([])
       const controller = new AbortController()
       const output = connector.getAllTools()[0].call({}, { abortSignal: controller.signal })
       await entered.promise
       controller.abort()
       expect(await output).toMatchObject({ isError: true, traceMetadata: { mcp_status: 'outcome_unknown' } })
-      expect(connector.getPausedCallServerNames()).toEqual(['git'])
+      expect(connector.getPausedCallServerNames()).toEqual(['lsp'])
       expect(connector.getServerStatuses()[0].last_error).toContain('MCP_CALL_OUTCOME_UNKNOWN')
       expect(close).not.toHaveBeenCalled()
     } finally {
@@ -146,7 +147,7 @@ describe('managed MCP byte transport', () => {
     const { transport } = create()
     const hold = deferred()
     const queued = vi.fn(async () => {})
-    const start = (invoke: () => Promise<void>) => transport.runToolCall('git_log', new AbortController(), () => {}, invoke)
+    const start = (invoke: () => Promise<void>) => transport.runToolCall('document_symbols', new AbortController(), () => {}, invoke)
     try {
       const active = start(() => hold.promise)
       const waiting = Array.from({ length: 8 }, () => start(queued).catch(error => error.code))
@@ -169,8 +170,8 @@ describe('managed MCP byte transport', () => {
     const client = new Client({ name: 'delayed-client', version: '1' })
     const invoke = (guard: () => void) => {
       const abort = new AbortController()
-      return transport.runToolCall('git_log', abort, guard,
-        () => client.callTool({ name: 'git_log' }, undefined, { signal: abort.signal }))
+      return transport.runToolCall('document_symbols', abort, guard,
+        () => client.callTool({ name: 'document_symbols' }, undefined, { signal: abort.signal }))
     }
     try {
       await server.connect(new StdioServerTransport(stdin as PassThrough, stdout))
