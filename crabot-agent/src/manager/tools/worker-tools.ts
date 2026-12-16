@@ -38,7 +38,7 @@ import type { ToolCallContext } from '../../engine/types.js'
  */
 
 import type { ListWorkerSubagentsParams, ListWorkerSubagentsResult, GetWorkerSubagentDetailParams, GetWorkerSubagentDetailResult, GetWorkerSubagentTraceParams, GetWorkerSubagentTraceResult } from '../read-model.js'
-import { RuntimeRpcError } from 'crabot-shared'
+import { RpcCallError, RuntimeRpcError } from 'crabot-shared'
 import { defineTool } from '../../engine/index.js'
 import type { ToolDefinition, ToolCallResult } from '../../engine/index.js'
 import { INPUT_DELIVERY_TIMEOUT_MS, type WorkerHarness } from '../../workers/harness/harness'
@@ -571,10 +571,11 @@ export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
           ...(incarnation && incarnation.impl !== 'legacy' ? { workspace_git: incarnation.workspace_git } : {}) })
       } catch (error) {
         const failure = mapError('spawn_worker', error)
-        if (error instanceof RuntimeRpcError && error.code === 'CAPACITY_WAIT') {
+        const code = error instanceof RpcCallError || error instanceof RuntimeRpcError ? error.code : undefined
+        if (code === 'CAPACITY_WAIT') {
           return invalid(`[CAPACITY_WAIT] ${failure.output}\n请在原任务核对本次是否已派发。需要等待时，向人类说明原因，收到完成通知后再核验。`)
         }
-        if (error instanceof RuntimeRpcError && error.code === 'OUTCOME_UNKNOWN') {
+        if (code === 'OUTCOME_UNKNOWN') {
           return invalid(`[OUTCOME_UNKNOWN] ${failure.output}\n请从原任务核实这次派发的结果，不要换工具重发。`)
         }
         return failure

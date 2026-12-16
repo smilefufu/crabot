@@ -1,7 +1,7 @@
 import { ManagerToolCatalog, createManagerToolFaceState, NORMAL_MANAGER_CORE_NAMES, DAILY_REFLECTION_CORE_NAMES } from '../../src/manager/tools/tool-catalog.js'
 import { executeToolBatches } from '../../src/engine/tool-orchestration.js'
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { RuntimeRpcError } from 'crabot-shared'
+import { RpcCallError, RuntimeRpcError } from 'crabot-shared'
 import { promises as fs } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -732,16 +732,18 @@ describe('worker observation and turn closure', () => {
 
 describe('spawn_worker', () => {
   it.each([
-    ['CAPACITY_WAIT', '原任务', '完成通知'],
-    ['OUTCOME_UNKNOWN', '原任务', '不要换工具重发'],
-  ])('distinguishes %s for the Manager without starting another Worker', async (code, taskHint, action) => {
+    { code: 'CAPACITY_WAIT', action: '完成通知', ErrorType: RuntimeRpcError },
+    { code: 'OUTCOME_UNKNOWN', action: '不要换工具重发', ErrorType: RuntimeRpcError },
+    { code: 'CAPACITY_WAIT', action: '完成通知', ErrorType: RpcCallError },
+    { code: 'OUTCOME_UNKNOWN', action: '不要换工具重发', ErrorType: RpcCallError },
+  ])('distinguishes $code from $ErrorType.name without starting another Worker', async ({ code, action, ErrorType }) => {
     const { harness } = await makeHarness()
-    const attempt = vi.spyOn(harness, 'spawnWorker').mockRejectedValue(new RuntimeRpcError(code, '原执行条件暂不可用'))
+    const attempt = vi.spyOn(harness, 'spawnWorker').mockRejectedValue(new ErrorType(code, '原执行条件暂不可用'))
     const spawn = buildWorkerTools({ harness, context: () => CTX }).find(tool => tool.name === 'spawn_worker')!
     const result = await spawn.call({ title: 'synthetic', prompt: 'synthetic', impl: 'codex' }, {})
     expect(result.isError).toBe(true)
     expect(result.output).toContain(code)
-    expect(result.output).toContain(taskHint)
+    expect(result.output).toContain('原任务')
     expect(result.output).toContain(action)
     expect(attempt).toHaveBeenCalledTimes(1)
     expect(attempt.mock.calls[0][0].impl).toBe('codex')
