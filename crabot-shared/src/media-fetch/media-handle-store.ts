@@ -5,6 +5,7 @@
  * credential 下载。本地文件被 GC 后仍可凭 handle 重下，故映射须独立于 data/media 持久化。
  */
 import fs from 'node:fs/promises'
+import { constants, type Stats } from 'node:fs'
 import path from 'node:path'
 import { randomBytes } from 'node:crypto'
 import type { MediaHandleRecord } from './types.js'
@@ -12,26 +13,44 @@ import type { MediaHandleRecord } from './types.js'
 export class MediaHandleStore {
   private readonly filePath: string
   private map: Map<string, MediaHandleRecord> = new Map()
+  private writeTail = Promise.resolve()
+  private directory?: Stats
+  private savedFile?: Stats
 
-  constructor(dataDir: string) {
+  constructor(dataDir: string, private readonly durable = false) {
     this.filePath = path.join(dataDir, 'media-handles.json')
   }
 
   async init(): Promise<void> {
+    if (this.durable) {
+      const dir = await fs.lstat(path.dirname(this.filePath))
+      if (!dir.isDirectory() || dir.uid !== process.getuid?.() || (dir.mode & 0o022)) throw new Error('请核对原渠道附件目录。')
+      this.directory = dir
+      this.savedFile = await this.inspectFile()
+      if (!this.savedFile) return
+    }
     try {
-      const raw = JSON.parse(await fs.readFile(this.filePath, 'utf-8')) as Record<string, MediaHandleRecord>
+      const raw = JSON.parse(this.durable ? await this.readOriginal() : await fs.readFile(this.filePath, 'utf-8')) as Record<string, MediaHandleRecord>
+      if (this.durable && (!raw || typeof raw !== 'object' || Array.isArray(raw)
+        || !Object.entries(raw).every(([h, r]) => /^fm_[0-9a-f]{12}$/.test(h) && r && ['image','file'].includes(r.kind)
+          && r.credential && typeof r.credential === 'object' && !Array.isArray(r.credential)))) throw new Error('原附件记录不可核实。')
+      if (this.durable) await this.checkOriginal()
       this.map = new Map(Object.entries(raw))
-    } catch {
+    } catch (error) {
+      if (this.durable) { this.directory = undefined; throw error }
       /* 首次启动无文件 */
     }
   }
 
   async put(rec: MediaHandleRecord): Promise<string> {
-    const handle = `fm_${randomBytes(6).toString('hex')}`
-    this.map = new Map(this.map).set(handle, rec)
+    const existing = this.durable ? [...this.map].find(([, item]) => item.session_id === rec.session_id
+      && item.kind === rec.kind && this.credentialMatch(item.credential, rec.credential))?.[0] : undefined
+    const handle = existing ?? `fm_${randomBytes(6).toString('hex')}`
+    if (!existing) this.map = new Map(this.map).set(handle, rec)
     try {
       await this.persist()
     } catch (err) {
+      if (this.durable) throw err
       // 落盘失败：handle 本次进程内有效（已在内存 map），但重启后丢失。
       // 不上抛——避免一条媒体消息因落盘问题被整体丢弃。
       console.warn('[MediaHandleStore] persist failed, handle will be lost on restart:', err)
@@ -102,10 +121,68 @@ export class MediaHandleStore {
     return true
   }
 
-  private async persist(): Promise<void> {
-    const obj = Object.fromEntries(this.map)
+  private async inspectFile(): Promise<Stats | undefined> {
+    try {
+      const file = await fs.lstat(this.filePath)
+      if (!file.isFile() || file.nlink !== 1 || file.uid !== this.directory?.uid || (file.mode & 0o022)) throw new Error('请核对原渠道附件记录。')
+      return file
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+      throw e
+    }
+  }
+
+  private async checkOriginal(): Promise<void> {
+    const dir = await fs.lstat(path.dirname(this.filePath)), file = await this.inspectFile()
+    if (!this.directory || dir.dev !== this.directory.dev || dir.ino !== this.directory.ino
+      || dir.uid !== this.directory.uid || (dir.mode & 0o022)
+      || file?.dev !== this.savedFile?.dev || file?.ino !== this.savedFile?.ino) throw new Error('原渠道附件位置已改变。')
+  }
+
+  private async readOriginal(): Promise<string> {
+    const fd = await fs.open(this.filePath, constants.O_RDONLY | constants.O_NOFOLLOW)
+    try {
+      const current = await fd.stat()
+      if (current.dev !== this.savedFile?.dev || current.ino !== this.savedFile.ino) throw new Error('原渠道附件文件已改变。')
+      return await fd.readFile('utf8')
+    } finally { await fd.close() }
+  }
+
+  private persist(): Promise<void> {
+    if (!this.durable) return this.writeSnapshot()
+    // The next original writer sees the latest map even if an earlier write failed or completed late.
+    const write = this.writeTail.then(() => this.writeSnapshot())
+    this.writeTail = write.catch(() => {})
+    return write
+  }
+
+  private async writeSnapshot(): Promise<void> {
+    const bytes = JSON.stringify(Object.fromEntries(this.map), null, 2)
     const tmp = `${this.filePath}.${randomBytes(4).toString('hex')}.tmp`
-    await fs.writeFile(tmp, JSON.stringify(obj, null, 2), 'utf-8')
-    await fs.rename(tmp, this.filePath)
+    if (!this.durable) {
+      await fs.writeFile(tmp, bytes, 'utf-8')
+      await fs.rename(tmp, this.filePath)
+      return
+    }
+    await this.checkOriginal()
+    const fd = await fs.open(tmp, 'wx+', 0o600)
+    let renamed = false
+    try {
+      await fd.writeFile(bytes)
+      await fd.sync()
+      const written = await fd.stat()
+      await this.checkOriginal()
+      await fs.rename(tmp, this.filePath)
+      renamed = true
+      this.savedFile = written
+      const dir = await fs.open(path.dirname(this.filePath), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+      try { await dir.sync() } finally { await dir.close() }
+      await this.checkOriginal()
+      if (await this.readOriginal() !== bytes) throw new Error('无法核回原渠道附件记录。')
+      await this.checkOriginal()
+    } finally {
+      await fd.close()
+      if (!renamed) await fs.unlink(tmp).catch((error:NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error })
+    }
   }
 }
