@@ -2241,6 +2241,12 @@ export class UnifiedAgent extends ModuleBase {
     this.registerMethod('list_manager_episodes_admin', this.handleListManagerEpisodesAdmin.bind(this))
     this.registerMethod('get_manager_inbound_status_admin', this.handleGetManagerInboundStatusAdmin.bind(this))
     this.registerMethod('get_worker_detail', this.handleGetWorkerDetail.bind(this))
+    this.registerMethod('verify_user_external_worker_source', async (params: unknown) => {
+      this.assertRuntimeExecutionAdmission()
+      const result = await this.requireManagerStack().harness.verifyPersonalExternalSource(params)
+      this.assertRuntimeExecutionAdmission()
+      return result
+    })
     this.registerMethod('verify_managed_codex_worker', this.handleVerifyManagedCodexWorker.bind(this))
     this.registerMethod('get_worker_terminal', this.handleGetWorkerTerminal.bind(this))
     this.registerMethod('get_worker_trace', this.handleGetWorkerTrace.bind(this))
@@ -6802,6 +6808,7 @@ export class UnifiedAgent extends ModuleBase {
     if (this.voiceRetryTimer) clearInterval(this.voiceRetryTimer)
     this.voiceRetryTimer = undefined
     this.runtimeClosing = true
+    this.managerStack?.harness.revokePersonalExternalSources()
     // 不等待启动连接；迟到的候选在自身 finally 中看到过期代际并关闭。
     this.mcpConfigGeneration += 1
     const deadline = Date.now() + this.shutdownBudgetMs
