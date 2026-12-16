@@ -12,6 +12,7 @@ import { Input } from '../../components/Common/Input'
 import { Select } from '../../components/Common/Select'
 import { Loading } from '../../components/Common/Loading'
 import { MainLayout } from '../../components/Layout/MainLayout'
+import { useExecutionProtectionSource } from '../../components/Layout/ExecutionProtectionNotice'
 import {
   workerManagementService,
   type WorkerImplementationConfig,
@@ -54,9 +55,10 @@ function readinessView(
   policy: WorkerImplementationPolicy | undefined,
   status: WorkerImplementationStatus | undefined,
   agentStatus: 'available' | 'unavailable',
+  restriction: string | undefined,
 ): ReadinessView {
+  if (restriction) return { label: '当前不可用', tone: 'blocked', detail: restriction }
   if (agentStatus === 'unavailable') return { label: '状态未知', tone: 'unknown' }
-  if (status?.execution_restriction) return { label: '当前不可用', tone: 'blocked', detail: status.execution_restriction }
   if (!policy?.enabled) return { label: '已停用', tone: 'inactive' }
   if (!status) return { label: '待检测', tone: 'unknown' }
   if (status.degraded) return { label: '已阻断', tone: 'blocked', detail: status.degraded }
@@ -67,10 +69,10 @@ function readinessView(
   return { label: '未就绪', tone: 'attention', detail: status.detail }
 }
 
-function installationLabel(impl: ImplId, status: WorkerImplementationStatus | undefined): string {
+function installationLabel(impl: ImplId, status: WorkerImplementationStatus | undefined, restriction: string | undefined): string {
   if (impl === 'builtin') return '内置'
+  if (restriction) return '未检测（当前模式不可用）'
   if (!status) return '待检测'
-  if (status.execution_restriction) return '未检测（当前模式不可用）'
   if (status.installed) return status.version ? `用户级 · ${status.version}` : '用户级安装'
   if (status.global_install_detected) return '仅检测到全局安装'
   return '未检测到用户级安装'
@@ -119,6 +121,7 @@ function preferenceDraftsFor(config: WorkerImplementationConfig): Record<CLIWork
 }
 
 export const WorkersPage: React.FC = () => {
+  const systemMode = useExecutionProtectionSource().current?.status?.deployment_mode === 'system'
   const [config, setConfig] = useState<WorkerImplementationConfig | null>(null)
   const [statuses, setStatuses] = useState<WorkerImplementationStatus[]>([])
   const [loading, setLoading] = useState(true)
@@ -154,7 +157,17 @@ export const WorkersPage: React.FC = () => {
 
   useEffect(() => { void refresh() }, [])
 
+  useEffect(() => {
+    if (systemMode) {
+      setDialog(null)
+      setInstallRequest(null)
+      setVerifyImpl(null)
+    }
+  }, [systemMode])
+
   const statusOf = (impl: ImplId) => statuses.find((s) => s.impl === impl)
+  const restrictionOf = (impl: ImplId) => statusOf(impl)?.execution_restriction
+    ?? (systemMode && impl !== 'builtin' ? '本版本的系统模式只支持内置执行器。' : undefined)
 
   const applyConfig = async (impl: WorkerImplId, policy: WorkerImplementationPolicy, defaultImpl?: WorkerImplId) => {
     if (!config) return
@@ -283,7 +296,8 @@ export const WorkersPage: React.FC = () => {
     const policy = config?.implementations[impl]
     const isBuiltin = impl === 'builtin'
     const installable = !isBuiltin && agentStatus === 'available' && !!status
-    const readiness = readinessView(policy, status, agentStatus)
+    const restriction = restrictionOf(impl)
+    const readiness = readinessView(policy, status, agentStatus, restriction)
     const verification = verificationLabel(status)
     return (
       <article
@@ -297,7 +311,7 @@ export const WorkersPage: React.FC = () => {
         <dl className="worker-implementation__facts">
           <div>
             <dt>安装</dt>
-            <dd>{installationLabel(impl, status)}</dd>
+            <dd>{installationLabel(impl, status, restriction)}</dd>
           </div>
           <div>
             <dt>连接</dt>
@@ -308,7 +322,7 @@ export const WorkersPage: React.FC = () => {
             <dd title={verification.title}>{verification.label}</dd>
           </div>
         </dl>
-        {config && policy && !status?.execution_restriction && (
+        {config && policy && !restriction && (
           <div className="worker-implementation__actions">
             <label className="worker-choice">
               <input
@@ -365,7 +379,7 @@ export const WorkersPage: React.FC = () => {
             {readiness.detail ?? status?.detail}
           </p>
         )}
-        {!isBuiltin && config && policy && !status?.execution_restriction && (
+        {!isBuiltin && config && policy && !restriction && (
           <div className="worker-implementation__preference">
             <div className="worker-implementation__preference-field">
               <Input
@@ -388,7 +402,7 @@ export const WorkersPage: React.FC = () => {
   }
 
   const readyTypeCount = config && agentStatus === 'available'
-    ? IMPLEMENTATIONS.filter(impl => readinessView(config.implementations[impl], statusOf(impl), agentStatus).tone === 'ready').length
+    ? IMPLEMENTATIONS.filter(impl => readinessView(config.implementations[impl], statusOf(impl), agentStatus, restrictionOf(impl)).tone === 'ready').length
     : null
 
   return (
@@ -402,7 +416,7 @@ export const WorkersPage: React.FC = () => {
                 <dt>可派用类型</dt>
                 <dd>{readyTypeCount === null ? '待核实' : `${readyTypeCount} 种`}</dd>
               </div>
-              <div><dt>默认派用</dt><dd>{IMPL_LABEL[config.default_impl]}{statusOf(config.default_impl)?.execution_restriction ? '（已保存，当前不可用）' : ''}</dd></div>
+              <div><dt>默认派用</dt><dd>{IMPL_LABEL[config.default_impl]}{restrictionOf(config.default_impl) ? '（已保存，当前不可用）' : ''}</dd></div>
             </dl>
           )}
         </header>
@@ -420,7 +434,7 @@ export const WorkersPage: React.FC = () => {
         </section>
 
         <Modal
-          open={installRequest !== null}
+          open={!systemMode && installRequest !== null}
           onClose={() => { if (!busy) setInstallRequest(null) }}
           title={installRequest ? `${installRequest.profile === 'latest' ? '安装最新版本' : '切换到已验证回退版本'}：${IMPL_LABEL[installRequest.impl]}` : ''}
           footer={(
@@ -439,7 +453,7 @@ export const WorkersPage: React.FC = () => {
           </p>
         </Modal>
         <Modal
-          open={dialog !== null}
+          open={!systemMode && dialog !== null}
           onClose={() => setDialog(null)}
           title={dialog ? `配置连接：${IMPL_LABEL[dialog.impl]}` : ''}
           footer={(
@@ -516,7 +530,7 @@ export const WorkersPage: React.FC = () => {
           )}
         </Modal>
         <Modal
-          open={verifyImpl !== null}
+          open={!systemMode && verifyImpl !== null}
           onClose={() => setVerifyImpl(null)}
           title={verifyImpl ? `验证 ${IMPL_LABEL[verifyImpl]}` : ''}
           footer={(
