@@ -29,6 +29,7 @@ import {
   MediaFetchManager,
   RpcError,
   type FetchMediaResult,
+  type MediaHandleRecord,
 } from 'crabot-shared'
 import { TelegramClient, TelegramApiError } from './telegram-client.js'
 import { SessionManager } from './session-manager.js'
@@ -124,8 +125,7 @@ export class TelegramChannel extends ModuleBase {
       channelId: this.config.moduleId,
       download: async (rec) => {
         try {
-          if (this.receiver && (!this.botUser || rec.credential.platform_account_id !== String(this.botUser.id)
-            || !rec.credential.file_unique_id || !rec.session_id)) return null
+          if (this.receiver && !this.isCurrentMediaRecord(rec)) return null
           const { localPath } = await this.client.downloadFileToLocal(
             rec.credential.file_id as string,
             path.join(this.dataDir, 'media'),
@@ -660,8 +660,37 @@ export class TelegramChannel extends ModuleBase {
     }
   }
 
+  private isCurrentMediaRecord(record: MediaHandleRecord): boolean {
+    const source = record.credential
+    return this.pollingActive && !this.receiver?.signal.aborted && !!this.botUser && !!record.session_id
+      && source.platform_account_id === String(this.botUser.id)
+      && typeof source.platform_session_id === 'string' && !!source.platform_session_id
+      && typeof source.platform_message_id === 'string' && !!source.platform_message_id
+      && typeof source.file_id === 'string' && !!source.file_id
+      && typeof source.file_unique_id === 'string' && !!source.file_unique_id
+  }
+
   private async handleFetchMedia(params: FetchMediaParams): Promise<FetchMediaResult> {
-    return this.mediaFetch.fetch(params.handle)
+    const record = this.mediaHandleStore.get(params.handle)
+    if (!this.receiver || !record) return this.mediaFetch.fetch(params.handle)
+    const unavailable = { status: 'failed', error: '无法核实当前 Telegram 账号的原附件。请重发该附件。' } as const
+    if (!this.isCurrentMediaRecord(record)) return unavailable
+    const originalBot = this.botUser
+    if (record.downloaded_file_path) {
+      const file = record.downloaded_file_path
+      if (path.dirname(file) !== path.join(this.dataDir, 'media')
+        || (path.basename(file) !== record.credential.file_unique_id && path.parse(file).name !== record.credential.file_unique_id)) return unavailable
+      try {
+        const stat = await fs.lstat(file)
+        if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid?.() || (stat.mode & 0o022)
+          || await fs.realpath(file) !== file) return unavailable
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return unavailable
+      }
+    }
+    if (originalBot !== this.botUser || !this.isCurrentMediaRecord(record)) return unavailable
+    const result = await this.mediaFetch.fetch(params.handle)
+    return originalBot === this.botUser && this.isCurrentMediaRecord(record) ? result : unavailable
   }
 
   private handleGetSessions(params: GetSessionsParams) {

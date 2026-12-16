@@ -71,6 +71,35 @@ describe('system Telegram intake', () => {
       expect(publish).not.toHaveBeenCalled()
     } finally {first.resolve();second.resolve();await service.stop()}
   })
+  it('refuses the cached original when the registered Telegram Bot changes or stops', async () => {
+    const originals: SystemChannelOriginal[] = []
+    const { channel, client, service } = await platform({ signal: new AbortController().signal, open: async () => {},
+      submit: async original => { originals.push(original); return received } })
+    client.getUpdates = vi.fn(() => new Promise(() => {}))
+    client.getFile = vi.fn(async () => ({ file_unique_id: 'stable-tg-file', file_path: 'documents/file.txt' }))
+    client.downloadFile = vi.fn(async () => Buffer.from('sample'))
+    try {
+      await service.start()
+      const input = event(731, 42, '')
+      const file = { ...input, message: { ...input.message, document: { file_id: 'private-file', file_unique_id: 'stable-tg-file', file_name: 'sample.txt' } } }
+      await (channel as any).handleUpdate(file)
+      const handle = originals[0].message.content.handle!
+      const fetch = () => service.methods.fetch_media({ handle }) as Promise<{ status: string; file_path?: string }>
+      const original = await fetch()
+      expect(original.status).toBe('ready')
+      expect(path.basename(original.file_path!)).toBe('stable-tg-file.txt')
+      await service.stop()
+      const stopped = await fetch()
+      client.getMe.mockResolvedValueOnce({ id: 987, is_bot: true, username: 'same', first_name: 'same' })
+      await service.start()
+      const rebound = await fetch()
+      expect([stopped.status, rebound.status]).toEqual(['failed', 'failed'])
+      expect(stopped.file_path).toBeUndefined()
+      expect(rebound.file_path).toBeUndefined()
+      expect(client.getFile).toHaveBeenCalledTimes(1)
+      expect(client.downloadFile).toHaveBeenCalledTimes(1)
+    } finally { await service.stop() }
+  })
   it('uses the authenticated stable Telegram file ID on retries and emits no second legacy event', async () => {
     const originals: SystemChannelOriginal[] = []
     const {channel,client,service,publish} = await platform({signal:new AbortController().signal,open:async()=>{},
