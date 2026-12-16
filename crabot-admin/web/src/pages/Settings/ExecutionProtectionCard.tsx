@@ -289,7 +289,9 @@ export function ExecutionProtectionCard() {
       {!checking && canDisable &&
         <Button variant="secondary" disabled={checking || saving} onClick={() => setConfirmScope(scope)}>关闭沙盒…</Button>}
       {user?.desired_policy === 'enabled' && user.owner_verification === 'unavailable' &&
-        <p className="settings-card__hint">此安装的本人验证暂不可用，关闭设置保持锁定。</p>}
+        <p className="settings-card__hint">此安装的本人验证暂不可用，关闭设置保持锁定。
+          {user.platform === 'win32' && '如果使用 Windows 11 桌面版，请用安装 Crabot 的账号登录本机，在 Windows「设置 → 账户 → 登录选项」中检查 Windows Hello 是否可用。处理后请先保存工作，完整退出并重新启动 Crabot，再回到这里点「重新核验」。验证恢复后会出现「关闭沙盒…」按钮。'}
+        </p>}
       {status?.deployment_mode === 'system' && <p className="settings-card__hint">此安装要求使用沙盒。管理后台已连接。</p>}
       {status?.deployment_mode === 'system' && !checking && state === 'ready' && <p className="settings-card__hint">
         如果任务仍不能运行，请到「模块」页检查 crabot-agent 和 memory-default。只重启状态为 stopped 的模块，再请管理员运行 crabot system status 确认实例恢复。

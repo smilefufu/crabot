@@ -247,6 +247,31 @@ it.each([
   )
 })
 
+it('explains how to restore Windows 11 owner verification without submitting a setting on retry', async () => {
+  const policy = { platform: 'win32', desired_policy: 'enabled', running_policy: 'enabled', settings_revision: 2 } as const
+  const unavailable: ExecutionProtectionStatus = {
+    ...status, deployment_mode: 'user', state: 'ready', reason_codes: [],
+    user_sandbox: { ...policy, owner_verification: 'unavailable' },
+  }
+  request.mockResolvedValueOnce(unavailable).mockResolvedValueOnce(unavailable).mockResolvedValueOnce({
+    ...unavailable, user_sandbox: { ...policy, owner_verification: 'available' },
+  })
+  render(<ExecutionProtectionCard />)
+  const hint = await screen.findByText(/本人验证暂不可用/)
+  expect(hint).toHaveTextContent(/Windows 11 桌面版.*安装 Crabot 的账号.*登录选项.*Windows Hello/)
+  expect(hint).toHaveTextContent(/保存.*重新启动 Crabot.*「重新核验」/)
+  expect(screen.queryByRole('button', { name: /关闭沙盒/ })).toBeNull()
+
+  fireEvent.click(screen.getByRole('button', { name: '重新核验' }))
+  expect(await screen.findByText(/本人验证暂不可用/)).toBeVisible()
+  expect(screen.queryByRole('button', { name: /关闭沙盒/ })).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: '重新核验' }))
+  expect(await screen.findByRole('button', { name: '关闭沙盒…' })).toBeVisible()
+  expect(screen.queryByText(/Windows Hello/)).toBeNull()
+  expect(request.mock.calls.map(([path, , options]) => [path, options.method ?? 'GET'])).toEqual(
+    Array(3).fill(['/execution-protection/status', 'GET']))
+})
+
 it('keeps work blocked and gives a next step when the Windows launch identity still cannot be verified', async () => {
   request.mockResolvedValue({ ...status, deployment_mode: 'user', reason_codes: ['PROFILE_UNQUALIFIED', 'OWNER_UNVERIFIED'],
     user_sandbox: { platform: 'win32', desired_policy: 'enabled', running_policy: 'enabled', settings_revision: 0, owner_verification: 'unavailable' },
