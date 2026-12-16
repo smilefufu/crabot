@@ -1267,6 +1267,31 @@ export class ChatManager {
     })
   }
 
+  /** A reopened page checks its visible originals against the current local login epoch. */
+  async visibleSystemHistory(limit: number, before?: string): Promise<ChatMessage[]> {
+    const page = this.getMessages(limit, before)
+    if (!this.managedSystemText) return page
+    for (const message of page) {
+      if (message.role !== 'user' || !message.intake || message.request_id !== message.intake.request_id) continue
+      const requestId = message.intake.request_id
+      await this.requestIndex.withMutex(requestId, async () => {
+        const current = this.messages.get(message.message_id)
+        if (current?.role !== 'user' || current.request_id !== requestId) return
+        let state: ChatIntakeState
+        try {
+          const store = this.systemInbox(), entry = store?.get(requestId)
+          if (!store || !entry) return // Old journals use explicit per-request evidence lookup.
+          if (entry.hidden || !this.sameSystemHistory(entry)) return
+          state = await this.systemTextState(store, entry)
+        } catch { state = 'needs_review' }
+        if (!this.inboundAbort.signal.aborted && this.messages.get(message.message_id) === current) {
+          this.legacyTextIntakes.set(message.message_id, {requestId, state})
+        }
+      })
+    }
+    return this.getMessages(limit, before)
+  }
+
   /** 删除单条消息并广播（返回是否命中） */
   async deleteMessage(messageId: string): Promise<boolean> {
     if (!this.messages.has(messageId)) return false

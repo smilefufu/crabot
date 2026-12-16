@@ -11850,7 +11850,7 @@ export class AdminModule extends ModuleBase {
     const limit = parseInt(url.searchParams.get('limit') ?? '50', 10)
     const before = url.searchParams.get('before') ?? undefined
 
-    const messages = this.chatManager.getMessages(limit, before)
+    const messages = await this.chatManager.visibleSystemHistory(limit, before)
     res.writeHead(200, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify({ messages }))
   }

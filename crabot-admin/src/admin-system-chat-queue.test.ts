@@ -40,6 +40,8 @@ it('returns waiting through the ordinary HTTP input only after all original reco
 it('keeps undelivered text after password rotation and requires explicitly reauthorizing that exact item', async () => {
   await send('r1'); await send('r2')
   epoch++
+  const visible = await chat.visibleSystemHistory(10)
+  expect(visible.map(m => m.intake?.state)).toEqual(['authorization_required', 'authorization_required'])
   expect((await chat.getSystemTextIntake('r1'))?.state).toBe('authorization_required')
   expect((await chat.getSystemTextIntake('r1', 'reauthorize', token))?.state).toBe('waiting')
   expect((await chat.getSystemTextIntake('r2'))?.state).toBe('authorization_required')
