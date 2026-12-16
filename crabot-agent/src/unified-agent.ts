@@ -13,7 +13,7 @@ import { WorkerRequestToolScope } from './workers/harness/request-tools.js'
 import { selectSubAgentSkills } from './agent/subagent-tool-filter.js'
 import { getInternalHandler } from './hooks/internal-handlers.js'
 import { VoiceInbox } from './manager/voice-inbox.js'
-import { isSystemAdminChatIntakeParams, isSystemAdminChatText, type SystemAdminChatIntakeResult } from 'crabot-shared/dist/system-admin-chat-intake.js'
+import { isSystemAdminChatIntakeParams, isSystemAdminChatText, isSystemAdminChatTurn, type SystemAdminChatIntakeResult, type SystemAdminChatTurn } from 'crabot-shared/dist/system-admin-chat-intake.js'
 import { getProcessRpcPeer, type AgentBuiltinFileResult, type AgentMcpCallStatusResult, type VoiceTurnAuthorizedPayload, type VoiceTurnResult } from 'crabot-shared'
 import { retireLegacyWorkerComputerUse } from './agent/computer-use-legacy.js'
 import { ComputerUseOwner, isStandardComputerUse } from './agent/computer-use-owner.js'
@@ -187,7 +187,7 @@ import {
   WorkerNotFoundError,
 } from './workers/harness/harness.js'
 import { applyStatusTransition, isDecisionVisibleWorker } from './workers/harness/task-status.js'
-import { SYSTEM_TASKS_MANAGER_KEY } from './manager/registry.js'
+import { HumanEpisodeNotAccepting, SYSTEM_TASKS_MANAGER_KEY } from './manager/registry.js'
 import { splitManagerKey } from './manager/principal.js'
 import {
   WorkboardRevisionConflictError,
@@ -3490,7 +3490,12 @@ export class UnifiedAgent extends ModuleBase {
 
   private async handleSystemAdminChatIntake(params: unknown): Promise<SystemAdminChatIntakeResult> {
     if (!isSystemAdminChatIntakeParams(params)) throw new RpcError('INVALID_PARAMS', 'Invalid admin chat receipt request')
-    return this.adminChatCorrelationStore().readSystemIntake(params)
+    const result = await this.adminChatCorrelationStore().readSystemIntake(params)
+    if (result.state === 'unconfirmed' && !params.append_to && this.protectedSystemChatTransport()) {
+      const turn = { runtime_id: process.env.CRABOT_MODULE_RUNTIME_ID, episode_id: this.managerStack?.registry.appendableHumanEpisode(params.manager_key) }
+      if (isSystemAdminChatTurn(turn)) return {state:'unconfirmed', active_turn:turn}
+    }
+    return result
   }
 
   private async handleProcessMessage(params: {
@@ -3498,23 +3503,27 @@ export class UnifiedAgent extends ModuleBase {
     source_type?: 'channel' | 'admin_chat'
     callback_info?: { source_module_id: string; request_id: string }
     admin_chat_assertion?: string
-  }): Promise<{ decision_types: string[]; task_ids?: string[] }> {
-    const { message, source_type, callback_info, admin_chat_assertion } = params
-    if ('append_to' in params) throw new RpcError('FORBIDDEN', 'A bound append cannot use ordinary chat dispatch')
+    append_to?: SystemAdminChatTurn
+  }): Promise<{ decision_types: string[]; task_ids?: string[]; append_result?: 'appended' | 'not_received' }> {
+    const { message, source_type, callback_info, admin_chat_assertion, append_to } = params
+    if ('append_to' in params && (!isSystemAdminChatTurn(append_to) || !this.protectedSystemChatTransport()
+      || source_type !== 'admin_chat' || callback_info?.source_module_id !== 'admin-web' || !isSystemAdminChatText(message.content)
+      || message.session.channel_id !== 'admin-web' || message.session.session_id !== 'admin-chat' || message.session.type !== 'private'
+      || append_to.runtime_id !== process.env.CRABOT_MODULE_RUNTIME_ID)) throw new RpcError('FORBIDDEN', 'Original bound episode is unavailable')
 
     if (source_type === 'admin_chat' && callback_info && admin_chat_assertion) {
       const modules = await this.rpcClient.resolve({ module_id: 'admin-web' }, this.config.moduleId)
       const adminPort = modules[0]?.port
       if (!adminPort) throw new Error('official Admin module is unavailable')
       const consumeResult = await this.rpcClient.callSensitive<
-        { assertion: string; expected: { manager_key: string; request_id: string; payload_sha256: string } },
+        { assertion: string; expected: import('crabot-shared/dist/system-admin-chat-intake.js').SystemAdminChatIntakeParams },
         { consumed?: unknown; expires_at?: unknown }
       >(adminPort, 'consume_admin_chat_assertion', {
         assertion: admin_chat_assertion,
         expected: {
           manager_key: 'admin-web::admin-chat',
           request_id: callback_info.request_id,
-          payload_sha256: sha256CanonicalJson(message),
+          payload_sha256: sha256CanonicalJson(message), ...(append_to ? {append_to} : {}),
         },
       }, this.config.moduleId)
       if (consumeResult?.consumed !== true || typeof consumeResult.expires_at !== 'string' ||
@@ -3527,18 +3536,30 @@ export class UnifiedAgent extends ModuleBase {
       // 崩溃在两步之间时 Admin pending outbox 会签新 assertion 重放同一 exact message，
       // 由这里的 index 判定为 duplicate，保证最终只有一条 wake。
       const stack = this.requireManagerStack()
+      const assertionId = parseAdminChatAssertionId(admin_chat_assertion)
       await stack.principals.activateAdminChat('admin-web::admin-chat', {
-        assertionId: parseAdminChatAssertionId(admin_chat_assertion),
+        assertionId,
         expiresAt: consumeResult.expires_at,
       })
       const expiresAt = Date.parse(consumeResult.expires_at)
+      const append = append_to ? async () => {
+        const assertAuthority = () => {
+          const active = stack.principals.currentMasterAuthorization('admin-web::admin-chat')
+          if (active?.kind !== 'admin_chat_jwt' || active.assertion_id !== assertionId || Date.now() >= expiresAt
+            || process.env.CRABOT_MODULE_RUNTIME_ID !== append_to.runtime_id || !this.protectedSystemChatTransport()) {
+            throw new RpcError('FORBIDDEN', 'Original append authorization is unavailable')
+          }
+        }
+        assertAuthority()
+        await this.processAdminChatMessage(message, callback_info, {turn:append_to, assertAuthority})
+      } : undefined
       const admission = await this.adminChatCorrelationStore().admitInbound({
         kind: 'admin_chat_wake',
         request_id: callback_info.request_id,
         manager_key: 'admin-web::admin-chat' as ManagerKey,
         message_sha256: sha256CanonicalJson(message),
         message,
-        received_at: new Date().toISOString(),
+        received_at: new Date().toISOString(), ...(append_to ? {append_to} : {}),
       }, async () => {
         let ready = true
         try { await this.verifyRuntimeExecutionProtection() }
@@ -3548,8 +3569,20 @@ export class UnifiedAgent extends ModuleBase {
         }
         if (Date.now() >= expiresAt) throw new RpcError('FORBIDDEN', 'Admin Chat assertion expired during readiness validation')
         return ready
+      }, append).catch(error => {
+        if (append_to && error instanceof HumanEpisodeNotAccepting) return 'not_received' as const
+        throw error
       })
+      if (admission === 'not_received') return {decision_types:[],append_result:'not_received'}
       if (admission === 'execution_protection_blocked') throw new RpcError(EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE)
+      if (append_to) {
+        if (admission === 'duplicate') {
+          const receipt = await this.adminChatCorrelationStore().readSystemIntake({ manager_key:'admin-web::admin-chat',
+            request_id:callback_info.request_id, payload_sha256:sha256CanonicalJson(message), append_to })
+          if (receipt.state !== 'received' && receipt.state !== 'delivered') throw new RpcError('SERVICE_UNAVAILABLE', 'Original receipt is unavailable')
+        }
+        return {decision_types:[],append_result:'appended'}
+      }
       if (admission === 'duplicate') {
         return { decision_types: [] }
       }
@@ -3631,12 +3664,14 @@ export class UnifiedAgent extends ModuleBase {
 
   private async processAdminChatMessage(
     message: ChannelMessage,
-    callbackInfo: { source_module_id: string; request_id: string }
+    callbackInfo: { source_module_id: string; request_id: string },
+    bound?: { turn: SystemAdminChatTurn; assertAuthority(): void },
   ): Promise<{ decision_types: string[]; task_ids?: string[] }> {
     // Admin Chat 使用固定 channel / session：不看消息自带的 session
     const sessionId = 'admin-chat'
 
     if (!this.isConfigured()) {
+      if (bound) throw new RpcError('SERVICE_UNAVAILABLE', 'Original episode is unavailable')
       // P6-A §11.11：未配置直回也走同一个 admin-web send_message 入口（delivery 事务），
       // chat_callback 不再写消息。
       await this.deliverDirectAdminChatReply(
@@ -3659,11 +3694,12 @@ export class UnifiedAgent extends ModuleBase {
         sessionId,
         [message],
         MASTER_FRIEND,
-        { admin_chat_request_ids: [callbackInfo.request_id] },
+        { admin_chat_request_ids: [callbackInfo.request_id], ...(bound ? {admin_chat_append_to:bound.turn} : {}) },
         // 「已接收」标记（protocol-agent-v3 §4.1 / protocol-admin §3.20.2）：人类输入
         // 首次包含输入的 LLM 请求成功后 best-effort 通知 admin，web 在对应用户消息上渲染标记，
         // 与 channel 的 acknowledged reaction 同语义同时机。失败只落日志，不影响回复链路。
-        { onLlmResponse: () => this.ackAdminChatHumanInput(callbackInfo.request_id) },
+        { onLlmResponse: () => this.ackAdminChatHumanInput(callbackInfo.request_id),
+          ...(bound ? {boundEpisode:{id:bound.turn.episode_id, assertAuthority:bound.assertAuthority}} : {}) },
         // 注入在跑 episode 时(PR #131):占位 result 恒 completed,F1 判不到真实失败——
         // 若被注入 episode 最终 failed/aborted,结算委托给该 episode 的真实收尾 result,
         // 在此补发 fail-loud(否则 consumedEvents=false 不走 settleUnclaimedAdminChatWakes,
@@ -3684,7 +3720,7 @@ export class UnifiedAgent extends ModuleBase {
         },
       )
     } catch (err) {
-      if (err instanceof ExecutionProtectionError) throw err
+      if (bound || err instanceof ExecutionProtectionError) throw err
       // F2：episode 中途抛错。
       console.error(
         `[${this.config.moduleId}] processAdminChatMessage manager episode failed:`,
@@ -6022,6 +6058,7 @@ export class UnifiedAgent extends ModuleBase {
       for (const key of keys) {
         const pending = await this.adminChatCorrelationStore().pendingWakes(key)
         for (const wake of pending) {
+          if (wake.append_to) continue // Only the original episode checkpoint can resume a bound append.
           if (this.workspaceRetirements().adminChat(key, wake.request_id, wake.message_sha256)) continue
           try {
             const outcome = await stack.registry.routeHumanMessages(

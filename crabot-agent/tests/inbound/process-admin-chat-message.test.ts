@@ -30,6 +30,9 @@
  *
  * 全仓唯一生产调用方 `crabot-admin/src/chat-manager.ts` 固定传 `source_type:'admin_chat'`。
  */
+import { promises as localFs } from 'node:fs'
+import { sha256CanonicalJson } from 'crabot-shared/dist/canonical-json.js'
+import type { SystemAdminChatIntakeParams, SystemAdminChatIntakeResult, SystemAdminChatTurn } from 'crabot-shared/dist/system-admin-chat-intake.js'
 import { AdminChatCorrelationStore } from '../../src/manager/chat-correlation-store.js'
 import { getAgentDataDir } from '../../src/core/data-paths.js'
 import { join as joinPath } from 'node:path'
@@ -129,7 +132,11 @@ interface Internals {
     source_type?: 'channel' | 'admin_chat'
     callback_info?: { source_module_id: string; request_id: string }
     admin_chat_assertion?: string
-  }): Promise<{ decision_types: string[]; task_ids?: string[] }>
+    append_to?: SystemAdminChatTurn
+  }): Promise<{ decision_types: string[]; task_ids?: string[]; append_result?: string }>
+  protectedSystemChatTransport(): boolean
+  handleSystemAdminChatIntake(params: SystemAdminChatIntakeParams): Promise<SystemAdminChatIntakeResult>
+  replayPendingAdminChatWakes(): Promise<void>
   handleReactivateAdminChat(): Promise<{ reactivated: boolean; reason?: string }>
   processDirectBatch(batch: unknown): Promise<void>
   processGroupLaneBatch(batch: unknown): Promise<void>
@@ -345,6 +352,90 @@ describe('processAdminChatMessage —— admin chat 入站（cutover 后下游�
     verify.mockResolvedValue({ ready: true })
     await expect(runAdminChat(message, request)).rejects.toMatchObject({ code: 'EXECUTION_PROTECTION_UNAVAILABLE' })
     expect(calls).not.toContain('manager_llm')
+  })
+
+  function gate() {
+    let resolve!: () => void
+    const promise = new Promise<void>(done => { resolve = done })
+    return {promise,resolve}
+  }
+
+  it('bound system text enters only its original live episode and keeps its receipt across replay', async () => {
+    boot({ turns: [[], []] })
+    vi.spyOn(internals, 'protectedSystemChatTransport').mockReturnValue(true)
+    vi.stubEnv('CRABOT_MODULE_RUNTIME_ID', 'qa-runtime')
+    const first = gate(), release = gate()
+    hoisted.managerAdapter = {
+      async *stream(params: unknown) {
+        first.resolve()
+        await release.promise
+        yield* script.adapter.stream(params as never)
+      }, updateConfig() {},
+    }
+    const adminText = (id: string): ChannelMessage => ({ ...amsg({ id, text: id }), session: {
+      channel_id: 'admin-web', session_id: 'admin-chat', type: 'private',
+    }, sender: {friend_id:'master', platform_user_id:'master', platform_display_name:'Master'} })
+    const message = adminText('only-this-turn'), late = adminText('late')
+    const params = (m: ChannelMessage) => ({ manager_key: MANAGER_KEY, request_id: 'req-' + m.platform_message_id,
+      payload_sha256: sha256CanonicalJson(m) }) satisfies SystemAdminChatIntakeParams
+    const bound = (m: ChannelMessage, turn: SystemAdminChatTurn) => internals.handleProcessMessage({
+      message:m, source_type:'admin_chat', callback_info:{source_module_id:'admin-web',request_id:params(m).request_id},
+      admin_chat_assertion:ADMIN_CHAT_ASSERTION, append_to:turn,
+    })
+    const initial = runAdminChat(adminText('initial'), 'req-initial')
+    try {
+      await first.promise
+      const hint = await internals.handleSystemAdminChatIntake(params(message))
+      expect(hint).toMatchObject({state:'unconfirmed',active_turn:{runtime_id:'qa-runtime',episode_id:expect.any(String)}})
+      if (hint.state !== 'unconfirmed' || !hint.active_turn) throw Error('missing original turn')
+      const target = hint.active_turn
+      await expect(bound(message, {...target,runtime_id:'old-runtime'})).rejects.toThrow()
+      await expect(bound(message, target)).resolves.toEqual({decision_types:[],append_result:'appended'})
+      expect(rpcCalls.filter(c => c.method === 'consume_admin_chat_assertion').at(-1)?.params.expected).toMatchObject({ append_to:target })
+      await expect(internals.handleSystemAdminChatIntake({...params(message),append_to:target})).resolves.toEqual({state:'received'})
+      await expect(internals.handleSystemAdminChatIntake({...params(message),append_to:{...target,episode_id:'other'}})).resolves.toEqual({state:'unconfirmed'})
+      await expect(internals.handleSystemAdminChatIntake(params(message))).resolves.toEqual({state:'unconfirmed',active_turn:target})
+      const managers = joinPath(getAgentDataDir(), 'managers')
+      const store = new AdminChatCorrelationStore(managers)
+      expect((await store.readWakes(MANAGER_KEY)).find(r=>r.request_id===params(message).request_id)?.append_to).toEqual(target)
+      const checkpointOnly = joinPath(dataDir.root,'after-checkpoint'), keyDir = encodeURIComponent(MANAGER_KEY)
+      await localFs.mkdir(joinPath(checkpointOnly,keyDir),{recursive:true,mode:0o700})
+      await localFs.copyFile(joinPath(managers,keyDir,'running.json'),joinPath(checkpointOnly,keyDir,'running.json'))
+      const restored = new AdminChatCorrelationStore(checkpointOnly,true)
+      await expect(restored.readSystemIntake({...params(message),append_to:target})).resolves.toEqual({state:'received'})
+      await expect(restored.readSystemIntake({...params(message),append_to:{...target,runtime_id:'other'}})).resolves.toEqual({state:'unconfirmed'})
+      await expect(restored.readSystemIntake({...params(message),payload_sha256:'0'.repeat(64),append_to:target})).resolves.toEqual({state:'unconfirmed'})
+      const checkpointFile = joinPath(checkpointOnly,keyDir,'running.json')
+      const checkpoint = JSON.parse(await localFs.readFile(checkpointFile,'utf8'))
+      await localFs.writeFile(checkpointFile,JSON.stringify({...checkpoint,adminChatClaims:[]}))
+      await expect(restored.readSystemIntake({...params(message),append_to:target})).resolves.toEqual({state:'unconfirmed'})
+      await localFs.writeFile(checkpointFile,JSON.stringify({...checkpoint,episodeId:'another-episode'}))
+      const {ManagerSessionStore} = await import('../../src/manager/session-store.js')
+      await expect(new ManagerSessionStore(checkpointOnly).loadCheckpoint(MANAGER_KEY)).rejects.toThrow()
+      const verifying = gate(), permit = gate()
+      vi.mocked(internals.rpcClient.callModuleManagerSensitive).mockImplementationOnce(async () => {
+        verifying.resolve(); await permit.promise; return {ready:true}
+      })
+      const inFlight = bound(late,target)
+      try {
+        await verifying.promise
+        release.resolve()
+        const registry = internals.managerStack.registry as unknown as {appendableHumanEpisode(key:string):string|undefined}
+        await vi.waitFor(() => expect(registry.appendableHumanEpisode(MANAGER_KEY)).toBeUndefined())
+      } finally { permit.resolve() }
+      await expect(inFlight).resolves.toEqual({decision_types:[],append_result:'not_received'})
+      await initial
+      const completedCount = script.streams.length
+      expect(completedCount).toBeGreaterThan(0)
+      await expect(bound(late,target)).resolves.toEqual({decision_types:[],append_result:'not_received'})
+      expect((await store.readRequestIndex(MANAGER_KEY)).has(params(late).request_id)).toBe(false)
+      expect(script.streams).toHaveLength(completedCount)
+      const route = vi.spyOn(internals.managerStack.registry, 'routeHumanMessages').mockResolvedValue({ consumedEvents:true })
+      await internals.replayPendingAdminChatWakes()
+      expect(route.mock.calls.every(call => !(call[4] as {admin_chat_request_ids:string[]}).admin_chat_request_ids.includes(params(message).request_id))).toBe(true)
+    } finally {
+      release.resolve(); await initial; vi.unstubAllEnvs()
+    }
   })
 
   it.each([5_000, 30_000])('真实连接重试已用%s毫秒：聊天按门槛提示、Admin trace和日志保留详情', async (elapsedMs) => {

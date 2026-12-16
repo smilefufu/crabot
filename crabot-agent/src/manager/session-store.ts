@@ -9,10 +9,11 @@
  */
 
 import { promises as fs } from 'fs'
-import { writeFileSync, renameSync, unlinkSync, readFileSync } from 'fs'
+import { writeFileSync, renameSync, unlinkSync, readFileSync, openSync, fsyncSync, closeSync } from 'fs'
 import { join, dirname } from 'path'
 import { randomUUID, createHash } from 'crypto'
 import { isDeepStrictEqual } from 'node:util'
+import { isSystemAdminChatTurn } from 'crabot-shared/dist/system-admin-chat-intake.js'
 import type { DailyReflectionState } from './daily-reflection-types'
 import { retentionPath } from '../core/retention-files'
 import { AsyncMutex } from '../workers/async-mutex'
@@ -239,14 +240,19 @@ export class ManagerSessionStore {
   saveCheckpoint(checkpoint: ManagerResumeCheckpoint): void {
     const target = join(this.dirFor(checkpoint.state.key), CHECKPOINT_FILE)
     const temporary = `${target}.${randomUUID()}.tmp`
+    const bound = checkpoint.envelopes.some(e => e.correlation?.admin_chat_append_to) || checkpoint.pending.some(e => e.correlation?.admin_chat_append_to)
     const durableEnvelope = ({ activity_context_receipt: _receipt, voice_reply_context: _voice, ...envelope }: TimedWakeEnvelope): TimedWakeEnvelope => envelope
     try {
       writeFileSync(temporary, JSON.stringify({
         ...checkpoint,
         envelopes: checkpoint.envelopes.map(durableEnvelope),
         pending: checkpoint.pending.map(durableEnvelope),
-      }), { encoding: 'utf-8', mode: 0o600 })
+      }), { encoding: 'utf-8', mode: 0o600, flush: bound })
       renameSync(temporary, target)
+      if (bound) {
+        const dir = openSync(dirname(target), 'r')
+        try { fsyncSync(dir) } finally { closeSync(dir) }
+      }
     } finally {
       try { unlinkSync(temporary) } catch { /* rename already removed the temporary file */ }
     }
@@ -292,7 +298,7 @@ export class ManagerSessionStore {
     return ManagerSessionStore.decodeCheckpoint(key, raw)
   }
 
-  private static decodeCheckpoint(key: ManagerKey, raw: string): ManagerResumeCheckpoint {
+  static decodeCheckpoint(key: ManagerKey, raw: string): ManagerResumeCheckpoint {
     const checkpoint = JSON.parse(raw) as ManagerResumeCheckpoint
     if (checkpoint.state?.key !== key || typeof checkpoint.episodeId !== 'string'
       || !Array.isArray(checkpoint.state.recent) || !Array.isArray(checkpoint.envelopes)
@@ -304,6 +310,19 @@ export class ManagerSessionStore {
       || (checkpoint.finished !== undefined && typeof checkpoint.finished !== 'boolean')
       || !Array.isArray(checkpoint.execution?.successfulSendMessageTargets) || !Array.isArray(checkpoint.execution?.continuedWorkers)) {
       throw new Error(`[ManagerSessionStore] invalid resume checkpoint for ${key}`)
+    }
+    for (const envelope of [...checkpoint.envelopes, ...checkpoint.pending]) {
+      const turn = envelope.correlation?.admin_chat_append_to
+      if (turn === undefined) continue
+      const ids = envelope.correlation?.admin_chat_request_ids
+      const message = envelope.wake.kind === 'human_messages' && envelope.wake.messages.length === 1 ? envelope.wake.messages[0] : undefined
+      const claims = checkpoint.adminChatClaims.filter(([id]) => id === ids?.[0])
+      if (key !== 'admin-web::admin-chat' || !isSystemAdminChatTurn(turn) || turn.episode_id !== checkpoint.episodeId
+        || checkpoint.toolProfile !== 'normal' || ids?.length !== 1 || claims.length !== 1
+        || !['claimed', 'unclaimed'].includes(claims[0][1]) || message?.session?.channel_id !== 'admin-web'
+        || message.session.session_id !== 'admin-chat' || message.session.type !== 'private') {
+        throw new Error('[ManagerSessionStore] original append checkpoint cannot be verified')
+      }
     }
     return checkpoint
   }

@@ -263,6 +263,7 @@ export interface PendingReplyObligation {
  */
 export interface ManagerWakeCorrelation {
   readonly admin_chat_request_ids?: ReadonlyArray<string>
+  readonly admin_chat_append_to?: import('crabot-shared/dist/system-admin-chat-intake.js').SystemAdminChatTurn
 }
 
 export interface TimedWakeEnvelope {
@@ -530,6 +531,12 @@ export class ManagerLoop {
   /** 当前 episode 的 trace id（仅 episode 进行中）；registry 桥/worker-tools 读取用。 */
   get currentEpisodeTraceId(): string | undefined {
     return this.currentTraceId
+  }
+
+  private receivingHumanEpisode?: string
+
+  get appendableHumanEpisode(): string | undefined {
+    if (this.currentToolProfile === 'normal' && !this.isVoiceConversation && !this.deps.isSystemThread) return this.receivingHumanEpisode
   }
 
   get isExecuting(): boolean {
@@ -972,7 +979,7 @@ export class ManagerLoop {
     envelope: TimedWakeEnvelope,
     onHumanInputResponse?: (lastRespondedMessageId: string) => Promise<void>,
     onEpisodeSettled?: (result: EpisodeResult) => void,
-  ): void {
+  ): boolean {
     assertTimedWakeEnvelope(envelope)
     if (!this.acceptsWakeDuringEpisode(envelope.wake)) {
       throw new Error('human wake profile does not match the active episode; queue it through wakeUp')
@@ -985,7 +992,7 @@ export class ManagerLoop {
     for (const id of envelope.correlation?.admin_chat_request_ids ?? []) {
       if (!this.adminChatClaims.has(id)) this.adminChatClaims.set(id, 'unclaimed')
     }
-    if (newEntries.length === 0) return
+    if (newEntries.length === 0) return false
     const newMessages = newEntries.map(({ message }) => message)
     if (this.hasDirectHumanInput(envelope.wake, newMessages)) {
       this.episodeHasDirectHumanInput = true
@@ -1008,6 +1015,7 @@ export class ManagerLoop {
     // currentEpisodeInjected 由 enqueueDuringEpisode 内部统一入账,此处不重复 push
     // (五审:重复 push 会让 max_tokens 兜底重试把同一消息渲染两遍)。
     this.enqueueDuringEpisode(projected, { humanWakePreCommitted: true, onEpisodeSettled })
+    return true
   }
 
   /** Prepare before registry's synchronous active-check/enqueue, or before initial history commit. */
@@ -2019,8 +2027,9 @@ export class ManagerLoop {
     let state = await this.deps.store.load(this.deps.key)
     let dirty = false
     for (const envelope of pending) {
-      if (recentReplaced && this.mailbox.isPending(envelope)) continue // 留 mailbox 交自唤醒
-      if (recentReplaced) {
+      const stillPending = this.mailbox.isPending(envelope)
+      if (recentReplaced && stillPending && !envelope.correlation?.admin_chat_append_to) continue // 普通输入可由下个回合处理。
+      if (recentReplaced && !stillPending) {
         // 已被 drain 消费且 recent 已替换:文本已进历史,只补去重键;
         // 带图插话同时补记 imageRefs——drain 消息(query-loop 随机 id)按渲染文本里的
         // platform_message_id 属性定位,图引用补齐后下一 episode 才能重新注入。
@@ -2070,7 +2079,7 @@ export class ManagerLoop {
     humanInputsCommitted: boolean,
   ): void {
     for (const envelope of envelopes) {
-      if (this.restoredContextEnvelopes.has(envelope)) continue
+      if (envelope.correlation?.admin_chat_append_to || this.restoredContextEnvelopes.has(envelope)) continue
       if (envelope.activity_context_receipt) continue
       if (envelope.wake.kind === 'workboard_idle_review') continue
       if (humanInputsCommitted && isHumanWake(envelope.wake)) continue
@@ -3049,12 +3058,13 @@ export class ManagerLoop {
       },
     }
 
+    this.receivingHumanEpisode = episodeId
     const result = await runEngine({
       prompt: '', // 被忽略:initialMessages 非空时 runEngine 不使用 prompt(见 query-loop.ts)
       adapter: inferenceAdapter(adapter),
       options,
       initialMessages,
-    })
+    }).finally(() => { this.receivingHumanEpisode = undefined })
     captureExecuted()
     return { result, state, executedMessages: [...executedMessages.values()], hasSummaryMarker,
       admittedContextEnvelopes }

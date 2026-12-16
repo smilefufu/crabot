@@ -105,7 +105,10 @@ export interface VoiceHumanWakeContext {
   readonly replyContext?: import('crabot-shared').VoiceReplyContext
 }
 
+export class HumanEpisodeNotAccepting extends Error {}
+
 export interface HumanInputCallbacks {
+  readonly boundEpisode?: { readonly id: string; assertAuthority(): void }
   readonly onInitialInputCommitted?: () => void
   readonly onDurableQueued?: () => void
   readonly onLlmResponse?: (lastMessageId: string) => Promise<void>
@@ -438,6 +441,10 @@ export class ManagerRegistry {
     return Array.from(this.loops.keys()).map((key) => ({ key, lastActiveAtMs: this.lastActiveAtMs.get(key) }))
   }
 
+  appendableHumanEpisode(key: ManagerKey): string | undefined {
+    if (this.isEpisodeActive(key)) return this.loops.get(key)?.appendableHumanEpisode
+  }
+
   isExecuting(key: ManagerKey): boolean {
     return this.loops.get(key)?.isExecuting ?? false
   }
@@ -634,7 +641,10 @@ export class ManagerRegistry {
     const initialWake: WakeEvent = kind === 'human_messages'
       ? { kind: 'human_messages', messages, ...(friend ? { friend } : {}), ...withSenderFriends }
       : { kind: 'attention_flush', messages, ...(friend ? { friend } : {}), ...withSenderFriends }
-    this.noteExternalInput(key, initialWake)
+    const bound = humanInputCallbacks?.boundEpisode
+    const originalLoop = bound ? this.loops.get(key) : undefined
+    if (bound && this.appendableHumanEpisode(key) !== bound.id) throw new HumanEpisodeNotAccepting()
+    if (!bound) this.noteExternalInput(key, initialWake)
     const finishPreparation = this.beginWakePreparation(key)
     try {
       // Capture before principal lookup so queueing cannot rewrite ingress time.
@@ -661,7 +671,7 @@ export class ManagerRegistry {
         kind === 'human_messages'
           ? { kind: 'human_messages', messages, ...withFriend, ...withPerms, ...withSenderFriends, ...(requestInputs.length ? { request_inputs: requestInputs } : {}) }
           : { kind: 'attention_flush', messages, ...withFriend, ...withPerms, ...withSenderFriends, ...(requestInputs.length ? { request_inputs: requestInputs } : {}) }
-      if (this.pendingResumes.has(key) || this.resumeTasks.has(key)) {
+      if (!bound && (this.pendingResumes.has(key) || this.resumeTasks.has(key))) {
         await this.resumeBeforeWake(key, { ...envelope, wake: event })
       }
       // P7 cutover 遗留接线补齐(2026-08-29):episode 运行中到达的人类消息进入当前
@@ -669,15 +679,27 @@ export class ManagerRegistry {
       // mutex 上等本 episode 跑完。注入检查点负责持久化，成功 LLM 响应负责外显确认。
       // 协议 §4.1「episode 进行中到达的事件直接
       // 进入当前 Manager mailbox」同样涵盖人类消息。
-      const loop = this.getOrCreate(key)
+      const loop = bound ? originalLoop : this.getOrCreate(key)
+      if (!loop) throw new HumanEpisodeNotAccepting()
       await loop.prepareHumanWake({ ...envelope, wake: event })
-      if (correlation?.admin_chat_request_ids?.length && this.isEpisodeActive(key) && loop.acceptsWakeDuringEpisode(event)) {
+      if (bound || (correlation?.admin_chat_request_ids?.length && this.isEpisodeActive(key) && loop.acceptsWakeDuringEpisode(event))) {
         await this.assertWakeProtection()
+      }
+      if (bound) {
+        bound.assertAuthority()
+        if (!principalPermissions) throw new Error('Current input authority cannot be verified')
+        if (this.appendableHumanEpisode(key) !== bound.id || loop !== this.loops.get(key) || !loop.acceptsWakeDuringEpisode(event)) {
+          throw new HumanEpisodeNotAccepting()
+        }
       }
       if (this.isEpisodeActive(key) && loop.acceptsWakeDuringEpisode(event)) {
         // 同步入队(check 与 push 之间无 await,与 routeWorkerEvent 同构原子):
         // 提交延后到当前 episode 收尾临界区,由 settle hook 拿真实处理结果。
-        loop.enqueueHumanWakeDuringActiveEpisode({ ...envelope, wake: event }, humanInputCallbacks?.onLlmResponse, onEpisodeSettled)
+        const added = loop.enqueueHumanWakeDuringActiveEpisode({ ...envelope, wake: event }, humanInputCallbacks?.onLlmResponse, onEpisodeSettled)
+        if (bound) {
+          if (!added) throw new Error('Existing input needs original receipt verification')
+          this.noteExternalInput(key, initialWake)
+        }
         humanInputCallbacks?.onDurableQueued?.()
         return {
           episodeId: '',

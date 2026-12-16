@@ -43,6 +43,7 @@ export interface AdminChatRequestIndexEntry {
   readonly request_id: string
   readonly message_sha256: string
   readonly manager_key: ManagerKey
+  readonly append_to?: SystemAdminChatTurn
   status: 'pending' | 'settled' | 'expired' | 'execution_protection_blocked'
   readonly created_at: string
 }
@@ -113,6 +114,10 @@ function boundedReceiptReader() {
     } finally { await handle?.close() }
   }
   return readOriginal
+}
+
+function sameAppendTarget(left?: SystemAdminChatTurn, right?: SystemAdminChatTurn): boolean {
+  return left?.runtime_id === right?.runtime_id && left?.episode_id === right?.episode_id
 }
 
 function isConfirmedChatDelivery(delivery: OutboundDeliveryRecord, name: string, requestId: string): boolean {
@@ -190,7 +195,8 @@ export class AdminChatCorrelationStore {
       const entry = matches[0]
       if (entry && (entry.manager_key !== key || entry.message_sha256 !== params.payload_sha256)) return { state: 'conflict' }
       if (entry && !['pending', 'settled', 'execution_protection_blocked'].includes(entry.status)) return unknown
-      if (entry?.status === 'execution_protection_blocked') return params.append_to ? unknown : { state: 'execution_protection_blocked' }
+      if (entry && !sameAppendTarget(entry.append_to, params.append_to)) return unknown
+      if (entry?.status === 'execution_protection_blocked') return { state:'execution_protection_blocked' }
 
       const journal = await readOriginal(this.wakesPath(key))
       const lines = journal?.trimEnd().split('\n', 4097) ?? []
@@ -207,8 +213,11 @@ export class AdminChatCorrelationStore {
         if (wake.message.session?.channel_id !== 'admin-web' || wake.message.session?.session_id !== 'admin-chat') return unknown
         original = wake
       }
-      if (params.append_to && (original?.append_to?.runtime_id !== params.append_to.runtime_id
-        || original.append_to.episode_id !== params.append_to.episode_id)) return unknown
+      if (original && !sameAppendTarget(original.append_to, params.append_to)) return unknown
+      if (params.append_to && (!original || !entry)) {
+        const raw = await readOriginal(join(this.dirFor(key), 'running.json'))
+        if (raw && await this.checkpointContainsBoundInput(raw, params)) return {state:'received'}
+      }
       if (!original && !entry) return unknown
       const received = original && (original.receipt_basis !== 'wake_and_index' || entry) ? { state: 'received' } as const : unknown
 
@@ -236,6 +245,21 @@ export class AdminChatCorrelationStore {
     }
   }
 
+  private async checkpointContainsBoundInput(raw: string, params: SystemAdminChatIntakeParams): Promise<boolean> {
+    const turn = params.append_to
+    if (!turn) return false
+    const { ManagerSessionStore } = await import('./session-store.js')
+    const checkpoint = ManagerSessionStore.decodeCheckpoint(params.manager_key, raw)
+    if (checkpoint.episodeId !== turn.episode_id) return false
+    return [...checkpoint.envelopes, ...checkpoint.pending].some(envelope => {
+      const corr = envelope.correlation
+      return corr?.admin_chat_append_to?.runtime_id === turn.runtime_id && corr.admin_chat_append_to.episode_id === turn.episode_id
+        && corr.admin_chat_request_ids?.length === 1 && corr.admin_chat_request_ids[0] === params.request_id
+        && envelope.wake.kind === 'human_messages' && envelope.wake.messages.length === 1
+        && sha256CanonicalJson(envelope.wake.messages[0]) === params.payload_sha256
+    })
+  }
+
   private async writeRequestIndex(managerKey: ManagerKey, entries: Map<string, AdminChatRequestIndexEntry>): Promise<void> {
     await writeRecord(this.indexPath(managerKey), JSON.stringify(Array.from(entries.values())), this.durable)
   }
@@ -247,19 +271,22 @@ export class AdminChatCorrelationStore {
   async admitInbound(
     record: Omit<AdminChatWakeRecord, 'status'>,
     verifyNew?: () => Promise<boolean>,
+    append?: () => Promise<void>,
   ): Promise<'committed' | 'duplicate' | 'execution_protection_blocked'> {
     // 判重 + wake journal + index 写是一个 read-modify-write 事务，必须串行
     // （并发入站各自跑 dispatch loop，无锁会互相覆盖 index 条目）。
     return this.withIndexLock(async () => {
+      if (!!record.append_to !== !!append) throw new Error('Bound input requires original episode admission')
+      const bound = record.append_to ? { append_to:record.append_to } : {}
       const index = await this.readRequestIndex(record.manager_key)
       let existing = index.get(record.request_id)
       if (!existing) {
         // index 缺失时查 wake journal（journal 先于 index 落盘）：崩在两者之间的请求
         // 必须按 duplicate 处理并自愈 index，否则 Admin 重放会被当成新请求再跑一遍 episode。
-        const wakes = await this.pendingWakes(record.manager_key)
+        const wakes = append ? await this.readWakes(record.manager_key) : await this.pendingWakes(record.manager_key)
         const fromJournal = wakes.find((wake) => wake.request_id === record.request_id)
         if (fromJournal) {
-          if (fromJournal.message_sha256 !== record.message_sha256) {
+          if (fromJournal.message_sha256 !== record.message_sha256 || !sameAppendTarget(fromJournal.append_to, record.append_to)) {
             throw new Error(`admin chat request conflict: ${record.request_id}`)
           }
           index.set(record.request_id, {
@@ -267,17 +294,22 @@ export class AdminChatCorrelationStore {
             message_sha256: record.message_sha256,
             manager_key: record.manager_key,
             status: 'pending',
-            created_at: fromJournal.received_at,
+            created_at: fromJournal.received_at, ...bound,
           })
           await this.writeRequestIndex(record.manager_key, index)
           return 'duplicate'
         }
       }
       if (existing) {
-        if (existing.message_sha256 !== record.message_sha256 || existing.manager_key !== record.manager_key) {
+        if (existing.message_sha256 !== record.message_sha256 || existing.manager_key !== record.manager_key || !sameAppendTarget(existing.append_to, record.append_to)) {
           throw new Error(`admin chat request conflict: ${record.request_id}`)
         }
         return existing.status === 'execution_protection_blocked' ? 'execution_protection_blocked' : 'duplicate'
+      }
+      if (append && record.append_to) {
+        const raw = await boundedReceiptReader()(join(this.dirFor(record.manager_key), 'running.json'))
+        if (raw && await this.checkpointContainsBoundInput(raw, { manager_key:'admin-web::admin-chat',
+          request_id:record.request_id, payload_sha256:record.message_sha256, append_to:record.append_to })) return 'duplicate'
       }
       if (verifyNew && !await verifyNew()) {
         index.set(record.request_id, {
@@ -285,13 +317,14 @@ export class AdminChatCorrelationStore {
           message_sha256: record.message_sha256,
           manager_key: record.manager_key,
           status: 'execution_protection_blocked',
-          created_at: record.received_at,
+          created_at: record.received_at, ...bound,
         })
         await this.writeRequestIndex(record.manager_key, index)
         return 'execution_protection_blocked'
       }
       // 先写 wake journal（完整可重放 envelope），再写 index——崩溃在两者之间时重启靠
       // journal 重放补 index（见 replayPendingWakes 的 index 自愈）。
+      if (append) await append()
       const wake: AdminChatWakeRecord = { ...record, status: 'pending', ...(this.durable ? {receipt_basis:'wake_and_index'} : {}) }
       const line = JSON.stringify(wake) + '\n'
       const wakesPath = this.wakesPath(record.manager_key)
@@ -303,7 +336,7 @@ export class AdminChatCorrelationStore {
         message_sha256: record.message_sha256,
         manager_key: record.manager_key,
         status: 'pending',
-        created_at: record.received_at,
+        created_at: record.received_at, ...bound,
       })
       await this.writeRequestIndex(record.manager_key, index)
       return 'committed'
