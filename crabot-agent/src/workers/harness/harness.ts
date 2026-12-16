@@ -1042,17 +1042,19 @@ function wrapLedgerForWorkerTaskClosed(deps: HarnessDeps): HarnessDeps {
   }
 }
 
+interface PersonalWorkerSession {
+  sessionId: string
+  handle: IncarnationHandle
+  permissionKind: RequestPermissionSource['kind']
+  transport: PersonalExternalWorkerTransport
+  request: LedgerWorker['origin']['request']
+  reportTo: LedgerWorker['report_to']
+  workspace: string
+}
+
 export class WorkerHarness {
   private readonly personalSources = new PersonalExternalWorkerSources()
-  private readonly personalSessions = new Map<string, {
-    sessionId: string
-    handle: IncarnationHandle
-    permissionKind: RequestPermissionSource['kind']
-    transport: PersonalExternalWorkerTransport
-    request: LedgerWorker['origin']['request']
-    reportTo: LedgerWorker['report_to']
-    workspace: string
-  }>()
+  private readonly personalSessions = new Map<string, PersonalWorkerSession>()
 
   verifyPersonalExternalSource(params: unknown) { return this.personalSources.verify(params) }
   revokePersonalExternalSources(): void {
@@ -2666,6 +2668,15 @@ export class WorkerHarness {
     return !!this.deps.getPersonalExternalWorker?.()
   }
 
+  private matchesPersonalSession(session: PersonalWorkerSession, worker: LedgerWorker, incarnation: Incarnation | undefined): boolean {
+    const handle = session.handle
+    return !!handle.incarnation_id && !!incarnation && incarnation.incarnation_id === handle.incarnation_id
+      && incarnation.impl === handle.impl && incarnation.seq === handle.seq && incarnation.session_ref === handle.session_ref
+      && incarnation.workspace === session.workspace && worker.worker_id === handle.worker_id
+      && isDeepStrictEqual(worker.origin.request, session.request) && isDeepStrictEqual(worker.report_to, session.reportTo)
+      && this.personalSessions.get(handle.incarnation_id) === session && this.deps.getPersonalExternalWorker?.() === session.transport
+  }
+
   private personalInboxInput(mainline: ExecutableIncarnation, text: string,
     receipt?: WorkerInputDeliveryReceipt, opts?: HarnessSendToWorkerOptions): NonNullable<InboxItem['personalInput']> {
     const incarnationId = mainline.incarnation_id
@@ -2684,11 +2695,8 @@ export class WorkerHarness {
         },
         currentSession: current => {
           const live = mainlineIncarnation(current)
-          return !!live && live.state !== 'exited' && live.incarnation_id === incarnationId && live.impl === session.handle.impl
-            && live.seq === session.handle.seq && live.session_ref === session.handle.session_ref && live.workspace === session.workspace
-            && isDeepStrictEqual(current.origin.request, session.request) && isDeepStrictEqual(current.report_to, session.reportTo)
-            && this.personalSessions.get(incarnationId) === session && current.worker_id === session.handle.worker_id
-            && this.deps.getPersonalExternalWorker?.() === session.transport && this.inputDeliveryControllers.get(receipt.delivery_id)?.signal.aborted === false
+          return !!live && live.state !== 'exited' && this.matchesPersonalSession(session, current, live)
+            && this.inputDeliveryControllers.get(receipt.delivery_id)?.signal.aborted === false
         },
       }, entered)
     }
@@ -4203,7 +4211,7 @@ export class WorkerHarness {
    * "取最后一条匹配"原则,与 findIncarnation/patchIncarnationBySeq 的 (impl,seq) 判定同一
    * 纪律(见该函数注释)。seq 不存在时抛明确错误,不静默返回空 chunk。
    */
-  async getWorkerTerminal(workerId: string, opts?: { seq?: number }): Promise<WorkerTerminalView> {
+  async getWorkerTerminal(workerId: string, opts?: { seq?: number; authorize?: () => Promise<LedgerWorker> }): Promise<WorkerTerminalView> {
     const found = await this.deps.ledger.findWorker(workerId)
     if (!found) throw new WorkerNotFoundError(workerId)
     if (found.worker.incarnations.length === 0) throw new WorkerHasNoIncarnationError(workerId)
@@ -4215,6 +4223,24 @@ export class WorkerHarness {
     }
     if (isLegacyIncarnation(incarnation)) {
       return { kind: 'unavailable', unavailable_reason: 'legacy_without_terminal_snapshot' }
+    }
+    const incarnationId = incarnation.incarnation_id
+    const session = incarnationId && this.personalSessions.get(incarnationId)
+    const authorize = opts?.authorize
+    if (session && authorize) {
+      // Only the original Manager tool carries its live authorization. The history RPC keeps its existing reader.
+      const verify = async () => {
+        const current = await authorize()
+        const selected = opts?.seq === undefined ? mainlineIncarnation(current) : findIncarnationBySeq(current, opts.seq)
+        if (!this.matchesPersonalSession(session, current, selected)) {
+          throw new RuntimeRpcError('NOT_READY', '无法核实原外部 Worker 的当前会话。')
+        }
+      }
+      await verify()
+      const result = await session.transport.call({ operation: 'observe', session_id: session.sessionId }, Date.now() + 5_000)
+      await verify()
+      if (!('terminal' in result)) throw new RuntimeRpcError('NOT_READY', '无法读取原外部 Worker 的当前状态。')
+      return result.terminal
     }
     const adapter = this.deps.adapters.get(incarnation.impl)
     if (!adapter) {

@@ -253,6 +253,58 @@ describe('request spawn binds before any carrier side effect', () => {
       expect(wire.mock.calls.filter(([,r])=>r.operation==='input')).toHaveLength(calls)
     })
 
+  it.each(['original', 'exited', 'denied-before', 'denied-after', 'replaced-after', 'selection-lost', 'read-failed'] as const)(
+    'observes only the authorized, original personal terminal: %s', async scenario => {
+      const deps = (harness as any).deps
+      deps.now = () => new Date().toISOString()
+      deps.assertExecutionPolicy = () => {}
+      const historical = vi.fn(async () => ({ kind: 'final_terminal', text: 'archive', captured_at: time }))
+      deps.adapters.set('codex', { ...deps.adapters.get('builtin'), implId: 'codex', preflightProvision: async () => {}, readTerminal: historical })
+      const sessionId = randomUUID()
+      const observed: string[] = []
+      let ownerAllowed = true
+      let workerId: string
+      const transport = {
+        permission: async () => ({ source: structuredClone(friend) }),
+        call: async (request: PersonalExternalWorkerRequest) => {
+          if (request.operation === 'open') {
+            const check = { challenge_id: randomUUID(), request_sha256: sha256CanonicalJson(request) }
+            await harness.verifyPersonalExternalSource({ ...check, action: 'claim' })
+            return { session_id: sessionId, session_ref: 'original-ref', initial_input: { control_state: 'running', disposition: 'accepted' } }
+          }
+          if (request.operation !== 'observe') throw Error('unexpected operation')
+          observed.push(request.session_id)
+          if (scenario === 'denied-after') ownerAllowed = false
+          if (scenario === 'replaced-after') {
+            await ledger.upsertWorker(key, workerId, w => w && ({ ...w, incarnations: w.incarnations.map(i => ({ ...i, session_ref: 'replacement' })) }))
+          }
+          if (scenario === 'read-failed') throw new RpcCallError('NOT_READY', 'unavailable')
+          return { state: scenario === 'exited' ? 'exited' : 'running', terminal: { kind: 'headless_text', text: 'original view' } }
+        },
+      }
+      deps.getPersonalExternalWorker = () => transport
+      const { worker } = await harness.spawnRequestWorker({ ...params, impl: 'codex' }, caller)
+      workerId = worker.worker_id
+      // Existing history RPC has no local Manager authorization and cannot invoke the private reader.
+      await expect(harness.getWorkerTerminal(workerId)).resolves.toMatchObject({ text: 'archive' })
+      expect(observed).toEqual([])
+      historical.mockClear()
+      if (scenario === 'selection-lost') deps.getPersonalExternalWorker = () => undefined
+      if (scenario === 'denied-before') ownerAllowed = false
+      const authorize = async () => {
+        if (!ownerAllowed) throw Error('PERMISSION_DENIED')
+        await guard.authorizeControl(workerId, caller, async () => ({ allowed: true }))
+        return (await ledger.findWorker(workerId))!.worker
+      }
+      const read = harness.getWorkerTerminal(workerId, { seq: worker.incarnations[0].seq, authorize })
+      if (scenario === 'original' || scenario === 'exited') {
+        await expect(read).resolves.toEqual({ kind: 'headless_text', text: 'original view' })
+        expect((await ledger.findWorker(workerId))!.worker).toEqual(worker)
+      } else await expect(read).rejects.toThrow()
+      expect(observed).toEqual(scenario === 'selection-lost' || scenario === 'denied-before' ? [] : [sessionId])
+      expect(historical).not.toHaveBeenCalled()
+    })
+
   it('keeps a proven original first-open refusal queued without starting any incarnation or crash recovery', async () => {
     // This stand-in has no platform launcher. The actual private client, request/permission stores and ledger run unchanged.
     const original = (harness as any).deps.adapters.get('builtin')

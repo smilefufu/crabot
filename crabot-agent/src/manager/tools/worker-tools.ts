@@ -949,10 +949,9 @@ export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
 
       try {
         await authorizeWorker(worker_id, callContext)
-        const terminal = await harness.getWorkerTerminal(
-          worker_id,
-          seq !== undefined ? { seq } : undefined
-        )
+        const terminal = await harness.getWorkerTerminal(worker_id, {
+          seq, authorize: () => authorizeWorker(worker_id, callContext),
+        })
         return ok({ worker_id, terminal })
       } catch (error) {
         return mapError(`get_worker_terminal(${worker_id})`, error)
