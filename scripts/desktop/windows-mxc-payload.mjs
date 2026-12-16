@@ -15,7 +15,11 @@ const files = [
 export function verifyWindowsExecutionBindings(native, binding) {
   for (const method of ['pinDirectory', 'releaseDirectoryPin', 'isPrivateDirectory', 'isPrivateFile',
     'openWindowsSandboxSettings', 'inspectWindowsSandboxSettings', 'pinWindowsSandboxSettingHelper',
-    'bindWindowsSandboxSettingHelper', 'windowsSandboxSettingLogon', 'closeWindowsSandboxSettings']) {
+    'bindWindowsSandboxSettingHelper', 'windowsSandboxSettingLogon', 'closeWindowsSandboxSettings',
+    'isWindowsExecutionStandardUser', 'createWindowsExecutionScope', 'reserveWindowsExecutionWork',
+    'prepareWindowsExecutionWork', 'observeWindowsExecutionWork', 'resumeWindowsExecutionWork',
+    'terminateWindowsExecutionWork', 'closeWindowsExecutionWork', 'closeWindowsExecutionScope',
+    'prepareWindowsMxcHandoff', 'bindWindowsMxcHandoff', 'verifyWindowsMxcHandoff', 'windowsMxcLauncherExited']) {
     if (typeof native[method] !== 'function') throw new Error('Release Windows native addon is missing ' + method)
     if (typeof binding[method] !== 'function') throw new Error('Release Windows execution binding is missing ' + method)
   }

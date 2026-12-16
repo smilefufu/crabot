@@ -107,11 +107,6 @@ if (process.platform === 'win32') {
   }
   const binding = stagedRequire('./scripts/lib/process-identity.cjs')
   verifyWindowsExecutionBindings(native, binding)
-  for (const method of ['isWindowsExecutionStandardUser', 'createWindowsExecutionScope', 'reserveWindowsExecutionWork',
-    'prepareWindowsExecutionWork', 'observeWindowsExecutionWork', 'resumeWindowsExecutionWork',
-    'terminateWindowsExecutionWork', 'closeWindowsExecutionWork', 'closeWindowsExecutionScope']) {
-    if (typeof binding[method] !== 'function') throw new Error('Release Windows Job binding is missing ' + method)
-  }
 }
 runtime.loadRuntime(stagingDir, { full: true })
 computerUseRuntime.loadRuntime(stagingDir, { full: true })

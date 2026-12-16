@@ -91,10 +91,14 @@ test('staged and unpacked Windows launchers must match the original native build
   await assert.rejects(verifyWindowsExecutionPrograms(source, output), /Windows/)
 })
 
-test('Windows packaging requires file and owner operations on both the native addon and the wrapper', () => {
+test('Windows packaging requires file, owner, Job and MXC handoff operations on the native addon and the wrapper', () => {
   const methods = ['pinDirectory', 'releaseDirectoryPin', 'isPrivateDirectory', 'isPrivateFile',
     'openWindowsSandboxSettings', 'inspectWindowsSandboxSettings', 'pinWindowsSandboxSettingHelper',
-    'bindWindowsSandboxSettingHelper', 'windowsSandboxSettingLogon', 'closeWindowsSandboxSettings']
+    'bindWindowsSandboxSettingHelper', 'windowsSandboxSettingLogon', 'closeWindowsSandboxSettings',
+    'isWindowsExecutionStandardUser', 'createWindowsExecutionScope', 'reserveWindowsExecutionWork',
+    'prepareWindowsExecutionWork', 'observeWindowsExecutionWork', 'resumeWindowsExecutionWork',
+    'terminateWindowsExecutionWork', 'closeWindowsExecutionWork', 'closeWindowsExecutionScope',
+    'prepareWindowsMxcHandoff', 'bindWindowsMxcHandoff', 'verifyWindowsMxcHandoff', 'windowsMxcLauncherExited']
   const available = Object.fromEntries(methods.map(name => [name, () => assert.fail('Packaging must not operate on files')]))
   assert.doesNotThrow(() => verifyWindowsExecutionBindings(available, available))
   for (const name of methods) {
