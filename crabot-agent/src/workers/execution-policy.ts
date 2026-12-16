@@ -12,7 +12,7 @@ export function externalExecutionRestriction(impl: WorkerImplId): string | undef
     const platform = installedPersonalExecutionPlatform()
     if (platform) {
       const reason = platform === 'darwin'
-        ? '当前 macOS 安装无法对外部 Worker 及全部子进程共同限制 CPU、内存和进程数。'
+        ? '当前 macOS 安装尚未核实外部 Worker 及其子进程的资源用量和退出回收。'
         : '此安装尚未核实外部 Worker 及全部子进程的资源限额、退出回收与执行器自身沙盒。'
       const coverage = impl === 'codex'
         ? 'Codex 的工作区写保护仍可能允许读取其他目录，命令联网与 MCP 的权限须分别核验。'

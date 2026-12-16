@@ -42,7 +42,8 @@ describe('native Worker execution protection', () => {
     for (const impl of ['claude-code', 'codex'] as const) {
       const admission = executionAdmission(impl, principal)
       expect(admission.status).toBe('blocked')
-      expect(admission.reasons.join()).toContain('当前 macOS 安装无法对外部 Worker 及全部子进程共同限制')
+      expect(admission.reasons.join()).toContain('尚未核实外部 Worker 及其子进程的资源用量和退出回收')
+      expect(admission.reasons.join()).toContain('请使用内置 Worker')
     }
     expect(shape).toHaveBeenCalledTimes(2)
     expect(selected).not.toHaveBeenCalled()
