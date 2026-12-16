@@ -5,7 +5,7 @@ import { promises as fs } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { stageWindowsMxcPayload, verifyWindowsExecutionPrograms, verifyWindowsJobFileBindings, verifyWindowsMxcPayload } from '../windows-mxc-payload.mjs'
+import { stageWindowsMxcPayload, verifyWindowsExecutionPrograms, verifyWindowsExecutionBindings, verifyWindowsMxcPayload } from '../windows-mxc-payload.mjs'
 import { verifyCoreRelease, writeCoreRelease } from '../../lib/core-release.mjs'
 
 const repository = fileURLToPath(new URL('../../../', import.meta.url))
@@ -64,7 +64,7 @@ test('staged and unpacked Windows launchers must match the original native build
   const source = await temporary(t), output = await temporary(t)
   const release = 'crabot-native/build/Release'
   const files = {}
-  const targets = ['bin/crabot.exe', release + '/crabot-user-sandbox-owner.exe']
+  const targets = ['bin/crabot.exe', release + '/crabot-user-sandbox-owner.exe', release + '/crabot-native.node']
   await fs.mkdir(path.join(source, release), { recursive: true })
   for (const target of targets) {
     const name = path.basename(target)
@@ -91,14 +91,16 @@ test('staged and unpacked Windows launchers must match the original native build
   await assert.rejects(verifyWindowsExecutionPrograms(source, output), /Windows/)
 })
 
-test('Windows Job packaging requires each file operation on both the native addon and the wrapper', () => {
-  const methods = ['pinDirectory', 'releaseDirectoryPin', 'isPrivateDirectory', 'isPrivateFile']
+test('Windows packaging requires file and owner operations on both the native addon and the wrapper', () => {
+  const methods = ['pinDirectory', 'releaseDirectoryPin', 'isPrivateDirectory', 'isPrivateFile',
+    'openWindowsSandboxSettings', 'inspectWindowsSandboxSettings', 'pinWindowsSandboxSettingHelper',
+    'bindWindowsSandboxSettingHelper', 'windowsSandboxSettingLogon', 'closeWindowsSandboxSettings']
   const available = Object.fromEntries(methods.map(name => [name, () => assert.fail('Packaging must not operate on files')]))
-  assert.doesNotThrow(() => verifyWindowsJobFileBindings(available, available))
+  assert.doesNotThrow(() => verifyWindowsExecutionBindings(available, available))
   for (const name of methods) {
     const missing = { ...available }
     delete missing[name]
-    assert.throws(() => verifyWindowsJobFileBindings(missing, available), { message: 'Release Windows native addon is missing ' + name })
-    assert.throws(() => verifyWindowsJobFileBindings(available, missing), { message: 'Release Windows Job binding is missing ' + name })
+    assert.throws(() => verifyWindowsExecutionBindings(missing, available), { message: 'Release Windows native addon is missing ' + name })
+    assert.throws(() => verifyWindowsExecutionBindings(available, missing), { message: 'Release Windows execution binding is missing ' + name })
   }
 })

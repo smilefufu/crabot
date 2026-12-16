@@ -11,11 +11,13 @@ const files = [
   ['THIRD-PARTY-NOTICES.txt', 492327, '595c973b4a4cf9e3ef235444e0abc2a8aecf4786ea6d0de592877a3289a5547f'],
 ]
 
-// The JS path adapters can still exist when an older native addon lacks the operation.
-export function verifyWindowsJobFileBindings(native, binding) {
-  for (const method of ['pinDirectory', 'releaseDirectoryPin', 'isPrivateDirectory', 'isPrivateFile']) {
+// JS adapters can still exist when an older native addon lacks the operation.
+export function verifyWindowsExecutionBindings(native, binding) {
+  for (const method of ['pinDirectory', 'releaseDirectoryPin', 'isPrivateDirectory', 'isPrivateFile',
+    'openWindowsSandboxSettings', 'inspectWindowsSandboxSettings', 'pinWindowsSandboxSettingHelper',
+    'bindWindowsSandboxSettingHelper', 'windowsSandboxSettingLogon', 'closeWindowsSandboxSettings']) {
     if (typeof native[method] !== 'function') throw new Error('Release Windows native addon is missing ' + method)
-    if (typeof binding[method] !== 'function') throw new Error('Release Windows Job binding is missing ' + method)
+    if (typeof binding[method] !== 'function') throw new Error('Release Windows execution binding is missing ' + method)
   }
 }
 
@@ -24,7 +26,7 @@ export async function verifyWindowsExecutionPrograms(root, output) {
   const release = 'crabot-native/build/Release'
   const receipt = JSON.parse(await fs.readFile(path.join(root, release, 'native-build.json'), 'utf8'))
   const staged = await fs.realpath(output)
-  for (const name of ['bin/crabot.exe', release + '/crabot-user-sandbox-owner.exe']) {
+  for (const name of ['bin/crabot.exe', release + '/crabot-user-sandbox-owner.exe', release + '/crabot-native.node']) {
     const file = path.join(staged, name), stat = await fs.lstat(file)
     if (!stat.isFile() || !stat.size || await fs.realpath(file) !== file
       || createHash('sha256').update(await fs.readFile(file)).digest('hex') !== receipt.files?.[path.basename(name)]) {
