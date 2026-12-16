@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { ClientError, z } from 'crabot-client'
+import { z } from 'crabot-client'
 import { isSetUserSandboxPreferenceResult,
   type ExecutionControlReasonCode, type ExecutionProtectionStatus, type SetUserSandboxPreferenceRequest } from 'crabot-shared/dist/execution-protection-status.js'
 import { Button } from '../../components/Common/Button'
 import { Card } from '../../components/Common/Card'
 import { ConfirmModal } from '../../components/Common/ConfirmModal'
-import { useExecutionProtectionSource } from '../../components/Layout/ExecutionProtectionNotice'
+import { hasErrorResponse, useExecutionProtectionSource } from '../../components/Layout/ExecutionProtectionNotice'
 import { useToast } from '../../contexts/ToastContext'
 import { getWebClient } from '../../services/api'
 import { isDesktop, useDesktopState } from '../../services/desktop-host'
@@ -108,11 +108,6 @@ function userRepair(code: ExecutionControlReasonCode, platform: keyof typeof use
       + '停止成功后执行 crabot start -d，再回到这里点「重新核验」。如果停止失败或仍提示上次工作待核对，请保留原任务文件，把诊断和失败时间交给系统管理员核对原任务是否退出、资源是否归还。'
   }
   return code === 'BACKEND_UNAVAILABLE' ? userBackendRepair[platform] : userRepairs[code]
-}
-
-function hasErrorResponse(error: unknown, status: number, code: string): boolean {
-  return error instanceof ClientError && error.status === status && !!error.body && typeof error.body === 'object'
-    && 'code' in error.body && error.body.code === code
 }
 
 function settingFailureMessage(error: unknown): string {

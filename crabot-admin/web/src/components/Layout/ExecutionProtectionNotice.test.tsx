@@ -176,6 +176,44 @@ it('keeps the last verified off warning through a lost or unverified response, c
   expect(warning).not.toHaveBeenCalled()
 })
 
+it('guides a signed-in user from a confirmed unavailable status read to a read-only retry', async () => {
+  const unavailable = new ClientError('http', 'private failure', 503, { code: 'SERVICE_UNAVAILABLE' })
+  request.mockRejectedValue(unavailable)
+  warning.mockReturnValue('read-notice')
+  renderNotice(<ExecutionProtectionCard />)
+  await waitFor(() => expect(warning).toHaveBeenCalledOnce())
+  expect(warning.mock.calls[0][0]).toBe('暂时无法核实本实例的沙盒状态。')
+  await refresh()
+  expect(warning).toHaveBeenCalledOnce()
+  const action = warning.mock.calls[0][1].action
+  expect(action.label).toBe('查看原因')
+  act(() => action.onClick())
+  expect(await screen.findByText(/管理后台已连接，本次无法读取本实例的执行保护状态/)).toBeVisible()
+  expect(warning).toHaveBeenCalledOnce()
+  expect(screen.queryByText(/private failure/)).toBeNull()
+  expect(screen.queryByRole('button', { name: '关闭沙盒…' })).toBeNull()
+  request.mockResolvedValue(on)
+  fireEvent.click(screen.getByRole('button', { name: '重新核验' }))
+  expect(await screen.findByText('基础执行保护已就绪')).toBeVisible()
+  expect(dismiss).toHaveBeenCalledWith('read-notice')
+  request.mockRejectedValue(unavailable)
+  await refresh()
+  await waitFor(() => expect(warning).toHaveBeenCalledTimes(2))
+  expect(request.mock.calls.every(([route, , options]) => route === '/execution-protection/status'
+    && (options.method ?? 'GET') === 'GET')).toBe(true)
+})
+
+it.each([
+  ['an older server', 404, 'NOT_FOUND'], ['a different failure', 503, 'OTHER'],
+  ['a missing error code', 503, undefined], ['an expired login', 401, 'SERVICE_UNAVAILABLE'],
+  ['a rejected login', 403, 'SERVICE_UNAVAILABLE'],
+] as const)('does not announce a sandbox status outage for %s', async (_scenario, status, code) => {
+  request.mockRejectedValue(new ClientError('http', 'private failure', status, { code }))
+  renderNotice()
+  await waitFor(() => expect(serverQueries.getQueryState(['server', getServerScope(), 'execution-protection-notice'])?.status).toBe('error'))
+  expect(warning).not.toHaveBeenCalled()
+})
+
 it('notifies once for an unchanged preparation failure and opens the repair section', async () => {
   const failure: ExecutionProtectionStatus = {
     ...on, state: 'not_ready', reason_codes: ['PROFILE_UNQUALIFIED'], user_sandbox: { ...on.user_sandbox, desired_policy: 'enabled' },
