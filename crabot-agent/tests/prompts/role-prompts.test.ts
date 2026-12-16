@@ -26,6 +26,7 @@ describe('独立角色提示词', () => {
       expect(prompt).toContain('只暂停这一步')
       expect(prompt).toContain('继续其它工作')
       expect(prompt).toContain('已知情同意就按原授权直接做')
+      expect(prompt).toContain('清理本次验证的临时文件和缓存')
       expect(prompt).not.toContain('send_message')
     }
   })
