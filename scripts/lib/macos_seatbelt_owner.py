@@ -40,6 +40,14 @@ class NativeExit:
     core_disconnected: bool = False
 
 
+class OriginalDeliveryStopped(SeatbeltUnavailable):
+    """A checked native stop interrupted a single delivery. The delivery itself must never be retried."""
+
+    def __init__(self, terminal):
+        super().__init__("MAC_SEATBELT_DELIVERY_STOPPED")
+        self.terminal = terminal
+
+
 def load_mxc():
     if sys.platform != "darwin" or os.uname().machine != "arm64" or int(os.uname().release.split(".")[0]) < 24:
         unavailable()
@@ -210,9 +218,10 @@ class OriginalSeatbeltRun:
             remaining = memoryview(part)
             while remaining:
                 closed, writable, _ = select.select([self._control], [out], [], max(0, self.deadline - time.monotonic()))
-                if closed or not writable:
-                    self.stop(timed_out=not closed)
-                    unavailable()
+                if closed:
+                    raise OriginalDeliveryStopped(self._stop_on_control())
+                if not writable:
+                    raise OriginalDeliveryStopped(self.stop(timed_out=True))
                 self._check_directories()
                 try:
                     size = os.write(out, remaining)
@@ -262,6 +271,16 @@ class OriginalSeatbeltRun:
                 unavailable()
         return self._exit(True)
 
+    def _stop_on_control(self):
+        try:
+            command = self._control.recv(1)
+        except ConnectionResetError:
+            command = b""
+        if command not in (b"", b"S"):
+            unavailable()
+        self.terminal = replace(self.stop(), core_disconnected=command == b"")
+        return self.terminal
+
     def wait_for_owner_or_exit(self):
         original = self._control
         # The PID event only wakes the waiter. Exit code, cleanup and timeout always come from the handle.
@@ -285,11 +304,7 @@ class OriginalSeatbeltRun:
                 return self._exit(True)
             if not events:
                 return self.stop(timed_out=True)
-            command = original.recv(1)
-            if command not in (b"", b"S"):
-                unavailable()
-            self.terminal = replace(self.stop(), core_disconnected=command == b"")
-            return self.terminal
+            return self._stop_on_control()
 
     def close(self):
         if not self.handle:
