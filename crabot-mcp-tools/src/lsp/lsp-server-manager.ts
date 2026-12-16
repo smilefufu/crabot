@@ -1,4 +1,5 @@
 import * as path from 'path'
+import { pathToFileURL } from 'node:url'
 import { readFile } from 'fs/promises'
 import { LspClient } from './lsp-client.js'
 
@@ -247,6 +248,5 @@ export function getDefaultServerConfigs(): LspServerConfig[] {
 }
 
 function pathToFileUri(filePath: string): string {
-  const resolved = path.resolve(filePath)
-  return `file://${resolved}`
+  return pathToFileURL(filePath).href
 }

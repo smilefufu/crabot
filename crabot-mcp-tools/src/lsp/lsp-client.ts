@@ -1,5 +1,6 @@
 import { type ChildProcess, spawn } from 'child_process'
 import * as path from 'path'
+import { pathToFileURL } from 'node:url'
 import {
   createMessageConnection,
   type MessageConnection,
@@ -250,7 +251,7 @@ export class LspClient {
 
   private async sendInitialize(conn: MessageConnection): Promise<void> {
     const { cwd } = this.config
-    const rootUri = `file://${cwd}`
+    const rootUri = pathToFileURL(cwd).href
 
     await conn.sendRequest('initialize', {
       processId: process.pid,
