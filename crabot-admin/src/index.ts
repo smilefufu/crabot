@@ -1640,8 +1640,7 @@ export class AdminModule extends ModuleBase {
             this.agentPort = port
           }
           this.wakeCoreAgentCutover()
-          void this.systemScheduleDispatch?.wake()
-          this.systemChannelDispatch?.wake()
+          this.wakeSystemIntakes()
           this.voiceAdmin.replayPending().catch(() => console.warn('[Admin] Voice pending batches remain durable; replay will retry'))
           console.log(`[Admin] Core Agent started (port=${port}), publishing invalidation hint...`)
           this.publishAgentConfigInvalidation().catch((err: Error) => {
@@ -7460,12 +7459,18 @@ export class AdminModule extends ModuleBase {
     if (this.schedulesUnreadable) throw new RpcError('SERVICE_UNAVAILABLE', '请核实定时计划文件和访问权限后重启实例。')
   }
 
+  private wakeSystemIntakes(): void {
+    void this.systemScheduleDispatch?.wake()
+    this.systemChannelDispatch?.wake()
+    this.chatManager?.wakeSystemText()
+  }
+
   private startSchedules(): void {
     if (this.systemExecutionTurns) {
       this.startSystemChannelIntake()
       this.systemTurns ??= new SystemExecutionTurn(
         params => this.rpcClient.callModuleManagerSensitive('system_execution_turn', params, this.config.moduleId, { timeoutMs: 2000 }),
-        () => { void this.systemScheduleDispatch?.wake(); this.systemChannelDispatch?.wake(); this.chatManager?.wakeSystemText() },
+        () => this.wakeSystemIntakes(),
       )
       if (this.cutoverActivated) this.chatManager?.startSystemTextDispatch(this.systemTurns)
       if (this.systemChannelStore && !this.systemChannelDispatch) {

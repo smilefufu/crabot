@@ -629,26 +629,30 @@ export class ChatManager {
       }
       if (live()) return entry
     }
-    const entry = await this.requestIndex.withMutex(id, waiting)
-    if (!entry || !live()) return true
-    if (!this.verifyExecutionReady) return false
-    await this.verifyExecutionReady()
-    const initialPort = await this.resolveAgentPort()
-    if (!live() || !initialPort) return false
-    const hint = await this.readSystemAgentOutcome(entry, initialPort)
-    if (!live() || hint.state !== 'unconfirmed') return false
-    if (store.current(id, Date.now())?.phase !== 'waiting') return true
-    // 原回合明确未收之后，这条文字只能按新问题领机会。
-    const target = entry.appendTo ? undefined : hint.active_turn
-    const expires = Math.min(store.expiresAt(entry), entry.login.exp * 1000)
     const slot = this.systemTextSlot
-    if (!target && !slot) {
-      this.requestTextTurn(id, turns, expires)
-      return false
-    }
-    if (!target && (slot?.id !== id || !slot.ready)) return false
-    const allowed = () => live() && Date.now() < expires && (!!target || (slot?.id === id && slot.handle.isCurrent()))
+    let keepWaiting = false
     try {
+      const entry = await this.requestIndex.withMutex(id, waiting)
+      if (!entry || !live()) return true
+      if (!this.verifyExecutionReady) return false
+      await this.verifyExecutionReady()
+      const initialPort = await this.resolveAgentPort()
+      if (!live() || !initialPort) return false
+      const hint = await this.readSystemAgentOutcome(entry, initialPort)
+      if (!live() || hint.state !== 'unconfirmed') return false
+      if (store.current(id, Date.now())?.phase !== 'waiting') return true
+      // 原回合明确未收之后，这条文字只能按新问题领机会。
+      const target = entry.appendTo ? undefined : hint.active_turn
+      const expires = Math.min(store.expiresAt(entry), entry.login.exp * 1000)
+      if (!target && !slot) {
+        this.requestTextTurn(id, turns, expires)
+        return false
+      }
+      if (!target && (slot?.id !== id || !slot.ready)) {
+        keepWaiting = true
+        return false
+      }
+      const allowed = () => live() && Date.now() < expires && (!!target || (slot?.id === id && slot.handle.isCurrent()))
       const delivery = await this.requestIndex.withMutex(id, async () => {
         await this.verifyExecutionReady!()
         const port = await this.resolveAgentPort()
@@ -683,7 +687,7 @@ export class ChatManager {
       })
       return state === 'received' || state === 'delivered' || state === 'execution_protection_blocked'
     } finally {
-      if (slot?.id === id) await this.finishTextTurn(slot)
+      if (slot?.id === id && !keepWaiting) await this.finishTextTurn(slot)
     }
   }
 

@@ -5,6 +5,9 @@ import Database from 'better-sqlite3'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { SystemChannelOriginal } from 'crabot-shared/dist/system-channel-intake.js'
 import AdminModule from './index.js'
+import { ChatManager } from './chat-manager.js'
+import { MediaStore } from './media-store.js'
+import type { Schedule } from './types.js'
 
 const channel = 'qa-channel', implementation = 'channel-telegram'
 const origin = { channel_id: channel, implementation_id: implementation, runtime_id: 'runtime-A' }
@@ -59,7 +62,9 @@ beforeEach(() => {
 })
 
 afterEach(async () => {
+  admin['scheduleEngine'].stop()
   await admin['stopSystemSchedules']()
+  admin['chatManager']?.close()
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
   fs.rmSync(dir, { recursive: true, force: true })
@@ -84,6 +89,73 @@ it('returns separate durable dispositions for an authorized message, duplicate, 
     payload: { channel_id: channel, message: expect.objectContaining({ platform_message_id: 'm1' }),
       friend: expect.objectContaining({ id: 'owner', permission: 'master' }) },
   }), 'admin-web')
+})
+
+it('keeps accepting chat, channel and schedule work during one wait and gives each handoff a distinct turn', async () => {
+  admin['permissionTemplateManager'].initSystemTemplates()
+  admin['cutoverActivated'] = true
+  admin['agentPort'] = 19002
+  const rpc = admin['rpcClient']
+  const chat = new ChatManager(dir, rpc, async () => admin['agentPort'], 'qa',
+    async () => ({ sub: 'admin', e: 1, exp: 2e9 }), new MediaStore(dir), async () => {}, true, async () => true)
+  await chat.loadData()
+  await chat.reconcileInboundDispatches()
+  admin['chatManager'] = chat
+  const sent: string[] = [], finished: string[] = [], grants: string[] = []
+  let available = false
+  vi.spyOn(rpc, 'publishEvent').mockResolvedValue(0)
+  const control = vi.spyOn(rpc, 'callModuleManagerSensitive').mockImplementation(async (method, p: any) => {
+    if (method === 'system_channel_handoff') {
+      if (p.action === 'active') return { state: 'not_accepting' }
+      if (p.action === 'submit') sent.push(p.authorized.message.platform_message_id)
+      return { state: 'recorded' }
+    }
+    if (method !== 'system_execution_turn') throw Error('unexpected control request')
+    if (p.action === 'finish') {
+      finished.push(p.turn_id)
+      return { state: 'finished', turn_id: p.turn_id }
+    }
+    if (!available) return { state: 'waiting', turn_id: p.turn_id, retry_after_ms: 250 }
+    grants.push(p.turn_id)
+    return { state: 'ready', turn_id: p.turn_id, valid_for_ms: 2000 }
+  })
+  vi.spyOn(rpc, 'callSensitive').mockImplementation(async (_port, method, p: any) => {
+    if (method === 'get_system_admin_chat_intake') return { state: sent.includes(p.request_id) ? 'received' : 'unconfirmed' }
+    if (method !== 'process_message') throw Error('unexpected chat request')
+    sent.push(p.callback_info.request_id)
+    return { decision_types: [] }
+  })
+  vi.spyOn(rpc, 'call').mockImplementation(async (_port, method, p: any) => {
+    if (method !== 'trigger_schedule') throw Error('unexpected schedule request')
+    sent.push(p.schedule_id)
+    return { accepted: true }
+  })
+  admin['startSchedules']()
+  await open()
+  await chat.handleInboundMessage({ request_id: 'question', text: 'hello', files: [] }, 'qa')
+  const turns = () => control.mock.calls.filter(([method]) => method === 'system_execution_turn').map(([,p]) => p)
+  await vi.waitFor(() => expect(turns().length).toBeGreaterThan(0))
+  const due = new Date().toISOString()
+  const timer: Schedule = { id: 'timer', name: 'timer', enabled: true, execution_count: 0, created_at: due, updated_at: due,
+    trigger: { type: 'once', execute_at: due }, task_template: { title: 'timer', priority: 'normal', tags: [] },
+    creator_friend_id: 'master', target_session: { channel_id: 'admin-web', session_id: 'admin-chat', type: 'private' } }
+  admin['schedules'].set(timer.id, timer)
+  await admin['admitSystemSchedule'](timer, due)
+  expect((await submit(original('platform', 'owner'))).state).toBe('accepted')
+  expect((await chat.getSystemTextIntake('question'))?.state).toBe('waiting')
+  expect(admin['systemScheduleStore']!.waiting(Date.now())).toHaveLength(1)
+  expect(phases()).toEqual(['waiting'])
+  expect(sent).toEqual([])
+  available = true
+  await vi.waitFor(() => expect(finished).toHaveLength(3), { timeout: 3000 })
+  expect(sent[0]).toBe('question')
+  expect(sent.slice().sort()).toEqual(['platform', 'question', 'timer'])
+  expect(new Set(grants).size).toBe(3)
+  expect(finished).toEqual(grants)
+  expect(turns().every(p => Object.keys(p as object).sort().join(',') === 'action,turn_id')).toBe(true)
+  expect(phases()).toEqual(['recorded'])
+  expect((await chat.getSystemTextIntake('question'))?.state).toBe('received')
+  expect(admin['systemScheduleStore']!.waiting(Date.now())).toEqual([])
 })
 
 it('refuses an unverified group and a retired plugin without recording a false ignore', async () => {

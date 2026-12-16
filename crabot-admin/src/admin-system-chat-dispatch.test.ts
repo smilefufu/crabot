@@ -124,6 +124,20 @@ it('returns the revoked wait to let the new login send without reading history',
   expect(rpc.callSensitive.mock.calls.filter(([, method]) => method === 'process_message')).toHaveLength(1)
 })
 
+it('releases a grant on loss of the pre-send lookup and rechecks the unsent original on Agent recovery', async () => {
+  available = true
+  rpc.callSensitive.mockResolvedValueOnce({ state: 'unconfirmed' }).mockRejectedValueOnce(new Error('Agent disconnected'))
+  await send('pre-send')
+  const finished = () => turnCalls.filter(c => c.action === 'finish').map(c => c.turn_id)
+  await vi.waitFor(() => expect(finished()).toHaveLength(1))
+  expect(seen.size).toBe(0)
+  expect((await chat.getSystemTextIntake('pre-send'))?.state).toBe('waiting')
+  chat.wakeSystemText()
+  await vi.waitFor(() => expect(new Set(finished()).size).toBe(2))
+  expect([...seen]).toEqual(['pre-send'])
+  expect(rpc.callSensitive.mock.calls.filter(([, method]) => method === 'process_message')).toHaveLength(1)
+})
+
 it('distinguishes an explicit denial on the original guarded handoff from an unknown response', async () => {
   available=true
   rpc.callSensitive.mockImplementation(async (_port, method) => {

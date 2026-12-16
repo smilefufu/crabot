@@ -41,6 +41,8 @@ function createSubject(options: { completionError?: unknown; existingMarker?: bo
   subject.channelManager = { reRegisterInstances: vi.fn(), registerBuiltinInstanceDefinitions: vi.fn(async () => []) }
   subject.ensureBuiltinSchedules = vi.fn()
   subject.scheduleEngine = { startAll: vi.fn(), stop: vi.fn() }
+  subject.systemChannelBindings = new Map()
+  subject.scheduleAdmissions = new Map()
   subject.startAgentDependentMaintenance = vi.fn()
   subject.schedules = new Map()
   subject.publishCurrentAgentConfigInvalidation = vi.fn()
