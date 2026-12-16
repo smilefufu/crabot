@@ -44,6 +44,7 @@ async function main(): Promise<void> {
       root: CRABOT_ROOT, dataDir: DATA_DIR, generation: managedGeneration,
     })
     await userSandbox?.bindWindowsInstallation?.(managedGeneration)
+    await userSandbox?.bindMacInstallation?.(managedGeneration)
   } else {
     // Direct/dev startup prepares data before publishing its own PID or ingress.
     fs.mkdirSync(DATA_DIR, { recursive: true })

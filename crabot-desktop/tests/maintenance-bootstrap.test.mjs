@@ -48,7 +48,7 @@ test('the GUI ships its exact fixed maintenance bootstrap and loads it independe
 
 test('the packaged macOS GUI requires its first-launch VM preparation and its static dependencies', async () => {
   const { verifyDesktopAsar } = await import('../../scripts/lib/desktop-asar.mjs')
-  for (const file of ['macos-vm-installation.mjs', 'cli-location.cjs', 'macos-vm-release.cjs']) {
+  for (const file of ['macos-vm-installation.mjs', 'cli-location.cjs', 'macos-vm-release.cjs', 'macos-managed-release.cjs']) {
     const reader = { statFile: (_archive, entry) => {
       if (entry === path.posix.join('dist/bootstrap/scripts/lib', file)) throw Error('missing ' + file)
     } }

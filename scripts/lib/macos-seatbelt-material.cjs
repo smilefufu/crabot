@@ -125,6 +125,23 @@ function unpreparedMacReason(coreRoot, selectedId) {
   return inspectMacSeatbeltInstallation(coreRoot, selectedId).reason
 }
 
+// Called after the ordinary controller has published this Core. A budget alone cannot open work.
+async function readMacWorkInstallation(coreRoot, dataDir, generation) {
+  if (!eligibleMac() || !qualifiedMacBudgets.length) return undefined
+  const { macCorePaths, originalMacCore } = require('../../crabot-core/dist/macos-managed-core.js')
+  const paths = macCorePaths(coreRoot, dataDir)
+  if (!paths || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(generation)
+    || generation === '00000000-0000-0000-0000-000000000000' || process.env.CRABOT_INSTANCE_GENERATION !== generation) invalid()
+  const { root, meta, manifest } = originalMacInputs(coreRoot, paths.cli?.id)
+  const budget = originalMacBudget({ root, meta, manifest }, paths.cli?.id ?? meta.inventory_sha256)
+  if (!budget) return undefined
+  const selected = await originalMacCore(paths)
+  if (selected.coreGeneration !== generation || selected.releaseId !== meta.inventory_sha256
+    || require('./instance-runtime-record.cjs').readInstanceRuntime(dataDir)?.control_transport !== 'pipe') invalid()
+  selected.assertCurrent()
+  return { selected, budget }
+}
+
 // Read the binding written by the ordinary installer. No native work is admitted by this diagnostic.
 async function hasCurrentMacCliData(coreRoot, selection, dataDir) {
   try {
@@ -138,4 +155,4 @@ async function hasCurrentMacCliData(coreRoot, selection, dataDir) {
   }
 }
 
-module.exports = { directory, binaries, unpreparedMacReason, hasCurrentMacCliData, inspectMacSeatbeltInstallation }
+module.exports = { directory, binaries, unpreparedMacReason, hasCurrentMacCliData, inspectMacSeatbeltInstallation, readMacWorkInstallation }

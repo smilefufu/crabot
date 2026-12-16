@@ -34,10 +34,10 @@ export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
   const windowsReasons: ExecutionControlReasonCode[] | undefined = platform === 'win32'
     ? require('../../scripts/lib/windows-execution-owner.cjs').unpreparedWindowsExecutionReasons()
     : undefined
-  const macReason: ExecutionControlReasonCode | undefined = platform === 'darwin'
+  let macReason: ExecutionControlReasonCode | undefined = platform === 'darwin'
     ? require('../../scripts/lib/macos-seatbelt-material.cjs').unpreparedMacReason(coreRoot, installation?.id)
     : undefined
-  const nativeObservedAt = windowsReasons || macReason ? new Date().toISOString() : undefined
+  let nativeObservedAt = windowsReasons || macReason ? new Date().toISOString() : undefined
   const winBuild = platform === 'win32' && /^10\.0\.(\d+)(?:\.\d+)?$/.exec(require('node:os').release())
   const unavailableSetting = () => new RuntimeRpcError('NOT_READY', '无法核验原安装的 Windows 沙盒设置，请修复后重试。')
   // Selection precedes the single-instance check. Only an admitted Core can open the writer.
@@ -83,6 +83,20 @@ export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
       if (closed) return
       closed = true
       closeWriter?.()
+    } : undefined,
+    bindMacInstallation: macReason && dataDir ? async (generation: string) => {
+      try {
+        const installed = await require('../../scripts/lib/macos-seatbelt-material.cjs')
+          .readMacWorkInstallation(coreRoot, dataDir, generation)
+        if (!installed) return undefined
+        macReason = 'CONTROL_UNVERIFIED'
+        nativeObservedAt = new Date().toISOString()
+        return installed
+      } catch {
+        macReason = 'CONTROL_UNVERIFIED'
+        nativeObservedAt = new Date().toISOString()
+        return undefined
+      }
     } : undefined,
     async assertReady(): Promise<void> {
       throw new RuntimeRpcError('SERVICE_UNAVAILABLE', '默认沙盒暂未就绪，请使用管理后台查看本机的修复说明。')

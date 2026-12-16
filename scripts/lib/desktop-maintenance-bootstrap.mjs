@@ -59,7 +59,7 @@ export const desktopMaintenanceBootstrap = Object.freeze([
 export function desktopGuiBootstrap(platform = process.platform) {
   if (platform !== 'darwin') return desktopMaintenanceBootstrap
   return [...desktopMaintenanceBootstrap, 'scripts/lib/macos-vm-installation.mjs',
-    'scripts/lib/cli-location.cjs', 'scripts/lib/macos-vm-release.cjs']
+    'scripts/lib/cli-location.cjs', 'scripts/lib/macos-vm-release.cjs', 'scripts/lib/macos-managed-release.cjs']
 }
 
 // Fixed standalone-Node code resources, outside ASAR on Ubuntu only. The existing
