@@ -50,7 +50,7 @@ class WindowsBuiltinAttempt {
   private preparationDone = false
   private stopRequested = false
   private cancelSent = false
-  private accountingDone = false
+  private stopProof?: WindowsBuiltinStopProof
   private closed = false
   private checking?: Promise<boolean>
 
@@ -93,7 +93,7 @@ class WindowsBuiltinAttempt {
     this.pipes?.stdin.destroy()
   }
   private cancelOriginal(): void {
-    if (!this.work || this.cancelSent || this.closed) return
+    if (!this.work || this.cancelSent || this.stopProof || this.closed) return
     this.cancelSent = true
     try { this.work.cancel() } catch { /* The original tree can still be observed. */ }
   }
@@ -103,20 +103,21 @@ class WindowsBuiltinAttempt {
     return this.checking ??= this.settle().catch(() => false).finally(() => { this.checking = undefined })
   }
   private async settle(): Promise<boolean> {
-    if (!this.accountingDone && this.bound) {
-      let proof: WindowsBuiltinStopProof = { state: 'not_created' }
-      if (this.work) {
+    if (this.work) {
+      if (!this.stopProof) {
         const result = this.work.observe()
         const { process, exit_code } = result
         // Before MXC is bound the native owner may only have observed its short-lived launcher.
         if (result.state !== 'stopped' || result.active_processes !== 0 || !process || exit_code === null
           || win32.basename(process.executable).toLowerCase() !== 'wxc-exec.exe') return false
-        proof = { state: 'stopped', active_processes: 0, exit_code, process: Object.freeze({ ...process }) }
+        this.stopProof = Object.freeze({ state: 'stopped', active_processes: 0, exit_code, process: Object.freeze({ ...process }) })
       }
-      if (await this.originals.settleOriginal(this.ref, Object.freeze(proof)) !== true) return false
-      this.accountingDone = true
+      // Closing the original Job and its pinned materials may require another attempt.
+      this.work.close()
+      this.work = undefined
     }
-    this.work?.close()
+    this.stopProof ??= Object.freeze({ state: 'not_created' })
+    if (this.bound && await this.originals.settleOriginal(this.ref, this.stopProof) !== true) return false
     this.closed = true
     return true
   }
@@ -127,7 +128,7 @@ class WindowsBuiltinAttempt {
     this.cancelOriginal()
     const deadline = Date.now() + closeMs
     // Stop is issued at most once. A later recovery may observe without stopping any replacement.
-    while (!this.preparationDone || this.work && !this.accountingDone && this.work.observe().state !== 'stopped') {
+    while (!this.preparationDone || this.work && !this.stopProof && this.work.observe().state !== 'stopped') {
       if (Date.now() >= deadline) throw refuse('OUTCOME_UNKNOWN')
       await delay(50)
     }
@@ -135,7 +136,9 @@ class WindowsBuiltinAttempt {
   }
   async waitForOriginalExit(): Promise<number | null> {
     const deadline = Date.now() + closeMs
-    while (!this.revoked.signal.aborted && this.work) {
+    while (!this.revoked.signal.aborted) {
+      if (this.stopProof?.state === 'stopped') return this.stopProof.exit_code
+      if (!this.work) break
       const result = this.work.observe()
       if (result.exit_code !== null) return result.exit_code
       if (Date.now() >= deadline) throw refuse('OUTCOME_UNKNOWN')

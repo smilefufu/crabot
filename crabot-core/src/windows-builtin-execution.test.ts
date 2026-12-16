@@ -3,6 +3,7 @@ import { createRequire } from 'node:module'
 import { PassThrough } from 'node:stream'
 import { once } from 'node:events'
 import { describe, expect, it, vi } from 'vitest'
+import { ExecutionResourceLedger } from './execution-resource-ledger.js'
 import { createWindowsBuiltinExecution, type WindowsBuiltinWorkReference, type WindowsBuiltinStopProof } from './windows-builtin-execution.js'
 
 const root = 'C:\\Selected\\Core'
@@ -98,7 +99,7 @@ describe('Windows original builtin execution', () => {
     f.original.state.exit_code = 0
     expect(await p.observeStopped()).toBe(false); expect(f.hooks.settleOriginal).not.toHaveBeenCalled()
     ended(f.original); f.hooks.settleOriginal.mockResolvedValueOnce(false)
-    expect(await p.observeStopped()).toBe(false); expect(f.original.close).not.toHaveBeenCalled()
+    expect(await p.observeStopped()).toBe(false); expect(f.original.close).toHaveBeenCalledTimes(1)
     expect(await Promise.all([p.observeStopped(), p.observeStopped()])).toEqual([true, true])
     expect(f.hooks.settleOriginal).toHaveBeenCalledTimes(2); expect(f.hooks.settleOriginal.mock.calls[0][0]).toBe(ref)
     expect(f.hooks.settleOriginal.mock.calls[1][1]).toMatchObject({ state: 'stopped', active_processes: 0, exit_code: 0, process: { pid: 423 } })
@@ -115,6 +116,51 @@ describe('Windows original builtin execution', () => {
     }
     expect(f.hooks.settleOriginal).not.toHaveBeenCalled(); expect(f.original.close).not.toHaveBeenCalled()
     expect(await p.observeStopped()).toBe(true); expect(f.original.close).toHaveBeenCalledTimes(1)
+  })
+  it('holds the charge through physical close and retries settlement with the same original proof', async () => {
+    const f = fixture(), instance = { instance_id: 'test', runtime_id: 'current-core' }
+    const ledger = new ExecutionResourceLedger(amount, new Map([[instance.instance_id, amount]]))
+    f.hooks.bind.mockImplementation(async ref => {
+      const held = ledger.reserve(instance, ref.execution_id, amount)
+      if (held.status !== 'reserved') throw Error('original budget unavailable')
+      ledger.commit(held.commitment)
+    })
+    const p = f.api.beginMcp(git(), new AbortController().signal, undefined, empty)
+    await p.channel
+    const ref = f.hooks.bind.mock.calls[0][0], events: string[] = []
+    ended(f.original, 17)
+    let nativeClosed = false
+    f.original.observe.mockImplementation(() => {
+      if (nativeClosed) throw Error('original Job handle already closed')
+      return { ...f.original.state }
+    })
+    f.original.close.mockImplementationOnce(() => { events.push('close failed'); throw Error('original pins still held') })
+      .mockImplementation(() => { events.push('closed'); nativeClosed = true })
+    f.hooks.settleOriginal.mockImplementationOnce(async () => { events.push('settlement unconfirmed'); return false })
+      .mockImplementation(async ref => {
+        const held = ledger.snapshot().commitments[0]
+        events.push('settled')
+        return held?.execution_id === ref.execution_id && ledger.release(held, 'stopped')
+      })
+
+    expect(await p.observeStopped()).toBe(false)
+    expect(events).toEqual(['close failed'])
+    expect(ledger.reserve(instance, 'sibling', amount).status).toBe('capacity_wait')
+    expect(await p.observeStopped()).toBe(false)
+    expect(events).toEqual(['close failed', 'closed', 'settlement unconfirmed'])
+    expect(ledger.reserve(instance, 'sibling', amount).status).toBe('capacity_wait')
+    const [firstRef, proof] = f.hooks.settleOriginal.mock.calls[0]
+    expect(firstRef).toBe(ref)
+    expect(proof).toMatchObject({ state: 'stopped', active_processes: 0, exit_code: 17, process: { pid: 423 } })
+    expect(Object.isFrozen(proof)).toBe(true)
+    await p.stop()
+    expect(await p.observeStopped()).toBe(true)
+    const [nextRef, nextProof] = f.hooks.settleOriginal.mock.calls[1]
+    expect(nextRef).toBe(ref); expect(nextProof).toBe(proof)
+    expect(events).toEqual(['close failed', 'closed', 'settlement unconfirmed', 'settled'])
+    expect(f.original.cancel).not.toHaveBeenCalled()
+    expect(ledger.used()).toEqual({ memory_bytes: 0, pids: 0 })
+    expect(ledger.reserve(instance, 'sibling', amount).status).toBe('reserved')
   })
   it('a cancellation during identity binding creates no process and still needs the original accounting response', async () => {
     const f = fixture(), gate = deferred<void>(), bound = deferred<void>()
