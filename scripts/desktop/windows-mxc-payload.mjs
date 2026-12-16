@@ -19,6 +19,7 @@ export function verifyWindowsExecutionBindings(native, binding) {
     'isWindowsExecutionStandardUser', 'createWindowsExecutionScope', 'reserveWindowsExecutionWork',
     'prepareWindowsExecutionWork', 'observeWindowsExecutionWork', 'resumeWindowsExecutionWork',
     'terminateWindowsExecutionWork', 'closeWindowsExecutionWork', 'closeWindowsExecutionScope',
+    'createPipeServer', 'acceptPipe', 'closePipeServer', 'inspectPeer', 'readPipe', 'writePipe',
     'prepareWindowsMxcHandoff', 'bindWindowsMxcHandoff', 'verifyWindowsMxcHandoff', 'windowsMxcLauncherExited',
     'readWindowsMxcPipe', 'writeWindowsMxcPipe', 'closeWindowsMxcPipe']) {
     if (typeof native[method] !== 'function') throw new Error('Release Windows native addon is missing ' + method)
