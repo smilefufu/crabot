@@ -5573,6 +5573,9 @@ export class AdminModule extends ModuleBase {
             ...(original.crab_self_handle !== undefined ? { crab_self_handle: original.crab_self_handle } : {}),
           } }
         },
+        onAuthorized: (origin, authorized) => this.publishMessageAuthorizedEvent(
+          origin.channel_id, authorized.message, authorized.friend, authorized.crab_display_name, authorized.crab_self_handle,
+        ),
         handleControl: async (origin, original) => {
           const decision = await this.systemChannelDecision(origin, original)
           await this.requireSystemChannel(origin)

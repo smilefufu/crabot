@@ -67,6 +67,7 @@ afterEach(async () => {
 
 it('returns separate durable dispositions for an authorized message, duplicate, conflicting text and unauthorized private sender', async () => {
   const source = original('m1', 'owner')
+  const notify = vi.spyOn(admin['rpcClient'], 'publishEvent').mockResolvedValue(0)
   await expect(submit(source)).rejects.toThrow()
   await open()
   const accepted = await submit(source)
@@ -77,6 +78,12 @@ it('returns separate durable dispositions for an authorized message, duplicate, 
   expect((await submit(edit)).state).toBe('conflict')
   expect((await submit(original('m2', 'other'))).state).toBe('ignored')
   expect(phases()).toEqual(['conflict', 'ignored', 'waiting'])
+  expect(notify).toHaveBeenCalledTimes(1)
+  expect(notify).toHaveBeenCalledWith(expect.objectContaining({
+    source: 'admin-web', type: 'channel.message_authorized',
+    payload: { channel_id: channel, message: expect.objectContaining({ platform_message_id: 'm1' }),
+      friend: expect.objectContaining({ id: 'owner', permission: 'master' }) },
+  }), 'admin-web')
 })
 
 it('refuses an unverified group and a retired plugin without recording a false ignore', async () => {
