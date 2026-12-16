@@ -5,7 +5,7 @@ import { PassThrough, Writable } from 'node:stream'
 import type { Duplex } from 'node:stream'
 import { isDeepStrictEqual } from 'node:util'
 import type { AgentBuiltinShellRequest, WorkerProcessIdentity } from 'crabot-shared'
-import type { AgentBuiltinShellChannel } from './execution-agent-builtin-shell-broker.js'
+import type { AgentBuiltinShellChannel, NativeAgentBuiltinShellBackend } from './execution-agent-builtin-shell-broker.js'
 import type { ExecutionResourceCommitment } from './execution-resource-types.js'
 import { readMacSeatbeltReceipt, type MacSeatbeltFileIdentity, type MacSeatbeltPrepared } from './macos-seatbelt-receipt.js'
 import type { MacSeatbeltWorkLedger } from './macos-seatbelt-work-ledger.js'
@@ -28,6 +28,47 @@ export interface MacSeatbeltShellAdmission {
 }
 
 const unavailable = () => Object.assign(Error('原生 Bash 的执行或退出事实无法核实。'), { code: 'OUTCOME_UNKNOWN' })
+
+type ShellLedger = Pick<MacSeatbeltWorkLedger, 'requireWorkspace' | 'reserve' | 'commit' | 'createReceipt' | 'recordSourceOffer' | 'confirmWorkStopped'>
+type ShellInstallation = {
+  selected: { assertCurrent(): void }
+  programs: MacSeatbeltShellAdmission['programs']
+  budget: { work: MacSeatbeltShellAdmission['resources'] & { nano_cpus: number }; shell: MacSeatbeltShellAdmission['limits'] }
+}
+
+/** Only the original, already qualified installation can supply the existing ledger and work limits. */
+export function createMacSeatbeltShellBackend(installed: ShellInstallation, ledger: ShellLedger, privateDirectory: string): NativeAgentBuiltinShellBackend {
+  const { selected, programs, budget } = installed
+  return {
+    async open(request, executionId, current, workAllowed, signal) {
+      const verify = () => { current(); workAllowed(); signal.throwIfAborted(); selected.assertCurrent() }
+      verify()
+      if (executionId !== 'builtin-shell-' + request.attempt_id) throw Object.assign(Error('Invalid original shell'), { code: 'FORBIDDEN' })
+      const workspace = await ledger.requireWorkspace(request.task_workspace)
+      verify()
+      programs.assertCurrent()
+      const { memory_bytes, pids } = budget.work
+      const reserved = ledger.reserve(executionId, { memory_bytes, pids })
+      if (reserved.status !== 'reserved') throw Object.assign(Error('Mac work capacity unavailable'), { code: 'CAPACITY_WAIT' })
+      const committed = ledger.commit(reserved.commitment)
+      const { original, receipt } = ledger.createReceipt(committed.commitment_id)
+      return openMacSeatbeltShell({ programs, privateDirectory, workspace, domainId: original.domain_id, binding: original.binding,
+        receipt, resources: committed.resources, limits: budget.shell, async assertCurrent() { selected.assertCurrent() },
+        confirmPrepared(prepared) {
+          const actual = readMacSeatbeltReceipt(privateDirectory, original.domain_id, original.binding, original.receipt, process.pid, true)
+          if (!isDeepStrictEqual(actual.prepared, prepared) || actual.dispatched || actual.terminal) throw unavailable()
+        },
+        recordSourceOffer() { ledger.recordSourceOffer(original) }, settlement: ledger }, request, current, workAllowed, signal)
+    },
+    async confirmStopped(domain, current) {
+      current()
+      const stopped = ledger.confirmWorkStopped(domain)
+      current()
+      return stopped
+    },
+  }
+}
+
 const wire = (bytes: Buffer) => {
   const frame = Buffer.allocUnsafe(4 + bytes.length)
   frame.writeUInt32BE(bytes.length); bytes.copy(frame, 4)

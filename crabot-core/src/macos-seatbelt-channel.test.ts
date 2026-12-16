@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { expect, it, vi } from 'vitest'
 import { createMacSeatbeltReceipt } from './macos-seatbelt-receipt.js'
-import { openMacSeatbeltShell } from './macos-seatbelt-channel.js'
+import { createMacSeatbeltShellBackend, openMacSeatbeltShell } from './macos-seatbelt-channel.js'
 
 it.skipIf(process.platform !== 'darwin' || !process.getuid?.())('withdraws the original FD if the workspace, Agent or installed work programs changed before launch', async () => {
   const directory = fs.realpathSync(fs.mkdtempSync('/private/tmp/crabot-mac-cancel-shell-'))
@@ -44,4 +44,38 @@ it.skipIf(process.platform !== 'darwin' || !process.getuid?.())('withdraws the o
     expect(authority.recordSourceOffer).not.toHaveBeenCalled()
     expect(fs.readFileSync(directory + '/' + thirdDomain + '.receipt', 'utf8')).toBe(binding + '\n')
   } finally { fs.rmSync(directory, { recursive: true, force: true }) }
+})
+
+it('checks the current Agent, original programs and current workspace before reserving any native work', async () => {
+  const request = { operation: 'prepare' as const, attempt_id: randomUUID(), stdin_bytes: 11, source_sha256: 'b'.repeat(64),
+    task_workspace: { layout: 'default_task' as const, device: '2', inode: '3', worker_id: 'w-' + randomUUID() } }
+  const execution = 'builtin-shell-' + request.attempt_id
+  const ledger = {
+    requireWorkspace: vi.fn(async () => '/original/workspace'), reserve: vi.fn(() => ({ status: 'capacity_wait' as const, scope: 'platform' as const })),
+    commit: vi.fn(), createReceipt: vi.fn(), recordSourceOffer: vi.fn(), confirmWorkStopped: vi.fn(),
+  }
+  const installed = {
+    selected: { assertCurrent: vi.fn() }, programs: { coreRoot: '/original/core', python: '/original/core/python', assertCurrent: vi.fn() },
+    budget: { work: { pids: 8, memory_bytes: 134217728, nano_cpus: 250000000 },
+      shell: { cpu_seconds: 3, file_bytes: 1048576, file_descriptors: 64, timeout_ms: 5000 } },
+  }
+  const backend = createMacSeatbeltShellBackend(installed, ledger, '/original/private')
+  const verify = vi.fn(), allowed = vi.fn(), signal = new AbortController()
+  await expect(backend.open(request, execution + '-other', verify, allowed, signal.signal)).rejects.toMatchObject({ code: 'FORBIDDEN' })
+  await expect(backend.open(request, execution, verify, allowed, AbortSignal.abort())).rejects.toThrow()
+  verify.mockImplementationOnce(() => { throw Error('original Agent changed') })
+  await expect(backend.open(request, execution, verify, allowed, signal.signal)).rejects.toThrow('original Agent changed')
+  ledger.requireWorkspace.mockRejectedValueOnce(Error('workspace changed'))
+  await expect(backend.open(request, execution, verify, allowed, signal.signal)).rejects.toThrow('workspace changed')
+  installed.programs.assertCurrent.mockImplementationOnce(() => { throw Error('fixed program changed') })
+  await expect(backend.open(request, execution, verify, allowed, signal.signal)).rejects.toThrow('fixed program changed')
+  let revoked = false
+  ledger.requireWorkspace.mockImplementationOnce(async () => { revoked = true; return '/original/workspace' })
+  await expect(backend.open(request, execution, verify, () => { if (revoked) throw Error('revoked while opening') }, signal.signal))
+    .rejects.toThrow('revoked while opening')
+  expect(ledger.reserve).not.toHaveBeenCalled()
+  await expect(backend.open(request, execution, verify, allowed, signal.signal)).rejects.toMatchObject({ code: 'CAPACITY_WAIT' })
+  expect(ledger.reserve.mock.calls).toEqual([[execution, { pids: 8, memory_bytes: 134217728 }]])
+  expect(ledger.commit).not.toHaveBeenCalled()
+  expect(ledger.createReceipt).not.toHaveBeenCalled()
 })
