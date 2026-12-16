@@ -25,7 +25,7 @@ export interface MacSeatbeltShellAdmission {
   assertCurrent(): Promise<void>
   confirmPrepared(prepared: MacSeatbeltPrepared): void
   recordSourceOffer(): void
-  settlement: Pick<MacSeatbeltWorkLedger, 'confirmWorkStopped'>
+  settlement: Pick<MacSeatbeltWorkLedger, 'confirmWorkStopped' | 'requireWorkspace'>
 }
 
 const unavailable = () => Object.assign(Error('原生 Bash 的执行或退出事实无法核实。'), { code: 'OUTCOME_UNKNOWN' })
@@ -47,6 +47,7 @@ export async function openMacSeatbeltShell(admission: MacSeatbeltShellAdmission,
     current(); workAllowed()
     if (signal.aborted) throw unavailable()
     await admission.assertCurrent()
+    if (await admission.settlement.requireWorkspace(request.task_workspace) !== admission.workspace) throw unavailable()
     current(); workAllowed()
     if (signal.aborted) throw unavailable()
   }

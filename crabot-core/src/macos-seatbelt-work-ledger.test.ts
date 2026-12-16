@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
+import { WorkspaceCatalog } from 'crabot-shared/dist/workspace-catalog.js'
 import { DurableExecutionResourceLedger } from './durable-execution-resource-ledger.js'
 import { MacSeatbeltWorkLedger } from './macos-seatbelt-work-ledger.js'
 
@@ -41,6 +42,38 @@ function fixture() {
   const charges = () => new DurableExecutionResourceLedger(directory, limit, new Map([[instance, limit]]), 65536).snapshot().commitments
   return { directory, installRoot, initial, open, prepare, charges, revoke() { current = false } }
 }
+
+darwin('independently resolves the bound Worker from the original catalog on every use', async () => {
+  const f = fixture(), data = path.dirname(f.directory), root = path.dirname(data)
+  const storage = path.join(root, 'my-work'), worker_id = 'w-' + randomUUID()
+  const modern = path.join(storage, 'default', 'tasks', worker_id), legacy = path.join(storage, worker_id)
+  const files = require('../../scripts/lib/process-identity.cjs')
+  const catalog = new WorkspaceCatalog({ dataRoot: data, storageRoot: storage, files })
+  const binding = (directory: string, layout: 'default_task' | 'legacy_task') => {
+    const st = fs.lstatSync(directory, { bigint: true })
+    return { layout, worker_id, device: String(st.dev), inode: String(st.ino) }
+  }
+  await expect(f.initial.requireWorkspace(binding(data, 'default_task'))).rejects.toThrow()
+  expect(fs.existsSync(path.join(data, 'workspace-control'))).toBe(false)
+  await catalog.initialize()
+  fs.mkdirSync(modern, { recursive: true, mode: 0o700 }); fs.mkdirSync(legacy, { mode: 0o700 })
+  const original = binding(modern, 'default_task'), old = binding(legacy, 'legacy_task')
+  expect(await f.initial.requireWorkspace(original)).toBe(modern)
+  expect(await f.initial.requireWorkspace(old)).toBe(legacy)
+  await expect(f.initial.requireWorkspace({ ...old, layout: 'default_task' })).rejects.toThrow()
+  await expect(f.initial.requireWorkspace(binding(f.directory, 'default_task'))).rejects.toThrow()
+  fs.renameSync(modern, modern + '.before'); fs.mkdirSync(modern, { mode: 0o700 })
+  await expect(f.initial.requireWorkspace(original)).rejects.toThrow()
+  fs.rmdirSync(modern); fs.symlinkSync(modern + '.before', modern)
+  await expect(f.initial.requireWorkspace(original)).rejects.toThrow()
+  fs.unlinkSync(modern); fs.renameSync(modern + '.before', modern)
+  fs.chmodSync(modern, 0o770)
+  await expect(f.initial.requireWorkspace(original)).rejects.toThrow()
+  fs.chmodSync(modern, 0o700)
+  expect(await f.initial.requireWorkspace(original)).toBe(modern)
+  f.revoke()
+  await expect(f.initial.requireWorkspace(original)).rejects.toThrow()
+})
 
 darwin('holds funds in the same boot, on a changed work reference, missing proof, or replacement installation', () => {
   const f = fixture(), original = f.prepare()

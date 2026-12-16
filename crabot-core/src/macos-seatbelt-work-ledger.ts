@@ -3,6 +3,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
+import { isExecutionTaskWorkspaceBinding, type ExecutionTaskWorkspaceBinding } from 'crabot-shared/dist/agent-builtin-shell.js'
+import { WorkspaceCatalog } from 'crabot-shared/dist/workspace-catalog.js'
 import { DurableExecutionResourceLedger } from './durable-execution-resource-ledger.js'
 import type { ExecutionResourceCommitment, ExecutionResourceVector } from './execution-resource-types.js'
 import { createMacSeatbeltReceipt, inspectMacOriginalFile, macSeatbeltOriginalExit, readMacSeatbeltReceipt, type MacSeatbeltFileIdentity } from './macos-seatbelt-receipt.js'
@@ -134,6 +136,19 @@ export class MacSeatbeltWorkLedger {
   }
   private assertOwner(): void {
     if (!isDeepStrictEqual(this.observe(), this.ids)) fail()
+  }
+  async requireWorkspace(binding: ExecutionTaskWorkspaceBinding): Promise<string> {
+    this.assertOwner()
+    if (!isExecutionTaskWorkspaceBinding(binding)) return fail()
+    const catalog = new WorkspaceCatalog({ dataRoot: this.selected.dataDir, files: require('../../scripts/lib/process-identity.cjs') })
+    const { root } = await catalog.get('default')
+    const directory = binding.layout === 'default_task'
+      ? path.join(root, 'tasks', binding.worker_id) : path.join(path.dirname(root), binding.worker_id)
+    const st = fs.lstatSync(directory, { bigint: true })
+    if (fs.realpathSync(directory) !== directory || !st.isDirectory() || st.uid !== BigInt(process.getuid!())
+      || st.mode & 0o7022n || String(st.dev) !== binding.device || String(st.ino) !== binding.inode) return fail()
+    this.assertOwner()
+    return directory
   }
   reserve(executionId: string, amount: ExecutionResourceVector) {
     const slots = this.slots()
