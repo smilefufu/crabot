@@ -681,6 +681,7 @@ static napi_value ReleaseLock(napi_env env, napi_callback_info info) {
 #include "workspace-copy-job.h"
 #include "process-job.h"
 #include "windows-execution-job.h"
+#include "windows-sandbox-setting.h"
 #include "process-tree-observation.h"
 #include "program-references.h"
 
@@ -751,6 +752,7 @@ static napi_value Initialize(napi_env env, napi_value exports) {
   RegisterUserPath(env, exports);
   RegisterProcessJob(env, exports);
   windows_execution::Register(env, exports);
+  windows_setting::Register(env, exports);
 #endif
   return exports;
 }
