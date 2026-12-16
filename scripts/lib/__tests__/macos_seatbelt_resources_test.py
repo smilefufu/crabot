@@ -59,7 +59,7 @@ class ResourceTest(unittest.TestCase):
             self.observer.sample_known()
         self.assertNotIn(6, self.k.measured)
 
-    def test_reuse_during_observation_and_replaced_controller_remain_unknown(self):
+    def test_confirmed_old_member_exit_is_omitted_but_replaced_controller_remains_unknown(self):
         first = self.k.usage
         def reused(pid):
             usage = first(pid)
@@ -67,11 +67,60 @@ class ResourceTest(unittest.TestCase):
                 self.k.rows[pid] = dict(self.k.rows[pid], started="105:20", parent=1)
             return usage
         self.k.usage = reused
-        with self.assertRaises(ResourceUnverified):
-            self.observer.sample_known()
+        self.assertEqual(self.observer.sample_known().processes, 2)
         self.k.rows[3] = dict(self.k.rows[3], started="106:1")
         with self.assertRaises(ResourceUnverified):
             self.observer.sample_known()
+
+    def test_read_error_only_ceases_to_block_after_confirmed_original_member_departure(self):
+        original_usage = self.k.usage
+        def exiting(pid):
+            if pid == 5:
+                del self.k.rows[pid]
+                raise ResourceUnverified()
+            return original_usage(pid)
+        self.k.usage = exiting
+        self.assertFalse(self.observer.requires_stop(3, 4096*12))
+        self.k.rows[5] = dict(self.k.rows[4], pid=5, parent=4, started="105:1")
+        def unreadable(pid):
+            if pid == 5:
+                raise ResourceUnverified()
+            return original_usage(pid)
+        self.k.usage = unreadable
+        self.assertTrue(self.observer.requires_stop(3, 4096*12))
+        self.k.usage = original_usage
+        self.observer.sample_known()
+        self.k.rows[5] = dict(self.k.rows[5], uid=self.k.rows[5]["uid"]+1)
+        self.assertTrue(self.observer.requires_stop(3, 4096*12))
+
+    def test_new_living_child_from_a_vanished_parent_does_not_become_owned(self):
+        self.k.rows[9] = dict(self.k.rows[4], pid=9, parent=5, started="104:20")
+        first = self.k.identify
+        def races(pid):
+            child = first(pid)
+            if pid == 9 and 5 in self.k.rows:
+                del self.k.rows[5]
+            return child
+        self.k.identify = races
+        with self.assertRaises(ResourceUnverified):
+            self.observer.sample_known()
+        self.assertNotIn(9, self.k.measured)
+
+    def test_later_live_children_still_count_when_first_candidates_exit_during_discovery(self):
+        for pid in (8, 9, 10):
+            self.k.rows[pid] = dict(self.k.rows[5], pid=pid, started=f"104:{pid}")
+        identify = self.k.identify
+        seen = set()
+        def exits_during_recheck(pid):
+            if pid in (5, 8):
+                if pid in seen:
+                    self.k.rows.pop(pid, None)
+                seen.add(pid)
+            return identify(pid)
+        self.k.identify = exits_during_recheck
+        # The controller, original root, and both surviving children exceed the three-process commitment.
+        self.assertTrue(self.observer.requires_stop(3, 1 << 30))
+        self.assertIn(10, self.observer.known)
 
     def test_only_normal_kernel_pressure_permits_new_work(self):
         for level, expected in [(1,True), (2,False), (4,False), (0,False), (3,False)]:

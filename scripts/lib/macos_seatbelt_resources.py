@@ -116,10 +116,22 @@ class OriginalWorkResources:
         self.kernel, self.owner = kernel, owner.copy()
         self.known = {item["pid"]: item.copy() for item in (owner, root)}
 
+    def _live(self, original):
+        pid = original["pid"]
+        actual = self.kernel.identify(pid)
+        if actual is None or (actual["pid"] == pid and actual["started"] != original["started"]):
+            if pid == self.owner["pid"]:
+                unverified()
+            if same_birth(original, self.known.get(pid)):
+                self.known.pop(pid)
+            return False
+        if not same_birth(original, actual):
+            unverified()
+        return True
+
     def sample_known(self, stop_at=None):
         kernel = self.kernel
-        if not same_birth(self.owner, kernel.identify(self.owner["pid"])):
-            unverified()
+        self._live(self.owner)
         pending = self.known.copy()
         visited = set()
         usage = KnownUsage(0, 0, 0)
@@ -128,35 +140,38 @@ class OriginalWorkResources:
             identity = (pid, original["started"])
             if identity in visited:
                 continue
-            current = kernel.identify(pid)
-            if not same_birth(original, current):
-                if self.known.get(pid) == original:
-                    self.known.pop(pid)
+            if not self._live(original):
                 continue
             visited.add(identity)
-            physical, cpu = kernel.usage(pid)
-            # The original holder is charged but its unrelated children are never enrolled.
-            children = () if pid == self.owner["pid"] else kernel.children(pid)
-            discovered = []
+            try:
+                physical, cpu = kernel.usage(pid)
+                # The original holder is charged but its unrelated children are never enrolled.
+                children = () if pid == self.owner["pid"] else kernel.children(pid)
+            except (OSError, ResourceUnverified):
+                if not self._live(original):
+                    continue
+                raise
+            verified = 0
             for child_pid in children:
                 child = kernel.identify(child_pid)
                 if child is None:
                     continue
                 if child["parent"] != pid or child["uid"] != self.owner["uid"]:
                     unverified()
-                discovered.append(child)
-                if stop_at is not None and len(discovered) >= stop_at[0]:
-                    # This verified parent plus these children already exceed the original commitment.
-                    break
-            if not same_birth(original, kernel.identify(pid)):
-                unverified()
-            for child in discovered:
-                if kernel.identify(child["pid"]) != child:
-                    unverified()
-                self.known[child["pid"]] = child.copy()
-                pending[child["pid"]] = child
-            if stop_at is not None and len(discovered) >= stop_at[0]:
-                return KnownUsage(len(discovered) + 1, physical, cpu)
+                if not self._live(original):
+                    # A child listed across a vanished parent generation cannot be newly enrolled.
+                    if self._live(child) and not same_birth(child, self.known.get(child_pid)):
+                        unverified()
+                    continue
+                if not self._live(child):
+                    continue
+                self.known[child_pid] = child.copy()
+                pending[child_pid] = child
+                verified += 1
+                if stop_at is not None and verified >= stop_at[0]:
+                    return KnownUsage(verified + 1, physical, cpu)
+            if not self._live(original):
+                continue
             usage = KnownUsage(usage.processes + 1, usage.physical_bytes + physical, usage.cpu_time + cpu)
             if stop_at is not None and usage.exceeds(*stop_at):
                 break
