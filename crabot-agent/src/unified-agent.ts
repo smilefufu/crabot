@@ -13,6 +13,7 @@ import { WorkerRequestToolScope } from './workers/harness/request-tools.js'
 import { selectSubAgentSkills } from './agent/subagent-tool-filter.js'
 import { getInternalHandler } from './hooks/internal-handlers.js'
 import { VoiceInbox } from './manager/voice-inbox.js'
+import { isSystemAdminChatIntakeParams, type SystemAdminChatIntakeResult } from 'crabot-shared/dist/system-admin-chat-intake.js'
 import { getProcessRpcPeer, type AgentBuiltinFileResult, type AgentMcpCallStatusResult, type VoiceTurnAuthorizedPayload, type VoiceTurnResult } from 'crabot-shared'
 import { retireLegacyWorkerComputerUse } from './agent/computer-use-legacy.js'
 import { ComputerUseOwner, isStandardComputerUse } from './agent/computer-use-owner.js'
@@ -2183,6 +2184,7 @@ export class UnifiedAgent extends ModuleBase {
    */
   private registerMethods(): void {
     // 编排接口
+    this.registerMethod('get_system_admin_chat_intake', this.handleSystemAdminChatIntake.bind(this))
     this.registerMethod('process_message', this.handleProcessMessage.bind(this))
     this.registerMethod('reactivate_admin_chat', this.handleReactivateAdminChat.bind(this))
 
@@ -3482,6 +3484,11 @@ export class UnifiedAgent extends ModuleBase {
   // RPC 方法处理器
   // ============================================================================
 
+  private async handleSystemAdminChatIntake(params: unknown): Promise<SystemAdminChatIntakeResult> {
+    if (!isSystemAdminChatIntakeParams(params)) throw new RpcError('INVALID_PARAMS', 'Invalid admin chat receipt request')
+    return this.adminChatCorrelationStore().readSystemIntake(params)
+  }
+
   private async handleProcessMessage(params: {
     message: ChannelMessage
     source_type?: 'channel' | 'admin_chat'
@@ -3489,6 +3496,7 @@ export class UnifiedAgent extends ModuleBase {
     admin_chat_assertion?: string
   }): Promise<{ decision_types: string[]; task_ids?: string[] }> {
     const { message, source_type, callback_info, admin_chat_assertion } = params
+    if ('append_to' in params) throw new RpcError('FORBIDDEN', 'A bound append cannot use ordinary chat dispatch')
 
     if (source_type === 'admin_chat' && callback_info && admin_chat_assertion) {
       const modules = await this.rpcClient.resolve({ module_id: 'admin-web' }, this.config.moduleId)
