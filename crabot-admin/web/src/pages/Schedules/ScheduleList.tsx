@@ -1018,7 +1018,7 @@ export const ScheduleList: React.FC = () => {
                 {/* Stats row */}
                 <div className="sched-card-stats">
                   <div className="sched-stat">
-                    <span className="sched-stat-label">执行次数</span>
+                    <span className="sched-stat-label">已受理次数</span>
                     <span className="sched-stat-value">{s.execution_count}</span>
                   </div>
                   <div className="sched-stat">
