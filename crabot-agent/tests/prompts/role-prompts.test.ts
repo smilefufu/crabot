@@ -2,8 +2,34 @@ import { describe, expect, it } from 'vitest'
 import { assembleBuiltinWorkerPrompt } from '../../src/prompts/builtin-worker.js'
 import { WORKER_WORKFLOW_GUIDANCE } from '../../src/prompts/workflow-guidance.js'
 import { assembleManagerSystemPrompt } from '../../src/manager/prompt.js'
+import { workerTaskInstructions, workspaceWorkerTaskInstructions } from '../../src/guidance/worker-bridge.js'
 
 describe('独立角色提示词', () => {
+  it('普通对话和群聊只为具体风险请有权的人决定，沿原授权继续', () => {
+    const base = { managerKey: 'fixture::risk', isSystemThread: false }
+    for (const context of [{}, { isGroup: true, requestAuthorization: 'shared' }, { isGroup: true, requestAuthorization: 'request' }] as const) {
+      const prompt = assembleManagerSystemPrompt({ ...base, ...context })
+      expect(prompt.split('谁会受到什么影响')).toHaveLength(2)
+      expect(prompt).toContain('不因关键词、看不懂脚本或普通工具警告就打扰人')
+      expect(prompt).toContain('有权的人已知情同意')
+      expect(prompt).toContain('不重复询问')
+      expect(prompt).toContain('不能突破原权限、隔离和资源限制')
+    }
+    expect(assembleManagerSystemPrompt({ ...base, isSystemThread: true, isBuiltinDailyReflection: true })).not.toContain('谁会受到什么影响')
+  })
+
+  it('内置和 CLI 沿任务报告具体风险，安全工作继续，不获得对外发信能力', () => {
+    const builtin = assembleBuiltinWorkerPrompt({ workspaceRoot: '/fixture', imageAvailable: true })
+    for (const prompt of [builtin, workerTaskInstructions(false), workerTaskInstructions(true), workspaceWorkerTaskInstructions('/fixture')]) {
+      expect(prompt.split('最多换一次符合要求的安全做法')).toHaveLength(2)
+      expect(prompt).toContain('免密控制桌面')
+      expect(prompt).toContain('只暂停这一步')
+      expect(prompt).toContain('继续其它工作')
+      expect(prompt).toContain('已知情同意就按原授权直接做')
+      expect(prompt).not.toContain('send_message')
+    }
+  })
+
   it('builtin 使用简短助手定位并保留执行闭环，不继承主控人格或模型槽位', () => {
     const options = { workspaceRoot: '/tmp/prompt-review', imageAvailable: false }
     const prompt = assembleBuiltinWorkerPrompt(options)
@@ -54,9 +80,10 @@ describe('独立角色提示词', () => {
 
   it('主控保留职责与权限原则，工作流只提供目录', () => {
     const prompt = assembleManagerSystemPrompt({ managerKey: 'admin-web::admin-chat', isSystemThread: false, adminPersonality: 'PERSONALITY_SENTINEL' })
-    expect(prompt).toContain('有效能力事实直接沿用；缺失、变化或控制面拒绝才查询或求助')
+    expect(prompt).toContain('沿用有来源且仍有效的能力事实；缺失或冲突时核对')
     expect(prompt).toContain('主控不是传话筒')
-    expect(prompt).toContain('不扩大任务范围，不为潜在风险追加静态审查或额外复核')
+    expect(prompt).toContain('不自行增加前置门槛或更强的验收条件')
+    expect(prompt).toContain('能按原要求安全完成就直接做')
     expect(prompt).not.toContain('README')
     expect(prompt).toContain('manager.delegation')
     expect(prompt).not.toContain('处理：')
@@ -67,7 +94,7 @@ describe('独立角色提示词', () => {
     const inputs = { managerKey: 'fixture::voice', isSystemThread: false, isGroup: true }
     const voice = assembleManagerSystemPrompt({ ...inputs, voice: true })
     for (const absent of ['用工具投递答复，普通文本不外发', '主控投递链接', '按需用表格、图示或页面帮助人类理解']) expect(voice).not.toContain(absent)
-    for (const present of ['<voice_reply>', '默认一至三句', '不输出图片、表格、代码块', '成员互聊', '向其它渠道投递使用通讯工具']) expect(voice).toContain(present)
+    for (const present of ['<voice_reply>', '自然、简洁的口语', '一次只问一个问题', '不输出图片、表格、代码块', '成员互聊', '向其它渠道投递使用通讯工具']) expect(voice).toContain(present)
     for (const role of [{ isSystemThread: true }, { isSystemThread: true, isBuiltinDailyReflection: true }]) {
       expect(assembleManagerSystemPrompt({ ...inputs, ...role, voice: true })).toBe(assembleManagerSystemPrompt({ ...inputs, ...role }))
     }
