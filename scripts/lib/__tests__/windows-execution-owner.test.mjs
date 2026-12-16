@@ -612,6 +612,49 @@ test('a declined empty Job reservation proves absence only after all original di
   }
 })
 
+test('revocation after reserving an empty Job proves absence only after closing it and its original pipes and pins', async () => {
+  for (const cleanup of ['complete', 'unconfirmed', 'unexpected process']) {
+    const reference = Object.freeze({}), controller = new AbortController(), revoked = Error('Agent revoked')
+    const servers = new Set(), steps = []
+    const observation = { state: 'stopped', active_processes: 0, process: null, exit_code: null }
+    if (cleanup === 'unconfirmed') observation.state = 'stopping'
+    if (cleanup === 'unexpected process') observation.process = { pid: 42 }
+    const f = fixture({
+      ...transportPresent,
+      createPipeServer(address) { servers.add(address); return address },
+      closePipeServer(server) { assert.ok(servers.delete(server)) },
+      prepareWindowsMxcHandoff() { steps.push('create') },
+      terminateWindowsExecutionWork() { f.phase('stopped') },
+      observeWindowsExecutionWork() { return observation },
+    }, { reference, originals: {
+      markCreating() { steps.push('record') },
+      bindSuspended() { steps.push('bind') },
+    } })
+    f.launch.launcher = file('C:\\Installed\\bin\\crabot.exe', 'b')
+    f.launch.requireCurrent = async () => { if (servers.size === 3) controller.abort(revoked) }
+    await assert.rejects(f.owner.prepareStdio(reference, controller.signal), error => {
+      const outcome = f.owner.failedPreparation(reference, error)
+      assert.equal(servers.size, 0)
+      assert.deepEqual(steps, [])
+      if (cleanup === 'complete') {
+        assert.equal(error, revoked)
+        assert.deepEqual(outcome, { state: 'not_created' })
+        assert.equal(f.owner.failedPreparation({ ...reference }, error), undefined)
+      } else {
+        assert.equal(error.code, 'OUTCOME_UNKNOWN')
+        assert.deepEqual(outcome, { state: 'unknown', work: error.work })
+        assert.throws(() => f.owner.close(), /retained/)
+        Object.assign(observation, { state: 'stopped', process: null })
+        error.work.close()
+      }
+      return true
+    })
+    assert.equal(f.calls.filter(call => call === 'close').length, 1)
+    assert.equal(f.calls.filter(call => call === 'unpin').length, 3)
+    f.owner.close()
+  }
+})
+
 test('accounted Windows owner records creation before the original launcher and refuses an unrecorded dispatch', async () => {
   for (const fail of [true, false]) {
     const steps = [], reference = Object.freeze({})

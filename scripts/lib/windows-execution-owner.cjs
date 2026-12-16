@@ -97,7 +97,7 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
       slot.nativePending = false
       throw error
     }
-    let attempted = false, kernelClosed = false, pipes, ticket
+    let attempted = false, kernelClosed = false, checkingBeforeCreation = false, pipes, ticket
     const retirement = new AbortController()
     const interruptChecks = () => {
       if (!retirement.signal.aborted) retirement.abort(new Error('Windows work authorization has changed'))
@@ -144,7 +144,10 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
       },
       close() {
         if (!kernelClosed) {
-          if (owned.observe().state !== 'stopped') throw new Error('Original Windows work tree exit has not been verified')
+          const observed = owned.observe()
+          if (observed.state !== 'stopped' || checkingBeforeCreation &&
+            (observed.active_processes !== 0 || observed.process !== null || observed.exit_code !== null))
+            throw new Error('Original Windows work tree exit has not been verified')
           // This releases the kernel work handle. The caller still needs the original backend's own settlement proof.
           native.closeWindowsExecutionWork(original)
           kernelClosed = true
@@ -160,8 +163,11 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
       if (stdio) {
         pipes = createWindowsMxcStreams(native)
         if (originals) {
+          checkingBeforeCreation = true
           await assertAuthorized(signal)
           signal.throwIfAborted()
+          // Once the write begins its result may be unknown, even if it throws.
+          checkingBeforeCreation = false
           ticket = originals.markCreating(reference, businessLimit)
           if (!ticket || typeof ticket !== 'object' || !Object.isFrozen(ticket)) throw new Error('Windows work creation record is unavailable')
         }
@@ -169,12 +175,13 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
       } else native.prepareWindowsExecutionWork(original, image, ['--config', policy], directory, [policy])
     } catch (cause) {
       let failure = cause
-      const capacity = cause?.code === 'CAPACITY_WAIT'
+      const closeImmediately = checkingBeforeCreation || cause?.code === 'CAPACITY_WAIT'
       try {
         owned.cancel()
-        if (capacity) owned.close()
+        if (closeImmediately) owned.close()
+        if (checkingBeforeCreation) slot.nativePending = false
       } catch (cleanupError) { failure = new AggregateError([cause, cleanupError], 'Windows work still needs cancellation or settlement') }
-      if (capacity && failure === cause) throw cause
+      if (closeImmediately && failure === cause) throw cause
       const error = new Error('Windows work creation could not be verified', { cause: failure })
       error.code = 'OUTCOME_UNKNOWN'
       Object.defineProperty(error, 'work', { value: owned })
