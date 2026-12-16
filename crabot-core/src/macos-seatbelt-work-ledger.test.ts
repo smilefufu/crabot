@@ -1,11 +1,12 @@
 import childProcess from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
+import { once } from 'node:events'
 import fs from 'node:fs'
 import path from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { WorkspaceCatalog } from 'crabot-shared/dist/workspace-catalog.js'
 import { DurableExecutionResourceLedger } from './durable-execution-resource-ledger.js'
-import { MacSeatbeltWorkLedger } from './macos-seatbelt-work-ledger.js'
+import { MacSeatbeltWorkLedger, macOriginalNative } from './macos-seatbelt-work-ledger.js'
 
 const darwin = it.skipIf(process.platform !== 'darwin' || !process.getuid?.())
 const folders: string[] = []
@@ -280,4 +281,43 @@ darwin('confirms the requested Bash domain without using a returned sibling as i
   expect(confirm(waiting.domain_id, here)).toBe(false)
   expect(confirm(eligible.domain_id, earlier)).toBe(false)
   expect(f.charges().map(row => row.commitment_id)).toEqual([waiting.commitment_id])
+})
+
+darwin('rechecks a closed channel with late evidence without settling another current channel', async () => {
+  const f = fixture(), tasks = ['first', 'second'].map(name => ({ name, slot: f.prepare(name) }))
+  const program = "const child = require('node:child_process').spawn('/bin/cat', [], {stdio:['pipe','ignore','ignore']}); process.stdout.write(String(child.pid)); process.stdin.pipe(child.stdin)"
+  const native = macOriginalNative()
+  const owners = tasks.map(() => childProcess.spawn(process.execPath, ['-e', program], { stdio: ['pipe', 'pipe', 'ignore'], env: {} }))
+  const done = owners.map(owner => once(owner, 'close'))
+  try {
+    const prepared = await Promise.all(owners.map(async owner => {
+      const [pid] = await once(owner.stdout, 'data')
+      const identity = (id: number) => {
+        const p = native.inspectProcess(id)!
+        return { pid: id, parent: p.parent, uid: Number(p.owner), started: p.started }
+      }
+      return { stage: 'prepared', owner: identity(owner.pid!), root: identity(Number(pid)) }
+    }))
+    const [first, second] = tasks
+    expect(f.initial.recover()).toEqual({ returned: 0, held: 0 })
+    expect(f.initial.channelEnded(randomUUID())).toBe(false)
+    for (const owner of owners) owner.stdin.end()
+    await Promise.all(done)
+    expect(f.initial.confirmWorkStopped({ domain_id: first.slot.domain_id, execution_id: first.name })).toBe(false)
+    expect(f.initial.channelEnded(first.slot.commitment_id)).toBe(true)
+    expect(f.initial.channelEnded(first.slot.commitment_id)).toBe(false)
+    expect(f.initial.recover()).toEqual({ returned: 0, held: 1 })
+    for (const [i, task] of tasks.entries()) {
+      fs.appendFileSync(path.join(f.directory, task.slot.domain_id + '.receipt'), JSON.stringify(prepared[i]) + '\n')
+    }
+    expect(f.initial.recover()).toEqual({ returned: 1, held: 0 })
+    expect(f.initial.recover()).toEqual({ returned: 0, held: 0 })
+    expect(f.charges().map(row => row.commitment_id)).toEqual([second.slot.commitment_id])
+    expect(f.initial.confirmWorkStopped({ domain_id: second.slot.domain_id, execution_id: second.name })).toBe(true)
+    expect(f.initial.channelEnded(second.slot.commitment_id)).toBe(false)
+    expect(f.charges()).toHaveLength(0)
+  } finally {
+    for (const owner of owners) owner.stdin.end()
+    await Promise.all(done)
+  }
 })

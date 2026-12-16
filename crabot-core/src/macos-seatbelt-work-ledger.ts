@@ -102,6 +102,7 @@ export class MacSeatbeltWorkLedger {
   private readonly instanceId: string
   private readonly slotLimit: number
   private readonly issuing = new Set<string>()
+  private readonly openChannels = new Set<string>()
 
   constructor(private readonly selected: SelectedInstallation, private readonly directory: string, capacity: ExecutionResourceVector,
     instanceLimits: ReadonlyMap<string, ExecutionResourceVector>, ledgerBytes: number, fresh = false, requireRegistration?: (ids: readonly MacSeatbeltFileIdentity[]) => void) {
@@ -234,6 +235,7 @@ export class MacSeatbeltWorkLedger {
     try {
       const ready = { ...pending, binding, receipt: receipt.identity }
       this.save(before, before.map(slot => slot === pending ? ready : slot))
+      this.openChannels.add(commitmentId)
       return { original: this.original(ready), receipt }
     } catch (error) { fs.closeSync(receipt.fd); throw error }
   }
@@ -260,13 +262,21 @@ export class MacSeatbeltWorkLedger {
       return !!slot?.receipt && this.reconcile(slot, true)
     } catch { return false }
   }
+  /** The original channel hands back its check only after its controller exits or before any controller was started. */
+  channelEnded(commitmentId: string): boolean {
+    return this.openChannels.delete(commitmentId)
+  }
   recover(): {returned: number; held: number} {
     if (this.account.persistenceBlocked) fail()
+    const eligible = (id: string) => !this.openChannels.has(id)
     let returned = 0
-    for (const slot of this.slots()) try { if (this.reconcile(slot)) returned++ } catch { /* This one original remains reserved for recheck. */ }
+    for (const slot of this.slots()) {
+      if (!eligible(slot.commitment_id)) continue
+      try { if (this.reconcile(slot)) returned++ } catch { /* This one original remains reserved for recheck. */ }
+    }
     if (this.account.persistenceBlocked) fail()
-    const active = new Set(this.account.snapshot().commitments.map(c => c.commitment_id))
-    for (const slot of this.slots()) if (!slot.exit_verified) active.add(slot.commitment_id)
+    const active = new Set(this.account.snapshot().commitments.map(c => c.commitment_id).filter(eligible))
+    for (const slot of this.slots()) if (!slot.exit_verified && eligible(slot.commitment_id)) active.add(slot.commitment_id)
     return { returned, held: active.size }
   }
   private reconcile(slot: WorkSlot, acknowledgePriorExit = false): boolean {
@@ -299,6 +309,7 @@ export class MacSeatbeltWorkLedger {
       slot = verified
     }
     const returned = current ? this.account.release(row, 'stopped') : false
+    this.openChannels.delete(slot.commitment_id)
     try { this.clearSettled(slot, file, actual) }
     catch (error) { if (!returned) throw error } // Leave the slot for cleanup after a confirmed payment.
     return returned || acknowledgePriorExit && slot.exit_verified

@@ -24,12 +24,13 @@ export interface MacSeatbeltShellAdmission {
   assertCurrent(): Promise<void>
   confirmPrepared(prepared: MacSeatbeltPrepared): void
   recordSourceOffer(): void
+  recheckEndedWork?(): void
   settlement: Pick<MacSeatbeltWorkLedger, 'confirmWorkStopped' | 'requireWorkspace'>
 }
 
 const unavailable = () => Object.assign(Error('原生 Bash 的执行或退出事实无法核实。'), { code: 'OUTCOME_UNKNOWN' })
 
-type ShellLedger = Pick<MacSeatbeltWorkLedger, 'requireWorkspace' | 'reserve' | 'commit' | 'createReceipt' | 'recordSourceOffer' | 'confirmWorkStopped'>
+type ShellLedger = Pick<MacSeatbeltWorkLedger, 'requireWorkspace' | 'reserve' | 'commit' | 'createReceipt' | 'recordSourceOffer' | 'confirmWorkStopped' | 'channelEnded'>
 type ShellInstallation = {
   selected: { assertCurrent(): void }
   programs: MacSeatbeltShellAdmission['programs']
@@ -37,7 +38,8 @@ type ShellInstallation = {
 }
 
 /** Only the original, already qualified installation can supply the existing ledger and work limits. */
-export function createMacSeatbeltShellBackend(installed: ShellInstallation, ledger: ShellLedger, privateDirectory: string): NativeAgentBuiltinShellBackend {
+export function createMacSeatbeltShellBackend(installed: ShellInstallation, ledger: ShellLedger, privateDirectory: string,
+  recheckEndedWork?: () => void): NativeAgentBuiltinShellBackend {
   const { selected, programs, budget } = installed
   return {
     async open(request, executionId, current, workAllowed, signal) {
@@ -58,7 +60,9 @@ export function createMacSeatbeltShellBackend(installed: ShellInstallation, ledg
           const actual = readMacSeatbeltReceipt(privateDirectory, original.domain_id, original.binding, original.receipt, process.pid, true)
           if (!isDeepStrictEqual(actual.prepared, prepared) || actual.dispatched || actual.terminal) throw unavailable()
         },
-        recordSourceOffer() { ledger.recordSourceOffer(original) }, settlement: ledger }, request, current, workAllowed, signal)
+        recordSourceOffer() { ledger.recordSourceOffer(original) },
+        recheckEndedWork() { if (ledger.channelEnded(original.commitment_id)) recheckEndedWork?.() },
+        settlement: ledger }, request, current, workAllowed, signal)
     },
     async confirmStopped(domain, current) {
       current()
@@ -102,7 +106,10 @@ export async function openMacSeatbeltShell(admission: MacSeatbeltShellAdmission,
       return spawn(python, ['-I', '-S', '-B', helper], { cwd: admission.workspace, env: { LANG: 'C', PATH: '/usr/bin:/bin' },
         stdio: ['ignore', 'pipe', 'pipe', 'pipe', receipt.fd] })
     } finally { fs.closeSync(receipt.fd) }
-  })()
+  })().catch(error => {
+    admission.recheckEndedWork?.()
+    throw error
+  })
   const original = child.stdio[3] as Duplex, stdout = new PassThrough(), stderr = new PassThrough()
   const read = (durable = false) => readMacSeatbeltReceipt(privateDirectory, domainId, binding, receipt.identity, process.pid, durable)
   let prepared: MacSeatbeltPrepared | undefined, sourceOffered = false, exitCode: number | null = null
@@ -145,8 +152,14 @@ export async function openMacSeatbeltShell(admission: MacSeatbeltShellAdmission,
       await Promise.race([completed, new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(unavailable()), 45000)
       })])
+    } catch (error) {
+      void completed.then(() => admission.recheckEndedWork?.())
+      throw error
     } finally { clearTimeout(timer) }
-    if (!admission.settlement.confirmWorkStopped({ domain_id: domainId, execution_id: 'builtin-shell-' + request.attempt_id })) throw unavailable()
+    if (!admission.settlement.confirmWorkStopped({ domain_id: domainId, execution_id: 'builtin-shell-' + request.attempt_id })) {
+      admission.recheckEndedWork?.()
+      throw unavailable()
+    }
   })()
   try {
     const message = await new Promise<Buffer>((resolve, reject) => {

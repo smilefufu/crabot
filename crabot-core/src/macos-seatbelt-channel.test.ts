@@ -52,7 +52,7 @@ it('checks the current Agent, original programs and current workspace before res
   const execution = 'builtin-shell-' + request.attempt_id
   const ledger = {
     requireWorkspace: vi.fn(async () => '/original/workspace'), reserve: vi.fn(() => ({ status: 'capacity_wait' as const, scope: 'platform' as const })),
-    commit: vi.fn(), createReceipt: vi.fn(), recordSourceOffer: vi.fn(), confirmWorkStopped: vi.fn(),
+    commit: vi.fn(), createReceipt: vi.fn(), recordSourceOffer: vi.fn(), confirmWorkStopped: vi.fn(), channelEnded: vi.fn(),
   }
   const installed = {
     selected: { assertCurrent: vi.fn() }, programs: { coreRoot: '/original/core', python: '/original/core/python', assertCurrent: vi.fn() },

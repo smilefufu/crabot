@@ -69,6 +69,7 @@ export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
   let recheck: NodeJS.Timeout | undefined
   const closeMacAccount = () => {
     clearInterval(recheck)
+    recheck = undefined
     macAccount?.close()
     macAccount = undefined
     macHeld = false
@@ -137,20 +138,28 @@ export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
           macReason = 'CONTROL_UNVERIFIED'
           nativeObservedAt = new Date().toISOString()
         }
-        recover()
-        if (macHeld) {
-          recheck = setInterval(() => {
-            try {
-              recover()
-              if (!macHeld) clearInterval(recheck)
-            } catch {
-              macReason = 'STORAGE_UNAVAILABLE'
-              nativeObservedAt = new Date().toISOString()
-            }
-          }, 30000)
-          recheck.unref()
+        const schedule = () => {
+          if (macHeld && !recheck) {
+            recheck = setInterval(revisit, 30000)
+            recheck.unref()
+          } else if (!macHeld && recheck) {
+            clearInterval(recheck)
+            recheck = undefined
+          }
         }
-        const shell = createMacSeatbeltShellBackend(installed, account, path.join(dataDir, macSeatbeltAccountDirectory))
+        const revisit = () => {
+          if (macAccount !== account) return
+          try { recover() }
+          catch {
+            macHeld = true
+            macReason = 'STORAGE_UNAVAILABLE'
+            nativeObservedAt = new Date().toISOString()
+          }
+          schedule()
+        }
+        recover()
+        schedule()
+        const shell = createMacSeatbeltShellBackend(installed, account, path.join(dataDir, macSeatbeltAccountDirectory), revisit)
         const instance = createHash('sha256').update(String(process.getuid!()) + '\0' + dataDir).digest('hex')
         return { shell, owner: { instance_id: instance, runtime_id: generation } }
       } catch {
