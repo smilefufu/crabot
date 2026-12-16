@@ -15,12 +15,16 @@ const original = String.raw`
     const evidence = mode === 'other' ? 'wrong' : id
     const verdict = action === 'availability' || mode === 'availability' ? 'available' : 'verified'
     if (mode === 'idle') return
+    if (mode === 'pendingExit') process.on('SIGTERM', () => {})
     process.stdout.write(evidence + ' ' + verdict + '\n' + (mode === 'extra' ? 'extra' : ''))
-    setTimeout(() => process.exit(mode === 'refused' ? 1 : 0), mode === 'delayed' ? 100 : 0)
+    const exitDelay = { delayed: 100, pendingExit: 350 }[mode] ?? 0
+    setTimeout(() => process.exit(mode === 'refused' ? 1 : 0), exitDelay)
   })
 `
 function fixture(mode: string, bind: WindowsSettingOwnerHost['bind'] = () => {}) {
   let exited = false, started = 0
+  let originalClose!: () => void
+  const closed = new Promise<void>(resolve => { originalClose = resolve })
   let firstFrame!: () => void
   const output = new Promise<void>(resolve => { firstFrame = resolve })
   const host: WindowsSettingOwnerHost = {
@@ -29,10 +33,11 @@ function fixture(mode: string, bind: WindowsSettingOwnerHost['bind'] = () => {})
       const child = spawn(process.execPath, ['-e', original, action, mode], { stdio: ['pipe', 'pipe', 'ignore'] })
       child.stdout.once('data', firstFrame)
       child.once('exit', () => { exited = true })
+      child.once('close', originalClose)
       return child
     }, bind,
   }
-  return { owner: new WindowsSettingOwnerProcess(host), output, exited: () => exited, starts: () => started }
+  return { owner: new WindowsSettingOwnerProcess(host), output, closed, exited: () => exited, starts: () => started }
 }
 
 describe('one original Windows setting owner process', () => {
@@ -60,6 +65,22 @@ describe('one original Windows setting owner process', () => {
     await f.owner.run('availability', challenge, logon, new AbortController().signal, Date.now() + 3000)
     expect(f.exited()).toBe(true)
   })
+  it.skipIf(process.platform === 'win32')('reports the failed availability probe while its original child is still stopping', async () => {
+    const f = fixture('pendingExit'), request = new AbortController()
+    const pending = f.owner.run('availability', challenge, logon, request.signal, Date.now() + 3000)
+    await f.output
+    request.abort()
+    try {
+      await expect(pending).rejects.toThrow()
+      expect(f.exited()).toBe(false)
+      await expect(f.owner.run('verify', randomUUID(), logon, new AbortController().signal, Date.now() + 3000)).rejects.toThrow()
+      expect(f.starts()).toBe(1)
+    } finally { await f.closed }
+    expect(f.exited()).toBe(true)
+    await f.owner.run('availability', randomUUID(), logon, new AbortController().signal, Date.now() + 3000)
+    expect(f.starts()).toBe(2)
+  })
+
   it('does not accept a late reply after the page has closed, and releases only the original child', async () => {
     const f = fixture('delayed'), request = new AbortController()
     const original = f.owner.run('verify', challenge, logon, request.signal, Date.now() + 3000)
