@@ -3,12 +3,11 @@
 import { createHash } from 'node:crypto'
 import { promises as fs, constants } from 'node:fs'
 import path from 'node:path'
-
 import material from '../lib/macos-seatbelt-material.cjs'
 
-const { directory, executor } = material
+const { directory, binaries } = material
 const entries = [
-  [executor.name, executor.size, executor.sha256, executor.mode],
+  ...binaries.map(file => [file.name, file.size, file.sha256, file.mode]),
   ['LICENSE.md', 1140, 'd9a1b1e30d633d5732ea18e3cba9538d293ebc53e1a9e4e96ab739e0c5c4f1cb', 0o644],
 ]
 

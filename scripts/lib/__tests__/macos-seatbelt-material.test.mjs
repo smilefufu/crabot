@@ -8,18 +8,21 @@ import { writeCoreRelease } from '../core-release.mjs'
 import material from '../macos-seatbelt-material.cjs'
 
 const repo = fileURLToPath(new URL('../../', import.meta.url))
-const relative = 'crabot-native/vendor/mxc/1.2.0/darwin-arm64/mxc-exec-mac'
+const directory = 'crabot-native/vendor/mxc/1.2.0/darwin-arm64'
 const supported = process.platform === 'darwin' && process.arch === 'arm64' && Number(os.release().split('.')[0]) >= 24
 const qualified = supported ? test : test.skip
 
 async function sample(t, include) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'crabot-native-mac-')))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  const file = path.join(root, relative)
+  const file = path.join(root, directory, 'mxc-exec-mac')
   const copy = () => {
     fs.mkdirSync(path.dirname(file), { recursive: true })
-    fs.copyFileSync(path.resolve(repo, '../', relative), file)
-    fs.chmodSync(file, 0o755)
+    for (const [name, mode] of [['mxc-exec-mac', 0o755], ['libmxc_ffi.dylib', 0o644]]) {
+      const dest = path.join(root, directory, name)
+      fs.copyFileSync(path.resolve(repo, '../', directory, name), dest)
+      fs.chmodSync(dest, mode)
+    }
   }
   for (const name of ['package.json', 'product-runtime.json']) fs.writeFileSync(path.join(root, name), '{"version":"1.2.3"}')
   fs.writeFileSync(path.join(root, 'cli.mjs'), '// fixture')
@@ -49,6 +52,16 @@ qualified('missing, linked and writable executors never qualify for the local na
   fs.renameSync(s.file, s.file + '.kept')
   assert.equal(material.unpreparedMacReason(s.root, s.id), 'BACKEND_UNAVAILABLE')
   fs.symlinkSync(s.file + '.kept', s.file)
+  assert.equal(material.unpreparedMacReason(s.root, s.id), 'BACKEND_UNAVAILABLE')
+})
+
+qualified('detects when only the process-owner library is missing or changed in the installed release', async t => {
+  const s = await sample(t, true)
+  const library = path.join(s.root, directory, 'libmxc_ffi.dylib')
+  const fd = fs.openSync(library, 'r+')
+  try { fs.writeSync(fd, Buffer.alloc(8), 0, 8, 0) } finally { fs.closeSync(fd) }
+  assert.equal(material.unpreparedMacReason(s.root, s.id), 'BACKEND_UNAVAILABLE')
+  fs.unlinkSync(library)
   assert.equal(material.unpreparedMacReason(s.root, s.id), 'BACKEND_UNAVAILABLE')
 })
 

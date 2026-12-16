@@ -6,10 +6,16 @@ const { createHash } = require('node:crypto')
 const { trustedPaths } = require('./native-build.cjs')
 
 const directory = 'crabot-native/vendor/mxc/1.2.0/darwin-arm64'
-const executor = Object.freeze({
-  name: 'mxc-exec-mac', size: 4780928, mode: 0o755,
-  sha256: '6151d6c9ef6d690d7d0602009c14a21ff0316e4feb7cdb595c89fdd03cce1af9',
-})
+const binaries = Object.freeze([
+  Object.freeze({
+    name: 'mxc-exec-mac', size: 4780928, mode: 0o755,
+    sha256: '6151d6c9ef6d690d7d0602009c14a21ff0316e4feb7cdb595c89fdd03cce1af9',
+  }),
+  Object.freeze({
+    name: 'libmxc_ffi.dylib', size: 5884944, mode: 0o644,
+    sha256: '023649578b4ad08b60e76eccc84aa0c9c35e742540c67317b2c97deb94df6f12',
+  }),
+])
 const sha = bytes => createHash('sha256').update(bytes).digest('hex')
 const invalid = () => { throw new Error('Invalid macOS Seatbelt material') }
 
@@ -44,24 +50,27 @@ function unpreparedMacReason(coreRoot, selectedId) {
   }
   try {
     const root = fs.realpathSync(coreRoot)
-    const relative = directory + '/' + executor.name
-    const release = path.join(root, 'core-release.json'), inventory = path.join(root, 'core-files.json'), program = path.join(root, relative)
-    trustedPaths(root, [release, inventory, program])
+    const release = path.join(root, 'core-release.json'), inventory = path.join(root, 'core-files.json')
+    trustedPaths(root, [release, inventory, ...binaries.map(file => path.join(root, directory, file.name))])
     const meta = JSON.parse(readOriginal(release, 65536))
     if (meta.schema_version !== 1 || meta.platform !== 'darwin' || meta.arch !== 'arm64'
       || !/^[a-f0-9]{40}$/.test(meta.commit) || typeof meta.source_dirty !== 'boolean'
       || !/^[a-f0-9]{64}$/.test(meta.inventory_sha256) || selectedId !== undefined && selectedId !== meta.inventory_sha256) invalid()
     const body = readOriginal(inventory, 64 * 1024 * 1024)
     if (sha(body) !== meta.inventory_sha256) invalid()
-    const manifest = JSON.parse(body), member = manifest.files?.[relative]
-    if (manifest.schema_version !== 1 || member?.type !== 'file' || member.size !== executor.size
-      || member.mode !== executor.mode || member.sha256 !== executor.sha256) invalid()
-    const original = readOriginal(program, executor.size, executor.mode)
-    if (original.length !== executor.size || sha(original) !== executor.sha256) invalid()
+    const manifest = JSON.parse(body)
+    if (manifest.schema_version !== 1) invalid()
+    for (const binary of binaries) {
+      const relative = directory + '/' + binary.name
+      const member = manifest.files?.[relative]
+      if (member?.type !== 'file' || member.size !== binary.size || member.mode !== binary.mode || member.sha256 !== binary.sha256) invalid()
+      const original = readOriginal(path.join(root, relative), binary.size, binary.mode)
+      if (original.length !== binary.size || sha(original) !== binary.sha256) invalid()
+    }
     return 'RESOURCE_UNVERIFIED'
   } catch {
     return 'BACKEND_UNAVAILABLE'
   }
 }
 
-module.exports = { directory, executor, unpreparedMacReason }
+module.exports = { directory, binaries, unpreparedMacReason }
