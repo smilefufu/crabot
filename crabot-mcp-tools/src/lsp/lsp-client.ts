@@ -46,7 +46,7 @@ export type LspClientState = 'stopped' | 'starting' | 'running' | 'error'
  */
 export class LspClient {
   /** didOpen and document versions belong to this connection, not its replacement. */
-  readonly openDocumentVersions = new Map<string, number>()
+  readonly openDocuments = new Map<string, { version: number; digest: string }>()
   private process: ChildProcess | null = null
   private connection: MessageConnection | null = null
   private state: LspClientState = 'stopped'
@@ -299,7 +299,7 @@ export class LspClient {
   }
 
   private async cleanup(): Promise<void> {
-    this.openDocumentVersions.clear()
+    this.openDocuments.clear()
     if (this.connection) {
       try {
         this.connection.dispose()

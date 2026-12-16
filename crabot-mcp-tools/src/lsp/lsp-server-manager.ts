@@ -1,4 +1,5 @@
 import * as path from 'path'
+import { createHash } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 import { readFile } from 'fs/promises'
 import { LspClient } from './lsp-client.js'
@@ -85,7 +86,7 @@ export class LspServerManager {
 
     const fileUri = pathToFileUri(filePath)
 
-    if (server.openDocumentVersions.has(fileUri)) {
+    if (server.openDocuments.has(fileUri)) {
       return
     }
 
@@ -103,7 +104,7 @@ export class LspServerManager {
       },
     })
 
-    server.openDocumentVersions.set(fileUri, 1)
+    server.openDocuments.set(fileUri, { version: 1, digest: contentDigest(content) })
   }
 
   /**
@@ -119,14 +120,15 @@ export class LspServerManager {
     const fileUri = pathToFileUri(filePath)
 
     // If file hasn't been opened, open it first
-    const currentVersion = server.openDocumentVersions.get(fileUri)
-    if (currentVersion === undefined) {
+    const current = server.openDocuments.get(fileUri)
+    if (!current) {
       await this.openFile(filePath, content)
       return
     }
 
-    const nextVersion = currentVersion + 1
-    server.openDocumentVersions.set(fileUri, nextVersion)
+    const digest = contentDigest(content)
+    if (digest === current.digest) return
+    const nextVersion = current.version + 1
 
     server.sendNotification('textDocument/didChange', {
       textDocument: {
@@ -135,6 +137,7 @@ export class LspServerManager {
       },
       contentChanges: [{ text: content }],
     })
+    server.openDocuments.set(fileUri, { version: nextVersion, digest })
   }
 
   /**
@@ -173,7 +176,7 @@ export class LspServerManager {
       },
     })
 
-    server.openDocumentVersions.delete(fileUri)
+    server.openDocuments.delete(fileUri)
   }
 
   /**
@@ -189,10 +192,10 @@ export class LspServerManager {
 
     const fileUri = pathToFileUri(filePath)
 
-    // Auto-open file if not yet tracked
-    if (!server.openDocumentVersions.has(fileUri)) {
+    // The MCP has no editor change feed. A symbol lookup must see edits made outside this connection.
+    if (method === 'textDocument/documentSymbol' || !server.openDocuments.has(fileUri)) {
       const content = await readFile(filePath, 'utf-8')
-      await this.openFile(filePath, content)
+      await this.changeFile(filePath, content)
     }
 
     return server.sendRequest<R>(method, params)
@@ -245,4 +248,8 @@ export function getDefaultServerConfigs(): LspServerConfig[] {
 
 function pathToFileUri(filePath: string): string {
   return pathToFileURL(filePath).href
+}
+
+function contentDigest(content: string): string {
+  return createHash('sha256').update(content).digest('hex')
 }
