@@ -47,8 +47,8 @@ function fixture(count = 2) {
   vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');vi.spyOn(process, 'getuid').mockReturnValue(0)
   const lstat = fs.lstatSync, fstat = fs.fstatSync
   vi.spyOn(fs, 'lstatSync').mockImplementation(((...args: Parameters<typeof fs.lstatSync>) => {
-    const info = lstat(...args)!
-    return Object.assign(info, { uid: typeof info.uid === 'bigint' ? 0n : 0 })
+    const info = lstat(...args)
+    return info && Object.assign(info, { uid: typeof info.uid === 'bigint' ? 0n : 0 })
   }) as typeof fs.lstatSync)
   vi.spyOn(fs, 'fstatSync').mockImplementation(((...args: Parameters<typeof fs.fstatSync>) => {
     const info = fstat(...args)

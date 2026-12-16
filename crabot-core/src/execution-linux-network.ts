@@ -3,6 +3,7 @@ import path from 'node:path'
 import { endianness } from 'node:os'
 import type { WorkerProcessIdentity } from 'crabot-shared'
 import { ExecutionControlError } from './execution-control-protocol.js'
+import { LinuxExecutionEngineMounts, verifyEngineMountRoots } from './execution-linux-engine-mounts.js'
 
 interface Native {
   inspectProcess(pid: number): WorkerProcessIdentity | null
@@ -25,7 +26,7 @@ function peer(value: WorkerProcessIdentity, owner: string): WorkerProcessIdentit
 function proc(): void {
   if (fs.statfsSync('/proc', { bigint: true }).type !== 0x9fa0n) fail('OBSERVATION_UNAVAILABLE')
 }
-function namespace(pid: number, kind: 'net' | 'mnt'): string {
+function namespace(pid: number, kind: 'net' | 'mnt', inspect?: (id: string) => void): string {
   // Follow only the fixed kernel magic link, then verify the opened namespace FD.
   const fd = fs.openSync('/proc/' + pid + '/ns/' + kind, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK)
   try {
@@ -33,7 +34,9 @@ function namespace(pid: number, kind: 'net' | 'mnt'): string {
     if (!info.isFile() || info.ino <= 0n || fs.statfsSync('/proc/self/fd/' + fd, { bigint: true }).type !== 0x6e736673n) {
       return fail('OBSERVATION_UNAVAILABLE')
     }
-    return info.dev + ':' + info.ino
+    const id = info.dev + ':' + info.ino
+    inspect?.(id)
+    return id
   } finally { fs.closeSync(fd) }
 }
 function read(file: string, max: number): string {
@@ -97,6 +100,21 @@ export function assertExecutionManagementListener(pid: number, port: number): vo
   if (!found.size || ![...sockets(pid)].some(inode => found.has(inode))) fail('SERVER_LISTENER_MISSING')
 }
 
+/** Called only after the fixed unit and the original service identity have been verified. */
+export function assertInstalledEngineMountView(pid: number, isolated: boolean, assertCurrent: () => void): void {
+  if (!positive(pid) || pid === 1 || typeof isolated !== 'boolean') return fail('MOUNT_VIEW')
+  assertCurrent();proc()
+  const host = namespace(1, 'mnt')
+  if (namespace(process.pid, 'mnt') !== host) return fail('MOUNT_VIEW')
+  namespace(pid, 'mnt', mount => {
+    if (isolated !== (mount !== host)) return fail('MOUNT_VIEW')
+    if (isolated) new LinuxExecutionEngineMounts(pid, read('/proc/self/mountinfo', 1048576), read('/proc/' + pid + '/mountinfo', 1048576))
+    assertCurrent()
+    if (namespace(pid, 'mnt') !== mount || namespace(process.pid, 'mnt') !== host || namespace(1, 'mnt') !== host) return fail('MOUNT_VIEW')
+  })
+  assertCurrent()
+}
+
 /** Necessary readback only. Trusted launchers still prove programs, units, budgets and TAP/egress policy. */
 export class LinuxExecutionManagementNetwork {
   private readonly control: WorkerProcessIdentity
@@ -104,9 +122,11 @@ export class LinuxExecutionManagementNetwork {
   private readonly network: string
   private readonly hostNetwork: string
   private readonly mount: string
+  private engineView?: { engine: WorkerProcessIdentity; mount: string }
   private failure: Failure | null = null
 
-  constructor(private readonly native: Native, control: WorkerProcessIdentity, anchor: WorkerProcessIdentity, private readonly assertOwner: () => void) {
+  constructor(private readonly native: Native, control: WorkerProcessIdentity, anchor: WorkerProcessIdentity, private readonly assertOwner: () => void,
+    private readonly currentEngine?: () => WorkerProcessIdentity | null) {
     if (process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0 || typeof assertOwner !== 'function') throw new ExecutionControlError('NOT_READY')
     assertOwner()
     this.control = peer(control, '0');this.anchor = peer(anchor, '0')
@@ -126,18 +146,53 @@ export class LinuxExecutionManagementNetwork {
       for (const p of peers) {
         this.original(p)
         if (namespace(p.pid, 'net') !== this.network) return fail('BACKEND_NAMESPACE')
-        if (namespace(p.pid, 'mnt') !== this.mount) return fail('MOUNT_VIEW')
+        if ((p !== peers[0] || !this.currentEngine) && namespace(p.pid, 'mnt') !== this.mount) return fail('MOUNT_VIEW')
       }
-      const status=processStatus(peers[0].pid)
-      if(status.get('Uid')?.split(/\s+/).join(',')!=='0,0,0,0'||status.get('NoNewPrivs')!=='1'
-        ||['CapEff','CapPrm','CapInh','CapBnd','CapAmb'].some(key=>{
-          const value=status.get(key)
-          return !/^[a-f0-9]{16}$/.test(value??'')||(BigInt('0x'+value)&(1n<<33n))!==0n
-        })||read('/proc/'+peers[0].pid+'/attr/current',1024)!=='unconfined')return fail('BACKEND_PRIVILEGES')
-      assertExecutionManagementListener(peers[1].pid, port)
+      const listener = () => assertExecutionManagementListener(peers[1].pid, port)
+      if (this.currentEngine) this.engineMounts(peers[0], pid => {
+        try { verifyEngineMountRoots(pid) } catch { return fail('MOUNT_VIEW') }
+        listener()
+      })
+      else { this.enginePrivileges(peers[0].pid);listener() }
       for (const p of peers) this.original(p)
+      if (namespace(peers[1].pid, 'mnt') !== this.mount) return fail('MOUNT_VIEW')
       this.foundation()
     })
+  }
+
+  /** Cleanup needs the original engine, independently of server and uplink readiness. */
+  observeEngineMounts(inspect: (pid: number) => void): void {
+    this.assertOwner();this.foundation()
+    const engine = this.currentEngine?.()
+    if (!engine) throw new ExecutionControlError('NOT_READY')
+    this.engineMounts(peer(engine, '0'), inspect)
+    this.foundation();this.assertOwner()
+  }
+
+  private engineMounts(engine: WorkerProcessIdentity, inspect: (pid: number) => void): void {
+    const original = () => {
+      this.original(engine)
+      if (!this.currentEngine || !same(engine, this.currentEngine())) return fail('PROCESS_CHANGED')
+      if (namespace(engine.pid, 'net') !== this.network) return fail('BACKEND_NAMESPACE')
+    }
+    original()
+    namespace(engine.pid, 'mnt', mount => {
+      if (mount === this.mount || this.engineView && (this.engineView.mount !== mount || !same(engine, this.engineView.engine))) return fail('MOUNT_VIEW')
+      this.enginePrivileges(engine.pid)
+      inspect(engine.pid)
+      original()
+      if (namespace(engine.pid, 'mnt') !== mount) return fail('MOUNT_VIEW')
+      this.engineView ??= { engine, mount }
+    })
+  }
+
+  private enginePrivileges(pid: number): void {
+    const status=processStatus(pid)
+    if(status.get('Uid')?.split(/\s+/).join(',')!=='0,0,0,0'||status.get('NoNewPrivs')!=='1'
+      ||['CapEff','CapPrm','CapInh','CapBnd','CapAmb'].some(key=>{
+        const value=status.get(key)
+        return !/^[a-f0-9]{16}$/.test(value??'')||(BigInt('0x'+value)&(1n<<33n))!==0n
+      })||read('/proc/'+pid+'/attr/current',1024)!=='unconfined')return fail('BACKEND_PRIVILEGES')
   }
   verifyUplink(original: WorkerProcessIdentity, uid: number, gid: number): boolean {
     return this.check(() => {

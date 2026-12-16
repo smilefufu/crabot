@@ -17,6 +17,15 @@ test('system mount capability failure identifies the kernel and original retry w
   assert.match(executionInstallDiagnostic(error, root, { conversionPreflight: true }), /重新执行原 system 安装命令/)
 })
 
+test('engine mount view failure names the dedicated service during installation and boot', () => {
+  const error = { install_reason: 'engine_mount_unverified', install_step: 'engine', boot_step: 'engine', message: 'secret-path' }
+  for (const text of [executionInstallDiagnostic(error, '/opt/crabot/releases/' + 'b'.repeat(64)), executionBootDiagnostic(error)]) {
+    assert.match(text, /crabot-execution-engine\.service/)
+    assert.match(text, /PrivateMounts/)
+    assert.doesNotMatch(text, /secret-path/)
+  }
+})
+
 test('boot driver mismatch gives a fixed package repair without exposing the rejected object',()=>{
   const message=executionBootDiagnostic({install_reason:'boot_driver_unverified',message:'private-driver-and-path'})
   assert.match(message,/部署模式不匹配/);assert.match(message,/所选完整发行及其封签/);assert.match(message,/不改用旧永久实例入口/)

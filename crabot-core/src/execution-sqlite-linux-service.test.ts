@@ -95,7 +95,10 @@ function fixture(personal = false, registered = [62001, 62002]) {
   const lstat = fs.lstatSync, fstat = fs.fstatSync
   vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');vi.spyOn(process, 'getuid').mockReturnValue(0)
   const rootOwned = (info: fs.Stats | fs.BigIntStats) => Object.assign(info, { uid: typeof info.uid === 'bigint' ? 0n : 0 })
-  vi.spyOn(fs, 'lstatSync').mockImplementation(((...args: Parameters<typeof fs.lstatSync>) => rootOwned(lstat(...args)!)) as typeof fs.lstatSync)
+  vi.spyOn(fs, 'lstatSync').mockImplementation(((...args: Parameters<typeof fs.lstatSync>) => {
+    const info = lstat(...args)
+    return info && rootOwned(info)
+  }) as typeof fs.lstatSync)
   vi.spyOn(fs, 'fstatSync').mockImplementation(((...args: Parameters<typeof fs.fstatSync>) => rootOwned(fstat(...args))) as typeof fs.fstatSync)
   const peer = { pid: 900, parent: 1, owner: '0', started: 'root-cli', executable: '/usr/bin/root-cli' }, root = { ...peer, pid: process.pid, started: 'control' }
   const configuration = { state, plans: state, boot_id, controls, baselines, capacity: { memory_bytes: 1073741824, pids: 256 }, instance_limits,
@@ -345,7 +348,8 @@ async function personalHistory(blockDirectory = false) {
   })
   const service = await f.open()
   const stop = () => captured.startup!.call({ uid: 0, instance_id: null, peer: f.peer, isCurrent: () => true },
-    { version: 1, generation: 'c0000000-0000-4000-8000-000000000001', id: 1, method: 'stop_core', uid: account.uid })
+    { version: 1, generation: 'c0000000-0000-4000-8000-000000000001', id: 1, method: 'stop_core', uid: account.uid,
+      startup_id: 'c0000000-0000-4000-8000-000000000002' })
   const acknowledge = (runtime_id: string) => captured.dispatch!.call({ uid: account.uid, peer: f.peer,
     owner: { instance_id, runtime_id }, connection_id: 'original', isCurrent: () => true },
     { version: 1, generation: 'c0000000-0000-4000-8000-000000000001', id: 1, method: 'retire_domain', domain_id: domain.domain_id })

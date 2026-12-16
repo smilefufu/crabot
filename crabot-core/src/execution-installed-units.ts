@@ -47,7 +47,8 @@ export function renderLinuxExecutionUnits(root: string, profile: LinuxExecutionI
     const b = p.services[role], network = [executionUnitNames.anchor, executionUnitNames.uplink]
     const dependencies = role === 'anchor' ? '' : 'BindsTo=' + executionUnitNames.anchor + '\nAfter=' + executionUnitNames.anchor + '\n'
     const joinsAnchor = !network.includes(executionUnitNames[role])
-    const namespace = joinsAnchor ? 'PrivateNetwork=yes\nPrivateMounts=no\n' : ''
+    const isolateMounts = role === 'engine' && mode !== 'user'
+    const namespace = joinsAnchor ? 'PrivateNetwork=yes\nPrivateMounts=' + (isolateMounts ? 'yes' : 'no') + '\n' : ''
     const extra = role === 'anchor' ? 'PrivateNetwork=yes\nPrivateMounts=no\nCapabilityBoundingSet=\n'
       : role === 'engine' ? 'CapabilityBoundingSet=~CAP_MAC_ADMIN\n'
         : role === 'uplink' ? 'CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_SYS_CHROOT\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\n' : ''

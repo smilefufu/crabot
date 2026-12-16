@@ -406,6 +406,14 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
       ...a, limits: profile.services[kind], parent: { ...role(parent), ...budgets[parent] }, parent_identity: objects()[parent].identity }, assert))
     const peer = await authorities.get(kind).claim();assert()
     if (!peer || peer.pid !== Number(f.MainPID) || !/^[a-f0-9]{32}$/.test(f.InvocationID)) fail('service_unverified')
+    if (kind === 'engine' && deployment_mode === 'system') {
+      const { assertInstalledEngineMountView } = await import('../../crabot-core/dist/execution-linux-network.js')
+      try {
+        assertInstalledEngineMountView(peer.pid, true, () => {
+          if (!isDeepStrictEqual(peer, authorities.get(kind).current())) fail('service_unverified')
+        })
+      } catch { fail('engine_mount_unverified') }
+    }
     const group = '/sys/fs/cgroup' + f.ControlGroup
     return { ...peer, invocation_id: f.InvocationID, cgroup_inode: stat(group).inode, boot_id: binding.boot_id,
       ...(kind === 'engine' ? engineStorage() : {}) }

@@ -66,6 +66,18 @@ async function fixedUnitFacts(unit) {
   return facts
 }
 
+// The two sealed predecessors differ only in the personal control entry. Never execute a renderer from the other release.
+const sharedMountRenderers = new Set([
+  'ac0656b1403ae9555f9ad17dd7d92e4f2bd686779b4b24871e0a11d262daef7a',
+  '474c3d13ee0bb603a10fa98b095e4a9fbe5e2667ed50fb00342bee371c959190',
+])
+export function originalSystemEngineUnit(unit, sourceDigest, currentDigest) {
+  if (!/^[a-f0-9]{64}$/.test(currentDigest) || unit.split('\n').filter(row => row.startsWith('PrivateMounts=')).join(',') !== 'PrivateMounts=yes') unverified()
+  if (sourceDigest === currentDigest) return unit
+  if (!sharedMountRenderers.has(sourceDigest)) reject('尚未核实原发行的专用引擎模板，无法交接。请保留原单元并核对原安装包。')
+  return unit.replace('\nPrivateMounts=yes\n', '\nPrivateMounts=no\n')
+}
+
 export async function readSystemExecutionUpgradeMaterial(root) {
   const [{ parseLinuxExecutionInstalledProfile }, { renderLinuxExecutionUnits, renderLinuxExecutionBootUnit }] = await Promise.all([
     import('../../crabot-core/dist/execution-installed-profile.js'), import('../../crabot-core/dist/execution-installed-units.js'),
@@ -103,9 +115,11 @@ async function observeControl(material) {
 
 async function observeBackendManagement(material) {
   const { default: native } = await import('./process-identity.cjs')
+  const { assertInstalledEngineMountView } = await import('../../crabot-core/dist/execution-linux-network.js')
   const expected = {
     anchor: { unit: 'crabot-execution-network.service', executable: '/usr/bin/sleep' },
     server: { unit: 'crabot-execution-server.service', executable: material.python },
+    engine: { unit: 'crabot-execution-engine.service', executable: path.join(material.root, '.execution-runtime/bin/dockerd') },
   }
   const readRole = async (kind, { unit, executable }) => {
     const facts = await fixedUnitFacts(unit)
@@ -114,16 +128,23 @@ async function observeBackendManagement(material) {
       || peer.executable !== executable || readBounded(facts.FragmentPath, 32768).toString() !== material.units[kind]) unverified()
     return peer
   }
-  const [anchor, server] = await Promise.all(Object.entries(expected).map(([kind, role]) => readRole(kind, role)))
+  const [anchor, server, engine] = await Promise.all(Object.entries(expected).map(([kind, role]) => readRole(kind, role)))
   const anchorPath = '/proc/' + anchor.pid + '/ns/net', anchorNetwork = fs.readlinkSync(anchorPath)
   const serverPath = '/proc/' + server.pid + '/ns/net'
+  const enginePath = '/proc/' + engine.pid + '/ns/net'
+  const checkEngine = () => {
+    if (!isDeepStrictEqual(engine, native.inspectProcess(engine.pid)) || anchorNetwork !== fs.readlinkSync(enginePath)) unverified()
+  }
   if (anchorNetwork === fs.readlinkSync('/proc/1/ns/net') || anchorNetwork !== fs.readlinkSync(serverPath)) unverified()
+  try { assertInstalledEngineMountView(engine.pid, material.units.engine.includes('\nPrivateMounts=yes\n'), checkEngine) }
+  catch { reject('无法核实 crabot-execution-engine.service 的原挂载视图。请核对原发行的 PrivateMounts 和原进程，再用 sudo crabot system status 查看作业。') }
   try {
     await execute('/usr/bin/nsenter', ['--net=' + anchorPath, '--', material.node,
       path.join(material.root, 'scripts/execution-server-ready.mjs'), String(server.pid), '5000'],
     { env, cwd: '/', timeout: 6000, maxBuffer: 16384 })
   } catch { reject('专用后端没有返回通过鉴权的管理回执。请先核对 crabot-execution-server.service 及原保护状态。') }
   if (!isDeepStrictEqual(anchor, await readRole('anchor', expected.anchor)) || !isDeepStrictEqual(server, await readRole('server', expected.server))
+    || !isDeepStrictEqual(engine, await readRole('engine', expected.engine)) || anchorNetwork !== fs.readlinkSync(enginePath)
     || anchorNetwork !== fs.readlinkSync(anchorPath) || anchorNetwork !== fs.readlinkSync(serverPath)) unverified()
 }
 
@@ -166,6 +187,9 @@ async function loadSystemExecutionUpgradeMaterials(deployment) {
   const sourceRoot = path.join(deployment.install_root, 'releases', deployment.source.id)
   const targetRoot = path.join(deployment.install_root, 'releases', deployment.target.id)
   const [source, target] = await Promise.all([readSystemExecutionUpgradeMaterial(sourceRoot), readSystemExecutionUpgradeMaterial(targetRoot)])
+  const renderer = 'crabot-core/dist/execution-installed-units.js'
+  source.units.engine = originalSystemEngineUnit(source.units.engine, digest(readBounded(path.join(sourceRoot, renderer), 65536)),
+    digest(fs.readFileSync(new URL('../../' + renderer, import.meta.url))))
   if (!isDeepStrictEqual(layout(source.profile), layout(target.profile))) {
     reject('目标发行需要不同的保护资源布局。升级在停机前中止，请核对当前和目标的容量 profile。')
   }

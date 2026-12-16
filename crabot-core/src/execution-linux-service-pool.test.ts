@@ -56,7 +56,7 @@ function fixture(controlCount=1){
   const lstat=fs.lstatSync,fstat=fs.fstatSync
   vi.spyOn(process,'platform','get').mockReturnValue('linux');vi.spyOn(process,'getuid').mockReturnValue(0)
   vi.spyOn(fs,'lstatSync').mockImplementation(((...args:Parameters<typeof fs.lstatSync>)=>{
-    const info=lstat(...args)!;return Object.assign(info,{uid:typeof info.uid==='bigint'?0n:0})
+    const info=lstat(...args);return info&&Object.assign(info,{uid:typeof info.uid==='bigint'?0n:0})
   }) as typeof fs.lstatSync)
   vi.spyOn(fs,'fstatSync').mockImplementation(((...args:Parameters<typeof fs.fstatSync>)=>{
     const info=fstat(...args);return Object.assign(info,{uid:typeof info.uid==='bigint'?0n:0})
@@ -94,9 +94,9 @@ function fixture(controlCount=1){
     poolAccounts:{resolve:accountPlan,prepare:vi.fn(async()=>{}),observe:vi.fn(async()=>true)},
     workCpu:{ready:true,apply:vi.fn()},
     checkPolicy:async()=>({state:'not_ready',reason_codes:['BACKEND_UNAVAILABLE']}),
-    network:{anchor:{...root,pid:1400},backend:()=>null}} as unknown as Parameters<typeof createLinuxExecutionServices>[1]
+    network:{anchor:{...root,pid:1400},engine:()=>null,backend:()=>null}} as unknown as Parameters<typeof createLinuxExecutionServices>[1]
   captured.park.mockImplementation(async (lease,_kind,current?:()=>void)=>{current?.();return {state:'parked',lease_id:lease.lease_id}});captured.fresh.mockResolvedValue(undefined)
-  const rows=(kind:Parameters<ExecutionPlatformState['list']>[0])=>{
+  const rows=<K extends Parameters<ExecutionPlatformState['list']>[0]>(kind:K)=>{
     const store=new ExecutionPlatformState(state,profile,assertOwner,true)
     try{return store.list(kind)}finally{store.close()}
   }
@@ -105,7 +105,7 @@ function fixture(controlCount=1){
     mutateCurrent:(mutate:(store:ExecutionPlatformState)=>void)=>mutate(captured.supervisor.mock.calls.at(-1)![4]),
     open:()=>createLinuxExecutionServices(configuration,dependencies,uuid(3),assertOwner),
     call:(uid:number,method:'get_core'|'start_core'|'stop_core'|'prepare_instance'|'recover_instance'='get_core')=>captured.startup!.call({uid:0,instance_id:null,peer,isCurrent:()=>true},
-      {version:1,id:1,generation:uuid(3),method,uid})}
+      {version:1,id:1,generation:uuid(3),uid,...(method==='stop_core'?{method,startup_id:uuid(97)}:{method})})}
 }
 
 describe.skipIf(process.platform==='win32')('actual Root pool composition with explicit OS/backend seams',()=>{
@@ -199,7 +199,8 @@ describe.skipIf(process.platform==='win32')('actual Root pool composition with e
     const f=fixture(),invocation='e'.repeat(32),pending=new Set([62001])
     f.accounts[0].autostart=true
     const claimAutostart=vi.fn((id:string,uid:number)=>id===invocation&&pending.delete(uid))
-    f.dependencies.poolBoot={autostartTargets:(id:string)=>id===invocation?[...pending]:[],claimAutostart,repairWorkspace:async()=>{}}
+    f.dependencies.poolBoot={autostartTargets:(id:string)=>id===invocation?[...pending]:[],claimAutostart,repairWorkspace:async()=>{},
+      source:vi.fn(),observeStock:vi.fn(),settlementTarget:vi.fn(),completeSettlement:vi.fn()}
     const coordinate=vi.fn(async(targets:()=>number[],current:()=>void,run:(uids:number[])=>Promise<void>)=>{
       current();await run(targets());current()
     })

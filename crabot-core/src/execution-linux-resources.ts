@@ -15,6 +15,8 @@ import { isManagedProviderAddress, managedProviderHosts, MAX_MANAGED_PROVIDER_AD
 import { LinuxExecutionObserver, linuxExecutionDomainLimit, type LinuxExecutionMount } from './execution-linux-observer.js'
 import { controlUuid, ExecutionControlError, profileUsesPrivateWorkerRuntime, profileUsesTaskWorkspace } from './execution-control-protocol.js'
 import { LinuxExecutionSlots } from './execution-linux-slots.js'
+import { LinuxExecutionEngineMounts } from './execution-linux-engine-mounts.js'
+import type { LinuxExecutionManagementNetwork } from './execution-linux-network.js'
 import { LinuxExecutionResourceSupervisor } from './execution-linux-resource-supervisor.js'
 import type { ExecutionResourceAllocator } from './execution-resource-admission.js'
 import type { LinuxExecutionControlBudget } from './execution-managed-core-types.js'
@@ -139,10 +141,11 @@ export class LinuxExecutionResources implements OpenSandboxResources {
   constructor(private readonly installation:FixedLinuxInstallation,private readonly inventory:LinuxExecutionInventory,
     private readonly platform:ExecutionOpenSandboxClient,native:NativeInspector,private readonly slots:LinuxExecutionSlots,
     private readonly supervisor:LinuxExecutionResourceSupervisor,private readonly poolAllocator?:ExecutionResourceAllocator,
-    private readonly poolCpu?:{apply():void}) {
+    private readonly poolCpu?:{apply():void},
+    private readonly engine?:Pick<LinuxExecutionManagementNetwork,'observeEngineMounts'>) {
     this.root();protectedDirectory(installation.runtime_directory)
     if(!slots||!supervisor)throw new ExecutionControlError('NOT_READY')
-    if((slots.poolSlots?.().length??0)>0&&!poolAllocator)throw new ExecutionControlError('NOT_READY')
+    if((slots.poolSlots?.().length??0)>0&&(!poolAllocator||!engine))throw new ExecutionControlError('NOT_READY')
     if(!/^sha256:[a-f0-9]{64}$/.test(installation.image)||!['arm64','amd64'].includes(installation.arch))throw new Error('Unqualified fixed workload image')
     if(Buffer.byteLength(path.join(installation.runtime_directory,'0'.repeat(36),'io/channel/control.sock'))>107)throw new Error('Execution socket directory exceeds Linux address limit')
     this.observer=new LinuxExecutionObserver(platform,native,(record,plan,role)=>this.mounts(record,plan,role),(record,plan)=>this.verifyStorage(record,plan),installation.arch)
@@ -318,8 +321,9 @@ export class LinuxExecutionResources implements OpenSandboxResources {
         fs.mkdirSync(anchor.target, { mode: 0o700 })
         await prepareLinuxExecutionWorkspaceAnchor(anchor, () => current(record), pool.length ? 'system' : 'user')
       }
-      this.verifyStorage(record,plan)
+      if(!this.engine)this.verifyStorage(record,plan)
       await this.assertPreparationIdle(plan)
+      if(this.engine)this.verifyStorage(record,plan)
     }}
   }
 
@@ -373,7 +377,24 @@ export class LinuxExecutionResources implements OpenSandboxResources {
     }
     throw new ExecutionControlError('NOT_READY')
   }
-  async verifyBridgePeer(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan,fd:number):Promise<void> {this.observer.verifyBridgePeer(record,plan,fd)}
+  async verifyBridgePeer(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan,fd:number):Promise<void> {
+    if(this.engine)this.verifyStorage(record,plan)
+    this.observer.verifyBridgePeer(record,plan,fd)
+  }
+
+  private inspectMounts(inspect:(view:LinuxExecutionEngineMounts)=>void, failure:'NOT_READY'|'OUTCOME_UNKNOWN'='OUTCOME_UNKNOWN'):void {
+    if(!this.engine)return
+    try {
+      this.engine.observeEngineMounts(pid=>inspect(new LinuxExecutionEngineMounts(pid,
+        boundedRead('/proc/self/mountinfo'),boundedRead('/proc/'+pid+'/mountinfo'))))
+    } catch { throw new ExecutionControlError(failure) }
+  }
+
+  assertDomainRemoved(record:ExecutionDomainRecord):void {
+    if(!this.engine)return
+    const directory=this.directory(record)
+    this.inspectMounts(view=>view.removed(directory))
+  }
 
   async dispose(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<void> {
     this.root()
@@ -385,14 +406,16 @@ export class LinuxExecutionResources implements OpenSandboxResources {
   }
   private async disposeTemporaryVolumes(record:ExecutionDomainRecord,plan:OpenSandboxExecutionPlan):Promise<void> {
     const directory=this.directory(record)
-    if(!fs.existsSync(directory))return
+    if(!present(directory))return this.assertDomainRemoved(record)
     protectedDirectory(directory)
     const anchors = [this.workerRuntimeBinding(record, plan), this.taskWorkspaceBinding(record, plan)]
     for (const anchor of anchors) {
       if (!anchor || !present(anchor.target)) continue
       if (observeLinuxExecutionTaskWorkspaceForCleanup(anchor.target, anchor.binding)) {
+        this.inspectMounts(view=>view.workspace(anchor.target))
         await preparationCommand(this.preparationScope(record), '/usr/bin/umount', ['--', anchor.target])
       }
+      this.inspectMounts(view=>view.unmounted(anchor.target))
       fs.rmdirSync(anchor.target)
     }
     for(const [name,bytes,inodes] of [['runtime',this.runtimeBytes(plan),2048],['io',1048576,128]] as const) {
@@ -401,12 +424,16 @@ export class LinuxExecutionResources implements OpenSandboxResources {
       protectedDirectory(target)
       if(mountFact(target)) {
         boundedVolume(target,bytes,inodes)
+        this.inspectMounts(view=>view.volume(target,bytes,inodes,name==='io'))
         const scope=this.preparationScope(record)
         await preparationCommand(scope,'/usr/bin/umount',['--',target])
       }
+      this.inspectMounts(view=>view.unmounted(target))
       fs.rmdirSync(target)
     }
+    this.inspectMounts(view=>view.unmounted(directory))
     fs.rmdirSync(directory)
+    this.assertDomainRemoved(record)
     // The fixed slot remains charged while its task units are retired and C is sealed.
   }
 
@@ -415,6 +442,7 @@ export class LinuxExecutionResources implements OpenSandboxResources {
     const slot=this.originalSlot(record,plan),scope=this.preparationScope(record)
     if(!record.stop_requested||!['stopping','unknown','stopped'].includes(record.state)||scope.pending!==0||scope.uncertain
       ||present(this.directory(record)))throw new ExecutionControlError('OUTCOME_UNKNOWN')
+    this.assertDomainRemoved(record)
     const previous=await this.supervisor.reconcile(record)
     if(!previous&&slot.lease!.state==='unknown')throw new ExecutionControlError('OUTCOME_UNKNOWN')
     if(previous)scope.unstarted=false
@@ -423,6 +451,7 @@ export class LinuxExecutionResources implements OpenSandboxResources {
     this.slots.reclaim(record,slot.lease!.lease_id)
     if(!actual.resource_floor){await this.supervisor.run(record,'reclaim');scope.unstarted=false}
     const evidence=await this.stoppedEvidence(record)
+    this.assertDomainRemoved(record)
     if(evidence.resource_floor)this.slots.seal(record,evidence.resource_floor)
     return evidence
   }
@@ -441,6 +470,7 @@ export class LinuxExecutionResources implements OpenSandboxResources {
     const slot=this.slots.lookup(record)
     if(!slot)return
     this.originalSlot(record,plan)
+    this.assertDomainRemoved(record)
     if(!this.roles(plan).every(role=>this.unitCollected(role)&&!present(path.dirname(executionShutdownDropIn(role.parent)))))
       throw new ExecutionControlError('OUTCOME_UNKNOWN')
     await this.supervisor.reconcile(record)
@@ -454,6 +484,7 @@ export class LinuxExecutionResources implements OpenSandboxResources {
       }
       actual=await this.waitForReusableFloor(record)
     }
+    this.assertDomainRemoved(record)
     if(slot.lease!.state==='unknown')this.slots.reclaim(record,slot.lease!.lease_id)
     this.slots.seal(record,actual.floor)
     if(!actual.reusable)throw new ExecutionControlError('OUTCOME_UNKNOWN')
@@ -472,6 +503,7 @@ export class LinuxExecutionResources implements OpenSandboxResources {
       if(record.state!=='stopped'||this.slots.persistenceBlocked||this.supervisor.persistenceBlocked||this.slots.lookup(record)
         ||scope&&(scope.pending!==0||scope.uncertain)||present(this.directory(record))
         ||roles.some(role=>!this.unitCollected(role)||present(path.dirname(executionShutdownDropIn(role.parent)))))throw new ExecutionControlError('OUTCOME_UNKNOWN')
+      this.assertDomainRemoved(record)
     }
     current()
     await this.supervisor.assertRetired(record)
@@ -782,6 +814,7 @@ export class LinuxExecutionResources implements OpenSandboxResources {
         || createHash('sha256').update(hosts).digest('hex') !== provider.sha256) throw new ExecutionControlError('NOT_READY')
     }
     boundedVolume(path.join(directory,'runtime'),this.runtimeBytes(plan),2048)
+    this.inspectMounts(view=>view.active(directory,this.mounts(record,plan,'work'),account.uid,account.gid,this.runtimeBytes(plan)),'NOT_READY')
   }
   private runtimeBytes(plan:OpenSandboxExecutionPlan):number {
     // The fixed per-domain runtime volume cannot exceed its already committed auxiliary budget.

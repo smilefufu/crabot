@@ -105,6 +105,7 @@ interface Dependencies {
     check: ExecutionSettingCheck, assertCurrent: () => void): Promise<VerifiedUserSandboxSetting>
   network: {
     anchor: WorkerProcessIdentity
+    engine?(): WorkerProcessIdentity | null
     backend(): { engine: WorkerProcessIdentity; server: WorkerProcessIdentity; uplink: WorkerProcessIdentity; uid: number; gid: number } | null
   }
   qualifyControl(): Promise<boolean>
@@ -172,10 +173,10 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
     || ['source','observeStock','settlementTarget','completeSettlement'].some(key=>typeof d.poolBoot![key as keyof typeof d.poolBoot] !== 'function'))) throw new ExecutionControlError('NOT_READY')
   if (c.slot_pool && (typeof d.poolAccounts!.resolve !== 'function' || typeof d.poolAccounts!.prepare !== 'function'
     || typeof d.poolAccounts!.observe !== 'function')) throw new ExecutionControlError('NOT_READY')
-  if (!d.network || typeof d.network.backend !== 'function') throw new ExecutionControlError('NOT_READY')
+  if (!d.network || typeof d.network.backend !== 'function' || c.slot_pool && typeof d.network.engine !== 'function') throw new ExecutionControlError('NOT_READY')
   const control = d.native.inspectProcess(process.pid)
   if (!control) throw new ExecutionControlError('NOT_READY')
-  const network = new LinuxExecutionManagementNetwork(d.native, control, d.network.anchor, assertOwner)
+  const network = new LinuxExecutionManagementNetwork(d.native, control, d.network.anchor, assertOwner, c.slot_pool ? d.network.engine : undefined)
   const assertControlProtection = () => {
     assertOwner()
     if (network.verifyControl() !== true) throw Object.assign(new ExecutionControlError('NOT_READY'), {
@@ -363,7 +364,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
     const resources = new LinuxExecutionResources(c.resources.installation, {
       account: resourceAccount,
       profile: id => c.resources.inventory.profile(id),
-    }, platform, d.native, slots, supervisor, workPool, workCpu ? { apply: balanceWorkCpu } : undefined)
+    }, platform, d.native, slots, supervisor, workPool, workCpu ? { apply: balanceWorkCpu } : undefined, c.slot_pool ? network : undefined)
     const captureServer = (): OpenSandboxCreationBinding => {
       const roles = d.network.backend()
       assertOwner()
@@ -586,8 +587,13 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
         if (retired && launchers.get(source.uid) === retired) launchers.delete(source.uid)
       }
     }
+    const assertPoolMountsRemoved = (source: ExecutionPoolInstancePriorBootSource) => {
+      // Original boot exit is proven separately. A new engine's empty view alone never settles old work.
+      for (const { source: row } of source.slots) if (row.domain) resources.assertDomainRemoved(row.domain)
+    }
     const stagePoolSettlement = (source: ExecutionPoolInstancePriorBootSource, proof: ExecutionPoolInstancePriorBootSettlement) => {
       if (!(domains instanceof SqliteExecutionDomainRegistry)) throw new ExecutionControlError('NOT_READY')
+      assertPoolMountsRemoved(source)
       const publish = slots.stagePoolPriorBootSettlement(source, domains.stagePoolPriorBootSettlement(source, proof))
       return () => { publish();retirePoolControl(source) }
     }
@@ -613,6 +619,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
           assertControlProtection();return ready
         }, inventory: () => d.poolPriorBootRecovery!.inventory(), stage: stagePoolSettlement,
         publishCompleted: (source, proof) => {
+          assertPoolMountsRemoved(source)
           const snapshot = ledger.snapshot(), leases = new Set(source.slots.flatMap(row=>row.source.lease ? [row.source.lease.lease_id] : []))
           const commitments = new Set(source.slots.flatMap(row=>row.source.commitment ? [row.source.commitment.commitment_id] : []))
           if (snapshot.leases.some(row=>leases.has(row.lease_id)) || snapshot.commitments.some(row=>commitments.has(row.commitment_id))) {

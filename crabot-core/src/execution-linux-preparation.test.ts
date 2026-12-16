@@ -96,7 +96,8 @@ function fixture(resolveProvider?: LinuxExecutionProviderResolver, pooled = fals
     account: () => pooled?account:{...account,parent:{parent:'crabot-a.slice',cgroup_path:group,memory_bytes:16*memory,pids:64,nano_cpus:1000000000}},
     profile: id => acceptsProfile(id) ? { work: { memory_bytes: memory, pids: 16, nano_cpus: 250000000 }, auxiliary: { memory_bytes: memory, pids: 16, nano_cpus: 250000000 },
       disk_bytes: memory, runtime_bytes: memory } : undefined,
-  }, {} as ExecutionOpenSandboxClient, { inspectPeer: () => null, inspectProcess: () => null },slots,supervisor,pooled?allocator:undefined,poolCpu)
+  }, {} as ExecutionOpenSandboxClient, { inspectPeer: () => null, inspectProcess: () => null },slots,supervisor,pooled?allocator:undefined,poolCpu,
+    pooled ? { observeEngineMounts: () => { throw Error('unexpected engine mount inspection before preparation') } } : undefined)
   const context: ExecutionControlContext = { uid: 62001, peer: { pid: 10, parent: 1, owner: '62001', started: 'boot:start', executable: '/opt/node' },
     owner: { instance_id: 'a', runtime_id: 'one' }, connection_id: 'one', isCurrent: () => true }
   const request: ExecutionControlCreateRequest = { version: 1, id: 1, generation: 'a0000000-0000-4000-8000-000000000001',

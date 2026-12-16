@@ -2,14 +2,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import fs from 'node:fs'
 import { endianness } from 'node:os'
 import type { WorkerProcessIdentity } from 'crabot-shared'
-import { LinuxExecutionManagementNetwork } from './execution-linux-network.js'
+import { LinuxExecutionManagementNetwork, assertInstalledEngineMountView } from './execution-linux-network.js'
 
 vi.mock('node:os', () => ({ endianness: vi.fn(() => 'LE') }))
 afterEach(() => { vi.restoreAllMocks() })
 const header = 'sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n'
 const row = (address = '0100007F', state = '0A', inode = '900', port = 18011) => '0: ' + address + ':' + port.toString(16).toUpperCase().padStart(4, '0')
   + ' ' + '0'.repeat(address.length) + ':0000 ' + state + ' 00000000:00000000 00:00000000 00000000 0 0 ' + inode + ' 1\n'
-function fixture() {
+function fixture(system = false) {
   vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');vi.spyOn(process, 'getuid').mockReturnValue(0);vi.spyOn(process, 'geteuid').mockReturnValue(0)
   vi.mocked(endianness).mockReturnValue('LE')
   const make = (pid: number, owner = '0'): WorkerProcessIdentity => ({ pid, parent: 1, owner, started: 'original-' + pid, executable: '/fixed/program-' + pid })
@@ -57,12 +57,77 @@ function fixture() {
     return { readSync: () => index < entries.length ? { name: entries[index++] } : null, closeSync: () => { closedDirectories++ } } as fs.Dir
   })
   vi.spyOn(fs, 'readlinkSync').mockImplementation(file => links.get(String(file).split('/').pop()!)!)
-  const network = new LinuxExecutionManagementNetwork(native, control, anchor, assertOwner)
-  return { network, control, anchor, engine, server, uplink, peers, namespaces, files, links, args, status, engineStatus, native, assertOwner, descriptors,
+  const currentEngine = vi.fn((): WorkerProcessIdentity | null => ({ ...engine }))
+  if (system) vi.spyOn(fs, 'lstatSync').mockReturnValue({
+    isDirectory: () => true, uid: 0n, gid: 0n, mode: 0o40755n, dev: 1n, ino: 99n,
+  } as any)
+  const network = new LinuxExecutionManagementNetwork(native, control, anchor, assertOwner, system ? currentEngine : undefined)
+  return { network, control, anchor, engine, server, uplink, peers, namespaces, files, links, args, status, engineStatus, native, assertOwner, descriptors, currentEngine,
     closedDirectories: () => closedDirectories, badProc: () => { procMagic = 1n }, badNs: () => { namespaceMagic = 1n } }
 }
 
 describe('Root management network observations', () => {
+  it('checks each generation against its own view and rechecks the original service while pinned', () => {
+    const f = fixture(true), pid = f.engine.pid
+    const current = vi.fn()
+    assertInstalledEngineMountView(pid, false, current)
+    expect(() => assertInstalledEngineMountView(pid, true, current)).toThrow()
+    f.namespaces.set(pid + '/mnt', { dev: 4n, ino: 99n })
+    expect(() => assertInstalledEngineMountView(pid, false, current)).toThrow()
+    const base = '11 2 8:1 / / rw shared:1 - ext4 /dev/root rw'
+    f.files.set('/proc/self/mountinfo', base)
+    f.files.set('/proc/' + pid + '/mountinfo', base.replace('shared:1', 'shared:8 master:1'))
+    assertInstalledEngineMountView(pid, true, current)
+    expect(current).toHaveBeenCalled()
+    expect(() => assertInstalledEngineMountView(pid, true, () => {
+      if ([...f.descriptors.values()].some(d => d.ns?.ino === 99n)) f.namespaces.set(pid + '/mnt', { dev: 4n, ino: 100n })
+    })).toThrow()
+    expect(f.descriptors.size).toBe(0)
+  })
+  it('requires a separate system engine mount view while keeping the server in the original host view', () => {
+    const f = fixture(true)
+    expect(f.network.verifyBackend(f.engine, f.server, 18011)).toBe(false)
+    expect(f.network.lastFailure).toBe('MOUNT_VIEW')
+    f.namespaces.set(f.engine.pid + '/mnt', { dev: 4n, ino: 99n })
+    expect(f.network.verifyBackend(f.engine, f.server, 18011)).toBe(true)
+    f.namespaces.set(f.server.pid + '/mnt', { dev: 4n, ino: 99n })
+    expect(f.network.verifyBackend(f.engine, f.server, 18011)).toBe(false)
+    f.namespaces.set(f.server.pid + '/mnt', { dev: 4n, ino: 20n })
+    f.namespaces.set(f.engine.pid + '/mnt', { dev: 4n, ino: 98n })
+    expect(f.network.verifyBackend(f.engine, f.server, 18011)).toBe(false)
+    expect(f.network.verifyControl()).toBe(true)
+    expect(f.descriptors.size).toBe(0)
+  })
+  it.each(['process', 'mount', 'authority', 'read'] as const)('pins the original view and rejects changed %s during a storage check', fault => {
+    const f = fixture(true)
+    f.namespaces.set(f.engine.pid + '/mnt', { dev: 4n, ino: 99n })
+    expect(f.network.verifyBackend(f.engine, f.server, 18011)).toBe(true)
+    let checked = false
+    expect(() => f.network.observeEngineMounts(pid => {
+      checked = pid === f.engine.pid && [...f.descriptors.values()].some(d => d.ns?.ino === 99n)
+      if (fault === 'mount') f.namespaces.set(pid + '/mnt', { dev: 4n, ino: 98n })
+      if (fault === 'process') f.peers.get(pid)!.started = 'replacement'
+      if (fault === 'authority') f.currentEngine.mockReturnValue(null)
+      if (fault === 'read') throw Error('incomplete view')
+    })).toThrow()
+    expect(checked).toBe(true)
+    expect(f.descriptors.size).toBe(0)
+  })
+  it('does not use caller-supplied engine identity or allow personal mode to use this inspection', () => {
+    const f = fixture(true), read = vi.fn()
+    f.namespaces.set(f.engine.pid + '/mnt', { dev: 4n, ino: 99n })
+    f.currentEngine.mockReturnValue(null)
+    expect(f.network.verifyBackend(f.engine, f.server, 18011)).toBe(false)
+    expect(() => f.network.observeEngineMounts(read)).toThrow()
+    expect(read).not.toHaveBeenCalled()
+    expect(f.descriptors.size).toBe(0)
+  })
+  it('leaves the host engine mount contract unchanged in user mode', () => {
+    const f = fixture()
+    expect(() => f.network.observeEngineMounts(vi.fn())).toThrow()
+    f.namespaces.set(f.engine.pid + '/mnt', { dev: 4n, ino: 99n })
+    expect(f.network.verifyBackend(f.engine, f.server, 18011)).toBe(false)
+  })
   it('requires Linux Root and the current original process before observation', () => {
     const f = fixture();vi.spyOn(process, 'getuid').mockReturnValue(62001)
     expect(() => new LinuxExecutionManagementNetwork(f.native, f.control, f.anchor, f.assertOwner)).toThrow('NOT_READY')

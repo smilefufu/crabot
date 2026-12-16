@@ -35,6 +35,7 @@ const reasons = {
   account_conflict: '专用账号或组已存在但没有原准备事实。请核实来源，不借用现有账号。',
   systemd_cgroup_unavailable: 'systemd 或统一 cgroup v2 不可用，当前机器不能运行 system mode。',
   workspace_mount_unavailable: '工作区无法带安全限制接入。请核对 Linux 内核的 open_tree、mount_setattr、move_mount 和服务挂载权限，修复后重试。',
+  engine_mount_unverified: '请核对 crabot-execution-engine.service 的原进程、PrivateMounts 和工作目录。请用匹配发行修复，不要手改服务或挂载。',
   fixed_profile_unavailable: '当前完整发行缺少或无法读取 execution-profile.json。请使用附带匹配执行容量 profile 的完整 system 发行修复。',
   fixed_images_unavailable: '当前发行的 .execution-images 固定镜像材料缺失或不可读。请用匹配完整安装包修复，不在运行时拉取其它镜像。',
   fixed_profile_invalid: '当前 execution-profile.json 的格式或预算覆盖不合要求，请使用匹配的完整发行修复。',
@@ -92,6 +93,7 @@ const bootRepairs = {
   instances: '检查原实例登记、工作区、开通收据及未收口工作，保留原额度。',
 }
 const bootReasons = {
+  engine_mount_unverified: reasons.engine_mount_unverified,
   boot_driver_unverified: '当前发行的开机恢复入口与已核验的部署模式不匹配。请管理员核对所选完整发行及其封签；system 必须使用同包资源池恢复入口，保留原账，不改用旧永久实例入口绕过。',
   server_management_unavailable: serverManagementRepair,
   boot_source_unverified: '有限共享恢复的原实例来源尚未通过核验。请检查 root 私有 boot-instances.json 与上次完整开机的操作 ID，以及 execution-state.sqlite 内原 Core 已空闲、原工作域已停止、承诺和租约已清零、旧辅助派发已退休；保留原账，不手动删除记录。',

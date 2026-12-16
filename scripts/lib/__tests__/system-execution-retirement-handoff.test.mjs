@@ -1,7 +1,22 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import { assertExecutionRetirementHandoff } from '../system-execution-upgrade.mjs'
+import { assertExecutionRetirementHandoff, originalSystemEngineUnit } from '../system-execution-upgrade.mjs'
+
+const current = 'a'.repeat(64)
+const engine = '[Unit]\nJoinsNamespaceOf=crabot-execution-network.service\n[Service]\nPrivateNetwork=yes\nPrivateMounts=yes\nNoNewPrivileges=yes\n'
+test('source handoff selects only the exact sealed renderer and cannot relax the target', () => {
+  assert.equal(originalSystemEngineUnit(engine, current, current), engine)
+  for (const legacy of ['ac0656b1403ae9555f9ad17dd7d92e4f2bd686779b4b24871e0a11d262daef7a',
+    '474c3d13ee0bb603a10fa98b095e4a9fbe5e2667ed50fb00342bee371c959190']) {
+    assert.equal(originalSystemEngineUnit(engine, legacy, current), engine.replace('PrivateMounts=yes', 'PrivateMounts=no'))
+    for (const changed of [engine.replace('PrivateMounts=yes','PrivateMounts=no'), engine + 'PrivateMounts=yes\n', engine + 'PrivateMounts=no\n']) {
+      assert.throws(() => originalSystemEngineUnit(changed, legacy, current), /交接/)
+    }
+  }
+  assert.throws(() => originalSystemEngineUnit(engine, 'c'.repeat(64), current), /交接/)
+  assert.throws(() => originalSystemEngineUnit(engine, '', ''), /交接/)
+})
 
 const root='/opt/crabot/releases/original',directory='/var/lib/crabot-execution/domain-gc'
 const module=root+'/crabot-core/dist/execution-domain-metadata-owner.js'

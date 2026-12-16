@@ -18,7 +18,7 @@ afterEach(()=>{vi.restoreAllMocks();vi.useRealTimers()})
 const shutdownText = '[Unit]\nDefaultDependencies=no\n'
 const shutdownPath = (unit: string) => '/run/systemd/system/' + unit + '.d/00-crabot-shutdown.conf'
 
-function fixture() {
+function fixture(observeEngineMounts?: (inspect: (pid: number) => void) => void) {
   vi.spyOn(process,'platform','get').mockReturnValue('linux');vi.spyOn(process,'getuid').mockReturnValue(0)
   const record:ExecutionDomainRecord={domain_id:'70000000-0000-4000-8000-000000000001',owner:{instance_id:'a',runtime_id:'one'},
     execution_id:'work',commitment_id:'commit',sandbox_id:null,state:'stopping',stop_requested:true}
@@ -113,11 +113,25 @@ function fixture() {
   const supervisor={reconcile:vi.fn(async()=>floor?{state:'sealed'}:{state:'active'}),run:reclaimNative,
     verifyActive:vi.fn(async()=>{}),verifyStopped:vi.fn(async()=>({floor,reusable})),verifyFloor:vi.fn(async()=>{if(!floor)throw new Error('missing floor');return {floor,reusable}})} as unknown as LinuxExecutionResourceSupervisor
   const resources=new LinuxExecutionResources({runtime_directory:'/run/cqresources',image:'sha256:'+'1'.repeat(64),arch:'arm64'},
-    {account:()=>undefined,profile:()=>undefined},{} as ExecutionOpenSandboxClient,{inspectPeer:()=>null,inspectProcess:()=>null},slots,supervisor)
+    {account:()=>undefined,profile:()=>undefined},{} as ExecutionOpenSandboxClient,{inspectPeer:()=>null,inspectProcess:()=>null},slots,supervisor,undefined,undefined,
+    observeEngineMounts && { observeEngineMounts })
   return {record,plan,roles,nodes,files,facts,commands,stopped,resources,collect,prepareConfig,fragment,directory,slot,reclaim,seal,complete,reclaimNative,supervisor,
     reuse:(value:boolean)=>{reusable=value},
     keep:()=>{keepFragment=true},failStop:()=>{stopFailure=true},alterOutput:(change:(output:string)=>string)=>{showOutput=change}}
 }
+
+it('does not return a slot on host absence alone when the original engine is unverified', async () => {
+  const observe = vi.fn(() => { throw new Error('unverified original engine') }), f = fixture(observe)
+  await expect(f.resources.dispose(f.record,f.plan)).rejects.toHaveProperty('code','OUTCOME_UNKNOWN')
+  await expect(f.resources.reclaim(f.record,f.plan)).rejects.toHaveProperty('code','OUTCOME_UNKNOWN')
+  f.record.state = 'stopped'
+  await expect(f.resources.retire(f.record,f.plan)).rejects.toHaveProperty('code','OUTCOME_UNKNOWN')
+  expect(observe).toHaveBeenCalledTimes(3)
+  expect(f.reclaim).not.toHaveBeenCalled()
+  expect(f.reclaimNative).not.toHaveBeenCalled()
+  expect(f.seal).not.toHaveBeenCalled()
+  expect(f.complete).not.toHaveBeenCalled()
+})
 
 describe('the original worker runtime mount', () => {
   function original() {

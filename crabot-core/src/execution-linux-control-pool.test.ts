@@ -25,7 +25,10 @@ function fixture() {
   directories.push(directory); fs.chmodSync(directory, 0o700)
   const lstat = fs.lstatSync, fstat = fs.fstatSync
   vi.spyOn(process, 'platform', 'get').mockReturnValue('linux'); vi.spyOn(process, 'getuid').mockReturnValue(0)
-  vi.spyOn(fs, 'lstatSync').mockImplementation(((...args: Parameters<typeof fs.lstatSync>) => Object.assign(lstat(...args)!, { uid: 0 })) as typeof fs.lstatSync)
+  vi.spyOn(fs, 'lstatSync').mockImplementation(((...args: Parameters<typeof fs.lstatSync>) => {
+    const info = lstat(...args)
+    return info && Object.assign(info, { uid: 0 })
+  }) as typeof fs.lstatSync)
   vi.spyOn(fs, 'fstatSync').mockImplementation(((...args: Parameters<typeof fs.fstatSync>) => Object.assign(fstat(...args), { uid: 0 })) as typeof fs.fstatSync)
   const profile = { database_bytes: 1048576, journal_bytes: 2097152, record_bytes: 8192, records: 100,
     transaction_bytes: 65536, transaction_records: 20, cache_bytes: 8192, busy_ms: 20 }
@@ -53,7 +56,7 @@ function fixture() {
     assertWorkSettled: vi.fn((id: string) => { if (work.has(id)) throw new Error('original work not settled') }),
     supervisor: {
       runControlPool: vi.fn(async lease => {
-        trace.push('park'); expect(ledger.snapshot().leases.find(l => l.lease_id === lease.lease_id)?.state).toBe('unknown')
+        trace.push('park'); expect(ledger.snapshot().leases.find(l => l.lease_id === lease.lease_id)).toMatchObject({ kind: 'control', state: 'unknown' })
         return { version: 1 as const, operation_id: uuid(80), baseline_id: lease.baseline_id, lease_id: lease.lease_id,
           helper_invocation_id: 'b'.repeat(32), state: 'parked' as 'parked' | 'unknown' | 'reclaiming', memory_current_bytes: 0 }
       }),
@@ -68,7 +71,7 @@ function fixture() {
       (before, after) => stageExecutionControlPoolCore(store, slots.find(s => s.baseline.baseline_id === (after || before)!.baseline_id)!, '/opt/crabot/node', before, after))
     return new LinuxExecutionControlPool(slots, '/opt/crabot/node', store, ledger, dependencies)
   }
-  const pool = open(), lease = (uid = 62001) => ledger.snapshot().leases.find(row => row.kind === 'control' && row.uid === uid)!
+  const pool = open(), lease = (uid = 62001) => ledger.snapshot().leases.filter(row => row.kind === 'control').find(row => row.uid === uid)!
   return { pool, open, accounts, slots, limits, instance, lease, work, dependencies, trace,
     get store() { return store }, get ledger() { return ledger } }
 }
