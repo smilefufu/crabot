@@ -45,5 +45,5 @@ export function intakeSendFailure(error: { status?: number; body?: unknown }): s
   const code = error.body.code
   if (error.status === 429 && code === 'ADMIN_CHAT_INTAKE_FULL') return '本人的等待队列已满。草稿已保留，等队列有空位后可再提交。'
   if (error.status === 413 && code === 'ADMIN_CHAT_INTAKE_TOO_LARGE') return '这条文字过长，未能排队。草稿已保留，请缩短后再提交。'
-  if (error.status === 503 && code === 'ADMIN_CHAT_INTAKE_UNAVAILABLE') return '后台暂时无法核实这条消息是否已保存。草稿已保留，请刷新查看原消息状态。'
+  if (error.status === 503 && code === 'ADMIN_CHAT_INTAKE_UNAVAILABLE') return '后台暂时无法核实这条消息是否已保存。请保持本页打开，稍后原样点「发送」，系统会核对同一条消息。'
 }
