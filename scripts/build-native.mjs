@@ -96,16 +96,5 @@ if (process.platform === 'win32') {
 await fs.rm(headerDirectory, { recursive: true })
 await runBounded(process.execPath, [join(root, 'scripts/lib/native-probe.cjs'), output], { timeout: 30000 })
 nativeBuild.writeNativeReceipt(root, output, signature)
-if (process.platform === 'darwin') {
-  const vm = join(output, 'crabot-user-sandbox-vm')
-  await fs.rm(join(output, 'macos-user-vm-build.json'), { force: true })
-  const vmSignature = nativeBuild.macUserSandboxVmSignature(root, signature)
-  await runBounded('xcrun', ['clang', '-fobjc-arc', '-fblocks', '-O2', '-mmacosx-version-min=14.0',
-    join(root, 'crabot-native/src/macos-user-sandbox-vm.m'), '-o', vm, '-framework', 'Foundation', '-framework', 'Virtualization'])
-  await runBounded('codesign', ['--force', '--sign', '-', '--options', 'runtime', '--identifier', 'org.crabot.user-sandbox-vm',
-    '--entitlements', join(root, 'crabot-native/src/macos-user-sandbox-vm.entitlements.plist'), vm])
-  await runBounded(vm, ['--probe'], { timeout: 10000, maxBuffer: 8192 })
-  nativeBuild.writeMacUserSandboxVmReceipt(root, output, signature, vmSignature)
-}
 if (!args.length) developmentState.commit() // Bootstrap output is not a standard build receipt.
 console.log('Native process identity helper built: ' + process.platform + '-' + process.arch)

@@ -36,25 +36,30 @@ macTest('native packaging only copies the receipt set, excluding stale media and
   await fs.symlink('observer.log', path.join(source, 'old-alias'))
   await run()
   const dir = build.standardDirectory(output)
-  const files = [...build.nativeFiles(), vm, 'native-build.json', 'macos-user-vm-build.json']
+  const files = [...build.nativeFiles(), 'native-build.json']
   assert.deepEqual((await fs.readdir(dir)).sort(), files.sort())
   for (const name of files) assert.deepEqual(await fs.readFile(path.join(dir, name)), await fs.readFile(path.join(source, name)))
   assert.equal(await fs.readFile(path.join(source, 'disk.raw'), 'utf8'), 'stale')
 })
 
-for (const fault of ['stale-source', 'base-binary', 'node-version', 'vm-binary', 'vm-receipt', 'hardlink', 'symlink', 'collision']) {
+macTest('a normal Darwin release can be packaged without building or running a VM helper', async t => {
+  const { run, source } = await fixture(t)
+  await fs.unlink(path.join(source, vm))
+  await fs.unlink(path.join(source, 'macos-user-vm-build.json'))
+  await run()
+})
+
+for (const fault of ['stale-source', 'base-binary', 'node-version', 'hardlink', 'symlink', 'collision']) {
   macTest('refuses a Mac native build with ' + fault, async t => {
     const { output, source, root, run } = await fixture(t)
-    const program = path.join(source, vm)
-    if (fault === 'stale-source') await fs.appendFile(path.join(root, 'crabot-native/src/macos-user-sandbox-vm.m'), ' ')
+    const program = path.join(source, 'crabot-user-sandbox-owner')
+    if (fault === 'stale-source') await fs.appendFile(path.join(root, 'crabot-native/src/macos-user-sandbox-owner.m'), ' ')
     if (fault === 'base-binary') await fs.appendFile(path.join(source, 'crabot'), '!')
     if (fault === 'node-version') {
       const file = path.join(source, 'native-build.json')
       const receipt = JSON.parse(await fs.readFile(file))
       await fs.writeFile(file, JSON.stringify({ ...receipt, node: 'v0.0.1' }))
     }
-    if (fault === 'vm-binary') await fs.appendFile(program, '!')
-    if (fault === 'vm-receipt') await fs.unlink(path.join(source, 'macos-user-vm-build.json'))
     if (fault === 'hardlink') await fs.link(program, path.join(root, 'alias'))
     if (fault === 'symlink') {
       await fs.rename(program, program + '.kept')

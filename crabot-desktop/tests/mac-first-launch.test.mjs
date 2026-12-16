@@ -6,7 +6,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import vm from 'node:vm'
 import binding from '../../scripts/lib/mac-app-binding.cjs'
-import { cliLockToken } from '../../scripts/lib/cli-lock.mjs'
 const require = createRequire(import.meta.url), ts = require('typescript')
 const source = readFileSync(new URL('../src/mac-first-launch.ts', import.meta.url), 'utf8')
 const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } }).outputText
@@ -41,39 +40,29 @@ test('default first launch creates only external data and reopen uses the same d
   const f = fixture(t)
   const warning = t.mock.method(console, 'warn', () => {})
   const selected = await exports.prepareMacAppData(f.options)
-  assert.equal(warning.mock.callCount(), 1)
-  const [message] = warning.mock.calls[0].arguments
-  assert.match(message, /CRABOT_MAC_VM_INITIALIZATION/)
-  assert.match(message, /管理后台「执行保护」.*核实原准备记录.*原安装入口继续/)
-  assert.match(message, /错误码.*原数据目录的位置.*支持人员/)
+  assert.equal(warning.mock.callCount(), 0)
   assert.equal(selected, join(f.home, 'Library/Application Support/Crabot/data'))
   assert.equal(existsSync(join(selected, 'desktop-managed.json')), true)
   assert.equal(existsSync(join(selected, 'Contents')), false)
   const count = f.messages.length
   assert.equal(await exports.prepareMacAppData(f.options), selected)
   assert.equal(f.messages.length, count)
-  assert.equal(warning.mock.callCount(), 1)
+  assert.equal(warning.mock.callCount(), 0)
   assert.equal(binding.readMacAppBinding({ home: f.home }).app_path, f.appPath)
   assert.deepEqual(f.selected, [selected, selected])
 })
-test('enrolls under the original App data lock and resumes only its pending operation on reopen', mac, async t => {
-  const f = fixture(t), originalLoad = f.options.load, attempts = []
-  let pending = true
-  f.options.load = async name => name === 'macos-vm-installation.mjs' ? {
-    freshMacVmData: () => true,
-    pendingMacVmInstallation: () => pending,
-    prepareInstalledMacVm: async input => {
-      assert.equal(input.scope, 'desktop'); assert.equal(input.coreRoot, f.options.coreRoot)
-      assert.equal(input.dataDir, binding.readMacAppBinding({ home: f.home }).data_dir)
-      assert.equal(input.installRoot, realpathSync(f.appPath)); assert.ok(cliLockToken(input.lock))
-      attempts.push(input.fresh)
-    },
-  } : originalLoad(name)
+test('reopening a native Mac install preserves a historical preparation record without loading a VM', mac, async t => {
+  const f = fixture(t), originalLoad = f.options.load
+  f.options.load = async name => {
+    assert.notEqual(name, 'macos-vm-installation.mjs')
+    return originalLoad(name)
+  }
   const selected = await exports.prepareMacAppData(f.options)
+  const retained = join(selected, 'macos-vm-initialization.json')
+  writeFileSync(retained, 'original evidence')
   assert.equal(await exports.prepareMacAppData(f.options), selected)
-  pending = false
-  assert.equal(await exports.prepareMacAppData(f.options), selected)
-  assert.deepEqual(attempts, [true, false])
+  assert.equal(readFileSync(retained, 'utf8'), 'original evidence')
+  assert.deepEqual(f.selected, [selected, selected])
   assert.equal(f.messages.length, 1)
 })
 test('failure to present the selected profile preserves its existing data choice for retry', mac, async t => {

@@ -156,7 +156,12 @@ test('retained CLI code refuses bootstrap before dependency loading when a newer
 
 test('standalone fresh and repeated installs use one payload, never start a service, and refuse an implicit upgrade', async t => {
   const f = await fixture(t), sourceRoot = await f.source('1.2.3')
+  const warning = t.mock.method(console, 'warn', () => {})
   const installed = await installStandaloneCli({ sourceRoot, installRoot: f.installRoot, dataDir: f.dataDir })
+  if (process.platform === 'darwin') {
+    assert.ok(warning.mock.calls.every(call => !call.arguments.some(value => /个人沙盒准备未完成/.test(String(value)))))
+    await assert.rejects(fs.lstat(path.join(f.dataDir, 'macos-vm-initialization.json')), { code: 'ENOENT' })
+  }
   assert.equal(readCliSelection(f.installRoot), installed.id)
   assert.equal((await promisify(execFile)(installed.command, [])).stdout.trim(), '1.2.3')
   assert.equal((await installStandaloneCli({ sourceRoot, installRoot: f.installRoot, dataDir: f.dataDir })).id, installed.id)
