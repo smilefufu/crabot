@@ -10,6 +10,7 @@ import { parseVerifyManagedCodexWorkerParams, type VerifyManagedCodexWorkerParam
 import type { ConversationRequestAuthority, RequestOperationFrame } from '../../manager/conversation-request-authority.js'
 import { isPersonalExternalWorkerOpenAtCapacity, personalSpawnCapacity } from '../personal-external-client.js'
 import { PersonalExternalWorkerSources } from '../personal-external-source.js'
+import { PersonalExternalInputFailure, sendPersonalExternalInput } from '../personal-external-input.js'
 import { openPersonalExternalSpawn, type PersonalExternalWorkerTransport } from '../personal-external-spawn.js'
 import type { RequestPermissionSource } from '../../manager/request-permission-sources.js'
 import { workerRequestSource, type WorkerRequestGuard } from './request-guard.js'
@@ -896,6 +897,7 @@ function capacityRequestDigest(p: SpawnWorkerParams, frame: RequestOperationFram
 
 export interface HarnessSendToWorkerOptions {
   readonly authorize?: () => Promise<void>
+  readonly requestCaller?: ConversationRequestAuthority
   readonly rejectStoppedParent?: boolean
   readonly raw?: boolean
   /** Interrupt a non-builtin mainline before delivering this direction change. */
@@ -941,6 +943,7 @@ type InputAttempt =
   | {
       readonly kind: 'delivered'
       readonly handle: IncarnationHandle
+      readonly acceptedState?: NonNullable<IncarnationHandle['initial_input']>['control_state']
       readonly expectedStateChangeRevision?: number
       readonly acceptedExit?: StateChangeReport
     }
@@ -1041,7 +1044,15 @@ function wrapLedgerForWorkerTaskClosed(deps: HarnessDeps): HarnessDeps {
 
 export class WorkerHarness {
   private readonly personalSources = new PersonalExternalWorkerSources()
-  private readonly personalSessions = new Map<string, {sessionId:string;handle:IncarnationHandle}>()
+  private readonly personalSessions = new Map<string, {
+    sessionId: string
+    handle: IncarnationHandle
+    permissionKind: RequestPermissionSource['kind']
+    transport: PersonalExternalWorkerTransport
+    request: LedgerWorker['origin']['request']
+    reportTo: LedgerWorker['report_to']
+    workspace: string
+  }>()
 
   verifyPersonalExternalSource(params: unknown) { return this.personalSources.verify(params) }
   revokePersonalExternalSources(): void {
@@ -1761,7 +1772,8 @@ export class WorkerHarness {
                 if (this.deps.getPersonalExternalWorker?.() !== personal) throw new RuntimeRpcError('FORBIDDEN', '原个人安装已不能核实。')
               },
             })
-            this.personalSessions.set(incarnationId, session)
+            this.personalSessions.set(incarnationId, { ...session, permissionKind: frame.current.kind, transport: personal,
+              request: structuredClone(initial.origin.request), reportTo: structuredClone(initial.report_to), workspace: spec.workspace.root })
             returnedHandle = session.handle
           } else if (retry && this.deps.openPersonalExternalSpawn) {
             returnedHandle = await this.deps.openPersonalExternalSpawn(spec, { impl: retry.proof.impl, ...(retry.proof.initial ? { initial: retry.proof.initial } : {}) })
@@ -2034,7 +2046,9 @@ export class WorkerHarness {
       if (opts?.rejectStoppedParent && mainline.ended_reason === 'killed') throw new TaskCancelledError(workerId)
       this.assertWorkerThreadMatch(found.worker, requestedThreadOpt, enforceThreadMatch)
       await preparedContinuation?.writeContextFile?.()
+      const personal = isExecutableIncarnation(mainline) && this.usesPersonalCarrier(mainline)
       if (
+        !personal &&
         opts?.immediate_redirect === true &&
         isExecutableIncarnation(mainline) &&
         mainline.impl !== 'builtin' &&
@@ -2111,6 +2125,7 @@ export class WorkerHarness {
         raw: opts?.raw ?? false,
         enqueued_at: this.deps.now(),
         allow_terminal_continuation: true,
+        ...(personal ? { personalInput: this.personalInboxInput(mainline, effectiveText, durableReceipt, opts) } : {}),
         ...(opts?.authorize ? { authorize: opts.authorize } : {}),
         ...(opts?.rejectStoppedParent ? { reject_stopped_parent: true } : {}),
         ...(opts?.immediate_redirect === true ? { immediate_redirect: true } : {}),
@@ -2645,6 +2660,43 @@ export class WorkerHarness {
     return queued
   }
 
+  private usesPersonalCarrier(handle: Pick<IncarnationHandle, 'impl' | 'incarnation_id'>): boolean {
+    if (handle.impl === 'builtin') return false
+    if (handle.incarnation_id && this.personalSessions.has(handle.incarnation_id)) return true
+    return !!this.deps.getPersonalExternalWorker?.()
+  }
+
+  private personalInboxInput(mainline: ExecutableIncarnation, text: string,
+    receipt?: WorkerInputDeliveryReceipt, opts?: HarnessSendToWorkerOptions): NonNullable<InboxItem['personalInput']> {
+    const incarnationId = mainline.incarnation_id
+    const session = incarnationId && this.personalSessions.get(incarnationId)
+    const caller = opts?.requestCaller, authorize = opts?.authorize
+    const guard = this.deps.requestGuard?.()
+    const send = async (entered: () => void) => {
+      if (!session || !caller || !authorize || !guard || !receipt || opts?.raw || opts?.immediate_redirect) {
+        throw new PersonalExternalInputFailure('not_delivered')
+      }
+      return sendPersonalExternalInput(session.transport, this.personalSources, this.inputDeliveryStore, {
+        sessionId: session.sessionId, impl: mainline.impl, permissionKind: session.permissionKind, caller, receipt, text, guard,
+        authorize: async () => {
+          await authorize()
+          await this.assertWorkerExecutionPolicy(receipt.worker_id, mainline.impl)
+        },
+        currentSession: current => {
+          const live = mainlineIncarnation(current)
+          return !!live && live.state !== 'exited' && live.incarnation_id === incarnationId && live.impl === session.handle.impl
+            && live.seq === session.handle.seq && live.session_ref === session.handle.session_ref && live.workspace === session.workspace
+            && isDeepStrictEqual(current.origin.request, session.request) && isDeepStrictEqual(current.report_to, session.reportTo)
+            && this.personalSessions.get(incarnationId) === session && current.worker_id === session.handle.worker_id
+            && this.deps.getPersonalExternalWorker?.() === session.transport && this.inputDeliveryControllers.get(receipt.delivery_id)?.signal.aborted === false
+        },
+      }, entered)
+    }
+    // A requeued item can observe its own result, but cannot make a second submission.
+    let attempt: ReturnType<typeof send> | undefined
+    return { incarnationId, send: entered => attempt ??= send(entered) }
+  }
+
   private async attemptInput(...args: Parameters<WorkerHarness['attemptInputAdmitted']>): Promise<InputAttempt> {
     return this.trackExecutionAdmission(() => this.attemptInputAdmitted(...args))
   }
@@ -2657,14 +2709,22 @@ export class WorkerHarness {
     delivery?: Pick<SendInputOptions, 'immediate_redirect' | 'delivery_id' | 'deadline_at' | 'signal'>,
     authorize?: () => Promise<void>,
     onDispatch?: InboxItem['onDispatch'],
+    personalInput?: InboxItem['personalInput'],
   ): Promise<InputAttempt> {
     const revisionKey = `${handle.worker_id}#${handle.impl}#${handle.seq}`
     const stateChangeRevision = this.stateChangeRevisions.get(revisionKey) ?? 0
     const inputOwnershipRevision = this.inputOwnershipRevision(handle.worker_id)
     try {
+      if (personalInput) {
+        const outcome = await personalInput.send(() => onDispatch?.('entered'))
+        if (outcome.disposition !== 'accepted') throw new CliInputStallError(outcome.disposition, outcome.control_state)
+        onDispatch?.('accepted')
+        return { kind: 'delivered', handle, acceptedState: outcome.control_state, expectedStateChangeRevision: stateChangeRevision }
+      }
       if (authorize) await authorize()
       await this.assertWorkerExecutionPolicy(handle.worker_id, handle.impl)
       this.assertSynchronousInputDeadline(delivery?.deadline_at ? Date.parse(delivery.deadline_at) : undefined, delivery?.delivery_id)
+      if (this.usesPersonalCarrier(handle)) throw new PersonalExternalInputFailure('not_delivered')
       onDispatch?.('entered')
       await adapter.sendInput(handle, text, { raw, ...delivery })
       onDispatch?.('accepted')
@@ -2744,7 +2804,7 @@ export class WorkerHarness {
     } else if (attempt.expectedStateChangeRevision !== undefined) {
       await this.recordCliInputResult(
         attempt.handle,
-        'running',
+        attempt.acceptedState ?? 'running',
         undefined,
         attempt.expectedStateChangeRevision,
       )
@@ -2782,6 +2842,13 @@ export class WorkerHarness {
         const incarnation = requireMainlineIncarnation(found.worker)
         const expired = this.expiredInboxDelivery(item, incarnation.seq)
         if (expired) return expired
+
+        if (item.personalInput || (isExecutableIncarnation(incarnation) && this.usesPersonalCarrier(incarnation))) {
+          if (!item.personalInput || !incarnation.incarnation_id || item.personalInput.incarnationId !== incarnation.incarnation_id
+            || incarnation.state === 'exited' || found.worker.task.status === 'closed') {
+            throw new PersonalExternalInputFailure('not_delivered')
+          }
+        }
 
         if (isLegacyIncarnation(incarnation)) {
           if (item.allow_terminal_continuation === false) return 'delivered'
@@ -2841,7 +2908,7 @@ export class WorkerHarness {
         const attempt = await this.attemptInput(adapter, handle, item.text, item.raw, {
           ...deliveryOptions,
           ...(item.immediate_redirect ? { immediate_redirect: true } : {}),
-        }, item.authorize, item.onDispatch)
+        }, item.authorize, item.onDispatch, item.personalInput)
         if (attempt.kind === 'exited') {
           if (item.allow_terminal_continuation === false) return 'delivered'
           if (item.delivery_id) {
@@ -2859,6 +2926,10 @@ export class WorkerHarness {
         }
         return this.settleInputAttempt(workerId, item.text, item.raw, attempt, item)
       }).catch(error => {
+        if (error instanceof PersonalExternalInputFailure) {
+          return { action: 'settled' as const, settlement: 'dead_letter' as const,
+            detail: { reason: 'delivery_attempt_failed', failureReason: error.message, certainty: error.certainty } }
+        }
         if (!(error instanceof WorkerProtectionRefusal)) throw error
         refused ??= error
         if (accepted) return { action: 'settled' as const, settlement: 'delivered' as const }

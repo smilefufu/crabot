@@ -631,10 +631,11 @@ export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
       try {
         const worker = await awaitWithinSendToWorkerDeadline(deadlineAt, () => authorizeWorker(worker_id, callContext))
         const legacyContinuationAuth = capturedLegacyContinuationAuth?.(worker.manager_key)
+        const requestCaller = workerRequestCaller(callContext)
         const result = await harness.sendToWorker(worker_id, text, {
           managerKey: context().managerKey,
           deadline_at: new Date(deadlineAt).toISOString(),
-          ...(workerRequestCaller(callContext) ? { authorize: async () => { await authorizeWorker(worker_id, callContext) } } : {}),
+          ...(requestCaller ? { requestCaller, authorize: async () => { await authorizeWorker(worker_id, callContext) } } : {}),
           ...(immediate_redirect !== undefined ? { immediate_redirect } : {}),
           ...(trimmedThreadId !== undefined ? { thread_id: trimmedThreadId } : {}),
           ...(legacyContinuationAuth ? { legacyContinuationAuth } : {}),

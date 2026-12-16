@@ -20,6 +20,7 @@ import { ConversationRequestStore } from '../../../src/manager/conversation-requ
 import { ConversationRequestAuthority } from '../../../src/manager/conversation-request-authority.js'
 import { checkFileAccess } from '../../../src/permissions/tool-authorization.js'
 import { assertExecutionPolicy } from '../../../src/workers/execution-policy.js'
+import * as executionPolicy from '../../../src/workers/execution-policy.js'
 import type { WorkerAdapter, SpawnSpec } from '../../../src/workers/types.js'
 import type { RequestPermissionSource, ConversationRequestSource } from '../../../src/manager/request-permission-sources.js'
 import type { ResolvedPermissions, ChannelMessage } from '../../../src/types.js'
@@ -168,6 +169,88 @@ describe('request spawn binds before any carrier side effect', () => {
         expect(closeCalls).toBe(outcome === 'close-unselected' ? 0 : 1)
         expect(hostStop).not.toHaveBeenCalled()
       }
+    })
+
+  it.each([
+    // outcome, private RPCs, verified claims, expected receipt (or failure certainty)
+    ['accepted', 1, 1, 'delivered'], ['accepted-idle', 1, 1, 'delivered'],
+    ['not_pasted', 1, 1, 'not_delivered'], ['pending_in_ui', 1, 1, 'unknown'], ['lost', 1, 1, 'unknown'],
+    ['missing-caller', 0, 0, 'not_delivered'], ['raw', 0, 0, 'not_delivered'], ['redirect', 0, 0, 'not_delivered'],
+    ['revoked', 1, 0, 'not_delivered'], ['selection-lost', 1, 0, 'not_delivered'], ['session-changed', 1, 0, 'not_delivered'],
+    ['target-before-input', 0, 0, 'not_delivered'], ['other-permission', 0, 0, 'not_delivered'], ['expired-before-claim', 1, 0, 'unknown'],
+  ] as const)('delivers ordinary managed input on its existing receipt and current caller: %s', async (outcome, calls, verified, expected) => {
+      const deps = (harness as any).deps
+      deps.now = () => new Date().toISOString()
+      const hostSend = vi.fn(async () => {})
+      deps.adapters.set('codex', { ...deps.adapters.get('builtin'), implId: 'codex', sendInput: hostSend, preflightProvision: async () => {} })
+      const permitted = (p?: ResolvedPermissions | null) => p?.storage?.access === 'readwrite'
+      deps.assertExecutionPolicy = (_impl: string, p?: ResolvedPermissions) => { if (!permitted(p)) throw Error('original permission required') }
+      vi.spyOn(executionPolicy, 'executionAdmission').mockImplementation((_impl, p) =>
+        ({ status: permitted(p) ? 'allowed' : 'blocked', reasons: [] }))
+      const sessionId = randomUUID(), receipts = new InputDeliveryStore(path.join(root,'workers'))
+      const inputs: string[] = [], claims: string[] = []
+      const text = 'a'.repeat(202) + ' original input'
+      const deadline = new Date(Date.now() + 40_000).toISOString()
+      const wire = vi.fn(async (_method:string, request:PersonalExternalWorkerRequest) => {
+        const check = { request_sha256:sha256CanonicalJson(request), challenge_id:randomUUID(), action:'claim' }
+        if (request.operation === 'open') {
+          await harness.verifyPersonalExternalSource({ ...check, action:'check' })
+          await harness.verifyPersonalExternalSource({ ...check, challenge_id:randomUUID() })
+          return { session_id:sessionId,session_ref:'original-session',initial_input:{control_state:'running',disposition:'accepted'} }
+        }
+        if (request.operation !== 'input') throw Error('unexpected operation')
+        expect(request.session_id).toBe(sessionId)
+        expect(request.text).toBe(text)
+        const [worker] = await ledger.listAllWorkers()
+        const original = await receipts.get(worker.worker.worker_id,request.delivery_id)
+        expect(original).toMatchObject({delivery_id:request.delivery_id,manager_key:key,state:'pending',phase:'attempting',deadline_at:deadline})
+        expect(original!.text_preview).not.toContain('original input')
+        await expect(harness.verifyPersonalExternalSource({...check, request_sha256:sha256CanonicalJson({...request,text:text+' changed'})}))
+          .rejects.toMatchObject({code:'FORBIDDEN'})
+        if (outcome === 'revoked') friend = null
+        if (outcome === 'selection-lost') deps.getPersonalExternalWorker = () => undefined
+        if (outcome === 'session-changed') await ledger.upsertWorker(key,worker.worker.worker_id,previous => previous && ({
+          ...previous, incarnations: previous.incarnations.map(inc => inc.impl === 'codex' ? { ...inc, session_ref:'changed' } : inc),
+        }))
+        if (outcome === 'expired-before-claim') {
+          const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse(deadline) + 1)
+          try { return await harness.verifyPersonalExternalSource(check) } finally { clock.mockRestore() }
+        }
+        await harness.verifyPersonalExternalSource(check)
+        await expect(harness.verifyPersonalExternalSource({...check,challenge_id:randomUUID()})).rejects.toMatchObject({code:'FORBIDDEN'})
+        claims.push(request.delivery_id)
+        if (outcome === 'lost') throw new RpcCallError('SERVICE_UNAVAILABLE','original response lost')
+        const accepted = outcome === 'accepted' || outcome === 'accepted-idle'
+        if (accepted) inputs.push(request.delivery_id)
+        if (accepted) return { input: { control_state: outcome === 'accepted-idle' ? 'waiting_text' : 'running', disposition: 'accepted' } }
+        return { input: { control_state: 'waiting_action', disposition: outcome } }
+      })
+      const transport = { permission:async (params:unknown) => {
+        expect(params).toEqual({kind:'friend',source}); return {source:structuredClone(friend)}
+      }, call:(request:PersonalExternalWorkerRequest,end:number) => callPersonalExternalWorker({callModuleManagerSensitive:wire as any},'original',request,end) }
+      deps.getPersonalExternalWorker = () => transport
+      const { worker } = await harness.spawnRequestWorker({...params,impl:'codex'},caller)
+      if (outcome === 'other-permission') {
+        // Only the group could execute now. The original session used the human's individual grant.
+        vi.mocked(executionPolicy.executionAdmission).mockImplementation((_impl, p) =>
+          ({ status: p?.storage?.access === 'read' ? 'allowed' : 'blocked', reasons: [] }))
+      }
+      if (outcome === 'target-before-input') await ledger.upsertWorker(key,worker.worker_id,previous => previous && ({
+        ...previous, report_to: { ...previous.report_to, session_id: 'changed-target' },
+      }))
+      const result = await harness.sendToWorker(worker.worker_id, text, {managerKey:key, deadline_at:deadline,
+        authorize:async()=>{ await guard.authorizeControl(worker.worker_id,caller,async()=>({allowed:true})) },
+        ...(outcome === 'missing-caller' ? {} : {requestCaller:caller}), raw: outcome === 'raw', immediate_redirect: outcome === 'redirect' })
+      expect(hostSend).not.toHaveBeenCalled()
+      const accepted = expected === 'delivered'
+      expect(result.status).toBe(accepted ? 'delivered' : 'failed')
+      if (result.status === 'failed') expect(result.certainty).toBe(expected)
+      expect(claims).toEqual(verified ? [result.delivery_id] : [])
+      expect(inputs).toEqual(accepted ? [result.delivery_id] : [])
+      if (outcome === 'accepted-idle') expect((await ledger.findWorker(worker.worker_id))!.worker.incarnations[0].state).toBe('idle')
+      expect(await receipts.get(worker.worker_id,result.delivery_id)).toMatchObject({deadline_at:deadline,state:result.status,manager_key:key})
+      await (harness as any).flushInbox(worker.worker_id)
+      expect(wire.mock.calls.filter(([,r])=>r.operation==='input')).toHaveLength(calls)
     })
 
   it('keeps a proven original first-open refusal queued without starting any incarnation or crash recovery', async () => {
