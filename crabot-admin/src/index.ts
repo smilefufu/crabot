@@ -22,7 +22,7 @@ import { isUserSandboxChallengeId, type AdminUserSandboxSettingParams, type Veri
   type VerifyUserSandboxHumanResult, type VerifiedUserSandboxSetting, type UserSandboxOwnerConfirmation } from 'crabot-shared/dist/user-sandbox-setting.js'
 import { parseAdminManagedCodexApprovalRequest, parseAdminManagedCodexApprovalResult,
   type VerifyManagedCodexHumanParams, type VerifyManagedCodexHumanResult } from 'crabot-shared/dist/admin-managed-codex-approval.js'
-import { parseChatMultipartMetadata } from 'crabot-client'
+import { ChatIntakeActionSchema, RequestIdSchema, parseChatMultipartMetadata } from 'crabot-client'
 import { correlateHttpRequest } from './http-diagnostics.js'
 import { DesktopSessions, type DesktopClaims } from './desktop-session.js'
 import { VoiceGateway } from './voice-gateway.js'
@@ -1462,6 +1462,7 @@ export class AdminModule extends ModuleBase {
           throw new RpcError('SERVICE_UNAVAILABLE', 'Admin Chat execution readiness could not be verified')
         }
       },
+      this.systemExecutionTurns,
     )
     this.chatManager.setOnChatSessionReady(() => {
       void (async () => {
@@ -2950,6 +2951,11 @@ export class AdminModule extends ModuleBase {
       }
 
       // Chat 路由
+      const chatIntake = /^\/api\/chat\/requests\/([^/]*)\/intake$/.exec(pathname)
+      if (chatIntake && (req.method === 'GET' || req.method === 'POST')) {
+        await this.handleChatIntakeHttp(req, res, chatIntake[1])
+        return
+      }
       if (pathname === '/api/chat/messages' && req.method === 'GET') {
         await this.handleGetChatMessagesApi(req, res, url)
         return
@@ -11703,6 +11709,29 @@ export class AdminModule extends ModuleBase {
   // ============================================================================
   // Chat REST API
   // ============================================================================
+
+  private async handleChatIntakeHttp(req: IncomingMessage, res: ServerResponse, encodedId: string): Promise<void> {
+    res.setHeader('Cache-Control', 'no-store')
+    const authorization = req.headers.authorization ?? ''
+    const token = authorization.startsWith('Bearer ') ? authorization.slice(7) : ''
+    if (!await this.verifyHumanToken(token)) return sendJson(res, 403, { error: '当前人类管理会话已失效。' })
+    let id: string
+    try { id = decodeURIComponent(encodedId) } catch { return sendJson(res, 400, { error: '请求编号无效。' }) }
+    if (!RequestIdSchema.safeParse(id).success) return sendJson(res, 400, { error: '请求编号无效。' })
+    if (!this.systemExecutionTurns) return sendJson(res, 404, { error: '未找到这条后台文字。' })
+    if (!this.chatManager) return sendJson(res, 503, { code: 'ADMIN_CHAT_INTAKE_UNAVAILABLE', error: '暂时无法核对原消息，请稍后重试。' })
+    if (req.method === 'POST') {
+      const body = await this.readJsonBody<{ action?: unknown }>(req, 2048).catch(() => null)
+      if (!body || Object.keys(body).join(',') !== 'action' || !ChatIntakeActionSchema.safeParse(body.action).success) {
+        return sendJson(res, 400, { error: '请求操作无效。' })
+      }
+    }
+    // Without an original proof of non-dispatch, neither action may change a pre-upgrade request.
+    const status = await this.chatManager.getSystemTextIntake(id)
+    if (!await this.verifyHumanToken(token)) return sendJson(res, 403, { error: '当前人类管理会话已失效。' })
+    if (!status) return sendJson(res, 404, { error: '未找到这条后台文字。' })
+    return sendJson(res, 200, status)
+  }
 
   private async handleGetChatMessagesApi(
     _req: IncomingMessage,
