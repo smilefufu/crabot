@@ -1423,6 +1423,12 @@ export class ChatManager {
           const store = this.systemInbox(), entry = store?.get(requestId)
           if (!store || !entry) return // Old journals use explicit per-request evidence lookup.
           if (entry.hidden || !this.sameSystemHistory(entry)) return
+          const index = this.requestIndex.get(requestId)
+          const response = index?.assistant_message_id && this.messages.get(index.assistant_message_id)
+          if (this.sameSystemIndex(entry) && index?.status === 'settled' && response && response.role === 'assistant'
+            && response.delivery_id && response.request_ids?.includes(requestId)) {
+            await this.confirmSystemAgentOutcome(store, entry)
+          }
           state = await this.systemTextState(store, entry)
         } catch { state = 'needs_review' }
         if (!this.inboundAbort.signal.aborted && this.messages.get(message.message_id) === current) {

@@ -128,3 +128,37 @@ it('reflects a later original Agent protection refusal before final delivery', a
   rpc.callSensitive.mockResolvedValue({state:'execution_protection_blocked'})
   expect((await chat.getSystemTextIntake('early'))?.state).toBe('execution_protection_blocked')
 })
+
+it('refreshes the delivered original on history only after its own delivery settled', async () => {
+  available = true
+  await send('delivered')
+  await send('other')
+  await vi.waitFor(async () => {
+    expect((await chat.getSystemTextIntake('delivered'))?.state).toBe('received')
+    expect((await chat.getSystemTextIntake('other'))?.state).toBe('received')
+  })
+  const sends = () => rpc.callSensitive.mock.calls.filter(([, method]) => method === 'process_message').length
+  const readOutcomes: string[] = []
+  let confirmed = false
+  rpc.callSensitive.mockImplementation(async (_port, method, params) => {
+    if (method !== 'get_system_admin_chat_intake') throw new Error('unexpected dispatch')
+    readOutcomes.push(params.request_id)
+    return { state: confirmed ? 'delivered' : 'received' }
+  })
+  const state = async (id: string) => (await chat.visibleSystemHistory(10)).find(m => m.request_id === id)?.intake?.state
+  await chat.handleSendMessage({ session_id: 'admin-chat', delivery_id: 'proactive', content: { type: 'text', text: 'notice' } })
+  expect(await state('delivered')).toBe('received')
+  expect(readOutcomes).toEqual([])
+  await chat.handleSendMessage({ session_id: 'admin-chat', delivery_id: 'original', request_ids: ['delivered'],
+    content: { type: 'text', text: 'answer' } })
+  // A committed assistant row is a reason to ask, not proof of the original Agent outcome.
+  expect(await state('delivered')).toBe('received')
+  confirmed = true
+  expect(await state('delivered')).toBe('delivered')
+  expect(await state('other')).toBe('received')
+  expect(readOutcomes).toEqual(['delivered', 'delivered'])
+  await chat.stopSystemTextDispatch(); await turns.stop(); chat.close(); await open()
+  expect(await state('delivered')).toBe('delivered')
+  expect(readOutcomes).toHaveLength(2)
+  expect(sends()).toBe(2)
+})
