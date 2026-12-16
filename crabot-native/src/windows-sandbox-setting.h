@@ -62,7 +62,12 @@ static std::string regularId(HANDLE file, ULONGLONG maximum) {
   return DirectoryIdText(id);
 }
 
-static bool openFile(Handle& handle, const std::wstring& path, DWORD share, const std::string& sid) {
+static bool present(const std::wstring& path) {
+  if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) return true;
+  require(GetLastError() == ERROR_FILE_NOT_FOUND);
+  return false;
+}
+static void openFile(Handle& handle, const std::wstring& path, DWORD share, const std::string& sid, bool fresh) {
   LocalMemory acl;
   const auto sddl = "O:" + sid + "D:P(A;;GA;;;" + sid + ")";
   require(ConvertStringSecurityDescriptorToSecurityDescriptorA(sddl.c_str(), SDDL_REVISION_1,
@@ -70,12 +75,10 @@ static bool openFile(Handle& handle, const std::wstring& path, DWORD share, cons
   SECURITY_ATTRIBUTES attributes{ sizeof(attributes), acl.p, FALSE };
   // Attribute-only opens do not participate in Windows read/write share exclusion.
   const DWORD access = READ_CONTROL | (share == 0 ? GENERIC_READ : FILE_READ_ATTRIBUTES);
-  handle.value = CreateFileW(path.c_str(), access, share, &attributes, OPEN_ALWAYS,
+  handle.value = CreateFileW(path.c_str(), access, share, &attributes, fresh ? CREATE_NEW : OPEN_EXISTING,
     FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-  const auto status = GetLastError();
   require(handle.value != INVALID_HANDLE_VALUE);
   privateAcl(handle.value, sid, false);
-  return status != ERROR_ALREADY_EXISTS;
 }
 static SettingsFiles* files(napi_env env, napi_value value, bool closed = false) {
   bool tagged = false; void* data = nullptr;
@@ -111,9 +114,12 @@ static napi_value open(napi_env env, napi_value* argv) {
   auto own = std::make_unique<SettingsFiles>();
   own->sid = PrivateFileCurrentOwner(); own->machine = machineIdentity();
   privateAcl(pin->handles.back(), own->sid, true);
-  openFile(own->lock, pin->path + L"\\owner.lock", 0, own->sid);
+  const auto lock = pin->path + L"\\owner.lock", database = pin->path + L"\\settings.sqlite";
+  const bool fresh = !present(lock);
+  require(present(database) == !fresh);
+  openFile(own->lock, lock, 0, own->sid, fresh);
   regularId(own->lock.value, 0);
-  const bool fresh = openFile(own->database, pin->path + L"\\settings.sqlite", FILE_SHARE_READ | FILE_SHARE_WRITE, own->sid);
+  openFile(own->database, database, FILE_SHARE_READ | FILE_SHARE_WRITE, own->sid, fresh);
   own->fileId = regularId(own->database.value, 65536);
   napi_value out = info(env, *own), created;
   napi_get_boolean(env, fresh, &created); Property(env, out, "fresh", created);

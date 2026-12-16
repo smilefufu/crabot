@@ -34,6 +34,11 @@ test('a real Windows private lock pins the exact file, excludes another writer a
     fs.unlinkSync(shadow)
     lease = n.openWindowsSandboxSettings(pin)
     assert.equal(lease.fresh, false)
+    n.closeWindowsSandboxSettings(lease)
+    lease = undefined
+    fs.unlinkSync(path.join(control, 'settings.sqlite'))
+    assert.throws(() => n.openWindowsSandboxSettings(pin))
+    assert.equal(fs.existsSync(path.join(control, 'settings.sqlite')), false)
   } finally {
     if (lease) n.closeWindowsSandboxSettings(lease)
     if (pin) n.releaseDirectoryPin(pin)

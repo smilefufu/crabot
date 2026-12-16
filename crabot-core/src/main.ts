@@ -35,6 +35,7 @@ async function main(): Promise<void> {
   const DATA_DIR = process.env.DATA_DIR
     || path.join(homedir(), '.crabot', PORT_OFF > 0 ? `data-${PORT_OFF}` : 'data')
   const userSandbox = managedSystem ? undefined : unpreparedUserSandbox(CRABOT_ROOT, DATA_DIR)
+  if (userSandbox?.closeWindowsUserSandboxSetting) process.once('exit', userSandbox.closeWindowsUserSandboxSetting)
   const managedStartup = Boolean(process.env.CRABOT_INSTANCE_GENERATION)
   const locks = require('../../scripts/lib/cli-lock.mjs')
   let startupLock: string | undefined

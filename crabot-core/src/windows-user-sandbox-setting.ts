@@ -49,6 +49,10 @@ interface Record extends WindowsSettingBinding {
   settings_revision: number
   last_challenge_id: string | null
 }
+function setting(r: Record, running: Policy): VerifiedUserSandboxSetting {
+  return { installation_id: r.installation_id, owner: r.owner, desired_policy: r.desired_policy,
+    settings_revision: r.settings_revision, running_policy: running }
+}
 
 export class WindowsSandboxSettings {
   private readonly db: Database.Database
@@ -93,13 +97,12 @@ export class WindowsSandboxSettings {
   }
 
   startupPolicy(): Policy { return this.record().desired_policy }
+  read(running: Policy): VerifiedUserSandboxSetting { return setting(this.record(), running) }
 
   authority(running: Policy, host: WindowsSettingVerifier): UserSandboxSettingAuthority {
-    const view = (r: Record): VerifiedUserSandboxSetting => ({ installation_id: r.installation_id, owner: r.owner,
-      desired_policy: r.desired_policy, settings_revision: r.settings_revision, running_policy: running })
     if (!['enabled', 'disabled'].includes(running) || running === 'disabled' && !this.record().settings_revision) throw unavailable()
     return {
-      read: async () => view(this.record()),
+      read: async () => this.read(running),
       confirmDisable: async (input, signal) => {
         if (this.busy || this.confirmation && !this.confirmation.signal.aborted && Date.now() < this.confirmation.change.expires_at) throw unavailable()
         if (!isAdminUserSandboxSettingParams({ action: 'confirm_disable', change: input })) throw denied()
@@ -135,7 +138,7 @@ export class WindowsSandboxSettings {
           this.forChange(change, signal)
           await host.requireCurrent(change, signal)
           const current = this.forChange(change, signal)
-          if (current.desired_policy === change.desired_policy) return view(current)
+          if (current.desired_policy === change.desired_policy) return setting(current, running)
           if (change.desired_policy === 'disabled') this.checkConfirmation(change, confirmation, host)
           if (current.settings_revision === Number.MAX_SAFE_INTEGER) throw unavailable()
           this.confirmation = undefined
@@ -145,7 +148,7 @@ export class WindowsSandboxSettings {
             const saved = this.record()
             if (result.changes !== 1 || saved.settings_revision !== change.expected_revision + 1
               || saved.desired_policy !== change.desired_policy || saved.last_challenge_id !== change.challenge_id) throw uncertain()
-            return view(saved)
+            return setting(saved, running)
           } catch {
             this.uncertainWrite = true
             throw uncertain()
