@@ -621,7 +621,10 @@ export class ChatManager {
       if (entry?.phase !== 'waiting' || !live() || !this.systemHistoryReadable || !this.sameSystemIndex(entry)
         || (!entry.hidden && !this.sameSystemHistory(entry))) return
       if (!await this.checkWaitingLogin?.(entry.login)) {
-        if (live() && store.requireAuthorization(entry)) this.projectChatState(entry, 'authorization_required')
+        if (live() && store.requireAuthorization(entry)) {
+          this.releaseWaitingText(id)
+          this.projectChatState(entry, 'authorization_required')
+        }
         return
       }
       if (live()) return entry

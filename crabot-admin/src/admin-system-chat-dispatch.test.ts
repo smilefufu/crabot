@@ -108,6 +108,22 @@ it('withdraws this waiting opportunity when a fresh history read proves its logi
   expect(seen.size).toBe(0)
 })
 
+it('returns the revoked wait to let the new login send without reading history', async () => {
+  await send('prior-login')
+  await vi.waitFor(() => expect(turnCalls.some(c => c.action === 'request')).toBe(true))
+  const oldTurn = turnCalls[0].turn_id
+  ownerEpoch++
+  await send('current-login')
+  const finished = () => turnCalls.filter(c => c.action === 'finish').map(c => c.turn_id)
+  await vi.waitFor(() => expect(finished()).toEqual([oldTurn]))
+  available = true
+  await vi.waitFor(() => expect([...seen]).toEqual(['current-login']), { timeout: 2500 })
+  await vi.waitFor(() => expect(new Set(finished()).size).toBe(2))
+  expect((await chat.getSystemTextIntake('prior-login'))?.state).toBe('authorization_required')
+  expect((await chat.getSystemTextIntake('current-login'))?.state).toBe('received')
+  expect(rpc.callSensitive.mock.calls.filter(([, method]) => method === 'process_message')).toHaveLength(1)
+})
+
 it('distinguishes an explicit denial on the original guarded handoff from an unknown response', async () => {
   available=true
   rpc.callSensitive.mockImplementation(async (_port, method) => {
