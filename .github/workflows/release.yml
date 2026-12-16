@@ -182,7 +182,9 @@ jobs:
           for mod in crabot-client crabot-shared crabot-core crabot-agent \
                      crabot-mcp-tools; do
             if [ -d "$mod" ]; then
-              rsync -aH "${COMMON_EXCLUDES[@]}" \
+              module_excludes=()
+              if [ "$mod" = crabot-mcp-tools ]; then module_excludes+=(--exclude='/dist/git'); fi
+              rsync -aH "${COMMON_EXCLUDES[@]}" "${module_excludes[@]}" \
                     --exclude='/src/' --exclude='/test*/' \
                     "$mod/" "/tmp/${DIRNAME}/$mod/"
             fi
@@ -274,8 +276,14 @@ jobs:
               New-Item -ItemType Directory -Force -Path $dest | Out-Null
               # 构建留下的无效检查链接不是运行时文件，不能让它中断载荷复制。
               Get-ChildItem -LiteralPath $mod -Force |
-                Where-Object { $_.Name -ne 'node_modules_link_check' } |
+                Where-Object { $_.Name -ne 'node_modules_link_check' -and !($mod -eq 'crabot-mcp-tools' -and $_.Name -eq 'dist') } |
                 Copy-Item -Destination $dest -Recurse
+              if ($mod -eq 'crabot-mcp-tools') {
+                New-Item -ItemType Directory -Path "$dest\dist" | Out-Null
+                Get-ChildItem -LiteralPath "$mod\dist" -Force |
+                  Where-Object { $_.Name -ne 'git' } |
+                  Copy-Item -Destination "$dest\dist" -Recurse
+              }
               Remove-Item -Recurse -Force "$dest\src" -ErrorAction SilentlyContinue
               Remove-Item -Recurse -Force "$dest\test*" -ErrorAction SilentlyContinue
               Remove-Item -Recurse -Force "$dest\.venv" -ErrorAction SilentlyContinue
