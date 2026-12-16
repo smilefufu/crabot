@@ -42,7 +42,6 @@ async function main(): Promise<void> {
     require('../../scripts/lib/mm-startup.cjs').verifyManagedMmStartup({
       root: CRABOT_ROOT, dataDir: DATA_DIR, generation: process.env.CRABOT_INSTANCE_GENERATION,
     })
-    void userSandbox?.recoverOriginalVm?.()
   } else {
     // Direct/dev startup prepares data before publishing its own PID or ingress.
     fs.mkdirSync(DATA_DIR, { recursive: true })
@@ -167,18 +166,14 @@ async function main(): Promise<void> {
 
   const readWorkProfile = () =>
     parseLinuxExecutionInstalledProfile(JSON.parse(fs.readFileSync(path.join(CRABOT_ROOT, 'execution-profile.json'), 'utf-8')))
-  // Only the selected Mac owner can supply the original Virtio session. Management stays available if its source or profile is unavailable.
-  const macWork = managedStartup && userSandbox?.bindMacProtectedWork
-    ? await userSandbox.bindMacProtectedWork().then(work => work && { ...work, profile: readWorkProfile() }).catch(() => undefined)
-    : undefined
-  const openAgentDomain = macWork?.connectAgentDomain ?? (() => connectExecutionControl('/run/crabot-execution-control',
+  const openAgentDomain = () => connectExecutionControl('/run/crabot-execution-control',
     require('../../scripts/lib/process-identity.cjs').inspectPeerCredentials,
-    { inFlight: 4, frameBytes: 65536, pendingBytes: 131080, requestMs: 45000 }))
+    { inFlight: 4, frameBytes: 65536, pendingBytes: 131080, requestMs: 45000 })
   // An unverified startup can still serve management, but never acquires work brokers.
-  const protectedUser = macWork ?? (managedStartup ? await userSandbox?.bindProtectedWork?.().catch(() => undefined) : undefined)
+  const protectedUser = managedStartup ? await userSandbox?.bindProtectedWork?.().catch(() => undefined) : undefined
   const workOwner = managedSystem?.owner ?? protectedUser?.owner
   const agentMcpDomains = workOwner ? new ExecutionAgentMcpRegistry(32) : undefined
-  const installedExecutionProfile = macWork?.profile ?? (workOwner ? readWorkProfile() : undefined)
+  const installedExecutionProfile = workOwner ? readWorkProfile() : undefined
   const domainRetirement = workOwner && installedExecutionProfile && process.platform === 'linux'
     ? new ExecutionDomainRetirementClient(workOwner, 2 * installedExecutionProfile.work_slots_per_instance, openAgentDomain, !!protectedUser)
     : undefined
@@ -237,11 +232,7 @@ async function main(): Promise<void> {
   async function shutdown() {
     console.log('Shutting down Module Manager...')
     try {
-      try { await manager.stop() } catch (error) {
-        await userSandbox?.closeMacUserVm?.().catch(() => {})
-        throw error
-      }
-      await userSandbox?.closeMacUserVm?.()
+      await manager.stop()
       console.log('Module Manager stopped')
       process.exit(0)
     } catch (error) {
@@ -260,9 +251,8 @@ async function main(): Promise<void> {
   process.channel?.unref()
 
   // 启动
-  manager.start().then(() => locks.releaseCliLock(startupLock)).catch(async error => {
+  manager.start().then(() => locks.releaseCliLock(startupLock)).catch(error => {
     console.error('Failed to start Module Manager:', error)
-    await userSandbox?.closeMacUserVm?.().catch(() => console.error('私有虚拟机退出尚未核实，请保留原安装和原盘。'))
     process.exit(1)
   })
 

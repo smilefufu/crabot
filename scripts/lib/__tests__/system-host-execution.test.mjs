@@ -32,13 +32,32 @@ test('selected system releases refuse the host execution path', async t => {
   assert.throws(() => assertHostExecutionAllowed(source.root), { code: 'CRABOT_EXECUTION_UNAVAILABLE' })
 })
 
-test('source and selected user installations still use their existing host path', async t => {
+test('source remains on its development path and only managed personal releases require the protected broker', async t => {
   const source = await fixture(t)
   assert.doesNotThrow(() => assertHostExecutionAllowed(source.directory))
   assert.equal(host.requiresManagedWork(source.directory), false)
   await select(source, 'user')
-  assert.doesNotThrow(() => assertHostExecutionAllowed(source.root))
-  assert.equal(host.requiresManagedWork(source.root), false)
+  if (process.platform === 'darwin') {
+    assert.throws(() => assertHostExecutionAllowed(source.root), { code: 'CRABOT_EXECUTION_UNAVAILABLE' })
+    assert.equal(host.requiresManagedWork(source.root), true)
+  } else {
+    assert.doesNotThrow(() => assertHostExecutionAllowed(source.root))
+    assert.equal(host.requiresManagedWork(source.root), false)
+  }
+})
+
+test('Darwin routes both intact and damaged App layouts to management and refuses an orphan CLI release', { skip: process.platform !== 'darwin' }, async t => {
+  const f = await fixture(t)
+  const core = path.join(f.directory, 'Crabot.app/Contents/Resources/core')
+  await mkdir(core, { recursive: true })
+  for (const intact of [false, true]) {
+    if (intact) await writeFile(path.join(core, 'desktop-host.json'), JSON.stringify({ schema_version: 1, platform: 'darwin' }))
+    assert.equal(host.requiresManagedWork(core), true)
+    assert.throws(() => assertHostExecutionAllowed(core), { code: 'CRABOT_EXECUTION_UNAVAILABLE' })
+  }
+  assert.throws(() => host.requiresManagedWork(f.root), { code: 'CRABOT_EXECUTION_UNAVAILABLE' })
+  await select(f, 'user', 'c'.repeat(64))
+  assert.throws(() => host.requiresManagedWork(f.root), { code: 'CRABOT_CLI_INSTALLATION' })
 })
 
 test('a sealed program without a current verified installation cannot use the host path', async t => {
