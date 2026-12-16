@@ -329,6 +329,32 @@ test('outstanding Windows admissions are bounded before asynchronous reference l
   f.owner.close()
 })
 
+test('a previously reserved Windows job that reaches capacity settles only its own admission', async () => {
+  for (const exitConfirmed of [true, false]) {
+    const full = Object.assign(new Error('Windows work capacity is unavailable'), { code: 'CAPACITY_WAIT' })
+    const f = fixture({
+      prepareWindowsExecutionWork() { throw full },
+      terminateWindowsExecutionWork() { f.phase(exitConfirmed ? 'stopped' : 'stopping') },
+    }, { pids: 1 })
+    let previous
+    await assert.rejects(f.owner.prepare('bound work', signal), error => {
+      previous = error.work
+      return exitConfirmed ? error === full : error.code === 'OUTCOME_UNKNOWN'
+    })
+    if (!exitConfirmed) {
+      assert.equal(f.admitted.size, 1)
+      await assert.rejects(f.owner.prepare('bound work', signal), { code: 'CAPACITY_WAIT' })
+      f.phase('stopped')
+      previous.close()
+      previous.close()
+    }
+    assert.equal(f.admitted.size, 0)
+    assert.equal(f.calls.filter(call => call === 'close').length, 1)
+    assert.equal(f.calls.filter(call => call === 'resume').length, 0)
+    f.owner.close()
+  }
+})
+
 test('unconfirmed setup failure retains an admission until the same original job is closed', async () => {
   const f = fixture({ prepareWindowsExecutionWork() { throw new Error('setup interrupted') } }, { pids: 1 })
   let previous

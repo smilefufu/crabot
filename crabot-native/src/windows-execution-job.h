@@ -71,6 +71,11 @@ static DWORD Active(HANDLE job) {
   Check(QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &count, sizeof(count), nullptr), "Read original Windows job accounting");
   return count.ActiveProcesses;
 }
+static bool HasProcessCapacity(napi_env env, const Scope& scope, unsigned additional) {
+  if (static_cast<uint64_t>(Active(scope.job.value)) + additional <= scope.limit.processes) return true;
+  napi_throw_error(env, "CAPACITY_WAIT", "Windows work capacity is unavailable");
+  return false;
+}
 static napi_value StandardUser(napi_env env, napi_value*) {
   JobHandle primary, membership;
   Check(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &primary.value), "Inspect original Windows execution token");
@@ -162,10 +167,7 @@ static napi_value Reserve(napi_env env, napi_value* args) {
   auto scope = *Original<std::shared_ptr<Scope>>(env, args[0], scopeTag);
   if (!scope) throw std::runtime_error("Windows instance job is closed");
   CheckLimits(*scope);
-  if (Active(scope->job.value) >= scope->limit.processes) {
-    napi_throw_error(env, "CAPACITY_WAIT", "Windows work capacity is unavailable");
-    return nullptr;
-  }
+  if (!HasProcessCapacity(env, *scope, 1)) return nullptr;
   auto w = std::make_unique<Work>();
   w->parent = scope;
   w->job.value = CreateJobObjectW(nullptr, nullptr); Check(w->job.value != nullptr, "Create original Windows work job");
@@ -208,6 +210,7 @@ static napi_value Prepare(napi_env env, napi_value* args) {
   Check(UpdateProcThreadAttribute(entry, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs, sizeof(jobs), nullptr, nullptr), "Bind both original Windows jobs before launch");
   STARTUPINFOEXW startup{}; startup.StartupInfo.cb = sizeof(startup); startup.lpAttributeList = entry;
   PROCESS_INFORMATION child{}; auto environment = Environment(cwd);
+  if (!HasProcessCapacity(env, *w->parent, 1)) return nullptr;
   Check(CreateProcessW(image.c_str(), command.data(), nullptr, nullptr, FALSE,
     CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
     environment.data(), cwd.c_str(), &startup.StartupInfo, &child), "Prepare suspended Windows work");
@@ -219,6 +222,7 @@ static napi_value Prepare(napi_env env, napi_value* args) {
   const auto actualImage = PrivateFilePath(w->identity.executable);
   if (CompareStringOrdinal(actualImage.c_str(), -1, image.c_str(), -1, TRUE) != CSTR_EQUAL)
     throw std::runtime_error("Original Windows workload image changed");
+  if (!HasProcessCapacity(env, *w->parent, 0)) return nullptr;
   w->prepared = true;
   napi_value result; napi_get_undefined(env, &result); return result;
 }
@@ -232,6 +236,7 @@ static napi_value Resume(napi_env env, napi_value* args) {
   auto w = Original<Work>(env, args[0], workTag);
   if (!w->job.value || !w->prepared || w->resumed || w->stopping || RootExited(*w)) throw std::runtime_error("Windows work cannot be resumed");
   CheckLimits(*w->parent); Membership(*w);
+  if (!HasProcessCapacity(env, *w->parent, 0)) return nullptr;
   w->resumed = true;
   if (ResumeThread(w->thread.value) != 1) {
     w->stopping = true;

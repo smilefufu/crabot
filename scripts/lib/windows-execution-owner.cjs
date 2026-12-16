@@ -119,7 +119,12 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
       native.prepareWindowsExecutionWork(original, image, ['--config', policy], directory, [policy])
     } catch (cause) {
       let failure = cause
-      try { owned.cancel() } catch (stopError) { failure = new AggregateError([cause, stopError], 'Windows work still needs cancellation') }
+      const capacity = cause?.code === 'CAPACITY_WAIT'
+      try {
+        owned.cancel()
+        if (capacity) owned.close()
+      } catch (cleanupError) { failure = new AggregateError([cause, cleanupError], 'Windows work still needs cancellation or settlement') }
+      if (capacity && failure === cause) throw cause
       const error = new Error('Windows work creation could not be verified', { cause: failure })
       error.code = 'OUTCOME_UNKNOWN'
       Object.defineProperty(error, 'work', { value: owned })

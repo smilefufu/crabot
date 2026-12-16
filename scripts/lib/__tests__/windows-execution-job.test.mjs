@@ -105,7 +105,7 @@ test('protected Windows process limit covers sibling jobs and is reusable only a
   }
 
   for (const [budget, owner] of [[3, control], [2, limited]]) {
-    // Reserving before saturation lets the third prepare reach CreateProcessW.
+    // A reservation must check the current shared limit again at creation.
     const extra = owner.reserve()
     const original = owner.reserve()
     prepare(original, pair)
@@ -123,7 +123,7 @@ test('protected Windows process limit covers sibling jobs and is reusable only a
     } else {
       assert.throws(() => owner.reserve(), { code: 'CAPACITY_WAIT' })
       assert.throws(() => prepare(extra, probe), {
-        code: 'CRABOT_WINDOWS_EXECUTION_JOB', message: 'Prepare suspended Windows work (Windows 1816)',
+        code: 'CAPACITY_WAIT',
       })
       assert.throws(() => native.resumeWindowsExecutionWork(extra))
       native.terminateWindowsExecutionWork(extra)
@@ -143,7 +143,7 @@ test('protected Windows process limit covers sibling jobs and is reusable only a
   prepare(reused, probe)
   await runProbe(reused)
   assert.equal(native.observeWindowsExecutionWork(reused).instance_active_processes, 0)
-  t.diagnostic('same third process exited 37 at limit 3, got Win32 quota error 1816 at limit 2, exited 37 after both original processes stopped')
+  t.diagnostic('same third process exited 37 at limit 3, was denied at capacity 2 before execution, exited 37 after both original processes stopped')
 })
 
 test('losing the original Windows execution owner ends its remaining descendant and preserves another owner', windows, async t => {
