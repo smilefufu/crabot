@@ -279,9 +279,14 @@ export function ExecutionProtectionCard() {
       {disabled && <p role="alert" className="settings-card__hint">
         Crabot 正以你的账号直接运行命令和工具，可以访问该账号可用的文件和凭据。
       </p>}
-      {needsRestart && <p className="settings-card__hint">
-        {user.desired_policy === 'enabled' ? '已保存开启沙盒' : '已保存关闭沙盒'}，重启 Crabot 后生效。
-      </p>}
+      {needsRestart && <>
+        <p className="settings-card__hint">{user.desired_policy === 'enabled' ? '已保存开启沙盒' : '已保存关闭沙盒'}，重启 Crabot 后生效。</p>
+        <p className="settings-card__hint">
+          请先保存手头的工作。桌面版请在菜单中选「退出 CRABOT」，按提示选「停止服务并退出」，等应用退出后重新打开。
+          {!isDesktop && <>命令行版请在原实例所在电脑上运行 <code>crabot restart</code>。</>}
+          重启完成后，回到这里点「重新核验」。
+        </p>
+      </>}
       {user?.desired_policy === 'disabled' && <Button variant="secondary" disabled={checking || saving}
         onClick={() => void savePolicy('enabled')}>重新开启沙盒</Button>}
       {!checking && canDisable &&
