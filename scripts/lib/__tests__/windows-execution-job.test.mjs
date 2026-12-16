@@ -70,6 +70,7 @@ test('protected Windows work keeps a detached descendant and cancels only the or
   const script="const c=require('node:child_process').spawn(process.execPath,['-e','setTimeout(()=>{},18000)'],{detached:true,windowsHide:true,stdio:'ignore'});c.unref();require('node:fs').writeFileSync(process.argv[1],JSON.stringify({pid:c.pid,parent:process.pid}))"
   const original=prepare(process.execPath,['-e',script,witness])
   const sibling=prepare(process.execPath,['-e','setTimeout(()=>{},18000)'])
+  const originalSibling=native.observeWindowsExecutionWork(sibling).process
   native.resumeWindowsExecutionWork(sibling);native.resumeWindowsExecutionWork(original)
   await until(()=>native.observeWindowsExecutionWork(original).exit_code===0)
   const late=native.observeWindowsExecutionWork(original), record=JSON.parse(await readFile(witness,'utf8'))
@@ -85,7 +86,11 @@ test('protected Windows work keeps a detached descendant and cancels only the or
   await until(()=>native.observeWindowsExecutionWork(original).state==='stopped' && native.isProcessExited(record.pid))
   const other=native.observeWindowsExecutionWork(sibling)
   assert.equal(other.state,'running')
-  assert.equal(other.instance_active_processes,1)
+  assert.equal(other.exit_code,null)
+  assert.ok(native.sameProcess(originalSibling,native.inspectProcess(other.process.pid)))
+  // Windows may keep a console host in the sibling Job until its Node exits.
+  assert.ok(other.active_processes >= 1)
+  assert.equal(other.instance_active_processes,other.active_processes)
 })
 
 test('protected Windows process limit covers sibling jobs and is reusable only after the first tree exits', windows, async t => {
