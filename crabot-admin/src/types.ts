@@ -1973,6 +1973,7 @@ export interface MediaUsage {
 
 /** 聊天消息 */
 export interface ChatMessage {
+  intake?: import('crabot-client').ChatIntakeResult
   message_id: string
   role: 'user' | 'assistant'
   content: MessageContent

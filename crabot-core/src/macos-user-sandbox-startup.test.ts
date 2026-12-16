@@ -3,6 +3,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { isExecutionProtectionStatus } from 'crabot-shared'
+import * as macVmStartup from './macos-user-vm-startup.js'
+import type { MacUserVmPhysicalOwner } from './macos-user-vm-physical-owner.js'
 import { unpreparedUserSandbox } from './user-sandbox-startup.js'
 
 const cleanups: (() => void)[] = []
@@ -38,6 +40,36 @@ describe.skipIf(process.platform !== 'darwin')('unprepared self-contained Mac Ap
     fs.writeFileSync(f.file, 'unreadable record')
     expect(await protection!.observe()).toMatchObject({ state: 'not_ready', reason_codes: ['CONTROL_UNVERIFIED'] })
     await expect(protection!.assertReady()).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
+  })
+
+  it('keeps a registered management check separate from starting work and closes safely while it is verifying', async () => {
+    const f = appFixture(), startup = unpreparedUserSandbox(f.core, f.data)!
+    const recovery = startup.recoverOriginalVm!()
+    expect(startup.recoverOriginalVm!()).toBe(recovery)
+    expect(await startup.bindMacProtectedWork!()).toBeUndefined()
+    await Promise.all([startup.closeMacUserVm!(), startup.closeMacUserVm!(), recovery])
+    expect(await startup.bindMacProtectedWork!()).toBeUndefined()
+    await expect(startup.assertReady()).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
+  })
+
+  it.each(['current-agent', 'host-still-allowed'] as const)('keeps work refused when a ready guest cannot cover this Agent route: %s', async route => {
+    const f = appFixture(), startup = unpreparedUserSandbox(f.core, f.data)!
+    const host = require('../../scripts/lib/system-host-execution.cjs')
+    expect(host.requiresManagedWork(f.core)).toBe(false)
+    if (route === 'host-still-allowed') {
+      vi.spyOn(host, 'requiresManagedWork').mockReturnValue(true)
+      vi.spyOn(host, 'assertHostExecutionAllowed').mockReturnValue(undefined)
+    }
+    const open = vi.fn(async () => ({ status: { state: 'ready', reason_codes: [],
+      owner: { instance_id: 'a'.repeat(64), runtime_id: 'b'.repeat(64) } }, client: { close() {} } }))
+    const owner = { currentWork: () => open, closeForCore: vi.fn() }
+    vi.spyOn(macVmStartup, 'retainMacUserVmForCore').mockResolvedValue({ owner: owner as unknown as MacUserVmPhysicalOwner })
+    await startup.recoverOriginalVm!()
+    expect(await startup.bindMacProtectedWork!()).toBeUndefined()
+    expect(open).not.toHaveBeenCalled()
+    await expect(startup.assertReady()).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
+    await startup.closeMacUserVm!()
+    expect(owner.closeForCore).toHaveBeenCalledOnce()
   })
 
   it('reports an unknown observation while checking original VM storage and never rechecks on read', async () => {

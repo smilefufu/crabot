@@ -3,6 +3,7 @@
  */
 
 import fs from 'node:fs/promises'
+import { constants } from 'node:fs'
 import path from 'node:path'
 import { IncomingMessage } from 'node:http'
 import { Socket } from 'node:net'
@@ -10,7 +11,9 @@ import { WebSocket, WebSocketServer } from 'ws'
 import { generateId, generateTimestamp, RpcError, sha256CanonicalJson, type RpcClient, type TaskId,
   EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE, isExecutionProtectionUnavailable } from 'crabot-shared'
 import { createHash } from 'node:crypto'
-import { ChatClientMessageSchema } from 'crabot-client'
+import { ChatClientMessageSchema, type ChatIntakeResult, type ChatIntakeState } from 'crabot-client'
+import { isSystemAdminChatIntakeResult } from 'crabot-shared/dist/system-admin-chat-intake.js'
+import { isDeepStrictEqual } from 'node:util'
 import { AdminChatAssertions } from './admin-chat-assertions.js'
 import { ChatRequestIndex } from './chat-request-index.js'
 import { ChatDeliveryJournalStore, type ChatDeliveryJournalRecord } from './chat-delivery-journal.js'
@@ -93,6 +96,32 @@ function assertValidRequestId(requestId: string): void {
   }
 }
 
+async function readOriginalSystemJournal(dataDir: string, file: string): Promise<string> {
+  const dir = path.dirname(file)
+  const root = await fs.realpath(dataDir)
+  const source = await fs.lstat(dir)
+  if (source.uid !== process.getuid?.() || !source.isDirectory() || (source.mode & 0o077) !== 0
+    || await fs.realpath(dir) !== path.join(root, 'chat-inbound-dispatch-journal')) throw new Error('Unverified chat origin')
+  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    const st = await handle.stat()
+    if (!st.isFile() || st.uid !== source.uid || st.nlink !== 1 || (st.mode & 0o077) !== 0
+      || !Number.isSafeInteger(st.size) || st.size > 8 * 1024 * 1024) throw new Error('Unverified chat origin')
+    // Bound even a file that grows or is replaced while open.
+    const buffer = Buffer.alloc(st.size + 1)
+    let offset = 0
+    while (offset < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset)
+      if (!bytesRead) break
+      offset += bytesRead
+    }
+    const after = await handle.stat(), current = await fs.lstat(file)
+    if (offset !== st.size || after.size !== st.size || after.ctimeMs !== st.ctimeMs || current.dev !== st.dev
+      || current.ino !== st.ino) throw new Error('Unverified chat origin')
+    return buffer.toString('utf8', 0, offset)
+  } finally { await handle.close() }
+}
+
 export class ChatManager {
   private messages: Map<string, ChatMessage> = new Map()
   private wsServer: WebSocketServer | null = null
@@ -104,6 +133,7 @@ export class ChatManager {
   private readonly requestIndex: ChatRequestIndex
   /** P6-A §3.4/§11.8：delivery 事务 journal（prepared/committing/committed/rolled_back）。 */
   private readonly deliveryJournal: ChatDeliveryJournalStore
+  private readonly legacyTextIntakes = new Map<string, { requestId: string; state: ChatIntakeState }>()
   private readonly inboundDispatches = new Set<string>()
   private readonly inboundAbort = new AbortController()
   private onChatSessionReady: (() => void) | null = null
@@ -116,6 +146,7 @@ export class ChatManager {
     private readonly verifyJwt: (token: string, secret: string, dataDir: string) => Promise<unknown>,
     private readonly mediaStore: MediaStore,
     private readonly verifyExecutionReady?: () => Promise<void>,
+    private readonly managedSystemText = false,
   ) {
     this.messagesFilePath = path.join(dataDir, 'chat_messages.json')
     this.assertions = new AdminChatAssertions(dataDir, jwtSecret)
@@ -335,9 +366,10 @@ export class ChatManager {
     return path.join(this.dataDir, 'chat-inbound-dispatch-journal', `${requestId}.json`)
   }
 
-  private async readInboundJournal(requestId: string): Promise<InboundDispatchJournalRecord | null> {
+  private async readInboundJournal(requestId: string, verifyFile = false): Promise<InboundDispatchJournalRecord | null> {
     try {
-      const raw = await fs.readFile(this.inboundJournalPath(requestId), 'utf-8')
+      const file = this.inboundJournalPath(requestId)
+      const raw = verifyFile ? await readOriginalSystemJournal(this.dataDir, file) : await fs.readFile(file, 'utf-8')
       return JSON.parse(raw) as InboundDispatchJournalRecord
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
@@ -500,6 +532,51 @@ export class ChatManager {
     }
   }
 
+  /** An old outbox may identify the original input, but cannot grant a new dispatch. */
+  async getSystemTextIntake(requestId: string): Promise<ChatIntakeResult | undefined> {
+    assertValidRequestId(requestId)
+    if (!this.managedSystemText) return
+    return this.requestIndex.withMutex(requestId, async () => {
+      const index = this.requestIndex.get(requestId)
+      let record: InboundDispatchJournalRecord | null | undefined
+      try { record = await this.readInboundJournal(requestId, true) } catch { /* Unknown differs from an absent old outbox. */ }
+      const visible = this.messages.get(index?.user_message_id ?? record?.message?.platform_message_id ?? '')
+      if (this.inboundAbort.signal.aborted || visible?.role !== 'user' || visible.request_id !== requestId
+        || visible.content.type !== 'text' || typeof visible.content.text !== 'string'
+        || !isDeepStrictEqual(visible.content, { type: 'text', text: visible.content.text })) return
+      let state: ChatIntakeState = 'needs_review'
+      const fingerprint = computeInboundFingerprintV1({ text: visible.content.text, files: [] })
+      const original = {
+        platform_message_id: visible.message_id, session: { session_id: 'admin-chat', channel_id: 'admin-web', type: 'private' },
+        sender: { friend_id: 'master', platform_user_id: 'master', platform_display_name: 'Master' },
+        content: visible.content, features: { is_mention_crab: false }, platform_timestamp: visible.timestamp,
+      }
+      if (index?.request_id === requestId && index.session_id === 'admin-chat' && index.user_message_id === visible.message_id
+        && index.fingerprint === fingerprint && (record === null || (record?.kind === 'admin_chat_inbound_dispatch'
+          && record.request_id === requestId && record.fingerprint === fingerprint && isDeepStrictEqual(record.message, original)))) {
+        if (record?.status === 'execution_protection_blocked') state = record.status
+        else {
+          try {
+            const port = await this.resolveAgentPort()
+            if (port && !this.inboundAbort.signal.aborted) {
+              const reply = await this.rpcClient.callSensitive(port, 'get_system_admin_chat_intake', {
+                manager_key: 'admin-web::admin-chat', request_id: requestId, payload_sha256: sha256CanonicalJson(original),
+              }, 'admin-web', { timeoutMs: 2500 })
+              if (isSystemAdminChatIntakeResult(reply) && reply.state !== 'unconfirmed' && reply.state !== 'conflict') state = reply.state
+            }
+          } catch { /* Receipt lookup never authorizes an unknown handoff. */ }
+        }
+      }
+      const current = this.messages.get(visible.message_id)
+      if (this.inboundAbort.signal.aborted || current?.role !== 'user' || current.request_id !== requestId
+        || current.timestamp !== visible.timestamp || !isDeepStrictEqual(current.content, visible.content)) return
+      if (this.legacyTextIntakes.has(visible.message_id) || this.legacyTextIntakes.size < 4096) {
+        this.legacyTextIntakes.set(visible.message_id, { requestId, state })
+      }
+      return { request_id: requestId, state }
+    })
+  }
+
   /** startup：开放 chat ingress 前恢复 pending_dispatch 的入站 outbox。 */
   async reconcileInboundDispatches(): Promise<void> {
     let entries: string[]
@@ -513,7 +590,17 @@ export class ChatManager {
       if (!entry.endsWith('.json')) continue
       try {
         const record = await this.readInboundJournal(entry.slice(0, -'.json'.length))
-        if (!record || record.status !== 'pending_dispatch') continue
+        if (!record) continue
+        if (this.managedSystemText && record.message?.content?.type !== 'file' && record.message?.content?.type !== 'image') {
+          // A pre-intake outbox has no durable proof that it never crossed the old RPC boundary.
+          if (record.request_id === entry.slice(0, -5) && record.message?.content?.type === 'text'
+            && this.messages.get(record.message.platform_message_id)?.request_id === record.request_id
+            && this.legacyTextIntakes.size < 4096) {
+            this.legacyTextIntakes.set(record.message.platform_message_id, { requestId: record.request_id, state: 'needs_review' })
+          }
+          continue
+        }
+        if (record.status !== 'pending_dispatch') continue
         // 崩在 journal 与 recordAdmission 之间：重放前先把 index 补上（journal 自持
         // fingerprint），否则 Agent 回答回来会被 pending 前置校验永久拒收。
         const existing = this.requestIndex.get(record.request_id)
@@ -1025,13 +1112,21 @@ export class ChatManager {
     }
 
     // 限制数量
-    return messages.slice(0, limit)
+    const page = messages.slice(0, limit)
+    if (!this.managedSystemText) return page
+    return page.map(message => {
+      const { intake: _oldProjection, ...original } = message
+      const seen = message.role === 'user' ? this.legacyTextIntakes.get(message.message_id) : undefined
+      return seen && seen.requestId === message.request_id
+        ? { ...original, intake: { request_id: seen.requestId, state: seen.state } } : original
+    })
   }
 
   /** 删除单条消息并广播（返回是否命中） */
   async deleteMessage(messageId: string): Promise<boolean> {
     if (!this.messages.has(messageId)) return false
     this.messages.delete(messageId)
+    this.legacyTextIntakes.delete(messageId)
     await this.saveData()
     this.pushToClient({ type: 'chat_message_deleted', message_id: messageId })
     return true
@@ -1039,6 +1134,7 @@ export class ChatManager {
 
   async clearMessages(): Promise<void> {
     this.messages.clear()
+    this.legacyTextIntakes.clear()
     await this.saveData()
   }
 

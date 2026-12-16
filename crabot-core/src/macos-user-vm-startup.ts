@@ -76,12 +76,28 @@ export async function selectedMacUserVmCore(coreRoot: string, dataDir: string): 
     node: expectedNode, coreGeneration: local.generation, assertCurrent }
 }
 
-export async function recoverMacUserVmForCore(coreRoot: string, dataDir: string): Promise<ExecutionControlReasonCode | undefined> {
+interface MacCoreVmRecovery { reason?: ExecutionControlReasonCode; owner?: MacUserVmPhysicalOwner }
+
+export function retainMacUserVmOwner(selected: MacUserVmSelectedInstallation): MacCoreVmRecovery {
+  const physical = new MacUserVmPhysicalOwner(selected)
+  try {
+    const reason = physical.recoverStatusReason()
+    if (!reason) return { owner: physical }
+    physical.close()
+    return { reason }
+  } catch (error) { physical.close(); throw error }
+}
+
+export async function retainMacUserVmForCore(coreRoot: string, dataDir: string): Promise<MacCoreVmRecovery> {
   try {
     const selected = await selectedMacUserVmCore(coreRoot, dataDir)
-    if (!selected) return undefined
-    const physical = new MacUserVmPhysicalOwner(selected)
-    try { return physical.recoverStatusReason() }
-    finally { physical.close() }
-  } catch (error) { return error === missingRegistration ? 'STORAGE_UNAVAILABLE' : 'CONTROL_UNVERIFIED' }
+    return selected ? retainMacUserVmOwner(selected) : {}
+  } catch (error) { return { reason: error === missingRegistration ? 'STORAGE_UNAVAILABLE' : 'CONTROL_UNVERIFIED' } }
+}
+
+/** One-shot diagnostics must never keep the installation writer. */
+export async function recoverMacUserVmForCore(coreRoot: string, dataDir: string): Promise<ExecutionControlReasonCode | undefined> {
+  const { owner, reason } = await retainMacUserVmForCore(coreRoot, dataDir)
+  owner?.close()
+  return reason
 }
