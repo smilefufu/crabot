@@ -55,10 +55,10 @@ export const desktopMaintenanceBootstrap = Object.freeze([
   'scripts/lib/workspace-maintenance.cjs',
 ])
 
-// Only the self-contained Mac GUI prepares its VM while selecting personal data.
+// The self-contained Mac GUI prepares personal execution records while selecting its data.
 export function desktopGuiBootstrap(platform = process.platform) {
   if (platform !== 'darwin') return desktopMaintenanceBootstrap
-  return [...desktopMaintenanceBootstrap, 'scripts/lib/macos-vm-installation.mjs',
+  return [...desktopMaintenanceBootstrap, 'scripts/lib/macos-vm-installation.mjs', 'scripts/lib/macos-seatbelt-installation.mjs',
     'scripts/lib/cli-location.cjs', 'scripts/lib/macos-vm-release.cjs', 'scripts/lib/macos-managed-release.cjs']
 }
 

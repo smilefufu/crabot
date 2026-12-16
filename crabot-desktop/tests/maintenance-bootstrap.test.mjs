@@ -29,6 +29,8 @@ test('the GUI ships its exact fixed maintenance bootstrap and loads it independe
   if (process.platform === 'darwin') {
     const vm = await import(pathToFileURL(path.join(bootstrap, 'scripts/lib/macos-vm-installation.mjs')).href)
     assert.equal(typeof vm.prepareInstalledMacVm, 'function')
+    const native = await import(pathToFileURL(path.join(bootstrap, 'scripts/lib/macos-seatbelt-installation.mjs')).href)
+    assert.equal(typeof native.prepareInstalledMacAccount, 'function')
   }
   for (const file of ['installation-entries.js', 'installation-removal.js', 'login-startup.js']) await fs.copyFile(path.join(desktop, 'dist', file), path.join(source, 'dist', file))
   await fs.writeFile(path.join(source, 'package.json'), '{"type":"module"}')
@@ -48,7 +50,7 @@ test('the GUI ships its exact fixed maintenance bootstrap and loads it independe
 
 test('the packaged macOS GUI requires its first-launch VM preparation and its static dependencies', async () => {
   const { verifyDesktopAsar } = await import('../../scripts/lib/desktop-asar.mjs')
-  for (const file of ['macos-vm-installation.mjs', 'cli-location.cjs', 'macos-vm-release.cjs', 'macos-managed-release.cjs']) {
+  for (const file of ['macos-vm-installation.mjs', 'macos-seatbelt-installation.mjs', 'cli-location.cjs', 'macos-vm-release.cjs', 'macos-managed-release.cjs']) {
     const reader = { statFile: (_archive, entry) => {
       if (entry === path.posix.join('dist/bootstrap/scripts/lib', file)) throw Error('missing ' + file)
     } }
