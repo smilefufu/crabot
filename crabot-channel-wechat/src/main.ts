@@ -1,11 +1,15 @@
 import path from 'node:path'
 import { mountChannel, type ChannelPluginContext } from 'crabot-shared'
+import type { SystemChannelReceiver } from 'crabot-shared/dist/channel-plugin.js'
 import { WechatChannel, type WechatChannelInitConfig } from './wechat-channel.js'
 
 export const name = 'crabot-channel-wechat'
 export const inject = ['crabotChannels']
 export async function apply(ctx: ChannelPluginContext, config: WechatChannelInitConfig): Promise<void> {
   return mountChannel(ctx, new WechatChannel(config))
+}
+export async function applySystemChannel(ctx: ChannelPluginContext, config: WechatChannelInitConfig, receiver: SystemChannelReceiver): Promise<void> {
+  return mountChannel(ctx, new WechatChannel(config, receiver))
 }
 export function createConfig(env: NodeJS.ProcessEnv = process.env): WechatChannelInitConfig {
   const id = env.Crabot_MODULE_ID ?? env.CRABOT_MODULE_ID

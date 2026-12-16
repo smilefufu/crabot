@@ -3,11 +3,11 @@ import { lstat, open, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 
 /** Idempotent writes for an authenticated original resource. A retry may compare the same bytes; it never overwrites a previous original. */
-export async function persistBoundFeishuMedia(dir: string, id: string, extension: string, bytes: Buffer): Promise<string> {
+export async function persistBoundChannelFile(dir: string, id: string, extension: string, bytes: Buffer): Promise<string> {
   if (!/^[0-9a-f]{64}$/.test(id) || !/^\.[a-zA-Z0-9]{1,8}$/.test(extension)
-    || await realpath(dir) !== dir) throw Error('不能核实飞书原附件目录。')
+    || await realpath(dir) !== dir) throw Error('不能核实原渠道附件目录。')
   const source = await lstat(dir)
-  if (!source.isDirectory() || source.uid !== process.getuid?.() || (source.mode & 0o022)) throw Error('不能核实飞书原附件目录。')
+  if (!source.isDirectory() || source.uid !== process.getuid?.() || (source.mode & 0o022)) throw Error('不能核实原渠道附件目录。')
   const file = join(dir, id + extension)
   let created = true
   const fd = await open(file, 'wx', 0o600).catch(error => {

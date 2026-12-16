@@ -36,7 +36,7 @@ export async function verifySystemChannelMedia(adminDir: string, origin: SystemC
     if (!folder.isDirectory() || folder.uid !== process.getuid?.() || (folder.mode & 0o022) || await realpath(dir) !== dir) throw new Error()
     const proofs: SystemChannelMediaProof[] = []
     if (content.handle) {
-      if (ids.length !== 1 || !['channel-telegram', 'channel-feishu'].includes(origin.implementation_id) || !/^fm_[a-f0-9]{12}$/.test(content.handle)) throw new Error()
+      if (ids.length !== 1 || !['channel-telegram', 'channel-feishu', 'channel-wechat'].includes(origin.implementation_id) || !/^fm_[a-f0-9]{12}$/.test(content.handle)) throw new Error()
       const file = join(dir, 'media-handles.json')
       const fd = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW)
       try {
@@ -55,6 +55,12 @@ export async function verifySystemChannelMedia(adminDir: string, origin: SystemC
           || credential.platform_session_id !== original.platform_session_id || credential.platform_message_id !== original.message.platform_message_id) throw new Error()
         if (origin.implementation_id === 'channel-telegram') {
           if (typeof credential.file_id !== 'string' || !credential.file_id) throw new Error()
+        } else if (origin.implementation_id === 'channel-wechat') {
+          if (!account.platform_bot_id || !/^[a-f0-9]{64}$/.test(account.platform_service_id ?? '') || original.platform_tenant_id !== undefined
+            || credential.platform_bot_id !== account.platform_bot_id || credential.platform_service_id !== account.platform_service_id
+            || credential.platform_sender_id !== original.message.sender.platform_user_id || credential.platform_timestamp !== original.message.platform_timestamp
+            || credential.message_id !== original.message.platform_message_id || content.type !== 'file'
+            || systemChannelAttachmentId(account, '', original.platform_session_id, credential.message_id, 'file:' + credential.message_id) !== ids[0]) throw new Error()
         } else if (!original.platform_tenant_id || !account.platform_bot_id || !['feishu', 'lark'].includes(account.platform_service_id ?? '')
           || credential.platform_service_id !== account.platform_service_id || credential.platform_bot_id !== account.platform_bot_id
           || credential.platform_tenant_id !== original.platform_tenant_id || typeof credential.file_key !== 'string' || !credential.file_key
