@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import fs from 'node:fs'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { RuntimeRpcError } from 'crabot-shared'
@@ -159,7 +160,19 @@ export function createMacUserOwnerAuthentication(coreRoot: string,
   if (process.platform !== 'darwin') throw unavailable()
   const native = require('../../scripts/lib/process-identity.cjs')
   const build = require('../../scripts/lib/native-build.cjs')
+  // Keep the physical original selected by the trusted startup facility, including across human verification.
+  const inspect = () => {
+    const file: string = build.resolveMacUserSandboxOwner(coreRoot)
+    const s = fs.lstatSync(file, { bigint: true })
+    if (!s.isFile() || s.nlink !== 1n || (s.mode & 0o7022n) !== 0n) throw unavailable()
+    return { file, identity: [s.dev, s.ino, s.uid, s.mode, s.size, s.ctimeNs] }
+  }
+  const original = inspect()
   return new MacUserOwnerAuthentication({ assertOwner: () => owner.assertOwner(),
     requireCurrent: (change, signal) => owner.requireCurrent(change, signal), inspectProcess: pid => native.inspectProcess(pid),
-    program: () => build.resolveMacUserSandboxOwner(coreRoot) })
+    program: () => {
+      const current = inspect()
+      if (!isDeepStrictEqual(current, original)) throw unavailable()
+      return current.file
+    } })
 }

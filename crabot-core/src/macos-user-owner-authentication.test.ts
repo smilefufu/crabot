@@ -1,4 +1,6 @@
 import { EventEmitter } from 'node:events'
+import fs from 'node:fs'
+import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it, vi } from 'vitest'
@@ -67,6 +69,26 @@ describe.skipIf(process.platform !== 'darwin')('fixed macOS owner authentication
       env: { PATH: '/usr/bin:/bin', LANG: 'C' }, cwd: '/', killSignal: 'SIGKILL', maxBuffer: 16384,
     } })
     expect(Object.isFrozen(f.requireCurrent.mock.calls[0][0])).toBe(true)
+  })
+
+  it('rejects changes to the original authentication executable while rechecking the human before launch', async () => {
+    const f = fixture(), root = fs.realpathSync(fs.mkdtempSync('/private/tmp/crabot-mac-auth-original-'))
+    f.change.owner = String(process.getuid!())
+    const directory = path.join(root, 'crabot-native/build/Release'), program = path.join(directory, 'crabot-user-sandbox-owner')
+    try {
+      fs.mkdirSync(directory, { recursive: true }); fs.writeFileSync(program, 'original', { mode: 0o700 })
+      for (const replace of [true, false]) {
+        let checks = 0
+        const host = { assertOwner() {}, async requireCurrent() {
+          if (checks++) return
+          if (replace) { fs.renameSync(program, program + '.saved'); fs.copyFileSync(program + '.saved', program) }
+          else fs.writeFileSync(program, 'modified')
+        } }
+        const auth = createMacUserOwnerAuthentication(root, host)
+        await expect(auth.authenticate(f.change, new AbortController().signal)).rejects.toMatchObject({ code: 'NOT_READY' })
+        expect(mocks.execFile).not.toHaveBeenCalled()
+      }
+    } finally { fs.rmSync(root, { recursive: true, force: true }) }
   })
 
   it.each(['owner', 'expires_at', 'extra'] as const)('rejects invalid %s before dispatch', async field => {
