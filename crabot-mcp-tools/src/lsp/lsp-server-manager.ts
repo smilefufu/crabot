@@ -29,10 +29,6 @@ export class LspServerManager {
   private stopping: Promise<void> | null = null
   /** Extension -> serverName mapping */
   private readonly extensionMap: Map<string, string> = new Map()
-  /** Tracking which files are open on which server: fileUri -> serverName */
-  private readonly openFiles: Map<string, string> = new Map()
-  /** Version counter per file URI for didChange notifications */
-  private readonly fileVersions: Map<string, number> = new Map()
 
   constructor(private readonly cwd: string) {}
 
@@ -89,7 +85,7 @@ export class LspServerManager {
 
     const fileUri = pathToFileUri(filePath)
 
-    if (this.openFiles.has(fileUri)) {
+    if (server.openDocumentVersions.has(fileUri)) {
       return
     }
 
@@ -107,8 +103,7 @@ export class LspServerManager {
       },
     })
 
-    this.openFiles.set(fileUri, serverName)
-    this.fileVersions.set(fileUri, 1)
+    server.openDocumentVersions.set(fileUri, 1)
   }
 
   /**
@@ -124,14 +119,14 @@ export class LspServerManager {
     const fileUri = pathToFileUri(filePath)
 
     // If file hasn't been opened, open it first
-    if (!this.openFiles.has(fileUri)) {
+    const currentVersion = server.openDocumentVersions.get(fileUri)
+    if (currentVersion === undefined) {
       await this.openFile(filePath, content)
       return
     }
 
-    const currentVersion = this.fileVersions.get(fileUri) ?? 1
     const nextVersion = currentVersion + 1
-    this.fileVersions.set(fileUri, nextVersion)
+    server.openDocumentVersions.set(fileUri, nextVersion)
 
     server.sendNotification('textDocument/didChange', {
       textDocument: {
@@ -178,8 +173,7 @@ export class LspServerManager {
       },
     })
 
-    this.openFiles.delete(fileUri)
-    this.fileVersions.delete(fileUri)
+    server.openDocumentVersions.delete(fileUri)
   }
 
   /**
@@ -196,7 +190,7 @@ export class LspServerManager {
     const fileUri = pathToFileUri(filePath)
 
     // Auto-open file if not yet tracked
-    if (!this.openFiles.has(fileUri)) {
+    if (!server.openDocumentVersions.has(fileUri)) {
       const content = await readFile(filePath, 'utf-8')
       await this.openFile(filePath, content)
     }
@@ -212,8 +206,6 @@ export class LspServerManager {
     const clients = [...this.servers.values()]
     this.servers.clear()
     this.extensionMap.clear()
-    this.openFiles.clear()
-    this.fileVersions.clear()
     this.configs.clear()
     this.stopping = Promise.allSettled(clients.map(async ready => (await ready).stop())).then(() => {
       this.stopping = null
