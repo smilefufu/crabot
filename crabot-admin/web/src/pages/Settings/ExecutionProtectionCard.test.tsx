@@ -311,6 +311,7 @@ it('keeps work blocked and gives a next step when the Windows launch identity st
 })
 
 it.each([
+  ['CONTROL_UNVERIFIED', '这次启动的执行保护待核验', /原安装账号和数据目录.*保存.*退出.*从原安装重新启动 Crabot.*重新核验.*复制脱敏诊断.*管理员/],
   ['STORAGE_UNAVAILABLE', '任务文件或原运行记录暂时无法核实', /保留原.*数据目录.*磁盘空间.*重新启动 Crabot/],
   ['BACKEND_UNAVAILABLE', '本机沙盒暂不可用', /macOS 15.*完整安装包.*重新启动 Crabot/],
   ['RESOURCE_UNVERIFIED', '这台 Mac 的任务资源保护待核验', /重新核验.*脱敏诊断.*macOS 版本.*芯片.*已验证/],
