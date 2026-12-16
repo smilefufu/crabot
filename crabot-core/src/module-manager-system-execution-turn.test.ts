@@ -103,11 +103,20 @@ it('derives the child flag after environment overrides only for the bound fixed 
     ['admin-web', 'admin', true, false], ['admin-web', 'admin', false, false],
     ['channel-probe', 'channel', true, true], ['admin-web', 'channel', true, true],
   ] as const) {
-    const { manager } = fixture(enabled ? async () => waiting : undefined)
-    manager.processes.clear()
-    manager.modules.set(id, { module_id: id, module_type: type, is_installed: installed, status: 'stopped',
+    const { manager, child } = fixture(enabled ? async () => waiting : undefined)
+    const runtime = { module_id: id, module_type: type, is_installed: installed, status: 'stopped',
       entry: 'node -e 0', env: { CRABOT_SYSTEM_EXECUTION_TURNS: '1', crabot_system_execution_turns: '1' },
-      port: 19981, auto_restart: false })
+      port: 19981, auto_restart: false }
+    if (type === 'channel') {
+      const cwd = path.join(manager.logsDir, 'registered-plugin')
+      Object.assign(runtime, { cwd, entry: `node "${path.join(__dirname, 'channel-host.js')}"` })
+      Object.assign(runtime.env, { CRABOT_MODULE_ID: id, CRABOT_CHANNEL_IMPLEMENTATION_ID: 'channel-telegram',
+        CRABOT_CHANNEL_PLUGIN_PATH: path.join(cwd, 'dist/main.js') })
+      expect(() => manager.systemChannelForStart(runtime)).toThrow()
+      manager.rememberSelectedChannel(runtime, runtime, { runtimeChild: child })
+    }
+    manager.processes.clear()
+    manager.modules.set(id, runtime)
     await expect(manager.startModuleProcess(id)).rejects.toThrow('end of test at spawn')
   }
   expect(captured).toEqual(['1', undefined, undefined, undefined])
