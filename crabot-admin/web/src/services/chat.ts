@@ -1,4 +1,4 @@
-import { ChatClient, ChatConnection, ClientError, createChatRequest, createRequestId } from 'crabot-client'
+import { ChatClient, ChatConnection, ClientError, type ChatIntakeAction, createChatRequest, createRequestId } from 'crabot-client'
 import { storage } from '../utils/storage'
 import { getWebClient } from './api'
 import { adminUrl, desktopConnection, getDesktopState, isDesktop } from './desktop-host'
@@ -40,6 +40,8 @@ class ChatService extends ChatConnection {
     return { message, request_id: request.request_id }
   }
   async sendMessage(text: string, requestId?: string) { return this.sendMessageWithAttachments(text, [], requestId) }
+  readIntake(id: string, signal?: AbortSignal) { return this.client.intake(id, { signal }) }
+  changeIntake(id: string, action: ChatIntakeAction, signal?: AbortSignal) { return this.client.changeIntake(id, action, { signal }) }
   deleteMessage(messageId: string) { return this.client.delete(messageId) }
   clearMessages() { return this.client.clear() }
   mediaSrc(mediaUrl: string) {
