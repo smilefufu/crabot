@@ -37,13 +37,37 @@ test('source remains on its development path and only managed personal releases 
   assert.doesNotThrow(() => assertHostExecutionAllowed(source.directory))
   assert.equal(host.requiresManagedWork(source.directory), false)
   await select(source, 'user')
-  if (process.platform === 'darwin') {
+  if (process.platform === 'darwin' || process.platform === 'win32') {
     assert.throws(() => assertHostExecutionAllowed(source.root), { code: 'CRABOT_EXECUTION_UNAVAILABLE' })
     assert.equal(host.requiresManagedWork(source.root), true)
   } else {
     assert.doesNotThrow(() => assertHostExecutionAllowed(source.root))
     assert.equal(host.requiresManagedWork(source.root), false)
   }
+})
+
+test('Windows personal installs require managed work even when no execution backend is ready', async t => {
+  const original = Object.getOwnPropertyDescriptor(process, 'platform')
+  Object.defineProperty(process, 'platform', { ...original, value: 'win32' })
+  t.after(() => Object.defineProperty(process, 'platform', original))
+  const f = await fixture(t)
+  assert.equal(host.requiresManagedWork(f.directory), false)
+  assert.doesNotThrow(() => assertHostExecutionAllowed(f.directory))
+  await select(f, 'user')
+  assert.equal(host.requiresManagedWork(f.root), true)
+  assert.throws(() => assertHostExecutionAllowed(f.root), { code: 'CRABOT_EXECUTION_UNAVAILABLE', message: /Windows/ })
+  await select(f, 'user', 'c'.repeat(64))
+  assert.throws(() => host.requiresManagedWork(f.root), { code: 'CRABOT_CLI_INSTALLATION' })
+
+  const core = path.join(f.directory, 'program', 'core')
+  await mkdir(core, { recursive: true })
+  await writeFile(path.join(core, 'core-files.json'), '{}')
+  const current = t.mock.method(location, 'assertSelectedCli', () => ({ scope: 'desktop', selected: true, coreRoot: core }))
+  assert.equal(host.requiresManagedWork(core), true)
+  assert.throws(() => assertHostExecutionAllowed(core), { code: 'CRABOT_EXECUTION_UNAVAILABLE', message: /Windows/ })
+  current.mock.mockImplementation(() => null)
+  assert.throws(() => host.requiresManagedWork(core), { code: 'CRABOT_EXECUTION_UNAVAILABLE' })
+  assert.throws(() => assertHostExecutionAllowed(core), { code: 'CRABOT_EXECUTION_UNAVAILABLE' })
 })
 
 test('Darwin routes both intact and damaged App layouts to management and refuses an orphan CLI release', { skip: process.platform !== 'darwin' }, async t => {
