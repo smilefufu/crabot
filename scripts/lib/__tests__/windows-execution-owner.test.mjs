@@ -1,5 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import fs from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 const require = createRequire(import.meta.url)
@@ -49,7 +52,7 @@ function fixture(overrides = {}, options = {}) {
     directory: 'C:\\Control', requireCurrent() { if (!current) throw new Error('owner changed') } }
   const owner = createWindowsMxcExecutionOwner({memory_bytes:10485760,pids:options.pids ?? 3,cpu_rate:1250},
     async reference => { assert.equal(reference, 'bound work'); await options.beforeResolve?.(); return launch },
-    {native, digest: async (path, maximum, digestSignal) => {
+    {native, digest: options.readOriginalFiles ? undefined : async (path, maximum, digestSignal) => {
       await options.beforeDigest?.(path, digestSignal)
       return allowHash ? (path === launch.executable.path ? 'a' : 'b').repeat(64) : 'f'.repeat(64)
     }})
@@ -70,6 +73,52 @@ test('ties both fixed materials and the original Windows handle to an admitted w
   assert.equal(f.admitted.size,0)
   assert.deepEqual(f.calls.filter(x=>typeof x==='string' && x!=='pin' && x!=='unpin'),['prepare','resume','stop','close','scope-close'])
 })
+test('reads the original Windows MXC and bounded policy bytes before resuming the protected work', async t => {
+  const source = selected ?? fileURLToPath(new URL('../../../', import.meta.url))
+  const image = join(source, 'crabot-native/vendor/mxc/1.1.0/win32-x64/wxc-exec.exe')
+  const samplePolicy = join(source, 'crabot-shared/package.json')
+  const imageHash = 'cb8f9253a2288bbb5e980d63216068ea3b640ebaf845ba3fccc0d3fe822f7a0d'
+  const policyHash = createHash('sha256').update(await fs.readFile(samplePolicy)).digest('hex')
+  const f = fixture({}, { pids: 1, readOriginalFiles: true })
+  f.launch.executable.sha256 = imageHash
+  f.launch.policy.sha256 = policyHash
+  let policyFile = samplePolicy
+  const opened = []
+  const open = fs.open.bind(fs)
+  // Map the two synthetic Windows names to real read-only test inputs. The owner's
+  // own size check, file stream, checksum and close all use Node's original handle.
+  t.mock.method(fs, 'open', (name, flags) => {
+    assert.equal(flags, 'r')
+    assert.ok(name === f.launch.executable.path || name === f.launch.policy.path)
+    opened.push(name)
+    return open(name === f.launch.executable.path ? image : policyFile, flags)
+  })
+
+  const first = await f.owner.prepare('bound work', signal)
+  await first.start(signal)
+  assert.deepEqual(opened, [f.launch.executable.path, f.launch.policy.path])
+  first.cancel()
+  f.phase('stopped')
+  first.close()
+
+  for (const [input, expected, error] of [
+    [samplePolicy, imageHash, /Windows MXC work material changed/],
+    [image, imageHash, /Unexpected Windows work material size/],
+  ]) {
+    policyFile = input
+    f.launch.policy.sha256 = expected
+    f.phase('prepared')
+    const original = await f.owner.prepare('bound work', signal)
+    await assert.rejects(original.start(signal), error)
+    assert.equal(f.calls.filter(call => call === 'resume').length, 1)
+    assert.equal(f.admitted.size, 1)
+    await assert.rejects(f.owner.prepare('bound work', signal), { code: 'CAPACITY_WAIT' })
+    f.phase('stopped')
+    original.close()
+  }
+  f.owner.close()
+})
+
 test('stale authority, edited materials or abort cannot start or release the original tree',async()=>{
   for(const cause of ['authority','digest','abort','missing signal']){
     const f = fixture(), controller = new AbortController()
