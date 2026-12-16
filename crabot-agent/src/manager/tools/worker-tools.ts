@@ -499,7 +499,7 @@ export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
       '补充/返工用 send_to_worker；复用持续无效时，关闭旧执行器后可新建，并在 prompt 中' +
       '交代当前完整要求、必要事实和产物位置，新执行器不自动继承旧上下文。异步语义:本工具在执行器化身创建完成后即返回' +
       '(不等执行器把任务做完),返回 worker_id;执行器每跑完一轮(转 idle)或结束时会作为' +
-      '事件唤醒你,事件带状态和待处置回合；用 get_worker_activity 读取原生会话。impl 缺省按部署偏好选择;已知项目时必须指定该项目的实际 workspace 根，同项目执行器共享文件；确实无法确定项目时才省略，进入默认工作区的隔离任务目录。',
+      '事件唤醒你,事件带状态和待处置回合；用 get_worker_activity 读取原生会话。impl 缺省时在可派用的实现中按部署偏好选择。system mode 只支持内置 Worker。已知项目时必须指定该项目的实际 workspace 根，同项目执行器共享文件；确实无法确定项目时才省略，进入默认工作区的隔离任务目录。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -511,7 +511,7 @@ export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
           type: 'string',
           description: '交给执行器的任务描述/初始输入。要它目标驱动就把目标写在这里',
         },
-        impl: { type: 'string', enum: WORKER_IMPL_IDS as unknown as string[], description: '执行器实现,缺省按部署偏好' },
+        impl: { type: 'string', enum: WORKER_IMPL_IDS as unknown as string[], description: '执行器实现。system mode 下明确指定外部执行器时说明限制，不改派' },
         workspace: { type: 'string', description: '已确认项目在本机的实际目录；同项目复用同一路径。无法确定项目或远程查询不需要本机项目文件时省略，使用默认工作区的隔离任务目录；远程路径写入任务说明' },
         thread_id: { type: 'string', description: '可选群内 Thread ID（宿主自动装配讨论原文）；不传为主聊天' },
       },
@@ -1025,9 +1025,9 @@ export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
   const listWorkerImplementations = defineTool({
     name: 'list_worker_implementations',
     description:
-      '列出可用的执行器实现（builtin/claude-code/codex）的当前状态：enabled/ready/' +
+      '列出执行器实现（builtin/claude-code/codex）的当前状态：enabled/ready/' +
       'capabilities/preference/default 与脱敏原因。需要选择实现或回应用户偏好时先查；' +
-      'preference 只是给你的自然语言软指导，不是硬规则。',
+      'default 和 preference 是已保存的偏好。是否可派用看当前 ready，有 execution_restriction 时说明该限制。',
     inputSchema: { type: 'object', properties: {} },
     isReadOnly: true,
     call: async (): Promise<ToolCallResult> => {

@@ -1,4 +1,5 @@
 import { ManagerToolCatalog, createManagerToolFaceState, NORMAL_MANAGER_CORE_NAMES, DAILY_REFLECTION_CORE_NAMES } from '../../src/manager/tools/tool-catalog.js'
+import { toOpenAITool } from '../../src/engine/openai-adapter.js'
 import { executeToolBatches } from '../../src/engine/tool-orchestration.js'
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { RpcCallError, RuntimeRpcError } from 'crabot-shared'
@@ -214,12 +215,22 @@ describe('buildWorkerTools — 工具面形状', () => {
   it('reports the registry execution restriction to the Manager without suggesting installation', async () => {
     const { harness } = await makeHarness()
     const restriction = '本版本 system mode 只支持内置 Worker，不提供外部执行器。'
-    const tool = buildWorkerTools({ harness, context: () => CTX, workerImplSnapshot: () => ({
-      revision: 1, default_impl: 'codex', preference: {}, observed_at: now(),
+    const tools = buildWorkerTools({ harness, context: () => CTX, workerImplSnapshot: () => ({
+      revision: 1, default_impl: 'codex', preference: { codex: '代码优先' }, observed_at: now(),
       statuses: [{ impl: 'codex', enabled: true, installed: false, ready: false, verification: 'never', execution_restriction: restriction, detail: restriction }],
-    }) }).find(item => item.name === 'list_worker_implementations')!
-    const result = await tool.call({}, {})
-    expect(parseOutput(result.output)).toMatchObject({ implementations: [{ impl: 'codex', ready: false, execution_restriction: restriction }] })
+    }) })
+    const spawn = toOpenAITool(tools.find(item => item.name === 'spawn_worker')!).function
+    expect(spawn.description).toContain('system mode 只支持内置 Worker')
+    expect(spawn.parameters).toMatchObject({ properties: { impl: {
+      enum: ['builtin', 'claude-code', 'codex'], description: expect.stringContaining('明确指定外部执行器时说明限制，不改派'),
+    } } })
+    const list = tools.find(item => item.name === 'list_worker_implementations')!
+    expect(toOpenAITool(list).function.description).toContain('已保存的偏好')
+    const result = await list.call({}, {})
+    expect(parseOutput(result.output)).toMatchObject({
+      default_impl: 'codex', preference: { codex: '代码优先' },
+      implementations: [{ impl: 'codex', ready: false, execution_restriction: restriction }],
+    })
   })
 
   it('普通 Manager 有十八项 worker 工具；状态、活动、Git 与回合查询均为只读', async () => {
