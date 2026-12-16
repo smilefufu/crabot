@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
+import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -14,10 +15,10 @@ const library = selected ? pathToFileURL(join(selected, 'scripts/lib/process-ide
 const native = process.platform === 'win32' ? (await import(library)).default : undefined
 const windows = {skip: !native}
 const memory = 512 * 1024**2
-async function until(read) {
+async function until(read, timeoutMessage = 'Timed out observing original Windows workload') {
   const deadline = Date.now() + 10000
   while (Date.now() < deadline) { const result = await read(); if (result) return result; await delay(25) }
-  throw new Error('Timed out observing original Windows workload')
+  throw new Error(timeoutMessage)
 }
 async function environment(t, pids = 4) {
   const directory = await mkdtemp(join(tmpdir(), 'crabot-win-work-'))
@@ -116,7 +117,13 @@ test('protected Windows process limit covers sibling jobs and is reusable only a
   const control = await environment(t, 3)
   const directory = control.directory
   const marker = join(directory, 'third-process.txt')
-  const pair = ['-e', "require('node:child_process').spawn(process.execPath,['-e','setTimeout(()=>{},18000)'],{stdio:'ignore',windowsHide:true})"]
+  const childProgram = [
+    "const fs = require('node:fs'), ready = process.argv[1]",
+    "fs.writeFileSync(ready + '.tmp', JSON.stringify({pid: process.pid, parent: process.ppid}), {flag: 'wx'})",
+    "fs.renameSync(ready + '.tmp', ready)",
+    "setTimeout(() => {}, 18000)",
+  ].join('\n')
+  const pair = ['-e', "require('node:child_process').spawn(process.execPath,['-e',...process.argv.slice(1)],{stdio:'ignore',windowsHide:true})", childProgram]
   const probe = ['-e', "require('node:fs').writeFileSync(process.argv[1],'bounded third process',{flag:'wx'});process.exit(37)", marker]
   const prepare = (work, args) => native.prepareWindowsExecutionWork(work, process.execPath, args, directory, [])
   async function runProbe(work) {
@@ -128,13 +135,24 @@ test('protected Windows process limit covers sibling jobs and is reusable only a
 
   for (const [budget, owner] of [[3, control], [2, limited]]) {
     // A reservation must check the current shared limit again at creation.
+    const label = `process limit ${budget}`
+    t.diagnostic(`Checking the original pair and sibling at ${label}`)
+    const ready = join(directory, `child-ready-${budget}.json`)
     const extra = owner.reserve()
     const original = owner.reserve()
-    prepare(original, pair)
+    prepare(original, [...pair, ready])
     native.resumeWindowsExecutionWork(original)
-    await until(() => native.observeWindowsExecutionWork(original).active_processes === 2)
+    await until(() => existsSync(ready), `${label}: the Node child did not publish its ready file`)
+    const {pid, parent} = JSON.parse(await readFile(ready, 'utf8'))
     const active = native.observeWindowsExecutionWork(original)
-    assert.deepEqual([active.memory_bytes, active.cpu_rate, active.pids, active.instance_active_processes], [memory, 1250, budget, 2])
+    assert.equal(parent, active.process.pid, `${label}: the ready file belongs to another parent`)
+    assert.ok(native.sameProcess(active.process, native.inspectProcess(parent)), `${label}: the original parent exited`)
+    const child = native.inspectProcess(pid)
+    assert.ok(child && pid !== parent && child.parent === parent && child.owner === active.process.owner
+      && child.executable === active.process.executable, `${label}: the original Node child is no longer present`)
+    assert.deepEqual([active.memory_bytes, active.cpu_rate, active.pids], [memory, 1250, budget])
+    assert.deepEqual([active.state, active.active_processes, active.instance_active_processes], ['running', 2, 2],
+      `${label}: both Node processes are ready; observed work/instance ${active.active_processes}/${active.instance_active_processes}, expected 2/2`)
 
     if (budget === 3) {
       prepare(extra, probe)
@@ -155,12 +173,16 @@ test('protected Windows process limit covers sibling jobs and is reusable only a
     }
 
     const survivor = native.observeWindowsExecutionWork(original)
-    assert.deepEqual([survivor.state, survivor.active_processes, survivor.instance_active_processes], ['running', 2, 2])
+    assert.equal(survivor.exit_code, null, `${label}: the original parent exited during the sibling check`)
+    assert.ok(native.sameProcess(child, native.inspectProcess(pid)), `${label}: the original Node child exited during the sibling check`)
+    assert.deepEqual([survivor.state, survivor.active_processes, survivor.instance_active_processes], ['running', 2, 2],
+      `${label}: after the sibling check, observed work/instance ${survivor.active_processes}/${survivor.instance_active_processes}, expected 2/2`)
     native.terminateWindowsExecutionWork(original)
     await until(() => native.observeWindowsExecutionWork(original).state === 'stopped')
     assert.equal(native.observeWindowsExecutionWork(original).instance_active_processes, 0)
   }
 
+  t.diagnostic('Checking reuse at process limit 2 after the original tree exits')
   const reused = limited.reserve()
   prepare(reused, probe)
   await runProbe(reused)
