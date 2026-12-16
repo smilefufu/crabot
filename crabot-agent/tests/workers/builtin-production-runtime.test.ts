@@ -342,11 +342,25 @@ describe('builtin worker 生产装配（PR F 第 2 步）', () => {
     const skills: SkillConfig[] = ['browser-interaction-test-check', 'web-page-visual-check', 'pptx-source-to-delivery', 'tmp-page']
       .map(name => ({ id: name, name, description: name, skill_dir: join(tmpRoot, 'skills', name) }))
     const { internals } = boot(makeConfig({ skills })), file = join(tmpRoot, 'protected-worker-result.txt')
+    const { registry, harness } = internals.managerStack!
+    const route = vi.spyOn(registry, 'routeWorkerEvent')
+    const rpc = vi.mocked(internals.rpcClient.call), existing = rpc.getMockImplementation()!
+    rpc.mockImplementation(async (port, method, params, source) => {
+      if (method === 'resolve' && (params as { module_id: string }).module_id === 'wechat') return { modules: [{ port: 2 }] }
+      if (port === 2 && method === 'get_session') return { session: { id: 'protected-production', channel_id: 'wechat', type: 'private' } }
+      return existing(port, method, params, source)
+    })
     llm.queue.push({ toolCalls: [{ name: 'Write', id: 'protected-write', input: { file_path: file, content: 'protected worker result' } }], stopReason: 'tool_use' }, FINISH)
     const { workerId } = await spawnBuiltin(internals, 'wechat::protected-production')
     await waitUntil(async () => (await internals.managerStack!.harness.listWorkers('wechat::protected-production'))
       .some(worker => worker.worker_id === workerId && worker.task.status === 'halted' && worker.incarnations[0].ended_reason === 'completed'))
     expect(await fs.readFile(file, 'utf8')).toBe('protected worker result')
+    // The ledger changes before the Manager has acknowledged the completion.
+    await (harness as unknown as { stateChangeTails: Map<string, Promise<void>> }).stateChangeTails.get(`${workerId}#builtin#1`)
+    expect(route.mock.calls[0][0].worker_id).toBe(workerId)
+    expect(await route.mock.results[0].value).toMatchObject({ outcome: 'completed', consumedEvents: true })
+    expect(rpc).toHaveBeenCalledWith(2, 'get_session',
+      { session_id: 'protected-production' }, 'p7f-runtime-agent')
     expect(internals.rpcClient.callModuleManagerSensitive).toHaveBeenCalledWith('verify_execution_ready', {}, 'p7f-runtime-agent',
       { authorizationBearer: 'fixture-runtime-bearer', timeoutMs: 2000 })
   })
