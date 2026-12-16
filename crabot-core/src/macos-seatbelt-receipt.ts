@@ -33,9 +33,11 @@ function name(directory: string, domain: string, binding: string): string {
   verifyPrivateExecutionJournalDirectory(directory)
   return path.join(directory, domain + '.receipt')
 }
+function originalNative(): { inspectMacOriginalFile(fd: number): MacSeatbeltFileIdentity; isProcessExited(pid: number): boolean } {
+  return require(require('../../scripts/lib/native-build.cjs').resolveNative(path.resolve(__dirname, '../..')))
+}
 export function inspectMacOriginalFile(fd: number): MacSeatbeltFileIdentity {
-  const n = require(require('../../scripts/lib/native-build.cjs').resolveNative(path.resolve(__dirname, '../..')))
-  return n.inspectMacOriginalFile(fd)
+  return originalNative().inspectMacOriginalFile(fd)
 }
 
 /** The original owner has already journaled the slot. A failed publication stays with that same slot. */
@@ -104,13 +106,14 @@ export function readMacSeatbeltReceipt(directory: string, domain: string, bindin
 
 /** Only before the original Core's durable source handoff. The fixed waiting shell has not interpreted any source. */
 export function macSeatbeltUnsentExit(receipt: MacSeatbeltReceipt, sourceWasOffered: boolean,
-  inspect: (pid: number) => WorkerProcessIdentity | null): boolean {
+  inspect: (pid: number) => WorkerProcessIdentity | null, exited = (pid: number) => originalNative().isProcessExited(pid)): boolean {
   if (sourceWasOffered !== false || !receipt.prepared || receipt.dispatched
     || receipt.terminal && (!receipt.terminal.native_cleanup_ok || !receipt.terminal.original_root_ended)) return false
   try {
     return [receipt.prepared.owner, receipt.prepared.root].every(original => {
       const actual = inspect(original.pid)
-      return actual === null || (actual.pid === original.pid && birth(actual.started) && actual.started !== original.started)
+      if (actual === null) return exited(original.pid) === true
+      return actual.pid === original.pid && birth(actual.started) && actual.started !== original.started
     })
   } catch { return false }
 }

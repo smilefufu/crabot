@@ -1,6 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { afterEach, expect, it } from 'vitest'
 import { createMacSeatbeltReceipt, readMacSeatbeltReceipt, macSeatbeltUnsentExit, type MacSeatbeltPhysicalProcess } from './macos-seatbelt-receipt.js'
 
@@ -48,17 +50,38 @@ darwin('verifies both undispatched original processes and never treats dispatche
   f.append(f.prepared)
   const p = f.read()
   const actual = (v: MacSeatbeltPhysicalProcess) => ({ ...v, owner: String(v.uid), executable: '/test' })
-  expect(macSeatbeltUnsentExit(p, false, () => null)).toBe(true)
+  expect(macSeatbeltUnsentExit(p, false, () => null, () => true)).toBe(true)
   expect(macSeatbeltUnsentExit(p, true, () => null)).toBe(false)
-  expect(macSeatbeltUnsentExit(p, false, pid => pid === f.root.pid ? actual(f.root) : null)).toBe(false)
+  expect(macSeatbeltUnsentExit(p, false, pid => pid === f.root.pid ? actual(f.root) : null, () => true)).toBe(false)
   expect(macSeatbeltUnsentExit(p, false, pid => pid === f.owner.pid ? actual(f.owner) : null)).toBe(false)
   expect(macSeatbeltUnsentExit(p, false, () => { throw Error('unavailable') })).toBe(false)
   const replacement = { ...actual(f.root), started: '1755534119:100' }
-  expect(macSeatbeltUnsentExit(p, false, pid => pid === f.root.pid ? replacement : null)).toBe(true)
+  expect(macSeatbeltUnsentExit(p, false, pid => pid === f.root.pid ? replacement : null, () => true)).toBe(true)
+  expect(macSeatbeltUnsentExit(p, false, () => null, () => { throw Error('unavailable') })).toBe(false)
   f.append({ stage: 'dispatching' }, f.terminal)
   const dispatched = f.read()
   expect(dispatched.terminal).toEqual(f.terminal)
   expect(macSeatbeltUnsentExit(dispatched, true, () => null)).toBe(false)
+})
+
+darwin('keeps an undispatched commitment when original process details are missing but the kernel still sees the work', async () => {
+  const f = fixture()
+  const native = require(require('../../scripts/lib/native-build.cjs').resolveNative(path.resolve(__dirname, '../..')))
+  const program = "const c = require('node:child_process').spawn('/bin/cat', [], {stdio:['pipe','ignore','ignore']}); process.stdout.write(String(c.pid)); process.stdin.pipe(c.stdin)"
+  const holder = spawn(process.execPath, ['-e', program], { stdio: ['pipe', 'pipe', 'ignore'], env: {} })
+  const finished = once(holder, 'close')
+  const read = () => readMacSeatbeltReceipt(f.directory, f.domain, f.binding, f.receipt.identity, process.pid)
+  try {
+    const [bytes] = await once(holder.stdout, 'data')
+    const member = (pid: number) => {
+      const p = native.inspectProcess(pid)
+      return { pid, parent: p.parent, uid: Number(p.owner), started: p.started }
+    }
+    f.append({ stage: 'prepared', owner: member(holder.pid!), root: member(Number(bytes)) })
+    // A missing executable description alone cannot establish absence of either real process.
+    expect(macSeatbeltUnsentExit(read(), false, () => null)).toBe(false)
+  } finally { holder.stdin.end(); await finished }
+  expect(macSeatbeltUnsentExit(read(), false, native.inspectProcess)).toBe(true)
 })
 
 darwin('rejects borrowed Core, root, content and work bindings before returning any terminal facts', () => {
