@@ -36,11 +36,10 @@ async function runGit(
     })
     return { stdout: result.stdout, stderr: result.stderr }
   } catch (err: unknown) {
-    const execErr = err as { stdout?: string; stderr?: string; message?: string }
-    if (execErr.stdout !== undefined) {
-      return { stdout: execErr.stdout, stderr: execErr.stderr ?? '' }
-    }
-    throw new Error(`git ${args[0]} failed: ${execErr.message ?? String(err)}`)
+    const failure = err as { stderr?: string; code?: string | number }
+    // execFile also attaches stdout on failure. Never parse that as a successful Git result.
+    const reason = failure.stderr?.trim() || failure.code || 'unable to run Git'
+    throw new Error(`git ${args[0]} failed: ${reason}`)
   }
 }
 
