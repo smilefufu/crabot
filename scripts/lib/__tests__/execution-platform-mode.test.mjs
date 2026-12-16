@@ -44,7 +44,14 @@ function run(t, mode, scenario = 'initial', entry = 'prepare') {
     fs.fstatSync=fd=>fdPaths.has(fd)?stat(fdPaths.get(fd)):original.fstatSync(fd);
     fs.readFileSync=(file,...args)=>original.readFileSync(real(file),...args);
     fs.mkdirSync=()=>{throw Error('unexpected mkdir')};
-    cp.execFile=(...args)=>args.at(-1)(Object.assign(new Error('fixture command boundary'),{code:'FIXTURE_STOP'}));syncBuiltinESMExports();`)
+    cp.execFile=(file,args,options,callback)=>{
+      if(file===root+'/python/bin/python3.12'&&JSON.stringify(args)==='["-ISB","-c","fixed-bind-probe"]'&&options.timeout===5000){
+        original.appendFileSync(root+'/events','mount-probe\\n')
+        return callback(scenario==='mount-unsupported'?new Error('private-probe-error'):null,'')
+      }
+      callback(Object.assign(new Error('fixture command boundary'),{code:'FIXTURE_STOP'}))
+    };syncBuiltinESMExports();`)
+  write('crabot-core/dist/execution-linux-workspace-bind.js', "export const systemWorkspaceBindProbe='fixed-bind-probe'")
   const capacityFixture = scenario.startsWith('host-capacity-')
   const platform = capacityFixture ? { memory_bytes: 10 * 2 ** 30, nano_cpus: 3e9, pids: 1792 } : { memory_bytes: 1, nano_cpus: 1, pids: 1 }
   const host_reserve = capacityFixture ? { memory_bytes: 2 * 2 ** 30, nano_cpus: 1e9, pids: 512 } : { memory_bytes: 1, nano_cpus: 1, pids: 1 }
@@ -131,7 +138,16 @@ test('personal preparation verifies its registered accounts before taking the pl
 })
 test('system preparation preserves the authority and maintenance checks for an empty registry', t => {
   const r = run(t, 'system'); assert.equal(r.code, 'FIXTURE_STOP')
-  assert.deepEqual(r.events, ['system-registry', 'system-authority', 'system-maintenance', 'owner'])
+  assert.deepEqual(r.events, ['system-registry', 'system-authority', 'system-maintenance', 'mount-probe', 'owner'])
+})
+test('system refuses unavailable constrained binds before taking ownership, personal installation stays independent', t => {
+  const blocked = run(t, 'system', 'mount-unsupported')
+  assert.equal(blocked.reason, 'workspace_mount_unavailable')
+  assert.equal(blocked.events.at(-1), 'mount-probe')
+  assert.ok(!blocked.events.includes('owner'))
+  const personal = run(t, 'user', 'mount-unsupported')
+  assert.ok(personal.events.includes('owner'))
+  assert.ok(!personal.events.includes('mount-probe'))
 })
 test('host capacity identifies each measured shortfall before the writer, preserving the original refusal', t => {
   const r = run(t, 'user', 'host-capacity-short')

@@ -34,6 +34,7 @@ const reasons = {
   platform_runtime_conflict: '发现原运行材料或 cgroup。请核实原生产者已退出及原准备记录。',
   account_conflict: '专用账号或组已存在但没有原准备事实。请核实来源，不借用现有账号。',
   systemd_cgroup_unavailable: 'systemd 或统一 cgroup v2 不可用，当前机器不能运行 system mode。',
+  workspace_mount_unavailable: '工作区无法带安全限制接入。请核对 Linux 内核的 open_tree、mount_setattr、move_mount 和服务挂载权限，修复后重试。',
   fixed_profile_unavailable: '当前完整发行缺少或无法读取 execution-profile.json。请使用附带匹配执行容量 profile 的完整 system 发行修复。',
   fixed_images_unavailable: '当前发行的 .execution-images 固定镜像材料缺失或不可读。请用匹配完整安装包修复，不在运行时拉取其它镜像。',
   fixed_profile_invalid: '当前 execution-profile.json 的格式或预算覆盖不合要求，请使用匹配的完整发行修复。',

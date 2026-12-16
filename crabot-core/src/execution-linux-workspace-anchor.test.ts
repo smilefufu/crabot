@@ -7,6 +7,10 @@ import { observeLinuxExecutionTaskWorkspaceForCleanup, observeLinuxExecutionWork
   verifyLinuxExecutionWorkspaceSource } from './execution-linux-workspace-anchor.js'
 
 vi.mock('node:child_process', () => ({ spawn: vi.fn() }))
+vi.mock('./execution-linux-workspace-bind.js', async original => ({
+  ...await original<typeof import('./execution-linux-workspace-bind.js')>(),
+  systemWorkspacePython: () => '/sealed/python3.12',
+}))
 const children: Array<EventEmitter> = [], operations: Promise<void>[] = []
 afterEach(async () => {
   for (const child of children.splice(0)) child.emit('exit', 1, null)
@@ -14,7 +18,7 @@ afterEach(async () => {
 })
 const binding = { source: '/home/one/data/mcp-workspace', target: '/run/crabot/workspace/one', uid: 62001, gid: 62001 }
 
-function kernelFixture(sourceMode = 0o40700) {
+function kernelFixture(sourceMode = 0o40700, options = 'rw,nodev,nosuid') {
   vi.spyOn(process, 'platform', 'get').mockReturnValue('linux')
   vi.spyOn(process, 'getuid').mockReturnValue(0);vi.spyOn(process, 'geteuid').mockReturnValue(0)
   let mounted = false, next = 10
@@ -36,7 +40,7 @@ function kernelFixture(sourceMode = 0o40700) {
   }) as any)
   vi.spyOn(fs, 'readdirSync').mockReturnValue([] as any)
   vi.spyOn(fs, 'readSync').mockImplementation(((fd: number, buffer: Buffer, offset: number, length: number) => {
-    const state = fds.get(fd)!, bytes = Buffer.from(mounted ? '111 222 0:1 / ' + binding.target + ' rw,nodev,nosuid - ext4 /dev/vda rw\n' : '')
+    const state = fds.get(fd)!, bytes = Buffer.from(mounted ? '111 222 0:1 / ' + binding.target + ' ' + options + ' - ext4 /dev/vda rw\n' : '')
     const count = Math.min(length, bytes.length - state.offset)
     bytes.copy(buffer, offset, state.offset, state.offset + count);state.offset += count;return count
   }) as any)
@@ -44,9 +48,62 @@ function kernelFixture(sourceMode = 0o40700) {
     const child = Object.assign(new EventEmitter(), { pid: 321, stdout: new PassThrough(), stderr: new PassThrough(), kill: vi.fn(() => false) })
     children.push(child);return child
   }) as any)
-  const prepare = () => { const p = prepareLinuxExecutionWorkspaceAnchor(binding, () => {});void p.catch(() => {});operations.push(p);return p }
-  return { prepare, mounted: () => { mounted = true } }
+  const prepare = (mode: 'system' | 'user' = 'user') => {
+    const p = prepareLinuxExecutionWorkspaceAnchor(binding, () => {}, mode)
+    void p.catch(() => {});operations.push(p);return p
+  }
+  return { prepare, mounted: () => { mounted = true }, fds }
 }
+
+it('system publishes a single restricted bind from pinned source and target, never a second remount', async () => {
+  const f = kernelFixture(), original = f.prepare('system')
+  const [file, args, options] = vi.mocked(spawn).mock.calls[0] as any[]
+  expect(file).toMatch(/\/python3\.12$/)
+  expect(args.slice(0, 2)).toEqual(['-ISB', '-c'])
+  expect(args).toHaveLength(3)
+  expect(args[2]).not.toContain(binding.source)
+  expect(args[2]).not.toContain(binding.target)
+  const [source, target] = options.stdio.slice(3)
+  expect(f.fds.get(source)?.source).toBe(true)
+  expect(f.fds.get(target)?.source).toBe(false)
+  expect(observeLinuxExecutionWorkspaceAnchor(binding, () => {})).toBe(false)
+  f.mounted();children[0].emit('exit', 0, null)
+  await original
+  expect(f.fds.size).toBe(0)
+  expect(spawn).toHaveBeenCalledOnce()
+  expect(observeLinuxExecutionWorkspaceAnchor(binding, () => {})).toBe(true)
+})
+
+it.each(['rw,nodev', 'rw,nosuid', 'ro,nodev,nosuid'])('system distrusts successful helper exit with mount options %s', async options => {
+  const f = kernelFixture(0o40700, options), original = f.prepare('system')
+  f.mounted();children[0].emit('exit', 0, null)
+  await expect(original).rejects.toHaveProperty('code', 'OUTCOME_UNKNOWN')
+  expect(f.fds.size).toBe(0)
+  expect(observeLinuxExecutionWorkspaceAnchor(binding, () => {})).toBe(false)
+  expect(spawn).toHaveBeenCalledOnce()
+})
+
+it('system never falls back to a host bind if the restricted helper fails', async () => {
+  const f = kernelFixture(), original = f.prepare('system')
+  children[0].emit('exit', 1, null)
+  await expect(original).rejects.toHaveProperty('code', 'OUTCOME_UNKNOWN')
+  expect(f.fds.size).toBe(0)
+  expect(spawn).toHaveBeenCalledOnce()
+})
+
+it('system retains the unsettled operation on timeout, with no fallback or replay', async () => {
+  vi.useFakeTimers()
+  const f = kernelFixture(), original = f.prepare('system')
+  const rejected = expect(original).rejects.toHaveProperty('code', 'OUTCOME_UNKNOWN')
+  await vi.advanceTimersByTimeAsync(5000);await rejected
+  expect(f.fds.size).toBe(0)
+  await expect(f.prepare('system')).rejects.toHaveProperty('code', 'OUTCOME_UNKNOWN')
+  f.mounted()
+  expect(observeLinuxExecutionWorkspaceAnchor(binding, () => {})).toBe(false)
+  children[0].emit('exit', 0, null)
+  expect(observeLinuxExecutionWorkspaceAnchor(binding, () => {})).toBe(true)
+  expect(spawn).toHaveBeenCalledOnce()
+})
 
 it.each([0o40500, 0o42700, 0o40710, 0o40777])('rejects non-private or unusable worker runtime permissions %s', mode => {
   kernelFixture(mode)
@@ -65,7 +122,7 @@ it.each(['platform', 'uid', 'gid', 'relative', 'traversal', 'same'] as const)('r
   if (change === 'same') value.target = value.source
   const open = vi.spyOn(fs, 'openSync')
   expect(() => observeLinuxExecutionWorkspaceAnchor(value, () => {})).toThrow('NOT_READY')
-  await expect(prepareLinuxExecutionWorkspaceAnchor(value, () => {})).rejects.toHaveProperty('code', 'NOT_READY')
+  await expect(prepareLinuxExecutionWorkspaceAnchor(value, () => {}, 'system')).rejects.toHaveProperty('code', 'NOT_READY')
   expect(open).not.toHaveBeenCalled();expect(spawn).not.toHaveBeenCalled()
 })
 
@@ -74,7 +131,7 @@ it('preserves the original Root ownership rejection before touching any path', a
   vi.spyOn(process, 'getuid').mockReturnValue(0);vi.spyOn(process, 'geteuid').mockReturnValue(0)
   const original = new Error('original owner lost'), current = () => { throw original }, open = vi.spyOn(fs, 'openSync')
   expect(() => observeLinuxExecutionWorkspaceAnchor(binding, current)).toThrow(original)
-  await expect(prepareLinuxExecutionWorkspaceAnchor(binding, current)).rejects.toBe(original)
+  await expect(prepareLinuxExecutionWorkspaceAnchor(binding, current, 'system')).rejects.toBe(original)
   expect(open).not.toHaveBeenCalled();expect(spawn).not.toHaveBeenCalled()
 })
 

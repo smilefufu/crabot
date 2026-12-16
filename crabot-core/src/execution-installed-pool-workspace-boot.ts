@@ -118,7 +118,7 @@ export async function runExecutionPoolWorkspaceProducer(directory: string,uid: n
   const a=anchor(r);verifyLinuxExecutionWorkspaceSource(a,check)
   if(absent(a.target))fs.mkdirSync(a.target,{mode:0o700})
   else if(observeLinuxExecutionWorkspaceAnchorMount(a.target,r.source.workspace))return unknown()
-  check();await prepareLinuxExecutionWorkspaceAnchor(a,check);check()
+  check();await prepareLinuxExecutionWorkspaceAnchor(a,check,'system');check()
   if(!observeLinuxExecutionWorkspaceAnchor(a,check))return unknown()
   original.complete()
 }

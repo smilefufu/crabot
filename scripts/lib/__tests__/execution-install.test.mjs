@@ -6,6 +6,17 @@ import path from 'node:path'
 import { parseExecutionImages, readInstalledWorkerExecutors } from '../execution-images.mjs'
 import { executionBootDiagnostic, executionInstallDiagnostic, executionInstallRetry } from '../execution-install-diagnostics.mjs'
 
+test('system mount capability failure identifies the kernel and original retry without exposing helper output', () => {
+  const error = { install_step: 'preflight', install_reason: 'workspace_mount_unavailable', stderr: 'private-output' }
+  const root = '/opt/crabot/releases/' + 'a'.repeat(64)
+  const install = executionInstallDiagnostic(error, root)
+  assert.match(install, /open_tree.*mount_setattr.*move_mount/)
+  assert.match(install, /内核.*挂载权限/)
+  assert.match(install, /_execution-install/)
+  assert.doesNotMatch(install, /private-output/)
+  assert.match(executionInstallDiagnostic(error, root, { conversionPreflight: true }), /重新执行原 system 安装命令/)
+})
+
 test('boot driver mismatch gives a fixed package repair without exposing the rejected object',()=>{
   const message=executionBootDiagnostic({install_reason:'boot_driver_unverified',message:'private-driver-and-path'})
   assert.match(message,/部署模式不匹配/);assert.match(message,/所选完整发行及其封签/);assert.match(message,/不改用旧永久实例入口/)

@@ -195,6 +195,23 @@ export function assertInitialExecutionHost(root, profile, images) {
   }
 }
 
+/** The verified system release supplies both the interpreter and the fixed, private probe. */
+export async function assertSystemWorkspaceMountSupport(root) {
+  assertExecutionHostMountNamespace()
+  try {
+    const runtime = product.loadProductRuntime(root, { required: true })
+    const python = fs.realpathSync(path.join(runtime.pythonHome, 'bin/python3.12'))
+    if (!python.startsWith(root + path.sep) || path.basename(python) !== 'python3.12') fail()
+    protectedPath(python, false)
+    const { systemWorkspaceBindProbe } = await import('../../crabot-core/dist/execution-linux-workspace-bind.js')
+    if (!systemWorkspaceBindProbe) fail()
+    await execute(python, ['-ISB', '-c', systemWorkspaceBindProbe], {
+      env: { PATH: '/usr/bin:/bin', LANG: 'C' }, cwd: '/', timeout: 5000, maxBuffer: 16384,
+    })
+  } catch { fail('workspace_mount_unavailable') }
+  assertExecutionHostMountNamespace()
+}
+
 function stat(file) {
   const s = fs.statSync(file, { bigint: true })
   return { dev: s.dev.toString(), inode: s.ino.toString() }
@@ -515,6 +532,7 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
       }
     }
     assertInitialExecutionHost(root, profile, imageSet)
+    if (deployment_mode === 'system') await assertSystemWorkspaceMountSupport(root)
     assert();return binding
   }
   const restoreBoot = async first => {

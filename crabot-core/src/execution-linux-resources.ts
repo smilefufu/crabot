@@ -316,7 +316,7 @@ export class LinuxExecutionResources implements OpenSandboxResources {
         if (!anchor) continue
         current(record)
         fs.mkdirSync(anchor.target, { mode: 0o700 })
-        await prepareLinuxExecutionWorkspaceAnchor(anchor, () => current(record))
+        await prepareLinuxExecutionWorkspaceAnchor(anchor, () => current(record), pool.length ? 'system' : 'user')
       }
       this.verifyStorage(record,plan)
       await this.assertPreparationIdle(plan)

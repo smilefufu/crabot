@@ -15,7 +15,7 @@ import { systemError } from './system-registry.mjs'
 import { prepareSystemExecutionInstance } from './system-execution-control.mjs'
 import { readSystemConversionStage } from './system-conversion-platform.mjs'
 import { coordinatorUnit } from './system-coordinator.mjs'
-import { assertInitialExecutionHost, prepareConvertedExecutionPlatform } from './system-execution-prepare.mjs'
+import { assertInitialExecutionHost, assertSystemWorkspaceMountSupport, prepareConvertedExecutionPlatform } from './system-execution-prepare.mjs'
 import { readSystemExecutionUpgradeMaterial, verifySelectedExecutionGeneration } from './system-execution-upgrade.mjs'
 import { executionInstallDiagnostic } from './execution-install-diagnostics.mjs'
 import { readSystemBootId } from './system-context.mjs'
@@ -37,6 +37,7 @@ export async function preflightSystemConversionTarget(root) {
     }
     const { profile, images } = await readSystemExecutionUpgradeMaterial(root)
     assertInitialExecutionHost(root, profile, images)
+    await assertSystemWorkspaceMountSupport(root)
   } catch (error) {
     throw systemError(executionInstallDiagnostic(error, root, { conversionPreflight: true }), 'CRABOT_SYSTEM_CONVERSION_PLATFORM_UNVERIFIED')
   }

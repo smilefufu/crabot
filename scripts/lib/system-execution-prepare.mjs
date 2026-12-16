@@ -3,7 +3,7 @@ import { prepareExecutionPlatformForInstallation, recoverExecutionPlatformForIns
 
 export { parseExecutionInstallUnitFacts, executionInstallObjectCounts, executionHostCpuCount,
   waitForExecutionServiceVerification, waitForExecutionControlPublication, assertExecutionHostReserve,
-  assertInitialExecutionHost, handoffSystemExecutionPlatform as handoffInstalledExecutionPlatform,
+  assertInitialExecutionHost, assertSystemWorkspaceMountSupport, handoffSystemExecutionPlatform as handoffInstalledExecutionPlatform,
   prepareConvertedSystemExecutionPlatform as prepareConvertedExecutionPlatform } from './execution-platform-prepare.mjs'
 
 function systemInstallation(installed) {

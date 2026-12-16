@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { ExecutionControlError } from './execution-control-protocol.js'
+import { systemWorkspaceBind, systemWorkspacePython } from './execution-linux-workspace-bind.js'
 
 interface WorkspaceAnchor {
   source: string
@@ -120,11 +121,11 @@ function verifyAnchor(value: WorkspaceAnchor, assertCurrent: () => void): boolea
   } finally { fs.closeSync(fd) }
 }
 
-async function command(target: string, args: string[], source?: number): Promise<void> {
+async function command(target: string, file: string, args: string[], ...descriptors: number[]): Promise<void> {
   return new Promise((resolve, reject) => {
     let settled = false, bytes = 0
-    const child = spawn('/usr/bin/mount', args, { cwd: '/', env: { PATH: '/usr/bin:/bin', LANG: 'C' },
-      stdio: ['ignore', 'pipe', 'pipe', ...(source === undefined ? [] : [source])] })
+    const child = spawn(file, args, { cwd: '/', env: { PATH: '/usr/bin:/bin', LANG: 'C' },
+      stdio: ['ignore', 'pipe', 'pipe', ...descriptors] })
     let held = producers.get(target)
     if (!held) { held = new Set();producers.set(target, held) }
     held.add(child)
@@ -147,8 +148,9 @@ async function command(target: string, args: string[], source?: number): Promise
 }
 
 /** Effect for the original persisted workspace preparation. The caller owns its operation record. */
-export async function prepareLinuxExecutionWorkspaceAnchor(value: WorkspaceAnchor, assertCurrent: () => void): Promise<void> {
+export async function prepareLinuxExecutionWorkspaceAnchor(value: WorkspaceAnchor, assertCurrent: () => void, mode: 'system' | 'user'): Promise<void> {
   root(value);assertCurrent();protectedParent(value.target)
+  if (mode !== 'system' && mode !== 'user') failure('workspace_binding')
   if (preparing.has(value.target) || producers.has(value.target)) throw new ExecutionControlError('OUTCOME_UNKNOWN')
   if (new Set([...preparing, ...producers.keys()]).size >= 200) throw new ExecutionControlError('CAPACITY_WAIT')
   preparing.add(value.target)
@@ -156,15 +158,24 @@ export async function prepareLinuxExecutionWorkspaceAnchor(value: WorkspaceAncho
   try {
     fd = openSource(value)
     if (mount(value.target)) throw new ExecutionControlError('OUTCOME_UNKNOWN')
-    const target = fs.lstatSync(value.target)
-    if (!target.isDirectory() || target.isSymbolicLink() || target.uid !== 0 || target.mode & 0o077
+    const target = fs.lstatSync(value.target, { bigint: true })
+    if (!target.isDirectory() || target.isSymbolicLink() || target.uid !== 0n || target.mode & 0o077n
       || fs.readdirSync(value.target).length !== 0) failure('workspace_anchor')
     assertCurrent()
-    // Pass the actual opened source as child fd 3, never a canonicalized employee path.
-    await command(value.target, ['--internal-only', '--no-mtab', '--no-canonicalize', '--bind', '/proc/self/fd/3', value.target], fd)
-    assertCurrent()
-    if (!same(fs.fstatSync(fd, { bigint: true }), fs.lstatSync(value.target, { bigint: true }))) failure('workspace_anchor')
-    await command(value.target, ['--internal-only', '--no-mtab', '--no-canonicalize', '-o', 'remount,bind,nodev,nosuid', value.target])
+    if (mode === 'system') {
+      const python = systemWorkspacePython()
+      const out = fs.openSync(value.target, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
+      try {
+        if (!same(target, fs.fstatSync(out, { bigint: true })) || mount(value.target)) failure('workspace_anchor')
+        assertCurrent()
+        await command(value.target, python, ['-ISB', '-c', systemWorkspaceBind], fd, out)
+      } finally { fs.closeSync(out) }
+    } else {
+      await command(value.target, '/usr/bin/mount', ['--internal-only', '--no-mtab', '--no-canonicalize', '--bind', '/proc/self/fd/3', value.target], fd)
+      assertCurrent()
+      if (!same(fs.fstatSync(fd, { bigint: true }), fs.lstatSync(value.target, { bigint: true }))) failure('workspace_anchor')
+      await command(value.target, '/usr/bin/mount', ['--internal-only', '--no-mtab', '--no-canonicalize', '-o', 'remount,bind,nodev,nosuid', value.target])
+    }
     assertCurrent()
     if (!verifyAnchor(value, assertCurrent)) throw new ExecutionControlError('OUTCOME_UNKNOWN')
   } finally { if (fd !== undefined) fs.closeSync(fd);preparing.delete(value.target) }

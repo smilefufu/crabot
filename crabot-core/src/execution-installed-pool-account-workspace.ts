@@ -103,7 +103,7 @@ export function installedExecutionPoolAccountWorkspace(profile:LinuxExecutionIns
       verifyLinuxExecutionWorkspaceSource(binding,()=>current(plan,original,outer))
       if(!absent(binding.target)||!absent(path.join(receiptDirectory,name)))return unknown()
       fs.mkdirSync(binding.target,{mode:0o700});stage='prepare_workspace'
-      await prepareLinuxExecutionWorkspaceAnchor(binding,()=>current(plan,original,outer));current(plan,original,outer)
+      await prepareLinuxExecutionWorkspaceAnchor(binding,()=>current(plan,original,outer),'system');current(plan,original,outer)
       const identity=fs.lstatSync(binding.target,{bigint:true}),receipt:LinuxExecutionPoolAccountReceipt={version:1,operation_id:original.operation_id,
         binding_sha256:original.binding_sha256,profile_sha256:original.profile_sha256,boot_id:boot(),
         workspace:{device:identity.dev.toString(),inode:identity.ino.toString()}}

@@ -217,7 +217,7 @@ export function installedExecutionProvisioning(profile: LinuxExecutionInstalledP
       kernel(role, identity, maximum);identities.set(role.parent, identity)
     }
     progress('prepare_workspace');current();fs.mkdirSync(binding.target, { mode: 0o700 })
-    await prepareLinuxExecutionWorkspaceAnchor(binding, current);current()
+    await prepareLinuxExecutionWorkspaceAnchor(binding, current, 'user');current()
     progress('verify_original_effects')
     return verify(plan, preparedValue(plan, parents, identities), current)
   }

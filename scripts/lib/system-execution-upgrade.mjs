@@ -14,7 +14,7 @@ import { readSystemBootId } from './system-context.mjs'
 import { coordinatorUnit } from './system-coordinator.mjs'
 import { assertExecutionHostMountNamespace, readExecutionHostNamespace } from './execution-host-namespace.mjs'
 import { currentExecutionImageArch, parseExecutionImages } from './execution-images.mjs'
-import { assertExecutionHostReserve } from './system-execution-prepare.mjs'
+import { assertExecutionHostReserve, assertSystemWorkspaceMountSupport } from './system-execution-prepare.mjs'
 
 const state = '/var/lib/crabot-execution'
 const startup = '/run/crabot-execution-startup'
@@ -170,6 +170,11 @@ async function loadSystemExecutionUpgradeMaterials(deployment) {
     reject('目标发行需要不同的保护资源布局。升级在停机前中止，请核对当前和目标的容量 profile。')
   }
   assertExecutionHostReserve(target.profile, target.images.host_reserve)
+  try { await assertSystemWorkspaceMountSupport(target.root) }
+  catch (error) {
+    if (error.install_reason !== 'workspace_mount_unavailable') throw error
+    reject('目标版本无法安全接入工作区。请核对 Linux 内核的 open_tree、mount_setattr、move_mount 和服务挂载权限。修复后从原升级入口继续，已有作业请用 sudo crabot system status 核对。')
+  }
   return { source, target }
 }
 
