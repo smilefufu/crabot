@@ -46,6 +46,26 @@ const text = (v: unknown): v is string => typeof v === 'string' && v.length <= E
   && Buffer.from(v).toString('utf8') === v
 const inputText = (v: unknown): v is string => typeof v === 'string' && v.length <= EXECUTION_WORKLOAD_MAX_BODY_BYTES && isExecutionTerminalText(v)
 
+export interface PersonalExternalSourceCheck {
+  action: 'check' | 'claim'
+  challenge_id: string
+  request_sha256: string
+}
+export interface PersonalExternalSourceResult {
+  verified: true
+  challenge_id: string
+}
+export function parsePersonalExternalSourceCheck(v: unknown): PersonalExternalSourceCheck {
+  if (!object(v) || !fields(v, 'action,challenge_id,request_sha256')
+    || (v.action !== 'check' && v.action !== 'claim') || !uuid(v.challenge_id)
+    || typeof v.request_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(v.request_sha256)) return invalid()
+  return { action: v.action, challenge_id: v.challenge_id, request_sha256: v.request_sha256 }
+}
+export function parsePersonalExternalSourceResult(check: PersonalExternalSourceCheck, v: unknown): PersonalExternalSourceResult {
+  if (!object(v) || !fields(v, 'challenge_id,verified') || v.verified !== true || v.challenge_id !== check.challenge_id) return invalid()
+  return { verified: true, challenge_id: check.challenge_id }
+}
+
 function bounded<T>(value: T): T {
   if (Buffer.byteLength(JSON.stringify(value)) > EXECUTION_WORKLOAD_MAX_BODY_BYTES) return invalid()
   return value

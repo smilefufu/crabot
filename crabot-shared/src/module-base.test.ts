@@ -26,6 +26,7 @@ test('system intake bodies and read receipts stay off ordinary RPC and traces', 
 const SENSITIVE_METHODS: SensitiveRpcMethod[] = [
   ...SYSTEM_INTAKE_METHODS,
   'verify_user_sandbox_human',
+  'verify_user_external_worker_source',
   'admin_user_sandbox_setting',
   'agent_user_external_worker',
   'agent_builtin_shell',
@@ -219,7 +220,7 @@ test('get_agent_config puts bearer only in Authorization on sensitive transport'
 })
 
 test('sensitive local controls never use HTTP or standalone control, and the HTTP listener has no corresponding methods', async () => {
-  const methods = ['admin_user_sandbox_setting', 'verify_user_sandbox_human', 'agent_user_external_worker', 'system_execution_turn', ...SYSTEM_INTAKE_METHODS] as const
+  const methods = ['admin_user_sandbox_setting', 'verify_user_sandbox_human', 'agent_user_external_worker', 'verify_user_external_worker_source', 'system_execution_turn', ...SYSTEM_INTAKE_METHODS] as const
   let server!: http.Server, requests = 0, calls = 0
   class Probe extends ModuleBase {
     protected async onStart() { for (const method of methods) this.registerMethod(method, () => { calls++; return {} }) }

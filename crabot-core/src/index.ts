@@ -796,7 +796,8 @@ export class ModuleManager {
     if (call.method === 'admin_user_sandbox_setting' && call.target !== this.config.port) {
       throw new RuntimeRpcError('FORBIDDEN', '沙盒设置只接受原 Admin 到 Core 的直接请求。')
     }
-    if (call.method === 'verify_managed_codex_human' || call.method === 'verify_managed_codex_worker' || call.method === 'verify_user_sandbox_human') {
+    if (call.method === 'verify_managed_codex_human' || call.method === 'verify_managed_codex_worker'
+      || call.method === 'verify_user_sandbox_human' || call.method === 'verify_user_external_worker_source') {
       throw new RuntimeRpcError('FORBIDDEN', '固定 Core 连接的核验入口不可由模块转发。')
     }
     if (call.method === 'get_local_user_sandbox_status') {

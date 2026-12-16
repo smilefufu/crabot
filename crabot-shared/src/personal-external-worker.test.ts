@@ -1,11 +1,26 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { randomUUID } from 'node:crypto'
-import { parsePersonalExternalWorkerRequest, parsePersonalExternalWorkerResult } from './personal-external-worker.js'
+import { parsePersonalExternalWorkerRequest, parsePersonalExternalWorkerResult, parsePersonalExternalSourceCheck, parsePersonalExternalSourceResult } from './personal-external-worker.js'
 import { isSensitiveRpcCall } from './module-base.js'
 import { EXECUTION_WORKLOAD_MAX_BODY_BYTES } from './execution-workload.js'
 
 const session_id = randomUUID(), delivery_id = randomUUID(), query_id = randomUUID()
+test('binds private source checks to one exact original challenge without accepting business data', () => {
+  const challenge = { action: 'claim' as const, challenge_id: randomUUID(), request_sha256: 'ab'.repeat(32) }
+  assert.equal(isSensitiveRpcCall('verify_user_external_worker_source', challenge), true)
+  assert.deepEqual(parsePersonalExternalSourceCheck(challenge), challenge)
+  assert.deepEqual(parsePersonalExternalSourceCheck({ ...challenge, action: 'check' }).action, 'check')
+  for (const other of [{ ...challenge, action: 'authorize' }, { ...challenge, text: 'not metadata' },
+    { ...challenge, challenge_id: 'x' }, { ...challenge, request_sha256: 'A'.repeat(64) }]) {
+    assert.throws(() => parsePersonalExternalSourceCheck(other))
+  }
+  const yes = { verified: true, challenge_id: challenge.challenge_id }
+  assert.deepEqual(parsePersonalExternalSourceResult(challenge, yes), yes)
+  for (const other of [{ ...yes, challenge_id: randomUUID() }, { ...yes, verified: false }, { ...yes, text: 'unrelated' }]) {
+    assert.throws(() => parsePersonalExternalSourceResult(challenge, other))
+  }
+})
 const open = { operation: 'open' as const, worker_id: 'worker-A', incarnation_id: randomUUID(), impl: 'codex' as const, source: { kind:'spawn' as const } }
 const submit = { operation:'input' as const, session_id, delivery_id, text:'original\nquestion\t中文' }
 const initial = { kind:'delivery' as const, delivery_id, text:'original first question' }

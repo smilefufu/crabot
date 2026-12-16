@@ -103,6 +103,8 @@ it('keeps the personal external Worker control private to the original personal 
         const params = { operation: 'observe', session_id: 'a0000000-0000-4000-8000-000000000001' }
         await expect(mm.dispatchRuntimeCall({ target: 20001, method: 'agent_user_external_worker', source: 'crabot-agent', params }))
           .rejects.toHaveProperty('code', 'FORBIDDEN')
+        await expect(mm.dispatchRuntimeCall({ target: 20001, method: 'verify_user_external_worker_source', source: 'module-manager', params: {} }))
+          .rejects.toHaveProperty('code', 'FORBIDDEN')
         const fake = { moduleId: 'crabot-agent', pid: process.pid }
         await expect(mm.dispatchRuntimeCall({ target: 19999, method: 'agent_user_external_worker', source: 'crabot-agent',
           metadata: { authorizationBearer: 'test-only' }, params }, undefined, fake)).rejects.toHaveProperty('code', 'FORBIDDEN')
