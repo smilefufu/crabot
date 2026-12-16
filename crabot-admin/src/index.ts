@@ -11687,10 +11687,7 @@ export class AdminModule extends ModuleBase {
   // Chat RPC 方法
   // ============================================================================
 
-  private async handleConsumeAdminChatAssertion(params: {
-    assertion: string
-    expected: { manager_key: 'admin-web::admin-chat'; request_id: string; payload_sha256: string }
-  }): Promise<{ consumed: true; expires_at: string }> {
+  private async handleConsumeAdminChatAssertion(params: Parameters<ChatManager['consumeAdminChatAssertion']>[0]): Promise<{ consumed: true; expires_at: string }> {
     if (!this.chatManager) throw new Error('chat not ready')
     return this.chatManager.consumeAdminChatAssertion(params)
   }

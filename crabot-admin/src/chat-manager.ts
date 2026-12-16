@@ -12,7 +12,7 @@ import { generateId, generateTimestamp, RpcError, sha256CanonicalJson, type RpcC
   EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE, isExecutionProtectionUnavailable } from 'crabot-shared'
 import { createHash } from 'node:crypto'
 import { ChatClientMessageSchema, type ChatIntakeResult, type ChatIntakeState } from 'crabot-client'
-import { isSystemAdminChatIntakeResult } from 'crabot-shared/dist/system-admin-chat-intake.js'
+import { isSystemAdminChatIntakeResult, type SystemAdminChatIntakeParams } from 'crabot-shared/dist/system-admin-chat-intake.js'
 import { isDeepStrictEqual } from 'node:util'
 import { AdminChatAssertions } from './admin-chat-assertions.js'
 import { ChatRequestIndex } from './chat-request-index.js'
@@ -1011,7 +1011,7 @@ export class ChatManager {
 
   async consumeAdminChatAssertion(params: {
     assertion: string
-    expected: { manager_key: 'admin-web::admin-chat'; request_id: string; payload_sha256: string }
+    expected: SystemAdminChatIntakeParams
   }): Promise<{ consumed: true; expires_at: string }> {
     return this.assertions.consume(params.assertion, params.expected)
   }

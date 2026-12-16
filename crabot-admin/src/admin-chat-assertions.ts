@@ -2,6 +2,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { generateId } from 'crabot-shared'
+import { isSystemAdminChatTurn, type SystemAdminChatIntakeParams, type SystemAdminChatTurn } from 'crabot-shared/dist/system-admin-chat-intake.js'
 
 const AUDIENCE = 'crabot-agent'
 const PURPOSE = 'admin_chat'
@@ -18,6 +19,7 @@ type AssertionClaims = {
   purpose: typeof PURPOSE
   manager_key: 'admin-web::admin-chat'
   request_id: string
+  append_to?: SystemAdminChatTurn
   payload_sha256: string
   issued_at: string
   expires_at: string
@@ -31,7 +33,6 @@ type ReactivationClaims = {
   issued_at: string
   expires_at: string
 }
-type ExpectedAssertion = Pick<AssertionClaims, 'manager_key' | 'request_id' | 'payload_sha256'>
 type ConsumedAssertions = Record<string, string>
 
 function base64Url(value: string | Buffer): string {
@@ -45,7 +46,7 @@ function exactKeys(value: unknown, keys: readonly string[]): value is Record<str
     && Object.keys(value).length === keys.length && keys.every(key => Object.prototype.hasOwnProperty.call(value, key))
 }
 function validClaims(value: unknown): value is AssertionClaims {
-  if (!exactKeys(value, CLAIM_KEYS)) return false
+  if (!exactKeys(value, CLAIM_KEYS) && !(exactKeys(value, [...CLAIM_KEYS, 'append_to']) && isSystemAdminChatTurn(value.append_to))) return false
   const claims = value as Record<string, unknown>
   return typeof claims.assertion_id === 'string' && claims.assertion_id.length > 0
     && claims.issuer_module_id === ISSUER && claims.audience === AUDIENCE && claims.purpose === PURPOSE
@@ -116,19 +117,22 @@ export class AdminChatAssertions {
     }
   }
 
-  issue(input: { requestId: string; payloadSha256: string }): string {
+  issue(input: { requestId: string; payloadSha256: string; appendTo?: SystemAdminChatTurn }): string {
     if (!input.requestId || !/^[a-f0-9]{64}$/.test(input.payloadSha256)) throw new Error('invalid assertion input')
+    if ('appendTo' in input && !isSystemAdminChatTurn(input.appendTo)) throw new Error('invalid assertion append target')
     const issued = this.now()
     const expires = new Date(issued.getTime() + TTL_SECONDS * 1000)
     return sign({ assertion_id: generateId(), issuer_module_id: ISSUER, audience: AUDIENCE, purpose: PURPOSE,
       manager_key: 'admin-web::admin-chat', request_id: input.requestId, payload_sha256: input.payloadSha256,
-      issued_at: issued.toISOString(), expires_at: expires.toISOString() }, this.secret)
+      ...(input.appendTo ? { append_to: input.appendTo } : {}), issued_at: issued.toISOString(), expires_at: expires.toISOString() }, this.secret)
   }
 
-  async consume(assertion: string, expected: ExpectedAssertion): Promise<{ consumed: true; expires_at: string }> {
+  async consume(assertion: string, expected: SystemAdminChatIntakeParams): Promise<{ consumed: true; expires_at: string }> {
     return this.serialize(async () => {
       const claims = verify(assertion, this.secret)
-      if (!claims || claims.manager_key !== expected.manager_key || claims.request_id !== expected.request_id || claims.payload_sha256 !== expected.payload_sha256) {
+      if (!claims || claims.manager_key !== expected.manager_key || claims.request_id !== expected.request_id || claims.payload_sha256 !== expected.payload_sha256
+        || ('append_to' in expected && !isSystemAdminChatTurn(expected.append_to))
+        || claims.append_to?.runtime_id !== expected.append_to?.runtime_id || claims.append_to?.episode_id !== expected.append_to?.episode_id) {
         throw new Error('invalid admin chat assertion')
       }
       return this.markConsumed(claims.assertion_id, claims.expires_at)

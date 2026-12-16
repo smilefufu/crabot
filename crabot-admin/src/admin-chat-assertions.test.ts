@@ -52,6 +52,24 @@ describe('AdminChatAssertions', () => {
     await expect(new AdminChatAssertions(dir, 'secret', () => now).load()).rejects.toThrow(/invalid consumed assertion store/)
   })
 
+  it('binds a restricted append to the original runtime and episode without spending a mismatched assertion', async () => {
+    const issuer = new AdminChatAssertions(dir, 'secret', () => now)
+    const expected = { manager_key: 'admin-web::admin-chat' as const, request_id: 'followup', payload_sha256: 'b'.repeat(64) }
+    const appendTo = { runtime_id: 'agent-1', episode_id: 'episode-1' }
+    const input = { requestId: expected.request_id, payloadSha256: expected.payload_sha256 }
+    const original = issuer.issue({ ...input, appendTo })
+    await expect(issuer.consume(original, expected)).rejects.toThrow(/invalid/)
+    for (const wrong of [{ ...appendTo, runtime_id: 'agent-2' }, { ...appendTo, episode_id: 'episode-2' }]) {
+      await expect(issuer.consume(original, { ...expected, append_to: wrong })).rejects.toThrow(/invalid/)
+    }
+    await expect(issuer.consume(original, { ...expected, append_to: appendTo })).resolves.toMatchObject({ consumed: true })
+    await expect(issuer.consume(original, { ...expected, append_to: appendTo })).rejects.toThrow(/consumed/)
+    const unbound = issuer.issue(input)
+    await expect(issuer.consume(unbound, { ...expected, append_to: appendTo })).rejects.toThrow(/invalid/)
+    await expect(issuer.consume(unbound, expected)).resolves.toMatchObject({ consumed: true })
+    expect(() => issuer.issue({ ...input, appendTo: { ...appendTo, runtime_id: '' } })).toThrow(/invalid/)
+  })
+
   it('rejects expired assertion', async () => {
     const assertions = new AdminChatAssertions(dir, 'secret', () => now)
     const assertion = assertions.issue({ requestId: 'request-1', payloadSha256: 'a'.repeat(64) })
