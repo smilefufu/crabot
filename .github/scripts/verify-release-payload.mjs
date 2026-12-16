@@ -114,6 +114,8 @@ if (process.platform === 'win32') {
   if (typeof originals.prepareWindowsWorkOriginals !== 'function' || typeof originals.openWindowsWorkOriginals !== 'function') {
     throw new Error('Release Windows work journal is incomplete')
   }
+  const observer = stagedRequire('./scripts/lib/windows-work-observer.cjs')
+  if (typeof observer.createWindowsWorkObserver !== 'function') throw new Error('Release Windows work observer is incomplete')
   const binding = stagedRequire('./scripts/lib/process-identity.cjs')
   verifyWindowsExecutionBindings(native, binding)
 }

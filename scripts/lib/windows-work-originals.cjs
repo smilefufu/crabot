@@ -105,7 +105,8 @@ function openDatabase(lease) {
     }
     const objects = db.prepare('SELECT sql FROM sqlite_schema').all()
     requireOriginal(objects.length === 1 && objects[0].sql === createTable && db.prepare('PRAGMA quick_check').get().quick_check === 'ok')
-    readRows(db, identity)
+    const rows = readRows(db, identity)
+    lease.verifyObserverSlots?.(rows)
     lease.assertCurrent()
     db.exec('COMMIT')
     readRows(db, identity)
@@ -175,17 +176,35 @@ function acquireJournal(selection, expected, prepare, native) {
     assertCurrent()
     // SQLite may need to roll back a private journal from an interrupted transaction.
     // Other files, links and alternate journal modes have never been published here.
+    const observers = []
     const entries = fs.opendirSync(directory)
     try {
       for (let entry = entries.readSync(); entry; entry = entries.readSync()) {
         if (entry.name === 'work.sqlite') continue
+        const name = /^observer-(0[0-9]|[12][0-9]|3[01])\.bin$/.exec(entry.name)
+        if (name) {
+          const slot = Number(name[1]), leaf = path.join(directory, entry.name), st = fs.lstatSync(leaf)
+          requireOriginal(st.isFile() && !st.isSymbolicLink() && st.nlink === 1 && st.size <= 124 && native.isOwnerOnlyFile(leaf) === true)
+          const original = native.readWindowsWorkObservation(handle, slot, null)
+          requireOriginal(original && fileId.test(original.file_id))
+          observers.push(slot)
+          continue
+        }
         requireOriginal(entry.name === 'work.sqlite-journal')
         const candidate = path.join(directory, entry.name), stat = fs.lstatSync(candidate)
         requireOriginal(stat.isFile() && !stat.isSymbolicLink() && stat.nlink === 1 && stat.size <= 524288
           && native.isOwnerOnlyFile(candidate) === true)
       }
     } finally { entries.closeSync() }
-    return Object.freeze({ file, nativeJournal: handle, binding: identity, fresh: !!prepare && first.bytes === 0, assertCurrent, close })
+    function verifyObserverSlots(rows) {
+      for (const slot of observers) {
+        // An unexplained file blocks the store. A known slot is independently checked
+        // against its original receipt before any process query or credit for that work.
+        const row = rows[slot]
+        requireOriginal(row && (row.phase === 'creating' || row.observer))
+      }
+    }
+    return Object.freeze({ file, nativeJournal: handle, binding: identity, fresh: !!prepare && first.bytes === 0, assertCurrent, verifyObserverSlots, close })
   } catch (error) {
     close()
     throw error
@@ -288,8 +307,15 @@ class WindowsWorkOriginals {
         signal.throwIfAborted()
         current()
         requireOriginal(!rows.some(r => r.domain_id === ref.domain_id || r.execution_id === ref.execution_id))
-        const consumed = usage(rows), retired = rows.findIndex(r => r.phase === 'settled')
-        if (resourceNames.some(k => this.#work[k] > this.#budget[k] - consumed[k]) || (retired < 0 && rows.length >= 32)) throw capacity
+        const consumed = usage(rows)
+        if (resourceNames.some(k => this.#work[k] > this.#budget[k] - consumed[k])) throw capacity
+        const retired = rows.findIndex((row, slot) => {
+          if (row.phase !== 'settled') return false
+          if (!row.observer) return true
+          // An old writer can have stopped between retirement of this exact file and commit.
+          try { return this.#observer.retire?.(structuredClone(row), this.#lease.nativeJournal, slot) === true } catch { return false }
+        })
+        if (retired < 0 && rows.length >= 32) throw capacity
         const original = { domain_id: ref.domain_id, execution_id: ref.execution_id, work_id: id, ...this.#runtime, resources: { ...this.#work }, phase: 'reserved', mxc: null, observer: null, proof: null }
         if (retired >= 0) rows[retired] = original
         else rows.push(original)
@@ -373,7 +399,7 @@ class WindowsWorkOriginals {
     if (row.phase !== 'observing') return false
     const proof = await this.#readExit(row)
     current()
-    return matchesRecordedExit(row, proof) && this.#settle(row, proof)
+    return proof?.core_exited === true && matchesRecordedExit(row, proof) && this.#settle(row, proof)
   }
   async reconcileOriginal(domain, current) {
     try {

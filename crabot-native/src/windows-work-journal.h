@@ -13,6 +13,7 @@ struct Journal {
   Handle file;
   std::vector<std::unique_ptr<Handle>> ancestors;
   std::string owner, machine, fileId, parentId, directoryId;
+  std::wstring directory;
 };
 
 static void need(bool value) {
@@ -58,6 +59,7 @@ static napi_value open(napi_env env, napi_value* args) {
   const bool create = expected == "create";
   need(pin->handles.size() >= 2 && pin->path.substr(pin->path.find_last_of(L'\\') + 1) == L"work-quotas");
   auto journal = std::make_unique<Journal>();
+  journal->directory = pin->path;
   journal->owner = PrivateFileCurrentOwner();
   journal->machine = windows_setting::machineIdentity();
   privateAcl(pin->handles.back(), journal->owner, true);

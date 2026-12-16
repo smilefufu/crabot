@@ -86,7 +86,7 @@ test('original exit needs actual observer, matching process birth, zero members 
   await work.bind(a, signal(), check)
   work.markCreating(a)
   const row = work.markObserved(a, mx, observerId)
-  env.seen = { identity: row.work_id, result: { mxc_pid: mx.pid, mxc_started: mx.started, exit_code: 9, active_processes: 0, observer_pid: observerId.pid, observer_started: observerId.started, observer_exited: false, result_id: observerId.result_id } }
+  env.seen = { identity: row.work_id, result: { core_exited: true, mxc_pid: mx.pid, mxc_started: mx.started, exit_code: 9, active_processes: 0, observer_pid: observerId.pid, observer_started: observerId.started, observer_exited: false, result_id: observerId.result_id } }
   assert.equal(await work.settleOriginal(a, stop()), false)
   Object.assign(env.seen.result, { observer_exited: true, mxc_started: '130000000000111112' })
   assert.equal(await work.settleOriginal(a, stop()), false)
@@ -108,7 +108,7 @@ test('successor can return only the original witnessed domain, and a different k
   const later = open()
   assert.deepEqual(await later.recover(check), { released: 0, held: 1 })
   assert.equal(await later.reconcileOriginal({ domain_id: a.domain_id, execution_id: 'builtin-shell-' + randomUUID() }, check), false)
-  env.seen = { identity: row.work_id, result: { mxc_pid: mx.pid, mxc_started: mx.started, exit_code: 9, active_processes: 0, observer_pid: observerId.pid, observer_started: observerId.started, observer_exited: true, result_id: observerId.result_id } }
+  env.seen = { identity: row.work_id, result: { core_exited: true, mxc_pid: mx.pid, mxc_started: mx.started, exit_code: 9, active_processes: 0, observer_pid: observerId.pid, observer_started: observerId.started, observer_exited: true, result_id: observerId.result_id } }
   assert.equal(await later.reconcileOriginal(a, check), true)
   assert.equal(await later.reconcileOriginal(a, check), true)
   assert.equal(later.usage().pids, 0)
@@ -161,6 +161,12 @@ function installationFixture(t) {
     },
     releaseDirectoryPin(p) { assert.ok(pins.delete(p)) },
     inspectDirectoryFileId: fileKey,
+    readWindowsWorkObservation(journal, slot, expected) {
+      assert.equal(expected, null, 'directory discovery must not query a process')
+      assert.ok(held.has(journal))
+      const f = path.join(dir, 'observer-' + String(slot).padStart(2, '0') + '.bin')
+      return fs.existsSync(f) ? { file_id: fileKey(f) } : null
+    },
     openWindowsWorkJournal(pin, expected) {
       assert.ok(pins.has(pin) && pin.p === dir && !held.size)
       if (expected === 'create') fs.writeFileSync(file, '', { flag: 'wx' })
@@ -299,4 +305,51 @@ test('an observation alone cannot credit an active Core before its ordinary work
   assert.deepEqual(await originals.recover(check),{released:0,held:1})
   assert.equal(await originals.reconcileOriginal(ref,check),false)
   assert.equal(await originals.settleOriginal(ref,stop()),true)
+})
+
+test('reopening the original account permits only bounded observer files with an original slot', async t => {
+  const api=require('../windows-work-originals.cjs')
+  const f=installationFixture(t), dir=path.dirname(f.file)
+  const original=api.prepareWindowsWorkOriginals(f.subject,{state:'first',rememberOriginal:r=>r},f.native)
+  const reopen=()=>api.openWindowsWorkOriginals(f.subject,original,f.runtime,{confirm:()=>undefined},f.native)
+  const work=reopen(),ref=createRef()
+  await work.bind(ref,signal(),check);work.markCreating(ref);work.close()
+  const fixed=path.join(dir,'observer-00.bin')
+  fs.writeFileSync(fixed,'',{flag:'wx'})
+  const held=reopen()
+  assert.equal((await held.recover(check)).held,1)
+  held.close()
+  for (const bad of ['observer-01.bin','observer-32.bin','observer-0.bin','other.bin']) {
+    const name=path.join(dir,bad);fs.writeFileSync(name,'',{flag:'wx'})
+    assert.throws(reopen);fs.unlinkSync(name)
+  }
+  fs.writeFileSync(fixed,Buffer.alloc(125))
+  assert.throws(reopen)
+  fs.unlinkSync(fixed);fs.linkSync(f.file,fixed)
+  assert.throws(reopen)
+})
+
+test('a replaced observation file keeps its own reservation while the successor can use the sibling budget', async t => {
+  const api=require('../windows-work-originals.cjs')
+  const f=installationFixture(t)
+  const original=api.prepareWindowsWorkOriginals(f.subject,{state:'first',rememberOriginal:r=>r},f.native)
+  const observer={confirm:()=>undefined}
+  const open=()=>api.openWindowsWorkOriginals(f.subject,original,f.runtime,observer,f.native)
+  const first=open(), work=createRef(), sibling=createRef()
+  await first.bind(work,signal(),check)
+  first.markCreating(work)
+  const file=path.join(f.dir,'observer-00.bin')
+  fs.writeFileSync(file,'',{flag:'wx'})
+  first.markObserved(work,mx,{...observerId,result_id:f.fileKey(file)})
+  first.close()
+  fs.renameSync(file,path.join(f.data,'old-result'))
+  fs.writeFileSync(file,'',{flag:'wx'})
+  f.runtime.core_id=randomUUID()
+  const next=open()
+  t.after(()=>next.close())
+  assert.deepEqual(await next.recover(check),{released:0,held:1})
+  await next.bind(sibling,signal(),check)
+  assert.deepEqual(next.usage(),limit)
+  assert.equal(await next.settleOriginal(sibling,unchangedProof()),true)
+  assert.deepEqual(next.usage(),amount)
 })

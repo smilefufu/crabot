@@ -683,6 +683,7 @@ static napi_value ReleaseLock(napi_env env, napi_callback_info info) {
 #include "windows-execution-job.h"
 #include "windows-sandbox-setting.h"
 #include "windows-work-journal.h"
+#include "windows-work-observer.h"
 #include "process-tree-observation.h"
 #include "program-references.h"
 
@@ -758,6 +759,7 @@ static napi_value Initialize(napi_env env, napi_value exports) {
   windows_execution::Register(env, exports);
   windows_setting::Register(env, exports);
   windows_work_journal::Register(env, exports);
+  windows_work_observer::Register(env, exports);
 #endif
   return exports;
 }
