@@ -38,13 +38,15 @@ async function main(): Promise<void> {
   if (userSandbox?.closeWindowsUserSandboxSetting) process.once('exit', userSandbox.closeWindowsUserSandboxSetting)
   const managedGeneration = process.env.CRABOT_INSTANCE_GENERATION
   const locks = require('../../scripts/lib/cli-lock.mjs')
+  let macWork: Awaited<ReturnType<NonNullable<NonNullable<typeof userSandbox>['bindMacInstallation']>>>
   let startupLock: string | undefined
   if (managedGeneration) {
     require('../../scripts/lib/mm-startup.cjs').verifyManagedMmStartup({
       root: CRABOT_ROOT, dataDir: DATA_DIR, generation: managedGeneration,
     })
     await userSandbox?.bindWindowsInstallation?.(managedGeneration)
-    await userSandbox?.bindMacInstallation?.(managedGeneration)
+    macWork = await userSandbox?.bindMacInstallation?.(managedGeneration)
+    if (userSandbox?.closeMacAccount) process.once('exit', userSandbox.closeMacAccount)
   } else {
     // Direct/dev startup prepares data before publishing its own PID or ingress.
     fs.mkdirSync(DATA_DIR, { recursive: true })
@@ -185,7 +187,8 @@ async function main(): Promise<void> {
   const agentMcpBroker = work && agentMcpDomains ? new ExecutionAgentMcpBroker(agentMcpDomains, (request, signal, desktop) =>
     beginAgentMcpDomain(CRABOT_ROOT, connectAgentDomain, request, signal, workOwner, work, desktop), 32, 64) : undefined
   const agentScheduleBroker = workOwner ? new ExecutionAgentScheduleBroker(connectAgentDomain, workOwner) : undefined
-  const agentBuiltinShellBroker = workOwner ? new ExecutionAgentBuiltinShellBroker(connectAgentDomain, workOwner) : undefined
+  const agentBuiltinShellBroker = workOwner ? new ExecutionAgentBuiltinShellBroker(connectAgentDomain, workOwner)
+    : macWork ? new ExecutionAgentBuiltinShellBroker(macWork.shell, macWork.owner) : undefined
   const agentBuiltinFileBroker = workOwner ? new ExecutionAgentBuiltinFileBroker(connectAgentDomain, workOwner) : undefined
   // system mode only admits builtin; retained external domains still use their original cleanup paths.
   const workerExecutors: readonly ('codex' | 'claude-code')[] = []

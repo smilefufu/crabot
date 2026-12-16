@@ -96,7 +96,7 @@ function userRepair(code: ExecutionControlReasonCode, platform: keyof typeof use
   }
   if (platform === 'darwin') {
     if (code === 'PROFILE_UNQUALIFIED') return '本次启动未能确认这份 Crabot 可以在此 Mac 上运行沙盒。请在苹果菜单的「关于本机」查看 macOS 版本和芯片或处理器型号。原生沙盒需要 macOS 15 或更高版本。若系统已满足要求，请将这些信息和脱敏诊断交给管理员核对安装包。'
-    if (code === 'STORAGE_UNAVAILABLE') return '请保留原任务文件和运行记录，检查数据目录的读写权限和可用磁盘空间。修复后重新启动 Crabot，再点「重新核验」。仍有问题时，请复制脱敏诊断交给管理员。'
+    if (code === 'STORAGE_UNAVAILABLE') return '请保留原任务文件、额度登记和写锁，检查原数据目录的读写权限和可用磁盘空间。若文件丢失或被替换，请从原安装或备份恢复原件。修复后重新启动 Crabot，再点「重新核验」。仍有问题时，请复制脱敏诊断交给管理员。'
     if (code === 'RESOURCE_UNVERIFIED') return '点「重新核验」查看当前状态。若仍未通过，请复制脱敏诊断，并从苹果菜单的「关于本机」记下 macOS 版本和芯片型号，交给管理员核对当前安装包是否已验证支持这台 Mac 的资源保护。'
     if (code === 'PRIOR_RUNTIME_UNSETTLED') return 'Crabot 会自动核对上次任务是否已退出，核实前保留它占用的额度。请保留原任务文件，稍后点「重新核验」。若一直没有变化，请复制脱敏诊断给管理员。'
   }

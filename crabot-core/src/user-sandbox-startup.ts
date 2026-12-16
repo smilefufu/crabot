@@ -1,5 +1,7 @@
 import { RuntimeRpcError } from 'crabot-shared'
 import type { CreateUserSandboxSettingAuthority } from './user-sandbox-setting-channel.js'
+import { createHash } from 'node:crypto'
+import path from 'node:path'
 import { linuxUserSandboxReadback } from './linux-user-sandbox-readback.js'
 import type { ExecutionControlReasonCode, GetLocalUserSandboxStatusResult } from 'crabot-shared/dist/execution-protection-status.js'
 
@@ -61,6 +63,15 @@ export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
       save: async (change, receipt, signal) => (await current()).save(change, receipt, signal),
     }
   })
+  let macAccount: import('./macos-seatbelt-work-ledger.js').MacSeatbeltWorkLedger | undefined
+  let macHeld = false
+  let recheck: NodeJS.Timeout | undefined
+  const closeMacAccount = () => {
+    clearInterval(recheck)
+    macAccount?.close()
+    macAccount = undefined
+    macHeld = false
+  }
   let version: string | null = null
   try { version = readCoreVersion(coreRoot) } catch { /* The current version may be unavailable in diagnostics. */ }
   const linux = platform === 'linux' && installation?.scope === 'user' && installation.root === '/opt/crabot-user-sandbox' && dataDir
@@ -85,19 +96,56 @@ export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
       closeWriter?.()
     } : undefined,
     bindMacInstallation: macReason && dataDir ? async (generation: string) => {
+      if (macAccount) return undefined
+      let installed
       try {
-        const installed = await require('../../scripts/lib/macos-seatbelt-material.cjs')
+        installed = await require('../../scripts/lib/macos-seatbelt-material.cjs')
           .readMacWorkInstallation(coreRoot, dataDir, generation)
-        if (!installed) return undefined
-        macReason = 'CONTROL_UNVERIFIED'
-        nativeObservedAt = new Date().toISOString()
-        return installed
       } catch {
         macReason = 'CONTROL_UNVERIFIED'
         nativeObservedAt = new Date().toISOString()
         return undefined
       }
+      if (!installed) return undefined
+      let acquired = false
+      try {
+        const { openRegisteredMacLedger, macSeatbeltAccountDirectory } = await import('./macos-seatbelt-enrollment.js')
+        const { createMacSeatbeltShellBackend } = await import('./macos-seatbelt-channel.js')
+        if (macAccount) return undefined
+        const { memory_bytes, pids } = installed.budget.capacity
+        const account = openRegisteredMacLedger(installed.selected, { memory_bytes, pids })
+        acquired = true
+        macAccount = account
+        const recover = () => {
+          macHeld = account.recover().held > 0
+          // Account recovery alone does not qualify an execution backend.
+          macReason = 'CONTROL_UNVERIFIED'
+          nativeObservedAt = new Date().toISOString()
+        }
+        recover()
+        if (macHeld) {
+          recheck = setInterval(() => {
+            try {
+              recover()
+              if (!macHeld) clearInterval(recheck)
+            } catch {
+              macReason = 'STORAGE_UNAVAILABLE'
+              nativeObservedAt = new Date().toISOString()
+            }
+          }, 30000)
+          recheck.unref()
+        }
+        const shell = createMacSeatbeltShellBackend(installed, account, path.join(dataDir, macSeatbeltAccountDirectory))
+        const instance = createHash('sha256').update(String(process.getuid!()) + '\0' + dataDir).digest('hex')
+        return { shell, owner: { instance_id: instance, runtime_id: generation } }
+      } catch {
+        if (acquired) closeMacAccount()
+        macReason = 'STORAGE_UNAVAILABLE'
+        nativeObservedAt = new Date().toISOString()
+        return undefined
+      }
     } : undefined,
+    closeMacAccount: platform === 'darwin' ? closeMacAccount : undefined,
     async assertReady(): Promise<void> {
       throw new RuntimeRpcError('SERVICE_UNAVAILABLE', '默认沙盒暂未就绪，请使用管理后台查看本机的修复说明。')
     },
@@ -115,6 +163,7 @@ export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
         currentBindingFailure = 'CONTROL_UNVERIFIED'
       }
       const reasons: ExecutionControlReasonCode[] = windowsReasons ? [...windowsReasons] : [currentBindingFailure ?? macReason ?? 'PROFILE_UNQUALIFIED']
+      if (!currentBindingFailure && macHeld) reasons.push('PRIOR_RUNTIME_UNSETTLED')
       return {
         deployment_mode: 'user', state: 'not_ready', reason_codes: reasons,
         core_version: version, observed_at: currentBindingFailure ? new Date().toISOString() : nativeObservedAt ?? new Date().toISOString(),
