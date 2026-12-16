@@ -30,6 +30,7 @@ async function installedPrograms(coreRoot, id) {
     executable: member(windowsMxcImage.relative),
     launcher: member('bin/crabot.exe'),
     node: member('.product-runtime/node/node.exe'),
+    npxCli: member('.product-runtime/node/node_modules/npm/bin/npx-cli.js'),
     lspServer: member('crabot-mcp-tools/dist/lsp/main.js'),
     git: member('.product-runtime/git/cmd/git.exe'),
     bash: member('.product-runtime/git/bin/bash.exe'),
@@ -81,11 +82,13 @@ async function readWindowsWorkInstallation({ coreRoot, dataDir, installation, ge
   async function readTools(kind, signal) {
     await requireCurrent(signal)
     let tools
-    if (kind === 'lsp') tools = {
-      node: await readProgram(programs.node, signal),
-      lspServer: await readProgram(programs.lspServer, signal),
-    }
-    else if (kind === 'git') tools = { git: await readProgram(programs.git, signal) }
+    if (kind === 'lsp') {
+      tools = {
+        node: await readProgram(programs.node, signal),
+        lspServer: await readProgram(programs.lspServer, signal),
+      }
+      await readProgram(programs.npxCli, signal)
+    } else if (kind === 'git') tools = { git: await readProgram(programs.git, signal) }
     else if (kind === 'bash') tools = { bash: await readProgram(programs.bash, signal) }
     else invalid()
     await requireCurrent(signal)

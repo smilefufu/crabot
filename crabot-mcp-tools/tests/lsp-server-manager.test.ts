@@ -5,6 +5,22 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { LspClient } from '../src/lsp/lsp-client.js'
 import { getDefaultServerConfigs, LspServerManager } from '../src/lsp/lsp-server-manager.js'
 
+it('uses the same packaged Windows Node to invoke the offline npx JavaScript entry', () => {
+  const node = path.resolve(__dirname, '../../.product-runtime/node/node.exe')
+  const windows = (execPath: string) => Object.create(process, { platform: { value: 'win32' }, execPath: { value: execPath } })
+  try {
+    vi.stubGlobal('process', windows(node))
+    expect(getDefaultServerConfigs()[0]).toMatchObject({
+      command: node,
+      args: [path.join(path.dirname(node), 'node_modules/npm/bin/npx-cli.js'), '--offline', '--yes=false', 'typescript-language-server', '--stdio'],
+    })
+    vi.stubGlobal('process', windows(path.resolve(__dirname, '../../other/.product-runtime/node/node.exe')))
+    expect(getDefaultServerConfigs()[0]).toMatchObject({ command: 'npx', args: ['typescript-language-server', '--stdio'] })
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
 it('uses the bundled offline npx for protected Linux symbol queries without extending PATH', () => {
   const originalPath = process.env.PATH
   try {

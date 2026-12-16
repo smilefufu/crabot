@@ -226,14 +226,18 @@ export class LspServerManager {
  * Returns default server configs for common languages.
  */
 export function getDefaultServerConfigs(): LspServerConfig[] {
-  // The Linux work image exposes node on PATH, but npx only alongside the original Node binary.
-  const sandbox = process.platform === 'linux' && process.env.CRABOT_SANDBOX === '1'
-  const npx = sandbox ? [path.join(path.dirname(process.execPath), 'npx'), '--offline', '--yes=false'] : []
+  // The Linux work image omits npx from PATH. Windows ships a .cmd shim that cannot be spawned directly.
+  let npx: string | undefined
+  if (process.platform === 'linux' && process.env.CRABOT_SANDBOX === '1') {
+    npx = path.join(path.dirname(process.execPath), 'npx')
+  } else if (process.platform === 'win32' && process.execPath === path.resolve(__dirname, '../../../.product-runtime/node/node.exe')) {
+    npx = path.join(path.dirname(process.execPath), 'node_modules/npm/bin/npx-cli.js')
+  }
   return [
     {
       name: 'typescript-language-server',
-      command: sandbox ? process.execPath : 'npx',
-      args: [...npx, 'typescript-language-server', '--stdio'],
+      command: npx ? process.execPath : 'npx',
+      args: [...(npx ? [npx, '--offline', '--yes=false'] : []), 'typescript-language-server', '--stdio'],
       extensions: ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'],
       languageIds: {
         '.ts': 'typescript',

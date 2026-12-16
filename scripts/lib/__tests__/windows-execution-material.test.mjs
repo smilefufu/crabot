@@ -15,6 +15,7 @@ import { readWindowsWorkInstallation } from '../windows-execution-material.cjs'
 import registration from '../windows-work-registration.cjs'
 
 const mxc = 'crabot-native/vendor/mxc/1.1.0/win32-x64/wxc-exec.exe'
+const npxCli = '.product-runtime/node/node_modules/npm/bin/npx-cli.js'
 const digest = value => createHash('sha256').update(value).digest('hex')
 
 async function fixture(t, scope = 'user') {
@@ -29,7 +30,7 @@ async function fixture(t, scope = 'user') {
   const version = '1.2.3'
   for (const name of ['package.json', 'product-runtime.json']) await file(name, JSON.stringify({version}))
   for (const name of ['cli.mjs', 'bin/crabot.exe', '.product-runtime/node/node.exe', '.product-runtime/git/bin/bash.exe',
-    '.product-runtime/git/cmd/git.exe', 'crabot-mcp-tools/dist/lsp/main.js']) await file(name, name)
+    '.product-runtime/git/cmd/git.exe', 'crabot-mcp-tools/dist/lsp/main.js', npxCli]) await file(name, name)
   await file(mxc, await fs.readFile(fileURLToPath(new URL('../../../' + mxc, import.meta.url))))
   await writeCoreRelease(stage, { schema_version: 1, platform: 'win32', arch: 'x64', commit: '1'.repeat(40), source_dirty: false, version })
   const id = digest(await fs.readFile(path.join(stage, 'core-files.json')))
@@ -123,6 +124,25 @@ test('Git CLI is checked independently of the Node language server', async t => 
   await fs.writeFile(tools.git.path, 'modified')
   await assert.rejects(material.readTools('git', signal))
   assert.deepEqual(Object.keys(await material.readTools('lsp', signal)), ['node', 'lspServer'])
+})
+
+test('LSP rechecks its bundled npx CLI while Git and Bash work independently', async t => {
+  const f = await fixture(t), signal = new AbortController().signal
+  const material = await f.read(), file = path.join(f.coreRoot, npxCli)
+  assert.deepEqual(Object.keys(await material.readTools('lsp', signal)), ['node', 'lspServer'])
+  async function onlyLspFails(current, error) {
+    await assert.rejects(current.readTools('lsp', signal), error)
+    assert.deepEqual(Object.keys(await current.readTools('git', signal)), ['git'])
+    assert.deepEqual(Object.keys(await current.readTools('bash', signal)), ['bash'])
+  }
+  await t.test('same-size replacement', async () => {
+    await fs.writeFile(file, 'X' + npxCli.slice(1))
+    await onlyLspFails(material, { code: 'CRABOT_EXECUTION_UNAVAILABLE' })
+  })
+  await t.test('missing file on reopen', async () => {
+    await fs.unlink(file)
+    await onlyLspFails(await f.read())
+  })
 })
 
 test('a changed LSP program blocks only LSP and is detected again before the next use', async t => {
