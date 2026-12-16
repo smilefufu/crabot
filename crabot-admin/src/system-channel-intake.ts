@@ -16,6 +16,7 @@ export type SystemChannelDecision = { state: 'authorized'; authorized: SystemCha
 interface Hooks {
   requireCurrent(origin: SystemChannelOrigin, account: SystemChannelAccount, action: 'open' | 'submit'): Promise<void> | void
   classify(origin: SystemChannelOrigin, original: SystemChannelOriginal): Promise<SystemChannelDecision>
+  onAuthorized?(origin: SystemChannelOrigin, authorized: SystemChannelAuthorized): void | Promise<void>
   handleControl(origin: SystemChannelOrigin, original: SystemChannelOriginal): Promise<boolean>
 }
 interface Limits {
@@ -290,7 +291,14 @@ export class SystemChannelIntake {
         throw new Error('控制命令已尝试，终结记录尚未确认。')
       }
     }
-    return this.readReceipt(key, digest)
+    const receipt = this.readReceipt(key, digest)
+    if (decision.state === 'authorized' && this.hooks.onAuthorized) {
+      await this.bound(origin, account)
+      // Existing non-business observers do not own the receipt or its delivery.
+      try { void Promise.resolve(this.hooks.onAuthorized(origin, decision.authorized)).catch(() => {}) }
+      catch { /* A synchronous observer failure also leaves the original receipt intact. */ }
+    }
+    return receipt
   }
 
   private byId(id: string): Row | undefined {

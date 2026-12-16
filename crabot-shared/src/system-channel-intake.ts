@@ -135,6 +135,11 @@ export function isAcceptSystemChannelIntakeParams(v: unknown): v is AcceptSystem
     && (v.intake.action === 'open' || v.intake.original.message.session.channel_id === v.origin.channel_id)
 }
 
+/** Opaque identity for a resource whose platform download key remains inside its authenticated channel. */
+export function systemChannelAttachmentId(account: SystemChannelAccount, tenant: string, chat: string, messageId: string, resource: string): string {
+  return sha256CanonicalJson([account, tenant, chat, messageId, resource])
+}
+
 /** Hash the authenticated platform facts; display prefixes, newly fetched paths and transport IDs may change. */
 export function systemChannelOriginalSha256(account: SystemChannelAccount, original: SystemChannelOriginal): string {
   const { message: { session, sender, content, features, platform_message_id, platform_timestamp } } = original

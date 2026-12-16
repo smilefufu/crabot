@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { constants } from 'node:fs'
 import { lstat, open, realpath } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join } from 'node:path'
-import type { SystemChannelAccount, SystemChannelOriginal, SystemChannelOrigin } from 'crabot-shared/dist/system-channel-intake.js'
+import { systemChannelAttachmentId, type SystemChannelAccount, type SystemChannelOriginal, type SystemChannelOrigin } from 'crabot-shared/dist/system-channel-intake.js'
 
 export type SystemChannelMediaProof =
   | { kind: 'handle'; id: string; handle: string }
@@ -36,7 +36,7 @@ export async function verifySystemChannelMedia(adminDir: string, origin: SystemC
     if (!folder.isDirectory() || folder.uid !== process.getuid?.() || (folder.mode & 0o022) || await realpath(dir) !== dir) throw new Error()
     const proofs: SystemChannelMediaProof[] = []
     if (content.handle) {
-      if (ids.length !== 1 || origin.implementation_id !== 'channel-telegram' || !/^fm_[a-f0-9]{12}$/.test(content.handle)) throw new Error()
+      if (ids.length !== 1 || !['channel-telegram', 'channel-feishu'].includes(origin.implementation_id) || !/^fm_[a-f0-9]{12}$/.test(content.handle)) throw new Error()
       const file = join(dir, 'media-handles.json')
       const fd = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW)
       try {
@@ -50,9 +50,16 @@ export async function verifySystemChannelMedia(adminDir: string, origin: SystemC
         }
         const record = JSON.parse(bytes.toString('utf8'))[content.handle]
         const credential = record?.credential
-        if (record?.kind !== content.type || record.session_id !== original.message.session.session_id || !credential?.file_id
+        if (record?.kind !== content.type || record.session_id !== original.message.session.session_id || !credential
           || credential.file_unique_id !== ids[0] || credential.platform_account_id !== account.platform_account_id
           || credential.platform_session_id !== original.platform_session_id || credential.platform_message_id !== original.message.platform_message_id) throw new Error()
+        if (origin.implementation_id === 'channel-telegram') {
+          if (typeof credential.file_id !== 'string' || !credential.file_id) throw new Error()
+        } else if (!original.platform_tenant_id || !account.platform_bot_id || !['feishu', 'lark'].includes(account.platform_service_id ?? '')
+          || credential.platform_service_id !== account.platform_service_id || credential.platform_bot_id !== account.platform_bot_id
+          || credential.platform_tenant_id !== original.platform_tenant_id || typeof credential.file_key !== 'string' || !credential.file_key
+          || systemChannelAttachmentId(account, original.platform_tenant_id, original.platform_session_id,
+            original.message.platform_message_id, credential.file_key) !== ids[0]) throw new Error()
         const after = await lstat(file)
         if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size || before.ctimeMs !== after.ctimeMs) throw new Error()
         proofs.push({ kind: 'handle', id: ids[0], handle: content.handle })
@@ -65,8 +72,8 @@ export async function verifySystemChannelMedia(adminDir: string, origin: SystemC
     if (paths.length !== ids.length && !(proofs.length && !paths.length)) throw new Error()
     for (const [i, file] of paths.entries()) {
       if (!isAbsolute(file) || dirname(file) !== join(dir, 'media') || await realpath(file) !== file) throw new Error()
-      // Telegram caches the file under getFile().file_unique_id; a renamed sibling is not the verified original.
-      if (origin.implementation_id === 'channel-telegram' && basename(file) !== ids[i] && !basename(file).startsWith(ids[i] + '.')) throw new Error()
+      // Managed Telegram and Feishu cache the file under its verified platform resource identity.
+      if (['channel-telegram', 'channel-feishu'].includes(origin.implementation_id) && basename(file) !== ids[i] && !basename(file).startsWith(ids[i] + '.')) throw new Error()
       const fd = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW)
       try {
         const before = await fd.stat()

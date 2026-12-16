@@ -30,6 +30,7 @@ export class CordisChannelHost extends ModuleBase {
   private readonly context = new Context()
   private channel?: ChannelService
   private readonly lifetime = new AbortController()
+  private systemIntakeReady = false
 
   constructor(private readonly plugin: ChannelPlugin, private readonly pluginConfig: ChannelConfig, port: number,
     private readonly systemIntake = false) {
@@ -52,31 +53,60 @@ export class CordisChannelHost extends ModuleBase {
     const apply = this.plugin.applySystemChannel
     if (!apply) throw new Error('当前渠道版本缺少可靠收件入口。请在管理后台升级该渠道并重新启动。')
     let bound: SystemChannelAccount | undefined
-    let ready = false
+    let opened = false
+    let proof: Promise<void> | undefined
     const call = async (params: SystemChannelIntakeParams) => {
       signal.throwIfAborted()
-      if (!getProcessRpcPeer() || !isSystemChannelIntakeParams(params)) throw new Error('渠道原件或原连接无法核实。')
+      if (!getProcessRpcPeer()) throw new Error('渠道原件或原连接无法核实。')
       const result = await this.rpcClient.callModuleManagerSensitive('system_channel_intake', params, this.config.moduleId, { timeoutMs: 5000 })
       signal.throwIfAborted()
       if (!isSystemChannelIntakeResult(result, params)) throw new Error('未收到本人后台对该原件的有效回执。')
       return result
     }
+    const invalidate = (original: Promise<void>) => {
+      if (proof === original) {
+        proof = undefined
+        this.systemIntakeReady = false
+      }
+    }
+    const confirm = (account: SystemChannelAccount) => {
+      signal.throwIfAborted()
+      if (proof) return proof
+      const pending = call({ action: 'open', account }).then(() => {
+        signal.throwIfAborted()
+        this.systemIntakeReady = true
+      })
+      proof = pending
+      void pending.catch(() => invalidate(pending))
+      return pending
+    }
     const receiver: SystemChannelReceiver = { signal,
       open: async account => {
-        if (bound) throw new Error('本次渠道运行已有平台绑定。')
+        if (bound || !isSystemChannelIntakeParams({ action: 'open', account })) throw new Error('本次渠道运行已有绑定或无法核实平台账号。')
         bound = Object.freeze({ ...account })
-        await call({ action: 'open', account: bound })
-        ready = true
+        await confirm(bound)
+        opened = true
       },
       submit: async original => {
-        if (!ready || !bound || original.message.session.channel_id !== this.config.moduleId) throw new Error('渠道尚未按原账号开放收件。')
-        const result = await call({ action: 'submit', account: bound, original })
-        if (result.state === 'ready') throw new Error('缺少原件收件回执。')
-        return result
+        if (!opened || !bound || original.message.session.channel_id !== this.config.moduleId) throw new Error('渠道尚未按原账号开放收件。')
+        const params = { action: 'submit' as const, account: bound, original }
+        if (!isSystemChannelIntakeParams(params)) throw new Error('渠道原件无法核实。')
+        // A missing reply ends the readiness proof. Only a new platform delivery can reopen this same account.
+        const current = confirm(bound)
+        await current
+        if (proof !== current) throw new Error('原账号收件状态已改变。')
+        try {
+          const result = await call(params)
+          if (proof !== current || result.state === 'ready') throw new Error('缺少原件收件回执。')
+          return result
+        } catch (error) {
+          invalidate(current)
+          throw error
+        }
       },
     }
     await this.mount({ ...this.plugin, apply: (ctx, config) => apply(ctx, config, receiver) })
-    if (!ready) throw new Error('渠道未核实其当前平台账号。请检查配置并重新启动。')
+    if (!opened) throw new Error('渠道未核实其当前平台账号。请检查配置并重新启动。')
   }
 
   private async mount(plugin: ChannelPlugin): Promise<void> {
@@ -93,10 +123,10 @@ export class CordisChannelHost extends ModuleBase {
     }
   }
 
-  protected async onStop(): Promise<void> { this.lifetime.abort(); await this.context.fiber.dispose() }
+  protected async onStop(): Promise<void> { this.systemIntakeReady = false; this.lifetime.abort(); await this.context.fiber.dispose() }
   protected async getHealthStatus(details: Record<string, unknown>): Promise<HealthResult['status']> {
     const status = await super.getHealthStatus(details)
-    if (this.systemIntake && !this.channel) return 'degraded'
+    if (this.systemIntake && (!this.channel || !this.systemIntakeReady)) return 'degraded'
     if (status !== 'healthy' || !this.channel?.getHealthStatus) return status
     return this.channel.getHealthStatus(details)
   }
@@ -106,7 +136,8 @@ export class CordisChannelHost extends ModuleBase {
   protected async getHealthDetails(): Promise<Record<string, unknown>> {
     if (this.systemIntake && !this.channel) return { ordinary_intake: 'waiting_for_original_admin' }
     if (!this.channel) throw new Error('Cordis channel has not started')
-    return this.channel.getHealthDetails()
+    const details = await this.channel.getHealthDetails()
+    return this.systemIntake && !this.systemIntakeReady ? { ...details, ordinary_intake: 'waiting_for_original_admin' } : details
   }
 }
 

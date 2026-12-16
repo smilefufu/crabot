@@ -1,3 +1,4 @@
+import type { SystemChannelReceiver } from 'crabot-shared/dist/channel-plugin.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import { ModuleBase, RpcError, generateId, generateTimestamp, type Event, type FetchImageParams } from 'crabot-shared'
@@ -38,7 +39,7 @@ export class SlackChannel extends ModuleBase {
   private readonly participatedThreads = new Map<string, boolean>()
   private cleanup?: ReturnType<typeof setInterval>
 
-  constructor(private readonly init: SlackChannelInit, api?: SlackApi) {
+  constructor(private readonly init: SlackChannelInit, api?: SlackApi, private readonly receiver?: SystemChannelReceiver) {
     super({ moduleId: init.module_id, moduleType: 'channel', version: '0.1.0', protocolVersion: '0.2.0', port: init.port, subscriptions: [] })
     this.settings = new ConfigStore(init.data_dir, init.env)
     this.store = new Store(init.data_dir, init.module_id)
@@ -152,8 +153,14 @@ export class SlackChannel extends ModuleBase {
         if (saved.team_id !== auth.team_id || saved.user_id !== auth.user_id || saved.app_id !== bot.bot.app_id) throw new RpcError('INVALID_PARAMS', '此实例已绑定另一 Slack 安装，请新建实例')
       } else fs.writeFileSync(file, JSON.stringify(this.identity), { mode: 0o600, flag: 'wx' })
       await this.media.start()
+      if (this.receiver) {
+        this.receiver.signal.throwIfAborted()
+        await this.receiver.open({ platform_account_id: auth.user_id, platform_service_id: bot.bot.app_id,
+          platform_tenant_id: auth.team_id, platform_bot_id: auth.bot_id })
+        this.receiver.signal.throwIfAborted()
+      }
       // Health reflects socket state. Each event also verifies workspace AND App to reject mismatched tokens.
-      await this.api.start(body => this.receive(body))
+      await this.api.start(body => this.receive(body), !!this.receiver)
       this.cleanup = setInterval(() => {
         void this.serial(() => { for (const s of this.store.sessions.values()) this.store.messages(s.id, this.settings.value.cache) }).catch(() => console.error('[Slack] cache cleanup failed'))
       }, 3600000)
@@ -184,15 +191,26 @@ export class SlackChannel extends ModuleBase {
     // Capture admission config at receipt; a queued config update must not reclassify an older event.
     const onlyMentions = this.settings.value.group.only_respond_to_mentions
     return this.serial(async () => {
-      const e = body.event
-      if (body.team_id !== this.identity.team_id || body.api_app_id !== this.identity.app_id) return
+      const receiver = this.receiver
+      receiver?.signal.throwIfAborted()
+      if (body.team_id !== this.identity.team_id || body.api_app_id !== this.identity.app_id) {
+        if (receiver && body.event?.type === 'message') throw new Error('无法核实本次 Slack 工作区或应用。')
+        return
+      }
+      const raw = body.event
+      const edit = !!receiver && raw?.type === 'message' && raw.subtype === 'message_changed'
+      const e = edit ? { ...raw.message, type: 'message', channel: raw.channel, channel_type: raw.channel_type } : raw
+      if (receiver && e?.type === 'message' && (!e.subtype || ['file_share', 'thread_broadcast'].includes(e.subtype))
+        && (!e.channel || !e.ts || !/^\d+\.\d+$/.test(e.ts) || (!e.user && !e.bot_id))) {
+        throw new Error('无法核实原 Slack 会话、发言人或消息。')
+      }
       // message.* is the complete subscribed payload; app_mention snapshots must not consume its dedupe key.
       if (!e || e.type !== 'message' || !e.channel || !e.user || !e.ts || !/^\d+\.\d+$/.test(e.ts) || e.user === this.identity.user_id || e.user === 'USLACKBOT' || e.bot_id || e.hidden) return
       if (e.subtype && !['file_share', 'thread_broadcast'].includes(e.subtype)) return
       const key = `${e.channel}:${e.ts}`
       const cutoff = Date.now() - 6 * 3600000
       for (const [k, time] of this.seen) if (time < cutoff) this.seen.delete(k)
-      if (this.seen.has(key)) return
+      if (!receiver && this.seen.has(key)) return
       const features = messageFeatures(e, this.identity.user_id)
       // DM uses its native conversation id. MPIM is intentionally excluded.
       const isDm = e.channel.startsWith('D')
@@ -219,20 +237,33 @@ export class SlackChannel extends ModuleBase {
       let u: SlackUser
       try { u = await this.user(e.user) } catch { u = { id: e.user } }
       if (u.is_bot || u.is_app_user || u.deleted) { this.markSeen(key); return }
+      if (receiver && u.id !== e.user) throw new Error('无法核实原 Slack 发言人。')
+      if (receiver && e.files?.length) throw new Error('原 Slack 附件尚不能完整核实。')
       const value = this.store.upsert(conversation, conversation.is_im ? displayName(u) : conversation.name || e.channel, e.user)
       await this.sessionChanged(value.created ? 'created' : 'updated', value.session)
       const content = await this.media.projectIncoming(value.session.id, e.channel, e.ts, e)
-      if (!this.accepting) return
-      if (!content.text) { this.markSeen(key); return }
+      if (!this.accepting) {
+        if (receiver) throw new Error('原 Slack 渠道已停止。')
+        return
+      }
+      if (!content.text && !edit) { this.markSeen(key); return }
       const message: ChannelMessage = {
         platform_message_id: e.ts, session: { session_id: value.session.id, channel_id: this.init.module_id, type: value.session.type },
         sender: { platform_user_id: e.user, platform_display_name: displayName(u) }, content,
         features,
         platform_timestamp: new Date(Number(e.ts) * 1000).toISOString(),
       }
+      if (receiver) {
+        receiver.signal.throwIfAborted()
+        const receipt = await receiver.submit({ kind: edit ? 'edit' : 'original', platform_session_id: e.channel,
+          platform_tenant_id: this.identity.team_id, message })
+        receiver.signal.throwIfAborted()
+        if (!this.accepting) throw new Error('原 Slack 渠道已停止。')
+        if (receipt.state === 'conflict') return
+      }
       const { session: _session, ...history } = message
       this.store.append(value.session.id, history, this.settings.value.cache)
-      await this.publish('channel.message_received', { channel_id: this.init.module_id, message })
+      if (!receiver) await this.publish('channel.message_received', { channel_id: this.init.module_id, message })
       this.markSeen(key)
     })
   }

@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import Database from 'better-sqlite3'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { SystemChannelAccount, SystemChannelOriginal, SystemChannelOrigin } from 'crabot-shared/dist/system-channel-intake.js'
+import { systemChannelAttachmentId, type SystemChannelAccount, type SystemChannelOriginal, type SystemChannelOrigin } from 'crabot-shared/dist/system-channel-intake.js'
 import { SystemChannelIntake, type SystemChannelDecision } from './system-channel-intake.js'
 
 const origin: SystemChannelOrigin = { channel_id: 'my-tg', implementation_id: 'channel-telegram', runtime_id: 'runtime-a' }
@@ -34,13 +34,15 @@ describe.skipIf(!process.getuid)('original user Channel receipt before platform 
   let dir: string, store: SystemChannelIntake, allowedOrigin: string
   const classify = vi.fn(async (_origin: SystemChannelOrigin, m: SystemChannelOriginal): Promise<SystemChannelDecision> => authorized(m))
   const handleControl = vi.fn(async () => true)
-  const hooks = { requireCurrent(o: SystemChannelOrigin) { if (o.runtime_id !== allowedOrigin) throw Error('old origin') }, classify, handleControl }
+  const onAuthorized = vi.fn()
+  const hooks = { requireCurrent(o: SystemChannelOrigin) { if (o.runtime_id !== allowedOrigin) throw Error('old origin') }, classify, handleControl, onAuthorized }
   const open = (a: SystemChannelAccount = account, o = origin) => store.accept({ origin: o, intake: { action: 'open', account: a } })
   const submit = (m: SystemChannelOriginal, a: SystemChannelAccount = account, o = origin) => store.accept({ origin: o, intake: { action: 'submit', account: a, original: m } })
   const dbPath = () => path.join(dir, 'system-channel-intake', 'messages.sqlite')
   beforeEach(() => {
     vi.setSystemTime(new Date('2026-12-15T12:00:00Z'))
     allowedOrigin = origin.runtime_id
+    onAuthorized.mockReset()
     classify.mockReset()
     classify.mockImplementation(async (_o, m) => authorized(m))
     handleControl.mockReset()
@@ -86,6 +88,25 @@ describe.skipIf(!process.getuid)('original user Channel receipt before platform 
     const second = await submit(m, other, next)
     expect(second.state).toBe('accepted')
     expect(second).not.toEqual(first)
+  })
+  it('emits the existing authorized observation only after first committed readback and tolerates a failed observer', async () => {
+    await open()
+    const observed: string[] = []
+    onAuthorized.mockImplementation((_o, auth) => {
+      const read = new Database(dbPath(),{readonly:true})
+      try {
+        const row = read.prepare("select phase from intake").get() as {phase:string}
+        observed.push(row.phase + ':' + auth.friend.id)
+      } finally { read.close() }
+      throw Error('observer unavailable')
+    })
+    const m = message()
+    const first = await submit(m)
+    expect(first.state).toBe('accepted')
+    expect(await submit(m)).toEqual(first)
+    classify.mockResolvedValueOnce({state:'ignored'})
+    await submit(message('ignore'))
+    expect(observed).toEqual(['waiting:fA'])
   })
   it('retains the original denial across changed friendship and stores no denied body', async () => {
     await open()
@@ -254,6 +275,30 @@ describe.skipIf(!process.getuid)('original user Channel receipt before platform 
     const check = new Database(dbPath(), { readonly: true })
     expect(check.prepare('select count(*) n from intake').get()).toEqual({ n: 1 })
     check.close()
+  })
+  it('verifies the Feishu resource against its original authenticated app, Bot, tenant and chat without retaining its download key', async () => {
+    const o = { ...origin, implementation_id: 'channel-feishu' }
+    const a = { platform_service_id: 'feishu', platform_account_id: 'app', platform_bot_id: 'bot' }
+    await open(a, o)
+    const m = message('om_file')
+    m.platform_tenant_id = 'tenant'
+    const key = 'private-platform-resource'
+    const id = systemChannelAttachmentId(a, 'tenant', 'chat', 'om_file', key)
+    m.attachment_ids = [id]
+    m.message.content = { type: 'file', filename: 'report.txt', handle: 'fm_1a2b3c4d5e6f' }
+    const cd = path.join(dir, 'channels', origin.channel_id)
+    fs.mkdirSync(cd, { recursive: true, mode: 0o700 })
+    const creds = { ...a, platform_tenant_id:'tenant', platform_session_id:'chat', platform_message_id:'om_file', file_key:key, file_unique_id:id }
+    const write = (patch = {}) => fs.writeFileSync(path.join(cd, 'media-handles.json'), JSON.stringify({
+      fm_1a2b3c4d5e6f: { kind:'file', session_id:'my-session', credential: { ...creds, ...patch } }
+    }),{mode:0o600})
+    for (const wrong of [{platform_service_id:'lark'},{platform_bot_id:'other'},{platform_tenant_id:'other'},{file_key:'different'}]) {
+      write(wrong)
+      await expect(submit(m,a,o)).rejects.toThrow('report.txt')
+    }
+    write()
+    expect((await submit(m,a,o)).state).toBe('accepted')
+    expect(fs.readFileSync(dbPath()).includes(Buffer.from(key))).toBe(false)
   })
   it('verifies persisted Telegram attachments in the original account and never stores downloaded credentials or remote URLs', async () => {
     await open()
