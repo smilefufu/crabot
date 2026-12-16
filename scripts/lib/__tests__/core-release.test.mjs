@@ -106,17 +106,31 @@ test('inventory stays byte-compatible with sorted depth-first manifests across m
   await assert.rejects(verifyCoreRelease(f.root), { code: 'CRABOT_CORE_INTEGRITY' })
 })
 
+test('inventory hashes complete files across short, empty and multi-block reads without reusing a result', async t => {
+  const f = await fixture(t)
+  const sizes = [0, 1, 262143, 262144, 262145, 786495, 2, 786432, 3, 1, 7, 0]
+  const expected = []
+  for (const [i, size] of sizes.entries()) {
+    const bytes = Buffer.alloc(size, i)
+    await fs.writeFile(path.join(f.root, 'payload-' + i), bytes)
+    expected.push(createHash('sha256').update(bytes).digest('hex'))
+  }
+  await writeCoreRelease(f.root, f.release)
+  const { files } = JSON.parse(await fs.readFile(path.join(f.root, 'core-files.json'), 'utf8'))
+  assert.deepEqual(expected.map((_, i) => files['payload-' + i].sha256), expected)
+  await verifyCoreRelease(f.root)
+  const handle = await fs.open(path.join(f.root, 'payload-5'), 'r+')
+  try { await handle.write(Buffer.from([99]), 0, 1, 262144) }
+  finally { await handle.close() }
+  await assert.rejects(verifyCoreRelease(f.root), { code: 'CRABOT_CORE_INTEGRITY' })
+})
+
 for (const damage of ['extra-name', 'changed-size']) test('known invalid inventory metadata is rejected before reading payload bytes: ' + damage, async t => {
   const f = await fixture(t)
   await writeCoreRelease(f.root, f.release)
   if (damage === 'extra-name') await fs.writeFile(path.join(f.root, 'extra'), 'not indexed')
   else await fs.appendFile(path.join(f.root, 'bin/node'), 'changed size')
-  const fsModule = (await import('node:fs')).default
-  const { syncBuiltinESMExports } = await import('node:module')
-  const reader = t.mock.method(fsModule, 'createReadStream', () => { throw new Error('Unnecessary payload read') })
-  syncBuiltinESMExports()
-  try {
-    await assert.rejects(verifyCoreRelease(f.root), { code: 'CRABOT_CORE_INTEGRITY' })
-    assert.equal(reader.mock.callCount(), 0)
-  } finally { reader.mock.restore(); syncBuiltinESMExports() }
+  const reader = t.mock.method(fs, 'open', () => { throw new Error('Unnecessary payload read') })
+  await assert.rejects(verifyCoreRelease(f.root), { code: 'CRABOT_CORE_INTEGRITY' })
+  assert.equal(reader.mock.callCount(), 0)
 })

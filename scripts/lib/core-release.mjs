@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto'
 import physicalFs from './physical-fs.cjs'
 import path from 'node:path'
-const { createReadStream, promises: fs } = physicalFs
+const { promises: fs } = physicalFs
 
 const excluded = new Set(['core-files.json', 'core-release.json', 'desktop-host.json'])
 const digest = bytes => createHash('sha256').update(bytes).digest('hex')
@@ -13,10 +13,17 @@ const inside = (root, file) => {
   return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)
 }
 export const isLinuxUserExecutionBackendPath = relative => ['.execution-runtime', '.execution-images'].includes(relative.split('/')[0])
-async function hashFile(file) {
+const blockSize = 256 * 1024
+async function hashFile(file, block = Buffer.allocUnsafe(blockSize)) {
   const hash = createHash('sha256')
-  for await (const chunk of createReadStream(file)) hash.update(chunk)
-  return hash.digest('hex')
+  const input = await fs.open(file, 'r')
+  try {
+    for (;;) {
+      const { bytesRead } = await input.read(block, 0, block.length, null)
+      if (!bytesRead) return hash.digest('hex')
+      hash.update(block.subarray(0, bytesRead))
+    }
+  } finally { await input.close() }
 }
 
 async function inventory(root, expected, linuxUserBase = false) {
@@ -34,12 +41,14 @@ async function inventory(root, expected, linuxUserBase = false) {
   await walk(root)
   if (expected && (Object.keys(expected).length !== entries.length || entries.some(entry => !Object.hasOwn(expected, entry.relative)))) fail()
   const records = new Array(entries.length)
-  async function readEntries(visit) {
+  async function readEntries(visit, withBlock = false) {
     let cursor = 0, stopped = false
     async function reader() {
+      // A block belongs to one reader. Even large runtimes need at most eight blocks.
+      const block = withBlock ? Buffer.allocUnsafe(blockSize) : undefined
       while (!stopped && cursor < entries.length) {
         const index = cursor++
-        await visit(entries[index], index)
+        await visit(entries[index], index, block)
       }
     }
     // Stop assigning work on failure and await every in-flight operation before cleanup.
@@ -71,10 +80,10 @@ async function inventory(root, expected, linuxUserBase = false) {
       if (expected && JSON.stringify(expected[relative]) !== JSON.stringify(records[index])) fail()
     } else fail()
   })
-  await readEntries(async ({ file, relative }, index) => {
-    if (records[index].type === 'file') records[index].sha256 = await hashFile(file)
+  await readEntries(async ({ file, relative }, index, block) => {
+    if (records[index].type === 'file') records[index].sha256 = await hashFile(file, block)
     if (expected && JSON.stringify(expected[relative]) !== JSON.stringify(records[index])) fail()
-  })
+  }, true)
   const files = Object.create(null)
   for (let index = 0; index < entries.length; index++) files[entries[index].relative] = records[index]
   return { schema_version: 1, files }
