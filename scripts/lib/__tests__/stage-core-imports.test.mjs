@@ -1,9 +1,26 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import ts from 'typescript'
+
+test('release verification requires LSP and rejects an old Git server left by incremental compilation', async t => {
+  const stage = await fs.mkdtemp(join(tmpdir(), 'crabot-mcp-stage-'))
+  t.after(() => fs.rm(stage, { recursive: true, force: true }))
+  const verify = fileURLToPath(new URL('../../../.github/scripts/verify-release-payload.mjs', import.meta.url))
+  const check = () => promisify(execFile)(process.execPath, [verify, stage], { cwd: stage, timeout: 10_000 })
+  await assert.rejects(check(), { stderr: /crabot-mcp-tools\/dist\/lsp\/main\.js/ })
+  for (const name of ['lsp', 'git']) {
+    const dir = join(stage, 'crabot-mcp-tools', 'dist', name)
+    await fs.mkdir(dir, { recursive: true })
+    await fs.writeFile(join(dir, 'main.js'), '')
+  }
+  await assert.rejects(check(), { stderr: /Release still contains the retired server in crabot-mcp-tools\/dist\/git/ })
+})
 
 // A Windows DLL loaded by the staging parent cannot be overwritten by its
 // compiler child. Exercise the actual transitive imports, not their spelling.

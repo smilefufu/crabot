@@ -73,6 +73,7 @@ const required = [
   'scripts/computer-use/runtime.json',
   'crabot-mcp-tools/dist/computer-use/service.js',
   'crabot-mcp-tools/dist/computer-use/runtime-guard.js',
+  'crabot-mcp-tools/dist/lsp/main.js',
   'scripts/prepare-scrapling.mjs',
   'scripts/lib/scrapling-runtime.cjs',
   'scripts/lib/scrapling-prepare.mjs',
@@ -88,6 +89,10 @@ const required = [
 
 const expected = [...new Set([...skillPayload, ...required])].sort()
 const missing = expected.filter((rel) => !existsSync(join(stagingDir, rel)))
+
+if (existsSync(join(stagingDir, 'crabot-mcp-tools/dist/git'))) {
+  throw new Error('Release still contains the retired server in crabot-mcp-tools/dist/git')
+}
 
 if (missing.length > 0) {
   console.error(`[verify-release-payload] 缺少 ${missing.length} 个运行时文件：`)
