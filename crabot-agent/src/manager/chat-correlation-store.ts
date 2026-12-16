@@ -19,7 +19,7 @@ import { promises as fs } from 'fs'
 import { boundedReceiptReader } from './bounded-receipt-reader.js'
 import { sha256CanonicalJson } from 'crabot-shared/dist/canonical-json.js'
 import type { SystemAdminChatIntakeParams, SystemAdminChatIntakeResult, SystemAdminChatTurn } from 'crabot-shared/dist/system-admin-chat-intake.js'
-import { join, dirname } from 'path'
+import { basename, join, dirname } from 'path'
 import { createHash, randomUUID } from 'crypto'
 import { encodeSegment, decodeSegment } from '../workers/harness/ledger-store.js'
 import type { ManagerKey } from '../workers/harness/ledger-types.js'
@@ -110,6 +110,7 @@ function isConfirmedChatDelivery(delivery: OutboundDeliveryRecord, name: string,
 export class AdminChatCorrelationStore {
   /** request index 的 read-modify-write 串行锁（并发入站 dispatch 不得互相覆盖条目）。 */
   private indexTail: Promise<void> = Promise.resolve()
+  private readonly confirmedFiles = new Map<string, { name: string; sha256: string }>()
 
   constructor(private readonly managersRoot: string, private readonly durable = false) {}
 
@@ -197,23 +198,30 @@ export class AdminChatCorrelationStore {
       if (!original && !entry) return unknown
       const received = original && (original.receipt_basis !== 'wake_and_index' || entry) ? { state: 'received' } as const : unknown
 
+      const folder = this.outboundDir(key)
+      const hint = this.confirmedFiles.get(params.request_id)
+      const confirmsRequest = async (name: string, sha256?: string) => {
+        const raw = await readOriginal(join(folder, name))
+        if (!raw) return false
+        const delivery = JSON.parse(raw) as OutboundDeliveryRecord
+        return (sha256 === undefined || delivery.payload_sha256 === sha256)
+          && isConfirmedChatDelivery(delivery, name, params.request_id)
+      }
       let dir
       try {
-        if (!(await fs.lstat(this.outboundDir(key))).isDirectory()) return received
-        dir = await fs.opendir(this.outboundDir(key))
+        if (!(await fs.lstat(folder)).isDirectory()) return received
+        if (hint && await confirmsRequest(hint.name, hint.sha256)) return { state: 'delivered' }
+        dir = await fs.opendir(folder)
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') return received
         throw error
       }
-      let count = 0
+      let entries = 0, reads = hint ? 1 : 0
       for await (const file of dir) {
-        if (++count > 64) break
-        if (!file.isFile() || !file.name.endsWith('.json')) continue
-        const raw = await readOriginal(join(this.outboundDir(key), file.name))
-        if (!raw) continue
-        const delivery = JSON.parse(raw) as OutboundDeliveryRecord
-        if (!isConfirmedChatDelivery(delivery, file.name, params.request_id)) continue
-        return { state: 'delivered' }
+        if (++entries > 64 || reads >= 64) break
+        if (!file.isFile() || file.name === hint?.name || !file.name.endsWith('.json')) continue
+        reads++
+        if (await confirmsRequest(file.name)) return { state: 'delivered' }
       }
       return received
     } catch {
@@ -446,6 +454,24 @@ export class AdminChatCorrelationStore {
     record.status = status
     record.updated_at = new Date().toISOString()
     await writeRecord(this.outboundPath(managerKey, deliveryId), JSON.stringify(record), this.durable)
+    this.rememberConfirmedFile(managerKey, deliveryId + '.json', record)
+  }
+
+  /** Keep bounded lookup hints from records already written or read at startup. Each query still reads the original file. */
+  private rememberConfirmedFile(key: ManagerKey, name: string, record: OutboundDeliveryRecord): void {
+    if (!this.durable || key !== 'admin-web::admin-chat' || record.manager_key !== key || record.status !== 'confirmed'
+      || typeof record.delivery_id !== 'string' || name !== record.delivery_id + '.json' || basename(name) !== name
+      || typeof record.payload_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(record.payload_sha256)
+      || !Array.isArray(record.request_ids) || record.request_ids.length > 4096) return
+    const hint = { name, sha256: record.payload_sha256 }
+    for (const id of record.request_ids) {
+      if (typeof id !== 'string' || !id.length || id.length > 128) continue
+      this.confirmedFiles.set(id, hint)
+      if (this.confirmedFiles.size > 4096) {
+        const oldest = this.confirmedFiles.keys().next()
+        if (!oldest.done) this.confirmedFiles.delete(oldest.value)
+      }
+    }
   }
 
   /** startup reconcile：prepared（响应丢失/未发出）与 failed（传输失败，结果未知）
@@ -473,6 +499,8 @@ export class AdminChatCorrelationStore {
         // 终态（confirmed/abandoned）超 24h 即删——Admin 侧确认语义已闭环，无消费者。
         if (now - Date.parse(record.updated_at) > 24 * 3600 * 1000) {
           await fs.rm(filePath, { force: true }).catch(() => {})
+        } else {
+          this.rememberConfirmedFile(managerKey, entry, record)
         }
       } catch { /* 坏 record 隔离跳过 */ }
     }

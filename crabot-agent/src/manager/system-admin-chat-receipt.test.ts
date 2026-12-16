@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert'
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, truncate, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, opendir, readdir, readFile, rm, stat, truncate, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -114,4 +114,64 @@ test('a complete legacy wake remains readable on the protected installation when
     const store=new AdminChatCorrelationStore(dir,true)
     assert.deepEqual(await store.readSystemIntake(query),{state:'received'})
   } finally { await rm(dir,{recursive:true,force:true}) }
+})
+
+test('confirmed deliveries beyond the lookup limit remain verifiable after the ordinary startup scan', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'crabot-chat-reply-position-'))
+  try {
+    const key = 'admin-web::admin-chat' as const
+    const store = new AdminChatCorrelationStore(dir, true)
+    const outgoing = path.join(dir, encodeURIComponent(key), 'outbound-deliveries')
+    const session = { channel_id: 'admin-web', session_id: 'admin-chat', type: 'private' } as const
+    const queries = new Map<string, { manager_key: typeof key; request_id: string; payload_sha256: string }>()
+    for (let i = 0; i < 66; i++) {
+      const id = 'q-' + i, deliveryId = 'answer-' + i
+      const message: ChannelMessage = {
+        platform_message_id: 'shown-' + i, session, sender: { platform_user_id: 'master', platform_display_name: 'Master' },
+        features: { is_mention_crab: false }, platform_timestamp: '2026-12-16T00:00:00Z', content: { type: 'text', text: id },
+      }
+      const query = { manager_key: key, request_id: id, payload_sha256: sha256CanonicalJson(message) }
+      queries.set(deliveryId + '.json', query)
+      await store.admitInbound({ kind: 'admin_chat_wake', manager_key: key, request_id: id, message,
+        message_sha256: query.payload_sha256, received_at: message.platform_timestamp })
+      const payload = { session_id: session.session_id, content: { type: 'text', text: deliveryId } }
+      await store.prepareOutbound({ manager_key: key, delivery_id: deliveryId, request_ids: [id], target_session: session, payload,
+        payload_sha256: dispatchPayloadSha256({ ...payload, request_ids: [id], task_id: null }) })
+      await store.markOutbound(key, deliveryId, 'confirmed')
+      await store.settleInbound(key, [id])
+    }
+    const names: string[] = []
+    for await (const file of await opendir(outgoing)) names.push(file.name)
+    const name = names[65], file = path.join(outgoing, name), query = queries.get(name)!
+    const saved = await readFile(file, 'utf8')
+    assert.deepEqual(await store.readSystemIntake(query), { state: 'delivered' })
+
+    const restarted = new AdminChatCorrelationStore(dir, true)
+    assert.deepEqual(await restarted.pendingOutbounds(key), [])
+    assert.deepEqual(await restarted.readSystemIntake(query), { state: 'delivered' })
+    assert.deepEqual(await restarted.readSystemIntake({ ...query, payload_sha256: '0'.repeat(64) }), { state: 'conflict' })
+    const original = JSON.parse(saved)
+    const other = JSON.parse(await readFile(path.join(outgoing, names[0]), 'utf8'))
+    const { promises: fs } = await import('node:fs')
+    const open = fs.open.bind(fs)
+    let opened = 0
+    t.mock.method(fs, 'open', (...args: Parameters<typeof fs.open>) => {
+      if (path.dirname(String(args[0])) === outgoing) opened++
+      return open(...args)
+    })
+    for (const replacement of [
+      { ...original, status: 'prepared' },
+      other,
+      { ...other, delivery_id: original.delivery_id },
+      { ...original, payload: other.payload, payload_sha256: dispatchPayloadSha256({ ...other.payload, request_ids: [query.request_id], task_id: null }) },
+    ]) {
+      await writeFile(file, JSON.stringify(replacement))
+      opened = 0
+      assert.deepEqual(await restarted.readSystemIntake(query), { state: 'received' })
+      assert.ok(opened <= 64, 'the suggested file counts against the ordinary read limit')
+    }
+    await rm(file)
+    assert.deepEqual(await restarted.readSystemIntake(query), { state: 'received' })
+    assert.equal(await stat(file).catch(() => undefined), undefined)
+  } finally { await rm(dir, { recursive: true, force: true }) }
 })
