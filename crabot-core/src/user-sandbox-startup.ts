@@ -65,6 +65,7 @@ export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
   })
   let macAccount: import('./macos-seatbelt-work-ledger.js').MacSeatbeltWorkLedger | undefined
   let macHeld = false
+  let macRegistrationUnverified = false
   let recheck: NodeJS.Timeout | undefined
   const closeMacAccount = () => {
     clearInterval(recheck)
@@ -106,7 +107,21 @@ export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
         nativeObservedAt = new Date().toISOString()
         return undefined
       }
-      if (!installed) return undefined
+      if (!installed) {
+        try {
+          if (bindingFailure()) return undefined
+          const material = require('../../scripts/lib/macos-seatbelt-material.cjs')
+          if (!app && !await material.hasCurrentMacCliData(coreRoot, installation, dataDir)) return undefined
+          const { macCorePaths } = await import('./macos-managed-core.js')
+          const location = macCorePaths(coreRoot, dataDir)
+          if (!location) return undefined
+          const { inspectMacSeatbeltRegistration } = await import('./macos-seatbelt-enrollment.js')
+          inspectMacSeatbeltRegistration(location)
+          macRegistrationUnverified = false
+        } catch { macRegistrationUnverified = true }
+        nativeObservedAt = new Date().toISOString()
+        return undefined
+      }
       let acquired = false
       try {
         const { openRegisteredMacLedger, macSeatbeltAccountDirectory } = await import('./macos-seatbelt-enrollment.js')
@@ -163,6 +178,7 @@ export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
         currentBindingFailure = 'CONTROL_UNVERIFIED'
       }
       const reasons: ExecutionControlReasonCode[] = windowsReasons ? [...windowsReasons] : [currentBindingFailure ?? macReason ?? 'PROFILE_UNQUALIFIED']
+      if (!currentBindingFailure && macRegistrationUnverified && !reasons.includes('STORAGE_UNAVAILABLE')) reasons.push('STORAGE_UNAVAILABLE')
       if (!currentBindingFailure && macHeld) reasons.push('PRIOR_RUNTIME_UNSETTLED')
       return {
         deployment_mode: 'user', state: 'not_ready', reason_codes: reasons,

@@ -35,7 +35,7 @@ darwin('only binds the current managed Mac Core, and never treats a verified ins
     expect(await gate.observe()).toMatchObject({ state: 'not_ready', reason_codes: ['RESOURCE_UNVERIFIED'] })
     expect(physical).not.toHaveBeenCalled()
     expect(await gate.bindMacInstallation!(generation)).toBeUndefined()
-    expect(await gate.observe()).toMatchObject({ reason_codes: ['RESOURCE_UNVERIFIED'] })
+    expect(await gate.observe()).toMatchObject({ reason_codes: ['RESOURCE_UNVERIFIED', 'STORAGE_UNAVAILABLE'] })
     // This selected release has no private original registration. Loading the file path or a budget cannot open an account.
     const second = unpreparedUserSandbox(core, data)!
     expect(await second.bindMacInstallation!(generation)).toBeUndefined()
@@ -50,6 +50,23 @@ darwin('only binds the current managed Mac Core, and never treats a verified ins
     // The installation authority and qualified budget are test inputs. Enrollment, both writer locks,
     // the held commitment, automatic recheck and final release use the real private files.
     enrollMacSeatbeltAccount(selected, true)
+    bind.mockResolvedValue(undefined)
+    const checkOnly = async () => {
+      const gate = unpreparedUserSandbox(core, data)!
+      expect(await gate.bindMacInstallation!(generation)).toBeUndefined()
+      return (await gate.observe()).reason_codes
+    }
+    const registered = path.join(root, 'macos-native-installation.json')
+    const writer = path.join(data, 'macos-native-work', 'writer'), priorWriter = writer + '.original'
+    const before = [registered, writer].map(file => fs.statSync(file).ino)
+    expect(await checkOnly()).toEqual(['RESOURCE_UNVERIFIED'])
+    fs.renameSync(writer, priorWriter)
+    fs.copyFileSync(priorWriter, writer)
+    expect(await checkOnly()).toEqual(['RESOURCE_UNVERIFIED', 'STORAGE_UNAVAILABLE'])
+    fs.unlinkSync(writer)
+    fs.renameSync(priorWriter, writer)
+    expect(await checkOnly()).toEqual(['RESOURCE_UNVERIFIED'])
+    expect([registered, writer].map(file => fs.statSync(file).ino)).toEqual(before)
     const prior = read()
     try { expect(prior.reserve('not-issued', { memory_bytes: 1, pids: 1 }).status).toBe('reserved') }
     finally { prior.close() }

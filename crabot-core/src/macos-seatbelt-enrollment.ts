@@ -40,13 +40,14 @@ function decode(value: Preparation) {
   return value
 }
 
-function accountRecords(selected: Selection, resume: boolean) {
+type AccountLocation = Pick<Selection, 'scope' | 'installRoot' | 'dataDir' | 'registrationDir'>
+function accountRecords(selected: AccountLocation, verifySelection: (() => void) | null, resume: boolean) {
   const { registrationDir: control, dataDir: data, installRoot } = selected
   const uid = process.getuid?.()
-  if (process.platform !== 'darwin' || !uid || process.geteuid?.() !== uid || !digest(selected.releaseId)
+  if (process.platform !== 'darwin' || !uid || process.geteuid?.() !== uid
     || selected.scope === 'user' && control !== installRoot || data === control) return fail()
   const owner = () => {
-    selected.assertCurrent()
+    if (verifySelection) verifySelection()
     if (process.getuid!() !== uid || process.geteuid!() !== uid) fail()
     verifyPrivateExecutionJournalDirectory(control)
     if (fs.realpathSync(data) !== data || fs.statSync(data).uid !== uid || fs.statSync(data).mode & 0o022) fail()
@@ -88,7 +89,8 @@ function accountRecords(selected: Selection, resume: boolean) {
 
 /** Only the verified installer holding the original installation operation lock calls this entry. */
 export function enrollMacSeatbeltAccount(selected: Selection, fresh: boolean): void {
-  const r = accountRecords(selected, true)
+  if (!digest(selected.releaseId) || typeof selected.assertCurrent !== 'function') fail()
+  const r = accountRecords(selected, selected.assertCurrent, true)
   let prep = r.job.confirmDurable()
   if (!prep) {
     if (!fresh || [r.directory, r.published, r.source, r.source + '.tmp'].some(present)) fail()
@@ -186,10 +188,19 @@ export function enrollMacSeatbeltAccount(selected: Selection, fresh: boolean): v
 
 /** The managed Core has authenticated its own generation. No missing original is created here. */
 export function openRegisteredMacLedger(selected: Selection & { coreGeneration: string }, capacity: ExecutionResourceVector) {
-  const r = accountRecords(selected, false), prep = r.job.confirmDurable() ?? fail()
+  if (!digest(selected.releaseId) || typeof selected.assertCurrent !== 'function') fail()
+  const r = accountRecords(selected, selected.assertCurrent, false), prep = r.job.confirmDurable() ?? fail()
   const current = () => r.requirePublished(prep)
   current()
   const instance = createHash('sha256').update(String(r.uid) + '\0' + selected.dataDir).digest('hex')
   return new MacSeatbeltWorkLedger({ ...selected, installRoot: selected.registrationDir, runtimeId: selected.coreGeneration, assertCurrent: current },
     r.directory, capacity, new Map([[instance, capacity]]), maximum, false, ids => r.requirePublished(prep, ids[3]))
+}
+
+/** Read-only diagnostic for an already selected data directory. It provides no writer or work authority. */
+export function inspectMacSeatbeltRegistration(location: AccountLocation): void {
+  const r = accountRecords(location, null, false), prep = r.job.read() ?? fail()
+  verifyPrivateExecutionJournalDirectory(r.directory)
+  const fd = fs.openSync(r.writer, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW)
+  try { r.requirePublished(prep, macOriginalPath(r.writer, fd)) } finally { fs.closeSync(fd) }
 }
