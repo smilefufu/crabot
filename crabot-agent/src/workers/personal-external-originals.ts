@@ -3,6 +3,7 @@ import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { RuntimeRpcError, sha256CanonicalJson } from 'crabot-shared'
 import type { PersonalExternalWorkerRequest } from 'crabot-shared/dist/personal-external-worker.js'
+import type { IncarnationRef, WorkerWorkspaceGitContext } from './types.js'
 import type { ExecutableIncarnation, LedgerWorker } from './harness/ledger-types.js'
 import type { WorkerQueryReceipt } from './harness/query-receipt-store.js'
 import { createWorkspaceMaintenanceFileAccess, sameIdentity, version } from '../core/workspace-maintenance-files.js'
@@ -209,6 +210,62 @@ export class PersonalExternalWorkerOriginals {
         workspace: { root: workspace.root, workspace_id: worker.workspace_id, runtime_root: workspace.runtime_root },
         phase, sessionRef, firstDeadlineAt: initialReceipt?.deadlineAt ?? started + INPUT_DELIVERY_TIMEOUT_MS, delivery, permits, parent, initialReceipt,
       }
+    })
+  }
+
+  /** Read the sequence number actually assigned by the vendor adapter to this incarnation. */
+  async prepareContinuation(impl: Tool, parent: IncarnationRef, git: WorkerWorkspaceGitContext,
+    workspace: { root: string; runtime_root?: string; workspace_id?: string }) {
+    const worker = parent.worker_id
+    if (!['codex', 'claude-code'].includes(impl) || !/^w-request-[0-9a-f]{64}$/.test(worker)
+      || git.worker_id !== worker || !git.incarnation_id || git.incarnation_id === parent.incarnation_id || !git.baseline
+      || !parent.incarnation_id || !parent.session_ref || !Number.isSafeInteger(parent.seq) || parent.seq < 1
+      || git.workspace_root !== workspace.root || !workspace.workspace_id || !workspace.runtime_root) throw denied()
+    const segments = ['agent', 'worker-adapters', impl, worker]
+    const dir = path.join(this.root, ...segments), expected = structuredClone(git)
+    const { runtime_root, workspace_id } = workspace
+    const checkMeta = (meta: Record<string, unknown>, seq: number, ref: string) => {
+      if (meta.seq !== seq || meta.session_id !== ref || meta.workspace_root !== expected.workspace_root
+        || meta.runtime_root !== runtime_root || meta.workspace_id !== workspace_id) throw denied()
+    }
+    function* sequences() {
+      const list = fs.opendirSync(dir)
+      try {
+        for (let entry = list.readSync(); entry; entry = list.readSync()) {
+          const match = /^meta-([1-9][0-9]*)\.json$/.exec(entry.name)
+          if (!match) continue
+          const seq = Number(match[1])
+          if (!Number.isSafeInteger(seq)) throw denied()
+          yield seq
+        }
+      } finally { list.closeSync() }
+    }
+    const signal = new AbortController().signal
+    const before = await this.withOriginals(signal, async (original, _optional, directory) => {
+      directory(dir)
+      checkMeta(JSON.parse(original(...segments, `meta-${parent.seq}.json`)), parent.seq, parent.session_ref)
+      const recorded = JSON.parse(original(...segments, `workspace-git-${parent.seq}.json`))
+      if (recorded.incarnation_id !== parent.incarnation_id || recorded.worker_id !== worker
+        || recorded.workspace_root !== expected.workspace_root) throw denied()
+      let floor = parent.seq
+      for (const seq of sequences()) floor = Math.max(floor, seq)
+      return { floor, identity: version(files.owned(dir, true)) }
+    })
+    return (sessionRef: string) => this.withOriginals(signal, async (original, _optional, directory) => {
+      directory(dir)
+      const current = version(files.owned(dir, true))
+      if (!sameIdentity(before.identity, current, true)) throw denied()
+      let found: number | undefined
+      for (const seq of sequences()) {
+        if (seq <= before.floor) continue
+        const recorded = JSON.parse(original(...segments, `workspace-git-${seq}.json`))
+        if (recorded.incarnation_id !== expected.incarnation_id) continue
+        if (found !== undefined || !isDeepStrictEqual(recorded, expected)) throw denied()
+        checkMeta(JSON.parse(original(...segments, `meta-${seq}.json`)), seq, sessionRef)
+        found = seq
+      }
+      if (found === undefined || current !== version(files.owned(dir, true))) throw denied()
+      return found
     })
   }
 

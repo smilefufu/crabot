@@ -9,6 +9,8 @@ import { ConversationRequestStore } from '../../src/manager/conversation-request
 import { LedgerStore, managerKeyToFilename } from '../../src/workers/harness/ledger-store.js'
 import { WorkerContextStore } from '../../src/workers/harness/context-store.js'
 import { WorkspaceManager } from '../../src/workers/harness/workspace-manager.js'
+import { workspaceGitBridgeEnv } from '../../src/workers/workspace-git-capability.js'
+import { writeMetaAtomic } from '../../src/workers/meta-store.js'
 import { QueryReceiptStore } from '../../src/workers/harness/query-receipt-store.js'
 import { InputDeliveryStore, INPUT_DELIVERY_TIMEOUT_MS } from '../../src/workers/harness/input-delivery-store.js'
 import { PersonalExternalWorkerSources } from '../../src/workers/personal-external-source.js'
@@ -324,4 +326,45 @@ it.each(['fork', 'resume'] as const)('qualifies the exact personal %s using the 
   await expect(open(request, signal)).rejects.toMatchObject({ code: 'FORBIDDEN' })
   await expect(origin.claimOpen(signal)).rejects.toMatchObject({ code: 'FORBIDDEN' })
   expect(claims).toBe(1)
+})
+
+it.each(['codex','claude-code'] as const)('reads the real %s ordinal from its original adapter records', async impl => {
+  const dir = path.join(data, 'agent', 'worker-adapters', impl, worker)
+  await fs.mkdir(dir, {recursive:true, mode:0o700})
+  const first = {worker_id:worker,incarnation_id:instance,seq:1,session_ref:'parent'}
+  const workspace = {root:workspaceRoot,workspace_id:'default',runtime_root:path.join(data,'agent','worker-runtime',worker)}
+  const git = {worker_id:worker,incarnation_id:randomUUID(),workspace_root:workspaceRoot,
+    baseline:{workspace_root:workspaceRoot,captured_at:at,state:{status:'not_repository' as const}}}
+  const put = async (seq: number, incarnation: string, ref: string, otherWorkspace=false) => {
+    await workspaceGitBridgeEnv(dir,seq,{...git,incarnation_id:incarnation})
+    await writeMetaAtomic(dir,seq,{seq,workspace_root:otherWorkspace?path.dirname(workspaceRoot):workspaceRoot,
+      workspace_id:workspace.workspace_id,runtime_root:workspace.runtime_root,session_id:ref,state:'running'})
+  }
+  await put(1,instance,first.session_ref)
+  await put(4,randomUUID(),'old')
+  await expect(originals.prepareContinuation(impl,{...first,session_ref:'other-parent'},git,workspace)).rejects.toMatchObject({code:'FORBIDDEN'})
+  const sequence = await originals.prepareContinuation(impl,first,git,workspace)
+  await expect(sequence('original-child')).rejects.toMatchObject({code:'FORBIDDEN'})
+  await put(5,randomUUID(),'original-child')
+  await expect(sequence('original-child')).rejects.toMatchObject({code:'FORBIDDEN'})
+  await put(7,git.incarnation_id,'original-child')
+  const originalFiles=await versions(data)
+  await expect(sequence('original-child')).resolves.toBe(7)
+  await expect(sequence('other-ref')).rejects.toMatchObject({code:'FORBIDDEN'})
+  expect(await versions(data)).toEqual(originalFiles)
+  await workspaceGitBridgeEnv(dir,7,{...git,baseline:{...git.baseline,captured_at:new Date(Date.parse(at)+1).toISOString()}})
+  await expect(sequence('original-child')).rejects.toMatchObject({code:'FORBIDDEN'})
+  active = false
+  await expect(sequence('original-child')).rejects.toMatchObject({code:'FORBIDDEN'})
+  active = true
+  await put(7,git.incarnation_id,'original-child',true)
+  await expect(sequence('original-child')).rejects.toMatchObject({code:'FORBIDDEN'})
+  await put(7,git.incarnation_id,'original-child')
+  await put(9,git.incarnation_id,'original-child')
+  await expect(sequence('original-child')).rejects.toMatchObject({code:'FORBIDDEN'})
+  await fs.rm(path.join(dir,'meta-9.json'))
+  await fs.rename(dir,dir+'-original')
+  await fs.mkdir(dir,{mode:0o700})
+  await put(7,git.incarnation_id,'original-child')
+  await expect(sequence('original-child')).rejects.toMatchObject({code:'FORBIDDEN'})
 })
