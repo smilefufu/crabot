@@ -98,7 +98,8 @@ export class ExecutionPoolPriorBootInstanceRecovery {
       stage = 'read_source'
       const source = this.source(plan)
       const assertSource = () => { current();if (!isDeepStrictEqual(this.source(plan), source)) return unknown() }
-      const planInput = () => ({ source, context: c.context, plans: c.plans, egressImage: c.egressImage, assertCurrent: assertSource })
+      const planInput = () => ({ source, context: c.context, plans: c.plans, egressImage: c.egressImage,
+        assertCurrent: assertSource, assertMaterialCurrent: current })
       const objectInput = () => ({ ...planInput(), ...d.inventory() })
       const observeNative = (objects: ExecutionPoolPriorBootSettlementAttempt['origin']['objects'], fresh: () => void) => readExecutionPoolPriorBootNativeExit({
         source, profile_bytes: c.profile_bytes, binding: c.context.binding, node: c.node, helper: c.helper,

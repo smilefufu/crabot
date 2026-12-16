@@ -48,7 +48,7 @@ export async function removeExecutionPoolPriorBootObjects(input: Input): Promise
     const expected = executionPoolPriorBootRemovalTargets(owned)
     if (!isDeepStrictEqual(targets.map(p => ({ ...p, state: 'pending' })), expected)
       || targets.some(p => !['pending', 'dispatching', 'absent'].includes(p.state))) return unknown()
-    const current = () => { input.assertCurrent();verifyExecutionPoolPriorBootSavedPlans(owned, original) }
+    const current = () => verifyExecutionPoolPriorBootSavedPlans(owned, original)
     current();await observeExecutionPoolPriorBootSettledObjects(owned, original);current()
     for (const { part, scope } of parts(owned)) {
       await removeExecutionPriorBootObjects({ scope, original: part.objects, platform: input.platform,

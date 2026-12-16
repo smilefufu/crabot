@@ -9,7 +9,11 @@ import type { ExecutionPlatformRecordMap } from './execution-platform-state-type
 import type { ExecutionPoolInstancePriorBootSource } from './execution-pool-prior-boot-types.js'
 
 type OriginalInput = Parameters<typeof readExecutionOriginalBackendObjects>[0]
-interface Input extends Omit<OriginalInput, 'source' | 'account'> { source: ExecutionPoolInstancePriorBootSource }
+interface Input extends Omit<OriginalInput, 'source' | 'account'> {
+  source: ExecutionPoolInstancePriorBootSource
+  /** Request and owner checks inside a synchronous saved-file pass only. */
+  assertMaterialCurrent?(): void
+}
 type Objects = Awaited<ReturnType<typeof readExecutionOriginalBackendObjects>>
 type Material = ReturnType<typeof readExecutionOriginalBackendCreation>[number]
 type Disposition = 'preparing' | 'prepared' | 'closed_before_acceptance' | 'rejected_before_effect' | 'rolled_back' | 'retired' | 'resources_returned'
@@ -169,6 +173,8 @@ export function verifyExecutionPoolPriorBootSavedPlans(input: Omit<Input, 'platf
   try {
     input.assertCurrent()
     const proof = structuredClone(saved), source = structuredClone(input.source)
+    // No engine calls, writes or awaits between the two full source checks.
+    const files = { ...input, source, assertCurrent: input.assertMaterialCurrent ?? input.assertCurrent }
     if (Object.keys(proof).sort().join(',') !== 'boot_inventory_sha256,domains,not_dispatched,settled'
       || !/^[a-f0-9]{64}$/.test(proof.boot_inventory_sha256) || !Array.isArray(proof.domains) || !Array.isArray(proof.not_dispatched) || !Array.isArray(proof.settled)
       || proof.domains.length + proof.not_dispatched.length + proof.settled.length > 201 || !source.slots.length || source.slots.length > 401) return unknown()
@@ -177,9 +183,9 @@ export function verifyExecutionPoolPriorBootSavedPlans(input: Omit<Input, 'platf
       const domain = row.source.domain
       if (!domain) continue
       if (row.source.commitment?.state === 'reserved') {
-        notDispatched.push(unstarted(row, input));continue
+        notDispatched.push(unstarted(row, files));continue
       }
-      const material = readExecutionOriginalBackendCreation(inputFor({ ...input, source }, row, true))[0], state = disposition(row, material)
+      const material = readExecutionOriginalBackendCreation(inputFor(files, row, true))[0], state = disposition(row, material)
       const baseline_id = row.stock.baseline.baseline_id, original = proof.domains.find(p => p.baseline_id === baseline_id)
       if (state === 'created' && resourcesReturned(row) && proof.settled.some(p => p.baseline_id === baseline_id && p.disposition === 'resources_returned')) {
         settled.push({ baseline_id, source_boot_id: row.source.slot.identity.boot_id, disposition: 'resources_returned', material });continue
@@ -189,7 +195,7 @@ export function verifyExecutionPoolPriorBootSavedPlans(input: Omit<Input, 'platf
       }
       if (!original || Object.keys(original).sort().join(',') !== 'baseline_id,objects,source_boot_id'
         || original.source_boot_id !== row.source.slot.identity.boot_id || original.objects.boot_inventory_sha256 !== proof.boot_inventory_sha256) return unknown()
-      verifyExecutionOriginalBackendSavedPlans(createdInput({ ...input, source }, row, material), original.objects)
+      verifyExecutionOriginalBackendSavedPlans(createdInput(files, row, material), original.objects)
       domains.push(original)
     }
     if (!isDeepStrictEqual(domains, proof.domains) || !isDeepStrictEqual(notDispatched, proof.not_dispatched) || !isDeepStrictEqual(settled, proof.settled)) return unknown()

@@ -29,12 +29,17 @@ const hash = (bytes: string | Buffer) => createHash('sha256').update(bytes).dige
 const roots: string[] = []
 afterEach(() => { for (const directory of roots.splice(0)) fs.rmSync(directory, { recursive: true, force: true }) })
 
-function fixture(pooled = false) {
+function fixture(pooled = false, ids = {
+  domainId, sandboxId, baselineId, workId, auxiliaryId, slot: 1,
+  commitmentId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', leaseId: '99999999-9999-4999-8999-999999999999',
+}) {
+  const { domainId, sandboxId, baselineId, workId, auxiliaryId, slot } = ids
   const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'crabot-prior-boot-objects-')))
   fs.chmodSync(directory, 0o700);roots.push(directory)
-  const owner = { instance_id: instanceId, runtime_id: 'original-runtime' }, commitment = pooled ? 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' : 'original-commitment'
-  const parent = { parent: pooled ? 'crabot-execution-wslot1.slice' : 'original-slot.slice',
-    cgroup_path: pooled ? '/crabot.slice/crabot-execution.slice/crabot-execution-wslot1.slice' : '/crabot.slice/original-slot.slice',
+  const owner = { instance_id: instanceId, runtime_id: 'original-runtime' }
+  const commitment = pooled ? ids.commitmentId : 'original-commitment'
+  const parent = { parent: pooled ? 'crabot-execution-wslot' + slot + '.slice' : 'original-slot.slice',
+    cgroup_path: pooled ? '/crabot.slice/crabot-execution.slice/crabot-execution-wslot' + slot + '.slice' : '/crabot.slice/original-slot.slice',
     memory_bytes: 2097152, pids: 48, nano_cpus: 500000000 }
   const unit = 'original-slot-' + domainId.replace(/-/g, '')
   const role = (name: string) => ({ parent: unit + '-' + name + '.slice',
@@ -70,7 +75,7 @@ function fixture(pooled = false) {
     control: { baseline_id: '88888888-8888-4888-8888-888888888888', instance_id: instanceId, uid: 62179, parent, identity: identityNative },
     domains: [domain], commitments: [{ commitment_id: commitment, owner, execution_id: 'git', state: 'committed', resources: { memory_bytes: 2097152, pids: 48 } }],
     work_slots: [{ baseline_id: baselineId, instance_id: instanceId, parent, identity: identityNative, lease: {
-      lease_id: '99999999-9999-4999-8999-999999999999', domain_id: domainId, owner, execution_id: 'git', commitment_id: commitment,
+      lease_id: ids.leaseId, domain_id: domainId, owner, execution_id: 'git', commitment_id: commitment,
       resources: { memory_bytes: 2097152, pids: 48 }, state: 'assigned', resource_floor: null } }] }
   const context = { operation_id: operation, binding: { boot_id: boot, core_id: coreId, profile_sha256: 'f'.repeat(64) }, source_boot_id: previousBoot }
   const inventory = { version: 1, binding: structuredClone(context.binding), operation_id: operation, object_ids: [workId, auxiliaryId, 'e'.repeat(64)] }
@@ -86,7 +91,7 @@ function fixture(pooled = false) {
   }
   const files = () => fs.readdirSync(directory).sort().map(file => [file, hash(fs.readFileSync(path.join(directory, file)))])
   const replaceInventory = () => { input.inventory = Buffer.from(JSON.stringify(inventory) + '\n');input.inventory_sha256 = hash(input.inventory) }
-  return { input, source, platform, objects, inventory, changeFile, files, replaceInventory, planFile, creationFile, receiptFile }
+  return { input, source, platform, objects, inventory, changeFile, files, replaceInventory, planFile, creationFile, receiptFile, slot }
 }
 
 describe('prior-boot original container ownership reader', () => {
@@ -118,14 +123,16 @@ describe('prior-boot original container ownership reader', () => {
   })
 
   function pool(f:ReturnType<typeof fixture>) {
+    const slot_id=f.slot
     const work=f.source.work_slots[0],c=f.source.commitments[0],pool_id='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
-    const slot={baseline:{baseline_id:work.baseline_id,pool_id,slot_id:1,kind:'work' as const,resources:{memory_bytes:work.parent.memory_bytes,pids:work.parent.pids},
+    const slot={baseline:{baseline_id:work.baseline_id,pool_id,slot_id,kind:'work' as const,resources:{memory_bytes:work.parent.memory_bytes,pids:work.parent.pids},
       commitment_resources:c.resources},parent:work.parent,identity:work.identity}
-    const original={version:1 as const,slot,lease:{lease_id:work.lease!.lease_id,baseline_id:work.baseline_id,pool_id,slot_id:1,kind:'work' as const,
+    const original={version:1 as const,slot,lease:{lease_id:work.lease!.lease_id,baseline_id:work.baseline_id,pool_id,slot_id,kind:'work' as const,
       boot_id:oldBoot,binding_sha256:'e'.repeat(64),uid:62179,gid:62179,owner:work.lease!.owner,domain_id:work.lease!.domain_id,
       execution_id:work.lease!.execution_id,commitment_id:work.lease!.commitment_id},core:null,work_slot:work,
       domain:f.source.domains[0],commitment:c,control_dispatch:null,work_dispatch:null}
-    const helper={parent:{parent:'crabot-execution-helpers.slice',cgroup_path:'/crabot.slice/crabot-execution.slice/crabot-execution-helpers.slice'},
+    const helper={parent:{parent:'crabot-execution-helpers.slice',cgroup_path:'/crabot.slice/crabot-execution.slice/crabot-execution-helpers.slice',
+        memory_bytes:128*1024*1024,pids:32,nano_cpus:1000000000},
       budget:{memory_bytes:1048576,pids:8,nano_cpus:500000000,timeout_ms:5000},slots_max_bytes:32768}
     // Private provenance and actual SQL are supplied by the qualified reader upstream; object observation has no store or writer.
     copyExecutionPoolBootSource(original,'/opt/crabot/node',helper)
@@ -149,8 +156,10 @@ describe('prior-boot original container ownership reader', () => {
     verifyExecutionPoolPriorBootSavedPlans(input,original)
     const targets=executionPoolPriorBootRemovalTargets({...input,original})
     expect(targets.map(row=>row.container_id)).toEqual([workId,auxiliaryId])
-    const result=await removeExecutionPoolPriorBootObjects({...input,original,targets,persist:()=>true,
+    const assertMaterialCurrent=vi.fn()
+    const result=await removeExecutionPoolPriorBootObjects({...input,original,targets,assertMaterialCurrent,persist:()=>true,
       platform:{...f.platform,removeStoppedContainer:async id=>{removed.push(id);f.objects.splice(f.objects.findIndex(row=>row.Id===id),1)}}})
+    expect(assertMaterialCurrent).toHaveBeenCalled()
     expect(result.every(row=>row.state==='absent')).toBe(true);expect(removed).toHaveLength(count)
   })
 
@@ -390,6 +399,54 @@ describe('prior-boot original container ownership reader', () => {
       }
       await expect(readExecutionPoolPriorBootObjects(input)).rejects.toThrow('OUTCOME_UNKNOWN')
     })
+  it.each([1, 2])('bounds full rechecks around a saved batch of %i domains while confirming every journal', async count => {
+    const f = fixture(true)
+    const groups = [f]
+    const input = pool(f)
+    if (count === 2) {
+      const second = fixture(true, {
+        domainId: '55555555-5555-4555-8555-555555555556', sandboxId: '66666666-6666-4666-8666-666666666667',
+        commitmentId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2', leaseId: '99999999-9999-4999-8999-999999999992',
+        baselineId: '77777777-7777-4777-8777-777777777778', workId: '1'.repeat(64), auxiliaryId: '2'.repeat(64), slot: 2,
+      })
+      groups.push(second)
+      input.source.slots.push(pool(second).source.slots[0])
+      for (const file of [second.planFile, second.creationFile, second.receiptFile]) {
+        fs.renameSync(path.join(second.input.plans, file), path.join(input.plans, file))
+      }
+    }
+    f.inventory.object_ids = groups.flatMap(g => g.objects.map(o => o.Id)).sort()
+    f.replaceInventory()
+    const list = (group?: typeof f) => group!.objects.map(o => ({ Id: o.Id }))
+    const platform = {
+      containers: async (id: string) => list(groups.find(g => g.source.domains[0].domain_id === id)),
+      sandboxContainers: async (id: string) => list(groups.find(g => g.source.domains[0].sandbox_id === id)),
+      container: async (id: string) => groups.flatMap(g => g.objects).find(o => o.Id === id) ?? null,
+      removeStoppedContainer: vi.fn(async (id: string) => {
+        const objects = groups.find(g => g.objects.some(o => o.Id === id))!.objects
+        objects.splice(objects.findIndex(o => o.Id === id), 1)
+      }),
+    }
+    const request = { ...f.input, source: input.source, platform, assertCurrent: vi.fn(), assertMaterialCurrent: vi.fn() }
+    const original = await readExecutionPoolPriorBootObjects(request)
+    request.assertCurrent.mockClear()
+    request.assertMaterialCurrent.mockClear()
+    const confirmed = vi.spyOn(PrivateExecutionJournal.prototype, 'confirmDurable')
+    try {
+      verifyExecutionPoolPriorBootSavedPlans(request, original)
+      expect(confirmed).toHaveBeenCalledTimes(6 * count)
+      expect(request.assertCurrent).toHaveBeenCalledTimes(2)
+      expect(request.assertMaterialCurrent.mock.calls.length).toBeGreaterThanOrEqual(6 * count)
+      const targets = executionPoolPriorBootRemovalTargets({ ...request, original })
+      const result = await removeExecutionPoolPriorBootObjects({ ...request, original, targets, persist: () => true })
+      expect(result.every(t => t.state === 'absent')).toBe(true)
+      expect(platform.removeStoppedContainer).toHaveBeenCalledTimes(2 * count)
+      // Each pass reads the creation evidence and checks the saved plan, confirming three journals each time.
+      const passes = confirmed.mock.calls.length / (6 * count)
+      expect(request.assertCurrent).toHaveBeenCalledTimes(2 * passes)
+    } finally { confirmed.mockRestore() }
+  })
+
   async function removal() {
     const f=fixture(true),input=pool(f),original=await readExecutionPoolPriorBootObjects(input)
     const targets=executionPoolPriorBootRemovalTargets({...input,original}),remaining=new Map(f.objects.map(o=>[o.Id,o]))
@@ -400,12 +457,26 @@ describe('prior-boot original container ownership reader', () => {
     const file='pool-delete-intent.json',record={version:1,source:input.source,original,targets}
     PrivateExecutionJournal.initialize(input.plans,file,record)
     let journal=new PrivateExecutionJournal<typeof record>(input.plans,file,1048576)
-    const active={value:true},request={...input,original,targets,platform:{...f.platform,removeStoppedContainer},
-      assertCurrent:()=>{if(!active.value)throw new Error('original pool request expired')},
+    const active={value:true}
+    const current=()=>{if(!active.value)throw new Error('original pool request expired')}
+    const request={...input,original,targets,platform:{...f.platform,removeStoppedContainer},
+      assertCurrent:current,assertMaterialCurrent:current,
       persist:(next:readonly typeof targets[number][])=>{journal.write({...record,targets:structuredClone([...next])});return true as const}}
     return {f,input,original,targets,remaining,request,removeStoppedContainer,active,
       reopen:()=>{journal=new PrivateExecutionJournal(input.plans,file,1048576);return journal.initial}}
   }
+  it.each(['permission', 'source'] as const)('refuses a changed %s during a synchronous receipt check before any side effect', async fault => {
+    const f = await removal(), persist = vi.fn(f.request.persist)
+    let changed = false
+    const request = { ...f.request, persist,
+      assertMaterialCurrent: () => { changed = true; if (fault === 'permission') throw new Error('request expired') },
+      assertCurrent: () => { if (fault === 'source' && changed) throw new Error('source changed') },
+    }
+    await expect(removeExecutionPoolPriorBootObjects(request)).rejects.toThrow(fault === 'source' ? 'source changed' : 'OUTCOME_UNKNOWN')
+    expect(changed).toBe(true)
+    expect(persist).not.toHaveBeenCalled()
+    expect(f.removeStoppedContainer).not.toHaveBeenCalled()
+  })
   it.each(['normal','lost_delete_ack'] as const)('removes only the two original full IDs with actual durable intent checkpoints: %s',async mode=>{
     const f=await removal(),source=structuredClone(f.input.source)
     if(mode==='lost_delete_ack')f.removeStoppedContainer.mockImplementation(async id=>{f.remaining.delete(id);throw new Error('lost original delete reply')})
