@@ -929,6 +929,7 @@ export class AdminModule extends ModuleBase {
       execution: async () => WorkspaceExecutionInventorySchema.parse(await this.callAgentRpc('get_workspace_execution_admin', {})) })
     this.configMutationCoordinator = new CoreAgentConfigMutationCoordinator(this.adminConfig.data_dir, {
       readSemanticSnapshot: () => this.readCoreAgentSemanticSnapshot(),
+      readBeforeGitRetirement: () => this.readCoreAgentSemanticSnapshot(true),
       // Initial/upgrade seeding may commit multiple serialized source changes before Admin has
       // registered. Deferring network publication must not block the next local startup mutation;
       // the latest revision is published explicitly after activation.
@@ -10979,7 +10980,7 @@ export class AdminModule extends ModuleBase {
     })
   }
 
-  private readCoreAgentSemanticSnapshot(): unknown {
+  private readCoreAgentSemanticSnapshot(beforeGitRetirement = false): unknown {
     const core = this.agentManager.getSemanticCoreConfig()
     const global = this.modelProviderManager.getGlobalConfig()
     const providers = this.modelProviderManager.listProviders()
@@ -11017,8 +11018,10 @@ export class AdminModule extends ModuleBase {
         observability_retention_days: global.observability_retention_days ?? 7,
       },
       providers,
-      mcp_servers: this.mcpServerManager.runtimeSemanticEntries(),
-      subagents: this.subAgentManager.runtimeSemanticEntries(),
+      // Keep new fingerprints distinct even if hiding Git happens to reproduce an old before/after value.
+      ...(beforeGitRetirement ? {} : { builtin_git_mcp_retired: true }),
+      mcp_servers: this.mcpServerManager.runtimeSemanticEntries(beforeGitRetirement),
+      subagents: this.subAgentManager.runtimeSemanticEntries(beforeGitRetirement),
       subagent_storage: this.subAgentManager.semanticMigrationState(),
       skills: this.skillManager.runtimeSemanticEntries(),
       skill_storage: this.skillManager.semanticMigrationState(),
@@ -13964,6 +13967,7 @@ export class AdminModule extends ModuleBase {
     if (!trimmed) throw new RpcError('INVALID_PARAMS', 'MCP ref 必填')
     const direct = this.mcpServerManager.get(trimmed)
     if (direct) return direct
+    if (this.mcpServerManager.hasRetiredId(trimmed)) throw new RpcError('NOT_FOUND', `MCP Server not found: ${trimmed}`)
     const all = this.mcpServerManager.list()
     const exact = all.filter((s) => s.name === trimmed)
     if (exact.length === 1) return exact[0]

@@ -1,4 +1,8 @@
 import { describe, it, expect } from 'vitest'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { MCPServerManager } from '../src/mcp-skill-manager.js'
 
 // 这是一个集成测试。AgentManager 是重对象，我们用 Object.create 跳过构造函数 +
 // 注入 mock 子组件来验证 handleGetAgentConfig 的拼装逻辑。
@@ -104,6 +108,27 @@ async function pullCoreConfig(admin: unknown): Promise<{ config: { agent_config:
 }
 
 describe('handleGetAgentConfig — global enable layer', () => {
+  it('publishes a user-configured git while omitting a retired builtin with the same name', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'crabot-retired-git-config-'))
+    try {
+      const entry = { name: 'git', transport: 'stdio', command: 'node', args: ['/old/crabot-mcp-tools/dist/git/main.js'], enabled: true }
+      await writeFile(join(dir, 'mcp-servers.json'), JSON.stringify([
+        { ...entry, id: 'old-builtin', is_builtin: true },
+        { ...entry, id: 'personal', is_builtin: false, command: 'my-git-server' },
+      ]))
+      const manager = new MCPServerManager(dir)
+      await manager.initializeLoadOnly()
+      const admin = buildAdmin({}) as { mcpServerManager: MCPServerManager }
+      admin.mcpServerManager = manager
+      const result = await pullCoreConfig(admin)
+      expect(result.config.agent_config.mcp_servers).toEqual([
+        expect.objectContaining({ id: 'personal', name: 'git', command: 'my-git-server' }),
+      ])
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
   it('mcp_servers 等于全部 enabled MCP（不读 config.mcp_server_ids）', async () => {
     const admin = buildAdmin({
       mcpEnabled: [

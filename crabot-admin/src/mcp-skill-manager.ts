@@ -24,9 +24,25 @@ export type RegistryMutationRunner = (
   options?: { journalAwareNoop?: boolean },
 ) => Promise<void>
 
-function runtimeMcpEntries(entries: Map<string, MCPServerRegistryEntry>): unknown[] {
-  return Array.from(entries.values()).filter((entry) => entry.enabled).map((entry) => JSON.parse(JSON.stringify({
-    id: entry.id, name: entry.name, transport: entry.transport, command: entry.command,
+function emptyLaunchMap(value: unknown): boolean {
+  return value == null || (typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === 0)
+}
+
+function isRetiredBuiltinGit(entry: MCPServerRegistryEntry | undefined): boolean {
+  if (entry?.is_builtin !== true || entry.name !== 'git' || (entry.transport ?? 'stdio') !== 'stdio'
+    || entry.command !== 'node' || !Array.isArray(entry.args) || entry.args.length !== 1
+    || typeof entry.args[0] !== 'string' || entry.managed_runtime != null || entry.url != null
+    || !emptyLaunchMap(entry.env) || !emptyLaunchMap(entry.headers)) return false
+  const file = entry.args[0].replace(/\\/g, '/')
+  return path.win32.isAbsolute(file)
+    && !file.split('/').some(part => part === '.' || part === '..')
+    && file.endsWith('/crabot-mcp-tools/dist/git/main.js')
+}
+
+function runtimeMcpEntries(entries: Map<string, MCPServerRegistryEntry>, beforeGitRetirement = false): unknown[] {
+  return Array.from(entries.values()).filter(entry => entry.enabled && (beforeGitRetirement || !isRetiredBuiltinGit(entry))).map((entry) => JSON.parse(JSON.stringify({
+    id: entry.id, name: entry.name, transport: beforeGitRetirement ? entry.transport ?? 'stdio' : entry.transport,
+    command: entry.command,
     args: entry.args, env: entry.env, managed_runtime: entry.managed_runtime, url: entry.url, headers: entry.headers, description: entry.description,
   }))).sort((a: any, b: any) => a.id.localeCompare(b.id))
 }
@@ -229,8 +245,8 @@ export class MCPServerManager {
     }, apply, allowRuntimeNoop)
   }
 
-  runtimeSemanticEntries(): unknown[] {
-    return runtimeMcpEntries(this.servers)
+  runtimeSemanticEntries(beforeGitRetirement = false): unknown[] {
+    return runtimeMcpEntries(this.servers, beforeGitRetirement)
   }
 
   private async load(): Promise<void> {
@@ -239,7 +255,7 @@ export class MCPServerManager {
       const entries: MCPServerRegistryEntry[] = JSON.parse(raw)
       // Migrate: default missing transport to 'stdio' for backward compatibility
       for (const entry of entries) {
-        if (!entry.transport) {
+        if (!entry.transport && !isRetiredBuiltinGit(entry)) {
           entry.transport = 'stdio'
         }
       }
@@ -262,11 +278,16 @@ export class MCPServerManager {
   }
 
   list(): MCPServerRegistryEntry[] {
-    return Array.from(this.servers.values())
+    return Array.from(this.servers.values()).filter(entry => !isRetiredBuiltinGit(entry))
   }
 
   get(id: string): MCPServerRegistryEntry | undefined {
-    return this.servers.get(id)
+    const entry = this.servers.get(id)
+    return isRetiredBuiltinGit(entry) ? undefined : entry
+  }
+
+  hasRetiredId(id: string): boolean {
+    return isRetiredBuiltinGit(this.servers.get(id))
   }
 
   async create(params: {
@@ -326,7 +347,7 @@ export class MCPServerManager {
     > & { managed_runtime?: 'python' | 'node' | null }
   ): Promise<MCPServerRegistryEntry> {
     return this.serial(async () => {
-      const entry = this.servers.get(id)
+      const entry = this.get(id)
       if (!entry) throw new Error(`MCP Server not found: ${id}`)
       if (!entry.can_disable && params.enabled === false) {
         throw new Error(`MCP Server "${entry.name}" cannot be disabled`)
@@ -337,6 +358,7 @@ export class MCPServerManager {
         managed_runtime: params.managed_runtime === undefined ? entry.managed_runtime : params.managed_runtime ?? undefined,
         updated_at: generateTimestamp(),
       }
+      if (isRetiredBuiltinGit(updated)) throw new Error('内置 Git MCP 已停止提供')
       validateManagedMcp(updated)
       const currentRuntime = canonicalizeJson(runtimeMcpEntries(this.servers))
       const next = new Map(this.servers)
@@ -352,7 +374,7 @@ export class MCPServerManager {
 
   async delete(id: string): Promise<void> {
     return this.serial(async () => {
-      const entry = this.servers.get(id)
+      const entry = this.get(id)
       if (!entry) throw new Error(`MCP Server not found: ${id}`)
       if (entry.is_builtin) throw new Error(`Cannot delete built-in MCP Server "${entry.name}"`)
       const next = new Map(this.servers)
@@ -370,11 +392,9 @@ export class MCPServerManager {
       validateManagedMcp(entry)
       const next = new Map(this.servers)
       next.set(entry.id, entry)
-      if (exists && canonicalizeJson(this.runtimeSemanticEntries()) === canonicalizeJson(runtimeMcpEntries(next))) {
-        await this.commit(next, true)
-        return 'overwritten'
-      }
-      await this.commit(next)
+      const allowRuntimeNoop = (exists || isRetiredBuiltinGit(entry)) &&
+        canonicalizeJson(this.runtimeSemanticEntries()) === canonicalizeJson(runtimeMcpEntries(next))
+      await this.commit(next, allowRuntimeNoop)
       return exists ? 'overwritten' : 'imported'
     })
   }
@@ -475,13 +495,6 @@ export class MCPServerManager {
           transport: 'stdio',
           command: 'node',
           args: [path.join(mcpToolsPath, 'dist/lsp/main.js')],
-        },
-        {
-          name: 'git',
-          description: 'Git operations: status, diff, log, commit, branch, stash',
-          transport: 'stdio',
-          command: 'node',
-          args: [path.join(mcpToolsPath, 'dist/git/main.js')],
         },
         {
           name: 'scrapling',
