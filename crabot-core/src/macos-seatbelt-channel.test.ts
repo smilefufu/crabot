@@ -13,7 +13,8 @@ it.skipIf(process.platform !== 'darwin' || !process.getuid?.())('withdraws the o
       coreRoot: directory, python: directory + '/unused', privateDirectory: directory, workspace: directory,
       receipt, domainId, binding, resources: { pids: 3, memory_bytes: 1048576 },
       limits: { cpu_seconds: 2, file_bytes: 524288, file_descriptors: 64, timeout_ms: 5000 },
-      assertCurrent: vi.fn(async () => {}), confirmPrepared: vi.fn(), recordSourceOffer: vi.fn(), confirmStopped: vi.fn(async () => false),
+      assertCurrent: vi.fn(async () => {}), confirmPrepared: vi.fn(), recordSourceOffer: vi.fn(),
+      settlement: { confirmWorkStopped: vi.fn(() => false) },
     }
     const request = { operation: 'prepare' as const, attempt_id: randomUUID(), task_workspace: {
       layout: 'default_task' as const, device: '1', inode: '2', worker_id: 'w-' + randomUUID() }, stdin_bytes: 1, source_sha256: 'c'.repeat(64) }

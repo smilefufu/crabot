@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { DurableExecutionResourceLedger } from './durable-execution-resource-ledger.js'
 import type { ExecutionResourceCommitment, ExecutionResourceVector } from './execution-resource-types.js'
 import { createMacSeatbeltReceipt, inspectMacOriginalFile, macSeatbeltUnsentExit, readMacSeatbeltReceipt, type MacSeatbeltFileIdentity } from './macos-seatbelt-receipt.js'
-import type { WorkerProcessIdentity } from 'crabot-shared'
+import type { AgentBuiltinShellDomain, WorkerProcessIdentity } from 'crabot-shared'
 import { ExecutionPlatformRecordFile } from './execution-platform-record-file.js'
 import { syncPrivateExecutionJournalDirectory, verifyPrivateExecutionJournalDirectory } from './private-execution-journal.js'
 
@@ -232,6 +232,12 @@ export class MacSeatbeltWorkLedger {
       return !!slot?.receipt && isDeepStrictEqual(this.original(slot), original) && slot.host_boot_id !== currentBoot() && this.reconcile(slot)
     } catch { return false }
   }
+  confirmWorkStopped(domain: AgentBuiltinShellDomain): boolean {
+    try {
+      const slot = this.slots().find(row => row.domain_id === domain.domain_id && row.execution_id === domain.execution_id)
+      return !!slot?.receipt && this.reconcile(slot, true)
+    } catch { return false }
+  }
   recover(): {returned: number; held: number} {
     if (this.account.persistenceBlocked) fail()
     let returned = 0
@@ -241,7 +247,7 @@ export class MacSeatbeltWorkLedger {
     for (const slot of this.slots()) if (!slot.exit_verified) active.add(slot.commitment_id)
     return { returned, held: active.size }
   }
-  private reconcile(slot: WorkSlot): boolean {
+  private reconcile(slot: WorkSlot, acknowledgePriorExit = false): boolean {
     const current = this.account.snapshot().commitments.find(c => c.commitment_id === slot.commitment_id)
     if (!current && !slot.exit_verified && slot.receipt !== null) return false
     const row = this.funding(slot, current?.state ?? 'unknown')
@@ -273,7 +279,7 @@ export class MacSeatbeltWorkLedger {
     const returned = current ? this.account.release(row, 'stopped') : false
     try { this.clearSettled(slot, file, actual) }
     catch (error) { if (!returned) throw error } // Leave the slot for cleanup after a confirmed payment.
-    return returned
+    return returned || acknowledgePriorExit && slot.exit_verified
   }
   private clearSettled(slot: WorkSlot, file: string, actual: MacSeatbeltFileIdentity | null): void {
     if (actual) {

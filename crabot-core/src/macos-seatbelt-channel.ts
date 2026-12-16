@@ -8,6 +8,7 @@ import type { AgentBuiltinShellRequest, WorkerProcessIdentity } from 'crabot-sha
 import type { AgentBuiltinShellChannel } from './execution-agent-builtin-shell-broker.js'
 import type { ExecutionResourceCommitment } from './execution-resource-types.js'
 import { readMacSeatbeltReceipt, type MacSeatbeltFileIdentity, type MacSeatbeltPrepared } from './macos-seatbelt-receipt.js'
+import type { MacSeatbeltWorkLedger } from './macos-seatbelt-work-ledger.js'
 
 type Prepare = Extract<AgentBuiltinShellRequest, { operation: 'prepare' }>
 /** Produced only by the selected instance's locked resource owner. The original receipt FD is transferred once. */
@@ -24,7 +25,7 @@ export interface MacSeatbeltShellAdmission {
   assertCurrent(): Promise<void>
   confirmPrepared(prepared: MacSeatbeltPrepared): void
   recordSourceOffer(): void
-  confirmStopped(): Promise<boolean>
+  settlement: Pick<MacSeatbeltWorkLedger, 'confirmWorkStopped'>
 }
 
 const unavailable = () => Object.assign(Error('原生 Bash 的执行或退出事实无法核实。'), { code: 'OUTCOME_UNKNOWN' })
@@ -102,7 +103,7 @@ export async function openMacSeatbeltShell(admission: MacSeatbeltShellAdmission,
         timer = setTimeout(() => reject(unavailable()), 45000)
       })])
     } finally { clearTimeout(timer) }
-    if (!await admission.confirmStopped()) throw unavailable()
+    if (!admission.settlement.confirmWorkStopped({ domain_id: domainId, execution_id: 'builtin-shell-' + request.attempt_id })) throw unavailable()
   })()
   try {
     const message = await new Promise<Buffer>((resolve, reject) => {

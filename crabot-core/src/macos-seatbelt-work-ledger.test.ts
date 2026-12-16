@@ -30,8 +30,8 @@ function fixture() {
     return owner
   }
   const runtime = randomUUID(), initial = open(runtime, true)
-  const prepare = () => {
-    const result = initial.reserve(randomUUID(), { memory_bytes: 1024, pids: 2 })
+  const prepare = (executionId: string = randomUUID()) => {
+    const result = initial.reserve(executionId, { memory_bytes: 1024, pids: 2 })
     if (result.status !== 'reserved') throw Error('missing original capacity')
     initial.commit(result.commitment)
     const bound = initial.createReceipt(result.commitment.commitment_id)
@@ -66,7 +66,8 @@ darwin('checks the same real installation, account, APFS files and commitment ac
     if (args[0] === '/usr/sbin/sysctl' && JSON.stringify(args[1]) === '["-n","kern.bootsessionuuid"]') return previousBoot + '\n'
     return (sysctl as (...values: any[]) => any)(...args)
   })
-  const original = f.prepare(), sibling = f.prepare()
+  const siblingExecution = 'builtin-shell-' + randomUUID()
+  const original = f.prepare(), sibling = f.prepare(siblingExecution)
   prior.mockRestore(); f.initial.close()
   const successor = f.open(randomUUID())
   expect(successor.settleEarlierBoot({ ...original, commitment_id: sibling.commitment_id })).toBe(false)
@@ -94,6 +95,7 @@ darwin('checks the same real installation, account, APFS files and commitment ac
     expect(next.recover()).toEqual({ returned: 1, held: 0 })
     expect(fs.existsSync(lastFile)).toBe(true)
   } finally { interrupted.mockRestore() }
+  expect(next.confirmWorkStopped({ domain_id: sibling.domain_id, execution_id: siblingExecution })).toBe(true)
   expect(next.recover()).toEqual({ returned: 0, held: 0 })
   expect(f.charges()).toHaveLength(0)
   expect(fs.readdirSync(f.directory).filter(x => x.endsWith('.receipt'))).toHaveLength(0)
@@ -197,4 +199,26 @@ darwin('stops admission after an uncertain private binding write until a success
   const successor = f.open(randomUUID())
   expect(successor.recover()).toEqual({ returned: 0, held: 0 })
   expect(successor.reserve(randomUUID(), { memory_bytes: 1024, pids: 2 }).status).toBe('reserved')
+})
+
+darwin('confirms the requested Bash domain without using a returned sibling as its proof', () => {
+  const f = fixture(), here = 'builtin-shell-' + randomUUID(), earlier = 'builtin-shell-' + randomUUID()
+  const waiting = f.prepare(here), previousBoot = randomUUID(), sysctl = childProcess.execFileSync
+  const clock = vi.spyOn(childProcess, 'execFileSync').mockImplementation((...args: Parameters<typeof sysctl>) => {
+    if (args[0] === '/usr/sbin/sysctl' && JSON.stringify(args[1]) === '["-n","kern.bootsessionuuid"]') return previousBoot + '\n'
+    return (sysctl as (...values: any[]) => any)(...args)
+  })
+  const eligible = f.prepare(earlier)
+  clock.mockRestore()
+  f.initial.close()
+  const next = f.open(randomUUID())
+  const confirm = (domain_id: string, execution_id: string) => next.confirmWorkStopped({ domain_id, execution_id })
+  expect(confirm(waiting.domain_id, earlier)).toBe(false)
+  expect(confirm(eligible.domain_id, here)).toBe(false)
+  expect(confirm(waiting.domain_id, here)).toBe(false)
+  expect(f.charges()).toHaveLength(2)
+  expect(confirm(eligible.domain_id, earlier)).toBe(true)
+  expect(confirm(waiting.domain_id, here)).toBe(false)
+  expect(confirm(eligible.domain_id, earlier)).toBe(false)
+  expect(f.charges().map(row => row.commitment_id)).toEqual([waiting.commitment_id])
 })
