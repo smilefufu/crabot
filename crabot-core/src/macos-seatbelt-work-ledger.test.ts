@@ -34,7 +34,7 @@ function fixture() {
     const result = initial.reserve(randomUUID(), { memory_bytes: 1024, pids: 2 })
     if (result.status !== 'reserved') throw Error('missing original capacity')
     initial.commit(result.commitment)
-    const bound = initial.createReceipt(result.commitment.commitment_id, randomUUID())
+    const bound = initial.createReceipt(result.commitment.commitment_id)
     fs.closeSync(bound.receipt.fd)
     return bound.original
   }
@@ -123,4 +123,78 @@ darwin('retains an unconfirmed original and denies new capacity when the resourc
   recovered.close()
   fs.writeFileSync(ledger, charged)
   expect(f.open(randomUUID()).recover()).toEqual({ returned: 0, held: 1 })
+})
+
+darwin('recovers before the original reservation returns, after its commit, or before its first receipt can be created', () => {
+  for (const stop of ['before_charge', 'before_return', 'reserved', 'committed', 'receipt_open'] as const) {
+    const f = fixture(), ledger = path.join(f.directory, 'resource-commitments.json')
+    const rename = fs.renameSync
+    const publication = vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (stop === 'before_charge' && to === ledger) throw Error('charge not published')
+      rename(from, to)
+      if (stop === 'before_return' && to === ledger) throw Error('charge published; caller never returned')
+    })
+    try {
+      const reserve = () => f.initial.reserve(randomUUID(), { memory_bytes: 1024, pids: 2 })
+      if (stop === 'before_charge' || stop === 'before_return') {
+        expect(reserve).toThrow()
+        expect(reserve).toThrow()
+      }
+      else {
+        const result = reserve()
+        if (result.status !== 'reserved') throw Error('reservation missing')
+        if (stop !== 'reserved') f.initial.commit(result.commitment)
+        if (stop === 'receipt_open') {
+          const open = fs.openSync
+          const denied = vi.spyOn(fs, 'openSync').mockImplementation((file, flags, mode) => {
+            if (typeof file === 'string' && path.dirname(file) === f.directory && file.endsWith('.receipt')) throw Error('receipt not created')
+            return open(file, flags, mode)
+          })
+          try { expect(() => f.initial.createReceipt(result.commitment.commitment_id)).toThrow() }
+          finally { denied.mockRestore() }
+        }
+      }
+    } finally { publication.mockRestore(); f.initial.close() }
+    const charged = stop === 'before_charge' ? 0 : 1
+    expect(f.charges()).toHaveLength(charged)
+    fs.renameSync(f.installRoot, f.installRoot + '.held'); fs.mkdirSync(f.installRoot, { mode: 0o700 })
+    const replacement = f.open(randomUUID())
+    expect(replacement.recover()).toEqual({ returned: 0, held: 1 })
+    expect(() => replacement.reserve(randomUUID(), { memory_bytes: 1024, pids: 2 })).toThrow()
+    expect(f.charges()).toHaveLength(charged)
+    replacement.close()
+    fs.rmdirSync(f.installRoot); fs.renameSync(f.installRoot + '.held', f.installRoot)
+    const current = f.open(randomUUID())
+    expect(current.recover(), stop).toEqual({ returned: charged, held: 0 })
+    expect(current.recover(), stop).toEqual({ returned: 0, held: 0 })
+    expect(f.charges()).toHaveLength(0)
+    expect(fs.readdirSync(f.directory).filter(file => file.endsWith('.receipt'))).toEqual([])
+  }
+})
+
+darwin('never returns an unbound charge or starts further work when the original private list is rolled back', () => {
+  const f = fixture(), name = path.join(f.directory, 'native-work-bindings.json')
+  const empty = fs.readFileSync(name), original = f.prepare()
+  f.initial.close()
+  fs.writeFileSync(name, empty)
+  const next = f.open(randomUUID())
+  expect(next.recover()).toEqual({ returned: 0, held: 1 })
+  expect(() => next.reserve(randomUUID(), { memory_bytes: 1024, pids: 2 })).toThrow()
+  expect(f.charges().map(row => row.commitment_id)).toEqual([original.commitment_id])
+})
+
+darwin('stops admission after an uncertain private binding write until a successor confirms the original files', () => {
+  const f = fixture(), name = path.join(f.directory, 'native-work-bindings.json'), rename = fs.renameSync
+  const write = vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+    rename(from, to)
+    if (to === name) throw Error('private publication result unknown')
+  })
+  const attempt = () => f.initial.reserve(randomUUID(), { memory_bytes: 1024, pids: 2 })
+  try { expect(attempt).toThrow() } finally { write.mockRestore() }
+  expect(attempt).toThrow()
+  expect(f.charges()).toHaveLength(0)
+  f.initial.close()
+  const successor = f.open(randomUUID())
+  expect(successor.recover()).toEqual({ returned: 0, held: 0 })
+  expect(successor.reserve(randomUUID(), { memory_bytes: 1024, pids: 2 }).status).toBe('reserved')
 })

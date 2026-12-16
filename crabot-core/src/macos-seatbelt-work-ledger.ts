@@ -1,5 +1,5 @@
 import childProcess from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
@@ -81,6 +81,13 @@ function fileBinding(file: MacSeatbeltFileIdentity) {
   return p ? [file.inode, p.volume_uuid, p.link_id, p.birth_seconds, p.birth_nanoseconds] : [file.inode, file.device]
 }
 
+class MacSeatbeltAccount extends DurableExecutionResourceLedger {
+  constructor(bindOriginal: (row: ExecutionResourceCommitment) => void, ...args: ConstructorParameters<typeof DurableExecutionResourceLedger>) {
+    super(...args)
+    this.beforeReservationPublish = bindOriginal
+  }
+}
+
 /** Opens an existing private resource ledger only. Initialization and selection belong to the qualified original installation. */
 export class MacSeatbeltWorkLedger {
   private fd = -1
@@ -105,7 +112,7 @@ export class MacSeatbeltWorkLedger {
       this.ids = this.observe()
       if (native().lockMacOriginalWriter(this.fd) !== true) fail()
       this.assertOwner()
-      this.account = new DurableExecutionResourceLedger(directory, capacity, instanceLimits, ledgerBytes)
+      this.account = new MacSeatbeltAccount(row => this.bindReservation(row), directory, capacity, instanceLimits, ledgerBytes)
       this.records = new ExecutionPlatformRecordFile(path.join(directory, journalName), ledgerBytes, () => this.assertOwner(), decode, fail, !fresh)
       if (fresh) {
         if (this.records.read() || this.account.snapshot().commitments.length
@@ -133,14 +140,19 @@ export class MacSeatbeltWorkLedger {
     const charges = new Map(this.account.snapshot().commitments.map(c => [c.commitment_id, c]))
     for (const slot of slots) {
       const original = charges.get(slot.commitment_id)
-      if (original ? !isDeepStrictEqual(original, this.funding(slot, original.state)) : !slot.exit_verified) fail()
+      const funding = this.funding(slot, original?.state ?? 'unknown')
+      if (original ? !isDeepStrictEqual(original, funding) : !slot.exit_verified) fail()
+      if (this.binding(funding, slot.host_boot_id, slot.domain_id, slot.core_pid, slot.receipt) !== slot.binding) fail()
+      charges.delete(slot.commitment_id)
     }
+    if (charges.size) fail()
     if (slots.length >= this.slotLimit) return { status: 'capacity_wait' as const, scope: 'instance' as const }
     return this.account.reserve({ instance_id: this.instanceId, runtime_id: this.selected.runtimeId }, executionId, amount)
   }
   commit(ref: ExecutionResourceCommitment) {
     this.assertOwner()
     if (ref.owner.instance_id !== this.instanceId || ref.owner.runtime_id !== this.selected.runtimeId) return fail()
+    this.originalPending(this.slots(), this.current(ref.commitment_id))
     const committed = this.account.commit(ref)
     this.issuing.add(committed.commitment_id)
     return committed
@@ -173,21 +185,33 @@ export class MacSeatbeltWorkLedger {
     return { commitment_id: slot.commitment_id, owner: { instance_id: this.instanceId, runtime_id: slot.runtime_id },
       execution_id: slot.execution_id, resources: slot.resources, state }
   }
-  createReceipt(commitmentId: string, domain: string) {
-    const row = this.current(commitmentId), boot = currentBoot()
-    if (row.state !== 'committed' || row.owner.runtime_id !== this.selected.runtimeId || !this.issuing.delete(commitmentId)) return fail()
+  private bindReservation(row: ExecutionResourceCommitment): void {
+    const domain = randomUUID(), boot = currentBoot()
     const before = this.slots(), pending: WorkSlot = {
-      commitment_id: commitmentId, host_boot_id: boot, core_pid: process.pid, domain_id: domain, receipt: null,
+      commitment_id: row.commitment_id, host_boot_id: boot, core_pid: process.pid, domain_id: domain, receipt: null,
       binding: this.binding(row, boot, domain, process.pid, null), runtime_id: row.owner.runtime_id,
       execution_id: row.execution_id, resources: row.resources, source_offered: false, exit_verified: false,
     }
     if (before.length >= this.slotLimit) return fail()
     this.save(before, [...before, pending])
+  }
+  private originalPending(slots: WorkSlot[], row: ExecutionResourceCommitment): WorkSlot {
+    const slot = slots.find(r => r.commitment_id === row.commitment_id)
+    if (!slot || slot.receipt !== null || slot.source_offered || slot.exit_verified || slot.core_pid !== process.pid
+      || slot.runtime_id !== this.selected.runtimeId || slot.host_boot_id !== currentBoot()
+      || !isDeepStrictEqual(row, this.funding(slot, row.state))
+      || slot.binding !== this.binding(row, slot.host_boot_id, slot.domain_id, slot.core_pid, null)) return fail()
+    return slot
+  }
+  createReceipt(commitmentId: string) {
+    const row = this.current(commitmentId), before = this.slots(), pending = this.originalPending(before, row)
+    if (row.state !== 'committed' || !this.issuing.delete(commitmentId)) return fail()
     let binding = ''
-    const receipt = createMacSeatbeltReceipt(this.directory, domain, id => binding = this.binding(row, boot, domain, process.pid, id))
+    const receipt = createMacSeatbeltReceipt(this.directory, pending.domain_id,
+      id => binding = this.binding(row, pending.host_boot_id, pending.domain_id, process.pid, id))
     try {
       const ready = { ...pending, binding, receipt: receipt.identity }
-      this.save([...before, pending], [...before, ready])
+      this.save(before, before.map(slot => slot === pending ? ready : slot))
       return { original: this.original(ready), receipt }
     } catch (error) { fs.closeSync(receipt.fd); throw error }
   }
@@ -219,7 +243,7 @@ export class MacSeatbeltWorkLedger {
   }
   private reconcile(slot: WorkSlot): boolean {
     const current = this.account.snapshot().commitments.find(c => c.commitment_id === slot.commitment_id)
-    if (!current && !slot.exit_verified) return false
+    if (!current && !slot.exit_verified && slot.receipt !== null) return false
     const row = this.funding(slot, current?.state ?? 'unknown')
     const changed = slot.host_boot_id !== currentBoot()
     if (this.account.persistenceBlocked || current && !isDeepStrictEqual(current, row)

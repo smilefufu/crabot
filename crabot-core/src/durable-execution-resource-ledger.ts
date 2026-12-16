@@ -9,6 +9,7 @@ type CommitmentRef = Pick<ExecutionResourceCommitment, 'commitment_id' | 'owner'
 export class DurableExecutionResourceLedger extends ExecutionResourceLedger {
   private blocked = false
   private readonly journal: PrivateExecutionJournal<ExecutionResourceLedgerSnapshot>
+  protected beforeReservationPublish?: (commitment: ExecutionResourceCommitment) => void
 
   constructor(directory: string, capacity: ExecutionResourceVector,
     instanceLimits: ReadonlyMap<string, ExecutionResourceVector>, maxBytes: number, baselines: ReadonlyArray<ExecutionResourceBaseline> = []) {
@@ -28,7 +29,11 @@ export class DurableExecutionResourceLedger extends ExecutionResourceLedger {
   override reserve(owner: ExecutionResourceOwner, execution_id: string, resources: ExecutionResourceVector) {
     this.assertWritable()
     const result = super.reserve(owner, execution_id, resources)
-    if (result.status === 'reserved') this.persist()
+    if (result.status === 'reserved') {
+      try { this.beforeReservationPublish?.(structuredClone(result.commitment)) }
+      catch (error) { this.blocked = true; throw error }
+      this.persist()
+    }
     return result
   }
 
