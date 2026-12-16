@@ -10,6 +10,7 @@ import scrapling from '../lib/scrapling-runtime.cjs'
 import computerUse from '../lib/computer-use-runtime.cjs'
 import { slimCore } from './slim-core.mjs'
 import { stageWindowsMxcPayload } from './windows-mxc-payload.mjs'
+import { stageMacMxcPayload } from './macos-mxc-payload.mjs'
 import { stageMacNativeBinaries } from './macos-guest-source.mjs'
 import { writeCoreRelease, verifyCoreRelease } from '../lib/core-release.mjs'
 import { readExecutionRuntime } from '../lib/execution-runtime.mjs'
@@ -86,6 +87,7 @@ try {
   if (process.platform === 'darwin') await stageMacNativeBinaries(root, output, 'v' + runtime.manifest.versions.node)
   else await fs.cp(path.join(root, 'crabot-native/build/Release'), path.join(output, 'crabot-native/build/Release'), { recursive: true })
   if (process.platform === 'win32' && process.arch === 'x64') await stageWindowsMxcPayload(root, output)
+  if (process.platform === 'darwin' && process.arch === 'arm64') await stageMacMxcPayload(root, output)
   const cuaRelative = path.relative(root, cua.directory).split(path.sep).join('/')
   const resourceFiles = new Set([...Object.keys(runtime.manifest.files), ...Object.keys(JSON.parse(await fs.readFile(path.join(cua.directory, 'ready.json'), 'utf8')).files)
     .map(file => cuaRelative + '/' + file), cuaRelative + '/ready.json'])
