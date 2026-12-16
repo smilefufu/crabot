@@ -218,6 +218,29 @@ test('a downloaded version mismatch is refused before creating the installation'
 })
 
 
+test('personal CLI explains how to repair a missing runtime before Admin is available', async t => {
+  const f = await fixture(t)
+  const sourceRoot = await f.source('1.2.3', {
+    'cli.mjs': readFileSync(new URL('../../../cli.mjs', import.meta.url)),
+    'scripts/lib/cli-location.cjs': readFileSync(new URL('../cli-location.cjs', import.meta.url)),
+    'scripts/_preflight.mjs': '',
+    'scripts/start.mjs': `import { verifyCoreRelease } from ${JSON.stringify(new URL('../core-release.mjs', import.meta.url).href)}
+      await verifyCoreRelease(process.env.CRABOT_HOME)`,
+    'runtime/sandbox': 'original',
+  })
+  const install = () => installStandaloneCli({ sourceRoot, installRoot: f.installRoot, dataDir: f.dataDir })
+  const initial = await install()
+  await fs.rm(path.join(initial.coreRoot, 'runtime/sandbox'))
+  await assert.rejects(promisify(execFile)(initial.command, ['start']), {
+    code: 1,
+    stderr: /保留数据目录.*已停止.*同版.*完整安装包.*\r?\n运行 crabot start -d.*crabot status.*执行保护[\s\S]*CRABOT_CORE_INTEGRITY/,
+  })
+  assert.equal(readCliSelection(f.installRoot), initial.id)
+  const repaired = await install()
+  assert.equal(repaired.id, initial.id)
+  assert.equal((await promisify(execFile)(repaired.command, ['start'])).stderr, '')
+})
+
 test('reinstalling the same CLI repairs only its stopped payload and retains damaged files and user environments', async t => {
   const f = await fixture(t), sourceRoot = await f.source('1.2.3')
   const initial = await installStandaloneCli({ sourceRoot, installRoot: f.installRoot, dataDir: f.dataDir })
