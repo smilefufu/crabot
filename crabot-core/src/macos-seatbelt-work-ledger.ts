@@ -34,7 +34,7 @@ const uuid = (s: string) => typeof s === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4
   && s !== '00000000-0000-0000-0000-000000000000'
 const digest = (bytes: string) => createHash('sha256').update(bytes).digest('hex')
 const positive = (n: number) => Number.isSafeInteger(n) && n > 0
-function originalFile(file: MacSeatbeltFileIdentity): boolean {
+export function isMacOriginalFile(file: MacSeatbeltFileIdentity): boolean {
   if (!file || Object.keys(file).sort().join(',') !== 'device,inode,persistent'
     || !/^[1-9][0-9]{0,19}$/.test(file.device) || !/^[1-9][0-9]{0,19}$/.test(file.inode)) return false
   const p = file.persistent
@@ -51,7 +51,7 @@ function decode(rows: WorkSlot[]): WorkSlot[] {
       || !/^[a-f0-9]{64}$/.test(r.binding) || typeof r.execution_id !== 'string' || !r.execution_id.length || r.execution_id.length > 256
       || !r.resources || Object.keys(r.resources).sort().join(',') !== 'memory_bytes,pids'
       || !positive(r.resources.memory_bytes) || !positive(r.resources.pids) || typeof r.source_offered !== 'boolean' || typeof r.exit_verified !== 'boolean'
-      || (r.receipt === null ? r.source_offered : !originalFile(r.receipt))
+      || (r.receipt === null ? r.source_offered : !isMacOriginalFile(r.receipt))
       || commitments.has(r.commitment_id) || domains.has(r.domain_id)) return fail()
     commitments.add(r.commitment_id); domains.add(r.domain_id)
   }
@@ -61,20 +61,20 @@ function kernelValue(key: 'kern.bootsessionuuid' | 'kern.memorystatus_vm_pressur
   return childProcess.execFileSync('/usr/sbin/sysctl', ['-n', key],
     { env: { PATH: '/usr/bin:/bin', LANG: 'C' }, encoding: 'utf8', timeout: 1000, maxBuffer: 256 }).trim()
 }
-function currentBoot(): string {
+export function currentMacBoot(): string {
   const id = kernelValue('kern.bootsessionuuid').toLowerCase()
   return uuid(id) ? id : fail()
 }
-function native(): { lockMacOriginalWriter(fd: number): boolean; macOriginalMachineBinding(salt: string): string
+export function macOriginalNative(): { lockMacOriginalWriter(fd: number): boolean; macOriginalMachineBinding(salt: string): string
   inspectProcess(pid: number): WorkerProcessIdentity | null } {
   return require(require('../../scripts/lib/native-build.cjs').resolveNative(path.resolve(__dirname, '../..')))
 }
-function pathIdentity(file: string, descriptor?: number): MacSeatbeltFileIdentity {
+export function macOriginalPath(file: string, descriptor?: number): MacSeatbeltFileIdentity {
   if (fs.realpathSync(file) !== file) return fail()
   const fd = descriptor ?? fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_DIRECTORY)
   try {
     const id = inspectMacOriginalFile(fd), actual = fs.lstatSync(file, { bigint: true })
-    if (id.device !== String(actual.dev) || id.inode !== String(actual.ino) || actual.mode & 0o022n
+    if (actual.uid !== BigInt(process.getuid!()) && actual.uid !== 0n || id.device !== String(actual.dev) || id.inode !== String(actual.ino) || actual.mode & 0o022n
       || (descriptor === undefined ? !actual.isDirectory() : !actual.isFile() || actual.nlink !== 1n
         || actual.uid !== BigInt(process.getuid!()) || (actual.mode & 0o7777n) !== 0o600n)) return fail()
     return id
@@ -104,7 +104,7 @@ export class MacSeatbeltWorkLedger {
   private readonly issuing = new Set<string>()
 
   constructor(private readonly selected: SelectedInstallation, private readonly directory: string, capacity: ExecutionResourceVector,
-    instanceLimits: ReadonlyMap<string, ExecutionResourceVector>, ledgerBytes: number, fresh = false) {
+    instanceLimits: ReadonlyMap<string, ExecutionResourceVector>, ledgerBytes: number, fresh = false, requireRegistration?: (ids: readonly MacSeatbeltFileIdentity[]) => void) {
     const uid = process.getuid?.()
     if (process.platform !== 'darwin' || !uid || process.geteuid?.() !== uid || !uuid(selected.runtimeId)
       || !directory.startsWith(selected.dataDir + path.sep)) fail()
@@ -115,7 +115,8 @@ export class MacSeatbeltWorkLedger {
     this.fd = fs.openSync(path.join(directory, 'writer'), fs.constants.O_RDWR | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
     try {
       this.ids = this.observe()
-      if (native().lockMacOriginalWriter(this.fd) !== true) fail()
+      if (macOriginalNative().lockMacOriginalWriter(this.fd) !== true) fail()
+      requireRegistration?.(this.ids)
       this.assertOwner()
       this.account = new MacSeatbeltAccount(row => this.bindReservation(row), directory, capacity, instanceLimits, ledgerBytes)
       this.records = new ExecutionPlatformRecordFile(path.join(directory, journalName), ledgerBytes, () => this.assertOwner(), decode, fail, !fresh)
@@ -134,8 +135,8 @@ export class MacSeatbeltWorkLedger {
     this.selected.assertCurrent()
     if (this.fd < 0) fail()
     verifyPrivateExecutionJournalDirectory(this.directory)
-    return [pathIdentity(this.selected.installRoot), pathIdentity(this.selected.dataDir),
-      pathIdentity(this.directory), pathIdentity(path.join(this.directory, 'writer'), this.fd)]
+    return [macOriginalPath(this.selected.installRoot), macOriginalPath(this.selected.dataDir),
+      macOriginalPath(this.directory), macOriginalPath(path.join(this.directory, 'writer'), this.fd)]
   }
   private assertOwner(): void {
     if (!isDeepStrictEqual(this.observe(), this.ids)) fail()
@@ -186,7 +187,7 @@ export class MacSeatbeltWorkLedger {
   }
   private binding(row: ExecutionResourceCommitment, boot: string, domain: string, core: number, receipt: MacSeatbeltFileIdentity | null) {
     if (!uuid(domain) || !uuid(boot) || !Number.isSafeInteger(core) || core <= 1) return fail()
-    const machine = native().macOriginalMachineBinding(domain)
+    const machine = macOriginalNative().macOriginalMachineBinding(domain)
     if (!/^[0-9a-f]{64}$/.test(machine)) return fail()
     return digest(JSON.stringify([1, process.getuid!(), machine, boot, this.selected.installRoot, this.selected.dataDir, this.directory,
       this.ids.map(fileBinding), receipt && fileBinding(receipt), row.commitment_id, row.owner.instance_id, row.owner.runtime_id,
@@ -207,7 +208,7 @@ export class MacSeatbeltWorkLedger {
       execution_id: slot.execution_id, resources: slot.resources, state }
   }
   private bindReservation(row: ExecutionResourceCommitment): void {
-    const domain = randomUUID(), boot = currentBoot()
+    const domain = randomUUID(), boot = currentMacBoot()
     const before = this.slots(), pending: WorkSlot = {
       commitment_id: row.commitment_id, host_boot_id: boot, core_pid: process.pid, domain_id: domain, receipt: null,
       binding: this.binding(row, boot, domain, process.pid, null), runtime_id: row.owner.runtime_id,
@@ -219,7 +220,7 @@ export class MacSeatbeltWorkLedger {
   private originalPending(slots: WorkSlot[], row: ExecutionResourceCommitment): WorkSlot {
     const slot = slots.find(r => r.commitment_id === row.commitment_id)
     if (!slot || slot.receipt !== null || slot.source_offered || slot.exit_verified || slot.core_pid !== process.pid
-      || slot.runtime_id !== this.selected.runtimeId || slot.host_boot_id !== currentBoot()
+      || slot.runtime_id !== this.selected.runtimeId || slot.host_boot_id !== currentMacBoot()
       || !isDeepStrictEqual(row, this.funding(slot, row.state))
       || slot.binding !== this.binding(row, slot.host_boot_id, slot.domain_id, slot.core_pid, null)) return fail()
     return slot
@@ -239,7 +240,7 @@ export class MacSeatbeltWorkLedger {
   recordSourceOffer(original: OriginalWork): void {
     const rows = this.slots(), slot = rows.find(r => r.commitment_id === original.commitment_id)
     if (!slot || !slot.receipt || !isDeepStrictEqual(this.original(slot), original) || slot.source_offered || slot.exit_verified
-      || slot.runtime_id !== this.selected.runtimeId || slot.core_pid !== process.pid || slot.host_boot_id !== currentBoot()) return fail()
+      || slot.runtime_id !== this.selected.runtimeId || slot.core_pid !== process.pid || slot.host_boot_id !== currentMacBoot()) return fail()
     const row = this.current(slot.commitment_id)
     if (row.state !== 'committed' || this.binding(row, slot.host_boot_id, slot.domain_id, slot.core_pid, slot.receipt) !== slot.binding) return fail()
     const ready = readMacSeatbeltReceipt(this.directory, slot.domain_id, slot.binding, slot.receipt, slot.core_pid, true)
@@ -250,7 +251,7 @@ export class MacSeatbeltWorkLedger {
   settleEarlierBoot(original: OriginalWork): boolean {
     try {
       const slot = this.slots().find(r => r.commitment_id === original.commitment_id)
-      return !!slot?.receipt && isDeepStrictEqual(this.original(slot), original) && slot.host_boot_id !== currentBoot() && this.reconcile(slot)
+      return !!slot?.receipt && isDeepStrictEqual(this.original(slot), original) && slot.host_boot_id !== currentMacBoot() && this.reconcile(slot)
     } catch { return false }
   }
   confirmWorkStopped(domain: AgentBuiltinShellDomain): boolean {
@@ -272,7 +273,7 @@ export class MacSeatbeltWorkLedger {
     const current = this.account.snapshot().commitments.find(c => c.commitment_id === slot.commitment_id)
     if (!current && !slot.exit_verified && slot.receipt !== null) return false
     const row = this.funding(slot, current?.state ?? 'unknown')
-    const changed = slot.host_boot_id !== currentBoot()
+    const changed = slot.host_boot_id !== currentMacBoot()
     if (this.account.persistenceBlocked || current && !isDeepStrictEqual(current, row)
       || changed && (this.ids.some(id => !id.persistent) || slot.receipt && !slot.receipt.persistent)
       || this.binding(row, slot.host_boot_id, slot.domain_id, slot.core_pid, slot.receipt) !== slot.binding) return false
@@ -280,13 +281,13 @@ export class MacSeatbeltWorkLedger {
     let actual: MacSeatbeltFileIdentity | null = null
     try {
       const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
-      try { actual = pathIdentity(file, fd) } finally { fs.closeSync(fd) }
+      try { actual = macOriginalPath(file, fd) } finally { fs.closeSync(fd) }
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
     if (actual) {
       const id = slot.receipt ?? actual, header = slot.receipt ? slot.binding : this.binding(row, slot.host_boot_id, slot.domain_id, slot.core_pid, id)
       const outcome = readMacSeatbeltReceipt(this.directory, slot.domain_id, header, id, slot.core_pid, true, changed)
       if (!slot.receipt && outcome.prepared) return false
-      if (current && !changed && slot.receipt && !macSeatbeltOriginalExit(outcome, slot.source_offered, native().inspectProcess)) return false
+      if (current && !changed && slot.receipt && !macSeatbeltOriginalExit(outcome, slot.source_offered, macOriginalNative().inspectProcess)) return false
     } else if (current && slot.receipt) return false
     // A pending receipt was never returned to a holder. Only a successor may finish an interrupted publication.
     if (!slot.receipt && !changed && slot.runtime_id === this.selected.runtimeId) return false
