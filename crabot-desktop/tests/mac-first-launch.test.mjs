@@ -57,6 +57,19 @@ test('default first launch creates only external data and reopen uses the same d
   assert.equal(binding.readMacAppBinding({ home: f.home }).app_path, f.appPath)
   assert.deepEqual(f.selected, [selected, selected])
 })
+test('Mac App explains why reopening cannot recreate a missing first preparation record', mac, async t => {
+  const f = fixture(t), load = f.options.load
+  f.options.load = name => name === 'macos-seatbelt-installation.mjs'
+    ? import('../../scripts/lib/macos-seatbelt-installation.mjs') : load(name)
+  const warning = t.mock.method(console, 'warn', () => {})
+  const selected = await exports.prepareMacAppData(f.options)
+  assert.equal(await exports.prepareMacAppData(f.options), selected)
+  assert.equal(existsSync(join(selected, 'macos-native-initialization.json')), false)
+  assert.equal(existsSync(join(selected, 'macos-native-work')), false)
+  assert.equal(warning.mock.callCount(), 1)
+  assert.match(warning.mock.calls[0].arguments[0], /CONTROL_UNVERIFIED.*已保存.*重新打开原应用.*重启无法补建.*复制脱敏诊断/)
+})
+
 test('Mac App registers only genuinely new data and resumes an original pending operation under the same installation lock', mac, async t => {
   const f = fixture(t), real = f.options.load, calls = []
   const locks = await import('../../scripts/lib/cli-lock.mjs')

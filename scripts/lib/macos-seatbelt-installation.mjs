@@ -70,6 +70,6 @@ export async function prepareInstalledMacAccount({ scope, coreRoot, dataDir, ins
   } catch (error) {
     const reason = error?.code === 'ENOSPC' ? '磁盘空间不足，请先释放空间。' : ''
     const retry = app ? '退出后重新打开原应用' : '停止 Crabot 后用原安装包重试'
-    console.warn(`[Crabot] 无法核实原生执行额度（CONTROL_UNVERIFIED）。${reason}请保留原数据、原额度登记和写锁，${retry}。仍有问题可到管理后台「执行保护」查看诊断。`)
+    console.warn(`[Crabot] 无法核实原生执行额度（CONTROL_UNVERIFIED）。${reason}请保留原安装和数据目录。若已保存首次准备记录，可${retry}。若首次准备没有留下记录，反复重启无法补建。请到管理后台「执行保护」复制脱敏诊断，交给管理员核对。`)
   }
 }
