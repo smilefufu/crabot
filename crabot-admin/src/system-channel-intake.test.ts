@@ -34,13 +34,15 @@ describe.skipIf(!process.getuid)('original user Channel receipt before platform 
   let dir: string, store: SystemChannelIntake, allowedOrigin: string
   const classify = vi.fn(async (_origin: SystemChannelOrigin, m: SystemChannelOriginal): Promise<SystemChannelDecision> => authorized(m))
   const handleControl = vi.fn(async () => true)
-  const hooks = { requireCurrent(o: SystemChannelOrigin) { if (o.runtime_id !== allowedOrigin) throw Error('old origin') }, classify, handleControl }
+  const onAuthorized = vi.fn()
+  const hooks = { requireCurrent(o: SystemChannelOrigin) { if (o.runtime_id !== allowedOrigin) throw Error('old origin') }, classify, handleControl, onAuthorized }
   const open = (a: SystemChannelAccount = account, o = origin) => store.accept({ origin: o, intake: { action: 'open', account: a } })
   const submit = (m: SystemChannelOriginal, a: SystemChannelAccount = account, o = origin) => store.accept({ origin: o, intake: { action: 'submit', account: a, original: m } })
   const dbPath = () => path.join(dir, 'system-channel-intake', 'messages.sqlite')
   beforeEach(() => {
     vi.setSystemTime(new Date('2026-12-15T12:00:00Z'))
     allowedOrigin = origin.runtime_id
+    onAuthorized.mockReset()
     classify.mockReset()
     classify.mockImplementation(async (_o, m) => authorized(m))
     handleControl.mockReset()
@@ -86,6 +88,25 @@ describe.skipIf(!process.getuid)('original user Channel receipt before platform 
     const second = await submit(m, other, next)
     expect(second.state).toBe('accepted')
     expect(second).not.toEqual(first)
+  })
+  it('emits the existing authorized observation only after first committed readback and tolerates a failed observer', async () => {
+    await open()
+    const observed: string[] = []
+    onAuthorized.mockImplementation((_o, auth) => {
+      const read = new Database(dbPath(),{readonly:true})
+      try {
+        const row = read.prepare("select phase from intake").get() as {phase:string}
+        observed.push(row.phase + ':' + auth.friend.id)
+      } finally { read.close() }
+      throw Error('observer unavailable')
+    })
+    const m = message()
+    const first = await submit(m)
+    expect(first.state).toBe('accepted')
+    expect(await submit(m)).toEqual(first)
+    classify.mockResolvedValueOnce({state:'ignored'})
+    await submit(message('ignore'))
+    expect(observed).toEqual(['waiting:fA'])
   })
   it('retains the original denial across changed friendship and stores no denied body', async () => {
     await open()
