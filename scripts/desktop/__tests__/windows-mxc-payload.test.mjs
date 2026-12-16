@@ -1,10 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { stageWindowsMxcPayload, verifyWindowsJobFileBindings, verifyWindowsMxcPayload } from '../windows-mxc-payload.mjs'
+import { stageWindowsMxcPayload, verifyWindowsExecutionPrograms, verifyWindowsJobFileBindings, verifyWindowsMxcPayload } from '../windows-mxc-payload.mjs'
 import { verifyCoreRelease, writeCoreRelease } from '../../lib/core-release.mjs'
 
 const repository = fileURLToPath(new URL('../../../', import.meta.url))
@@ -57,6 +58,37 @@ test('an incomplete source leaves no candidate Windows payload', async t => {
   await fs.copyFile(path.join(repository, directory, 'LICENSE'), path.join(input, directory, 'LICENSE'))
   await assert.rejects(stageWindowsMxcPayload(input, output))
   await assert.rejects(fs.stat(path.join(output, directory)), { code: 'ENOENT' })
+})
+
+test('staged and unpacked Windows launchers must match the original native build receipt', async t => {
+  const source = await temporary(t), output = await temporary(t)
+  const release = 'crabot-native/build/Release'
+  const files = {}
+  const targets = ['bin/crabot.exe', release + '/crabot-user-sandbox-owner.exe']
+  await fs.mkdir(path.join(source, release), { recursive: true })
+  for (const target of targets) {
+    const name = path.basename(target)
+    const bytes = Buffer.from('test build: ' + name)
+    files[name] = createHash('sha256').update(bytes).digest('hex')
+    await fs.mkdir(path.dirname(path.join(output, target)), { recursive: true })
+    await fs.writeFile(path.join(output, target), bytes)
+  }
+  await fs.writeFile(path.join(source, release, 'native-build.json'), JSON.stringify({ files }))
+  await fs.writeFile(path.join(output, release, 'native-build.json'), '{}')
+  await verifyWindowsExecutionPrograms(source, output)
+  for (const target of targets) {
+    const file = path.join(output, target), original = await fs.readFile(file)
+    await fs.unlink(file)
+    await assert.rejects(verifyWindowsExecutionPrograms(source, output), { code: 'ENOENT' })
+    await fs.writeFile(file, Buffer.alloc(original.length))
+    await assert.rejects(verifyWindowsExecutionPrograms(source, output), /Windows/)
+    await fs.writeFile(file, original)
+  }
+  await verifyWindowsExecutionPrograms(source, output)
+  const bin = path.join(output, 'bin')
+  await fs.rename(bin, bin + '.other')
+  await fs.symlink(bin + '.other', bin, process.platform === 'win32' ? 'junction' : 'dir')
+  await assert.rejects(verifyWindowsExecutionPrograms(source, output), /Windows/)
 })
 
 test('Windows Job packaging requires each file operation on both the native addon and the wrapper', () => {

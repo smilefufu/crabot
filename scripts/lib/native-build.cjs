@@ -12,7 +12,7 @@ const nativeFiles = () => ['crabot-native.node', process.platform === 'win32' ? 
   'crabot-copy-cleanup' + (process.platform === 'win32' ? '.exe' : ''),
   ...(process.platform === 'darwin' ? ['crabot-user-sandbox-owner'] : []),
   ...(process.platform === 'linux' ? ['crabot-owner-subject.node'] : []),
-  ...(process.platform === 'win32' ? ['crabot-install-directory.exe', 'crabot-hidden-console.exe'] : [])]
+  ...(process.platform === 'win32' ? ['crabot-install-directory.exe', 'crabot-hidden-console.exe', 'crabot-user-sandbox-owner.exe'] : [])]
 const isSourceTree = root => fs.existsSync(path.join(root, '.git'))
   && !['core-release.json', 'core-files.json', 'product-runtime.json', '.product-runtime', 'desktop-host.json'].some(name => fs.existsSync(path.join(root, name)))
 

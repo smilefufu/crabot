@@ -13,7 +13,7 @@
 import { existsSync, readdirSync, statSync } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
 import { createRequire } from 'node:module'
-import { verifyWindowsJobFileBindings, verifyWindowsMxcPayload } from '../../scripts/desktop/windows-mxc-payload.mjs'
+import { verifyWindowsExecutionPrograms, verifyWindowsJobFileBindings, verifyWindowsMxcPayload } from '../../scripts/desktop/windows-mxc-payload.mjs'
 import runtime from '../../scripts/lib/scrapling-runtime.cjs'
 import computerUseRuntime from '../../scripts/lib/computer-use-runtime.cjs'
 
@@ -95,6 +95,7 @@ if (missing.length > 0) {
   process.exit(1)
 }
 
+if (process.platform === 'win32') await verifyWindowsExecutionPrograms(repoRoot, stagingDir)
 const stagedRequire = createRequire(join(resolve(stagingDir), 'package.json'))
 const native = stagedRequire('./crabot-native/build/Release/crabot-native.node')
 if (native.inspectProcess(process.pid)?.pid !== process.pid) throw new Error('Release native process helper cannot inspect its own runtime')

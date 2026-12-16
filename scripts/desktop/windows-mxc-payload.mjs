@@ -19,6 +19,20 @@ export function verifyWindowsJobFileBindings(native, binding) {
   }
 }
 
+// Check the product copies against the build host's receipt, never a receipt from the archive.
+export async function verifyWindowsExecutionPrograms(root, output) {
+  const release = 'crabot-native/build/Release'
+  const receipt = JSON.parse(await fs.readFile(path.join(root, release, 'native-build.json'), 'utf8'))
+  const staged = await fs.realpath(output)
+  for (const name of ['bin/crabot.exe', release + '/crabot-user-sandbox-owner.exe']) {
+    const file = path.join(staged, name), stat = await fs.lstat(file)
+    if (!stat.isFile() || !stat.size || await fs.realpath(file) !== file
+      || createHash('sha256').update(await fs.readFile(file)).digest('hex') !== receipt.files?.[path.basename(name)]) {
+      throw new Error('Invalid Windows execution program: ' + name)
+    }
+  }
+}
+
 export async function verifyWindowsMxcPayload(root) {
   const target = path.join(await fs.realpath(root), directory)
   if (await fs.realpath(target) !== target || (await fs.readdir(target)).length !== files.length) {

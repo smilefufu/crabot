@@ -9,7 +9,7 @@ import product from '../lib/product-runtime.cjs'
 import scrapling from '../lib/scrapling-runtime.cjs'
 import computerUse from '../lib/computer-use-runtime.cjs'
 import { slimCore } from './slim-core.mjs'
-import { stageWindowsMxcPayload } from './windows-mxc-payload.mjs'
+import { stageWindowsMxcPayload, verifyWindowsExecutionPrograms } from './windows-mxc-payload.mjs'
 import { stageMacMxcPayload } from './macos-mxc-payload.mjs'
 import { stageMacNativeBinaries } from './macos-guest-source.mjs'
 import { writeCoreRelease, verifyCoreRelease } from '../lib/core-release.mjs'
@@ -173,6 +173,7 @@ try {
       { cwd: output, timeout: 60_000 })
   }
   await preparePayload(output)
+  if (process.platform === 'win32') await verifyWindowsExecutionPrograms(root, output)
   product.loadProductRuntime(output, { required: true, full: true })
   scrapling.loadRuntime(output, { full: true })
   computerUse.loadRuntime(output, { full: true })
