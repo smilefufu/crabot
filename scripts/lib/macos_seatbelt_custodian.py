@@ -1,5 +1,6 @@
 """One original Core control socket and one already bound receipt for one Seatbelt work."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import ctypes as C
 from dataclasses import replace
 import errno
@@ -142,6 +143,34 @@ def dispatch(run, control, parent, root, receipt, request, source, requires_stop
         return outcome, all((out.result(), err.result()))
 
 
+def observe_original_root(root, handles):
+    # Only the fixed waiting preamble could have run. Nothing can send business input until preparation is published.
+    try:
+        events = select.kqueue()
+        handles.callback(events.close)
+        if kernel_process(root["pid"]) != root:
+            return None
+        watch = select.kevent(root["pid"], filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_ADD | select.KQ_EV_ENABLE,
+                              fflags=select.KQ_NOTE_FORK | select.KQ_NOTE_EXIT)
+        events.control([watch], 0, 0)
+        return events if kernel_process(root["pid"]) == root else None
+    except (OSError, ValueError, _resources["ResourceUnverified"]):
+        return None
+
+
+def childless_exit(events, pid):
+    if events is None:
+        return False
+    try:
+        # This is the only read of this private knote. Darwin retains NOTE_FORK through the final NOTE_EXIT.
+        notes = events.control(None, 1, 0)
+        return (len(notes) == 1 and notes[0].ident == pid and notes[0].filter == select.KQ_FILTER_PROC
+                and notes[0].fflags == select.KQ_NOTE_EXIT and bool(notes[0].flags & select.KQ_EV_EOF)
+                and not notes[0].flags & select.KQ_EV_ERROR)
+    except (OSError, ValueError):
+        return False
+
+
 def serve(control, terminal_fd):
     parent = verify_parent(control)
     os.set_inheritable(control.fileno(), False)
@@ -161,10 +190,11 @@ def serve(control, terminal_fd):
     receipt = Receipt(terminal_fd, request)
     with OriginalSeatbeltRun.shell(Path(request["workspace"]), (int(request["workspace_device"]), int(request["workspace_inode"])),
                                    Path(request["private"]), control, cpu_seconds=request["cpu_seconds"], file_bytes=request["file_bytes"],
-                                   file_descriptors=request["file_descriptors"], timeout_ms=request["timeout_ms"]) as run:
+                                   file_descriptors=request["file_descriptors"], timeout_ms=request["timeout_ms"]) as run, ExitStack() as handles:
         owner, root = kernel_process(os.getpid()), kernel_process(run.pid)
         if not owner or not root or root["uid"] != os.getuid() or root["parent"] != owner["pid"] or owner["parent"] != parent["pid"]:
             unavailable()
+        events = observe_original_root(root, handles)
         prepared = {"stage": "prepared", "owner": owner, "root": root}
         receipt.append(prepared)
         try:
@@ -188,9 +218,12 @@ def serve(control, terminal_fd):
                 outcome, output_complete = dispatch(run, control, parent, root, receipt, request, source, requires_stop)
         current = kernel_process(run.pid)
         root_ended = current is None or current["started"] != root["started"]
-        receipt.append({"stage": "terminal", "exit_code": outcome.exit_code, "timed_out": outcome.timed_out,
-                        "native_cleanup_ok": outcome.native_cleanup_ok, "core_disconnected": outcome.core_disconnected,
-                        "original_root_ended": root_ended, "output_complete": output_complete})
+        terminal = {"stage": "terminal", "exit_code": outcome.exit_code, "timed_out": outcome.timed_out,
+                    "native_cleanup_ok": outcome.native_cleanup_ok, "core_disconnected": outcome.core_disconnected,
+                    "original_root_ended": root_ended, "output_complete": output_complete}
+        if outcome.native_cleanup_ok and root_ended and childless_exit(events, run.pid):
+            terminal["root_never_forked"] = True
+        receipt.append(terminal)
 
 
 def main():

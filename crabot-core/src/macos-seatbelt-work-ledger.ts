@@ -5,7 +5,7 @@ import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { DurableExecutionResourceLedger } from './durable-execution-resource-ledger.js'
 import type { ExecutionResourceCommitment, ExecutionResourceVector } from './execution-resource-types.js'
-import { createMacSeatbeltReceipt, inspectMacOriginalFile, macSeatbeltUnsentExit, readMacSeatbeltReceipt, type MacSeatbeltFileIdentity } from './macos-seatbelt-receipt.js'
+import { createMacSeatbeltReceipt, inspectMacOriginalFile, macSeatbeltOriginalExit, readMacSeatbeltReceipt, type MacSeatbeltFileIdentity } from './macos-seatbelt-receipt.js'
 import type { AgentBuiltinShellDomain, WorkerProcessIdentity } from 'crabot-shared'
 import { ExecutionPlatformRecordFile } from './execution-platform-record-file.js'
 import { syncPrivateExecutionJournalDirectory, verifyPrivateExecutionJournalDirectory } from './private-execution-journal.js'
@@ -265,7 +265,7 @@ export class MacSeatbeltWorkLedger {
       const id = slot.receipt ?? actual, header = slot.receipt ? slot.binding : this.binding(row, slot.host_boot_id, slot.domain_id, slot.core_pid, id)
       const outcome = readMacSeatbeltReceipt(this.directory, slot.domain_id, header, id, slot.core_pid, true, changed)
       if (!slot.receipt && outcome.prepared) return false
-      if (current && !changed && slot.receipt && !macSeatbeltUnsentExit(outcome, slot.source_offered, native().inspectProcess)) return false
+      if (current && !changed && slot.receipt && !macSeatbeltOriginalExit(outcome, slot.source_offered, native().inspectProcess)) return false
     } else if (current && slot.receipt) return false
     // A pending receipt was never returned to a holder. Only a successor may finish an interrupted publication.
     if (!slot.receipt && !changed && slot.runtime_id === this.selected.runtimeId) return false

@@ -11,6 +11,8 @@ import tempfile
 import time
 import traceback
 import unittest
+from contextlib import ExitStack
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from macos_seatbelt_custodian import serve, receive_frame, send_frame, SeatbeltUnavailable
@@ -91,6 +93,7 @@ class CustodianTest(unittest.TestCase):
         result = self.phases()[-1]
         self.assertEqual(result["stage"], "terminal")
         self.assertTrue(result["native_cleanup_ok"] and result["original_root_ended"])
+        self.assertNotIn("root_never_forked", result)
         self.assertFalse(result["timed_out"])
         self.assertNotEqual(result["exit_code"], 0)
         self.assertFalse((self.work / "late").exists())
@@ -113,7 +116,18 @@ class CustodianTest(unittest.TestCase):
         self.assertEqual(records[0], prepared)
         self.assertEqual(records[-1]["exit_code"], 37)
         self.assertTrue(records[-1]["native_cleanup_ok"] and records[-1]["original_root_ended"])
+        self.assertIs(records[-1].get("root_never_forked"), True)
         self.assertNotIn(part, self.receipt.read_bytes())
+
+    def test_in_place_exec_then_short_child_keeps_work_without_a_childless_exit(self):
+        source = b"exec /bin/bash --noprofile --norc -c '/usr/bin/true & wait; exit 37'"
+        self.prepare(source)
+        send_frame(self.core, source)
+        self.process.communicate(timeout=5)
+        result = self.phases()[-1]
+        self.assertEqual(result["exit_code"], 37)
+        self.assertTrue(result["original_root_ended"] and result["native_cleanup_ok"])
+        self.assertNotIn("root_never_forked", result)
 
     def test_eof_before_full_source_records_only_verified_pre_dispatch_exit(self):
         command = b"touch partial"
@@ -181,6 +195,27 @@ class CustodianTest(unittest.TestCase):
         if "dispatching" not in phases:
             self.assertFalse((self.work / "maybe").exists())
         self.assertTrue(records[-1]["core_disconnected"] and records[-1]["native_cleanup_ok"])
+
+
+@unittest.skipUnless(sys.platform == "darwin", "requires Darwin process events")
+class RootObservationTest(unittest.TestCase):
+    def test_posix_spawn_sticks_even_after_the_short_lived_child_was_joined(self):
+        from macos_seatbelt_custodian import childless_exit, kernel_process, observe_original_root
+        program = ("import os,sys;sys.stdin.buffer.read(1);"
+                   "p=os.posix_spawn('/usr/bin/true',['/usr/bin/true'],{});os.waitpid(p,0)")
+        with subprocess.Popen([sys.executable, "-I", "-S", "-B", "-c", program], stdin=subprocess.PIPE,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as child, ExitStack() as handles:
+            root = kernel_process(child.pid)
+            real = observe_original_root(root, handles)
+            self.assertIsNotNone(real)
+            with patch('select.kqueue', side_effect=OSError('unavailable')):
+                self.assertIsNone(observe_original_root(root, handles))
+            child.communicate(b'x', timeout=4)
+            self.assertEqual(child.returncode, 0)
+            self.assertFalse(childless_exit(real, child.pid))
+            self.assertFalse(childless_exit(None, child.pid))
+            real.close()
+            self.assertFalse(childless_exit(real, child.pid))
 
 
 if __name__ == "__main__":

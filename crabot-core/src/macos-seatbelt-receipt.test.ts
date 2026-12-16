@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { afterEach, expect, it } from 'vitest'
-import { createMacSeatbeltReceipt, readMacSeatbeltReceipt, macSeatbeltUnsentExit, type MacSeatbeltPhysicalProcess } from './macos-seatbelt-receipt.js'
+import { createMacSeatbeltReceipt, readMacSeatbeltReceipt, macSeatbeltOriginalExit, macSeatbeltUnsentExit, type MacSeatbeltPhysicalProcess } from './macos-seatbelt-receipt.js'
 
 const temporary: string[] = []
 afterEach(() => {
@@ -82,6 +82,21 @@ darwin('keeps an undispatched commitment when original process details are missi
     expect(macSeatbeltUnsentExit(read(), false, () => null)).toBe(false)
   } finally { holder.stdin.end(); await finished }
   expect(macSeatbeltUnsentExit(read(), false, native.inspectProcess)).toBe(true)
+})
+
+darwin('requires positive childless evidence and both original exits after work was offered', () => {
+  const f = fixture(), done = { ...f.terminal, root_never_forked: true }
+  f.append(f.prepared, { stage: 'dispatching' }, done)
+  const receipt = f.read()
+  expect(macSeatbeltOriginalExit(receipt, true, () => null, () => true)).toBe(true)
+  expect(macSeatbeltOriginalExit(receipt, false, () => null, () => true)).toBe(false)
+  expect(macSeatbeltOriginalExit(receipt, true, () => null, pid => pid !== f.owner.pid)).toBe(false)
+  expect(macSeatbeltOriginalExit(receipt, true, () => null, pid => pid !== f.root.pid)).toBe(false)
+  for (const terminal of [f.terminal, { ...done, native_cleanup_ok: false }, { ...done, root_never_forked: false }]) {
+    fs.writeFileSync(f.file, f.binding + '\n'); f.append(f.prepared, { stage: 'dispatching' }, terminal)
+    if (terminal === f.terminal) expect(macSeatbeltOriginalExit(f.read(), true, () => null, () => true)).toBe(false)
+    else expect(f.read).toThrow()
+  }
 })
 
 darwin('rejects borrowed Core, root, content and work bindings before returning any terminal facts', () => {

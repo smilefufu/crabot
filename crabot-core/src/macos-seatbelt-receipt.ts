@@ -14,6 +14,7 @@ export interface MacSeatbeltPrepared { stage: 'prepared'; owner: MacSeatbeltPhys
 export interface MacSeatbeltTerminal {
   stage: 'terminal'; exit_code: number; timed_out: boolean; native_cleanup_ok: boolean
   core_disconnected: boolean; original_root_ended: boolean; output_complete: boolean
+  root_never_forked?: true
 }
 export interface MacSeatbeltReceipt {
   prepared: MacSeatbeltPrepared | null
@@ -75,7 +76,10 @@ function decode(bytes: Buffer, binding: string, corePid: number): MacSeatbeltRec
     } else if (keys(row, 'stage') && row.stage === 'dispatching' && !result.dispatched) {
       result.dispatched = true
     } else {
-      if (!keys(row, 'core_disconnected,exit_code,native_cleanup_ok,original_root_ended,output_complete,stage,timed_out')
+      const legacy = 'core_disconnected,exit_code,native_cleanup_ok,original_root_ended,output_complete,stage,timed_out'
+      const witnessed = 'core_disconnected,exit_code,native_cleanup_ok,original_root_ended,output_complete,root_never_forked,stage,timed_out'
+      if (!(keys(row, legacy) || (keys(row, witnessed) && row.root_never_forked === true
+          && row.native_cleanup_ok === true && row.original_root_ended === true))
         || row.stage !== 'terminal' || !Number.isInteger(row.exit_code) || Number(row.exit_code) < -2147483648
         || Number(row.exit_code) > 2147483647 || ['timed_out','native_cleanup_ok','core_disconnected','original_root_ended','output_complete']
           .some(k => typeof row[k] !== 'boolean')) return invalid()
@@ -111,10 +115,10 @@ export function readMacSeatbeltReceipt(directory: string, domain: string, bindin
   } finally { fs.closeSync(fd) }
 }
 
-/** Only before the original Core's durable source handoff. The fixed waiting shell has not interpreted any source. */
-export function macSeatbeltUnsentExit(receipt: MacSeatbeltReceipt, sourceWasOffered: boolean,
+/** The fixed pre-input shell, or a root observed to have exited without ever spawning a child. */
+export function macSeatbeltOriginalExit(receipt: MacSeatbeltReceipt, sourceWasOffered: boolean,
   inspect: (pid: number) => WorkerProcessIdentity | null, exited = (pid: number) => originalNative().isProcessExited(pid)): boolean {
-  if (sourceWasOffered !== false || !receipt.prepared || receipt.dispatched
+  if (!receipt.prepared || typeof sourceWasOffered !== 'boolean' || (sourceWasOffered ? receipt.terminal?.root_never_forked !== true : receipt.dispatched)
     || receipt.terminal && (!receipt.terminal.native_cleanup_ok || !receipt.terminal.original_root_ended)) return false
   try {
     return [receipt.prepared.owner, receipt.prepared.root].every(original => {
@@ -123,4 +127,9 @@ export function macSeatbeltUnsentExit(receipt: MacSeatbeltReceipt, sourceWasOffe
       return actual.pid === original.pid && birth(actual.started) && actual.started !== original.started
     })
   } catch { return false }
+}
+
+export function macSeatbeltUnsentExit(receipt: MacSeatbeltReceipt, sourceWasOffered: boolean,
+  inspect: (pid: number) => WorkerProcessIdentity | null, exited?: (pid: number) => boolean): boolean {
+  return sourceWasOffered === false && macSeatbeltOriginalExit(receipt, false, inspect, exited)
 }
