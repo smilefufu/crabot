@@ -16,7 +16,8 @@ it.each([
   { method: 'agent_user_external_worker', brokerOption: 'agentUserExternalWorker', scenario: 'system',
     params: { operation: 'close', session_id: 'a0000000-0000-4000-8000-000000000001' }, result: { failed: true, code: 'FORBIDDEN' } },
   { method: 'agent_user_external_worker', brokerOption: 'agentUserExternalWorker', scenario: 'no-native-facility',
-    params: { operation: 'close', session_id: 'a0000000-0000-4000-8000-000000000001' }, result: { failed: true, code: 'NOT_READY' } },
+    params: { operation: 'close', session_id: 'a0000000-0000-4000-8000-000000000001' },
+    result: { failed: true, code: 'NOT_READY', message: expect.stringContaining('进程树资源保护和退出回收。请查看管理后台的执行保护状态。') } },
   { method: 'agent_user_external_worker', brokerOption: 'agentUserExternalWorker', scenario: 'new-handle',
     params: { operation: 'open', worker_id: 'original-worker', incarnation_id: 'b0000000-0000-4000-8000-000000000001', impl: 'codex', source: { kind: 'spawn' } },
     result: { session_ref: 'fixed-provider-ref' } },
@@ -38,7 +39,8 @@ it.each([
         ${JSON.stringify(exchange.params)},'claimed-source-ignored',
         {authorizationBearer:process.env.CRABOT_CORE_AGENT_RUNTIME_BEARER,timeoutMs:3000})
       fs.writeFileSync(${JSON.stringify(receipt)},JSON.stringify(result))
-    } catch(error) { fs.writeFileSync(${JSON.stringify(receipt)},JSON.stringify({failed:true,code:String(error.code??'unknown')})) }
+    } catch(error) { fs.writeFileSync(${JSON.stringify(receipt)},JSON.stringify({failed:true,code:String(error.code??'unknown'),
+      ...(${exchange.scenario === 'no-native-facility'} ? {message:error.message} : {})})) }
     process.on('SIGTERM',()=>{clearInterval(timer);process.exit(0)})
   `)
   let guard: (() => void) | undefined, owner: unknown, issuedSessionId: string | undefined

@@ -1151,7 +1151,7 @@ export class ModuleManager {
     const { state, current, workAllowed } = this.agentExecutionCaller(context, true)
     const request = parsePersonalExternalWorkerRequest(params)
     const control = this.agentUserExternalWorker
-    if (!control) throw new RuntimeRpcError('NOT_READY', '尚未核实本机外部 Worker 的工具沙盒、整树限额和退出回收。请查看管理后台的执行保护状态。')
+    if (!control) throw new RuntimeRpcError('NOT_READY', '尚未核实本机外部 Worker 的工具沙盒、进程树资源保护和退出回收。请查看管理后台的执行保护状态。')
     if (request.operation === 'open' || request.operation === 'input') workAllowed()
     const sessionId = request.operation === 'open' ? crypto.randomUUID() : request.session_id
     const verifySource = request.operation === 'open' || request.operation === 'input'
