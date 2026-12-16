@@ -66,3 +66,64 @@ it('never proxies channel submissions or Core-only callbacks through an arbitrar
   }
   expect(f.agent.peer.call).not.toHaveBeenCalled()
 })
+
+const channelReceipt = {
+  receipt_id: '784d1ba0-0749-4a3b-93f0-b74cc805921a', original_sha256: '7'.repeat(64),
+  channel_id: 'tg-local', account: { platform_account_id: 'bot-73' }, platform_session_id: 'private-2',
+  session_id: 'private-2', platform_message_id: '53',
+}
+
+it('routes a fixed Admin channel read only to the same Agent, never treating an enqueued or stale answer as durable receipt', async () => {
+  const f = fixture()
+  f.manager.managementOnly = true
+  const call = (child: unknown = f.admin.child) => f.manager.dispatchRuntimeCall({
+    method:'system_channel_handoff', target:19980, source:'channel label', params:{ action:'read', ref:channelReceipt },
+  },undefined,child)
+  for (const child of [f.agent.child, { ...f.admin.child }]) await expect(call(child)).rejects.toHaveProperty('code','FORBIDDEN')
+  expect(f.agent.peer.call).not.toHaveBeenCalled()
+  f.agent.peer.call.mockResolvedValueOnce({ state:'recorded' })
+  await expect(call()).resolves.toEqual({ state:'recorded' })
+  expect(f.agent.peer.call).toHaveBeenCalledWith({ target:20001, source:'module-manager', method:'receive_system_channel_handoff',
+    params:{ action:'read', ref:channelReceipt } },2000)
+  f.agent.peer.call.mockResolvedValueOnce({ state:'enqueued' })
+  await expect(call()).rejects.toHaveProperty('code','SERVICE_UNAVAILABLE')
+  let reply!: (result: unknown) => void
+  f.agent.peer.call.mockImplementationOnce(() => new Promise(resolve => { reply = resolve }))
+  const pending = call()
+  f.admin.state.runtimeId='new-admin'
+  reply({ state:'recorded' })
+  await expect(pending).rejects.toHaveProperty('code','FORBIDDEN')
+  expect(f.manager.systemExecutionTurn).not.toHaveBeenCalled()
+})
+
+it.each(['submit', 'append'] as const)('checks current execution protection before %s and does not send across an Agent replacement', async action => {
+  const f = fixture()
+  const timestamp = '2026-12-16T00:00:00.000Z'
+  const identity = { channel_id: channelReceipt.channel_id, platform_user_id: 'u', platform_display_name: 'User' }
+  const authorized = {
+    message: {
+      platform_message_id: channelReceipt.platform_message_id,
+      session: { channel_id: identity.channel_id, session_id: channelReceipt.session_id, type: 'private' },
+      sender: { platform_user_id: 'u', platform_display_name: 'User', friend_id: 'f' },
+      features: { is_mention_crab: false }, content: { type: 'text', text: 'synthetic' }, platform_timestamp: timestamp,
+    },
+    friend: { id: 'f', display_name: 'User', permission: 'normal', channel_identities: [identity], created_at: timestamp, updated_at: timestamp },
+  }
+  const params = { action, ref: channelReceipt, authorized, ...(action === 'append' ? { turn_id: 'active-turn' } : {}) }
+  const send = () => f.manager.dispatchRuntimeCall({ target: 19980, source: 'admin-web', method: 'system_channel_handoff', params }, undefined, f.admin.child)
+  f.manager.assertExecutionReady = vi.fn(async () => {})
+  f.manager.managementOnly = true
+  await expect(send()).rejects.toHaveProperty('code', 'EXECUTION_PROTECTION_UNAVAILABLE')
+  expect(f.manager.assertExecutionReady).not.toHaveBeenCalled()
+  f.manager.managementOnly = false
+  f.manager.assertExecutionReady.mockRejectedValueOnce(new Error('not ready'))
+  await expect(send()).rejects.toHaveProperty('code', 'EXECUTION_PROTECTION_UNAVAILABLE')
+  expect(f.agent.peer.call).not.toHaveBeenCalled()
+  f.agent.peer.call.mockResolvedValueOnce({ state: 'enqueued' })
+  await expect(send()).resolves.toEqual({ state: 'enqueued' })
+  expect(f.agent.peer.call).toHaveBeenCalledWith({ target: 20001, source: 'module-manager', method: 'receive_system_channel_handoff', params }, 2000)
+  f.manager.assertExecutionReady.mockImplementationOnce(async () => { f.agent.state.runtimeId = 'replacement' })
+  await expect(send()).rejects.toHaveProperty('code', 'FORBIDDEN')
+  expect(f.agent.peer.call).toHaveBeenCalledTimes(1)
+  expect(f.manager.systemExecutionTurn).not.toHaveBeenCalled()
+})

@@ -12,6 +12,7 @@ import { parsePersonalExternalWorkerRequest, parsePersonalExternalWorkerResult }
 import { isSystemExecutionTurnParams, isSystemExecutionTurnResult,
   type SystemExecutionTurnParams, type SystemExecutionTurnResult } from 'crabot-shared/dist/system-execution-turn.js'
 import { isSystemAdminChatIntakeParams, isSystemAdminChatIntakeResult } from 'crabot-shared/dist/system-admin-chat-intake.js'
+import { isSystemChannelHandoffParams, isSystemChannelHandoffResult } from 'crabot-shared/dist/system-channel-intake.js'
 import type { UserExternalWorkerControl } from './user-external-worker-control.js'
 import type { AdminManagedCodexApprovalResult, VerifyManagedCodexHumanResult,
   VerifyManagedCodexWorkerResult } from 'crabot-shared/dist/admin-managed-codex-approval.js'
@@ -592,6 +593,7 @@ export class ModuleManager {
     this.registerMethod('verify_execution_ready', this.handleVerifyExecutionReady.bind(this))
     this.registerMethod('admin_user_sandbox_setting', this.handleAdminUserSandboxSetting.bind(this))
     this.registerMethod('get_execution_protection_status', this.handleGetExecutionProtectionStatus.bind(this))
+    this.registerMethod('system_channel_handoff', this.handleSystemChannelHandoff.bind(this))
     this.registerMethod('system_execution_turn', this.handleSystemExecutionTurn.bind(this))
     this.registerMethod('verify_admin_chat_execution_ready', this.handleVerifyAdminChatExecutionReady.bind(this))
     this.registerMethod('managed_desktop', this.handleManagedDesktop.bind(this))
@@ -757,27 +759,15 @@ export class ModuleManager {
       if (!this.systemExecutionTurn || !agent || call.target !== agent.port) {
         throw new RuntimeRpcError('FORBIDDEN', 'Current direct Admin to Agent IPC is required')
       }
-      const child = this.processes.get('crabot-agent')
-      const admin = this.protectedChildRuntime('admin-web', runtimeChild, 'Current direct Admin to Agent IPC is required')
-      const target = this.protectedChildRuntime('crabot-agent', child, 'Current direct Admin to Agent IPC is required')
-      const peer = child && this.runtimePeers.get(child)
-      if (!peer || call.metadata?.authorizationBearer || !isSystemAdminChatIntakeParams(call.params)) {
+      if (call.metadata?.authorizationBearer || !isSystemAdminChatIntakeParams(call.params)) {
         throw new RuntimeRpcError('INVALID_PARAMS', 'Invalid admin chat receipt request')
       }
-      const current = () => {
-        admin.assertCurrent()
-        target.assertCurrent()
-        if (!runtimeChild?.connected || !child?.connected) throw new RuntimeRpcError('FORBIDDEN', 'Current direct Admin to Agent IPC is required')
+      const { result, runtimeId } = await this.callOriginalIntakeAgent(runtimeChild, call.method, call.params)
+      if (!isSystemAdminChatIntakeResult(result) ||
+        (result.state === 'unconfirmed' && result.active_turn && result.active_turn.runtime_id !== runtimeId)) {
+        throw new RuntimeRpcError('SERVICE_UNAVAILABLE', 'Chat receipt cannot be verified')
       }
-      current()
-      const unavailable = () => new RuntimeRpcError('SERVICE_UNAVAILABLE', 'Chat receipt cannot be verified')
-      let receipt: unknown
-      try { receipt = await peer.call({ target: agent.port, source: 'admin-web', method: call.method, params: call.params }, 2000) }
-      catch { current(); throw unavailable() }
-      current()
-      if (!isSystemAdminChatIntakeResult(receipt) ||
-        (receipt.state === 'unconfirmed' && receipt.active_turn && receipt.active_turn.runtime_id !== target.original.runtimeId)) throw unavailable()
-      return receipt
+      return result
     }
     if (call.method === 'agent_user_external_worker' && call.target !== this.config.port) {
       throw new RuntimeRpcError('FORBIDDEN', '个人外部 Worker 只接受原 Agent 到 Core 的直接请求。')
@@ -801,7 +791,7 @@ export class ModuleManager {
         ...(runtimeChild && (call.method === 'agent_mcp' || call.method === 'agent_schedule_script' || call.method === 'agent_builtin_shell'
           || call.method === 'agent_builtin_file' || call.method === 'agent_worker_terminal' || call.method === 'get_execution_protection_status'
           || call.method === 'agent_user_external_worker' || call.method === 'agent_managed_codex_session' || call.method === 'admin_managed_codex_approval' || call.method === 'verify_admin_chat_execution_ready'
-          || call.method === 'managed_desktop' || call.method === 'admin_user_sandbox_setting' || call.method === 'system_execution_turn') ? { runtimeChild } : {}),
+          || call.method === 'managed_desktop' || call.method === 'admin_user_sandbox_setting' || call.method === 'system_execution_turn' || call.method === 'system_channel_handoff') ? { runtimeChild } : {}),
       })
     }
     const runtime = Array.from(this.modules.values()).find(module => module.port === call.target)
@@ -1262,6 +1252,48 @@ export class ModuleManager {
         || child.pid !== pid || child.exitCode !== null || child.signalCode !== null || !original || !current
         || !native.sameProcess(original, current)) throw forbidden()
     }
+  }
+
+  private async callOriginalIntakeAgent(caller: ChildProcess | undefined, method: 'get_system_admin_chat_intake' | 'receive_system_channel_handoff',
+    params: unknown, needsExecution = false) {
+    const denied = 'Current direct Admin to Agent IPC is required'
+    if (!this.systemExecutionTurn) throw new RuntimeRpcError('FORBIDDEN', denied)
+    const admin = this.protectedChildRuntime('admin-web', caller, denied)
+    const child = this.processes.get('crabot-agent'), port = this.modules.get('crabot-agent')?.port
+    if (!child || !port) throw new RuntimeRpcError('SERVICE_UNAVAILABLE', 'Current Agent is unavailable')
+    const agent = this.protectedChildRuntime('crabot-agent', child, denied)
+    const peer = this.runtimePeers.get(child)
+    if (!peer) throw new RuntimeRpcError('SERVICE_UNAVAILABLE', 'Current Agent is unavailable')
+    const current = () => {
+      admin.assertCurrent()
+      agent.assertCurrent()
+      if (!caller?.connected || !child.connected) throw new RuntimeRpcError('FORBIDDEN', denied)
+    }
+    const execution = () => {
+      if (this.managementOnly || !this.assertExecutionReady) throw new RuntimeRpcError(EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE)
+      this.assertWorkspaceStartAllowed('crabot-agent')
+    }
+    current()
+    if (needsExecution) {
+      execution()
+      try { await this.assertExecutionReady!() } catch { current(); throw new RuntimeRpcError(EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE) }
+      current()
+      execution()
+    }
+    const source = method === 'get_system_admin_chat_intake' ? 'admin-web' : 'module-manager'
+    let result: unknown
+    try { result = await peer.call({ target: port, source, method, params }, 2000) }
+    catch { current(); throw new RuntimeRpcError('SERVICE_UNAVAILABLE', 'Original intake receipt cannot be verified') }
+    current()
+    return { result, runtimeId: agent.original.runtimeId }
+  }
+
+  private async handleSystemChannelHandoff(params: unknown, context?: RpcHandlerContext) {
+    if (context?.authorizationBearer || !isSystemChannelHandoffParams(params)) throw new RuntimeRpcError('INVALID_PARAMS', 'Invalid channel handoff')
+    const { result } = await this.callOriginalIntakeAgent(context?.runtimeChild, 'receive_system_channel_handoff', params,
+      params.action === 'submit' || params.action === 'append')
+    if (!isSystemChannelHandoffResult(result, params)) throw new RuntimeRpcError('SERVICE_UNAVAILABLE', 'Channel receipt cannot be verified')
+    return result
   }
 
   private async handleSystemExecutionTurn(params: unknown, context?: RpcHandlerContext): Promise<SystemExecutionTurnResult> {
