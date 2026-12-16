@@ -18,7 +18,7 @@ function fixture(maximum = 4) {
     return { result, channel }
   }
   const begin = vi.fn((_request: ReturnType<typeof request>,
-    _signal: AbortSignal, _desktop?: ManagedScraplingDesktopPreparation) => {
+    _signal: AbortSignal, _desktop: ManagedScraplingDesktopPreparation | undefined, _verifyCurrent: () => void) => {
     const p = prepare();preparations.push(p);return p.result
   })
   const broker = new ExecutionAgentMcpBroker(registry, begin, maximum, 8)
@@ -34,6 +34,39 @@ function fixture(maximum = 4) {
 }
 
 describe('Core Agent MCP bounded broker', () => {
+  it.each(['ready', 'replaced', 'paused', 'cancelled'])('checks the original work again before a delayed backend starts (%s)', async state => {
+    const f = fixture(), start = vi.fn()
+    const begin = f.begin.getMockImplementation()!
+    const bound = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>()
+    f.begin.mockImplementationOnce((request, signal, desktop, verifyCurrent) => {
+      const preparation = begin(request, signal, desktop, verifyCurrent)
+      const channel = preparation.channel
+      preparation.channel = resume.promise.then(() => {
+        verifyCurrent?.()
+        start()
+        return channel
+      })
+      bound.resolve()
+      return preparation
+    })
+    const opening = f.call(request())
+    await bound.promise
+    if (state === 'replaced') f.revoke()
+    if (state === 'paused') f.pause()
+    if (state === 'cancelled') await f.call({ operation: 'cancel', preparation_id: id() })
+    resume.resolve()
+    if (state === 'ready') {
+      const result = await opening
+      expect(start).toHaveBeenCalledOnce()
+      if (!('opened' in result)) throw new Error('expected a prepared handle')
+      await f.call({ operation: 'close', handle_id: result.handle_id })
+    } else {
+      await expect(opening).rejects.toThrow()
+      expect(start).not.toHaveBeenCalled()
+    }
+    expect(f.registry.size).toBe(0)
+  })
+
   it('cancels the original preparation before an asynchronous observation can dispatch it', async () => {
     const f = fixture(), opening = f.call(request())
     expect(await f.call({ operation: 'cancel', preparation_id: id() })).toEqual({ cancelled: true })

@@ -18,7 +18,8 @@ export interface AgentMcpPreparation {
   stop(): Promise<void>
   observeStopped(): Promise<boolean>
 }
-type Begin = (request: Open, signal: AbortSignal, desktop?: ManagedScraplingDesktopPreparation) => AgentMcpPreparation
+type Begin = (request: Open, signal: AbortSignal, desktop: ManagedScraplingDesktopPreparation | undefined,
+  verifyCurrent: () => void) => AgentMcpPreparation
 interface Row {
   owner: object; preparation_id: string; key: string; current: () => void; workAllowed: () => void; abort: AbortController
   phase: 'preparing' | 'prepared' | 'open' | 'closing'; offset: number; sequence: number; writing: boolean
@@ -185,7 +186,11 @@ export class ExecutionAgentMcpBroker {
           return stopped === true
         },
       }, current)
-      row.preparation = this.begin(request, row.abort.signal, this.claimDesktop(row))
+      row.preparation = this.begin(request, row.abort.signal, this.claimDesktop(row), () => {
+        current()
+        workAllowed()
+        row.abort.signal.throwIfAborted()
+      })
       row.channel = await row.preparation.channel;current();workAllowed()
       if (row.abort.signal.aborted) return unavailable('NOT_READY')
       await row.handle.assertCurrent();current()
