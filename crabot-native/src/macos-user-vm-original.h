@@ -1,4 +1,4 @@
-// Darwin observations for a pinned VM owner record. No path lookup or process control.
+// Darwin observations for pinned installation-owned files. No path lookup or process control.
 #include <CommonCrypto/CommonDigest.h>
 #include <gethostuuid.h>
 #include <sys/attr.h>
@@ -54,7 +54,7 @@ static napi_value MacVmPersistentId(napi_env env, int fd, const struct stat& sta
   return result;
 }
 
-static napi_value InspectMacVmOriginal(napi_env env, napi_callback_info info) {
+static napi_value InspectMacOriginalFile(napi_env env, napi_callback_info info) {
   try {
     const int fd = Argument(env, info, true);
     const auto before = MacVmOriginalStat(fd);
@@ -71,7 +71,7 @@ static napi_value InspectMacVmOriginal(napi_env env, napi_callback_info info) {
   } catch (const std::exception& error) { napi_throw_error(env, "CRABOT_MAC_VM_OWNER", error.what()); return nullptr; }
 }
 
-static napi_value LockMacVmWriter(napi_env env, napi_callback_info info) {
+static napi_value LockMacOriginalWriter(napi_env env, napi_callback_info info) {
   try {
     const int fd = Argument(env, info, true), flags = fcntl(fd, F_GETFL);
     if (!S_ISREG(MacVmOriginalStat(fd).st_mode) || flags < 0 || (flags & O_ACCMODE) != O_RDWR || (flags & O_APPEND))
@@ -82,7 +82,7 @@ static napi_value LockMacVmWriter(napi_env env, napi_callback_info info) {
   } catch (const std::exception& error) { napi_throw_error(env, "CRABOT_MAC_VM_OWNER", error.what()); return nullptr; }
 }
 
-static napi_value MacVmMachineBinding(napi_env env, napi_callback_info info) {
+static napi_value MacOriginalMachineBinding(napi_env env, napi_callback_info info) {
   try {
     size_t argc = 1; napi_value args[1]; napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     if (argc != 1 || !getuid() || getuid() != geteuid()) throw std::runtime_error("Cannot verify VM installation owner");

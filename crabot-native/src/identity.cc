@@ -692,9 +692,12 @@ static napi_value ReleaseLock(napi_env env, napi_callback_info info) {
 static napi_value Initialize(napi_env env, napi_value exports) {
   napi_property_descriptor methods[] = {
 #ifdef __APPLE__
-    {"inspectMacVmOriginal", nullptr, InspectMacVmOriginal, nullptr, nullptr, nullptr, napi_default, nullptr},
-    {"lockMacVmWriter", nullptr, LockMacVmWriter, nullptr, nullptr, nullptr, napi_default, nullptr},
-    {"macVmMachineBinding", nullptr, MacVmMachineBinding, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"inspectMacOriginalFile", nullptr, InspectMacOriginalFile, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"lockMacOriginalWriter", nullptr, LockMacOriginalWriter, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"macOriginalMachineBinding", nullptr, MacOriginalMachineBinding, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"inspectMacVmOriginal", nullptr, InspectMacOriginalFile, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"lockMacVmWriter", nullptr, LockMacOriginalWriter, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"macVmMachineBinding", nullptr, MacOriginalMachineBinding, nullptr, nullptr, nullptr, napi_default, nullptr},
 #endif
 #ifdef _WIN32
     {"readWindowsFixedProxy", nullptr, ReadWindowsFixedProxy, nullptr, nullptr, nullptr, napi_default, nullptr},

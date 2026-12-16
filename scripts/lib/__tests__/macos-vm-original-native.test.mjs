@@ -75,3 +75,15 @@ test('the machine binding exposes only a stable installation-scoped digest', mac
   assert.throws(() => native.macVmMachineBinding(''))
   assert.throws(() => native.macVmMachineBinding('00000000-0000-0000-0000-000000000000'))
 })
+
+test('native work recognizes the same private file, writer and machine as the original Darwin observations', mac, t => {
+  const native = require(binary()), { file, open } = fixture(t)
+  const original = open(file, 'wx+'), contender = open(file, 'r+'), id = randomUUID()
+  assert.deepEqual(native.inspectMacOriginalFile(original), native.inspectMacVmOriginal(original))
+  assert.equal(native.macOriginalMachineBinding(id), native.macVmMachineBinding(id))
+  assert.equal(native.lockMacOriginalWriter(original), true)
+  assert.equal(native.lockMacVmWriter(contender), false)
+  fs.renameSync(file, file + '.original')
+  const replacement = open(file, 'wx+')
+  assert.notDeepEqual(native.inspectMacOriginalFile(original), native.inspectMacOriginalFile(replacement))
+})
