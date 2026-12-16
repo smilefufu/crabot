@@ -1,0 +1,126 @@
+import childProcess from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import { afterEach, expect, it, vi } from 'vitest'
+import { DurableExecutionResourceLedger } from './durable-execution-resource-ledger.js'
+import { MacSeatbeltWorkLedger } from './macos-seatbelt-work-ledger.js'
+
+const darwin = it.skipIf(process.platform !== 'darwin' || !process.getuid?.())
+const folders: string[] = []
+const held: MacSeatbeltWorkLedger[] = []
+afterEach(() => {
+  vi.restoreAllMocks()
+  for (const owner of held.splice(0)) owner.close()
+  for (const dir of folders.splice(0)) fs.rmSync(dir, { recursive: true, force: true })
+})
+function fixture() {
+  const root = fs.realpathSync(fs.mkdtempSync('/private/tmp/crabot-mac-work-epoch-')); folders.push(root)
+  const dataDir = path.join(root, 'data'), installRoot = path.join(root, 'installed'), directory = path.join(dataDir, 'private')
+  for (const dir of [installRoot, dataDir, directory]) fs.mkdirSync(dir, { mode: 0o700 })
+  fs.writeFileSync(path.join(directory, 'writer'), '', { mode: 0o600 })
+  DurableExecutionResourceLedger.initialize(directory)
+  const instance = createHash('sha256').update(String(process.getuid!()) + '\0' + dataDir).digest('hex')
+  const limit = { memory_bytes: 2048, pids: 8 }
+  let current = true
+  const open = (runtimeId: string, fresh = false) => {
+    const owner = new MacSeatbeltWorkLedger({ installRoot, dataDir, runtimeId, assertCurrent() { if (!current) throw Error('superseded') } },
+      directory, limit, new Map([[instance, limit]]), 65536, fresh)
+    held.push(owner)
+    return owner
+  }
+  const runtime = randomUUID(), initial = open(runtime, true)
+  const prepare = () => {
+    const result = initial.reserve(randomUUID(), { memory_bytes: 1024, pids: 2 })
+    if (result.status !== 'reserved') throw Error('missing original capacity')
+    initial.commit(result.commitment)
+    const bound = initial.createReceipt(result.commitment.commitment_id, randomUUID())
+    fs.closeSync(bound.receipt.fd)
+    return bound.original
+  }
+  const charges = () => new DurableExecutionResourceLedger(directory, limit, new Map([[instance, limit]]), 65536).snapshot().commitments
+  return { directory, installRoot, initial, open, prepare, charges, revoke() { current = false } }
+}
+
+darwin('holds funds in the same boot, on a changed work reference, missing proof, or replacement installation', () => {
+  const f = fixture(), original = f.prepare()
+  expect(() => f.open(randomUUID())).toThrow()
+  expect(f.initial.settleEarlierBoot(original)).toBe(false)
+  expect(f.initial.settleEarlierBoot({ ...original, host_boot_id: randomUUID() })).toBe(false)
+  expect(f.initial.settleEarlierBoot({ ...original, domain_id: randomUUID() })).toBe(false)
+  const name = path.join(f.directory, original.domain_id + '.receipt')
+  const prior = fs.readFileSync(name)
+  fs.renameSync(name, name + '.held'); fs.writeFileSync(name, prior, { mode: 0o600 })
+  expect(f.initial.settleEarlierBoot(original)).toBe(false)
+  fs.renameSync(f.installRoot, f.installRoot + '.held')
+  fs.mkdirSync(f.installRoot, { mode: 0o700 })
+  expect(f.initial.settleEarlierBoot(original)).toBe(false)
+  expect(f.charges()).toHaveLength(1)
+})
+
+darwin('checks the same real installation, account, APFS files and commitment across two Core generations before refunding once', () => {
+  const f = fixture()
+  // Only the earlier boot UUID is controlled. The new Core reads the current boot and all file and machine identities from Darwin.
+  const previousBoot = randomUUID(), sysctl = childProcess.execFileSync
+  const prior = vi.spyOn(childProcess, 'execFileSync').mockImplementation((...args: Parameters<typeof sysctl>) => {
+    if (args[0] === '/usr/sbin/sysctl' && JSON.stringify(args[1]) === '["-n","kern.bootsessionuuid"]') return previousBoot + '\n'
+    return (sysctl as (...values: any[]) => any)(...args)
+  })
+  const original = f.prepare(), sibling = f.prepare()
+  prior.mockRestore(); f.initial.close()
+  const successor = f.open(randomUUID())
+  expect(successor.settleEarlierBoot({ ...original, commitment_id: sibling.commitment_id })).toBe(false)
+  expect(f.charges()).toHaveLength(2)
+  const name = path.join(f.directory, original.domain_id + '.receipt'), old = name + '.held'
+  fs.renameSync(name, old); fs.copyFileSync(old, name)
+  expect(successor.settleEarlierBoot(original)).toBe(false)
+  fs.unlinkSync(name); fs.renameSync(old, name)
+  fs.renameSync(f.installRoot, f.installRoot + '.held'); fs.mkdirSync(f.installRoot, { mode: 0o700 })
+  expect(successor.settleEarlierBoot(original)).toBe(false)
+  fs.rmdirSync(f.installRoot); fs.renameSync(f.installRoot + '.held', f.installRoot)
+  expect(successor.settleEarlierBoot(original)).toBe(true)
+  expect(successor.settleEarlierBoot(original)).toBe(false)
+  expect(f.charges().map(c => c.commitment_id)).toEqual([sibling.commitment_id])
+  expect(fs.existsSync(name)).toBe(false)
+  successor.close()
+  const next = f.open(randomUUID())
+  const lastFile = path.join(f.directory, sibling.domain_id + '.receipt')
+  const unlink = fs.unlinkSync
+  const interrupted = vi.spyOn(fs, 'unlinkSync').mockImplementation(file => {
+    if (file === lastFile) throw Error('cleanup interrupted')
+    return unlink(file)
+  })
+  try {
+    expect(next.recover()).toEqual({ returned: 1, held: 0 })
+    expect(fs.existsSync(lastFile)).toBe(true)
+  } finally { interrupted.mockRestore() }
+  expect(next.recover()).toEqual({ returned: 0, held: 0 })
+  expect(f.charges()).toHaveLength(0)
+  expect(fs.readdirSync(f.directory).filter(x => x.endsWith('.receipt'))).toHaveLength(0)
+  f.revoke()
+  expect(next.settleEarlierBoot(sibling)).toBe(false)
+})
+
+darwin('preserves a charge when its private binding disappears and never creates a replacement during recovery', () => {
+  const f = fixture(), original = f.prepare()
+  f.initial.close()
+  fs.renameSync(path.join(f.directory, 'native-work-bindings.json'), path.join(f.directory, 'original.json'))
+  expect(() => f.open(randomUUID())).toThrow()
+  expect(() => f.open(randomUUID(), true)).toThrow()
+  expect(fs.existsSync(path.join(f.directory, 'native-work-bindings.json'))).toBe(false)
+  expect(f.charges().map(c => c.commitment_id)).toEqual([original.commitment_id])
+})
+
+darwin('retains an unconfirmed original and denies new capacity when the resource journal is restored to an earlier empty snapshot', () => {
+  const f = fixture(), ledger = path.join(f.directory, 'resource-commitments.json')
+  const empty = fs.readFileSync(ledger), original = f.prepare(), charged = fs.readFileSync(ledger)
+  f.initial.close()
+  fs.writeFileSync(ledger, empty)
+  const recovered = f.open(randomUUID())
+  expect(recovered.recover()).toEqual({ returned: 0, held: 1 })
+  expect(() => recovered.reserve(randomUUID(), { memory_bytes: 1024, pids: 2 })).toThrow()
+  expect(fs.existsSync(path.join(f.directory, original.domain_id + '.receipt'))).toBe(true)
+  recovered.close()
+  fs.writeFileSync(ledger, charged)
+  expect(f.open(randomUUID()).recover()).toEqual({ returned: 0, held: 1 })
+})

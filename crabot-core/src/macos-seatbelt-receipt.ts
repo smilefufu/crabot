@@ -27,9 +27,9 @@ const positive = (value: unknown): value is number => typeof value === 'number' 
 const keys = (value: unknown, expected: string): value is Record<string, unknown> => value !== null
   && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).sort().join(',') === expected
 const flags = fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW
-function name(directory: string, domain: string, binding: string): string {
+function name(directory: string, domain: string): string {
   if (process.platform !== 'darwin' || !process.getuid?.() || process.getuid() !== process.geteuid?.()
-    || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(domain) || !/^[a-f0-9]{64}$/.test(binding)) return invalid()
+    || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(domain)) return invalid()
   verifyPrivateExecutionJournalDirectory(directory)
   return path.join(directory, domain + '.receipt')
 }
@@ -41,11 +41,14 @@ export function inspectMacOriginalFile(fd: number): MacSeatbeltFileIdentity {
 }
 
 /** The original owner has already journaled the slot. A failed publication stays with that same slot. */
-export function createMacSeatbeltReceipt(directory: string, domain: string, binding: string) {
-  const file = name(directory, domain, binding)
+export function createMacSeatbeltReceipt(directory: string, domain: string, bind: string | ((identity: MacSeatbeltFileIdentity) => string)) {
+  if (typeof bind !== 'function' && (typeof bind !== 'string' || !/^[a-f0-9]{64}$/.test(bind))) return invalid()
+  const file = name(directory, domain)
   const fd = fs.openSync(file, flags | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_RDWR, 0o600)
   try {
     const identity = inspectMacOriginalFile(fd)
+    const binding = typeof bind === 'function' ? bind(identity) : bind
+    if (typeof binding !== 'string' || !/^[a-f0-9]{64}$/.test(binding)) return invalid()
     fs.writeFileSync(fd, binding + '\n'); fs.fsyncSync(fd); syncPrivateExecutionJournalDirectory(directory)
     const state = fs.lstatSync(file, { bigint: true })
     if (identity.device !== String(state.dev) || identity.inode !== String(state.ino) || state.size !== 65n) return invalid()
@@ -83,12 +86,16 @@ function decode(bytes: Buffer, binding: string, corePid: number): MacSeatbeltRec
 }
 
 export function readMacSeatbeltReceipt(directory: string, domain: string, binding: string, identity: MacSeatbeltFileIdentity,
-  originalCorePid: number, confirmDurable = false): MacSeatbeltReceipt {
-  const file = name(directory, domain, binding)
+  originalCorePid: number, confirmDurable = false, priorBoot = false): MacSeatbeltReceipt {
+  if (typeof binding !== 'string' || !/^[a-f0-9]{64}$/.test(binding)) return invalid()
+  const file = name(directory, domain)
   const fd = fs.openSync(file, flags | fs.constants.O_RDONLY)
   const stamp = (s: fs.BigIntStats) => [s.dev, s.ino, s.mode, s.uid, s.nlink, s.size, s.mtimeNs, s.ctimeNs]
   try {
-    if (!isDeepStrictEqual(inspectMacOriginalFile(fd), identity)) return invalid()
+    const observed = inspectMacOriginalFile(fd)
+    if (priorBoot) {
+      if (!identity.persistent || identity.inode !== observed.inode || !isDeepStrictEqual(identity.persistent, observed.persistent)) return invalid()
+    } else if (!isDeepStrictEqual(observed, identity)) return invalid()
     const first = fs.fstatSync(fd, { bigint: true })
     if (first.size < 65n || first.size > 4096n) return invalid()
     const bytes = Buffer.alloc(Number(first.size))
@@ -99,7 +106,7 @@ export function readMacSeatbeltReceipt(directory: string, domain: string, bindin
     }
     if (confirmDurable) { fs.fsyncSync(fd); syncPrivateExecutionJournalDirectory(directory) }
     if (!isDeepStrictEqual(stamp(first), stamp(fs.fstatSync(fd, { bigint: true })))
-      || !isDeepStrictEqual(stamp(first), stamp(fs.lstatSync(name(directory, domain, binding), { bigint: true })))) return invalid()
+      || !isDeepStrictEqual(stamp(first), stamp(fs.lstatSync(name(directory, domain), { bigint: true })))) return invalid()
     return decode(bytes, binding, originalCorePid)
   } finally { fs.closeSync(fd) }
 }
