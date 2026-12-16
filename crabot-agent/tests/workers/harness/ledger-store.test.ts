@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { promises as fs } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -337,5 +337,59 @@ describe('LedgerStore', () => {
     await fs.writeFile(join(dir, managerKeyToFilename(id)), 'not json', 'utf-8')
 
     await expect(store.getLedger(id)).rejects.toThrow()
+  })
+
+  it('removeClosedWorker keeps readCache warm for ineligible workers and declined removals while still deleting eligible workers', async () => {
+    const key = 'fixture::retire-cache' as ManagerKey
+    const oldAt = '2020-01-01T00:00:00.000Z'
+    const recentAt = new Date().toISOString()
+    const cutoff = Date.now() - 30 * 86_400_000
+    await store.upsertWorker(key, 'w-running', () => makeWorker('w-running', {
+      manager_key: key,
+      updated_at: oldAt,
+      task: { id: 't-run', title: 'run', status: 'running', created_at: oldAt },
+    }))
+    await store.upsertWorker(key, 'w-recent-closed', () => makeWorker('w-recent-closed', {
+      manager_key: key,
+      updated_at: recentAt,
+      task: { id: 't-recent', title: 'recent', status: 'closed', created_at: oldAt },
+    }))
+    await store.upsertWorker(key, 'w-declined', () => makeWorker('w-declined', {
+      manager_key: key,
+      updated_at: oldAt,
+      task: { id: 't-declined', title: 'declined', status: 'closed', created_at: oldAt },
+    }))
+    await store.upsertWorker(key, 'w-delete', () => makeWorker('w-delete', {
+      manager_key: key,
+      updated_at: oldAt,
+      task: { id: 't-delete', title: 'delete', status: 'closed', created_at: oldAt },
+    }))
+
+    // Warm readCache with a single read
+    expect(await store.listWorkers(key)).toHaveLength(4)
+
+    const ledgerFilename = managerKeyToFilename(key)
+    const openSpy = vi.spyOn(fs, 'open')
+    const readFileSpy = vi.spyOn(fs, 'readFile')
+    const countLedgerReads = () =>
+      openSpy.mock.calls.filter(([p]) => String(p).endsWith(ledgerFilename)).length
+      + readFileSpy.mock.calls.filter(([p]) => String(p).endsWith(ledgerFilename)).length
+
+    try {
+      expect(await store.removeClosedWorker('w-running', cutoff, async () => true)).toBe(false)
+      expect(await store.removeClosedWorker('w-recent-closed', cutoff, async () => true)).toBe(false)
+      expect(await store.removeClosedWorker('w-declined', cutoff, async () => false)).toBe(false)
+      expect(countLedgerReads()).toBe(0)
+
+      // Eligible worker removal commits deletion to disk and updates workerIndex
+      expect(await store.removeClosedWorker('w-delete', cutoff, async () => true)).toBe(true)
+      expect(await store.findWorker('w-delete')).toBeUndefined()
+      expect((await store.listWorkers(key)).map(w => w.worker_id).sort()).toEqual([
+        'w-declined', 'w-recent-closed', 'w-running',
+      ])
+    } finally {
+      openSpy.mockRestore()
+      readFileSpy.mockRestore()
+    }
   })
 })

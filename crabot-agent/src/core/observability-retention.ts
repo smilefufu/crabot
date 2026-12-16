@@ -1,6 +1,6 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import type { LedgerStore } from '../workers/harness/ledger-store'
+import { isWorkerRetirable, type LedgerStore } from '../workers/harness/ledger-store'
 import type { LedgerWorker } from '../workers/harness/ledger-types'
 import type { ManagerSessionStore } from '../manager/session-store'
 import type { TraceStore } from './trace-store'
@@ -132,6 +132,7 @@ export class ObservabilityRetention {
       for (const { worker } of workers) {
         if (this.closing) return
         if (!workerId(worker.worker_id)) continue
+        if (!isWorkerRetirable(worker, cutoff)) continue
         try {
           const removed = await this.deps.retireWorker(worker.worker_id, cutoff, async current => {
             if (this.closing) return false

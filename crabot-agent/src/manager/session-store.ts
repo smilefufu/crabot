@@ -54,6 +54,9 @@ function isValidPendingDelegationRecord(value: unknown): value is PendingDelegat
     && Array.isArray(rec.calls)
 }
 
+const EPISODE_SCAN_YIELD_INTERVAL = 256
+const EPISODE_DELETE_BATCH_SIZE = 32
+
 async function writeJsonAtomic(path: string, data: unknown, mode?: number): Promise<void> {
   const tmpPath = join(dirname(path), `.tmp-${randomUUID()}.json`)
   try {
@@ -379,30 +382,95 @@ export class ManagerSessionStore {
     return (await this.reflectionStates()).some(state => state.result?.outcome !== 'completed' || state.confirmation_pending === true)
   }
 
+  private async readRetentionCheckpointId(key: ManagerKey): Promise<string | undefined> {
+    const checkpoint = await retentionPath(this.rootDir, [encodeSegment(key), CHECKPOINT_FILE])
+    if (!checkpoint) return undefined
+    let content: string
+    try {
+      // Keep Windows read handles inside the synchronous checkpoint replacement boundary.
+      content = process.platform === 'win32' ? readFileSync(checkpoint, 'utf8') : await fs.readFile(checkpoint, 'utf8')
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+      throw err
+    }
+    const raw = JSON.parse(content)
+    if (typeof raw.episodeId !== 'string') throw new Error('Invalid Manager retention checkpoint')
+    return raw.episodeId
+  }
+
   /** Only expired diagnostic files; session memory and recovery checkpoints are never candidates. */
   async cleanupEpisodeLogs(cutoff: number, activeIds: ReadonlySet<string>): Promise<number> {
     let removed = 0
     for (const key of await this.listManagerKeys()) {
-      await this.getMutex(key).run(async () => {
-        const directory = await retentionPath(this.rootDir, [encodeSegment(key), EPISODES_DIR])
-        if (!directory) return
-        let checkpointId: string | undefined
-        const checkpoint = await retentionPath(this.rootDir, [encodeSegment(key), CHECKPOINT_FILE])
-        if (checkpoint) {
-          const raw = JSON.parse(await fs.readFile(checkpoint, 'utf8'))
-          if (typeof raw.episodeId !== 'string') throw new Error('Invalid Manager retention checkpoint')
-          checkpointId = raw.episodeId
+      // Phase 1: lock-free scan outside the per-session mutex so concurrent session ops are never starved.
+      const directory = await retentionPath(this.rootDir, [encodeSegment(key), EPISODES_DIR])
+      if (!directory) continue
+      const initialCheckpointId = await this.readRetentionCheckpointId(key)
+      let names: string[]
+      try {
+        names = await fs.readdir(directory)
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue
+        throw err
+      }
+      const candidates: string[] = []
+      let scanned = 0
+      for (const name of names) {
+        if (scanned > 0 && scanned % EPISODE_SCAN_YIELD_INTERVAL === 0) {
+          await new Promise<void>(resolve => setImmediate(resolve))
         }
-        for (const name of await fs.readdir(directory)) {
-          if (!name.endsWith('.jsonl')) continue
-          const id = name.slice(0, -6)
-          if (activeIds.has(id) || id === checkpointId) continue
-          const file = await retentionPath(this.rootDir, [encodeSegment(key), EPISODES_DIR, name])
-          if (!file) continue
-          const stat = await fs.lstat(file)
-          if (stat.isFile() && stat.nlink === 1 && stat.mtimeMs < cutoff) { await fs.unlink(file); removed++ }
+        scanned++
+        if (!name.endsWith('.jsonl')) continue
+        if (/[/\\\0]/.test(name)) throw new Error('Invalid retention path')
+        const id = name.slice(0, -6)
+        if (activeIds.has(id) || id === initialCheckpointId) continue
+        let stat: import('fs').Stats
+        try {
+          stat = await fs.lstat(join(directory, name))
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue
+          throw err
         }
-      })
+        if (stat.isSymbolicLink()) throw new Error('Redirected retention path')
+        if (stat.isFile() && stat.nlink === 1 && stat.mtimeMs < cutoff) {
+          candidates.push(name)
+        }
+      }
+      if (candidates.length === 0) continue
+
+      // Phase 2: bounded-batch deletion under the per-session mutex, re-checking checkpoint/lstat per batch.
+      for (let offset = 0; offset < candidates.length; offset += EPISODE_DELETE_BATCH_SIZE) {
+        if (offset > 0) await new Promise<void>(resolve => setImmediate(resolve))
+        const batch = candidates.slice(offset, offset + EPISODE_DELETE_BATCH_SIZE)
+        const stopped = await this.getMutex(key).run(async () => {
+          const verifiedDir = await retentionPath(this.rootDir, [encodeSegment(key), EPISODES_DIR])
+          if (!verifiedDir) return true
+          const checkpointId = await this.readRetentionCheckpointId(key)
+          for (const name of batch) {
+            const id = name.slice(0, -6)
+            if (activeIds.has(id) || id === checkpointId) continue
+            const file = join(verifiedDir, name)
+            let stat: import('fs').Stats
+            try {
+              stat = await fs.lstat(file)
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue
+              throw err
+            }
+            if (stat.isSymbolicLink()) throw new Error('Redirected retention path')
+            if (stat.isFile() && stat.nlink === 1 && stat.mtimeMs < cutoff) {
+              try {
+                await fs.unlink(file)
+                removed++
+              } catch (err) {
+                if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+              }
+            }
+          }
+          return false
+        })
+        if (stopped) break
+      }
     }
     return removed
   }

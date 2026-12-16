@@ -449,18 +449,37 @@ export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
     return !!capturedAuthorization && !!validateMasterAuthorization && await validateMasterAuthorization(capturedAuthorization)
   }
 
-  const authorizeWorker = async (workerId: string, callContext?: ToolCallContext): Promise<LedgerWorker> => {
-    const found = await harness.findWorker(workerId)
-    if (!found) throw new Error(ACCESS_DENIED)
+  const authorizeLoadedWorker = async (
+    found: { managerKey: ManagerKey; worker: LedgerWorker },
+    callContext?: ToolCallContext,
+  ): Promise<LedgerWorker> => {
+    const workerId = found.worker.worker_id
     if (deps.requestGuard) {
-      const bound = await deps.requestGuard.load(workerId)
+      const bound = typeof deps.requestGuard.loadForWorker === 'function'
+        ? await deps.requestGuard.loadForWorker(found)
+        : await deps.requestGuard.load(workerId)
       const caller = workerRequestCaller(callContext)
-      if (caller) await deps.requestGuard.authorizeControl(workerId, caller, async () => allowed)
-      else if (bound && bound.worker.origin.request?.execution_scope !== 'group' && !await masterAuthorized()) throw new Error('REQUEST_CONTEXT_REQUIRED: 执行器操作缺少当前真实请求来源')
-    } else if (found.worker.origin.request) throw new Error('CAPABILITY_UNKNOWN: Worker request guard unavailable')
+      if (caller) {
+        if (typeof deps.requestGuard.authorizeLoadedControl === 'function') {
+          await deps.requestGuard.authorizeLoadedControl(found, bound, caller, async () => allowed)
+        } else {
+          await deps.requestGuard.authorizeControl(workerId, caller, async () => allowed)
+        }
+      } else if (bound && bound.worker.origin.request?.execution_scope !== 'group' && !await masterAuthorized()) {
+        throw new Error('REQUEST_CONTEXT_REQUIRED: 执行器操作缺少当前真实请求来源')
+      }
+    } else if (found.worker.origin.request) {
+      throw new Error('CAPABILITY_UNKNOWN: Worker request guard unavailable')
+    }
     if (found.worker.manager_key === context().managerKey) return found.worker
     if (!await masterAuthorized()) throw new Error(ACCESS_DENIED)
     return found.worker
+  }
+
+  const authorizeWorker = async (workerId: string, callContext?: ToolCallContext): Promise<LedgerWorker> => {
+    const found = await harness.findWorker(workerId)
+    if (!found) throw new Error(ACCESS_DENIED)
+    return authorizeLoadedWorker(found, callContext)
   }
 
   // --- spawn_worker(异步:发起即返回,任务进展由事件唤醒) ---
@@ -952,11 +971,8 @@ export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
         const all: LedgerWorker[] = []
         for (const worker of candidates) {
           try {
-            if (deps.requestGuard && !workerRequestCaller(callContext)) {
-              const bound = await deps.requestGuard.load(worker.worker_id)
-              if (bound && worker.origin.request?.execution_scope === 'group' && bound.request.delivery.kind === 'origin') { all.push(worker); continue }
-            }
-            await authorizeWorker(worker.worker_id, callContext); all.push(worker)
+            await authorizeLoadedWorker({ managerKey: worker.manager_key, worker }, callContext)
+            all.push(worker)
           }
           catch (error) {
             const reason = error instanceof Error ? error.message : ''
