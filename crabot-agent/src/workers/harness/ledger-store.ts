@@ -50,15 +50,20 @@ export function filenameToManagerKey(filename: string): ManagerKey | undefined {
   }
 }
 
-async function writeJsonAtomic(path: string, data: unknown, privateFile = false): Promise<void> {
+async function writeJsonAtomic(path: string, data: unknown, privateFile = false, confirmPublication = false): Promise<void> {
   const tmpPath = join(dirname(path), `.tmp-${randomUUID()}${FILE_SUFFIX}`)
+  const directory = confirmPublication ? await fs.open(dirname(path), 'r') : undefined
   try {
+    // Detect unsupported directory barriers while the original capacity proof is still in place.
+    await directory?.sync()
     if (privateFile) {
       const handle = await fs.open(tmpPath, 'wx', 0o600)
       try { await handle.writeFile(JSON.stringify(data, null, 2)); await handle.sync() } finally { await handle.close() }
     } else await fs.writeFile(tmpPath, JSON.stringify(data, null, 2), 'utf-8')
     await fs.rename(tmpPath, path)
+    await directory?.sync()
   } catch (error) { await fs.rm(tmpPath, { force: true }).catch(() => undefined); throw error }
+  finally { await directory?.close() }
 }
 
 export function isWorkerRetirable(worker: LedgerWorker | undefined, cutoff: number): worker is LedgerWorker {
@@ -150,6 +155,7 @@ export class LedgerStore {
       const prev = index >= 0 ? ledger.workers[index] : undefined
       const workspaceBefore = prev?.workspace_id
       const statusBefore = prev?.task.status
+      const capacityBefore = prev?.capacity_wait
       const previousRequest = canonicalizeJson(prev?.origin.request ?? null)
       const proposed = mutator(prev)
       const next = proposed?.origin.request ? structuredClone(proposed) : proposed
@@ -188,7 +194,7 @@ export class LedgerStore {
       }
       if (index >= 0) ledger.workers[index] = next
       else ledger.workers.push(next)
-      await this.writeLedgerFile(key, ledger)
+      await this.writeLedgerFile(key, ledger, Boolean(capacityBefore || next.capacity_wait))
       this.workerIndex.set(workerId, key)
       return next
     }))
@@ -388,7 +394,7 @@ export class LedgerStore {
     }
   }
 
-  private async writeLedgerFile(key: ManagerKey, ledger: WorkerLedger): Promise<void> {
+  private async writeLedgerFile(key: ManagerKey, ledger: WorkerLedger, confirmPublication = false): Promise<void> {
     const filePath = this.pathFor(key)
     const aware = this.requestAwareLedgers.has(key) || ledger.workers.some(worker => worker.origin.request !== undefined)
     if (aware && !this.requestAwareLedgers.has(key)) {
@@ -403,7 +409,7 @@ export class LedgerStore {
       }
     }
     const physical: WorkerLedger | RequestAwareWorkerLedgerFile = aware ? { schema_version: 1, ledger } : ledger
-    await writeJsonAtomic(filePath, physical, aware)
+    await writeJsonAtomic(filePath, physical, aware, confirmPublication)
     if (aware) this.requestAwareLedgers.add(key)
   }
 

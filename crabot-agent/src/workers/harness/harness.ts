@@ -8,7 +8,7 @@ import { sha256CanonicalJson, RuntimeRpcError } from 'crabot-shared'
 import { parseVerifyManagedCodexWorkerParams, type VerifyManagedCodexWorkerParams,
   type VerifyManagedCodexWorkerResult } from 'crabot-shared/dist/admin-managed-codex-approval.js'
 import type { ConversationRequestAuthority, RequestOperationFrame } from '../../manager/conversation-request-authority.js'
-import { personalSpawnCapacity } from '../personal-external-client.js'
+import { isPersonalExternalWorkerOpenAtCapacity, personalSpawnCapacity } from '../personal-external-client.js'
 import type { RequestPermissionSource } from '../../manager/request-permission-sources.js'
 import { workerRequestSource, type WorkerRequestGuard } from './request-guard.js'
 import { boundedRequestPermissions } from './request-permissions.js'
@@ -743,6 +743,8 @@ export interface HarnessDeps {
   readonly onNativeActivityCollected?: (handle: IncarnationHandle) => void
   /** 已 detect 过的可用实现。见文件头"onStateChange 接线契约"——底层 Map 引用可在构造后继续填充。 */
   readonly adapters: ReadonlyMap<WorkerImplId, WorkerAdapter>
+  /** The qualified personal executor must use the original direct Core open and the supplied initial delivery. */
+  readonly openPersonalExternalSpawn?: (spec: SpawnSpec, original: Pick<CapacityWait, 'impl' | 'initial'>) => Promise<IncarnationHandle>
   readonly defaultImpl: WorkerImplId
   readonly ledger: LedgerStore
   readonly workspaces: WorkspaceManager
@@ -874,6 +876,9 @@ export interface SpawnWorkerParams {
   /** builtin 实现所需的 LLM 注入(P4 提供) */
   readonly builtin?: SpawnSpec['builtin']
 }
+
+type CapacityWait = NonNullable<LedgerWorker['capacity_wait']>
+type CapacityRetry = { worker: LedgerWorker; proof: CapacityWait; open: NonNullable<HarnessDeps['openPersonalExternalSpawn']> }
 
 function capacityRequestDigest(p: SpawnWorkerParams, frame: RequestOperationFrame, workspace: Workspace,
   impl: 'codex' | 'claude-code', initial: NonNullable<LedgerWorker['capacity_wait']>['initial']): string {
@@ -1032,6 +1037,8 @@ function wrapLedgerForWorkerTaskClosed(deps: HarnessDeps): HarnessDeps {
 }
 
 export class WorkerHarness {
+  // Only a hint for reconstructing original bytes. Losing one cannot grant a dispatch.
+  private readonly capacitySamples = new Map<string, { capturedAt: string; workspace: string; threadFileSha256?: string }>()
   private readonly executionAdmissions = new ExecutionAdmissions()
   private readonly workspaceRelocationStopWorkers = new Set<string>()
   private workspaceRelocationStop?: { fingerprint: string; pending: Promise<{
@@ -1441,18 +1448,25 @@ export class WorkerHarness {
         if (!mutex) { mutex = new AsyncMutex(); this.requestSpawnMutexes.set(workerId, mutex) }
         return mutex.run(() => caller.run(checkSpawn, async frame => {
           const existing = await this.deps.ledger.findWorker(workerId)
+          let retry: CapacityRetry | undefined
           if (existing) {
             const bound = await guard.load(workerId)
             if (!bound || bound.request.request_id !== frame.request.request_id || existing.worker.origin.request?.execution_scope !== caller.executionScope) throw new Error('Request spawn identity conflict')
-            if (!existing.worker.incarnations.some(item => isExecutableIncarnation(item) && item.session_ref)) throw new Error(`REQUEST_SPAWN_RECOVERY_REQUIRED: ${workerId}`)
-            return { status: 'existing' as const, worker: existing.worker }
+            if (existing.worker.incarnations.some(item => isExecutableIncarnation(item) && item.session_ref)) return { status: 'existing' as const, worker: existing.worker }
+            const proof = existing.worker.capacity_wait, open = this.deps.openPersonalExternalSpawn
+            if (!proof || !open || choices.get(frame.current.kind) !== proof.impl) throw new Error(`REQUEST_SPAWN_RECOVERY_REQUIRED: ${workerId}`)
+            retry = { worker: existing.worker, proof, open }
+          } else if (choices.get(frame.current.kind) !== 'builtin' && frame.request.worker_ids.includes(workerId)) {
+            throw new Error(`REQUEST_SPAWN_RECOVERY_REQUIRED: ${workerId}`)
           }
-          const request = await guard.bindSpawn(frame, workerId, caller.executionScope)
+          const request = retry?.worker.origin.request ?? await guard.bindSpawn(frame, workerId, caller.executionScope)
           const principal = await boundedRequestPermissions(frame.ceiling, frame.current)
           const recheckSpawn = () => caller.run(async source => {
             if (source.kind !== frame.current.kind) return denied('PERMISSION_DENIED', '派发来源已变化')
             return checkSpawn(source)
-          }, async () => undefined)
+          }, async latest => {
+            if (retry && !isDeepStrictEqual(latest.current, frame.current)) throw new Error('PERMISSION_DENIED: 原派工权限已变化')
+          })
           const worker = await this.spawnWorkerInternal({ ...p, impl: choices.get(frame.current.kind),
             origin: { ...p.origin, trigger_type: 'message', creator_friend_id: frame.source.sender_friend_id ?? undefined, request },
             report_to: {
@@ -1462,7 +1476,7 @@ export class WorkerHarness {
             },
             ...(requestThreadId ? { thread_id: requestThreadId } : {}),
             target_session: { ...frame.source.message.session, type: 'group' }, principal_permissions: principal,
-          }, workerId, recheckSpawn, (file, write, managed) => caller.run(source => checkFileAccess(source.resolved, file, '/', write, managed), async () => undefined), frame)
+          }, workerId, recheckSpawn, (file, write, managed) => caller.run(source => checkFileAccess(source.resolved, file, '/', write, managed), async () => undefined), frame, retry)
           return { status: 'spawned' as const, worker }
         }))
       })
@@ -1479,7 +1493,7 @@ export class WorkerHarness {
     return this.trackExecutionAdmission(() => this.spawnWorkerAdmitted(...args))
   }
 
-  private async spawnWorkerAdmitted(p: SpawnWorkerParams, workerId: string, beforeProvision?: () => Promise<void>, authorizeFile?: (file: string, write: boolean, managed: ManagedWorkspaceScope) => Promise<void>, frame?: RequestOperationFrame): Promise<LedgerWorker> {
+  private async spawnWorkerAdmitted(p: SpawnWorkerParams, workerId: string, beforeProvision?: () => Promise<void>, authorizeFile?: (file: string, write: boolean, managed: ManagedWorkspaceScope) => Promise<void>, frame?: RequestOperationFrame, retry?: CapacityRetry): Promise<LedgerWorker> {
     this.deps.assertExecutionAdmission?.()
     await this.assertExecutionProtectionReady()
     this.deps.assertExecutionAdmission?.()
@@ -1523,8 +1537,17 @@ export class WorkerHarness {
     // workspace 解析可能失败(InvalidWorkspaceError),放在拿锁/写台账之前——失败时台账
     // 完全不会出现这条 worker,不留半成品。
     let workspace
+    const recoveryRequired = () => new Error(`REQUEST_SPAWN_RECOVERY_REQUIRED: ${workerId}`)
+    const originalSample = retry && this.capacitySamples.get(retry.proof.incarnation_id)
     try {
-      workspace = await this.deps.workspaces.resolve(workerId, p.workspace)
+      if (retry) {
+        const originalRoot = p.workspace ?? originalSample?.workspace
+        if (!originalRoot || !retry.worker.workspace_id || !frame || impl !== retry.proof.impl) throw recoveryRequired()
+        workspace = await this.deps.workspaces.resolveExisting(workerId, originalRoot, retry.worker.workspace_id)
+        if (capacityRequestDigest(p, frame, workspace, impl, retry.proof.initial) !== retry.proof.request_sha256) throw recoveryRequired()
+      } else {
+        workspace = await this.deps.workspaces.resolve(workerId, p.workspace)
+      }
     } catch (error) {
       releaseFence()
       await disposeAdmission()
@@ -1574,6 +1597,17 @@ export class WorkerHarness {
     return this.withLock(workerId, async () => {
       const startedAt = this.deps.now()
       const workspaceGit = (await this.checkWorkspaceGit(workspace.root, p.principal_permissions, undefined, authorize)).current
+      let captureTime = workspaceGit.captured_at
+      let prompt = appendWorkspaceGitObservation(assembledPrompt, workspaceGit)
+      if (retry?.proof.initial) {
+        if (preparedThread?.contextFileSha256?.() !== originalSample?.threadFileSha256) throw recoveryRequired()
+        if (createHash('sha256').update(prompt).digest('hex') !== retry.proof.initial.sha256) {
+          if (!originalSample) throw recoveryRequired()
+          captureTime = originalSample.capturedAt
+          prompt = appendWorkspaceGitObservation(assembledPrompt, { ...workspaceGit, captured_at: captureTime })
+          if (createHash('sha256').update(prompt).digest('hex') !== retry.proof.initial.sha256) throw recoveryRequired()
+        }
+      }
       const gitContext: WorkerWorkspaceGitContext = {
         worker_id: workerId, incarnation_id: incarnationId, workspace_root: workspace.root, baseline: workspaceGit,
       }
@@ -1620,7 +1654,15 @@ export class WorkerHarness {
         ],
         updated_at: startedAt,
       }
-      await this.deps.ledger.upsertWorker(p.managerKey, workerId, () => initial)
+      if (retry && beforeProvision) await beforeProvision()
+      await this.deps.ledger.upsertWorker(p.managerKey, workerId, previous => {
+        if (!retry) return initial
+        if (!previous || !isDeepStrictEqual(previous.capacity_wait, retry.proof) || previous.task.status !== 'queued' || previous.incarnations.length
+          || !isDeepStrictEqual(previous.report_to, initial.report_to) || !isDeepStrictEqual(previous.origin.request, initial.origin.request)) throw recoveryRequired()
+        const { capacity_wait: _consumed, ...original } = previous
+        return { ...original, incarnations: initial.incarnations, updated_at: startedAt }
+      })
+      if (retry) this.capacitySamples.delete(retry.proof.incarnation_id)
 
       let spawnedHandle: IncarnationHandle
       let preparedPrompt: string | undefined
@@ -1668,7 +1710,7 @@ export class WorkerHarness {
         const spec: SpawnSpec = {
           worker_id: workerId,
           incarnation_id: incarnationId,
-          prompt: appendWorkspaceGitObservation(assembledPrompt, workspaceGit),
+          prompt,
           workspace_git: gitContext,
           workspace,
           ...(impl === 'builtin' ? { workspace_instructions: instructions } : {}),
@@ -1686,7 +1728,7 @@ export class WorkerHarness {
           if (beforeProvision) await beforeProvision()
           await this.assertExecutionProtectionReady()
           preparedPrompt = spec.prompt
-          const returnedHandle = await adapter.spawn(spec)
+          const returnedHandle = retry ? await retry.open(spec, { impl: retry.proof.impl, ...(retry.proof.initial ? { initial: retry.proof.initial } : {}) }) : await adapter.spawn(spec)
           if (returnedHandle.incarnation_id !== undefined && returnedHandle.incarnation_id !== incarnationId) {
             throw new Error(`WorkerHarness.spawnWorker: adapter returned mismatched incarnation_id for ${workerId}`)
           }
@@ -1704,7 +1746,8 @@ export class WorkerHarness {
         const now = this.deps.now()
         if (frame && preparedPrompt !== undefined && (impl === 'codex' || impl === 'claude-code')) {
           const refusal = personalSpawnCapacity(err, { worker_id: workerId, incarnation_id: incarnationId, impl })
-          if (refusal && (!refusal.initial || refusal.initial.sha256 === createHash('sha256').update(preparedPrompt).digest('hex'))) {
+          if (refusal && (!retry || isDeepStrictEqual(refusal.initial, retry.proof.initial))
+            && (!refusal.initial || refusal.initial.sha256 === createHash('sha256').update(preparedPrompt).digest('hex'))) {
             const proof = { ...refusal, request_sha256: capacityRequestDigest(p, frame, workspace, impl, refusal.initial) }
             await this.deps.ledger.upsertWorker(p.managerKey, workerId, prev => {
               const attempt = prev?.incarnations[0]
@@ -1714,7 +1757,16 @@ export class WorkerHarness {
               }
               return { ...prev, incarnations: [], capacity_wait: proof, updated_at: now }
             })
+            if (this.capacitySamples.size >= 256) {
+              const oldest = this.capacitySamples.keys().next()
+              if (!oldest.done) this.capacitySamples.delete(oldest.value)
+            }
+            this.capacitySamples.set(incarnationId, { capturedAt: captureTime, workspace: workspace.root,
+              threadFileSha256: preparedThread?.contextFileSha256?.() })
             throw err
+          }
+          if (isPersonalExternalWorkerOpenAtCapacity(err)) {
+            err = new RuntimeRpcError('OUTCOME_UNKNOWN', '无法核实原执行尝试，请从原任务查看状态。')
           }
         }
         const failed = await this.deps.ledger.upsertWorker(p.managerKey, workerId, (prev) => {
