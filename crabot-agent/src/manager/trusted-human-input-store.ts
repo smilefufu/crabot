@@ -190,7 +190,7 @@ export class TrustedHumanInputStore {
       return { version: null, state: { version: 1, inputs: [] }, byId: new Map(), bytes: 0 }
     }
     let state: State
-    try { state = this.validateState(key, JSON.parse(loaded.raw)) }
+    try { state = TrustedHumanInputStore.decodeState(key, JSON.parse(loaded.raw)) }
     catch (error) { this.invalidateCache(key); throw error }
     const byId = new Map(state.inputs.map(input => [input.source_id, input]))
     const entry: CachedInputs = { version: loaded.version ?? version, state, byId, bytes: loaded.bytes }
@@ -198,7 +198,7 @@ export class TrustedHumanInputStore {
     else this.invalidateCache(key)
     return { version: loaded.version, state, byId, bytes: loaded.bytes }
   }
-  private validateState(key: ManagerKey, value: unknown): State {
+  static decodeState(key: ManagerKey, value: unknown): State {
     if (!exact(value, ['version', 'inputs']) || value.version !== 1 || !Array.isArray(value.inputs)) throw new Error('Unsupported trusted human input store')
     const ids = new Set<string>(), messages = new Set<string>()
     let sequence = 0
@@ -216,7 +216,7 @@ export class TrustedHumanInputStore {
     let value: unknown
     try { value = JSON.parse(await fs.readFile(this.file(key), 'utf8')) }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { version: 1, inputs: [] }; throw error }
-    return this.validateState(key, value)
+    return TrustedHumanInputStore.decodeState(key, value)
   }
   private async write(key: ManagerKey, state: State): Promise<void> {
     this.invalidateCache(key)

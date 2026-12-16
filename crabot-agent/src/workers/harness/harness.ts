@@ -205,7 +205,7 @@ import { selectWorkerView, resolveWorkerProjects, type WorkerExecutionFact, type
 import type { ManagerWorkboard } from '../../manager/workboard-store.js'
 import { join, dirname } from 'path'
 import {
-  InputDeliveryStore,
+  InputDeliveryStore, INPUT_DELIVERY_TIMEOUT_MS,
   type InputDeliveryFailure,
   type InputDeliveryFailureCode,
   type SendToWorkerResult,
@@ -237,7 +237,7 @@ import {
  */
 const WAKE_TEXT_MAX_CHARS = 2000
 
-export const INPUT_DELIVERY_TIMEOUT_MS = 120_000
+export { INPUT_DELIVERY_TIMEOUT_MS }
 export const QUERY_ESTABLISHMENT_TIMEOUT_MS = 30_000
 
 const INPUT_DELIVERY_FAILURE_CODES = new Set<InputDeliveryFailureCode>([

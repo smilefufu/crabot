@@ -3,6 +3,7 @@ import { parsePersonalExternalWorkerRequest, parsePersonalExternalWorkerResult }
 import type {
   PersonalExternalWorkerRequest, PersonalExternalWorkerResult, PersonalInputResult, WorkerContractState, WorkerTerminalView,
 } from 'crabot-shared/dist/personal-external-worker.js'
+import { installedWorkerOpen, type InstalledWorkerCarrier, type InstalledWorkerTaskReader } from './user-external-worker-originals.js'
 import type { UserExternalWorkerControl } from './user-external-worker-control.js'
 import type { OriginalWorkerPermissionRead, VerifyPersonalWorkerSource } from './user-external-worker-private-check.js'
 import type { UserExternalWorkerPresence, UserExternalWorkerPresenceOwner } from './user-external-worker-presence.js'
@@ -67,6 +68,13 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
 
   constructor(private readonly presences: UserExternalWorkerPresenceOwner,
     private readonly resolveOpen: (request: Open, signal: AbortSignal) => Promise<PersonalExternalWorkerOrigin>) {}
+
+  static forInstallation(presences: UserExternalWorkerPresenceOwner, selectedDataRoot: () => string, carrier: InstalledWorkerCarrier) {
+    const { PersonalExternalWorkerOriginals } = require('../../crabot-agent/dist/workers/personal-external-originals.js') as {
+      PersonalExternalWorkerOriginals: new (selectedDataRoot: () => string) => InstalledWorkerTaskReader
+    }
+    return new UserExternalWorkerExecutionOwner(presences, installedWorkerOpen(new PersonalExternalWorkerOriginals(selectedDataRoot), carrier))
+  }
 
   async call(owner: object, input: PersonalExternalWorkerRequest, current: () => void, workAllowed: () => void,
     sessionId: string, verifySource?: VerifyPersonalWorkerSource): Promise<PersonalExternalWorkerResult> {

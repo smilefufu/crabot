@@ -54,6 +54,7 @@ export interface InputDeliverySettlement {
   readonly transitioned: boolean
 }
 
+export const INPUT_DELIVERY_TIMEOUT_MS = 120_000
 const FILENAME = 'input-deliveries.json'
 
 export class InputDeliveryStore {

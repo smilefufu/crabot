@@ -1,0 +1,204 @@
+import { randomUUID } from 'node:crypto'
+import { promises as fs } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, beforeEach, expect, it } from 'vitest'
+import type { ResolvedPermissions, ChannelMessage } from '../../src/types.js'
+import { TrustedHumanInputStore } from '../../src/manager/trusted-human-input-store.js'
+import { ConversationRequestStore } from '../../src/manager/conversation-request-store.js'
+import { LedgerStore, managerKeyToFilename } from '../../src/workers/harness/ledger-store.js'
+import { WorkerContextStore } from '../../src/workers/harness/context-store.js'
+import { WorkspaceManager } from '../../src/workers/harness/workspace-manager.js'
+import { InputDeliveryStore, INPUT_DELIVERY_TIMEOUT_MS } from '../../src/workers/harness/input-delivery-store.js'
+import { installedWorkerOpen } from '../../../crabot-core/src/user-external-worker-originals.js'
+import { PersonalExternalWorkerOriginals } from '../../src/workers/personal-external-originals.js'
+
+const key = 'qa::group'
+const worker = 'w-request-' + 'a'.repeat(64)
+const at = new Date().toISOString()
+const permissions: ResolvedPermissions = {
+  tool_access: { memory: false, messaging: false, task: false, mcp_skill: false, file_io: true, browser: false, shell: true, remote_exec: false, desktop: false },
+  cli_access: { provider: 'none', agent: 'none', mcp: 'none', skill: 'none', schedule: 'none', channel: 'none', friend: 'none', permission: 'none', config: 'none', undo: 'none' },
+  storage: { scope: 'all', access: 'readwrite' }, memory_scopes: [],
+}
+let root: string, data: string, instance: string, workspaceRoot: string, ledgerFile: string, sourceFile: string
+let originals: PersonalExternalWorkerOriginals, active: boolean
+const signal = new AbortController().signal
+beforeEach(async () => {
+  root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'original-personal-task-')))
+  data = path.join(root, 'data'); await fs.mkdir(data, { mode: 0o700 })
+  const agent = path.join(data, 'agent'), managers = path.join(agent, 'managers'), workers = path.join(agent, 'workers')
+  const workspaces = new WorkspaceManager(path.join(data, 'workspaces'), data), work = await workspaces.resolve(worker)
+  const captured = new TrustedHumanInputStore(managers, { now: () => at, resolveSender: async () => null })
+  const requests = new ConversationRequestStore(managers, captured, {
+now: () => at, resolveSources: async () => ({
+      group: { kind: 'group', subject_id: key, is_master: false, resolved: permissions }, friend: null,
+    })
+})
+  const input: ChannelMessage = {
+platform_message_id: 'original-message', session: { channel_id: 'qa', session_id: 'group', type: 'group' },
+    sender: { platform_user_id: 'original-person', platform_display_name: 'Fixture' }, content: { type: 'text', text: 'Synthetic request' },
+    features: { is_mention_crab: true }, platform_timestamp: at
+}
+  const received = await captured.capture(key, [input])
+  const request = await requests.forInputs(key, received).create({ source_id: received[0].source_id, delivery: 'origin' })
+  await requests.attachWorker(key, request.request_id, worker)
+  const binding = { schema_version: 1 as const, request_id: request.request_id, source_sha256: request.source_sha256, execution_scope: 'group' as const }
+  instance = randomUUID()
+  await new LedgerStore(path.join(agent, 'worker-ledgers')).upsertWorker(key, worker, () => ({
+    worker_id: worker, workspace_id: work.workspace_id, manager_key: key, task: { id: worker, title: 'Synthetic', status: 'queued', created_at: at },
+    origin: { trigger_type: 'message', request: binding }, report_to: { channel_id: 'qa', session_id: 'group' }, updated_at: at,
+    incarnations: [{
+impl: 'codex', seq: 1, incarnation_id: instance, state: 'running', session_ref: '', workspace: work.root, started_at: at,
+      workspace_instructions: { source: 'absent', captured_at: at }
+}],
+  }))
+  await new WorkerContextStore(workers).write(worker, {
+schema_version: 2, manager_key: key, request: binding,
+    target_session: input.session, principal_permissions: permissions
+})
+  ledgerFile = path.join(agent, 'worker-ledgers', managerKeyToFilename(key))
+  sourceFile = path.join(managers, encodeURIComponent(key), 'request-sources.json')
+  workspaceRoot = work.root; active = true
+  originals = new PersonalExternalWorkerOriginals(() => { if (!active) throw Error('selection revoked'); return data })
+})
+afterEach(async () => { await fs.rm(root, { recursive: true, force: true }) })
+
+async function versions(dir: string): Promise<string[]> {
+  const entries = await fs.readdir(dir, { withFileTypes: true }), result: string[] = []
+  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+    const file = path.join(dir, entry.name), stat = await fs.lstat(file, { bigint: true })
+    result.push([file, stat.ino, stat.mode, stat.mtimeNs, stat.ctimeNs].join(':'))
+    if (entry.isDirectory()) result.push(...await versions(file))
+  }
+  return result
+}
+it('reads the original request, source, Manager, current incarnation and registered workspace without modifying any original', async () => {
+  const before = await versions(data)
+  const selected = await originals.task(worker, instance, 'codex', signal)
+  expect(selected).toMatchObject({
+source: { channel_id: 'qa', platform_user_id: 'original-person', platform_message_id: 'original-message' },
+    permissionSources: { group: { kind: 'group', subject_id: key }, friend: null }, scope: 'group', manager: key, workspace: { root: workspaceRoot, workspace_id: 'default' },
+    reportTo: { channel_id: 'qa', session_id: 'group' }, principal: permissions, phase: 'opening'
+})
+  expect(await versions(data)).toEqual(before)
+})
+it.each(['lost', 'changed-identity', 'link', 'another-account', 'another-impl', 'replaced-root', 'revoked', 'traversal', 'unknown-workspace', 'crashed', 'exited'] as const)(
+  'rejects %s without repairing, migrating or consuming an original', async mode => {
+    let id = worker, impl: 'claude-code' | 'codex' = 'codex'
+    if (mode === 'lost') await fs.unlink(sourceFile)
+    if (mode === 'link') { await fs.rename(sourceFile, sourceFile + '.original'); await fs.symlink(sourceFile + '.original', sourceFile) }
+    if (mode === 'changed-identity') {
+      const saved = JSON.parse(await fs.readFile(sourceFile, 'utf8'))
+      saved.inputs[0].message.sender.platform_user_id = 'replacement'
+      await fs.writeFile(sourceFile, JSON.stringify(saved))
+    }
+    if (mode === 'crashed' || mode === 'exited') {
+      const file = JSON.parse(await fs.readFile(ledgerFile, 'utf8')), record = file.ledger.workers[0]
+      record.task.status = 'halted'
+      record.task.halt = { halt_reason: mode === 'crashed' ? 'crashed' : 'turn_end', halted_at: at }
+      Object.assign(record.incarnations[0], { session_ref: 'known-session', state: mode === 'crashed' ? 'idle' : 'exited' })
+      await fs.writeFile(ledgerFile, JSON.stringify(file))
+    }
+    if (mode === 'another-account' || mode === 'unknown-workspace') {
+      const file = JSON.parse(await fs.readFile(ledgerFile, 'utf8'))
+      if (mode === 'another-account') file.ledger.workers[0].report_to.session_id = 'another'
+      else file.ledger.workers[0].workspace_id = randomUUID()
+      await fs.writeFile(ledgerFile, JSON.stringify(file))
+    }
+    if (mode === 'replaced-root') {
+      await fs.rename(data, data + '.original')
+      await fs.cp(data + '.original', data, { recursive: true })
+    }
+    if (mode === 'revoked') active = false
+    if (mode === 'traversal') id = '../' + worker
+    if (mode === 'another-impl') impl = 'claude-code'
+    const before = await versions(root)
+    await expect(originals.task(id, instance, impl, signal)).rejects.toMatchObject({ code: 'FORBIDDEN' })
+    expect(await versions(root)).toEqual(before)
+  })
+
+
+it('binds the original registered task to the private challenge, first delivery and subsequent input without writing a receipt', async () => {
+  const firstId = randomUUID(), followupId = randomUUID(), deadline = Date.parse(at) + INPUT_DELIVERY_TIMEOUT_MS
+  const writers: string[] = []
+  const request = {
+    operation: 'open' as const, worker_id: worker, incarnation_id: instance, impl: 'codex' as const,
+    source: { kind: 'spawn' as const }, initial: { kind: 'delivery' as const, delivery_id: firstId, text: 'original' }
+  }
+  const open = installedWorkerOpen(originals, async (_request, workspace) => {
+    expect(workspace.root).toBe(workspaceRoot)
+    return {
+      verify: async () => { }, claimOpen: async () => { writers.push('claim-open') }, claimInput: async id => { writers.push(id) },
+      launch: async () => ({
+        session_ref: 'original-tool-session', inputIfOrdinary: async () => ({ disposition: 'accepted' as const, control_state: 'waiting_text' as const }),
+        observe: async () => { throw Error('unused') }, interrupt: async () => { }, close: async () => { }
+      }),
+    }
+  })
+  const origin = await open(request, signal)
+  const first = await origin.permissionRead(request, signal)
+  if (!('sources' in first)) throw Error('expected original sources')
+  const original = await originals.task(worker, instance, 'codex', signal)
+  const permission = first.sources.match({ target: 1, source: 'crabot-agent', method: 'resolve_request_permission_source', params: { kind: 'group', source: original.source } })!
+  expect(permission.params).toEqual({ kind: 'group', source: original.source })
+  expect(permission.permits({ source: original.permissionSources.group })).toBe(true)
+  expect(permission.permits({ source: { ...original.permissionSources.group, resolved: { ...permissions, tool_access: { ...permissions.tool_access, shell: false } } } })).toBe(false)
+  expect(first.deadlineAt).toBe(deadline)
+  const store = new InputDeliveryStore(path.join(data, 'agent', 'workers'))
+  const publish = (id: string, deadlineAt: number, text: string) => store.create({
+    delivery_id: id, worker_id: worker, manager_key: key, raw: false,
+    text_preview: text, created_at: at, updated_at: at, deadline_at: new Date(deadlineAt).toISOString(), state: 'pending', phase: 'attempting', manager_notification: { status: 'not_required' }
+  })
+  const before = await versions(data)
+  await expect(origin.claimOpen(signal)).rejects.toMatchObject({ code: 'FORBIDDEN' })
+  expect(await versions(data)).toEqual(before)
+  expect(writers).toEqual([])
+  await publish(firstId, deadline, request.initial.text)
+  await expect(open(request, signal)).rejects.toMatchObject({ code: 'FORBIDDEN' })
+  await origin.claimOpen(signal)
+  await origin.launch({ presence_id: randomUUID(), worker_id: worker, incarnation_id: instance, impl: 'codex', phase: 'dispatching' }, async () => { }, signal)
+  const ledger = new LedgerStore(path.join(data, 'agent', 'worker-ledgers'))
+  await ledger.upsertWorker(key, worker, current => {
+    const record = current!
+    const initial = record.incarnations[0]
+    if (initial.impl === 'legacy') throw Error('invalid fixture')
+    return {
+...record, task: { ...record.task, status: 'halted', halt: { halt_reason: 'turn_end', halted_at: at } },
+      incarnations: [{ ...initial, state: 'idle', session_ref: 'original-tool-session', stop_evidence: { halt: { halt_reason: 'turn_end', halted_at: at }, background: [] } }]
+}
+  })
+  const input = { operation: 'input' as const, session_id: randomUUID(), delivery_id: followupId, text: 'original followup' }
+  await expect(origin.permissionRead(input, signal)).rejects.toMatchObject({ code: 'FORBIDDEN' })
+  await publish(followupId, deadline - 100, input.text)
+  await expect(origin.permissionRead({ ...input, text: 'other input' }, signal)).rejects.toMatchObject({ code: 'FORBIDDEN' })
+  const stable = await versions(data)
+  expect((await origin.permissionRead(input, signal)).deadlineAt).toBe(deadline - 100)
+  await origin.claimInput(followupId, input.text, signal)
+  await expect(origin.claimInput(followupId, input.text, signal)).rejects.toMatchObject({ code: 'FORBIDDEN' })
+  expect(await versions(data)).toEqual(stable)
+  expect(writers).toEqual(['claim-open', followupId])
+  await store.settleDelivered(worker, followupId, at)
+  await expect(origin.permissionRead(input, signal)).rejects.toMatchObject({ code: 'FORBIDDEN' })
+  await expect(origin.permissionRead({ ...input, delivery_id: firstId }, signal)).rejects.toMatchObject({ code: 'FORBIDDEN' })
+  await expect(open({ ...request, source: { kind: 'resume', parent_incarnation_id: randomUUID() } }, signal)).rejects.toMatchObject({ code: 'FORBIDDEN' })
+})
+
+it.each(['working-directory', 'original-task'] as const)('detects replacement of the bound %s after authorization', async change => {
+  const request = {
+    operation: 'open' as const, worker_id: worker, incarnation_id: instance, impl: 'codex' as const,
+    source: { kind: 'spawn' as const }, initial: { kind: 'delivery' as const, delivery_id: randomUUID(), text: 'initial' }
+  }
+  const origin = await installedWorkerOpen(originals, async () => ({
+    verify: async () => { }, claimOpen: async () => { }, claimInput: async () => { }, launch: async () => { throw Error('no launch') },
+  }))(request, signal)
+  if (change === 'working-directory') {
+    await fs.rename(workspaceRoot, workspaceRoot + '.original')
+    await fs.mkdir(workspaceRoot, { mode: 0o700 })
+  } else {
+    const original = JSON.parse(await fs.readFile(ledgerFile, 'utf8'))
+    original.ledger.workers[0].task.title = 'Another task with the same ID'
+    await fs.writeFile(ledgerFile, JSON.stringify(original))
+  }
+  await expect(origin.verify(signal)).rejects.toMatchObject({ code: 'FORBIDDEN' })
+})

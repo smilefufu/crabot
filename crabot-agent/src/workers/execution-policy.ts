@@ -39,6 +39,11 @@ export function executionAdmission(impl: WorkerImplId, principal?: ResolvedPermi
   try { assertHostExecutionAllowed() } catch {
     return { status: 'blocked', reasons: ['该执行器的宿主运行条件未通过保护检查'] }
   }
+  return externalWorkerPrincipalAdmission(principal, platform)
+}
+
+/** Business permission for a native CLI. Platform and process ownership are verified independently. */
+export function externalWorkerPrincipalAdmission(principal: ResolvedPermissions, platform = process.platform): { status: 'allowed' | 'blocked'; reasons: string[] } {
   if (!isStoragePermission(principal.storage)) return { status: 'blocked', reasons: ['目录范围格式无法核验'] }
   const reasons: string[] = []
   if (!principal.tool_access.file_io || !principal.tool_access.shell) reasons.push('原生 CLI 需要 file_io 与 shell 授权')

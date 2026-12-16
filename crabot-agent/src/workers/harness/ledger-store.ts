@@ -376,6 +376,11 @@ export class LedgerStore {
 
   /** Pure validation for the fixed offline job; never initializes a store or runs read-time writes. */
   static parseWorkspaceRelocationLedger(key: ManagerKey, raw: string) {
+    return LedgerStore.parseCurrentLedger(key, raw)
+  }
+
+  /** Read the current on-disk format without migrating records or updating an index. */
+  static parseCurrentLedger(key: ManagerKey, raw: string) {
     if (!isManagerKey(key)) throw new Error('[LedgerStore] invalid workspace relocation Manager')
     const decoded = new LedgerStore('').decodeLedgerFile(key, raw, true)
     if (decoded.archivedAmbiguousLegacy) throw new Error('[LedgerStore] workspace relocation ledger still requires format migration')
