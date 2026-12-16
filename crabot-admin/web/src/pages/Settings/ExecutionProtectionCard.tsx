@@ -86,7 +86,7 @@ const userRepairs: Record<Exclude<ExecutionControlReasonCode, 'BACKEND_UNAVAILAB
 function reasonTitle(code: ExecutionControlReasonCode, platform?: keyof typeof userPlatform): string {
   if (platform && code === 'BACKEND_UNAVAILABLE') return '本机沙盒暂不可用'
   if (platform === 'darwin' && code === 'STORAGE_UNAVAILABLE') return '任务文件或原运行记录暂时无法核实'
-  if (platform === 'darwin' && code === 'RESOURCE_UNVERIFIED') return '受管任务的资源用量待核验'
+  if (platform === 'darwin' && code === 'RESOURCE_UNVERIFIED') return '这台 Mac 的任务资源保护待核验'
   return repairs[code].title
 }
 
@@ -97,8 +97,8 @@ function userRepair(code: ExecutionControlReasonCode, platform: keyof typeof use
   if (platform === 'darwin') {
     if (code === 'PROFILE_UNQUALIFIED') return '本次启动未能确认这份 Crabot 可以在此 Mac 上运行沙盒。请在苹果菜单的「关于本机」查看 macOS 版本和芯片或处理器型号。原生沙盒需要 macOS 15 或更高版本。若系统已满足要求，请将这些信息和脱敏诊断交给管理员核对安装包。'
     if (code === 'STORAGE_UNAVAILABLE') return '请保留原任务文件和运行记录，检查数据目录的读写权限和可用磁盘空间。修复后重新启动 Crabot，再点「重新核验」。仍有问题时，请复制脱敏诊断交给管理员。'
-    if (code === 'RESOURCE_UNVERIFIED') return '请正常退出并重新启动 Crabot，再点「重新核验」。若仍无法核实受管任务的用量，请保留任务文件，将脱敏诊断交给管理员。'
-    if (code === 'PRIOR_RUNTIME_UNSETTLED') return '还无法确认上一次的沙盒已安全退出。请保留任务文件，等原任务结束后正常退出并重新启动 Crabot。若仍失败，请复制脱敏诊断交给管理员。'
+    if (code === 'RESOURCE_UNVERIFIED') return '点「重新核验」查看当前状态。若仍未通过，请复制脱敏诊断，并从苹果菜单的「关于本机」记下 macOS 版本和芯片型号，交给管理员核对当前安装包是否已验证支持这台 Mac 的资源保护。'
+    if (code === 'PRIOR_RUNTIME_UNSETTLED') return 'Crabot 会自动核对上次任务是否已退出，核实前保留它占用的额度。请保留原任务文件，稍后点「重新核验」。若一直没有变化，请复制脱敏诊断给管理员。'
   }
   if (platform === 'win32') {
     if (code === 'OWNER_UNVERIFIED') return '请用安装 Crabot 的账号登录 Windows。桌面版请完整退出 Crabot，再从「开始」菜单以普通权限打开。命令行版请在普通终端执行 crabot stop，停止成功后执行 crabot start。回到管理后台点「重新核验」。若仍看到这条提示，请在「诊断详情」中点「复制脱敏诊断」，让管理员核对安装账号能否以标准用户身份运行 Crabot。'

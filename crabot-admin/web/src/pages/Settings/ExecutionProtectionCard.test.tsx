@@ -263,8 +263,8 @@ it('keeps work blocked and gives a next step when the Windows launch identity st
 it.each([
   ['STORAGE_UNAVAILABLE', '任务文件或原运行记录暂时无法核实', /保留原.*数据目录.*磁盘空间.*重新启动 Crabot/],
   ['BACKEND_UNAVAILABLE', '本机沙盒暂不可用', /macOS 15.*完整安装包.*重新启动 Crabot/],
-  ['RESOURCE_UNVERIFIED', '受管任务的资源用量待核验', /重新启动 Crabot.*重新核验.*脱敏诊断/],
-  ['PRIOR_RUNTIME_UNSETTLED', '本实例的上次工作仍待核对', /上一次的沙盒.*退出.*保留.*重新启动 Crabot/],
+  ['RESOURCE_UNVERIFIED', '这台 Mac 的任务资源保护待核验', /重新核验.*脱敏诊断.*macOS 版本.*芯片.*已验证/],
+  ['PRIOR_RUNTIME_UNSETTLED', '本实例的上次工作仍待核对', /自动核对.*已退出.*额度.*保留原任务文件.*重新核验/],
 ] as const)('guides Mac recovery for %s without starting recovery from a status read', async (code, title, hint) => {
   request.mockResolvedValue({ ...status, deployment_mode: 'user', reason_codes: [code],
     user_sandbox: { platform: 'darwin', desired_policy: 'enabled', running_policy: 'enabled', settings_revision: 1, owner_verification: 'available' },
@@ -272,6 +272,9 @@ it.each([
   render(<ExecutionProtectionCard />)
   expect(await screen.findByText(title)).toBeVisible()
   expect(screen.getByText(hint, { selector: 'p' })).toBeVisible()
+  if (code === 'PRIOR_RUNTIME_UNSETTLED') {
+    expect(screen.getByText(hint, { selector: 'p' })).not.toHaveTextContent(/重启|重新启动/)
+  }
   expect(screen.queryByText('执行账本暂不可用')).toBeNull()
   expect(screen.queryByText(/虚拟机|虚拟化|原沙盒磁盘/)).toBeNull()
   fireEvent.click(screen.getByText('诊断详情'))
