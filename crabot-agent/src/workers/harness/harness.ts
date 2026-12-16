@@ -724,7 +724,7 @@ export class ImplAlreadyUsedError extends Error {
 }
 
 export interface HarnessDeps {
-  readonly personalExternalWorker?: PersonalExternalWorkerTransport
+  getPersonalExternalWorker?(): PersonalExternalWorkerTransport | undefined
   readonly resolvePermissions?: (worker: LedgerWorker, context: WorkerContext) => Promise<ResolvedPermissions | null>
   readonly requestGuard?: () => WorkerRequestGuard
   /**
@@ -1465,7 +1465,7 @@ export class WorkerHarness {
             if (!bound || bound.request.request_id !== frame.request.request_id || existing.worker.origin.request?.execution_scope !== caller.executionScope) throw new Error('Request spawn identity conflict')
             if (existing.worker.incarnations.some(item => isExecutableIncarnation(item) && item.session_ref)) return { status: 'existing' as const, worker: existing.worker }
             const proof = existing.worker.capacity_wait
-            if (!proof || (!this.deps.personalExternalWorker && !this.deps.openPersonalExternalSpawn) || choices.get(frame.current.kind) !== proof.impl) throw new Error(`REQUEST_SPAWN_RECOVERY_REQUIRED: ${workerId}`)
+            if (!proof || (!this.deps.getPersonalExternalWorker?.() && !this.deps.openPersonalExternalSpawn) || choices.get(frame.current.kind) !== proof.impl) throw new Error(`REQUEST_SPAWN_RECOVERY_REQUIRED: ${workerId}`)
             retry = { worker: existing.worker, proof }
           } else if (choices.get(frame.current.kind) !== 'builtin' && frame.request.worker_ids.includes(workerId)) {
             throw new Error(`REQUEST_SPAWN_RECOVERY_REQUIRED: ${workerId}`)
@@ -1476,7 +1476,7 @@ export class WorkerHarness {
             if (source.kind !== frame.current.kind) return denied('PERMISSION_DENIED', '派发来源已变化')
             return checkSpawn(source)
           }, async latest => {
-            if ((retry || (choices.get(frame.current.kind) !== 'builtin' && this.deps.personalExternalWorker))
+            if ((retry || (choices.get(frame.current.kind) !== 'builtin' && this.deps.getPersonalExternalWorker?.()))
               && !isDeepStrictEqual(latest.current, frame.current)) throw new Error('PERMISSION_DENIED: 原派工权限已变化')
           })
           const worker = await this.spawnWorkerInternal({ ...p, impl: choices.get(frame.current.kind),
@@ -1518,7 +1518,7 @@ export class WorkerHarness {
       ? this.deps.selectWorkerImpl(p.impl, undefined, p.principal_permissions)
       : (p.impl ?? this.deps.defaultImpl)
     this.deps.assertExecutionPolicy?.(impl, p.principal_permissions, true)
-    const personal = impl === 'codex' || impl === 'claude-code' ? this.deps.personalExternalWorker : undefined
+    const personal = impl === 'codex' || impl === 'claude-code' ? this.deps.getPersonalExternalWorker?.() : undefined
     if (personal && (!frame || !beforeProvision)) throw new RuntimeRpcError('FORBIDDEN', '本次外部派工缺少可核实的原来源。')
     // 选择器未注入的旧测试路径保留显式 gate。
     if (!this.deps.selectWorkerImpl && p.impl !== undefined) await this.deps.assertWorkerImplReady?.(p.impl)
@@ -1755,7 +1755,11 @@ export class WorkerHarness {
             const session = await openPersonalExternalSpawn(personal, this.personalSources, this.inputDeliveryStore, {
               spec, impl, frame, worker: initial, guard, now: this.deps.now,
               deadline: Date.parse(startedAt) + INPUT_DELIVERY_TIMEOUT_MS, originalDelivery: retry?.proof.initial?.delivery_id,
-              recheck: async () => { await beforeProvision(); await this.assertExecutionProtectionReady() },
+              recheck: async () => {
+                await beforeProvision()
+                await this.assertExecutionProtectionReady()
+                if (this.deps.getPersonalExternalWorker?.() !== personal) throw new RuntimeRpcError('FORBIDDEN', '原个人安装已不能核实。')
+              },
             })
             this.personalSessions.set(incarnationId, session)
             returnedHandle = session.handle
@@ -7022,7 +7026,11 @@ export class WorkerHarness {
     const session = handle.incarnation_id && this.personalSessions.get(handle.incarnation_id)
     // Keep the original adapter's exact native-handle cleanup for legacy and system installations.
     const restricted = !session && !!externalExecutionRestriction(handle.impl)
-    const transport = handle.impl === 'builtin' || restricted ? undefined : this.deps.personalExternalWorker
+    let transport: PersonalExternalWorkerTransport | undefined
+    if (handle.impl !== 'builtin' && !restricted) {
+      try { transport = this.deps.getPersonalExternalWorker?.() }
+      catch { throw new RuntimeRpcError('OUTCOME_UNKNOWN', '原个人安装已不能核实，Worker 的退出尚未确认。') }
+    }
     if (!session && !transport) {
       await (adapter.stop?.bind(adapter) ?? adapter.kill.bind(adapter))(handle)
       return

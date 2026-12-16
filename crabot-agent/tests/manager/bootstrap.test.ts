@@ -10,6 +10,7 @@
  * ④ `reconcileManagerStack` 对空台账快速返回空三桶。
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import * as executionProtection from '../../src/engine/execution-protection.js'
 import { promises as fs } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -192,6 +193,27 @@ describe('manager bootstrap（P5 Task 1）', () => {
       ...overrides,
     }
   }
+
+  it.each(['unavailable on startup', 'withdrawn after startup'])(
+    'reads personal selection only when an external Worker needs it: %s', async phase => {
+      vi.spyOn(executionProtection, 'requiresManagedSystemExecution').mockReturnValue(false)
+      const unavailable = () => { throw new Error('fixture original installation no longer selected') }
+      const selected = vi.spyOn(executionProtection, 'installedPersonalExecutionPlatform')
+        .mockImplementation(phase === 'unavailable on startup' ? unavailable : () => 'win32')
+      const stack = buildManagerStack(makeDeps({ onWorkerTaskClosed: vi.fn() }))
+      try {
+        expect(selected).not.toHaveBeenCalled()
+        selected.mockImplementation(unavailable)
+        const host = vi.spyOn(stack.adapters.get('codex')!, 'provision')
+        const principal = await makePrincipalResolver().resolvePermissions({ channelId:'wechat', sessionId:'sess-boot', sessionType:'private' })
+        await expect(stack.harness.spawnWorker({ managerKey:'wechat::sess-boot', title:'test', prompt:'test', impl:'codex',
+          origin:{trigger_type:'message'}, report_to:{channel_id:'wechat',session_id:'sess-boot'}, principal_permissions:principal! }))
+          .rejects.toThrow('original installation no longer selected')
+        expect(selected).toHaveBeenCalledTimes(1)
+        expect(host).not.toHaveBeenCalled()
+        expect(await stack.ledger.listAllWorkers()).toEqual([])
+      } finally { await stack.dispose() }
+    })
 
   it('keeps the group Memory fallback when refreshing an unchanged Worker authority', async () => {
     const permissions = (await makePrincipalResolver().resolvePermissions({ channelId: 'wechat', sessionId: 'sess-boot', sessionType: 'group' }))!

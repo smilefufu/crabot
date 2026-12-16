@@ -55,7 +55,7 @@ describe('request spawn binds before any carrier side effect', () => {
   })
   afterEach(async () => { vi.restoreAllMocks(); await fs.rm(root, { recursive: true, force: true }) })
 
-  it.each(['accepted', 'pending_in_ui', 'not_pasted', 'lost', 'revoked', 'full', 'false-full', 'expired', 'record-failed'] as const)(
+  it.each(['accepted', 'pending_in_ui', 'not_pasted', 'lost', 'revoked', 'selection-revoked', 'close-unselected', 'full', 'false-full', 'expired', 'record-failed'] as const)(
     'binds private first input to the real request, current authority and one original receipt: %s', async outcome => {
       const deps = (harness as any).deps
       deps.now = () => new Date(Date.now()).toISOString()
@@ -92,6 +92,7 @@ describe('request spawn binds before any carrier side effect', () => {
         await harness.verifyPersonalExternalSource(check)
         expect(await receipts.list(open.worker_id)).toEqual([])
         if (outcome === 'revoked') friend = null
+        if (outcome === 'selection-revoked') deps.getPersonalExternalWorker = () => undefined
         await harness.verifyPersonalExternalSource({...check, action:'claim', challenge_id:randomUUID()})
         const [receipt] = await receipts.list(open.worker_id)
         expect(receipt).toMatchObject({delivery_id: (open.initial as {delivery_id:string}).delivery_id, manager_key:key,
@@ -102,14 +103,15 @@ describe('request spawn binds before any carrier side effect', () => {
         actionCounts.push('native')
         if (outcome === 'lost') throw new RpcCallError('SERVICE_UNAVAILABLE','reply lost')
         if (outcome === 'false-full') throw new RpcCallError('CAPACITY_WAIT','invalid after claim')
-        const disposition = outcome === 'full' || outcome === 'record-failed' ? 'accepted' : outcome
+        const disposition = outcome === 'full' || outcome === 'record-failed' || outcome === 'close-unselected' ? 'accepted' : outcome
         return {session_id:nativeSession,session_ref:'original-native-reference',initial_input:{
           control_state:disposition==='accepted'?'running':'waiting_action', disposition}}
       })
-      deps.personalExternalWorker = {permission: permissions, call: (request:PersonalExternalWorkerRequest,deadline:number) => {
+      const transport = {permission: permissions, call: (request:PersonalExternalWorkerRequest,deadline:number) => {
         if (request.operation === 'open') deadlines.push(deadline)
         return callPersonalExternalWorker({callModuleManagerSensitive:wire as any},'test-original',request,deadline)
       }}
+      deps.getPersonalExternalWorker = () => transport
       if (outcome === 'record-failed') vi.spyOn(InputDeliveryStore.prototype, 'settleDelivered').mockRejectedValueOnce(Error('receipt could not be saved'))
       if (outcome === 'full' || outcome === 'expired') {
         await expect(harness.spawnRequestWorker(p,caller)).rejects.toMatchObject({code:'CAPACITY_WAIT'})
@@ -132,7 +134,7 @@ describe('request spawn binds before any carrier side effect', () => {
       const operation = harness.spawnRequestWorker(p,caller)
       const uncertain = outcome === 'lost' || outcome === 'false-full' || outcome === 'record-failed'
       if (uncertain) await expect(operation).rejects.toMatchObject({code:'OUTCOME_UNKNOWN'})
-      else if (outcome === 'revoked') await expect(operation).rejects.toThrow()
+      else if (outcome === 'revoked' || outcome === 'selection-revoked') await expect(operation).rejects.toThrow()
       else expect((await operation).worker.incarnations[0].session_ref).toBe('original-native-reference')
       expect(opens).toHaveLength(outcome === 'full' ? 2 : 1)
       if (outcome === 'full') {
@@ -146,8 +148,8 @@ describe('request spawn binds before any carrier side effect', () => {
       const [original] = await ledger.listAllWorkers()
       expect(original.worker.capacity_wait).toBeUndefined()
       const stored = await receipts.list(original.worker.worker_id)
-      expect(actionCounts).toHaveLength(outcome==='revoked'?0:1)
-      if (outcome === 'revoked') expect(stored).toEqual([])
+      expect(actionCounts).toHaveLength(outcome==='revoked' || outcome==='selection-revoked'?0:1)
+      if (outcome === 'revoked' || outcome === 'selection-revoked') expect(stored).toEqual([])
       else if (outcome==='pending_in_ui') expect(stored).toMatchObject([{state:'pending',phase:'pending_in_ui'}])
       else if (outcome==='not_pasted') expect(stored).toMatchObject([{state:'failed',failure:{certainty:'not_delivered'}}])
       else if (uncertain) expect(stored).toMatchObject([{state:'failed',failure:{certainty:'unknown'}}])
@@ -156,13 +158,14 @@ describe('request spawn binds before any carrier side effect', () => {
         expect(original.worker.incarnations[0].ended_reason).toBeUndefined()
         await expect(harness.spawnRequestWorker(p,caller)).rejects.toThrow('REQUEST_SPAWN_RECOVERY_REQUIRED')
       }
-      if (outcome==='accepted'||outcome==='full') {
+      if (outcome==='accepted'||outcome==='full'||outcome==='close-unselected') {
+        if (outcome === 'close-unselected') deps.getPersonalExternalWorker = () => { throw new Error('original installation no longer selected') }
         const stopped = await harness.requestWorkerStop(original.worker.worker_id)
         expect(stopped.status).toBe(outcome==='accepted'?'succeeded':'unknown')
         const task = (await ledger.findWorker(original.worker.worker_id))!.worker.task
-        if (outcome === 'full') expect(task).toMatchObject({status:'halted', halt:{halt_reason:'unknown',stop_unverified:true}})
+        if (outcome !== 'accepted') expect(task).toMatchObject({status:'halted', halt:{halt_reason:'unknown',stop_unverified:true}})
         else expect(task.status).toBe('closed')
-        expect(closeCalls).toBe(1)
+        expect(closeCalls).toBe(outcome === 'close-unselected' ? 0 : 1)
         expect(hostStop).not.toHaveBeenCalled()
       }
     })

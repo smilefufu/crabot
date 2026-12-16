@@ -522,7 +522,7 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
     },
   }
   const harnessDeps: HarnessDeps = {
-    get personalExternalWorker() {
+    getPersonalExternalWorker() {
       if (requiresManagedSystemExecution()) return undefined
       return installedPersonalExecutionPlatform() ? personalExternalWorker : undefined
     },
