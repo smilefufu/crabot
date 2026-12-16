@@ -217,15 +217,23 @@ it.each([
   expect(request).toHaveBeenCalledOnce()
 })
 
-it.each([false, true])('explains what a Windows profile recheck can verify with a second failure %s', async extraReason => {
-  request.mockResolvedValue({ ...status, deployment_mode: 'user',
-    reason_codes: extraReason ? ['PROFILE_UNQUALIFIED', 'RESOURCE_UNVERIFIED'] : ['PROFILE_UNQUALIFIED'],
-    user_sandbox: { platform: 'win32', desired_policy: 'enabled', running_policy: 'enabled', settings_revision: 0, owner_verification: 'unavailable' },
+it.each([
+  ['win32', ['PROFILE_UNQUALIFIED']],
+  ['win32', ['PROFILE_UNQUALIFIED', 'RESOURCE_UNVERIFIED']],
+  ['darwin', ['PROFILE_UNQUALIFIED']],
+] as const)('explains what a startup profile recheck can verify on %s with %j', async (platform, reason_codes) => {
+  request.mockResolvedValue({ ...status, deployment_mode: 'user', reason_codes,
+    user_sandbox: { platform, desired_policy: 'enabled', running_policy: 'enabled', settings_revision: 0, owner_verification: 'unavailable' },
   })
   render(<ExecutionProtectionCard />)
   await screen.findByText('当前无法启动需要沙盒的新任务。')
   const hint = screen.getByText(/「重新核验」只读取本次启动时的检查结果/)
   expect(hint).toHaveTextContent(/管理员确认.*已通过沙盒验证的 Crabot 版本.*安装.*重新启动 Crabot/)
+  if (platform === 'darwin') {
+    const repair = screen.getByText(/关于本机/, { selector: 'p' })
+    expect(repair).toHaveTextContent(/macOS 版本.*芯片或处理器.*脱敏诊断/)
+    expect(screen.getByText(/PROFILE_UNQUALIFIED/, { selector: 'pre' })).toHaveTextContent(repair.textContent!)
+  }
   expect(screen.queryByText(/确认显示「基础执行保护已就绪」/)).toBeNull()
   fireEvent.click(screen.getByRole('button', { name: '重新核验' }))
   await waitFor(() => expect(request).toHaveBeenCalledTimes(2))
