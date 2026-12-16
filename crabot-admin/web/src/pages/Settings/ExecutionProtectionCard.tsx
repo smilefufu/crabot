@@ -70,7 +70,7 @@ const unknownUserRepair = '本次核验没有取得具体原因。请重新核�
 const userPlatform = { linux: 'Linux', darwin: 'macOS', win32: 'Windows' }
 const userBackendRepair = {
   linux: '检查本机是否已完成沙盒安装及资源控制授权。',
-  darwin: '检查本机是否支持虚拟化，以及随包的 Linux 虚拟机是否准备完成。',
+  darwin: '原生沙盒需要 macOS 15 或更高版本。请在苹果菜单的「关于本机」核对系统版本和芯片，然后使用匹配的完整安装包修复 Crabot。重新启动 Crabot 后，回到这里重新核验。',
   win32: '检查当前 Windows 版本与安装包是否支持所需的沙盒。',
 }
 const userRepairs: Record<Exclude<ExecutionControlReasonCode, 'BACKEND_UNAVAILABLE'>, string> = {
@@ -85,7 +85,8 @@ const userRepairs: Record<Exclude<ExecutionControlReasonCode, 'BACKEND_UNAVAILAB
 
 function reasonTitle(code: ExecutionControlReasonCode, platform?: keyof typeof userPlatform): string {
   if (platform && code === 'BACKEND_UNAVAILABLE') return '本机沙盒暂不可用'
-  if (platform === 'darwin' && code === 'STORAGE_UNAVAILABLE') return '原沙盒记录或磁盘暂时无法核实'
+  if (platform === 'darwin' && code === 'STORAGE_UNAVAILABLE') return '任务文件或原运行记录暂时无法核实'
+  if (platform === 'darwin' && code === 'RESOURCE_UNVERIFIED') return '受管任务的资源用量待核验'
   return repairs[code].title
 }
 
@@ -94,8 +95,9 @@ function userRepair(code: ExecutionControlReasonCode, platform: keyof typeof use
     return '请确认使用与本机处理器架构匹配的完整安装包。若尚未准备，请系统管理员用同版安装包为此账号准备个人沙盒。完成后用本人账号重新启动 Crabot。'
   }
   if (platform === 'darwin') {
-    if (code === 'PROFILE_UNQUALIFIED') return '本次启动未能确认这份 Crabot 可以在此 Mac 上运行沙盒。请在苹果菜单的「关于本机」查看 macOS 版本和芯片或处理器型号，将这些信息和脱敏诊断交给管理员核对安装包。'
-    if (code === 'STORAGE_UNAVAILABLE') return '请保留原沙盒记录和磁盘，不要删除或替换。检查数据目录的读写权限和可用磁盘空间。若首次准备中断，桌面版请退出并重新打开原应用，命令行版请先停止 Crabot，用同版本安装包在原安装目录重试。修复后重新启动 Crabot。仍有问题时，请复制脱敏诊断交给管理员。'
+    if (code === 'PROFILE_UNQUALIFIED') return '本次启动未能确认这份 Crabot 可以在此 Mac 上运行沙盒。请在苹果菜单的「关于本机」查看 macOS 版本和芯片或处理器型号。原生沙盒需要 macOS 15 或更高版本。若系统已满足要求，请将这些信息和脱敏诊断交给管理员核对安装包。'
+    if (code === 'STORAGE_UNAVAILABLE') return '请保留原任务文件和运行记录，检查数据目录的读写权限和可用磁盘空间。修复后重新启动 Crabot，再点「重新核验」。仍有问题时，请复制脱敏诊断交给管理员。'
+    if (code === 'RESOURCE_UNVERIFIED') return '请正常退出并重新启动 Crabot，再点「重新核验」。若仍无法核实受管任务的用量，请保留任务文件，将脱敏诊断交给管理员。'
     if (code === 'PRIOR_RUNTIME_UNSETTLED') return '还无法确认上一次的沙盒已安全退出。请保留任务文件，等原任务结束后正常退出并重新启动 Crabot。若仍失败，请复制脱敏诊断交给管理员。'
   }
   if (platform === 'win32') {
@@ -291,6 +293,9 @@ export function ExecutionProtectionCard() {
       {status?.deployment_mode === 'system' && <p className="settings-card__hint">此安装要求使用沙盒。管理后台已连接。</p>}
       {status?.deployment_mode === 'system' && !checking && state === 'ready' && <p className="settings-card__hint">
         如果任务仍不能运行，请到「模块」页检查 crabot-agent 和 memory-default。只重启状态为 stopped 的模块，再请管理员运行 crabot system status 确认实例恢复。
+      </p>}
+      {user?.platform === 'darwin' && user.running_policy === 'enabled' && state === 'ready' && <p className="settings-card__hint">
+        Crabot 会合计检查由 Crabot 启动的任务用量，内存紧张时暂停启动新任务，超过限额时停止相关任务。两次检查之间仍可能短时占用较多资源。
       </p>}
       {user?.platform === 'linux' && user.running_policy === 'enabled' && state === 'ready' && <p className="settings-card__hint">
         如果任务仍不能运行，请到「模块」页的「运行状态」，先检查 memory-default，再检查 crabot-agent。只对显示 stopped（已停止）的模块点「重启」。「重新核验」只检查保护状态，已执行的任务无需重做。

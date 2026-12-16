@@ -234,7 +234,7 @@ it.each([
   expect(hint).toHaveTextContent(/管理员确认.*已通过沙盒验证的 Crabot 版本.*安装.*重新启动 Crabot/)
   if (platform === 'darwin') {
     const repair = screen.getByText(/关于本机/, { selector: 'p' })
-    expect(repair).toHaveTextContent(/macOS 版本.*芯片或处理器.*脱敏诊断/)
+    expect(repair).toHaveTextContent(/macOS 版本.*芯片或处理器.*macOS 15.*脱敏诊断/)
     expect(screen.getByText(/PROFILE_UNQUALIFIED/, { selector: 'pre' })).toHaveTextContent(repair.textContent!)
   }
   expect(screen.queryByText(/确认显示「基础执行保护已就绪」/)).toBeNull()
@@ -261,7 +261,9 @@ it('keeps work blocked and gives a next step when the Windows launch identity st
 })
 
 it.each([
-  ['STORAGE_UNAVAILABLE', '原沙盒记录或磁盘暂时无法核实', /保留原.*不要删除或替换.*磁盘空间.*桌面版.*命令行版.*同版本.*原安装目录.*重新启动 Crabot/],
+  ['STORAGE_UNAVAILABLE', '任务文件或原运行记录暂时无法核实', /保留原.*数据目录.*磁盘空间.*重新启动 Crabot/],
+  ['BACKEND_UNAVAILABLE', '本机沙盒暂不可用', /macOS 15.*完整安装包.*重新启动 Crabot/],
+  ['RESOURCE_UNVERIFIED', '受管任务的资源用量待核验', /重新启动 Crabot.*重新核验.*脱敏诊断/],
   ['PRIOR_RUNTIME_UNSETTLED', '本实例的上次工作仍待核对', /上一次的沙盒.*退出.*保留.*重新启动 Crabot/],
 ] as const)('guides Mac recovery for %s without starting recovery from a status read', async (code, title, hint) => {
   request.mockResolvedValue({ ...status, deployment_mode: 'user', reason_codes: [code],
@@ -271,6 +273,7 @@ it.each([
   expect(await screen.findByText(title)).toBeVisible()
   expect(screen.getByText(hint, { selector: 'p' })).toBeVisible()
   expect(screen.queryByText('执行账本暂不可用')).toBeNull()
+  expect(screen.queryByText(/虚拟机|虚拟化|原沙盒磁盘/)).toBeNull()
   fireEvent.click(screen.getByText('诊断详情'))
   expect(screen.getByText(hint, { selector: 'pre' })).toHaveTextContent(code)
   fireEvent.click(screen.getByRole('button', { name: '重新核验' }))
@@ -278,6 +281,18 @@ it.each([
   expect(request.mock.calls.map(([route, , options]) => [route, options.method ?? 'GET'])).toEqual([
     ['/execution-protection/status', 'GET'], ['/execution-protection/status', 'GET'],
   ])
+})
+
+it('explains resource sampling only for a running protected Mac session', async () => {
+  const user = { platform: 'darwin', desired_policy: 'enabled', running_policy: 'enabled', settings_revision: 0, owner_verification: 'unavailable' }
+  request.mockResolvedValueOnce({ ...status, deployment_mode: 'user', state: 'not_ready', reason_codes: ['RESOURCE_UNVERIFIED'], user_sandbox: user })
+    .mockResolvedValueOnce({ ...status, deployment_mode: 'user', state: 'ready', reason_codes: [], user_sandbox: user })
+  render(<ExecutionProtectionCard />)
+  await screen.findByText('当前无法启动需要沙盒的新任务。')
+  expect(screen.queryByText(/两次检查之间/)).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: '重新核验' }))
+  const explanation = await screen.findByText(/两次检查之间/)
+  expect(explanation).toHaveTextContent(/Crabot 启动的任务.*内存紧张.*暂停启动新任务.*短时.*资源/)
 })
 
 it('refuses a mixed system and user preference report', async () => {
