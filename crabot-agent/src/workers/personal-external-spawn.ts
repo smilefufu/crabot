@@ -71,7 +71,7 @@ export async function openPersonalExternalSpawn(
           state: 'pending', phase: 'attempting', manager_notification: { status: 'not_required' },
         })
         written = true
-        if (receipt.state !== 'pending' || !isDeepStrictEqual(receipt, await receipts.readForToolResult(worker_id, delivery_id, now()))) {
+        if (receipt.state !== 'pending' || !isDeepStrictEqual(receipt, await receipts.get(worker_id, delivery_id))) {
           throw new RuntimeRpcError('FORBIDDEN', '原首次投递收据已过期或无法读回。')
         }
         await verifyOriginal(original)

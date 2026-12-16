@@ -56,7 +56,7 @@ describe('request spawn binds before any carrier side effect', () => {
   })
   afterEach(async () => { vi.restoreAllMocks(); await fs.rm(root, { recursive: true, force: true }) })
 
-  it.each(['accepted', 'pending_in_ui', 'not_pasted', 'lost', 'revoked', 'selection-revoked', 'close-unselected', 'full', 'false-full', 'expired', 'record-failed'] as const)(
+  it.each(['accepted', 'pending_in_ui', 'not_pasted', 'lost', 'revoked', 'selection-revoked', 'close-unselected', 'full', 'false-full', 'expired', 'record-failed','pending-manager-notice'] as const)(
     'binds private first input to the real request, current authority and one original receipt: %s', async outcome => {
       const deps = (harness as any).deps
       deps.now = () => new Date(Date.now()).toISOString()
@@ -113,6 +113,36 @@ describe('request spawn binds before any carrier side effect', () => {
         return callPersonalExternalWorker({callModuleManagerSensitive:wire as any},'test-original',request,deadline)
       }}
       deps.getPersonalExternalWorker = () => transport
+      if (outcome === 'pending-manager-notice') {
+        const create = InputDeliveryStore.prototype.create
+        const writeFailure = InputDeliveryStore.prototype.settleFailed
+        const savedFailure = Promise.withResolvers<void>()
+        let sweep: Promise<void> | undefined
+        vi.spyOn(InputDeliveryStore.prototype, 'settleFailed').mockImplementationOnce(async function(this: InputDeliveryStore, ...args) {
+          const result = await writeFailure.apply(this, args)
+          savedFailure.resolve()
+          return result
+        })
+        vi.spyOn(InputDeliveryStore.prototype, 'create').mockImplementationOnce(async function(this: InputDeliveryStore, value) {
+          const original = await create.call(this, value)
+          vi.spyOn(Date, 'now').mockReturnValue(Date.parse(original.deadline_at) + 1)
+          sweep = harness.sweepLiveness()
+          await savedFailure.promise
+          expect(await this.get(original.worker_id,original.delivery_id)).toMatchObject({
+            state:'failed', manager_notification:{status:'pending'},
+          })
+          return original
+        })
+        await expect(harness.spawnRequestWorker(p,caller)).rejects.toMatchObject({code:'OUTCOME_UNKNOWN'})
+        await sweep
+        expect(actionCounts).toEqual([])
+        expect(spawn).not.toHaveBeenCalled()
+        const [saved] = await ledger.listAllWorkers()
+        expect(await new InputDeliveryStore(path.join(root,'workers')).list(saved.worker.worker_id)).toMatchObject([{
+          state:'failed', failure:{reason_code:'submission_unconfirmed_timeout'}, manager_notification:{status:'pending'},
+        }])
+        return
+      }
       if (outcome === 'record-failed') vi.spyOn(InputDeliveryStore.prototype, 'settleDelivered').mockRejectedValueOnce(Error('receipt could not be saved'))
       if (outcome === 'full' || outcome === 'expired') {
         await expect(harness.spawnRequestWorker(p,caller)).rejects.toMatchObject({code:'CAPACITY_WAIT'})
