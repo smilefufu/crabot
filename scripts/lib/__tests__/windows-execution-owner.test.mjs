@@ -588,3 +588,26 @@ test('after an uncertain handoff only the original failure and reference return 
   })
   f.owner.close()
 })
+
+test('a declined empty Job reservation proves absence only after all original directory pins have been released', async () => {
+  for (const releaseFails of [false, true]) {
+    const reference = Object.freeze({}), capacity = Object.assign(Error('no room for the empty Job'), { code: 'CAPACITY_WAIT' })
+    const cleanupFailure = Error('directory pin remains unverified')
+    let pins = 0, creations = 0
+    const f = fixture({
+      ...transportPresent, createPipeServer() {}, closePipeServer() {}, prepareWindowsMxcHandoff() { creations++ },
+      pinDirectory(dir) { pins++; return dir },
+      reserveWindowsExecutionWork() { throw capacity },
+      releaseDirectoryPin() { if (releaseFails) throw cleanupFailure; pins-- },
+    }, { reference })
+    f.launch.launcher = file('C:\\Installed\\bin\\crabot.exe', 'b')
+    await assert.rejects(f.owner.prepareStdio(reference, signal), error => {
+      assert.equal(error, releaseFails ? cleanupFailure : capacity)
+      assert.deepEqual(f.owner.failedPreparation(reference, error), releaseFails ? undefined : { state: 'not_created' })
+      return true
+    })
+    assert.equal(creations, 0)
+    assert.equal(pins > 0, releaseFails)
+    if (!releaseFails) f.owner.close()
+  }
+})

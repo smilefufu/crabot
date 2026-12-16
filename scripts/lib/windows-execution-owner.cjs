@@ -35,7 +35,7 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
   async function prepare(reference, signal, stdio) {
     const tracked = stdio && reference !== null && typeof reference === 'object'
     if (tracked) failures.delete(reference)
-    const slot = { work: null, enteredNative: false, failure: undefined }
+    const slot = { work: null, nativePending: false, failure: undefined }
     try {
       signal.throwIfAborted()
       if (closed) throw new Error('Windows execution owner has closed')
@@ -45,7 +45,7 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
     } catch (error) {
       if (!slot.work) retained.delete(slot)
       if (tracked && error !== null && typeof error === 'object') {
-        if (!slot.enteredNative) failures.set(reference, { error, outcome: Object.freeze({ state: 'not_created' }) })
+        if (!slot.nativePending) failures.set(reference, { error, outcome: Object.freeze({ state: 'not_created' }) })
         else if (slot.failure === error) failures.set(reference, { error, outcome: Object.freeze({ state: 'unknown', work: slot.work }) })
       }
       throw error
@@ -76,7 +76,7 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
     signal.throwIfAborted()
     if (closed) throw new Error('Windows execution owner has closed')
     // A later failure must account for the original Windows reservation and any attempted process.
-    slot.enteredNative = true
+    slot.nativePending = true
     const pins = []
     const releasePins = () => {
       while (pins.length) { native.releaseDirectoryPin(pins[pins.length - 1]); pins.pop() }
@@ -88,6 +88,8 @@ function createWindowsMxcExecutionOwner(budget, resolveLaunch, dependencies = {}
       original = native.reserveWindowsExecutionWork(scope)
     } catch (error) {
       releasePins()
+      // The reserve call can only create an empty Job. No Job was returned and all acquired pins are now closed.
+      slot.nativePending = false
       throw error
     }
     let attempted = false, kernelClosed = false, pipes
