@@ -247,9 +247,9 @@ describe('受管微信从已认证原连接器收件', () => {
     expect(readFileSync(result.file_path, 'utf8')).toBe('evil')
     writeFileSync(result.file_path, 'data')
     expect(await fetchMedia({ handle })).toEqual(result)
-    for (const changed of [{fieldCreateTime:'1797379201000'}, {content:{...fileRow.content,group_sender:'other'}}]) {
-      vi.mocked(WechatClient.prototype.getMessageById).mockResolvedValue({...fileRow,...changed})
-      expect(await fetchMedia({handle})).toMatchObject({status:'failed'})
+    for (const changed of [{ fieldCreateTime: '1797379201000' }, { content: { ...fileRow.content, group_sender: 'other' } }]) {
+      vi.mocked(WechatClient.prototype.getMessageById).mockResolvedValue({ ...fileRow, ...changed })
+      expect(await fetchMedia({ handle })).toMatchObject({ status: 'failed' })
     }
     vi.mocked(WechatClient.prototype.getMessageById).mockResolvedValue(fileRow)
     vi.mocked(WechatClient.prototype.getPuppet).mockResolvedValue({ ...puppet, wechatUsername: 'other' })
@@ -295,5 +295,68 @@ describe('受管微信从已认证原连接器收件', () => {
     }
     expect(submit).not.toHaveBeenCalled()
     expect(published).not.toHaveBeenCalled()
+  })
+  it('图片仍按需获取，收到后不下载；高清可用时只取原会话当前版本，换绑或篡改的缓存不能返回', async () => {
+    const raw = event()
+    raw.message = { ...raw.message, type: 1, content: { type: 1, image_origin: 0, resource_url: 'https://stale.invalid/event?temporary=old' } }
+    const imageRow = (quality: number) => ({
+      ...record(), fieldType: 1, content: {
+        type: 1, image_origin: quality, resource_url: 'https://current.invalid/asset?temporary=' + quality,
+      }
+    })
+    const original = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 13])
+    const download = vi.fn(async () => new Response(original))
+    vi.stubGlobal('fetch', download)
+    vi.mocked(WechatClient.prototype.getMessageById).mockResolvedValue(imageRow(0))
+    await channel.channelService().start()
+    await deliver(raw)
+    const receipt = submit.mock.calls[0][0], params = { session_id: receipt.message.session.session_id, platform_message_id: 'db-id', quality: 'hd' }
+    expect(receipt.message.content).toEqual({ type: 'image', text: '', image_quality: 'thumbnail', handle: expect.stringMatching(/^fm_/) })
+    expect(receipt.attachment_ids).toEqual([expect.stringMatching(/^[0-9a-f]{64}$/)])
+    expect(JSON.stringify(receipt) + readFileSync(join(dir, 'media-handles.json'), 'utf8')).not.toMatch(/temporary|current\.invalid|stale\.invalid/)
+    const methods = channel.channelService().methods
+    expect(await methods.fetch_media({ handle: receipt.message.content.handle })).toMatchObject({ status: 'failed' })
+    expect(await methods.fetch_image(params)).toEqual({ status: 'not_ready', image_quality: 'thumbnail' })
+    expect(download).not.toHaveBeenCalled()
+    vi.mocked(WechatClient.prototype.getMessageById).mockResolvedValue(imageRow(1))
+    const ready = await methods.fetch_image(params)
+    expect(ready).toMatchObject({ status: 'ready', image_quality: 'hd', size: 9 })
+    expect(readFileSync(ready.file_path)).toEqual(original)
+    expect(String(download.mock.calls[0][0])).toBe(imageRow(1).content.resource_url)
+    expect(await methods.fetch_image(params)).toEqual(ready)
+    expect(download).toHaveBeenCalledTimes(1)
+    vi.mocked(WechatClient.prototype.getMessageById).mockResolvedValue({ ...imageRow(1), puppetId: 'puppet', fieldCreateTime: '1797379199000' })
+    expect(await methods.fetch_image(params)).toMatchObject({ status: 'failed' })
+    vi.mocked(WechatClient.prototype.getMessageById).mockResolvedValue(imageRow(1))
+    writeFileSync(ready.file_path, Buffer.alloc(9))
+    expect(await methods.fetch_image(params)).toMatchObject({ status: 'failed' })
+    writeFileSync(ready.file_path, original)
+    vi.mocked(WechatClient.prototype.getPuppet).mockResolvedValue({ ...puppet, id: 'replacement' })
+    expect(await methods.fetch_image(params)).toMatchObject({ status: 'failed' })
+    expect(download).toHaveBeenCalledTimes(1)
+    expect(packets).toEqual([])
+  })
+  it('可按原号查到的一张图不属于已核原件时，不能以另一个账号或会话的旧编号取图', async () => {
+    const row = { ...record(), id: 'different-image', fieldType: 1, content: { type: 1, image_origin: 1, resource_url: 'https://never.invalid/photo' } }
+    vi.mocked(WechatClient.prototype.getMessageById).mockResolvedValue(row)
+    const download = vi.fn(async () => new Response('not a photo'))
+    vi.stubGlobal('fetch', download)
+    await channel.channelService().start()
+    const created = await channel.channelService().methods.find_or_create_private_session({ platform_user_id: 'wxid_person' })
+    expect(await channel.channelService().methods.fetch_image({ session_id: created.session.id, platform_message_id: 'different-image', quality: 'hd' })).toMatchObject({ status: 'failed' })
+    expect(download).not.toHaveBeenCalled()
+  })
+  it('历史消息能由当前授权的 Puppet ID、数据库原号和会话共同核实的仍可取图', async () => {
+    const row = { ...record(), puppetId: 'puppet', fieldType: 1, content: { type: 1, image_origin: 1, resource_url: 'https://fixture.invalid/original' } }
+    vi.mocked(WechatClient.prototype.getMessageById).mockResolvedValue(row)
+    const download = vi.fn(async () => new Response(Buffer.from([255, 216, 255, 2])))
+    vi.stubGlobal('fetch', download)
+    await channel.channelService().start()
+    const created = await channel.channelService().methods.find_or_create_private_session({ platform_user_id: 'wxid_person' })
+    const params = { session_id: created.session.id, platform_message_id: 'db-id', quality: 'hd' }
+    expect(await channel.channelService().methods.fetch_image(params)).toMatchObject({ status: 'ready', size: 4 })
+    vi.mocked(WechatClient.prototype.getMessageById).mockResolvedValue({ ...row, puppetId: 'other' })
+    expect(await channel.channelService().methods.fetch_image(params)).toMatchObject({ status: 'failed' })
+    expect(download).toHaveBeenCalledTimes(1)
   })
 })

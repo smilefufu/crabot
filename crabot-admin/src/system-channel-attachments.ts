@@ -59,8 +59,8 @@ export async function verifySystemChannelMedia(adminDir: string, origin: SystemC
           if (!account.platform_bot_id || !/^[a-f0-9]{64}$/.test(account.platform_service_id ?? '') || original.platform_tenant_id !== undefined
             || credential.platform_bot_id !== account.platform_bot_id || credential.platform_service_id !== account.platform_service_id
             || credential.platform_sender_id !== original.message.sender.platform_user_id || credential.platform_timestamp !== original.message.platform_timestamp
-            || credential.message_id !== original.message.platform_message_id || content.type !== 'file'
-            || systemChannelAttachmentId(account, '', original.platform_session_id, credential.message_id, 'file:' + credential.message_id) !== ids[0]) throw new Error()
+            || credential.message_id !== original.message.platform_message_id || !['image', 'file'].includes(content.type)
+            || systemChannelAttachmentId(account, '', original.platform_session_id, credential.message_id, content.type + ':' + credential.message_id) !== ids[0]) throw new Error()
         } else if (!original.platform_tenant_id || !account.platform_bot_id || !['feishu', 'lark'].includes(account.platform_service_id ?? '')
           || credential.platform_service_id !== account.platform_service_id || credential.platform_bot_id !== account.platform_bot_id
           || credential.platform_tenant_id !== original.platform_tenant_id || typeof credential.file_key !== 'string' || !credential.file_key

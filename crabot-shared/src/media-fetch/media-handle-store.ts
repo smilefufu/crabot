@@ -85,6 +85,18 @@ export class MediaHandleStore {
     return undefined
   }
 
+  /** Internal lookup for on-demand requests that carry the original message ID instead of a download handle. */
+  findBoundOriginal(kind: MediaHandleRecord['kind'], sessionId: string, originalId: string): MediaHandleRecord | undefined {
+    if (!this.durable) return undefined
+    let saved: MediaHandleRecord | undefined
+    for (const record of this.map.values()) {
+      if (record.kind !== kind || record.session_id !== sessionId || record.credential.file_unique_id !== originalId) continue
+      if (saved) throw new Error('原渠道有多个不一致的附件登记。')
+      saved = record
+    }
+    return saved
+  }
+
   /** 补写 crabot session id（入站时 session 在 applyMediaContent 之后才解析，故分两步）。未知 handle no-op。 */
   async setSessionId(handle: string, sessionId: string): Promise<void> {
     const rec = this.map.get(handle)
