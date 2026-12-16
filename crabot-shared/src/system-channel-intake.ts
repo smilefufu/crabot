@@ -104,14 +104,24 @@ function message(v: unknown, authorized: boolean): v is ChannelMessage {
     && optionalIds(f, references) && (!Object.hasOwn(f, 'mentions') || (Array.isArray(f.mentions)
       && f.mentions.every(m => fields(m, ['friend_id', 'platform_user_id']) && typeof m.friend_id === 'string' && id(m.platform_user_id))))
 }
+/** Telegram decorates replies for display; remove only the sender label and time in its actual quote header. */
+function quotedBody(message: ChannelMessage, raw: string): string | undefined {
+  const text = message.content.text ?? ''
+  const header = /^> \[引用 [^\r\n]+ [0-2]\d:[0-5]\d msg_id=(\d+)\] /u.exec(text)
+  if (!header || header[1] !== message.features.reply_to_message_id || !text.endsWith('\n\n' + raw)) return undefined
+  const end = text.length - raw.length - 2
+  return end < header[0].length ? undefined : text.slice(header[0].length, end)
+}
 function original(v: unknown): v is SystemChannelOriginal {
   if (!fields(v, ['kind', 'platform_session_id', 'message'],
     ['platform_tenant_id', 'platform_text', 'attachment_ids', 'crab_display_name', 'crab_self_handle'])
     || (v.kind !== 'original' && v.kind !== 'edit') || !id(v.platform_session_id) || !optionalIds(v, ['platform_tenant_id'])
     || !optionalStrings(v, ['platform_text', 'crab_display_name', 'crab_self_handle']) || !message(v.message, false)) return false
-  if (typeof v.platform_text === 'string' && !(v.message.content.text ?? '').endsWith(v.platform_text)) return false
-  if (Object.hasOwn(v, 'attachment_ids')) return Array.isArray(v.attachment_ids) && v.attachment_ids.length > 0 && v.attachment_ids.every(id)
-  return v.message.content.type === 'text' && !v.message.content.media?.length
+  if (typeof v.platform_text === 'string' && v.message.content.text !== v.platform_text
+    && quotedBody(v.message, v.platform_text) === undefined) return false
+  const mediaCount = v.message.content.media?.length || (v.message.content.type === 'text' ? 0 : 1)
+  if (!mediaCount) return !Object.hasOwn(v, 'attachment_ids')
+  return Array.isArray(v.attachment_ids) && v.attachment_ids.length === mediaCount && v.attachment_ids.every(id)
 }
 export function isSystemChannelIntakeParams(v: unknown): v is SystemChannelIntakeParams {
   if (!fields(v, ['action', 'account'], ['original'])) return false
@@ -132,7 +142,9 @@ export function systemChannelOriginalSha256(account: SystemChannelAccount, origi
     account, kind: original.kind, platform_tenant_id: original.platform_tenant_id ?? null,
     platform_session_id: original.platform_session_id, channel_id: session.channel_id, session_type: session.type,
     platform_message_id, platform_timestamp, sender_id: sender.platform_user_id, type: content.type,
-    text: original.platform_text ?? content.text ?? '', filename: content.filename ?? null, mime_type: content.mime_type ?? null,
+    text: original.platform_text ?? content.text ?? '', quoted_text: original.platform_text === undefined
+      ? null : quotedBody(original.message, original.platform_text) ?? null,
+    filename: content.filename ?? null, mime_type: content.mime_type ?? null,
     size: content.size ?? null, attachment_ids: original.attachment_ids ?? [], is_mention_crab: features.is_mention_crab,
     mentions: features.mentions?.map(m => m.platform_user_id) ?? [], thread_id: features.thread_id ?? null,
     quote_message_id: features.quote_message_id ?? null, reply_to_message_id: features.reply_to_message_id ?? null,
@@ -148,6 +160,7 @@ function receipt(v: unknown): v is SystemChannelReceiptRef {
   return fields(v, ['receipt_id', 'original_sha256', 'channel_id', 'account', 'platform_session_id', 'session_id', 'platform_message_id'],
     ['platform_tenant_id', 'thread_id']) && id(v.receipt_id) && id(v.channel_id) && account(v.account) && id(v.platform_session_id)
     && id(v.session_id) && id(v.platform_message_id) && optionalIds(v, ['platform_tenant_id', 'thread_id'])
+    && (!v.account.platform_tenant_id || !v.platform_tenant_id || v.account.platform_tenant_id === v.platform_tenant_id)
     && typeof v.original_sha256 === 'string' && /^[a-f0-9]{64}$/.test(v.original_sha256)
 }
 function authorized(v: unknown, ref: SystemChannelReceiptRef): v is SystemChannelAuthorized {

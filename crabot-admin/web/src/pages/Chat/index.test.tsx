@@ -15,6 +15,8 @@ import { setServerScope } from '../../services/server-state'
 
 const loadHistory = vi.fn()
 const sendMessage = vi.fn()
+const readIntake = vi.fn()
+const changeIntake = vi.fn()
 const sendMessageWithAttachments = vi.fn()
 const clearMessages = vi.fn()
 const getTaskSnapshot = vi.fn()
@@ -52,6 +54,8 @@ vi.mock('../../services/chat', () => ({
     sendMessage: (...args: unknown[]) => sendMessage(...args),
     sendMessageWithAttachments: (...args: unknown[]) => sendMessageWithAttachments(...args),
     getTaskSnapshot: (...args: unknown[]) => getTaskSnapshot(...args),
+    readIntake: (...args: unknown[]) => readIntake(...args),
+    changeIntake: (...args: unknown[]) => changeIntake(...args),
     deleteMessage: vi.fn(),
     clearMessages: (...args: unknown[]) => clearMessages(...args),
     mediaSrc: (u: string) => u,
@@ -99,6 +103,11 @@ async function push(message: ChatServerMessage): Promise<void> {
   await act(async () => {
     await messageHandler!(message)
   })
+}
+
+function intakeMessage(id: string, state: import('crabot-client').ChatIntakeState): ChatMessage {
+  return { message_id: 'srv-' + id, role: 'user', content: { type: 'text', text: id }, request_id: id,
+    intake: { request_id: id, state }, timestamp: '2026-12-16T00:00:00.000Z' }
 }
 
 function assistantPush(text: string, requestId?: string): ChatServerMessage {
@@ -367,6 +376,184 @@ describe('Master Chat 无占位追加流与已接收标记', () => {
     persistedMessages = []
     await push({ type: 'chat_message_deleted', message_id: 'srv-user-req-delete' })
     expect(screen.queryByRole('status')).not.toBeInTheDocument()
+  })
+
+  it('在原文字旁显示已核实的等待，刷新仅恢复该条状态', async () => {
+    const id = 'req-intake', message = intakeMessage(id, 'waiting')
+    sendMessage.mockImplementationOnce(async () => { persistedMessages.push(message); return { request_id: id, message } })
+    await renderAndSend(id)
+    expect(await screen.findByText(/已排队，等待执行名额/)).toBeVisible()
+    expect(screen.queryByText('Crabot 思考中…')).toBeNull()
+    expect(screen.queryByTitle(/^已接收 /)).toBeNull()
+    expect(screen.getByRole('button', { name: '取消等待' })).toBeEnabled()
+    expect(readIntake).not.toHaveBeenCalled()
+    expect(changeIntake).not.toHaveBeenCalled()
+  })
+
+  it.each(['cancelled', 'received', 'needs_review'] as const)('取消在交接期间发生时只显示已核实的 %s', async state => {
+    const original = intakeMessage('req-cancel', 'waiting')
+    persistedMessages.push(original)
+    const { unmount } = render(<MemoryRouter><Chat /></MemoryRouter>)
+    const cancel = await screen.findByRole('button', { name: '取消等待' })
+    let resolve!: () => void
+    changeIntake.mockImplementationOnce(() => new Promise(done => { resolve = () => {
+      const current = intakeMessage('req-cancel', state)
+      persistedMessages = [current]; done(current.intake)
+    } }))
+    fireEvent.click(cancel); fireEvent.click(cancel)
+    expect(changeIntake).toHaveBeenCalledTimes(1)
+    expect(changeIntake.mock.calls[0].slice(0, 2)).toEqual(['req-cancel', 'cancel_wait'])
+    await act(async () => resolve())
+    const expected = { cancelled: '已取消等待', received: 'Agent 已收到这条消息', needs_review: '发送结果待核实' }[state]
+    expect(await screen.findByText(expected, { exact: false })).toBeVisible()
+    expect(screen.queryByRole('button', { name: '取消等待' })).toBeNull()
+    unmount()
+    render(<MemoryRouter><Chat /></MemoryRouter>)
+    expect(await screen.findByText(expected, { exact: false })).toBeVisible()
+    expect(sendMessage).not.toHaveBeenCalled()
+    expect(changeIntake).toHaveBeenCalledTimes(1)
+  })
+
+  it('重开待确认的文字时保留原授权边界，本人可明确确认继续等待', async () => {
+    const id = 'req-confirm', original = intakeMessage(id, 'authorization_required')
+    persistedMessages.push(original)
+    render(<MemoryRouter><Chat /></MemoryRouter>)
+    const confirm = await screen.findByRole('button', { name: '重新确认发送' })
+    expect(screen.getByRole('button', { name: '取消等待' })).toBeVisible()
+    expect(changeIntake).not.toHaveBeenCalled()
+    const waiting = intakeMessage(id, 'waiting')
+    changeIntake.mockImplementationOnce(async () => { persistedMessages = [waiting]; return waiting.intake })
+    fireEvent.click(confirm)
+    expect(await screen.findByText(/已排队，等待执行名额/)).toBeVisible()
+    expect(changeIntake.mock.calls[0].slice(0, 2)).toEqual([id, 'reauthorize'])
+    expect(sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('无正文失效通知仅读取可见本人原文字，已删、普通和附件都不查询', async () => {
+    const id = 'req-visible'
+    persistedMessages = [intakeMessage(id, 'waiting'),
+      { ...intakeMessage('req-old', 'waiting'), intake: undefined },
+      { ...intakeMessage('req-file', 'waiting'), content: { type: 'file' }, intake: undefined }]
+    render(<MemoryRouter><Chat /></MemoryRouter>)
+    await screen.findByText(/已排队，等待执行名额/)
+    const historyReads = loadHistory.mock.calls.length
+    for (const request_id of ['req-invisible', 'req-old', 'req-file']) {
+      await push({ type: 'chat_intake_changed', request_id })
+    }
+    expect(readIntake).not.toHaveBeenCalled()
+    readIntake.mockResolvedValueOnce({ request_id: id, state: 'execution_protection_blocked' })
+    await push({ type: 'chat_intake_changed', request_id: id })
+    expect(await screen.findByText(/执行保护阻止了这条请求/)).toBeVisible()
+    expect(readIntake).toHaveBeenCalledTimes(1)
+    expect(loadHistory).toHaveBeenCalledTimes(historyReads)
+    persistedMessages = []
+    await push({ type: 'chat_message_deleted', message_id: 'srv-' + id })
+    await push({ type: 'chat_intake_changed', request_id: id })
+    expect(readIntake).toHaveBeenCalledTimes(1)
+    expect(changeIntake).not.toHaveBeenCalled()
+  })
+
+  it('操作结果未知后只读核原件，并显示已核实的过期状态', async () => {
+    const id = 'req-lost'
+    persistedMessages.push(intakeMessage(id, 'waiting'))
+    changeIntake.mockRejectedValueOnce(new ClientError('timeout', 'private response'))
+    render(<MemoryRouter><Chat /></MemoryRouter>)
+    fireEvent.click(await screen.findByRole('button', { name: '取消等待' }))
+    expect(await screen.findByText(/未能核实这条消息的最新状态/)).toBeVisible()
+    expect(screen.queryByRole('button', { name: '取消等待' })).toBeNull()
+    readIntake.mockResolvedValueOnce({ request_id: id, state: 'expired' })
+    fireEvent.click(screen.getByRole('button', { name: '查看最新状态' }))
+    expect(await screen.findByText('等待已过期', { exact: false })).toBeVisible()
+    expect(screen.queryByText(/private response/)).toBeNull()
+    expect(changeIntake).toHaveBeenCalledTimes(1)
+    expect(sendMessage).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    [413, 'ADMIN_CHAT_INTAKE_TOO_LARGE', '这条文字过长'],
+    [429, 'ADMIN_CHAT_INTAKE_FULL', '本人的等待队列已满'],
+    [503, 'ADMIN_CHAT_INTAKE_UNAVAILABLE', '后台暂时无法核实这条消息是否已保存'],
+  ] as const)('遇到 %i 保留草稿并说明这一次没有排队回执', async (status, code, hint) => {
+    sendMessage.mockRejectedValueOnce(new ClientError('http', 'private error', status, { code, error: 'private backend' }))
+    await renderAndSend('req-at-limit')
+    expect(toastMocks.error).toHaveBeenCalledWith(expect.stringContaining(hint))
+    expect(screen.getByRole('textbox')).toHaveValue('帮我看下这个')
+    expect(screen.queryByText(/已排队/)).toBeNull()
+    expect(changeIntake).not.toHaveBeenCalled()
+  })
+
+  it('浏览器从历史缓存返回时仅读取本人的投影，核实前隐藏旧的操作', async () => {
+    const id = 'cached', original = intakeMessage(id, 'waiting')
+    persistedMessages = [original]
+    render(<MemoryRouter><Chat /></MemoryRouter>)
+    await screen.findByRole('button', { name: '取消等待' })
+    const previousReads = loadHistory.mock.calls.length
+    await act(async () => { window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })) })
+    expect(screen.queryByRole('button', { name: '取消等待' })).toBeNull()
+    let finish!: (rows: ChatMessage[]) => void
+    loadHistory.mockImplementationOnce(() => new Promise(done => { finish = done }))
+    await act(async () => { window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })) })
+    expect(loadHistory).toHaveBeenCalledTimes(previousReads + 1)
+    expect(screen.queryByRole('button', { name: '取消等待' })).toBeNull()
+    const delivered = intakeMessage(id, 'delivered')
+    await act(async () => finish([delivered]))
+    expect(await screen.findByText('回复已送达。')).toBeVisible()
+    expect(readIntake).not.toHaveBeenCalled()
+    expect(changeIntake).not.toHaveBeenCalled()
+    expect(sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('旧页面尚在等待的发送回执不能在缓存恢复后改写草稿或重建已清队列', async () => {
+    const id = 'old-page-send'
+    nextRequestId = id
+    let finish!: (value: unknown) => void
+    sendMessage.mockImplementationOnce(() => new Promise(done => { finish = done }))
+    render(<MemoryRouter><Chat /></MemoryRouter>)
+    await waitFor(() => expect(loadHistory).toHaveBeenCalled())
+    const input = screen.getByRole('textbox')
+    fireEvent.change(input, { target: { value: '保留这份草稿' } })
+    fireEvent.click(screen.getByText('发送'))
+    await act(async () => { window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })) })
+    await act(async () => { window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })) })
+    await act(async () => finish({ message: intakeMessage(id, 'waiting'), request_id: id }))
+    expect(input).toHaveValue('保留这份草稿')
+    expect(screen.queryByRole('button', { name: '取消等待' })).toBeNull()
+    expect(sendMessage).toHaveBeenCalledTimes(1)
+  })
+
+  it('换实例后，已在途的原取消回执不能改写同编号的新消息', async () => {
+    const id = 'two-owners'
+    persistedMessages = [intakeMessage(id, 'waiting')]
+    let finish!: (value: unknown) => void
+    changeIntake.mockImplementationOnce(() => new Promise(done => { finish = done }))
+    render(<MemoryRouter><Chat /></MemoryRouter>)
+    fireEvent.click(await screen.findByRole('button', { name: '取消等待' }))
+    const signal = changeIntake.mock.calls[0][2] as AbortSignal
+    try {
+      persistedMessages = [intakeMessage(id, 'authorization_required')]
+      await act(async () => { setServerScope('another-intake-owner') })
+      expect(signal.aborted).toBe(true)
+      expect(await screen.findByRole('button', { name: '重新确认发送' })).toBeVisible()
+      await act(async () => finish({ request_id: id, state: 'cancelled' }))
+      expect(screen.getByRole('button', { name: '重新确认发送' })).toBeEnabled()
+      expect(screen.queryByText('已取消等待。')).toBeNull()
+      expect(changeIntake).toHaveBeenCalledTimes(1)
+    } finally { await act(async () => { setServerScope('browser') }) }
+  })
+
+  it('清空历史明确说明如何另行取消，清空后只按现存历史展示', async () => {
+    const id = 'clear-queued'
+    persistedMessages = [intakeMessage(id, 'waiting')]
+    clearMessages.mockImplementationOnce(async () => { persistedMessages = [] })
+    render(<MemoryRouter><Chat /></MemoryRouter>)
+    await screen.findByRole('button', { name: '取消等待' })
+    fireEvent.click(screen.getByTitle('清空聊天记录'))
+    expect(within(screen.getByRole('dialog')).getByText(/如需撤回.*取消等待/)).toBeVisible()
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '清空' }))
+    await waitFor(() => expect(screen.queryByRole('button', { name: '取消等待' })).toBeNull())
+    await push({ type: 'chat_intake_changed', request_id: id })
+    expect(readIntake).not.toHaveBeenCalled()
+    expect(changeIntake).not.toHaveBeenCalled()
   })
 
   it('清空失败保留等待提示，清空成功才收起', async () => {

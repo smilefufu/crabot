@@ -9,7 +9,7 @@ const original: SystemChannelOriginal = {
   kind: 'original', platform_session_id: 'group-57', platform_text: 'hello', message: {
     platform_message_id: '514', session: { channel_id: 'my-tg', session_id: 'session-57', type: 'group' },
     sender: { platform_user_id: '73', platform_display_name: 'Lucy' },
-    content: { type: 'text', text: '> Lucy: older message\n\nhello' },
+    content: { type: 'text', text: '> [引用 Lucy 10:04 msg_id=502] older message\n\nhello' },
     features: { is_mention_crab: false, reply_to_message_id: '502' }, platform_timestamp: '2026-12-15T12:55:00.000Z',
   },
 }
@@ -27,6 +27,10 @@ test('only the fixed Core attaches origin, and the original Channel cannot assig
   for (const invalid of [{ ...open, origin }, { ...open, account: { ...account, bot_token: 'private' } },
     { ...submit, original: { ...original, message: { ...original.message, content: { type: ['text'], text: 'hello' } } } },
     { ...submit, original: { ...original, platform_text: 'unrelated' } },
+    { ...submit, original: { ...original, platform_text: '', message: { ...original.message,
+      content: { type: 'text', text: 'plain message\n\n' } } } },
+    { ...submit, original: { ...original, platform_text: 'hello', message: { ...original.message,
+      features: { ...original.message.features, reply_to_message_id: '503' } } } },
     { ...submit, original: { ...original, message: { ...original.message, sender: { ...original.message.sender, friend_id: 'owner' } } } },
     { ...submit, original: { ...original, message: { ...original.message, content: { type: 'system_event' } } } }]) {
     assert.equal(isSystemChannelIntakeParams(invalid), false)
@@ -39,9 +43,11 @@ test('hash binds account, raw author, content, thread, reply and original attach
   const message = original.message
   const renamed = { ...original, crab_display_name: 'A new name', message: {
     ...message, sender: { ...message.sender, platform_display_name: 'Renamed' },
-    content: { ...message.content, text: '> New display: older message\n\nhello' },
+    content: { ...message.content, text: '> [引用 New display 10:04 msg_id=502] older message\n\nhello' },
   } }
   assert.equal(systemChannelOriginalSha256(account, renamed), sum)
+  assert.notEqual(systemChannelOriginalSha256(account, { ...renamed, message: { ...message, content: {
+    type: 'text', text: '> [引用 Lucy 10:04 msg_id=502] altered quotation\n\nhello' } } }), sum)
   assert.notEqual(systemChannelOriginalSha256({ platform_account_id: 'other' }, original), sum)
   for (const changed of [{ ...original, kind: 'edit' as const }, { ...original, platform_text: 'changed' },
     { ...original, message: { ...message, sender: { ...message.sender, platform_user_id: 'other' } } },
@@ -57,6 +63,7 @@ test('hash binds account, raw author, content, thread, reply and original attach
   assert.notEqual(systemChannelOriginalSha256(account, media), systemChannelOriginalSha256(account, { ...retried, attachment_ids: ['other-id'] }))
   const { attachment_ids, ...missingIds } = media
   assert.equal(isSystemChannelIntakeParams({ ...submit, original: missingIds }), false)
+  assert.equal(isSystemChannelIntakeParams({ ...submit, original: { ...media, attachment_ids: ['first', 'second'] } }), false)
 })
 
 test('receipt is exact, for this original; neither a subscription count nor ready confirms submit', () => {
@@ -81,6 +88,8 @@ test('only the authorized channel/session, current turn and original Friend or g
   assert.ok(isSystemChannelHandoffParams(send))
   assert.ok(isSystemChannelHandoffParams({ action: 'append', ref, turn_id: 'turn-655', authorized }))
   assert.equal(isSystemChannelHandoffParams({ ...active, authorized }), false)
+  assert.equal(isSystemChannelHandoffParams({ ...read, ref: { ...ref, platform_tenant_id: 'new',
+    account: { ...ref.account, platform_tenant_id: 'old' } } }), false)
   assert.equal(isSystemChannelHandoffParams({ ...send, ref: { ...ref, session_id: 'other' } }), false)
   assert.equal(isSystemChannelHandoffParams({ ...send, authorized: { ...authorized, friend: { ...friend, permission: 'master' } } }), false)
   assert.ok(isSystemChannelHandoffResult({ state: 'active', turn_id: 'turn-655' }, active))
