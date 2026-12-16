@@ -1,8 +1,8 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { RpcCallError, RpcError } from 'crabot-shared'
 import type { PersonalExternalWorkerRequest } from 'crabot-shared/dist/personal-external-worker.js'
 import { describe, expect, it, vi } from 'vitest'
-import { callPersonalExternalWorker, isPersonalExternalWorkerOpenAtCapacity } from '../../src/workers/personal-external-client.js'
+import { callPersonalExternalWorker, isPersonalExternalWorkerOpenAtCapacity, personalSpawnCapacity } from '../../src/workers/personal-external-client.js'
 
 const open: PersonalExternalWorkerRequest = {
   operation: 'open', worker_id: 'fixture-worker', incarnation_id: randomUUID(), impl: 'codex', source: { kind: 'spawn' },
@@ -45,6 +45,29 @@ describe('personal external Worker direct client', () => {
     expect(unproven).toMatchObject({ code: 'OUTCOME_UNKNOWN' })
     expect(isPersonalExternalWorkerOpenAtCapacity(unproven)).toBe(false)
     expect(wire).toHaveBeenCalledTimes(3)
+  })
+
+  it('binds only the original first open to its execution and exact UTF-8 delivery without retaining the text', async () => {
+    const source = { worker_id: open.worker_id, incarnation_id: open.incarnation_id, impl: open.impl }
+    const initial = { kind: 'delivery' as const, delivery_id: randomUUID(), text: '首问\n不同字节' }
+    const remote = new RpcCallError('CAPACITY_WAIT', 'fixture')
+    const wire = vi.fn().mockRejectedValue(remote)
+    const refused = (command: PersonalExternalWorkerRequest) => callPersonalExternalWorker({ callModuleManagerSensitive: wire }, 'fixture', command, deadline()).catch((e: unknown) => e)
+    const error = await refused({ ...open, initial })
+    expect(personalSpawnCapacity(error, source)).toEqual({ incarnation_id: source.incarnation_id, impl: source.impl,
+      initial: { delivery_id: initial.delivery_id, sha256: createHash('sha256').update(initial.text).digest('hex') } })
+    expect(JSON.stringify(error)).not.toContain('首问')
+    expect(personalSpawnCapacity(error, { ...source, incarnation_id: randomUUID() })).toBeUndefined()
+    expect(personalSpawnCapacity(error, { ...source, worker_id: 'other-worker' })).toBeUndefined()
+    expect(personalSpawnCapacity(error, { ...source, impl: 'claude-code' })).toBeUndefined()
+    expect(personalSpawnCapacity(remote, source)).toBeUndefined()
+    const parent = randomUUID(), query = randomUUID()
+    for (const request of [
+      { ...open, source: { kind: 'resume' as const, parent_incarnation_id: parent }, initial },
+      { ...open, source: { kind: 'fork' as const, parent_incarnation_id: parent, query_id: query }, initial: { kind: 'query' as const, query_id: query, text: initial.text } },
+      input,
+    ]) expect(personalSpawnCapacity(await refused(request), source)).toBeUndefined()
+    expect(personalSpawnCapacity(await refused(open), source)).toEqual({ incarnation_id: source.incarnation_id, impl: source.impl })
   })
 
   it('keeps both a late input receipt and a late capacity reply from authorizing another attempt', async () => {

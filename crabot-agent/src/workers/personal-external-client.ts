@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto'
 import { RpcCallError, RpcError, type RpcClient, RuntimeRpcError } from 'crabot-shared'
+import type { LedgerWorker } from './harness/ledger-types.js'
 import {
   parsePersonalExternalWorkerRequest,
   parsePersonalExternalWorkerResult,
@@ -6,7 +8,31 @@ import {
   type PersonalExternalWorkerResult,
 } from 'crabot-shared/dist/personal-external-worker.js'
 
-class PersonalOpenAtCapacity extends RpcCallError {}
+type Open = Extract<PersonalExternalWorkerRequest, { operation: 'open' }>
+type OpenIdentity = Pick<Open, 'worker_id' | 'incarnation_id' | 'impl'>
+type SpawnCapacity = Omit<NonNullable<LedgerWorker['capacity_wait']>, 'request_sha256'>
+
+class PersonalOpenAtCapacity extends RpcCallError {
+  readonly #first?: SpawnCapacity & { worker_id: string }
+
+  constructor(open: Open) {
+    super('CAPACITY_WAIT', '原外部 Worker 尚未派发，本实例的三个名额已被占用。')
+    if (open.source.kind === 'spawn' && open.initial?.kind !== 'query') {
+      this.#first = { worker_id: open.worker_id, incarnation_id: open.incarnation_id, impl: open.impl,
+        ...(open.initial ? { initial: { delivery_id: open.initial.delivery_id, sha256: createHash('sha256').update(open.initial.text, 'utf8').digest('hex') } } : {}) }
+    }
+  }
+
+  firstOpen(expected: OpenIdentity): SpawnCapacity | undefined {
+    const original = this.#first
+    if (!original || original.worker_id !== expected.worker_id || original.incarnation_id !== expected.incarnation_id || original.impl !== expected.impl) return
+    return { incarnation_id: original.incarnation_id, impl: original.impl, ...(original.initial ? { initial: { ...original.initial } } : {}) }
+  }
+}
+
+export function personalSpawnCapacity(error: unknown, expected: OpenIdentity): SpawnCapacity | undefined {
+  if (error instanceof PersonalOpenAtCapacity) return error.firstOpen(expected)
+}
 
 export function isPersonalExternalWorkerOpenAtCapacity(error: unknown): boolean {
   return error instanceof PersonalOpenAtCapacity
@@ -43,7 +69,7 @@ export async function callPersonalExternalWorker(
     if (error instanceof RpcCallError) {
       // Only this fixed open can establish that the original native launch was never dispatched.
       if (original.operation === 'open' && error.code === 'CAPACITY_WAIT') {
-        throw new PersonalOpenAtCapacity(error.code, '原外部 Worker 尚未派发，本实例的三个名额已被占用。')
+        throw new PersonalOpenAtCapacity(original)
       }
       if (['INVALID_PARAMS', 'FORBIDDEN', 'UNAUTHORIZED', 'NOT_READY', 'CAPACITY_WAIT', 'OUTCOME_UNKNOWN'].includes(error.code)) {
         throw error

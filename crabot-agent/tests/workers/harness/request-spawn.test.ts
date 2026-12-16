@@ -1,4 +1,7 @@
 import { WorkerNotReadyError } from '../../../src/workers/implementation-selection.js'
+import { createHash, randomUUID } from 'node:crypto'
+import { RpcCallError } from 'crabot-shared'
+import { callPersonalExternalWorker } from '../../../src/workers/personal-external-client.js'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
@@ -48,6 +51,38 @@ describe('request spawn binds before any carrier side effect', () => {
     params = { managerKey: key, title: 'owner task', prompt: '完整要求', workspace: path.join(root, 'b'), origin: { trigger_type: 'system', creator_friend_id: 'forged' }, report_to: { channel_id: 'wrong', session_id: 'wrong' }, target_session: { channel_id: 'wrong', session_id: 'wrong', type: 'private' }, principal_permissions: permissions }
   })
   afterEach(async () => { vi.restoreAllMocks(); await fs.rm(root, { recursive: true, force: true }) })
+
+  it('keeps a proven original first-open refusal queued without starting any incarnation or crash recovery', async () => {
+    // This stand-in has no platform launcher. The actual private client, request/permission stores and ledger run unchanged.
+    const original = (harness as any).deps.adapters.get('builtin')
+    ;(harness as any).deps.adapters.set('codex', { ...original, implId: 'codex' })
+    ;(harness as any).deps.assertExecutionPolicy = (impl: string, permission: ResolvedPermissions) => {
+      if (impl !== 'codex' || permission.storage?.access !== 'readwrite') throw Error('owner required')
+    }
+    const deliveryId = randomUUID()
+    let actualText = ''
+    const callModuleManagerSensitive = vi.fn().mockRejectedValue(new RpcCallError('CAPACITY_WAIT', 'fixture full'))
+    spawn.mockImplementation(async (spec: SpawnSpec) => {
+      actualText = spec.prompt
+      return callPersonalExternalWorker({ callModuleManagerSensitive }, 'fixture', {
+        operation: 'open', source: { kind: 'spawn' }, worker_id: spec.worker_id, incarnation_id: spec.incarnation_id!,
+        impl: 'codex', initial: { kind: 'delivery', delivery_id: deliveryId, text: spec.prompt },
+      }, Date.now() + 3000)
+    })
+    await expect(harness.spawnRequestWorker({ ...params, impl: 'codex' }, caller)).rejects.toMatchObject({ code: 'CAPACITY_WAIT' })
+    const [entry] = await new LedgerStore(path.join(root, 'ledgers')).listAllWorkers()
+    expect(entry.worker.task.status).toBe('queued')
+    expect(entry.worker.incarnations).toEqual([])
+    expect(entry.worker.capacity_wait).toEqual({ incarnation_id: callModuleManagerSensitive.mock.calls[0][1].incarnation_id, impl: 'codex',
+      request_sha256: expect.stringMatching(/^[0-9a-f]{64}$/), initial: { delivery_id: deliveryId, sha256: createHash('sha256').update(actualText).digest('hex') } })
+    expect(entry.worker.recovery_notices).toBeUndefined()
+    expect(entry.worker.origin.request?.request_id).toBe(recordId)
+    expect(JSON.stringify(entry.worker)).not.toContain('<workspace-git-observation>')
+    expect(spawn).toHaveBeenCalledOnce()
+    await harness.reconcileOnStartup()
+    expect(spawn).toHaveBeenCalledOnce()
+    expect((await ledger.findWorker(entry.worker.worker_id))?.worker.capacity_wait).toEqual(entry.worker.capacity_wait)
+  })
 
   it('fixes actual origin, both bindings and separate request ceilings before workspace/provision/spawn', async () => {
     const original = originalResolve

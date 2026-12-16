@@ -159,6 +159,12 @@ export interface LedgerWorker {
   }
   report_to: { channel_id: ModuleId; session_id: SessionId; thread_id?: string }
   incarnations: Incarnation[]
+  capacity_wait?: {
+    incarnation_id: string
+    impl: 'codex' | 'claude-code'
+    request_sha256: string
+    initial?: { delivery_id: string; sha256: string }
+  }
   /** Missing on historical ledgers means no recovery work is inferred. */
   recovery_notices?: WorkerRecoveryNotice[]
   legacy_source?: LegacySourceRef

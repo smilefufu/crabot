@@ -7,7 +7,8 @@ import { executionAdmission, externalExecutionRestriction } from '../execution-p
 import { sha256CanonicalJson, RuntimeRpcError } from 'crabot-shared'
 import { parseVerifyManagedCodexWorkerParams, type VerifyManagedCodexWorkerParams,
   type VerifyManagedCodexWorkerResult } from 'crabot-shared/dist/admin-managed-codex-approval.js'
-import type { ConversationRequestAuthority } from '../../manager/conversation-request-authority.js'
+import type { ConversationRequestAuthority, RequestOperationFrame } from '../../manager/conversation-request-authority.js'
+import { personalSpawnCapacity } from '../personal-external-client.js'
 import type { RequestPermissionSource } from '../../manager/request-permission-sources.js'
 import { workerRequestSource, type WorkerRequestGuard } from './request-guard.js'
 import { boundedRequestPermissions } from './request-permissions.js'
@@ -874,6 +875,17 @@ export interface SpawnWorkerParams {
   readonly builtin?: SpawnSpec['builtin']
 }
 
+function capacityRequestDigest(p: SpawnWorkerParams, frame: RequestOperationFrame, workspace: Workspace,
+  impl: 'codex' | 'claude-code', initial: NonNullable<LedgerWorker['capacity_wait']>['initial']): string {
+  return sha256CanonicalJson({
+    request: p.origin.request, source_id: frame.source.source_id, selection: frame.request.selection,
+    delivery: frame.request.delivery, manager: p.managerKey, ceiling: frame.ceiling, permission: frame.current,
+    tool: impl, task: { title: p.title, prompt: p.prompt, goal: p.goal ?? null },
+    workspace: { id: workspace.workspace_id ?? null, root: workspace.root, requested: p.workspace ?? null },
+    target: p.target_session, report_to: p.report_to, initial: initial ?? null,
+  })
+}
+
 export interface HarnessSendToWorkerOptions {
   readonly authorize?: () => Promise<void>
   readonly rejectStoppedParent?: boolean
@@ -1450,7 +1462,7 @@ export class WorkerHarness {
             },
             ...(requestThreadId ? { thread_id: requestThreadId } : {}),
             target_session: { ...frame.source.message.session, type: 'group' }, principal_permissions: principal,
-          }, workerId, recheckSpawn, (file, write, managed) => caller.run(source => checkFileAccess(source.resolved, file, '/', write, managed), async () => undefined))
+          }, workerId, recheckSpawn, (file, write, managed) => caller.run(source => checkFileAccess(source.resolved, file, '/', write, managed), async () => undefined), frame)
           return { status: 'spawned' as const, worker }
         }))
       })
@@ -1467,7 +1479,7 @@ export class WorkerHarness {
     return this.trackExecutionAdmission(() => this.spawnWorkerAdmitted(...args))
   }
 
-  private async spawnWorkerAdmitted(p: SpawnWorkerParams, workerId: string, beforeProvision?: () => Promise<void>, authorizeFile?: (file: string, write: boolean, managed: ManagedWorkspaceScope) => Promise<void>): Promise<LedgerWorker> {
+  private async spawnWorkerAdmitted(p: SpawnWorkerParams, workerId: string, beforeProvision?: () => Promise<void>, authorizeFile?: (file: string, write: boolean, managed: ManagedWorkspaceScope) => Promise<void>, frame?: RequestOperationFrame): Promise<LedgerWorker> {
     this.deps.assertExecutionAdmission?.()
     await this.assertExecutionProtectionReady()
     this.deps.assertExecutionAdmission?.()
@@ -1611,6 +1623,7 @@ export class WorkerHarness {
       await this.deps.ledger.upsertWorker(p.managerKey, workerId, () => initial)
 
       let spawnedHandle: IncarnationHandle
+      let preparedPrompt: string | undefined
       let spawnPhase: 'pre_spawn' | 'spawn' = 'pre_spawn'
       try {
         // 跨实现身份快照必须先于 provision 落盘：CLI-first worker 与 builtin 一样需要它。
@@ -1672,6 +1685,7 @@ export class WorkerHarness {
           spawnPhase = 'spawn'
           if (beforeProvision) await beforeProvision()
           await this.assertExecutionProtectionReady()
+          preparedPrompt = spec.prompt
           const returnedHandle = await adapter.spawn(spec)
           if (returnedHandle.incarnation_id !== undefined && returnedHandle.incarnation_id !== incarnationId) {
             throw new Error(`WorkerHarness.spawnWorker: adapter returned mismatched incarnation_id for ${workerId}`)
@@ -1688,6 +1702,21 @@ export class WorkerHarness {
         releaseFence()
         await disposeAdmission()
         const now = this.deps.now()
+        if (frame && preparedPrompt !== undefined && (impl === 'codex' || impl === 'claude-code')) {
+          const refusal = personalSpawnCapacity(err, { worker_id: workerId, incarnation_id: incarnationId, impl })
+          if (refusal && (!refusal.initial || refusal.initial.sha256 === createHash('sha256').update(preparedPrompt).digest('hex'))) {
+            const proof = { ...refusal, request_sha256: capacityRequestDigest(p, frame, workspace, impl, refusal.initial) }
+            await this.deps.ledger.upsertWorker(p.managerKey, workerId, prev => {
+              const attempt = prev?.incarnations[0]
+              if (!prev || prev.task.status !== 'queued' || prev.incarnations.length !== 1 || !attempt || attempt.incarnation_id !== incarnationId
+                || attempt.impl !== impl || attempt.session_ref !== '' || !isDeepStrictEqual(prev.origin.request, p.origin.request)) {
+                throw new RuntimeRpcError('OUTCOME_UNKNOWN', '无法核实原执行尝试，请从原任务查看状态。')
+              }
+              return { ...prev, incarnations: [], capacity_wait: proof, updated_at: now }
+            })
+            throw err
+          }
+        }
         const failed = await this.deps.ledger.upsertWorker(p.managerKey, workerId, (prev) => {
           if (!prev) return undefined
           // VALID_TRANSITIONS 里 queued 没有直达 halted 的边(只能到 running/closed)。

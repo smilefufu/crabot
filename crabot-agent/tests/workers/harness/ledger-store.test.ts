@@ -33,6 +33,29 @@ function makeWorker(workerId: string, overrides: Partial<LedgerWorker> = {}): Le
 }
 
 describe('LedgerStore', () => {
+  it('rejects ambiguous capacity evidence on write and when reopening the original private ledger', async () => {
+    const key = 'fixture::requests' as ManagerKey
+    const origin: LedgerWorker['origin'] = { trigger_type: 'message', request: { schema_version: 1, execution_scope: 'request',
+      request_id: 'a'.repeat(64), source_sha256: 'b'.repeat(64) } }
+    const proof: NonNullable<LedgerWorker['capacity_wait']> = { incarnation_id: 'b1721cb0-4691-4bf8-97d7-7c2d66cb53da', impl: 'codex', request_sha256: 'c'.repeat(64),
+      initial: { delivery_id: 'a57de53c-c042-497b-a60f-2719a3d94c0c', sha256: 'd'.repeat(64) } }
+    const worker = makeWorker('capacity-original', { manager_key: key, origin, capacity_wait: proof })
+    worker.task.status = 'queued'
+    await store.upsertWorker(key, worker.worker_id, () => worker)
+    expect((await new LedgerStore(dir).findWorker(worker.worker_id))?.worker.capacity_wait).toEqual(proof)
+    for (const capacity_wait of [{ ...proof, incarnation_id: 'unknown' }, { ...proof, impl: 'builtin' }, { ...proof, initial: null },
+      { ...proof, initial: { ...proof.initial, text: 'sample' } }, { ...proof, extra_field: true }, { ...proof, request_sha256: 'A'.repeat(64) }]) {
+      await expect(store.upsertWorker(key, worker.worker_id, () => ({ ...worker, capacity_wait } as LedgerWorker))).rejects.toThrow('Invalid Worker capacity wait')
+    }
+    await expect(store.upsertWorker(key, worker.worker_id, () => ({ ...worker, task: { ...worker.task, status: 'running' } }))).rejects.toThrow('Invalid Worker capacity wait')
+    await expect(store.upsertWorker(key, 'unbound', () => ({ ...worker, worker_id: 'unbound', origin: { trigger_type: 'message' } }))).rejects.toThrow('Invalid Worker capacity wait')
+    const file = join(dir, managerKeyToFilename(key))
+    const envelope = JSON.parse(await fs.readFile(file, 'utf8'))
+    envelope.ledger.workers[0].capacity_wait.initial.delivery_id = 'unknown'
+    await fs.writeFile(file, JSON.stringify(envelope))
+    await expect(new LedgerStore(dir).init()).rejects.toThrow('Invalid Worker capacity wait')
+  })
+
   it.each(['queued', 'running', 'halted'] as const)('cannot reopen closed Workers as %s through replacement or in-place updates', async status => {
     const key = 'fixture::closed' as ManagerKey
     const closed = makeWorker('closed', { manager_key: key, task: { id: 'closed-task', title: 'keep history', status: 'closed', created_at: '2026-10-20T00:00:00.000Z',

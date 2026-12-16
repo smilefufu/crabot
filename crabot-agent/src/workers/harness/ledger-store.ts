@@ -575,7 +575,21 @@ function isTerminalTaskStatus(status: LedgerWorker['task']['status']): boolean {
 function assertWorkerLegacyShape(worker: LedgerWorker): void {
   const hasLegacyIncarnation = worker.incarnations.some((incarnation) => incarnation.impl === 'legacy')
   if (worker.legacy_source || hasLegacyIncarnation) assertLegacyWorker(worker)
+  if (Object.prototype.hasOwnProperty.call(worker, 'capacity_wait')) assertCapacityWait(worker)
   assertRecoveryNotices(worker)
+}
+
+function assertCapacityWait(worker: LedgerWorker): void {
+  const record = worker.capacity_wait
+  const invalid = () => new Error(`[LedgerStore] Invalid Worker capacity wait: ${worker.worker_id}`)
+  const uuid = (value: unknown) => typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value)
+  const digest = (value: unknown) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
+  if (!record || !worker.origin.request || worker.origin.trigger_type !== 'message' || worker.task.status !== 'queued' || worker.incarnations.length
+    || !uuid(record.incarnation_id) || !['codex', 'claude-code'].includes(record.impl) || !digest(record.request_sha256)) throw invalid()
+  const hasInitial = Object.prototype.hasOwnProperty.call(record, 'initial')
+  if (Object.keys(record).sort().join(',') !== (hasInitial ? 'impl,incarnation_id,initial,request_sha256' : 'impl,incarnation_id,request_sha256')) throw invalid()
+  if (hasInitial && (!record.initial || Object.keys(record.initial).sort().join(',') !== 'delivery_id,sha256'
+    || !uuid(record.initial.delivery_id) || !digest(record.initial.sha256))) throw invalid()
 }
 
 function assertRecoveryNotices(worker: LedgerWorker): void {
