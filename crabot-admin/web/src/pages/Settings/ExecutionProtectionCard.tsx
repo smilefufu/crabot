@@ -47,8 +47,10 @@ const repairs: Record<ExecutionControlReasonCode, { title: string; summary: stri
   },
   PRIOR_RUNTIME_UNSETTLED: {
     title: '本实例的上次工作仍待核对',
-    summary: '请系统管理员核对本实例上次任务和额度。',
-    action: '用服务器当前发行的 crabot system status 查看本实例，按诊断核对原工作域和额度。',
+    summary: '请将「诊断详情」复制给系统管理员，核对本实例上次任务是否已退出、占用的额度是否已归还。',
+    action: '请管理员运行 sudo crabot system status，找到本账号的状态。如果显示「执行设施待恢复」，核对原记录后按该行给出的命令处理。'
+      + '原任务退出仍待确认时，按提示用 user recover 核对。原额度已归还、设施待复验时，按提示用 user add 复验原账号。'
+      + '看到「执行设施已准备」后，仅在该实例原来运行且当前已停时按正常入口启动，再回到此页点「重新核验」。若没有恢复指引，请保留原记录，按核验时间检查 crabot-execution.service 日志。',
   },
   STORAGE_UNAVAILABLE: {
     title: '执行账本暂不可用',
