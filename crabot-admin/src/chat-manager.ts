@@ -111,6 +111,14 @@ async function readOriginalSystemJournal(dataDir: string, file: string): Promise
   } finally { await handle.close() }
 }
 
+interface TextTurn {
+  id: string
+  handle: SystemExecutionTurnHandle
+  ready: boolean
+  expiry: NodeJS.Timeout
+  closing?: Promise<void>
+}
+
 export class ChatManager {
   private messages: Map<string, ChatMessage> = new Map()
   private wsServer: WebSocketServer | null = null
@@ -126,7 +134,7 @@ export class ChatManager {
   private systemTextTurns?: SystemExecutionTurn
   private systemTextPump?: Promise<void>
   private systemTextWakeRequested = false
-  private systemTextSlot?: {id:string; handle:SystemExecutionTurnHandle}
+  private systemTextSlot?: TextTurn
   private systemHistoryReadable = true
   private historyWrites = Promise.resolve()
   private readonly legacyTextIntakes = new Map<string, { requestId: string; state: ChatIntakeState }>()
@@ -580,7 +588,7 @@ export class ChatManager {
   async stopSystemTextDispatch(): Promise<void> {
     this.systemTextTurns = undefined
     this.systemTextWakeRequested = false
-    try { await this.systemTextSlot?.handle.finish() }
+    try { if (this.systemTextSlot) await this.finishTextTurn(this.systemTextSlot) }
     finally { await this.systemTextPump }
   }
 
@@ -588,6 +596,7 @@ export class ChatManager {
     const reply = await this.rpcClient.callSensitive(port, 'get_system_admin_chat_intake', {
       manager_key: 'admin-web::admin-chat', request_id: entry.original.request_id,
       payload_sha256: sha256CanonicalJson(entry.original.message),
+      ...(entry.phase !== 'waiting' && entry.appendTo ? {append_to:entry.appendTo} : {}),
     }, 'admin-web', { timeoutMs: 2500 })
     if (!isSystemAdminChatIntakeResult(reply)) throw new Error('无法核实原 Agent 的文字收件记录。')
     return reply
@@ -624,37 +633,45 @@ export class ChatManager {
     const initialPort = await this.resolveAgentPort()
     if (!live() || !initialPort) return false
     const hint = await this.readSystemAgentOutcome(entry, initialPort)
-    if (!live() || hint.state !== 'unconfirmed' || hint.active_turn) return false
+    if (!live() || hint.state !== 'unconfirmed') return false
     if (store.current(id, Date.now())?.phase !== 'waiting') return true
-    const handle = turns.tryStart()
-    if (!handle) return false
-    this.systemTextSlot = { id, handle }
+    // 原回合明确未收之后，这条文字只能按新问题领机会。
+    const target = entry.appendTo ? undefined : hint.active_turn
     const expires = Math.min(store.expiresAt(entry), entry.login.exp * 1000)
-    const expiry = setTimeout(() => { void handle.finish().catch(() => {}) }, Math.max(0, expires - Date.now())).unref()
+    const slot = this.systemTextSlot
+    if (!target && !slot) {
+      this.requestTextTurn(id, turns, expires)
+      return false
+    }
+    if (!target && (slot?.id !== id || !slot.ready)) return false
+    const allowed = () => live() && Date.now() < expires && (!!target || (slot?.id === id && slot.handle.isCurrent()))
     try {
-      if (!await handle.ready || !live() || !handle.isCurrent()) return store.get(id)?.phase !== 'waiting'
       const delivery = await this.requestIndex.withMutex(id, async () => {
         await this.verifyExecutionReady!()
         const port = await this.resolveAgentPort()
         const original = await waiting()
-        if (!original || !port || port !== initialPort || !live() || !handle.isCurrent() || Date.now() >= expires) return
-        if (!store.begin(original, Date.now())) return
-        // The durable transition can outlast the short opportunity. From here only the Agent may prove the result.
-        if (!handle.isCurrent() || Date.now() >= expires) return
-        const assertion = this.assertions.issue({requestId:id, payloadSha256:sha256CanonicalJson(original.original.message)})
+        if (!original || !port || port !== initialPort || !allowed()) return
+        if (!store.begin(original, Date.now(), target) || !allowed()) return
+        const assertion = this.assertions.issue({ requestId:id, payloadSha256:sha256CanonicalJson(original.original.message),
+          ...(target ? {appendTo:target} : {}) })
         const sent = this.rpcClient.callSensitive(port, 'process_message', {
-          message: original.original.message, source_type:'admin_chat', callback_info:{source_module_id:'admin-web',request_id:id},
-          admin_chat_assertion: assertion,
-        }, 'admin-web', { timeoutMs: 3000 }).then(() => false, error => isExecutionProtectionUnavailable(error))
+          message:original.original.message, source_type:'admin_chat', callback_info:{source_module_id:'admin-web',request_id:id},
+          admin_chat_assertion:assertion, ...(target ? {append_to:target} : {}),
+        }, 'admin-web', { timeoutMs:3000 }).then(
+          reply => target && isDeepStrictEqual(reply, {decision_types:[],append_result:'not_received'}) ? 'declined' : 'lookup',
+          error => isExecutionProtectionUnavailable(error) ? 'blocked' : 'lookup',
+        )
         return { port, sent }
       })
       if (!delivery) return store.get(id)?.phase !== 'waiting'
-      const protectionBlocked = await delivery.sent
+      const outcome = await delivery.sent
       if (!live()) return false
       const state = await this.requestIndex.withMutex(id, async () => {
         const attempted = store.get(id)
         if (!attempted || !live()) return
-        if (protectionBlocked) store.confirm(attempted, 'execution_protection_blocked')
+        if (outcome === 'declined' && target) {
+          if (store.declineAppend(attempted, target)) this.systemTextWakeRequested = true
+        } else if (outcome === 'blocked') store.confirm(attempted, 'execution_protection_blocked')
         else await this.confirmSystemAgentOutcome(store, attempted, delivery.port)
         if (!live()) return
         const state = await this.systemTextState(store, store.get(id)!)
@@ -663,15 +680,35 @@ export class ChatManager {
       })
       return state === 'received' || state === 'delivered' || state === 'execution_protection_blocked'
     } finally {
-      clearTimeout(expiry)
-      try { await handle.finish() }
-      finally { this.systemTextSlot = undefined }
+      if (slot?.id === id) await this.finishTextTurn(slot)
     }
   }
 
+  private requestTextTurn(id: string, turns: SystemExecutionTurn, expires: number): void {
+    const handle = turns.tryStart()
+    if (!handle) return
+    const slot: TextTurn = { id, handle, ready:false, expiry:setTimeout(() => {
+      void this.finishTextTurn(slot).then(() => this.wakeSystemText()).catch(() => {})
+    }, Math.max(0, expires - Date.now())).unref() }
+    this.systemTextSlot = slot
+    void handle.ready.then(async ready => {
+      if (this.systemTextSlot !== slot || slot.closing || this.systemTextTurns !== turns) return
+      if (ready && handle.isCurrent()) {
+        slot.ready = true
+        this.wakeSystemText()
+      } else await this.finishTextTurn(slot)
+    }).catch(() => { void this.finishTextTurn(slot).catch(() => {}) })
+  }
+
+  private finishTextTurn(slot: TextTurn): Promise<void> {
+    clearTimeout(slot.expiry)
+    return slot.closing ??= slot.handle.finish().finally(() => { if (this.systemTextSlot === slot) this.systemTextSlot = undefined })
+  }
+
   private releaseWaitingText(id: string): void {
-    if (this.systemTextSlot?.id === id) void this.systemTextSlot.handle.finish().catch(() => {})
-    this.wakeSystemText()
+    const slot = this.systemTextSlot
+    if (slot?.id === id) void this.finishTextTurn(slot).then(() => this.wakeSystemText()).catch(() => {})
+    else this.wakeSystemText()
   }
 
   private projectChatState(entry: SystemChatEntry, state: ChatIntakeState): void {

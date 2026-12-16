@@ -162,3 +162,62 @@ it('refreshes the delivered original on history only after its own delivery sett
   expect(readOutcomes).toHaveLength(2)
   expect(sends()).toBe(2)
 })
+
+it('appends to the original running episode through its signed handoff while the machine is busy', async () => {
+  const target = {runtime_id:'original-agent',episode_id:'ordinary-episode'}
+  let submitted = false
+  rpc.callSensitive.mockImplementation(async (_port, method, params) => {
+    if (method === 'get_system_admin_chat_intake') {
+      if (submitted) {
+        expect(params.append_to).toEqual(target)
+        return {state:'received'}
+      }
+      return {state:'unconfirmed',active_turn:target}
+    }
+    expect(method).toBe('process_message')
+    expect(params.append_to).toEqual(target)
+    expect(params.message.content.text).toBe('private-follow')
+    expect(JSON.parse(Buffer.from(params.admin_chat_assertion.split('.')[1], 'base64url').toString()).append_to).toEqual(target)
+    submitted = true
+    return {decision_types:[],append_result:'appended'}
+  })
+  await send('follow')
+  await vi.waitFor(() => expect(submitted).toBe(true))
+  expect((await chat.getSystemTextIntake('follow','cancel_wait',login))?.state).toBe('received')
+  expect(turnCalls).toEqual([])
+  expect(rpc.callSensitive.mock.calls.filter(([,m])=>m==='process_message')).toHaveLength(1)
+})
+
+it.each(['refused','lost'])('requires an exact original refusal before returning a bound attempt to the normal queue: %s', async outcome => {
+  const target = {runtime_id:'old-agent',episode_id:'old-episode'}
+  const next = {runtime_id:'other-generation',episode_id:'new-unrelated-episode'}
+  const issued: Array<unknown> = []
+  let traced = false
+  rpc.callSensitive.mockImplementation(async (_port, method, params) => {
+    if (method === 'get_system_admin_chat_intake') {
+      if (traced) return {state:'received'}
+      return params.append_to ? {state:'unconfirmed'} : {state:'unconfirmed', active_turn:issued.length ? next : target}
+    }
+    issued.push(params.append_to)
+    if (params.append_to) {
+      if (outcome === 'lost') throw new Error('original reply unavailable')
+      return {decision_types:[],append_result:'not_received'}
+    }
+    traced = true
+    return {decision_types:[]}
+  })
+  await send('follow')
+  await vi.waitFor(() => expect(issued).toEqual([target]))
+  const expected = outcome === 'lost' ? 'needs_review' : 'waiting'
+  await vi.waitFor(async () => expect((await chat.getSystemTextIntake('follow'))?.state).toBe(expected))
+  await chat.stopSystemTextDispatch(); await turns.stop(); chat.close(); available = true; await open()
+  if (outcome === 'lost') {
+    expect((await chat.getSystemTextIntake('follow','cancel_wait',login))?.state).toBe('needs_review')
+    expect(issued).toEqual([target])
+    expect(turnCalls).toEqual([])
+  } else {
+    await vi.waitFor(() => expect(issued).toEqual([target,undefined]), {timeout:2500})
+    expect((await chat.getSystemTextIntake('follow'))?.state).toBe('received')
+    expect(turnCalls.some(p => p.action === 'request')).toBe(true)
+  }
+})

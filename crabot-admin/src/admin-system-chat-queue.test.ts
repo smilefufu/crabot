@@ -1,3 +1,4 @@
+import Database from 'better-sqlite3'
 import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -72,4 +73,20 @@ it('finishes a missing index only for its exact visible original after restartin
   expect((await chat.getSystemTextIntake('partial-index'))?.state).toBe('waiting')
   expect(JSON.parse(readFileSync(join(dir,'chat-request-index.json'),'utf8'))[0].user_message_id).toBe(chat.getMessages(1)[0].message_id)
   expect(rpc.callSensitive).not.toHaveBeenCalled()
+})
+
+it('reopens the same owner’s earlier inbox and preserves both a waiting and an uncertain original', async () => {
+  await send('waiting'); await send('uncertain')
+  chat.close()
+  const file = join(dir, 'system-chat-intake', 'ordinary.sqlite')
+  const prior = new Database(file)
+  try {
+    prior.exec('ALTER TABLE ingress DROP COLUMN append_to')
+    prior.prepare("UPDATE ingress SET phase='attempted' WHERE id=?").run('uncertain')
+  } finally { prior.close() }
+  chat = open(); await chat.loadData(); await chat.reconcileInboundDispatches()
+  rpc.callSensitive.mockResolvedValue({state:'unconfirmed'})
+  expect((await chat.getSystemTextIntake('waiting'))?.state).toBe('waiting')
+  expect((await chat.getSystemTextIntake('uncertain','cancel_wait',token))?.state).toBe('needs_review')
+  expect(rpc.callSensitive.mock.calls.map(c=>c[1])).toEqual(['get_system_admin_chat_intake'])
 })

@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { sha256CanonicalJson } from 'crabot-shared/dist/canonical-json.js'
 import { computeInboundFingerprintV1 } from './chat-inbound-fingerprint.js'
+import { isSystemAdminChatTurn, type SystemAdminChatTurn } from 'crabot-shared/dist/system-admin-chat-intake.js'
 import type { DesktopClaims } from './desktop-session.js'
 
 export interface SystemChatLogin {
@@ -46,6 +47,7 @@ export interface SystemChatEntry {
   phase: Phase
   created: number
   hidden: boolean
+  appendTo?: SystemAdminChatTurn
 }
 type Limits = { records: number; bytes: number; lifetimeMs: number }
 const requestId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
@@ -106,10 +108,15 @@ export class SystemChatIntake {
         this.db.exec(`CREATE TABLE owner (instance TEXT PRIMARY KEY) STRICT;
           CREATE TABLE ingress (id TEXT NOT NULL UNIQUE, body TEXT NOT NULL, digest TEXT NOT NULL, login TEXT NOT NULL,
             phase TEXT NOT NULL CHECK(phase IN ('prepared','presenting','waiting','authorization_required','attempted','received','delivered','execution_protection_blocked','cancelled','expired')),
-            created INTEGER NOT NULL, hidden INTEGER NOT NULL DEFAULT 0 CHECK(hidden IN (0,1))) STRICT`)
+            created INTEGER NOT NULL, hidden INTEGER NOT NULL DEFAULT 0 CHECK(hidden IN (0,1)), append_to TEXT) STRICT`)
         this.db.prepare('INSERT INTO owner VALUES (?)').run(instance)
       }).immediate()
       if (!isDeepStrictEqual(this.db.prepare('SELECT instance FROM owner').pluck().all(), [instance])) unavailable()
+      // Earlier protected inboxes have no bound attempts. Existing rows keep their original phases.
+      const columns = this.db.prepare("SELECT name FROM pragma_table_info('ingress') ORDER BY cid").pluck().all()
+      const previous = ['id','body','digest','login','phase','created','hidden']
+      if (isDeepStrictEqual(columns, previous)) this.db.exec('ALTER TABLE ingress ADD COLUMN append_to TEXT')
+      else if (!isDeepStrictEqual(columns, [...previous, 'append_to'])) unavailable()
       if (fresh) { syncDir(dir); syncDir(adminDir) }
       this.check()
       const size = this.size()
@@ -126,7 +133,7 @@ export class SystemChatIntake {
   get(id: string): SystemChatEntry | undefined {
     this.check()
     const row = this.db.prepare('SELECT * FROM ingress WHERE id=? AND length(CAST(body AS BLOB))<=?')
-      .get(id, this.limits.bytes) as { body: string; digest: string; login: string; phase: Phase; created: number; hidden: number } | undefined
+      .get(id, this.limits.bytes) as { body: string; digest: string; login: string; phase: Phase; created: number; hidden: number; append_to: string | null } | undefined
     if (!row) {
       if (this.db.prepare('SELECT 1 FROM ingress WHERE id=?').get(id)) unavailable()
       return
@@ -138,7 +145,10 @@ export class SystemChatIntake {
       || !isDeepStrictEqual(original, freezeSystemChatText(id, m.platform_message_id, m.content.text, m.platform_timestamp))
       || sha256CanonicalJson(original) !== row.digest || login.instance_id !== this.instance
       || !isDeepStrictEqual(login, systemChatLogin(this.instance, { sub: 'admin', e: login.epoch, exp: login.exp, desktop: login.desktop }, 0))) unavailable()
-    return { original, login, phase: row.phase, created: row.created, hidden: row.hidden === 1 }
+    const appendTo: unknown = row.append_to === null ? undefined : JSON.parse(row.append_to)
+    if (row.append_to !== null && (!isSystemAdminChatTurn(appendTo) || JSON.stringify(appendTo) !== row.append_to)) unavailable()
+    return { original, login, phase: row.phase, created: row.created, hidden: row.hidden === 1,
+      ...(isSystemAdminChatTurn(appendTo) ? {appendTo} : {}) }
   }
 
   prepare(original: SystemChatOriginal, login: SystemChatLogin, now: number): SystemChatEntry {
@@ -184,16 +194,20 @@ export class SystemChatIntake {
     this.check()
     return this.db.prepare('SELECT id FROM ingress ORDER BY rowid LIMIT ?').pluck().all(this.limits.records) as string[]
   }
-  private move(entry: SystemChatEntry, phase: Phase, login = entry.login): boolean {
+  private move(entry: SystemChatEntry, phase: Phase, login = entry.login, appendTo: SystemAdminChatTurn | null = entry.appendTo ?? null): boolean {
     this.check()
-    return this.db.prepare('UPDATE ingress SET phase=?, login=? WHERE id=? AND phase=? AND digest=? AND login=? AND hidden=?')
-      .run(phase, JSON.stringify(login), entry.original.request_id, entry.phase, sha256CanonicalJson(entry.original), JSON.stringify(entry.login), Number(entry.hidden)).changes === 1
+    return this.db.prepare('UPDATE ingress SET phase=?, login=?, append_to=? WHERE id=? AND phase=? AND digest=? AND login=? AND hidden=? AND append_to IS ?')
+      .run(phase, JSON.stringify(login), appendTo ? JSON.stringify(appendTo) : null, entry.original.request_id, entry.phase,
+        sha256CanonicalJson(entry.original), JSON.stringify(entry.login), Number(entry.hidden), entry.appendTo ? JSON.stringify(entry.appendTo) : null).changes === 1
   }
   present(entry: SystemChatEntry): boolean { return entry.phase === 'prepared' && this.move(entry, 'presenting') }
   publish(entry: SystemChatEntry): boolean { return entry.phase === 'presenting' && this.move(entry, 'waiting') }
-  begin(entry: SystemChatEntry, now: number): boolean {
-    return entry.phase === 'waiting' && now >= entry.created && now < entry.created + this.limits.lifetimeMs
-      && now < entry.login.exp * 1000 && this.move(entry, 'attempted')
+  begin(entry: SystemChatEntry, now: number, appendTo?: SystemAdminChatTurn): boolean {
+    return (appendTo === undefined || isSystemAdminChatTurn(appendTo)) && entry.phase === 'waiting' && now >= entry.created && now < entry.created + this.limits.lifetimeMs
+      && now < entry.login.exp * 1000 && this.move(entry, 'attempted', entry.login, appendTo ?? null)
+  }
+  declineAppend(entry: SystemChatEntry, target: SystemAdminChatTurn): boolean {
+    return entry.phase === 'attempted' && isDeepStrictEqual(entry.appendTo, target) && this.move(entry, 'waiting')
   }
   requireAuthorization(entry: SystemChatEntry): boolean { return entry.phase === 'waiting' && this.move(entry, 'authorization_required') }
   renew(entry: SystemChatEntry, login: SystemChatLogin, now: number): boolean {
