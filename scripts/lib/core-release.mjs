@@ -105,7 +105,12 @@ export async function writeCoreRelease(directory, release) {
 }
 
 // Ordinary installed startup checks metadata and its fixed CLI entry only.
-export async function readInstalledCoreRelease(directory, { version, platform = process.platform, arch = process.arch } = {}) {
+export async function readInstalledCoreRelease(directory, options) {
+  return (await readInstalledCoreInventory(directory, options)).metadata
+}
+
+// The selected inventory is returned from the same read that checked its digest.
+export async function readInstalledCoreInventory(directory, { version, platform = process.platform, arch = process.arch } = {}) {
   try {
     const root = await fs.realpath(directory)
     const read = async (name, maximum) => {
@@ -127,7 +132,7 @@ export async function readInstalledCoreRelease(directory, { version, platform = 
     if (index.schema_version !== 1 || entry?.type !== 'file' || !Number.isSafeInteger(entry.size)
       || entry.size > 16 * 1024 * 1024 || !/^[a-f0-9]{64}$/.test(entry.sha256)
       || !file.isFile() || file.size !== entry.size || await hashFile(cli) !== entry.sha256) fail()
-    return metadata
+    return { metadata, files: index.files }
   } catch { fail() }
 }
 

@@ -183,4 +183,4 @@ function unpreparedWindowsExecutionReasons(loadNative = () => require('./process
   return reasons
 }
 
-module.exports = { createWindowsMxcExecutionOwner, unpreparedWindowsExecutionReasons }
+module.exports = { createWindowsMxcExecutionOwner, unpreparedWindowsExecutionReasons, digest }

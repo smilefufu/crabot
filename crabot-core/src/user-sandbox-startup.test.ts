@@ -86,6 +86,32 @@ it('refuses to derive a running policy from a stale or unselected user release',
   expect(() => unpreparedUserSandbox(core)).toThrow('不是当前版本')
 })
 
+it('reports a damaged Windows installation to management without admitting work or probing on every read', async () => {
+  const { core, root } = installation('user')
+  const original = Object.getOwnPropertyDescriptor(process, 'platform')!
+  const materials = require('../../scripts/lib/windows-execution-material.cjs')
+  const probe = vi.spyOn(materials, 'readWindowsWorkInstallation').mockRejectedValue(new Error('missing original'))
+  const base = vi.spyOn(require('../../scripts/lib/windows-execution-owner.cjs'), 'unpreparedWindowsExecutionReasons')
+    .mockReturnValue(['PROFILE_UNQUALIFIED'])
+  try {
+    Object.defineProperty(process, 'platform', { ...original, value: 'win32' })
+    const protection = unpreparedUserSandbox(core, root)!
+    expect(probe).not.toHaveBeenCalled()
+    await protection.bindWindowsInstallation!('original-generation')
+    for (let i = 0; i < 2; i++) {
+      const status = await protection.observe()
+      expect(status).toMatchObject({ state: 'not_ready', reason_codes: ['PROFILE_UNQUALIFIED', 'BACKEND_UNAVAILABLE'] })
+      await expect(protection.assertReady()).rejects.toThrow()
+    }
+    expect(probe).toHaveBeenCalledOnce()
+    expect(probe).toHaveBeenCalledWith(expect.objectContaining({ coreRoot: core, dataDir: root, generation: 'original-generation' }))
+  } finally {
+    probe.mockRestore()
+    base.mockRestore()
+    Object.defineProperty(process, 'platform', original)
+  }
+})
+
 it('keeps a selected Windows installation unavailable and reports the original base checks once per startup', async () => {
   const { core } = installation('user')
   const windows = require('../../scripts/lib/windows-execution-owner.cjs')

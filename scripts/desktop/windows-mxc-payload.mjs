@@ -5,8 +5,11 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 
 const directory = 'crabot-native/vendor/mxc/1.1.0/win32-x64'
+export const windowsMxcImage = Object.freeze({
+  relative: directory + '/wxc-exec.exe', size: 12700472, sha256: 'cb8f9253a2288bbb5e980d63216068ea3b640ebaf845ba3fccc0d3fe822f7a0d',
+})
 const files = [
-  ['wxc-exec.exe', 12700472, 'cb8f9253a2288bbb5e980d63216068ea3b640ebaf845ba3fccc0d3fe822f7a0d'],
+  ['wxc-exec.exe', windowsMxcImage.size, windowsMxcImage.sha256],
   ['LICENSE', 1140, 'd9a1b1e30d633d5732ea18e3cba9538d293ebc53e1a9e4e96ab739e0c5c4f1cb'],
   ['THIRD-PARTY-NOTICES.txt', 492327, '595c973b4a4cf9e3ef235444e0abc2a8aecf4786ea6d0de592877a3289a5547f'],
 ]

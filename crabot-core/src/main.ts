@@ -36,13 +36,14 @@ async function main(): Promise<void> {
     || path.join(homedir(), '.crabot', PORT_OFF > 0 ? `data-${PORT_OFF}` : 'data')
   const userSandbox = managedSystem ? undefined : unpreparedUserSandbox(CRABOT_ROOT, DATA_DIR)
   if (userSandbox?.closeWindowsUserSandboxSetting) process.once('exit', userSandbox.closeWindowsUserSandboxSetting)
-  const managedStartup = Boolean(process.env.CRABOT_INSTANCE_GENERATION)
+  const managedGeneration = process.env.CRABOT_INSTANCE_GENERATION
   const locks = require('../../scripts/lib/cli-lock.mjs')
   let startupLock: string | undefined
-  if (managedStartup) {
+  if (managedGeneration) {
     require('../../scripts/lib/mm-startup.cjs').verifyManagedMmStartup({
-      root: CRABOT_ROOT, dataDir: DATA_DIR, generation: process.env.CRABOT_INSTANCE_GENERATION,
+      root: CRABOT_ROOT, dataDir: DATA_DIR, generation: managedGeneration,
     })
+    await userSandbox?.bindWindowsInstallation?.(managedGeneration)
   } else {
     // Direct/dev startup prepares data before publishing its own PID or ingress.
     fs.mkdirSync(DATA_DIR, { recursive: true })
@@ -171,7 +172,7 @@ async function main(): Promise<void> {
     require('../../scripts/lib/process-identity.cjs').inspectPeerCredentials,
     { inFlight: 4, frameBytes: 65536, pendingBytes: 131080, requestMs: 45000 })
   // An unverified startup can still serve management, but never acquires work brokers.
-  const protectedUser = managedStartup ? await userSandbox?.bindProtectedWork?.().catch(() => undefined) : undefined
+  const protectedUser = managedGeneration ? await userSandbox?.bindProtectedWork?.().catch(() => undefined) : undefined
   const workOwner = managedSystem?.owner ?? protectedUser?.owner
   const agentMcpDomains = workOwner ? new ExecutionAgentMcpRegistry(32) : undefined
   const installedExecutionProfile = workOwner ? readWorkProfile() : undefined
@@ -222,7 +223,7 @@ async function main(): Promise<void> {
       && require('../../scripts/lib/cli-location.cjs').assertSelectedCli(CRABOT_ROOT)?.scope === 'system'
       ? (params, current) => require('../../scripts/lib/system-execution-control.mjs')
         .requestManagedSystemExecutionTurn(CRABOT_ROOT, managedSystem, params, current) : undefined,
-    allowDevelopmentAdminChat: !managedStartup && isDevelopmentTree(CRABOT_ROOT),
+    allowDevelopmentAdminChat: !managedGeneration && isDevelopmentTree(CRABOT_ROOT),
     observeExecutionProtection: managedSystem ? () => require('../../scripts/lib/system-execution-control.mjs')
       .observeManagedSystemExecutionProtection(CRABOT_ROOT, managedSystem) : undefined,
     observeUserSandboxProtection: protectedUser?.observe ?? userSandbox?.observe,

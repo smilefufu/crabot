@@ -67,6 +67,17 @@ export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
     ? linuxUserSandboxReadback(coreRoot, dataDir, version) : undefined
   return {
     bindProtectedWork: linux?.bindProtectedWork,
+    // Only the admitted managed Core may bind its original installation. A
+    // successful read alone never changes PROFILE_UNQUALIFIED to ready.
+    bindWindowsInstallation: windowsReasons && dataDir ? async (generation: string) => {
+      try {
+        return await require('../../scripts/lib/windows-execution-material.cjs')
+          .readWindowsWorkInstallation({ coreRoot, dataDir, installation, generation })
+      } catch {
+        if (!windowsReasons.includes('BACKEND_UNAVAILABLE')) windowsReasons.push('BACKEND_UNAVAILABLE')
+        return undefined
+      }
+    } : undefined,
     createUserSandboxSettingAuthority: linux?.createUserSandboxSettingAuthority ?? createWindowsSetting,
     closeWindowsUserSandboxSetting: windows ? () => {
       if (closed) return
