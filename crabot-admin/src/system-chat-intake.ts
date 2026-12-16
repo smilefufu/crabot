@@ -167,6 +167,7 @@ export class SystemChatIntake {
     this.db.prepare("DELETE FROM ingress WHERE phase IN ('received','delivered','cancelled','expired','execution_protection_blocked') AND created<=?")
       .run(now - Math.max(legacyDedupMs, this.limits.lifetimeMs))
   }
+  expiresAt(entry: SystemChatEntry): number { return entry.created + this.limits.lifetimeMs }
   waiting(now: number): string[] {
     this.check(); this.expire(now)
     return this.db.prepare("SELECT id FROM ingress WHERE phase='waiting' ORDER BY rowid LIMIT ?")

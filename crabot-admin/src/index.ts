@@ -7465,8 +7465,9 @@ export class AdminModule extends ModuleBase {
       this.startSystemChannelIntake()
       this.systemTurns ??= new SystemExecutionTurn(
         params => this.rpcClient.callModuleManagerSensitive('system_execution_turn', params, this.config.moduleId, { timeoutMs: 2000 }),
-        () => { void this.systemScheduleDispatch?.wake(); this.systemChannelDispatch?.wake() },
+        () => { void this.systemScheduleDispatch?.wake(); this.systemChannelDispatch?.wake(); this.chatManager?.wakeSystemText() },
       )
+      if (this.cutoverActivated) this.chatManager?.startSystemTextDispatch(this.systemTurns)
       if (this.systemChannelStore && !this.systemChannelDispatch) {
         this.systemChannelDispatch = new SystemChannelDispatch(this.systemChannelStore, this.systemTurns,
           params => this.rpcClient.callModuleManagerSensitive('system_channel_handoff', params, this.config.moduleId, { timeoutMs: 4000 }),
@@ -7549,7 +7550,7 @@ export class AdminModule extends ModuleBase {
     this.systemScheduleStore = undefined
     this.scheduleAdmissions.clear()
     this.systemTurns = undefined
-    try { await Promise.all([dispatch?.stop(), channel?.stop(), turns?.stop()]) }
+    try { await Promise.all([dispatch?.stop(), channel?.stop(), this.chatManager?.stopSystemTextDispatch(), turns?.stop()]) }
     catch { console.warn('[Admin] 定时执行机会归还未确认，等待原服务核实或到期。') }
     finally { store?.close(); channelStore?.close() }
   }

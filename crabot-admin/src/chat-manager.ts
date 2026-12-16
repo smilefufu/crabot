@@ -18,6 +18,7 @@ import { AdminChatAssertions } from './admin-chat-assertions.js'
 import { ChatRequestIndex } from './chat-request-index.js'
 import { ChatDeliveryJournalStore, type ChatDeliveryJournalRecord } from './chat-delivery-journal.js'
 import { MediaStore } from './media-store.js'
+import type { SystemExecutionTurn, SystemExecutionTurnHandle } from './system-execution-turn.js'
 import { computeInboundFingerprintV1 } from './chat-inbound-fingerprint.js'
 import { durableAtomicWriteFile } from './durable-file.js'
 import { SystemChatIntake, chatIntakeError, chatIntakeHttpError, freezeSystemChatText, systemChatLogin,
@@ -122,6 +123,10 @@ export class ChatManager {
   /** P6-A §3.4/§11.8：delivery 事务 journal（prepared/committing/committed/rolled_back）。 */
   private readonly deliveryJournal: ChatDeliveryJournalStore
   private systemTextStore?: SystemChatIntake
+  private systemTextTurns?: SystemExecutionTurn
+  private systemTextPump?: Promise<void>
+  private systemTextWakeRequested = false
+  private systemTextSlot?: {id:string; handle:SystemExecutionTurnHandle}
   private systemHistoryReadable = true
   private historyWrites = Promise.resolve()
   private readonly legacyTextIntakes = new Map<string, { requestId: string; state: ChatIntakeState }>()
@@ -543,6 +548,139 @@ export class ChatManager {
     }
   }
 
+  /** One dispatcher shares this instance's turn with schedules and channels. Original content stays in this store. */
+  startSystemTextDispatch(turns: SystemExecutionTurn): void {
+    if (!this.managedSystemText || this.inboundAbort.signal.aborted || this.systemTextTurns === turns) return
+    this.systemTextTurns = turns
+    this.wakeSystemText()
+  }
+
+  wakeSystemText(): void {
+    const turns = this.systemTextTurns
+    if (!turns || this.inboundAbort.signal.aborted) return
+    this.systemTextWakeRequested = true
+    if (this.systemTextPump) return
+    this.systemTextPump = Promise.resolve().then(async () => {
+      while (this.systemTextWakeRequested && this.systemTextTurns === turns) {
+        this.systemTextWakeRequested = false
+        const store = this.systemInbox()
+        if (!store) break
+        for (const id of store.waiting(Date.now())) {
+          if (this.systemTextTurns !== turns || !await this.dispatchWaitingText(store, id, turns)) break
+        }
+      }
+    }).catch(() => {
+      console.warn('[Admin] 未能核实本人待发的文字。请检查聊天原件、后台存储和执行保护，再核对原请求。')
+    }).finally(() => {
+      this.systemTextPump = undefined
+      if (this.systemTextWakeRequested && this.systemTextTurns) this.wakeSystemText()
+    })
+  }
+
+  async stopSystemTextDispatch(): Promise<void> {
+    this.systemTextTurns = undefined
+    this.systemTextWakeRequested = false
+    try { await this.systemTextSlot?.handle.finish() }
+    finally { await this.systemTextPump }
+  }
+
+  private async readSystemAgentOutcome(entry: SystemChatEntry, port: number) {
+    const reply = await this.rpcClient.callSensitive(port, 'get_system_admin_chat_intake', {
+      manager_key: 'admin-web::admin-chat', request_id: entry.original.request_id,
+      payload_sha256: sha256CanonicalJson(entry.original.message),
+    }, 'admin-web', { timeoutMs: 2500 })
+    if (!isSystemAdminChatIntakeResult(reply)) throw new Error('无法核实原 Agent 的文字收件记录。')
+    return reply
+  }
+
+  private async confirmSystemAgentOutcome(store: SystemChatIntake, entry: SystemChatEntry, port?: number): Promise<void> {
+    if (entry.phase !== 'attempted' && entry.phase !== 'received') return
+    try {
+      const current = port ?? await this.resolveAgentPort()
+      if (!current || this.inboundAbort.signal.aborted) return
+      const result = await this.readSystemAgentOutcome(entry, current)
+      if (!this.inboundAbort.signal.aborted && result.state !== 'unconfirmed' && result.state !== 'conflict') {
+        store.confirm(entry, result.state)
+      }
+    } catch { /* An unavailable or incomplete original receipt can never authorize another send. */ }
+  }
+
+  private async dispatchWaitingText(store: SystemChatIntake, id: string, turns: SystemExecutionTurn): Promise<boolean> {
+    const live = () => this.systemTextTurns === turns && !this.inboundAbort.signal.aborted
+    const waiting = async () => {
+      const entry = store.current(id, Date.now())
+      if (entry?.phase !== 'waiting' || !live() || !this.systemHistoryReadable || !this.sameSystemIndex(entry)
+        || (!entry.hidden && !this.sameSystemHistory(entry))) return
+      if (!await this.checkWaitingLogin?.(entry.login)) {
+        if (live() && store.requireAuthorization(entry)) this.projectChatState(entry, 'authorization_required')
+        return
+      }
+      if (live()) return entry
+    }
+    const entry = await this.requestIndex.withMutex(id, waiting)
+    if (!entry || !live()) return true
+    if (!this.verifyExecutionReady) return false
+    await this.verifyExecutionReady()
+    const initialPort = await this.resolveAgentPort()
+    if (!live() || !initialPort) return false
+    const hint = await this.readSystemAgentOutcome(entry, initialPort)
+    if (!live() || hint.state !== 'unconfirmed' || hint.active_turn) return false
+    if (store.current(id, Date.now())?.phase !== 'waiting') return true
+    const handle = turns.tryStart()
+    if (!handle) return false
+    this.systemTextSlot = { id, handle }
+    const expires = Math.min(store.expiresAt(entry), entry.login.exp * 1000)
+    const expiry = setTimeout(() => { void handle.finish().catch(() => {}) }, Math.max(0, expires - Date.now())).unref()
+    try {
+      if (!await handle.ready || !live() || !handle.isCurrent()) return store.get(id)?.phase !== 'waiting'
+      const delivery = await this.requestIndex.withMutex(id, async () => {
+        await this.verifyExecutionReady!()
+        const port = await this.resolveAgentPort()
+        const original = await waiting()
+        if (!original || !port || port !== initialPort || !live() || !handle.isCurrent() || Date.now() >= expires) return
+        if (!store.begin(original, Date.now())) return
+        // The durable transition can outlast the short opportunity. From here only the Agent may prove the result.
+        if (!handle.isCurrent() || Date.now() >= expires) return
+        const assertion = this.assertions.issue({requestId:id, payloadSha256:sha256CanonicalJson(original.original.message)})
+        const sent = this.rpcClient.callSensitive(port, 'process_message', {
+          message: original.original.message, source_type:'admin_chat', callback_info:{source_module_id:'admin-web',request_id:id},
+          admin_chat_assertion: assertion,
+        }, 'admin-web', { timeoutMs: 3000 }).catch(() => undefined)
+        return { port, sent }
+      })
+      if (!delivery) return store.get(id)?.phase !== 'waiting'
+      await delivery.sent
+      if (!live()) return false
+      const state = await this.requestIndex.withMutex(id, async () => {
+        const attempted = store.get(id)
+        if (!attempted || !live()) return
+        await this.confirmSystemAgentOutcome(store, attempted, delivery.port)
+        if (!live()) return
+        const state = await this.systemTextState(store, store.get(id)!)
+        this.projectChatState(attempted, state)
+        return state
+      })
+      return state === 'received' || state === 'delivered' || state === 'execution_protection_blocked'
+    } finally {
+      clearTimeout(expiry)
+      try { await handle.finish() }
+      finally { this.systemTextSlot = undefined }
+    }
+  }
+
+  private releaseWaitingText(id: string): void {
+    if (this.systemTextSlot?.id === id) void this.systemTextSlot.handle.finish().catch(() => {})
+    this.wakeSystemText()
+  }
+
+  private projectChatState(entry: SystemChatEntry, state: ChatIntakeState): void {
+    if (entry.hidden || !this.sameSystemHistory(entry)) return
+    const id = entry.original.request_id, key = entry.original.message.platform_message_id
+    if (this.legacyTextIntakes.get(key)?.state === state) return
+    this.legacyTextIntakes.set(key, {requestId:id, state})
+    this.pushToClient({type:'chat_intake_changed',request_id:id})
+  }
+
   private systemInbox(create = false): SystemChatIntake | undefined {
     if (!this.managedSystemText || this.inboundAbort.signal.aborted) return
     if (this.systemTextStore) return this.systemTextStore
@@ -624,6 +762,7 @@ export class ChatManager {
         const state = await this.systemTextState(store, entry)
         const key = entry.original.message.platform_message_id
         this.legacyTextIntakes.set(key, {requestId:id, state})
+        if (state === 'waiting') this.wakeSystemText()
         return {...this.messages.get(key)!, intake:{request_id:id,state}}
       })
     } catch (error) {
@@ -635,7 +774,7 @@ export class ChatManager {
   private async systemTextState(store: SystemChatIntake, entry: SystemChatEntry): Promise<ChatIntakeState> {
     if (!this.sameSystemIndex(entry) || (!entry.hidden && !this.sameSystemHistory(entry))) return 'needs_review'
     if (entry.phase === 'waiting' && (!await this.checkWaitingLogin?.(entry.login) || entry.login.exp * 1000 <= Date.now())) {
-      store.requireAuthorization(entry)
+      if (store.requireAuthorization(entry)) this.releaseWaitingText(entry.original.request_id)
     }
     const phase = store.current(entry.original.request_id,Date.now())?.phase
     return !phase || phase === 'prepared' || phase === 'presenting' || phase === 'attempted' ? 'needs_review' : phase
@@ -649,18 +788,19 @@ export class ChatManager {
       const inbox = this.systemInbox(), fresh = inbox?.get(requestId)
       if (inbox && fresh) {
         if (fresh.hidden || !this.sameSystemHistory(fresh)) return
+        await this.confirmSystemAgentOutcome(inbox, fresh)
         let state = await this.systemTextState(inbox, fresh)
         if (action && jwt && this.sameSystemIndex(fresh)) {
           const grant = await this.verifiedSystemLogin(jwt)
           const current = inbox.get(requestId)!
-          if (action === 'cancel_wait') inbox.cancel(requestId,Date.now())
-          if (action === 'reauthorize' && state === 'authorization_required') inbox.renew(current,grant,Date.now())
+          if (action === 'cancel_wait' && inbox.cancel(requestId, Date.now()) === 'cancelled') {
+            this.releaseWaitingText(requestId)
+          }
+          if (action === 'reauthorize' && state === 'authorization_required' && inbox.renew(current, grant, Date.now())) this.wakeSystemText()
           state = await this.systemTextState(inbox, inbox.get(requestId)!)
         }
         if (this.inboundAbort.signal.aborted || !this.sameSystemHistory(fresh)) return
-        const previous = this.legacyTextIntakes.get(fresh.original.message.platform_message_id)
-        this.legacyTextIntakes.set(fresh.original.message.platform_message_id, {requestId,state})
-        if (previous?.state !== state) this.pushToClient({type:'chat_intake_changed',request_id:requestId})
+        this.projectChatState(fresh, state)
         return {request_id:requestId,state}
       }
       const index = this.requestIndex.get(requestId)

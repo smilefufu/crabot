@@ -1,0 +1,109 @@
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { ChatManager } from './chat-manager.js'
+import { MediaStore } from './media-store.js'
+import { SystemExecutionTurn } from './system-execution-turn.js'
+import type { SystemExecutionTurnParams } from 'crabot-shared/dist/system-execution-turn.js'
+import type { RpcClient } from 'crabot-shared'
+
+let dir: string, chat: ChatManager, ownerEpoch: number, available: boolean
+let turns: SystemExecutionTurn
+const turnCalls: SystemExecutionTurnParams[] = []
+const rpc = { callSensitive: vi.fn() }
+const seen = new Set<string>()
+const login = 'qa-only'
+const send = (id: string) => chat.handleInboundMessage({ request_id: id, text: 'private-' + id, files: [] }, login)
+async function open() {
+  chat = new ChatManager(dir, rpc as unknown as RpcClient, async () => 45, 'qa',
+    async t => t === login ? { sub: 'admin', e: ownerEpoch, exp: 2e9 } : null, new MediaStore(dir), async () => {}, true,
+    async grant => grant.epoch === ownerEpoch)
+  await chat.loadData()
+  await chat.reconcileInboundDispatches()
+  turns = new SystemExecutionTurn(async params => {
+    turnCalls.push(params)
+    return params.action === 'finish' ? { state: 'finished', turn_id: params.turn_id }
+      : available ? { state: 'ready', turn_id: params.turn_id, valid_for_ms: 2000 }
+      : { state: 'waiting', turn_id: params.turn_id, retry_after_ms: 250 }
+  }, () => chat.wakeSystemText())
+  chat.startSystemTextDispatch(turns)
+}
+beforeEach(async () => {
+  vi.stubEnv('CRABOT_INSTANCE_ID', 'synthetic-owner')
+  dir = mkdtempSync(join(realpathSync(tmpdir()), 'cq-chat-turn-'))
+  seen.clear(); turnCalls.length = 0; ownerEpoch = 1; available = false
+  rpc.callSensitive.mockReset().mockImplementation(async (_port, method, params) => {
+    if (method === 'get_system_admin_chat_intake') return { state: seen.has(params.request_id) ? 'received' : 'unconfirmed' }
+    if (method === 'process_message') {
+      expect(typeof params.admin_chat_assertion).toBe('string')
+      expect(params.source_type).toBe('admin_chat')
+      expect(params.message.content.text).toBe('private-' + params.callback_info.request_id)
+      seen.add(params.callback_info.request_id)
+      return { decision_types: [] }
+    }
+    throw Error('unknown method')
+  })
+  await open()
+})
+afterEach(async () => { await chat.stopSystemTextDispatch(); await turns.stop(); chat.close(); vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }) })
+
+it('cancels only the waiting original, rotates its opportunity, sends the next original once and retains owner delivery evidence', async () => {
+  await send('first'); await send('second')
+  await vi.waitFor(() => expect(turnCalls.some(c => c.action === 'request')).toBe(true))
+  expect(seen.size).toBe(0)
+  expect(await chat.getSystemTextIntake('first', 'cancel_wait', login)).toEqual({ request_id: 'first', state: 'cancelled' })
+  available = true
+  await vi.waitFor(() => expect(seen.has('second')).toBe(true), { timeout: 2500 })
+  expect(seen.has('first')).toBe(false)
+  expect((await chat.getSystemTextIntake('second'))?.state).toBe('received')
+  await vi.waitFor(() => expect(new Set(turnCalls.filter(c => c.action === 'finish').map(c => c.turn_id)).size).toBe(2))
+  expect(turnCalls.every(c => Object.keys(c).sort().join(',') === 'action,turn_id')).toBe(true)
+  const count = rpc.callSensitive.mock.calls.filter(c => c[1] === 'process_message').length
+  expect(count).toBe(1)
+})
+
+it('keeps an unknown attempted original across stop and restart, and only reads the late Agent receipt', async () => {
+  available = true
+  let business = 0
+  rpc.callSensitive.mockImplementation(async (_port, method) => {
+    if (method === 'get_system_admin_chat_intake') return { state: seen.size ? 'received' : 'unconfirmed' }
+    business++
+    throw new Error('response lost')
+  })
+  await send('lost')
+  await vi.waitFor(() => expect(business).toBe(1))
+  expect((await chat.getSystemTextIntake('lost'))?.state).toBe('needs_review')
+  await chat.stopSystemTextDispatch(); await turns.stop(); chat.close()
+  await open()
+  expect((await chat.getSystemTextIntake('lost','cancel_wait',login))?.state).toBe('needs_review')
+  seen.add('exact original')
+  expect((await chat.getSystemTextIntake('lost'))?.state).toBe('received')
+  expect(business).toBe(1)
+})
+
+it('cancels during the original Agent lookup without requesting any execution opportunity', async () => {
+  let complete!: () => void
+  const pending = new Promise<void>(resolve => { complete = resolve })
+  const queried = vi.fn()
+  rpc.callSensitive.mockImplementation(async (_port, method) => {
+    if (method === 'get_system_admin_chat_intake') { queried(); await pending; return {state:'unconfirmed'} }
+    throw new Error('unexpected business')
+  })
+  await send('before-turn')
+  await vi.waitFor(() => expect(queried).toHaveBeenCalledOnce())
+  expect((await chat.getSystemTextIntake('before-turn','cancel_wait',login))?.state).toBe('cancelled')
+  complete()
+  await new Promise(resolve => setTimeout(resolve, 300))
+  expect(turnCalls).toEqual([])
+  expect(rpc.callSensitive.mock.calls.some(([,method]) => method === 'process_message')).toBe(false)
+})
+
+it('withdraws this waiting opportunity when a fresh history read proves its login expired', async () => {
+  await send('old-epoch')
+  await vi.waitFor(() => expect(turnCalls.some(c => c.action === 'request')).toBe(true))
+  ownerEpoch++
+  expect((await chat.visibleSystemHistory(10))[0].intake?.state).toBe('authorization_required')
+  await vi.waitFor(() => expect(turnCalls.some(c => c.action === 'finish')).toBe(true), {timeout:800})
+  expect(seen.size).toBe(0)
+})
