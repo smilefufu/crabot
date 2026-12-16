@@ -6,7 +6,10 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
+import { readExecutionRuntime } from '../execution-runtime.mjs'
+import { readExecutionImages } from '../execution-images.mjs'
 
 test('release verification requires LSP and rejects an old Git server left by incremental compilation', async t => {
   const stage = await fs.mkdtemp(join(tmpdir(), 'crabot-mcp-stage-'))
@@ -39,6 +42,35 @@ test('Core staging bootstrap does not load the native binary it still needs to b
   assert.deepEqual(JSON.parse(stdout), { native_loaded: false })
 })
 
+
+test('Mac Core ignores stale Linux inputs while other builds still verify any inputs present', async t => {
+  const entry = new URL('../../desktop/stage-core.mjs', import.meta.url)
+  const source = ts.createSourceFile(entry.pathname, await fs.readFile(entry, 'utf8'), ts.ScriptTarget.Latest, true)
+  const declarations = source.statements.filter(statement => ts.isVariableStatement(statement)
+    && ['execution', 'images'].includes(statement.declarationList.declarations[0].name.getText(source)))
+  assert.equal(declarations.length, 2)
+  // Run the staging entry's input selection and original readers without compiling a complete release.
+  const selection = '(async () => {' + declarations.map(statement => statement.getText(source)).join('\n') + '\nreturn [execution, images]})()'
+  const root = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'crabot-stage-backend-')))
+  t.after(() => fs.rm(root, { recursive: true, force: true }))
+  const read = async platform => Array.from(await runInNewContext(selection, {
+    root, process: { platform }, readExecutionRuntime, readExecutionImages,
+  }))
+  for (const platform of ['darwin', 'linux', 'win32']) assert.deepEqual(await read(platform), [null, null])
+
+  const runtime = join(root, '.execution-runtime')
+  await fs.mkdir(runtime)
+  await fs.mkdir(join(root, '.execution-images'))
+  assert.deepEqual(await read('darwin'), [null, null])
+  for (const platform of ['linux', 'win32']) {
+    await assert.rejects(read(platform), { code: 'ENOENT', path: join(runtime, 'ready.json') })
+  }
+  await fs.rmdir(runtime)
+  assert.deepEqual(await read('darwin'), [null, null])
+  for (const platform of ['linux', 'win32']) {
+    await assert.rejects(read(platform), { code: 'CRABOT_EXECUTION_INSTALL_UNVERIFIED' })
+  }
+})
 
 test('sealed Core provides the managed host while advertised Channels remain npm-only', async () => {
   const strings = async (file, name) => {
