@@ -7,8 +7,9 @@ import type { MediaHandleRecord } from 'crabot-shared'
 
 // MediaFetchManager uses this same upper bound for a known attachment size.
 const MAX_BYTES = 100 * 1024 * 1024
+type CacheMetadata = Pick<MediaHandleRecord, 'filename' | 'size' | 'downloaded_file_path'>
 
-function extension(record: MediaHandleRecord): string {
+function extension(record: CacheMetadata): string {
   const suffix = extname(record.filename ?? '')
   return /^\.[A-Za-z0-9]{1,8}$/.test(suffix) ? suffix : '.bin'
 }
@@ -17,7 +18,7 @@ function cacheId(id: string, sha256: string): string {
   return createHash('sha256').update(id + ':' + sha256).digest('hex')
 }
 
-export async function checkWechatFileLocation(dir: string, record: MediaHandleRecord, file: string): Promise<void> {
+export async function checkWechatFileLocation(dir: string, record: CacheMetadata, file: string): Promise<void> {
   const suffix = extension(record)
   if (dirname(file) !== dir || !file.endsWith(suffix) || !/^[a-f0-9]{64}$/.test(basename(file, suffix))) throw new Error('微信原附件缓存位置不符。')
   const stat = await lstat(file).catch((error: NodeJS.ErrnoException) => {
@@ -30,7 +31,7 @@ export async function checkWechatFileLocation(dir: string, record: MediaHandleRe
   }
 }
 
-export async function checkWechatCachedFile(dir: string, id: string, record: MediaHandleRecord, file: string): Promise<void> {
+export async function checkWechatCachedFile(dir: string, id: string, record: CacheMetadata, file: string): Promise<void> {
   await checkWechatFileLocation(dir, record, file)
   const fd = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW)
   try {
@@ -49,6 +50,12 @@ export async function checkWechatCachedFile(dir: string, id: string, record: Med
   } finally {
     await fd.close()
   }
+}
+
+export async function persistWechatCacheFile(dir: string, id: string, record: CacheMetadata, bytes: Buffer): Promise<string> {
+  const key = cacheId(id, createHash('sha256').update(bytes).digest('hex'))
+  if (record.downloaded_file_path && record.downloaded_file_path !== join(dir, key + extension(record))) throw new Error('重新获取的微信原附件与已保存的内容不同。')
+  return persistBoundChannelFile(dir, key, extension(record), bytes)
 }
 
 export async function downloadWechatOriginalFile(url: string, dir: string, id: string, record: MediaHandleRecord,
@@ -76,10 +83,7 @@ export async function downloadWechatOriginalFile(url: string, dir: string, id: s
   if (record.size !== undefined && size !== record.size) throw new Error('微信原附件大小不符。')
   await requireCurrent()
   await mkdir(dir, { recursive: true, mode: 0o700 })
-  const bytes = Buffer.concat(parts, size)
-  const key = cacheId(id, createHash('sha256').update(bytes).digest('hex'))
-  if (record.downloaded_file_path && record.downloaded_file_path !== join(dir, key + extension(record))) throw new Error('重新获取的微信原附件与已保存的内容不同。')
-  const filePath = await persistBoundChannelFile(dir, key, extension(record), bytes)
+  const filePath = await persistWechatCacheFile(dir, id, record, Buffer.concat(parts, size))
   await requireCurrent()
   return { filePath, size, ...(record.mime_type ? { mimeType: record.mime_type } : {}) }
 }

@@ -300,26 +300,29 @@ describe.skipIf(!process.getuid)('original user Channel receipt before platform 
     expect((await submit(m,a,o)).state).toBe('accepted')
     expect(fs.readFileSync(dbPath()).includes(Buffer.from(key))).toBe(false)
   })
-  it('核回微信私有句柄内登记的原 Connector、Puppet、登录账号、会话及数据库编号', async () => {
+  it.each(['image', 'file'] as const)('核回微信 %s 私有句柄内登记的原 Connector、Puppet、登录账号、会话及数据库编号', async kind => {
     const o = { ...origin, implementation_id: 'channel-wechat' }
     const a = { platform_service_id: 'a'.repeat(64), platform_account_id: 'wxid_self', platform_bot_id: 'puppet' }
     await open(a, o)
     const file = message('db-file'), handle = 'fm_1a2b3c4d5e6f'
-    const id = systemChannelAttachmentId(a, '', 'chat', 'db-file', 'file:db-file')
+    const id = systemChannelAttachmentId(a, '', 'chat', 'db-file', kind + ':db-file')
     file.attachment_ids = [id]
-    file.message.content = { type: 'file', filename: 'report.txt', handle }
+    const name = kind === 'file' ? 'report.txt' : '图片附件'
+    file.message.content = kind === 'file' ? { type: kind, filename: name, handle } : { type: kind, image_quality: 'thumbnail', handle }
     const cd = path.join(dir, 'channels', o.channel_id)
     fs.mkdirSync(cd, { recursive: true, mode: 0o700 })
-    const credential = { ...a, platform_message_id: 'db-file', platform_session_id: 'chat', message_id: 'db-file', file_unique_id: id,
-      platform_sender_id:file.message.sender.platform_user_id, platform_timestamp:file.message.platform_timestamp }
+    const credential = {
+      ...a, platform_message_id: 'db-file', platform_session_id: 'chat', message_id: 'db-file', file_unique_id: id,
+      platform_sender_id: file.message.sender.platform_user_id, platform_timestamp: file.message.platform_timestamp
+    }
     const write = (change = {}) => fs.writeFileSync(path.join(cd, 'media-handles.json'), JSON.stringify({
-      [handle]: { kind: 'file', session_id: 'my-session', credential: { ...credential, ...change } }
+      [handle]: { kind, session_id: 'my-session', credential: { ...credential, ...change } }
     }), { mode: 0o600 })
     for (const wrong of [{ platform_service_id: 'b'.repeat(64) }, { platform_bot_id: 'other' }, { platform_account_id: 'other' },
     { platform_session_id: 'next' }, { message_id: 'other-db-id' }, { file_unique_id: 'replacement' },
-    {platform_sender_id:'other'}, {platform_timestamp:'2026-12-15T00:00:00Z'}]) {
+    { platform_sender_id: 'other' }, { platform_timestamp: '2026-12-15T00:00:00Z' }]) {
       write(wrong)
-      await expect(submit(file, a, o)).rejects.toThrow('report.txt')
+      await expect(submit(file, a, o)).rejects.toThrow(name)
     }
     write()
     expect((await submit(file, a, o)).state).toBe('accepted')

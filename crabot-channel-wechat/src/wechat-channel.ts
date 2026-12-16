@@ -9,6 +9,7 @@
  */
 
 import crypto from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import {
@@ -315,17 +316,16 @@ export class WechatChannel extends ModuleBase {
     // 文件（公开 URL）惰性化：登记 handle，图片保持原样
     let content = formattedContent
     let attachmentId: string | undefined
-    if (this.receiver && formattedContent.type === 'file') {
+    if (this.receiver && formattedContent.type !== 'text') {
       const binding = this.binding!
-      attachmentId = systemChannelAttachmentId(binding, '', platformSessionId, event.message.id, 'file:' + event.message.id)
+      const kind = formattedContent.type
+      const credential = wechatMediaCredential(binding, kind, platformSessionId, event.message.id, event.sender.wxid, connectorTimeToISO(event.message.createTime))
+      attachmentId = credential.file_unique_id
       const { media_url: _url, ...original } = formattedContent
       const handle = await this.mediaHandleStore.put({
-        kind: 'file', session_id: session.id, filename: original.filename, size: original.size,
-        credential: { ...binding, platform_session_id: platformSessionId, platform_message_id: event.message.id,
-          platform_sender_id: event.sender.wxid, platform_timestamp: connectorTimeToISO(event.message.createTime),
-          message_id: event.message.id, file_unique_id: attachmentId },
+        kind, session_id: session.id, filename: original.filename, size: original.size, credential,
       })
-      content = { ...original, handle, status: 'not_fetched' }
+      content = { ...original, handle, ...(kind === 'file' ? { status: 'not_fetched' as const } : {}) }
     } else {
       content = await this.lazifyFileContent(formattedContent, session.id, event.message.id)
     }
@@ -405,7 +405,7 @@ export class WechatChannel extends ModuleBase {
     const binding = this.binding
     if (!binding || event.puppet?.puppetId !== binding.platform_bot_id || event.puppet.wxid !== binding.platform_account_id
       || !event.message?.id || !event.sender?.wxid || !event.conversation?.id) throw new Error('微信广播与原账号不符。')
-    if (![0, 9, 1090519089].includes(event.message.type)) throw new Error('该微信消息类型尚未完成受管收件核验。')
+    if (![0, 1, 9, 1090519089].includes(event.message.type)) throw new Error('该微信消息类型尚未完成受管收件核验。')
     const row = await this.client.getMessageById(event.message.id)
     const stored = row?.content as Record<string, unknown> | undefined
     const source = event.message.content
@@ -415,6 +415,7 @@ export class WechatChannel extends ModuleBase {
       || !stored || (row.fieldType ?? stored.type) !== event.message.type) throw new Error('无法核实原微信数据库消息编号、类型或时间。')
     const sender = event.conversation.isGroup ? stored.group_sender : !stored.group_sender && row.fieldTalker
     if (sender !== event.sender.wxid || (stored.at_string ?? '') !== (source.at_string ?? '')) throw new Error('无法核实原微信发言人或提及。')
+    if (event.message.type === 1) return // Image quality and download URL can be updated by the original Connector.
     if (event.message.type === 0) {
       if (typeof source.text === 'string' && source.text === source.text.trim() && stored.text === source.text) return
       throw new Error('无法从原微信数据库核实本条消息。')
@@ -534,7 +535,7 @@ export class WechatChannel extends ModuleBase {
     this.registerMethod('get_history', this.handleGetHistory.bind(this))
     this.registerMethod('get_message', this.handleGetMessage.bind(this))
     this.registerMethod('fetch_media', this.handleFetchMedia.bind(this))
-    this.registerMethod<FetchImageParams, FetchImageResult>('fetch_image', (params) => this.imageFetch.fetch(params))
+    this.registerMethod<FetchImageParams, FetchImageResult>('fetch_image', (params) => this.handleFetchImage(params))
     this.registerMethod('get_config', this.handleGetConfig.bind(this))
     this.registerMethod('update_config', this.handleUpdateConfig.bind(this))
   }
@@ -706,6 +707,42 @@ export class WechatChannel extends ModuleBase {
       return result
     } catch {
       return { status: 'failed', error: '无法核实原微信账号、会话或文件。请在原会话重新发送该附件。' }
+    }
+  }
+
+  private async handleFetchImage(params: FetchImageParams): Promise<FetchImageResult> {
+    if (!this.receiver) return this.imageFetch.fetch(params)
+    const binding = this.binding, session = this.sessionManager.findById(params.session_id)
+    const failed = { status: 'failed' as const, error: '无法核实原微信账号、会话或图片。请在原会话重发该图片。' }
+    if (!binding || !session) return failed
+    const current = async () => {
+      await this.requireCurrentPuppet()
+      if (binding !== this.binding) throw new Error()
+    }
+    try {
+      await current()
+      const result = await this.imageFetch.fetch(params, {
+        signal: this.receiver.signal, current,
+        verify: (id, row) => {
+          const raw = row.content as Record<string, unknown> | undefined
+          const time = verifiedConnectorTime(row.fieldCreateTime)
+          const incomingSender = session.type === 'group' ? raw?.group_sender : session.platform_session_id
+          const sender = row.fieldIsSend === 1 ? binding.platform_account_id : incomingSender
+          if (row.id !== id || row.fieldTalker !== session.platform_session_id || (row.puppetId !== undefined && row.puppetId !== binding.platform_bot_id)
+            || !raw || (row.fieldIsSend !== 0 && row.fieldIsSend !== 1) || !time || typeof sender !== 'string' || !sender) throw new Error()
+          const credential = wechatMediaCredential(binding, 'image', session.platform_session_id, id, sender, time)
+          const saved = this.mediaHandleStore.findBoundOriginal('image', session.id, credential.file_unique_id)
+          if (session.type !== 'group' && raw.group_sender) throw new Error()
+          if (saved) {
+            if (row.fieldIsSend !== 0 || !isDeepStrictEqual(saved.credential, credential)) throw new Error()
+          } else if (row.puppetId !== binding.platform_bot_id) throw new Error()
+          return credential.file_unique_id
+        },
+      })
+      await current()
+      return result.status === 'failed' ? failed : result
+    } catch {
+      return failed
     }
   }
 
@@ -1058,6 +1095,11 @@ function verifiedConnectorTime(value: unknown): string | undefined {
 function originalWechatFile(raw: Record<string, unknown>): MessageContent {
   if (!raw || ![raw.file_name, raw.text].some(value => typeof value === 'string' && value.trim())) throw new Error('微信原文件名无法核实。')
   return formatWechatContent(9, raw).content
+}
+
+function wechatMediaCredential(binding: SystemChannelAccount, kind: 'file' | 'image', chat: string, id: string, sender: string, time: string) {
+  return { ...binding, platform_session_id: chat, platform_message_id: id, platform_sender_id: sender, platform_timestamp: time,
+    message_id: id, file_unique_id: systemChannelAttachmentId(binding, '', chat, id, kind + ':' + id) }
 }
 
 function connectorTimeToISO(ts: string): string {
