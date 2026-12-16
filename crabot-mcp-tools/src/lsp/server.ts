@@ -474,7 +474,7 @@ export function createLspServer(cwd: string): LspMcpServer {
         })
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err)
-        return errorResult(`Document symbols failed: ${message}`)
+        return { ...errorResult(`Document symbols failed: ${message}`), isError: true }
       }
     },
   )
