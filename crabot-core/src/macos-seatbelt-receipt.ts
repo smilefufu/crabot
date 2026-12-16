@@ -1,0 +1,116 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
+import type { WorkerProcessIdentity } from 'crabot-shared'
+import { syncPrivateExecutionJournalDirectory, verifyPrivateExecutionJournalDirectory } from './private-execution-journal.js'
+
+export interface MacSeatbeltFileIdentity {
+  device: string
+  inode: string
+  persistent: { volume_uuid: string; link_id: string; birth_seconds: string; birth_nanoseconds: number } | null
+}
+export interface MacSeatbeltPhysicalProcess { pid: number; parent: number; uid: number; started: string }
+export interface MacSeatbeltPrepared { stage: 'prepared'; owner: MacSeatbeltPhysicalProcess; root: MacSeatbeltPhysicalProcess }
+export interface MacSeatbeltTerminal {
+  stage: 'terminal'; exit_code: number; timed_out: boolean; native_cleanup_ok: boolean
+  core_disconnected: boolean; original_root_ended: boolean; output_complete: boolean
+}
+export interface MacSeatbeltReceipt {
+  prepared: MacSeatbeltPrepared | null
+  dispatched: boolean
+  terminal: MacSeatbeltTerminal | null
+}
+
+const invalid = (): never => { throw Error('MAC_SEATBELT_RECEIPT_UNVERIFIED') }
+const birth = (value: unknown) => typeof value === 'string' && /^[1-9][0-9]{0,16}:(?:0|[1-9][0-9]{0,5})$/.test(value)
+const positive = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+const keys = (value: unknown, expected: string): value is Record<string, unknown> => value !== null
+  && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).sort().join(',') === expected
+const flags = fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW
+function name(directory: string, domain: string, binding: string): string {
+  if (process.platform !== 'darwin' || !process.getuid?.() || process.getuid() !== process.geteuid?.()
+    || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(domain) || !/^[a-f0-9]{64}$/.test(binding)) return invalid()
+  verifyPrivateExecutionJournalDirectory(directory)
+  return path.join(directory, domain + '.receipt')
+}
+export function inspectMacOriginalFile(fd: number): MacSeatbeltFileIdentity {
+  const n = require(require('../../scripts/lib/native-build.cjs').resolveNative(path.resolve(__dirname, '../..')))
+  return n.inspectMacOriginalFile(fd)
+}
+
+/** The original owner has already journaled the slot. A failed publication stays with that same slot. */
+export function createMacSeatbeltReceipt(directory: string, domain: string, binding: string) {
+  const file = name(directory, domain, binding)
+  const fd = fs.openSync(file, flags | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_RDWR, 0o600)
+  try {
+    const identity = inspectMacOriginalFile(fd)
+    fs.writeFileSync(fd, binding + '\n'); fs.fsyncSync(fd); syncPrivateExecutionJournalDirectory(directory)
+    const state = fs.lstatSync(file, { bigint: true })
+    if (identity.device !== String(state.dev) || identity.inode !== String(state.ino) || state.size !== 65n) return invalid()
+    return { identity, fd }
+  } catch (error) { fs.closeSync(fd); throw error }
+}
+
+function sameProcessShape(p: unknown): p is MacSeatbeltPhysicalProcess {
+  return keys(p, 'parent,pid,started,uid') && positive(p.pid) && positive(p.parent) && p.uid === process.getuid!() && birth(p.started)
+}
+function decode(bytes: Buffer, binding: string, corePid: number): MacSeatbeltReceipt {
+  if (!positive(corePid) || bytes.at(-1) !== 10) return invalid()
+  const [header, ...lines] = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, -1)).split('\n')
+  if (header !== binding || lines.length > 3) return invalid()
+  const result: MacSeatbeltReceipt = { prepared: null, dispatched: false, terminal: null }
+  for (const line of lines) {
+    const row: unknown = JSON.parse(line)
+    if (JSON.stringify(row) !== line || result.terminal) return invalid()
+    if (!result.prepared) {
+      if (!keys(row, 'owner,root,stage') || row.stage !== 'prepared' || !sameProcessShape(row.owner) || !sameProcessShape(row.root)
+        || row.owner.parent !== corePid || row.root.parent !== row.owner.pid
+        || new Set([corePid, row.owner.pid, row.root.pid]).size !== 3) return invalid()
+      result.prepared = { stage: 'prepared', owner: row.owner, root: row.root }
+    } else if (keys(row, 'stage') && row.stage === 'dispatching' && !result.dispatched) {
+      result.dispatched = true
+    } else {
+      if (!keys(row, 'core_disconnected,exit_code,native_cleanup_ok,original_root_ended,output_complete,stage,timed_out')
+        || row.stage !== 'terminal' || !Number.isInteger(row.exit_code) || Number(row.exit_code) < -2147483648
+        || Number(row.exit_code) > 2147483647 || ['timed_out','native_cleanup_ok','core_disconnected','original_root_ended','output_complete']
+          .some(k => typeof row[k] !== 'boolean')) return invalid()
+      result.terminal = row as unknown as MacSeatbeltTerminal
+    }
+  }
+  return result
+}
+
+export function readMacSeatbeltReceipt(directory: string, domain: string, binding: string, identity: MacSeatbeltFileIdentity,
+  originalCorePid: number, confirmDurable = false): MacSeatbeltReceipt {
+  const file = name(directory, domain, binding)
+  const fd = fs.openSync(file, flags | fs.constants.O_RDONLY)
+  const stamp = (s: fs.BigIntStats) => [s.dev, s.ino, s.mode, s.uid, s.nlink, s.size, s.mtimeNs, s.ctimeNs]
+  try {
+    if (!isDeepStrictEqual(inspectMacOriginalFile(fd), identity)) return invalid()
+    const first = fs.fstatSync(fd, { bigint: true })
+    if (first.size < 65n || first.size > 4096n) return invalid()
+    const bytes = Buffer.alloc(Number(first.size))
+    for (let pos = 0; pos < bytes.length;) {
+      const size = fs.readSync(fd, bytes, pos, bytes.length - pos, pos)
+      if (!size) return invalid()
+      pos += size
+    }
+    if (confirmDurable) { fs.fsyncSync(fd); syncPrivateExecutionJournalDirectory(directory) }
+    if (!isDeepStrictEqual(stamp(first), stamp(fs.fstatSync(fd, { bigint: true })))
+      || !isDeepStrictEqual(stamp(first), stamp(fs.lstatSync(name(directory, domain, binding), { bigint: true })))) return invalid()
+    return decode(bytes, binding, originalCorePid)
+  } finally { fs.closeSync(fd) }
+}
+
+/** Only before the original Core's durable source handoff. The fixed waiting shell has not interpreted any source. */
+export function macSeatbeltUnsentExit(receipt: MacSeatbeltReceipt, sourceWasOffered: boolean,
+  inspect: (pid: number) => WorkerProcessIdentity | null): boolean {
+  if (sourceWasOffered !== false || !receipt.prepared || receipt.dispatched
+    || receipt.terminal && (!receipt.terminal.native_cleanup_ok || !receipt.terminal.original_root_ended)) return false
+  try {
+    return [receipt.prepared.owner, receipt.prepared.root].every(original => {
+      const actual = inspect(original.pid)
+      return actual === null || (actual.pid === original.pid && birth(actual.started) && actual.started !== original.started)
+    })
+  } catch { return false }
+}
