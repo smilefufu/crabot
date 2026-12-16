@@ -13,8 +13,7 @@ import type { MacSeatbeltWorkLedger } from './macos-seatbelt-work-ledger.js'
 type Prepare = Extract<AgentBuiltinShellRequest, { operation: 'prepare' }>
 /** Produced only by the selected instance's locked resource owner. The original receipt FD is transferred once. */
 export interface MacSeatbeltShellAdmission {
-  coreRoot: string
-  python: string
+  programs: { coreRoot: string; python: string; assertCurrent(): void }
   privateDirectory: string
   workspace: string
   domainId: string
@@ -41,7 +40,8 @@ function sameBirth(expected: MacSeatbeltPrepared['owner'], actual: WorkerProcess
 
 export async function openMacSeatbeltShell(admission: MacSeatbeltShellAdmission, request: Prepare,
   current: () => void, workAllowed: () => void, signal: AbortSignal): Promise<AgentBuiltinShellChannel> {
-  const { receipt, domainId, binding, privateDirectory, coreRoot, python } = admission
+  const { receipt, domainId, binding, privateDirectory, programs } = admission
+  const { coreRoot, python } = programs
   const helper = path.join(coreRoot, 'scripts/lib/macos_seatbelt_custodian.py')
   const verifyWork = async () => {
     current(); workAllowed()
@@ -50,6 +50,7 @@ export async function openMacSeatbeltShell(admission: MacSeatbeltShellAdmission,
     if (await admission.settlement.requireWorkspace(request.task_workspace) !== admission.workspace) throw unavailable()
     current(); workAllowed()
     if (signal.aborted) throw unavailable()
+    programs.assertCurrent()
   }
   const child = await (async () => {
     try {

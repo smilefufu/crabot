@@ -125,6 +125,33 @@ function unpreparedMacReason(coreRoot, selectedId) {
   return inspectMacSeatbeltInstallation(coreRoot, selectedId).reason
 }
 
+// Capture fixed work programs before the complete release scan. Recheck the same originals before dispatch.
+function originalMacPrograms(root, manifest) {
+  const member = manifest.files['product-runtime.json']
+  const bytes = readOriginal(path.join(root, 'product-runtime.json'), 64 * 1024 * 1024)
+  if (member?.type !== 'file' || bytes.length !== member.size || sha(bytes) !== member.sha256) invalid()
+  const runtime = JSON.parse(bytes), relative = runtime.executables?.python
+  if (typeof relative !== 'string' || !relative || path.isAbsolute(relative) || path.normalize(relative) !== relative
+    || relative.split('/').includes('..') || !runtime.files?.[relative]) invalid()
+  const declared = path.join(root, relative), python = fs.realpathSync(declared)
+  const files = [python, ...['custodian', 'owner', 'resources'].map(name => path.join(root, 'scripts/lib/macos_seatbelt_' + name + '.py'))]
+  const entries = files.map(file => manifest.files[path.relative(root, file)])
+  const inspect = () => {
+    trustedPaths(root, files)
+    if (fs.realpathSync(declared) !== python) invalid()
+    return files.map((file, index) => {
+      const expected = entries[index], stat = fs.lstatSync(file, { bigint: true })
+      if (expected?.type !== 'file' || !stat.isFile() || stat.nlink !== 1n || stat.mode & 0o7022n
+        || Number(stat.size) !== expected.size || Number(stat.mode & 0o777n) !== expected.mode) invalid()
+      return stat
+    })
+  }
+  const originals = inspect()
+  return { coreRoot: root, python, assertCurrent() {
+    if (!inspect().every((stat, index) => sameFile(stat, originals[index]))) invalid()
+  } }
+}
+
 // Called after the ordinary controller has published this Core. A budget alone cannot open work.
 async function readMacWorkInstallation(coreRoot, dataDir, generation) {
   if (!eligibleMac() || !qualifiedMacBudgets.length) return undefined
@@ -135,11 +162,13 @@ async function readMacWorkInstallation(coreRoot, dataDir, generation) {
   const { root, meta, manifest } = originalMacInputs(coreRoot, paths.cli?.id)
   const budget = originalMacBudget({ root, meta, manifest }, paths.cli?.id ?? meta.inventory_sha256)
   if (!budget) return undefined
+  const programs = originalMacPrograms(root, manifest)
   const selected = await originalMacCore(paths)
   if (selected.coreGeneration !== generation || selected.releaseId !== meta.inventory_sha256
     || require('./instance-runtime-record.cjs').readInstanceRuntime(dataDir)?.control_transport !== 'pipe') invalid()
   selected.assertCurrent()
-  return { selected, budget }
+  programs.assertCurrent()
+  return { selected, budget, programs }
 }
 
 // Read the binding written by the ordinary installer. No native work is admitted by this diagnostic.

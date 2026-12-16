@@ -4,13 +4,13 @@ import { expect, it, vi } from 'vitest'
 import { createMacSeatbeltReceipt } from './macos-seatbelt-receipt.js'
 import { openMacSeatbeltShell } from './macos-seatbelt-channel.js'
 
-it.skipIf(process.platform !== 'darwin' || !process.getuid?.())('withdraws the original FD when the workspace or Agent is no longer current before launch', async () => {
+it.skipIf(process.platform !== 'darwin' || !process.getuid?.())('withdraws the original FD if the workspace, Agent or installed work programs changed before launch', async () => {
   const directory = fs.realpathSync(fs.mkdtempSync('/private/tmp/crabot-mac-cancel-shell-'))
   try {
     const domainId = randomUUID(), binding = 'b'.repeat(64)
     const receipt = createMacSeatbeltReceipt(directory, domainId, binding)
     const authority = {
-      coreRoot: directory, python: directory + '/unused', privateDirectory: directory, workspace: directory,
+      programs: { coreRoot: directory, python: directory + '/unused', assertCurrent: vi.fn() }, privateDirectory: directory, workspace: directory,
       receipt, domainId, binding, resources: { pids: 3, memory_bytes: 1048576 },
       limits: { cpu_seconds: 2, file_bytes: 524288, file_descriptors: 64, timeout_ms: 5000 },
       assertCurrent: vi.fn(async () => {}), confirmPrepared: vi.fn(), recordSourceOffer: vi.fn(),
@@ -35,5 +35,13 @@ it.skipIf(process.platform !== 'darwin' || !process.getuid?.())('withdraws the o
     expect(authority.confirmPrepared).not.toHaveBeenCalled()
     expect(authority.recordSourceOffer).not.toHaveBeenCalled()
     expect(fs.readFileSync(directory + '/' + otherDomain + '.receipt', 'utf8')).toBe(binding + '\n')
+
+    const thirdDomain = randomUUID(), third = createMacSeatbeltReceipt(directory, thirdDomain, binding)
+    authority.programs.assertCurrent.mockImplementationOnce(() => { throw Error('original work program changed') })
+    await expect(openMacSeatbeltShell({ ...authority, receipt: third, domainId: thirdDomain },
+      request, () => {}, () => {}, new AbortController().signal)).rejects.toThrow('original work program changed')
+    expect(() => fs.fstatSync(third.fd)).toThrow()
+    expect(authority.recordSourceOffer).not.toHaveBeenCalled()
+    expect(fs.readFileSync(directory + '/' + thirdDomain + '.receipt', 'utf8')).toBe(binding + '\n')
   } finally { fs.rmSync(directory, { recursive: true, force: true }) }
 })
