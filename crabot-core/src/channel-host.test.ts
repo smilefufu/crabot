@@ -5,6 +5,8 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { ModuleBase, mountChannel, RpcError } from 'crabot-shared'
+import { isSystemChannelIntakeParams, systemChannelOriginalSha256, type SystemChannelOriginal } from 'crabot-shared/dist/system-channel-intake.js'
+import type { SystemChannelReceiver } from 'crabot-shared/dist/channel-plugin.js'
 import { CordisChannelHost } from './channel-host.js'
 vi.mock('crabot-shared/dist/runtime-rpc.js', async original => ({
   ...await original<typeof import('crabot-shared/dist/runtime-rpc.js')>(),
@@ -44,6 +46,60 @@ describe('Cordis platform business adapter', () => {
     expect(await (second as any).getHealthDetails()).toEqual({ platform_connected: true })
     await second.stop()
     expect(stopped).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('current platform binding after the fixed Admin loses a return or restarts', () => {
+  it.each([false,true])('only a new platform call reopens the original account; stop during reopen=%s', async stop => {
+    const config = {module_id:'ch',module_type:'channel' as const,version:'1',protocol_version:'1'}
+    const account = {platform_account_id:'original-bot'}
+    const m: SystemChannelOriginal = {kind:'original',platform_session_id:'room',message:{
+      platform_message_id:'42',session:{channel_id:'ch',session_id:'s',type:'private'},
+      sender:{platform_user_id:'u',platform_display_name:'name'},content:{type:'text',text:'fixture'},
+      features:{is_mention_crab:false},platform_timestamp:new Date().toISOString()
+    }}
+    let receiver!:SystemChannelReceiver
+    const calls:string[]=[]
+    const reopening=Promise.withResolvers<void>()
+    let first=true
+    const host = new CordisChannelHost({createConfig:()=>config,apply:async()=>{throw Error('unprotected')},
+      async applySystemChannel(ctx,c,r){
+        receiver=r
+        await r.open(account)
+        ctx.crabotChannels.set(c.module_id,{methods:{},getHealthDetails:async()=>({})})
+      }},config,19901,true)
+    const client=(host as any).rpcClient
+    vi.spyOn(client,'callModuleManager').mockResolvedValue({registered:true})
+    vi.spyOn(client,'callModuleManagerSensitive').mockImplementation(async (...args: unknown[])=>{
+      const params=args[1]
+      if(!isSystemChannelIntakeParams(params))throw Error('invalid')
+      calls.push(params.action)
+      expect(params.account).toEqual(account)
+      if(params.action==='open'){
+        if(calls.length>1)await reopening.promise
+        return {state:'ready'}
+      }
+      if(first){first=false;throw Error('original reply lost')}
+      return {state:'accepted',receipt_id:'original',original_sha256:systemChannelOriginalSha256(params.account,params.original)}
+    })
+    try{
+      await (host as any).onStart()
+      await host.register()
+      await expect(receiver.submit(m)).rejects.toThrow('lost')
+      expect(await (host as any).getHealthDetails()).toMatchObject({ordinary_intake:'waiting_for_original_admin'})
+      await new Promise<void>(r=>setImmediate(r))
+      expect(calls).toEqual(['open','submit'])
+      await expect(receiver.open({platform_account_id:'other-bot'})).rejects.toThrow()
+      const current=Promise.allSettled([receiver.submit(m),receiver.submit(m)])
+      await new Promise<void>(r=>setImmediate(r))
+      expect(calls).toEqual(['open','submit','open'])
+      if(stop)await (host as any).onStop()
+      reopening.resolve()
+      const results=await current
+      if(!stop)expect(await (host as any).getHealthDetails()).toEqual({})
+      expect(results.map(result=>result.status)).toEqual(stop?['rejected','rejected']:['fulfilled','fulfilled'])
+      expect(calls).toEqual(stop?['open','submit','open']:['open','submit','open','submit','submit'])
+    }finally{reopening.resolve();if(!stop)await (host as any).onStop()}
   })
 })
 
