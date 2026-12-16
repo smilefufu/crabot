@@ -151,6 +151,8 @@ function installationFixture(t) {
   const machine = common.machine_id
   const native = {
     isWindowsExecutionStandardUser: () => true,
+    writePrivateFile: (p, text) => fs.writeFileSync(p, text, { flag: 'wx', mode: 0o600 }),
+    renameFileNoReplace(a, b) { assert.equal(fs.existsSync(b), false); fs.renameSync(a, b) },
     isPrivateDirectory: p => fs.lstatSync(p).isDirectory(),
     isOwnerOnlyFile: p => !p.endsWith('foreign') && fs.lstatSync(p).isFile(),
     createPrivateDirectory: p => fs.mkdirSync(p, { mode: 0o700 }),
@@ -185,6 +187,101 @@ function installationFixture(t) {
   const runtime = { boot_id: randomUUID(), core_id: randomUUID(), core: { pid: 14, started: '10000001' }, per_work: amount, budget: limit }
   return { subject, dir, file, data, parent, runtime, native, pins, held, revoke() { available = false }, fileKey }
 }
+test('desktop registration publishes only its original, retries a torn first launch and never recreates a missing account', t => {
+  const { prepareDesktopWorkAccount } = require('../windows-work-registration.cjs')
+  const f = installationFixture(t)
+  const prepare = fresh => prepareDesktopWorkAccount(f.subject, fresh, f.native)
+  assert.throws(() => prepare(false))
+  assert.equal(fs.existsSync(f.dir), false)
+  const publish = f.native.renameFileNoReplace
+  f.native.renameFileNoReplace = () => { throw Error('interrupted before publication') }
+  assert.throws(() => prepare(true), /interrupted/)
+  const id = f.fileKey(f.file)
+  f.native.renameFileNoReplace = publish
+  const original = prepare(false)
+  assert.equal(original.file_id, id)
+  assert.deepEqual(prepare(false), original)
+  assert.equal(f.pins.size + f.held.size, 0)
+  fs.renameSync(f.file, f.file + '.saved')
+  assert.throws(() => prepare(false))
+  assert.throws(() => prepare(true))
+  assert.equal(fs.existsSync(f.file), false)
+  fs.writeFileSync(f.file, '')
+  assert.throws(() => prepare(false))
+  assert.equal(fs.statSync(f.file).size, 0)
+})
+
+test('desktop reopens only the same unfinished registration, even before the first SQLite write', t => {
+  const { prepareDesktopWorkAccount } = require('../windows-work-registration.cjs')
+  const f = installationFixture(t), write = f.native.writePrivateFile
+  f.native.writePrivateFile = (p, data) => { write(p, data); throw Error('interrupted after identity') }
+  assert.throws(() => prepareDesktopWorkAccount(f.subject, true, f.native), /interrupted/)
+  assert.equal(fs.statSync(f.file).size, 0)
+  const id = f.fileKey(f.file)
+  assert.throws(() => prepareDesktopWorkAccount({ ...f.subject, installation_id: randomUUID() }, false, f.native))
+  assert.equal(fs.statSync(f.file).size, 0)
+  assert.equal(prepareDesktopWorkAccount(f.subject, false, f.native).file_id, id)
+  assert.ok(fs.statSync(f.file).size > 0)
+  fs.truncateSync(f.file)
+  assert.throws(() => prepareDesktopWorkAccount(f.subject, false, f.native))
+  assert.equal(fs.statSync(f.file).size, 0)
+})
+
+test('only the admitted successor can return a witnessed original on desktop restart', async t => {
+  const { prepareDesktopWorkAccount, recoverDesktopWorkAccount } = require('../windows-work-registration.cjs')
+  const f = installationFixture(t), pending = createRef(), witnessed = createRef()
+  const identity = prepareDesktopWorkAccount(f.subject, true, f.native)
+  const open = () => require('../windows-work-originals.cjs').openWindowsWorkOriginals(f.subject, identity, f.runtime, { confirm() {} }, f.native)
+  const work = open()
+  await work.bind(pending, signal(), check)
+  work.markCreating(pending)
+  await work.bind(witnessed, signal(), check)
+  work.markCreating(witnessed)
+  const row = work.markObserved(witnessed, mx, observerId)
+  const generation = randomUUID()
+  const recover = (owner = f.subject, id = generation) => recoverDesktopWorkAccount(owner, id, f.native)
+  await assert.rejects(recover())
+  work.close()
+  let verified = false
+  f.native.readWindowsWorkObservation = (_journal, slot, original) => {
+    assert.equal(slot, 1)
+    assert.deepEqual(original, row)
+    return { work_id: row.work_id, boot_id: row.boot_id, file_id: row.observer.result_id,
+      core_pid: row.core.pid, core_started: row.core.started, core_exited: verified,
+      mxc_pid: mx.pid, mxc_started: mx.started, observer_pid: observerId.pid,
+      observer_started: observerId.started, observer_exited: true, active_processes: 0, exit_code: 9 }
+  }
+  await assert.rejects(recover({ ...f.subject, installation_id: randomUUID() }))
+  assert.deepEqual(await recover(), { released: 0, held: 2 })
+  verified = true
+  assert.deepEqual(await recover(f.subject, f.runtime.core_id), { released: 0, held: 2 })
+  assert.deepEqual(await recover(), { released: 1, held: 1 })
+  assert.deepEqual(await recover(), { released: 0, held: 1 })
+  const reopened = open()
+  assert.deepEqual(reopened.usage(), amount)
+  reopened.close()
+  assert.equal(f.pins.size + f.held.size, 0)
+  f.revoke()
+  await assert.rejects(recover())
+})
+
+test('a missing, linked or untrusted registration is never repaired by opening the desktop Core', async t => {
+  const { prepareDesktopWorkAccount, recoverDesktopWorkAccount } = require('../windows-work-registration.cjs')
+  const f = installationFixture(t)
+  prepareDesktopWorkAccount(f.subject, true, f.native)
+  const file = path.join(f.parent, 'work-quotas.json')
+  const read = () => recoverDesktopWorkAccount(f.subject, randomUUID(), f.native)
+  fs.linkSync(file, file + '.other')
+  await assert.rejects(read())
+  fs.unlinkSync(file)
+  await assert.rejects(read())
+  assert.throws(() => prepareDesktopWorkAccount(f.subject, false, f.native))
+  assert.equal(fs.existsSync(file), false)
+  fs.renameSync(file + '.other', file)
+  f.native.isOwnerOnlyFile = () => false
+  await assert.rejects(read())
+  assert.equal(f.held.size + f.pins.size, 0)
+})
 test('only the existing installer prepares or resumes the original file and returns independently verified data and app IDs', async t => {
   const f = installationFixture(t)
   const api = require('../windows-work-originals.cjs')

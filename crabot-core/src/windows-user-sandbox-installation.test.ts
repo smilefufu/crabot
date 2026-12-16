@@ -127,6 +127,40 @@ it.skipIf(process.platform === 'win32')('refuses to populate a different data di
   expect(f.lockDrops()).toBe(1)
 })
 
+it.skipIf(process.platform === 'win32')('reconciles only on admitted desktop startup, reports retained work and does not enable dispatch', async () => {
+  const f = fixture()
+  const locator = standIn('cli-location'), material = standIn('windows-execution-material')
+  locator.assertSelectedCli = () => ({ scope: 'desktop' })
+  locator.readCoreVersion = () => '1.2.3'
+  standIn('windows-execution-owner').unpreparedWindowsExecutionReasons = () => ['PROFILE_UNQUALIFIED']
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!, release = os.release
+  try {
+    Object.defineProperty(process, 'platform', { ...platform, value: 'win32' })
+    os.release = () => '10.0.26100'
+    for (const [held, reasons] of [[1, ['PRIOR_RUNTIME_UNSETTLED']], [0, []], [undefined, ['STORAGE_UNAVAILABLE']]] as const) {
+      let reads = 0
+      material.readWindowsWorkInstallation = async () => ({ recoverOriginals: async () => {
+        reads++
+        if (held === undefined) throw Error('missing registration')
+        return { released: 1, held }
+      } })
+      const startup = unpreparedUserSandbox(f.core, f.data)!
+      try {
+        expect(reads).toBe(0)
+        await startup.bindWindowsInstallation!(randomUUID())
+        for (let i = 0; i < 2; i++) {
+          expect(await startup.observe()).toMatchObject({ state: 'not_ready', reason_codes: ['PROFILE_UNQUALIFIED', ...reasons] })
+          await expect(startup.assertReady()).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
+        }
+        expect(reads).toBe(1)
+      } finally { startup.closeWindowsUserSandboxSetting!() }
+    }
+  } finally {
+    os.release = release
+    Object.defineProperty(process, 'platform', platform)
+  }
+})
+
 it.skipIf(process.platform === 'win32')('binds the selected Windows 11 desktop writer through the normal Core startup and keeps business blocked', async () => {
   const f = fixture()
   const locator = standIn('cli-location'), reasons = standIn('windows-execution-owner')

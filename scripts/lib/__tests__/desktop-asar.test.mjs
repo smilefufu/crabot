@@ -23,7 +23,7 @@ async function fixture(t, missingTray = false, installer = false, pair, omitted 
     'dist/installer-main.js', 'dist/retained-reinstall.js', 'dist/legacy-takeover.js',
     'dist/bootstrap/scripts/lib/legacy-desktop-discovery.mjs', 'dist/bootstrap/scripts/lib/legacy-desktop-handoff.mjs', 'dist/bootstrap/scripts/lib/legacy-desktop-programs.mjs', 'dist/bootstrap/scripts/lib/legacy-desktop-takeover.mjs', 'dist/bootstrap/scripts/desktop/legacy-python-bootstrap.json', 'dist/installer-preload.cjs', 'dist/installation-progress-window.js', 'dist/installation-entries.js',
     'dist/bootstrap/scripts/lib/desktop-payload.mjs', 'dist/bootstrap/scripts/lib/desktop-preparation-files.mjs', 'dist/bootstrap/scripts/lib/desktop-repair.mjs', 'dist/bootstrap/scripts/lib/desktop-program-proof.mjs', 'dist/bootstrap/scripts/lib/desktop-removal-proof.mjs', 'dist/bootstrap/scripts/lib/desktop-removal-host.mjs', 'dist/bootstrap/scripts/lib/module-process-start.cjs', 'dist/bootstrap/scripts/lib/instance-controller.mjs', 'dist/bootstrap/scripts/lib/core-release.mjs', 'dist/bootstrap/scripts/lib/physical-fs.cjs']) files[file] = 'installer fixture'
-  for (const file of desktopGuiBootstrap('darwin')) files['dist/bootstrap/' + file] = 'fixed maintenance fixture'
+  for (const file of [...desktopGuiBootstrap('darwin'), ...desktopGuiBootstrap('win32')]) files['dist/bootstrap/' + file] = 'fixed maintenance fixture'
   for (const file of ['dist/operation-progress-window.js', 'dist/operation-progress.js', 'dist/ubuntu-removal-progress.js', 'dist/removal-progress-window.js', 'dist/removal-preload.cjs', 'dist/installation-entries.js', 'dist/installation-removal.js']) files[file] = 'fixed progress fixture'
   if (pair) files['dist/desktop-release.json'] = pair.text
   for (const file of omitted) delete files[file]
@@ -39,6 +39,14 @@ async function fixture(t, missingTray = false, installer = false, pair, omitted 
   else await asar.createPackage(source, archive)
   return archive
 }
+test('Windows first launch carries the quota registration and journal in the sealed GUI', async t => {
+  for (const file of ['windows-work-registration.cjs', 'windows-work-originals.cjs', 'windows-work-observer.cjs']) {
+    const missing = 'dist/bootstrap/scripts/lib/' + file
+    const archive = await fixture(t, false, false, undefined, [missing])
+    assert.throws(() => verifyDesktopAsar(windowsFilesystem(archive), archive, 'win32'), error => error.message.includes(file))
+    verifyDesktopAsar(asar, archive, 'darwin')
+  }
+})
 function windowsFilesystem(archive) {
   // Execute the installed ASAR filesystem unchanged, using Windows path APIs.
   // The actual archive/header is produced by ASAR; no Electron or business Core runs.

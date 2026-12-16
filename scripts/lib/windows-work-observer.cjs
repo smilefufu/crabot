@@ -8,6 +8,16 @@ function sameProcess(a, b) {
   return a && b && a.pid === b.pid && a.parent === b.parent && a.started === b.started
     && a.owner === b.owner && a.executable === b.executable
 }
+function checkedOutcome(row, src) {
+  if (!src || !row.observer || !row.mxc || src.file_id !== row.observer.result_id || src.work_id !== row.work_id
+    || src.boot_id !== row.boot_id || src.core_pid !== row.core.pid || src.core_started !== row.core.started || src.mxc_pid !== row.mxc.pid || src.mxc_started !== row.mxc.started
+    || src.observer_pid !== row.observer.pid || src.observer_started !== row.observer.started || src.observer_exited !== true
+    || src.active_processes !== 0 || !Number.isInteger(src.exit_code) || src.exit_code < 0 || src.exit_code > 0xffffffff) return undefined
+  return { ...src, result_id: src.file_id }
+}
+function confirmWindowsWorkExit(native, row, journal, slot) {
+  return checkedOutcome(row, native.readWindowsWorkObservation(journal, slot, row))
+}
 
 // Only the trusted Windows owner gets this interface. The observer receives three reduced
 // handles owned by its own process. No caller supplies a host PID, image or command.
@@ -43,15 +53,8 @@ function createWindowsWorkObserver(limits, native = require('./process-identity.
       return { mxc: original.mxc, observer: { ...original.process, result_id: original.result_id } }
     } finally { bound.removeEventListener('abort', close); close() }
   }
-  function checkedOutcome(row, src) {
-    if (!src || !row.observer || !row.mxc || src.file_id !== row.observer.result_id || src.work_id !== row.work_id
-      || src.boot_id !== row.boot_id || src.core_pid !== row.core.pid || src.core_started !== row.core.started || src.mxc_pid !== row.mxc.pid || src.mxc_started !== row.mxc.started
-      || src.observer_pid !== row.observer.pid || src.observer_started !== row.observer.started || src.observer_exited !== true
-      || src.active_processes !== 0 || !Number.isInteger(src.exit_code) || src.exit_code < 0 || src.exit_code > 0xffffffff) return undefined
-    return { ...src, result_id: src.file_id }
-  }
   function confirm(row, journal, slot) {
-    return checkedOutcome(row, native.readWindowsWorkObservation(journal, slot, row))
+    return confirmWindowsWorkExit(native, row, journal, slot)
   }
   function retire(row, journal, slot) {
     if (row.phase !== 'settled' || !row.observer || !row.mxc) return false
@@ -62,4 +65,4 @@ function createWindowsWorkObserver(limits, native = require('./process-identity.
   }
   return Object.freeze({ budget, bind, confirm, retire })
 }
-module.exports = { createWindowsWorkObserver }
+module.exports = { createWindowsWorkObserver, confirmWindowsWorkExit }

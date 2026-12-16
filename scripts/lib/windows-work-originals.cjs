@@ -230,6 +230,16 @@ function openWindowsWorkOriginals(selection, record, runtime, observer, native =
   return new WindowsWorkOriginals(acquireJournal(selection, record, undefined, native), runtime, observer)
 }
 
+// Recovery can precede workload qualification. It never creates a work budget, a job or a new observer.
+const recoveryOnly = Symbol('recover')
+async function recoverWindowsWorkOriginals(selection, record, generation, native) {
+  const { confirmWindowsWorkExit } = require('./windows-work-observer.cjs')
+  const prior = new WindowsWorkOriginals(acquireJournal(selection, record, undefined, native),
+    { core_id: generation }, { confirm: confirmWindowsWorkExit.bind(null, native) }, recoveryOnly)
+  try { return await prior.recover(selection.assertCurrent) }
+  finally { prior.close() }
+}
+
 /** One native private writer owns this database. Neither callers nor the observer can credit a work slot. */
 class WindowsWorkOriginals {
   #db
@@ -243,16 +253,21 @@ class WindowsWorkOriginals {
   #references = new WeakMap()
   #uncharged = new WeakSet()
   #tickets = new WeakMap()
-  constructor(lease, runtime, observer) {
+  constructor(lease, runtime, observer, mode) {
     this.#lease = lease
     try {
       lease.assertCurrent()
       this.#selected = binding(lease.binding)
-      requireOriginal(isUuid(runtime.boot_id) && isUuid(runtime.core_id) && typeof observer?.confirm === 'function')
-      this.#runtime = { boot_id: runtime.boot_id, core_id: runtime.core_id, core: processId(runtime.core) }
-      this.#budget = vector(runtime.budget)
-      this.#work = vector(runtime.per_work)
-      requireOriginal(resourceNames.every(k => this.#work[k] <= this.#budget[k]))
+      requireOriginal(isUuid(runtime.core_id) && typeof observer?.confirm === 'function')
+      this.#runtime = { core_id: runtime.core_id }
+      if (mode !== recoveryOnly) {
+        requireOriginal(isUuid(runtime.boot_id))
+        this.#runtime.boot_id = runtime.boot_id
+        this.#runtime.core = processId(runtime.core)
+        this.#budget = vector(runtime.budget)
+        this.#work = vector(runtime.per_work)
+        requireOriginal(resourceNames.every(k => this.#work[k] <= this.#budget[k]))
+      }
       this.#observer = observer
       this.#db = openDatabase(lease)
     } catch (error) {
@@ -291,7 +306,7 @@ class WindowsWorkOriginals {
   async bind(ref, signal, current) {
     signal.throwIfAborted()
     current()
-    requireOriginal(isDomain(ref) && Object.isFrozen(ref))
+    requireOriginal(this.#work && isDomain(ref) && Object.isFrozen(ref))
     const prior = this.#references.get(ref)
     if (prior) {
       const row = this.#find(ref, this.#rows())
@@ -428,4 +443,4 @@ class WindowsWorkOriginals {
     try { this.#db?.close() } finally { this.#lease.close() }
   }
 }
-module.exports = { WindowsWorkOriginals, prepareWindowsWorkOriginals, openWindowsWorkOriginals }
+module.exports = { WindowsWorkOriginals, prepareWindowsWorkOriginals, openWindowsWorkOriginals, recoverWindowsWorkOriginals }

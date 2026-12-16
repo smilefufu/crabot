@@ -55,8 +55,10 @@ export const desktopMaintenanceBootstrap = Object.freeze([
   'scripts/lib/workspace-maintenance.cjs',
 ])
 
-// The self-contained Mac GUI prepares personal execution records while selecting its data.
+// First launch prepares personal execution records while selecting the original data.
 export function desktopGuiBootstrap(platform = process.platform) {
+  if (platform === 'win32') return [...desktopMaintenanceBootstrap, 'scripts/lib/windows-work-registration.cjs',
+    'scripts/lib/windows-work-originals.cjs', 'scripts/lib/windows-work-observer.cjs']
   if (platform !== 'darwin') return desktopMaintenanceBootstrap
   return [...desktopMaintenanceBootstrap, 'scripts/lib/macos-vm-installation.mjs', 'scripts/lib/macos-seatbelt-installation.mjs',
     'scripts/lib/cli-location.cjs', 'scripts/lib/macos-vm-release.cjs', 'scripts/lib/macos-managed-release.cjs']

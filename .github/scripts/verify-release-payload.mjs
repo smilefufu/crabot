@@ -111,11 +111,14 @@ if (process.platform === 'win32') {
     throw new Error('Release Windows execution owner is incomplete')
   }
   const originals = stagedRequire('./scripts/lib/windows-work-originals.cjs')
-  if (typeof originals.prepareWindowsWorkOriginals !== 'function' || typeof originals.openWindowsWorkOriginals !== 'function') {
+  const registration = stagedRequire('./scripts/lib/windows-work-registration.cjs')
+  if (typeof originals.prepareWindowsWorkOriginals !== 'function' || typeof originals.openWindowsWorkOriginals !== 'function'
+    || typeof originals.recoverWindowsWorkOriginals !== 'function' || typeof registration.prepareDesktopWorkAccount !== 'function'
+    || typeof registration.recoverDesktopWorkAccount !== 'function') {
     throw new Error('Release Windows work journal is incomplete')
   }
   const observer = stagedRequire('./scripts/lib/windows-work-observer.cjs')
-  if (typeof observer.createWindowsWorkObserver !== 'function') throw new Error('Release Windows work observer is incomplete')
+  if (typeof observer.createWindowsWorkObserver !== 'function' || typeof observer.confirmWindowsWorkExit !== 'function') throw new Error('Release Windows work observer is incomplete')
   const binding = stagedRequire('./scripts/lib/process-identity.cjs')
   verifyWindowsExecutionBindings(native, binding)
 }

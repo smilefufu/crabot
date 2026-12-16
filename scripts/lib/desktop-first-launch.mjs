@@ -8,12 +8,45 @@ import installation from './desktop-installation.cjs'
 import management from './desktop-management.cjs'
 import { verifyDesktopPrograms } from './desktop-payload.mjs'
 import { privateJson } from './desktop-preparation-files.mjs'
-import { acquireExistingCliLock, releaseCliLock } from './cli-lock.mjs'
+import { acquireExistingCliLock, cliLockToken, releaseCliLock } from './cli-lock.mjs'
 import { readDesktopRemoval } from './desktop-removal-record.cjs'
 import { readDesktopRemovalProof } from './desktop-removal-proof.mjs'
 const fail = () => { throw Object.assign(new Error('程序位置或已有数据绑定无法核对，原文件已保留；请重新打开原应用。'), { code: 'CRABOT_DESKTOP_INSTALLATION' }) }
 const hash = text => createHash('sha256').update(text).digest('hex')
 async function present(file) { try { return await fs.lstat(file) } catch (error) { if (error.code !== 'ENOENT') throw error; return null } }
+
+// A failed first preparation must leave management usable. Subsequent launches can
+// finish the same unpublished registration, never initialize a replacement account.
+async function prepareWindowsAccount(own, installLock, newBinding = false) {
+  const { root, dataDir, record: { installation_id, owner } } = own
+  if (process.platform !== 'win32' || dataDir !== path.join(root, 'data')) return
+  let resumeLock
+  try {
+    if (!installLock) {
+      if (!await present(path.join(root, 'app/work-quotas.pending.json'))) return
+      resumeLock = await acquireExistingCliLock(root, 'desktop-first-launch-binding', 0)
+    }
+    const lock = installLock ?? resumeLock, token = cliLockToken(lock)
+    const { default: account } = await import('./windows-work-registration.cjs')
+    const assertCurrent = () => {
+      const current = installation.readDesktopInstallation(root)
+      if (!token || cliLockToken(lock) !== token || current.root !== root || current.dataDir !== dataDir
+        || current.record.installation_id !== installation_id || current.record.owner !== owner) fail()
+    }
+    const fresh = newBinding && !await present(path.join(root, 'current-release.json'))
+      && (await fs.readdir(dataDir)).every(name => name === 'cli.lock' || name === 'desktop-profile')
+    account.prepareDesktopWorkAccount({ install_root: root, data_dir: dataDir, installation_id, owner, assertCurrent }, fresh)
+  } catch {
+    console.warn('[Crabot] 无法核实 Windows 工作额度。请保留原数据和额度记录，在管理后台「执行保护」查看修复方法。')
+  } finally { if (resumeLock) releaseCliLock(resumeLock) }
+}
+
+async function initializedGui(resources, pinText) {
+  const selected = installation.locatePinnedDesktopGui(resources, pinText)
+  await prepareWindowsAccount(selected)
+  return { initialized: true, ...selected }
+}
+
 export async function readFirstLaunchPrograms({ resources, pinText }) {
   resources = await fs.realpath(resources)
   const guiRoot = path.resolve(resources, process.platform === 'darwin' ? '../../..' : '..')
@@ -37,7 +70,7 @@ export async function readFirstLaunchPrograms({ resources, pinText }) {
     if (!removal && await present(path.join(installRoot, 'desktop-installation.json'))) {
       const own = installation.readDesktopInstallation(installRoot)
       if (!installation.isFixedDesktopInstallation(own.record)) fail() // Installer must finish replacing program entries first.
-      if (management.readDesktopManagement(own.dataDir)) return { initialized: true, fixed: true, ...installation.locatePinnedDesktopGui(resources, pinText) }
+      if (management.readDesktopManagement(own.dataDir)) return { fixed: true, ...await initializedGui(resources, pinText) }
     }
     return { initialized: false, fixed: true, installRoot, selection, coreRoot, guiRoot, payload, payloadText, payloadFile, removal }
   }
@@ -47,7 +80,7 @@ export async function readFirstLaunchPrograms({ resources, pinText }) {
   const removal = await present(path.join(installRoot, '.desktop-removal.json')) ? readDesktopRemoval(installRoot) : null
   if (!removal && await present(path.join(installRoot, 'current-release.json'))) {
     const selected = installation.readDesktopSelection(installRoot)
-    if (JSON.stringify(selected.selection) + '\n' === pinText) return { initialized: true, ...installation.locatePinnedDesktopGui(resources, pinText) }
+    if (JSON.stringify(selected.selection) + '\n' === pinText) return initializedGui(resources, pinText)
     source = selected
   }
   if (!removal && await present(path.join(installRoot, '.desktop-installing.json'))) fail()
@@ -92,7 +125,8 @@ export async function bindFirstLaunchData(programs, dataDir) {
       if (process.platform !== 'win32') await fs.chmod(command, 0o755)
     }
     const metadata = path.join(root, 'desktop-installation.json')
-    if (await present(metadata)) {
+    const existing = await present(metadata)
+    if (existing) {
       const current = installation.readDesktopInstallation(root)
       if (current.dataDir !== dataDir) {
         // Only a never-committed first launch may move its old external binding to the new copy.
@@ -118,6 +152,7 @@ export async function bindFirstLaunchData(programs, dataDir) {
     // already-verified bytes privately for existing repair/removal consumers.
     if (await fs.readFile(programs.payloadFile, 'utf8') !== programs.payloadText) fail()
     if (programs.payloadFile === path.join(root, '.desktop-install-payload.json')) await privateJson(programs.payloadFile, programs.payload, true)
+    if (!programs.source && !programs.removal) await prepareWindowsAccount(own, lock, !existing)
     return { ...own, selection: programs.selection, coreRoot: programs.coreRoot, guiRoot: programs.guiRoot,
       proof: { file, sha256: hash(text) } }
   } finally { releaseCliLock(lock) }

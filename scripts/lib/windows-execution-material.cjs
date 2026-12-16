@@ -55,6 +55,10 @@ async function readWindowsWorkInstallation({ coreRoot, dataDir, installation, ge
       if (!(await readStandaloneCliBinding(dataDir, root))) invalid()
     }
     signal.throwIfAborted()
+    assertCurrent()
+  }
+
+  function assertCurrent() {
     const selected = assertSelectedCli(coreRoot), runtime = readInstanceRuntime(dataDir)
     if (!selected || selected.scope !== scope || selected.root !== root || selected.id !== id || selected.coreRoot !== coreRoot) invalid()
     if (native.isWindowsExecutionStandardUser() !== true || native.isOwnedDirectory(root) !== true
@@ -88,7 +92,13 @@ async function readWindowsWorkInstallation({ coreRoot, dataDir, installation, ge
     return Object.freeze(tools)
   }
   await requireCurrent(signal)
-  return Object.freeze({ executable, launcher, readTools, requireCurrent })
+  const recoverOriginals = scope === 'desktop' ? async () => {
+    assertCurrent()
+    const { recoverDesktopWorkAccount } = require('./windows-work-registration.cjs')
+    return recoverDesktopWorkAccount({ install_root: root, data_dir: dataDir, owner: self.owner,
+      installation_id: record.installation_id, assertCurrent }, generation)
+  } : undefined
+  return Object.freeze({ executable, launcher, readTools, requireCurrent, recoverOriginals })
 }
 
 module.exports = { readWindowsWorkInstallation }

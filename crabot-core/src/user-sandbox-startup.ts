@@ -83,13 +83,24 @@ export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
     // Only the admitted managed Core may bind its original installation. A
     // successful read alone never changes PROFILE_UNQUALIFIED to ready.
     bindWindowsInstallation: windowsReasons && dataDir ? async (generation: string) => {
+      let installed
       try {
-        return await require('../../scripts/lib/windows-execution-material.cjs')
+        installed = await require('../../scripts/lib/windows-execution-material.cjs')
           .readWindowsWorkInstallation({ coreRoot, dataDir, installation, generation })
       } catch {
         if (!windowsReasons.includes('BACKEND_UNAVAILABLE')) windowsReasons.push('BACKEND_UNAVAILABLE')
         return undefined
       }
+      if (installation?.scope === 'desktop') {
+        try {
+          const { held } = await installed.recoverOriginals()
+          if (held > 0) windowsReasons.push('PRIOR_RUNTIME_UNSETTLED')
+        } catch {
+          windowsReasons.push('STORAGE_UNAVAILABLE')
+          return undefined
+        }
+      }
+      return installed
     } : undefined,
     createUserSandboxSettingAuthority: linux?.createUserSandboxSettingAuthority ?? createWindowsSetting,
     closeWindowsUserSandboxSetting: windows ? () => {
