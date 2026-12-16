@@ -98,7 +98,8 @@ test('Windows packaging requires file, owner, Job and MXC handoff operations on 
     'isWindowsExecutionStandardUser', 'createWindowsExecutionScope', 'reserveWindowsExecutionWork',
     'prepareWindowsExecutionWork', 'observeWindowsExecutionWork', 'resumeWindowsExecutionWork',
     'terminateWindowsExecutionWork', 'closeWindowsExecutionWork', 'closeWindowsExecutionScope',
-    'prepareWindowsMxcHandoff', 'bindWindowsMxcHandoff', 'verifyWindowsMxcHandoff', 'windowsMxcLauncherExited']
+    'prepareWindowsMxcHandoff', 'bindWindowsMxcHandoff', 'verifyWindowsMxcHandoff', 'windowsMxcLauncherExited',
+    'readWindowsMxcPipe', 'writeWindowsMxcPipe', 'closeWindowsMxcPipe']
   const available = Object.fromEntries(methods.map(name => [name, () => assert.fail('Packaging must not operate on files')]))
   assert.doesNotThrow(() => verifyWindowsExecutionBindings(available, available))
   for (const name of methods) {
