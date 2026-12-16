@@ -11,7 +11,7 @@ import crypto from 'node:crypto'
 import { parsePersonalExternalWorkerRequest, parsePersonalExternalWorkerResult } from 'crabot-shared/dist/personal-external-worker.js'
 import { isSystemExecutionTurnParams, isSystemExecutionTurnResult,
   type SystemExecutionTurnParams, type SystemExecutionTurnResult } from 'crabot-shared/dist/system-execution-turn.js'
-import { isSystemAdminChatIntakeParams, isSystemAdminChatIntakeResult } from 'crabot-shared/dist/system-admin-chat-intake.js'
+import { isSystemAdminChatIntakeParams, isSystemAdminChatIntakeResult, isSystemAdminChatText } from 'crabot-shared/dist/system-admin-chat-intake.js'
 import { isAcceptSystemChannelIntakeParams, isSystemChannelIntakeParams, isSystemChannelIntakeResult,
   isSystemChannelHandoffParams, isSystemChannelHandoffResult, type SystemChannelOrigin } from 'crabot-shared/dist/system-channel-intake.js'
 import type { UserExternalWorkerControl } from './user-external-worker-control.js'
@@ -764,6 +764,14 @@ export class ModuleManager {
     if ((call.method === 'system_channel_intake' || call.method === 'system_channel_handoff') && call.target !== this.config.port) {
       throw new RuntimeRpcError('FORBIDDEN', 'Channel intake requires current direct IPC to Core')
     }
+    const chat = call.params as {source_type?: unknown; message?: {content?: unknown}} | null
+    if (this.systemExecutionTurn && call.method === 'process_message' && chat?.source_type === 'admin_chat'
+      && isSystemAdminChatText(chat.message?.content)) {
+      if (call.target !== this.modules.get('crabot-agent')?.port || call.metadata?.authorizationBearer) {
+        throw new RuntimeRpcError('FORBIDDEN', 'Current direct Admin to Agent IPC is required')
+      }
+      return (await this.callOriginalIntakeAgent(runtimeChild, 'process_message', call.params, true)).result
+    }
     if (call.method === 'get_system_admin_chat_intake') {
       const agent = this.modules.get('crabot-agent')
       if (!this.systemExecutionTurn || !agent || call.target !== agent.port) {
@@ -1280,7 +1288,7 @@ export class ModuleManager {
     }
   }
 
-  private async callOriginalIntakeAgent(caller: ChildProcess | undefined, method: 'get_system_admin_chat_intake' | 'receive_system_channel_handoff',
+  private async callOriginalIntakeAgent(caller: ChildProcess | undefined, method: 'get_system_admin_chat_intake' | 'process_message' | 'receive_system_channel_handoff',
     params: unknown, needsExecution = false) {
     const denied = 'Current direct Admin to Agent IPC is required'
     if (!this.systemExecutionTurn) throw new RuntimeRpcError('FORBIDDEN', denied)
@@ -1306,7 +1314,7 @@ export class ModuleManager {
       current()
       execution()
     }
-    const source = method === 'get_system_admin_chat_intake' ? 'admin-web' : 'module-manager'
+    const source = method === 'receive_system_channel_handoff' ? 'module-manager' : 'admin-web'
     let result: unknown
     try { result = await peer.call({ target: port, source, method, params }, 2000) }
     catch { current(); throw new RuntimeRpcError('SERVICE_UNAVAILABLE', 'Original intake receipt cannot be verified') }

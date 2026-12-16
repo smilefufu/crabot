@@ -27,6 +27,7 @@ import type { ChannelMessage } from '../types.js'
 export interface AdminChatWakeRecord {
   readonly kind: 'admin_chat_wake'
   readonly append_to?: SystemAdminChatTurn
+  readonly receipt_basis?: 'wake_and_index'
   readonly request_id: string
   readonly manager_key: ManagerKey
   /** canonical inbound fingerprint（原文 ChannelMessage 的 sha256，见 §3.4 request index）。 */
@@ -64,11 +65,29 @@ export interface OutboundDeliveryRecord {
   updated_at: string
 }
 
-async function writeJsonAtomic(path: string, data: unknown): Promise<void> {
-  await fs.mkdir(dirname(path), { recursive: true, mode: 0o700 })
-  const tmpPath = join(dirname(path), `.tmp-${randomUUID()}.json`)
-  await fs.writeFile(tmpPath, JSON.stringify(data), { mode: 0o600 })
-  await fs.rename(tmpPath, path)
+async function syncDirectory(path: string): Promise<void> {
+  const directory = await fs.open(path, 'r')
+  try { await directory.sync() } finally { await directory.close() }
+}
+
+async function makeRecordDirectory(path: string, durable: boolean): Promise<void> {
+  const first = await fs.mkdir(path, { recursive:true, mode:0o700 })
+  if (!first || !durable) return
+  for (let parent = dirname(path); ; parent = dirname(parent)) {
+    await syncDirectory(parent)
+    if (parent === dirname(first)) break
+  }
+}
+
+async function writeRecord(path: string, content: string, durable: boolean): Promise<void> {
+  const dir = dirname(path)
+  await makeRecordDirectory(dir, durable)
+  const tmp = join(dir, `.tmp-${randomUUID()}.json`)
+  try {
+    await fs.writeFile(tmp, content, { flag:'wx', mode:0o600, flush:durable })
+    await fs.rename(tmp,path)
+    if (durable) await syncDirectory(dir)
+  } finally { await fs.rm(tmp,{force:true}) }
 }
 
 function boundedReceiptReader() {
@@ -111,7 +130,7 @@ export class AdminChatCorrelationStore {
   /** request index 的 read-modify-write 串行锁（并发入站 dispatch 不得互相覆盖条目）。 */
   private indexTail: Promise<void> = Promise.resolve()
 
-  constructor(private readonly managersRoot: string) {}
+  constructor(private readonly managersRoot: string, private readonly durable = false) {}
 
   private withIndexLock<T>(fn: () => Promise<T>): Promise<T> {
     const run = this.indexTail.then(fn)
@@ -154,7 +173,11 @@ export class AdminChatCorrelationStore {
   }
 
   /** Read the original receipts without enqueueing work, repairing files or recreating history. */
-  async readSystemIntake(params: SystemAdminChatIntakeParams): Promise<SystemAdminChatIntakeResult> {
+  readSystemIntake(params: SystemAdminChatIntakeParams): Promise<SystemAdminChatIntakeResult> {
+    return this.withIndexLock(() => this.readOriginalSystemIntake(params))
+  }
+
+  private async readOriginalSystemIntake(params: SystemAdminChatIntakeParams): Promise<SystemAdminChatIntakeResult> {
     const key = params.manager_key
     const unknown = { state: 'unconfirmed' } as const
     const readOriginal = boundedReceiptReader()
@@ -178,6 +201,7 @@ export class AdminChatCorrelationStore {
         const wake = JSON.parse(line) as AdminChatWakeRecord
         if (wake.request_id !== params.request_id) continue
         if (original || wake.kind !== 'admin_chat_wake' || !['pending','settled'].includes(wake.status)
+          || (wake.receipt_basis !== undefined && wake.receipt_basis !== 'wake_and_index')
           || sha256CanonicalJson(wake.message) !== wake.message_sha256) return unknown
         if (wake.manager_key !== key || wake.message_sha256 !== params.payload_sha256) return { state: 'conflict' }
         if (wake.message.session?.channel_id !== 'admin-web' || wake.message.session?.session_id !== 'admin-chat') return unknown
@@ -186,7 +210,7 @@ export class AdminChatCorrelationStore {
       if (params.append_to && (original?.append_to?.runtime_id !== params.append_to.runtime_id
         || original.append_to.episode_id !== params.append_to.episode_id)) return unknown
       if (!original && !entry) return unknown
-      const received = original ? { state: 'received' } as const : unknown
+      const received = original && (original.receipt_basis !== 'wake_and_index' || entry) ? { state: 'received' } as const : unknown
 
       let dir
       try {
@@ -213,7 +237,7 @@ export class AdminChatCorrelationStore {
   }
 
   private async writeRequestIndex(managerKey: ManagerKey, entries: Map<string, AdminChatRequestIndexEntry>): Promise<void> {
-    await writeJsonAtomic(this.indexPath(managerKey), Array.from(entries.values()))
+    await writeRecord(this.indexPath(managerKey), JSON.stringify(Array.from(entries.values())), this.durable)
   }
 
   /**
@@ -268,11 +292,12 @@ export class AdminChatCorrelationStore {
       }
       // 先写 wake journal（完整可重放 envelope），再写 index——崩溃在两者之间时重启靠
       // journal 重放补 index（见 replayPendingWakes 的 index 自愈）。
-      const wake: AdminChatWakeRecord = { ...record, status: 'pending' }
+      const wake: AdminChatWakeRecord = { ...record, status: 'pending', ...(this.durable ? {receipt_basis:'wake_and_index'} : {}) }
       const line = JSON.stringify(wake) + '\n'
       const wakesPath = this.wakesPath(record.manager_key)
-      await fs.mkdir(dirname(wakesPath), { recursive: true, mode: 0o700 })
-      await fs.appendFile(wakesPath, line, { mode: 0o600 })
+      await makeRecordDirectory(dirname(wakesPath), this.durable)
+      await fs.appendFile(wakesPath, line, { mode:0o600, flush:this.durable })
+      if (this.durable) await syncDirectory(dirname(wakesPath))
       index.set(record.request_id, {
         request_id: record.request_id,
         message_sha256: record.message_sha256,
@@ -348,10 +373,7 @@ export class AdminChatCorrelationStore {
     const settled = wakes.filter((wake) => wake.status === 'settled').slice(-100)
     const compacted = [...pending, ...settled]
     const wakesPath = this.wakesPath(managerKey)
-    await fs.mkdir(dirname(wakesPath), { recursive: true, mode: 0o700 })
-    const tmpPath = `${wakesPath}.tmp-${randomUUID()}`
-    await fs.writeFile(tmpPath, compacted.map((wake) => JSON.stringify(wake)).join('\n') + '\n', { mode: 0o600 })
-    await fs.rename(tmpPath, wakesPath)
+    await writeRecord(wakesPath, compacted.map(wake => JSON.stringify(wake)).join('\n') + '\n', this.durable)
   }
 
   /** 启动重放：所有未结算 wake（settled 不重放）。同一 request ID 只恢复一次（按序去重）。 */
@@ -396,7 +418,7 @@ export class AdminChatCorrelationStore {
   async prepareOutbound(record: Omit<OutboundDeliveryRecord, 'kind' | 'status' | 'created_at' | 'updated_at'>): Promise<void> {
     const now = new Date().toISOString()
     const full: OutboundDeliveryRecord = { kind: 'outbound_delivery', status: 'prepared', created_at: now, updated_at: now, ...record }
-    await writeJsonAtomic(this.outboundPath(record.manager_key, record.delivery_id), full)
+    await writeRecord(this.outboundPath(record.manager_key, record.delivery_id), JSON.stringify(full), this.durable)
   }
 
   async readOutbound(managerKey: ManagerKey, deliveryId: string): Promise<OutboundDeliveryRecord | null> {
@@ -414,7 +436,7 @@ export class AdminChatCorrelationStore {
     if (!record) return
     record.status = status
     record.updated_at = new Date().toISOString()
-    await writeJsonAtomic(this.outboundPath(managerKey, deliveryId), record)
+    await writeRecord(this.outboundPath(managerKey, deliveryId), JSON.stringify(record), this.durable)
   }
 
   /** startup reconcile：prepared（响应丢失/未发出）与 failed（传输失败，结果未知）

@@ -127,3 +127,34 @@ it.each(['submit', 'append'] as const)('checks current execution protection befo
   expect(f.agent.peer.call).toHaveBeenCalledTimes(1)
   expect(f.manager.systemExecutionTurn).not.toHaveBeenCalled()
 })
+
+it('forwards protected plain chat only from the official Admin to the original Agent when ready', async () => {
+  const f = fixture()
+  const call = {target:20001, source:'admin-web', method:'process_message', params:{
+    source_type:'admin_chat', callback_info:{source_module_id:'admin-web', request_id:'q'},
+    message:{content:{type:'text',text:'synthetic'}}, admin_chat_assertion:'synthetic-test-only',
+  }}
+  f.manager.assertExecutionReady = vi.fn(async () => {})
+  await expect(f.manager.dispatchRuntimeCall(call,undefined,f.agent.child)).rejects.toHaveProperty('code','FORBIDDEN')
+  f.manager.managementOnly = true
+  await expect(f.manager.dispatchRuntimeCall(call,undefined,f.admin.child)).rejects.toHaveProperty('code','EXECUTION_PROTECTION_UNAVAILABLE')
+  expect(f.agent.peer.call).not.toHaveBeenCalled()
+  f.manager.managementOnly = false
+  f.agent.peer.call.mockResolvedValueOnce({decision_types:[]})
+  await expect(f.manager.dispatchRuntimeCall(call,undefined,f.admin.child)).resolves.toEqual({decision_types:[]})
+  expect(f.agent.peer.call).toHaveBeenCalledOnce()
+  f.manager.assertExecutionReady.mockImplementationOnce(async () => { f.agent.state.runtimeId='replacement' })
+  await expect(f.manager.dispatchRuntimeCall(call,undefined,f.admin.child)).rejects.toHaveProperty('code','FORBIDDEN')
+  expect(f.agent.peer.call).toHaveBeenCalledOnce()
+  expect(f.manager.systemExecutionTurn).not.toHaveBeenCalled()
+})
+
+it('preserves ordinary user and attachment forwarding', async () => {
+  for (const [exists,content] of [[false,{type:'text',text:'x'}],[true,{type:'image',media:[]}]] as const) {
+    const f = fixture(exists)
+    const req = { target:20001, source:'admin-web', method:'process_message', params:{source_type:'admin_chat',message:{content}} }
+    f.agent.peer.call.mockResolvedValueOnce({decision_types:['legacy']})
+    expect(await f.manager.dispatchRuntimeCall(req,undefined,f.admin.child)).toEqual({decision_types:['legacy']})
+    expect(f.agent.peer.call).toHaveBeenCalledWith(req)
+  }
+})

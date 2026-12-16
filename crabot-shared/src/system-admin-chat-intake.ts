@@ -18,6 +18,11 @@ function fields(value: unknown, required: readonly string[], optional?: string):
     Object.keys(value).every(key => required.includes(key) || key === optional)
 }
 
+/** Only original plain text takes the system chat handoff. Media and legacy calls keep their existing path. */
+export function isSystemAdminChatText(value: unknown): boolean {
+  return fields(value, ['type','text']) && value.type === 'text' && typeof value.text === 'string'
+}
+
 export function isSystemAdminChatTurn(value: unknown): value is SystemAdminChatTurn {
   return fields(value, ['runtime_id', 'episode_id']) && [value.runtime_id, value.episode_id].every(id =>
     typeof id === 'string' && id.length > 0 && id.length <= 128 && !/[^A-Za-z0-9._:-]/.test(id))

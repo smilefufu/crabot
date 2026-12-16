@@ -107,3 +107,24 @@ it('withdraws this waiting opportunity when a fresh history read proves its logi
   await vi.waitFor(() => expect(turnCalls.some(c => c.action === 'finish')).toBe(true), {timeout:800})
   expect(seen.size).toBe(0)
 })
+
+it('distinguishes an explicit denial on the original guarded handoff from an unknown response', async () => {
+  available=true
+  rpc.callSensitive.mockImplementation(async (_port, method) => {
+    if (method === 'get_system_admin_chat_intake') return {state:'unconfirmed'}
+    throw Object.assign(new Error('original gate'),{code:'EXECUTION_PROTECTION_UNAVAILABLE'})
+  })
+  await send('guarded')
+  await vi.waitFor(async () => expect((await chat.getSystemTextIntake('guarded'))?.state).toBe('execution_protection_blocked'))
+  await chat.stopSystemTextDispatch(); await turns.stop(); chat.close(); await open()
+  expect((await chat.getSystemTextIntake('guarded'))?.state).toBe('execution_protection_blocked')
+  expect(rpc.callSensitive.mock.calls.filter(([,method])=> method === 'process_message')).toHaveLength(1)
+})
+
+it('reflects a later original Agent protection refusal before final delivery', async () => {
+  available=true
+  await send('early')
+  await vi.waitFor(async () => expect((await chat.getSystemTextIntake('early'))?.state).toBe('received'))
+  rpc.callSensitive.mockResolvedValue({state:'execution_protection_blocked'})
+  expect((await chat.getSystemTextIntake('early'))?.state).toBe('execution_protection_blocked')
+})

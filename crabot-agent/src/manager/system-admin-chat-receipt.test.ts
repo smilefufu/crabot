@@ -69,3 +69,49 @@ test('missing originals, oversized journals and duplicate index entries do not a
     assert.equal(await readFile(indexFile,'utf8'),duplicates)
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
+
+test('a concurrent receipt cannot claim an original whose durable publication is still in progress', async t => {
+  const { promises: fs } = await import('node:fs')
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'crabot-committing-chat-'))
+  let entered!: () => void, release!: () => void
+  const writing = new Promise<void>(ok => { entered = ok }), proceed = new Promise<void>(ok => { release = ok })
+  try {
+    const original = fs.appendFile.bind(fs)
+    const append = t.mock.method(fs, 'appendFile', async (...args: Parameters<typeof fs.appendFile>) => {
+      await original(...args); entered(); await proceed
+    })
+    const store = new AdminChatCorrelationStore(dir, true)
+    const message: ChannelMessage = { platform_message_id:'m', session:{channel_id:'admin-web',session_id:'admin-chat',type:'private'},
+      sender:{platform_user_id:'master',platform_display_name:'Master'},content:{type:'text',text:'local synthetic'},
+      features:{is_mention_crab:false},platform_timestamp:new Date().toISOString() }
+    const key = 'admin-web::admin-chat' as const, hash = sha256CanonicalJson(message)
+    const admission = store.admitInbound({kind:'admin_chat_wake',manager_key:key,request_id:'q',message,message_sha256:hash,received_at:message.platform_timestamp})
+    await writing
+    const read = store.readSystemIntake({manager_key:key,request_id:'q',payload_sha256:hash})
+    const observed = await Promise.race([read, new Promise<{state:'publishing'}>(ok=>setTimeout(()=>ok({state:'publishing'}),40))])
+    release()
+    await admission
+    assert.notEqual(observed.state,'received')
+    assert.deepEqual(await read, { state: 'received' })
+    assert.deepEqual(append.mock.calls[0].arguments[2],{mode:0o600, flush:true})
+    await rm(path.join(dir,encodeURIComponent(key),'admin-chat-request-index.json'))
+    assert.deepEqual(await store.readSystemIntake({manager_key:key,request_id:'q',payload_sha256:hash}),{state:'unconfirmed'})
+  } finally { release(); await rm(dir,{recursive:true,force:true}) }
+})
+
+test('a complete legacy wake remains readable on the protected installation when its old index is missing', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(),'crabot-legacy-orphan-'))
+  try {
+    const key='admin-web::admin-chat' as const, folder=path.join(dir,encodeURIComponent(key))
+    const message: ChannelMessage={platform_message_id:'m',session:{channel_id:'admin-web',session_id:'admin-chat',type:'private'},
+      sender:{platform_user_id:'master',platform_display_name:'Master'},content:{type:'text',text:'original'},
+      features:{is_mention_crab:false},platform_timestamp:new Date().toISOString()}
+    const query={manager_key:key,request_id:'old',payload_sha256:sha256CanonicalJson(message)}
+    await mkdir(folder,{mode:0o700})
+    const record={kind:'admin_chat_wake',status:'pending',manager_key:key,request_id:query.request_id,
+      message,message_sha256:query.payload_sha256,received_at:message.platform_timestamp}
+    await writeFile(path.join(folder,'pending-admin-chat-wakes.jsonl'),JSON.stringify(record)+'\n',{mode:0o600})
+    const store=new AdminChatCorrelationStore(dir,true)
+    assert.deepEqual(await store.readSystemIntake(query),{state:'received'})
+  } finally { await rm(dir,{recursive:true,force:true}) }
+})

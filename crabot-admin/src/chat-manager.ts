@@ -645,16 +645,17 @@ export class ChatManager {
         const sent = this.rpcClient.callSensitive(port, 'process_message', {
           message: original.original.message, source_type:'admin_chat', callback_info:{source_module_id:'admin-web',request_id:id},
           admin_chat_assertion: assertion,
-        }, 'admin-web', { timeoutMs: 3000 }).catch(() => undefined)
+        }, 'admin-web', { timeoutMs: 3000 }).then(() => false, error => isExecutionProtectionUnavailable(error))
         return { port, sent }
       })
       if (!delivery) return store.get(id)?.phase !== 'waiting'
-      await delivery.sent
+      const protectionBlocked = await delivery.sent
       if (!live()) return false
       const state = await this.requestIndex.withMutex(id, async () => {
         const attempted = store.get(id)
         if (!attempted || !live()) return
-        await this.confirmSystemAgentOutcome(store, attempted, delivery.port)
+        if (protectionBlocked) store.confirm(attempted, 'execution_protection_blocked')
+        else await this.confirmSystemAgentOutcome(store, attempted, delivery.port)
         if (!live()) return
         const state = await this.systemTextState(store, store.get(id)!)
         this.projectChatState(attempted, state)

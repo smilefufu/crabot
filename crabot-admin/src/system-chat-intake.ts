@@ -201,7 +201,7 @@ export class SystemChatIntake {
       && login.instance_id === this.instance && login.exp * 1000 > now && this.move(entry, 'waiting', login)
   }
   confirm(entry: SystemChatEntry, phase: 'received' | 'delivered' | 'execution_protection_blocked'): boolean {
-    return (entry.phase === 'attempted' || (entry.phase === 'received' && phase === 'delivered')) && this.move(entry, phase)
+    return (entry.phase === 'attempted' || (entry.phase === 'received' && phase !== 'received')) && this.move(entry, phase)
   }
   cancel(id: string, now: number): Phase | undefined {
     this.check(); this.expire(now)

@@ -13,7 +13,7 @@ import { WorkerRequestToolScope } from './workers/harness/request-tools.js'
 import { selectSubAgentSkills } from './agent/subagent-tool-filter.js'
 import { getInternalHandler } from './hooks/internal-handlers.js'
 import { VoiceInbox } from './manager/voice-inbox.js'
-import { isSystemAdminChatIntakeParams, type SystemAdminChatIntakeResult } from 'crabot-shared/dist/system-admin-chat-intake.js'
+import { isSystemAdminChatIntakeParams, isSystemAdminChatText, type SystemAdminChatIntakeResult } from 'crabot-shared/dist/system-admin-chat-intake.js'
 import { getProcessRpcPeer, type AgentBuiltinFileResult, type AgentMcpCallStatusResult, type VoiceTurnAuthorizedPayload, type VoiceTurnResult } from 'crabot-shared'
 import { retireLegacyWorkerComputerUse } from './agent/computer-use-legacy.js'
 import { ComputerUseOwner, isStandardComputerUse } from './agent/computer-use-owner.js'
@@ -3484,6 +3484,10 @@ export class UnifiedAgent extends ModuleBase {
   // RPC 方法处理器
   // ============================================================================
 
+  private protectedSystemChatTransport(): boolean {
+    return this.config.moduleId === 'crabot-agent' && process.platform === 'linux' && !!getProcessRpcPeer() && requiresManagedSystemExecution()
+  }
+
   private async handleSystemAdminChatIntake(params: unknown): Promise<SystemAdminChatIntakeResult> {
     if (!isSystemAdminChatIntakeParams(params)) throw new RpcError('INVALID_PARAMS', 'Invalid admin chat receipt request')
     return this.adminChatCorrelationStore().readSystemIntake(params)
@@ -3549,12 +3553,17 @@ export class UnifiedAgent extends ModuleBase {
       if (admission === 'duplicate') {
         return { decision_types: [] }
       }
-      try { return await this.processAdminChatMessage(message, callback_info) }
-      catch (error) {
+      const work = this.processAdminChatMessage(message, callback_info).catch(async error => {
         if (!(error instanceof ExecutionProtectionError)) throw error
         await this.adminChatCorrelationStore().blockInboundExecution('admin-web::admin-chat', [callback_info.request_id])
         throw new RpcError(EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE)
+      })
+      if (callback_info.source_module_id === 'admin-web' && isSystemAdminChatText(message.content) && this.protectedSystemChatTransport()) {
+        // The original Agent now owns the durable wake. Model acknowledgement and final delivery still take their normal routes.
+        void work.catch(() => console.warn('[Admin Chat] 文字已收件，处理或回复未确认。请核对原请求与会话。'))
+        return { decision_types: [] }
       }
+      return work
     }
 
     if (source_type !== 'admin_chat') {
@@ -6047,7 +6056,7 @@ export class UnifiedAgent extends ModuleBase {
   /** P6-A §3.2/§3.5：Admin Chat correlation 持久化（inbound wake journal + outbound delivery）。 */
   private adminChatCorrelationStore(): import('./manager/chat-correlation-store.js').AdminChatCorrelationStore {
     if (!this.adminChatCorrelationStoreInstance) {
-      this.adminChatCorrelationStoreInstance = new AdminChatCorrelationStore(path.join(getAgentDataDir(), 'managers'))
+      this.adminChatCorrelationStoreInstance = new AdminChatCorrelationStore(path.join(getAgentDataDir(), 'managers'), this.protectedSystemChatTransport())
     }
     return this.adminChatCorrelationStoreInstance
   }
