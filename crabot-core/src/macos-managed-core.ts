@@ -10,6 +10,17 @@ function stamp(file: string) {
   return [s.dev, s.ino, s.uid, s.mode, s.size, s.mtimeNs, s.ctimeNs]
 }
 
+/** Keep the physical helper that the complete selected release hashed. Absence only disables authentication. */
+export function originalMacOwnerProgram(coreRoot: string): (() => string | undefined) | undefined {
+  const file = path.join(coreRoot, 'crabot-native/build/Release/crabot-user-sandbox-owner')
+  try {
+    const original = stamp(file)
+    return () => {
+      try { if (isDeepStrictEqual(stamp(file), original)) return file } catch { /* Original no longer verifiable. */ }
+    }
+  } catch { return undefined }
+}
+
 interface MacCorePaths {
   installRoot: string
   coreRoot: string
@@ -56,6 +67,7 @@ export async function originalMacCore(paths: MacCorePaths) {
     app ? mac.bindingFile(homedir()) : path.join(dataDir, 'cli-managed.json')]
   const fixed = files.map(stamp)
   const { verifySelectedMacRelease } = require('../../scripts/lib/macos-managed-release.cjs')
+  const ownerProgram = originalMacOwnerProgram(coreRoot)
   const release = await verifySelectedMacRelease({ coreRoot, dataDir, installRoot, scope })
   if (!app && release.inventory_sha256 !== cli?.id) throw Error('unverified selected installation')
   // The complete selected inventory has just hashed this manifest and the executable.
@@ -78,5 +90,6 @@ export async function originalMacCore(paths: MacCorePaths) {
   }
   assertCurrent()
   return { installRoot, coreRoot, dataDir, registrationDir, scope, releaseId: release.inventory_sha256,
-    node: expectedNode, coreGeneration: local.generation, assertCurrent }
+    node: expectedNode, coreGeneration: local.generation, assertCurrent,
+    ownerProgram: ownerProgram?.() ? ownerProgram : undefined }
 }

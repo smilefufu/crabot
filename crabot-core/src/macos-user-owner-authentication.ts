@@ -156,7 +156,7 @@ export class MacUserOwnerAuthentication {
 }
 
 export function createMacUserOwnerAuthentication(coreRoot: string,
-  owner: Pick<OwnerHost, 'assertOwner' | 'requireCurrent'>): MacUserOwnerAuthentication {
+  owner: Pick<OwnerHost, 'assertOwner' | 'requireCurrent'>, selectedOwnerProgram?: () => string | undefined): MacUserOwnerAuthentication {
   if (process.platform !== 'darwin') throw unavailable()
   const native = require('../../scripts/lib/process-identity.cjs')
   const build = require('../../scripts/lib/native-build.cjs')
@@ -168,6 +168,7 @@ export function createMacUserOwnerAuthentication(coreRoot: string,
     return { file, identity: [s.dev, s.ino, s.uid, s.mode, s.size, s.ctimeNs] }
   }
   const original = inspect()
+  if (selectedOwnerProgram ? selectedOwnerProgram() !== original.file : !build.isSourceTree(coreRoot)) throw unavailable()
   return new MacUserOwnerAuthentication({ assertOwner: () => owner.assertOwner(),
     requireCurrent: (change, signal) => owner.requireCurrent(change, signal), inspectProcess: pid => native.inspectProcess(pid),
     program: () => {
