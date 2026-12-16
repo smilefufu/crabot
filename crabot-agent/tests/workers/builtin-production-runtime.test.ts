@@ -436,8 +436,12 @@ describe('builtin worker 生产装配（PR F 第 2 步）', () => {
       origin: { trigger_type: 'message' }, report_to: { channel_id: 'wechat', session_id: 'request-production' } }, kind === 'group' ? publicAuthority : authority)
     const originalIncarnation = worker.incarnations[0]
     await waitUntil(async () => (await stack.harness.findWorker(worker.worker_id))?.worker.incarnations[0].state === 'idle', timeout)
-    const firstRequest = modelRequests.mock.calls.find(([params]: any[]) => params.tools.some((tool: any) => tool.name === 'finish_task'))[0]
-    expect(firstRequest.tools.some((tool: any) => tool.name === 'Bash')).toBe(false)
+    const workerTurns = () => modelRequests.mock.calls.map(([params]) => params as Parameters<LLMAdapter['stream']>[0])
+      .filter(params => params.tools.some(tool => tool.name === 'finish_task'))
+    const [firstRequest] = workerTurns()
+    expect(firstRequest.systemPrompt).toContain('只暂停这一步')
+    expect(firstRequest.tools.some(tool => tool.name === 'Bash')).toBe(false)
+    const beforeRefresh = workerTurns().length
     const changed = kind === 'group' ? group : owner
     changed.resolved.tool_access.shell = true
     changed.resolved.tool_access.file_io = true
@@ -445,7 +449,22 @@ describe('builtin worker 生产装配（PR F 第 2 步）', () => {
       { text: '完成', stopReason: 'end_turn' })
     vi.spyOn(ConfigLoader, 'pull').mockResolvedValueOnce({ config: { ...runtime.config, agent_config: runtime.agentConfig, runtime_config_authenticated: true }, revision: (runtime.configRevision ?? 0) + 1 })
     await runtime.onEvent({ type: 'admin.agent_config_invalidated', payload: { config_revision: (runtime.configRevision ?? 0) + 1, domains: ['permissions'] } })
+    // The Manager is scripted to stay silent. A permission refresh alone must not dispatch another builtin turn.
+    expect(workerTurns()).toHaveLength(beforeRefresh)
+    await expect(fs.stat(join(originalIncarnation.workspace, 'live.txt'))).rejects.toMatchObject({ code: 'ENOENT' })
+    const tools = buildWorkerTools({
+      harness: stack.harness, requestGuard: stack.requestGuard,
+      requestControl: { scope: kind === 'group' ? 'shared' : 'request', authority: async () => kind === 'group' ? publicAuthority : authority },
+      context: () => ({ managerKey: key, episodeId: 'permission-update', creatorFriendId: friend.id,
+        reportTo: { channel_id: 'wechat', session_id: 'request-production' } }),
+    })
+    const continuation = await tools.find(tool => tool.name === 'send_to_worker')!.call({
+      worker_id: worker.worker_id, text: 'Continue the original write using the current tools.',
+    }, {})
+    expect(continuation.isError).toBe(false)
+    expect(JSON.parse(continuation.output)).toMatchObject({ status: 'delivered', worker_id: worker.worker_id })
     await waitUntil(async () => (await fs.readFile(join(originalIncarnation.workspace, 'live.txt'), 'utf8').catch(() => '')).trim() === 'live', timeout)
+    expect(workerTurns()[beforeRefresh].tools.some(tool => tool.name === 'Bash')).toBe(true)
     expect((await stack.requestGuard.load(worker.worker_id))!.request.request_id).toBe(request.request_id)
     expect((await stack.harness.findWorker(worker.worker_id))!.worker.incarnations).toHaveLength(1)
     expect((await stack.conversationRequests.get(key, request.request_id))!.record.worker_ids).toEqual([worker.worker_id])
@@ -472,9 +491,9 @@ describe('builtin worker 生产装配（PR F 第 2 步）', () => {
     agents.delete(restarted.agent)
   }
 
-  it.each(['group', 'friend'] as const)('applies a %s permission hint to the same waiting request and Worker without another human message', kind => verifyPermissionRefresh(kind))
+  it.each(['group', 'friend'] as const)('applies a %s permission change on the next authorized turn of the same Worker without another human message', kind => verifyPermissionRefresh(kind))
 
-  it.skipIf(!process.env.CRABOT_ACCEPTANCE_PROVIDER_DIR)('real model continues the same waiting Worker after a permission hint', async () => {
+  it.skipIf(!process.env.CRABOT_ACCEPTANCE_PROVIDER_DIR)('real model continues the same waiting Worker on the next authorized turn after a permission change', async () => {
     const { ModelProviderManager } = await import('../../../crabot-admin/src/model-provider-manager.js')
     const manager = new ModelProviderManager(process.env.CRABOT_ACCEPTANCE_PROVIDER_DIR!)
     // Load-only: do not initialize, seed, or mutate the live provider store.
