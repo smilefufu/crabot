@@ -314,4 +314,111 @@ describe('ManagerSessionStore', () => {
     expect(await fs.readFile(path, 'utf-8')).toBe(invalid)
     expect(await fs.readdir(join(dir, encodeSegment(key)))).toEqual(['state.json'])
   })
+
+  it('cleanupEpisodeLogs does not block concurrent session operations while scanning episodes', async () => {
+    const key: ManagerKey = 'wechat::non-blocking-scan'
+    await store.ensureSession(key)
+    const epDir = join(dir, encodeSegment(key), 'episodes')
+    await fs.mkdir(epDir, { recursive: true })
+    const file1 = join(epDir, 'ep-1.jsonl')
+    const file2 = join(epDir, 'ep-2.jsonl')
+    await fs.writeFile(file1, '{}\n')
+    await fs.writeFile(file2, '{}\n')
+    await fs.utimes(file1, new Date(0), new Date(0))
+    await fs.utimes(file2, new Date(0), new Date(0))
+
+    let pausedEntered!: () => void
+    let releaseScan!: () => void
+    const entered = new Promise<void>(resolve => { pausedEntered = resolve })
+    const gate = new Promise<void>(resolve => { releaseScan = resolve })
+    const origLstat = fs.lstat.bind(fs)
+    let pausedOnce = false
+    const lstatSpy = vi.spyOn(fs, 'lstat').mockImplementation(async (target, ...rest) => {
+      if (!pausedOnce && String(target).endsWith('ep-1.jsonl')) {
+        pausedOnce = true
+        pausedEntered()
+        await gate
+      }
+      return origLstat(target, ...rest)
+    })
+
+    try {
+      const cleanupPromise = store.cleanupEpisodeLogs(Date.now() - 86_400_000, new Set())
+      await entered
+
+      // While Phase 1 scan is paused, session mutex operations must complete without waiting for cleanup
+      await store.upsertPendingDelegation(key, {
+        review_id: 'rev-1',
+        episode_id: 'ep-live',
+        phase: 'reviewing',
+        created_at: new Date().toISOString(),
+        calls: [],
+      })
+      const loaded = await store.load(key)
+      expect(loaded.key).toBe(key)
+      expect(await store.loadPendingDelegations(key)).toHaveLength(1)
+
+      releaseScan()
+      expect(await cleanupPromise).toBe(2)
+    } finally {
+      lstatSpy.mockRestore()
+    }
+  })
+
+  it('cleanupEpisodeLogs deletes expired logs in bounded batches and respects checkpoint changes before Phase 2 deletion', async () => {
+    const key: ManagerKey = 'wechat::batched-toctou'
+    await store.ensureSession(key)
+    const epDir = join(dir, encodeSegment(key), 'episodes')
+    await fs.mkdir(epDir, { recursive: true })
+
+    for (let i = 0; i < 40; i++) {
+      const f = join(epDir, `old-${i}.jsonl`)
+      await fs.writeFile(f, '{}\n')
+      await fs.utimes(f, new Date(0), new Date(0))
+    }
+    const fresh = join(epDir, 'fresh-ep.jsonl')
+    await fs.writeFile(fresh, '{}\n')
+
+    // Flip running.json while old-39.jsonl is stat'd in Phase 1 (after Phase 1 read initialCheckpointId, before Phase 2 deletes)
+    const origLstat = fs.lstat.bind(fs)
+    let flipped = false
+    const lstatSpy = vi.spyOn(fs, 'lstat').mockImplementation(async (target, ...rest) => {
+      if (!flipped && String(target).endsWith('old-39.jsonl')) {
+        flipped = true
+        await fs.writeFile(join(dir, encodeSegment(key), 'running.json'), JSON.stringify({ episodeId: 'old-39' }))
+      }
+      return origLstat(target, ...rest)
+    })
+
+    try {
+      const removed = await store.cleanupEpisodeLogs(Date.now() - 86_400_000, new Set())
+      expect(removed).toBe(39)
+      expect(await fs.readFile(fresh, 'utf8')).toBe('{}\n')
+      expect(await fs.readFile(join(epDir, 'old-39.jsonl'), 'utf8')).toBe('{}\n')
+      await expect(fs.stat(join(epDir, 'old-0.jsonl'))).rejects.toMatchObject({ code: 'ENOENT' })
+      await expect(fs.stat(join(epDir, 'old-35.jsonl'))).rejects.toMatchObject({ code: 'ENOENT' })
+    } finally {
+      lstatSpy.mockRestore()
+    }
+  })
+
+  it('cleanupEpisodeLogs fails loud on symlinks and invalid checkpoints even when nothing is expired', async () => {
+    const keyLink: ManagerKey = 'wechat::symlink-ep'
+    await store.ensureSession(keyLink)
+    const epDirLink = join(dir, encodeSegment(keyLink), 'episodes')
+    await fs.mkdir(epDirLink, { recursive: true })
+    const outside = join(dir, 'outside-target.jsonl')
+    await fs.writeFile(outside, 'external')
+    await fs.symlink(outside, join(epDirLink, 'link.jsonl'))
+
+    await expect(store.cleanupEpisodeLogs(Date.now() - 86_400_000, new Set())).rejects.toThrow('Redirected retention path')
+    expect(await fs.readFile(outside, 'utf8')).toBe('external')
+    await fs.unlink(join(epDirLink, 'link.jsonl'))
+
+    const keyBadCp: ManagerKey = 'wechat::bad-checkpoint'
+    await store.ensureSession(keyBadCp)
+    await fs.mkdir(join(dir, encodeSegment(keyBadCp), 'episodes'), { recursive: true })
+    await fs.writeFile(join(dir, encodeSegment(keyBadCp), 'running.json'), '{}')
+    await expect(store.cleanupEpisodeLogs(Date.now() - 86_400_000, new Set())).rejects.toThrow('Invalid Manager retention checkpoint')
+  })
 })

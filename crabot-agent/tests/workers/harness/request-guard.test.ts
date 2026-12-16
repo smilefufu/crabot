@@ -272,6 +272,121 @@ describe('Worker request guard never borrows a neighbouring speaker or legacy sn
     expect(fixed!.record.delivery.kind).toBe('origin')
   })
 
+  it('list_workers reuses candidates without calling findWorker and reads each worker context at most once while failing closed on mismatch', async () => {
+    await ledger.upsertWorker(key, 'w-legacy', () => ({
+      worker_id: 'w-legacy',
+      manager_key: key,
+      origin: { trigger_type: 'message' },
+      report_to: { channel_id: 'voice', session_id: 'shared' },
+      task: { id: 'w-legacy', title: 'legacy task', status: 'running', created_at: time },
+      incarnations: [],
+      updated_at: time,
+    }))
+    const [groupSource] = await sourceStore.capture(key, [message('group-msg', 'peer')])
+    const groupReq = await requests.forInputs(key, [groupSource]).create({ source_id: groupSource.source_id, delivery: 'origin' })
+    const groupBinding = { schema_version: 1 as const, request_id: groupReq.request_id, source_sha256: groupReq.source_sha256, execution_scope: 'group' as const }
+    await requests.attachWorker(key, groupReq.request_id, 'w-group-item')
+    await ledger.upsertWorker(key, 'w-group-item', () => ({
+      worker_id: 'w-group-item',
+      manager_key: key,
+      origin: { trigger_type: 'message', creator_friend_id: 'peer', request: groupBinding },
+      report_to: { channel_id: 'voice', session_id: 'shared' },
+      task: { id: 'w-group-item', title: 'group task', status: 'running', created_at: time },
+      incarnations: [],
+      updated_at: time,
+    }))
+    await contexts.write('w-group-item', {
+      schema_version: 2,
+      manager_key: key,
+      creator_friend_id: 'peer',
+      target_session: { channel_id: 'voice', session_id: 'shared', type: 'group' },
+      request: groupBinding,
+    })
+    // Half-written / mismatched worker must fail closed (never treated as legacy)
+    await requests.attachWorker(key, groupReq.request_id, 'w-corrupt')
+    await ledger.upsertWorker(key, 'w-corrupt', () => ({
+      worker_id: 'w-corrupt',
+      manager_key: key,
+      origin: { trigger_type: 'message', creator_friend_id: 'peer', request: groupBinding },
+      report_to: { channel_id: 'voice', session_id: 'shared' },
+      task: { id: 'w-corrupt', title: 'corrupt task', status: 'running', created_at: time },
+      incarnations: [],
+      updated_at: time,
+    }))
+
+    const findWorkerSpy = vi.spyOn(ledger, 'findWorker')
+    const contextsReadSpy = vi.spyOn(contexts, 'read')
+    const owner = await caller('owner', 'owner-nplus1')
+    const peer = await caller('peer', 'peer-nplus1')
+
+    const makeListTool = (authority?: ConversationRequestAuthority, scope: 'shared' | 'request' = 'shared') => {
+      const harness = {
+        findWorker: vi.fn((id: string) => ledger.findWorker(id)),
+        listWorkers: (k: any) => ledger.listWorkers(k),
+        workerView: async (workers: any[]) => ({ executing: workers, candidates: [], attention: [], history: [], excludedIdle: [] }),
+      } as unknown as WorkerHarness
+      const tools = buildWorkerTools({
+        harness,
+        context: () => ({ managerKey: key, reportTo: { channel_id: 'voice', session_id: 'shared' }, principalPermissions: group.resolved }),
+        requestGuard: guard,
+        ...(authority ? { requestControl: { scope, authority: async () => authority } } : {}),
+      })
+      return { harness, listWorkers: tools.find(tool => tool.name === 'list_workers')! }
+    }
+
+    // Corrupt context fails closed (CAPABILITY_UNKNOWN) rather than falling back to legacy
+    await expect(makeListTool(undefined).listWorkers.call({ include_terminal: true })).resolves.toMatchObject({
+      isError: true,
+      output: expect.stringContaining('CAPABILITY_UNKNOWN'),
+    })
+
+    // Fix w-corrupt context so all 4 workers are valid before asserting zero findWorker calls and 1 context read per worker
+    await contexts.write('w-corrupt', {
+      schema_version: 2,
+      manager_key: key,
+      creator_friend_id: 'peer',
+      target_session: { channel_id: 'voice', session_id: 'shared', type: 'group' },
+      request: groupBinding,
+    })
+
+    // 1. Shared un-wrapped caller (!caller branch)
+    findWorkerSpy.mockClear(); contextsReadSpy.mockClear()
+    const unframed = makeListTool(undefined)
+    const unframedOut = await unframed.listWorkers.call({ include_terminal: true })
+    expect(unframedOut.isError).toBe(false)
+    expect(unframedOut.output).toContain('legacy task')
+    expect(unframedOut.output).toContain('group task')
+    expect(unframedOut.output).toContain('corrupt task')
+    expect(unframedOut.output).not.toContain('owner task')
+    expect(unframed.harness.findWorker).not.toHaveBeenCalled()
+    expect(findWorkerSpy).not.toHaveBeenCalled()
+    expect(contextsReadSpy).toHaveBeenCalledTimes(4)
+
+    // 2. Owner request scope (caller branch)
+    findWorkerSpy.mockClear(); contextsReadSpy.mockClear()
+    const ownerScoped = makeListTool(owner, 'request')
+    const ownerOut = await ownerScoped.listWorkers.call({ include_terminal: true })
+    expect(ownerOut.isError).toBe(false)
+    expect(ownerOut.output).toContain('legacy task')
+    expect(ownerOut.output).toContain('group task')
+    expect(ownerOut.output).toContain('owner task')
+    expect(ownerScoped.harness.findWorker).not.toHaveBeenCalled()
+    expect(findWorkerSpy).not.toHaveBeenCalled()
+    expect(contextsReadSpy).toHaveBeenCalledTimes(4)
+
+    // 3. Peer request scope (personal task hidden, public/legacy visible)
+    findWorkerSpy.mockClear(); contextsReadSpy.mockClear()
+    const peerScoped = makeListTool(peer, 'request')
+    const peerOut = await peerScoped.listWorkers.call({ include_terminal: true })
+    expect(peerOut.isError).toBe(false)
+    expect(peerOut.output).toContain('legacy task')
+    expect(peerOut.output).toContain('group task')
+    expect(peerOut.output).not.toContain('owner task')
+    expect(peerScoped.harness.findWorker).not.toHaveBeenCalled()
+    expect(findWorkerSpy).not.toHaveBeenCalled()
+    expect(contextsReadSpy).toHaveBeenCalledTimes(4)
+  })
+
   async function resourceTools() {
     const fixed = (await requests.get(key, ownerRequest))!.record
     let configured = true

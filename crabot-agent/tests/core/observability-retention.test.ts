@@ -174,4 +174,55 @@ describe('unified observability retention', () => {
     expect(await fs.readFile(join(dir, 'episodes', 'protected.jsonl'), 'utf8')).toBe('{}\n')
     await expect(fs.stat(join(dir, 'episodes', 'obsolete.jsonl'))).rejects.toMatchObject({ code: 'ENOENT' })
   })
+  it('pre-filters ineligible workers and only invokes retireWorker for actually eligible expired closed workers', async () => {
+    await save('w-queued', 'queued')
+    await save('w-running', 'running')
+    await save('w-halted', 'halted')
+    await save('w-recent-closed', 'closed')
+    await ledger.upsertWorker(KEY, 'w-recent-closed', worker => ({ ...worker!, updated_at: new Date().toISOString() }))
+    await save('w-live-incarnation', 'closed')
+    await ledger.upsertWorker(KEY, 'w-live-incarnation', worker => ({ ...worker!, incarnations: [{ seq: 0, impl: 'builtin', session_ref: 's', state: 'running', workspace: join(root, 'workspace'), started_at: old }] }))
+    await save('w-pending-recovery', 'closed')
+    await ledger.upsertWorker(KEY, 'w-pending-recovery', worker => ({ ...worker!, incarnations: [{ seq: 0, incarnation_id: 'inc', impl: 'builtin', session_ref: 's', state: 'exited', workspace: join(root, 'workspace'), started_at: old }], recovery_notices: [{ notice_id: 'keep', incarnation_id: 'inc', status: 'pending', created_at: old, attempts: 0 }] }))
+    await save('w-eligible-expired', 'closed')
+
+    const retiredCalls: string[] = []
+    const sessions = new ManagerSessionStore(join(root, 'managers'))
+    retention = new ObservabilityRetention({
+      agentDir: root,
+      ledger,
+      sessions,
+      traces: new TraceStore(100, join(root, 'traces')),
+      retentionDays: () => 30,
+      protectedPaths: async () => protectedPaths,
+      retireWorker: (id, cutoff, remove) => {
+        retiredCalls.push(id)
+        return ledger.removeClosedWorker(id, cutoff, remove)
+      },
+    })
+
+    await retention.run()
+    expect(retiredCalls).toEqual(['w-eligible-expired'])
+    expect(await ledger.findWorker('w-eligible-expired')).toBeUndefined()
+    expect((await ledger.listAllWorkers()).map(item => item.worker.worker_id).sort()).toEqual([
+      'w-halted', 'w-live-incarnation', 'w-pending-recovery', 'w-queued', 'w-recent-closed', 'w-running',
+    ])
+  })
+  it('rejects redirected symlinks in episode logs while protecting valid checkpoints', async () => {
+    const dir = join(root, 'managers', 'fixture%3A%3Aretention')
+    const outside = join(root, 'outside-episode.jsonl')
+    await fs.mkdir(join(dir, 'episodes'), { recursive: true })
+    await fs.writeFile(join(dir, 'state.json'), JSON.stringify({ key: KEY, recent: [], foldedCount: 0 }))
+    await fs.writeFile(join(dir, 'running.json'), JSON.stringify({ episodeId: 'keep-me' }))
+    await fs.writeFile(outside, 'keep')
+    await fs.symlink(outside, join(dir, 'episodes', 'redirected.jsonl'))
+    const keepFile = join(dir, 'episodes', 'keep-me.jsonl')
+    await fs.writeFile(keepFile, 'checkpointed\n')
+    await fs.utimes(keepFile, new Date(0), new Date(0))
+
+    await retention.run()
+    expect(retention.status().errors.some(err => err.includes('Redirected retention path'))).toBe(true)
+    expect(await fs.readFile(outside, 'utf8')).toBe('keep')
+    expect(await fs.readFile(keepFile, 'utf8')).toBe('checkpointed\n')
+  })
 })

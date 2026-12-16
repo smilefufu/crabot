@@ -61,6 +61,16 @@ async function writeJsonAtomic(path: string, data: unknown, privateFile = false)
   } catch (error) { await fs.rm(tmpPath, { force: true }).catch(() => undefined); throw error }
 }
 
+export function isWorkerRetirable(worker: LedgerWorker | undefined, cutoff: number): worker is LedgerWorker {
+  return Boolean(
+    worker
+    && worker.task.status === 'closed'
+    && Date.parse(worker.updated_at) < cutoff
+    && !worker.incarnations.some(item => item.state !== 'exited')
+    && !worker.recovery_notices?.some(item => item.status === 'pending'),
+  )
+}
+
 /** Session-scoped worker ledger store. It never scans the retired friend/group ledger directory. */
 export class LedgerStore {
   private readonly requestAwareLedgers = new Set<ManagerKey>()
@@ -202,13 +212,14 @@ export class LedgerStore {
       const key = this.workerIndex.get(workerId)
       if (!key) return false
       return this.getMutex(key).run(async () => {
+        const cached = await this.readCachedLedger(key)
+        const candidate = cached.workers.get(workerId)
+        if (!isWorkerRetirable(candidate, cutoff)) return false
+        if (!await removeArtifacts(structuredClone(candidate))) return false
         this.invalidateCache(key)
         const ledger = await this.readLedgerFileStrict(key)
         const worker = ledger.workers.find(item => item.worker_id === workerId)
-        if (!worker || worker.task.status !== 'closed' || !(Date.parse(worker.updated_at) < cutoff)
-          || worker.incarnations.some(item => item.state !== 'exited')
-          || worker.recovery_notices?.some(item => item.status === 'pending')) return false
-        if (!await removeArtifacts(structuredClone(worker))) return false
+        if (!isWorkerRetirable(worker, cutoff)) return false
         ledger.workers = ledger.workers.filter(item => item.worker_id !== workerId)
         await this.writeLedgerFile(key, ledger)
         this.workerIndex.delete(workerId)
