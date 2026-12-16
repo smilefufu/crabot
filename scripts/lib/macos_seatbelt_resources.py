@@ -51,7 +51,7 @@ def kernel_process(pid):
     buf = C.create_string_buffer(layout.size)
     C.set_errno(0)
     count = libproc().proc_pidinfo(pid, 3, 0, buf, len(buf))
-    if not count and C.get_errno() in (errno.ESRCH, errno.ENOENT):
+    if not count and C.get_errno() == errno.ESRCH:
         return None
     if count != layout.size:
         unverified()
@@ -74,7 +74,7 @@ class DarwinWorkKernel:
     def children(self, pid):
         C.set_errno(0)
         count = libproc().proc_listchildpids(pid, self.pids, C.sizeof(self.pids))
-        if count < 0 or count >= len(self.pids) or (not count and C.get_errno() not in (0, errno.ESRCH, errno.ENOENT)):
+        if count < 0 or count >= len(self.pids) or (not count and C.get_errno() not in (0, errno.ESRCH)):
             unverified()
         found = tuple(self.pids[:count])
         if len(set(found)) != count or any(child <= 1 or child == pid for child in found):

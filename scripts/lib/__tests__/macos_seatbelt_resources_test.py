@@ -1,4 +1,6 @@
 """Only a kernel-confirmed parent and birth can add a work member."""
+import ctypes
+import errno
 import os
 from pathlib import Path
 import sys
@@ -6,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from macos_seatbelt_resources import OriginalWorkResources, ResourceUnverified, pressure_permits_work
+from macos_seatbelt_resources import OriginalWorkResources, ResourceUnverified, kernel_process, pressure_permits_work
 
 
 class Kernel:
@@ -77,6 +79,20 @@ class ResourceTest(unittest.TestCase):
                 self.assertEqual(pressure_permits_work(), expected)
         with patch("macos_seatbelt_resources.kernel_integer", side_effect=ResourceUnverified()):
             self.assertFalse(pressure_permits_work())
+
+    def test_only_a_missing_process_is_an_exit_observation(self):
+        with patch("macos_seatbelt_resources.libproc") as lib:
+            def missing(value):
+                def read(*_):
+                    ctypes.set_errno(value)
+                    return 0
+                return read
+            lib.return_value.proc_pidinfo.side_effect = missing(errno.ESRCH)
+            self.assertIsNone(kernel_process(7))
+            for value in (errno.ENOENT, errno.EACCES):
+                lib.return_value.proc_pidinfo.side_effect = missing(value)
+                with self.assertRaises(ResourceUnverified):
+                    kernel_process(7)
 
     def test_confirmation_is_never_inferred_from_the_observed_total(self):
         usage = self.observer.sample_known()
