@@ -49,6 +49,7 @@ export class LspClient {
   private state: LspClientState = 'stopped'
   private restartCount = 0
   private isStopping = false
+  private restarting: Promise<void> | null = null
 
   constructor(private readonly config: LspClientConfig) {}
 
@@ -132,7 +133,9 @@ export class LspClient {
       })
 
       conn.onClose(() => {
-        if (!this.isStopping && this.state === 'running') {
+        if (this.state === 'starting') {
+          conn.dispose()
+        } else if (!this.isStopping && this.state === 'running') {
           this.state = 'error'
         }
       })
@@ -149,7 +152,7 @@ export class LspClient {
       )
 
       // Send initialized notification
-      conn.sendNotification('initialized', {})
+      await conn.sendNotification('initialized', {})
 
       this.state = 'running'
       this.restartCount = 0
@@ -227,10 +230,11 @@ export class LspClient {
     this.isStopping = true
 
     try {
+      if (this.restarting) await this.restarting
       if (this.connection) {
         try {
           await this.connection.sendRequest('shutdown', undefined)
-          this.connection.sendNotification('exit', undefined)
+          await this.connection.sendNotification('exit', undefined)
         } catch {
           // Server may already be dead; proceed to cleanup
         }
@@ -270,20 +274,22 @@ export class LspClient {
   }
 
   private handleCrash(_error: Error): void {
+    // A failed handshake belongs to start() and all its waiters. Only an established server restarts itself.
+    if (this.state === 'starting' || this.restarting) return
     const maxRestarts = this.config.maxRestarts ?? 3
 
     this.state = 'error'
 
     if (this.restartCount < maxRestarts) {
       this.restartCount++
-      this.attemptRestart()
+      this.restarting = this.attemptRestart().finally(() => { this.restarting = null })
     }
   }
 
   private async attemptRestart(): Promise<void> {
     try {
       await this.cleanup()
-      await this.start()
+      if (!this.isStopping) await this.start()
     } catch {
       this.state = 'error'
     }
@@ -309,10 +315,11 @@ export class LspClient {
         this.process.stderr.removeAllListeners('data')
       }
 
-      try {
-        this.process.kill()
-      } catch {
-        // Process may already be dead
+      const child = this.process
+      if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+        const exited = new Promise<void>(resolve => child.once('exit', () => resolve()))
+        child.kill()
+        await exited
       }
       this.process = null
     }

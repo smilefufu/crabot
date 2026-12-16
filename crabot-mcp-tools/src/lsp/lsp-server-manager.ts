@@ -23,8 +23,9 @@ export interface LspServerConfig {
 export class LspServerManager {
   /** Registry of server configs: serverName -> config */
   private readonly configs: Map<string, LspServerConfig> = new Map()
-  /** Running server instances: serverName -> LspClient */
-  private readonly servers: Map<string, LspClient> = new Map()
+  /** A caller shares the first handshake as well as the resulting client. */
+  private readonly servers = new Map<string, Promise<LspClient>>()
+  private stopping: Promise<void> | null = null
   /** Extension -> serverName mapping */
   private readonly extensionMap: Map<string, string> = new Map()
   /** Tracking which files are open on which server: fileUri -> serverName */
@@ -54,30 +55,25 @@ export class LspServerManager {
     const ext = path.extname(filePath).toLowerCase()
     const serverName = this.extensionMap.get(ext)
 
-    if (!serverName) {
+    if (!serverName || this.stopping) {
       return null
     }
 
-    const existingServer = this.servers.get(serverName)
-    if (existingServer) {
-      return existingServer
+    let ready = this.servers.get(serverName)
+    if (!ready) {
+      const config = this.configs.get(serverName)
+      if (!config) return null
+      const client = new LspClient({ command: config.command, args: [...config.args], cwd: this.cwd })
+      ready = client.start().then(() => client)
+      this.servers.set(serverName, ready)
     }
-
-    const config = this.configs.get(serverName)
-    if (!config) {
-      return null
+    try {
+      const client = await ready
+      return this.servers.get(serverName) === ready ? client : null
+    } catch (error) {
+      if (this.servers.get(serverName) === ready) this.servers.delete(serverName)
+      throw error
     }
-
-    const client = new LspClient({
-      command: config.command,
-      args: [...config.args],
-      cwd: this.cwd,
-    })
-
-    await client.start()
-    this.servers.set(serverName, client)
-
-    return client
   }
 
   /**
@@ -210,18 +206,18 @@ export class LspServerManager {
   /**
    * Stop all running servers and clear all internal state.
    */
-  async stopAll(): Promise<void> {
-    const stopPromises = Array.from(this.servers.values()).map((server) =>
-      server.stop(),
-    )
-
-    await Promise.allSettled(stopPromises)
-
+  stopAll(): Promise<void> {
+    if (this.stopping) return this.stopping
+    const clients = [...this.servers.values()]
     this.servers.clear()
     this.extensionMap.clear()
     this.openFiles.clear()
     this.fileVersions.clear()
     this.configs.clear()
+    this.stopping = Promise.allSettled(clients.map(async ready => (await ready).stop())).then(() => {
+      this.stopping = null
+    })
+    return this.stopping
   }
 }
 
