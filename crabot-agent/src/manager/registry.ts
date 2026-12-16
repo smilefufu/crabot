@@ -106,8 +106,10 @@ export interface VoiceHumanWakeContext {
 }
 
 export class HumanEpisodeNotAccepting extends Error {}
+export class SystemChannelOriginChanged extends Error {}
 
 export interface HumanInputCallbacks {
+  readonly channelCorrelation?: import('./loop.js').ManagerWakeCorrelation
   readonly boundEpisode?: { readonly id: string; assertAuthority(): void }
   readonly onInitialInputCommitted?: () => void
   readonly onDurableQueued?: () => void
@@ -445,6 +447,10 @@ export class ManagerRegistry {
     if (this.isEpisodeActive(key)) return this.loops.get(key)?.appendableHumanEpisode
   }
 
+  hasChannelConversation(key: ManagerKey, conversation: string): boolean {
+    return this.loops.get(key)?.acceptsSystemChannelConversation(conversation) === true
+  }
+
   isExecuting(key: ManagerKey): boolean {
     return this.loops.get(key)?.isExecuting ?? false
   }
@@ -616,7 +622,7 @@ export class ManagerRegistry {
     onEpisodeSettled?: (result: EpisodeResult) => void,
   ): Promise<EpisodeResult> {
     const capture = this.captureIngress()
-    return this.routeHumanWake(capture, 'attention_flush', channelId, sessionId, messages, friend, undefined, humanInputCallbacks, onEpisodeSettled)
+    return this.routeHumanWake(capture, 'attention_flush', channelId, sessionId, messages, friend, humanInputCallbacks?.channelCorrelation, humanInputCallbacks, onEpisodeSettled)
   }
 
   /** 两个人类消息入口的公共路径:准备发起人身份与引用正文 → 按 kind 造事件唤醒。 */
@@ -642,6 +648,10 @@ export class ManagerRegistry {
       ? { kind: 'human_messages', messages, ...(friend ? { friend } : {}), ...withSenderFriends }
       : { kind: 'attention_flush', messages, ...(friend ? { friend } : {}), ...withSenderFriends }
     const bound = humanInputCallbacks?.boundEpisode
+    const sources = correlation?.system_channel_sources
+    const originalConversation = sources?.[0]?.conversation
+    if (sources && (!originalConversation || sources.length !== messages.length
+      || sources.some(source => source?.conversation !== originalConversation))) throw new SystemChannelOriginChanged()
     const originalLoop = bound ? this.loops.get(key) : undefined
     if (bound && this.appendableHumanEpisode(key) !== bound.id) throw new HumanEpisodeNotAccepting()
     if (!bound) this.noteExternalInput(key, initialWake)
@@ -691,6 +701,9 @@ export class ManagerRegistry {
         if (this.appendableHumanEpisode(key) !== bound.id || loop !== this.loops.get(key) || !loop.acceptsWakeDuringEpisode(event)) {
           throw new HumanEpisodeNotAccepting()
         }
+      }
+      if (originalConversation && this.isEpisodeActive(key) && !loop.acceptsSystemChannelConversation(originalConversation)) {
+        throw new SystemChannelOriginChanged()
       }
       if (this.isEpisodeActive(key) && loop.acceptsWakeDuringEpisode(event)) {
         // 同步入队(check 与 push 之间无 await,与 routeWorkerEvent 同构原子):

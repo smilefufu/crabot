@@ -105,7 +105,7 @@ function renderMessageTag(
   const mentions = msg.features.mentions
   if (mentions && mentions.length > 0) {
     const list = mentions
-      .map((m) => `@${m.display_name ?? m.user_id}`)
+      .map((m) => `@${'platform_user_id' in m ? m.platform_user_id : m.display_name ?? m.user_id}`)
       .join(',')
     attrs.push(`mentions="${escapeAttr(list)}"`)
   }

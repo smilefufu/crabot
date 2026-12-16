@@ -134,7 +134,7 @@ interface Internals {
     admin_chat_assertion?: string
     append_to?: SystemAdminChatTurn
   }): Promise<{ decision_types: string[]; task_ids?: string[]; append_result?: string }>
-  protectedSystemChatTransport(): boolean
+  protectedSystemIntakeTransport(): boolean
   handleSystemAdminChatIntake(params: SystemAdminChatIntakeParams): Promise<SystemAdminChatIntakeResult>
   replayPendingAdminChatWakes(): Promise<void>
   handleReactivateAdminChat(): Promise<{ reactivated: boolean; reason?: string }>
@@ -362,7 +362,7 @@ describe('processAdminChatMessage —— admin chat 入站（cutover 后下游�
 
   it('bound system text enters only its original live episode and keeps its receipt across replay', async () => {
     boot({ turns: [[], []] })
-    vi.spyOn(internals, 'protectedSystemChatTransport').mockReturnValue(true)
+    vi.spyOn(internals, 'protectedSystemIntakeTransport').mockReturnValue(true)
     vi.stubEnv('CRABOT_MODULE_RUNTIME_ID', 'qa-runtime')
     const first = gate(), release = gate()
     hoisted.managerAdapter = {

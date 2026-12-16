@@ -13,6 +13,8 @@ import { writeFileSync, renameSync, unlinkSync, readFileSync, openSync, fsyncSyn
 import { join, dirname } from 'path'
 import { randomUUID, createHash } from 'crypto'
 import { isDeepStrictEqual } from 'node:util'
+import { boundedReceiptReader } from './bounded-receipt-reader.js'
+import { humanInputKey } from './system-channel-source.js'
 import { isSystemAdminChatTurn } from 'crabot-shared/dist/system-admin-chat-intake.js'
 import type { DailyReflectionState } from './daily-reflection-types'
 import { retentionPath } from '../core/retention-files'
@@ -55,11 +57,21 @@ function isValidPendingDelegationRecord(value: unknown): value is PendingDelegat
     && Array.isArray(rec.calls)
 }
 
-async function writeJsonAtomic(path: string, data: unknown, mode?: number): Promise<void> {
+function receiptDirectories(file: string): string[] {
+  const session = dirname(file)
+  const managers = dirname(session)
+  return [session, managers, dirname(managers)]
+}
+
+async function writeJsonAtomic(path: string, data: unknown, mode?: number, durable = false): Promise<void> {
   const tmpPath = join(dirname(path), `.tmp-${randomUUID()}.json`)
   try {
-    await fs.writeFile(tmpPath, JSON.stringify(data, null, 2), { encoding: 'utf-8', mode })
+    await fs.writeFile(tmpPath, JSON.stringify(data, null, 2), { encoding: 'utf-8', mode, flush: durable })
     await fs.rename(tmpPath, path)
+    for (const directory of durable ? receiptDirectories(path) : []) {
+      const dir = await fs.open(directory, 'r')
+      try { await dir.sync() } finally { await dir.close() }
+    }
   } finally {
     await fs.unlink(tmpPath).catch(() => {})
   }
@@ -83,6 +95,8 @@ export class ManagerSessionStore {
   private readonly rootDir: string
   private readonly mutexes = new Map<ManagerKey, AsyncMutex>()
   private readonly retentionMutex = new AsyncMutex()
+  // A failed directory sync can leave renamed bytes visible without a confirmed publication.
+  private readonly unconfirmedChannelFiles = new Set<string>()
 
   constructor(rootDir: string) {
     this.rootDir = rootDir
@@ -147,7 +161,7 @@ export class ManagerSessionStore {
         throw new Error(`[ManagerSessionStore] tool history backup verification failed: ${backup}`)
       }
       parsed = { ...parsed, recent }
-      await writeJsonAtomic(statePath, parsed, mode)
+      await this.writeState(statePath, parsed, mode)
     }
     // 旧结构兼容:29a25d08 写出的 imageRefs 是 {message_id, paths},归一化为 images 形态
     return parsed.imageRefs ? { ...parsed, imageRefs: normalizeImageRefs(parsed.imageRefs) } : parsed
@@ -211,6 +225,13 @@ export class ManagerSessionStore {
     return keys
   }
 
+  private async writeState(file: string, state: ManagerSessionState, mode?: number): Promise<void> {
+    const durable = !!state.committedSystemChannelReceipts?.length
+    if (durable) this.unconfirmedChannelFiles.add(file)
+    await writeJsonAtomic(file, state, mode, durable)
+    this.unconfirmedChannelFiles.delete(file)
+  }
+
   /** 原子写(tmp+rename);每 key 一把 AsyncMutex 保并发 save 不丢 */
   async save(state: ManagerSessionState): Promise<void> {
     assertToolMessageIntegrity(state.recent)
@@ -218,7 +239,7 @@ export class ManagerSessionStore {
     await mutex.run(async () => {
       await fs.mkdir(this.dirFor(state.key), { recursive: true })
       const current = await this.loadUnlocked(state.key)
-      await writeJsonAtomic(this.statePathFor(state.key), { ...state, dailyReflection: current.dailyReflection })
+      await this.writeState(this.statePathFor(state.key), { ...state, dailyReflection: current.dailyReflection })
     })
   }
 
@@ -231,17 +252,70 @@ export class ManagerSessionStore {
       const state = await this.loadUnlocked(key)
       const dailyReflection = update(state.dailyReflection)
       await fs.mkdir(this.dirFor(key), { recursive: true })
-      await writeJsonAtomic(this.statePathFor(key), { ...state, dailyReflection })
+      await this.writeState(this.statePathFor(key), { ...state, dailyReflection })
       return dailyReflection
     }))
+  }
+
+  /** Inspect only the original durable state and checkpoint. Ordinary load can repair old tool history. */
+  async hasSystemChannelReceipt(key: ManagerKey, receipt: string, expectedMessage?: string): Promise<boolean> {
+    return this.getMutex(key).run(() => this.readSystemChannelReceipt(key, receipt, expectedMessage))
+  }
+
+  private async readSystemChannelReceipt(key: ManagerKey, receipt: string, expectedMessage?: string): Promise<boolean> {
+    const directory = this.dirFor(key)
+    try {
+      if (!(await fs.lstat(this.rootDir)).isDirectory() || !(await fs.lstat(directory)).isDirectory()) {
+        throw new Error('Original channel history directory is unavailable')
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+      throw error
+    }
+    const read = boundedReceiptReader()
+    const stateFile = this.statePathFor(key)
+    const raw = this.unconfirmedChannelFiles.has(stateFile) ? undefined : await read(stateFile)
+    if (raw) {
+      const state = JSON.parse(raw) as ManagerSessionState
+      if (state.key !== key || !Array.isArray(state.recent) || (state.committedSystemChannelReceipts !== undefined
+        && (!Array.isArray(state.committedSystemChannelReceipts) || state.committedSystemChannelReceipts.length > 4096))) {
+        throw new Error('Original channel history is unavailable')
+      }
+      const entry = state.committedSystemChannelReceipts?.find(fact => typeof fact === 'string' && fact.startsWith(receipt + '/'))
+      if (entry) {
+        const digest = entry.slice(receipt.length + 1)
+        if (!/^[0-9a-f]{64}$/.test(digest) || (expectedMessage !== undefined && digest !== expectedMessage)) {
+          throw new Error('Original channel message does not match its receipt')
+        }
+        return true
+      }
+    }
+    const file = join(directory, CHECKPOINT_FILE)
+    const rawCheckpoint = this.unconfirmedChannelFiles.has(file) ? undefined : await read(file)
+    if (!rawCheckpoint) return false
+    const checkpoint = ManagerSessionStore.decodeCheckpoint(key, rawCheckpoint)
+    for (const envelope of [...checkpoint.envelopes, ...checkpoint.pending]) {
+      if (envelope.wake.kind !== 'human_messages' && envelope.wake.kind !== 'attention_flush') continue
+      for (const [index, message] of envelope.wake.messages.entries()) {
+        const source = envelope.correlation?.system_channel_sources?.[index]
+        if (source?.receipt !== receipt) continue
+        humanInputKey(envelope, index, message)
+        if (expectedMessage !== undefined && source.message !== expectedMessage) throw new Error('Original channel message does not match its receipt')
+        return true
+      }
+    }
+    return false
   }
 
   /** Same atomic, synchronous turn-boundary flush used by the existing Engine resume path. */
   saveCheckpoint(checkpoint: ManagerResumeCheckpoint): void {
     const target = join(this.dirFor(checkpoint.state.key), CHECKPOINT_FILE)
     const temporary = `${target}.${randomUUID()}.tmp`
-    const bound = checkpoint.envelopes.some(e => e.correlation?.admin_chat_append_to) || checkpoint.pending.some(e => e.correlation?.admin_chat_append_to)
+    const envelopes = [...checkpoint.envelopes, ...checkpoint.pending]
+    const originalChannel = envelopes.some(e => e.correlation?.system_channel_sources?.some(Boolean))
+    const bound = originalChannel || envelopes.some(e => e.correlation?.admin_chat_append_to)
     const durableEnvelope = ({ activity_context_receipt: _receipt, voice_reply_context: _voice, ...envelope }: TimedWakeEnvelope): TimedWakeEnvelope => envelope
+    if (originalChannel) this.unconfirmedChannelFiles.add(target)
     try {
       writeFileSync(temporary, JSON.stringify({
         ...checkpoint,
@@ -250,9 +324,12 @@ export class ManagerSessionStore {
       }), { encoding: 'utf-8', mode: 0o600, flush: bound })
       renameSync(temporary, target)
       if (bound) {
-        const dir = openSync(dirname(target), 'r')
-        try { fsyncSync(dir) } finally { closeSync(dir) }
+        for (const directory of originalChannel ? receiptDirectories(target) : [dirname(target)]) {
+          const dir = openSync(directory, 'r')
+          try { fsyncSync(dir) } finally { closeSync(dir) }
+        }
       }
+      this.unconfirmedChannelFiles.delete(target)
     } finally {
       try { unlinkSync(temporary) } catch { /* rename already removed the temporary file */ }
     }
@@ -312,6 +389,11 @@ export class ManagerSessionStore {
       throw new Error(`[ManagerSessionStore] invalid resume checkpoint for ${key}`)
     }
     for (const envelope of [...checkpoint.envelopes, ...checkpoint.pending]) {
+      if (envelope.correlation?.system_channel_bound_episode !== undefined
+        && (envelope.correlation.system_channel_bound_episode !== checkpoint.episodeId
+          || checkpoint.toolProfile !== 'normal' || !envelope.correlation.system_channel_sources?.length)) {
+        throw new Error('[ManagerSessionStore] original channel episode cannot be verified')
+      }
       const turn = envelope.correlation?.admin_chat_append_to
       if (turn === undefined) continue
       const ids = envelope.correlation?.admin_chat_request_ids
@@ -331,7 +413,10 @@ export class ManagerSessionStore {
     const target = join(this.dirFor(key), CHECKPOINT_FILE)
     try {
       const checkpoint = JSON.parse(readFileSync(target, 'utf-8')) as ManagerResumeCheckpoint
-      if (checkpoint.episodeId === episodeId) unlinkSync(target)
+      if (checkpoint.episodeId === episodeId) {
+        unlinkSync(target)
+        this.unconfirmedChannelFiles.delete(target)
+      }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
         console.warn(`[ManagerSessionStore] checkpoint cleanup failed for ${key}:`, error)

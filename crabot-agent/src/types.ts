@@ -360,7 +360,7 @@ export interface ChannelMessage {
   features: {
     is_mention_crab: boolean
     voice?: import('crabot-shared').VoiceMessageFeatures
-    mentions?: Array<{ user_id: string; display_name?: string }>
+    mentions?: Array<import('crabot-shared/dist/channel-protocol.js').MentionRef | { user_id: string; display_name?: string }>
     quote_message_id?: string
     reply_to_message_id?: string
     thread_id?: string

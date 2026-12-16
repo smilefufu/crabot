@@ -225,6 +225,100 @@ describe('processDirectBatch —— 私聊 lane handler（cutover 后下游是 m
     }
   }
 
+  it('registered system channel handoff proves each original private or attention input only after the original Manager saved it', async () => {
+    boot()
+    const api = agent as unknown as { methodHandlers: Map<string, (params:unknown)=>Promise<{state:string;turn_id?:string}>>;
+      protectedSystemIntakeTransport(): boolean }
+    const handoff = api.methodHandlers.get('receive_system_channel_handoff')
+    expect(typeof handoff).toBe('function')
+    const call = (params:unknown) => handoff!(params)
+    const transport = vi.spyOn(api, 'protectedSystemIntakeTransport').mockReturnValue(true)
+    const account = {platform_account_id:'fixed-platform-account'}
+    const friend = makeFriend('f-1',{channel_identities:[{channel_id:'wechat',platform_user_id:'u-1',platform_display_name:'test'}]})
+    const input = (id:string, type:'group'|'private', mention=false) => {
+      const message = makeMessage({id,type,mention,channelId:'wechat',sessionId:type==='private'?'dm-scope':'group-scope'})
+      const ref = {receipt_id:'receipt-'+id,original_sha256:'7'.repeat(64),account,channel_id:'wechat',session_id:message.session.session_id,
+        platform_session_id:'platform-'+message.session.session_id,platform_message_id:id}
+      return {ref,authorized:{message,friend}}
+    }
+    const directBatch = vi.spyOn(internals,'processDirectBatch')
+    const groupBatch = vi.spyOn(internals,'processGroupLaneBatch')
+    const direct = input('31','private'), group = input('32','group'), mention = input('33','group',true)
+    expect(await call({action:'read',ref:direct.ref})).toEqual({state:'unconfirmed'})
+    transport.mockReturnValue(false)
+    await expect(call({action:'submit',...direct})).rejects.toThrow()
+    transport.mockReturnValue(true)
+    await expect(call({action:'submit',...direct,authorized:{...direct.authorized,friend:{...friend,id:'other'}}})).rejects.toThrow()
+    expect(calls).not.toContain('manager_llm')
+    expect(await call({action:'submit',...group})).toEqual({state:'enqueued'})
+    expect(await call({action:'read',ref:group.ref})).toEqual({state:'unconfirmed'})
+    const other = {...mention, ref:{...mention.ref, account:{platform_account_id:'rebound'}}}
+    expect(await call({action:'active',ref:other.ref})).toEqual({state:'unconfirmed'})
+    expect(await call({action:'submit',...other})).toEqual({state:'unconfirmed'})
+    expect(groupBatch).not.toHaveBeenCalled()
+    const platformMention = {friend_id:'friend-two', platform_user_id:'platform-two'}
+    mention.authorized.message.features.mentions = [platformMention]
+    expect(await call({action:'submit',...mention})).toEqual({state:'enqueued'})
+    expect(await call({action:'submit',...direct})).toEqual({state:'enqueued'})
+    for (const {ref} of [group,mention,direct]) {
+      await vi.waitFor(async()=>expect(await call({action:'read',ref})).toEqual({state:'recorded'}), {timeout:2500})
+      for (const altered of [{account:{platform_account_id:'other'}},{platform_tenant_id:'other'},{platform_session_id:'other'},
+        {platform_message_id:'other'},{original_sha256:'1'.repeat(64)},{receipt_id:'other'},{thread_id:'other'}]) {
+        expect(await call({action:'read',ref:{...ref,...altered}})).toEqual({state:'unconfirmed'})
+      }
+    }
+    const changed = { ...direct.authorized.message, content: { type:'text', text:'another original' } }
+    expect(await call({action:'submit',ref:direct.ref,authorized:{message:changed,friend}})).toEqual({state:'unconfirmed'})
+    const active = calls.filter(action=>action==='manager_llm').length
+    expect(await call({action:'submit',...direct})).toEqual({state:'recorded'})
+    expect(calls.filter(action=>action==='manager_llm')).toHaveLength(active)
+    const read = agent as unknown as {managerStack:{store:{load(key:string):Promise<{recent:unknown[]}>}}}
+    const dm = await read.managerStack.store.load('wechat::dm-scope')
+    const grp = await read.managerStack.store.load('wechat::group-scope')
+    expect(JSON.stringify(dm.recent)).toContain('31')
+    expect(JSON.stringify(grp.recent)).toContain('32')
+    expect(JSON.stringify(grp.recent)).toContain('33')
+    expect(JSON.stringify(grp.recent)).toContain('@platform-two')
+    expect(await call({action:'read',ref:other.ref})).toEqual({state:'unconfirmed'})
+    await Promise.all([...directBatch.mock.results,...groupBatch.mock.results].map(result=>result.value))
+  })
+
+  it('binds channel append to the actual receiving Manager and refuses a changed account or ended episode', async () => {
+    vi.stubEnv('CRABOT_MODULE_RUNTIME_ID','system-channel-qa')
+    boot()
+    let entered!:()=>void, finish!:()=>void
+    const started = new Promise<void>(r=>{entered=r}), held = new Promise<void>(r=>{finish=r})
+    hoisted.managerAdapter = {async *stream(p:unknown) {entered(); await held; yield* script.adapter.stream(p as never)}, updateConfig(){}}
+    const api = agent as unknown as {methodHandlers: Map<string,(p:unknown)=>Promise<{state:string;turn_id?:string}>>;protectedSystemIntakeTransport():boolean}
+    vi.spyOn(api,'protectedSystemIntakeTransport').mockReturnValue(true)
+    const call = api.methodHandlers.get('receive_system_channel_handoff')!
+    const batch = vi.spyOn(internals,'processDirectBatch')
+    const input = (id:string) => {
+      const message=makeMessage({id,type:'private',channelId:'wechat',sessionId:'live-dm'})
+      const friend=makeFriend('f-1',{channel_identities:[{channel_id:'wechat',platform_user_id:'u-1',platform_display_name:'test'}]})
+      return {authorized:{message,friend},ref:{receipt_id:'r-'+id,original_sha256:'6'.repeat(64),channel_id:'wechat',account:{platform_account_id:'original-bot'},
+        platform_session_id:'one-platform-dm',session_id:'live-dm',platform_message_id:id}}
+    }
+    const initial=input('one'),second=input('two'),third=input('three')
+    try {
+      expect(await call({action:'submit',...initial})).toEqual({state:'enqueued'})
+      await started
+      const hint=await call({action:'active',ref:second.ref})
+      expect(hint).toMatchObject({state:'active',turn_id:expect.any(String)})
+      expect(await call({action:'active',ref:{...second.ref,account:{platform_account_id:'switched'}}})).toEqual({state:'unconfirmed'})
+      expect(await call({action:'append',...second,turn_id:'different-episode'})).toEqual({state:'not_accepting'})
+      expect(await call({action:'append',...second,turn_id:hint.turn_id})).toEqual({state:'recorded'})
+      expect(await call({action:'read',ref:second.ref})).toEqual({state:'recorded'})
+      expect(await call({action:'read',ref:{...second.ref,account:{platform_account_id:'switched'}}})).toEqual({state:'unconfirmed'})
+      finish()
+      await Promise.all(batch.mock.results.map(result=>result.value))
+      expect(await call({action:'append',...third,turn_id:hint.turn_id})).toEqual({state:'not_accepting'})
+      expect(await call({action:'read',ref:third.ref})).toEqual({state:'unconfirmed'})
+    } finally {
+      finish(); await Promise.allSettled(batch.mock.results.map(result=>result.value)); vi.unstubAllEnvs()
+    }
+  })
+
   function batchOf(messages: ChannelMessage[], friend = makeFriend('f-1')) {
     return messages.map((message) => ({ message, friend }))
   }
