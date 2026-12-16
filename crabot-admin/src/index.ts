@@ -7379,8 +7379,10 @@ export class AdminModule extends ModuleBase {
   private startSchedules(): void {
     if (this.schedulesUnreadable) return
     if (this.systemExecutionTurns && !this.systemScheduleDispatch) {
-      const turns = this.systemTurns ??= new SystemExecutionTurn(params =>
-        this.rpcClient.callModuleManagerSensitive('system_execution_turn', params, this.config.moduleId, { timeoutMs: 2000 }))
+      const turns = this.systemTurns ??= new SystemExecutionTurn(
+        params => this.rpcClient.callModuleManagerSensitive('system_execution_turn', params, this.config.moduleId, { timeoutMs: 2000 }),
+        () => { void this.systemScheduleDispatch?.wake() },
+      )
       let store: SystemScheduleIntake | undefined
       try {
         store = new SystemScheduleIntake(path.resolve(this.adminConfig.data_dir), {

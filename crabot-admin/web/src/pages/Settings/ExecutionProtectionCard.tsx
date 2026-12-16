@@ -94,6 +94,7 @@ function userRepair(code: ExecutionControlReasonCode, platform: keyof typeof use
     return '请确认使用与本机处理器架构匹配的完整安装包。若尚未准备，请系统管理员用同版安装包为此账号准备个人沙盒。完成后用本人账号重新启动 Crabot。'
   }
   if (platform === 'darwin') {
+    if (code === 'PROFILE_UNQUALIFIED') return '本次启动未能确认这份 Crabot 可以在此 Mac 上运行沙盒。请在苹果菜单的「关于本机」查看 macOS 版本和芯片或处理器型号，将这些信息和脱敏诊断交给管理员核对安装包。'
     if (code === 'STORAGE_UNAVAILABLE') return '请保留原沙盒记录和磁盘，不要删除或替换。检查数据目录的读写权限和可用磁盘空间。若首次准备中断，桌面版请退出并重新打开原应用，命令行版请先停止 Crabot，用同版本安装包在原安装目录重试。修复后重新启动 Crabot。仍有问题时，请复制脱敏诊断交给管理员。'
     if (code === 'PRIOR_RUNTIME_UNSETTLED') return '还无法确认上一次的沙盒已安全退出。请保留任务文件，等原任务结束后正常退出并重新启动 Crabot。若仍失败，请复制脱敏诊断交给管理员。'
   }
@@ -310,7 +311,7 @@ export function ExecutionProtectionCard() {
             ))}
           </ul>
         ) : <p className="settings-card__hint">{user ? unknownUserRepair : status ? unknownRepair : readRepair}</p>}
-        {status && <p className="settings-card__hint">{user?.platform === 'win32' && reasons.includes('PROFILE_UNQUALIFIED')
+        {status && <p className="settings-card__hint">{(user?.platform === 'win32' || user?.platform === 'darwin') && reasons.includes('PROFILE_UNQUALIFIED')
           ? '「重新核验」只读取本次启动时的检查结果。管理员确认有适用于这台电脑且已通过沙盒验证的 Crabot 版本后，请安装该版本，重新启动 Crabot，再回到这里查看。'
           : '处理后点「重新核验」，确认显示「基础执行保护已就绪」。'}</p>}
       </>}

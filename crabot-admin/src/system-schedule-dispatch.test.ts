@@ -46,12 +46,14 @@ describe.skipIf(!process.getuid)('ordinary schedules wait in their original Admi
   function fixture() {
     const request = vi.fn(async (p: SystemExecutionTurnParams): Promise<unknown> => p.action === 'request'
       ? { state: 'ready', turn_id: p.turn_id, valid_for_ms: 5000 } : { state: 'finished', turn_id: p.turn_id })
-    const turns = new SystemExecutionTurn(request)
+    const wakeWaiting = vi.fn(() => {})
+    const turns = new SystemExecutionTurn(request, wakeWaiting)
     const prepare = vi.fn(async (_plan: Schedule): Promise<number | undefined> => 19002)
     const send = vi.fn(async (_port: number, _item: Item): Promise<void> => {})
     const confirmed = vi.fn(), report = vi.fn()
     const pump = new SystemScheduleDispatch(store, turns, { current: id => plans.get(id), prepare, send, confirmed, report })
-    return { pump, turns, request, prepare, send, confirmed, report }
+    wakeWaiting.mockImplementation(() => { void pump.wake() })
+    return { pump, turns, request, prepare, send, confirmed, report, wakeWaiting }
   }
 
   it('scans only on demand, coalesces wakes, commits once immediately before the exact original RPC', async () => {
@@ -253,6 +255,57 @@ describe.skipIf(!process.getuid)('ordinary schedules wait in their original Admi
     await retry
     expect(f.send).not.toHaveBeenCalled()
     expect(store.waiting(Date.now()).map(i => i.trigger_id)).toEqual([a.trigger_id])
+  })
+
+  it('resumes the stored original once when the other intake confirms its turn was released', async () => {
+    const f = fixture(), original = add('queued')
+    const other = f.turns.tryStart()!
+    await vi.advanceTimersByTimeAsync(300)
+    expect(await other.ready).toBe(true)
+    for (let i = 0; i < 3; i++) await f.pump.wake()
+    expect(f.send).not.toHaveBeenCalled()
+    expect(store.waiting(Date.now())).toEqual([original])
+
+    const released = deferred<void>()
+    f.request.mockImplementationOnce(async p => {
+      await released.promise
+      return { state: 'finished', turn_id: p.turn_id }
+    })
+    const finish = other.finish()
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(f.wakeWaiting).not.toHaveBeenCalled()
+    released.resolve()
+    await finish
+    await vi.advanceTimersByTimeAsync(500)
+
+    expect(f.wakeWaiting).toHaveBeenCalledTimes(1)
+    expect(f.send.mock.calls.map(([, item]) => item.trigger_id)).toEqual([original.trigger_id])
+    expect(f.confirmed).toHaveBeenCalledTimes(1)
+    expect(store.waiting(Date.now())).toEqual([])
+    const calls = f.request.mock.calls.map(([p]) => p)
+    expect(calls.map(p => p.action)).toEqual(['request', 'finish', 'request', 'finish'])
+    expect(calls[2].turn_id).not.toBe(calls[0].turn_id)
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(f.request).toHaveBeenCalledTimes(4)
+  })
+
+  it.each(['stop', 'unconfirmed finish'])('does not wake a blocked intake after %s', async failure => {
+    const f = fixture(), original = add('queued')
+    const other = f.turns.tryStart()!
+    await vi.advanceTimersByTimeAsync(300)
+    expect(await other.ready).toBe(true)
+    await f.pump.wake()
+    if (failure === 'stop') {
+      await f.turns.stop()
+    } else {
+      f.request.mockResolvedValueOnce({ state: 'finished', turn_id: 'wrong' })
+      await expect(other.finish()).rejects.toThrow()
+    }
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(f.wakeWaiting).not.toHaveBeenCalled()
+    expect(f.send).not.toHaveBeenCalled()
+    expect(store.waiting(Date.now())).toEqual([original])
+    expect(f.request).toHaveBeenCalledTimes(2)
   })
 
   it('leaves a turn owned by another intake alone, including on stop', async () => {
