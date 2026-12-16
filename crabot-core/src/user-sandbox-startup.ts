@@ -49,7 +49,11 @@ export function unpreparedUserSandbox(coreRoot: string, dataDir?: string) {
     },
     async observe(): Promise<NonNullable<GetLocalUserSandboxStatusResult>> {
       if (linux) return linux.observe()
-      const currentBindingFailure = bindingFailure()
+      let currentBindingFailure = bindingFailure()
+      if (platform === 'darwin' && installation?.scope === 'user' && dataDir !== undefined
+        && !await require('../../scripts/lib/macos-seatbelt-material.cjs').hasCurrentMacCliData(coreRoot, installation, dataDir)) {
+        currentBindingFailure = 'CONTROL_UNVERIFIED'
+      }
       const reasons: ExecutionControlReasonCode[] = windowsReasons ? [...windowsReasons] : [currentBindingFailure ?? macReason ?? 'PROFILE_UNQUALIFIED']
       return {
         deployment_mode: 'user', state: 'not_ready', reason_codes: reasons,

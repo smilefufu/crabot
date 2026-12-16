@@ -73,4 +73,17 @@ function unpreparedMacReason(coreRoot, selectedId) {
   }
 }
 
-module.exports = { directory, binaries, unpreparedMacReason }
+// Read the binding written by the ordinary installer. No native work is admitted by this diagnostic.
+async function hasCurrentMacCliData(coreRoot, selection, dataDir) {
+  try {
+    if (require('./desktop-management.cjs').requireExistingDataRoot(dataDir) !== dataDir) return false
+    const { readStandaloneCliBinding } = await import('./standalone-cli-install.mjs')
+    const binding = await readStandaloneCliBinding(dataDir, selection.root)
+    const current = require('./cli-location.cjs').assertSelectedCli(coreRoot)
+    return binding?.data_dir === dataDir && current?.scope === 'user' && current.root === selection.root && current.id === selection.id
+  } catch {
+    return false
+  }
+}
+
+module.exports = { directory, binaries, unpreparedMacReason, hasCurrentMacCliData }
