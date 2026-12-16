@@ -472,6 +472,7 @@ describe('Master Chat 无占位追加流与已接收标记', () => {
   it.each([
     [413, 'ADMIN_CHAT_INTAKE_TOO_LARGE', '这条文字过长'],
     [429, 'ADMIN_CHAT_INTAKE_FULL', '本人的等待队列已满'],
+    [503, 'EXECUTION_PROTECTION_UNAVAILABLE', '到「设置 → 执行保护」查看原因，修复后再发送'],
     [503, 'ADMIN_CHAT_INTAKE_UNAVAILABLE', '后台暂时无法核实这条消息是否已保存。请保持本页打开，稍后原样点「发送」，系统会核对同一条消息。'],
   ] as const)('遇到 %i 保留草稿并说明这一次没有排队回执', async (status, code, hint) => {
     sendMessage.mockRejectedValueOnce(new ClientError('http', 'private error', status, { code, error: 'private backend' }))

@@ -43,6 +43,7 @@ export function ChatIntakeStatus({ intake, check, onAction }: {
 export function intakeSendFailure(error: { status?: number; body?: unknown }): string | undefined {
   if (!error.body || typeof error.body !== 'object' || !('code' in error.body)) return
   const code = error.body.code
+  if (error.status === 503 && code === 'EXECUTION_PROTECTION_UNAVAILABLE') return '执行保护暂不可用。草稿仍在本页，离开前请先复制。到「设置 → 执行保护」查看原因，修复后再发送。'
   if (error.status === 429 && code === 'ADMIN_CHAT_INTAKE_FULL') return '本人的等待队列已满。草稿已保留，等队列有空位后可再提交。'
   if (error.status === 413 && code === 'ADMIN_CHAT_INTAKE_TOO_LARGE') return '这条文字过长，未能排队。草稿已保留，请缩短后再提交。'
   if (error.status === 503 && code === 'ADMIN_CHAT_INTAKE_UNAVAILABLE') return '后台暂时无法核实这条消息是否已保存。请保持本页打开，稍后原样点「发送」，系统会核对同一条消息。'
