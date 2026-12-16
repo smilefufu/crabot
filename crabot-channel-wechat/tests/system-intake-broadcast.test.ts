@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
@@ -17,6 +17,7 @@ type TestSocket = Socket & {
   packet(frame: unknown): void
 }
 let socket: TestSocket | undefined
+let beforeNamespaceConnect: ((socket: TestSocket) => void) | undefined
 const packets: unknown[] = []
 vi.mock('socket.io-client', async load => {
   const sdk = await load<typeof import('socket.io-client')>()
@@ -26,6 +27,7 @@ vi.mock('socket.io-client', async load => {
       const active = manager.socket('/puppet-events') as unknown as TestSocket
       active.packet = packet => { packets.push(packet) }
       active.connect = () => {
+        beforeNamespaceConnect?.(active)
         active.onconnect('connection-a')
         return active
       }
@@ -63,11 +65,12 @@ describe('受管微信从已认证原连接器收件', () => {
   const published = vi.fn(async () => 1)
   beforeEach(() => {
     socket = undefined
+    beforeNamespaceConnect = undefined
     packets.length = 0
     open.mockClear()
     submit.mockClear()
     published.mockClear()
-    dir = mkdtempSync(join(tmpdir(), 'crabot-system-wechat-'))
+    dir = realpathSync(mkdtempSync(join(tmpdir(), 'crabot-system-wechat-')))
     controller = new AbortController()
     const receiver: SystemChannelReceiver = { signal: controller.signal, open, submit }
     channel = new WechatChannel({
@@ -84,6 +87,7 @@ describe('受管微信从已认证原连接器收件', () => {
     await channel.channelService().stop()
     rmSync(dir, { recursive: true, force: true })
     vi.restoreAllMocks()
+    vi.unstubAllGlobals()
   })
   function deliver(raw: WechatRawEvent) {
     const spy = vi.spyOn(channel as unknown as { handleWechatEvent(e: WechatRawEvent): Promise<void> }, 'handleWechatEvent')
@@ -114,6 +118,19 @@ describe('受管微信从已认证原连接器收件', () => {
     open.mockRejectedValueOnce(new Error('收件目录不可用'))
     await expect(channel.channelService().start()).rejects.toThrow('收件目录不可用')
     expect(socket).toBeUndefined()
+    expect(packets).toEqual([])
+  })
+  it('SDK 在 connect 通知前释放本次握手已缓存的广播，仍可保存；上次握手缓存不能借新连接', async () => {
+    const raw = event()
+    beforeNamespaceConnect = active => {
+      active.onevent({ id: 69, data: ['wechat_message', { ...raw, message: { ...raw.message, id: 'previous-connection' } }] })
+      active.onclose('transport close')
+      active.onevent({ id: 70, data: ['wechat_message', raw] })
+    }
+    await channel.channelService().start()
+    await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(1), { timeout: 550 })
+    expect(WechatClient.prototype.getMessageById).not.toHaveBeenCalledWith('previous-connection')
+    expect(submit.mock.calls[0][0].message.platform_message_id).toBe('db-id')
     expect(packets).toEqual([])
   })
   it('真实 SDK 仅在本机产生一次提交；独立确认帧对照区分上游广播', async () => {
@@ -204,5 +221,79 @@ describe('受管微信从已认证原连接器收件', () => {
     expect(submit.mock.calls).toHaveLength(2)
     expect(submit.mock.calls[0][0]).toEqual(submit.mock.calls[1][0])
     expect(packets).toEqual([])
+  })
+  it('受理文件只封存原数据库引用；按需下载核回本人账号、会话和同一原件', async () => {
+    const raw = event()
+    raw.message = { ...raw.message, type: 9, content: { type: 9, file_name: 'note.txt', file_size: 4, file_url: 'https://unused.invalid/event-link' } }
+    const fileRow = { ...record(), fieldType: 9, content: { ...raw.message.content, file_url: 'https://original.invalid/source?temporary=private' } }
+    vi.mocked(WechatClient.prototype.getMessageById).mockResolvedValue(fileRow)
+    const download = vi.fn(async () => new Response('data'))
+    vi.stubGlobal('fetch', download)
+    await channel.channelService().start()
+    await deliver(raw)
+    const item = submit.mock.calls[0]![0], handle = item.message.content.handle!
+    expect(item.attachment_ids).toEqual([expect.stringMatching(/^[a-f0-9]{64}$/)])
+    expect(item.message.content).toEqual({ type: 'file', text: 'note.txt', filename: 'note.txt', size: 4, handle, status: 'not_fetched' })
+    expect(readFileSync(join(dir, 'media-handles.json'), 'utf8')).not.toMatch(/original\.invalid|unused\.invalid|temporary|synthetic/)
+    expect(download).not.toHaveBeenCalled()
+    const fetchMedia = channel.channelService().methods.fetch_media
+    const result = await fetchMedia({ handle })
+    expect(result, JSON.stringify(result)).toMatchObject({ status: 'ready', size: 4 })
+    expect(readFileSync(result.file_path, 'utf8')).toBe('data')
+    expect(String(download.mock.calls[0]![0])).toBe(fileRow.content.file_url)
+    expect(await fetchMedia({ handle })).toEqual(result)
+    writeFileSync(result.file_path, 'evil')
+    expect(await fetchMedia({ handle })).toMatchObject({ status: 'failed' })
+    expect(readFileSync(result.file_path, 'utf8')).toBe('evil')
+    writeFileSync(result.file_path, 'data')
+    expect(await fetchMedia({ handle })).toEqual(result)
+    for (const changed of [{fieldCreateTime:'1797379201000'}, {content:{...fileRow.content,group_sender:'other'}}]) {
+      vi.mocked(WechatClient.prototype.getMessageById).mockResolvedValue({...fileRow,...changed})
+      expect(await fetchMedia({handle})).toMatchObject({status:'failed'})
+    }
+    vi.mocked(WechatClient.prototype.getMessageById).mockResolvedValue(fileRow)
+    vi.mocked(WechatClient.prototype.getPuppet).mockResolvedValue({ ...puppet, wechatUsername: 'other' })
+    expect(await fetchMedia({ handle })).toMatchObject({ status: 'failed' })
+    expect(download).toHaveBeenCalledTimes(1)
+    expect(packets).toEqual([])
+  })
+  it('迟到的原件下载不可在停用后发布或写入；源 URL 及字节数不能由广播覆盖', async () => {
+    const raw = event()
+    raw.message = { ...raw.message, type: 9, content: { type: 9, file_name: 'note.txt', file_size: 4 } }
+    vi.mocked(WechatClient.prototype.getMessageById).mockResolvedValue({
+      ...record(), fieldType: 9,
+      content: { ...raw.message.content, file_url: 'https://asset.invalid/qa' }
+    })
+    const download = vi.fn(async () => new Response('wrong size'))
+    vi.stubGlobal('fetch', download)
+    await channel.channelService().start()
+    await deliver(raw)
+    const handle = submit.mock.calls[0]![0].message.content.handle
+    const fetchMedia = channel.channelService().methods.fetch_media
+    expect(await fetchMedia({ handle })).toMatchObject({ status: 'failed' })
+    const entered = deferred(), release = deferred()
+    download.mockImplementationOnce(async () => {
+      entered.release()
+      await release.promise
+      return new Response('data')
+    })
+    const pending = fetchMedia({ handle })
+    await entered.promise
+    await channel.channelService().stop()
+    release.release()
+    expect(await pending).toMatchObject({ status: 'failed' })
+    expect(published).not.toHaveBeenCalled()
+    expect(packets).toEqual([{ type: 1 }])
+  })
+  it('原库文件大小、文件名不匹配时不登记句柄或报告受理', async () => {
+    const raw = event()
+    raw.message = { ...raw.message, type: 9, content: { type: 9, file_size: 5, file_name: 'name.txt' } }
+    await channel.channelService().start()
+    for (const changes of [{ file_size: 4 }, { file_name: 'other.txt' }]) {
+      vi.mocked(WechatClient.prototype.getMessageById).mockResolvedValue({ ...record(), fieldType: 9, content: { ...raw.message.content, ...changes } })
+      await expect(deliver(raw)).rejects.toThrow()
+    }
+    expect(submit).not.toHaveBeenCalled()
+    expect(published).not.toHaveBeenCalled()
   })
 })

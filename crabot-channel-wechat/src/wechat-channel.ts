@@ -28,7 +28,8 @@ import {
 } from 'crabot-shared'
 import { setTimeout as sleep } from 'node:timers/promises'
 import type { SystemChannelReceiver } from 'crabot-shared/dist/channel-plugin.js'
-import { isSystemChannelIntakeParams, type SystemChannelAccount } from 'crabot-shared/dist/system-channel-intake.js'
+import { isSystemChannelIntakeParams, systemChannelAttachmentId, type SystemChannelAccount } from 'crabot-shared/dist/system-channel-intake.js'
+import { checkWechatCachedFile, checkWechatFileLocation, downloadWechatOriginalFile } from './system-media.js'
 import { WechatImageFetcher } from './image-fetch.js'
 import { WechatClient } from './wechat-client.js'
 import { formatWechatContent } from './format-wechat-content.js'
@@ -111,13 +112,22 @@ export class WechatChannel extends ModuleBase {
     this.dataDir = config.data_dir
     this.client = new WechatClient(cleanUrl, config.wechat.api_key)
     this.sessionManager = new SessionManager(config.module_id, config.data_dir)
-    this.mediaHandleStore = new MediaHandleStore(config.data_dir)
+    this.mediaHandleStore = new MediaHandleStore(config.data_dir, !!receiver)
     this.mediaCleaner = new MediaCleaner(config.data_dir, 7)
     this.mediaFetch = new MediaFetchManager({
       store: this.mediaHandleStore,
       channelId: this.config.moduleId,
       download: (rec) => this.downloadFile(rec),
-      publishEvent: (event) => this.rpcClient.publishEvent(event, this.config.moduleId).then(() => undefined),
+      publishEvent: async event => {
+        if (this.receiver) {
+          const handle = (event.payload as { handle?: string }).handle
+          const rec = handle && this.mediaHandleStore.get(handle)
+          if (!rec) return
+          await this.requireCurrentPuppet()
+          this.boundFile(rec)
+        }
+        await this.rpcClient.publishEvent(event, this.config.moduleId)
+      },
     })
 
     this.imageFetch = new WechatImageFetcher({
@@ -205,9 +215,14 @@ export class WechatChannel extends ModuleBase {
       reconnectionDelayMax: 30000,
     })
 
-    let connection: symbol | undefined
-    socket.on('connect', () => {
+    // Socket.IO flushes this handshake's receiveBuffer before the public connect event.
+    let connection = Symbol()
+    const retire = () => {
+      if (!this.receiver) return
       connection = Symbol()
+      socket.receiveBuffer = socket.receiveBuffer.filter(args => args[0] !== 'wechat_message')
+    }
+    socket.on('connect', () => {
       console.log('[WechatChannel] Socket.IO connected')
     })
 
@@ -215,7 +230,7 @@ export class WechatChannel extends ModuleBase {
       const original = connection
       const current = () => {
         this.receiver!.signal.throwIfAborted()
-        if (!original || connection !== original || this.socket !== socket || !socket.connected || !this.binding) throw new Error('原微信连接已断开。')
+        if (connection !== original || this.socket !== socket || !socket.connected || !this.binding) throw new Error('原微信连接已断开。')
       }
       this.handleWechatEvent(event, this.receiver ? current : undefined).catch((error) => {
         if (this.receiver) console.error('[WechatChannel] 未能确认本次微信广播的本机收件，请核对原渠道状态。')
@@ -224,11 +239,12 @@ export class WechatChannel extends ModuleBase {
     })
 
     socket.on('disconnect', (reason: string) => {
-      connection = undefined
+      retire()
       console.warn(`[WechatChannel] Socket.IO disconnected: ${reason}`)
     })
 
     socket.on('connect_error', (err: Error) => {
+      retire()
       if (this.receiver) console.error('[WechatChannel] 微信连接器连接失败，请核对渠道配置。')
       else console.error('[WechatChannel] Socket.IO connect error:', err.message)
     })
@@ -297,7 +313,22 @@ export class WechatChannel extends ModuleBase {
     const { content: formattedContent, features: extraFeatures } = formatWechatContent(msgType, rawContent)
 
     // 文件（公开 URL）惰性化：登记 handle，图片保持原样
-    const content = await this.lazifyFileContent(formattedContent, session.id, event.message.id)
+    let content = formattedContent
+    let attachmentId: string | undefined
+    if (this.receiver && formattedContent.type === 'file') {
+      const binding = this.binding!
+      attachmentId = systemChannelAttachmentId(binding, '', platformSessionId, event.message.id, 'file:' + event.message.id)
+      const { media_url: _url, ...original } = formattedContent
+      const handle = await this.mediaHandleStore.put({
+        kind: 'file', session_id: session.id, filename: original.filename, size: original.size,
+        credential: { ...binding, platform_session_id: platformSessionId, platform_message_id: event.message.id,
+          platform_sender_id: event.sender.wxid, platform_timestamp: connectorTimeToISO(event.message.createTime),
+          message_id: event.message.id, file_unique_id: attachmentId },
+      })
+      content = { ...original, handle, status: 'not_fetched' }
+    } else {
+      content = await this.lazifyFileContent(formattedContent, session.id, event.message.id)
+    }
 
     // 获取 Crabot 群昵称（仅群聊）
     const crabDisplayName = isGroup
@@ -332,10 +363,10 @@ export class WechatChannel extends ModuleBase {
     }
 
     if (this.receiver) {
-      if (isGroup) await this.requireCurrentPuppet()
+      if (isGroup || attachmentId) await this.requireCurrentPuppet()
       requireConnection!()
       const intake: unknown = { action: 'submit', account: this.binding, original: {
-        kind: 'original', platform_session_id: platformSessionId, message: channelMessage,
+        kind: 'original', platform_session_id: platformSessionId, message: channelMessage, ...(attachmentId ? { attachment_ids: [attachmentId] } : {}),
         ...(crabDisplayName ? { crab_display_name: crabDisplayName } : {}), ...(crabSelfHandle ? { crab_self_handle: crabSelfHandle } : {}) } }
       if (!isSystemChannelIntakeParams(intake) || intake.action !== 'submit') throw new Error('不能核实原微信收件内容。')
       await this.receiver.submit(intake.original)
@@ -362,9 +393,10 @@ export class WechatChannel extends ModuleBase {
   }
 
   private async requireCurrentPuppet(): Promise<void> {
+    this.receiver?.signal.throwIfAborted()
     const puppet = await this.client.getPuppet()
     const binding = this.binding
-    if (!binding || puppet.wechatLoggedIn !== true || puppet.id !== binding.platform_bot_id || puppet.wechatUsername !== binding.platform_account_id) {
+    if (!binding || this.receiver?.signal.aborted || puppet.wechatLoggedIn !== true || puppet.id !== binding.platform_bot_id || puppet.wechatUsername !== binding.platform_account_id) {
       throw new Error('微信连接器已换绑，请重新核实本机收件。')
     }
   }
@@ -373,7 +405,7 @@ export class WechatChannel extends ModuleBase {
     const binding = this.binding
     if (!binding || event.puppet?.puppetId !== binding.platform_bot_id || event.puppet.wxid !== binding.platform_account_id
       || !event.message?.id || !event.sender?.wxid || !event.conversation?.id) throw new Error('微信广播与原账号不符。')
-    if (event.message.type !== 0) throw new Error('原微信附件或引用尚未完成受管收件核验。')
+    if (![0, 9, 1090519089].includes(event.message.type)) throw new Error('该微信消息类型尚未完成受管收件核验。')
     const row = await this.client.getMessageById(event.message.id)
     const stored = row?.content as Record<string, unknown> | undefined
     const source = event.message.content
@@ -382,10 +414,13 @@ export class WechatChannel extends ModuleBase {
       || (row.puppetId !== undefined && row.puppetId !== binding.platform_bot_id) || !timestamp || verifiedConnectorTime(row.fieldCreateTime) !== timestamp
       || !stored || (row.fieldType ?? stored.type) !== event.message.type) throw new Error('无法核实原微信数据库消息编号、类型或时间。')
     const sender = event.conversation.isGroup ? stored.group_sender : !stored.group_sender && row.fieldTalker
-    if (sender !== event.sender.wxid || typeof source.text !== 'string' || source.text !== source.text.trim()
-      || stored.text !== source.text || (stored.at_string ?? '') !== (source.at_string ?? '')) {
+    if (sender !== event.sender.wxid || (stored.at_string ?? '') !== (source.at_string ?? '')) throw new Error('无法核实原微信发言人或提及。')
+    if (event.message.type === 0) {
+      if (typeof source.text === 'string' && source.text === source.text.trim() && stored.text === source.text) return
       throw new Error('无法从原微信数据库核实本条消息。')
     }
+    const incoming = originalWechatFile(source), saved = originalWechatFile(stored)
+    if (incoming.filename !== saved.filename || incoming.size !== saved.size) throw new Error('原微信文件名或大小不符。')
   }
 
   // ============================================================================
@@ -653,7 +688,55 @@ export class WechatChannel extends ModuleBase {
   }
 
   private async handleFetchMedia(params: FetchMediaParams): Promise<FetchMediaResult> {
-    return this.mediaFetch.fetch(params.handle)
+    if (!this.receiver) return this.mediaFetch.fetch(params.handle)
+    try {
+      const record = this.mediaHandleStore.get(params.handle)
+      if (!record) throw new Error()
+      const { id } = this.boundFile(record)
+      await this.requireCurrentPuppet()
+      const dir = path.join(this.dataDir, 'media')
+      if (record.downloaded_file_path) {
+        await this.readOriginalFile(record)
+        await checkWechatFileLocation(dir, record, record.downloaded_file_path)
+      }
+      const result = await this.mediaFetch.fetch(params.handle)
+      await this.requireCurrentPuppet()
+      this.boundFile(record)
+      if (result.status === 'ready' && result.file_path) await checkWechatCachedFile(dir, id, record, result.file_path)
+      return result
+    } catch {
+      return { status: 'failed', error: '无法核实原微信账号、会话或文件。请在原会话重新发送该附件。' }
+    }
+  }
+
+  private boundFile(record: MediaHandleRecord): { id: string; chat: string; message: string; group: boolean } {
+    const binding = this.binding, c = record.credential
+    if (!binding || this.receiver?.signal.aborted || record.kind !== 'file' || !record.session_id
+      || c.platform_account_id !== binding.platform_account_id || c.platform_bot_id !== binding.platform_bot_id
+      || c.platform_service_id !== binding.platform_service_id || typeof c.message_id !== 'string' || c.platform_message_id !== c.message_id
+      || typeof c.platform_sender_id !== 'string' || !c.platform_sender_id || typeof c.platform_timestamp !== 'string') throw new Error()
+    const session = this.sessionManager.findById(record.session_id)
+    const chat = session?.platform_session_id
+    if (!chat || chat !== c.platform_session_id) throw new Error()
+    const id = systemChannelAttachmentId(binding, '', chat, c.message_id, 'file:' + c.message_id)
+    if (c.file_unique_id !== id) throw new Error()
+    return { id, chat, message: c.message_id, group: session!.type === 'group' }
+  }
+
+  private async readOriginalFile(record: MediaHandleRecord): Promise<MessageContent> {
+    const source = this.boundFile(record)
+    const row = await this.client.getMessageById(source.message)
+    const raw = row?.content as Record<string, unknown> | undefined
+    const type = row?.fieldType ?? raw?.type
+    if (!row || row.id !== source.message || row.fieldTalker !== source.chat || row.fieldIsSend !== 0
+      || (row.puppetId !== undefined && row.puppetId !== this.binding?.platform_bot_id)
+      || verifiedConnectorTime(row.fieldCreateTime) !== record.credential.platform_timestamp
+      || !raw || (type !== 9 && type !== 1090519089)) throw new Error('原微信数据库文件不符。')
+    const sender = source.group ? raw.group_sender : !raw.group_sender && row.fieldTalker
+    if (sender !== record.credential.platform_sender_id) throw new Error('原微信文件的发言人已改变。')
+    const current = originalWechatFile(raw)
+    if (current.filename !== record.filename || (record.size !== undefined && record.size !== current.size)) throw new Error('原微信文件大小或文件名已改变。')
+    return current
   }
 
   /**
@@ -687,6 +770,16 @@ export class WechatChannel extends ModuleBase {
    * MediaFetchManager 作为 fetch_media 的 error 透给 agent。
    */
   private async downloadFile(rec: MediaHandleRecord): Promise<{ filePath: string; mimeType?: string; size: number } | null> {
+    if (this.receiver) {
+      const source = this.boundFile(rec)
+      const content = await this.readOriginalFile(rec).catch(() => { throw new Error('无法核实原微信文件。请在原会话重发该附件。') })
+      await this.requireCurrentPuppet().catch(() => { throw new Error('无法核实微信连接器的当前登录账号。') })
+      if (!content.media_url) throw new Error('微信原文件尚未就绪，请稍后重试。')
+      return downloadWechatOriginalFile(content.media_url, path.join(this.dataDir, 'media'), source.id, rec, this.receiver.signal, async () => {
+        await this.requireCurrentPuppet()
+        this.boundFile(rec)
+      }).catch(() => { throw new Error('微信原文件未能完整下载或核验，请在原会话重发该附件。') })
+    }
     if (rec.credential.url) return this.downloadFromUrl(rec)
     const url = await this.refetchLateFileUrl(rec)
     return this.downloadFromUrl({ ...rec, credential: { ...rec.credential, url } })
@@ -960,6 +1053,11 @@ function connectorMsgToProtocolItem(m: Record<string, unknown>, talker: string) 
 function verifiedConnectorTime(value: unknown): string | undefined {
   if ((typeof value !== 'string' && typeof value !== 'number') || !/^\d{1,13}$/.test(String(value)) || Number(value) <= 0) return undefined
   return connectorTimeToISO(String(value))
+}
+
+function originalWechatFile(raw: Record<string, unknown>): MessageContent {
+  if (!raw || ![raw.file_name, raw.text].some(value => typeof value === 'string' && value.trim())) throw new Error('微信原文件名无法核实。')
+  return formatWechatContent(9, raw).content
 }
 
 function connectorTimeToISO(ts: string): string {

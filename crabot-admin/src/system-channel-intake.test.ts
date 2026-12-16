@@ -300,6 +300,31 @@ describe.skipIf(!process.getuid)('original user Channel receipt before platform 
     expect((await submit(m,a,o)).state).toBe('accepted')
     expect(fs.readFileSync(dbPath()).includes(Buffer.from(key))).toBe(false)
   })
+  it('核回微信私有句柄内登记的原 Connector、Puppet、登录账号、会话及数据库编号', async () => {
+    const o = { ...origin, implementation_id: 'channel-wechat' }
+    const a = { platform_service_id: 'a'.repeat(64), platform_account_id: 'wxid_self', platform_bot_id: 'puppet' }
+    await open(a, o)
+    const file = message('db-file'), handle = 'fm_1a2b3c4d5e6f'
+    const id = systemChannelAttachmentId(a, '', 'chat', 'db-file', 'file:db-file')
+    file.attachment_ids = [id]
+    file.message.content = { type: 'file', filename: 'report.txt', handle }
+    const cd = path.join(dir, 'channels', o.channel_id)
+    fs.mkdirSync(cd, { recursive: true, mode: 0o700 })
+    const credential = { ...a, platform_message_id: 'db-file', platform_session_id: 'chat', message_id: 'db-file', file_unique_id: id,
+      platform_sender_id:file.message.sender.platform_user_id, platform_timestamp:file.message.platform_timestamp }
+    const write = (change = {}) => fs.writeFileSync(path.join(cd, 'media-handles.json'), JSON.stringify({
+      [handle]: { kind: 'file', session_id: 'my-session', credential: { ...credential, ...change } }
+    }), { mode: 0o600 })
+    for (const wrong of [{ platform_service_id: 'b'.repeat(64) }, { platform_bot_id: 'other' }, { platform_account_id: 'other' },
+    { platform_session_id: 'next' }, { message_id: 'other-db-id' }, { file_unique_id: 'replacement' },
+    {platform_sender_id:'other'}, {platform_timestamp:'2026-12-15T00:00:00Z'}]) {
+      write(wrong)
+      await expect(submit(file, a, o)).rejects.toThrow('report.txt')
+    }
+    write()
+    expect((await submit(file, a, o)).state).toBe('accepted')
+    expect(fs.readFileSync(dbPath()).includes(Buffer.from('media-handles.json'))).toBe(false)
+  })
   it('verifies persisted Telegram attachments in the original account and never stores downloaded credentials or remote URLs', async () => {
     await open()
     const channelDir = path.join(dir, 'channels', origin.channel_id)

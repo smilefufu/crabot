@@ -32,7 +32,7 @@ import {
 import { FeishuClient, FeishuClientError, type SendReceive } from './feishu-client.js'
 import { FeishuDocReader } from './feishu-doc-reader.js'
 import { parseFeishuDocUrl, extractFeishuDocUrls } from './feishu-url.js'
-import { persistBoundFeishuMedia } from './bound-media.js'
+import { persistBoundChannelFile } from 'crabot-shared/dist/media-fetch/bound-file.js'
 import { WsSubscriber } from './ws-subscriber.js'
 import { SessionManager } from './session-manager.js'
 import { MessageStore, type StoredMessage } from './message-store.js'
@@ -561,7 +561,7 @@ export class FeishuChannel {
         ext = fromHint && /^\.[A-Za-z0-9]{1,8}$/.test(fromHint) ? fromHint : '.bin'
       }
       const dir = path.join(this.dataDir, 'media')
-      const filePath = boundId ? await persistBoundFeishuMedia(dir, boundId, ext, buffer) : path.join(dir, `${messageId}${filenameSuffix}${ext}`)
+      const filePath = boundId ? await persistBoundChannelFile(dir, boundId, ext, buffer) : path.join(dir, `${messageId}${filenameSuffix}${ext}`)
       if (!boundId) await fsp.writeFile(filePath, buffer)
       return { filePath, mimeType, size: buffer.length }
     } catch (err) {
