@@ -15,7 +15,6 @@ import { PrivateExecutionJournal } from './private-execution-journal.js'
 import { createLinuxExecutionServices, createMacUserGuestExecutionServices } from './execution-linux-service.js'
 import { ExecutionOpenSandboxClient } from './execution-opensandbox-client.js'
 import { ExecutionControlError } from './execution-control-protocol.js'
-import { createLinuxExecutionProviderResolver } from './execution-linux-provider-egress.js'
 import { installedExecutionProvisioning } from './execution-installed-provisioning.js'
 import { recoverInstalledExecutionPoolCatalog } from './execution-installed-pool-catalog.js'
 import { installedExecutionPoolAccountWorkspace } from './execution-installed-pool-account-workspace.js'
@@ -172,13 +171,6 @@ async function assembleInstalledServices(input: InstalledRuntime, generation: st
       timeoutMs: 5000, maxResponseBytes: 1048576, maxRequests: profile.admission.total }
     const inspection = new ExecutionOpenSandboxClient(platform)
     const peer = (name: LinuxExecutionPlatformServiceRole): WorkerProcessIdentity | null => authorities.get(name)!.current()
-    const providerNetworkBinding = { boot_id: objects.platform.identity.boot_id, core_id: input.core_id,
-      profile_sha256: createHash('sha256').update(profileBytes).digest('hex') }
-    const { readExecutionHostNamespace } = require('../../scripts/lib/execution-host-namespace.mjs')
-    const resolveProvider = createLinuxExecutionProviderResolver(input.uplink.uid, () => {
-      assertOwner()
-      readExecutionHostNamespace(providerNetworkBinding)
-    })
     const checkBackendProtection = async (): Promise<Omit<ExecutionControlStatus, 'owner'>> => {
       assertOwner()
       if (input.personalBase?.backendQualified === false) return { state: 'not_ready', reason_codes: ['BACKEND_UNAVAILABLE'] }
@@ -239,7 +231,7 @@ async function assembleInstalledServices(input: InstalledRuntime, generation: st
         helper: { parent: role('helpers'), budget: profile.helper_budget, max_in_flight: profile.helper_concurrency,
           slots_max_bytes: profile.slots_max_bytes, node_path: programs.node, node_sha256: await digest(programs.node),
           program_path: programs.helper, program_sha256: await digest(programs.helper) },
-        platform, resources: { installation: { runtime_directory: '/run/crabot-execution-domains', image: profile.image, arch: profile.arch, resolveProvider },
+        platform, resources: { installation: { runtime_directory: '/run/crabot-execution-domains', image: profile.image, arch: profile.arch },
           inventory: { account: id => catalog.resources.get(id),
             profile: id => isInstalledDomainCreationProfile(id) ? profile.workload : undefined } },
         admission: profile.admission, wire: profile.wire, state_limits: profile.state_limits }, {

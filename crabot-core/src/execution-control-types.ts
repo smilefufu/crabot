@@ -1,6 +1,5 @@
 /** Canonical fields: protocol-execution-control. */
 import type { ExecutionControlReasonCode, ExecutionTaskWorkspaceBinding, WorkerProcessIdentity } from 'crabot-shared'
-import type { ExecutionWorkerRuntimeBinding } from 'crabot-shared/dist/execution-terminal.js'
 import type { UserSandboxChange, UserSandboxOwnerConfirmation, VerifiedUserSandboxSetting, VerifyUserSandboxHumanResult } from 'crabot-shared/dist/user-sandbox-setting.js'
 import type { ExecutionResourceOwner } from './execution-resource-types.js'
 import type { ExecutionDomainRecord } from './execution-domain-types.js'
@@ -56,8 +55,6 @@ export interface ExecutionControlCreateRequest extends ExecutionControlRequestBa
   profile_id: string
   workspace_id: string
   task_workspace?: ExecutionTaskWorkspaceBinding
-  worker_runtime?: ExecutionWorkerRuntimeBinding
-  provider_hostname?: string
 }
 export interface ExecutionControlDomainRequest extends ExecutionControlRequestBase {
   method: 'get_domain' | 'stop_domain'

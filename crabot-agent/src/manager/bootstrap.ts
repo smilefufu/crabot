@@ -202,7 +202,6 @@ export interface ManagerStack {
 export interface BootstrapDeps {
   readonly isRequestRetired?: (request: import('./conversation-request.js').ConversationRequestRecord) => boolean
   readonly coreRuntimeBearer?: () => string | undefined
-  readonly managedCodexRpc?: import('../workers/codex/managed-session-client.js').AgentManagedCodexRpc
   readonly reflectionEvidence?: Pick<ReflectionEvidenceDeps, 'traces' | 'captureWorkerTrace' | 'readWorkerTrace' | 'redact'>
   readonly confirmDailyReflection?: import('./daily-reflection.js').DailyReflectionDeps['confirm']
   /** 存储根(= `getDataRootDir()`,即 `$DATA_DIR`);台账/事件流/manager 会话都按 §7 派生自它。 */
@@ -732,14 +731,6 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
       readWorkspaceHistory: handle => handle.incarnation_id ? harness.workspaceHistoryRead(handle.worker_id, handle.incarnation_id) : Promise.resolve(null),
       onStateChange: harness.handleStateChange,
       onNativeActivity: harness.handleNativeActivity,
-      managedSession: () => {
-        const rpc = deps.managedCodexRpc
-        if (!rpc) return undefined
-        return { rpc, verify: async ({ worker_id, incarnation_id }: Pick<SpawnSpec, 'worker_id' | 'incarnation_id'>) => {
-          if (!incarnation_id) throw new RuntimeRpcError('INVALID_PARAMS', '原 Codex 化身无法核验。')
-          await harness.verifyManagedCodexTask({ worker_id, incarnation_id })
-        } }
-      },
       ...(deps.resolveUserLevelBinary ? { resolveUserLevelBinary: () => deps.resolveUserLevelBinary!('codex') } : {}),
     }),
   )

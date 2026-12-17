@@ -8,8 +8,6 @@ import { assertExecutionProtection, assertHostExecutionAllowed, ExecutionProtect
 import { projectWorkspaceExecution } from './workspace-execution.js'
 import { executionAdmission, externalExecutionRestriction, originalExecutionRestriction } from '../execution-policy.js'
 import { sha256CanonicalJson, RuntimeRpcError } from 'crabot-shared'
-import { parseVerifyManagedCodexWorkerParams, type VerifyManagedCodexWorkerParams,
-  type VerifyManagedCodexWorkerResult } from 'crabot-shared/dist/admin-managed-codex-approval.js'
 import type { ConversationRequestAuthority, RequestOperationFrame } from '../../manager/conversation-request-authority.js'
 import { isPersonalExternalWorkerOpenAtCapacity, openPersonalExternalSpawn, personalSpawnCapacity } from '../personal-external-spawn.js'
 import type { RequestPermissionSource } from '../../manager/request-permission-sources.js'
@@ -4566,59 +4564,6 @@ export class WorkerHarness {
         this.sessionPermissionRevisions.set(workerId, null)
         this.permissionRefreshPending = true
       }
-      throw error
-    }
-  }
-
-  /** Read-only task authorization; the Core still owns the human decision and actual Work session. */
-  async verifyManagedCodexWorker(input: VerifyManagedCodexWorkerParams): Promise<VerifyManagedCodexWorkerResult> {
-    const request = parseVerifyManagedCodexWorkerParams(input)
-    return this.withLock(request.worker_id, () => this.verifyManagedCodexTask(request))
-  }
-
-  /** Internal read-only check, also used by operations already holding this Worker's lock. */
-  async verifyManagedCodexTask(input: VerifyManagedCodexWorkerParams): Promise<VerifyManagedCodexWorkerResult> {
-    const request = parseVerifyManagedCodexWorkerParams(input)
-    const forbidden = () => new RuntimeRpcError('FORBIDDEN', '原 Codex 任务或当前授权已失效。')
-    const unavailable = () => new RuntimeRpcError('CAPABILITY_UNKNOWN', '无法核验原任务当前授权。')
-    try {
-      const target = async () => {
-        this.deps.assertExecutionAdmission?.()
-        this.deps.assertMaintenanceAdmission?.()
-        this.executionAdmissions.assertOpen()
-        const found = await this.deps.ledger.findWorker(request.worker_id)
-        if (!found || found.worker.task.status === 'closed') throw forbidden()
-        const incarnation = mainlineIncarnation(found.worker)
-        if (!incarnation || !isExecutableIncarnation(incarnation) || incarnation.impl !== 'codex'
-          || incarnation.incarnation_id !== request.incarnation_id || incarnation.state === 'exited') throw forbidden()
-        return { found, workspace: incarnation.workspace }
-      }
-      const original = await target()
-      const verifyTarget = async () => { if ((await target()).workspace !== original.workspace) throw forbidden() }
-      const scope = this.managedWorkspaceScope(request.worker_id, original.workspace)
-      const check = async (permissions: ResolvedPermissions | null) => {
-        if (!permissions?.tool_access.shell) return denied('PERMISSION_DENIED', '原任务未授权 Shell。')
-        return checkFileAccess(permissions, original.workspace, original.workspace, true, scope)
-      }
-      const context = await this.contextStore.read(request.worker_id).catch(() => { throw unavailable() })
-      const guard = this.deps.requestGuard?.()
-      if (!context) throw unavailable()
-      const bound = guard ? await guard.load(request.worker_id) : null
-      if (original.found.worker.origin.request || context.request) {
-        if (!guard || !bound) throw unavailable()
-        await guard.runResource(request.worker_id, source => check(source.resolved), verifyTarget)
-      } else {
-        if (!this.deps.resolvePermissions) throw unavailable()
-        const permissions = await this.currentWorkerPermissions(request.worker_id).catch(() => { throw unavailable() })
-        if (!permissions) throw unavailable()
-        if (!(await check(permissions)).allowed) throw forbidden()
-      }
-      await this.assertExecutionProtectionReady()
-      await verifyTarget()
-      return { verified: true }
-    } catch (error) {
-      if (error instanceof Error && error.message.startsWith('PERMISSION_DENIED:')) throw forbidden()
-      if (error instanceof Error && error.message.startsWith('CAPABILITY_UNKNOWN:')) throw unavailable()
       throw error
     }
   }

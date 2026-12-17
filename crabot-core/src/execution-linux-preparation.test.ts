@@ -14,13 +14,12 @@ import type { LinuxExecutionResourceSlot } from './execution-opensandbox-types.j
 import { ExecutionControlError } from './execution-control-protocol.js'
 import { executionSystemdDirectory } from './execution-systemd-shutdown.js'
 
-import type { LinuxExecutionProviderResolver } from './execution-linux-provider-egress.js'
 import * as workspaceAnchors from './execution-linux-workspace-anchor.js'
 
 vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
 afterEach(() => { vi.restoreAllMocks() })
 
-function fixture(resolveProvider?: LinuxExecutionProviderResolver, pooled = false, poolCpu?:{apply():void},
+function fixture(pooled = false, poolCpu?:{apply():void},
   acceptsProfile: (id: string) => boolean = () => true) {
   vi.spyOn(process, 'platform', 'get').mockReturnValue('linux');vi.spyOn(process, 'getuid').mockReturnValue(0)
   const memory = 1048576, group = '/crabot.slice/crabot-a.slice', files = new Map<string, string>([
@@ -90,9 +89,9 @@ function fixture(resolveProvider?: LinuxExecutionProviderResolver, pooled = fals
   const supervisor={run:activate,persistenceBlocked:false} as unknown as LinuxExecutionResourceSupervisor
   const allocator={reserve:vi.fn(()=>({status:'capacity_wait' as const,scope:'platform' as const}))}
   const account={ uid: 62001, gid: 62001,
-      taskWorkspacesRoot: '/owner/workspaces', workerRuntimeRoot: '/owner/agent/worker-runtime',
+      taskWorkspacesRoot: '/owner/workspaces',
       workspaces: new Map([['default', { path: '/volume/work', volume: '/volume', max_bytes: 16 * memory, max_inodes: 128 }]]) }
-  const resources = new LinuxExecutionResources({ runtime_directory: '/run/cqresources', image: 'sha256:' + '1'.repeat(64), arch: 'arm64', resolveProvider }, {
+  const resources = new LinuxExecutionResources({ runtime_directory: '/run/cqresources', image: 'sha256:' + '1'.repeat(64), arch: 'arm64' }, {
     account: () => pooled?account:{...account,parent:{parent:'crabot-a.slice',cgroup_path:group,memory_bytes:16*memory,pids:64,nano_cpus:1000000000}},
     profile: id => acceptsProfile(id) ? { work: { memory_bytes: memory, pids: 16, nano_cpus: 250000000 }, auxiliary: { memory_bytes: memory, pids: 16, nano_cpus: 250000000 },
       disk_bytes: memory, runtime_bytes: memory } : undefined,
@@ -108,21 +107,16 @@ function fixture(resolveProvider?: LinuxExecutionProviderResolver, pooled = fals
     admit:(value=true)=>{admitted=value},commandStarted,finish:(error:Error)=>finish(error) }
 }
 
-const providerDomain = (request: ExecutionControlCreateRequest): ExecutionControlCreateRequest => ({
-  ...request, profile_id: 'worker-terminal-v1', provider_hostname: 'api.example.com',
-  task_workspace: { layout: 'default_task', worker_id: 'w-11111111-1111-4111-8111-111111111111', device: '3', inode: '9' },
-  worker_runtime: { device: '3', inode: '20' },
-})
+const taskWorkspace = { layout: 'default_task' as const, worker_id: 'w-11111111-1111-4111-8111-111111111111', device: '3', inode: '9' }
 
 describe('Linux preparation producer settlement', () => {
   it.each(['workspace-git-v1', 'builtin-file-v1'])('keeps the original task, mount policy and no egress for %s', async profile_id => {
-    const resolveProvider = vi.fn(async () => ['1.1.1.1'])
-    const f = fixture(resolveProvider, true, undefined, isInstalledDomainCreationProfile)
+    const f = fixture(true, undefined, isInstalledDomainCreationProfile)
     const verify = vi.spyOn(workspaceAnchors, 'verifyLinuxExecutionWorkspaceSource').mockImplementation(() => {})
     const git = profile_id === 'workspace-git-v1'
     const execution_id = (git ? 'workspace-git-' : 'builtin-file-') + f.request.generation
-    const task_workspace = providerDomain(f.request).task_workspace!
-    const request = { ...f.request, profile_id, execution_id, task_workspace }
+    const bound = { ...taskWorkspace }
+    const request = { ...f.request, profile_id, execution_id, task_workspace: bound }
     f.record.execution_id = execution_id
     const prepared = await f.resources.prepare(f.context, request)
     f.admit()
@@ -130,9 +124,8 @@ describe('Linux preparation producer settlement', () => {
     request.task_workspace.inode = '10'
     const plan = prepared.plan(f.record), body = JSON.parse(plan.request_json)
     expect(body.networkPolicy).toEqual({ defaultAction: 'deny', egress: [] })
-    expect(resolveProvider).not.toHaveBeenCalled()
     expect(body.volumes[0]).toEqual({ name: 'workspace', mountPath: '/workspace', readOnly: git,
-      host: { path: expect.stringContaining('/task-workspace.default_task.' + task_workspace.worker_id + '.3.9') } })
+      host: { path: expect.stringContaining('/task-workspace.default_task.' + taskWorkspace.worker_id + '.3.9') } })
     expect(verify.mock.calls[0][0].readOnly ?? false).toBe(git)
     const mounts = () => Reflect.get(f.resources, 'mounts').call(f.resources, f.record,
       { ...plan, request_json: JSON.stringify(body) }, 'work')
@@ -146,19 +139,10 @@ describe('Linux preparation producer settlement', () => {
     }
     prepared.releasePreparation()
   })
-  it.each(['worker-terminal-v1', 'worker-codex-v1'])('the installed control service refuses new %s before provider or resource preparation', async profile_id => {
-    const resolveProvider = vi.fn(async () => ['1.1.1.1'])
-    const f = fixture(resolveProvider, false, undefined, isInstalledDomainCreationProfile)
-    await expect(f.resources.prepare(f.context, { ...providerDomain(f.request), profile_id })).rejects.toMatchObject({ code: 'NOT_READY' })
-    expect(resolveProvider).not.toHaveBeenCalled()
-    expect(f.claim).not.toHaveBeenCalled()
-    expect(f.activate).not.toHaveBeenCalled()
-    expect(f.slot.lease).toBeNull()
-  })
 
   it.each(['mcp-stdio-v1', 'schedule-script-v1', 'builtin-shell-v1', 'builtin-file-v1'])('the installed control service prepares %s with the original limits', async profile_id => {
-    const f = fixture(undefined, false, undefined, isInstalledDomainCreationProfile)
-    const task = profile_id.startsWith('builtin-') ? { task_workspace: providerDomain(f.request).task_workspace } : {}
+    const f = fixture(false, undefined, isInstalledDomainCreationProfile)
+    const task = profile_id.startsWith('builtin-') ? { task_workspace: { ...taskWorkspace } } : {}
     const prepared = await f.resources.prepare(f.context, { ...f.request, profile_id, ...task })
     expect(prepared.resources).toEqual({ memory_bytes: 2097152, pids: 32 })
     prepared.releasePreparation()
@@ -171,7 +155,7 @@ describe('Linux preparation producer settlement', () => {
       if(failure==='unverified')throw new ExecutionControlError('NOT_READY')
       f.context.isCurrent=()=>false
     })
-    const f=fixture(undefined,true,{apply}),prepared=await f.resources.prepare(f.context,f.request);f.admit()
+    const f=fixture(true,{apply}),prepared=await f.resources.prepare(f.context,f.request);f.admit()
     await expect(prepared.materialize(f.record,prepared.plan(f.record))).rejects.toThrow(failure==='unverified'?'NOT_READY':'STALE_INSTANCE')
     expect(apply).toHaveBeenCalledOnce();expect(execFile).not.toHaveBeenCalled()
     expect(f.slot.lease).not.toBeNull();expect(prepared.preparationSettled()).toBe(true)
@@ -179,7 +163,7 @@ describe('Linux preparation producer settlement', () => {
   })
 
   it('binds a pool allocator to the original request and refuses a disconnected, changed or released preparation before Root reserve', async()=>{
-    const f=fixture(undefined,true),prepared=await f.resources.prepare(f.context,f.request),resources={memory_bytes:2097152,pids:32}
+    const f=fixture(true),prepared=await f.resources.prepare(f.context,f.request),resources={memory_bytes:2097152,pids:32}
     expect(prepared.allocator!.reserve(f.record.owner,'work',resources).status).toBe('capacity_wait')
     expect(f.allocator.reserve).toHaveBeenCalledOnce()
     expect(()=>prepared.allocator!.reserve({...f.record.owner,runtime_id:'new'},'work',resources)).toThrow('UNAUTHORIZED')
@@ -193,7 +177,7 @@ describe('Linux preparation producer settlement', () => {
   })
 
   it('does not occupy a shared pool position during prepare, and plans only the original committed allocation', async () => {
-    const f=fixture(undefined,true),first=await f.resources.prepare(f.context,f.request)
+    const f=fixture(true),first=await f.resources.prepare(f.context,f.request)
     const second=await f.resources.prepare(f.context,{...f.request,execution_id:'second'})
     expect(f.poolAllocation).not.toHaveBeenCalled();expect(f.claim).not.toHaveBeenCalled();expect(execFile).not.toHaveBeenCalled()
     expect(()=>first.plan(f.record)).toThrow('NOT_READY')
@@ -205,20 +189,20 @@ describe('Linux preparation producer settlement', () => {
   })
 
   it('does not resolve a different owner, execution or domain after pool admission', async () => {
-    const f=fixture(undefined,true),prepared=await f.resources.prepare(f.context,f.request);f.admit()
+    const f=fixture(true),prepared=await f.resources.prepare(f.context,f.request);f.admit()
     for(const record of [{...f.record,owner:{...f.record.owner,runtime_id:'other'}},{...f.record,execution_id:'other'},
       {...f.record,domain_id:'b0000000-0000-4000-8000-000000000002'}])expect(()=>prepared.plan(record)).toThrow()
     expect(f.claim).not.toHaveBeenCalled();expect(execFile).not.toHaveBeenCalled();prepared.releasePreparation()
   })
 
   it('captures the original execution instead of accepting a caller mutation while waiting', async () => {
-    const f=fixture(undefined,true),prepared=await f.resources.prepare(f.context,f.request);f.admit();f.request.execution_id='changed'
+    const f=fixture(true),prepared=await f.resources.prepare(f.context,f.request);f.admit();f.request.execution_id='changed'
     expect(prepared.plan(f.record).execution_id).toBe('work')
     expect(()=>prepared.plan({...f.record,execution_id:'changed'})).toThrow('STALE_INSTANCE');prepared.releasePreparation()
   })
 
   it('keeps the claimed position when its base cap fails preflight, without starting a helper or domain', async () => {
-    const f=fixture(undefined,true),prepared=await f.resources.prepare(f.context,f.request);f.admit()
+    const f=fixture(true),prepared=await f.resources.prepare(f.context,f.request);f.admit()
     const plan=prepared.plan(f.record)
     f.files.set('/sys/fs/cgroup'+f.slot.parent.cgroup_path+'/pids.max','999')
     await expect(prepared.materialize(f.record,plan)).rejects.toThrow('NOT_READY');expect(f.claim).toHaveBeenCalledOnce()
@@ -227,7 +211,7 @@ describe('Linux preparation producer settlement', () => {
   })
 
   it('rechecks the original committed allocation after helper completion before creating any domain', async () => {
-    const f=fixture(undefined,true),prepared=await f.resources.prepare(f.context,f.request);f.admit()
+    const f=fixture(true),prepared=await f.resources.prepare(f.context,f.request);f.admit()
     const plan=prepared.plan(f.record)
     f.activate.mockImplementation(async()=>{f.admit(false);return {state:'active'}})
     await expect(prepared.materialize(f.record,plan)).rejects.toThrow('NOT_READY')
@@ -236,41 +220,9 @@ describe('Linux preparation producer settlement', () => {
   })
 
   it('never treats a synthetic instance permanent parent as the shared pool account boundary', async () => {
-    const f=fixture(undefined,true)
+    const f=fixture(true)
     Object.assign(f.account,{parent:{parent:'crabot-a.slice',cgroup_path:'/crabot.slice/crabot-a.slice',memory_bytes:16777216,pids:64,nano_cpus:1000000000}})
     await expect(f.resources.prepare(f.context,f.request)).rejects.toThrow('NOT_READY');expect(f.poolAllocation).not.toHaveBeenCalled()
-  })
-  it('prepares exactly the current Provider address and binds its derived hosts file before native dispatch', async () => {
-    const resolver = vi.fn(async () => ['1.1.1.1'])
-    const f = fixture(resolver)
-    vi.spyOn(workspaceAnchors, 'verifyLinuxExecutionWorkspaceSource').mockImplementation(() => {})
-    const prepared = await f.resources.prepare(f.context, providerDomain(f.request))
-    const work = JSON.parse(prepared.plan(f.record).request_json)
-    expect(resolver).toHaveBeenCalledWith('api.example.com', expect.any(Function))
-    expect(work.networkPolicy).toEqual({ defaultAction: 'deny', egress: [{ action: 'allow', target: '1.1.1.1', ports: [443] }] })
-    expect(work.volumes.at(-1)).toEqual({ name: 'provider-hosts', mountPath: '/etc/hosts', readOnly: true,
-      host: { path: expect.stringMatching(/\/io\/provider-hosts\.[a-f0-9]{64}$/) } })
-    expect(f.claim).not.toHaveBeenCalled()
-    expect(execFile).not.toHaveBeenCalled()
-    prepared.releasePreparation()
-    const ordinary = await f.resources.prepare(f.context, f.request)
-    expect(JSON.parse(ordinary.plan(f.record).request_json).networkPolicy).toEqual({ defaultAction: 'deny', egress: [] })
-    expect(resolver).toHaveBeenCalledOnce()
-    ordinary.releasePreparation()
-  })
-
-  it('does not reserve a work slot for another profile or a withdrawn original Provider selection', async () => {
-    const resolver = vi.fn(async () => ['1.1.1.1'])
-    const f = fixture(resolver)
-    await expect(f.resources.prepare(f.context, { ...f.request, provider_hostname: 'api.example.com' }))
-      .rejects.toHaveProperty('code', 'UNAUTHORIZED')
-    expect(resolver).not.toHaveBeenCalled()
-    const current = vi.fn(() => false)
-    await expect(f.resources.prepare({ ...f.context, isCurrent: current }, providerDomain(f.request)))
-      .rejects.toHaveProperty('code', 'STALE_INSTANCE')
-    expect(f.claim).not.toHaveBeenCalled()
-    expect(f.slot.lease).toBeNull()
-    expect(execFile).not.toHaveBeenCalled()
   })
 
   it('distinguishes finite helper admission from an uncertain launched helper',async()=>{

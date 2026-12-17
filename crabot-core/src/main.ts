@@ -15,8 +15,6 @@ import { ExecutionAgentMcpBroker } from './execution-agent-mcp-broker.js'
 import { ExecutionAgentScheduleBroker } from './execution-agent-schedule-broker.js'
 import { ExecutionAgentBuiltinShellBroker } from './execution-agent-builtin-shell-broker.js'
 import { ExecutionAgentBuiltinFileBroker } from './execution-agent-builtin-file-broker.js'
-import { ExecutionAgentWorkerTerminalBroker } from './execution-agent-worker-terminal-broker.js'
-import { ExecutionAgentManagedCodexBroker } from './execution-agent-managed-codex-broker.js'
 import { beginAgentMcpDomain } from './execution-agent-mcp-factory.js'
 import { connectExecutionControl } from './execution-control-client.js'
 import { ExecutionDomainRetirementClient } from './execution-domain-retirement-client.js'
@@ -182,13 +180,6 @@ async function main(): Promise<void> {
   const agentBuiltinShellBroker = workOwner ? new ExecutionAgentBuiltinShellBroker(connectAgentDomain, workOwner) : undefined
   const agentBuiltinFileBroker = workOwner ? new ExecutionAgentBuiltinFileBroker(connectAgentDomain, workOwner) : undefined
   // system mode only admits builtin; retained external domains still use their original cleanup paths.
-  const workerExecutors: readonly ('codex' | 'claude-code')[] = []
-  const agentWorkerTerminalBroker = managedSystem
-    ? new ExecutionAgentWorkerTerminalBroker(connectAgentDomain, managedSystem.owner, workerExecutors)
-    : undefined
-  const agentManagedCodexBroker = managedSystem
-    ? new ExecutionAgentManagedCodexBroker(connectAgentDomain, managedSystem.owner, workerExecutors.includes('codex'))
-    : undefined
   const manager = new ModuleManager({
     port: PORT,
     port_range: {
@@ -210,8 +201,6 @@ async function main(): Promise<void> {
     agentScheduleBroker,
     agentBuiltinShellBroker,
     agentBuiltinFileBroker,
-    agentWorkerTerminalBroker,
-    agentManagedCodexBroker,
     assertExecutionReady: managedSystem ? () => require('../../scripts/lib/system-execution-control.mjs')
       .assertManagedSystemExecutionReady(CRABOT_ROOT, managedSystem)
       : resolvePersonalExecutionReadyCheck(CRABOT_ROOT, DATA_DIR, {

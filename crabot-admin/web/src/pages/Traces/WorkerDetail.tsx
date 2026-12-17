@@ -20,7 +20,6 @@ import { describeWorkerTask, TONE_COLOR } from './worker-state'
 import { WorkerRuntime, runtimeEvent, runtimeEventText } from './WorkerRuntime'
 import { ExecutionFacts } from './ExecutionFacts'
 import { RequestAuthority } from './RequestAuthority'
-import { ManagedCodexApproval } from './ManagedCodexApproval'
 import type { WorkerRequestAuthorityView } from '../../services/agent-observability'
 
 const IMPL_LABEL: Record<WorkerIncarnation['impl'], string> = {
@@ -788,10 +787,6 @@ const WorkerDetailContent: React.FC = () => {
           {worker.legacy_source.trace_ids?.length ? ` 保留 ${worker.legacy_source.trace_ids.length} 条旧版追踪记录引用。` : ''}
         </div>
       )}
-
-      {!error && worker.task.status === 'running' && mainline?.impl === 'codex' && mainline.state !== 'exited' && mainline.incarnation_id &&
-        <ManagedCodexApproval workerId={worker.worker_id} incarnationId={mainline.incarnation_id}
-          taskTitle={worker.task.title} updatedAt={worker.updated_at} />}
 
       <section aria-label="化身链" style={{ maxWidth: 930 }}>
         <h2 style={{ fontSize: 15, margin: '0 0 11px' }}>化身链</h2>

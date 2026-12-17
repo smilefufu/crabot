@@ -1,18 +1,9 @@
 import { currentWorkerLaunch } from '../harness/personal-worker-presence.js'
 import { workspaceHistoryFor, nativeHistorySource, readNativeHistoryText, nativeHistoryDirectory, nativeHistorySourcePath, type OriginalNativeHistoryReader, type WorkspaceHistoryReader } from '../relocated-native-history.js'
-import { RuntimeRpcError, type WorkspaceRelocationIncarnation } from 'crabot-shared'
-import { CODEX_ADMIN_PROVIDER_KEY_ENV } from 'crabot-shared/dist/agent-worker-terminal.js'
-import type { ManagedCodexObservation } from 'crabot-shared/dist/managed-codex-session.js'
+import { RuntimeRpcError, type WorkspaceRelocationIncarnation, CODEX_ADMIN_PROVIDER_KEY_ENV } from 'crabot-shared'
 import { captureMetadataNativeProcesses } from '../cold-native-processes.js'
 import { assertCodexProjectConfiguration } from '../provision/codex-project-config.js'
-import { nativeRuntimeRoot, nativeEventChannel, nativeEventSource, managedCodexEventChannel, runtimeWorkspace, verifyNativeBinding, verifyPrivateNativeRuntime, verifyNativeRuntimeMetadata } from '../provision/native-runtime.js'
-import { openManagedWorkerTerminal, type AgentWorkerTerminalRpc, type ManagedWorkerTerminal } from '../tmux/managed-terminal-client.js'
-import { prepareManagedCodexConfiguration } from './managed-configuration.js'
-import { openManagedCodexWorkerSession, type ManagedCodexWorkerSession } from './managed-worker-session.js'
-import type { AgentManagedCodexRpc } from './managed-session-client.js'
-import { openManagedNativeFile, withManagedNativeDirectory } from '../provision/managed-native-files.js'
-import { ManagedRolloutReadUnavailable, readManagedRolloutTrace } from './managed-rollout-reader.js'
-import type { ExecutionWorkerRuntimeBinding } from 'crabot-shared/dist/execution-terminal.js'
+import { nativeRuntimeRoot, nativeEventChannel, nativeEventSource, runtimeWorkspace, verifyNativeBinding, verifyPrivateNativeRuntime, verifyNativeRuntimeMetadata } from '../provision/native-runtime.js'
 import { isStandardComputerUse } from '../../agent/computer-use-owner.js'
 /**
  * Codex WorkerAdapter.
@@ -104,10 +95,6 @@ import type {
 } from '../types.js'
 
 const execFileAsync = promisify(execFile)
-interface ManagedCodexDependencies {
-  readonly rpc: AgentManagedCodexRpc
-  readonly verify: (original: Pick<SpawnSpec, 'worker_id' | 'incarnation_id'>) => Promise<void>
-}
 const INTERACTION_PROBE_DELAYS_MS = [100, 200, 400, 800, 1600] as const
 // Escape must be separated by a visible TUI update; rapid repeats can open
 // Codex history/revert UI instead of interrupting the active turn.
@@ -370,11 +357,6 @@ interface Runtime {
   readonly codexHome: string
   readonly sessionName: string
   readonly controlEndpoint?: TmuxControlEndpoint & Pick<TmuxSession, 'enableRemainOnExit'>
-  readonly managedTerminal?: ManagedWorkerTerminal
-  readonly managedSession?: ManagedCodexWorkerSession
-  managedTurn?: string
-  managedCompletedTurn?: string
-  managedObservation?: ManagedCodexObservation
   sessionId: string
   /** 首投接受后发现的 rollout 文件绝对路径；发现失败时为 undefined。 */
   rolloutPath?: string
@@ -420,37 +402,12 @@ interface Runtime {
 }
 
 type CapturedPane = PaneSnapshot & { captured_at: string }
-type ManagedNativeScope = { root: string; binding: Readonly<ExecutionWorkerRuntimeBinding> }
-
-function managedNativeScope(runtime: Runtime): ManagedNativeScope | undefined {
-  const carrier = runtime.managedSession ?? runtime.managedTerminal
-  if (carrier && runtime.runtimeRoot) {
-    return { root: runtime.runtimeRoot, binding: carrier.worker_runtime }
-  }
-}
-
-async function readManagedRolloutHeader(scope: ManagedNativeScope, file: string): Promise<string> {
-  const handle = await openManagedNativeFile(scope.root, scope.binding, file)
-  try {
-    const size = (await handle.stat()).size
-    const bytes = Buffer.alloc(Math.min(size, 256 * 1024))
-    const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0)
-    const end = bytes.subarray(0, bytesRead).indexOf(0x0a)
-    return end < 0 ? '' : bytes.subarray(0, end).toString('utf8')
-  } finally {
-    await handle.close()
-  }
-}
 
 function runtimeMeta(runtime: Runtime): Record<string, string> {
-  const carrier = runtime.managedSession ?? runtime.managedTerminal
   return {
     ...(runtime.controlEndpoint ? { control_socket: runtime.controlEndpoint.socket_path, control_monitor_id: runtime.controlEndpoint.monitor_id } : {}),
     ...(runtime.runtimeRoot ? { runtime_root: runtime.runtimeRoot } : {}),
     ...(runtime.workspaceId ? { workspace_id: runtime.workspaceId } : {}),
-    ...(carrier ? {
-      managed_runtime_device: carrier.worker_runtime.device, managed_runtime_inode: carrier.worker_runtime.inode,
-    } : {}),
   }
 }
 
@@ -486,16 +443,14 @@ const ROLLOUT_FILENAME_RE =
  * 字典序最大的一个(文件名内嵌时间戳前缀,字典序等价时间序)。目录不存在(codex 还没来得及
  * 创建)按"没找到"处理,不抛错。
  */
-async function findNewestRolloutFile(sessionsDir: string, cutoffMs: number, scope?: ManagedNativeScope): Promise<{ path: string; sessionId: string } | null> {
+async function findNewestRolloutFile(sessionsDir: string, cutoffMs: number): Promise<{ path: string; sessionId: string } | null> {
   const candidates: Array<{ path: string; sessionId: string; name: string }> = []
 
   async function walk(dir: string, depth: number): Promise<void> {
     if (depth > 4) return
     let entries: Dirent[]
     try {
-      entries = scope
-        ? await withManagedNativeDirectory(scope.root, scope.binding, dir, directory => fs.readdir(directory, { withFileTypes: true }))
-        : await fs.readdir(dir, { withFileTypes: true })
+      entries = await fs.readdir(dir, { withFileTypes: true })
     } catch {
       return
     }
@@ -509,13 +464,7 @@ async function findNewestRolloutFile(sessionsDir: string, cutoffMs: number, scop
       if (!match) continue
       let mtimeMs: number
       try {
-        if (scope) {
-          if (!entry.isFile()) continue
-          const file = await openManagedNativeFile(scope.root, scope.binding, full)
-          try { mtimeMs = (await file.stat()).mtimeMs } finally { await file.close() }
-        } else {
-          mtimeMs = (await fs.stat(full)).mtimeMs
-        }
+        mtimeMs = (await fs.stat(full)).mtimeMs
       } catch {
         continue
       }
@@ -535,15 +484,14 @@ async function findNewestRolloutFile(sessionsDir: string, cutoffMs: number, scop
  * 文件名内嵌的 uuid 完全一致,但内容字段是 codex 自己声明的权威值,文件名只是我们这边按
  * 命名约定反解——见文件头"session 发现"节);内容还没写完整/字段缺失(老版本 codex、写入
  * 竞态)就退回文件名解析出的 uuid,不因此判超时。 */
-async function pollForNewRollout(sessionsDir: string, cutoffMs: number, timeoutMs: number, scope?: ManagedNativeScope): Promise<{ path: string; sessionId: string } | null> {
+async function pollForNewRollout(sessionsDir: string, cutoffMs: number, timeoutMs: number): Promise<{ path: string; sessionId: string } | null> {
   const intervalMs = 50
   const deadline = Date.now() + timeoutMs
   for (;;) {
-    const found = await findNewestRolloutFile(sessionsDir, cutoffMs, scope)
+    const found = await findNewestRolloutFile(sessionsDir, cutoffMs)
     if (found) {
-      const contentSessionId = await readSessionIdFromRolloutContent(found.path, false, scope)
-      if (contentSessionId) return { path: found.path, sessionId: contentSessionId }
-      if (!scope) return found
+      const contentSessionId = await readSessionIdFromRolloutContent(found.path, false)
+      return contentSessionId ? { path: found.path, sessionId: contentSessionId } : found
     }
     if (Date.now() >= deadline) return null
     await new Promise((r) => setTimeout(r, intervalMs))
@@ -561,18 +509,17 @@ async function pollForNewRollout(sessionsDir: string, cutoffMs: number, timeoutM
 async function readSessionIdFromRolloutContent(
   path: string,
   throwOnAccessError: boolean = false,
-  scope?: ManagedNativeScope,
   readHeader?: (file: string) => Promise<string>,
 ): Promise<string | undefined> {
   let raw: string
   try {
     if (readHeader) raw = await readHeader(path)
-    else raw = scope ? await readManagedRolloutHeader(scope, path) : await fs.readFile(path, 'utf-8')
+    else raw = await fs.readFile(path, 'utf-8')
   } catch (err) {
     if (throwOnAccessError && (err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
     return undefined
   }
-  return parsedRolloutSessionId(raw, !!(scope || readHeader), readHeader ? undefined : path)
+  return parsedRolloutSessionId(raw, !!readHeader, readHeader ? undefined : path)
 }
 
 function parsedRolloutSessionId(raw: string, allowId: boolean, diagnosticPath?: string): string | undefined {
@@ -615,7 +562,6 @@ async function findRolloutFileBySessionId(
   sessionsDir: string,
   sessionId: string,
   throwOnAccessError: boolean = false,
-  scope?: ManagedNativeScope,
   history?: { entries: (directory: string) => Promise<Dirent[]>; header: (file: string) => Promise<string> },
 ): Promise<string | undefined> {
   const candidates: string[] = []
@@ -625,9 +571,7 @@ async function findRolloutFileBySessionId(
     let entries: Dirent[]
     try {
       if (history) entries = await history.entries(dir)
-      else entries = scope
-        ? await withManagedNativeDirectory(scope.root, scope.binding, dir, directory => fs.readdir(directory, { withFileTypes: true }))
-        : await fs.readdir(dir, { withFileTypes: true })
+      else entries = await fs.readdir(dir, { withFileTypes: true })
     } catch (err) {
       if (throwOnAccessError && (err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
       return undefined
@@ -641,9 +585,9 @@ async function findRolloutFileBySessionId(
       }
       const match = ROLLOUT_FILENAME_RE.exec(entry.name)
       if (!match) continue
-      if ((scope || history) && !entry.isFile()) continue
+      if (history && !entry.isFile()) continue
       if (match[1] === sessionId) {
-        if (!scope && !history || await readSessionIdFromRolloutContent(full, throwOnAccessError, scope, history?.header) === sessionId) return full
+        if (!history || await readSessionIdFromRolloutContent(full, throwOnAccessError, history?.header) === sessionId) return full
         continue
       }
       candidates.push(full)
@@ -655,7 +599,7 @@ async function findRolloutFileBySessionId(
   if (exact) return exact
 
   for (const candidate of candidates) {
-    const contentSessionId = await readSessionIdFromRolloutContent(candidate, throwOnAccessError, scope, history?.header)
+    const contentSessionId = await readSessionIdFromRolloutContent(candidate, throwOnAccessError, history?.header)
     if (contentSessionId === sessionId) {
       if (!history) console.warn(`[codex-adapter] rollout file located via content session_id fallback (filename uuid did not match): ${candidate}`)
       return candidate
@@ -673,8 +617,6 @@ export class CodexWorkerAdapter implements WorkerAdapter {
   private readonly sessionDiscoveryTimeoutMs: number
   private readonly pasteReadyTimeoutMs: number
   private readonly runtimes = new Map<string, Runtime>()
-  private readonly managedSpawns = new Set<Promise<IncarnationHandle>>()
-  private managedSessionSelection: ManagedCodexDependencies | (() => ManagedCodexDependencies | undefined) | undefined
   private closing = false
   private disposePromise?: Promise<void>
   private get resolveUserLevelBinary(): (() => Promise<{ binary?: string; global_detected: boolean }>) | undefined {
@@ -727,10 +669,6 @@ export class CodexWorkerAdapter implements WorkerAdapter {
       /** 启动期就绪握手的等待上限,默认 DEFAULT_PASTE_READY_TIMEOUT_MS(见该常量注释里的
        * 实测取值依据)。测试注入小值,避免为了走超时分支真的等一分钟。 */
       readonly pasteReadyTimeoutMs?: number
-      /** Trusted system assembly supplies the current Agent-to-Core terminal connection. */
-      readonly managedTerminal?: { rpc: AgentWorkerTerminalRpc; verify: () => Promise<void> }
-      /** Resolve deployment only at first use; capability seeding must remain free of I/O. */
-      readonly managedSession?: () => ManagedCodexDependencies | undefined
       /** `report.lastText` 本 adapter 刻意不报(理由同 cc),只报 `report.endReason`:
        * `transitionExited` 拿到的那个**必填**的 `ended_reason`。可信度与 cc 完全同构
        * (协议 §6.3):退出判定只认 `tmux.isAlive`,非 kill 一律记 `completed`,是**推断**
@@ -740,21 +678,11 @@ export class CodexWorkerAdapter implements WorkerAdapter {
       readonly onNativeActivity?: (h: IncarnationHandle) => void
     },
   ) {
-    this.managedSessionSelection = deps.managedSession
     this.tmux = deps.tmux ?? new TmuxDriver()
     this.codexBin = deps.codexBin ?? 'codex'
     this.codexHomeSource = deps.codexHomeSource ?? join(homedir(), '.codex')
     this.sessionDiscoveryTimeoutMs = deps.sessionDiscoveryTimeoutMs ?? 3000
     this.pasteReadyTimeoutMs = deps.pasteReadyTimeoutMs ?? DEFAULT_PASTE_READY_TIMEOUT_MS
-  }
-
-  private get managedSession(): ManagedCodexDependencies | undefined {
-    let selected = this.managedSessionSelection
-    if (typeof selected === 'function') {
-      selected = selected()
-      this.managedSessionSelection = selected
-    }
-    return selected
   }
 
   /** codexBin 所在真实目录(nvm 部署陷阱修复,见 resolveBinDir 注释),懒解析并缓存——但只
@@ -784,7 +712,6 @@ export class CodexWorkerAdapter implements WorkerAdapter {
   }
 
   async detect(): Promise<DetectResult> {
-    if (this.deps.managedTerminal || this.managedSession) return { installed: false, activated: false, detail: '受管 Codex 正在验证正式接入。' }
     try { assertHostExecutionAllowed() } catch {
       return { installed: false, activated: false, detail: '该外部执行器的宿主运行条件未通过保护检查' }
     }
@@ -1028,16 +955,8 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     }
   }
 
-  async preflightProvision(ws: Workspace, caps: CapabilityBundle, connectionEnv?: Record<string, string>, connectionMode?: WorkerConnectionConfig['mode']): Promise<void> {
+  async preflightProvision(ws: Workspace, _caps: CapabilityBundle, connectionEnv?: Record<string, string>, connectionMode?: WorkerConnectionConfig['mode']): Promise<void> {
     this.assertActive()
-    if (this.deps.managedTerminal || this.managedSession) {
-      await this.deps.managedTerminal?.verify()
-      await verifyPrivateNativeRuntime(ws)
-      if (ws.workspace_id !== 'default' || !ws.runtime_root || caps.skills.length > 0 || caps.mcp_servers.length > 0) {
-        throw new Error('当前受管 Codex 无法核验此工作区或已授权工具，请在管理后台查看执行条件。')
-      }
-      return
-    }
     assertHostExecutionAllowed()
     await verifyPrivateNativeRuntime(ws)
     if (!resolveBashPath()) throw new Error(BASH_NOT_FOUND_MESSAGE)
@@ -1062,10 +981,6 @@ export class CodexWorkerAdapter implements WorkerAdapter {
 
   async provision(ws: Workspace, caps: CapabilityBundle, connectionMode?: WorkerConnectionConfig['mode'], prev?: IncarnationRef): Promise<void> {
     this.assertActive()
-    if (this.deps.managedTerminal || this.managedSession) {
-      await this.preflightProvision(ws, caps)
-      return
-    }
     assertHostExecutionAllowed()
     const provisionRoot = nativeRuntimeRoot(ws), codexDir = join(provisionRoot, '.codex')
     // 已跟踪的 credential target 必须在任何 provision 写入前拒绝；ignore 必须先于敏感文件落盘。
@@ -1163,7 +1078,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
   }
 
   private async capture(runtime: Runtime): Promise<CapturedPane> {
-    const snapshot = await (runtime.managedTerminal?.capturePane() ?? this.tmux.capturePane(runtime.sessionName))
+    const snapshot = await this.tmux.capturePane(runtime.sessionName)
     const captured = { text: snapshot.text, dead: snapshot.dead, captured_at: new Date().toISOString() }
     if (!snapshot.dead) {
       await writeFinalTerminalSnapshot(runtime.dir, runtime.seq, captured.text, captured.captured_at).catch((error) => {
@@ -1185,22 +1100,16 @@ export class CodexWorkerAdapter implements WorkerAdapter {
   }
 
   private async readPasteReadiness(runtime: Runtime): Promise<PasteReadiness> {
-    if (runtime.managedTerminal) return runtime.managedTerminal.getPasteReadiness()
     return runtime.controlEndpoint
       ? this.tmux.getPasteReadiness(runtime.controlEndpoint)
       : { state: 'unknown' }
   }
 
   private async terminalAlive(runtime: Runtime): Promise<boolean> {
-    if (runtime.managedTerminal) return !(await runtime.managedTerminal.capturePane()).dead
     return this.tmux.isAlive(runtime.sessionName)
   }
 
   private async sendTerminalKeys(runtime: Runtime, keys: string[]): Promise<void> {
-    if (runtime.managedTerminal) {
-      if (keys.length === 1 && keys[0] === 'Enter') return runtime.managedTerminal.enter()
-      return runtime.managedTerminal.sendKeys(keys)
-    }
     assertHostExecutionAllowed()
     await this.tmux.sendKeys(runtime.sessionName, keys)
   }
@@ -1215,7 +1124,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
       const before = await this.capture(runtime)
       await this.sendTerminalKeys(runtime, [...keys])
       keysSent = true
-      const snapshot = await waitForPaneChange(() => this.capture(runtime), before.text, 500, runtime.managedTerminal ? 250 : undefined)
+      const snapshot = await waitForPaneChange(() => this.capture(runtime), before.text, 500)
       const interaction = classifyCodexTerminalInteraction(snapshot)
       const primaryProbe = probeCodexInput(snapshot, 'primary', undefined, false)
       const paneShowsWorkingAfterRaw = /Working\b/i.test(snapshot.text)
@@ -1258,7 +1167,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
       )
       throw new CliInputStallError('not_pasted', 'waiting_action', report)
     } catch (error) {
-      if (!runtime.managedTerminal && !(await this.terminalAlive(runtime))) {
+      if (!(await this.terminalAlive(runtime))) {
         const reason: IncarnationEndReason = keysSent ? 'completed' : 'crashed'
         await this.transitionExited(runtime, h, reason, false)
         if (keysSent) {
@@ -1275,16 +1184,10 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     let submitted = false
     try {
       const before = await this.capture(runtime)
-      if (runtime.managedTerminal) {
-        if ((await this.readPasteReadiness(runtime)).state !== 'ready') throw new CliInputStallError('not_pasted', 'waiting_action')
-        await runtime.managedTerminal.paste(text)
-        await runtime.managedTerminal.enter()
-      } else {
-        assertHostExecutionAllowed()
-        await this.tmux.sendText(runtime.sessionName, text)
-      }
+      assertHostExecutionAllowed()
+      await this.tmux.sendText(runtime.sessionName, text)
       submitted = true
-      const snapshot = await waitForPaneChange(() => this.capture(runtime), before.text, 500, runtime.managedTerminal ? 250 : undefined)
+      const snapshot = await waitForPaneChange(() => this.capture(runtime), before.text, 500)
       const primaryProbe = probeCodexInput(snapshot, 'primary', undefined, false)
       if (primaryProbe !== 'empty') {
         const interaction = classifyCodexTerminalInteraction(snapshot)
@@ -1308,7 +1211,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
       runtime.interactionFingerprint = undefined
       await this.transitionControlState(runtime, h, { kind: 'running' })
     } catch (error) {
-      if (!runtime.managedTerminal && !(await this.terminalAlive(runtime))) {
+      if (!(await this.terminalAlive(runtime))) {
         const reason: IncarnationEndReason = submitted ? 'completed' : 'crashed'
         await this.transitionExited(runtime, h, reason, false)
         if (submitted) return
@@ -1323,7 +1226,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     h: IncarnationHandle,
   ): Promise<IncarnationHandle> {
     const discovered = await pollForNewRollout(join(runtime.codexHome, 'sessions'), runtime.discoveryStartedAt,
-      this.sessionDiscoveryTimeoutMs, managedNativeScope(runtime))
+      this.sessionDiscoveryTimeoutMs)
     runtime.sessionId = discovered?.sessionId ?? randomUUID()
     runtime.rolloutPath = discovered?.path
     runtime.sessionDiscoveryStatus = discovered ? 'discovered' : 'placeholder'
@@ -1360,8 +1263,8 @@ export class CodexWorkerAdapter implements WorkerAdapter {
       if (readiness.state !== 'ready') {
         const [snapshot, alive, panePipe] = await Promise.all([
           this.capture(runtime),
-          runtime.managedTerminal ? undefined : this.terminalAlive(runtime),
-          runtime.managedTerminal ? undefined : this.tmux.panePipe(runtime.sessionName),
+          this.terminalAlive(runtime),
+          this.tmux.panePipe(runtime.sessionName),
         ])
         const paneAlive = alive ?? !snapshot.dead
         await appendTmuxControlDiagnostic(controlDiagnosticPath(runtime), 'input_surface_unavailable', {
@@ -1389,11 +1292,8 @@ export class CodexWorkerAdapter implements WorkerAdapter {
               input_text_length: value.length,
             })
             try {
-              if (runtime.managedTerminal) await runtime.managedTerminal.paste(value)
-              else {
-                assertHostExecutionAllowed()
-                await this.tmux.pasteText(runtime.sessionName, value)
-              }
+              assertHostExecutionAllowed()
+              await this.tmux.pasteText(runtime.sessionName, value)
               pasted = true
               await appendTmuxControlDiagnostic(controlDiagnosticPath(runtime), 'paste_returned', {
                 worker_id: runtime.worker_id,
@@ -1443,7 +1343,6 @@ export class CodexWorkerAdapter implements WorkerAdapter {
         (snapshot) => acceptedCodexInput(snapshot, mode, text, baseline),
         text,
         {
-          ...(runtime.managedTerminal ? { intervalMs: 250, retryVisibleSubmission: false } : {}),
           beforeSideEffect: (phase) =>
             assertInputDeliveryActive(delivery, phase === 'paste' ? 'not_delivered' : 'unknown'),
           onDiagnostic: (entry: InputCommitDiagnostic) => appendTmuxControlDiagnostic(
@@ -1454,7 +1353,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
         },
       )
     } catch (err) {
-      if (!runtime.managedTerminal && !(await this.terminalAlive(runtime))) {
+      if (!(await this.terminalAlive(runtime))) {
         const reason: IncarnationEndReason = pasted ? 'completed' : 'crashed'
         await this.transitionExited(runtime, h, reason, notify)
         return {
@@ -1502,17 +1401,9 @@ export class CodexWorkerAdapter implements WorkerAdapter {
   }
 
   async spawn(spec: SpawnSpec): Promise<IncarnationHandle> {
-    if (this.managedSession) {
-      this.assertActive()
-      const launch = { ...spec, workspace: { ...spec.workspace }, connection_env: spec.connection_env && { ...spec.connection_env } }
-      const pending = this.getMutex(launch.worker_id).run(() => this.spawnManagedSession(launch))
-      this.managedSpawns.add(pending)
-      try { return await pending } finally { this.managedSpawns.delete(pending) }
-    }
     await this.assertTerminalAdmission()
-    const carrier = this.deps.managedTerminal
     await verifyPrivateNativeRuntime(spec.workspace)
-    if (!carrier) await this.checkPersonalConnection(spec.workspace, spec.connection_mode, undefined, spec.connection_env ?? {})
+    await this.checkPersonalConnection(spec.workspace, spec.connection_mode, undefined, spec.connection_env ?? {})
     const seq = 1
     if (this.runtimes.has(instanceKey({ worker_id: spec.worker_id, seq }))) {
       throw new Error(`CodexWorkerAdapter.spawn: worker_id ${spec.worker_id} already spawned in this process`)
@@ -1528,47 +1419,24 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     // 指向它，否则 pollForNewRollout 扑空、resume 抛 has no discovered rollout。
     let codexHome = join(nativeRuntimeRoot(spec.workspace), '.codex')
     const runtimeCodexHome = spec.connection_env?.CODEX_HOME
-    const prepared = carrier ? await prepareManagedCodexConfiguration(spec) : undefined
-    if (prepared) codexHome = prepared.home
-    else if (runtimeCodexHome) {
+    if (runtimeCodexHome) {
       await this.mergeAdminProviderCodexHome(spec.workspace.root, codexHome, runtimeCodexHome, 'spawn')
       codexHome = runtimeCodexHome
     }
     const sessionName = `crabot-w-${spec.worker_id}-${seq}`
-    // codex-docs + m2 实测:交互态无 --session-id 等价参数;--approve-for-me 在
-    // workspace-write 沙箱内把审批交给 Codex 的自动审查，不能用 never/yolo 跳过审批。
-    // 不传 --skip-git-repo-check(m2 实测顶层交互式 codex 不支持这个 flag,只有 codex exec
-    // 才有——见文件头"spawn/resume 启动参数"节);受信目录改由 provision 写进 config.toml 的
-    // [projects."<realpath>"] trust_level = "trusted" 解决。
-    // newSession 成功之后才落 meta(running)+注册 runtime,同 cc 纪律:tmux 失败时不留任何
-    // 持久痕迹,同 worker_id 可安全重试。CODEX_HOME 经 tmux -e 传给会话进程(execFile 直传
-    // argv,不经过 shell 插值,不需要额外转义);PATH 同样经 -e 显式前置 codexBin 所在真实
-    // 目录(nvm 部署陷阱,见 buildEnv/resolveBinDir 注释),不依赖 tmux server 自身环境。
-    const eventChannel = prepared ? managedCodexEventChannel(spec.workspace, prepared.binding) : nativeEventChannel(spec.workspace, '.codex')
+    const eventChannel = nativeEventChannel(spec.workspace, '.codex')
     const eventWatchOffset = await eventChannel.endOffset()
     const stopBaseline = await this.initialStopBaseline(eventChannel)
-    let spawnStartedAt: number
-    let controlEndpoint: TmuxSession | undefined
-    let managedTerminal: ManagedWorkerTerminal | undefined
-    if (carrier) {
-      if (!prepared || !spec.incarnation_id) throw new Error('无法核对受管 Codex 的原化身。')
-      spawnStartedAt = Date.now()
-      managedTerminal = await openManagedWorkerTerminal(carrier.rpc, {
-        executor: 'codex', worker_id: spec.worker_id, incarnation_id: spec.incarnation_id, workspace: spec.workspace,
-        expected_worker_runtime: prepared.binding, provider_hostname: prepared.hostname, args: prepared.args, env: prepared.env,
-      }, carrier.verify)
-    } else {
-      const spawnBin = await this.resolveBinForCommand()
-      if (!spawnBin) throw new WorkerImplUnavailableError('CodexWorkerAdapter.spawn: no user-level codex installation')
-      const env = await this.buildEnv({ CODEX_HOME: spec.connection_env?.CODEX_HOME ?? codexHome, ...spec.connection_env, ...await workspaceGitBridgeEnv(dir, seq, spec.workspace_git), ...spec.execution_env, ...(spec.workspace.runtime_root ? { [EVENTS_FILE_ENV]: eventsFilePath(spec.workspace) } : {}) })
-      await assertCodexProjectConfiguration(spec.workspace, codexHome, spec.connection_env)
-      await assertNoCodexHookSources(codexHome, 'spawn')
-      await installGeneratedCodexHookConfiguration(codexHome, eventChannel, 'spawn')
-      spawnStartedAt = Date.now()
-      controlEndpoint = await this.tmux.newSession({
-        name: sessionName, cwd: spec.workspace.root, ...interactiveCodexCommand(spawnBin, env), env, control_log_path: controlDiagnosticPath({ dir, seq }),
-      })
-    }
+    const spawnBin = await this.resolveBinForCommand()
+    if (!spawnBin) throw new WorkerImplUnavailableError('CodexWorkerAdapter.spawn: no user-level codex installation')
+    const env = await this.buildEnv({ CODEX_HOME: spec.connection_env?.CODEX_HOME ?? codexHome, ...spec.connection_env, ...await workspaceGitBridgeEnv(dir, seq, spec.workspace_git), ...spec.execution_env, ...(spec.workspace.runtime_root ? { [EVENTS_FILE_ENV]: eventsFilePath(spec.workspace) } : {}) })
+    await assertCodexProjectConfiguration(spec.workspace, codexHome, spec.connection_env)
+    await assertNoCodexHookSources(codexHome, 'spawn')
+    await installGeneratedCodexHookConfiguration(codexHome, eventChannel, 'spawn')
+    const spawnStartedAt = Date.now()
+    const controlEndpoint = await this.tmux.newSession({
+      name: sessionName, cwd: spec.workspace.root, ...interactiveCodexCommand(spawnBin, env), env, control_log_path: controlDiagnosticPath({ dir, seq }),
+    })
 
     // Codex 0.146 在首条 prompt 提交前不会创建 rollout。这里先建立空 session_ref 的
     // runtime，待 guarded initial input 被接受后再发现真实 session；启动期未投递则保持空值。
@@ -1588,7 +1456,6 @@ export class CodexWorkerAdapter implements WorkerAdapter {
       codexHome,
       sessionName,
       controlEndpoint,
-      managedTerminal,
       sessionId,
       rolloutPath: undefined,
       eventChannel,
@@ -1600,12 +1467,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
       killed: false,
     }
 
-    try {
-      return await this.finishSpawn(runtime, handle, spec.prompt)
-    } catch (error) {
-      if (managedTerminal) await managedTerminal.close()
-      throw error
-    }
+    return this.finishSpawn(runtime, handle, spec.prompt)
   }
 
   private async finishSpawn(runtime: Runtime, handle: IncarnationHandle, prompt: string): Promise<IncarnationHandle> {
@@ -1634,7 +1496,6 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     //   原来那个 3s 窗口;就绪握手先吸收掉启动耗时,发现窗口从"已经能收输入"那一刻才开始算。
     const pasteReady = await waitForPasteReady(() => this.readPasteReadiness(runtime), {
       timeoutMs: this.pasteReadyTimeoutMs,
-      ...(runtime.managedTerminal ? { intervalMs: 1000 } : {}),
       isAlive: () => this.terminalAlive(runtime),
     })
     if (!pasteReady) {
@@ -1677,119 +1538,8 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     return { ...handle, initial_input }
   }
 
-  private async spawnManagedSession(spec: SpawnSpec): Promise<IncarnationHandle> {
-    this.assertActive()
-    const carrier = this.managedSession!
-    const original = { worker_id: spec.worker_id, incarnation_id: spec.incarnation_id }
-    if ([...this.runtimes.values()].some(runtime => runtime.worker_id === spec.worker_id && runtime.incarnation_id === spec.incarnation_id)) {
-      throw new RuntimeRpcError('FORBIDDEN', '原 Codex 化身已建立，不重复发送首投。')
-    }
-    if ([...this.runtimes.values()].some(runtime => runtime.worker_id === spec.worker_id && runtime.controlState.kind !== 'exited')) {
-      throw new RuntimeRpcError('CAPACITY_WAIT', '原 Codex 化身尚未结束。')
-    }
-    const session = await openManagedCodexWorkerSession(carrier.rpc, spec, async () => {
-      this.assertActive()
-      await carrier.verify(original)
-      this.assertActive()
-    })
-    let runtime: Runtime | undefined
-    let inputStarted = false
-    try {
-      this.assertActive()
-      const dir = join(this.deps.dataDir, spec.worker_id), seq = await this.nextSeq(spec.worker_id)
-      await fs.mkdir(dir, { recursive: true, mode: 0o700 })
-      runtime = {
-        ...original, seq, dir, workspaceRoot: spec.workspace.root, runtimeRoot: spec.workspace.runtime_root,
-        workspaceId: spec.workspace.workspace_id, codexHome: join(spec.workspace.runtime_root!, '.codex'),
-        sessionName: '', sessionId: session.thread_id, sessionDiscoveryStatus: 'discovered',
-        managedSession: session, eventChannel: managedCodexEventChannel(spec.workspace, session.worker_runtime),
-        eventWatchOffset: 0, discoveryStartedAt: Date.now(), controlState: { kind: 'running' }, stopBaseline: 0, killed: false,
-      }
-      const handle: IncarnationHandle = { ...original, seq, impl: 'codex', session_ref: session.thread_id }
-      this.runtimes.set(instanceKey(handle), runtime)
-      this.assertActive()
-      inputStarted = true
-      runtime.managedTurn = await session.submit(spec.prompt)
-      if (this.closing) throw new RuntimeRpcError('OUTCOME_UNKNOWN', '原 Codex 首投正在收口。')
-      await this.transitionControlState(runtime, handle, { kind: 'running' }, undefined, false)
-      if (this.closing) throw new RuntimeRpcError('OUTCOME_UNKNOWN', '原 Codex 首投正在收口。')
-      return { ...handle, initial_input: { disposition: 'accepted', control_state: 'running' } }
-    } catch (error) {
-      if (runtime) {
-        const handle: IncarnationHandle = { ...original, seq: runtime.seq, impl: 'codex', session_ref: session.thread_id }
-        await this.transitionExited(runtime, handle, 'crashed', false)
-      } else await session.close()
-      if (inputStarted && !(error instanceof RuntimeRpcError)) {
-        throw new RuntimeRpcError('OUTCOME_UNKNOWN', '原 Codex 首投结算无法核验。')
-      }
-      throw error
-    }
-  }
-
-  /** Caller holds the adapter's Worker mutex. Native turn boundaries do not prove task success or Work exit. */
-  private async observeManagedSession(runtime: Runtime, h: IncarnationHandle): Promise<WorkerContractState> {
-    if (runtime.controlState.kind === 'exited') return 'exited'
-    let observation: ManagedCodexObservation
-    let turn: NonNullable<ManagedCodexObservation['turn']>
-    try {
-      observation = await runtime.managedSession!.observe()
-      if (this.closing) throw new RuntimeRpcError('OUTCOME_UNKNOWN', '原 Codex 会话正在收口。')
-      if (!runtime.managedTurn || observation.turn?.id !== runtime.managedTurn) {
-        throw new RuntimeRpcError('OUTCOME_UNKNOWN', '原 Codex 回合无法核验。')
-      }
-      turn = observation.turn
-    } catch (error) {
-      if (!(error instanceof RuntimeRpcError && error.code === 'CAPACITY_WAIT')) {
-        await this.transitionExited(runtime, h, 'crashed')
-      }
-      throw error
-    }
-    runtime.managedObservation = observation
-    let state: CliControlState = { kind: 'waiting_text' }
-    if (observation.approval) state = { kind: 'waiting_action', reason: 'human_approval_required' }
-    else if (turn.status === 'running') state = { kind: 'running' }
-    let report: StateChangeReport | undefined
-    if (turn.status === 'completed' && runtime.managedCompletedTurn !== turn.id) {
-      report = { completionSource: 'codex_turn_complete' }
-    } else if (state.kind === 'waiting_action') report = { waitReason: state.reason }
-    if (runtime.controlState.kind !== state.kind || report?.completionSource) {
-      await this.transitionControlState(runtime, h, state, report, true, !!report?.completionSource)
-    }
-    if (report?.completionSource) runtime.managedCompletedTurn = turn.id
-    return contractState(runtime.controlState)
-  }
-
-  private async sendManagedSessionInput(runtime: Runtime, h: IncarnationHandle, text: string, opts?: SendInputOptions): Promise<void> {
-    return this.getMutex(h.worker_id).run(async () => {
-      assertInputDeliveryActive(opts, 'not_delivered')
-      if (runtime.controlState.kind === 'exited') throw new WorkerExitedError(h.worker_id, h.seq, runtime.ended_reason)
-      if (opts?.raw) throw new CapabilityNotSupportedError('codex', 'raw_input')
-      await this.observeManagedSession(runtime, h)
-      if (runtime.controlState.kind !== 'waiting_text') {
-        throw new CliInputStallError('not_pasted', runtime.controlState.kind, {
-          waitReason: runtime.controlState.kind === 'waiting_action' ? runtime.controlState.reason : 'input_pending',
-        })
-      }
-      assertInputDeliveryActive(opts, 'not_delivered')
-      try {
-        runtime.managedTurn = await runtime.managedSession!.submit(text)
-        if (this.closing) throw new RuntimeRpcError('OUTCOME_UNKNOWN', '原 Codex 输入正在收口。')
-        await this.transitionControlState(runtime, h, { kind: 'running' }, undefined, false)
-        if (this.closing) throw new RuntimeRpcError('OUTCOME_UNKNOWN', '原 Codex 输入正在收口。')
-        await opts?.onAccepted?.()
-      } catch (error) {
-        if (!(error instanceof RuntimeRpcError && error.code === 'CAPACITY_WAIT')) {
-          await this.transitionExited(runtime, h, 'crashed')
-        }
-        if (error instanceof RuntimeRpcError) throw error
-        throw new RuntimeRpcError('OUTCOME_UNKNOWN', '原 Codex 输入结算无法核验。')
-      }
-    })
-  }
-
   async resume(prev: IncarnationRef, wakeInput: string, opts?: ResumeOptions): Promise<IncarnationHandle> {
     this.assertActive()
-    if (this.deps.managedTerminal || this.managedSession) throw new CapabilityNotSupportedError('codex', 'revive')
     assertHostExecutionAllowed()
     validateSessionRef(prev.session_ref)
 
@@ -1943,7 +1693,6 @@ export class CodexWorkerAdapter implements WorkerAdapter {
 
   async fork(prev: IncarnationRef, forkInput: string, opts: ForkOptions): Promise<IncarnationHandle> {
     this.assertActive()
-    if (this.deps.managedTerminal || this.managedSession) throw new CapabilityNotSupportedError('codex', 'fork')
     assertHostExecutionAllowed()
     validateSessionRef(prev.session_ref)
     if (!this.appServerForkSupported) {
@@ -2187,7 +1936,6 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     await this.assertTerminalAdmission()
     const runtime = await this.ensureRuntime(h)
     if (!runtime) throw new WorkerExitedError(h.worker_id, h.seq)
-    if (runtime.managedSession) return this.sendManagedSessionInput(runtime, h, text, opts)
     const { state: current } = await this.syncState(runtime, h)
     if (current === 'exited') throw new WorkerExitedError(h.worker_id, h.seq, runtime.ended_reason)
     await this.ensureInteractionInspected(runtime, h)
@@ -2219,7 +1967,6 @@ export class CodexWorkerAdapter implements WorkerAdapter {
   }
 
   async respondToUi(h: IncarnationHandle, response: WorkerUiResponse): Promise<void> {
-    if (this.managedSession) throw new CapabilityNotSupportedError('codex', 'manager_approval')
     await this.assertTerminalAdmission()
     const runtime = await this.ensureRuntime(h)
     if (!runtime) throw new WorkerExitedError(h.worker_id, h.seq)
@@ -2258,11 +2005,6 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     }
     const history = await workspaceHistoryFor(h, this.deps.readWorkspaceHistory)
     if (history || await TmuxDriver.originalRestriction(this.tmux, this.implId, h)) {
-      const held = this.runtimes.get(instanceKey(h))
-      if (!history && h.impl === this.implId && h.incarnation_id && held?.incarnation_id === h.incarnation_id
-        && held.managedSession?.thread_id === h.session_ref && held.managedObservation?.output) {
-        return { kind: 'headless_text', text: held.managedObservation.output }
-      }
       const final = await readFinalTerminalSnapshot(dir, h.seq)
       await history?.verify()
       return final ? { kind: 'final_terminal', ...final } : { kind: 'unavailable', unavailable_reason: 'no_final_terminal_snapshot' }
@@ -2273,11 +2015,6 @@ export class CodexWorkerAdapter implements WorkerAdapter {
       return final
         ? { kind: 'final_terminal', ...final }
         : { kind: 'unavailable', unavailable_reason: 'legacy_without_terminal_snapshot' }
-    }
-    if (runtime.managedSession) {
-      await this.getMutex(h.worker_id).run(() => this.observeManagedSession(runtime, h))
-      const text = runtime.managedObservation?.output
-      return text ? { kind: 'headless_text', text } : { kind: 'unavailable', unavailable_reason: 'headless_without_text' }
     }
     if (runtime.headlessClient || !runtime.sessionName) {
       if (!runtime.outputLog) return { kind: 'unavailable', unavailable_reason: 'headless_without_text' }
@@ -2317,13 +2054,8 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     const runtime = this.runtimes.get(instanceKey(h))
     const meta = runtime ? undefined : await this.readMetaFile(dir, h.seq)
     let rolloutPath = runtime?.rolloutPath
-    const scope = runtime && managedNativeScope(runtime)
-    if (scope || meta?.managed_runtime_device || meta?.managed_runtime_inode) {
-      const stamp = await latestModifiedMs([metaPath], `${h.worker_id}#${h.seq}`)
-      if (!scope || !rolloutPath) return stamp
-      const file = await openManagedNativeFile(scope.root, scope.binding, rolloutPath).catch(() => undefined)
-      if (!file) return stamp
-      try { return Math.max((await file.stat()).mtimeMs, stamp ?? 0) } finally { await file.close() }
+    if (meta?.managed_runtime_device || meta?.managed_runtime_inode) {
+      return latestModifiedMs([metaPath], `${h.worker_id}#${h.seq}`)
     }
     if (!rolloutPath && meta?.session_discovery === 'discovered' && meta.session_id) {
       const home = meta.codex_home ?? (meta.workspace_root ? join(meta.workspace_root, '.codex') : undefined)
@@ -2346,11 +2078,6 @@ export class CodexWorkerAdapter implements WorkerAdapter {
    * 不存在则返回 exited"的兜底语义一致,直接判 exited。
    */
   async state(h: IncarnationHandle): Promise<WorkerContractState> {
-    if (this.managedSession) {
-      const runtime = await this.ensureRuntime(h)
-      if (!runtime) throw new RuntimeRpcError('NOT_READY', '原受管 Codex 会话无法核验。')
-      return this.getMutex(h.worker_id).run(() => this.observeManagedSession(runtime, h))
-    }
     const existing = this.runtimes.get(instanceKey(h))
     if (existing) {
       if (existing.headlessClient) return contractState(existing.controlState)
@@ -2379,7 +2106,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
       const dir = join(this.deps.dataDir, h.worker_id)
       const meta = await this.readMetaFile(dir, h.seq)
       if (!meta) return 'exited'
-      if (this.deps.managedTerminal || meta.managed_runtime_device || meta.managed_runtime_inode) {
+      if (meta.managed_runtime_device || meta.managed_runtime_inode) {
         if (meta.state === 'exited') return 'exited'
         throw new Error('无法核对原受管 Codex 的终端，请在管理后台查看回收状态。')
       }
@@ -2454,9 +2181,8 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     // 持久化)重新推导出 rolloutPath(见 findRolloutFileBySessionId),readTrace 因此也能在
     // 无常驻 runtime 时工作。
     const historical = await nativeHistorySource(h, this.deps.readWorkspaceHistory, () => this.readMetaFile(join(this.deps.dataDir, h.worker_id), h.seq),
-      await TmuxDriver.originalRestriction(this.tmux, this.implId, h) && !this.deps.managedTerminal && !this.managedSession ? this.deps.readOriginalNativeHistory ?? null : undefined)
+      await TmuxDriver.originalRestriction(this.tmux, this.implId, h) ? this.deps.readOriginalNativeHistory ?? null : undefined)
     let filePath: string
-    let scope: ManagedNativeScope | undefined
     if (historical) {
       const meta = historical.metadata
       const originalHome = meta.codex_home ?? join(meta.runtime_root ?? historical.history.before_root, '.codex')
@@ -2468,7 +2194,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
             entries: async (directory: string) => fs.readdir(await nativeHistoryDirectory(historical, directory), { withFileTypes: true }),
             header: (file: string) => readNativeHistoryText(historical, file, true),
           } : undefined
-          rollout = await findRolloutFileBySessionId(sessions, h.session_ref, false, undefined, retained)
+          rollout = await findRolloutFileBySessionId(sessions, h.session_ref, false, retained)
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
         }
@@ -2482,10 +2208,6 @@ export class CodexWorkerAdapter implements WorkerAdapter {
         throw new Error(`CodexWorkerAdapter.readTrace: no such incarnation ${h.worker_id}#${h.seq} resident in this process`)
       }
 
-      scope = managedNativeScope(runtime)
-      if (runtime.managedSession && scope && !runtime.rolloutPath) {
-        runtime.rolloutPath = await findRolloutFileBySessionId(join(runtime.codexHome, 'sessions'), h.session_ref, true, scope)
-      }
       if (!runtime.rolloutPath) {
         // spawn 时没能发现 rollout 文件(占位 session_id,已知限制)——没有路径可读,退化为空
         // 数组,cursor 原样透传。
@@ -2496,21 +2218,9 @@ export class CodexWorkerAdapter implements WorkerAdapter {
 
     let raw: string
     try {
-      if (scope) {
-        const result = await readManagedRolloutTrace(
-          () => openManagedNativeFile(scope.root, scope.binding, filePath), h.session_ref, cursor,
-          normalizeRolloutLine, () => !this.closing,
-        )
-        const runtime = this.runtimes.get(instanceKey(h))
-        if (runtime?.managedSession && !this.closing && runtime.controlState.kind !== 'exited') this.startNativeTraceWatch(runtime, h)
-        return { sourceAvailable: true, ...result }
-      }
       raw = historical ? await readNativeHistoryText(historical, filePath)
         : await fs.readFile(filePath, 'utf-8')
     } catch (err) {
-      if (err instanceof ManagedRolloutReadUnavailable) {
-        return { sourceAvailable: false, events: [], nextCursor: cursor ?? { offset: 0 }, unavailableReason: err.message }
-      }
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { sourceAvailable: false, events: [], nextCursor: cursor ?? { offset: 0 } }
       throw err
     }
@@ -2548,7 +2258,6 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     const runtime = this.runtimes.get(instanceKey(h))
     const invalid = () => Object.assign(new Error('执行器化身与运行载体无法核验。'), { code: 'WORKER_CARRIER_UNVERIFIED' })
     if (legacyEnded !== undefined && (legacyEnded !== true || !fixed) || h.impl !== this.implId || !h.incarnation_id || fixed && (fixed.incarnation_id !== h.incarnation_id || fixed.impl !== h.impl || fixed.seq !== h.seq)) throw invalid()
-    if (runtime?.managedTerminal || this.deps.managedTerminal || this.managedSession) throw invalid()
     if (!runtime) {
       if (!fixed) throw invalid()
       return captureMetadataNativeProcesses(this.deps.dataDir, h, fixed,
@@ -2589,7 +2298,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     await this.getMutex(h.worker_id).run(async () => {
       if (restricted || await TmuxDriver.originalRestriction(this.tmux, this.implId, h)) {
         assertOriginalExternalStop(this.implId, h, runtime, this.runtimes.get(key) === runtime
-          && Boolean(runtime?.headlessClient || runtime?.managedSession || runtime?.managedTerminal))
+          && Boolean(runtime?.headlessClient))
       }
       if (!runtime) return
       if (runtime.controlState.kind === 'exited') return // 幂等:不覆盖原 ended_reason
@@ -2606,11 +2315,6 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     await this.getMutex(h.worker_id).run(async () => {
       if (runtime.controlState.kind === 'exited') return
       if (runtime.controlState.kind === 'waiting_text') return
-      if (runtime.managedSession) {
-        await runtime.managedSession.interrupt()
-        await this.observeManagedSession(runtime, h)
-        return
-      }
       const before = await this.capture(runtime).catch(() => undefined)
       if (!before) return
       // Never press Escape against an idle primary composer: it is a history
@@ -2634,20 +2338,11 @@ export class CodexWorkerAdapter implements WorkerAdapter {
   dispose(): Promise<void> {
     if (this.disposePromise) return this.disposePromise
     this.closing = true
-    this.disposePromise = (async () => {
-      await Promise.allSettled([...this.managedSpawns])
-      await Promise.all([...this.runtimes.values()].map(async runtime => {
-        await this.stopEventWatch(runtime, true)
-        await runtime.managedTerminal?.close()
-        if (runtime.controlState.kind !== 'exited') await runtime.managedSession?.close()
-      }))
-    })()
+    this.disposePromise = Promise.all([...this.runtimes.values()].map(runtime => this.stopEventWatch(runtime, true))).then(() => {})
     return this.disposePromise
   }
 
   capabilities(): AdapterCapabilities {
-    // Pending selection stays conservative until detect() resolves the route.
-    if (this.deps.managedTerminal || this.managedSessionSelection) return { fork: false, revive: false, goalMode: false, subagent: false, structuredTrace: false }
     return { fork: this.appServerForkSupported, revive: true, goalMode: false, subagent: this.appServerSubagentSupported, structuredTrace: true }
   }
 
@@ -2659,7 +2354,6 @@ export class CodexWorkerAdapter implements WorkerAdapter {
   private async childReadContext(h: IncarnationHandle): Promise<{
     sessionId: string; workspaceRoot: string; codexHome: string; verify?: () => Promise<void>
   } | undefined> {
-    if (this.managedSession) throw new CapabilityNotSupportedError('codex', 'subagent')
     await this.assertChildReadAllowed(h)
     const historical = await nativeHistorySource(h, this.deps.readWorkspaceHistory,
       () => this.readMetaFile(join(this.deps.dataDir, h.worker_id), h.seq))
@@ -2812,15 +2506,9 @@ export class CodexWorkerAdapter implements WorkerAdapter {
   /** Rebuild a CLI runtime from meta plus the deterministic tmux name and rollout metadata. The
    * per-worker lock and lock-local map recheck prevent duplicate runtimes/watchers. */
   private async ensureRuntime(ref: { worker_id: string; incarnation_id?: string; seq: number; session_ref?: string; impl?: string; query_id?: string }): Promise<Runtime | undefined> {
-    if (this.managedSession) this.assertActive()
     const key = instanceKey(ref)
     const existing = this.runtimes.get(key)
-    if (existing) {
-      if (existing.managedSession && (existing.incarnation_id !== ref.incarnation_id || existing.seq !== ref.seq
-        || existing.sessionId !== ref.session_ref || ref.impl !== this.implId || ref.query_id !== undefined)) throw new RuntimeRpcError('FORBIDDEN', '原 Codex 化身或会话不匹配。')
-      return existing
-    }
-    if (this.managedSession) throw new RuntimeRpcError('NOT_READY', '原受管 Codex 会话无法核验，请查看回收状态。')
+    if (existing) return existing
 
     return this.getMutex(ref.worker_id).run(async () => {
       // 锁内重查:排在前面的另一次 ensureRuntime 可能已经重建好了(见方法注释)。
@@ -2830,7 +2518,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
       const dir = join(this.deps.dataDir, ref.worker_id)
       const meta = await this.readMetaFile(dir, ref.seq)
       if (!meta) return undefined
-      if (this.deps.managedTerminal || meta.managed_runtime_device || meta.managed_runtime_inode) {
+      if (meta.managed_runtime_device || meta.managed_runtime_inode) {
         if (meta.state === 'exited') return undefined
         throw new Error('无法核对原受管 Codex 的终端，请在管理后台查看回收状态。')
       }
@@ -2989,7 +2677,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
       ...(state.kind === 'waiting_action' ? { wait_mode: 'action' as const, wait_reason: state.reason } : {}),
     })
     runtime.controlState = state
-    if (!notify || (!changed && !forceNotify) || runtime.managedSession && this.closing) return
+    if (!notify || (!changed && !forceNotify)) return
     try {
       this.deps.onStateChange?.(h, external, report)
     } catch (err) {
@@ -2999,7 +2687,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
 
   private async initialStartupStall(runtime: Runtime, h: IncarnationHandle): Promise<InitialInputResult> {
     const snapshot = await this.capture(runtime).catch(() => undefined)
-    if (!(runtime.managedTerminal && snapshot ? !snapshot.dead : await this.terminalAlive(runtime))) {
+    if (!(await this.terminalAlive(runtime))) {
       await this.transitionExited(runtime, h, 'crashed', false)
       return {
         control_state: 'exited',
@@ -3016,33 +2704,26 @@ export class CodexWorkerAdapter implements WorkerAdapter {
   }
 
   private async transitionExited(runtime: Runtime, h: IncarnationHandle, ended_reason: IncarnationEndReason, notify = true): Promise<void> {
-    if (runtime.managedSession) await runtime.managedSession.close()
     let terminal: WorkerTerminalView | undefined
     if (!runtime.headlessClient && runtime.sessionName) {
       terminal = await this.persistFinalTerminal(runtime)
-      if (runtime.managedTerminal) await runtime.managedTerminal.close()
-      else await this.tmux.killSession(runtime.sessionName)
+      await this.tmux.killSession(runtime.sessionName)
     }
-    try {
-      await writeMetaAtomic(runtime.dir, runtime.seq, {
-        seq: runtime.seq,
-        state: 'exited',
-        session_id: runtime.sessionId,
-        ended_reason,
-        session_discovery: runtime.sessionDiscoveryStatus,
-        workspace_root: runtime.workspaceRoot,
-        codex_home: runtime.codexHome,
-        ...runtimeMeta(runtime),
-      })
-    } catch (error) {
-      if (runtime.managedSession) throw new RuntimeRpcError('OUTCOME_UNKNOWN', '原 Codex 退出记录无法保存，请查看执行保护状态。')
-      throw error
-    }
+    await writeMetaAtomic(runtime.dir, runtime.seq, {
+      seq: runtime.seq,
+      state: 'exited',
+      session_id: runtime.sessionId,
+      ended_reason,
+      session_discovery: runtime.sessionDiscoveryStatus,
+      workspace_root: runtime.workspaceRoot,
+      codex_home: runtime.codexHome,
+      ...runtimeMeta(runtime),
+    })
     runtime.controlState = { kind: 'exited', reason: ended_reason }
     runtime.ended_reason = ended_reason
     // 终态唯一入口:文件监视在这里摘掉,同 cc adapter。
     await this.stopEventWatch(runtime)
-    if (!notify || runtime.managedSession && this.closing) return
+    if (!notify) return
     try {
       this.deps.onStateChange?.(h, 'exited', { endReason: ended_reason, ...(terminal ? { terminal } : {}) })
     } catch (err) {
@@ -3077,7 +2758,6 @@ export class CodexWorkerAdapter implements WorkerAdapter {
   }
 
   private startNativeTraceWatch(runtime: Runtime, h: IncarnationHandle): void {
-    if (runtime.managedTerminal) return
     if (runtime.stopTraceWatch || !this.deps.onNativeActivity || !runtime.rolloutPath) return
     runtime.stopTraceWatch = watchNativeSessionFile(
       () => runtime.rolloutPath,
@@ -3199,9 +2879,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
 
   private async assertTerminalAdmission(): Promise<void> {
     this.assertActive()
-    if (this.managedSession) return
-    if (this.deps.managedTerminal) await this.deps.managedTerminal.verify()
-    else assertHostExecutionAllowed()
+    assertHostExecutionAllowed()
   }
 
   /** 新建 runtime 时的 stop 基线,见 `workers/claude-code/adapter.ts` 同名方法的注释:

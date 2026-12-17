@@ -12,7 +12,7 @@
 import { promises as fs, lstatSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import { parse as parseToml } from 'smol-toml'
-import { CODEX_ADMIN_PROVIDER_KEY_ENV } from 'crabot-shared/dist/agent-worker-terminal.js'
+import { CODEX_ADMIN_PROVIDER_KEY_ENV } from 'crabot-shared'
 import { installedPersonalExecutionPlatform } from '../../engine/execution-protection.js'
 import { writeSensitiveFileAtomic } from '../provision/materialize.js'
 import type { ActivationRegistry } from '../activation-registry.js'

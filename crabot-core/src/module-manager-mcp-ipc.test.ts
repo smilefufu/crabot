@@ -9,10 +9,6 @@ import ModuleManager from './index.js'
 it.each([
   { method: 'agent_mcp', brokerOption: 'agentMcpBroker',
     params: { operation: 'cancel', preparation_id: 'a0000000-0000-4000-8000-000000000001' }, result: { cancelled: true } },
-  { method: 'agent_worker_terminal', brokerOption: 'agentWorkerTerminalBroker',
-    params: { operation: 'close', terminal_id: 'a0000000-0000-4000-8000-000000000001' }, result: { stopped: true } },
-  { method: 'agent_managed_codex_session', brokerOption: 'agentManagedCodexBroker',
-    params: { operation: 'close', session_id: 'a0000000-0000-4000-8000-000000000001' }, result: { stopped: true } },
 ])('binds $method to the original native Agent child and rejects old authorization after stop', async exchange => {
   const data = await fs.mkdtemp(path.join(os.tmpdir(), 'crabot-real-mcp-ipc-'))
   const childEntry = path.join(data, 'fixture.mjs'), receipt = path.join(data, 'receipt.json')
@@ -26,8 +22,7 @@ it.each([
         ${JSON.stringify(exchange.params)},'claimed-source-ignored',
         {authorizationBearer:process.env.CRABOT_CORE_AGENT_RUNTIME_BEARER,timeoutMs:3000})
       fs.writeFileSync(${JSON.stringify(receipt)},JSON.stringify(result))
-    } catch(error) { fs.writeFileSync(${JSON.stringify(receipt)},JSON.stringify({failed:true,code:String(error.code??'unknown'),
-      ...(${exchange.scenario === 'no-native-facility'} ? {message:error.message} : {})})) }
+    } catch(error) { fs.writeFileSync(${JSON.stringify(receipt)},JSON.stringify({failed:true,code:String(error.code??'unknown')})) }
     process.on('SIGTERM',()=>{clearInterval(timer);process.exit(0)})
   `)
   let guard: (() => void) | undefined, owner: unknown, issuedSessionId: string | undefined
@@ -42,8 +37,7 @@ it.each([
     return exchange.result
   }), revokeDesktopPreparation: vi.fn(), revokeOwner: vi.fn(), drain: vi.fn(async () => {}) }
   const mm = new ModuleManager({ port: 19999, modules: [], shutdown_timeout: 0.2 }, data,
-    { transport: 'ipc', [exchange.brokerOption]: exchange.scenario === 'no-native-facility' ? undefined : broker,
-      ...(exchange.scenario === 'system' ? { observeExecutionProtection: vi.fn(), agentWorkerTerminalBroker: broker } : {}) }) as any
+    { transport: 'ipc', [exchange.brokerOption]: broker }) as any
   mm.modules.set('crabot-agent', { module_id: 'crabot-agent', module_type: 'agent',
     entry: `"${process.execPath}" "${childEntry}"`, cwd: data, env: {}, port: 19998,
     auto_start: false, auto_restart: false, skip_health_check: false, start_priority: 1, status: 'stopped' })

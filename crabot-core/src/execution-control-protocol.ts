@@ -1,8 +1,4 @@
 import { isExecutionTaskWorkspaceBinding } from 'crabot-shared/dist/agent-builtin-shell.js'
-import { isManagedProviderHostname } from 'crabot-shared/dist/agent-worker-terminal.js'
-import { MANAGED_CODEX_EXECUTION_PREFIX, managedCodexWorkerPrefix } from 'crabot-shared/dist/agent-managed-codex-session.js'
-import { isManagedCodexId } from 'crabot-shared/dist/managed-codex-session.js'
-import { isExecutionWorkerRuntimeBinding } from 'crabot-shared/dist/execution-terminal.js'
 import { isAdminUserSandboxSettingParams, isVerifiedUserSandboxSetting,
   type UserSandboxChange, type VerifiedUserSandboxSetting } from 'crabot-shared/dist/user-sandbox-setting.js'
 import type { ExecutionControlCreateRequest, ExecutionControlRequest, ExecutionControlOutput } from './execution-control-types.js'
@@ -24,11 +20,8 @@ export function matchesSavedSetting(value: unknown, change: Readonly<UserSandbox
 
 type DomainCreation = Omit<ExecutionControlCreateRequest, 'version' | 'id' | 'generation' | 'method'>
 
-export const profileUsesPrivateWorkerRuntime = (profile: unknown): boolean =>
-  profile === 'worker-terminal-v1' || profile === 'worker-codex-v1'
-
 export const profileUsesTaskWorkspace = (profile: unknown): boolean =>
-  profile === 'builtin-shell-v1' || profile === 'builtin-file-v1' || profile === 'workspace-git-v1' || profileUsesPrivateWorkerRuntime(profile)
+  profile === 'builtin-shell-v1' || profile === 'builtin-file-v1' || profile === 'workspace-git-v1'
 
 export const workspaceGitExecutionPrefix = 'workspace-git-'
 
@@ -36,14 +29,8 @@ export function parseExecutionDomainCreation(value: unknown): DomainCreation {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return invalid()
   const request = value as Record<string, unknown>
   const task = profileUsesTaskWorkspace(request.profile_id)
-  const worker = profileUsesPrivateWorkerRuntime(request.profile_id)
-  const withProvider = Object.prototype.hasOwnProperty.call(request, 'provider_hostname')
-  const codex = request.profile_id === 'worker-codex-v1'
-  if (withProvider && (!worker || !isManagedProviderHostname(request.provider_hostname)) || codex && !withProvider) return invalid()
   const expected = ['execution_id', 'profile_id']
-  if (withProvider) expected.push('provider_hostname')
   if (task) expected.push('task_workspace')
-  if (worker) expected.push('worker_runtime')
   expected.push('workspace_id')
   if (Object.keys(request).sort().join(',') !== expected.join(',') || !controlId(request.execution_id) || !controlId(request.profile_id)
     || (request.workspace_id !== 'default' && !controlUuid(request.workspace_id))) return invalid()
@@ -52,13 +39,6 @@ export function parseExecutionDomainCreation(value: unknown): DomainCreation {
     const attempt = request.execution_id.slice(workspaceGitExecutionPrefix.length)
     if (!request.execution_id.startsWith(workspaceGitExecutionPrefix) || !controlUuid(attempt) || attempt !== attempt.toLowerCase()) return invalid()
   } else if (request.execution_id.startsWith(workspaceGitExecutionPrefix)) return invalid()
-  if (worker && (!isExecutionWorkerRuntimeBinding(request.worker_runtime)
-    || !controlUuid((request.task_workspace as { worker_id: string }).worker_id.slice(2)))) return invalid()
-  if (codex) {
-    if (!isExecutionTaskWorkspaceBinding(request.task_workspace) || !isManagedCodexId(request.task_workspace.worker_id.slice(2))) return invalid()
-    const prefix = managedCodexWorkerPrefix(request.task_workspace.worker_id)
-    if (!request.execution_id.startsWith(prefix) || !isManagedCodexId(request.execution_id.slice(prefix.length))) return invalid()
-  } else if (request.execution_id.startsWith(MANAGED_CODEX_EXECUTION_PREFIX)) return invalid()
   return request as unknown as DomainCreation
 }
 

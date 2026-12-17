@@ -86,23 +86,8 @@ describe('restricted execution protocol',()=>{
     expect(parseExecutionControlRequest(request)).toEqual(request)
     for (const change of [
       { profile_id: 'builtin-file-v1' }, { execution_id: 'builtin-file-' + generation }, { execution_id: 'workspace-git-other' },
-      { workspace_id: generation }, { task_workspace: undefined }, { worker_runtime: { device: '8', inode: '16' } },
-      { provider_hostname: 'api.example.com' },
+      { workspace_id: generation }, { task_workspace: undefined },
     ]) expect(() => parseExecutionControlRequest({ ...request, ...change })).toThrow('INVALID_REQUEST')
-  })
-  it('binds Codex execution IDs and private paths before admitting an authorized Provider', () => {
-    const worker = 'w-' + generation
-    const request = { ...base, method: 'create_domain', profile_id: 'worker-codex-v1', workspace_id: 'default',
-      execution_id: 'worker-codex-' + worker + '-' + generation,
-      task_workspace: { layout: 'default_task', worker_id: worker, device: '8', inode: '15' },
-      worker_runtime: { device: '8', inode: '16' }, provider_hostname: 'api.example.com',
-    }
-    expect(parseExecutionControlRequest(request)).toEqual(request)
-    expect(() => parseExecutionControlRequest({ ...request, execution_id: 'worker-codex-other-actor-' + generation })).toThrow('INVALID_REQUEST')
-    expect(() => parseExecutionControlRequest({ ...request, provider_hostname: '127.0.0.1' })).toThrow('INVALID_REQUEST')
-    const { provider_hostname: _provider, ...offline } = request
-    expect(() => parseExecutionControlRequest(offline)).toThrow('INVALID_REQUEST')
-    expect(() => parseExecutionControlRequest({ ...request, profile_id: 'worker-terminal-v1' })).toThrow('INVALID_REQUEST')
   })
   it('limits decoded input before dispatch and preserves binary bytes',()=>{
     const bytes=Buffer.alloc(32768,255)
@@ -125,11 +110,6 @@ describe('restricted execution protocol',()=>{
       ...base, method: 'create_domain', profile_id: 'workspace-git-v1', workspace_id: 'default',
       execution_id: 'workspace-git-' + generation, task_workspace: requestWorker,
     })
-    expect(() => parseExecutionControlRequest({
-      ...base, method: 'create_domain', profile_id: 'worker-codex-v1', workspace_id: 'default',
-      execution_id: 'worker-codex-' + requestWorker.worker_id + '-' + generation,
-      task_workspace: requestWorker, worker_runtime: { device: '8', inode: '16' }, provider_hostname: 'api.example.com',
-    })).toThrow('INVALID_REQUEST')
     expect(() => parseExecutionControlRequest(create)).toThrow('INVALID_REQUEST')
     expect(() => parseExecutionControlRequest({ ...create, profile_id: 'mcp-stdio-v1', task_workspace: original })).toThrow('INVALID_REQUEST')
     expect(() => parseExecutionControlRequest({ ...create, workspace_id: generation, task_workspace: original })).toThrow('INVALID_REQUEST')

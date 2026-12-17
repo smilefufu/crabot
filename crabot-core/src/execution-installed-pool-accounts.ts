@@ -21,7 +21,7 @@ export function installedExecutionPoolAccountPlan(account:Account,profile:LinuxE
   return {account:structuredClone(account),instance_id:id,profile_sha256:hash(JSON.stringify(profile)),
     limit:{memory_bytes:profile.work_parent.memory_bytes+profile.core_budget.memory_bytes,pids:profile.work_parent.pids+profile.core_budget.pids},
     resources:{uid:account.uid,gid:account.gid,workspaces:new Map([['default',{path:path.join(workspaceRoot,id),volume:workspaceRoot}]]),
-      taskWorkspacesRoot:path.join(account.data_dir,'workspaces'),workerRuntimeRoot:path.join(account.data_dir,'agent','worker-runtime')}}
+      taskWorkspacesRoot:path.join(account.data_dir,'workspaces')}}
 }
 
 export function isOriginalExecutionPoolAccount(plan:LinuxExecutionPoolAccountPlan,original:ExecutionInstanceProvision|null):original is ExecutionInstanceProvision {

@@ -8,8 +8,6 @@
 
 import { spawn, ChildProcess } from 'node:child_process'
 import crypto from 'node:crypto'
-import type { AdminManagedCodexApprovalResult, VerifyManagedCodexHumanResult,
-  VerifyManagedCodexWorkerResult } from 'crabot-shared/dist/admin-managed-codex-approval.js'
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -250,8 +248,6 @@ export interface ModuleManagerOptions {
   agentScheduleBroker?: import('./execution-agent-schedule-broker.js').ExecutionAgentScheduleBroker
   agentBuiltinShellBroker?: import('./execution-agent-builtin-shell-broker.js').ExecutionAgentBuiltinShellBroker
   agentBuiltinFileBroker?: import('./execution-agent-builtin-file-broker.js').ExecutionAgentBuiltinFileBroker
-  agentWorkerTerminalBroker?: import('./execution-agent-worker-terminal-broker.js').ExecutionAgentWorkerTerminalBroker
-  agentManagedCodexBroker?: import('./execution-agent-managed-codex-broker.js').ExecutionAgentManagedCodexBroker
   confirmStaleManagedRecord?: (candidate: StaleManagedRecordCandidate) => Promise<boolean>
 }
 
@@ -505,8 +501,6 @@ export class ModuleManager {
   private readonly agentScheduleBroker?: import('./execution-agent-schedule-broker.js').ExecutionAgentScheduleBroker
   private readonly agentBuiltinShellBroker?: import('./execution-agent-builtin-shell-broker.js').ExecutionAgentBuiltinShellBroker
   private readonly agentBuiltinFileBroker?: import('./execution-agent-builtin-file-broker.js').ExecutionAgentBuiltinFileBroker
-  private readonly agentWorkerTerminalBroker?: import('./execution-agent-worker-terminal-broker.js').ExecutionAgentWorkerTerminalBroker
-  private readonly agentManagedCodexBroker?: import('./execution-agent-managed-codex-broker.js').ExecutionAgentManagedCodexBroker
 
   constructor(
     config: Partial<ModuleManagerConfig> = {},
@@ -529,8 +523,6 @@ export class ModuleManager {
     this.agentScheduleBroker = options.agentScheduleBroker
     this.agentBuiltinShellBroker = options.agentBuiltinShellBroker
     this.agentBuiltinFileBroker = options.agentBuiltinFileBroker
-    this.agentWorkerTerminalBroker = options.agentWorkerTerminalBroker
-    this.agentManagedCodexBroker = options.agentManagedCodexBroker
     if (this.config.hotplug_allowed_types.includes('agent')) {
       throw new Error('Invalid Module Manager config: hotplug_allowed_types must not contain reserved type "agent"')
     }
@@ -584,9 +576,6 @@ export class ModuleManager {
     this.registerMethod('agent_schedule_script', this.handleAgentScheduleScript.bind(this))
     this.registerMethod('agent_builtin_shell', this.handleAgentBuiltinShell.bind(this))
     this.registerMethod('agent_builtin_file', this.handleAgentBuiltinFile.bind(this))
-    this.registerMethod('agent_worker_terminal', this.handleAgentWorkerTerminal.bind(this))
-    this.registerMethod('agent_managed_codex_session', this.handleAgentManagedCodexSession.bind(this))
-    this.registerMethod('admin_managed_codex_approval', this.handleAdminManagedCodexApproval.bind(this))
     this.registerMethod('verify_voice_runtime', this.handleVerifyVoiceRuntime.bind(this))
     this.registerMethod('register_voice_runtime', this.handleRegisterVoiceRuntime.bind(this))
     this.registerMethod('complete_core_agent_cutover', this.handleCompleteCoreAgentCutover.bind(this))
@@ -733,8 +722,7 @@ export class ModuleManager {
     if (call.method === 'admin_user_sandbox_setting' && call.target !== this.config.port) {
       throw new RuntimeRpcError('FORBIDDEN', '沙盒设置只接受原 Admin 到 Core 的直接请求。')
     }
-    if (call.method === 'verify_managed_codex_human' || call.method === 'verify_managed_codex_worker'
-      || call.method === 'verify_user_sandbox_human') {
+    if (call.method === 'verify_user_sandbox_human') {
       throw new RuntimeRpcError('FORBIDDEN', '固定 Core 连接的核验入口不可由模块转发。')
     }
     if (call.method === 'get_local_user_sandbox_status') {
@@ -745,8 +733,8 @@ export class ModuleManager {
       if (!handler) throw new RuntimeRpcError(GlobalErrorCode.METHOD_NOT_FOUND, `Method "${call.method}" not found`)
       return handler(call.params, { authorizationBearer: call.metadata?.authorizationBearer,
         ...(runtimeChild && (call.method === 'agent_mcp' || call.method === 'agent_schedule_script' || call.method === 'agent_builtin_shell'
-          || call.method === 'agent_builtin_file' || call.method === 'agent_worker_terminal' || call.method === 'get_execution_protection_status'
-          || call.method === 'agent_managed_codex_session' || call.method === 'admin_managed_codex_approval' || call.method === 'verify_admin_chat_execution_ready'
+          || call.method === 'agent_builtin_file' || call.method === 'get_execution_protection_status'
+          || call.method === 'verify_admin_chat_execution_ready'
           || call.method === 'managed_desktop' || call.method === 'admin_user_sandbox_setting') ? { runtimeChild } : {}),
       })
     }
@@ -850,7 +838,7 @@ export class ModuleManager {
       )),
     )
     await Promise.all([this.agentMcpDomains?.drain(), this.agentScheduleBroker?.drain(), this.agentBuiltinShellBroker?.drain(),
-      this.agentBuiltinFileBroker?.drain(), this.agentWorkerTerminalBroker?.drain(), this.agentManagedCodexBroker?.drain()])
+      this.agentBuiltinFileBroker?.drain()])
 
     await this.localControl?.close()
     this.localControl = undefined
@@ -1059,65 +1047,6 @@ export class ModuleManager {
     if (!broker) throw Object.assign(new Error('Original direct Agent IPC is required'), { code: 'FORBIDDEN' })
     const { state, current, workAllowed } = this.agentExecutionCaller(context)
     return broker.call(state, params, current, workAllowed)
-  }
-
-  private async handleAgentWorkerTerminal(params: unknown, context?: RpcHandlerContext): Promise<import('crabot-shared/dist/agent-worker-terminal.js').AgentWorkerTerminalResult> {
-    const { state, current, workAllowed } = this.agentExecutionCaller(context)
-    const broker = this.agentWorkerTerminalBroker
-    if (!broker) throw new RuntimeRpcError('NOT_READY', '工作域终端未就绪。')
-    return broker.call(state, params, current, workAllowed)
-  }
-
-  private async handleAgentManagedCodexSession(params: unknown, context?: RpcHandlerContext): Promise<import('crabot-shared/dist/agent-managed-codex-session.js').AgentManagedCodexSessionResult> {
-    const { state, current, workAllowed } = this.agentExecutionCaller(context)
-    const broker = this.agentManagedCodexBroker
-    if (!broker) throw new RuntimeRpcError('NOT_READY', '受管 Codex 暂未就绪。')
-    return broker.call(state, params, current, workAllowed)
-  }
-
-  private async handleAdminManagedCodexApproval(params: unknown, context?: RpcHandlerContext): Promise<AdminManagedCodexApprovalResult> {
-    const verifyAdmin = this.requireCurrentAdmin(context)
-    verifyAdmin()
-    const admin = context?.runtimeChild && this.childStates.get(context.runtimeChild)
-    const bearer = context?.authorizationBearer
-    if (!admin || !bearer || bearer.length > 8192 || /[\r\n]/.test(bearer)) throw new RuntimeRpcError('FORBIDDEN', '当前人类管理会话不可用。')
-    const broker = this.agentManagedCodexBroker
-    if (!broker) throw new RuntimeRpcError('NOT_READY', '受管 Codex 暂未就绪。')
-    const child = this.processes.get('crabot-agent'), runtime = this.modules.get('crabot-agent')
-    const agentBearer = this.runtimeBearers.get('crabot-agent')
-    const peer = child && this.runtimePeers.get(child)
-    if (!child || !runtime || !agentBearer || !peer) throw new RuntimeRpcError('NOT_READY', '原 Agent 暂不可核验。')
-    const agent = this.agentExecutionCaller({ runtimeChild: child, authorizationBearer: agentBearer.token })
-    const human = crypto.createHash('sha256').update(bearer).digest('hex')
-    return broker.callHuman({ admin, human_session: human,
-      verify: async target => {
-        verifyAdmin(); agent.current(); agent.workAllowed()
-        try {
-          await this.withCurrentAdminRpc(3000, async (rpc, verify) => {
-            const result = await rpc.call('verify_managed_codex_human', {}, { authorizationBearer: bearer }) as VerifyManagedCodexHumanResult
-            await verify(); verifyAdmin(); agent.current()
-            if (!result || Object.keys(result).sort().join(',') !== 'human_session,verified'
-              || result.verified !== true || result.human_session !== human) throw new RuntimeRpcError('FORBIDDEN', '当前人类管理会话已失效。')
-          })
-        } catch (error) {
-          const failure = error as { code?: string; stage?: string; remote_code?: string }
-          if (failure.code === 'CRABOT_PROCESS_RPC' && failure.stage === 'response-rejected' && failure.remote_code === 'FORBIDDEN') {
-            throw new RuntimeRpcError('FORBIDDEN', '当前人类管理会话已失效。')
-          }
-          throw error
-        }
-        if (this.runtimePeers.get(child) !== peer || this.modules.get('crabot-agent') !== runtime) {
-          throw new RuntimeRpcError('FORBIDDEN', '原 Agent 已更换。')
-        }
-        const result = await peer.call<VerifyManagedCodexWorkerResult>({ target: runtime.port, source: 'module-manager',
-          method: 'verify_managed_codex_worker', params: { worker_id: target.worker_id, incarnation_id: target.incarnation_id } }, 3000)
-        verifyAdmin(); agent.current(); agent.workAllowed()
-        if (this.runtimePeers.get(child) !== peer || this.modules.get('crabot-agent') !== runtime
-          || !result || Object.keys(result).join(',') !== 'verified' || result.verified !== true) {
-          throw new RuntimeRpcError('FORBIDDEN', '无法核验原任务当前授权。')
-        }
-      },
-    }, params)
   }
 
   private agentExecutionCaller(context?: RpcHandlerContext, requireConnected = false) {
@@ -5562,7 +5491,7 @@ export class ModuleManager {
     }
     this.childStates.set(proc, childState)
     if ((this.agentMcpBroker && (moduleId === 'crabot-agent' || moduleId === 'admin-web'))
-      || ((this.agentWorkerTerminalBroker || this.agentManagedCodexBroker || this.observeUserSandboxProtection) && moduleId === 'crabot-agent')) {
+      || (this.observeUserSandboxProtection && moduleId === 'crabot-agent')) {
       try {
         const identity = require('../../scripts/lib/process-identity.cjs').inspectProcess(proc.pid)
         if (identity?.parent === process.pid) childState.mcpIdentity = Object.freeze({ ...identity })
@@ -5903,8 +5832,6 @@ export class ModuleManager {
       this.agentScheduleBroker?.revokeOwner(state)
       this.agentBuiltinShellBroker?.revokeOwner(state)
       this.agentBuiltinFileBroker?.revokeOwner(state)
-      this.agentWorkerTerminalBroker?.revokeOwner(state)
-      this.agentManagedCodexBroker?.revokeOwner(state)
     }
     const cutover = this.cutoverBearers.get(state.moduleId)
     if (cutover && cutover.child === state.child) cutover.revoked = true

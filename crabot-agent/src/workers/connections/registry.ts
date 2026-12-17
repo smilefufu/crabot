@@ -10,7 +10,7 @@
  * CLI 版本不作为 translator gate；上游变更由 verify/实际执行报告。
  */
 
-import { CODEX_ADMIN_PROVIDER_KEY_ENV } from 'crabot-shared/dist/agent-worker-terminal.js'
+import { CODEX_ADMIN_PROVIDER_KEY_ENV } from 'crabot-shared'
 import type { ConnectionTranslator, ResolvedWorkerConnection, TranslatorInjection } from './types.js'
 import type { CLIWorkerImplId, WorkerConnectionCapability } from '../types.js'
 
