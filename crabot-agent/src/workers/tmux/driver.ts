@@ -36,7 +36,8 @@ const execFileAsync = promisify(execFile)
 /** tmux client commands must never hold a Manager tool open indefinitely. */
 export const DEFAULT_TMUX_COMMAND_TIMEOUT_MS = 15_000
 const CARRIER_CHANGED = 'crabot-worker-unverified-' + randomUUID()
-const CARRIER_FORMAT = '#{session_name}\t#{session_id}\t#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{pid}'
+// tmux replaces tabs with underscores outside UTF-8 locales. No valid identity field contains a pipe.
+const CARRIER_FORMAT = '#{session_name}|#{session_id}|#{pane_id}|#{pane_pid}|#{pane_dead}|#{pid}'
 
 function normalizedPaneTerm(value: string | undefined): string {
   const term = value?.trim()
@@ -417,7 +418,7 @@ exec ${paneCommand}
   private parseProcessCarrier(name: string, stdout: string): TmuxProcessCarrier {
     const lines = stdout.replace(/\r?\n$/, '').split(/\r?\n/)
     if (lines.length !== 1) throw this.invalidCarrier()
-    const fields = lines[0].split('\t')
+    const fields = lines[0].split('|')
     const pid = (value: string) => /^[1-9][0-9]*$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) <= 2147483647
     if (fields.length !== 6 || fields[0] !== name || !/^\$[0-9]+$/.test(fields[1]) || !/^%[0-9]+$/.test(fields[2])
       || !pid(fields[3]) || !['0', '1'].includes(fields[4]) || !pid(fields[5])) throw this.invalidCarrier()
