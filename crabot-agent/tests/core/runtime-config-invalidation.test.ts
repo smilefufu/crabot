@@ -194,7 +194,8 @@ describe('UnifiedAgent runtime config invalidation', () => {
     expect(replaceWith).not.toHaveBeenCalled()
   })
 
-  it.each(['startup', 'config refresh'])('requests the authenticated Core MCP channel on %s', async entry => {
+  it.each(['startup', 'config refresh'])('requests the authenticated Core MCP channel in system mode on %s', async entry => {
+    vi.spyOn(require('../../../scripts/lib/system-host-execution.cjs'), 'requiresManagedWork').mockReturnValue(true)
     const cfg = config()
     cfg.agent_config!.mcp_servers = [{ name: 'protected', transport: 'stdio', command: 'node', args: ['fixture.js'] }]
     const agent = boot(cfg) as any

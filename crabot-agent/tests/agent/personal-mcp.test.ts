@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os'
 import { createBuiltinMcpCatalogue } from '../../src/agent/builtin-mcp-catalog.js'
 import { McpConnector } from '../../src/agent/mcp-connector.js'
 import { createPersonalMcpTransport } from '../../src/agent/personal-mcp-transport.js'
+import { UnifiedAgent } from '../../src/unified-agent.js'
+import { relocationAgentConfig } from '../core/fixtures/relocation-agent-config.js'
 import { withChildExecutionEnv } from '../../src/core/runtime-env.js'
 
 const { writeCoreRelease } = require('../../../scripts/lib/core-release.mjs')
@@ -60,6 +62,29 @@ afterEach(async () => {
 })
 
 describe('selected personal release MCPs', () => {
+  it.each([false, true])('routes a real custom stdio service at Agent startup, system=%s', async system => {
+    const { config, events, install } = await installation()
+    vi.stubEnv('DATA_DIR', install)
+    vi.stubEnv('CRABOT_AGENT_DATA_DIR', path.join(install, 'agent'))
+    const selection = vi.spyOn(host, 'requiresManagedWork').mockReturnValue(system)
+    const agent = new UnifiedAgent(relocationAgentConfig) as any
+    const connector: McpConnector = agent.mcpConnector
+    const call = vi.spyOn(agent.rpcClient, 'callModuleManagerSensitive').mockRejectedValue(new Error('Core unavailable'))
+    try {
+      // Losing a server binding later must never turn this Agent into a host launcher.
+      selection.mockReturnValue(false)
+      await connector.connectAll([{ ...config, name: 'custom', command: process.execPath }])
+      expect(connector.getServerStatuses()).toMatchObject([{ status: system ? 'error' : 'connected' }])
+      expect(existsSync(events)).toBe(!system)
+      if (system) expect(call.mock.calls.some(([method]) => method === 'agent_mcp')).toBe(true)
+      else expect(await fs.readFile(events, 'utf8')).toContain('tools/list')
+    } finally {
+      await connector.disconnectAll()
+      await agent.managerStack.dispose()
+      vi.unstubAllEnvs()
+    }
+  })
+
   it('checks the selected inventory and file each time, rejecting equal-length substitution, aliases, missing and stale files', async () => {
     const { body, file, config, install, read } = await installation()
     const check = async () => read(config)

@@ -21,7 +21,7 @@ import { retireLegacyWorkerComputerUse } from './agent/computer-use-legacy.js'
 import { ComputerUseOwner, isStandardComputerUse } from './agent/computer-use-owner.js'
 import { executionObservation, requestObservation, persistObservation, observationFile, readObservation } from './permissions/execution-observation.js'
 import { assertExecutionPolicy, executionAdmission, externalExecutionRestriction } from './workers/execution-policy.js'
-import { assertHostExecutionAllowed, ExecutionProtectionError, requiresManagedSystemExecution, requiresManagedWork } from './engine/execution-protection.js'
+import { assertHostExecutionAllowed, ExecutionProtectionError, installedPersonalExecutionPlatform, requiresManagedSystemExecution, requiresManagedWork } from './engine/execution-protection.js'
 import { EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE } from 'crabot-shared'
 import { authorizeTool, roleAuthorization, entryAuthorization, fileAuthorization, assertAuthorizedTools } from './permissions/tool-authorization.js'
 /**
@@ -78,6 +78,7 @@ import { filterToolsByPermission } from './engine/index.js'
 import { getConfiguredBuiltinTools, filterMcpToolsByConfig } from './engine/tools/index.js'
 import { McpConnector, filterMcpServersForWorker } from './agent/mcp-connector.js'
 import { createAgentMcpTransportFactory } from './agent/managed-mcp-rpc.js'
+import { createPersonalMcpTransport } from './agent/personal-mcp-transport.js'
 import { createBuiltinMcpCatalogue } from './agent/builtin-mcp-catalog.js'
 import { createTmpPageTools } from './agent/tmp-page-tools.js'
 import { createWorkspaceGitTool } from './workers/workspace-git-capability.js'
@@ -1000,11 +1001,15 @@ export class UnifiedAgent extends ModuleBase {
 
     super(moduleConfig)
     const builtinMcpCatalogue = createBuiltinMcpCatalogue(path.resolve(__dirname, '../..'), getDataRootDir())
-    const mcpTransport = createAgentMcpTransportFactory(request =>
-      this.rpcClient.callModuleManagerSensitive('agent_mcp', request, this.config.moduleId,
-        { authorizationBearer: ConfigLoader.getRuntimeBearer(), timeoutMs: request.operation === 'open' || request.operation === 'close' ? 95000 : 5000 }))
+    // A system Agent keeps its Core-only route, including after a lost connection or installation change.
+    const systemMcp = requiresManagedWork()
+    const mcpTransport = systemMcp
+      ? createAgentMcpTransportFactory(request =>
+        this.rpcClient.callModuleManagerSensitive('agent_mcp', request, this.config.moduleId,
+          { authorizationBearer: ConfigLoader.getRuntimeBearer(), timeoutMs: request.operation === 'open' || request.operation === 'close' ? 95000 : 5000 }))
+      : createPersonalMcpTransport()
     this.mcpConnector = new McpConnector(mcpTransport,
-      config => requiresManagedWork() ? builtinMcpCatalogue(config) : undefined)
+      config => systemMcp || installedPersonalExecutionPlatform() ? builtinMcpCatalogue(config) : undefined)
 
     this.traceStore = new TraceStore(
       100,
