@@ -6,7 +6,7 @@ export { isAgentScheduleScriptDomain, isAgentScheduleScriptOutcome, parseAgentSc
 export { isAgentBuiltinShellDomain, isExecutionTaskWorkspaceBinding, parseAgentBuiltinShellRequest,
   type AgentBuiltinShellDomain, type AgentBuiltinShellOutput, type AgentBuiltinShellRequest, type AgentBuiltinShellResult,
   type ExecutionTaskWorkspaceBinding } from './agent-builtin-shell.js'
-export { BUILTIN_FILE_INPUT_BYTES, BUILTIN_FILE_OUTPUT_BYTES, parseAgentBuiltinFileRequest,
+export { BUILTIN_FILE_INPUT_BYTES, BUILTIN_FILE_OUTPUT_BYTES, WORKSPACE_GIT_OUTPUT_BYTES, parseAgentBuiltinFileRequest, parseWorkspaceGitInput,
   BUILTIN_FILE_DOMAIN_CALLS, type AgentBuiltinFileOutput, type AgentBuiltinFileRequest, type AgentBuiltinFileResult } from './agent-builtin-file.js'
 // crabot-shared/src/index.ts
 export type { ExecutionObservation, ExecutionResources } from './execution-observation.js'

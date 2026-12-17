@@ -2,10 +2,11 @@ import { isExecutionTaskWorkspaceBinding, type ExecutionTaskWorkspaceBinding } f
 
 export const BUILTIN_FILE_INPUT_BYTES = 65536
 export const BUILTIN_FILE_OUTPUT_BYTES = 32 * 1024 * 1024
+export const WORKSPACE_GIT_OUTPUT_BYTES = 4 * 1024 * 1024
 export const BUILTIN_FILE_DOMAIN_CALLS = 16
 
 export type AgentBuiltinFileRequest =
-  | { operation: 'prepare'; attempt_id: string; task_workspace: ExecutionTaskWorkspaceBinding; input_sha256: string; stdin_bytes: number; incarnation_id?: string }
+  | { operation: 'prepare'; attempt_id: string; task_workspace: ExecutionTaskWorkspaceBinding; input_sha256: string; stdin_bytes: number; incarnation_id?: string; inspection?: 'workspace_git' }
   | { operation: 'start'; attempt_id: string; input_json: string }
   | { operation: 'read'; attempt_id: string; offset: number }
   | { operation: 'cancel'; attempt_id: string }
@@ -31,6 +32,13 @@ const invalid = (): never => { throw Object.assign(new Error('Invalid managed fi
 const uuid = (value: unknown): value is string =>
   typeof value === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(value)
 
+export function parseWorkspaceGitInput(line: string): { head?: string | null } {
+  if (line === '{}\n') return {}
+  if (line === '{"head":null}\n') return { head: null }
+  const match = /^\{"head":"([0-9a-f]{40}|[0-9a-f]{64})"\}\n$/.exec(line)
+  return match ? { head: match[1] } : invalid()
+}
+
 export function parseAgentBuiltinFileRequest(input: unknown): AgentBuiltinFileRequest {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return invalid()
   const value = input as Record<string, unknown>
@@ -40,13 +48,14 @@ export function parseAgentBuiltinFileRequest(input: unknown): AgentBuiltinFileRe
     case 'prepare': {
       const fields = 'input_sha256,operation,stdin_bytes,task_workspace'
       const { incarnation_id } = value
-      if (!(exact(value, 'attempt_id,' + fields) || uuid(incarnation_id) && exact(value, 'attempt_id,incarnation_id,' + fields))
+      const git = value.inspection === 'workspace_git' && exact(value, 'attempt_id,input_sha256,inspection,operation,stdin_bytes,task_workspace')
+      if (!(git || exact(value, 'attempt_id,' + fields) || uuid(incarnation_id) && exact(value, 'attempt_id,incarnation_id,' + fields))
         || typeof value.input_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(value.input_sha256)
         || !integer(value.stdin_bytes, 1, BUILTIN_FILE_INPUT_BYTES)
         || !isExecutionTaskWorkspaceBinding(value.task_workspace)) return invalid()
       return { operation: 'prepare', attempt_id, input_sha256: value.input_sha256,
         stdin_bytes: value.stdin_bytes, task_workspace: { ...value.task_workspace },
-        ...(uuid(incarnation_id) ? { incarnation_id } : {}) }
+        ...(git ? { inspection: 'workspace_git' } : uuid(incarnation_id) ? { incarnation_id } : {}) }
     }
     case 'start': {
       const input_json = value.input_json
