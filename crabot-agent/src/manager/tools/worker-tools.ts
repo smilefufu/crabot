@@ -501,7 +501,7 @@ export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
       '补充/返工用 send_to_worker；复用持续无效时，关闭旧执行器后可新建，并在 prompt 中' +
       '交代当前完整要求、必要事实和产物位置，新执行器不自动继承旧上下文。异步语义:本工具在执行器化身创建完成后即返回' +
       '(不等执行器把任务做完),返回 worker_id;执行器每跑完一轮(转 idle)或结束时会作为' +
-      '事件唤醒你,事件带状态和待处置回合；用 get_worker_activity 读取原生会话。impl 缺省时在可派用的实现中按部署偏好选择。system mode 只支持内置 Worker。已知项目时必须指定该项目的实际 workspace 根，同项目执行器共享文件；确实无法确定项目时才省略，进入默认工作区的隔离任务目录。',
+      '事件唤醒你,事件带状态和待处置回合；用 get_worker_activity 读取原生会话。省略 impl 时按部署偏好选可用执行器。system mode 只支持内置 Worker。已知项目时必须指定实际 workspace 根，同项目执行器共享文件。',
     inputSchema: {
       type: 'object',
       properties: {

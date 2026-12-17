@@ -35,7 +35,7 @@ test.each(['linux', 'darwin', 'win32'] as const)('an installed %s personal insta
   vi.mocked(requiresManagedSystemExecution).mockReturnValue(false)
   vi.mocked(installedPersonalExecutionPlatform).mockReturnValue(platform)
   for (const impl of ['codex', 'claude-code'] as const) {
-    expect(executionAdmission(impl, permissions)).toMatchObject({ status: 'blocked', reasons: [expect.stringContaining('子进程')] })
+    expect(executionAdmission(impl, permissions)).toMatchObject({ status: 'blocked', reasons: [expect.stringContaining('只有指定工具能取得本次授权信息')] })
     const detail = executionAdmission(impl, permissions).reasons.join(' ')
     if (impl === 'claude-code') {
       expect(detail).toMatch(/Bash.*文件工具.*MCP/)

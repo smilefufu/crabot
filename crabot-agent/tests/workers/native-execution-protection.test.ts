@@ -33,20 +33,18 @@ describe('native Worker execution protection', () => {
     } finally { await rm(dir, { recursive: true, force: true }) }
   })
 
-  it.skipIf(process.platform !== 'darwin')('shows the Mac App resource restriction while its sealed host carrier stays unavailable', () => {
+  it.skipIf(process.platform !== 'darwin')('does not treat a Mac App path as a verified personal installation', () => {
     const app = require('../../../scripts/lib/mac-app-binding.cjs')
-    const host = require('../../../scripts/lib/system-host-execution.cjs')
     const shape = vi.spyOn(app, 'macAppPathForCore').mockReturnValue('/fixture/Crabot.app')
-    const selected = vi.spyOn(host, 'selectedHostInstallation').mockImplementation(() => { throw new Error('sealed host carrier unavailable') })
+    const binding = vi.spyOn(app, 'readMacAppBinding').mockReturnValue(null)
     const principal = { ...BUILTIN_WORKER_PERMISSIONS, storage: { scope: 'all', access: 'readwrite' } as const }
     for (const impl of ['claude-code', 'codex'] as const) {
       const admission = executionAdmission(impl, principal)
       expect(admission.status).toBe('blocked')
-      expect(admission.reasons.join()).toContain('尚未核实外部 Worker 及其子进程的资源用量和退出回收')
-      expect(admission.reasons.join()).toContain('请使用内置 Worker')
+      expect(admission.reasons.join()).toContain('部署模式无法核验')
     }
     expect(shape).toHaveBeenCalledTimes(2)
-    expect(selected).not.toHaveBeenCalled()
+    expect(binding).toHaveBeenCalledTimes(2)
   })
 
   it.each([['claude-code', ClaudeCodeAdapter], ['codex', CodexWorkerAdapter]] as const)(
