@@ -1547,7 +1547,7 @@ export class WorkerHarness {
     this.deps.assertExecutionPolicy?.(impl, p.principal_permissions, true)
     const owner = impl === 'builtin' ? undefined : this.deps.getPersonalWorkerPresences?.()
     const personal = impl === 'builtin' || owner ? undefined : this.deps.getPersonalExternalWorker?.()
-    if (owner) await owner.restore()
+    if (owner) await (frame ? owner.restore() : owner.checkDirectSpawn())
     if (personal && (!frame || !beforeProvision)) throw new RuntimeRpcError('FORBIDDEN', '本次外部派工缺少可核实的原来源。')
     // 选择器未注入的旧测试路径保留显式 gate。
     if (!this.deps.selectWorkerImpl && p.impl !== undefined) await this.deps.assertWorkerImplReady?.(p.impl)

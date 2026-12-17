@@ -29,7 +29,7 @@ import { ConversationRequestAuthority } from '../../../src/manager/conversation-
 import { checkFileAccess } from '../../../src/permissions/tool-authorization.js'
 import { assertExecutionPolicy } from '../../../src/workers/execution-policy.js'
 import * as executionPolicy from '../../../src/workers/execution-policy.js'
-import type { WorkerAdapter, SpawnSpec } from '../../../src/workers/types.js'
+import type { IncarnationHandle, WorkerAdapter, SpawnSpec } from '../../../src/workers/types.js'
 import type { RequestPermissionSource, ConversationRequestSource } from '../../../src/manager/request-permission-sources.js'
 import type { ResolvedPermissions, ChannelMessage } from '../../../src/types.js'
 
@@ -210,6 +210,78 @@ describe('request spawn binds before any carrier side effect', () => {
       expect(native).toHaveBeenCalledTimes(3)
       expect((await ledger.listAllWorkers()).flatMap(x => x.worker.external_presences ?? [])).toHaveLength(3)
       expect((await ledger.findWorker(worker.worker_id))!.worker.capacity_wait).toBeUndefined()
+    } finally { await dispose() }
+  }, 30000)
+
+  it('keeps three external entities separate from five working mainlines and reuses only an exited entity', async () => {
+    const { deps, native, children, dispose } = nativeWorkers()
+    const tasks = new PersonalTaskAdmission(() => 5, () => 'normal')
+    deps.personalTasks = tasks
+    const open = (title: string, impl: 'codex' | 'builtin') => harness.spawnRequestWorker({ ...params, title, impl }, caller)
+    try {
+      const { worker } = await open('first', 'codex')
+      for (const title of ['second', 'third']) await open(title, 'codex')
+      for (const title of ['fourth', 'fifth']) await open(title, 'builtin')
+      expect(tasks.count).toBe(5)
+      await expect(open('over limit', 'builtin')).rejects.toThrow(/主任务.*未启动/)
+      expect((await requests.get(key, recordId))!.record.worker_ids).toHaveLength(5)
+      const first = { ...worker.incarnations[0], worker_id: worker.worker_id } as IncarnationHandle
+      harness.handleStateChange(first, 'idle')
+      await vi.waitFor(() => expect(tasks.count).toBe(4))
+      await expect(open('waiting', 'codex')).rejects.toMatchObject({ code: 'CAPACITY_WAIT' })
+      expect(tasks.count).toBe(4)
+      expect(native).toHaveBeenCalledTimes(3)
+      expect(spawn).toHaveBeenCalledTimes(2)
+      const exited = once(children[0], 'exit')
+      children[0].kill()
+      await exited
+      const retry = await open('waiting', 'codex')
+      expect(retry.status).toBe('spawned')
+      expect(native).toHaveBeenCalledTimes(4)
+      expect(tasks.count).toBe(5)
+      expect((await ledger.findWorker(worker.worker_id))!.worker.external_presences).toBeUndefined()
+      expect((await requests.get(key, recordId))!.record.worker_ids).toHaveLength(6)
+    } finally { await dispose() }
+  }, 30000)
+
+  it('checks the original builtin schedule authority online and rejects a revoked or stale execution', async () => {
+    group.resolved.cli_access.schedule = 'none'
+    const { worker } = await harness.spawnRequestWorker({ ...params, impl: 'builtin' }, caller)
+    const execution = { kind: 'worker' as const, worker_id: worker.worker_id, incarnation_id: worker.incarnations[0].incarnation_id! }
+    const authorize = () => harness.authorizeAgentCliExecution(execution, 'schedule', 'read')
+    await expect(authorize()).resolves.toMatchObject({ valid: true, shell: true, cli_access: 'read', request_verified: true })
+    await expect(harness.authorizeAgentCliExecution({ ...execution, incarnation_id: randomUUID() }, 'schedule', 'read')).rejects.toThrow('FORBIDDEN')
+    friend!.resolved.cli_access.schedule = 'none'
+    await expect(authorize()).rejects.toThrow('PERMISSION_DENIED')
+    friend!.resolved.cli_access.schedule = 'write'
+    friend!.resolved.tool_access.shell = false
+    await expect(authorize()).rejects.toThrow('PERMISSION_DENIED')
+    expect(spawn).toHaveBeenCalledOnce()
+  })
+
+  it.each(['message', 'scheduled'] as const)('refuses a full direct %s before creating a Worker and admits it after confirmed exit', async trigger_type => {
+    const { native, children, dispose } = nativeWorkers()
+    const destination = { channel_id: 'voice', session_id: 'private' }
+    const direct: SpawnWorkerParams = {
+      ...params, managerKey: 'voice::private', impl: 'codex', principal_permissions: friend!.resolved,
+      origin: { trigger_type, creator_friend_id: 'actual-owner' }, report_to: destination, target_session: { ...destination, type: 'private' },
+    }
+    try {
+      for (const title of ['first', 'second', 'third']) await harness.spawnRequestWorker({ ...params, title, impl: 'codex' }, caller)
+      const original = await ledger.listAllWorkers()
+      await expect(harness.spawnWorker(direct)).rejects.toMatchObject({ code: 'CAPACITY_WAIT' })
+      expect(await ledger.listAllWorkers()).toEqual(original)
+      expect(connection).toHaveBeenCalledTimes(3)
+      expect(provision).toHaveBeenCalledTimes(3)
+      expect(native).toHaveBeenCalledTimes(3)
+      const exited = once(children[0], 'exit')
+      children[0].kill()
+      await exited
+      const worker = await harness.spawnWorker(direct)
+      expect(worker.origin).toEqual(direct.origin)
+      expect(worker.report_to).toEqual(destination)
+      expect(worker.incarnations).toMatchObject([{ impl: 'codex', state: 'running' }])
+      expect(native).toHaveBeenCalledTimes(4)
     } finally { await dispose() }
   }, 30000)
 

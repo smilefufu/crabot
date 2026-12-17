@@ -13,6 +13,7 @@ type Entry = { manager: ManagerKey; worker: string; record: Presence }
 type Attempt = Pick<Presence, 'incarnation_id' | 'impl'> & { worker_id: string }
 type Check = () => Promise<void>
 const unknown = () => new RuntimeRpcError('OUTCOME_UNKNOWN', '无法核实原外部 Worker 的身份或退出，已保留其名额。')
+const capacityWait = () => new RuntimeRpcError('CAPACITY_WAIT', '本实例三个外部 Worker 名额均已占用，本次尚未启动。')
 const identity = () => require('../../../../scripts/lib/process-identity.cjs')
 
 interface Launch {
@@ -158,6 +159,27 @@ export class PersonalWorkerPresences {
     })
   }
 
+  private get full(): boolean {
+    return this.entries.size + this.unverified >= 3
+  }
+
+  private async recheckExits(): Promise<void> {
+    for (const original of this.entries.values()) await this.reclaim(original)
+  }
+
+  // A direct launch lacks a durable request to keep waiting. Refuse a full instance
+  // before creating the Worker. This check grants no slot; run still serializes admission.
+  async checkDirectSpawn(): Promise<void> {
+    await this.mutex.run(async () => {
+      await this.verify()
+      await this.load()
+      if (!this.full) return
+      await this.recheckExits()
+      await this.verify()
+      if (this.full) throw capacityWait()
+    })
+  }
+
   async run<T>(attempt: Attempt, authorize: Check, action: () => Promise<T>,
     options: { onFull?: () => Error; cancelled?: (result: T) => boolean } = {}): Promise<T> {
     const { worker_id: worker, incarnation_id, impl } = attempt
@@ -165,12 +187,10 @@ export class PersonalWorkerPresences {
       await this.verify()
       await this.load()
       if (this.entries.has(incarnation_id)) throw unknown()
-      if (this.entries.size + this.unverified >= 3) {
-        for (const original of this.entries.values()) await this.reclaim(original)
-      }
+      if (this.full) await this.recheckExits()
       await authorize()
       await this.verify()
-      if (this.entries.size + this.unverified >= 3) throw options.onFull?.() ?? new RuntimeRpcError('CAPACITY_WAIT', '本实例三个外部 Worker 名额均已占用，本次尚未启动。')
+      if (this.full) throw options.onFull?.() ?? capacityWait()
       const original = await this.ledger.findWorkerFromIndex(worker)
       const record: Presence = { incarnation_id, impl, phase: 'prepared' }
       if (!original || !validPresence(worker, record)) throw unknown()
