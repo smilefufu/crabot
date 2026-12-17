@@ -9,8 +9,7 @@ import product from '../lib/product-runtime.cjs'
 import scrapling from '../lib/scrapling-runtime.cjs'
 import computerUse from '../lib/computer-use-runtime.cjs'
 import { slimCore } from './slim-core.mjs'
-import { stageWindowsMxcPayload, verifyWindowsExecutionPrograms } from './windows-mxc-payload.mjs'
-import { stageMacMxcPayload } from './macos-mxc-payload.mjs'
+import { stageWindowsNativePrograms, verifyWindowsExecutionPrograms } from './windows-payload.mjs'
 import { stageMacNativeBinaries } from './macos-guest-source.mjs'
 import { writeCoreRelease, verifyCoreRelease } from '../lib/core-release.mjs'
 import { readExecutionRuntime } from '../lib/execution-runtime.mjs'
@@ -49,8 +48,8 @@ try { await fs.lstat(output); throw new Error('Core staging already exists; choo
 const runtime = product.loadProductRuntime(root, { required: true, full: true })
 scrapling.loadRuntime(root, { full: true })
 const cua = computerUse.loadRuntime(root, { full: true })
-const execution = process.platform === 'darwin' ? null : await readExecutionRuntime(root)
-const images = process.platform === 'darwin' ? null : await readExecutionImages(root)
+const execution = process.platform === 'linux' ? await readExecutionRuntime(root) : null
+const images = process.platform === 'linux' ? await readExecutionImages(root) : null
 if (images && !execution) throw new Error('Execution images require their fixed backend payload')
 const nodeEnv = product.productEnvironment(runtime, path.join(root, '.desktop-build/build-cache'), process.env)
 const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim()
@@ -87,9 +86,8 @@ try {
   for (const module of modules) await copySource(path.join(root, module), path.join(output, module), { module: true })
   await copySource(path.join(root, 'crabot-memory'), path.join(output, 'crabot-memory'), { module: true, python: true })
   if (process.platform === 'darwin') await stageMacNativeBinaries(root, output, 'v' + runtime.manifest.versions.node)
+  else if (process.platform === 'win32') await stageWindowsNativePrograms(root, output)
   else await fs.cp(path.join(root, 'crabot-native/build/Release'), path.join(output, 'crabot-native/build/Release'), { recursive: true })
-  if (process.platform === 'win32' && process.arch === 'x64') await stageWindowsMxcPayload(root, output)
-  if (process.platform === 'darwin' && process.arch === 'arm64') await stageMacMxcPayload(root, output)
   const cuaRelative = path.relative(root, cua.directory).split(path.sep).join('/')
   const resourceFiles = new Set([...Object.keys(runtime.manifest.files), ...Object.keys(JSON.parse(await fs.readFile(path.join(cua.directory, 'ready.json'), 'utf8')).files)
     .map(file => cuaRelative + '/' + file), cuaRelative + '/ready.json'])
@@ -145,7 +143,7 @@ try {
   }
   await fs.mkdir(path.join(output, 'bin'))
   const nativeCommand = process.platform === 'win32' ? 'crabot.exe' : 'crabot'
-  const nativeRoot = process.platform === 'darwin' ? output : root
+  const nativeRoot = process.platform === 'linux' ? root : output
   await fs.copyFile(path.join(nativeRoot, 'crabot-native/build/Release', nativeCommand), path.join(output, 'bin', nativeCommand))
   if (process.platform !== 'win32') await fs.chmod(path.join(output, 'bin/crabot'), 0o755)
   const cmd = relative => '@echo off\r\nsetlocal DisableDelayedExpansion\r\n"%~dp0' + relative + 'bin\\crabot.exe" %*\r\nexit /b %errorlevel%\r\n'
@@ -169,11 +167,9 @@ try {
     }
   }
   console.log('Core slimming: ' + JSON.stringify(await slimCore(output)))
-  if (process.platform === 'linux') {
-    await runBounded(runtime.executables.node, [path.join(root, 'scripts/desktop/capture-builtin-mcp-catalog.mjs'),
-      output, path.join(output, 'builtin-mcp-catalog.json')],
-      { cwd: output, timeout: 60_000 })
-  }
+  await runBounded(runtime.executables.node, [path.join(root, 'scripts/desktop/capture-builtin-mcp-catalog.mjs'),
+    output, path.join(output, 'builtin-mcp-catalog.json')],
+    { cwd: output, timeout: 60_000 })
   await preparePayload(output)
   if (process.platform === 'win32') await verifyWindowsExecutionPrograms(root, output)
   product.loadProductRuntime(output, { required: true, full: true })

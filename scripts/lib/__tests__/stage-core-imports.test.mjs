@@ -43,7 +43,7 @@ test('Core staging bootstrap does not load the native binary it still needs to b
 })
 
 
-test('Mac Core ignores stale Linux inputs while other builds still verify any inputs present', async t => {
+test('Only the Linux build reads and verifies installed Linux execution payloads', async t => {
   const entry = new URL('../../desktop/stage-core.mjs', import.meta.url)
   const source = ts.createSourceFile(entry.pathname, await fs.readFile(entry, 'utf8'), ts.ScriptTarget.Latest, true)
   const declarations = source.statements.filter(statement => ts.isVariableStatement(statement)
@@ -61,14 +61,27 @@ test('Mac Core ignores stale Linux inputs while other builds still verify any in
   const runtime = join(root, '.execution-runtime')
   await fs.mkdir(runtime)
   await fs.mkdir(join(root, '.execution-images'))
-  assert.deepEqual(await read('darwin'), [null, null])
-  for (const platform of ['linux', 'win32']) {
-    await assert.rejects(read(platform), { code: 'ENOENT', path: join(runtime, 'ready.json') })
-  }
+  for (const platform of ['darwin', 'win32']) assert.deepEqual(await read(platform), [null, null])
+  await assert.rejects(read('linux'), { code: 'ENOENT', path: join(runtime, 'ready.json') })
   await fs.rmdir(runtime)
-  assert.deepEqual(await read('darwin'), [null, null])
-  for (const platform of ['linux', 'win32']) {
-    await assert.rejects(read(platform), { code: 'CRABOT_EXECUTION_INSTALL_UNVERIFIED' })
+  for (const platform of ['darwin', 'win32']) assert.deepEqual(await read(platform), [null, null])
+  await assert.rejects(read('linux'), { code: 'CRABOT_EXECUTION_INSTALL_UNVERIFIED' })
+})
+
+test('all three staged packages capture the catalogue with their own Node and payload', async () => {
+  const entry = new URL('../../desktop/stage-core.mjs', import.meta.url)
+  const source = ts.createSourceFile(entry.pathname, await fs.readFile(entry, 'utf8'), ts.ScriptTarget.Latest, true)
+  const steps = source.statements.filter(ts.isTryStatement).flatMap(step => Array.from(step.tryBlock.statements))
+  const capture = steps.filter(step => step.getText(source).includes('capture-builtin-mcp-catalog.mjs'))
+  assert.equal(capture.length, 1)
+  for (const platform of ['linux', 'darwin', 'win32']) {
+    const calls = []
+    await runInNewContext('(async () => {' + capture[0].getText(source) + '})()', {
+      root: 'build', output: 'package', runtime: { executables: { node: 'bundled' } },
+      path: { join }, process: { platform }, runBounded: (node, args, { cwd }) => calls.push([node, ...args, cwd]),
+    })
+    assert.deepEqual(calls, [['bundled', join('build', 'scripts/desktop/capture-builtin-mcp-catalog.mjs'),
+      'package', join('package', 'builtin-mcp-catalog.json'), 'package']])
   }
 })
 
