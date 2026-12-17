@@ -181,6 +181,7 @@ import {
 export { WorkerThreadMismatchError } from './thread-context.js'
 import { captureWorkspaceInstructions } from './workspace-instructions'
 import { WorkspaceGitInspector, workspaceGitError, appendWorkspaceGitObservation, summarizeWorkspaceGit } from './workspace-git-inspector'
+import { inspectManagedWorkspaceGit } from './managed-workspace-git.js'
 import {
   renderHandoffPrompt,
   writeHandoffPackage,
@@ -805,6 +806,7 @@ export interface HarnessDeps {
   /** Rejects new spawn/resume/handoff while runtime config is stale; running incarnations remain untouched. */
   readonly assertExecutionAdmission?: () => void
   readonly personalTasks?: PersonalTaskAdmission
+  readonly managedFileRpc?: import('../../engine/managed-file-tool.js').ManagedFileToolAccess['rpc']
   readonly assertExecutionProtectionReady?: () => Promise<void>
   readonly assertMaintenanceAdmission?: () => void
   readonly assertExecutionPolicy?: (impl: WorkerImplId, principal?: ResolvedPermissions, newWorker?: boolean) => void
@@ -1649,7 +1651,7 @@ export class WorkerHarness {
     const assembledPrompt = preparedThread?.assembledPrompt ?? p.prompt
     return this.withLock(workerId, async () => {
       const startedAt = this.deps.now()
-      const workspaceGit = (await this.checkWorkspaceGit(workspace.root, p.principal_permissions, undefined, authorize)).current
+      const workspaceGit = (await this.checkWorkspaceGit(workerId, workspace.root, p.principal_permissions, undefined, authorize)).current
       let captureTime = workspaceGit.captured_at
       let prompt = appendWorkspaceGitObservation(assembledPrompt, workspaceGit)
       if (retry?.proof.initial) {
@@ -3223,7 +3225,7 @@ export class WorkerHarness {
         const access = await checkFileAccess(auth.principal_permissions, file, '/', write, this.deps.workspaces.fileScope(worker.worker_id, workspace.root))
         if (!access.allowed) throw new Error(access.reason)
       }
-      const workspaceGit = (await this.checkWorkspaceGit(workspace.root, auth.principal_permissions, undefined, authorizeFile)).current
+      const workspaceGit = (await this.checkWorkspaceGit(worker.worker_id, workspace.root, auth.principal_permissions, undefined, authorizeFile)).current
       const gitContext: WorkerWorkspaceGitContext = {
         worker_id: worker.worker_id, incarnation_id: incarnationId, workspace_root: workspace.root, baseline: workspaceGit,
       }
@@ -3863,7 +3865,7 @@ export class WorkerHarness {
     await this.assertWorkerExecutionPolicy(worker.worker_id, mainline.impl)
     const gitPermissions = await this.currentWorkerPermissions(worker.worker_id, mainline.impl) ?? undefined
     const boundWorkspace = await this.deps.workspaces.resolveExisting(worker.worker_id, mainline.workspace, worker.workspace_id)
-    const workspaceGit = (await this.checkWorkspaceGit(mainline.workspace, gitPermissions, undefined, (file, write) => this.assertWorkerFileAccess(worker.worker_id, file, write))).current
+    const workspaceGit = (await this.checkWorkspaceGit(worker.worker_id, mainline.workspace, gitPermissions, undefined, (file, write) => this.assertWorkerFileAccess(worker.worker_id, file, write))).current
     const gitContext: WorkerWorkspaceGitContext = {
       worker_id: worker.worker_id, incarnation_id: incarnationId, workspace_root: mainline.workspace, baseline: workspaceGit,
     }
@@ -4176,7 +4178,7 @@ export class WorkerHarness {
       // The target identity, workspace rules snapshot and the private handoff package all exist
       // before we stop the source. Any failure here leaves the source untouched and retryable.
       const capturedAt = this.deps.now()
-      targetGit = (await this.checkWorkspaceGit(workspace.root, principalPermissions, undefined, (file, write) => this.assertWorkerFileAccess(worker.worker_id, file, write))).current
+      targetGit = (await this.checkWorkspaceGit(worker.worker_id, workspace.root, principalPermissions, undefined, (file, write) => this.assertWorkerFileAccess(worker.worker_id, file, write))).current
       targetGitContext = {
         worker_id: worker.worker_id, incarnation_id: targetIncarnationId, workspace_root: workspace.root, baseline: targetGit,
       }
@@ -5293,20 +5295,25 @@ export class WorkerHarness {
   }
 
   private async checkWorkspaceGit(
+    workerId: string,
     workspaceRoot: string,
     permissions: ResolvedPermissions | undefined,
-    baseline?: WorkspaceGitObservation,
-    authorize?: (file: string, write: boolean) => Promise<void>,
+    baseline: WorkspaceGitObservation | undefined,
+    authorize: (file: string, write: boolean) => Promise<void>,
   ): Promise<WorkspaceGitCheck> {
     if (!narrowWorkerPermissions(BUILTIN_WORKER_PERMISSIONS, permissions ?? null).tool_access.file_io) {
       return { current: workspaceGitError(workspaceRoot, 'access_denied'), ...(baseline ? { baseline } : {}),
         comparison: 'unavailable', comparison_reason: 'access_denied', commits: [], commits_truncated: false }
     }
-    if (authorize) {
-      try { await authorize(workspaceRoot, false) }
-      catch { return { current: workspaceGitError(workspaceRoot, 'access_denied'), ...(baseline ? { baseline } : {}),
-        comparison: 'unavailable', comparison_reason: 'access_denied', commits: [], commits_truncated: false } }
+    if (this.deps.managedFileRpc) {
+      return inspectManagedWorkspaceGit(workspaceRoot, baseline, {
+        worker_id: workerId, rpc: this.deps.managedFileRpc,
+        authorize: async () => { await authorize(workspaceRoot, false); return true },
+      })
     }
+    try { await authorize(workspaceRoot, false) }
+    catch { return { current: workspaceGitError(workspaceRoot, 'access_denied'), ...(baseline ? { baseline } : {}),
+      comparison: 'unavailable', comparison_reason: 'access_denied', commits: [], commits_truncated: false } }
     return this.gitInspector.inspect(workspaceRoot, baseline)
   }
 
@@ -5323,8 +5330,16 @@ export class WorkerHarness {
     if (!narrowWorkerPermissions(BUILTIN_WORKER_PERMISSIONS, permissions ?? null).tool_access.file_io) {
       throw new Error('Worker 没有 file_io 权限')
     }
-    return { worker_id: workerId, incarnation_id: requireStableIncarnationId(incarnation, workerId),
-      git: await this.checkWorkspaceGit(workspace, permissions, incarnation.workspace_git, (file, write) => this.assertWorkerFileAccess(workerId, file, write)) }
+    const incarnation_id = requireStableIncarnationId(incarnation, workerId)
+    const git = await this.checkWorkspaceGit(workerId, workspace, permissions, incarnation.workspace_git, async (file, write) => {
+      if (this.deps.managedFileRpc) {
+        const latest = await this.deps.ledger.findWorker(workerId)
+        if (!latest || latest.managerKey !== found.managerKey || requireMainlineIncarnation(latest.worker).incarnation_id !== incarnation_id
+          || await authorizeWorkspace(incarnation.workspace) !== workspace) throw new Error('FORBIDDEN')
+      }
+      await this.assertWorkerFileAccess(workerId, file, write)
+    })
+    return { worker_id: workerId, incarnation_id, git }
   }
 
   private async turnWorkspaceGit(handle: IncarnationHandle): Promise<WorkspaceGitCheck | undefined> {
@@ -5338,7 +5353,7 @@ export class WorkerHarness {
       return { current: workspaceGitError(incarnation.workspace, 'access_denied'), baseline: incarnation.workspace_git,
         comparison: 'unavailable', comparison_reason: 'worker_permissions_unavailable', commits: [], commits_truncated: false }
     }
-    return this.checkWorkspaceGit(incarnation.workspace, permissions, incarnation.workspace_git, (file, write) => this.assertWorkerFileAccess(handle.worker_id, file, write))
+    return this.checkWorkspaceGit(handle.worker_id, incarnation.workspace, permissions, incarnation.workspace_git, (file, write) => this.assertWorkerFileAccess(handle.worker_id, file, write))
   }
 
   private async createPendingTurn(
@@ -7962,7 +7977,7 @@ export class WorkerHarness {
       const permissions = await this.currentWorkerPermissions(workerId, prep.implId) ?? undefined
       await this.assertWorkerExecutionPolicy(workerId, prep.implId)
       await this.inheritCliObservation(workerId, prep.ref.incarnation_id, forkIncarnationId, prep.implId)
-      forkGit = (await this.checkWorkspaceGit(prep.workspace, permissions, undefined, (file, write) => this.assertWorkerFileAccess(workerId, file, write))).current
+      forkGit = (await this.checkWorkspaceGit(workerId, prep.workspace, permissions, undefined, (file, write) => this.assertWorkerFileAccess(workerId, file, write))).current
       forkInstructions = await this.captureInstructions({
         workersDir: this.deps.workersDir,
         workerId,

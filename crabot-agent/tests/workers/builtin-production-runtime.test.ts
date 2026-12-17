@@ -252,6 +252,7 @@ describe('builtin worker 生产装配（PR F 第 2 步）', () => {
   })
 
   afterEach(async () => {
+    vi.unstubAllGlobals()
     await Promise.all([...agents].map((agent) => agent.stop().catch(() => undefined)))
     agents.clear()
     vi.restoreAllMocks()
@@ -303,39 +304,63 @@ describe('builtin worker 生产装配（PR F 第 2 步）', () => {
     }
   })
 
-  it('routes protected personal tools to Core and publishes builtin LSP without opening a work domain', async () => {
+  it.each(['user', 'system'])('routes %s files, Git and Shell by installation and lists LSP without launching it', async scope => {
     const tool = { name: 'document_symbols', inputSchema: { type: 'object', properties: {} } }
     await fs.writeFile(join(tmpRoot, 'builtin-mcp-catalog.json'), JSON.stringify({
       schema_version: 1, servers: { lsp: [tool], scrapling: [tool] },
     }), { mode: 0o600 })
+    if (scope === 'user') {
+      const version = '1.0.0'
+      for (const name of ['package.json', 'product-runtime.json']) await fs.writeFile(join(tmpRoot, name), JSON.stringify({ version }))
+      await fs.writeFile(join(tmpRoot, 'cli.mjs'), '// fixture')
+      await require('../../../scripts/lib/core-release.mjs').writeCoreRelease(tmpRoot,
+        { schema_version: 1, version, platform: process.platform, arch: process.arch, commit: 'a'.repeat(40), source_dirty: false })
+    }
     const originalCatalogue = catalogue.createBuiltinMcpCatalogue
     const readCatalogue = originalCatalogue(tmpRoot, tmpRoot)
     expect(readCatalogue({ name: 'git', transport: 'stdio', command: 'node',
       args: [join(tmpRoot, 'crabot-mcp-tools', 'dist', 'git', 'main.js')] })).toBeUndefined()
     vi.spyOn(catalogue, 'createBuiltinMcpCatalogue').mockImplementation((_root, data) => originalCatalogue(tmpRoot, data))
-    const { internals } = boot()
-    const root = '/opt/crabot-user-sandbox'
     const location = require('../../../scripts/lib/cli-location.cjs')
-    vi.stubGlobal('process', Object.create(process, { platform: { value: 'linux' } }))
-    try {
-      vi.spyOn(location, 'assertSelectedCli').mockReturnValue({ scope: 'user', selected: true, root,
-        coreRoot: join(root, 'releases', 'a'.repeat(64)) })
-      const agent = internals as unknown as {
-        mcpConnector: McpConnector
-        builtinBgRegistry: { managedShellRpc(): unknown }
-        scheduleScriptRunner: { deps: { managedScript(): unknown } }
-      }
-      const runtime = internals.buildBuiltinWorkerRuntime({ worker_id: 'original', workspace: { root: tmpRoot }, principal_permissions: testPrincipal() })!
-      const files = resolveTools(runtime).filter(tool => ['Read','Write','Edit','Glob','Grep'].includes(tool.name))
-      expect(files.map(tool => tool.name).sort()).toEqual(['Edit','Glob','Grep','Read','Write'])
-      expect(files.every(tool => tool.traceMetadata?.managed_file_tool)).toBe(true)
-      expect(typeof agent.builtinBgRegistry.managedShellRpc()).toBe('function')
-      expect(typeof agent.scheduleScriptRunner.deps.managedScript()).toBe('function')
-      await agent.mcpConnector.connectAll([{ name: 'lsp', transport: 'stdio', command: 'node',
-        args: [join(tmpRoot, 'crabot-mcp-tools', 'dist', 'lsp', 'main.js')] }])
-      expect(agent.mcpConnector.getAllTools().map(available => available.name)).toContain('mcp__lsp__document_symbols')
-      expect(vi.mocked(internals.rpcClient.callModuleManagerSensitive).mock.calls.some(([method]) => method === 'agent_mcp')).toBe(false)
-    } finally { vi.unstubAllGlobals() }
+    if (scope === 'system') vi.stubGlobal('process', Object.create(process, { platform: { value: 'linux' } }))
+    vi.spyOn(location, 'assertSelectedCli').mockReturnValue({ scope, selected: true, root: tmpRoot, coreRoot: tmpRoot })
+    const { internals } = boot()
+    const agent = internals as unknown as {
+      mcpConnector: McpConnector
+      builtinBgRegistry: { managedShellRpc(): unknown }
+      scheduleScriptRunner: { deps: { managedScript(): unknown } }
+    }
+    const worker_id = 'w-a62baa53-e24a-4967-a022-51334dfd6a13'
+    const incarnation_id = 'f0a9a03f-eef0-4414-8829-05ff0287d7bd'
+    const workspace_root = join(tmpRoot, 'data', 'workspaces', 'default', 'tasks', worker_id)
+    await fs.mkdir(workspace_root, { recursive: true })
+    const principal = testPrincipal()
+    const runtime = internals.buildBuiltinWorkerRuntime({ worker_id, workspace: { root: workspace_root },
+      workspace_git: { worker_id, incarnation_id, workspace_root },
+      principal_permissions: { ...principal, tool_access: { ...principal.tool_access, shell: false } } })!
+    const files = resolveTools(runtime).filter(tool => ['Read','Write','Edit','Glob','Grep'].includes(tool.name))
+    expect(files.map(tool => tool.name).sort()).toEqual(['Edit','Glob','Grep','Read','Write'])
+    const system = scope === 'system'
+    expect(files.every(tool => !!tool.traceMetadata?.managed_file_tool === system)).toBe(true)
+    expect(typeof agent.builtinBgRegistry.managedShellRpc()).toBe(system ? 'function' : 'undefined')
+    expect(typeof agent.scheduleScriptRunner.deps.managedScript()).toBe(system ? 'function' : 'undefined')
+    const git = resolveTools(runtime).find(tool => tool.name === 'inspect_workspace_git')!
+    const calls = vi.mocked(internals.rpcClient.callModuleManagerSensitive)
+    const result = await git.call({}, {})
+    const received = JSON.parse(String(result.output))
+    if (system) {
+      // This fixture has no Core. A missing domain must never fall back to a local Git process.
+      expect(received.git.current.state.status).toBe('error')
+      expect(calls.mock.calls.find(([method]) => method === 'agent_builtin_file')?.[1])
+        .toMatchObject({ operation: 'prepare', inspection: 'workspace_git', task_workspace: { worker_id } })
+    } else {
+      expect(received.git.current.state.status).toBe('not_repository')
+      expect(calls.mock.calls.some(([method]) => method === 'agent_builtin_file')).toBe(false)
+    }
+    await agent.mcpConnector.connectAll([{ name: 'lsp', transport: 'stdio', command: 'node',
+      args: [join(tmpRoot, 'crabot-mcp-tools', 'dist', 'lsp', 'main.js')] }])
+    expect(agent.mcpConnector.getAllTools().map(available => available.name)).toContain('mcp__lsp__document_symbols')
+    expect(vi.mocked(internals.rpcClient.callModuleManagerSensitive).mock.calls.some(([method]) => method === 'agent_mcp')).toBe(false)
   })
 
   it('injects the current Core proof into the production builtin runtime, without caching readiness', async () => {

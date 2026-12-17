@@ -16,7 +16,7 @@ import { VoiceInbox } from './manager/voice-inbox.js'
 import { isSystemChannelHandoffParams, type SystemChannelHandoffResult } from 'crabot-shared/dist/system-channel-intake.js'
 import { channelConversationKey, channelReceiptKey, channelInputSource, type ChannelInputSource } from './manager/system-channel-source.js'
 import { isSystemAdminChatIntakeParams, isSystemAdminChatText, isSystemAdminChatTurn, type SystemAdminChatIntakeResult, type SystemAdminChatTurn } from 'crabot-shared/dist/system-admin-chat-intake.js'
-import { getProcessRpcPeer, type AgentBuiltinFileResult, type AgentMcpCallStatusResult, type VoiceTurnAuthorizedPayload, type VoiceTurnResult } from 'crabot-shared'
+import { getProcessRpcPeer, type AgentBuiltinFileRequest, type AgentBuiltinFileResult, type AgentMcpCallStatusResult, type VoiceTurnAuthorizedPayload, type VoiceTurnResult } from 'crabot-shared'
 import { retireLegacyWorkerComputerUse } from './agent/computer-use-legacy.js'
 import { ComputerUseOwner, isStandardComputerUse } from './agent/computer-use-owner.js'
 import { executionObservation, requestObservation, persistObservation, observationFile, readObservation } from './permissions/execution-observation.js'
@@ -1608,6 +1608,7 @@ export class UnifiedAgent extends ModuleBase {
       isRequestRetired: request => this.workspaceRetirements().request(request.manager_key, request.request_id, request.source_sha256),
       assertExecutionAdmission: () => this.assertRuntimeExecutionAdmission(),
       personalTasks: this.personalTasks,
+      managedFileRpc: requiresManagedWork() ? request => this.callManagedFile(request) : undefined,
       assertExecutionProtectionReady: () => this.assertRuntimeExecutionProtection(),
       isClosing: () => this.runtimeClosing,
       describeExecutionTools: (impl, principal) => {
@@ -1717,6 +1718,13 @@ export class UnifiedAgent extends ModuleBase {
       )
     }
     return { sdkEnv: this.buildSdkEnv(connInfo), configGeneration }
+  }
+
+  private callManagedFile(request: AgentBuiltinFileRequest): Promise<AgentBuiltinFileResult> {
+    return this.rpcClient.callModuleManagerSensitive('agent_builtin_file', request, this.config.moduleId, {
+      authorizationBearer: ConfigLoader.getRuntimeBearer(),
+      timeoutMs: request.operation === 'read' ? 5000 : request.operation === 'start' ? 15000 : 95000,
+    }) as Promise<AgentBuiltinFileResult>
   }
 
   private buildBuiltinWorkerRuntime(ctx: BuiltinRuntimeContext): SpawnSpec['builtin'] {
@@ -2020,7 +2028,7 @@ export class UnifiedAgent extends ModuleBase {
           { workingDirectory: workspaceRoot, resolvedPermissions: principalPerms ?? undefined, senderIsMaster: false })
         return result.action === 'continue' ? { allowed: true } : { allowed: false, reason: result.message ?? 'CLI permission denied' }
       }
-      if (managedFiles && file) {
+      if (managedFiles && (file || tool === workspaceGitTool)) {
         const incarnationId = ctx.incarnation_id ?? ctx.workspace_git?.incarnation_id
         actual = {
           ...tool,
@@ -2031,10 +2039,7 @@ export class UnifiedAgent extends ModuleBase {
               worker_id: ctx.worker_id,
               ...(/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(incarnationId ?? '') ? { incarnation_id: incarnationId } : {}),
               authorize: async () => (!context.authorizeManagedFileCall || await context.authorizeManagedFileCall()) && (await check(input)).allowed,
-              rpc: request => this.rpcClient.callModuleManagerSensitive('agent_builtin_file', request, this.config.moduleId, {
-                authorizationBearer: ConfigLoader.getRuntimeBearer(),
-                timeoutMs: request.operation === 'read' ? 5000 : request.operation === 'start' ? 15000 : 95000,
-              }) as Promise<AgentBuiltinFileResult>,
+              rpc: request => this.callManagedFile(request),
             },
           }),
         }

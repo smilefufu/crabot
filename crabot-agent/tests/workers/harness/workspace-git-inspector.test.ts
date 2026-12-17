@@ -11,6 +11,7 @@ vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>()
   return { ...actual, execFile: vi.fn(actual.execFile) }
 })
+
 const realExecFile = (await vi.importActual<typeof import('node:child_process')>('node:child_process')).execFile
 const exec = promisify(realExecFile)
 const inspector = new WorkspaceGitInspector()
@@ -280,5 +281,40 @@ describe('WorkspaceGitInspector real Git', () => {
     expect(await inspector.inspect(workspace, baseline)).toMatchObject({
       comparison: 'unavailable', comparison_reason: 'inspection_failed', current: { state: { status: 'repository' } },
     })
+  })
+})
+
+describe('task-only Git observation', () => {
+  it('checks files and new commits in one read-only inspection without changing the index', async () => {
+    await init()
+    const head = await commit()
+    const second = await commit('b.txt', 'version 2')
+    await fs.writeFile(path.join(workspace, 'a.txt'), 'dirty')
+    const index = path.join(workspace, '.git/index')
+    const before = await fs.readFile(index)
+    const result = await inspector.inspectTask(workspace, { head })
+    expect(result.current.state).toMatchObject({ status: 'repository', head: second, dirty: true, changes: [{ path: 'a.txt' }] })
+    expect(result.commits).toEqual([second])
+    expect(result.comparison).toBe('advanced')
+    expect(result.baseline).toBeUndefined()
+    expect(await fs.readFile(index)).toEqual(before)
+  })
+
+  it('does not widen scope to a parent or follow a replaced Git directory', async () => {
+    expect((await inspector.inspectTask(workspace, {})).current.state.status).toBe('error')
+    await init()
+    const nested = path.join(workspace, 'nested')
+    await fs.mkdir(nested)
+    expect((await inspector.inspectTask(nested, {})).current.state.status).toBe('error')
+    await fs.symlink(path.join(workspace, '.git'), path.join(nested, '.git'), 'junction')
+    expect((await inspector.inspectTask(nested, {})).current.state.status).toBe('error')
+  })
+
+  it('refuses an executable filter before the status scan', async () => {
+    await init()
+    await commit()
+    await git('config', 'filter.custom.clean', 'exit 1')
+    const result = await inspector.inspectTask(workspace, {})
+    expect(result.current.state).toMatchObject({ status: 'error', reason_code: 'unsafe_repository' })
   })
 })

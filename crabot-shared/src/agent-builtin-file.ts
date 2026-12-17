@@ -53,9 +53,10 @@ export function parseAgentBuiltinFileRequest(input: unknown): AgentBuiltinFileRe
         || typeof value.input_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(value.input_sha256)
         || !integer(value.stdin_bytes, 1, BUILTIN_FILE_INPUT_BYTES)
         || !isExecutionTaskWorkspaceBinding(value.task_workspace)) return invalid()
+      const session = uuid(incarnation_id) ? { incarnation_id } : {}
       return { operation: 'prepare', attempt_id, input_sha256: value.input_sha256,
         stdin_bytes: value.stdin_bytes, task_workspace: { ...value.task_workspace },
-        ...(git ? { inspection: 'workspace_git' } : uuid(incarnation_id) ? { incarnation_id } : {}) }
+        ...(git ? { inspection: 'workspace_git' } : session) }
     }
     case 'start': {
       const input_json = value.input_json

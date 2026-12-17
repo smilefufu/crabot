@@ -4,6 +4,8 @@ import path from 'node:path'
 import { tmpdir } from 'node:os'
 import { promisify } from 'node:util'
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
+import type { ManagedFileToolAccess } from '../../../src/engine/managed-file-tool.js'
+import * as workspaces from '../../../src/engine/execution-task-workspace.js'
 import { WorkerHarness } from '../../../src/workers/harness/harness.js'
 import { LedgerStore } from '../../../src/workers/harness/ledger-store.js'
 import { WorkspaceManager } from '../../../src/workers/harness/workspace-manager.js'
@@ -30,7 +32,7 @@ async function git(...args: string[]): Promise<string> {
     GIT_COMMITTER_NAME: 'Harness Test', GIT_COMMITTER_EMAIL: 'test@example.invalid' } })).stdout.trim()
 }
 
-function makeHarness(impl: WorkerImplId = 'builtin'): WorkerHarness {
+function makeHarness(impl: WorkerImplId = 'builtin', managedFileRpc?: ManagedFileToolAccess['rpc']): WorkerHarness {
   adapter = {
     implId: impl,
     provision: vi.fn(async () => { await fs.writeFile(path.join(workspace, 'provision.tmp'), 'generated') }),
@@ -47,7 +49,7 @@ function makeHarness(impl: WorkerImplId = 'builtin'): WorkerHarness {
     readTrace: vi.fn(async () => ({ events: [], nextCursor: { offset: 0 } })),
     capabilities: () => ({ fork: true, revive: true, goalMode: false, subagent: false, structuredTrace: true }),
   } as unknown as WorkerAdapter
-  return new WorkerHarness({ adapters: new Map([[impl, adapter]]), defaultImpl: impl, ledger,
+  return new WorkerHarness({ managedFileRpc, adapters: new Map([[impl, adapter]]), defaultImpl: impl, ledger,
     workspaces: new WorkspaceManager(path.join(root, 'workspaces'), path.join(root, 'data')), workersDir: path.join(root, 'workers'),
     now: () => new Date().toISOString(), onOperationNotification: async (_key, event) => { events.push(event) },
   })
@@ -74,6 +76,45 @@ beforeEach(async () => {
 afterEach(async () => { vi.restoreAllMocks(); await fs.rm(root, { recursive: true, force: true }) })
 
 describe('Harness workspace Git contract', () => {
+  it('uses only the bound read-only channel for baseline and Manager refresh, including revocation before return', async () => {
+    const host = vi.spyOn(WorkspaceGitInspector.prototype, 'inspect')
+    vi.spyOn(workspaces, 'bindExecutionTaskWorkspace').mockImplementation(async (cwd, worker_id) => {
+      expect(cwd).toBe(workspace)
+      return { layout: 'default_task', worker_id: worker_id!, device: '1', inode: '9' }
+    })
+    const inputs: unknown[] = []
+    const bound: string[] = []
+    const head = '1'.repeat(40)
+    const state = { status: 'repository', repository_root: '/workspace', scope: 'repository', linked_worktree: false,
+      workspace_ignored: false, branch: 'main', dirty: false, head, change_count: 0, unmerged_count: 0,
+      changes: [], changes_truncated: false }
+    harness = makeHarness('builtin', async req => {
+      if (req.operation === 'prepare') {
+        expect(req.inspection).toBe('workspace_git')
+        bound.push(req.task_workspace.worker_id)
+        return { prepared: true }
+      }
+      if (req.operation === 'start') { inputs.push(JSON.parse(req.input_json)); return { started: true } }
+      if (req.operation === 'cancel') return { stopped: true }
+      const answer = Buffer.from(JSON.stringify({ current: { workspace_root: '/workspace', captured_at: new Date().toISOString(), state },
+        comparison: inputs.length > 1 ? 'same_head' : 'unavailable', commits: [], commits_truncated: false }) + '\n')
+      return { output: { outcome: 'exited', exit_code: 0, cleanup: 'complete', data_base64: answer.toString('base64'), next_offset: answer.length } }
+    })
+    const worker = await spawn()
+    const id = worker.worker_id
+    expect(worker.incarnations[0].workspace_git?.state).toMatchObject({ status: 'repository', head })
+    expect((await harness.inspectWorkspaceGit(id, async root => root)).git.comparison).toBe('same_head')
+    const denied = await harness.inspectWorkspaceGit(id, async root => {
+      if (inputs.length === 3) throw new Error('revoked')
+      return root
+    })
+    expect(denied.git.current.state.status).toBe('error')
+    expect(denied.git.baseline).toBeUndefined()
+    expect(inputs).toEqual([{}, { head }, { head }])
+    expect(bound).toEqual([id, id, id])
+    expect(host).not.toHaveBeenCalled()
+  })
+
   it.each(['builtin', 'claude-code', 'codex'] as const)('captures %s baseline before links/provision, keeps it after refresh and delivers one turn summary', async (impl) => {
     harness = makeHarness(impl)
     await git('init', '-b', 'main')

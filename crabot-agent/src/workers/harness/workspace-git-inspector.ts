@@ -65,17 +65,26 @@ class GitInspection {
   current?: WorkspaceGitObservation
 
   constructor(readonly workspace: string, readonly requestedWorkspace: string,
-    readonly abort: AbortController, readonly deadline: number) {}
+    readonly abort: AbortController, readonly deadline: number, readonly task?: { head?: string | null }) {}
 
   async run(cwd: string, args: string[], allowed = [0]): Promise<{ text: string; code: number }> {
     if (this.abort.signal.aborted || Date.now() >= this.deadline) throw new InspectionError('inspection_timeout')
     if (this.outputBytes >= OUTPUT_LIMIT) throw new InspectionError('output_limit')
-    try { assertHostExecutionAllowed() } catch { throw new InspectionError('access_denied') }
-    const env = Object.fromEntries(Object.entries(buildChildEnv()).filter(([key]) => !key.startsWith('GIT_')))
+    const image = this.task && this.workspace === '/workspace' && cwd === this.workspace
+      && require.main?.filename === '/opt/crabot-runtime/crabot-agent/dist/workers/harness/workspace-git-helper.js'
+    if (!image) {
+      try { assertHostExecutionAllowed() } catch { throw new InspectionError('access_denied') }
+    }
+    const taskPath = image ? '/opt/crabot-runtime/bin:/usr/bin:/bin' : process.env.PATH
+    const env = this.task
+      ? { PATH: taskPath, GIT_CONFIG_NOSYSTEM: '1',
+          GIT_CONFIG_GLOBAL: '/dev/null', GIT_ATTR_NOSYSTEM: '1', GIT_DIR: path.join(cwd, '.git'), GIT_WORK_TREE: cwd }
+      : Object.fromEntries(Object.entries(buildChildEnv()).filter(([key]) => !key.startsWith('GIT_')))
     Object.assign(env, { LC_ALL: 'C', LANG: 'C', GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1' })
     return new Promise((resolve, reject) => {
       let exceeded = false
-      const child = execFile('git', [
+      const child = execFile(image ? '/opt/crabot-runtime/bin/git' : 'git', [
+        ...(this.task ? ['-c', 'core.hooksPath=/dev/null', '-c', 'credential.helper='] : []),
         '--no-optional-locks', '--no-replace-objects', ...(args[0] === 'status' ? ['--literal-pathspecs'] : []),
         '-c', 'core.fsmonitor=false', '-c', 'status.relativePaths=false',
         '-c', 'protocol.allow=never', '-C', cwd, ...args,
@@ -102,12 +111,28 @@ class GitInspection {
     })
   }
 
+  private async checkTaskMetadata(): Promise<void> {
+    const meta = path.join(this.workspace, '.git')
+    if (!(await fs.lstat(meta)).isDirectory()) throw new InspectionError('unsafe_repository')
+    for (const name of ['commondir', 'objects/info/alternates', 'objects/info/http-alternates']) {
+      const entry = await fs.lstat(path.join(meta, name)).catch(error => {
+        if (error.code !== 'ENOENT') throw error
+      })
+      if (entry) throw new InspectionError('unsafe_repository')
+    }
+    const keys = await this.run(this.workspace, ['config', '--local', '--no-includes', '--name-only', '--null', '--list'])
+    if (keys.text.split('\0').some(key => /^(?:filter\.|include(?:if)?\.|core\.worktree$|extensions\.worktreeconfig$)/i.test(key))) {
+      throw new InspectionError('unsafe_repository')
+    }
+  }
+
   async identity(): Promise<RepositoryIdentity | undefined> {
+    if (this.task) await this.checkTaskMetadata()
     let root: string
     try {
       root = (await this.run(this.workspace, ['rev-parse', '--show-toplevel'])).text.replace(/\n$/, '')
     } catch (error) {
-      if (!(error instanceof GitCommandError) || !/^fatal: not a git repository \(or any /m.test(error.stderr)) throw error
+      if (this.task || !(error instanceof GitCommandError) || !/^fatal: not a git repository \(or any /m.test(error.stderr)) throw error
       // Git ignores malformed .git directories during discovery. Do not call those a new project.
       for (let dir = this.workspace; ; dir = path.dirname(dir)) {
         try {
@@ -123,6 +148,9 @@ class GitInspection {
     root = await fs.realpath(root)
     const gitDir = await fs.realpath((await this.run(this.workspace, ['rev-parse', '--absolute-git-dir'])).text.replace(/\n$/, ''))
     const commonDir = await fs.realpath((await this.run(this.workspace, ['rev-parse', '--path-format=absolute', '--git-common-dir'])).text.replace(/\n$/, ''))
+    if (this.task && (root !== this.workspace || gitDir !== path.join(root, '.git') || commonDir !== gitDir)) {
+      throw new InspectionError('unsafe_repository')
+    }
     const branchRef = await this.run(this.workspace, ['symbolic-ref', '--quiet', 'HEAD'], [0, 1])
     const ref = branchRef.code === 0 ? branchRef.text.replace(/\n$/, '') : null
     const headResult = await this.run(this.workspace, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], [0, 1])
@@ -151,7 +179,7 @@ class GitInspection {
     await this.assertUnchanged(before)
     this.current = { captured_at: new Date().toISOString(), workspace_root: this.workspace, state }
     const result = await this.compare(baseline)
-    if (before && baseline?.state.status === 'repository') await this.assertUnchanged(before)
+    if (before && (baseline?.state.status === 'repository' || this.task?.head !== undefined)) await this.assertUnchanged(before)
     return result
   }
 
@@ -164,6 +192,9 @@ class GitInspection {
   private async compare(baseline?: WorkspaceGitObservation): Promise<WorkspaceGitCheck> {
     const current = this.current!
     const state = current.state
+    if (this.task?.head !== undefined && state.status === 'repository') {
+      return this.history(state, this.task.head, { current, comparison: 'same_head', commits: [], commits_truncated: false })
+    }
     if (!baseline) return unavailable(current, baseline, 'baseline_missing')
     if (baseline.state.status === 'error') return unavailable(current, baseline, 'baseline_failed')
     const result: WorkspaceGitCheck = { current, baseline, comparison: 'same_head', commits: [], commits_truncated: false }
@@ -175,7 +206,11 @@ class GitInspection {
       || baseline.state.linked_worktree !== state.linked_worktree || baseline.state.scope !== state.scope) {
       return { ...result, comparison: 'repository_changed' }
     }
-    const oldHead = baseline.state.head
+    return this.history(state, baseline.state.head, result)
+  }
+
+  private async history(state: RepositoryState, oldHead: string | null, result: WorkspaceGitCheck): Promise<WorkspaceGitCheck> {
+    const { current, baseline } = result
     if (oldHead === state.head) return result
     if (oldHead) await this.run(state.repository_root, ['cat-file', '-e', `${oldHead}^{commit}`])
     if (!state.head) return { ...result, comparison: 'history_changed' }
@@ -262,7 +297,15 @@ export class WorkspaceGitInspector {
     }
   }
 
-  async inspect(workspaceRoot: string, baseline?: WorkspaceGitObservation): Promise<WorkspaceGitCheck> {
+  inspect(workspaceRoot: string, baseline?: WorkspaceGitObservation): Promise<WorkspaceGitCheck> {
+    return this.check(workspaceRoot, baseline)
+  }
+
+  inspectTask(workspaceRoot: string, original: { head?: string | null }): Promise<WorkspaceGitCheck> {
+    return this.check(workspaceRoot, undefined, original)
+  }
+
+  private async check(workspaceRoot: string, baseline?: WorkspaceGitObservation, task?: { head?: string | null }): Promise<WorkspaceGitCheck> {
     let operation: GitInspection | undefined
     let timer: ReturnType<typeof setTimeout> | undefined
     const abort = new AbortController()
@@ -280,7 +323,7 @@ export class WorkspaceGitInspector {
           if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new InspectionError('workspace_unavailable')
           throw error
         }
-        operation = new GitInspection(workspace, workspaceRoot, abort, deadline)
+        operation = new GitInspection(workspace, workspaceRoot, abort, deadline, task)
         return operation.check(baseline)
       })()])
     } catch (error) {

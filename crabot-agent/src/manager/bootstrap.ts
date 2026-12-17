@@ -279,6 +279,7 @@ export interface BootstrapDeps {
   /** Reject new worker incarnations while runtime config is stale. */
   readonly assertExecutionAdmission?: () => void
   readonly personalTasks?: HarnessDeps['personalTasks']
+  readonly managedFileRpc?: HarnessDeps['managedFileRpc']
   readonly assertExecutionProtectionReady?: () => Promise<void>
   readonly assertExecutionPolicy?: import('../workers/harness/harness.js').HarnessDeps['assertExecutionPolicy']
   /** Worker event routing must close before adapter disposal begins. */
@@ -641,6 +642,7 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
     builtinSpawnDefaults: resolveBuiltinRuntime,
     assertExecutionAdmission: deps.assertExecutionAdmission,
     personalTasks: deps.personalTasks,
+    managedFileRpc: deps.managedFileRpc,
     assertExecutionProtectionReady: deps.assertExecutionProtectionReady,
     assertMaintenanceAdmission: () => assertWorkspaceExecutionAllowed(deps.dataRoot),
     assertExecutionPolicy: deps.assertExecutionPolicy,

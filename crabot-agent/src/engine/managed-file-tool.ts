@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { BUILTIN_FILE_INPUT_BYTES, BUILTIN_FILE_OUTPUT_BYTES, decodeAgentMcpBytes,
+import { BUILTIN_FILE_INPUT_BYTES, BUILTIN_FILE_OUTPUT_BYTES, WORKSPACE_GIT_OUTPUT_BYTES, decodeAgentMcpBytes,
   type AgentBuiltinFileRequest, type AgentBuiltinFileResult } from 'crabot-shared'
 import { bindExecutionTaskWorkspace } from './execution-task-workspace.js'
 import { sleep } from './retry-utils.js'
@@ -37,6 +37,17 @@ export async function executeManagedFileTool(original: LocalHostRequest, access:
       ...(original.operation === 'grep' ? { calling_cwd: '/workspace' } : {}) },
     context: { ...original.context, cwd: '/workspace', display_cwd: cwd },
   }) + '\n'
+  return dispatchFileRequest(cwd, input_json, access, signal)
+}
+
+export async function executeManagedGitCheck(cwd: string, original: { head?: string | null },
+  access: ManagedFileToolAccess, signal?: AbortSignal): Promise<Completion> {
+  return dispatchFileRequest(cwd, JSON.stringify(original) + '\n', access, signal, 'workspace_git')
+}
+
+async function dispatchFileRequest(cwd: string, input_json: string, access: ManagedFileToolAccess,
+  signal?: AbortSignal, inspection?: 'workspace_git'): Promise<Completion> {
+  const limit = inspection ? WORKSPACE_GIT_OUTPUT_BYTES : BUILTIN_FILE_OUTPUT_BYTES
   const size = Buffer.byteLength(input_json)
   if (size > BUILTIN_FILE_INPUT_BYTES) return { error: '本次文件工具请求超过 64 KiB，请缩小本次读取或写入范围。' }
   let binding: Awaited<ReturnType<typeof bindExecutionTaskWorkspace>>
@@ -46,13 +57,14 @@ export async function executeManagedFileTool(original: LocalHostRequest, access:
 
   const attempt_id = randomUUID()
   const rpc = access.rpc
+  const incarnation = access.incarnation_id ? { incarnation_id: access.incarnation_id } : {}
   let dispatched = false
   let closing: Promise<AgentBuiltinFileResult | undefined> | undefined
   const stop = () => closing ??= rpc({ operation: 'cancel', attempt_id }).catch(() => undefined)
   const onAbort = () => { void stop() }
   try {
     const preparing = rpc({ operation: 'prepare', attempt_id, task_workspace: binding, stdin_bytes: size,
-      ...(access.incarnation_id ? { incarnation_id: access.incarnation_id } : {}),
+      ...(inspection ? { inspection } : incarnation),
       input_sha256: createHash('sha256').update(input_json).digest('hex') })
     signal?.addEventListener('abort', onAbort, { once: true })
     if (signal?.aborted) onAbort()
@@ -81,7 +93,7 @@ export async function executeManagedFileTool(original: LocalHostRequest, access:
       if (!('output' in result) || !result.output) throw new Error('OUTCOME_UNKNOWN')
       const output = result.output
       const bytes = decodeAgentMcpBytes(output.data_base64)
-      if (output.next_offset !== offset + bytes.length || output.next_offset > BUILTIN_FILE_OUTPUT_BYTES
+      if (output.next_offset !== offset + bytes.length || output.next_offset > limit
         || !['running', 'exited', 'outcome_unknown'].includes(output.outcome)
         || !['pending', 'complete', 'unknown', 'retained'].includes(output.cleanup)
         || output.cleanup === 'retained' && (output.outcome !== 'exited' || output.exit_code !== 0)) throw new Error('OUTCOME_UNKNOWN')
@@ -89,6 +101,11 @@ export async function executeManagedFileTool(original: LocalHostRequest, access:
       if (bytes.length) chunks.push(bytes)
       if (output.outcome !== 'running' && output.cleanup !== 'pending') {
         if (output.outcome === 'exited' && output.exit_code === 0) {
+          if (inspection) {
+            const after = await bindExecutionTaskWorkspace(cwd, access.worker_id).catch(() => null)
+            if (!isDeepStrictEqual(after, binding) || !await access.authorize().catch(() => false)
+              || signal?.aborted || output.cleanup === 'retained') return pending
+          }
           return { stdout: Buffer.concat(chunks, offset).toString('utf8'), cleanupUnknown: output.cleanup === 'unknown' }
         }
         return pending
