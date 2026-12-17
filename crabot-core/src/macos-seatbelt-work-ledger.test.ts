@@ -52,20 +52,25 @@ function interruptHeader(f: ReturnType<typeof fixture>, interrupt: (file: string
   const { commitment_id } = f.initial.commit(reservation.commitment)
   const rows = JSON.parse(fs.readFileSync(path.join(f.directory, 'native-work-bindings.json'), 'utf8'))
   const file = path.join(f.directory, rows.at(-1).domain_id + '.receipt')
-  let closed: number | undefined
+  let headerFd: number | undefined, closed = false
+  const close = fs.closeSync
+  const closing = vi.spyOn(fs, 'closeSync').mockImplementation(fd => {
+    close(fd)
+    // Another worker can reuse the descriptor immediately after close.
+    if (fd === headerFd) closed = true
+  })
   const write = fs.writeFileSync
   const interrupted = vi.spyOn(fs, 'writeFileSync').mockImplementation((target, bytes, ...args) => {
     if (typeof target === 'number' && typeof bytes === 'string' && /^[a-f0-9]{64}\n$/.test(bytes)) {
-      closed = target
+      headerFd = target
       interrupt(file, target, bytes)
       throw Error('receipt ENOSPC')
     }
     write(target, bytes, ...args)
   })
   try { expect(() => f.initial.createReceipt(commitment_id)).toThrow('receipt ENOSPC') }
-  finally { interrupted.mockRestore() }
-  expect(closed).toBeTypeOf('number')
-  expect(() => fs.fstatSync(closed!)).toThrow()
+  finally { interrupted.mockRestore(); closing.mockRestore() }
+  expect(closed).toBe(true)
   return { file, commitment_id }
 }
 
