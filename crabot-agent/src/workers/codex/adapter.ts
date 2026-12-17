@@ -1,6 +1,7 @@
 import { currentWorkerLaunch } from '../harness/personal-worker-presence.js'
 import { workspaceHistoryFor, nativeHistorySource, readNativeHistoryText, nativeHistoryDirectory, nativeHistorySourcePath, type OriginalNativeHistoryReader, type WorkspaceHistoryReader } from '../relocated-native-history.js'
 import { RuntimeRpcError, type WorkspaceRelocationIncarnation } from 'crabot-shared'
+import { CODEX_ADMIN_PROVIDER_KEY_ENV } from 'crabot-shared/dist/agent-worker-terminal.js'
 import type { ManagedCodexObservation } from 'crabot-shared/dist/managed-codex-session.js'
 import { captureMetadataNativeProcesses } from '../cold-native-processes.js'
 import { assertCodexProjectConfiguration } from '../provision/codex-project-config.js'
@@ -111,13 +112,25 @@ const INTERACTION_PROBE_DELAYS_MS = [100, 200, 400, 800, 1600] as const
 // Codex history/revert UI instead of interrupting the active turn.
 const INTERRUPT_PROBE_DELAYS_MS = [300, 600, 1200, 2400] as const
 
+// Codex 0.149.1 persists the original environment in its shell snapshot. Disable that
+// snapshot and clear only model/desktop credentials; the Crabot CLI needs its task token.
+const PERSONAL_SHELL_KEYS = [CODEX_ADMIN_PROVIDER_KEY_ENV, 'CRABOT_COMPUTER_USE_TOKEN', 'CRABOT_COMPUTER_USE_ENDPOINT']
+const PERSONAL_NOTIFY_KEYS = [...PERSONAL_SHELL_KEYS, 'CRABOT_TOKEN']
+
+function personalShellArgs(direct: boolean): string[] {
+  const settings = ['features.shell_snapshot=false', ...PERSONAL_SHELL_KEYS.map(key => 'shell_environment_policy.set.' + key + '=""')]
+  return settings.flatMap(setting => ['-c', direct ? setting : shQuote(setting)])
+}
+
 // --approve-for-me selects the vendor sandbox. Personal installations leave
 // network access to that policy instead of granting it on every invocation.
 function interactiveCodexCommand(binary: { cmd: string; raw?: string }, env: Record<string, string>, resume?: string) {
   const args = ['--approve-for-me']
+  const direct = privateWorkerStart(env)
   if (!installedPersonalExecutionPlatform()) args.push('-c', 'sandbox_workspace_write.network_access=true')
+  else args.push(...personalShellArgs(direct))
   args.push('--dangerously-bypass-hook-trust')
-  if (privateWorkerStart(env)) {
+  if (direct) {
     if (!binary.raw) throw new WorkerImplUnavailableError('未核实 Codex 原程序。')
     return { argv: [binary.raw, ...args, ...(resume !== undefined ? ['resume', resume] : [])] }
   }
@@ -170,7 +183,10 @@ function stripUntrustedCodexHookSources(config: Record<string, unknown>): void {
 function generatedCodexNotify(channel: CliEventChannel): string[] {
   const bash = resolveBashPath()
   if (!bash) throw new Error(BASH_NOT_FOUND_MESSAGE)
-  return [bash, '-c', `(${channel.hookCommand('stop')}) </dev/null`]
+  const prefix = installedPersonalExecutionPlatform()
+    ? ['/usr/bin/env', ...PERSONAL_NOTIFY_KEYS.flatMap(key => ['-u', key]), 'PATH=/usr/bin:/bin']
+    : []
+  return [...prefix, bash, '-c', `(${channel.hookCommand('stop')}) </dev/null`]
 }
 
 function generatedCodexPermissionRequestHooks(command: string): Record<string, unknown> {
@@ -1886,8 +1902,9 @@ export class CodexWorkerAdapter implements WorkerAdapter {
       }
       await assertCodexProjectConfiguration(workspace, runtime.codexHome, opts.connection_env)
       await currentWorkerLaunch()?.dispatch()
+      const shellArgs = personalWorkspace ? personalShellArgs(false) : []
       client = new CodexAppServerClient({
-        command: `${resolvedBin.cmd} app-server --stdio`,
+        command: [resolvedBin.cmd, ...shellArgs, 'app-server', '--stdio'].join(' '),
         cwd: prevRuntime.workspaceRoot,
         env,
       })

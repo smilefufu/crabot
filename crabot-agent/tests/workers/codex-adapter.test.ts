@@ -20,6 +20,20 @@ import {
 } from '../../src/workers/capability-policy.js'
 import type { IncarnationHandle, SpawnSpec, StateChangeReport, WorkerContractState } from '../../src/workers/types.js'
 
+const personalShellKeys = ['CRABOT_WORKER_ADMIN_PROVIDER_KEY', 'CRABOT_COMPUTER_USE_TOKEN', 'CRABOT_COMPUTER_USE_ENDPOINT']
+
+function expectPrivateShell(args: string[]) {
+  const snapshot = args.indexOf('features.shell_snapshot=false')
+  expect(snapshot).toBeGreaterThan(0)
+  expect(args[snapshot - 1]).toBe('-c')
+  for (const key of personalShellKeys) {
+    const index = args.indexOf('shell_environment_policy.set.' + key + '=""')
+    expect(index).toBeGreaterThan(0)
+    expect(args[index - 1]).toBe('-c')
+  }
+  expect(args.some(arg => arg.includes('set.CRABOT_TOKEN'))).toBe(false)
+}
+
 function detectTmux(): boolean {
   const socket = `crabot-vitest-${process.pid}`
   try {
@@ -1023,6 +1037,28 @@ describe.skipIf(!tmuxAvailable)('CodexWorkerAdapter (tmux + mock CLI)', () => {
     15000,
   )
 
+  it('personal Codex notify writes the original event without passing credentials to the handler', async () => {
+    const selected = vi.spyOn(protection, 'installedPersonalExecutionPlatform').mockReturnValue('darwin')
+    const runtime = await fs.realpath(await fs.mkdtemp(path.join(dataDir, 'private-runtime-')))
+    const workspace = { root: workspaceRoot, workspace_id: 'default', runtime_root: runtime }
+    const adapter = new CodexWorkerAdapter({ dataDir, tmux, codexHomeSource: path.join(dataDir, 'fixture-home') })
+    try {
+      await adapter.provision(workspace, { skills: [], mcp_servers: [] })
+      const config = parseToml(await fs.readFile(path.join(runtime, '.codex/config.toml'), 'utf8'))
+      const [program, ...args] = config.notify as string[]
+      const file = path.join(runtime, 'redirected.jsonl')
+      const env = { HOME: dataDir, PATH: '/usr/bin:/bin', CRABOT_CLI_EVENTS_FILE: file,
+        ...Object.fromEntries([...personalShellKeys, 'CRABOT_TOKEN'].map(key => [key, randomUUID()])) }
+      execFileSync(program, args, { env, cwd: workspaceRoot, stdio: 'pipe' })
+      expect(JSON.parse(await fs.readFile(file, 'utf8'))).toMatchObject({ kind: 'stop', raw: null })
+      const probe = [...personalShellKeys, 'CRABOT_TOKEN'].map(key => 'test -z "$' + key + '"').join(' && ')
+      execFileSync(program, [...args.slice(0, -1), probe], { env, cwd: workspaceRoot, stdio: 'pipe' })
+    } finally {
+      await adapter.dispose()
+      selected.mockRestore()
+    }
+  })
+
   it('personal spawn and resume use native approval without opening workspace network', async () => {
     const selected = vi.spyOn(protection, 'installedPersonalExecutionPlatform').mockReturnValue('darwin')
     const argvFile = path.join(dataDir, 'personal-argv.jsonl')
@@ -1046,6 +1082,7 @@ describe.skipIf(!tmuxAvailable)('CodexWorkerAdapter (tmux + mock CLI)', () => {
       expect(commands[1].slice(-2)).toEqual(['resume', session])
       for (const args of commands) {
         expect(args[0]).toBe('--approve-for-me')
+        expectPrivateShell(args)
         expect(args).not.toContain('sandbox_workspace_write.network_access=true')
         expect(args).not.toContain('--dangerously-bypass-approvals-and-sandbox')
         expect(args).not.toContain('--sandbox')
@@ -1786,7 +1823,8 @@ describe('CodexWorkerAdapter.fork — app-server', () => {
   ] as const)('personal fork checks native policy %s and original cwd %s before sending input', async (policy, sameCwd, allowed) => {
     const selected = vi.spyOn(protection, 'installedPersonalExecutionPlatform').mockReturnValue('darwin')
     const requestFile = path.join(dataDir, 'personal-fork-requests.jsonl'), pidsFile = path.join(dataDir, 'personal-fork-pids')
-    const args = `FAKE_FORK_SANDBOX=${policy} FAKE_FORK_CWD=${shQuote(sameCwd ? await fs.realpath(workspaceRoot) : dataDir)} FAKE_REQUEST_FILE=${shQuote(requestFile)} FAKE_PID_FILE=${shQuote(pidsFile)}`
+    const context = path.join(dataDir, 'fork-args.json')
+    const args = `FAKE_QUERY_CONTEXT_FILE=${shQuote(context)} FAKE_FORK_SANDBOX=${policy} FAKE_FORK_CWD=${shQuote(sameCwd ? await fs.realpath(workspaceRoot) : dataDir)} FAKE_REQUEST_FILE=${shQuote(requestFile)} FAKE_PID_FILE=${shQuote(pidsFile)}`
     const adapter = new CodexWorkerAdapter({ dataDir, codexHomeSource: codexHome, tmux: new NoopTmux(), codexBin: appServerBin('happy', args) })
     try {
       await adapter.detect()
@@ -1806,6 +1844,7 @@ describe('CodexWorkerAdapter.fork — app-server', () => {
         expect(pids).toHaveLength(1)
         expect(require('../../../scripts/lib/process-identity.cjs').isProcessExited(pids[0])).toBe(true)
       }
+      expectPrivateShell(JSON.parse(await fs.readFile(context, 'utf8')).args)
       const requests = (await fs.readFile(requestFile, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
       expect(requests.map(r => r.method)).toEqual(allowed ? ['thread/fork', 'turn/start'] : ['thread/fork'])
       expect(requests[0].params).toEqual({ threadId: parentSessionId, ephemeral: true, excludeTurns: true })
