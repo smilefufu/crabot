@@ -57,8 +57,8 @@ function TaskApproval({ workerId, incarnationId, taskTitle, updatedAt }: Props) 
     try {
       const protection = await managedCodexApprovalService.protection(controller.signal)
       if (controller.signal.aborted) return
-      if (protection.deployment_mode === 'user') { setView({ phase: 'hidden' }); return }
-      if (protection.deployment_mode !== 'system' || protection.state !== 'ready') {
+      if (protection.deployment_mode !== 'system') { setView({ phase: 'hidden' }); return }
+      if (protection.state !== 'ready') {
         setView({ phase: 'unavailable', message: '沙盒保护暂未就绪。请到执行保护设置查看原因，处理后重新检查。' })
         return
       }

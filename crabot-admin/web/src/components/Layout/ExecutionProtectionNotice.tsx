@@ -44,10 +44,6 @@ export function hasErrorResponse(error: unknown, status: number, code: string): 
     && 'code' in error.body && error.body.code === code
 }
 
-class UnverifiedDeployment extends Error {
-  constructor(readonly status: ExecutionProtectionStatus) { super('Current execution protection unavailable') }
-}
-
 function CurrentExecutionProtectionNotice({ children }: { children: ReactNode }) {
   const scope = useServerScope()
   const navigate = useNavigate()
@@ -94,7 +90,6 @@ function CurrentExecutionProtectionNotice({ children }: { children: ReactNode })
     queryFn: async ({ signal }) => {
       const result = await readExecutionProtectionStatus(signal)
       if (!result) throw new Error('Invalid execution protection status')
-      if (result.deployment_mode === 'unverified') throw new UnverifiedDeployment(result)
       return result
     },
     staleTime: 5000,
@@ -105,10 +100,12 @@ function CurrentExecutionProtectionNotice({ children }: { children: ReactNode })
   const user = status?.deployment_mode === 'user' ? status.user_sandbox : undefined
   const historyDenied = restored && (!storage.isAuthenticated() || observation.error instanceof ClientError
     && (observation.error.status === 401 || observation.error.status === 403))
-  const restoredUnknown = restored && (observation.isError || status?.state === 'unknown')
+  // A Core without managed protection reports an explicit neutral status, not an outage.
+  const unmanaged = status?.deployment_mode === 'unverified'
+  const restoredUnknown = restored && (observation.isError || !unmanaged && status?.state === 'unknown')
   useEffect(() => {
-    if (restored && observation.isSuccess && status && status.state !== 'unknown') setHistoryView(undefined)
-  }, [restored, observation.isSuccess, status])
+    if (restored && observation.isSuccess && !restoredUnknown) setHistoryView(undefined)
+  }, [restored, observation.isSuccess, restoredUnknown])
 
   useEffect(() => {
     const readFailure = scope + '/status-unavailable'
@@ -120,7 +117,7 @@ function CurrentExecutionProtectionNotice({ children }: { children: ReactNode })
     } else {
       if (notified.current?.incident === readFailure && !observation.isPending) clearNotice()
       if (!status || observation.isError) return
-      if (user?.running_policy === 'disabled' || status.state === 'ready') {
+      if (unmanaged || user?.running_policy === 'disabled' || status.state === 'ready') {
         clearNotice()
         return
       }
@@ -136,14 +133,10 @@ function CurrentExecutionProtectionNotice({ children }: { children: ReactNode })
       action: { label: '查看原因', onClick: () => { if (notified.current?.incident === incident) navigate(settingsUrl) } },
     })
     notified.current = { incident, id }
-  }, [scope, status, user, observation.error, observation.isError, observation.isPending, suspended, restored, warning, clearNotice, navigate])
+  }, [scope, status, user, unmanaged, observation.error, observation.isError, observation.isPending, suspended, restored, warning, clearNotice, navigate])
 
-  let currentStatus = status
-  if (observation.isError) {
-    currentStatus = observation.error instanceof UnverifiedDeployment && !restoredUnknown ? observation.error.status : undefined
-  }
   const current = {
-    scope, status: currentStatus, error: observation.error, pending: observation.isPending, refetch: observation.refetch,
+    scope, status: observation.isError ? undefined : status, error: observation.error, pending: observation.isPending, refetch: observation.refetch,
   }
   const source = suspended || historyDenied ? { stale: false } : { user, stale: observation.isError, restoredUnknown, current }
   return <NoticeContext.Provider value={source}>

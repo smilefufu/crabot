@@ -148,10 +148,11 @@ it('does not replace an approval being reviewed or add an idle network polling t
   expect(service.answer).not.toHaveBeenCalled()
 })
 
-it('hides the system-only confirmation for user mode and provides a repair path for protection failure', async () => {
-  vi.mocked(service.protection).mockResolvedValueOnce({ ...ready, deployment_mode: 'user' } as never)
+it.each(['user', 'unverified'])('hides system-only confirmation for %s but reports a system protection failure', async mode => {
+  vi.mocked(service.protection).mockResolvedValueOnce({ ...ready, deployment_mode: mode } as never)
   const view = render(element())
   await act(async () => {})
+  expect(screen.queryByRole('alert')).toBeNull()
   expect(screen.queryByRole('region', { name: 'Codex 操作确认' })).not.toBeInTheDocument()
   expect(service.observe).not.toHaveBeenCalled()
   vi.mocked(service.protection).mockResolvedValueOnce({ ...ready, state: 'not_ready' } as never)

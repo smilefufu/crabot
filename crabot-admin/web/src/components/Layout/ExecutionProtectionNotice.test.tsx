@@ -81,7 +81,7 @@ it.each([true, false])('restores cached browser diagnostics only for a signed-in
 
 it.each([
   ['outage', new ClientError('http', 'unavailable', 503), true],
-  ['unverified', { deployment_mode: 'unverified', state: 'unknown', reason_codes: [], core_version: null, observed_at: off.observed_at }, true],
+  ['unverified', { deployment_mode: 'unverified', state: 'unknown', reason_codes: [], core_version: null, observed_at: off.observed_at }, false],
   ['unknown', { deployment_mode: 'system', state: 'unknown', reason_codes: [], core_version: null, observed_at: off.observed_at }, true],
   ['unauthorized', new ClientError('unauthorized', 'denied', 401), false],
   ['forbidden', new ClientError('forbidden', 'denied', 403), false],
@@ -160,7 +160,7 @@ it('withdraws a restored unknown warning if the browser login clears in another 
   }
 })
 
-it('keeps the last verified off warning through a lost or unverified response, clearing it on a fresh running state', async () => {
+it('retains a warning on connection loss but clears it when the current instance reports no managed policy', async () => {
   request.mockResolvedValueOnce(off)
     .mockRejectedValueOnce(new Error('connection lost'))
     .mockResolvedValueOnce({ deployment_mode: 'unverified', state: 'unknown', core_version: null, observed_at: off.observed_at, reason_codes: [] })
@@ -170,7 +170,7 @@ it('keeps the last verified off warning through a lost or unverified response, c
   await refresh()
   expect(await screen.findByText('上次核验时沙盒已关闭')).toBeVisible()
   await refresh()
-  expect(screen.getByText('上次核验时沙盒已关闭')).toBeVisible()
+  await waitFor(() => expect(screen.queryByText(/沙盒已关闭/)).toBeNull())
   await refresh()
   await waitFor(() => expect(screen.queryByText(/沙盒已关闭/)).toBeNull())
   expect(warning).not.toHaveBeenCalled()
@@ -229,6 +229,27 @@ it('notifies once for an unchanged preparation failure and opens the repair sect
   expect(screen.queryByText(/沙盒已关闭/)).toBeNull()
 })
 
+it('keeps ordinary settings usable after a system failure without prompting for a personal sandbox', async () => {
+  warning.mockReturnValue('warning-id')
+  const ordinary = { deployment_mode: 'unverified', state: 'unknown', reason_codes: [], core_version: null, observed_at: off.observed_at }
+  request.mockResolvedValue({ ...ordinary, deployment_mode: 'system', state: 'not_ready', reason_codes: ['BACKEND_UNAVAILABLE'] })
+  render(<MemoryRouter><ExecutionProtectionNoticeProvider>
+    <ExecutionProtectionNotice /><input aria-label="其它设置" /><ExecutionProtectionCard />
+  </ExecutionProtectionNoticeProvider></MemoryRouter>)
+  expect(await screen.findByText('专用沙盒服务暂不可用')).toBeVisible()
+  await waitFor(() => expect(warning).toHaveBeenCalledOnce())
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: '保留' } })
+  request.mockResolvedValue(ordinary)
+  await refresh()
+  await waitFor(() => expect(dismiss).toHaveBeenCalledWith('warning-id'))
+  expect(screen.getByRole('textbox')).toHaveValue('保留')
+  expect(screen.queryByText(/沙盒|执行保护|重新核验/)).toBeNull()
+  expect(warning).toHaveBeenCalledOnce()
+  for (const [route, , options] of request.mock.calls) {
+    expect([route, options.method ?? 'GET']).toEqual(['/execution-protection/status', 'GET'])
+  }
+})
+
 it('notifies the current system user once per observed outage and links to administrator repair instructions', async () => {
   const failure: ExecutionProtectionStatus = {
     deployment_mode: 'system', core_version: off.core_version, observed_at: off.observed_at,
@@ -274,7 +295,7 @@ it('uses the settings page status read and manual retry for the persistent warni
   })
   fireEvent.click(screen.getByRole('button', { name: '重新核验' }))
   await waitFor(() => expect(screen.queryByRole('button', { name: '重新核验' })).toBeNull())
-  expect(screen.getByText('上次核验时沙盒已关闭')).toBeVisible()
+  expect(container.querySelector('.sandbox-status')).toBeNull()
   expect(request).toHaveBeenCalledTimes(4)
 })
 
