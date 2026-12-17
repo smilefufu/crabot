@@ -143,6 +143,20 @@ it('rejects revoked work before dispatch, and does not allow a replaced generati
   expect(children.size).toBe(0)
 })
 
+it('rechecks the same current connection after publishing a dispatch and before invoking the tool', async () => {
+  const check = vi.fn().mockImplementationOnce(() => {}).mockImplementationOnce(() => { throw Error('connection changed') })
+  const invoked = vi.fn()
+  await expect(owner.run(original('a'), current, async () => {
+    const opening = currentWorkerLaunch()!
+    opening.bindConnection(check)
+    await opening.dispatch()
+    invoked()
+  })).rejects.toThrow('connection changed')
+  expect(check).toHaveBeenCalledTimes(2)
+  expect(invoked).not.toHaveBeenCalled()
+  expect((await read('a')).external_presences).toBeUndefined()
+})
+
 it('rejects stale ordinary updates and corrupted presence records without deleting the originals', async () => {
   const stale = await read('a')
   await launch('a')

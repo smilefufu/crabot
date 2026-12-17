@@ -1,4 +1,4 @@
-import type { PersonalWorkerPresences } from './personal-worker-presence.js'
+import { currentWorkerLaunch, type PersonalWorkerPresences } from './personal-worker-presence.js'
 import { isDeepStrictEqual } from 'node:util'
 import { captureWorkspaceRelocationWorkers, assertWorkspaceRelocationWorkersCurrent, type WorkspaceRelocationWorker, type WorkspaceRelocationStopJournal, type WorkspaceRelocationStopResult } from './workspace-relocation-scope.js'
 import { ExecutionAdmissions } from '../../core/execution-admissions.js'
@@ -822,11 +822,7 @@ export interface HarnessDeps {
    * P6-B §6.5：operation-time connection admission（registry gate 之后、副作用之前）。
    * 返回的 env 注入 SpawnSpec.connection_env；dispose 在 spawn 收口后调用。
    */
-  readonly admitWorkerConnection?: (impl: WorkerImplId, operationLabel?: string) => Promise<{
-    env: Record<string, string>
-    connectionRevision?: string
-    dispose(): Promise<void>
-  }>
+  readonly admitWorkerConnection?: (impl: WorkerImplId, operationLabel?: string) => Promise<import('../connections/admission.js').WorkerConnectionAdmission>
   readonly computerUseEnv?: (context: WorkerContext, execution: AgentCliExecutionRef) => Promise<Record<string, string>>
   readonly issueAgentCliCredential?: (context: {
     execution: AgentCliExecutionRef
@@ -1772,10 +1768,14 @@ export class WorkerHarness {
           await this.assertExecutionProtectionReady()
           preparedPrompt = spec.prompt
           let returnedHandle: IncarnationHandle
+          const start = () => {
+            if (owner) currentWorkerLaunch()?.bindConnection(admission?.assertCurrent)
+            return adapter.spawn(spec)
+          }
           if ((personal || owner) && frame && beforeProvision && (impl === 'codex' || impl === 'claude-code')) {
             const guard = this.deps.requestGuard?.()
             if (!guard) throw new RuntimeRpcError('FORBIDDEN', '无法核实原派工。')
-            const route = owner ? { owner, start: () => adapter.spawn(spec) } : personal!
+            const route = owner ? { owner, start } : personal!
             const session = await openPersonalExternalSpawn(route, this.personalSources, this.inputDeliveryStore, {
               spec, impl, frame, worker: initial, guard, now: this.deps.now,
               deadline: Date.parse(startedAt) + INPUT_DELIVERY_TIMEOUT_MS, originalDelivery: retry?.proof.initial?.delivery_id,
@@ -1790,7 +1790,7 @@ export class WorkerHarness {
             returnedHandle = session.handle
           } else if (owner && impl !== 'builtin') {
             returnedHandle = await owner.run({ worker_id: workerId, incarnation_id: incarnationId, impl },
-              () => this.assertWorkerExecutionPolicy(workerId, impl), () => adapter.spawn(spec))
+              () => this.assertWorkerExecutionPolicy(workerId, impl), start)
           } else if (retry && this.deps.openPersonalExternalSpawn) {
             returnedHandle = await this.deps.openPersonalExternalSpawn(spec, { impl: retry.proof.impl, ...(retry.proof.initial ? { initial: retry.proof.initial } : {}) })
           } else if (retry) throw recoveryRequired()
@@ -3310,6 +3310,7 @@ export class WorkerHarness {
           await this.assertExecutionProtectionReady()
           this.assertSynchronousInputDeadline(item.deadline_at ? Date.parse(item.deadline_at) : undefined, item.delivery_id)
         }, () => {
+          currentWorkerLaunch()?.bindConnection(admission?.assertCurrent)
           item.onDispatch?.('entered')
           return targetAdapter.spawn(spec)
         })
@@ -3914,6 +3915,7 @@ export class WorkerHarness {
         await this.recheckContinuation(worker.worker_id, mainline.impl, item)
         returnedHandle = await this.withPersonalLaunch(worker.worker_id, mainline.impl, incarnationId,
           () => this.recheckContinuation(worker.worker_id, mainline.impl, item), () => {
+            currentWorkerLaunch()?.bindConnection(admission?.assertCurrent)
             item?.onDispatch?.('entered')
             return adapter.resume(prevRef, appendWorkspaceGitObservation(text, workspaceGit), resumeOptions)
           })
@@ -4226,6 +4228,7 @@ export class WorkerHarness {
           return { restoredDurableReceipt: false, delivery: expiredBeforeSourceStop }
         }
         await this.assertWorkerExecutionPolicy(worker.worker_id, targetImpl)
+        currentWorkerLaunch()?.bindConnection(admission?.assertCurrent)
         const stop = await this.stopSourceForHandoffLocked(managerKey, worker, source)
         if (stop.status !== 'succeeded') {
           throw new Error(`WorkerHarness.handoffIncarnation: source stop did not verify (${stop.status})`)
@@ -4261,6 +4264,7 @@ export class WorkerHarness {
       if (deadlineItem?.authorize) await deadlineItem.authorize()
       await this.assertWorkerExecutionPolicy(worker.worker_id, targetImpl)
       this.assertSynchronousInputDeadline(deadlineItem?.deadline_at ? Date.parse(deadlineItem.deadline_at) : undefined, deadlineItem?.delivery_id)
+      currentWorkerLaunch()?.bindConnection(admission?.assertCurrent)
       deadlineItem?.onDispatch?.('entered')
       newHandle = await newAdapter.spawn({
         worker_id: worker.worker_id,
@@ -7941,6 +7945,7 @@ export class WorkerHarness {
             throw new ForkEstablishmentError('timeout', '侧问已过期或原收据已变化。', 'not_started')
           }
         }, () => {
+          currentWorkerLaunch()?.bindConnection(admission?.assertCurrent)
           forkDispatched = true
           return prep.adapter.fork(prep.ref, text, forkOptions)
         })

@@ -9,9 +9,9 @@
  * 产出的 env/runtime file 只在本操作内存活；runtime 目录 finally 清理。
  */
 
-import { promises as fs } from 'node:fs'
+import { promises as fs, lstatSync, realpathSync } from 'node:fs'
 import path from 'node:path'
-import crypto from 'node:crypto'
+import { writeSensitiveFileAtomic } from '../provision/materialize.js'
 import type { ActivationRegistry } from '../activation-registry.js'
 import type { CLIWorkerImplId, WorkerImplId, WorkerImplementationStatus } from '../types.js'
 import { findTranslator } from './registry.js'
@@ -23,6 +23,7 @@ export interface WorkerConnectionAdmission {
   readonly env: Record<string, string>
   /** 本次操作的 connection revision（spawn 前与 registry binding 最终比对用）。 */
   readonly connectionRevision?: string
+  assertCurrent?(): void
   dispose(): Promise<void>
 }
 
@@ -37,6 +38,7 @@ export async function admitWorkerConnection(
     resolveAdminProviderConnection: (impl: CLIWorkerImplId, expectedPolicyRevision: number) => Promise<{
       connection: ResolvedWorkerConnection
       connection_revision: string
+      policy_revision: number
     }>
     runtimeRoot: string
   },
@@ -44,18 +46,22 @@ export async function admitWorkerConnection(
   if (impl === 'builtin') return NOOP_ADMISSION
   const status: WorkerImplementationStatus = registry.getStatus(impl) // not ready 在 spawn gate 已拦
   const policy = registry.getPolicy(impl)
-  if (!policy?.connection) return NOOP_ADMISSION
-
+  const changed = () => new Error('worker connection revision changed for ' + impl + '; retry after next config pull')
+  const { policy_revision, connection_revision, connection_mode } = status
+  const assertCurrent = () => {
+    const current = registry.getStatus(impl)
+    if (!current.enabled || !current.ready || !current.installed || !connection_revision
+      || current.policy_revision !== policy_revision || registry.getSnapshot().revision !== policy_revision
+      || current.connection_revision !== connection_revision || current.connection_mode !== connection_mode) throw changed()
+  }
+  assertCurrent()
+  if (!policy?.connection || policy.connection.mode !== connection_mode) throw changed()
   const translator = findTranslator(impl, policy.connection.mode)
-  if (!translator) return NOOP_ADMISSION // 状态面已标 not ready；防御性放行为零注入
-
-  if (policy.connection.mode === 'admin_provider') {
-    const resolved = await deps.resolveAdminProviderConnection(impl, status.policy_revision)
-    // revision 最终比对：pull 与 resolve 之间 Admin 侧发生变化（provider 轮换等）时，
-    // registry 快照 revision ≠ 实时解析 revision → 本次操作拒绝（下轮 pull 收敛）。
-    if (status.connection_revision && status.connection_revision !== resolved.connection_revision) {
-      throw new Error(`worker connection revision changed for ${impl}; retry after next config pull`)
-    }
+  if (!translator) throw changed()
+  if (connection_mode === 'admin_provider') {
+    const resolved = await deps.resolveAdminProviderConnection(impl, policy_revision)
+    assertCurrent()
+    if (resolved.policy_revision !== policy_revision || resolved.connection_revision !== connection_revision) throw changed()
     const injection = translator.buildInjection({ connection: resolved.connection })
     if (injection.runtimeFiles && Object.keys(injection.runtimeFiles).length > 0) {
       // agent_runtime_file 的 CODEX_HOME 按 **worker** 持久（config.toml 只含 env_key 引用，
@@ -64,31 +70,44 @@ export async function admitWorkerConnection(
       // 无 operationLabel（verify 等真一次性操作）才用 op 目录 + dispose。
       if (deps.operationLabel) {
         const home = path.join(deps.runtimeRoot, deps.operationLabel)
+        if (!path.isAbsolute(home) || path.dirname(home) !== deps.runtimeRoot || path.basename(home) !== deps.operationLabel) {
+          throw new Error('cannot verify worker runtime path')
+        }
         await fs.mkdir(home, { recursive: true, mode: 0o700 })
+        const original = lstatSync(home, { bigint: true })
+        const assertHome = () => {
+          assertCurrent()
+          const current = lstatSync(home, { bigint: true })
+          if (!current.isDirectory() || current.dev !== original.dev || current.ino !== original.ino || realpathSync(home) !== home
+            || (process.platform === 'win32' ? !require('../../../../scripts/lib/process-identity.cjs').isPrivateDirectory(home)
+              : Number(current.uid) !== process.getuid!() || (Number(current.mode) & 0o777) !== 0o700)) {
+            throw new Error('cannot verify private worker runtime directory')
+          }
+        }
         for (const [relative, content] of Object.entries(injection.runtimeFiles)) {
           const target = path.resolve(home, relative)
-          if (!target.startsWith(home + path.sep)) throw new Error(`runtime file escapes dir: ${relative}`)
-          const tmp = `${target}.tmp-${crypto.randomUUID()}`
-          await fs.writeFile(tmp, content, { mode: 0o600 })
-          await fs.rename(tmp, target)
+          if (path.dirname(target) !== home) throw new Error('cannot verify worker runtime file')
+          assertHome()
+          await writeSensitiveFileAtomic(target, content)
         }
+        assertHome()
         return {
           env: { ...injection.env, CODEX_HOME: home },
-          connectionRevision: resolved.connection_revision,
+          connectionRevision: connection_revision, assertCurrent: assertHome,
           dispose: async () => {}, // worker 级持久，终态不清理（resume 依赖）
         }
       }
       const files = await RuntimeFileSet.create(deps.runtimeRoot, injection.runtimeFiles)
       return {
         env: { ...injection.env, CODEX_HOME: files.root },
-        connectionRevision: resolved.connection_revision,
+        connectionRevision: connection_revision, assertCurrent,
         dispose: () => files.dispose(),
       }
     }
-    return { env: injection.env, connectionRevision: resolved.connection_revision, dispose: async () => {} }
+    return { env: injection.env, connectionRevision: connection_revision, assertCurrent, dispose: async () => {} }
   }
 
   // native_account / existing_host：零注入，revision 由 registry 状态面给出
   const injection = translator.buildInjection({})
-  return { env: injection.env, connectionRevision: status.connection_revision, dispose: async () => {} }
+  return { env: injection.env, connectionRevision: connection_revision, assertCurrent, dispose: async () => {} }
 }

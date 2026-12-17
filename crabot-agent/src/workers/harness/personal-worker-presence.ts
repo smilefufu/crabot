@@ -16,6 +16,7 @@ const unknown = () => new RuntimeRpcError('OUTCOME_UNKNOWN', '无法核实原外
 const identity = () => require('../../../../scripts/lib/process-identity.cjs')
 
 interface Launch {
+  bindConnection(check?: () => void): void
   dispatch(): Promise<void>
   bindProcess(child: ChildProcess): Promise<void>
   bindTmux(terminal: TmuxDriver, original: TmuxProcessCarrier): Promise<void>
@@ -156,7 +157,13 @@ export class PersonalWorkerPresences {
       if (!active || !attempted || entry.record.carrier || !validPresence(worker, next)) throw unknown()
       await this.replace(entry, next)
     })
+    let verifyConnection: (() => void) | undefined
     const lease: Launch = {
+      bindConnection: check => {
+        if (!active || dispatching || (verifyConnection && verifyConnection !== check)) throw unknown()
+        check?.()
+        verifyConnection = check
+      },
       dispatch: async () => {
         if (!active || dispatching) throw unknown()
         dispatching = true
@@ -164,6 +171,7 @@ export class PersonalWorkerPresences {
         await authorize()
         await this.verify()
         if (!active) throw unknown()
+        verifyConnection?.()
         attempted = true
       },
       bindProcess: async child => {

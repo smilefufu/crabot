@@ -5015,12 +5015,12 @@ export class UnifiedAgent extends ModuleBase {
   private async resolveWorkerConnectionAdminProvider(
     impl: import('./workers/types.js').CLIWorkerImplId,
     expectedPolicyRevision: number,
-  ): Promise<{ connection: import('./workers/connections/types.js').ResolvedWorkerConnection; connection_revision: string }> {
+  ): Promise<{ connection: import('./workers/connections/types.js').ResolvedWorkerConnection; connection_revision: string; policy_revision: number }> {
     const adminPort = this.adminPort
     if (!adminPort) throw new Error('Admin module is unavailable for resolve_worker_connection')
     const result = await this.rpcClient.callSensitive<
       { impl: string; expected_policy_revision: number },
-      { connection: import('./workers/connections/types.js').ResolvedWorkerConnection; connection_revision: string }
+      { connection: import('./workers/connections/types.js').ResolvedWorkerConnection; connection_revision: string; policy_revision: number }
     >(
       adminPort,
       'resolve_worker_connection',
@@ -5028,6 +5028,9 @@ export class UnifiedAgent extends ModuleBase {
       this.config.moduleId,
       { authorizationBearer: ConfigLoader.getRuntimeBearer() },
     )
+    if (result?.policy_revision !== expectedPolicyRevision || this.adminPort !== adminPort) {
+      throw new Error('worker connection revision changed')
+    }
     if (result.connection.apikey) this.registerSecret(result.connection.apikey)
     return result
   }
