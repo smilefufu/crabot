@@ -79,6 +79,7 @@ import { getConfiguredBuiltinTools, filterMcpToolsByConfig } from './engine/tool
 import { McpConnector, filterMcpServersForWorker } from './agent/mcp-connector.js'
 import { createAgentMcpTransportFactory } from './agent/managed-mcp-rpc.js'
 import { createPersonalMcpTransport } from './agent/personal-mcp-transport.js'
+import { memoryPressure, PersonalTaskAdmission } from './workers/harness/personal-task-admission.js'
 import { createBuiltinMcpCatalogue } from './agent/builtin-mcp-catalog.js'
 import { createTmpPageTools } from './agent/tmp-page-tools.js'
 import { createWorkspaceGitTool } from './workers/workspace-git-capability.js'
@@ -744,6 +745,7 @@ export class UnifiedAgent extends ModuleBase {
   private imageConnInfo?: ImageConnInfo
   private imageCapability: { available: boolean; reason?: string } = { available: false }
   private mcpConnector: McpConnector
+  private readonly personalTasks?: PersonalTaskAdmission
   private readonly computerUseOwner = new ComputerUseOwner(value => this.registerSecret(value), () => path.join(getAgentDataDir(), 'computer-use'), async () => {
     const workers = await this.managerStack?.ledger.listAllWorkers() ?? []
     const legacy = (this.agentConfig?.mcp_servers ?? []).filter(server => server.name === 'computer-use'
@@ -1003,6 +1005,13 @@ export class UnifiedAgent extends ModuleBase {
     const builtinMcpCatalogue = createBuiltinMcpCatalogue(path.resolve(__dirname, '../..'), getDataRootDir())
     // A system Agent keeps its Core-only route, including after a lost connection or installation change.
     const systemMcp = requiresManagedWork()
+    if (!systemMcp && installedPersonalExecutionPlatform()) {
+      this.personalTasks = new PersonalTaskAdmission(() => this.agentConfig?.max_concurrent_tasks ?? 5, memoryPressure, async workerId => {
+        const shells = await this.builtinBgRegistry.list({ owner_worker_id: workerId, type: 'shell' })
+        return shells.some(shell => !shell.owner.incarnation_id && !shell.owner.subagent_id
+          && (shell.status === 'running' || shell.exit_notification?.status === 'pending'))
+      })
+    }
     const mcpTransport = systemMcp
       ? createAgentMcpTransportFactory(request =>
         this.rpcClient.callModuleManagerSensitive('agent_mcp', request, this.config.moduleId,
@@ -1598,6 +1607,7 @@ export class UnifiedAgent extends ModuleBase {
       },
       isRequestRetired: request => this.workspaceRetirements().request(request.manager_key, request.request_id, request.source_sha256),
       assertExecutionAdmission: () => this.assertRuntimeExecutionAdmission(),
+      personalTasks: this.personalTasks,
       assertExecutionProtectionReady: () => this.assertRuntimeExecutionProtection(),
       isClosing: () => this.runtimeClosing,
       describeExecutionTools: (impl, principal) => {
@@ -2045,6 +2055,7 @@ export class UnifiedAgent extends ModuleBase {
         (requestTools ? requestTools.tools(false) : effectiveTools).filter((tool) => tool.name !== workspaceGitTool?.name && tool.name !== 'load_guidance' && tool.category !== 'desktop'),
         {
           assertExecutionProtectionReady: () => this.assertRuntimeExecutionProtection(),
+          personalTasks: this.personalTasks,
           prepareTools: async () => {
             if (ctx.resolve_permissions) principalPerms = await ctx.resolve_permissions()
             await requestTools?.refresh()
@@ -3939,7 +3950,7 @@ export class UnifiedAgent extends ModuleBase {
     specialization: string
   }> {
     const maxCapacity = this.agentConfig?.max_concurrent_tasks ?? 5
-    const currentTaskCount = this.agentHandler?.getActiveTaskCount() ?? 0
+    const currentTaskCount = this.personalTasks?.count ?? this.agentHandler?.getActiveTaskCount() ?? 0
 
     return {
       roles: Array.from(this.roles),
@@ -6395,7 +6406,7 @@ export class UnifiedAgent extends ModuleBase {
       idle: this.sessionManager.getPendingSessionCount() === 0,
       processing_messages: this.sessionManager.getPendingSessionCount(),
       active_sessions: this.sessionManager.getActiveSessionCount(),
-      current_task_count: this.agentHandler?.getActiveTaskCount() ?? 0,
+      current_task_count: this.personalTasks?.count ?? this.agentHandler?.getActiveTaskCount() ?? 0,
       llm_status: this.isConfigured() ? 'ready' : 'not_configured',
       sdk_status: this.sdkEnvWorker ? 'ready' : 'not_configured',
       mcp_servers_count: this.mcpConnector.count,

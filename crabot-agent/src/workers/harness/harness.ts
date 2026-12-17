@@ -1,4 +1,5 @@
 import { currentWorkerLaunch, type PersonalWorkerPresences } from './personal-worker-presence.js'
+import type { PersonalTaskAdmission } from './personal-task-admission.js'
 import { isDeepStrictEqual } from 'node:util'
 import { captureWorkspaceRelocationWorkers, assertWorkspaceRelocationWorkersCurrent, type WorkspaceRelocationWorker, type WorkspaceRelocationStopJournal, type WorkspaceRelocationStopResult } from './workspace-relocation-scope.js'
 import { ExecutionAdmissions } from '../../core/execution-admissions.js'
@@ -803,6 +804,7 @@ export interface HarnessDeps {
   readonly builtinSpawnDefaults?: BuiltinRuntimeFactory
   /** Rejects new spawn/resume/handoff while runtime config is stale; running incarnations remain untouched. */
   readonly assertExecutionAdmission?: () => void
+  readonly personalTasks?: PersonalTaskAdmission
   readonly assertExecutionProtectionReady?: () => Promise<void>
   readonly assertMaintenanceAdmission?: () => void
   readonly assertExecutionPolicy?: (impl: WorkerImplId, principal?: ResolvedPermissions, newWorker?: boolean) => void
@@ -1433,9 +1435,14 @@ export class WorkerHarness {
     this.executionAdmissions.assertOpen()
   }
 
+  private runMainline<T>(workerId: string, action: () => Promise<T>, accepted = false): Promise<T> {
+    return this.deps.personalTasks?.run(workerId, action, accepted) ?? action()
+  }
+
   async spawnWorker(p: SpawnWorkerParams): Promise<LedgerWorker> {
     if (p.origin.request) throw new Error('REQUEST_SPAWN_REQUIRES_BOUND_ADMISSION')
-    return this.spawnWorkerInternal(p, `w-${randomUUID()}`)
+    const workerId = `w-${randomUUID()}`
+    return this.runMainline(workerId, () => this.spawnWorkerInternal(p, workerId))
   }
 
   async spawnRequestWorker(p: SpawnWorkerParams, caller: ConversationRequestAuthority): Promise<{ status: 'spawned' | 'existing'; worker: LedgerWorker }> {
@@ -1487,8 +1494,6 @@ export class WorkerHarness {
           } else if (choices.get(frame.current.kind) !== 'builtin' && frame.request.worker_ids.includes(workerId)) {
             throw new Error(`REQUEST_SPAWN_RECOVERY_REQUIRED: ${workerId}`)
           }
-          const request = retry?.worker.origin.request ?? await guard.bindSpawn(frame, workerId, caller.executionScope)
-          const principal = await boundedRequestPermissions(frame.ceiling, frame.current)
           const recheckSpawn = () => caller.run(async source => {
             if (source.kind !== frame.current.kind) return denied('PERMISSION_DENIED', '派发来源已变化')
             return checkSpawn(source)
@@ -1496,16 +1501,21 @@ export class WorkerHarness {
             if ((retry || (choices.get(frame.current.kind) !== 'builtin' && (this.deps.getPersonalWorkerPresences?.() || this.deps.getPersonalExternalWorker?.())))
               && !isDeepStrictEqual(latest.current, frame.current)) throw new Error('PERMISSION_DENIED: 原派工权限已变化')
           })
-          const worker = await this.spawnWorkerInternal({ ...p, impl: choices.get(frame.current.kind),
-            origin: { ...p.origin, trigger_type: 'message', creator_friend_id: frame.source.sender_friend_id ?? undefined, request },
-            report_to: {
-              channel_id: frame.source.message.session.channel_id,
-              session_id: frame.source.message.session.session_id,
+          // A refused request must not bind a Worker ID that was never launched.
+          const worker = await this.runMainline(workerId, async () => {
+            const request = retry?.worker.origin.request ?? await guard.bindSpawn(frame, workerId, caller.executionScope)
+            const principal = await boundedRequestPermissions(frame.ceiling, frame.current)
+            return this.spawnWorkerInternal({ ...p, impl: choices.get(frame.current.kind),
+              origin: { ...p.origin, trigger_type: 'message', creator_friend_id: frame.source.sender_friend_id ?? undefined, request },
+              report_to: {
+                channel_id: frame.source.message.session.channel_id,
+                session_id: frame.source.message.session.session_id,
+                ...(requestThreadId ? { thread_id: requestThreadId } : {}),
+              },
               ...(requestThreadId ? { thread_id: requestThreadId } : {}),
-            },
-            ...(requestThreadId ? { thread_id: requestThreadId } : {}),
-            target_session: { ...frame.source.message.session, type: 'group' }, principal_permissions: principal,
-          }, workerId, recheckSpawn, (file, write, managed) => caller.run(source => checkFileAccess(source.resolved, file, '/', write, managed), async () => undefined), frame, retry)
+              target_session: { ...frame.source.message.session, type: 'group' }, principal_permissions: principal,
+            }, workerId, recheckSpawn, (file, write, managed) => caller.run(source => checkFileAccess(source.resolved, file, '/', write, managed), async () => undefined), frame, retry)
+          })
           return { status: 'spawned' as const, worker }
         }))
       })
@@ -1881,6 +1891,7 @@ export class WorkerHarness {
       const now = this.deps.now()
       const initialInput = spawnedHandle.initial_input
       const initialState = cliContractState(initialInput?.control_state ?? 'running')
+      this.deps.personalTasks?.observe(workerId, initialState === 'running')
       const spawned = await this.deps.ledger.upsertWorker(p.managerKey, workerId, (prev) => {
         if (!prev) return undefined
         let nextTask = applyStatusTransition(prev.task, 'running', { now })
@@ -1958,7 +1969,9 @@ export class WorkerHarness {
     text: string,
     opts?: HarnessSendToWorkerOptions,
   ): Promise<SendToWorkerResult | void> {
-    return this.trackExecutionAdmission(() => this.sendToWorkerAdmitted(workerId, text, opts))
+    // Background completion and permission notifications already belong to the original work.
+    return this.trackExecutionAdmission(() => this.runMainline(workerId,
+      () => this.sendToWorkerAdmitted(workerId, text, opts), !!opts?.dedupeKey && !opts.managerKey))
   }
 
   private assertWorkerThreadMatch(
@@ -2876,7 +2889,11 @@ export class WorkerHarness {
       throw error
     }
 
-    if (handle.impl === 'builtin') return { kind: 'delivered', handle }
+    if (handle.impl === 'builtin') {
+      // sendInput publishes running synchronously but the ledger callback may still be pending.
+      if (this.executionStates.get(revisionKey)?.state === 'running') this.deps.personalTasks?.observe(handle.worker_id, true)
+      return { kind: 'delivered', handle }
+    }
     const cliAdapter = adapter as WorkerAdapter & {
       takeAcceptedInputExit?: (h: IncarnationHandle) => StateChangeReport | undefined
       takeUpdatedSessionRef?: (h: IncarnationHandle) => string | undefined
@@ -2955,7 +2972,7 @@ export class WorkerHarness {
         if (stage === 'entered') dispatched = true
         else accepted = true
       } }
-      return this.trackExecutionAdmission(async () => {
+      return this.trackExecutionAdmission(() => this.runMainline(workerId, async () => {
         if (refused) throw refused
         await this.assertExecutionProtectionReady()
         const found = await this.deps.ledger.findWorker(workerId)
@@ -3049,7 +3066,7 @@ export class WorkerHarness {
           )
         }
         return this.settleInputAttempt(workerId, item.text, item.raw, attempt, item)
-      }).catch(error => {
+      }, true)).catch(error => {
         if (error instanceof PersonalExternalInputFailure) {
           return { action: 'settled' as const, settlement: 'dead_letter' as const,
             detail: { reason: 'delivery_attempt_failed', failureReason: error.message, certainty: error.certainty } }
@@ -3329,6 +3346,7 @@ export class WorkerHarness {
       }
       const initialInput = handle.initial_input
       const initialState = cliContractState(initialInput?.control_state ?? 'running')
+      this.deps.personalTasks?.observe(workerId, initialState === 'running')
       const now = this.deps.now()
       const updated = await this.deps.ledger.upsertWorker(managerKey, worker.worker_id, (previous) => {
         if (!previous) return undefined
@@ -3543,7 +3561,8 @@ export class WorkerHarness {
       // §5.3),只有 closed 硬拒绝。
       if (worker.task.status === 'closed') throw new TaskCancelledError(workerId)
       const mainline = requireMainlineIncarnation(worker)
-      const handoff = await this.handoffIncarnation(managerKey, worker, requireExecutableIncarnation(mainline), impl, note ?? '')
+      const handoff = await this.runMainline(workerId, () =>
+        this.handoffIncarnation(managerKey, worker, requireExecutableIncarnation(mainline), impl, note ?? ''))
       restoredDurableReceipt = handoff.restoredDurableReceipt
     })
     // The old pane no longer owns a consumed durable receipt; resume its FIFO on the new incarnation.
@@ -3938,6 +3957,7 @@ export class WorkerHarness {
 
     const initialInput = newHandle.initial_input
     const initialState = cliContractState(initialInput?.control_state ?? 'running')
+    this.deps.personalTasks?.observe(worker.worker_id, initialState === 'running')
     // 返回即终态（启动期握手超时等）不会再有终态钩子——立即 dispose，不注册。
     if (admission && initialState === 'exited') {
       this.connectionDisposers.delete(`${worker.worker_id}:${newHandle.seq}`)
@@ -4300,6 +4320,7 @@ export class WorkerHarness {
     // 4. 化身链 +1,task 重新回到 running(见 reopenTaskForContinuation 注释)。
     const initialInput = newHandle.initial_input
     const initialState = cliContractState(initialInput?.control_state ?? 'running')
+    this.deps.personalTasks?.observe(worker.worker_id, initialState === 'running')
     if (admission && initialState === 'exited') {
       this.connectionDisposers.delete(`${worker.worker_id}:${newHandle.seq}`)
       await admission.dispose()
@@ -6594,6 +6615,11 @@ export class WorkerHarness {
 
     const all = await this.deps.ledger.listAllWorkers()
     const { targets, skipped } = await this.startupReconcileTargets(all)
+    if (this.deps.personalTasks) {
+      for (const { worker } of targets) {
+        if (mainlineIncarnation(worker)?.state === 'running') this.deps.personalTasks.observe(worker.worker_id, true)
+      }
+    }
     if (skipped.length) console.log(`[WorkerHarness] startup reconcile targets=${targets.length} skipped=${skipped.length} (idle/halted builtin without pending responsibility)`)
     // 报告的 unchanged 桶按 brief 定义包含"终态"(不只是"无需动作但仍被判定过的非终态
     // worker")——已终态的 worker 在这里直接归档,不进 Promise.allSettled 那批,不占用
@@ -7098,10 +7124,14 @@ export class WorkerHarness {
           return 'unchanged'
         }
         await this.markCrashed(managerKey, worker, mainline, 'adapter reports incarnation exited while ledger was non-terminal')
+        this.deps.personalTasks?.observe(worker.worker_id, false)
         return 'failed'
       }
 
       await this.realignAliveIncarnation(managerKey, worker, mainline)
+      if (observed === 'idle' && mainline.impl === 'builtin' && worker.task.status === 'running') {
+        await this.deps.personalTasks?.observeBuiltinIdle(worker.worker_id)
+      } else this.deps.personalTasks?.observe(worker.worker_id, observed === 'running')
       return 'revived'
     })
   }
@@ -7605,6 +7635,7 @@ export class WorkerHarness {
       })
       return { ...previous, task, incarnations, updated_at: now }
     })
+    if (cancelled?.task.status === 'closed') this.deps.personalTasks?.observe(worker.worker_id, false)
     // 停止核验事实与收件箱清空只落审计：一次停止对 manager 的唯一唤醒由 operation_settled
     // 承载（携带落账后 task_status，见 deliverControlOperationNotifications）。
     await this.appendAuditEvent(worker.worker_id, incarnation.seq, 'state_changed', { to: 'exited', reason: 'stop_verified' }, cancelled?.task.status)
@@ -7628,7 +7659,7 @@ export class WorkerHarness {
     incarnation: ExecutableIncarnation,
   ): Promise<void> {
     const now = this.deps.now()
-    await this.deps.ledger.upsertWorker(managerKey, worker.worker_id, (previous) => {
+    const superseded = await this.deps.ledger.upsertWorker(managerKey, worker.worker_id, (previous) => {
       if (!previous) return undefined
       const source = previous.incarnations.find((item) => item.incarnation_id === incarnation.incarnation_id)
       if (!source || !isExecutableIncarnation(source)) return previous
@@ -7643,6 +7674,7 @@ export class WorkerHarness {
       })
       return { ...previous, incarnations, updated_at: now }
     })
+    if (superseded && mainlineIncarnation(superseded)?.state === 'exited') this.deps.personalTasks?.observe(worker.worker_id, false)
     // handoff 进度节点：只落审计。完成点（新化身就位的 lifecycle_changed）才唤醒 manager。
     await this.appendAuditEvent(
       worker.worker_id,
@@ -7809,6 +7841,7 @@ export class WorkerHarness {
       const incarnation = requireExecutableIncarnation(requireMainlineIncarnation(found.worker))
       await this.assertWorkerExecutionPolicy(workerId, incarnation.impl)
       if (opts?.authorize) await opts.authorize()
+      this.deps.personalTasks?.checkPressure()
       const queryId = randomUUID()
       const createdAt = this.deps.now()
       let receipt: WorkerQueryReceipt
@@ -8255,6 +8288,7 @@ export class WorkerHarness {
       })
       committedStatus = committed?.task.status
       stateCommitted = committed !== undefined
+      if (committed) this.deps.personalTasks?.observe(h.worker_id, external === 'running')
     })
     if (!stateCommitted) return
     if (external === 'exited') {
@@ -8513,6 +8547,11 @@ export class WorkerHarness {
         }
       })
       settledCurrentExit = state === 'exited' && committed !== undefined
+      if (committed && !preserveTaskForStop && this.deps.personalTasks) {
+        if (h.impl === 'builtin' && state === 'idle' && committed.task.status === 'running') {
+          await this.deps.personalTasks.observeBuiltinIdle(h.worker_id)
+        } else this.deps.personalTasks.observe(h.worker_id, state === 'running')
+      }
       const turnOutcome = shouldCreateTurn && committed
         ? await this.createPendingTurn(managerKey, {
             ...h,

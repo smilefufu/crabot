@@ -17,6 +17,7 @@ import path from 'node:path'
 import os from 'node:os'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { WorkerHarness, type SpawnWorkerParams } from '../../../src/workers/harness/harness.js'
+import { PersonalTaskAdmission } from '../../../src/workers/harness/personal-task-admission.js'
 import { LedgerStore } from '../../../src/workers/harness/ledger-store.js'
 import { WorkerContextStore } from '../../../src/workers/harness/context-store.js'
 import { WorkspaceManager } from '../../../src/workers/harness/workspace-manager.js'
@@ -813,6 +814,21 @@ describe('request spawn binds before any carrier side effect', () => {
     expect(spawn).toHaveBeenCalledOnce()
   })
 
+  it('refuses before binding, then reuses the same authorized request without rechecking an existing dispatch', async () => {
+    const pressure = vi.fn((): 'pressure' | 'normal' => 'pressure')
+    const tasks = new PersonalTaskAdmission(() => 1, pressure)
+    ;(harness as any).deps.personalTasks = tasks
+    await expect(harness.spawnRequestWorker(params, caller)).rejects.toThrow(/内存.*未启动.*稍后重试/)
+    expect((await requests.get(key, recordId))!.record.worker_ids).toEqual([])
+    expect(connection).not.toHaveBeenCalled()
+    pressure.mockReturnValueOnce('normal')
+    const result = await harness.spawnRequestWorker(params, caller)
+    expect(await harness.spawnRequestWorker(params, caller)).toMatchObject({ status: 'existing', worker: { worker_id: result.worker.worker_id } })
+    expect(tasks.count).toBe(1)
+    expect(pressure).toHaveBeenCalledTimes(2)
+    expect(spawn).toHaveBeenCalledOnce()
+  })
+
   it('fixes actual origin, both bindings and separate request ceilings before workspace/provision/spawn', async () => {
     const original = originalResolve
     resolve.mockImplementation(async (id, requested) => { expect((await requests.get(key, recordId))!.record.worker_ids).toContain(id); return original(id, requested) })
@@ -849,9 +865,12 @@ describe('request spawn binds before any carrier side effect', () => {
   })
 
   it.each(['workspace', 'provision'] as const)('rechecks revocation after %s and never starts a carrier', async point => {
+    const tasks = new PersonalTaskAdmission(() => 1, () => 'normal')
+    ;(harness as any).deps.personalTasks = tasks
     if (point === 'workspace') { const original = originalResolve; resolve.mockImplementation(async (id, requested) => { const value = await original(id, requested); friend = null; return value }) }
     else provision.mockImplementation(async () => { friend = null })
     await expect(harness.spawnRequestWorker(params, caller)).rejects.toThrow(/PERMISSION_DENIED|CAPABILITY_UNKNOWN/)
+    expect(tasks.count).toBe(0)
     expect(spawn).not.toHaveBeenCalled()
     if (point === 'workspace') expect(provision).not.toHaveBeenCalled()
   })

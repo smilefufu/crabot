@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { bindWorkerRequestTool, workerRequestCaller, type WorkerRequestControl } from './worker-request-context.js'
 import type { WorkerRequestGuard } from '../../workers/harness/request-guard.js'
+import { PersonalTaskBusy } from '../../workers/harness/personal-task-admission.js'
 import { allowed } from '../../permissions/tool-authorization.js'
 import type { ToolCallContext } from '../../engine/types.js'
 /**
@@ -266,6 +267,7 @@ function invalid(message: string): ToolCallResult {
  * 二者互补,不是重复)。
  */
 function mapError(prefix: string, error: unknown): ToolCallResult {
+  if (error instanceof PersonalTaskBusy) return invalid(error.message)
   const message = error instanceof Error ? error.message : String(error)
   console.error(`[worker-tools] ${prefix} failed:`, error)
   if (error instanceof QueryEstablishmentError) {

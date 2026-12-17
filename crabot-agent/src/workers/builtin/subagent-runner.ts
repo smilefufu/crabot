@@ -1,4 +1,5 @@
 import type { WorkerRequestToolScope } from '../harness/request-tools.js'
+import { PersonalTaskBusy, type PersonalTaskAdmission } from '../harness/personal-task-admission.js'
 import type { EngineOptions } from '../../engine/types.js'
 import { assertExecutionProtection } from '../../engine/execution-protection.js'
 import { observationFile, persistObservation, requestObservation, readObservation, executionObservation } from '../../permissions/execution-observation.js'
@@ -32,6 +33,7 @@ import { createBuiltinWorkerHookRegistry } from './runtime.js'
 const WORKER_OWNER = '__builtin_worker__'
 
 export interface BuiltinSubagentExecutionContext {
+  readonly personalTasks?: PersonalTaskAdmission
   readonly assertExecutionProtectionReady?: () => Promise<void>
   readonly prepareTools?: () => Promise<void>
   readonly getParentTools?: () => ReadonlyArray<ToolDefinition>
@@ -169,6 +171,11 @@ export class BuiltinSubagentRunner {
     })
 
     if (execution.assertExecutionProtectionReady) await assertExecutionProtection(execution.assertExecutionProtectionReady)
+    try { execution.personalTasks?.checkPressure() }
+    catch (error) {
+      if (error instanceof PersonalTaskBusy) return { output: error.message, isError: true }
+      throw error
+    }
     const entityId = await spawnPersistentAgent({
       createExecution: (entityId, signal) => {
         const session = new ChildExecutionSession(registry, entityId, signal)
