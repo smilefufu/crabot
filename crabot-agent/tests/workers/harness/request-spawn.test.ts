@@ -86,7 +86,7 @@ describe('request spawn binds before any carrier side effect', () => {
       await fs.writeFile(binary, '#!' + process.execPath + '\n' + [
         "const keys = [" + JSON.stringify(field) + ", 'CRABOT_TOKEN', 'CRABOT_COMPUTER_USE_TOKEN']",
         "const digest = require('node:crypto').createHash('sha256').update(keys.map(k => process.env[k]).join('-')).digest('hex')",
-        "require('node:fs').writeFileSync(" + JSON.stringify(received) + ", JSON.stringify({pid:process.pid,digest}))",
+        "require('node:fs').writeFileSync(" + JSON.stringify(received) + ", JSON.stringify({pid:process.pid,digest,actor:process.env.CRABOT_ACTOR,token:'CRABOT_TOKEN' in process.env}))",
         "process.env.MOCK_CLI_SCRIPT = JSON.stringify([{output:'accepted'}])",
         "if (process.env.CODEX_HOME) process.env.MOCK_CLI_ROLLOUT_FILE = " + JSON.stringify(rollout),
         "import(" + JSON.stringify(cli) + ")",
@@ -94,7 +94,7 @@ describe('request spawn binds before any carrier side effect', () => {
       const cliHome = path.join(root, 'cli-home')
       await fs.mkdir(cliHome, { mode: 0o700 })
       await fs.writeFile(path.join(cliHome, 'config.toml'), 'model = "test"\n')
-      deps.issueAgentCliCredential = async () => ({ token: task, expires_at: new Date(Date.now() + 30000).toISOString() })
+      deps.issueAgentCliCredential = vi.fn(async () => ({ token: task, expires_at: new Date(Date.now() + 30000).toISOString() }))
       deps.computerUseEnv = async () => ({ CRABOT_COMPUTER_USE_TOKEN: desktop })
       const recheck = vi.fn()
       deps.admitWorkerConnection = async () => ({
@@ -111,8 +111,12 @@ describe('request spawn binds before any carrier side effect', () => {
         expect(worker.external_presences?.[0].carrier).toMatchObject({ kind: 'tmux' })
         const carrier = await tmux.readProcessCarrier('crabot-w-' + worker.worker_id + '-1')
         expect(JSON.parse(await fs.readFile(received, 'utf8'))).toEqual({
-          pid: carrier.pane_pid, digest: createHash('sha256').update([mode === 'self' ? '' : model, task, desktop].join('-')).digest('hex'),
+          pid: carrier.pane_pid, actor: 'agent', token: false,
+          digest: createHash('sha256').update([mode === 'self' ? '' : model, '', desktop].join('-')).digest('hex'),
         })
+        expect(deps.issueAgentCliCredential).not.toHaveBeenCalled()
+        await expect(harness.authorizeAgentCliExecution({ kind: 'worker', worker_id: worker.worker_id,
+          incarnation_id: worker.incarnations[0].incarnation_id! }, 'schedule')).rejects.toThrow('FORBIDDEN')
         const receipts = await new InputDeliveryStore(path.join(root, 'workers')).list(worker.worker_id)
         expect(receipts).toEqual([expect.objectContaining({ state: 'delivered', manager_key: key })])
         expect((await guard.load(worker.worker_id))!.source.sender_friend_id).toBe('actual-owner')
@@ -156,6 +160,7 @@ describe('request spawn binds before any carrier side effect', () => {
   it('owns a native resume and independent query without reviving or replaying the first delivery', async () => {
     const { children, native, deps, dispose } = nativeWorkers()
     friend!.resolved.storage = { workspace_path: '/', access: 'readwrite' }
+    deps.issueAgentCliCredential = vi.fn(async () => ({ token: randomUUID() }))
     const adapter = deps.adapters.get('codex')
     const open = async (parent: { worker_id: string; seq: number }, text: string, options: { incarnation_id: string; query_id?: string }) => {
       const result = await native({ worker_id: parent.worker_id, incarnation_id: options.incarnation_id } as SpawnSpec)
@@ -178,6 +183,9 @@ describe('request spawn binds before any carrier side effect', () => {
       expect(latest.external_presences?.map(row => row.incarnation_id)).toEqual([resumed.incarnation_id, fork.incarnation_id])
       expect(adapter.resume.mock.calls[0][1]).toContain('continue only')
       expect(adapter.fork.mock.calls[0][1]).toContain('only this question')
+      expect(adapter.resume.mock.calls[0][2].execution_env).toEqual({ CRABOT_ACTOR: 'agent' })
+      expect(adapter.fork.mock.calls[0][2].execution_env).toEqual({ CRABOT_ACTOR: 'agent' })
+      expect(deps.issueAgentCliCredential).not.toHaveBeenCalled()
       expect(native).toHaveBeenCalledTimes(3)
       expect(await new InputDeliveryStore(path.join(root, 'workers')).list(worker.worker_id)).toEqual([
         expect.objectContaining({ state: 'delivered' }),
@@ -245,9 +253,16 @@ describe('request spawn binds before any carrier side effect', () => {
   }, 30000)
 
   it('checks the original builtin schedule authority online and rejects a revoked or stale execution', async () => {
+    const deps = (harness as any).deps
+    const owner = new PersonalWorkerPresences(ledger, async () => {})
+    deps.getPersonalWorkerPresences = () => owner
+    const token = randomUUID()
+    deps.issueAgentCliCredential = vi.fn(async () => ({ token }))
     group.resolved.cli_access.schedule = 'none'
     const { worker } = await harness.spawnRequestWorker({ ...params, impl: 'builtin' }, caller)
     const execution = { kind: 'worker' as const, worker_id: worker.worker_id, incarnation_id: worker.incarnations[0].incarnation_id! }
+    expect(deps.issueAgentCliCredential).toHaveBeenCalledWith(expect.objectContaining({ execution, manager_key: key }))
+    expect(spawn.mock.calls[0][0].execution_env).toEqual({ CRABOT_TOKEN: token, CRABOT_ACTOR: 'agent' })
     const authorize = () => harness.authorizeAgentCliExecution(execution, 'schedule', 'read')
     await expect(authorize()).resolves.toMatchObject({ valid: true, shell: true, cli_access: 'read', request_verified: true })
     await expect(harness.authorizeAgentCliExecution({ ...execution, incarnation_id: randomUUID() }, 'schedule', 'read')).rejects.toThrow('FORBIDDEN')
@@ -257,6 +272,20 @@ describe('request spawn binds before any carrier side effect', () => {
     friend!.resolved.tool_access.shell = false
     await expect(authorize()).rejects.toThrow('PERMISSION_DENIED')
     expect(spawn).toHaveBeenCalledOnce()
+  })
+
+  it('keeps the original scoped CLI grant for a development checkout', async () => {
+    const deps = (harness as any).deps
+    const token = randomUUID()
+    friend!.resolved.storage = { workspace_path: '/', access: 'readwrite' }
+    deps.issueAgentCliCredential = vi.fn(async () => ({ token }))
+    spawn.mockImplementationOnce(async (spec: SpawnSpec) => ({ worker_id: spec.worker_id,
+      incarnation_id: spec.incarnation_id, seq: 1, impl: 'claude-code', session_ref: 'actual-session' }))
+    deps.adapters.set('claude-code', { ...deps.adapters.get('builtin'), implId: 'claude-code' })
+    const { worker } = await harness.spawnRequestWorker({ ...params, impl: 'claude-code' }, caller)
+    expect(spawn.mock.calls[0][0].execution_env).toEqual({ CRABOT_TOKEN: token, CRABOT_ACTOR: 'agent' })
+    await expect(harness.authorizeAgentCliExecution({ kind: 'worker', worker_id: worker.worker_id,
+      incarnation_id: worker.incarnations[0].incarnation_id! }, 'schedule')).resolves.toMatchObject({ valid: true })
   })
 
   it.each(['message', 'scheduled'] as const)('refuses a full direct %s before creating a Worker and admits it after confirmed exit', async trigger_type => {

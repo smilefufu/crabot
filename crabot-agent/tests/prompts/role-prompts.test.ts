@@ -5,6 +5,19 @@ import { assembleManagerSystemPrompt } from '../../src/manager/prompt.js'
 import { workerTaskInstructions, workspaceWorkerTaskInstructions } from '../../src/guidance/worker-bridge.js'
 
 describe('独立角色提示词', () => {
+  it('个人版管理留给原主控或获授权的内置执行器，明确指定外部工具时先让人选择', () => {
+    const base = { managerKey: 'fixture::management', isSystemThread: false }
+    for (const options of [{}, { isGroup: true, requestAuthorization: 'request' }] as const) {
+      const prompt = assembleManagerSystemPrompt({ ...base, ...options })
+      expect(prompt).toContain('获授权的内置执行器')
+      expect(prompt).toContain('说明限制并请人选择')
+      expect(prompt).toContain('结果不明不换工具重做')
+    }
+    for (const prompt of [workerTaskInstructions(false), workerTaskInstructions(true), workspaceWorkerTaskInstructions('/fixture')]) {
+      expect(prompt).toContain('管理 Crabot 的操作交回主控')
+    }
+  })
+
   it('普通对话和群聊只为具体风险请有权的人决定，沿原授权继续', () => {
     const base = { managerKey: 'fixture::risk', isSystemThread: false }
     for (const context of [{}, { isGroup: true, requestAuthorization: 'shared' }, { isGroup: true, requestAuthorization: 'request' }] as const) {

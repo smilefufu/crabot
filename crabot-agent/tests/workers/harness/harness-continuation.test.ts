@@ -11,6 +11,7 @@ import {
   type SpawnWorkerParams,
 } from '../../../src/workers/harness/harness'
 import { LedgerStore, managerKeyToFilename } from '../../../src/workers/harness/ledger-store'
+import { PersonalWorkerPresences } from '../../../src/workers/harness/personal-worker-presence'
 import { WorkspaceManager } from '../../../src/workers/harness/workspace-manager'
 import type { LedgerWorker, ManagerKey } from '../../../src/workers/harness/ledger-types'
 import type { HarnessEvent } from '../../../src/workers/harness/worker-events'
@@ -206,7 +207,7 @@ function now(): string {
 }
 
 async function makeHarness(
-  depsOverrides: Partial<Pick<HarnessDeps, 'capabilityBundle' | 'builtinSpawnDefaults' | 'validateLegacyContinuationAuth' | 'assertExecutionPolicy'>> = {},
+  depsOverrides: Partial<Pick<HarnessDeps, 'capabilityBundle' | 'builtinSpawnDefaults' | 'validateLegacyContinuationAuth' | 'assertExecutionPolicy' | 'getPersonalWorkerPresences' | 'issueAgentCliCredential'>> = {},
 ): Promise<{
   harness: WorkerHarness
   ledger: LedgerStore
@@ -2682,6 +2683,34 @@ describe('legacy incarnation guardrails', () => {
       updated_at: at,
     } satisfies LedgerWorker)
   }
+
+  it.each(['builtin', 'legacy'] as const)('retains the Agent role without a CLI credential when handing off %s to a personal external tool', async source => {
+    let owner: PersonalWorkerPresences
+    const issue = vi.fn(async () => ({ token: 'test-grant', expires_at: now() }))
+    const { harness, ledger, adaptersMap } = await makeHarness({
+      validateLegacyContinuationAuth: async () => true,
+      getPersonalWorkerPresences: () => owner, issueAgentCliCredential: issue,
+    })
+    owner = new PersonalWorkerPresences(ledger, async () => {})
+    vi.spyOn(owner, 'run').mockImplementation(async (_attempt, verify, action) => { await verify(); return action() })
+    const external = new FakeAdapter({ implId: 'claude-code', onStateChange: harness.handleStateChange })
+    adaptersMap.set('claude-code', external)
+    if (source === 'builtin') {
+      const builtin = new FakeAdapter({ implId: 'builtin', onStateChange: harness.handleStateChange })
+      adaptersMap.set('builtin', builtin)
+      const worker = await harness.spawnWorker(spawnParams({ impl: 'builtin',
+        target_session: { channel_id: 'test', session_id: 'friend-1', type: 'private' } }))
+      expect(builtin.spawnCalls[0].execution_env).toEqual({ CRABOT_TOKEN: 'test-grant', CRABOT_ACTOR: 'agent' })
+      issue.mockClear()
+      await harness.switchWorkerImpl(worker.worker_id, 'claude-code', 'continue')
+    } else {
+      await addLegacy(ledger, 'w-legacy-external')
+      await harness.sendToWorker('w-legacy-external', 'continue', { legacyContinuationAuth: continuationAuth() })
+    }
+    expect(external.spawnCalls).toHaveLength(1)
+    expect(external.spawnCalls[0].execution_env).toEqual({ CRABOT_ACTOR: 'agent' })
+    expect(issue).not.toHaveBeenCalled()
+  })
 
   it('getWorkerTerminal returns legacy unavailable without adapter lookup', async () => {
     const { harness, ledger, adaptersMap } = await makeHarness()

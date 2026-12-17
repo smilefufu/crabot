@@ -1163,12 +1163,17 @@ export class WorkerHarness {
     this.uiSnapshotStore = new WorkerUiSnapshotStore(deps.workersDir)
   }
 
+  private isPersonalExternal(impl: WorkerImplId): boolean {
+    return impl !== 'builtin' && !!(this.deps.getPersonalWorkerPresences?.() || this.deps.getPersonalExternalWorker?.())
+  }
+
   private async executionEnv(
+    impl: WorkerImplId,
     context: WorkerContext,
     execution: AgentCliExecutionRef,
   ): Promise<{ execution_env?: Record<string, string> }> {
     const desktop = await this.deps.computerUseEnv?.(context, execution) ?? {}
-    if (!this.deps.issueAgentCliCredential || !context.manager_key || !context.target_session) {
+    if (this.isPersonalExternal(impl) || !this.deps.issueAgentCliCredential || !context.manager_key || !context.target_session) {
       // Keep the child in Agent mode even when no scoped bearer can be minted;
       // the CLI must fail closed instead of reading Admin's internal token.
       return { execution_env: { ...desktop, CRABOT_ACTOR: 'agent' } }
@@ -1768,7 +1773,7 @@ export class WorkerHarness {
           principal_permissions: context.principal_permissions,
           builtin,
           ...(admission && Object.keys(admission.env).length > 0 ? { connection_env: admission.env } : {}),
-          ...await this.executionEnv(context, { kind: 'worker', worker_id: workerId, incarnation_id: incarnationId }),
+          ...await this.executionEnv(impl, context, { kind: 'worker', worker_id: workerId, incarnation_id: incarnationId }),
         }
         // 失败归因只认 WorkerImplUnavailableError（能证明 impl 失效的 adapter 级错误）；
         // 调用方/状态/数据错误（already spawned、meta 缺失等）与 provision 错误都不置 degraded。
@@ -3319,6 +3324,7 @@ export class WorkerHarness {
           origin: worker.origin,
           principal_permissions: auth.principal_permissions,
           builtin,
+          ...(this.isPersonalExternal(targetImpl) ? { execution_env: { CRABOT_ACTOR: 'agent' } } : {}),
           ...(admission && Object.keys(admission.env).length > 0 ? { connection_env: admission.env } : {}),
         }
         handle = await this.withPersonalLaunch(workerId, targetImpl, incarnationId, async () => {
@@ -3925,7 +3931,7 @@ export class WorkerHarness {
           ...(worker.workspace_id ? { workspace: boundWorkspace } : {}),
           workspace_git: gitContext,
           ...(admission ? { connection_env: admission.env } : {}),
-          ...await this.executionEnv(workerContext ?? {}, {
+          ...await this.executionEnv(mainline.impl, workerContext ?? {}, {
             kind: 'worker', worker_id: worker.worker_id, incarnation_id: incarnationId,
           }),
           incarnation_id: incarnationId,
@@ -4178,7 +4184,7 @@ export class WorkerHarness {
         capturedAt,
         authorize: (file, write) => this.assertWorkerFileAccess(worker.worker_id, file, write),
       }, principalPermissions)
-      targetExecutionEnv = await this.executionEnv(handoffContext ?? {}, {
+      targetExecutionEnv = await this.executionEnv(targetImpl, handoffContext ?? {}, {
         kind: 'worker', worker_id: worker.worker_id, incarnation_id: targetIncarnationId,
       })
       const expiredAfterInstructions = this.expiredInboxDelivery(deadlineItem, source.seq)
@@ -4863,7 +4869,8 @@ export class WorkerHarness {
       const found = await this.deps.ledger.findWorker(execution.worker_id)
       const incarnation = found?.worker.incarnations.find(item => item.incarnation_id === execution.incarnation_id)
       if (!found || found.worker.task.status === 'closed' || !incarnation
-        || !isExecutableIncarnation(incarnation) || incarnation.state === 'exited') throw new Error('FORBIDDEN')
+        || !isExecutableIncarnation(incarnation) || incarnation.state === 'exited'
+        || this.isPersonalExternal(incarnation.impl)) throw new Error('FORBIDDEN')
     }
     await verifyExecution()
     const context = await this.contextStore.read(execution.worker_id)
@@ -7938,7 +7945,7 @@ export class WorkerHarness {
         establishment_deadline_at: prep.receipt.establishment_deadline_at,
         ...(prep.implId === 'builtin' ? { workspace_instructions: forkInstructions } : {}),
         ...(admission && Object.keys(admission.env).length > 0 ? { connection_env: admission.env } : {}),
-        ...(!prep.personal ? await this.executionEnv(workerContext ?? {}, {
+        ...(!prep.personal ? await this.executionEnv(prep.implId, workerContext ?? {}, {
           kind: 'worker', worker_id: workerId, incarnation_id: forkIncarnationId,
         }) : {}),
       }
